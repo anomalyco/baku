@@ -1195,7 +1195,13 @@ pub fn NetworkPolicy.permits_addr(p: NetworkPolicy, a: TransportAddr) -> bool {
             if p.relay_url.len() == 0u64 {
                 return std.text.starts_with(url, "https://") || std.text.starts_with(url, "http://")
             }
-            url == p.relay_url
+            match p2pt_parse_relay_url(url) {
+                .Ok(u) => match p2pt_parse_relay_url(p.relay_url) {
+                    .Ok(c) => u.canonical == c.canonical,
+                    .Err(_) => false,
+                },
+                .Err(_) => false,
+            }
         }
         .Ip { addr } => {
             if addr.port == 0u16 { return false }
@@ -1230,6 +1236,7 @@ pub struct BindConfig {
     pub loopback: bool,
     pub relay_only: bool,
     pub relay_url: str,
+    pub stun_addr: str,
     pub port: u16,
     pub alpns: Vec<str>,
     pub seed: Option<Hash32>,
@@ -1354,6 +1361,30 @@ pub struct ConnInfo {
     pub close_kind: CloseKind,
     pub close_code: u64,
     pub reason: str,
+    pub path_detail: str,
+    pub srflx: str,
+    pub ice_gen: u64,
+    pub ice_restarts: u32,
+    pub direct_upgrades: u32,
+    pub relay_failovers: u32,
+    pub bytes_tx_direct: u64,
+    pub bytes_tx_relay: u64,
+    pub bytes_rx_direct: u64,
+    pub bytes_rx_relay: u64,
+    pub relay_max_data_bytes: u64,
+    pub relay_max_tx_buf_bytes: u64,
+    pub relay_rate_per_sec: u64,
+    pub relay_rate_burst: u64,
+    pub relay_paused: bool,
+    pub relay_bp_pauses: u64,
+    pub relay_bp_resumes: u64,
+    pub relay_bp_drops: u64,
+    pub relay_cwnd_bytes: u64,
+    pub relay_max_cwnd_bytes: u64,
+    pub relay_rate_limited: u64,
+    pub relay_fast_rtx: u64,
+    pub dup_frames_dropped: u64,
+    pub tx_full_count: u64,
 }
 
 // ---------------- environment snapshot ----------------

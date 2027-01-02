@@ -1,0 +1,859 @@
+namespace ba_edit.dsp
+
+// Ports of crates/ba-edit/src/dsp/tests.rs (all 18 tests).
+
+priv fn dt_linear(db: f64) -> f64 {
+    if db == 0.0f64 {
+        1.0f64
+    } else {
+        std.f64.pow(10.0f64, db / 20.0f64)
+    }
+}
+
+priv fn dt_sine(i: u64, hz: f64) -> f64 {
+    std.f64.sin(i.to_f64() * std.f64.TAU * hz / 48000.0f64)
+}
+
+@overflow(wrap)
+priv fn dt_prng_next(mut state: u32) -> f64 {
+    state = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    let high = state & 0x80000000u32
+    let mag = (state & 0x7fffffffu32).to_f64()
+    if high != 0u32 {
+        mag - 2147483648.0f64
+    } else {
+        mag
+    }
+}
+
+priv fn dt_is_subnormal(v: f64) -> bool {
+    let bits = std.f64.to_bits(v)
+    let exp = (bits >> 52u64) & 0x7ffu64
+    let frac = bits & 0xfffffffffffffu64
+    exp == 0u64 && frac != 0u64
+}
+
+priv fn dt_render_vec(fx: [Fx], samples: [f64]) -> Vec<f64> fails { ba_edit.Error } {
+    let chain = Chain.default()
+    let len = samples.len()
+    let out = chain.render(fx, len, { i => {
+        if i < len {
+            let v = samples[i]
+            .Some([v, v])
+        } else {
+            .None
+        }
+    } })?
+    let left = Vec.with_capacity<f64>(out.len())
+    let k: u64 = 0u64
+    while k < out.len() {
+        left.push(out[k][0])
+        k += 1u64
+    }
+    left
+}
+
+priv fn dt_denoise() -> Fx {
+    Fx.Denoise {
+        mode: Mode.Spectral,
+        strength: 1.0f32,
+        floor_db: -24.0f32,
+    }
+}
+
+priv fn dt_compressor() -> Fx {
+    Fx.Compressor {
+        threshold_db: -20.0f32,
+        ratio: 4.0f32,
+        knee_db: 8.0f32,
+        attack_ms: 10.0f32,
+        release_ms: 50.0f32,
+        makeup_db: 0.0f32,
+        detector: Detector.Peak,
+    }
+}
+
+priv fn dt_gate() -> Fx {
+    Fx.Gate {
+        threshold_db: -30.0f32,
+        ratio: 4.0f32,
+        floor_db: -40.0f32,
+        attack_ms: 2.0f32,
+        hold_ms: 10.0f32,
+        release_ms: 10.0f32,
+        hysteresis_db: 6.0f32,
+    }
+}
+
+priv fn dt_deesser() -> Fx {
+    Fx.Deesser {
+        hz: 7000.0f32,
+        q: 2.0f32,
+        threshold_db: -25.0f32,
+        ratio: 6.0f32,
+        max_reduction_db: 12.0f32,
+        attack_ms: 1.0f32,
+        release_ms: 30.0f32,
+    }
+}
+
+priv fn dt_speech(i: u64) -> f64 {
+    let t = i.to_f64() / 48000.0f64
+    if t < 0.32f64 {
+        return 0.0f64
+    }
+    let sum: f64 = 0.0f64
+    let j: u64 = 1u64
+    while j <= 12u64 {
+        let jf = j.to_f64()
+        let lfo = 150.0f64 * t + 0.35f64 * std.f64.sin(std.f64.TAU * 1.2f64 * t)
+        let phase = std.f64.TAU * lfo * jf
+        sum += std.f64.sin(phase) * 0.16f64 / jf
+        j += 1u64
+    }
+    std.f64.abs(std.f64.sin(std.f64.TAU * t * 2.0f64)) * sum
+}
+
+priv fn dt_proj_gain(y: [f64], x: [f64], hz: f64) -> f64 {
+    let py: f64 = 0.0f64
+    let px: f64 = 0.0f64
+    let i: u64 = 24000u64
+    while i < 36000u64 {
+        let s = dt_sine(i, hz)
+        py += y[i] * s
+        px += x[i] * s
+        i += 1u64
+    }
+    20.0f64 * std.f64.log10(std.f64.abs(py / px))
+}
+
+priv fn dt_parse_fx(text: str) -> Fx fails { ba_edit.Error } {
+    let v = ba_edit.j_parse(text)?
+    Fx.from_json(v)?
+}
+
+priv fn dt_validate_ok(fx: [Fx]) -> bool {
+    let res: Result<(), ba_edit.Error> = try validate(fx)
+    res.is_ok()
+}
+
+priv fn dt_error_sq(x: [f64], reference: [f64]) -> f64 {
+    let total: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < x.len() {
+        let d = x[i] - reference[i]
+        total += d * d
+        i += 1u64
+    }
+    total
+}
+
+priv fn dt_voiced_gain(lead: u64, voice: [f64]) -> f64 fails { ba_edit.Error } {
+    let total = lead + voice.len()
+    let signal = Vec.filled<f64>(total, 0.0f64)
+    let i: u64 = 0u64
+    while i < voice.len() {
+        signal[lead + i] = voice[i]
+        i += 1u64
+    }
+    let y = dt_render_vec([dt_denoise()], signal.view_of())?
+    let input: f64 = 0.0f64
+    let i2: u64 = 0u64
+    while i2 < voice.len() {
+        input += voice[i2] * voice[i2]
+        i2 += 1u64
+    }
+    let output: f64 = 0.0f64
+    let j: u64 = lead
+    while j < y.len() {
+        output += y[j] * y[j]
+        j += 1u64
+    }
+    10.0f64 * std.f64.log10(output / input)
+}
+
+test "impulse_fft_matches_prewarped_analog_responses" {
+    let n: u64 = 65536u64
+    let hz: f32 = 1500.0f32
+    let q: f32 = 1.25f32
+    let gain_db: f32 = 9.0f32
+    let effects = Vec.with_capacity<Fx>(9u64)
+    effects.push(Fx.Highpass { hz: hz, order: 2u8, q: .None })
+    effects.push(Fx.Highpass { hz: hz, order: 4u8, q: .None })
+    effects.push(Fx.Lowpass { hz: hz, order: 2u8, q: .None })
+    effects.push(Fx.Lowpass { hz: hz, order: 4u8, q: .None })
+    effects.push(Fx.Bandpass { hz: hz, q: q })
+    effects.push(Fx.Notch { hz: hz, q: q, harmonics: 1u8 })
+    effects.push(Fx.Peaking { hz: hz, q: q, gain_db: gain_db })
+    effects.push(Fx.LowShelf { hz: hz, q: q, gain_db: gain_db })
+    effects.push(Fx.HighShelf { hz: hz, q: q, gain_db: gain_db })
+    let impulse = Vec.filled<f64>(n, 0.0f64)
+    impulse[0u64] = 1.0f64
+    let checked: u64 = 0u64
+    let ei: u64 = 0u64
+    while ei < effects.len() {
+        let effect = effects[ei]
+        let re = dt_render_vec([effect], impulse.view_of())?
+        let im = Vec.filled<f64>(n, 0.0f64)
+        ba_edit.fft_f64(mut re.view_of_mut(), mut im.view_of_mut(), false)?
+        let k: u64 = 28u64
+        while k < 27307u64 {
+            let x = std.f64.tan(std.f64.PI * k.to_f64() / n.to_f64())
+                / std.f64.tan(std.f64.PI / 32.0f64)
+            let g = dt_linear(gain_db.to_f64() / 2.0f64)
+            let d = x / q.to_f64()
+            let den = std.f64.hypot(1.0f64 - x * x, d)
+            let low = std.f64.hypot(g - x * x, std.f64.sqrt(g) * d)
+            let high = std.f64.hypot(1.0f64 - g * x * x, std.f64.sqrt(g) * d)
+            let expected: f64 = match effect {
+                .Highpass { order, .. } => 1.0f64
+                    / std.f64.sqrt(1.0f64 + std.f64.pow(x, -2.0f64 * order.to_f64())),
+                .Lowpass { order, .. } => 1.0f64
+                    / std.f64.sqrt(1.0f64 + std.f64.pow(x, 2.0f64 * order.to_f64())),
+                .Bandpass { .. } => d / den,
+                .Notch { .. } => std.f64.abs(1.0f64 - x * x) / den,
+                .Peaking { .. } => std.f64.hypot(1.0f64 - x * x, d * g)
+                    / std.f64.hypot(1.0f64 - x * x, d / g),
+                .LowShelf { .. } => g * low / high,
+                .HighShelf { .. } => g * high / low,
+                _ => 0.0f64,
+            }
+            let norm = std.f64.hypot(re[k], im[k])
+            if expected < 1.0e-12f64 {
+                if !(norm < dt_linear(-30.0f64)) {
+                    fail ba_edit.err("fft null bin ${k} leaked ${norm}")
+                }
+            } else {
+                let err_db = 20.0f64 * std.f64.log10(norm / expected)
+                if !(std.f64.abs(err_db) < 0.15f64) {
+                    fail ba_edit.err("fft effect ${ei} bin ${k}: ${err_db} dB")
+                }
+            }
+            checked += 1u64
+            k += 1u64
+        }
+        ei += 1u64
+    }
+    assert checked == 9u64 * 27279u64
+}
+
+test "extreme_dc_impulse_and_silence_are_stable" {
+    let hzs: [f32; 2] = [20.0f32, 20000.0f32]
+    let hi: u64 = 0u64
+    while hi < 2u64 {
+        let hz = hzs[hi]
+        let q: f32 = 100.0f32
+        let gain_db: f32 = 24.0f32
+        let effects = Vec.with_capacity<Fx>(7u64)
+        effects.push(Fx.Lowpass { hz: hz, order: 4u8, q: .None })
+        effects.push(Fx.Highpass { hz: hz, order: 4u8, q: .None })
+        effects.push(Fx.Bandpass { hz: hz, q: q })
+        effects.push(Fx.Notch { hz: hz, q: q, harmonics: 1u8 })
+        effects.push(Fx.Peaking { hz: hz, q: q, gain_db: gain_db })
+        effects.push(Fx.LowShelf { hz: hz, q: q, gain_db: gain_db })
+        effects.push(Fx.HighShelf { hz: hz, q: q, gain_db: gain_db })
+        let samples = Vec.with_capacity<f64>(96000u64)
+        let i: u64 = 0u64
+        while i < 96000u64 {
+            let v: f64 = if i == 0u64 {
+                -1.0f64
+            } else if i < 24000u64 {
+                1.0f64
+            } else {
+                0.0f64
+            }
+            samples.push(v)
+            i += 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < effects.len() {
+            let y = dt_render_vec([effects[ei]], samples.view_of())?
+            let yi: u64 = 0u64
+            while yi < y.len() {
+                let v = y[yi]
+                if !(std.f64.is_finite(v)
+                    && !dt_is_subnormal(v)
+                    && std.f64.abs(v) < 100.0f64) {
+                    fail ba_edit.err("unstable sample hz ${hz} fx ${ei} at ${yi}: ${v}")
+                }
+                yi += 1u64
+            }
+            ei += 1u64
+        }
+        hi += 1u64
+    }
+    let samples = Vec.with_capacity<f64>(96000u64)
+    let i: u64 = 0u64
+    while i < 96000u64 {
+        let s: f64 = 0.0f64
+        let nn: u64 = 1u64
+        while nn <= 6u64 {
+            s += dt_sine(i, 60.0f64 * nn.to_f64())
+            nn += 1u64
+        }
+        samples.push(s)
+        i += 1u64
+    }
+    let y = dt_render_vec([Fx.Notch {
+        hz: 60.0f32,
+        q: 8.0f32,
+        harmonics: 6u8,
+    }], samples.view_of())?
+    let j: u64 = 72000u64
+    while j < 96000u64 {
+        if !(std.f64.abs(y[j]) < 0.001f64) {
+            fail ba_edit.err("notch harmonics failed to settle at ${j}: ${y[j]}")
+        }
+        j += 1u64
+    }
+}
+
+test "linked_log_compression_knee_and_time_constants" {
+    let dbs: [f64; 5] = [-30.0f64, -24.0f64, -20.0f64, -16.0f64, -4.0f64]
+    let losses: [f64; 5] = [0.0f64, 0.0f64, 0.75f64, 3.0f64, 12.0f64]
+    let pi: u64 = 0u64
+    while pi < 5u64 {
+        let db = dbs[pi]
+        let loss = losses[pi]
+        let x = dt_linear(db)
+        let chain = Chain.default()
+        let y = chain.render([dt_compressor()], 12000u64, { i => {
+            if i < 12000u64 {
+                .Some([x, x / 4.0f64])
+            } else {
+                .None
+            }
+        } })?
+        let got = 20.0f64 * std.f64.log10(x / y[11999u64][0])
+        if !(std.f64.abs(got - loss) < 1.0e-6f64) {
+            fail ba_edit.err("compressor knee loss ${got} want ${loss}")
+        }
+        if !(y[11999u64][0] == 4.0f64 * y[11999u64][1]) {
+            fail ba_edit.err("compressor channel link mismatch")
+        }
+        pi += 1u64
+    }
+    let samples = Vec.with_capacity<f64>(24000u64)
+    let i: u64 = 0u64
+    while i < 24000u64 {
+        samples.push(if i < 12000u64 { 1.0f64 } else { 0.01f64 })
+        i += 1u64
+    }
+    let y = dt_render_vec([dt_compressor()], samples.view_of())?
+    let a: u64 = 0u64
+    while a < 11999u64 {
+        if !(y[a] > y[a + 1u64]) {
+            fail ba_edit.err("compressor attack not monotonic at ${a}")
+        }
+        a += 1u64
+    }
+    let attack_db = -20.0f64 * std.f64.log10(y[479u64])
+    let want_attack = 15.0f64 * (1.0f64 - std.f64.exp(-1.0f64))
+    if !(std.f64.abs(attack_db - want_attack) < 1.0e-6f64) {
+        fail ba_edit.err("compressor attack constant ${attack_db} want ${want_attack}")
+    }
+    let b: u64 = 13000u64
+    while b < 23999u64 {
+        if !(y[b] < y[b + 1u64]) {
+            fail ba_edit.err("compressor release not monotonic at ${b}")
+        }
+        b += 1u64
+    }
+    let l20400 = -20.0f64 * std.f64.log10(y[20400u64] / 0.01f64)
+    let l18000 = -20.0f64 * std.f64.log10(y[18000u64] / 0.01f64)
+    if !(std.f64.abs(l20400 / l18000 - std.f64.exp(-1.0f64)) < 0.001f64) {
+        fail ba_edit.err("compressor release constant ratio ${l20400 / l18000}")
+    }
+}
+
+test "gate_holds_through_threshold_noise_and_closes" {
+    let samples = Vec.with_capacity<f64>(32000u64)
+    let i: u64 = 0u64
+    while i < 32000u64 {
+        let db: f64 = if i < 4000u64 {
+            -26.0f64
+        } else if i < 16000u64 {
+            -32.0f64 + 2.5f64 * dt_sine(i, 15.0f64)
+        } else {
+            -55.0f64
+        }
+        samples.push(dt_linear(db))
+        i += 1u64
+    }
+    let y = dt_render_vec([dt_gate()], samples.view_of())?
+    let j: u64 = 4000u64
+    while j < 16000u64 {
+        let ratio = y[j] / samples[j]
+        if !(std.f64.abs(ratio - 1.0f64) < 1.0e-6f64) {
+            fail ba_edit.err("gate moved held sample ${j}: ratio ${ratio}")
+        }
+        j += 1u64
+    }
+    if !(y[31999u64] / samples[31999u64] < 0.011f64) {
+        fail ba_edit.err("gate did not close: ${y[31999u64] / samples[31999u64]}")
+    }
+}
+
+test "split_band_deesser_and_soft_ceiling" {
+    let samples = Vec.with_capacity<f64>(48000u64)
+    let i: u64 = 0u64
+    while i < 48000u64 {
+        let base = 0.3f64 * dt_sine(i, 400.0f64)
+        let sibilant = if i >= 12000u64 && i < 36000u64 {
+            0.4f64 * dt_sine(i, 7000.0f64)
+        } else {
+            0.0f64
+        }
+        samples.push(base + sibilant)
+        i += 1u64
+    }
+    let y = dt_render_vec([dt_deesser()], samples.view_of())?
+    let g7 = dt_proj_gain(y.view_of(), samples.view_of(), 7000.0f64)
+    let g400 = dt_proj_gain(y.view_of(), samples.view_of(), 400.0f64)
+    if !(g7 < -9.0f64) {
+        fail ba_edit.err("deesser sibilant gain ${g7} dB")
+    }
+    if !(std.f64.abs(g400) < 0.2f64) {
+        fail ba_edit.err("deesser body gain ${g400} dB")
+    }
+    let tone = Vec.with_capacity<f64>(48000u64)
+    let ti: u64 = 0u64
+    while ti < 48000u64 {
+        tone.push(dt_sine(ti, 1000.0f64))
+        ti += 1u64
+    }
+    let clipped = dt_render_vec([Fx.SoftClip {
+        drive_db: 12.0f32,
+        ceiling_db: -3.0f32,
+    }], tone.view_of())?
+    let ceil = dt_linear(-3.0f64)
+    let ci: u64 = 0u64
+    while ci < clipped.len() {
+        if !(std.f64.abs(clipped[ci]) <= ceil) {
+            fail ba_edit.err("soft clip sample ${ci} exceeded ceiling: ${clipped[ci]}")
+        }
+        ci += 1u64
+    }
+    if !(clipped[1u64] < clipped[2u64] && clipped[2u64] < clipped[3u64]) {
+        fail ba_edit.err("soft clip not monotonic near zero crossing")
+    }
+}
+
+test "stationary_noise_reduction_preserves_voiced_harmonics" {
+    let n: u64 = 144000u64
+    let noisy = Vec.with_capacity<f64>(n)
+    let speech_ref = Vec.with_capacity<f64>(n)
+    let rows = Vec.filled<f64>(12u64, 0.0f64)
+    let seed = 42u32
+    let i: u64 = 0u64
+    while i < n {
+        let row = std.u64.trailing_zeros(i + 1u64)
+        if row < 12u64 {
+            rows[row] = dt_prng_next(mut seed) / 2147483648.0f64
+        }
+        let s = dt_speech(i)
+        speech_ref.push(s)
+        let r1 = dt_prng_next(mut seed) / 2147483648.0f64
+        let rowsum: f64 = 0.0f64
+        let ri: u64 = 0u64
+        while ri < 12u64 {
+            rowsum += rows[ri]
+            ri += 1u64
+        }
+        noisy.push(s + 0.05f64 * r1 + 0.007f64 * rowsum + 0.018f64 * dt_sine(i, 60.0f64))
+        i += 1u64
+    }
+    let y = dt_render_vec([dt_denoise()], noisy.view_of())?
+    let err_noisy = dt_error_sq(noisy.view_of(), speech_ref.view_of())
+    let err_clean = dt_error_sq(y.view_of(), speech_ref.view_of())
+    let improvement = 10.0f64 * std.f64.log10(err_noisy / err_clean)
+    if !(improvement >= 10.0f64) {
+        fail ba_edit.err("denoise improvement ${improvement} dB")
+    }
+    let num: f64 = 0.0f64
+    let den: f64 = 0.0f64
+    let pi: u64 = 0u64
+    while pi < n {
+        num += speech_ref[pi] * y[pi]
+        den += speech_ref[pi] * speech_ref[pi]
+        pi += 1u64
+    }
+    let projection = num / den
+    if !(projection >= 0.95f64 && projection <= 1.05f64) {
+        fail ba_edit.err("denoise projection ${projection}")
+    }
+}
+
+test "all_inserts_are_bit_exact_across_six_disk_checkpoints" {
+    let n: u64 = 144000u64
+    let effects = Vec.with_capacity<Fx>(12u64)
+    effects.push(Fx.Highpass { hz: 20.0f32, order: 4u8, q: .None })
+    effects.push(Fx.Lowpass { hz: 20000.0f32, order: 2u8, q: .None })
+    effects.push(Fx.Bandpass { hz: 1200.0f32, q: 0.3f32 })
+    effects.push(Fx.Notch { hz: 50.0f32, q: 15.0f32, harmonics: 6u8 })
+    effects.push(Fx.Peaking { hz: 500.0f32, q: 1.0f32, gain_db: 2.0f32 })
+    effects.push(Fx.LowShelf { hz: 80.0f32, q: 0.7f32, gain_db: -2.0f32 })
+    effects.push(Fx.HighShelf { hz: 7000.0f32, q: 0.7f32, gain_db: 3.0f32 })
+    effects.push(dt_denoise())
+    effects.push(dt_gate())
+    effects.push(dt_compressor())
+    effects.push(dt_deesser())
+    effects.push(Fx.SoftClip { drive_db: 2.0f32, ceiling_db: -1.0f32 })
+    let stem = ba_edit.mix.Stem.default()
+    stem.id = "fx"
+    stem.samples = n
+    stem.fx = effects
+    let stems = Vec.with_capacity<ba_edit.mix.Stem>(1u64)
+    stems.push(stem)
+    let pcm = Vec.with_capacity<f32>(2u64 * n)
+    let i: u64 = 0u64
+    while i < 2u64 * n {
+        pcm.push((0.6f64 * dt_sine(i, 437.0f64) + 0.2f64 * dt_sine(i, 3499.0f64)).to_f32())
+        i += 1u64
+    }
+    let media = Map.new<str, Vec<f32>>()
+    media.insert("fx", move pcm)
+    let full_state = ba_edit.mix.MixState.default()
+    let full_block = ba_edit.mix.mix_block(stems.view_of(), media, 0u64, n, mut full_state)?
+    let any_loud = false
+    let oi: u64 = 0u64
+    while oi < full_block.pcm.len() {
+        if std.f32.abs(full_block.pcm[oi]) > 0.001f32 {
+            any_loud = true
+        }
+        oi += 1u64
+    }
+    if !any_loud {
+        fail ba_edit.err("full mix unexpectedly silent")
+    }
+    let state = ba_edit.mix.MixState.default()
+    let bi: u64 = 0u64
+    while bi < 6u64 {
+        let split = ba_edit.mix.mix_block(
+            stems.view_of(),
+            media,
+            bi * 24000u64,
+            24000u64,
+            mut state,
+        )?
+        let j: u64 = 0u64
+        while j < split.pcm.len() {
+            let got = split.pcm[j].to_bits()
+            let want = full_block.pcm[bi * 48000u64 + j].to_bits()
+            if got != want {
+                fail ba_edit.err("split bit mismatch block ${bi} sample ${j}: ${got} want ${want}")
+            }
+            j += 1u64
+        }
+        let encoded = ba_edit.j_encode(ba_edit.mix.MixState.to_json(state))
+        let parsed = ba_edit.j_parse(encoded)?
+        let next = ba_edit.mix.MixState.from_json(parsed)?
+        state = next
+        bi += 1u64
+    }
+    let state_json = ba_edit.j_encode(ba_edit.mix.MixState.to_json(state))
+    let full_json = ba_edit.j_encode(ba_edit.mix.MixState.to_json(full_state))
+    if state_json != full_json {
+        fail ba_edit.err("split final state differs from full state")
+    }
+}
+
+test "strict_insert_validation" {
+    let bads = Vec.with_capacity<Fx>(5u64)
+    bads.push(Fx.Highpass { hz: 20.0f32, order: 3u8, q: .None })
+    bads.push(Fx.Lowpass { hz: 24000.0f32, order: 2u8, q: .None })
+    bads.push(Fx.Bandpass { hz: 50.0f32, q: std.f32.NAN })
+    bads.push(Fx.Notch { hz: 4000.0f32, harmonics: 6u8, q: 1.0f32 })
+    bads.push(Fx.SoftClip { drive_db: std.f32.INFINITY, ceiling_db: 0.0f32 })
+    assert dt_validate_ok([dt_denoise()])
+    let bi: u64 = 0u64
+    while bi < bads.len() {
+        assert !dt_validate_ok([bads[bi]])
+        bi += 1u64
+    }
+    assert !dt_validate_ok([dt_denoise(), dt_denoise()])
+    let bad_gate: Result<Fx, ba_edit.Error> = try dt_parse_fx("{\"kind\":\"gate\",\"hz\":50}")
+    assert bad_gate.is_err()
+    let bad_low: Result<Fx, ba_edit.Error> = try dt_parse_fx("{\"kind\":\"lowpass\",\"hz\":50,\"typo\":1}")
+    assert bad_low.is_err()
+}
+
+test "review_compressor_does_not_latch_a_click" {
+    let c = Fx.Compressor {
+        threshold_db: -20.0f32,
+        ratio: 4.0f32,
+        knee_db: 0.0f32,
+        attack_ms: 50.0f32,
+        release_ms: 500.0f32,
+        makeup_db: 0.0f32,
+        detector: Detector.Peak,
+    }
+    let samples = Vec.with_capacity<f64>(12000u64)
+    let i: u64 = 0u64
+    while i < 12000u64 {
+        samples.push(if i < 48u64 { 0.398f64 } else { 0.0891f64 })
+        i += 1u64
+    }
+    let y = dt_render_vec([c], samples.view_of())?
+    let loss6143 = -20.0f64 * std.f64.log10(y[6143u64] / 0.0891f64)
+    if !(loss6143 < 1.2f64) {
+        fail ba_edit.err("compressor latched click: ${loss6143} dB after click")
+    }
+    let k: u64 = 800u64
+    while k < 11999u64 {
+        let a = -20.0f64 * std.f64.log10(y[k] / 0.0891f64)
+        let b = -20.0f64 * std.f64.log10(y[k + 1u64] / 0.0891f64)
+        if !(a >= b) {
+            fail ba_edit.err("compressor release regressed at ${k}: ${a} < ${b}")
+        }
+        k += 1u64
+    }
+}
+
+test "review_deesser_releases_after_sibilant_tick" {
+    let fx = Fx.Deesser {
+        hz: 7000.0f32,
+        q: 2.0f32,
+        threshold_db: -20.0f32,
+        ratio: 6.0f32,
+        max_reduction_db: 18.0f32,
+        attack_ms: 50.0f32,
+        release_ms: 500.0f32,
+    }
+    let chain = Chain.default()
+    let losses = Vec.with_capacity<f64>(15u64)
+    let block: u64 = 0u64
+    while block < 15u64 {
+        let _ = chain.render([fx], 480u64, { i => {
+            let t = block * 480u64 + i
+            let amp = if t < 48u64 { 1.0f64 } else { 0.01f64 }
+            let v = dt_sine(t, 7000.0f64) * amp
+            .Some([v, v])
+        } })?
+        let cj = Chain.to_json(chain)
+        let stages = ba_edit.j_as_arr(ba_edit.j_req(cj, "stages")?)?
+        let red_bits = ba_edit.j_req_u64(stages[0u64], "reduction")?
+        losses.push(std.f64.from_bits(red_bits))
+        block += 1u64
+    }
+    let i: u64 = 2u64
+    while i + 1u64 < losses.len() {
+        if !(losses[i] >= losses[i + 1u64]) {
+            fail ba_edit.err("deesser reduction increased at ${i}")
+        }
+        i += 1u64
+    }
+}
+
+test "review_gate_is_closed_from_first_sample_and_on_reentry" {
+    let gate = Fx.Gate {
+        threshold_db: -30.0f32,
+        ratio: 4.0f32,
+        floor_db: -40.0f32,
+        attack_ms: 2.0f32,
+        hold_ms: 10.0f32,
+        release_ms: 200.0f32,
+        hysteresis_db: 6.0f32,
+    }
+    let stem = ba_edit.mix.Stem.default()
+    stem.id = "room"
+    stem.samples = 1000u64
+    stem.fx.push(gate)
+    let stems = Vec.with_capacity<ba_edit.mix.Stem>(1u64)
+    stems.push(stem)
+    let media = Map.new<str, Vec<f32>>()
+    media.insert("room", Vec.filled<f32>(2000u64, 0.0056234f32))
+    let state = ba_edit.mix.MixState.default()
+    let iter: u64 = 0u64
+    while iter < 2u64 {
+        let block = ba_edit.mix.mix_block(
+            stems.view_of(),
+            media,
+            0u64,
+            1000u64,
+            mut state,
+        )?
+        let pi: u64 = 0u64
+        while pi < block.pcm.len() {
+            let diff = std.f32.abs(block.pcm[pi] - 0.000056234f32)
+            if !(diff < 1.0e-10f32) {
+                fail ba_edit.err("gate not closed at ${pi}: ${block.pcm[pi]}")
+            }
+            pi += 1u64
+        }
+        let _ = ba_edit.mix.mix_block(
+            stems.view_of(),
+            media,
+            1000u64,
+            1u64,
+            mut state,
+        )?
+        iter += 1u64
+    }
+}
+
+test "review_fourth_order_rejects_duplicate_resonance" {
+    let hp = dt_parse_fx("{\"kind\":\"highpass\",\"order\":4,\"hz\":1000,\"q\":100}")?
+    if dt_validate_ok([hp]) {
+        fail ba_edit.err("fourth order highpass accepted q")
+    }
+    let lp = dt_parse_fx("{\"kind\":\"lowpass\",\"order\":4,\"hz\":1000,\"q\":100}")?
+    if dt_validate_ok([lp]) {
+        fail ba_edit.err("fourth order lowpass accepted q")
+    }
+}
+
+test "review_post_fader_overflow_is_rejected" {
+    let stem = ba_edit.mix.Stem.default()
+    stem.id = "loud"
+    stem.samples = 1u64
+    stem.gain_ratio = [64u32, 1u32]
+    stem.gain_db = 36.0f32
+    stem.fx.push(Fx.Peaking {
+        hz: 1000.0f32,
+        q: 1.0f32,
+        gain_db: 0.0f32,
+    })
+    let stems = Vec.with_capacity<ba_edit.mix.Stem>(1u64)
+    stems.push(stem)
+    let pcm = Vec.with_capacity<f32>(2u64)
+    let loud = std.f32.MAX / 4.0f32
+    pcm.push(loud)
+    pcm.push(loud)
+    let media = Map.new<str, Vec<f32>>()
+    media.insert("loud", move pcm)
+    let state = ba_edit.mix.MixState.default()
+    let res: Result<ba_edit.mix.MixBlock, ba_edit.Error> = try ba_edit.mix.mix_block(
+        stems.view_of(),
+        media,
+        0u64,
+        1u64,
+        mut state,
+    )
+    assert res.is_err()
+}
+
+test "review_digital_lead_in_does_not_disable_noise_tracking" {
+    let noise = Vec.with_capacity<f64>(72000u64)
+    let seed = 123u32
+    let ni: u64 = 0u64
+    while ni < 72000u64 {
+        noise.push(dt_prng_next(mut seed) / 214748364800.0f64)
+        ni += 1u64
+    }
+    let leads: [u64; 3] = [24000u64, 512u64, 2048u64]
+    let hi: u64 = 0u64
+    while hi < 3u64 {
+        let lead = leads[hi]
+        let total = lead + noise.len()
+        let signal = Vec.filled<f64>(total, 0.0f64)
+        let si: u64 = 0u64
+        while si < noise.len() {
+            signal[lead + si] = noise[si]
+            si += 1u64
+        }
+        let y = dt_render_vec([dt_denoise()], signal.view_of())?
+        let e_noise: f64 = 0.0f64
+        let e_y: f64 = 0.0f64
+        let k: u64 = 24000u64
+        while k < 72000u64 {
+            e_noise += noise[k] * noise[k]
+            e_y += y[lead + k] * y[lead + k]
+            k += 1u64
+        }
+        let attenuation = 10.0f64 * std.f64.log10(e_noise / e_y)
+        if !(attenuation > 10.0f64) {
+            fail ba_edit.err("lead ${lead}: ${attenuation} dB attenuation")
+        }
+        let chain = Chain.default()
+        let consumed: u64 = 0u64
+        while consumed < y.len() {
+            let remain = y.len() - consumed
+            let n = if remain < 24000u64 { remain } else { 24000u64 }
+            let split = chain.render([dt_denoise()], n, { i => {
+                if consumed + i < signal.len() {
+                    let v = signal[consumed + i]
+                    .Some([v, v])
+                } else {
+                    .None
+                }
+            } })? 
+            let j: u64 = 0u64
+            while j < split.len() {
+                if split[j][0].to_bits() != y[consumed + j].to_bits() {
+                    fail ba_edit.err("lead ${lead} split bits differ at ${consumed + j}")
+                }
+                j += 1u64
+            }
+            let encoded = ba_edit.j_encode(Chain.to_json(chain))
+            let parsed = ba_edit.j_parse(encoded)?
+            let next = Chain.from_json(parsed)?
+            chain = next
+            consumed += n
+        }
+        hi += 1u64
+    }
+}
+
+test "review_silent_history_preserves_isolated_impact" {
+    let firsts: [f64; 2] = [0.0f64, std.f64.pow(2.0f64, -23.0f64)]
+    let fi: u64 = 0u64
+    while fi < 2u64 {
+        let first = firsts[fi]
+        let samples = Vec.filled<f64>(2049u64, 0.0f64)
+        samples[0u64] = first
+        samples[2048u64] = 0.5f64
+        let y = dt_render_vec([dt_denoise()], samples.view_of())?
+        if !(std.f64.abs(y[2048u64] - 0.5f64) < 0.005f64) {
+            fail ba_edit.err("impact ${first} became ${y[2048u64]}")
+        }
+        fi += 1u64
+    }
+}
+
+test "review_voice_after_digital_silence_keeps_attack" {
+    let voice = Vec.with_capacity<f64>(512u64)
+    let i: u64 = 0u64
+    while i < 512u64 {
+        voice.push(0.5f64 * dt_sine(i, 1968.75f64))
+        i += 1u64
+    }
+    let gain = dt_voiced_gain(9728u64, voice.view_of())?
+    if !(std.f64.abs(gain) < 0.25f64) {
+        fail ba_edit.err("voice attack gain ${gain} dB")
+    }
+}
+
+test "review_cold_start_does_not_learn_sustained_vowel" {
+    let voice = Vec.with_capacity<f64>(144000u64)
+    let i: u64 = 0u64
+    while i < 144000u64 {
+        voice.push(0.5f64 * dt_sine(i, 1968.75f64))
+        i += 1u64
+    }
+    let gain = dt_voiced_gain(0u64, voice.view_of())?
+    if !(std.f64.abs(gain) < 0.25f64) {
+        fail ba_edit.err("cold vowel gain ${gain} dB")
+    }
+}
+
+test "review_trimmed_syllable_keeps_first_120_ms" {
+    let voice = Vec.with_capacity<f64>(5760u64)
+    let i: u64 = 0u64
+    while i < 5760u64 {
+        let sum: f64 = 0.0f64
+        let k: u64 = 1u64
+        while k <= 12u64 {
+            let kf = k.to_f64()
+            sum += 0.16f64 * dt_sine(i, 150.0f64 * kf) / kf
+            k += 1u64
+        }
+        let c = std.f64.cos(std.f64.TAU * 2.0f64 * i.to_f64() / 48000.0f64)
+        voice.push(sum * c)
+        i += 1u64
+    }
+    let gain = dt_voiced_gain(0u64, voice.view_of())?
+    if !(std.f64.abs(gain) < 1.0f64) {
+        fail ba_edit.err("trimmed syllable gain ${gain} dB")
+    }
+}

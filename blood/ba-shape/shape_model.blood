@@ -1,0 +1,106 @@
+// Direct geometry entry points for hosts without a script VM.
+namespace ba_shape.model
+
+priv fn mdl_f32_str(x: f32) -> str {
+    let out: str = ""
+    out.push_f32_shortest(x)
+    out
+}
+
+pub fn lathe(profile: [[f32; 2]], segments: u64, closed: bool) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    if !(segments >= 3u64) {
+        fail ba_shape.err("segments is ${segments} | fix: pass 3 or more")
+    }
+    let pts = Vec.with_capacity<[f32; 2]>(profile.len())
+    for i in 0u64..profile.len() {
+        pts.push(profile[i])
+    }
+    ba_shape.solids.revolve(mut pts, segments, closed, 0u64, 0.0f32)?
+}
+
+pub fn sweep(profile: [[f32; 2]], path: [[f32; 3]]) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let args = Vec.with_capacity<ba_shape.Value>(2u64)
+    args.push(ba_shape.Value.vec2_list(profile))
+    args.push(ba_shape.Value.vec3_list(path))
+    ba_shape.sweep.build("sweep", args.view_of(), ba_shape.Value.null())?
+}
+
+pub fn bevel(g: ba_shape.Geometry, width: f32, segments: u64) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let ok = std.f32.is_finite(width) && width > 0.0f32 && segments > 0u64
+    if !ok {
+        let wstr = mdl_f32_str(width)
+        fail ba_shape.err("the bevel has width ${wstr} and ${segments} segments | fix: pass a width above 0 and 1 or more segments")
+    }
+    if ba_shape.round.is_box(g) {
+        let n = segments
+        let a = std.u64.checked_add(n, 1u64) ?? fail ba_shape.err("bevel vertex indices exceed u32")
+        let b = std.u64.checked_add(n, 2u64) ?? fail ba_shape.err("bevel vertex indices exceed u32")
+        let p = std.u64.checked_mul(a, b) ?? fail ba_shape.err("bevel vertex indices exceed u32")
+        let total = std.u64.checked_mul(p, 4u64) ?? fail ba_shape.err("bevel vertex indices exceed u32")
+        if total > std.u32.MAX.to_u64() {
+            fail ba_shape.err("bevel vertex indices exceed u32")
+        }
+        ba_shape.round.rounded(g, width, segments)?
+    } else {
+        ba_shape.edges.apply(g, "all", width, segments)?
+    }
+}
+
+pub fn mirror(g: ba_shape.Geometry, axis: str, about: f32) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let args = Vec.with_capacity<ba_shape.Value>(1u64)
+    args.push(ba_shape.Value.str(axis))
+    let o = ba_shape.Value.obj()
+    o.set("about", ba_shape.Value.f32(about))
+    ba_shape.modify.mirror_pair(g, args.view_of(), o)?
+}
+
+pub fn boolean(a: ba_shape.Geometry, b: ba_shape.Geometry, op: str) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let kind: str = if op == "union" {
+        "add"
+    } else if op == "difference" {
+        "cut"
+    } else if op == "intersect" {
+        "intersect"
+    } else {
+        fail ba_shape.err("boolean \"${op}\" does not exist | fix: use baku.UNION, baku.DIFFERENCE or baku.INTERSECT")
+    }
+    ba_shape.boolean.combine(a, b, kind)?
+}
+
+pub fn subsurf(g: ba_shape.Geometry, levels: u32) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    ba_shape.modifiers.subdivide(g, levels)?
+}
+
+pub fn displace(g: ba_shape.Geometry, strength: f32, scale: f32, depth: u32) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let ok = std.f32.is_finite(strength) && std.f32.is_finite(scale) && scale > 0.0f32
+    if !ok {
+        let sstr = mdl_f32_str(strength)
+        let scstr = mdl_f32_str(scale)
+        fail ba_shape.err("the displacement has strength ${sstr} and scale ${scstr} | fix: pass a finite strength and a scale above 0")
+    }
+    let tex = ba_shape.Value.obj()
+    tex.set("type", ba_shape.Value.str("CLOUDS"))
+    tex.set("noise_scale", ba_shape.Value.f32(scale))
+    tex.set("noise_depth", ba_shape.Value.uint(depth.to_u64()))
+    let m = ba_shape.Value.obj()
+    m.set("type", ba_shape.Value.str("DISPLACE"))
+    m.set("strength", ba_shape.Value.f32(strength))
+    m.set("direction", ba_shape.Value.str("Z"))
+    m.set("mid_level", ba_shape.Value.float(0.5f64))
+    m.set("texture", tex)
+    let doc = ba_shape.Document.new()
+    doc.meshes.push(ba_shape.Object {
+        name: "Surface",
+        transform: ba_shape.Transform.default(),
+        geometry: g.clone(),
+        material: .None,
+    })
+    ba_shape.modifiers.apply(mut doc, "Surface", m)?
+    doc.meshes[0].geometry.clone()
+}
+
+pub fn clearance(a: ba_shape.Geometry, b: ba_shape.Geometry) -> f32 {
+    let (a0, a1) = ba_shape.shape.bounds(a)
+    let (b0, b1) = ba_shape.shape.bounds(b)
+    ba_shape.shape.aabb_gap(a0, a1, b0, b1)
+}

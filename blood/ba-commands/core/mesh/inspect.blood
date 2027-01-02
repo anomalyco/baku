@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.mesh.inspect
+
+@derive(Copy, Eq, Ord)
+priv struct EdgeKey {
+    priv a: u64,
+    priv b: u64,
+}
+
+@derive(Copy)
+priv struct EdgeUse {
+    priv count: u32,
+    priv corners: [u64; 2],
+    priv forward: [bool; 2],
+}
+
+priv struct DisjointSet {
+    priv parent: Vec<u64>,
+    priv size: Vec<u64>,
+}
+
+priv fn DisjointSet.new(n: u64) -> DisjointSet {
+    let parent: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        parent.push(i)
+    }
+    let size: Vec<u64> = Vec.filled<u64>(n, 1u64)
+    DisjointSet { parent: parent, size: size }
+}
+
+priv fn DisjointSet.find(mut d: DisjointSet, start: u64) -> u64 {
+    let x = start
+    while d.parent[x] != x {
+        let p = d.parent[x]
+        let pp = d.parent[p]
+        d.parent[x] = pp
+        x = p
+    }
+    x
+}
+
+priv fn DisjointSet.union(mut d: DisjointSet, a: u64, b: u64) {
+    let ra = d.find(a)
+    let rb = d.find(b)
+    if ra == rb {
+        return
+    }
+    if d.size[ra] < d.size[rb] {
+        let tmp = ra
+        ra = rb
+        rb = tmp
+    }
+    d.parent[rb] = ra
+    let new_size: u64 = std.u64.saturating_add(d.size[ra], d.size[rb])
+    d.size[ra] = new_size
+}
+
+priv fn degenerate_triangle(points: [ba_commands.math.Vec3], face: [u64; 3]) -> bool {
+    let a = points[face[0]]
+    let b = points[face[1]]
+    let c = points[face[2]]
+    let ab = ba_commands.math.Vec3.sub(b, a)
+    let ac = ba_commands.math.Vec3.sub(c, a)
+    let bc = ba_commands.math.Vec3.sub(c, b)
+    let s1 = ba_commands.math.Vec3.dot(ab, ab)
+    let s2 = ba_commands.math.Vec3.dot(ac, ac)
+    let s3 = ba_commands.math.Vec3.dot(bc, bc)
+    let scale_l = std.f64.max(std.f64.max(s1, s2), s3)
+    let normal = ba_commands.math.Vec3.cross(ab, ac)
+    if !ba_commands.math.Vec3.is_finite(normal) {
+        return true
+    }
+    let nlen = ba_commands.math.Vec3.len(normal)
+    nlen <= 64.0 * std.f64.EPSILON * scale_l
+}
+
+priv fn jset_u64(mut o: std.json.Value, k: str, n: u64) {
+    let v = ba_commands.jv.u64_v(n)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn jset_bool(mut o: std.json.Value, k: str, b: bool) {
+    let v = ba_commands.jv.bool_v(b)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn jset_f64(mut o: std.json.Value, k: str, x: f64) {
+    let v = ba_commands.jv.f64_v(x)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+pub fn metrics(points: [ba_commands.math.Vec3], faces: [[u64; 3]]) -> std.json.Value {
+    let vertex_count: u64 = points.len()
+    let face_count: u64 = faces.len()
+    let degenerate: bool = face_count == 0u64
+    let used: Vec<bool> = Vec.filled<bool>(vertex_count, false)
+    let sets: DisjointSet = DisjointSet.new(vertex_count)
+    let edges: std.BTreeMap<EdgeKey, EdgeUse> = std.BTreeMap.new<EdgeKey, EdgeUse>()
+
+    for fi in 0..face_count {
+        let f0: u64 = faces[fi][0]
+        let f1: u64 = faces[fi][1]
+        let f2: u64 = faces[fi][2]
+        if f0 >= vertex_count || f1 >= vertex_count || f2 >= vertex_count {
+            degenerate = true
+            continue
+        }
+        let face: [u64; 3] = [f0, f1, f2]
+        let repeated = f0 == f1 || f1 == f2 || f2 == f0
+        if repeated || degenerate_triangle(points, face) {
+            degenerate = true
+        }
+        used[f0] = true
+        used[f1] = true
+        used[f2] = true
+        sets.union(f0, f1)
+        sets.union(f1, f2)
+
+        let local: [EdgeKey; 3] = [
+            EdgeKey { a: 0u64, b: 0u64 },
+            EdgeKey { a: 0u64, b: 0u64 },
+            EdgeKey { a: 0u64, b: 0u64 },
+        ]
+        let local_count: u64 = 0u64
+        for k in 0..3u64 {
+            let u = face[k]
+            let v = face[(k + 1u64) % 3u64]
+            if u == v {
+                continue
+            }
+            let key = if u < v {
+                EdgeKey { a: u, b: v }
+            } else {
+                EdgeKey { a: v, b: u }
+            }
+            let duplicate: bool = false
+            if local_count > 0u64 {
+                if local[0] == key {
+                    duplicate = true
+                }
+            }
+            if local_count > 1u64 {
+                if local[1] == key {
+                    duplicate = true
+                }
+            }
+            if local_count > 2u64 {
+                if local[2] == key {
+                    duplicate = true
+                }
+            }
+            if duplicate {
+                continue
+            }
+            if local_count < 3u64 {
+                local[local_count] = key
+                local_count = local_count + 1u64
+            }
+            let corner: u64 = fi * 3u64 + k
+            let forward: bool = u < v
+            let existing: Option<EdgeUse> = edges.get_cloned(key)
+            match existing {
+                .None => {
+                    let e = EdgeUse {
+                        count: 1u32,
+                        corners: [corner, 0u64],
+                        forward: [forward, false],
+                    }
+                    edges.insert(move key, move e)
+                },
+                .Some(old) => {
+                    let e: EdgeUse = old
+                    if e.count == 1u32 {
+                        e.corners[1] = corner
+                        e.forward[1] = forward
+                    }
+                    let c64: u64 = e.count.to_u64()
+                    e.count = std.u64.saturating_add(c64, 1u64).to_u32()
+                    edges.insert(move key, move e)
+                },
+            }
+        }
+    }
+
+    let edge_entries = edges.entries_cloned()
+    let edges_len: u64 = edge_entries.len()
+    let boundary_edges: u64 = 0u64
+    let non_manifold_edges: u64 = 0u64
+    let bad_winding: bool = false
+    for ei in 0..edge_entries.len() {
+        let edge: EdgeUse = edge_entries[ei].1
+        if edge.count == 1u32 {
+            boundary_edges += 1u64
+        } else if edge.count == 2u32 {
+            if edge.forward[0] == edge.forward[1] {
+                bad_winding = true
+            }
+        } else {
+            non_manifold_edges += 1u64
+        }
+    }
+
+    let connected_components: u64 = 0u64
+    for i in 0..vertex_count {
+        if used[i] {
+            let root = sets.find(i)
+            if root == i {
+                connected_components += 1u64
+            }
+        }
+    }
+
+    let all_used: bool = true
+    for i in 0..vertex_count {
+        if !used[i] {
+            all_used = false
+        }
+    }
+
+    let pinched: bool = false
+    if !degenerate && boundary_edges == 0u64 && non_manifold_edges == 0u64 && !bad_winding {
+        let corner_count: u64 = face_count * 3u64
+        let opposite: Vec<u64> = Vec.filled<u64>(corner_count, std.u64.MAX)
+        for ei in 0..edge_entries.len() {
+            let edge: EdgeUse = edge_entries[ei].1
+            let c0: u64 = edge.corners[0]
+            let c1: u64 = edge.corners[1]
+            opposite[c0] = c1
+            opposite[c1] = c0
+        }
+        let visited: Vec<bool> = Vec.filled<bool>(corner_count, false)
+        let cycle_at: Vec<bool> = Vec.filled<bool>(vertex_count, false)
+        for start in 0..corner_count {
+            if visited[start] {
+                continue
+            }
+            let vertex = faces[start / 3u64][start % 3u64]
+            if cycle_at[vertex] {
+                pinched = true
+                break
+            }
+            cycle_at[vertex] = true
+            let corner = start
+            loop {
+                visited[corner] = true
+                let across = opposite[corner]
+                if across == std.u64.MAX {
+                    pinched = true
+                    break
+                }
+                let base = across - (across % 3u64)
+                corner = base + ((across % 3u64 + 1u64) % 3u64)
+                if corner == start {
+                    break
+                }
+                if visited[corner] {
+                    pinched = true
+                    break
+                }
+            }
+            if pinched {
+                break
+            }
+        }
+    }
+
+    let watertight = !degenerate
+        && !bad_winding
+        && !pinched
+        && boundary_edges == 0u64
+        && non_manifold_edges == 0u64
+        && all_used
+
+    let genus_val: std.json.Value = if watertight {
+        let chi: i64 = vertex_count.to_i64() - edges_len.to_i64() + face_count.to_i64()
+        let numerator: i64 = 2i64 * connected_components.to_i64() - chi
+        if numerator >= 0i64 && (numerator % 2i64) == 0i64 {
+            ba_commands.jv.i64_v(numerator / 2i64)
+        } else {
+            ba_commands.jv.null_v()
+        }
+    } else {
+        ba_commands.jv.null_v()
+    }
+
+    let bbox_min: [f64; 3] = [
+        std.f64.INFINITY,
+        std.f64.INFINITY,
+        std.f64.INFINITY,
+    ]
+    let bbox_max: [f64; 3] = [
+        std.f64.NEG_INFINITY,
+        std.f64.NEG_INFINITY,
+        std.f64.NEG_INFINITY,
+    ]
+    for i in 0..vertex_count {
+        let arr = ba_commands.math.Vec3.to_arr(points[i])
+        for axis in 0..3u64 {
+            let val = arr[axis]
+            if val < bbox_min[axis] {
+                bbox_min[axis] = val
+            }
+            if val > bbox_max[axis] {
+                bbox_max[axis] = val
+            }
+        }
+    }
+    if vertex_count == 0u64 {
+        bbox_min = [0.0, 0.0, 0.0]
+        bbox_max = [0.0, 0.0, 0.0]
+    }
+
+    let min_vec = ba_commands.math.Vec3.from_arr(bbox_min)
+    let max_vec = ba_commands.math.Vec3.from_arr(bbox_max)
+    let origin = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.add(min_vec, max_vec), 0.5)
+    let six_volume: f64 = 0.0
+    for fi in 0..face_count {
+        let f0: u64 = faces[fi][0]
+        let f1: u64 = faces[fi][1]
+        let f2: u64 = faces[fi][2]
+        if f0 < vertex_count && f1 < vertex_count && f2 < vertex_count {
+            let a = ba_commands.math.Vec3.sub(points[f0], origin)
+            let b = ba_commands.math.Vec3.sub(points[f1], origin)
+            let c = ba_commands.math.Vec3.sub(points[f2], origin)
+            let bc = ba_commands.math.Vec3.cross(b, c)
+            let d = ba_commands.math.Vec3.dot(a, bc)
+            six_volume += d
+        }
+    }
+    let signed_volume: f64 = six_volume / 6.0
+
+    let out = ba_commands.jv.obj()
+    jset_u64(mut out, "vertices", vertex_count)
+    jset_u64(mut out, "triangles", face_count)
+    jset_bool(mut out, "watertight", watertight)
+    jset_u64(mut out, "non_manifold_edges", non_manifold_edges)
+    jset_u64(mut out, "boundary_edges", boundary_edges)
+    jset_u64(mut out, "connected_components", connected_components)
+    ba_commands.jv.set(mut out, "genus", move genus_val)
+    jset_f64(mut out, "signed_volume", signed_volume)
+    let bbox = ba_commands.jv.obj()
+    let min_val = ba_commands.jv.f64_3_v(bbox_min)
+    ba_commands.jv.set(mut bbox, "min", move min_val)
+    let max_val = ba_commands.jv.f64_3_v(bbox_max)
+    ba_commands.jv.set(mut bbox, "max", move max_val)
+    ba_commands.jv.set(mut out, "bbox", move bbox)
+    out
+}
+
+pub fn world_faces(surface: ba_commands.core.geom.capture.Surface) -> Vec<[u64; 3]> {
+    let mirrored = surface.mirrored()
+    let count: u64 = surface.triangles.len()
+    let out: Vec<[u64; 3]> = Vec.with_capacity<[u64; 3]>(count)
+    for i in 0..count {
+        let a: u64 = surface.triangles[i][0].to_u64()
+        let b: u64 = surface.triangles[i][1].to_u64()
+        let c: u64 = surface.triangles[i][2].to_u64()
+        if mirrored {
+            out.push([a, c, b])
+        } else {
+            out.push([a, b, c])
+        }
+    }
+    out
+}
+
+pub fn triangle_faces(
+    surface: ba_commands.core.geom.capture.Surface,
+    base: ba_commands.dom.MeshData,
+) -> Option<Vec<u32>> {
+    let base_vert_count: u64 = base.geom.positions.len()
+    if surface.positions.len() != base_vert_count {
+        return .None
+    }
+    let face_count: u64 = base.geom.face_count()
+    if face_count + 1u64 > base.geom.face_offsets.len() {
+        return .None
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(surface.triangles.len())
+    let corner_of: Vec<u32> = Vec.filled<u32>(base_vert_count, 4294967295u32)
+    for face in 0..face_count {
+        if face > 4294967295u64 {
+            return .None
+        }
+        let tag: u32 = face.to_u32()
+        if tag == 4294967295u32 {
+            return .None
+        }
+        let start_i: i32 = base.geom.face_offsets[face]
+        let end_i: i32 = base.geom.face_offsets[face + 1u64]
+        if start_i < 0i32 || end_i < 0i32 {
+            return .None
+        }
+        let start: u64 = start_i.to_i64().to_u64()
+        let end: u64 = end_i.to_i64().to_u64()
+        if end < start || end > base.geom.corner_verts.len() {
+            return .None
+        }
+        let corners_n: u64 = end - start
+        for ci in start..end {
+            let cvi: i32 = base.geom.corner_verts[ci]
+            if cvi < 0i32 {
+                return .None
+            }
+            let cv: u64 = cvi.to_i64().to_u64()
+            if cv >= base_vert_count {
+                return .None
+            }
+            corner_of[cv] = tag
+        }
+        if corners_n < 2u64 {
+            return .None
+        }
+        let tris_for_face: u64 = corners_n - 2u64
+        for _ in 0..tris_for_face {
+            let t_idx: u64 = out.len()
+            if t_idx >= surface.triangles.len() {
+                return .None
+            }
+            let v0: u64 = surface.triangles[t_idx][0].to_u64()
+            let v1: u64 = surface.triangles[t_idx][1].to_u64()
+            let v2: u64 = surface.triangles[t_idx][2].to_u64()
+            if v0 >= base_vert_count || v1 >= base_vert_count || v2 >= base_vert_count {
+                return .None
+            }
+            if corner_of[v0] != tag || corner_of[v1] != tag || corner_of[v2] != tag {
+                return .None
+            }
+            out.push(tag)
+        }
+    }
+    if out.len() == surface.triangles.len() {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+pub fn handle(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let object_opt = ba_commands.core.support.str_param(params, "object")
+    let object: str = match object_opt {
+        .Some(name) => name,
+        .None => "",
+    }
+    if object.is_empty() {
+        return .Err(ba_commands.core.support.validation("mesh.inspect requires 'object'"))
+    }
+
+    let names: Vec<str> = Vec.new<str>()
+    names.push(object.clone())
+    ba_commands.core.mesh.evaluate.scene_meshes(ctx.engine, names)?
+
+    let flags = ba_commands.core.camera.project_helpers.object_flags(ctx.engine, object)
+    let restore_hv = false
+    let restore_hr = false
+    if flags is .Some(pair) {
+        restore_hv = pair.0
+        restore_hr = pair.1
+    }
+    let hidden_any: bool = restore_hv || restore_hr
+    if hidden_any {
+        ba_commands.core.camera.project_helpers.set_object_hidden(
+            mut ctx.engine,
+            object,
+            false,
+            false,
+        )?
+    }
+
+    let captured = ba_commands.core.geom.capture.capture_surface(ctx.engine, object)
+    if hidden_any {
+        ba_commands.core.camera.project_helpers.set_object_hidden(
+            mut ctx.engine,
+            object,
+            restore_hv,
+            restore_hr,
+        )?
+    }
+    let surface = captured?
+
+    let bad: bool = surface.is_empty()
+    if !bad {
+        for i in 0..surface.positions.len() {
+            if !ba_commands.math.Vec3.is_finite(surface.positions[i]) {
+                bad = true
+                break
+            }
+        }
+    }
+    if bad {
+        return .Err(ba_commands.core.support.validation(
+            "${object}: expected a nonempty finite triangle mesh",
+        ))
+    }
+
+    let faces = world_faces(surface)
+    let out = metrics(surface.positions.view_of(), faces.view_of())
+    let obj_val = ba_commands.jv.str_v(object)
+    ba_commands.jv.set(mut out, "object", move obj_val)
+    .Ok(out)
+}

@@ -1,0 +1,2307 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.remote_bundle
+
+pub struct PackInput {
+    pub script: str
+    pub inline_code: Option<str>
+    pub work_cwd: str
+    pub asset_root: Option<str>
+    pub inputs: Vec<str>
+    pub spec: ba_farm.RemoteRunSpec
+    pub out_path: str
+}
+
+pub struct PackedInputSummary {
+    pub spec: ba_farm.RemoteRunSpec
+    pub bundle_bytes: u64
+    pub file_count: u64
+    pub files: Vec<str>
+}
+
+priv struct CollectedFile {
+    priv rel: str
+    priv source: str
+}
+
+priv struct Collector {
+    priv files: std.BTreeMap<str, CollectedFile>
+}
+
+priv fn Collector.new() -> Collector {
+    Collector { files: std.BTreeMap.new<str, CollectedFile>() }
+}
+
+priv fn Collector.add(mut c: Collector, rel: str, source: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    if !ba_commands.remote_bundle.portable_rel(rel) {
+        let msg = "Non-portable remote bundle path '${rel}'"
+        let hint = "Use a portable relative path without reserved or control characters."
+        return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg).with_hint(hint))
+    }
+    let key = ba_commands.jv.lower(rel)
+    let existing_opt = c.files.get_cloned(key)
+    match existing_opt {
+        .Some(existing) => {
+            let e_canon: Option<str> = match ba_commands.path.physical(existing.source) {
+                .Ok(v) => { .Some(v) }
+                .Err(_) => { .None }
+            }
+            let s_canon: Option<str> = match ba_commands.path.physical(source) {
+                .Ok(v) => { .Some(v) }
+                .Err(_) => { .None }
+            }
+            let same = e_canon == s_canon
+            if same {
+                let existing_rel = existing.rel.clone()
+                return .Ok(existing_rel)
+            }
+            let msg = "Remote bundle path collision at '${rel}' (${existing.source}) and '${source}'"
+            let hint = "Rename one of the colliding files or place them under distinct paths."
+            return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg).with_hint(hint))
+        }
+        .None => {}
+    }
+    let cf = CollectedFile { rel: rel.clone(), source: source.clone() }
+    c.files.insert(move key, move cf)
+    .Ok(rel.clone())
+}
+
+priv fn io_kind_text(e: std.sys.IoError) -> str {
+    ba_commands.jv.io_kind_str(e.kind)
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn trim_ws(s: str) -> str {
+    let n = s.len()
+    let a = 0u64
+    let b = n
+    while a < b && ba_commands.remote_bundle.is_ws_byte(s.byte(a)) {
+        a = a + 1u64
+    }
+    while b > a && ba_commands.remote_bundle.is_ws_byte(s.byte(b - 1u64)) {
+        b = b - 1u64
+    }
+    s[a..b].clone()
+}
+
+priv fn contains_byte(s: str, b: u8) -> bool {
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        if s.byte(i) == b {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn starts_with_byte(s: str, b: u8) -> bool {
+    s.len() > 0u64 && s.byte(0u64) == b
+}
+
+priv fn str_starts_with(s: str, prefix: str) -> bool {
+    let n = s.len()
+    let m = prefix.len()
+    if m > n {
+        return false
+    }
+    let i = 0u64
+    while i < m {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn str_ends_with(s: str, suffix: str) -> bool {
+    let n = s.len()
+    let m = suffix.len()
+    if m > n {
+        return false
+    }
+    let base = n - m
+    let i = 0u64
+    while i < m {
+        if s.byte(base + i) != suffix.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn split_slash(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if s.byte(i) == 47u8 {
+            let part = s[start..i].clone()
+            out.push(move part)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let last = s[start..n].clone()
+    out.push(move last)
+    out
+}
+
+priv fn split_slash_and_backslash(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 47u8 || b == 92u8 {
+            let part = s[start..i].clone()
+            out.push(move part)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let last = s[start..n].clone()
+    out.push(move last)
+    out
+}
+
+priv fn join_parts_slash(parts: [str]) -> str {
+    let out: str = ""
+    let n = parts.len()
+    let i = 0u64
+    while i < n {
+        if i > 0u64 {
+            out.push("/")
+        }
+        out.push(parts[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn replace_backslash(s: str) -> str {
+    let out: str = ""
+    let n = s.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if s.byte(i) == 92u8 {
+            if i > start {
+                out.push(s[start..i])
+            }
+            out.push("/")
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < n {
+        out.push(s[start..n])
+    }
+    out
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let n = s.len()
+    let a = 0u64
+    let b = n
+    while a < b && s.byte(a) == 47u8 {
+        a = a + 1u64
+    }
+    while b > a && s.byte(b - 1u64) == 47u8 {
+        b = b - 1u64
+    }
+    s[a..b].clone()
+}
+
+priv fn rfind_byte(s: str, b: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if s.byte(i) == b {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn utf8_char_len(b: u8) -> u64 {
+    if b < 128u8 {
+        return 1u64
+    }
+    if (b & 224u8) == 192u8 {
+        return 2u64
+    }
+    if (b & 240u8) == 224u8 {
+        return 3u64
+    }
+    if (b & 248u8) == 240u8 {
+        return 4u64
+    }
+    1u64
+}
+
+priv fn blend_block_ty(b: ba_commands.dom.BlendBlock) -> str {
+    if b.code == "VO" {
+        return "Volume"
+    }
+    if b.code == "CF" {
+        return "CacheFile"
+    }
+    if b.code == "MC" {
+        return "MovieClip"
+    }
+    b.code.clone()
+}
+
+priv fn blend_block_ptr_is_null(ptr_opt: Option<u64>) -> bool {
+    match ptr_opt {
+        .Some(v) => { v == 0u64 }
+        .None => { true }
+    }
+}
+
+priv fn path_starts_with(path: str, base: str) -> bool {
+    match ba_commands.path.strip_prefix_path(path, base) {
+        .Some(_) => { true }
+        .None => { false }
+    }
+}
+
+priv fn portable_rel(rel: str) -> bool {
+    if rel.len() == 0u64 {
+        return false
+    }
+    let n = rel.len()
+    if rel.byte(0u64) == 47u8 || rel.byte(0u64) == 92u8 {
+        return false
+    }
+    let i = 0u64
+    while i < n {
+        let b = rel.byte(i)
+        if b < 32u8 || b == 127u8 || b == 58u8 || b == 92u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 124u8 || b == 63u8 || b == 42u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    let parts = ba_commands.remote_bundle.split_slash(rel)
+    let j = 0u64
+    while j < parts.len() {
+        let p = parts[j]
+        if p.len() == 0u64 || p == "." || p == ".." {
+            return false
+        }
+        let last = p.byte(p.len() - 1u64)
+        if last == 46u8 || last == 32u8 {
+            return false
+        }
+        let low = ba_commands.jv.lower(p)
+        if low == "con" || low == "prn" || low == "aux" || low == "nul" {
+            return false
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn map_export_error(err: ba_commands.render_export.policy.ExportError, context: str) -> ba_protocol.CommandError {
+    let reason = err.code.clone()
+    let detail_opt = err.local_detail()
+    let message = match detail_opt.clone() {
+        .Some(d) => { "${context}: ${reason}: ${d}" }
+        .None => { "${context}: ${reason}" }
+    }
+    let hint = if reason == ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT {
+        "Sensitive credential, Baku state, or system paths cannot be shared with remote workers."
+    } else if reason == ba_commands.render_export.policy.MISSING_DATA {
+        "Restore the missing or unreadable asset, then retry."
+    } else {
+        "Resolve the asset path before packing the remote input bundle."
+    }
+    let details = ba_commands.jv.obj()
+    let rv = ba_commands.jv.str_v(reason)
+    ba_commands.jv.set(mut details, "reason", move rv)
+    match detail_opt {
+        .Some(d) => {
+            let dv = ba_commands.jv.str_v(d)
+            ba_commands.jv.set(mut details, "detail", move dv)
+        }
+        .None => {}
+    }
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, message).with_hint(hint).with_details(details)
+}
+
+priv fn asset_outside_root_error(path: str, root: str, context: str) -> ba_protocol.CommandError {
+    let details = ba_commands.jv.obj()
+    let rv = ba_commands.jv.str_v("asset_outside_root")
+    let pv = ba_commands.jv.str_v(path)
+    let rtv = ba_commands.jv.str_v(root)
+    ba_commands.jv.set(mut details, "reason", move rv)
+    ba_commands.jv.set(mut details, "path", move pv)
+    ba_commands.jv.set(mut details, "root", move rtv)
+    let msg = "${context}: '${path}' resolves outside the remote bundle root '${root}'"
+    let hint = "Set BAKU_FARM_ASSET_ROOT (or pass --root) to the project root that contains both the script and every referenced asset, and reference files with paths relative to that root."
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg).with_hint(hint).with_details(details)
+}
+
+priv fn blend_missing_error(context: str, reference: str, blend_rel: str) -> ba_protocol.CommandError {
+    let details = ba_commands.jv.obj()
+    let rv = ba_commands.jv.str_v("missing_data")
+    let refv = ba_commands.jv.str_v(reference)
+    let bv = ba_commands.jv.str_v(blend_rel)
+    ba_commands.jv.set(mut details, "reason", move rv)
+    ba_commands.jv.set(mut details, "reference", move refv)
+    ba_commands.jv.set(mut details, "blend", move bv)
+    let msg = "${context}: referenced file is missing on Home"
+    let hint = "Restore the referenced asset or remove the stale reference before packing the remote bundle."
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg).with_hint(hint).with_details(details)
+}
+
+priv fn normalize_abs(path: str) -> str {
+    ba_commands.path.normalize(path)
+}
+
+priv fn bundle_rel_path(path: str, root: str) -> Option<str> {
+    let rel_opt = ba_commands.path.strip_prefix_path(path, root)
+    let rel = match rel_opt {
+        .Some(r) => { r }
+        .None => { return .None }
+    }
+    let rel_slash = ba_commands.path.to_slash(rel)
+    if rel_slash.len() == 0u64 {
+        return .None
+    }
+    if rel_slash.byte(0u64) == 47u8 {
+        return .None
+    }
+    let parts = ba_commands.remote_bundle.split_slash(rel_slash)
+    let out_parts = Vec.new<str>()
+    let i = 0u64
+    while i < parts.len() {
+        let p = parts[i]
+        if p.len() > 0u64 {
+            if p == "." || p == ".." {
+                return .None
+            }
+            let pc = p.clone()
+            out_parts.push(move pc)
+        }
+        i = i + 1u64
+    }
+    if out_parts.len() == 0u64 {
+        return .None
+    }
+    .Some(ba_commands.remote_bundle.join_parts_slash(out_parts.view_of()))
+}
+
+priv fn relative_cwd_string(work_cwd: str, root: str) -> Result<str, ba_protocol.CommandError> {
+    let rel_opt = ba_commands.path.strip_prefix_path(work_cwd, root)
+    let rel = match rel_opt {
+        .Some(r) => { r }
+        .None => {
+            return .Err(ba_commands.remote_bundle.asset_outside_root_error(work_cwd, root, "Working directory is outside the bundle root"))
+        }
+    }
+    let rel_slash = ba_commands.path.to_slash(rel)
+    let parts = ba_commands.remote_bundle.split_slash(rel_slash)
+    let out_parts = Vec.new<str>()
+    let i = 0u64
+    while i < parts.len() {
+        let p = parts[i]
+        if p.len() == 0u64 || p == "." {
+            i = i + 1u64
+            continue
+        }
+        if p == ".." {
+            return .Err(ba_commands.remote_bundle.asset_outside_root_error(work_cwd, root, "Working directory is not a portable relative path"))
+        }
+        let pc = p.clone()
+        out_parts.push(move pc)
+        i = i + 1u64
+    }
+    .Ok(ba_commands.remote_bundle.join_parts_slash(out_parts.view_of()))
+}
+
+priv fn normalize_bundle_rel(parent: str, tail: str) -> Option<str> {
+    let parent_parts = ba_commands.remote_bundle.split_slash(parent)
+    let parts = Vec.new<str>()
+    let pi = 0u64
+    while pi < parent_parts.len() {
+        let p = parent_parts[pi]
+        if p.len() > 0u64 {
+            let pc = p.clone()
+            parts.push(move pc)
+        }
+        pi = pi + 1u64
+    }
+    let tail_parts = ba_commands.remote_bundle.split_slash_and_backslash(tail)
+    let ti = 0u64
+    while ti < tail_parts.len() {
+        let part = tail_parts[ti]
+        if part.len() == 0u64 || part == "." {
+            ti = ti + 1u64
+            continue
+        }
+        if part == ".." {
+            if parts.len() == 0u64 {
+                return .None
+            }
+            let pop_idx = parts.len() - 1u64
+            let _ = parts[pop_idx]
+            parts.truncate(pop_idx)
+            ti = ti + 1u64
+            continue
+        }
+        if ba_commands.remote_bundle.contains_byte(part, 0u8) || ba_commands.remote_bundle.contains_byte(part, 58u8) {
+            return .None
+        }
+        let pc = part.clone()
+        parts.push(move pc)
+        ti = ti + 1u64
+    }
+    if parts.len() == 0u64 {
+        return .None
+    }
+    .Some(ba_commands.remote_bundle.join_parts_slash(parts.view_of()))
+}
+
+priv fn common_ancestor(a: str, b: str) -> str {
+    let aslash = ba_commands.path.to_slash(a)
+    let bslash = ba_commands.path.to_slash(b)
+    let pa = ba_commands.remote_bundle.split_slash(aslash)
+    let pb = ba_commands.remote_bundle.split_slash(bslash)
+    let n = pa.len()
+    if pb.len() < n {
+        n = pb.len()
+    }
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < n {
+        if pa[i] == pb[i] {
+            let pc = pa[i].clone()
+            out.push(move pc)
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    if out.len() == 0u64 {
+        return ""
+    }
+    if out.len() == 1u64 && out[0u64].len() == 0u64 {
+        return "/"
+    }
+    ba_commands.remote_bundle.join_parts_slash(out.view_of())
+}
+
+priv fn env_home(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => { .Some(v) }
+        .None => { .None }
+    }
+}
+
+priv fn safe_common_root(root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !ba_commands.path.is_abs(root) {
+        return false
+    }
+    let p1 = match ba_commands.path.parent(root) {
+        .Some(p) => { p }
+        .None => { return false }
+    }
+    let p2 = ba_commands.path.parent(p1)
+    match p2 {
+        .None => { return false }
+        .Some(_) => {}
+    }
+    let home_opt = ba_commands.remote_bundle.env_home("HOME")
+    match home_opt {
+        .Some(home) => {
+            let hc_opt = ba_commands.path.physical(home)
+            match hc_opt {
+                .Ok(hc) => {
+                    if root == hc {
+                        return false
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+    let up_opt = ba_commands.remote_bundle.env_home("USERPROFILE")
+    match up_opt {
+        .Some(home) => {
+            let hc_opt = ba_commands.path.physical(home)
+            match hc_opt {
+                .Ok(hc) => {
+                    if root == hc {
+                        return false
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+    true
+}
+
+priv fn extract_string_literals(source: str) -> Vec<str> {
+    let chars_len = source.len()
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < chars_len {
+        let c = source.byte(i)
+        if c == 47u8 && i + 1u64 < chars_len && source.byte(i + 1u64) == 47u8 {
+            i = i + 2u64
+            while i < chars_len && source.byte(i) != 10u8 {
+                i = i + 1u64
+            }
+            continue
+        }
+        if c == 47u8 && i + 1u64 < chars_len && source.byte(i + 1u64) == 42u8 {
+            i = i + 2u64
+            while i + 1u64 < chars_len && !(source.byte(i) == 42u8 && source.byte(i + 1u64) == 47u8) {
+                i = i + 1u64
+            }
+            if i + 1u64 < chars_len {
+                i = i + 2u64
+            } else {
+                i = chars_len
+            }
+            continue
+        }
+        if c == 34u8 {
+            i = i + 1u64
+            let s: str = ""
+            let run_start = i
+            let closed = false
+            while i < chars_len {
+                let ch = source.byte(i)
+                if ch == 92u8 && i + 1u64 < chars_len {
+                    if i > run_start {
+                        s.push(source[run_start..i])
+                    }
+                    let next = source.byte(i + 1u64)
+                    if next == 110u8 {
+                        s.push("\n")
+                    } else if next == 114u8 {
+                        s.push("\r")
+                    } else if next == 116u8 {
+                        s.push("\t")
+                    } else if next == 34u8 {
+                        s.push("\"")
+                    } else if next == 92u8 {
+                        s.push("\\")
+                    } else {
+                        let next_len = ba_commands.remote_bundle.utf8_char_len(next)
+                        let end = i + 1u64 + next_len
+                        if end <= chars_len {
+                            s.push(source[i + 1u64..end])
+                        }
+                    }
+                    let next_len = ba_commands.remote_bundle.utf8_char_len(next)
+                    i = i + 1u64 + next_len
+                    run_start = i
+                    continue
+                }
+                if ch == 34u8 {
+                    if i > run_start {
+                        s.push(source[run_start..i])
+                    }
+                    i = i + 1u64
+                    closed = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !closed && i > run_start {
+                s.push(source[run_start..i])
+            }
+            out.push(move s)
+            continue
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn collect_use_packages(source: str, mut out: Vec<str>) {
+    let n = source.len()
+    let start = 0u64
+    let i = 0u64
+    while i <= n {
+        let at_end = i == n
+        let is_nl = if at_end { true } else { source.byte(i) == 10u8 }
+        if is_nl {
+            let raw_line = source[start..i].clone()
+            let trimmed = ba_commands.remote_bundle.trim_ws(raw_line)
+            if ba_commands.remote_bundle.str_starts_with(trimmed, "use ") {
+                let rest_owned = trimmed[4u64..].clone()
+                let rest = ba_commands.remote_bundle.trim_ws(rest_owned)
+                let rn = rest.len()
+                let j = 0u64
+                while j < rn {
+                    let b = rest.byte(j)
+                    if ba_commands.remote_bundle.is_ws_byte(b) || b == 123u8 || b == 59u8 || b == 44u8 || b == 40u8 {
+                        break
+                    }
+                    j = j + 1u64
+                }
+                if j > 0u64 {
+                    let token = rest[0u64..j].clone()
+                    if token != "baku" && !ba_commands.jv.contains_str(out.view_of(), token) {
+                        let tc = token.clone()
+                        out.push(move tc)
+                    }
+                }
+            }
+            start = i + 1u64
+        }
+        if at_end {
+            break
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn is_skippable_literal(value: str) -> bool {
+    if value.len() == 0u64 {
+        return true
+    }
+    let trimmed = ba_commands.remote_bundle.trim_ws(value)
+    if trimmed.len() == 0u64 {
+        return true
+    }
+    if ba_commands.remote_bundle.contains_byte(value, 0u8) {
+        return true
+    }
+    let lower = ba_commands.jv.lower(value)
+    if ba_commands.remote_bundle.str_starts_with(lower, "http://") || ba_commands.remote_bundle.str_starts_with(lower, "https://") {
+        return true
+    }
+    false
+}
+
+priv fn is_skipped_dir_component(name: str) -> bool {
+    if name.len() == 0u64 {
+        return true
+    }
+    if name.byte(0u64) == 46u8 {
+        return true
+    }
+    name == "target" || name == "node_modules" || name == "__pycache__" || name == "_inputs" || name == "_script"
+}
+
+priv fn logical_in_root_rel(candidate: str, root: str) -> Option<str> needs { std.sys.Fs } {
+    let parent = match ba_commands.path.parent(candidate) {
+        .Some(p) => { p }
+        .None => { return .None }
+    }
+    let name = match ba_commands.path.file_name(candidate) {
+        .Some(n) => { n }
+        .None => { return .None }
+    }
+    let canon_parent = match ba_commands.path.physical(parent) {
+        .Ok(p) => { p }
+        .Err(_) => { return .None }
+    }
+    let logical = ba_commands.path.join(canon_parent, name)
+    ba_commands.remote_bundle.bundle_rel_path(logical, root)
+}
+
+priv fn include_existing_file(
+    candidate: str,
+    root: str,
+    mut collector: Collector,
+    context: str,
+) -> Result<bool, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    if !ba_commands.path.is_file(candidate) {
+        return .Ok(false)
+    }
+    let checked = match ba_commands.render_export.policy.check_home_asset(candidate, true) {
+        .Ok(v) => { v }
+        .Err(e) => { return .Err(ba_commands.remote_bundle.map_export_error(e, context)) }
+    }
+    if !ba_commands.remote_bundle.path_starts_with(checked, root) {
+        return .Err(ba_commands.remote_bundle.asset_outside_root_error(candidate, root, context))
+    }
+    let rel = match ba_commands.remote_bundle.logical_in_root_rel(candidate, root) {
+        .Some(r) => { r }
+        .None => {
+            match ba_commands.remote_bundle.bundle_rel_path(checked, root) {
+                .Some(r) => { r }
+                .None => { return .Err(ba_commands.remote_bundle.asset_outside_root_error(candidate, root, context)) }
+            }
+        }
+    }
+    let _added = collector.add(rel, checked)?
+    .Ok(true)
+}
+
+priv fn include_existing_dir(
+    candidate: str,
+    root: str,
+    mut collector: Collector,
+    context: str,
+    explicit: bool,
+) -> Result<bool, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    if !ba_commands.path.is_dir(candidate) {
+        return .Ok(false)
+    }
+    let checked = match ba_commands.render_export.policy.check_home_asset(candidate, false) {
+        .Ok(v) => { v }
+        .Err(e) => { return .Err(ba_commands.remote_bundle.map_export_error(e, context)) }
+    }
+    let rel_dir = match ba_commands.remote_bundle.bundle_rel_path(checked, root) {
+        .Some(r) => { r }
+        .None => {
+            if explicit {
+                return .Err(ba_commands.remote_bundle.asset_outside_root_error(candidate, root, context))
+            }
+            return .Ok(false)
+        }
+    }
+    if !explicit {
+        let dir_parts = ba_commands.remote_bundle.split_slash(rel_dir)
+        let di = 0u64
+        while di < dir_parts.len() {
+            if ba_commands.remote_bundle.is_skipped_dir_component(dir_parts[di]) {
+                return .Ok(false)
+            }
+            di = di + 1u64
+        }
+    }
+    let stack = Vec.new<str>()
+    let checked_copy = checked.clone()
+    stack.push(move checked_copy)
+    let added = false
+    while stack.len() > 0u64 {
+        let top_idx = stack.len() - 1u64
+        let dir = stack[top_idx].clone()
+        stack.truncate(top_idx)
+        let entries_res = ba_commands.path.list_dir(dir)
+        let entries = match entries_res {
+            .Ok(e) => { e }
+            .Err(_) => {
+                if explicit {
+                    return .Err(ba_protocol.CommandError.new(
+                        ba_protocol.ErrorCode.InvalidState,
+                        "${context}: could not read directory '${dir}'",
+                    ))
+                }
+                continue
+            }
+        }
+        let children = Vec.new<str>()
+        let ei = 0u64
+        while ei < entries.len() {
+            let name_str = entries[ei].name.clone()
+            let skip_dot = name_str.len() > 0u64 && name_str.byte(0u64) == 46u8
+            if skip_dot {
+                ei = ei + 1u64
+                continue
+            }
+            if !explicit && ba_commands.remote_bundle.is_skipped_dir_component(name_str) {
+                ei = ei + 1u64
+                continue
+            }
+            let child = ba_commands.path.join(dir, name_str)
+            children.push(move child)
+            ei = ei + 1u64
+        }
+        ba_commands.jv.sort_strs(mut children)
+        let ci = 0u64
+        while ci < children.len() {
+            let child = children[ci].clone()
+            let sym_res = ba_commands.path.stat_nofollow(child)
+            let sym = match sym_res {
+                .Ok(s) => { s }
+                .Err(_) => {
+                    ci = ci + 1u64
+                    continue
+                }
+            }
+            let is_link = sym.kind is .Symlink
+            if is_link {
+                let target_res = ba_commands.path.stat_follow(child)
+                let target_ok = false
+                let target_is_file = false
+                let target_is_dir = false
+                match target_res {
+                    .Ok(ts) => {
+                        target_ok = true
+                        if ts.kind is .File {
+                            target_is_file = true
+                        } else if ts.kind is .Dir {
+                            target_is_dir = true
+                        }
+                    }
+                    .Err(_) => {
+                        if explicit {
+                            let ce = ba_commands.render_export.policy.check_home_asset(child, true)
+                            match ce {
+                                .Err(e) => { return .Err(ba_commands.remote_bundle.map_export_error(e, context)) }
+                                .Ok(_) => {
+                                    return .Err(ba_protocol.CommandError.new(
+                                        ba_protocol.ErrorCode.InvalidState,
+                                        "${context}: could not inspect symlink '${child}'",
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                }
+                if !target_ok {
+                    ci = ci + 1u64
+                    continue
+                }
+                if target_is_file {
+                    let checked_file = match ba_commands.render_export.policy.check_home_asset(child, true) {
+                        .Ok(v) => { v }
+                        .Err(e) => { return .Err(ba_commands.remote_bundle.map_export_error(e, context)) }
+                    }
+                    if !ba_commands.remote_bundle.path_starts_with(checked_file, root) {
+                        return .Err(ba_commands.remote_bundle.asset_outside_root_error(child, root, context))
+                    }
+                    let rel = match ba_commands.remote_bundle.logical_in_root_rel(child, root) {
+                        .Some(r) => { r }
+                        .None => {
+                            match ba_commands.remote_bundle.bundle_rel_path(checked_file, root) {
+                                .Some(r) => { r }
+                                .None => { return .Err(ba_commands.remote_bundle.asset_outside_root_error(child, root, context)) }
+                            }
+                        }
+                    }
+                    let _added = collector.add(rel, checked_file)?
+                    added = true
+                    ci = ci + 1u64
+                    continue
+                }
+                if target_is_dir {
+                    let checked_dir = match ba_commands.render_export.policy.check_home_asset(child, false) {
+                        .Ok(v) => { v }
+                        .Err(e) => { return .Err(ba_commands.remote_bundle.map_export_error(e, context)) }
+                    }
+                    if !ba_commands.remote_bundle.path_starts_with(checked_dir, root) {
+                        return .Err(ba_commands.remote_bundle.asset_outside_root_error(child, root, context))
+                    }
+                    ci = ci + 1u64
+                    continue
+                }
+                ci = ci + 1u64
+                continue
+            }
+            if sym.kind is .Dir {
+                let cc = child.clone()
+                stack.push(move cc)
+            } else if sym.kind is .File {
+                if sym.len > 0u64 {
+                    let checked_file = match ba_commands.render_export.policy.check_home_asset(child, true) {
+                        .Ok(v) => { v }
+                        .Err(e) => { return .Err(ba_commands.remote_bundle.map_export_error(e, context)) }
+                    }
+                    let rel_opt = ba_commands.remote_bundle.bundle_rel_path(checked_file, root)
+                    match rel_opt {
+                        .Some(rel) => {
+                            let _added = collector.add(rel, checked_file)?
+                            added = true
+                        }
+                        .None => {
+                            if explicit {
+                                return .Err(ba_commands.remote_bundle.asset_outside_root_error(child, root, context))
+                            }
+                        }
+                    }
+                }
+            }
+            ci = ci + 1u64
+        }
+    }
+    .Ok(added)
+}
+
+priv fn extract_interpolated_dir_candidates(literal: str) -> Vec<str> {
+    let raw = if literal.len() >= 2u64 && literal.byte(0u64) == 47u8 && literal.byte(1u64) == 47u8 {
+        literal[2u64..].clone()
+    } else {
+        literal.clone()
+    }
+    let n = raw.len()
+    let parts = Vec.new<str>()
+    let cur: str = ""
+    let i = 0u64
+    let had_placeholder = false
+    while i < n {
+        let b = raw.byte(i)
+        let is_dollar_brace = b == 36u8 && i + 1u64 < n && raw.byte(i + 1u64) == 123u8
+        let is_brace = b == 123u8
+        if is_dollar_brace || is_brace {
+            let piece = cur.clone()
+            parts.push(move piece)
+            cur = ""
+            had_placeholder = true
+            if is_dollar_brace {
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            }
+            let depth = 1u64
+            while i < n && depth > 0u64 {
+                let bb = raw.byte(i)
+                if bb == 123u8 {
+                    depth = depth + 1u64
+                } else if bb == 125u8 {
+                    depth = depth - 1u64
+                }
+                i = i + 1u64
+            }
+            continue
+        }
+        let clen = ba_commands.remote_bundle.utf8_char_len(b)
+        let end = i + clen
+        if end <= n {
+            cur.push(raw[i..end])
+        }
+        i = end
+    }
+    let last_piece = cur.clone()
+    parts.push(move last_piece)
+    if !had_placeholder {
+        return Vec.new<str>()
+    }
+    let out = Vec.new<str>()
+    let idx = 0u64
+    while idx < parts.len() {
+        let norm = ba_commands.remote_bundle.replace_backslash(parts[idx])
+        if idx == 0u64 {
+            let slash_opt = ba_commands.remote_bundle.rfind_byte(norm, 47u8)
+            match slash_opt {
+                .Some(slash) => {
+                    let slice = norm[0u64..slash].clone()
+                    let cand = ba_commands.remote_bundle.trim_slashes(slice)
+                    if cand.len() > 0u64 && cand != "." && cand != ".." {
+                        out.push(move cand)
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            if norm.len() > 0u64 && norm.byte(0u64) == 47u8 {
+                let slash_opt = ba_commands.remote_bundle.rfind_byte(norm, 47u8)
+                match slash_opt {
+                    .Some(last) => {
+                        if last > 0u64 {
+                            let slice = norm[1u64..last].clone()
+                            let cand = ba_commands.remote_bundle.trim_slashes(slice)
+                            if cand.len() > 0u64 && cand != "." && cand != ".." {
+                                out.push(move cand)
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        idx = idx + 1u64
+    }
+    out
+}
+
+priv fn scan_bases(work_cwd: str, entry_dir: Option<str>, root: str) -> Vec<str> {
+    let bases = Vec.new<str>()
+    let wd = work_cwd.clone()
+    bases.push(move wd)
+    match entry_dir {
+        .Some(d) => {
+            if d != work_cwd {
+                let dc = d.clone()
+                bases.push(move dc)
+            }
+        }
+        .None => {}
+    }
+    if root != work_cwd {
+        let rc = root.clone()
+        bases.push(move rc)
+    }
+    bases
+}
+
+priv fn scan_literal(
+    literal: str,
+    work_cwd: str,
+    entry_dir: Option<str>,
+    root: str,
+    mut collector: Collector,
+    allow_bare_dir: bool,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    if ba_commands.remote_bundle.is_skippable_literal(literal) || literal == "/dev/null" {
+        return .Ok(())
+    }
+    let bases = ba_commands.remote_bundle.scan_bases(work_cwd, entry_dir, root)
+    if ba_commands.remote_bundle.contains_byte(literal, 123u8) {
+        let cands = ba_commands.remote_bundle.extract_interpolated_dir_candidates(literal)
+        let ci = 0u64
+        while ci < cands.len() {
+            let cand = cands[ci]
+            let bi = 0u64
+            while bi < bases.len() {
+                let joined = ba_commands.path.join(bases[bi], cand)
+                let abs = ba_commands.remote_bundle.normalize_abs(joined)
+                let _ = ba_commands.remote_bundle.include_existing_dir(abs, root, mut collector, "Blood script asset directory", false)?
+                bi = bi + 1u64
+            }
+            ci = ci + 1u64
+        }
+        return .Ok(())
+    }
+    if literal.len() >= 2u64 && literal.byte(0u64) == 47u8 && literal.byte(1u64) == 47u8 {
+        let rest = literal[2u64..].clone()
+        if rest.len() == 0u64 || rest.byte(0u64) == 47u8 || rest.byte(0u64) == 92u8 {
+            return .Ok(())
+        }
+        let bi = 0u64
+        while bi < bases.len() {
+            let joined = ba_commands.path.join(bases[bi], rest)
+            let candidate = ba_commands.remote_bundle.normalize_abs(joined)
+            let added_file = ba_commands.remote_bundle.include_existing_file(candidate, root, mut collector, "Blood script asset reference")?
+            if !added_file {
+                let _ = ba_commands.remote_bundle.include_existing_dir(candidate, root, mut collector, "Blood script asset directory", false)?
+            }
+            bi = bi + 1u64
+        }
+        return .Ok(())
+    }
+    if ba_commands.path.is_abs(literal) {
+        if ba_commands.path.is_file(literal) {
+            let details = ba_commands.jv.obj()
+            let rv = ba_commands.jv.str_v("absolute_script_path")
+            let pv = ba_commands.jv.str_v(literal)
+            ba_commands.jv.set(mut details, "reason", move rv)
+            ba_commands.jv.set(mut details, "path", move pv)
+            let msg = "Blood script references absolute path '${literal}'; that host path will not exist on remote workers."
+            let hint = "Use a path relative to --root (BAKU_FARM_ASSET_ROOT), or pass the file with --in <path> so it is bundled and placed under _inputs/."
+            return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg).with_hint(hint).with_details(details))
+        }
+        let norm = ba_commands.remote_bundle.replace_backslash(literal)
+        if norm.len() > 2u64 && norm.byte(0u64) == 47u8 && norm.byte(norm.len() - 1u64) == 47u8 {
+            let trimmed = ba_commands.remote_bundle.trim_slashes(norm)
+            if trimmed.len() > 0u64 && !ba_commands.path.is_abs(trimmed) {
+                let bi = 0u64
+                while bi < bases.len() {
+                    let joined = ba_commands.path.join(bases[bi], trimmed)
+                    let candidate = ba_commands.remote_bundle.normalize_abs(joined)
+                    let _ = ba_commands.remote_bundle.include_existing_dir(candidate, root, mut collector, "Blood script asset directory", false)?
+                    bi = bi + 1u64
+                }
+            }
+        }
+        return .Ok(())
+    }
+    let has_path_sep = ba_commands.remote_bundle.contains_byte(literal, 47u8) || ba_commands.remote_bundle.contains_byte(literal, 92u8)
+    if !has_path_sep && !ba_commands.remote_bundle.contains_byte(literal, 46u8) && !allow_bare_dir {
+        return .Ok(())
+    }
+    let bi = 0u64
+    while bi < bases.len() {
+        let joined = ba_commands.path.join(bases[bi], literal)
+        let candidate = ba_commands.remote_bundle.normalize_abs(joined)
+        let added_file = ba_commands.remote_bundle.include_existing_file(candidate, root, mut collector, "Blood script asset reference")?
+        if !added_file && (has_path_sep || allow_bare_dir) {
+            let _ = ba_commands.remote_bundle.include_existing_dir(candidate, root, mut collector, "Blood script asset directory", false)?
+        }
+        bi = bi + 1u64
+    }
+    .Ok(())
+}
+
+priv fn discover_manifests(roots: [str], project: Option<str>) -> (Vec<ba_commands.svc.types.ExtManifest>, Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let projects = Vec.new<str>()
+    let i = 0u64
+    while i < roots.len() {
+        projects.push(roots[i].clone())
+        i = i + 1u64
+    }
+    match project {
+        .Some(p) => if p.len() > 0u64 { projects.push(p.clone()) },
+        .None => {},
+    }
+    let manifests = ba_commands.farm_abi.discover_ext_manifests_local(projects.view_of())
+    let notes = Vec.new<str>()
+    (manifests, notes)
+}
+
+priv fn blend_external_refs(path: str) -> Result<Vec<str>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let bytes = match ba_commands.path.read_bytes(path) {
+        .Ok(b) => { b }
+        .Err(e) => {
+            return .Err(ba_protocol.CommandError.new(
+                ba_protocol.ErrorCode.InvalidState,
+                "Could not read .blend asset ${path}: ${ba_commands.remote_bundle.io_kind_text(e)}",
+            ))
+        }
+    }
+    let blend_res = ba_commands.dom.parse_blend_bytes(bytes.view_of())
+    let blend = match blend_res {
+        .Ok(b) => { b }
+        .Err(e) => {
+            return .Err(ba_protocol.CommandError.new(
+                ba_protocol.ErrorCode.InvalidState,
+                "Could not inspect .blend asset ${path}: ${e}",
+            ))
+        }
+    }
+    let refs = rbs_scan_external_refs(blend.raw.view_of(), blend.pointer_size.to_u64(), blend.little_endian)
+    .Ok(refs)
+}
+
+priv fn rbs_pow256(exp: u64) -> u64 {
+    let r = 1u64
+    let i = 0u64
+    while i < exp {
+        r = r * 256u64
+        i = i + 1u64
+    }
+    r
+}
+
+priv fn rbs_rd_u64(raw: [u8], at: u64, n: u64, little: bool) -> u64 {
+    let v = 0u64
+    let i = 0u64
+    if little {
+        while i < n {
+            let b = raw[at + i].to_u64()
+            v = v + b * rbs_pow256(i)
+            i = i + 1u64
+        }
+    } else {
+        while i < n {
+            let b = raw[at + i].to_u64()
+            v = v * 256u64 + b
+            i = i + 1u64
+        }
+    }
+    v
+}
+
+priv fn rbs_align_up(v: u64, a: u64) -> u64 {
+    if a <= 1u64 {
+        return v
+    }
+    let rem = v % a
+    if rem == 0u64 {
+        return v
+    }
+    v + (a - rem)
+}
+
+priv fn rbs_align4(v: u64) -> u64 {
+    rbs_align_up(v, 4u64)
+}
+
+priv fn rbs_tag_at(raw: [u8], at: u64) -> u64 {
+    raw[at].to_u64() + raw[at + 1u64].to_u64() * 256u64 + raw[at + 2u64].to_u64() * 65536u64 + raw[at + 3u64].to_u64() * 16777216u64
+}
+
+priv fn rbs_read_cstr(raw: [u8], at: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = raw.len()
+    let i = at
+    while i < n && raw[i] != 0u8 {
+        out.push_byte(raw[i])
+        i = i + 1u64
+    }
+    out.into_str() ?? ""
+}
+
+priv fn rbs_read_cstr_limit(raw: [u8], at: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = if end < raw.len() { end } else { raw.len() }
+    let i = at
+    while i < n && raw[i] != 0u8 {
+        out.push_byte(raw[i])
+        i = i + 1u64
+    }
+    out.into_str() ?? ""
+}
+
+priv fn rbs_name_matches(name: str, target: str) -> bool {
+    let st = 0u64
+    if name.len() > 0u64 && name.byte(0u64) == 42u8 {
+        st = 1u64
+    }
+    let end = st
+    while end < name.len() && name.byte(end) != 91u8 {
+        end = end + 1u64
+    }
+    if end - st != target.len() {
+        return false
+    }
+    let i = 0u64
+    while i < target.len() {
+        if name.byte(st + i) != target.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn rbs_array_len(name: str) -> u64 {
+    let n = name.len()
+    let i = 0u64
+    let found = false
+    while i < n {
+        if name.byte(i) == 91u8 {
+            found = true
+            i = i + 1u64
+            break
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return 1u64
+    }
+    let v = 0u64
+    while i < n && name.byte(i) != 93u8 {
+        let c = name.byte(i).to_u64()
+        if c >= 48u64 && c <= 57u64 {
+            v = v * 10u64 + (c - 48u64)
+        }
+        i = i + 1u64
+    }
+    if v == 0u64 { 1u64 } else { v }
+}
+
+priv fn rbs_field_is_pointer(tname: str, fname: str) -> bool {
+    if tname.len() > 0u64 && tname.byte(0u64) == 42u8 {
+        return true
+    }
+    if fname.len() > 0u64 && fname.byte(0u64) == 42u8 {
+        return true
+    }
+    false
+}
+
+priv fn rbs_is_scalar_type(tname: str) -> bool {
+    if tname == "char" || tname == "uchar" || tname == "int8_t" || tname == "uint8_t" { return true }
+    if tname == "short" || tname == "ushort" || tname == "int16_t" || tname == "uint16_t" { return true }
+    if tname == "int" || tname == "uint" || tname == "float" || tname == "int32_t" || tname == "uint32_t" { return true }
+    if tname == "double" || tname == "long" || tname == "ulong" || tname == "int64_t" || tname == "uint64_t" { return true }
+    if tname == "bool" { return true }
+    false
+}
+
+priv fn rbs_scalar_align(tname: str, ptr_size: u64) -> u64 {
+    if tname == "char" || tname == "uchar" || tname == "int8_t" || tname == "uint8_t" || tname == "bool" { return 1u64 }
+    if tname == "short" || tname == "ushort" || tname == "int16_t" || tname == "uint16_t" { return 2u64 }
+    if tname == "int" || tname == "uint" || tname == "float" || tname == "int32_t" || tname == "uint32_t" { return 4u64 }
+    if ptr_size > 4u64 { 8u64 } else { 4u64 }
+}
+
+priv fn rbs_ptr_align(ptr_size: u64) -> u64 {
+    if ptr_size > 4u64 { 8u64 } else { 4u64 }
+}
+
+struct RbsSdnaField {
+    type_idx: u64
+    name_idx: u64
+}
+
+struct RbsSdnaStruct {
+    type_idx: u64
+    fields: Vec<RbsSdnaField>
+}
+
+struct RbsRawBlock {
+    tag: u64
+    data_off: u64
+    data_len: u64
+    sdna: u64
+}
+
+priv fn rbs_parse_sdna(
+    raw: [u8],
+    start: u64,
+    end: u64,
+    little: bool,
+    mut names: Vec<str>,
+    mut types: Vec<str>,
+    mut tlens: Vec<u64>,
+    mut structs: Vec<RbsSdnaStruct>,
+) {
+    if start + 4u64 > end {
+        return
+    }
+    let p = start + 4u64
+    if p + 8u64 <= end {
+        let count = rbs_rd_u64(raw, p + 4u64, 4u64, little)
+        let q = p + 8u64
+        let i = 0u64
+        while i < count {
+            let s = rbs_read_cstr(raw, q)
+            let sl = s.len()
+            names.push(move s)
+            q = q + sl + 1u64
+            i = i + 1u64
+        }
+        p = rbs_align4(q)
+    }
+    if p + 8u64 <= end {
+        let count = rbs_rd_u64(raw, p + 4u64, 4u64, little)
+        let q = p + 8u64
+        let i = 0u64
+        while i < count {
+            let s = rbs_read_cstr(raw, q)
+            let sl = s.len()
+            types.push(move s)
+            q = q + sl + 1u64
+            i = i + 1u64
+        }
+        p = rbs_align4(q)
+    }
+    if p + 8u64 <= end {
+        let count = rbs_rd_u64(raw, p + 4u64, 4u64, little)
+        let q = p + 8u64
+        let i = 0u64
+        while i < count && q + 2u64 <= end {
+            tlens.push(rbs_rd_u64(raw, q, 2u64, little))
+            q = q + 2u64
+            i = i + 1u64
+        }
+        p = rbs_align4(q)
+    }
+    if p + 8u64 <= end {
+        let scount = rbs_rd_u64(raw, p + 4u64, 4u64, little)
+        let q = p + 8u64
+        let si = 0u64
+        while si < scount && q + 4u64 <= end {
+            let st_type = rbs_rd_u64(raw, q, 2u64, little)
+            let fcount = rbs_rd_u64(raw, q + 2u64, 2u64, little)
+            q = q + 4u64
+            let fields = Vec.new<RbsSdnaField>()
+            let fi = 0u64
+            while fi < fcount && q + 4u64 <= end {
+                let ft = rbs_rd_u64(raw, q, 2u64, little)
+                let fnidx = rbs_rd_u64(raw, q + 2u64, 2u64, little)
+                fields.push(RbsSdnaField { type_idx: ft, name_idx: fnidx })
+                q = q + 4u64
+                fi = fi + 1u64
+            }
+            structs.push(RbsSdnaStruct { type_idx: st_type, fields: fields })
+            si = si + 1u64
+        }
+    }
+}
+
+priv fn rbs_find_struct_idx(structs: Vec<RbsSdnaStruct>, type_idx: u64) -> Option<u64> {
+    let i = 0u64
+    while i < structs.len() {
+        if structs[i].type_idx == type_idx {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn rbs_find_field_off(
+    types: Vec<str>,
+    tlens: Vec<u64>,
+    names: Vec<str>,
+    structs: Vec<RbsSdnaStruct>,
+    struct_idx: u64,
+    target: str,
+    base_off: u64,
+    ptr_size: u64,
+    depth: u64,
+) -> Option<(u64, u64, bool)> {
+    if depth > 8u64 {
+        return .None
+    }
+    if struct_idx >= structs.len() {
+        return .None
+    }
+    let off = 0u64
+    let i = 0u64
+    while i < structs[struct_idx].fields.len() {
+        let ft = structs[struct_idx].fields[i].type_idx
+        let nidx = structs[struct_idx].fields[i].name_idx
+        let tname = if ft < types.len() { types[ft] } else { "" }
+        let fname = if nidx < names.len() { names[nidx] } else { "" }
+        let is_ptr = rbs_field_is_pointer(tname, fname)
+        let align = if is_ptr {
+            rbs_ptr_align(ptr_size)
+        } else if rbs_is_scalar_type(tname) {
+            rbs_scalar_align(tname, ptr_size)
+        } else {
+            rbs_ptr_align(ptr_size)
+        }
+        let cur = rbs_align_up(off, align)
+        if rbs_name_matches(fname, target) {
+            return .Some((base_off + cur, ft, is_ptr))
+        }
+        if !is_ptr {
+            let sub_idx = rbs_find_struct_idx(structs, ft)
+            match sub_idx {
+                .Some(si) => {
+                    let sub = rbs_find_field_off(types, tlens, names, structs, si, target, base_off + cur, ptr_size, depth + 1u64)
+                    match sub {
+                        .Some(x) => { return .Some(x) }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        let cnt = rbs_array_len(fname)
+        let esize = if is_ptr {
+            ptr_size
+        } else if ft < tlens.len() {
+            tlens[ft]
+        } else {
+            0u64
+        }
+        off = cur + esize * cnt
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn rbs_field_ptr_is_null(
+    raw: [u8],
+    ptr_size: u64,
+    little: bool,
+    types: Vec<str>,
+    tlens: Vec<u64>,
+    names: Vec<str>,
+    structs: Vec<RbsSdnaStruct>,
+    sdna_idx: u64,
+    data_off: u64,
+    target: str,
+) -> bool {
+    let found = rbs_find_field_off(types, tlens, names, structs, sdna_idx, target, data_off, ptr_size, 0u64)
+    match found {
+        .Some(f) => {
+            if !f.2 {
+                return true
+            }
+            if f.0 + ptr_size > raw.len() {
+                return true
+            }
+            let v = rbs_rd_u64(raw, f.0, ptr_size, little)
+            v == 0u64
+        }
+        .None => { true }
+    }
+}
+
+priv fn rbs_field_string(
+    raw: [u8],
+    ptr_size: u64,
+    types: Vec<str>,
+    tlens: Vec<u64>,
+    names: Vec<str>,
+    structs: Vec<RbsSdnaStruct>,
+    sdna_idx: u64,
+    data_off: u64,
+    data_end: u64,
+    target: str,
+) -> str {
+    let found = rbs_find_field_off(types, tlens, names, structs, sdna_idx, target, data_off, ptr_size, 0u64)
+    match found {
+        .Some(f) => {
+            if f.2 {
+                return ""
+            }
+            rbs_read_cstr_limit(raw, f.0, data_end)
+        }
+        .None => { "" }
+    }
+}
+
+priv fn rbs_scan_external_refs(raw: [u8], ptr_size: u64, little: bool) -> Vec<str> {
+    let refs = Vec.new<str>()
+    let raw_len = raw.len()
+    let names = Vec.new<str>()
+    let types = Vec.new<str>()
+    let tlens = Vec.new<u64>()
+    let structs = Vec.new<RbsSdnaStruct>()
+    let raw_blocks = Vec.new<RbsRawBlock>()
+    let pos = 12u64
+    while pos + 16u64 + ptr_size <= raw_len {
+        let tag = rbs_tag_at(raw, pos)
+        let blen = rbs_rd_u64(raw, pos + 4u64, 4u64, little)
+        let sdna = rbs_rd_u64(raw, pos + 8u64 + ptr_size, 4u64, little)
+        let data_off = pos + 16u64 + ptr_size
+        if tag == 1111772741u64 {
+            break
+        }
+        let data_len = if data_off + blen <= raw_len {
+            blen
+        } else if data_off < raw_len {
+            raw_len - data_off
+        } else {
+            0u64
+        }
+        if tag == 826363460u64 {
+            rbs_parse_sdna(raw, data_off, data_off + data_len, little, mut names, mut types, mut tlens, mut structs)
+        } else {
+            raw_blocks.push(RbsRawBlock { tag: tag, data_off: data_off, data_len: data_len, sdna: sdna })
+        }
+        pos = data_off + blen
+    }
+    let eti = 0u64
+    while eti < 5u64 {
+        let code = if eti == 0u64 {
+            19785u64 // IM
+        } else if eti == 1u64 {
+            18764u64 // LI
+        } else if eti == 2u64 {
+            17229u64 // MC
+        } else if eti == 3u64 {
+            4476499u64 // SND
+        } else {
+            18006u64 // VF
+        }
+        let bi = 0u64
+        while bi < raw_blocks.len() {
+            if raw_blocks[bi].tag == code {
+                let sdna_idx = raw_blocks[bi].sdna
+                let data_off = raw_blocks[bi].data_off
+                let data_end = data_off + raw_blocks[bi].data_len
+                if rbs_field_ptr_is_null(raw, ptr_size, little, types, tlens, names, structs, sdna_idx, data_off, "packedfile") {
+                    let fp = rbs_field_string(raw, ptr_size, types, tlens, names, structs, sdna_idx, data_off, data_end, "filepath")
+                    if fp.len() > 0u64 && !ba_commands.remote_bundle.starts_with_byte(fp, 60u8) && fp != ".Bfont" {
+                        refs.push(move fp)
+                    }
+                }
+            }
+            bi = bi + 1u64
+        }
+        eti = eti + 1u64
+    }
+    let vi = 0u64
+    while vi < raw_blocks.len() {
+        if raw_blocks[vi].tag == 20310u64 {
+            let si = raw_blocks[vi].sdna
+            if si < structs.len() && structs[si].type_idx < types.len() && types[structs[si].type_idx] == "Volume" {
+                let data_off = raw_blocks[vi].data_off
+                let data_end = data_off + raw_blocks[vi].data_len
+                if rbs_field_ptr_is_null(raw, ptr_size, little, types, tlens, names, structs, si, data_off, "packedfile") {
+                    let fp = rbs_field_string(raw, ptr_size, types, tlens, names, structs, si, data_off, data_end, "filepath")
+                    if fp.len() > 0u64 && !ba_commands.remote_bundle.starts_with_byte(fp, 60u8) {
+                        refs.push(move fp)
+                    }
+                }
+            }
+        }
+        vi = vi + 1u64
+    }
+    let ci = 0u64
+    while ci < raw_blocks.len() {
+        if raw_blocks[ci].tag == 17987u64 {
+            let si = raw_blocks[ci].sdna
+            if si < structs.len() && structs[si].type_idx < types.len() && types[structs[si].type_idx] == "CacheFile" {
+                let data_off = raw_blocks[ci].data_off
+                let data_end = data_off + raw_blocks[ci].data_len
+                let fp = rbs_field_string(raw, ptr_size, types, tlens, names, structs, si, data_off, data_end, "filepath")
+                if fp.len() > 0u64 && !ba_commands.remote_bundle.starts_with_byte(fp, 60u8) {
+                    refs.push(move fp)
+                }
+            }
+        }
+        ci = ci + 1u64
+    }
+    let mi = 0u64
+    while mi < raw_blocks.len() {
+        if raw_blocks[mi].tag == 17229u64 {
+            let si = raw_blocks[mi].sdna
+            if si < structs.len() && structs[si].type_idx < types.len() && types[structs[si].type_idx] == "MovieClip" {
+                let data_off = raw_blocks[mi].data_off
+                let data_end = data_off + raw_blocks[mi].data_len
+                let fp_opt = rbs_find_field_off(types, tlens, names, structs, si, "filepath", data_off, ptr_size, 0u64)
+                let has_fp = match fp_opt {
+                    .Some(_) => { true }
+                    .None => { false }
+                }
+                let raw_path = if has_fp {
+                    rbs_field_string(raw, ptr_size, types, tlens, names, structs, si, data_off, data_end, "filepath")
+                } else {
+                    rbs_field_string(raw, ptr_size, types, tlens, names, structs, si, data_off, data_end, "name")
+                }
+                if raw_path.len() > 0u64 && !ba_commands.remote_bundle.starts_with_byte(raw_path, 60u8) {
+                    refs.push(move raw_path)
+                }
+            }
+        }
+        mi = mi + 1u64
+    }
+    refs
+}
+
+priv fn scan_blend_dependencies(
+    mut collector: Collector,
+    root: str,
+    work_cwd: str,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    let processed = Vec.new<str>()
+    loop {
+        let entries = collector.files.entries_cloned()
+        let next_rel: str = ""
+        let next_src: str = ""
+        let found = false
+        let ei = 0u64
+        while ei < entries.len() {
+            let pair = entries[ei].clone()
+            let (_key, cf) = pair
+            let rel_lower = ba_commands.jv.lower(cf.rel)
+            if ba_commands.remote_bundle.str_ends_with(rel_lower, ".blend") && !ba_commands.jv.contains_str(processed.view_of(), cf.source) {
+                next_rel = cf.rel.clone()
+                next_src = cf.source.clone()
+                found = true
+                break
+            }
+            ei = ei + 1u64
+        }
+        if !found {
+            break
+        }
+        let canon = match ba_commands.path.physical(next_src) {
+            .Ok(v) => { v }
+            .Err(_) => { next_src.clone() }
+        }
+        if ba_commands.jv.contains_str(processed.view_of(), canon) {
+            continue
+        }
+        let canon_copy = canon.clone()
+        processed.push(move canon_copy)
+        let refs = ba_commands.remote_bundle.blend_external_refs(canon)?
+        let parent_rel = match ba_commands.path.parent(next_rel) {
+            .Some(p) => { ba_commands.remote_bundle.replace_backslash(p) }
+            .None => { "" }
+        }
+        let source_parent = match ba_commands.path.parent(canon) {
+            .Some(p) => { p }
+            .None => { "${root}" }
+        }
+        let ri = 0u64
+        while ri < refs.len() {
+            let raw = refs[ri]
+            if raw.len() == 0u64 || ba_commands.remote_bundle.starts_with_byte(raw, 60u8) || raw == ".Bfont" || raw == "/dev/null" {
+                ri = ri + 1u64
+                continue
+            }
+            let lower_raw = ba_commands.jv.lower(raw)
+            if ba_commands.remote_bundle.str_starts_with(lower_raw, "http://") || ba_commands.remote_bundle.str_starts_with(lower_raw, "https://") {
+                ri = ri + 1u64
+                continue
+            }
+            let context = ".blend asset '${next_rel}' external reference '${raw}'"
+            if raw.len() >= 2u64 && raw.byte(0u64) == 47u8 && raw.byte(1u64) == 47u8 {
+                let tail = raw[2u64..].clone()
+                if tail.len() == 0u64 || tail.byte(0u64) == 47u8 || tail.byte(0u64) == 92u8 {
+                    ri = ri + 1u64
+                    continue
+                }
+                let target_rel = match ba_commands.remote_bundle.normalize_bundle_rel(parent_rel, tail) {
+                    .Some(t) => { t }
+                    .None => { return .Err(ba_commands.remote_bundle.asset_outside_root_error(raw, root, context)) }
+                }
+                let pj = ba_commands.path.join(source_parent, tail)
+                let parent_candidate = ba_commands.remote_bundle.normalize_abs(pj)
+                let rj = ba_commands.path.join(root, tail)
+                let root_candidate = ba_commands.remote_bundle.normalize_abs(rj)
+                let source_opt: Option<str> = .None
+                if ba_commands.path.is_file(parent_candidate) {
+                    source_opt = .Some(parent_candidate.clone())
+                } else if ba_commands.path.is_file(root_candidate) {
+                    source_opt = .Some(root_candidate.clone())
+                }
+                let source = match source_opt {
+                    .Some(s) => { s }
+                    .None => { return .Err(ba_commands.remote_bundle.blend_missing_error(context, raw, next_rel)) }
+                }
+                let checked = match ba_commands.render_export.policy.check_home_asset(source, true) {
+                    .Ok(v) => { v }
+                    .Err(e) => { return .Err(ba_commands.remote_bundle.map_export_error(e, context)) }
+                }
+                if !ba_commands.remote_bundle.path_starts_with(checked, root) {
+                    return .Err(ba_commands.remote_bundle.asset_outside_root_error(source, root, context))
+                }
+                let _added = collector.add(target_rel, checked)?
+                ri = ri + 1u64
+                continue
+            }
+            if ba_commands.path.is_abs(raw) {
+                if ba_commands.path.is_file(raw) {
+                    let checked = match ba_commands.render_export.policy.check_home_asset(raw, true) {
+                        .Ok(v) => { v }
+                        .Err(e) => { return .Err(ba_commands.remote_bundle.map_export_error(e, context)) }
+                    }
+                    let rel = match ba_commands.remote_bundle.bundle_rel_path(checked, root) {
+                        .Some(r) => { r }
+                        .None => { return .Err(ba_commands.remote_bundle.asset_outside_root_error(raw, root, context)) }
+                    }
+                    let _added = collector.add(rel, checked)?
+                }
+                ri = ri + 1u64
+                continue
+            }
+            let target_rel = match ba_commands.remote_bundle.normalize_bundle_rel("", raw) {
+                .Some(t) => { t }
+                .None => { return .Err(ba_commands.remote_bundle.asset_outside_root_error(raw, root, context)) }
+            }
+            let candidates = Vec.new<str>()
+            let c1j = ba_commands.path.join(source_parent, raw)
+            let c1 = ba_commands.remote_bundle.normalize_abs(c1j)
+            let c2j = ba_commands.path.join(root, raw)
+            let c2 = ba_commands.remote_bundle.normalize_abs(c2j)
+            let c3j = ba_commands.path.join(work_cwd, raw)
+            let c3 = ba_commands.remote_bundle.normalize_abs(c3j)
+            candidates.push(move c1)
+            candidates.push(move c2)
+            candidates.push(move c3)
+            let source_opt: Option<str> = .None
+            let ci = 0u64
+            while ci < candidates.len() {
+                if !ba_commands.path.is_file(candidates[ci]) {
+                    ci = ci + 1u64
+                    continue
+                }
+                let c = candidates[ci].clone()
+                source_opt = .Some(c)
+                break
+            }
+            let source = match source_opt {
+                .Some(s) => { s }
+                .None => { return .Err(ba_commands.remote_bundle.blend_missing_error(context, raw, next_rel)) }
+            }
+            let checked = match ba_commands.render_export.policy.check_home_asset(source, true) {
+                .Ok(v) => { v }
+                .Err(e) => { return .Err(ba_commands.remote_bundle.map_export_error(e, context)) }
+            }
+            if !ba_commands.remote_bundle.path_starts_with(checked, root) {
+                return .Err(ba_commands.remote_bundle.asset_outside_root_error(source, root, context))
+            }
+            let _added = collector.add(target_rel, checked)?
+            ri = ri + 1u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn dedup_strings(values: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < values.len() {
+        if !ba_commands.jv.contains_str(out.view_of(), values[i]) {
+            let v = values[i].clone()
+            out.push(move v)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn pack_input_bundle(input: PackInput) -> Result<PackedInputSummary, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let raw_wd = input.work_cwd.clone()
+    let work_cwd = match ba_commands.path.physical(raw_wd) {
+        .Ok(v) => { v }
+        .Err(e) => {
+            return .Err(ba_protocol.CommandError.new(
+                ba_protocol.ErrorCode.InvalidState,
+                "Working directory '${raw_wd}' is not accessible: ${ba_commands.remote_bundle.io_kind_text(e)}",
+            ).with_hint("Run from an existing project directory or pass --root."))
+        }
+    }
+    if !ba_commands.path.is_dir(work_cwd) {
+        return .Err(ba_protocol.CommandError.new(
+            ba_protocol.ErrorCode.InvalidState,
+            "Working directory '${work_cwd}' is not a directory",
+        ))
+    }
+    let raw_asset_root = input.asset_root.clone()
+    let asset_root: Option<str> = match raw_asset_root {
+        .Some(root) => {
+            let canonical = match ba_commands.path.physical(root) {
+                .Ok(v) => { v }
+                .Err(e) => {
+                    return .Err(ba_protocol.CommandError.new(
+                        ba_protocol.ErrorCode.InvalidState,
+                        "Asset root '${root}' (BAKU_FARM_ASSET_ROOT) is not accessible: ${ba_commands.remote_bundle.io_kind_text(e)}",
+                    ).with_hint("Point BAKU_FARM_ASSET_ROOT or --root at the project root directory."))
+                }
+            }
+            if !ba_commands.path.is_dir(canonical) {
+                return .Err(ba_protocol.CommandError.new(
+                    ba_protocol.ErrorCode.InvalidState,
+                    "Asset root '${canonical}' is not a directory",
+                ))
+            }
+            if !ba_commands.remote_bundle.path_starts_with(work_cwd, canonical) {
+                let details = ba_commands.jv.obj()
+                let rv = ba_commands.jv.str_v("asset_outside_root")
+                let wv = ba_commands.jv.str_v(work_cwd)
+                let av = ba_commands.jv.str_v(canonical)
+                ba_commands.jv.set(mut details, "reason", move rv)
+                ba_commands.jv.set(mut details, "work_cwd", move wv)
+                ba_commands.jv.set(mut details, "asset_root", move av)
+                let msg = "Working directory '${work_cwd}' is outside BAKU_FARM_ASSET_ROOT '${canonical}'"
+                let hint = "Run inside BAKU_FARM_ASSET_ROOT, or pass --root with the project root that contains the working directory."
+                return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg).with_hint(hint).with_details(details))
+            }
+            .Some(canonical)
+        }
+        .None => { .None }
+    }
+
+    let script = input.script.clone()
+    let inline_mode = script.len() == 0u64 || (script.len() == 1u64 && script.byte(0u64) == 45u8)
+    let source_texts = Vec.new<str>()
+    let entry_dir_opt: Option<str> = .None
+    let has_script = false
+    let script_path: str = ""
+    let entry_file: str = ""
+    let anchor: str = ""
+    let script_is_dir = false
+    if !inline_mode {
+        let abs_script = if ba_commands.path.is_abs(script) {
+            script.clone()
+        } else {
+            ba_commands.path.join(work_cwd, script)
+        }
+        let script_path_canon = match ba_commands.path.physical(abs_script) {
+            .Ok(v) => { v }
+            .Err(e) => {
+                return .Err(ba_protocol.CommandError.new(
+                    ba_protocol.ErrorCode.NotFound,
+                    "Blood script '${abs_script}' not found: ${ba_commands.remote_bundle.io_kind_text(e)}",
+                ).with_hint("Pass an existing .blood file or a directory containing main.blood."))
+            }
+        }
+        script_path = script_path_canon.clone()
+        script_is_dir = ba_commands.path.is_dir(script_path_canon)
+        entry_file = if script_is_dir {
+            ba_commands.path.join(script_path_canon, "main.blood")
+        } else {
+            script_path_canon.clone()
+        }
+        if !ba_commands.path.is_file(entry_file) {
+            return .Err(ba_protocol.CommandError.new(
+                ba_protocol.ErrorCode.NotFound,
+                "Blood entry '${entry_file}' not found",
+            ).with_hint("A directory script needs main.blood; otherwise pass a .blood file path."))
+        }
+        anchor = if script_is_dir {
+            script_path_canon.clone()
+        } else {
+            match ba_commands.path.parent(script_path_canon) {
+                .Some(p) => { p }
+                .None => { work_cwd.clone() }
+            }
+        }
+        has_script = true
+    }
+
+    let root: str = match asset_root {
+        .Some(aroot) => {
+            if has_script && (!ba_commands.remote_bundle.path_starts_with(script_path, aroot) || !ba_commands.remote_bundle.path_starts_with(entry_file, aroot)) {
+                return .Err(ba_commands.remote_bundle.asset_outside_root_error(script_path, aroot, "Blood script is outside BAKU_FARM_ASSET_ROOT"))
+            }
+            aroot
+        }
+        .None => {
+            if has_script {
+                if ba_commands.remote_bundle.path_starts_with(script_path, work_cwd) {
+                    work_cwd.clone()
+                } else {
+                    let common = ba_commands.remote_bundle.common_ancestor(work_cwd, anchor)
+                    let safe = ba_commands.remote_bundle.safe_common_root(common)
+                    if safe && ba_commands.remote_bundle.path_starts_with(work_cwd, common) && ba_commands.remote_bundle.path_starts_with(anchor, common) {
+                        common
+                    } else {
+                        work_cwd.clone()
+                    }
+                }
+            } else {
+                work_cwd.clone()
+            }
+        }
+    }
+
+    let rel_cwd = ba_commands.remote_bundle.relative_cwd_string(work_cwd, root)?
+    let collector = Collector.new()
+    let spec = input.spec.clone()
+    spec.rel_cwd = rel_cwd.clone()
+
+    if inline_mode {
+        let code: str = match input.inline_code.clone() {
+            .Some(c) => { c }
+            .None => { "" }
+        }
+        spec.entry_mode = ba_farm.EntryMode.Code
+        spec.entry = code.clone()
+        source_texts.push(move code)
+    } else {
+        let script_inside_root = ba_commands.remote_bundle.path_starts_with(script_path, root)
+        let entry_dir_canon = match ba_commands.path.parent(entry_file) {
+            .Some(p) => { p }
+            .None => { anchor.clone() }
+        }
+        entry_dir_opt = .Some(entry_dir_canon.clone())
+        let entry_rel = if script_inside_root {
+            match ba_commands.remote_bundle.bundle_rel_path(entry_file, root) {
+                .Some(r) => { r }
+                .None => { return .Err(ba_commands.remote_bundle.asset_outside_root_error(entry_file, root, "Blood entry is outside bundle root")) }
+            }
+        } else {
+            if script_is_dir {
+                "_script/main.blood"
+            } else {
+                let safe_name = ba_commands.render_export.policy.sanitize_portable_filename(entry_file)
+                "_script/${safe_name}"
+            }
+        }
+        let entry_text = match ba_commands.path.read_text(entry_file) {
+            .Ok(t) => { t }
+            .Err(e) => {
+                return .Err(ba_protocol.CommandError.new(
+                    ba_protocol.ErrorCode.InvalidState,
+                    "Could not read Blood script '${entry_file}': ${e}",
+                ))
+            }
+        }
+        source_texts.push(move entry_text)
+        let _a = collector.add(entry_rel.clone(), entry_file.clone())?
+        spec.entry_mode = ba_farm.EntryMode.Path
+        spec.entry = entry_rel.clone()
+
+        let modules = match ba_commands.blood_compile.collect_sibling_modules(entry_file.clone()) {
+            .Ok(m) => { m }
+            .Err(e) => {
+                return .Err(ba_protocol.CommandError.new(
+                    ba_protocol.ErrorCode.InvalidState,
+                    "Could not collect local Blood modules: ${e}",
+                ))
+            }
+        }
+        let mi = 0u64
+        while mi < modules.len() {
+            let pair = modules[mi].clone()
+            let (rel_mod, text_mod) = pair
+            let actual = ba_commands.path.join(entry_dir_canon, rel_mod)
+            if !ba_commands.path.is_file(actual) {
+                mi = mi + 1u64
+                continue
+            }
+            let bundle_rel = if script_inside_root {
+                match ba_commands.remote_bundle.bundle_rel_path(actual, root) {
+                    .Some(r) => { r }
+                    .None => { return .Err(ba_commands.remote_bundle.asset_outside_root_error(actual, root, "Blood module is outside bundle root")) }
+                }
+            } else {
+                let forward = ba_commands.remote_bundle.replace_backslash(rel_mod)
+                "_script/${forward}"
+            }
+            let _a = collector.add(bundle_rel, actual)?
+            source_texts.push(move text_mod)
+            mi = mi + 1u64
+        }
+        let package = ba_commands.path.join(entry_dir_canon, "package.blood")
+        if ba_commands.path.is_file(package) {
+            let text_pkg = match ba_commands.path.read_text(package) {
+                .Ok(t) => { t }
+                .Err(e) => {
+                    return .Err(ba_protocol.CommandError.new(
+                        ba_protocol.ErrorCode.InvalidState,
+                        "Could not read Blood package '${package}': ${e}",
+                    ))
+                }
+            }
+            let pkg_rel = if script_inside_root {
+                match ba_commands.remote_bundle.bundle_rel_path(package, root) {
+                    .Some(r) => { r }
+                    .None => { return .Err(ba_commands.remote_bundle.asset_outside_root_error(package, root, "Blood package is outside bundle root")) }
+                }
+            } else {
+                "_script/package.blood"
+            }
+            let _a = collector.add(pkg_rel, package)?
+            source_texts.push(move text_pkg)
+        }
+    }
+
+    let raw_inputs = input.inputs.clone()
+    let spec_inputs = Vec.new<str>()
+    let index = 0u64
+    while index < raw_inputs.len() {
+        let raw = raw_inputs[index]
+        let abs_input = if ba_commands.path.is_abs(raw) {
+            raw.clone()
+        } else {
+            ba_commands.path.join(work_cwd, raw)
+        }
+        if ba_commands.path.is_dir(abs_input) {
+            let _ = ba_commands.remote_bundle.include_existing_dir(abs_input, root, mut collector, "Input directory", true)?
+            index = index + 1u64
+            continue
+        }
+        let checked = match ba_commands.render_export.policy.check_home_asset(abs_input, true) {
+            .Ok(v) => { v }
+            .Err(e) => { return .Err(ba_commands.remote_bundle.map_export_error(e, "Input asset")) }
+        }
+        let rel_in = match ba_commands.remote_bundle.bundle_rel_path(checked, root) {
+            .Some(r) => { r }
+            .None => {
+                let safe = ba_commands.render_export.policy.sanitize_portable_filename(checked)
+                "_inputs/${index}_${safe}"
+            }
+        }
+        let _a = collector.add(rel_in.clone(), checked)?
+        if !ba_commands.jv.contains_str(spec_inputs.view_of(), rel_in) {
+            let rel_push = rel_in.clone()
+            spec_inputs.push(move rel_push)
+        }
+        index = index + 1u64
+    }
+    spec.inputs = spec_inputs
+
+    let script_literals = Vec.new<str>()
+    let ti = 0u64
+    while ti < source_texts.len() {
+        let lits = ba_commands.remote_bundle.extract_string_literals(source_texts[ti])
+        let li = 0u64
+        while li < lits.len() {
+            let lit = lits[li].clone()
+            script_literals.push(move lit)
+            li = li + 1u64
+        }
+        ti = ti + 1u64
+    }
+    let deduped_lits = ba_commands.remote_bundle.dedup_strings(script_literals)
+    let di = 0u64
+    while di < deduped_lits.len() {
+        ba_commands.remote_bundle.scan_literal(deduped_lits[di], work_cwd, entry_dir_opt.clone(), root, mut collector, false)?
+        di = di + 1u64
+    }
+
+    let arg_values = Vec.new<str>()
+    let ai = 0u64
+    while ai < spec.args.len() {
+        let pair = spec.args[ai].clone()
+        let (_k, v) = pair
+        arg_values.push(move v)
+        ai = ai + 1u64
+    }
+    let dedup_args = ba_commands.remote_bundle.dedup_strings(arg_values)
+    let dai = 0u64
+    while dai < dedup_args.len() {
+        ba_commands.remote_bundle.scan_literal(dedup_args[dai], work_cwd, entry_dir_opt.clone(), root, mut collector, true)?
+        dai = dai + 1u64
+    }
+
+    ba_commands.remote_bundle.scan_blend_dependencies(mut collector, root, work_cwd)?
+
+    let use_packages = Vec.new<str>()
+    let uti = 0u64
+    while uti < source_texts.len() {
+        ba_commands.remote_bundle.collect_use_packages(source_texts[uti], mut use_packages)
+        uti = uti + 1u64
+    }
+
+    let manifests_by_id: std.BTreeMap<str, ba_commands.svc.types.ExtManifest> = std.BTreeMap.new<str, ba_commands.svc.types.ExtManifest>()
+    let no_roots = Vec.new<str>()
+    let projects: [Option<str>; 2] = [.Some(work_cwd.clone()), .Some(root.clone())]
+    let pi = 0u64
+    while pi < 2u64 {
+        let project_opt = projects[pi].clone()
+        let res = ba_commands.remote_bundle.discover_manifests(no_roots.view_of(), project_opt)
+        let (manifests, _unused) = res
+        let mmi = 0u64
+        while mmi < manifests.len() {
+            let mid = manifests[mmi].id.clone()
+            if !manifests_by_id.contains(mid) {
+                let mval = manifests[mmi].clone()
+                manifests_by_id.insert(move mid, move mval)
+            }
+            mmi = mmi + 1u64
+        }
+        pi = pi + 1u64
+    }
+
+    let required = spec.extensions.required.clone()
+    let have_ids = Vec.new<str>()
+    let ri = 0u64
+    while ri < required.len() {
+        let rid = required[ri].id.clone()
+        have_ids.push(move rid)
+        ri = ri + 1u64
+    }
+    let map_entries = manifests_by_id.entries_cloned()
+    let mei = 0u64
+    while mei < map_entries.len() {
+        let pair = map_entries[mei].clone()
+        let (_id_key, manifest) = pair
+        let mid = manifest.id.clone()
+        match manifest.blood_pkg.clone() {
+            .Some(package) => {
+                let pkg_name = package.name.clone()
+                let pkg_exact = ba_commands.jv.contains_str(use_packages.view_of(), pkg_name.clone())
+                let pkg_used = if pkg_exact { true } else {
+                    let prefix = "${pkg_name}."
+                    let found = false
+                    let ui2 = 0u64
+                    while ui2 < use_packages.len() {
+                        if ba_commands.remote_bundle.str_starts_with(use_packages[ui2].clone(), prefix.clone()) {
+                            found = true
+                        }
+                        ui2 = ui2 + 1u64
+                    }
+                    found
+                }
+                if pkg_used && !ba_commands.jv.contains_str(have_ids.view_of(), mid) {
+                    let mid_push = mid.clone()
+                    have_ids.push(move mid_push)
+                    let req = ba_farm.ExtRequirement { id: mid.clone(), eval_ids: Vec.new<str>(), provenance: .None }
+                    required.push(move req)
+                }
+            }
+            .None => {}
+        }
+        mei = mei + 1u64
+    }
+    let si = 0u64
+    while si < spec.extensions.sources.len() {
+        let sid = spec.extensions.sources[si].id.clone()
+        if !ba_commands.jv.contains_str(have_ids.view_of(), sid) {
+            let sid_push = sid.clone()
+            have_ids.push(move sid_push)
+            let req = ba_farm.ExtRequirement { id: sid.clone(), eval_ids: Vec.new<str>(), provenance: .None }
+            required.push(move req)
+        }
+        si = si + 1u64
+    }
+    let source_tagged = Vec.new<str>()
+    let ssi = 0u64
+    while ssi < spec.extensions.sources.len() {
+        let src = spec.extensions.sources[ssi].clone()
+        match src.target.clone() {
+            .Some(t) => {
+                if t == "source" {
+                    let sid = src.id.clone()
+                    source_tagged.push(move sid)
+                }
+            }
+            .None => {}
+        }
+        ssi = ssi + 1u64
+    }
+    let augment_required = Vec.new<ba_farm.ExtRequirement>()
+    let ari = 0u64
+    while ari < required.len() {
+        let rid = required[ari].id.clone()
+        if !ba_commands.jv.contains_str(source_tagged.view_of(), rid) {
+            let req = required[ari].clone()
+            augment_required.push(move req)
+        }
+        ari = ari + 1u64
+    }
+    let out_sources = Vec.new<ba_farm.ExtSource>()
+    let osi = 0u64
+    while osi < spec.extensions.sources.len() {
+        out_sources.push(spec.extensions.sources[osi].clone())
+        osi = osi + 1u64
+    }
+    let aug_entries = manifests_by_id.entries_cloned()
+    let aei = 0u64
+    while aei < aug_entries.len() {
+        let pair = aug_entries[aei].clone()
+        let (_id_key, manifest) = pair
+        aei = aei + 1u64
+        let mid = manifest.id.clone()
+        let needed = false
+        let ari = 0u64
+        while ari < augment_required.len() {
+            if augment_required[ari].id == mid {
+                needed = true
+                break
+            }
+            ari = ari + 1u64
+        }
+        if !needed {
+            continue
+        }
+        let has = false
+        let oi = 0u64
+        while oi < out_sources.len() {
+            if out_sources[oi].id == mid && out_sources[oi].target is .None {
+                has = true
+                break
+            }
+            oi = oi + 1u64
+        }
+        if has {
+            continue
+        }
+        let dir = manifest.dir.clone()
+        let abs = match ba_commands.path.absolutize(dir.clone()) {
+            .Ok(p) => p,
+            .Err(_) => dir,
+        }
+        out_sources.push(ba_farm.ExtSource { id: mid, source: abs, target: .None })
+    }
+    spec.extensions.required = required
+    spec.extensions.sources = out_sources
+
+    let out_parent_opt = ba_commands.path.parent(input.out_path)
+    match out_parent_opt {
+        .Some(p) => {
+            if p.len() > 0u64 {
+                let _ = ba_commands.path.ensure_parent(input.out_path)?
+            }
+        }
+        .None => {}
+    }
+
+    let final_entries = collector.files.entries_cloned()
+    let bundle_files = Vec.new<ba_commands.farm_abi.remote_run.BundleFile>()
+    let file_names = Vec.new<str>()
+    let fei = 0u64
+    while fei < final_entries.len() {
+        let pair = final_entries[fei].clone()
+        let (_key, cf) = pair
+        let bf = ba_commands.farm_abi.remote_run.BundleFile { rel: cf.rel.clone(), src_path: cf.source.clone() }
+        bundle_files.push(move bf)
+        let fname = cf.rel.clone()
+        file_names.push(move fname)
+        fei = fei + 1u64
+    }
+    ba_commands.jv.sort_strs(mut file_names)
+    let bundle_bytes = match ba_commands.farm_abi.remote_run.write_input_bundle(input.out_path, spec.clone(), bundle_files.view_of()) {
+        .Ok(n) => { n }
+        .Err(e) => {
+            return .Err(ba_protocol.CommandError.new(
+                ba_protocol.ErrorCode.InternalError,
+                "Could not write remote input bundle '${input.out_path}': ${e}",
+            ).with_hint("Check free space and permissions for the bundle output path."))
+        }
+    }
+    let file_count = file_names.len()
+    let files_out = file_names.clone()
+    let spec_out = spec.clone()
+    .Ok(PackedInputSummary {
+        spec: spec_out,
+        bundle_bytes: bundle_bytes,
+        file_count: file_count,
+        files: files_out,
+    })
+}

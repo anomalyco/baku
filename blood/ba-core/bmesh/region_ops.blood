@@ -1,0 +1,618 @@
+/// Extrude, inset and region offset operations for indexed polygon meshes.
+namespace ba_core.bmesh
+
+priv fn bmr_key(a: u64, b: u64) -> ba_core.U64Pair {
+    if a <= b {
+        return ba_core.U64Pair { a: a, b: b }
+    }
+    ba_core.U64Pair { a: b, b: a }
+}
+
+priv fn bmr_number(op: std.json.Value, name: str, default: f32) -> f32 {
+    match ba_core.j_get_f64(op, name) {
+        .Some(x) => x.to_f32()
+        .None => default
+    }
+}
+
+priv fn bmr_flag(op: std.json.Value, name: str, default: bool) -> bool {
+    match ba_core.j_get_bool(op, name) {
+        .Some(b) => b
+        .None => default
+    }
+}
+
+priv fn bmr_vector(
+    op: std.json.Value,
+    name: str,
+    default: math.Vec3,
+) -> Result<math.Vec3, ba_core.Error> {
+    match ba_core.j_get(op, name) {
+        .None => .Ok(default)
+        .Some(v) => {
+            if name == "scale" {
+                match std.json.Value.as_f64(v) {
+                    .Some(x) => return .Ok(math.Vec3.splat(x.to_f32()))
+                    .None => {}
+                }
+            }
+            match v {
+                .List { items } => {
+                    if items.len() != 3u64 {
+                        return .Err(ba_core.err("expected 3 numbers"))
+                    }
+                    let vals: [f32; 3] = [0.0f32; 3]
+                    let i: u64 = 0u64
+                    while i < 3u64 {
+                        let el = items[i]
+                        match std.json.Value.as_f64(el) {
+                            .Some(x) => {
+                                vals[i] = x.to_f32()
+                            }
+                            .None => return .Err(ba_core.err("expected 3 numbers"))
+                        }
+                        i += 1u64
+                    }
+                    .Ok(math.Vec3.new(vals[0], vals[1], vals[2]))
+                }
+                _ => .Err(ba_core.err("expected 3 numbers"))
+            }
+        }
+    }
+}
+
+priv fn bmr_face_area(face: Face, p: [math.Vec3]) -> math.Vec3 {
+    let origin = p[face.corners[0].vertex]
+    let n = face.corners.len()
+    let acc: math.Vec3 = math.Vec3.ZERO
+    let i: u64 = 0u64
+    while i < n {
+        let a = face.corners[i]
+        let b = face.corners[(i + 1u64) % n]
+        acc = acc.add(p[a.vertex].sub(origin).cross(p[b.vertex].sub(origin)))
+        i += 1u64
+    }
+    acc
+}
+
+priv fn bmr_add_copy(mut mesh: Mesh, src: u64, p: math.Vec3) -> u64 {
+    mesh.positions.push(p)
+    mesh.attrs.push_vert_copy(src)
+    mesh.positions.len() - 1u64
+}
+
+priv fn bmr_copy_of(
+    copies: std.BTreeMap<u64, u64>,
+    key: u64,
+) -> Result<u64, ba_core.Error> {
+    match copies.get_cloned(key) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_core.err("missing vertex copy"))
+    }
+}
+
+priv fn bmr_count_for(
+    counts: std.BTreeMap<ba_core.U64Pair, u64>,
+    key: ba_core.U64Pair,
+) -> Result<u64, ba_core.Error> {
+    match counts.get_cloned(key) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_core.err("missing edge count"))
+    }
+}
+
+priv fn bmr_inset_weights(
+    c: [Corner],
+    i: u64,
+    positions: [math.Vec3],
+    delta: math.Vec3,
+) -> (f32, f32) {
+    let b = c[i]
+    let a = c[(i + c.len() - 1u64) % c.len()]
+    let d = c[(i + 1u64) % c.len()]
+    let x = positions[a.vertex].sub(positions[b.vertex])
+    let y = positions[d.vertex].sub(positions[b.vertex])
+    let n = x.cross(y)
+    let n2 = n.length_sq()
+    if n2 == 0.0f32 {
+        return (0.0f32, 0.0f32)
+    }
+    (delta.cross(y).dot(n) / n2, x.cross(delta).dot(n) / n2)
+}
+
+priv fn bmr_inset_uv(
+    c: [Corner],
+    i: u64,
+    positions: [math.Vec3],
+    delta: math.Vec3,
+) -> math.Vec2 {
+    let b = c[i]
+    let a = c[(i + c.len() - 1u64) % c.len()]
+    let d = c[(i + 1u64) % c.len()]
+    let (w1, w2) = bmr_inset_weights(c, i, positions, delta)
+    b.uv
+        .add(a.uv.sub(b.uv).scale(w1))
+        .add(d.uv.sub(b.uv).scale(w2))
+}
+
+priv fn bmr_miter(v: math.Vec3, even: bool) -> math.Vec3 {
+    if even && v.length_sq() > 1e-8f32 {
+        v.scale(1.0f32 / v.length_sq())
+    } else {
+        v.normalize_or_zero()
+    }
+}
+
+priv fn bmr_offset_region(
+    mut mesh: Mesh,
+    op: std.json.Value,
+    ids: [u64],
+    all: std.BTreeMap<ba_core.U64Pair, u64>,
+) -> Result<(), ba_core.Error> {
+    let extrude: bool = match ba_core.j_get_str(op, "op") {
+        .Some(s) => s == "extrude"
+        .None => false
+    }
+    let delta = bmr_vector(op, "offset", math.Vec3.ZERO)?
+    let uses = std.BTreeMap.new<ba_core.U64Pair, u64>()
+    let normals = std.BTreeMap.new<u64, math.Vec3>()
+    for i in ids {
+        let face = mesh.faces[i]
+        let n = bmr_face_area(face, mesh.positions).normalize_or_zero()
+        let cn = face.corners.len()
+        let ci: u64 = 0u64
+        while ci < cn {
+            let a = face.corners[ci]
+            let b = face.corners[(ci + 1u64) % cn]
+            let k = bmr_key(a.vertex, b.vertex)
+            let prev_use = match uses.get_cloned(k) {
+                .Some(v) => v
+                .None => 0u64
+            }
+            uses.insert(k, prev_use + 1u64)
+            let prev_n = match normals.get_cloned(a.vertex) {
+                .Some(v) => v
+                .None => math.Vec3.ZERO
+            }
+            normals.insert(a.vertex, prev_n.add(n))
+            ci += 1u64
+        }
+    }
+    let border = Vec.new<(u64, u64, Corner, Corner)>()
+    let inward = std.BTreeMap.new<u64, math.Vec3>()
+    for i in ids {
+        let face = mesh.faces[i]
+        let n = bmr_face_area(face, mesh.positions).normalize_or_zero()
+        let cn = face.corners.len()
+        let j: u64 = 0u64
+        while j < cn {
+            let a = face.corners[j]
+            let b = face.corners[(j + 1u64) % cn]
+            let k = bmr_key(a.vertex, b.vertex)
+            let use_count = bmr_count_for(uses, k)?
+            if use_count != 1u64 {
+                j += 1u64
+                continue
+            }
+            let side = n
+                .cross(mesh.positions[b.vertex].sub(mesh.positions[a.vertex]))
+                .normalize_or_zero()
+            let vv: u64 = 0u64
+            while vv < 2u64 {
+                let v = if vv == 0u64 { a.vertex } else { b.vertex }
+                let prev_in = match inward.get_cloned(v) {
+                    .Some(x) => x
+                    .None => math.Vec3.ZERO
+                }
+                inward.insert(v, prev_in.add(side.scale(0.5f32)))
+                vv += 1u64
+            }
+            border.push((i, j, a, b))
+            j += 1u64
+        }
+    }
+    let cap = extrude && !border.is_empty()
+    if cap {
+        let bi: u64 = 0u64
+        while bi < border.len() {
+            let ent = border[bi]
+            let k = bmr_key(ent.2.vertex, ent.3.vertex)
+            let total = match all.get_cloned(k) {
+                .Some(v) => v
+                .None => return .Err(ba_core.err("missing face edge"))
+            }
+            if total != 1u64 {
+                cap = false
+                break
+            }
+            bi += 1u64
+        }
+    }
+    let center = math.Vec3.ZERO
+    let nkeys = normals.keys_cloned()
+    for v in nkeys {
+        center = center.add(mesh.positions[v])
+    }
+    center = center.scale(1.0f32 / normals.len().to_f32())
+    let copy = std.BTreeMap.new<u64, u64>()
+    let normals_entries = normals.entries_cloned()
+    for ent in normals_entries {
+        let v = ent.0
+        let n = ent.1
+        let p = mesh.positions[v]
+        let q = if extrude {
+            center
+                .add(p.sub(center).scale(bmr_number(op, "scale", 1.0f32)))
+                .add(delta)
+        } else {
+            let inv = match inward.get_cloned(v) {
+                .Some(x) => x
+                .None => math.Vec3.ZERO
+            }
+            let dir = bmr_miter(inv, bmr_flag(op, "use_even_offset", true))
+            p.add(dir.scale(bmr_number(op, "thickness", 0.05f32)))
+                .add(n.normalize_or_zero().scale(bmr_number(op, "depth", 0.0f32)))
+        }
+        let next = if cap || inward.contains(v) {
+            bmr_add_copy(mut mesh, v, q)
+        } else {
+            mesh.positions[v] = q
+            v
+        }
+        copy.insert(v, next)
+    }
+    let orig_corners_ca = std.BTreeMap.new<u64, Vec<Vec<AttrElem>>>()
+    for i in ids {
+        let fc = mesh.attrs.capture_face_corners(i, mesh.faces[i].corners.len())
+        orig_corners_ca.insert(i, fc)
+    }
+    for i in ids {
+        let f_attr = mesh.attrs.capture_face(i)
+        let orig_ca = match orig_corners_ca.get_cloned(i) {
+            .Some(v) => v
+            .None => return .Err(ba_core.err("missing corner attributes"))
+        }
+        if cap {
+            let bottom = mesh.faces[i].clone()
+            bottom.corners.reverse()
+            let bottom_ca = orig_ca.clone()
+            bottom_ca.reverse()
+            mesh.faces.push(bottom)
+            mesh.attrs.push_face(f_attr, bottom_ca)
+        }
+        let source = mesh.faces[i].corners.clone()
+        let n = source.len()
+        let updated_ca = orig_ca.clone()
+        let j: u64 = 0u64
+        while j < n {
+            let c = mesh.faces[i].corners[j]
+            let v = bmr_copy_of(copy, c.vertex)?
+            let c_uv = c.uv
+            if !extrude && v != c.vertex {
+                let diff = mesh.positions[v].sub(mesh.positions[c.vertex])
+                c_uv = bmr_inset_uv(source, j, mesh.positions, diff)
+                if mesh.attrs.corner_attrs.len() > 0u64 {
+                    let (w1, w2) = bmr_inset_weights(source, j, mesh.positions, diff)
+                    let prev = (j + n - 1u64) % n
+                    let next = (j + 1u64) % n
+                    updated_ca[j] = mesh.attrs.tangent_corner(
+                        orig_ca[j],
+                        orig_ca[prev],
+                        orig_ca[next],
+                        w1,
+                        w2,
+                    )
+                }
+            }
+            mesh.faces[i].corners[j] = Corner { vertex: v, uv: c_uv }
+            j += 1u64
+        }
+        let k: u64 = 0u64
+        while k < mesh.attrs.corner_attrs.len() {
+            if i < mesh.attrs.corner_attrs[k].values.len() {
+                let rlen = mesh.attrs.corner_attrs[k].values[i].len()
+                let jj: u64 = 0u64
+                while jj < rlen {
+                    mesh.attrs.corner_attrs[k].values[i][jj] = updated_ca[jj][k]
+                    jj += 1u64
+                }
+            }
+            k += 1u64
+        }
+    }
+    for ent in border {
+        let i = ent.0
+        let j = ent.1
+        let a = ent.2
+        let b = ent.3
+        let face = mesh.faces[i]
+        let cn = face.corners.len()
+        let nj = (j + 1u64) % cn
+        let mat = face.material
+        let smooth = face.smooth
+        let corners = Vec.new<Corner>()
+        corners.push(a)
+        corners.push(b)
+        corners.push(face.corners[nj])
+        corners.push(face.corners[j])
+        let quad = Face { corners: corners, material: mat, smooth: smooth }
+        let f_attr = mesh.attrs.capture_face(i)
+        let orig_ca = match orig_corners_ca.get_cloned(i) {
+            .Some(v) => v
+            .None => return .Err(ba_core.err("missing corner attributes"))
+        }
+        let cur_ca = mesh.attrs.capture_face_corners(i, cn)
+        let vals = Vec.new<Vec<AttrElem>>()
+        vals.push(orig_ca[j].clone())
+        vals.push(orig_ca[nj].clone())
+        vals.push(cur_ca[nj].clone())
+        vals.push(cur_ca[j].clone())
+        mesh.faces.push(quad)
+        mesh.attrs.push_face(f_attr, vals)
+    }
+    .Ok(())
+}
+
+pub fn Mesh.region_op(
+        mut mesh: Mesh,
+        op: std.json.Value,
+        sel: Selection,
+    ) -> Result<(), ba_core.Error> {
+        let extrude: bool = match ba_core.j_get_str(op, "op") {
+            .Some(s) => s == "extrude"
+            .None => false
+        }
+        let delta = bmr_vector(op, "offset", math.Vec3.ZERO)?
+        let scale = bmr_number(op, "scale", 1.0f32)
+        if !(sel.domain is Domain.Face) {
+            let verts = Vec.new<u64>()
+            if sel.domain is Domain.Vert {
+                for id in sel.ids.to_vec_cloned() {
+                    verts.push(id)
+                }
+            } else {
+                for id in sel.ids.to_vec_cloned() {
+                    let e = mesh.edges[id]
+                    verts.push(e[0])
+                    verts.push(e[1])
+                }
+            }
+            let center = math.Vec3.ZERO
+            for v in verts {
+                center = center.add(mesh.positions[v])
+            }
+            center = center.scale(1.0f32 / verts.len().to_f32())
+            let copies = std.BTreeMap.new<u64, u64>()
+            for v in verts {
+                let q = center
+                    .add(mesh.positions[v].sub(center).scale(scale))
+                    .add(delta)
+                let new_v = bmr_add_copy(mut mesh, v, q)
+                copies.insert(v, new_v)
+                if sel.domain is Domain.Vert {
+                    mesh.edges.push([v, new_v])
+                }
+            }
+            if sel.domain is Domain.Edge {
+                let directed = std.BTreeSet.new<ba_core.U64Pair>()
+                for f in mesh.faces {
+                    let n = f.corners.len()
+                    let ci: u64 = 0u64
+                    while ci < n {
+                        let ni = (ci + 1u64) % n
+                        directed.insert(ba_core.U64Pair {
+                            a: f.corners[ci].vertex
+                            b: f.corners[ni].vertex
+                        })
+                        ci += 1u64
+                    }
+                }
+                let adj = std.BTreeMap.new<ba_core.U64Pair, (u64, u64, u64)>()
+                let fi: u64 = 0u64
+                while fi < mesh.faces.len() {
+                    let n = mesh.faces[fi].corners.len()
+                    let ci: u64 = 0u64
+                    while ci < n {
+                        let ni = (ci + 1u64) % n
+                        let k = ba_core.U64Pair {
+                            a: mesh.faces[fi].corners[ci].vertex
+                            b: mesh.faces[fi].corners[ni].vertex
+                        }
+                        if !adj.contains(k) {
+                            adj.insert(k, (fi, ci, ni))
+                        }
+                        ci += 1u64
+                    }
+                    fi += 1u64
+                }
+                for id in sel.ids.to_vec_cloned() {
+                    let e = mesh.edges[id]
+                    let a = e[0]
+                    let b = e[1]
+                    let adj_info = adj.get_cloned(ba_core.U64Pair { a: a, b: b })
+                    if adj_info is .None {
+                        adj_info = adj.get_cloned(ba_core.U64Pair { a: b, b: a })
+                    }
+                    let fwd = ba_core.U64Pair { a: a, b: b }
+                    let rev = ba_core.U64Pair { a: b, b: a }
+                    if directed.contains(fwd) && !directed.contains(rev) {
+                        let tmp = a
+                        a = b
+                        b = tmp
+                    }
+                    match adj_info {
+                        .Some(info) => {
+                            let fi = info.0
+                            let ci = info.1
+                            let ni = info.2
+                            let f_ref = mesh.faces[fi]
+                            let mat = f_ref.material
+                            let smooth = f_ref.smooth
+                            let f_len = f_ref.corners.len()
+                            let same_a = f_ref.corners[ci].vertex == a
+                            let ca = if same_a {
+                                f_ref.corners[ci]
+                            } else {
+                                f_ref.corners[ni]
+                            }
+                            let cb = if same_a {
+                                f_ref.corners[ni]
+                            } else {
+                                f_ref.corners[ci]
+                            }
+                            let corners = Vec.new<Corner>()
+                            corners.push(Corner { vertex: a, uv: ca.uv })
+                            corners.push(Corner { vertex: b, uv: cb.uv })
+                            corners.push(Corner {
+                                vertex: bmr_copy_of(copies, b)?
+                                uv: cb.uv
+                            })
+                            corners.push(Corner {
+                                vertex: bmr_copy_of(copies, a)?
+                                uv: ca.uv
+                            })
+                            let quad = Face { corners: corners, material: mat, smooth: smooth }
+                            let f_attr = mesh.attrs.capture_face(fi)
+                            let fc = mesh.attrs.capture_face_corners(fi, f_len)
+                            let ea = if same_a {
+                                fc[ci].clone()
+                            } else {
+                                fc[ni].clone()
+                            }
+                            let eb = if same_a {
+                                fc[ni].clone()
+                            } else {
+                                fc[ci].clone()
+                            }
+                            let vals = Vec.new<Vec<AttrElem>>()
+                            vals.push(ea.clone())
+                            vals.push(eb.clone())
+                            vals.push(eb.clone())
+                            vals.push(ea.clone())
+                            mesh.faces.push(quad)
+                            mesh.attrs.push_face(f_attr, vals)
+                        }
+                        .None => {
+                            let corners = Vec.new<Corner>()
+                            corners.push(Corner { vertex: a, uv: math.Vec2.ZERO })
+                            corners.push(Corner { vertex: b, uv: math.Vec2.ZERO })
+                            corners.push(Corner {
+                                vertex: bmr_copy_of(copies, b)?
+                                uv: math.Vec2.ZERO
+                            })
+                            corners.push(Corner {
+                                vertex: bmr_copy_of(copies, a)?
+                                uv: math.Vec2.ZERO
+                            })
+                            mesh.faces.push(Face { corners: corners, material: 0u32, smooth: false })
+                            let df = mesh.attrs.default_face()
+                            let dc = mesh.attrs.default_corner()
+                            let vals = Vec.new<Vec<AttrElem>>()
+                            vals.push(dc.clone())
+                            vals.push(dc.clone())
+                            vals.push(dc.clone())
+                            vals.push(dc.clone())
+                            mesh.attrs.push_face(df, vals)
+                        }
+                    }
+                }
+            }
+            return .Ok(())
+        }
+        let individual = !extrude && bmr_flag(op, "individual", false)
+        let all = std.BTreeMap.new<ba_core.U64Pair, u64>()
+        for f in mesh.faces {
+            let n = f.corners.len()
+            let ci: u64 = 0u64
+            while ci < n {
+                let a = f.corners[ci]
+                let b = f.corners[(ci + 1u64) % n]
+                let k = bmr_key(a.vertex, b.vertex)
+                let prev = match all.get_cloned(k) {
+                    .Some(v) => v
+                    .None => 0u64
+                }
+                all.insert(k, prev + 1u64)
+                ci += 1u64
+            }
+        }
+        if individual {
+            for i in sel.ids.to_vec_cloned() {
+                let one = Vec.new<u64>()
+                one.push(i)
+                bmr_offset_region(mut mesh, op, one, all)?
+            }
+        } else {
+            let incident = std.BTreeMap.new<ba_core.U64Pair, Vec<u64>>()
+            for i in sel.ids.to_vec_cloned() {
+                let f = mesh.faces[i]
+                let n = f.corners.len()
+                let ci: u64 = 0u64
+                while ci < n {
+                    let a = f.corners[ci]
+                    let b = f.corners[(ci + 1u64) % n]
+                    let k = bmr_key(a.vertex, b.vertex)
+                    let list = match incident.get_cloned(k) {
+                        .Some(v) => v
+                        .None => Vec.new<u64>()
+                    }
+                    list.push(i)
+                    incident.insert(k, list)
+                    ci += 1u64
+                }
+            }
+            let remaining = sel.ids.clone()
+            while !remaining.is_empty() {
+                let root = match remaining.pop_first() {
+                    .Some(v) => v
+                    .None => return .Err(ba_core.err("missing remaining face"))
+                }
+                let island = Vec.new<u64>()
+                island.push(root)
+                let j: u64 = 0u64
+                while j < island.len() {
+                    let f = mesh.faces[island[j]]
+                    let n = f.corners.len()
+                    let ci: u64 = 0u64
+                    while ci < n {
+                        let a = f.corners[ci]
+                        let b = f.corners[(ci + 1u64) % n]
+                        let k = bmr_key(a.vertex, b.vertex)
+                        match incident.get_view(k) {
+                            .Some(list) => {
+                                let li: u64 = 0u64
+                                while li < list.len() {
+                                    let id = list[li]
+                                    if remaining.remove(id) {
+                                        island.push(id)
+                                    }
+                                    li += 1u64
+                                }
+                            }
+                            .None => return .Err(ba_core.err("missing incident face"))
+                        }
+                        ci += 1u64
+                    }
+                    j += 1u64
+                }
+                bmr_offset_region(mut mesh, op, island, all)?
+            }
+        }
+        .Ok(())
+    }
+
+    pub fn region_ops(
+        mut mesh: Mesh,
+        op: std.json.Value,
+        sel: Selection,
+    ) -> Result<(), ba_core.Error> {
+        mesh.region_op(op, sel)
+    }
+
+pub fn Mesh.r#region(
+        mut mesh: Mesh,
+        op: std.json.Value,
+        sel: Selection,
+    ) -> Result<(), ba_core.Error> {
+        mesh.region_op(op, sel)
+    }

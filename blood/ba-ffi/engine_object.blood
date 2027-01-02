@@ -1,0 +1,833 @@
+// SPDX-License-Identifier: MIT
+// Object query, transform, hierarchy, duplicate/delete, placement, and data
+// inspection operations over the unified pure-Blood SceneState model.
+// Port of crates/ba-ffi/src/engine/doc_fallback.rs + engine/object_ops.rs.
+namespace ba_ffi
+
+priv fn engine_object_require_idx(mut s: SceneState, id: u32) -> u64 fails { FfiError } {
+    let .Some(oi) = s.find_object_idx(id) else {
+        fail err_invalid("unknown object id $id")
+    }
+    if engine_scene_object_removed(s, oi) {
+        fail err_invalid("unknown object id $id")
+    }
+    oi
+}
+
+priv fn engine_object_bounds_inner(mut st: SceneState, id: u32, evaluated: u32) -> BaBounds fails { FfiError } {
+    let _ = evaluated
+    let oi = engine_object_require_idx(mut st, id)?
+    let obj = st.objects[oi].clone()
+    let wm = st.world_matrix(id)?
+    let b = Aabb.empty()
+    if obj.kind == BA_OBJ_MESH {
+        let .Some(did) = obj.data_id else {
+            fail err_invalid("object '${obj.name}' has no mesh data")
+        }
+        let .Some(mi) = st.find_mesh_idx(did) else {
+            fail err_invalid("object '${obj.name}' references missing mesh datablock $did")
+        }
+        let positions = if evaluated != 0u32 {
+            standalone_eval_mesh(st.clone(), id)?
+        } else {
+            st.meshes[mi].clone()
+        }.positions
+        if positions.is_empty() {
+            fail err_invalid("object '${obj.name}' has no vertices")
+        }
+        for p in positions {
+            let q = wm.transform_point(Vec3.from_arr(p))
+            if !Vec3.is_finite(q) {
+                fail err_invalid("non-finite object bounds")
+            }
+            b.include(q)
+        }
+    } else if obj.kind == BA_OBJ_POINTCLOUD {
+        let .Some(did) = obj.data_id else {
+            fail err_invalid("object '${obj.name}' has no point cloud data")
+        }
+        let .Some(pi) = st.find_pointcloud_idx(did) else {
+            fail err_invalid("object '${obj.name}' references missing point cloud datablock $did")
+        }
+        let pc = st.pointclouds[pi].clone()
+        if pc.positions.is_empty() {
+            fail err_invalid("object '${obj.name}' has no vertices")
+        }
+        for i in 0u64..pc.positions.len() {
+            let c = wm.transform_point(Vec3.from_arr(pc.positions[i]))
+            let r = if i < pc.radii.len() {
+                pc.radii[i]
+            } else {
+                0.0f32
+            }
+            if !Vec3.is_finite(c) || !std.f32.is_finite(r) {
+                fail err_invalid("non-finite object bounds")
+            }
+            b.include(Vec3.new(c.x - r, c.y - r, c.z - r))
+            b.include(Vec3.new(c.x + r, c.y + r, c.z + r))
+        }
+    } else if obj.kind == BA_OBJ_CURVE || obj.kind == BA_OBJ_CURVES {
+        let .Some(did) = obj.data_id else {
+            fail err_invalid("object '${obj.name}' has no curve data")
+        }
+        let .Some(ci) = st.find_curve_idx(did) else {
+            fail err_invalid("object '${obj.name}' references missing curve datablock $did")
+        }
+        let curve = st.curves[ci].clone()
+        if curve.points.is_empty() {
+            fail err_invalid("object '${obj.name}' has no vertices")
+        }
+        for p in curve.points {
+            let q = wm.transform_point(Vec3.from_arr(p))
+            if !Vec3.is_finite(q) {
+                fail err_invalid("non-finite object bounds")
+            }
+            b.include(q)
+        }
+    } else {
+        b.include(wm.transform_point(Vec3.zero()))
+    }
+    if !b.valid {
+        fail err_invalid("object '${obj.name}' has no bounds")
+    }
+    b.to_ba()
+}
+
+priv fn engine_object_translate_world(mut st: SceneState, id: u32, delta: [f32; 3]) fails { FfiError } {
+    check_finite_f32_slice("translation", delta)?
+    let oi = engine_object_require_idx(mut st, id)?
+    let obj = st.objects[oi].clone()
+    if obj.library is .Some(_) && !obj.is_override {
+        fail err_invalid("linked datablock: create a local override first")
+    }
+    let world_delta = Vec3.from_arr(delta)
+    let local_delta = if obj.parent is .Some(pid) {
+        let parent_world = st.world_matrix(pid)?
+        let .Some(inv) = parent_world.inverse_affine() else {
+            fail err_invalid("the parent's scale is 0 on an axis | fix: give the parent a scale other than 0 first")
+        }
+        inv.transform_vec(world_delta)
+    } else {
+        world_delta
+    }
+    let tr = obj.transform
+    let next = Vec3.from_arr(tr.location).add(local_delta).to_arr()
+    check_finite_f32_slice("object location", next)?
+    let copy = obj.clone()
+    copy.transform = Transform { location: next, rotation: tr.rotation, scale: tr.scale }
+    st.objects[oi] = copy
+}
+
+priv fn engine_object_name_inner(mut st: SceneState, id: u32) -> str fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    st.objects[oi].name.clone()
+}
+
+priv fn engine_object_kind_inner(mut st: SceneState, id: u32) -> u32 fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    st.objects[oi].kind
+}
+
+priv fn engine_object_get_pos_inner(mut st: SceneState, id: u32) -> [f32; 3] fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    let v = st.objects[oi].transform.location
+    check_finite_f32_slice("object location", v)?
+    v
+}
+
+priv fn engine_object_get_rot_inner(mut st: SceneState, id: u32) -> [f32; 3] fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    let v = st.objects[oi].transform.rotation
+    check_finite_f32_slice("object rotation", v)?
+    v
+}
+
+priv fn engine_object_get_scale_inner(mut st: SceneState, id: u32) -> [f32; 3] fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    let v = st.objects[oi].transform.scale
+    check_finite_f32_slice("object scale", v)?
+    v
+}
+
+priv fn engine_object_move_by_inner(mut st: SceneState, id: u32, dx: f32, dy: f32, dz: f32) fails { FfiError } {
+    let delta = [dx, dy, dz]
+    engine_object_translate_world(mut st, id, delta)?
+    st.edited = true
+}
+
+priv fn engine_object_rotate_by_inner(mut st: SceneState, id: u32, drx: f32, dry: f32, drz: f32) fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    let obj = st.objects[oi].clone()
+    if obj.library is .Some(_) && !obj.is_override {
+        fail err_invalid("linked datablock: create a local override first")
+    }
+    let tr = obj.transform
+    let next = [
+        tr.rotation[0u64] + drx,
+        tr.rotation[1u64] + dry,
+        tr.rotation[2u64] + drz,
+    ]
+    check_finite_f32_slice("object rotation", next)?
+    let copy = obj.clone()
+    copy.transform = Transform { location: tr.location, rotation: next, scale: tr.scale }
+    st.objects[oi] = copy
+    st.edited = true
+}
+
+priv fn engine_object_get_parent_inner(mut st: SceneState, id: u32) -> Option<u32> fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    let parent = st.objects[oi].parent
+    if parent is .Some(pid) {
+        if st.find_object_idx(pid).is_none() {
+            return .None
+        }
+        return .Some(pid)
+    }
+    .None
+}
+
+priv fn engine_object_unparent_inner(mut st: SceneState, id: u32) fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    let obj = st.objects[oi].clone()
+    obj.parent = .None
+    obj.parent_bone = .None
+    st.objects[oi] = obj
+    st.edited = true
+}
+
+priv fn engine_object_children_inner(mut st: SceneState, id: u32) -> Vec<u32> fails { FfiError } {
+    let _oi = engine_object_require_idx(mut st, id)?
+    let ids = Vec.new<u32>()
+    for i in 0u64..st.objects.len() {
+        if engine_scene_object_removed(st, i) { continue }
+        let parent = st.objects[i].parent
+        if parent is .Some(pid) {
+            if pid == id {
+                ids.push(st.objects[i].id)
+            }
+        }
+    }
+    ids.sort_by { a, b =>
+        if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    ids
+}
+
+priv fn engine_object_duplicate_inner(
+    mut st: SceneState,
+    id: u32,
+    new_name: Option<str>,
+    linked_data: u32,
+) -> u32 fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    let src = st.objects[oi].clone()
+    let base = match new_name {
+        .Some(n) => n.clone(),
+        .None => src.name.clone(),
+    }
+    let name = st.unique_object_name(base)
+    let new_id = st.alloc_obj_id()?
+    let copy = src.clone()
+    copy.id = new_id
+    copy.name = name.clone()
+    if src.data_id is .Some(did) {
+        if src.kind == BA_OBJ_MESH {
+            let .Some(mi) = st.find_mesh_idx(did) else {
+                fail err_invalid("object '${src.name}' references missing mesh datablock $did")
+            }
+            if linked_data != 0u32 {
+                let mesh = st.meshes[mi].clone()
+                if mesh.users < BA_INVALID_ID {
+                    mesh.users = mesh.users + 1u32
+                }
+                st.meshes[mi] = mesh
+            } else {
+                let data_id = st.alloc_id()?
+                let mesh = st.meshes[mi].clone()
+                mesh.id = data_id
+                mesh.users = 1u32
+                st.meshes.push(mesh)
+                copy.data_id = .Some(data_id)
+            }
+        } else if src.kind == BA_OBJ_POINTCLOUD {
+            let .Some(pi) = st.find_pointcloud_idx(did) else {
+                fail err_invalid("object '${src.name}' references missing point cloud datablock $did")
+            }
+            if linked_data != 0u32 {
+                let pc = st.pointclouds[pi].clone()
+                if pc.users < BA_INVALID_ID {
+                    pc.users = pc.users + 1u32
+                }
+                st.pointclouds[pi] = pc
+            } else {
+                let data_id = st.alloc_id()?
+                let pc = st.pointclouds[pi].clone()
+                pc.id = data_id
+                pc.users = 1u32
+                st.pointclouds.push(pc)
+                copy.data_id = .Some(data_id)
+            }
+        } else if src.kind == BA_OBJ_CURVE || src.kind == BA_OBJ_CURVES {
+            if linked_data == 0u32 {
+                let .Some(ci) = st.find_curve_idx(did) else {
+                    fail err_invalid("object '${src.name}' references missing curve datablock $did")
+                }
+                let data_id = st.alloc_id()?
+                let curve = st.curves[ci].clone()
+                curve.id = data_id
+                st.curves.push(curve)
+                copy.data_id = .Some(data_id)
+            }
+        } else if src.kind == BA_OBJ_LIGHT {
+            if linked_data == 0u32 {
+                let .Some(li) = st.find_light_idx(did) else {
+                    fail err_invalid("object '${src.name}' references missing light datablock $did")
+                }
+                let data_id = st.alloc_id()?
+                let light = st.lights[li].clone()
+                light.id = data_id
+                st.lights.push(light)
+                copy.data_id = .Some(data_id)
+            }
+        } else if src.kind == BA_OBJ_CAMERA {
+            if linked_data == 0u32 {
+                let .Some(ci) = st.find_camera_idx(did) else {
+                    fail err_invalid("object '${src.name}' references missing camera datablock $did")
+                }
+                let data_id = st.alloc_id()?
+                let cam = st.cameras[ci].clone()
+                cam.id = data_id
+                st.cameras.push(cam)
+                copy.data_id = .Some(data_id)
+            }
+        } else if src.kind == BA_OBJ_ARMATURE {
+            if linked_data == 0u32 {
+                let .Some(ai) = st.find_armature_idx(did) else {
+                    fail err_invalid("object '${src.name}' references missing armature datablock $did")
+                }
+                let data_id = st.alloc_id()?
+                let arm = st.armatures[ai].clone()
+                arm.id = data_id
+                st.armatures.push(arm)
+                copy.data_id = .Some(data_id)
+            }
+        }
+    }
+    let src_id = src.id
+    for ci in 0u64..st.collections.len() {
+        let col = st.collections[ci].clone()
+        let has_src = for oid in col.objects {
+            if oid == src_id {
+                break true
+            }
+        } else {
+            false
+        }
+        let has_new = for oid in col.objects {
+            if oid == new_id {
+                break true
+            }
+        } else {
+            false
+        }
+        let has_ref = for cid in copy.collections {
+            if cid == col.id {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_src || has_ref {
+            if !has_new {
+                st.collections[ci].objects.push(new_id)
+            }
+            if !has_ref {
+                copy.collections.push(col.id)
+            }
+        }
+    }
+    st.objects.push(copy)
+    st.edited = true
+    new_id
+}
+
+priv fn engine_object_delete_inner(mut st: SceneState, id: u32) fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    let obj = st.objects[oi].clone()
+    for i in 0u64..st.objects.len() {
+        if st.objects[i].parent is .Some(pid) {
+            if pid == id {
+                let child = st.objects[i].clone()
+                child.parent = .None
+                child.parent_bone = .None
+                st.objects[i] = child
+            }
+        }
+    }
+    for ci in 0u64..st.collections.len() {
+        let col = st.collections[ci].clone()
+        let kept = Vec.with_capacity<u32>(col.objects.len())
+        for oid in col.objects {
+            if oid != id {
+                kept.push(oid)
+            }
+        }
+        col.objects = kept
+        st.collections[ci] = col
+    }
+    if obj.kind == BA_OBJ_MESH {
+        if obj.data_id is .Some(did) {
+            if st.find_mesh_idx(did) is .Some(mi) {
+                let mesh = st.meshes[mi].clone()
+                if mesh.users > 0u32 {
+                    mesh.users = mesh.users - 1u32
+                } else {
+                    mesh.users = 0u32
+                }
+                st.meshes[mi] = mesh
+            }
+        }
+    } else if obj.kind == BA_OBJ_POINTCLOUD {
+        if obj.data_id is .Some(did) {
+            if st.find_pointcloud_idx(did) is .Some(pi) {
+                let pc = st.pointclouds[pi].clone()
+                if pc.users > 0u32 {
+                    pc.users = pc.users - 1u32
+                } else {
+                    pc.users = 0u32
+                }
+                st.pointclouds[pi] = pc
+            }
+        }
+    }
+    if st.active_camera is .Some(aid) {
+        if aid == id {
+            st.active_camera = .None
+        } else if obj.kind == BA_OBJ_CAMERA {
+            if obj.data_id is .Some(did) {
+                if did == aid {
+                    st.active_camera = .None
+                }
+            }
+        }
+    }
+    if st.active_object is .Some(aid) {
+        if aid == id {
+            st.active_object = .None
+        }
+    }
+    let remaining = Vec.with_capacity<SceneObject>(if st.objects.len() > 0u64 {
+        st.objects.len() - 1u64
+    } else {
+        0u64
+    })
+    for i in 0u64..st.objects.len() {
+        if i != oi {
+            remaining.push(st.objects[i].clone())
+        }
+    }
+    st.objects = remaining
+    st.edited = true
+}
+
+priv fn engine_object_set_hidden_inner(mut st: SceneState, id: u32, hidden: u32) fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    let obj = st.objects[oi].clone()
+    let flag = hidden != 0u32
+    obj.hidden_viewport = flag
+    obj.hidden_render = flag
+    st.objects[oi] = obj
+    st.edited = true
+}
+
+priv fn engine_object_is_hidden_inner(mut st: SceneState, id: u32) -> bool fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    let obj = st.objects[oi].clone()
+    obj.hidden_render || obj.hidden_viewport
+}
+
+priv fn engine_object_align_delta(
+    mode: u32,
+    smin: f32,
+    smax: f32,
+    tmin: f32,
+    tmax: f32,
+) -> f32 fails { FfiError } {
+    if mode == BA_ALIGN_CENTER {
+        (tmin + tmax) * 0.5f32 - (smin + smax) * 0.5f32
+    } else if mode == BA_ALIGN_MIN {
+        tmin - smin
+    } else if mode == BA_ALIGN_MAX {
+        tmax - smax
+    } else if mode == BA_ALIGN_MIN_TO_MAX {
+        tmax - smin
+    } else if mode == BA_ALIGN_MAX_TO_MIN {
+        tmin - smax
+    } else {
+        fail err_invalid("unknown align mode")
+    }
+}
+
+priv fn engine_object_place_on_inner(mut st: SceneState, id: u32, target_id: u32, gap: f32) fails { FfiError } {
+    let _oi = engine_object_require_idx(mut st, id)?
+    let _ti = engine_object_require_idx(mut st, target_id)?
+    if id == target_id {
+        fail err_invalid("cannot place an object on itself")
+    }
+    let source = engine_object_bounds_inner(mut st, id, 1u32)?
+    let target = engine_object_bounds_inner(mut st, target_id, 1u32)?
+    let dz = target.max[2u64] + gap - source.min[2u64]
+    let delta = [0.0f32, 0.0f32, dz]
+    check_finite_f32_slice("placement", delta)?
+    engine_object_translate_world(mut st, id, delta)?
+    st.edited = true
+}
+
+priv fn engine_object_align_to_inner(
+    mut st: SceneState,
+    id: u32,
+    target_id: u32,
+    axis_mask: u32,
+    mode: u32,
+) fails { FfiError } {
+    if axis_mask == 0u32 || axis_mask > 7u32 {
+        fail err_invalid("axis_mask is $axis_mask | fix: add up the axes to align: X is 1, Y is 2, Z is 4")
+    }
+    if mode > BA_ALIGN_MAX_TO_MIN {
+        fail err_invalid("unknown align mode")
+    }
+    let _oi = engine_object_require_idx(mut st, id)?
+    let _ti = engine_object_require_idx(mut st, target_id)?
+    if id == target_id {
+        fail err_invalid("cannot align an object to itself")
+    }
+    let source = engine_object_bounds_inner(mut st, id, 1u32)?
+    let target = engine_object_bounds_inner(mut st, target_id, 1u32)?
+    let delta = [0.0f32, 0.0f32, 0.0f32]
+    if (axis_mask & 1u32) != 0u32 {
+        delta[0u64] = engine_object_align_delta(mode, source.min[0u64], source.max[0u64], target.min[0u64], target.max[0u64])?
+    }
+    if (axis_mask & 2u32) != 0u32 {
+        delta[1u64] = engine_object_align_delta(mode, source.min[1u64], source.max[1u64], target.min[1u64], target.max[1u64])?
+    }
+    if (axis_mask & 4u32) != 0u32 {
+        delta[2u64] = engine_object_align_delta(mode, source.min[2u64], source.max[2u64], target.min[2u64], target.max[2u64])?
+    }
+    check_finite_f32_slice("alignment", delta)?
+    engine_object_translate_world(mut st, id, delta)?
+    st.edited = true
+}
+
+priv fn engine_object_material_slots_inner(mut st: SceneState, id: u32) -> Vec<u32> fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    st.objects[oi].materials.clone()
+}
+
+priv fn engine_object_modifiers_inner(mut st: SceneState, id: u32) -> Vec<str> fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    let names = Vec.new<str>()
+    let obj = st.objects[oi].clone()
+    for md in obj.modifiers {
+        names.push(md.name.clone())
+    }
+    names
+}
+
+priv fn engine_object_shape_keys_inner(mut st: SceneState, id: u32) -> Vec<str> fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    let names = Vec.new<str>()
+    let obj = st.objects[oi].clone()
+    if obj.kind == BA_OBJ_MESH {
+        if obj.data_id is .Some(did) {
+            if st.find_mesh_idx(did) is .Some(mi) {
+                let mesh = st.meshes[mi].clone()
+                for key in mesh.shape_keys {
+                    names.push(key.name.clone())
+                }
+            }
+        }
+    }
+    names
+}
+
+priv fn engine_object_attributes_inner(mut st: SceneState, id: u32) -> Vec<str> fails { FfiError } {
+    let oi = engine_object_require_idx(mut st, id)?
+    let names = Vec.new<str>()
+    let obj = st.objects[oi].clone()
+    if obj.kind == BA_OBJ_MESH {
+        if obj.data_id is .Some(did) {
+            if st.find_mesh_idx(did) is .Some(mi) {
+                let mesh = st.meshes[mi].clone()
+                for attr in mesh.attrs {
+                    if attr.name == "position" || attr.name == ".edge_verts"
+                        || attr.name == ".corner_vert" || attr.name == ".corner_edge" {
+                        continue
+                    }
+                    if attr.data_type > 2u32 { continue }
+                    if !(attr.width == 0u32 || attr.width == 1u32 || attr.width == 3u32) { continue }
+                    names.push(attr.name.clone())
+                }
+            }
+        }
+    }
+    names
+}
+
+pub fn impl_ba_object_name(scene: u64, id: u32, out_buf: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_name_inner(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    let name = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_bytes_buf(std.bytes.of_str(name), out_buf, cap, out_len)?
+}
+
+pub fn impl_ba_object_kind(scene: u64, id: u32, out_kind: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_kind, 4u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_kind_inner(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    let kind = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_kind, kind)?
+}
+
+pub fn impl_ba_object_bounds(scene: u64, id: u32, evaluated: u32, out: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out, 4u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_bounds_inner(mut st, id, evaluated)
+    scene_put(s_idx, s_bid, move st)
+    let bounds = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_BaBounds(out, bounds)?
+}
+
+pub fn impl_ba_object_get_pos(scene: u64, id: u32, out_xyz: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_get_pos_inner(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    let v = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_f32_3(out_xyz, v)?
+}
+
+pub fn impl_ba_object_get_rot(scene: u64, id: u32, out_xyz: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_get_rot_inner(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    let v = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_f32_3(out_xyz, v)?
+}
+
+pub fn impl_ba_object_get_scale(scene: u64, id: u32, out_xyz: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_get_scale_inner(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    let v = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_f32_3(out_xyz, v)?
+}
+
+pub fn impl_ba_object_move_by(scene: u64, id: u32, dx: f32, dy: f32, dz: f32) needs { FfiOs } fails { FfiError } {
+    let delta = [dx, dy, dz]
+    check_finite_f32_slice("translation", delta)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_move_by_inner(mut st, id, dx, dy, dz)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_object_rotate_by(scene: u64, id: u32, drx: f32, dry: f32, drz: f32) needs { FfiOs } fails { FfiError } {
+    let delta = [drx, dry, drz]
+    check_finite_f32_slice("rotation", delta)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_rotate_by_inner(mut st, id, drx, dry, drz)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_object_get_parent(scene: u64, id: u32, out_has_parent: u64, out_parent_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_has_parent, 4u64)?
+    check_ptr(out_parent_id, 4u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_get_parent_inner(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    let parent = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    let has_parent = if parent is .Some(pid) {
+        write_out_u32(out_parent_id, pid)?
+        1u32
+    } else {
+        write_out_u32(out_parent_id, BA_INVALID_ID)?
+        0u32
+    }
+    write_out_u32(out_has_parent, has_parent)?
+}
+
+pub fn impl_ba_object_unparent(scene: u64, id: u32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_unparent_inner(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_object_children(scene: u64, id: u32, out_ids: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_children_inner(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    let ids = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_u32_buf(ids, out_ids, cap, out_len)?
+}
+
+pub fn impl_ba_object_duplicate(scene: u64, id: u32, new_name: u64, linked_data: u32, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_id, 4u64)?
+    let name_opt = read_cstr_opt(new_name)?
+    if name_opt is .Some(n) {
+        if n.is_empty() {
+            fail err_invalid("invalid object name")
+        }
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_duplicate_inner(mut st, id, name_opt, linked_data)
+    scene_put(s_idx, s_bid, move st)
+    let new_id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_id, new_id)?
+}
+
+pub fn impl_ba_object_delete(scene: u64, id: u32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_delete_inner(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_object_set_hidden(scene: u64, id: u32, hidden: u32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_set_hidden_inner(mut st, id, hidden)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_object_is_hidden(scene: u64, id: u32, out_hidden: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_hidden, 4u64)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_is_hidden_inner(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    let hidden = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    let code = if hidden {
+        1u32
+    } else {
+        0u32
+    }
+    write_out_u32(out_hidden, code)?
+}
+
+pub fn impl_ba_object_place_on(scene: u64, id: u32, target_id: u32, gap: f32) needs { FfiOs } fails { FfiError } {
+    check_finite_f32("gap", gap)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_place_on_inner(mut st, id, target_id, gap)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_object_align_to(scene: u64, id: u32, target_id: u32, axis_mask: u32, mode: u32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_align_to_inner(mut st, id, target_id, axis_mask, mode)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_object_material_slots(scene: u64, id: u32, out_mat_ids: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_material_slots_inner(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    let ids = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_u32_buf(ids, out_mat_ids, cap, out_len)?
+}
+
+pub fn impl_ba_object_modifiers(scene: u64, id: u32, out_buf: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_modifiers_inner(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    let names = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_nul_list_buf(names, out_buf, cap, out_len)?
+}
+
+pub fn impl_ba_object_shape_keys(scene: u64, id: u32, out_buf: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_shape_keys_inner(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    let names = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_nul_list_buf(names, out_buf, cap, out_len)?
+}
+
+pub fn impl_ba_object_attributes(scene: u64, id: u32, out_buf: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try engine_object_attributes_inner(mut st, id)
+    scene_put(s_idx, s_bid, move st)
+    let names = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_nul_list_buf(names, out_buf, cap, out_len)?
+}

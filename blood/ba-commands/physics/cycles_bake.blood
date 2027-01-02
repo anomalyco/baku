@@ -1,0 +1,1729 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.cycles_bake
+
+//! Cycles UV bakes via the GPU bake service: `bake` / `bake.cycles`.
+//!
+//! One map of a mesh object's material (combined lighting, diffuse colour, emission, ambient
+//! occlusion, normals, ...) is baked through the object's UV space. The evaluated mesh is
+//! summarized as a `BakeMesh`, `BakeGpuSvc.bake_maps` produces a float RGBA image, and the
+//! encoded PNG/EXR replaces the destination only after it was checked.
+
+pub const UV_LIMIT: f32 = 1.0e10f32
+pub const PASS_COMBINED: str = "COMBINED"
+pub const PASS_DIFFUSE: str = "DIFFUSE"
+pub const PASS_GLOSSY: str = "GLOSSY"
+pub const PASS_TRANSMISSION: str = "TRANSMISSION"
+pub const PASS_EMIT: str = "EMIT"
+pub const PASS_NORMAL: str = "NORMAL"
+pub const PASS_AO: str = "AO"
+pub const PASS_ROUGHNESS: str = "ROUGHNESS"
+pub const PASS_SHADOW: str = "SHADOW"
+pub const PASS_UV: str = "UV"
+pub const PASS_ENVIRONMENT: str = "ENVIRONMENT"
+pub const PASS_POSITION: str = "POSITION"
+
+/// The image encoding of a bake result.
+@derive(Copy, Eq)
+pub enum OutputFormat {
+    Exr32
+    Png16
+    Png8
+}
+
+/// A validated `bake` request.
+pub struct Request {
+    pub object: str
+    pub path: Option<str>
+    pub image_name: Option<str>
+    pub format: OutputFormat
+    pub pass: str
+    pub pass_filter: str
+    pub resolution: u32
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub margin: u32
+    pub margin_type: str
+    pub material_slots: Vec<u32>
+    pub normal_space: str
+    pub normal_r: str
+    pub normal_g: str
+    pub normal_b: str
+    pub use_selected_to_active: bool
+    pub source_objects: Vec<str>
+    pub use_cage: bool
+    pub cage_object: Option<str>
+    pub cage_extrusion: f32
+    pub max_ray_distance: f32
+    pub device: str
+    pub uv_map: Option<str>
+    pub uv: Option<Vec<[f32; 2]>>
+    pub unwrap: bool
+    pub frame: Option<u32>
+}
+
+pub fn passes_list() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(PASS_COMBINED.clone())
+    out.push(PASS_DIFFUSE.clone())
+    out.push(PASS_GLOSSY.clone())
+    out.push(PASS_TRANSMISSION.clone())
+    out.push(PASS_EMIT.clone())
+    out.push(PASS_NORMAL.clone())
+    out.push(PASS_AO.clone())
+    out.push(PASS_ROUGHNESS.clone())
+    out.push(PASS_SHADOW.clone())
+    out.push(PASS_UV.clone())
+    out.push(PASS_ENVIRONMENT.clone())
+    out.push(PASS_POSITION.clone())
+    out
+}
+
+pub fn pass_filters_list() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("DIRECT")
+    out.push("INDIRECT")
+    out.push("COLOR")
+    out.push("DIFFUSE")
+    out.push("GLOSSY")
+    out.push("TRANSMISSION")
+    out.push("SUBSURFACE")
+    out.push("AO")
+    out.push("EMIT")
+    out.push("NONE")
+    out
+}
+
+pub fn margin_types_list() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("EXTEND")
+    out.push("ADJACENT_FACES")
+    out
+}
+
+pub fn normal_spaces_list() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("TANGENT")
+    out.push("OBJECT")
+    out.push("WORLD")
+    out
+}
+
+pub fn normal_swizzles_list() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("POS_X")
+    out.push("POS_Y")
+    out.push("POS_Z")
+    out.push("NEG_X")
+    out.push("NEG_Y")
+    out.push("NEG_Z")
+    out
+}
+
+pub fn devices_list() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("AUTO")
+    out.push("GPU")
+    out.push("CPU")
+    out.push("METAL")
+    out.push("OPTIX")
+    out.push("CUDA")
+    out.push("HIP")
+    out.push("ONEAPI")
+    out
+}
+
+pub fn formats_list() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("auto")
+    out.push("exr32")
+    out.push("png16")
+    out.push("png8")
+    out
+}
+
+fn params_hint() -> str {
+    "Check ba bake --help for the parameters and their ranges."
+}
+
+fn string_schema_nonempty() -> std.json.Value {
+    let s = ba_commands.jv.obj()
+    ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("string"))
+    ba_commands.jv.set(mut s, "minLength", move ba_commands.jv.u64_v(1u64))
+    s
+}
+
+fn string_schema() -> std.json.Value {
+    let s = ba_commands.jv.obj()
+    ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("string"))
+    s
+}
+
+fn int_schema(min: u64, default_val: Option<u64>) -> std.json.Value {
+    let s = ba_commands.jv.obj()
+    ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("integer"))
+    ba_commands.jv.set(mut s, "minimum", move ba_commands.jv.u64_v(min))
+    if default_val is .Some(d) {
+        ba_commands.jv.set(mut s, "default", move ba_commands.jv.u64_v(d))
+    }
+    s
+}
+
+fn enum_schema(values: Vec<str>, default_val: Option<str>) -> std.json.Value {
+    let s = ba_commands.jv.obj()
+    ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("string"))
+    let items = Vec.new<std.json.Value>()
+    for v in values.view_of() {
+        items.push(ba_commands.jv.str_v(v))
+    }
+    ba_commands.jv.set(mut s, "enum", move ba_commands.jv.list_v(move items))
+    if default_val is .Some(d) {
+        ba_commands.jv.set(mut s, "default", move ba_commands.jv.str_v(d))
+    }
+    s
+}
+
+fn number_schema(min: f64) -> std.json.Value {
+    let s = ba_commands.jv.obj()
+    ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("number"))
+    ba_commands.jv.set(mut s, "minimum", move ba_commands.jv.f64_v(min))
+    s
+}
+
+/// The parameters `bake` accepts.
+pub fn params_schema() -> std.json.Value {
+    let props = ba_commands.jv.obj()
+    ba_commands.jv.set(mut props, "object", move string_schema_nonempty())
+    ba_commands.jv.set(mut props, "path", move string_schema_nonempty())
+    ba_commands.jv.set(mut props, "image_name", move string_schema_nonempty())
+    ba_commands.jv.set(
+        mut props,
+        "type",
+        move enum_schema(passes_list(), .Some(PASS_COMBINED.clone())),
+    )
+    ba_commands.jv.set(
+        mut props,
+        "resolution",
+        move int_schema(1u64, .Some(1024u64)),
+    )
+    ba_commands.jv.set(mut props, "width", move int_schema(1u64, .None))
+    ba_commands.jv.set(mut props, "height", move int_schema(1u64, .None))
+    ba_commands.jv.set(
+        mut props,
+        "samples",
+        move int_schema(1u64, .Some(16u64)),
+    )
+    ba_commands.jv.set(
+        mut props,
+        "margin",
+        move int_schema(0u64, .Some(16u64)),
+    )
+    ba_commands.jv.set(
+        mut props,
+        "margin_type",
+        move enum_schema(margin_types_list(), .Some("ADJACENT_FACES")),
+    )
+    ba_commands.jv.set(
+        mut props,
+        "device",
+        move enum_schema(devices_list(), .Some("AUTO")),
+    )
+    ba_commands.jv.set(
+        mut props,
+        "normal_space",
+        move enum_schema(normal_spaces_list(), .Some("TANGENT")),
+    )
+    ba_commands.jv.set(
+        mut props,
+        "normal_r",
+        move enum_schema(normal_swizzles_list(), .Some("POS_X")),
+    )
+    ba_commands.jv.set(
+        mut props,
+        "normal_g",
+        move enum_schema(normal_swizzles_list(), .Some("POS_Y")),
+    )
+    ba_commands.jv.set(
+        mut props,
+        "normal_b",
+        move enum_schema(normal_swizzles_list(), .Some("POS_Z")),
+    )
+    ba_commands.jv.set(mut props, "pass_direct", move {
+        let s = ba_commands.jv.obj()
+        ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("boolean"))
+        s
+    })
+    ba_commands.jv.set(mut props, "pass_indirect", move {
+        let s = ba_commands.jv.obj()
+        ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("boolean"))
+        s
+    })
+    ba_commands.jv.set(mut props, "pass_color", move {
+        let s = ba_commands.jv.obj()
+        ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("boolean"))
+        s
+    })
+    ba_commands.jv.set(mut props, "pass_filter", move {
+        let s = ba_commands.jv.obj()
+        let any_of = Vec.new<std.json.Value>()
+        let string_case = ba_commands.jv.obj()
+        ba_commands.jv.set(mut string_case, "type", move ba_commands.jv.str_v("string"))
+        any_of.push(string_case)
+        let arr_case = ba_commands.jv.obj()
+        ba_commands.jv.set(mut arr_case, "type", move ba_commands.jv.str_v("array"))
+        let item_props = ba_commands.jv.obj()
+        ba_commands.jv.set(mut item_props, "type", move ba_commands.jv.str_v("string"))
+        let item_enum = Vec.new<std.json.Value>()
+        for v in pass_filters_list().view_of() {
+            item_enum.push(ba_commands.jv.str_v(v))
+        }
+        ba_commands.jv.set(
+            mut item_props,
+            "enum",
+            move ba_commands.jv.list_v(move item_enum),
+        )
+        ba_commands.jv.set(mut arr_case, "items", move item_props)
+        any_of.push(arr_case)
+        ba_commands.jv.set(mut s, "anyOf", move ba_commands.jv.list_v(move any_of))
+        s
+    })
+    ba_commands.jv.set(mut props, "use_selected_to_active", move {
+        let s = ba_commands.jv.obj()
+        ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("boolean"))
+        s
+    })
+    ba_commands.jv.set(mut props, "source_objects", move {
+        let s = ba_commands.jv.obj()
+        ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("array"))
+        let items_schema = ba_commands.jv.obj()
+        ba_commands.jv.set(mut items_schema, "type", move ba_commands.jv.str_v("string"))
+        ba_commands.jv.set(mut items_schema, "minLength", move ba_commands.jv.u64_v(1u64))
+        ba_commands.jv.set(mut s, "items", move items_schema)
+        s
+    })
+    ba_commands.jv.set(mut props, "material_slots", move {
+        let s = ba_commands.jv.obj()
+        ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("array"))
+        let items_schema = ba_commands.jv.obj()
+        ba_commands.jv.set(mut items_schema, "type", move ba_commands.jv.str_v("integer"))
+        ba_commands.jv.set(mut items_schema, "minimum", move ba_commands.jv.u64_v(0u64))
+        ba_commands.jv.set(mut s, "items", move items_schema)
+        s
+    })
+    ba_commands.jv.set(mut props, "use_cage", move {
+        let s = ba_commands.jv.obj()
+        ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("boolean"))
+        s
+    })
+    ba_commands.jv.set(mut props, "cage_object", move string_schema_nonempty())
+    ba_commands.jv.set(mut props, "cage_extrusion", move number_schema(0.0))
+    ba_commands.jv.set(mut props, "max_ray_distance", move number_schema(0.0))
+    ba_commands.jv.set(mut props, "uv_map", move string_schema_nonempty())
+    ba_commands.jv.set(mut props, "uv_layer", move string_schema_nonempty())
+    ba_commands.jv.set(mut props, "unwrap", move {
+        let s = ba_commands.jv.obj()
+        ba_commands.jv.set(mut s, "type", move ba_commands.jv.str_v("boolean"))
+        s
+    })
+    ba_commands.jv.set(
+        mut props,
+        "format",
+        move enum_schema(formats_list(), .Some("auto")),
+    )
+    ba_commands.jv.set(mut props, "frame", move int_schema(0u64, .None))
+    let required = Vec.new<std.json.Value>()
+    required.push(ba_commands.jv.str_v("object"))
+    let schema = ba_commands.jv.obj()
+    ba_commands.jv.set(mut schema, "type", move ba_commands.jv.str_v("object"))
+    ba_commands.jv.set(
+        mut schema,
+        "additionalProperties",
+        move ba_commands.jv.bool_v(false),
+    )
+    ba_commands.jv.set(mut schema, "required", move ba_commands.jv.list_v(move required))
+    ba_commands.jv.set(mut schema, "properties", move props)
+    schema
+}
+
+/// The result `bake` returns.
+pub fn result_schema() -> std.json.Value {
+    let props = ba_commands.jv.obj()
+    ba_commands.jv.set(mut props, "path", move string_schema())
+    ba_commands.jv.set(mut props, "image_name", move string_schema_nonempty())
+    ba_commands.jv.set(mut props, "object", move string_schema())
+    ba_commands.jv.set(
+        mut props,
+        "type",
+        move enum_schema(passes_list(), .None),
+    )
+    ba_commands.jv.set(mut props, "texels", move int_schema(1u64, .None))
+    ba_commands.jv.set(mut props, "bytes", move int_schema(1u64, .None))
+    ba_commands.jv.set(mut props, "width", move int_schema(1u64, .None))
+    ba_commands.jv.set(mut props, "height", move int_schema(1u64, .None))
+    ba_commands.jv.set(mut props, "resolution", move int_schema(1u64, .None))
+    ba_commands.jv.set(
+        mut props,
+        "device",
+        move enum_schema(devices_list(), .None),
+    )
+    ba_commands.jv.set(mut props, "samples", move int_schema(1u64, .None))
+    ba_commands.jv.set(mut props, "margin", move int_schema(0u64, .None))
+    let uv_vals = Vec.new<str>()
+    uv_vals.push("mesh")
+    uv_vals.push("generated")
+    ba_commands.jv.set(mut props, "uv", move enum_schema(uv_vals, .None))
+    let required = Vec.new<std.json.Value>()
+    required.push(ba_commands.jv.str_v("object"))
+    required.push(ba_commands.jv.str_v("type"))
+    required.push(ba_commands.jv.str_v("texels"))
+    required.push(ba_commands.jv.str_v("bytes"))
+    required.push(ba_commands.jv.str_v("width"))
+    required.push(ba_commands.jv.str_v("height"))
+    required.push(ba_commands.jv.str_v("resolution"))
+    required.push(ba_commands.jv.str_v("device"))
+    required.push(ba_commands.jv.str_v("samples"))
+    required.push(ba_commands.jv.str_v("margin"))
+    required.push(ba_commands.jv.str_v("uv"))
+    let schema = ba_commands.jv.obj()
+    ba_commands.jv.set(mut schema, "type", move ba_commands.jv.str_v("object"))
+    ba_commands.jv.set(
+        mut schema,
+        "additionalProperties",
+        move ba_commands.jv.bool_v(false),
+    )
+    ba_commands.jv.set(mut schema, "required", move ba_commands.jv.list_v(move required))
+    ba_commands.jv.set(mut schema, "properties", move props)
+    schema
+}
+
+fn trim_str(s: str) -> str {
+    let len = s.len()
+    let start: u64 = 0u64
+    let end: u64 = len
+    while start < end && s.byte(start) == 32u8 {
+        start += 1u64
+    }
+    while end > start && s.byte(end - 1u64) == 32u8 {
+        end -= 1u64
+    }
+    if start == end {
+        ""
+    } else {
+        s[start..end].clone()
+    }
+}
+
+fn split_by_comma(s: str) -> Vec<str> {
+    let raw = Vec.new<str>()
+    let len = s.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < len {
+        if s.byte(i) == 44u8 {
+            raw.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if len > start {
+        raw.push(s[start..len].clone())
+    }
+    let out = Vec.new<str>()
+    for part in raw.view_of() {
+        out.push(trim_str(part))
+    }
+    out
+}
+
+fn contains_str_vec(xs: Vec<str>, needle: str) -> bool {
+    ba_commands.jv.contains_str(xs.view_of(), needle)
+}
+
+fn get_strs(params: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match ba_commands.jv.get(params, key) {
+        .None => {
+            return out
+        }
+        .Some(v) => {
+            let entries = ba_commands.jv.items(v)
+            for i in 0..entries.len() {
+                let item = entries[i]
+                match item {
+                    .Str { value } => out.push(value.clone()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn json_number_value(v: std.json.Value) -> Option<f64> {
+    match v.clone().as_f64() {
+        .Some(x) => {
+            if std.f64.is_finite(x) {
+                .Some(x)
+            } else {
+                .None
+            }
+        },
+        .None => ba_commands.jv.f64_at(v, "value"),
+    }
+}
+
+fn get_u32s(params: std.json.Value, key: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    match ba_commands.jv.get(params, key) {
+        .None => {
+            return out
+        }
+        .Some(v) => {
+            let entries = ba_commands.jv.items(v)
+            for i in 0..entries.len() {
+                let item = entries[i]
+                match json_number_value(item) {
+                    .Some(n) => {
+                        if n >= 0.0 && n <= 4294967295.0 && n == std.f64.floor(n) {
+                            out.push(n.to_u32())
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+fn get_uv_pairs(params: std.json.Value) -> Result<Option<Vec<[f32; 2]>>, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "uv") {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v is .Null {
+                return .Ok(.None)
+            }
+            let entries = ba_commands.jv.items(v)
+            let out = Vec.new<[f32; 2]>()
+            for i in 0..entries.len() {
+                let pair = entries[i]
+                let inner = ba_commands.jv.items(pair)
+                if inner.len() != 2 {
+                    return .Err(ba_commands.jv.err_val_hint(
+                        "Invalid bake parameters: params.uv: expected pairs of numbers",
+                        params_hint(),
+                    ))
+                }
+                let a = json_number_value(inner[0])
+                let b = json_number_value(inner[1])
+                let u = match a {
+                    .Some(x) => x,
+                    .None => {
+                        return .Err(ba_commands.jv.err_val_hint(
+                            "Invalid bake parameters: params.uv: entries must be numbers",
+                            params_hint(),
+                        ))
+                    }
+                }
+                let vv = match b {
+                    .Some(x) => x,
+                    .None => {
+                        return .Err(ba_commands.jv.err_val_hint(
+                            "Invalid bake parameters: params.uv: entries must be numbers",
+                            params_hint(),
+                        ))
+                    }
+                }
+                if !u.is_finite()
+                    || !vv.is_finite()
+                    || std.f64.abs(u) > UV_LIMIT.to_f64()
+                    || std.f64.abs(vv) > UV_LIMIT.to_f64()
+                {
+                    return .Err(ba_commands.jv.err_val_hint(
+                        "Invalid bake parameters: params.uv: coordinates out of range",
+                        params_hint(),
+                    ))
+                }
+                out.push([u.to_f32(), vv.to_f32()])
+            }
+            .Ok(.Some(out))
+        }
+    }
+}
+
+fn parse_swizzle_axis(axis: str) -> Result<str, ba_protocol.CommandError> {
+    let trimmed = trim_str(axis)
+    if contains_str_vec(normal_swizzles_list(), trimmed) {
+        return .Ok(trimmed)
+    }
+    .Err(ba_commands.jv.err_val_hint(
+        "Invalid bake parameters: params.normal_swizzle: unknown axis '$trimmed'",
+        params_hint(),
+    ))
+}
+
+fn parse_swizzle_opt(
+    params: std.json.Value,
+) -> Result<Option<(str, str, str)>, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "normal_swizzle") {
+        .None => .Ok(.None),
+        .Some(v) => {
+            if v is .Null {
+                return .Ok(.None)
+            }
+            match v {
+                .Str { value } => {
+                    let parts = split_by_comma(value)
+                    if parts.len() != 3 {
+                        return .Err(ba_commands.jv.err_val_hint(
+                            "Invalid bake parameters: params.normal_swizzle: expected three comma-separated axes",
+                            params_hint(),
+                        ))
+                    }
+                    let r = parse_swizzle_axis(parts[0])?
+                    let g = parse_swizzle_axis(parts[1])?
+                    let b = parse_swizzle_axis(parts[2])?
+                    .Ok(.Some((r, g, b)))
+                }
+                .List { .. } => {
+                    let entries = ba_commands.jv.items(v)
+                    if entries.len() != 3 {
+                        return .Err(ba_commands.jv.err_val_hint(
+                            "Invalid bake parameters: params.normal_swizzle: expected three axes",
+                            params_hint(),
+                        ))
+                    }
+                    let a = match entries[0] {
+                        .Str { value } => parse_swizzle_axis(value)?,
+                        _ => {
+                            return .Err(ba_commands.jv.err_val_hint(
+                                "Invalid bake parameters: params.normal_swizzle: entries must be strings",
+                                params_hint(),
+                            ))
+                        }
+                    }
+                    let b = match entries[1] {
+                        .Str { value } => parse_swizzle_axis(value)?,
+                        _ => {
+                            return .Err(ba_commands.jv.err_val_hint(
+                                "Invalid bake parameters: params.normal_swizzle: entries must be strings",
+                                params_hint(),
+                            ))
+                        }
+                    }
+                    let c = match entries[2] {
+                        .Str { value } => parse_swizzle_axis(value)?,
+                        _ => {
+                            return .Err(ba_commands.jv.err_val_hint(
+                                "Invalid bake parameters: params.normal_swizzle: entries must be strings",
+                                params_hint(),
+                            ))
+                        }
+                    }
+                    .Ok(.Some((a, b, c)))
+                }
+                _ => .Err(ba_commands.jv.err_val_hint(
+                    "Invalid bake parameters: params.normal_swizzle: expected a string or array",
+                    params_hint(),
+                )),
+            }
+        }
+    }
+}
+
+fn parse_pass_filter(
+    params: std.json.Value,
+    pass_direct: Option<bool>,
+    pass_indirect: Option<bool>,
+    pass_color: Option<bool>,
+) -> Result<str, ba_protocol.CommandError> {
+    let filters = pass_filters_list()
+    let raw_opt = ba_commands.jv.get(params, "pass_filter")
+    let has_filter_param = !(raw_opt is .None) && !(raw_opt is .Some(.Null))
+    let tokens = Vec.new<str>()
+    let seen = Vec.new<str>()
+    if has_filter_param {
+        let v = match raw_opt {
+            .Some(x) => x,
+            .None => ba_commands.jv.null_v()
+        }
+        match v {
+            .Str { value } => {
+                for t in split_by_comma(value).view_of() {
+                    if t.len() == 0u64 {
+                        continue
+                    }
+                    if !contains_str_vec(filters, t) {
+                        return .Err(ba_commands.jv.err_val_hint(
+                            "Invalid bake parameters: params.pass_filter: unknown filter '$t'",
+                            params_hint(),
+                        ))
+                    }
+                    if !contains_str_vec(seen, t) {
+                        seen.push(t.clone())
+                        tokens.push(t.clone())
+                    }
+                }
+            }
+            .List { .. } => {
+                let entries = ba_commands.jv.items(v)
+                for i in 0..entries.len() {
+                    let item = entries[i]
+                    match item {
+                        .Str { value } => {
+                            if !contains_str_vec(filters, value) {
+                                return .Err(ba_commands.jv.err_val_hint(
+                                    "Invalid bake parameters: params.pass_filter: unknown filter '$value'",
+                                    params_hint(),
+                                ))
+                            }
+                            if !contains_str_vec(seen, value) {
+                                seen.push(value.clone())
+                                tokens.push(value.clone())
+                            }
+                        }
+                        _ => {
+                            return .Err(ba_commands.jv.err_val_hint(
+                                "Invalid bake parameters: params.pass_filter: entries must be strings",
+                                params_hint(),
+                            ))
+                        }
+                    }
+                }
+            }
+            _ => {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "Invalid bake parameters: params.pass_filter: expected a string or array",
+                    params_hint(),
+                ))
+            }
+        }
+    }
+    let has_pass_flags = !(pass_direct is .None)
+        || !(pass_indirect is .None)
+        || !(pass_color is .None)
+    if has_pass_flags {
+        if tokens.len() == 0u64 && !has_filter_param {
+            let d = match pass_direct {
+                .Some(x) => x,
+                .None => true
+            }
+            let i = match pass_indirect {
+                .Some(x) => x,
+                .None => true
+            }
+            let c = match pass_color {
+                .Some(x) => x,
+                .None => true
+            }
+            if d {
+                tokens.push("DIRECT")
+            }
+            if i {
+                tokens.push("INDIRECT")
+            }
+            if c {
+                tokens.push("COLOR")
+            }
+        } else {
+            let active = Vec.new<str>()
+            for t in tokens.view_of() {
+                active.push(t.clone())
+            }
+            if pass_direct is .Some(true) {
+                if !contains_str_vec(active, "DIRECT") {
+                    active.push("DIRECT")
+                }
+            } else if pass_direct is .Some(false) {
+                let next = Vec.new<str>()
+                for t in active.view_of() {
+                    if t != "DIRECT" {
+                        next.push(t.clone())
+                    }
+                }
+                active = next
+            }
+            if pass_indirect is .Some(true) {
+                if !contains_str_vec(active, "INDIRECT") {
+                    active.push("INDIRECT")
+                }
+            } else if pass_indirect is .Some(false) {
+                let next = Vec.new<str>()
+                for t in active.view_of() {
+                    if t != "INDIRECT" {
+                        next.push(t.clone())
+                    }
+                }
+                active = next
+            }
+            if pass_color is .Some(true) {
+                if !contains_str_vec(active, "COLOR") {
+                    active.push("COLOR")
+                }
+            } else if pass_color is .Some(false) {
+                let next = Vec.new<str>()
+                for t in active.view_of() {
+                    if t != "COLOR" {
+                        next.push(t.clone())
+                    }
+                }
+                active = next
+            }
+            let ordered = Vec.new<str>()
+            for f in filters.view_of() {
+                if contains_str_vec(active, f) {
+                    ordered.push(f.clone())
+                }
+            }
+            tokens = ordered
+        }
+    }
+    let out = ""
+    let first = true
+    for t in tokens.view_of() {
+        if first {
+            out = t.clone()
+            first = false
+        } else {
+            out.push(",")
+            out.push(t)
+        }
+    }
+    .Ok(out)
+}
+
+fn parse_integer(
+    params: std.json.Value,
+    key: str,
+    default_val: u32,
+) -> Result<u32, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, key) {
+        .None => .Ok(default_val),
+        .Some(v) => {
+            let _ = v
+            let n = match ba_commands.jv.f64_at(params, key) {
+                .Some(x) => x,
+                .None => return .Err(ba_commands.jv.err_val_hint(
+                    "Invalid bake parameters: params.$key is not a number",
+                    params_hint(),
+                )),
+            }
+            if !n.is_finite() || n < 0.0 || n > 4294967295.0 {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "Invalid bake parameters: params.$key is out of range",
+                    params_hint(),
+                ))
+            }
+            .Ok(n.to_u32())
+        }
+    }
+}
+
+fn parse_output_format(
+    requested_format: str,
+    path_opt: Option<str>,
+) -> Result<OutputFormat, ba_protocol.CommandError> {
+    match requested_format {
+        "auto" => {
+            match path_opt {
+                .None => .Ok(.Exr32),
+                .Some(p) => {
+                    let ext = ba_commands.path.extension_lower(p)
+                    if ext == "exr" {
+                        .Ok(.Exr32)
+                    } else if ext == "png" {
+                        .Ok(.Png16)
+                    } else {
+                        .Err(ba_commands.jv.err_val_hint(
+                            "expected .png or .exr output",
+                            "Give path a .png or .exr file name.",
+                        ))
+                    }
+                }
+            }
+        }
+        "exr32" => {
+            match path_opt {
+                .None => .Ok(.Exr32),
+                .Some(p) => {
+                    if ba_commands.path.extension_lower(p) != "exr" {
+                        .Err(ba_commands.jv.err_val_hint(
+                            "expected .exr output for format exr32",
+                            "Give path a .exr file name, or use format png16/png8 for .png.",
+                        ))
+                    } else {
+                        .Ok(.Exr32)
+                    }
+                }
+            }
+        }
+        "png16" => {
+            match path_opt {
+                .None => .Ok(.Png16),
+                .Some(p) => {
+                    if ba_commands.path.extension_lower(p) != "png" {
+                        .Err(ba_commands.jv.err_val_hint(
+                            "expected .png output for format png16",
+                            "Give path a .png file name, or use format exr32 for .exr.",
+                        ))
+                    } else {
+                        .Ok(.Png16)
+                    }
+                }
+            }
+        }
+        "png8" => {
+            match path_opt {
+                .None => .Ok(.Png8),
+                .Some(p) => {
+                    if ba_commands.path.extension_lower(p) != "png" {
+                        .Err(ba_commands.jv.err_val_hint(
+                            "expected .png output for format png8",
+                            "Give path a .png file name, or use format exr32 for .exr.",
+                        ))
+                    } else {
+                        .Ok(.Png8)
+                    }
+                }
+            }
+        }
+        other => .Err(ba_commands.jv.err_val_hint(
+            "Invalid bake parameters: params.format: '$other' is not one of auto, exr32, png16, png8",
+            params_hint(),
+        )),
+    }
+}
+
+fn parse_request(
+    ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<Request, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let object = match ba_commands.jv.str_at(params, "object") {
+        .Some(s) => s,
+        .None => {
+            return .Err(ba_commands.jv.err_val_hint("missing bake object", params_hint()))
+        }
+    }
+    let path_raw_opt = ba_commands.jv.str_at(params, "path")
+    let image_name_opt = ba_commands.jv.str_at(params, "image_name")
+    let has_path = !(path_raw_opt is .None)
+    let has_image = !(image_name_opt is .None)
+    if !has_path && !has_image {
+        return .Err(ba_commands.jv.err_val_hint("missing bake path", params_hint()))
+    }
+    let problems = ba_commands.spec_abi.validate_params(params, params_schema())
+    if problems.len() > 0u64 {
+        let msg = ""
+        let first = true
+        for p in problems.view_of() {
+            if first {
+                msg.push(p)
+                first = false
+            } else {
+                msg.push("; ")
+                msg.push(p)
+            }
+        }
+        return .Err(ba_commands.jv.err_val_hint(
+            "Invalid bake parameters: $msg",
+            params_hint(),
+        ))
+    }
+    let requested_format = match ba_commands.jv.str_at(params, "format") {
+        .Some(s) => s,
+        .None => "auto"
+    }
+    let path_opt: Option<str> = match path_raw_opt {
+        .Some(p) => {
+            let blend_file = ctx.engine.file_path()
+            match ba_commands.path.expand_path(p, blend_file) {
+                .Ok(v) => .Some(v),
+                .Err(e) => return .Err(e),
+            }
+        }
+        .None => .None
+    }
+    let format = parse_output_format(requested_format, path_opt)?;
+
+    let pass = match ba_commands.jv.str_at(params, "type") {
+        .Some(s) => s,
+        .None => PASS_COMBINED.clone()
+    }
+    let pass_direct = ba_commands.jv.bool_at(params, "pass_direct")
+    let pass_indirect = ba_commands.jv.bool_at(params, "pass_indirect")
+    let pass_color = ba_commands.jv.bool_at(params, "pass_color")
+    let pass_filter = parse_pass_filter(params, pass_direct, pass_indirect, pass_color)?;
+
+    let uv_map: Option<str> = {
+        let a = ba_commands.jv.str_at(params, "uv_map")
+        let b = ba_commands.jv.str_at(params, "uv_layer")
+        match (a, b) {
+            (.Some(av), .Some(bv)) => {
+                if av != bv {
+                    return .Err(ba_commands.jv.err_val_hint(
+                        "Invalid bake parameters: params.uv_map: uv_map and uv_layer name different UV maps",
+                        params_hint(),
+                    ))
+                }
+                .Some(av)
+            }
+            (.Some(av), _) => .Some(av),
+            (_, .Some(bv)) => .Some(bv),
+            _ => .None,
+        }
+    };
+    let unwrap = match ba_commands.jv.bool_at(params, "unwrap") {
+        .Some(b) => b,
+        .None => false
+    };
+    let uv = get_uv_pairs(params)?;
+    if !(uv_map is .None) && (unwrap || !(uv is .None)) {
+        return .Err(ba_commands.jv.err_val_hint(
+            "cannot combine uv_map/uv_layer with uv or unwrap",
+            params_hint(),
+        ))
+    }
+
+    let material_slots = get_u32s(params, "material_slots")
+    let source_objects = get_strs(params, "source_objects")
+    let use_sat = match ba_commands.jv.bool_at(params, "use_selected_to_active") {
+        .Some(b) => b,
+        .None => !source_objects.is_empty()
+    };
+    let use_cage = match ba_commands.jv.bool_at(params, "use_cage") {
+        .Some(b) => b,
+        .None => false
+    };
+    let cage_object = ba_commands.jv.str_at(params, "cage_object")
+    let cage_extrusion = match ba_commands.jv.f64_at(params, "cage_extrusion") {
+        .Some(x) => x.to_f32(),
+        .None => 0.0f32
+    };
+    let max_ray_distance = match ba_commands.jv.f64_at(params, "max_ray_distance") {
+        .Some(x) => x.to_f32(),
+        .None => 0.0f32
+    };
+
+    let resolution = parse_integer(params, "resolution", 1024u32)?
+    let width = parse_integer(params, "width", resolution)?
+    let height = parse_integer(params, "height", resolution)?
+    let samples = parse_integer(params, "samples", 16u32)?
+    let margin = parse_integer(params, "margin", 16u32)?
+
+    let swizzle_opt = parse_swizzle_opt(params)?
+    let normal_r = match ba_commands.jv.str_at(params, "normal_r") {
+        .Some(s) => s,
+        .None => "POS_X"
+    }
+    let normal_g = match ba_commands.jv.str_at(params, "normal_g") {
+        .Some(s) => s,
+        .None => "POS_Y"
+    }
+    let normal_b = match ba_commands.jv.str_at(params, "normal_b") {
+        .Some(s) => s,
+        .None => "POS_Z"
+    }
+    if swizzle_opt is .Some(_) {
+        let .Some((r, g, b)) = swizzle_opt else {
+            return .Err(ba_commands.jv.err_val_hint(
+                "Internal error: swizzle missing",
+                params_hint(),
+            ))
+        }
+        normal_r = r
+        normal_g = g
+        normal_b = b
+    }
+
+    let frame: Option<u32> = match ba_commands.jv.get(params, "frame") {
+        .None => Option.None,
+        .Some(v) => {
+            if v is .Null {
+                return .Ok(build_request(
+                    object, path_opt, image_name_opt, format, pass, pass_filter,
+                    resolution, width, height, samples, margin, params, material_slots,
+                    normal_r, normal_g, normal_b, use_sat, source_objects, use_cage,
+                    cage_object, cage_extrusion, max_ray_distance, ctx, uv_map, uv, unwrap,
+                    .None,
+                ))
+            }
+            let n = match json_number_value(v) {
+                .Some(x) => x,
+                .None => {
+                    return .Err(ba_commands.jv.err_val_hint(
+                        "Invalid bake parameters: params.frame: expected a non-negative integer",
+                        params_hint(),
+                    ))
+                }
+            }
+            if !n.is_finite() || n < 0.0 || std.f64.floor(n) != n || n > 2147483647.0 {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "Invalid bake parameters: params.frame: expected a non-negative integer",
+                    params_hint(),
+                ))
+            }
+            .Some(n.to_u32())
+        }
+    };
+    .Ok(build_request(
+        object, path_opt, image_name_opt, format, pass, pass_filter,
+        resolution, width, height, samples, margin, params, material_slots,
+        normal_r, normal_g, normal_b, use_sat, source_objects, use_cage,
+        cage_object, cage_extrusion, max_ray_distance, ctx, uv_map, uv, unwrap,
+        frame,
+    ))
+}
+priv fn bake_ctx_gpu_enabled(ctx: ba_commands.state.CommandContext) -> bool needs { ba_commands.svc.host.RenderExecSvc } {
+    if ctx.config.gpu == ba_protocol.GpuMode.Off {
+        return false
+    }
+    if ctx.engine.gpu_enabled() {
+        return true
+    }
+    if ba_commands.render_executor.enabled() {
+        return true
+    }
+    match ctx.state.gpu_renderer_state.clone() {
+        .Some(rsv) => ba_commands.jv.bool_or(rsv, "enabled", false),
+        .None => false,
+    }
+}
+
+fn build_request(
+    object: str,
+    path_opt: Option<str>,
+    image_name_opt: Option<str>,
+    format: OutputFormat,
+    pass: str,
+    pass_filter: str,
+    resolution: u32,
+    width: u32,
+    height: u32,
+    samples: u32,
+    margin: u32,
+    params: std.json.Value,
+    material_slots: Vec<u32>,
+    normal_r: str,
+    normal_g: str,
+    normal_b: str,
+    use_sat: bool,
+    source_objects: Vec<str>,
+    use_cage: bool,
+    cage_object: Option<str>,
+    cage_extrusion: f32,
+    max_ray_distance: f32,
+    ctx: ba_commands.state.CommandContext,
+    uv_map: Option<str>,
+    uv: Option<Vec<[f32; 2]>>,
+    unwrap: bool,
+    frame: Option<u32>,
+) -> Request needs { ba_commands.svc.host.RenderExecSvc } {
+    let margin_type = match ba_commands.jv.str_at(params, "margin_type") {
+        .Some(s) => s,
+        .None => "ADJACENT_FACES"
+    };
+    let normal_space = match ba_commands.jv.str_at(params, "normal_space") {
+        .Some(s) => s,
+        .None => "TANGENT"
+    };
+    let requested_device = match ba_commands.jv.str_at(params, "device") {
+        .Some(s) => s,
+        .None => "AUTO"
+    };
+    let device = if requested_device == "AUTO" || requested_device == "GPU" {
+        if bake_ctx_gpu_enabled(ctx) {
+            "AUTO"
+        } else {
+            "CPU"
+        }
+    } else {
+        requested_device
+    };
+    Request {
+        object: object.clone(),
+        path: path_opt.clone(),
+        image_name: image_name_opt.clone(),
+        format: format,
+        pass: pass.clone(),
+        pass_filter: pass_filter.clone(),
+        resolution: resolution,
+        width: width,
+        height: height,
+        samples: samples,
+        margin: margin,
+        margin_type: margin_type.clone(),
+        material_slots: material_slots.clone(),
+        normal_space: normal_space.clone(),
+        normal_r: normal_r.clone(),
+        normal_g: normal_g.clone(),
+        normal_b: normal_b.clone(),
+        use_selected_to_active: use_sat,
+        source_objects: source_objects.clone(),
+        use_cage: use_cage,
+        cage_object: cage_object.clone(),
+        cage_extrusion: cage_extrusion,
+        max_ray_distance: max_ray_distance,
+        device: device,
+        uv_map: uv_map.clone(),
+        uv: uv.clone(),
+        unwrap: unwrap,
+        frame: frame,
+    }
+}
+
+/// One triangle of a square grid per mesh triangle, so every triangle gets its own texels.
+fn atlas_uvs(count: u64) -> Vec<[f32; 2]> {
+    let out = Vec.new<[f32; 2]>()
+    if count == 0u64 {
+        return out
+    }
+    let f = count.to_f64()
+    let side_f = std.f64.ceil(std.f64.sqrt(f))
+    let side = side_f.to_u64()
+    let n = side.to_f32()
+    let i: u64 = 0u64
+    while i < count {
+        let x = (i % side).to_f32()
+        let y = (i / side).to_f32()
+        out.push([x / n, y / n])
+        out.push([(x + 1.0f32) / n, y / n])
+        out.push([(x + 0.5f32) / n, (y + 1.0f32) / n])
+        i += 1u64
+    }
+    out
+}
+
+/// Resolution for corner-based baking: the smallest square holding `corner_count` texels.
+pub fn bake_corners_resolution(corner_count: u64) -> u32 {
+    if corner_count == 0u64 {
+        return 1u32
+    }
+    let f = corner_count.to_f64()
+    let side = std.f64.ceil(std.f64.sqrt(f)).to_u64()
+    if side < 1u64 {
+        1u32
+    } else {
+        side.to_u32()
+    }
+}
+
+fn make_bake_mesh_from_evaluated(
+    ev: ba_commands.dom.EvaluatedMesh,
+    uvs_override: Option<Vec<[f32; 2]>>,
+) -> ba_commands.svc.types.BakeMesh {
+    let uvs_owned: Vec<[f32; 2]> = match uvs_override {
+        .Some(u) => u.clone(),
+        .None => {
+            let cloned = Vec.new<[f32; 2]>()
+            for uv in ev.uvs.view_of() {
+                cloned.push(uv)
+            }
+            cloned
+        }
+    };
+    let tri_count = ev.triangles.len()
+    let tri_uvs = Vec.new<[[f32; 2]; 3]>()
+    if uvs_owned.len() == tri_count * 3u64 {
+        let i: u64 = 0u64
+        while i < tri_count {
+            let base = i * 3u64
+            let p0: [f32; 2] = uvs_owned[base]
+            let p1: [f32; 2] = uvs_owned[base + 1u64]
+            let p2: [f32; 2] = uvs_owned[base + 2u64]
+            tri_uvs.push([p0, p1, p2])
+            i += 1u64
+        }
+    } else if uvs_owned.len() == ev.positions.len() {
+        let i: u64 = 0u64
+        while i < tri_count {
+            let tri = ev.triangles[i]
+            let a: [f32; 2] = uvs_owned[tri[0].to_u64()]
+            let b: [f32; 2] = uvs_owned[tri[1].to_u64()]
+            let c: [f32; 2] = uvs_owned[tri[2].to_u64()]
+            tri_uvs.push([a, b, c])
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < tri_count {
+            tri_uvs.push([[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]])
+            i += 1u64
+        }
+    }
+    let positions = Vec.new<[f32; 3]>()
+    for p in ev.positions.view_of() {
+        positions.push(p)
+    }
+    let normals = Vec.new<[f32; 3]>()
+    for n in ev.normals.view_of() {
+        normals.push(n)
+    }
+    let triangles = Vec.new<[u32; 3]>()
+    for t in ev.triangles.view_of() {
+        triangles.push(t)
+    }
+    let material_ids = Vec.new<u32>()
+    for m in ev.material_indices.view_of() {
+        material_ids.push(m)
+    }
+    ba_commands.svc.types.BakeMesh {
+        positions: positions,
+        normals: normals,
+        uvs: uvs_owned,
+        colors: Vec.new<[f32; 4]>(),
+        triangles: triangles,
+        tri_uvs: tri_uvs,
+        material_ids: material_ids,
+    }
+}
+
+fn resolve_target_uvs(
+    ctx: ba_commands.state.CommandContext,
+    ev: ba_commands.dom.EvaluatedMesh,
+    request: Request,
+) -> Result<(Vec<[f32; 2]>, bool), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if request.uv is .Some(_) {
+        let .Some(explicit_uv) = request.uv.clone() else {
+            return .Err(ba_commands.jv.err_internal("uv extraction failure"))
+        }
+        if request.unwrap {
+            return .Err(ba_commands.jv.err_val_hint(
+                "cannot replace authored UVs or combine --uv and --unwrap",
+                "Pass uv only for a mesh without a UV map, and not together with unwrap.",
+            ))
+        }
+        if explicit_uv.len() != ev.triangles.len() * 3u64 {
+            let expected = ev.triangles.len() * 3u64
+            return .Err(ba_commands.jv.err_val_hint(
+                "expected one UV pair per triangle corner ('${request.object}' has ${expected} pairs required)",
+                "Pass uv only for a mesh without a UV map.",
+            ))
+        }
+        return .Ok((explicit_uv.clone(), false))
+    }
+    // Check if the evaluated mesh carries UVs per-corner
+    if ev.uvs.len() == ev.triangles.len() * 3u64 {
+        let uvs = Vec.new<[f32; 2]>()
+        for uv in ev.uvs.view_of() {
+            uvs.push(uv)
+        }
+        return .Ok((uvs, false))
+    }
+    if ev.uvs.len() == ev.positions.len() && ev.positions.len() > 0u64 {
+        let uvs = Vec.new<[f32; 2]>()
+        for tri in ev.triangles.view_of() {
+            uvs.push(ev.uvs[tri[0].to_u64()])
+            uvs.push(ev.uvs[tri[1].to_u64()])
+            uvs.push(ev.uvs[tri[2].to_u64()])
+        }
+        return .Ok((uvs, false))
+    }
+    if !request.unwrap {
+        return .Err(ba_commands.jv.err_state_hint(
+            "object '${request.object}' has no UV map; pass unwrap true to generate an atlas",
+            "Unwrap the mesh, or pass unwrap: true or one uv pair per triangle corner.",
+        ))
+    }
+    let generated = atlas_uvs(ev.triangles.len())
+    .Ok((generated, true))
+}
+
+fn build_high_or_cage_mesh(
+    ctx: ba_commands.state.CommandContext,
+    name: str,
+) -> Result<ba_commands.svc.types.BakeMesh, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let handle = match ba_commands.physics.scene.object(ctx.engine, name) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let obj_type = match ba_commands.physics.scene.object_type(ctx.engine, handle) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if obj_type != "MESH" {
+        return .Err(ba_commands.jv.err_not_found_hint(
+            "bake source '$name' is not a mesh",
+            "Pass a mesh object.",
+        ))
+    }
+    let _ = handle
+    let ev = match ctx.engine.evaluated_mesh_named(name) {
+        .Ok(e) => e,
+        .Err(e) => {
+            return .Err(ba_commands.physics.scene.shim(
+                "evaluating bake source '$name'",
+                e,
+            ))
+        }
+    }
+    .Ok(make_bake_mesh_from_evaluated(ev, .None))
+}
+
+fn map_backend_device(backend: str) -> str {
+    let b = ba_commands.jv.upper(backend)
+    if b == "GPU"
+        || b == "METAL"
+        || b == "OPTIX"
+        || b == "CUDA"
+        || b == "HIP"
+        || b == "ONEAPI"
+        || b == "CPU"
+    {
+        return b
+    }
+    "AUTO"
+}
+
+fn encode_exr32(
+    baked: ba_commands.svc.types.BakedMap,
+) -> Result<Vec<u8>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let img = ba_commands.codec.img.RgbaF32.new(baked.width, baked.height)
+    let w = baked.width.to_u64()
+    let h = baked.height.to_u64()
+    let total = w * h
+    let i: u64 = 0u64
+    while i < total {
+        let base = i * 4u64
+        let r: f32 = baked.rgba[base]
+        let g: f32 = baked.rgba[base + 1u64]
+        let b: f32 = baked.rgba[base + 2u64]
+        let a: f32 = baked.rgba[base + 3u64]
+        img.set_px((i % w).to_u32(), (i / w).to_u32(), [r, g, b, a])
+        i += 1u64
+    }
+    match ba_commands.svc.media.ImagingSvc.encode_exr(img, false, true) {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(e) => .Err(ba_commands.jv.err_blender("encoding EXR: $e")),
+    }
+}
+
+fn encode_png8(
+    baked: ba_commands.svc.types.BakedMap,
+) -> Result<Vec<u8>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let img = ba_commands.codec.img.Rgba8.new(baked.width, baked.height)
+    let w = baked.width.to_u64()
+    let h = baked.height.to_u64()
+    let total = w * h
+    let i: u64 = 0u64
+    while i < total {
+        let base = i * 4u64
+        let rn = ba_commands.math.linear_to_srgb(baked.rgba[base].to_f64())
+        let gn = ba_commands.math.linear_to_srgb(baked.rgba[base + 1u64].to_f64())
+        let bn = ba_commands.math.linear_to_srgb(baked.rgba[base + 2u64].to_f64())
+        let an = baked.rgba[base + 3u64].to_f64()
+        let r_c = std.f64.clamp(rn, 0.0, 1.0)
+        let g_c = std.f64.clamp(gn, 0.0, 1.0)
+        let b_c = std.f64.clamp(bn, 0.0, 1.0)
+        let a_c = std.f64.clamp(an, 0.0, 1.0)
+        let r8 = std.f64.round(r_c * 255.0).to_u8()
+        let g8 = std.f64.round(g_c * 255.0).to_u8()
+        let b8 = std.f64.round(b_c * 255.0).to_u8()
+        let a8 = std.f64.round(a_c * 255.0).to_u8()
+        img.set_px((i % w).to_u32(), (i / w).to_u32(), [r8, g8, b8, a8])
+        i += 1u64
+    }
+    match ba_commands.svc.media.ImagingSvc.encode_png(img, 6u8) {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(e) => .Err(ba_commands.jv.err_blender("encoding PNG: $e")),
+    }
+}
+
+fn encode_png16(
+    baked: ba_commands.svc.types.BakedMap,
+) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    let w = baked.width
+    let h = baked.height
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let total = w64 * h64
+    let rgba_u16 = Vec.new<u16>()
+    let i: u64 = 0u64
+    while i < total {
+        let base = i * 4u64
+        let rn = ba_commands.math.linear_to_srgb(baked.rgba[base].to_f64())
+        let gn = ba_commands.math.linear_to_srgb(baked.rgba[base + 1u64].to_f64())
+        let bn = ba_commands.math.linear_to_srgb(baked.rgba[base + 2u64].to_f64())
+        let an = baked.rgba[base + 3u64].to_f64()
+        let r_c = std.f64.clamp(rn, 0.0, 1.0)
+        let g_c = std.f64.clamp(gn, 0.0, 1.0)
+        let b_c = std.f64.clamp(bn, 0.0, 1.0)
+        let a_c = std.f64.clamp(an, 0.0, 1.0)
+        rgba_u16.push(std.f64.round(r_c * 65535.0).to_u16())
+        rgba_u16.push(std.f64.round(g_c * 65535.0).to_u16())
+        rgba_u16.push(std.f64.round(b_c * 65535.0).to_u16())
+        rgba_u16.push(std.f64.round(a_c * 65535.0).to_u16())
+        i += 1u64
+    }
+    match ba_commands.codec.img.encode_png_rgba16(w, h, rgba_u16.view_of()) {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(e) => .Err(ba_commands.jv.err_blender("encoding PNG16: $e")),
+    }
+}
+
+fn encode_bake_output(
+    baked: ba_commands.svc.types.BakedMap,
+    format: OutputFormat,
+) -> Result<Vec<u8>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    match format {
+        .Exr32 => encode_exr32(baked),
+        .Png16 => encode_png16(baked),
+        .Png8 => encode_png8(baked),
+    }
+}
+
+fn store_image_failed(what: str, image_name: str, e: ba_commands.dom.ShimError) -> ba_protocol.CommandError {
+    ba_commands.jv.err_blender_hint(
+        "Could not ${what} image '${image_name}': ${e.message}",
+        "Check that the scene image datablock is local and writable.",
+    )
+}
+
+fn store_baked_image(
+    mut ctx: ba_commands.state.CommandContext,
+    image_name: str,
+    filepath: str,
+    bytes: [u8],
+) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    match ctx.engine.find(ba_commands.dom.Kind.Image, image_name.clone()) {
+        .Ok(handle) => {
+            if filepath.len() > 0u64 {
+                match ctx.engine.set_image_filepath(handle, filepath.clone()) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(store_image_failed("update the filepath of", image_name.clone(), e)),
+                }
+            }
+            match ctx.engine.set_image_packed_bytes(handle, bytes) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(store_image_failed("update", image_name.clone(), e)),
+            }
+            ctx.engine.image_mark_painted(handle, false)
+            .Ok(())
+        }
+        .Err(e) => {
+            if e.code == ba_commands.dom.BA_ERR_NOT_FOUND {
+                match ctx.engine.create_packed_image(image_name.clone(), filepath, bytes) {
+                    .Ok(_) => .Ok(()),
+                    .Err(e2) => .Err(store_image_failed("create", image_name.clone(), e2)),
+                }
+            } else {
+                .Err(store_image_failed("find", image_name.clone(), e))
+            }
+        }
+    }
+}
+
+fn convert_png16_to_png8(bytes: [u8]) -> Result<Vec<u8>, str> {
+    let img = match ba_commands.codec.img.decode_png_rgba8(bytes) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    match ba_commands.codec.img.encode_png_rgba8(img) {
+        .Ok(v) => .Ok(v),
+        .Err(msg) => .Err(msg),
+    }
+}
+
+fn build_result(
+    request: Request,
+    texels: u64,
+    bytes_len: u64,
+    device_resolved: str,
+    uv_kind: str,
+) -> std.json.Value {
+    let result = ba_commands.jv.obj()
+    if request.path is .Some(p) {
+        let val = ba_commands.jv.str_v(p)
+        ba_commands.jv.set(mut result, "path", move val)
+    }
+    if request.image_name is .Some(name) {
+        let val = ba_commands.jv.str_v(name)
+        ba_commands.jv.set(mut result, "image_name", move val)
+    }
+    let obj_val = ba_commands.jv.str_v(request.object)
+    ba_commands.jv.set(mut result, "object", move obj_val)
+    let type_val = ba_commands.jv.str_v(request.pass)
+    ba_commands.jv.set(mut result, "type", move type_val)
+    let texels_val = ba_commands.jv.u64_v(texels)
+    ba_commands.jv.set(mut result, "texels", move texels_val)
+    let bytes_val = ba_commands.jv.u64_v(bytes_len)
+    ba_commands.jv.set(mut result, "bytes", move bytes_val)
+    let w_val = ba_commands.jv.u32_v(request.width)
+    ba_commands.jv.set(mut result, "width", move w_val)
+    let h_val = ba_commands.jv.u32_v(request.height)
+    ba_commands.jv.set(mut result, "height", move h_val)
+    let res_val = ba_commands.jv.u32_v(request.resolution)
+    ba_commands.jv.set(mut result, "resolution", move res_val)
+    let dev_val = ba_commands.jv.str_v(device_resolved)
+    ba_commands.jv.set(mut result, "device", move dev_val)
+    let samples_val = ba_commands.jv.u32_v(request.samples)
+    ba_commands.jv.set(mut result, "samples", move samples_val)
+    let margin_val = ba_commands.jv.u32_v(request.margin)
+    ba_commands.jv.set(mut result, "margin", move margin_val)
+    let uv_val = ba_commands.jv.str_v(uv_kind)
+    ba_commands.jv.set(mut result, "uv", move uv_val)
+    result
+}
+
+/// The `bake` / `bake.cycles` handler.
+pub fn handle(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if ctx.is_cancelled() {
+        return .Err(ba_commands.jv.err_cancelled("bake cancelled before starting"))
+    }
+    let request = parse_request(ctx, params)?
+
+    if request.frame is .Some(_) {
+        let .Some(frame_val) = request.frame else {
+            return .Err(ba_commands.jv.err_internal("frame extraction failure"))
+        }
+        match ctx.engine.frame_set(frame_val.to_i32()) {
+            .Ok(()) => {}
+            .Err(e) => {
+                return .Err(ba_commands.physics.scene.shim(
+                    "evaluating bake at frame $frame_val",
+                    e,
+                ))
+            }
+        }
+    }
+
+    let target_handle = match ba_commands.physics.scene.object(ctx.engine, request.object) {
+        .Ok(h) => h,
+        .Err(_) => {
+            return .Err(ba_commands.jv.err_not_found_hint(
+                "unknown bake target '${request.object}'",
+                "Run scene.inspect to list object names.",
+            ))
+        }
+    }
+    let obj_type = match ba_commands.physics.scene.object_type(ctx.engine, target_handle) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e)
+    };
+    if obj_type != "MESH" {
+        return .Err(ba_commands.jv.err_state_hint(
+            "bake target is not a mesh",
+            "Pass a mesh object.",
+        ))
+    }
+    let _ = target_handle
+    let evaluated = match ctx.engine.evaluated_mesh_named(request.object) {
+        .Ok(e) => e,
+        .Err(e) => {
+            return .Err(ba_commands.physics.scene.shim(
+                "evaluating bake target '${request.object}'",
+                e,
+            ))
+        }
+    };
+    if evaluated.triangles.is_empty() {
+        return .Err(ba_commands.jv.err_state_hint(
+            "bake wrote 0 texels: empty mesh for '${request.object}'",
+            "Give the bake target at least one face.",
+        ))
+    }
+    let (target_uvs, generated) = resolve_target_uvs(ctx, evaluated, request)?
+    let _unused_target_uvs = target_uvs
+
+    let pf = Vec.new<str>()
+    for t in split_by_comma(request.pass_filter.clone()).view_of() {
+        if t.len() > 0u64 {
+            pf.push(t.clone())
+        }
+    }
+    let cycles_req = ba_commands.svc.types.CyclesBakeReq {
+        object: request.object.clone(),
+        frame: match request.frame {
+            .Some(f) => .Some(f.to_i32()),
+            .None => .None,
+        },
+        bake_type: request.pass.clone(),
+        pass_filter: pf,
+        width: request.width,
+        height: request.height,
+        samples: request.samples,
+        margin: request.margin,
+        margin_type: request.margin_type.clone(),
+        material_slots: request.material_slots.clone(),
+        normal_space: request.normal_space.clone(),
+        normal_r: request.normal_r.clone(),
+        normal_g: request.normal_g.clone(),
+        normal_b: request.normal_b.clone(),
+        sources: request.source_objects.clone(),
+        use_cage: request.use_cage,
+        cage_object: request.cage_object.clone(),
+        cage_extrusion: request.cage_extrusion,
+        max_ray_distance: request.max_ray_distance,
+        device: request.device.clone(),
+        is_exr: match request.format {
+            .Exr32 => true,
+            _ => false,
+        },
+        uv_map: request.uv_map.clone(),
+        clear: true,
+    };
+
+    let resp = match ba_commands.svc.core.CoreSvc.bake_cycles(ctx.engine, cycles_req) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    };
+    if resp.width == 0u32 || resp.height == 0u32 {
+        return .Err(ba_commands.jv.err_internal("bake produced empty image"))
+    }
+
+    let mut_bytes = resp.bytes.clone()
+    match request.format {
+        .Png8 => {
+            match convert_png16_to_png8(mut_bytes.view_of()) {
+                .Ok(v) => mut_bytes = v,
+                .Err(msg) => {
+                    return .Err(ba_commands.jv.err_blender_hint(
+                        "ba-cycles-worker: could not convert the lightmap to 8-bit PNG: ${msg}",
+                        "Check the bake target's UV map and material, then bake again.",
+                    ))
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let path_opt = request.path.clone()
+    let filepath: str = match path_opt.clone() {
+        .Some(p) => p.clone(),
+        .None => "".clone(),
+    }
+    match path_opt {
+        .Some(p) => {
+            match ba_commands.path.ensure_parent(p) {
+                .Ok(()) => {}
+                .Err(e) => return .Err(e)
+            }
+            match ba_commands.path.write_atomic(p, mut_bytes.view_of(), "bake") {
+                .Ok(()) => {}
+                .Err(e) => {
+                    return .Err(ba_commands.jv.err_io("writing bake output", p, e))
+                }
+            }
+        }
+        .None => {}
+    }
+
+    match request.image_name.clone() {
+        .Some(name) => {
+            store_baked_image(mut ctx, name, filepath, mut_bytes.view_of())?
+        }
+        .None => {}
+    }
+
+    let bytes_len = mut_bytes.len()
+    let device_resolved = request.device.clone()
+    let uv_kind = if generated {
+        "generated"
+    } else {
+        "mesh"
+    };
+    let result = build_result(request, resp.texels, bytes_len, device_resolved, uv_kind)
+    .Ok(result)
+}

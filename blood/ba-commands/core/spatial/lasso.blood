@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.spatial.lasso
+
+pub fn handle_lasso(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let started_ns: u64 = std.sys.Clock.now()
+
+    let image_opt = ba_commands.jv.text_opt(params, "image")?
+    let image_str: str = match image_opt {
+        .Some(s) => {
+            if is_blank(s) {
+                return .Err(ba_commands.jv.err_val_hint("Parameter 'image' is required", "Pass the rendered PNG path in 'image'."))
+            } else {
+                s
+            }
+        }
+        .None => return .Err(ba_commands.jv.err_val_hint("Parameter 'image' is required", "Pass the rendered PNG path in 'image'.")),
+    }
+    let image_path: str = ba_commands.path.normalize(image_str)
+
+    let frame_i64_opt = ba_commands.jv.opt_i64(params, "frame")?
+    let frame_param: Option<i32> = match frame_i64_opt {
+        .Some(n) => {
+            if n < -2147483648i64 || n > 2147483647i64 {
+                return .Err(ba_commands.jv.err_val("Parameter 'frame' must be an integer"))
+            } else {
+                .Some(n.to_i32())
+            }
+        }
+        .None => .None,
+    }
+
+    let margin: f64 = match ba_commands.jv.opt_f64(params, "margin")? {
+        .Some(m) => {
+            if !std.f64.is_finite(m) || m < 0.0 || m > 10.0 {
+                return .Err(ba_commands.jv.err_val("Parameter 'margin' must be a finite number between 0.0 and 10.0"))
+            } else {
+                m
+            }
+        }
+        .None => 0.35,
+    }
+
+    let scene_param: Option<str> = match ba_commands.jv.text_opt(params, "scene")? {
+        .Some(s) => {
+            if is_blank(s) {
+                .None
+            } else {
+                .Some(s)
+            }
+        }
+        .None => .None,
+    }
+
+    let out_crop_path: Option<str> = match ba_commands.jv.text_opt(params, "out_crop")? {
+        .Some(s) => {
+            if is_blank(s) {
+                .None
+            } else {
+                .Some(ba_commands.path.normalize(s))
+            }
+        }
+        .None => .None,
+    }
+
+    let cam_meta_param: Option<std.json.Value> = opt_non_null(params, "cam_meta")
+    let objects_opt: Option<Vec<str>> = ba_commands.jv.opt_str_list(params, "objects")?
+    let exclude_opt: Option<Vec<str>> = ba_commands.jv.opt_str_list(params, "exclude")?
+    let note_opt: Option<str> = ba_commands.jv.str_at(params, "note")
+
+    let img_bytes: Vec<u8> = match ba_commands.path.read_bytes(image_path) {
+        .Ok(b) => b,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .Err(ba_commands.jv.err_not_found_hint("Image '${image_path}' not found", "Pass an existing rendered PNG path in 'image'."))
+            }
+            return .Err(ba_commands.jv.err_io("read image", image_path, e))
+        },
+    }
+    let img = match ba_commands.svc.media.ImagingSvc.decode_rgba8(img_bytes.view_of()) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(ba_commands.jv.err_val("Failed to decode image: $e")),
+    }
+    let img_w: u32 = img.width
+    let img_h: u32 = img.height
+    if img_w == 0u32 || img_h == 0u32 {
+        return .Err(ba_commands.jv.err_val("Image has zero width or height"))
+    }
+
+    let (reg, poly_px) = parse_region(params, img_w, img_h)?
+
+    let meta = resolve_meta_basic(cam_meta_param, image_path)?
+    let meta_value: Option<std.json.Value> = meta.meta_value.clone()
+    let meta_has_explicit: bool = meta.has_explicit_frame
+    let meta_frame: i32 = meta.frame
+    let meta_scene_path: Option<str> = meta.scene_path.clone()
+    let meta_scene_file: Option<str> = match meta_scene_path {
+        .Some(p) => {
+            if ba_commands.path.is_file(p) {
+                .Some(p)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    let meta_scene_none: bool = match meta_scene_file.clone() {
+        .None => true,
+        .Some(_) => false,
+    }
+
+    let scene_path_opt: Option<str> = match scene_param {
+        .Some(s) => .Some(ba_commands.path.normalize(s)),
+        .None => .None,
+    }
+
+    let (res, eval_frame) = match scene_path_opt {
+        .Some(scene_path) => {
+            if !ba_commands.path.exists(scene_path) {
+                return .Err(ba_commands.jv.err_not_found_hint("Scene file '$scene_path' not found", "Pass an existing .blend file path in 'scene'."))
+            }
+            let temp_engine = match ba_commands.dom.NativeEngine.new() {
+                .Ok(e) => e,
+                .Err(shim) => return .Err(ba_commands.core.support.shim(shim)),
+            }
+            temp_engine.gpu_on = ctx.engine.gpu_on
+            match ba_commands.core.session.open_engine_file(mut temp_engine, scene_path.clone()) {
+                .Ok(_) => {},
+                .Err(shim) => return .Err(ba_commands.core.support.shim(shim)),
+            }
+            let target_frame: i32 = resolve_target_frame(frame_param, meta_has_explicit, meta_frame, temp_engine.frame())
+            evaluate_on_engine(mut temp_engine, reg, meta_value.clone(), img_w, img_h, margin, target_frame, objects_opt, exclude_opt)?
+        },
+        .None => {
+            if engine_has_geometry(ctx.engine) || meta_scene_none {
+                let target_frame: i32 = resolve_target_frame(frame_param, meta_has_explicit, meta_frame, ctx.engine.frame())
+                evaluate_on_engine(mut ctx.engine, reg, meta_value.clone(), img_w, img_h, margin, target_frame, objects_opt, exclude_opt)?
+            } else {
+                let meta_scene: str = match meta_scene_file {
+                    .Some(p) => p,
+                    .None => return .Err(ba_commands.jv.err_internal("Lasso scene path missing")),
+                }
+                let temp_engine = match ba_commands.dom.NativeEngine.new() {
+                    .Ok(e) => e,
+                    .Err(shim) => return .Err(ba_commands.core.support.shim(shim)),
+                }
+                temp_engine.gpu_on = ctx.engine.gpu_on
+                match ba_commands.core.session.open_engine_file(mut temp_engine, meta_scene.clone()) {
+                    .Ok(_) => {},
+                    .Err(shim) => return .Err(ba_commands.core.support.shim(shim)),
+                }
+                let target_frame: i32 = resolve_target_frame(frame_param, true, meta_frame, temp_engine.frame())
+                evaluate_on_engine(mut temp_engine, reg, meta_value.clone(), img_w, img_h, margin, target_frame, objects_opt, exclude_opt)?
+            }
+        },
+    }
+
+    let has_include: bool = opt_list_has_any(objects_opt)
+    let has_exclude: bool = opt_list_has_any(exclude_opt)
+    if has_include || has_exclude {
+        let filtered: Vec<(str, u64)> = Vec.new<(str, u64)>()
+        let old_len: u64 = res.hit_objects.len()
+        for i in 0..old_len {
+            let name: str = res.hit_objects[i].0.clone()
+            let count: u64 = res.hit_objects[i].1
+            let include_ok: bool = !has_include || opt_list_contains(objects_opt, name)
+            let exclude_ok: bool = !has_exclude || !opt_list_contains(exclude_opt, name)
+            if include_ok && exclude_ok {
+                filtered.push((name, count))
+            }
+        }
+        res.hit_objects = filtered
+        let hit_sum: u64 = 0u64
+        let new_len: u64 = res.hit_objects.len()
+        for i in 0..new_len {
+            hit_sum = std.u64.saturating_add(hit_sum, res.hit_objects[i].1)
+        }
+        res.hit_count = hit_sum
+        res.hit = hit_sum > 0u64
+        if hit_sum == 0u64 {
+            res.center = .None
+            res.nearest = .None
+            res.normal = .None
+            res.bbox_min = .None
+            res.bbox_max = .None
+            res.radius = 0.0
+            res.panels_hit = Vec.new<str>()
+        }
+    }
+
+    res.image = image_str
+    res.frame = eval_frame
+
+    if note_opt is .Some(note) {
+        if !is_blank(note) {
+            let base: str = res.agent_prompt.clone()
+            res.agent_prompt = "$base\nNote: $note"
+        }
+    }
+
+    let crop_json: std.json.Value = ba_commands.jv.null_v()
+    if out_crop_path is .Some(crop_path) {
+        let raw_opt: Option<[f64; 4]> = match res.lasso_bbox_px.clone() {
+            .Some(b) => .Some(b),
+            .None => compute_bbox(poly_px),
+        }
+        let raw: [f64; 4] = match raw_opt {
+            .Some(b) => b,
+            .None => return .Err(ba_commands.jv.err_val("Lasso crop bounding box is unavailable")),
+        }
+        let wf: f64 = img_w.to_f64()
+        let hf: f64 = img_h.to_f64()
+        let bx0: f64 = std.f64.min(std.f64.max(raw[0], 0.0), wf)
+        let by0: f64 = std.f64.min(std.f64.max(raw[1], 0.0), hf)
+        let bx1: f64 = std.f64.min(std.f64.max(raw[2], 0.0), wf)
+        let by1: f64 = std.f64.min(std.f64.max(raw[3], 0.0), hf)
+        let max_dim: f64 = std.f64.max(std.f64.max(bx1 - bx0, by1 - by0), 1.0)
+        let pad: f64 = std.f64.max(margin * max_dim, 24.0)
+        let x0: u32 = std.f64.floor(std.f64.min(std.f64.max(bx0 - pad, 0.0), (img_w - 1u32).to_f64())).to_u32()
+        let y0: u32 = std.f64.floor(std.f64.min(std.f64.max(by0 - pad, 0.0), (img_h - 1u32).to_f64())).to_u32()
+        let x1: u32 = std.f64.ceil(std.f64.min(std.f64.max(bx1 + pad, (x0 + 1u32).to_f64()), wf)).to_u32()
+        let y1: u32 = std.f64.ceil(std.f64.min(std.f64.max(by1 + pad, (y0 + 1u32).to_f64()), hf)).to_u32()
+        let cw: u32 = x1 - x0
+        let ch: u32 = y1 - y0
+
+        let cropped = match img.crop(x0, y0, cw, ch) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(ba_commands.jv.err_val("Failed to crop lasso image: $e")),
+        }
+
+        if cw <= 2147483647u32 && ch <= 2147483647u32 {
+            let cw_i: i32 = cw.to_i32()
+            let ch_i: i32 = ch.to_i32()
+            let max_x: i32 = cw_i - 1i32
+            let max_y: i32 = ch_i - 1i32
+            let n: u64 = poly_px.len()
+            if n >= 2u64 {
+                let x0f: f64 = x0.to_f64()
+                let y0f: f64 = y0.to_f64()
+                for i in 0..n {
+                    let j: u64 = if i + 1u64 == n { 0u64 } else { i + 1u64 }
+                    let ax: i32 = round_clamp_i32(poly_px[i][0] - x0f, 0i32, max_x)
+                    let ay: i32 = round_clamp_i32(poly_px[i][1] - y0f, 0i32, max_y)
+                    let bx: i32 = round_clamp_i32(poly_px[j][0] - x0f, 0i32, max_x)
+                    let by: i32 = round_clamp_i32(poly_px[j][1] - y0f, 0i32, max_y)
+                    ba_commands.codec.img.draw_line(mut cropped, ax, ay, bx, by, [255u8, 64u8, 64u8, 255u8])
+                }
+            }
+        }
+
+        let png_bytes: Vec<u8> = match ba_commands.svc.media.ImagingSvc.encode_png(cropped, 6u8) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(ba_commands.jv.err_val("Failed to encode lasso crop PNG: $e")),
+        }
+
+        ba_commands.path.ensure_parent(crop_path)?
+        let key_opt: Option<str> = ctx.state.before_file_write(crop_path, ctx.config.file_rollback_max_bytes)?
+        let write_res = ba_commands.path.write_atomic(crop_path, png_bytes.view_of(), "lasso_crop")
+        if write_res is .Err(e) {
+            return .Err(ba_commands.jv.err_io("write lasso crop", crop_path, e))
+        }
+        if key_opt is .Some(k) {
+            ctx.state.after_file_write(k)
+        }
+        let crop_obj = ba_commands.jv.obj()
+        put_val(mut crop_obj, "path", ba_commands.jv.str_v(crop_path.clone()))
+        let rect_items = Vec.new<std.json.Value>()
+        rect_items.push(ba_commands.jv.u32_v(x0))
+        rect_items.push(ba_commands.jv.u32_v(y0))
+        rect_items.push(ba_commands.jv.u32_v(cw))
+        rect_items.push(ba_commands.jv.u32_v(ch))
+        put_val(mut crop_obj, "rect_px", ba_commands.jv.list_v(move rect_items))
+        put_val(mut crop_obj, "width", ba_commands.jv.u32_v(cw))
+        put_val(mut crop_obj, "height", ba_commands.jv.u32_v(ch))
+        put_val(mut crop_obj, "bytes", ba_commands.jv.u64_v(png_bytes.len()))
+        crop_json = crop_obj
+        res.crop_path = .Some(crop_path.clone())
+        res.out_path = .Some(crop_path)
+    }
+
+    let now_ns: u64 = std.sys.Clock.now()
+    let elapsed_ns: u64 = ba_commands.jv.elapsed_ns(started_ns, now_ns)
+    res.elapsed_ms = ba_commands.jv.ns_to_ms_round3(elapsed_ns)
+
+    .Ok(lasso_result_json(res, note_opt.clone(), crop_json))
+}
+
+priv struct MetaInfo {
+    priv has_explicit_frame: bool,
+    priv frame: i32,
+    priv scene_path: Option<str>,
+    priv meta_value: Option<std.json.Value>,
+}
+
+priv fn put_val(
+    mut obj: std.json.Value,
+    key: str,
+    val: std.json.Value,
+) {
+    let v: std.json.Value = val.clone()
+    ba_commands.jv.set(mut obj, key, move v)
+}
+
+priv fn is_blank(s: str) -> bool {
+    ba_commands.jv.split_ws(s).len() == 0u64
+}
+
+priv fn json_is_null(v: std.json.Value) -> bool {
+    let n: std.json.Value = ba_commands.jv.null_v()
+    ba_commands.jv.eq_val(v, n)
+}
+
+priv fn opt_non_null(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    match ba_commands.jv.get(v, k) {
+        .Some(x) => {
+            if json_is_null(x) {
+                .None
+            } else {
+                .Some(x)
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn json_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn cam_meta_has_explicit_frame(v_opt: Option<std.json.Value>) -> bool {
+    match v_opt {
+        .None => true,
+        .Some(v) => {
+            if json_is_null(v) {
+                true
+            } else {
+                let enc: str = ba_commands.jv.encode(v)
+                if enc.len() > 0u64 && enc.byte(0u64) == 34u8 {
+                    true
+                } else {
+                    ba_commands.jv.has_non_null(v, "frame")
+                }
+            }
+        },
+    }
+}
+
+priv fn default_sidecar_paths(image_path: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push("$image_path.cam.json")
+    out.push("$image_path.baku-cam.json")
+    out.push("$image_path.camera.json")
+    let alt1 = ba_commands.path.with_extension(image_path, "cam.json")
+    if alt1 is .Some(p) {
+        out.push(p)
+    }
+    let alt2 = ba_commands.path.with_extension(image_path, "baku-cam.json")
+    if alt2 is .Some(p2) {
+        out.push(p2)
+    }
+    out
+}
+
+priv fn resolve_meta_path(raw: str, image_path: str) -> str {
+    if ba_commands.path.is_abs(raw) {
+        ba_commands.path.normalize(raw)
+    } else {
+        let dir: str = ba_commands.path.parent_or_empty(image_path)
+        if dir.len() == 0u64 {
+            ba_commands.path.normalize(raw)
+        } else {
+            let joined: str = ba_commands.path.join(dir, raw)
+            ba_commands.path.normalize(joined)
+        }
+    }
+}
+
+priv fn read_meta_json_file(p: str) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs } {
+    if !ba_commands.path.exists(p) {
+        return .Err(ba_commands.jv.err_not_found_hint("Camera metadata file '$p' not found", "Pass an existing cam_meta JSON path or inline object."))
+    }
+    let text: str = match ba_commands.path.read_text(p) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(ba_commands.jv.err_val("Failed to read camera metadata: $e")),
+    }
+    match ba_commands.jv.parse(text) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ba_commands.jv.err_val("Invalid camera metadata JSON: $e")),
+    }
+}
+
+priv fn load_default_sidecar(image_path: str) -> Result<Option<std.json.Value>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let cands: Vec<str> = default_sidecar_paths(image_path)
+    let n: u64 = cands.len()
+    for i in 0..n {
+        if ba_commands.path.exists(cands[i]) {
+            let v: std.json.Value = read_meta_json_file(cands[i])?
+            return .Ok(.Some(v))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn resolve_meta_basic(
+    cam_meta_param: Option<std.json.Value>,
+    image_path: str,
+) -> Result<MetaInfo, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let has_explicit: bool = cam_meta_has_explicit_frame(cam_meta_param)
+    let meta_obj_opt: Option<std.json.Value> = match cam_meta_param {
+        .None => load_default_sidecar(image_path)?,
+        .Some(v) => {
+            if json_is_null(v) {
+                load_default_sidecar(image_path)?
+            } else {
+                let s_opt: Option<str> = json_as_str(v)
+                match s_opt {
+                    .Some(raw) => {
+                        let p: str = resolve_meta_path(raw, image_path)
+                        let val: std.json.Value = read_meta_json_file(p)?
+                        .Some(val)
+                    },
+                    .None => {
+                        let enc: str = ba_commands.jv.encode(v)
+                        if enc.len() > 0u64 && enc.byte(0u64) == 123u8 {
+                            .Some(v.clone())
+                        } else {
+                            .None
+                        }
+                    },
+                }
+            }
+        },
+    }
+    let meta_value: Option<std.json.Value> = meta_obj_opt.clone()
+    let meta_pair: (i32, Option<str>) = match meta_obj_opt {
+        .Some(v) => {
+            let fr: i32 = match ba_commands.jv.i32_at(v, "frame") {
+                .Some(f) => f,
+                .None => 1i32,
+            }
+            let sp: Option<str> = match ba_commands.jv.str_at(v, "scene_path") {
+                .Some(s) => {
+                    if is_blank(s) {
+                        .None
+                    } else {
+                        .Some(s)
+                    }
+                }
+                .None => match ba_commands.jv.str_at(v, "scene") {
+                    .Some(s2) => {
+                        if is_blank(s2) {
+                            .None
+                        } else {
+                            .Some(s2)
+                        }
+                    }
+                    .None => .None,
+                },
+            }
+            (fr, sp)
+        }
+        .None => (1i32, Option.None),
+    }
+    let meta_frame: i32 = meta_pair.0
+    let meta_scene: Option<str> = meta_pair.1
+    .Ok(MetaInfo { has_explicit_frame: has_explicit, frame: meta_frame, scene_path: meta_scene, meta_value: meta_value })
+}
+
+priv fn parse_point(v: std.json.Value) -> Result<[f64; 2], ba_protocol.CommandError> {
+    let o: std.json.Value = ba_commands.jv.obj()
+    put_val(mut o, "v", v)
+    let nums_opt: Option<Vec<f64>> = ba_commands.jv.opt_f64_list(o, "v")?
+    let nums: Vec<f64> = match nums_opt {
+        .Some(xs) => xs,
+        .None => return .Err(ba_commands.jv.err_val("Point must be a two-number array")),
+    }
+    if nums.len() != 2u64 {
+        return .Err(ba_commands.jv.err_val("Point must have exactly two coordinates"))
+    }
+    if !std.f64.is_finite(nums[0]) || !std.f64.is_finite(nums[1]) {
+        return .Err(ba_commands.jv.err_val("Point coordinates must be finite numbers"))
+    }
+    .Ok([nums[0], nums[1]])
+}
+
+priv fn parse_polygon_points(v: std.json.Value) -> Result<Vec<[f64; 2]>, ba_protocol.CommandError> {
+    let items: Vec<std.json.Value> = ba_commands.jv.items(v)
+    if items.len() < 3u64 {
+        return .Err(ba_commands.jv.err_val("Lasso polygon must have at least three points"))
+    }
+    let pts: Vec<[f64; 2]> = Vec.new<[f64; 2]>()
+    for i in 0..items.len() {
+        let p: [f64; 2] = parse_point(items[i])?
+        pts.push(p)
+    }
+    .Ok(pts)
+}
+
+priv fn parse_rect(v: std.json.Value) -> Result<[f64; 4], ba_protocol.CommandError> {
+    let o: std.json.Value = ba_commands.jv.obj()
+    put_val(mut o, "v", v)
+    let nums_opt: Option<Vec<f64>> = ba_commands.jv.opt_f64_list(o, "v")?
+    let nums: Vec<f64> = match nums_opt {
+        .Some(xs) => xs,
+        .None => return .Err(ba_commands.jv.err_val("Rect must be a four-number array")),
+    }
+    if nums.len() != 4u64 {
+        return .Err(ba_commands.jv.err_val("Rect must have exactly four coordinates"))
+    }
+    for i in 0..4u64 {
+        if !std.f64.is_finite(nums[i]) {
+            return .Err(ba_commands.jv.err_val("Rect coordinates must be finite numbers"))
+        }
+    }
+    .Ok([nums[0], nums[1], nums[2], nums[3]])
+}
+
+priv fn parse_region(
+    params: std.json.Value,
+    img_w: u32,
+    img_h: u32,
+) -> Result<(ba_commands.svc.types.LassoRegion, Vec<[f64; 2]>), ba_protocol.CommandError> {
+    let poly_opt: Option<std.json.Value> = opt_non_null(params, "polygon")
+    let poly_px_opt: Option<std.json.Value> = opt_non_null(params, "polygon_px")
+    let rect_opt: Option<std.json.Value> = opt_non_null(params, "rect")
+    match (poly_opt, poly_px_opt, rect_opt) {
+        (.Some(v), .None, .None) => {
+            let pts: Vec<[f64; 2]> = parse_polygon_points(v)?
+            let wf: f64 = img_w.to_f64()
+            let hf: f64 = img_h.to_f64()
+            let px: Vec<[f64; 2]> = Vec.new<[f64; 2]>()
+            for i in 0..pts.len() {
+                let p: [f64; 2] = pts[i]
+                px.push([p[0] * wf, p[1] * hf])
+            }
+            let reg = ba_commands.svc.types.LassoRegion.Polygon { points: pts }
+            .Ok((reg, px))
+        },
+        (.None, .Some(v), .None) => {
+            let pts: Vec<[f64; 2]> = parse_polygon_points(v)?
+            let px: Vec<[f64; 2]> = Vec.new<[f64; 2]>()
+            for i in 0..pts.len() {
+                let p: [f64; 2] = pts[i]
+                px.push(p)
+            }
+            let reg = ba_commands.svc.types.LassoRegion.PolygonPx { points: pts }
+            .Ok((reg, px))
+        },
+        (.None, .None, .Some(v)) => {
+            let r: [f64; 4] = parse_rect(v)?
+            let wf: f64 = img_w.to_f64()
+            let hf: f64 = img_h.to_f64()
+            let x0: f64 = r[0] * wf
+            let y0: f64 = r[1] * hf
+            let x1: f64 = r[2] * wf
+            let y1: f64 = r[3] * hf
+            let px: Vec<[f64; 2]> = Vec.new<[f64; 2]>()
+            px.push([x0, y0])
+            px.push([x1, y0])
+            px.push([x1, y1])
+            px.push([x0, y1])
+            let reg = ba_commands.svc.types.LassoRegion.Rect { rect: r }
+            .Ok((reg, px))
+        },
+        _ => .Err(ba_commands.jv.err_val_hint("Pass exactly one of 'polygon', 'polygon_px', or 'rect'", "Example: {\"image\": \"hero.png\", \"rect\": [0.35, 0.35, 0.65, 0.65]}.")),
+    }
+}
+
+priv fn engine_has_geometry(e: ba_commands.dom.NativeEngine) -> bool {
+    let n: u64 = e.doc.objects.len()
+    for i in 0..n {
+        if ba_commands.jv.eq_ci(e.doc.objects[i].obj_type, "MESH") {
+            return true
+        }
+    }
+    match e.evaluated_meshes() {
+        .Ok(ms) => ms.len() > 0u64,
+        .Err(_) => false,
+    }
+}
+
+priv fn opt_list_has_any(opt: Option<Vec<str>>) -> bool {
+    match opt {
+        .Some(xs) => xs.len() > 0u64,
+        .None => false,
+    }
+}
+
+priv fn opt_list_contains(opt: Option<Vec<str>>, name: str) -> bool {
+    match opt {
+        .Some(xs) => {
+            for i in 0..xs.len() {
+                if xs[i] == name {
+                    return true
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn apply_object_filter(
+    mut e: ba_commands.dom.NativeEngine,
+    objects: Option<Vec<str>>,
+    exclude: Option<Vec<str>>,
+) -> Vec<(u64, bool, bool)> {
+    let saved: Vec<(u64, bool, bool)> = Vec.new<(u64, bool, bool)>()
+    let has_include: bool = opt_list_has_any(objects)
+    let has_exclude: bool = opt_list_has_any(exclude)
+    if !has_include && !has_exclude {
+        return saved
+    }
+    let n: u64 = e.doc.objects.len()
+    for i in 0..n {
+        let name: str = e.doc.objects[i].name.clone()
+        let should_hide: bool = (has_include && !opt_list_contains(objects, name)) || (has_exclude && opt_list_contains(exclude, name))
+        let old_hv: bool = e.doc.objects[i].hide_viewport
+        let old_hr: bool = e.doc.objects[i].hide_render
+        if should_hide != old_hv || should_hide != old_hr {
+            saved.push((i, old_hv, old_hr))
+            e.doc.objects[i].hide_viewport = should_hide
+            e.doc.objects[i].hide_render = should_hide
+        }
+    }
+    saved
+}
+
+priv fn restore_object_filter(
+    mut e: ba_commands.dom.NativeEngine,
+    saved: Vec<(u64, bool, bool)>,
+) {
+    let n: u64 = e.doc.objects.len()
+    for i in 0..saved.len() {
+        let idx: u64 = saved[i].0
+        if idx < n {
+            e.doc.objects[idx].hide_viewport = saved[i].1
+            e.doc.objects[idx].hide_render = saved[i].2
+        }
+    }
+}
+
+priv fn resolve_target_frame(
+    frame_opt: Option<i32>,
+    meta_has_explicit: bool,
+    meta_frame: i32,
+    engine_frame: i32,
+) -> i32 {
+    match frame_opt {
+        .Some(f) => f,
+        .None => {
+            if meta_has_explicit {
+                meta_frame
+            } else {
+                engine_frame
+            }
+        },
+    }
+}
+
+priv fn evaluate_on_engine(
+    mut e: ba_commands.dom.NativeEngine,
+    reg: ba_commands.svc.types.LassoRegion,
+    cam_meta: Option<std.json.Value>,
+    img_w: u32,
+    img_h: u32,
+    margin: f64,
+    target_frame: i32,
+    objects: Option<Vec<str>>,
+    exclude: Option<Vec<str>>,
+) -> Result<(ba_commands.svc.types.LassoResult, i32), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let orig_frame: i32 = e.frame()
+    if orig_frame != target_frame {
+        let fr_set = e.frame_set(target_frame)
+        if fr_set is .Err(shim) {
+            return .Err(ba_commands.core.support.shim(shim))
+        }
+    }
+    let saved = apply_object_filter(mut e, objects, exclude)
+    let eval_result = ba_commands.svc.core.CoreSvc.evaluate_lasso(e, reg, cam_meta, img_w, img_h, margin)
+    restore_object_filter(mut e, saved)
+    if orig_frame != target_frame {
+        let fr_restore = e.frame_set(orig_frame)
+        if fr_restore is .Err(_) {
+            e.push_warning("spatial.lasso could not restore previous frame")
+        }
+    }
+    match eval_result {
+        .Ok(res) => .Ok((res, target_frame)),
+        .Err(err) => .Err(err),
+    }
+}
+
+priv fn round_clamp_i32(x: f64, lo: i32, hi: i32) -> i32 {
+    if hi < lo {
+        return lo
+    }
+    if !std.f64.is_finite(x) {
+        return lo
+    }
+    let lo_f: f64 = lo.to_f64()
+    let hi_f: f64 = hi.to_f64()
+    let c: f64 = if x < lo_f { lo_f } else if x > hi_f { hi_f } else { x }
+    std.f64.round(c).to_i32()
+}
+
+priv fn compute_bbox(points: Vec<[f64; 2]>) -> Option<[f64; 4]> {
+    let n: u64 = points.len()
+    if n == 0u64 {
+        return .None
+    }
+    let minx: f64 = points[0][0]
+    let miny: f64 = points[0][1]
+    let maxx: f64 = points[0][0]
+    let maxy: f64 = points[0][1]
+    for i in 0..n {
+        let x: f64 = points[i][0]
+        let y: f64 = points[i][1]
+        if x < minx {
+            minx = x
+        }
+        if x > maxx {
+            maxx = x
+        }
+        if y < miny {
+            miny = y
+        }
+        if y > maxy {
+            maxy = y
+        }
+    }
+    .Some([minx, miny, maxx, maxy])
+}
+
+priv fn px_floor_clamped(x: f64, limit: u32) -> u32 {
+    if !std.f64.is_finite(x) {
+        return 0u32
+    }
+    let lim: f64 = limit.to_f64()
+    let c: f64 = if x < 0.0 { 0.0 } else if x > lim { lim } else { x }
+    std.f64.floor(c).to_u32()
+}
+
+priv fn px_ceil_clamped(x: f64, limit: u32) -> u32 {
+    if !std.f64.is_finite(x) {
+        return 0u32
+    }
+    let lim: f64 = limit.to_f64()
+    let c: f64 = if x < 0.0 { 0.0 } else if x > lim { lim } else { x }
+    std.f64.ceil(c).to_u32()
+}
+
+priv fn opt_f64_3_v(o: Option<[f64; 3]>) -> std.json.Value {
+    match o {
+        .Some(a) => ba_commands.jv.f64_3_v(a),
+        .None => ba_commands.jv.null_v(),
+    }
+}
+
+priv fn f64_4_v(a: [f64; 4]) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    out.push(ba_commands.jv.f64_v(a[0]))
+    out.push(ba_commands.jv.f64_v(a[1]))
+    out.push(ba_commands.jv.f64_v(a[2]))
+    out.push(ba_commands.jv.f64_v(a[3]))
+    ba_commands.jv.list_v(move out)
+}
+
+priv fn opt_f64_4_v(o: Option<[f64; 4]>) -> std.json.Value {
+    match o {
+        .Some(a) => f64_4_v(a),
+        .None => ba_commands.jv.null_v(),
+    }
+}
+
+priv fn u32_2_v(a: [u32; 2]) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    out.push(ba_commands.jv.u32_v(a[0]))
+    out.push(ba_commands.jv.u32_v(a[1]))
+    ba_commands.jv.list_v(move out)
+}
+
+priv fn str_vec_v(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0..items.len() {
+        out.push(ba_commands.jv.str_v(items[i]))
+    }
+    ba_commands.jv.list_v(move out)
+}
+
+priv fn hit_objects_v(items: Vec<(str, u64)>, rays_cast: u64, hit_count: u64) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let ray_denom: f64 = if rays_cast > 0u64 { rays_cast.to_f64() } else { 1.0 }
+    let hit_denom: f64 = if hit_count > 0u64 { hit_count.to_f64() } else { 1.0 }
+    for i in 0..items.len() {
+        let row = ba_commands.jv.obj()
+        let count = items[i].1
+        let count_f = count.to_f64()
+        let coverage = std.f64.round((count_f / ray_denom) * 100.0 * 100.0) / 100.0
+        let share = std.f64.round((count_f / hit_denom) * 100.0 * 100.0) / 100.0
+        put_val(mut row, "name", ba_commands.jv.str_v(items[i].0.clone()))
+        put_val(mut row, "coverage_pct", ba_commands.jv.f64_v(coverage))
+        put_val(mut row, "hit_share_pct", ba_commands.jv.f64_v(share))
+        put_val(mut row, "hit_count", ba_commands.jv.u64_v(count))
+        out.push(row)
+    }
+    ba_commands.jv.list_v(move out)
+}
+
+priv fn lasso_result_json(res: ba_commands.svc.types.LassoResult, note_opt: Option<str>, crop_json: std.json.Value) -> std.json.Value {
+    let out: std.json.Value = ba_commands.jv.obj()
+    put_val(mut out, "hit", ba_commands.jv.bool_v(res.hit))
+    put_val(mut out, "rays_cast", ba_commands.jv.u64_v(res.rays_cast))
+    put_val(mut out, "hit_count", ba_commands.jv.u64_v(res.hit_count))
+    put_val(mut out, "hit_objects", hit_objects_v(res.hit_objects.clone(), res.rays_cast, res.hit_count))
+    put_val(mut out, "center", opt_f64_3_v(res.center))
+    put_val(mut out, "nearest", opt_f64_3_v(res.nearest))
+    put_val(mut out, "normal", opt_f64_3_v(res.normal))
+    let bbox_v: std.json.Value = match res.bbox_min {
+        .Some(mn) => match res.bbox_max {
+            .Some(mx) => {
+                let b = ba_commands.jv.obj()
+                put_val(mut b, "min", ba_commands.jv.f64_3_v(mn))
+                put_val(mut b, "max", ba_commands.jv.f64_3_v(mx))
+                b
+            },
+            .None => ba_commands.jv.null_v(),
+        },
+        .None => ba_commands.jv.null_v(),
+    }
+    put_val(mut out, "bbox", bbox_v)
+    put_val(mut out, "bbox_min", opt_f64_3_v(res.bbox_min))
+    put_val(mut out, "bbox_max", opt_f64_3_v(res.bbox_max))
+    put_val(mut out, "radius", ba_commands.jv.f64_v(res.radius))
+    put_val(mut out, "panel", ba_commands.jv.opt_str_v(res.panel))
+    put_val(mut out, "panels_hit", str_vec_v(res.panels_hit))
+    put_val(mut out, "frame", ba_commands.jv.i32_v(res.frame))
+    put_val(mut out, "image", ba_commands.jv.str_v(res.image))
+    put_val(mut out, "image_size", u32_2_v(res.image_size))
+    put_val(mut out, "lasso_bbox_px", opt_f64_4_v(res.lasso_bbox_px))
+    put_val(mut out, "lasso_bbox_norm", opt_f64_4_v(res.lasso_bbox_norm))
+    put_val(mut out, "crop_path", ba_commands.jv.opt_str_v(res.crop_path))
+    put_val(mut out, "out_path", ba_commands.jv.opt_str_v(res.out_path))
+    put_val(mut out, "crop", crop_json)
+    match note_opt {
+        .Some(n) => put_val(mut out, "note", ba_commands.jv.str_v(n)),
+        .None => {},
+    }
+    put_val(mut out, "agent_prompt", ba_commands.jv.str_v(res.agent_prompt))
+    put_val(mut out, "elapsed_ms", ba_commands.jv.f64_v(res.elapsed_ms))
+    out
+}

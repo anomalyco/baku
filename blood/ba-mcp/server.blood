@@ -13,7 +13,7 @@ priv const ERA_UNSELECTED: u8 = 0u8
 priv const ERA_LEGACY: u8 = 1u8
 priv const ERA_MODERN: u8 = 2u8
 
-pub fn server_version() -> str needs { ba_bridge.Bridge } {
+pub fn server_version() -> str {
     build_version()
 }
 
@@ -142,7 +142,7 @@ pub struct McpServer {
     pub cancel: Cancellation
 }
 
-pub fn mss_new_server(move legacy_client: SessionClient, opts: McpOptions, routing: SessionClientOptions, tasks_on: bool, tasks_cfg: ba_protocol.BaConfig, guide_md: str, session_name: str, tasks_root_in: str) -> Result<McpServer, str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, ba_bridge.Bridge } {
+pub fn mss_new_server(move legacy_client: SessionClient, opts: McpOptions, routing: SessionClientOptions, tasks_on: bool, tasks_cfg: ba_protocol.BaConfig, guide_md: str, session_name: str, tasks_root_in: str) -> Result<McpServer, str> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
     let registry = ba_spec.SpecRegistry.load_all()
     let full = match ToolIndex.from_registry(registry) {
         .Ok(t) => t
@@ -188,7 +188,7 @@ pub fn McpServer.set_compact_runtime_dir(s: McpServer, dir: Option<str>) {
     let _ = dir
 }
 
-pub fn McpServer.close(mut s: McpServer) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ba_bridge.Bridge } {
+pub fn McpServer.close(mut s: McpServer) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let old_client: Option<SessionClient> = match move s.legacy_client { .Some(c) => Option.Some(c), .None => Option.None }
     s.legacy_client = .None
     if old_client is .Some(_) {
@@ -367,7 +367,7 @@ priv fn mss_batch_item_modern(item: std.json.Value) -> bool {
     ba_protocol.json_obj_get(meta, "io.modelcontextprotocol/protocolVersion") is .Some(_)
 }
 
-pub fn McpServer.handle_message(mut s: McpServer, message: std.json.Value, progress: std.json.Value -> ()) -> Option<std.json.Value> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+pub fn McpServer.handle_message(mut s: McpServer, message: std.json.Value, progress: std.json.Value -> ()) -> Option<std.json.Value> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     match s.prepare(message.clone()) {
         .Err(response) => return .Some(response)
         .Ok(_) => {}
@@ -393,14 +393,14 @@ pub fn McpServer.handle_message(mut s: McpServer, message: std.json.Value, progr
     mss_handle_single(mut s, message, progress)
 }
 
-priv fn mss_handle_single(mut s: McpServer, message: std.json.Value, progress: std.json.Value -> ()) -> Option<std.json.Value> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+priv fn mss_handle_single(mut s: McpServer, message: std.json.Value, progress: std.json.Value -> ()) -> Option<std.json.Value> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     if message.is_object() {
         return mss_handle_object(mut s, message, progress)
     }
     .Some(error_response(.Null, ProtocolError.new(INVALID_REQUEST, "JSON-RPC message must be an object")))
 }
 
-priv fn mss_handle_object(mut s: McpServer, object: std.json.Value, progress: std.json.Value -> ()) -> Option<std.json.Value> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+priv fn mss_handle_object(mut s: McpServer, object: std.json.Value, progress: std.json.Value -> ()) -> Option<std.json.Value> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     let id_opt = ba_protocol.json_obj_get(object.clone(), "id")
     let id_val: Option<std.json.Value> = .None
     if id_opt is .Some(iv) {
@@ -436,7 +436,7 @@ priv fn mss_handle_object(mut s: McpServer, object: std.json.Value, progress: st
     }
 }
 
-priv fn mss_dispatch(mut s: McpServer, method: str, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ProtocolError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+priv fn mss_dispatch(mut s: McpServer, method: str, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ProtocolError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     if !s.stateless() {
         if s.era == ERA_UNSELECTED && !(method == "initialize" || method == "ping" || method == "tools/list") {
             return .Err(ProtocolError.invalid_params("Initialize legacy MCP first"))
@@ -476,7 +476,7 @@ priv fn mss_dispatch(mut s: McpServer, method: str, params: std.json.Value, prog
     .Ok(result)
 }
 
-priv fn mss_dispatch_method(mut s: McpServer, method: str, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ProtocolError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+priv fn mss_dispatch_method(mut s: McpServer, method: str, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ProtocolError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     if method == "initialize" {
         return mss_initialize(mut s, params)
     }
@@ -502,7 +502,7 @@ priv fn mss_optional_object(params: std.json.Value, label: str) -> Result<std.js
     .Err(ProtocolError.invalid_params("${label} must be an object"))
 }
 
-priv fn mss_initialize(mut s: McpServer, params: std.json.Value) -> Result<std.json.Value, ProtocolError> needs { ba_bridge.Bridge } {
+priv fn mss_initialize(mut s: McpServer, params: std.json.Value) -> Result<std.json.Value, ProtocolError> {
     let object = mss_optional_object(params, "initialize params")?
     let pv_opt = ba_protocol.json_obj_get(object.clone(), "protocolVersion")
     let requested: Option<str> = .None
@@ -548,7 +548,7 @@ priv fn mss_initialize(mut s: McpServer, params: std.json.Value) -> Result<std.j
     .Ok(o.finish())
 }
 
-priv fn mss_list_tools(mut s: McpServer, params: std.json.Value) -> Result<std.json.Value, ProtocolError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, ba_bridge.Bridge } {
+priv fn mss_list_tools(mut s: McpServer, params: std.json.Value) -> Result<std.json.Value, ProtocolError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
     let object = mss_optional_object(params, "tools/list params")?
     if ba_protocol.json_obj_get(object.clone(), "cursor") is .Some(cur) {
         if !cur.is_null() && !cur.is_str() {
@@ -599,7 +599,7 @@ priv fn mss_list_tools(mut s: McpServer, params: std.json.Value) -> Result<std.j
     .Ok(o.finish())
 }
 
-priv fn mss_local_definition(s: McpServer, name: str) -> Option<std.json.Value> needs { ba_bridge.Bridge } {
+priv fn mss_local_definition(s: McpServer, name: str) -> Option<std.json.Value> {
     if name == TOOL && s.edit_project is .Some(_) {
         return .Some(edit_describe_definition())
     }
@@ -628,7 +628,7 @@ priv fn task_tools_has(name: str) -> bool {
     false
 }
 
-priv fn mss_call_tool(mut s: McpServer, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ProtocolError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+priv fn mss_call_tool(mut s: McpServer, params: std.json.Value, progress: std.json.Value -> ()) -> Result<std.json.Value, ProtocolError> needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     if !params.is_object() {
         return .Err(ProtocolError.invalid_params("'params' must be an object with 'name' and optional 'arguments'"))
     }
@@ -971,7 +971,7 @@ priv fn mss_use_session(mut s: McpServer, arguments: Option<std.json.Value>) -> 
     tool_text(o.finish())
 }
 
-priv fn mss_job_elsewhere(mut s: McpServer, command: str, job_id: Option<str>, move error: ClientError) -> ClientError needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+priv fn mss_job_elsewhere(mut s: McpServer, command: str, job_id: Option<str>, move error: ClientError) -> ClientError needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     if job_id is .None || !s.sessions_enabled {
         return error
     }
@@ -1033,7 +1033,7 @@ priv fn mss_job_elsewhere(mut s: McpServer, command: str, job_id: Option<str>, m
 
 // --- describe -----------------------------------------------------------------------------
 
-priv fn mss_describe(s: McpServer, arguments: Option<std.json.Value>) -> std.json.Value needs { ba_bridge.Bridge } {
+priv fn mss_describe(s: McpServer, arguments: Option<std.json.Value>) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     if arguments is .Some(args) {
         if ba_protocol.json_obj_get(args.clone(), "topic") is .Some(topic_v) {
             let topic = topic_v.as_str() ?? ""
@@ -1085,7 +1085,7 @@ priv fn mss_describe(s: McpServer, arguments: Option<std.json.Value>) -> std.jso
     tool_error_result(unknown, .None)
 }
 
-priv fn mss_describe_lookup(s: McpServer, name: str, full: bool) -> Option<std.json.Value> needs { ba_bridge.Bridge } {
+priv fn mss_describe_lookup(s: McpServer, name: str, full: bool) -> Option<std.json.Value> {
     let more = "More: ba_describe {\"command\": \"${name}\", \"full\": true}"
     let unlisted = unlisted_spec(name.clone())
     if unlisted is .Some(spec0) {
@@ -1186,7 +1186,7 @@ priv fn mss_cmd_err(e: ba_protocol.CommandError) -> ClientError {
     c
 }
 
-priv fn mss_call_task(mut s: McpServer, name: str, arguments: Option<std.json.Value>, token: Option<std.json.Value>, progress: std.json.Value -> ()) -> std.json.Value needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+priv fn mss_call_task(mut s: McpServer, name: str, arguments: Option<std.json.Value>, token: Option<std.json.Value>, progress: std.json.Value -> ()) -> std.json.Value needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     if !s.tasks_on {
         let unknown = mss_unknown_command(s, name.clone())
         return tool_error_result(unknown, .None)
@@ -1579,7 +1579,7 @@ priv fn mss_dims(obj: Option<std.json.Value>) -> Option<str> {
     }
 }
 
-priv fn mss_call_program_run_via_cli(s: McpServer, spec: ba_spec.CommandSpec, arguments: std.json.Value) -> std.json.Value needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, ba_bridge.Bridge } {
+priv fn mss_call_program_run_via_cli(s: McpServer, spec: ba_spec.CommandSpec, arguments: std.json.Value) -> std.json.Value needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let stateless = s.stateless()
     let session_arg = ba_protocol.json_str(arguments.clone(), "session")
     let session = "".clone()

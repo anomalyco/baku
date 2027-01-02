@@ -1,0 +1,609 @@
+// Armature modifier skinning (linear blend and dual-quaternion).
+// Faithful port of crates/ba-geonodes-gpu/src/modifiers/armature.rs.
+// The GPU skinning kernel lives in k_mods_a.blood and is dispatched through
+// KernelId.ArmatureSkin with the ABI parameter layout from geo_abi.txt.
+
+namespace ba_geonodes_gpu
+
+@derive(Eq, Show)
+pub struct Armature {
+    pub bones: Vec<Mat4>
+    pub weights: Vec<Vec<(u32, f32)>>
+    pub dual_quaternion: bool
+}
+
+@derive(Eq, Show)
+pub struct ArmatureWeights {
+    priv indices: Buf
+    priv weights: Buf
+    priv counts: Buf
+    priv stride: u64
+    priv vertex_count: u64
+    priv required_bones: u64
+}
+
+// Resident bone palette bound to a prepared skinning program.
+@derive(Eq, Show)
+pub struct ArmaturePalette {
+    pub bones: Buf
+    pub bone_count: u64
+    pub required_bones: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct mar_NormalMat {
+    c0: Vec3
+    c1: Vec3
+    c2: Vec3
+    inv_det: f32
+    valid: bool
+}
+
+priv fn mar_validate_bones(bones: [Mat4], required_bones: u64) fails { Error } {
+    if bones.len() < required_bones {
+        fail err("armature: ${bones.len()} bone matrices supplied but ${required_bones} required")
+    }
+    let i = 0u64
+    while i < bones.len() {
+        if !bones[i].is_finite() {
+            fail err("armature: bone ${i} matrix is not finite")
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn ArmaturePalette.update(mut p: ArmaturePalette, mut e: Engine, bones: [Mat4]) needs { graphics.gpu.Gpu } fails { Error } {
+    if bones.len() != p.bone_count {
+        fail err("armature: palette expects ${p.bone_count} bone matrices, got ${bones.len()}")
+    }
+    mar_validate_bones(bones, p.required_bones)?
+    e.update_mat4(p.bones, bones)?
+}
+
+// ---------------------------------------------------------------------------
+// CPU quaternion / normal-matrix helpers
+// ---------------------------------------------------------------------------
+
+priv fn mar_safe_normalize(v: Vec3) -> Vec3 {
+    let l2 = v.length_squared()
+    if l2 > 1.0e-16f32 {
+        v.scale(1.0f32 / std.f32.sqrt(l2))
+    } else {
+        Vec3.ZERO
+    }
+}
+
+priv fn mar_qmul(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4.new(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    )
+}
+
+priv fn mar_qconj(q: Vec4) -> Vec4 {
+    Vec4.new(-q.x, -q.y, -q.z, q.w)
+}
+
+priv fn mar_qrot(q: Vec4, v: Vec3) -> Vec3 {
+    let u = Vec3.new(q.x, q.y, q.z)
+    v.add(u.cross(u.cross(v).add(v.scale(q.w))).scale(2.0f32))
+}
+
+priv fn mar_quat_from_mat(m: Mat4) -> Vec4 {
+    let raw_x = Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+    let raw_y = Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+    let raw_z = Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+    let x = mar_safe_normalize(raw_x)
+    if x.length_squared() < 0.5f32 {
+        return Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+    let y = mar_safe_normalize(raw_y.sub(x.scale(x.dot(raw_y))))
+    if y.length_squared() < 0.5f32 {
+        return Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+    let z = mar_safe_normalize(raw_z.sub(x.scale(x.dot(raw_z))).sub(y.scale(y.dot(raw_z))))
+    if z.length_squared() < 0.5f32 {
+        return Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+    if x.cross(y).dot(z) < 0.0f32 {
+        z = z.neg()
+    }
+
+    let tr = x.x + y.y + z.z
+    let q = Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    if tr > 0.0f32 {
+        let s = std.f32.sqrt(std.f32.max(tr + 1.0f32, 1.0e-8f32)) * 2.0f32
+        q = Vec4.new((y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, 0.25f32 * s)
+    } else if x.x > y.y && x.x > z.z {
+        let s = std.f32.sqrt(std.f32.max(1.0f32 + x.x - y.y - z.z, 1.0e-8f32)) * 2.0f32
+        q = Vec4.new(0.25f32 * s, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s)
+    } else if y.y > z.z {
+        let s = std.f32.sqrt(std.f32.max(1.0f32 + y.y - x.x - z.z, 1.0e-8f32)) * 2.0f32
+        q = Vec4.new((y.x + x.y) / s, 0.25f32 * s, (z.y + y.z) / s, (z.x - x.z) / s)
+    } else {
+        let s = std.f32.sqrt(std.f32.max(1.0f32 + z.z - x.x - y.y, 1.0e-8f32)) * 2.0f32
+        q = Vec4.new((z.x + x.z) / s, (z.y + y.z) / s, 0.25f32 * s, (x.y - y.x) / s)
+    }
+    let l = q.length()
+    if l > 1.0e-8f32 {
+        return q.div_scalar(l)
+    }
+    Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+priv fn mar_normal_matrix_precomp(m: Mat4) -> mar_NormalMat {
+    let a0 = Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+    let a1 = Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+    let a2 = Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+    let c0 = a1.cross(a2)
+    let c1 = a2.cross(a0)
+    let c2 = a0.cross(a1)
+    let det = a0.dot(c0)
+    if std.f32.abs(det) > 1.0e-8f32 {
+        mar_NormalMat {
+            c0: c0
+            c1: c1
+            c2: c2
+            inv_det: 1.0f32 / det
+            valid: true
+        }
+    } else {
+        mar_NormalMat {
+            c0: Vec3.ZERO
+            c1: Vec3.ZERO
+            c2: Vec3.ZERO
+            inv_det: 0.0f32
+            valid: false
+        }
+    }
+}
+
+priv fn mar_normal_apply(nm: mar_NormalMat, n: Vec3) -> Vec3 {
+    if nm.valid {
+        let r = nm.c0.scale(n.x).add(nm.c1.scale(n.y)).add(nm.c2.scale(n.z)).scale(nm.inv_det)
+        let unit = mar_safe_normalize(r)
+        if unit.length_squared() > 0.5f32 {
+            return unit
+        }
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Shared packing helpers (used by mod_deform.blood)
+// ---------------------------------------------------------------------------
+
+priv fn arm_pack_weights(op: Armature, mut e: Engine, vertex_count: u64) -> ArmatureWeights needs { graphics.gpu.Gpu } fails { Error } {
+    op.prepare_weights(mut e, vertex_count)?
+}
+
+// Pack one affine bone matrix for dual-quaternion playback: the canonical
+// real quaternion is stored in the unused fourth row.
+pub fn arm_pack_bone(m: Mat4, base: Mat4, inverse: Mat4) -> Mat4 {
+    let posed = Mat4.mul(m, base)
+    let y = posed.y_axis.truncate().normalize_or_zero()
+    let z = posed.x_axis.truncate().cross(y).normalize_or_zero()
+    let x = y.cross(z)
+    let rigid = Mat4.mul(
+        Mat4.from_cols(
+            x.extend(0.0f32),
+            y.extend(0.0f32),
+            z.extend(0.0f32),
+            Vec4.W
+        ),
+        inverse
+    )
+    let q = mar_quat_from_mat(rigid)
+    let qn = if q.w < 0.0f32 { q.neg() } else { q }
+    let c0 = Vec4.new(m.x_axis.x, m.x_axis.y, m.x_axis.z, qn.x)
+    let c1 = Vec4.new(m.y_axis.x, m.y_axis.y, m.y_axis.z, qn.y)
+    let c2 = Vec4.new(m.z_axis.x, m.z_axis.y, m.z_axis.z, qn.z)
+    let c3 = Vec4.new(m.w_axis.x, m.w_axis.y, m.w_axis.z, qn.w)
+    Mat4.from_cols(c0, c1, c2, c3)
+}
+
+// ---------------------------------------------------------------------------
+// Weight preparation and validation
+// ---------------------------------------------------------------------------
+
+pub fn Armature.prepare_weights(op: Armature, mut e: Engine, vertex_count: u64) -> ArmatureWeights needs { graphics.gpu.Gpu } fails { Error } {
+    if op.weights.len() != vertex_count {
+        fail err("armature: weights length ${op.weights.len()} does not match vertex count ${vertex_count}")
+    }
+    let _ = check_size(vertex_count)?
+
+    let stride = 0u64
+    let required_bones = 0u64
+    let vi = 0u64
+    while vi < op.weights.len() {
+        let influences = op.weights[vi]
+        let positive = 0u64
+        let sum = 0.0f32
+        let ii = 0u64
+        while ii < influences.len() {
+            let pair = influences[ii]
+            let bone = pair.0
+            let weight = pair.1
+            if !(std.f32.is_finite(weight) && weight >= 0.0f32) {
+                fail err("armature: weight at vertex ${vi} must be finite and non-negative")
+            }
+            let bi = bone.to_u64()
+            if bi >= op.bones.len() {
+                fail err("armature: bone index ${bone} at vertex ${vi} out of range (${op.bones.len()} bones)")
+            }
+            if weight > 0.0f32 {
+                positive = positive + 1u64
+                sum = sum + weight
+                if bi + 1u64 > required_bones {
+                    required_bones = bi + 1u64
+                }
+            }
+            ii = ii + 1u64
+        }
+        if !std.f32.is_finite(sum) {
+            fail err("armature: weight sum overflow")
+        }
+        if sum > 1e-4f32 && positive > 0u64 {
+            if positive > stride {
+                stride = positive
+            }
+        }
+        vi = vi + 1u64
+    }
+
+    if vertex_count != 0u64 && stride > 0xffffffffffffffffu64 / vertex_count {
+        fail err("armature: weight buffer size overflow")
+    }
+    let flat = vertex_count * stride
+    if flat > 0u64 {
+        let _ = check_size(flat)?
+    }
+
+    let indices: Vec<u32> = Vec.filled(flat, 0u32)
+    let flat_weights: Vec<f32> = Vec.filled(flat, 0.0f32)
+    let counts: Vec<u32> = Vec.filled(vertex_count, 0u32)
+    let vi2 = 0u64
+    while vi2 < op.weights.len() {
+        let influences = op.weights[vi2]
+        let sum = 0.0f32
+        let jj = 0u64
+        while jj < influences.len() {
+            let w = influences[jj].1
+            if w > 0.0f32 {
+                sum = sum + w
+            }
+            jj = jj + 1u64
+        }
+        if sum > 1e-4f32 {
+            let inv_sum = 1.0f32 / sum
+            let base = vi2 * stride
+            let slot = 0u64
+            jj = 0u64
+            while jj < influences.len() {
+                let pair = influences[jj]
+                let bone = pair.0
+                let weight = pair.1
+                if weight > 0.0f32 {
+                    indices[base + slot] = bone
+                    flat_weights[base + slot] = weight * inv_sum
+                    slot = slot + 1u64
+                }
+                jj = jj + 1u64
+            }
+            counts[vi2] = slot.to_u32()
+        }
+        vi2 = vi2 + 1u64
+    }
+
+    let indices_buf = e.upload_u32(indices.view_of())?
+    let weights_buf = e.upload_f32(flat_weights.view_of())?
+    let counts_buf = e.upload_u32(counts.view_of())?
+    ArmatureWeights {
+        indices: move indices_buf
+        weights: move weights_buf
+        counts: move counts_buf
+        stride: stride
+        vertex_count: vertex_count
+        required_bones: required_bones
+    }
+}
+
+priv fn mar_validate(op: Armature, m: Mesh, weights: ArmatureWeights) -> u64 fails { Error } {
+    let n = m.vertex_count()
+    if weights.vertex_count != n {
+        fail err("armature: prepared weights vertex count ${weights.vertex_count} does not match mesh count ${n}")
+    }
+    if weights.indices.elem_words != 1u32 {
+        fail err("armature: weight indices buffer must store one word per element")
+    }
+    if weights.weights.elem_words != 1u32 {
+        fail err("armature: weight values buffer must store one word per element")
+    }
+    if weights.counts.elem_words != 1u32 {
+        fail err("armature: weight counts buffer must store one word per element")
+    }
+    if weights.counts.len() != n {
+        fail err("armature: weight counts length ${weights.counts.len()} does not match vertex count ${n}")
+    }
+    if !(m.positions.len() == n && m.normals.len() == n) {
+        fail err("armature: mesh position/normal length mismatch")
+    }
+    mar_validate_bones(op.bones.view_of(), weights.required_bones)?
+    let _ = check_size(n)?
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Skinning
+// ---------------------------------------------------------------------------
+
+pub fn Armature.apply_with_weights(op: Armature, mut e: Engine, m: Mesh, weights: ArmatureWeights) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let n = mar_validate(op, m, weights)?
+    if n == 0u64 || weights.stride == 0u64 {
+        return m.clone()
+    }
+    if !e.is_gpu() {
+        let out = op.apply_cpu(mut e, m, weights)?
+        return out
+    }
+    let bones = e.upload_mat4(op.bones.view_of())?
+    let outcome: Result<Mesh, Error> = try {
+        let out = op.skin_gpu(mut e, m, weights, bones)?
+        Result.Ok(out)
+    } catch {
+        Error { message } => .Err(err(message.clone())),
+    }
+    e.release(bones)
+    match outcome {
+        .Err(e2) => fail e2,
+        .Ok(out) => out,
+    }
+}
+
+// Prepare a resident skinning program and mutable bone palette. The Blood
+// Program does not carry an output mesh, so the initial skinned mesh is
+// returned alongside the recorded program and palette.
+pub fn Armature.prepare_animated(op: Armature, mut e: Engine, m: Mesh) -> (Program, ArmaturePalette, Mesh) needs { graphics.gpu.Gpu } fails { Error } {
+    if !e.is_gpu() {
+        fail err("armature: streaming palette requires GPU")
+    }
+    let weights = op.prepare_weights(mut e, m.vertex_count())?
+    let n = mar_validate(op, m, weights)?
+    let bones = e.upload_mat4(op.bones.view_of())?
+    let palette = ArmaturePalette {
+        bones: bones.clone()
+        bone_count: op.bones.len()
+        required_bones: weights.required_bones
+    }
+    e.begin_record()?
+    let outcome: Result<Mesh, Error> = try {
+        if n == 0u64 || weights.stride == 0u64 {
+            Result.Ok(m.clone())
+        } else {
+            let out = op.skin_gpu(mut e, m, weights, bones)?
+            Result.Ok(out)
+        }
+    } catch {
+        Error { message } => .Err(err(message.clone())),
+    }
+    match outcome {
+        .Err(e2) => {
+            e.abort_record()
+            fail e2
+        },
+        .Ok(out) => {
+            let program = e.end_record()?
+            (program, palette, out)
+        },
+    }
+}
+
+pub fn Armature.apply(op: Armature, mut e: Engine, m: Mesh) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let weights = op.prepare_weights(mut e, m.vertex_count())?
+    let outcome: Result<Mesh, Error> = try {
+        let out = op.apply_with_weights(mut e, m, weights)?
+        Result.Ok(out)
+    } catch {
+        Error { message } => .Err(err(message.clone())),
+    }
+    e.release(weights.indices)
+    e.release(weights.weights)
+    e.release(weights.counts)
+    match outcome {
+        .Err(e2) => fail e2,
+        .Ok(out) => out,
+    }
+}
+
+priv fn Armature.skin_gpu(op: Armature, mut e: Engine, m: Mesh, weights: ArmatureWeights, bones: Buf) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    if bones.elem_words != 16u32 {
+        fail err("armature: bone palette buffer must store sixteen words per matrix")
+    }
+    if bones.len() < weights.required_bones {
+        fail err("armature: ${bones.len()} bone matrices supplied but ${weights.required_bones} required")
+    }
+    let n = weights.vertex_count
+    let out_positions = e.alloc(n, 4u32)?
+    let out_normals = e.alloc(n, 4u32)?
+    let vert_u32 = check_size(n)?
+    let stride_u32 = check_size(weights.stride)?
+    let use_dqs = if op.dual_quaternion { 1u32 } else { 0u32 }
+    let bone_u32 = check_size(op.bones.len())?
+    let binds: Vec<BufBind> = Vec.with_capacity(8u64)
+    binds.push(BufBind.ro_f32(0u32, m.positions.clone()))
+    binds.push(BufBind.ro_f32(1u32, m.normals.clone()))
+    binds.push(BufBind.ro_f32(2u32, bones.clone()))
+    binds.push(BufBind.ro_f32(3u32, weights.weights.clone()))
+    binds.push(BufBind.ro_u32(0u32, weights.indices.clone()))
+    binds.push(BufBind.ro_u32(1u32, weights.counts.clone()))
+    binds.push(BufBind.rw_f32(0u32, out_positions.clone()))
+    binds.push(BufBind.rw_f32(1u32, out_normals.clone()))
+    let params: Vec<u32> = Vec.with_capacity(8u64)
+    params.push(vert_u32)
+    params.push(0u32)
+    params.push(stride_u32)
+    params.push(use_dqs)
+    params.push(bone_u32)
+    params.push(0u32)
+    params.push(0u32)
+    params.push(0u32)
+    e.dispatch(
+        KernelId.ArmatureSkin,
+        n,
+        binds.view_of(),
+        params.view_of()
+    )?
+    Mesh {
+        positions: move out_positions
+        normals: move out_normals
+        uvs: m.uvs.clone()
+        topology: m.topology.clone()
+        indices: m.indices.clone()
+        face_offsets: m.face_offsets.clone()
+        materials: m.materials.clone()
+        smooth: m.smooth.clone()
+    }
+}
+
+pub fn Armature.apply_cpu(op: Armature, mut e: Engine, m: Mesh, weights: ArmatureWeights) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let n = weights.vertex_count
+    let cpu_positions = m.positions.cpu_vec4()?
+    let cpu_normals = m.normals.cpu_vec4()?
+    let indices = weights.indices.cpu_u32()?
+    let flat_weights = weights.weights.cpu_f32()?
+    let counts = weights.counts.cpu_u32()?
+    if !(cpu_positions.len() == n && cpu_normals.len() == n) {
+        fail err("armature: mesh attribute length mismatch")
+    }
+
+    let normal_mats: Vec<mar_NormalMat> = Vec.with_capacity(op.bones.len())
+    let nb = 0u64
+    while nb < op.bones.len() {
+        normal_mats.push(mar_normal_matrix_precomp(op.bones[nb]))
+        nb = nb + 1u64
+    }
+    let dual_quats: Vec<(Vec4, Vec4)> = Vec.with_capacity(op.bones.len())
+    if op.dual_quaternion {
+        let db = 0u64
+        while db < op.bones.len() {
+            let bone = op.bones[db]
+            let q = mar_quat_from_mat(bone)
+            let t = Vec3.new(bone.w_axis.x, bone.w_axis.y, bone.w_axis.z)
+            let d = mar_qmul(
+                Vec4.new(t.x * 0.5f32, t.y * 0.5f32, t.z * 0.5f32, 0.0f32),
+                q
+            )
+            dual_quats.push((q, d))
+            db = db + 1u64
+        }
+    }
+
+    let out_positions: Vec<Vec4> = Vec.with_capacity(n)
+    let out_normals: Vec<Vec4> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let p = cpu_positions[i].truncate()
+        let nrm = cpu_normals[i].truncate()
+        let raw_cnt = counts[i].to_u64()
+        let cnt = if raw_cnt < weights.stride { raw_cnt } else { weights.stride }
+        if cnt == 0u64 {
+            out_positions.push(Vec4.new(p.x, p.y, p.z, 1.0f32))
+            out_normals.push(Vec4.new(nrm.x, nrm.y, nrm.z, 0.0f32))
+        } else {
+            let base = i * weights.stride
+            let lbs_p = Vec3.ZERO
+            let lbs_n = Vec3.ZERO
+            let dq_real = Vec4.ZERO
+            let dq_dual = Vec4.ZERO
+            let q_reference = Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+            let has_reference = false
+
+            let k = 0u64
+            while k < cnt {
+                let offset = base + k
+                let bi = indices[offset].to_u64()
+                let weight = flat_weights[offset]
+                if bi >= op.bones.len() {
+                    fail err("armature: bone index ${bi} out of range during apply")
+                }
+                let bone = op.bones[bi]
+                let transformed = Mat4.mul_vec4(bone, Vec4.new(p.x, p.y, p.z, 1.0f32))
+                lbs_p = lbs_p.add(transformed.truncate().scale(weight))
+                lbs_n = lbs_n.add(mar_normal_apply(normal_mats[bi], nrm).scale(weight))
+
+                if op.dual_quaternion {
+                    let qq = dual_quats[bi].0
+                    // Fold bone scale/shear into the dual translation at this vertex,
+                    // matching DeformProgram and Blender's preserve-volume skinning.
+                    let t = transformed.truncate().sub(mar_qrot(qq, p))
+                    let dd = mar_qmul(t.scale(0.5f32).extend(0.0f32), qq)
+                    if !has_reference {
+                        q_reference = qq
+                        has_reference = true
+                    }
+                    let aligned_q = qq
+                    let aligned_d = dd
+                    if q_reference.dot(aligned_q) < 0.0f32 {
+                        aligned_q = aligned_q.neg()
+                        aligned_d = aligned_d.neg()
+                    }
+                    dq_real = dq_real.add(aligned_q.scale(weight))
+                    dq_dual = dq_dual.add(aligned_d.scale(weight))
+                }
+                k = k + 1u64
+            }
+
+            let out_p = lbs_p
+            let out_n = nrm
+            let lbs_norm = mar_safe_normalize(lbs_n)
+            let fallback_n = if lbs_norm.length_squared() > 0.5f32 {
+                lbs_norm
+            } else {
+                nrm
+            }
+
+            if op.dual_quaternion {
+                let real_len2 = dq_real.length_squared()
+                if real_len2 > 1.0e-12f32 {
+                    let inv_len = 1.0f32 / std.f32.sqrt(real_len2)
+                    let real_part = dq_real.scale(inv_len)
+                    let dual_orth = dq_dual.sub(dq_real.scale(dq_real.dot(dq_dual) / real_len2))
+                    let dual_part = dual_orth.scale(inv_len)
+                    let trans_q = mar_qmul(dual_part, mar_qconj(real_part))
+                    out_p = mar_qrot(real_part, p).add(trans_q.truncate().scale(2.0f32))
+                    let rotated_n = mar_safe_normalize(mar_qrot(real_part, nrm))
+                    if rotated_n.length_squared() > 0.5f32 {
+                        out_n = rotated_n
+                    } else {
+                        out_n = fallback_n
+                    }
+                } else {
+                    out_p = lbs_p
+                    out_n = fallback_n
+                }
+            } else {
+                out_p = lbs_p
+                out_n = fallback_n
+            }
+
+            out_positions.push(Vec4.new(out_p.x, out_p.y, out_p.z, 1.0f32))
+            out_normals.push(Vec4.new(out_n.x, out_n.y, out_n.z, 0.0f32))
+        }
+        i = i + 1u64
+    }
+
+    let out_pos_buf = e.upload_vec4(out_positions.view_of())?
+    let out_n_buf = e.upload_vec4(out_normals.view_of())?
+    Mesh {
+        positions: move out_pos_buf
+        normals: move out_n_buf
+        uvs: m.uvs.clone()
+        topology: m.topology.clone()
+        indices: m.indices.clone()
+        face_offsets: m.face_offsets.clone()
+        materials: m.materials.clone()
+        smooth: m.smooth.clone()
+    }
+}

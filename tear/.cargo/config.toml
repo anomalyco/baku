@@ -1,3 +1,0 @@
-# tear's repository is private: fetch it with git, which has the machine's GitHub access.
-[net]
-git-fetch-with-cli = true

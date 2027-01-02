@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: MIT
+// Cycles worker discovery, device normalization, persistent warm renderer, and
+// `ba_render_bsg1*` C ABI implementations.
+namespace ba_ffi
+
+/// Locate the Cycles worker: explicit path, environment override, sibling of
+/// this library's image, PATH, then the per-user installed release.
+pub fn resolve_worker(explicit: Option<str>) -> str needs { std.sys.Fs, std.sys.Env, FfiOs } fails { FfiError } {
+    if explicit is .Some(path) {
+        return path.clone()
+    }
+    let exe_name = if std.os.windows() { "ba-cycles-worker.exe" } else { "ba-cycles-worker" }
+    let env_keys: [str; 4] = [
+        "BAKU_CYCLES_WORKER",
+        "BA_CORE_CYCLES_WORKER",
+        "BA_CYCLES_WORKER",
+        "BA_CCL_WORKER",
+    ]
+    for key in env_keys {
+        if std.sys.Env.var(key) is .Some(raw) {
+            if !raw.is_empty() {
+                if worker_executable(raw) {
+                    return raw
+                }
+                if !raw.contains("/") && !raw.contains("\\") {
+                    if std.sys.Env.var("PATH") is .Some(path_env) {
+                        for dir in path_split_paths(path_env) {
+                            if dir.is_empty() { continue }
+                            let cand = path_join(dir, raw)
+                            if worker_executable(cand) {
+                                return cand
+                            }
+                        }
+                    }
+                }
+                fail err_io("${key} points to '${raw}', which does not exist or is not an executable file")
+            }
+        }
+    }
+    if self_library_path() is .Some(library) {
+        if path_parent(library) is .Some(dir) {
+            let c1 = path_join(path_join(dir, "cycles"), exe_name)
+            if worker_executable(c1) {
+                return c1
+            }
+            if path_file_name(dir) is .Some(dir_name) {
+                if ascii_lower(dir_name) == "bin" {
+                    if path_parent(dir) is .Some(prefix) {
+                        let c2 = path_join(path_join(path_join(prefix, "lib"), "cycles"), exe_name)
+                        if worker_executable(c2) {
+                            return c2
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_split_paths(path_env) {
+            if dir.is_empty() { continue }
+            let cand = path_join(dir, exe_name)
+            if worker_executable(cand) {
+                return cand
+            }
+        }
+    }
+    let home: Option<str> = match std.sys.Env.var("HOME") {
+        .Some(h) => if h.is_empty() { .None } else { .Some(h) },
+        .None => match std.sys.Env.var("USERPROFILE") {
+            .Some(h) => if h.is_empty() { .None } else { .Some(h) },
+            .None => .None,
+        },
+    }
+    if home is .Some(home_dir) {
+        let base = path_join(home_dir.clone(), ".local")
+        let share = path_join(base.clone(), "share")
+        let baku = path_join(share.clone(), "baku")
+        let current = path_join(baku.clone(), "current")
+        let lib = path_join(current.clone(), "lib")
+        let cycles = path_join(lib.clone(), "cycles")
+        let cand = path_join(cycles, exe_name)
+        if worker_executable(cand) {
+            return cand
+        }
+    }
+    fail err_io("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path")
+}
+
+/// Normalize a device name, resolving GPU/AUTO by asking the worker.
+pub fn normalize_device(device: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, FfiOs } fails { FfiError } {
+    let up = ascii_upper(device.trim())
+    match up {
+        "CPU" => return "CPU",
+        "OPTIX" => return "OPTIX",
+        "METAL" => return "METAL",
+        "CUDA" => return "CUDA",
+        "HIP" => return "HIP",
+        "ONEAPI" => return "ONEAPI",
+        "GPU" => {},
+        "AUTO" => {},
+        _ => fail err_invalid("device \"${device}\" does not exist | fix: pass \"CPU\", \"GPU\", \"AUTO\", \"OPTIX\", \"CUDA\", \"HIP\", \"METAL\" or \"ONEAPI\""),
+    }
+    if std.sys.Env.var("BAKU_GPU") is .Some(gpu) {
+        if gpu == "0" {
+            return "CPU"
+        }
+    }
+    let binary_res: Result<str, FfiError> = try resolve_worker(.None)
+    let binary = match binary_res {
+        .Ok(b) => b,
+        .Err(_) => return worker_default_device(),
+    }
+    let cmd = std.sys.command(binary)
+    std.sys.arg(mut cmd, "--list-devices")
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    let devices = match run_res {
+        .Ok(out) => if worker_exit_success(out.status) { worker_parse_devices(out.stdout) } else { Vec.new<str>() },
+        .Err(_) => Vec.new<str>(),
+    }
+    let prefs: [str; 5] = ["METAL", "OPTIX", "CUDA", "HIP", "ONEAPI"]
+    for want in prefs {
+        for found in devices.view_of() {
+            if found == want {
+                return want.clone()
+            }
+        }
+    }
+    "CPU"
+}
+
+/// Convert preview RGBA8 to scene-linear RGBA32F (sRGB decode, premultiply
+/// RGB by alpha when alpha is below 1).
+pub fn preview_rgba_to_linear(rgba: [u8]) -> Vec<[f32; 4]> {
+    let n = rgba.len() / 4u64
+    let out = Vec.with_capacity<[f32; 4]>(n)
+    for i in 0u64..n {
+        let p = i * 4u64
+        let a = rgba[p + 3u64].to_f32() / 255.0f32
+        let r = srgb_to_linear_u8(rgba[p])
+        let g = srgb_to_linear_u8(rgba[p + 1u64])
+        let b = srgb_to_linear_u8(rgba[p + 2u64])
+        if a < 1.0f32 {
+            r *= a
+            g *= a
+            b *= a
+        }
+        out.push([r, g, b, a])
+    }
+    out
+}
+
+/// Persistent warm Cycles worker session reused across frames.
+pub struct WarmCycles {
+    pub worker_id: u64
+    pub binary: str
+    pub device: str
+    pub width: u32
+    pub height: u32
+}
+
+pub fn WarmCycles.new() -> WarmCycles {
+    WarmCycles {
+        worker_id: 0u64,
+        binary: "",
+        device: "",
+        width: 0u32,
+        height: 0u32,
+    }
+}
+
+/// Submit one render request and wait for completion with an unbounded
+/// `warm_recv_request` loop (no wall-clock timeout).
+pub fn WarmCycles.render(
+    mut w: WarmCycles,
+    desc: [u8],
+    arena: [u8],
+    width: u32,
+    height: u32,
+    samples: u32,
+    device: str,
+    denoise: bool,
+) -> RenderedFrame needs { RenderBackend, std.sys.Fs, std.sys.Env, FfiOs } fails { FfiError } {
+    let target = if samples < 1u32 { 1u32 } else { samples }
+    let binary = resolve_worker(.None)?
+    if w.worker_id == 0u64 || w.binary != binary || w.device != device || w.width != width || w.height != height {
+        let new_id = RenderBackend.warm_spawn(binary.clone(), device)?
+        if w.worker_id != 0u64 {
+            RenderBackend.warm_close(w.worker_id)
+        }
+        w.worker_id = new_id
+        w.binary = binary.clone()
+        w.device = device.clone()
+        w.width = width
+        w.height = height
+    }
+    let req_res: Result<u64, FfiError> = try RenderBackend.warm_submit(w.worker_id, desc, arena, width, height, target, denoise)
+    let request_id = match req_res {
+        .Ok(r) => r,
+        .Err(e) => fail e.clone(),
+    }
+    let frame = loop {
+        let recv_res: Result<RenderedFrame, FfiError> = try RenderBackend.warm_recv_request(w.worker_id, request_id)
+        match recv_res {
+            .Ok(frame) => {
+                if frame.samples_done >= target {
+                    break frame
+                }
+            },
+            .Err(e) => {
+                RenderBackend.warm_close(w.worker_id)
+                w.worker_id = 0u64
+                w.binary = ""
+                w.device = ""
+                w.width = 0u32
+                w.height = 0u32
+                fail e.clone()
+            },
+        }
+    }
+    frame
+}
+
+/// Shut down the persistent worker, if one is running.
+pub fn WarmCycles.close(mut w: WarmCycles) needs { RenderBackend } {
+    if w.worker_id != 0u64 {
+        RenderBackend.warm_close(w.worker_id)
+        w.worker_id = 0u64
+    }
+    w.binary = ""
+    w.device = ""
+    w.width = 0u32
+    w.height = 0u32
+}
+
+pub fn impl_ba_render_bsg1(worker: u64, descriptor: u64, arena: u64, out_exr: u64, device: u64, aovs: u64) needs { FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process } fails { FfiError } {
+    let opts = BaRenderOptions {
+        transparent_film: 0u32,
+        holdout_object_id: 0u64,
+    }
+    worker_render_bsg1_inner(worker, descriptor, arena, out_exr, device, aovs, opts)?
+}
+
+pub fn impl_ba_render_bsg1_with_options(worker: u64, descriptor: u64, arena: u64, out_exr: u64, device: u64, aovs: u64, options: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process } fails { FfiError } {
+    let opts = read_BaRenderOptions(options)?
+    worker_render_bsg1_inner(worker, descriptor, arena, out_exr, device, aovs, opts)?
+}
+
+priv fn worker_render_bsg1_inner(worker: u64, descriptor: u64, arena: u64, out_exr: u64, device: u64, aovs: u64, opts: BaRenderOptions) needs { FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process } fails { FfiError } {
+    let explicit_raw = read_text_opt(worker)?
+    let explicit: Option<str> = match explicit_raw {
+        .Some(raw) => .Some(resolve_host_path(raw)),
+        .None => .None,
+    }
+    let descriptor_path = read_path_text(descriptor)?
+    let arena_path = read_path_text(arena)?
+    let out_path = read_path_text(out_exr)?
+    let device_text = read_text(device)?
+    if device_text != "CPU" && device_text != "OPTIX" && device_text != "METAL" {
+        fail err_invalid("invalid render arguments")
+    }
+    if out_path == descriptor_path || out_path == arena_path {
+        fail err_invalid("invalid render arguments")
+    }
+    let passes = match read_text_opt(aovs)? {
+        .Some(p) => p,
+        .None => "",
+    }
+    let args = Vec.with_capacity<str>(16u64)
+    args.push("--scene")
+    args.push(descriptor_path.clone())
+    args.push("--arena")
+    args.push(arena_path.clone())
+    args.push("--out-exr")
+    args.push(out_path.clone())
+    args.push("--device")
+    args.push(device_text.clone())
+    if !passes.is_empty() {
+        args.push("--aovs")
+        args.push(passes.clone())
+    }
+    if opts.transparent_film > 1u32 {
+        fail err_invalid("transparent_film requires AOVs and no holdout")
+    }
+    if opts.transparent_film == 1u32 && (passes.is_empty() || opts.holdout_object_id != 0u64) {
+        fail err_invalid("transparent_film requires AOVs and no holdout")
+    }
+    if opts.transparent_film == 1u32 {
+        args.push("--transparent-film")
+    }
+    if opts.holdout_object_id > 0u64 {
+        let index = opts.holdout_object_id - 1u64
+        if index > std.u32.MAX.to_u64() || !worker_has_holdout(passes) {
+            fail err_invalid("expected a scene mesh ID + 1 and the holdout AOV")
+        }
+        let entity = worker_entity_hex(3u8, index)
+        args.push("--holdout-object")
+        args.push(entity)
+    }
+    let worker_path = resolve_worker(explicit)?
+    let cmd = std.sys.command(worker_path)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    let out = match run_res {
+        .Ok(o) => o,
+        .Err(e) => fail err_io_sys(e),
+    }
+    if !worker_exit_success(out.status) {
+        match out.status {
+            .Signal { number } => if number == 9 {
+                fail err_engine("cycles_worker_killed: signal 9: ${out.stderr}")
+            } else {
+                let status_text = worker_status_text(out.status)
+                fail err_engine("worker ${status_text}: ${out.stderr}")
+            },
+            .Code { code } => {
+                let _ = code
+                let status_text = worker_status_text(out.status)
+                fail err_engine("worker ${status_text}: ${out.stderr}")
+            },
+            .Unknown => {
+                let status_text = worker_status_text(out.status)
+                fail err_engine("worker ${status_text}: ${out.stderr}")
+            },
+        }
+    }
+}
+
+priv fn worker_executable(path: str) -> bool needs { std.sys.Fs, FfiOs } {
+    if path.is_empty() { return false }
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match stat_res {
+        .Ok(st) => if st.kind is .File || st.kind is .Symlink { is_executable_path(path) } else { false },
+        .Err(_) => false,
+    }
+}
+
+priv fn worker_exit_success(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8,
+        .Signal { number } => {
+            let _ = number
+            false
+        },
+        .Unknown => false,
+    }
+}
+
+priv fn worker_status_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status: ${code}",
+        .Signal { number } => "signal: ${number}",
+        .Unknown => "unknown status",
+    }
+}
+
+priv fn worker_default_device() -> str {
+    if std.os.macos() { "METAL" } else { "OPTIX" }
+}
+
+priv fn worker_parse_devices(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("devices=") {
+            if trimmed.len() > 8u64 {
+                let rest = trimmed[8u64..trimmed.len()].clone()
+                for part in rest.split(",") {
+                    let up = ascii_upper(part.trim())
+                    if !up.is_empty() {
+                        out.push(up)
+                    }
+                }
+            }
+            return out
+        }
+    }
+    out
+}
+
+priv fn worker_has_holdout(passes: str) -> bool {
+    for part in passes.split(",") {
+        if part == "holdout" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn worker_entity_hex(tag: u8, index: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_byte(tag)
+    for _ in 0u64..7u64 {
+        b.push_byte(0u8)
+    }
+    b.push_u64_le(index)
+    std.enc.hex_str(b.view_of())
+}

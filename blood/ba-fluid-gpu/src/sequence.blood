@@ -1,0 +1,5346 @@
+namespace ba_fluid_gpu.sequence
+
+// Layered fluid sequence cache manager for `sequence.json` v9.
+// Binary payloads are strictly `BFLD` v2, `BSAT` v2 (1x per-drop spray
+// scalars), 48-byte canonical `BallisticDroplet` rows, `BAINST01` instanced
+// droplets and `.ba_mseq` grid caches. No JSON is ever embedded in a binary
+// cache file; `sequence.json` is a canonical JSON manifest sealed with BLAKE3.
+
+pub const MANIFEST: str = "sequence.json"
+pub const VERSION: u32 = 9u32
+
+priv const DROP_FIELDS: [str; 3] = ["film_radius", "fog_radius", "wall_limit"]
+priv const U32_MAX_U64: u64 = 4294967295u64
+
+@derive(Copy, Eq, Show)
+pub enum Layer {
+    Liquid
+    Spray
+    Wetting
+    ThinFilm
+    ShallowWater
+    Vdb
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sidecar {
+    Obj
+    Ply
+}
+
+/// Controls whether a write/bake builds live playback surfaces. `.None` skips
+/// throwaway mesh tessellation (including the 42v/80t spray mesh) entirely.
+@derive(Copy, Eq, Show)
+pub enum PlaybackMode {
+    None
+    Last
+    All
+}
+
+pub fn PlaybackMode.default() -> PlaybackMode {
+    .None
+}
+
+pub struct Output {
+    pub layers: Option<Vec<Layer>> = .None
+    pub preroll: u32 = 0u32
+    pub stride: u32 = 1u32
+    pub include_velocity: bool = true
+    pub no_mesh: bool = false
+    pub sidecar: Option<Sidecar> = .None
+    pub compression: ba_fluid_gpu.config.CacheCompression = .VisuallyLossless
+    /// Live playback policy for writers that consult the sequence output.
+    pub playback: PlaybackMode = .None
+}
+
+pub fn Output.default() -> Output {
+    Output {}
+}
+
+@derive(Eq)
+pub struct ScalarCache {
+    pub bytes: u64 = 0u64
+    pub blake3: str = ""
+}
+
+@derive(Eq)
+pub struct SidecarCache {
+    pub bytes: u64 = 0u64
+    pub blake3: str = ""
+}
+
+pub struct Sample {
+    pub frame: u32 = 0u32
+    pub vertices: u64 = 0u64
+    pub triangles: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub blake3: str = ""
+    pub sidecar: Option<SidecarCache> = .None
+    pub scalars: Option<ScalarCache> = .None
+}
+
+pub fn Sample.scalar_filename(s: Sample, ly: Layer) -> Option<str> {
+    match s.scalars {
+        .Some(_) => .Some(scalar_file(ly, s.frame))
+        .None => .None
+    }
+}
+
+@derive(Eq)
+pub struct Binding {
+    pub output_object: str = ""
+    pub keyed: bool = false
+    pub materials: Vec<(Layer, str)> = []
+}
+
+pub fn Binding.material(b: Binding, ly: Layer) -> Option<str> {
+    let i: u64 = 0u64
+    while i < b.materials.len() {
+        if b.materials[i].0 == ly {
+            return .Some(b.materials[i].1.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub struct Sequence {
+    pub version: u32 = VERSION
+    pub recipe: str = ""
+    pub frame_start: u32 = 1u32
+    pub frame_end: u32 = 1u32
+    pub output: Output = Output {}
+    pub fps: f32 = 24.0f32
+    pub resolution: [u32; 3] = [128u32, 128u32, 128u32]
+    pub domain_min: [f32; 3] = [-1.0f32, -1.0f32, 0.0f32]
+    pub domain_max: [f32; 3] = [1.0f32, 1.0f32, 2.0f32]
+    pub thin_film: Option<ba_fluid_gpu.thin_film.ThinFilmConfig> = .None
+    pub shallow_water: Option<ba_fluid_gpu.shallow_water.ShallowWaterConfig> = .None
+    pub binding: Option<Binding> = .None
+    pub look: Option<str> = .None
+    pub optics: Option<ba_fluid_gpu.materials.BeerLambertLiquidShader> = .None
+    pub auto_material: Option<bool> = .None
+    pub receivers: Vec<ba_fluid_gpu.wetting.Chart> = []
+    pub mixed: bool = false
+    pub phase_sss: bool = false
+    pub embedded_ballistic: bool = false
+    pub foam: Option<ba_fluid_gpu.config.FoamConfig> = .None
+    pub layers: Vec<(Layer, Vec<Sample>)> = []
+}
+
+pub fn Sequence.default() -> Sequence {
+    Sequence {}
+}
+
+@derive(Eq)
+pub struct LayerSummary {
+    pub frames: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub data_bytes: u64 = 0u64
+    pub scalar_bytes: u64 = 0u64
+    pub sidecar_bytes: u64 = 0u64
+    pub first: Option<str> = .None
+    pub attributes: Vec<str> = []
+    pub nonempty: u64 = 0u64
+    pub receivers: u64 = 0u64
+    pub texels: u64 = 0u64
+}
+
+@derive(Eq)
+pub struct SequenceSummary {
+    pub layers: Vec<(Layer, LayerSummary)> = []
+    pub frames: u64 = 0u64
+    pub files: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub data_bytes: u64 = 0u64
+    pub scalar_bytes: u64 = 0u64
+    pub sidecar_bytes: u64 = 0u64
+}
+
+pub struct LiquidInput {
+    pub parts: ba_fluid_gpu.scalars.LiquidParts = ba_fluid_gpu.scalars.LiquidParts {}
+    pub whitewater: Vec<ba_fluid_gpu.GpuWhitewater> = []
+    pub drop_fields: Vec<ba_fluid_gpu.PointField> = []
+    pub options: Option<ba_fluid_gpu.export.BfluidWriteOptions> = .None
+}
+
+pub fn LiquidInput.default() -> LiquidInput {
+    LiquidInput {}
+}
+
+pub struct SprayInput {
+    pub whitewater: Vec<ba_fluid_gpu.GpuWhitewater> = []
+    pub fields: Vec<ba_fluid_gpu.PointField> = []
+    pub options: Option<ba_fluid_gpu.export.BfluidWriteOptions> = .None
+}
+
+pub fn SprayInput.default() -> SprayInput {
+    SprayInput {}
+}
+
+pub struct BakeFrame {
+    pub liquid: Option<LiquidInput> = .None
+    pub spray: Option<SprayInput> = .None
+    pub wetting: Option<Vec<[f32; 4]>> = .None
+    pub thin_film: Option<Vec<[f32; 4]>> = .None
+    pub shallow_water: Option<Vec<[f32; 4]>> = .None
+    pub vdb: Option<Vec<u8>> = .None
+}
+
+pub fn BakeFrame.default() -> BakeFrame {
+    BakeFrame {}
+}
+
+pub enum LayerPayload {
+    Liquid(LiquidInput)
+    Spray(SprayInput)
+    Grid(Vec<[f32; 4]>)
+    Vdb(Vec<u8>)
+}
+
+pub struct LayerSurface {
+    pub ly: Layer = .Liquid
+    pub frame: u32 = 0u32
+    pub surface: ba_fluid_gpu.Surface = ba_fluid_gpu.Surface {}
+}
+
+pub struct BakeResult {
+    pub sequence: Sequence = Sequence {}
+    pub surfaces: Vec<LayerSurface> = []
+}
+
+@derive(Copy, Eq)
+pub struct RepackReport {
+    pub frames_repacked: u64 = 0u64
+    pub scalar_files_repacked: u64 = 0u64
+    pub bytes_before: u64 = 0u64
+    pub bytes_after: u64 = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+priv fn invalid(message: str) -> ba_fluid_gpu.FluidError {
+    ba_fluid_gpu.err_geom(message)
+}
+
+priv fn pad4_u32(v: u32) -> str {
+    let body = "${v}"
+    let out = ""
+    let pad = 4u64
+    if body.len() < pad {
+        let i = body.len()
+        while i < pad {
+            out.push("0")
+            i += 1u64
+        }
+    }
+    out.push(body)
+    out
+}
+
+priv fn all_layers() -> [Layer; 6] {
+    [
+        Layer.Liquid,
+        Layer.Spray,
+        Layer.Wetting,
+        Layer.ThinFilm,
+        Layer.ShallowWater,
+        Layer.Vdb,
+    ]
+}
+
+priv fn layer_stem(ly: Layer, frame: u32) -> str {
+    let pad = pad4_u32(frame)
+    let out = match ly {
+        .Liquid => "frame_"
+        .Spray => "spray_"
+        .Wetting => "wetting_"
+        .ThinFilm => "thin_film_"
+        .ShallowWater => "shallow_water_"
+        .Vdb => "frame_"
+    }
+    out.push(pad)
+    out
+}
+
+pub fn Layer.name(ly: Layer) -> str {
+    match ly {
+        .Liquid => "liquid"
+        .Spray => "spray"
+        .Wetting => "wetting"
+        .ThinFilm => "thin_film"
+        .ShallowWater => "shallow_water"
+        .Vdb => "vdb"
+    }
+}
+
+pub fn Layer.from_name(s: str) -> Option<Layer> {
+    match s {
+        "liquid" => .Some(.Liquid)
+        "spray" => .Some(.Spray)
+        "wetting" => .Some(.Wetting)
+        "thin_film" => .Some(.ThinFilm)
+        "shallow_water" => .Some(.ShallowWater)
+        "vdb" => .Some(.Vdb)
+        _ => .None
+    }
+}
+
+pub fn Layer.file(ly: Layer, frame: u32) -> str {
+    let stem = layer_stem(ly, frame)
+    let suffix = match ly {
+        .Liquid | .Spray => ".bfluid"
+        .Wetting | .ThinFilm | .ShallowWater => ".ba_mseq"
+        .Vdb => ".vdb"
+    }
+    stem.push(suffix)
+    stem
+}
+
+pub fn Layer.sidecar_file(ly: Layer, frame: u32, kind: Sidecar) -> str {
+    let stem = layer_stem(ly, frame)
+    stem.push(".")
+    stem.push(kind.extension())
+    stem
+}
+
+pub fn Layer.attributes(ly: Layer) -> Vec<str> {
+    let out: Vec<str> = []
+    match ly {
+        .Liquid => {
+            out.push("custom_normal")
+            out.push("velocity")
+        }
+        .Spray => {
+            out.push("velocity")
+            out.push("radius")
+            out.push("age")
+            out.push("lifetime")
+            out.push("kind")
+            out.push("slot")
+        }
+        .Wetting => {
+            out.push("custom_normal")
+            out.push("velocity")
+            out.push("thickness")
+            out.push("wet_mask")
+            out.push("receiver")
+        }
+        .ThinFilm => {
+            out.push("custom_normal")
+            out.push("velocity")
+            out.push("thickness")
+            out.push("wet_mask")
+        }
+        .ShallowWater => {
+            out.push("custom_normal")
+            out.push("velocity")
+            out.push("height")
+            out.push("thickness")
+            out.push("wet_mask")
+            out.push("foam")
+        }
+        .Vdb => {}
+    }
+    out
+}
+
+pub fn Sidecar.extension(k: Sidecar) -> str {
+    match k {
+        .Obj => "obj"
+        .Ply => "ply"
+    }
+}
+
+pub fn Sidecar.name(k: Sidecar) -> str {
+    match k {
+        .Obj => "obj"
+        .Ply => "ply"
+    }
+}
+
+pub fn Sidecar.from_name(s: str) -> Option<Sidecar> {
+    match s {
+        "obj" => .Some(.Obj)
+        "ply" => .Some(.Ply)
+        _ => .None
+    }
+}
+
+priv fn scalar_file(ly: Layer, frame: u32) -> str {
+    let pad = pad4_u32(frame)
+    let out = match ly {
+        .Spray => "spray_"
+        _ => "frame_"
+    }
+    out.push(pad)
+    out.push(".scalars")
+    out
+}
+
+priv fn seq_layer_index(seq: Sequence, ly: Layer) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < seq.layers.len() {
+        if seq.layers[i].0 == ly {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn seq_has_layer(seq: Sequence, ly: Layer) -> bool {
+    match seq_layer_index(seq, ly) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn find_sample(seq: Sequence, ly: Layer, idx: u64) -> Option<Sample> {
+    match seq_layer_index(seq, ly) {
+        .Some(li) => {
+            if idx < seq.layers[li].1.len() {
+                return .Some(seq.layers[li].1[idx].clone())
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn require_layer(seq: Sequence, ly: Layer) fails { ba_fluid_gpu.FluidError } {
+    if !seq_has_layer(seq, ly) {
+        fail ba_fluid_gpu.err_config("layer '${ly.name()}' is not selected")
+    }
+}
+
+priv fn push_sample(mut seq: Sequence, ly: Layer, move sample: Sample) fails { ba_fluid_gpu.FluidError } {
+    match seq_layer_index(seq, ly) {
+        .Some(li) => {
+            seq.layers[li].1.push(move sample)
+        }
+        .None => fail ba_fluid_gpu.err_config("layer '${ly.name()}' is not selected")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers (path-confined, atomic publication)
+// ---------------------------------------------------------------------------
+
+priv fn fs_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let r: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    r
+}
+
+priv fn fs_lstat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let r: std.sys.Stat = try { std.sys.Fs.lstat(path)? } catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    r
+}
+
+priv fn fs_write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let _written = std.sys.Fs.write_atomic(path, bytes) catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+}
+
+priv fn fs_make_dir_all(path: str) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: bool = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    r
+}
+
+priv fn fs_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn fs_remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn read_confined(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    if !ba_fluid_gpu.path_is_plain_file_name(name) {
+        fail invalid("invalid cache file name '$name'")
+    }
+    let path = ba_fluid_gpu.path_join(dir, name)
+    let st = fs_lstat(path)?
+    if !(st.kind is .File) {
+        fail invalid("invalid cache file: $path")
+    }
+    fs_read(path)?
+}
+
+priv fn read_checked(dir: str, name: str, expected_len: u64) -> Vec<u8> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    if !ba_fluid_gpu.path_is_plain_file_name(name) {
+        fail invalid("invalid cache file name '$name'")
+    }
+    let path = ba_fluid_gpu.path_join(dir, name)
+    let st = fs_lstat(path)?
+    if !(st.kind is .File) || st.len != expected_len {
+        fail invalid("invalid or oversized cache file: $path")
+    }
+    let bytes = fs_read(path)?
+    if bytes.len() != expected_len {
+        fail invalid("invalid or oversized cache file: $path")
+    }
+    bytes
+}
+
+// ---------------------------------------------------------------------------
+// Canonical sequence.json writers (field order matches serde_json v9 exactly)
+// ---------------------------------------------------------------------------
+
+priv fn sq_write_f32x2(mut w: std.json.Writer, name: str, a: [f32; 2]) {
+    w.key(name)
+    w.begin_array()
+    w.f32(a[0])
+    w.f32(a[1])
+    w.end_array()
+}
+
+priv fn sq_write_f32x3(mut w: std.json.Writer, name: str, a: [f32; 3]) {
+    w.key(name)
+    w.begin_array()
+    w.f32(a[0])
+    w.f32(a[1])
+    w.f32(a[2])
+    w.end_array()
+}
+
+priv fn sq_write_u32x2(mut w: std.json.Writer, name: str, a: [u32; 2]) {
+    w.key(name)
+    w.begin_array()
+    w.u64(a[0].to_u64())
+    w.u64(a[1].to_u64())
+    w.end_array()
+}
+
+priv fn sq_write_u32x3(mut w: std.json.Writer, name: str, a: [u32; 3]) {
+    w.key(name)
+    w.begin_array()
+    w.u64(a[0].to_u64())
+    w.u64(a[1].to_u64())
+    w.u64(a[2].to_u64())
+    w.end_array()
+}
+
+priv fn sq_write_output(mut w: std.json.Writer, o: Output) {
+    w.begin_object()
+    w.key("layers")
+    match o.layers.clone() {
+        .Some(items) => {
+            w.begin_array()
+            let i: u64 = 0u64
+            while i < items.len() {
+                w.str(items[i].name())
+                i += 1u64
+            }
+            w.end_array()
+        }
+        .None => w.null(),
+    }
+    w.field_u64("preroll", o.preroll.to_u64())
+    w.field_u64("stride", o.stride.to_u64())
+    w.field_bool("include_velocity", o.include_velocity)
+    w.field_bool("no_mesh", o.no_mesh)
+    w.key("sidecar")
+    match o.sidecar {
+        .Some(k) => w.str(k.name()),
+        .None => w.null(),
+    }
+    if !o.compression.is_default() {
+        w.field_str("compression", o.compression.name())
+    }
+    w.end_object()
+}
+
+priv fn sq_write_thin_film(mut w: std.json.Writer, f: ba_fluid_gpu.thin_film.ThinFilmConfig) {
+    w.begin_object()
+    match f.capillary.clone() {
+        .Some(cap) => {
+            w.key("capillary")
+            cap.write_json(mut w)
+        }
+        .None => {}
+    }
+    sq_write_u32x2(mut w, "resolution", f.resolution)
+    sq_write_f32x3(mut w, "origin", f.origin)
+    sq_write_f32x3(mut w, "tangent_u", f.tangent_u)
+    sq_write_f32x3(mut w, "tangent_v", f.tangent_v)
+    w.field_f32("width_m", f.width_m)
+    w.field_f32("height_m", f.height_m)
+    w.field_f32("density", f.density)
+    w.field_f32("viscosity", f.viscosity)
+    w.field_f32("surface_tension", f.surface_tension)
+    w.field_f32("slip_length", f.slip_length)
+    w.field_f32("contact_angle_deg", f.contact_angle_deg)
+    w.field_f32("hysteresis_pa", f.hysteresis_pa)
+    w.field_f32("yield_stress", f.yield_stress)
+    w.field_f32("heterogeneity", f.heterogeneity)
+    sq_write_f32x3(mut w, "gravity", f.gravity)
+    w.field_f32("absorption_rate", f.absorption_rate)
+    w.field_f32("capture_band_m", f.capture_band_m)
+    w.field_bool("open_bottom", f.open_bottom)
+    w.field_u64("substeps_per_frame", f.substeps_per_frame.to_u64())
+    w.end_object()
+}
+
+priv fn sq_write_sink(mut w: std.json.Writer, s: ba_fluid_gpu.shallow_water.Sink) {
+    w.begin_object()
+    sq_write_f32x2(mut w, "center", s.center)
+    w.field_f32("radius_m", s.radius_m)
+    match s.rate_m_s {
+        .Some(r) => w.field_f32("rate_m_s", r)
+        .None => {}
+    }
+    w.end_object()
+}
+
+priv fn sq_transport_name(t: ba_fluid_gpu.shallow_water.Transport) -> str {
+    match t {
+        .Conservative => "conservative"
+        .Contact => "contact"
+        .Pinned => "pinned"
+    }
+}
+
+priv fn sq_write_shallow_water(mut w: std.json.Writer, c: ba_fluid_gpu.shallow_water.ShallowWaterConfig) {
+    w.begin_object()
+    match c.capillary.clone() {
+        .Some(cap) => {
+            w.key("capillary")
+            cap.write_json(mut w)
+        }
+        .None => {}
+    }
+    if !c.bed.is_empty() {
+        w.key("bed")
+        w.begin_array()
+        let bi: u64 = 0u64
+        while bi < c.bed.len() {
+            w.f32(c.bed[bi])
+            bi += 1u64
+        }
+        w.end_array()
+    }
+    if !c.sinks.is_empty() {
+        w.key("sinks")
+        w.begin_array()
+        let si: u64 = 0u64
+        while si < c.sinks.len() {
+            let sink = c.sinks[si]
+            sq_write_sink(mut w, sink)
+            si += 1u64
+        }
+        w.end_array()
+    }
+    if c.warmup_steps != 0u32 {
+        w.field_u64("warmup_steps", c.warmup_steps.to_u64())
+    }
+    sq_write_u32x2(mut w, "resolution", c.resolution)
+    sq_write_f32x2(mut w, "origin_xy", c.origin_xy)
+    sq_write_f32x2(mut w, "size_xy", c.size_xy)
+    w.field_f32("base_depth_m", c.base_depth_m)
+    w.field_f32("surface_z", c.surface_z)
+    w.field_f32("gravity", c.gravity)
+    w.field_f32("drag_rate", c.drag_rate)
+    match c.manning_n {
+        .Some(m) => w.field_f32("manning_n", m)
+        .None => {}
+    }
+    match c.transport {
+        .Some(t) => {
+            w.key("transport")
+            w.str(sq_transport_name(t))
+        }
+        .None => {}
+    }
+    w.field_bool("sponge_border", c.sponge_border)
+    w.field_f32("sponge_strength", c.sponge_strength)
+    w.field_u64("substeps_per_frame", c.substeps_per_frame.to_u64())
+    w.end_object()
+}
+
+priv fn sq_write_foam(mut w: std.json.Writer, f: ba_fluid_gpu.config.FoamConfig) {
+    w.begin_object()
+    w.field_bool("enabled", f.enabled)
+    sq_write_f32x3(mut w, "tint", f.tint)
+    w.field_f32("trapped_air_rate", f.trapped_air_rate)
+    if f.nucleation_rate != 0.0f32 {
+        w.field_f32("nucleation_rate", f.nucleation_rate)
+    }
+    w.field_f32("crest_threshold", f.crest_threshold)
+    w.field_f32("edge_affinity", f.edge_affinity)
+    w.field_f32("edge_shear_threshold", f.edge_shear_threshold)
+    w.field_f32("vorticity_threshold", f.vorticity_threshold)
+    w.field_f32("clumping", f.clumping)
+    w.field_f32("dissolve_rate_s", f.dissolve_rate_s)
+    w.field_f32("bubble_radius_mm", f.bubble_radius_mm)
+    w.end_object()
+}
+
+priv fn sq_write_binding(mut w: std.json.Writer, b: Binding) {
+    w.begin_object()
+    w.field_str("output_object", b.output_object)
+    w.field_bool("keyed", b.keyed)
+    w.key("materials")
+    w.begin_object()
+    let cands = all_layers()
+    let ci: u64 = 0u64
+    while ci < 6u64 {
+        let ly = cands[ci]
+        match b.material(ly) {
+            .Some(mat) => {
+                w.key(ly.name())
+                w.str(mat)
+            }
+            .None => {}
+        }
+        ci += 1u64
+    }
+    w.end_object()
+    w.end_object()
+}
+
+priv fn sq_write_scalar_cache(mut w: std.json.Writer, c: ScalarCache) {
+    w.begin_object()
+    w.field_u64("bytes", c.bytes)
+    w.field_str("blake3", c.blake3)
+    w.end_object()
+}
+
+priv fn sq_write_sidecar_cache(mut w: std.json.Writer, c: SidecarCache) {
+    w.begin_array()
+    w.u64(c.bytes)
+    w.str(c.blake3)
+    w.end_array()
+}
+
+priv fn sq_write_sample(mut w: std.json.Writer, s: Sample) {
+    w.begin_object()
+    w.field_u64("frame", s.frame.to_u64())
+    w.field_u64("vertices", s.vertices)
+    w.field_u64("triangles", s.triangles)
+    w.field_u64("bytes", s.bytes)
+    w.field_str("blake3", s.blake3)
+    match s.sidecar.clone() {
+        .Some(c) => {
+            w.key("sidecar")
+            sq_write_sidecar_cache(mut w, c)
+        }
+        .None => {}
+    }
+    match s.scalars.clone() {
+        .Some(c) => {
+            w.key("scalars")
+            sq_write_scalar_cache(mut w, c)
+        }
+        .None => {}
+    }
+    w.end_object()
+}
+
+priv fn sq_write_sequence_body(seq: Sequence, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("version", seq.version.to_u64())
+    w.field_str("recipe", seq.recipe)
+    w.field_u64("frame_start", seq.frame_start.to_u64())
+    w.field_u64("frame_end", seq.frame_end.to_u64())
+    w.key("output")
+    sq_write_output(mut w, seq.output)
+    w.field_f32("fps", seq.fps)
+    sq_write_u32x3(mut w, "resolution", seq.resolution)
+    sq_write_f32x3(mut w, "domain_min", seq.domain_min)
+    sq_write_f32x3(mut w, "domain_max", seq.domain_max)
+    w.key("thin_film")
+    match seq.thin_film.clone() {
+        .Some(f) => sq_write_thin_film(mut w, f)
+        .None => w.null(),
+    }
+    w.key("shallow_water")
+    match seq.shallow_water.clone() {
+        .Some(c) => sq_write_shallow_water(mut w, c)
+        .None => w.null(),
+    }
+    match seq.binding.clone() {
+        .Some(b) => {
+            w.key("binding")
+            sq_write_binding(mut w, b)
+        }
+        .None => {}
+    }
+    match seq.look.clone() {
+        .Some(lk) => w.field_str("look", lk)
+        .None => {}
+    }
+    match seq.optics.clone() {
+        .Some(opt) => {
+            w.key("optics")
+            opt.write_json(mut w)
+        }
+        .None => {}
+    }
+    match seq.auto_material {
+        .Some(am) => w.field_bool("auto_material", am)
+        .None => {}
+    }
+    if !seq.receivers.is_empty() {
+        w.key("receivers")
+        w.begin_array()
+        let ri: u64 = 0u64
+        while ri < seq.receivers.len() {
+            let chart = seq.receivers[ri].clone()
+            w.value(chart.to_json_value())
+            ri += 1u64
+        }
+        w.end_array()
+    }
+    if seq.mixed {
+        w.field_bool("mixed", true)
+    }
+    if seq.phase_sss {
+        w.field_bool("phase_sss", true)
+    }
+    if seq.embedded_ballistic {
+        w.field_bool("embedded_ballistic", true)
+    }
+    match seq.foam {
+        .Some(f) => {
+            w.key("foam")
+            sq_write_foam(mut w, f)
+        }
+        .None => {}
+    }
+    w.key("layers")
+    w.begin_object()
+    let cands = all_layers()
+    let ci: u64 = 0u64
+    while ci < 6u64 {
+        let ly = cands[ci]
+        match seq_layer_index(seq, ly) {
+            .Some(li) => {
+                w.key(ly.name())
+                w.begin_array()
+                let samples = seq.layers[li].1.clone()
+                let si: u64 = 0u64
+                while si < samples.len() {
+                    sq_write_sample(mut w, samples[si].clone())
+                    si += 1u64
+                }
+                w.end_array()
+            }
+            .None => {}
+        }
+        ci += 1u64
+    }
+    w.end_object()
+    w.end_object()
+}
+
+/// Canonical JSON text of the `sequence` object (exact field order used for
+/// the BLAKE3-256 manifest seal).
+pub fn sequence_json(seq: Sequence) -> str {
+    let w = std.json.Writer.new()
+    sq_write_sequence_body(seq, mut w)
+    w.finish()
+}
+
+/// BLAKE3-256 hex digest of the canonical `sequence` JSON object.
+pub fn sequence_digest(seq: Sequence) -> str {
+    ba_fluid_gpu.blake3_hex(sequence_json(seq))
+}
+
+pub fn Sequence.write_json(seq: Sequence, mut w: std.json.Writer) {
+    sq_write_sequence_body(seq, mut w)
+}
+
+// ---------------------------------------------------------------------------
+// Strict JSON decoding (sequence.json v9)
+// ---------------------------------------------------------------------------
+
+priv fn sq_jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i += 1u64
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn sq_is_null(v: std.json.Value) -> bool {
+    v is .Null
+}
+
+priv fn sq_str_allowed(k: str, allowed: [str]) -> bool {
+    let j: u64 = 0u64
+    while j < allowed.len() {
+        if allowed[j] == k {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+priv fn sq_strict_fields(v: std.json.Value, allowed: [str], ctx: str) fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .Object { keys, .. } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k = keys[i].clone()
+                if !sq_str_allowed(k, allowed) {
+                    fail invalid("$ctx: unknown field '$k'")
+                }
+                i += 1u64
+            }
+        }
+        _ => fail invalid("$ctx must be an object"),
+    }
+}
+
+priv fn sq_jfield(v: std.json.Value, key: str, ctx: str) -> std.json.Value fails { ba_fluid_gpu.FluidError } {
+    match sq_jget(v, key) {
+        .Some(x) => x
+        .None => fail invalid("$ctx: missing field '$key'")
+    }
+}
+
+priv fn sq_jstr_req(v: std.json.Value, ctx: str) -> str fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .Str { value } => value.clone()
+        _ => fail invalid("$ctx must be a string"),
+    }
+}
+
+priv fn sq_jf32_req(v: std.json.Value, ctx: str) -> f32 fails { ba_fluid_gpu.FluidError } {
+    match v.as_f64() {
+        .Some(x) => x.to_f32()
+        .None => fail invalid("$ctx must be a number"),
+    }
+}
+
+priv fn sq_ju32_req(v: std.json.Value, ctx: str) -> u32 fails { ba_fluid_gpu.FluidError } {
+    match v.as_u64() {
+        .Some(n) => {
+            if n > U32_MAX_U64 {
+                fail invalid("$ctx must fit u32")
+            }
+            n.to_u32()
+        }
+        .None => fail invalid("$ctx must be an unsigned integer"),
+    }
+}
+
+priv fn sq_ju64_req(v: std.json.Value, ctx: str) -> u64 fails { ba_fluid_gpu.FluidError } {
+    match v.as_u64() {
+        .Some(n) => n
+        .None => fail invalid("$ctx must be an unsigned integer"),
+    }
+}
+
+priv fn sq_jbool_req(v: std.json.Value, ctx: str) -> bool fails { ba_fluid_gpu.FluidError } {
+    match v.as_bool() {
+        .Some(b) => b
+        .None => fail invalid("$ctx must be a boolean"),
+    }
+}
+
+priv fn sq_jlist(v: std.json.Value, ctx: str) -> Vec<std.json.Value> fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1u64
+            }
+            out
+        }
+        _ => fail invalid("$ctx must be an array"),
+    }
+}
+
+priv fn sq_jf32x2_req(v: std.json.Value, ctx: str) -> [f32; 2] fails { ba_fluid_gpu.FluidError } {
+    let items = sq_jlist(v, ctx)?
+    if items.len() != 2u64 {
+        fail invalid("$ctx must have 2 elements")
+    }
+    [sq_jf32_req(items[0].clone(), ctx)?, sq_jf32_req(items[1].clone(), ctx)?]
+}
+
+priv fn sq_jf32x3_req(v: std.json.Value, ctx: str) -> [f32; 3] fails { ba_fluid_gpu.FluidError } {
+    let items = sq_jlist(v, ctx)?
+    if items.len() != 3u64 {
+        fail invalid("$ctx must have 3 elements")
+    }
+    [
+        sq_jf32_req(items[0].clone(), ctx)?,
+        sq_jf32_req(items[1].clone(), ctx)?,
+        sq_jf32_req(items[2].clone(), ctx)?,
+    ]
+}
+
+priv fn sq_ju32x2_req(v: std.json.Value, ctx: str) -> [u32; 2] fails { ba_fluid_gpu.FluidError } {
+    let items = sq_jlist(v, ctx)?
+    if items.len() != 2u64 {
+        fail invalid("$ctx must have 2 elements")
+    }
+    [sq_ju32_req(items[0].clone(), ctx)?, sq_ju32_req(items[1].clone(), ctx)?]
+}
+
+priv fn sq_ju32x3_req(v: std.json.Value, ctx: str) -> [u32; 3] fails { ba_fluid_gpu.FluidError } {
+    let items = sq_jlist(v, ctx)?
+    if items.len() != 3u64 {
+        fail invalid("$ctx must have 3 elements")
+    }
+    [
+        sq_ju32_req(items[0].clone(), ctx)?,
+        sq_ju32_req(items[1].clone(), ctx)?,
+        sq_ju32_req(items[2].clone(), ctx)?,
+    ]
+}
+
+priv fn sq_jvec_f32(v: std.json.Value, ctx: str) -> Vec<f32> fails { ba_fluid_gpu.FluidError } {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<f32>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(sq_jf32_req(items[i].clone(), ctx)?)
+                i += 1u64
+            }
+            out
+        }
+        _ => fail invalid("$ctx must be an array"),
+    }
+}
+
+priv fn sq_opt_str(v: std.json.Value, key: str, ctx: str) -> Option<str> fails { ba_fluid_gpu.FluidError } {
+    match sq_jget(v, key) {
+        .Some(x) => {
+            if sq_is_null(x) {
+                .None
+            } else {
+                .Some(sq_jstr_req(x, ctx)?)
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn sq_opt_f32(v: std.json.Value, key: str, ctx: str) -> Option<f32> fails { ba_fluid_gpu.FluidError } {
+    match sq_jget(v, key) {
+        .Some(x) => {
+            if sq_is_null(x) {
+                .None
+            } else {
+                .Some(sq_jf32_req(x, ctx)?)
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn sq_opt_bool(v: std.json.Value, key: str, ctx: str) -> Option<bool> fails { ba_fluid_gpu.FluidError } {
+    match sq_jget(v, key) {
+        .Some(x) => {
+            if sq_is_null(x) {
+                .None
+            } else {
+                .Some(sq_jbool_req(x, ctx)?)
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn sq_decode_layer(s: str) -> Layer fails { ba_fluid_gpu.FluidError } {
+    match Layer.from_name(s) {
+        .Some(ly) => ly
+        .None => fail invalid("sequence.json: unknown layer '$s'"),
+    }
+}
+
+priv fn sq_decode_sidecar(s: str) -> Sidecar fails { ba_fluid_gpu.FluidError } {
+    match Sidecar.from_name(s) {
+        .Some(k) => k
+        .None => fail invalid("sequence.json: unknown sidecar '$s'"),
+    }
+}
+
+priv fn sq_decode_compression(v: std.json.Value) -> ba_fluid_gpu.config.CacheCompression fails { ba_fluid_gpu.FluidError } {
+    let name = sq_jstr_req(v, "output.compression")?
+    match ba_fluid_gpu.config.CacheCompression.from_name(name) {
+        .Some(c) => c
+        .None => fail invalid("sequence.json: unknown compression '$name'"),
+    }
+}
+
+priv fn sq_decode_output(v: std.json.Value) -> Output fails { ba_fluid_gpu.FluidError } {
+    if !(v is .Object { .. }) {
+        fail invalid("sequence.json: output must be an object")
+    }
+    let out = Output.default()
+    match sq_jget(v, "layers") {
+        .Some(lv) => {
+            if sq_is_null(lv) {
+                out.layers = .None
+            } else {
+                let items = sq_jlist(lv, "output.layers")?
+                let parsed = Vec.with_capacity<Layer>(items.len())
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let name = sq_jstr_req(items[i].clone(), "output.layers")?
+                    parsed.push(sq_decode_layer(name)?)
+                    i += 1u64
+                }
+                out.layers = .Some(move parsed)
+            }
+        }
+        .None => out.layers = .None,
+    }
+    out.preroll = sq_ju32_req(sq_jfield(v, "preroll", "output")?, "output.preroll")?
+    out.stride = sq_ju32_req(sq_jfield(v, "stride", "output")?, "output.stride")?
+    out.include_velocity = sq_jbool_req(sq_jfield(v, "include_velocity", "output")?, "output.include_velocity")?
+    out.no_mesh = sq_jbool_req(sq_jfield(v, "no_mesh", "output")?, "output.no_mesh")?
+    match sq_jget(v, "sidecar") {
+        .Some(sv) => {
+            if sq_is_null(sv) {
+                out.sidecar = .None
+            } else {
+                out.sidecar = .Some(sq_decode_sidecar(sq_jstr_req(sv, "output.sidecar")?)?)
+            }
+        }
+        .None => out.sidecar = .None,
+    }
+    match sq_jget(v, "compression") {
+        .Some(cv) => out.compression = sq_decode_compression(cv)?
+        .None => {}
+    }
+    out
+}
+
+priv fn sq_decode_scalar_cache(v: std.json.Value) -> ScalarCache fails { ba_fluid_gpu.FluidError } {
+    ScalarCache {
+        bytes: sq_ju64_req(sq_jfield(v, "bytes", "scalars")?, "scalars.bytes")?,
+        blake3: sq_jstr_req(sq_jfield(v, "blake3", "scalars")?, "scalars.blake3")?,
+    }
+}
+
+priv fn sq_decode_sidecar_cache(v: std.json.Value) -> SidecarCache fails { ba_fluid_gpu.FluidError } {
+    let items = sq_jlist(v, "sample.sidecar")?
+    if items.len() != 2u64 {
+        fail invalid("sequence.json: sample.sidecar must be [bytes, blake3]")
+    }
+    SidecarCache {
+        bytes: sq_ju64_req(items[0].clone(), "sample.sidecar.bytes")?,
+        blake3: sq_jstr_req(items[1].clone(), "sample.sidecar.blake3")?,
+    }
+}
+
+priv fn sq_decode_sample(v: std.json.Value) -> Sample fails { ba_fluid_gpu.FluidError } {
+    if !(v is .Object { .. }) {
+        fail invalid("sequence.json: sample must be an object")
+    }
+    let out = Sample {}
+    out.frame = sq_ju32_req(sq_jfield(v, "frame", "sample")?, "sample.frame")?
+    out.vertices = sq_ju64_req(sq_jfield(v, "vertices", "sample")?, "sample.vertices")?
+    out.triangles = sq_ju64_req(sq_jfield(v, "triangles", "sample")?, "sample.triangles")?
+    out.bytes = sq_ju64_req(sq_jfield(v, "bytes", "sample")?, "sample.bytes")?
+    out.blake3 = sq_jstr_req(sq_jfield(v, "blake3", "sample")?, "sample.blake3")?
+    match sq_jget(v, "sidecar") {
+        .Some(sv) => {
+            if sq_is_null(sv) {
+                out.sidecar = .None
+            } else {
+                out.sidecar = .Some(sq_decode_sidecar_cache(sv)?)
+            }
+        }
+        .None => out.sidecar = .None,
+    }
+    match sq_jget(v, "scalars") {
+        .Some(cv) => {
+            if sq_is_null(cv) {
+                out.scalars = .None
+            } else {
+                out.scalars = .Some(sq_decode_scalar_cache(cv)?)
+            }
+        }
+        .None => out.scalars = .None,
+    }
+    out
+}
+
+priv fn sq_binding_has_layer(items: [(Layer, str)], ly: Layer) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].0 == ly {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sq_decode_binding(v: std.json.Value) -> Binding fails { ba_fluid_gpu.FluidError } {
+    if !(v is .Object { .. }) {
+        fail invalid("sequence.json: binding must be an object")
+    }
+    let output_object = sq_jstr_req(sq_jfield(v, "output_object", "binding")?, "binding.output_object")?
+    let keyed = sq_jbool_req(sq_jfield(v, "keyed", "binding")?, "binding.keyed")?
+    let mv = sq_jfield(v, "materials", "binding")?
+    let raw: Vec<(Layer, str)> = []
+    match mv {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let lname = keys[i].clone()
+                let ly = sq_decode_layer(lname)?
+                let mat = sq_jstr_req(values[i].clone(), "binding.materials")?
+                if sq_binding_has_layer(raw.view_of(), ly) {
+                    fail invalid("sequence.json: duplicate binding material for '${ly.name()}'")
+                }
+                raw.push((ly, mat))
+                i += 1u64
+            }
+        }
+        _ => fail invalid("sequence.json: binding.materials must be an object"),
+    }
+    let materials: Vec<(Layer, str)> = []
+    let cands = all_layers()
+    let ci: u64 = 0u64
+    while ci < 6u64 {
+        let ly = cands[ci]
+        let ri: u64 = 0u64
+        while ri < raw.len() {
+            if raw[ri].0 == ly {
+                materials.push((ly, raw[ri].1.clone()))
+            }
+            ri += 1u64
+        }
+        ci += 1u64
+    }
+    Binding { output_object: output_object, keyed: keyed, materials: move materials }
+}
+
+priv fn sq_decode_thin_film(v: std.json.Value) -> ba_fluid_gpu.thin_film.ThinFilmConfig fails { ba_fluid_gpu.FluidError } {
+    sq_strict_fields(
+        v,
+        [
+            "capillary",
+            "resolution",
+            "origin",
+            "tangent_u",
+            "tangent_v",
+            "width_m",
+            "height_m",
+            "density",
+            "viscosity",
+            "surface_tension",
+            "slip_length",
+            "contact_angle_deg",
+            "hysteresis_pa",
+            "yield_stress",
+            "heterogeneity",
+            "gravity",
+            "absorption_rate",
+            "capture_band_m",
+            "open_bottom",
+            "substeps_per_frame",
+        ],
+        "sequence.json thin_film",
+    )?
+    let out = ba_fluid_gpu.thin_film.ThinFilmConfig.default()
+    match sq_jget(v, "capillary") {
+        .Some(x) => {
+            if sq_is_null(x) {
+                out.capillary = .None
+            } else {
+                out.capillary = .Some(ba_fluid_gpu.capillary.CapillaryConfig.from_json_value(x)?)
+            }
+        }
+        .None => {}
+    }
+    match sq_jget(v, "resolution") {
+        .Some(x) => out.resolution = sq_ju32x2_req(x, "thin_film.resolution")?
+        .None => {}
+    }
+    match sq_jget(v, "origin") {
+        .Some(x) => out.origin = sq_jf32x3_req(x, "thin_film.origin")?
+        .None => {}
+    }
+    match sq_jget(v, "tangent_u") {
+        .Some(x) => out.tangent_u = sq_jf32x3_req(x, "thin_film.tangent_u")?
+        .None => {}
+    }
+    match sq_jget(v, "tangent_v") {
+        .Some(x) => out.tangent_v = sq_jf32x3_req(x, "thin_film.tangent_v")?
+        .None => {}
+    }
+    match sq_jget(v, "width_m") {
+        .Some(x) => out.width_m = sq_jf32_req(x, "thin_film.width_m")?
+        .None => {}
+    }
+    match sq_jget(v, "height_m") {
+        .Some(x) => out.height_m = sq_jf32_req(x, "thin_film.height_m")?
+        .None => {}
+    }
+    match sq_jget(v, "density") {
+        .Some(x) => out.density = sq_jf32_req(x, "thin_film.density")?
+        .None => {}
+    }
+    match sq_jget(v, "viscosity") {
+        .Some(x) => out.viscosity = sq_jf32_req(x, "thin_film.viscosity")?
+        .None => {}
+    }
+    match sq_jget(v, "surface_tension") {
+        .Some(x) => out.surface_tension = sq_jf32_req(x, "thin_film.surface_tension")?
+        .None => {}
+    }
+    match sq_jget(v, "slip_length") {
+        .Some(x) => out.slip_length = sq_jf32_req(x, "thin_film.slip_length")?
+        .None => {}
+    }
+    match sq_jget(v, "contact_angle_deg") {
+        .Some(x) => out.contact_angle_deg = sq_jf32_req(x, "thin_film.contact_angle_deg")?
+        .None => {}
+    }
+    match sq_jget(v, "hysteresis_pa") {
+        .Some(x) => out.hysteresis_pa = sq_jf32_req(x, "thin_film.hysteresis_pa")?
+        .None => {}
+    }
+    match sq_jget(v, "yield_stress") {
+        .Some(x) => out.yield_stress = sq_jf32_req(x, "thin_film.yield_stress")?
+        .None => {}
+    }
+    match sq_jget(v, "heterogeneity") {
+        .Some(x) => out.heterogeneity = sq_jf32_req(x, "thin_film.heterogeneity")?
+        .None => {}
+    }
+    match sq_jget(v, "gravity") {
+        .Some(x) => out.gravity = sq_jf32x3_req(x, "thin_film.gravity")?
+        .None => {}
+    }
+    match sq_jget(v, "absorption_rate") {
+        .Some(x) => out.absorption_rate = sq_jf32_req(x, "thin_film.absorption_rate")?
+        .None => {}
+    }
+    match sq_jget(v, "capture_band_m") {
+        .Some(x) => out.capture_band_m = sq_jf32_req(x, "thin_film.capture_band_m")?
+        .None => {}
+    }
+    match sq_jget(v, "open_bottom") {
+        .Some(x) => out.open_bottom = sq_jbool_req(x, "thin_film.open_bottom")?
+        .None => {}
+    }
+    match sq_jget(v, "substeps_per_frame") {
+        .Some(x) => out.substeps_per_frame = sq_ju32_req(x, "thin_film.substeps_per_frame")?
+        .None => {}
+    }
+    out
+}
+
+priv fn sq_decode_sink(v: std.json.Value) -> ba_fluid_gpu.shallow_water.Sink fails { ba_fluid_gpu.FluidError } {
+    sq_strict_fields(v, ["center", "radius_m", "rate_m_s"], "sequence.json shallow_water.sink")?
+    ba_fluid_gpu.shallow_water.Sink {
+        center: sq_jf32x2_req(sq_jfield(v, "center", "shallow_water.sink")?, "shallow_water.sink.center")?,
+        radius_m: sq_jf32_req(sq_jfield(v, "radius_m", "shallow_water.sink")?, "shallow_water.sink.radius_m")?,
+        rate_m_s: sq_opt_f32(v, "rate_m_s", "shallow_water.sink.rate_m_s")?,
+    }
+}
+
+priv fn sq_decode_transport(v: std.json.Value) -> ba_fluid_gpu.shallow_water.Transport fails { ba_fluid_gpu.FluidError } {
+    let name = sq_jstr_req(v, "shallow_water.transport")?
+    match name {
+        "conservative" => ba_fluid_gpu.shallow_water.Transport.Conservative
+        "contact" => ba_fluid_gpu.shallow_water.Transport.Contact
+        _ => fail invalid("sequence.json: unsupported shallow_water transport '$name'"),
+    }
+}
+
+priv fn sq_decode_shallow_water(v: std.json.Value) -> ba_fluid_gpu.shallow_water.ShallowWaterConfig fails { ba_fluid_gpu.FluidError } {
+    sq_strict_fields(
+        v,
+        [
+            "capillary",
+            "bed",
+            "sinks",
+            "warmup_steps",
+            "resolution",
+            "origin_xy",
+            "size_xy",
+            "base_depth_m",
+            "surface_z",
+            "gravity",
+            "drag_rate",
+            "manning_n",
+            "transport",
+            "sponge_border",
+            "sponge_strength",
+            "substeps_per_frame",
+        ],
+        "sequence.json shallow_water",
+    )?
+    let out = ba_fluid_gpu.shallow_water.ShallowWaterConfig.default()
+    match sq_jget(v, "capillary") {
+        .Some(x) => {
+            if sq_is_null(x) {
+                out.capillary = .None
+            } else {
+                out.capillary = .Some(ba_fluid_gpu.capillary.CapillaryConfig.from_json_value(x)?)
+            }
+        }
+        .None => {}
+    }
+    match sq_jget(v, "bed") {
+        .Some(x) => {
+            if !sq_is_null(x) {
+                out.bed = sq_jvec_f32(x, "shallow_water.bed")?
+            }
+        }
+        .None => {}
+    }
+    match sq_jget(v, "sinks") {
+        .Some(x) => {
+            if !sq_is_null(x) {
+                let items = sq_jlist(x, "shallow_water.sinks")?
+                let sinks = Vec.with_capacity<ba_fluid_gpu.shallow_water.Sink>(items.len())
+                let i: u64 = 0u64
+                while i < items.len() {
+                    sinks.push(sq_decode_sink(items[i].clone())?)
+                    i += 1u64
+                }
+                out.sinks = move sinks
+            }
+        }
+        .None => {}
+    }
+    match sq_jget(v, "warmup_steps") {
+        .Some(x) => out.warmup_steps = sq_ju32_req(x, "shallow_water.warmup_steps")?
+        .None => {}
+    }
+    match sq_jget(v, "resolution") {
+        .Some(x) => out.resolution = sq_ju32x2_req(x, "shallow_water.resolution")?
+        .None => {}
+    }
+    match sq_jget(v, "origin_xy") {
+        .Some(x) => out.origin_xy = sq_jf32x2_req(x, "shallow_water.origin_xy")?
+        .None => {}
+    }
+    match sq_jget(v, "size_xy") {
+        .Some(x) => out.size_xy = sq_jf32x2_req(x, "shallow_water.size_xy")?
+        .None => {}
+    }
+    match sq_jget(v, "base_depth_m") {
+        .Some(x) => out.base_depth_m = sq_jf32_req(x, "shallow_water.base_depth_m")?
+        .None => {}
+    }
+    match sq_jget(v, "surface_z") {
+        .Some(x) => out.surface_z = sq_jf32_req(x, "shallow_water.surface_z")?
+        .None => {}
+    }
+    match sq_jget(v, "gravity") {
+        .Some(x) => out.gravity = sq_jf32_req(x, "shallow_water.gravity")?
+        .None => {}
+    }
+    match sq_jget(v, "drag_rate") {
+        .Some(x) => out.drag_rate = sq_jf32_req(x, "shallow_water.drag_rate")?
+        .None => {}
+    }
+    out.manning_n = sq_opt_f32(v, "manning_n", "shallow_water.manning_n")?
+    match sq_jget(v, "transport") {
+        .Some(x) => {
+            if sq_is_null(x) {
+                out.transport = .None
+            } else {
+                out.transport = .Some(sq_decode_transport(x)?)
+            }
+        }
+        .None => {}
+    }
+    match sq_jget(v, "sponge_border") {
+        .Some(x) => out.sponge_border = sq_jbool_req(x, "shallow_water.sponge_border")?
+        .None => {}
+    }
+    match sq_jget(v, "sponge_strength") {
+        .Some(x) => out.sponge_strength = sq_jf32_req(x, "shallow_water.sponge_strength")?
+        .None => {}
+    }
+    match sq_jget(v, "substeps_per_frame") {
+        .Some(x) => out.substeps_per_frame = sq_ju32_req(x, "shallow_water.substeps_per_frame")?
+        .None => {}
+    }
+    out
+}
+
+priv fn sq_decode_foam(v: std.json.Value) -> ba_fluid_gpu.config.FoamConfig fails { ba_fluid_gpu.FluidError } {
+    sq_strict_fields(
+        v,
+        [
+            "enabled",
+            "tint",
+            "trapped_air_rate",
+            "nucleation_rate",
+            "crest_threshold",
+            "edge_affinity",
+            "edge_shear_threshold",
+            "vorticity_threshold",
+            "clumping",
+            "dissolve_rate_s",
+            "bubble_radius_mm",
+        ],
+        "sequence.json foam",
+    )?
+    let out = ba_fluid_gpu.config.FoamConfig.default()
+    match sq_jget(v, "enabled") {
+        .Some(x) => out.enabled = sq_jbool_req(x, "foam.enabled")?
+        .None => {}
+    }
+    match sq_jget(v, "tint") {
+        .Some(x) => out.tint = sq_jf32x3_req(x, "foam.tint")?
+        .None => {}
+    }
+    match sq_jget(v, "trapped_air_rate") {
+        .Some(x) => out.trapped_air_rate = sq_jf32_req(x, "foam.trapped_air_rate")?
+        .None => {}
+    }
+    match sq_jget(v, "nucleation_rate") {
+        .Some(x) => out.nucleation_rate = sq_jf32_req(x, "foam.nucleation_rate")?
+        .None => {}
+    }
+    match sq_jget(v, "crest_threshold") {
+        .Some(x) => out.crest_threshold = sq_jf32_req(x, "foam.crest_threshold")?
+        .None => {}
+    }
+    match sq_jget(v, "edge_affinity") {
+        .Some(x) => out.edge_affinity = sq_jf32_req(x, "foam.edge_affinity")?
+        .None => {}
+    }
+    match sq_jget(v, "edge_shear_threshold") {
+        .Some(x) => out.edge_shear_threshold = sq_jf32_req(x, "foam.edge_shear_threshold")?
+        .None => {}
+    }
+    match sq_jget(v, "vorticity_threshold") {
+        .Some(x) => out.vorticity_threshold = sq_jf32_req(x, "foam.vorticity_threshold")?
+        .None => {}
+    }
+    match sq_jget(v, "clumping") {
+        .Some(x) => out.clumping = sq_jf32_req(x, "foam.clumping")?
+        .None => {}
+    }
+    match sq_jget(v, "dissolve_rate_s") {
+        .Some(x) => out.dissolve_rate_s = sq_jf32_req(x, "foam.dissolve_rate_s")?
+        .None => {}
+    }
+    match sq_jget(v, "bubble_radius_mm") {
+        .Some(x) => out.bubble_radius_mm = sq_jf32_req(x, "foam.bubble_radius_mm")?
+        .None => {}
+    }
+    out
+}
+
+priv fn sq_decode_layers(v: std.json.Value) -> Vec<(Layer, Vec<Sample>)> fails { ba_fluid_gpu.FluidError } {
+    if !(v is .Object { .. }) {
+        fail invalid("sequence.json: layers must be an object")
+    }
+    match v {
+        .Object { keys, .. } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let lname = keys[i].clone()
+                match Layer.from_name(lname) {
+                    .Some(_) => {}
+                    .None => fail invalid("sequence.json: unknown layer '$lname'")
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    let out: Vec<(Layer, Vec<Sample>)> = []
+    let cands = all_layers()
+    let ci: u64 = 0u64
+    while ci < 6u64 {
+        let ly = cands[ci]
+        match sq_jget(v, ly.name()) {
+            .Some(arr) => {
+                let items = sq_jlist(arr, "sequence.layers")?
+                let samples = Vec.with_capacity<Sample>(items.len())
+                let si: u64 = 0u64
+                while si < items.len() {
+                    samples.push(sq_decode_sample(items[si].clone())?)
+                    si += 1u64
+                }
+                out.push((ly, move samples))
+            }
+            .None => {}
+        }
+        ci += 1u64
+    }
+    out
+}
+
+priv fn sq_decode_sequence(v: std.json.Value) -> Sequence fails { ba_fluid_gpu.FluidError } {
+    if !(v is .Object { .. }) {
+        fail invalid("sequence.json: sequence must be an object")
+    }
+    let out = Sequence {}
+    out.version = sq_ju32_req(sq_jfield(v, "version", "sequence")?, "sequence.version")?
+    out.recipe = sq_jstr_req(sq_jfield(v, "recipe", "sequence")?, "sequence.recipe")?
+    out.frame_start = sq_ju32_req(sq_jfield(v, "frame_start", "sequence")?, "sequence.frame_start")?
+    out.frame_end = sq_ju32_req(sq_jfield(v, "frame_end", "sequence")?, "sequence.frame_end")?
+    out.output = sq_decode_output(sq_jfield(v, "output", "sequence")?)?
+    out.fps = sq_jf32_req(sq_jfield(v, "fps", "sequence")?, "sequence.fps")?
+    out.resolution = sq_ju32x3_req(sq_jfield(v, "resolution", "sequence")?, "sequence.resolution")?
+    out.domain_min = sq_jf32x3_req(sq_jfield(v, "domain_min", "sequence")?, "sequence.domain_min")?
+    out.domain_max = sq_jf32x3_req(sq_jfield(v, "domain_max", "sequence")?, "sequence.domain_max")?
+    match sq_jget(v, "thin_film") {
+        .Some(x) => {
+            if !sq_is_null(x) {
+                out.thin_film = .Some(sq_decode_thin_film(x)?)
+            }
+        }
+        .None => {}
+    }
+    match sq_jget(v, "shallow_water") {
+        .Some(x) => {
+            if !sq_is_null(x) {
+                out.shallow_water = .Some(sq_decode_shallow_water(x)?)
+            }
+        }
+        .None => {}
+    }
+    match sq_jget(v, "binding") {
+        .Some(x) => {
+            if !sq_is_null(x) {
+                out.binding = .Some(sq_decode_binding(x)?)
+            }
+        }
+        .None => {}
+    }
+    out.look = sq_opt_str(v, "look", "sequence.look")?
+    match sq_jget(v, "optics") {
+        .Some(x) => {
+            if !sq_is_null(x) {
+                out.optics = .Some(ba_fluid_gpu.materials.BeerLambertLiquidShader.from_json_value(x)?)
+            }
+        }
+        .None => {}
+    }
+    out.auto_material = sq_opt_bool(v, "auto_material", "sequence.auto_material")?
+    match sq_jget(v, "receivers") {
+        .Some(x) => {
+            if !sq_is_null(x) {
+                let items = sq_jlist(x, "sequence.receivers")?
+                let charts = Vec.with_capacity<ba_fluid_gpu.wetting.Chart>(items.len())
+                let i: u64 = 0u64
+                while i < items.len() {
+                    charts.push(ba_fluid_gpu.wetting.Chart.from_json_value(items[i].clone())?)
+                    i += 1u64
+                }
+                out.receivers = move charts
+            }
+        }
+        .None => {}
+    }
+    match sq_jget(v, "mixed") {
+        .Some(x) => out.mixed = sq_jbool_req(x, "sequence.mixed")?
+        .None => {}
+    }
+    match sq_jget(v, "phase_sss") {
+        .Some(x) => out.phase_sss = sq_jbool_req(x, "sequence.phase_sss")?
+        .None => {}
+    }
+    match sq_jget(v, "embedded_ballistic") {
+        .Some(x) => out.embedded_ballistic = sq_jbool_req(x, "sequence.embedded_ballistic")?
+        .None => {}
+    }
+    match sq_jget(v, "foam") {
+        .Some(x) => {
+            if !sq_is_null(x) {
+                out.foam = .Some(sq_decode_foam(x)?)
+            }
+        }
+        .None => {}
+    }
+    out.layers = sq_decode_layers(sq_jfield(v, "layers", "sequence")?)?
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Sequence selection, attributes, validation and manifest sealing
+// ---------------------------------------------------------------------------
+
+priv fn sq_vec_has_str(items: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sq_scalars_has(cols: [ba_fluid_gpu.PointField], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < cols.len() {
+        if cols[i].name == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sq_thin_has_capillary(seq: Sequence) -> bool {
+    match seq.thin_film.clone() {
+        .Some(f) => f.capillary is .Some(_)
+        .None => false
+    }
+}
+
+priv fn sq_water_has_capillary(seq: Sequence) -> bool {
+    match seq.shallow_water.clone() {
+        .Some(w) => w.capillary is .Some(_)
+        .None => false
+    }
+}
+
+pub fn Sequence.fine_foam(seq: Sequence) -> bool {
+    let _ = seq
+    true
+}
+
+pub fn Sequence.filtered_drops(seq: Sequence) -> bool {
+    seq.foam is .Some(_)
+}
+
+priv fn seq_drop_track(seq: Sequence, ly: Layer) -> bool {
+    seq.filtered_drops() && (ly == Layer.Spray || (ly == Layer.Liquid && seq.output.no_mesh))
+}
+
+priv fn seq_scalar_track(seq: Sequence) -> bool {
+    !seq.output.no_mesh && (seq.mixed || seq.foam is .Some(_))
+}
+
+pub fn Sequence.embedded_spray(seq: Sequence) -> bool {
+    seq_has_layer(seq, Layer.Liquid)
+        && !seq_has_layer(seq, Layer.Spray)
+        && seq.output.no_mesh
+        && (seq.foam is .Some(_) || seq.embedded_ballistic)
+}
+
+pub fn Sequence.sample_time(seq: Sequence, frame: u32) -> f32 {
+    let offset = if frame > seq.frame_start { frame - seq.frame_start } else { 0u32 }
+    if seq.output.stride == 0u32 {
+        return 0.0f32
+    }
+    let aligned = offset - offset % seq.output.stride
+    aligned.to_f32() / std.f32.max(seq.fps, 1.0e-5f32)
+}
+
+pub fn Sequence.steps(seq: Sequence) -> u32 fails { ba_fluid_gpu.FluidError } {
+    if seq.output.stride == 0u32 {
+        fail ba_fluid_gpu.err_config("stride must be positive")
+    }
+    if seq.frame_end < seq.frame_start {
+        fail ba_fluid_gpu.err_config("invalid frame range including preroll")
+    }
+    let span = seq.frame_end - seq.frame_start
+    let count = std.u32.checked_add(span, 1u32) catch {
+        _ => fail ba_fluid_gpu.err_config("invalid frame range including preroll")
+    }
+    let total = std.u32.checked_add(count, seq.output.preroll) catch {
+        _ => fail ba_fluid_gpu.err_config("invalid frame range including preroll")
+    }
+    total
+}
+
+pub fn Sequence.frame_at(seq: Sequence, step: u32) -> Option<u32> {
+    if step < seq.output.preroll {
+        return .None
+    }
+    let offset = step - seq.output.preroll
+    if offset.to_u64() + seq.frame_start.to_u64() > U32_MAX_U64 {
+        return .None
+    }
+    let frame = seq.frame_start + offset
+    if frame > seq.frame_end {
+        return .None
+    }
+    if seq.output.stride == 0u32 {
+        return .None
+    }
+    if offset % seq.output.stride != 0u32 {
+        return .None
+    }
+    .Some(frame)
+}
+
+pub fn Sequence.attributes(seq: Sequence, ly: Layer) -> Vec<str> {
+    let attrs = ly.attributes()
+    if ly == Layer.Spray && seq_drop_track(seq, ly) {
+        attrs.push(DROP_FIELDS[0].clone())
+        attrs.push(DROP_FIELDS[1].clone())
+        attrs.push(DROP_FIELDS[2].clone())
+    }
+    if ly == Layer.Liquid {
+        if seq.mixed {
+            if seq.phase_sss {
+                attrs.push("mix_subsurface")
+            }
+            attrs.push("mix_color")
+            attrs.push("mix_absorption")
+            attrs.push("mix_roughness")
+            attrs.push("mix_ior")
+            attrs.push("mix_transmission")
+            attrs.push("mix_metallic")
+        }
+        if seq.foam is .Some(_) {
+            attrs.push("foam_density")
+            attrs.push("foam_edge")
+            attrs.push("foam_age")
+            attrs.push("foam")
+            attrs.push("edge_foam")
+        }
+    }
+    if !(ly == Layer.Vdb || ly == Layer.Spray) {
+        attrs.push("flow_a")
+        attrs.push("flow_b")
+        attrs.push("flow_mix")
+        attrs.push("ripple")
+        if ly != Layer.Liquid && !sq_vec_has_str(attrs.view_of(), "foam") {
+            attrs.push("foam")
+        }
+    }
+    if (ly == Layer.ThinFilm && sq_thin_has_capillary(seq))
+        || (ly == Layer.ShallowWater && sq_water_has_capillary(seq))
+    {
+        attrs.push("capillary")
+        attrs.push("bed")
+    }
+    attrs
+}
+
+pub fn Sequence.validate(seq: Sequence) fails { ba_fluid_gpu.FluidError } {
+    if seq.version != VERSION {
+        fail invalid("unsupported fluid sequence version ${seq.version} (expected ${VERSION})")
+    }
+    if seq.layers.is_empty() {
+        fail invalid("empty fluid sequence")
+    }
+    match seq.foam {
+        .Some(f) => f.validate()?
+        .None => {}
+    }
+    let _steps = seq.steps()?
+    match seq.optics.clone() {
+        .Some(o) => o.validate()?
+        .None => {}
+    }
+    if seq_has_layer(seq, Layer.Wetting) {
+        let total = ba_fluid_gpu.wetting.validate(seq.receivers.view_of())?
+        if total == 0u64 || !(std.f32.is_finite(seq.fps) && seq.fps > 0.0f32) {
+            fail invalid("missing receiver atlas or invalid fps")
+        }
+    }
+    match seq.thin_film.clone() {
+        .Some(f) => f.validate()?
+        .None => {}
+    }
+    match seq.shallow_water.clone() {
+        .Some(w) => w.validate()?
+        .None => {}
+    }
+    let count = (seq.frame_end - seq.frame_start).to_u64() / seq.output.stride.to_u64() + 1u64
+    let i: u64 = 0u64
+    while i < seq.layers.len() {
+        let ly = seq.layers[i].0
+        let samples = seq.layers[i].1.clone()
+        if samples.len() != count {
+            fail invalid("incomplete ${ly.name()} track: expected ${count} samples")
+        }
+        let si: u64 = 0u64
+        while si < samples.len() {
+            let sample = samples[si].clone()
+            let expect_frame = seq.frame_start.to_u64() + si * seq.output.stride.to_u64()
+            if sample.frame.to_u64() != expect_frame {
+                fail invalid("incomplete ${ly.name()} track: expected ${count} samples")
+            }
+            match sample.scalars.clone() {
+                .Some(cache) => {
+                    if cache.bytes < 20u64 || cache.blake3.len() != 64u64 {
+                        fail invalid("invalid liquid scalar cache metadata for frame ${sample.frame}")
+                    }
+                }
+                .None => {}
+            }
+            si += 1u64
+        }
+        let required = (seq_scalar_track(seq) && ly == Layer.Liquid) || seq_drop_track(seq, ly)
+        if required {
+            let si2: u64 = 0u64
+            while si2 < samples.len() {
+                if samples[si2].scalars is .None {
+                    fail invalid("missing liquid scalar track")
+                }
+                si2 += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn Sequence.seal(seq: Sequence, dir: str) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    seq.validate()?
+    let digest = ba_fluid_gpu.blake3_hex(sequence_json(seq))
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("sequence")
+    sq_write_sequence_body(seq, mut w)
+    w.field_str("blake3", digest)
+    w.end_object()
+    let text = w.finish()
+    let bytes = std.bytes.of_str(text)
+    fs_write_atomic(ba_fluid_gpu.path_join(dir, MANIFEST), bytes.view_of())?
+}
+
+pub fn Sequence.open(dir: str) -> Sequence needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let raw = read_confined(dir, MANIFEST)?
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse_bytes(raw.view_of())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let root = match parsed {
+        .Some(v) => v
+        .None => fail invalid("sequence.json: invalid JSON"),
+    }
+    let seq_v = match sq_jget(root, "sequence") {
+        .Some(v) => v
+        .None => fail invalid("sequence.json: missing sequence"),
+    }
+    let expect_v = sq_jstr_req(sq_jfield(root, "blake3", "sequence.json")?, "sequence.json.blake3")?
+    let seq = sq_decode_sequence(seq_v)?
+    if ba_fluid_gpu.blake3_hex(sequence_json(seq)) != expect_v {
+        fail invalid("fluid sequence manifest checksum mismatch")
+    }
+    seq.validate()?
+    seq
+}
+
+priv fn checked_bytes(dir: str, ly: Layer, sample: Sample) -> Vec<u8> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let name = ly.file(sample.frame)
+    let bytes = read_checked(dir, name, sample.bytes)?
+    if ba_fluid_gpu.blake3_bytes_hex(bytes.view_of()) != sample.blake3 {
+        fail invalid("fluid frame ${name} checksum mismatch")
+    }
+    bytes
+}
+
+priv fn checked_scalar_bytes(seq: Sequence, dir: str, ly: Layer, sample: Sample) -> Option<Vec<u8>> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let required = (seq_scalar_track(seq) && ly == Layer.Liquid) || seq_drop_track(seq, ly)
+    match sample.scalars.clone() {
+        .Some(cache) => {
+            let name = scalar_file(ly, sample.frame)
+            let bytes = read_checked(dir, name, cache.bytes)?
+            if ba_fluid_gpu.blake3_bytes_hex(bytes.view_of()) != cache.blake3 {
+                fail invalid("liquid scalar ${name} checksum mismatch")
+            }
+            .Some(move bytes)
+        }
+        .None => {
+            if required {
+                fail invalid("missing liquid scalar cache for frame ${sample.frame}")
+            }
+            .None
+        }
+    }
+}
+
+pub fn Sequence.verify(seq: Sequence, dir: str, vdb_dir: Option<str>) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let vdb_root: str = match vdb_dir.clone() {
+        .Some(d) => d
+        .None => dir.clone()
+    }
+    let li: u64 = 0u64
+    while li < seq.layers.len() {
+        let ly = seq.layers[li].0
+        let samples = seq.layers[li].1.clone()
+        let root: view str = if ly == Layer.Vdb {
+            vdb_root[0u64..vdb_root.len()]
+        } else {
+            dir[0u64..dir.len()]
+        }
+        let si: u64 = 0u64
+        while si < samples.len() {
+            let sample = samples[si].clone()
+            let data = checked_bytes(root, ly, sample)?
+            if ly == Layer.Liquid || ly == Layer.Spray {
+                let hdr = ba_fluid_gpu.export.read_bfluid_header(data.view_of())?
+                if hdr.frame != sample.frame {
+                    fail invalid("wrong liquid frame ${hdr.frame} in sample frame ${sample.frame}")
+                }
+            }
+            match checked_scalar_bytes(seq, root, ly, sample)? {
+                .Some(bytes) => {
+                    if seq_drop_track(seq, ly) {
+                        let hdr = ba_fluid_gpu.export.read_bfluid_header(data.view_of())?
+                        let _pair = ba_fluid_gpu.scalars.decode_drop_scalars(bytes.view_of(), sample.frame, hdr.whitewater_count)?
+                    } else if ly == Layer.Liquid {
+                        let hdr = ba_fluid_gpu.export.read_bfluid_header(data.view_of())?
+                        let _pair = ba_fluid_gpu.scalars.decode_liquid_scalars(
+                            bytes.view_of(),
+                            sample.frame,
+                            hdr.mc_vertices,
+                            hdr.sphere_count,
+                            false,
+                        )?
+                    } else {
+                        let _cols = ba_fluid_gpu.scalars.decode_scalars(bytes.view_of(), sample.frame, sample.vertices)?
+                    }
+                }
+                .None => {}
+            }
+            match (sample.sidecar.clone(), seq.output.sidecar) {
+                (.Some(cache), .Some(kind)) => {
+                    let name = ly.sidecar_file(sample.frame, kind)
+                    let sbytes = read_checked(root, name, cache.bytes)?
+                    if ba_fluid_gpu.blake3_bytes_hex(sbytes.view_of()) != cache.blake3 {
+                        fail invalid("${name} checksum mismatch")
+                    }
+                }
+                _ => {}
+            }
+            si += 1u64
+        }
+        li += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grid headers and CPU grid surface reconstruction
+// ---------------------------------------------------------------------------
+
+priv const TAG_WT01: u32 = 0x31305457u32
+priv const TAG_TF01: u32 = 0x31304654u32
+priv const TAG_TC01: u32 = 0x31304354u32
+priv const TAG_SW01: u32 = 0x31305753u32
+priv const TAG_SC01: u32 = 0x31304353u32
+priv const TAG_SC02: u32 = 0x32304353u32
+
+priv fn seq_grid_header(seq: Sequence, ly: Layer, frame: u32) -> [u32; 4] fails { ba_fluid_gpu.FluidError } {
+    match ly {
+        .Wetting => {
+            let total = ba_fluid_gpu.wetting.validate(seq.receivers.view_of())?
+            if total > U32_MAX_U64 {
+                fail invalid("wetting atlas exceeds u32 cell addressing")
+            }
+            [TAG_WT01, frame, total.to_u32(), 1u32]
+        }
+        .ThinFilm => {
+            let film = match seq.thin_film.clone() {
+                .Some(f) => f
+                .None => fail invalid("missing thin_film grid"),
+            }
+            let second = film.capillary is .Some(_)
+            let tag = if second { TAG_TC01 } else { TAG_TF01 }
+            let y = if second {
+                ba_fluid_gpu.checked_mul_u32(film.resolution[1], 2u32, "thin_film grid height overflow")?
+            } else {
+                film.resolution[1]
+            }
+            [tag, frame, film.resolution[0], y]
+        }
+        .ShallowWater => {
+            let water = match seq.shallow_water.clone() {
+                .Some(w) => w
+                .None => fail invalid("missing shallow_water grid"),
+            }
+            let second = water.capillary is .Some(_)
+            let staggered = water.staggered()
+            let tag = if second {
+                if !staggered { TAG_SC02 } else { TAG_SC01 }
+            } else {
+                TAG_SW01
+            }
+            let y = if second {
+                ba_fluid_gpu.checked_mul_u32(water.resolution[1], 2u32, "shallow_water grid height overflow")?
+            } else {
+                water.resolution[1]
+            }
+            [tag, frame, water.resolution[0], y]
+        }
+        _ => fail invalid("not a grid layer"),
+    }
+}
+
+priv fn cells_all_finite(cells: [[f32; 4]]) -> bool {
+    let i: u64 = 0u64
+    while i < cells.len() {
+        let c = cells[i]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            if !std.f32.is_finite(c[k]) {
+                return false
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cells_have_dry(cells: [[f32; 4]]) -> bool {
+    let ci: u64 = 0u64
+    while ci < cells.len() {
+        if cells[ci][0] <= 1.0e-7f32 {
+            return true
+        }
+        ci += 1u64
+    }
+    false
+}
+
+priv fn grid_surface_from_cells(
+    seq: Sequence,
+    ly: Layer,
+    header: [u32; 4],
+    cells: [[f32; 4]],
+) -> ba_fluid_gpu.Surface fails { ba_fluid_gpu.FluidError } {
+    let tag = header[0]
+    let frm = header[1]
+    let nx = header[2]
+    let ny = header[3]
+    let expected = ba_fluid_gpu.checked_mul_u64(nx.to_u64(), ny.to_u64(), "grid cell count overflow")?
+    if cells.len() != expected || !cells_all_finite(cells) {
+        fail invalid("bad grid cell count or non-finite fluid state")
+    }
+    let surface = match ly {
+        .Wetting => {
+            let off = ba_fluid_gpu.checked_sub_u64(frm.to_u64(), seq.frame_start.to_u64(), "wetting frame offset")?
+            let fi = ba_fluid_gpu.checked_add_u64(
+                ba_fluid_gpu.checked_add_u64(off, seq.output.preroll.to_u64(), "wetting frame index")?,
+                1u64,
+                "wetting frame index",
+            )?
+            if fi > U32_MAX_U64 {
+                fail invalid("wetting frame index exceeds u32")
+            }
+            let dt = 1.0f32 / seq.fps
+            ba_fluid_gpu.wetting.surface(seq.receivers.view_of(), cells, fi.to_u32(), dt)?
+        }
+        .ThinFilm => {
+            let film = match seq.thin_film.clone() {
+                .Some(f) => f
+                .None => fail invalid("missing thin_film grid"),
+            }
+            film.surface(cells, 1.0e-6f32, 1.0f32)
+        }
+        .ShallowWater => {
+            let water = match seq.shallow_water.clone() {
+                .Some(w) => w
+                .None => fail invalid("missing shallow_water grid"),
+            }
+            let staggered = tag == TAG_SC01
+            let has_cap = water.capillary is .Some(_)
+            let dry = !has_cap && cells_have_dry(cells)
+            let built = if !has_cap && dry {
+                let patch = ba_fluid_gpu.film_surface.FilmSurfaceParams {
+                    resolution: water.resolution,
+                    origin: [
+                        water.origin_xy[0],
+                        water.origin_xy[1],
+                        water.surface_z - water.base_depth_m,
+                    ],
+                    tangent_u: [1.0f32, 0.0f32, 0.0f32],
+                    tangent_v: [0.0f32, 1.0f32, 0.0f32],
+                    width_m: water.size_xy[0],
+                    height_m: water.size_xy[1],
+                    has_capillary: false,
+                }
+                let expanded = Vec.with_capacity<[f32; 4]>(cells.len() * 2u64)
+                let ci: u64 = 0u64
+                while ci < cells.len() {
+                    expanded.push(cells[ci])
+                    ci += 1u64
+                }
+                let bi: u64 = 0u64
+                while bi < cells.len() {
+                    let bed = if bi < water.bed.len() { water.bed[bi] } else { 0.0f32 }
+                    expanded.push([0.0f32, 0.0f32, 0.0f32, bed])
+                    bi += 1u64
+                }
+                let raw = ba_fluid_gpu.capillary.surface(
+                    patch,
+                    expanded.view_of(),
+                    1.0e-7f32,
+                    1.0f32,
+                    .Some((water.base_depth_m, staggered)),
+                )
+                let mesh = std.mem.replace(mut raw.mesh, ba_fluid_gpu.FluidMesh {})
+                let scalars = std.mem.replace(mut raw.scalars, Vec.new<ba_fluid_gpu.PointField>())
+                let kept: Vec<ba_fluid_gpu.PointField> = []
+                let idx: u64 = 0u64
+                while idx < scalars.len() {
+                    let col = scalars[idx].clone()
+                    if col.name != "capillary" && col.name != "bed" {
+                        kept.push(move col)
+                    }
+                    idx += 1u64
+                }
+                ba_fluid_gpu.Surface { mesh: move mesh, scalars: move kept }
+            } else {
+                water.decode_surface(cells, staggered)
+            }
+            if !sq_scalars_has(built.scalars.view_of(), "thickness")
+                && built.mesh.positions.len() == cells.len()
+            {
+                let thickness = Vec.with_capacity<f32>(cells.len())
+                let wet = Vec.with_capacity<f32>(cells.len())
+                let ci: u64 = 0u64
+                while ci < cells.len() {
+                    let h = cells[ci][0]
+                    thickness.push(std.f32.max(h, 0.0f32))
+                    wet.push(ba_fluid_gpu.clamp_f32(h * 3500.0f32, 0.0f32, 1.0f32))
+                    ci += 1u64
+                }
+                built.scalars.push(ba_fluid_gpu.PointField { name: "thickness", values: move thickness })
+                built.scalars.push(ba_fluid_gpu.PointField { name: "wet_mask", values: move wet })
+            }
+            built
+        }
+        _ => fail invalid("not a grid layer"),
+    }
+    ba_fluid_gpu.export.validate_mesh(surface.mesh)?
+    surface
+}
+
+// ---------------------------------------------------------------------------
+// Sequence construction
+// ---------------------------------------------------------------------------
+
+priv fn sq_layer_list_contains(items: Vec<Layer>, needle: Layer) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sq_playback_name(p: PlaybackMode) -> str {
+    match p {
+        .None => "none"
+        .Last => "last"
+        .All => "all"
+    }
+}
+
+priv struct SqHash {
+    priv h: std.hash.Blake3
+    priv buf: std.bytes.Bytes
+}
+
+priv fn SqHash.new() -> SqHash {
+    SqHash {
+        h: std.hash.Blake3.new(),
+        buf: std.bytes.Bytes.with_capacity(65536u64),
+    }
+}
+
+priv fn SqHash.flush(mut w: SqHash) {
+    if w.buf.len() == 0u64 {
+        return
+    }
+    let full = std.mem.replace(mut w.buf, std.bytes.Bytes.with_capacity(65536u64))
+    w.h.update(full.view_of())
+}
+
+priv fn SqHash.tick(mut w: SqHash) {
+    if w.buf.len() >= 65536u64 {
+        w.flush()
+    }
+}
+
+priv fn SqHash.finish(move w: SqHash) -> str {
+    let SqHash { h, buf } = move w
+    if buf.len() > 0u64 {
+        h.update(buf.view_of())
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn SqHash.u8(mut w: SqHash, v: u8) {
+    w.buf.push_byte(v)
+    w.tick()
+}
+
+priv fn SqHash.bool(mut w: SqHash, v: bool) {
+    let b = if v { 1u8 } else { 0u8 }
+    w.u8(b)
+}
+
+priv fn SqHash.u32(mut w: SqHash, v: u32) {
+    w.buf.push_u32_le(v)
+    w.tick()
+}
+
+priv fn SqHash.u64(mut w: SqHash, v: u64) {
+    w.buf.push_u64_le(v)
+    w.tick()
+}
+
+priv fn SqHash.i32(mut w: SqHash, v: i32) {
+    w.u32(std.i32.cast_unsigned(v))
+}
+
+priv fn SqHash.f32(mut w: SqHash, v: f32) {
+    let bits = if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+    w.u32(bits)
+}
+
+priv fn SqHash.str(mut w: SqHash, s: str) {
+    w.u64(s.len())
+    w.buf.push_str(s)
+    w.tick()
+}
+
+priv fn SqHash.u32x2(mut w: SqHash, a: [u32; 2]) {
+    w.u32(a[0])
+    w.u32(a[1])
+}
+
+priv fn SqHash.u32x3(mut w: SqHash, a: [u32; 3]) {
+    w.u32(a[0])
+    w.u32(a[1])
+    w.u32(a[2])
+}
+
+priv fn SqHash.f32x2(mut w: SqHash, a: [f32; 2]) {
+    w.f32(a[0])
+    w.f32(a[1])
+}
+
+priv fn SqHash.f32x3(mut w: SqHash, a: [f32; 3]) {
+    w.f32(a[0])
+    w.f32(a[1])
+    w.f32(a[2])
+}
+
+priv fn SqHash.f32x4(mut w: SqHash, a: [f32; 4]) {
+    w.f32(a[0])
+    w.f32(a[1])
+    w.f32(a[2])
+    w.f32(a[3])
+}
+
+priv fn SqHash.opt_f32(mut w: SqHash, v: Option<f32>) {
+    match v {
+        .Some(x) => {
+            w.u8(1u8)
+            w.f32(x)
+        }
+        .None => w.u8(0u8)
+    }
+}
+
+priv fn SqHash.opt_u32(mut w: SqHash, v: Option<u32>) {
+    match v {
+        .Some(x) => {
+            w.u8(1u8)
+            w.u32(x)
+        }
+        .None => w.u8(0u8)
+    }
+}
+
+priv fn SqHash.opt_bool(mut w: SqHash, v: Option<bool>) {
+    match v {
+        .Some(x) => {
+            w.u8(1u8)
+            w.bool(x)
+        }
+        .None => w.u8(0u8)
+    }
+}
+
+priv fn SqHash.opt_str(mut w: SqHash, v: Option<str>) {
+    match v {
+        .Some(s) => {
+            w.u8(1u8)
+            w.str(s)
+        }
+        .None => w.u8(0u8)
+    }
+}
+
+priv fn SqHash.opt_f32x3(mut w: SqHash, v: Option<[f32; 3]>) {
+    match v {
+        .Some(a) => {
+            w.u8(1u8)
+            w.f32x3(a)
+        }
+        .None => w.u8(0u8)
+    }
+}
+
+priv fn SqHash.f32_vec(mut w: SqHash, vs: [f32]) {
+    w.u64(vs.len())
+    for v in vs {
+        w.f32(v)
+    }
+}
+
+priv fn SqHash.write_boundaries(mut w: SqHash, b: ba_fluid_gpu.config.BoundaryMask) {
+    w.bool(b.x_min_closed)
+    w.bool(b.x_max_closed)
+    w.bool(b.y_min_closed)
+    w.bool(b.y_max_closed)
+    w.bool(b.z_min_closed)
+    w.bool(b.z_max_closed)
+}
+
+priv fn SqHash.write_adhesion(mut w: SqHash, a: ba_fluid_gpu.config.AdhesionConfig) {
+    w.bool(a.enabled)
+    w.f32(a.strength)
+    w.f32(a.contact_angle_deg)
+    w.f32(a.wall_friction)
+    w.f32(a.kinetic_friction_ratio)
+    w.f32(a.yield_stress)
+    w.f32(a.detach_velocity)
+    w.f32(a.rivulet_anisotropy)
+    w.f32(a.band_voxels)
+    w.f32(a.pin_noise)
+}
+
+priv fn SqHash.write_air_shear(mut w: SqHash, a: ba_fluid_gpu.config.AirShearConfig) {
+    w.f32(a.rate)
+    w.f32(a.weber)
+    w.f32(a.eject)
+}
+
+priv fn SqHash.write_whitewater(mut w: SqHash, c: ba_fluid_gpu.config.WhitewaterConfig) {
+    w.bool(c.enabled)
+    w.u32(c.max_particles)
+    w.f32(c.velocity_threshold)
+    w.f32(c.crest_threshold)
+    w.f32(c.air_drag)
+    w.f32(c.lifetime_s)
+    w.f32(c.radius_min_m)
+    w.f32(c.radius_max_m)
+    match c.air_shear {
+        .Some(s) => {
+            w.u8(1u8)
+            w.write_air_shear(s)
+        }
+        .None => w.u8(0u8)
+    }
+}
+
+priv fn SqHash.write_foam(mut w: SqHash, f: ba_fluid_gpu.config.FoamConfig) {
+    w.bool(f.enabled)
+    w.f32x3(f.tint)
+    w.f32(f.trapped_air_rate)
+    w.f32(f.nucleation_rate)
+    w.f32(f.crest_threshold)
+    w.f32(f.edge_affinity)
+    w.f32(f.edge_shear_threshold)
+    w.f32(f.vorticity_threshold)
+    w.f32(f.clumping)
+    w.f32(f.dissolve_rate_s)
+    w.f32(f.bubble_radius_mm)
+}
+
+priv fn SqHash.write_sparse(mut w: SqHash, s: ba_fluid_gpu.config.SparseGridConfig) {
+    w.bool(s.enabled)
+    w.u32(s.ghost_bricks)
+    w.u32(s.sleep_frames)
+    w.f32(s.sleep_speed_mps)
+    w.bool(s.host_paging)
+    w.u64(s.vram_target_bytes)
+}
+
+priv fn SqHash.write_liquid_config(mut w: SqHash, c: ba_fluid_gpu.config.LiquidConfig) {
+    w.str(ba_fluid_gpu.config.LiquidPreset.name(c.preset))
+    w.f32(c.rest_density)
+    w.f32(c.bulk_modulus)
+    w.f32(c.viscosity)
+    w.opt_f32(c.viscosity_zero)
+    w.opt_f32(c.viscosity_inf)
+    w.f32(c.relaxation_s)
+    w.f32(c.shear_thinning_index)
+    w.f32(c.yield_stress)
+    w.f32(c.extensional_relaxation_s)
+    w.f32(c.extensional_modulus_pa)
+    w.f32(c.surface_tension)
+    w.f32(c.flip_ratio)
+    w.u32(c.pressure_iters)
+    w.f32(c.sor_omega)
+    w.u32(c.viscosity_iters)
+    w.u32(c.max_particles)
+    w.opt_bool(c.narrow_band)
+    w.u32(c.surface_particles_per_cell)
+    w.bool(c.enable_morton_sort)
+    w.write_adhesion(c.adhesion)
+    w.write_whitewater(c.whitewater)
+    w.write_foam(c.foam)
+    w.write_sparse(c.sparse)
+    w.f32(c.mixing_rate)
+    w.bool(c.metered_inlet)
+    w.bool(c.lip_inlet)
+    w.bool(c.v6)
+}
+
+priv fn SqHash.write_optics(mut w: SqHash, o: ba_fluid_gpu.materials.BeerLambertLiquidShader) {
+    w.str(o.name)
+    w.f32x4(o.base_color)
+    w.f32(o.metallic)
+    w.f32(o.ior)
+    w.f32(o.roughness)
+    w.f32(o.transmission_weight)
+    w.f32(o.coat_weight)
+    w.f32(o.coat_roughness)
+    w.f32x3(o.volume_absorption_color)
+    w.f32(o.volume_absorption_density)
+    w.f32x3(o.volume_scatter_color)
+    w.f32(o.volume_scatter_density)
+    w.f32(o.volume_anisotropy)
+    w.f32(o.specular)
+    w.f32(o.subsurface)
+    w.f32(o.micro_ripple_scale)
+    w.f32(o.micro_ripple_strength)
+    w.f32(o.foam_strength)
+    w.f32(o.clear_fraction)
+    w.f32x3(o.clear_tint)
+    w.opt_f32(o.clear_ior)
+    w.f32x3(o.subsurface_radius)
+    w.f32(o.subsurface_scale_m)
+    w.f32(o.subsurface_anisotropy)
+    w.f32(o.coat_ior)
+    w.f32x3(o.coat_tint)
+    w.f32(o.coat_ripple_scale)
+    w.f32(o.coat_ripple_strength)
+    w.f32(o.heterogeneity_strength)
+    w.f32(o.heterogeneity_scale_m)
+    w.f32x3(o.color_deep)
+    w.f32x3(o.color_thin)
+}
+
+priv fn SqHash.write_gas_config(mut w: SqHash, g: ba_fluid_gpu.config.GasConfig) {
+    w.str(ba_fluid_gpu.config.GasPreset.name(g.preset))
+    w.f32(g.buoyancy_alpha)
+    w.f32(g.buoyancy_beta)
+    w.f32(g.ambient_temp_k)
+    w.f32(g.vorticity)
+    w.f32(g.density_dissipation)
+    w.f32(g.temp_cooling)
+    w.f32(g.radiative_cooling)
+    w.f32(g.fuel_dissipation)
+    w.f32(g.flame_dissipation)
+    w.f32(g.ignition_temp_k)
+    w.f32(g.burn_rate)
+    w.f32(g.heat_release_k)
+    w.f32(g.soot_rate)
+    w.f32(g.expansion_rate)
+    w.f32(g.velocity_damping)
+    w.u32(g.pressure_iters)
+    w.f32(g.sor_omega)
+    w.bool(g.maccormack)
+}
+
+priv fn SqHash.write_meshing(mut w: SqHash, m: ba_fluid_gpu.config.MeshingConfig) {
+    w.u32(m.surface_scale)
+    w.bool(m.enabled)
+    w.bool(m.anisotropic)
+    w.f32(m.anisotropic_kr)
+    w.f32(m.particle_radius_voxels)
+    w.f32(m.iso_level)
+    w.u32(m.sdf_smoothing_iters)
+    w.u32(m.closing_iters)
+    w.bool(m.cull_interior_cavities)
+    w.bool(m.fragment_droplets)
+    w.f32(m.fragment_shape_n)
+    w.f32(m.fragment_mean_radius_ratio)
+    w.f32(m.fragment_min_radius_m)
+    w.f32(m.fragment_cv_tol)
+    w.u32(m.taubin_iters)
+    w.f32(m.simplify_error_voxels)
+    w.u32(m.max_vertices)
+    w.u32(m.max_triangles)
+    w.bool(m.smooth_normals)
+}
+
+priv fn SqHash.write_memory_budget(mut w: SqHash, b: ba_fluid_gpu.config.MemoryBudgetConfig) {
+    w.u64(b.max_vram_bytes)
+    w.u32(b.max_sparse_bricks)
+}
+
+priv fn SqHash.write_dry_witness(mut w: SqHash, d: ba_fluid_gpu.config.DryWitness) {
+    w.f32x3(d.min)
+    w.f32x3(d.max)
+    w.u32(d.through)
+}
+
+priv fn SqHash.write_transform(mut w: SqHash, t: ba_fluid_gpu.transform.DomainTransform) {
+    w.f32x3(t.origin)
+    w.f32x4(t.rotation)
+}
+
+priv fn SqHash.write_window(mut w: SqHash, c: ba_fluid_gpu.config.WindowConfig) {
+    w.bool(c.enabled)
+    w.u64(c.keyframes.len())
+    for k in c.keyframes {
+        w.i32(k.frame)
+        w.f32x3(k.center)
+    }
+    w.f32x3(c.anchor_offset)
+    w.u32(c.sponge_cells)
+    w.f32(c.sponge_strength)
+    w.bool(c.outflow_only)
+}
+
+priv fn SqHash.write_nested(mut w: SqHash, n: ba_fluid_gpu.config.NestedConfig) {
+    w.bool(n.enabled)
+    w.u32(n.band_cells)
+    w.f32(n.relax_rate)
+    w.u32(n.particles_per_cell)
+    w.opt_str(n.parent_dir)
+    w.opt_str(n.export_dir)
+}
+
+priv fn SqHash.write_domain(mut w: SqHash, d: ba_fluid_gpu.config.DomainConfig) {
+    w.str(ba_fluid_gpu.config.SolverMode.name(d.mode))
+    w.u32x3(d.resolution)
+    w.f32x3(d.domain_min)
+    w.f32x3(d.domain_max)
+    w.f32x3(d.gravity)
+    w.f32x3(d.wind)
+    w.f32(d.vortex_strength)
+    w.f32(d.fps)
+    w.f32(d.time_scale)
+    w.f32(d.cfl)
+    w.u32(d.min_substeps)
+    w.u32(d.max_substeps)
+    w.f32(d.max_speed)
+    w.u64(d.seed)
+    w.write_boundaries(d.boundaries)
+    w.write_liquid_config(d.liquid)
+    match d.optics {
+        .Some(o) => {
+            w.u8(1u8)
+            w.write_optics(o)
+        }
+        .None => w.u8(0u8)
+    }
+    w.write_gas_config(d.gas)
+    w.write_meshing(d.meshing)
+    w.write_memory_budget(d.memory_budget)
+    match d.dry_witness {
+        .Some(x) => {
+            w.u8(1u8)
+            w.write_dry_witness(x)
+        }
+        .None => w.u8(0u8)
+    }
+    w.write_transform(d.transform)
+    w.write_window(d.window)
+    w.write_nested(d.nested)
+}
+
+priv fn SqHash.write_pool(mut w: SqHash, p: ba_fluid_gpu.capillary.Pool) {
+    w.f32x2(p.center)
+    w.f32x2(p.radii)
+    w.opt_f32(p.depth_m)
+}
+
+priv fn SqHash.write_grout(mut w: SqHash, g: ba_fluid_gpu.capillary.Grout) {
+    w.f32x2(g.spacing)
+    w.f32x2(g.offset)
+    w.f32(g.width_m)
+    w.f32(g.depth_m)
+}
+
+priv fn SqHash.write_capillary_drop(mut w: SqHash, d: ba_fluid_gpu.capillary.Drop) {
+    w.u32(d.frame)
+    w.f32x2(d.center)
+    w.f32(d.radius_m)
+    w.f32(d.impulse_m_s)
+    w.f32(d.volume_ml)
+}
+
+priv fn SqHash.write_rain(mut w: SqHash, r: ba_fluid_gpu.capillary.Rain) {
+    w.f32(r.rate_mm_hr)
+    w.opt_f32(r.total_depth_mm)
+    w.f32(r.drop_radius_m)
+    w.u64(r.seed)
+    w.u32(r.start_frame)
+    w.u32(r.end_frame)
+}
+
+priv fn SqHash.write_capillary(mut w: SqHash, c: ba_fluid_gpu.capillary.CapillaryConfig) {
+    match c.pool {
+        .Some(p) => {
+            w.u8(1u8)
+            w.write_pool(p)
+        }
+        .None => w.u8(0u8)
+    }
+    match c.grout {
+        .Some(g) => {
+            w.u8(1u8)
+            w.write_grout(g)
+        }
+        .None => w.u8(0u8)
+    }
+    w.f32_vec(c.bed.view_of())
+    w.u64(c.drops.len())
+    for d in c.drops {
+        w.write_capillary_drop(d)
+    }
+    match c.rain {
+        .Some(r) => {
+            w.u8(1u8)
+            w.write_rain(r)
+        }
+        .None => w.u8(0u8)
+    }
+    w.opt_f32(c.local_depth_m)
+    w.opt_str(c.driver)
+    w.f32(c.sigma_n_m)
+    w.f32(c.density_kg_m3)
+    w.f32(c.depth_m)
+    w.f32(c.damping_s)
+    w.f32(c.viscosity)
+    w.f32(c.yield_pa)
+    w.f32(c.wake_gain)
+}
+
+priv fn SqHash.write_thin_film(mut w: SqHash, f: ba_fluid_gpu.thin_film.ThinFilmConfig) {
+    match f.capillary {
+        .Some(cap) => {
+            w.u8(1u8)
+            w.write_capillary(cap)
+        }
+        .None => w.u8(0u8)
+    }
+    w.u32x2(f.resolution)
+    w.f32x3(f.origin)
+    w.f32x3(f.tangent_u)
+    w.f32x3(f.tangent_v)
+    w.f32(f.width_m)
+    w.f32(f.height_m)
+    w.f32(f.density)
+    w.f32(f.viscosity)
+    w.f32(f.surface_tension)
+    w.f32(f.slip_length)
+    w.f32(f.contact_angle_deg)
+    w.f32(f.hysteresis_pa)
+    w.f32(f.yield_stress)
+    w.f32(f.heterogeneity)
+    w.f32x3(f.gravity)
+    w.f32(f.absorption_rate)
+    w.f32(f.capture_band_m)
+    w.bool(f.open_bottom)
+    w.u32(f.substeps_per_frame)
+}
+
+priv fn SqHash.write_sink(mut w: SqHash, s: ba_fluid_gpu.shallow_water.Sink) {
+    w.f32x2(s.center)
+    w.f32(s.radius_m)
+    w.opt_f32(s.rate_m_s)
+}
+
+priv fn SqHash.write_shallow_water(mut w: SqHash, c: ba_fluid_gpu.shallow_water.ShallowWaterConfig) {
+    match c.capillary {
+        .Some(cap) => {
+            w.u8(1u8)
+            w.write_capillary(cap)
+        }
+        .None => w.u8(0u8)
+    }
+    w.f32_vec(c.bed.view_of())
+    w.u64(c.sinks.len())
+    for s in c.sinks {
+        w.write_sink(s)
+    }
+    w.u32(c.warmup_steps)
+    w.u32x2(c.resolution)
+    w.f32x2(c.origin_xy)
+    w.f32x2(c.size_xy)
+    w.f32(c.base_depth_m)
+    w.f32(c.surface_z)
+    w.f32(c.gravity)
+    w.f32(c.drag_rate)
+    w.opt_f32(c.manning_n)
+    match c.transport {
+        .Some(t) => {
+            w.u8(1u8)
+            w.str(sq_transport_name(t))
+        }
+        .None => w.u8(0u8)
+    }
+    w.bool(c.sponge_border)
+    w.f32(c.sponge_strength)
+    w.u32(c.substeps_per_frame)
+}
+
+priv fn SqHash.write_phase(mut w: SqHash, p: ba_fluid_gpu.phase.PhaseConfig) {
+    w.opt_str(p.preset)
+    w.opt_f32x3(p.color)
+    w.opt_f32x3(p.absorption)
+    w.opt_f32(p.roughness)
+    w.opt_f32(p.subsurface)
+    w.opt_f32(p.ior)
+    w.opt_f32(p.transmission_weight)
+    w.opt_f32(p.rest_density)
+    w.opt_f32(p.viscosity)
+    w.opt_f32(p.viscosity_zero)
+    w.opt_f32(p.viscosity_inf)
+    w.opt_f32(p.relaxation_s)
+    w.opt_f32(p.shear_thinning_index)
+    w.opt_f32(p.yield_stress)
+    w.opt_f32(p.surface_tension)
+    w.opt_f32(p.mixing_rate)
+}
+
+priv fn SqHash.write_emitter_keyframe(mut w: SqHash, k: ba_fluid_gpu.emitter.EmitterKeyframe) {
+    w.i32(k.frame)
+    w.opt_f32x3(k.origin)
+    w.opt_f32x3(k.direction)
+    w.opt_f32(k.radius)
+    w.opt_f32(k.speed)
+    w.opt_f32x3(k.initial_velocity)
+    w.opt_f32(k.spread)
+    w.opt_f32(k.turbulence)
+    w.opt_f32(k.turbulence_scale)
+}
+
+priv fn SqHash.write_liquid_emitter_shape(mut w: SqHash, s: ba_fluid_gpu.emitter.LiquidEmitterShape) {
+    match s {
+        .Sphere { center, radius } => {
+            w.u8(0u8)
+            w.f32x3(center)
+            w.f32(radius)
+        }
+        .Box { min, max } => {
+            w.u8(1u8)
+            w.f32x3(min)
+            w.f32x3(max)
+        }
+        .Cylinder { center, radius, height } => {
+            w.u8(2u8)
+            w.f32x3(center)
+            w.f32(radius)
+            w.f32(height)
+        }
+        .Jet { origin, direction, radius } => {
+            w.u8(3u8)
+            w.f32x3(origin)
+            w.f32x3(direction)
+            w.f32(radius)
+        }
+        .CrownRing { center, major_radius, tube_radius, outward_speed, upward_speed } => {
+            w.u8(4u8)
+            w.f32x3(center)
+            w.f32(major_radius)
+            w.f32(tube_radius)
+            w.f32(outward_speed)
+            w.f32(upward_speed)
+        }
+        .WallSplat { origin, target_normal, radius, speed, spread_angle_rad } => {
+            w.u8(5u8)
+            w.f32x3(origin)
+            w.f32x3(target_normal)
+            w.f32(radius)
+            w.f32(speed)
+            w.f32(spread_angle_rad)
+        }
+        .MeshSurface { vertices, triangles } => {
+            w.u8(6u8)
+            w.u64(vertices.len())
+            for v in vertices {
+                w.f32x3(v)
+            }
+            w.u64(triangles.len())
+            for t in triangles {
+                w.u32x3(t)
+            }
+        }
+    }
+}
+
+priv fn SqHash.write_liquid_emitter(mut w: SqHash, e: ba_fluid_gpu.emitter.LiquidEmitter) {
+    w.u64(e.keyframes.len())
+    for k in e.keyframes {
+        w.write_emitter_keyframe(k)
+    }
+    match e.phase {
+        .Some(p) => {
+            w.u8(1u8)
+            w.write_phase(p)
+        }
+        .None => w.u8(0u8)
+    }
+    w.str(e.id)
+    w.write_liquid_emitter_shape(e.shape)
+    w.f32x3(e.initial_velocity)
+    w.bool(e.continuous)
+    w.u32(e.particles_per_cell)
+    w.u32(e.start_frame)
+    w.opt_u32(e.end_frame)
+    w.f32(e.jitter)
+    w.bool(e.enabled)
+}
+
+priv fn SqHash.write_gas_emitter_shape(mut w: SqHash, s: ba_fluid_gpu.emitter.GasEmitterShape) {
+    match s {
+        .Sphere { center, radius } => {
+            w.u8(0u8)
+            w.f32x3(center)
+            w.f32(radius)
+        }
+        .Box { center, half_extents } => {
+            w.u8(1u8)
+            w.f32x3(center)
+            w.f32x3(half_extents)
+        }
+        .Cylinder { center, radius, half_height } => {
+            w.u8(2u8)
+            w.f32x3(center)
+            w.f32(radius)
+            w.f32(half_height)
+        }
+        .Jet { origin, direction, radius } => {
+            w.u8(3u8)
+            w.f32x3(origin)
+            w.f32x3(direction)
+            w.f32(radius)
+        }
+    }
+}
+
+priv fn SqHash.write_gas_emitter(mut w: SqHash, e: ba_fluid_gpu.emitter.GasEmitter) {
+    w.str(e.id)
+    w.write_gas_emitter_shape(e.shape)
+    w.f32(e.density)
+    w.f32(e.temperature_k)
+    w.f32(e.fuel)
+    w.f32(e.speed)
+    w.f32(e.emission_rate)
+    w.u32(e.start_frame)
+    w.opt_u32(e.end_frame)
+    w.bool(e.enabled)
+}
+
+priv fn SqHash.write_triangle_mesh(mut w: SqHash, m: ba_fluid_gpu.collider.TriangleMeshData) {
+    w.u64(m.vertices.len())
+    for v in m.vertices {
+        w.f32x3(v)
+    }
+    w.u64(m.triangles.len())
+    for t in m.triangles {
+        w.u32x3(t)
+    }
+}
+
+priv fn SqHash.write_deforming_mesh(mut w: SqHash, m: ba_fluid_gpu.collider.deforming.DeformingMeshData) {
+    w.u64(m.triangles.len())
+    for t in m.triangles {
+        w.u32x3(t)
+    }
+    w.u64(m.frames.len())
+    for f in m.frames {
+        w.i32(f.frame)
+        w.u64(f.vertices.len())
+        for v in f.vertices {
+            w.f32x3(v)
+        }
+    }
+}
+
+priv fn SqHash.write_collider_shape(mut w: SqHash, s: ba_fluid_gpu.collider.ColliderShape) {
+    match s {
+        .Plane { normal, offset } => {
+            w.u8(0u8)
+            w.f32x3(normal)
+            w.f32(offset)
+        }
+        .Box { center, half_extents } => {
+            w.u8(1u8)
+            w.f32x3(center)
+            w.f32x3(half_extents)
+        }
+        .Sphere { center, radius } => {
+            w.u8(2u8)
+            w.f32x3(center)
+            w.f32(radius)
+        }
+        .Capsule { a, b, radius } => {
+            w.u8(3u8)
+            w.f32x3(a)
+            w.f32x3(b)
+            w.f32(radius)
+        }
+        .Cylinder { center, radius, half_height } => {
+            w.u8(4u8)
+            w.f32x3(center)
+            w.f32(radius)
+            w.f32(half_height)
+        }
+        .TriangleMesh(mesh) => {
+            w.u8(5u8)
+            w.write_triangle_mesh(mesh)
+        }
+        .DeformingMesh(mesh) => {
+            w.u8(6u8)
+            w.write_deforming_mesh(mesh)
+        }
+    }
+}
+
+priv fn SqHash.write_collider(mut w: SqHash, c: ba_fluid_gpu.collider.Collider) {
+    w.str(c.id)
+    w.write_collider_shape(c.shape)
+    w.f32x3(c.linear_velocity)
+    w.f32x3(c.angular_velocity)
+    w.u64(c.keyframes.len())
+    for k in c.keyframes {
+        w.i32(k.frame)
+        w.f32x3(k.translation)
+        w.f32x4(k.rotation)
+    }
+    w.opt_f32x3(c.pivot)
+    w.bool(c.sticky)
+    w.opt_f32(c.friction_override)
+    w.opt_f32(c.adhesion_override)
+    w.bool(c.enabled)
+}
+
+priv fn SqHash.write_chart(mut w: SqHash, c: ba_fluid_gpu.wetting.Chart) {
+    w.str(ba_fluid_gpu.wetting.Chart.to_json_str(c))
+    w.u64(c.source_faces.len())
+    for f in c.source_faces {
+        w.u32(f)
+    }
+}
+
+priv fn SqHash.write_output(mut w: SqHash, o: Output) {
+    match o.layers.clone() {
+        .Some(items) => {
+            w.u8(1u8)
+            w.u64(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                w.str(Layer.name(items[i]))
+                i += 1u64
+            }
+        }
+        .None => w.u8(0u8)
+    }
+    w.u32(o.preroll)
+    w.u32(o.stride)
+    w.bool(o.include_velocity)
+    w.bool(o.no_mesh)
+    match o.sidecar {
+        .Some(k) => {
+            w.u8(1u8)
+            w.str(Sidecar.name(k))
+        }
+        .None => w.u8(0u8)
+    }
+    w.str(ba_fluid_gpu.config.CacheCompression.name(o.compression))
+    w.str(sq_playback_name(o.playback))
+}
+
+priv fn sq_recipe_digest(
+    domain: ba_fluid_gpu.config.DomainConfig,
+    liquid_emitters: [ba_fluid_gpu.emitter.LiquidEmitter],
+    gas_emitters: [ba_fluid_gpu.emitter.GasEmitter],
+    obstacles: [ba_fluid_gpu.collider.Collider],
+    receivers: [ba_fluid_gpu.wetting.Chart],
+    thin_film: Option<ba_fluid_gpu.thin_film.ThinFilmConfig>,
+    shallow_water: Option<ba_fluid_gpu.shallow_water.ShallowWaterConfig>,
+    start: u32,
+    end: u32,
+    output: Output,
+    sheet_only: bool,
+    mixed: bool,
+    phase_sss: bool,
+    foam: Option<ba_fluid_gpu.config.FoamConfig>,
+) -> str {
+    let w = SqHash.new()
+    w.str("ba-fluid-recipe-v9")
+    w.u32(VERSION)
+    w.write_domain(domain)
+    w.u64(liquid_emitters.len())
+    for e in liquid_emitters {
+        w.write_liquid_emitter(e)
+    }
+    w.u64(gas_emitters.len())
+    for e in gas_emitters {
+        w.write_gas_emitter(e)
+    }
+    w.u64(obstacles.len())
+    for o in obstacles {
+        w.write_collider(o)
+    }
+    w.u64(receivers.len())
+    for c in receivers {
+        w.write_chart(c)
+    }
+    match thin_film {
+        .Some(f) => {
+            w.u8(1u8)
+            w.write_thin_film(f)
+        }
+        .None => w.u8(0u8)
+    }
+    match shallow_water {
+        .Some(c) => {
+            w.u8(1u8)
+            w.write_shallow_water(c)
+        }
+        .None => w.u8(0u8)
+    }
+    w.u32(start)
+    w.u32(end)
+    w.write_output(output)
+    w.bool(sheet_only)
+    w.bool(mixed)
+    w.bool(phase_sss)
+    match foam {
+        .Some(f) => {
+            w.u8(1u8)
+            w.write_foam(f)
+        }
+        .None => w.u8(0u8)
+    }
+    let terrain_tag = false
+    match shallow_water {
+        .Some(c) => {
+            match c.capillary {
+                .Some(cap) => {
+                    if ba_fluid_gpu.capillary.CapillaryConfig.head_filled_pool(cap, c.bed.view_of()) {
+                        terrain_tag = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if !terrain_tag {
+        match thin_film {
+            .Some(f) => {
+                match f.capillary {
+                    .Some(cap) => {
+                        let empty_bed: Vec<f32> = []
+                        if ba_fluid_gpu.capillary.CapillaryConfig.head_filled_pool(cap, empty_bed.view_of()) {
+                            terrain_tag = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if terrain_tag {
+        w.str("terrain-pool:head-minus-bed:v1")
+    }
+    w.finish()
+}
+
+pub fn Sequence.new(
+    domain: ba_fluid_gpu.config.DomainConfig,
+    thin_film: Option<ba_fluid_gpu.thin_film.ThinFilmConfig>,
+    shallow_water: Option<ba_fluid_gpu.shallow_water.ShallowWaterConfig>,
+    receivers: Vec<ba_fluid_gpu.wetting.Chart>,
+    start: u32,
+    end: u32,
+    output: Output,
+    liquid_emitters: [ba_fluid_gpu.emitter.LiquidEmitter],
+    gas_emitters: [ba_fluid_gpu.emitter.GasEmitter],
+    obstacles: [ba_fluid_gpu.collider.Collider],
+    sheet_only: bool = false,
+) -> Sequence fails { ba_fluid_gpu.FluidError } {
+    let palette = ba_fluid_gpu.phase.Palette.new(domain, liquid_emitters)?
+    let mixed = palette.mixed()
+    let phase_sss = palette.phase_sss
+    let active_receivers: Vec<ba_fluid_gpu.wetting.Chart> = if sheet_only {
+        Vec.new<ba_fluid_gpu.wetting.Chart>()
+    } else {
+        receivers.clone()
+    }
+    let foam_opt: Option<ba_fluid_gpu.config.FoamConfig> = if domain.liquid.uses_foam() {
+        .Some(domain.liquid.foam)
+    } else {
+        .None
+    }
+    let embedded = domain.liquid.uses_whitewater() && foam_opt is .None && output.no_mesh
+    let layers: Vec<(Layer, Vec<Sample>)> = []
+    let selected_opt = output.layers.clone()
+    let has_selection = selected_opt is .Some(_)
+    let selected_layers: Vec<Layer> = match selected_opt {
+        .Some(items) => items
+        .None => Vec.new<Layer>()
+    }
+    let cands = all_layers()
+    let ci: u64 = 0u64
+    while ci < 6u64 {
+        let cand = cands[ci]
+        let enabled = match cand {
+            .Liquid => domain.mode != ba_fluid_gpu.config.SolverMode.Gas && !sheet_only
+            .Spray => domain.mode != ba_fluid_gpu.config.SolverMode.Gas
+                && !sheet_only
+                && domain.liquid.uses_whitewater()
+                && !output.no_mesh
+            .Wetting => !active_receivers.is_empty() && !output.no_mesh
+            .ThinFilm => (thin_film is .Some(_)) && !output.no_mesh
+            .ShallowWater => (shallow_water is .Some(_)) && !output.no_mesh
+            .Vdb => domain.mode != ba_fluid_gpu.config.SolverMode.Liquid,
+        }
+        if has_selection {
+            let wants = sq_layer_list_contains(selected_layers, cand)
+            if wants {
+                if !enabled || (output.no_mesh && cand != Layer.Vdb) {
+                    fail ba_fluid_gpu.err_config("layer '${cand.name()}' is unavailable for this solve")
+                }
+                layers.push((cand, Vec.new<Sample>()))
+            }
+        } else if enabled {
+            layers.push((cand, Vec.new<Sample>()))
+        }
+        ci += 1u64
+    }
+    if layers.is_empty() {
+        fail ba_fluid_gpu.err_config("layers must be nonempty and unique")
+    }
+    if has_selection {
+        if selected_layers.len() != layers.len() {
+            fail ba_fluid_gpu.err_config("layers must be nonempty and unique")
+        }
+    }
+    let optics: Option<ba_fluid_gpu.materials.BeerLambertLiquidShader> = .None
+    let look: Option<str> = .None
+    if domain.mode != ba_fluid_gpu.config.SolverMode.Gas {
+        let rec = ba_fluid_gpu.recipe.LiquidRecipe.from_domain(domain)
+        let shader = rec.optics.clone()
+        look = .Some(shader.name.clone())
+        optics = .Some(shader)
+    }
+    let recipe_digest = sq_recipe_digest(
+        domain,
+        liquid_emitters,
+        gas_emitters,
+        obstacles,
+        active_receivers.view_of(),
+        thin_film,
+        shallow_water,
+        start,
+        end,
+        output,
+        sheet_only,
+        mixed,
+        phase_sss,
+        foam_opt,
+    )
+    let seq = Sequence {
+        recipe: recipe_digest,
+        frame_start: start,
+        frame_end: end,
+        output: output.clone(),
+        fps: domain.fps,
+        resolution: domain.resolution,
+        domain_min: domain.domain_min,
+        domain_max: domain.domain_max,
+        thin_film: thin_film.clone(),
+        shallow_water: shallow_water.clone(),
+        binding: .None,
+        look: look,
+        optics: optics,
+        auto_material: .Some(true),
+        receivers: active_receivers.clone(),
+        mixed: mixed,
+        phase_sss: phase_sss,
+        embedded_ballistic: embedded,
+        foam: foam_opt,
+        layers: move layers,
+    }
+    let _steps = seq.steps()?
+    seq
+}
+
+pub fn Sequence.from_session(
+    mut session: ba_fluid_gpu.session.FluidSession,
+    start: u32,
+    end: u32,
+    output: Output,
+) -> Sequence fails { ba_fluid_gpu.FluidError } {
+    let domain = match session.domain() {
+        .Some(d) => d
+        .None => fail ba_fluid_gpu.err_state("missing fluid domain")
+    }
+    let film = session.film_config()
+    let water = session.water_config()
+    let sheet = session.sheet_only()
+    let wetting_selected = match output.layers.clone() {
+        .Some(items) => sq_layer_list_contains(items, Layer.Wetting)
+        .None => false
+    }
+    let loaded_charts: Vec<ba_fluid_gpu.wetting.Chart> = []
+    if wetting_selected || !sheet {
+        let charts = session.receiver_charts()?
+        loaded_charts = charts
+    }
+    let receivers: Vec<ba_fluid_gpu.wetting.Chart> = if sheet {
+        Vec.new<ba_fluid_gpu.wetting.Chart>()
+    } else {
+        loaded_charts
+    }
+    let liquid_emitters = session.liquid_emitters()
+    let gas_emitters = session.gas_emitters()
+    let obstacles = session.obstacles()
+    let seq = Sequence.new(
+        domain,
+        film,
+        water,
+        receivers,
+        start,
+        end,
+        output,
+        liquid_emitters.view_of(),
+        gas_emitters.view_of(),
+        obstacles.view_of(),
+        sheet,
+    )?
+    seq
+}
+
+
+// ---------------------------------------------------------------------------
+// Playback / seek loading (BFLD v2 + BSAT v2 only, closed watertight droplets)
+// ---------------------------------------------------------------------------
+
+priv fn droplet_mesh_counts(droplets: [ba_fluid_gpu.droplet_physics.BallisticDroplet]) -> (u64, u64) fails { ba_fluid_gpu.FluidError } {
+    let bank = ba_fluid_gpu.droplet_bank.ArchetypeBank.new()
+    let verts = 0u64
+    let tris = 0u64
+    let i: u64 = 0u64
+    while i < droplets.len() {
+        let d = droplets[i]
+        if d.r_eq > 0.0f32 {
+            let m = bank.get_or_build(d.archetype_id, 0u8)?
+            verts = ba_fluid_gpu.checked_add_u64(verts, m.positions.len(), "liquid droplet vertex count overflow")?
+            tris = ba_fluid_gpu.checked_add_u64(tris, m.indices.len() / 3u64, "liquid droplet triangle count overflow")?
+        }
+        i += 1u64
+    }
+    (verts, tris)
+}
+
+pub fn Sequence.load_liquid_parts(
+    seq: Sequence,
+    dir: str,
+    frame: u32,
+) -> ba_fluid_gpu.scalars.LiquidParts needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    if frame < seq.frame_start || frame > seq.frame_end {
+        fail invalid("not a playable liquid frame: ${frame}")
+    }
+    if seq.output.stride == 0u32 {
+        fail invalid("invalid sequence stride")
+    }
+    let idx = (frame - seq.frame_start).to_u64() / seq.output.stride.to_u64()
+    let sample = match find_sample(seq, Layer.Liquid, idx) {
+        .Some(s) => s
+        .None => fail invalid("no liquid frame ${frame}"),
+    }
+    let bytes = checked_bytes(dir, Layer.Liquid, sample)?
+    let parts = ba_fluid_gpu.export.read_bfluid_parts_bytes(bytes.view_of())?
+    if parts.frame != sample.frame {
+        fail invalid("wrong liquid frame ${parts.frame}")
+    }
+    let mesh = std.mem.replace(mut parts.mesh, ba_fluid_gpu.FluidMesh {})
+    let spheres = std.mem.replace(mut parts.ballistic_spheres, Vec.new<ba_fluid_gpu.BallisticSphere>())
+    let droplets = std.mem.replace(mut parts.droplets, Vec.new<ba_fluid_gpu.droplet_physics.BallisticDroplet>())
+    let transform = parts.transform
+    if !spheres.is_empty() && !droplets.is_empty() {
+        fail invalid("BFLD v2 frame ${frame} stores both ballistic spheres and droplets")
+    }
+    if seq.output.no_mesh {
+        if sample.vertices != 0u64 || sample.triangles != 0u64 {
+            fail invalid("wrong topology in liquid frame ${frame}")
+        }
+        return ba_fluid_gpu.scalars.LiquidParts {
+            surface: ba_fluid_gpu.Surface {},
+            spheres: [],
+            sphere_scalars: [],
+            transform: transform,
+            droplets: [],
+            droplet_scalars: [],
+        }
+    }
+    let mc_verts = mesh.positions.len()
+    let mc_tris = mesh.indices.len() / 3u64
+    if !spheres.is_empty() {
+        let sphere_count = spheres.len()
+        let sphere_verts = ba_fluid_gpu.checked_mul_u64(
+            sphere_count,
+            ba_fluid_gpu.export.BALLISTIC_SPHERE_VERTICES,
+            "liquid vertex count overflow",
+        )?
+        let expanded_verts = ba_fluid_gpu.checked_add_u64(mc_verts, sphere_verts, "liquid vertex count overflow")?
+        let sphere_tris = ba_fluid_gpu.checked_mul_u64(
+            sphere_count,
+            ba_fluid_gpu.export.BALLISTIC_SPHERE_TRIANGLES,
+            "liquid triangle count overflow",
+        )?
+        let expanded_tris = ba_fluid_gpu.checked_add_u64(mc_tris, sphere_tris, "liquid triangle count overflow")?
+        if sample.vertices != expanded_verts || sample.triangles != expanded_tris {
+            fail invalid("wrong topology in liquid frame ${frame}")
+        }
+        let mc_scalars: Vec<ba_fluid_gpu.PointField> = []
+        let sphere_scalars: Vec<ba_fluid_gpu.PointField> = []
+        match checked_scalar_bytes(seq, dir, Layer.Liquid, sample)? {
+            .Some(sbytes) => {
+                let decoded = ba_fluid_gpu.scalars.decode_liquid_scalars(
+                    sbytes.view_of(),
+                    sample.frame,
+                    mc_verts,
+                    sphere_count,
+                    false,
+                )?
+                let cols = decoded.0
+                let stored = decoded.1
+                let compact = ba_fluid_gpu.checked_add_u64(mc_verts, sphere_count, "liquid scalar count overflow")?
+                let tail = ba_fluid_gpu.checked_mul_u64(
+                    sphere_count,
+                    ba_fluid_gpu.scalars.DROPLET_VERTICES,
+                    "liquid scalar count overflow",
+                )?
+                let expanded_rows = ba_fluid_gpu.checked_add_u64(mc_verts, tail, "liquid scalar count overflow")?
+                if stored == expanded_rows && stored != compact {
+                    ba_fluid_gpu.scalars.collapse_sphere_scalars(
+                        mut cols,
+                        mc_verts,
+                        sphere_count,
+                        ba_fluid_gpu.config.CacheCompression.VisuallyLossless,
+                    )?
+                }
+                let ci: u64 = 0u64
+                while ci < cols.len() {
+                    let name = cols[ci].name.clone()
+                    let vals = std.mem.replace(mut cols[ci].values, Vec.new<f32>())
+                    if vals.len() != compact {
+                        fail invalid("liquid scalar cache has ${vals.len()} entries, expected ${compact}")
+                    }
+                    let mc_vals = Vec.with_capacity<f32>(mc_verts)
+                    let mi: u64 = 0u64
+                    while mi < mc_verts {
+                        mc_vals.push(vals[mi])
+                        mi += 1u64
+                    }
+                    let sp_vals = Vec.with_capacity<f32>(sphere_count)
+                    let si: u64 = 0u64
+                    while si < sphere_count {
+                        sp_vals.push(vals[mc_verts + si])
+                        si += 1u64
+                    }
+                    mc_scalars.push(ba_fluid_gpu.PointField { name: name.clone(), values: move mc_vals })
+                    sphere_scalars.push(ba_fluid_gpu.PointField { name: name, values: move sp_vals })
+                    ci += 1u64
+                }
+            }
+            .None => {}
+        }
+        return ba_fluid_gpu.scalars.LiquidParts {
+            surface: ba_fluid_gpu.Surface { mesh: move mesh, scalars: move mc_scalars },
+            spheres: move spheres,
+            sphere_scalars: move sphere_scalars,
+            transform: transform,
+            droplets: [],
+            droplet_scalars: [],
+        }
+    }
+    let drop_count = droplets.len()
+    let counts = droplet_mesh_counts(droplets.view_of())?
+    let expanded_verts = ba_fluid_gpu.checked_add_u64(mc_verts, counts.0, "liquid vertex count overflow")?
+    let expanded_tris = ba_fluid_gpu.checked_add_u64(mc_tris, counts.1, "liquid triangle count overflow")?
+    if sample.vertices != expanded_verts || sample.triangles != expanded_tris {
+        fail invalid("wrong topology in liquid frame ${frame}")
+    }
+    let mc_scalars: Vec<ba_fluid_gpu.PointField> = []
+    let drop_scalars: Vec<ba_fluid_gpu.PointField> = []
+    match checked_scalar_bytes(seq, dir, Layer.Liquid, sample)? {
+        .Some(sbytes) => {
+            if drop_count == 0u64 {
+                let decoded = ba_fluid_gpu.scalars.decode_liquid_scalars(
+                    sbytes.view_of(),
+                    sample.frame,
+                    mc_verts,
+                    0u64,
+                    false,
+                )?
+                mc_scalars = decoded.0
+            } else {
+                let decoded = ba_fluid_gpu.scalars.decode_liquid_scalars(
+                    sbytes.view_of(),
+                    sample.frame,
+                    mc_verts,
+                    drop_count,
+                    false,
+                )?
+                let cols = decoded.0
+                let stored = decoded.1
+                let compact = ba_fluid_gpu.checked_add_u64(mc_verts, drop_count, "liquid scalar count overflow")?
+                let tail = ba_fluid_gpu.checked_mul_u64(
+                    drop_count,
+                    ba_fluid_gpu.scalars.DROPLET_VERTICES,
+                    "liquid scalar count overflow",
+                )?
+                let expanded_rows = ba_fluid_gpu.checked_add_u64(mc_verts, tail, "liquid scalar count overflow")?
+                if stored == expanded_rows && stored != compact {
+                    ba_fluid_gpu.scalars.collapse_sphere_scalars(
+                        mut cols,
+                        mc_verts,
+                        drop_count,
+                        ba_fluid_gpu.config.CacheCompression.VisuallyLossless,
+                    )?
+                }
+                let ci: u64 = 0u64
+                while ci < cols.len() {
+                    let name = cols[ci].name.clone()
+                    let vals = std.mem.replace(mut cols[ci].values, Vec.new<f32>())
+                    if vals.len() != compact {
+                        fail invalid("liquid scalar cache has ${vals.len()} entries, expected ${compact}")
+                    }
+                    let mc_vals = Vec.with_capacity<f32>(mc_verts)
+                    let mi: u64 = 0u64
+                    while mi < mc_verts {
+                        mc_vals.push(vals[mi])
+                        mi += 1u64
+                    }
+                    let drop_vals = Vec.with_capacity<f32>(drop_count)
+                    let di: u64 = 0u64
+                    while di < drop_count {
+                        drop_vals.push(vals[mc_verts + di])
+                        di += 1u64
+                    }
+                    mc_scalars.push(ba_fluid_gpu.PointField { name: name.clone(), values: move mc_vals })
+                    drop_scalars.push(ba_fluid_gpu.PointField { name: name, values: move drop_vals })
+                    ci += 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    ba_fluid_gpu.scalars.LiquidParts {
+        surface: ba_fluid_gpu.Surface { mesh: move mesh, scalars: move mc_scalars },
+        spheres: [],
+        sphere_scalars: [],
+        transform: transform,
+        droplets: move droplets,
+        droplet_scalars: move drop_scalars,
+    }
+}
+
+pub fn Sequence.load_liquid_bainst01(
+    seq: Sequence,
+    dir: str,
+    frame: u32,
+    owner_tag: str,
+    lod_mode: ba_fluid_gpu.bainst.LodMode,
+) -> (ba_fluid_gpu.Surface, Vec<ba_fluid_gpu.bainst.DropletInstanceBucket>) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let parts = seq.load_liquid_parts(dir, frame)?
+    let surface = std.mem.replace(mut parts.surface, ba_fluid_gpu.Surface {})
+    let spheres = std.mem.replace(mut parts.spheres, Vec.new<ba_fluid_gpu.BallisticSphere>())
+    let sphere_scalars = std.mem.replace(mut parts.sphere_scalars, Vec.new<ba_fluid_gpu.PointField>())
+    let droplets = std.mem.replace(mut parts.droplets, Vec.new<ba_fluid_gpu.droplet_physics.BallisticDroplet>())
+    let dscalars = std.mem.replace(mut parts.droplet_scalars, Vec.new<ba_fluid_gpu.PointField>())
+    if !spheres.is_empty() {
+        let converted = Vec.with_capacity<ba_fluid_gpu.droplet_physics.BallisticDroplet>(spheres.len())
+        let si: u64 = 0u64
+        while si < spheres.len() {
+            converted.push(ba_fluid_gpu.droplet_physics.BallisticDroplet.from_sphere(spheres[si], si.to_u32()))
+            si += 1u64
+        }
+        let buckets = ba_fluid_gpu.bainst.emit_droplet_bainst01(
+            owner_tag,
+            converted.view_of(),
+            sphere_scalars.view_of(),
+            lod_mode,
+        )?
+        return (move surface, move buckets)
+    }
+    let buckets = ba_fluid_gpu.bainst.emit_droplet_bainst01(
+        owner_tag,
+        droplets.view_of(),
+        dscalars.view_of(),
+        lod_mode,
+    )?
+    (move surface, move buckets)
+}
+
+priv fn load_spray_source(
+    seq: Sequence,
+    dir: str,
+    frame: u32,
+) -> (Vec<ba_fluid_gpu.GpuWhitewater>, Vec<ba_fluid_gpu.PointField>, Sample, bool) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    if frame < seq.frame_start || frame > seq.frame_end {
+        fail invalid("not a playable spray frame: ${frame}")
+    }
+    if seq.output.stride == 0u32 {
+        fail invalid("invalid sequence stride")
+    }
+    let idx = (frame - seq.frame_start).to_u64() / seq.output.stride.to_u64()
+    let embedded = seq.embedded_spray()
+    let source = if embedded { Layer.Liquid } else { Layer.Spray }
+    let sample = match find_sample(seq, source, idx) {
+        .Some(s) => s
+        .None => fail invalid("no spray frame ${frame}"),
+    }
+    let bytes = checked_bytes(dir, source, sample)?
+    let parts = ba_fluid_gpu.export.read_bfluid_parts_bytes(bytes.view_of())?
+    if parts.frame != sample.frame {
+        fail invalid("wrong liquid frame ${parts.frame}")
+    }
+    let points = std.mem.replace(mut parts.whitewater, Vec.new<ba_fluid_gpu.GpuWhitewater>())
+    let drops_n = points.len()
+    let extra: Vec<ba_fluid_gpu.PointField> = []
+    if seq_drop_track(seq, source) {
+        match checked_scalar_bytes(seq, dir, source, sample)? {
+            .Some(sbytes) => {
+                let decoded = ba_fluid_gpu.scalars.decode_drop_scalars(sbytes.view_of(), sample.frame, drops_n)?
+                extra = decoded.0
+            }
+            .None => {}
+        }
+    }
+    (move points, move extra, move sample, embedded)
+}
+
+pub fn Sequence.load_spray_droplets(
+    seq: Sequence,
+    dir: str,
+    frame: u32,
+    sigma: f32,
+) -> Vec<ba_fluid_gpu.droplet_physics.BallisticDroplet> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(sigma) || sigma <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("spray droplet surface tension sigma must be finite and positive")
+    }
+    let loaded = load_spray_source(seq, dir, frame)?
+    let points = loaded.0
+    let extra = loaded.1
+    let film_vals = match sq_find_column(extra.view_of(), "film_radius") {
+        .Some(c) => c
+        .None => Vec.new<f32>(),
+    }
+    let wall_vals = match sq_find_column(extra.view_of(), "wall_limit") {
+        .Some(c) => c
+        .None => Vec.new<f32>(),
+    }
+    let droplets = Vec.with_capacity<ba_fluid_gpu.droplet_physics.BallisticDroplet>(points.len())
+    let i: u64 = 0u64
+    while i < points.len() {
+        let w = points[i]
+        let meta0 = w.meta[0]
+        let life = w.pos_life[3]
+        if meta0 <= 0.0f32 || life <= 0.0f32 || life > w.meta[1] + 1.0e-5f32 {
+            fail invalid("invalid spray radius or lifetime")
+        }
+        let kind = w.vel_kind[3]
+        let radius = meta0
+        if kind == 1.0f32 && i < film_vals.len() {
+            let fr = film_vals[i]
+            if fr > 0.0f32 {
+                radius = fr
+            }
+        }
+        let cap = std.f32.MAX
+        if i < wall_vals.len() {
+            cap = wall_vals[i]
+        }
+        let velocity: [f32; 3] = [w.vel_kind[0], w.vel_kind[1], w.vel_kind[2]]
+        let speed = ba_fluid_gpu.v3_len(velocity)
+        let axes = ba_fluid_gpu.scalars.droplet_axes_for_sigma(radius, kind, speed, cap, sigma)
+        let cap_pos = std.f32.max(cap, 0.0f32)
+        let r_eff = std.f32.min(radius, cap_pos)
+        let sx = 1.0f32
+        let sy = 1.0f32
+        if r_eff > 0.0f32 {
+            sx = axes[0] / r_eff
+            sy = axes[1] / r_eff
+        }
+        let packed = ba_fluid_gpu.droplet_physics.try_pack_stretch_q10(sx, sy)
+        let qx = 0i16
+        let qy = 0i16
+        match packed {
+            .Some(pp) => {
+                qx = pp.0
+                qy = pp.1
+            }
+            .None => fail invalid("spray droplet Beard-Chuang oblate stretch is out of range"),
+        }
+        let quat = ba_fluid_gpu.droplet_physics.quat_from_z_to_dir(velocity, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        let age = std.f32.max(w.meta[1] - life, 0.0f32)
+        let drop = ba_fluid_gpu.droplet_physics.BallisticDroplet {
+            centre: [w.pos_life[0], w.pos_life[1], w.pos_life[2]],
+            velocity: velocity,
+            r_eq: r_eff,
+            orientation: ba_fluid_gpu.droplet_physics.pack_quat_smallest3(quat),
+            stretch_qx: qx,
+            stretch_qy: qy,
+            archetype_id: 0u8,
+            flags: 0u8,
+            osc_phase: 0u16,
+            osc_amp_f16: 0u16,
+            age_f16: std.f16.to_bits(std.f32.to_f16(age)),
+            id: i.to_u32(),
+        }
+        droplets.push(drop)
+        i += 1u64
+    }
+    move droplets
+}
+
+pub fn Sequence.load_spray_bainst01(
+    seq: Sequence,
+    dir: str,
+    frame: u32,
+    owner_tag: str,
+    lod_mode: ba_fluid_gpu.bainst.LodMode,
+    sigma: f32,
+) -> Vec<ba_fluid_gpu.bainst.DropletInstanceBucket> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(sigma) || sigma <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("spray droplet surface tension sigma must be finite and positive")
+    }
+    let loaded = load_spray_source(seq, dir, frame)?
+    let points = loaded.0
+    let extra = loaded.1
+    let film_vals = match sq_find_column(extra.view_of(), "film_radius") {
+        .Some(c) => c
+        .None => Vec.new<f32>(),
+    }
+    let wall_vals = match sq_find_column(extra.view_of(), "wall_limit") {
+        .Some(c) => c
+        .None => Vec.new<f32>(),
+    }
+    let droplets = Vec.with_capacity<ba_fluid_gpu.droplet_physics.BallisticDroplet>(points.len())
+    let radius_col = Vec.with_capacity<f32>(points.len())
+    let age_col = Vec.with_capacity<f32>(points.len())
+    let life_col = Vec.with_capacity<f32>(points.len())
+    let kind_col = Vec.with_capacity<f32>(points.len())
+    let slot_col = Vec.with_capacity<f32>(points.len())
+    let i: u64 = 0u64
+    while i < points.len() {
+        let w = points[i]
+        let meta0 = w.meta[0]
+        let life = w.pos_life[3]
+        if meta0 <= 0.0f32 || life <= 0.0f32 || life > w.meta[1] + 1.0e-5f32 {
+            fail invalid("invalid spray radius or lifetime")
+        }
+        let kind = w.vel_kind[3]
+        let radius = meta0
+        if kind == 1.0f32 && i < film_vals.len() {
+            let fr = film_vals[i]
+            if fr > 0.0f32 {
+                radius = fr
+            }
+        }
+        let cap = std.f32.MAX
+        if i < wall_vals.len() {
+            cap = wall_vals[i]
+        }
+        let velocity: [f32; 3] = [w.vel_kind[0], w.vel_kind[1], w.vel_kind[2]]
+        let speed = ba_fluid_gpu.v3_len(velocity)
+        let axes = ba_fluid_gpu.scalars.droplet_axes_for_sigma(radius, kind, speed, cap, sigma)
+        let cap_pos = std.f32.max(cap, 0.0f32)
+        let r_eff = std.f32.min(radius, cap_pos)
+        let sx = 1.0f32
+        let sy = 1.0f32
+        if r_eff > 0.0f32 {
+            sx = axes[0] / r_eff
+            sy = axes[1] / r_eff
+        }
+        let packed = ba_fluid_gpu.droplet_physics.try_pack_stretch_q10(sx, sy)
+        let qx = 0i16
+        let qy = 0i16
+        match packed {
+            .Some(pp) => {
+                qx = pp.0
+                qy = pp.1
+            }
+            .None => fail invalid("spray droplet Beard-Chuang oblate stretch is out of range"),
+        }
+        let quat = ba_fluid_gpu.droplet_physics.quat_from_z_to_dir(velocity, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        let age = std.f32.max(w.meta[1] - life, 0.0f32)
+        let drop = ba_fluid_gpu.droplet_physics.BallisticDroplet {
+            centre: [w.pos_life[0], w.pos_life[1], w.pos_life[2]],
+            velocity: velocity,
+            r_eq: r_eff,
+            orientation: ba_fluid_gpu.droplet_physics.pack_quat_smallest3(quat),
+            stretch_qx: qx,
+            stretch_qy: qy,
+            archetype_id: 0u8,
+            flags: 0u8,
+            osc_phase: 0u16,
+            osc_amp_f16: 0u16,
+            age_f16: std.f16.to_bits(std.f32.to_f16(age)),
+            id: i.to_u32(),
+        }
+        droplets.push(drop)
+        radius_col.push(meta0)
+        age_col.push(age)
+        life_col.push(w.meta[1])
+        kind_col.push(kind)
+        slot_col.push(w.meta[3])
+        i += 1u64
+    }
+    let scalars = Vec.with_capacity<ba_fluid_gpu.PointField>(8u64)
+    scalars.push(ba_fluid_gpu.PointField { name: "radius", values: move radius_col })
+    scalars.push(ba_fluid_gpu.PointField { name: "age", values: move age_col })
+    scalars.push(ba_fluid_gpu.PointField { name: "lifetime", values: move life_col })
+    scalars.push(ba_fluid_gpu.PointField { name: "kind", values: move kind_col })
+    scalars.push(ba_fluid_gpu.PointField { name: "slot", values: move slot_col })
+    let ei: u64 = 0u64
+    while ei < extra.len() {
+        let name = extra[ei].name.clone()
+        let vals = std.mem.replace(mut extra[ei].values, Vec.new<f32>())
+        scalars.push(ba_fluid_gpu.PointField { name: name, values: move vals })
+        ei += 1u64
+    }
+    let buckets = ba_fluid_gpu.bainst.emit_droplet_bainst01(
+        owner_tag,
+        droplets.view_of(),
+        scalars.view_of(),
+        lod_mode,
+    )?
+    move buckets
+}
+
+priv fn sq_find_column(cols: [ba_fluid_gpu.PointField], name: str) -> Option<Vec<f32>> {
+    let i: u64 = 0u64
+    while i < cols.len() {
+        if cols[i].name == name {
+            return .Some(cols[i].values.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn Sequence.load_surface(
+    seq: Sequence,
+    dir: str,
+    ly: Layer,
+    frame: u32,
+) -> ba_fluid_gpu.Surface needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    if frame < seq.frame_start || frame > seq.frame_end || ly == Layer.Vdb {
+        fail invalid("not a playable ${ly.name()} frame: ${frame}")
+    }
+    if ly == Layer.Liquid {
+        let parts = seq.load_liquid_parts(dir, frame)?
+        return parts.expand_to_surface()?
+    }
+    if ly == Layer.Spray {
+        let loaded = load_spray_source(seq, dir, frame)?
+        let points = loaded.0
+        let extra = loaded.1
+        let sample = loaded.2
+        let embedded = loaded.3
+        let drops_n = points.len()
+        let surface = if extra.is_empty() {
+            ba_fluid_gpu.scalars.droplets_with_limits(points, .None, .None)?
+        } else {
+            ba_fluid_gpu.scalars.spray_surface_from_whitewater(points, extra)?
+        }
+        if !embedded {
+            let expect_v = ba_fluid_gpu.checked_mul_u64(drops_n, 42u64, "spray topology count overflow")?
+            let expect_t = ba_fluid_gpu.checked_mul_u64(drops_n, 80u64, "spray topology count overflow")?
+            if sample.vertices != expect_v || sample.triangles != expect_t {
+                fail invalid("wrong topology in spray frame ${frame}")
+            }
+        }
+        return surface
+    }
+    if seq.output.stride == 0u32 {
+        fail invalid("invalid sequence stride")
+    }
+    let idx = (frame - seq.frame_start).to_u64() / seq.output.stride.to_u64()
+    let sample = match find_sample(seq, ly, idx) {
+        .Some(s) => s
+        .None => fail invalid("no ${ly.name()} frame ${frame}"),
+    }
+    let bytes = checked_bytes(dir, ly, sample)?
+    let base_header = seq_grid_header(seq, ly, sample.frame)?
+    let hdr = base_header
+    if hdr[0] == TAG_SC01 || hdr[0] == TAG_SC02 {
+        if bytes.len() >= 4u64 {
+            let stored = std.bytes.load_u32_le(bytes.view_of(), 0u64)
+            if stored == TAG_SC01 || stored == TAG_SC02 {
+                hdr[0] = stored
+            }
+        }
+    }
+    let cells = ba_fluid_gpu.scalars.decode_mseq(hdr, bytes.view_of())?
+    let surface = grid_surface_from_cells(seq, ly, hdr, cells.view_of())?
+    if surface.mesh.positions.len() != sample.vertices || surface.mesh.indices.len() / 3u64 != sample.triangles {
+        fail invalid("wrong topology in ${ly.name()} frame ${frame}")
+    }
+    surface
+}
+
+pub fn Sequence.seek_frame(
+    seq: Sequence,
+    dir: str,
+    ly: Layer,
+    frame: u32,
+) -> ba_fluid_gpu.Surface needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    seq.load_surface(dir, ly, frame)?
+}
+
+pub fn Sequence.load(
+    seq: Sequence,
+    dir: str,
+    ly: Layer,
+    frame: u32,
+) -> ba_fluid_gpu.Surface needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    seq.load_surface(dir, ly, frame)?
+}
+
+// ---------------------------------------------------------------------------
+// Summary receipts (accurate u64 byte accounting)
+// ---------------------------------------------------------------------------
+
+pub fn Sequence.file_totals(seq: Sequence) -> (u64, u64) {
+    let files = 0u64
+    let bytes_total = 0u64
+    let li: u64 = 0u64
+    while li < seq.layers.len() {
+        let samples = seq.layers[li].1.clone()
+        let si: u64 = 0u64
+        while si < samples.len() {
+            let s = samples[si].clone()
+            files = std.u64.saturating_add(files, 1u64)
+            bytes_total = std.u64.saturating_add(bytes_total, s.bytes)
+            match s.scalars.clone() {
+                .Some(c) => {
+                    files = std.u64.saturating_add(files, 1u64)
+                    bytes_total = std.u64.saturating_add(bytes_total, c.bytes)
+                }
+                .None => {}
+            }
+            match s.sidecar.clone() {
+                .Some(c) => {
+                    files = std.u64.saturating_add(files, 1u64)
+                    bytes_total = std.u64.saturating_add(bytes_total, c.bytes)
+                }
+                .None => {}
+            }
+            si += 1u64
+        }
+        li += 1u64
+    }
+    (files, bytes_total)
+}
+
+pub fn Sequence.summary(seq: Sequence) -> SequenceSummary {
+    let out = SequenceSummary {}
+    let li: u64 = 0u64
+    while li < seq.layers.len() {
+        let ly = seq.layers[li].0
+        let samples = seq.layers[li].1.clone()
+        let ls = LayerSummary {}
+        ls.frames = samples.len()
+        let si: u64 = 0u64
+        while si < samples.len() {
+            let s = samples[si].clone()
+            ls.data_bytes = std.u64.saturating_add(ls.data_bytes, s.bytes)
+            match s.scalars.clone() {
+                .Some(c) => {
+                    ls.scalar_bytes = std.u64.saturating_add(ls.scalar_bytes, c.bytes)
+                    out.files = std.u64.saturating_add(out.files, 1u64)
+                }
+                .None => {}
+            }
+            match s.sidecar.clone() {
+                .Some(c) => {
+                    ls.sidecar_bytes = std.u64.saturating_add(ls.sidecar_bytes, c.bytes)
+                    out.files = std.u64.saturating_add(out.files, 1u64)
+                }
+                .None => {}
+            }
+            out.files = std.u64.saturating_add(out.files, 1u64)
+            if s.vertices > 0u64 || ly == Layer.Vdb {
+                ls.nonempty = std.u64.saturating_add(ls.nonempty, 1u64)
+            }
+            si += 1u64
+        }
+        ls.bytes = std.u64.saturating_add(
+            std.u64.saturating_add(ls.data_bytes, ls.scalar_bytes),
+            ls.sidecar_bytes,
+        )
+        if samples.len() > 0u64 {
+            ls.first = .Some(ly.file(samples[0u64].frame))
+        }
+        ls.attributes = seq.attributes(ly)
+        if ly == Layer.Wetting {
+            ls.receivers = seq.receivers.len()
+            let ti: u64 = 0u64
+            while ti < seq.receivers.len() {
+                let res = seq.receivers[ti].resolution
+                let cells = res[0].to_u64() * res[1].to_u64()
+                ls.texels = std.u64.saturating_add(ls.texels, cells)
+                ti += 1u64
+            }
+        }
+        out.frames = std.u64.saturating_add(out.frames, ls.frames)
+        out.bytes = std.u64.saturating_add(out.bytes, ls.bytes)
+        out.data_bytes = std.u64.saturating_add(out.data_bytes, ls.data_bytes)
+        out.scalar_bytes = std.u64.saturating_add(out.scalar_bytes, ls.scalar_bytes)
+        out.sidecar_bytes = std.u64.saturating_add(out.sidecar_bytes, ls.sidecar_bytes)
+        out.layers.push((ly, move ls))
+        li += 1u64
+    }
+    out
+}
+
+priv fn sq_write_layer_summary(
+    mut w: std.json.Writer,
+    ly: Layer,
+    ls: LayerSummary,
+) {
+    w.key(ly.name())
+    w.begin_object()
+    w.field_u64("frames", ls.frames)
+    w.field_u64("bytes", ls.bytes)
+    w.field_u64("data_bytes", ls.data_bytes)
+    w.field_u64("scalar_bytes", ls.scalar_bytes)
+    w.key("first")
+    match ls.first.clone() {
+        .Some(f) => w.str(f)
+        .None => w.null(),
+    }
+    w.key("attributes")
+    w.begin_array()
+    let ai: u64 = 0u64
+    while ai < ls.attributes.len() {
+        w.str(ls.attributes[ai])
+        ai += 1u64
+    }
+    w.end_array()
+    w.field_u64("nonempty", ls.nonempty)
+    if ls.sidecar_bytes > 0u64 {
+        w.field_u64("sidecar_bytes", ls.sidecar_bytes)
+    }
+    if ly == Layer.Wetting {
+        w.field_u64("receivers", ls.receivers)
+        w.field_u64("texels", ls.texels)
+    }
+    w.end_object()
+}
+
+/// Canonical JSON summary of every layer track matching the CLI receipt shape.
+pub fn Sequence.summary_json(seq: Sequence) -> str {
+    let sum = seq.summary()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let li: u64 = 0u64
+    while li < sum.layers.len() {
+        let ly = sum.layers[li].0
+        let ls = sum.layers[li].1.clone()
+        sq_write_layer_summary(mut w, ly, ls)
+        li += 1u64
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Frame writing (BFLD v2 + BSAT v2, canonical 48B droplets, 1x spray scalars)
+// ---------------------------------------------------------------------------
+
+priv fn sq_resolve_options(
+    seq: Sequence,
+    transform: ba_fluid_gpu.transform.DomainTransform,
+    options: Option<ba_fluid_gpu.export.BfluidWriteOptions>,
+) -> ba_fluid_gpu.export.BfluidWriteOptions {
+    let opts = match options {
+        .Some(o) => o
+        .None => ba_fluid_gpu.export.BfluidWriteOptions.default()
+    }
+    opts.compression = seq.output.compression
+    if opts.transform.is_identity() && !transform.is_identity() {
+        opts.transform = transform
+    }
+    opts
+}
+
+priv fn sq_validate_drop_fields(fields: [ba_fluid_gpu.PointField], drops: u64) fails { ba_fluid_gpu.FluidError } {
+    if fields.len() != 3u64 {
+        fail invalid("missing optical fields")
+    }
+    let k: u64 = 0u64
+    while k < 3u64 {
+        if fields[k].name != DROP_FIELDS[k] {
+            fail invalid("missing optical fields")
+        }
+        if fields[k].values.len() != drops {
+            fail invalid("spray scalar '${fields[k].name}' has ${fields[k].values.len()} entries for ${drops} drops")
+        }
+        k += 1u64
+    }
+}
+
+priv fn publish_scalars(dir: str, ly: Layer, frame: u32, encoded: Vec<u8>) -> ScalarCache needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let sname = scalar_file(ly, frame)
+    if !ba_fluid_gpu.path_is_plain_file_name(sname) {
+        fail invalid("invalid scalar cache file name '$sname'")
+    }
+    fs_write_atomic(ba_fluid_gpu.path_join(dir, sname), encoded.view_of())?
+    ScalarCache { bytes: encoded.len(), blake3: ba_fluid_gpu.blake3_bytes_hex(encoded.view_of()) }
+}
+
+priv fn write_sidecar(
+    dir: str,
+    ly: Layer,
+    frame: u32,
+    kind: Sidecar,
+    surface: ba_fluid_gpu.Surface,
+) -> SidecarCache needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let sname = ly.sidecar_file(frame, kind)
+    if !ba_fluid_gpu.path_is_plain_file_name(sname) {
+        fail invalid("invalid sidecar file name '$sname'")
+    }
+    let spath = ba_fluid_gpu.path_join(dir, sname)
+    let size = match kind {
+        .Obj => ba_fluid_gpu.export.write_obj_file(spath, surface.mesh)?
+        .Ply => ba_fluid_gpu.export.write_ply_columns(spath, surface.mesh, surface.scalars.view_of())?
+    }
+    let written = fs_read(spath)?
+    SidecarCache { bytes: size, blake3: ba_fluid_gpu.blake3_bytes_hex(written.view_of()) }
+}
+
+priv fn sq_permute_droplet_tail(
+    mut cols: Vec<ba_fluid_gpu.PointField>,
+    mc_verts: u64,
+    drop_count: u64,
+    perm: Vec<u64>,
+) fails { ba_fluid_gpu.FluidError } {
+    let compact = ba_fluid_gpu.checked_add_u64(mc_verts, drop_count, "liquid scalar count overflow")?
+    if perm.len() != drop_count {
+        fail invalid("droplet sort permutation length mismatch")
+    }
+    let ci: u64 = 0u64
+    while ci < cols.len() {
+        let old = std.mem.replace(mut cols[ci].values, Vec.new<f32>())
+        if old.len() != compact {
+            fail invalid("liquid scalar cache has ${old.len()} entries, expected ${compact}")
+        }
+        let out = Vec.with_capacity<f32>(compact)
+        let k: u64 = 0u64
+        while k < mc_verts {
+            out.push(old[k])
+            k += 1u64
+        }
+        let j: u64 = 0u64
+        while j < drop_count {
+            let src = perm[j]
+            if src >= drop_count {
+                fail invalid("droplet sort permutation index ${src} out of range")
+            }
+            out.push(old[mc_verts + src])
+            j += 1u64
+        }
+        let _ = std.mem.replace(mut cols[ci].values, move out)
+        ci += 1u64
+    }
+}
+
+priv fn sq_split_droplet_columns(
+    move cols: Vec<ba_fluid_gpu.PointField>,
+    mc_verts: u64,
+    drop_count: u64,
+) -> (Vec<ba_fluid_gpu.PointField>, Vec<ba_fluid_gpu.PointField>) fails { ba_fluid_gpu.FluidError } {
+    let compact = ba_fluid_gpu.checked_add_u64(mc_verts, drop_count, "liquid scalar count overflow")?
+    let mc_out = Vec.with_capacity<ba_fluid_gpu.PointField>(cols.len())
+    let drop_out = Vec.with_capacity<ba_fluid_gpu.PointField>(cols.len())
+    let ci: u64 = 0u64
+    while ci < cols.len() {
+        let name = cols[ci].name.clone()
+        let vals = std.mem.replace(mut cols[ci].values, Vec.new<f32>())
+        if vals.len() != compact {
+            fail invalid("liquid scalar cache has ${vals.len()} entries, expected ${compact}")
+        }
+        let mc_vals = Vec.with_capacity<f32>(mc_verts)
+        let mi: u64 = 0u64
+        while mi < mc_verts {
+            mc_vals.push(vals[mi])
+            mi += 1u64
+        }
+        let drop_vals = Vec.with_capacity<f32>(drop_count)
+        let di: u64 = 0u64
+        while di < drop_count {
+            drop_vals.push(vals[mc_verts + di])
+            di += 1u64
+        }
+        mc_out.push(ba_fluid_gpu.PointField { name: name.clone(), values: move mc_vals })
+        drop_out.push(ba_fluid_gpu.PointField { name: name, values: move drop_vals })
+        ci += 1u64
+    }
+    (move mc_out, move drop_out)
+}
+
+priv fn sq_build_liquid_surface(
+    move mesh: ba_fluid_gpu.FluidMesh,
+    move scalars: Vec<ba_fluid_gpu.PointField>,
+    move droplets: Vec<ba_fluid_gpu.droplet_physics.BallisticDroplet>,
+    mc_verts: u64,
+    transform: ba_fluid_gpu.transform.DomainTransform,
+) -> ba_fluid_gpu.Surface fails { ba_fluid_gpu.FluidError } {
+    let drop_count = droplets.len()
+    if drop_count == 0u64 {
+        let ci: u64 = 0u64
+        while ci < scalars.len() {
+            if scalars[ci].values.len() != mc_verts {
+                fail invalid("liquid scalar '${scalars[ci].name}' has ${scalars[ci].values.len()} values for ${mc_verts} vertices")
+            }
+            ci += 1u64
+        }
+        return ba_fluid_gpu.Surface { mesh: move mesh, scalars: move scalars }
+    }
+    let split = sq_split_droplet_columns(move scalars, mc_verts, drop_count)?
+    let split_mc = split.0
+    let split_drop = split.1
+    let parts = ba_fluid_gpu.scalars.LiquidParts {
+        surface: ba_fluid_gpu.Surface { mesh: move mesh, scalars: move split_mc },
+        spheres: [],
+        sphere_scalars: [],
+        transform: transform,
+        droplets: move droplets,
+        droplet_scalars: move split_drop,
+    }
+    parts.expand_to_surface()?
+}
+
+pub fn Sequence.write_liquid(
+    mut seq: Sequence,
+    dir: str,
+    frame: u32,
+    move input: LiquidInput,
+    sampler: ([[f32; 3]]) -> Result<Vec<ba_fluid_gpu.PointField>, ba_fluid_gpu.FluidError>,
+    playback: PlaybackMode,
+) -> Option<ba_fluid_gpu.Surface> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    require_layer(seq, Layer.Liquid)?
+    let parts = std.mem.replace(mut input.parts, ba_fluid_gpu.scalars.LiquidParts {})
+    let whitewater = std.mem.replace(mut input.whitewater, Vec.new<ba_fluid_gpu.GpuWhitewater>())
+    let drop_fields = std.mem.replace(mut input.drop_fields, Vec.new<ba_fluid_gpu.PointField>())
+    let opts_in = std.mem.replace(mut input.options, .None)
+    let mesh_in = std.mem.replace(mut parts.surface.mesh, ba_fluid_gpu.FluidMesh {})
+    let _old_mc_scalars = std.mem.replace(mut parts.surface.scalars, Vec.new<ba_fluid_gpu.PointField>())
+    let spheres = std.mem.replace(mut parts.spheres, Vec.new<ba_fluid_gpu.BallisticSphere>())
+    let sphere_scalars = std.mem.replace(mut parts.sphere_scalars, Vec.new<ba_fluid_gpu.PointField>())
+    let transform = parts.transform
+    let droplets_in = std.mem.replace(mut parts.droplets, Vec.new<ba_fluid_gpu.droplet_physics.BallisticDroplet>())
+    let _old_drop_scalars = std.mem.replace(mut parts.droplet_scalars, Vec.new<ba_fluid_gpu.PointField>())
+    if !spheres.is_empty() || !sphere_scalars.is_empty() {
+        fail ba_fluid_gpu.err_config("standard BFLD v2 ballistic sphere rows are read-only; write canonical 48-byte BallisticDroplet rows")
+    }
+    if mesh_in.vertex_overflow || mesh_in.triangle_overflow {
+        fail ba_fluid_gpu.err_config("MC_OUTPUT_TRUNCATED F${frame}: increase meshing.max_vertices and meshing.max_triangles before publishing")
+    }
+    if seq.output.no_mesh {
+        if !droplets_in.is_empty() {
+            fail ba_fluid_gpu.err_config("no_mesh liquid caches store whitewater drops, not ballistic droplets")
+        }
+        let opts = sq_resolve_options(seq, transform, opts_in)
+        let drops = whitewater.len()
+        let cache_frame = ba_fluid_gpu.export.BfluidFrame {
+            frame: frame,
+            mesh: ba_fluid_gpu.FluidMesh {},
+            whitewater: move whitewater,
+        }
+        let no_spheres: Vec<ba_fluid_gpu.BallisticSphere> = []
+        let bytes = ba_fluid_gpu.export.write_bfluid_v2_bytes(cache_frame, no_spheres.view_of(), opts)?
+        let fname = Layer.Liquid.file(frame)
+        fs_write_atomic(ba_fluid_gpu.path_join(dir, fname), bytes.view_of())?
+        let scalar_cache: Option<ScalarCache> = .None
+        if seq_drop_track(seq, Layer.Liquid) {
+            if drop_fields.is_empty() {
+                fail invalid("missing optical fields")
+            }
+            sq_validate_drop_fields(drop_fields.view_of(), drops)?
+            let sbytes = ba_fluid_gpu.scalars.encode_spray_scalars_1x(frame, drops, drop_fields, seq.output.compression)?
+            scalar_cache = .Some(publish_scalars(dir, Layer.Liquid, frame, sbytes)?)
+        } else if !drop_fields.is_empty() {
+            fail ba_fluid_gpu.err_config("unexpected optical drop fields for a sequence without foam")
+        }
+        let sidecache: Option<SidecarCache> = .None
+        match seq.output.sidecar {
+            .Some(kind) => {
+                let empty_surface = ba_fluid_gpu.Surface {}
+                sidecache = .Some(write_sidecar(dir, Layer.Liquid, frame, kind, empty_surface)?)
+            }
+            .None => {}
+        }
+        let sample = Sample {
+            frame: frame,
+            vertices: 0u64,
+            triangles: 0u64,
+            bytes: bytes.len(),
+            blake3: ba_fluid_gpu.blake3_bytes_hex(bytes.view_of()),
+            sidecar: sidecache,
+            scalars: scalar_cache,
+        }
+        push_sample(mut seq, Layer.Liquid, move sample)?
+        match playback {
+            .None => return .None
+            _ => return .Some(ba_fluid_gpu.Surface {}),
+        }
+    }
+    let drop_count = droplets_in.len()
+    let mc_verts = mesh_in.positions.len()
+    let mc_tris = mesh_in.indices.len() / 3u64
+    let remap = ba_fluid_gpu.mesh_ops.optimize_for_cache(mut mesh_in)?
+    if remap is .Some(_) {
+        ba_fluid_gpu.mesh_ops.recompute_normals_for_transform(mut mesh_in, transform)
+    }
+    let sampled: Result<Vec<ba_fluid_gpu.PointField>, ba_fluid_gpu.FluidError> = if drop_count == 0u64 {
+        sampler(mesh_in.positions.view_of())
+    } else {
+        let query = Vec.with_capacity<[f32; 3]>(mc_verts + drop_count)
+        let mi: u64 = 0u64
+        while mi < mc_verts {
+            query.push(mesh_in.positions[mi])
+            mi += 1u64
+        }
+        let di: u64 = 0u64
+        while di < drop_count {
+            query.push(droplets_in[di].centre)
+            di += 1u64
+        }
+        sampler(query.view_of())
+    }
+    let scalars = match sampled {
+        .Ok(v) => v
+        .Err(e) => fail e,
+    }
+    let rows = ba_fluid_gpu.checked_add_u64(mc_verts, drop_count, "liquid scalar count overflow")?
+    let opts = sq_resolve_options(seq, transform, opts_in)
+    let need_surface = playback != PlaybackMode.None || seq.output.sidecar is .Some(_)
+    let enc_mesh = if need_surface {
+        mesh_in.clone()
+    } else {
+        std.mem.replace(mut mesh_in, ba_fluid_gpu.FluidMesh {})
+    }
+    let enc_droplets = droplets_in.clone()
+    let enc_parts = ba_fluid_gpu.export.BfluidParts {
+        version: 2u32,
+        frame: frame,
+        mesh: move enc_mesh,
+        ballistic_spheres: [],
+        whitewater: move whitewater,
+        transform: transform,
+        droplets: move enc_droplets,
+        droplet_ang_vel: [],
+        droplet_exact_stretch: [],
+    }
+    let packed = ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(enc_parts, opts)?
+    let bytes = packed.0
+    let perm = packed.1
+    let droplets_final = Vec.with_capacity<ba_fluid_gpu.droplet_physics.BallisticDroplet>(drop_count)
+    match perm {
+        .Some(p) => {
+            sq_permute_droplet_tail(mut scalars, mc_verts, drop_count, p)?
+            let j: u64 = 0u64
+            while j < drop_count {
+                let src = p[j]
+                if src >= drop_count {
+                    fail invalid("droplet sort permutation index ${src} out of range")
+                }
+                droplets_final.push(droplets_in[src])
+                j += 1u64
+            }
+        }
+        .None => {
+            let j: u64 = 0u64
+            while j < drop_count {
+                droplets_final.push(droplets_in[j])
+                j += 1u64
+            }
+        }
+    }
+    let need_scalars = seq_scalar_track(seq) || drop_count > 0u64
+    let scalar_cache: Option<ScalarCache> = .None
+    if need_scalars {
+        let sbytes = ba_fluid_gpu.scalars.encode_scalars_v2_inplace(frame, rows, mut scalars, seq.output.compression)?
+        scalar_cache = .Some(publish_scalars(dir, Layer.Liquid, frame, sbytes)?)
+    }
+    let fname = Layer.Liquid.file(frame)
+    fs_write_atomic(ba_fluid_gpu.path_join(dir, fname), bytes.view_of())?
+    let droplet_counts = droplet_mesh_counts(droplets_final.view_of())?
+    let expected_v = ba_fluid_gpu.checked_add_u64(mc_verts, droplet_counts.0, "liquid vertex count overflow")?
+    let expected_t = ba_fluid_gpu.checked_add_u64(mc_tris, droplet_counts.1, "liquid triangle count overflow")?
+    let sidecache: Option<SidecarCache> = .None
+    let ret_surface: Option<ba_fluid_gpu.Surface> = .None
+    if need_surface {
+        let surf = sq_build_liquid_surface(move mesh_in, move scalars, move droplets_final, mc_verts, transform)?
+        match seq.output.sidecar {
+            .Some(kind) => sidecache = .Some(write_sidecar(dir, Layer.Liquid, frame, kind, surf)?)
+            .None => {}
+        }
+        if playback != PlaybackMode.None {
+            ret_surface = .Some(move surf)
+        }
+    }
+    let sample = Sample {
+        frame: frame,
+        vertices: expected_v,
+        triangles: expected_t,
+        bytes: bytes.len(),
+        blake3: ba_fluid_gpu.blake3_bytes_hex(bytes.view_of()),
+        sidecar: sidecache,
+        scalars: scalar_cache,
+    }
+    push_sample(mut seq, Layer.Liquid, move sample)?
+    if playback == PlaybackMode.None {
+        return .None
+    }
+    match ret_surface {
+        .Some(s) => .Some(s)
+        .None => .None
+    }
+}
+
+pub fn Sequence.write_spray(
+    mut seq: Sequence,
+    dir: str,
+    frame: u32,
+    move input: SprayInput,
+    playback: PlaybackMode,
+) -> Option<ba_fluid_gpu.Surface> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    require_layer(seq, Layer.Spray)?
+    let points = std.mem.replace(mut input.whitewater, Vec.new<ba_fluid_gpu.GpuWhitewater>())
+    let fields = std.mem.replace(mut input.fields, Vec.new<ba_fluid_gpu.PointField>())
+    let opts_in = std.mem.replace(mut input.options, .None)
+    let opts = sq_resolve_options(seq, ba_fluid_gpu.transform.DomainTransform.identity(), opts_in)
+    let drops = points.len()
+    let cache_frame = ba_fluid_gpu.export.BfluidFrame {
+        frame: frame,
+        mesh: ba_fluid_gpu.FluidMesh {},
+        whitewater: move points,
+    }
+    let no_spheres: Vec<ba_fluid_gpu.BallisticSphere> = []
+    let bytes = ba_fluid_gpu.export.write_bfluid_v2_bytes(cache_frame, no_spheres.view_of(), opts)?
+    let pts_for_surface = std.mem.replace(mut cache_frame.whitewater, Vec.new<ba_fluid_gpu.GpuWhitewater>())
+    let scalar_cache: Option<ScalarCache> = .None
+    if seq_drop_track(seq, Layer.Spray) {
+        if !fields.is_empty() {
+            sq_validate_drop_fields(fields.view_of(), drops)?
+        }
+        let sbytes = if fields.is_empty() {
+            let no_cols: Vec<ba_fluid_gpu.PointField> = []
+            ba_fluid_gpu.scalars.encode_scalars_v2(frame, drops, no_cols, seq.output.compression)?
+        } else {
+            ba_fluid_gpu.scalars.encode_spray_scalars_1x(frame, drops, fields, seq.output.compression)?
+        }
+        scalar_cache = .Some(publish_scalars(dir, Layer.Spray, frame, sbytes)?)
+    } else if !fields.is_empty() {
+        fail ba_fluid_gpu.err_config("unexpected optical drop fields for a sequence without foam")
+    }
+    let fname = Layer.Spray.file(frame)
+    fs_write_atomic(ba_fluid_gpu.path_join(dir, fname), bytes.view_of())?
+    let need_mesh = playback != PlaybackMode.None || seq.output.sidecar is .Some(_)
+    let sidecache: Option<SidecarCache> = .None
+    let ret_surface: Option<ba_fluid_gpu.Surface> = .None
+    if need_mesh {
+        ba_fluid_gpu.export.apply_whitewater_scalar_quantization(mut pts_for_surface, opts)
+        let surf = if fields.is_empty() {
+            ba_fluid_gpu.scalars.droplets_with_limits(pts_for_surface, .None, .None)?
+        } else {
+            ba_fluid_gpu.scalars.spray_surface_from_whitewater(pts_for_surface, fields)?
+        }
+        match seq.output.sidecar {
+            .Some(kind) => sidecache = .Some(write_sidecar(dir, Layer.Spray, frame, kind, surf)?)
+            .None => {}
+        }
+        if playback != PlaybackMode.None {
+            ret_surface = .Some(move surf)
+        }
+    }
+    let expected_v = ba_fluid_gpu.checked_mul_u64(drops, 42u64, "spray topology count overflow")?
+    let expected_t = ba_fluid_gpu.checked_mul_u64(drops, 80u64, "spray topology count overflow")?
+    let sample = Sample {
+        frame: frame,
+        vertices: expected_v,
+        triangles: expected_t,
+        bytes: bytes.len(),
+        blake3: ba_fluid_gpu.blake3_bytes_hex(bytes.view_of()),
+        sidecar: sidecache,
+        scalars: scalar_cache,
+    }
+    push_sample(mut seq, Layer.Spray, move sample)?
+    if playback == PlaybackMode.None {
+        return .None
+    }
+    match ret_surface {
+        .Some(s) => .Some(s)
+        .None => .None
+    }
+}
+
+pub fn Sequence.write_grid(
+    mut seq: Sequence,
+    dir: str,
+    frame: u32,
+    ly: Layer,
+    cells: Vec<[f32; 4]>,
+    playback: PlaybackMode,
+) -> Option<ba_fluid_gpu.Surface> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    require_layer(seq, ly)?
+    match ly {
+        .Wetting | .ThinFilm | .ShallowWater => {}
+        _ => fail invalid("not a grid layer"),
+    }
+    let header = seq_grid_header(seq, ly, frame)?
+    let surface = grid_surface_from_cells(seq, ly, header, cells.view_of())?
+    let bytes = ba_fluid_gpu.scalars.encode_mseq(header, cells.view_of())?
+    let fname = ly.file(frame)
+    fs_write_atomic(ba_fluid_gpu.path_join(dir, fname), bytes.view_of())?
+    let sidecache: Option<SidecarCache> = .None
+    match seq.output.sidecar {
+        .Some(kind) => sidecache = .Some(write_sidecar(dir, ly, frame, kind, surface)?)
+        .None => {}
+    }
+    let sample = Sample {
+        frame: frame,
+        vertices: surface.mesh.positions.len(),
+        triangles: surface.mesh.indices.len() / 3u64,
+        bytes: bytes.len(),
+        blake3: ba_fluid_gpu.blake3_bytes_hex(bytes.view_of()),
+        sidecar: sidecache,
+        scalars: .None,
+    }
+    push_sample(mut seq, ly, move sample)?
+    if playback == PlaybackMode.None {
+        return .None
+    }
+    .Some(move surface)
+}
+
+pub fn Sequence.write_vdb(
+    mut seq: Sequence,
+    dir: str,
+    frame: u32,
+    move data: Vec<u8>,
+    playback: PlaybackMode,
+) -> Option<ba_fluid_gpu.Surface> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    require_layer(seq, Layer.Vdb)?
+    let _ = playback
+    let fname = Layer.Vdb.file(frame)
+    fs_write_atomic(ba_fluid_gpu.path_join(dir, fname), data.view_of())?
+    let sample = Sample {
+        frame: frame,
+        vertices: 0u64,
+        triangles: 0u64,
+        bytes: data.len(),
+        blake3: ba_fluid_gpu.blake3_bytes_hex(data.view_of()),
+        sidecar: .None,
+        scalars: .None,
+    }
+    push_sample(mut seq, Layer.Vdb, move sample)?
+    .None
+}
+
+pub fn Sequence.write(
+    mut seq: Sequence,
+    dir: str,
+    ly: Layer,
+    frame: u32,
+    move payload: LayerPayload,
+    sampler: ([[f32; 3]]) -> Result<Vec<ba_fluid_gpu.PointField>, ba_fluid_gpu.FluidError>,
+    playback: PlaybackMode,
+) -> Option<ba_fluid_gpu.Surface> needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    match payload {
+        .Liquid(inp) => {
+            if ly != Layer.Liquid {
+                fail ba_fluid_gpu.err_config("layer payload does not match target layer")
+            }
+            seq.write_liquid(dir, frame, move inp, sampler, playback)?
+        }
+        .Spray(inp) => {
+            if ly != Layer.Spray {
+                fail ba_fluid_gpu.err_config("layer payload does not match target layer")
+            }
+            seq.write_spray(dir, frame, move inp, playback)?
+        }
+        .Grid(cells) => {
+            match ly {
+                .Wetting | .ThinFilm | .ShallowWater => {}
+                _ => fail ba_fluid_gpu.err_config("layer payload does not match target layer"),
+            }
+            seq.write_grid(dir, frame, ly, cells, playback)?
+        }
+        .Vdb(bytes) => {
+            if ly != Layer.Vdb {
+                fail ba_fluid_gpu.err_config("layer payload does not match target layer")
+            }
+            seq.write_vdb(dir, frame, move bytes, playback)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Whole-sequence bake driver
+// ---------------------------------------------------------------------------
+
+pub fn Sequence.bake(
+    move seq: Sequence,
+    dir: str,
+    playback: PlaybackMode,
+    next: (u32) -> Result<BakeFrame, ba_fluid_gpu.FluidError>,
+    sampler: ([[f32; 3]]) -> Result<Vec<ba_fluid_gpu.PointField>, ba_fluid_gpu.FluidError>,
+    cancelled: () -> bool,
+) -> BakeResult needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    if seq.version != VERSION {
+        fail invalid("unsupported fluid sequence version ${seq.version} (expected ${VERSION})")
+    }
+    if seq.layers.is_empty() {
+        fail invalid("empty fluid sequence")
+    }
+    let li: u64 = 0u64
+    while li < seq.layers.len() {
+        if !seq.layers[li].1.is_empty() {
+            fail ba_fluid_gpu.err_config("bake requires an empty sequence")
+        }
+        li += 1u64
+    }
+    fs_make_dir_all(dir)?
+    let steps = seq.steps()?
+    let count = (seq.frame_end - seq.frame_start).to_u64() / seq.output.stride.to_u64() + 1u64
+    let last_frame = (seq.frame_start.to_u64() + (count - 1u64) * seq.output.stride.to_u64()).to_u32()
+    let surfaces: Vec<LayerSurface> = []
+    let step: u32 = 0u32
+    while step < steps {
+        if cancelled() {
+            fail ba_fluid_gpu.FluidError.Cancelled
+        }
+        match seq.frame_at(step) {
+            .Some(frame) => {
+                let baked = match next(frame) {
+                    .Ok(v) => v
+                    .Err(e) => fail e,
+                }
+                let mode = match playback {
+                    .None => PlaybackMode.None
+                    .All => PlaybackMode.All
+                    .Last => {
+                        if frame == last_frame {
+                            PlaybackMode.All
+                        } else {
+                            PlaybackMode.None
+                        }
+                    }
+                }
+                let BakeFrame { liquid, spray, wetting, thin_film, shallow_water, vdb } = move baked
+                match liquid {
+                    .Some(inp) => {
+                        let opt = seq.write_liquid(dir, frame, move inp, sampler, mode)?
+                        match opt {
+                            .Some(s) => surfaces.push(LayerSurface { ly: Layer.Liquid, frame: frame, surface: move s })
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match spray {
+                    .Some(inp) => {
+                        let opt = seq.write_spray(dir, frame, move inp, mode)?
+                        match opt {
+                            .Some(s) => surfaces.push(LayerSurface { ly: Layer.Spray, frame: frame, surface: move s })
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match wetting {
+                    .Some(cells) => {
+                        let opt = seq.write_grid(dir, frame, Layer.Wetting, cells, mode)?
+                        match opt {
+                            .Some(s) => surfaces.push(LayerSurface { ly: Layer.Wetting, frame: frame, surface: move s })
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match thin_film {
+                    .Some(cells) => {
+                        let opt = seq.write_grid(dir, frame, Layer.ThinFilm, cells, mode)?
+                        match opt {
+                            .Some(s) => surfaces.push(LayerSurface { ly: Layer.ThinFilm, frame: frame, surface: move s })
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match shallow_water {
+                    .Some(cells) => {
+                        let opt = seq.write_grid(dir, frame, Layer.ShallowWater, cells, mode)?
+                        match opt {
+                            .Some(s) => surfaces.push(LayerSurface { ly: Layer.ShallowWater, frame: frame, surface: move s })
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match vdb {
+                    .Some(bytes) => {
+                        let _opt = seq.write_vdb(dir, frame, move bytes, mode)?
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        step += 1u32
+    }
+    seq.seal(dir)?
+    BakeResult { sequence: move seq, surfaces: move surfaces }
+}
+
+// ---------------------------------------------------------------------------
+// Transactional, idempotent compression repack (BFLD v2 / BSAT v2 only)
+// ---------------------------------------------------------------------------
+
+priv fn sq_bfluid_v2_is_quantized(flags: u32, from_visually_lossless: bool) -> bool {
+    let lossy = ba_fluid_gpu.export.BFLUID_V2_FLAG_POS_QUANTIZED
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_NORMALS_OCT16
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_NORMAL_OVERRIDES
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_VEL_F16
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_SPHERES_QUANTIZED
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_WW_POS_QUANTIZED
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_WW_VEL_F16
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_POS_QUANTIZED
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_VEL_F16
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_RADIUS_LOG2_U16
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_META_F16
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_DROPLET_ANGVEL_F16
+    let ambiguous = ba_fluid_gpu.export.BFLUID_V2_FLAG_WW_RADIUS_U16
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_WW_LIFETIME_F16
+        | ba_fluid_gpu.export.BFLUID_V2_FLAG_WW_DERIVE_LIFE
+    let mask = if from_visually_lossless {
+        lossy | ambiguous
+    } else {
+        lossy
+    }
+    (flags & mask) != 0u32
+}
+
+priv fn fs_rename_quiet(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.rename(src, dst)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+priv fn sq_rollback(dir: str, backup: str, moved: [(str, bool)]) -> str needs { std.sys.Fs } {
+    let errs = ""
+    let j = moved.len()
+    while j > 0u64 {
+        j -= 1u64
+        let name = moved[j].0.clone()
+        let had_orig = moved[j].1
+        let dst = ba_fluid_gpu.path_join(dir, name)
+        if had_orig {
+            let src = ba_fluid_gpu.path_join(backup, name)
+            if !fs_rename_quiet(src, dst) {
+                if !errs.is_empty() {
+                    errs.push(", ")
+                }
+                errs.push(name)
+            }
+        } else {
+            fs_remove_quiet(dst)
+        }
+    }
+    errs
+}
+
+priv fn commit_staged_files(
+    dir: str,
+    stage: str,
+    backup: str,
+    names: Vec<str>,
+) needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    fs_make_dir_all(backup)?
+    let moved: Vec<(str, bool)> = []
+    let i: u64 = 0u64
+    while i < names.len() {
+        let name = names[i].clone()
+        if !ba_fluid_gpu.path_is_plain_file_name(name) {
+            let rb = sq_rollback(dir, backup, moved.view_of())
+            if rb.is_empty() {
+                fs_remove_tree_quiet(backup)
+                fs_remove_tree_quiet(stage)
+                fail invalid("invalid staged cache file name '$name'")
+            }
+            fail ba_fluid_gpu.err_io("repack commit failed and rollback failed [$rb]; originals preserved in $backup")
+        }
+        let src = ba_fluid_gpu.path_join(stage, name)
+        let dst = ba_fluid_gpu.path_join(dir, name)
+        let bak = ba_fluid_gpu.path_join(backup, name)
+        let had_orig = fs_exists(dst)
+        if had_orig {
+            if !fs_rename_quiet(dst, bak) {
+                let rb = sq_rollback(dir, backup, moved.view_of())
+                if rb.is_empty() {
+                    fs_remove_tree_quiet(backup)
+                    fs_remove_tree_quiet(stage)
+                    fail ba_fluid_gpu.err_io("repack commit failed backing up $name")
+                }
+                fail ba_fluid_gpu.err_io("repack commit failed and rollback failed [$rb]; originals preserved in $backup")
+            }
+        }
+        if !fs_rename_quiet(src, dst) {
+            let restored = if had_orig { fs_rename_quiet(bak, dst) } else { true }
+            let rb = sq_rollback(dir, backup, moved.view_of())
+            if restored && rb.is_empty() {
+                fs_remove_tree_quiet(backup)
+                fs_remove_tree_quiet(stage)
+                fail ba_fluid_gpu.err_io("repack commit failed installing $name")
+            }
+            fail ba_fluid_gpu.err_io("repack commit failed and rollback failed [$rb]; originals preserved in $backup")
+        }
+        moved.push((name, had_orig))
+        i += 1u64
+    }
+}
+
+pub fn repack_sequence_dir(
+    dir: str,
+    compression: ba_fluid_gpu.config.CacheCompression,
+) -> RepackReport needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let seq = Sequence.open(dir)?
+    let same_compression = seq.output.compression == compression
+    let from_vl = seq.output.compression == ba_fluid_gpu.config.CacheCompression.VisuallyLossless
+    let check_layers: [Layer; 2] = [Layer.Liquid, Layer.Spray]
+    let cli: u64 = 0u64
+    while cli < 2u64 {
+        let ly = check_layers[cli]
+        match seq_layer_index(seq, ly) {
+            .Some(li) => {
+                let samples = seq.layers[li].1.clone()
+                let si: u64 = 0u64
+                while si < samples.len() {
+                    let sample = samples[si].clone()
+                    let data = checked_bytes(dir, ly, sample)?
+                    let hdr = ba_fluid_gpu.export.read_bfluid_header(data.view_of())?
+                    if hdr.frame != sample.frame {
+                        fail invalid("wrong ${ly.name()} frame ${hdr.frame} in sample frame ${sample.frame}")
+                    }
+                    if compression == ba_fluid_gpu.config.CacheCompression.Lossless
+                        && sq_bfluid_v2_is_quantized(hdr.flags, from_vl)
+                    {
+                        fail invalid("cannot losslessly repack already-quantized ${ly.name()} frame ${sample.frame}")
+                    }
+                    match checked_scalar_bytes(seq, dir, ly, sample)? {
+                        .Some(sb) => {
+                            if compression == ba_fluid_gpu.config.CacheCompression.Lossless
+                                && ba_fluid_gpu.scalars.bsat_v2_has_scaled_f16(sb.view_of())?
+                            {
+                                fail invalid("cannot losslessly repack already-quantized ${ly.name()} scalars for frame ${sample.frame}")
+                            }
+                        }
+                        .None => {}
+                    }
+                    si += 1u64
+                }
+            }
+            .None => {}
+        }
+        cli += 1u64
+    }
+    let stage = ba_fluid_gpu.path_join(dir, ".sequence_repack_stage")
+    let backup = ba_fluid_gpu.path_join(dir, ".sequence_repack_backup")
+    if fs_exists(backup) {
+        fail ba_fluid_gpu.err_io("repack backup directory already exists: $backup")
+    }
+    if fs_exists(stage) {
+        fs_remove_tree_quiet(stage)
+    }
+    fs_make_dir_all(stage)?
+    let staged_names: Vec<str> = []
+    let report = RepackReport {}
+    let rli: u64 = 0u64
+    while rli < 2u64 {
+        let ly = check_layers[rli]
+        match seq_layer_index(seq, ly) {
+            .Some(li) => {
+                let track = std.mem.replace(mut seq.layers[li].1, Vec.new<Sample>())
+                let si: u64 = 0u64
+                while si < track.len() {
+                    let sample0 = track[si].clone()
+                    let data = checked_bytes(dir, ly, sample0)?
+                    let sdata = checked_scalar_bytes(seq, dir, ly, sample0)?
+                    let orig_b_len = data.len()
+                    let has_scalars = sdata is .Some(_)
+                    let sb_buf: Vec<u8> = match sdata {
+                        .Some(sb) => sb
+                        .None => Vec.new<u8>(),
+                    }
+                    let orig_s_len = if has_scalars { sb_buf.len() } else { 0u64 }
+                    report.bytes_before = std.u64.saturating_add(
+                        report.bytes_before,
+                        std.u64.saturating_add(orig_b_len, orig_s_len),
+                    )
+                    let hdr = ba_fluid_gpu.export.read_bfluid_header(data.view_of())?
+                    if hdr.frame != sample0.frame {
+                        fail invalid("wrong ${ly.name()} frame ${hdr.frame} in sample frame ${sample0.frame}")
+                    }
+                    let scalars_already_v2 = if has_scalars {
+                        let shdr = ba_fluid_gpu.scalars.read_scalars_header(sb_buf.view_of())?
+                        shdr.0 == 2u32
+                    } else {
+                        true
+                    }
+                    let keep_bfluid = same_compression && hdr.version == 2u32
+                    if keep_bfluid && scalars_already_v2 {
+                        report.bytes_after = std.u64.saturating_add(
+                            report.bytes_after,
+                            std.u64.saturating_add(orig_b_len, orig_s_len),
+                        )
+                        si += 1u64
+                        continue
+                    }
+                    let new_b: Option<Vec<u8>> = .None
+                    let new_s: Option<Vec<u8>> = .None
+                    if ly == Layer.Liquid && !seq.output.no_mesh {
+                        if keep_bfluid {
+                            if !has_scalars {
+                                fail invalid("missing liquid scalar cache for frame ${sample0.frame}")
+                            }
+                            let mc_v = hdr.mc_vertices
+                            let sc = hdr.sphere_count
+                            let decoded = ba_fluid_gpu.scalars.decode_liquid_scalars(
+                                sb_buf.view_of(),
+                                sample0.frame,
+                                mc_v,
+                                sc,
+                                false,
+                            )?
+                            let cols = decoded.0
+                            let stored = decoded.1
+                            let compact = ba_fluid_gpu.checked_add_u64(mc_v, sc, "liquid scalar count overflow")?
+                            let tail = ba_fluid_gpu.checked_mul_u64(sc, 42u64, "liquid scalar count overflow")?
+                            let expanded_rows = ba_fluid_gpu.checked_add_u64(mc_v, tail, "liquid scalar count overflow")?
+                            if sc > 0u64 && !cols.is_empty() && stored == expanded_rows && stored != compact {
+                                ba_fluid_gpu.scalars.collapse_sphere_scalars(mut cols, mc_v, sc, compression)?
+                            }
+                            let target_n = if cols.is_empty() {
+                                compact
+                            } else {
+                                cols[0u64].values.len()
+                            }
+                            new_s = .Some(ba_fluid_gpu.scalars.encode_scalars_v2(
+                                sample0.frame,
+                                target_n,
+                                cols,
+                                compression,
+                            )?)
+                        } else {
+                            let parts = ba_fluid_gpu.export.read_bfluid_parts_bytes(data.view_of())?
+                            let mesh = std.mem.replace(mut parts.mesh, ba_fluid_gpu.FluidMesh {})
+                            let spheres = std.mem.replace(mut parts.ballistic_spheres, Vec.new<ba_fluid_gpu.BallisticSphere>())
+                            let whitewater = std.mem.replace(mut parts.whitewater, Vec.new<ba_fluid_gpu.GpuWhitewater>())
+                            let droplets = std.mem.replace(mut parts.droplets, Vec.new<ba_fluid_gpu.droplet_physics.BallisticDroplet>())
+                            let ang = std.mem.replace(mut parts.droplet_ang_vel, Vec.new<[f32; 3]>())
+                            let stretch = std.mem.replace(mut parts.droplet_exact_stretch, Vec.new<[f32; 2]>())
+                            let transform = parts.transform
+                            let has_droplets = !droplets.is_empty()
+                            if has_droplets && !spheres.is_empty() {
+                                fail invalid("BFLD v2 frame stores both ballistic spheres and droplets")
+                            }
+                            let geometry_count = if has_droplets { droplets.len() } else { spheres.len() }
+                            let mc_v = mesh.positions.len()
+                            let cols: Vec<ba_fluid_gpu.PointField> = []
+                            let was_expanded = false
+                            if has_scalars {
+                                let decoded = ba_fluid_gpu.scalars.decode_liquid_scalars(
+                                    sb_buf.view_of(),
+                                    sample0.frame,
+                                    mc_v,
+                                    geometry_count,
+                                    false,
+                                )?
+                                cols = decoded.0
+                                let stored = decoded.1
+                                let compact = ba_fluid_gpu.checked_add_u64(mc_v, geometry_count, "liquid scalar count overflow")?
+                                let tail = ba_fluid_gpu.checked_mul_u64(geometry_count, 42u64, "liquid scalar count overflow")?
+                                let expanded_rows = ba_fluid_gpu.checked_add_u64(mc_v, tail, "liquid scalar count overflow")?
+                                if stored == expanded_rows && stored != compact {
+                                    was_expanded = true
+                                }
+                            }
+                            let opts = ba_fluid_gpu.export.BfluidWriteOptions {
+                                compression: compression,
+                                pos_step: .None,
+                                transform: transform,
+                                ..ba_fluid_gpu.export.BfluidWriteOptions.default()
+                            }
+                            let enc_parts = ba_fluid_gpu.export.BfluidParts {
+                                version: 2u32,
+                                frame: sample0.frame,
+                                mesh: move mesh,
+                                ballistic_spheres: move spheres,
+                                whitewater: move whitewater,
+                                transform: transform,
+                                droplets: move droplets,
+                                droplet_ang_vel: move ang,
+                                droplet_exact_stretch: move stretch,
+                            }
+                            let pair = ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(enc_parts, opts)?
+                            let enc_b = pair.0
+                            let perm_opt = pair.1
+                            new_b = .Some(enc_b)
+                            match perm_opt {
+                                .Some(p) => {
+                                    if has_droplets {
+                                        if was_expanded {
+                                            fail invalid("expanded droplet scalar tail cannot be permuted")
+                                        }
+                                        sq_permute_droplet_tail(mut cols, mc_v, geometry_count, p)?
+                                    }
+                                }
+                                .None => {}
+                            }
+                            if geometry_count > 0u64 && !cols.is_empty() && was_expanded {
+                                ba_fluid_gpu.scalars.collapse_sphere_scalars(mut cols, mc_v, geometry_count, compression)?
+                            }
+                            if has_scalars {
+                                let target_n = if cols.is_empty() {
+                                    ba_fluid_gpu.checked_add_u64(mc_v, geometry_count, "liquid scalar count overflow")?
+                                } else {
+                                    cols[0u64].values.len()
+                                }
+                                new_s = .Some(ba_fluid_gpu.scalars.encode_scalars_v2(
+                                    sample0.frame,
+                                    target_n,
+                                    cols,
+                                    compression,
+                                )?)
+                            }
+                        }
+                    } else {
+                        let drops = hdr.whitewater_count
+                        if !keep_bfluid {
+                            let parts = ba_fluid_gpu.export.read_bfluid_parts_bytes(data.view_of())?
+                            let mesh_field = if ly == Layer.Spray {
+                                ba_fluid_gpu.FluidMesh {}
+                            } else {
+                                std.mem.replace(mut parts.mesh, ba_fluid_gpu.FluidMesh {})
+                            }
+                            let spheres = std.mem.replace(mut parts.ballistic_spheres, Vec.new<ba_fluid_gpu.BallisticSphere>())
+                            let whitewater = std.mem.replace(mut parts.whitewater, Vec.new<ba_fluid_gpu.GpuWhitewater>())
+                            let droplets = std.mem.replace(mut parts.droplets, Vec.new<ba_fluid_gpu.droplet_physics.BallisticDroplet>())
+                            let ang = std.mem.replace(mut parts.droplet_ang_vel, Vec.new<[f32; 3]>())
+                            let stretch = std.mem.replace(mut parts.droplet_exact_stretch, Vec.new<[f32; 2]>())
+                            let transform = parts.transform
+                            let opts = ba_fluid_gpu.export.BfluidWriteOptions {
+                                compression: compression,
+                                pos_step: .None,
+                                transform: transform,
+                                ..ba_fluid_gpu.export.BfluidWriteOptions.default()
+                            }
+                            let enc_parts = ba_fluid_gpu.export.BfluidParts {
+                                version: 2u32,
+                                frame: sample0.frame,
+                                mesh: move mesh_field,
+                                ballistic_spheres: move spheres,
+                                whitewater: move whitewater,
+                                transform: transform,
+                                droplets: move droplets,
+                                droplet_ang_vel: move ang,
+                                droplet_exact_stretch: move stretch,
+                            }
+                            let pair = ba_fluid_gpu.export.write_bfluid_parts_bytes_with_perm(enc_parts, opts)?
+                            new_b = .Some(pair.0)
+                        }
+                        if has_scalars && !(same_compression && scalars_already_v2) {
+                            let decoded = ba_fluid_gpu.scalars.decode_drop_scalars(sb_buf.view_of(), sample0.frame, drops)?
+                            let cols = decoded.0
+                            new_s = .Some(ba_fluid_gpu.scalars.encode_scalars_v2(sample0.frame, drops, cols, compression)?)
+                        }
+                    }
+                    let after_b_len = orig_b_len
+                    let after_b_hash = sample0.blake3.clone()
+                    match new_b {
+                        .Some(enc) => {
+                            let name = ly.file(sample0.frame)
+                            if !ba_fluid_gpu.path_is_plain_file_name(name) {
+                                fail invalid("invalid cache file name '$name'")
+                            }
+                            fs_write_atomic(ba_fluid_gpu.path_join(stage, name), enc.view_of())?
+                            staged_names.push(name)
+                            after_b_len = enc.len()
+                            after_b_hash = ba_fluid_gpu.blake3_bytes_hex(enc.view_of())
+                            report.frames_repacked = report.frames_repacked + 1u64
+                        }
+                        .None => {}
+                    }
+                    let after_s_cache: Option<ScalarCache> = sample0.scalars.clone()
+                    let after_s_len = if has_scalars { orig_s_len } else { 0u64 }
+                    match new_s {
+                        .Some(enc) => {
+                            let sname = scalar_file(ly, sample0.frame)
+                            if !ba_fluid_gpu.path_is_plain_file_name(sname) {
+                                fail invalid("invalid scalar cache file name '$sname'")
+                            }
+                            fs_write_atomic(ba_fluid_gpu.path_join(stage, sname), enc.view_of())?
+                            staged_names.push(sname)
+                            after_s_cache = .Some(ScalarCache {
+                                bytes: enc.len(),
+                                blake3: ba_fluid_gpu.blake3_bytes_hex(enc.view_of()),
+                            })
+                            after_s_len = enc.len()
+                            report.scalar_files_repacked = report.scalar_files_repacked + 1u64
+                        }
+                        .None => {}
+                    }
+                    report.bytes_after = std.u64.saturating_add(
+                        report.bytes_after,
+                        std.u64.saturating_add(after_b_len, after_s_len),
+                    )
+                    let updated = Sample {
+                        frame: sample0.frame,
+                        vertices: sample0.vertices,
+                        triangles: sample0.triangles,
+                        bytes: after_b_len,
+                        blake3: after_b_hash,
+                        sidecar: sample0.sidecar.clone(),
+                        scalars: after_s_cache,
+                    }
+                    let _ = std.mem.replace(mut track[si], move updated)
+                    si += 1u64
+                }
+                let _ = std.mem.replace(mut seq.layers[li].1, move track)
+            }
+            .None => {}
+        }
+        rli += 1u64
+    }
+    let manifest_changed = !same_compression
+    if !same_compression {
+        seq.output.compression = compression
+        let hasher = std.hash.Blake3.new()
+        let rec_bytes = std.bytes.of_str(seq.recipe)
+        hasher.update(rec_bytes.view_of())
+        let sep_bytes = std.bytes.of_str(":repack-compression:")
+        hasher.update(sep_bytes.view_of())
+        let tag_bytes = if compression == ba_fluid_gpu.config.CacheCompression.Lossless {
+            std.bytes.of_str("lossless")
+        } else {
+            std.bytes.of_str("visually_lossless")
+        }
+        hasher.update(tag_bytes.view_of())
+        seq.recipe = std.enc.hex_32(hasher.finish())
+    }
+    if !staged_names.is_empty() || manifest_changed {
+        seq.seal(stage)?
+        staged_names.push(MANIFEST.clone())
+        commit_staged_files(dir, stage, backup, staged_names)?
+        fs_remove_tree_quiet(backup)
+        fs_remove_tree_quiet(stage)
+    } else {
+        fs_remove_tree_quiet(stage)
+    }
+    report
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic test fixture (BFLD v2 / BSAT v2 / .ba_mseq only)
+// ---------------------------------------------------------------------------
+
+pub fn write_test_take(dir: str) -> () needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    fs_make_dir_all(dir)?
+    let domain = ba_fluid_gpu.config.DomainConfig.default()
+    domain.resolution = [16u32, 16u32, 16u32]
+    domain.domain_min = [-1.0f32, -1.0f32, 0.0f32]
+    domain.domain_max = [1.0f32, 1.0f32, 2.0f32]
+    domain.fps = 24.0f32
+    let ww = domain.liquid.whitewater
+    ww.enabled = true
+    let fm = domain.liquid.foam
+    fm.enabled = true
+    let old_liquid = domain.liquid.clone()
+    domain.liquid = ba_fluid_gpu.config.LiquidConfig {
+        whitewater: ww,
+        foam: fm,
+        ..old_liquid
+    }
+    let film_opt: Option<ba_fluid_gpu.thin_film.ThinFilmConfig> = .Some(ba_fluid_gpu.thin_film.ThinFilmConfig {
+        resolution: [8u32, 8u32],
+        origin: [0.0f32, 0.0f32, 0.0f32],
+        tangent_u: [1.0f32, 0.0f32, 0.0f32],
+        tangent_v: [0.0f32, 1.0f32, 0.0f32],
+        width_m: 1.5f32,
+        height_m: 1.0f32,
+        ..ba_fluid_gpu.thin_film.ThinFilmConfig.default()
+    })
+    let water_opt: Option<ba_fluid_gpu.shallow_water.ShallowWaterConfig> = .Some(ba_fluid_gpu.shallow_water.ShallowWaterConfig {
+        resolution: [8u32, 8u32],
+        ..ba_fluid_gpu.shallow_water.ShallowWaterConfig.default()
+    })
+    let owner = ba_fluid_gpu.collider.Collider {
+        id: "wall",
+        shape: .Box {
+            center: [0.0f32, 0.0f32, 1.0f32],
+            half_extents: [0.5f32, 0.1f32, 0.8f32],
+        },
+        linear_velocity: [0.0f32, 0.0f32, 0.0f32],
+        angular_velocity: [0.0f32, 0.0f32, 0.0f32],
+        keyframes: Vec.new<ba_fluid_gpu.collider.ColliderKeyframe>(),
+        pivot: .None,
+        sticky: true,
+        friction_override: .None,
+        adhesion_override: .None,
+        enabled: true,
+    }
+    let chart = ba_fluid_gpu.wetting.Chart.new(
+        0u32,
+        ba_fluid_gpu.wetting.Layout.Box(ba_fluid_gpu.wetting.Face.PositiveY),
+        owner,
+    )
+    chart.resolution = [8u32, 8u32]
+    let receivers: Vec<ba_fluid_gpu.wetting.Chart> = []
+    receivers.push(move chart)
+    let out = Output {
+        layers: .None,
+        preroll: 0u32,
+        stride: 2u32,
+        include_velocity: true,
+        no_mesh: false,
+        sidecar: .None,
+        compression: .VisuallyLossless,
+    }
+    let no_liquid_emitters: Vec<ba_fluid_gpu.emitter.LiquidEmitter> = []
+    let no_gas_emitters: Vec<ba_fluid_gpu.emitter.GasEmitter> = []
+    let no_obstacles: Vec<ba_fluid_gpu.collider.Collider> = []
+    let seq = Sequence.new(
+        domain,
+        film_opt,
+        water_opt,
+        receivers,
+        1u32,
+        4u32,
+        out,
+        no_liquid_emitters.view_of(),
+        no_gas_emitters.view_of(),
+        no_obstacles.view_of(),
+        false,
+    )?
+    let frames: [u32; 2] = [1u32, 3u32]
+    let fi: u64 = 0u64
+    while fi < 2u64 {
+        let frame = frames[fi]
+        let x = frame.to_f32()
+        let mesh = ba_fluid_gpu.FluidMesh {
+            positions: [[x, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]],
+            normals: [[0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 1.0f32]],
+            velocities: [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]],
+            indices: [0u32, 1u32, 2u32],
+            active_cells: 0u32,
+            vertex_overflow: false,
+            triangle_overflow: false,
+            extract_ms: 0.0f64,
+        }
+        let parts = ba_fluid_gpu.scalars.LiquidParts {
+            surface: ba_fluid_gpu.Surface { mesh: move mesh, scalars: [] },
+            spheres: [],
+            sphere_scalars: [],
+            transform: ba_fluid_gpu.transform.DomainTransform.identity(),
+            droplets: [],
+            droplet_scalars: [],
+        }
+        let lin = LiquidInput { parts: move parts, whitewater: [], drop_fields: [], options: .None }
+        let _ls = seq.write_liquid(dir, frame, move lin, {
+            (positions: [[f32; 3]]) -> Result<Vec<ba_fluid_gpu.PointField>, ba_fluid_gpu.FluidError> => {
+                let vals = Vec.with_capacity<f32>(positions.len())
+                let k: u64 = 0u64
+                while k < positions.len() {
+                    vals.push(0.02f32)
+                    k += 1u64
+                }
+                let cols: Vec<ba_fluid_gpu.PointField> = []
+                cols.push(ba_fluid_gpu.PointField { name: "foam_density", values: move vals })
+                let res: Result<Vec<ba_fluid_gpu.PointField>, ba_fluid_gpu.FluidError> = .Ok(move cols)
+                res
+            }
+        }, PlaybackMode.None)?
+        let ww_pts: Vec<ba_fluid_gpu.GpuWhitewater> = []
+        ww_pts.push(ba_fluid_gpu.GpuWhitewater {
+            pos_life: [x, 0.0f32, 0.0f32, 1.0f32],
+            vel_kind: [0.0f32, 1.0f32, 0.0f32, 1.0f32],
+            meta: [0.01f32, 2.0f32, 0.0f32, 7.0f32],
+        })
+        let sfields: Vec<ba_fluid_gpu.PointField> = []
+        let dnames: [str; 3] = ["film_radius", "fog_radius", "wall_limit"]
+        let di: u64 = 0u64
+        while di < 3u64 {
+            let sv: Vec<f32> = []
+            sv.push(0.02f32)
+            sfields.push(ba_fluid_gpu.PointField { name: dnames[di].clone(), values: move sv })
+            di += 1u64
+        }
+        let sin = SprayInput { whitewater: move ww_pts, fields: move sfields, options: .None }
+        let _ss = seq.write_spray(dir, frame, move sin, PlaybackMode.None)?
+        let cells = Vec.with_capacity<[f32; 4]>(64u64)
+        let ci: u64 = 0u64
+        while ci < 64u64 {
+            cells.push([0.01f32 * x, 0.0f32, 0.0f32, 0.1f32])
+            ci += 1u64
+        }
+        let _ws = seq.write_grid(dir, frame, Layer.Wetting, cells, PlaybackMode.None)?
+        let _ts = seq.write_grid(dir, frame, Layer.ThinFilm, cells, PlaybackMode.None)?
+        let _shs = seq.write_grid(dir, frame, Layer.ShallowWater, cells, PlaybackMode.None)?
+        fi += 1u64
+    }
+    seq.seal(dir)?
+}

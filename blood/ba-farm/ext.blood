@@ -48,7 +48,7 @@ pub struct ExtbResolved {
     pub per_target: Vec<Vec<ExtbBundle>>,
 }
 
-@derive(Eq)
+@derive(Copy, Eq)
 pub struct ExtbExpectedDigest {
     pub has_sha256: bool,
     pub sha256: [u8; 32],
@@ -2344,7 +2344,7 @@ priv fn extb_compile_blood_inner(cache_root: str, ext_dir: str) -> str
 }
 
 pub fn extb_compile_blood(cache_root: str, ext_dir: str) -> str
-    needs { FarmOs, std.sys.Fs, std.sys.Process, std.sys.Clock, ba_bridge.Bridge }
+    needs { FarmOs, std.sys.Fs, std.sys.Process, std.sys.Clock }
     fails { FarmError } {
     extb_compile_blood_inner(cache_root, ext_dir)?
 }priv fn extb_tar_parse_octal(block: [u8], off: u64, len: u64) -> Option<u64> {
@@ -2693,7 +2693,7 @@ priv fn extb_extract_tar_cached(archive_path: str, cache_root: str) -> str
     out
 }
 
-priv fn extb_parse_url_integrity(raw: str) -> (str, ExtbExpectedDigest) fails { FarmError } {
+pub fn extb_parse_url_integrity(raw: str) -> (str, ExtbExpectedDigest) fails { FarmError } {
     let empty = ExtbExpectedDigest { has_sha256: false, sha256: [0u8; 32], has_blake3: false, blake3: [0u8; 32] }
     let hash_pos = try { raw.find("#")? } catch { std.NotFound { .. } => 0u64 }
     if !raw.contains("#") {
@@ -2728,7 +2728,7 @@ priv fn extb_parse_url_integrity(raw: str) -> (str, ExtbExpectedDigest) fails { 
     (url, digest)
 }
 
-priv fn extb_merge_expected(a: ExtbExpectedDigest, b: ExtbExpectedDigest, label: str) -> ExtbExpectedDigest fails { FarmError } {
+pub fn extb_merge_expected(a: ExtbExpectedDigest, b: ExtbExpectedDigest, label: str) -> ExtbExpectedDigest fails { FarmError } {
     let out = ExtbExpectedDigest { has_sha256: false, sha256: [0u8; 32], has_blake3: false, blake3: [0u8; 32] }
     if a.has_sha256 && b.has_sha256 {
         if !ct_eq_32(a.sha256, b.sha256) {
@@ -3453,12 +3453,49 @@ priv fn extb_verify_bytes_digest(data: Vec<u8>, expected: ExtbExpectedDigest, ur
     .None
 }
 
-priv fn extb_verify_file_digest(path: str, expected: ExtbExpectedDigest, url_label: str) -> Option<str> needs { std.sys.Fs } {
+priv fn extb_verify_file_digest(path: str, expected: ExtbExpectedDigest, url_label: str) -> Option<str> needs { FarmOs, std.sys.Fs } {
     if !expected.has_sha256 && !expected.has_blake3 {
         return .None
     }
-    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Some("opening downloaded extension ${url_label} at '${path}' failed") }
-    extb_verify_bytes_digest(data, expected, url_label)
+    let fd = FarmOs.open_nofollow(std.bytes.of_str(path), 0u32, 0u32)
+    if fd < 0i32 {
+        return .Some("opening downloaded extension ${url_label} at '${path}' failed")
+    }
+    let sha_h = std.crypto.Sha256.new()
+    let b3_h = std.hash.Blake3.new()
+    let block: u64 = 262144u64
+    let off: u64 = 0u64
+    let read_failed = false
+    loop {
+        let buf = Vec.filled(block, 0u8)
+        let n: u64 = 0u64
+        let rc = FarmOs.pread(fd, mut buf, off, mut n)
+        if rc != 0i32 {
+            read_failed = true
+            break
+        }
+        if n == 0u64 { break }
+        if expected.has_sha256 { sha_h.update(buf[0u64..n]) }
+        if expected.has_blake3 { b3_h.update(buf[0u64..n]) }
+        off = off + n
+    }
+    let _ = FarmOs.fd_close(fd)
+    if read_failed {
+        return .Some("reading downloaded extension ${url_label} at '${path}' failed")
+    }
+    if expected.has_sha256 {
+        let actual = sha_h.finish()
+        if !ct_eq_32(actual, expected.sha256) {
+            return .Some("extension ${url_label} sha256 digest mismatch: expected ${hex_encode_32(expected.sha256)}, got ${hex_encode_32(actual)}")
+        }
+    }
+    if expected.has_blake3 {
+        let actual = b3_h.finish()
+        if !ct_eq_32(actual, expected.blake3) {
+            return .Some("extension ${url_label} blake3 digest mismatch: expected ${hex_encode_32(expected.blake3)}, got ${hex_encode_32(actual)}")
+        }
+    }
+    .None
 }
 
 priv fn extb_fetch_suffix(clean_url: str) -> str {
@@ -3596,11 +3633,8 @@ priv fn extb_push_unique(mut v: Vec<str>, p: str) {
     v.push(p.clone())
 }
 
-priv fn extb_bridge_current_dir() -> str needs { ba_bridge.Bridge } {
-    if ba_bridge.rt_call_empty(ba_bridge.RT_CURRENT_DIR) != 0 {
-        return ""
-    }
-    ba_bridge.take_out_str()
+priv fn extb_current_dir() -> str needs { FarmOs } {
+    try { fos_current_dir()? } catch { FosError { .. } => "" }
 }
 
 priv fn extb_default_ext_config_path() -> str needs { FarmOs } {
@@ -3772,7 +3806,7 @@ pub fn extb_discover_installed(extra_dirs: Vec<str>, project: Option<str>) -> Ve
 }
 
 pub fn extb_caps_host(extra_dirs: Vec<str>, project: Option<str>) -> ExtCaps
-    needs { FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
+    needs { FarmOs, std.sys.Fs } fails { FarmError } {
     let host_target = extb_host_target()
     let installed = extb_discover_installed(extra_dirs, project)?
     let has_blood = extb_locate_blood_binary() is .Some
@@ -3900,13 +3934,155 @@ priv fn extb_find_extension_root(dir: str, id: str) -> Option<str> needs { FarmO
         return .Some(children[0].clone())
     }
     .None
-}priv fn extb_expected_from_blake3(h: Option<Hash32>) -> ExtbExpectedDigest {
+}
+pub fn extb_expected_from_blake3(h: Option<Hash32>) -> ExtbExpectedDigest {
     let e = ExtbExpectedDigest { has_sha256: false, sha256: [0u8; 32], has_blake3: false, blake3: [0u8; 32] }
     if h is .Some(v) {
         e.has_blake3 = true
         e.blake3 = v.raw
     }
     e
+}
+pub struct ExtbPinnedSource {
+    pub id: str,
+    pub raw_url: str,
+    pub clean_url: str,
+    pub target_hint: Option<str>,
+    pub expected: ExtbExpectedDigest,
+    pub suffix: str,
+}
+
+pub struct ExtbPinnedFetched {
+    pub source: ExtbPinnedSource,
+    pub raw_path: str,
+    pub bundle: ExtbBundle,
+}
+
+pub fn extb_valid_archive_suffix(suffix: str) -> bool {
+    suffix == ".baext" || suffix == ".tar.zst" || suffix == ".tar.gz"
+        || suffix == ".tar" || suffix == ".bin"
+}
+
+pub fn extb_select_pinned_source(req: ExtRequirement, sources: Vec<ExtSource>,
+    target: str, has_blood: bool) -> Option<ExtbPinnedSource> fails { FarmError } {
+    let tgt = target.trim()
+    let pass: u64 = 0u64
+    while pass < 3u64 {
+        let i: u64 = 0u64
+        while i < sources.len() {
+            let src = sources[i].clone()
+            i = i + 1u64
+            if src.id != req.id { continue }
+            let matches = if pass == 0u64 {
+                match src.target {
+                    .Some(t) => t == tgt,
+                    .None => false,
+                }
+            } else if pass == 1u64 {
+                src.target is .None
+            } else {
+                match src.target {
+                    .Some(t) => t == "source",
+                    .None => false,
+                }
+            }
+            if !matches { continue }
+            if pass == 2u64 && !has_blood { continue }
+            match extb_classify_source_spec(src.source.clone()) {
+                .HttpUrl => {
+                    let split = extb_parse_url_integrity(src.source.clone())?
+                    if split.0.ends_with(".git") { continue }
+                    let expected = split.1
+                    match req.provenance {
+                        .Some(prov) => match prov.blake3 {
+                            .Some(b3) => {
+                                let imp = extb_expected_from_blake3(.Some(b3))
+                                expected = extb_merge_expected(expected, imp, src.source.clone())?
+                            },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                    if !expected.has_sha256 && !expected.has_blake3 { continue }
+                    let suffix = extb_fetch_suffix(split.0.clone())
+                    if !extb_valid_archive_suffix(suffix.clone()) { continue }
+                    return .Some(ExtbPinnedSource {
+                        id: req.id.clone(),
+                        raw_url: src.source.clone(),
+                        clean_url: split.0,
+                        target_hint: src.target.clone(),
+                        expected: expected,
+                        suffix: suffix,
+                    })
+                },
+                _ => {},
+            }
+        }
+        pass = pass + 1u64
+    }
+    .None
+}
+
+pub fn extb_fetch_pinned_source(req: ExtRequirement, sources: Vec<ExtSource>,
+    target: str, has_blood: bool, cache_root: str)
+    -> Option<ExtbPinnedFetched>
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { FarmError } {
+    let sel_opt = extb_select_pinned_source(req.clone(), sources, target.clone(), has_blood)?
+    let .Some(sel) = sel_opt else { return .None }
+    if extb_env_offline() { return .None }
+    let allow_loopback = extb_env_allow_loopback()
+    let fetch_cache = extb_default_fetch_cache(cache_root.clone())
+    let fetched_opt: Option<str> = try {
+        .Some(extb_fetch_url_cached_verified(sel.clean_url.clone(), sel.expected, fetch_cache.clone(), allow_loopback)?)
+    } catch {
+        ExtbFetchFailure { message, .. } => fail extb_err(.Invalid, message),
+    }
+    let .Some(raw_path) = fetched_opt else { return .None }
+    let verr = extb_verify_file_digest(raw_path.clone(), sel.expected, sel.clean_url.clone())
+    if verr is .Some(msg) {
+        extb_discard_file(raw_path)
+        fail extb_err(.Corrupt, msg)
+    }
+    let tried = Vec.new<str>()
+    let b_opt = extb_try_local_path(req.id.clone(), raw_path.clone(), sel.target_hint.clone(), target.trim().clone(), has_blood, fetch_cache.clone(), mut tried)?
+    let .Some(bundle) = b_opt else {
+        fail extb_err(.Invalid, "resolving pinned extension '${req.id}': ${extb_join_lines(tried, "\n")}")
+    }
+    if bundle.id != req.id {
+        fail extb_err(.Invalid, "pinned extension bundle id '${bundle.id}' does not match requested '${req.id}'")
+    }
+    .Some(ExtbPinnedFetched { source: sel, raw_path: raw_path, bundle: bundle })
+}
+
+pub fn extb_install_archive_file(id: str, version: str, target: str, raw_path: str,
+    worker_target: str, has_blood: bool, cache_root: str)
+    -> ExtbBundle needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    let fetch_cache = extb_default_fetch_cache(cache_root)
+    let tried = Vec.new<str>()
+    let b_opt = extb_try_local_path(id.clone(), raw_path, .None, worker_target, has_blood, fetch_cache, mut tried)?
+    let .Some(b) = b_opt else {
+        fail extb_err(.Invalid, "extension '${id}' archive did not contain a usable bundle: ${extb_join_lines(tried, "\n")}")
+    }
+    if b.id != id {
+        fail extb_err(.Invalid, "extension archive id '${b.id}' does not match '${id}'")
+    }
+    if version.len() > 0u64 && b.version != version {
+        fail extb_err(.Invalid, "extension '${id}' version '${b.version}' does not match '${version}'")
+    }
+    if target.len() > 0u64 && b.target != target {
+        fail extb_err(.Invalid, "extension '${id}' target '${b.target}' does not match '${target}'")
+    }
+    b
+}
+
+pub fn extb_unique_temp_file(dir: str, suffix: str) -> str
+    needs { FarmOs, std.sys.Fs } fails { FarmError } {
+    if !extb_valid_archive_suffix(suffix.clone()) {
+        fail extb_err(.Invalid, "invalid extension archive suffix '${suffix}'")
+    }
+    let p = extb_create_unique_file(dir, ".stage-ext-", suffix)?
+    p
 }
 
 priv fn extb_try_extension_dir(id: str, dir: str, hint: Option<str>, target: str,
@@ -4757,7 +4933,7 @@ priv fn extb_plan_one(req: ExtRequirement, target: str, has_blood: bool,
 }
 
 pub fn extb_preflight_targets(required: Vec<ExtRequirement>, sources: Vec<ExtSource>,
-    targets: Vec<ExtCaps>) -> () needs { FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
+    targets: Vec<ExtCaps>) -> () needs { FarmOs, std.sys.Fs } fails { FarmError } {
     if required.len() == 0u64 || targets.len() == 0u64 {
         return
     }
@@ -4765,7 +4941,7 @@ pub fn extb_preflight_targets(required: Vec<ExtRequirement>, sources: Vec<ExtSou
     let allow_network = !extb_env_offline()
     let cfg_path = extb_default_ext_config_path()
     let configured = extb_load_ext_config(cfg_path)
-    let cwd = extb_bridge_current_dir()
+    let cwd = extb_current_dir()
     let local_manifests = extb_discover_manifests(Vec.new<str>(), .Some(cwd))?
     let fetch_cache = extb_default_fetch_cache("")
     let missing = Vec.new<ExtbMissing>()
@@ -4848,7 +5024,7 @@ priv fn extb_merge_extra_sources(extra: Vec<ExtSource>, base: Vec<ExtSource>) ->
 pub fn extb_resolve_for_targets(required: Vec<ExtRequirement>, sources: Vec<ExtSource>,
     targets: Vec<ExtCaps>, opts: ExtbResolveOptions) -> ExtbResolved
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll,
-        std.sys.Random, std.sys.TlsRoots, tls.Tls, ba_bridge.Bridge } fails { FarmError } {
+        std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
     let per_target = Vec.with_capacity<Vec<ExtbBundle>>(targets.len())
     let k: u64 = 0u64
     while k < targets.len() {
@@ -4863,7 +5039,7 @@ pub fn extb_resolve_for_targets(required: Vec<ExtRequirement>, sources: Vec<ExtS
     let cfg_path = if opts.config_path.trim().len() > 0u64 { opts.config_path.trim().clone() } else { extb_default_ext_config_path() }
     let configured_base = extb_load_ext_config(cfg_path)
     let configured = extb_merge_extra_sources(sources, configured_base)
-    let cwd = extb_bridge_current_dir()
+    let cwd = extb_current_dir()
     let local_manifests = extb_discover_manifests(Vec.new<str>(), .Some(cwd))?
     let fetch_cache = extb_default_fetch_cache(opts.cache_root)
     let allow_loopback = extb_env_allow_loopback()
@@ -4945,7 +5121,7 @@ pub fn extb_resolve_for_targets(required: Vec<ExtRequirement>, sources: Vec<ExtS
 pub fn extb_resolve_plan_for_targets(required: Vec<ExtRequirement>, sources: Vec<ExtSource>,
     targets: Vec<ExtCaps>, opts: ExtbResolveOptions) -> ExtbResolved
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll,
-        std.sys.Random, std.sys.TlsRoots, tls.Tls, ba_bridge.Bridge } fails { FarmError } {
+        std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
     extb_resolve_for_targets(required, sources, targets, opts)?
 }priv struct ExtbEnvelopeEntry {
     pub id: str,
@@ -5146,14 +5322,14 @@ priv fn extb_envelope_detect(fd: i32, file_len: u64) -> Option<(u64, Vec<ExtbEnv
 }
 
 pub fn extb_envelope_strip_install(file: str, cache_root: str, host_target: str)
-    -> Vec<str> needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge }
+    -> Vec<str> needs { FarmOs, std.sys.Fs, std.sys.Clock }
     fails { FarmError } {
     let pair = extb_envelope_strip_install_with_bundles(file, cache_root, host_target)?
     pair.0
 }
 
 pub fn extb_envelope_strip_install_with_bundles(file: str, cache_root: str, host_target: str)
-    -> (Vec<str>, Vec<ExtbBundle>) needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge }
+    -> (Vec<str>, Vec<ExtbBundle>) needs { FarmOs, std.sys.Fs, std.sys.Clock }
     fails { FarmError } {
     let fd = FarmOs.open_nofollow(std.bytes.of_str(file), 2u32, 0u32)
     if fd < 0i32 {

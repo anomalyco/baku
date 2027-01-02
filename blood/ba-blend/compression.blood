@@ -1,0 +1,445 @@
+namespace ba_blend
+
+// Compression codec for Blender .blend streams: raw, gzip and concatenated
+// zstd frames (including Blender's skippable seek table). Limits are strictly
+// caller-supplied; std.u64.MAX means no cap.
+
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    Raw,
+    Zstd,
+}
+
+priv struct cmp_ZHead {
+    header_len: u64,
+    has_size: bool,
+    content_size: u64,
+    checksum: bool,
+}
+
+/// True when the bytes begin with a gzip or zstd (standard or skippable) header.
+pub fn comp_is_compressed(input: [u8]) -> bool {
+    if input.len() >= 3u64
+        && input[0u64] == 31u8
+        && input[1u64] == 139u8
+        && input[2u64] == 8u8
+    {
+        return true
+    }
+    if input.len() < 4u64 {
+        return false
+    }
+    if input[0u64] == 0x28u8
+        && input[1u64] == 0xb5u8
+        && input[2u64] == 0x2fu8
+        && input[3u64] == 0xfdu8
+    {
+        return true
+    }
+    if input[0u64] >= 0x50u8
+        && input[0u64] <= 0x5fu8
+        && input[1u64] == 0x2au8
+        && input[2u64] == 0x4du8
+        && input[3u64] == 0x18u8
+    {
+        return true
+    }
+    false
+}
+
+priv fn cmp_is_blender(input: [u8]) -> bool {
+    if input.len() < 7u64 {
+        return false
+    }
+    input[0u64] == 66u8
+        && input[1u64] == 76u8
+        && input[2u64] == 69u8
+        && input[3u64] == 78u8
+        && input[4u64] == 68u8
+        && input[5u64] == 69u8
+        && input[6u64] == 82u8
+}
+
+priv fn cmp_is_blen4(input: [u8]) -> bool {
+    input.len() >= 4u64
+        && input[0u64] == 66u8
+        && input[1u64] == 76u8
+        && input[2u64] == 69u8
+        && input[3u64] == 78u8
+}
+
+priv fn cmp_gzip_fail(e: std.compress.gzip.Error) -> BlendError {
+    match e {
+        .OutputTooLarge => err_invalid("decompression limit exceeded"),
+        _ => err_invalid("invalid compressed stream"),
+    }
+}
+
+priv fn cmp_zstd_fail(e: std.compress.zstd.Error, has_size: bool) -> BlendError {
+    match e {
+        .OutputTooLarge => err_invalid("decompression limit exceeded"),
+        .ChecksumMismatch => err_invalid("zstd checksum mismatch"),
+        .Corrupt => if has_size {
+            err_invalid("zstd content size mismatch")
+        } else {
+            err_invalid("bad zstd frame")
+        },
+        _ => err_invalid("bad zstd frame"),
+    }
+}
+
+priv fn cmp_zstd_seek_fail(e: std.compress.zstd.Error, has_size: bool) -> BlendError {
+    match e {
+        .ChecksumMismatch => err_invalid("zstd checksum mismatch"),
+        .OutputTooLarge => err_invalid("inconsistent zstd seek table"),
+        .Corrupt => if has_size {
+            err_invalid("zstd content size mismatch")
+        } else {
+            err_invalid("invalid seekable frame")
+        },
+        _ => err_invalid("invalid seekable frame"),
+    }
+}
+
+// Parse an RFC 8878 standard frame header at magic_at (points at magic).
+priv fn cmp_parse_zhead(input: [u8], magic_at: u64) -> Result<cmp_ZHead, BlendError> {
+    if input.len() < 5u64 || magic_at > input.len() - 5u64 {
+        return .Err(err_io("failed to fill whole buffer"))
+    }
+    let desc: u8 = input[magic_at + 4u64]
+    let fcs_flag: u8 = desc >> 6u8
+    let single: bool = (desc & 0x20u8) != 0u8
+    if (desc & 0x08u8) != 0u8 {
+        return .Err(err_invalid("bad zstd frame"))
+    }
+    let checksum: bool = (desc & 0x04u8) != 0u8
+    let did_flag: u8 = desc & 3u8
+    let pos: u64 = magic_at + 5u64
+
+    let header_pos: u64 = if single {
+        pos
+    } else {
+        if pos >= input.len() {
+            return .Err(err_io("failed to fill whole buffer"))
+        }
+        pos + 1u64
+    }
+    let did_len: u64 = match did_flag {
+        0u8 => 0u64,
+        1u8 => 1u64,
+        2u8 => 2u64,
+        _ => 4u64,
+    }
+    if did_len > input.len() - header_pos {
+        return .Err(err_io("failed to fill whole buffer"))
+    }
+    let fcs_at: u64 = header_pos + did_len
+    let fcs_len: u64 = if fcs_flag == 0u8 {
+        if single { 1u64 } else { 0u64 }
+    } else if fcs_flag == 1u8 {
+        2u64
+    } else if fcs_flag == 2u8 {
+        4u64
+    } else {
+        8u64
+    }
+    if fcs_len > input.len() - fcs_at {
+        return .Err(err_io("failed to fill whole buffer"))
+    }
+    let content_size: u64 = if fcs_len == 1u64 {
+        input[fcs_at].to_u64()
+    } else if fcs_len == 2u64 {
+        std.bytes.load_u16_le(input, fcs_at).to_u64() + 256u64
+    } else if fcs_len == 4u64 {
+        std.bytes.load_u32_le(input, fcs_at).to_u64()
+    } else if fcs_len == 8u64 {
+        std.bytes.load_u64_le(input, fcs_at)
+    } else {
+        0u64
+    }
+    .Ok(cmp_ZHead {
+        header_len: fcs_at + fcs_len - magic_at,
+        has_size: fcs_len > 0u64,
+        content_size: content_size,
+        checksum: checksum,
+    })
+}
+
+// Walk zstd block headers to find the exact end of one standard frame.
+priv fn cmp_frame_end(input: [u8], start: u64, head: cmp_ZHead) -> Result<u64, BlendError> {
+    let pos: u64 = start + head.header_len
+    loop {
+        if pos > input.len() || input.len() - pos < 3u64 {
+            return .Err(err_io("failed to fill whole buffer"))
+        }
+        let lo: u32 = input[pos].to_u32()
+        let mid: u32 = input[pos + 1u64].to_u32()
+        let hi: u32 = input[pos + 2u64].to_u32()
+        let hdr: u32 = lo | (mid << 8u32) | (hi << 16u32)
+        let last: bool = (hdr & 1u32) != 0u32
+        let kind: u32 = (hdr >> 1u32) & 3u32
+        let size: u64 = (hdr >> 3u32).to_u64()
+        if kind == 3u32 {
+            return .Err(err_invalid("bad zstd frame"))
+        }
+        let wire: u64 = if kind == 1u32 { 1u64 } else { size }
+        let after: u64 = pos + 3u64
+        if wire > input.len() - after {
+            return .Err(err_io("failed to fill whole buffer"))
+        }
+        let next: u64 = after + wire
+        if last {
+            if head.checksum {
+                if input.len() - next < 4u64 {
+                    return .Err(err_io("failed to fill whole buffer"))
+                }
+                return .Ok(next + 4u64)
+            }
+            return .Ok(next)
+        }
+        if next <= pos {
+            return .Err(err_invalid("bad zstd frame"))
+        }
+        pos = next
+    }
+}
+
+priv fn cmp_decode_zstd(input: [u8], limit: u64) -> Result<Vec<u8>, BlendError> {
+    let out: Vec<u8> = []
+    let at: u64 = 0u64
+    while at < input.len() {
+        if input.len() - at < 4u64 {
+            return .Err(err_io("failed to fill whole buffer"))
+        }
+        let magic: u32 = std.bytes.load_u32_le(input, at)
+        if magic == 0xfd2fb528u32 {
+            let head = match cmp_parse_zhead(input, at) {
+                .Ok(h) => h,
+                .Err(e) => return .Err(e),
+            }
+            let remaining: u64 = limit - out.len()
+            if head.has_size && head.content_size > remaining {
+                return .Err(err_invalid("zstd size exceeds limit"))
+            }
+            let end = match cmp_frame_end(input, at, head) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let frame: [u8] = input[at..end]
+            let res: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(frame, remaining)
+            let decoded = match res {
+                .Ok(v) => v,
+                .Err(e) => return .Err(cmp_zstd_fail(e, head.has_size)),
+            }
+            if head.has_size && decoded.len() != head.content_size {
+                return .Err(err_invalid("zstd content size mismatch"))
+            }
+            out.push_bytes(decoded)
+            at = end
+        } else if magic >= 0x184d2a50u32 && magic <= 0x184d2a5fu32 {
+            if input.len() - at < 8u64 {
+                return .Err(err_io("failed to fill whole buffer"))
+            }
+            let n: u64 = std.bytes.load_u32_le(input, at + 4u64).to_u64()
+            let payload_at: u64 = at + 8u64
+            if n > input.len() - payload_at {
+                return .Err(err_invalid("truncated zstd seek table"))
+            }
+            at = payload_at + n
+        } else {
+            return .Err(err_invalid("unknown file or compression header"))
+        }
+    }
+    .Ok(out)
+}
+
+priv fn cmp_seekable(input: [u8], limit: u64) -> Result<Option<Vec<u8>>, BlendError> {
+    if input.len() < 9u64 {
+        return .Ok(.None)
+    }
+    let footer_at: u64 = input.len() - 9u64
+    if input[footer_at + 4u64] != 0u8
+        || input[footer_at + 5u64] != 0xb1u8
+        || input[footer_at + 6u64] != 0xeau8
+        || input[footer_at + 7u64] != 0x92u8
+        || input[footer_at + 8u64] != 0x8fu8
+    {
+        return .Ok(.None)
+    }
+    let n: u64 = std.bytes.load_u32_le(input, footer_at).to_u64()
+    if n < 4u64 {
+        return .Ok(.None)
+    }
+    let n8 = match bl_checked_mul(n, 8u64) {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    let tail_len = match bl_checked_add(n8, 17u64) {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if tail_len > input.len() {
+        return .Ok(.None)
+    }
+    let start: u64 = input.len() - tail_len
+    let table_len = match bl_checked_add(n8, 9u64) {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if input[start] != 0x5eu8
+        || input[start + 1u64] != 0x2au8
+        || input[start + 2u64] != 0x4du8
+        || input[start + 3u64] != 0x18u8
+    {
+        return .Ok(.None)
+    }
+    if std.bytes.load_u32_le(input, start + 4u64).to_u64() != table_len {
+        return .Ok(.None)
+    }
+
+    let compressed: u64 = 0u64
+    let size: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let rec: u64 = start + 8u64 + i * 8u64
+        let clen: u64 = std.bytes.load_u32_le(input, rec).to_u64()
+        let dlen: u64 = std.bytes.load_u32_le(input, rec + 4u64).to_u64()
+        if compressed > start || start - compressed < 4u64 {
+            return .Ok(.None)
+        }
+        if input[compressed] != 0x28u8
+            || input[compressed + 1u64] != 0xb5u8
+            || input[compressed + 2u64] != 0x2fu8
+            || input[compressed + 3u64] != 0xfdu8
+        {
+            return .Ok(.None)
+        }
+        let next_compressed = match bl_checked_add(compressed, clen) {
+            .Some(v) => v,
+            .None => return .Ok(.None),
+        }
+        let next_size = match bl_checked_add(size, dlen) {
+            .Some(v) => v,
+            .None => return .Ok(.None),
+        }
+        compressed = next_compressed
+        size = next_size
+        i = i + 1u64
+    }
+    let cap16: u64 = if start > std.u64.MAX / 16u64 {
+        std.u64.MAX
+    } else {
+        start * 16u64
+    }
+    if compressed != start || size < 4194304u64 || size > limit || size > cap16 {
+        return .Ok(.None)
+    }
+
+    let out = Vec.with_capacity<u8>(size)
+    let src: u64 = 0u64
+    let j: u64 = 0u64
+    while j < n {
+        let rec: u64 = start + 8u64 + j * 8u64
+        let clen: u64 = std.bytes.load_u32_le(input, rec).to_u64()
+        let dlen: u64 = std.bytes.load_u32_le(input, rec + 4u64).to_u64()
+        if src > start || clen > start - src {
+            return .Err(err_invalid("inconsistent zstd seek table"))
+        }
+        let frame: [u8] = input[src..(src + clen)]
+        if frame.len() < 5u64 {
+            return .Err(err_invalid("short seekable frame"))
+        }
+        let desc: u8 = frame[4u64]
+        if (desc & 0x20u8) == 0u8 && frame.len() < 6u64 {
+            return .Err(err_invalid("short seekable frame"))
+        }
+        let head = match cmp_parse_zhead(frame, 0u64) {
+            .Ok(h) => h,
+            .Err(_) => return .Err(err_invalid("invalid seekable frame")),
+        }
+        let end = match cmp_frame_end(frame, 0u64, head) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(err_invalid("invalid seekable frame")),
+        }
+        if end != frame.len() {
+            return .Err(err_invalid("inconsistent zstd seek table"))
+        }
+        if (desc & 0xe0u8) != 0u8 && head.content_size != dlen {
+            return .Err(err_invalid("zstd content size mismatch"))
+        }
+        let zres: Result<Vec<u8>, std.compress.zstd.Error> = try std.compress.zstd.decompress(frame, dlen)
+        let decoded = match zres {
+            .Ok(v) => v,
+            .Err(e) => return .Err(cmp_zstd_seek_fail(e, head.has_size)),
+        }
+        if decoded.len() != dlen {
+            return .Err(err_invalid("inconsistent zstd seek table"))
+        }
+        out.push_bytes(decoded)
+        src = src + clen
+        j = j + 1u64
+    }
+    .Ok(.Some(out))
+}
+
+/// Decode a compressed stream. Returns Ok(None) for an uncompressed BLENDER stream.
+pub fn comp_decode(input: [u8], limit: u64) -> Result<Option<Vec<u8>>, BlendError> {
+    if cmp_is_blender(input) {
+        return .Ok(.None)
+    }
+    let seek = match cmp_seekable(input, limit) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if seek is .Some(inflated) {
+        return .Ok(.Some(inflated))
+    }
+    if input.len() < 4u64 {
+        return .Err(err_io("failed to fill whole buffer"))
+    }
+    if cmp_is_blen4(input) {
+        if input.len() > limit {
+            return .Err(err_invalid("decompression limit exceeded"))
+        }
+        return .Ok(.Some(input.to_vec()))
+    }
+    if input[0u64] == 31u8 && input[1u64] == 139u8 && input[2u64] == 8u8 {
+        let gres: Result<Vec<u8>, std.compress.gzip.Error> = try std.compress.gzip.decompress(input, limit)
+        let decoded = match gres {
+            .Ok(v) => v,
+            .Err(e) => return .Err(cmp_gzip_fail(e)),
+        }
+        return .Ok(.Some(decoded))
+    }
+    let inflated = match cmp_decode_zstd(input, limit) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(.Some(inflated))
+}
+
+/// Decode when compressed, or copy the raw bytes when uncompressed.
+pub fn comp_decode_owned(input: [u8], limit: u64) -> Result<Vec<u8>, BlendError> {
+    let decoded = match comp_decode(input, limit) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match decoded {
+        .Some(v) => .Ok(v),
+        .None => .Ok(input.to_vec()),
+    }
+}
+
+/// Encode raw bytes with the requested compression mode.
+pub fn comp_encode(raw: [u8], mode: Compression) -> Result<Vec<u8>, BlendError> {
+    match mode {
+        .Raw => .Ok(raw.to_vec()),
+        .Zstd => {
+            let encoded = std.compress.zstd.compress(raw)
+            if encoded.is_empty() {
+                return .Err(err_invalid("zstd compression failed"))
+            }
+            .Ok(encoded)
+        }
+    }
+}

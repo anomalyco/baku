@@ -1,0 +1,2569 @@
+namespace ba_shape.modifiers
+
+// Modifier stack evaluation for native authoring meshes. Geometry stays in the
+// owning object's local basis; transforms are only folded into operands.
+// Pure-Blood port of crates/ba-shape/src/modifiers.rs plus clean-room SMOOTH
+// and WELD modifiers.
+
+priv const MD_COMMON_KEYS: [str; 15] = [
+    "type",
+    "name",
+    "rna_type",
+    "show_viewport",
+    "show_render",
+    "show_in_editmode",
+    "show_on_cage",
+    "show_expanded",
+    "is_active",
+    "use_apply_on_spline",
+    "execution_time",
+    "persistent_uid",
+    "node_group",
+    "use_pin_to_last",
+    "is_override_data",
+]
+
+priv const MD_BOOLEAN_KEYS: [str; 10] = [
+    "object",
+    "operation",
+    "operand_type",
+    "collection",
+    "solver",
+    "use_self",
+    "use_hole_tolerant",
+    "double_threshold",
+    "material_mode",
+    "use_boolean_collection",
+]
+
+priv const MD_SUBSURF_KEYS: [str; 9] = [
+    "levels",
+    "render_levels",
+    "quality",
+    "subdivision_type",
+    "uv_smooth",
+    "boundary_smooth",
+    "use_limit_surface",
+    "use_creases",
+    "use_custom_normals",
+]
+
+priv const MD_MIRROR_KEYS: [str; 10] = [
+    "use_axis",
+    "use_bisect_axis",
+    "use_bisect_flip_axis",
+    "use_clip",
+    "use_mirror_merge",
+    "merge_threshold",
+    "mirror_object",
+    "use_mirror_u",
+    "use_mirror_v",
+    "use_mirror_vertex_groups",
+]
+
+priv const MD_ARRAY_KEYS: [str; 12] = [
+    "count",
+    "fit_type",
+    "curve",
+    "use_relative_offset",
+    "relative_offset_displace",
+    "use_constant_offset",
+    "constant_offset_displace",
+    "use_object_offset",
+    "offset_object",
+    "use_merge_vertices",
+    "merge_threshold",
+    "use_merge_vertices_cap",
+]
+
+priv const MD_SOLIDIFY_KEYS: [str; 18] = [
+    "thickness",
+    "offset",
+    "use_rim",
+    "use_rim_only",
+    "use_even_offset",
+    "use_quality_normals",
+    "use_flat_faces",
+    "use_thickness_angle_clamp",
+    "thickness_clamp",
+    "solidify_mode",
+    "nonmanifold_thickness_mode",
+    "nonmanifold_boundary_mode",
+    "nonmanifold_merge_threshold",
+    "material_offset",
+    "material_offset_rim",
+    "vertex_group",
+    "invert_vertex_group",
+    "thickness_vertex_group",
+]
+
+priv const MD_BEVEL_KEYS: [str; 20] = [
+    "width",
+    "segments",
+    "affect",
+    "limit_method",
+    "angle_limit",
+    "use_clamp_overlap",
+    "offset_type",
+    "profile",
+    "material",
+    "loop_slide",
+    "mark_seam",
+    "mark_sharp",
+    "harden_normals",
+    "face_strength_mode",
+    "miter_outer",
+    "miter_inner",
+    "spread",
+    "vmesh_method",
+    "use_custom_profile",
+    "custom_profile",
+]
+
+priv const MD_DISPLACE_KEYS: [str; 30] = [
+    "strength",
+    "mid_level",
+    "direction",
+    "space",
+    "texture_coords",
+    "texture_coords_object",
+    "texture_coords_bone",
+    "uv_layer",
+    "vertex_group",
+    "invert_vertex_group",
+    "texture",
+    "texture_type",
+    "noise_scale",
+    "noise_depth",
+    "noise_basis",
+    "noise_type",
+    "noise_soft",
+    "contrast",
+    "intensity",
+    "scale",
+    "size",
+    "detail",
+    "roughness",
+    "distortion",
+    "phase",
+    "wave_type",
+    "wave_profile",
+    "width",
+    "height",
+    "pixels",
+]
+
+priv const MD_TRIANGULATE_KEYS: [str; 4] = [
+    "quad_method",
+    "ngon_method",
+    "min_vertices",
+    "keep_custom_normals",
+]
+
+priv const MD_SMOOTH_KEYS: [str; 5] = [
+    "factor",
+    "iterations",
+    "use_x",
+    "use_y",
+    "use_z",
+]
+
+priv const MD_WELD_KEYS: [str; 2] = [
+    "merge_threshold",
+    "mode",
+]
+
+@derive(Copy)
+priv struct MdBounds {
+    priv min: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    priv max: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+}
+
+priv fn md_bounds_validate(b: MdBounds) -> () fails { ba_shape.ShapeError } {
+    let axis = 0u64
+    while axis < 3u64 {
+        let lo = b.min[axis]
+        let hi = b.max[axis]
+        if !std.f64.is_finite(lo) || !std.f64.is_finite(hi) {
+            fail ba_shape.err("modifier: output bounds are not finite")
+        }
+        if std.f64.abs(lo) > std.f32.MAX.to_f64() || std.f64.abs(hi) > std.f32.MAX.to_f64() {
+            fail ba_shape.err("modifier: output bounds exceed the f32 coordinate range")
+        }
+        if lo > hi {
+            fail ba_shape.err("modifier: invalid output bounds")
+        }
+        axis += 1u64
+    }
+}
+
+priv fn md_bounds_expand(b: MdBounds, amount: [f64; 3]) -> MdBounds fails { ba_shape.ShapeError } {
+    let out = b
+    let axis = 0u64
+    while axis < 3u64 {
+        let delta = amount[axis]
+        if !std.f64.is_finite(delta) {
+            fail ba_shape.err("modifier: output bounds are not finite")
+        }
+        out.min[axis] = out.min[axis] - delta
+        out.max[axis] = out.max[axis] + delta
+        axis += 1u64
+    }
+    md_bounds_validate(out)?
+    out
+}
+
+priv fn md_bounds_corners(b: MdBounds) -> [[f64; 3]; 8] {
+    [
+        [b.min[0], b.min[1], b.min[2]],
+        [b.max[0], b.min[1], b.min[2]],
+        [b.min[0], b.max[1], b.min[2]],
+        [b.max[0], b.max[1], b.min[2]],
+        [b.min[0], b.min[1], b.max[2]],
+        [b.max[0], b.min[1], b.max[2]],
+        [b.min[0], b.max[1], b.max[2]],
+        [b.max[0], b.max[1], b.max[2]],
+    ]
+}
+
+@derive(Copy)
+priv struct MdSmooth {
+    priv factor: f32 = 0.5f32
+    priv iterations: u32 = 1u32
+    priv axes: [bool; 3] = [true, true, true]
+}
+
+@derive(Copy)
+priv struct MdWeld {
+    priv threshold: f32 = 0.001f32
+    priv connected: bool = false
+}
+
+priv enum MdPlan {
+    MdMod(ba_shape.gn.Modifier),
+    MdTri,
+    MdSmooth(MdSmooth),
+    MdWeld(MdWeld),
+}
+
+priv fn md_common_key(key: str) -> bool {
+    let i = 0u64
+    while i < MD_COMMON_KEYS.len() {
+        if MD_COMMON_KEYS[i] == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn md_key_allowed(keys: [str], key: str) -> bool {
+    let i = 0u64
+    while i < keys.len() {
+        if keys[i] == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn md_check_keys(m: ba_shape.Value, kind: str, allowed: [str]) fails { ba_shape.ShapeError } {
+    match ba_shape.Value.as_object_view(m) {
+        .Some(entries) => {
+            for entry in entries {
+                let key = entry.key
+                if !md_common_key(key) && !md_key_allowed(allowed, key) {
+                    fail ba_shape.fallback("${kind} modifier property '${key}' is not supported")
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn md_value_f32(value: ba_shape.Value, key: str) -> f32 fails { ba_shape.ShapeError } {
+    let number = match ba_shape.Value.as_f64(value) {
+        .Some(x) => x
+        .None => fail ba_shape.err("modifier: '${key}' must be a number")
+    }
+    let out = number.to_f32()
+    if !std.f32.is_finite(out) {
+        fail ba_shape.err("modifier: '${key}' must be finite")
+    }
+    out
+}
+
+priv fn md_bool_prop(p: ba_shape.Value, key: str, default: bool) -> bool fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(p, key) {
+        .None => default
+        .Some(value) => {
+            if ba_shape.Value.is_null(value) {
+                default
+            } else {
+                match ba_shape.Value.as_bool(value) {
+                    .Some(b) => b
+                    .None => fail ba_shape.err("modifier: '${key}' must be a boolean")
+                }
+            }
+        }
+    }
+}
+
+priv fn md_float_prop(p: ba_shape.Value, key: str, default: f32) -> f32 fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(p, key) {
+        .None => default
+        .Some(value) => {
+            if ba_shape.Value.is_null(value) {
+                default
+            } else {
+                md_value_f32(value, key)?
+            }
+        }
+    }
+}
+
+priv fn md_uint_prop(
+    p: ba_shape.Value,
+    key: str,
+    default: u32,
+    min: u32,
+    max: u32,
+) -> u32 fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(p, key) {
+        .None => default
+        .Some(value) => {
+            if ba_shape.Value.is_null(value) {
+                return default
+            }
+            let raw = match ba_shape.Value.as_u64(value) {
+                .Some(n) => n
+                .None => fail ba_shape.err("modifier: '${key}' must be an integer")
+            }
+            if raw > std.u32.MAX.to_u64() {
+                fail ba_shape.err("modifier: '${key}' is out of range")
+            }
+            let number = raw.to_u32()
+            if number < min || number > max {
+                fail ba_shape.err("modifier: '${key}' must be ${min}..${max}")
+            }
+            number
+        }
+    }
+}
+
+priv fn md_int_prop(
+    p: ba_shape.Value,
+    key: str,
+    default: i32,
+    min: i32,
+    max: i32,
+) -> i32 fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(p, key) {
+        .None => default
+        .Some(value) => {
+            if ba_shape.Value.is_null(value) {
+                return default
+            }
+            let raw = match ba_shape.Value.as_i64(value) {
+                .Some(n) => n
+                .None => fail ba_shape.err("modifier: '${key}' must be an integer")
+            }
+            if raw < std.i32.MIN.to_i64() || raw > std.i32.MAX.to_i64() {
+                fail ba_shape.err("modifier: '${key}' is out of range")
+            }
+            let number = raw.to_i32()
+            if number < min || number > max {
+                fail ba_shape.err("modifier: '${key}' must be ${min}..${max}")
+            }
+            number
+        }
+    }
+}
+
+priv fn md_string_prop(p: ba_shape.Value, key: str, default: str) -> str fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(p, key) {
+        .None => default.clone()
+        .Some(value) => {
+            if ba_shape.Value.is_null(value) {
+                return default.clone()
+            }
+            match ba_shape.Value.as_str(value) {
+                .Some(s) => s
+                .None => fail ba_shape.err("modifier: '${key}' must be a string")
+            }
+        }
+    }
+}
+
+priv fn md_vec3_prop(p: ba_shape.Value, key: str, default: [f32; 3]) -> [f32; 3] fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(p, key) {
+        .None => default
+        .Some(value) => {
+            if ba_shape.Value.is_null(value) {
+                return default
+            }
+            if !ba_shape.Value.is_array(value) || ba_shape.Value.len(value) != 3u64 {
+                fail ba_shape.err("modifier: '${key}' must be [x, y, z]")
+            }
+            let out = default
+            let i = 0u64
+            while i < 3u64 {
+                let item = ba_shape.Value.at_or_null(value, i)
+                let number = match ba_shape.Value.as_f64(item) {
+                    .Some(x) => x.to_f32()
+                    .None => fail ba_shape.err("modifier: '${key}' must contain numbers")
+                }
+                if !std.f32.is_finite(number) {
+                    fail ba_shape.err("modifier: '${key}' must contain finite numbers")
+                }
+                out[i] = number
+                i += 1u64
+            }
+            out
+        }
+    }
+}
+
+priv fn md_bool3_prop(p: ba_shape.Value, key: str, default: [bool; 3]) -> [bool; 3] fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(p, key) {
+        .None => default
+        .Some(value) => {
+            if ba_shape.Value.is_null(value) {
+                return default
+            }
+            if !ba_shape.Value.is_array(value) || ba_shape.Value.len(value) != 3u64 {
+                fail ba_shape.err("modifier: '${key}' must be [x, y, z]")
+            }
+            let out = default
+            let i = 0u64
+            while i < 3u64 {
+                let item = ba_shape.Value.at_or_null(value, i)
+                match ba_shape.Value.as_bool(item) {
+                    .Some(b) => { out[i] = b }
+                    .None => fail ba_shape.err("modifier: '${key}' must contain booleans")
+                }
+                i += 1u64
+            }
+            out
+        }
+    }
+}
+
+priv fn md_opt_string_present(p: ba_shape.Value, key: str) -> Option<str> fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(p, key) {
+        .None => .None
+        .Some(value) => {
+            if ba_shape.Value.is_null(value) {
+                .None
+            } else {
+                match ba_shape.Value.as_str(value) {
+                    .Some(s) => if s.len() == 0u64 { .None } else { .Some(s) }
+                    .None => fail ba_shape.err("modifier: '${key}' must be a string or null")
+                }
+            }
+        }
+    }
+}
+
+priv fn md_is_normal_f32(x: f32) -> bool {
+    std.f32.is_finite(x) && std.f32.abs(x) >= std.f32.MIN_POSITIVE
+}
+
+pub fn apply(mut doc: ba_shape.Document, name: str, m: ba_shape.Value) fails { ba_shape.ShapeError } {
+    let index = md_object_index(doc, name)?
+    if !ba_shape.Value.is_object(m) {
+        fail ba_shape.err("modifier: expected a JSON object")
+    }
+    let kind = md_kind_upper(m)?
+    match ba_shape.Value.get(m, "name") {
+        .Some(value) => {
+            let ok = match ba_shape.Value.as_str(value) {
+                .Some(n) => n.len() > 0u64
+                .None => false
+            }
+            if !ok {
+                fail ba_shape.err("modifier: 'name' must be a non-empty string")
+            }
+        }
+        .None => {}
+    }
+    let supported = kind == "BOOLEAN"
+        || kind == "SUBSURF"
+        || kind == "MIRROR"
+        || kind == "ARRAY"
+        || kind == "SOLIDIFY"
+        || kind == "BEVEL"
+        || kind == "DISPLACE"
+        || kind == "TRIANGULATE"
+        || kind == "SMOOTH"
+        || kind == "WELD"
+    if !supported {
+        fail ba_shape.fallback("modifier type '${kind}' is not supported")
+    }
+    if kind == "BOOLEAN" {
+        let _ = md_validate_input(doc.meshes[index].geometry)?
+        md_apply_boolean(mut doc, index, m)?
+        return
+    }
+    let plan = md_mesh_plan(doc, index, m)?
+    md_apply_plan(mut doc, index, plan)?
+}
+
+priv fn md_kind_upper(m: ba_shape.Value) -> str fails { ba_shape.ShapeError } {
+    let raw = match ba_shape.Value.get(m, "type") {
+        .Some(value) => match ba_shape.Value.as_str(value) {
+            .Some(s) => s
+            .None => fail ba_shape.err("modifier: missing type")
+        }
+        .None => fail ba_shape.err("modifier: missing type")
+    }
+    std.text.ascii_upper_str(raw)
+}
+
+priv fn md_object_index(doc: ba_shape.Document, name: str) -> u64 fails { ba_shape.ShapeError } {
+    let i = 0u64
+    while i < doc.meshes.len() {
+        if doc.meshes[i].name == name {
+            return i
+        }
+        i += 1u64
+    }
+    fail ba_shape.err("unknown object: ${name}")
+}
+
+priv fn md_validate_input(geometry: ba_shape.Geometry) -> MdBounds fails { ba_shape.ShapeError } {
+    let vertex_count = geometry.positions.len()
+    let triangle_count = geometry.indices.len()
+    if vertex_count > std.u32.MAX.to_u64() {
+        fail ba_shape.err("modifier: input vertex count exceeds the u32 index range")
+    }
+    let triangle_indices = triangle_count.checked_mul(3u64) ?? fail ba_shape.err("modifier: input topology exceeds the u32 index range")
+    if triangle_indices > std.u32.MAX.to_u64() {
+        fail ba_shape.err("modifier: input topology exceeds the u32 index range")
+    }
+    let min: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let max: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    let pi = 0u64
+    while pi < vertex_count {
+        let position = geometry.positions[pi]
+        let axis = 0u64
+        while axis < 3u64 {
+            let coord = position[axis]
+            if !std.f32.is_finite(coord) {
+                fail ba_shape.err("modifier: non-finite vertex coordinate")
+            }
+            let value = coord.to_f64()
+            min[axis] = std.f64.min(min[axis], value)
+            max[axis] = std.f64.max(max[axis], value)
+            axis += 1u64
+        }
+        pi += 1u64
+    }
+    let ti = 0u64
+    while ti < triangle_count {
+        let triangle = geometry.indices[ti]
+        let k = 0u64
+        while k < 3u64 {
+            if triangle[k].to_u64() >= vertex_count {
+                fail ba_shape.err("modifier: triangle index out of range")
+            }
+            k += 1u64
+        }
+        ti += 1u64
+    }
+    if vertex_count == 0u64 {
+        return MdBounds {
+            min: [0.0f64, 0.0f64, 0.0f64],
+            max: [0.0f64, 0.0f64, 0.0f64],
+        }
+    }
+    let bounds = MdBounds { min: min, max: max }
+    md_bounds_validate(bounds)?
+    bounds
+}
+
+priv fn md_validate_output(geometry: ba_shape.Geometry) -> () fails { ba_shape.ShapeError } {
+    let bounds = md_validate_input(geometry)?
+    md_bounds_validate(bounds)?
+}
+
+priv fn md_check_counts(vertices: u64, triangles: u64, label: str) -> () fails { ba_shape.ShapeError } {
+    if vertices > std.u32.MAX.to_u64() {
+        fail ba_shape.err("modifier: ${label} output vertex count exceeds the u32 index range")
+    }
+    if triangles > std.u32.MAX.to_u64() {
+        fail ba_shape.err("modifier: ${label} output triangle count exceeds the u32 index range")
+    }
+}
+
+priv fn md_check_topology_indices(indices: u64, label: str) -> () fails { ba_shape.ShapeError } {
+    if indices > std.u32.MAX.to_u64() {
+        fail ba_shape.err("modifier: ${label} output topology exceeds the u32 index range")
+    }
+}
+
+priv fn md_mesh_plan(
+    doc: ba_shape.Document,
+    index: u64,
+    m: ba_shape.Value,
+) -> MdPlan fails { ba_shape.ShapeError } {
+    let bounds = md_validate_input(doc.meshes[index].geometry)?
+    let kind = md_kind_upper(m)?
+    if kind == "SUBSURF" {
+        return md_parse_subsurf(m, doc.meshes[index].geometry, bounds)?
+    }
+    if kind == "MIRROR" {
+        return md_parse_mirror(m, doc.meshes[index].geometry, bounds)?
+    }
+    if kind == "ARRAY" {
+        return md_parse_array(doc, index, m, doc.meshes[index].geometry, bounds)?
+    }
+    if kind == "SOLIDIFY" {
+        return md_parse_solidify(m, doc.meshes[index].geometry, bounds)?
+    }
+    if kind == "BEVEL" {
+        return md_parse_bevel(m, doc.meshes[index].geometry, bounds)?
+    }
+    if kind == "DISPLACE" {
+        return md_parse_displace(m, doc.meshes[index].geometry, bounds)?
+    }
+    if kind == "TRIANGULATE" {
+        return md_parse_triangulate(m, doc.meshes[index].geometry, bounds)?
+    }
+    if kind == "SMOOTH" {
+        return md_parse_smooth(m, doc.meshes[index].geometry, bounds)?
+    }
+    if kind == "WELD" {
+        return md_parse_weld(m, doc.meshes[index].geometry, bounds)?
+    }
+    fail ba_shape.fallback("unsupported mesh modifier")
+}
+
+priv fn md_parse_subsurf(
+    m: ba_shape.Value,
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+) -> MdPlan fails { ba_shape.ShapeError } {
+    md_check_keys(m, "SUBSURF", MD_SUBSURF_KEYS)?
+    let levels = md_uint_prop(m, "levels", 1u32, 0u32, std.u32.MAX)?
+    if ba_shape.Value.contains_key(m, "render_levels") {
+        let _ = md_uint_prop(m, "render_levels", 2u32, 0u32, std.u32.MAX)?
+    }
+    if ba_shape.Value.contains_key(m, "quality") {
+        let _ = md_uint_prop(m, "quality", 3u32, 0u32, std.u32.MAX)?
+    }
+    let subdivision = std.text.ascii_upper_str(md_string_prop(m, "subdivision_type", "CATMULL_CLARK")?)
+    let simple: bool = if subdivision == "CATMULL_CLARK" {
+        false
+    } else if subdivision == "SIMPLE" {
+        true
+    } else {
+        fail ba_shape.fallback("SUBSURF subdivision_type '${subdivision}' is not supported")
+    }
+    let _ = md_string_prop(m, "uv_smooth", "PRESERVE_BOUNDARIES")?
+    let boundary = std.text.ascii_upper_str(md_string_prop(m, "boundary_smooth", "ALL")?)
+    if boundary != "ALL" {
+        fail ba_shape.fallback("SUBSURF boundary_smooth '${boundary}' is not supported")
+    }
+    if !md_bool_prop(m, "use_limit_surface", true)? {
+        fail ba_shape.fallback("SUBSURF without limit surface is not supported")
+    }
+    let _ = md_bool_prop(m, "use_creases", true)?
+    if md_bool_prop(m, "use_custom_normals", false)? {
+        fail ba_shape.fallback("SUBSURF custom normals are not supported")
+    }
+    md_preflight_subsurf(geometry, bounds, levels)?
+    MdPlan.MdMod(ba_shape.gn.Modifier.Subsurf(ba_shape.gn.Subsurf {
+        levels: levels,
+        simple: simple,
+    }))
+}
+
+pub fn subdivide(g: ba_shape.Geometry, levels: u32) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let bounds = md_validate_input(g)?
+    md_preflight_subsurf(g, bounds, levels)?
+    let op = ba_shape.gn.Subsurf { levels: levels, simple: false }
+    let mesh = md_geometry_to_mesh(g)?
+    let output_mesh = ba_shape.gn.apply_subsurf(op, mesh) catch {
+        e => fail ba_shape.err(e.message.clone())
+    }
+    let output = md_mesh_to_geometry(output_mesh)?
+    md_validate_output(output)?
+    output
+}
+
+priv fn md_preflight_subsurf(
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+    levels: u32,
+) -> () fails { ba_shape.ShapeError } {
+    md_bounds_validate(bounds)?
+    if geometry.positions.len() == 0u64 || geometry.indices.len() == 0u64 || levels == 0u32 {
+        return
+    }
+    let vertices = geometry.positions.len()
+    let faces = geometry.indices.len()
+    let level = 0u64
+    while level < levels.to_u64() {
+        let edge_factor: u64 = if level == 0u64 { 3u64 } else { 4u64 }
+        let edges = faces.checked_mul(edge_factor) ?? fail ba_shape.err("modifier: SUBSURF vertex count overflow")
+        vertices = vertices.checked_add(edges) ?? fail ba_shape.err("modifier: SUBSURF vertex count overflow")
+        vertices = vertices.checked_add(faces) ?? fail ba_shape.err("modifier: SUBSURF vertex count overflow")
+        let face_factor: u64 = if level == 0u64 { 3u64 } else { 4u64 }
+        faces = faces.checked_mul(face_factor) ?? fail ba_shape.err("modifier: SUBSURF face count overflow")
+        let triangles = faces.checked_mul(2u64) ?? fail ba_shape.err("modifier: SUBSURF face count overflow")
+        let indices = faces.checked_mul(4u64) ?? fail ba_shape.err("modifier: SUBSURF index count overflow")
+        md_check_counts(vertices, triangles, "SUBSURF")?
+        if faces > std.u32.MAX.to_u64() {
+            fail ba_shape.err("modifier: SUBSURF output faces exceed the u32 index range")
+        }
+        md_check_topology_indices(indices, "SUBSURF")?
+        level += 1u64
+    }
+}
+
+priv fn md_parse_mirror(
+    m: ba_shape.Value,
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+) -> MdPlan fails { ba_shape.ShapeError } {
+    md_check_keys(m, "MIRROR", MD_MIRROR_KEYS)?
+    let axes = md_bool3_prop(m, "use_axis", [true, false, false])?
+    let bisect_axes = md_bool3_prop(m, "use_bisect_axis", [false, false, false])?
+    let flip_axes = md_bool3_prop(m, "use_bisect_flip_axis", [false, false, false])?
+    if flip_axes[0] || flip_axes[1] || flip_axes[2] {
+        fail ba_shape.fallback("MIRROR bisect flip axis is not supported")
+    }
+    let bisect = bisect_axes[0] || bisect_axes[1] || bisect_axes[2]
+    let _ = md_bool_prop(m, "use_clip", false)?
+    let merge_enabled = md_bool_prop(m, "use_mirror_merge", true)?
+    let threshold = md_float_prop(m, "merge_threshold", 0.001f32)?
+    if threshold < 0.0f32 {
+        fail ba_shape.err("modifier: MIRROR merge_threshold must be non-negative")
+    }
+    match md_opt_string_present(m, "mirror_object")? {
+        .Some(name) => fail ba_shape.fallback("MIRROR mirror_object '${name}' is not supported")
+        .None => {}
+    }
+    let _ = md_bool_prop(m, "use_mirror_u", false)?
+    let _ = md_bool_prop(m, "use_mirror_v", false)?
+    let _ = md_bool_prop(m, "use_mirror_vertex_groups", false)?
+    let merge: Option<f32> = if merge_enabled {
+        if threshold <= 0.0f32 {
+            fail ba_shape.err("modifier: MIRROR merge_threshold must be positive when merging")
+        }
+        .Some(threshold)
+    } else {
+        .None
+    }
+    md_preflight_mirror(geometry, bounds, axes, bisect_axes)?
+    MdPlan.MdMod(ba_shape.gn.Modifier.Mirror(ba_shape.gn.Mirror {
+        axes: axes,
+        bisect: bisect,
+        merge: merge,
+    }))
+}
+
+priv fn md_preflight_mirror(
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+    axes: [bool; 3],
+    bisect_axes: [bool; 3],
+) -> () fails { ba_shape.ShapeError } {
+    md_bounds_validate(bounds)?
+    if geometry.positions.len() == 0u64 || geometry.indices.len() == 0u64 {
+        return
+    }
+    let active = 0u64
+    let axis = 0u64
+    while axis < 3u64 {
+        if axes[axis] {
+            active += 1u64
+        }
+        axis += 1u64
+    }
+    if active == 0u64 {
+        return
+    }
+    let copies = 1u64 << active
+    let bisects = 0u64
+    let baxis = 0u64
+    while baxis < 3u64 {
+        if axes[baxis] && bisect_axes[baxis] {
+            bisects += 1u64
+        }
+        baxis += 1u64
+    }
+    let vertices = geometry.positions.len()
+    let triangles = geometry.indices.len()
+    let extra_tri = triangles.checked_mul(3u64) ?? fail ba_shape.err("modifier: MIRROR vertex count overflow")
+    let extra_vertices = extra_tri.checked_mul(bisects) ?? fail ba_shape.err("modifier: MIRROR vertex count overflow")
+    let clipped_vertices = vertices.checked_add(extra_vertices) ?? fail ba_shape.err("modifier: MIRROR vertex count overflow")
+    let out_vertices = clipped_vertices.checked_mul(copies) ?? fail ba_shape.err("modifier: MIRROR vertex count overflow")
+    let clipped_triangles = triangles.checked_mul(1u64 + bisects) ?? fail ba_shape.err("modifier: MIRROR triangle count overflow")
+    let out_triangles = clipped_triangles.checked_mul(copies) ?? fail ba_shape.err("modifier: MIRROR triangle count overflow")
+    let poly_tmp = triangles.checked_mul(3u64 + bisects) ?? fail ba_shape.err("modifier: MIRROR index count overflow")
+    let poly_indices = poly_tmp.checked_mul(copies) ?? fail ba_shape.err("modifier: MIRROR index count overflow")
+    md_check_counts(out_vertices, out_triangles, "MIRROR")?
+    md_check_topology_indices(poly_indices, "MIRROR")?
+    let out = bounds
+    let axis2 = 0u64
+    while axis2 < 3u64 {
+        if axes[axis2] {
+            let reach = std.f64.max(std.f64.abs(out.min[axis2]), std.f64.abs(out.max[axis2]))
+            out.min[axis2] = 0.0f64 - reach
+            out.max[axis2] = reach
+        }
+        axis2 += 1u64
+    }
+    md_bounds_validate(out)?
+}
+
+priv fn md_parse_array(
+    doc: ba_shape.Document,
+    owner_index: u64,
+    m: ba_shape.Value,
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+) -> MdPlan fails { ba_shape.ShapeError } {
+    md_check_keys(m, "ARRAY", MD_ARRAY_KEYS)?
+    let count = md_uint_prop(m, "count", 2u32, 1u32, std.u32.MAX)?
+    let fit_type = std.text.ascii_upper_str(md_string_prop(m, "fit_type", "FIXED_COUNT")?)
+    if fit_type != "FIXED_COUNT" {
+        fail ba_shape.fallback("ARRAY fit_type '${fit_type}' is not supported")
+    }
+    match md_opt_string_present(m, "curve")? {
+        .Some(name) => fail ba_shape.fallback("ARRAY curve '${name}' is not supported")
+        .None => {}
+    }
+    let relative: [f32; 3] = if md_bool_prop(m, "use_relative_offset", true)? {
+        md_vec3_prop(m, "relative_offset_displace", [1.0f32, 0.0f32, 0.0f32])?
+    } else {
+        let _ = md_vec3_prop(m, "relative_offset_displace", [1.0f32, 0.0f32, 0.0f32])?
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+    let constant: [f32; 3] = if md_bool_prop(m, "use_constant_offset", false)? {
+        md_vec3_prop(m, "constant_offset_displace", [0.0f32, 0.0f32, 0.0f32])?
+    } else {
+        let _ = md_vec3_prop(m, "constant_offset_displace", [0.0f32, 0.0f32, 0.0f32])?
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+    let object: math.Mat4 = if md_bool_prop(m, "use_object_offset", false)? {
+        let offset_name = match md_opt_string_present(m, "offset_object")? {
+            .Some(name) => name
+            .None => fail ba_shape.err("modifier: ARRAY object offset requires offset_object")
+        }
+        let offset_index = md_object_index(doc, offset_name)?
+        let owner_world = ba_shape.Transform.matrix(doc.meshes[owner_index].transform)
+        if !md_is_normal_f32(math.Mat4.determinant(owner_world)) {
+            fail ba_shape.err("modifier: ARRAY owner transform is singular")
+        }
+        let offset_world = ba_shape.Transform.matrix(doc.meshes[offset_index].transform)
+        if !md_is_normal_f32(math.Mat4.determinant(offset_world)) {
+            fail ba_shape.err("modifier: ARRAY offset object transform is singular")
+        }
+        let owner_inv = match math.Mat4.try_inverse(owner_world) {
+            .Some(v) => v
+            .None => fail ba_shape.err("modifier: ARRAY owner transform is singular")
+        }
+        let local = math.Mat4.mul(owner_inv, offset_world)
+        if !math.Mat4.is_finite(local) {
+            fail ba_shape.err("modifier: ARRAY offset transform is not finite")
+        }
+        local
+    } else {
+        match md_opt_string_present(m, "offset_object")? {
+            .Some(name) => fail ba_shape.fallback("ARRAY offset_object '${name}' is not supported without use_object_offset")
+            .None => {}
+        }
+        math.Mat4.IDENTITY
+    }
+    let merge_enabled = md_bool_prop(m, "use_merge_vertices", false)?
+    let threshold = md_float_prop(m, "merge_threshold", 0.01f32)?
+    if threshold < 0.0f32 {
+        fail ba_shape.err("modifier: ARRAY merge_threshold must be non-negative")
+    }
+    let merge: Option<f32> = if merge_enabled {
+        if threshold <= 0.0f32 {
+            fail ba_shape.err("modifier: ARRAY merge_threshold must be positive when merging")
+        }
+        .Some(threshold)
+    } else {
+        .None
+    }
+    if md_bool_prop(m, "use_merge_vertices_cap", false)? {
+        fail ba_shape.fallback("ARRAY use_merge_vertices_cap is not supported")
+    }
+    md_preflight_array(geometry, bounds, count, constant, relative, object)?
+    MdPlan.MdMod(ba_shape.gn.Modifier.Array(ba_shape.gn.Array {
+        count: count,
+        constant: ba_shape.v3_from_arr(constant),
+        relative: ba_shape.v3_from_arr(relative),
+        object: object,
+        merge: merge,
+    }))
+}
+
+priv fn md_transform_point_f64(matrix: math.Mat4, point: [f64; 3]) -> [f64; 3] {
+    [
+        matrix.x_axis.x.to_f64() * point[0]
+            + matrix.y_axis.x.to_f64() * point[1]
+            + matrix.z_axis.x.to_f64() * point[2]
+            + matrix.w_axis.x.to_f64(),
+        matrix.x_axis.y.to_f64() * point[0]
+            + matrix.y_axis.y.to_f64() * point[1]
+            + matrix.z_axis.y.to_f64() * point[2]
+            + matrix.w_axis.y.to_f64(),
+        matrix.x_axis.z.to_f64() * point[0]
+            + matrix.y_axis.z.to_f64() * point[1]
+            + matrix.z_axis.z.to_f64() * point[2]
+            + matrix.w_axis.z.to_f64(),
+    ]
+}
+
+priv fn md_preflight_array(
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+    count: u32,
+    constant: [f32; 3],
+    relative: [f32; 3],
+    object: math.Mat4,
+) -> () fails { ba_shape.ShapeError } {
+    md_bounds_validate(bounds)?
+    if geometry.positions.len() == 0u64 || geometry.indices.len() == 0u64 {
+        return
+    }
+    let vertices = geometry.positions.len().checked_mul(count.to_u64()) ?? fail ba_shape.err("modifier: ARRAY vertex count overflow")
+    let triangles = geometry.indices.len().checked_mul(count.to_u64()) ?? fail ba_shape.err("modifier: ARRAY triangle count overflow")
+    let indices = triangles.checked_mul(3u64) ?? fail ba_shape.err("modifier: ARRAY index count overflow")
+    md_check_counts(vertices, triangles, "ARRAY")?
+    md_check_topology_indices(indices, "ARRAY")?
+    let base_offset: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let axis = 0u64
+    while axis < 3u64 {
+        let size = bounds.max[axis] - bounds.min[axis]
+        let value = constant[axis].to_f64() + relative[axis].to_f64() * size
+        if !std.f64.is_finite(value) || std.f64.abs(value) > std.f32.MAX.to_f64() {
+            fail ba_shape.err("modifier: ARRAY offset is not finite")
+        }
+        base_offset[axis] = value
+        axis += 1u64
+    }
+    let offset = ba_shape.v3_from_arr([
+        base_offset[0].to_f32(),
+        base_offset[1].to_f32(),
+        base_offset[2].to_f32(),
+    ])
+    let step = math.Mat4.mul(math.Mat4.from_translation(offset), object)
+    if !math.Mat4.is_finite(step) {
+        fail ba_shape.err("modifier: ARRAY transform is not finite")
+    }
+    let rows: [[f64; 4]; 3] = [
+        [step.x_axis.x.to_f64(), step.y_axis.x.to_f64(), step.z_axis.x.to_f64(), step.w_axis.x.to_f64()],
+        [step.x_axis.y.to_f64(), step.y_axis.y.to_f64(), step.z_axis.y.to_f64(), step.w_axis.y.to_f64()],
+        [step.x_axis.z.to_f64(), step.y_axis.z.to_f64(), step.z_axis.z.to_f64(), step.w_axis.z.to_f64()],
+    ]
+    let norm = 0.0f64
+    let translation = 0.0f64
+    let ri = 0u64
+    while ri < 3u64 {
+        let row = rows[ri]
+        let row_sum = std.f64.abs(row[0]) + std.f64.abs(row[1]) + std.f64.abs(row[2])
+        norm = std.f64.max(norm, row_sum)
+        translation = std.f64.max(translation, std.f64.abs(row[3]))
+        ri += 1u64
+    }
+    let max_input = 0.0f64
+    let mi = 0u64
+    while mi < 3u64 {
+        max_input = std.f64.max(max_input, std.f64.abs(bounds.min[mi]))
+        max_input = std.f64.max(max_input, std.f64.abs(bounds.max[mi]))
+        mi += 1u64
+    }
+    let count_f = count.to_f64()
+    let reach: f64 = if norm <= 1.0f64 {
+        max_input + translation * count_f
+    } else {
+        let log_growth = std.f64.ln(norm) * count_f
+        if log_growth > 700.0f64 {
+            std.f64.INFINITY
+        } else {
+            let growth = std.f64.exp(log_growth)
+            max_input * growth + translation * growth / (norm - 1.0f64)
+        }
+    }
+    if !std.f64.is_finite(reach) || reach > std.f32.MAX.to_f64() {
+        md_array_check_iterative(bounds, count, step)?
+    }
+}
+
+priv fn md_array_check_iterative(
+    bounds: MdBounds,
+    count: u32,
+    step: math.Mat4,
+) -> () fails { ba_shape.ShapeError } {
+    let transform = math.Mat4.IDENTITY
+    let c = 0u64
+    while c < count.to_u64() {
+        let corners = md_bounds_corners(bounds)
+        let ci = 0u64
+        while ci < 8u64 {
+            let point = md_transform_point_f64(transform, corners[ci])
+            let k = 0u64
+            while k < 3u64 {
+                let value = point[k]
+                if !std.f64.is_finite(value) || std.f64.abs(value) > std.f32.MAX.to_f64() {
+                    fail ba_shape.err("modifier: ARRAY output bounds exceed the f32 coordinate range")
+                }
+                k += 1u64
+            }
+            ci += 1u64
+        }
+        c += 1u64
+        if c < count.to_u64() {
+            transform = math.Mat4.mul(transform, step)
+            if !math.Mat4.is_finite(transform) {
+                fail ba_shape.err("modifier: ARRAY transform overflow")
+            }
+        }
+    }
+}
+
+priv fn md_parse_solidify(
+    m: ba_shape.Value,
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+) -> MdPlan fails { ba_shape.ShapeError } {
+    md_check_keys(m, "SOLIDIFY", MD_SOLIDIFY_KEYS)?
+    let thickness = md_float_prop(m, "thickness", 0.01f32)?
+    if thickness < 0.0f32 {
+        fail ba_shape.fallback("SOLIDIFY negative thickness is not supported")
+    }
+    let offset = md_float_prop(m, "offset", -1.0f32)?
+    let rim = md_bool_prop(m, "use_rim", true)?
+    if md_bool_prop(m, "use_rim_only", false)? {
+        fail ba_shape.fallback("SOLIDIFY use_rim_only is not supported")
+    }
+    if md_bool_prop(m, "use_even_offset", false)? {
+        fail ba_shape.fallback("SOLIDIFY use_even_offset is not supported")
+    }
+    if md_bool_prop(m, "use_quality_normals", false)? {
+        fail ba_shape.fallback("SOLIDIFY use_quality_normals is not supported")
+    }
+    if md_bool_prop(m, "use_flat_faces", false)? {
+        fail ba_shape.fallback("SOLIDIFY use_flat_faces is not supported")
+    }
+    if md_bool_prop(m, "use_thickness_angle_clamp", false)? {
+        fail ba_shape.fallback("SOLIDIFY use_thickness_angle_clamp is not supported")
+    }
+    if std.f32.abs(md_float_prop(m, "thickness_clamp", 0.0f32)?) > 0.0f32 {
+        fail ba_shape.fallback("SOLIDIFY thickness_clamp is not supported")
+    }
+    let mode = std.text.ascii_upper_str(md_string_prop(m, "solidify_mode", "EXTRUDE")?)
+    if mode != "EXTRUDE" {
+        fail ba_shape.fallback("SOLIDIFY solidify_mode '${mode}' is not supported")
+    }
+    let _ = md_string_prop(m, "nonmanifold_thickness_mode", "FIXED")?
+    let _ = md_string_prop(m, "nonmanifold_boundary_mode", "NONE")?
+    let _ = md_float_prop(m, "nonmanifold_merge_threshold", 0.0001f32)?
+    let _ = md_int_prop(m, "material_offset", 0i32, -32768i32, 32767i32)?
+    let _ = md_int_prop(m, "material_offset_rim", 0i32, -32768i32, 32767i32)?
+    match md_opt_string_present(m, "vertex_group")? {
+        .Some(name) => fail ba_shape.fallback("SOLIDIFY vertex_group '${name}' is not supported")
+        .None => {}
+    }
+    let _ = md_bool_prop(m, "invert_vertex_group", false)?
+    let _ = md_float_prop(m, "thickness_vertex_group", 0.0f32)?
+    md_preflight_solidify(geometry, bounds, thickness, offset, rim)?
+    MdPlan.MdMod(ba_shape.gn.Modifier.Solidify(ba_shape.gn.Solidify {
+        thickness: thickness,
+        offset: offset,
+        rim: rim,
+    }))
+}
+
+priv fn md_boundary_edge_count(geometry: ba_shape.Geometry) -> u64 {
+    let keys: Vec<u64> = Vec.new<u64>()
+    let ti = 0u64
+    while ti < geometry.indices.len() {
+        let triangle = geometry.indices[ti]
+        let a0 = triangle[0]
+        let b0 = triangle[1]
+        let c0 = triangle[2]
+        md_collect_edge_key(mut keys, a0, b0)
+        md_collect_edge_key(mut keys, b0, c0)
+        md_collect_edge_key(mut keys, c0, a0)
+        ti += 1u64
+    }
+    keys.sort()
+    let count = 0u64
+    let i = 0u64
+    while i < keys.len() {
+        let j = i + 1u64
+        while j < keys.len() && keys[j] == keys[i] {
+            j += 1u64
+        }
+        if j - i == 1u64 {
+            count += 1u64
+        }
+        i = j
+    }
+    count
+}
+
+priv fn md_collect_edge_key(mut keys: Vec<u64>, a: u32, b: u32) {
+    if a == b {
+        return
+    }
+    let lo: u32 = if a < b { a } else { b }
+    let hi: u32 = if a < b { b } else { a }
+    let key = (lo.to_u64() << 32u64) | hi.to_u64()
+    keys.push(key)
+}
+
+priv fn md_preflight_solidify(
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+    thickness: f32,
+    offset: f32,
+    rim: bool,
+) -> () fails { ba_shape.ShapeError } {
+    let shift = thickness.to_f64() * (0.5f64 + 0.5f64 * std.f32.abs(offset).to_f64())
+    let _ = md_bounds_expand(bounds, [shift, shift, shift])?
+    if geometry.positions.len() == 0u64 || geometry.indices.len() == 0u64 {
+        return
+    }
+    let vertices = geometry.positions.len().checked_mul(2u64) ?? fail ba_shape.err("modifier: SOLIDIFY vertex count overflow")
+    let triangles_in = geometry.indices.len()
+    let rim_edges: u64 = if rim { md_boundary_edge_count(geometry) } else { 0u64 }
+    let double_faces = triangles_in.checked_mul(2u64) ?? fail ba_shape.err("modifier: SOLIDIFY face count overflow")
+    let faces = double_faces.checked_add(rim_edges) ?? fail ba_shape.err("modifier: SOLIDIFY face count overflow")
+    let double_tris = triangles_in.checked_mul(2u64) ?? fail ba_shape.err("modifier: SOLIDIFY triangle count overflow")
+    let rim_tris = rim_edges.checked_mul(2u64) ?? fail ba_shape.err("modifier: SOLIDIFY triangle count overflow")
+    let triangles = double_tris.checked_add(rim_tris) ?? fail ba_shape.err("modifier: SOLIDIFY triangle count overflow")
+    let base_indices = triangles_in.checked_mul(6u64) ?? fail ba_shape.err("modifier: SOLIDIFY index count overflow")
+    let rim_indices = rim_edges.checked_mul(4u64) ?? fail ba_shape.err("modifier: SOLIDIFY index count overflow")
+    let indices = base_indices.checked_add(rim_indices) ?? fail ba_shape.err("modifier: SOLIDIFY index count overflow")
+    if faces > std.u32.MAX.to_u64() {
+        fail ba_shape.err("modifier: SOLIDIFY output faces exceed the u32 index range")
+    }
+    md_check_counts(vertices, triangles, "SOLIDIFY")?
+    md_check_topology_indices(indices, "SOLIDIFY")?
+}
+
+priv fn md_parse_bevel(
+    m: ba_shape.Value,
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+) -> MdPlan fails { ba_shape.ShapeError } {
+    md_check_keys(m, "BEVEL", MD_BEVEL_KEYS)?
+    let width = md_float_prop(m, "width", 0.1f32)?
+    if width <= 0.0f32 {
+        fail ba_shape.err("modifier: BEVEL width must be positive")
+    }
+    let segments = md_uint_prop(m, "segments", 1u32, 1u32, std.u32.MAX)?
+    let affect = std.text.ascii_upper_str(md_string_prop(m, "affect", "EDGES")?)
+    let mode: ba_shape.gn.BevelMode = if affect == "EDGES" {
+        ba_shape.gn.BevelMode.Edges
+    } else if affect == "VERTICES" {
+        ba_shape.gn.BevelMode.Vertices
+    } else {
+        fail ba_shape.fallback("BEVEL affect '${affect}' is not supported")
+    }
+    let limit = std.text.ascii_upper_str(md_string_prop(m, "limit_method", "ANGLE")?)
+    if limit != "NONE" && limit != "ANGLE" {
+        fail ba_shape.fallback("BEVEL limit_method '${limit}' is not supported")
+    }
+    let _ = md_float_prop(m, "angle_limit", 30.0f32)?
+    let offset_type = std.text.ascii_upper_str(md_string_prop(m, "offset_type", "OFFSET")?)
+    if offset_type != "OFFSET" && offset_type != "WIDTH" {
+        fail ba_shape.fallback("BEVEL offset_type '${offset_type}' is not supported")
+    }
+    let profile = md_float_prop(m, "profile", 0.5f32)?
+    if std.f32.abs(profile - 0.5f32) > 1e-6f32 {
+        fail ba_shape.fallback("BEVEL custom profile is not supported")
+    }
+    let _ = md_int_prop(m, "material", -1i32, -1i32, 32767i32)?
+    let _ = md_bool_prop(m, "loop_slide", true)?
+    let _ = md_bool_prop(m, "mark_seam", false)?
+    let _ = md_bool_prop(m, "mark_sharp", false)?
+    let _ = md_bool_prop(m, "use_clamp_overlap", true)?
+    if md_bool_prop(m, "harden_normals", false)? {
+        fail ba_shape.fallback("BEVEL harden_normals is not supported")
+    }
+    let strength_mode = std.text.ascii_upper_str(md_string_prop(m, "face_strength_mode", "NONE")?)
+    if strength_mode != "NONE" {
+        fail ba_shape.fallback("BEVEL face_strength_mode '${strength_mode}' is not supported")
+    }
+    let miter_outer = std.text.ascii_upper_str(md_string_prop(m, "miter_outer", "MITER_SHARP")?)
+    if miter_outer != "MITER_SHARP" {
+        fail ba_shape.fallback("BEVEL miter_outer '${miter_outer}' is not supported")
+    }
+    let miter_inner = std.text.ascii_upper_str(md_string_prop(m, "miter_inner", "MITER_SHARP")?)
+    if miter_inner != "MITER_SHARP" {
+        fail ba_shape.fallback("BEVEL miter_inner '${miter_inner}' is not supported")
+    }
+    let spread = md_float_prop(m, "spread", 0.1f32)?
+    if std.f32.abs(spread - 0.1f32) > 1e-6f32 {
+        fail ba_shape.fallback("BEVEL spread is not supported")
+    }
+    let vmesh = std.text.ascii_upper_str(md_string_prop(m, "vmesh_method", "ADJ")?)
+    if vmesh != "ADJ" {
+        fail ba_shape.fallback("BEVEL vmesh_method '${vmesh}' is not supported")
+    }
+    let custom_nonnull = match ba_shape.Value.get(m, "custom_profile") {
+        .Some(value) => !ba_shape.Value.is_null(value)
+        .None => false
+    }
+    if md_bool_prop(m, "use_custom_profile", false)? || custom_nonnull {
+        fail ba_shape.fallback("BEVEL custom profile is not supported")
+    }
+    md_preflight_bevel(geometry, bounds, width, segments)?
+    MdPlan.MdMod(ba_shape.gn.Modifier.Bevel(ba_shape.gn.Bevel {
+        width: width,
+        segments: segments,
+        mode: mode,
+    }))
+}
+
+priv fn md_preflight_bevel(
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+    width: f32,
+    segments: u32,
+) -> () fails { ba_shape.ShapeError } {
+    let _ = md_bounds_expand(bounds, [width.to_f64() * 4.0f64, width.to_f64() * 4.0f64, width.to_f64() * 4.0f64])?
+    if geometry.positions.len() == 0u64 || geometry.indices.len() == 0u64 {
+        return
+    }
+    let triangles = geometry.indices.len()
+    let seg = segments.to_u64()
+    let vtmp = triangles.checked_mul(3u64) ?? fail ba_shape.err("modifier: BEVEL vertex count overflow")
+    let vertices = vtmp.checked_mul(seg) ?? fail ba_shape.err("modifier: BEVEL vertex count overflow")
+    let ttmp = triangles.checked_mul(8u64) ?? fail ba_shape.err("modifier: BEVEL triangle count overflow")
+    let out_triangles = ttmp.checked_mul(seg) ?? fail ba_shape.err("modifier: BEVEL triangle count overflow")
+    let indices = out_triangles.checked_mul(3u64) ?? fail ba_shape.err("modifier: BEVEL index count overflow")
+    md_check_counts(vertices, out_triangles, "BEVEL")?
+    md_check_topology_indices(indices, "BEVEL")?
+}
+
+priv fn md_parse_displace(
+    m: ba_shape.Value,
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+) -> MdPlan fails { ba_shape.ShapeError } {
+    md_check_keys(m, "DISPLACE", MD_DISPLACE_KEYS)?
+    let strength = md_float_prop(m, "strength", 1.0f32)?
+    let mid_level = md_float_prop(m, "mid_level", 0.5f32)?
+    let direction_name = std.text.ascii_upper_str(md_string_prop(m, "direction", "NORMAL")?)
+    let direction: ba_shape.gn.Direction = if direction_name == "NORMAL" {
+        ba_shape.gn.Direction.Normal
+    } else if direction_name == "X" {
+        ba_shape.gn.Direction.X
+    } else if direction_name == "Y" {
+        ba_shape.gn.Direction.Y
+    } else if direction_name == "Z" {
+        ba_shape.gn.Direction.Z
+    } else {
+        fail ba_shape.fallback("DISPLACE direction '${direction_name}' is not supported")
+    }
+    let space = std.text.ascii_upper_str(md_string_prop(m, "space", "LOCAL")?)
+    if space != "LOCAL" {
+        fail ba_shape.fallback("DISPLACE space '${space}' is not supported")
+    }
+    let coords = std.text.ascii_upper_str(md_string_prop(m, "texture_coords", "LOCAL")?)
+    if coords != "LOCAL" {
+        fail ba_shape.fallback("DISPLACE texture_coords '${coords}' is not supported")
+    }
+    match md_opt_string_present(m, "texture_coords_object")? {
+        .Some(name) => fail ba_shape.fallback("DISPLACE texture_coords_object '${name}' is not supported")
+        .None => {}
+    }
+    match md_opt_string_present(m, "texture_coords_bone")? {
+        .Some(name) => fail ba_shape.fallback("DISPLACE texture_coords_bone '${name}' is not supported")
+        .None => {}
+    }
+    match md_opt_string_present(m, "uv_layer")? {
+        .Some(name) => fail ba_shape.fallback("DISPLACE uv_layer '${name}' is not supported")
+        .None => {}
+    }
+    match md_opt_string_present(m, "vertex_group")? {
+        .Some(name) => fail ba_shape.fallback("DISPLACE vertex_group '${name}' is not supported")
+        .None => {}
+    }
+    let _ = md_bool_prop(m, "invert_vertex_group", false)?
+    let heuristic_keys: [str; 6] = [
+        "noise_basis",
+        "noise_type",
+        "noise_soft",
+        "contrast",
+        "intensity",
+        "wave_profile",
+    ]
+    let hi = 0u64
+    while hi < 6u64 {
+        match ba_shape.Value.get(m, heuristic_keys[hi]) {
+            .Some(value) => {
+                if !ba_shape.Value.is_null(value)
+                    && !ba_shape.Value.is_str(value)
+                    && !ba_shape.Value.is_bool(value)
+                {
+                    let _ = md_value_f32(value, heuristic_keys[hi])?
+                }
+            }
+            .None => {}
+        }
+        hi += 1u64
+    }
+    let parsed = md_parse_displace_texture(m)?
+    let texture = parsed.0
+    let tex_min = parsed.1
+    let tex_max = parsed.2
+    md_preflight_displace(geometry, bounds, strength, mid_level, direction, texture, (tex_min, tex_max))?
+    MdPlan.MdMod(ba_shape.gn.Modifier.Displace(ba_shape.gn.Displace {
+        texture: texture,
+        direction: direction,
+        strength: strength,
+        midlevel: mid_level,
+    }))
+}
+
+priv fn md_texture_object_kind(desc: ba_shape.Value) -> str fails { ba_shape.ShapeError } {
+    let raw: Option<ba_shape.Value> = match ba_shape.Value.get(desc, "type") {
+        .Some(v) => .Some(v)
+        .None => ba_shape.Value.get(desc, "texture_type")
+    }
+    match raw {
+        .Some(value) => {
+            if !ba_shape.Value.is_null(value) {
+                match ba_shape.Value.as_str(value) {
+                    .Some(s) => return std.text.ascii_upper_str(s)
+                    .None => fail ba_shape.err("modifier: texture type must be a string")
+                }
+            }
+        }
+        .None => {}
+    }
+    if ba_shape.Value.contains_key(desc, "pixels") || ba_shape.Value.contains_key(desc, "width") {
+        return "IMAGE"
+    }
+    if ba_shape.Value.contains_key(desc, "distortion") || ba_shape.Value.contains_key(desc, "wave_type") {
+        return "WAVE"
+    }
+    if ba_shape.Value.contains_key(desc, "distance_metric") {
+        return "VORONOI"
+    }
+    "CLOUDS"
+}
+
+priv fn md_parse_displace_texture(m: ba_shape.Value) -> (ba_shape.gn.Texture, f64, f64) fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(m, "texture") {
+        .Some(texture) => {
+            if !ba_shape.Value.is_null(texture) {
+                if ba_shape.Value.is_str(texture) {
+                    let name = match ba_shape.Value.as_str(texture) {
+                        .Some(s) => s
+                        .None => fail ba_shape.err("modifier: 'texture' must be a texture name or object")
+                    }
+                    return md_texture_from_name(name, m)?
+                }
+                if ba_shape.Value.is_object(texture) {
+                    let kind = md_texture_object_kind(texture)?
+                    return md_build_texture(kind, texture, m)?
+                }
+                fail ba_shape.err("modifier: 'texture' must be a texture name or object")
+            }
+        }
+        .None => {}
+    }
+    let kind = match ba_shape.Value.get(m, "texture_type") {
+        .Some(value) => {
+            if !ba_shape.Value.is_null(value) {
+                match ba_shape.Value.as_str(value) {
+                    .Some(s) => std.text.ascii_upper_str(s)
+                    .None => fail ba_shape.err("modifier: 'texture_type' must be a string")
+                }
+            } else {
+                "CLOUDS"
+            }
+        }
+        .None => "CLOUDS"
+    }
+    md_build_texture(kind, ba_shape.Value.Null, m)?
+}
+
+priv fn md_texture_from_name(name: str, outer: ba_shape.Value) -> (ba_shape.gn.Texture, f64, f64) fails { ba_shape.ShapeError } {
+    let lower = std.text.ascii_lower_str(name)
+    let kind: str = if std.text.contains(lower, "cloud") || std.text.contains(lower, "noise") {
+        "CLOUDS"
+    } else if std.text.contains(lower, "voronoi") || std.text.contains(lower, "cell") {
+        "VORONOI"
+    } else if std.text.contains(lower, "wave") || std.text.contains(lower, "wood") || std.text.contains(lower, "marble") {
+        "WAVE"
+    } else if std.text.contains(lower, "image") || std.text.contains(lower, "height") {
+        "IMAGE"
+    } else {
+        let fallback_kind: Option<str> = match ba_shape.Value.get(outer, "texture_type") {
+            .Some(v) => match ba_shape.Value.as_str(v) {
+                .Some(s) => .Some(std.text.ascii_upper_str(s))
+                .None => .None
+            }
+            .None => .None
+        }
+        match fallback_kind {
+            .Some(s) => s
+            .None => fail ba_shape.fallback("DISPLACE texture '${name}' is not supported")
+        }
+    }
+    md_build_texture(kind, ba_shape.Value.Null, outer)?
+}
+
+priv fn md_texture_number(
+    desc: ba_shape.Value,
+    outer: ba_shape.Value,
+    keys: [str],
+    default: f32,
+) -> f32 fails { ba_shape.ShapeError } {
+    let i = 0u64
+    while i < keys.len() {
+        let key = keys[i]
+        let opt: Option<ba_shape.Value> = match ba_shape.Value.get(desc, key) {
+            .Some(v) => .Some(v)
+            .None => ba_shape.Value.get(outer, key)
+        }
+        match opt {
+            .Some(value) => {
+                if !ba_shape.Value.is_null(value) {
+                    return md_value_f32(value, key)?
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    default
+}
+
+priv fn md_texture_uint(
+    desc: ba_shape.Value,
+    outer: ba_shape.Value,
+    keys: [str],
+) -> Option<u32> fails { ba_shape.ShapeError } {
+    let i = 0u64
+    while i < keys.len() {
+        let key = keys[i]
+        let opt: Option<ba_shape.Value> = match ba_shape.Value.get(desc, key) {
+            .Some(v) => .Some(v)
+            .None => ba_shape.Value.get(outer, key)
+        }
+        match opt {
+            .Some(value) => {
+                if !ba_shape.Value.is_null(value) {
+                    let number = match ba_shape.Value.as_u64(value) {
+                        .Some(n) => n
+                        .None => fail ba_shape.err("modifier: '${key}' must be an integer")
+                    }
+                    if number > std.u32.MAX.to_u64() {
+                        fail ba_shape.err("modifier: '${key}' is out of range")
+                    }
+                    return .Some(number.to_u32())
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn md_build_texture(
+    kind: str,
+    desc: ba_shape.Value,
+    outer: ba_shape.Value,
+) -> (ba_shape.gn.Texture, f64, f64) fails { ba_shape.ShapeError } {
+    let upper = std.text.ascii_upper_str(kind)
+    if upper == "CLOUDS" || upper == "NOISE" || upper == "CLOUDS_TEXTURE" || upper == "NOISE_TEXTURE" {
+        let scale = md_texture_number(desc, outer, ["noise_scale", "scale", "size"], 1.0f32)?
+        let detail_value = md_texture_number(desc, outer, ["noise_depth", "detail"], 2.0f32)?
+        let detail_int = std.f32.is_finite(detail_value)
+            && detail_value >= 0.0f32
+            && std.f32.abs(std.f32.fract(detail_value)) < 1e-6f32
+            && detail_value.to_f64() <= std.u32.MAX.to_f64()
+        if !detail_int {
+            fail ba_shape.err("modifier: DISPLACE noise detail must be a non-negative integer")
+        }
+        let detail = detail_value.to_u32()
+        let roughness = md_texture_number(desc, outer, ["roughness"], 0.5f32)?
+        if roughness < 0.0f32 || roughness > 1.0f32 {
+            fail ba_shape.err("modifier: DISPLACE roughness must be between 0 and 1")
+        }
+        return (
+            ba_shape.gn.Texture.Noise {
+                scale: scale,
+                detail: detail,
+                roughness: roughness,
+            },
+            0.0f64,
+            1.0f64,
+        )
+    }
+    if upper == "VORONOI" || upper == "CELLS" || upper == "VORONOI_TEXTURE" || upper == "CELL_TEXTURE" {
+        let scale = md_texture_number(desc, outer, ["noise_scale", "scale", "size"], 1.0f32)?
+        return (ba_shape.gn.Texture.Voronoi { scale: scale }, 0.0f64, 2.0f64)
+    }
+    if upper == "WOOD"
+        || upper == "MARBLE"
+        || upper == "WAVE"
+        || upper == "WAVE_TEXTURE"
+        || upper == "WOOD_TEXTURE"
+        || upper == "MARBLE_TEXTURE"
+    {
+        let wave_raw: Option<ba_shape.Value> = match ba_shape.Value.get(desc, "wave_type") {
+            .Some(v) => .Some(v)
+            .None => ba_shape.Value.get(outer, "wave_type")
+        }
+        match wave_raw {
+            .Some(value) => {
+                match ba_shape.Value.as_str(value) {
+                    .Some(wave) => {
+                        if std.text.eq_ignore_ascii_case(wave, "RINGS") {
+                            fail ba_shape.fallback("DISPLACE wave RINGS texture is not supported")
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        let scale = md_texture_number(desc, outer, ["noise_scale", "scale", "size"], 1.0f32)?
+        let distortion = md_texture_number(desc, outer, ["distortion", "noise_distortion"], 0.0f32)?
+        let phase = md_texture_number(desc, outer, ["phase"], 0.0f32)?
+        return (
+            ba_shape.gn.Texture.Wave {
+                scale: scale,
+                distortion: distortion,
+                phase: phase,
+            },
+            0.0f64,
+            1.0f64,
+        )
+    }
+    if upper == "IMAGE" || upper == "HEIGHT" || upper == "HEIGHT_TEXTURE" || upper == "IMAGE_TEXTURE" {
+        let size_value: Option<ba_shape.Value> = match ba_shape.Value.get(desc, "size") {
+            .Some(v) => .Some(v)
+            .None => ba_shape.Value.get(outer, "size")
+        }
+        let width: Option<u32> = md_texture_uint(desc, outer, ["width"])?
+        let height: Option<u32> = md_texture_uint(desc, outer, ["height"])?
+        if width is .None || height is .None {
+            match size_value {
+                .Some(sv) => {
+                    if ba_shape.Value.is_array(sv) && ba_shape.Value.len(sv) == 2u64 {
+                        if width is .None {
+                            let item = ba_shape.Value.at_or_null(sv, 0u64)
+                            let number = match ba_shape.Value.as_u64(item) {
+                                .Some(n) => n
+                                .None => fail ba_shape.err("modifier: texture size must be integers")
+                            }
+                            if number > std.u32.MAX.to_u64() {
+                                fail ba_shape.err("modifier: texture size is out of range")
+                            }
+                            width = .Some(number.to_u32())
+                        }
+                        if height is .None {
+                            let item = ba_shape.Value.at_or_null(sv, 1u64)
+                            let number = match ba_shape.Value.as_u64(item) {
+                                .Some(n) => n
+                                .None => fail ba_shape.err("modifier: texture size must be integers")
+                            }
+                            if number > std.u32.MAX.to_u64() {
+                                fail ba_shape.err("modifier: texture size is out of range")
+                            }
+                            height = .Some(number.to_u32())
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        let w = match width {
+            .Some(v) => v
+            .None => fail ba_shape.fallback("DISPLACE image texture requires width and height")
+        }
+        let h = match height {
+            .Some(v) => v
+            .None => fail ba_shape.fallback("DISPLACE image texture requires width and height")
+        }
+        if w == 0u32 || h == 0u32 {
+            fail ba_shape.err("modifier: invalid texture size")
+        }
+        let count = w.checked_mul(h) ?? fail ba_shape.err("modifier: texture size overflow")
+        let pixels_opt: Option<ba_shape.Value> = match ba_shape.Value.get(desc, "pixels") {
+            .Some(v) => .Some(v)
+            .None => ba_shape.Value.get(outer, "pixels")
+        }
+        let pixels = match pixels_opt {
+            .Some(v) => v
+            .None => fail ba_shape.fallback("DISPLACE image texture requires pixels")
+        }
+        if !ba_shape.Value.is_array(pixels) {
+            fail ba_shape.err("modifier: texture pixels must be an array")
+        }
+        let pixel_count = ba_shape.Value.len(pixels)
+        if pixel_count != count.to_u64() {
+            fail ba_shape.err("modifier: texture pixel count does not match size")
+        }
+        let values = Vec.with_capacity<f32>(pixel_count)
+        let min = std.f64.INFINITY
+        let max = std.f64.NEG_INFINITY
+        let i = 0u64
+        while i < pixel_count {
+            let pixel = ba_shape.Value.at_or_null(pixels, i)
+            let value = md_value_f32(pixel, "pixels")?
+            min = std.f64.min(min, value.to_f64())
+            max = std.f64.max(max, value.to_f64())
+            values.push(value)
+            i += 1u64
+        }
+        return (
+            ba_shape.gn.Texture.Height {
+                size: [w, h],
+                pixels: values,
+            },
+            min,
+            max,
+        )
+    }
+    fail ba_shape.fallback("DISPLACE texture type '${upper}' is not supported")
+}
+
+priv fn md_preflight_displace(
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+    strength: f32,
+    mid_level: f32,
+    direction: ba_shape.gn.Direction,
+    texture: ba_shape.gn.Texture,
+    texture_range: (f64, f64),
+) -> () fails { ba_shape.ShapeError } {
+    if geometry.positions.len() == 0u64 || geometry.indices.len() == 0u64 {
+        return
+    }
+    match texture {
+        .Height { size, pixels } => {
+            let _ = size
+            let i = 0u64
+            while i < pixels.len() {
+                if !std.f32.is_finite(pixels[i]) {
+                    fail ba_shape.err("modifier: texture pixels must be finite")
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    let lo: f64 = if texture is .Noise { 0.0f64 }
+        else if texture is .Voronoi { 0.0f64 }
+        else if texture is .Wave { 0.0f64 }
+        else { texture_range.0 }
+    let hi: f64 = if texture is .Noise { 1.0f64 }
+        else if texture is .Voronoi { 2.0f64 }
+        else if texture is .Wave { 1.0f64 }
+        else { texture_range.1 }
+    let dev_lo = std.f64.abs(mid_level.to_f64() - lo)
+    let dev_hi = std.f64.abs(hi - mid_level.to_f64())
+    let deviation = std.f64.max(dev_lo, dev_hi)
+    let amount = std.f32.abs(strength).to_f64() * deviation
+    let expand: [f64; 3] = if direction is .Normal {
+        [amount, amount, amount]
+    } else if direction is .X {
+        [amount, 0.0f64, 0.0f64]
+    } else if direction is .Y {
+        [0.0f64, amount, 0.0f64]
+    } else {
+        [0.0f64, 0.0f64, amount]
+    }
+    let _ = md_bounds_expand(bounds, expand)?
+}
+
+priv fn md_parse_triangulate(
+    m: ba_shape.Value,
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+) -> MdPlan fails { ba_shape.ShapeError } {
+    md_check_keys(m, "TRIANGULATE", MD_TRIANGULATE_KEYS)?
+    let quad = std.text.ascii_upper_str(md_string_prop(m, "quad_method", "BEAUTY")?)
+    let quad_ok = quad == "BEAUTY"
+        || quad == "FIXED"
+        || quad == "ALTERNATE"
+        || quad == "SHORTEST_DIAGONAL"
+        || quad == "SHORT_EDGE"
+        || quad == "LONG_EDGE"
+    if !quad_ok {
+        fail ba_shape.fallback("TRIANGULATE quad_method '${quad}' is not supported")
+    }
+    let ngon = std.text.ascii_upper_str(md_string_prop(m, "ngon_method", "BEAUTY")?)
+    if ngon != "BEAUTY" && ngon != "CLIP" && ngon != "EAR_CLIP" {
+        fail ba_shape.fallback("TRIANGULATE ngon_method '${ngon}' is not supported")
+    }
+    let _ = md_uint_prop(m, "min_vertices", 4u32, 3u32, std.u32.MAX)?
+    if md_bool_prop(m, "keep_custom_normals", false)? {
+        fail ba_shape.fallback("TRIANGULATE keep_custom_normals is not supported")
+    }
+    md_bounds_validate(bounds)?
+    let _ = md_validate_input(geometry)?
+    MdPlan.MdTri
+}
+
+priv fn md_parse_smooth(
+    m: ba_shape.Value,
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+) -> MdPlan fails { ba_shape.ShapeError } {
+    md_check_keys(m, "SMOOTH", MD_SMOOTH_KEYS)?
+    let factor = md_float_prop(m, "factor", 0.5f32)?
+    if !std.f32.is_finite(factor) {
+        fail ba_shape.err("modifier: SMOOTH factor must be finite")
+    }
+    let iterations = md_uint_prop(m, "iterations", 1u32, 0u32, std.u32.MAX)?
+    let axes: [bool; 3] = [
+        md_bool_prop(m, "use_x", true)?,
+        md_bool_prop(m, "use_y", true)?,
+        md_bool_prop(m, "use_z", true)?,
+    ]
+    md_bounds_validate(bounds)?
+    let _ = md_validate_input(geometry)?
+    MdPlan.MdSmooth(MdSmooth {
+        factor: factor,
+        iterations: iterations,
+        axes: axes,
+    })
+}
+
+priv fn md_parse_weld(
+    m: ba_shape.Value,
+    geometry: ba_shape.Geometry,
+    bounds: MdBounds,
+) -> MdPlan fails { ba_shape.ShapeError } {
+    md_check_keys(m, "WELD", MD_WELD_KEYS)?
+    let threshold = md_float_prop(m, "merge_threshold", 0.001f32)?
+    if threshold < 0.0f32 {
+        fail ba_shape.err("modifier: WELD merge_threshold must be non-negative")
+    }
+    let mode = std.text.ascii_upper_str(md_string_prop(m, "mode", "ALL")?)
+    let connected: bool = if mode == "ALL" {
+        false
+    } else if mode == "CONNECTED" {
+        true
+    } else {
+        fail ba_shape.fallback("WELD mode '${mode}' is not supported")
+    }
+    md_bounds_validate(bounds)?
+    let _ = md_validate_input(geometry)?
+    MdPlan.MdWeld(MdWeld {
+        threshold: threshold,
+        connected: connected,
+    })
+}
+
+priv fn md_apply_boolean(
+    mut doc: ba_shape.Document,
+    target_index: u64,
+    m: ba_shape.Value,
+) -> () fails { ba_shape.ShapeError } {
+    md_check_keys(m, "BOOLEAN", MD_BOOLEAN_KEYS)?
+    let operand_type = std.text.ascii_upper_str(md_string_prop(m, "operand_type", "OBJECT")?)
+    if operand_type != "OBJECT" {
+        fail ba_shape.fallback("BOOLEAN operand_type '${operand_type}' is not supported")
+    }
+    match ba_shape.Value.get(m, "use_boolean_collection") {
+        .Some(value) => {
+            match ba_shape.Value.as_bool(value) {
+                .Some(enabled) => {
+                    if enabled {
+                        fail ba_shape.fallback("BOOLEAN collection operands are not supported")
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match ba_shape.Value.get(m, "collection") {
+        .Some(value) => {
+            if !ba_shape.Value.is_null(value) {
+                fail ba_shape.fallback("BOOLEAN collection operands are not supported")
+            }
+        }
+        .None => {}
+    }
+    let solver = std.text.ascii_upper_str(md_string_prop(m, "solver", "EXACT")?)
+    let solver_ok = solver == "EXACT" || solver == "FAST" || solver == "MANIFOLD"
+    if !solver_ok {
+        fail ba_shape.fallback("BOOLEAN solver '${solver}' is not supported")
+    }
+    if md_bool_prop(m, "use_self", false)? {
+        fail ba_shape.fallback("BOOLEAN use_self is not supported")
+    }
+    if md_bool_prop(m, "use_hole_tolerant", false)? {
+        fail ba_shape.fallback("BOOLEAN use_hole_tolerant is not supported")
+    }
+    let _ = md_float_prop(m, "double_threshold", 0.0f32)?
+    let _ = md_string_prop(m, "material_mode", "INDEX")?
+    let operation_name = std.text.ascii_upper_str(md_string_prop(m, "operation", "DIFFERENCE")?)
+    let operation: str = if operation_name == "DIFFERENCE" {
+        "difference"
+    } else if operation_name == "UNION" {
+        "union"
+    } else if operation_name == "INTERSECT" {
+        "intersect"
+    } else {
+        fail ba_shape.fallback("BOOLEAN operation '${operation_name}' is not supported")
+    }
+    let operand_name = match ba_shape.Value.get(m, "object") {
+        .Some(value) => match ba_shape.Value.as_str(value) {
+            .Some(s) => if s.len() == 0u64 {
+                fail ba_shape.err("BOOLEAN modifier requires an object operand")
+            } else {
+                s
+            }
+            .None => fail ba_shape.err("BOOLEAN modifier requires an object operand")
+        }
+        .None => fail ba_shape.err("BOOLEAN modifier requires an object operand")
+    }
+    let operand_index = md_object_index(doc, operand_name)?
+    if operand_index == target_index {
+        fail ba_shape.fallback("BOOLEAN modifier cannot use the target object as its operand")
+    }
+    let target_world = ba_shape.Transform.matrix(doc.meshes[target_index].transform)
+    if !md_is_normal_f32(math.Mat4.determinant(target_world)) {
+        fail ba_shape.err("BOOLEAN target transform is singular")
+    }
+    let operand_world = ba_shape.Transform.matrix(doc.meshes[operand_index].transform)
+    if !md_is_normal_f32(math.Mat4.determinant(operand_world)) {
+        fail ba_shape.err("BOOLEAN operand transform is singular")
+    }
+    let target_inv = match math.Mat4.try_inverse(target_world) {
+        .Some(v) => v
+        .None => fail ba_shape.err("BOOLEAN target transform is singular")
+    }
+    let to_local = math.Mat4.mul(target_inv, operand_world)
+    if !math.Mat4.is_finite(to_local) {
+        fail ba_shape.err("BOOLEAN local operand transform is not finite")
+    }
+    let reflected = math.Mat4.determinant(to_local) < 0.0f32
+    let operand_geometry = doc.meshes[operand_index].geometry.clone()
+    let local_positions = Vec.with_capacity<[f32; 3]>(operand_geometry.positions.len())
+    let pi = 0u64
+    while pi < operand_geometry.positions.len() {
+        let raw = operand_geometry.positions[pi]
+        let point = math.Mat4.transform_point3(to_local, ba_shape.v3_from_arr(raw))
+        let within = math.Vec3.is_finite(point)
+        if !within {
+            fail ba_shape.err("BOOLEAN operand exceeds supported bounds in target basis")
+        }
+        local_positions.push(ba_shape.v3_to_arr(point))
+        pi += 1u64
+    }
+    let local_indices = Vec.with_capacity<[u32; 3]>(operand_geometry.indices.len())
+    let ti = 0u64
+    while ti < operand_geometry.indices.len() {
+        let triangle = operand_geometry.indices[ti]
+        if reflected {
+            local_indices.push([triangle[0], triangle[2], triangle[1]])
+        } else {
+            local_indices.push([triangle[0], triangle[1], triangle[2]])
+        }
+        ti += 1u64
+    }
+    let operand_local = ba_shape.Geometry {
+        positions: local_positions,
+        indices: local_indices,
+    }
+    let _ = md_validate_input(operand_local)?
+    let total_triangles = doc.meshes[target_index].geometry.indices.len()
+        .checked_add(operand_local.indices.len())
+        ?? fail ba_shape.err("BOOLEAN input triangle count overflow")
+    if total_triangles > std.u32.MAX.to_u64() {
+        fail ba_shape.err("BOOLEAN input exceeds the u32 index range")
+    }
+    let base_geometry = doc.meshes[target_index].geometry.clone()
+    let temp = ba_shape.Document.new()
+    temp.meshes.push(ba_shape.Object {
+        name: "__modifier_base",
+        transform: ba_shape.Transform.default(),
+        geometry: base_geometry.clone(),
+        material: .None,
+    })
+    temp.meshes.push(ba_shape.Object {
+        name: "__modifier_operand",
+        transform: ba_shape.Transform.default(),
+        geometry: operand_local.clone(),
+        material: .None,
+    })
+    let params = ba_shape.Value.obj()
+    params.set("operation", ba_shape.Value.str(operation))
+    params.set("base", ba_shape.Value.str("__modifier_base"))
+    params.set("cutters", ba_shape.Value.str("__modifier_operand"))
+    let outcome = try ba_shape.boolean.boolean(temp, params)
+    match outcome {
+        .Ok(geometry_opt) => {
+            match geometry_opt {
+                .Some(geometry) => {
+                    let checked = try md_validate_output(geometry)
+                    match checked {
+                        .Ok(_) => {
+                            doc.meshes[target_index].geometry = geometry
+                        }
+                        .Err(error) => {
+                            doc.meshes[target_index].geometry = base_geometry
+                            fail error
+                        }
+                    }
+                }
+                .None => {
+                    doc.meshes[target_index].geometry = ba_shape.Geometry.new()
+                }
+            }
+        }
+        .Err(error) => {
+            doc.meshes[target_index].geometry = base_geometry
+            fail error
+        }
+    }
+}
+
+priv fn md_apply_plan(
+    mut doc: ba_shape.Document,
+    index: u64,
+    plan: MdPlan,
+) -> () fails { ba_shape.ShapeError } {
+    let original = doc.meshes[index].geometry.clone()
+    let result = try md_execute_plan(original, plan)
+    match result {
+        .Ok(output) => {
+            doc.meshes[index].geometry = output
+        }
+        .Err(error) => {
+            doc.meshes[index].geometry = original
+            fail error
+        }
+    }
+}
+
+priv fn md_execute_plan(geometry: ba_shape.Geometry, plan: MdPlan) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    if geometry.positions.len() == 0u64 {
+        return geometry.clone()
+    }
+    let out = match plan {
+        .MdTri => {
+            if geometry.indices.len() == 0u64 {
+                geometry.clone()
+            } else {
+                md_execute_triangulate(geometry)?
+            }
+        }
+        .MdMod(modifier) => {
+            if geometry.indices.len() == 0u64 {
+                geometry.clone()
+            } else {
+                md_execute_modifier(geometry, modifier)?
+            }
+        }
+        .MdSmooth(cfg) => md_execute_smooth(geometry, cfg.factor, cfg.iterations, cfg.axes)?
+        .MdWeld(cfg) => md_execute_weld(geometry, cfg.threshold, cfg.connected)?
+    }
+    out
+}
+
+priv fn md_execute_triangulate(geometry: ba_shape.Geometry) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let mesh = md_geometry_to_mesh(geometry)?
+    let output = md_mesh_to_geometry(mesh)?
+    md_validate_output(output)?
+    output
+}
+
+priv fn md_execute_modifier(
+    geometry: ba_shape.Geometry,
+    modifier: ba_shape.gn.Modifier,
+) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let mesh = md_geometry_to_mesh(geometry)?
+    let owned = modifier.clone()
+    let output_mesh = match owned {
+        .Subsurf(op) => ba_shape.gn.apply_subsurf(op, mesh) catch {
+            e => fail ba_shape.err(e.message.clone())
+        }
+        .Mirror(op) => ba_shape.gn.apply_mirror(op, mesh) catch {
+            e => fail ba_shape.err(e.message.clone())
+        }
+        .Array(op) => ba_shape.gn.apply_array(op, mesh) catch {
+            e => fail ba_shape.err(e.message.clone())
+        }
+        .Solidify(op) => ba_shape.gn.apply_solidify(op, mesh) catch {
+            e => fail ba_shape.err(e.message.clone())
+        }
+        .Bevel(op) => ba_shape.gn.apply_bevel(op, mesh) catch {
+            e => fail ba_shape.err(e.message.clone())
+        }
+        .Displace(op) => ba_shape.gn.apply_displace(op, mesh) catch {
+            e => fail ba_shape.err(e.message.clone())
+        }
+    }
+    let output = md_mesh_to_geometry(output_mesh)?
+    md_validate_output(output)?
+    output
+}
+
+priv fn md_geometry_to_mesh(geometry: ba_shape.Geometry) -> ba_shape.gn.Mesh fails { ba_shape.ShapeError } {
+    let vertices = geometry.positions.len()
+    let triangles = geometry.indices.len()
+    if vertices > std.u32.MAX.to_u64() {
+        fail ba_shape.err("modifier: mesh vertex count exceeds the u32 index range")
+    }
+    if triangles > std.u32.MAX.to_u64() {
+        fail ba_shape.err("modifier: mesh triangle count exceeds the u32 index range")
+    }
+    let positions = Vec.with_capacity<math.Vec3>(vertices)
+    let pi = 0u64
+    while pi < vertices {
+        let p = geometry.positions[pi]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            fail ba_shape.err("modifier: non-finite vertex coordinate")
+        }
+        positions.push(ba_shape.v3_from_arr(p))
+        pi += 1u64
+    }
+    let tris = Vec.with_capacity<[u32; 3]>(triangles)
+    let ti = 0u64
+    while ti < triangles {
+        let tri = geometry.indices[ti]
+        if tri[0].to_u64() >= vertices || tri[1].to_u64() >= vertices || tri[2].to_u64() >= vertices {
+            fail ba_shape.err("modifier: triangle index out of range")
+        }
+        tris.push([tri[0], tri[1], tri[2]])
+        ti += 1u64
+    }
+    ba_shape.gn.Mesh.from_triangles_vec(positions, tris) catch {
+        e => fail ba_shape.err(e.message.clone())
+    }
+}
+
+priv fn md_mesh_to_geometry(mesh: ba_shape.gn.Mesh) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    ba_shape.gn.Mesh.validate(mesh) catch {
+        e => fail ba_shape.err(e.message.clone())
+    }
+    let vertex_count = mesh.positions.len()
+    if vertex_count > std.u32.MAX.to_u64() {
+        fail ba_shape.err("modifier: output vertex count exceeds the u32 index range")
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(vertex_count)
+    let pi = 0u64
+    while pi < vertex_count {
+        let raw = mesh.positions[pi]
+        let point: [f32; 3] = [raw.x, raw.y, raw.z]
+        let k = 0u64
+        while k < 3u64 {
+            let coord = point[k]
+            if !std.f32.is_finite(coord) {
+                fail ba_shape.err("modifier: output coordinate is not finite")
+            }
+            k += 1u64
+        }
+        positions.push(point)
+        pi += 1u64
+    }
+    let indices = Vec.new<[u32; 3]>()
+    let face_count_change = if mesh.face_offsets.len() > 0u64 { mesh.face_offsets.len() - 1u64 } else { 0u64 }
+    let fi = 0u64
+    while fi < face_count_change {
+        let start = mesh.face_offsets[fi].to_u64()
+        let end = mesh.face_offsets[fi + 1u64].to_u64()
+        let face_len = end - start
+        if face_len < 3u64 {
+            fail ba_shape.err("modifier: degenerate output face")
+        }
+        let vi = start
+        while vi < end {
+            if mesh.indices[vi].to_u64() >= vertex_count {
+                fail ba_shape.err("modifier: output face index out of range")
+            }
+            vi += 1u64
+        }
+        let added = face_len - 2u64
+        let total_indices = indices.len().checked_add(added) ?? fail ba_shape.err("modifier: output triangle count exceeds the u32 index range")
+        if total_indices > std.u32.MAX.to_u64() {
+            fail ba_shape.err("modifier: output triangle count exceeds the u32 index range")
+        }
+        let base = mesh.indices[start]
+        let k = start + 1u64
+        while k + 1u64 < end {
+            indices.push([base, mesh.indices[k], mesh.indices[k + 1u64]])
+            k += 1u64
+        }
+        fi += 1u64
+    }
+    ba_shape.Geometry { positions: positions, indices: indices }
+}
+
+// ---------------------------------------------------------------------------
+// Clean-room SMOOTH (Laplacian) and WELD (spatial-hash distance) modifiers
+// ---------------------------------------------------------------------------
+
+pub fn smooth(
+    g: ba_shape.Geometry,
+    factor: f32,
+    iterations: u32,
+    axes: [bool; 3],
+) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let _ = md_validate_input(g)?
+    if !std.f32.is_finite(factor) {
+        fail ba_shape.err("modifier: SMOOTH factor must be finite")
+    }
+    if g.positions.len() == 0u64
+        || iterations == 0u32
+        || factor == 0.0f32
+        || (!axes[0] && !axes[1] && !axes[2])
+    {
+        return g.clone()
+    }
+    let n = g.positions.len()
+    let adjacency: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    let ai = 0u64
+    while ai < n {
+        adjacency.push(Vec.new<u32>())
+        ai += 1u64
+    }
+    let ti = 0u64
+    while ti < g.indices.len() {
+        let tri = g.indices[ti]
+        md_add_adjacency(mut adjacency, tri[0], tri[1])
+        md_add_adjacency(mut adjacency, tri[1], tri[2])
+        md_add_adjacency(mut adjacency, tri[2], tri[0])
+        ti += 1u64
+    }
+    let di = 0u64
+    while di < n {
+        adjacency[di].sort()
+        adjacency[di].dedup()
+        di += 1u64
+    }
+    let current = g.positions.clone()
+    let iter = 0u32
+    while iter < iterations {
+        let prev = current.clone()
+        let vi = 0u64
+        while vi < n {
+            let p = prev[vi]
+            let deg = adjacency[vi].len()
+            let ox = p[0].to_f64()
+            let oy = p[1].to_f64()
+            let oz = p[2].to_f64()
+            let tx = 0.0f64
+            let ty = 0.0f64
+            let tz = 0.0f64
+            if deg != 0u64 {
+                let sx = 0.0f64
+                let sy = 0.0f64
+                let sz = 0.0f64
+                let k = 0u64
+                while k < deg {
+                    let nb = adjacency[vi][k].to_u64()
+                    let q = prev[nb]
+                    sx = sx + q[0].to_f64()
+                    sy = sy + q[1].to_f64()
+                    sz = sz + q[2].to_f64()
+                    k += 1u64
+                }
+                let inv = 1.0f64 / deg.to_f64()
+                tx = 0.5f64 * (ox + sx * inv)
+                ty = 0.5f64 * (oy + sy * inv)
+                tz = 0.5f64 * (oz + sz * inv)
+            }
+            let f = factor.to_f64()
+            let nx = if axes[0] { ox + (tx - ox) * f } else { ox }
+            let ny = if axes[1] { oy + (ty - oy) * f } else { oy }
+            let nz = if axes[2] { oz + (tz - oz) * f } else { oz }
+            current[vi] = [nx.to_f32(), ny.to_f32(), nz.to_f32()]
+            vi += 1u64
+        }
+        iter += 1u32
+    }
+    let out = ba_shape.Geometry {
+        positions: current,
+        indices: g.indices.clone(),
+    }
+    md_validate_output(out)?
+    out
+}
+
+priv fn md_execute_smooth(
+    geometry: ba_shape.Geometry,
+    factor: f32,
+    iterations: u32,
+    axes: [bool; 3],
+) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    smooth(geometry, factor, iterations, axes)?
+}
+
+priv fn md_add_adjacency(mut adjacency: Vec<Vec<u32>>, a: u32, b: u32) {
+    if a == b {
+        return
+    }
+    adjacency[a.to_u64()].push(b)
+    adjacency[b.to_u64()].push(a)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MdWeldCell {
+    priv x: i64 = 0i64
+    priv y: i64 = 0i64
+    priv z: i64 = 0i64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MdWeldPosKey {
+    priv x: u32 = 0u32
+    priv y: u32 = 0u32
+    priv z: u32 = 0u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct MdWeldTriKey {
+    priv a: u32 = 0u32
+    priv b: u32 = 0u32
+    priv c: u32 = 0u32
+}
+
+priv fn md_weld_tri_key(a: u32, b: u32, c: u32) -> MdWeldTriKey {
+    let x = a
+    let y = b
+    let z = c
+    if x > y {
+        let t = x
+        x = y
+        y = t
+    }
+    if y > z {
+        let t = y
+        y = z
+        z = t
+    }
+    if x > y {
+        let t = x
+        x = y
+        y = t
+    }
+    MdWeldTriKey { a: x, b: y, c: z }
+}
+
+priv fn md_floor_f64_to_i64(v: f64) -> i64 {
+    let f = std.f64.floor(v)
+    if std.f64.is_nan(f) {
+        return 0i64
+    }
+    if f >= 9223372036854775808.0f64 {
+        std.i64.MAX
+    } else if f <= -9223372036854775808.0f64 {
+        std.i64.MIN
+    } else {
+        f.to_i64()
+    }
+}
+
+priv fn md_weld_cell_of(p: [f32; 3], cell: f64) -> MdWeldCell {
+    if !std.f64.is_finite(cell) {
+        return MdWeldCell { x: 0i64, y: 0i64, z: 0i64 }
+    }
+    MdWeldCell {
+        x: md_floor_f64_to_i64(p[0].to_f64() / cell),
+        y: md_floor_f64_to_i64(p[1].to_f64() / cell),
+        z: md_floor_f64_to_i64(p[2].to_f64() / cell),
+    }
+}
+
+priv fn md_coord_bits(x: f32) -> u32 {
+    if x == 0.0f32 { 0.0f32.to_bits() } else { x.to_bits() }
+}
+
+priv fn md_weld_find(mut parent: Vec<u32>, x: u32) -> u32 {
+    let cur = x
+    while parent[cur.to_u64()] != cur {
+        let p = parent[cur.to_u64()]
+        parent[cur.to_u64()] = parent[p.to_u64()]
+        cur = p
+    }
+    cur
+}
+
+priv fn md_weld_union(mut parent: Vec<u32>, a: u32, b: u32) {
+    let ra = md_weld_find(mut parent, a)
+    let rb = md_weld_find(mut parent, b)
+    if ra == rb {
+        return
+    }
+    if ra < rb {
+        parent[rb.to_u64()] = ra
+    } else {
+        parent[ra.to_u64()] = rb
+    }
+}
+
+priv fn md_weld_try_pair(
+    mut parent: Vec<u32>,
+    positions: [[f32; 3]],
+    a: u32,
+    b: u32,
+    thresh_sq: f64,
+) {
+    if a == b {
+        return
+    }
+    let p = positions[a.to_u64()]
+    let q = positions[b.to_u64()]
+    let dx = p[0].to_f64() - q[0].to_f64()
+    let dy = p[1].to_f64() - q[1].to_f64()
+    let dz = p[2].to_f64() - q[2].to_f64()
+    let d2 = dx * dx + dy * dy + dz * dz
+    if d2 <= thresh_sq {
+        md_weld_union(mut parent, a, b)
+    }
+}
+
+pub fn weld(g: ba_shape.Geometry, merge_threshold: f32) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    md_execute_weld(g, merge_threshold, false)?
+}
+
+priv fn md_execute_weld(
+    g: ba_shape.Geometry,
+    merge_threshold: f32,
+    connected: bool,
+) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let _ = md_validate_input(g)?
+    if !std.f32.is_finite(merge_threshold) || merge_threshold < 0.0f32 {
+        fail ba_shape.err("modifier: WELD merge_threshold must be non-negative and finite")
+    }
+    if g.positions.len() == 0u64 {
+        return g.clone()
+    }
+    let n = g.positions.len()
+    let thresh = merge_threshold.to_f64()
+    let thresh_sq = thresh * thresh
+    let target: Vec<u32> = Vec.filled<u32>(n, std.u32.MAX)
+    if connected {
+        let parent: Vec<u32> = Vec.with_capacity<u32>(n)
+        let init = 0u64
+        while init < n {
+            parent.push(init.to_u32())
+            init += 1u64
+        }
+        let ti = 0u64
+        while ti < g.indices.len() {
+            let tri = g.indices[ti]
+            md_weld_try_pair(mut parent, g.positions.view_of(), tri[0], tri[1], thresh_sq)
+            md_weld_try_pair(mut parent, g.positions.view_of(), tri[1], tri[2], thresh_sq)
+            md_weld_try_pair(mut parent, g.positions.view_of(), tri[2], tri[0], thresh_sq)
+            ti += 1u64
+        }
+        let ri = 0u64
+        while ri < n {
+            target[ri] = md_weld_find(mut parent, ri.to_u32())
+            ri += 1u64
+        }
+    } else if merge_threshold == 0.0f32 {
+        let buckets: Map<MdWeldPosKey, Vec<u32>> = Map.new<MdWeldPosKey, Vec<u32>>()
+        let i = 0u64
+        while i < n {
+            let p = g.positions[i]
+            let key = MdWeldPosKey {
+                x: md_coord_bits(p[0]),
+                y: md_coord_bits(p[1]),
+                z: md_coord_bits(p[2]),
+            }
+            buckets.push_entry(key, i.to_u32())
+            i += 1u64
+        }
+        let i = 0u64
+        while i < n {
+            if target[i] == std.u32.MAX || target[i] == i.to_u32() {
+                let p = g.positions[i]
+                let key = MdWeldPosKey {
+                    x: md_coord_bits(p[0]),
+                    y: md_coord_bits(p[1]),
+                    z: md_coord_bits(p[2]),
+                }
+                let found = false
+                match buckets.lookup(key) {
+                    .Some(bucket) => {
+                        let b = 0u64
+                        while b < bucket.len() {
+                            let j = bucket[b].to_u64()
+                            if j != i && target[j] == std.u32.MAX {
+                                target[j] = i.to_u32()
+                                found = true
+                            }
+                            b += 1u64
+                        }
+                    }
+                    .None => {}
+                }
+                if found {
+                    target[i] = i.to_u32()
+                }
+            }
+            i += 1u64
+        }
+    } else {
+        let cell = std.f64.abs(thresh)
+        let grid: Map<MdWeldCell, Vec<u32>> = Map.new<MdWeldCell, Vec<u32>>()
+        let deltas: [i64; 3] = [-1i64, 0i64, 1i64]
+        let i = 0u64
+        while i < n {
+            grid.push_entry(md_weld_cell_of(g.positions[i], cell), i.to_u32())
+            i += 1u64
+        }
+        let i = 0u64
+        while i < n {
+            if target[i] == std.u32.MAX || target[i] == i.to_u32() {
+                let p = g.positions[i]
+                let base = md_weld_cell_of(p, cell)
+                let found = false
+                let dix = 0u64
+                while dix < 3u64 {
+                    let dx = deltas[dix]
+                    let diy = 0u64
+                    while diy < 3u64 {
+                        let dy = deltas[diy]
+                        let diz = 0u64
+                        while diz < 3u64 {
+                            let dz = deltas[diz]
+                            let key = MdWeldCell {
+                                x: base.x.saturating_add(dx),
+                                y: base.y.saturating_add(dy),
+                                z: base.z.saturating_add(dz),
+                            }
+                            match grid.lookup(key) {
+                                .Some(bucket) => {
+                                    let b = 0u64
+                                    while b < bucket.len() {
+                                        let j = bucket[b].to_u64()
+                                        if j != i && target[j] == std.u32.MAX {
+                                            let q = g.positions[j]
+                                            let ddx = p[0].to_f64() - q[0].to_f64()
+                                            let ddy = p[1].to_f64() - q[1].to_f64()
+                                            let ddz = p[2].to_f64() - q[2].to_f64()
+                                            let d2 = ddx * ddx + ddy * ddy + ddz * ddz
+                                            if d2 <= thresh_sq {
+                                                target[j] = i.to_u32()
+                                                found = true
+                                            }
+                                        }
+                                        b += 1u64
+                                    }
+                                }
+                                .None => {}
+                            }
+                            diz += 1u64
+                        }
+                        diy += 1u64
+                    }
+                    dix += 1u64
+                }
+                if found {
+                    target[i] = i.to_u32()
+                }
+            }
+            i += 1u64
+        }
+    }
+    let fi = 0u64
+    while fi < n {
+        if target[fi] == std.u32.MAX {
+            target[fi] = fi.to_u32()
+        }
+        fi += 1u64
+    }
+    let survivors: Vec<u32> = Vec.with_capacity<u32>(n)
+    let rep_to_new: Vec<u32> = Vec.filled<u32>(n, std.u32.MAX)
+    let si = 0u64
+    while si < n {
+        if target[si] == si.to_u32() {
+            rep_to_new[si] = survivors.len().to_u32()
+            survivors.push(si.to_u32())
+        }
+        si += 1u64
+    }
+    let out_positions = Vec.with_capacity<[f32; 3]>(survivors.len())
+    if connected {
+        let i = 0u64
+        while i < survivors.len() {
+            out_positions.push(g.positions[survivors[i].to_u64()])
+            i += 1u64
+        }
+    } else {
+        let group_counts: Vec<u32> = Vec.filled<u32>(n, 0u32)
+        let vi = 0u64
+        while vi < n {
+            let t = target[vi].to_u64()
+            if t != vi {
+                group_counts[t] = group_counts[t] + 1u32
+            }
+            vi += 1u64
+        }
+        let si2 = 0u64
+        while si2 < survivors.len() {
+            let s = survivors[si2].to_u64()
+            let len = 1u64 + group_counts[s].to_u64()
+            let weight = 1.0f32 / len.to_f32()
+            let p = g.positions[s]
+            out_positions.push([p[0] * weight, p[1] * weight, p[2] * weight])
+            si2 += 1u64
+        }
+        let vi2 = 0u64
+        while vi2 < n {
+            let t = target[vi2].to_u64()
+            if t != vi2 {
+                let len = 1u64 + group_counts[t].to_u64()
+                let weight = 1.0f32 / len.to_f32()
+                let idx = rep_to_new[t].to_u64()
+                let p = g.positions[vi2]
+                let cur = out_positions[idx]
+                out_positions[idx] = [
+                    cur[0] + p[0] * weight,
+                    cur[1] + p[1] * weight,
+                    cur[2] + p[2] * weight,
+                ]
+            }
+            vi2 += 1u64
+        }
+    }
+    let final_map = Vec.with_capacity<u32>(n)
+    let mi = 0u64
+    while mi < n {
+        final_map.push(rep_to_new[target[mi].to_u64()])
+        mi += 1u64
+    }
+    let out_indices = Vec.with_capacity<[u32; 3]>(g.indices.len())
+    let seen = Set.new<MdWeldTriKey>()
+    let ti = 0u64
+    while ti < g.indices.len() {
+        let tri = g.indices[ti]
+        let a = final_map[tri[0].to_u64()]
+        let b = final_map[tri[1].to_u64()]
+        let c = final_map[tri[2].to_u64()]
+        if a != b && b != c && a != c {
+            let key = md_weld_tri_key(a, b, c)
+            if !seen.contains(key) {
+                let _ = seen.insert(move key)
+                out_indices.push([a, b, c])
+            }
+        }
+        ti += 1u64
+    }
+    let out = ba_shape.Geometry {
+        positions: out_positions,
+        indices: out_indices,
+    }
+    md_validate_output(out)?
+    out
+}

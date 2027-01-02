@@ -1,0 +1,2208 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.camera.project_helpers
+
+pub const EPS: f64 = 1e-9
+pub const OCCLUSION_RESOLUTION: i64 = 512i64
+pub const MAX_OCCLUDERS: u64 = 5u64
+
+pub const BOX_EDGES: [(u64, u64); 12] = [
+    (0u64, 1u64),
+    (0u64, 2u64),
+    (0u64, 4u64),
+    (1u64, 3u64),
+    (1u64, 5u64),
+    (2u64, 3u64),
+    (2u64, 6u64),
+    (3u64, 7u64),
+    (4u64, 5u64),
+    (4u64, 6u64),
+    (5u64, 7u64),
+    (6u64, 7u64),
+]
+
+@derive(Copy, Eq)
+pub enum Hold {
+    Nothing,
+    Bounds,
+    Meshes,
+}
+
+pub struct Camera {
+    pub matrix: ba_commands.math.Mat4,
+    pub view_mat: ba_commands.math.Mat4,
+    pub kind: str,
+    pub lens: f64,
+    pub ortho_scale: f64,
+    pub clip_start: f64,
+    pub clip_end: f64,
+    pub plane: [f64; 4],
+}
+
+pub struct Mesh {
+    pub positions: Vec<ba_commands.math.Vec3>,
+    pub triangles: Vec<[u32; 3]>,
+}
+
+pub struct Obj {
+    pub name: str,
+    pub kind: str,
+    pub matrix: ba_commands.math.Mat4,
+    pub bbox: Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)>,
+    pub mesh: Option<Mesh>,
+}
+
+@derive(Copy, Eq)
+pub struct Projection {
+    pub bounds: Option<[f64; 4]>,
+    pub persp_plane: Option<[f64; 4]>,
+    pub depth: Option<(f64, f64)>,
+    pub behind: bool,
+    pub near_clipped: bool,
+    pub far_clipped: bool,
+    pub beyond_far: bool,
+}
+
+pub struct Frame {
+    pub frame: i64,
+    pub camera_name: str,
+    pub camera: Camera,
+    pub camera_info: std.json.Value,
+    pub aspect: f64,
+    pub size: [i64; 2],
+    pub objects: Vec<Obj>,
+}
+
+pub struct Gathered {
+    pub camera: str,
+    pub width: i64,
+    pub height: i64,
+    pub frames: Vec<Frame>,
+}
+
+pub struct Plan {
+    pub frames: Vec<(i64, Option<str>)>,
+    pub seek: bool,
+}
+
+pub struct Shown {
+    pub surface: ba_commands.core.geom.capture.Surface,
+    pub camera: bool,
+    pub haze: Vec<bool>,
+}
+
+pub struct Haze {
+    pub by_name: std.BTreeMap<str, Vec<bool>>,
+}
+
+pub struct OccCount {
+    pub pixels: u64,
+    pub visible: u64,
+    pub occluders: Vec<(str, u64)>,
+}
+
+pub struct OccRow {
+    pub whole: OccCount,
+    pub parts: Vec<(str, OccCount)>,
+}
+
+pub struct OccSpan {
+    pub name: str,
+    pub fraction: f64,
+    pub peak_frame: i64,
+    pub frames: u64,
+    pub frame_start: i64,
+    pub frame_end: i64,
+}
+
+pub struct OccSummary {
+    pub unoccluded: Option<(f64, f64)>,
+    pub min_frame: Option<i64>,
+    pub pixels: Option<(f64, f64)>,
+    pub occluders: Vec<OccSpan>,
+    pub parts: Vec<(str, OccSummary)>,
+}
+
+pub struct Scratch {
+    pub key: Vec<f64>,
+    pub stamp: Vec<u32>,
+    pub pixels: Vec<u64>,
+    pub generation: u32,
+}
+
+pub struct Tally {
+    pub pixels: u64,
+    pub visible: u64,
+    pub hidden: Vec<(u64, u64)>,
+}
+
+pub struct RasterTarget {
+    pub width: u64,
+    pub height: u64,
+    pub scene_mode: bool,
+    pub depth: Vec<f64>,
+    pub owner: Vec<u64>,
+    pub surface_id: u64,
+    pub scratch: Scratch,
+}
+
+pub fn r5(x: f64) -> f64 {
+    if std.f64.is_finite(x) {
+        return round_to(x, 5u64)
+    }
+    0.0f64
+}
+
+pub fn round_to(x: f64, decimals: u64) -> f64 {
+    let scale = 1.0f64
+    let i = 0u64
+    while i < decimals {
+        scale = scale * 10.0f64
+        i += 1u64
+    }
+    std.f64.round(x * scale) / scale
+}
+
+pub fn rounded(values: [f64]) -> std.json.Value {
+    let items = Vec.new<std.json.Value>()
+    for i in 0..values.len() {
+        let v = ba_commands.jv.f64_v(r5(values[i]))
+        items.push(v)
+    }
+    ba_commands.jv.list_v(move items)
+}
+
+pub fn str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0u64
+    while i < n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca != cb {
+            return ca < cb
+        }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+pub fn str_contains(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn contains_u64(xs: [u64], needle: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn widen(range: Option<(f64, f64)>, lo: f64, hi: f64) -> Option<(f64, f64)> {
+    match range {
+        .Some(pair) => {
+            let a = std.f64.min(pair.0, lo)
+            let b = std.f64.max(pair.1, hi)
+            .Some((a, b))
+        }
+        .None => .Some((lo, hi)),
+    }
+}
+
+pub fn union_bounds(into: Option<[f64; 4]>, b: [f64; 4]) -> Option<[f64; 4]> {
+    match into {
+        .Some(u) => .Some([
+            std.f64.min(u[0], b[0]),
+            std.f64.min(u[1], b[1]),
+            std.f64.max(u[2], b[2]),
+            std.f64.max(u[3], b[3]),
+        ]),
+        .None => .Some(b),
+    }
+}
+
+pub fn normalized_axes(m: ba_commands.math.Mat4) -> ba_commands.math.Mat4 {
+    let r = ba_commands.math.Mat4.to_rows(m)
+    let x_axis = ba_commands.math.Vec3.new(r[0], r[4], r[8])
+    let y_axis = ba_commands.math.Vec3.new(r[1], r[5], r[9])
+    let z_axis = ba_commands.math.Vec3.new(r[2], r[6], r[10])
+    let nx = ba_commands.math.Vec3.norm_or(x_axis, ba_commands.math.Vec3.new(1.0f64, 0.0f64, 0.0f64))
+    let ny = ba_commands.math.Vec3.norm_or(y_axis, ba_commands.math.Vec3.new(0.0f64, 1.0f64, 0.0f64))
+    let nz = ba_commands.math.Vec3.norm_or(z_axis, ba_commands.math.Vec3.new(0.0f64, 0.0f64, 1.0f64))
+    let loc = ba_commands.math.Mat4.translation(m)
+    ba_commands.math.Mat4.from_rows_arr([
+        nx.x, ny.x, nz.x, loc.x,
+        nx.y, ny.y, nz.y, loc.y,
+        nx.z, ny.z, nz.z, loc.z,
+        0.0f64, 0.0f64, 0.0f64, 1.0f64,
+    ])
+}
+
+pub fn view_from_matrix(m: ba_commands.math.Mat4) -> ba_commands.math.Mat4 {
+    let n = normalized_axes(m)
+    match ba_commands.math.Mat4.inv(n) {
+        .Some(v) => v,
+        .None => ba_commands.math.Mat4.identity(),
+    }
+}
+
+pub fn with_translation(m: ba_commands.math.Mat4, location: ba_commands.math.Vec3) -> ba_commands.math.Mat4 {
+    let r = ba_commands.math.Mat4.to_rows(m)
+    ba_commands.math.Mat4.from_rows_arr([
+        r[0], r[1], r[2], location.x,
+        r[4], r[5], r[6], location.y,
+        r[8], r[9], r[10], location.z,
+        r[12], r[13], r[14], r[15],
+    ])
+}
+
+pub fn mat4_column(m: ba_commands.math.Mat4, col: u64) -> ba_commands.math.Vec3 {
+    let r = ba_commands.math.Mat4.to_rows(m)
+    ba_commands.math.Vec3.new(r[col], r[4u64 + col], r[8u64 + col])
+}
+
+pub fn box_corners(lo: ba_commands.math.Vec3, hi: ba_commands.math.Vec3) -> Vec<ba_commands.math.Vec3> {
+    let out = Vec.new<ba_commands.math.Vec3>()
+    out.push(ba_commands.math.Vec3.new(lo.x, lo.y, lo.z))
+    out.push(ba_commands.math.Vec3.new(hi.x, lo.y, lo.z))
+    out.push(ba_commands.math.Vec3.new(lo.x, hi.y, lo.z))
+    out.push(ba_commands.math.Vec3.new(hi.x, hi.y, lo.z))
+    out.push(ba_commands.math.Vec3.new(lo.x, lo.y, hi.z))
+    out.push(ba_commands.math.Vec3.new(hi.x, lo.y, hi.z))
+    out.push(ba_commands.math.Vec3.new(lo.x, hi.y, hi.z))
+    out.push(ba_commands.math.Vec3.new(hi.x, hi.y, hi.z))
+    out
+}
+
+pub fn Camera.of(view: ba_commands.core.geom.capture.CameraView) -> Camera {
+    let m = view.matrix_world
+    Camera {
+        matrix: m,
+        view_mat: view.view,
+        kind: view.kind.clone(),
+        lens: view.lens_mm,
+        ortho_scale: view.ortho_scale,
+        clip_start: view.clip_start,
+        clip_end: view.clip_end,
+        plane: ba_commands.core.geom.capture.CameraView.view_plane(view),
+    }
+}
+
+pub fn Camera.perspective(c: Camera) -> bool {
+    c.kind != "ORTHO"
+}
+
+pub fn Camera.location(c: Camera) -> ba_commands.math.Vec3 {
+    ba_commands.math.Mat4.translation(c.matrix)
+}
+
+pub fn Camera.forward(c: Camera) -> ba_commands.math.Vec3 {
+    let col = mat4_column(c.matrix, 2u64)
+    let n = ba_commands.math.Vec3.norm(col)
+    ba_commands.math.Vec3.scale(n, -1.0f64)
+}
+
+pub fn Camera.to_frame(c: Camera, rx: f64, ry: f64) -> (f64, f64) {
+    let x0 = c.plane[0]
+    let x1 = c.plane[1]
+    let y0 = c.plane[2]
+    let y1 = c.plane[3]
+    ( (rx - x0) / (x1 - x0), (ry - y0) / (y1 - y0) )
+}
+
+pub fn Camera.moved_to(c: Camera, location: ba_commands.math.Vec3) -> Camera {
+    let matrix = with_translation(c.matrix, location)
+    Camera {
+        matrix: matrix,
+        view_mat: view_from_matrix(matrix),
+        kind: c.kind.clone(),
+        lens: c.lens,
+        ortho_scale: c.ortho_scale,
+        clip_start: c.clip_start,
+        clip_end: c.clip_end,
+        plane: c.plane,
+    }
+}
+
+pub fn Camera.zoomed(c: Camera, k: f64) -> Camera {
+    let persp = Camera.perspective(c)
+    let plane = c.plane
+    plane[0] = plane[0] / k
+    plane[1] = plane[1] / k
+    plane[2] = plane[2] / k
+    plane[3] = plane[3] / k
+    Camera {
+        matrix: c.matrix,
+        view_mat: c.view_mat,
+        kind: c.kind.clone(),
+        lens: if persp { c.lens * k } else { c.lens },
+        ortho_scale: if persp { c.ortho_scale } else { c.ortho_scale / k },
+        clip_start: c.clip_start,
+        clip_end: c.clip_end,
+        plane: plane,
+    }
+}
+
+pub fn Camera.check_flat(c: Camera, name: str) -> Result<(), ba_protocol.CommandError> {
+    if c.kind != "PERSP" && c.kind != "ORTHO" {
+        let msg = "Camera '$name' is ${c.kind}; only PERSP and ORTHO cameras project to a flat frame"
+        return .Err(ba_commands.jv.err_state_hint(msg, "Use another camera object."))
+    }
+    let x0 = c.plane[0]
+    let x1 = c.plane[1]
+    let y0 = c.plane[2]
+    let y1 = c.plane[3]
+    let framed = std.f64.is_finite(x0) && std.f64.is_finite(x1) && std.f64.is_finite(y0) && std.f64.is_finite(y1) && x1 > x0 && y1 > y0
+    let optics = if Camera.perspective(c) {
+        std.f64.is_finite(c.lens) && c.lens > 0.0f64 && c.clip_start > 0.0f64
+    } else {
+        std.f64.is_finite(c.ortho_scale) && c.ortho_scale > 0.0f64
+    }
+    let clipped = std.f64.is_finite(c.clip_start) && std.f64.is_finite(c.clip_end) && c.clip_end > c.clip_start
+    if !(framed && optics && clipped) {
+        let msg = "Camera '$name' has no frame to project to: its lens, sensor, orthographic scale or clip range is zero, negative, reversed or not a number"
+        return .Err(ba_commands.jv.err_state_hint(msg, "Set the camera data's lens, sensor size, ortho_scale and clip range."))
+    }
+    let n = normalized_axes(c.matrix)
+    match ba_commands.math.Mat4.inv(n) {
+        .Some(_) => {}
+        .None => {
+            let msg = "Camera '$name' has a singular world matrix (zero scale)"
+            return .Err(ba_commands.jv.err_state_hint(msg, "Give the camera object, and what parents it, a scale other than zero."))
+        }
+    }
+    .Ok(())
+}
+
+pub fn camera_info(view: ba_commands.core.geom.capture.CameraView) -> std.json.Value {
+    let ortho = view.kind == "ORTHO"
+    let vertical = view.sensor_fit == ba_commands.core.geom.capture.SensorFit.Vertical
+    let info = ba_commands.jv.obj()
+    let ty = ba_commands.jv.str_v(view.kind)
+    ba_commands.jv.set(mut info, "type", move ty)
+    if ortho {
+        let v = ba_commands.jv.f64_v(r5(view.ortho_scale))
+        ba_commands.jv.set(mut info, "ortho_scale", move v)
+    } else {
+        let v = ba_commands.jv.f64_v(r5(view.lens_mm))
+        ba_commands.jv.set(mut info, "lens", move v)
+    }
+    let fit_s = ba_commands.core.geom.capture.SensorFit.as_str(view.sensor_fit)
+    let fit_v = ba_commands.jv.str_v(fit_s)
+    ba_commands.jv.set(mut info, "sensor_fit", move fit_v)
+    if vertical {
+        let v = ba_commands.jv.f64_v(r5(view.sensor_y_mm))
+        ba_commands.jv.set(mut info, "sensor_height", move v)
+    } else {
+        let v = ba_commands.jv.f64_v(r5(view.sensor_x_mm))
+        ba_commands.jv.set(mut info, "sensor_width", move v)
+    }
+    let sx = ba_commands.jv.f64_v(r5(view.shift_x))
+    ba_commands.jv.set(mut info, "shift_x", move sx)
+    let sy = ba_commands.jv.f64_v(r5(view.shift_y))
+    ba_commands.jv.set(mut info, "shift_y", move sy)
+    let cs = ba_commands.jv.f64_v(r5(view.clip_start))
+    ba_commands.jv.set(mut info, "clip_start", move cs)
+    let ce = ba_commands.jv.f64_v(r5(view.clip_end))
+    ba_commands.jv.set(mut info, "clip_end", move ce)
+    let rows_flat = ba_commands.math.Mat4.to_rows(view.matrix_world)
+    let rows = Vec.new<std.json.Value>()
+    let r = 0u64
+    while r < 4u64 {
+        let base = r * 4u64
+        let row = Vec.new<std.json.Value>()
+        let c = 0u64
+        while c < 4u64 {
+            row.push(ba_commands.jv.f64_v(r5(rows_flat[base + c])))
+            c += 1u64
+        }
+        rows.push(ba_commands.jv.list_v(move row))
+        r += 1u64
+    }
+    let mw = ba_commands.jv.list_v(move rows)
+    ba_commands.jv.set(mut info, "matrix_world", move mw)
+    info
+}
+
+pub fn Obj.corners(o: Obj) -> Vec<ba_commands.math.Vec3> {
+    match o.bbox {
+        .Some(pair) => {
+            let cs = box_corners(pair.0, pair.1)
+            let out = Vec.with_capacity<ba_commands.math.Vec3>(cs.len())
+            for i in 0..cs.len() {
+                let p = cs[i]
+                out.push(ba_commands.math.Mat4.transform_point(o.matrix, p))
+            }
+            out
+        }
+        .None => {
+            let out = Vec.new<ba_commands.math.Vec3>()
+            out.push(ba_commands.math.Mat4.translation(o.matrix))
+            out
+        }
+    }
+}
+
+pub fn Projection.behind_camera() -> Projection {
+    Projection {
+        bounds: .None,
+        persp_plane: .None,
+        depth: .None,
+        behind: true,
+        near_clipped: false,
+        far_clipped: false,
+        beyond_far: false,
+    }
+}
+
+pub fn angular_axis(a0: f64, a1: f64, f0: f64, f1: f64) -> Option<f64> {
+    let inside = std.f64.max(std.f64.min(a1, f1) - std.f64.max(a0, f0), 0.0f64)
+    if a1 - a0 > EPS {
+        return .Some(inside / (a1 - a0))
+    }
+    if a0 >= f0 && a0 <= f1 {
+        return .Some(1.0f64)
+    }
+    .None
+}
+
+pub fn angular_fraction(bounds: [f64; 4], plane: [f64; 4]) -> f64 {
+    let x0 = plane[0]
+    let x1 = plane[1]
+    let y0 = plane[2]
+    let y1 = plane[3]
+    let ax0 = std.f64.atan(x0)
+    let ax1 = std.f64.atan(x1)
+    let ay0 = std.f64.atan(y0)
+    let ay1 = std.f64.atan(y1)
+    let bx0 = std.f64.atan(bounds[0])
+    let bx1 = std.f64.atan(bounds[2])
+    let by0 = std.f64.atan(bounds[1])
+    let by1 = std.f64.atan(bounds[3])
+    let h = angular_axis(bx0, bx1, ax0, ax1)
+    let v = angular_axis(by0, by1, ay0, ay1)
+    match h {
+        .Some(hv) => match v {
+            .Some(vv) => hv * vv,
+            .None => 0.0f64,
+        },
+        .None => 0.0f64,
+    }
+}
+
+pub fn Projection.visible_fraction(p: Projection) -> f64 {
+    if p.beyond_far {
+        return 0.0f64
+    }
+    let bounds = match p.bounds {
+        .Some(b) => b,
+        .None => return 0.0f64,
+    }
+    if p.near_clipped {
+        match p.persp_plane {
+            .Some(plane) => return angular_fraction(bounds, plane),
+            .None => {}
+        }
+    }
+    let u0 = bounds[0]
+    let v0 = bounds[1]
+    let u1 = bounds[2]
+    let v1 = bounds[3]
+    let iu = std.f64.max(std.f64.min(u1, 1.0f64) - std.f64.max(u0, 0.0f64), 0.0f64)
+    let iv = std.f64.max(std.f64.min(v1, 1.0f64) - std.f64.max(v0, 0.0f64), 0.0f64)
+    let w = u1 - u0
+    let h = v1 - v0
+    let inside_u = u0 <= 1.0f64 && u1 >= 0.0f64
+    let inside_v = v0 <= 1.0f64 && v1 >= 0.0f64
+    if w > EPS && h > EPS {
+        return iu * iv / (w * h)
+    }
+    if w > EPS && inside_v {
+        return iu / w
+    }
+    if h > EPS && inside_u {
+        return iv / h
+    }
+    if inside_u && inside_v {
+        return 1.0f64
+    }
+    0.0f64
+}
+
+pub fn Projection.coverage(p: Projection) -> f64 {
+    if p.beyond_far {
+        return 0.0f64
+    }
+    match p.bounds {
+        .Some(b) => {
+            let du = std.f64.max(std.f64.min(b[2], 1.0f64) - std.f64.max(b[0], 0.0f64), 0.0f64)
+            let dv = std.f64.max(std.f64.min(b[3], 1.0f64) - std.f64.max(b[1], 0.0f64), 0.0f64)
+            du * dv
+        }
+        .None => 0.0f64,
+    }
+}
+
+pub fn Projection.cropped(p: Projection) -> Vec<str> {
+    let out = Vec.new<str>()
+    match p.bounds {
+        .Some(b) => {
+            if Projection.visible_fraction(p) > 0.0f64 {
+                if b[0] < -EPS {
+                    out.push("left")
+                }
+                if b[2] > 1.0f64 + EPS {
+                    out.push("right")
+                }
+                if b[1] < -EPS {
+                    out.push("bottom")
+                }
+                if b[3] > 1.0f64 + EPS {
+                    out.push("top")
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn Projection.near_bounds_unbounded(p: Projection) -> bool {
+    p.near_clipped && match p.persp_plane { .Some(_) => true, .None => false }
+}
+
+pub fn Projection.clipped(p: Projection) -> Vec<str> {
+    let out = Vec.new<str>()
+    if p.near_clipped {
+        out.push("near")
+    }
+    if p.far_clipped {
+        out.push("far")
+    }
+    out
+}
+
+pub fn Projection.union(cam: Camera, parts: [Projection]) -> Projection {
+    let front = Vec.new<Projection>()
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if !p.behind {
+            front.push(p)
+        }
+    }
+    if front.is_empty() {
+        return Projection.behind_camera()
+    }
+    let near_clipped = {
+        let v = false
+        for i in 0..parts.len() {
+            if parts[i].near_clipped {
+                v = true
+            }
+        }
+        v
+    }
+    let far_clipped = {
+        let v = false
+        for i in 0..front.len() {
+            if front[i].far_clipped {
+                v = true
+            }
+        }
+        v
+    }
+    let beyond_far = {
+        let v = true
+        for i in 0..front.len() {
+            if !front[i].beyond_far {
+                v = false
+            }
+        }
+        v
+    }
+    let persp_plane: Option<[f64; 4]> = if Camera.perspective(cam) { Option.Some(cam.plane) } else { Option.None }
+    let bounds: Option<[f64; 4]> = .None
+    let depth: Option<(f64, f64)> = .None
+    for i in 0..front.len() {
+        let p = front[i]
+        match p.bounds {
+            .Some(b) => {
+                bounds = union_bounds(bounds, b)
+            }
+            .None => {}
+        }
+        match p.depth {
+            .Some(pair) => {
+                depth = widen(depth, pair.0, pair.1)
+            }
+            .None => {}
+        }
+    }
+    Projection {
+        bounds: bounds,
+        persp_plane: persp_plane,
+        depth: depth,
+        behind: false,
+        near_clipped: near_clipped,
+        far_clipped: far_clipped,
+        beyond_far: beyond_far,
+    }
+}
+
+pub fn finite_vec3(p: ba_commands.math.Vec3) -> bool {
+    ba_commands.math.Vec3.is_finite(p)
+}
+
+pub fn project_points(cam: Camera, world: [ba_commands.math.Vec3], edges: [(u64, u64)]) -> Projection {
+    let near = cam.clip_start
+    let local = Vec.with_capacity<ba_commands.math.Vec3>(world.len())
+    for i in 0..world.len() {
+        let p = world[i]
+        local.push(ba_commands.math.Mat4.transform_point(cam.view_mat, p))
+    }
+    let front = Vec.new<ba_commands.math.Vec3>()
+    let behind_count = 0u64
+    for i in 0..local.len() {
+        let c = local[i]
+        if finite_vec3(c) {
+            if -c.z >= near {
+                front.push(c)
+            } else {
+                behind_count += 1u64
+            }
+        }
+    }
+    if behind_count > 0u64 && !front.is_empty() {
+        for e in 0..edges.len() {
+            let ia = edges[e].0
+            let ib = edges[e].1
+            if ia >= local.len() || ib >= local.len() {
+                continue
+            }
+            let pa = local[ia]
+            let pb = local[ib]
+            let da = -pa.z
+            let db = -pb.z
+            if finite_vec3(pa) && finite_vec3(pb) && ((da >= near) != (db >= near)) {
+                let t = (near - da) / (db - da)
+                let diff = ba_commands.math.Vec3.sub(pb, pa)
+                let scaled = ba_commands.math.Vec3.scale(diff, t)
+                front.push(ba_commands.math.Vec3.add(pa, scaled))
+            }
+        }
+    }
+    let bounds: Option<[f64; 4]> = .None
+    let depth: Option<(f64, f64)> = .None
+    let persp = Camera.perspective(cam)
+    for i in 0..front.len() {
+        let c = front[i]
+        let d = -c.z
+        let rx = if persp { c.x / d } else { c.x }
+        let ry = if persp { c.y / d } else { c.y }
+        let fr = Camera.to_frame(cam, rx, ry)
+        let u = fr.0
+        let v = fr.1
+        if std.f64.is_finite(u) && std.f64.is_finite(v) {
+            bounds = union_bounds(bounds, [u, v, u, v])
+            depth = widen(depth, d, d)
+        }
+    }
+    let dp = match depth {
+        .Some(v) => v,
+        .None => return Projection.behind_camera(),
+    }
+    let dmin = dp.0
+    let dmax = dp.1
+    Projection {
+        bounds: bounds,
+        persp_plane: if persp { .Some(cam.plane) } else { .None },
+        depth: .Some((dmin, dmax)),
+        behind: false,
+        near_clipped: behind_count > 0u64,
+        far_clipped: dmax > cam.clip_end,
+        beyond_far: dmin > cam.clip_end,
+    }
+}
+
+pub fn project_mesh(cam: Camera, mesh: Mesh) -> Projection {
+    let persp = Camera.perspective(cam)
+    let near = cam.clip_start
+    let local = Vec.with_capacity<ba_commands.math.Vec3>(mesh.positions.len())
+    for i in 0..mesh.positions.len() {
+        let p = mesh.positions[i]
+        local.push(ba_commands.math.Mat4.transform_point(cam.view_mat, p))
+    }
+    let lo = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let hi = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    let front = 0u64
+    let behind = 0u64
+    for i in 0..local.len() {
+        let c = local[i]
+        if !finite_vec3(c) {
+            continue
+        }
+        let depth = -c.z
+        if persp && depth < near {
+            behind += 1u64
+            continue
+        }
+        let qx = if persp { c.x / depth } else { c.x }
+        let qy = if persp { c.y / depth } else { c.y }
+        if std.f64.is_finite(qx) && std.f64.is_finite(qy) && std.f64.is_finite(depth) {
+            lo[0] = std.f64.min(lo[0], qx)
+            lo[1] = std.f64.min(lo[1], qy)
+            lo[2] = std.f64.min(lo[2], depth)
+            hi[0] = std.f64.max(hi[0], qx)
+            hi[1] = std.f64.max(hi[1], qy)
+            hi[2] = std.f64.max(hi[2], depth)
+            front += 1u64
+        }
+    }
+    if front == 0u64 {
+        return Projection.behind_camera()
+    }
+    if behind > 0u64 {
+        for t in 0..mesh.triangles.len() {
+            let tri = mesh.triangles[t]
+            let k = 0u64
+            while k < 3u64 {
+                let idx_a = tri[k].to_u64()
+                let idx_b = tri[(k + 1u64) % 3u64].to_u64()
+                match local.get_cloned(idx_a) {
+                    .Some(a) => match local.get_cloned(idx_b) {
+                        .Some(b) => {
+                            let da = -a.z
+                            let db = -b.z
+                            if finite_vec3(a) && finite_vec3(b) && ((da < near) != (db < near)) {
+                                let tt = (near - da) / (db - da)
+                                let c = ba_commands.math.Vec3.lerp(a, b, tt)
+                                let qx = c.x / near
+                                let qy = c.y / near
+                                if std.f64.is_finite(qx) && std.f64.is_finite(qy) {
+                                    lo[0] = std.f64.min(lo[0], qx)
+                                    lo[1] = std.f64.min(lo[1], qy)
+                                    lo[2] = std.f64.min(lo[2], near)
+                                    hi[0] = std.f64.max(hi[0], qx)
+                                    hi[1] = std.f64.max(hi[1], qy)
+                                    hi[2] = std.f64.max(hi[2], near)
+                                }
+                            }
+                        }
+                        .None => {}
+                    },
+                    .None => {}
+                }
+                k += 1u64
+            }
+        }
+    }
+    let f0 = Camera.to_frame(cam, lo[0], lo[1])
+    let f1 = Camera.to_frame(cam, hi[0], hi[1])
+    let u0 = f0.0
+    let v0 = f0.1
+    let u1 = f1.0
+    let v1 = f1.1
+    if !(std.f64.is_finite(u0) && std.f64.is_finite(v0) && std.f64.is_finite(u1) && std.f64.is_finite(v1)) {
+        return Projection.behind_camera()
+    }
+    Projection {
+        bounds: .Some([u0, v0, u1, v1]),
+        persp_plane: if persp { .Some(cam.plane) } else { .None },
+        depth: .Some((lo[2], hi[2])),
+        behind: false,
+        near_clipped: behind > 0u64,
+        far_clipped: hi[2] > cam.clip_end,
+        beyond_far: lo[2] > cam.clip_end,
+    }
+}
+
+pub fn measure(cam: Camera, obj: Obj, exact: bool) -> (Projection, str) {
+    if exact {
+        if obj.mesh is .Some(mesh) {
+            return (project_mesh(cam, mesh), "mesh")
+        }
+    }
+    let corners = Obj.corners(obj)
+    if corners.len() == 8u64 {
+        (project_points(cam, corners.view_of(), BOX_EDGES), "bounds")
+    } else {
+        let empty_edges: [(u64, u64); 0] = []
+        (project_points(cam, corners.view_of(), empty_edges), "origin")
+    }
+}
+
+pub fn current_frame(engine: ba_commands.dom.NativeEngine) -> i64 {
+    ba_commands.core.geom.capture.scene_frame(engine).to_i64()
+}
+
+pub fn Plan.single(engine: ba_commands.dom.NativeEngine, camera: Option<str>, frames: Option<Vec<i64>>) -> Plan {
+    let out_frames = Vec.new<(i64, Option<str>)>()
+    match frames {
+        .Some(fs) => {
+            for i in 0..fs.len() {
+                let f = fs[i]
+                let cam: Option<str> = match camera {
+                    .Some(c) => Option.Some(c.clone()),
+                    .None => Option.None,
+                }
+                out_frames.push((f, cam))
+            }
+            Plan { frames: out_frames, seek: true }
+        }
+        .None => {
+            let f = current_frame(engine)
+            let cam: Option<str> = match camera {
+                .Some(c) => Option.Some(c.clone()),
+                .None => Option.None,
+            }
+            out_frames.push((f, cam))
+            Plan { frames: out_frames, seek: false }
+        }
+    }
+}
+
+pub fn Plan.len(p: Plan) -> u64 {
+    p.frames.len()
+}
+
+pub fn sort_frame_pairs(pairs: Vec<(i64, Option<str>)>) -> Vec<(i64, Option<str>)> {
+    let n = pairs.len()
+    let used = Vec.filled<bool>(n, false)
+    let out = Vec.with_capacity<(i64, Option<str>)>(n)
+    let count = 0u64
+    while count < n {
+        let best = 0u64
+        let found = false
+        let i = 0u64
+        while i < n {
+            if !used[i] {
+                if !found {
+                    best = i
+                    found = true
+                } else if pairs[i].0 < pairs[best].0 {
+                    best = i
+                }
+            }
+            i += 1u64
+        }
+        if !found {
+            break
+        }
+        used[best] = true
+        let f = pairs[best].0
+        let cam = pairs[best].1.clone()
+        out.push((f, cam))
+        count += 1u64
+    }
+    out
+}
+
+pub fn Plan.switching(groups: Vec<(str, Vec<i64>)>) -> Plan {
+    let raw = Vec.new<(i64, Option<str>)>()
+    for g in 0..groups.len() {
+        let names = groups[g].0.clone()
+        let fs = groups[g].1.clone()
+        for i in 0..fs.len() {
+            let f = fs[i]
+            raw.push((f, .Some(names.clone())))
+        }
+    }
+    let sorted = sort_frame_pairs(raw)
+    Plan { frames: sorted, seek: true }
+}
+
+pub fn missing_objects(missing: Vec<str>) -> ba_protocol.CommandError {
+    let msg: str = "Object(s) not found: "
+    for i in 0..missing.len() {
+        if i > 0u64 {
+            msg.push(", ")
+        }
+        msg.push(missing[i])
+    }
+    ba_commands.jv.err_not_found_hint(msg, "Run `scene.inspect` to list object names.")
+}
+
+pub fn mesh_of(surface: ba_commands.core.geom.capture.Surface) -> Option<Mesh> {
+    if !surface.positions.is_empty() {
+        return .Some(Mesh {
+            positions: surface.positions.clone(),
+            triangles: surface.triangles.clone(),
+        })
+    }
+    .None
+}
+
+pub fn geometry_kind(kind: str) -> bool {
+    let kinds = ba_commands.core.geom.select.GEOMETRY_TYPES
+    for i in 0..kinds.len() {
+        if kinds[i] == kind {
+            return true
+        }
+    }
+    false
+}
+
+pub fn objects_by_name(engine: ba_commands.dom.NativeEngine) -> Result<Vec<ba_commands.core.geom.capture.ObjectInfo>, ba_protocol.CommandError> {
+    let infos = ba_commands.core.geom.capture.objects(engine)?
+    let shared_names = ba_commands.core.geom.capture.shared_scene_names(engine)
+    let shared: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    for i in 0..shared_names.len() {
+        let key = shared_names[i].clone()
+        shared.insert(move key, move true)
+    }
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    let out = Vec.new<ba_commands.core.geom.capture.ObjectInfo>()
+    for i in 0..infos.len() {
+        let info_opt = infos.get_cloned(i)
+        match info_opt {
+            .Some(info) => {
+                let name = info.name.clone()
+                if seen.contains(name.clone()) {
+                    continue
+                }
+                let is_shared = match shared.get_cloned(name.clone()) { .Some(v) => v, .None => false }
+                if is_shared {
+                    match ba_commands.core.geom.capture.object_info(engine, name) {
+                        .Ok(scene_info) => out.push(scene_info),
+                        .Err(_) => out.push(info),
+                    }
+                } else {
+                    out.push(info)
+                }
+                let key = name.clone()
+                seen.insert(move key, move true)
+            }
+            .None => {}
+        }
+    }
+    .Ok(out)
+}
+
+pub fn frame_objects(engine: ba_commands.dom.NativeEngine, listed: Option<Vec<str>>, exact: bool) -> Result<Vec<Obj>, ba_protocol.CommandError> {
+    let chosen = Vec.new<ba_commands.core.geom.capture.ObjectInfo>()
+    match listed {
+        .Some(names) => {
+            let missing = Vec.new<str>()
+            for i in 0..names.len() {
+                let name = names[i].clone()
+                match ba_commands.core.geom.capture.object_info(engine, name) {
+                    .Ok(info) => chosen.push(info),
+                    .Err(_) => missing.push(name),
+                }
+            }
+            if !missing.is_empty() {
+                return .Err(missing_objects(missing))
+            }
+        }
+        .None => {
+            let infos = objects_by_name(engine)?
+            for i in 0..infos.len() {
+                match infos.get_cloned(i) {
+                    .Some(info) => {
+                        if info.renders && geometry_kind(info.kind) {
+                            chosen.push(info)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    let out = Vec.with_capacity<Obj>(chosen.len())
+    for i in 0..chosen.len() {
+        match chosen.get_cloned(i) {
+            .Some(info) => {
+                let obj = Obj {
+                    name: info.name.clone(),
+                    kind: info.kind.clone(),
+                    matrix: info.matrix_world,
+                    bbox: info.bounds_local,
+                    mesh: .None,
+                }
+                if exact {
+                    match ba_commands.core.geom.capture.capture_surface(engine, info.name) {
+                        .Ok(surf) => {
+                            obj.mesh = mesh_of(surf)
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                out.push(obj)
+            }
+            .None => {}
+        }
+    }
+    .Ok(out)
+}
+
+pub fn object_flags(engine: ba_commands.dom.NativeEngine, name: str) -> Option<(bool, bool)> {
+    for i in 0..engine.doc.objects.len() {
+        if engine.doc.objects[i].name == name {
+            return .Some((engine.doc.objects[i].hide_viewport, engine.doc.objects[i].hide_render))
+        }
+    }
+    .None
+}
+
+pub fn any_disabled(engine: ba_commands.dom.NativeEngine, names: [str]) -> bool {
+    for i in 0..names.len() {
+        match object_flags(engine, names[i]) {
+            .Some(pair) => {
+                if pair.0 && pair.1 {
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+pub fn set_object_hidden(mut engine: ba_commands.dom.NativeEngine, name: str, hide_viewport: bool, hide_render: bool) -> Result<(), ba_protocol.CommandError> {
+    for i in 0..engine.doc.objects.len() {
+        if engine.doc.objects[i].name == name {
+            match engine.doc.objects.get_cloned(i) {
+                .Some(obj) => {
+                    let updated = obj
+                    updated.hide_viewport = hide_viewport
+                    updated.hide_render = hide_render
+                    match engine.set_object_data(move updated) {
+                        .Ok(_) => return .Ok(()),
+                        .Err(se) => return .Err(ba_commands.dom.ShimError.to_command_error(se, "set_object_data")),
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn map_shim_unit(what: str, r: Result<(), ba_commands.dom.ShimError>) -> Result<(), ba_protocol.CommandError> {
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(se) => .Err(ba_commands.dom.ShimError.to_command_error(se, what)),
+    }
+}
+
+pub fn strip_obj_meshes(objs: Vec<Obj>) -> Vec<Obj> {
+    let out = Vec.with_capacity<Obj>(objs.len())
+    for i in 0..objs.len() {
+        let name = objs[i].name.clone()
+        let kind = objs[i].kind.clone()
+        let matrix = objs[i].matrix
+        let bbox = objs[i].bbox
+        out.push(Obj {
+            name: name,
+            kind: kind,
+            matrix: matrix,
+            bbox: bbox,
+            mesh: .None,
+        })
+    }
+    out
+}
+
+pub fn gather_frame_visit(mut engine: ba_commands.dom.NativeEngine, plan: Plan, index: u64, listed: Option<Vec<str>>, exact: bool, hold: Hold, each: (ba_commands.dom.NativeEngine, Frame) -> Result<(), ba_protocol.CommandError>, mut resolution: Option<[u32; 2]>, frames: Vec<Frame>) -> Result<(Option<[u32; 2]>, Vec<Frame>), ba_protocol.CommandError> {
+    let number = plan.frames[index].0
+    let cam_name = plan.frames[index].1.clone()
+    let view = ba_commands.core.geom.capture.capture_camera(engine, cam_name)?
+    if resolution.is_none() {
+        resolution = .Some(view.resolution)
+    }
+    let aspect = view.resolution_base[0].to_f64() * view.pixel_aspect[0] / std.f64.max(view.resolution_base[1].to_f64() * view.pixel_aspect[1], 1.0e-6f64)
+    if !std.f64.is_finite(aspect) {
+        aspect = 1.0f64
+    }
+    let size = [view.resolution[0].to_i64(), view.resolution[1].to_i64()]
+    let cinfo = camera_info(view)
+    let cam = Camera.of(view)
+    let cam_name_out = view.name.clone()
+    let objs = frame_objects(engine, listed, exact)?
+    let frame = Frame {
+        frame: number,
+        camera_name: cam_name_out,
+        camera: cam,
+        camera_info: cinfo,
+        aspect: aspect,
+        size: size,
+        objects: objs,
+    }
+    match each(engine, frame) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    match hold {
+        .Nothing => {
+            frame.objects = Vec.new<Obj>()
+        }
+        .Bounds => {
+            frame.objects = strip_obj_meshes(frame.objects)
+        }
+        .Meshes => {}
+    }
+    let out_frames = frames.clone()
+    out_frames.push(frame)
+    .Ok((resolution, out_frames))
+}
+
+pub fn gather(mut engine: ba_commands.dom.NativeEngine, plan: Plan, listed: Option<Vec<str>>, exact: bool, hold: Hold, each: (ba_commands.dom.NativeEngine, Frame) -> Result<(), ba_protocol.CommandError>) -> Result<Gathered, ba_protocol.CommandError> {
+    let frames = Vec.with_capacity<Frame>(plan.frames.len())
+    let resolution: Option<[u32; 2]> = .None
+    let show_names: Vec<str> = match listed {
+        .Some(v) => v.clone(),
+        .None => Vec.new<str>(),
+    }
+    let must_seek = plan.seek || any_disabled(engine, show_names.view_of())
+    if must_seek {
+        let original_frame = engine.frame()
+        let hidden_saved = Vec.new<(str, bool, bool)>()
+        for i in 0..show_names.len() {
+            let name = show_names[i].clone()
+            match object_flags(engine, name) {
+                .Some(pair) => {
+                    if pair.0 && pair.1 {
+                        hidden_saved.push((name.clone(), pair.0, pair.1))
+                        set_object_hidden(mut engine, name, false, false)?
+                    }
+                }
+                .None => {}
+            }
+        }
+        let numbers = Vec.with_capacity<i32>(plan.frames.len())
+        let bad_frame = false
+        for i in 0..plan.frames.len() {
+            let f = plan.frames[i].0
+            if f < -2147483648i64 || f > 2147483647i64 {
+                bad_frame = true
+            } else {
+                numbers.push(f.to_i32())
+            }
+        }
+        if bad_frame {
+            restore_hidden(mut engine, hidden_saved)?
+            return .Err(ba_commands.jv.err_val("a frame number is out of range"))
+        }
+        for i in 0..numbers.len() {
+            map_shim_unit("frame_set", engine.frame_set(numbers[i]))?
+            let res = gather_frame_visit(mut engine, plan, i, listed, exact, hold, each, mut resolution, frames)?
+            resolution = res.0
+            frames = res.1
+        }
+        map_shim_unit("frame_set", engine.frame_set(original_frame))?
+        restore_hidden(mut engine, hidden_saved)?
+    } else {
+        if plan.frames.len() == 0u64 {
+            return .Err(ba_commands.jv.err_val("no frames to evaluate"))
+        }
+        let res = gather_frame_visit(mut engine, plan, 0u64, listed, exact, hold, each, mut resolution, frames)?
+        resolution = res.0
+        frames = res.1
+    }
+    let res_sz = match resolution {
+        .Some(v) => v,
+        .None => return .Err(ba_commands.jv.err_val("no frames to evaluate")),
+    }
+    let cam_first = if frames.len() > 0u64 { frames[0].camera_name.clone() } else { "" }
+    .Ok(Gathered {
+        camera: cam_first,
+        width: res_sz[0].to_i64(),
+        height: res_sz[1].to_i64(),
+        frames: frames,
+    })
+}
+
+pub fn restore_hidden(mut engine: ba_commands.dom.NativeEngine, hidden_saved: Vec<(str, bool, bool)>) -> Result<(), ba_protocol.CommandError> {
+    for i in 0..hidden_saved.len() {
+        let name = hidden_saved[i].0.clone()
+        let hv = hidden_saved[i].1
+        let hr = hidden_saved[i].2
+        set_object_hidden(mut engine, name, hv, hr)?
+    }
+    .Ok(())
+}
+
+pub fn markers(engine: ba_commands.dom.NativeEngine) -> Vec<ba_commands.shots.Marker> {
+    ba_commands.shots.markers(engine)
+}
+
+pub fn frame_len(engine: ba_commands.dom.NativeEngine) -> f32 {
+    ba_commands.shots.frame_len(engine)
+}
+
+pub fn camera_hidden(engine: ba_commands.dom.NativeEngine, camera: str) -> bool {
+    match ba_commands.core.geom.author.object_handle(engine, camera) {
+        .Err(_) => true,
+        .Ok(h) => match engine.get_json(h, "hide_render") {
+            .Ok(val) => match val {
+                .Bool { value } => value,
+                _ => true,
+            },
+            .Err(_) => true,
+        },
+    }
+}
+
+pub fn marker_cameras(engine: ba_commands.dom.NativeEngine, params: std.json.Value, frames: [i64]) -> Option<Vec<(str, Vec<i64>)>> {
+    if ba_commands.jv.has(params, "camera") {
+        return .None
+    }
+    if frames.len() == 0u64 {
+        return .None
+    }
+    let lo = frames[0]
+    let hi = frames[0]
+    for i in 0..frames.len() {
+        if frames[i] < lo { lo = frames[i] }
+        if frames[i] > hi { hi = frames[i] }
+    }
+    let ms = markers(engine)
+    if ms.is_empty() {
+        return .None
+    }
+    if lo < -2147483648i64 || lo > 2147483647i64 || hi < -2147483648i64 || hi > 2147483647i64 {
+        return .None
+    }
+    let fl = frame_len(engine)
+    let resolved = ba_commands.shots.resolve_shots(ms, { cam: str => camera_hidden(engine, cam) }, lo.to_i32(), hi.to_i32(), fl)
+    let shot_list = resolved.0
+    let groups = Vec.new<(str, Vec<i64>)>()
+    for i in 0..frames.len() {
+        let f = frames[i]
+        let found_idx: Option<u64> = .None
+        for s in 0..shot_list.len() {
+            let sidx = shot_list.get_cloned(s)
+            match sidx {
+                .Some(shot) => {
+                    if shot.start.to_i64() <= f && f <= shot.end.to_i64() {
+                        found_idx = .Some(s)
+                        break
+                    }
+                }
+                .None => {}
+            }
+        }
+        let si = match found_idx {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let shot = match shot_list.get_cloned(si) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        let placed = false
+        for g in 0..groups.len() {
+            if groups[g].0 == shot.camera {
+                groups[g].1.push(f)
+                placed = true
+                break
+            }
+        }
+        if !placed {
+            let fs = Vec.new<i64>()
+            fs.push(f)
+            groups.push((shot.camera.clone(), fs))
+        }
+    }
+    .Some(groups)
+}
+
+pub fn volume_only(material: ba_commands.dom.MaterialData) -> bool {
+    if !material.use_nodes {
+        return false
+    }
+    let tree = material.node_tree
+    let first_unmuted: Option<u64> = .None
+    for i in 0..tree.nodes.len() {
+        let n = tree.nodes[i]
+        if n.bl_idname == "ShaderNodeOutputMaterial" && !n.mute {
+            if first_unmuted.is_none() {
+                first_unmuted = .Some(n.id)
+            }
+        }
+    }
+    let out_id = match first_unmuted {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let volume = false
+    for i in 0..tree.links.len() {
+        let l = tree.links[i]
+        if l.muted || l.dst_node != out_id {
+            continue
+        }
+        if l.dst_socket == "Surface" {
+            return false
+        }
+        if l.dst_socket == "Volume" {
+            volume = true
+        }
+    }
+    volume
+}
+
+pub fn Haze.build(engine: ba_commands.dom.NativeEngine) -> Haze {
+    let mat_haze: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    for i in 0..engine.doc.materials.len() {
+        let m = engine.doc.materials[i]
+        let flag = volume_only(m)
+        let key = m.name.clone()
+        mat_haze.insert(move key, move flag)
+    }
+    let by_name: std.BTreeMap<str, Vec<bool>> = std.BTreeMap.new<str, Vec<bool>>()
+    for i in 0..engine.doc.objects.len() {
+        let obj = engine.doc.objects[i]
+        let slots = Vec.new<bool>()
+        for j in 0..obj.material_slots.len() {
+            match obj.material_slots.get_cloned(j) {
+                .Some(slot_name) => {
+                    let is_haze = match mat_haze.get_cloned(slot_name.clone()) { .Some(v) => v, .None => false }
+                    slots.push(is_haze)
+                }
+                .None => {}
+            }
+        }
+        if slots.is_empty() {
+            for m_i in 0..engine.doc.meshes.len() {
+                if engine.doc.meshes[m_i].id == obj.data_id {
+                    let mesh_mats = engine.doc.meshes[m_i].materials.clone()
+                    for j in 0..mesh_mats.len() {
+                        let is_haze = match mat_haze.get_cloned(mesh_mats[j].clone()) { .Some(v) => v, .None => false }
+                        slots.push(is_haze)
+                    }
+                    break
+                }
+            }
+        }
+        let key = obj.name.clone()
+        by_name.insert(move key, move slots)
+    }
+    Haze { by_name: by_name }
+}
+
+pub fn Haze.slots(h: Haze, name: str, eval_len: u64) -> Vec<bool> {
+    match h.by_name.get_cloned(name) {
+        .Some(v) => {
+            if eval_len == 0u64 || v.len() == eval_len {
+                v
+            } else {
+                Vec.new<bool>()
+            }
+        }
+        .None => Vec.new<bool>(),
+    }
+}
+
+pub fn surface_slot_count(surface: ba_commands.core.geom.capture.Surface) -> u64 {
+    if surface.tri_material.is_empty() {
+        return 0u64
+    }
+    let max_slot = 0u64
+    for i in 0..surface.tri_material.len() {
+        match surface.tri_material.get_cloned(i) {
+            .Some(v) => {
+                let sv = v.to_i64()
+                if sv >= 0i64 {
+                    let u = sv.to_u64() + 1u64
+                    if u > max_slot {
+                        max_slot = u
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    max_slot
+}
+
+pub fn Shown.solid(s: Shown, t: u64) -> bool {
+    // placeholder replaced below
+    let _ = s
+    let _ = t
+    true
+}
+
+pub fn Shown_solid(s: Shown, t: u64) -> bool {
+    let slot_opt = s.surface.tri_material.get_cloned(t)
+    let slot_i = match slot_opt {
+        .Some(v) => v.to_i64(),
+        .None => 0i64,
+    }
+    if slot_i < 0i64 {
+        return true
+    }
+    let idx = slot_i.to_u64()
+    if idx < s.haze.len() {
+        return !s.haze[idx]
+    }
+    true
+}
+
+pub fn Shown.bvh(s: Shown) -> ba_commands.math.Bvh {
+    let has_haze = false
+    for i in 0..s.haze.len() {
+        if s.haze[i] {
+            has_haze = true
+            break
+        }
+    }
+    if !has_haze {
+        return ba_commands.core.geom.capture.Surface.bvh(s.surface)
+    }
+    let solid_tris = Vec.new<[u32; 3]>()
+    for i in 0..s.surface.triangles.len() {
+        let tri_opt = s.surface.triangles.get_cloned(i)
+        match tri_opt {
+            .Some(tri) => {
+                if Shown_solid(s, i) {
+                    solid_tris.push(tri)
+                }
+            }
+            .None => {}
+        }
+    }
+    let positions = s.surface.positions.clone()
+    let tris_view = solid_tris.view_of()
+    ba_commands.math.Bvh.build(positions.view_of(), tris_view)
+}
+
+pub fn shown(engine: ba_commands.dom.NativeEngine) -> Result<Vec<Shown>, ba_protocol.CommandError> {
+    let infos = objects_by_name(engine)?
+    let names = Vec.new<str>()
+    for i in 0..infos.len() {
+        match infos.get_cloned(i) {
+            .Some(info) => {
+                if geometry_kind(info.kind) {
+                    names.push(info.name.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    ba_commands.jv.sort_strs(mut names)
+    let visibility: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    // hoist infos for flags
+    for i in 0..infos.len() {
+        match infos.get_cloned(i) {
+            .Some(info) => {
+                let flags = object_flags(engine, info.name)
+                let hidden = match flags { .Some(pair) => pair.1, .None => false }
+                let cam = info.renders && !hidden
+                let key = info.name.clone()
+                visibility.insert(move key, move cam)
+            }
+            .None => {}
+        }
+    }
+    let haze = Haze.build(engine)
+    let out = Vec.new<Shown>()
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let surface = ba_commands.core.geom.capture.capture_surface(engine, name)?
+        let eval_len = surface_slot_count(surface)
+        let hs = Haze.slots(haze, name, eval_len)
+        let cam = match visibility.get_cloned(name.clone()) { .Some(v) => v, .None => false }
+        out.push(Shown {
+            surface: surface,
+            camera: cam,
+            haze: hs,
+        })
+    }
+    .Ok(out)
+}
+
+pub fn OccCount.empty() -> OccCount {
+    OccCount { pixels: 0u64, visible: 0u64, occluders: Vec.new<(str, u64)>() }
+}
+
+pub fn OccCount.unoccluded(c: OccCount) -> Option<f64> {
+    if c.pixels > 0u64 {
+        return .Some(c.visible.to_f64() / c.pixels.to_f64())
+    }
+    .None
+}
+
+pub fn OccCount.share(c: OccCount, px: u64) -> f64 {
+    let denom = if c.pixels == 0u64 { 1u64 } else { c.pixels }
+    px.to_f64() / denom.to_f64()
+}
+
+pub fn OccCount.json(c: OccCount) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    let uf = match OccCount.unoccluded(c) {
+        .Some(f) => ba_commands.jv.f64_v(r5(f)),
+        .None => ba_commands.jv.null_v(),
+    }
+    ba_commands.jv.set(mut out, "unoccluded_fraction", move uf)
+    let pxv = ba_commands.jv.u64_v(c.pixels)
+    ba_commands.jv.set(mut out, "pixels", move pxv)
+    let occluders = Vec.new<std.json.Value>()
+    let limit = if c.occluders.len() < MAX_OCCLUDERS { c.occluders.len() } else { MAX_OCCLUDERS }
+    for i in 0..limit {
+        match c.occluders.get_cloned(i) {
+            .Some(pair) => {
+                let o = ba_commands.jv.obj()
+                let nm = ba_commands.jv.str_v(pair.0)
+                ba_commands.jv.set(mut o, "name", move nm)
+                let fr = ba_commands.jv.f64_v(r5(OccCount.share(c, pair.1)))
+                ba_commands.jv.set(mut o, "fraction", move fr)
+                occluders.push(o)
+            }
+            .None => {}
+        }
+    }
+    let arr = ba_commands.jv.list_v(move occluders)
+    ba_commands.jv.set(mut out, "occluders", move arr)
+    out
+}
+
+pub fn sort_u64_by_keys(idxs: Vec<u64>, keys: [f64], ascending: bool) -> Vec<u64> {
+    let n = idxs.len()
+    let used = Vec.filled<bool>(n, false)
+    let out = Vec.with_capacity<u64>(n)
+    let count = 0u64
+    while count < n {
+        let best = 0u64
+        let found = false
+        let i = 0u64
+        while i < n {
+            if !used[i] {
+                if !found {
+                    best = i
+                    found = true
+                } else {
+                    let cur_idx = idxs[i]
+                    let best_idx = idxs[best]
+                    let cur_key = keys[cur_idx]
+                    let best_key = keys[best_idx]
+                    let better = if ascending { cur_key < best_key } else { cur_key > best_key }
+                    if better {
+                        best = i
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if !found { break }
+        used[best] = true
+        let v = idxs[best]
+        out.push(v)
+        count += 1u64
+    }
+    out
+}
+
+pub fn OccRow.json(r: OccRow) -> std.json.Value {
+    let out = OccCount.json(r.whole)
+    if r.parts.is_empty() {
+        return out
+    }
+    let keys = Vec.filled<f64>(r.parts.len(), 1.0f64)
+    let idxs = Vec.new<u64>()
+    for i in 0..r.parts.len() {
+        let part_opt = r.parts.get_cloned(i)
+        match part_opt {
+            .Some(pair) => {
+                let unocc = OccCount.unoccluded(pair.1)
+                match unocc {
+                    .Some(f) => {
+                        if f < 1.0f64 {
+                            keys[i] = f
+                            idxs.push(i)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let sorted = sort_u64_by_keys(idxs, keys.view_of(), true)
+    let parts_json = Vec.new<std.json.Value>()
+    for i in 0..sorted.len() {
+        let idx = sorted[i]
+        match r.parts.get_cloned(idx) {
+            .Some(pair) => {
+                let p = OccCount.json(pair.1)
+                let nm = ba_commands.jv.str_v(pair.0)
+                ba_commands.jv.set(mut p, "name", move nm)
+                parts_json.push(p)
+            }
+            .None => {}
+        }
+    }
+    let arr = ba_commands.jv.list_v(move parts_json)
+    ba_commands.jv.set(mut out, "parts", move arr)
+    out
+}
+
+pub fn OccSummary.new() -> OccSummary {
+    OccSummary {
+        unoccluded: .None,
+        min_frame: .None,
+        pixels: .None,
+        occluders: Vec.new<OccSpan>(),
+        parts: Vec.new<(str, OccSummary)>(),
+    }
+}
+
+pub fn OccSummary.add_count(mut s: OccSummary, frame: i64, c: OccCount) {
+    let maybe_f = OccCount.unoccluded(c)
+    let f = match maybe_f {
+        .Some(v) => v,
+        .None => return,
+    }
+    let update_min = s.unoccluded.is_none()
+    if !update_min {
+        match s.unoccluded {
+            .Some(pair) => {
+                if f < pair.0 { update_min = true }
+            }
+            .None => {}
+        }
+    }
+    if update_min {
+        s.min_frame = .Some(frame)
+    }
+    s.unoccluded = widen(s.unoccluded, f, f)
+    let px = c.pixels.to_f64()
+    s.pixels = widen(s.pixels, px, px)
+    for i in 0..c.occluders.len() {
+        match c.occluders.get_cloned(i) {
+            .Some(pair) => {
+                let name = pair.0.clone()
+                let share = OccCount.share(c, pair.1)
+                let found = false
+                for j in 0..s.occluders.len() {
+                    if s.occluders[j].name == name {
+                        if share > s.occluders[j].fraction {
+                            s.occluders[j].fraction = share
+                            s.occluders[j].peak_frame = frame
+                        }
+                        s.occluders[j].frames = s.occluders[j].frames + 1u64
+                        s.occluders[j].frame_end = frame
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    s.occluders.push(OccSpan {
+                        name: name,
+                        fraction: share,
+                        peak_frame: frame,
+                        frames: 1u64,
+                        frame_start: frame,
+                        frame_end: frame,
+                    })
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn OccSummary.add(mut s: OccSummary, frame: i64, r: OccRow) {
+    OccSummary.add_count(mut s, frame, r.whole)
+    for i in 0..r.parts.len() {
+        let part_opt = r.parts.get_cloned(i)
+        match part_opt {
+            .Some(pair) => {
+                if s.parts.len() <= i {
+                    s.parts.push((pair.0.clone(), OccSummary.new()))
+                }
+                // build updated child summary to avoid borrow issues
+                let child_opt = s.parts.get_cloned(i)
+                match child_opt {
+                    .Some(child_pair) => {
+                        let child = child_pair.1
+                        OccSummary.add_count(mut child, frame, pair.1)
+                        s.parts[i].1 = child
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn range_json(r: Option<(f64, f64)>) -> std.json.Value {
+    match r {
+        .Some(pair) => {
+            let o = ba_commands.jv.obj()
+            let mn = ba_commands.jv.f64_v(r5(pair.0))
+            ba_commands.jv.set(mut o, "min", move mn)
+            let mx = ba_commands.jv.f64_v(r5(pair.1))
+            ba_commands.jv.set(mut o, "max", move mx)
+            o
+        }
+        .None => ba_commands.jv.null_v(),
+    }
+}
+
+pub fn OccSummary.json(s: OccSummary) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    let ur = range_json(s.unoccluded)
+    ba_commands.jv.set(mut out, "unoccluded_fraction", move ur)
+    let mf = match s.min_frame {
+        .Some(v) => ba_commands.jv.i64_v(v),
+        .None => ba_commands.jv.null_v(),
+    }
+    ba_commands.jv.set(mut out, "min_frame", move mf)
+    let pr = range_json(s.pixels)
+    ba_commands.jv.set(mut out, "pixels", move pr)
+    let fracs = Vec.filled<f64>(s.occluders.len(), 0.0f64)
+    let idxs = Vec.new<u64>()
+    for i in 0..s.occluders.len() {
+        fracs[i] = s.occluders[i].fraction
+        idxs.push(i)
+    }
+    let sorted = sort_u64_by_keys(idxs, fracs.view_of(), false)
+    let occ_json = Vec.new<std.json.Value>()
+    let limit = if sorted.len() < MAX_OCCLUDERS { sorted.len() } else { MAX_OCCLUDERS }
+    for i in 0..limit {
+        let idx = sorted[i]
+        match s.occluders.get_cloned(idx) {
+            .Some(sp) => {
+                let o = ba_commands.jv.obj()
+                let nm = ba_commands.jv.str_v(sp.name)
+                ba_commands.jv.set(mut o, "name", move nm)
+                let fr = ba_commands.jv.f64_v(r5(sp.fraction))
+                ba_commands.jv.set(mut o, "fraction", move fr)
+                let pf = ba_commands.jv.i64_v(sp.peak_frame)
+                ba_commands.jv.set(mut o, "peak_frame", move pf)
+                let frm = ba_commands.jv.u64_v(sp.frames)
+                ba_commands.jv.set(mut o, "frames", move frm)
+                let fs = ba_commands.jv.i64_v(sp.frame_start)
+                ba_commands.jv.set(mut o, "frame_start", move fs)
+                let fe = ba_commands.jv.i64_v(sp.frame_end)
+                ba_commands.jv.set(mut o, "frame_end", move fe)
+                occ_json.push(o)
+            }
+            .None => {}
+        }
+    }
+    let occ_arr = ba_commands.jv.list_v(move occ_json)
+    ba_commands.jv.set(mut out, "occluders", move occ_arr)
+    if !s.parts.is_empty() {
+        let keys = Vec.filled<f64>(s.parts.len(), 1.0f64)
+        let pidx = Vec.new<u64>()
+        for i in 0..s.parts.len() {
+            match s.parts.get_cloned(i) {
+                .Some(pair) => {
+                    match pair.1.unoccluded {
+                        .Some(rng) => {
+                            if rng.0 < 1.0f64 {
+                                keys[i] = rng.0
+                                pidx.push(i)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        let psorted = sort_u64_by_keys(pidx, keys.view_of(), true)
+        let parts_json = Vec.new<std.json.Value>()
+        for i in 0..psorted.len() {
+            let idx = psorted[i]
+            match s.parts.get_cloned(idx) {
+                .Some(pair) => {
+                    let p = OccSummary.json(pair.1)
+                    let nm = ba_commands.jv.str_v(pair.0)
+                    ba_commands.jv.set(mut p, "name", move nm)
+                    parts_json.push(p)
+                }
+                .None => {}
+            }
+        }
+        let arr = ba_commands.jv.list_v(move parts_json)
+        ba_commands.jv.set(mut out, "parts", move arr)
+    }
+    out
+}
+
+pub fn buffer_size(aspect: f64, long_side: i64) -> [u64; 2] {
+    let long = if long_side < 16i64 { 16u64 } else { long_side.to_u64() }
+    let long_f = long.to_f64()
+    if aspect >= 1.0f64 {
+        let short_f = std.f64.max(std.f64.round(long_f / aspect), 1.0f64)
+        let short = short_f.to_u64()
+        if short > long {
+            short = long
+        }
+        return [long, short]
+    }
+    let short_f = std.f64.max(std.f64.round(long_f * aspect), 1.0f64)
+    let short = short_f.to_u64()
+    if short > long {
+        short = long
+    }
+    [short, long]
+}
+
+pub fn clip_poly(poly: [ba_commands.math.Vec3; 8], n: u64, limit: f64, near: bool) -> ([ba_commands.math.Vec3; 8], u64) {
+    let out = [ba_commands.math.Vec3.zero(); 8]
+    let k = 0u64
+    let i = 0u64
+    while i < n {
+        let p = poly[i]
+        let q = poly[(i + 1u64) % n]
+        let ip = if near { -p.z >= limit } else { -p.z <= limit }
+        let iq = if near { -q.z >= limit } else { -q.z <= limit }
+        if ip {
+            out[k] = p
+            k += 1u64
+        }
+        if ip != iq {
+            let t = (limit + p.z) / (p.z - q.z)
+            out[k] = ba_commands.math.Vec3.lerp(p, q, t)
+            k += 1u64
+        }
+        i += 1u64
+    }
+    (out, k)
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch {
+        key: Vec.new<f64>(),
+        stamp: Vec.new<u32>(),
+        pixels: Vec.new<u64>(),
+        generation: 0u32,
+    }
+}
+
+pub fn Scratch.begin(mut s: Scratch, n: u64) {
+    if s.key.len() != n {
+        s.key = Vec.filled<f64>(n, 0.0f64)
+        s.stamp = Vec.filled<u32>(n, 0u32)
+    }
+    s.generation = s.generation + 1u32
+    s.pixels.clear()
+}
+
+pub fn Scratch.put(mut s: Scratch, p: u64, k: f64) {
+    if s.stamp[p] != s.generation {
+        s.stamp[p] = s.generation
+        s.key[p] = k
+        s.pixels.push(p)
+    } else if k > s.key[p] {
+        s.key[p] = k
+    }
+}
+
+pub fn RasterTarget.scene(width: u64, height: u64, pixels: u64) -> RasterTarget {
+    RasterTarget {
+        width: width,
+        height: height,
+        scene_mode: true,
+        depth: Vec.filled<f64>(pixels, std.f64.NEG_INFINITY),
+        owner: Vec.filled<u64>(pixels, std.u64.MAX),
+        surface_id: 0u64,
+        scratch: Scratch.new(),
+    }
+}
+
+pub fn RasterTarget.scratch(width: u64, height: u64) -> RasterTarget {
+    RasterTarget {
+        width: width,
+        height: height,
+        scene_mode: false,
+        depth: Vec.new<f64>(),
+        owner: Vec.new<u64>(),
+        surface_id: 0u64,
+        scratch: Scratch.new(),
+    }
+}
+
+pub fn RasterTarget.begin_scratch(mut t: RasterTarget, pixels: u64) {
+    t.scratch.begin(pixels)
+}
+
+pub fn RasterTarget.put(mut t: RasterTarget, p: u64, k: f64) {
+    if t.scene_mode {
+        if k > t.depth[p] {
+            t.depth[p] = k
+            t.owner[p] = t.surface_id
+        }
+    } else {
+        t.scratch.put(p, k)
+    }
+}
+
+pub fn raster(cam: Camera, size: [u64; 2], shown_s: Shown, mut target: RasterTarget) {
+    let width = size[0]
+    let height = size[1]
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let persp = Camera.perspective(cam)
+    let surface = shown_s.surface
+    let local = Vec.with_capacity<ba_commands.math.Vec3>(surface.positions.len())
+    for i in 0..surface.positions.len() {
+        let p = surface.positions[i]
+        local.push(ba_commands.math.Mat4.transform_point(cam.view_mat, p))
+    }
+    for t in 0..surface.triangles.len() {
+        if !Shown_solid(shown_s, t) {
+            continue
+        }
+        let tri = match surface.triangles.get_cloned(t) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let poly = [ba_commands.math.Vec3.zero(); 8]
+        let c = 0u64
+        while c < 3u64 {
+            let idx = tri[c].to_u64()
+            match local.get_cloned(idx) {
+                .Some(v) => poly[c] = v,
+                .None => poly[c] = ba_commands.math.Vec3.new(std.f64.NAN, std.f64.NAN, std.f64.NAN),
+            }
+            c += 1u64
+        }
+        let near_res = clip_poly(poly, 3u64, cam.clip_start, true)
+        poly = near_res.0
+        let n_near = near_res.1
+        let far_res = clip_poly(poly, n_near, cam.clip_end, false)
+        poly = far_res.0
+        let n = far_res.1
+        if n < 3u64 {
+            continue
+        }
+        let screen = [[0.0f64; 3]; 8]
+        let finite_all = true
+        let i = 0u64
+        while i < n {
+            let cc = poly[i]
+            let depth = -cc.z
+            let rx = if persp { cc.x / depth } else { cc.x }
+            let ry = if persp { cc.y / depth } else { cc.y }
+            let fr = Camera.to_frame(cam, rx, ry)
+            let u = fr.0
+            let v = fr.1
+            let key = if persp { 1.0f64 / depth } else { -depth }
+            screen[i] = [u * w, v * h, key]
+            if !(std.f64.is_finite(u * w) && std.f64.is_finite(v * h) && std.f64.is_finite(key)) {
+                finite_all = false
+            }
+            i += 1u64
+        }
+        if !finite_all {
+            continue
+        }
+        let fan = 1u64
+        while fan + 1u64 < n {
+            let a = screen[0]
+            let b = screen[fan]
+            let cc = screen[fan + 1u64]
+            let area = (b[0] - a[0]) * (cc[1] - a[1]) - (cc[0] - a[0]) * (b[1] - a[1])
+            if !std.f64.is_finite(area) || std.f64.abs(area) < 1e-12f64 {
+                fan += 1u64
+                continue
+            }
+            let x_min = std.f64.min(a[0], std.f64.min(b[0], cc[0]))
+            let x_max = std.f64.max(a[0], std.f64.max(b[0], cc[0]))
+            let y_min = std.f64.min(a[1], std.f64.min(b[1], cc[1]))
+            let y_max = std.f64.max(a[1], std.f64.max(b[1], cc[1]))
+            let x0_f = std.f64.clamp(std.f64.floor(x_min - 0.5f64), 0.0f64, w)
+            let x1_f = std.f64.clamp(std.f64.ceil(x_max - 0.5f64), -1.0f64, w - 1.0f64)
+            let y0_f = std.f64.clamp(std.f64.floor(y_min - 0.5f64), 0.0f64, h)
+            let y1_f = std.f64.clamp(std.f64.ceil(y_max - 0.5f64), -1.0f64, h - 1.0f64)
+            let x0 = x0_f.to_i64()
+            let x1 = x1_f.to_i64()
+            let y0 = y0_f.to_i64()
+            let y1 = y1_f.to_i64()
+            let inv = 1.0f64 / area
+            let y = y0
+            while y <= y1 {
+                let py = y.to_f64() + 0.5f64
+                let x = x0
+                while x <= x1 {
+                    let px = x.to_f64() + 0.5f64
+                    let w0 = ((b[0] - px) * (cc[1] - py) - (cc[0] - px) * (b[1] - py)) * inv
+                    let w1 = ((cc[0] - px) * (a[1] - py) - (a[0] - px) * (cc[1] - py)) * inv
+                    let w2 = 1.0f64 - w0 - w1
+                    if w0 >= 0.0f64 && w1 >= 0.0f64 && w2 >= 0.0f64 {
+                        let pidx = y.to_u64() * width + x.to_u64()
+                        let key = w0 * a[2] + w1 * b[2] + w2 * cc[2]
+                        target.put(pidx, key)
+                    }
+                    x += 1i64
+                }
+                y += 1i64
+            }
+            fan += 1u64
+        }
+    }
+}
+
+pub fn Tally.new() -> Tally {
+    Tally { pixels: 0u64, visible: 0u64, hidden: Vec.new<(u64, u64)>() }
+}
+
+pub fn Tally.add_hidden(mut t: Tally, id: u64) {
+    for i in 0..t.hidden.len() {
+        if t.hidden[i].0 == id {
+            t.hidden[i].1 = t.hidden[i].1 + 1u64
+            return
+        }
+    }
+    t.hidden.push((id, 1u64))
+}
+
+pub fn tally_count(t: Tally, surfaces: [Shown]) -> OccCount {
+    let pairs = Vec.with_capacity<(str, u64)>(t.hidden.len())
+    for i in 0..t.hidden.len() {
+        let id = t.hidden[i].0
+        let px = t.hidden[i].1
+        let nm = if id < surfaces.len() {
+            surfaces[id].surface.name.clone()
+        } else {
+            ""
+        }
+        pairs.push((nm, px))
+    }
+    // sort by px descending, name ascending
+    let n = pairs.len()
+    let used = Vec.filled<bool>(n, false)
+    let sorted = Vec.with_capacity<(str, u64)>(n)
+    let count = 0u64
+    while count < n {
+        let best = 0u64
+        let found = false
+        let i = 0u64
+        while i < n {
+            if !used[i] {
+                if !found {
+                    best = i
+                    found = true
+                } else {
+                    let a_px = pairs[i].1
+                    let b_px = pairs[best].1
+                    let better = if a_px > b_px {
+                        true
+                    } else if a_px == b_px {
+                        str_less(pairs[i].0, pairs[best].0)
+                    } else {
+                        false
+                    }
+                    if better { best = i }
+                }
+            }
+            i += 1u64
+        }
+        if !found { break }
+        used[best] = true
+        let nm = pairs[best].0.clone()
+        let px = pairs[best].1
+        sorted.push((nm, px))
+        count += 1u64
+    }
+    OccCount { pixels: t.pixels, visible: t.visible, occluders: sorted }
+}
+
+pub fn judge_pixel(p: u64, k: f64, own: [u64], depth: [f64], owner: [u64], mut tally: Tally) {
+    tally.pixels = tally.pixels + 1u64
+    let id = owner[p]
+    let tol = 1.0e-5 * std.f64.max(std.f64.abs(k), 1.0f64)
+    if id == std.u64.MAX || contains_u64(own, id) || depth[p] <= k + tol {
+        tally.visible = tally.visible + 1u64
+    } else {
+        Tally.add_hidden(mut tally, id)
+    }
+}
+
+pub fn measure_occlusion(engine: ba_commands.dom.NativeEngine, cam: Camera, size: [u64; 2], targets: Vec<Vec<str>>) -> Result<Vec<OccRow>, ba_protocol.CommandError> {
+    let surfaces = shown(engine)?
+    let index: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    for i in 0..surfaces.len() {
+        let key = surfaces[i].surface.name.clone()
+        let val = i
+        index.insert(move key, move val)
+    }
+    let pixels_opt = ba_commands.jv.mul_u64(size[0], size[1])
+    let pixels = match pixels_opt {
+        Option.Some(v) => v,
+        Option.None => return .Err(ba_commands.jv.err_state("occlusion buffer size overflows"))
+    }
+    let scene_target = RasterTarget.scene(size[0], size[1], pixels)
+    for i in 0..surfaces.len() {
+        if !surfaces[i].camera {
+            continue
+        }
+        scene_target.surface_id = i
+        raster(cam, size, surfaces[i], mut scene_target)
+    }
+    let depth_view = scene_target.depth.view_of()
+    let owner_view = scene_target.owner.view_of()
+    let rows = Vec.with_capacity<OccRow>(targets.len())
+    let group_target = RasterTarget.scratch(size[0], size[1])
+    let part_target = RasterTarget.scratch(size[0], size[1])
+    for ti in 0..targets.len() {
+        let members = match targets.get_cloned(ti) {
+            .Some(v) => v,
+            .None => Vec.new<str>(),
+        }
+        let ids = Vec.new<Option<u64>>()
+        let own = Vec.new<u64>()
+        for j in 0..members.len() {
+            match index.get_cloned(members[j].clone()) {
+                .Some(v) => {
+                    ids.push(.Some(v))
+                    own.push(v)
+                }
+                .None => ids.push(.None),
+            }
+        }
+        RasterTarget.begin_scratch(mut group_target, pixels)
+        let parts = Vec.new<(str, OccCount)>()
+        for j in 0..members.len() {
+            RasterTarget.begin_scratch(mut part_target, pixels)
+            let id_opt = ids[j]
+            match id_opt {
+                .Some(id) => {
+                    scene_target.surface_id = id
+                    // raster into part scratch and group scratch (surface is surfaces[id])
+                    // Need separate targets, so raster twice.
+                    raster(cam, size, surfaces[id], mut part_target)
+                    raster(cam, size, surfaces[id], mut group_target)
+                }
+                .None => {}
+            }
+            if members.len() > 1u64 {
+                let tally = Tally.new()
+                let alone = Vec.new<u64>()
+                match id_opt {
+                    .Some(id) => alone.push(id),
+                    .None => {}
+                }
+                let _plen = part_target.scratch.pixels.len()
+                let scratch_pixels = part_target.scratch.pixels.clone()
+                for pi in 0..scratch_pixels.len() {
+                    let p = scratch_pixels[pi]
+                    let k = part_target.scratch.key[p]
+                    judge_pixel(p, k, alone.view_of(), depth_view, owner_view, mut tally)
+                }
+                let occ = tally_count(tally, surfaces.view_of())
+                parts.push((members[j].clone(), occ))
+            }
+        }
+        let whole = Tally.new()
+        let gpixels = group_target.scratch.pixels.clone()
+        for pi in 0..gpixels.len() {
+            let p = gpixels[pi]
+            let k = group_target.scratch.key[p]
+            judge_pixel(p, k, own.view_of(), depth_view, owner_view, mut whole)
+        }
+        let whole_occ = tally_count(whole, surfaces.view_of())
+        rows.push(OccRow { whole: whole_occ, parts: parts })
+    }
+    .Ok(rows)
+}

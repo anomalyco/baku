@@ -1,0 +1,2581 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.dom
+
+// Complete Blender 5.3+ DOM, scene-graph, blend-file and frame data model.
+// Depends only on std and ba_protocol.
+
+pub const INSTANCE_PROTO_PROP: str = "baku_instance_proto"
+pub const INSTANCE_MESH_PROP: str = "baku_instance_mesh"
+pub const ENGINE_VERSION: str = "5.3.0"
+pub const IDENTITY_AFFINE: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+pub const NULL_ID16: [u8; 16] = [0u8; 16]
+pub const NULL_HASH32: [u8; 32] = [0u8; 32]
+pub const MEMDOC_MAGIC: [u8; 8] = b"BKMDC001"
+pub const AUTHORED_HIDDEN_VIEWPORT: u32 = 1u32
+pub const AUTHORED_HIDDEN_RENDER: u32 = 2u32
+pub const VIS_VIEWPORT: u32 = 1u32
+pub const VIS_RENDER: u32 = 2u32
+
+// Legacy status codes and RNA error kinds.
+pub const BA_OK: i32 = 0i32
+pub const BA_ERR_NOT_INIT: i32 = 1i32
+pub const BA_ERR_INVALID_ARG: i32 = 2i32
+pub const BA_ERR_NOT_FOUND: i32 = 3i32
+pub const BA_ERR_INVALID_STATE: i32 = 4i32
+pub const BA_ERR_BLENDER: i32 = 5i32
+pub const BA_ERR_DRIVER_UNSAFE: i32 = 6i32
+pub const BA_ERR_IO: i32 = 7i32
+pub const BA_ERR_INTERNAL: i32 = 8i32
+pub const BA_ERR_OP_REFUSED: i32 = 9i32
+
+pub const RNA_ERROR: str = "RNA_ERROR"
+pub const RNA_TYPE: str = "RNA_TYPE"
+pub const RNA_VALUE: str = "RNA_VALUE"
+pub const RNA_RANGE: str = "RNA_RANGE"
+pub const RNA_INDEX: str = "RNA_INDEX"
+pub const RNA_READ_ONLY: str = "RNA_READ_ONLY"
+pub const RNA_LINKED: str = "RNA_LINKED"
+pub const RNA_DRIVEN: str = "RNA_DRIVEN"
+pub const RNA_REMOVED: str = "RNA_REMOVED"
+pub const RNA_INVALID: str = "RNA_INVALID"
+pub const RNA_CALL: str = "RNA_CALL"
+pub const RNA_DENIED: str = "RNA_DENIED"
+pub const RNA_THREAD: str = "RNA_THREAD"
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Handle {
+    pub id: u64
+    pub kind: Kind
+    pub generation: u64
+    pub owner_id: u64
+}
+
+pub fn Handle.null() -> Handle {
+    Handle { id: 0u64, kind: Kind.Unknown, generation: 0u64, owner_id: 0u64 }
+}
+
+pub fn Handle.is_null(h: Handle) -> bool {
+    h.id == 0u64
+}
+
+pub fn Handle.old(h: Handle) -> u64 {
+    h.id
+}
+
+pub fn Handle.owner(h: Handle) -> u64 {
+    h.owner_id
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Kind {
+    Scene
+    Object
+    Mesh
+    Material
+    ShaderNodeTree
+    Camera
+    Light
+    Collection
+    Armature
+    Action
+    ActionSlot
+    FCurve
+    Modifier
+    Constraint
+    Image
+    World
+    Text
+    Volume
+    PointCloud
+    Curves
+    Curve
+    Library
+    Node
+    Socket
+    Bone
+    PoseBone
+    EditBone
+    ShapeKey
+    Key
+    VertexGroup
+    ViewLayer
+    Lattice
+    Empty
+    Speaker
+    Meta
+    Font
+    CacheFile
+    MovieClip
+    GreasePencil
+    Particle
+    Texture
+    Brush
+    NodeGroup
+    NlaTrack
+    NlaStrip
+    Driver
+    TimeMarker
+    Unknown
+}
+
+pub fn Kind.as_str(k: Kind) -> str {
+    match k {
+        .Scene => "Scene"
+        .Object => "Object"
+        .Mesh => "Mesh"
+        .Material => "Material"
+        .ShaderNodeTree => "ShaderNodeTree"
+        .Camera => "Camera"
+        .Light => "Light"
+        .Collection => "Collection"
+        .Armature => "Armature"
+        .Action => "Action"
+        .ActionSlot => "ActionSlot"
+        .FCurve => "FCurve"
+        .Modifier => "Modifier"
+        .Constraint => "Constraint"
+        .Image => "Image"
+        .World => "World"
+        .Text => "Text"
+        .Volume => "Volume"
+        .PointCloud => "PointCloud"
+        .Curves => "Curves"
+        .Curve => "Curve"
+        .Library => "Library"
+        .Node => "Node"
+        .Socket => "Socket"
+        .Bone => "Bone"
+        .PoseBone => "PoseBone"
+        .EditBone => "EditBone"
+        .ShapeKey => "ShapeKey"
+        .Key => "Key"
+        .VertexGroup => "VertexGroup"
+        .ViewLayer => "ViewLayer"
+        .Lattice => "Lattice"
+        .Empty => "Empty"
+        .Speaker => "Speaker"
+        .Meta => "Meta"
+        .Font => "Font"
+        .CacheFile => "CacheFile"
+        .MovieClip => "MovieClip"
+        .GreasePencil => "GreasePencil"
+        .Particle => "Particle"
+        .Texture => "Texture"
+        .Brush => "Brush"
+        .NodeGroup => "NodeGroup"
+        .NlaTrack => "NlaTrack"
+        .NlaStrip => "NlaStrip"
+        .Driver => "Driver"
+        .TimeMarker => "TimeMarker"
+        .Unknown => "Unknown"
+    }
+}
+
+pub fn Kind.id_code(k: Kind) -> str {
+    match k {
+        .Scene => "SC"
+        .Object => "OB"
+        .Mesh => "ME"
+        .Material => "MA"
+        .ShaderNodeTree => "NT"
+        .Camera => "CA"
+        .Light => "LA"
+        .Collection => "GR"
+        .Armature => "AR"
+        .Action => "AC"
+        .ActionSlot => ""
+        .FCurve => ""
+        .Modifier => ""
+        .Constraint => ""
+        .Image => "IM"
+        .World => "WO"
+        .Text => "TX"
+        .Volume => "VO"
+        .PointCloud => "PT"
+        .Curves => "CV"
+        .Curve => "CU"
+        .Library => "LI"
+        .Node => ""
+        .Socket => ""
+        .Bone => ""
+        .PoseBone => ""
+        .EditBone => ""
+        .ShapeKey => "KE"
+        .Key => ""
+        .VertexGroup => ""
+        .ViewLayer => ""
+        .Lattice => "LT"
+        .Empty => ""
+        .Speaker => "SP"
+        .Meta => "MB"
+        .Font => "VF"
+        .CacheFile => "CF"
+        .MovieClip => "MC"
+        .GreasePencil => "GP"
+        .Particle => "PS"
+        .Texture => "TE"
+        .Brush => "BR"
+        .NodeGroup => "NG"
+        .NlaTrack => ""
+        .NlaStrip => ""
+        .Driver => ""
+        .TimeMarker => ""
+        .Unknown => ""
+    }
+}
+
+pub fn Kind.from_str(s: str) -> Option<Kind> {
+    if s == "Scene" || s == "scene" { return .Some(.Scene) }
+    if s == "Object" || s == "object" { return .Some(.Object) }
+    if s == "Mesh" || s == "mesh" { return .Some(.Mesh) }
+    if s == "Material" || s == "material" { return .Some(.Material) }
+    if s == "ShaderNodeTree" || s == "shader_node_tree" { return .Some(.ShaderNodeTree) }
+    if s == "Camera" || s == "camera" { return .Some(.Camera) }
+    if s == "Light" || s == "light" { return .Some(.Light) }
+    if s == "Collection" || s == "collection" { return .Some(.Collection) }
+    if s == "Armature" || s == "armature" { return .Some(.Armature) }
+    if s == "Action" || s == "action" { return .Some(.Action) }
+    if s == "ActionSlot" || s == "action_slot" { return .Some(.ActionSlot) }
+    if s == "FCurve" || s == "fcurve" || s == "f_curve" { return .Some(.FCurve) }
+    if s == "Modifier" || s == "modifier" { return .Some(.Modifier) }
+    if s == "Constraint" || s == "constraint" { return .Some(.Constraint) }
+    if s == "Image" || s == "image" { return .Some(.Image) }
+    if s == "World" || s == "world" { return .Some(.World) }
+    if s == "Text" || s == "text" { return .Some(.Text) }
+    if s == "Volume" || s == "volume" { return .Some(.Volume) }
+    if s == "PointCloud" || s == "pointcloud" || s == "point_cloud" { return .Some(.PointCloud) }
+    if s == "Curves" || s == "curves" { return .Some(.Curves) }
+    if s == "Curve" || s == "curve" { return .Some(.Curve) }
+    if s == "Library" || s == "library" { return .Some(.Library) }
+    if s == "Node" || s == "node" { return .Some(.Node) }
+    if s == "Socket" || s == "socket" { return .Some(.Socket) }
+    if s == "Bone" || s == "bone" { return .Some(.Bone) }
+    if s == "PoseBone" || s == "pose_bone" { return .Some(.PoseBone) }
+    if s == "EditBone" || s == "edit_bone" { return .Some(.EditBone) }
+    if s == "ShapeKey" || s == "shape_key" { return .Some(.ShapeKey) }
+    if s == "Key" || s == "key" { return .Some(.Key) }
+    if s == "VertexGroup" || s == "vertex_group" { return .Some(.VertexGroup) }
+    if s == "ViewLayer" || s == "view_layer" { return .Some(.ViewLayer) }
+    if s == "Lattice" || s == "lattice" { return .Some(.Lattice) }
+    if s == "Empty" || s == "empty" { return .Some(.Empty) }
+    if s == "Speaker" || s == "speaker" { return .Some(.Speaker) }
+    if s == "Meta" || s == "meta" { return .Some(.Meta) }
+    if s == "Font" || s == "font" { return .Some(.Font) }
+    if s == "CacheFile" || s == "cache_file" { return .Some(.CacheFile) }
+    if s == "MovieClip" || s == "movie_clip" { return .Some(.MovieClip) }
+    if s == "GreasePencil" || s == "grease_pencil" { return .Some(.GreasePencil) }
+    if s == "Particle" || s == "particle" { return .Some(.Particle) }
+    if s == "Texture" || s == "texture" { return .Some(.Texture) }
+    if s == "Brush" || s == "brush" { return .Some(.Brush) }
+    if s == "NodeGroup" || s == "node_group" { return .Some(.NodeGroup) }
+    if s == "NlaTrack" || s == "nla_track" { return .Some(.NlaTrack) }
+    if s == "NlaStrip" || s == "nla_strip" { return .Some(.NlaStrip) }
+    if s == "Driver" || s == "driver" { return .Some(.Driver) }
+    if s == "TimeMarker" || s == "time_marker" { return .Some(.TimeMarker) }
+    if s == "Unknown" || s == "unknown" { return .Some(.Unknown) }
+    .None
+}
+
+pub fn Kind.from_id_code(code: str) -> Option<Kind> {
+    if code == "SC" { return .Some(.Scene) }
+    if code == "OB" { return .Some(.Object) }
+    if code == "ME" { return .Some(.Mesh) }
+    if code == "MA" { return .Some(.Material) }
+    if code == "NT" { return .Some(.ShaderNodeTree) }
+    if code == "CA" { return .Some(.Camera) }
+    if code == "LA" { return .Some(.Light) }
+    if code == "GR" { return .Some(.Collection) }
+    if code == "AR" { return .Some(.Armature) }
+    if code == "AC" { return .Some(.Action) }
+    if code == "IM" { return .Some(.Image) }
+    if code == "WO" { return .Some(.World) }
+    if code == "TX" { return .Some(.Text) }
+    if code == "VO" { return .Some(.Volume) }
+    if code == "PT" { return .Some(.PointCloud) }
+    if code == "CV" { return .Some(.Curves) }
+    if code == "CU" { return .Some(.Curve) }
+    if code == "LI" { return .Some(.Library) }
+    if code == "KE" { return .Some(.ShapeKey) }
+    if code == "LT" { return .Some(.Lattice) }
+    if code == "SP" { return .Some(.Speaker) }
+    if code == "MB" { return .Some(.Meta) }
+    if code == "VF" { return .Some(.Font) }
+    if code == "CF" { return .Some(.CacheFile) }
+    if code == "MC" { return .Some(.MovieClip) }
+    if code == "GP" { return .Some(.GreasePencil) }
+    if code == "PS" { return .Some(.Particle) }
+    if code == "TE" { return .Some(.Texture) }
+    if code == "BR" { return .Some(.Brush) }
+    if code == "NG" { return .Some(.NodeGroup) }
+    .None
+}
+
+pub fn Kind.collection_name(k: Kind) -> str {
+    match k {
+        .Scene => "scenes"
+        .Object => "objects"
+        .Mesh => "meshes"
+        .Material => "materials"
+        .ShaderNodeTree => "node_trees"
+        .Camera => "cameras"
+        .Light => "lights"
+        .Collection => "collections"
+        .Armature => "armatures"
+        .Action => "actions"
+        .ActionSlot => "action_slots"
+        .FCurve => "fcurves"
+        .Modifier => "modifiers"
+        .Constraint => "constraints"
+        .Image => "images"
+        .World => "worlds"
+        .Text => "texts"
+        .Volume => "volumes"
+        .PointCloud => "pointclouds"
+        .Curves => "curves"
+        .Curve => "curve"
+        .Library => "libraries"
+        .Node => "nodes"
+        .Socket => "sockets"
+        .Bone => "bones"
+        .PoseBone => "pose_bones"
+        .EditBone => "edit_bones"
+        .ShapeKey => "shape_keys"
+        .Key => "keys"
+        .VertexGroup => "vertex_groups"
+        .ViewLayer => "view_layers"
+        .Lattice => "lattices"
+        .Empty => "empties"
+        .Speaker => "speakers"
+        .Meta => "metas"
+        .Font => "fonts"
+        .CacheFile => "cache_files"
+        .MovieClip => "movie_clips"
+        .GreasePencil => "grease_pencils"
+        .Particle => "particles"
+        .Texture => "textures"
+        .Brush => "brushes"
+        .NodeGroup => "node_groups"
+        .NlaTrack => "nla_tracks"
+        .NlaStrip => "nla_strips"
+        .Driver => "drivers"
+        .TimeMarker => "time_markers"
+        .Unknown => "unknown"
+    }
+}
+
+@derive(Show)
+pub struct ShimError {
+    pub code: i32
+    pub kind: str
+    pub message: str
+}
+
+pub fn ShimError.new(code: i32, kind: str, message: str) -> ShimError {
+    ShimError { code: code, kind: kind.clone(), message: message.clone() }
+}
+
+pub fn ShimError.value(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_ARG, RNA_VALUE, message)
+}
+
+pub fn ShimError.range(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_ARG, RNA_RANGE, message)
+}
+
+pub fn ShimError.read_only(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_STATE, RNA_READ_ONLY, message)
+}
+
+pub fn ShimError.linked(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_ARG, RNA_LINKED, message)
+}
+
+pub fn ShimError.driven(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_ARG, RNA_DRIVEN, message)
+}
+
+pub fn ShimError.removed(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_STATE, RNA_REMOVED, message)
+}
+
+pub fn ShimError.missing(message: str) -> ShimError {
+    ShimError.new(BA_ERR_NOT_FOUND, RNA_TYPE, message)
+}
+
+pub fn ShimError.invalid(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_ARG, RNA_INVALID, message)
+}
+
+pub fn ShimError.unsupported(message: str) -> ShimError {
+    ShimError.new(BA_ERR_INVALID_ARG, RNA_ERROR, message)
+}
+
+pub fn ShimError.io(message: str) -> ShimError {
+    ShimError.new(BA_ERR_IO, RNA_ERROR, message)
+}
+
+pub fn ShimError.to_command_error(e: ShimError, what: str) -> ba_protocol.CommandError {
+    let code: ba_protocol.ErrorCode = if e.code == BA_ERR_NOT_FOUND {
+        .NotFound
+    } else if e.code == BA_ERR_INVALID_ARG {
+        .ValidationError
+    } else if e.code == BA_ERR_INVALID_STATE {
+        .InvalidState
+    } else if e.code == BA_ERR_DRIVER_UNSAFE {
+        .DriverUnsafe
+    } else if e.code == BA_ERR_OP_REFUSED {
+        .ValidationError
+    } else {
+        .BlenderError
+    }
+    let msg: str = if what.len() > 0u64 {
+        "$what: ${e.message}"
+    } else {
+        e.message.clone()
+    }
+    ba_protocol.CommandError.new(code, msg)
+}
+
+pub fn ShimError.to_str(e: ShimError) -> str {
+    "[ba_status=${e.code}] ${e.message}"
+}
+
+@derive(Copy, Eq)
+pub struct ResetSpec {
+    pub width: i32
+    pub height: i32
+    pub samples: i32
+    pub fps: i32
+    pub factory: bool
+}
+
+pub fn ResetSpec.default_spec() -> ResetSpec {
+    ResetSpec { width: 1920i32, height: 1080i32, samples: 16i32, fps: 24i32, factory: false }
+}
+
+@derive(Copy, Eq)
+pub struct BoundAction {
+    pub action: Handle
+    pub slot: i32
+}
+
+pub fn BoundAction.new(action: Handle, slot: i32) -> BoundAction {
+    BoundAction { action: action, slot: slot }
+}
+
+@derive(Copy, Eq)
+pub enum MeshAttributeDomain {
+    Point
+    Edge
+    Face
+    Corner
+}
+
+pub fn MeshAttributeDomain.from_name(name: str) -> Option<MeshAttributeDomain> {
+    if name == "POINT" || name == "point" { return .Some(.Point) }
+    if name == "EDGE" || name == "edge" { return .Some(.Edge) }
+    if name == "FACE" || name == "face" { return .Some(.Face) }
+    if name == "CORNER" || name == "corner" { return .Some(.Corner) }
+    .None
+}
+
+pub fn MeshAttributeDomain.as_str(d: MeshAttributeDomain) -> str {
+    match d {
+        .Point => "POINT"
+        .Edge => "EDGE"
+        .Face => "FACE"
+        .Corner => "CORNER"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum MeshAttributeType {
+    Bool
+    Int
+    Float
+    Float2
+    FloatVector
+    FloatColor
+    ByteColor
+    Quaternion
+}
+
+pub fn MeshAttributeType.from_name(name: str) -> Option<MeshAttributeType> {
+    if name == "BOOLEAN" || name == "BOOL" || name == "bool" { return .Some(.Bool) }
+    if name == "INT" || name == "int" { return .Some(.Int) }
+    if name == "FLOAT" || name == "float" { return .Some(.Float) }
+    if name == "FLOAT2" || name == "float2" { return .Some(.Float2) }
+    if name == "FLOAT_VECTOR" || name == "float_vector" { return .Some(.FloatVector) }
+    if name == "FLOAT_COLOR" || name == "float_color" { return .Some(.FloatColor) }
+    if name == "BYTE_COLOR" || name == "byte_color" { return .Some(.ByteColor) }
+    if name == "QUATERNION" || name == "quaternion" { return .Some(.Quaternion) }
+    .None
+}
+
+pub fn MeshAttributeType.as_str(t: MeshAttributeType) -> str {
+    match t {
+        .Bool => "BOOLEAN"
+        .Int => "INT"
+        .Float => "FLOAT"
+        .Float2 => "FLOAT2"
+        .FloatVector => "FLOAT_VECTOR"
+        .FloatColor => "FLOAT_COLOR"
+        .ByteColor => "BYTE_COLOR"
+        .Quaternion => "QUATERNION"
+    }
+}
+
+pub fn MeshAttributeType.width(t: MeshAttributeType) -> u64 {
+    match t {
+        .Bool => 1u64
+        .Int => 1u64
+        .Float => 1u64
+        .Float2 => 2u64
+        .FloatVector => 3u64
+        .FloatColor => 4u64
+        .ByteColor => 4u64
+        .Quaternion => 4u64
+    }
+}
+
+pub enum MeshAttributeValues {
+    Floats { data: Vec<f32> }
+    Ints { data: Vec<i32> }
+    Bytes { data: Vec<u8> }
+}
+
+pub struct MeshAttribute {
+    pub name: str
+    pub domain: MeshAttributeDomain
+    pub data_type: MeshAttributeType
+    pub values: MeshAttributeValues
+}
+
+pub fn MeshAttribute.new(name: str, domain: MeshAttributeDomain, data_type: MeshAttributeType, values: MeshAttributeValues) -> MeshAttribute {
+    MeshAttribute { name: name.clone(), domain: domain, data_type: data_type, values: values.clone() }
+}
+
+pub struct MeshAttributeInfo {
+    pub name: str
+    pub domain: str
+    pub data_type: str
+    pub len: u64
+}
+
+pub fn MeshAttributeInfo.new(name: str, domain: str, data_type: str, len: u64) -> MeshAttributeInfo {
+    MeshAttributeInfo { name: name.clone(), domain: domain.clone(), data_type: data_type.clone(), len: len }
+}
+
+pub struct VertexGroup {
+    pub name: str
+    pub index: u32
+    pub locked: bool
+    pub weights: Vec<(u32, f32)>
+}
+
+pub fn VertexGroup.new(name: str, index: u32) -> VertexGroup {
+    VertexGroup { name: name.clone(), index: index, locked: false, weights: Vec.new<(u32, f32)>() }
+}
+
+pub struct ShapeKey {
+    pub name: str
+    pub value: f32
+    pub min_val: f32
+    pub max_val: f32
+    pub mute: bool
+    pub relative_key: str
+    pub positions: Vec<[f32; 3]>
+}
+
+pub fn ShapeKey.new(name: str) -> ShapeKey {
+    ShapeKey {
+        name: name.clone(),
+        value: 0.0f32,
+        min_val: 0.0f32,
+        max_val: 1.0f32,
+        mute: false,
+        relative_key: "",
+        positions: Vec.new<[f32; 3]>()
+    }
+}
+
+pub struct UvLayer {
+    pub name: str
+    pub active: bool
+    pub active_render: bool
+    pub uvs: Vec<[f32; 2]>
+}
+
+pub fn UvLayer.new(name: str) -> UvLayer {
+    UvLayer { name: name.clone(), active: false, active_render: false, uvs: Vec.new<[f32; 2]>() }
+}
+
+pub struct MeshGeometry {
+    pub positions: Vec<[f32; 3]>
+    pub edges: Vec<[i32; 2]>
+    pub face_offsets: Vec<i32>
+    pub corner_verts: Vec<i32>
+    pub uvs: Vec<[f32; 2]>
+    pub material_indices: Vec<i32>
+    pub sharp_face: Vec<bool>
+    pub sharp_edge: Vec<bool>
+    pub corner_normals: Vec<[f32; 3]>
+    pub point_normals: Vec<[f32; 3]>
+}
+
+pub fn MeshGeometry.empty() -> MeshGeometry {
+    MeshGeometry {
+        positions: Vec.new<[f32; 3]>(),
+        edges: Vec.new<[i32; 2]>(),
+        face_offsets: Vec.new<i32>(),
+        corner_verts: Vec.new<i32>(),
+        uvs: Vec.new<[f32; 2]>(),
+        material_indices: Vec.new<i32>(),
+        sharp_face: Vec.new<bool>(),
+        sharp_edge: Vec.new<bool>(),
+        corner_normals: Vec.new<[f32; 3]>(),
+        point_normals: Vec.new<[f32; 3]>()
+    }
+}
+
+pub fn MeshGeometry.vert_count(g: MeshGeometry) -> u64 {
+    g.positions.len()
+}
+
+pub fn MeshGeometry.edge_count(g: MeshGeometry) -> u64 {
+    g.edges.len()
+}
+
+pub fn MeshGeometry.face_count(g: MeshGeometry) -> u64 {
+    if g.face_offsets.len() == 0u64 { 0u64 } else { g.face_offsets.len() - 1u64 }
+}
+
+pub fn MeshGeometry.corner_count(g: MeshGeometry) -> u64 {
+    g.corner_verts.len()
+}
+
+pub struct MeshData {
+    pub id: u64
+    pub name: str
+    pub geom: MeshGeometry
+    pub uv_layers: Vec<UvLayer>
+    pub attributes: Vec<MeshAttribute>
+    pub shape_keys: Vec<ShapeKey>
+    pub materials: Vec<str>
+    pub use_fake_user: bool
+    pub users: u32
+    pub library: Option<str>
+    pub active_color: str
+    pub default_color: str
+    pub idprops: std.BTreeMap<str, std.json.Value>
+    pub idprop_bytes: std.BTreeMap<str, Vec<u8>>
+    pub props: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn MeshData.new(id: u64, name: str) -> MeshData {
+    MeshData {
+        id: id,
+        name: name.clone(),
+        geom: MeshGeometry.empty(),
+        uv_layers: Vec.new<UvLayer>(),
+        attributes: Vec.new<MeshAttribute>(),
+        shape_keys: Vec.new<ShapeKey>(),
+        materials: Vec.new<str>(),
+        use_fake_user: false,
+        users: 0u32,
+        library: .None,
+        active_color: "",
+        default_color: "",
+        idprops: std.BTreeMap.new<str, std.json.Value>(),
+        idprop_bytes: std.BTreeMap.new<str, Vec<u8>>(),
+        props: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct MeshColumns {
+    pub positions: Vec<f32>
+    pub edges: Vec<i32>
+    pub face_offsets: Vec<i32>
+    pub corner_verts: Vec<i32>
+    pub uvs: Vec<f32>
+    pub normals: Vec<f32>
+    pub material_indices: Vec<i32>
+    pub sharp_face: Vec<u8>
+    pub colors: Vec<f32>
+}
+
+pub fn MeshColumns.empty() -> MeshColumns {
+    MeshColumns {
+        positions: Vec.new<f32>(),
+        edges: Vec.new<i32>(),
+        face_offsets: Vec.new<i32>(),
+        corner_verts: Vec.new<i32>(),
+        uvs: Vec.new<f32>(),
+        normals: Vec.new<f32>(),
+        material_indices: Vec.new<i32>(),
+        sharp_face: Vec.new<u8>(),
+        colors: Vec.new<f32>()
+    }
+}
+
+pub fn MeshColumns.new() -> MeshColumns {
+    MeshColumns.empty()
+}
+
+pub struct ShaderSocket {
+    pub id: u64
+    pub name: str
+    pub identifier: str
+    pub socket_type: str
+    pub is_output: bool
+    pub default_value: std.json.Value
+    pub enabled: bool
+    pub hide: bool
+}
+
+pub fn ShaderSocket.new(id: u64, name: str, identifier: str, socket_type: str, is_output: bool) -> ShaderSocket {
+    ShaderSocket {
+        id: id,
+        name: name.clone(),
+        identifier: identifier.clone(),
+        socket_type: socket_type.clone(),
+        is_output: is_output,
+        default_value: .Null,
+        enabled: true,
+        hide: false
+    }
+}
+
+pub struct ShaderNode {
+    pub id: u64
+    pub name: str
+    pub label: str
+    pub bl_idname: str
+    pub location: [f32; 2]
+    pub mute: bool
+    pub parent: str
+    pub inputs: Vec<ShaderSocket>
+    pub outputs: Vec<ShaderSocket>
+    pub props: std.BTreeMap<str, std.json.Value>
+    pub image: Option<str>
+    pub node_tree: Option<str>
+    pub color_ramp: Vec<(f32, [f32; 4])>
+    pub color_ramp_interp: str
+    pub curve_points: Vec<Vec<[f32; 2]>>
+}
+
+pub fn ShaderNode.new(id: u64, name: str, bl_idname: str) -> ShaderNode {
+    ShaderNode {
+        id: id,
+        name: name.clone(),
+        label: "",
+        bl_idname: bl_idname.clone(),
+        location: [0.0f32, 0.0f32],
+        mute: false,
+        parent: "",
+        inputs: Vec.new<ShaderSocket>(),
+        outputs: Vec.new<ShaderSocket>(),
+        props: std.BTreeMap.new<str, std.json.Value>(),
+        image: .None,
+        node_tree: .None,
+        color_ramp: Vec.new<(f32, [f32; 4])>(),
+        color_ramp_interp: "LINEAR",
+        curve_points: Vec.new<Vec<[f32; 2]>>()
+    }
+}
+
+pub struct ShaderLink {
+    pub src_node: u64
+    pub src_socket: str
+    pub src_index: u32
+    pub dst_node: u64
+    pub dst_socket: str
+    pub dst_index: u32
+    pub muted: bool
+}
+
+pub fn ShaderLink.new(src_node: u64, src_socket: str, src_index: u32, dst_node: u64, dst_socket: str, dst_index: u32) -> ShaderLink {
+    ShaderLink {
+        src_node: src_node,
+        src_socket: src_socket.clone(),
+        src_index: src_index,
+        dst_node: dst_node,
+        dst_socket: dst_socket.clone(),
+        dst_index: dst_index,
+        muted: false
+    }
+}
+
+pub struct NodeTreeData {
+    pub id: u64
+    pub name: str
+    pub tree_type: str
+    pub nodes: Vec<ShaderNode>
+    pub links: Vec<ShaderLink>
+    pub idprops: std.BTreeMap<str, std.json.Value>
+    pub props: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn NodeTreeData.new(id: u64, name: str, tree_type: str) -> NodeTreeData {
+    NodeTreeData {
+        id: id,
+        name: name.clone(),
+        tree_type: tree_type.clone(),
+        nodes: Vec.new<ShaderNode>(),
+        links: Vec.new<ShaderLink>(),
+        idprops: std.BTreeMap.new<str, std.json.Value>(),
+        props: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct MaterialData {
+    pub id: u64
+    pub name: str
+    pub use_nodes: bool
+    pub node_tree: NodeTreeData
+    pub diffuse_color: [f32; 4]
+    pub metallic: f32
+    pub roughness: f32
+    pub specular_ior_level: f32
+    pub blend_method: str
+    pub surface_render_method: str
+    pub use_backface_culling: bool
+    pub alpha_threshold: f32
+    pub use_fake_user: bool
+    pub users: u32
+    pub library: Option<str>
+    pub asset_tags: Vec<str>
+    pub asset_catalog: str
+    pub idprops: std.BTreeMap<str, std.json.Value>
+    pub idprop_bytes: std.BTreeMap<str, Vec<u8>>
+    pub props: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn MaterialData.new(id: u64, name: str) -> MaterialData {
+    MaterialData {
+        id: id,
+        name: name.clone(),
+        use_nodes: false,
+        node_tree: NodeTreeData.new(id, name, "ShaderNodeTree"),
+        diffuse_color: [0.8f32, 0.8f32, 0.8f32, 1.0f32],
+        metallic: 0.0f32,
+        roughness: 0.5f32,
+        specular_ior_level: 0.5f32,
+        blend_method: "OPAQUE",
+        surface_render_method: "DITHERED",
+        use_backface_culling: false,
+        alpha_threshold: 0.5f32,
+        use_fake_user: false,
+        users: 0u32,
+        library: .None,
+        asset_tags: Vec.new<str>(),
+        asset_catalog: "",
+        idprops: std.BTreeMap.new<str, std.json.Value>(),
+        idprop_bytes: std.BTreeMap.new<str, Vec<u8>>(),
+        props: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct CameraData {
+    pub id: u64
+    pub name: str
+    pub cam_type: str
+    pub lens: f32
+    pub ortho_scale: f32
+    pub sensor_width: f32
+    pub sensor_height: f32
+    pub sensor_fit: str
+    pub shift_x: f32
+    pub shift_y: f32
+    pub clip_start: f32
+    pub clip_end: f32
+    pub dof_use: bool
+    pub dof_distance: f32
+    pub dof_fstop: f32
+    pub dof_object: Option<str>
+    pub use_fake_user: bool
+    pub library: Option<str>
+    pub idprops: std.BTreeMap<str, std.json.Value>
+    pub props: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn CameraData.new(id: u64, name: str) -> CameraData {
+    CameraData {
+        id: id,
+        name: name.clone(),
+        cam_type: "PERSP",
+        lens: 50.0f32,
+        ortho_scale: 6.0f32,
+        sensor_width: 36.0f32,
+        sensor_height: 24.0f32,
+        sensor_fit: "AUTO",
+        shift_x: 0.0f32,
+        shift_y: 0.0f32,
+        clip_start: 0.1f32,
+        clip_end: 1000.0f32,
+        dof_use: false,
+        dof_distance: 10.0f32,
+        dof_fstop: 2.8f32,
+        dof_object: .None,
+        use_fake_user: false,
+        library: .None,
+        idprops: std.BTreeMap.new<str, std.json.Value>(),
+        props: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct LightData {
+    pub id: u64
+    pub name: str
+    pub light_type: str
+    pub color: [f32; 3]
+    pub energy: f32
+    pub exposure: f32
+    pub shadow_soft_size: f32
+    pub size: f32
+    pub size_y: f32
+    pub shape: str
+    pub spot_size: f32
+    pub spot_blend: f32
+    pub angle: f32
+    pub spread: f32
+    pub use_shadow: bool
+    pub use_nodes: bool
+    pub node_tree: Option<NodeTreeData>
+    pub use_fake_user: bool
+    pub library: Option<str>
+    pub idprops: std.BTreeMap<str, std.json.Value>
+    pub props: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn LightData.new(id: u64, name: str, light_type: str) -> LightData {
+    LightData {
+        id: id,
+        name: name.clone(),
+        light_type: light_type.clone(),
+        color: [1.0f32, 1.0f32, 1.0f32],
+        energy: 10.0f32,
+        exposure: 0.0f32,
+        shadow_soft_size: 0.25f32,
+        size: 1.0f32,
+        size_y: 1.0f32,
+        shape: "SQUARE",
+        spot_size: 0.7853982f32,
+        spot_blend: 0.15f32,
+        angle: 0.009817477f32,
+        spread: 0.0f32,
+        use_shadow: true,
+        use_nodes: false,
+        node_tree: .None,
+        use_fake_user: false,
+        library: .None,
+        idprops: std.BTreeMap.new<str, std.json.Value>(),
+        props: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct WorldData {
+    pub id: u64
+    pub name: str
+    pub color: [f32; 3]
+    pub use_nodes: bool
+    pub node_tree: NodeTreeData
+    pub use_fake_user: bool
+    pub library: Option<str>
+    pub idprops: std.BTreeMap<str, std.json.Value>
+    pub props: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn WorldData.new(id: u64, name: str) -> WorldData {
+    WorldData {
+        id: id,
+        name: name.clone(),
+        color: [0.05f32, 0.05f32, 0.05f32],
+        use_nodes: false,
+        node_tree: NodeTreeData.new(id, name, "ShaderNodeTree"),
+        use_fake_user: false,
+        library: .None,
+        idprops: std.BTreeMap.new<str, std.json.Value>(),
+        props: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct BoneData {
+    pub name: str
+    pub parent: Option<str>
+    pub head: [f32; 3]
+    pub tail: [f32; 3]
+    pub roll: f32
+    pub head_radius: f32
+    pub tail_radius: f32
+    pub use_connect: bool
+    pub use_deform: bool
+    pub hide: bool
+    pub matrix_local: [f32; 16]
+    pub length: f32
+    pub props: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn BoneData.new(name: str, head: [f32; 3], tail: [f32; 3]) -> BoneData {
+    BoneData {
+        name: name.clone(),
+        parent: .None,
+        head: head,
+        tail: tail,
+        roll: 0.0f32,
+        head_radius: 0.25f32,
+        tail_radius: 0.25f32,
+        use_connect: false,
+        use_deform: true,
+        hide: false,
+        matrix_local: [0.0f32; 16],
+        length: 0.0f32,
+        props: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct ConstraintData {
+    pub id: u64
+    pub name: str
+    pub kind: str
+    pub mute: bool
+    pub influence: f32
+    pub target: Option<str>
+    pub subtarget: str
+    pub owner_space: str
+    pub target_space: str
+    pub props: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn ConstraintData.new(id: u64, name: str, kind: str) -> ConstraintData {
+    ConstraintData {
+        id: id,
+        name: name.clone(),
+        kind: kind.clone(),
+        mute: false,
+        influence: 1.0f32,
+        target: .None,
+        subtarget: "",
+        owner_space: "WORLD",
+        target_space: "WORLD",
+        props: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct PoseBoneData {
+    pub name: str
+    pub location: [f32; 3]
+    pub rotation_mode: str
+    pub rotation_euler: [f32; 3]
+    pub rotation_quaternion: [f32; 4]
+    pub rotation_axis_angle: [f32; 4]
+    pub scale: [f32; 3]
+    pub matrix: [f32; 16]
+    pub matrix_basis: [f32; 16]
+    pub constraints: Vec<ConstraintData>
+    pub idprops: std.BTreeMap<str, std.json.Value>
+    pub props: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn PoseBoneData.new(name: str) -> PoseBoneData {
+    PoseBoneData {
+        name: name.clone(),
+        location: [0.0f32, 0.0f32, 0.0f32],
+        rotation_mode: "QUATERNION",
+        rotation_euler: [0.0f32, 0.0f32, 0.0f32],
+        rotation_quaternion: [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        rotation_axis_angle: [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+        matrix: [0.0f32; 16],
+        matrix_basis: [0.0f32; 16],
+        constraints: Vec.new<ConstraintData>(),
+        idprops: std.BTreeMap.new<str, std.json.Value>(),
+        props: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct ArmatureData {
+    pub id: u64
+    pub name: str
+    pub bones: Vec<BoneData>
+    pub pose_position: str
+    pub use_fake_user: bool
+    pub library: Option<str>
+    pub idprops: std.BTreeMap<str, std.json.Value>
+    pub props: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn ArmatureData.new(id: u64, name: str) -> ArmatureData {
+    ArmatureData {
+        id: id,
+        name: name.clone(),
+        bones: Vec.new<BoneData>(),
+        pose_position: "POSE",
+        use_fake_user: false,
+        library: .None,
+        idprops: std.BTreeMap.new<str, std.json.Value>(),
+        props: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct KeyframeData {
+    pub frame: f32
+    pub value: f32
+    pub interpolation: str
+    pub handle_left: [f32; 2]
+    pub handle_right: [f32; 2]
+    pub handle_left_type: str
+    pub handle_right_type: str
+    pub easing: str
+}
+
+pub fn KeyframeData.new(frame: f32, value: f32) -> KeyframeData {
+    KeyframeData {
+        frame: frame,
+        value: value,
+        interpolation: "BEZIER",
+        handle_left: [0.0f32, 0.0f32],
+        handle_right: [0.0f32, 0.0f32],
+        handle_left_type: "AUTO_CLAMPED",
+        handle_right_type: "AUTO_CLAMPED",
+        easing: "AUTO"
+    }
+}
+
+pub struct FCurveData {
+    pub id: u64
+    pub data_path: str
+    pub array_index: i32
+    pub group: str
+    pub slot: i32
+    pub mute: bool
+    pub extrapolation: str
+    pub keyframes: Vec<KeyframeData>
+}
+
+pub fn FCurveData.new(id: u64, data_path: str, array_index: i32) -> FCurveData {
+    FCurveData {
+        id: id,
+        data_path: data_path.clone(),
+        array_index: array_index,
+        group: "",
+        slot: 0i32,
+        mute: false,
+        extrapolation: "CONSTANT",
+        keyframes: Vec.new<KeyframeData>()
+    }
+}
+
+pub struct DriverVar {
+    pub name: str
+    pub var_type: str
+    pub target_id: str
+    pub target_kind: str
+    pub data_path: str
+    pub bone_target: str
+    pub transform_type: str
+    pub transform_space: str
+}
+
+pub fn DriverVar.new(name: str, var_type: str) -> DriverVar {
+    DriverVar {
+        name: name.clone(),
+        var_type: var_type.clone(),
+        target_id: "",
+        target_kind: "",
+        data_path: "",
+        bone_target: "",
+        transform_type: "LOC_X",
+        transform_space: "WORLD_SPACE"
+    }
+}
+
+pub struct DriverData {
+    pub id: u64
+    pub owner_id: u64
+    pub owner_name: str
+    pub owner_kind: str
+    pub data_path: str
+    pub array_index: i32
+    pub driver_type: str
+    pub expression: str
+    pub use_self: bool
+    pub is_valid: bool
+    pub mute: bool
+    pub variables: Vec<DriverVar>
+}
+
+pub fn DriverData.new(id: u64, owner_id: u64, owner_name: str, owner_kind: str, data_path: str) -> DriverData {
+    DriverData {
+        id: id,
+        owner_id: owner_id,
+        owner_name: owner_name.clone(),
+        owner_kind: owner_kind.clone(),
+        data_path: data_path.clone(),
+        array_index: 0i32,
+        driver_type: "SCRIPTED",
+        expression: "",
+        use_self: false,
+        is_valid: false,
+        mute: false,
+        variables: Vec.new<DriverVar>()
+    }
+}
+
+pub struct NlaStripData {
+    pub name: str
+    pub action: str
+    pub slot: i32
+    pub frame_start: f32
+    pub frame_end: f32
+    pub action_frame_start: f32
+    pub action_frame_end: f32
+    pub scale: f32
+    pub repeat: f32
+    pub mute: bool
+    pub blend_type: str
+    pub influence: f32
+}
+
+pub fn NlaStripData.new(name: str, action: str) -> NlaStripData {
+    NlaStripData {
+        name: name.clone(),
+        action: action.clone(),
+        slot: 0i32,
+        frame_start: 0.0f32,
+        frame_end: 0.0f32,
+        action_frame_start: 0.0f32,
+        action_frame_end: 0.0f32,
+        scale: 1.0f32,
+        repeat: 1.0f32,
+        mute: false,
+        blend_type: "REPLACE",
+        influence: 1.0f32
+    }
+}
+
+pub struct NlaTrackData {
+    pub name: str
+    pub mute: bool
+    pub is_solo: bool
+    pub strips: Vec<NlaStripData>
+}
+
+pub fn NlaTrackData.new(name: str) -> NlaTrackData {
+    NlaTrackData { name: name.clone(), mute: false, is_solo: false, strips: Vec.new<NlaStripData>() }
+}
+
+pub struct ActionSlotData {
+    pub handle: i32
+    pub name: str
+    pub target_id_type: str
+}
+
+pub fn ActionSlotData.new(handle: i32, name: str) -> ActionSlotData {
+    ActionSlotData { handle: handle, name: name.clone(), target_id_type: "" }
+}
+
+pub struct ActionData {
+    pub id: u64
+    pub name: str
+    pub slots: Vec<ActionSlotData>
+    pub fcurves: Vec<FCurveData>
+    pub frame_start: f32
+    pub frame_end: f32
+    pub use_frame_range: bool
+    pub use_cyclic: bool
+    pub use_fake_user: bool
+    pub library: Option<str>
+    pub idprops: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn ActionData.new(id: u64, name: str) -> ActionData {
+    ActionData {
+        id: id,
+        name: name.clone(),
+        slots: Vec.new<ActionSlotData>(),
+        fcurves: Vec.new<FCurveData>(),
+        frame_start: 0.0f32,
+        frame_end: 0.0f32,
+        use_frame_range: false,
+        use_cyclic: false,
+        use_fake_user: false,
+        library: .None,
+        idprops: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct ModifierData {
+    pub id: u64
+    pub name: str
+    pub kind: str
+    pub show_viewport: bool
+    pub show_render: bool
+    pub show_in_editmode: bool
+    pub object: Option<str>
+    pub vertex_group: str
+    pub props: std.BTreeMap<str, std.json.Value>
+    pub idprops: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn ModifierData.new(id: u64, name: str, kind: str) -> ModifierData {
+    ModifierData {
+        id: id,
+        name: name.clone(),
+        kind: kind.clone(),
+        show_viewport: true,
+        show_render: true,
+        show_in_editmode: false,
+        object: .None,
+        vertex_group: "",
+        props: std.BTreeMap.new<str, std.json.Value>(),
+        idprops: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct RigidBodyData {
+    pub enabled: bool
+    pub body_type: str
+    pub collision_shape: str
+    pub mass: f32
+    pub friction: f32
+    pub restitution: f32
+    pub linear_damping: f32
+    pub angular_damping: f32
+    pub kinematic: bool
+    pub collision_margin: f32
+    pub use_margin: bool
+    pub collision_collections: u32
+    pub mesh_source: str
+    pub use_deactivation: bool
+}
+
+pub fn RigidBodyData.default_body() -> RigidBodyData {
+    RigidBodyData {
+        enabled: true,
+        body_type: "ACTIVE",
+        collision_shape: "CONVEX_HULL",
+        mass: 1.0f32,
+        friction: 0.5f32,
+        restitution: 0.0f32,
+        linear_damping: 0.04f32,
+        angular_damping: 0.1f32,
+        kinematic: false,
+        collision_margin: 0.04f32,
+        use_margin: true,
+        collision_collections: 1u32,
+        mesh_source: "BASE",
+        use_deactivation: true
+    }
+}
+
+pub struct ObjectData {
+    pub id: u64
+    pub name: str
+    pub obj_type: str
+    pub data_id: u64
+    pub data_kind: Kind
+    pub parent: Option<str>
+    pub parent_type: str
+    pub parent_bone: str
+    pub matrix_parent_inverse: [f32; 16]
+    pub location: [f32; 3]
+    pub rotation_mode: str
+    pub rotation_euler: [f32; 3]
+    pub rotation_quaternion: [f32; 4]
+    pub rotation_axis_angle: [f32; 4]
+    pub scale: [f32; 3]
+    pub matrix_world_override: Option<[f32; 16]>
+    pub hide_viewport: bool
+    pub hide_render: bool
+    pub hide_set: bool
+    pub hide_select: bool
+    pub mode: u32
+    pub instance_type: str
+    pub instance_collection: Option<str>
+    pub pass_index: i32
+    pub color: [f32; 4]
+    pub material_slots: Vec<str>
+    pub vertex_groups: Vec<VertexGroup>
+    pub modifiers: Vec<ModifierData>
+    pub constraints: Vec<ConstraintData>
+    pub pose_bones: Vec<PoseBoneData>
+    pub rigid_body: Option<RigidBodyData>
+    pub action: Option<BoundAction>
+    pub nla_tracks: Vec<NlaTrackData>
+    pub use_fake_user: bool
+    pub library: Option<str>
+    pub is_override: bool
+    pub override_ref: Option<str>
+    pub asset_tags: Vec<str>
+    pub asset_catalog: str
+    pub idprops: std.BTreeMap<str, std.json.Value>
+    pub idprop_bytes: std.BTreeMap<str, Vec<u8>>
+    pub props: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn ObjectData.new(id: u64, name: str, obj_type: str) -> ObjectData {
+    ObjectData {
+        id: id,
+        name: name.clone(),
+        obj_type: obj_type.clone(),
+        data_id: 0u64,
+        data_kind: Kind.Unknown,
+        parent: .None,
+        parent_type: "OBJECT",
+        parent_bone: "",
+        matrix_parent_inverse: [0.0f32; 16],
+        location: [0.0f32, 0.0f32, 0.0f32],
+        rotation_mode: "XYZ",
+        rotation_euler: [0.0f32, 0.0f32, 0.0f32],
+        rotation_quaternion: [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        rotation_axis_angle: [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+        matrix_world_override: .None,
+        hide_viewport: false,
+        hide_render: false,
+        hide_set: false,
+        hide_select: false,
+        mode: 0u32,
+        instance_type: "NONE",
+        instance_collection: .None,
+        pass_index: 0i32,
+        color: [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+        material_slots: Vec.new<str>(),
+        vertex_groups: Vec.new<VertexGroup>(),
+        modifiers: Vec.new<ModifierData>(),
+        constraints: Vec.new<ConstraintData>(),
+        pose_bones: Vec.new<PoseBoneData>(),
+        rigid_body: .None,
+        action: .None,
+        nla_tracks: Vec.new<NlaTrackData>(),
+        use_fake_user: false,
+        library: .None,
+        is_override: false,
+        override_ref: .None,
+        asset_tags: Vec.new<str>(),
+        asset_catalog: "",
+        idprops: std.BTreeMap.new<str, std.json.Value>(),
+        idprop_bytes: std.BTreeMap.new<str, Vec<u8>>(),
+        props: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct CollectionData {
+    pub id: u64
+    pub name: str
+    pub objects: Vec<str>
+    pub children: Vec<str>
+    pub hide_viewport: bool
+    pub hide_render: bool
+    pub exclude: bool
+    pub instance_offset: [f32; 3]
+    pub library: Option<str>
+    pub is_override: bool
+    pub use_fake_user: bool
+    pub idprops: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn CollectionData.new(id: u64, name: str) -> CollectionData {
+    CollectionData {
+        id: id,
+        name: name.clone(),
+        objects: Vec.new<str>(),
+        children: Vec.new<str>(),
+        hide_viewport: false,
+        hide_render: false,
+        exclude: false,
+        instance_offset: [0.0f32, 0.0f32, 0.0f32],
+        library: .None,
+        is_override: false,
+        use_fake_user: false,
+        idprops: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct ImagePixels {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<f32>
+}
+
+pub fn ImagePixels.new(width: u32, height: u32, rgba: Vec<f32>) -> Result<ImagePixels, ShimError> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w != 0u64 && h > std.u64.MAX / w {
+        return .Err(ShimError.range("image dimensions overflow"))
+    }
+    let px = w * h
+    if px != 0u64 && 4u64 > std.u64.MAX / px {
+        return .Err(ShimError.range("image dimensions overflow"))
+    }
+    let expected = px * 4u64
+    if expected != rgba.len() {
+        return .Err(ShimError.value("image pixel buffer size mismatch"))
+    }
+    .Ok(ImagePixels { width: width, height: height, rgba: rgba.clone() })
+}
+
+pub fn ImagePixels.empty() -> ImagePixels {
+    ImagePixels { width: 0u32, height: 0u32, rgba: Vec.new<f32>() }
+}
+
+pub struct ImageData {
+    pub id: u64
+    pub name: str
+    pub filepath: str
+    pub source: str
+    pub file_format: str
+    pub colorspace: str
+    pub alpha_mode: str
+    pub width: u32
+    pub height: u32
+    pub is_float: bool
+    pub packed: bool
+    pub packed_bytes: Vec<u8>
+    pub pixels: Option<ImagePixels>
+    pub dirty: bool
+    pub was_unpacked: bool
+    pub tiles: Vec<i32>
+    pub use_fake_user: bool
+    pub library: Option<str>
+    pub idprops: std.BTreeMap<str, std.json.Value>
+    pub props: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn ImageData.new(id: u64, name: str, filepath: str) -> ImageData {
+    ImageData {
+        id: id,
+        name: name.clone(),
+        filepath: filepath.clone(),
+        source: "FILE",
+        file_format: "PNG",
+        colorspace: "sRGB",
+        alpha_mode: "STRAIGHT",
+        width: 0u32,
+        height: 0u32,
+        is_float: false,
+        packed: false,
+        packed_bytes: Vec.new<u8>(),
+        pixels: .None,
+        dirty: false,
+        was_unpacked: false,
+        tiles: Vec.new<i32>(),
+        use_fake_user: false,
+        library: .None,
+        idprops: std.BTreeMap.new<str, std.json.Value>(),
+        props: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct TextData {
+    pub id: u64
+    pub name: str
+    pub filepath: str
+    pub content: str
+    pub use_module: bool
+    pub library: Option<str>
+}
+
+pub fn TextData.new(id: u64, name: str, content: str) -> TextData {
+    TextData { id: id, name: name.clone(), filepath: "", content: content.clone(), use_module: false, library: .None }
+}
+
+pub struct VolumeData {
+    pub id: u64
+    pub name: str
+    pub filepath: str
+    pub is_sequence: bool
+    pub frame_start: i32
+    pub frame_duration: i32
+    pub frame_offset: i32
+    pub materials: Vec<str>
+    pub library: Option<str>
+    pub idprops: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn VolumeData.new(id: u64, name: str, filepath: str) -> VolumeData {
+    VolumeData {
+        id: id,
+        name: name.clone(),
+        filepath: filepath.clone(),
+        is_sequence: false,
+        frame_start: 0i32,
+        frame_duration: 0i32,
+        frame_offset: 0i32,
+        materials: Vec.new<str>(),
+        library: .None,
+        idprops: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct PointCloudData {
+    pub id: u64
+    pub name: str
+    pub positions: Vec<[f32; 3]>
+    pub radii: Vec<f32>
+    pub velocities: Vec<[f32; 3]>
+    pub drop_axes: Vec<[f32; 3]>
+    pub attributes: Vec<MeshAttribute>
+    pub materials: Vec<str>
+    pub instance_proto_object: Option<str>
+    pub instance_proto_mesh: Option<str>
+    pub instance_transforms: Vec<[f32; 12]>
+    pub use_fake_user: bool
+    pub library: Option<str>
+    pub idprops: std.BTreeMap<str, std.json.Value>
+    pub idprop_bytes: std.BTreeMap<str, Vec<u8>>
+}
+
+pub fn PointCloudData.new(id: u64, name: str) -> PointCloudData {
+    PointCloudData {
+        id: id,
+        name: name.clone(),
+        positions: Vec.new<[f32; 3]>(),
+        radii: Vec.new<f32>(),
+        velocities: Vec.new<[f32; 3]>(),
+        drop_axes: Vec.new<[f32; 3]>(),
+        attributes: Vec.new<MeshAttribute>(),
+        materials: Vec.new<str>(),
+        instance_proto_object: .None,
+        instance_proto_mesh: .None,
+        instance_transforms: Vec.new<[f32; 12]>(),
+        use_fake_user: false,
+        library: .None,
+        idprops: std.BTreeMap.new<str, std.json.Value>(),
+        idprop_bytes: std.BTreeMap.new<str, Vec<u8>>()
+    }
+}
+
+pub struct CurvesData {
+    pub id: u64
+    pub name: str
+    pub curve_sizes: Vec<i32>
+    pub attributes: Vec<MeshAttribute>
+    pub materials: Vec<str>
+    pub curve_type: str
+    pub is_2d: bool
+    pub extrude: f32
+    pub bevel_depth: f32
+    pub resolution_u: i32
+    pub fill_mode: str
+    pub cyclic: Vec<bool>
+    pub use_fake_user: bool
+    pub library: Option<str>
+    pub idprops: std.BTreeMap<str, std.json.Value>
+    pub idprop_bytes: std.BTreeMap<str, Vec<u8>>
+}
+
+pub fn CurvesData.new(id: u64, name: str) -> CurvesData {
+    CurvesData {
+        id: id,
+        name: name.clone(),
+        curve_sizes: Vec.new<i32>(),
+        attributes: Vec.new<MeshAttribute>(),
+        materials: Vec.new<str>(),
+        curve_type: "CATMULL_ROM",
+        is_2d: false,
+        extrude: 0.0f32,
+        bevel_depth: 0.0f32,
+        resolution_u: 12i32,
+        fill_mode: "FULL",
+        cyclic: Vec.new<bool>(),
+        use_fake_user: false,
+        library: .None,
+        idprops: std.BTreeMap.new<str, std.json.Value>(),
+        idprop_bytes: std.BTreeMap.new<str, Vec<u8>>()
+    }
+}
+
+pub struct LibraryData {
+    pub id: u64
+    pub name: str
+    pub filepath: str
+    pub parent: Option<str>
+    pub packed: bool
+    pub version: i32
+}
+
+pub fn LibraryData.new(id: u64, name: str, filepath: str) -> LibraryData {
+    LibraryData { id: id, name: name.clone(), filepath: filepath.clone(), parent: .None, packed: false, version: 0i32 }
+}
+
+pub struct TimeMarkerData {
+    pub name: str
+    pub frame: i32
+    pub camera: Option<str>
+    pub select: bool
+}
+
+pub fn TimeMarkerData.new(name: str, frame: i32) -> TimeMarkerData {
+    TimeMarkerData { name: name.clone(), frame: frame, camera: .None, select: false }
+}
+
+pub struct SceneColorSettings {
+    pub display_device: str
+    pub view_transform: str
+    pub look: str
+    pub exposure: f32
+    pub gamma: f32
+    pub use_whitebalance: bool
+    pub whitebalance_temp: f32
+    pub whitebalance_tint: f32
+    pub use_curve_mapping: bool
+}
+
+pub fn SceneColorSettings.default_settings() -> SceneColorSettings {
+    SceneColorSettings {
+        display_device: "sRGB",
+        view_transform: "AgX",
+        look: "None",
+        exposure: 0.0f32,
+        gamma: 1.0f32,
+        use_whitebalance: false,
+        whitebalance_temp: 6500.0f32,
+        whitebalance_tint: 10.0f32,
+        use_curve_mapping: false
+    }
+}
+
+pub struct RenderSettings {
+    pub engine: str
+    pub resolution_x: i32
+    pub resolution_y: i32
+    pub resolution_percentage: i32
+    pub pixel_aspect_x: f32
+    pub pixel_aspect_y: f32
+    pub fps: i32
+    pub fps_base: f32
+    pub frame_map_old: i32
+    pub frame_map_new: i32
+    pub file_format: str
+    pub color_mode: str
+    pub color_depth: str
+    pub compression: i32
+    pub quality: i32
+    pub exr_codec: str
+    pub filepath: str
+    pub film_transparent: bool
+    pub use_border: bool
+    pub use_crop_to_border: bool
+    pub border_min_x: f32
+    pub border_max_x: f32
+    pub border_min_y: f32
+    pub border_max_y: f32
+    pub use_multiview: bool
+    pub use_motion_blur: bool
+    pub motion_blur_shutter: f32
+    pub use_simplify: bool
+    pub simplify_subdivision: i32
+    pub simplify_subdivision_render: i32
+    pub use_compositing: bool
+    pub use_sequencer: bool
+    pub use_stamp: bool
+    pub threads_mode: str
+    pub threads: i32
+    pub dither_intensity: f32
+    pub eevee_samples: i32
+    pub eevee_viewport_samples: i32
+    pub cycles_samples: i32
+    pub cycles_device: str
+    pub cycles_use_denoising: bool
+    pub cycles_denoiser: str
+    pub cycles_denoising_input_passes: str
+    pub cycles_denoising_use_gpu: bool
+    pub cycles_use_adaptive_sampling: bool
+    pub cycles_adaptive_threshold: f32
+    pub cycles_max_bounces: i32
+    pub cycles_diffuse_bounces: i32
+    pub cycles_glossy_bounces: i32
+    pub cycles_transmission_bounces: i32
+    pub cycles_volume_bounces: i32
+    pub cycles_transparent_max_bounces: i32
+    pub cycles_tile_size: i32
+    pub cycles_use_auto_tile: bool
+    pub cycles_seed: i32
+    pub cycles_use_animated_seed: bool
+    pub cycles_time_limit: f32
+    pub cycles_extra: std.BTreeMap<str, std.json.Value>
+    pub workbench_lighting: str
+    pub workbench_color_type: str
+    pub workbench_render_aa: str
+    pub passes: Vec<str>
+}
+
+pub fn RenderSettings.default_settings() -> RenderSettings {
+    RenderSettings {
+        engine: "BLENDER_EEVEE",
+        resolution_x: 1920i32,
+        resolution_y: 1080i32,
+        resolution_percentage: 100i32,
+        pixel_aspect_x: 1.0f32,
+        pixel_aspect_y: 1.0f32,
+        fps: 24i32,
+        fps_base: 1.0f32,
+        frame_map_old: 100i32,
+        frame_map_new: 100i32,
+        file_format: "PNG",
+        color_mode: "RGBA",
+        color_depth: "8",
+        compression: 15i32,
+        quality: 90i32,
+        exr_codec: "ZIP",
+        filepath: "",
+        film_transparent: false,
+        use_border: false,
+        use_crop_to_border: false,
+        border_min_x: 0.0f32,
+        border_max_x: 1.0f32,
+        border_min_y: 0.0f32,
+        border_max_y: 1.0f32,
+        use_multiview: false,
+        use_motion_blur: false,
+        motion_blur_shutter: 0.5f32,
+        use_simplify: false,
+        simplify_subdivision: 0i32,
+        simplify_subdivision_render: 0i32,
+        use_compositing: true,
+        use_sequencer: true,
+        use_stamp: false,
+        threads_mode: "AUTO",
+        threads: 0i32,
+        dither_intensity: 1.0f32,
+        eevee_samples: 16i32,
+        eevee_viewport_samples: 16i32,
+        cycles_samples: 16i32,
+        cycles_device: "CPU",
+        cycles_use_denoising: true,
+        cycles_denoiser: "OPENIMAGEDENOISE",
+        cycles_denoising_input_passes: "RGB_ALBEDO_NORMAL",
+        cycles_denoising_use_gpu: false,
+        cycles_use_adaptive_sampling: false,
+        cycles_adaptive_threshold: 0.01f32,
+        cycles_max_bounces: 12i32,
+        cycles_diffuse_bounces: 4i32,
+        cycles_glossy_bounces: 4i32,
+        cycles_transmission_bounces: 12i32,
+        cycles_volume_bounces: 0i32,
+        cycles_transparent_max_bounces: 8i32,
+        cycles_tile_size: 2048i32,
+        cycles_use_auto_tile: true,
+        cycles_seed: 0i32,
+        cycles_use_animated_seed: false,
+        cycles_time_limit: 0.0f32,
+        cycles_extra: std.BTreeMap.new<str, std.json.Value>(),
+        workbench_lighting: "STUDIO",
+        workbench_color_type: "MATERIAL",
+        workbench_render_aa: "8",
+        passes: Vec.new<str>()
+    }
+}
+
+pub struct SceneData {
+    pub id: u64
+    pub name: str
+    pub frame_current: i32
+    pub frame_subframe: f32
+    pub frame_start: i32
+    pub frame_end: i32
+    pub frame_step: i32
+    pub camera: Option<str>
+    pub world: Option<str>
+    pub master_collection: str
+    pub gravity: [f32; 3]
+    pub use_gravity: bool
+    pub unit_scale: f32
+    pub unit_system: str
+    pub render: RenderSettings
+    pub color: SceneColorSettings
+    pub use_nodes: bool
+    pub compositor_tree: Option<NodeTreeData>
+    pub markers: Vec<TimeMarkerData>
+    pub rigidbody_world_enabled: bool
+    pub rigidbody_substeps: i32
+    pub rigidbody_solver_iters: i32
+    pub rigidbody_collection: Option<str>
+    pub rigidbody_point_cache_start: i32
+    pub rigidbody_point_cache_end: i32
+    pub action: Option<BoundAction>
+    pub idprops: std.BTreeMap<str, std.json.Value>
+    pub idprop_bytes: std.BTreeMap<str, Vec<u8>>
+    pub props: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn SceneData.new(id: u64, name: str) -> SceneData {
+    SceneData {
+        id: id,
+        name: name.clone(),
+        frame_current: 1i32,
+        frame_subframe: 0.0f32,
+        frame_start: 1i32,
+        frame_end: 250i32,
+        frame_step: 1i32,
+        camera: .None,
+        world: .None,
+        master_collection: "Collection",
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        use_gravity: true,
+        unit_scale: 1.0f32,
+        unit_system: "METRIC",
+        render: RenderSettings.default_settings(),
+        color: SceneColorSettings.default_settings(),
+        use_nodes: false,
+        compositor_tree: .None,
+        markers: Vec.new<TimeMarkerData>(),
+        rigidbody_world_enabled: false,
+        rigidbody_substeps: 10i32,
+        rigidbody_solver_iters: 10i32,
+        rigidbody_collection: .None,
+        rigidbody_point_cache_start: 1i32,
+        rigidbody_point_cache_end: 250i32,
+        action: .None,
+        idprops: std.BTreeMap.new<str, std.json.Value>(),
+        idprop_bytes: std.BTreeMap.new<str, Vec<u8>>(),
+        props: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub struct EvaluatedMesh {
+    pub entity: [u8; 16]
+    pub name: str
+    pub geometry: [u8; 16]
+    pub visibility: u32
+    pub flags: u32
+    pub transform: [f32; 12]
+    pub positions: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub uvs: Vec<[f32; 2]>
+    pub material_indices: Vec<u32>
+    pub materials: Vec<str>
+    pub is_instance_carrier: bool
+}
+
+pub fn EvaluatedMesh.new(entity: [u8; 16], name: str) -> EvaluatedMesh {
+    EvaluatedMesh {
+        entity: entity,
+        name: name.clone(),
+        geometry: NULL_ID16,
+        visibility: 0u32,
+        flags: 0u32,
+        transform: IDENTITY_AFFINE,
+        positions: Vec.new<[f32; 3]>(),
+        triangles: Vec.new<[u32; 3]>(),
+        normals: Vec.new<[f32; 3]>(),
+        uvs: Vec.new<[f32; 2]>(),
+        material_indices: Vec.new<u32>(),
+        materials: Vec.new<str>(),
+        is_instance_carrier: false
+    }
+}
+
+pub struct EvaluatedBone {
+    pub name: str
+    pub matrix: [f32; 16]
+}
+
+pub fn EvaluatedBone.new(name: str, matrix: [f32; 16]) -> EvaluatedBone {
+    EvaluatedBone { name: name.clone(), matrix: matrix }
+}
+
+pub struct EvaluatedPose {
+    pub world: [f32; 16]
+    pub bones: Vec<EvaluatedBone>
+}
+
+pub fn EvaluatedPose.default_pose() -> EvaluatedPose {
+    EvaluatedPose { world: [0.0f32; 16], bones: Vec.new<EvaluatedBone>() }
+}
+
+pub struct EntityRecord {
+    pub id: [u8; 16]
+    pub name: str
+    pub kind: str
+    pub geometry: [u8; 16]
+    pub material: [u8; 16]
+    pub transform: [f32; 12]
+    pub visibility: u32
+    pub flags: u32
+    pub is_instance: bool
+    pub is_instance_carrier: bool
+    pub parent_name: str
+}
+
+pub fn EntityRecord.new(id: [u8; 16], name: str, kind: str) -> EntityRecord {
+    EntityRecord {
+        id: id,
+        name: name.clone(),
+        kind: kind.clone(),
+        geometry: NULL_ID16,
+        material: NULL_ID16,
+        transform: IDENTITY_AFFINE,
+        visibility: 0u32,
+        flags: 0u32,
+        is_instance: false,
+        is_instance_carrier: false,
+        parent_name: ""
+    }
+}
+
+pub struct AssetRecord {
+    pub id: [u8; 16]
+    pub name: str
+    pub kind: str
+    pub hash: [u8; 32]
+    pub bytes: Vec<u8>
+}
+
+pub fn AssetRecord.new(id: [u8; 16], name: str, kind: str) -> AssetRecord {
+    AssetRecord {
+        id: id,
+        name: name.clone(),
+        kind: kind.clone(),
+        hash: NULL_HASH32,
+        bytes: Vec.new<u8>()
+    }
+}
+
+pub struct Snapshot {
+    pub revision: u64
+    pub frame: i32
+    pub subframe: f32
+    pub entities: Vec<EntityRecord>
+    pub assets: Vec<AssetRecord>
+    pub meshes: Vec<EvaluatedMesh>
+    pub warnings: Vec<str>
+    pub bsg1_bytes: Vec<u8>
+}
+
+pub fn Snapshot.empty() -> Snapshot {
+    Snapshot {
+        revision: 0u64,
+        frame: 0i32,
+        subframe: 0.0f32,
+        entities: Vec.new<EntityRecord>(),
+        assets: Vec.new<AssetRecord>(),
+        meshes: Vec.new<EvaluatedMesh>(),
+        warnings: Vec.new<str>(),
+        bsg1_bytes: Vec.new<u8>()
+    }
+}
+
+pub struct BlendBlock {
+    pub code: str
+    pub size: u64
+    pub old: u64
+    pub sdna_nr: u32
+    pub count: u32
+    pub payload: Vec<u8>
+}
+
+pub fn BlendBlock.new(code: str, size: u64, old: u64, sdna_nr: u32, count: u32, payload: Vec<u8>) -> BlendBlock {
+    BlendBlock {
+        code: code.clone(),
+        size: size,
+        old: old,
+        sdna_nr: sdna_nr,
+        count: count,
+        payload: payload.clone()
+    }
+}
+
+pub struct BlendDoc {
+    pub version: u32
+    pub pointer_size: u8
+    pub little_endian: bool
+    pub compressed: bool
+    pub blocks: Vec<BlendBlock>
+    pub raw: Vec<u8>
+}
+
+pub fn BlendDoc.empty() -> BlendDoc {
+    BlendDoc {
+        version: 0u32,
+        pointer_size: 8u8,
+        little_endian: true,
+        compressed: false,
+        blocks: Vec.new<BlendBlock>(),
+        raw: Vec.new<u8>()
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PreviewPreset {
+    Workbench
+    Wireframe
+    Solid
+    Material
+}
+
+@derive(Copy, Eq)
+pub enum PreviewDevice {
+    Auto
+    Cpu
+    Gpu
+}
+
+pub struct PreviewSettings {
+    pub width: u32
+    pub height: u32
+    pub preset: PreviewPreset
+    pub samples: u32
+    pub film_transparent: bool
+    pub camera: Option<str>
+    pub view_matrix: Option<[f32; 16]>
+    pub proj_matrix: Option<[f32; 16]>
+    pub background: [f32; 4]
+    pub wireframe_overlay: bool
+}
+
+pub fn PreviewSettings.new(width: u32, height: u32, preset: PreviewPreset) -> PreviewSettings {
+    PreviewSettings {
+        width: width,
+        height: height,
+        preset: preset,
+        samples: 16u32,
+        film_transparent: false,
+        camera: .None,
+        view_matrix: .None,
+        proj_matrix: .None,
+        background: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        wireframe_overlay: false
+    }
+}
+
+pub fn PreviewSettings.default_settings() -> PreviewSettings {
+    PreviewSettings.new(512u32, 512u32, .Workbench)
+}
+
+pub struct LiveConfig {
+    pub worker: str
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub device: str
+    pub denoise: bool
+    pub denoiser: str
+    pub denoise_input_passes: str
+    pub denoise_use_gpu: Option<bool>
+    pub film_transparent: bool
+    pub tile_size: i32
+    pub adaptive_sampling: bool
+    pub adaptive_threshold: f32
+    pub seed: i32
+    pub passes: Vec<str>
+    pub color: SceneColorSettings
+    pub border: Option<[f32; 4]>
+    pub crop_to_border: bool
+    pub camera: Option<str>
+    pub engine: str
+    pub view_matrix: Option<[f32; 16]> = .None
+    pub proj_matrix: Option<[f32; 16]> = .None
+}
+
+pub fn LiveConfig.new(worker: str, width: u32, height: u32, samples: u32) -> LiveConfig {
+    LiveConfig {
+        worker: worker.clone(),
+        width: width,
+        height: height,
+        samples: samples,
+        device: "CPU",
+        denoise: true,
+        denoiser: "OPENIMAGEDENOISE",
+        denoise_input_passes: "RGB_ALBEDO_NORMAL",
+        denoise_use_gpu: .None,
+        film_transparent: false,
+        tile_size: 0i32,
+        adaptive_sampling: false,
+        adaptive_threshold: 0.01f32,
+        seed: 0i32,
+        passes: Vec.new<str>(),
+        color: SceneColorSettings.default_settings(),
+        border: .None,
+        crop_to_border: false,
+        camera: .None,
+        engine: "CYCLES",
+        view_matrix: .None,
+        proj_matrix: .None
+    }
+}
+
+@derive(Copy)
+pub struct LiveFrame {
+    pub sample: u32
+    pub total_samples: u32
+    pub width: u32
+    pub height: u32
+    pub elapsed_ms: f64
+    pub kernel_compile_ms: f64
+    pub finished: bool
+}
+
+pub fn LiveFrame.new(sample: u32, total_samples: u32, width: u32, height: u32) -> LiveFrame {
+    LiveFrame {
+        sample: sample,
+        total_samples: total_samples,
+        width: width,
+        height: height,
+        elapsed_ms: 0.0f64,
+        kernel_compile_ms: 0.0f64,
+        finished: false
+    }
+}
+
+pub struct RenderOutput {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+    pub depth: Vec<f32>
+    pub linear: Vec<[f32; 4]>
+    pub aovs: Vec<(str, Vec<f32>)>
+    pub frame: i32
+    pub revision: u64
+    pub samples: u32
+    pub render_ms: f64
+    pub elapsed_ms: f64
+    pub sync_ms: f64
+    pub kernel_compile_ms: f64
+    pub engine: str
+    pub device: str
+    pub backend: str
+    pub worker_pid: Option<u32>
+    pub warnings: Vec<str>
+    pub degraded: bool
+}
+
+pub fn RenderOutput.default_output() -> RenderOutput {
+    RenderOutput {
+        width: 0u32,
+        height: 0u32,
+        rgba: Vec.new<u8>(),
+        depth: Vec.new<f32>(),
+        linear: Vec.new<[f32; 4]>(),
+        aovs: Vec.new<(str, Vec<f32>)>(),
+        frame: 0i32,
+        revision: 0u64,
+        samples: 0u32,
+        render_ms: 0.0f64,
+        elapsed_ms: 0.0f64,
+        sync_ms: 0.0f64,
+        kernel_compile_ms: 0.0f64,
+        engine: "",
+        device: "",
+        backend: "",
+        worker_pid: .None,
+        warnings: Vec.new<str>(),
+        degraded: false
+    }
+}
+
+pub enum StorageField {
+    Int { name: str, value: i64 }
+    Floats { name: str, values: Vec<f32> }
+    Text { name: str, value: str }
+}
+
+pub struct FieldEdit {
+    pub handle: Handle
+    pub field: str
+    pub value: std.json.Value
+    pub detach: bool
+}
+
+pub fn FieldEdit.new(handle: Handle, field: str, value: std.json.Value) -> FieldEdit {
+    FieldEdit { handle: handle, field: field.clone(), value: value.clone(), detach: false }
+}
+
+pub struct FieldEdits {
+    pub base_generation: u64
+    pub edits: Vec<FieldEdit>
+}
+
+pub fn FieldEdits.empty() -> FieldEdits {
+    FieldEdits { base_generation: 0u64, edits: Vec.new<FieldEdit>() }
+}
+
+pub fn FieldEdits.new(base_generation: u64) -> FieldEdits {
+    FieldEdits { base_generation: base_generation, edits: Vec.new<FieldEdit>() }
+}
+
+pub enum StackDecline {
+    Disabled
+    Modifier { name: str, kind: str, index: u64 }
+}
+
+pub struct GpuStackSpec {
+    pub object: str
+    pub label: str
+    pub budget_bytes: u64
+    pub modifier_names: Vec<str>
+    pub enabled: bool
+}
+
+pub fn GpuStackSpec.new(object: str, label: str) -> GpuStackSpec {
+    GpuStackSpec {
+        object: object.clone(),
+        label: label.clone(),
+        budget_bytes: 0u64,
+        modifier_names: Vec.new<str>(),
+        enabled: true
+    }
+}
+
+pub struct ExternalSurface {
+    pub object: str
+    pub count: u32
+    pub triangles: u32
+    pub bounds: [f32; 6]
+    pub handle_id: u64
+}
+
+pub fn ExternalSurface.new(object: str, count: u32, triangles: u32, bounds: [f32; 6], handle_id: u64) -> ExternalSurface {
+    ExternalSurface { object: object.clone(), count: count, triangles: triangles, bounds: bounds, handle_id: handle_id }
+}
+
+pub struct MemDoc {
+    pub next_id: u64
+    pub generation: u64
+    pub active_scene_name: str
+    pub scenes: Vec<SceneData>
+    pub objects: Vec<ObjectData>
+    pub meshes: Vec<MeshData>
+    pub materials: Vec<MaterialData>
+    pub node_groups: Vec<NodeTreeData>
+    pub cameras: Vec<CameraData>
+    pub lights: Vec<LightData>
+    pub worlds: Vec<WorldData>
+    pub armatures: Vec<ArmatureData>
+    pub actions: Vec<ActionData>
+    pub drivers: Vec<DriverData>
+    pub collections: Vec<CollectionData>
+    pub images: Vec<ImageData>
+    pub texts: Vec<TextData>
+    pub volumes: Vec<VolumeData>
+    pub pointclouds: Vec<PointCloudData>
+    pub curves: Vec<CurvesData>
+    pub libraries: Vec<LibraryData>
+    pub selected: Vec<str>
+    pub active_object: Option<str>
+    pub raw_blend: Option<Vec<u8>>
+    pub extra_props: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn MemDoc.empty() -> MemDoc {
+    MemDoc {
+        next_id: 1u64,
+        generation: 0u64,
+        active_scene_name: "",
+        scenes: Vec.new<SceneData>(),
+        objects: Vec.new<ObjectData>(),
+        meshes: Vec.new<MeshData>(),
+        materials: Vec.new<MaterialData>(),
+        node_groups: Vec.new<NodeTreeData>(),
+        cameras: Vec.new<CameraData>(),
+        lights: Vec.new<LightData>(),
+        worlds: Vec.new<WorldData>(),
+        armatures: Vec.new<ArmatureData>(),
+        actions: Vec.new<ActionData>(),
+        drivers: Vec.new<DriverData>(),
+        collections: Vec.new<CollectionData>(),
+        images: Vec.new<ImageData>(),
+        texts: Vec.new<TextData>(),
+        volumes: Vec.new<VolumeData>(),
+        pointclouds: Vec.new<PointCloudData>(),
+        curves: Vec.new<CurvesData>(),
+        libraries: Vec.new<LibraryData>(),
+        selected: Vec.new<str>(),
+        active_object: .None,
+        raw_blend: .None,
+        extra_props: std.BTreeMap.new<str, std.json.Value>()
+    }
+}
+
+pub fn MemDoc.new() -> MemDoc {
+    MemDoc.empty()
+}
+
+pub struct Checkpoint {
+    pub doc: MemDoc
+    pub file_path: str
+    pub file_generation: u64
+    pub doc_generation: u64
+    pub authored_rev: u64
+    pub snapshot_rev: u64
+    pub animated_writes: Vec<std.json.Value>
+    pub gpu_stacks: std.BTreeMap<str, GpuStackSpec>
+    pub warnings: Vec<str>
+    pub backend_ckpt_id: u64
+    pub eval_dirty: bool
+    pub cached_snap: Option<Snapshot>
+    pub cached_save_rev: u64
+    pub cached_save_bytes: Vec<u8>
+}
+
+pub fn Checkpoint.empty() -> Checkpoint {
+    Checkpoint {
+        doc: MemDoc.empty(),
+        file_path: "",
+        file_generation: 0u64,
+        doc_generation: 0u64,
+        authored_rev: 0u64,
+        snapshot_rev: 0u64,
+        animated_writes: Vec.new<std.json.Value>(),
+        gpu_stacks: std.BTreeMap.new<str, GpuStackSpec>(),
+        warnings: Vec.new<str>(),
+        backend_ckpt_id: 0u64,
+        eval_dirty: false,
+        cached_snap: .None,
+        cached_save_rev: 0u64,
+        cached_save_bytes: Vec.new<u8>(),
+    }
+}
+
+pub struct NativeEngine {
+    pub backend_handle: u64
+    pub doc: MemDoc
+    pub file_path_val: str
+    pub file_gen: u64
+    pub doc_gen: u64
+    pub authored_rev_val: u64
+    pub snap_rev: u64
+    pub eval_dirty: bool
+    pub defer_depth: u32
+    pub gpu_on: bool
+    pub renderer_on: bool
+    pub renderer_pid: Option<u32>
+    pub cancel_flag: bool
+    pub denoise_use_gpu_override: Option<bool>
+    pub pending_animated_writes: Vec<std.json.Value>
+    pub warnings_list: Vec<str>
+    pub gpu_stacks: std.BTreeMap<str, GpuStackSpec>
+    pub external_surfaces: Vec<ExternalSurface>
+    pub cached_snap: Option<Snapshot>
+    pub cached_save_rev: u64
+    pub cached_save_bytes: Vec<u8>
+    pub subscriptions: Vec<str>
+    pub cycles_device_active: str
+    pub cycles_devices_available: Vec<str>
+    pub active_view_layer: str
+}
+
+pub fn NativeEngine.empty() -> NativeEngine {
+    NativeEngine {
+        backend_handle: 0u64,
+        doc: MemDoc.empty(),
+        file_path_val: "",
+        file_gen: 0u64,
+        doc_gen: 0u64,
+        authored_rev_val: 0u64,
+        snap_rev: 0u64,
+        eval_dirty: false,
+        defer_depth: 0u32,
+        gpu_on: false,
+        renderer_on: false,
+        renderer_pid: .None,
+        cancel_flag: false,
+        denoise_use_gpu_override: .None,
+        pending_animated_writes: Vec.new<std.json.Value>(),
+        warnings_list: Vec.new<str>(),
+        gpu_stacks: std.BTreeMap.new<str, GpuStackSpec>(),
+        external_surfaces: Vec.new<ExternalSurface>(),
+        cached_snap: .None,
+        cached_save_rev: 0u64,
+        cached_save_bytes: Vec.new<u8>(),
+        subscriptions: Vec.new<str>(),
+        cycles_device_active: "CPU",
+        cycles_devices_available: Vec.new<str>(),
+        active_view_layer: "ViewLayer"
+    }
+}
+
+
+@derive(Copy, Eq)
+pub struct ClosureCounts {
+    pub surface: u32
+    pub volume: u32
+    pub displacement: u32
+    pub total: u32
+    pub cycles_main: u32
+}
+
+pub fn ClosureCounts.zero() -> ClosureCounts {
+    ClosureCounts { surface: 0u32, volume: 0u32, displacement: 0u32, total: 0u32, cycles_main: 0u32 }
+}
+
+@derive(Copy, Eq)
+pub enum FrameFormat {
+    Png
+    OpenExr
+    OpenExrMultilayer
+}
+
+pub fn FrameFormat.parse(s: str) -> Option<FrameFormat> {
+    if s == "PNG" || s == "png" { return .Some(.Png) }
+    if s == "OPEN_EXR" || s == "open_exr" || s == "exr" { return .Some(.OpenExr) }
+    if s == "OPEN_EXR_MULTILAYER" || s == "open_exr_multilayer" || s == "exr_multilayer" { return .Some(.OpenExrMultilayer) }
+    .None
+}
+
+pub fn FrameFormat.from_tag(tag: u8) -> Option<FrameFormat> {
+    if tag == 0u8 { return .Some(.Png) }
+    if tag == 1u8 { return .Some(.OpenExr) }
+    if tag == 2u8 { return .Some(.OpenExrMultilayer) }
+    .None
+}
+
+pub fn FrameFormat.as_str(f: FrameFormat) -> str {
+    match f {
+        .Png => "PNG"
+        .OpenExr => "OPEN_EXR"
+        .OpenExrMultilayer => "OPEN_EXR_MULTILAYER"
+    }
+}
+
+pub fn FrameFormat.extension(f: FrameFormat) -> str {
+    match f {
+        .Png => "png"
+        .OpenExr => "exr"
+        .OpenExrMultilayer => "exr"
+    }
+}
+
+pub fn FrameFormat.tag(f: FrameFormat) -> u8 {
+    match f {
+        .Png => 0u8
+        .OpenExr => 1u8
+        .OpenExrMultilayer => 2u8
+    }
+}
+
+pub fn FrameFormat.is_png(f: FrameFormat) -> bool {
+    match f {
+        .Png => true
+        _ => false
+    }
+}
+
+pub fn FrameFormat.is_exr(f: FrameFormat) -> bool {
+    match f {
+        .OpenExr => true
+        .OpenExrMultilayer => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Provenance {
+    Exact
+    Mixed
+}
+
+@derive(Copy, Eq)
+pub struct FrozenFrame {
+    pub dims: [u32; 2]
+    pub scene_digest: [u8; 32]
+    pub renderer_digest: [u8; 32]
+    pub provenance: Provenance
+}
+
+pub fn FrozenFrame.new(dims: [u32; 2], scene_digest: [u8; 32], renderer_digest: [u8; 32], provenance: Provenance) -> FrozenFrame {
+    FrozenFrame { dims: dims, scene_digest: scene_digest, renderer_digest: renderer_digest, provenance: provenance }
+}

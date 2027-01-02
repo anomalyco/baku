@@ -1,0 +1,1726 @@
+// CONTRACT:
+// Module: mgpcg (exact port of crates/ba-fluid-gpu/shaders/mgpcg.wgsl)
+// Namespace: ba_fluid_gpu.k.mgpcg
+//
+// Entry points (23), param_words = 16 (PARAM_WORDS) unless marked 0:
+//   schedule           workgroup (128,1,1)  words 0..2         flat-free (local_invocation_index)
+//   coarsen            workgroup (128,1,1)  words 0..12        flat_id(128)
+//   residual           workgroup (128,1,1)  words 0..3,8..11   flat_id(128) + shared_f32(512) (2048 B)
+//   link_components    workgroup (128,1,1)  words 0..2,8,10,11 flat_id(128)
+//   component_source   workgroup (128,1,1)  words 0..2,8,11    flat_id(128)
+//   compatibility      workgroup (128,1,1)  none (param_words=0) local_invocation_index + shared_f32(512)
+//   component_mode     workgroup (1,1,1)    none (param_words=0)
+//   balance            workgroup (128,1,1)  words 0..2,8,9,11  flat_id(128)
+//   red                workgroup (128,1,1)  words 0..3,8..11   flat_id(128)
+//   presmooth          workgroup (128,1,1)  words 0..3,8..11   flat_id(128)
+//   black              workgroup (128,1,1)  words 0..3,8..11   flat_id(128)
+//   restrict_residual  workgroup (128,1,1)  words 0..12        flat_id(128)
+//   prolong            workgroup (128,1,1)  words 0..12        flat_id(128)
+//   dot_rz             workgroup (128,1,1)  words 0..3,8..11   flat_id(128) + shared_f32(512)
+//   beta               workgroup (128,1,1)  word 13 only       local_invocation_index + shared_f32(512)
+//   direction          workgroup (128,1,1)  words 0..2,8,9,11  flat_id(128)
+//   apply_matrix       workgroup (128,1,1)  words 0..3,8..11   flat_id(128) + shared_f32(512)
+//   alpha              workgroup (128,1,1)  none (param_words=0) local_invocation_index + shared_f32(512)
+//   update             workgroup (128,1,1)  words 0..2,8,9,11  flat_id(128)
+//   component_gauge    workgroup (128,1,1)  words 0..2,8       flat_id(128)
+//   read_gauge         workgroup (1,1,1)    none (param_words=0)
+//   pin_gauge          workgroup (128,1,1)  words 0..2,8       flat_id(128)
+//   coarse_cycle       workgroup (256,1,1)  words 0..3,8,9,12  local_invocation_index + shared_f32(4096) (16384 B)
+//
+// pr_params word layout (16 words = 64 bytes, multiple of 4):
+//   0..3   Level.fine  (u32 x,y,z,w): fine dims xyz, fine scalar offset w
+//   4..7   Level.next  (u32 x,y,z,w): next dims xyz, next scalar offset w
+//   8..11  Level.cfg   (u32 x,y,z,w): fine count x, hierarchy count y, mixture z, level number w
+//   12     LINEAR_TRANSFER  (u32 bool 0/1, replaces WGSL override LINEAR_TRANSFER: bool)
+//   13     RELATIVE_RHO     (f32 bit pattern, replaces WGSL override RELATIVE_RHO: f32)
+//   14..15 _pad (unused)
+//   alpha / compatibility / component_mode / read_gauge do not read any word.
+//
+// Buffer slot constants (separate typed namespaces rw_f / rw_u / ro_u):
+//   SLOT_STENCIL    = ro_u(0)  stencil    array<vec4<u32>> (4 u32 words per cell)
+//   SLOT_PRESSURE   = rw_f(0)  pressure   array<f32>
+//   SLOT_WORK       = rw_f(1)  work       array<f32> (r | z | d | Ad)
+//   SLOT_GRAPH      = rw_f(2)  graph      array<vec4<f32>> (4 f32 words per coarse cell)
+//   SLOT_SUMS       = rw_u(0)  sums       array<vec4<f32>> stored raw u32 (carries bitcast payload)
+//   SLOT_STATE      = rw_u(1)  state      array<vec4<f32>> stored raw u32 (carries bitcast pin index)
+//   SLOT_TILES      = rw_u(2)  tiles      array<u32>
+//   SLOT_COMPONENTS = rw_u(3)  components array<atomic<u32>>
+//   SLOT_ARGS       = rw_u(4)  args       array<u32> (indirect dispatch args)
+//
+// Exact buffer slots referenced per entry point (only accessed slots enter manifest()):
+//   schedule:          tiles(rw_u 2), state(rw_u 1), args(rw_u 4)
+//   coarsen:           stencil(ro_u 0), work(rw_f 1), graph(rw_f 2), tiles(rw_u 2)
+//   residual:          stencil(ro_u 0), pressure(rw_f 0), work(rw_f 1), graph(rw_f 2),
+//                      sums(rw_u 0), state(rw_u 1), tiles(rw_u 2), components(rw_u 3)
+//   link_components:   stencil(ro_u 0), state(rw_u 1), tiles(rw_u 2), components(rw_u 3)
+//   component_source:  stencil(ro_u 0), work(rw_f 1), state(rw_u 1), tiles(rw_u 2), components(rw_u 3)
+//   compatibility:     sums(rw_u 0), state(rw_u 1), tiles(rw_u 2)
+//   component_mode:    state(rw_u 1)
+//   balance:           stencil(ro_u 0), work(rw_f 1), state(rw_u 1), tiles(rw_u 2), components(rw_u 3)
+//   red:               stencil(ro_u 0), pressure(rw_f 0), work(rw_f 1), graph(rw_f 2),
+//                      state(rw_u 1), tiles(rw_u 2)
+//   presmooth:         stencil(ro_u 0), work(rw_f 1), graph(rw_f 2), state(rw_u 1), tiles(rw_u 2)
+//   black:             stencil(ro_u 0), pressure(rw_f 0), work(rw_f 1), graph(rw_f 2),
+//                      state(rw_u 1), tiles(rw_u 2)
+//   restrict_residual: stencil(ro_u 0), pressure(rw_f 0), work(rw_f 1), graph(rw_f 2),
+//                      state(rw_u 1), tiles(rw_u 2)
+//   prolong:           stencil(ro_u 0), work(rw_f 1), graph(rw_f 2), state(rw_u 1), tiles(rw_u 2)
+//   dot_rz:            stencil(ro_u 0), pressure(rw_f 0), work(rw_f 1), graph(rw_f 2),
+//                      sums(rw_u 0), state(rw_u 1), tiles(rw_u 2)
+//   beta:              sums(rw_u 0), state(rw_u 1), tiles(rw_u 2), args(rw_u 4)
+//   direction:         stencil(ro_u 0), work(rw_f 1), state(rw_u 1), tiles(rw_u 2), components(rw_u 3)
+//   apply_matrix:      stencil(ro_u 0), pressure(rw_f 0), work(rw_f 1), graph(rw_f 2),
+//                      sums(rw_u 0), state(rw_u 1), tiles(rw_u 2)
+//   alpha:             sums(rw_u 0), state(rw_u 1), tiles(rw_u 2)
+//   update:            stencil(ro_u 0), pressure(rw_f 0), work(rw_f 1), state(rw_u 1),
+//                      tiles(rw_u 2), components(rw_u 3)
+//   component_gauge:   stencil(ro_u 0), pressure(rw_f 0), state(rw_u 1), tiles(rw_u 2), components(rw_u 3)
+//   read_gauge:        pressure(rw_f 0), state(rw_u 1)
+//   pin_gauge:         stencil(ro_u 0), pressure(rw_f 0), state(rw_u 1), tiles(rw_u 2), components(rw_u 3)
+//   coarse_cycle:      work(rw_f 1), graph(rw_f 2)
+//
+// Notes:
+//  - flat(g, ng) is ported as ba_fluid_gpu.kc.flat_id(128u32), matching schedule's
+//    args[k*4] = min(groups, 65535) and args[k*4+1] = ceil(groups/65535).
+//  - Only schedule and beta touch args; no indirectly dispatched entry point touches args.
+//  - state and sums are bound rw_u so bitcast float payloads (pin index bits, component
+//    accumulation) never pass through NaN canonicalization.
+//  - Shared memory: schedule shared_u32(128) (512 B); residual, dot_rz, apply_matrix,
+//    compatibility, beta, alpha shared_f32(512) (2048 B); coarse_cycle shared_f32(4096)
+//    (16384 B); every other entry uses 0 B.
+
+namespace ba_fluid_gpu.k.mgpcg
+
+pub const PARAM_WORDS: u32 = 16u32
+pub const PARAM_WORDS_COMPATIBILITY: u32 = 0u32
+pub const PARAM_WORDS_COMPONENT_MODE: u32 = 0u32
+pub const PARAM_WORDS_ALPHA: u32 = 0u32
+pub const PARAM_WORDS_READ_GAUGE: u32 = 0u32
+pub const SLOT_STENCIL: u32 = 0u32
+pub const SLOT_PRESSURE: u32 = 0u32
+pub const SLOT_WORK: u32 = 1u32
+pub const SLOT_GRAPH: u32 = 2u32
+pub const SLOT_SUMS: u32 = 0u32
+pub const SLOT_STATE: u32 = 1u32
+pub const SLOT_TILES: u32 = 2u32
+pub const SLOT_COMPONENTS: u32 = 3u32
+pub const SLOT_ARGS: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// Literal constructors & uniform readers
+// ---------------------------------------------------------------------------
+
+priv fn cf(v: f32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    graphics.shaders.f(v)
+}
+priv fn cu(v: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    graphics.shaders.u(v)
+}
+priv fn ci(v: i32) -> graphics.shaders.Int needs { graphics.shaders.Build } {
+    graphics.shaders.i(v)
+}
+priv fn cb(v: bool) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    graphics.shaders.b(v)
+}
+priv fn pu(lane: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.pu(lane)
+}
+priv fn pf(lane: u32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.pf(lane)
+}
+priv fn pb(lane: u32) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.pb(lane)
+}
+
+priv fn lvl_fine_xyz() -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    graphics.shaders.uvec3(pu(0u32), pu(1u32), pu(2u32))
+}
+priv fn lvl_fine_w() -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    pu(3u32)
+}
+priv fn lvl_next_xyz() -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    graphics.shaders.uvec3(pu(4u32), pu(5u32), pu(6u32))
+}
+priv fn lvl_next_w() -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    pu(7u32)
+}
+priv fn lvl_cfg_x() -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    pu(8u32)
+}
+priv fn lvl_cfg_y() -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    pu(9u32)
+}
+priv fn lvl_cfg_z() -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    pu(10u32)
+}
+priv fn lvl_cfg_w() -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    pu(11u32)
+}
+priv fn linear_transfer() -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    pb(12u32)
+}
+priv fn relative_rho() -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    pf(13u32)
+}
+
+// ---------------------------------------------------------------------------
+// Indexing helpers
+// ---------------------------------------------------------------------------
+
+priv fn any_ge(a: graphics.shaders.UVec3, b: graphics.shaders.UVec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.x.ge(b.x).or(a.y.ge(b.y)).or(a.z.ge(b.z))
+}
+priv fn any_gt(a: graphics.shaders.UVec3, b: graphics.shaders.UVec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.x.gt(b.x).or(a.y.gt(b.y)).or(a.z.gt(b.z))
+}
+priv fn cell_count(d: graphics.shaders.UVec3) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    d.x.mul(d.y).mul(d.z)
+}
+priv fn point_of(i: graphics.shaders.Uint, d: graphics.shaders.UVec3) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    let qx = i.rem(d.x)
+    let qy = i.div(d.x).rem(d.y)
+    let qz = i.div(d.x.mul(d.y))
+    graphics.shaders.uvec3(qx, qy, qz)
+}
+priv fn index_of(q: graphics.shaders.UVec3, d: graphics.shaders.UVec3) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    q.x.add(d.x.mul(q.y.add(d.y.mul(q.z))))
+}
+priv fn strides_of(d: graphics.shaders.UVec3) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    graphics.shaders.uvec3(cu(1u32), d.x, d.x.mul(d.y))
+}
+priv fn ceil_div8(d: graphics.shaders.UVec3) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    let s = cu(8u32)
+    graphics.shaders.uvec3(
+        d.x.add(cu(7u32)).div(s),
+        d.y.add(cu(7u32)).div(s),
+        d.z.add(cu(7u32)).div(s),
+    )
+}
+priv fn ceil_div2(d: graphics.shaders.UVec3) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    let two = cu(2u32)
+    graphics.shaders.uvec3(
+        d.x.add(cu(1u32)).div(two),
+        d.y.add(cu(1u32)).div(two),
+        d.z.add(cu(1u32)).div(two),
+    )
+}
+
+priv fn stencil_x(i: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    graphics.shaders.load_raw_u32(SLOT_STENCIL, i.mul(cu(4u32)))
+}
+priv fn stencil_y(i: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    graphics.shaders.load_raw_u32(SLOT_STENCIL, i.mul(cu(4u32)).add(cu(1u32)))
+}
+priv fn stencil_z(i: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    graphics.shaders.load_raw_u32(SLOT_STENCIL, i.mul(cu(4u32)).add(cu(2u32)))
+}
+priv fn stencil_w(i: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    graphics.shaders.load_raw_u32(SLOT_STENCIL, i.mul(cu(4u32)).add(cu(3u32)))
+}
+
+priv fn clamp_hi(lo_u: graphics.shaders.Uint, qcomp: graphics.shaders.Uint, dcomp: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let v = lo_u.to_int().add(qcomp.bit_and(cu(1u32)).to_int().mul(ci(2i32))).sub(ci(1i32))
+    let hi = v.max(ci(0i32)).min(dcomp.to_int().sub(ci(1i32)))
+    hi.to_uint()
+}
+
+// ---------------------------------------------------------------------------
+// mgpcg.wgsl helpers
+// ---------------------------------------------------------------------------
+
+priv fn active_index(thread: graphics.shaders.Uint, l: graphics.shaders.Uint, d: graphics.shaders.UVec3) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let out = graphics.shaders.local_u32(cu(0u32))
+    graphics.shaders.begin_if(l.ge(cu(4u32)))
+        out.set(thread)
+    graphics.shaders.begin_else()
+        let shift = cu(3u32).sub(l)
+        let edge = cu(1u32).shl(shift)
+        let tile = thread.shr(cu(3u32).mul(shift))
+        let tiles = graphics.shaders.rw_buffer_u32(SLOT_TILES)
+        let ntiles = tiles.load(cu(0u32))
+        graphics.shaders.begin_if(tile.ge(ntiles))
+            out.set(cu(0xffffffffu32))
+        graphics.shaders.begin_else()
+            let t1 = tiles.load(cu(1u32))
+            let id = tiles.load(cu(4u32).add(t1).add(tile))
+            let m255 = cu(255u32)
+            let ox = id.bit_and(m255)
+            let oy = id.shr(cu(8u32)).bit_and(m255)
+            let oz = id.shr(cu(16u32)).bit_and(m255)
+            let mask = edge.sub(cu(1u32))
+            let lx = thread.bit_and(mask)
+            let ly = thread.shr(shift).bit_and(mask)
+            let lz = thread.shr(cu(2u32).mul(shift)).bit_and(mask)
+            let q = graphics.shaders.uvec3(ox.mul(edge).add(lx), oy.mul(edge).add(ly), oz.mul(edge).add(lz))
+            graphics.shaders.begin_if(any_ge(q, d))
+                out.set(cu(0xffffffffu32))
+            graphics.shaders.begin_else()
+                out.set(index_of(q, d))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn current_cell(thread: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let st = graphics.shaders.rw_buffer_u32(SLOT_STATE)
+    let out = graphics.shaders.local_u32(cu(0u32))
+    graphics.shaders.begin_if(st.load(cu(12u32)).as_f32().eq(cf(0.0f32)).not())
+        out.set(cu(0xffffffffu32))
+    graphics.shaders.begin_else()
+        out.set(active_index(thread, lvl_cfg_w(), lvl_fine_xyz()))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn next_cell(thread: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let st = graphics.shaders.rw_buffer_u32(SLOT_STATE)
+    let out = graphics.shaders.local_u32(cu(0u32))
+    graphics.shaders.begin_if(st.load(cu(12u32)).as_f32().eq(cf(0.0f32)).not())
+        out.set(cu(0xffffffffu32))
+    graphics.shaders.begin_else()
+        out.set(active_index(thread, lvl_cfg_w().add(cu(1u32)), lvl_next_xyz()))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn weights(bits: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let out = ba_fluid_gpu.kc.lv3(graphics.shaders.splat(cf(0.0f32)))
+    graphics.shaders.begin_if(lvl_cfg_z().eq(cu(0u32)))
+        out.set(graphics.shaders.unpack4x8unorm(bits).xyz())
+    graphics.shaders.begin_else()
+        let m = cu(1023u32)
+        let den = cf(1023.0f32)
+        let wx: graphics.shaders.Scalar = bits.bit_and(m).to_f32().div(den)
+        let wy: graphics.shaders.Scalar = bits.shr(cu(10u32)).bit_and(m).to_f32().div(den)
+        let wz: graphics.shaders.Scalar = bits.shr(cu(20u32)).bit_and(m).to_f32().div(den)
+        out.set(graphics.shaders.Vec3 { x: wx, y: wy, z: wz })
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv struct Row {
+    pub lo: graphics.shaders.Vec3
+    pub hi: graphics.shaders.Vec3
+    pub diag: graphics.shaders.Scalar
+}
+
+priv fn row_of(i: graphics.shaders.Uint, q: graphics.shaders.UVec3) -> Row needs { graphics.shaders.ComputeBuild } {
+    let d = lvl_fine_xyz()
+    let step = strides_of(d)
+    let fine_w = lvl_fine_w()
+    let lo = ba_fluid_gpu.kc.lv3(graphics.shaders.splat(cf(0.0f32)))
+    let hi = ba_fluid_gpu.kc.lv3(graphics.shaders.splat(cf(0.0f32)))
+    let diag = graphics.shaders.local_f32(cf(0.0f32))
+    graphics.shaders.begin_if(fine_w.eq(cu(0u32)))
+        let base = i.mul(cu(4u32))
+        let sx = graphics.shaders.load_raw_u32(SLOT_STENCIL, base)
+        let sy = graphics.shaders.load_raw_u32(SLOT_STENCIL, base.add(cu(1u32)))
+        let sz = graphics.shaders.load_raw_u32(SLOT_STENCIL, base.add(cu(2u32)))
+        graphics.shaders.begin_if(sz.eq(cu(0u32)).not())
+            diag.set(cf(1.0f32).div(sz.as_f32()))
+            lo.set(weights(sx))
+            hi.set(weights(sy))
+        graphics.shaders.end_if()
+    graphics.shaders.begin_else()
+        let graph = graphics.shaders.rw_buffer_f32(SLOT_GRAPH)
+        let k = fine_w.sub(lvl_cfg_x()).add(i)
+        let gb = k.mul(cu(4u32))
+        let hx: graphics.shaders.Scalar = graph.load(gb)
+        let hy: graphics.shaders.Scalar = graph.load(gb.add(cu(1u32)))
+        let hz: graphics.shaders.Scalar = graph.load(gb.add(cu(2u32)))
+        let dg: graphics.shaders.Scalar = graph.load(gb.add(cu(3u32)))
+        hi.set(graphics.shaders.Vec3 { x: hx, y: hy, z: hz })
+        diag.set(dg)
+        let lox = graphics.shaders.local_f32(cf(0.0f32))
+        let loy = graphics.shaders.local_f32(cf(0.0f32))
+        let loz = graphics.shaders.local_f32(cf(0.0f32))
+        graphics.shaders.begin_if(q.x.gt(cu(0u32)))
+            lox.set(graph.load(k.sub(cu(1u32)).mul(cu(4u32))))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(q.y.gt(cu(0u32)))
+            loy.set(graph.load(k.sub(step.y).mul(cu(4u32)).add(cu(1u32))))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(q.z.gt(cu(0u32)))
+            loz.set(graph.load(k.sub(step.z).mul(cu(4u32)).add(cu(2u32))))
+        graphics.shaders.end_if()
+        let lxv: graphics.shaders.Scalar = lox.get()
+        let lyv: graphics.shaders.Scalar = loy.get()
+        let lzv: graphics.shaders.Scalar = loz.get()
+        lo.set(graphics.shaders.Vec3 { x: lxv, y: lyv, z: lzv })
+    graphics.shaders.end_if()
+    let lo_v: graphics.shaders.Vec3 = lo.get()
+    let hi_v: graphics.shaders.Vec3 = hi.get()
+    let dg_v: graphics.shaders.Scalar = diag.get()
+    Row { lo: lo_v, hi: hi_v, diag: dg_v }
+}
+
+priv fn value_at(i: graphics.shaders.Uint, offset: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let out = graphics.shaders.local_f32(cf(0.0f32))
+    let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+    let pres = graphics.shaders.rw_buffer_f32(SLOT_PRESSURE)
+    graphics.shaders.begin_if(offset.eq(cu(0xffffffffu32)))
+        out.set(pres.load(i))
+    graphics.shaders.begin_else()
+        out.set(work.load(offset.add(i)))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn neighbors_of(a: Row, q: graphics.shaders.UVec3, i: graphics.shaders.Uint, offset: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let d = lvl_fine_xyz()
+    let t = strides_of(d)
+    let lox: graphics.shaders.Scalar = a.lo.x
+    let loy: graphics.shaders.Scalar = a.lo.y
+    let loz: graphics.shaders.Scalar = a.lo.z
+    let hix: graphics.shaders.Scalar = a.hi.x
+    let hiy: graphics.shaders.Scalar = a.hi.y
+    let hiz: graphics.shaders.Scalar = a.hi.z
+    let v = graphics.shaders.local_f32(cf(0.0f32))
+    graphics.shaders.begin_if(q.x.gt(cu(0u32)))
+        v.set(v.get().add(lox.mul(value_at(i.sub(cu(1u32)), offset))))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(q.y.gt(cu(0u32)))
+        v.set(v.get().add(loy.mul(value_at(i.sub(t.y), offset))))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(q.z.gt(cu(0u32)))
+        v.set(v.get().add(loz.mul(value_at(i.sub(t.z), offset))))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(q.x.add(cu(1u32)).lt(d.x))
+        v.set(v.get().add(hix.mul(value_at(i.add(cu(1u32)), offset))))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(q.y.add(cu(1u32)).lt(d.y))
+        v.set(v.get().add(hiy.mul(value_at(i.add(t.y), offset))))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(q.z.add(cu(1u32)).lt(d.z))
+        v.set(v.get().add(hiz.mul(value_at(i.add(t.z), offset))))
+    graphics.shaders.end_if()
+    v.get()
+}
+
+priv fn interp_value(q: graphics.shaders.UVec3, d: graphics.shaders.UVec3, off: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+    let lox = q.x.div(cu(2u32))
+    let loy = q.y.div(cu(2u32))
+    let loz = q.z.div(cu(2u32))
+    let hix = clamp_hi(lox, q.x, d.x)
+    let hiy = clamp_hi(loy, q.y, d.y)
+    let hiz = clamp_hi(loz, q.z, d.z)
+    let ax = lox.mul(cu(1u32))
+    let ay = loy.mul(d.x)
+    let az = loz.mul(d.x.mul(d.y))
+    let bx = hix.mul(cu(1u32))
+    let by = hiy.mul(d.x)
+    let bz = hiz.mul(d.x.mul(d.y))
+    let k = off.add(ax)
+    let j = off.add(bx)
+    let x0 = cf(3.0f32).mul(work.load(k.add(ay).add(az))).add(work.load(j.add(ay).add(az)))
+    let x1 = cf(3.0f32).mul(work.load(k.add(by).add(az))).add(work.load(j.add(by).add(az)))
+    let x2 = cf(3.0f32).mul(work.load(k.add(ay).add(bz))).add(work.load(j.add(ay).add(bz)))
+    let x3 = cf(3.0f32).mul(work.load(k.add(by).add(bz))).add(work.load(j.add(by).add(bz)))
+    let t0 = cf(3.0f32).mul(cf(3.0f32).mul(x0).add(x1))
+    let t1 = cf(3.0f32).mul(x2)
+    t0.add(t1).add(x3).div(cf(64.0f32))
+}
+
+priv fn weight_tri(q: graphics.shaders.UVec3, parent: graphics.shaders.UVec3, d: graphics.shaders.UVec3) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let hx = q.x.div(cu(2u32))
+    let hy = q.y.div(cu(2u32))
+    let hz = q.z.div(cu(2u32))
+    let ox = clamp_hi(hx, q.x, d.x)
+    let oy = clamp_hi(hy, q.y, d.y)
+    let oz = clamp_hi(hz, q.z, d.z)
+    let qtr = cf(0.25f32)
+    let thr = cf(0.75f32)
+    let zf = cf(0.0f32)
+    let wx = ba_fluid_gpu.kc.wsel_f(zf, thr, hx.eq(parent.x)).add(ba_fluid_gpu.kc.wsel_f(zf, qtr, ox.eq(parent.x)))
+    let wy = ba_fluid_gpu.kc.wsel_f(zf, thr, hy.eq(parent.y)).add(ba_fluid_gpu.kc.wsel_f(zf, qtr, oy.eq(parent.y)))
+    let wz = ba_fluid_gpu.kc.wsel_f(zf, thr, hz.eq(parent.z)).add(ba_fluid_gpu.kc.wsel_f(zf, qtr, oz.eq(parent.z)))
+    wx.mul(wy).mul(wz)
+}
+
+priv fn child_of(q: graphics.shaders.UVec3, j: graphics.shaders.Uint) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    graphics.shaders.uvec3(
+        q.x.mul(cu(2u32)).add(j.bit_and(cu(1u32))),
+        q.y.mul(cu(2u32)).add(j.shr(cu(1u32)).bit_and(cu(1u32))),
+        q.z.mul(cu(2u32)).add(j.shr(cu(2u32)).bit_and(cu(1u32))),
+    )
+}
+
+priv fn tap_of(parentv: graphics.shaders.UVec3, j: graphics.shaders.Uint) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    let yzx = j.shr(cu(1u32)).bit_and(cu(3u32))
+    let yzy = j.shr(cu(3u32)).bit_and(cu(3u32))
+    let x = cu(2u32).mul(j.bit_and(cu(1u32))).add(yzx.add(yzy).add(cu(1u32)).bit_and(cu(1u32)))
+    graphics.shaders.uvec3(
+        parentv.x.mul(cu(2u32)).add(x).sub(cu(1u32)),
+        parentv.y.mul(cu(2u32)).add(yzx).sub(cu(1u32)),
+        parentv.z.mul(cu(2u32)).add(yzy).sub(cu(1u32)),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Reduction helpers (array<vec4<f32>,128> scratch = shared_f32(512))
+// ---------------------------------------------------------------------------
+
+priv fn sh_load_v4(s: graphics.shaders.SharedF32, elem: graphics.shaders.Uint) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let base = elem.mul(cu(4u32))
+    let one = cu(1u32)
+    let two = cu(2u32)
+    let three = cu(3u32)
+    graphics.shaders.vec4(
+        s.load(base),
+        s.load(base.add(one)),
+        s.load(base.add(two)),
+        s.load(base.add(three)),
+    )
+}
+
+priv fn sh_store_v4(s: graphics.shaders.SharedF32, elem: graphics.shaders.Uint, v: graphics.shaders.Vec4) needs { graphics.shaders.ComputeBuild } {
+    let base = elem.mul(cu(4u32))
+    let one = cu(1u32)
+    let two = cu(2u32)
+    let three = cu(3u32)
+    s.store(base, v.x)
+    s.store(base.add(one), v.y)
+    s.store(base.add(two), v.z)
+    s.store(base.add(three), v.w)
+}
+
+priv fn reduce_vec(v: graphics.shaders.Vec4, lane: graphics.shaders.Uint, scratch: graphics.shaders.SharedF32) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    sh_store_v4(scratch, lane, v)
+    let s: u32 = 64u32
+    while s > 0u32 {
+        graphics.shaders.workgroup_barrier()
+        let su = cu(s)
+        graphics.shaders.begin_if(lane.lt(su))
+            let a = sh_load_v4(scratch, lane)
+            let b = sh_load_v4(scratch, lane.add(su))
+            let c = graphics.shaders.vec4(a.x.add(b.x), a.y.add(b.y), a.z.add(b.z), a.w.min(b.w))
+            sh_store_v4(scratch, lane, c)
+        graphics.shaders.end_if()
+        s = s / 2u32
+    }
+    graphics.shaders.workgroup_barrier()
+    sh_load_v4(scratch, cu(0u32))
+}
+
+priv fn partial_vec(v: graphics.shaders.Vec4, thread: graphics.shaders.Uint, lane: graphics.shaders.Uint, scratch: graphics.shaders.SharedF32) needs { graphics.shaders.ComputeBuild } {
+    let r = reduce_vec(v, lane, scratch)
+    let tiles = graphics.shaders.rw_buffer_u32(SLOT_TILES)
+    let sums = graphics.shaders.rw_buffer_u32(SLOT_SUMS)
+    graphics.shaders.begin_if(lane.eq(cu(0u32)))
+        let limit = tiles.load(cu(0u32)).mul(cu(512u32))
+        graphics.shaders.begin_if(thread.lt(limit))
+            let base = thread.div(cu(128u32)).mul(cu(4u32))
+            sums.store(base, r.x.as_uint())
+            sums.store(base.add(cu(1u32)), r.y.as_uint())
+            sums.store(base.add(cu(2u32)), r.z.as_uint())
+            sums.store(base.add(cu(3u32)), r.w.as_uint())
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+}
+
+priv fn total_sum(lane: graphics.shaders.Uint, scratch: graphics.shaders.SharedF32) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let tiles = graphics.shaders.rw_buffer_u32(SLOT_TILES)
+    let sums = graphics.shaders.rw_buffer_u32(SLOT_SUMS)
+    let v = ba_fluid_gpu.kc.lv4(graphics.shaders.vec4(cf(0.0f32), cf(0.0f32), cf(0.0f32), cf(1.0e30f32)))
+    let limit = tiles.load(cu(0u32)).mul(cu(4u32))
+    let i = graphics.shaders.local_u32(lane)
+    graphics.shaders.begin_compute_loop(0xffffffffu32)
+        let iv = i.get()
+        graphics.shaders.break_if(iv.ge(limit))
+        let s = ba_fluid_gpu.kc.rw_u_load_v4f(sums, iv)
+        let cur = v.get()
+        let comb = graphics.shaders.vec4(cur.x.add(s.x), cur.y.add(s.y), cur.z.add(s.z), cur.w.min(s.w))
+        v.set(comb)
+        i.set(iv.add(cu(128u32)))
+    graphics.shaders.end_compute_loop()
+    reduce_vec(v.get(), lane, scratch)
+}
+
+// ---------------------------------------------------------------------------
+// Component union-find / conservation helpers
+// ---------------------------------------------------------------------------
+
+priv fn root_of(label: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let comp = graphics.shaders.rw_buffer_u32(SLOT_COMPONENTS)
+    let p = graphics.shaders.local_u32(label)
+    graphics.shaders.begin_compute_loop(0xffffffffu32)
+        let pv = p.get()
+        graphics.shaders.break_if(pv.eq(cu(0u32)))
+        let up = comp.atomic_load(pv.sub(cu(1u32)).mul(cu(3u32)))
+        graphics.shaders.break_if(up.eq(pv))
+        p.set(up)
+    graphics.shaders.end_compute_loop()
+    p.get()
+}
+
+priv fn connect_cells(a: graphics.shaders.Uint, b: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    let comp = graphics.shaders.rw_buffer_u32(SLOT_COMPONENTS)
+    let x = graphics.shaders.local_u32(root_of(a))
+    let y = graphics.shaders.local_u32(root_of(b))
+    graphics.shaders.begin_compute_loop(0xffffffffu32)
+        let xv = x.get()
+        let yv = y.get()
+        graphics.shaders.break_if(xv.eq(yv))
+        let hi = xv.max(yv)
+        let lo = xv.min(yv)
+        let prev = comp.atomic_min(hi.sub(cu(1u32)).mul(cu(3u32)), lo)
+        graphics.shaders.break_if(prev.eq(hi))
+        x.set(root_of(prev))
+        y.set(root_of(lo))
+    graphics.shaders.end_compute_loop()
+}
+
+priv fn pinned(i: graphics.shaders.Uint) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let st = graphics.shaders.rw_buffer_u32(SLOT_STATE)
+    let out = graphics.shaders.local_bool(cb(false))
+    graphics.shaders.begin_if(st.load(cu(13u32)).as_f32().eq(cf(0.0f32)).not())
+        let comp = graphics.shaders.rw_buffer_u32(SLOT_COMPONENTS)
+        out.set(comp.atomic_load(i.mul(cu(3u32))).eq(i.add(cu(1u32))))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn constrained(i: graphics.shaders.Uint) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let st = graphics.shaders.rw_buffer_u32(SLOT_STATE)
+    let out = graphics.shaders.local_bool(cb(false))
+    graphics.shaders.begin_if(st.load(cu(13u32)).as_f32().eq(cf(0.0f32)).not())
+        let comp = graphics.shaders.rw_buffer_u32(SLOT_COMPONENTS)
+        let label = comp.atomic_load(i.mul(cu(3u32)))
+        graphics.shaders.begin_if(label.eq(cu(0u32)).not())
+            let flag = comp.atomic_load(label.sub(cu(1u32)).mul(cu(3u32)).add(cu(1u32))).bit_and(cu(0x80000000u32))
+            out.set(label.eq(i.add(cu(1u32))).or(flag.eq(cu(0u32))))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn relax_cell(i: graphics.shaders.Uint, colour: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    let d = lvl_fine_xyz()
+    let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+    graphics.shaders.begin_if(i.lt(cell_count(d)))
+        let q = point_of(i, d)
+        let parity = q.x.add(q.y).add(q.z).bit_and(cu(1u32))
+        graphics.shaders.begin_if(parity.eq(colour))
+            let a = row_of(i, q)
+            let adiag: graphics.shaders.Scalar = a.diag
+            graphics.shaders.begin_if(adiag.gt(cf(0.0f32)))
+                let off = lvl_cfg_y().add(lvl_fine_w())
+                let nb = neighbors_of(a, q, i, off)
+                let val = work.load(lvl_fine_w().add(i)).add(nb).div(adiag)
+                work.store(off.add(i), val)
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+}
+
+priv fn red_rhs(i: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let out = graphics.shaders.local_f32(cf(0.0f32))
+    let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+    let fw = lvl_fine_w()
+    graphics.shaders.begin_if(fw.eq(cu(0u32)))
+        let sz = stencil_z(i)
+        out.set(work.load(i).mul(sz.as_f32()))
+    graphics.shaders.begin_else()
+        let graph = graphics.shaders.rw_buffer_f32(SLOT_GRAPH)
+        let gi = fw.sub(lvl_cfg_x()).add(i)
+        let dg = graph.load(gi.mul(cu(4u32)).add(cu(3u32)))
+        let ratio = work.load(fw.add(i)).div(dg.max(cf(1.0e-30f32)))
+        out.set(ba_fluid_gpu.kc.wsel_f(cf(0.0f32), ratio, dg.gt(cf(0.0f32))))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+// ---------------------------------------------------------------------------
+// coarse_cycle helpers (shared correction array = shared_f32(4096))
+// ---------------------------------------------------------------------------
+
+priv fn coarse_row(i: graphics.shaders.Uint, d: graphics.shaders.UVec3, off: graphics.shaders.Uint) -> Row needs { graphics.shaders.ComputeBuild } {
+    let graph = graphics.shaders.rw_buffer_f32(SLOT_GRAPH)
+    let k = off.sub(lvl_cfg_x()).add(i)
+    let gb = k.mul(cu(4u32))
+    let hx: graphics.shaders.Scalar = graph.load(gb)
+    let hy: graphics.shaders.Scalar = graph.load(gb.add(cu(1u32)))
+    let hz: graphics.shaders.Scalar = graph.load(gb.add(cu(2u32)))
+    let dg: graphics.shaders.Scalar = graph.load(gb.add(cu(3u32)))
+    let q = point_of(i, d)
+    let t = strides_of(d)
+    let lox = graphics.shaders.local_f32(cf(0.0f32))
+    let loy = graphics.shaders.local_f32(cf(0.0f32))
+    let loz = graphics.shaders.local_f32(cf(0.0f32))
+    graphics.shaders.begin_if(q.x.gt(cu(0u32)))
+        lox.set(graph.load(k.sub(cu(1u32)).mul(cu(4u32))))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(q.y.gt(cu(0u32)))
+        loy.set(graph.load(k.sub(t.y).mul(cu(4u32)).add(cu(1u32))))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(q.z.gt(cu(0u32)))
+        loz.set(graph.load(k.sub(t.z).mul(cu(4u32)).add(cu(2u32))))
+    graphics.shaders.end_if()
+    let lxv: graphics.shaders.Scalar = lox.get()
+    let lyv: graphics.shaders.Scalar = loy.get()
+    let lzv: graphics.shaders.Scalar = loz.get()
+    Row {
+        lo: graphics.shaders.Vec3 { x: lxv, y: lyv, z: lzv },
+        hi: graphics.shaders.Vec3 { x: hx, y: hy, z: hz },
+        diag: dg,
+    }
+}
+
+priv fn shared_neighbors(i: graphics.shaders.Uint, d: graphics.shaders.UVec3, a: Row, corr: graphics.shaders.SharedF32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let q = point_of(i, d)
+    let t = strides_of(d)
+    let lox: graphics.shaders.Scalar = a.lo.x
+    let loy: graphics.shaders.Scalar = a.lo.y
+    let loz: graphics.shaders.Scalar = a.lo.z
+    let hix: graphics.shaders.Scalar = a.hi.x
+    let hiy: graphics.shaders.Scalar = a.hi.y
+    let hiz: graphics.shaders.Scalar = a.hi.z
+    let v = graphics.shaders.local_f32(cf(0.0f32))
+    graphics.shaders.begin_if(q.x.gt(cu(0u32)))
+        v.set(v.get().add(lox.mul(corr.load(i.sub(cu(1u32))))))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(q.y.gt(cu(0u32)))
+        v.set(v.get().add(loy.mul(corr.load(i.sub(t.y)))))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(q.z.gt(cu(0u32)))
+        v.set(v.get().add(loz.mul(corr.load(i.sub(t.z)))))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(q.x.add(cu(1u32)).lt(d.x))
+        v.set(v.get().add(hix.mul(corr.load(i.add(cu(1u32))))))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(q.y.add(cu(1u32)).lt(d.y))
+        v.set(v.get().add(hiy.mul(corr.load(i.add(t.y)))))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(q.z.add(cu(1u32)).lt(d.z))
+        v.set(v.get().add(hiz.mul(corr.load(i.add(t.z)))))
+    graphics.shaders.end_if()
+    v.get()
+}
+
+priv fn smooth_shared(d: graphics.shaders.UVec3, off: graphics.shaders.Uint, lane: graphics.shaders.Uint, parity: graphics.shaders.Uint, corr: graphics.shaders.SharedF32) needs { graphics.shaders.ComputeBuild } {
+    let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+    let graph = graphics.shaders.rw_buffer_f32(SLOT_GRAPH)
+    let cfg_x = lvl_cfg_x()
+    let n = cell_count(d)
+    let i = graphics.shaders.local_u32(lane)
+    graphics.shaders.begin_compute_loop(0xffffffffu32)
+        let iv = i.get()
+        graphics.shaders.break_if(iv.ge(n))
+        let gi = off.sub(cfg_x).add(iv)
+        let gd = graph.load(gi.mul(cu(4u32)).add(cu(3u32)))
+        graphics.shaders.begin_if(gd.gt(cf(0.0f32)))
+            let q = point_of(iv, d)
+            let par = q.x.add(q.y).add(q.z).bit_and(cu(1u32))
+            graphics.shaders.begin_if(par.eq(parity))
+                let a = coarse_row(iv, d, off)
+                let adiag: graphics.shaders.Scalar = a.diag
+                graphics.shaders.begin_if(adiag.gt(cf(0.0f32)))
+                    let sn = shared_neighbors(iv, d, a, corr)
+                    let val = work.load(off.add(iv)).add(sn).div(adiag)
+                    corr.store(iv, val)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        i.set(iv.add(cu(256u32)))
+    graphics.shaders.end_compute_loop()
+    graphics.shaders.workgroup_barrier()
+}
+
+priv fn initialize_shared(d: graphics.shaders.UVec3, off: graphics.shaders.Uint, lane: graphics.shaders.Uint, corr: graphics.shaders.SharedF32) needs { graphics.shaders.ComputeBuild } {
+    let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+    let graph = graphics.shaders.rw_buffer_f32(SLOT_GRAPH)
+    let cfg_x = lvl_cfg_x()
+    let cfg_y = lvl_cfg_y()
+    let n = cell_count(d)
+    let i = graphics.shaders.local_u32(lane)
+    graphics.shaders.begin_compute_loop(0xffffffffu32)
+        let iv = i.get()
+        graphics.shaders.break_if(iv.ge(n))
+        let gi = off.sub(cfg_x).add(iv)
+        let diag = graph.load(gi.mul(cu(4u32)).add(cu(3u32)))
+        let q = point_of(iv, d)
+        let red_site = q.x.add(q.y).add(q.z).bit_and(cu(1u32)).eq(cu(0u32))
+        let cond = diag.gt(cf(0.0f32)).and(red_site)
+        let ratio = work.load(off.add(iv)).div(diag.max(cf(1.0e-30f32)))
+        let z = ba_fluid_gpu.kc.wsel_f(cf(0.0f32), ratio, cond)
+        corr.store(iv, z)
+        graphics.shaders.begin_if(cond)
+            work.store(cfg_y.add(off).add(iv), z)
+        graphics.shaders.end_if()
+        i.set(iv.add(cu(256u32)))
+    graphics.shaders.end_compute_loop()
+    graphics.shaders.workgroup_barrier()
+    smooth_shared(d, off, lane, cu(1u32), corr)
+}
+
+priv fn descend_shared(d: graphics.shaders.UVec3, off: graphics.shaders.Uint, lane: graphics.shaders.Uint, corr: graphics.shaders.SharedF32) needs { graphics.shaders.ComputeBuild } {
+    let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+    let graph = graphics.shaders.rw_buffer_f32(SLOT_GRAPH)
+    let cfg_x = lvl_cfg_x()
+    let cfg_y = lvl_cfg_y()
+    let lin = linear_transfer()
+    let n = cell_count(d)
+    graphics.shaders.begin_uniform_if(lin)
+        smooth_shared(d, off, lane, cu(0u32), corr)
+        smooth_shared(d, off, lane, cu(1u32), corr)
+        let ci = graphics.shaders.local_u32(lane)
+        graphics.shaders.begin_compute_loop(0xffffffffu32)
+            let iv = ci.get()
+            graphics.shaders.break_if(iv.ge(n))
+            work.store(cfg_y.add(off).add(iv), corr.load(iv))
+            ci.set(iv.add(cu(256u32)))
+        graphics.shaders.end_compute_loop()
+    graphics.shaders.end_if()
+    let nextd = ceil_div2(d)
+    let end = off.add(n)
+    let nnext = cell_count(nextd)
+    let k = graphics.shaders.local_u32(lane)
+    graphics.shaders.begin_compute_loop(0xffffffffu32)
+        let kv = k.get()
+        graphics.shaders.break_if(kv.ge(nnext))
+        let parent = point_of(kv, nextd)
+        let gi = end.sub(cfg_x).add(kv)
+        let gd = graph.load(gi.mul(cu(4u32)).add(cu(3u32)))
+        graphics.shaders.begin_if(gd.gt(cf(0.0f32)))
+            let r = graphics.shaders.local_f32(cf(0.0f32))
+            let jcount = ba_fluid_gpu.kc.wsel_u(cu(4u32), cu(32u32), lin)
+            let j = graphics.shaders.begin_for(cu(0u32), jcount, 0xffffffffu32)
+                let jc = j.shl(cu(1u32)).bit_or(j.bit_xor(j.shr(cu(1u32))).bit_and(cu(1u32)))
+                let qc = child_of(parent, jc)
+                let qt = tap_of(parent, j)
+                let q = ba_fluid_gpu.kc.select_uvec3(lin, qt, qc)
+                graphics.shaders.begin_if(any_ge(q, d).not())
+                    let i = index_of(q, d)
+                    let a = coarse_row(i, d, off)
+                    let adiag: graphics.shaders.Scalar = a.diag
+                    graphics.shaders.begin_if(adiag.gt(cf(0.0f32)))
+                        let ax = shared_neighbors(i, d, a, corr)
+                        graphics.shaders.begin_if(lin)
+                            let wv = weight_tri(q, parent, nextd)
+                            let inner = work.load(off.add(i)).add(ax).sub(adiag.mul(corr.load(i)))
+                            r.set(r.get().add(wv.mul(inner)))
+                        graphics.shaders.begin_else()
+                            r.set(r.get().add(ax))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_for()
+            work.store(end.add(kv), r.get())
+        graphics.shaders.begin_else()
+            work.store(end.add(kv), cf(0.0f32))
+        graphics.shaders.end_if()
+        k.set(kv.add(cu(256u32)))
+    graphics.shaders.end_compute_loop()
+    graphics.shaders.workgroup_barrier()
+    graphics.shaders.storage_barrier()
+}
+
+priv fn ascend_shared(d: graphics.shaders.UVec3, off: graphics.shaders.Uint, parentv: graphics.shaders.UVec3, poff: graphics.shaders.Uint, lane: graphics.shaders.Uint, corr: graphics.shaders.SharedF32) needs { graphics.shaders.ComputeBuild } {
+    let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+    let graph = graphics.shaders.rw_buffer_f32(SLOT_GRAPH)
+    let cfg_x = lvl_cfg_x()
+    let cfg_y = lvl_cfg_y()
+    let lin = linear_transfer()
+    let np = cell_count(parentv)
+    let i1 = graphics.shaders.local_u32(lane)
+    graphics.shaders.begin_compute_loop(0xffffffffu32)
+        let iv = i1.get()
+        graphics.shaders.break_if(iv.ge(np))
+        work.store(cfg_y.add(poff).add(iv), corr.load(iv))
+        i1.set(iv.add(cu(256u32)))
+    graphics.shaders.end_compute_loop()
+    graphics.shaders.storage_barrier()
+    graphics.shaders.workgroup_barrier()
+    let nd = cell_count(d)
+    let i2 = graphics.shaders.local_u32(lane)
+    graphics.shaders.begin_compute_loop(0xffffffffu32)
+        let iv = i2.get()
+        graphics.shaders.break_if(iv.ge(nd))
+        corr.store(iv, cf(0.0f32))
+        let gi = off.sub(cfg_x).add(iv)
+        let gd = graph.load(gi.mul(cu(4u32)).add(cu(3u32)))
+        graphics.shaders.begin_if(gd.gt(cf(0.0f32)))
+            let q = point_of(iv, d)
+            let par = q.x.add(q.y).add(q.z).bit_and(cu(1u32))
+            graphics.shaders.begin_if(par.eq(cu(0u32)))
+                let qh = graphics.shaders.uvec3(q.x.div(cu(2u32)), q.y.div(cu(2u32)), q.z.div(cu(2u32)))
+                let pindex = index_of(qh, parentv)
+                let base = cfg_y.add(poff)
+                let coarse = graphics.shaders.local_f32(work.load(base.add(pindex)))
+                graphics.shaders.begin_if(lin)
+                    coarse.set(interp_value(q, parentv, base))
+                graphics.shaders.end_if()
+                corr.store(iv, work.load(cfg_y.add(off).add(iv)).add(coarse.get()))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        i2.set(iv.add(cu(256u32)))
+    graphics.shaders.end_compute_loop()
+    graphics.shaders.workgroup_barrier()
+    smooth_shared(d, off, lane, cu(1u32), corr)
+    smooth_shared(d, off, lane, cu(0u32), corr)
+    graphics.shaders.begin_uniform_if(lin)
+        smooth_shared(d, off, lane, cu(1u32), corr)
+        smooth_shared(d, off, lane, cu(0u32), corr)
+    graphics.shaders.end_if()
+}
+
+// ---------------------------------------------------------------------------
+// Entry point programs
+// ---------------------------------------------------------------------------
+
+priv fn program_schedule() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let lane = graphics.shaders.local_index()
+        let prefix = graphics.shaders.shared_u32(128u32)
+        let tiles = graphics.shaders.rw_buffer_u32(SLOT_TILES)
+        let args = graphics.shaders.rw_buffer_u32(SLOT_ARGS)
+        let state = graphics.shaders.rw_buffer_u32(SLOT_STATE)
+        let dims = ceil_div8(lvl_fine_xyz())
+        let n = cell_count(dims)
+        let chunk = n.add(cu(127u32)).div(cu(128u32))
+        let first = lane.mul(chunk)
+        let end = first.add(chunk).min(n)
+        let local_sum = graphics.shaders.local_u32(cu(0u32))
+        let i1 = graphics.shaders.begin_for(first, end, 0xffffffffu32)
+            local_sum.set(local_sum.get().add(tiles.load(cu(4u32).add(i1))))
+        graphics.shaders.end_for()
+        prefix.store(lane, local_sum.get())
+        let delta_s: u32 = 1u32
+        while delta_s < 128u32 {
+            graphics.shaders.workgroup_barrier()
+            let delta = cu(delta_s)
+            let add = graphics.shaders.local_u32(cu(0u32))
+            graphics.shaders.begin_if(lane.ge(delta))
+                add.set(prefix.load(lane.sub(delta)))
+            graphics.shaders.end_if()
+            graphics.shaders.workgroup_barrier()
+            prefix.store(lane, prefix.load(lane).add(add.get()))
+            delta_s = delta_s * 2u32
+        }
+        graphics.shaders.workgroup_barrier()
+        let local_val = local_sum.get()
+        let slot = graphics.shaders.local_u32(prefix.load(lane).sub(local_val))
+        let i2 = graphics.shaders.begin_for(first, end, 0xffffffffu32)
+            let cnt = tiles.load(cu(4u32).add(i2))
+            graphics.shaders.begin_if(cnt.eq(cu(0u32)).not())
+                let q = point_of(i2, dims)
+                let packed = q.x.bit_or(q.y.shl(cu(8u32))).bit_or(q.z.shl(cu(16u32)))
+                let at = cu(4u32).add(n).add(slot.get())
+                tiles.store(at, packed)
+                slot.set(slot.get().add(cu(1u32)))
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        graphics.shaders.begin_if(lane.eq(cu(0u32)))
+            let size = prefix.load(cu(127u32))
+            tiles.store(cu(0u32), size)
+            tiles.store(cu(1u32), n)
+            let k = graphics.shaders.begin_for(cu(0u32), cu(4u32), 4u32)
+                let groups = size.mul(cu(512u32).shr(cu(3u32).mul(k))).add(cu(127u32)).div(cu(128u32))
+                let a4 = k.mul(cu(4u32))
+                args.store(a4, groups.min(cu(65535u32)))
+                let gy = groups.add(cu(65534u32)).div(cu(65535u32)).max(cu(1u32))
+                args.store(a4.add(cu(1u32)), gy)
+                args.store(a4.add(cu(2u32)), cu(1u32))
+            graphics.shaders.end_for()
+            args.store(cu(20u32), cu(1u32))
+            args.store(cu(21u32), cu(1u32))
+            args.store(cu(22u32), cu(1u32))
+            args.store(cu(16u32), args.load(cu(0u32)))
+            args.store(cu(17u32), args.load(cu(1u32)))
+            args.store(cu(18u32), cu(1u32))
+            state.store(cu(12u32), cu(0u32))
+            state.store(cu(13u32), cu(0u32))
+            state.store(cu(14u32), cu(0u32))
+            state.store(cu(15u32), cu(0u32))
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.schedule")?
+    }
+}
+
+priv fn program_coarsen() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let k = ba_fluid_gpu.kc.flat_id(128u32)
+        let next_xyz = lvl_next_xyz()
+        let d = lvl_fine_xyz()
+        let fine_w = lvl_fine_w()
+        let next_w = lvl_next_w()
+        let cfg_x = lvl_cfg_x()
+        let cfg_y = lvl_cfg_y()
+        let cfg_w = lvl_cfg_w()
+        let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+        let graph = graphics.shaders.rw_buffer_f32(SLOT_GRAPH)
+        let lin = linear_transfer()
+        graphics.shaders.return_if(k.ge(cell_count(next_xyz)))
+        let parent = point_of(k, next_xyz)
+        let t = strides_of(d)
+        work.store(next_w.add(k), cf(0.0f32))
+        work.store(cfg_y.add(next_w).add(k), cf(0.0f32))
+        let empty = graphics.shaders.local_bool(cb(false))
+        graphics.shaders.begin_if(cfg_w.lt(cu(3u32)))
+            let sh = cu(2u32).sub(cfg_w)
+            let tile = graphics.shaders.uvec3(parent.x.shr(sh), parent.y.shr(sh), parent.z.shr(sh))
+            let scale = cu(8u32).shr(cfg_w)
+            let addv = scale.sub(cu(1u32))
+            let dims = graphics.shaders.uvec3(
+                d.x.add(addv).div(scale),
+                d.y.add(addv).div(scale),
+                d.z.add(addv).div(scale),
+            )
+            let tiles = graphics.shaders.rw_buffer_u32(SLOT_TILES)
+            let tidy = index_of(tile, dims)
+            empty.set(tiles.load(cu(4u32).add(tidy)).eq(cu(0u32)))
+        graphics.shaders.end_if()
+        let gbase = next_w.sub(cfg_x).add(k)
+        graphics.shaders.begin_if(empty.get())
+            let z4 = graphics.shaders.vec4(cf(0.0f32), cf(0.0f32), cf(0.0f32), cf(0.0f32))
+            ba_fluid_gpu.kc.rw_f_store_v4(graph, gbase, z4)
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let boundary = graphics.shaders.local_f32(cf(0.0f32))
+        let diag = graphics.shaders.local_f32(cf(0.0f32))
+        let edges = ba_fluid_gpu.kc.lv3(graphics.shaders.splat(cf(0.0f32)))
+        let j = graphics.shaders.begin_for(cu(0u32), cu(8u32), 8u32)
+            let q = child_of(parent, j)
+            graphics.shaders.begin_if(any_ge(q, d).not())
+                let i = index_of(q, d)
+                let a = row_of(i, q)
+                let adiag: graphics.shaders.Scalar = a.diag
+                let lo_v: graphics.shaders.Vec3 = a.lo
+                let hi_v: graphics.shaders.Vec3 = a.hi
+                graphics.shaders.begin_if(lin)
+                    let dotv = lo_v.add(hi_v).dot(graphics.shaders.splat(cf(1.0f32)))
+                    let dsum = adiag.sub(dotv).max(cf(0.0f32))
+                    boundary.set(boundary.get().add(dsum))
+                graphics.shaders.end_if()
+                diag.set(diag.get().add(adiag))
+                let axis = graphics.shaders.begin_for(cu(0u32), cu(3u32), 3u32)
+                    let qa = ba_fluid_gpu.kc.uvec3_at(q, axis)
+                    let da = ba_fluid_gpu.kc.uvec3_at(d, axis)
+                    let ta = ba_fluid_gpu.kc.uvec3_at(t, axis)
+                    graphics.shaders.begin_if(qa.add(cu(1u32)).lt(da))
+                        let skip = graphics.shaders.local_bool(cb(false))
+                        graphics.shaders.begin_if(fine_w.eq(cu(0u32)))
+                            let sz = stencil_z(i.add(ta))
+                            skip.set(sz.eq(cu(0u32)))
+                        graphics.shaders.end_if()
+                        graphics.shaders.begin_if(skip.get().not())
+                            let ha = ba_fluid_gpu.kc.vec3_at(hi_v, axis)
+                            graphics.shaders.begin_if(qa.bit_and(cu(1u32)).eq(cu(0u32)))
+                                diag.set(diag.get().sub(cf(2.0f32).mul(ha)))
+                            graphics.shaders.begin_else()
+                                let cur_e = ba_fluid_gpu.kc.vec3_at(edges.get(), axis)
+                                edges.set(ba_fluid_gpu.kc.vec3_set(edges.get(), axis, cur_e.add(ha)))
+                            graphics.shaders.end_if()
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_for()
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        graphics.shaders.begin_if(lin)
+            edges.set(edges.get().scale(0.5f32))
+            diag.set(cf(0.5f32).mul(diag.get()).add(boundary.get().div(cf(6.0f32))))
+        graphics.shaders.end_if()
+        let ed: graphics.shaders.Vec3 = edges.get()
+        let dg: graphics.shaders.Scalar = diag.get().max(cf(0.0f32))
+        let gv = graphics.shaders.vec4(ed.x, ed.y, ed.z, dg)
+        ba_fluid_gpu.kc.rw_f_store_v4(graph, gbase, gv)
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.coarsen")?
+    }
+}
+
+priv fn program_residual() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let thread = ba_fluid_gpu.kc.flat_id(128u32)
+        let lane = graphics.shaders.local_index()
+        let scratch = graphics.shaders.shared_f32(512u32)
+        let i = current_cell(thread)
+        let cfg_x = lvl_cfg_x()
+        let cfg_y = lvl_cfg_y()
+        let fine = lvl_fine_xyz()
+        let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+        let pres = graphics.shaders.rw_buffer_f32(SLOT_PRESSURE)
+        let comp = graphics.shaders.rw_buffer_u32(SLOT_COMPONENTS)
+        let v = ba_fluid_gpu.kc.lv4(graphics.shaders.vec4(cf(0.0f32), cf(0.0f32), cf(0.0f32), cf(1.0e30f32)))
+        graphics.shaders.begin_if(i.lt(cfg_x))
+            let sx = stencil_x(i)
+            let sz = stencil_z(i)
+            let sw = stencil_w(i)
+            let q = point_of(i, fine)
+            let a = row_of(i, q)
+            let adiag: graphics.shaders.Scalar = a.diag
+            graphics.shaders.begin_if(sz.eq(cu(0u32)).not())
+                let nb = neighbors_of(a, q, i, cu(0xffffffffu32))
+                let r = nb.sub(adiag.mul(pres.load(i))).sub(sw.as_f32())
+                let idxf = cu(0x40000000u32).bit_or(i).as_f32()
+                let signf = sx.shr(cu(31u32)).to_f32()
+                v.set(graphics.shaders.vec4(r, cf(1.0f32), signf, idxf))
+            graphics.shaders.end_if()
+            let cond = sx.shr(cu(31u32)).eq(cu(1u32))
+            let label = ba_fluid_gpu.kc.wsel_u(i.add(cu(1u32)), cu(0u32), cond)
+            let cbase = i.mul(cu(3u32))
+            comp.atomic_store(cbase, label)
+            comp.atomic_store(cbase.add(cu(1u32)), cu(0u32))
+            comp.atomic_store(cbase.add(cu(2u32)), cu(0u32))
+            let vv: graphics.shaders.Vec4 = v.get()
+            work.store(i, vv.x)
+            work.store(cfg_y.add(i), cf(0.0f32))
+            work.store(cfg_y.mul(cu(2u32)).add(i), vv.x)
+        graphics.shaders.end_if()
+        partial_vec(v.get(), thread, lane, scratch)
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.residual")?
+    }
+}
+
+priv fn program_link_components() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = current_cell(ba_fluid_gpu.kc.flat_id(128u32))
+        let cfg_x = lvl_cfg_x()
+        let fine = lvl_fine_xyz()
+        graphics.shaders.return_if(i.ge(cfg_x))
+        graphics.shaders.return_if(stencil_z(i).eq(cu(0u32)))
+        let t = strides_of(fine)
+        let plus = weights(stencil_y(i))
+        let k = graphics.shaders.begin_for(cu(0u32), cu(3u32), 3u32)
+            let pk = ba_fluid_gpu.kc.vec3_at(plus, k)
+            graphics.shaders.begin_if(pk.gt(cf(0.0f32)))
+                let tk = ba_fluid_gpu.kc.uvec3_at(t, k)
+                connect_cells(i.add(cu(1u32)), i.add(cu(1u32)).add(tk))
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.link_components")?
+    }
+}
+
+priv fn program_component_source() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = current_cell(ba_fluid_gpu.kc.flat_id(128u32))
+        let cfg_x = lvl_cfg_x()
+        graphics.shaders.return_if(i.ge(cfg_x))
+        graphics.shaders.return_if(stencil_z(i).eq(cu(0u32)))
+        let comp = graphics.shaders.rw_buffer_u32(SLOT_COMPONENTS)
+        let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+        let label = root_of(i.add(cu(1u32)))
+        comp.atomic_store(i.mul(cu(3u32)), label)
+        graphics.shaders.return_if(label.eq(cu(0u32)))
+        let slot = label.sub(cu(1u32)).mul(cu(3u32))
+        let delta = work.load(i).sub(work.load(label.sub(cu(1u32))))
+        let _ = comp.atomic_add(slot.add(cu(1u32)), cu(1u32))
+        graphics.shaders.return_if(delta.eq(cf(0.0f32)))
+        let _ = comp.atomic_or(slot.add(cu(1u32)), cu(0x80000000u32))
+        let bits = graphics.shaders.local_u32(comp.atomic_load(slot.add(cu(2u32))))
+        graphics.shaders.begin_compute_loop(0xffffffffu32)
+            let bv = bits.get()
+            let nextv = bv.as_f32().add(delta).as_uint()
+            let r = comp.atomic_compare_exchange_weak(slot.add(cu(2u32)), bv, nextv)
+            graphics.shaders.break_if(r.exchanged)
+            bits.set(r.old)
+        graphics.shaders.end_compute_loop()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.component_source")?
+    }
+}
+
+priv fn program_compatibility() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let lane = graphics.shaders.local_index()
+        let scratch = graphics.shaders.shared_f32(512u32)
+        let v = total_sum(lane, scratch)
+        let st = graphics.shaders.rw_buffer_u32(SLOT_STATE)
+        graphics.shaders.begin_if(lane.eq(cu(0u32)))
+            let sealed = v.y.gt(cf(0.0f32)).and(v.z.eq(cf(0.0f32)))
+            let ratio = v.x.div(v.y.max(cf(1.0f32)))
+            let m0 = ba_fluid_gpu.kc.wsel_f(cf(0.0f32), ratio, sealed)
+            let m1 = ba_fluid_gpu.kc.wsel_f(cf(0.0f32), v.w, sealed)
+            let inv = cf(1.0f32).div(v.y.max(cf(1.0f32)))
+            let m3 = ba_fluid_gpu.kc.wsel_f(cf(0.0f32), inv, sealed)
+            let r0 = graphics.shaders.vec4(m0, m1, cf(0.0f32), cf(0.0f32))
+            let r1 = graphics.shaders.vec4(cf(0.0f32), cf(0.0f32), cf(0.0f32), m3)
+            ba_fluid_gpu.kc.rw_u_store_v4f(st, cu(0u32), r0)
+            ba_fluid_gpu.kc.rw_u_store_v4f(st, cu(1u32), r1)
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.compatibility")?
+    }
+}
+
+priv fn program_component_mode() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let st = graphics.shaders.rw_buffer_u32(SLOT_STATE)
+        let z4 = graphics.shaders.vec4(cf(0.0f32), cf(0.0f32), cf(0.0f32), cf(0.0f32))
+        ba_fluid_gpu.kc.rw_u_store_v4f(st, cu(0u32), z4)
+        ba_fluid_gpu.kc.rw_u_store_v4f(st, cu(1u32), z4)
+        st.store(cu(13u32), cf(1.0f32).as_uint())
+        ba_fluid_gpu.kc.finish_checked(1u32, 1u32, 1u32, "mgpcg.component_mode")?
+    }
+}
+
+priv fn program_balance() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = current_cell(ba_fluid_gpu.kc.flat_id(128u32))
+        let cfg_x = lvl_cfg_x()
+        let cfg_y = lvl_cfg_y()
+        graphics.shaders.return_if(i.ge(cfg_x))
+        graphics.shaders.return_if(stencil_z(i).eq(cu(0u32)))
+        let st = graphics.shaders.rw_buffer_u32(SLOT_STATE)
+        let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+        let comp = graphics.shaders.rw_buffer_u32(SLOT_COMPONENTS)
+        let sys = st.load(cu(13u32)).as_f32()
+        graphics.shaders.begin_if(sys.eq(cf(0.0f32)))
+            work.store(i, work.load(i).sub(st.load(cu(0u32)).as_f32()))
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let label = comp.atomic_load(i.mul(cu(3u32)))
+        graphics.shaders.return_if(label.eq(cu(0u32)))
+        let slot = label.sub(cu(1u32)).mul(cu(3u32))
+        let n = comp.atomic_load(slot.add(cu(1u32))).bit_and(cu(0x7fffffffu32))
+        let mean = comp.atomic_load(slot.add(cu(2u32))).as_f32().div(n.to_f32())
+        let r = work.load(i).sub(work.load(cfg_y.mul(cu(2u32)).add(label).sub(cu(1u32))))
+        let cond = label.eq(i.add(cu(1u32)))
+        let val = ba_fluid_gpu.kc.wsel_f(r.sub(mean), cf(0.0f32), cond)
+        work.store(i, val)
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.balance")?
+    }
+}
+
+priv fn program_red() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = current_cell(ba_fluid_gpu.kc.flat_id(128u32))
+        relax_cell(i, cu(0u32))
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.red")?
+    }
+}
+
+priv fn program_presmooth() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = current_cell(ba_fluid_gpu.kc.flat_id(128u32))
+        let d = lvl_fine_xyz()
+        let fw = lvl_fine_w()
+        let cfg_y = lvl_cfg_y()
+        let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+        graphics.shaders.return_if(i.ge(cell_count(d)))
+        let q = point_of(i, d)
+        let off = cfg_y.add(fw)
+        let parity = q.x.add(q.y).add(q.z).bit_and(cu(1u32))
+        graphics.shaders.begin_if(parity.eq(cu(0u32)))
+            work.store(off.add(i), red_rhs(i))
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let a = row_of(i, q)
+        let adiag: graphics.shaders.Scalar = a.diag
+        graphics.shaders.return_if(adiag.le(cf(0.0f32)))
+        let lox: graphics.shaders.Scalar = a.lo.x
+        let loy: graphics.shaders.Scalar = a.lo.y
+        let loz: graphics.shaders.Scalar = a.lo.z
+        let hix: graphics.shaders.Scalar = a.hi.x
+        let hiy: graphics.shaders.Scalar = a.hi.y
+        let hiz: graphics.shaders.Scalar = a.hi.z
+        let t = strides_of(d)
+        let v = graphics.shaders.local_f32(cf(0.0f32))
+        graphics.shaders.begin_if(q.x.gt(cu(0u32)))
+            v.set(v.get().add(lox.mul(red_rhs(i.sub(cu(1u32))))))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(q.y.gt(cu(0u32)))
+            v.set(v.get().add(loy.mul(red_rhs(i.sub(t.y)))))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(q.z.gt(cu(0u32)))
+            v.set(v.get().add(loz.mul(red_rhs(i.sub(t.z)))))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(q.x.add(cu(1u32)).lt(d.x))
+            v.set(v.get().add(hix.mul(red_rhs(i.add(cu(1u32))))))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(q.y.add(cu(1u32)).lt(d.y))
+            v.set(v.get().add(hiy.mul(red_rhs(i.add(t.y)))))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(q.z.add(cu(1u32)).lt(d.z))
+            v.set(v.get().add(hiz.mul(red_rhs(i.add(t.z)))))
+        graphics.shaders.end_if()
+        let val = work.load(fw.add(i)).add(v.get()).div(adiag)
+        work.store(off.add(i), val)
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.presmooth")?
+    }
+}
+
+priv fn program_black() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = current_cell(ba_fluid_gpu.kc.flat_id(128u32))
+        relax_cell(i, cu(1u32))
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.black")?
+    }
+}
+
+priv fn program_restrict_residual() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let k = next_cell(ba_fluid_gpu.kc.flat_id(128u32))
+        let next_xyz = lvl_next_xyz()
+        let d = lvl_fine_xyz()
+        let fw = lvl_fine_w()
+        let next_w = lvl_next_w()
+        let cfg_x = lvl_cfg_x()
+        let cfg_y = lvl_cfg_y()
+        let graph = graphics.shaders.rw_buffer_f32(SLOT_GRAPH)
+        let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+        let lin = linear_transfer()
+        graphics.shaders.return_if(k.ge(cell_count(next_xyz)))
+        let gi = next_w.sub(cfg_x).add(k)
+        let gdiag = graph.load(gi.mul(cu(4u32)).add(cu(3u32)))
+        graphics.shaders.begin_if(gdiag.le(cf(0.0f32)))
+            work.store(next_w.add(k), cf(0.0f32))
+            work.store(cfg_y.add(next_w).add(k), cf(0.0f32))
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let parent = point_of(k, next_xyz)
+        let off = cfg_y.add(fw)
+        let r = graphics.shaders.local_f32(cf(0.0f32))
+        let jcount = ba_fluid_gpu.kc.wsel_u(cu(4u32), cu(32u32), lin)
+        let j = graphics.shaders.begin_for(cu(0u32), jcount, 0xffffffffu32)
+            let jc = j.shl(cu(1u32)).bit_or(j.bit_xor(j.shr(cu(1u32))).bit_and(cu(1u32)))
+            let qc = child_of(parent, jc)
+            let qt = tap_of(parent, j)
+            let q = ba_fluid_gpu.kc.select_uvec3(lin, qt, qc)
+            graphics.shaders.begin_if(any_ge(q, d).not())
+                let i = index_of(q, d)
+                let a = row_of(i, q)
+                let adiag: graphics.shaders.Scalar = a.diag
+                graphics.shaders.begin_if(adiag.gt(cf(0.0f32)))
+                    let ax = neighbors_of(a, q, i, off)
+                    graphics.shaders.begin_if(lin)
+                        let wv = weight_tri(q, parent, next_xyz)
+                        let inner = work.load(fw.add(i)).add(ax).sub(adiag.mul(work.load(off.add(i))))
+                        r.set(r.get().add(wv.mul(inner)))
+                    graphics.shaders.begin_else()
+                        r.set(r.get().add(ax))
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        work.store(next_w.add(k), r.get())
+        work.store(cfg_y.add(next_w).add(k), cf(0.0f32))
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.restrict_residual")?
+    }
+}
+
+priv fn program_prolong() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = current_cell(ba_fluid_gpu.kc.flat_id(128u32))
+        let d = lvl_fine_xyz()
+        let next_xyz = lvl_next_xyz()
+        let fw = lvl_fine_w()
+        let next_w = lvl_next_w()
+        let cfg_y = lvl_cfg_y()
+        let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+        let lin = linear_transfer()
+        graphics.shaders.return_if(i.ge(cell_count(d)))
+        let q = point_of(i, d)
+        let even = q.x.add(q.y).add(q.z).bit_and(cu(1u32)).eq(cu(0u32))
+        graphics.shaders.begin_if(even)
+            let a = row_of(i, q)
+            let adiag: graphics.shaders.Scalar = a.diag
+            graphics.shaders.begin_if(adiag.gt(cf(0.0f32)))
+                let qh = graphics.shaders.uvec3(q.x.div(cu(2u32)), q.y.div(cu(2u32)), q.z.div(cu(2u32)))
+                let j = index_of(qh, next_xyz)
+                let off = cfg_y.add(next_w)
+                let dst = cfg_y.add(fw).add(i)
+                graphics.shaders.begin_if(lin)
+                    let iv = interp_value(q, next_xyz, off)
+                    work.store(dst, work.load(dst).add(iv))
+                graphics.shaders.begin_else()
+                    work.store(dst, work.load(dst).add(work.load(off.add(j))))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.prolong")?
+    }
+}
+
+priv fn program_dot_rz() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let thread = ba_fluid_gpu.kc.flat_id(128u32)
+        let lane = graphics.shaders.local_index()
+        let scratch = graphics.shaders.shared_f32(512u32)
+        let i = current_cell(thread)
+        let cfg_x = lvl_cfg_x()
+        let cfg_y = lvl_cfg_y()
+        let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+        let v = ba_fluid_gpu.kc.lv4(graphics.shaders.vec4(cf(0.0f32), cf(0.0f32), cf(0.0f32), cf(0.0f32)))
+        graphics.shaders.begin_if(i.lt(cfg_x))
+            relax_cell(i, cu(0u32))
+            let r = work.load(i)
+            let z = work.load(cfg_y.add(i))
+            v.set(graphics.shaders.vec4(r.mul(z), r, z, cf(0.0f32)))
+        graphics.shaders.end_if()
+        partial_vec(v.get(), thread, lane, scratch)
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.dot_rz")?
+    }
+}
+
+priv fn program_beta() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let lane = graphics.shaders.local_index()
+        let scratch = graphics.shaders.shared_f32(512u32)
+        let v = total_sum(lane, scratch)
+        let st = graphics.shaders.rw_buffer_u32(SLOT_STATE)
+        let args = graphics.shaders.rw_buffer_u32(SLOT_ARGS)
+        let rho_eps = relative_rho()
+        graphics.shaders.begin_if(lane.eq(cu(0u32)))
+            let st3x = st.load(cu(12u32)).as_f32()
+            graphics.shaders.begin_if(st3x.eq(cf(0.0f32)))
+                let s1w = st.load(cu(7u32)).as_f32()
+                let mx = v.y.mul(s1w)
+                let my = v.z.mul(s1w)
+                let means_v = graphics.shaders.vec4(mx, my, cf(0.0f32), cf(0.0f32))
+                ba_fluid_gpu.kc.rw_u_store_v4f(st, cu(2u32), means_v)
+                let rho = v.x.sub(mx.mul(v.z))
+                let old = st.load(cu(3u32)).as_f32()
+                let oldz = st.load(cu(2u32)).as_f32()
+                let initial = oldz.max(rho)
+                let active = ba_fluid_gpu.kc.wsel_f(cf(0.0f32), rho, rho.gt(initial.mul(rho_eps)))
+                graphics.shaders.begin_if(active.eq(cf(0.0f32)))
+                    st.store(cu(12u32), cf(1.0f32).as_uint())
+                    args.store(cu(20u32), cu(0u32))
+                    args.store(cu(0u32), cu(0u32))
+                    args.store(cu(4u32), cu(0u32))
+                    args.store(cu(8u32), cu(0u32))
+                    args.store(cu(12u32), cu(0u32))
+                graphics.shaders.end_if()
+                st.store(cu(2u32), initial.as_uint())
+                st.store(cu(3u32), active.as_uint())
+                let denom = old.max(cf(1.0e-30f32))
+                let bval = ba_fluid_gpu.kc.wsel_f(cf(0.0f32), active.div(denom), old.gt(cf(0.0f32)))
+                st.store(cu(4u32), bval.as_uint())
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.beta")?
+    }
+}
+
+priv fn program_direction() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = current_cell(ba_fluid_gpu.kc.flat_id(128u32))
+        let cfg_x = lvl_cfg_x()
+        let cfg_y = lvl_cfg_y()
+        let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+        let st = graphics.shaders.rw_buffer_u32(SLOT_STATE)
+        graphics.shaders.begin_if(i.lt(cfg_x))
+            let sz = stencil_z(i)
+            graphics.shaders.begin_if(sz.eq(cu(0u32)).not())
+                let p = cfg_y.mul(cu(2u32)).add(i)
+                let s1x = st.load(cu(4u32)).as_f32()
+                let s2y = st.load(cu(9u32)).as_f32()
+                let raw = work.load(cfg_y.add(i)).sub(s2y).add(s1x.mul(work.load(p)))
+                let cond = constrained(i)
+                let val = ba_fluid_gpu.kc.wsel_f(raw, cf(0.0f32), cond)
+                work.store(p, val)
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.direction")?
+    }
+}
+
+priv fn program_apply_matrix() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let thread = ba_fluid_gpu.kc.flat_id(128u32)
+        let lane = graphics.shaders.local_index()
+        let scratch = graphics.shaders.shared_f32(512u32)
+        let i = current_cell(thread)
+        let cfg_x = lvl_cfg_x()
+        let cfg_y = lvl_cfg_y()
+        let fine = lvl_fine_xyz()
+        let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+        let v = graphics.shaders.local_f32(cf(0.0f32))
+        graphics.shaders.begin_if(i.lt(cfg_x))
+            let sz = stencil_z(i)
+            graphics.shaders.begin_if(sz.eq(cu(0u32)).not())
+                let q = point_of(i, fine)
+                let a = row_of(i, q)
+                let adiag: graphics.shaders.Scalar = a.diag
+                let off = cfg_y.mul(cu(2u32))
+                let pval = work.load(off.add(i))
+                let nb = neighbors_of(a, q, i, off)
+                let ap = adiag.mul(pval).sub(nb)
+                work.store(off.add(cfg_x).add(i), ap)
+                v.set(pval.mul(ap))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        partial_vec(graphics.shaders.splat4(v.get()), thread, lane, scratch)
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.apply_matrix")?
+    }
+}
+
+priv fn program_alpha() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let lane = graphics.shaders.local_index()
+        let scratch = graphics.shaders.shared_f32(512u32)
+        let tot = total_sum(lane, scratch)
+        let st = graphics.shaders.rw_buffer_u32(SLOT_STATE)
+        graphics.shaders.begin_if(lane.eq(cu(0u32)))
+            let st3x = st.load(cu(12u32)).as_f32()
+            graphics.shaders.begin_if(st3x.eq(cf(0.0f32)))
+                let pap = tot.x
+                let oldrho = st.load(cu(3u32)).as_f32()
+                let ratio = oldrho.div(pap.max(cf(1.0e-30f32)))
+                let aval = ba_fluid_gpu.kc.wsel_f(cf(0.0f32), ratio, pap.gt(cf(0.0f32)))
+                st.store(cu(5u32), aval.as_uint())
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.alpha")?
+    }
+}
+
+priv fn program_update() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = current_cell(ba_fluid_gpu.kc.flat_id(128u32))
+        let cfg_x = lvl_cfg_x()
+        let cfg_y = lvl_cfg_y()
+        graphics.shaders.return_if(i.ge(cfg_x))
+        graphics.shaders.return_if(stencil_z(i).eq(cu(0u32)))
+        let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+        let pres = graphics.shaders.rw_buffer_f32(SLOT_PRESSURE)
+        let st = graphics.shaders.rw_buffer_u32(SLOT_STATE)
+        let p = cfg_y.mul(cu(2u32)).add(i)
+        let s1y = st.load(cu(5u32)).as_f32()
+        let s2x = st.load(cu(8u32)).as_f32()
+        pres.store(i, pres.load(i).add(s1y.mul(work.load(p))))
+        let raw = work.load(i).sub(s2x).sub(s1y.mul(work.load(p.add(cfg_x))))
+        let cond = pinned(i)
+        let val = ba_fluid_gpu.kc.wsel_f(raw, cf(0.0f32), cond)
+        work.store(i, val)
+        work.store(cfg_y.add(i), cf(0.0f32))
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.update")?
+    }
+}
+
+priv fn program_component_gauge() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = active_index(ba_fluid_gpu.kc.flat_id(128u32), cu(0u32), lvl_fine_xyz())
+        let cfg_x = lvl_cfg_x()
+        let pres = graphics.shaders.rw_buffer_f32(SLOT_PRESSURE)
+        let comp = graphics.shaders.rw_buffer_u32(SLOT_COMPONENTS)
+        graphics.shaders.begin_if(i.lt(cfg_x))
+            let sz = stencil_z(i)
+            graphics.shaders.begin_if(sz.eq(cu(0u32)).not())
+                graphics.shaders.begin_if(pinned(i))
+                    comp.atomic_store(i.mul(cu(3u32)).add(cu(2u32)), pres.load(i).as_uint())
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.component_gauge")?
+    }
+}
+
+priv fn program_read_gauge() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let st = graphics.shaders.rw_buffer_u32(SLOT_STATE)
+        let pres = graphics.shaders.rw_buffer_f32(SLOT_PRESSURE)
+        let sy_bits = st.load(cu(1u32))
+        graphics.shaders.begin_if(sy_bits.as_f32().eq(cf(0.0f32)).not())
+            let idx = sy_bits.bit_and(cu(0x3fffffffu32))
+            st.store(cu(6u32), pres.load(idx).as_uint())
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(1u32, 1u32, 1u32, "mgpcg.read_gauge")?
+    }
+}
+
+priv fn program_pin_gauge() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = active_index(ba_fluid_gpu.kc.flat_id(128u32), cu(0u32), lvl_fine_xyz())
+        let cfg_x = lvl_cfg_x()
+        let st = graphics.shaders.rw_buffer_u32(SLOT_STATE)
+        let comp = graphics.shaders.rw_buffer_u32(SLOT_COMPONENTS)
+        let pres = graphics.shaders.rw_buffer_f32(SLOT_PRESSURE)
+        graphics.shaders.begin_if(i.lt(cfg_x))
+            let sz = stencil_z(i)
+            graphics.shaders.begin_if(sz.eq(cu(0u32)).not())
+                let gauge = graphics.shaders.local_f32(st.load(cu(6u32)).as_f32())
+                let sys = st.load(cu(13u32)).as_f32()
+                graphics.shaders.begin_if(sys.eq(cf(0.0f32)).not())
+                    let label = comp.atomic_load(i.mul(cu(3u32)))
+                    graphics.shaders.begin_if(label.eq(cu(0u32)).not())
+                        gauge.set(comp.atomic_load(label.sub(cu(1u32)).mul(cu(3u32)).add(cu(2u32))).as_f32())
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+                let val = pres.load(i).sub(gauge.get()).clamp(cf(-1.0e7f32), cf(1.0e7f32))
+                pres.store(i, val)
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mgpcg.pin_gauge")?
+    }
+}
+
+priv fn program_coarse_cycle() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let lane = graphics.shaders.local_index()
+        let corr = graphics.shaders.shared_f32(4096u32)
+        let d0 = lvl_fine_xyz()
+        let o0 = lvl_fine_w()
+        let d1 = ceil_div2(d0)
+        let d2 = ceil_div2(d1)
+        let o1 = o0.add(cell_count(d0))
+        let o2 = o1.add(cell_count(d1))
+        let four = graphics.shaders.uvec3(cu(4u32), cu(4u32), cu(4u32))
+        let first = any_gt(d0, four)
+        let second = any_gt(d1, four)
+        initialize_shared(d0, o0, lane, corr)
+        graphics.shaders.begin_uniform_if(first)
+            descend_shared(d0, o0, lane, corr)
+            initialize_shared(d1, o1, lane, corr)
+        graphics.shaders.end_if()
+        graphics.shaders.begin_uniform_if(second)
+            descend_shared(d1, o1, lane, corr)
+            initialize_shared(d2, o2, lane, corr)
+        graphics.shaders.end_if()
+        let inner_d = ba_fluid_gpu.kc.select_uvec3(first, d1, d0)
+        let d = ba_fluid_gpu.kc.select_uvec3(second, d2, inner_d)
+        let inner_o = ba_fluid_gpu.kc.wsel_u(o0, o1, first)
+        let off = ba_fluid_gpu.kc.wsel_u(inner_o, o2, second)
+        smooth_shared(d, off, lane, cu(0u32), corr)
+        smooth_shared(d, off, lane, cu(1u32), corr)
+        smooth_shared(d, off, lane, cu(0u32), corr)
+        smooth_shared(d, off, lane, cu(1u32), corr)
+        smooth_shared(d, off, lane, cu(0u32), corr)
+        graphics.shaders.begin_uniform_if(second)
+            ascend_shared(d1, o1, d2, o2, lane, corr)
+        graphics.shaders.end_if()
+        graphics.shaders.begin_uniform_if(first)
+            ascend_shared(d0, o0, d1, o1, lane, corr)
+        graphics.shaders.end_if()
+        let work = graphics.shaders.rw_buffer_f32(SLOT_WORK)
+        let cfg_y = lvl_cfg_y()
+        let n0 = cell_count(d0)
+        let i = graphics.shaders.local_u32(lane)
+        graphics.shaders.begin_compute_loop(0xffffffffu32)
+            let iv = i.get()
+            graphics.shaders.break_if(iv.ge(n0))
+            work.store(cfg_y.add(o0).add(iv), corr.load(iv))
+            i.set(iv.add(cu(256u32)))
+        graphics.shaders.end_compute_loop()
+        ba_fluid_gpu.kc.finish_checked(256u32, 1u32, 1u32, "mgpcg.coarse_cycle")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public exports
+// ---------------------------------------------------------------------------
+
+pub fn kernel_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("schedule")
+    out.push("coarsen")
+    out.push("residual")
+    out.push("link_components")
+    out.push("component_source")
+    out.push("compatibility")
+    out.push("component_mode")
+    out.push("balance")
+    out.push("red")
+    out.push("presmooth")
+    out.push("black")
+    out.push("restrict_residual")
+    out.push("prolong")
+    out.push("dot_rz")
+    out.push("beta")
+    out.push("direction")
+    out.push("apply_matrix")
+    out.push("alpha")
+    out.push("update")
+    out.push("component_gauge")
+    out.push("read_gauge")
+    out.push("pin_gauge")
+    out.push("coarse_cycle")
+    move out
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "schedule" {
+        let p = program_schedule()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "schedule", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "coarsen" {
+        let p = program_coarsen()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "coarsen", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "residual" {
+        let p = program_residual()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "residual", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "link_components" {
+        let p = program_link_components()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "link_components", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "component_source" {
+        let p = program_component_source()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "component_source", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "compatibility" {
+        let p = program_compatibility()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "compatibility", param_words: PARAM_WORDS_COMPATIBILITY, program: p })
+    }
+    if name == "component_mode" {
+        let p = program_component_mode()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "component_mode", param_words: PARAM_WORDS_COMPONENT_MODE, program: p })
+    }
+    if name == "balance" {
+        let p = program_balance()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "balance", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "red" {
+        let p = program_red()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "red", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "presmooth" {
+        let p = program_presmooth()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "presmooth", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "black" {
+        let p = program_black()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "black", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "restrict_residual" {
+        let p = program_restrict_residual()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "restrict_residual", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "prolong" {
+        let p = program_prolong()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "prolong", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "dot_rz" {
+        let p = program_dot_rz()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "dot_rz", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "beta" {
+        let p = program_beta()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "beta", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "direction" {
+        let p = program_direction()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "direction", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "apply_matrix" {
+        let p = program_apply_matrix()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "apply_matrix", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "alpha" {
+        let p = program_alpha()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "alpha", param_words: PARAM_WORDS_ALPHA, program: p })
+    }
+    if name == "update" {
+        let p = program_update()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "update", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "component_gauge" {
+        let p = program_component_gauge()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "component_gauge", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "read_gauge" {
+        let p = program_read_gauge()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "read_gauge", param_words: PARAM_WORDS_READ_GAUGE, program: p })
+    }
+    if name == "pin_gauge" {
+        let p = program_pin_gauge()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "pin_gauge", param_words: PARAM_WORDS, program: p })
+    }
+    if name == "coarse_cycle" {
+        let p = program_coarse_cycle()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "mgpcg", name: "coarse_cycle", param_words: PARAM_WORDS, program: p })
+    }
+    .None
+}

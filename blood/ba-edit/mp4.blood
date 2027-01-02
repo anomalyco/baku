@@ -1,0 +1,807 @@
+namespace ba_edit.mp4
+
+// Timing and sample index of the MP4 ba-edit writes: one faststart, nonfragmented
+// render.sequence movie with an avc1 or hvc1 picture without B frames and one continuous stereo
+// AAC track at 48 kHz. The movie timescale is 48,000, so an edit list counts samples. Only
+// boxes are read: mdat is seeked over and moov is bounded. This is not a decoder.
+
+/// What the movie's own sample tables and edit lists say.
+@derive(Eq, Show)
+pub struct Timing {
+    pub movie_timescale: u32
+    pub video_timescale: u32
+    pub frame_delta: u32
+    pub frames: u32
+    pub keyframes: Vec<u32>
+    pub audio_samples: u64
+    pub priming: u32
+    pub codec: str
+    pub size: [u32; 2]
+    pub audio_timescale: u32
+    pub audio_media_samples: u64
+    pub audio_padding: u64
+}
+
+pub fn Timing.to_json(t: Timing) -> std.json.Value {
+    let kfs = Vec.with_capacity<std.json.Value>(t.keyframes.len())
+    for k in t.keyframes {
+        kfs.push(ba_edit.j_u32(k))
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(12u64)
+    pairs.push(("movie_timescale", ba_edit.j_u32(t.movie_timescale)))
+    pairs.push(("video_timescale", ba_edit.j_u32(t.video_timescale)))
+    pairs.push(("frame_delta", ba_edit.j_u32(t.frame_delta)))
+    pairs.push(("frames", ba_edit.j_u32(t.frames)))
+    pairs.push(("keyframes", ba_edit.j_arr(move kfs)))
+    pairs.push(("audio_samples", ba_edit.j_u64(t.audio_samples)))
+    pairs.push(("priming", ba_edit.j_u32(t.priming)))
+    pairs.push(("codec", ba_edit.j_str(t.codec)))
+    pairs.push(("size", ba_edit.j_u32_pair(t.size)))
+    pairs.push(("audio_timescale", ba_edit.j_u32(t.audio_timescale)))
+    pairs.push(("audio_media_samples", ba_edit.j_u64(t.audio_media_samples)))
+    pairs.push(("audio_padding", ba_edit.j_u64(t.audio_padding)))
+    ba_edit.j_obj(move pairs)
+}
+
+@derive(Copy, Eq)
+priv struct Mp4Box {
+    kind: [u8; 4]
+    at: u64
+    len: u64
+}
+
+@derive(Copy, Eq)
+priv struct Mp4Edit {
+    duration: u64
+    media_time: i64
+    rate_one: bool
+}
+
+@derive(Copy, Eq)
+priv struct Mp4SttsEntry {
+    count: u32
+    delta: u32
+}
+
+@derive(Copy, Eq)
+priv enum Mp4Entry {
+    Video { kind: [u8; 4], width: u32, height: u32 }
+    Audio { channels: u16, sample_rate: u32 }
+}
+
+priv struct Mp4Track {
+    kind: [u8; 4]
+    ts: u32
+    media: u64
+    samples: u64
+    delta: u32
+    constant: bool
+    keys: Option<Vec<u32>>
+    edit_duration: u64
+    edit_media_time: i64
+    edit_rate_one: bool
+    entry: Mp4Entry
+}
+
+/// Read the timing of the MP4 at path.
+pub fn inspect(path: str) -> Timing needs { std.sys.Fs } fails { ba_edit.Error } {
+    mp4_inspect_inner(path) catch {
+        e => fail ba_edit.err_ctx("reading MP4 timing from ${path}", e)
+    }
+}
+
+priv fn mp4_inspect_inner(path: str) -> Timing needs { std.sys.Fs } fails { ba_edit.Error } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch {
+        e => fail ba_edit.io_err(e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let len: u64 = std.sys.Fs.size(fd) catch {
+        e => fail ba_edit.io_err(e)
+    }
+    let r = mp4_layout_fd(fd, len)?
+    let data = mp4_bytes_fd(fd, r.0, r.1)?
+    mp4_parse(data)?
+}
+
+/// Parse the timing of an MP4 held in memory.
+pub fn inspect_bytes(data: [u8]) -> Timing fails { ba_edit.Error } {
+    let r = mp4_layout_bytes(data)?
+    let at = r.0
+    let len = r.1
+    let moov = data[at .. at + len]
+    mp4_parse(moov)?
+}
+
+priv fn mp4_bytes_fd(fd: std.os.Fd, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.read_exact_at(fd, at, n) catch {
+        e => fail ba_edit.err_ctx("reading ${n} bytes at ${at}", ba_edit.io_err(e))
+    }
+}
+
+priv fn mp4_need(d: [u8], at: u64, n: u64) -> () fails { ba_edit.Error } {
+    if at > std.u64.MAX - n {
+        fail ba_edit.err("offset overflows")
+    }
+    if at + n > d.len() {
+        fail ba_edit.err("truncated at ${at}")
+    }
+}
+
+priv fn mp4_arr4(d: [u8], at: u64) -> [u8; 4] fails { ba_edit.Error } {
+    mp4_need(d, at, 4u64)?
+    [d[at], d[at + 1u64], d[at + 2u64], d[at + 3u64]]
+}
+
+priv fn mp4_be16(d: [u8], at: u64) -> u16 fails { ba_edit.Error } {
+    mp4_need(d, at, 2u64)?
+    ba_edit.read_u16_be(d, at)
+}
+
+priv fn mp4_be32(d: [u8], at: u64) -> u32 fails { ba_edit.Error } {
+    mp4_need(d, at, 4u64)?
+    ba_edit.read_u32_be(d, at)
+}
+
+priv fn mp4_be64(d: [u8], at: u64) -> u64 fails { ba_edit.Error } {
+    mp4_need(d, at, 8u64)?
+    ba_edit.read_u64_be(d, at)
+}
+
+priv fn mp4_num(d: [u8], at: u64, wide: bool) -> u64 fails { ba_edit.Error } {
+    if wide {
+        mp4_be64(d, at)?
+    } else {
+        mp4_be32(d, at)?.to_u64()
+    }
+}
+
+priv fn mp4_kind_is(k: [u8; 4], tag: str) -> bool {
+    if tag.len() != 4u64 {
+        return false
+    }
+    k[0] == tag.byte(0u64) && k[1] == tag.byte(1u64) && k[2] == tag.byte(2u64) && k[3] == tag.byte(3u64)
+}
+
+priv fn mp4_name(k: [u8; 4]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(k[0])
+    b.push_byte(k[1])
+    b.push_byte(k[2])
+    b.push_byte(k[3])
+    b.into_str_lossy()
+}
+
+/// Walk top-level headers on an open file: one ftyp first, one moov before one mdat, no fragment.
+priv fn mp4_layout_fd(fd: std.os.Fd, len: u64) -> (u64, u64) needs { std.sys.Fs } fails { ba_edit.Error } {
+    let at: u64 = 0u64
+    let ftyp: bool = false
+    let have_moov: bool = false
+    let moov_at: u64 = 0u64
+    let moov_size: u64 = 0u64
+    let have_mdat: bool = false
+    let mdat_at: u64 = 0u64
+    let n: u64 = 0u64
+    while at < len {
+        n += 1
+        if n > 4096u64 {
+            fail ba_edit.err("too many boxes")
+        }
+        let rem: u64 = len - at
+        let take: u64 = if rem < 16u64 { rem } else { 16u64 }
+        let h = mp4_bytes_fd(fd, at, take)?
+        if h.len() < 8u64 {
+            fail ba_edit.err("truncated box header")
+        }
+        let size0: u64 = mp4_be32(h, 0u64)?.to_u64()
+        let size: u64 = size0
+        let head: u64 = 8u64
+        let kind: [u8; 4] = [h[4u64], h[5u64], h[6u64], h[7u64]]
+        if size0 == 1u64 {
+            if h.len() < 16u64 {
+                fail ba_edit.err("truncated box header")
+            }
+            size = mp4_be64(h, 8u64)?
+            head = 16u64
+        } else if size0 == 0u64 {
+            size = len - at
+        }
+        if !(size >= head && size <= len - at) {
+            fail ba_edit.err("bad box size")
+        }
+        if mp4_kind_is(kind, "ftyp") {
+            ftyp = at == 0u64
+        } else if mp4_kind_is(kind, "moov") {
+            if have_moov {
+                fail ba_edit.err("two moov")
+            }
+            have_moov = true
+            moov_at = at + head
+            moov_size = size - head
+        } else if mp4_kind_is(kind, "mdat") {
+            if have_mdat {
+                fail ba_edit.err("two mdat")
+            }
+            have_mdat = true
+            mdat_at = at
+        } else if mp4_kind_is(kind, "moof") || mp4_kind_is(kind, "mfra") {
+            fail ba_edit.err("fragmented MP4")
+        } else if mp4_kind_is(kind, "free") || mp4_kind_is(kind, "skip") || mp4_kind_is(kind, "wide") {
+        } else {
+            fail ba_edit.err("unexpected box")
+        }
+        at += size
+    }
+    if !have_moov {
+        fail ba_edit.err("no moov")
+    }
+    if !have_mdat {
+        fail ba_edit.err("no mdat")
+    }
+    if !ftyp {
+        fail ba_edit.err("no ftyp")
+    }
+    if !(moov_at < mdat_at) {
+        fail ba_edit.err("not faststart: moov after mdat")
+    }
+    if moov_size > (16u64 << 20u64) {
+        fail ba_edit.err("moov too large")
+    }
+    (moov_at, moov_size)
+}
+
+priv fn mp4_layout_bytes(data: [u8]) -> (u64, u64) fails { ba_edit.Error } {
+    let len: u64 = data.len()
+    let at: u64 = 0u64
+    let ftyp: bool = false
+    let have_moov: bool = false
+    let moov_at: u64 = 0u64
+    let moov_size: u64 = 0u64
+    let have_mdat: bool = false
+    let mdat_at: u64 = 0u64
+    let n: u64 = 0u64
+    while at < len {
+        n += 1
+        if n > 4096u64 {
+            fail ba_edit.err("too many boxes")
+        }
+        let rem: u64 = len - at
+        let take: u64 = if rem < 16u64 { rem } else { 16u64 }
+        let h: [u8] = data[at .. at + take]
+        if h.len() < 8u64 {
+            fail ba_edit.err("truncated box header")
+        }
+        let size0: u64 = mp4_be32(h, 0u64)?.to_u64()
+        let size: u64 = size0
+        let head: u64 = 8u64
+        let kind: [u8; 4] = [h[4u64], h[5u64], h[6u64], h[7u64]]
+        if size0 == 1u64 {
+            if h.len() < 16u64 {
+                fail ba_edit.err("truncated box header")
+            }
+            size = mp4_be64(h, 8u64)?
+            head = 16u64
+        } else if size0 == 0u64 {
+            size = len - at
+        }
+        if !(size >= head && size <= len - at) {
+            fail ba_edit.err("bad box size")
+        }
+        if mp4_kind_is(kind, "ftyp") {
+            ftyp = at == 0u64
+        } else if mp4_kind_is(kind, "moov") {
+            if have_moov {
+                fail ba_edit.err("two moov")
+            }
+            have_moov = true
+            moov_at = at + head
+            moov_size = size - head
+        } else if mp4_kind_is(kind, "mdat") {
+            if have_mdat {
+                fail ba_edit.err("two mdat")
+            }
+            have_mdat = true
+            mdat_at = at
+        } else if mp4_kind_is(kind, "moof") || mp4_kind_is(kind, "mfra") {
+            fail ba_edit.err("fragmented MP4")
+        } else if mp4_kind_is(kind, "free") || mp4_kind_is(kind, "skip") || mp4_kind_is(kind, "wide") {
+        } else {
+            fail ba_edit.err("unexpected box")
+        }
+        at += size
+    }
+    if !have_moov {
+        fail ba_edit.err("no moov")
+    }
+    if !have_mdat {
+        fail ba_edit.err("no mdat")
+    }
+    if !ftyp {
+        fail ba_edit.err("no ftyp")
+    }
+    if !(moov_at < mdat_at) {
+        fail ba_edit.err("not faststart: moov after mdat")
+    }
+    if moov_size > (16u64 << 20u64) {
+        fail ba_edit.err("moov too large")
+    }
+    (moov_at, moov_size)
+}
+
+/// Child boxes of a bounded payload, with size checks.
+priv fn mp4_boxes(d: [u8]) -> Vec<Mp4Box> fails { ba_edit.Error } {
+    let out = Vec.new<Mp4Box>()
+    let at: u64 = 0u64
+    let dlen: u64 = d.len()
+    while at < dlen {
+        let rest: u64 = dlen - at
+        if rest < 8u64 {
+            fail ba_edit.err("truncated box header")
+        }
+        let s: u32 = mp4_be32(d, at)?
+        let kind: [u8; 4] = [d[at + 4u64], d[at + 5u64], d[at + 6u64], d[at + 7u64]]
+        if s == 1u32 && rest < 16u64 {
+            fail ba_edit.err("truncated box header")
+        }
+        let size: u64 = 0u64
+        let head: u64 = 8u64
+        if s == 1u32 {
+            size = mp4_be64(d, at + 8u64)?
+            head = 16u64
+        } else if s == 0u32 {
+            size = rest
+        } else if s >= 8u32 {
+            size = s.to_u64()
+        } else {
+            fail ba_edit.err("bad box size ${s}")
+        }
+        if !(size >= head && size <= rest) {
+            fail ba_edit.err("box runs past its parent")
+        }
+        out.push(Mp4Box { kind: kind, at: at + head, len: size - head })
+        at += size
+    }
+    out
+}
+
+priv fn mp4_find(d: [u8], k: str) -> Option<(u64, u64)> fails { ba_edit.Error } {
+    let bs = mp4_boxes(d)?
+    for b in bs {
+        if mp4_kind_is(b.kind, k) {
+            return .Some((b.at, b.len))
+        }
+    }
+    .None
+}
+
+priv fn mp4_one(d: [u8], k: str) -> (u64, u64) fails { ba_edit.Error } {
+    let bs = mp4_boxes(d)?
+    let found: bool = false
+    let fa: u64 = 0u64
+    let fl: u64 = 0u64
+    for b in bs {
+        if mp4_kind_is(b.kind, k) {
+            if found {
+                fail ba_edit.err("duplicate ${k}")
+            }
+            found = true
+            fa = b.at
+            fl = b.len
+        }
+    }
+    if !found {
+        fail ba_edit.err("missing ${k}")
+    }
+    (fa, fl)
+}
+
+priv fn mp4_timescale(d: [u8]) -> (u32, u64) fails { ba_edit.Error } {
+    if d.len() == 0u64 {
+        fail ba_edit.err("empty box")
+    }
+    let v: u8 = d[0u64]
+    if v > 1u8 {
+        fail ba_edit.err("bad version")
+    }
+    let at: u64 = 12u64 + 8u64 * v.to_u64()
+    let ts: u32 = mp4_be32(d, at)?
+    let dur: u64 = mp4_num(d, at + 4u64, v == 1u8)?
+    (ts, dur)
+}
+
+priv fn mp4_media_time(d: [u8], at: u64, wide: bool) -> i64 fails { ba_edit.Error } {
+    if wide {
+        mp4_be64(d, at)?.to_i64()
+    } else {
+        mp4_be32(d, at)?.to_i32().to_i64()
+    }
+}
+
+priv fn mp4_elst(d: [u8]) -> Vec<Mp4Edit> fails { ba_edit.Error } {
+    if d.len() == 0u64 {
+        fail ba_edit.err("empty elst")
+    }
+    let v: u8 = d[0u64]
+    if v > 1u8 {
+        fail ba_edit.err("bad elst version")
+    }
+    let n: u64 = mp4_be32(d, 4u64)?.to_u64()
+    if n == 0u64 {
+        fail ba_edit.err("empty edit list")
+    }
+    let out = Vec.new<Mp4Edit>()
+    let w: u64 = if v == 1u8 { 20u64 } else { 12u64 }
+    let i: u64 = 0u64
+    while i < n {
+        let at: u64 = 8u64 + i * w
+        let dur: u64 = mp4_num(d, at, v == 1u8)?
+        let time_off: u64 = if v == 1u8 { 8u64 } else { 4u64 }
+        let time_at: u64 = at + time_off
+        let time: i64 = mp4_media_time(d, time_at, v == 1u8)?
+        let rate_one: bool = mp4_be16(d, at + w - 4u64)? == 1u16 && mp4_be16(d, at + w - 2u64)? == 0u16
+        out.push(Mp4Edit { duration: dur, media_time: time, rate_one: rate_one })
+        i += 1
+    }
+    out
+}
+
+priv fn mp4_stts(d: [u8]) -> Vec<Mp4SttsEntry> fails { ba_edit.Error } {
+    let n: u64 = mp4_be32(d, 4u64)?.to_u64()
+    if n == 0u64 {
+        fail ba_edit.err("empty stts")
+    }
+    let out = Vec.new<Mp4SttsEntry>()
+    let i: u64 = 0u64
+    while i < n {
+        let a: u32 = mp4_be32(d, 8u64 + 8u64 * i)?
+        let b: u32 = mp4_be32(d, 12u64 + 8u64 * i)?
+        if !(a > 0u32 && b > 0u32) {
+            fail ba_edit.err("empty stts entry")
+        }
+        out.push(Mp4SttsEntry { count: a, delta: b })
+        i += 1
+    }
+    out
+}
+
+priv fn mp4_stss(d: [u8]) -> Vec<u32> fails { ba_edit.Error } {
+    let n: u64 = mp4_be32(d, 4u64)?.to_u64()
+    if n == 0u64 {
+        fail ba_edit.err("empty stss")
+    }
+    let out = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(mp4_be32(d, 8u64 + 4u64 * i)?)
+        i += 1
+    }
+    out
+}
+
+priv fn mp4_stsd(d: [u8]) -> Mp4Entry fails { ba_edit.Error } {
+    if mp4_be32(d, 0u64)? != 0u32 || mp4_be32(d, 4u64)? != 1u32 {
+        fail ba_edit.err("bad stsd")
+    }
+    let b = mp4_boxes(d[8u64 .. d.len()])?
+    if b.len() != 1u64 {
+        fail ba_edit.err("sample entries")
+    }
+    let ent = b[0]
+    let kind = ent.kind
+    let p_at = ent.at
+    let p_len = ent.len
+    if mp4_kind_is(kind, "avc1") || mp4_kind_is(kind, "hvc1") {
+        if p_len < 28u64 {
+            fail ba_edit.err("short sample entry")
+        }
+        let w: u32 = mp4_be16(d, 8u64 + p_at + 24u64)?.to_u32()
+        let h: u32 = mp4_be16(d, 8u64 + p_at + 26u64)?.to_u32()
+        Mp4Entry.Video { kind: kind, width: w, height: h }
+    } else if mp4_kind_is(kind, "mp4a") {
+        if p_len < 28u64 {
+            fail ba_edit.err("short sample entry")
+        }
+        let channels: u16 = mp4_be16(d, 8u64 + p_at + 16u64)?
+        let rate: u32 = mp4_be32(d, 8u64 + p_at + 24u64)? >> 16
+        Mp4Entry.Audio { channels: channels, sample_rate: rate }
+    } else {
+        fail ba_edit.err("codec ${mp4_name(kind)}")
+    }
+}
+
+priv fn mp4_track(d: [u8]) -> Mp4Track fails { ba_edit.Error } {
+    let mdia_r = mp4_one(d, "mdia")?
+    let mdia: [u8] = d[mdia_r.0 .. mdia_r.0 + mdia_r.1]
+    let minf_r = mp4_one(mdia, "minf")?
+    let minf: [u8] = mdia[minf_r.0 .. minf_r.0 + minf_r.1]
+    let stbl_r = mp4_one(minf, "stbl")?
+    let stbl: [u8] = minf[stbl_r.0 .. stbl_r.0 + stbl_r.1]
+    let ctts = mp4_find(stbl, "ctts")?
+    if ctts.is_some() {
+        fail ba_edit.err("B frames")
+    }
+    let stts_r = mp4_one(stbl, "stts")?
+    let table = mp4_stts(stbl[stts_r.0 .. stts_r.0 + stts_r.1])?
+    let ticks: u64 = 0u64
+    let samples: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < table.len() {
+        let e = table[ti]
+        let prod: u64 = e.count.to_u64() * e.delta.to_u64()
+        if prod > std.u64.MAX - ticks {
+            fail ba_edit.err("stts overflows")
+        }
+        ticks += prod
+        if e.count.to_u64() > std.u64.MAX - samples {
+            fail ba_edit.err("stts overflows")
+        }
+        samples += e.count.to_u64()
+        ti += 1
+    }
+    let media: u64 = ticks
+    let first = table[0]
+    let delta: u32 = first.delta
+    let constant: bool = true
+    let ci: u64 = 0u64
+    while ci < table.len() {
+        let e = table[ci]
+        if e.delta != delta {
+            constant = false
+        }
+        ci += 1
+    }
+    let stsz_r = mp4_one(stbl, "stsz")?
+    let stsz: [u8] = stbl[stsz_r.0 .. stsz_r.0 + stsz_r.1]
+    let slots: u32 = mp4_be32(stsz, 8u64)?
+    if samples != slots.to_u64() {
+        fail ba_edit.err("stts/stsz count")
+    }
+    let mdhd_r = mp4_one(mdia, "mdhd")?
+    let mdhd: [u8] = mdia[mdhd_r.0 .. mdhd_r.0 + mdhd_r.1]
+    let md_ts = mp4_timescale(mdhd)?
+    let ts: u32 = md_ts.0
+    let duration: u64 = md_ts.1
+    if !(ts > 0u32 && media == duration) {
+        fail ba_edit.err("stts/mdhd duration")
+    }
+    let edts_r = mp4_one(d, "edts")?
+    let edts: [u8] = d[edts_r.0 .. edts_r.0 + edts_r.1]
+    let elst_r = mp4_one(edts, "elst")?
+    let edits = mp4_elst(edts[elst_r.0 .. elst_r.0 + elst_r.1])?
+    if edits.len() != 1u64 {
+        fail ba_edit.err("ambiguous edit list")
+    }
+    let edit = edits[0]
+    let hdlr_r = mp4_one(mdia, "hdlr")?
+    let kind: [u8; 4] = mp4_arr4(mdia[hdlr_r.0 .. hdlr_r.0 + hdlr_r.1], 8u64)?
+    let stss_r = mp4_find(stbl, "stss")?
+    let keys: Option<Vec<u32>> = .None
+    if stss_r is .Some(rr) {
+        let s: [u8] = stbl[rr.0 .. rr.0 + rr.1]
+        keys = .Some(mp4_stss(s)?)
+    }
+    let stsd_r = mp4_one(stbl, "stsd")?
+    let entry: Mp4Entry = mp4_stsd(stbl[stsd_r.0 .. stsd_r.0 + stsd_r.1])?
+    Mp4Track {
+        kind: kind
+        ts: ts
+        media: media
+        samples: samples
+        delta: delta
+        constant: constant
+        keys: keys
+        edit_duration: edit.duration
+        edit_media_time: edit.media_time
+        edit_rate_one: edit.rate_one
+        entry: entry
+    }
+}
+
+/// Symphonia exposes media time (including encoder priming), not presentation time.
+/// Apply the selected M4A track's single linear edit.
+pub fn audio_edit(bytes: [u8], id: u32, rate: u32) -> Option<(u64, u64)> fails { ba_edit.Error } {
+    let moov_r = mp4_one(bytes, "moov")?
+    let moov: [u8] = bytes[moov_r.0 .. moov_r.0 + moov_r.1]
+    let bs = mp4_boxes(moov)?
+    for b in bs {
+        if mp4_kind_is(b.kind, "trak") {
+            let track: [u8] = moov[b.at .. b.at + b.len]
+            let tkhd_r = mp4_one(track, "tkhd")?
+            let header: [u8] = track[tkhd_r.0 .. tkhd_r.0 + tkhd_r.1]
+            if header.len() == 0u64 {
+                fail ba_edit.err("empty tkhd")
+            }
+            let version: u8 = header[0u64]
+            if version > 1u8 {
+                fail ba_edit.err("bad tkhd version")
+            }
+            let track_id: u32 = mp4_be32(header, 12u64 + version.to_u64() * 8u64)?
+            if track_id != id {
+                continue
+            }
+            let edts_r = mp4_find(track, "edts")?
+            let .Some(er) = edts_r else {
+                return .None
+            }
+            let edts: [u8] = track[er.0 .. er.0 + er.1]
+            let elst_r = mp4_one(edts, "elst")?
+            let edits = mp4_elst(edts[elst_r.0 .. elst_r.0 + elst_r.1])?
+            if edits.len() != 1u64 {
+                fail ba_edit.err("unsupported M4A edit list")
+            }
+            let ed = edits[0]
+            if !ed.rate_one {
+                fail ba_edit.err("unsupported M4A edit list")
+            }
+            let duration: u64 = ed.duration
+            let start: i64 = ed.media_time
+            let mvhd_r = mp4_one(moov, "mvhd")?
+            let mvhd: [u8] = moov[mvhd_r.0 .. mvhd_r.0 + mvhd_r.1]
+            let mv_ts = mp4_timescale(mvhd)?
+            let movie: u32 = mv_ts.0
+            let mdia_r = mp4_one(track, "mdia")?
+            let mdia: [u8] = track[mdia_r.0 .. mdia_r.0 + mdia_r.1]
+            let mdhd_r = mp4_one(mdia, "mdhd")?
+            let mdhd: [u8] = mdia[mdhd_r.0 .. mdhd_r.0 + mdhd_r.1]
+            let md_ts = mp4_timescale(mdhd)?
+            let media: u32 = md_ts.0
+            if !(movie > 0u32 && media > 0u32 && start >= 0i64) {
+                fail ba_edit.err("invalid M4A timebase or edit")
+            }
+            let start_frames: u64 = ba_edit.u128_mul_div_round_half_up(start.to_u64(), rate.to_u64(), media.to_u64())?
+            let played_frames: u64 = ba_edit.u128_mul_div_round_half_up(duration, rate.to_u64(), movie.to_u64())?
+            return .Some((start_frames, played_frames))
+        }
+    }
+    fail ba_edit.err("missing M4A audio track")
+}
+
+priv fn mp4_parse(d: [u8]) -> Timing fails { ba_edit.Error } {
+    let movie: Option<u32> = .None
+    let video: Option<Mp4Track> = .None
+    let audio: Option<Mp4Track> = .None
+    let bs = mp4_boxes(d)?
+    for b in bs {
+        if mp4_kind_is(b.kind, "mvhd") {
+            if movie.is_some() {
+                fail ba_edit.err("two mvhd")
+            }
+            let p: [u8] = d[b.at .. b.at + b.len]
+            let mv = mp4_timescale(p)?
+            movie = .Some(mv.0)
+        } else if mp4_kind_is(b.kind, "trak") {
+            let p: [u8] = d[b.at .. b.at + b.len]
+            let t = mp4_track(p)?
+            if mp4_kind_is(t.kind, "vide") {
+                if video.is_some() {
+                    fail ba_edit.err("two same tracks")
+                }
+                video = .Some(t)
+            } else if mp4_kind_is(t.kind, "soun") {
+                if audio.is_some() {
+                    fail ba_edit.err("two same tracks")
+                }
+                audio = .Some(t)
+            } else {
+                fail ba_edit.err("track ${mp4_name(t.kind)}")
+            }
+        } else if mp4_kind_is(b.kind, "mvex") {
+            fail ba_edit.err("fragmented MP4")
+        }
+    }
+    let mts: u32 = match move movie { .Some(v) => v, .None => fail ba_edit.err("no mvhd") }
+    if mts != 48000u32 {
+        fail ba_edit.err("movie timescale")
+    }
+    let v: Mp4Track = match move video { .Some(x) => x, .None => fail ba_edit.err("no video track") }
+    let a: Mp4Track = match move audio { .Some(x) => x, .None => fail ba_edit.err("no sound track") }
+    let ventry: Option<([u8; 4], u32, u32)> = match v.entry {
+        Mp4Entry.Video { kind, width, height } => Option.Some((kind, width, height))
+        _ => Option.None
+    }
+    let .Some((vkind, width, height)) = ventry else {
+        fail ba_edit.err("video is not avc1/hvc1")
+    }
+    if !(v.edit_media_time == 0i64 && v.edit_rate_one) {
+        fail ba_edit.err("video edit")
+    }
+    if v.samples == 0u64 {
+        fail ba_edit.err("no video frames")
+    }
+    if v.samples > std.u32.MAX.to_u64() {
+        fail ba_edit.err("too many frames")
+    }
+    let frames: u32 = v.samples.to_u32()
+    if !v.constant {
+        fail ba_edit.err("variable video frames")
+    }
+    let expected: u64 = mp4_to_movie(v.media, mts, v.ts)?
+    let diff: u64 = if v.edit_duration >= expected { v.edit_duration - expected } else { expected - v.edit_duration }
+    if diff > 1u64 {
+        fail ba_edit.err("video edit duration")
+    }
+    let vts: u32 = v.ts
+    let vdelta: u32 = v.delta
+    let keyframes: Vec<u32> = match move v.keys {
+        .None => {
+            let out = Vec.with_capacity<u32>(frames.to_u64())
+            let ki: u64 = 0u64
+            while ki < frames.to_u64() {
+                out.push(ki.to_u32())
+                ki += 1u64
+            }
+            out
+        }
+        .Some(keys) => {
+            let last: u32 = keys[keys.len() - 1u64]
+            if keys[0u64] != 1u32 || last > frames {
+                fail ba_edit.err("sync range")
+            }
+            let j: u64 = 1u64
+            while j < keys.len() {
+                if !(keys[j - 1u64] < keys[j]) {
+                    fail ba_edit.err("sync order")
+                }
+                j += 1u64
+            }
+            let out = Vec.with_capacity<u32>(keys.len())
+            let k: u64 = 0u64
+            while k < keys.len() {
+                out.push(keys[k] - 1u32)
+                k += 1u64
+            }
+            out
+        }
+    }
+    let codec: str = mp4_name(vkind)
+    let aentry: Option<(u16, u32)> = match a.entry {
+        Mp4Entry.Audio { channels, sample_rate } => Option.Some((channels, sample_rate))
+        _ => Option.None
+    }
+    let .Some((channels, sample_rate)) = aentry else {
+        fail ba_edit.err("sound is not mp4a")
+    }
+    if channels != 2u16 {
+        fail ba_edit.err("sound is not stereo")
+    }
+    if !(sample_rate == 48000u32 && a.ts == 48000u32) {
+        fail ba_edit.err("sound is not 48 kHz")
+    }
+    if !(a.edit_rate_one && a.edit_duration > 0u64) {
+        fail ba_edit.err("sound edit")
+    }
+    if a.edit_media_time < 0i64 {
+        fail ba_edit.err("negative priming")
+    }
+    if a.edit_media_time > std.u32.MAX.to_i64() {
+        fail ba_edit.err("priming")
+    }
+    let priming: u32 = a.edit_media_time.to_u32()
+    let played: u64 = a.edit_duration
+    if played > std.u64.MAX - priming.to_u64() {
+        fail ba_edit.err("sound edit overflows")
+    }
+    let needed: u64 = priming.to_u64() + played
+    if a.media < needed {
+        fail ba_edit.err("sound edit past media")
+    }
+    Timing {
+        movie_timescale: mts
+        video_timescale: vts
+        frame_delta: vdelta
+        frames: frames
+        keyframes: keyframes
+        audio_samples: played
+        priming: priming
+        codec: codec
+        size: [width, height]
+        audio_timescale: a.ts
+        audio_media_samples: a.media
+        audio_padding: a.media - needed
+    }
+}
+
+priv fn mp4_to_movie(ticks: u64, movie: u32, media: u32) -> u64 fails { ba_edit.Error } {
+    ba_edit.u128_mul_div_round_half_up(ticks, movie.to_u64(), media.to_u64()) catch {
+        _ => fail ba_edit.err("duration overflows")
+    }
+}

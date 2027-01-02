@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.handlers.assets
+
+// Asset, library, image, and texture command dispatch. Each command routes to
+// the corresponding native asset handler under `ba_commands.assets.*`, which
+// run the session's files and journal replacements through the session's file
+// rollback machinery.
+
+pub fn command_names() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("asset.catalog")
+    v.push("asset.export")
+    v.push("asset.import")
+    v.push("asset.library")
+    v.push("asset.load")
+    v.push("export.glb")
+    v.push("image.diff")
+    v.push("image.resize")
+    v.push("image.save")
+    v.push("image.stats")
+    v.push("texture.delight")
+    v.push("texture.extract")
+    v.push("texture.project")
+    v
+}
+
+pub fn handles(cmd: str) -> bool {
+    match cmd {
+        "asset.catalog" | "asset.export" | "asset.import" | "asset.library" | "asset.load" | "export.glb" => true,
+        "image.diff" | "image.resize" | "image.save" | "image.stats" => true,
+        "texture.delight" | "texture.extract" | "texture.project" => true,
+        _ => false,
+    }
+}
+
+pub fn dispatch(
+    mut ctx: ba_commands.state.CommandContext,
+    cmd: str,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    match cmd {
+        "asset.catalog" => ba_commands.assets.library.handle_catalog(mut ctx, params),
+        "asset.export" => ba_commands.assets.export_ops.handle_asset_export(mut ctx, params),
+        "asset.import" => ba_commands.assets.import_ops.handle_import(mut ctx, params),
+        "asset.library" => ba_commands.assets.library.handle_library(mut ctx, params),
+        "asset.load" => ba_commands.assets.library.handle_load(mut ctx, params),
+        "export.glb" => ba_commands.assets.export_ops.handle_export_glb(mut ctx, params),
+        "image.diff" => ba_commands.assets.image_ops.handle_diff(mut ctx, params),
+        "image.resize" => ba_commands.assets.image_ops.handle_resize(mut ctx, params),
+        "image.save" => ba_commands.assets.image_ops.handle_save(mut ctx, params),
+        "image.stats" => ba_commands.assets.image_ops.handle_stats(mut ctx, params),
+        "texture.delight" => ba_commands.assets.texture_ops.handle_delight(mut ctx, params),
+        "texture.extract" => ba_commands.assets.texture_ops.handle_extract(mut ctx, params),
+        "texture.project" => ba_commands.assets.texture_ops.handle_project(mut ctx, params),
+        _ => .Err(ba_commands.jv.err_unknown_cmd(cmd)),
+    }
+}

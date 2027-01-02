@@ -1,0 +1,1559 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.svc.host
+
+pub const DIRECT_ABI_TAG: str = "baku-blood-direct-0.0.30"
+
+priv const STREAM_CHUNK: u64 = 262144
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let n = s.len()
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+pub fn default_farm_scope(root: str) -> [u8; 32] {
+    let bytes = str_to_bytes(root)
+    ba_commands.jv.blake3_bytes(bytes.view_of())
+}
+
+priv fn farm_ipc_err(what: str, detail: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state("farm broker IPC failed while ${what}: ${detail}")
+}
+
+priv fn farm_stream_err(what: str, e: ba_farm.FarmError) -> ba_protocol.CommandError {
+    let offline = match e.kind {
+        .Closed => true,
+        .Io => std.text.contains(e.message.clone(), "errno 32")
+            || std.text.contains(e.message.clone(), "errno 104")
+            || std.text.contains(e.message.clone(), "end of stream"),
+        _ => false,
+    }
+    if offline {
+        let detail = ba_commands.jv.obj()
+        ba_commands.jv.set(mut detail, "reason", ba_commands.jv.str_v("broker_offline"))
+        let msg = "Render broker lost the run before publication: ${what}: ${ba_farm.FarmError.format(e)}"
+        return ba_commands.jv.err_blender_hint(msg, "Check ba status and retry the render.").with_details(detail)
+    }
+    farm_ipc_err(what, ba_farm.FarmError.format(e))
+}
+
+priv fn roster_refusal_reason(msg: str) -> Option<str> {
+    let res: Option<str> = try { Option.Some(std.text.strip_prefix(msg.clone(), "farm roster refused: ")?) } catch {
+        _ => Option.None,
+    }
+    res
+}
+
+priv fn roster_refusal_err(reason: str) -> ba_protocol.CommandError {
+    let detail = ba_commands.jv.obj()
+    ba_commands.jv.set(mut detail, "reason", ba_commands.jv.str_v(reason))
+    let empty = ba_commands.farm_abi.Roster {
+        workers: Vec.new<ba_commands.farm_abi.Worker>(),
+        aliases: Vec.new<(str, str)>(),
+        offline: Vec.new<ba_commands.farm_abi.OfflineWorker>(),
+    }
+    ba_commands.farm_abi.Roster.error(empty, mut detail)
+}
+
+priv fn hash32_of(scope: [u8; 32]) -> ba_farm.Hash32 {
+    ba_farm.Hash32 { raw: scope }
+}
+
+priv fn id16_opt(g: Option<[u8; 16]>) -> Option<ba_farm.Id16> {
+    match g {
+        .Some(raw) => .Some(ba_farm.Id16 { raw: raw }),
+        .None => .None,
+    }
+}
+
+priv fn resolve_farm_scope_dir(root: str) -> ([u8; 32], str)
+needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs } {
+    let scope: [u8; 32] = [0u8; 32]
+    let names_dir = ""
+    match ba_supervisor.farm_resolve_paths(root.clone()) {
+        .Ok(pair) => {
+            let raw = pair.1
+            let paths = pair.0
+            if raw.len() == 32u64 {
+                for i in 0..32u64 { scope[i] = raw[i] }
+            } else {
+                scope = default_farm_scope(root)
+            }
+            match paths.get_cloned(5u64) {
+                .Some(d) => names_dir = d,
+                .None => names_dir = "",
+            }
+        },
+        .Err(_) => {
+            scope = default_farm_scope(root)
+        }
+    }
+    (scope, names_dir)
+}
+
+priv fn resolve_scope_gen(root: str, session: str) -> ([u8; 32], Option<[u8; 16]>)
+needs { ba_supervisor.SupOs, ba_farm.FarmOs, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let info = resolve_farm_scope_dir(root.clone())
+    let scope = info.0
+    let names_dir = info.1
+    let online: Result<Option<ba_farm.Id16>, ba_farm.FarmError> = try ba_farm.ipc_client_session_check(root.clone(), hash32_of(scope), session.clone())
+    match online {
+        .Ok(opt) => match opt {
+            .Some(id) => return (scope, .Some(id.raw)),
+            .None => return (scope, .None),
+        },
+        .Err(_) => {}
+    }
+    if names_dir.len() > 0u64 {
+        let names = ba_farm.TrustNames { dir: names_dir, scope: hash32_of(scope) }
+        let offline: Result<Option<ba_farm.Id16>, ba_farm.FarmError> = try ba_farm.trust_names_lookup(names, session)
+        match offline {
+            .Ok(opt) => match opt {
+                .Some(id) => return (scope, .Some(id.raw)),
+                .None => {}
+            },
+            .Err(_) => {}
+        }
+    }
+    (scope, .None)
+}
+
+priv fn resolve_remote_scope_gen(root: str, session: str, permit: str) -> ([u8; 32], Option<[u8; 16]>)
+needs { ba_supervisor.SupOs, ba_farm.FarmOs, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if std.text.starts_with(permit.clone(), "cloud-only:") || std.text.starts_with(permit.clone(), "cloud-forward:") {
+        let info = resolve_farm_scope_dir(root)
+        return (info.0, .None)
+    }
+    resolve_scope_gen(root, session)
+}
+
+priv fn farm_connect_mode(root: str, session: str, permit: str) -> Result<ba_farm.IpcClient, ba_protocol.CommandError>
+needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs } {
+    let paths = ba_farm.FarmPaths.new(root.clone(), "", "")
+    let sock = if std.text.starts_with(permit.clone(), "cloud-forward:") {
+        ba_farm.FarmPaths.cloud_forward_path(paths)
+    } else {
+        ba_farm.FarmPaths.session_path(paths)
+    }
+    let r: Result<ba_farm.IpcStream, ba_farm.FarmError> = try ba_farm.ipc_connect(sock.clone())
+    match r {
+        .Ok(st) => {
+            .Ok(ba_farm.IpcClient {
+                root: root.clone(),
+                session: session.clone(),
+                stream: st,
+            })
+        },
+        .Err(e) => {
+            let fmt_msg = ba_farm.FarmError.format(e.clone())
+            let absent = match e.kind {
+                .NotFound => true,
+                .Io => std.text.contains(e.message.clone(), "errno 2)")
+                    || std.text.contains(e.message.clone(), "errno 111)")
+                    || std.text.contains(e.message.clone(), "errno 61)")
+                    || std.text.contains(e.message.clone(), "No such file")
+                    || std.text.contains(e.message.clone(), "Connection refused"),
+                _ => false,
+            }
+            let ce = farm_ipc_err("connecting to the farm broker", fmt_msg)
+            if absent {
+                let d = ba_commands.jv.obj()
+                ba_commands.jv.set(mut d, "reason", ba_commands.jv.str_v("broker_absent"))
+                .Err(ce.with_details(d))
+            } else {
+                .Err(ce)
+            }
+        },
+    }
+}
+
+priv fn farm_connect(root: str, session: str) -> Result<ba_farm.IpcClient, ba_protocol.CommandError>
+needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs } {
+    farm_connect_mode(root, session, "")
+}
+
+priv fn close_client(c: ba_farm.IpcClient) needs { ba_farm.FarmOs } {
+    ba_farm.ipc_close(c.stream)
+}
+
+priv fn convert_roster(r: ba_farm.Roster) -> ba_commands.svc.types.FarmRoster {
+    let workers = Vec.with_capacity<ba_commands.svc.types.FarmWorkerInfo>(r.workers.len())
+    for i in 0..r.workers.len() {
+        let w = r.workers[i]
+        let exts = Vec.with_capacity<str>(w.extensions.len())
+        for j in 0..w.extensions.len() {
+            exts.push(w.extensions[j].id.clone())
+        }
+        workers.push(ba_commands.svc.types.FarmWorkerInfo {
+            id: w.id.clone(),
+            hostname: w.hostname.clone(),
+            label: w.label.clone(),
+            state: w.state.clone(),
+            device: ba_farm.Device.to_str(w.device),
+            target: w.target.clone(),
+            has_blood: w.has_blood,
+            extensions: exts,
+        })
+    }
+    let aliases = Vec.with_capacity<(str, str)>(r.aliases.len())
+    for i in 0..r.aliases.len() {
+        let a = r.aliases[i]
+        aliases.push((a.name.clone(), a.id.clone()))
+    }
+    let offline = Vec.with_capacity<ba_commands.svc.types.FarmOfflineWorker>(r.offline.len())
+    for i in 0..r.offline.len() {
+        let o = r.offline[i]
+        offline.push(ba_commands.svc.types.FarmOfflineWorker {
+            id: o.id.clone(),
+            hostname: o.hostname.clone(),
+            label: o.label.clone(),
+        })
+    }
+    ba_commands.svc.types.FarmRoster {
+        workers: workers,
+        aliases: aliases,
+        offline: offline,
+    }
+}
+
+priv fn refusal_err(refu: ba_farm.BrokerRefusal) -> ba_protocol.CommandError {
+    let msg = if refu.detail.len() > 0u64 && std.text.starts_with(refu.detail.clone(), "cloud-only render refused: ") {
+        refu.detail.clone()
+    } else if refu.reason == "worker_unavailable" {
+        let d = if refu.detail.len() > 0u64 { refu.detail.clone() } else { "worker unavailable".clone() }
+        "Cannot render on requested worker: ${d}"
+    } else if refu.detail.len() > 0u64 {
+        "farm broker refused the request: ${refu.reason}: ${refu.detail}"
+    } else {
+        "farm broker refused the request: ${refu.reason}"
+    }
+    let d = ba_commands.jv.obj()
+    ba_commands.jv.set(mut d, "reason", ba_commands.jv.str_v(refu.reason))
+    if refu.detail.len() > 0u64 {
+        ba_commands.jv.set(mut d, "detail", ba_commands.jv.str_v(refu.detail))
+    }
+    if refu.hint.len() > 0u64 {
+        ba_commands.jv.set(mut d, "hint", ba_commands.jv.str_v(refu.hint))
+    }
+    if refu.worker.len() > 0u64 {
+        ba_commands.jv.set(mut d, "worker", ba_commands.jv.str_v(refu.worker))
+    }
+    if refu.error_code.len() > 0u64 {
+        ba_commands.jv.set(mut d, "error_code", ba_commands.jv.str_v(refu.error_code))
+    }
+    if refu.has_capacity {
+        ba_commands.jv.set(mut d, "required_bytes", ba_commands.jv.u64_v(refu.required_bytes))
+        ba_commands.jv.set(mut d, "available_bytes", ba_commands.jv.u64_v(refu.available_bytes))
+    }
+    let hint = if refu.hint.len() > 0u64 { refu.hint.clone() } else { "Check the farm worker status and retry.".clone() }
+    ba_commands.jv.err_state_hint(msg, hint).with_details(d)
+}
+
+priv fn refusal_json(r: ba_farm.BrokerRefusal) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "reason", ba_commands.jv.str_v(r.reason))
+    ba_commands.jv.set(mut o, "detail", ba_commands.jv.str_v(r.detail))
+    ba_commands.jv.set(mut o, "hint", ba_commands.jv.str_v(r.hint))
+    o
+}
+
+priv fn refused_text(body: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..body.len() {
+        b.push_byte(body[i])
+    }
+    b.into_str_lossy()
+}
+
+priv fn broker_start_refusal_err(what: str, start: ba_farm.BrokerStart) -> ba_protocol.CommandError {
+    let d = ba_commands.jv.obj()
+    ba_commands.jv.set(mut d, "reason", ba_commands.jv.str_v(start.reason))
+    if start.detail.len() > 0u64 {
+        ba_commands.jv.set(mut d, "detail", ba_commands.jv.str_v(start.detail))
+    }
+    if start.worker.len() > 0u64 {
+        ba_commands.jv.set(mut d, "worker", ba_commands.jv.str_v(start.worker))
+    }
+    if start.error_code.len() > 0u64 {
+        ba_commands.jv.set(mut d, "error_code", ba_commands.jv.str_v(start.error_code))
+    }
+    if start.has_capacity {
+        ba_commands.jv.set(mut d, "required_bytes", ba_commands.jv.u64_v(start.required))
+        ba_commands.jv.set(mut d, "available_bytes", ba_commands.jv.u64_v(start.available))
+    }
+    let msg = if start.detail.len() > 0u64 && std.text.starts_with(start.detail.clone(), "cloud-only render refused: ") {
+        start.detail.clone()
+    } else if start.reason == "worker_unavailable" {
+        let d = if start.detail.len() > 0u64 { start.detail.clone() } else { "worker unavailable".clone() }
+        "Cannot render on requested worker: ${d}"
+    } else if start.detail.len() > 0u64 {
+        "farm broker refused ${what}: ${start.reason}: ${start.detail}"
+    } else {
+        "farm broker refused ${what}: ${start.reason}"
+    }
+    let hint = if start.hint.len() > 0u64 { start.hint.clone() } else { "Check the farm worker status and retry.".clone() }
+    ba_commands.jv.err_state_hint(msg, hint).with_details(d)
+}
+
+priv fn bfi1_refused_err(what: str, body: [u8]) -> ba_protocol.CommandError {
+    let c = ba_commands.jv.BinCursor.new()
+    let reason_res = ba_commands.jv.BinCursor.lp_str(mut c, body)
+    let reason = match reason_res { .Ok(s) => s, .Err(_) => "refused".clone() }
+    let message_res = ba_commands.jv.BinCursor.lp_str(mut c, body)
+    let message = match message_res { .Ok(s) => s, .Err(_) => "farm broker refused request".clone() }
+    let hint_res = ba_commands.jv.BinCursor.lp_str(mut c, body)
+    let hint = match hint_res { .Ok(s) => s, .Err(_) => "".clone() }
+    let d = ba_commands.jv.obj()
+    ba_commands.jv.set(mut d, "reason", ba_commands.jv.str_v(reason.clone()))
+    if message.len() > 0u64 {
+        ba_commands.jv.set(mut d, "detail", ba_commands.jv.str_v(message.clone()))
+    }
+    if hint.len() > 0u64 {
+        ba_commands.jv.set(mut d, "hint", ba_commands.jv.str_v(hint.clone()))
+    }
+    let msg = if message.len() > 0u64 && std.text.starts_with(message.clone(), "cloud-only render refused: ") {
+        message.clone()
+    } else if message.len() > 0u64 {
+        "farm broker refused ${what}: ${message}"
+    } else {
+        "farm broker refused ${what}: ${reason}"
+    }
+    let h = if hint.len() > 0u64 { hint } else { "Check the farm worker status and retry.".clone() }
+    ba_commands.jv.err_state_hint(msg, h).with_details(d)
+}
+
+priv fn read_u64_le_prefix(data: [u8]) -> u64 {
+    let b0 = data[0].to_u64()
+    let b1 = data[1].to_u64()
+    let b2 = data[2].to_u64()
+    let b3 = data[3].to_u64()
+    let b4 = data[4].to_u64()
+    let b5 = data[5].to_u64()
+    let b6 = data[6].to_u64()
+    let b7 = data[7].to_u64()
+    b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64) | (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64)
+}
+
+priv fn send_bfi1_frame(c: ba_farm.IpcClient, tag: u8, body: [u8]) -> Result<(), ba_protocol.CommandError>
+needs { ba_farm.FarmOs } {
+    if body.len() > 4294967295u64 {
+        return .Err(ba_commands.jv.err_val("BFI1 frame body exceeds the 32-bit length field"))
+    }
+    let w = ba_commands.jv.BinWriter.new()
+    w.put_u8(66u8)
+    w.put_u8(70u8)
+    w.put_u8(73u8)
+    w.put_u8(49u8)
+    w.put_u8(ba_commands.farm_abi.remote_run.IPC_VERSION)
+    w.put_u8(tag)
+    w.put_u32_le(body.len().to_u32())
+    w.put_raw(body)
+    let bytes = ba_commands.jv.BinWriter.into_vec(move w)
+    let wr: Result<(), ba_farm.FarmError> = try ba_farm.ipc_raw_write(c.stream, bytes.view_of())
+    match wr {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(farm_stream_err("writing a BFI1 frame", e)),
+    }
+}
+
+priv fn recv_bfi1_frame(c: ba_farm.IpcClient) -> Result<(u8, Vec<u8>), ba_protocol.CommandError>
+needs { ba_farm.FarmOs, std.sys.Clock } {
+    let hr: Result<Vec<u8>, ba_farm.FarmError> = try ba_farm.ipc_raw_read(c.stream, ba_commands.farm_abi.remote_run.IPC_HEADER_LEN)
+    let hdr = match hr {
+        .Ok(h) => h,
+        .Err(e) => return .Err(farm_stream_err("reading a BFI1 header", e)),
+    }
+    if hdr.len() != ba_commands.farm_abi.remote_run.IPC_HEADER_LEN {
+        return .Err(ba_commands.jv.err_state("farm broker closed the stream during a BFI1 header"))
+    }
+    if hdr[0] != 66u8 || hdr[1] != 70u8 || hdr[2] != 73u8 || hdr[3] != 49u8 {
+        return .Err(ba_commands.jv.err_state("farm broker sent an invalid BFI1 magic"))
+    }
+    if hdr[4] != ba_commands.farm_abi.remote_run.IPC_VERSION {
+        return .Err(ba_commands.jv.err_state("farm broker sent an unsupported BFI1 version"))
+    }
+    let tag = hdr[5]
+    let b0 = hdr[6].to_u64()
+    let b1 = hdr[7].to_u64() << 8u64
+    let b2 = hdr[8].to_u64() << 16u64
+    let b3 = hdr[9].to_u64() << 24u64
+    let len = b0 | b1 | b2 | b3
+    if len == 0u64 {
+        return .Ok((tag, Vec.new<u8>()))
+    }
+    let br: Result<Vec<u8>, ba_farm.FarmError> = try ba_farm.ipc_raw_read(c.stream, len)
+    let body = match br {
+        .Ok(b) => b,
+        .Err(e) => return .Err(farm_stream_err("reading a BFI1 body", e)),
+    }
+    if body.len() != len {
+        return .Err(ba_commands.jv.err_state("farm broker closed the stream during a BFI1 body"))
+    }
+    .Ok((tag, body))
+}
+
+priv fn send_client_alive(c: ba_farm.IpcClient) -> Result<(), ba_protocol.CommandError>
+needs { ba_farm.FarmOs } {
+    let empty = Vec.new<u8>()
+    send_bfi1_frame(c, ba_farm.ipcb_TAG_CLIENT_ALIVE, empty.view_of())
+}
+
+priv fn stream_file_to_ipc(c: ba_farm.IpcClient, fd: std.os.Fd, total: u64, bundle_path: str)
+-> Result<u64, ba_protocol.CommandError>
+needs { ba_farm.FarmOs, std.sys.Fs } {
+    let sent: u64 = 0u64
+    let scratch = std.bytes.Bytes.with_capacity(STREAM_CHUNK)
+    while sent < total {
+        let remaining = total - sent
+        let want = if remaining < STREAM_CHUNK { remaining } else { STREAM_CHUNK }
+        scratch.clear()
+        let rd: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, sent, want, mut scratch)
+        let n = match rd {
+            .Ok(v) => v,
+            .Err(e) => return .Err(ba_commands.jv.err_io("read remote bundle", bundle_path, e)),
+        }
+        if n == 0u64 {
+            return .Err(ba_commands.jv.err_state("remote bundle ended before the stated length"))
+        }
+        if n > remaining {
+            return .Err(ba_commands.jv.err_state("remote bundle grew past the stated length"))
+        }
+        let data = scratch.view_of()[0u64..n]
+        let wr: Result<(), ba_farm.FarmError> = try ba_farm.ipc_raw_write(c.stream, data)
+        match wr {
+            .Ok(_) => (),
+            .Err(e) => return .Err(farm_stream_err("streaming the remote bundle", e)),
+        }
+        sent = sent + n
+    }
+    .Ok(sent)
+}
+
+priv fn no_local_render(_tag: u8, _recipe: ba_farm.Recipe, _unit: ba_farm.Unit, _bytes: [u8], _elapsed_ms: u64) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    if _tag == 0u8 {
+        return .Err(ba_commands.jv.err_state_hint("local_lane_unavailable", "Render locally via render.farm.render_farm_unit."))
+    }
+    .Ok(Vec.new<u8>())
+}
+
+priv fn run_scene_live(
+    c: ba_farm.IpcClient,
+    scope: [u8; 32],
+    gen_raw: Option<[u8; 16]>,
+    permit: str,
+    waiter_raw: Option<[u8; 16]>,
+    spec: ba_farm.RunSpec,
+    scene_bytes: [u8],
+    scene_label: Option<str>,
+    local_cb: (u8, ba_farm.Recipe, ba_farm.Unit, [u8], u64) -> Result<Vec<u8>, ba_protocol.CommandError>,
+) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError>
+needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, ba_commands.svc.host.JobSvc } {
+    let gen_id: Option<ba_farm.Id16> = id16_opt(gen_raw)
+    let waiter: Option<ba_farm.Id16> = id16_opt(waiter_raw)
+    let permit_opt: Option<str> = if permit.len() > 0u64 { .Some(permit.clone()) } else { .None }
+    if ba_commands.svc.host.JobSvc.is_cancelled() {
+        return .Err(ba_commands.jv.err_cancelled("Render cancelled"))
+    }
+    let sr: Result<ba_farm.BrokerStart, ba_farm.FarmError> = try ba_farm.ipc_client_start_scene(
+        c,
+        hash32_of(scope),
+        gen_id,
+        permit_opt,
+        waiter,
+        spec,
+        scene_label,
+        scene_bytes.len(),
+    )
+    let start = match sr {
+        .Ok(st) => st,
+        .Err(e) => return .Err(farm_stream_err("starting a farm scene", e)),
+    }
+    if start.kind == 0u8 {
+        if ba_commands.svc.host.JobSvc.is_cancelled() {
+            return .Err(ba_commands.jv.err_cancelled("Render cancelled"))
+        }
+        let send_r: Result<(), ba_farm.FarmError> = try ba_farm.ipc_client_send_scene(c, scene_bytes)
+        match send_r {
+            .Ok(_) => (),
+            .Err(e) => return .Err(farm_stream_err("sending the farm scene", e)),
+        }
+    } else if start.kind == 1u8 {
+        let d = ba_commands.jv.obj()
+        ba_commands.jv.set(mut d, "reason", ba_commands.jv.str_v(start.reason.clone()))
+        if start.detail.len() > 0u64 {
+            ba_commands.jv.set(mut d, "detail", ba_commands.jv.str_v(start.detail.clone()))
+        }
+        return .Err(ba_commands.jv.err_state_hint("farm broker could not render remotely: ${start.reason}", "Start a compatible farm worker or render locally.").with_details(d))
+    } else if start.kind == 2u8 {
+        return .Err(broker_start_refusal_err("the render", start))
+    } else {
+        let d = ba_commands.jv.obj()
+        ba_commands.jv.set(mut d, "reason", ba_commands.jv.str_v("disk_full"))
+        ba_commands.jv.set(mut d, "required_bytes", ba_commands.jv.u64_v(start.required))
+        ba_commands.jv.set(mut d, "available_bytes", ba_commands.jv.u64_v(start.available))
+        return .Err(ba_commands.jv.err_state("farm broker disk is full: ${start.required} bytes required, ${start.available} bytes available").with_details(d))
+    }
+    let frames = Vec.new<i32>()
+    let images = Vec.new<(i32, Vec<u8>)>()
+    let warnings = Vec.new<str>()
+    let done = false
+    let out_dev: Option<str> = .None
+    let published_acked = false
+    let pending_pub: Option<ba_commands.svc.types.FarmPendingPub> = .None
+    let total_ms: f64 = 0.0
+    while !done {
+        if ba_commands.svc.host.JobSvc.is_cancelled() {
+            return .Err(ba_commands.jv.err_cancelled("Render cancelled"))
+        }
+        let rr: Result<Option<ba_farm.IpcReply>, ba_farm.FarmError> = try ba_farm.ipc_client_next_reply(c, 1000u64)
+        match rr {
+            .Err(e) => return .Err(farm_stream_err("waiting for the farm render", e)),
+            .Ok(opt) => match opt {
+                .None => {
+                    let hb_r: Result<(), ba_farm.FarmError> = try ba_farm.ipc_client_send_heartbeat(c, true)
+                    match hb_r {
+                        .Ok(_) => (),
+                        .Err(e) => return .Err(farm_stream_err("sending the farm heartbeat", e)),
+                    }
+                },
+                .Some(reply) => match reply {
+                    .Heartbeat(_up, _peer, _done) => {
+                        let hb_r: Result<(), ba_farm.FarmError> = try ba_farm.ipc_client_send_heartbeat(c, true)
+                        match hb_r {
+                            .Ok(_) => (),
+                            .Err(e) => return .Err(farm_stream_err("sending the farm heartbeat", e)),
+                        }
+                    },
+                    .Upload(_) => (),
+                    .Workers(_) => (),
+                    .Queued(_) => (),
+                    .Verified(unit, _bytes, elapsed, _done_cnt, image) => {
+                        let empty_v = Vec.new<u8>()
+                        let _ = empty_v
+                        let _ = elapsed
+                        match local_cb(1u8, spec.recipe, unit, image.view_of(), elapsed) {
+                            .Ok(_) => (),
+                            .Err(e) => return .Err(e),
+                        }
+                        frames.push(unit.frame)
+                        images.push((unit.frame, image.clone()))
+                        total_ms = total_ms + elapsed.to_f64()
+                    },
+                    .Render(attempt, unit) => {
+                        if ba_commands.svc.host.JobSvc.is_cancelled() {
+                            let rf_r: Result<(), ba_farm.FarmError> = try ba_farm.ipc_client_send_render_failed(c, attempt, unit, "cancelled", "Render cancelled", "")
+                            match rf_r {
+                                .Ok(_) => (),
+                                .Err(e) => return .Err(farm_stream_err("sending the farm cancellation", e)),
+                            }
+                            return .Err(ba_commands.jv.err_cancelled("Render cancelled"))
+                        }
+                        let started_ns = std.sys.Clock.now()
+                        let empty_v = Vec.new<u8>()
+                        let rendered = local_cb(0u8, spec.recipe, unit, empty_v.view_of(), 0u64)
+                        let ended_ns = std.sys.Clock.now()
+                        match rendered {
+                            .Ok(bytes) => {
+                                let started_us = started_ns / 1000u64
+                                let ended_us = ended_ns / 1000u64
+                                let elapsed_ms = (ended_ns - started_ns) / 1000000u64
+                                let px_r: Result<(), ba_farm.FarmError> = try ba_farm.ipc_client_send_pixels(c, attempt, unit, bytes.view_of(), started_us, ended_us, elapsed_ms)
+                                match px_r {
+                                    .Ok(_) => (),
+                                    .Err(e) => return .Err(farm_stream_err("sending farm frame pixels", e)),
+                                }
+                            },
+                            .Err(e) => {
+                                let reason = if e.code == ba_protocol.ErrorCode.JobCancelled { "cancelled" } else { "render_failed" }
+                                let hint = match e.fix_hint.clone() { .Some(h) => h, .None => "".clone() }
+                                let rf_r: Result<(), ba_farm.FarmError> = try ba_farm.ipc_client_send_render_failed(c, attempt, unit, reason, e.message.clone(), hint)
+                                match rf_r {
+                                    .Ok(_) => (),
+                                    .Err(fe) => return .Err(farm_stream_err("sending the farm render failure", fe)),
+                                }
+                                return .Err(e)
+                            },
+                        }
+                    },
+                    .DiskFull(req, avail) => {
+                        return .Err(ba_commands.jv.err_state("farm broker disk is full: ${req} bytes required, ${avail} bytes available"))
+                    },
+                    .Refused(refu) => {
+                        return .Err(refusal_err(refu))
+                    },
+                    .Local(reason) => {
+                        return .Err(ba_commands.jv.err_state("farm broker could not render remotely: ${reason}"))
+                    },
+                    .Rendered(dev, refu) => {
+                        match refu {
+                            .Some(r) => {
+                                if r.reason != "home_finished_before_delegation" {
+                                    return .Err(refusal_err(r))
+                                }
+                                warnings.push("Farm finished on Home before a worker delegated.".clone())
+                            },
+                            .None => {},
+                        }
+                        for i in 0u64..images.len() {
+                            if images[i].1.len() == 0u64 {
+                                let pub_r: Result<Option<ba_farm.BrokerRefusal>, ba_farm.FarmError> = try ba_farm.ipc_client_send_published(c, false)
+                                match pub_r {
+                                    .Ok(_) => (),
+                                    .Err(e) => return .Err(farm_stream_err("sending the farm publication rejection", e)),
+                                }
+                                return .Err(ba_commands.jv.err_state("farm broker rendered an empty frame image"))
+                            }
+                        }
+                        pending_pub = .Some(ba_commands.svc.types.FarmPendingPub {
+                            fd: c.stream.fd,
+                            is_local: c.stream.is_local,
+                            is_bfi1: false,
+                        })
+                        published_acked = false
+                        out_dev = match dev {
+                            .Some(d) => .Some(ba_farm.Device.to_str(d)),
+                            .None => .None,
+                        }
+                        done = true
+                    },
+                    .Complete(dev, refu) => {
+                        match refu {
+                            .Some(r) => {
+                                if r.reason != "home_finished_before_delegation" {
+                                    return .Err(refusal_err(r))
+                                }
+                                warnings.push("Farm finished on Home before a worker delegated.".clone())
+                            },
+                            .None => {},
+                        }
+                        published_acked = true
+                        out_dev = match dev {
+                            .Some(d) => .Some(ba_farm.Device.to_str(d)),
+                            .None => .None,
+                        }
+                        done = true
+                    },
+                },
+            },
+        }
+    }
+    .Ok(ba_commands.svc.types.FarmRunOutcome {
+        worker: "",
+        rendered_here: false,
+        device: out_dev,
+        render_ms: total_ms,
+        frames: frames,
+        images: images,
+        published_acked: published_acked,
+        publish_refusal: .None,
+        pending_pub: pending_pub,
+        warnings: warnings,
+    })
+}
+
+priv fn run_remote_live(
+    c: ba_farm.IpcClient,
+    rscope: [u8; 32],
+    gen_raw: Option<[u8; 16]>,
+    session: str,
+    permit: str,
+    worker: Option<str>,
+    spec_bytes: [u8],
+    bundle_path: str,
+    bundle_len: u64,
+) -> Result<ba_commands.svc.types.FarmRemoteRunOutcome, ba_protocol.CommandError>
+needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock } {
+    let w = ba_commands.jv.BinWriter.new()
+    for i in 0..32u64 {
+        w.put_u8(rscope[i])
+    }
+    w.lp_str(session)
+    match gen_raw {
+        .Some(g) => {
+            w.put_u8(1u8)
+            for i in 0..16u64 {
+                w.put_u8(g[i])
+            }
+        },
+        .None => {
+            w.put_u8(0u8)
+        },
+    }
+    w.lp_str(permit)
+    w.opt_str(worker)
+    w.lp_bytes(spec_bytes)
+    w.put_u64_le(bundle_len)
+    let body = ba_commands.jv.BinWriter.into_vec(move w)
+    match send_bfi1_frame(c, ba_farm.ipcb_TAG_REMOTE_RUN, body.view_of()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let ready = false
+    while !ready {
+        match recv_bfi1_frame(c) {
+            .Err(e) => return .Err(e),
+            .Ok(pair) => {
+                let tag = pair.0
+                let body = pair.1
+                if tag == ba_farm.ipcb_TAG_HEARTBEAT {
+                    match send_client_alive(c) {
+                        .Ok(_) => (),
+                        .Err(e) => return .Err(e),
+                    }
+                } else if tag == ba_farm.ipcb_TAG_REFUSED {
+                    return .Err(bfi1_refused_err("the remote program", body.view_of()))
+                } else if tag == ba_farm.ipcb_TAG_UPLOAD_READY {
+                    ready = true
+                } else {
+                    return .Err(ba_commands.jv.err_state("unexpected BFI1 frame while waiting for upload readiness"))
+                }
+            },
+        }
+    }
+    let open_r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(bundle_path, .Read)
+    let fd = match open_r {
+        .Ok(f) => f,
+        .Err(e) => return .Err(ba_commands.jv.err_io("open remote bundle", bundle_path, e)),
+    }
+    let stream_r = stream_file_to_ipc(c, fd, bundle_len, bundle_path)
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    let sent = match stream_r {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if sent != bundle_len {
+        return .Err(ba_commands.jv.err_state("remote bundle upload size mismatch: sent ${sent}, expected ${bundle_len}"))
+    }
+    let done = false
+    let done_body = Vec.new<u8>()
+    while !done {
+        match recv_bfi1_frame(c) {
+            .Err(e) => return .Err(e),
+            .Ok(pair) => {
+                let tag = pair.0
+                let body = pair.1
+                if tag == ba_farm.ipcb_TAG_HEARTBEAT {
+                    match send_client_alive(c) {
+                        .Ok(_) => (),
+                        .Err(e) => return .Err(e),
+                    }
+                } else if tag == ba_farm.ipcb_TAG_REFUSED {
+                    return .Err(bfi1_refused_err("the remote program", body.view_of()))
+                } else if tag == ba_farm.ipcb_TAG_REMOTE_RUN_DONE {
+                    done_body = body
+                    done = true
+                } else {
+                    return .Err(ba_commands.jv.err_state("unexpected BFI1 frame while waiting for remote run completion"))
+                }
+            },
+        }
+    }
+    if done_body.len() < 8u64 {
+        return .Err(ba_commands.jv.err_state("remote run result frame is shorter than u64 length"))
+    }
+    let result_len = read_u64_le_prefix(done_body.view_of())
+    let rr: Result<Vec<u8>, ba_farm.FarmError> = try ba_farm.ipc_raw_read(c.stream, result_len)
+    let result_bytes = match rr {
+        .Ok(v) => v,
+        .Err(e) => return .Err(farm_stream_err("reading a remote run result", e)),
+    }
+    if result_bytes.len() != result_len {
+        return .Err(ba_commands.jv.err_state("farm broker closed the stream during a remote run result"))
+    }
+    let decoded = ba_commands.farm_abi.remote_run.decode_result_le(result_bytes.view_of())
+    match decoded {
+        .Ok(rr) => match rr {
+            .Ok { ok } => .Ok(ba_commands.svc.types.FarmRemoteRunOutcome {
+                worker: ba_commands.farm_abi.remote_run.seeder_hex(ok.pin),
+                scene_path: ba_commands.farm_abi.remote_run.manifest_hex(ok.pin),
+                artifact_hash: ok.artifact_hash.clone(),
+                cache_hit: ok.cache_hit,
+                compile_ms: ok.compile_ms,
+                exec_ms: ok.exec_ms,
+                pack_ms: ok.pack_ms,
+                qa_summary: ok.qa_summary.clone(),
+                stdout: ok.stdout.clone(),
+                warnings: Vec.new<str>(),
+                pin: .Some(ok.pin.clone()),
+            }),
+            .Err { err } => {
+                let code = ba_protocol.ErrorCode.parse(err.error_code) ?? ba_protocol.ErrorCode.ScriptError
+                let ce = ba_protocol.CommandError.new(code, err.message)
+                if err.hint.len() > 0u64 { .Err(ce.with_hint(err.hint)) } else { .Err(ce) }
+            },
+        },
+        .Err(msg) => .Err(ba_commands.jv.err_state("invalid remote run result: ${msg}")),
+    }
+}
+
+priv fn start_remote_live(
+    c: ba_farm.IpcClient,
+    rscope: [u8; 32],
+    gen_raw: Option<[u8; 16]>,
+    permit: str,
+    pin_bytes: [u8],
+    spec: ba_farm.RunSpec,
+) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError>
+needs { ba_farm.FarmOs, std.sys.Clock, ba_commands.svc.host.JobSvc } {
+    let spec_bytes = match ba_commands.farm_abi.encode_run_spec_le(spec) { .Ok(b) => b, .Err(msg) => return .Err(ba_commands.jv.err_val("encode RunSpec: ${msg}")) }
+    let w = ba_commands.jv.BinWriter.new()
+    for i in 0..32u64 {
+        w.put_u8(rscope[i])
+    }
+    match gen_raw {
+        .Some(g) => {
+            w.put_u8(1u8)
+            for i in 0..16u64 {
+                w.put_u8(g[i])
+            }
+        },
+        .None => {
+            w.put_u8(0u8)
+        },
+    }
+    w.lp_str(permit)
+    w.put_u8(0u8)
+    w.put_u8(0u8)
+    w.lp_bytes(spec_bytes.view_of())
+    w.lp_bytes(pin_bytes)
+    let body = ba_commands.jv.BinWriter.into_vec(move w)
+    if ba_commands.svc.host.JobSvc.is_cancelled() {
+        return .Err(ba_commands.jv.err_cancelled("Render cancelled"))
+    }
+    match send_bfi1_frame(c, ba_farm.ipcb_TAG_START_REMOTE, body.view_of()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let done = false
+    let frames = Vec.new<i32>()
+    let images = Vec.new<(i32, Vec<u8>)>()
+    let out_dev: Option<str> = .None
+    let published_acked = false
+    let pending_pub: Option<ba_commands.svc.types.FarmPendingPub> = .None
+    let total_ms: f64 = 0.0
+    while !done {
+        if ba_commands.svc.host.JobSvc.is_cancelled() {
+            return .Err(ba_commands.jv.err_cancelled("Render cancelled"))
+        }
+        match recv_bfi1_frame(c) {
+            .Err(e) => return .Err(e),
+            .Ok(pair) => {
+                let tag = pair.0
+                let body = pair.1
+                if tag == ba_farm.ipcb_TAG_HEARTBEAT {
+                    match send_client_alive(c) {
+                        .Ok(_) => (),
+                        .Err(e) => return .Err(e),
+                    }
+                } else if tag == ba_farm.ipcb_TAG_REFUSED {
+                    return .Err(bfi1_refused_err("the remote start", body.view_of()))
+                } else if tag == ba_farm.ipcb_TAG_VERIFIED_FRAME {
+                    if body.len() != 32u64 {
+                        return .Err(ba_commands.jv.err_state("verified frame BFI1 body must be exactly 32 bytes"))
+                    }
+                    let frame = std.bytes.load_i32_le(body.view_of(), 4u64)
+                    let png_len = std.bytes.load_u64_le(body.view_of(), 12u64)
+                    let elapsed_ms = std.bytes.load_u64_le(body.view_of(), 20u64)
+                    let img = if png_len > 0u64 {
+                        let img_r: Result<Vec<u8>, ba_farm.FarmError> = try ba_farm.ipc_raw_read(c.stream, png_len)
+                        match img_r {
+                            .Ok(v) => v,
+                            .Err(e) => return .Err(farm_stream_err("reading a verified frame image", e)),
+                        }
+                    } else {
+                        Vec.new<u8>()
+                    }
+                    if img.len() != png_len {
+                        return .Err(ba_commands.jv.err_state("farm broker closed the stream during a verified frame image"))
+                    }
+                    frames.push(frame)
+                    images.push((frame, img))
+                    total_ms = total_ms + elapsed_ms.to_f64()
+                } else if tag == ba_farm.ipcb_TAG_RENDERED {
+                    if body.len() >= 2u64 && body[0] != 0u8 {
+                        match ba_farm.Device.from_u8(body[1]) {
+                            .Some(d) => out_dev = Option.Some(ba_farm.Device.to_str(d)),
+                            .None => (),
+                        }
+                    }
+                    pending_pub = .Some(ba_commands.svc.types.FarmPendingPub {
+                        fd: c.stream.fd,
+                        is_local: c.stream.is_local,
+                        is_bfi1: true,
+                    })
+                    published_acked = false
+                    done = true
+                } else if tag == ba_farm.ipcb_TAG_COMPLETE {
+                    published_acked = true
+                    done = true
+                } else {
+                    return .Err(ba_commands.jv.err_state("unexpected BFI1 frame during remote start"))
+                }
+            },
+        }
+    }
+    .Ok(ba_commands.svc.types.FarmRunOutcome {
+        worker: "",
+        rendered_here: false,
+        device: out_dev,
+        render_ms: total_ms,
+        frames: frames,
+        images: images,
+        published_acked: published_acked,
+        publish_refusal: .None,
+        pending_pub: pending_pub,
+        warnings: Vec.new<str>(),
+    })
+}
+
+priv fn pull_remote_live(
+    c: ba_farm.IpcClient,
+    rscope: [u8; 32],
+    gen_raw: Option<[u8; 16]>,
+    session: str,
+    permit: str,
+    pin_bytes: [u8],
+    fd: std.os.Fd,
+    tmp_path: str,
+) -> Result<(u64, [u8; 32]), ba_protocol.CommandError>
+needs { ba_farm.FarmOs, std.sys.Clock, std.sys.Fs } {
+    let w = ba_commands.jv.BinWriter.new()
+    for i in 0..32u64 {
+        w.put_u8(rscope[i])
+    }
+    w.lp_str(session)
+    match gen_raw {
+        .Some(g) => {
+            w.put_u8(1u8)
+            for i in 0..16u64 {
+                w.put_u8(g[i])
+            }
+        },
+        .None => {
+            w.put_u8(0u8)
+        },
+    }
+    w.lp_str(permit)
+    w.lp_bytes(pin_bytes)
+    let body = ba_commands.jv.BinWriter.into_vec(move w)
+    match send_bfi1_frame(c, ba_farm.ipcb_TAG_PULL_SCENE, body.view_of()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let written: u64 = 0
+    let sha = std.crypto.Sha256.new()
+    let done = false
+    let expected_bytes: u64 = 0
+    let expected_hash: [u8; 32] = [0u8; 32]
+    while !done {
+        match recv_bfi1_frame(c) {
+            .Err(e) => return .Err(e),
+            .Ok(pair) => {
+                let tag = pair.0
+                let body = pair.1
+                if tag == ba_farm.ipcb_TAG_HEARTBEAT {
+                    match send_client_alive(c) {
+                        .Ok(_) => (),
+                        .Err(e) => return .Err(e),
+                    }
+                } else if tag == ba_farm.ipcb_TAG_REFUSED {
+                    return .Err(bfi1_refused_err("the scene pull", body.view_of()))
+                } else if tag == ba_farm.ipcb_TAG_SCENE_CHUNK {
+                    if body.len() != 4u64 {
+                        return .Err(ba_commands.jv.err_state("invalid scene chunk frame length"))
+                    }
+                    let n = body[0].to_u64() | (body[1].to_u64() << 8u64) | (body[2].to_u64() << 16u64) | (body[3].to_u64() << 24u64)
+                    let cr: Result<Vec<u8>, ba_farm.FarmError> = try ba_farm.ipc_raw_read(c.stream, n)
+                    let chunk = match cr {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(farm_stream_err("reading a scene chunk", e)),
+                    }
+                    if chunk.len() != n {
+                        return .Err(ba_commands.jv.err_state("truncated scene chunk from farm broker"))
+                    }
+                    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, chunk.view_of())
+                    match wr {
+                        .Ok(_) => (),
+                        .Err(e) => return .Err(ba_commands.jv.err_io("writing pulled scene chunk", tmp_path, e)),
+                    }
+                    sha.update(chunk.view_of())
+                    written = written + n
+                } else if tag == ba_farm.ipcb_TAG_PULL_DONE {
+                    if body.len() != 40u64 {
+                        return .Err(ba_commands.jv.err_state("invalid scene pull completion frame length"))
+                    }
+                    expected_bytes = read_u64_le_prefix(body.view_of())
+                    for i in 0..32u64 {
+                        expected_hash[i] = body[8u64 + i]
+                    }
+                    done = true
+                } else {
+                    return .Err(ba_commands.jv.err_state("unexpected BFI1 frame during scene pull"))
+                }
+            },
+        }
+    }
+    let digest = sha.finish()
+    if written != expected_bytes {
+        return .Err(ba_commands.jv.err_state("pulled scene length mismatch: wrote ${written}, expected ${expected_bytes}"))
+    }
+    let same = true
+    for i in 0..32u64 {
+        if digest[i] != expected_hash[i] {
+            same = false
+        }
+    }
+    if !same {
+        return .Err(ba_commands.jv.err_state("pulled scene SHA-256 digest mismatch"))
+    }
+    .Ok((written, digest))
+}
+
+pub service RenderExecSvc default RenderExecSvc.Local {
+    fn enabled() -> bool;
+    fn dispatch(task: ba_commands.svc.types.RenderExecTask) -> Result<ba_commands.svc.types.RenderExecOutcome, ba_protocol.CommandError>;
+    fn tick() -> ();
+    fn cancel(stop_all: bool) -> ();
+    fn routing() -> Vec<Option<str>>;
+}
+
+pub layer RenderExecSvc.Local: RenderExecSvc {
+    fn enabled() -> bool {
+        false
+    }
+    fn dispatch(_task: ba_commands.svc.types.RenderExecTask) -> Result<ba_commands.svc.types.RenderExecOutcome, ba_protocol.CommandError> {
+        .Err(ba_commands.jv.err_state("render execution service is disabled in this process"))
+    }
+    fn tick() -> () {
+        ()
+    }
+    fn cancel(_stop_all: bool) -> () {
+        ()
+    }
+    fn routing() -> Vec<Option<str>> {
+        Vec.new<Option<str>>()
+    }
+}
+
+pub service JobSvc default JobSvc.Local {
+    fn has_external_manager() -> bool;
+    fn list(status_filter: Option<str>) -> Result<Vec<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError>;
+    fn status(job_id: str) -> Result<Option<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError>;
+    fn wait(job_id: str, timeout_ms: Option<u64>) -> Result<Option<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError>;
+    fn cancel(job_id: str) -> Result<bool, ba_protocol.CommandError>;
+    fn is_cancelled() -> bool;
+    fn emit_progress(p: ba_commands.svc.types.JobProgress) -> ();
+}
+
+pub layer JobSvc.Local: JobSvc {
+    fn has_external_manager() -> bool {
+        false
+    }
+    fn list(_status_filter: Option<str>) -> Result<Vec<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError> {
+        .Ok(Vec.new<ba_commands.svc.types.JobInfo>())
+    }
+    fn status(_job_id: str) -> Result<Option<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError> {
+        .Ok(.None)
+    }
+    fn wait(_job_id: str, _timeout_ms: Option<u64>) -> Result<Option<ba_commands.svc.types.JobInfo>, ba_protocol.CommandError> {
+        .Ok(.None)
+    }
+    fn cancel(_job_id: str) -> Result<bool, ba_protocol.CommandError> {
+        .Ok(false)
+    }
+    fn is_cancelled() -> bool {
+        false
+    }
+    fn emit_progress(_p: ba_commands.svc.types.JobProgress) -> () {
+        ()
+    }
+}
+
+pub service PluginSvc default PluginSvc.Ref {
+    fn supports_dlopen() -> bool;
+    fn direct_abi_tag() -> str;
+    fn exec_plugin(mut e: ba_commands.dom.NativeEngine, req: ba_commands.svc.types.PluginExecReq) -> Result<ba_commands.svc.types.PluginExecResp, ba_protocol.CommandError>;
+    fn prepare_render_frames(mut e: ba_commands.dom.NativeEngine, frames: [u32], materialize_frame: Option<u32>, allow_solve: bool) -> Result<bool, ba_protocol.CommandError>;
+}
+
+pub layer PluginSvc.Ref: PluginSvc {
+    fn supports_dlopen() -> bool {
+        false
+    }
+    fn direct_abi_tag() -> str {
+        DIRECT_ABI_TAG
+    }
+    fn exec_plugin(mut e: ba_commands.dom.NativeEngine, req: ba_commands.svc.types.PluginExecReq) -> Result<ba_commands.svc.types.PluginExecResp, ba_protocol.CommandError> {
+        let scene_name = e.doc.active_scene_name
+        let msg = "native plugin loader is unavailable for extension ${req.ext_id} op ${req.op} (scene ${scene_name})"
+        let hint = "Provide a PluginSvc layer backed by a native cdylib loader; direct Blood plugins run through the Blood runtime, not this host service."
+        .Err(ba_commands.jv.err_state_hint(msg, hint))
+    }
+    fn prepare_render_frames(mut _e: ba_commands.dom.NativeEngine, _frames: [u32], _materialize_frame: Option<u32>, _allow_solve: bool) -> Result<bool, ba_protocol.CommandError> {
+        .Ok(false)
+    }
+}
+
+priv fn farm_record_cancelled_live(
+    root: str,
+    session: str,
+    scope: [u8; 32],
+    job: str,
+    total: u32,
+    device: ba_farm.Device,
+    skip_home: bool,
+) -> ()
+needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Env, ba_supervisor.SupOs } {
+    if job.len() == 0u64 || session.len() == 0u64 { return }
+    match farm_connect(root, session.clone()) {
+        .Ok(c) => {
+            ba_farm.ipc_client_record_cancelled(c, hash32_of(scope), session, job, total, device, skip_home)
+            close_client(c)
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn farm_record_cancelled_spec(
+    root: str,
+    session: str,
+    scope: [u8; 32],
+    spec: ba_farm.RunSpec,
+    skip_home: bool,
+) -> ()
+needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Env, ba_supervisor.SupOs } {
+    match spec.job.clone() {
+        .Some(jid) => {
+            let total = if spec.frames.len() > 0u64 { spec.frames.len().to_u32() } else { 1u32 }
+            farm_record_cancelled_live(root, session, scope, jid, total, spec.recipe.device, skip_home)
+        },
+        .None => (),
+    }
+}
+
+priv fn farm_run_scene_impl(
+    root: str,
+    session: str,
+    scope: [u8; 32],
+    permit: str,
+    skip_home: bool,
+    waiter: Option<[u8; 16]>,
+    spec: ba_farm.RunSpec,
+    scene_bytes: [u8],
+    scene_label: Option<str>,
+    local_cb: (u8, ba_farm.Recipe, ba_farm.Unit, [u8], u64) -> Result<Vec<u8>, ba_protocol.CommandError>,
+) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError>
+needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, std.sys.Env, ba_commands.svc.host.JobSvc } {
+    let c = farm_connect_mode(root.clone(), session.clone(), permit.clone())?
+    let gen_raw: Option<[u8; 16]> = if skip_home {
+        .None
+    } else if permit.len() > 0u64 {
+        resolve_remote_scope_gen(root.clone(), session.clone(), permit.clone()).1
+    } else {
+        resolve_scope_gen(root.clone(), session.clone()).1
+    }
+    let spec_copy = spec.clone()
+    let res = run_scene_live(c, scope, gen_raw, permit.clone(), waiter, spec, scene_bytes, scene_label, local_cb)
+    let keep_open = match res {
+        .Ok(o) => o.pending_pub.is_some(),
+        .Err(_) => false,
+    }
+    if !keep_open {
+        close_client(c)
+    }
+    if res is .Err(_) && ba_commands.svc.host.JobSvc.is_cancelled() {
+        farm_record_cancelled_spec(root, session, scope, spec_copy, skip_home)
+    }
+    res
+}
+
+pub service FarmSvc default FarmSvc.Off {
+    fn enabled() -> bool;
+    fn roster(root: str, session: str, scope: [u8; 32], waiter: Option<[u8; 16]>) -> Result<ba_commands.svc.types.FarmRoster, ba_protocol.CommandError>;
+    fn session_check(root: str, session: str, scope: [u8; 32]) -> Result<Option<[u8; 16]>, ba_protocol.CommandError>;
+    fn ineligible(root: str, session: str, scope: [u8; 32], product: ba_farm.Product) -> Result<Option<str>, ba_protocol.CommandError>;
+    fn preflight_ext(root: str, session: str, scope: [u8; 32], required: Vec<ba_farm.ExtRequirement>, sources: Vec<ba_farm.ExtSource>, targets: Vec<ba_farm.ExtCaps>) -> Result<(), ba_protocol.CommandError>;
+    fn run_scene(root: str, session: str, scope: [u8; 32], spec: ba_farm.RunSpec, scene_bytes: [u8], scene_label: Option<str>) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError>;
+    fn run_scene_waiting(root: str, session: str, scope: [u8; 32], waiter: Option<[u8; 16]>, spec: ba_farm.RunSpec, scene_bytes: [u8], scene_label: Option<str>) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError>;
+    fn run_scene_with_permit(root: str, session: str, scope: [u8; 32], permit: str, skip_home: bool, spec: ba_farm.RunSpec, scene_bytes: [u8], scene_label: Option<str>) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError>;
+    fn run_scene_waiting_with_permit(root: str, session: str, scope: [u8; 32], permit: str, skip_home: bool, waiter: Option<[u8; 16]>, spec: ba_farm.RunSpec, scene_bytes: [u8], scene_label: Option<str>, local_cb: (u8, ba_farm.Recipe, ba_farm.Unit, [u8], u64) -> Result<Vec<u8>, ba_protocol.CommandError>) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError>;
+    fn queue_worker(root: str, session: str, scope: [u8; 32], worker: str, waiter: [u8; 16]) -> Result<Option<u64>, ba_protocol.CommandError>;
+    fn release_waiter(root: str, session: str, scope: [u8; 32], worker: str, waiter: [u8; 16]) -> Result<(), ba_protocol.CommandError>;
+    fn run_remote_program(root: str, session: str, permit: str, worker: Option<str>, spec_bytes: [u8], bundle_path: str) -> Result<ba_commands.svc.types.FarmRemoteRunOutcome, ba_protocol.CommandError>;
+    fn start_remote_render(root: str, session: str, permit: str, pin_bytes: [u8], spec: ba_farm.RunSpec) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError>;
+    fn pull_remote_scene(root: str, session: str, permit: str, pin_bytes: [u8], dest_path: str) -> Result<(u64, [u8; 32]), ba_protocol.CommandError>;
+    fn publish_ack(root: str, session: str, published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError>;
+    fn finish_publish(root: str, session: str, pending: ba_commands.svc.types.FarmPendingPub, published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError>;
+    fn local_only(root: str, session: str, reason: str) -> ();
+    fn record_cancelled(root: str, session: str, scope: [u8; 32], job: str, total: u32, device: ba_farm.Device, skip_home: bool) -> ();
+}
+
+pub layer FarmSvc.Off: FarmSvc {
+    fn enabled() -> bool {
+        false
+    }
+    fn roster(_root: str, _session: str, _scope: [u8; 32], _waiter: Option<[u8; 16]>) -> Result<ba_commands.svc.types.FarmRoster, ba_protocol.CommandError> {
+        .Err(ba_commands.jv.err_state("farm service is disabled"))
+    }
+    fn session_check(_root: str, _session: str, _scope: [u8; 32]) -> Result<Option<[u8; 16]>, ba_protocol.CommandError> {
+        .Ok(.None)
+    }
+    fn ineligible(_root: str, _session: str, _scope: [u8; 32], _product: ba_farm.Product) -> Result<Option<str>, ba_protocol.CommandError> {
+        .Ok(.None)
+    }
+    fn preflight_ext(_root: str, _session: str, _scope: [u8; 32], _required: Vec<ba_farm.ExtRequirement>, _sources: Vec<ba_farm.ExtSource>, _targets: Vec<ba_farm.ExtCaps>) -> Result<(), ba_protocol.CommandError> {
+        .Ok(())
+    }
+    fn run_scene(_root: str, _session: str, _scope: [u8; 32], _spec: ba_farm.RunSpec, _scene_bytes: [u8], _scene_label: Option<str>) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> {
+        .Err(ba_commands.jv.err_state("farm service is disabled"))
+    }
+    fn run_scene_waiting(_root: str, _session: str, _scope: [u8; 32], _waiter: Option<[u8; 16]>, _spec: ba_farm.RunSpec, _scene_bytes: [u8], _scene_label: Option<str>) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> {
+        .Err(ba_commands.jv.err_state("farm service is disabled"))
+    }
+    fn run_scene_with_permit(_root: str, _session: str, _scope: [u8; 32], _permit: str, _skip_home: bool, _spec: ba_farm.RunSpec, _scene_bytes: [u8], _scene_label: Option<str>) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> {
+        .Err(ba_commands.jv.err_state("farm service is disabled"))
+    }
+    fn run_scene_waiting_with_permit(_root: str, _session: str, _scope: [u8; 32], _permit: str, _skip_home: bool, _waiter: Option<[u8; 16]>, _spec: ba_farm.RunSpec, _scene_bytes: [u8], _scene_label: Option<str>, _local_cb: (u8, ba_farm.Recipe, ba_farm.Unit, [u8], u64) -> Result<Vec<u8>, ba_protocol.CommandError>) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> {
+        .Err(ba_commands.jv.err_state("farm service is disabled"))
+    }
+    fn queue_worker(_root: str, _session: str, _scope: [u8; 32], _worker: str, _waiter: [u8; 16]) -> Result<Option<u64>, ba_protocol.CommandError> {
+        .Err(ba_commands.jv.err_state("farm service is disabled"))
+    }
+    fn release_waiter(_root: str, _session: str, _scope: [u8; 32], _worker: str, _waiter: [u8; 16]) -> Result<(), ba_protocol.CommandError> {
+        .Ok(())
+    }
+    fn run_remote_program(_root: str, _session: str, _permit: str, _worker: Option<str>, _spec_bytes: [u8], _bundle_path: str) -> Result<ba_commands.svc.types.FarmRemoteRunOutcome, ba_protocol.CommandError> {
+        .Err(ba_commands.jv.err_state("farm service is disabled"))
+    }
+    fn start_remote_render(_root: str, _session: str, _permit: str, _pin_bytes: [u8], _spec: ba_farm.RunSpec) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> {
+        .Err(ba_commands.jv.err_state("farm service is disabled"))
+    }
+    fn pull_remote_scene(_root: str, _session: str, _permit: str, _pin_bytes: [u8], _dest_path: str) -> Result<(u64, [u8; 32]), ba_protocol.CommandError> {
+        .Err(ba_commands.jv.err_state("farm service is disabled"))
+    }
+    fn publish_ack(_root: str, _session: str, _published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError> {
+        .Ok(.None)
+    }
+    fn finish_publish(_root: str, _session: str, _pending: ba_commands.svc.types.FarmPendingPub, _published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError> {
+        .Ok(.None)
+    }
+    fn local_only(_root: str, _session: str, _reason: str) -> () {
+        ()
+    }
+    fn record_cancelled(_root: str, _session: str, _scope: [u8; 32], _job: str, _total: u32, _device: ba_farm.Device, _skip_home: bool) -> () {
+        ()
+    }
+}
+
+pub layer FarmSvc.Live: FarmSvc
+needs { ba_farm.FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Env, ba_supervisor.SupOs, ba_commands.svc.host.JobSvc } {
+    fn enabled() -> bool {
+        true
+    }
+    fn roster(root: str, session: str, scope: [u8; 32], waiter: Option<[u8; 16]>) -> Result<ba_commands.svc.types.FarmRoster, ba_protocol.CommandError> {
+        let c = farm_connect(root, session)?
+        let r: Result<ba_farm.Roster, ba_farm.FarmError> = try ba_farm.ipc_client_workers(c, hash32_of(scope), id16_opt(waiter))
+        match r {
+            .Ok(rs) => {
+                close_client(c)
+                .Ok(convert_roster(rs))
+            },
+            .Err(e) => {
+                close_client(c)
+                match roster_refusal_reason(e.message.clone()) {
+                    .Some(reason) => .Err(roster_refusal_err(reason)),
+                    .None => .Err(farm_ipc_err("listing farm workers", ba_farm.FarmError.format(e))),
+                }
+            },
+        }
+    }
+    fn session_check(root: str, session: str, scope: [u8; 32]) -> Result<Option<[u8; 16]>, ba_protocol.CommandError> {
+        let r: Result<Option<ba_farm.Id16>, ba_farm.FarmError> = try ba_farm.ipc_client_session_check(root, hash32_of(scope), session)
+        match r {
+            .Ok(opt) => match opt {
+                .Some(id) => .Ok(.Some(id.raw)),
+                .None => .Ok(.None),
+            },
+            .Err(e) => .Err(farm_ipc_err("checking the farm session", ba_farm.FarmError.format(e))),
+        }
+    }
+    fn ineligible(root: str, session: str, scope: [u8; 32], product: ba_farm.Product) -> Result<Option<str>, ba_protocol.CommandError> {
+        let r: Result<Option<str>, ba_farm.FarmError> = try ba_farm.ipc_client_ineligible(root, hash32_of(scope), session, product)
+        match r {
+            .Ok(opt) => match opt {
+                .Some(reason) => .Ok(.Some(reason)),
+                .None => .Ok(.None),
+            },
+            .Err(e) => .Err(farm_ipc_err("checking farm eligibility", ba_farm.FarmError.format(e))),
+        }
+    }
+    fn preflight_ext(root: str, session: str, scope: [u8; 32], required: Vec<ba_farm.ExtRequirement>, sources: Vec<ba_farm.ExtSource>, targets: Vec<ba_farm.ExtCaps>) -> Result<(), ba_protocol.CommandError> {
+        let r: Result<(), ba_farm.FarmError> = try ba_farm.ipc_client_preflight_ext(root, hash32_of(scope), session, required, sources, targets)
+        match r {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(farm_ipc_err("preflighting farm extensions", ba_farm.FarmError.format(e))),
+        }
+    }
+    fn run_scene(root: str, session: str, scope: [u8; 32], spec: ba_farm.RunSpec, scene_bytes: [u8], scene_label: Option<str>) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> {
+        farm_run_scene_impl(root, session, scope, "", false, .None, spec, scene_bytes, scene_label, no_local_render)
+    }
+    fn run_scene_waiting(root: str, session: str, scope: [u8; 32], waiter: Option<[u8; 16]>, spec: ba_farm.RunSpec, scene_bytes: [u8], scene_label: Option<str>) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> {
+        farm_run_scene_impl(root, session, scope, "", false, waiter, spec, scene_bytes, scene_label, no_local_render)
+    }
+    fn run_scene_with_permit(root: str, session: str, scope: [u8; 32], permit: str, skip_home: bool, spec: ba_farm.RunSpec, scene_bytes: [u8], scene_label: Option<str>) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> {
+        farm_run_scene_impl(root, session, scope, permit, skip_home, .None, spec, scene_bytes, scene_label, no_local_render)
+    }
+    fn run_scene_waiting_with_permit(root: str, session: str, scope: [u8; 32], permit: str, skip_home: bool, waiter: Option<[u8; 16]>, spec: ba_farm.RunSpec, scene_bytes: [u8], scene_label: Option<str>, local_cb: (u8, ba_farm.Recipe, ba_farm.Unit, [u8], u64) -> Result<Vec<u8>, ba_protocol.CommandError>) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> {
+        farm_run_scene_impl(root, session, scope, permit, skip_home, waiter, spec, scene_bytes, scene_label, local_cb)
+    }
+    fn queue_worker(root: str, session: str, scope: [u8; 32], worker: str, waiter: [u8; 16]) -> Result<Option<u64>, ba_protocol.CommandError> {
+        let c = farm_connect(root, session)?
+        let r: Result<Option<u64>, ba_farm.FarmError> = try ba_farm.ipc_client_queue_worker(c, hash32_of(scope), worker, ba_farm.Id16 { raw: waiter })
+        close_client(c)
+        match r {
+            .Ok(opt) => .Ok(opt),
+            .Err(e) => .Err(farm_ipc_err("queueing a farm worker", ba_farm.FarmError.format(e))),
+        }
+    }
+    fn release_waiter(root: str, session: str, scope: [u8; 32], worker: str, waiter: [u8; 16]) -> Result<(), ba_protocol.CommandError> {
+        let c = farm_connect(root, session)?
+        let r: Result<(), ba_farm.FarmError> = try ba_farm.ipc_client_release_waiter(c, hash32_of(scope), worker, ba_farm.Id16 { raw: waiter })
+        close_client(c)
+        match r {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(farm_ipc_err("releasing a farm worker waiter", ba_farm.FarmError.format(e))),
+        }
+    }
+    fn run_remote_program(root: str, session: str, permit: str, _worker: Option<str>, spec_bytes: [u8], bundle_path: str) -> Result<ba_commands.svc.types.FarmRemoteRunOutcome, ba_protocol.CommandError> {
+        let stat_r = ba_commands.path.stat_follow(bundle_path)
+        let bundle_len = match stat_r {
+            .Ok(st) => st.len,
+            .Err(e) => return .Err(ba_commands.jv.err_io("stat remote bundle", bundle_path, e)),
+        }
+        let c = farm_connect_mode(root, session, permit.clone())?
+        let (rscope, gen_raw) = resolve_remote_scope_gen(root, session, permit.clone())
+        let res = run_remote_live(c, rscope, gen_raw, session, permit, _worker, spec_bytes, bundle_path, bundle_len)
+        close_client(c)
+        res
+    }
+    fn start_remote_render(root: str, session: str, permit: str, pin_bytes: [u8], spec: ba_farm.RunSpec) -> Result<ba_commands.svc.types.FarmRunOutcome, ba_protocol.CommandError> {
+        let c = farm_connect_mode(root.clone(), session.clone(), permit.clone())?
+        let (rscope, gen_raw) = resolve_remote_scope_gen(root.clone(), session.clone(), permit.clone())
+        let spec_copy = spec.clone()
+        let res = start_remote_live(c, rscope, gen_raw, permit, pin_bytes, spec)
+        let keep_open = match res {
+            .Ok(o) => o.pending_pub.is_some(),
+            .Err(_) => false,
+        }
+        if !keep_open {
+            close_client(c)
+        }
+        if res is .Err(_) && ba_commands.svc.host.JobSvc.is_cancelled() {
+            farm_record_cancelled_spec(root, session, rscope, spec_copy, true)
+        }
+        res
+    }
+    fn pull_remote_scene(root: str, session: str, permit: str, pin_bytes: [u8], dest_path: str) -> Result<(u64, [u8; 32]), ba_protocol.CommandError> {
+        let c = farm_connect_mode(root, session.clone(), permit.clone())?
+        let (rscope, gen_raw) = resolve_remote_scope_gen(root, session, permit.clone())
+        let seq = std.sys.Clock.now()
+        let tmp = "${dest_path}.tmp.${seq}"
+        let open_r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(tmp, .Truncate)
+        let fd = match open_r {
+            .Ok(f) => f,
+            .Err(e) => {
+                close_client(c)
+                return .Err(ba_commands.jv.err_io("create pulled scene temp", tmp, e))
+            },
+        }
+        let pull_r = pull_remote_live(c, rscope, gen_raw, session, permit, pin_bytes, fd, tmp)
+        let _: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+        close_client(c)
+        match pull_r {
+            .Err(e) => {
+                ba_commands.path.remove_quiet(tmp)
+                .Err(e)
+            },
+            .Ok(pair) => {
+                let ren: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp, dest_path)
+                match ren {
+                    .Ok(_) => .Ok(pair),
+                    .Err(e) => {
+                        ba_commands.path.remove_quiet(tmp)
+                        .Err(ba_commands.jv.err_io("replace pulled scene", dest_path, e))
+                    },
+                }
+            },
+        }
+    }
+    fn publish_ack(root: str, session: str, published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError> {
+        let c = farm_connect(root, session)?
+        let pr: Result<Option<ba_farm.BrokerRefusal>, ba_farm.FarmError> = try ba_farm.ipc_client_send_published(c, published)
+        close_client(c)
+        match pr {
+            .Err(e) => .Err(farm_ipc_err("sending publisher ack", ba_farm.FarmError.format(e))),
+            .Ok(opt) => match opt {
+                .Some(r) => .Ok(.Some(refusal_json(r))),
+                .None => .Ok(.None),
+            },
+        }
+    }
+    fn finish_publish(root: str, session: str, pending: ba_commands.svc.types.FarmPendingPub, published: bool) -> Result<Option<std.json.Value>, ba_protocol.CommandError> {
+        let c = ba_farm.IpcClient {
+            root: root.clone(),
+            session: session.clone(),
+            stream: ba_farm.IpcStream { fd: pending.fd, is_local: pending.is_local },
+        }
+        if !pending.is_bfi1 {
+            let pr: Result<Option<ba_farm.BrokerRefusal>, ba_farm.FarmError> = try ba_farm.ipc_client_send_published(c, published)
+            close_client(c)
+            return match pr {
+                .Err(e) => .Err(farm_ipc_err("sending publisher ack", ba_farm.FarmError.format(e))),
+                .Ok(opt) => match opt {
+                    .Some(r) => .Ok(.Some(refusal_json(r))),
+                    .None => .Ok(.None),
+                },
+            }
+        }
+        let ack: [u8; 1] = [if published { 1u8 } else { 0u8 }]
+        match send_bfi1_frame(c, ba_farm.ipcb_TAG_PUBLISHED, ack) {
+            .Ok(_) => (),
+            .Err(e) => {
+                close_client(c)
+                return .Err(e)
+            },
+        }
+        let done = false
+        let refusal_msg: Option<str> = .None
+        while !done {
+            match recv_bfi1_frame(c) {
+                .Err(e) => {
+                    close_client(c)
+                    return if published { .Err(e) } else { .Ok(.None) }
+                },
+                .Ok(pair) => {
+                    let tag = pair.0
+                    let body = pair.1
+                    if tag == ba_farm.ipcb_TAG_HEARTBEAT {
+                        match send_client_alive(c) {
+                            .Ok(_) => (),
+                            .Err(e) => {
+                                close_client(c)
+                                return .Err(e)
+                            },
+                        }
+                    } else if tag == ba_farm.ipcb_TAG_COMPLETE {
+                        done = true
+                    } else if tag == ba_farm.ipcb_TAG_REFUSED {
+                        refusal_msg = .Some(refused_text(body.view_of()))
+                        done = true
+                    } else {
+                        close_client(c)
+                        return .Err(ba_commands.jv.err_state("unexpected BFI1 frame while awaiting publication completion"))
+                    }
+                },
+            }
+        }
+        close_client(c)
+        match refusal_msg {
+            .Some(msg) => if published {
+                let ro = ba_commands.jv.obj()
+                ba_commands.jv.set(mut ro, "reason", ba_commands.jv.str_v(msg))
+                .Ok(.Some(ro))
+            } else {
+                .Ok(.None)
+            },
+            .None => .Ok(.None),
+        }
+    }
+    fn local_only(root: str, session: str, reason: str) -> () {
+        let cr = farm_connect(root, session)
+        match cr {
+            .Ok(c) => {
+                ba_farm.ipc_client_local_only(c, reason)
+                close_client(c)
+            },
+            .Err(_e) => (),
+        }
+    }
+    fn record_cancelled(root: str, session: str, scope: [u8; 32], job: str, total: u32, device: ba_farm.Device, skip_home: bool) -> () {
+        farm_record_cancelled_live(root, session, scope, job, total, device, skip_home)
+    }
+}
+
+pub layer EngineServices = {
+    ba_commands.svc.core.CoreSvc.Memory,
+    ba_commands.svc.core.BlendSvc.Ref,
+    ba_commands.svc.core.SceneGraphSvc.Ref,
+    ba_commands.svc.core.FramesSvc.Ref,
+    ba_commands.svc.media.ImagingSvc.Ref,
+    ba_commands.svc.media.EditSvc.Ref,
+    ba_commands.svc.media.AssetCodecSvc.Ref,
+    ba_commands.svc.rig.ExtSvc.Ref,
+    ba_commands.svc.rig.AnimSvc.Ref,
+    ba_commands.svc.rig.LinksSvc.Ref,
+    ba_commands.svc.rig.ShapeSvc.Ref,
+    ba_commands.svc.gpu_geom.BakeGpuSvc.Ref,
+    ba_commands.svc.gpu_geom.RemeshGpuSvc.Ref,
+    ba_commands.svc.gpu_geom.GeonodesGpuSvc.Ref,
+    ba_commands.svc.gpu_geom.EvalGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.RigidGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.FluidGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.SnowGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.ClothGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.HairGpuSvc.Ref,
+    RenderExecSvc.Local,
+    JobSvc.Local,
+    PluginSvc.Ref,
+    FarmSvc.Off
+}
+
+pub layer CmdEnv = {
+    EngineServices,
+    std.sys.SystemFs,
+    std.sys.SystemEnv,
+    std.sys.Clock.Live,
+    std.sys.SystemProcess,
+    std.sys.SystemStdio,
+    std.sys.Random.Live,
+    ba_supervisor.SupOs,
+    ba_farm.FarmOs
+}
+
+pub layer CmdEnvLiveFarm = {
+    ba_commands.svc.core.CoreSvc.Memory,
+    ba_commands.svc.core.BlendSvc.Ref,
+    ba_commands.svc.core.SceneGraphSvc.Ref,
+    ba_commands.svc.core.FramesSvc.Ref,
+    ba_commands.svc.media.ImagingSvc.Ref,
+    ba_commands.svc.media.EditSvc.Ref,
+    ba_commands.svc.media.AssetCodecSvc.Ref,
+    ba_commands.svc.rig.ExtSvc.Ref,
+    ba_commands.svc.rig.AnimSvc.Ref,
+    ba_commands.svc.rig.LinksSvc.Ref,
+    ba_commands.svc.rig.ShapeSvc.Ref,
+    ba_commands.svc.gpu_geom.BakeGpuSvc.Ref,
+    ba_commands.svc.gpu_geom.RemeshGpuSvc.Ref,
+    ba_commands.svc.gpu_geom.GeonodesGpuSvc.Ref,
+    ba_commands.svc.gpu_geom.EvalGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.RigidGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.FluidGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.SnowGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.ClothGpuSvc.Ref,
+    ba_commands.svc.gpu_sim.HairGpuSvc.Ref,
+    RenderExecSvc.Local,
+    JobSvc.Local,
+    PluginSvc.Ref,
+    FarmSvc.Live,
+    std.sys.SystemFs,
+    std.sys.SystemEnv,
+    std.sys.Clock.Live,
+    std.sys.SystemProcess,
+    std.sys.SystemStdio,
+    std.sys.Random.Live,
+    ba_supervisor.SupOs,
+    ba_farm.FarmOs
+}

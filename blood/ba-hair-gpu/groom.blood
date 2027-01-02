@@ -1,0 +1,2054 @@
+namespace ba_hair_gpu
+
+// Variable-length CSR groom representation, deforming-mesh root binding,
+// XPBD-Cosserat simulation settings, and shared CPU/GPU packed layouts.
+
+/// Number of normalized arc-length bins used for Eulerian clump-center attraction.
+pub const CLUMP_BINS: u64 = 8u64
+/// Fixed-point scale for deterministic atomic Eulerian grid accumulation.
+pub const GRID_MASS_SCALE: f32 = 1024.0f32
+pub const GRID_POS_SCALE: f32 = 1024.0f32
+pub const GRID_VEL_SCALE: f32 = 256.0f32
+/// Fixed-point scale for deterministic Jacobi capsule-capsule contact deltas.
+pub const CONTACT_DELTA_SCALE: f32 = 64000000.0f32
+/// Fixed-point scale for barycentric-weighted Jacobi contact accumulation.
+pub const CONTACT_WEIGHT_SCALE: f32 = 1024.0f32
+/// Number of Jacobi segment-segment contact passes per substep when self_contact is enabled.
+pub const CONTACT_ITERS: u32 = 12u32
+pub const DIAG_WORDS: u64 = 12u64
+
+/// Rigid-body attachment frame (fast special case for head/prop-mounted hair).
+@derive(Copy)
+pub struct RigidFrame {
+    pub origin: [f32; 3]
+    /// Unit quaternion [x, y, z, w].
+    pub rotation: [f32; 4]
+}
+
+pub fn RigidFrame.default() -> RigidFrame {
+    RigidFrame {
+        origin: [0.0f32, 0.0f32, 0.0f32]
+        rotation: q_identity()
+    }
+}
+
+pub fn RigidFrame.validate(f: RigidFrame) -> () fails { Error } {
+    if !v3_is_finite(f.origin)
+        || !q_is_finite(f.rotation)
+        || std.f32.abs(q_len2(f.rotation) - 1.0f32) > 1.0e-2f32
+    {
+        fail err_invalid("invalid rigid frame")
+    }
+}
+
+pub fn RigidFrame.quat(f: RigidFrame) -> [f32; 4] {
+    q_norm(f.rotation)
+}
+
+pub fn RigidFrame.world_point(f: RigidFrame, local: [f32; 3]) -> [f32; 3] {
+    v3_add(q_mul_v3(f.quat(), local), f.origin)
+}
+
+pub fn RigidFrame.local_point(f: RigidFrame, world: [f32; 3]) -> [f32; 3] {
+    q_mul_v3(q_conj(f.quat()), v3_sub(world, f.origin))
+}
+
+/// Deforming triangle mesh used for strand-root attachment (scalp, skinned
+/// creature body, garment collar) and child-strand scattering.
+pub struct SkinMesh {
+    pub positions: Vec<[f32; 3]>
+    /// Optional previous-frame vertex positions for skin velocity. Empty = stationary.
+    pub prev_positions: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    /// Optional per-vertex UV coordinates for tangent-frame stability and Cycles UV propagation.
+    pub uvs: Vec<[f32; 2]>
+}
+
+pub fn SkinMesh.new(move positions: Vec<[f32; 3]>, move triangles: Vec<[u32; 3]>) -> SkinMesh fails { Error } {
+    let m = SkinMesh {
+        positions: positions
+        prev_positions: Vec.new<[f32; 3]>()
+        triangles: triangles
+        uvs: Vec.new<[f32; 2]>()
+    }
+    m.validate()?
+    m
+}
+
+pub fn SkinMesh.with_uvs(move s: SkinMesh, move uvs: Vec<[f32; 2]>) -> SkinMesh fails { Error } {
+    s.uvs = uvs
+    s.validate()?
+    s
+}
+
+pub fn SkinMesh.validate(m: SkinMesh) -> () fails { Error } {
+    if m.positions.is_empty() || m.triangles.is_empty() {
+        fail err_invalid("skin mesh must have vertices and triangles")
+    }
+    if !m.prev_positions.is_empty() && m.prev_positions.len() != m.positions.len() {
+        fail err_invalid("skin mesh prev_positions length mismatch")
+    }
+    if !m.uvs.is_empty() && m.uvs.len() != m.positions.len() {
+        fail err_invalid("skin mesh uvs length mismatch")
+    }
+    let bad_attr = false
+    for i in 0u64..m.positions.len() {
+        if !v3_is_finite(m.positions[i]) {
+            bad_attr = true
+        }
+    }
+    for i in 0u64..m.prev_positions.len() {
+        if !v3_is_finite(m.prev_positions[i]) {
+            bad_attr = true
+        }
+    }
+    for i in 0u64..m.uvs.len() {
+        if !v2_is_finite(m.uvs[i]) {
+            bad_attr = true
+        }
+    }
+    if bad_attr {
+        fail err_invalid("non-finite skin mesh attribute")
+    }
+    let n = m.positions.len()
+    for i in 0u64..m.triangles.len() {
+        let t = m.triangles[i]
+        if t[0].to_u64() >= n || t[1].to_u64() >= n || t[2].to_u64() >= n {
+            fail err_invalid("skin mesh triangle index out of bounds")
+        }
+    }
+}
+
+/// Shift positions into prev_positions and install deformed next vertices.
+pub fn SkinMesh.advance_positions(mut m: SkinMesh, next: [[f32; 3]]) -> () fails { Error } {
+    if next.len() != m.positions.len() {
+        fail err_invalid("invalid deformed skin mesh positions")
+    }
+    let bad = false
+    for i in 0u64..next.len() {
+        if !v3_is_finite(next[i]) {
+            bad = true
+        }
+    }
+    if bad {
+        fail err_invalid("invalid deformed skin mesh positions")
+    }
+    let old_positions = m.positions.clone()
+    m.prev_positions.clear()
+    for i in 0u64..old_positions.len() {
+        m.prev_positions.push(old_positions[i])
+    }
+    for i in 0u64..next.len() {
+        m.positions[i] = next[i]
+    }
+}
+
+/// Orthonormal Darboux tangent frame [T, B, N] of triangle tri_idx for a given vertex slice.
+pub fn SkinMesh.triangle_frame_in(m: SkinMesh, verts: [[f32; 3]], tri_idx: u64) -> ([f32; 3], [f32; 4]) {
+    let tri: [u32; 3] = m.triangles[tri_idx]
+    let i0 = tri[0].to_u64()
+    let i1 = tri[1].to_u64()
+    let i2 = tri[2].to_u64()
+    let p0: [f32; 3] = verts[i0]
+    let p1: [f32; 3] = verts[i1]
+    let p2: [f32; 3] = verts[i2]
+    let e1 = v3_sub(p1, p0)
+    let e2 = v3_sub(p2, p0)
+    let n = safe_unit(v3_cross(e1, e2), [0.0f32, 0.0f32, 1.0f32])
+    let t = v3_zero()
+    if !m.uvs.is_empty() {
+        let uv0: [f32; 2] = m.uvs[i0]
+        let uv1: [f32; 2] = m.uvs[i1]
+        let uv2: [f32; 2] = m.uvs[i2]
+        let du1 = uv1[0] - uv0[0]
+        let dv1 = uv1[1] - uv0[1]
+        let du2 = uv2[0] - uv0[0]
+        let dv2 = uv2[1] - uv0[1]
+        let det = du1 * dv2 - du2 * dv1
+        if std.f32.abs(det) > 1.0e-10f32 {
+            let raw = v3_div(v3_sub(v3_scale(e1, dv2), v3_scale(e2, dv1)), v3_splat(det))
+            t = v3_sub(raw, v3_scale(n, v3_dot(raw, n)))
+        }
+    }
+    if v3_len_sq(t) < 1.0e-14f32 {
+        t = v3_sub(e1, v3_scale(n, v3_dot(e1, n)))
+    }
+    if v3_len_sq(t) < 1.0e-14f32 {
+        t = v3_sub(e2, v3_scale(n, v3_dot(e2, n)))
+    }
+    let t_unit: [f32; 3] = if v3_len_sq(t) > 1.0e-14f32 {
+        v3_normalize(t)
+    } else {
+        let alt = if std.f32.abs(n[0]) < 0.9f32 { [1.0f32, 0.0f32, 0.0f32] } else { [0.0f32, 1.0f32, 0.0f32] }
+        v3_normalize(v3_sub(alt, v3_scale(n, v3_dot(alt, n))))
+    }
+    let b = v3_normalize(v3_cross(n, t_unit))
+    let q = q_norm(q_from_mat3(m3_from_cols(t_unit, b, n)))
+    (n, q)
+}
+
+/// Evaluate (position, tangent_frame) at barycentric (u, v) (w = 1 - u - v).
+pub fn SkinMesh.eval_bary_in(m: SkinMesh, verts: [[f32; 3]], tri_idx: u64, u: f32, v: f32) -> ([f32; 3], [f32; 4]) {
+    let tri: [u32; 3] = m.triangles[tri_idx]
+    let i0 = tri[0].to_u64()
+    let i1 = tri[1].to_u64()
+    let i2 = tri[2].to_u64()
+    let w = 1.0f32 - u - v
+    let p = v3_add(
+        v3_add(v3_scale(verts[i0], w), v3_scale(verts[i1], u)),
+        v3_scale(verts[i2], v),
+    )
+    let frame = m.triangle_frame_in(verts, tri_idx)
+    (p, frame.1)
+}
+
+/// Evaluate interpolated UV at (tri_idx, u, v) (returns [0, 0] if no UVs are set).
+pub fn SkinMesh.eval_uv(m: SkinMesh, tri_idx: u64, u: f32, v: f32) -> [f32; 2] {
+    if m.uvs.is_empty() {
+        return [0.0f32, 0.0f32]
+    }
+    let tri: [u32; 3] = m.triangles[tri_idx]
+    let i0 = tri[0].to_u64()
+    let i1 = tri[1].to_u64()
+    let i2 = tri[2].to_u64()
+    let w = 1.0f32 - u - v
+    let a: [f32; 2] = m.uvs[i0]
+    let b: [f32; 2] = m.uvs[i1]
+    let c: [f32; 2] = m.uvs[i2]
+    [
+        w * a[0] + u * b[0] + v * c[0],
+        w * a[1] + u * b[1] + v * c[1],
+    ]
+}
+
+/// Barycentric attachment of a strand root to a deforming triangle mesh.
+@derive(Copy)
+pub struct SurfaceBinding {
+    pub tri_idx: u32
+    /// Barycentric (u, v) with w = 1 - u - v, p = w*v0 + u*v1 + v*v2.
+    pub bary: [f32; 2]
+    /// Signed offset along the triangle normal at bind time (metres).
+    pub normal_offset: f32
+    /// Local quaternion [x, y, z, w] mapping skin triangle tangent frame to the
+    /// strand's rest root Darboux frame (q_skin_rest^* * q_root_rest).
+    pub rest_tangent_frame: [f32; 4]
+}
+
+/// Evaluate (world_pos, world_root_frame) on the given vertex array of skin.
+pub fn SurfaceBinding.eval_in(sb: SurfaceBinding, skin: SkinMesh, verts: [[f32; 3]]) -> ([f32; 3], [f32; 4]) {
+    let eval = skin.eval_bary_in(verts, sb.tri_idx.to_u64(), sb.bary[0], sb.bary[1])
+    let p = eval.0
+    let q_skin = eval.1
+    let n = q_mul_v3(q_skin, [0.0f32, 0.0f32, 1.0f32])
+    let q_rel = q_norm(sb.rest_tangent_frame)
+    (v3_add(p, v3_scale(n, sb.normal_offset)), q_norm(q_mul(q_skin, q_rel)))
+}
+
+/// Evaluate (world_pos, world_root_frame, skin_velocity) on skin.
+pub fn SurfaceBinding.eval(sb: SurfaceBinding, skin: SkinMesh, dt: f32) -> ([f32; 3], [f32; 4], [f32; 3]) {
+    let e1 = sb.eval_in(skin, skin.positions)
+    let p1 = e1.0
+    let q1 = e1.1
+    let vel: [f32; 3] = if skin.prev_positions.is_empty() || dt <= 0.0f32 {
+        v3_zero()
+    } else {
+        let e0 = sb.eval_in(skin, skin.prev_positions)
+        v3_div(v3_sub(p1, e0.0), v3_splat(dt))
+    }
+    (p1, q1, vel)
+}
+
+/// Per-strand root attachment.
+@derive(Copy)
+pub enum RootBinding {
+    /// Attached to the single RigidFrame passed in StepInput.
+    Rigid {
+        local_pos: [f32; 3]
+        /// Rest root frame relative to the rigid frame ([x, y, z, w]).
+        rest_frame: [f32; 4]
+    }
+    /// Attached to a triangle of a deforming SkinMesh.
+    Surface(SurfaceBinding)
+}
+
+/// Variable-length CSR groom of hair and/or fur guide strands.
+/// Zero arbitrary caps on strand count or segment count (each strand needs >= 2 points).
+pub struct Groom {
+    /// CSR offsets of length strand_count + 1, starting at 0 and ending at points.len().
+    pub offsets: Vec<u32>
+    /// Rest-pose 3D points (in rigid-local space for Rigid bindings, or world space at bind time).
+    pub points: Vec<[f32; 3]>
+    /// Per-point radius in metres (supports root-to-tip taper).
+    pub radii: Vec<f32>
+    /// Optional per-edge intrinsic axial roll in radians (length edge_count() or empty).
+    pub roll: Vec<f32>
+    /// Per-strand root binding (length strand_count()).
+    pub bindings: Vec<RootBinding>
+    /// Optional per-strand clump group ID (length strand_count() or empty).
+    pub clump_ids: Vec<u32>
+    /// Optional per-strand parting region ID (length strand_count() or empty).
+    pub part_ids: Vec<u32>
+    /// Optional per-strand bend/twist/root stiffness multiplier (length strand_count() or empty).
+    pub stiffness_scale: Vec<f32>
+    /// Optional per-strand physical fibre multiplicity for drag and density (empty = 1.0).
+    pub population: Vec<f32>
+    /// Optional per-edge intrinsic zero-gravity Darboux rotation vector (radians, in the
+    /// preceding edge's material frame; length edge_count() or empty). Populated by
+    /// Groom.rest_shape_from_styled for exact inverse-gravity equilibrium.
+    pub rest_darboux: Vec<[f32; 3]>
+}
+
+/// Construct a groom with rigid-frame root bindings and a uniform root-to-tip radius taper.
+pub fn Groom.new(
+    move offsets: Vec<u32>,
+    move points: Vec<[f32; 3]>,
+    move radii: Vec<f32>,
+) -> Groom fails { Error } {
+    let g = Groom {
+        offsets: offsets
+        points: points
+        radii: radii
+        roll: Vec.new<f32>()
+        bindings: Vec.new<RootBinding>()
+        clump_ids: Vec.new<u32>()
+        part_ids: Vec.new<u32>()
+        stiffness_scale: Vec.new<f32>()
+        population: Vec.new<f32>()
+        rest_darboux: Vec.new<[f32; 3]>()
+    }
+    g.grm_validate_topology()?
+    let bindings: Vec<RootBinding> = Vec.with_capacity(g.strand_count())
+    for s in 0u64..g.strand_count() {
+        let start = g.offsets[s].to_u64()
+        let p0 = g.points[start]
+        let p1 = g.points[start + 1u64]
+        let t0 = safe_unit(v3_sub(p1, p0), [0.0f32, 0.0f32, -1.0f32])
+        let q0 = transport(q_identity(), t0)
+        bindings.push(RootBinding.Rigid {
+            local_pos: p0
+            rest_frame: q0
+        })
+    }
+    g.bindings = bindings
+    g.validate()?
+    g
+}
+
+/// Construct a groom from a slice of variable-length strands with tapered radii.
+pub fn Groom.from_strands(
+    strands: [Vec<[f32; 3]>],
+    root_radius: f32,
+    tip_radius: f32,
+) -> Groom fails { Error } {
+    let offsets: Vec<u32> = Vec.with_capacity(strands.len() + 1u64)
+    let points: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let radii: Vec<f32> = Vec.new<f32>()
+    offsets.push(0u32)
+    for s in strands {
+        let n = s.len()
+        if n < 2u64 {
+            fail err_invalid("each strand needs at least 2 points")
+        }
+        for i in 0u64..n {
+            let u = i.to_f32() / (n - 1u64).to_f32()
+            let p = s[i]
+            points.push(p)
+            radii.push(root_radius + (tip_radius - root_radius) * u)
+        }
+        if points.len() > std.u32.MAX.to_u64() {
+            fail err_invalid("groom point count overflow")
+        }
+        offsets.push(points.len().to_u32())
+    }
+    Groom.new(move offsets, move points, move radii)?
+}
+
+pub fn Groom.strand_count(g: Groom) -> u64 {
+    if g.offsets.len() == 0u64 { 0u64 } else { g.offsets.len() - 1u64 }
+}
+
+pub fn Groom.point_count(g: Groom) -> u64 {
+    g.points.len()
+}
+
+pub fn Groom.edge_count(g: Groom) -> u64 {
+    let sc = g.strand_count()
+    if g.points.len() >= sc { g.points.len() - sc } else { 0u64 }
+}
+
+pub fn Groom.strand_points(g: Groom, s: u64) -> [[f32; 3]] {
+    let a = g.offsets[s].to_u64()
+    let b = g.offsets[s + 1u64].to_u64()
+    g.points[a..b]
+}
+
+pub fn Groom.max_strand_len(g: Groom) -> u64 {
+    if g.offsets.len() < 2u64 {
+        return 0u64
+    }
+    let best = 0u64
+    for i in 0u64..g.offsets.len() - 1u64 {
+        let d = (g.offsets[i + 1u64] - g.offsets[i]).to_u64()
+        best = std.num.max(best, d)
+    }
+    best
+}
+
+pub fn Groom.has_surface_bindings(g: Groom) -> bool {
+    for i in 0u64..g.bindings.len() {
+        let b: RootBinding = g.bindings[i]
+        match b {
+            .Surface(_) => { return true }
+            .Rigid { .. } => {}
+        }
+    }
+    false
+}
+
+priv fn Groom.grm_validate_topology(g: Groom) -> () fails { Error } {
+    if g.offsets.len() < 2u64 || g.offsets[0] != 0u32 {
+        fail err_invalid("groom offsets must start at 0 with >= 1 strand")
+    }
+    let np = g.points.len()
+    // First pass: validate the entire CSR offsets table before indexing points.
+    for i in 0u64..g.offsets.len() {
+        if g.offsets[i].to_u64() > np {
+            fail err_invalid("groom offsets exceed point count")
+        }
+    }
+    for i in 0u64..g.offsets.len() - 1u64 {
+        let w0 = g.offsets[i]
+        let w1 = g.offsets[i + 1u64]
+        if w1 < w0 || w1 - w0 < 2u32 {
+            fail err_invalid("each strand needs at least 2 points")
+        }
+    }
+    if g.offsets[g.offsets.len() - 1u64].to_u64() != np {
+        fail err_invalid("groom offsets tail must equal point count")
+    }
+    if g.radii.len() != np {
+        fail err_invalid("groom radii length must equal point count")
+    }
+    for i in 0u64..np {
+        if !v3_is_finite(g.points[i]) {
+            fail err_invalid("non-finite groom point")
+        }
+    }
+    for i in 0u64..g.radii.len() {
+        let r = g.radii[i]
+        if !std.f32.is_finite(r) || r <= 0.0f32 {
+            fail err_invalid("groom radii must be finite and positive")
+        }
+    }
+    for i in 0u64..g.offsets.len() - 1u64 {
+        let base = g.offsets[i].to_u64()
+        let end = g.offsets[i + 1u64].to_u64()
+        let e = base
+        while e + 1u64 < end {
+            let d = v3_distance(g.points[e + 1u64], g.points[e])
+            if !std.f32.is_finite(d) || d <= 1.0e-7f32 {
+                fail err_invalid("degenerate zero-length strand segment")
+            }
+            e = e + 1u64
+        }
+    }
+}
+
+pub fn Groom.validate(g: Groom) -> () fails { Error } {
+    g.grm_validate_topology()?
+    let ns = g.strand_count()
+    if g.bindings.len() != ns {
+        fail err_invalid("groom bindings length mismatch")
+    }
+    for i in 0u64..g.bindings.len() {
+        let b: RootBinding = g.bindings[i]
+        match b {
+            .Rigid { local_pos, rest_frame } => {
+                if !v3_is_finite(local_pos)
+                    || !q_is_finite(rest_frame)
+                    || std.f32.abs(q_len2(rest_frame) - 1.0f32) > 1.0e-2f32
+                {
+                    fail err_invalid("invalid rigid root binding")
+                }
+            }
+            .Surface(sb) => {
+                if !v2_is_finite(sb.bary)
+                    || !std.f32.is_finite(sb.normal_offset)
+                    || !q_is_finite(sb.rest_tangent_frame)
+                    || std.f32.abs(q_len2(sb.rest_tangent_frame) - 1.0f32) > 1.0e-2f32
+                {
+                    fail err_invalid("invalid surface root binding")
+                }
+            }
+        }
+    }
+    if !g.roll.is_empty() {
+        if g.roll.len() != g.edge_count() {
+            fail err_invalid("invalid groom roll array")
+        }
+        for i in 0u64..g.roll.len() {
+            if !std.f32.is_finite(g.roll[i]) {
+                fail err_invalid("invalid groom roll array")
+            }
+        }
+    }
+    if !g.clump_ids.is_empty() && g.clump_ids.len() != ns {
+        fail err_invalid("groom clump_ids length mismatch")
+    }
+    if !g.part_ids.is_empty() && g.part_ids.len() != ns {
+        fail err_invalid("groom part_ids length mismatch")
+    }
+    if !g.stiffness_scale.is_empty() {
+        if g.stiffness_scale.len() != ns {
+            fail err_invalid("invalid groom stiffness_scale")
+        }
+        for i in 0u64..g.stiffness_scale.len() {
+            let v = g.stiffness_scale[i]
+            if !std.f32.is_finite(v) || v < 0.0f32 {
+                fail err_invalid("invalid groom stiffness_scale")
+            }
+        }
+    }
+    if !g.population.is_empty() {
+        if g.population.len() != ns {
+            fail err_invalid("invalid groom population")
+        }
+        for i in 0u64..g.population.len() {
+            let v = g.population[i]
+            if !std.f32.is_finite(v) || v <= 0.0f32 {
+                fail err_invalid("invalid groom population")
+            }
+        }
+    }
+    if !g.rest_darboux.is_empty() {
+        if g.rest_darboux.len() != g.edge_count() {
+            fail err_invalid("invalid groom rest_darboux")
+        }
+        for i in 0u64..g.rest_darboux.len() {
+            if !v3_is_finite(g.rest_darboux[i]) {
+                fail err_invalid("invalid groom rest_darboux")
+            }
+        }
+    }
+}
+
+/// Compute and store the exact intrinsic zero-gravity Darboux rotation vectors
+/// theta0 = theta_styled - C^{-1} (q_{e-1}^* M_gravity) by backward moment
+/// integration from tip to root, so that the styled pose is in exact static
+/// equilibrium under settings.gravity (both bending and twist).
+pub fn Groom.rest_shape_from_styled(
+    mut g: Groom,
+    settings: GroomSettings,
+    initial_rigid: RigidFrame,
+    initial_skin: Option<SkinMesh>,
+) -> () fails { Error } {
+    g.grm_rest_shape_from_styled_inner(settings, initial_rigid, initial_skin, .None)?
+}
+
+/// Contact-aware inverse-gravity rest shape: solves for unilateral (pushing-only,
+/// lambda_i >= 0) support forces at styled nodes resting on colliders (e.g.
+/// shoulders, collar, scalp) that minimize the complementary bending+twist energy
+/// 0.5 * sum_e M_e^T C_e^{-1} M_e, keeping the styled pose in exact static
+/// equilibrium without inventing huge rest-bend spikes where a surface carried the hair.
+pub fn Groom.rest_shape_from_styled_supported(
+    mut g: Groom,
+    settings: GroomSettings,
+    initial_rigid: RigidFrame,
+    initial_skin: Option<SkinMesh>,
+    colliders: Colliders,
+) -> () fails { Error } {
+    colliders.validate()?
+    let col: Option<Colliders> = if Colliders.is_empty(colliders) { .None } else { .Some(colliders.clone()) }
+    g.grm_rest_shape_from_styled_inner(settings, initial_rigid, initial_skin, col)?
+}
+
+priv fn Groom.grm_rest_shape_from_styled_inner(
+    mut g: Groom,
+    settings: GroomSettings,
+    initial_rigid: RigidFrame,
+    initial_skin: Option<SkinMesh>,
+    colliders: Option<Colliders>,
+) -> () fails { Error } {
+    let cfg = grm_copy_settings(settings)
+    cfg.gravity_compensation = true
+    g.rest_darboux.clear()
+    let res = compile_groom_with_colliders(g, cfg, initial_rigid, initial_skin, colliders)?
+    let compiled = res.0
+    let out: Vec<[f32; 3]> = Vec.with_capacity(g.edge_count())
+    for s in 0u64..compiled.strands.len() {
+        let st: GpuStrand = compiled.strands[s]
+        let start = st.offset.to_u64()
+        let len = st.len.to_u64()
+        for e in 0u64..len - 1u64 {
+            let o: [f32; 4] = compiled.rest[start + e].omega0
+            out.push([o[0], o[1], o[2]])
+        }
+    }
+    g.rest_darboux = out
+}
+
+/// Bind every strand root to its closest triangle on skin (BVH-accelerated),
+/// recording (tri_idx, bary_u, bary_v, normal_offset, rest_tangent_frame).
+pub fn Groom.bind_to_mesh(mut g: Groom, skin: SkinMesh) -> () fails { Error } {
+    skin.validate()?
+    let positions = skin.positions.clone()
+    let triangles = skin.triangles.clone()
+    let accel = MeshCollider.new(move positions, move triangles, true)?
+    let ns = g.strand_count()
+    let bindings: Vec<RootBinding> = Vec.with_capacity(ns)
+    for s in 0u64..ns {
+        let start = g.offsets[s].to_u64()
+        let root = g.points[start]
+        let next = g.points[start + 1u64]
+        let hit = grm_find_closest_triangle(accel, root)
+        let tri_idx = hit.0
+        let u = hit.1
+        let v = hit.2
+        let closest = hit.3
+        let frame = skin.triangle_frame_in(skin.positions, tri_idx.to_u64())
+        let n = frame.0
+        let q_skin = frame.1
+        let normal_offset = v3_dot(v3_sub(root, closest), n)
+        let t0 = safe_unit(v3_sub(next, root), n)
+        let q_root = transport(q_skin, t0)
+        let q_rel = q_norm(q_mul(q_conj(q_skin), q_root))
+        bindings.push(RootBinding.Surface(SurfaceBinding {
+            tri_idx: tri_idx
+            bary: [u, v]
+            normal_offset: normal_offset
+            rest_tangent_frame: q_rel
+        }))
+    }
+    g.bindings = bindings
+}
+
+priv fn grm_aabb_dist2(lo: [f32; 3], hi: [f32; 3], p: [f32; 3]) -> f32 {
+    let dx = std.f32.max(std.f32.max(lo[0] - p[0], 0.0f32), p[0] - hi[0])
+    let dy = std.f32.max(std.f32.max(lo[1] - p[1], 0.0f32), p[1] - hi[1])
+    let dz = std.f32.max(std.f32.max(lo[2] - p[2], 0.0f32), p[2] - hi[2])
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn grm_find_closest_triangle(accel: MeshCollider, p: [f32; 3]) -> (u32, f32, f32, [f32; 3]) {
+    let best_d2 = std.f32.INFINITY
+    let best = (0u32, 0.0f32, 0.0f32, v3_zero())
+    let idx = 0u32
+    while idx != BVH_NONE {
+        let node: BvhNode = accel.nodes[idx.to_u64()]
+        if grm_aabb_dist2(node.lo, node.hi, p) >= best_d2 {
+            idx = node.escape
+            continue
+        }
+        if node.tri == BVH_NONE {
+            idx = idx + 1u32
+            continue
+        }
+        let ti = node.tri
+        idx = node.escape
+        let tri: [u32; 3] = accel.triangles[ti.to_u64()]
+        let a: [f32; 3] = accel.positions[tri[0].to_u64()]
+        let b: [f32; 3] = accel.positions[tri[1].to_u64()]
+        let c: [f32; 3] = accel.positions[tri[2].to_u64()]
+        let hit = closest_point_triangle(p, a, b, c)
+        let d2 = v3_distance_sq(p, hit.0)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best = (ti, hit.2, hit.3, hit.0)
+        }
+    }
+    best
+}
+
+/// Eulerian 3D spatial-hash strand-strand interaction (FLIP/MPM-style coupling).
+@derive(Copy)
+pub struct InteractionParams {
+    /// Spatial hash cell size in metres.
+    pub cell_size: f32
+    /// Power-of-two bucket count; 0 auto-sizes from groom point count.
+    pub grid_buckets: u32
+    /// Volume preservation / density-gradient repulsion acceleration scale.
+    pub repulsion: f32
+    /// Local density threshold (in population-weighted points per cell) before repulsion acts.
+    pub target_density: f32
+    /// Inter-strand velocity friction / PIC blending rate (s^-1).
+    pub friction: f32
+    /// Attraction rate (s^-2) toward the same clump_id centroid along normalized arc length.
+    pub clump: f32
+    /// Wet/snow cohesion: short-range attraction toward local cell center of mass (s^-2).
+    pub cohesion: f32
+    /// Enable solid segment-segment (capsule-capsule) unilateral non-penetration contact.
+    pub self_contact: bool
+    /// Minimum effective capsule contact radius in metres for self_contact.
+    pub contact_radius: f32
+}
+
+pub fn InteractionParams.default() -> InteractionParams {
+    InteractionParams {
+        cell_size: 0.015f32
+        grid_buckets: 0u32
+        repulsion: 0.0f32
+        target_density: 1.0f32
+        friction: 0.0f32
+        clump: 0.0f32
+        cohesion: 0.0f32
+        self_contact: false
+        contact_radius: 0.0f32
+    }
+}
+
+pub fn InteractionParams.has_eulerian(p: InteractionParams) -> bool {
+    p.repulsion > 0.0f32 || p.friction > 0.0f32 || p.clump > 0.0f32 || p.cohesion > 0.0f32
+}
+
+pub fn InteractionParams.is_active(p: InteractionParams) -> bool {
+    p.has_eulerian() || p.self_contact
+}
+
+pub fn InteractionParams.resolved_buckets(p: InteractionParams, point_count: u64) -> u32 fails { Error } {
+    if p.grid_buckets > 0x80000000u32 {
+        fail err_invalid("grid bucket count overflows u32 power of two")
+    }
+    if p.grid_buckets > 0u32 {
+        return grm_next_power_of_two(std.num.max(p.grid_buckets, 64u32))?
+    }
+    let doubled = if point_count > std.u64.MAX / 2u64 { std.u64.MAX } else { point_count * 2u64 }
+    let want = std.num.max(doubled, 4096u64)
+    if want > 0x80000000u64 {
+        fail err_invalid("grid bucket count overflows u32 power of two")
+    }
+    let p2 = grm_next_power_of_two(want.to_u32())?
+    std.num.max(p2, 4096u32)
+}
+
+pub fn InteractionParams.validate(p: InteractionParams) -> () fails { Error } {
+    if p.grid_buckets > 0x80000000u32 {
+        fail err_invalid("grid bucket count overflows u32 power of two")
+    }
+    if !std.f32.is_finite(p.cell_size)
+        || p.cell_size <= 1.0e-5f32
+        || !std.f32.is_finite(p.repulsion)
+        || p.repulsion < 0.0f32
+        || !std.f32.is_finite(p.target_density)
+        || p.target_density < 0.0f32
+        || !std.f32.is_finite(p.friction)
+        || p.friction < 0.0f32
+        || !std.f32.is_finite(p.clump)
+        || p.clump < 0.0f32
+        || !std.f32.is_finite(p.cohesion)
+        || p.cohesion < 0.0f32
+        || !std.f32.is_finite(p.contact_radius)
+        || p.contact_radius < 0.0f32
+    {
+        fail err_invalid("invalid strand interaction parameters")
+    }
+}
+
+priv fn grm_next_power_of_two(x: u32) -> u32 fails { Error } {
+    if x <= 1u32 {
+        return 1u32
+    }
+    if x > 0x80000000u32 {
+        fail err_invalid("grid bucket count overflows u32 power of two")
+    }
+    let lz = std.u32.leading_zeros(x - 1u32)
+    if lz == 0u32 {
+        fail err_invalid("grid bucket count overflows u32 power of two")
+    }
+    1u32 << (32u32 - lz)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ForceFieldKind {
+    Directional
+    Point
+    Vortex
+}
+
+priv fn grm_force_field_kind_code(k: ForceFieldKind) -> u32 {
+    match k {
+        .Directional => 0u32
+        .Point => 1u32
+        .Vortex => 2u32
+    }
+}
+
+/// External force field evaluated in world space (acceleration in m/s^2).
+@derive(Copy)
+pub struct ForceField {
+    pub kind: ForceFieldKind
+    pub position: [f32; 3]
+    pub direction: [f32; 3]
+    pub strength: f32
+    /// Falloff radius in metres; 0.0 means unbounded.
+    pub radius: f32
+}
+
+pub fn ForceField.validate(f: ForceField) -> () fails { Error } {
+    if !v3_is_finite(f.position)
+        || !v3_is_finite(f.direction)
+        || !std.f32.is_finite(f.strength)
+        || !std.f32.is_finite(f.radius)
+        || f.radius < 0.0f32
+    {
+        fail err_invalid("invalid force field")
+    }
+}
+
+pub fn ForceField.eval(f: ForceField, p: [f32; 3]) -> [f32; 3] {
+    let pos = f.position
+    let dir = safe_unit(f.direction, [0.0f32, 0.0f32, 1.0f32])
+    let d = v3_sub(p, pos)
+    let dist = v3_len(d)
+    let falloff = if f.radius > 0.0f32 {
+        std.f32.max(1.0f32 - dist / f.radius, 0.0f32)
+    } else {
+        1.0f32
+    }
+    if falloff <= 0.0f32 {
+        return v3_zero()
+    }
+    match f.kind {
+        .Directional => v3_scale(dir, f.strength * falloff)
+        .Point => {
+            let r = safe_unit(v3_neg(d), v3_zero())
+            v3_scale(r, f.strength * falloff)
+        }
+        .Vortex => {
+            let tang = safe_unit(v3_cross(dir, d), v3_zero())
+            v3_scale(tang, f.strength * falloff)
+        }
+    }
+}
+
+/// XPBD-Cosserat hair and fur simulation settings.
+pub struct GroomSettings {
+    pub fps: f32
+    pub substeps: u32
+    pub iterations: u32
+    pub gravity: [f32; 3]
+    pub wind: [f32; 3]
+    /// 3D divergence-free curl-noise wind amplitude (m/s).
+    pub wind_turbulence: f32
+    /// Spatial frequency of curl-noise wind (1/m).
+    pub wind_frequency: f32
+    /// Temporal speed of curl-noise wind (rad/s).
+    pub wind_speed: f32
+    /// XPBD Cosserat Darboux bend compliance (0 = maximally stiff, larger = softer).
+    pub bend_compliance: f32
+    /// XPBD Cosserat Darboux twist compliance (0 = maximally stiff, larger = softer).
+    pub twist_compliance: f32
+    /// Root-normal / groomed growth-direction angular stiffness in [0, 1].
+    pub root_stiffness: f32
+    /// Tip-to-root stiffness ratio (<= 1 gives stiff roots and supple tips).
+    pub stiffness_taper: f32
+    /// Linear viscous velocity damping rate (s^-1).
+    pub damping: f32
+    /// Angular viscous damping rate (s^-1).
+    pub angular_damping: f32
+    /// Air density (kg/m^3).
+    pub air_density: f32
+    /// Anisotropic drag coefficient normal to the strand tangent.
+    pub normal_drag: f32
+    /// Anisotropic drag coefficient parallel to the strand tangent.
+    pub tangent_drag: f32
+    /// Fibre mass density (kg/m^3).
+    pub density: f32
+    /// Extra collision margin added to each point's strand radius (m).
+    pub margin: f32
+    /// Static Coulomb friction coefficient.
+    pub static_friction: f32
+    /// Kinetic Coulomb friction coefficient (<= static_friction).
+    pub kinetic_friction: f32
+    /// Physical fibre Young's modulus E in Pascals.
+    pub young_modulus: f32
+    /// Fibre Poisson's ratio in [0, 0.5).
+    pub poisson: f32
+    /// Compute exact inverse-gravity intrinsic Darboux curvature from the styled rest pose.
+    pub gravity_compensation: bool
+    /// Gravity vector (m/s^2) in the rest-pose styling frame.
+    pub styled_gravity: [f32; 3]
+    /// Strand-strand Eulerian + capsule-capsule contact interaction parameters.
+    pub interaction: InteractionParams
+}
+
+pub fn GroomSettings.default() -> GroomSettings {
+    GroomSettings {
+        fps: 24.0f32
+        substeps: 8u32
+        iterations: 6u32
+        gravity: [0.0f32, 0.0f32, -9.81f32]
+        wind: [0.0f32, 0.0f32, 0.0f32]
+        wind_turbulence: 0.0f32
+        wind_frequency: 2.5f32
+        wind_speed: 3.0f32
+        bend_compliance: 2.0e-3f32
+        twist_compliance: 2.0e-3f32
+        root_stiffness: 0.35f32
+        stiffness_taper: 0.35f32
+        damping: 1.5f32
+        angular_damping: 2.5f32
+        air_density: 1.2f32
+        normal_drag: 1.2f32
+        tangent_drag: 0.06f32
+        density: 1300.0f32
+        margin: 0.001f32
+        static_friction: 0.35f32
+        kinetic_friction: 0.22f32
+        young_modulus: 0.0f32
+        poisson: 0.35f32
+        gravity_compensation: false
+        styled_gravity: [0.0f32, 0.0f32, 0.0f32]
+        interaction: InteractionParams.default()
+    }
+}
+
+priv fn grm_copy_settings(s: GroomSettings) -> GroomSettings {
+    GroomSettings {
+        fps: s.fps
+        substeps: s.substeps
+        iterations: s.iterations
+        gravity: s.gravity
+        wind: s.wind
+        wind_turbulence: s.wind_turbulence
+        wind_frequency: s.wind_frequency
+        wind_speed: s.wind_speed
+        bend_compliance: s.bend_compliance
+        twist_compliance: s.twist_compliance
+        root_stiffness: s.root_stiffness
+        stiffness_taper: s.stiffness_taper
+        damping: s.damping
+        angular_damping: s.angular_damping
+        air_density: s.air_density
+        normal_drag: s.normal_drag
+        tangent_drag: s.tangent_drag
+        density: s.density
+        margin: s.margin
+        static_friction: s.static_friction
+        kinetic_friction: s.kinetic_friction
+        young_modulus: s.young_modulus
+        poisson: s.poisson
+        gravity_compensation: s.gravity_compensation
+        styled_gravity: s.styled_gravity
+        interaction: s.interaction
+    }
+}
+
+/// Map a legacy dimensionless bend_compliance / twist_compliance to an effective
+/// Young's modulus (Pa) so default 2e-3 corresponds to 3.0 GPa human keratin.
+priv fn grm_compliance_to_young(compliance: f32) -> f64 {
+    if compliance <= 0.0f32 {
+        3.0e12f64
+    } else {
+        std.f64.min(6.0e6f64 / compliance.to_f64(), 3.0e12f64)
+    }
+}
+
+/// Effective bending Young's modulus in Pascals.
+pub fn GroomSettings.effective_young_bend(s: GroomSettings) -> f64 {
+    if s.young_modulus > 0.0f32 {
+        s.young_modulus.to_f64()
+    } else {
+        grm_compliance_to_young(s.bend_compliance)
+    }
+}
+
+/// Effective torsional Young's modulus in Pascals (GJ = E_t * I / (1 + poisson)).
+pub fn GroomSettings.effective_young_twist(s: GroomSettings) -> f64 {
+    if s.young_modulus > 0.0f32 {
+        s.young_modulus.to_f64()
+    } else {
+        grm_compliance_to_young(s.twist_compliance)
+    }
+}
+
+/// Resolved gravity vector (m/s^2) in the rest-pose styling frame used by
+/// inverse-gravity compensation.
+pub fn GroomSettings.effective_styled_gravity(s: GroomSettings) -> [f32; 3] {
+    let sg = s.styled_gravity
+    if sg[0] != 0.0f32 || sg[1] != 0.0f32 || sg[2] != 0.0f32 {
+        sg
+    } else {
+        let g_mag = v3_len(s.gravity)
+        [0.0f32, 0.0f32, if g_mag > 0.0f32 { -g_mag } else { -9.80665f32 }]
+    }
+}
+
+pub fn GroomSettings.validate(s: GroomSettings) -> () fails { Error } {
+    if !std.f32.is_finite(s.fps)
+        || s.fps <= 0.0f32
+        || s.substeps == 0u32
+        || s.iterations == 0u32
+        || !v3_is_finite(s.gravity)
+        || !v3_is_finite(s.styled_gravity)
+        || !v3_is_finite(s.wind)
+        || !std.f32.is_finite(s.wind_turbulence)
+        || s.wind_turbulence < 0.0f32
+        || !std.f32.is_finite(s.wind_frequency)
+        || s.wind_frequency < 0.0f32
+        || !std.f32.is_finite(s.wind_speed)
+        || !std.f32.is_finite(s.bend_compliance)
+        || s.bend_compliance < 0.0f32
+        || !std.f32.is_finite(s.twist_compliance)
+        || s.twist_compliance < 0.0f32
+        || !std.f32.is_finite(s.root_stiffness)
+        || s.root_stiffness < 0.0f32
+        || s.root_stiffness > 1.0f32
+        || !std.f32.is_finite(s.stiffness_taper)
+        || s.stiffness_taper < 0.0f32
+        || !std.f32.is_finite(s.damping)
+        || s.damping < 0.0f32
+        || !std.f32.is_finite(s.angular_damping)
+        || s.angular_damping < 0.0f32
+        || !std.f32.is_finite(s.air_density)
+        || s.air_density < 0.0f32
+        || !std.f32.is_finite(s.normal_drag)
+        || s.normal_drag < 0.0f32
+        || !std.f32.is_finite(s.tangent_drag)
+        || s.tangent_drag < 0.0f32
+        || !std.f32.is_finite(s.density)
+        || s.density <= 0.0f32
+        || !std.f32.is_finite(s.margin)
+        || s.margin < 0.0f32
+        || !std.f32.is_finite(s.static_friction)
+        || s.static_friction < 0.0f32
+        || !std.f32.is_finite(s.kinetic_friction)
+        || s.kinetic_friction < 0.0f32
+        || s.kinetic_friction > s.static_friction + 1.0e-6f32
+        || !std.f32.is_finite(s.young_modulus)
+        || s.young_modulus < 0.0f32
+        || !std.f32.is_finite(s.poisson)
+        || s.poisson < 0.0f32
+        || s.poisson >= 0.5f32
+    {
+        fail err_invalid("invalid groom simulation settings")
+    }
+    s.interaction.validate()?
+}
+
+/// Per-frame inputs to CPU and GPU groom solvers (owned fields, no borrows).
+pub struct StepInput {
+    /// Current rigid frame (used for strands with RootBinding.Rigid).
+    pub rigid: RigidFrame
+    /// Current deforming skin mesh (required if any strand has RootBinding.Surface).
+    pub skin: Option<SkinMesh>
+    /// World-space colliders for this frame.
+    pub colliders: Colliders
+    /// Optional external force fields.
+    pub force_fields: Vec<ForceField>
+    /// Optional wind override for this frame (None uses GroomSettings.wind).
+    pub wind: Option<[f32; 3]>
+    /// Optional per-strand world-space root pose overrides (length strand_count or empty).
+    pub root_frames: Vec<RigidFrame>
+}
+
+pub fn StepInput.new(move colliders: Colliders) -> StepInput {
+    StepInput {
+        rigid: RigidFrame.default()
+        skin: .None
+        colliders: colliders
+        force_fields: Vec.new<ForceField>()
+        wind: .None
+        root_frames: Vec.new<RigidFrame>()
+    }
+}
+
+/// Parameters for the one-shot quasi-static equilibrium settler.
+@derive(Copy)
+pub struct SettleParams {
+    pub max_steps: u32
+    pub substeps: u32
+    pub iterations: u32
+    pub dt: f32
+    /// Heavy viscous damping rate (s^-1) for quasi-static settling.
+    pub damping: f32
+    /// Stop once peak per-step particle displacement falls below this value (metres).
+    pub tolerance: f32
+    /// Zero velocities between steps for monotone energy decay and zero overshoot.
+    pub velocity_reset: bool
+}
+
+pub fn SettleParams.default() -> SettleParams {
+    SettleParams {
+        max_steps: 1000u32
+        substeps: 4u32
+        iterations: 8u32
+        dt: 1.0f32 / 30.0f32
+        damping: 10.0f32
+        tolerance: 3.0e-5f32
+        velocity_reset: false
+    }
+}
+
+pub fn SettleParams.validate(p: SettleParams) -> () fails { Error } {
+    if p.max_steps == 0u32
+        || p.substeps == 0u32
+        || p.iterations == 0u32
+        || !std.f32.is_finite(p.dt)
+        || p.dt <= 0.0f32
+        || !std.f32.is_finite(p.damping)
+        || p.damping < 0.0f32
+        || !std.f32.is_finite(p.tolerance)
+        || p.tolerance <= 0.0f32
+    {
+        fail err_invalid("invalid settle parameters")
+    }
+}
+
+/// Per-frame diagnostics emitted by both CPU and GPU groom solvers.
+@derive(Copy)
+pub struct GroomDiagnostics {
+    pub peak_strain: f32
+    pub max_penetration: f32
+    pub max_disp: f32
+    pub max_speed: f32
+    pub contacts: u32
+    pub elapsed_ms: f64
+}
+
+pub fn GroomDiagnostics.default() -> GroomDiagnostics {
+    GroomDiagnostics {
+        peak_strain: 0.0f32
+        max_penetration: 0.0f32
+        max_disp: 0.0f32
+        max_speed: 0.0f32
+        contacts: 0u32
+        elapsed_ms: 0.0f64
+    }
+}
+
+/// Simulated frame output (world-space CSR points and edge orientations).
+pub struct GroomFrame {
+    pub points: Vec<[f32; 3]>
+    pub velocities: Vec<[f32; 3]>
+    pub orientations: Vec<[f32; 4]>
+    pub diagnostics: GroomDiagnostics
+}
+
+/// Result of one-shot static equilibrium settling.
+pub struct SettleReport {
+    pub points: Vec<[f32; 3]>
+    pub orientations: Vec<[f32; 4]>
+    pub steps: u32
+    pub converged: bool
+    pub max_disp: f32
+    pub peak_strain: f32
+    pub max_penetration: f32
+    /// Gravitational potential energy recorded after each step (CPU) or initial/final (GPU).
+    pub energy_history: Vec<f64>
+    pub elapsed_ms: f64
+}
+
+// ---------------------------------------------------------------------------
+// Shared packed CPU/GPU representations
+// ---------------------------------------------------------------------------
+
+/// 8 words (32 bytes): offset, len, clump_id, part_id, stiffness_scale, population, l_ref, pad1.
+@derive(Copy)
+pub struct GpuStrand {
+    pub offset: u32
+    pub len: u32
+    pub clump_id: u32
+    pub part_id: u32
+    pub stiffness_scale: f32
+    pub population: f32
+    /// Reference edge length (metres) used to keep Implicit ABA dimensionless and well-conditioned.
+    pub l_ref: f32
+    pub pad1: f32
+}
+
+/// 12 words (48 bytes): rest_len, radius, inv_mass, u, omega0, stiff.
+@derive(Copy)
+pub struct GpuRest {
+    /// For point i > 0: rest length of edge (i-1, i). For i == 0: 0.0.
+    pub rest_len: f32
+    pub radius: f32
+    /// Normalized inverse mass (0 for pinned root i == 0).
+    pub inv_mass: f32
+    /// Normalized arc-length coordinate u in [0, 1].
+    pub u: f32
+    /// For edge e (stored at start + e): intrinsic zero-gravity Darboux rotation
+    /// vector theta0 = log(q_{e-1}^* * q_e) in xyz; w = 0.
+    pub omega0: [f32; 4]
+    /// x = k_b / (m_ref * l_ref^2), y = k_t / (m_ref * l_ref^2),
+    /// z = m_i / m_ref (0 at root), w = I_rot / (m_ref * l_ref^2).
+    pub stiff: [f32; 4]
+}
+
+/// 24 words (96 bytes). Not Copy (exceeds 64-byte Copy limit).
+pub struct GpuParticle {
+    /// World position xyz, w = strand index bit pattern (std.f32.from_bits) for scatter.
+    pub pos: [f32; 4]
+    /// Substep-start position xyz, w = 0 (enables arbitrary strand length with zero cap).
+    pub prev_pos: [f32; 4]
+    /// World velocity xyz (reused as contact normal + flag during constraint solve).
+    pub vel: [f32; 4]
+    /// Edge orientation quaternion xyzw (for i < len - 1; last edge at tip).
+    pub quat: [f32; 4]
+    /// Substep-start edge orientation quaternion xyzw.
+    pub prev_quat: [f32; 4]
+    /// Edge angular velocity xyz (reused as contact surface velocity during solve).
+    pub ang_vel: [f32; 4]
+}
+
+/// 16 words (64 bytes): prev_pos, curr_pos, prev_q, curr_q.
+@derive(Copy)
+pub struct GpuRoot {
+    pub prev_pos: [f32; 4]
+    pub curr_pos: [f32; 4]
+    pub prev_q: [f32; 4]
+    pub curr_q: [f32; 4]
+}
+
+/// 64 words (256 bytes), matching GroomParams in slot_map.txt and struct_layouts.txt.
+/// Word 48 is named layout (WGSL grid_layout). Not Copy (exceeds 64-byte Copy limit).
+pub struct GpuParams {
+    /// xyz = gravity, w = substep h.
+    pub gravity_h: [f32; 4]
+    /// xyz = wind, w = sim_time.
+    pub wind_t: [f32; 4]
+    /// x = turbulence, y = frequency, z = speed, w = inv_frame_dt.
+    pub turb: [f32; 4]
+    /// x = bend_compliance, y = twist_compliance, z = root_stiffness, w = stiffness_taper.
+    pub cosserat: [f32; 4]
+    /// x = lin_damp_factor, y = ang_damp_factor, z = drag_coeff_normal, w = drag_coeff_tangent.
+    pub drag: [f32; 4]
+    /// x = margin, y = mu_s, z = mu_k, w = max_pen_depth.
+    pub contact: [f32; 4]
+    /// x = cell_size, y = repulsion, z = target_density, w = inter_friction_blend.
+    pub interact0: [f32; 4]
+    /// x = clump, y = cohesion, z = t0, w = t1.
+    pub interact1: [f32; 4]
+    /// xyz = groom_center (for bounded fixed-point clump accumulation), w = ftl_vel_scale.
+    pub center_ftl: [f32; 4]
+    /// x = strand_count, y = point_count, z = iterations, w = flags.
+    pub counts: [u32; 4]
+    /// x = sphere_count, y = capsule_count, z = field_count, w = grid_buckets.
+    pub prim_counts: [u32; 4]
+    /// x = cap_off_v4, y = field_off_v4, z = tri_off_v4, w = vert_off_v4.
+    pub offsets: [u32; 4]
+    /// x = clump_count, y = clump_off_i32, z = diag_off_i32, w = dispatch_x.
+    pub layout: [u32; 4]
+    /// x = scatter_dispatch_x, y = substep_idx, z = substeps, w = max_steps.
+    pub dispatch: [u32; 4]
+    /// x = contact_cell_size, y = contact_radius, z = 0, w = 0.
+    pub self_col: [f32; 4]
+    /// x = seg_head_off_i32, y = seg_next_off_i32, z = seg_acc_off_i32, w = 0.
+    pub self_layout: [u32; 4]
+}
+
+pub struct CompiledGroom {
+    pub strands: Vec<GpuStrand>
+    pub rest: Vec<GpuRest>
+    pub particles: Vec<GpuParticle>
+    pub clump_count: u32
+    pub center: [f32; 3]
+    pub point_masses: Vec<f64>
+    pub max_edge_len: f32
+    pub max_radius: f32
+}
+
+// ---------------------------------------------------------------------------
+// f64 quaternion helpers (matching glam DQuat / DVec3 arithmetic)
+// ---------------------------------------------------------------------------
+
+priv fn grm_v3_to_d3(p: [f32; 3]) -> [f64; 3] {
+    [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()]
+}
+
+priv fn grm_dq_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+priv fn grm_dq_conj(q: [f64; 4]) -> [f64; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+priv fn grm_dq_norm(q: [f64; 4]) -> [f64; 4] {
+    let l2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+    let inv = 1.0f64 / std.f64.sqrt(l2)
+    [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+}
+
+priv fn grm_dq_from_q32_norm(q: [f32; 4]) -> [f64; 4] {
+    grm_dq_norm([q[0].to_f64(), q[1].to_f64(), q[2].to_f64(), q[3].to_f64()])
+}
+
+priv fn grm_dq_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let u = [q[0], q[1], q[2]]
+    let t = d3_scale(d3_cross(u, v), 2.0f64)
+    d3_add(d3_add(v, d3_scale(t, q[3])), d3_cross(u, t))
+}
+
+priv fn grm_dqlog(q: [f64; 4]) -> [f64; 3] {
+    let flip = q[3] < 0.0f64
+    let v = if flip {
+        [-q[0], -q[1], -q[2]]
+    } else {
+        [q[0], q[1], q[2]]
+    }
+    let w = if flip { -q[3] } else { q[3] }
+    let sn = d3_len(v)
+    if sn < 1.0e-12f64 {
+        d3_scale(v, 2.0f64)
+    } else {
+        let k = 2.0f64 * std.f64.atan2(sn, w) / sn
+        d3_scale(v, k)
+    }
+}
+
+/// Compute physical per-joint (k_b, k_t) in N*m/rad and per-node masses in kg (all in f64).
+priv fn compute_strand_mechanics(
+    radii: [f32],
+    lens: [f32],
+    stiff_scale: f32,
+    settings: GroomSettings,
+) -> (Vec<f64>, Vec<(f64, f64)>, f64, f64) {
+    let len = radii.len()
+    let n_edges = if len > 1u64 { len - 1u64 } else { 0u64 }
+    let rho = settings.density.to_f64()
+    let e_bend = settings.effective_young_bend()
+    let e_twist = settings.effective_young_twist()
+    let inv_one_plus_nu = 1.0f64 / (1.0f64 + settings.poisson.to_f64())
+    let pi = std.f64.PI
+    let scale = stiff_scale.to_f64()
+    let taper_end = settings.stiffness_taper.to_f64()
+    let root_s = std.f64.clamp(settings.root_stiffness.to_f64(), 0.0f64, 1.0f64)
+
+    let total_l = 0.0f64
+    for i in 0u64..lens.len() {
+        total_l = total_l + lens[i].to_f64()
+    }
+    let l_ref = if n_edges > 0u64 {
+        std.f64.max(total_l / n_edges.to_f64(), 1.0e-6f64)
+    } else {
+        1.0e-6f64
+    }
+    let r_ref = if len > 0u64 { std.f64.max(radii[0].to_f64(), 1.0e-6f64) } else { 1.0e-6f64 }
+    let m_ref = std.f64.max(pi * r_ref * r_ref * l_ref * rho, 1.0e-30f64)
+
+    let masses: Vec<f64> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let r = radii[i].to_f64()
+        let l_prev = if i > 0u64 && i - 1u64 < lens.len() { lens[i - 1u64].to_f64() } else { 0.0f64 }
+        let l_next = if i + 1u64 < len && i < lens.len() { lens[i].to_f64() } else { 0.0f64 }
+        let seg_len = 0.5f64 * (l_prev + l_next)
+        masses.push(std.f64.max(pi * r * r * seg_len * rho, 1.0e-30f64))
+    }
+
+    let joints: Vec<(f64, f64)> = Vec.with_capacity(n_edges)
+    for e in 0u64..n_edges {
+        let r = radii[e].to_f64()
+        let u = e.to_f64() / n_edges.to_f64()
+        let taper = std.f64.max(1.0f64 + (taper_end - 1.0f64) * u, 1.0e-4f64) * scale
+        let i_area = pi * r * r * r * r * 0.25f64
+        let ei = e_bend * i_area * taper
+        let gj = e_twist * i_area * inv_one_plus_nu * taper
+        if e == 0u64 {
+            let l0 = if lens.len() > 0u64 { std.f64.max(lens[0u64].to_f64(), 1.0e-9f64) } else { 1.0e-9f64 }
+            let kb = root_s * (2.0f64 * ei / l0)
+            let kt = root_s * (2.0f64 * gj / l0)
+            joints.push((kb, kt))
+        } else {
+            let lp = if e - 1u64 < lens.len() { lens[e - 1u64].to_f64() } else { 0.0f64 }
+            let lc = if e < lens.len() { lens[e].to_f64() } else { 0.0f64 }
+            let l_bar = std.f64.max(0.5f64 * (lp + lc), 1.0e-9f64)
+            joints.push((ei / l_bar, gj / l_bar))
+        }
+    }
+    (masses, joints, m_ref, l_ref)
+}
+
+/// Compute per-node Castigliano cantilever bending stiffness divided by nodal mass
+/// (k_cant_i / m_i, in s^-2) for implicit-step effective-mass weighting in
+/// strand-strand contact (m_eff = m_i * (1 + h^2 * k_cant_i / m_i)).
+priv fn grm_compute_cantilever_k_over_m(
+    lens: [f32],
+    masses: [f64],
+    joints: [(f64, f64)],
+) -> Vec<f32> {
+    let len = masses.len()
+    let out: Vec<f32> = Vec.filled(len, 0.0f32)
+    if len <= 1u64 {
+        return out
+    }
+    let s_cur = 0.0f64
+    let sum0 = 0.0f64
+    let sum1 = 0.0f64
+    let sum2 = 0.0f64
+    let free = false
+    let n_pairs = std.num.min(std.num.min(len - 1u64, lens.len()), joints.len())
+    for e in 0u64..n_pairs {
+        let kb = joints[e].0
+        if kb <= 1.0e-30f64 {
+            free = true
+        } else if !free {
+            let inv_k = 1.0f64 / kb
+            sum0 = sum0 + inv_k
+            sum1 = sum1 + s_cur * inv_k
+            sum2 = sum2 + s_cur * s_cur * inv_k
+        }
+        s_cur = s_cur + lens[e].to_f64()
+        if !free {
+            let c = std.f64.max(s_cur * s_cur * sum0 - 2.0f64 * s_cur * sum1 + sum2, 1.0e-30f64)
+            let k_over_m = std.f64.clamp(1.0f64 / (c * masses[e + 1u64]), 0.0f64, 1.0e20f64)
+            out[e + 1u64] = k_over_m.to_f32()
+        }
+    }
+    out
+}
+
+/// Solve for unilateral (lambda_c >= 0) support forces at styled nodes resting on
+/// colliders that minimize 0.5 * sum_e M_e(lambda)^T C_e^{-1} M_e(lambda), and
+/// add their reaction moments into grav_moments.
+priv fn grm_apply_support_reactions(
+    wpts: [[f32; 3]],
+    radii: [f32],
+    margin: f32,
+    root_q: [f32; 4],
+    quats: [[f32; 4]],
+    joints: [(f64, f64)],
+    colliders: Colliders,
+    styled_grav: [f64; 3],
+    mut grav_moments: Vec<[f64; 3]>,
+) {
+    let n_edges = joints.len()
+    let up = d3_normalize_or_zero(d3_neg(styled_grav))
+    // Collect styled nodes touching a collider (<= 3 mm) or lying in a layered groom
+    // above an upward-facing supporting surface such as a shoulder/collar (<= 20 mm).
+    let contacts: Vec<(u64, [f64; 3])> = Vec.new<(u64, [f64; 3])>()
+    for i in 1u64..=n_edges {
+        let clear = radii[i] + margin
+        let p: [f32; 3] = wpts[i]
+        let hit = query_contact(colliders, p, p, clear, 1.0f32, 1.0f32, 0.0f32)
+        if v3_len_sq(hit.normal) > 0.5f32 {
+            let n = d3_normalize(grm_v3_to_d3(hit.normal))
+            if hit.gap <= 0.003f32 || (hit.gap <= 0.020f32 && d3_dot(n, up) > 0.15f64) {
+                contacts.push((i, n))
+            }
+        }
+    }
+    let nc = contacts.len()
+    if nc == 0u64 {
+        return
+    }
+
+    // Build weighted Jacobian rows: for each joint e, J_{e, c} = C_e^{-1/2} (q_{e-1}^* ((x_i - x_e) x n_i))
+    // and rhs r_e = C_e^{-1/2} (q_{e-1}^* M_grav,e).
+    let h_mat: Vec<f64> = Vec.filled(nc * nc, 0.0f64)
+    let c_vec: Vec<f64> = Vec.filled(nc, 0.0f64)
+    let col_j: Vec<[f64; 3]> = Vec.filled(nc, d3_zero())
+    for e in 0u64..n_edges {
+        let kb = joints[e].0
+        let kt = joints[e].1
+        let wb = if kb > 1.0e-30f64 { 1.0f64 / kb } else { 0.0f64 }
+        let wt = if kt > 1.0e-30f64 { 1.0f64 / kt } else { 0.0f64 }
+        if wb == 0.0f64 && wt == 0.0f64 {
+            continue
+        }
+        let qp: [f32; 4] = if e == 0u64 { root_q } else { quats[e - 1u64] }
+        let qp_inv = grm_dq_conj(grm_dq_from_q32_norm(qp))
+        let wpt_e: [f32; 3] = wpts[e]
+        let xe = grm_v3_to_d3(wpt_e)
+        let gm: [f64; 3] = grav_moments[e]
+        let mg = grm_dq_rotate(qp_inv, gm)
+        let swb = std.f64.sqrt(wb)
+        let swt = std.f64.sqrt(wt)
+        let re = [mg[0] * swb, mg[1] * swb, mg[2] * swt]
+        for ci in 0u64..nc {
+            let item: (u64, [f64; 3]) = contacts[ci]
+            let ni = item.0
+            let nrm = item.1
+            if ni > e {
+                let wpt_ni: [f32; 3] = wpts[ni]
+                let m = grm_dq_rotate(qp_inv, d3_cross(d3_sub(grm_v3_to_d3(wpt_ni), xe), nrm))
+                let j = [m[0] * swb, m[1] * swb, m[2] * swt]
+                col_j[ci] = j
+                c_vec[ci] = c_vec[ci] + d3_dot(j, re)
+            } else {
+                col_j[ci] = d3_zero()
+            }
+        }
+        for a in 0u64..nc {
+            let ja: [f64; 3] = col_j[a]
+            if ja[0] == 0.0f64 && ja[1] == 0.0f64 && ja[2] == 0.0f64 {
+                continue
+            }
+            let row = a * nc
+            for b in a..nc {
+                let jb: [f64; 3] = col_j[b]
+                let v = d3_dot(ja, jb)
+                h_mat[row + b] = h_mat[row + b] + v
+                if b != a {
+                    h_mat[b * nc + a] = h_mat[b * nc + a] + v
+                }
+            }
+        }
+    }
+
+    // Tiny Tikhonov regularization for strict convexity when contacts are redundant,
+    // scaled by the trace so it is completely unit-invariant.
+    let max_diag = 0.0f64
+    for i in 0u64..nc {
+        max_diag = std.f64.max(max_diag, h_mat[i * nc + i])
+    }
+    if max_diag <= 0.0f64 {
+        return
+    }
+    let reg = max_diag * 1.0e-10f64
+    for i in 0u64..nc {
+        h_mat[i * nc + i] = h_mat[i * nc + i] + reg
+    }
+
+    // Projected Gauss-Seidel for min_{lambda >= 0} 0.5 lambda^T H lambda + c^T lambda.
+    let lambda: Vec<f64> = Vec.filled(nc, 0.0f64)
+    let it = 0u64
+    while it < 400u64 {
+        it = it + 1u64
+        let max_delta = 0.0f64
+        let max_val = 0.0f64
+        for i in 0u64..nc {
+            let diag = h_mat[i * nc + i]
+            if diag <= 0.0f64 {
+                continue
+            }
+            let sum = c_vec[i]
+            for j in 0u64..nc {
+                if j != i {
+                    sum = sum + h_mat[i * nc + j] * lambda[j]
+                }
+            }
+            let next = std.f64.max(-sum / diag, 0.0f64)
+            max_delta = std.f64.max(max_delta, std.f64.abs(next - lambda[i]))
+            max_val = std.f64.max(max_val, next)
+            lambda[i] = next
+        }
+        if max_delta <= 1.0e-10f64 * std.f64.max(max_val, 1.0e-30f64) {
+            break
+        }
+    }
+
+    // Add the unilateral support reaction moments in O(N) via backward sweep.
+    let node_f: Vec<[f64; 3]> = Vec.filled(n_edges + 1u64, d3_zero())
+    for ci in 0u64..nc {
+        if lambda[ci] > 0.0f64 {
+            let item: (u64, [f64; 3]) = contacts[ci]
+            let ni = item.0
+            let nrm = item.1
+            node_f[ni] = d3_add(node_f[ni], d3_scale(nrm, lambda[ci]))
+        }
+    }
+    let cum_f = d3_zero()
+    let cum_m = d3_zero()
+    let er = n_edges
+    while er > 0u64 {
+        er = er - 1u64
+        cum_f = d3_add(cum_f, node_f[er + 1u64])
+        let w0: [f32; 3] = wpts[er]
+        let w1: [f32; 3] = wpts[er + 1u64]
+        let edge_vec = d3_sub(grm_v3_to_d3(w1), grm_v3_to_d3(w0))
+        cum_m = d3_add(cum_m, d3_cross(edge_vec, cum_f))
+        grav_moments[er] = d3_add(grav_moments[er], cum_m)
+    }
+}
+
+/// Recompute GpuRest.stiff and omega0[3] (k_cant / m) in place when
+/// GroomSettings stiffness parameters change.
+pub fn recompute_rest_stiff(
+    strands: [GpuStrand],
+    mut rest: [GpuRest],
+    settings: GroomSettings,
+) {
+    for si in 0u64..strands.len() {
+        let st: GpuStrand = strands[si]
+        let start = st.offset.to_u64()
+        let len = st.len.to_u64()
+        let radii: Vec<f32> = Vec.with_capacity(len)
+        for i in 0u64..len {
+            radii.push(rest[start + i].radius)
+        }
+        let lens: Vec<f32> = Vec.with_capacity(len - 1u64)
+        for i in 1u64..len {
+            lens.push(rest[start + i].rest_len)
+        }
+        let mech = compute_strand_mechanics(radii, lens, st.stiffness_scale, settings)
+        let masses = mech.0
+        let joints = mech.1
+        let m_ref = mech.2
+        let l_ref = mech.3
+        let k_over_m = grm_compute_cantilever_k_over_m(lens, masses, joints)
+        let denom = m_ref * l_ref * l_ref
+        for i in 0u64..len {
+            let m_norm = if i == 0u64 { 0.0f64 } else { masses[i] / m_ref }
+            let kb_n = 0.0f64
+            let kt_n = 0.0f64
+            let i_rot_n = 0.0f64
+            if i < len - 1u64 {
+                let kb = joints[i].0
+                let kt = joints[i].1
+                let r = radii[i].to_f64()
+                let m_edge = masses[i + 1u64] / m_ref
+                let ratio = r / l_ref
+                let ir = std.f64.max(0.5f64 * ratio * ratio * m_edge, 1.0e-6f64)
+                kb_n = kb / denom
+                kt_n = kt / denom
+                i_rot_n = ir
+            } else {
+                kb_n = 0.0f64
+                kt_n = 0.0f64
+                i_rot_n = 1.0e-6f64
+            }
+            rest[start + i].stiff = [kb_n.to_f32(), kt_n.to_f32(), m_norm.to_f32(), i_rot_n.to_f32()]
+            rest[start + i].omega0[3] = k_over_m[i]
+        }
+    }
+}
+
+pub fn compile_groom(
+    groom: Groom,
+    settings: GroomSettings,
+    initial_rigid: RigidFrame,
+    initial_skin: Option<SkinMesh>,
+) -> (CompiledGroom, Vec<([f32; 3], [f32; 4])>) fails { Error } {
+    compile_groom_with_colliders(groom, settings, initial_rigid, initial_skin, .None)?
+}
+
+pub fn compile_groom_with_colliders(
+    groom: Groom,
+    settings: GroomSettings,
+    initial_rigid: RigidFrame,
+    initial_skin: Option<SkinMesh>,
+    support_colliders: Option<Colliders>,
+) -> (CompiledGroom, Vec<([f32; 3], [f32; 4])>) fails { Error } {
+    groom.validate()?
+    settings.validate()?
+    initial_rigid.validate()?
+    if groom.has_surface_bindings() {
+        if initial_skin is .None {
+            fail err_invalid("groom has surface bindings but no skin mesh was supplied")
+        }
+        if initial_skin is .Some(skin) {
+            skin.validate()?
+            for i in 0u64..groom.bindings.len() {
+                let b: RootBinding = groom.bindings[i]
+                match b {
+                    .Surface(sb) => {
+                        if sb.tri_idx.to_u64() >= skin.triangles.len() {
+                            fail err_invalid("surface binding tri_idx out of bounds")
+                        }
+                    }
+                    .Rigid { .. } => {}
+                }
+            }
+        }
+    }
+
+    let ns = groom.strand_count()
+    let np = groom.point_count()
+    let strands: Vec<GpuStrand> = Vec.with_capacity(ns)
+    let rest: Vec<GpuRest> = Vec.with_capacity(np)
+    let particles: Vec<GpuParticle> = Vec.with_capacity(np)
+    let point_masses: Vec<f64> = Vec.with_capacity(np)
+    let roots: Vec<([f32; 3], [f32; 4])> = Vec.with_capacity(ns)
+    let max_clump = 0u32
+    let edge_cursor = 0u64
+    let sum_pos = v3_zero()
+    let max_edge_len = 0.0f32
+    let max_radius = 0.0f32
+    let global_m_ref = 0.0f64
+    let sg = settings.effective_styled_gravity()
+    let styled_grav_d = grm_v3_to_d3(sg)
+
+    let q_rigid = initial_rigid.quat()
+    let q_rigid_d = grm_dq_from_q32_norm(q_rigid)
+    let o_rigid = initial_rigid.origin
+
+    for s in 0u64..ns {
+        let start = groom.offsets[s].to_u64()
+        let end = groom.offsets[s + 1u64].to_u64()
+        let len = end - start
+        let clump_id = if s < groom.clump_ids.len() { groom.clump_ids[s] } else { 0u32 }
+        if !groom.clump_ids.is_empty() {
+            let next_clump = if clump_id == std.u32.MAX { std.u32.MAX } else { clump_id + 1u32 }
+            max_clump = std.num.max(max_clump, next_clump)
+        }
+        let part_id = if s < groom.part_ids.len() { groom.part_ids[s] } else { 0u32 }
+        let stiff = if s < groom.stiffness_scale.len() { groom.stiffness_scale[s] } else { 1.0f32 }
+        let pop = if s < groom.population.len() { groom.population[s] } else { 1.0f32 }
+
+        let strand_slot = strands.len()
+        strands.push(GpuStrand {
+            offset: start.to_u32()
+            len: len.to_u32()
+            clump_id: clump_id
+            part_id: part_id
+            stiffness_scale: stiff
+            population: pop
+            l_ref: 1.0f32
+            pad1: 0.0f32
+        })
+
+        let root_pos = v3_zero()
+        let root_q = q_identity()
+        let is_rigid = false
+        let binding: RootBinding = groom.bindings[s]
+        match binding {
+            .Rigid { local_pos, rest_frame } => {
+                root_pos = v3_add(q_mul_v3(q_rigid, local_pos), o_rigid)
+                root_q = q_norm(q_mul(q_rigid, q_norm(rest_frame)))
+                is_rigid = true
+            }
+            .Surface(sb) => {
+                match initial_skin {
+                    .Some(skin) => {
+                        let eval = sb.eval_in(skin, skin.positions)
+                        root_pos = eval.0
+                        root_q = eval.1
+                    }
+                    .None => fail err_invalid("groom has surface bindings but no skin mesh was supplied")
+                }
+            }
+        }
+        roots.push((root_pos, root_q))
+
+        // Compute world-space initial points and rest edge lengths.
+        let wpts: Vec<[f32; 3]> = Vec.with_capacity(len)
+        let local_root = groom.points[start]
+        for i in 0u64..len {
+            let p = groom.points[start + i]
+            let wp = if is_rigid {
+                v3_add(q_mul_v3(q_rigid, p), o_rigid)
+            } else {
+                v3_add(root_pos, v3_sub(p, local_root))
+            }
+            sum_pos = v3_add(sum_pos, wp)
+            wpts.push(wp)
+        }
+
+        let lens: Vec<f32> = Vec.with_capacity(len - 1u64)
+        for i in 0u64..len - 1u64 {
+            let w0: [f32; 3] = wpts[i]
+            let w1: [f32; 3] = wpts[i + 1u64]
+            lens.push(v3_distance(w1, w0))
+        }
+
+        // Compute rest edge material frames (parallel transport + optional intrinsic roll).
+        let quats: Vec<[f32; 4]> = Vec.with_capacity(len - 1u64)
+        let prev_q = root_q
+        for i in 0u64..len - 1u64 {
+            let w0: [f32; 3] = wpts[i]
+            let w1: [f32; 3] = wpts[i + 1u64]
+            let fallback = q_mul_v3(prev_q, [0.0f32, 0.0f32, 1.0f32])
+            let t = safe_unit(v3_sub(w1, w0), fallback)
+            let roll = if edge_cursor + i < groom.roll.len() { groom.roll[edge_cursor + i] } else { 0.0f32 }
+            let q = q_norm(q_mul(transport(prev_q, t), q_from_rot_z(roll)))
+            quats.push(q)
+            prev_q = q
+        }
+        let n_edges = len - 1u64
+        for i in 0u64..lens.len() {
+            max_edge_len = std.f32.max(max_edge_len, lens[i])
+        }
+        for i in start..end {
+            max_radius = std.f32.max(max_radius, groom.radii[i])
+        }
+        let mech = compute_strand_mechanics(groom.radii[start..end], lens, stiff, settings)
+        let masses = mech.0
+        let joints = mech.1
+        let m_ref = mech.2
+        let l_ref = mech.3
+        let k_over_m = grm_compute_cantilever_k_over_m(lens, masses, joints)
+        if global_m_ref == 0.0f64 {
+            global_m_ref = m_ref
+        }
+        strands[strand_slot].l_ref = l_ref.to_f32()
+        strands[strand_slot].pad1 = std.f32.max((m_ref / global_m_ref).to_f32(), 1.0e-20f32)
+        let denom = m_ref * l_ref * l_ref
+
+        // Exact backward moment integration for inverse-gravity rest shape (in f64),
+        // evaluated in the rest-pose styling frame so tilting initial_rigid never
+        // re-zeros the intrinsic zero-gravity Darboux curvature.
+        let grav_moments: Vec<[f64; 3]> = Vec.filled(n_edges, d3_zero())
+        if settings.gravity_compensation && groom.rest_darboux.is_empty() {
+            let strand_grav_d = if is_rigid {
+                grm_dq_rotate(q_rigid_d, styled_grav_d)
+            } else {
+                styled_grav_d
+            }
+            let cum_force = d3_zero()
+            let cum_moment = d3_zero()
+            let er = n_edges
+            while er > 0u64 {
+                er = er - 1u64
+                cum_force = d3_add(cum_force, d3_scale(strand_grav_d, masses[er + 1u64]))
+                let w0: [f32; 3] = wpts[er]
+                let w1: [f32; 3] = wpts[er + 1u64]
+                let edge_vec = d3_sub(grm_v3_to_d3(w1), grm_v3_to_d3(w0))
+                cum_moment = d3_add(cum_moment, d3_cross(edge_vec, cum_force))
+                grav_moments[er] = cum_moment
+            }
+            if support_colliders is .Some(col) {
+                grm_apply_support_reactions(
+                    wpts,
+                    groom.radii[start..end],
+                    settings.margin,
+                    root_q,
+                    quats,
+                    joints,
+                    col,
+                    strand_grav_d,
+                    mut grav_moments,
+                )
+            }
+        }
+
+        let edge_base = edge_cursor
+        edge_cursor = edge_cursor + n_edges
+
+        for i in 0u64..len {
+            let r = groom.radii[start + i]
+            let l_prev = if i > 0u64 { lens[i - 1u64] } else { 0.0f32 }
+            let mass = masses[i]
+            point_masses.push(mass)
+            let m_norm = if i == 0u64 { 0.0f64 } else { mass / m_ref }
+            let inv_mass = if i == 0u64 {
+                0.0f32
+            } else {
+                std.f32.clamp((m_ref / mass).to_f32(), 1.0e-3f32, 1.0e3f32)
+            }
+            let u = i.to_f32() / n_edges.to_f32()
+
+            let omega0: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let stiff_v: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            if i < n_edges {
+                let kb = joints[i].0
+                let kt = joints[i].1
+                let theta0: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                if !groom.rest_darboux.is_empty() {
+                    theta0 = groom.rest_darboux[edge_base + i]
+                } else {
+                    let qp: [f32; 4] = if i == 0u64 { root_q } else { quats[i - 1u64] }
+                    let qp_d = grm_dq_from_q32_norm(qp)
+                    let qc: [f32; 4] = quats[i]
+                    let qc_d = grm_dq_from_q32_norm(qc)
+                    let th0 = grm_dqlog(grm_dq_mul(grm_dq_conj(qp_d), qc_d))
+                    let th = th0
+                    if settings.gravity_compensation {
+                        let m_loc = grm_dq_rotate(grm_dq_conj(qp_d), grav_moments[i])
+                        if kb > 1.0e-30f64 {
+                            th = [th0[0] - m_loc[0] / kb, th0[1] - m_loc[1] / kb, th0[2]]
+                        }
+                        if kt > 1.0e-30f64 {
+                            th = [th[0], th[1], th[2] - m_loc[2] / kt]
+                        }
+                    }
+                    theta0 = [th[0].to_f32(), th[1].to_f32(), th[2].to_f32()]
+                }
+                let rd = r.to_f64()
+                let m_edge = masses[i + 1u64] / m_ref
+                let ratio = rd / l_ref
+                let ir = std.f64.max(0.5f64 * ratio * ratio * m_edge, 1.0e-6f64)
+                omega0 = [theta0[0], theta0[1], theta0[2], k_over_m[i]]
+                stiff_v = [
+                    (kb / denom).to_f32(),
+                    (kt / denom).to_f32(),
+                    m_norm.to_f32(),
+                    ir.to_f32(),
+                ]
+            } else {
+                omega0 = [0.0f32, 0.0f32, 0.0f32, k_over_m[i]]
+                stiff_v = [0.0f32, 0.0f32, m_norm.to_f32(), 1.0e-6f32]
+            }
+
+            rest.push(GpuRest {
+                rest_len: l_prev
+                radius: r
+                inv_mass: inv_mass
+                u: u
+                omega0: omega0
+                stiff: stiff_v
+            })
+
+            let q: [f32; 4] = if i < len - 1u64 {
+                quats[i]
+            } else {
+                quats[quats.len() - 1u64]
+            }
+            let wi: [f32; 3] = wpts[i]
+            let pos = [wi[0], wi[1], wi[2], std.f32.from_bits(s.to_u32())]
+            let qa = q
+            particles.push(GpuParticle {
+                pos: pos
+                prev_pos: pos
+                vel: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                quat: qa
+                prev_quat: qa
+                ang_vel: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            })
+        }
+    }
+
+    let center = if np > 0u64 {
+        v3_div(sum_pos, v3_splat(np.to_f32()))
+    } else {
+        v3_zero()
+    }
+    let compiled = CompiledGroom {
+        strands: strands
+        rest: rest
+        particles: particles
+        clump_count: std.num.max(max_clump, 1u32)
+        center: center
+        point_masses: point_masses
+        max_edge_len: max_edge_len
+        max_radius: max_radius
+    }
+    (compiled, roots)
+}
+
+priv fn eval_roots(
+    bindings: [RootBinding],
+    rigid: RigidFrame,
+    skin: Option<SkinMesh>,
+    root_frames: [RigidFrame],
+    prev: [([f32; 3], [f32; 4])],
+) -> (Vec<GpuRoot>, Vec<([f32; 3], [f32; 4])>) fails { Error } {
+    rigid.validate()?
+    if !root_frames.is_empty() && root_frames.len() != bindings.len() {
+        fail err_invalid("root_frames length must match strand count")
+    }
+    if prev.len() != bindings.len() {
+        fail err_invalid("prev roots length must match strand count")
+    }
+    let q_rigid = rigid.quat()
+    let o_rigid = rigid.origin
+    let gpu: Vec<GpuRoot> = Vec.with_capacity(bindings.len())
+    let curr: Vec<([f32; 3], [f32; 4])> = Vec.with_capacity(bindings.len())
+    for i in 0u64..bindings.len() {
+        let b: RootBinding = bindings[i]
+        let p1 = v3_zero()
+        let q1 = q_identity()
+        if !root_frames.is_empty() {
+            let rf: RigidFrame = root_frames[i]
+            rf.validate()?
+            p1 = rf.origin
+            q1 = rf.quat()
+        } else {
+            match b {
+                .Rigid { local_pos, rest_frame } => {
+                    p1 = v3_add(q_mul_v3(q_rigid, local_pos), o_rigid)
+                    q1 = q_norm(q_mul(q_rigid, q_norm(rest_frame)))
+                }
+                .Surface(sb) => {
+                    match skin {
+                        .Some(sk) => {
+                            if sb.tri_idx.to_u64() >= sk.triangles.len() {
+                                fail err_invalid("surface binding tri_idx out of bounds")
+                            }
+                            let eval = sb.eval_in(sk, sk.positions)
+                            p1 = eval.0
+                            q1 = eval.1
+                        }
+                        .None => fail err_invalid("groom has surface bindings but no skin mesh was supplied")
+                    }
+                }
+            }
+        }
+        let pv: ([f32; 3], [f32; 4]) = prev[i]
+        let p0: [f32; 3] = pv.0
+        let q0: [f32; 4] = pv.1
+        let q1s = if q_dot(q0, q1) < 0.0f32 { q_neg(q1) } else { q1 }
+        let g = GpuRoot {
+            prev_pos: [p0[0], p0[1], p0[2], 0.0f32]
+            curr_pos: [p1[0], p1[1], p1[2], 0.0f32]
+            prev_q: q0
+            curr_q: q1s
+        }
+        gpu.push(g)
+        curr.push((p1, q1s))
+    }
+    (gpu, curr)
+}
+
+/// Deterministic 3D spatial hash matching the groom shader.
+@overflow(wrap)
+pub fn hash_cell(ix: i32, iy: i32, iz: i32, mask: u32) -> u64 {
+    let hx = std.i32.cast_unsigned(ix) * 73856093u32
+    let hy = std.i32.cast_unsigned(iy) * 19349663u32
+    let hz = std.i32.cast_unsigned(iz) * 83492791u32
+    ((hx ^ hy ^ hz) & mask).to_u64()
+}
+
+/// Smooth, analytic, strictly divergence-free 3D curl-noise wind field
+/// (identical in host and shader, zero lookup tables).
+@overflow(wrap)
+pub fn curl_noise_3d(p: [f32; 3], phase: f32) -> [f32; 3] {
+    let x = p[0]
+    let y = p[1]
+    let z = p[2]
+    // Vector potential Psi = (sin(y + t)*cos(z*1.3 - t*0.7),
+    //                         sin(z + t*0.9)*cos(x*1.3 + t*0.5),
+    //                         sin(x - t*0.8)*cos(y*1.3 + t*0.6))
+    // curl(Psi) is analytically divergence-free.
+    let x08 = x - phase * 0.8f32
+    let y06 = y * 1.3f32 + phase * 0.6f32
+    let z09 = z + phase * 0.9f32
+    let x05 = x * 1.3f32 + phase * 0.5f32
+    let yp = y + phase
+    let z07 = z * 1.3f32 - phase * 0.7f32
+    let dpsi_z_dy = -1.3f32 * std.f32.sin(x08) * std.f32.sin(y06)
+    let dpsi_y_dz = std.f32.cos(z09) * std.f32.cos(x05)
+    let dpsi_x_dz = -1.3f32 * std.f32.sin(yp) * std.f32.sin(z07)
+    let dpsi_z_dx = std.f32.cos(x08) * std.f32.cos(y06)
+    let dpsi_y_dx = -1.3f32 * std.f32.sin(z09) * std.f32.sin(x05)
+    let dpsi_x_dy = std.f32.cos(yp) * std.f32.cos(z07)
+    v3_scale(
+        [
+            dpsi_z_dy - dpsi_y_dz,
+            dpsi_x_dz - dpsi_z_dx,
+            dpsi_y_dx - dpsi_x_dy,
+        ],
+        0.5f32,
+    )
+}
+
+pub fn pack_prims(colliders: Colliders, fields: [ForceField]) -> (Vec<[f32; 4]>, u32, u32) {
+    let want = colliders.spheres.len() * 2u64
+        + colliders.capsules.len() * 4u64
+        + fields.len() * 2u64
+    let cap = std.num.max(want, 1u64)
+    let out: Vec<[f32; 4]> = Vec.with_capacity(cap)
+    for i in 0u64..colliders.spheres.len() {
+        let s: SphereCollider = colliders.spheres[i]
+        out.push([s.prev_center[0], s.prev_center[1], s.prev_center[2], s.radius])
+        out.push([s.center[0], s.center[1], s.center[2], s.radius])
+    }
+    let cap_off = out.len().to_u32()
+    for i in 0u64..colliders.capsules.len() {
+        let c: CapsuleCollider = colliders.capsules[i]
+        out.push([c.prev_a[0], c.prev_a[1], c.prev_a[2], c.radius])
+        out.push([c.prev_b[0], c.prev_b[1], c.prev_b[2], 0.0f32])
+        out.push([c.a[0], c.a[1], c.a[2], c.radius])
+        out.push([c.b[0], c.b[1], c.b[2], 0.0f32])
+    }
+    let field_off = out.len().to_u32()
+    for i in 0u64..fields.len() {
+        let f: ForceField = fields[i]
+        out.push([f.position[0], f.position[1], f.position[2], f.strength])
+        out.push([
+            f.direction[0],
+            f.direction[1],
+            f.direction[2],
+            std.f32.from_bits(grm_force_field_kind_code(f.kind)),
+        ])
+        out.push([f.radius, 0.0f32, 0.0f32, 0.0f32])
+    }
+    if out.is_empty() {
+        out.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+    (out, cap_off, field_off)
+}

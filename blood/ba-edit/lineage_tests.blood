@@ -1,0 +1,785 @@
+namespace ba_edit.lineage
+
+// Ports of crates/ba-edit/tests/lineage.rs (all 9 tests).
+
+priv fn lnt_tmp(prefix: str) -> str needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let raw = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), prefix)?
+    ba_edit.os_canonicalize(raw)?
+}
+
+priv fn lnt_cleanup(dir: str) needs { ba_edit.EditOs } {
+    let _ = try ba_edit.os_remove_dir_all(dir)
+}
+
+priv fn lnt_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("lnt read failed: ${path}")
+    }
+}
+
+priv fn lnt_write(path: str, data: [u8]) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.write(path, data.to_vec()) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("lnt write failed: ${path}")
+    }
+}
+
+priv fn lnt_write_str(path: str, text: str) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    let b = std.bytes.of_str(text)
+    lnt_write(path, b.view_of())?
+}
+
+priv fn lnt_exists(path: str) -> bool needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("lnt exists failed: ${path}")
+    }
+}
+
+priv fn lnt_dir_len(path: str) -> u64 needs { std.sys.Fs } fails { ba_edit.Error } {
+    let entries = std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("lnt list failed: ${path}")
+    }
+    entries.len()
+}
+
+priv fn lnt_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn lnt_pad_i32(v: i32, width: u64) -> str {
+    let neg = v < 0i32
+    let absv: u64 = if neg {
+        (0i64 - v.to_i64()).to_u64()
+    } else {
+        v.to_i64().to_u64()
+    }
+    let digits = ""
+    std.text.push_u64(mut digits, absv)
+    let sign = if neg { "-" } else { "" }
+    let used = sign.len() + digits.len()
+    let pad: u64 = if width > used { width - used } else { 0u64 }
+    let out = ""
+    out.push(sign)
+    let z: u64 = 0u64
+    while z < pad {
+        out.push("0")
+        z += 1u64
+    }
+    out.push(digits)
+    out
+}
+
+priv fn lnt_cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn lnt_frames(values: [i32]) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(values.len())
+    let i: u64 = 0u64
+    while i < values.len() {
+        out.push(values[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn lnt_scene(path: str) -> Scene needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    match Scene.find(path)? {
+        .Some(s) => s,
+        .None => fail ba_edit.err("missing scene")
+    }
+}
+
+priv fn lnt_save(path: str, inputs: Inputs) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let scene = lnt_scene(path.clone())?
+    let save = scene.begin_save("", .None)?
+    ba_edit.ensure_parent_dir(path.clone())?
+    lnt_write_str(path, "scene")?
+    save.publish(inputs)?
+}
+
+priv fn lnt_release_lease(mut slot: Option<EditLease>) needs { ba_edit.EditOs } {
+    match move Option.take(mut slot) {
+        .Some(l) => l.release(),
+        .None => {}
+    }
+}
+
+priv fn lnt_warnings(report: std.json.Value) -> Vec<std.json.Value> fails { ba_edit.Error } {
+    let raw = ba_edit.j_req(report, "source_warnings")?
+    ba_edit.j_as_arr(raw)?
+}
+
+priv fn lnt_reason(report: std.json.Value) -> str fails { ba_edit.Error } {
+    let warns = lnt_warnings(report)?
+    if warns.len() == 0u64 {
+        fail ba_edit.err("missing source warning")
+    }
+    ba_edit.j_req_str(warns[0u64].clone(), "reason")?
+}
+
+priv fn lnt_receipt(hero: str, bytes: [u8]) -> Map<str, Option<str>> {
+    let m = Map.new<str, Option<str>>()
+    m.insert(hero.clone(), .Some(ba_edit.blake3_hex(bytes)))
+    m
+}
+
+priv fn lnt_print(line: str) needs { std.sys.Stdio } fails { ba_edit.Error } {
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("stdout write failed")
+    }
+}
+
+priv fn lnt_lease_receipt(p: ba_edit.Project, shot: str) -> str {
+    let lowered = std.text.ascii_lower_str(shot)
+    let key = ba_edit.blake3_hex(std.bytes.of_str(lowered).view_of())
+    ba_edit.path_join(p.directory(), ".baku-edit/leases/${key}.json")
+}
+
+priv fn lnt_recipe_scenario(recipe_text: str) -> Option<std.json.Value> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia, std.sys.Env } fails { ba_edit.Error } {
+    let base = lnt_tmp("ba-ed-lineage-rec-")?
+    defer lnt_cleanup(base)
+    let p = ba_edit.Project.open(base)?
+    let _ = p.init(ba_edit.Timeline.default())?
+    let dir = ba_edit.path_join(p.directory(), "shots/r1/cache")
+    ba_edit.os_create_dir_all(dir)?
+    lnt_write_str(ba_edit.path_join(dir, "recipe.json"), recipe_text)?
+    let path = ba_edit.path_join(p.directory(), "shots/r1/main.blend")
+    let inputs = Inputs.default()
+    inputs.caches.push(Fluid { path: dir.clone(), spray: false, frames: lnt_frames([1i32]) })
+    let _ = lnt_save(path, inputs)?
+    ba_edit.os_remove_dir_all(dir)?
+    let scene = lnt_scene(path)?
+    match scene.repair("shots/r1/cache", inputs)? {
+        .Some(r) => {
+            let cfg = r.config()
+            r.release()
+            .Some(cfg)
+        },
+        .None => .None
+    }
+}
+
+test "sibling_sources_share_one_checkout_and_scoped_dependencies" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = lnt_tmp("ba-ed-lineage-")?
+        defer lnt_cleanup(base.clone())
+        let root = ba_edit.os_canonicalize(base.clone())?
+        ba_edit.os_create_dir_all(ba_edit.path_join(root.clone(), "edit"))?
+        let project = ba_edit.Project.open(ba_edit.path_join(root.clone(), "edit"))?
+        let _ = project.init(ba_edit.Timeline.default())?
+        let path = ba_edit.path_join(root.clone(), "shots/s09b/floor.blend")
+        let cache = ba_edit.path_join(root.clone(), "assets/water")
+        ba_edit.os_create_dir_all(cache.clone())?
+        lnt_write_str(ba_edit.path_join(cache.clone(), "recipe.json"), "{\"scenario\":\"blood_spray\"}")?
+        let inputs = Inputs.default()
+        inputs.caches.push(Fluid { path: cache, spray: false, frames: lnt_frames([1i32]) })
+        let _ = lnt_save(path.clone(), inputs.clone())?
+        let scene = match Scene.open(ba_edit.path_join(root.clone(), "edit/s09b"), "")? {
+            .Some(s) => s,
+            .None => fail ba_edit.err("missing scene")
+        }
+        assert scene.path() == path
+        let resolved = project.resolve_source("s09b", .None)?
+        assert ba_edit.j_req_str(resolved, "canonical_path")? == path
+        assert ba_edit.j_req_u64(project.source_report()?, "shots_checked")? == 1u64
+        match scene.repair("assets/water", inputs.clone())? {
+            .Some(r) => r.release(),
+            .None => fail ba_edit.err("expected repair")
+        }
+        let no_lease: Option<EditLease> = .None
+        let (_, lease_slot) = scene.checkout("writer", mut no_lease, false)?
+        defer lnt_release_lease(mut lease_slot)
+        let literal = lnt_scene(path.clone())?
+        let err_res: Result<(std.json.Value, Option<EditLease>), ba_edit.Error> = try literal.checkout("other", mut no_lease, false)
+        let msg = match err_res {
+            .Err(e) => e.message,
+            .Ok(_) => fail ba_edit.err("checkout should fail")
+        }
+        assert msg.contains("session 'writer'")
+        assert msg.contains("pid ${ba_edit.os_pid()}")
+        let (_, ro_lease) = literal.checkout("reader", mut no_lease, true)?
+        assert ro_lease.is_none()
+        let save_err: Result<Save, ba_edit.Error> = try lnt_scene(path.clone())?.begin_save(path.clone(), .None)
+        assert save_err.is_err()
+        let old = ba_edit.path_join(root.clone(), "shots/s09b/old.blend")
+        lnt_write_str(old.clone(), "earlier")?
+        let (report, comparison) = lnt_scene(old.clone())?.checkout("other", mut no_lease, false)?
+        assert comparison.is_none()
+        let stale = ba_edit.j_req(report, "stale_scene")?
+        assert ba_edit.j_req_str(stale, "canonical")? == path
+        lnt_release_lease(mut lease_slot)
+        let (_, lease2) = literal.checkout("other", mut no_lease, false)?
+        assert lease2.is_some()
+        lnt_release_lease(mut lease2)
+        let save_err2: Result<Save, ba_edit.Error> = try lnt_scene(path.clone())?.begin_save(old, .None)
+        assert save_err2.is_err()
+        assert Scene.find(ba_edit.path_join(root.clone(), "scratch.blend"))?.is_none()
+    }
+}
+
+test "nested_edit_discovery_never_follows_aliases" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = lnt_tmp("ba-ed-lineage-")?
+        defer lnt_cleanup(base.clone())
+        let out_base = lnt_tmp("ba-ed-lineage-out-")?
+        defer lnt_cleanup(out_base.clone())
+        if !ba_edit.os_is_unix() {
+            return
+        }
+        let root = base.clone()
+        let outside = out_base.clone()
+        let _ = ba_edit.Project.open(outside.clone())?.init(ba_edit.Timeline.default())?
+        let path = ba_edit.path_join(root.clone(), "shots/s/main.blend")
+        let edit = ba_edit.path_join(root.clone(), "edit")
+        ba_edit.os_symlink(outside.clone(), edit.clone())?
+        let r1: Result<Option<Scene>, ba_edit.Error> = try Scene.find(path.clone())
+        assert r1.is_err()
+        ba_edit.os_remove_file_if_exists(edit.clone())?
+        ba_edit.os_create_dir_all(edit.clone())?
+        let edit_project = ba_edit.path_join(edit.clone(), "project.json")
+        ba_edit.os_symlink(ba_edit.path_join(outside.clone(), "project.json"), edit_project.clone())?
+        let r2: Result<Option<Scene>, ba_edit.Error> = try Scene.find(path.clone())
+        assert r2.is_err()
+        ba_edit.os_remove_file_if_exists(edit_project)?
+        let _ = ba_edit.Project.open(edit.clone())?.init(ba_edit.Timeline.default())?
+        let r3: Result<Option<Scene>, ba_edit.Error> = try Scene.find(ba_edit.path_join(root.clone(), "shots/s/../../else.blend"))
+        assert r3.is_err()
+        let shots_link = ba_edit.path_join(root.clone(), "shots")
+        ba_edit.os_symlink(outside.clone(), shots_link.clone())?
+        let r4: Result<Option<Scene>, ba_edit.Error> = try Scene.find(path.clone())
+        assert r4.is_err()
+        ba_edit.os_remove_file_if_exists(shots_link)?
+        let _ = lnt_save(path.clone(), Inputs.default())?
+        let alias = lnt_tmp("ba-ed-lineage-alias-")?
+        defer lnt_cleanup(alias.clone())
+        let link = ba_edit.path_join(alias, "outside.blend")
+        ba_edit.os_symlink(path.clone(), link.clone())?
+        let owner_none: Option<EditLease> = .None
+        let (_, owner_lease) = lnt_scene(path.clone())?.checkout("owner", mut owner_none, false)?
+        defer lnt_release_lease(mut owner_lease)
+        let fail_res: Result<(std.json.Value, Option<EditLease>), ba_edit.Error> = try lnt_scene(link)?.checkout("other", mut owner_none, false)
+        assert fail_res.is_err()
+        lnt_release_lease(mut owner_lease)
+    }
+}
+
+test "concurrent_saves_and_rollback" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = lnt_tmp("ba-ed-lineage-")?
+        defer lnt_cleanup(base.clone())
+        let p = ba_edit.Project.open(base.clone())?
+        let _ = p.init(ba_edit.Timeline.default())?
+        let root = p.directory()
+        let head = lnt_read(ba_edit.path_join(root.clone(), "project.json"))?
+        let n: u32 = 0u32
+        while n < 12u32 {
+            let shot_path = ba_edit.path_join(root, "shots/s${n}/one.blend")
+            let _ = lnt_save(shot_path, Inputs.default())?
+            n += 1u32
+        }
+        assert ba_edit.j_req_u64(p.source_report()?, "shots_checked")? == 12u64
+        let old = ba_edit.path_join(root.clone(), "shots/s1/one.blend")
+        let new = ba_edit.path_join(root.clone(), "shots/s1/two.blend")
+        let err1: Result<Save, ba_edit.Error> = try lnt_scene(new.clone())?.begin_save("", .None)
+        assert err1.is_err()
+        let update = lnt_scene(new.clone())?.begin_save(old.clone(), .None)?
+        lnt_write_str(new.clone(), "new")?
+        let _ = update.publish(Inputs.default())?
+        let literal = lnt_scene(old.clone())?
+        let chk = literal.check(.None, .None)?
+        let stale = ba_edit.j_req(chk, "stale_scene")?
+        assert ba_edit.j_req_str(stale, "canonical")? == new
+        let err2: Result<Save, ba_edit.Error> = try lnt_scene(new.clone())?.begin_save(old.clone(), .None)
+        assert err2.is_err()
+        let err3: Result<Save, ba_edit.Error> = try lnt_scene(new.clone())?.begin_save(new.clone(), .Some("outdated"))
+        assert err3.is_err()
+        let res_bad: Result<std.json.Value, ba_edit.Error> = try p.resolve_source("s1", .Some("shots/s2/one.blend"))
+        assert res_bad.is_err()
+        let author_none: Option<EditLease> = .None
+        let (_, checkout_lease) = lnt_scene(new.clone())?.checkout("author", mut author_none, false)?
+        defer lnt_release_lease(mut checkout_lease)
+        let res_locked: Result<std.json.Value, ba_edit.Error> = try p.resolve_source("s1", .Some("shots/s1/one.blend"))
+        let lock_msg = match res_locked {
+            .Err(e) => e.message,
+            .Ok(_) => fail ba_edit.err("resolve should be locked")
+        }
+        assert lock_msg.contains("currently checked out")
+        assert lock_msg.contains("session 'author'")
+        lnt_release_lease(mut checkout_lease)
+        let res_ok = p.resolve_source("s1", .Some("shots/s1/one.blend"))?
+        assert ba_edit.j_req_str(res_ok, "canonical_path")? == old
+        let head_now = lnt_read(ba_edit.path_join(root.clone(), "project.json"))?
+        assert lnt_bytes_eq(head_now.view_of(), head.view_of())
+        lnt_write_str(old.clone(), "drift")?
+        let drift = match Scene.open(ba_edit.path_join(root.clone(), "s1"), "")? {
+            .Some(s) => s,
+            .None => fail ba_edit.err("missing drift scene")
+        }
+        let chk_err: Result<std.json.Value, ba_edit.Error> = try drift.check(.None, .None)
+        assert chk_err.is_err()
+    }
+}
+
+test "policy_is_local_and_does_not_change_revision_authority" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = lnt_tmp("ba-ed-lineage-")?
+        defer lnt_cleanup(base.clone())
+        let p = ba_edit.Project.open(base.clone())?
+        let _ = p.init(ba_edit.Timeline.default())?
+        let root = p.directory()
+        let file = ba_edit.path_join(root.clone(), "project.json")
+        let head_bytes = lnt_read(file.clone())?
+        let doc = ba_edit.j_parse_bytes(head_bytes.view_of())?
+        ba_edit.j_set(mut doc, "canonical_lock", ba_edit.j_bool(true))
+        let encoded = ba_edit.j_encode_bytes(doc)
+        lnt_write(file, encoded.view_of())?
+        let _ = p.snapshot_save(0u64, "op", "draft")?
+        assert p.summary()?.revision == 1u64
+        assert lnt_scene(ba_edit.path_join(root.clone(), "shots/s1/main.blend"))?.strict
+        assert Scene.find(ba_edit.path_join(root.clone(), "scratch/s10.blend"))?.is_none()
+        let r: Result<Option<Scene>, ba_edit.Error> = try Scene.find(ba_edit.path_join(root, "shots/s1/../s2/esc.blend"))
+        assert r.is_err()
+    }
+}
+
+test "rejects_aliases_for_scenes_metadata_and_frames" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = lnt_tmp("ba-ed-lineage-")?
+        defer lnt_cleanup(base.clone())
+        let out_base = lnt_tmp("ba-ed-lineage-out-")?
+        defer lnt_cleanup(out_base.clone())
+        if !ba_edit.os_is_unix() {
+            return
+        }
+        let p = ba_edit.Project.open(base.clone())?
+        let _ = p.init(ba_edit.Timeline.default())?
+        let root = p.directory()
+        let outside = out_base.clone()
+        let folder = ba_edit.path_join(root.clone(), "shots/s9")
+        ba_edit.os_create_dir_all(folder.clone())?
+        let alias = ba_edit.path_join(outside.clone(), "project")
+        ba_edit.os_symlink(root.clone(), alias.clone())?
+        lnt_write_str(ba_edit.path_join(root.clone(), "library.blend"), "rig")?
+        let via_alias = Inputs.default()
+        via_alias.libraries.push(ba_edit.path_join(alias, "library.blend"))
+        let _ = lnt_save(ba_edit.path_join(root.clone(), "shots/s8/scene.blend"), via_alias)?
+        let warns0 = lnt_warnings(p.source_report()?)?
+        assert warns0.len() == 0u64
+        ba_edit.os_symlink(outside.clone(), ba_edit.path_join(folder.clone(), "alias"))?
+        let r1: Result<Option<Scene>, ba_edit.Error> = try Scene.find(ba_edit.path_join(folder.clone(), "alias/main.blend"))
+        assert r1.is_err()
+        let inputs = Inputs.default()
+        inputs.caches.push(Fluid { path: folder.clone(), spray: false, frames: lnt_frames([1i32, 2i32]) })
+        lnt_write_str(ba_edit.path_join(folder.clone(), "frame_0001.bfluid"), "baked")?
+        lnt_write_str(ba_edit.path_join(outside.clone(), "external"), "baked")?
+        ba_edit.os_symlink(ba_edit.path_join(outside.clone(), "external"), ba_edit.path_join(folder.clone(), "frame_0002.bfluid"))?
+        let receipt = lnt_save(ba_edit.path_join(folder.clone(), "main.blend"), inputs.clone())?
+        assert lnt_reason(receipt)? == "missing_bfluid_frames"
+        let lin = ba_edit.path_join(root.clone(), ".baku-edit/lineage.json")
+        ba_edit.os_remove_file_if_exists(lin.clone())?
+        ba_edit.os_symlink(ba_edit.path_join(outside.clone(), "missing"), lin)?
+        let rep_res: Result<std.json.Value, ba_edit.Error> = try p.source_report()
+        assert rep_res.is_err()
+        let save_res: Result<std.json.Value, ba_edit.Error> = try lnt_save(ba_edit.path_join(folder.clone(), "new.blend"), inputs)
+        assert save_res.is_err()
+        assert !lnt_exists(ba_edit.path_join(outside, "missing"))?
+    }
+}
+
+test "fifty_shots" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = lnt_tmp("ba-ed-lineage-")?
+        defer lnt_cleanup(base.clone())
+        let p = ba_edit.Project.open(base.clone())?
+        let _ = p.init(ba_edit.Timeline.default())?
+        let root = p.directory()
+        let rig = ba_edit.path_join(root.clone(), "rig.blend")
+        let rig_bytes = Vec.filled<u8>(65536u64, 0u8)
+        lnt_write(rig.clone(), rig_bytes.view_of())?
+        let n: u64 = 0u64
+        while n < 50u64 {
+            let folder = ba_edit.path_join(root, "shots/s${n}")
+            ba_edit.os_create_dir_all(folder.clone())?
+            let i: i32 = 1i32
+            while i <= 3i32 {
+                let fbytes = Vec.filled<u8>(4096u64, 1u8)
+                let fname = "frame_${lnt_pad_i32(i, 4u64)}.bfluid"
+                lnt_write(ba_edit.path_join(folder, fname), fbytes.view_of())?
+                i += 1i32
+            }
+            let inputs = Inputs.default()
+            inputs.libraries.push(rig.clone())
+            inputs.caches.push(Fluid { path: folder.clone(), spray: false, frames: lnt_frames([1i32, 2i32, 3i32]) })
+            let path = ba_edit.path_join(folder, "scene.blend")
+            let save = lnt_scene(path.clone())?.begin_save("", .None)?
+            let scene_bytes = Vec.filled<u8>(450000u64, 42u8)
+            lnt_write(path, scene_bytes.view_of())?
+            let _ = save.publish(inputs)?
+            n += 1u64
+        }
+        let times = Vec.with_capacity<u64>(21u64)
+        let k: u64 = 0u64
+        while k < 21u64 {
+            let start = ba_edit.os_unix_ms()
+            let report = ba_edit.request(root, ba_edit.j_parse("{\"action\":\"verify\"}")?)?
+            times.push(ba_edit.os_unix_ms() - start)
+            assert ba_edit.j_req_u64(report.clone(), "shots_checked")? == 50u64
+            let warns = lnt_warnings(report)?
+            assert warns.len() == 0u64
+            k += 1u64
+        }
+        times.sort_by({ a, b => lnt_cmp_u64(a, b) })
+        lnt_print("50 shots, 250 files: median ${times[10u64]}ms, p95 ${times[19u64]}ms\n")?
+    }
+}
+
+test "only_pinned_output_free_recipes_can_repair_missing_caches" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = lnt_tmp("ba-ed-lineage-")?
+        defer lnt_cleanup(base.clone())
+        let p = ba_edit.Project.open(base.clone())?
+        let _ = p.init(ba_edit.Timeline.default())?
+        let root = p.directory()
+        let dir = ba_edit.path_join(root.clone(), "shots/s12/blood")
+        ba_edit.os_create_dir_all(dir.clone())?
+        let path = ba_edit.path_join(root.clone(), "shots/s12/flip.blend")
+        let inputs = Inputs.default()
+        inputs.caches.push(Fluid { path: dir.clone(), spray: false, frames: lnt_frames([7i32, 2i32]) })
+        let recipe = ba_edit.j_parse("{\"scenario\":\"blood_spray\",\"preset\":\"blood\"}")?
+        assert safe_recipe(recipe.clone())
+        let bads = [
+            "{}",
+            "{\"preset\":\"blood\",\"vdb_dir\":\"outside\"}",
+            "{\"scenario\":\"blood_spray\",\"wetting\":{\"bake_uv\":{\"out_dir\":\"../escape\"}}}",
+            "{\"preset\":\"../../bad\"}"
+        ]
+        let bi: u64 = 0u64
+        while bi < bads.len() {
+            let bad = ba_edit.j_parse(bads[bi].clone())?
+            assert !safe_recipe(bad)
+            bi += 1u64
+        }
+        let recipe_bytes = ba_edit.j_encode_bytes(recipe.clone())
+        lnt_write(ba_edit.path_join(dir.clone(), "recipe.json"), recipe_bytes.view_of())?
+        let _ = lnt_save(path.clone(), inputs.clone())?
+        let scene = lnt_scene(path.clone())?
+        ba_edit.os_remove_dir_all(dir.clone())?
+        match scene.repair("shots/s12/blood", inputs.clone())? {
+            .Some(repair) => {
+                assert ba_edit.j_req_str(repair.config(), "scenario")? == "blood_spray"
+                assert ba_edit.j_req_str(repair.config(), "preset")? == "blood"
+                assert repair.end == 7i32
+                repair.release()
+            },
+            .None => fail ba_edit.err("expected repair")
+        }
+        ba_edit.os_create_dir_all(dir.clone())?
+        let big = Vec.with_capacity<u8>((1u64 << 20u64) + 1u64)
+        big.push_bytes(recipe_bytes.view_of())
+        let target = (1u64 << 20u64) + 1u64
+        while big.len() < target {
+            big.push(32u8)
+        }
+        lnt_write(ba_edit.path_join(dir.clone(), "baku.recipe.json"), big.view_of())?
+        let save = lnt_scene(path.clone())?.begin_save(path.clone(), .None)?
+        let _ = save.publish(inputs.clone())?
+        ba_edit.os_remove_dir_all(dir.clone())?
+        match scene.repair("shots/s12/blood", inputs.clone())? {
+            .Some(repair) => {
+                assert ba_edit.j_req_str(repair.config(), "scenario")? == "blood_spray"
+                assert ba_edit.j_req_str(repair.config(), "preset")? == "blood"
+                repair.release()
+            },
+            .None => fail ba_edit.err("expected repair after pin")
+        }
+        let pin = ba_edit.path_join(root.clone(), ".baku-edit/recipe-${ba_edit.blake3_hex(big.view_of())}.json")
+        lnt_write_str(pin.clone(), "{\"scenario\":\"changed\"}")?
+        let bad_rep: Result<Option<Repair>, ba_edit.Error> = try scene.repair("shots/s12/blood", inputs.clone())
+        assert bad_rep.is_err()
+        lnt_write(pin, big.view_of())?
+        if ba_edit.os_is_unix() {
+            let outside = lnt_tmp("ba-ed-lineage-out-")?
+            defer lnt_cleanup(outside.clone())
+            ba_edit.os_symlink(outside.clone(), dir.clone())?
+            let rep2: Result<Option<Repair>, ba_edit.Error> = try scene.repair("shots/s12/blood", inputs.clone())
+            assert rep2.is_err()
+            assert lnt_dir_len(outside)? == 0u64
+        }
+    }
+}
+
+test "replacing_a_take_does_not_authorize_overwriting_it" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = lnt_tmp("ba-ed-lineage-")?
+        defer lnt_cleanup(base.clone())
+        let p = ba_edit.Project.open(base.clone())?
+        let _ = p.init(ba_edit.Timeline.default())?
+        let dir = ba_edit.path_join(p.directory(), "shots/beat/cache")
+        ba_edit.os_create_dir_all(dir.clone())?
+        let manifest = ba_edit.path_join(dir.clone(), "sequence.json")
+        lnt_write_str(manifest.clone(), "{\"sequence\":{\"frame_start\":1,\"frame_end\":1}}")?
+        lnt_write_str(ba_edit.path_join(dir.clone(), "recipe.json"), "{\"scenario\":\"blood_spray\"}")?
+        lnt_write_str(ba_edit.path_join(dir.clone(), "frame_0001.bfluid"), "first")?
+        let path = ba_edit.path_join(p.directory(), "shots/beat/main.blend")
+        let inputs = Inputs.default()
+        inputs.caches.push(Fluid { path: dir.clone(), spray: false, frames: lnt_frames([1i32]) })
+        let _ = lnt_save(path.clone(), inputs.clone())?
+        lnt_write_str(ba_edit.path_join(dir.clone(), "frame_0001.bfluid"), "next")?
+        lnt_write_str(manifest, "{\"sequence\":{\"frame_start\":1,\"frame_end\":1,\"recipe\":\"new\"}}")?
+        let scene = lnt_scene(path.clone())?
+        let report = scene.check(.None, .Some(inputs.clone()))?
+        let warns = lnt_warnings(report)?
+        if warns.len() == 0u64 {
+            fail ba_edit.err("missing cache warning")
+        }
+        let w0 = warns[0u64].clone()
+        assert ba_edit.j_req_str(w0.clone(), "reason")? == "changed_bfluid_cache"
+        let auto = ba_edit.j_req_bool(w0, "auto_bake")?
+        assert !auto
+        match scene.repair("shots/beat/cache", inputs.clone())? {
+            .None => {},
+            .Some(r) => {
+                r.release()
+                fail ba_edit.err("unexpected repair")
+            }
+        }
+        let save = scene.begin_save(path.clone(), .None)?
+        let _ = save.publish(inputs.clone())?
+        let warns_after = lnt_warnings(p.source_report()?)?
+        assert warns_after.len() == 0u64
+    }
+}
+
+test "stale_master_requires_new_load_and_cannot_be_promoted_by_a_late_render" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = lnt_tmp("ba-ed-lineage-")?
+        defer lnt_cleanup(base.clone())
+        let p = ba_edit.Project.open(base.clone())?
+        let _ = p.init(ba_edit.Timeline.default())?
+        let shot = ba_edit.path_join(p.directory(), "shots/s01/shot.blend")
+        let hero = ba_edit.path_join(p.directory(), "hero.blend")
+        let inputs = Inputs.default()
+        inputs.libraries.push(hero.clone())
+        lnt_write_str(hero.clone(), "v1")?
+        let saved = lnt_save(shot.clone(), inputs.clone())?
+        let hash = ba_edit.j_req_str(saved, "blake3")?
+        let scene = lnt_scene(shot.clone())?
+        lnt_write_str(hero.clone(), "v2")?
+        assert lnt_reason(p.source_report()?)? == "changed_library"
+        let v1bytes = std.bytes.of_str("v1")
+        let chk1 = scene.check_render(.Some(hash.clone()), inputs.clone(), lnt_receipt(hero.clone(), v1bytes.view_of()))?
+        assert lnt_reason(chk1)? == "changed_library"
+        let v2bytes = std.bytes.of_str("v2")
+        let chk2 = scene.check_render(.Some(hash.clone()), inputs.clone(), lnt_receipt(hero.clone(), v2bytes.view_of()))?
+        assert ba_edit.j_get(chk2, "source_warnings").is_none()
+        let _ = scene.rendered(inputs.clone(), hash.clone())?
+        lnt_write_str(hero.clone(), "v3")?
+        let refresh_err: Result<(), ba_edit.Error> = try scene.refresh_libraries(inputs.clone(), hash.clone(), lnt_receipt(hero.clone(), v2bytes.view_of()))
+        assert refresh_err.is_err()
+        assert lnt_reason(p.source_report()?)? == "changed_library"
+        let v3bytes = std.bytes.of_str("v3")
+        let _ = scene.refresh_libraries(inputs.clone(), hash.clone(), lnt_receipt(hero.clone(), v3bytes.view_of()))?
+        let warns3 = lnt_warnings(p.source_report()?)?
+        assert warns3.len() == 0u64
+        let shot_bytes = lnt_read(shot.clone())?
+        let scene_bytes = std.bytes.of_str("scene")
+        assert lnt_bytes_eq(shot_bytes.view_of(), scene_bytes.view_of())
+        ba_edit.os_remove_file_if_exists(hero)?
+        assert lnt_reason(p.source_report()?)? == "missing_library"
+    }
+}
+
+test "lease_retain_keeps_receipt_until_last_release" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = lnt_tmp("ba-ed-lineage-")?
+        defer lnt_cleanup(base)
+        let p = ba_edit.Project.open(base)?
+        let _ = p.init(ba_edit.Timeline.default())?
+        let path = ba_edit.path_join(p.directory(), "shots/s1/main.blend")
+        let _ = lnt_save(path, Inputs.default())?
+        let scene = lnt_scene(path)?
+        let none: Option<EditLease> = .None
+        let (_, first_opt) = scene.checkout("writer", mut none, false)?
+        let first: EditLease = match move first_opt {
+            .Some(l) => l,
+            .None => fail ba_edit.err("missing lease")
+        }
+        let second = first.retain()?
+        let receipt = lnt_lease_receipt(p, "s1")
+        assert lnt_exists(receipt)?
+        first.release()
+        assert lnt_exists(receipt)?
+        let none2: Option<EditLease> = .None
+        let blocked: Result<(std.json.Value, Option<EditLease>), ba_edit.Error> = try scene.checkout("other", mut none2, false)
+        assert blocked.is_err()
+        second.release()
+        assert !lnt_exists(receipt)?
+        let (_, got) = scene.checkout("other", mut none2, false)?
+        let got_lease: EditLease = match move got {
+            .Some(l) => l,
+            .None => fail ba_edit.err("missing replacement lease")
+        }
+        got_lease.release()
+    }
+}
+
+test "failed_save_and_save_copy_preserve_checkout" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = lnt_tmp("ba-ed-lineage-")?
+        defer lnt_cleanup(base)
+        let p = ba_edit.Project.open(base)?
+        let _ = p.init(ba_edit.Timeline.default())?
+        let path = ba_edit.path_join(p.directory(), "shots/s2/main.blend")
+        let saved = lnt_save(path, Inputs.default())?
+        let hash = ba_edit.j_req_str(saved, "blake3")?
+        let scene = lnt_scene(path)?
+        let none: Option<EditLease> = .None
+        let (_, lease_opt) = scene.checkout("author", mut none, false)?
+        assert lease_opt.is_some()
+        let receipt = lnt_lease_receipt(p, "s2")
+        assert lnt_exists(receipt)?
+        let fail_save: Result<Save, ba_edit.Error> = try lnt_scene(path)?.begin_save_for(path, .Some("stale"), "author", mut lease_opt)
+        assert fail_save.is_err()
+        assert lease_opt.is_some()
+        assert lnt_exists(receipt)?
+        let none2: Option<EditLease> = .None
+        let blocked: Result<(std.json.Value, Option<EditLease>), ba_edit.Error> = try scene.checkout("other", mut none2, false)
+        assert blocked.is_err()
+        let copy_save = lnt_scene(path)?.begin_save_for(path, .Some(hash), "author", mut lease_opt)?
+        let _ = copy_save.publish_as(Inputs.default(), true)?
+        assert lease_opt.is_some()
+        assert lnt_exists(receipt)?
+        let blocked2: Result<(std.json.Value, Option<EditLease>), ba_edit.Error> = try scene.checkout("other", mut none2, false)
+        assert blocked2.is_err()
+        let plain: Result<Save, ba_edit.Error> = try lnt_scene(path)?.begin_save(path, .None)
+        assert plain.is_err()
+        lnt_release_lease(mut lease_opt)
+        assert !lnt_exists(receipt)?
+        let (_, other) = scene.checkout("other", mut none2, false)?
+        let other_lease: EditLease = match move other {
+            .Some(l) => l,
+            .None => fail ba_edit.err("missing post-release lease")
+        }
+        other_lease.release()
+    }
+}
+
+test "utf8_source_name_is_rejected_without_trapping" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = lnt_tmp("ba-ed-lineage-")?
+        defer lnt_cleanup(base)
+        let p = ba_edit.Project.open(base)?
+        let _ = p.init(ba_edit.Timeline.default())?
+        let path = ba_edit.path_join(p.directory(), "shots/s/main.blend")
+        let _ = lnt_save(path, Inputs.default())?
+        let bad: Result<std.json.Value, ba_edit.Error> = try p.resolve_source("s", .Some("shots/s/é12345"))
+        let msg = match move bad {
+            .Err(e) => e.message,
+            .Ok(_) => fail ba_edit.err("utf8 source should fail")
+        }
+        assert msg == "source outside shot"
+    }
+}
+
+test "inline_recipe_numbers_follow_serde" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let one = ba_edit.j_canonical_serde_value(ba_edit.j_parse("{\"x\":1.00,\"scenario\":\"test\"}")?)?
+        assert ba_edit.j_encode(one) == "{\"scenario\":\"test\",\"x\":1.0}"
+        let neg = ba_edit.j_canonical_serde_value(ba_edit.j_parse("{\"scenario\":\"test\",\"x\":-0}")?)?
+        assert ba_edit.j_encode(neg) == "{\"scenario\":\"test\",\"x\":-0.0}"
+        let negf = ba_edit.j_canonical_serde_value(ba_edit.j_parse("{\"scenario\":\"test\",\"x\":-0.0}")?)?
+        assert ba_edit.j_encode(negf) == "{\"scenario\":\"test\",\"x\":-0.0}"
+        let parsed_over: Result<std.json.Value, ba_edit.Error> = try ba_edit.j_parse("{\"scenario\":\"test\",\"x\":1e400}")
+        let over_rejected: bool = match move parsed_over {
+            .Err(_) => true,
+            .Ok(v) => {
+                let cr: Result<std.json.Value, ba_edit.Error> = try ba_edit.j_canonical_serde_value(v)
+                cr.is_err()
+            }
+        }
+        assert over_rejected
+        let one_cfg = lnt_recipe_scenario("{\"scenario\":\"test\",\"x\":1.00}")?
+        let got_one = match move one_cfg {
+            .Some(v) => v,
+            .None => fail ba_edit.err("expected inline recipe")
+        }
+        assert ba_edit.j_encode(got_one) == "{\"scenario\":\"test\",\"x\":1.0}"
+        let neg_cfg = lnt_recipe_scenario("{\"scenario\":\"test\",\"x\":-0}")?
+        let got_neg = match move neg_cfg {
+            .Some(v) => v,
+            .None => fail ba_edit.err("expected negative zero recipe")
+        }
+        assert ba_edit.j_encode(got_neg) == "{\"scenario\":\"test\",\"x\":-0.0}"
+        let over_cfg = lnt_recipe_scenario("{\"scenario\":\"test\",\"x\":1e400}")?
+        assert over_cfg.is_none()
+    }
+}
+
+test "checked_out_preserves_structured_owner" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let base = lnt_tmp("ba-ed-lineage-")?
+        defer lnt_cleanup(base)
+        let p = ba_edit.Project.open(base)?
+        let _ = p.init(ba_edit.Timeline.default())?
+        let path = ba_edit.path_join(p.directory(), "shots/s3/main.blend")
+        let _ = lnt_save(path, Inputs.default())?
+        let scene = lnt_scene(path)?
+        let none: Option<EditLease> = .None
+        let (_, lease_opt) = scene.checkout("writer", mut none, false)?
+        let none2: Option<EditLease> = .None
+        let tres: Result<EditLease, CheckedOut> = scene.try_reserve("other", mut none2)?
+        match move tres {
+            .Ok(_) => fail ba_edit.err("expected reservation contention"),
+            .Err(c) => {
+                let owner = CheckedOut.to_json(c)
+                assert ba_edit.j_req_str(owner, "session_id")? == "writer"
+                assert ba_edit.j_req_str(owner, "session_name")? == "writer"
+                assert ba_edit.j_req_u64(owner, "pid")? == ba_edit.os_pid().to_u64()
+                assert ba_edit.j_req_str(owner, "host")? == ba_edit.os_hostname()
+                assert ba_edit.j_req_str(owner, "shot")? == "s3"
+                assert ba_edit.j_req_str(owner, "path")? == path
+                assert ba_edit.j_req_u64(owner, "acquired_at_unix_ms")? > 0u64
+                assert ba_edit.j_req_bool(owner, "pid_alive")?
+                let msg = CheckedOut.message(c)
+                let err = CheckedOut.error(c)
+                assert msg.contains("session 'writer'")
+                assert err.message == msg
+            }
+        }
+        let liter = lnt_scene(path)?
+        let tchk: Result<(std.json.Value, Option<EditLease>), CheckedOut> = liter.try_checkout_loaded("other", mut none2, false, .None)?
+        match move tchk {
+            .Ok(_) => fail ba_edit.err("expected checkout contention"),
+            .Err(c) => {
+                let owner = CheckedOut.to_json(c)
+                assert ba_edit.j_req_str(owner, "session_id")? == "writer"
+            }
+        }
+        let tsave: Result<Save, CheckedOut> = lnt_scene(path)?.try_begin_save_for(path, .None, "other", mut none2)?
+        match move tsave {
+            .Ok(_) => fail ba_edit.err("expected save contention"),
+            .Err(c) => {
+                let owner = CheckedOut.to_json(c)
+                assert ba_edit.j_req_str(owner, "session_id")? == "writer"
+                assert ba_edit.j_req_str(owner, "session_name")? == "writer"
+            }
+        }
+        lnt_release_lease(mut lease_opt)
+    }
+}

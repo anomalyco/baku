@@ -1,0 +1,611 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands
+
+pub struct Admitted {
+    pub cmd_name: str
+    pub params_val: std.json.Value
+    pub queued_at_ns: Option<u64>
+}
+
+pub fn Admitted.queued(move a: Admitted, now_ns: u64) -> Admitted {
+    let out = a
+    out.queued_at_ns = .Some(now_ns)
+    out
+}
+
+pub fn Admitted.queued_now(move a: Admitted) -> Admitted needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    Admitted.queued(move a, now_ns)
+}
+
+pub fn Admitted.cmd(a: Admitted) -> str {
+    a.cmd_name.clone()
+}
+
+pub fn Admitted.params(a: Admitted) -> std.json.Value {
+    a.params_val.clone()
+}
+
+pub struct HandlerRegistry {
+    pub names_list: Vec<str>
+    pub disabled: Set<str>
+}
+
+pub struct NativeRegistry {
+    pub names_list: Vec<str>
+}
+
+priv fn contains_in(xs: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn is_visual_diff(cmd: str) -> bool {
+    if cmd == "spatial.visual_diff" {
+        return true
+    }
+    if cmd == "diff.visual" {
+        return true
+    }
+    false
+}
+
+priv fn manages_dirty(cmd: str) -> bool {
+    if cmd == "session.save" {
+        return true
+    }
+    if cmd == "session.open" {
+        return true
+    }
+    if cmd == "session.reset" {
+        return true
+    }
+    false
+}
+
+priv fn err_invalid_state(msg: str) -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg.clone())
+}
+
+priv fn ext_command_names() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("ext.v2.call")
+    v.push("ext.v2.discover")
+    v.push("ext.v2.eval")
+    v.push("ext.v2.list")
+    v.push("ext.v2.load")
+    v.push("ext.v2.overlay")
+    v.push("ext.v2.panel")
+    v.push("ext.v2.state_get")
+    v.push("ext.v2.state_set")
+    v
+}
+
+priv fn all_registered_names() -> Vec<str> {
+    let v = wire_command_names()
+    let ext = ext_command_names()
+    let i: u64 = 0u64
+    while i < ext.len() {
+        v.push(ext[i].clone())
+        i = i + 1u64
+    }
+    ba_commands.jv.sort_strs(mut v)
+    v
+}
+
+pub fn HandlerRegistry.new() -> HandlerRegistry {
+    HandlerRegistry { names_list: all_registered_names(), disabled: Set.new<str>() }
+}
+
+pub fn HandlerRegistry.names(r: HandlerRegistry) -> Vec<str> {
+    r.names_list.clone()
+}
+
+pub fn wire_command_names() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("anim.clip.set_length")
+    v.push("anim.clip.set_loop")
+    v.push("anim.fullbody_ik")
+    v.push("anim.keys.delete")
+    v.push("anim.keys.list")
+    v.push("anim.keys.set")
+    v.push("anim.track.add")
+    v.push("asset.catalog")
+    v.push("asset.export")
+    v.push("asset.import")
+    v.push("asset.library")
+    v.push("asset.load")
+    v.push("bake.clear")
+    v.push("bake.cycles")
+    v.push("bake.maps")
+    v.push("bake.physics")
+    v.push("bake.snow")
+    v.push("camera.fit")
+    v.push("camera.project")
+    v.push("config.get")
+    v.push("config.set")
+    v.push("export.glb")
+    v.push("image.diff")
+    v.push("image.resize")
+    v.push("image.save")
+    v.push("image.stats")
+    v.push("job.cancel")
+    v.push("job.list")
+    v.push("job.status")
+    v.push("job.wait")
+    v.push("mesh.bmesh_ops")
+    v.push("mesh.boolean")
+    v.push("mesh.compare")
+    v.push("mesh.decimate")
+    v.push("mesh.evaluate")
+    v.push("mesh.from_buffers")
+    v.push("mesh.inspect")
+    v.push("mesh.remesh")
+    v.push("mesh.sculpt_strokes")
+    v.push("mocap.apply_bmot")
+    v.push("mocap.export_bmot")
+    v.push("mocap.import_bvh")
+    v.push("mocap.import_smpl")
+    v.push("mocap.info")
+    v.push("program.run")
+    v.push("render.contact_sheet")
+    v.push("render.frame")
+    v.push("render.sequence")
+    v.push("rig.check_poke_through")
+    v.push("rig.reduce_game_rig")
+    v.push("rig.transfer_weights")
+    v.push("rigid.presets")
+    v.push("rigid.solve")
+    v.push("scene.inspect")
+    v.push("scene.lint")
+    v.push("scene.object_inspect")
+    v.push("scene.overlaps")
+    v.push("scene.validate")
+    v.push("schema.describe")
+    v.push("schema.search")
+    v.push("session.info")
+    v.push("session.open")
+    v.push("session.ping")
+    v.push("session.reset")
+    v.push("session.save")
+    v.push("session.shutdown")
+    v.push("snapshot.diff")
+    v.push("snapshot.restore")
+    v.push("snapshot.save")
+    v.push("snow.solve")
+    v.push("spatial.clearance")
+    v.push("spatial.lasso")
+    v.push("spatial.section")
+    v.push("texture.delight")
+    v.push("texture.extract")
+    v.push("texture.project")
+    v
+}
+
+pub fn core_command_names() -> Vec<str> {
+    native_command_names()
+}
+
+priv fn native_command_names() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("camera.fit")
+    v.push("camera.project")
+    v.push("config.get")
+    v.push("config.set")
+    v.push("mesh.bmesh_ops")
+    v.push("mesh.boolean")
+    v.push("mesh.compare")
+    v.push("mesh.decimate")
+    v.push("mesh.evaluate")
+    v.push("mesh.from_buffers")
+    v.push("mesh.inspect")
+    v.push("mesh.remesh")
+    v.push("mesh.sculpt_strokes")
+    v.push("scene.inspect")
+    v.push("scene.lint")
+    v.push("scene.object_inspect")
+    v.push("scene.overlaps")
+    v.push("scene.validate")
+    v.push("schema.describe")
+    v.push("schema.search")
+    v.push("session.info")
+    v.push("session.open")
+    v.push("session.ping")
+    v.push("session.reset")
+    v.push("session.save")
+    v.push("session.shutdown")
+    v.push("snapshot.diff")
+    v.push("snapshot.restore")
+    v.push("snapshot.save")
+    v.push("spatial.clearance")
+    v.push("spatial.lasso")
+    v.push("spatial.section")
+    v
+}
+
+pub fn script_function_names() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("bake")
+    v.push("cloth.presets")
+    v.push("cloth.solve")
+    v.push("fluid.import_sequence")
+    v.push("fluid.load_sequence_frame")
+    v.push("fluid.presets")
+    v.push("fluid.solve")
+    v.push("hair.solve")
+    v.push("softbody.presets")
+    v.push("softbody.solve")
+    v
+}
+
+pub fn HandlerRegistry.handles(r: HandlerRegistry, cmd: str) -> bool {
+    if is_visual_diff(cmd) {
+        return !r.disabled.contains(cmd)
+    }
+    if !contains_in(r.names_list, cmd) {
+        return false
+    }
+    if r.disabled.contains(cmd) {
+        return false
+    }
+    true
+}
+
+priv fn admit_common(registered: bool, cmd: str, params: std.json.Value, specs: ba_commands.spec_abi.SpecRegistry) -> Result<Admitted, ba_protocol.CommandError> {
+    if is_visual_diff(cmd) {
+        let pv = ba_commands.core.spatial.visual_diff.validate(params)?
+        let (_, stripped) = ba_commands.handlers.jobs.extract_job_options(pv)
+        return .Ok(Admitted { cmd_name: cmd.clone(), params_val: stripped, queued_at_ns: .None })
+    }
+    if cmd == "program.run" {
+        let pv = ba_commands.handlers.blood.validate(params)?
+        let (_, stripped) = ba_commands.handlers.jobs.extract_job_options(pv)
+        return .Ok(Admitted { cmd_name: cmd.clone(), params_val: stripped, queued_at_ns: .None })
+    }
+    if ba_commands.handlers.ext_v2.is_ext_v2_command(cmd) {
+        let (_, stripped) = ba_commands.handlers.jobs.extract_job_options(params)
+        return .Ok(Admitted { cmd_name: cmd.clone(), params_val: stripped, queued_at_ns: .None })
+    }
+    let known_elsewhere = ba_commands.spec_abi.SpecRegistry.has_command(cmd) || contains_in(script_function_names(), cmd)
+    let pv = ba_commands.spec_abi.admit_params(cmd, params, registered, known_elsewhere)?
+    let (_, stripped) = ba_commands.handlers.jobs.extract_job_options(pv)
+    .Ok(Admitted { cmd_name: cmd.clone(), params_val: stripped, queued_at_ns: .None })
+}
+
+pub fn HandlerRegistry.admit(r: HandlerRegistry, cmd: str, params: std.json.Value, specs: ba_commands.spec_abi.SpecRegistry) -> Result<Admitted, ba_protocol.CommandError> {
+    let registered = HandlerRegistry.handles(r, cmd)
+    admit_common(registered, cmd, params, specs)
+}
+
+pub fn NativeRegistry.new() -> NativeRegistry {
+    NativeRegistry { names_list: native_command_names() }
+}
+
+pub fn NativeRegistry.names(n: NativeRegistry) -> Vec<str> {
+    n.names_list.clone()
+}
+
+pub fn NativeRegistry.handles(n: NativeRegistry, cmd: str) -> bool {
+    contains_in(n.names_list, cmd)
+}
+
+pub fn NativeRegistry.admit(n: NativeRegistry, cmd: str, params: std.json.Value, specs: ba_commands.spec_abi.SpecRegistry) -> Result<Admitted, ba_protocol.CommandError> {
+    let registered = NativeRegistry.handles(n, cmd)
+    admit_common(registered, cmd, params, specs)
+}
+
+
+priv fn dispatch_handler(mut ctx: ba_commands.state.CommandContext, cmd: str, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    match cmd {
+        "anim.clip.set_length" => ba_commands.handlers.anim_studio.handle_clip_set_length(mut ctx, params),
+        "anim.clip.set_loop" => ba_commands.handlers.anim_studio.handle_clip_set_loop(mut ctx, params),
+        "anim.fullbody_ik" => ba_commands.handlers.anim_studio.handle_fullbody_ik(mut ctx, params),
+        "anim.keys.delete" => ba_commands.handlers.anim_studio.handle_keys_delete(mut ctx, params),
+        "anim.keys.list" => ba_commands.handlers.anim_studio.handle_keys_list(mut ctx, params),
+        "anim.keys.set" => ba_commands.handlers.anim_studio.handle_keys_set(mut ctx, params),
+        "anim.track.add" => ba_commands.handlers.anim_studio.handle_track_add(mut ctx, params),
+        "asset.catalog" => ba_commands.assets.library.handle_catalog(mut ctx, params),
+        "asset.export" => ba_commands.assets.export_ops.handle_asset_export(mut ctx, params),
+        "asset.import" => ba_commands.assets.import_ops.handle_import(mut ctx, params),
+        "asset.library" => ba_commands.assets.library.handle_library(mut ctx, params),
+        "asset.load" => ba_commands.assets.library.handle_load(mut ctx, params),
+        "bake.clear" => ba_commands.physics.host.dispatch(mut ctx, "bake.clear", params),
+        "bake.cycles" => ba_commands.physics.host.dispatch(mut ctx, "bake.cycles", params),
+        "bake.maps" => ba_commands.physics.host.dispatch(mut ctx, "bake.maps", params),
+        "bake.physics" => ba_commands.physics.host.dispatch(mut ctx, "bake.physics", params),
+        "bake.snow" => ba_commands.physics.host.dispatch(mut ctx, "bake.snow", params),
+        "camera.fit" => ba_commands.core.camera.fit.handle_fit(mut ctx, params),
+        "camera.project" => ba_commands.core.camera.project.handle_project(mut ctx, params),
+        "config.get" => ba_commands.core.config.handle_get(mut ctx, params),
+        "config.set" => ba_commands.core.config.handle_set(mut ctx, params),
+        "export.glb" => ba_commands.assets.export_ops.handle_export_glb(mut ctx, params),
+        "image.diff" => ba_commands.assets.image_ops.handle_diff(mut ctx, params),
+        "image.resize" => ba_commands.assets.image_ops.handle_resize(mut ctx, params),
+        "image.save" => ba_commands.assets.image_ops.handle_save(mut ctx, params),
+        "image.stats" => ba_commands.assets.image_ops.handle_stats(mut ctx, params),
+        "job.cancel" => ba_commands.handlers.jobs.handle_cancel(mut ctx, params),
+        "job.list" => ba_commands.handlers.jobs.handle_list(mut ctx, params),
+        "job.status" => ba_commands.handlers.jobs.handle_status(mut ctx, params),
+        "job.wait" => ba_commands.handlers.jobs.handle_wait(mut ctx, params),
+        "mesh.bmesh_ops" => ba_commands.core.mesh.bmesh_ops.handle_bmesh_ops(mut ctx, params),
+        "mesh.boolean" => ba_commands.core.mesh.boolean.handle_boolean(mut ctx, params),
+        "mesh.compare" => ba_commands.core.mesh.compare.handle(mut ctx, params),
+        "mesh.decimate" => ba_commands.core.mesh.decimate.handle_decimate(mut ctx, params),
+        "mesh.evaluate" => ba_commands.core.mesh.evaluate.handle(mut ctx, params),
+        "mesh.from_buffers" => ba_commands.core.mesh.buffers.handle_from_buffers(mut ctx, params),
+        "mesh.inspect" => ba_commands.core.mesh.inspect.handle(mut ctx, params),
+        "mesh.remesh" => ba_commands.core.mesh.remesh.handle_remesh(mut ctx, params),
+        "mesh.sculpt_strokes" => ba_commands.core.mesh.sculpt.handle_sculpt_strokes(mut ctx, params),
+        "mocap.apply_bmot" => ba_commands.handlers.mocap_ops.handle_apply_bmot(mut ctx, params),
+        "mocap.export_bmot" => ba_commands.handlers.mocap_ops.handle_export_bmot(mut ctx, params),
+        "mocap.import_bvh" => ba_commands.handlers.mocap_ops.handle_import_bvh(mut ctx, params),
+        "mocap.import_smpl" => ba_commands.handlers.mocap_ops.handle_import_smpl(mut ctx, params),
+        "mocap.info" => ba_commands.handlers.mocap_ops.handle_info(mut ctx, params),
+        "program.run" => ba_commands.handlers.blood.handle(mut ctx, params),
+        "render.contact_sheet" => ba_commands.render.dispatch.handle_contact_sheet(mut ctx, params),
+        "render.frame" => ba_commands.render.dispatch.handle_frame(mut ctx, params),
+        "render.sequence" => ba_commands.render.dispatch.handle_sequence(mut ctx, params),
+        "rig.check_poke_through" => ba_commands.handlers.anim_studio.handle_rig_check_poke_through(mut ctx, params),
+        "rig.reduce_game_rig" => ba_commands.handlers.anim_studio.handle_rig_reduce_game_rig(mut ctx, params),
+        "rig.transfer_weights" => ba_commands.handlers.anim_studio.handle_rig_transfer_weights(mut ctx, params),
+        "rigid.presets" => ba_commands.physics.host.dispatch(mut ctx, "rigid.presets", params),
+        "rigid.solve" => ba_commands.physics.host.dispatch(mut ctx, "rigid.solve", params),
+        "scene.inspect" => ba_commands.core.scene.inspect.handle_inspect(mut ctx, params),
+        "scene.lint" => ba_commands.core.scene.lint.handle(mut ctx, params),
+        "scene.object_inspect" => ba_commands.core.scene.inspect.handle_object_inspect(mut ctx, params),
+        "scene.overlaps" => ba_commands.core.scene.overlaps.handle_overlaps(mut ctx, params),
+        "scene.validate" => ba_commands.core.scene.validate.handle_validate(mut ctx, params),
+        "schema.describe" => ba_commands.core.schema.handle_describe(mut ctx, params),
+        "schema.search" => ba_commands.core.schema.handle_search(mut ctx, params),
+        "session.info" => ba_commands.core.session.handle_info(mut ctx, params),
+        "session.open" => ba_commands.core.session.handle_open(mut ctx, params),
+        "session.ping" => ba_commands.core.session.handle_ping(mut ctx, params),
+        "session.reset" => ba_commands.core.session.handle_reset(mut ctx, params),
+        "session.save" => ba_commands.core.session.handle_save(mut ctx, params),
+        "session.shutdown" => ba_commands.core.session.handle_shutdown(mut ctx, params),
+        "snapshot.diff" => ba_commands.core.snapshot.handle_diff(mut ctx, params),
+        "snapshot.restore" => ba_commands.core.snapshot.handle_restore(mut ctx, params),
+        "snapshot.save" => ba_commands.core.snapshot.handle_save(mut ctx, params),
+        "snow.solve" => ba_commands.physics.host.dispatch(mut ctx, "snow.solve", params),
+        "spatial.clearance" => ba_commands.core.spatial.clearance.handle_clearance(mut ctx, params),
+        "spatial.lasso" => ba_commands.core.spatial.lasso.handle_lasso(mut ctx, params),
+        "spatial.section" => ba_commands.core.spatial.section.handle_section(mut ctx, params),
+        "texture.delight" => ba_commands.assets.texture_ops.handle_delight(mut ctx, params),
+        "texture.extract" => ba_commands.assets.texture_ops.handle_extract(mut ctx, params),
+        "texture.project" => ba_commands.assets.texture_ops.handle_project(mut ctx, params),
+        _ => {
+            if ba_commands.handlers.ext_v2.is_ext_v2_command(cmd) {
+                ba_commands.handlers.ext_v2.dispatch(mut ctx, cmd, params)
+            } else if is_visual_diff(cmd) {
+                ba_commands.core.spatial.visual_diff.handle(mut ctx, params)
+            } else {
+                .Err(ba_commands.jv.err_unknown_cmd(cmd))
+            }
+        }
+    }
+}
+
+pub fn HandlerRegistry.run_ctx(r: HandlerRegistry, admitted: Admitted, mut ctx: ba_commands.state.CommandContext) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let started_ns = std.sys.Clock.now()
+    let cmd = admitted.cmd_name.clone()
+    if is_visual_diff(cmd) {
+        if r.disabled.contains(cmd) {
+            return .Err(ba_commands.jv.err_unknown_cmd(cmd))
+        }
+        let clean_params = admitted.params_val.clone()
+        expand_path_params(cmd, mut clean_params, ctx.engine.file_path())?
+        let val = ba_commands.core.spatial.visual_diff.handle(mut ctx, clean_params)?
+        ctx.state.command_count = std.u64.wrapping_add(ctx.state.command_count, 1u64)
+        return .Ok(val)
+    }
+    if ba_commands.handlers.ext_v2.is_ext_v2_command(cmd) {
+        if !HandlerRegistry.handles(r, cmd) {
+            return .Err(ba_commands.jv.err_unknown_cmd(cmd))
+        }
+        let clean_params = admitted.params_val.clone()
+        let val = ba_commands.handlers.ext_v2.dispatch(mut ctx, cmd, clean_params)?
+        ctx.state.command_count = std.u64.wrapping_add(ctx.state.command_count, 1u64)
+        return .Ok(val)
+    }
+    if cmd == "program.run" {
+        if !HandlerRegistry.handles(r, cmd) {
+            return .Err(ba_commands.jv.err_not_registered(cmd))
+        }
+        let clean_params = admitted.params_val.clone()
+        expand_path_params(cmd, mut clean_params, ctx.engine.file_path())?
+        let val = ba_commands.handlers.blood.handle(mut ctx, clean_params)?
+        let prog_insp = ctx.state.inputs.imported(ctx.engine)
+        if ba_commands.render_executor.enabled() {
+            if prog_insp is .Err(pe) {
+                let prog_re_val = ba_commands.jv.str_v(pe.message.clone())
+                ba_commands.jv.set(mut val, "render_input_error", move prog_re_val)
+            } else if ctx.state.inputs.inspection_error() is .Some(ie) {
+                let prog_re_val = ba_commands.jv.str_v(ie.clone())
+                ba_commands.jv.set(mut val, "render_input_error", move prog_re_val)
+            }
+        }
+        let _ = ctx.take_dirty_override()
+        ctx.state.command_count = std.u64.wrapping_add(ctx.state.command_count, 1u64)
+        return .Ok(val)
+    }
+    if !HandlerRegistry.handles(r, cmd) {
+        return .Err(ba_commands.jv.err_not_registered(cmd))
+    }
+    let clean_params = admitted.params_val.clone()
+    let path = ctx.engine.file_path()
+    let holds_remote = ctx.state.active_remote_scene(ctx.engine).is_some()
+    if ctx.state.command_count == 0u64 && path.is_empty() && !ctx.state.render_replica && !holds_remote && (cmd == "render.frame" || cmd == "render.sequence" || (cmd == "render.contact_sheet" && !ba_commands.jv.has_non_null(clean_params, "images"))) && std.sys.Env.var("BAKU_AUTO_SESSION") == .Some(ctx.state.session_id.clone()) {
+        return .Err(err_invalid_state("Session '${ctx.state.session_id}' started fresh with no open scene (previous daemon may have timed out or exited). Run session.open first."))
+    }
+    expand_path_params(cmd, mut clean_params, path)?
+    let writes = ba_commands.spec_abi.writes_scene(cmd, clean_params)
+    let prev_dirty = ctx.state.dirty
+    if writes && !manages_dirty(cmd) {
+        ctx.state.dirty = true
+    }
+    let before = ctx.engine.checkpoint()
+    let pending_before = ctx.engine.animated_writes()
+    ctx.set_dirty_override(.None)
+    let is_phase = ba_commands.spec_abi.is_phase_command(cmd)
+    if is_phase {
+        ctx.state.phase_clock = ba_commands.phases.PhaseClock.begin()
+    }
+    let outcome = dispatch_handler(mut ctx, cmd, clean_params)
+    let end_ns = std.sys.Clock.now()
+    let clock = if is_phase {
+        ba_commands.phases.PhaseClock.finish(mut ctx.state.phase_clock, end_ns)
+    } else {
+        ba_commands.phases.PhaseClock.new()
+    }
+    if writes {
+        ctx.state.producer_generation = std.u64.wrapping_add(ctx.state.producer_generation, 1u64)
+    }
+    match outcome {
+        .Ok(result) => {
+            let out = result
+            if ctx.take_dirty_override() is .Some(d) {
+                ctx.state.dirty = d
+            }
+            if is_phase {
+                let total_ns = ba_commands.jv.elapsed_ns(started_ns, end_ns)
+                if ba_commands.jv.has(out, "elapsed_ms") {
+                    let ms_v = ba_commands.jv.f64_v(ba_commands.jv.ns_to_ms_round2(total_ns))
+                    ba_commands.jv.set(mut out, "elapsed_ms", move ms_v)
+                }
+                let q_start = admitted.queued_at_ns ?? started_ns
+                let queued_ns = ba_commands.jv.elapsed_ns(q_start, started_ns)
+                ba_commands.phases.PhaseClock.report(clock, mut out, queued_ns, total_ns, end_ns)
+            }
+            let inspection: Result<(), ba_protocol.CommandError> = if cmd == "session.open" || cmd == "session.reset" {
+                ctx.state.inputs.rebase(ctx.engine)
+            } else if cmd == "asset.load" || cmd == "asset.import" || cmd == "snapshot.restore" {
+                ctx.state.inputs.imported(ctx.engine)
+            } else if cmd == "session.save" || cmd == "bake.physics" || cmd == "bake.maps" || cmd == "bake.cycles" || cmd == "bake.snow" {
+                if ba_commands.render_executor.enabled() {
+                    ctx.state.inputs.refresh(ctx.engine)
+                } else {
+                    .Ok(())
+                }
+            } else {
+                .Ok(())
+            }
+            if inspection is .Err(ie) {
+                if ba_commands.render_executor.enabled() {
+                    let insp_re_val = ba_commands.jv.str_v(ie.message.clone())
+                    ba_commands.jv.set(mut out, "render_input_error", move insp_re_val)
+                }
+            }
+            ctx.state.command_count = std.u64.wrapping_add(ctx.state.command_count, 1u64)
+            if ba_commands.spec_abi.accepts_detail(cmd) && !ba_commands.compact.wants_detail(clean_params) {
+                ba_commands.compact.compact(cmd, clean_params, mut out)
+            }
+            .Ok(out)
+        }
+        .Err(e) => {
+            let dirty_ov = ctx.take_dirty_override()
+            let changed = ctx.engine.snapshot_rev() != before.snapshot_rev || ctx.engine.file_path() != path || !ctx.engine.exact_save_eq(before) || ctx.engine.animated_writes().len() != pending_before.len()
+            if dirty_ov.is_none() && changed {
+                match ctx.engine.restore(before) {
+                    .Ok(_) => {}
+                    .Err(se) => {
+                        ctx.state.dirty = prev_dirty
+                        return .Err(ba_commands.jv.with_rollback_error(move e, se.message))
+                    }
+                }
+            }
+            ctx.state.dirty = dirty_ov ?? prev_dirty
+            .Err(e)
+        }
+    }
+}
+
+pub fn HandlerRegistry.dispatch_ctx(r: HandlerRegistry, cmd: str, params: std.json.Value, mut ctx: ba_commands.state.CommandContext) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let admitted = HandlerRegistry.admit(r, cmd, params, ctx.registry)?
+    HandlerRegistry.run_ctx(r, admitted, mut ctx)
+}
+
+pub fn HandlerRegistry.run(r: HandlerRegistry, admitted: Admitted, mut engine: ba_commands.dom.NativeEngine, mut state: ba_commands.state.SessionState, mut config: ba_protocol.BaConfig, specs: ba_commands.spec_abi.SpecRegistry) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let dummy_engine = ba_commands.dom.NativeEngine.empty()
+    let orig_engine = std.mem.replace(mut engine, move dummy_engine)
+    let dummy_state = ba_commands.state.SessionState.new_in_path("", "", 0u64)
+    let orig_state = std.mem.replace(mut state, move dummy_state)
+    let dummy_config = ba_protocol.BaConfig.default()
+    let orig_config = std.mem.replace(mut config, move dummy_config)
+    let registered = HandlerRegistry.names(r)
+    let ctx = ba_commands.state.CommandContext {
+        engine: orig_engine,
+        state: orig_state,
+        config: orig_config,
+        registry: specs,
+        registered_commands: registered
+    }
+    let outcome = HandlerRegistry.run_ctx(r, admitted, mut ctx)
+    let dummy_engine2 = ba_commands.dom.NativeEngine.empty()
+    let new_engine = std.mem.replace(mut ctx.engine, move dummy_engine2)
+    let _ignored_engine = std.mem.replace(mut engine, move new_engine)
+    let dummy_state2 = ba_commands.state.SessionState.new_in_path("", "", 0u64)
+    let new_state = std.mem.replace(mut ctx.state, move dummy_state2)
+    let _ignored_state = std.mem.replace(mut state, move new_state)
+    let dummy_config2 = ba_protocol.BaConfig.default()
+    let new_config = std.mem.replace(mut ctx.config, move dummy_config2)
+    let _ignored_config = std.mem.replace(mut config, move new_config)
+    outcome
+}
+
+pub fn HandlerRegistry.dispatch(r: HandlerRegistry, cmd: str, params: std.json.Value, mut engine: ba_commands.dom.NativeEngine, mut state: ba_commands.state.SessionState, mut config: ba_protocol.BaConfig, specs: ba_commands.spec_abi.SpecRegistry) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let admitted = HandlerRegistry.admit(r, cmd, params, specs)?
+    HandlerRegistry.run(r, admitted, mut engine, mut state, mut config, specs)
+}
+
+pub fn NativeRegistry.run_ctx(n: NativeRegistry, admitted: Admitted, mut ctx: ba_commands.state.CommandContext) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if !NativeRegistry.handles(n, admitted.cmd_name) {
+        return .Err(ba_commands.jv.err_not_registered(admitted.cmd_name))
+    }
+    let hr = HandlerRegistry.new()
+    HandlerRegistry.run_ctx(hr, admitted, mut ctx)
+}
+
+pub fn NativeRegistry.dispatch_ctx(n: NativeRegistry, cmd: str, params: std.json.Value, mut ctx: ba_commands.state.CommandContext) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let admitted = NativeRegistry.admit(n, cmd, params, ctx.registry)?
+    let hr = HandlerRegistry.new()
+    HandlerRegistry.run_ctx(hr, admitted, mut ctx)
+}
+
+pub fn dispatch_script_fn(mut ctx: ba_commands.state.CommandContext, name: str, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    ba_commands.physics.host.dispatch(mut ctx, name, params)
+}
+
+pub fn ba_imaging_decode_rgba8(bytes: [u8]) -> Result<(u32, u32, Vec<u8>), str> {
+    let img = ba_commands.codec.img.decode_any_rgba8(bytes)?
+    .Ok((img.width, img.height, img.data))
+}
+
+pub fn expand_path(raw: str, blend_file: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Env } {
+    ba_commands.path.expand_path(raw, blend_file)
+}
+
+pub fn expand_path_params(cmd: str, mut params: std.json.Value, blend_file: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Env } {
+    ba_commands.path.expand_path_params(cmd, mut params, blend_file)
+}
+
+pub fn make_context(session_id: str, scratch_dir: str, gpu: bool) -> Result<ba_commands.state.CommandContext, ba_protocol.CommandError> needs { std.sys.Clock } {
+    let state = ba_commands.state.SessionState.new_in_path(session_id, scratch_dir, std.sys.Clock.now())
+    let engine = match ba_commands.dom.NativeEngine.init_default(gpu) { .Ok(e) => e, .Err(se) => { return .Err(se.to_command_error("initializing engine")) } }
+    let config = ba_protocol.BaConfig.default()
+    let registry = ba_commands.spec_abi.SpecRegistry.load_all()
+    let hr = HandlerRegistry.new()
+    let registered = HandlerRegistry.names(hr)
+    .Ok(ba_commands.state.CommandContext {
+        engine: engine,
+        state: state,
+        config: config,
+        registry: registry,
+        registered_commands: registered
+    })
+}

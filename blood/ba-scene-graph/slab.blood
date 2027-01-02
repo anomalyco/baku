@@ -1,0 +1,2008 @@
+namespace ba_scene_graph
+
+// BSG1 persistent content-addressed slab store, scene builder, incremental
+// patch application, and snapshot validation. Mirrors crates/ba-scene-graph/src/slab.rs.
+
+pub struct Slab {
+    pub entry: Entry = Entry {}
+    pub bytes: Vec<u8> = Vec.new<u8>()
+    pub is_heap: bool = true
+}
+
+pub fn Slab.new(entry: Entry, move bytes: Vec<u8>, is_heap: bool) -> Slab {
+    Slab { entry: entry, bytes: bytes, is_heap: is_heap }
+}
+
+pub fn Slab.bytes(s: Slab) -> [u8] from { s } {
+    s.bytes.view_of()
+}
+
+pub fn Slab.is_heap(s: Slab) -> bool {
+    s.is_heap
+}
+
+pub struct Resources {
+    pub slabs: Map<HashKey32, Slab> = Map.new<HashKey32, Slab>()
+    pub reuse: Option<Map<HashKey32, Slab>> = .None
+}
+
+pub fn Resources.new() -> Resources {
+    Resources {}
+}
+
+pub fn Resources.reusing(source: Snapshot) -> Resources {
+    Resources { slabs: Map.new<HashKey32, Slab>(), reuse: .Some(source.slabs.clone()) }
+}
+
+pub fn Resources.bytes(r: Resources, hash: [u8; 32]) -> Option<Vec<u8>> {
+    match r.slabs.get_view(h_to_key(hash)) {
+        .Some(s) => .Some(s.bytes.clone()),
+        .None => .None,
+    }
+}
+
+pub fn Resources.extend_from(mut r: Resources, other: Resources) {
+    let keys = other.slabs.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        if !r.slabs.contains(k) {
+            if other.slabs.get_view(k) is .Some(s) {
+                r.slabs.insert(k, s.to_owned())
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn Resources.get(r: Resources, h: [u8; 32]) -> Vec<u8> {
+    match r.slabs.get_view(h_to_key(h)) {
+        .Some(s) => s.bytes.clone(),
+        .None => Vec.new<u8>(),
+    }
+}
+
+pub fn Resources.intern(mut r: Resources, move slab: Slab) -> Result<[u8; 32], BsgError> {
+    let entry = slab.entry
+    Entry.check(entry)?
+    let hash = entry.hash
+    let k = h_to_key(hash)
+    if !r.slabs.contains(k) {
+        let adopted: Option<Slab> = match r.reuse {
+            .Some(prior) => match prior.get_view(k) {
+                .Some(prev) => .Some(prev.to_owned()),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        match adopted {
+            .Some(prev) => r.slabs.insert(k, move prev),
+            .None => r.slabs.insert(k, move slab),
+        }
+    }
+    .Ok(hash)
+}
+
+pub fn Resources.share(mut r: Resources, source: Snapshot, hash: [u8; 32]) -> Result<(), BsgError> {
+    let k = h_to_key(hash)
+    match source.slabs.get_view(k) {
+        .Some(s) => {
+            if !r.slabs.contains(k) {
+                r.slabs.insert(k, s.to_owned())
+            }
+            .Ok(())
+        }
+        .None => .Err(BsgError.Reference),
+    }
+}
+
+pub fn Resources.adopt_backing(mut r: Resources, source: Snapshot) {
+    let keys = r.slabs.keys_view()
+    let repl = Vec.new<([u8; 32], Slab)>()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        if r.slabs.get_view(k) is .Some(s) {
+            if s.is_heap {
+                if source.slabs.get_view(k) is .Some(src) {
+                    if !src.is_heap {
+                        repl.push((key_to_h(k), src.to_owned()))
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < repl.len() {
+        r.slabs.insert(h_to_key(repl[j].0), repl[j].1.clone())
+        j = j + 1u64
+    }
+}
+
+pub fn Resources.add(mut r: Resources, kind: u16, format: u16, stride: u32, move bytes: Vec<u8>) -> Result<[u8; 32], BsgError> {
+    let byte_len = bytes.len()
+    if stride == 0u32 {
+        return .Err(BsgError.Invalid { msg: "format/stride" })
+    }
+    let count = byte_len / stride.to_u64()
+    let hash = slab_hash(kind, format, stride, count, bytes.view_of())
+    let entry = Entry {
+        hash: hash,
+        kind: kind,
+        format: format,
+        stride: stride,
+        count: count,
+        byte_len: byte_len,
+    }
+    let slab = Slab { entry: entry, bytes: move bytes, is_heap: true }
+    r.intern(move slab)
+}
+
+pub fn Resources.raw(mut r: Resources, format: u16, move bytes: Vec<u8>) -> Result<[u8; 32], BsgError> {
+    if format < 1u16 || format > 10u16 {
+        return .Err(BsgError.Invalid { msg: "format" })
+    }
+    let stride = RAW_STRIDES[(format - 1u16).to_u64()]
+    r.add(13u16, format, stride, move bytes)
+}
+
+pub fn Resources.record(mut r: Resources, kind: u16, move record: Vec<u8>) -> Result<[u8; 32], BsgError> {
+    r.add(kind, 1u16, 1u32, move record)
+}
+
+pub fn Resources.string(mut r: Resources, s: str) -> Result<[u8; 32], BsgError> {
+    let n = s.len()
+    if n > 4294967295u64 {
+        return .Err(BsgError.Size)
+    }
+    let b = Vec.with_capacity<u8>(8u64 + n)
+    slb_push_u32(mut b, 1u32)
+    slb_push_u32(mut b, n.to_u32())
+    b.push_bytes(std.bytes.of_str(s))
+    r.add(14u16, 1u16, 1u32, move b)
+}
+
+pub fn Resources.motion(mut r: Resources, m: Motion) -> Result<[u8; 32], BsgError> {
+    r.record(12u16, Motion.encode(m))
+}
+
+pub fn Resources.attributes(mut r: Resources, mut attrs: Vec<Attribute>) -> Result<[u8; 32], BsgError> {
+    attrs.sort_by { a, b => {
+        let c = h_cmp(a.name, b.name)
+        if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+    }}
+    let out = Vec.with_capacity<u8>(attrs.len() * 80u64)
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        out.push_bytes(Attribute.encode(attrs[i]))
+        i = i + 1u64
+    }
+    r.add(5u16, 1u16, 80u32, move out)
+}
+
+pub fn Resources.material(mut r: Resources, m: MaterialGraph) -> Result<[u8; 32], BsgError> {
+    let pair = MaterialGraph.encode(m)?
+    let graph = pair.0
+    let strings = pair.1
+    let sh = r.add(14u16, 1u16, 1u32, move strings)?
+    let _ = sh
+    r.add(6u16, 1u16, 1u32, move graph)
+}
+
+pub fn Resources.directory(mut r: Resources, entries: Map<IdKey16, [u8; 32]>) -> Result<[u8; 32], BsgError> {
+    let ids = slb_sorted_dir_ids(entries.clone())
+    let out = Vec.with_capacity<u8>(ids.len() * 48u64)
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        out.push_bytes(id)
+        match entries.get_view(id_to_key(id)) {
+            .Some(h) => out.push_bytes(h.to_owned()),
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    r.add(2u16, 1u16, 48u32, move out)
+}
+
+pub fn Resources.mesh(mut r: Resources, mesh: Mesh) -> Result<[u8; 32], BsgError> {
+    r.mesh_with_hashes(mesh.clone(), .None)
+}
+
+pub fn Resources.mesh_with_hashes(mut r: Resources, mesh: Mesh, prehashed: Option<([u8; 32], [u8; 32])>) -> Result<[u8; 32], BsgError> {
+    try {
+        let vertices = mesh.positions.len()
+        let triangles = mesh.indices.len()
+        if vertices > 4294967295u64 || triangles > 4294967295u64 {
+            fail BsgError.Size
+        }
+        let pos_bytes = slb_pack_f3(mesh.positions.clone())
+        let idx_bytes = slb_pack_u3(mesh.indices.clone())
+        let nrm_bytes = slb_pack_f3(mesh.normals.clone())
+        let uv_bytes = slb_pack_f2(mesh.uv.clone())
+        let tm_bytes = slb_pack_u32s(mesh.tri_material.clone())
+        let tf_bytes = mesh.tri_flags.clone()
+        let slots_bytes = slb_pack_ids(mesh.slots.clone())
+        let pos_h = match prehashed {
+            .Some(p) => p.0,
+            .None => slab_hash(13u16, 7u16, 12u32, pos_bytes.len() / 12u64, pos_bytes.view_of()),
+        }
+        let idx_h = match prehashed {
+            .Some(p) => p.1,
+            .None => slab_hash(13u16, 9u16, 12u32, idx_bytes.len() / 12u64, idx_bytes.view_of()),
+        }
+        let pos_slab = Slab { entry: Entry { hash: pos_h, kind: 13u16, format: 7u16, stride: 12u32, count: pos_bytes.len() / 12u64, byte_len: pos_bytes.len() }, bytes: pos_bytes, is_heap: true }
+        let idx_slab = Slab { entry: Entry { hash: idx_h, kind: 13u16, format: 9u16, stride: 12u32, count: idx_bytes.len() / 12u64, byte_len: idx_bytes.len() }, bytes: idx_bytes, is_heap: true }
+        let positions = r.intern(move pos_slab)?
+        let indices = r.intern(move idx_slab)?
+        let nrm_h = if nrm_bytes.is_empty() {
+            h_null()
+        } else {
+            let nh = slab_hash(13u16, 7u16, 12u32, nrm_bytes.len() / 12u64, nrm_bytes.view_of())
+            let ns = Slab { entry: Entry { hash: nh, kind: 13u16, format: 7u16, stride: 12u32, count: nrm_bytes.len() / 12u64, byte_len: nrm_bytes.len() }, bytes: nrm_bytes, is_heap: true }
+            r.intern(move ns)?
+        }
+        let uv_h = if uv_bytes.is_empty() {
+            h_null()
+        } else {
+            let uh = slab_hash(13u16, 6u16, 8u32, uv_bytes.len() / 8u64, uv_bytes.view_of())
+            let us = Slab { entry: Entry { hash: uh, kind: 13u16, format: 6u16, stride: 8u32, count: uv_bytes.len() / 8u64, byte_len: uv_bytes.len() }, bytes: uv_bytes, is_heap: true }
+            r.intern(move us)?
+        }
+        let tm_h = slab_hash(13u16, 3u16, 4u32, tm_bytes.len() / 4u64, tm_bytes.view_of())
+        let tm_slab = Slab { entry: Entry { hash: tm_h, kind: 13u16, format: 3u16, stride: 4u32, count: tm_bytes.len() / 4u64, byte_len: tm_bytes.len() }, bytes: tm_bytes, is_heap: true }
+        let tri_material = r.intern(move tm_slab)?
+        let tf_h = slab_hash(13u16, 1u16, 1u32, tf_bytes.len(), tf_bytes.view_of())
+        let tf_slab = Slab { entry: Entry { hash: tf_h, kind: 13u16, format: 1u16, stride: 1u32, count: tf_bytes.len(), byte_len: tf_bytes.len() }, bytes: tf_bytes, is_heap: true }
+        let tri_flags = r.intern(move tf_slab)?
+        let sl_h = slab_hash(13u16, 1u16, 1u32, slots_bytes.len(), slots_bytes.view_of())
+        let sl_slab = Slab { entry: Entry { hash: sl_h, kind: 13u16, format: 1u16, stride: 1u32, count: slots_bytes.len(), byte_len: slots_bytes.len() }, bytes: slots_bytes, is_heap: true }
+        let slots = r.intern(move sl_slab)?
+        let attrs_h = if mesh.attrs.is_empty() {
+            h_null()
+        } else {
+            let ac = mesh.attrs.clone()
+            r.attributes(mut ac)?
+        }
+        let flags: u32 = if mesh.corner_normals { 1u32 } else { 0u32 }
+        let rec = MeshRecord {
+            subtype: 1u32,
+            flags: flags,
+            vertices: vertices.to_u32(),
+            triangles: triangles.to_u32(),
+            positions: positions,
+            indices: indices,
+            normals: nrm_h,
+            uv: uv_h,
+            tri_material: tri_material,
+            tri_flags: tri_flags,
+            attrs: attrs_h,
+            slots: slots,
+            author_topology: mesh.author_topology,
+            deform: mesh.deform,
+        }
+        r.record(4u16, MeshRecord.encode(rec))
+    } catch {
+        err => .Err(err),
+    }
+}
+
+// ---------------- builders ----------------
+
+pub struct SceneBuildCtx {
+    pub r: Resources
+    pub threshold: u64
+}
+
+priv fn slb_push_u32(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xffu32).to_u8())
+    v.push(((x >> 8u32) & 0xffu32).to_u8())
+    v.push(((x >> 16u32) & 0xffu32).to_u8())
+    v.push((x >> 24u32).to_u8())
+}
+
+priv fn slb_push_u64(mut v: Vec<u8>, x: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v.push(((x >> (i * 8u64)) & 0xffu64).to_u8())
+        i = i + 1u64
+    }
+}
+
+priv fn slb_push_f32(mut v: Vec<u8>, x: f32) {
+    let bits = if x == 0.0f32 { 0u32 } else { std.f32.to_bits(x) }
+    slb_push_u32(mut v, bits)
+}
+
+priv fn slb_pack_f3(xs: Vec<[f32; 3]>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 12u64)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let row = xs[i]
+        slb_push_f32(mut out, row[0])
+        slb_push_f32(mut out, row[1])
+        slb_push_f32(mut out, row[2])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn slb_pack_f2(xs: Vec<[f32; 2]>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 8u64)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let row = xs[i]
+        slb_push_f32(mut out, row[0])
+        slb_push_f32(mut out, row[1])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn slb_pack_u3(xs: Vec<[u32; 3]>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 12u64)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let row = xs[i]
+        slb_push_u32(mut out, row[0])
+        slb_push_u32(mut out, row[1])
+        slb_push_u32(mut out, row[2])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn slb_pack_u32s(xs: Vec<u32>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 4u64)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        slb_push_u32(mut out, xs[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn slb_pack_ids(xs: Vec<[u8; 16]>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len() * 16u64)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push_bytes(xs[i])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn slb_need_bytes(s: Snapshot, h: [u8; 32]) -> Result<Vec<u8>, BsgError> {
+    match s.bytes(h) {
+        .Some(v) => .Ok(v),
+        .None => .Err(BsgError.Reference),
+    }
+}
+
+pub fn slb_need_entity(s: Snapshot, id: [u8; 16]) -> Result<Entity, BsgError> {
+    match s.entity(id) {
+        .Some(v) => .Ok(v),
+        .None => .Err(BsgError.Reference),
+    }
+}
+
+pub fn slb_sort_ids(mut ids: Vec<[u8; 16]>) {
+    let n = ids.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: [u8; 16] = [0u8; 16]
+        let k0: u64 = 0u64
+        while k0 < 16u64 {
+            key[k0] = ids[i][k0]
+            k0 = k0 + 1u64
+        }
+        let j: u64 = i
+        let moving = true
+        while j > 0u64 && moving {
+            let prev: [u8; 16] = [0u8; 16]
+            let k1: u64 = 0u64
+            while k1 < 16u64 {
+                prev[k1] = ids[j - 1u64][k1]
+                k1 = k1 + 1u64
+            }
+            if id_cmp(prev, key) > 0i32 {
+                let k2: u64 = 0u64
+                while k2 < 16u64 {
+                    ids[j][k2] = prev[k2]
+                    k2 = k2 + 1u64
+                }
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        let k3: u64 = 0u64
+        while k3 < 16u64 {
+            ids[j][k3] = key[k3]
+            k3 = k3 + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn slb_slice_h(bs: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = bs[at + i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn slb_slice_id(bs: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = bs[at + i]
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn slb_sort_hashes(mut hs: Vec<[u8; 32]>) {
+    let n = hs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: [u8; 32] = [0u8; 32]
+        let k0: u64 = 0u64
+        while k0 < 32u64 {
+            key[k0] = hs[i][k0]
+            k0 = k0 + 1u64
+        }
+        let j: u64 = i
+        let moving = true
+        while j > 0u64 && moving {
+            let prev: [u8; 32] = [0u8; 32]
+            let k1: u64 = 0u64
+            while k1 < 32u64 {
+                prev[k1] = hs[j - 1u64][k1]
+                k1 = k1 + 1u64
+            }
+            if h_cmp(prev, key) > 0i32 {
+                let k2: u64 = 0u64
+                while k2 < 32u64 {
+                    hs[j][k2] = prev[k2]
+                    k2 = k2 + 1u64
+                }
+                j = j - 1u64
+            } else {
+                break
+            }
+        }
+        let k3: u64 = 0u64
+        while k3 < 32u64 {
+            hs[j][k3] = key[k3]
+            k3 = k3 + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn slb_sorted_dir_ids(entries: Map<IdKey16, [u8; 32]>) -> Vec<[u8; 16]> {
+    let keys = entries.keys_view()
+    let out = Vec.with_capacity<[u8; 16]>(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        out.push(key_to_id(keys[i]))
+        i = i + 1u64
+    }
+    slb_sort_ids(mut out)
+    out
+}
+
+pub fn slb_snapshot_order(slabs: Map<HashKey32, Slab>) -> Vec<[u8; 32]> {
+    let keys = slabs.keys_view()
+    let out = Vec.with_capacity<[u8; 32]>(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        out.push(key_to_h(keys[i]))
+        i = i + 1u64
+    }
+    slb_sort_hashes(mut out)
+    out
+}
+
+pub fn slb_decode_directory(bytes: [u8]) -> Result<Map<IdKey16, [u8; 32]>, BsgError> {
+    if bytes.len() % 48u64 != 0u64 {
+        return .Err(BsgError.Size)
+    }
+    let out = Map.new<IdKey16, [u8; 32]>()
+    let pos: u64 = 0u64
+    while pos < bytes.len() {
+        let id = slb_slice_id(bytes, pos)
+        let h = slb_slice_h(bytes, pos + 16u64)
+        out.insert(id_to_key(id), h)
+        pos = pos + 48u64
+    }
+    .Ok(out)
+}
+
+pub fn slb_checked_entity_fields(e: Entity) -> Result<(), BsgError> {
+    if id_is_zero(e.id) || e.visibility >= 64u32 || e.flags >= 4u32 {
+        return .Err(BsgError.Invalid { msg: "entity ID/flags" })
+    }
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if !std.f32.is_finite(e.transform[i]) {
+            return .Err(BsgError.Invalid { msg: "singular/nonfinite transform" })
+        }
+        i = i + 1u64
+    }
+    let a0 = e.transform[0].to_f64()
+    let a1 = e.transform[1].to_f64()
+    let a2 = e.transform[2].to_f64()
+    let d = e.transform[4].to_f64()
+    let e2 = e.transform[5].to_f64()
+    let f = e.transform[6].to_f64()
+    let g = e.transform[8].to_f64()
+    let h = e.transform[9].to_f64()
+    let ii = e.transform[10].to_f64()
+    let det = a0 * (e2 * ii - f * h) - a1 * (d * ii - f * g) + a2 * (d * h - e2 * g)
+    if det == 0.0f64 {
+        return .Err(BsgError.Invalid { msg: "singular/nonfinite transform" })
+    }
+    .Ok(())
+}
+
+pub struct Snapshot {
+    pub revision: u64 = 0u64
+    pub root: [u8; 32] = [0u8; 32]
+    pub slabs: Map<HashKey32, Slab> = Map.new<HashKey32, Slab>()
+    pub order: Vec<[u8; 32]> = Vec.new<[u8; 32]>()
+}
+
+pub struct MeshDeformPatch {
+    pub id: [u8; 16] = [0u8; 16]
+    pub positions: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    pub positions_hash: Option<[u8; 32]> = .None
+    pub normals: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    pub corner_normals: bool = false
+    pub attrs: Option<Vec<Attribute>> = .None
+}
+
+pub struct SnapshotPatch {
+    pub document_id: Option<[u8; 16]> = .None
+    pub scene_id: Option<[u8; 16]> = .None
+    pub frame: Option<i32> = .None
+    pub subframe: Option<f32> = .None
+    pub fps: Option<[u32; 2]> = .None
+    pub provenance: Option<str> = .None
+    pub entities_put: Vec<Entity> = Vec.new<Entity>()
+    pub entities_remove: Vec<[u8; 16]> = Vec.new<[u8; 16]>()
+    pub meshes_put: Vec<([u8; 16], Mesh)> = Vec.new<([u8; 16], Mesh)>()
+    pub meshes_deform_put: Vec<MeshDeformPatch> = Vec.new<MeshDeformPatch>()
+    pub meshes_remove: Vec<[u8; 16]> = Vec.new<[u8; 16]>()
+    pub materials_put: Vec<([u8; 16], MaterialGraph)> = Vec.new<([u8; 16], MaterialGraph)>()
+    pub materials_remove: Vec<[u8; 16]> = Vec.new<[u8; 16]>()
+    pub cameras_put: Vec<([u8; 16], Camera)> = Vec.new<([u8; 16], Camera)>()
+    pub cameras_remove: Vec<[u8; 16]> = Vec.new<[u8; 16]>()
+    pub lights_replace: Option<Map<IdKey16, Light>> = .None
+    pub lights_put: Vec<([u8; 16], Light)> = Vec.new<([u8; 16], Light)>()
+    pub lights_remove: Vec<[u8; 16]> = Vec.new<[u8; 16]>()
+    pub world: Option<World> = .None
+    pub render: Option<RenderSettings> = .None
+    pub color: Option<ColorConfig> = .None
+    pub assets_put: Vec<([u8; 16], Vec<u8>)> = Vec.new<([u8; 16], Vec<u8>)>()
+    pub assets_put_prehashed: Vec<([u8; 16], [u8; 32], Vec<u8>)> = Vec.new<([u8; 16], [u8; 32], Vec<u8>)>()
+    pub assets_remove: Vec<[u8; 16]> = Vec.new<[u8; 16]>()
+    pub resources: Resources = Resources {}
+}
+
+pub fn SnapshotPatch.new() -> SnapshotPatch {
+    SnapshotPatch {}
+}
+
+priv fn slb_build_snapshot(r: Resources, root_hash: [u8; 32]) -> Snapshot {
+    let slabs = r.slabs.clone()
+    let order = slb_snapshot_order(slabs)
+    Snapshot { revision: 0u64, root: root_hash, slabs: slabs, order: order }
+}
+
+// ---------------- reachability and pruning ----------------
+
+priv fn slb_mark(mut live: Set<HashKey32>, mut stack: Vec<[u8; 32]>, h: [u8; 32]) {
+    if h_is_null(h) {
+        return
+    }
+    if live.insert(h_to_key(h)) {
+        stack.push(h)
+    }
+}
+
+priv fn slb_walk_motion_refs(slabs: Map<HashKey32, Slab>, mut live: Set<HashKey32>, mut stack: Vec<[u8; 32]>, h: [u8; 32]) -> Result<(), BsgError> {
+    if h_is_null(h) {
+        return .Ok(())
+    }
+    slb_mark(mut live, mut stack, h)
+    let slab = match slabs.get_view(h_to_key(h)) {
+        .Some(s) => s,
+        .None => return .Err(BsgError.Reference),
+    }
+    let m = Motion.decode(slab.bytes())?
+    slb_mark(mut live, mut stack, m.times)
+    slb_mark(mut live, mut stack, m.values)
+    if m.mode == 2u32 {
+        if slabs.get_view(h_to_key(m.values)) is .Some(vs) {
+            let vb = vs.bytes.view_of()
+            let n = vb.len() / 32u64
+            if vb.len() % 32u64 == 0u64 {
+                let i: u64 = 0u64
+                while i < n {
+                    slb_mark(mut live, mut stack, slb_slice_h(vb, i * 32u64))
+                    i = i + 1u64
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn slb_walk_attrs_refs(slabs: Map<HashKey32, Slab>, mut live: Set<HashKey32>, mut stack: Vec<[u8; 32]>, h: [u8; 32]) -> Result<(), BsgError> {
+    if h_is_null(h) {
+        return .Ok(())
+    }
+    slb_mark(mut live, mut stack, h)
+    let slab = match slabs.get_view(h_to_key(h)) {
+        .Some(s) => s,
+        .None => return .Err(BsgError.Reference),
+    }
+    let bs = slab.bytes.view_of()
+    if bs.len() % 80u64 != 0u64 {
+        return .Err(BsgError.Size)
+    }
+    let n = bs.len() / 80u64
+    let i: u64 = 0u64
+    while i < n {
+        let a = Attribute.decode(bs[i * 80u64..i * 80u64 + 80u64])?
+        slb_mark(mut live, mut stack, a.name)
+        slb_mark(mut live, mut stack, a.data)
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn slb_walk_graph_refs(slabs: Map<HashKey32, Slab>, mut live: Set<HashKey32>, mut stack: Vec<[u8; 32]>, h: [u8; 32]) -> Result<(), BsgError> {
+    slb_mark(mut live, mut stack, h)
+    let slab = match slabs.get_view(h_to_key(h)) {
+        .Some(s) => s,
+        .None => return .Err(BsgError.Reference),
+    }
+    let graph = slab.bytes.view_of()
+    if graph.len() < 64u64 {
+        return .Err(BsgError.Size)
+    }
+    let sh = slb_slice_h(graph, 32u64)
+    slb_mark(mut live, mut stack, sh)
+    let strings = match slabs.get_view(h_to_key(sh)) {
+        .Some(s) => s.bytes.clone(),
+        .None => return .Err(BsgError.Reference),
+    }
+    let resources = shader_validate(graph, strings.view_of())?
+    let i: u64 = 0u64
+    while i < resources.len() {
+        match resources[i] {
+            .Image { hash } => slb_mark(mut live, mut stack, hash),
+            .Ramp { hash } => slb_mark(mut live, mut stack, hash),
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn slb_walk_dir_refs(slabs: Map<HashKey32, Slab>, mut live: Set<HashKey32>, mut stack: Vec<[u8; 32]>, h: [u8; 32]) -> Result<(), BsgError> {
+    if h_is_null(h) {
+        return .Ok(())
+    }
+    slb_mark(mut live, mut stack, h)
+    let slab = match slabs.get_view(h_to_key(h)) {
+        .Some(s) => s,
+        .None => return .Err(BsgError.Reference),
+    }
+    let bs = slab.bytes.view_of()
+    if bs.len() % 48u64 != 0u64 {
+        return .Err(BsgError.Size)
+    }
+    let n = bs.len() / 48u64
+    let i: u64 = 0u64
+    while i < n {
+        slb_mark(mut live, mut stack, slb_slice_h(bs, i * 48u64 + 16u64))
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn slb_reachable(root: [u8; 32], slabs: Map<HashKey32, Slab>) -> Result<Set<HashKey32>, BsgError> {
+    let live = Set.new<HashKey32>()
+    let stack = Vec.new<[u8; 32]>()
+    slb_mark(mut live, mut stack, root)
+    while stack.len() > 0u64 {
+        let h = stack[stack.len() - 1u64]
+        stack.truncate(stack.len() - 1u64)
+        let slab = match slabs.get_view(h_to_key(h)) {
+            .Some(s) => s,
+            .None => return .Err(BsgError.Reference),
+        }
+        let kind = slab.entry.kind
+        if kind == 1u16 {
+            let rec = Root.decode(slab.bytes.view_of())?
+            slb_mark(mut live, mut stack, rec.pages)
+            slb_mark(mut live, mut stack, rec.geometry)
+            slb_mark(mut live, mut stack, rec.materials)
+            slb_mark(mut live, mut stack, rec.cameras)
+            slb_mark(mut live, mut stack, rec.lights)
+            slb_mark(mut live, mut stack, rec.world)
+            slb_mark(mut live, mut stack, rec.render)
+            slb_mark(mut live, mut stack, rec.color)
+            slb_mark(mut live, mut stack, rec.assets)
+            slb_mark(mut live, mut stack, rec.provenance)
+        } else if kind == 2u16 {
+            slb_walk_dir_refs(slabs, mut live, mut stack, h)?
+        } else if kind == 3u16 {
+            let e = Entity.decode(slab.bytes.view_of())?
+            slb_mark(mut live, mut stack, e.override_slots)
+            slb_mark(mut live, mut stack, e.motion)
+            slb_mark(mut live, mut stack, e.attrs)
+            slb_mark(mut live, mut stack, e.name)
+        } else if kind == 4u16 {
+            let m = MeshRecord.decode(slab.bytes.view_of())?
+            slb_mark(mut live, mut stack, m.positions)
+            slb_mark(mut live, mut stack, m.indices)
+            slb_mark(mut live, mut stack, m.normals)
+            slb_mark(mut live, mut stack, m.uv)
+            slb_mark(mut live, mut stack, m.tri_material)
+            slb_mark(mut live, mut stack, m.tri_flags)
+            slb_mark(mut live, mut stack, m.attrs)
+            slb_mark(mut live, mut stack, m.slots)
+            slb_mark(mut live, mut stack, m.author_topology)
+            let dh = m.deform
+            if !h_is_null(dh) {
+                slb_walk_motion_refs(slabs, mut live, mut stack, dh)?
+            }
+        } else if kind == 5u16 {
+            slb_walk_attrs_refs(slabs, mut live, mut stack, h)?
+        } else if kind == 6u16 {
+            slb_walk_graph_refs(slabs, mut live, mut stack, h)?
+        } else if kind == 7u16 {
+            let c = Camera.decode(slab.bytes.view_of())?
+            slb_mark(mut live, mut stack, c.options)
+        } else if kind == 8u16 {
+            let l = Light.decode(slab.bytes.view_of())?
+            let sh = l.shader
+            if !h_is_null(sh) {
+                slb_walk_graph_refs(slabs, mut live, mut stack, sh)?
+            }
+            slb_mark(mut live, mut stack, l.options)
+        } else if kind == 9u16 {
+            let w = World.decode(slab.bytes.view_of())?
+            let sh = w.shader
+            if !h_is_null(sh) {
+                slb_walk_graph_refs(slabs, mut live, mut stack, sh)?
+            }
+            slb_mark(mut live, mut stack, w.environment)
+            slb_mark(mut live, mut stack, w.options)
+        } else if kind == 10u16 {
+            let rs = RenderSettings.decode(slab.bytes.view_of())?
+            slb_mark(mut live, mut stack, rs.options)
+        } else if kind == 11u16 {
+            slb_walk_dir_refs(slabs, mut live, mut stack, h)?
+        } else if kind == 12u16 {
+            slb_walk_motion_refs(slabs, mut live, mut stack, h)?
+        } else if kind == 16u16 {
+            let cc = ColorConfig.decode(slab.bytes.view_of())?
+            slb_mark(mut live, mut stack, cc.linear_space)
+            slb_mark(mut live, mut stack, cc.display)
+            slb_mark(mut live, mut stack, cc.view)
+            slb_mark(mut live, mut stack, cc.look)
+        } else if kind == 17u16 {
+            let bs = slab.bytes.view_of()
+            if bs.len() != 256u64 * 32u64 {
+                return .Err(BsgError.Size)
+            }
+            let pi: u64 = 0u64
+            while pi < 256u64 {
+                slb_mark(mut live, mut stack, slb_slice_h(bs, pi * 32u64))
+                pi = pi + 1u64
+            }
+        }
+    }
+    .Ok(live)
+}
+
+pub fn Snapshot.prune_and_validate(mut s: Snapshot) -> Result<Snapshot, BsgError> {
+    let live = slb_reachable(s.root, s.slabs)?
+    let keys = s.slabs.keys_view()
+    let dead = Vec.new<HashKey32>()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if !live.contains(keys[i]) {
+            dead.push(keys[i])
+        }
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < dead.len() {
+        s.slabs.remove(dead[j])
+        j = j + 1u64
+    }
+    s.order = slb_snapshot_order(s.slabs)
+    validate_snapshot_slabs(s.revision, s.root, s.slabs, s.order)?
+    let out = std.mem.replace(mut s, Snapshot { revision: 0u64, root: h_null(), slabs: Map.new<HashKey32, Slab>(), order: [] })
+    .Ok(move out)
+}
+
+// ---------------- snapshot methods ----------------
+
+pub fn Snapshot.revision(s: Snapshot) -> u64 {
+    s.revision
+}
+
+pub fn Snapshot.root(s: Snapshot) -> [u8; 32] {
+    s.root
+}
+
+pub fn Snapshot.descriptor(s: Snapshot) -> Vec<u8> {
+    let entries = Vec.with_capacity<Entry>(s.order.len())
+    let i: u64 = 0u64
+    while i < s.order.len() {
+        let h = s.order[i]
+        if s.slabs.get_view(h_to_key(h)) is .Some(sl) {
+            entries.push(sl.entry)
+        }
+        i = i + 1u64
+    }
+    wire_encode(s.revision, s.root, entries.view_of())
+}
+
+pub fn Snapshot.slabs(s: Snapshot) -> Vec<Slab> {
+    let out = Vec.with_capacity<Slab>(s.order.len())
+    let i: u64 = 0u64
+    while i < s.order.len() {
+        let h = s.order[i]
+        if s.slabs.get_view(h_to_key(h)) is .Some(sl) {
+            out.push(sl.to_owned())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn Snapshot.slab(s: Snapshot, hash: [u8; 32]) -> Option<Slab> {
+    match s.slabs.get_view(h_to_key(hash)) {
+        .Some(sl) => .Some(sl.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn Snapshot.bytes(s: Snapshot, hash: [u8; 32]) -> Option<Vec<u8>> {
+    match s.slabs.get_view(h_to_key(hash)) {
+        .Some(sl) => .Some(sl.bytes.clone()),
+        .None => .None,
+    }
+}
+
+pub fn Snapshot.heap_slab_bytes(s: Snapshot) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.order.len() {
+        let h = s.order[i]
+        if s.slabs.get_view(h_to_key(h)) is .Some(sl) {
+            if sl.is_heap {
+                total = total + sl.entry.byte_len
+            }
+        }
+        i = i + 1u64
+    }
+    total
+}
+
+pub fn Snapshot.diff(s: Snapshot, old: Snapshot) -> Vec<[u8; 32]> {
+    let out = Vec.with_capacity<[u8; 32]>(s.order.len())
+    let i: u64 = 0u64
+    while i < s.order.len() {
+        let h = s.order[i]
+        if !old.slabs.contains(h_to_key(h)) {
+            out.push(h)
+        }
+        i = i + 1u64
+    }
+    slb_sort_hashes(mut out)
+    out
+}
+
+pub fn Snapshot.mesh_stream_hashes(s: Snapshot, id: [u8; 16]) -> Option<([u8; 32], [u8; 32])> {
+    match s.mesh(id) {
+        .Some(m) => .Some((m.positions, m.indices)),
+        .None => .None,
+    }
+}
+
+pub fn Snapshot.directory_hashes(s: Snapshot, hash: [u8; 32]) -> Result<Map<IdKey16, [u8; 32]>, BsgError> {
+    if h_is_null(hash) {
+        return .Ok(Map.new<IdKey16, [u8; 32]>())
+    }
+    match s.slabs.get_view(h_to_key(hash)) {
+        .Some(sl) => slb_decode_directory(sl.bytes.view_of()),
+        .None => .Err(BsgError.Reference),
+    }
+}
+
+pub fn Snapshot.read_payloads(descriptor: [u8], input: [u8], len: u64) -> Result<Snapshot, BsgError> {
+    try {
+        let parsed = wire_parse(descriptor)?
+        let revision = parsed.0
+        let root = parsed.1
+        let entries = parsed.2
+        let total: u64 = 0u64
+        let i: u64 = 0u64
+        while i < entries.len() {
+            if entries[i].byte_len > std.u64.MAX - total {
+                fail BsgError.Size
+            }
+            total = total + entries[i].byte_len
+            i = i + 1u64
+        }
+        if total != len {
+            fail BsgError.Invalid { msg: "snapshot payload length" }
+        }
+        if input.len() < len {
+            fail BsgError.Size
+        }
+        let slabs = Map.new<HashKey32, Slab>()
+        let order = Vec.with_capacity<[u8; 32]>(entries.len())
+        let pos: u64 = 0u64
+        i = 0u64
+        while i < entries.len() {
+            let e = entries[i]
+            let size = e.byte_len
+            if size > input.len() - pos {
+                fail BsgError.Size
+            }
+            let bytes = input[pos..pos + size].to_vec()
+            slabs.insert(h_to_key(e.hash), Slab { entry: e, bytes: move bytes, is_heap: true })
+            order.push(e.hash)
+            pos = pos + size
+            i = i + 1u64
+        }
+        let snap = Snapshot { revision: revision, root: root, slabs: slabs, order: order }
+        validate_snapshot_slabs(snap.revision, snap.root, snap.slabs, snap.order)?
+        .Ok(snap)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+// ---------------- scene build ----------------
+
+pub fn Scene.build(scene: Scene) -> Result<Snapshot, BsgError> {
+    try {
+        .Ok(slb_build_scene(scene, .None)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+pub fn Scene.build_with_mesh_hashes(scene: Scene, hashes: Map<IdKey16, ([u8; 32], [u8; 32])>) -> Result<Snapshot, BsgError> {
+    try {
+        .Ok(slb_build_scene(scene, .Some(hashes.clone()))?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn slb_build_scene(scene: Scene, prehashed: Option<Map<IdKey16, ([u8; 32], [u8; 32])>>) -> Snapshot fails { BsgError } {
+    let r = Resources { slabs: scene.resources.slabs.clone(), reuse: .None }
+    let groups = Vec.with_capacity<Map<IdKey16, [u8; 32]>>(256u64)
+    let gi: u64 = 0u64
+    while gi < 256u64 {
+        groups.push(Map.new<IdKey16, [u8; 32]>())
+        gi = gi + 1u64
+    }
+    let ent_ids = slb_sorted_entity_ids(scene.entities)
+    let ei: u64 = 0u64
+    while ei < ent_ids.len() {
+        let id = ent_ids[ei]
+        let e = match scene.entities.lookup(id_to_key(id)) {
+            .Some(x) => x,
+            .None => fail BsgError.Reference,
+        }
+        let page_idx = id[0].to_u64()
+        let h = r.record(3u16, Entity.encode(e))?
+        groups[page_idx].insert(id_to_key(id), h)
+        ei = ei + 1u64
+    }
+    let pages = Vec.with_capacity<[u8; 32]>(256u64)
+    let pfill: u64 = 0u64
+    while pfill < 256u64 {
+        pages.push(h_null())
+        pfill = pfill + 1u64
+    }
+    let pk: u64 = 0u64
+    while pk < 256u64 {
+        if groups[pk].len() == 0u64 {
+            pages[pk] = h_null()
+        } else {
+            pages[pk] = r.directory(groups[pk].clone())?
+        }
+        pk = pk + 1u64
+    }
+    let pages_bytes = Vec.with_capacity<u8>(8192u64)
+    pk = 0u64
+    while pk < 256u64 {
+        pages_bytes.push_bytes(pages[pk])
+        pk = pk + 1u64
+    }
+    let pages_h = r.record(17u16, move pages_bytes)?
+    let geometry = Map.new<IdKey16, [u8; 32]>()
+    let mesh_ids = slb_sorted_mesh_ids(scene.meshes)
+    let mi: u64 = 0u64
+    while mi < mesh_ids.len() {
+        let id = mesh_ids[mi]
+        let m = match scene.meshes.lookup(id_to_key(id)) {
+            .Some(x) => x,
+            .None => fail BsgError.Reference,
+        }
+        let pre: Option<([u8; 32], [u8; 32])> = match prehashed {
+            .Some(hs) => match hs.get_view(id_to_key(id)) {
+                .Some(p) => Option.Some((p.0, p.1)),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+        let h = r.mesh_with_hashes(m, pre)?
+        geometry.insert(id_to_key(id), h)
+        mi = mi + 1u64
+    }
+    let geometry_h = r.directory(geometry)?
+    let materials = Map.new<IdKey16, [u8; 32]>()
+    let mat_ids = slb_sorted_material_ids(scene.materials)
+    let mti: u64 = 0u64
+    while mti < mat_ids.len() {
+        let id = mat_ids[mti]
+        let m = match scene.materials.lookup(id_to_key(id)) {
+            .Some(x) => x,
+            .None => fail BsgError.Reference,
+        }
+        let h = r.material(m)?
+        materials.insert(id_to_key(id), h)
+        mti = mti + 1u64
+    }
+    let materials_h = r.directory(materials)?
+    let cameras = Map.new<IdKey16, [u8; 32]>()
+    let cam_ids = slb_sorted_camera_ids(scene.cameras)
+    let ci: u64 = 0u64
+    while ci < cam_ids.len() {
+        let id = cam_ids[ci]
+        let c = match scene.cameras.lookup(id_to_key(id)) {
+            .Some(x) => x,
+            .None => fail BsgError.Reference,
+        }
+        let h = r.record(7u16, Camera.encode(c))?
+        cameras.insert(id_to_key(id), h)
+        ci = ci + 1u64
+    }
+    let cameras_h = r.directory(cameras)?
+    let lights = Map.new<IdKey16, [u8; 32]>()
+    let light_ids = slb_sorted_light_ids(scene.lights)
+    let li: u64 = 0u64
+    while li < light_ids.len() {
+        let id = light_ids[li]
+        let l = match scene.lights.lookup(id_to_key(id)) {
+            .Some(x) => x,
+            .None => fail BsgError.Reference,
+        }
+        let h = r.record(8u16, Light.encode(l))?
+        lights.insert(id_to_key(id), h)
+        li = li + 1u64
+    }
+    let lights_h = r.directory(lights)?
+    let asset_ids = slb_sorted_assetmap_ids(scene.assets.map)
+    let assets_bytes = Vec.with_capacity<u8>(asset_ids.len() * 48u64)
+    let ai: u64 = 0u64
+    while ai < asset_ids.len() {
+        let id = asset_ids[ai]
+        let data = match scene.assets.map.lookup(id_to_key(id)) {
+            .Some(x) => x,
+            .None => fail BsgError.Reference,
+        }
+        let ah = r.raw(1u16, move data)?
+        assets_bytes.push_bytes(id)
+        assets_bytes.push_bytes(ah)
+        ai = ai + 1u64
+    }
+    let assets_h = r.add(11u16, 1u16, 1u32, move assets_bytes)?
+    let prov = scene.provenance.clone()
+    if prov.len() > 4294967295u64 {
+        fail BsgError.Size
+    }
+    let prov_bytes = Vec.with_capacity<u8>(4u64 + prov.len())
+    slb_push_u32(mut prov_bytes, prov.len().to_u32())
+    prov_bytes.push_bytes(std.bytes.of_str(prov))
+    let prov_h = r.add(15u16, 1u16, 1u32, move prov_bytes)?
+    let root = Root {
+        document_id: scene.document_id,
+        scene_id: scene.scene_id,
+        frame: scene.frame,
+        subframe: scene.subframe,
+        fps_num: scene.fps[0],
+        fps_den: scene.fps[1],
+        required: 0u64,
+        pages: pages_h,
+        geometry: geometry_h,
+        materials: materials_h,
+        cameras: cameras_h,
+        lights: lights_h,
+        world: r.record(9u16, World.encode(scene.world))?,
+        render: r.record(10u16, RenderSettings.encode(scene.render))?,
+        color: r.record(16u16, ColorConfig.encode(scene.color))?,
+        assets: assets_h,
+        provenance: prov_h,
+    }
+    let hash = r.record(1u16, Root.encode(root))?
+    let snap = Snapshot { revision: 0u64, root: hash, slabs: r.slabs, order: Vec.new<[u8; 32]>() }
+    let pruned = snap.prune_and_validate()?
+    pruned
+}
+
+priv fn slb_trap_snapshot() -> Snapshot {
+    assert false
+    Snapshot {}
+}
+
+pub fn Scene.build_incremental(scene: Scene, base: Snapshot, reused_meshes: Map<IdKey16, [u8; 32]>, reused_materials: Map<IdKey16, [u8; 32]>, reused_assets: Map<IdKey16, [u8; 32]>) -> Result<Snapshot, BsgError> {
+    try {
+        .Ok(slb_build_incremental_inner(scene, base, reused_meshes, reused_materials, reused_assets)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn slb_build_incremental_inner(scene: Scene, base: Snapshot, reused_meshes: Map<IdKey16, [u8; 32]>, reused_materials: Map<IdKey16, [u8; 32]>, reused_assets: Map<IdKey16, [u8; 32]>) -> Snapshot fails { BsgError } {
+    let r = Resources { slabs: base.slabs.clone(), reuse: .None }
+    let rkeys = scene.resources.slabs.keys_view()
+    let ri: u64 = 0u64
+    while ri < rkeys.len() {
+        let k = rkeys[ri]
+        if !r.slabs.contains(k) {
+            if scene.resources.slabs.get_view(k) is .Some(sl) {
+                r.slabs.insert(k, sl.to_owned())
+            }
+        }
+        ri = ri + 1u64
+    }
+    let groups = Vec.with_capacity<Map<IdKey16, [u8; 32]>>(256u64)
+    let gi: u64 = 0u64
+    while gi < 256u64 {
+        groups.push(Map.new<IdKey16, [u8; 32]>())
+        gi = gi + 1u64
+    }
+    let ent_ids = slb_sorted_entity_ids(scene.entities)
+    let ei: u64 = 0u64
+    while ei < ent_ids.len() {
+        let id = ent_ids[ei]
+        let e = match scene.entities.lookup(id_to_key(id)) {
+            .Some(x) => x,
+            .None => fail BsgError.Reference,
+        }
+        let h = r.record(3u16, Entity.encode(e))?
+        groups[id[0].to_u64()].insert(id_to_key(id), h)
+        ei = ei + 1u64
+    }
+    let pages = Vec.with_capacity<[u8; 32]>(256u64)
+    let pfill: u64 = 0u64
+    while pfill < 256u64 {
+        pages.push(h_null())
+        pfill = pfill + 1u64
+    }
+    let pk: u64 = 0u64
+    while pk < 256u64 {
+        if groups[pk].len() == 0u64 {
+            pages[pk] = h_null()
+        } else {
+            pages[pk] = r.directory(groups[pk].clone())?
+        }
+        pk = pk + 1u64
+    }
+    let pages_bytes = Vec.with_capacity<u8>(8192u64)
+    pk = 0u64
+    while pk < 256u64 {
+        pages_bytes.push_bytes(pages[pk])
+        pk = pk + 1u64
+    }
+    let pages_h = r.record(17u16, move pages_bytes)?
+    let geometry = Map.new<IdKey16, [u8; 32]>()
+    let rm_ids = slb_sorted_dir_ids(reused_meshes)
+    let rmi: u64 = 0u64
+    while rmi < rm_ids.len() {
+        let id = rm_ids[rmi]
+        match reused_meshes.get_view(id_to_key(id)) {
+            .Some(h) => geometry.insert(id_to_key(id), h.to_owned()),
+            .None => {}
+        }
+        rmi = rmi + 1u64
+    }
+    let mesh_ids = slb_sorted_mesh_ids(scene.meshes)
+    let mi: u64 = 0u64
+    while mi < mesh_ids.len() {
+        let id = mesh_ids[mi]
+        let m = match scene.meshes.lookup(id_to_key(id)) {
+            .Some(x) => x,
+            .None => fail BsgError.Reference,
+        }
+        let h = r.mesh(m)?
+        geometry.insert(id_to_key(id), h)
+        mi = mi + 1u64
+    }
+    let geometry_h = r.directory(geometry)?
+    let materials = Map.new<IdKey16, [u8; 32]>()
+    let rmat_ids = slb_sorted_dir_ids(reused_materials)
+    let rmat_i: u64 = 0u64
+    while rmat_i < rmat_ids.len() {
+        let id = rmat_ids[rmat_i]
+        match reused_materials.get_view(id_to_key(id)) {
+            .Some(h) => materials.insert(id_to_key(id), h.to_owned()),
+            .None => {}
+        }
+        rmat_i = rmat_i + 1u64
+    }
+    let mat_ids = slb_sorted_material_ids(scene.materials)
+    let mti: u64 = 0u64
+    while mti < mat_ids.len() {
+        let id = mat_ids[mti]
+        let m = match scene.materials.lookup(id_to_key(id)) {
+            .Some(x) => x,
+            .None => fail BsgError.Reference,
+        }
+        let h = r.material(m)?
+        materials.insert(id_to_key(id), h)
+        mti = mti + 1u64
+    }
+    let materials_h = r.directory(materials)?
+    let cameras = Map.new<IdKey16, [u8; 32]>()
+    let cam_ids = slb_sorted_camera_ids(scene.cameras)
+    let ci: u64 = 0u64
+    while ci < cam_ids.len() {
+        let id = cam_ids[ci]
+        let c = match scene.cameras.lookup(id_to_key(id)) {
+            .Some(x) => x,
+            .None => fail BsgError.Reference,
+        }
+        let h = r.record(7u16, Camera.encode(c))?
+        cameras.insert(id_to_key(id), h)
+        ci = ci + 1u64
+    }
+    let cameras_h = r.directory(cameras)?
+    let lights = Map.new<IdKey16, [u8; 32]>()
+    let light_ids = slb_sorted_light_ids(scene.lights)
+    let li: u64 = 0u64
+    while li < light_ids.len() {
+        let id = light_ids[li]
+        let l = match scene.lights.lookup(id_to_key(id)) {
+            .Some(x) => x,
+            .None => fail BsgError.Reference,
+        }
+        let h = r.record(8u16, Light.encode(l))?
+        lights.insert(id_to_key(id), h)
+        li = li + 1u64
+    }
+    let lights_h = r.directory(lights)?
+    let asset_dir = Map.new<IdKey16, [u8; 32]>()
+    let ra_ids = slb_sorted_dir_ids(reused_assets)
+    let rai: u64 = 0u64
+    while rai < ra_ids.len() {
+        let id = ra_ids[rai]
+        if reused_assets.get_view(id_to_key(id)) is .Some(h) {
+            asset_dir.insert(id_to_key(id), h.to_owned())
+        }
+        rai = rai + 1u64
+    }
+    let asset_ids = slb_sorted_assetmap_ids(scene.assets.map)
+    let ai: u64 = 0u64
+    while ai < asset_ids.len() {
+        let id = asset_ids[ai]
+        let data = match scene.assets.map.lookup(id_to_key(id)) {
+            .Some(x) => x,
+            .None => fail BsgError.Reference,
+        }
+        let h = r.raw(1u16, move data)?
+        asset_dir.insert(id_to_key(id), h)
+        ai = ai + 1u64
+    }
+    let aids = slb_sorted_dir_ids(asset_dir)
+    let assets_bytes = Vec.with_capacity<u8>(aids.len() * 48u64)
+    let aj: u64 = 0u64
+    while aj < aids.len() {
+        let id = aids[aj]
+        assets_bytes.push_bytes(id)
+        if asset_dir.get_view(id_to_key(id)) is .Some(h) {
+            assets_bytes.push_bytes(h.to_owned())
+        }
+        aj = aj + 1u64
+    }
+    let assets_h = r.add(11u16, 1u16, 1u32, move assets_bytes)?
+    let prov = scene.provenance.clone()
+    if prov.len() > 4294967295u64 {
+        fail BsgError.Size
+    }
+    let prov_bytes = Vec.with_capacity<u8>(4u64 + prov.len())
+    slb_push_u32(mut prov_bytes, prov.len().to_u32())
+    prov_bytes.push_bytes(std.bytes.of_str(prov))
+    let prov_h = r.add(15u16, 1u16, 1u32, move prov_bytes)?
+    let root = Root {
+        document_id: scene.document_id,
+        scene_id: scene.scene_id,
+        frame: scene.frame,
+        subframe: scene.subframe,
+        fps_num: scene.fps[0],
+        fps_den: scene.fps[1],
+        required: 0u64,
+        pages: pages_h,
+        geometry: geometry_h,
+        materials: materials_h,
+        cameras: cameras_h,
+        lights: lights_h,
+        world: r.record(9u16, World.encode(scene.world))?,
+        render: r.record(10u16, RenderSettings.encode(scene.render))?,
+        color: r.record(16u16, ColorConfig.encode(scene.color))?,
+        assets: assets_h,
+        provenance: prov_h,
+    }
+    let hash = r.record(1u16, Root.encode(root))?
+    let snap = Snapshot { revision: 0u64, root: hash, slabs: r.slabs, order: Vec.new<[u8; 32]>() }
+    snap.prune_and_validate()?
+}
+
+priv fn slb_sorted_mesh_ids(m: Map<IdKey16, Mesh>) -> Vec<[u8; 16]> {
+    let keys = m.keys_view()
+    let out = Vec.with_capacity<[u8; 16]>(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        out.push(key_to_id(keys[i]))
+        i = i + 1u64
+    }
+    out.sort_by { a, b => {
+        let c = id_cmp(a, b)
+        if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+    }}
+    out
+}
+
+priv fn slb_sorted_material_ids(m: Map<IdKey16, MaterialGraph>) -> Vec<[u8; 16]> {
+    let keys = m.keys_view()
+    let out = Vec.with_capacity<[u8; 16]>(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        out.push(key_to_id(keys[i]))
+        i = i + 1u64
+    }
+    out.sort_by { a, b => {
+        let c = id_cmp(a, b)
+        if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+    }}
+    out
+}
+
+priv fn slb_sorted_camera_ids(m: Map<IdKey16, Camera>) -> Vec<[u8; 16]> {
+    let keys = m.keys_view()
+    let out = Vec.with_capacity<[u8; 16]>(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        out.push(key_to_id(keys[i]))
+        i = i + 1u64
+    }
+    out.sort_by { a, b => {
+        let c = id_cmp(a, b)
+        if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+    }}
+    out
+}
+
+priv fn slb_sorted_light_ids(m: Map<IdKey16, Light>) -> Vec<[u8; 16]> {
+    let keys = m.keys_view()
+    let out = Vec.with_capacity<[u8; 16]>(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        out.push(key_to_id(keys[i]))
+        i = i + 1u64
+    }
+    out.sort_by { a, b => {
+        let c = id_cmp(a, b)
+        if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+    }}
+    out
+}
+
+priv fn slb_sorted_assetmap_ids(m: Map<IdKey16, Vec<u8>>) -> Vec<[u8; 16]> {
+    let keys = m.keys_view()
+    let out = Vec.with_capacity<[u8; 16]>(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        out.push(key_to_id(keys[i]))
+        i = i + 1u64
+    }
+    out.sort_by { a, b => {
+        let c = id_cmp(a, b)
+        if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+    }}
+    out
+}
+
+priv fn slb_sorted_lightmap_ids(m: Map<IdKey16, Light>) -> Vec<[u8; 16]> {
+    slb_sorted_light_ids(m)
+}
+
+// ---------------- Snapshot.apply ----------------
+
+pub fn Snapshot.apply(s: Snapshot, revision: u64, ops: [SceneOp]) -> Result<(Snapshot, Vec<[u8; 32]>, u64), BsgError> {
+    try {
+        .Ok(slb_apply_inner(s, revision, ops)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn slb_apply_inner(s: Snapshot, revision: u64, ops: [SceneOp]) -> (Snapshot, Vec<[u8; 32]>, u64) fails { BsgError } {
+    if ops.len() == 0u64 {
+        let next = s.clone()
+        next.revision = revision
+        let changed: Vec<[u8; 32]> = []
+        return (next, changed, 0u64)
+    }
+    let groups = Vec.with_capacity<Vec<([u8; 16], Option<Entity>)>>(256u64)
+    let gi: u64 = 0u64
+    while gi < 256u64 {
+        groups.push(Vec.new<([u8; 16], Option<Entity>)>())
+        gi = gi + 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < ops.len() {
+        match ops[oi] {
+            .Put { entity } => {
+                let id = entity.id
+                groups[id[0].to_u64()].push((id, .Some(entity.clone())))
+            }
+            .Delete { id } => {
+                groups[id[0].to_u64()].push((id, .None))
+            }
+        }
+        oi = oi + 1u64
+    }
+    let root = s.root_record()
+    let pages_bytes = slb_need_bytes(s, root.pages)?
+    if pages_bytes.len() != 8192u64 {
+        fail BsgError.Size
+    }
+    let pages = Vec.with_capacity<[u8; 32]>(256u64)
+    let pk: u64 = 0u64
+    while pk < 256u64 {
+        pages.push(slb_slice_h(pages_bytes, pk * 32u64))
+        pk = pk + 1u64
+    }
+    let r = Resources { slabs: s.slabs.clone(), reuse: .None }
+    r.slabs.remove(h_to_key(s.root))
+    r.slabs.remove(h_to_key(root.pages))
+    let changed = Vec.new<[u8; 32]>()
+    let structural = false
+    pk = 0u64
+    while pk < 256u64 {
+        let edits = groups[pk].clone()
+        if edits.len() > 0u64 {
+            edits.sort_by { a, b => {
+                let c = id_cmp(a.0, b.0)
+                if c < 0i32 { .Less } else if c > 0i32 { .Greater } else { .Equal }
+            }}
+            let di: u64 = 1u64
+            while di < edits.len() {
+                if id_eq(edits[di - 1u64].0, edits[di].0) {
+                    bsg_require(false, "multiple operations on one ID")?
+                }
+                di = di + 1u64
+            }
+            let slot = pages[pk]
+            let done_fast = false
+            if edits.len() == 1u64 && !h_is_null(slot) {
+                match edits[0u64].1 {
+                    .Some(entity) => {
+                        let page_bytes = slb_need_bytes(s, slot)?
+                        if page_bytes.len() % 48u64 == 0u64 {
+                            let rows = page_bytes.len() / 48u64
+                            let ri: u64 = 0u64
+                            while ri < rows {
+                                let rid = slb_slice_id(page_bytes, ri * 48u64)
+                                if id_eq(rid, entity.id) {
+                                    let previous = slb_slice_h(page_bytes, ri * 48u64 + 16u64)
+                                    let old = Entity.decode(slb_need_bytes(s, previous)?)?
+                                    slb_checked_entity_fields(entity)?
+                                    if !slb_same_edges(old, entity) {
+                                        structural = true
+                                    }
+                                    r.slabs.remove(h_to_key(slot))
+                                    r.slabs.remove(h_to_key(previous))
+                                    let hash = r.record(3u16, Entity.encode(entity))?
+                                    let updated = page_bytes.clone()
+                                    let k: u64 = 0u64
+                                    while k < 32u64 {
+                                        updated[ri * 48u64 + 16u64 + k] = hash[k]
+                                        k = k + 1u64
+                                    }
+                                    pages[pk] = r.add(2u16, 1u16, 48u32, move updated)?
+                                    changed.push(hash)
+                                    changed.push(pages[pk])
+                                    done_fast = true
+                                    break
+                                }
+                                ri = ri + 1u64
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if !done_fast {
+                let page = if h_is_null(slot) {
+                    Map.new<IdKey16, [u8; 32]>()
+                } else {
+                    slb_decode_directory(slb_need_bytes(s, slot)?)?
+                }
+                if !h_is_null(slot) {
+                    r.slabs.remove(h_to_key(slot))
+                }
+                let ei: u64 = 0u64
+                while ei < edits.len() {
+                    let id = edits[ei].0
+                    let old_opt = page.remove(id_to_key(id))
+                    match old_opt {
+                        .Some(hash) => r.slabs.remove(h_to_key(hash)),
+                        .None => {}
+                    }
+                    match edits[ei].1 {
+                        .Some(e) => {
+                            slb_checked_entity_fields(e)?
+                            let hash = r.record(3u16, Entity.encode(e))?
+                            page.insert(id_to_key(id), hash)
+                            changed.push(hash)
+                            match old_opt {
+                                .None => structural = true,
+                                .Some(h) => {
+                                    let prev = Entity.decode(slb_need_bytes(s, h)?)?
+                                    if !slb_same_edges(prev, e) {
+                                        structural = true
+                                    }
+                                }
+                            }
+                        }
+                        .None => {
+                            match old_opt {
+                                .None => bsg_require(false, "delete missing entity")?,
+                                .Some(_) => {}
+                            }
+                            structural = true
+                        }
+                    }
+                    ei = ei + 1u64
+                }
+                if page.len() == 0u64 {
+                    pages[pk] = h_null()
+                } else {
+                    let h = r.directory(page)?
+                    changed.push(h)
+                    pages[pk] = h
+                }
+            }
+        }
+        pk = pk + 1u64
+    }
+    let pages_out = Vec.with_capacity<u8>(8192u64)
+    pk = 0u64
+    while pk < 256u64 {
+        pages_out.push_bytes(pages[pk])
+        pk = pk + 1u64
+    }
+    let new_pages_h = r.add(17u16, 1u16, 1u32, move pages_out)?
+    root.pages = new_pages_h
+    let hash = r.record(1u16, Root.encode(root))?
+    changed.push(new_pages_h)
+    changed.push(hash)
+    let next = Snapshot { revision: revision, root: hash, slabs: r.slabs, order: Vec.new<[u8; 32]>() }
+    if structural {
+        next = next.prune_and_validate()?
+    } else {
+        next.order = slb_snapshot_order(next.slabs)
+    }
+    let out_changed = Vec.new<[u8; 32]>()
+    let ci: u64 = 0u64
+    while ci < changed.len() {
+        let h = changed[ci]
+        if !s.slabs.contains(h_to_key(h)) {
+            out_changed.push(h)
+        }
+        ci = ci + 1u64
+    }
+    slb_sort_hashes(mut out_changed)
+    let sorted = out_changed
+    let bytes: u64 = 0u64
+    let si: u64 = 0u64
+    while si < sorted.len() {
+        if next.slabs.get_view(h_to_key(sorted[si])) is .Some(sl) {
+            bytes = bytes + sl.entry.byte_len
+        }
+        si = si + 1u64
+    }
+    (next, sorted, bytes)
+}
+
+priv fn slb_same_edges(a: Entity, b: Entity) -> bool {
+    id_eq(a.parent, b.parent)
+        && id_eq(a.geometry, b.geometry)
+        && h_eq(a.override_slots, b.override_slots)
+        && h_eq(a.motion, b.motion)
+        && h_eq(a.attrs, b.attrs)
+        && h_eq(a.name, b.name)
+}
+
+// ---------------- patch_incremental ----------------
+
+pub fn Snapshot.patch_incremental(s: Snapshot, patch: SnapshotPatch) -> Result<Snapshot, BsgError> {
+    try {
+        .Ok(slb_patch_incremental_inner(s, patch)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn slb_patch_incremental_inner(s: Snapshot, patch: SnapshotPatch) -> Snapshot fails { BsgError } {
+    let r = Resources { slabs: s.slabs.clone(), reuse: .None }
+    let rkeys = patch.resources.slabs.keys_view()
+    let ri: u64 = 0u64
+    while ri < rkeys.len() {
+        let k = rkeys[ri]
+        if !r.slabs.contains(k) {
+            if patch.resources.slabs.get_view(k) is .Some(sl) {
+                r.slabs.insert(k, sl.to_owned())
+            }
+        }
+        ri = ri + 1u64
+    }
+    let root = s.root_record()
+    match patch.document_id {
+        .Some(id) => {
+            root.document_id = id
+        }
+        .None => {}
+    }
+    match patch.scene_id {
+        .Some(id) => {
+            root.scene_id = id
+        }
+        .None => {}
+    }
+    match patch.frame {
+        .Some(f) => {
+            root.frame = f
+        }
+        .None => {}
+    }
+    match patch.subframe {
+        .Some(f) => {
+            root.subframe = f
+        }
+        .None => {}
+    }
+    match patch.fps {
+        .Some(fp) => {
+            root.fps_num = fp[0]
+            root.fps_den = fp[1]
+        }
+        .None => {}
+    }
+    if patch.entities_put.len() > 0u64 || patch.entities_remove.len() > 0u64 {
+        let pbytes = slb_need_bytes(s, root.pages)?
+        if pbytes.len() != 8192u64 {
+            fail BsgError.Size
+        }
+        let pages = Vec.with_capacity<[u8; 32]>(256u64)
+        let pk: u64 = 0u64
+        while pk < 256u64 {
+            pages.push(slb_slice_h(pbytes, pk * 32u64))
+            pk = pk + 1u64
+        }
+        let groups = Vec.with_capacity<Map<IdKey16, [u8; 32]>>(256u64)
+        let gi: u64 = 0u64
+        while gi < 256u64 {
+            groups.push(Map.new<IdKey16, [u8; 32]>())
+            gi = gi + 1u64
+        }
+        let rmi: u64 = 0u64
+        while rmi < patch.entities_remove.len() {
+            let id = patch.entities_remove[rmi]
+            groups[id[0].to_u64()].insert(id_to_key(id), h_null())
+            rmi = rmi + 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < patch.entities_put.len() {
+            let e = patch.entities_put[pi].clone()
+            let page = e.id[0].to_u64()
+            let h = r.record(3u16, Entity.encode(e))?
+            groups[page].insert(id_to_key(e.id), h)
+            pi = pi + 1u64
+        }
+        pk = 0u64
+        while pk < 256u64 {
+            if groups[pk].len() > 0u64 || !h_is_null(pages[pk]) {
+                let page = if !h_is_null(pages[pk]) {
+                    slb_decode_directory(slb_need_bytes(s, pages[pk])?)?
+                } else {
+                    Map.new<IdKey16, [u8; 32]>()
+                }
+                let keys = groups[pk].keys_view()
+                let gi2: u64 = 0u64
+                while gi2 < keys.len() {
+                    let k = keys[gi2]
+                    if groups[pk].get_view(k) is .Some(nh) {
+                        if h_is_null(nh.to_owned()) {
+                            page.remove(k)
+                        } else {
+                            page.insert(k, nh.to_owned())
+                        }
+                    }
+                    gi2 = gi2 + 1u64
+                }
+                pages[pk] = if page.len() == 0u64 { h_null() } else { r.directory(page)? }
+            }
+            pk = pk + 1u64
+        }
+        let pages_out = Vec.with_capacity<u8>(8192u64)
+        pk = 0u64
+        while pk < 256u64 {
+            pages_out.push_bytes(pages[pk])
+            pk = pk + 1u64
+        }
+        root.pages = r.add(17u16, 1u16, 1u32, move pages_out)?
+    }
+    if patch.meshes_put.len() > 0u64 || patch.meshes_deform_put.len() > 0u64 || patch.meshes_remove.len() > 0u64 {
+        let geometry = slb_decode_directory(slb_need_bytes(s, root.geometry)?)?
+        let mi: u64 = 0u64
+        while mi < patch.meshes_remove.len() {
+            geometry.remove(id_to_key(patch.meshes_remove[mi]))
+            mi = mi + 1u64
+        }
+        let di: u64 = 0u64
+        while di < patch.meshes_deform_put.len() {
+            let deform = patch.meshes_deform_put[di].clone()
+            let prev_hash = match geometry.get_view(id_to_key(deform.id)) {
+                .Some(h) => h.to_owned(),
+                .None => fail BsgError.Reference,
+            }
+            let prev_rec = MeshRecord.decode(slb_need_bytes(s, prev_hash)?)?
+            let vertices = deform.positions.len()
+            if vertices > 4294967295u64 || vertices != prev_rec.vertices.to_u64() {
+                fail BsgError.Invalid { msg: "mesh deform vertex count mismatch" }
+            }
+            let pos_bytes = slb_pack_f3(deform.positions.clone())
+            let nrm_bytes = slb_pack_f3(deform.normals.clone())
+            let pos_len = pos_bytes.len()
+            let nrm_len = nrm_bytes.len()
+            let pos_h: [u8; 32] = match deform.positions_hash {
+                .Some(pre_h) => pre_h,
+                .None => slab_hash(13u16, 7u16, 12u32, pos_len / 12u64, pos_bytes.view_of()),
+            }
+            let nrm_h = slab_hash(13u16, 7u16, 12u32, nrm_len / 12u64, nrm_bytes.view_of())
+            let pos_slab = Slab { entry: Entry { hash: pos_h, kind: 13u16, format: 7u16, stride: 12u32, count: pos_len / 12u64, byte_len: pos_len }, bytes: pos_bytes, is_heap: true }
+            let positions = r.intern(move pos_slab)?
+            let nrm_hash = if nrm_len == 0u64 {
+                h_null()
+            } else {
+                let ns = Slab { entry: Entry { hash: nrm_h, kind: 13u16, format: 7u16, stride: 12u32, count: nrm_len / 12u64, byte_len: nrm_len }, bytes: nrm_bytes, is_heap: true }
+                r.intern(move ns)?
+            }
+            let attrs_h = match deform.attrs.clone() {
+                .Some(attrs) => {
+                    if attrs.len() > 0u64 {
+                        r.attributes(mut attrs)?
+                    } else {
+                        h_null()
+                    }
+                }
+                .None => prev_rec.attrs,
+            }
+            let flags: u32 = if deform.corner_normals { 1u32 } else { 0u32 }
+            let record = MeshRecord {
+                subtype: prev_rec.subtype,
+                flags: flags,
+                vertices: vertices.to_u32(),
+                triangles: prev_rec.triangles,
+                positions: positions,
+                indices: prev_rec.indices,
+                normals: nrm_hash,
+                uv: prev_rec.uv,
+                tri_material: prev_rec.tri_material,
+                tri_flags: prev_rec.tri_flags,
+                attrs: attrs_h,
+                slots: prev_rec.slots,
+                author_topology: prev_rec.author_topology,
+                deform: prev_rec.deform,
+            }
+            let mh = r.record(4u16, MeshRecord.encode(record))?
+            geometry.insert(id_to_key(deform.id), mh)
+            di = di + 1u64
+        }
+        let mpi: u64 = 0u64
+        while mpi < patch.meshes_put.len() {
+            let pair = patch.meshes_put[mpi].clone()
+            let h = r.mesh(pair.1)?
+            geometry.insert(id_to_key(pair.0), h)
+            mpi = mpi + 1u64
+        }
+        root.geometry = r.directory(geometry)?
+    }
+    if patch.materials_put.len() > 0u64 || patch.materials_remove.len() > 0u64 {
+        let materials = slb_decode_directory(slb_need_bytes(s, root.materials)?)?
+        let i: u64 = 0u64
+        while i < patch.materials_remove.len() {
+            materials.remove(id_to_key(patch.materials_remove[i]))
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < patch.materials_put.len() {
+            let pair = patch.materials_put[i].clone()
+            let h = r.material(pair.1)?
+            materials.insert(id_to_key(pair.0), h)
+            i = i + 1u64
+        }
+        root.materials = r.directory(materials)?
+    }
+    if patch.cameras_put.len() > 0u64 || patch.cameras_remove.len() > 0u64 {
+        let cameras = slb_decode_directory(slb_need_bytes(s, root.cameras)?)?
+        let i: u64 = 0u64
+        while i < patch.cameras_remove.len() {
+            cameras.remove(id_to_key(patch.cameras_remove[i]))
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < patch.cameras_put.len() {
+            let pair = patch.cameras_put[i].clone()
+            let h = r.record(7u16, Camera.encode(pair.1))?
+            cameras.insert(id_to_key(pair.0), h)
+            i = i + 1u64
+        }
+        root.cameras = r.directory(cameras)?
+    }
+    match patch.lights_replace.clone() {
+        .Some(lights_map) => {
+            let ids = slb_sorted_lightmap_ids(lights_map)
+            let lights = Map.new<IdKey16, [u8; 32]>()
+            let i: u64 = 0u64
+            while i < ids.len() {
+                let id = ids[i]
+                let l = match lights_map.lookup(id_to_key(id)) {
+                    .Some(x) => x,
+                    .None => fail BsgError.Reference,
+                }
+                let h = r.record(8u16, Light.encode(l))?
+                lights.insert(id_to_key(id), h)
+                i = i + 1u64
+            }
+            root.lights = r.directory(lights)?
+        }
+        .None => {
+            if patch.lights_put.len() > 0u64 || patch.lights_remove.len() > 0u64 {
+                let lights = slb_decode_directory(slb_need_bytes(s, root.lights)?)?
+                let i: u64 = 0u64
+                while i < patch.lights_remove.len() {
+                    lights.remove(id_to_key(patch.lights_remove[i]))
+                    i = i + 1u64
+                }
+                i = 0u64
+                while i < patch.lights_put.len() {
+                    let pair = patch.lights_put[i].clone()
+                    let h = r.record(8u16, Light.encode(pair.1))?
+                    lights.insert(id_to_key(pair.0), h)
+                    i = i + 1u64
+                }
+                root.lights = r.directory(lights)?
+            }
+        }
+    }
+    match patch.world.clone() {
+        .Some(w) => {
+            root.world = r.record(9u16, World.encode(w))?
+        }
+        .None => {}
+    }
+    match patch.render.clone() {
+        .Some(rs) => {
+            root.render = r.record(10u16, RenderSettings.encode(rs))?
+        }
+        .None => {}
+    }
+    match patch.color.clone() {
+        .Some(cc) => {
+            root.color = r.record(16u16, ColorConfig.encode(cc))?
+        }
+        .None => {}
+    }
+    if patch.assets_put.len() > 0u64 || patch.assets_put_prehashed.len() > 0u64 || patch.assets_remove.len() > 0u64 {
+        let asset_dir = slb_decode_directory(slb_need_bytes(s, root.assets)?)?
+        let i: u64 = 0u64
+        while i < patch.assets_remove.len() {
+            asset_dir.remove(id_to_key(patch.assets_remove[i]))
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < patch.assets_put_prehashed.len() {
+            let item = patch.assets_put_prehashed[i].clone()
+            let id = item.0
+            let hash = item.1
+            let bytes = item.2
+            let byte_len = bytes.len()
+            let slab = Slab { entry: Entry { hash: hash, kind: 13u16, format: 1u16, stride: 1u32, count: byte_len, byte_len: byte_len }, bytes: move bytes, is_heap: true }
+            let h = r.intern(move slab)?
+            asset_dir.insert(id_to_key(id), h)
+            i = i + 1u64
+        }
+        if patch.assets_put.len() > 0u64 {
+            let pending = Vec.new<([u8; 16], Slab)>()
+            let j: u64 = 0u64
+            while j < patch.assets_put.len() {
+                let item = patch.assets_put[j].clone()
+                let byte_len = item.1.len()
+                let hash = slab_hash(13u16, 1u16, 1u32, byte_len, item.1.view_of())
+                let slab = Slab { entry: Entry { hash: hash, kind: 13u16, format: 1u16, stride: 1u32, count: byte_len, byte_len: byte_len }, bytes: item.1.clone(), is_heap: true }
+                pending.push((item.0, slab))
+                j = j + 1u64
+            }
+            j = 0u64
+            while j < pending.len() {
+                let item = pending[j].clone()
+                let h = r.intern(item.1)?
+                asset_dir.insert(id_to_key(item.0), h)
+                j = j + 1u64
+            }
+        }
+        let aids = slb_sorted_dir_ids(asset_dir)
+        let assets_bytes = Vec.with_capacity<u8>(aids.len() * 48u64)
+        let ai: u64 = 0u64
+        while ai < aids.len() {
+            let id = aids[ai]
+            assets_bytes.push_bytes(id)
+            if asset_dir.get_view(id_to_key(id)) is .Some(h) {
+                assets_bytes.push_bytes(h.to_owned())
+            }
+            ai = ai + 1u64
+        }
+        root.assets = r.add(11u16, 1u16, 1u32, move assets_bytes)?
+    }
+    match patch.provenance.clone() {
+        .Some(prov) => {
+            if prov.len() > 4294967295u64 {
+                fail BsgError.Size
+            }
+            let prov_bytes = Vec.with_capacity<u8>(4u64 + prov.len())
+            slb_push_u32(mut prov_bytes, prov.len().to_u32())
+            prov_bytes.push_bytes(std.bytes.of_str(prov))
+            root.provenance = r.add(15u16, 1u16, 1u32, move prov_bytes)?
+        }
+        .None => {}
+    }
+    let hash = r.record(1u16, Root.encode(root))?
+    let snap = Snapshot { revision: 0u64, root: hash, slabs: r.slabs, order: Vec.new<[u8; 32]>() }
+    snap.prune_and_validate()?
+}
+
+priv fn slb_sorted_entity_ids(m: Map<IdKey16, Entity>) -> Vec<[u8; 16]> {
+    let keys = m.keys_view()
+    let out = Vec.with_capacity<[u8; 16]>(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        out.push(key_to_id(keys[i]))
+        i = i + 1u64
+    }
+    slb_sort_ids(mut out)
+    out
+}

@@ -1,0 +1,402 @@
+namespace ba_snow_gpu
+
+// Exact port of the wind sample helpers from crates/ba-snow-gpu/src/wind.rs
+// (SAMPLE): wn_hash, wn_grad, wn_noise, wn_curl, wn_sample and wind_at.
+// WindGrid is 16 u32 words at wg_ubo_base:
+//   dims (u32x4) at +0, origin_cell (f32x4) at +4,
+//   mean (f32x4) at +8, eddy (f32x4) at +12.
+// wind_field is array<vec4<f32>> through the k_common RoBuf bank selected by
+// its physical binding (air.wgsl binding 2, wind.wgsl binding 8).
+
+pub struct KWindGrid {
+    pub dims: graphics.shaders.UVec4,
+    pub origin_cell: graphics.shaders.Vec4,
+    pub mean: graphics.shaders.Vec4,
+    pub eddy: graphics.shaders.Vec4,
+}
+
+pub fn kws_load_grid(ubo_base: u32) -> KWindGrid needs { graphics.shaders.ComputeBuild } {
+    KWindGrid {
+        dims: u4_param(ubo_base),
+        origin_cell: f4_param(ubo_base + 4u32),
+        mean: f4_param(ubo_base + 8u32),
+        eddy: f4_param(ubo_base + 12u32),
+    }
+}
+
+priv fn kws_call_hash(
+    h: graphics.shaders.ComputeFn,
+    ix: graphics.shaders.Int,
+    iy: graphics.shaders.Int,
+    iz: graphics.shaders.Int,
+    seed: graphics.shaders.Uint,
+) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_i32(ix),
+        graphics.shaders.arg_i32(iy),
+        graphics.shaders.arg_i32(iz),
+        graphics.shaders.arg_u32(seed),
+    ])
+    r.u32(0u32)
+}
+
+priv fn kws_call_grad(
+    h: graphics.shaders.ComputeFn,
+    hval: graphics.shaders.Uint,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [graphics.shaders.arg_u32(hval)])
+    kv3(r.f32(0u32), r.f32(1u32), r.f32(2u32))
+}
+
+priv fn kws_call_noise(
+    h: graphics.shaders.ComputeFn,
+    p: graphics.shaders.Vec3,
+    seed: graphics.shaders.Uint,
+) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(p.x),
+        graphics.shaders.arg_f32(p.y),
+        graphics.shaders.arg_f32(p.z),
+        graphics.shaders.arg_u32(seed),
+    ])
+    kv4(r.f32(0u32), r.f32(1u32), r.f32(2u32), r.f32(3u32))
+}
+
+priv fn kws_call_curl(
+    h: graphics.shaders.ComputeFn,
+    p: graphics.shaders.Vec3,
+    seed: graphics.shaders.Uint,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(p.x),
+        graphics.shaders.arg_f32(p.y),
+        graphics.shaders.arg_f32(p.z),
+        graphics.shaders.arg_u32(seed),
+    ])
+    kv3(r.f32(0u32), r.f32(1u32), r.f32(2u32))
+}
+
+priv fn kws_call_sample(
+    h: graphics.shaders.ComputeFn,
+    p: graphics.shaders.Vec3,
+) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(p.x),
+        graphics.shaders.arg_f32(p.y),
+        graphics.shaders.arg_f32(p.z),
+    ])
+    kv4(r.f32(0u32), r.f32(1u32), r.f32(2u32), r.f32(3u32))
+}
+
+priv fn kws_field_idx(
+    x: graphics.shaders.Uint,
+    y: graphics.shaders.Uint,
+    z: graphics.shaders.Uint,
+    row: graphics.shaders.Uint,
+    sheet: graphics.shaders.Uint,
+) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    x.add(row.mul(y)).add(sheet.mul(z))
+}
+
+// fn wn_hash(x: vec3<i32>, seed: u32) -> u32
+priv fn kws_rec_wn_hash() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("wn_hash", [
+        graphics.shaders.FnParam.in_i32(),
+        graphics.shaders.FnParam.in_i32(),
+        graphics.shaders.FnParam.in_i32(),
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.out_u32(),
+    ], .Default)
+    let ix = b.arg_i32(0u32)
+    let iy = b.arg_i32(1u32)
+    let iz = b.arg_i32(2u32)
+    let seed = b.arg_u32(3u32)
+    let h0 = ix.to_uint().mul(ku(0x9e3779b1u32)).add(seed.mul(ku(0x85ebca6bu32)))
+    let h1 = h0.bit_xor(iy.to_uint().mul(ku(0xc2b2ae35u32)))
+    let h2 = h1.bit_xor(h1.shr(ku(15u32))).mul(ku(0x2c1b3c6du32))
+    let h3 = h2.bit_xor(iz.to_uint().mul(ku(0x297a2d39u32)))
+    let h4 = h3.bit_xor(h3.shr(ku(13u32))).mul(ku(0x3c6ef372u32))
+    let hout = h4.bit_xor(h4.shr(ku(16u32)))
+    graphics.shaders.end_fn([graphics.shaders.arg_u32(hout)])
+}
+
+// fn wn_grad(h: u32) -> vec3<f32> (outputs gx, gy, gz)
+priv fn kws_rec_wn_grad() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("wn_grad", [
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let h = b.arg_u32(0u32)
+    let scale = kf(2.0f32 / 1023.0f32)
+    let one = kf(1.0f32)
+    let ga = h.bit_and(ku(1023u32)).to_f32().mul(scale).sub(one)
+    let gb = h.shr(ku(10u32)).bit_and(ku(1023u32)).to_f32().mul(scale).sub(one)
+    let gc = h.shr(ku(20u32)).bit_and(ku(1023u32)).to_f32().mul(scale).sub(one)
+    let v = kv3(ga, gb, gc)
+    let len = v.length().max(kf(1.0e-4f32))
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(v.x.div(len)),
+        graphics.shaders.arg_f32(v.y.div(len)),
+        graphics.shaders.arg_f32(v.z.div(len)),
+    ])
+}
+
+// fn wn_noise(p: vec3<f32>, seed: u32) -> vec4<f32>
+// Outputs are (value, grad.x, grad.y, grad.z).
+priv fn kws_rec_wn_noise(
+    h_hash: graphics.shaders.ComputeFn,
+    h_grad: graphics.shaders.ComputeFn,
+) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("wn_noise", [
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let px = b.arg_f32(0u32)
+    let py = b.arg_f32(1u32)
+    let pz = b.arg_f32(2u32)
+    let seed = b.arg_u32(3u32)
+    let p = kv3(px, py, pz)
+    let ii = p.floor()
+    let f = p.sub(ii)
+    let i = k_v3_to_i3(ii)
+    let one = kf(1.0f32)
+    let six = kv3s(kf(6.0f32))
+    let fifteen = kv3s(kf(15.0f32))
+    let ten = kv3s(kf(10.0f32))
+    let two = kv3s(kf(2.0f32))
+    let onev = kv3s(one)
+    let thirty = kv3s(kf(30.0f32))
+    let f2 = f.mul(f)
+    let f3 = f2.mul(f)
+    let upoly = f.mul(f.mul(six).sub(fifteen)).add(ten)
+    let uni = f3.mul(upoly)
+    let du = thirty.mul(f).mul(f).mul(f.mul(f.sub(two)).add(onev))
+    let acc_val = graphics.shaders.local_f32(kf(0.0f32))
+    let acc_grad = LVec3.new(kv3s(kf(0.0f32)))
+    let kk = graphics.shaders.begin_for(ku(0u32), ku(8u32), 8u32)
+    let c = ki3(
+        kk.bit_and(ku(1u32)).to_int(),
+        kk.shr(ku(1u32)).bit_and(ku(1u32)).to_int(),
+        kk.shr(ku(2u32)).bit_and(ku(1u32)).to_int(),
+    )
+    let cf = k_i3_to_v3(c)
+    let ipc = i.add(c)
+    let hh = kws_call_hash(h_hash, ipc.x, ipc.y, ipc.z, seed)
+    let g = kws_call_grad(h_grad, hh)
+    let dd = f.sub(cf)
+    let dotv = g.dot(dd)
+    let is_x = c.x.eq(ki(1i32))
+    let is_y = c.y.eq(ki(1i32))
+    let is_z = c.z.eq(ki(1i32))
+    let wx = k_sel_f(is_x, uni.x, one.sub(uni.x))
+    let wy = k_sel_f(is_y, uni.y, one.sub(uni.y))
+    let wz = k_sel_f(is_z, uni.z, one.sub(uni.z))
+    let dx = k_sel_f(is_x, du.x, du.x.neg())
+    let dy = k_sel_f(is_y, du.y, du.y.neg())
+    let dz = k_sel_f(is_z, du.z, du.z.neg())
+    let w = wx.mul(wy).mul(wz)
+    acc_val.set(acc_val.get().add(w.mul(dotv)))
+    let gterm = kv3(dx.mul(wy).mul(wz), wx.mul(dy).mul(wz), wx.mul(wy).mul(dz))
+    let grad_add = gterm.times(dotv).add(g.times(w))
+    acc_grad.set(acc_grad.get().add(grad_add))
+    graphics.shaders.end_for()
+    let out_val = acc_val.get()
+    let out_grad = acc_grad.get()
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(out_val),
+        graphics.shaders.arg_f32(out_grad.x),
+        graphics.shaders.arg_f32(out_grad.y),
+        graphics.shaders.arg_f32(out_grad.z),
+    ])
+}
+
+// fn wn_curl(p: vec3<f32>, seed: u32) -> vec3<f32>
+priv fn kws_rec_wn_curl(
+    h_noise: graphics.shaders.ComputeFn,
+) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("wn_curl", [
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let px = b.arg_f32(0u32)
+    let py = b.arg_f32(1u32)
+    let pz = b.arg_f32(2u32)
+    let seed = b.arg_u32(3u32)
+    let p = kv3(px, py, pz)
+    let off_ax = kv3(kf(17.3f32), kf(5.1f32), kf(9.7f32))
+    let off_ay = kv3(kf(3.9f32), kf(21.4f32), kf(6.2f32))
+    let off_az = kv3(kf(8.6f32), kf(2.8f32), kf(15.9f32))
+    let ax = kws_call_noise(h_noise, p.add(off_ax), seed)
+    let ay = kws_call_noise(h_noise, p.add(off_ay), seed.add(ku(101u32)))
+    let az = kws_call_noise(h_noise, p.add(off_az), seed.add(ku(211u32)))
+    let rx = az.z.sub(ay.w)
+    let ry = ax.w.sub(az.y)
+    let rz = ay.y.sub(ax.z)
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(rx),
+        graphics.shaders.arg_f32(ry),
+        graphics.shaders.arg_f32(rz),
+    ])
+}
+
+// fn wn_sample(pos: vec3<f32>) -> vec4<f32> (outputs x, y, z, w)
+priv fn kws_rec_wn_sample(
+    wg_ubo_base: u32,
+    wind_field: RoBuf,
+) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("wn_sample", [
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let px = b.arg_f32(0u32)
+    let py = b.arg_f32(1u32)
+    let pz = b.arg_f32(2u32)
+    let pos = kv3(px, py, pz)
+    let wg = kws_load_grid(wg_ubo_base)
+    let dims_xyz = ku3(wg.dims.x, wg.dims.y, wg.dims.z)
+    let dims = k_u3_to_v3(dims_xyz)
+    let origin_xyz = kv3(wg.origin_cell.x, wg.origin_cell.y, wg.origin_cell.z)
+    let scaled = pos.sub(origin_xyz).div(kv3s(wg.origin_cell.w)).sub(kv3s(kf(0.5f32)))
+    let f = scaled.clamp(kv3s(kf(0.0f32)), dims.sub(kv3s(kf(1.0f32))))
+    let ii = k_v3_to_i3(f.floor())
+    let t = f.sub(k_i3_to_v3(ii))
+    let hi = ki3(
+        dims.x.to_int().sub(ki(1i32)),
+        dims.y.to_int().sub(ki(1i32)),
+        dims.z.to_int().sub(ki(1i32)),
+    )
+    let i0 = k_i3_clamp(ii, ki3(ki(0i32), ki(0i32), ki(0i32)), hi)
+    let i1 = i0.add(ki3(ki(1i32), ki(1i32), ki(1i32))).min(hi)
+    let row = dims_xyz.x
+    let sheet = dims_xyz.x.mul(dims_xyz.y)
+    let x0 = i0.x.to_uint()
+    let y0 = i0.y.to_uint()
+    let z0 = i0.z.to_uint()
+    let x1 = i1.x.to_uint()
+    let y1 = i1.y.to_uint()
+    let z1 = i1.z.to_uint()
+    let v000 = wind_field.f4_at(kws_field_idx(x0, y0, z0, row, sheet))
+    let v100 = wind_field.f4_at(kws_field_idx(x1, y0, z0, row, sheet))
+    let v010 = wind_field.f4_at(kws_field_idx(x0, y1, z0, row, sheet))
+    let v110 = wind_field.f4_at(kws_field_idx(x1, y1, z0, row, sheet))
+    let v001 = wind_field.f4_at(kws_field_idx(x0, y0, z1, row, sheet))
+    let v101 = wind_field.f4_at(kws_field_idx(x1, y0, z1, row, sheet))
+    let v011 = wind_field.f4_at(kws_field_idx(x0, y1, z1, row, sheet))
+    let v111 = wind_field.f4_at(kws_field_idx(x1, y1, z1, row, sheet))
+    let a = v000.mix(v100, t.x)
+    let bv = v010.mix(v110, t.x)
+    let c = v001.mix(v101, t.x)
+    let e = v011.mix(v111, t.x)
+    let ab = a.mix(bv, t.y)
+    let ce = c.mix(e, t.y)
+    let res = ab.mix(ce, t.z)
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(res.x),
+        graphics.shaders.arg_f32(res.y),
+        graphics.shaders.arg_f32(res.z),
+        graphics.shaders.arg_f32(res.w),
+    ])
+}
+
+// fn wind_at(x: vec3<f32>) -> vec3<f32>
+priv fn kws_rec_wind_at(
+    wg_ubo_base: u32,
+    h_sample: graphics.shaders.ComputeFn,
+    h_curl: graphics.shaders.ComputeFn,
+) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("wind_at", [
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let px = b.arg_f32(0u32)
+    let py = b.arg_f32(1u32)
+    let pz = b.arg_f32(2u32)
+    let x = kv3(px, py, pz)
+    let wg = kws_load_grid(wg_ubo_base)
+    let grid = kws_call_sample(h_sample, x)
+    let eddy_y = wg.eddy.y
+    let eddy = kf(1.0f32).div(eddy_y.max(kf(1.0e-6f32)))
+    let r = eddy.mul(kf(0.72f32))
+    let zero = kf(0.0f32)
+    let s0 = grid.w.max(zero)
+    let s1 = s0.max(kws_call_sample(h_sample, kv3(x.x.add(r), x.y, x.z)).w)
+    let s2 = s1.max(kws_call_sample(h_sample, kv3(x.x.sub(r), x.y, x.z)).w)
+    let s3 = s2.max(kws_call_sample(h_sample, kv3(x.x, x.y.add(r), x.z)).w)
+    let s4 = s3.max(kws_call_sample(h_sample, kv3(x.x, x.y.sub(r), x.z)).w)
+    let s5 = s4.max(kws_call_sample(h_sample, kv3(x.x, x.y, x.z.add(r))).w)
+    let solid = s5.max(kws_call_sample(h_sample, kv3(x.x, x.y, x.z.sub(r))).w)
+    let clamped = solid.clamp(kf(0.0f32), kf(1.0f32))
+    let fade = kf(1.0f32).sub(k_smoothstep(kf(0.0f32), kf(1.0f32), clamped))
+    let mean = wg.mean.xyz()
+    let time = wg.mean.w
+    let mean_speed = mean.length()
+    let grid_xyz = grid.xyz()
+    let local_speed = grid_xyz.length()
+    let fraction = local_speed.div(mean_speed.max(kf(1.0e-3f32))).clamp(kf(0.0f32), kf(1.0f32))
+    let seed = wg.eddy.z.max(kf(0.0f32)).to_uint()
+    let inv = eddy_y.max(kf(1.0e-6f32))
+    let flow = x.sub(mean.times(time))
+    let evolution = kv3(kf(0.31f32), kf(-0.19f32), kf(0.27f32)).times(time)
+    let flow_ev = flow.add(evolution)
+    let c0p = flow_ev.times(inv).add(kv3(kf(1.3f32), kf(2.7f32), kf(4.1f32)))
+    let curl0 = kws_call_curl(h_curl, c0p, seed)
+    let c1p = flow_ev.times(kf(2.0f32).mul(inv)).add(kv3(kf(7.1f32), kf(3.3f32), kf(5.7f32)))
+    let curl1 = kws_call_curl(h_curl, c1p, seed.add(ku(37u32)))
+    let c2p = flow_ev.times(kf(4.0f32).mul(inv)).add(kv3(kf(2.9f32), kf(8.3f32), kf(6.1f32)))
+    let curl2 = kws_call_curl(h_curl, c2p, seed.add(ku(83u32)))
+    let swirl = curl0.times(kf(0.55f32)).add(curl1.times(kf(0.30f32))).add(curl2.times(kf(0.15f32)))
+    let amp = wg.eddy.x.mul(fade).mul(fraction).mul(kf(1.15f32))
+    let result = grid_xyz.add(swirl.times(amp))
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(result.x),
+        graphics.shaders.arg_f32(result.y),
+        graphics.shaders.arg_f32(result.z),
+    ])
+}
+
+pub fn kws_define_wind_at(
+    wg_ubo_base: u32,
+    wind_field_binding: u32,
+) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let wind_field = ro_buf(wind_field_binding)
+    let h_hash = kws_rec_wn_hash()
+    let h_grad = kws_rec_wn_grad()
+    let h_noise = kws_rec_wn_noise(h_hash, h_grad)
+    let h_curl = kws_rec_wn_curl(h_noise)
+    let h_sample = kws_rec_wn_sample(wg_ubo_base, wind_field)
+    kws_rec_wind_at(wg_ubo_base, h_sample, h_curl)
+}
+
+pub fn kws_call_wind_at(
+    fn_h: graphics.shaders.ComputeFn,
+    pos: graphics.shaders.Vec3,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(fn_h, [
+        graphics.shaders.arg_f32(pos.x),
+        graphics.shaders.arg_f32(pos.y),
+        graphics.shaders.arg_f32(pos.z),
+    ])
+    kv3(r.f32(0u32), r.f32(1u32), r.f32(2u32))
+}

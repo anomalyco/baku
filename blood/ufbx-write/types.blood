@@ -1,0 +1,993 @@
+namespace ufbx_write
+
+// Shared value types, constants, enums, branded handles, and rotation math for the
+// pure-Blood FBX writer. Mirrors crates/ufbx-write/src/lib.rs and the MIT-licensed
+// ufbx-write math conventions.
+
+pub const KTIME_SECOND: i64 = 46_186_158_000
+
+pub const FBX_VERSION_7100: u32 = 7100
+pub const FBX_VERSION_7200: u32 = 7200
+pub const FBX_VERSION_7300: u32 = 7300
+pub const FBX_VERSION_7400: u32 = 7400
+pub const FBX_VERSION_7500: u32 = 7500
+pub const FBX_VERSION_7600: u32 = 7600
+pub const FBX_VERSION_7700: u32 = 7700
+
+pub const BLENDER_COMPAT_CREATOR: str = "Blender (Baku native FBX) - 5.3.0 - 5.15.0"
+
+pub const KEYFRAME_CONSTANT: u32 = 0x1
+pub const KEYFRAME_CONSTANT_NEXT: u32 = 0x2
+pub const KEYFRAME_LINEAR: u32 = 0x4
+pub const KEYFRAME_CUBIC: u32 = 0x8
+pub const KEYFRAME_TANGENT_AUTO: u32 = 0x10
+pub const KEYFRAME_TANGENT_AUTO_UNCLAMPED: u32 = 0x20
+pub const KEYFRAME_TANGENT_AUTO_LEGACY: u32 = 0x40
+pub const KEYFRAME_TANGENT_AUTO_LEGACY_CLAMPED: u32 = 0x80
+pub const KEYFRAME_TANGENT_USER: u32 = 0x100
+pub const KEYFRAME_TANGENT_BROKEN: u32 = 0x200
+pub const KEYFRAME_TANGENT_TCB: u32 = 0x400
+pub const KEYFRAME_WEIGHTED_LEFT: u32 = 0x1000
+pub const KEYFRAME_WEIGHTED_RIGHT: u32 = 0x2000
+pub const KEYFRAME_TANGENT_SHOW_LEFT: u32 = 0x10000
+pub const KEYFRAME_TANGENT_SHOW_RIGHT: u32 = 0x20000
+pub const KEYFRAME_TANGENT_SHOW_BOTH: u32 = 0x40000
+pub const KEYFRAME_CUBIC_AUTO: u32 = 0x18
+pub const KEYFRAME_CUBIC_AUTO_BROKEN: u32 = 0x218
+pub const KEYFRAME_CUBIC_USER_UNIFIED: u32 = 0x108
+pub const KEYFRAME_CUBIC_USER_BROKEN: u32 = 0x308
+
+@derive(Eq, Show)
+pub struct FbxError {
+    pub message: str
+}
+
+pub fn FbxError.new(msg: str) -> FbxError {
+    FbxError { message: msg.clone() }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SaveFormat {
+    Binary
+    Ascii
+}
+
+@derive(Eq, Show)
+pub struct SaveOptions {
+    pub version: u32 = 7400
+    pub format: SaveFormat = .Binary
+    pub compress: bool = true
+    pub creator: Option<str> = .None
+    pub creation_time: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Vec2 {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Vec4 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Quat {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Matrix {
+    pub m: [f64; 16]
+}
+
+pub fn Vec2.new(x: f64, y: f64) -> Vec2 {
+    Vec2 { x: x, y: y }
+}
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+pub fn Vec4.new(x: f64, y: f64, z: f64, w: f64) -> Vec4 {
+    Vec4 { x: x, y: y, z: z, w: w }
+}
+
+pub fn Quat.new(x: f64, y: f64, z: f64, w: f64) -> Quat {
+    Quat { x: x, y: y, z: z, w: w }
+}
+
+pub fn Quat.identity() -> Quat {
+    Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+pub fn Matrix.identity() -> Matrix {
+    Matrix {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+    }
+}
+
+pub fn Matrix.from_cols_f32(cols: [f32; 16]) -> Matrix {
+    Matrix {
+        m: [
+            cols[0].to_f64(), cols[1].to_f64(), cols[2].to_f64(), cols[3].to_f64(),
+            cols[4].to_f64(), cols[5].to_f64(), cols[6].to_f64(), cols[7].to_f64(),
+            cols[8].to_f64(), cols[9].to_f64(), cols[10].to_f64(), cols[11].to_f64(),
+            cols[12].to_f64(), cols[13].to_f64(), cols[14].to_f64(), cols[15].to_f64(),
+        ]
+    }
+}
+
+pub fn Matrix.to_f64_16(m: Matrix) -> [f64; 16] {
+    [
+        m.m[0], m.m[1], m.m[2], m.m[3],
+        m.m[4], m.m[5], m.m[6], m.m[7],
+        m.m[8], m.m[9], m.m[10], m.m[11],
+        m.m[12], m.m[13], m.m[14], m.m[15],
+    ]
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RotationOrder {
+    Xyz
+    Xzy
+    Yzx
+    Yxz
+    Zxy
+    Zyx
+    Spheric
+}
+
+pub fn RotationOrder.to_i32(x: RotationOrder) -> i32 {
+    match x {
+        .Xyz => 0i32
+        .Xzy => 1i32
+        .Yzx => 2i32
+        .Yxz => 3i32
+        .Zxy => 4i32
+        .Zyx => 5i32
+        .Spheric => 6i32
+    }
+}
+
+pub fn RotationOrder.to_u32(x: RotationOrder) -> u32 {
+    x.to_i32().to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum InheritType {
+    ComponentwiseScale
+    Normal
+    IgnoreParentScale
+}
+
+pub fn InheritType.to_i32(x: InheritType) -> i32 {
+    match x {
+        .ComponentwiseScale => 0i32
+        .Normal => 1i32
+        .IgnoreParentScale => 2i32
+    }
+}
+
+pub fn InheritType.to_u32(x: InheritType) -> u32 {
+    x.to_i32().to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AttributeMapping {
+    None
+    PolygonVertex
+    Vertex
+    Edge
+    Polygon
+    AllSame
+}
+
+pub fn AttributeMapping.to_i32(x: AttributeMapping) -> i32 {
+    match x {
+        .None => 0i32
+        .PolygonVertex => 1i32
+        .Vertex => 2i32
+        .Edge => 3i32
+        .Polygon => 4i32
+        .AllSame => 5i32
+    }
+}
+
+pub fn AttributeMapping.to_u32(x: AttributeMapping) -> u32 {
+    x.to_i32().to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MeshAttribute {
+    Normal
+    Uv
+    Tangent
+    Binormal
+    Color
+    Smoothing
+    Material
+    EdgeCrease
+    VertexCrease
+}
+
+pub fn MeshAttribute.to_i32(x: MeshAttribute) -> i32 {
+    match x {
+        .Normal => 1i32
+        .Uv => 2i32
+        .Tangent => 3i32
+        .Binormal => 4i32
+        .Color => 5i32
+        .Smoothing => 6i32
+        .Material => 7i32
+        .EdgeCrease => 8i32
+        .VertexCrease => 9i32
+    }
+}
+
+pub fn MeshAttribute.to_u32(x: MeshAttribute) -> u32 {
+    x.to_i32().to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SkinningType {
+    Rigid
+    Linear
+    DualQuaternion
+    Blend
+}
+
+pub fn SkinningType.to_i32(x: SkinningType) -> i32 {
+    match x {
+        .Rigid => 0i32
+        .Linear => 1i32
+        .DualQuaternion => 2i32
+        .Blend => 3i32
+    }
+}
+
+pub fn SkinningType.to_u32(x: SkinningType) -> u32 {
+    x.to_i32().to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MaterialType {
+    FbxLambert
+    FbxPhong
+    Custom
+}
+
+pub fn MaterialType.to_i32(x: MaterialType) -> i32 {
+    match x {
+        .FbxLambert => 0i32
+        .FbxPhong => 1i32
+        .Custom => 2i32
+    }
+}
+
+pub fn MaterialType.to_u32(x: MaterialType) -> u32 {
+    x.to_i32().to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TextureType {
+    File
+}
+
+pub fn TextureType.to_i32(x: TextureType) -> i32 {
+    match x {
+        .File => 0i32
+    }
+}
+
+pub fn TextureType.to_u32(x: TextureType) -> u32 {
+    x.to_i32().to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LightType {
+    Point
+    Directional
+    Spot
+    Area
+    Volume
+}
+
+pub fn LightType.to_i32(x: LightType) -> i32 {
+    match x {
+        .Point => 0i32
+        .Directional => 1i32
+        .Spot => 2i32
+        .Area => 3i32
+        .Volume => 4i32
+    }
+}
+
+pub fn LightType.to_u32(x: LightType) -> u32 {
+    x.to_i32().to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LightDecay {
+    None
+    Linear
+    Quadratic
+    Cubic
+}
+
+pub fn LightDecay.to_i32(x: LightDecay) -> i32 {
+    match x {
+        .None => 0i32
+        .Linear => 1i32
+        .Quadratic => 2i32
+        .Cubic => 3i32
+    }
+}
+
+pub fn LightDecay.to_u32(x: LightDecay) -> u32 {
+    x.to_i32().to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BoneType {
+    LimbNode
+    Root
+}
+
+pub fn BoneType.to_i32(x: BoneType) -> i32 {
+    match x {
+        .LimbNode => 0i32
+        .Root => 1i32
+    }
+}
+
+pub fn BoneType.to_u32(x: BoneType) -> u32 {
+    x.to_i32().to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CoordinateAxis {
+    PositiveX
+    NegativeX
+    PositiveY
+    NegativeY
+    PositiveZ
+    NegativeZ
+}
+
+pub fn CoordinateAxis.to_i32(x: CoordinateAxis) -> i32 {
+    match x {
+        .PositiveX => 0i32
+        .NegativeX => 1i32
+        .PositiveY => 2i32
+        .NegativeY => 3i32
+        .PositiveZ => 4i32
+        .NegativeZ => 5i32
+    }
+}
+
+pub fn CoordinateAxis.to_u32(x: CoordinateAxis) -> u32 {
+    x.to_i32().to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TimeMode {
+    Default
+    Fps120
+    Fps100
+    Fps60
+    Fps50
+    Fps48
+    Fps30
+    Fps30Drop
+    NtscDropFrame
+    NtscFullFrame
+    Pal
+    Fps24
+    Fps1000
+    FilmFullFrame
+    Custom
+    Fps96
+    Fps72
+    Fps59_94
+}
+
+pub fn TimeMode.to_i32(x: TimeMode) -> i32 {
+    match x {
+        .Default => 0i32
+        .Fps120 => 1i32
+        .Fps100 => 2i32
+        .Fps60 => 3i32
+        .Fps50 => 4i32
+        .Fps48 => 5i32
+        .Fps30 => 6i32
+        .Fps30Drop => 7i32
+        .NtscDropFrame => 8i32
+        .NtscFullFrame => 9i32
+        .Pal => 10i32
+        .Fps24 => 11i32
+        .Fps1000 => 12i32
+        .FilmFullFrame => 13i32
+        .Custom => 14i32
+        .Fps96 => 15i32
+        .Fps72 => 16i32
+        .Fps59_94 => 17i32
+    }
+}
+
+pub fn TimeMode.to_u32(x: TimeMode) -> u32 {
+    x.to_i32().to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PropType {
+    None
+    Compound
+    Bool
+    Enum
+    Int
+    Time
+    UByte
+    ULongLong
+    Float
+    Double
+    Number
+    Vector2D
+    Vector
+    Vector3D
+    Color
+    ColorRgb
+    ColorRgba
+    String
+    Url
+    XRefUrl
+}
+
+pub fn PropType.to_i32(x: PropType) -> i32 {
+    match x {
+        .None => 0i32
+        .Compound => 1i32
+        .Bool => 2i32
+        .Enum => 3i32
+        .Int => 4i32
+        .Time => 5i32
+        .UByte => 6i32
+        .ULongLong => 7i32
+        .Float => 8i32
+        .Double => 9i32
+        .Number => 10i32
+        .Vector2D => 11i32
+        .Vector => 12i32
+        .Vector3D => 13i32
+        .Color => 14i32
+        .ColorRgb => 15i32
+        .ColorRgba => 16i32
+        .String => 17i32
+        .Url => 18i32
+        .XRefUrl => 19i32
+    }
+}
+
+pub fn PropType.to_u32(x: PropType) -> u32 {
+    x.to_i32().to_u32()
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CoordinateAxes {
+    pub right: CoordinateAxis
+    pub up: CoordinateAxis
+    pub front: CoordinateAxis
+}
+
+pub fn CoordinateAxes.new(right: CoordinateAxis, up: CoordinateAxis, front: CoordinateAxis) -> CoordinateAxes {
+    CoordinateAxes { right: right, up: up, front: front }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Node {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn Node.raw(h: Node) -> u64 {
+    h.id
+}
+
+priv fn hw_node(id: u64, tag: u64) -> Node {
+    Node { id: id, scene_tag: tag }
+}
+
+priv fn hw_node_tag(h: Node) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Mesh {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn Mesh.raw(h: Mesh) -> u64 {
+    h.id
+}
+
+priv fn hw_mesh(id: u64, tag: u64) -> Mesh {
+    Mesh { id: id, scene_tag: tag }
+}
+
+priv fn hw_mesh_tag(h: Mesh) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SkinDeformer {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn SkinDeformer.raw(h: SkinDeformer) -> u64 {
+    h.id
+}
+
+priv fn hw_skindeformer(id: u64, tag: u64) -> SkinDeformer {
+    SkinDeformer { id: id, scene_tag: tag }
+}
+
+priv fn hw_skindeformer_tag(h: SkinDeformer) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SkinCluster {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn SkinCluster.raw(h: SkinCluster) -> u64 {
+    h.id
+}
+
+priv fn hw_skincluster(id: u64, tag: u64) -> SkinCluster {
+    SkinCluster { id: id, scene_tag: tag }
+}
+
+priv fn hw_skincluster_tag(h: SkinCluster) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BlendDeformer {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn BlendDeformer.raw(h: BlendDeformer) -> u64 {
+    h.id
+}
+
+priv fn hw_blenddeformer(id: u64, tag: u64) -> BlendDeformer {
+    BlendDeformer { id: id, scene_tag: tag }
+}
+
+priv fn hw_blenddeformer_tag(h: BlendDeformer) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BlendChannel {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn BlendChannel.raw(h: BlendChannel) -> u64 {
+    h.id
+}
+
+priv fn hw_blendchannel(id: u64, tag: u64) -> BlendChannel {
+    BlendChannel { id: id, scene_tag: tag }
+}
+
+priv fn hw_blendchannel_tag(h: BlendChannel) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BlendShape {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn BlendShape.raw(h: BlendShape) -> u64 {
+    h.id
+}
+
+priv fn hw_blendshape(id: u64, tag: u64) -> BlendShape {
+    BlendShape { id: id, scene_tag: tag }
+}
+
+priv fn hw_blendshape_tag(h: BlendShape) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Light {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn Light.raw(h: Light) -> u64 {
+    h.id
+}
+
+priv fn hw_light(id: u64, tag: u64) -> Light {
+    Light { id: id, scene_tag: tag }
+}
+
+priv fn hw_light_tag(h: Light) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Camera {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn Camera.raw(h: Camera) -> u64 {
+    h.id
+}
+
+priv fn hw_camera(id: u64, tag: u64) -> Camera {
+    Camera { id: id, scene_tag: tag }
+}
+
+priv fn hw_camera_tag(h: Camera) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Bone {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn Bone.raw(h: Bone) -> u64 {
+    h.id
+}
+
+priv fn hw_bone(id: u64, tag: u64) -> Bone {
+    Bone { id: id, scene_tag: tag }
+}
+
+priv fn hw_bone_tag(h: Bone) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BindPose {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn BindPose.raw(h: BindPose) -> u64 {
+    h.id
+}
+
+priv fn hw_bindpose(id: u64, tag: u64) -> BindPose {
+    BindPose { id: id, scene_tag: tag }
+}
+
+priv fn hw_bindpose_tag(h: BindPose) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Material {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn Material.raw(h: Material) -> u64 {
+    h.id
+}
+
+priv fn hw_material(id: u64, tag: u64) -> Material {
+    Material { id: id, scene_tag: tag }
+}
+
+priv fn hw_material_tag(h: Material) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Texture {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn Texture.raw(h: Texture) -> u64 {
+    h.id
+}
+
+priv fn hw_texture(id: u64, tag: u64) -> Texture {
+    Texture { id: id, scene_tag: tag }
+}
+
+priv fn hw_texture_tag(h: Texture) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Video {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn Video.raw(h: Video) -> u64 {
+    h.id
+}
+
+priv fn hw_video(id: u64, tag: u64) -> Video {
+    Video { id: id, scene_tag: tag }
+}
+
+priv fn hw_video_tag(h: Video) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct AnimProp {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn AnimProp.raw(h: AnimProp) -> u64 {
+    h.id
+}
+
+priv fn hw_animprop(id: u64, tag: u64) -> AnimProp {
+    AnimProp { id: id, scene_tag: tag }
+}
+
+priv fn hw_animprop_tag(h: AnimProp) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct AnimCurve {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn AnimCurve.raw(h: AnimCurve) -> u64 {
+    h.id
+}
+
+priv fn hw_animcurve(id: u64, tag: u64) -> AnimCurve {
+    AnimCurve { id: id, scene_tag: tag }
+}
+
+priv fn hw_animcurve_tag(h: AnimCurve) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct AnimLayer {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn AnimLayer.raw(h: AnimLayer) -> u64 {
+    h.id
+}
+
+priv fn hw_animlayer(id: u64, tag: u64) -> AnimLayer {
+    AnimLayer { id: id, scene_tag: tag }
+}
+
+priv fn hw_animlayer_tag(h: AnimLayer) -> u64 {
+    h.scene_tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct AnimStack {
+    pub id: u64
+    priv scene_tag: u64
+}
+
+pub fn AnimStack.raw(h: AnimStack) -> u64 {
+    h.id
+}
+
+priv fn hw_animstack(id: u64, tag: u64) -> AnimStack {
+    AnimStack { id: id, scene_tag: tag }
+}
+
+priv fn hw_animstack_tag(h: AnimStack) -> u64 {
+    h.scene_tag
+}
+
+priv fn ty_wrap_deg(target: f64, reference: f64) -> f64 {
+    let diff = std.f64.rem_euclid(target - reference, 360.0)
+    let delta = if diff > 180.0 { diff - 360.0 } else { diff }
+    reference + delta
+}
+
+priv fn ty_euler_dist(c: Vec3, prev: Vec3) -> f64 {
+    std.f64.abs(c.x - prev.x) + std.f64.abs(c.y - prev.y) + std.f64.abs(c.z - prev.z)
+}
+
+pub fn make_euler_continuous_deg(prev: Vec3, curr: Vec3) -> Vec3 {
+    let a = Vec3 {
+        x: ty_wrap_deg(curr.x, prev.x),
+        y: ty_wrap_deg(curr.y, prev.y),
+        z: ty_wrap_deg(curr.z, prev.z),
+    }
+    let b = Vec3 {
+        x: ty_wrap_deg(curr.x + 180.0, prev.x),
+        y: ty_wrap_deg(180.0 - curr.y, prev.y),
+        z: ty_wrap_deg(curr.z + 180.0, prev.z),
+    }
+    if ty_euler_dist(b, prev) < ty_euler_dist(a, prev) { b } else { a }
+}
+
+pub fn euler_deg_to_quat(v: Vec3, order: RotationOrder) -> Quat {
+    let vx = v.x * ((std.f64.PI / 180.0) * 0.5)
+    let vy = v.y * ((std.f64.PI / 180.0) * 0.5)
+    let vz = v.z * ((std.f64.PI / 180.0) * 0.5)
+    let cx = std.f64.cos(vx)
+    let sx = std.f64.sin(vx)
+    let cy = std.f64.cos(vy)
+    let sy = std.f64.sin(vy)
+    let cz = std.f64.cos(vz)
+    let sz = std.f64.sin(vz)
+    match order {
+        .Xyz => Quat {
+            x: -cx*sy*sz + cy*cz*sx,
+            y: cx*cz*sy + cy*sx*sz,
+            z: cx*cy*sz - cz*sx*sy,
+            w: cx*cy*cz + sx*sy*sz,
+        }
+        .Xzy => Quat {
+            x: cx*sy*sz + cy*cz*sx,
+            y: cx*cz*sy + cy*sx*sz,
+            z: cx*cy*sz - cz*sx*sy,
+            w: cx*cy*cz - sx*sy*sz,
+        }
+        .Yzx => Quat {
+            x: -cx*sy*sz + cy*cz*sx,
+            y: cx*cz*sy - cy*sx*sz,
+            z: cx*cy*sz + cz*sx*sy,
+            w: cx*cy*cz + sx*sy*sz,
+        }
+        .Yxz => Quat {
+            x: -cx*sy*sz + cy*cz*sx,
+            y: cx*cz*sy + cy*sx*sz,
+            z: cx*cy*sz + cz*sx*sy,
+            w: cx*cy*cz - sx*sy*sz,
+        }
+        .Zxy => Quat {
+            x: cx*sy*sz + cy*cz*sx,
+            y: cx*cz*sy - cy*sx*sz,
+            z: cx*cy*sz - cz*sx*sy,
+            w: cx*cy*cz + sx*sy*sz,
+        }
+        .Zyx => Quat {
+            x: cx*sy*sz + cy*cz*sx,
+            y: cx*cz*sy - cy*sx*sz,
+            z: cx*cy*sz + cz*sx*sy,
+            w: cx*cy*cz - sx*sy*sz,
+        }
+        .Spheric => Quat.identity()
+    }
+}
+
+pub fn quat_to_euler_deg(q: Quat, order: RotationOrder) -> Vec3 {
+    let eps = 0.999999999
+    let qx = q.x
+    let qy = q.y
+    let qz = q.z
+    let qw = q.w
+    let vals: (f64, f64, f64) = match order {
+        .Xyz => {
+            let t = 2.0*(qw*qy - qx*qz)
+            if std.f64.abs(t) < eps {
+                let vy = std.f64.asin(t)
+                let vz = std.f64.atan2(2.0*(qw*qz + qx*qy), 2.0*(qw*qw + qx*qx) - 1.0)
+                let vx = -std.f64.atan2(-2.0*(qw*qx + qy*qz), 2.0*(qw*qw + qz*qz) - 1.0)
+                (vx, vy, vz)
+            } else {
+                let vy = std.f64.copysign(std.f64.PI * 0.5, t)
+                let vz = std.f64.atan2(-2.0*t*(qw*qx - qy*qz), t*(2.0*qw*qy + 2.0*qx*qz))
+                (0.0, vy, vz)
+            }
+        }
+        .Xzy => {
+            let t = 2.0*(qw*qz + qx*qy)
+            if std.f64.abs(t) < eps {
+                let vz = std.f64.asin(t)
+                let vy = std.f64.atan2(2.0*(qw*qy - qx*qz), 2.0*(qw*qw + qx*qx) - 1.0)
+                let vx = -std.f64.atan2(-2.0*(qw*qx - qy*qz), 2.0*(qw*qw + qy*qy) - 1.0)
+                (vx, vy, vz)
+            } else {
+                let vz = std.f64.copysign(std.f64.PI * 0.5, t)
+                let vy = std.f64.atan2(2.0*t*(qw*qx + qy*qz), -t*(2.0*qx*qy - 2.0*qw*qz))
+                (0.0, vy, vz)
+            }
+        }
+        .Yzx => {
+            let t = 2.0*(qw*qz - qx*qy)
+            if std.f64.abs(t) < eps {
+                let vz = std.f64.asin(t)
+                let vx = std.f64.atan2(2.0*(qw*qx + qy*qz), 2.0*(qw*qw + qy*qy) - 1.0)
+                let vy = -std.f64.atan2(-2.0*(qw*qy + qx*qz), 2.0*(qw*qw + qx*qx) - 1.0)
+                (vx, vy, vz)
+            } else {
+                let vz = std.f64.copysign(std.f64.PI * 0.5, t)
+                let vx = std.f64.atan2(-2.0*t*(qw*qy - qx*qz), t*(2.0*qw*qz + 2.0*qx*qy))
+                (vx, 0.0, vz)
+            }
+        }
+        .Yxz => {
+            let t = 2.0*(qw*qx + qy*qz)
+            if std.f64.abs(t) < eps {
+                let vx = std.f64.asin(t)
+                let vz = std.f64.atan2(2.0*(qw*qz - qx*qy), 2.0*(qw*qw + qy*qy) - 1.0)
+                let vy = -std.f64.atan2(-2.0*(qw*qy - qx*qz), 2.0*(qw*qw + qz*qz) - 1.0)
+                (vx, vy, vz)
+            } else {
+                let vx = std.f64.copysign(std.f64.PI * 0.5, t)
+                let vz = std.f64.atan2(2.0*t*(qw*qy + qx*qz), -t*(2.0*qy*qz - 2.0*qw*qx))
+                (vx, 0.0, vz)
+            }
+        }
+        .Zxy => {
+            let t = 2.0*(qw*qx - qy*qz)
+            if std.f64.abs(t) < eps {
+                let vx = std.f64.asin(t)
+                let vy = std.f64.atan2(2.0*(qw*qy + qx*qz), 2.0*(qw*qw + qz*qz) - 1.0)
+                let vz = -std.f64.atan2(-2.0*(qw*qz + qx*qy), 2.0*(qw*qw + qy*qy) - 1.0)
+                (vx, vy, vz)
+            } else {
+                let vx = std.f64.copysign(std.f64.PI * 0.5, t)
+                let vy = std.f64.atan2(-2.0*t*(qw*qz - qx*qy), t*(2.0*qw*qx + 2.0*qy*qz))
+                (vx, vy, 0.0)
+            }
+        }
+        .Zyx => {
+            let t = 2.0*(qw*qy + qx*qz)
+            if std.f64.abs(t) < eps {
+                let vy = std.f64.asin(t)
+                let vx = std.f64.atan2(2.0*(qw*qx - qy*qz), 2.0*(qw*qw + qz*qz) - 1.0)
+                let vz = -std.f64.atan2(-2.0*(qw*qz - qx*qy), 2.0*(qw*qw + qx*qx) - 1.0)
+                (vx, vy, vz)
+            } else {
+                let vy = std.f64.copysign(std.f64.PI * 0.5, t)
+                let vx = std.f64.atan2(2.0*t*(qw*qz + qx*qy), -t*(2.0*qx*qz - 2.0*qw*qy))
+                (vx, vy, 0.0)
+            }
+        }
+        .Spheric => (0.0, 0.0, 0.0)
+    }
+    let r = 180.0 / std.f64.PI
+    Vec3 { x: vals.0 * r, y: vals.1 * r, z: vals.2 * r }
+}

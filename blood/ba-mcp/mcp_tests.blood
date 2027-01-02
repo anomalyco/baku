@@ -116,7 +116,7 @@ priv fn mt_admit_msg(id: i64, name: str, session: str, progress: Option<str>) ->
 }
 
 test "b01 jsonrpc builders ids errors and codes" {
-    provide { std.sys.Host, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    provide { std.sys.Host, ba_supervisor.SupOs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
         let _pid = ba_supervisor.sos_getpid()
     let codes = "{\"code\":-32603,\"message\":\"boom\",\"data\":{\"retryable\":true}}"
     let err = ProtocolError.new(INTERNAL_ERROR, "boom").with_data(mt_parse("{\"retryable\":true}"))
@@ -153,7 +153,7 @@ test "b01 jsonrpc builders ids errors and codes" {
 }
 
 test "b01 modern handshake discover meta enforcement and batches" {
-    provide { std.sys.Host, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    provide { std.sys.Host, ba_supervisor.SupOs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
         let td = std.test.TempDir.with_prefix("b01-modern")?
         defer std.test.TempDir.close_quiet(move td)
         let root = std.test.TempDir.path(td)
@@ -235,7 +235,7 @@ test "b01 modern handshake discover meta enforcement and batches" {
 }
 
 test "b01 legacy handshake batches and era isolation" {
-    provide { std.sys.Host, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    provide { std.sys.Host, ba_supervisor.SupOs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
         let td = std.test.TempDir.with_prefix("b01-legacy")?
         defer std.test.TempDir.close_quiet(move td)
         let root = std.test.TempDir.path(td)
@@ -315,7 +315,7 @@ test "b01 legacy handshake batches and era isolation" {
 }
 
 test "b01 tool catalog budgets edit tasks and output schema" {
-    provide { std.sys.Host, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    provide { std.sys.Host, ba_supervisor.SupOs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
         let td = std.test.TempDir.with_prefix("b01-cat")?
         defer std.test.TempDir.close_quiet(move td)
         let root = std.test.TempDir.path(td)
@@ -394,7 +394,7 @@ test "b01 tool catalog budgets edit tasks and output schema" {
 }
 
 test "b01 results previews and oversized replies" {
-    provide { std.sys.Host, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    provide { std.sys.Host, ba_supervisor.SupOs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
         let spec_opt = ba_spec.SpecRegistry.find_command("program.run".clone())
         let spec = match spec_opt { .Some(sp) => sp, .None => { assert false; return } }
         // background acceptance carries job_wait hint and session
@@ -557,7 +557,7 @@ test "b01 pool admission fifo cancel busy and duplicate ids" {
 }
 
 test "b01 keyed receipt delivery boundary" {
-    provide { std.sys.Host, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    provide { std.sys.Host, ba_supervisor.SupOs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
         let td = std.test.TempDir.with_prefix("b01-receipt")?
         defer std.test.TempDir.close_quiet(move td)
         let root = std.path.join(std.test.TempDir.path(td), "runtime")
@@ -686,7 +686,7 @@ priv fn mt_mock_daemon_once(move lfd: i64) -> str needs { ba_supervisor.SupOs } 
 }
 
 test "mcp --extensions DIR propagates from CLI options to daemon request wire frame" {
-    provide { std.sys.Host, std.sys.Threads.Live, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    provide { std.sys.Host, std.sys.Threads.Live, ba_supervisor.SupOs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
         let td = std.test.TempDir.with_prefix("m")?
         defer std.test.TempDir.close_quiet(move td)
         let base = std.test.TempDir.path(td)
@@ -734,7 +734,7 @@ test "mcp --extensions DIR propagates from CLI options to daemon request wire fr
 }
 
 test "mcp routing respects env overrides when autostarting and disables on fixed socket" {
-    provide { std.sys.Host, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    provide { std.sys.Host, ba_supervisor.SupOs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
         let td = std.test.TempDir.with_prefix("mcp-env")?
         defer std.test.TempDir.close_quiet(move td)
         let base = std.test.TempDir.path(td)
@@ -776,7 +776,7 @@ test "mcp routing respects env overrides when autostarting and disables on fixed
 }
 
 test "mcp env boolean flags are case-insensitive and trim whitespace" {
-    provide { std.sys.Host, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    provide { std.sys.Host, ba_supervisor.SupOs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
         assert msp_parse_bool_flag("TRUE") == .Some(true)
         assert msp_parse_bool_flag("  Yes\t") == .Some(true)
         assert msp_parse_bool_flag("On") == .Some(true)
@@ -814,7 +814,7 @@ test "mcp env boolean flags are case-insensitive and trim whitespace" {
 }
 
 test "mcp pool shutdown detaches instead of hanging on a full stdout pipe" {
-    provide { std.sys.Host, std.sys.Threads.Live, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    provide { std.sys.Host, std.sys.Threads.Live, ba_supervisor.SupOs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
         let td = std.test.TempDir.with_prefix("mcp-full")?
         defer std.test.TempDir.close_quiet(move td)
         let root = std.test.TempDir.path(td)
@@ -882,7 +882,7 @@ priv fn mt_trigger_broken_write(move writer_id: i64) -> () needs { ba_supervisor
 }
 
 test "mcp async stdout disconnect wakes stdin admission loop while stdin stays open" {
-    provide { std.sys.Host, std.sys.Threads.Live, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    provide { std.sys.Host, std.sys.Threads.Live, ba_supervisor.SupOs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
         let td = std.test.TempDir.with_prefix("mcp-wake")?
         defer std.test.TempDir.close_quiet(move td)
         let root = std.test.TempDir.path(td)

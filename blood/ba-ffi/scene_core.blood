@@ -1,0 +1,4624 @@
+// SPDX-License-Identifier: MIT
+// Core scene lifecycle, mesh/transform edits, geometry-node and animation
+// evaluation, BSG1 export and standalone BASCENE1 persistence.
+// Port of crates/ba-ffi/src/lib.rs + scene.rs + eval.rs.
+namespace ba_ffi
+
+// ---------------------------------------------------------------------------
+// Small binary helpers (BASCENE1 packed LE container)
+// ---------------------------------------------------------------------------
+
+priv struct scene_core_reader {
+    pub data: Vec<u8>
+    pub pos: u64
+}
+
+priv fn scene_core_reader.new(move data: Vec<u8>) -> scene_core_reader {
+    scene_core_reader { data: data, pos: 0u64 }
+}
+
+priv fn scene_core_reader.remaining(r: scene_core_reader) -> u64 {
+    if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+}
+
+priv fn scene_core_reader.ensure(r: scene_core_reader, n: u64, what: str) fails { FfiError } {
+    if r.pos > r.data.len() || n > r.data.len() - r.pos {
+        fail err_invalid("truncated $what")
+    }
+}
+
+priv fn scene_core_reader.finished(r: scene_core_reader, what: str) fails { FfiError } {
+    if r.pos != r.data.len() {
+        fail err_invalid("trailing bytes in $what")
+    }
+}
+
+priv fn scene_core_reader.read_u8(mut r: scene_core_reader, what: str) -> u8 fails { FfiError } {
+    r.ensure(1u64, what)?
+    let v = r.data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+priv fn scene_core_reader.read_u16(mut r: scene_core_reader, what: str) -> u16 fails { FfiError } {
+    r.ensure(2u64, what)?
+    let p = r.pos
+    r.pos += 2u64
+    load_u16_le(r.data.view_of(), p)
+}
+
+priv fn scene_core_reader.read_u32(mut r: scene_core_reader, what: str) -> u32 fails { FfiError } {
+    r.ensure(4u64, what)?
+    let p = r.pos
+    r.pos += 4u64
+    load_u32_le(r.data.view_of(), p)
+}
+
+priv fn scene_core_reader.read_i32(mut r: scene_core_reader, what: str) -> i32 fails { FfiError } {
+    r.read_u32(what)?.to_i32()
+}
+
+priv fn scene_core_reader.read_u64(mut r: scene_core_reader, what: str) -> u64 fails { FfiError } {
+    r.ensure(8u64, what)?
+    let p = r.pos
+    r.pos += 8u64
+    load_u64_le(r.data.view_of(), p)
+}
+
+priv fn scene_core_reader.read_f32(mut r: scene_core_reader, what: str) -> f32 fails { FfiError } {
+    std.f32.from_bits(r.read_u32(what)?)
+}
+
+priv fn scene_core_reader.read_f64(mut r: scene_core_reader, what: str) -> f64 fails { FfiError } {
+    std.f64.from_bits(r.read_u64(what)?)
+}
+
+priv fn scene_core_reader.read_bool(mut r: scene_core_reader, what: str) -> bool fails { FfiError } {
+    let b = r.read_u8(what)?
+    if b == 0u8 { return false }
+    if b == 1u8 { return true }
+    fail err_invalid("invalid boolean in $what")
+}
+
+priv fn scene_core_reader.read_count(mut r: scene_core_reader, what: str) -> u64 fails { FfiError } {
+    let n = r.read_u32(what)?.to_u64()
+    if n > r.remaining() {
+        fail err_invalid("truncated $what")
+    }
+    n
+}
+
+priv fn scene_core_reader.read_str(mut r: scene_core_reader, what: str) -> str fails { FfiError } {
+    let n = r.read_u32(what)?.to_u64()
+    r.ensure(n, what)?
+    let start = r.pos
+    r.pos += n
+    let raw = r.data[start..(start + n)].to_vec()
+    match (try std.text.from_utf8(raw)) {
+        .Ok(s) => s,
+        .Err(_) => fail err_invalid("invalid UTF-8 in $what"),
+    }
+}
+
+priv fn scene_core_reader.read_lp_bytes(mut r: scene_core_reader, what: str) -> Vec<u8> fails { FfiError } {
+    let n = r.read_u32(what)?.to_u64()
+    r.ensure(n, what)?
+    let start = r.pos
+    r.pos += n
+    r.data[start..(start + n)].to_vec()
+}
+
+priv fn scene_core_reader.read_arr32(mut r: scene_core_reader, what: str) -> [u8; 32] fails { FfiError } {
+    r.ensure(32u64, what)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = r.data[r.pos + i]
+    }
+    r.pos += 32u64
+    out
+}
+
+priv fn scene_core_push_bool(mut b: std.bytes.Bytes, v: bool) {
+    if v {
+        b.push_byte(1u8)
+    } else {
+        b.push_byte(0u8)
+    }
+}
+
+priv fn scene_core_push_len(mut b: std.bytes.Bytes, n: u64) fails { FfiError } {
+    if n > std.u32.MAX.to_u64() {
+        fail err_invalid("collection size exceeds u32")
+    }
+    b.push_u32_le(n.to_u32())
+}
+
+priv fn scene_core_push_opt_u32(mut b: std.bytes.Bytes, v: Option<u32>) {
+    match v {
+        .Some(x) => {
+            b.push_byte(1u8)
+            b.push_u32_le(x)
+        },
+        .None => b.push_byte(0u8),
+    }
+}
+
+priv fn scene_core_reader.read_opt_u32(mut r: scene_core_reader, what: str) -> Option<u32> fails { FfiError } {
+    let tag = r.read_u8(what)?
+    if tag == 0u8 { return .None }
+    if tag != 1u8 { fail err_invalid("invalid option tag in $what") }
+    .Some(r.read_u32(what)?)
+}
+
+priv fn scene_core_push_opt_f32(mut b: std.bytes.Bytes, v: Option<f32>) {
+    match v {
+        .Some(x) => {
+            b.push_byte(1u8)
+            bin_push_f32(mut b, x)
+        },
+        .None => b.push_byte(0u8),
+    }
+}
+
+priv fn scene_core_reader.read_opt_f32(mut r: scene_core_reader, what: str) -> Option<f32> fails { FfiError } {
+    let tag = r.read_u8(what)?
+    if tag == 0u8 { return .None }
+    if tag != 1u8 { fail err_invalid("invalid option tag in $what") }
+    .Some(r.read_f32(what)?)
+}
+
+priv fn scene_core_push_opt_str(mut b: std.bytes.Bytes, v: Option<str>) fails { FfiError } {
+    match v {
+        .Some(s) => {
+            b.push_byte(1u8)
+            bin_push_lp_str(mut b, s)?
+        },
+        .None => b.push_byte(0u8),
+    }
+}
+
+priv fn scene_core_reader.read_opt_str(mut r: scene_core_reader, what: str) -> Option<str> fails { FfiError } {
+    let tag = r.read_u8(what)?
+    if tag == 0u8 { return .None }
+    if tag != 1u8 { fail err_invalid("invalid option tag in $what") }
+    .Some(r.read_str(what)?)
+}
+
+priv fn scene_core_push_opt_bytes(mut b: std.bytes.Bytes, v: Option<Vec<u8>>) fails { FfiError } {
+    match v {
+        .Some(data) => {
+            b.push_byte(1u8)
+            bin_push_lp_bytes(mut b, data.view_of())?
+        },
+        .None => b.push_byte(0u8),
+    }
+}
+
+priv fn scene_core_reader.read_opt_bytes(mut r: scene_core_reader, what: str) -> Option<Vec<u8>> fails { FfiError } {
+    let tag = r.read_u8(what)?
+    if tag == 0u8 { return .None }
+    if tag != 1u8 { fail err_invalid("invalid option tag in $what") }
+    .Some(r.read_lp_bytes(what)?)
+}
+
+priv fn scene_core_push_opt_str_map(mut b: std.bytes.Bytes, v: Option<(u32, str)>) fails { FfiError } {
+    match v {
+        .Some(pair) => {
+            b.push_byte(1u8)
+            b.push_u32_le(pair.0)
+            bin_push_lp_str(mut b, pair.1)?
+        },
+        .None => b.push_byte(0u8),
+    }
+}
+
+priv fn scene_core_reader.read_opt_str_map(mut r: scene_core_reader, what: str) -> Option<(u32, str)> fails { FfiError } {
+    let tag = r.read_u8(what)?
+    if tag == 0u8 { return .None }
+    if tag != 1u8 { fail err_invalid("invalid option tag in $what") }
+    let id = r.read_u32(what)?
+    let s = r.read_str(what)?
+    .Some((id, s))
+}
+
+priv fn scene_core_push_f32_3(mut b: std.bytes.Bytes, v: [f32; 3]) {
+    bin_push_f32(mut b, v[0u64])
+    bin_push_f32(mut b, v[1u64])
+    bin_push_f32(mut b, v[2u64])
+}
+
+priv fn scene_core_reader.read_f32_3(mut r: scene_core_reader, what: str) -> [f32; 3] fails { FfiError } {
+    [r.read_f32(what)?, r.read_f32(what)?, r.read_f32(what)?]
+}
+
+priv fn scene_core_push_f32_4(mut b: std.bytes.Bytes, v: [f32; 4]) {
+    bin_push_f32(mut b, v[0u64])
+    bin_push_f32(mut b, v[1u64])
+    bin_push_f32(mut b, v[2u64])
+    bin_push_f32(mut b, v[3u64])
+}
+
+priv fn scene_core_reader.read_f32_4(mut r: scene_core_reader, what: str) -> [f32; 4] fails { FfiError } {
+    [r.read_f32(what)?, r.read_f32(what)?, r.read_f32(what)?, r.read_f32(what)?]
+}
+
+priv fn scene_core_push_u32_vec(mut b: std.bytes.Bytes, items: [u32]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        b.push_u32_le(items[i])
+    }
+}
+
+priv fn scene_core_reader.read_u32_vec(mut r: scene_core_reader, what: str) -> Vec<u32> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<u32>()
+    for _ in 0u64..n {
+        out.push(r.read_u32(what)?)
+    }
+    out
+}
+
+priv fn scene_core_push_i32_vec(mut b: std.bytes.Bytes, items: [i32]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        bin_push_i32(mut b, items[i])
+    }
+}
+
+priv fn scene_core_reader.read_i32_vec(mut r: scene_core_reader, what: str) -> Vec<i32> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<i32>()
+    for _ in 0u64..n {
+        out.push(r.read_i32(what)?)
+    }
+    out
+}
+
+priv fn scene_core_push_f32_vec(mut b: std.bytes.Bytes, items: [f32]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        bin_push_f32(mut b, items[i])
+    }
+}
+
+priv fn scene_core_reader.read_f32_vec(mut r: scene_core_reader, what: str) -> Vec<f32> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<f32>()
+    for _ in 0u64..n {
+        out.push(r.read_f32(what)?)
+    }
+    out
+}
+
+priv fn scene_core_push_bool_vec(mut b: std.bytes.Bytes, items: [bool]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        scene_core_push_bool(mut b, items[i])
+    }
+}
+
+priv fn scene_core_reader.read_bool_vec(mut r: scene_core_reader, what: str) -> Vec<bool> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<bool>()
+    for _ in 0u64..n {
+        out.push(r.read_bool(what)?)
+    }
+    out
+}
+
+priv fn scene_core_push_str_vec(mut b: std.bytes.Bytes, items: [str]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        bin_push_lp_str(mut b, items[i])?
+    }
+}
+
+priv fn scene_core_reader.read_str_vec(mut r: scene_core_reader, what: str) -> Vec<str> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<str>()
+    for _ in 0u64..n {
+        out.push(r.read_str(what)?)
+    }
+    out
+}
+
+priv fn scene_core_push_f32x3_vec(mut b: std.bytes.Bytes, items: [[f32; 3]]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        scene_core_push_f32_3(mut b, items[i])
+    }
+}
+
+priv fn scene_core_reader.read_f32x3_vec(mut r: scene_core_reader, what: str) -> Vec<[f32; 3]> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<[f32; 3]>()
+    for _ in 0u64..n {
+        out.push(r.read_f32_3(what)?)
+    }
+    out
+}
+
+priv fn scene_core_push_f32x2_vec(mut b: std.bytes.Bytes, items: [[f32; 2]]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        bin_push_f32(mut b, items[i][0u64])
+        bin_push_f32(mut b, items[i][1u64])
+    }
+}
+
+priv fn scene_core_reader.read_f32x2_vec(mut r: scene_core_reader, what: str) -> Vec<[f32; 2]> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<[f32; 2]>()
+    for _ in 0u64..n {
+        out.push([r.read_f32(what)?, r.read_f32(what)?])
+    }
+    out
+}
+
+priv fn scene_core_push_f32x4_vec(mut b: std.bytes.Bytes, items: [[f32; 4]]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        scene_core_push_f32_4(mut b, items[i])
+    }
+}
+
+priv fn scene_core_reader.read_f32x4_vec(mut r: scene_core_reader, what: str) -> Vec<[f32; 4]> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<[f32; 4]>()
+    for _ in 0u64..n {
+        out.push(r.read_f32_4(what)?)
+    }
+    out
+}
+
+priv fn scene_core_push_var_u64(mut b: std.bytes.Bytes, v: u64) {
+    bin_push_var_u64(mut b, v)
+}
+
+priv fn scene_core_reader.read_var_u64(mut r: scene_core_reader, what: str) -> u64 fails { FfiError } {
+    let out: u64 = 0u64
+    let shift: u64 = 0u64
+    while shift < 64u64 {
+        let byte = r.read_u8(what)?
+        let low = (byte & 0x7Fu8).to_u64()
+        if shift == 63u64 && low > 1u64 {
+            fail err_invalid("varint overflow in $what")
+        }
+        out = out | (low << shift)
+        if (byte & 0x80u8) == 0u8 {
+            return out
+        }
+        shift += 7u64
+    }
+    fail err_invalid("varint overflow in $what")
+}
+
+// ---------------------------------------------------------------------------
+// IDProperty and Map codecs
+// ---------------------------------------------------------------------------
+
+priv fn scene_core_push_idprop(mut b: std.bytes.Bytes, p: IdProp) fails { FfiError } {
+    match p {
+        .Bool { value } => {
+            b.push_byte(0u8)
+            scene_core_push_bool(mut b, value)
+        },
+        .Int { value } => {
+            b.push_byte(1u8)
+            b.push_u64_le(value.to_u64())
+        },
+        .Float { value } => {
+            b.push_byte(2u8)
+            bin_push_f64(mut b, value)
+        },
+        .Text { value } => {
+            b.push_byte(3u8)
+            bin_push_lp_str(mut b, value)?
+        },
+        .Bytes { value } => {
+            b.push_byte(4u8)
+            bin_push_lp_bytes(mut b, value.view_of())?
+        },
+        .Vec3 { value } => {
+            b.push_byte(5u8)
+            scene_core_push_f32_3(mut b, value)
+        },
+        .Vec4 { value } => {
+            b.push_byte(6u8)
+            scene_core_push_f32_4(mut b, value)
+        },
+    }
+}
+
+priv fn scene_core_reader.read_idprop(mut r: scene_core_reader, what: str) -> IdProp fails { FfiError } {
+    let tag = r.read_u8(what)?
+    match tag {
+        0u8 => .Bool { value: r.read_bool(what)? },
+        1u8 => .Int { value: r.read_u64(what)?.to_i64() },
+        2u8 => .Float { value: r.read_f64(what)? },
+        3u8 => .Text { value: r.read_str(what)? },
+        4u8 => .Bytes { value: r.read_lp_bytes(what)? },
+        5u8 => .Vec3 { value: r.read_f32_3(what)? },
+        6u8 => .Vec4 { value: r.read_f32_4(what)? },
+        _ => fail err_invalid("unknown IDProperty tag in $what"),
+    }
+}
+
+priv fn scene_core_push_idprops(mut b: std.bytes.Bytes, move m: Map<str, IdProp>) fails { FfiError } {
+    let entries = m.into_entries()
+    entries.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    scene_core_push_len(mut b, entries.len())?
+    for pair in entries {
+        bin_push_lp_str(mut b, pair.0)?
+        scene_core_push_idprop(mut b, pair.1)?
+    }
+}
+
+priv fn scene_core_reader.read_idprops(mut r: scene_core_reader, what: str) -> Map<str, IdProp> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Map.new<str, IdProp>()
+    for _ in 0u64..n {
+        let k = r.read_str(what)?
+        let v = r.read_idprop(what)?
+        out.insert(k, v)
+    }
+    out
+}
+
+priv fn scene_core_push_str_bytes_map(mut b: std.bytes.Bytes, move m: Map<str, Vec<u8>>) fails { FfiError } {
+    let entries = m.into_entries()
+    entries.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    scene_core_push_len(mut b, entries.len())?
+    for pair in entries {
+        bin_push_lp_str(mut b, pair.0)?
+        bin_push_lp_bytes(mut b, pair.1.view_of())?
+    }
+}
+
+priv fn scene_core_reader.read_str_bytes_map(mut r: scene_core_reader, what: str) -> Map<str, Vec<u8>> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Map.new<str, Vec<u8>>()
+    for _ in 0u64..n {
+        let k = r.read_str(what)?
+        let v = r.read_lp_bytes(what)?
+        out.insert(k, v)
+    }
+    out
+}
+
+priv fn scene_core_push_str_strvec_map(mut b: std.bytes.Bytes, move m: Map<str, Vec<str>>) fails { FfiError } {
+    let entries = m.into_entries()
+    entries.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    scene_core_push_len(mut b, entries.len())?
+    for pair in entries {
+        bin_push_lp_str(mut b, pair.0)?
+        scene_core_push_str_vec(mut b, pair.1.view_of())?
+    }
+}
+
+priv fn scene_core_reader.read_str_strvec_map(mut r: scene_core_reader, what: str) -> Map<str, Vec<str>> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Map.new<str, Vec<str>>()
+    for _ in 0u64..n {
+        let k = r.read_str(what)?
+        let v = r.read_str_vec(what)?
+        out.insert(k, v)
+    }
+    out
+}
+
+priv fn scene_core_push_u32_f32_map(mut b: std.bytes.Bytes, move m: Map<u32, f32>) fails { FfiError } {
+    let entries = m.into_entries()
+    entries.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    scene_core_push_len(mut b, entries.len())?
+    for pair in entries {
+        b.push_u32_le(pair.0)
+        bin_push_f32(mut b, pair.1)
+    }
+}
+
+priv fn scene_core_reader.read_u32_f32_map(mut r: scene_core_reader, what: str) -> Map<u32, f32> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Map.new<u32, f32>()
+    for _ in 0u64..n {
+        let k = r.read_u32(what)?
+        let v = r.read_f32(what)?
+        out.insert(k, v)
+    }
+    out
+}
+
+priv fn scene_core_push_u32_color_map(mut b: std.bytes.Bytes, move m: Map<u32, [f32; 4]>) fails { FfiError } {
+    let entries = m.into_entries()
+    entries.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    scene_core_push_len(mut b, entries.len())?
+    for pair in entries {
+        b.push_u32_le(pair.0)
+        scene_core_push_f32_4(mut b, pair.1)
+    }
+}
+
+priv fn scene_core_reader.read_u32_color_map(mut r: scene_core_reader, what: str) -> Map<u32, [f32; 4]> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Map.new<u32, [f32; 4]>()
+    for _ in 0u64..n {
+        let k = r.read_u32(what)?
+        let v = r.read_f32_4(what)?
+        out.insert(k, v)
+    }
+    out
+}
+
+priv fn scene_core_push_u32_f32vec_map(mut b: std.bytes.Bytes, move m: Map<u32, Vec<f32>>) fails { FfiError } {
+    let entries = m.into_entries()
+    entries.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    scene_core_push_len(mut b, entries.len())?
+    for pair in entries {
+        b.push_u32_le(pair.0)
+        scene_core_push_f32_vec(mut b, pair.1.view_of())?
+    }
+}
+
+priv fn scene_core_reader.read_u32_f32vec_map(mut r: scene_core_reader, what: str) -> Map<u32, Vec<f32>> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Map.new<u32, Vec<f32>>()
+    for _ in 0u64..n {
+        let k = r.read_u32(what)?
+        let v = r.read_f32_vec(what)?
+        out.insert(k, v)
+    }
+    out
+}
+
+priv fn scene_core_push_u32_str_map(mut b: std.bytes.Bytes, move m: Map<u32, str>) fails { FfiError } {
+    let entries = m.into_entries()
+    entries.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    scene_core_push_len(mut b, entries.len())?
+    for pair in entries {
+        b.push_u32_le(pair.0)
+        bin_push_lp_str(mut b, pair.1)?
+    }
+}
+
+priv fn scene_core_reader.read_u32_str_map(mut r: scene_core_reader, what: str) -> Map<u32, str> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Map.new<u32, str>()
+    for _ in 0u64..n {
+        let k = r.read_u32(what)?
+        let v = r.read_str(what)?
+        out.insert(k, v)
+    }
+    out
+}
+
+priv fn scene_core_push_u32_bytes_map(mut b: std.bytes.Bytes, move m: Map<u32, Vec<u8>>) fails { FfiError } {
+    let entries = m.into_entries()
+    entries.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    scene_core_push_len(mut b, entries.len())?
+    for pair in entries {
+        b.push_u32_le(pair.0)
+        bin_push_lp_bytes(mut b, pair.1.view_of())?
+    }
+}
+
+priv fn scene_core_reader.read_u32_bytes_map(mut r: scene_core_reader, what: str) -> Map<u32, Vec<u8>> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Map.new<u32, Vec<u8>>()
+    for _ in 0u64..n {
+        let k = r.read_u32(what)?
+        let v = r.read_lp_bytes(what)?
+        out.insert(k, v)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// ABI struct codecs
+// ---------------------------------------------------------------------------
+
+priv fn scene_core_push_render_settings(mut b: std.bytes.Bytes, v: BaRenderSettings) {
+    b.push_u32_le(v.struct_size)
+    b.push_u32_le(v.max_bounces)
+    b.push_u32_le(v.diffuse_bounces)
+    b.push_u32_le(v.glossy_bounces)
+    b.push_u32_le(v.transmission_bounces)
+    b.push_u32_le(v.transparent_max_bounces)
+    bin_push_f32(mut b, v.clamp_direct)
+    bin_push_f32(mut b, v.clamp_indirect)
+    bin_push_f32(mut b, v.adaptive_threshold)
+    b.push_u32_le(v.denoise_prefilter)
+}
+
+priv fn scene_core_reader.read_render_settings(mut r: scene_core_reader, what: str) -> BaRenderSettings fails { FfiError } {
+    BaRenderSettings {
+        struct_size: r.read_u32(what)?,
+        max_bounces: r.read_u32(what)?,
+        diffuse_bounces: r.read_u32(what)?,
+        glossy_bounces: r.read_u32(what)?,
+        transmission_bounces: r.read_u32(what)?,
+        transparent_max_bounces: r.read_u32(what)?,
+        clamp_direct: r.read_f32(what)?,
+        clamp_indirect: r.read_f32(what)?,
+        adaptive_threshold: r.read_f32(what)?,
+        denoise_prefilter: r.read_u32(what)?,
+    }
+}
+
+priv fn scene_core_push_glare(mut b: std.bytes.Bytes, v: BaGlareConfig) {
+    b.push_u32_le(v.enabled)
+    bin_push_f32(mut b, v.threshold)
+    bin_push_f32(mut b, v.mix)
+    b.push_u32_le(v.size)
+    bin_push_f32(mut b, v.intensity)
+    scene_core_push_f32_3(mut b, v.tint)
+}
+
+priv fn scene_core_reader.read_glare(mut r: scene_core_reader, what: str) -> BaGlareConfig fails { FfiError } {
+    BaGlareConfig {
+        enabled: r.read_u32(what)?,
+        threshold: r.read_f32(what)?,
+        mix: r.read_f32(what)?,
+        size: r.read_u32(what)?,
+        intensity: r.read_f32(what)?,
+        tint: r.read_f32_3(what)?,
+    }
+}
+
+priv fn scene_core_push_view_curves(mut b: std.bytes.Bytes, v: BaViewCurves) {
+    b.push_u32_le(v.struct_size)
+    b.push_u32_le(v.tone)
+    b.push_u32_le(v.extend)
+    for i in 0u64..4u64 { b.push_u32_le(v.counts[i]) }
+    scene_core_push_f32_3(mut b, v.black_level)
+    scene_core_push_f32_3(mut b, v.white_level)
+}
+
+priv fn scene_core_reader.read_view_curves(mut r: scene_core_reader, what: str) -> BaViewCurves fails { FfiError } {
+    let counts: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let struct_size = r.read_u32(what)?
+    let tone = r.read_u32(what)?
+    let extend = r.read_u32(what)?
+    for i in 0u64..4u64 { counts[i] = r.read_u32(what)? }
+    BaViewCurves {
+        struct_size: struct_size,
+        tone: tone,
+        extend: extend,
+        counts: counts,
+        black_level: r.read_f32_3(what)?,
+        white_level: r.read_f32_3(what)?,
+    }
+}
+
+priv fn scene_core_push_curve_point(mut b: std.bytes.Bytes, v: BaCurvePoint) {
+    bin_push_f32(mut b, v.x)
+    bin_push_f32(mut b, v.y)
+    b.push_u32_le(v.handle)
+}
+
+priv fn scene_core_reader.read_curve_point(mut r: scene_core_reader, what: str) -> BaCurvePoint fails { FfiError } {
+    BaCurvePoint { x: r.read_f32(what)?, y: r.read_f32(what)?, handle: r.read_u32(what)? }
+}
+
+priv fn scene_core_push_curve_points(mut b: std.bytes.Bytes, items: [BaCurvePoint]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() { scene_core_push_curve_point(mut b, items[i]) }
+}
+
+priv fn scene_core_reader.read_curve_points(mut r: scene_core_reader, what: str) -> Vec<BaCurvePoint> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<BaCurvePoint>()
+    for _ in 0u64..n { out.push(r.read_curve_point(what)?) }
+    out
+}
+
+priv fn scene_core_push_world_fog(mut b: std.bytes.Bytes, v: BaWorldFog) {
+    bin_push_f32(mut b, v.density)
+    bin_push_f32(mut b, v.anisotropy)
+    scene_core_push_f32_3(mut b, v.tint)
+    scene_core_push_f32_3(mut b, v.emission_color)
+    bin_push_f32(mut b, v.emission_strength)
+    bin_push_f32(mut b, v.start_m)
+    bin_push_f32(mut b, v.falloff_m)
+}
+
+priv fn scene_core_reader.read_world_fog(mut r: scene_core_reader, what: str) -> BaWorldFog fails { FfiError } {
+    BaWorldFog {
+        density: r.read_f32(what)?,
+        anisotropy: r.read_f32(what)?,
+        tint: r.read_f32_3(what)?,
+        emission_color: r.read_f32_3(what)?,
+        emission_strength: r.read_f32(what)?,
+        start_m: r.read_f32(what)?,
+        falloff_m: r.read_f32(what)?,
+    }
+}
+
+priv fn scene_core_push_world_sky(mut b: std.bytes.Bytes, v: BaWorldSky) {
+    bin_push_f32(mut b, v.elevation)
+    bin_push_f32(mut b, v.rotation)
+    bin_push_f32(mut b, v.altitude)
+    bin_push_f32(mut b, v.air_density)
+    bin_push_f32(mut b, v.aerosol_density)
+    bin_push_f32(mut b, v.ozone_density)
+    bin_push_f32(mut b, v.sun_size)
+    bin_push_f32(mut b, v.sun_intensity)
+    b.push_u32_le(v.sun_disc)
+    bin_push_f32(mut b, v.strength)
+}
+
+priv fn scene_core_reader.read_world_sky(mut r: scene_core_reader, what: str) -> BaWorldSky fails { FfiError } {
+    BaWorldSky {
+        elevation: r.read_f32(what)?,
+        rotation: r.read_f32(what)?,
+        altitude: r.read_f32(what)?,
+        air_density: r.read_f32(what)?,
+        aerosol_density: r.read_f32(what)?,
+        ozone_density: r.read_f32(what)?,
+        sun_size: r.read_f32(what)?,
+        sun_intensity: r.read_f32(what)?,
+        sun_disc: r.read_u32(what)?,
+        strength: r.read_f32(what)?,
+    }
+}
+
+priv fn scene_core_push_camera(mut b: std.bytes.Bytes, v: BaCamera) {
+    scene_core_push_f32_3(mut b, v.eye)
+    scene_core_push_f32_3(mut b, v.target)
+    bin_push_f32(mut b, v.lens_mm)
+    bin_push_f32(mut b, v.focus_m)
+    bin_push_f32(mut b, v.fstop)
+    bin_push_f32(mut b, v.shutter)
+    bin_push_f32(mut b, v.shutter_open)
+    bin_push_f32(mut b, v.shutter_close)
+    b.push_u32_le(v.continuous)
+}
+
+priv fn scene_core_reader.read_camera(mut r: scene_core_reader, what: str) -> BaCamera fails { FfiError } {
+    BaCamera {
+        eye: r.read_f32_3(what)?,
+        target: r.read_f32_3(what)?,
+        lens_mm: r.read_f32(what)?,
+        focus_m: r.read_f32(what)?,
+        fstop: r.read_f32(what)?,
+        shutter: r.read_f32(what)?,
+        shutter_open: r.read_f32(what)?,
+        shutter_close: r.read_f32(what)?,
+        continuous: r.read_u32(what)?,
+    }
+}
+
+priv fn scene_core_push_camera_ex(mut b: std.bytes.Bytes, v: BaCameraEx) {
+    b.push_u32_le(v.projection)
+    b.push_u32_le(v.sensor_fit)
+    bin_push_f32(mut b, v.sensor_x_mm)
+    bin_push_f32(mut b, v.sensor_y_mm)
+    bin_push_f32(mut b, v.shift_x)
+    bin_push_f32(mut b, v.shift_y)
+    bin_push_f32(mut b, v.ortho_scale)
+    bin_push_f32(mut b, v.near)
+    bin_push_f32(mut b, v.far)
+    b.push_u32_le(v.blades)
+    bin_push_f32(mut b, v.blade_rotation)
+    bin_push_f32(mut b, v.aperture_ratio)
+}
+
+priv fn scene_core_reader.read_camera_ex(mut r: scene_core_reader, what: str) -> BaCameraEx fails { FfiError } {
+    BaCameraEx {
+        projection: r.read_u32(what)?,
+        sensor_fit: r.read_u32(what)?,
+        sensor_x_mm: r.read_f32(what)?,
+        sensor_y_mm: r.read_f32(what)?,
+        shift_x: r.read_f32(what)?,
+        shift_y: r.read_f32(what)?,
+        ortho_scale: r.read_f32(what)?,
+        near: r.read_f32(what)?,
+        far: r.read_f32(what)?,
+        blades: r.read_u32(what)?,
+        blade_rotation: r.read_f32(what)?,
+        aperture_ratio: r.read_f32(what)?,
+    }
+}
+
+priv fn scene_core_push_modifier_spec(mut b: std.bytes.Bytes, v: BaModifierSpec) {
+    b.push_u32_le(v.kind)
+    bin_push_f32(mut b, v.param0)
+    bin_push_f32(mut b, v.param1)
+    bin_push_f32(mut b, v.param2)
+    bin_push_f32(mut b, v.param3)
+    b.push_u32_le(v.count)
+    b.push_u32_le(v.flags)
+    b.push_u32_le(v.target_id)
+    b.push_u64_le(v.text)
+}
+
+priv fn scene_core_reader.read_modifier_spec(mut r: scene_core_reader, what: str) -> BaModifierSpec fails { FfiError } {
+    BaModifierSpec {
+        kind: r.read_u32(what)?,
+        param0: r.read_f32(what)?,
+        param1: r.read_f32(what)?,
+        param2: r.read_f32(what)?,
+        param3: r.read_f32(what)?,
+        count: r.read_u32(what)?,
+        flags: r.read_u32(what)?,
+        target_id: r.read_u32(what)?,
+        text: r.read_u64(what)?,
+    }
+}
+
+priv fn scene_core_push_collider_config(mut b: std.bytes.Bytes, v: BaColliderConfig) {
+    b.push_u32_le(v.mesh_id)
+    bin_push_f32(mut b, v.friction)
+    bin_push_f32(mut b, v.sticky)
+    bin_push_f32(mut b, v.thickness)
+}
+
+priv fn scene_core_reader.read_collider_config(mut r: scene_core_reader, what: str) -> BaColliderConfig fails { FfiError } {
+    BaColliderConfig {
+        mesh_id: r.read_u32(what)?,
+        friction: r.read_f32(what)?,
+        sticky: r.read_f32(what)?,
+        thickness: r.read_f32(what)?,
+    }
+}
+
+priv fn scene_core_push_body(mut b: std.bytes.Bytes, v: BaBody) {
+    b.push_u64_le(v.scene)
+    b.push_u32_le(v.id)
+    b.push_u32_le(v.shape)
+    scene_core_push_f32_3(mut b, v.half)
+    bin_push_f32(mut b, v.mass)
+    scene_core_push_f32_3(mut b, v.velocity)
+    scene_core_push_f32_3(mut b, v.angular_velocity)
+    bin_push_f32(mut b, v.friction)
+    bin_push_f32(mut b, v.restitution)
+    bin_push_f32(mut b, v.linear_damping)
+    bin_push_f32(mut b, v.angular_damping)
+}
+
+priv fn scene_core_reader.read_body(mut r: scene_core_reader, what: str) -> BaBody fails { FfiError } {
+    BaBody {
+        scene: r.read_u64(what)?,
+        id: r.read_u32(what)?,
+        shape: r.read_u32(what)?,
+        half: r.read_f32_3(what)?,
+        mass: r.read_f32(what)?,
+        velocity: r.read_f32_3(what)?,
+        angular_velocity: r.read_f32_3(what)?,
+        friction: r.read_f32(what)?,
+        restitution: r.read_f32(what)?,
+        linear_damping: r.read_f32(what)?,
+        angular_damping: r.read_f32(what)?,
+    }
+}
+
+priv fn scene_core_push_force_field(mut b: std.bytes.Bytes, v: BaForceField) {
+    b.push_u32_le(v.kind)
+    bin_push_f32(mut b, v.strength)
+    scene_core_push_f32_3(mut b, v.direction)
+    scene_core_push_f32_3(mut b, v.origin)
+    bin_push_f32(mut b, v.noise_scale)
+    bin_push_f32(mut b, v.falloff)
+}
+
+priv fn scene_core_reader.read_force_field(mut r: scene_core_reader, what: str) -> BaForceField fails { FfiError } {
+    BaForceField {
+        kind: r.read_u32(what)?,
+        strength: r.read_f32(what)?,
+        direction: r.read_f32_3(what)?,
+        origin: r.read_f32_3(what)?,
+        noise_scale: r.read_f32(what)?,
+        falloff: r.read_f32(what)?,
+    }
+}
+
+priv fn scene_core_push_coupling(mut b: std.bytes.Bytes, v: BaSnowLiquidCoupling) {
+    b.push_u32_le(v.enabled)
+    bin_push_f32(mut b, v.momentum_transfer)
+    bin_push_f32(mut b, v.wet_rate)
+    bin_push_f32(mut b, v.melt_rate)
+    bin_push_f32(mut b, v.porosity_drag)
+    bin_push_f32(mut b, v.stain_absorption)
+    bin_push_f32(mut b, v.stain_wicking)
+    scene_core_push_f32_3(mut b, v.stain_color)
+    bin_push_f32(mut b, v.solid_threshold)
+    bin_push_f32(mut b, v.liquid_temp_c)
+    bin_push_f32(mut b, v.snow_temp_c)
+    bin_push_f32(mut b, v.thermal_conductance)
+}
+
+priv fn scene_core_reader.read_coupling(mut r: scene_core_reader, what: str) -> BaSnowLiquidCoupling fails { FfiError } {
+    BaSnowLiquidCoupling {
+        enabled: r.read_u32(what)?,
+        momentum_transfer: r.read_f32(what)?,
+        wet_rate: r.read_f32(what)?,
+        melt_rate: r.read_f32(what)?,
+        porosity_drag: r.read_f32(what)?,
+        stain_absorption: r.read_f32(what)?,
+        stain_wicking: r.read_f32(what)?,
+        stain_color: r.read_f32_3(what)?,
+        solid_threshold: r.read_f32(what)?,
+        liquid_temp_c: r.read_f32(what)?,
+        snow_temp_c: r.read_f32(what)?,
+        thermal_conductance: r.read_f32(what)?,
+    }
+}
+
+priv fn scene_core_push_liquid_options(mut b: std.bytes.Bytes, v: BaLiquidOptions) {
+    b.push_u32_le(v.abi_size)
+    b.push_u32_le(v.version)
+    b.push_u32_le(v.flags)
+    b.push_u32_le(v.boundary_closed_mask)
+    scene_core_push_f32_3(mut b, v.origin)
+    scene_core_push_f32_4(mut b, v.rotation_xyzw)
+    b.push_u32_le(v.sparse_ghost_bricks)
+    b.push_u32_le(v.sparse_sleep_frames)
+    bin_push_f32(mut b, v.sparse_sleep_speed)
+    scene_core_push_f32_3(mut b, v.window_anchor_offset)
+    b.push_u32_le(v.window_sponge_cells)
+    bin_push_f32(mut b, v.window_sponge_strength)
+    b.push_u32_le(v.nested_band_cells)
+    bin_push_f32(mut b, v.nested_relax_rate)
+    b.push_u32_le(v.nested_ppc)
+    b.push_u32_le(v.reserved)
+}
+
+priv fn scene_core_reader.read_liquid_options(mut r: scene_core_reader, what: str) -> BaLiquidOptions fails { FfiError } {
+    BaLiquidOptions {
+        abi_size: r.read_u32(what)?,
+        version: r.read_u32(what)?,
+        flags: r.read_u32(what)?,
+        boundary_closed_mask: r.read_u32(what)?,
+        origin: r.read_f32_3(what)?,
+        rotation_xyzw: r.read_f32_4(what)?,
+        sparse_ghost_bricks: r.read_u32(what)?,
+        sparse_sleep_frames: r.read_u32(what)?,
+        sparse_sleep_speed: r.read_f32(what)?,
+        window_anchor_offset: r.read_f32_3(what)?,
+        window_sponge_cells: r.read_u32(what)?,
+        window_sponge_strength: r.read_f32(what)?,
+        nested_band_cells: r.read_u32(what)?,
+        nested_relax_rate: r.read_f32(what)?,
+        nested_ppc: r.read_u32(what)?,
+        reserved: r.read_u32(what)?,
+    }
+}
+
+priv fn scene_core_push_snow_material(mut b: std.bytes.Bytes, v: BaSnowMaterial) {
+    bin_push_f32(mut b, v.density)
+    bin_push_f32(mut b, v.youngs)
+    bin_push_f32(mut b, v.poisson)
+    bin_push_f32(mut b, v.stiffening)
+    bin_push_f32(mut b, v.crush)
+    bin_push_f32(mut b, v.crush_hardening)
+    bin_push_f32(mut b, v.tensile)
+    bin_push_f32(mut b, v.cohesion)
+    bin_push_f32(mut b, v.strength_hardening)
+    bin_push_f32(mut b, v.friction_deg)
+    bin_push_f32(mut b, v.crack_opening)
+    bin_push_f32(mut b, v.crack_slip)
+    bin_push_f32(mut b, v.healing)
+    bin_push_f32(mut b, v.sinter_time)
+    bin_push_f32(mut b, v.residual)
+    bin_push_f32(mut b, v.displacement)
+    bin_push_f32(mut b, v.damping)
+    bin_push_f32(mut b, v.variation)
+    bin_push_f32(mut b, v.wetness)
+}
+
+priv fn scene_core_reader.read_snow_material(mut r: scene_core_reader, what: str) -> BaSnowMaterial fails { FfiError } {
+    BaSnowMaterial {
+        density: r.read_f32(what)?,
+        youngs: r.read_f32(what)?,
+        poisson: r.read_f32(what)?,
+        stiffening: r.read_f32(what)?,
+        crush: r.read_f32(what)?,
+        crush_hardening: r.read_f32(what)?,
+        tensile: r.read_f32(what)?,
+        cohesion: r.read_f32(what)?,
+        strength_hardening: r.read_f32(what)?,
+        friction_deg: r.read_f32(what)?,
+        crack_opening: r.read_f32(what)?,
+        crack_slip: r.read_f32(what)?,
+        healing: r.read_f32(what)?,
+        sinter_time: r.read_f32(what)?,
+        residual: r.read_f32(what)?,
+        displacement: r.read_f32(what)?,
+        damping: r.read_f32(what)?,
+        variation: r.read_f32(what)?,
+        wetness: r.read_f32(what)?,
+    }
+}
+
+priv fn scene_core_push_snow_config(mut b: std.bytes.Bytes, v: BaSnowConfig) {
+    bin_push_f32(mut b, v.cell)
+    bin_push_f32(mut b, v.fps)
+    scene_core_push_f32_3(mut b, v.min)
+    scene_core_push_f32_3(mut b, v.max)
+    scene_core_push_f32_3(mut b, v.gravity)
+    b.push_u32_le(v.substeps)
+    bin_push_f32(mut b, v.courant)
+    bin_push_f32(mut b, v.rest_speed)
+    b.push_u32_le(v.rest_frames)
+    b.push_u32_le(v.measure_contact)
+    b.push_u32_le(v.last_frame)
+}
+
+priv fn scene_core_reader.read_snow_config(mut r: scene_core_reader, what: str) -> BaSnowConfig fails { FfiError } {
+    BaSnowConfig {
+        cell: r.read_f32(what)?,
+        fps: r.read_f32(what)?,
+        min: r.read_f32_3(what)?,
+        max: r.read_f32_3(what)?,
+        gravity: r.read_f32_3(what)?,
+        substeps: r.read_u32(what)?,
+        courant: r.read_f32(what)?,
+        rest_speed: r.read_f32(what)?,
+        rest_frames: r.read_u32(what)?,
+        measure_contact: r.read_u32(what)?,
+        last_frame: r.read_u32(what)?,
+    }
+}
+
+priv fn scene_core_push_snow_look(mut b: std.bytes.Bytes, v: BaSnowLook) {
+    b.push_u32_le(v.snow_material)
+    b.push_u32_le(v.flake_material)
+    b.push_u32_le(v.powder_material)
+    b.push_u32_le(v.show_powder_mesh)
+    bin_push_f32(mut b, v.mist_density)
+    bin_push_f32(mut b, v.mist_cell)
+}
+
+priv fn scene_core_reader.read_snow_look(mut r: scene_core_reader, what: str) -> BaSnowLook fails { FfiError } {
+    BaSnowLook {
+        snow_material: r.read_u32(what)?,
+        flake_material: r.read_u32(what)?,
+        powder_material: r.read_u32(what)?,
+        show_powder_mesh: r.read_u32(what)?,
+        mist_density: r.read_f32(what)?,
+        mist_cell: r.read_f32(what)?,
+    }
+}
+
+priv fn scene_core_push_snow_stats(mut b: std.bytes.Bytes, v: BaSnowStats) {
+    b.push_u32_le(v.frame)
+    b.push_u32_le(v.substeps)
+    b.push_u32_le(v.sorts)
+    b.push_u32_le(v.particles)
+    b.push_u32_le(v.active)
+    b.push_u32_le(v.blocks)
+    b.push_u32_le(v.active_blocks)
+    b.push_u32_le(v.grid_blocks)
+    b.push_u32_le(v.escaped)
+    b.push_u32_le(v.limited)
+    bin_push_f32(mut b, v.max_speed)
+}
+
+priv fn scene_core_reader.read_snow_stats(mut r: scene_core_reader, what: str) -> BaSnowStats fails { FfiError } {
+    BaSnowStats {
+        frame: r.read_u32(what)?,
+        substeps: r.read_u32(what)?,
+        sorts: r.read_u32(what)?,
+        particles: r.read_u32(what)?,
+        active: r.read_u32(what)?,
+        blocks: r.read_u32(what)?,
+        active_blocks: r.read_u32(what)?,
+        grid_blocks: r.read_u32(what)?,
+        escaped: r.read_u32(what)?,
+        limited: r.read_u32(what)?,
+        max_speed: r.read_f32(what)?,
+    }
+}
+
+priv fn scene_core_push_garment_config(mut b: std.bytes.Bytes, v: BaGarmentConfig) {
+    b.push_u32_le(v.struct_size)
+    bin_push_f32(mut b, v.fps)
+    scene_core_push_f32_3(mut b, v.gravity)
+    bin_push_f32(mut b, v.air_density)
+    bin_push_f32(mut b, v.damping)
+    b.push_u32_le(v.substeps)
+    b.push_u32_le(v.self_collision)
+    b.push_u32_le(v.settle_frames)
+    b.push_u32_le(v.last_frame)
+    b.push_u32_le(v.timeout_ms)
+}
+
+priv fn scene_core_reader.read_garment_config(mut r: scene_core_reader, what: str) -> BaGarmentConfig fails { FfiError } {
+    BaGarmentConfig {
+        struct_size: r.read_u32(what)?,
+        fps: r.read_f32(what)?,
+        gravity: r.read_f32_3(what)?,
+        air_density: r.read_f32(what)?,
+        damping: r.read_f32(what)?,
+        substeps: r.read_u32(what)?,
+        self_collision: r.read_u32(what)?,
+        settle_frames: r.read_u32(what)?,
+        last_frame: r.read_u32(what)?,
+        timeout_ms: r.read_u32(what)?,
+    }
+}
+
+priv fn scene_core_push_garment_stats(mut b: std.bytes.Bytes, v: BaGarmentStats) {
+    b.push_u32_le(v.frame)
+    b.push_u32_le(v.vertices)
+    b.push_u32_le(v.triangles)
+    b.push_u32_le(v.solved)
+    b.push_u32_le(v.loaded)
+    b.push_u32_le(v.damaged)
+    b.push_u32_le(v.crossings)
+    b.push_u32_le(v.inside)
+    bin_push_f32(mut b, v.warp[0u64])
+    bin_push_f32(mut b, v.warp[1u64])
+    bin_push_f32(mut b, v.weft[0u64])
+    bin_push_f32(mut b, v.weft[1u64])
+    bin_push_f32(mut b, v.solve_ms)
+}
+
+priv fn scene_core_reader.read_garment_stats(mut r: scene_core_reader, what: str) -> BaGarmentStats fails { FfiError } {
+    let frame = r.read_u32(what)?
+    let vertices = r.read_u32(what)?
+    let triangles = r.read_u32(what)?
+    let solved = r.read_u32(what)?
+    let loaded = r.read_u32(what)?
+    let damaged = r.read_u32(what)?
+    let crossings = r.read_u32(what)?
+    let inside = r.read_u32(what)?
+    let w0 = r.read_f32(what)?
+    let w1 = r.read_f32(what)?
+    let f0 = r.read_f32(what)?
+    let f1 = r.read_f32(what)?
+    let solve_ms = r.read_f32(what)?
+    BaGarmentStats {
+        frame: frame,
+        vertices: vertices,
+        triangles: triangles,
+        solved: solved,
+        loaded: loaded,
+        damaged: damaged,
+        crossings: crossings,
+        inside: inside,
+        warp: [w0, w1],
+        weft: [f0, f1],
+        solve_ms: solve_ms,
+    }
+}
+
+priv fn scene_core_push_smoke(mut b: std.bytes.Bytes, v: BaSmoke) {
+    scene_core_push_f32_3(mut b, v.min)
+    scene_core_push_f32_3(mut b, v.max)
+    for i in 0u64..3u64 { b.push_u32_le(v.grid[i]) }
+    bin_push_f32(mut b, v.fps)
+    scene_core_push_f32_3(mut b, v.center)
+    bin_push_f32(mut b, v.radius)
+    b.push_u32_le(v.first)
+    b.push_u32_le(v.last)
+    bin_push_f32(mut b, v.density)
+    bin_push_f32(mut b, v.temperature_k)
+    bin_push_f32(mut b, v.speed)
+    bin_push_f32(mut b, v.emission_rate)
+    scene_core_push_f32_3(mut b, v.color)
+    bin_push_f32(mut b, v.density_scale)
+    bin_push_f32(mut b, v.anisotropy)
+    bin_push_f32(mut b, v.threshold)
+}
+
+priv fn scene_core_reader.read_smoke(mut r: scene_core_reader, what: str) -> BaSmoke fails { FfiError } {
+    let min = r.read_f32_3(what)?
+    let max = r.read_f32_3(what)?
+    let grid: [u32; 3] = [r.read_u32(what)?, r.read_u32(what)?, r.read_u32(what)?]
+    let fps = r.read_f32(what)?
+    let center = r.read_f32_3(what)?
+    let radius = r.read_f32(what)?
+    let first = r.read_u32(what)?
+    let last = r.read_u32(what)?
+    let density = r.read_f32(what)?
+    let temperature_k = r.read_f32(what)?
+    let speed = r.read_f32(what)?
+    let emission_rate = r.read_f32(what)?
+    let color = r.read_f32_3(what)?
+    let density_scale = r.read_f32(what)?
+    let anisotropy = r.read_f32(what)?
+    let threshold = r.read_f32(what)?
+    BaSmoke {
+        min: min,
+        max: max,
+        grid: grid,
+        fps: fps,
+        center: center,
+        radius: radius,
+        first: first,
+        last: last,
+        density: density,
+        temperature_k: temperature_k,
+        speed: speed,
+        emission_rate: emission_rate,
+        color: color,
+        density_scale: density_scale,
+        anisotropy: anisotropy,
+        threshold: threshold,
+    }
+}
+
+priv fn scene_core_push_gas_emitter(mut b: std.bytes.Bytes, v: BaGasEmitter) {
+    b.push_u32_le(v.shape)
+    scene_core_push_f32_3(mut b, v.center)
+    scene_core_push_f32_3(mut b, v.size)
+    bin_push_f32(mut b, v.density)
+    bin_push_f32(mut b, v.temperature_k)
+    bin_push_f32(mut b, v.fuel)
+    bin_push_f32(mut b, v.speed)
+    bin_push_f32(mut b, v.emission_rate)
+    b.push_u32_le(v.start_frame)
+    b.push_u32_le(v.end_frame)
+}
+
+priv fn scene_core_reader.read_gas_emitter(mut r: scene_core_reader, what: str) -> BaGasEmitter fails { FfiError } {
+    BaGasEmitter {
+        shape: r.read_u32(what)?,
+        center: r.read_f32_3(what)?,
+        size: r.read_f32_3(what)?,
+        density: r.read_f32(what)?,
+        temperature_k: r.read_f32(what)?,
+        fuel: r.read_f32(what)?,
+        speed: r.read_f32(what)?,
+        emission_rate: r.read_f32(what)?,
+        start_frame: r.read_u32(what)?,
+        end_frame: r.read_u32(what)?,
+    }
+}
+
+priv fn scene_core_push_actor_bake_info(mut b: std.bytes.Bytes, v: BaActorBakeInfo) {
+    b.push_u32_le(v.baked)
+    b.push_u32_le(v.current)
+    bin_push_i32(mut b, v.first)
+    bin_push_i32(mut b, v.last)
+    b.push_u32_le(v.parts)
+    b.push_u32_le(v.reserved)
+    b.push_u64_le(v.bytes)
+}
+
+priv fn scene_core_reader.read_actor_bake_info(mut r: scene_core_reader, what: str) -> BaActorBakeInfo fails { FfiError } {
+    BaActorBakeInfo {
+        baked: r.read_u32(what)?,
+        current: r.read_u32(what)?,
+        first: r.read_i32(what)?,
+        last: r.read_i32(what)?,
+        parts: r.read_u32(what)?,
+        reserved: r.read_u32(what)?,
+        bytes: r.read_u64(what)?,
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Model struct codecs
+// ---------------------------------------------------------------------------
+
+priv fn scene_core_push_u32_f32_pairs(mut b: std.bytes.Bytes, items: [(u32, f32)]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        b.push_u32_le(items[i].0)
+        bin_push_f32(mut b, items[i].1)
+    }
+}
+
+priv fn scene_core_reader.read_u32_f32_pairs(mut r: scene_core_reader, what: str) -> Vec<(u32, f32)> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<(u32, f32)>()
+    for _ in 0u64..n {
+        let a = r.read_u32(what)?
+        let f = r.read_f32(what)?
+        out.push((a, f))
+    }
+    out
+}
+
+priv fn scene_core_push_u32_u32_pairs(mut b: std.bytes.Bytes, items: [(u32, u32)]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        b.push_u32_le(items[i].0)
+        b.push_u32_le(items[i].1)
+    }
+}
+
+priv fn scene_core_reader.read_u32_u32_pairs(mut r: scene_core_reader, what: str) -> Vec<(u32, u32)> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<(u32, u32)>()
+    for _ in 0u64..n {
+        let a = r.read_u32(what)?
+        let f = r.read_u32(what)?
+        out.push((a, f))
+    }
+    out
+}
+
+priv fn scene_core_push_u32_f32x3_pairs(mut b: std.bytes.Bytes, items: [(u32, [f32; 3])]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        b.push_u32_le(items[i].0)
+        scene_core_push_f32_3(mut b, items[i].1)
+    }
+}
+
+priv fn scene_core_reader.read_u32_f32x3_pairs(mut r: scene_core_reader, what: str) -> Vec<(u32, [f32; 3])> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<(u32, [f32; 3])>()
+    for _ in 0u64..n {
+        let a = r.read_u32(what)?
+        let v = r.read_f32_3(what)?
+        out.push((a, v))
+    }
+    out
+}
+
+priv fn scene_core_push_u32_atlas_pairs(mut b: std.bytes.Bytes, items: [(u32, [f32; 4], Option<[f32; 3]>)]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        b.push_u32_le(items[i].0)
+        scene_core_push_f32_4(mut b, items[i].1)
+        match items[i].2 {
+            .Some(v) => {
+                b.push_byte(1u8)
+                scene_core_push_f32_3(mut b, v)
+            },
+            .None => b.push_byte(0u8),
+        }
+    }
+}
+
+priv fn scene_core_reader.read_u32_atlas_pairs(mut r: scene_core_reader, what: str) -> Vec<(u32, [f32; 4], Option<[f32; 3]>)> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<(u32, [f32; 4], Option<[f32; 3]>)>()
+    for _ in 0u64..n {
+        let a = r.read_u32(what)?
+        let q = r.read_f32_4(what)?
+        let tag = r.read_u8(what)?
+        let loc: Option<[f32; 3]> = if tag == 0u8 {
+            .None
+        } else if tag == 1u8 {
+            .Some(r.read_f32_3(what)?)
+        } else {
+            fail err_invalid("invalid option tag in $what")
+        }
+        out.push((a, q, loc))
+    }
+    out
+}
+
+priv fn scene_core_push_u32_f32_map_payload(mut b: std.bytes.Bytes, items: [(u32, f32)]) fails { FfiError } {
+    scene_core_push_u32_f32_pairs(mut b, items)?
+}
+
+priv fn scene_core_push_uv_layer(mut b: std.bytes.Bytes, v: UvLayer) fails { FfiError } {
+    bin_push_lp_str(mut b, v.name)?
+    scene_core_push_f32x2_vec(mut b, v.uvs.view_of())?
+}
+
+priv fn scene_core_reader.read_uv_layer(mut r: scene_core_reader, what: str) -> UvLayer fails { FfiError } {
+    let name = r.read_str(what)?
+    let uvs = r.read_f32x2_vec(what)?
+    UvLayer { name: name, uvs: uvs }
+}
+
+priv fn scene_core_push_mesh_attr(mut b: std.bytes.Bytes, v: MeshAttr) fails { FfiError } {
+    bin_push_lp_str(mut b, v.name)?
+    b.push_u32_le(v.domain)
+    b.push_u32_le(v.width)
+    b.push_u32_le(v.data_type)
+    scene_core_push_f32_vec(mut b, v.floats.view_of())?
+    scene_core_push_i32_vec(mut b, v.ints.view_of())?
+}
+
+priv fn scene_core_reader.read_mesh_attr(mut r: scene_core_reader, what: str) -> MeshAttr fails { FfiError } {
+    let name = r.read_str(what)?
+    let domain = r.read_u32(what)?
+    let width = r.read_u32(what)?
+    let data_type = r.read_u32(what)?
+    let floats = r.read_f32_vec(what)?
+    let ints = r.read_i32_vec(what)?
+    MeshAttr { name: name, domain: domain, width: width, data_type: data_type, floats: floats, ints: ints }
+}
+
+priv fn scene_core_push_shape_key(mut b: std.bytes.Bytes, v: ShapeKey) fails { FfiError } {
+    bin_push_lp_str(mut b, v.name)?
+    scene_core_push_f32x3_vec(mut b, v.positions.view_of())?
+    bin_push_f32(mut b, v.weight)
+    scene_core_push_u32_f32_pairs(mut b, v.keys.view_of())?
+}
+
+priv fn scene_core_reader.read_shape_key(mut r: scene_core_reader, what: str) -> ShapeKey fails { FfiError } {
+    let name = r.read_str(what)?
+    let positions = r.read_f32x3_vec(what)?
+    let weight = r.read_f32(what)?
+    let keys = r.read_u32_f32_pairs(what)?
+    ShapeKey { name: name, positions: positions, weight: weight, keys: keys }
+}
+
+priv fn scene_core_push_vertex_group(mut b: std.bytes.Bytes, v: VertexGroup) fails { FfiError } {
+    bin_push_lp_str(mut b, v.name)?
+    scene_core_push_u32_f32_pairs(mut b, v.weights.view_of())?
+}
+
+priv fn scene_core_reader.read_vertex_group(mut r: scene_core_reader, what: str) -> VertexGroup fails { FfiError } {
+    let name = r.read_str(what)?
+    let weights = r.read_u32_f32_pairs(what)?
+    VertexGroup { name: name, weights: weights }
+}
+
+priv fn scene_core_push_mesh_data(mut b: std.bytes.Bytes, v: MeshData) fails { FfiError } {
+    b.push_u32_le(v.id)
+    bin_push_lp_str(mut b, v.name)?
+    scene_core_push_f32x3_vec(mut b, v.positions.view_of())?
+    scene_core_push_u32_vec(mut b, v.indices.view_of())?
+    scene_core_push_len(mut b, v.edges.len())?
+    for i in 0u64..v.edges.len() {
+        bin_push_i32(mut b, v.edges[i][0u64])
+        bin_push_i32(mut b, v.edges[i][1u64])
+    }
+    scene_core_push_f32x3_vec(mut b, v.normals.view_of())?
+    scene_core_push_f32x3_vec(mut b, v.velocities.view_of())?
+    scene_core_push_len(mut b, v.uv_layers.len())?
+    for i in 0u64..v.uv_layers.len() {
+        scene_core_push_uv_layer(mut b, v.uv_layers[i].clone())?
+    }
+    b.push_u32_le(v.active_uv)
+    b.push_u32_le(v.render_uv)
+    scene_core_push_u32_vec(mut b, v.material_indices.view_of())?
+    scene_core_push_bool_vec(mut b, v.sharp_faces.view_of())?
+    scene_core_push_bool_vec(mut b, v.sharp_edges.view_of())?
+    scene_core_push_f32_vec(mut b, v.edge_creases.view_of())?
+    bin_push_f32(mut b, v.smooth_angle_deg)
+    scene_core_push_len(mut b, v.attrs.len())?
+    for i in 0u64..v.attrs.len() {
+        scene_core_push_mesh_attr(mut b, v.attrs[i].clone())?
+    }
+    scene_core_push_len(mut b, v.shape_keys.len())?
+    for i in 0u64..v.shape_keys.len() {
+        scene_core_push_shape_key(mut b, v.shape_keys[i].clone())?
+    }
+    scene_core_push_len(mut b, v.vertex_groups.len())?
+    for i in 0u64..v.vertex_groups.len() {
+        scene_core_push_vertex_group(mut b, v.vertex_groups[i].clone())?
+    }
+    scene_core_push_bool(mut b, v.use_fake_user)
+    scene_core_push_bool(mut b, v.is_linked)
+    scene_core_push_idprops(mut b, v.idprops.clone())?
+    b.push_u32_le(v.users)
+    scene_core_push_u32_vec(mut b, v.face_offsets.view_of())?
+    scene_core_push_u32_vec(mut b, v.corner_verts.view_of())?
+}
+
+priv fn scene_core_reader.read_mesh_data(mut r: scene_core_reader, what: str) -> MeshData fails { FfiError } {
+    let id = r.read_u32(what)?
+    let name = r.read_str(what)?
+    let positions = r.read_f32x3_vec(what)?
+    let indices = r.read_u32_vec(what)?
+    let n_edges = r.read_count(what)?
+    let edges = Vec.new<[i32; 2]>()
+    for _ in 0u64..n_edges {
+        let a = r.read_i32(what)?
+        let b = r.read_i32(what)?
+        edges.push([a, b])
+    }
+    let normals = r.read_f32x3_vec(what)?
+    let velocities = r.read_f32x3_vec(what)?
+    let n_uv = r.read_count(what)?
+    let uv_layers = Vec.new<UvLayer>()
+    for _ in 0u64..n_uv { uv_layers.push(r.read_uv_layer(what)?) }
+    let active_uv = r.read_u32(what)?
+    let render_uv = r.read_u32(what)?
+    let material_indices = r.read_u32_vec(what)?
+    let sharp_faces = r.read_bool_vec(what)?
+    let sharp_edges = r.read_bool_vec(what)?
+    let edge_creases = r.read_f32_vec(what)?
+    let smooth_angle_deg = r.read_f32(what)?
+    let n_attrs = r.read_count(what)?
+    let attrs = Vec.new<MeshAttr>()
+    for _ in 0u64..n_attrs { attrs.push(r.read_mesh_attr(what)?) }
+    let n_keys = r.read_count(what)?
+    let shape_keys = Vec.new<ShapeKey>()
+    for _ in 0u64..n_keys { shape_keys.push(r.read_shape_key(what)?) }
+    let n_vg = r.read_count(what)?
+    let vertex_groups = Vec.new<VertexGroup>()
+    for _ in 0u64..n_vg { vertex_groups.push(r.read_vertex_group(what)?) }
+    let use_fake_user = r.read_bool(what)?
+    let is_linked = r.read_bool(what)?
+    let idprops = r.read_idprops(what)?
+    let users = r.read_u32(what)?
+    let face_offsets = r.read_u32_vec(what)?
+    let corner_verts = r.read_u32_vec(what)?
+    MeshData {
+        id: id,
+        name: name,
+        positions: positions,
+        indices: indices,
+        edges: edges,
+        normals: normals,
+        velocities: velocities,
+        uv_layers: uv_layers,
+        active_uv: active_uv,
+        render_uv: render_uv,
+        material_indices: material_indices,
+        sharp_faces: sharp_faces,
+        sharp_edges: sharp_edges,
+        edge_creases: edge_creases,
+        smooth_angle_deg: smooth_angle_deg,
+        attrs: attrs,
+        shape_keys: shape_keys,
+        vertex_groups: vertex_groups,
+        use_fake_user: use_fake_user,
+        is_linked: is_linked,
+        idprops: idprops,
+        users: users,
+        face_offsets: face_offsets,
+        corner_verts: corner_verts,
+    }
+}
+
+priv fn scene_core_push_curve_data(mut b: std.bytes.Bytes, v: CurveData) fails { FfiError } {
+    b.push_u32_le(v.id)
+    bin_push_lp_str(mut b, v.name)?
+    scene_core_push_f32x3_vec(mut b, v.points.view_of())?
+    scene_core_push_f32_vec(mut b, v.radii.view_of())?
+    scene_core_push_u32_vec(mut b, v.offsets.view_of())?
+    b.push_u32_le(v.material)
+    b.push_u32_le(v.kind)
+    scene_core_push_bool(mut b, v.cyclic)
+    bin_push_f32(mut b, v.bevel_depth)
+    b.push_u32_le(v.bevel_resolution)
+    scene_core_push_len(mut b, v.attrs.len())?
+    for i in 0u64..v.attrs.len() { scene_core_push_mesh_attr(mut b, v.attrs[i].clone())? }
+    let entries = v.frames.clone().into_entries()
+    entries.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    scene_core_push_len(mut b, entries.len())?
+    for pair in entries {
+        b.push_u32_le(pair.0)
+        scene_core_push_f32x3_vec(mut b, pair.1.view_of())?
+    }
+    scene_core_push_idprops(mut b, v.idprops.clone())?
+}
+
+priv fn scene_core_reader.read_curve_data(mut r: scene_core_reader, what: str) -> CurveData fails { FfiError } {
+    let id = r.read_u32(what)?
+    let name = r.read_str(what)?
+    let points = r.read_f32x3_vec(what)?
+    let radii = r.read_f32_vec(what)?
+    let offsets = r.read_u32_vec(what)?
+    let material = r.read_u32(what)?
+    let kind = r.read_u32(what)?
+    let cyclic = r.read_bool(what)?
+    let bevel_depth = r.read_f32(what)?
+    let bevel_resolution = r.read_u32(what)?
+    let n_attrs = r.read_count(what)?
+    let attrs = Vec.new<MeshAttr>()
+    for _ in 0u64..n_attrs { attrs.push(r.read_mesh_attr(what)?) }
+    let n_frames = r.read_count(what)?
+    let frames = Map.new<u32, Vec<[f32; 3]>>()
+    for _ in 0u64..n_frames {
+        let k = r.read_u32(what)?
+        let pts = r.read_f32x3_vec(what)?
+        frames.insert(k, pts)
+    }
+    let idprops = r.read_idprops(what)?
+    CurveData {
+        id: id,
+        name: name,
+        points: points,
+        radii: radii,
+        offsets: offsets,
+        material: material,
+        kind: kind,
+        cyclic: cyclic,
+        bevel_depth: bevel_depth,
+        bevel_resolution: bevel_resolution,
+        attrs: attrs,
+        frames: frames,
+        idprops: idprops,
+    }
+}
+
+priv fn scene_core_push_f32x12_vec(mut b: std.bytes.Bytes, items: [[f32; 12]]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        for k in 0u64..12u64 { bin_push_f32(mut b, items[i][k]) }
+    }
+}
+
+priv fn scene_core_reader.read_f32x12_vec(mut r: scene_core_reader, what: str) -> Vec<[f32; 12]> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<[f32; 12]>()
+    for _ in 0u64..n {
+        let v: [f32; 12] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        for k in 0u64..12u64 { v[k] = r.read_f32(what)? }
+        out.push(v)
+    }
+    out
+}
+
+priv fn scene_core_push_pointcloud_data(mut b: std.bytes.Bytes, v: PointCloudData) fails { FfiError } {
+    b.push_u32_le(v.id)
+    bin_push_lp_str(mut b, v.name)?
+    scene_core_push_f32x3_vec(mut b, v.positions.view_of())?
+    scene_core_push_f32_vec(mut b, v.radii.view_of())?
+    scene_core_push_f32x12_vec(mut b, v.instance_transforms.view_of())?
+    scene_core_push_u32_vec(mut b, v.instance_ids.view_of())?
+    scene_core_push_opt_str(mut b, v.instance_proto)?
+    scene_core_push_opt_str(mut b, v.instance_mesh)?
+    scene_core_push_u32_vec(mut b, v.materials.view_of())?
+    scene_core_push_len(mut b, v.attrs.len())?
+    for i in 0u64..v.attrs.len() { scene_core_push_mesh_attr(mut b, v.attrs[i].clone())? }
+    scene_core_push_idprops(mut b, v.idprops.clone())?
+    b.push_u32_le(v.users)
+}
+
+priv fn scene_core_reader.read_pointcloud_data(mut r: scene_core_reader, what: str) -> PointCloudData fails { FfiError } {
+    let id = r.read_u32(what)?
+    let name = r.read_str(what)?
+    let positions = r.read_f32x3_vec(what)?
+    let radii = r.read_f32_vec(what)?
+    let instance_transforms = r.read_f32x12_vec(what)?
+    let instance_ids = r.read_u32_vec(what)?
+    let instance_proto = r.read_opt_str(what)?
+    let instance_mesh = r.read_opt_str(what)?
+    let materials = r.read_u32_vec(what)?
+    let n_attrs = r.read_count(what)?
+    let attrs = Vec.new<MeshAttr>()
+    for _ in 0u64..n_attrs { attrs.push(r.read_mesh_attr(what)?) }
+    let idprops = r.read_idprops(what)?
+    let users = r.read_u32(what)?
+    PointCloudData {
+        id: id,
+        name: name,
+        positions: positions,
+        radii: radii,
+        instance_transforms: instance_transforms,
+        instance_ids: instance_ids,
+        instance_proto: instance_proto,
+        instance_mesh: instance_mesh,
+        materials: materials,
+        attrs: attrs,
+        idprops: idprops,
+        users: users,
+    }
+}
+
+priv fn scene_core_push_ramp_stops(mut b: std.bytes.Bytes, items: [(f32, [f32; 4])]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        bin_push_f32(mut b, items[i].0)
+        scene_core_push_f32_4(mut b, items[i].1)
+    }
+}
+
+priv fn scene_core_reader.read_ramp_stops(mut r: scene_core_reader, what: str) -> Vec<(f32, [f32; 4])> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<(f32, [f32; 4])>()
+    for _ in 0u64..n {
+        let p = r.read_f32(what)?
+        let c = r.read_f32_4(what)?
+        out.push((p, c))
+    }
+    out
+}
+
+priv fn scene_core_push_shader_val(mut b: std.bytes.Bytes, v: ShaderVal) fails { FfiError } {
+    match v {
+        .F32 { v: inner } => {
+            b.push_byte(0u8)
+            bin_push_f32(mut b, inner)
+        },
+        .I32 { v: inner } => {
+            b.push_byte(1u8)
+            bin_push_i32(mut b, inner)
+        },
+        .Bool { v: inner } => {
+            b.push_byte(2u8)
+            scene_core_push_bool(mut b, inner)
+        },
+        .Vec3 { v: inner } => {
+            b.push_byte(3u8)
+            scene_core_push_f32_3(mut b, inner)
+        },
+        .Vec4 { v: inner } => {
+            b.push_byte(4u8)
+            scene_core_push_f32_4(mut b, inner)
+        },
+        .Str { v: inner } => {
+            b.push_byte(5u8)
+            bin_push_lp_str(mut b, inner)?
+        },
+        .ImagePath { path } => {
+            b.push_byte(6u8)
+            bin_push_lp_str(mut b, path)?
+        },
+        .ImageId { id } => {
+            b.push_byte(7u8)
+            b.push_u32_le(id)
+        },
+        .Ramp { stops } => {
+            b.push_byte(8u8)
+            scene_core_push_ramp_stops_guard(mut b, stops.view_of())?
+        },
+    }
+}
+
+priv fn scene_core_push_ramp_stops_guard(mut b: std.bytes.Bytes, items: [(f32, [f32; 4])]) fails { FfiError } {
+    scene_core_push_ramp_stops(mut b, items)?
+}
+
+priv fn scene_core_reader.read_shader_val(mut r: scene_core_reader, what: str) -> ShaderVal fails { FfiError } {
+    let tag = r.read_u8(what)?
+    match tag {
+        0u8 => .F32 { v: r.read_f32(what)? },
+        1u8 => .I32 { v: r.read_i32(what)? },
+        2u8 => .Bool { v: r.read_bool(what)? },
+        3u8 => .Vec3 { v: r.read_f32_3(what)? },
+        4u8 => .Vec4 { v: r.read_f32_4(what)? },
+        5u8 => .Str { v: r.read_str(what)? },
+        6u8 => .ImagePath { path: r.read_str(what)? },
+        7u8 => .ImageId { id: r.read_u32(what)? },
+        8u8 => .Ramp { stops: r.read_ramp_stops(what)? },
+        _ => fail err_invalid("unknown shader value tag in $what"),
+    }
+}
+
+priv fn scene_core_push_shader_params(mut b: std.bytes.Bytes, move m: Map<str, ShaderVal>) fails { FfiError } {
+    let entries = m.into_entries()
+    entries.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    scene_core_push_len(mut b, entries.len())?
+    for pair in entries {
+        bin_push_lp_str(mut b, pair.0)?
+        scene_core_push_shader_val(mut b, pair.1)?
+    }
+}
+
+priv fn scene_core_reader.read_shader_params(mut r: scene_core_reader, what: str) -> Map<str, ShaderVal> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Map.new<str, ShaderVal>()
+    for _ in 0u64..n {
+        let k = r.read_str(what)?
+        let v = r.read_shader_val(what)?
+        out.insert(k, v)
+    }
+    out
+}
+
+priv fn scene_core_push_shader_node(mut b: std.bytes.Bytes, v: ShaderNode) fails { FfiError } {
+    b.push_u32_le(v.id)
+    bin_push_lp_str(mut b, v.node_type)?
+    bin_push_lp_str(mut b, v.label)?
+    scene_core_push_shader_params(mut b, v.params.clone())?
+}
+
+priv fn scene_core_reader.read_shader_node(mut r: scene_core_reader, what: str) -> ShaderNode fails { FfiError } {
+    let id = r.read_u32(what)?
+    let node_type = r.read_str(what)?
+    let label = r.read_str(what)?
+    let params = r.read_shader_params(what)?
+    ShaderNode { id: id, node_type: node_type, label: label, params: params }
+}
+
+priv fn scene_core_push_shader_link(mut b: std.bytes.Bytes, v: ShaderLink) fails { FfiError } {
+    b.push_u32_le(v.src_node)
+    bin_push_lp_str(mut b, v.src_output)?
+    b.push_u32_le(v.dst_node)
+    bin_push_lp_str(mut b, v.dst_input)?
+}
+
+priv fn scene_core_reader.read_shader_link(mut r: scene_core_reader, what: str) -> ShaderLink fails { FfiError } {
+    let src_node = r.read_u32(what)?
+    let src_output = r.read_str(what)?
+    let dst_node = r.read_u32(what)?
+    let dst_input = r.read_str(what)?
+    ShaderLink { src_node: src_node, src_output: src_output, dst_node: dst_node, dst_input: dst_input }
+}
+
+priv fn scene_core_push_material_graph(mut b: std.bytes.Bytes, v: MaterialGraph) fails { FfiError } {
+    b.push_u32_le(v.next_node_id)
+    scene_core_push_len(mut b, v.nodes.len())?
+    for i in 0u64..v.nodes.len() { scene_core_push_shader_node(mut b, v.nodes[i].clone())? }
+    scene_core_push_len(mut b, v.links.len())?
+    for i in 0u64..v.links.len() { scene_core_push_shader_link(mut b, v.links[i])? }
+    scene_core_push_opt_str_map(mut b, v.surface_out)?
+    scene_core_push_opt_str_map(mut b, v.volume_out)?
+    scene_core_push_opt_str_map(mut b, v.displacement_out)?
+}
+
+priv fn scene_core_reader.read_material_graph(mut r: scene_core_reader, what: str) -> MaterialGraph fails { FfiError } {
+    let next_node_id = r.read_u32(what)?
+    let n_nodes = r.read_count(what)?
+    let nodes = Vec.new<ShaderNode>()
+    for _ in 0u64..n_nodes { nodes.push(r.read_shader_node(what)?) }
+    let n_links = r.read_count(what)?
+    let links = Vec.new<ShaderLink>()
+    for _ in 0u64..n_links { links.push(r.read_shader_link(what)?) }
+    let surface_out = r.read_opt_str_map(what)?
+    let volume_out = r.read_opt_str_map(what)?
+    let displacement_out = r.read_opt_str_map(what)?
+    MaterialGraph {
+        next_node_id: next_node_id,
+        nodes: nodes,
+        links: links,
+        surface_out: surface_out,
+        volume_out: volume_out,
+        displacement_out: displacement_out,
+    }
+}
+
+priv fn scene_core_push_optics_meta(mut b: std.bytes.Bytes, v: OpticsMatMeta) fails { FfiError } {
+    scene_core_push_f32_3(mut b, v.absorption)
+    scene_core_push_f32_3(mut b, v.scatter)
+    bin_push_f32(mut b, v.anisotropy)
+    scene_core_push_ramp_stops(mut b, v.ramp_stops.view_of())?
+}
+
+priv fn scene_core_reader.read_optics_meta(mut r: scene_core_reader, what: str) -> OpticsMatMeta fails { FfiError } {
+    let absorption = r.read_f32_3(what)?
+    let scatter = r.read_f32_3(what)?
+    let anisotropy = r.read_f32(what)?
+    let ramp_stops = r.read_ramp_stops(what)?
+    OpticsMatMeta { absorption: absorption, scatter: scatter, anisotropy: anisotropy, ramp_stops: ramp_stops }
+}
+
+priv fn scene_core_push_map_slot(mut b: std.bytes.Bytes, v: MaterialMapSlot) fails { FfiError } {
+    b.push_u32_le(v.channel)
+    scene_core_push_opt_str(mut b, v.path)?
+    scene_core_push_opt_u32(mut b, v.image_id)
+    bin_push_f32(mut b, v.strength)
+}
+
+priv fn scene_core_reader.read_map_slot(mut r: scene_core_reader, what: str) -> MaterialMapSlot fails { FfiError } {
+    let channel = r.read_u32(what)?
+    let path = r.read_opt_str(what)?
+    let image_id = r.read_opt_u32(what)?
+    let strength = r.read_f32(what)?
+    MaterialMapSlot { channel: channel, path: path, image_id: image_id, strength: strength }
+}
+
+priv fn scene_core_push_material_data(mut b: std.bytes.Bytes, v: MaterialData) fails { FfiError } {
+    b.push_u32_le(v.id)
+    bin_push_lp_str(mut b, v.name)?
+    scene_core_push_f32_4(mut b, v.base_color)
+    bin_push_f32(mut b, v.metallic)
+    bin_push_f32(mut b, v.roughness)
+    bin_push_f32(mut b, v.ior)
+    bin_push_f32(mut b, v.specular)
+    bin_push_f32(mut b, v.coat)
+    bin_push_f32(mut b, v.coat_roughness)
+    bin_push_f32(mut b, v.transmission)
+    bin_push_f32(mut b, v.sss)
+    bin_push_f32(mut b, v.sss_scale)
+    scene_core_push_f32_3(mut b, v.sss_radius)
+    bin_push_f32(mut b, v.aniso)
+    bin_push_f32(mut b, v.alpha)
+    bin_push_f32(mut b, v.sheen)
+    bin_push_f32(mut b, v.sheen_roughness)
+    scene_core_push_f32_3(mut b, v.emission)
+    bin_push_f32(mut b, v.emission_strength)
+    scene_core_push_f32_3(mut b, v.volume_absorption_color)
+    bin_push_f32(mut b, v.volume_absorption_density)
+    scene_core_push_f32_3(mut b, v.volume_scatter_color)
+    bin_push_f32(mut b, v.volume_scatter_density)
+    bin_push_f32(mut b, v.volume_anisotropy)
+    b.push_u32_le(v.thin_wall)
+    bin_push_f32(mut b, v.bump)
+    bin_push_f32(mut b, v.noise_scale)
+    scene_core_push_len(mut b, 1u64)?
+    bin_push_f32(mut b, v.uv_scale[0u64])
+    bin_push_f32(mut b, v.uv_scale[1u64])
+    scene_core_push_len(mut b, v.maps.len())?
+    for i in 0u64..v.maps.len() { scene_core_push_map_slot(mut b, v.maps[i].clone())? }
+    scene_core_push_u32_f32_map(mut b, v.extra_floats.clone())?
+    scene_core_push_u32_color_map(mut b, v.extra_colors.clone())?
+    scene_core_push_material_graph(mut b, v.graph)?
+    match v.optics_meta {
+        .Some(meta) => {
+            b.push_byte(1u8)
+            scene_core_push_optics_meta(mut b, meta)?
+        },
+        .None => b.push_byte(0u8),
+    }
+    scene_core_push_idprops(mut b, v.idprops.clone())?
+    b.push_u32_le(v.users)
+}
+
+priv fn scene_core_reader.read_material_data(mut r: scene_core_reader, what: str) -> MaterialData fails { FfiError } {
+    let id = r.read_u32(what)?
+    let name = r.read_str(what)?
+    let base_color = r.read_f32_4(what)?
+    let metallic = r.read_f32(what)?
+    let roughness = r.read_f32(what)?
+    let ior = r.read_f32(what)?
+    let specular = r.read_f32(what)?
+    let coat = r.read_f32(what)?
+    let coat_roughness = r.read_f32(what)?
+    let transmission = r.read_f32(what)?
+    let sss = r.read_f32(what)?
+    let sss_scale = r.read_f32(what)?
+    let sss_radius = r.read_f32_3(what)?
+    let aniso = r.read_f32(what)?
+    let alpha = r.read_f32(what)?
+    let sheen = r.read_f32(what)?
+    let sheen_roughness = r.read_f32(what)?
+    let emission = r.read_f32_3(what)?
+    let emission_strength = r.read_f32(what)?
+    let volume_absorption_color = r.read_f32_3(what)?
+    let volume_absorption_density = r.read_f32(what)?
+    let volume_scatter_color = r.read_f32_3(what)?
+    let volume_scatter_density = r.read_f32(what)?
+    let volume_anisotropy = r.read_f32(what)?
+    let thin_wall = r.read_u32(what)?
+    let bump = r.read_f32(what)?
+    let noise_scale = r.read_f32(what)?
+    let uv_list = r.read_f32x2_vec(what)?
+    let uv_scale: [f32; 2] = if uv_list.len() == 1u64 { uv_list[0u64] } else { [1.0f32, 1.0f32] }
+    let n_maps = r.read_count(what)?
+    let maps = Vec.new<MaterialMapSlot>()
+    for _ in 0u64..n_maps { maps.push(r.read_map_slot(what)?) }
+    let extra_floats = r.read_u32_f32_map(what)?
+    let extra_colors = r.read_u32_color_map(what)?
+    let graph = r.read_material_graph(what)?
+    let tag = r.read_u8(what)?
+    let optics_meta: Option<OpticsMatMeta> = if tag == 0u8 {
+        .None
+    } else if tag == 1u8 {
+        .Some(r.read_optics_meta(what)?)
+    } else {
+        fail err_invalid("invalid option tag in $what")
+    }
+    let idprops = r.read_idprops(what)?
+    let users = r.read_u32(what)?
+    MaterialData {
+        id: id,
+        name: name,
+        base_color: base_color,
+        metallic: metallic,
+        roughness: roughness,
+        ior: ior,
+        specular: specular,
+        coat: coat,
+        coat_roughness: coat_roughness,
+        transmission: transmission,
+        sss: sss,
+        sss_scale: sss_scale,
+        sss_radius: sss_radius,
+        aniso: aniso,
+        alpha: alpha,
+        sheen: sheen,
+        sheen_roughness: sheen_roughness,
+        emission: emission,
+        emission_strength: emission_strength,
+        volume_absorption_color: volume_absorption_color,
+        volume_absorption_density: volume_absorption_density,
+        volume_scatter_color: volume_scatter_color,
+        volume_scatter_density: volume_scatter_density,
+        volume_anisotropy: volume_anisotropy,
+        thin_wall: thin_wall,
+        bump: bump,
+        noise_scale: noise_scale,
+        uv_scale: uv_scale,
+        maps: maps,
+        extra_floats: extra_floats,
+        extra_colors: extra_colors,
+        graph: graph,
+        optics_meta: optics_meta,
+        idprops: idprops,
+        users: users,
+    }
+}
+
+priv fn scene_core_push_image_pixels(mut b: std.bytes.Bytes, v: ImagePixels) fails { FfiError } {
+    match v {
+        .Rgba8 { data } => {
+            b.push_byte(0u8)
+            bin_push_lp_bytes(mut b, data.view_of())?
+        },
+        .Rgba32f { data } => {
+            b.push_byte(1u8)
+            scene_core_push_f32_vec(mut b, data.view_of())?
+        },
+        .Udim { tiles } => {
+            b.push_byte(2u8)
+            scene_core_push_len(mut b, tiles.len())?
+            for i in 0u64..tiles.len() {
+                b.push_u32_le(tiles[i].0)
+                b.push_u32_le(tiles[i].1)
+            }
+        },
+        .External => b.push_byte(3u8),
+    }
+}
+
+priv fn scene_core_reader.read_image_pixels(mut r: scene_core_reader, what: str) -> ImagePixels fails { FfiError } {
+    let tag = r.read_u8(what)?
+    match tag {
+        0u8 => .Rgba8 { data: r.read_lp_bytes(what)? },
+        1u8 => .Rgba32f { data: r.read_f32_vec(what)? },
+        2u8 => {
+            let n = r.read_count(what)?
+            let tiles = Vec.new<(u32, u32)>()
+            for _ in 0u64..n {
+                let w = r.read_u32(what)?
+                let h = r.read_u32(what)?
+                tiles.push((w, h))
+            }
+            .Udim { tiles: tiles }
+        },
+        3u8 => .External,
+        _ => fail err_invalid("unknown image pixel tag in $what"),
+    }
+}
+
+priv fn scene_core_push_image_data(mut b: std.bytes.Bytes, v: ImageData) fails { FfiError } {
+    b.push_u32_le(v.id)
+    bin_push_lp_str(mut b, v.name)?
+    b.push_u32_le(v.width)
+    b.push_u32_le(v.height)
+    bin_push_lp_str(mut b, v.color_space)?
+    bin_push_lp_str(mut b, v.alpha_mode)?
+    scene_core_push_opt_str(mut b, v.source_path)?
+    scene_core_push_bool(mut b, v.packed)
+    scene_core_push_image_pixels(mut b, v.pixels)?
+}
+
+priv fn scene_core_reader.read_image_data(mut r: scene_core_reader, what: str) -> ImageData fails { FfiError } {
+    let id = r.read_u32(what)?
+    let name = r.read_str(what)?
+    let width = r.read_u32(what)?
+    let height = r.read_u32(what)?
+    let color_space = r.read_str(what)?
+    let alpha_mode = r.read_str(what)?
+    let source_path = r.read_opt_str(what)?
+    let packed = r.read_bool(what)?
+    let pixels = r.read_image_pixels(what)?
+    ImageData {
+        id: id,
+        name: name,
+        width: width,
+        height: height,
+        color_space: color_space,
+        alpha_mode: alpha_mode,
+        source_path: source_path,
+        packed: packed,
+        pixels: pixels,
+    }
+}
+
+
+priv fn scene_core_push_light_data(mut b: std.bytes.Bytes, v: LightData) fails { FfiError } {
+    b.push_u32_le(v.id)
+    bin_push_lp_str(mut b, v.name)?
+    b.push_u32_le(v.kind)
+    scene_core_push_f32_3(mut b, v.position)
+    scene_core_push_f32_3(mut b, v.target)
+    scene_core_push_f32_3(mut b, v.rotation)
+    scene_core_push_f32_3(mut b, v.color)
+    bin_push_f32(mut b, v.energy)
+    bin_push_f32(mut b, v.size)
+    bin_push_f32(mut b, v.size_y)
+    bin_push_f32(mut b, v.spot_size)
+    bin_push_f32(mut b, v.spot_blend)
+    bin_push_f32(mut b, v.spread)
+    bin_push_f32(mut b, v.angle)
+    b.push_u32_le(v.shape)
+    scene_core_push_bool(mut b, v.shadow)
+    b.push_u32_le(v.ray_visibility)
+    scene_core_push_opt_str(mut b, v.ies_path)?
+    bin_push_f32(mut b, v.ies_strength)
+    scene_core_push_opt_f32(mut b, v.temperature)
+    scene_core_push_u32_u32_pairs(mut b, v.links.view_of())?
+    scene_core_push_u32_f32x3_pairs(mut b, v.keys_loc.view_of())?
+    scene_core_push_u32_f32x3_pairs(mut b, v.keys_target.view_of())?
+    scene_core_push_u32_f32_pairs(mut b, v.keys_energy.view_of())?
+    scene_core_push_u32_f32x3_pairs(mut b, v.keys_color.view_of())?
+}
+
+priv fn scene_core_reader.read_light_data(mut r: scene_core_reader, what: str) -> LightData fails { FfiError } {
+    let id = r.read_u32(what)?
+    let name = r.read_str(what)?
+    let kind = r.read_u32(what)?
+    let position = r.read_f32_3(what)?
+    let target = r.read_f32_3(what)?
+    let rotation = r.read_f32_3(what)?
+    let color = r.read_f32_3(what)?
+    let energy = r.read_f32(what)?
+    let size = r.read_f32(what)?
+    let size_y = r.read_f32(what)?
+    let spot_size = r.read_f32(what)?
+    let spot_blend = r.read_f32(what)?
+    let spread = r.read_f32(what)?
+    let angle = r.read_f32(what)?
+    let shape = r.read_u32(what)?
+    let shadow = r.read_bool(what)?
+    let ray_visibility = r.read_u32(what)?
+    let ies_path = r.read_opt_str(what)?
+    let ies_strength = r.read_f32(what)?
+    let temperature = r.read_opt_f32(what)?
+    let links = r.read_u32_u32_pairs(what)?
+    let keys_loc = r.read_u32_f32x3_pairs(what)?
+    let keys_target = r.read_u32_f32x3_pairs(what)?
+    let keys_energy = r.read_u32_f32_pairs(what)?
+    let keys_color = r.read_u32_f32x3_pairs(what)?
+    LightData {
+        id: id,
+        name: name,
+        kind: kind,
+        position: position,
+        target: target,
+        rotation: rotation,
+        color: color,
+        energy: energy,
+        size: size,
+        size_y: size_y,
+        spot_size: spot_size,
+        spot_blend: spot_blend,
+        spread: spread,
+        angle: angle,
+        shape: shape,
+        shadow: shadow,
+        ray_visibility: ray_visibility,
+        ies_path: ies_path,
+        ies_strength: ies_strength,
+        temperature: temperature,
+        links: links,
+        keys_loc: keys_loc,
+        keys_target: keys_target,
+        keys_energy: keys_energy,
+        keys_color: keys_color,
+    }
+}
+
+priv fn scene_core_push_camera_data(mut b: std.bytes.Bytes, v: CameraData) fails { FfiError } {
+    b.push_u32_le(v.id)
+    bin_push_lp_str(mut b, v.name)?
+    scene_core_push_camera(mut b, v.cam)
+    match v.ex {
+        .Some(ex) => {
+            b.push_byte(1u8)
+            scene_core_push_camera_ex(mut b, ex)
+        },
+        .None => b.push_byte(0u8),
+    }
+    bin_push_f32(mut b, v.clip_start)
+    bin_push_f32(mut b, v.clip_end)
+    bin_push_f32(mut b, v.sensor_width)
+    bin_push_f32(mut b, v.shift_x)
+    bin_push_f32(mut b, v.shift_y)
+    scene_core_push_bool(mut b, v.ortho)
+    bin_push_f32(mut b, v.ortho_scale)
+    scene_core_push_bool(mut b, v.dof_enabled)
+    bin_push_f32(mut b, v.dof_distance)
+    bin_push_f32(mut b, v.dof_fstop)
+    b.push_u32_le(v.dof_blades)
+    bin_push_f32(mut b, v.dof_ratio)
+    bin_push_f32(mut b, v.dof_rotation)
+    scene_core_push_opt_u32(mut b, v.dof_target)
+    bin_push_f32(mut b, v.shutter)
+    scene_core_push_u32_f32x3_pairs(mut b, v.keys_loc.view_of())?
+    scene_core_push_u32_f32x3_pairs(mut b, v.keys_target.view_of())?
+    scene_core_push_u32_f32_pairs(mut b, v.keys_lens.view_of())?
+    scene_core_push_u32_f32_pairs(mut b, v.keys_focus.view_of())?
+    scene_core_push_u32_f32_pairs(mut b, v.keys_fstop.view_of())?
+}
+
+priv fn scene_core_reader.read_camera_data(mut r: scene_core_reader, what: str) -> CameraData fails { FfiError } {
+    let id = r.read_u32(what)?
+    let name = r.read_str(what)?
+    let cam = r.read_camera(what)?
+    let ex_tag = r.read_u8(what)?
+    let ex: Option<BaCameraEx> = if ex_tag == 0u8 {
+        .None
+    } else if ex_tag == 1u8 {
+        .Some(r.read_camera_ex(what)?)
+    } else {
+        fail err_invalid("invalid option tag in $what")
+    }
+    let clip_start = r.read_f32(what)?
+    let clip_end = r.read_f32(what)?
+    let sensor_width = r.read_f32(what)?
+    let shift_x = r.read_f32(what)?
+    let shift_y = r.read_f32(what)?
+    let ortho = r.read_bool(what)?
+    let ortho_scale = r.read_f32(what)?
+    let dof_enabled = r.read_bool(what)?
+    let dof_distance = r.read_f32(what)?
+    let dof_fstop = r.read_f32(what)?
+    let dof_blades = r.read_u32(what)?
+    let dof_ratio = r.read_f32(what)?
+    let dof_rotation = r.read_f32(what)?
+    let dof_target = r.read_opt_u32(what)?
+    let shutter = r.read_f32(what)?
+    let keys_loc = r.read_u32_f32x3_pairs(what)?
+    let keys_target = r.read_u32_f32x3_pairs(what)?
+    let keys_lens = r.read_u32_f32_pairs(what)?
+    let keys_focus = r.read_u32_f32_pairs(what)?
+    let keys_fstop = r.read_u32_f32_pairs(what)?
+    CameraData {
+        id: id,
+        name: name,
+        cam: cam,
+        ex: ex,
+        clip_start: clip_start,
+        clip_end: clip_end,
+        sensor_width: sensor_width,
+        shift_x: shift_x,
+        shift_y: shift_y,
+        ortho: ortho,
+        ortho_scale: ortho_scale,
+        dof_enabled: dof_enabled,
+        dof_distance: dof_distance,
+        dof_fstop: dof_fstop,
+        dof_blades: dof_blades,
+        dof_ratio: dof_ratio,
+        dof_rotation: dof_rotation,
+        dof_target: dof_target,
+        shutter: shutter,
+        keys_loc: keys_loc,
+        keys_target: keys_target,
+        keys_lens: keys_lens,
+        keys_focus: keys_focus,
+        keys_fstop: keys_fstop,
+    }
+}
+
+priv fn scene_core_push_bone_data(mut b: std.bytes.Bytes, v: BoneData) fails { FfiError } {
+    bin_push_lp_str(mut b, v.name)?
+    bin_push_i32(mut b, v.parent)
+    scene_core_push_f32_3(mut b, v.head)
+    scene_core_push_f32_3(mut b, v.tail)
+    bin_push_f32(mut b, v.roll)
+    b.push_u32_le(v.flags)
+    scene_core_push_f32_4(mut b, v.pose_quat)
+    scene_core_push_f32_3(mut b, v.pose_loc)
+    scene_core_push_f32_3(mut b, v.pose_scale)
+    scene_core_push_u32_atlas_pairs(mut b, v.keys.view_of())?
+}
+
+priv fn scene_core_reader.read_bone_data(mut r: scene_core_reader, what: str) -> BoneData fails { FfiError } {
+    let name = r.read_str(what)?
+    let parent = r.read_i32(what)?
+    let head = r.read_f32_3(what)?
+    let tail = r.read_f32_3(what)?
+    let roll = r.read_f32(what)?
+    let flags = r.read_u32(what)?
+    let pose_quat = r.read_f32_4(what)?
+    let pose_loc = r.read_f32_3(what)?
+    let pose_scale = r.read_f32_3(what)?
+    let keys = r.read_u32_atlas_pairs(what)?
+    BoneData {
+        name: name,
+        parent: parent,
+        head: head,
+        tail: tail,
+        roll: roll,
+        flags: flags,
+        pose_quat: pose_quat,
+        pose_loc: pose_loc,
+        pose_scale: pose_scale,
+        keys: keys,
+    }
+}
+
+priv fn scene_core_push_ik_constraint(mut b: std.bytes.Bytes, v: IkConstraint) fails { FfiError } {
+    bin_push_lp_str(mut b, v.bone)?
+    b.push_u32_le(v.target_obj)
+    bin_push_lp_str(mut b, v.target_bone)?
+    scene_core_push_opt_u32(mut b, v.pole_obj)
+    bin_push_lp_str(mut b, v.pole_bone)?
+    bin_push_f32(mut b, v.pole_angle)
+    b.push_u32_le(v.chain_len)
+    b.push_u32_le(v.iterations)
+    bin_push_f32(mut b, v.influence)
+}
+
+priv fn scene_core_reader.read_ik_constraint(mut r: scene_core_reader, what: str) -> IkConstraint fails { FfiError } {
+    let bone = r.read_str(what)?
+    let target_obj = r.read_u32(what)?
+    let target_bone = r.read_str(what)?
+    let pole_obj = r.read_opt_u32(what)?
+    let pole_bone = r.read_str(what)?
+    let pole_angle = r.read_f32(what)?
+    let chain_len = r.read_u32(what)?
+    let iterations = r.read_u32(what)?
+    let influence = r.read_f32(what)?
+    IkConstraint {
+        bone: bone,
+        target_obj: target_obj,
+        target_bone: target_bone,
+        pole_obj: pole_obj,
+        pole_bone: pole_bone,
+        pole_angle: pole_angle,
+        chain_len: chain_len,
+        iterations: iterations,
+        influence: influence,
+    }
+}
+
+priv fn scene_core_push_armature_data(mut b: std.bytes.Bytes, v: ArmatureData) fails { FfiError } {
+    b.push_u32_le(v.id)
+    bin_push_lp_str(mut b, v.name)?
+    scene_core_push_len(mut b, v.bones.len())?
+    for i in 0u64..v.bones.len() { scene_core_push_bone_data(mut b, v.bones[i].clone())? }
+    scene_core_push_len(mut b, v.ik.len())?
+    for i in 0u64..v.ik.len() { scene_core_push_ik_constraint(mut b, v.ik[i].clone())? }
+}
+
+priv fn scene_core_reader.read_armature_data(mut r: scene_core_reader, what: str) -> ArmatureData fails { FfiError } {
+    let id = r.read_u32(what)?
+    let name = r.read_str(what)?
+    let n_bones = r.read_count(what)?
+    let bones = Vec.new<BoneData>()
+    for _ in 0u64..n_bones { bones.push(r.read_bone_data(what)?) }
+    let n_ik = r.read_count(what)?
+    let ik = Vec.new<IkConstraint>()
+    for _ in 0u64..n_ik { ik.push(r.read_ik_constraint(what)?) }
+    ArmatureData { id: id, name: name, bones: bones, ik: ik }
+}
+
+priv fn scene_core_push_constraint_spec(mut b: std.bytes.Bytes, v: ConstraintSpec) fails { FfiError } {
+    b.push_u32_le(v.kind)
+    b.push_u32_le(v.target)
+    bin_push_lp_str(mut b, v.subtarget)?
+    bin_push_f32(mut b, v.influence)
+    scene_core_push_f32_4(mut b, v.params)
+}
+
+priv fn scene_core_reader.read_constraint_spec(mut r: scene_core_reader, what: str) -> ConstraintSpec fails { FfiError } {
+    let kind = r.read_u32(what)?
+    let target = r.read_u32(what)?
+    let subtarget = r.read_str(what)?
+    let influence = r.read_f32(what)?
+    let params = r.read_f32_4(what)?
+    ConstraintSpec { kind: kind, target: target, subtarget: subtarget, influence: influence, params: params }
+}
+
+priv fn scene_core_push_modifier_entry(mut b: std.bytes.Bytes, v: ModifierEntry) fails { FfiError } {
+    bin_push_lp_str(mut b, v.name)?
+    b.push_u32_le(v.kind)
+    scene_core_push_modifier_spec(mut b, v.spec)
+    bin_push_lp_str(mut b, v.target_name)?
+    scene_core_push_f32_vec(mut b, v.params.view_of())?
+    scene_core_push_bool(mut b, v.enabled)
+}
+
+priv fn scene_core_reader.read_modifier_entry(mut r: scene_core_reader, what: str) -> ModifierEntry fails { FfiError } {
+    let name = r.read_str(what)?
+    let kind = r.read_u32(what)?
+    let spec = r.read_modifier_spec(what)?
+    let target_name = r.read_str(what)?
+    let params = r.read_f32_vec(what)?
+    let enabled = r.read_bool(what)?
+    ModifierEntry {
+        name: name,
+        kind: kind,
+        spec: spec,
+        target_name: target_name,
+        params: params,
+        enabled: enabled,
+    }
+}
+
+priv fn scene_core_push_keyframe3(mut b: std.bytes.Bytes, v: Keyframe3) {
+    b.push_u32_le(v.frame)
+    scene_core_push_f32_3(mut b, v.value)
+    b.push_u32_le(v.interp)
+}
+
+priv fn scene_core_reader.read_keyframe3(mut r: scene_core_reader, what: str) -> Keyframe3 fails { FfiError } {
+    let frame = r.read_u32(what)?
+    let value = r.read_f32_3(what)?
+    let interp = r.read_u32(what)?
+    Keyframe3 { frame: frame, value: value, interp: interp }
+}
+
+priv fn scene_core_push_keyframe3_vec(mut b: std.bytes.Bytes, items: [Keyframe3]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() { scene_core_push_keyframe3(mut b, items[i]) }
+}
+
+priv fn scene_core_reader.read_keyframe3_vec(mut r: scene_core_reader, what: str) -> Vec<Keyframe3> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<Keyframe3>()
+    for _ in 0u64..n { out.push(r.read_keyframe3(what)?) }
+    out
+}
+
+priv fn scene_core_push_transform(mut b: std.bytes.Bytes, v: Transform) {
+    scene_core_push_f32_3(mut b, v.location)
+    scene_core_push_f32_3(mut b, v.rotation)
+    scene_core_push_f32_3(mut b, v.scale)
+}
+
+priv fn scene_core_reader.read_transform(mut r: scene_core_reader, what: str) -> Transform fails { FfiError } {
+    let location = r.read_f32_3(what)?
+    let rotation = r.read_f32_3(what)?
+    let scale = r.read_f32_3(what)?
+    Transform { location: location, rotation: rotation, scale: scale }
+}
+
+priv fn scene_core_push_scene_object(mut b: std.bytes.Bytes, v: SceneObject) fails { FfiError } {
+    b.push_u32_le(v.id)
+    bin_push_lp_str(mut b, v.name)?
+    b.push_u32_le(v.kind)
+    scene_core_push_opt_u32(mut b, v.data_id)
+    scene_core_push_transform(mut b, v.transform)
+    scene_core_push_opt_u32(mut b, v.parent)
+    scene_core_push_opt_str(mut b, v.parent_bone)?
+    scene_core_push_u32_vec(mut b, v.materials.view_of())?
+    scene_core_push_bool(mut b, v.hidden_viewport)
+    scene_core_push_bool(mut b, v.hidden_render)
+    b.push_u32_le(v.ray_visibility)
+    scene_core_push_bool(mut b, v.holdout)
+    scene_core_push_bool(mut b, v.shadow_catcher)
+    scene_core_push_bool(mut b, v.selected)
+    scene_core_push_len(mut b, v.modifiers.len())?
+    for i in 0u64..v.modifiers.len() { scene_core_push_modifier_entry(mut b, v.modifiers[i].clone())? }
+    scene_core_push_len(mut b, v.constraints.len())?
+    for i in 0u64..v.constraints.len() { scene_core_push_constraint_spec(mut b, v.constraints[i].clone())? }
+    scene_core_push_keyframe3_vec(mut b, v.keys_loc.view_of())?
+    scene_core_push_keyframe3_vec(mut b, v.keys_rot.view_of())?
+    scene_core_push_keyframe3_vec(mut b, v.keys_scale.view_of())?
+    b.push_u32_le(v.default_interp)
+    scene_core_push_idprops(mut b, v.idprops.clone())?
+    scene_core_push_u32_vec(mut b, v.collections.view_of())?
+    match v.collider {
+        .Some(cfg) => {
+            b.push_byte(1u8)
+            scene_core_push_collider_config(mut b, cfg)
+        },
+        .None => b.push_byte(0u8),
+    }
+    match v.rigid_body {
+        .Some(body) => {
+            b.push_byte(1u8)
+            scene_core_push_body(mut b, body)
+        },
+        .None => b.push_byte(0u8),
+    }
+}
+
+priv fn scene_core_reader.read_scene_object(mut r: scene_core_reader, what: str) -> SceneObject fails { FfiError } {
+    let id = r.read_u32(what)?
+    let name = r.read_str(what)?
+    let kind = r.read_u32(what)?
+    let data_id = r.read_opt_u32(what)?
+    let transform = r.read_transform(what)?
+    let parent = r.read_opt_u32(what)?
+    let parent_bone = r.read_opt_str(what)?
+    let materials = r.read_u32_vec(what)?
+    let hidden_viewport = r.read_bool(what)?
+    let hidden_render = r.read_bool(what)?
+    let ray_visibility = r.read_u32(what)?
+    let holdout = r.read_bool(what)?
+    let shadow_catcher = r.read_bool(what)?
+    let selected = r.read_bool(what)?
+    let n_mods = r.read_count(what)?
+    let modifiers = Vec.new<ModifierEntry>()
+    for _ in 0u64..n_mods { modifiers.push(r.read_modifier_entry(what)?) }
+    let n_cons = r.read_count(what)?
+    let constraints = Vec.new<ConstraintSpec>()
+    for _ in 0u64..n_cons { constraints.push(r.read_constraint_spec(what)?) }
+    let keys_loc = r.read_keyframe3_vec(what)?
+    let keys_rot = r.read_keyframe3_vec(what)?
+    let keys_scale = r.read_keyframe3_vec(what)?
+    let default_interp = r.read_u32(what)?
+    let idprops = r.read_idprops(what)?
+    let collections = r.read_u32_vec(what)?
+    let ctag = r.read_u8(what)?
+    let collider: Option<BaColliderConfig> = if ctag == 0u8 {
+        .None
+    } else if ctag == 1u8 {
+        .Some(r.read_collider_config(what)?)
+    } else {
+        fail err_invalid("invalid option tag in $what")
+    }
+    let rtag = r.read_u8(what)?
+    let rigid_body: Option<BaBody> = if rtag == 0u8 {
+        .None
+    } else if rtag == 1u8 {
+        .Some(r.read_body(what)?)
+    } else {
+        fail err_invalid("invalid option tag in $what")
+    }
+    SceneObject {
+        id: id,
+        name: name,
+        kind: kind,
+        data_id: data_id,
+        transform: transform,
+        parent: parent,
+        parent_bone: parent_bone,
+        materials: materials,
+        hidden_viewport: hidden_viewport,
+        hidden_render: hidden_render,
+        ray_visibility: ray_visibility,
+        holdout: holdout,
+        shadow_catcher: shadow_catcher,
+        selected: selected,
+        modifiers: modifiers,
+        constraints: constraints,
+        keys_loc: keys_loc,
+        keys_rot: keys_rot,
+        keys_scale: keys_scale,
+        default_interp: default_interp,
+        idprops: idprops,
+        collections: collections,
+        collider: collider,
+        rigid_body: rigid_body,
+    }
+}
+
+priv fn scene_core_push_collection_data(mut b: std.bytes.Bytes, v: CollectionData) fails { FfiError } {
+    b.push_u32_le(v.id)
+    bin_push_lp_str(mut b, v.name)?
+    scene_core_push_opt_u32(mut b, v.parent)
+    scene_core_push_u32_vec(mut b, v.objects.view_of())?
+    scene_core_push_bool(mut b, v.hidden_viewport)
+    scene_core_push_bool(mut b, v.hidden_render)
+}
+
+priv fn scene_core_reader.read_collection_data(mut r: scene_core_reader, what: str) -> CollectionData fails { FfiError } {
+    let id = r.read_u32(what)?
+    let name = r.read_str(what)?
+    let parent = r.read_opt_u32(what)?
+    let objects = r.read_u32_vec(what)?
+    let hidden_viewport = r.read_bool(what)?
+    let hidden_render = r.read_bool(what)?
+    CollectionData {
+        id: id,
+        name: name,
+        parent: parent,
+        objects: objects,
+        hidden_viewport: hidden_viewport,
+        hidden_render: hidden_render,
+    }
+}
+
+priv fn scene_core_push_imported_asset(mut b: std.bytes.Bytes, v: ImportedAsset) fails { FfiError } {
+    b.push_u32_le(v.id)
+    bin_push_lp_str(mut b, v.name)?
+    bin_push_lp_str(mut b, v.path)?
+    b.push_u32_le(v.kind)
+    scene_core_push_u32_vec(mut b, v.object_ids.view_of())?
+    scene_core_push_opt_str(mut b, v.motion_path)?
+    b.push_u32_le(v.motion_start)
+}
+
+priv fn scene_core_reader.read_imported_asset(mut r: scene_core_reader, what: str) -> ImportedAsset fails { FfiError } {
+    let id = r.read_u32(what)?
+    let name = r.read_str(what)?
+    let path = r.read_str(what)?
+    let kind = r.read_u32(what)?
+    let object_ids = r.read_u32_vec(what)?
+    let motion_path = r.read_opt_str(what)?
+    let motion_start = r.read_u32(what)?
+    ImportedAsset {
+        id: id,
+        name: name,
+        path: path,
+        kind: kind,
+        object_ids: object_ids,
+        motion_path: motion_path,
+        motion_start: motion_start,
+    }
+}
+
+priv fn scene_core_push_shot_marker(mut b: std.bytes.Bytes, v: ShotMarker) fails { FfiError } {
+    b.push_u32_le(v.frame)
+    bin_push_lp_str(mut b, v.name)?
+    b.push_u32_le(v.camera_id)
+    scene_core_push_camera(mut b, v.camera)
+}
+
+priv fn scene_core_reader.read_shot_marker(mut r: scene_core_reader, what: str) -> ShotMarker fails { FfiError } {
+    let frame = r.read_u32(what)?
+    let name = r.read_str(what)?
+    let camera_id = r.read_u32(what)?
+    let camera = r.read_camera(what)?
+    ShotMarker { frame: frame, name: name, camera_id: camera_id, camera: camera }
+}
+
+priv fn scene_core_push_beat_marker(mut b: std.bytes.Bytes, v: BeatMarker) fails { FfiError } {
+    b.push_u32_le(v.frame)
+    bin_push_lp_str(mut b, v.name)?
+}
+
+priv fn scene_core_reader.read_beat_marker(mut r: scene_core_reader, what: str) -> BeatMarker fails { FfiError } {
+    let frame = r.read_u32(what)?
+    let name = r.read_str(what)?
+    BeatMarker { frame: frame, name: name }
+}
+
+priv fn scene_core_push_ballistic_sphere(mut b: std.bytes.Bytes, v: BallisticSphere) {
+    scene_core_push_f32_3(mut b, v.centre)
+    bin_push_f32(mut b, v.radius)
+    scene_core_push_f32_3(mut b, v.velocity)
+}
+
+priv fn scene_core_reader.read_ballistic_sphere(mut r: scene_core_reader, what: str) -> BallisticSphere fails { FfiError } {
+    let centre = r.read_f32_3(what)?
+    let radius = r.read_f32(what)?
+    let velocity = r.read_f32_3(what)?
+    BallisticSphere { centre: centre, radius: radius, velocity: velocity }
+}
+
+priv fn scene_core_push_fluid_mesh(mut b: std.bytes.Bytes, v: FluidMesh) fails { FfiError } {
+    scene_core_push_f32x3_vec(mut b, v.positions.view_of())?
+    scene_core_push_f32x3_vec(mut b, v.normals.view_of())?
+    scene_core_push_f32x3_vec(mut b, v.velocities.view_of())?
+    scene_core_push_u32_vec(mut b, v.indices.view_of())?
+}
+
+priv fn scene_core_reader.read_fluid_mesh(mut r: scene_core_reader, what: str) -> FluidMesh fails { FfiError } {
+    let positions = r.read_f32x3_vec(what)?
+    let normals = r.read_f32x3_vec(what)?
+    let velocities = r.read_f32x3_vec(what)?
+    let indices = r.read_u32_vec(what)?
+    FluidMesh { positions: positions, normals: normals, velocities: velocities, indices: indices }
+}
+
+priv fn scene_core_push_opt_fluid_mesh(mut b: std.bytes.Bytes, v: Option<FluidMesh>) fails { FfiError } {
+    match v {
+        .Some(mesh) => {
+            b.push_byte(1u8)
+            scene_core_push_fluid_mesh(mut b, mesh)?
+        },
+        .None => b.push_byte(0u8),
+    }
+}
+
+priv fn scene_core_reader.read_opt_fluid_mesh(mut r: scene_core_reader, what: str) -> Option<FluidMesh> fails { FfiError } {
+    let tag = r.read_u8(what)?
+    if tag == 0u8 { return .None }
+    if tag != 1u8 { fail err_invalid("invalid option tag in $what") }
+    .Some(r.read_fluid_mesh(what)?)
+}
+
+priv fn scene_core_push_cached_jet_surface(mut b: std.bytes.Bytes, v: CachedJetSurface) fails { FfiError } {
+    scene_core_push_fluid_mesh(mut b, v.liquid)?
+    scene_core_push_opt_fluid_mesh(mut b, v.spray)?
+    scene_core_push_opt_fluid_mesh(mut b, v.wetting_mesh)?
+    scene_core_push_f32_vec(mut b, v.wetting_mask.view_of())?
+    scene_core_push_len(mut b, v.spheres.len())?
+    for i in 0u64..v.spheres.len() { scene_core_push_ballistic_sphere(mut b, v.spheres[i]) }
+}
+
+priv fn scene_core_reader.read_cached_jet_surface(mut r: scene_core_reader, what: str) -> CachedJetSurface fails { FfiError } {
+    let liquid = r.read_fluid_mesh(what)?
+    let spray = r.read_opt_fluid_mesh(what)?
+    let wetting_mesh = r.read_opt_fluid_mesh(what)?
+    let wetting_mask = r.read_f32_vec(what)?
+    let n_s = r.read_count(what)?
+    let spheres = Vec.new<BallisticSphere>()
+    for _ in 0u64..n_s { spheres.push(r.read_ballistic_sphere(what)?) }
+    CachedJetSurface {
+        liquid: liquid,
+        spray: spray,
+        wetting_mesh: wetting_mesh,
+        wetting_mask: wetting_mask,
+        spheres: spheres,
+    }
+}
+
+priv fn scene_core_push_liquid_source(mut b: std.bytes.Bytes, v: LiquidSource) fails { FfiError } {
+    b.push_u32_le(v.id)
+    bin_push_lp_str(mut b, v.kind)?
+    bin_push_lp_str(mut b, v.preset)?
+    b.push_u32_le(v.material)
+    b.push_u32_le(v.spray_material)
+    bin_push_f32(mut b, v.fps)
+    bin_push_f32(mut b, v.fps_base)
+    scene_core_push_opt_str(mut b, v.cache_dir)?
+    scene_core_push_len(mut b, 32u64)?
+    for i in 0u64..32u64 { b.push_byte(v.config_hash[i]) }
+    scene_core_push_liquid_options(mut b, v.options)
+    scene_core_push_opt_u32(mut b, v.closing_iters)
+    scene_core_push_bool(mut b, v.cull_interior_cavities)
+    let entries = v.frames.clone().into_entries()
+    entries.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    scene_core_push_len(mut b, entries.len())?
+    for pair in entries {
+        b.push_u32_le(pair.0)
+        scene_core_push_cached_jet_surface(mut b, pair.1)?
+    }
+    scene_core_push_bool(mut b, v.mixed)
+    scene_core_push_bool(mut b, v.has_foam)
+}
+
+priv fn scene_core_reader.read_liquid_source(mut r: scene_core_reader, what: str) -> LiquidSource fails { FfiError } {
+    let id = r.read_u32(what)?
+    let kind = r.read_str(what)?
+    let preset = r.read_str(what)?
+    let material = r.read_u32(what)?
+    let spray_material = r.read_u32(what)?
+    let fps = r.read_f32(what)?
+    let fps_base = r.read_f32(what)?
+    let cache_dir = r.read_opt_str(what)?
+    let n_hash = r.read_count(what)?
+    let config_hash: [u8; 32] = [0u8; 32]
+    for i in 0u64..n_hash {
+        let byte = r.read_u8(what)?
+        if i < 32u64 { config_hash[i] = byte }
+    }
+    let options = r.read_liquid_options(what)?
+    let closing_iters = r.read_opt_u32(what)?
+    let cull_interior_cavities = r.read_bool(what)?
+    let n_frames = r.read_count(what)?
+    let frames = Map.new<u32, CachedJetSurface>()
+    for _ in 0u64..n_frames {
+        let k = r.read_u32(what)?
+        let surf = r.read_cached_jet_surface(what)?
+        frames.insert(k, surf)
+    }
+    let mixed = r.read_bool(what)?
+    let has_foam = r.read_bool(what)?
+    LiquidSource {
+        id: id,
+        kind: kind,
+        preset: preset,
+        material: material,
+        spray_material: spray_material,
+        fps: fps,
+        fps_base: fps_base,
+        cache_dir: cache_dir,
+        config_hash: config_hash,
+        options: options,
+        closing_iters: closing_iters,
+        cull_interior_cavities: cull_interior_cavities,
+        frames: frames,
+        mixed: mixed,
+        has_foam: has_foam,
+    }
+}
+
+priv fn scene_core_push_u32_f32x6_map(mut b: std.bytes.Bytes, move m: Map<u32, [f32; 6]>) fails { FfiError } {
+    let entries = m.into_entries()
+    entries.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    scene_core_push_len(mut b, entries.len())?
+    for pair in entries {
+        b.push_u32_le(pair.0)
+        for k in 0u64..6u64 { bin_push_f32(mut b, pair.1[k]) }
+    }
+}
+
+priv fn scene_core_reader.read_u32_f32x6_map(mut r: scene_core_reader, what: str) -> Map<u32, [f32; 6]> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Map.new<u32, [f32; 6]>()
+    for _ in 0u64..n {
+        let k = r.read_u32(what)?
+        let v: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        for i in 0u64..6u64 { v[i] = r.read_f32(what)? }
+        out.insert(k, v)
+    }
+    out
+}
+
+priv fn scene_core_push_u32_fluidmesh_map(mut b: std.bytes.Bytes, move m: Map<u32, FluidMesh>) fails { FfiError } {
+    let entries = m.into_entries()
+    entries.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    scene_core_push_len(mut b, entries.len())?
+    for pair in entries {
+        b.push_u32_le(pair.0)
+        scene_core_push_fluid_mesh(mut b, pair.1)?
+    }
+}
+
+priv fn scene_core_reader.read_u32_fluidmesh_map(mut r: scene_core_reader, what: str) -> Map<u32, FluidMesh> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Map.new<u32, FluidMesh>()
+    for _ in 0u64..n {
+        let k = r.read_u32(what)?
+        let v = r.read_fluid_mesh(what)?
+        out.insert(k, v)
+    }
+    out
+}
+
+priv fn scene_core_push_snow_source(mut b: std.bytes.Bytes, v: SnowSource) fails { FfiError } {
+    b.push_u32_le(v.id)
+    scene_core_push_snow_config(mut b, v.config)
+    scene_core_push_snow_material(mut b, v.material)
+    scene_core_push_snow_look(mut b, v.look)
+    scene_core_push_opt_str(mut b, v.cache_dir)?
+    scene_core_push_snow_stats(mut b, v.stats)
+    scene_core_push_u32_f32x6_map(mut b, v.contacts.clone())?
+    scene_core_push_u32_f32vec_map(mut b, v.vertex_contacts.clone())?
+    scene_core_push_u32_fluidmesh_map(mut b, v.frame_meshes.clone())?
+    scene_core_push_u32_bytes_map(mut b, v.frame_bytes.clone())?
+}
+
+priv fn scene_core_reader.read_snow_source(mut r: scene_core_reader, what: str) -> SnowSource fails { FfiError } {
+    let id = r.read_u32(what)?
+    let config = r.read_snow_config(what)?
+    let material = r.read_snow_material(what)?
+    let look = r.read_snow_look(what)?
+    let cache_dir = r.read_opt_str(what)?
+    let stats = r.read_snow_stats(what)?
+    let contacts = r.read_u32_f32x6_map(what)?
+    let vertex_contacts = r.read_u32_f32vec_map(what)?
+    let frame_meshes = r.read_u32_fluidmesh_map(what)?
+    let frame_bytes = r.read_u32_bytes_map(what)?
+    SnowSource {
+        id: id,
+        config: config,
+        material: material,
+        look: look,
+        cache_dir: cache_dir,
+        stats: stats,
+        contacts: contacts,
+        vertex_contacts: vertex_contacts,
+        frame_meshes: frame_meshes,
+        frame_bytes: frame_bytes,
+    }
+}
+
+priv fn scene_core_push_garment_source(mut b: std.bytes.Bytes, v: GarmentSource) fails { FfiError } {
+    b.push_u32_le(v.id)
+    scene_core_push_garment_config(mut b, v.config)
+    scene_core_push_garment_stats(mut b, v.stats)
+    scene_core_push_u32_vec(mut b, v.mesh_ids.view_of())?
+    scene_core_push_opt_str(mut b, v.cache_dir)?
+    let entries = v.frames.clone().into_entries()
+    entries.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else { .Equal }
+    }
+    scene_core_push_len(mut b, entries.len())?
+    for pair in entries {
+        b.push_u32_le(pair.0)
+        let poses = pair.1
+        scene_core_push_len(mut b, poses.len())?
+        for i in 0u64..poses.len() {
+            scene_core_push_f32x3_vec(mut b, poses[i].view_of())?
+        }
+    }
+}
+
+priv fn scene_core_reader.read_garment_source(mut r: scene_core_reader, what: str) -> GarmentSource fails { FfiError } {
+    let id = r.read_u32(what)?
+    let config = r.read_garment_config(what)?
+    let stats = r.read_garment_stats(what)?
+    let mesh_ids = r.read_u32_vec(what)?
+    let cache_dir = r.read_opt_str(what)?
+    let n_frames = r.read_count(what)?
+    let frames = Map.new<u32, Vec<Vec<[f32; 3]>>>()
+    for _ in 0u64..n_frames {
+        let k = r.read_u32(what)?
+        let n_poses = r.read_count(what)?
+        let poses = Vec.new<Vec<[f32; 3]>>()
+        for _ in 0u64..n_poses {
+            poses.push(r.read_f32x3_vec(what)?)
+        }
+        frames.insert(k, poses)
+    }
+    GarmentSource {
+        id: id,
+        config: config,
+        stats: stats,
+        mesh_ids: mesh_ids,
+        cache_dir: cache_dir,
+        frames: frames,
+    }
+}
+
+priv fn scene_core_push_smoke_source(mut b: std.bytes.Bytes, v: SmokeSource) fails { FfiError } {
+    b.push_u32_le(v.id)
+    bin_push_lp_str(mut b, v.name)?
+    scene_core_push_smoke(mut b, v.config)
+    scene_core_push_u32_str_map(mut b, v.vdb_frames.clone())?
+    scene_core_push_len(mut b, v.emitters.len())?
+    for i in 0u64..v.emitters.len() { scene_core_push_gas_emitter(mut b, v.emitters[i]) }
+}
+
+priv fn scene_core_reader.read_smoke_source(mut r: scene_core_reader, what: str) -> SmokeSource fails { FfiError } {
+    let id = r.read_u32(what)?
+    let name = r.read_str(what)?
+    let config = r.read_smoke(what)?
+    let vdb_frames = r.read_u32_str_map(what)?
+    let n_em = r.read_count(what)?
+    let emitters = Vec.new<BaGasEmitter>()
+    for _ in 0u64..n_em { emitters.push(r.read_gas_emitter(what)?) }
+    SmokeSource { id: id, name: name, config: config, vdb_frames: vdb_frames, emitters: emitters }
+}
+
+priv fn scene_core_push_str_u32_pairs(mut b: std.bytes.Bytes, items: [(str, u32)]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        bin_push_lp_str(mut b, items[i].0)?
+        b.push_u32_le(items[i].1)
+    }
+}
+
+priv fn scene_core_reader.read_str_u32_pairs(mut r: scene_core_reader, what: str) -> Vec<(str, u32)> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<(str, u32)>()
+    for _ in 0u64..n {
+        let k = r.read_str(what)?
+        let v = r.read_u32(what)?
+        out.push((k, v))
+    }
+    out
+}
+
+priv fn scene_core_push_str_bytes_pairs(mut b: std.bytes.Bytes, items: [(str, Vec<u8>)]) fails { FfiError } {
+    scene_core_push_len(mut b, items.len())?
+    for i in 0u64..items.len() {
+        bin_push_lp_str(mut b, items[i].0)?
+        bin_push_lp_bytes(mut b, items[i].1.view_of())?
+    }
+}
+
+priv fn scene_core_reader.read_str_bytes_pairs(mut r: scene_core_reader, what: str) -> Vec<(str, Vec<u8>)> fails { FfiError } {
+    let n = r.read_count(what)?
+    let out = Vec.new<(str, Vec<u8>)>()
+    for _ in 0u64..n {
+        let k = r.read_str(what)?
+        let v = r.read_lp_bytes(what)?
+        out.push((k, v))
+    }
+    out
+}
+
+priv fn scene_core_push_actor_channel_key(mut b: std.bytes.Bytes, v: ActorChannelKey) fails { FfiError } {
+    bin_push_f32(mut b, v.frame)
+    scene_core_push_f32_vec(mut b, v.value.view_of())?
+    b.push_u32_le(v.interp)
+}
+
+priv fn scene_core_reader.read_actor_channel_key(mut r: scene_core_reader, what: str) -> ActorChannelKey fails { FfiError } {
+    let frame = r.read_f32(what)?
+    let value = r.read_f32_vec(what)?
+    let interp = r.read_u32(what)?
+    ActorChannelKey { frame: frame, value: value, interp: interp }
+}
+
+priv fn scene_core_push_actor_channel(mut b: std.bytes.Bytes, v: ActorChannel) fails { FfiError } {
+    bin_push_lp_str(mut b, v.name)?
+    b.push_u32_le(v.kind)
+    scene_core_push_f32_vec(mut b, v.value.view_of())?
+    bin_push_lp_str(mut b, v.text)?
+    scene_core_push_len(mut b, v.keys.len())?
+    for i in 0u64..v.keys.len() { scene_core_push_actor_channel_key(mut b, v.keys[i].clone())? }
+}
+
+priv fn scene_core_reader.read_actor_channel(mut r: scene_core_reader, what: str) -> ActorChannel fails { FfiError } {
+    let name = r.read_str(what)?
+    let kind = r.read_u32(what)?
+    let value = r.read_f32_vec(what)?
+    let text = r.read_str(what)?
+    let n_keys = r.read_count(what)?
+    let keys = Vec.new<ActorChannelKey>()
+    for _ in 0u64..n_keys { keys.push(r.read_actor_channel_key(what)?) }
+    ActorChannel { name: name, kind: kind, value: value, text: text, keys: keys }
+}
+
+priv fn scene_core_push_actor_binding(mut b: std.bytes.Bytes, v: ActorBinding) fails { FfiError } {
+    bin_push_lp_str(mut b, v.entity)?
+    bin_push_lp_str(mut b, v.ext_id)?
+    bin_push_lp_str(mut b, v.ext_version)?
+    bin_push_lp_str(mut b, v.kind)?
+    b.push_u32_le(v.flags)
+    bin_push_lp_bytes(mut b, v.state.view_of())?
+    scene_core_push_str_u32_pairs(mut b, v.parts.view_of())?
+    scene_core_push_str_vec(mut b, v.hidden_parts.view_of())?
+    scene_core_push_str_vec(mut b, v.deleted_parts.view_of())?
+    scene_core_push_str_bytes_pairs(mut b, v.look_overrides.view_of())?
+    scene_core_push_bool(mut b, v.actor_hidden)
+    scene_core_push_len(mut b, v.channels.len())?
+    for i in 0u64..v.channels.len() { scene_core_push_actor_channel(mut b, v.channels[i].clone())? }
+    scene_core_push_opt_str(mut b, v.bake_path)?
+    match v.bake_info {
+        .Some(info) => {
+            b.push_byte(1u8)
+            scene_core_push_actor_bake_info(mut b, info)
+        },
+        .None => b.push_byte(0u8),
+    }
+    bin_push_lp_bytes(mut b, v.last_eval.view_of())?
+}
+
+priv fn scene_core_reader.read_actor_binding(mut r: scene_core_reader, what: str) -> ActorBinding fails { FfiError } {
+    let entity = r.read_str(what)?
+    let ext_id = r.read_str(what)?
+    let ext_version = r.read_str(what)?
+    let kind = r.read_str(what)?
+    let flags = r.read_u32(what)?
+    let state = r.read_lp_bytes(what)?
+    let parts = r.read_str_u32_pairs(what)?
+    let hidden_parts = r.read_str_vec(what)?
+    let deleted_parts = r.read_str_vec(what)?
+    let look_overrides = r.read_str_bytes_pairs(what)?
+    let actor_hidden = r.read_bool(what)?
+    let n_ch = r.read_count(what)?
+    let channels = Vec.new<ActorChannel>()
+    for _ in 0u64..n_ch { channels.push(r.read_actor_channel(what)?) }
+    let bake_path = r.read_opt_str(what)?
+    let btag = r.read_u8(what)?
+    let bake_info: Option<BaActorBakeInfo> = if btag == 0u8 {
+        .None
+    } else if btag == 1u8 {
+        .Some(r.read_actor_bake_info(what)?)
+    } else {
+        fail err_invalid("invalid option tag in $what")
+    }
+    let last_eval = r.read_lp_bytes(what)?
+    ActorBinding {
+        entity: entity,
+        ext_id: ext_id,
+        ext_version: ext_version,
+        kind: kind,
+        flags: flags,
+        state: state,
+        parts: parts,
+        hidden_parts: hidden_parts,
+        deleted_parts: deleted_parts,
+        look_overrides: look_overrides,
+        actor_hidden: actor_hidden,
+        channels: channels,
+        bake_path: bake_path,
+        bake_info: bake_info,
+        last_eval: last_eval,
+    }
+}
+
+priv fn scene_core_push_extension_provenance(mut b: std.bytes.Bytes, v: ExtensionProvenance) fails { FfiError } {
+    bin_push_lp_str(mut b, v.ext_id)?
+    bin_push_lp_str(mut b, v.version)?
+    b.push_u32_le(v.abi_version)
+    for i in 0u64..32u64 { b.push_byte(v.digest[i]) }
+}
+
+priv fn scene_core_reader.read_extension_provenance(mut r: scene_core_reader, what: str) -> ExtensionProvenance fails { FfiError } {
+    let ext_id = r.read_str(what)?
+    let version = r.read_str(what)?
+    let abi_version = r.read_u32(what)?
+    let digest = r.read_arr32(what)?
+    ExtensionProvenance { ext_id: ext_id, version: version, abi_version: abi_version, digest: digest }
+}
+
+priv fn scene_core_push_overlay(mut b: std.bytes.Bytes, v: EngineOverlay) fails { FfiError } {
+    scene_core_push_str_vec(mut b, v.materialized_objects.view_of())?
+    scene_core_push_str_strvec_map(mut b, v.materialized_mesh_materials.clone())?
+    scene_core_push_opt_u32(mut b, v.last_frame)
+    scene_core_push_opt_str(mut b, v.snow_cache_dir)?
+    scene_core_push_opt_str(mut b, v.liquid_cache_dir)?
+    scene_core_push_bool(mut b, v.dirty)
+}
+
+priv fn scene_core_reader.read_overlay(mut r: scene_core_reader, what: str) -> EngineOverlay fails { FfiError } {
+    let materialized_objects = r.read_str_vec(what)?
+    let materialized_mesh_materials = r.read_str_strvec_map(what)?
+    let last_frame = r.read_opt_u32(what)?
+    let snow_cache_dir = r.read_opt_str(what)?
+    let liquid_cache_dir = r.read_opt_str(what)?
+    let dirty = r.read_bool(what)?
+    EngineOverlay {
+        materialized_objects: materialized_objects,
+        materialized_mesh_materials: materialized_mesh_materials,
+        last_frame: last_frame,
+        snow_cache_dir: snow_cache_dir,
+        liquid_cache_dir: liquid_cache_dir,
+        dirty: dirty,
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Scene settings and full SceneState codec
+// ---------------------------------------------------------------------------
+
+priv fn scene_core_push_color_settings(mut b: std.bytes.Bytes, v: ColorSettings) fails { FfiError } {
+    bin_push_lp_str(mut b, v.view_transform)?
+    bin_push_lp_str(mut b, v.look)?
+    bin_push_f32(mut b, v.exposure)
+    bin_push_f32(mut b, v.gamma)
+    match v.glare {
+        .Some(g) => {
+            b.push_byte(1u8)
+            scene_core_push_glare(mut b, g)
+        },
+        .None => b.push_byte(0u8),
+    }
+    match v.view_curves {
+        .Some(vc) => {
+            b.push_byte(1u8)
+            scene_core_push_view_curves(mut b, vc)
+        },
+        .None => b.push_byte(0u8),
+    }
+    scene_core_push_curve_points(mut b, v.curve_points.view_of())?
+}
+
+priv fn scene_core_reader.read_color_settings(mut r: scene_core_reader, what: str) -> ColorSettings fails { FfiError } {
+    let view_transform = r.read_str(what)?
+    let look = r.read_str(what)?
+    let exposure = r.read_f32(what)?
+    let gamma = r.read_f32(what)?
+    let gtag = r.read_u8(what)?
+    let glare: Option<BaGlareConfig> = if gtag == 0u8 {
+        .None
+    } else if gtag == 1u8 {
+        .Some(r.read_glare(what)?)
+    } else {
+        fail err_invalid("invalid option tag in $what")
+    }
+    let vtag = r.read_u8(what)?
+    let view_curves: Option<BaViewCurves> = if vtag == 0u8 {
+        .None
+    } else if vtag == 1u8 {
+        .Some(r.read_view_curves(what)?)
+    } else {
+        fail err_invalid("invalid option tag in $what")
+    }
+    let curve_points = r.read_curve_points(what)?
+    ColorSettings {
+        view_transform: view_transform,
+        look: look,
+        exposure: exposure,
+        gamma: gamma,
+        glare: glare,
+        view_curves: view_curves,
+        curve_points: curve_points,
+    }
+}
+
+priv fn scene_core_push_world_settings(mut b: std.bytes.Bytes, v: WorldSettings) fails { FfiError } {
+    scene_core_push_f32_3(mut b, v.sky_rgb)
+    scene_core_push_opt_str(mut b, v.hdri_path)?
+    bin_push_f32(mut b, v.hdri_strength)
+    bin_push_f32(mut b, v.hdri_rotation)
+    match v.atmosphere {
+        .Some(a) => {
+            b.push_byte(1u8)
+            for i in 0u64..6u64 { bin_push_f32(mut b, a[i]) }
+        },
+        .None => b.push_byte(0u8),
+    }
+    match v.fog {
+        .Some(f) => {
+            b.push_byte(1u8)
+            scene_core_push_world_fog(mut b, f)
+        },
+        .None => b.push_byte(0u8),
+    }
+    match v.sky {
+        .Some(s) => {
+            b.push_byte(1u8)
+            scene_core_push_world_sky(mut b, s)
+        },
+        .None => b.push_byte(0u8),
+    }
+}
+
+priv fn scene_core_reader.read_world_settings(mut r: scene_core_reader, what: str) -> WorldSettings fails { FfiError } {
+    let sky_rgb = r.read_f32_3(what)?
+    let hdri_path = r.read_opt_str(what)?
+    let hdri_strength = r.read_f32(what)?
+    let hdri_rotation = r.read_f32(what)?
+    let atag = r.read_u8(what)?
+    let atmosphere: Option<[f32; 6]> = if atag == 0u8 {
+        .None
+    } else if atag == 1u8 {
+        let a: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        for i in 0u64..6u64 { a[i] = r.read_f32(what)? }
+        .Some(a)
+    } else {
+        fail err_invalid("invalid option tag in $what")
+    }
+    let ftag = r.read_u8(what)?
+    let fog: Option<BaWorldFog> = if ftag == 0u8 {
+        .None
+    } else if ftag == 1u8 {
+        .Some(r.read_world_fog(what)?)
+    } else {
+        fail err_invalid("invalid option tag in $what")
+    }
+    let stag = r.read_u8(what)?
+    let sky: Option<BaWorldSky> = if stag == 0u8 {
+        .None
+    } else if stag == 1u8 {
+        .Some(r.read_world_sky(what)?)
+    } else {
+        fail err_invalid("invalid option tag in $what")
+    }
+    WorldSettings {
+        sky_rgb: sky_rgb,
+        hdri_path: hdri_path,
+        hdri_strength: hdri_strength,
+        hdri_rotation: hdri_rotation,
+        atmosphere: atmosphere,
+        fog: fog,
+        sky: sky,
+    }
+}
+
+priv fn scene_core_encode_payload(scene: SceneState) -> Vec<u8> fails { FfiError } {
+    let b = std.bytes.Bytes.new()
+    scene_core_push_bool(mut b, scene.edited)
+    b.push_u32_le(scene.next_id)
+    bin_push_i32(mut b, scene.frame_current)
+    bin_push_i32(mut b, scene.frame_start)
+    bin_push_i32(mut b, scene.frame_end)
+    bin_push_f32(mut b, scene.fps)
+    bin_push_f32(mut b, scene.fps_base)
+    bin_push_lp_str(mut b, scene.render_engine)?
+    scene_core_push_render_settings(mut b, scene.render_settings)
+    scene_core_push_color_settings(mut b, scene.color)?
+    scene_core_push_world_settings(mut b, scene.world)?
+    scene_core_push_opt_u32(mut b, scene.active_camera)
+    scene_core_push_opt_str(mut b, .None)?
+    scene_core_push_opt_bytes(mut b, .None)?
+    scene_core_push_len(mut b, scene.objects.len())?
+    for i in 0u64..scene.objects.len() { scene_core_push_scene_object(mut b, scene.objects[i].clone())? }
+    scene_core_push_len(mut b, scene.meshes.len())?
+    for i in 0u64..scene.meshes.len() { scene_core_push_mesh_data(mut b, scene.meshes[i].clone())? }
+    scene_core_push_len(mut b, scene.curves.len())?
+    for i in 0u64..scene.curves.len() { scene_core_push_curve_data(mut b, scene.curves[i].clone())? }
+    scene_core_push_len(mut b, scene.pointclouds.len())?
+    for i in 0u64..scene.pointclouds.len() { scene_core_push_pointcloud_data(mut b, scene.pointclouds[i].clone())? }
+    scene_core_push_len(mut b, scene.materials.len())?
+    for i in 0u64..scene.materials.len() { scene_core_push_material_data(mut b, scene.materials[i].clone())? }
+    scene_core_push_len(mut b, scene.images.len())?
+    for i in 0u64..scene.images.len() { scene_core_push_image_data(mut b, scene.images[i].clone())? }
+    scene_core_push_len(mut b, scene.lights.len())?
+    for i in 0u64..scene.lights.len() { scene_core_push_light_data(mut b, scene.lights[i].clone())? }
+    scene_core_push_len(mut b, scene.cameras.len())?
+    for i in 0u64..scene.cameras.len() { scene_core_push_camera_data(mut b, scene.cameras[i].clone())? }
+    scene_core_push_len(mut b, scene.armatures.len())?
+    for i in 0u64..scene.armatures.len() { scene_core_push_armature_data(mut b, scene.armatures[i].clone())? }
+    scene_core_push_len(mut b, scene.collections.len())?
+    for i in 0u64..scene.collections.len() { scene_core_push_collection_data(mut b, scene.collections[i].clone())? }
+    scene_core_push_len(mut b, scene.assets.len())?
+    for i in 0u64..scene.assets.len() { scene_core_push_imported_asset(mut b, scene.assets[i].clone())? }
+    scene_core_push_len(mut b, scene.shots.len())?
+    for i in 0u64..scene.shots.len() { scene_core_push_shot_marker(mut b, scene.shots[i].clone())? }
+    scene_core_push_len(mut b, scene.beats.len())?
+    for i in 0u64..scene.beats.len() { scene_core_push_beat_marker(mut b, scene.beats[i].clone())? }
+    scene_core_push_len(mut b, scene.force_fields.len())?
+    for i in 0u64..scene.force_fields.len() { scene_core_push_force_field(mut b, scene.force_fields[i]) }
+    scene_core_push_len(mut b, scene.liquids.len())?
+    for i in 0u64..scene.liquids.len() { scene_core_push_liquid_source(mut b, scene.liquids[i].clone())? }
+    scene_core_push_len(mut b, scene.snows.len())?
+    for i in 0u64..scene.snows.len() { scene_core_push_snow_source(mut b, scene.snows[i].clone())? }
+    scene_core_push_len(mut b, scene.garments.len())?
+    for i in 0u64..scene.garments.len() { scene_core_push_garment_source(mut b, scene.garments[i].clone())? }
+    scene_core_push_len(mut b, scene.smokes.len())?
+    for i in 0u64..scene.smokes.len() { scene_core_push_smoke_source(mut b, scene.smokes[i].clone())? }
+    scene_core_push_len(mut b, scene.couplings.len())?
+    for i in 0u64..scene.couplings.len() { scene_core_push_coupling(mut b, scene.couplings[i].spec) }
+    scene_core_push_len(mut b, scene.actors.len())?
+    for i in 0u64..scene.actors.len() { scene_core_push_actor_binding(mut b, scene.actors[i].clone())? }
+    scene_core_push_len(mut b, scene.extensions.len())?
+    for i in 0u64..scene.extensions.len() { scene_core_push_extension_provenance(mut b, scene.extensions[i].clone())? }
+    scene_core_push_str_bytes_map(mut b, scene.ext_states.clone())?
+    scene_core_push_idprops(mut b, scene.idprops.clone())?
+    scene_core_push_overlay(mut b, scene.overlay)?
+    scene_core_push_str_bytes_map(mut b, scene.custom_props.clone())?
+    scene_core_push_opt_u32(mut b, scene.active_object)
+    b.push_u32_le(scene.next_obj_id)
+    b.push_u32_le(scene.next_mat_id)
+    b.push_u32_le(scene.next_img_id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn scene_core_decode_payload(payload: Vec<u8>, is_engine: bool) -> SceneState fails { FfiError } {
+    let data_copy = payload.clone()
+    let r = scene_core_reader.new(move data_copy)
+    let edited = r.read_bool("scene")?
+    let next_id = r.read_u32("scene")?
+    let frame_current = r.read_i32("scene")?
+    let frame_start = r.read_i32("scene")?
+    let frame_end = r.read_i32("scene")?
+    let fps = r.read_f32("scene")?
+    let fps_base = r.read_f32("scene")?
+    let render_engine = r.read_str("scene")?
+    let render_settings = r.read_render_settings("scene")?
+    let color = r.read_color_settings("scene")?
+    let world = r.read_world_settings("scene")?
+    let active_camera = r.read_opt_u32("scene")?
+    let source_path = r.read_opt_str("scene")?
+    let source_bytes = r.read_opt_bytes("scene")?
+    let n_objects = r.read_count("scene")?
+    let objects = Vec.new<SceneObject>()
+    for _ in 0u64..n_objects { objects.push(r.read_scene_object("scene")?) }
+    let n_meshes = r.read_count("scene")?
+    let meshes = Vec.new<MeshData>()
+    for _ in 0u64..n_meshes { meshes.push(r.read_mesh_data("scene")?) }
+    let n_curves = r.read_count("scene")?
+    let curves = Vec.new<CurveData>()
+    for _ in 0u64..n_curves { curves.push(r.read_curve_data("scene")?) }
+    let n_pc = r.read_count("scene")?
+    let pointclouds = Vec.new<PointCloudData>()
+    for _ in 0u64..n_pc { pointclouds.push(r.read_pointcloud_data("scene")?) }
+    let n_mats = r.read_count("scene")?
+    let materials = Vec.new<MaterialData>()
+    for _ in 0u64..n_mats { materials.push(r.read_material_data("scene")?) }
+    let n_images = r.read_count("scene")?
+    let images = Vec.new<ImageData>()
+    for _ in 0u64..n_images { images.push(r.read_image_data("scene")?) }
+    let n_lights = r.read_count("scene")?
+    let lights = Vec.new<LightData>()
+    for _ in 0u64..n_lights { lights.push(r.read_light_data("scene")?) }
+    let n_cams = r.read_count("scene")?
+    let cameras = Vec.new<CameraData>()
+    for _ in 0u64..n_cams { cameras.push(r.read_camera_data("scene")?) }
+    let n_arms = r.read_count("scene")?
+    let armatures = Vec.new<ArmatureData>()
+    for _ in 0u64..n_arms { armatures.push(r.read_armature_data("scene")?) }
+    let n_colls = r.read_count("scene")?
+    let collections = Vec.new<CollectionData>()
+    for _ in 0u64..n_colls { collections.push(r.read_collection_data("scene")?) }
+    let n_assets = r.read_count("scene")?
+    let assets = Vec.new<ImportedAsset>()
+    for _ in 0u64..n_assets { assets.push(r.read_imported_asset("scene")?) }
+    let n_shots = r.read_count("scene")?
+    let shots = Vec.new<ShotMarker>()
+    for _ in 0u64..n_shots { shots.push(r.read_shot_marker("scene")?) }
+    let n_beats = r.read_count("scene")?
+    let beats = Vec.new<BeatMarker>()
+    for _ in 0u64..n_beats { beats.push(r.read_beat_marker("scene")?) }
+    let n_ff = r.read_count("scene")?
+    let force_fields = Vec.new<BaForceField>()
+    for _ in 0u64..n_ff { force_fields.push(r.read_force_field("scene")?) }
+    let n_liquids = r.read_count("scene")?
+    let liquids = Vec.new<LiquidSource>()
+    for _ in 0u64..n_liquids { liquids.push(r.read_liquid_source("scene")?) }
+    let n_snows = r.read_count("scene")?
+    let snows = Vec.new<SnowSource>()
+    for _ in 0u64..n_snows { snows.push(r.read_snow_source("scene")?) }
+    let n_garments = r.read_count("scene")?
+    let garments = Vec.new<GarmentSource>()
+    for _ in 0u64..n_garments { garments.push(r.read_garment_source("scene")?) }
+    let n_smokes = r.read_count("scene")?
+    let smokes = Vec.new<SmokeSource>()
+    for _ in 0u64..n_smokes { smokes.push(r.read_smoke_source("scene")?) }
+    let n_couplings = r.read_count("scene")?
+    let couplings = Vec.new<SnowLiquidCoupling>()
+    for _ in 0u64..n_couplings {
+        let spec = r.read_coupling("scene")?
+        couplings.push(SnowLiquidCoupling { spec: spec })
+    }
+    let n_actors = r.read_count("scene")?
+    let actors = Vec.new<ActorBinding>()
+    for _ in 0u64..n_actors { actors.push(r.read_actor_binding("scene")?) }
+    let n_exts = r.read_count("scene")?
+    let extensions = Vec.new<ExtensionProvenance>()
+    for _ in 0u64..n_exts { extensions.push(r.read_extension_provenance("scene")?) }
+    let ext_states = r.read_str_bytes_map("scene")?
+    let idprops = r.read_idprops("scene")?
+    let overlay = r.read_overlay("scene")?
+    let custom_props = r.read_str_bytes_map("scene")?
+    let active_object = r.read_opt_u32("scene")?
+    let next_obj_id = r.read_u32("scene")?
+    let next_mat_id = r.read_u32("scene")?
+    let next_img_id = r.read_u32("scene")?
+    r.finished("scene payload")?
+    let mode: SceneMode = if is_engine { .EngineOwned } else { .Document }
+    let st = SceneState.new(mode)
+    st.edited = edited
+    st.next_id = next_id
+    st.frame_current = frame_current
+    st.frame_start = frame_start
+    st.frame_end = frame_end
+    st.fps = fps
+    st.fps_base = fps_base
+    st.render_engine = render_engine
+    st.render_settings = render_settings
+    st.color = color
+    st.world = world
+    st.active_camera = active_camera
+    st.source_path = source_path
+    st.source_bytes = source_bytes
+    st.objects = objects
+    st.meshes = meshes
+    st.curves = curves
+    st.pointclouds = pointclouds
+    st.materials = materials
+    st.images = images
+    st.lights = lights
+    st.cameras = cameras
+    st.armatures = armatures
+    st.collections = collections
+    st.assets = assets
+    st.shots = shots
+    st.beats = beats
+    st.force_fields = force_fields
+    st.liquids = liquids
+    st.snows = snows
+    st.garments = garments
+    st.smokes = smokes
+    st.couplings = couplings
+    st.actors = actors
+    st.extensions = extensions
+    st.ext_states = ext_states
+    st.idprops = idprops
+    st.overlay = overlay
+    st.backend_engine_id = 0u64
+    st.warm_worker_id = 0u64
+    st.custom_props = custom_props
+    st.active_object = active_object
+    st.next_obj_id = next_obj_id
+    st.next_mat_id = next_mat_id
+    st.next_img_id = next_img_id
+    st.is_engine = is_engine
+    st.live_borrowed = false
+    st
+}
+
+// ---------------------------------------------------------------------------
+// Required standalone backend hooks
+// ---------------------------------------------------------------------------
+
+pub fn standalone_encode_scene(scene: SceneState, compress: bool) -> Vec<u8> fails { FfiError } {
+    let raw = scene_core_encode_payload(scene)?
+    let flags: u32 = 0u32
+    let payload = raw.clone()
+    if compress {
+        let compressed = std.compress.zstd.compress(raw.view_of())
+        if compressed.len() > 0u64 {
+            flags = 1u32
+            payload = compressed
+        }
+    }
+    let digest = std.hash.blake3(raw.view_of())
+    let b = std.bytes.Bytes.with_capacity(64u64 + payload.len())
+    b.push_str("BASCENE1")
+    b.push_u32_le(flags)
+    b.push_u32_le(0u32)
+    b.push_u64_le(raw.len())
+    b.push_u64_le(payload.len())
+    for i in 0u64..32u64 { b.push_byte(digest[i]) }
+    b.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn standalone_decode_scene_or_fail(bytes: [u8], is_engine: bool) -> SceneState fails { FfiError } {
+    if has_magic(bytes, "BLENDER") {
+        fail err_backend_unwired("ba_blend", "open_blend_bytes")
+    }
+    if bytes.len() < 64u64 || !has_magic(bytes, "BASCENE1") {
+        fail err_invalid("not a BASCENE1 scene container")
+    }
+    let flags = load_u32_le(bytes, 8u64)
+    let reserved = load_u32_le(bytes, 12u64)
+    if flags > 1u32 || reserved != 0u32 {
+        fail err_invalid("unsupported BASCENE1 header flags")
+    }
+    let raw_len = load_u64_le(bytes, 16u64)
+    let payload_len = load_u64_le(bytes, 24u64)
+    if payload_len > ISIZE_MAX {
+        fail err_invalid("BASCENE1 payload too large")
+    }
+    if payload_len > bytes.len() - 64u64 || bytes.len() - 64u64 != payload_len {
+        fail err_invalid("truncated BASCENE1 scene container")
+    }
+    let payload = bytes[64u64..bytes.len()].to_vec()
+    let raw: Vec<u8> = if flags == 1u32 {
+        try { std.compress.zstd.decompress(payload.view_of(), raw_len)? } catch { _ => fail err_invalid("invalid zstd BASCENE1 payload") }
+    } else {
+        if payload_len != raw_len {
+            fail err_invalid("BASCENE1 payload length mismatch")
+        }
+        payload
+    }
+    if raw.len() != raw_len {
+        fail err_invalid("BASCENE1 payload length mismatch")
+    }
+    let digest = std.hash.blake3(raw.view_of())
+    for i in 0u64..32u64 {
+        if bytes[32u64 + i] != digest[i] {
+            fail err_invalid("BASCENE1 checksum mismatch")
+        }
+    }
+    scene_core_decode_payload(raw, is_engine)?
+}
+
+priv const scene_core_BSG_SCHEMA: [u8; 32] = [
+    0x6eu8, 0x98u8, 0x87u8, 0xd3u8, 0xe7u8, 0xbfu8, 0x01u8, 0x51u8,
+    0x49u8, 0x40u8, 0xc5u8, 0x5du8, 0x1eu8, 0xd7u8, 0xb7u8, 0x53u8,
+    0xf9u8, 0xbbu8, 0x57u8, 0x12u8, 0xc0u8, 0xaeu8, 0x7du8, 0x9bu8,
+    0x94u8, 0xb9u8, 0xd3u8, 0x81u8, 0x0fu8, 0x93u8, 0x14u8, 0x1du8,
+]
+
+priv struct scene_core_bsg_slab {
+    pub hash: [u8; 32]
+    pub kind: u16
+    pub format: u16
+    pub stride: u32
+    pub count: u64
+    pub byte_len: u64
+    pub bytes: Vec<u8>
+}
+
+priv fn scene_core_cmp32(a: [u8; 32], b: [u8; 32]) -> i32 {
+    for i in 0u64..32u64 {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    0i32
+}
+
+priv fn scene_core_bsg_slab_new(kind: u16, format: u16, stride: u32, count: u64, move bytes: Vec<u8>) -> scene_core_bsg_slab fails { FfiError } {
+    if bytes.len() > ISIZE_MAX {
+        fail err_invalid("BSG1 slab size overflow")
+    }
+    let len = bytes.len()
+    if stride == 0u32 || count > std.u64.MAX / stride.to_u64() {
+        fail err_invalid("BSG1 slab length overflow")
+    }
+    if count * stride.to_u64() != len {
+        fail err_invalid("BSG1 slab count/stride mismatch")
+    }
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("BSG1/slab"))
+    h.update(scene_core_BSG_SCHEMA)
+    let prefix = std.bytes.Bytes.with_capacity(20u64)
+    prefix.push_u16_le(kind)
+    prefix.push_u16_le(format)
+    prefix.push_u32_le(stride)
+    prefix.push_u64_le(count)
+    prefix.push_u64_le(len)
+    h.update(prefix.view_of())
+    h.update(bytes.view_of())
+    let hash = h.finish()
+    scene_core_bsg_slab {
+        hash: hash,
+        kind: kind,
+        format: format,
+        stride: stride,
+        count: count,
+        byte_len: len,
+        bytes: bytes,
+    }
+}
+
+pub fn standalone_export_bsg1(scene: SceneState, width: u32, height: u32, samples: u32) -> (Vec<u8>, Vec<u8>) fails { FfiError } {
+    if width == 0u32 || height == 0u32 {
+        fail err_invalid("render dimensions must be positive")
+    }
+    if width.to_u64() * height.to_u64() > 2147483647u64 {
+        fail err_invalid("render dimensions are too large")
+    }
+    if samples == 0u32 {
+        fail err_invalid("sample count must be positive")
+    }
+    if samples > 2147483647u32 {
+        fail err_invalid("sample count exceeds BSG1 limit")
+    }
+    let blob = standalone_encode_scene(scene, false)?
+    let slabs = Vec.new<scene_core_bsg_slab>()
+    let blob_len = blob.len()
+    slabs.push(scene_core_bsg_slab_new(13u16, 1u16, 1u32, blob_len, blob)?)
+    let prov = std.bytes.of_str("ba-ffi standalone BSG1").view_of().to_vec()
+    let prov_len = prov.len()
+    let prov_slab = scene_core_bsg_slab_new(15u16, 1u16, 1u32, prov_len, prov)?
+    let prov_hash = prov_slab.hash
+    slabs.push(prov_slab)
+    let empty = Vec.new<u8>()
+    slabs.push(scene_core_bsg_slab_new(16u16, 1u16, 1u32, 0u64, empty)?)
+    let render_b = std.bytes.Bytes.with_capacity(96u64)
+    render_b.push_u32_le(width)
+    render_b.push_u32_le(height)
+    render_b.push_u32_le(std.f32.to_bits(1.0f32))
+    render_b.push_u32_le(std.f32.to_bits(1.0f32))
+    render_b.push_u32_le(std.f32.to_bits(0.0f32))
+    render_b.push_u32_le(std.f32.to_bits(0.0f32))
+    render_b.push_u32_le(std.f32.to_bits(1.0f32))
+    render_b.push_u32_le(std.f32.to_bits(1.0f32))
+    render_b.push_u32_le(std.f32.to_bits(0.0f32))
+    render_b.push_u32_le(std.f32.to_bits(0.0f32))
+    render_b.push_u32_le(samples)
+    render_b.push_u32_le(0u32)
+    for _ in 0u64..16u64 { render_b.push_byte(0u8) }
+    for _ in 0u64..32u64 { render_b.push_byte(0u8) }
+    let render_bytes = std.bytes.Bytes.into_vec(move render_b)
+    let render_len = render_bytes.len()
+    let render_slab = scene_core_bsg_slab_new(10u16, 1u16, 1u32, render_len, render_bytes)?
+    let render_hash = render_slab.hash
+    slabs.push(render_slab)
+    let root_b = std.bytes.Bytes.with_capacity(376u64)
+    for i in 0u64..16u64 { root_b.push_byte((i + 1u64).to_u8()) }
+    for i in 0u64..16u64 { root_b.push_byte((i + 17u64).to_u8()) }
+    bin_push_i32(mut root_b, scene.frame_current)
+    bin_push_f32(mut root_b, 0.0f32)
+    root_b.push_u32_le(24u32)
+    root_b.push_u32_le(1u32)
+    root_b.push_u64_le(0u64)
+    for _ in 0u64..6u64 { for _ in 0u64..32u64 { root_b.push_byte(0u8) } }
+    for k in 0u64..32u64 { root_b.push_byte(render_hash[k]) }
+    for _ in 0u64..2u64 { for _ in 0u64..32u64 { root_b.push_byte(0u8) } }
+    for k in 0u64..32u64 { root_b.push_byte(prov_hash[k]) }
+    let root_bytes = std.bytes.Bytes.into_vec(move root_b)
+    let root_len = root_bytes.len()
+    let root_slab = scene_core_bsg_slab_new(1u16, 1u16, 1u32, root_len, root_bytes)?
+    let root_hash = root_slab.hash
+    slabs.push(root_slab)
+    slabs.sort_by { x, y =>
+        if scene_core_cmp32(x.hash, y.hash) < 0i32 { .Less }
+        else if scene_core_cmp32(x.hash, y.hash) > 0i32 { .Greater }
+        else { .Equal }
+    }
+    let count = slabs.len()
+    if count > 4294967295u64 {
+        fail err_invalid("BSG1 slab count overflow")
+    }
+    let entries = std.bytes.Bytes.with_capacity(count * 64u64)
+    for i in 0u64..count {
+        let s = slabs[i]
+        for k in 0u64..32u64 { entries.push_byte(s.hash[k]) }
+        entries.push_u16_le(s.kind)
+        entries.push_u16_le(s.format)
+        entries.push_u32_le(s.stride)
+        entries.push_u64_le(s.count)
+        entries.push_u64_le(s.byte_len)
+        entries.push_u64_le(0u64)
+    }
+    let description = std.bytes.Bytes.with_capacity(128u64 + count * 64u64)
+    description.push_str("BSG1")
+    description.push_u16_le(1u16)
+    description.push_u16_le(0u16)
+    description.push_u64_le(0u64)
+    description.push_u64_le(0u64)
+    description.push_u32_le(count.to_u32())
+    description.push_u32_le(64u32)
+    for i in 0u64..32u64 { description.push_byte(root_hash[i]) }
+    for i in 0u64..32u64 { description.push_byte(scene_core_BSG_SCHEMA[i]) }
+    for _ in 0u64..32u64 { description.push_byte(0u8) }
+    description.push_bytes(entries.view_of())
+    let desc = std.bytes.Bytes.into_vec(move description)
+    let th = std.hash.Blake3.new()
+    th.update(std.bytes.of_str("BSG1/table"))
+    th.update(desc.view_of()[0u64..96u64])
+    th.update(entries.view_of())
+    let table_hash = th.finish()
+    for i in 0u64..32u64 { desc[96u64 + i] = table_hash[i] }
+    let total: u64 = 0u64
+    for i in 0u64..count {
+        let len = slabs[i].byte_len
+        let pad = if len == 0u64 { 64u64 } else { (64u64 - len % 64u64) % 64u64 }
+        total = checked_add_u64(total, checked_add_u64(len, pad)?)?
+    }
+    let arena_b = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..count {
+        let s = slabs[i]
+        arena_b.push_bytes(s.bytes.view_of())
+        let pad = if s.byte_len == 0u64 { 64u64 } else { (64u64 - s.byte_len % 64u64) % 64u64 }
+        for _ in 0u64..pad { arena_b.push_byte(0u8) }
+    }
+    let arena = std.bytes.Bytes.into_vec(move arena_b)
+    (desc, arena)
+}
+
+
+// ---------------------------------------------------------------------------
+// File, mesh resolution and evaluation helpers
+// ---------------------------------------------------------------------------
+
+priv fn scene_core_read_file(path: str) -> Vec<u8> needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match read_res {
+        .Ok(b) => b,
+        .Err(e) => fail err_io_at(path, e),
+    }
+}
+
+priv fn scene_core_write_file(path: str, data: [u8]) needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    let wr_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, data.to_vec())
+    match wr_res {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_at(path, e),
+    }
+}
+
+priv fn scene_core_object_removed(obj: SceneObject) -> bool {
+    match obj.idprops.get_cloned("baku_removed") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn scene_core_find_mesh_index(st: SceneState, mesh_id: u32) -> Option<u64> {
+    let .Some(oi) = st.find_object_idx(mesh_id) else { return .None }
+    let obj = st.objects[oi]
+    if obj.kind != BA_OBJ_MESH { return .None }
+    if scene_core_object_removed(obj) { return .None }
+    let .Some(did) = obj.data_id else { return .None }
+    st.find_mesh_idx(did)
+}
+
+priv fn scene_core_find_mesh_obj_index(st: SceneState, mesh_id: u32) -> Option<u64> {
+    let .Some(oi) = st.find_object_idx(mesh_id) else { return .None }
+    if st.objects[oi].kind != BA_OBJ_MESH { return .None }
+    if scene_core_object_removed(st.objects[oi]) { return .None }
+    .Some(oi)
+}
+
+priv fn scene_core_reject_removed_obj(st: SceneState, mesh_id: u32) fails { FfiError } {
+    if st.find_object_idx(mesh_id) is .Some(oi) {
+        if scene_core_object_removed(st.objects[oi]) {
+            fail err_invalid("object $mesh_id has been removed")
+        }
+    }
+}
+
+priv fn scene_core_live_name_used(st: SceneState, name: str) -> bool {
+    for i in 0u64..st.objects.len() {
+        let o = st.objects[i]
+        if scene_core_object_removed(o) { continue }
+        if o.hidden_viewport && o.hidden_render { continue }
+        if o.name == name { return true }
+    }
+    false
+}
+
+priv fn scene_core_unique_name(st: SceneState, base: str) -> str {
+    if !scene_core_live_name_used(st, base) { return base.clone() }
+    let n: u32 = 1u32
+    while true {
+        let cand = format_suffix_3(base.clone(), n)
+        if !scene_core_live_name_used(st, cand) { return cand }
+        n += 1u32
+    }
+    base.clone()
+}
+
+priv fn scene_core_add_mesh_inner(mut st: SceneState, name: str, move positions: Vec<[f32; 3]>, move indices: Vec<u32>) -> u32 fails { FfiError } {
+    let final_name = name.clone()
+    if scene_core_live_name_used(st, name) {
+        if st.is_engine {
+            final_name = scene_core_unique_name(st, name)
+        } else {
+            fail err_invalid("duplicate mesh name")
+        }
+    }
+    let obj_id = st.alloc_obj_id()?
+    let mesh_data_id = st.alloc_id()?
+    let mut_mesh = MeshData.new(mesh_data_id, final_name.clone())
+    mut_mesh.positions = positions
+    mut_mesh.indices = indices
+    mut_mesh.material_indices = Vec.filled<u32>(mut_mesh.indices.len() / 3u64, 0u32)
+    mut_mesh.sharp_faces = Vec.filled<bool>(mut_mesh.indices.len() / 3u64, true)
+    mut_mesh.users = 1u32
+    let obj = SceneObject.new(obj_id, final_name, BA_OBJ_MESH, .Some(mesh_data_id))
+    if st.collections.len() > 0u64 {
+        let cid = st.collections[0u64].id
+        obj.collections.push(cid)
+        st.collections[0u64].objects.push(obj_id)
+    }
+    st.meshes.push(mut_mesh)
+    st.objects.push(obj)
+    st.edited = true
+    obj_id
+}
+
+priv fn scene_core_update_mesh_inner(
+    mut st: SceneState,
+    mesh_id: u32,
+    move positions: Vec<[f32; 3]>,
+    move norms: Option<Vec<[f32; 3]>>,
+    move new_indices: Option<Vec<u32>>,
+) fails { FfiError } {
+    scene_core_reject_removed_obj(st, mesh_id)?
+    let .Some(mi) = scene_core_find_mesh_index(st, mesh_id) else {
+        fail err_invalid("mesh index")
+    }
+    let vertex_count = positions.len()
+    let mesh = st.meshes[mi].clone()
+    let indices_for_count = new_indices.clone()
+    let corner_count: u64 = match indices_for_count {
+        .Some(tris) => tris.len(),
+        .None => {
+            for i in 0u64..mesh.indices.len() {
+                if mesh.indices[i].to_u64() >= vertex_count {
+                    fail err_invalid("existing topology references vertex outside updated xyz buffer")
+                }
+            }
+            mesh.indices.len()
+        },
+    }
+    let parsed_normals: Option<(u32, Vec<[f32; 3]>)> = match norms {
+        .Some(ns) => {
+            if ns.len() == vertex_count {
+                .Some((0u32, ns))
+            } else if ns.len() == corner_count {
+                .Some((1u32, ns))
+            } else {
+                fail err_invalid("normals_len must match xyz_len (per-vertex) or corner_count * 3 (per-corner)")
+            }
+        },
+        .None => .None,
+    }
+    let next = st.meshes[mi].clone()
+    next.positions = positions
+    match new_indices {
+        .Some(tris) => {
+            let tri_count = tris.len() / 3u64
+            let first_mat: Option<u32> = if next.material_indices.is_empty() { .None } else { .Some(next.material_indices[0u64]) }
+            if next.material_indices.len() != tri_count {
+                if first_mat is .Some(m) {
+                    next.material_indices = Vec.filled<u32>(tri_count, m)
+                } else {
+                    next.material_indices = Vec.new<u32>()
+                }
+            }
+            let new_corners = tris.len()
+            if !next.uv_layers.is_empty() && next.uv_layers[0u64].uvs.len() != new_corners {
+                next.uv_layers = Vec.new<UvLayer>()
+            }
+            let old_sharp = next.sharp_faces.clone()
+            if old_sharp.len() == tri_count {
+                next.sharp_faces = old_sharp
+            } else {
+                next.sharp_faces = Vec.new<bool>()
+            }
+            next.sharp_edges = Vec.new<bool>()
+            next.edge_creases = Vec.new<f32>()
+            next.indices = tris
+            next.edges = Vec.new<[i32; 2]>()
+            next.face_offsets = Vec.new<u32>()
+            next.corner_verts = Vec.new<u32>()
+        },
+        .None => {},
+    }
+    match parsed_normals {
+        .Some(pair) => {
+            let per_corner = pair.0
+            let ns = pair.1
+            let flat = Vec.new<f32>()
+            for i in 0u64..ns.len() {
+                flat.push(ns[i][0u64])
+                flat.push(ns[i][1u64])
+                flat.push(ns[i][2u64])
+            }
+            if per_corner == 0u32 {
+                next.normals = ns
+                next.set_attr_floats("custom_normal", BA_POINT_DOMAIN, 3u32, 0u32, move flat)
+            } else {
+                next.normals = Vec.new<[f32; 3]>()
+                next.set_attr_floats("custom_normal", BA_CORNER_DOMAIN, 3u32, 0u32, move flat)
+            }
+        },
+        .None => {
+            next.normals = Vec.new<[f32; 3]>()
+            let _ = next.remove_attr("custom_normal")
+        },
+    }
+    st.meshes[mi] = next
+    st.edited = true
+}
+
+priv fn scene_core_mat4_det(m: Mat4) -> f32 {
+    let m0 = m.m[0u64]
+    let m1 = m.m[1u64]
+    let m2 = m.m[2u64]
+    let m4 = m.m[4u64]
+    let m5 = m.m[5u64]
+    let m6 = m.m[6u64]
+    let m8 = m.m[8u64]
+    let m9 = m.m[9u64]
+    let m10 = m.m[10u64]
+    m0 * (m5 * m10 - m9 * m6) - m4 * (m1 * m10 - m9 * m2) + m8 * (m1 * m6 - m5 * m2)
+}
+
+priv fn scene_core_edge_mid(mut positions: Vec<[f32; 3]>, mut cache: Map<u64, u32>, a: u32, b: u32) -> u32 fails { FfiError } {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let key = (lo.to_u64() << 32u64) | hi.to_u64()
+    if cache.get_cloned(key) is .Some(v) { return v }
+    if positions.len() >= MAX_VERTICES {
+        fail err_invalid("subdivision exceeds vertex work bound")
+    }
+    let pa = positions[lo.to_u64()]
+    let pb = positions[hi.to_u64()]
+    let mid = [
+        (pa[0u64] + pb[0u64]) * 0.5f32,
+        (pa[1u64] + pb[1u64]) * 0.5f32,
+        (pa[2u64] + pb[2u64]) * 0.5f32,
+    ]
+    positions.push(mid)
+    let idx = (positions.len() - 1u64).to_u32()
+    cache.insert(key, idx)
+    idx
+}
+
+priv fn scene_core_subdivide_mesh(mut mesh: MeshData, levels: u32) fails { FfiError } {
+    let lvl: u32 = 0u32
+    while lvl < levels {
+        if mesh.indices.len() % 3u64 != 0u64 {
+            fail err_invalid("invalid mesh topology")
+        }
+        let old_positions = mesh.positions.clone()
+        let old_indices = mesh.indices.clone()
+        let old_mats = mesh.material_indices.clone()
+        let old_sharp = mesh.sharp_faces.clone()
+        let old_uvs = mesh.uv_layers.clone()
+        let new_positions = Vec.new<[f32; 3]>()
+        for i in 0u64..old_positions.len() { new_positions.push(old_positions[i]) }
+        let cache = Map.new<u64, u32>()
+        let new_indices = Vec.new<u32>()
+        let new_mats = Vec.new<u32>()
+        let new_sharp = Vec.new<bool>()
+        let new_uv_layers = Vec.new<UvLayer>()
+        for li in 0u64..old_uvs.len() {
+            new_uv_layers.push(UvLayer { name: old_uvs[li].name.clone(), uvs: Vec.new<[f32; 2]>() })
+        }
+        let tri_count = old_indices.len() / 3u64
+        for t in 0u64..tri_count {
+            let base = t * 3u64
+            let va = old_indices[base]
+            let vb = old_indices[base + 1u64]
+            let vc = old_indices[base + 2u64]
+            let nv = old_positions.len()
+            if va.to_u64() >= nv || vb.to_u64() >= nv || vc.to_u64() >= nv {
+                fail err_invalid("corner vertex out of range")
+            }
+            let mab = scene_core_edge_mid(mut new_positions, mut cache, va, vb)?
+            let mbc = scene_core_edge_mid(mut new_positions, mut cache, vb, vc)?
+            let mca = scene_core_edge_mid(mut new_positions, mut cache, vc, va)?
+            new_indices.push(va)
+            new_indices.push(mab)
+            new_indices.push(mca)
+            new_indices.push(mab)
+            new_indices.push(vb)
+            new_indices.push(mbc)
+            new_indices.push(mca)
+            new_indices.push(mbc)
+            new_indices.push(vc)
+            new_indices.push(mab)
+            new_indices.push(mbc)
+            new_indices.push(mca)
+            let mat = if t < old_mats.len() { old_mats[t] } else { 0u32 }
+            if !old_mats.is_empty() {
+                new_mats.push(mat)
+                new_mats.push(mat)
+                new_mats.push(mat)
+                new_mats.push(mat)
+            }
+            let sf = if t < old_sharp.len() { old_sharp[t] } else { false }
+            if !old_sharp.is_empty() {
+                new_sharp.push(sf)
+                new_sharp.push(sf)
+                new_sharp.push(sf)
+                new_sharp.push(sf)
+            }
+            for li in 0u64..old_uvs.len() {
+                let has = old_uvs[li].uvs.len() >= base + 3u64
+                let u0: [f32; 2] = if has { old_uvs[li].uvs[base] } else { [0.0f32, 0.0f32] }
+                let u1: [f32; 2] = if has { old_uvs[li].uvs[base + 1u64] } else { [0.0f32, 0.0f32] }
+                let u2: [f32; 2] = if has { old_uvs[li].uvs[base + 2u64] } else { [0.0f32, 0.0f32] }
+                let u01 = [(u0[0u64] + u1[0u64]) * 0.5f32, (u0[1u64] + u1[1u64]) * 0.5f32]
+                let u12 = [(u1[0u64] + u2[0u64]) * 0.5f32, (u1[1u64] + u2[1u64]) * 0.5f32]
+                let u20 = [(u2[0u64] + u0[0u64]) * 0.5f32, (u2[1u64] + u0[1u64]) * 0.5f32]
+                new_uv_layers[li].uvs.push(u0)
+                new_uv_layers[li].uvs.push(u01)
+                new_uv_layers[li].uvs.push(u20)
+                new_uv_layers[li].uvs.push(u01)
+                new_uv_layers[li].uvs.push(u1)
+                new_uv_layers[li].uvs.push(u12)
+                new_uv_layers[li].uvs.push(u20)
+                new_uv_layers[li].uvs.push(u12)
+                new_uv_layers[li].uvs.push(u2)
+                new_uv_layers[li].uvs.push(u01)
+                new_uv_layers[li].uvs.push(u12)
+                new_uv_layers[li].uvs.push(u20)
+            }
+        }
+        mesh.positions = new_positions
+        mesh.indices = new_indices
+        mesh.material_indices = new_mats
+        mesh.sharp_faces = new_sharp
+        mesh.uv_layers = new_uv_layers
+        mesh.edges = Vec.new<[i32; 2]>()
+        mesh.sharp_edges = Vec.new<bool>()
+        mesh.normals = Vec.new<[f32; 3]>()
+        mesh.face_offsets = Vec.new<u32>()
+        mesh.corner_verts = Vec.new<u32>()
+        lvl += 1u32
+    }
+}
+
+priv fn scene_core_geonodes_inner(mut st: SceneState, mesh_id: u32, matrix: Mat4, levels: u32) fails { FfiError } {
+    scene_core_reject_removed_obj(st, mesh_id)?
+    let .Some(mi) = scene_core_find_mesh_index(st, mesh_id) else {
+        fail err_invalid("mesh index")
+    }
+    let mesh = st.meshes[mi].clone()
+    if !mesh.shape_keys.is_empty() || !mesh.vertex_groups.is_empty() {
+        fail err_invalid("evaluate geometry before binding attributes, morphs, curves or cloth")
+    }
+    if mesh.indices.len() % 3u64 != 0u64 {
+        fail err_invalid("invalid mesh topology")
+    }
+    let nv = mesh.positions.len()
+    if nv > MAX_VERTICES {
+        fail err_invalid("mesh exceeds vertex work bound")
+    }
+    for i in 0u64..nv {
+        let p = mesh.positions[i]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            fail err_invalid("non-finite vertex position")
+        }
+    }
+    let nc = mesh.indices.len()
+    if nc > I32_MAX_U64 {
+        fail err_invalid("mesh exceeds corner work bound")
+    }
+    for i in 0u64..nc {
+        if mesh.indices[i].to_u64() >= nv {
+            fail err_invalid("corner vertex index out of range")
+        }
+    }
+    let faces = nc / 3u64
+    if faces > I32_MAX_U64 - 1u64 {
+        fail err_invalid("mesh exceeds face work bound")
+    }
+    for f in 0u64..faces {
+        let a = mesh.indices[f * 3u64]
+        let b = mesh.indices[f * 3u64 + 1u64]
+        let c = mesh.indices[f * 3u64 + 2u64]
+        if a == b || a == c || b == c {
+            fail err_invalid("duplicate vertex in face")
+        }
+    }
+    for i in 0u64..mesh.edges.len() {
+        let e = mesh.edges[i]
+        if e[0u64] < 0i32 || e[1u64] < 0i32 || e[0u64].to_u64() >= nv || e[1u64].to_u64() >= nv {
+            fail err_invalid("edge vertex index out of range")
+        }
+        if e[0u64] == e[1u64] {
+            fail err_invalid("self-loop edge")
+        }
+    }
+    if !mesh.material_indices.is_empty() && mesh.material_indices.len() != faces {
+        fail err_invalid("material index count does not match faces")
+    }
+    for li in 0u64..mesh.uv_layers.len() {
+        let layer = mesh.uv_layers[li].clone()
+        if layer.uvs.len() != nc {
+            fail err_invalid("uv count does not match corner count")
+        }
+        let assigned = Vec.new<bool>()
+        let per_vert = Vec.new<[f32; 2]>()
+        for v in 0u64..nv {
+            assigned.push(false)
+            per_vert.push([0.0f32, 0.0f32])
+        }
+        for c in 0u64..nc {
+            let uv = layer.uvs[c]
+            if !std.f32.is_finite(uv[0u64]) || !std.f32.is_finite(uv[1u64]) {
+                fail err_invalid("non-finite uv")
+            }
+            let v = mesh.indices[c].to_u64()
+            if assigned[v] {
+                let prev = per_vert[v]
+                if prev[0u64] != uv[0u64] || prev[1u64] != uv[1u64] {
+                    fail err_invalid("conflicting corner UVs for vertex $v are not supported")
+                }
+            } else {
+                assigned[v] = true
+                per_vert[v] = uv
+            }
+        }
+    }
+    let eff_levels = if faces == 0u64 { 0u32 } else { levels }
+    let wv: u64 = nv
+    let wf: u64 = faces
+    let wi: u64 = nc
+    let cur_v: u64 = wv
+    let cur_f: u64 = wf
+    let cur_i: u64 = wi
+    let lv: u32 = 0u32
+    while lv < eff_levels {
+        let next_v = checked_add_u64(checked_add_u64(cur_v, cur_i)?, cur_f)?
+        if next_v > MAX_VERTICES {
+            fail err_invalid("subdivision exceeds vertex work bound")
+        }
+        let next_i = checked_mul_u64(cur_i, 4u64)?
+        if next_i > I32_MAX_U64 {
+            fail err_invalid("subdivision exceeds index work bound")
+        }
+        if cur_i > I32_MAX_U64 - 1u64 {
+            fail err_invalid("subdivision exceeds face work bound")
+        }
+        cur_v = next_v
+        cur_f = cur_i
+        cur_i = next_i
+        lv += 1u32
+    }
+    let next = st.meshes[mi].clone()
+    let transformed = Vec.new<[f32; 3]>()
+    for i in 0u64..next.positions.len() {
+        let q = matrix.transform_point(Vec3.from_arr(next.positions[i]))
+        if !std.f32.is_finite(q.x) || !std.f32.is_finite(q.y) || !std.f32.is_finite(q.z) {
+            fail err_invalid("non-finite evaluated position")
+        }
+        transformed.push([q.x, q.y, q.z])
+    }
+    let det = scene_core_mat4_det(matrix)
+    let reverse = det < 0.0f32
+    if reverse {
+        let tris = next.indices.len() / 3u64
+        for t in 0u64..tris {
+            let base = t * 3u64
+            let b = next.indices[base + 1u64]
+            next.indices[base + 1u64] = next.indices[base + 2u64]
+            next.indices[base + 2u64] = b
+            for li in 0u64..next.uv_layers.len() {
+                if next.uv_layers[li].uvs.len() >= base + 3u64 {
+                    let u = next.uv_layers[li].uvs[base + 1u64]
+                    next.uv_layers[li].uvs[base + 1u64] = next.uv_layers[li].uvs[base + 2u64]
+                    next.uv_layers[li].uvs[base + 2u64] = u
+                }
+            }
+        }
+    }
+    next.positions = transformed
+    if !next.normals.is_empty() {
+        if next.normals.len() == next.positions.len() {
+            for i in 0u64..next.normals.len() {
+                let n = matrix.transform_vec(Vec3.from_arr(next.normals[i])).normalize_or(Vec3.unit_z())
+                next.normals[i] = [n.x, n.y, n.z]
+            }
+        } else {
+            next.normals = Vec.new<[f32; 3]>()
+        }
+    }
+    if eff_levels > 0u32 {
+        next.face_offsets = Vec.new<u32>()
+        next.corner_verts = Vec.new<u32>()
+        scene_core_subdivide_mesh(mut next, eff_levels)?
+    }
+    st.meshes[mi] = next
+    st.edited = true
+}
+
+priv fn scene_core_anim_eval_inner(mut st: SceneState, arm_name: str, frame: f32) needs { CoreBackend } fails { FfiError } {
+    let .Some(sb) = st.source_bytes.clone() else {
+        fail err_invalid("open a rigged blend first")
+    }
+    let bind_scene = CoreBackend.open_blend_bytes(sb.view_of(), st.is_engine)?
+    let .Some(aoi) = st.find_object_by_name(arm_name) else {
+        fail err_engine("missing armature object '$arm_name'")
+    }
+    if st.objects[aoi].kind != BA_OBJ_ARMATURE {
+        fail err_engine("object '$arm_name' is not an armature")
+    }
+    let arm_obj_id = st.objects[aoi].id
+    let arm_data_id = match st.objects[aoi].data_id {
+        .Some(d) => d,
+        .None => fail err_engine("armature object '$arm_name' has no armature data"),
+    }
+    if st.find_armature_idx(arm_data_id).is_none() {
+        fail err_engine("missing armature data for '$arm_name'")
+    }
+    let targets = Vec.new<u64>()
+    for oi in 0u64..st.objects.len() {
+        if st.objects[oi].kind != BA_OBJ_MESH { continue }
+        if scene_core_object_removed(st.objects[oi]) { continue }
+        let obj = st.objects[oi].clone()
+        let bound = for m in obj.modifiers {
+            if m.kind == BA_MOD_ARMATURE {
+                if m.target_name == arm_name || m.spec.target_id == arm_obj_id {
+                    break true
+                }
+            }
+        } else { false }
+        if bound { targets.push(oi) }
+    }
+    if targets.is_empty() {
+        fail err_engine("no scene mesh matches meshes skinned to armature '$arm_name'")
+    }
+    let bone_pairs = CoreBackend.eval_armature_frame(bind_scene, arm_name, frame)?
+    let bone_mats = Map.new<str, Mat4>()
+    for pair in bone_pairs {
+        bone_mats.insert(pair.0.clone(), Mat4 { m: pair.1 })
+    }
+    let staged_mesh = Vec.new<u64>()
+    let staged_positions = Vec.new<Vec<[f32; 3]>>()
+    for ti in 0u64..targets.len() {
+        let oi = targets[ti]
+        let .Some(did) = st.objects[oi].data_id else { continue }
+        let .Some(mi) = st.find_mesh_idx(did) else { continue }
+        let obj_name = st.objects[oi].name.clone()
+        let mesh_name = st.meshes[mi].name.clone()
+        let bind_mi_opt: Option<u64> = if bind_scene.find_object_by_name(obj_name) is .Some(boi) {
+            match bind_scene.objects[boi].data_id {
+                .Some(bdid) => bind_scene.find_mesh_idx(bdid),
+                .None => bind_scene.find_mesh_by_name(mesh_name),
+            }
+        } else {
+            bind_scene.find_mesh_by_name(mesh_name)
+        }
+        let .Some(bmi) = bind_mi_opt else {
+            fail err_engine("missing bind-pose mesh for animation target '${st.objects[oi].name}'")
+        }
+        let bind_mesh = bind_scene.meshes[bmi].clone()
+        let cur_mesh = st.meshes[mi].clone()
+        if cur_mesh.positions.len() != bind_mesh.positions.len() {
+            fail err_engine("mesh '${cur_mesh.name}' vertex count does not match source bind pose")
+        }
+        let positions = Vec.new<[f32; 3]>()
+        for vi in 0u64..bind_mesh.positions.len() {
+            let p = Vec3.from_arr(bind_mesh.positions[vi])
+            let acc = Vec3.zero()
+            let wsum: f32 = 0.0f32
+            for gi in 0u64..cur_mesh.vertex_groups.len() {
+                let grp = cur_mesh.vertex_groups[gi].clone()
+                let w_opt: Option<f32> = for pair in grp.weights {
+                    if pair.0.to_u64() == vi { break .Some(pair.1) }
+                } else { .None }
+                if w_opt is .Some(w) {
+                    if w > 0.0f32 {
+                        if bone_mats.lookup(grp.name.clone()) is .Some(bm) {
+                            let q = bm.transform_point(p)
+                            acc = acc.add(q.scale(w))
+                            wsum = wsum + w
+                        }
+                    }
+                }
+            }
+            let out = if wsum > 0.0f32 { acc.scale(1.0f32 / wsum) } else { p }
+            if !std.f32.is_finite(out.x) || !std.f32.is_finite(out.y) || !std.f32.is_finite(out.z) {
+                fail err_engine("non-finite evaluated vertex")
+            }
+            positions.push([out.x, out.y, out.z])
+        }
+        staged_mesh.push(mi)
+        staged_positions.push(positions)
+    }
+    for i in 0u64..staged_mesh.len() {
+        let mi = staged_mesh[i]
+        st.meshes[mi].positions = staged_positions[i].clone()
+    }
+    st.edited = true
+}
+
+// ---------------------------------------------------------------------------
+// C ABI entry points
+// ---------------------------------------------------------------------------
+
+pub fn impl_ba_scene_new(out: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out, 8u64)?
+    let st = SceneState.new(.Document)
+    let handle = scene_insert(move st, SCENE_TAG_DOCUMENT)?
+    write_out_u64(out, handle)?
+}
+
+pub fn impl_ba_scene_open_blend(path: u64, out: u64) needs { std.Unsafe, std.sys.Fs, FfiOs, CoreBackend } fails { FfiError } {
+    check_ptr(out, 8u64)?
+    let resolved = read_path_text(path)?
+    let bytes = scene_core_read_file(resolved)?
+    let st = CoreBackend.open_blend_bytes(bytes.view_of(), false)?
+    st.source_path = .Some(resolved.clone())
+    st.source_bytes = .Some(bytes)
+    st.is_engine = false
+    st.live_borrowed = false
+    st.edited = false
+    let handle = scene_insert(move st, SCENE_TAG_DOCUMENT)?
+    write_out_u64(out, handle)?
+}
+
+priv fn scene_core_save_blend_inner(mut st: SceneState, path: str) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend } fails { FfiError } {
+    if st.is_engine {
+        engine_persist_sim_sources_for_save(mut st, path, false)?
+    }
+    if !st.edited {
+        match st.source_bytes.clone() {
+            .Some(bytes) => {
+                scene_core_write_file(path, bytes.view_of())?
+                st.saved_in_run = true
+                return
+            },
+            .None => {},
+        }
+    }
+    let bytes = CoreBackend.save_blend_bytes(st, false)?
+    scene_core_write_file(path, bytes.view_of())?
+    st.saved_in_run = true
+}
+
+pub fn impl_ba_scene_save_blend(scene: u64, path: u64) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend } fails { FfiError } {
+    let resolved = read_path_text(path)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try scene_core_save_blend_inner(mut st, resolved)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_free(scene: u64) needs { FfiOs, RenderBackend } fails { FfiError } {
+    let removed = table_remove_unless_tag<SceneState>(SLOT_SCENES, scene, SCENE_TAG_ENGINE_BORROWED, "cannot free the host session's live scene")?
+    let wid = warm_worker_take(scene)
+    let wid2 = match removed { .Some(st) => st.warm_worker_id, .None => 0u64 }
+    if wid != 0u64 { RenderBackend.warm_close(wid) }
+    if wid2 != 0u64 && wid2 != wid { RenderBackend.warm_close(wid2) }
+}
+
+pub fn impl_ba_scene_add_mesh(scene: u64, name: u64, xyz: u64, vertex_count: u64, indices: u64, triangle_count: u64, mesh_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(mesh_id, 4u64)?
+    let name_text = read_text(name)?
+    if name_text == "Camera" || name_text == "Light" || vertex_count < 3u64 || vertex_count > MAX_VERTICES || triangle_count < 1u64 || triangle_count > MAX_TRIANGLES {
+        fail err_invalid("invalid mesh name or counts")
+    }
+    let max_count = if vertex_count > triangle_count { vertex_count } else { triangle_count }
+    if max_count > ISIZE_MAX / 12u64 {
+        fail err_invalid("invalid mesh name or counts")
+    }
+    let xyz_vals = read_f32_slice(xyz, vertex_count * 3u64)?
+    let idx_vals = read_u32_slice(indices, triangle_count * 3u64)?
+    let positions = Vec.new<[f32; 3]>()
+    for i in 0u64..vertex_count {
+        let x = xyz_vals[i * 3u64]
+        let y = xyz_vals[i * 3u64 + 1u64]
+        let z = xyz_vals[i * 3u64 + 2u64]
+        if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+            fail err_invalid("nonfinite position or invalid triangle")
+        }
+        positions.push([x, y, z])
+    }
+    for t in 0u64..triangle_count {
+        let a = idx_vals[t * 3u64]
+        let b = idx_vals[t * 3u64 + 1u64]
+        let c = idx_vals[t * 3u64 + 2u64]
+        if a == b || a == c || b == c || a.to_u64() >= vertex_count || b.to_u64() >= vertex_count || c.to_u64() >= vertex_count {
+            fail err_invalid("nonfinite position or invalid triangle")
+        }
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try scene_core_add_mesh_inner(mut st, name_text, move positions, move idx_vals)
+    scene_put(s_idx, s_bid, move st)
+    let obj_id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(mesh_id, obj_id)?
+}
+
+pub fn impl_ba_scene_update_mesh(scene: u64, mesh_id: u32, xyz: u64, xyz_len: u64, normals: u64, normals_len: u64, indices: u64, indices_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    if xyz_len < 9u64 || xyz_len % 3u64 != 0u64 {
+        fail err_invalid("xyz_len must be a multiple of 3 and >= 9")
+    }
+    let vertex_count = xyz_len / 3u64
+    if vertex_count > MAX_VERTICES || vertex_count > ISIZE_MAX / 12u64 {
+        fail err_invalid("vertex count out of range")
+    }
+    let xyz_vals = read_f32_slice(xyz, xyz_len)?
+    let positions = Vec.new<[f32; 3]>()
+    for i in 0u64..vertex_count {
+        let x = xyz_vals[i * 3u64]
+        let y = xyz_vals[i * 3u64 + 1u64]
+        let z = xyz_vals[i * 3u64 + 2u64]
+        if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+            fail err_invalid("nonfinite vertex position")
+        }
+        positions.push([x, y, z])
+    }
+    let new_indices_opt: Option<Vec<u32>> = if indices_len > 0u64 {
+        if indices_len % 3u64 != 0u64 {
+            fail err_invalid("indices_len must be a multiple of 3")
+        }
+        let tri_count = indices_len / 3u64
+        if tri_count > MAX_TRIANGLES || tri_count > ISIZE_MAX / 12u64 {
+            fail err_invalid("triangle count out of range")
+        }
+        let tris = read_u32_slice(indices, indices_len)?
+        for t in 0u64..tri_count {
+            let a = tris[t * 3u64]
+            let b = tris[t * 3u64 + 1u64]
+            let c = tris[t * 3u64 + 2u64]
+            if a == b || a == c || b == c || a.to_u64() >= vertex_count || b.to_u64() >= vertex_count || c.to_u64() >= vertex_count {
+                fail err_invalid("invalid or degenerate triangle index")
+            }
+        }
+        .Some(tris)
+    } else {
+        .None
+    }
+    let norms_opt: Option<Vec<[f32; 3]>> = if normals_len > 0u64 {
+        if normals_len % 3u64 != 0u64 {
+            fail err_invalid("normals_len must be a multiple of 3")
+        }
+        let n_count = normals_len / 3u64
+        let vals = read_f32_slice(normals, normals_len)?
+        let ns = Vec.new<[f32; 3]>()
+        for i in 0u64..n_count {
+            let x = vals[i * 3u64]
+            let y = vals[i * 3u64 + 1u64]
+            let z = vals[i * 3u64 + 2u64]
+            if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+                fail err_invalid("nonfinite normal")
+            }
+            ns.push([x, y, z])
+        }
+        .Some(ns)
+    } else {
+        .None
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try scene_core_update_mesh_inner(mut st, mesh_id, move positions, move norms_opt, move new_indices_opt)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_set_transform(scene: u64, mesh_id: u32, trs: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let vals = read_f32_slice(trs, 9u64)?
+    for i in 0u64..9u64 {
+        if !std.f32.is_finite(vals[i]) {
+            fail err_invalid("invalid TRS")
+        }
+    }
+    if vals[6u64] == 0.0f32 || vals[7u64] == 0.0f32 || vals[8u64] == 0.0f32 {
+        fail err_invalid("invalid TRS")
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try scene_core_set_transform_inner(mut st, mesh_id, vals.view_of())
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn scene_core_set_transform_inner(mut st: SceneState, mesh_id: u32, vals: [f32]) fails { FfiError } {
+    scene_core_reject_removed_obj(st, mesh_id)?
+    if st.find_object_idx(mesh_id) is .Some(oi) {
+        if st.objects[oi].library is .Some(_) && !st.objects[oi].is_override {
+            fail err_invalid("linked datablock: create a local override first")
+        }
+    }
+    let .Some(oi) = scene_core_find_mesh_obj_index(st, mesh_id) else {
+        fail err_invalid("mesh index")
+    }
+    let tr = Transform {
+        location: [vals[0u64], vals[1u64], vals[2u64]],
+        rotation: [vals[3u64], vals[4u64], vals[5u64]],
+        scale: [vals[6u64], vals[7u64], vals[8u64]],
+    }
+    st.objects[oi].transform = tr
+    st.edited = true
+}
+
+pub fn impl_ba_scene_export_bsg1(scene: u64, descriptor: u64, arena: u64, width: u32, height: u32, samples: u32) needs { std.sys.Fs, FfiOs, CoreBackend } fails { FfiError } {
+    let descriptor_path = read_path_text(descriptor)?
+    let arena_path = read_path_text(arena)?
+    if descriptor_path == arena_path {
+        fail err_invalid("descriptor and arena must differ")
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try CoreBackend.export_bsg1(st, width, height, samples)
+    scene_put(s_idx, s_bid, move st)
+    let pair = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    scene_core_write_file(arena_path, pair.1.view_of())?
+    scene_core_write_file(descriptor_path, pair.0.view_of())?
+}
+
+pub fn impl_ba_geonodes_eval(scene: u64, mesh_id: u32, matrix: u64, subdivision_levels: u32) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let vals = read_f32_slice(matrix, 16u64)?
+    let arr: [f32; 16] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    for i in 0u64..16u64 {
+        if !std.f32.is_finite(vals[i]) {
+            fail err_invalid("non-finite transform")
+        }
+        arr[i] = vals[i]
+    }
+    if std.f32.abs(arr[3u64]) > 1e-5f32 || std.f32.abs(arr[7u64]) > 1e-5f32 || std.f32.abs(arr[11u64]) > 1e-5f32 || std.f32.abs(arr[15u64] - 1.0f32) > 1e-5f32 {
+        fail err_invalid("expected finite affine transform")
+    }
+    let mat = Mat4 { m: arr }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try scene_core_geonodes_inner(mut st, mesh_id, mat, subdivision_levels)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_anim_eval_frame(scene: u64, armature: u64, frame: f32) needs { FfiOs, CoreBackend } fails { FfiError } {
+    let arm_name = read_text(armature)?
+    if !std.f32.is_finite(frame) {
+        fail err_invalid("invalid frame")
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try scene_core_anim_eval_inner(mut st, arm_name, frame)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_set_film_engine(scene: u64, engine_name: u64, out_prev: u64) needs { FfiOs, std.Unsafe } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    scene_put(s_idx, s_bid, move st)
+    let raw = read_cstr(engine_name)?
+    let up = ascii_upper(raw.trim())
+    let next_tag: u32 = match up {
+        "CYCLES" | "" => 0u32,
+        "WORKBENCH" | "BLENDER_WORKBENCH" => 1u32,
+        "WIREFRAME" => 2u32,
+        _ => fail err_invalid("unknown film engine \"$raw\" (expected CYCLES, WORKBENCH, BLENDER_WORKBENCH, or WIREFRAME)"),
+    }
+    if out_prev != 0u64 {
+        check_ptr(out_prev, 4u64)?
+    }
+    let prev = FfiOs.preview_swap(next_tag)
+    if out_prev != 0u64 {
+        write_out_u32(out_prev, prev)?
+    }
+}
+
+pub fn impl_ba_scene_set_render_engine(scene: u64, engine_name: u64) needs { FfiOs } fails { FfiError } {
+    let raw = read_text(engine_name)?
+    let canonical = canonical_render_engine(raw)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    st.render_engine = canonical.clone()
+    st.edited = true
+    scene_put(s_idx, s_bid, move st)
+}
+

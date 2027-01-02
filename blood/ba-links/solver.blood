@@ -1,0 +1,3323 @@
+namespace ba_links
+
+// Pure-Blood constraint solver step: predictor, Newton iterations with banded
+// Cholesky, Armijo line search, contacts, friction, joints, settling, and
+// diagnostics for ba_links.
+
+priv fn lv_len(v: math.DVec3) -> f64 {
+    std.f64.sqrt(math.DVec3.length_sq(v))
+}
+
+priv fn lv_try_normalize(v: math.DVec3) -> Option<math.DVec3> {
+    if !math.DVec3.is_finite(v) {
+        return Option.None
+    }
+    let d = math.DVec3.length_sq(v)
+    let rcp = 1.0 / std.f64.sqrt(d)
+    if std.f64.is_finite(rcp) && rcp > 0.0 {
+        .Some(math.DVec3.scale(v, rcp))
+    } else {
+        Option.None
+    }
+}
+
+priv fn lv_normalize_or(v: math.DVec3, fallback: math.DVec3) -> math.DVec3 {
+    if !math.DVec3.is_finite(v) {
+        return fallback
+    }
+    let d = math.DVec3.length_sq(v)
+    let rcp = 1.0 / std.f64.sqrt(d)
+    if std.f64.is_finite(rcp) && rcp > 0.0 {
+        math.DVec3.scale(v, rcp)
+    } else {
+        fallback
+    }
+}
+
+priv fn lv_normalize_or_zero(v: math.DVec3) -> math.DVec3 {
+    lv_normalize_or(v, math.DVec3.ZERO)
+}
+
+priv fn lv_vdiv_scalar(v: math.DVec3, s: f64) -> math.DVec3 {
+    math.DVec3.new(v.x / s, v.y / s, v.z / s)
+}
+
+priv fn lv_dq_normalize(q: math.DQuat) -> Option<math.DQuat> {
+    if !math.DQuat.is_finite(q) {
+        return Option.None
+    }
+    let d = (q.x * q.x + q.y * q.y + q.z * q.z) + q.w * q.w
+    let len = std.f64.sqrt(d)
+    let rcp = 1.0 / len
+    if !std.f64.is_finite(rcp) || !(rcp > 0.0) {
+        return Option.None
+    }
+    let out = math.DQuat.from_xyzw(q.x * rcp, q.y * rcp, q.z * rcp, q.w * rcp)
+    if math.DQuat.is_finite(out) {
+        .Some(out)
+    } else {
+        Option.None
+    }
+}
+
+priv fn lv_qrot(q: math.DQuat, v: math.DVec3) -> math.DVec3 {
+    if !math.DQuat.is_finite(q) || !math.DVec3.is_finite(v) {
+        return v
+    }
+    let w = q.w
+    let b = math.DVec3.new(q.x, q.y, q.z)
+    let b2 = math.DVec3.dot(b, b)
+    let t1 = math.DVec3.scale(v, w * w - b2)
+    let t2 = math.DVec3.scale(b, math.DVec3.dot(v, b) * 2.0)
+    let t3 = math.DVec3.scale(math.DVec3.cross(b, v), w * 2.0)
+    math.DVec3.add(math.DVec3.add(t1, t2), t3)
+}
+
+priv fn lv_q_from_axis_angle(axis: math.DVec3, angle: f64) -> math.DQuat {
+    if !std.f64.is_finite(angle) || !math.DVec3.is_finite(axis) {
+        return math.DQuat.IDENTITY
+    }
+    let sc = std.f64.sin_cos(angle * 0.5)
+    let s = sc.0
+    let c = sc.1
+    let v = math.DVec3.scale(axis, s)
+    math.DQuat.from_xyzw(v.x, v.y, v.z, c)
+}
+
+priv fn lv_quat_exp(v: math.DVec3) -> math.DQuat {
+    let ang = lv_len(v)
+    if ang < 1e-10 {
+        let q = math.DQuat.from_xyzw(0.5 * v.x, 0.5 * v.y, 0.5 * v.z, 1.0)
+        match lv_dq_normalize(q) {
+            .Some(qn) => qn,
+            .None => math.DQuat.IDENTITY,
+        }
+    } else {
+        lv_q_from_axis_angle(lv_vdiv_scalar(v, ang), ang)
+    }
+}
+
+priv fn lv_quat_log(q: math.DQuat) -> math.DVec3 {
+    if !math.DQuat.is_finite(q) {
+        return math.DVec3.ZERO
+    }
+    let neg = q.w < 0.0
+    let qx = if neg { -q.x } else { q.x }
+    let qy = if neg { -q.y } else { q.y }
+    let qz = if neg { -q.z } else { q.z }
+    let qw = if neg { -q.w } else { q.w }
+    let v = math.DVec3.new(qx, qy, qz)
+    let sin_half = lv_len(v)
+    if sin_half < 1e-10 {
+        math.DVec3.scale(v, 2.0)
+    } else {
+        let half = std.f64.atan2(sin_half, qw)
+        math.DVec3.scale(v, 2.0 * half / sin_half)
+    }
+}
+
+priv fn lv_mat3_from_quat(q: math.DQuat) -> math.DMat3 {
+    let x2 = q.x + q.x
+    let y2 = q.y + q.y
+    let z2 = q.z + q.z
+    let xx = q.x * x2
+    let xy = q.x * y2
+    let xz = q.x * z2
+    let yy = q.y * y2
+    let yz = q.y * z2
+    let zz = q.z * z2
+    let wx = q.w * x2
+    let wy = q.w * y2
+    let wz = q.w * z2
+    math.DMat3.from_cols(
+        math.DVec3.new(1.0 - (yy + zz), xy + wz, xz - wy),
+        math.DVec3.new(xy - wz, 1.0 - (xx + zz), yz + wx),
+        math.DVec3.new(xz + wy, yz - wx, 1.0 - (xx + yy)),
+    )
+}
+
+priv fn lv_world_inertia(b: BodyState, q: math.DQuat) -> math.DMat3 {
+    let r = lv_mat3_from_quat(q)
+    math.DMat3.mul(math.DMat3.mul(r, b.inertia_local), math.DMat3.transpose(r))
+}
+
+priv fn lv_hinge_angle(
+    qa: math.DQuat,
+    qb: math.DQuat,
+    ua: math.DVec3,
+    ref_a: math.DVec3,
+    ref_b: math.DVec3,
+) -> f64 {
+    let ra = lv_qrot(qa, ref_a)
+    let rb = lv_qrot(qb, ref_b)
+    let proj = math.DVec3.sub(rb, math.DVec3.scale(ua, math.DVec3.dot(rb, ua)))
+    let rb_p = lv_normalize_or(proj, ra)
+    let sin_p = math.DVec3.dot(math.DVec3.cross(ra, rb_p), ua)
+    let cos_p = math.DVec3.dot(ra, rb_p)
+    std.f64.atan2(sin_p, cos_p)
+}
+
+priv fn lv_cone_twist_angle(qa: math.DQuat, qb: math.DQuat, axis_a: math.DVec3) -> f64 {
+    let q0 = math.DQuat.mul(math.DQuat.conjugate(qa), qb)
+    let qn = match lv_dq_normalize(q0) {
+        .Some(v) => v,
+        .None => math.DQuat.IDENTITY,
+    }
+    let neg = qn.w < 0.0
+    let w = if neg { -qn.w } else { qn.w }
+    let qx = if neg { -qn.x } else { qn.x }
+    let qy = if neg { -qn.y } else { qn.y }
+    let qz = if neg { -qn.z } else { qn.z }
+    let p = math.DVec3.dot(math.DVec3.new(qx, qy, qz), axis_a)
+    2.0 * std.f64.atan2(p, w)
+}
+
+priv fn lv_cone_twist_angle_grad(
+    qa: math.DQuat,
+    qb: math.DQuat,
+    axis_a: math.DVec3,
+) -> (f64, math.DVec3) {
+    let q0 = math.DQuat.mul(math.DQuat.conjugate(qa), qb)
+    let qn = match lv_dq_normalize(q0) {
+        .Some(v) => v,
+        .None => math.DQuat.IDENTITY,
+    }
+    let neg = qn.w < 0.0
+    let w = if neg { -qn.w } else { qn.w }
+    let qx = if neg { -qn.x } else { qn.x }
+    let qy = if neg { -qn.y } else { qn.y }
+    let qz = if neg { -qn.z } else { qn.z }
+    let v = math.DVec3.new(qx, qy, qz)
+    let p = math.DVec3.dot(v, axis_a)
+    let phi = 2.0 * std.f64.atan2(p, w)
+    let s = math.DVec3.sub(v, math.DVec3.scale(axis_a, p))
+    let d = w * w + p * p
+    let g_local = if d > 1e-24 {
+        let term = math.DVec3.add(
+            math.DVec3.scale(s, p),
+            math.DVec3.scale(math.DVec3.cross(s, axis_a), w),
+        )
+        math.DVec3.add(axis_a, lv_vdiv_scalar(term, d))
+    } else {
+        axis_a
+    }
+    (phi, lv_qrot(qa, g_local))
+}
+
+priv fn lv_inv_h(h: f64) -> f64 {
+    let v = 1.0 / h
+    if std.f64.is_finite(v) && v > 0.0 {
+        v
+    } else if v > 0.0 {
+        std.f64.MAX
+    } else {
+        0.0
+    }
+}
+
+priv fn lv_inv_h2_direct(h: f64) -> f64 {
+    let hh = h * h
+    let v = 1.0 / hh
+    if std.f64.is_finite(v) && v > 0.0 {
+        v
+    } else if v > 0.0 {
+        std.f64.MAX
+    } else if hh == 0.0 {
+        std.f64.MAX
+    } else {
+        0.0
+    }
+}
+
+priv fn lv_sq_finite(v: f64) -> f64 {
+    let s = v * v
+    if std.f64.is_finite(s) && s > 0.0 {
+        s
+    } else if s > 0.0 {
+        std.f64.MAX
+    } else {
+        0.0
+    }
+}
+
+priv fn lv_wind_implicit(
+    m: f64,
+    c_air: f64,
+    wind: math.DVec3,
+    v_prev: math.DVec3,
+    h: f64,
+    explicit_wind: bool,
+) -> bool {
+    if explicit_wind {
+        return false
+    }
+    let v_rel = math.DVec3.sub(wind, v_prev)
+    let drag_num = h * c_air * lv_len(v_rel)
+    drag_num > m
+}
+
+priv fn lv_island_tangent(
+    x: [math.DVec3],
+    node_to_local: [u64],
+    first: u64,
+    count: u64,
+    closed: bool,
+    k: u64,
+) -> math.DVec3 {
+    let a = if closed {
+        if k == 0u64 { count - 1u64 } else { k - 1u64 }
+    } else if k == 0u64 {
+        0u64
+    } else if k + 1u64 == count {
+        count - 2u64
+    } else {
+        k - 1u64
+    }
+    let b = if closed {
+        if k + 1u64 == count { 0u64 } else { k + 1u64 }
+    } else if k == 0u64 {
+        1u64
+    } else if k + 1u64 == count {
+        count - 1u64
+    } else {
+        k + 1u64
+    }
+    let la = node_to_local[first + a]
+    let lb = node_to_local[first + b]
+    let d = math.DVec3.sub(x[lb], x[la])
+    match lv_try_normalize(d) {
+        .Some(t) => t,
+        .None => math.DVec3.Z,
+    }
+}
+
+priv fn lv_collect_points(
+    desc: LinksBody,
+    local_com: math.DVec3,
+    body_points: [[f32; 3]],
+    bx: math.DVec3,
+    bq: math.DQuat,
+    bx_prev: math.DVec3,
+    bq_prev: math.DQuat,
+) -> (Vec<math.DVec3>, f64) {
+    let pc = desc.point_count.to_u64()
+    let fp = desc.first_point.to_u64()
+    let count = if pc == 0u64 { 1u64 } else { pc }
+    let pts = Vec.with_capacity<math.DVec3>(count)
+    let max_disp = 0.0f64
+    let k = 0u64
+    while k < count {
+        let local_r = if pc == 0u64 {
+            math.DVec3.ZERO
+        } else {
+            let p = body_points[fp + k]
+            math.DVec3.sub(
+                math.DVec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64()),
+                local_com,
+            )
+        }
+        let wp = math.DVec3.add(bx, lv_qrot(bq, local_r))
+        let wp_prev = math.DVec3.add(bx_prev, lv_qrot(bq_prev, local_r))
+        let disp = lv_len(math.DVec3.sub(wp, wp_prev))
+        if disp > max_disp {
+            max_disp = disp
+        }
+        pts.push(wp)
+        k += 1u64
+    }
+    (pts, max_disp)
+}
+
+priv fn lv_state_finite(isl: Island) -> bool {
+    let i = 0u64
+    while i < isl.x.len() {
+        if !math.DVec3.is_finite(isl.x[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < isl.bx.len() {
+        if !math.DVec3.is_finite(isl.bx[j]) {
+            return false
+        }
+        if !math.DQuat.is_finite(isl.bq[j]) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn lv_grad_finite(isl: Island) -> bool {
+    let i = 0u64
+    while i < isl.grad.len() {
+        if !std.f64.is_finite(isl.grad[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn lv_dx_finite(isl: Island) -> bool {
+    let i = 0u64
+    while i < isl.rhs.len() {
+        if !std.f64.is_finite(isl.rhs[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn lv_restore_prev(mut isl: Island) {
+    let i = 0u64
+    while i < isl.x.len() {
+        isl.x[i] = isl.x_prev[i]
+        isl.v[i] = math.DVec3.ZERO
+        i += 1u64
+    }
+    let j = 0u64
+    while j < isl.bx.len() {
+        isl.bx[j] = isl.bx_prev[j]
+        isl.bq[j] = isl.bq_prev[j]
+        isl.bdtheta[j] = math.DVec3.ZERO
+        isl.bv[j] = math.DVec3.ZERO
+        isl.bw_ang[j] = math.DVec3.ZERO
+        j += 1u64
+    }
+}
+
+priv fn lv_add_vec3(mut isl: Island, dof: u64, v: math.DVec3) {
+    isl.grad[dof] += v.x
+    isl.grad[dof + 1u64] += v.y
+    isl.grad[dof + 2u64] += v.z
+}
+
+priv fn lv_add_body_point_gh(
+    mut isl: Island,
+    dof: u64,
+    s: math.DMat3,
+    g: math.DVec3,
+    h: math.DMat3,
+) {
+    lv_add_vec3(mut isl, dof, g)
+    lv_add_vec3(mut isl, dof + 3u64, math.DMat3.mul_vec3(s, g))
+    isl.mat.add_diag3(dof, h)
+    let sh = math.DMat3.mul(s, h)
+    isl.mat.add_sym_block3(dof + 3u64, dof, sh)
+    let neg_s = lt_dmat3_scale(s, -1.0)
+    isl.mat.add_diag3(dof + 3u64, math.DMat3.mul(sh, neg_s))
+}
+
+priv fn lv_add_point_constraint(
+    mut isl: Island,
+    da: (Option<u64>, Option<u64>),
+    ra: math.DVec3,
+    db: (Option<u64>, Option<u64>),
+    rb: math.DVec3,
+    f: math.DVec3,
+    k: f64,
+) {
+    let ki = math.DMat3.from_diagonal(math.DVec3.splat(k))
+    let sa = lt_dmat3_skew(ra)
+    let sb = lt_dmat3_skew(rb)
+    let neg_sa = lt_dmat3_scale(sa, -1.0)
+    let neg_sb = lt_dmat3_scale(sb, -1.0)
+    match da.0 {
+        .Some(xa) => {
+            lv_add_vec3(mut isl, xa, f)
+            isl.mat.add_diag3(xa, ki)
+        }
+        .None => {}
+    }
+    match da.1 {
+        .Some(ta) => {
+            lv_add_vec3(mut isl, ta, math.DMat3.mul_vec3(sa, f))
+            isl.mat.add_diag3(ta, lt_dmat3_scale(math.DMat3.mul(sa, neg_sa), k))
+            match da.0 {
+                .Some(xa) => {
+                    isl.mat.add_sym_block3(ta, xa, lt_dmat3_scale(sa, k))
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match db.0 {
+        .Some(xb) => {
+            lv_add_vec3(mut isl, xb, math.DVec3.neg(f))
+            isl.mat.add_diag3(xb, ki)
+            match da.0 {
+                .Some(xa) => {
+                    isl.mat.add_sym_block3(xa, xb, lt_dmat3_scale(ki, -1.0))
+                }
+                .None => {}
+            }
+            match da.1 {
+                .Some(ta) => {
+                    isl.mat.add_sym_block3(ta, xb, lt_dmat3_scale(neg_sa, k))
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match db.1 {
+        .Some(tb) => {
+            let sbf = math.DMat3.mul_vec3(sb, f)
+            lv_add_vec3(mut isl, tb, math.DVec3.neg(sbf))
+            isl.mat.add_diag3(tb, lt_dmat3_scale(math.DMat3.mul(sb, neg_sb), k))
+            match db.0 {
+                .Some(xb) => {
+                    isl.mat.add_sym_block3(tb, xb, lt_dmat3_scale(sb, k))
+                }
+                .None => {}
+            }
+            match da.0 {
+                .Some(xa) => {
+                    isl.mat.add_sym_block3(tb, xa, lt_dmat3_scale(neg_sb, k))
+                }
+                .None => {}
+            }
+            match da.1 {
+                .Some(ta) => {
+                    isl.mat.add_sym_block3(ta, tb, lt_dmat3_scale(math.DMat3.mul(sa, sb), k))
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn lv_add_rot_constraint(
+    mut isl: Island,
+    ta: Option<u64>,
+    tb: Option<u64>,
+    g: math.DVec3,
+    h: math.DMat3,
+) {
+    match ta {
+        .Some(a) => {
+            lv_add_vec3(mut isl, a, math.DVec3.neg(g))
+            isl.mat.add_diag3(a, h)
+        }
+        .None => {}
+    }
+    match tb {
+        .Some(b) => {
+            lv_add_vec3(mut isl, b, g)
+            isl.mat.add_diag3(b, h)
+        }
+        .None => {}
+    }
+    match ta {
+        .Some(a) => match tb {
+            .Some(b) => {
+                isl.mat.add_sym_block3(a, b, lt_dmat3_scale(h, -1.0))
+            }
+            .None => {}
+        },
+        .None => {}
+    }
+}
+
+priv fn lv_empty_island() -> Island {
+    Island {
+        nodes: Vec.new<u64>(),
+        bodies: Vec.new<u64>(),
+        rods: Vec.new<u64>(),
+        edges: Vec.new<(u64, u64, f64, f64)>(),
+        bends: Vec.new<(u64, u64, u64, f64, f64, f64, f64)>(),
+        joints: Vec.new<u64>(),
+        node_dof: Vec.new<u64>(),
+        body_dof: Vec.new<u64>(),
+        total_dofs: 0u64,
+        bw: 0u64,
+        max_stretch_k: 0.0,
+        total_mass: 0.0,
+        min_mass: 1e-3,
+        mat: BandMatrix.new(),
+        rhs: Vec.new<f64>(),
+        grad: Vec.new<f64>(),
+        x: Vec.new<math.DVec3>(),
+        x_prev: Vec.new<math.DVec3>(),
+        x_try: Vec.new<math.DVec3>(),
+        v: Vec.new<math.DVec3>(),
+        q_node: Vec.new<math.DQuat>(),
+        bx: Vec.new<math.DVec3>(),
+        bx_prev: Vec.new<math.DVec3>(),
+        bx_try: Vec.new<math.DVec3>(),
+        bq: Vec.new<math.DQuat>(),
+        bq_prev: Vec.new<math.DQuat>(),
+        bq_try: Vec.new<math.DQuat>(),
+        bdtheta: Vec.new<math.DVec3>(),
+        bdtheta_try: Vec.new<math.DVec3>(),
+        bv: Vec.new<math.DVec3>(),
+        bw_ang: Vec.new<math.DVec3>(),
+        node_contacts: Vec.new<ActiveNodeContact>(),
+        body_contacts: Vec.new<ActiveBodyContact>(),
+        pairs: Vec.new<u64>(),
+        pair_contacts: Vec.new<ActivePairContact>(),
+        pair_lambda: Vec.new<f64>(),
+        scratch_hits: Vec.new<ClosestHit>(),
+        scratch_contacts: Vec.new<Contact>(),
+        node_hints: Vec.new<u32>(),
+        node_out: Vec.new<math.DVec3>(),
+        node_safe: Vec.new<f64>(),
+        node_lambda: Vec.new<f64>(),
+        body_pt_offsets: Vec.new<u64>(),
+        body_hints: Vec.new<u32>(),
+        body_out: Vec.new<math.DVec3>(),
+        body_safe: Vec.new<f64>(),
+        body_lambda: Vec.new<f64>(),
+        joint_prev_c: Vec.new<math.DVec3>(),
+    }
+}
+
+priv fn lv_joint_stiffness(isl: Island, j: LinksJoint, inv_h2: f64) -> (f64, f64) {
+    let base_lin = std.f64.max(
+        std.f64.max(isl.max_stretch_k * 1e2, isl.total_mass * inv_h2 * 1e5),
+        1e6,
+    )
+    let cap = std.f64.max(isl.min_mass * inv_h2 * 1e10, 1e8)
+    let k_rigid = std.f64.max(std.f64.min(base_lin, cap), 1e6)
+    let k_lin = if j.compliance > 0.0f32 {
+        std.f64.min(1.0 / j.compliance.to_f64(), k_rigid)
+    } else {
+        k_rigid
+    }
+    let k_ang = if j.compliance > 0.0f32 {
+        std.f64.min(1.0 / j.compliance.to_f64(), k_rigid)
+    } else {
+        lt_safe_clamp_f64(isl.total_mass * inv_h2 * 1e4, 1e5, 1e9)
+    }
+    (k_lin, k_ang)
+}
+
+priv fn lv_endpoint_dofs(
+    isl: Island,
+    ctx: Links,
+    kind: u32,
+    idx: u32,
+) -> (Option<u64>, Option<u64>) {
+    if kind == LINK_NODE {
+        let li = ctx.node_to_local[idx.to_u64()]
+        (.Some(isl.node_dof[li]), Option.None)
+    } else if kind == LINK_BODY {
+        let bi = idx.to_u64()
+        if ctx.bodies[bi].kinematic {
+            (Option.None, Option.None)
+        } else {
+            let d = isl.body_dof[ctx.body_to_local[bi]]
+            (.Some(d), .Some(d + 3u64))
+        }
+    } else {
+        (Option.None, Option.None)
+    }
+}
+
+priv fn lv_endpoint_pose(
+    isl: Island,
+    ctx: Links,
+    verts1: [[f32; 3]],
+    targets1: [[f32; 12]],
+    kind: u32,
+    idx: u32,
+    at: [f32; 3],
+    sel: u32,
+    alpha: f32,
+) -> (math.DVec3, math.DQuat, math.DVec3) {
+    let at_v = math.DVec3.new(at[0].to_f64(), at[1].to_f64(), at[2].to_f64())
+    if kind == LINK_WORLD {
+        let tq = lt_sample_target(ctx.prev_targets, targets1, idx, alpha)
+        (
+            math.DVec3.add(tq.0, lv_qrot(tq.1, at_v)),
+            tq.1,
+            math.DVec3.ZERO,
+        )
+    } else if kind == LINK_NODE {
+        let li = ctx.node_to_local[idx.to_u64()]
+        let p = if sel == 0u32 {
+            isl.x[li]
+        } else if sel == 1u32 {
+            isl.x_prev[li]
+        } else {
+            isl.x_try[li]
+        }
+        (p, math.DQuat.IDENTITY, math.DVec3.ZERO)
+    } else if kind == LINK_BODY {
+        let bi = idx.to_u64()
+        let b = ctx.bodies[bi]
+        if b.kinematic {
+            let r = lv_qrot(b.rot, math.DVec3.sub(at_v, b.local_com))
+            (math.DVec3.add(b.com_pos, r), b.rot, math.DVec3.ZERO)
+        } else {
+            let li = ctx.body_to_local[bi]
+            let q = if sel == 0u32 {
+                isl.bq[li]
+            } else if sel == 1u32 {
+                isl.bq_prev[li]
+            } else {
+                isl.bq_try[li]
+            }
+            let r = lv_qrot(q, math.DVec3.sub(at_v, b.local_com))
+            let base = if sel == 0u32 {
+                isl.bx[li]
+            } else if sel == 1u32 {
+                isl.bx_prev[li]
+            } else {
+                isl.bx_try[li]
+            }
+            (math.DVec3.add(base, r), q, r)
+        }
+    } else if kind == LINK_SURFACE {
+        let tri = ctx.triangles[idx.to_u64()]
+        let s = 1.0 - alpha.to_f64()
+        let a = alpha.to_f64()
+        let p0a = ctx.prev_verts[tri[0].to_u64()]
+        let p1a = verts1[tri[0].to_u64()]
+        let v0 = math.DVec3.new(
+            p0a[0].to_f64() * s + p1a[0].to_f64() * a,
+            p0a[1].to_f64() * s + p1a[1].to_f64() * a,
+            p0a[2].to_f64() * s + p1a[2].to_f64() * a,
+        )
+        let p0b = ctx.prev_verts[tri[1].to_u64()]
+        let p1b = verts1[tri[1].to_u64()]
+        let v1 = math.DVec3.new(
+            p0b[0].to_f64() * s + p1b[0].to_f64() * a,
+            p0b[1].to_f64() * s + p1b[1].to_f64() * a,
+            p0b[2].to_f64() * s + p1b[2].to_f64() * a,
+        )
+        let p0c = ctx.prev_verts[tri[2].to_u64()]
+        let p1c = verts1[tri[2].to_u64()]
+        let v2 = math.DVec3.new(
+            p0c[0].to_f64() * s + p1c[0].to_f64() * a,
+            p0c[1].to_f64() * s + p1c[1].to_f64() * a,
+            p0c[2].to_f64() * s + p1c[2].to_f64() * a,
+        )
+        let p = math.DVec3.add(
+            math.DVec3.add(
+                math.DVec3.scale(v0, at_v.x),
+                math.DVec3.scale(v1, at_v.y),
+            ),
+            math.DVec3.scale(v2, at_v.z),
+        )
+        let e1 = match lv_try_normalize(math.DVec3.sub(v1, v0)) {
+            .Some(v) => v,
+            .None => math.DVec3.X,
+        }
+        let n = match lv_try_normalize(
+            math.DVec3.cross(math.DVec3.sub(v1, v0), math.DVec3.sub(v2, v0)),
+        ) {
+            .Some(v) => v,
+            .None => math.DVec3.Z,
+        }
+        let e2 = lv_normalize_or_zero(math.DVec3.cross(n, e1))
+        let q = lt_qfrom_mat3(math.DMat3.from_cols(e1, e2, n))
+        (p, q, math.DVec3.ZERO)
+    } else {
+        (math.DVec3.ZERO, math.DQuat.IDENTITY, math.DVec3.ZERO)
+    }
+}
+
+priv fn lv_joint_points_at(
+    isl: Island,
+    ctx: Links,
+    verts1: [[f32; 3]],
+    targets1: [[f32; 12]],
+    jd: JointData,
+    sel: u32,
+    alpha: f32,
+) -> (math.DVec3, math.DVec3) {
+    let j = jd.desc
+    let pa = lv_endpoint_pose(isl, ctx, verts1, targets1, j.a_kind, j.a, j.a_at, sel, alpha)
+    let pb = lv_endpoint_pose(isl, ctx, verts1, targets1, j.b_kind, j.b, j.b_at, sel, alpha)
+    (pa.0, pb.0)
+}
+
+priv fn lv_apply_trial(mut isl: Island, alpha: f64) {
+    let i = 0u64
+    while i < isl.node_dof.len() {
+        let dof = isl.node_dof[i]
+        let dx = math.DVec3.new(isl.rhs[dof], isl.rhs[dof + 1u64], isl.rhs[dof + 2u64])
+        isl.x_try[i] = math.DVec3.add(isl.x[i], math.DVec3.scale(dx, alpha))
+        i += 1u64
+    }
+    let j = 0u64
+    while j < isl.body_dof.len() {
+        let dof = isl.body_dof[j]
+        let dx = math.DVec3.new(isl.rhs[dof], isl.rhs[dof + 1u64], isl.rhs[dof + 2u64])
+        let dth = math.DVec3.new(
+            isl.rhs[dof + 3u64],
+            isl.rhs[dof + 4u64],
+            isl.rhs[dof + 5u64],
+        )
+        isl.bx_try[j] = math.DVec3.add(isl.bx[j], math.DVec3.scale(dx, alpha))
+        let step_th = math.DVec3.scale(dth, alpha)
+        let qraw = math.DQuat.mul(lv_quat_exp(step_th), isl.bq[j])
+        let qn = match lv_dq_normalize(qraw) {
+            .Some(v) => v,
+            .None => isl.bq[j],
+        }
+        isl.bq_try[j] = qn
+        let rel = math.DQuat.mul(qn, math.DQuat.conjugate(isl.bq_prev[j]))
+        let dth_log = lv_quat_log(rel)
+        if math.DVec3.is_finite(dth_log) {
+            isl.bdtheta_try[j] = dth_log
+        } else {
+            isl.bdtheta_try[j] = math.DVec3.ZERO
+        }
+        j += 1u64
+    }
+}
+
+priv fn lv_seed_new_friction(mut isl: Island, ctx: Links) -> bool {
+    let changed = false
+    let i = 0u64
+    while i < isl.node_contacts.len() {
+        let ac = isl.node_contacts[i]
+        if ac.contact.mu_s > 0.0 && ac.contact.lambda_n == 0.0 {
+            let gap = math.DVec3.dot(
+                math.DVec3.sub(isl.x[ac.local_node], ac.contact.point),
+                ac.contact.normal,
+            ) - ac.contact.clearance
+            if gap < 0.0 {
+                let ac2 = ac
+                ac2.contact.lambda_n = ac.contact.stiffness * (-gap)
+                isl.node_contacts[i] = ac2
+                changed = true
+            }
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < isl.body_contacts.len() {
+        let ac = isl.body_contacts[j]
+        if ac.contact.mu_s > 0.0 && ac.contact.lambda_n == 0.0 {
+            let p = math.DVec3.add(
+                isl.bx[ac.local_body],
+                lv_qrot(isl.bq[ac.local_body], ac.local_r),
+            )
+            let gap = math.DVec3.dot(
+                math.DVec3.sub(p, ac.contact.point),
+                ac.contact.normal,
+            ) - ac.contact.clearance
+            if gap < 0.0 {
+                let ac2 = ac
+                ac2.contact.lambda_n = ac.contact.stiffness * (-gap)
+                isl.body_contacts[j] = ac2
+                changed = true
+            }
+        }
+        j += 1u64
+    }
+    let k = 0u64
+    while k < isl.pair_contacts.len() {
+        let ac = isl.pair_contacts[k]
+        if ac.mu_s > 0.0 && ac.lambda_n == 0.0 {
+            let pa = if ac.local_a != std.u64.MAX {
+                math.DVec3.add(isl.bx[ac.local_a], lv_qrot(isl.bq[ac.local_a], ac.ra))
+            } else {
+                let b = ctx.bodies[ac.global_a]
+                math.DVec3.add(b.com_pos, lv_qrot(b.rot, ac.ra))
+            }
+            let pb = if ac.local_b != std.u64.MAX {
+                math.DVec3.add(isl.bx[ac.local_b], lv_qrot(isl.bq[ac.local_b], ac.rb))
+            } else {
+                let b = ctx.bodies[ac.global_b]
+                math.DVec3.add(b.com_pos, lv_qrot(b.rot, ac.rb))
+            }
+            let gap = math.DVec3.dot(math.DVec3.sub(pa, pb), ac.normal) - ac.clearance
+            if gap < 0.0 {
+                let ac2 = ac
+                ac2.lambda_n = ac.stiffness * (-gap)
+                isl.pair_contacts[k] = ac2
+                changed = true
+            }
+        }
+        k += 1u64
+    }
+    changed
+}
+
+priv fn lv_detect_pair_contacts(mut isl: Island, ctx: Links, h: f64) {
+    let inv_h2 = lv_inv_h2_direct(h)
+    let slot = 0u64
+    while slot < isl.pairs.len() {
+        let gpi = isl.pairs[slot]
+        let pair = ctx.pairs[gpi]
+        let ga = pair.a.to_u64()
+        let gb = pair.b.to_u64()
+        let la = ctx.body_to_local[ga]
+        let lb = ctx.body_to_local[gb]
+        if la != std.u64.MAX || lb != std.u64.MAX {
+            let ba = ctx.bodies[ga]
+            let bb = ctx.bodies[gb]
+            let bx_a = if la != std.u64.MAX { isl.bx[la] } else { ba.com_pos }
+            let bq_a = if la != std.u64.MAX { isl.bq[la] } else { ba.rot }
+            let bx_a_prev = if la != std.u64.MAX { isl.bx_prev[la] } else { ba.com_pos }
+            let bq_a_prev = if la != std.u64.MAX { isl.bq_prev[la] } else { ba.rot }
+            let bx_b = if lb != std.u64.MAX { isl.bx[lb] } else { bb.com_pos }
+            let bq_b = if lb != std.u64.MAX { isl.bq[lb] } else { bb.rot }
+            let bx_b_prev = if lb != std.u64.MAX { isl.bx_prev[lb] } else { bb.com_pos }
+            let bq_b_prev = if lb != std.u64.MAX { isl.bq_prev[lb] } else { bb.rot }
+            let ca = lv_collect_points(
+                ba.desc,
+                ba.local_com,
+                ctx.body_points,
+                bx_a,
+                bq_a,
+                bx_a_prev,
+                bq_a_prev,
+            )
+            let cb = lv_collect_points(
+                bb.desc,
+                bb.local_com,
+                ctx.body_points,
+                bx_b,
+                bq_b,
+                bx_b_prev,
+                bq_b_prev,
+            )
+            let pts_a = ca.0
+            let disp_a = ca.1
+            let pts_b = cb.0
+            let disp_b = cb.1
+            let nearest = nearest_capsule_chain_points(pts_a, pts_b)
+            match nearest {
+                .Some(tup) => {
+                    let wa = tup.0
+                    let wb = tup.1
+                    let dist = tup.2
+                    let radius_a = ba.desc.radius.to_f64()
+                    let radius_b = bb.desc.radius.to_f64()
+                    let clearance = radius_a + radius_b
+                    let gap = dist - clearance
+                    let margin = disp_a + disp_b
+                        + std.f64.max(std.f64.max(radius_a, radius_b) * 0.5, 1e-3)
+                    if gap <= margin {
+                        let normal = if dist > 1e-12 {
+                            lv_vdiv_scalar(math.DVec3.sub(wa, wb), dist)
+                        } else {
+                            lv_normalize_or(
+                                math.DVec3.sub(bx_a, bx_b),
+                                math.DVec3.Z,
+                            )
+                        }
+                        let ra = lv_qrot(
+                            math.DQuat.conjugate(bq_a),
+                            math.DVec3.sub(wa, bx_a),
+                        )
+                        let rb = lv_qrot(
+                            math.DQuat.conjugate(bq_b),
+                            math.DVec3.sub(wb, bx_b),
+                        )
+                        let has_a = la != std.u64.MAX
+                        let has_b = lb != std.u64.MAX
+                        let m_eff = if has_a && has_b {
+                            let ma = ba.mass
+                            let mb = bb.mass
+                            if ma + mb > 1e-12 {
+                                ma * mb / (ma + mb)
+                            } else {
+                                0.0
+                            }
+                        } else if has_a {
+                            ba.mass
+                        } else if has_b {
+                            bb.mass
+                        } else {
+                            0.0
+                        }
+                        let scale_a = if has_a && has_b {
+                            if m_eff > 0.0 { ba.mass / m_eff } else { 0.0 }
+                        } else if has_a {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                        let scale_b = if has_a && has_b {
+                            if m_eff > 0.0 { bb.mass / m_eff } else { 0.0 }
+                        } else if has_b {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                        if m_eff > 0.0 {
+                            let k_c = lt_safe_clamp_f64(1e4 * m_eff * inv_h2, 1e5, 1e9)
+                            let mu_s = pair.friction[0].to_f64()
+                            let mu_k = if pair.friction[1] > 0.0f32 {
+                                pair.friction[1].to_f64()
+                            } else {
+                                mu_s
+                            }
+                            let lagged = isl.pair_lambda[slot]
+                            isl.pair_contacts.push(ActivePairContact {
+                                slot: slot,
+                                local_a: la,
+                                local_b: lb,
+                                global_a: ga,
+                                global_b: gb,
+                                ra: ra,
+                                rb: rb,
+                                normal: normal,
+                                clearance: clearance,
+                                mu_s: mu_s,
+                                mu_k: mu_k,
+                                lambda_n: lagged,
+                                stiffness: k_c,
+                                hess_a: scale_a,
+                                hess_b: scale_b,
+                            })
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        slot += 1u64
+    }
+}
+
+priv fn lv_detect_contacts(
+    mut isl: Island,
+    ctx: Links,
+    verts1: [[f32; 3]],
+    h: f64,
+    alpha0: f32,
+    alpha1: f32,
+) {
+    isl.node_contacts.clear()
+    isl.body_contacts.clear()
+    isl.pair_contacts.clear()
+    lv_detect_pair_contacts(mut isl, ctx, h)
+    let nc = ctx.colliders.len()
+    if nc == 0u64 {
+        return
+    }
+    let inv_h2 = lv_inv_h2_direct(h)
+    let node_hints = std.mem.replace(mut isl.node_hints, move Vec.new<u32>())
+    let node_out = std.mem.replace(mut isl.node_out, move Vec.new<math.DVec3>())
+    let node_safe = std.mem.replace(mut isl.node_safe, move Vec.new<f64>())
+    let node_lambda = std.mem.replace(mut isl.node_lambda, move Vec.new<f64>())
+    let scratch_hits = std.mem.replace(mut isl.scratch_hits, move Vec.new<ClosestHit>())
+    let scratch_contacts = std.mem.replace(mut isl.scratch_contacts, move Vec.new<Contact>())
+    let li = 0u64
+    while li < isl.nodes.len() {
+        let gi = isl.nodes[li]
+        let meta = ctx.node_meta[gi]
+        let rod = ctx.rods[meta.rod]
+        if rod.collide != 0u32 {
+            let radius = rod.radius.to_f64()
+            let bridge = if rod.bridge > 0.0f32 {
+                rod.bridge.to_f64()
+            } else {
+                radius
+            }
+            let k_c = lt_safe_clamp_f64(1e4 * meta.mass * inv_h2, 1e5, 1e7)
+            let margin = std.f64.max(
+                std.f64.max(
+                    lv_len(math.DVec3.sub(isl.x[li], isl.x_prev[li])),
+                    radius * 0.5,
+                ),
+                1e-3,
+            )
+            let q = ContactQuery {
+                x: isl.x[li],
+                x_prev: isl.x_prev[li],
+                radius: radius,
+                bridge: bridge,
+                layer: rod.layer,
+                collide_mask: rod.collide,
+                friction: rod.friction,
+                stiffness: k_c,
+                alpha0: alpha0,
+                alpha1: alpha1,
+                margin: margin,
+            }
+            let rs = li * nc
+            let re = rs + nc
+            scratch_contacts.clear()
+            let hs = node_hints.slice_mut(rs, re)
+            let os = node_out.slice_mut(rs, re)
+            let ss = node_safe.slice_mut(rs, re)
+            let ls = node_lambda.slice_mut(rs, re)
+            query_point_contacts(
+                q,
+                ctx.colliders,
+                ctx.bvhs,
+                ctx.prev_verts,
+                verts1,
+                mut hs,
+                mut os,
+                mut ss,
+                ls,
+                mut scratch_hits,
+                mut scratch_contacts,
+            )
+            let ci = 0u64
+            while ci < scratch_contacts.len() {
+                let c = scratch_contacts[ci]
+                isl.node_contacts.push(ActiveNodeContact {
+                    local_node: li,
+                    contact: c,
+                })
+                ci += 1u64
+            }
+        }
+        li += 1u64
+    }
+    std.mem.replace(mut isl.node_hints, move node_hints)
+    std.mem.replace(mut isl.node_out, move node_out)
+    std.mem.replace(mut isl.node_safe, move node_safe)
+    std.mem.replace(mut isl.node_lambda, move node_lambda)
+
+    let body_hints = std.mem.replace(mut isl.body_hints, move Vec.new<u32>())
+    let body_out = std.mem.replace(mut isl.body_out, move Vec.new<math.DVec3>())
+    let body_safe = std.mem.replace(mut isl.body_safe, move Vec.new<f64>())
+    let body_lambda = std.mem.replace(mut isl.body_lambda, move Vec.new<f64>())
+    let bi = 0u64
+    while bi < isl.bodies.len() {
+        let gi = isl.bodies[bi]
+        let b = ctx.bodies[gi]
+        if b.desc.collide != 0u32 {
+            let radius = b.desc.radius.to_f64()
+            let k_c = lt_safe_clamp_f64(1e4 * b.mass * inv_h2, 1e5, 1e9)
+            let fp = b.desc.first_point.to_u64()
+            let pc = b.desc.point_count.to_u64()
+            let pt_base = isl.body_pt_offsets[bi]
+            let count = if pc == 0u64 { 1u64 } else { pc }
+            let k = 0u64
+            while k < count {
+                let local_r = if pc == 0u64 {
+                    math.DVec3.ZERO
+                } else {
+                    let p = ctx.body_points[fp + k]
+                    math.DVec3.sub(
+                        math.DVec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64()),
+                        b.local_com,
+                    )
+                }
+                let wp = math.DVec3.add(isl.bx[bi], lv_qrot(isl.bq[bi], local_r))
+                let wp_prev = math.DVec3.add(
+                    isl.bx_prev[bi],
+                    lv_qrot(isl.bq_prev[bi], local_r),
+                )
+                let margin = std.f64.max(
+                    std.f64.max(
+                        lv_len(math.DVec3.sub(wp, wp_prev)),
+                        radius * 0.5,
+                    ),
+                    1e-3,
+                )
+                let q = ContactQuery {
+                    x: wp,
+                    x_prev: wp_prev,
+                    radius: radius,
+                    bridge: radius,
+                    layer: b.desc.layer,
+                    collide_mask: b.desc.collide,
+                    friction: b.desc.friction,
+                    stiffness: k_c,
+                    alpha0: alpha0,
+                    alpha1: alpha1,
+                    margin: margin,
+                }
+                let slot = pt_base + k
+                let rs = slot * nc
+                let re = rs + nc
+                scratch_contacts.clear()
+                let hs = body_hints.slice_mut(rs, re)
+                let os = body_out.slice_mut(rs, re)
+                let ss = body_safe.slice_mut(rs, re)
+                let ls = body_lambda.slice_mut(rs, re)
+                query_point_contacts(
+                    q,
+                    ctx.colliders,
+                    ctx.bvhs,
+                    ctx.prev_verts,
+                    verts1,
+                    mut hs,
+                    mut os,
+                    mut ss,
+                    ls,
+                    mut scratch_hits,
+                    mut scratch_contacts,
+                )
+                let ci = 0u64
+                while ci < scratch_contacts.len() {
+                    let c = scratch_contacts[ci]
+                    isl.body_contacts.push(ActiveBodyContact {
+                        local_body: bi,
+                        pt_slot: slot,
+                        local_r: local_r,
+                        contact: c,
+                    })
+                    ci += 1u64
+                }
+                k += 1u64
+            }
+        }
+        bi += 1u64
+    }
+    std.mem.replace(mut isl.body_hints, move body_hints)
+    std.mem.replace(mut isl.body_out, move body_out)
+    std.mem.replace(mut isl.body_safe, move body_safe)
+    std.mem.replace(mut isl.body_lambda, move body_lambda)
+    std.mem.replace(mut isl.scratch_hits, move scratch_hits)
+    let _ = std.mem.replace(mut isl.scratch_contacts, move scratch_contacts)
+}
+
+priv fn lv_solve(mut isl: Island) -> bool {
+    let matt = std.mem.replace(mut isl.mat, move BandMatrix.new())
+    let ok = matt.factor_and_solve(mut isl.rhs)
+    std.mem.replace(mut isl.mat, move matt)
+    ok
+}
+
+priv fn lv_assemble(
+    mut isl: Island,
+    ctx: Links,
+    verts1: [[f32; 3]],
+    targets1: [[f32; 12]],
+    h: f64,
+    alpha1: f32,
+    eps_u: f64,
+    gravity: math.DVec3,
+    wind: math.DVec3,
+    extra_damping: f64,
+    explicit_wind: bool,
+) -> f64 fails { LinksError } {
+    let inv_h = lv_inv_h(h)
+    let inv_h2 = lv_sq_finite(inv_h)
+    let td = isl.total_dofs
+    let bw = isl.bw
+    if !isl.mat.reset(td, bw) {
+        fail LinksError.Invalid("band matrix size is not representable")
+    }
+    isl.grad.clear()
+    let gfill = 0u64
+    while gfill < td {
+        isl.grad.push(0.0)
+        gfill += 1u64
+    }
+    let energy = 0.0f64
+    let has_wind = math.DVec3.length_sq(wind) > 0.0
+    let wind2 = math.DVec3.length_sq(wind)
+    let wind3 = wind2 * std.f64.sqrt(wind2)
+
+    let li = 0u64
+    while li < isl.nodes.len() {
+        let gi = isl.nodes[li]
+        let meta = ctx.node_meta[gi]
+        let rod = ctx.rods[meta.rod]
+        let m = meta.mass
+        let damp = rod.damping.to_f64() + extra_damping
+        let dx = math.DVec3.sub(isl.x[li], isl.x_prev[li])
+        let res = math.DVec3.sub(dx, math.DVec3.scale(isl.v[li], h))
+        let f_ext = math.DVec3.scale(gravity, m)
+        let dof = isl.node_dof[li]
+        let diag = m * (inv_h2 + damp * inv_h)
+        if has_wind {
+            let rmax = if rod.radius > rod.half_width {
+                rod.radius
+            } else {
+                rod.half_width
+            }
+            let width = std.f64.max(2.0 * rmax.to_f64(), 1e-4)
+            let c_air = 0.5 * 1.225 * width * meta.length
+            if lv_wind_implicit(m, c_air, wind, isl.v[li], h, explicit_wind) {
+                let v_try = math.DVec3.scale(dx, inv_h)
+                let v_rel = math.DVec3.sub(wind, v_try)
+                let r2 = math.DVec3.length_sq(v_rel)
+                let vr_len = std.f64.sqrt(r2)
+                let f_wind = math.DVec3.scale(v_rel, c_air * vr_len)
+                let wind_energy = c_air * h * (r2 * vr_len - wind3) / 3.0
+                energy += 0.5 * m * inv_h2 * math.DVec3.length_sq(res)
+                    + 0.5 * m * damp * inv_h * math.DVec3.length_sq(dx)
+                    - math.DVec3.dot(f_ext, dx)
+                    + wind_energy
+                let base_g = math.DVec3.add(
+                    math.DVec3.scale(res, m * inv_h2),
+                    math.DVec3.scale(dx, m * damp * inv_h),
+                )
+                lv_add_vec3(mut isl, dof, math.DVec3.sub(math.DVec3.sub(base_g, f_ext), f_wind))
+                let wind_hess = if vr_len > 0.0 {
+                    let rr = lt_dmat3_outer(v_rel, v_rel)
+                    lt_dmat3_scale(
+                        lt_dmat3_add(
+                            math.DMat3.from_diagonal(math.DVec3.splat(vr_len)),
+                            lt_dmat3_scale(rr, 1.0 / vr_len),
+                        ),
+                        c_air * inv_h,
+                    )
+                } else {
+                    math.DMat3.ZERO
+                }
+                isl.mat.add_diag3(
+                    dof,
+                    lt_dmat3_add(
+                        math.DMat3.from_diagonal(math.DVec3.splat(diag)),
+                        wind_hess,
+                    ),
+                )
+            } else {
+                let v_rel = math.DVec3.sub(wind, isl.v[li])
+                let vr_len = lv_len(v_rel)
+                f_ext = math.DVec3.add(
+                    f_ext,
+                    math.DVec3.scale(v_rel, 0.5 * 1.225 * width * meta.length * vr_len),
+                )
+                energy += 0.5 * m * inv_h2 * math.DVec3.length_sq(res)
+                    + 0.5 * m * damp * inv_h * math.DVec3.length_sq(dx)
+                    - math.DVec3.dot(f_ext, dx)
+                let g = math.DVec3.sub(
+                    math.DVec3.add(
+                        math.DVec3.scale(res, m * inv_h2),
+                        math.DVec3.scale(dx, m * damp * inv_h),
+                    ),
+                    f_ext,
+                )
+                lv_add_vec3(mut isl, dof, g)
+                isl.mat.add_diag3(dof, math.DMat3.from_diagonal(math.DVec3.splat(diag)))
+            }
+        } else {
+            energy += 0.5 * m * inv_h2 * math.DVec3.length_sq(res)
+                + 0.5 * m * damp * inv_h * math.DVec3.length_sq(dx)
+                - math.DVec3.dot(f_ext, dx)
+            let g = math.DVec3.sub(
+                math.DVec3.add(
+                    math.DVec3.scale(res, m * inv_h2),
+                    math.DVec3.scale(dx, m * damp * inv_h),
+                ),
+                f_ext,
+            )
+            lv_add_vec3(mut isl, dof, g)
+            isl.mat.add_diag3(dof, math.DMat3.from_diagonal(math.DVec3.splat(diag)))
+        }
+        li += 1u64
+    }
+
+    let bi = 0u64
+    while bi < isl.bodies.len() {
+        let gi = isl.bodies[bi]
+        let b = ctx.bodies[gi]
+        let m = b.mass
+        let dl = b.desc.damping[0].to_f64() + extra_damping
+        let da = b.desc.damping[1].to_f64() + extra_damping
+        let dx = math.DVec3.sub(isl.bx[bi], isl.bx_prev[bi])
+        let res = math.DVec3.sub(dx, math.DVec3.scale(isl.bv[bi], h))
+        let f_ext = math.DVec3.scale(gravity, m)
+        energy += 0.5 * m * inv_h2 * math.DVec3.length_sq(res)
+            + 0.5 * m * dl * inv_h * math.DVec3.length_sq(dx)
+            - math.DVec3.dot(f_ext, dx)
+        let dof = isl.body_dof[bi]
+        let g = math.DVec3.sub(
+            math.DVec3.add(
+                math.DVec3.scale(res, m * inv_h2),
+                math.DVec3.scale(dx, m * dl * inv_h),
+            ),
+            f_ext,
+        )
+        lv_add_vec3(mut isl, dof, g)
+        let diag = m * (inv_h2 + dl * inv_h)
+        isl.mat.add_diag3(dof, math.DMat3.from_diagonal(math.DVec3.splat(diag)))
+        let iw = lv_world_inertia(b, isl.bq[bi])
+        let dth = isl.bdtheta[bi]
+        let rth = math.DVec3.sub(dth, math.DVec3.scale(isl.bw_ang[bi], h))
+        let iwr = math.DMat3.mul_vec3(iw, rth)
+        let iwd = math.DMat3.mul_vec3(iw, dth)
+        energy += 0.5 * inv_h2 * math.DVec3.dot(rth, iwr)
+            + 0.5 * da * inv_h * math.DVec3.dot(dth, iwd)
+        let gyro = math.DVec3.scale(math.DVec3.cross(dth, iwd), inv_h2)
+        let g_th = math.DVec3.add(
+            math.DVec3.add(
+                math.DVec3.scale(iwr, inv_h2),
+                math.DVec3.scale(iwd, da * inv_h),
+            ),
+            gyro,
+        )
+        lv_add_vec3(mut isl, dof + 3u64, g_th)
+        isl.mat.add_diag3(
+            dof + 3u64,
+            lt_dmat3_scale(iw, inv_h2 + da * inv_h),
+        )
+        bi += 1u64
+    }
+
+    let ei = 0u64
+    while ei < isl.edges.len() {
+        let e = isl.edges[ei]
+        let la = e.0
+        let lb = e.1
+        let rest = e.2
+        let k = e.3
+        let d = math.DVec3.sub(isl.x[lb], isl.x[la])
+        let len = lv_len(d)
+        let dl = len - rest
+        energy += 0.5 * k * dl * dl
+        if len > 1e-15 {
+            let t = lv_vdiv_scalar(d, len)
+            let g = math.DVec3.scale(t, k * dl)
+            let tt = lt_dmat3_outer(t, t)
+            let c_perp = std.f64.max(k * (1.0 - rest / len), 0.0)
+            let hess = lt_dmat3_add(
+                lt_dmat3_scale(tt, k),
+                lt_dmat3_scale(lt_dmat3_sub(math.DMat3.IDENTITY, tt), c_perp),
+            )
+            let da = isl.node_dof[la]
+            let db = isl.node_dof[lb]
+            lv_add_vec3(mut isl, da, math.DVec3.neg(g))
+            lv_add_vec3(mut isl, db, g)
+            isl.mat.add_diag3(da, hess)
+            isl.mat.add_diag3(db, hess)
+            isl.mat.add_sym_block3(da, db, lt_dmat3_scale(hess, -1.0))
+        }
+        ei += 1u64
+    }
+
+    let bi2 = 0u64
+    while bi2 < isl.bends.len() {
+        let b = isl.bends[bi2]
+        let la = b.0
+        let lb = b.1
+        let lc = b.2
+        let l0 = b.3
+        let l1 = b.4
+        let bend = b.5
+        let bend_flat = b.6
+        let l_bar = 0.5 * (l0 + l1)
+        let inv_lb = 1.0 / l_bar
+        let w0 = 1.0 / l0
+        let w1 = -(1.0 / l0 + 1.0 / l1)
+        let w2 = 1.0 / l1
+        let c = math.DVec3.add(
+            math.DVec3.add(
+                math.DVec3.scale(isl.x[la], w0),
+                math.DVec3.scale(isl.x[lb], w1),
+            ),
+            math.DVec3.scale(isl.x[lc], w2),
+        )
+        let b_mat = if std.f64.abs(bend_flat - bend) > 1e-15 {
+            let n = lv_qrot(isl.q_node[lb], math.DVec3.Y)
+            let nn = lt_dmat3_outer(n, n)
+            lt_dmat3_scale(
+                lt_dmat3_add(
+                    lt_dmat3_scale(nn, bend_flat),
+                    lt_dmat3_scale(lt_dmat3_sub(math.DMat3.IDENTITY, nn), bend),
+                ),
+                inv_lb,
+            )
+        } else {
+            math.DMat3.from_diagonal(math.DVec3.splat(bend * inv_lb))
+        }
+        let bc = math.DMat3.mul_vec3(b_mat, c)
+        energy += 0.5 * math.DVec3.dot(c, bc)
+        let dofs = [isl.node_dof[la], isl.node_dof[lb], isl.node_dof[lc]]
+        let ws = [w0, w1, w2]
+        let i = 0u64
+        while i < 3u64 {
+            let di = dofs[i]
+            let wi = ws[i]
+            lv_add_vec3(mut isl, di, math.DVec3.scale(bc, wi))
+            isl.mat.add_diag3(di, lt_dmat3_scale(b_mat, wi * wi))
+            let j = i + 1u64
+            while j < 3u64 {
+                let dj = dofs[j]
+                let wj = ws[j]
+                isl.mat.add_sym_block3(di, dj, lt_dmat3_scale(b_mat, wi * wj))
+                j += 1u64
+            }
+            i += 1u64
+        }
+        bi2 += 1u64
+    }
+
+    let lji = 0u64
+    while lji < isl.joints.len() {
+        let gji = isl.joints[lji]
+        let jd = ctx.joints[gji]
+        let j = jd.desc
+        let kk = lv_joint_stiffness(isl, j, inv_h2)
+        let k_lin = kk.0
+        let k_ang = kk.1
+        let d_lin = j.damping.to_f64() * inv_h
+        let ea = lv_endpoint_pose(
+            isl, ctx, verts1, targets1,
+            j.a_kind, j.a, j.a_at, 0u32, alpha1,
+        )
+        let eb = lv_endpoint_pose(
+            isl, ctx, verts1, targets1,
+            j.b_kind, j.b, j.b_at, 0u32, alpha1,
+        )
+        let pa = ea.0
+        let qa = ea.1
+        let ra = ea.2
+        let pb = eb.0
+        let qb = eb.1
+        let rb = eb.2
+        let c = math.DVec3.sub(pa, pb)
+        let dc = math.DVec3.sub(c, isl.joint_prev_c[lji])
+        energy += 0.5 * k_lin * math.DVec3.length_sq(c)
+            + 0.5 * d_lin * math.DVec3.length_sq(dc)
+        let f = math.DVec3.add(
+            math.DVec3.scale(c, k_lin),
+            math.DVec3.scale(dc, d_lin),
+        )
+        let k_eff = k_lin + d_lin
+        let da = lv_endpoint_dofs(isl, ctx, j.a_kind, j.a)
+        let db = lv_endpoint_dofs(isl, ctx, j.b_kind, j.b)
+        lv_add_point_constraint(mut isl, da, ra, db, rb, f, k_eff)
+
+        if j.kind == JOINT_HINGE {
+            let ua = lv_normalize_or_zero(lv_qrot(qa, jd.axis_a))
+            let ub = lv_normalize_or_zero(lv_qrot(qb, jd.axis_b))
+            let q_align = lt_q_from_rotation_arc(ua, ub)
+            let c_rot = lv_quat_log(q_align)
+            let p_perp = lt_dmat3_sub(math.DMat3.IDENTITY, lt_dmat3_outer(ua, ua))
+            energy += 0.5 * k_ang * math.DVec3.length_sq(c_rot)
+            lv_add_rot_constraint(
+                mut isl,
+                da.1,
+                db.1,
+                math.DVec3.scale(c_rot, k_ang),
+                lt_dmat3_scale(p_perp, k_ang),
+            )
+            let lo = j.limit[0].to_f64()
+            let hi = j.limit[1].to_f64()
+            if lo < hi {
+                let phi = lv_hinge_angle(qa, qb, ua, jd.ref_a, jd.ref_b)
+                let viol = if phi < lo {
+                    phi - lo
+                } else if phi > hi {
+                    phi - hi
+                } else {
+                    0.0
+                }
+                if viol != 0.0 {
+                    energy += 0.5 * k_ang * viol * viol
+                    let uu = lt_dmat3_scale(lt_dmat3_outer(ua, ua), k_ang)
+                    lv_add_rot_constraint(
+                        mut isl,
+                        da.1,
+                        db.1,
+                        math.DVec3.scale(ua, k_ang * viol),
+                        uu,
+                    )
+                }
+            }
+            if j.damping > 0.0f32 {
+                let dth_a = match da.1 {
+                    .Some(_) => isl.bdtheta[ctx.body_to_local[j.a.to_u64()]],
+                    .None => math.DVec3.ZERO,
+                }
+                let dth_b = match db.1 {
+                    .Some(_) => isl.bdtheta[ctx.body_to_local[j.b.to_u64()]],
+                    .None => math.DVec3.ZERO,
+                }
+                let dphi = math.DVec3.dot(ua, math.DVec3.sub(dth_b, dth_a))
+                let kd = j.damping.to_f64() * inv_h
+                energy += 0.5 * kd * dphi * dphi
+                lv_add_rot_constraint(
+                    mut isl,
+                    da.1,
+                    db.1,
+                    math.DVec3.scale(ua, kd * dphi),
+                    lt_dmat3_scale(lt_dmat3_outer(ua, ua), kd),
+                )
+            }
+        } else if j.kind == JOINT_CONE {
+            let ua = lv_normalize_or_zero(lv_qrot(qa, jd.axis_a))
+            let ub = lv_normalize_or_zero(lv_qrot(qb, jd.axis_b))
+            let max_swing = j.limit[0].to_f64()
+            if max_swing < std.f64.PI {
+                let theta = std.f64.acos(lt_safe_clamp_f64(
+                    math.DVec3.dot(ua, ub),
+                    -1.0,
+                    1.0,
+                ))
+                if theta > max_swing {
+                    let viol = theta - max_swing
+                    energy += 0.5 * k_ang * viol * viol
+                    let n = match lv_try_normalize(math.DVec3.cross(ua, ub)) {
+                        .Some(v) => v,
+                        .None => {
+                            let qrel = math.DQuat.mul(qb, math.DQuat.conjugate(qa))
+                            let vpart = math.DVec3.new(qrel.x, qrel.y, qrel.z)
+                            let proj = math.DVec3.sub(
+                                vpart,
+                                math.DVec3.scale(ua, math.DVec3.dot(vpart, ua)),
+                            )
+                            match lv_try_normalize(proj) {
+                                .Some(u) => u,
+                                .None => lt_any_perp(ua),
+                            }
+                        },
+                    }
+                    lv_add_rot_constraint(
+                        mut isl,
+                        da.1,
+                        db.1,
+                        math.DVec3.scale(n, k_ang * viol),
+                        lt_dmat3_scale(lt_dmat3_outer(n, n), k_ang),
+                    )
+                }
+            }
+            let max_twist = j.limit[1].to_f64()
+            if max_twist < std.f64.PI {
+                let tg = lv_cone_twist_angle_grad(qa, qb, jd.axis_a)
+                let phi = tg.0
+                let g_twist = tg.1
+                let viol = if phi > max_twist {
+                    phi - max_twist
+                } else if phi < -max_twist {
+                    phi + max_twist
+                } else {
+                    0.0
+                }
+                if viol != 0.0 {
+                    energy += 0.5 * k_ang * viol * viol
+                    lv_add_rot_constraint(
+                        mut isl,
+                        da.1,
+                        db.1,
+                        math.DVec3.scale(g_twist, k_ang * viol),
+                        lt_dmat3_scale(lt_dmat3_outer(g_twist, g_twist), k_ang),
+                    )
+                }
+            }
+        } else if j.kind == JOINT_WELD {
+            let has_rot = match da.1 {
+                .Some(_) => true,
+                .None => match db.1 {
+                    .Some(_) => true,
+                    .None => false,
+                },
+            }
+            if has_rot {
+                let q_target = math.DQuat.mul(qa, jd.q_rel0)
+                let c_rot = lv_quat_log(
+                    math.DQuat.mul(qb, math.DQuat.conjugate(q_target)),
+                )
+                energy += 0.5 * k_ang * math.DVec3.length_sq(c_rot)
+                lv_add_rot_constraint(
+                    mut isl,
+                    da.1,
+                    db.1,
+                    math.DVec3.scale(c_rot, k_ang),
+                    math.DMat3.from_diagonal(math.DVec3.splat(k_ang)),
+                )
+            } else {
+                match jd.node_tangent_nb {
+                    .Some(tup) => {
+                        let nb_g = tup.0
+                        let seg_len = tup.1
+                        let root_p = if j.b_kind == LINK_NODE { pa } else { pb }
+                        let dir = if j.b_kind == LINK_NODE {
+                            lv_normalize_or_zero(lv_qrot(qa, jd.axis_a))
+                        } else {
+                            lv_normalize_or_zero(lv_qrot(qb, jd.axis_b))
+                        }
+                        let nb_l = ctx.node_to_local[nb_g]
+                        let target = math.DVec3.add(
+                            root_p,
+                            math.DVec3.scale(dir, seg_len),
+                        )
+                        let err_v = math.DVec3.sub(isl.x[nb_l], target)
+                        let k_t = std.f64.min(
+                            std.f64.max(isl.max_stretch_k * 0.1, 1e3),
+                            k_lin,
+                        )
+                        energy += 0.5 * k_t * math.DVec3.length_sq(err_v)
+                        let dof_t = isl.node_dof[nb_l]
+                        lv_add_vec3(mut isl, dof_t, math.DVec3.scale(err_v, k_t))
+                        isl.mat.add_diag3(
+                            dof_t,
+                            math.DMat3.from_diagonal(math.DVec3.splat(k_t)),
+                        )
+                    }
+                    .None => {}
+                }
+            }
+        }
+        lji += 1u64
+    }
+
+    let ci = 0u64
+    while ci < isl.node_contacts.len() {
+        let ac = isl.node_contacts[ci]
+        let li2 = ac.local_node
+        let dof = isl.node_dof[li2]
+        let x = isl.x[li2]
+        match normal_grad_hess(ac.contact, x) {
+            .Some(gh) => {
+                energy += 0.5 * ac.contact.stiffness * gh.2 * gh.2
+                lv_add_vec3(mut isl, dof, gh.0)
+                isl.mat.add_diag3(dof, gh.1)
+            }
+            .None => {}
+        }
+        let f_drive = math.DVec3.neg(
+            math.DVec3.new(
+                isl.grad[dof],
+                isl.grad[dof + 1u64],
+                isl.grad[dof + 2u64],
+            ),
+        )
+        match friction_grad_hess(ac.contact, x, isl.x_prev[li2], eps_u, f_drive) {
+            .Some(ghf) => {
+                energy += friction_energy(ac.contact, x, isl.x_prev[li2], eps_u)
+                lv_add_vec3(mut isl, dof, ghf.0)
+                isl.mat.add_diag3(dof, ghf.1)
+            }
+            .None => {}
+        }
+        ci += 1u64
+    }
+
+    let bci = 0u64
+    while bci < isl.body_contacts.len() {
+        let ac = isl.body_contacts[bci]
+        let li2 = ac.local_body
+        let dof = isl.body_dof[li2]
+        let r = lv_qrot(isl.bq[li2], ac.local_r)
+        let p = math.DVec3.add(isl.bx[li2], r)
+        let p_prev = math.DVec3.add(
+            isl.bx_prev[li2],
+            lv_qrot(isl.bq_prev[li2], ac.local_r),
+        )
+        let s = lt_dmat3_skew(r)
+        match normal_grad_hess(ac.contact, p) {
+            .Some(gh) => {
+                energy += 0.5 * ac.contact.stiffness * gh.2 * gh.2
+                lv_add_body_point_gh(mut isl, dof, s, gh.0, gh.1)
+            }
+            .None => {}
+        }
+        let f_drive = math.DVec3.neg(
+            math.DVec3.new(
+                isl.grad[dof],
+                isl.grad[dof + 1u64],
+                isl.grad[dof + 2u64],
+            ),
+        )
+        match friction_grad_hess(ac.contact, p, p_prev, eps_u, f_drive) {
+            .Some(ghf) => {
+                energy += friction_energy(ac.contact, p, p_prev, eps_u)
+                lv_add_body_point_gh(mut isl, dof, s, ghf.0, ghf.1)
+            }
+            .None => {}
+        }
+        bci += 1u64
+    }
+
+    let pci = 0u64
+    while pci < isl.pair_contacts.len() {
+        let ac = isl.pair_contacts[pci]
+        let pa = if ac.local_a != std.u64.MAX {
+            math.DVec3.add(isl.bx[ac.local_a], lv_qrot(isl.bq[ac.local_a], ac.ra))
+        } else {
+            let b = ctx.bodies[ac.global_a]
+            math.DVec3.add(b.com_pos, lv_qrot(b.rot, ac.ra))
+        }
+        let pb = if ac.local_b != std.u64.MAX {
+            math.DVec3.add(isl.bx[ac.local_b], lv_qrot(isl.bq[ac.local_b], ac.rb))
+        } else {
+            let b = ctx.bodies[ac.global_b]
+            math.DVec3.add(b.com_pos, lv_qrot(b.rot, ac.rb))
+        }
+        let pa_prev = if ac.local_a != std.u64.MAX {
+            math.DVec3.add(
+                isl.bx_prev[ac.local_a],
+                lv_qrot(isl.bq_prev[ac.local_a], ac.ra),
+            )
+        } else {
+            let b = ctx.bodies[ac.global_a]
+            math.DVec3.add(b.com_pos, lv_qrot(b.rot, ac.ra))
+        }
+        let pb_prev = if ac.local_b != std.u64.MAX {
+            math.DVec3.add(
+                isl.bx_prev[ac.local_b],
+                lv_qrot(isl.bq_prev[ac.local_b], ac.rb),
+            )
+        } else {
+            let b = ctx.bodies[ac.global_b]
+            math.DVec3.add(b.com_pos, lv_qrot(b.rot, ac.rb))
+        }
+        let r_rel = math.DVec3.sub(pa, pb)
+        let gap = math.DVec3.dot(r_rel, ac.normal) - ac.clearance
+        if gap < 0.0 {
+            energy += 0.5 * ac.stiffness * gap * gap
+            let g = math.DVec3.scale(ac.normal, ac.stiffness * gap)
+            let hm = lt_dmat3_outer(ac.normal, ac.normal)
+            if ac.local_a != std.u64.MAX {
+                let ra = lv_qrot(isl.bq[ac.local_a], ac.ra)
+                let sa = lt_dmat3_skew(ra)
+                let dof = isl.body_dof[ac.local_a]
+                lv_add_body_point_gh(
+                    mut isl,
+                    dof,
+                    sa,
+                    g,
+                    lt_dmat3_scale(hm, ac.stiffness * ac.hess_a),
+                )
+            }
+            if ac.local_b != std.u64.MAX {
+                let rb = lv_qrot(isl.bq[ac.local_b], ac.rb)
+                let sb = lt_dmat3_skew(rb)
+                let dof = isl.body_dof[ac.local_b]
+                lv_add_body_point_gh(
+                    mut isl,
+                    dof,
+                    sb,
+                    math.DVec3.neg(g),
+                    lt_dmat3_scale(hm, ac.stiffness * ac.hess_b),
+                )
+            }
+        }
+        let syn = Contact {
+            point: math.DVec3.ZERO,
+            normal: ac.normal,
+            clearance: 0.0,
+            disp: math.DVec3.ZERO,
+            mu_s: ac.mu_s,
+            mu_k: ac.mu_k,
+            lambda_n: ac.lambda_n,
+            collider: 0u64,
+            tri: 0u32,
+            stiffness: ac.stiffness,
+        }
+        let ga = if ac.local_a != std.u64.MAX {
+            let d = isl.body_dof[ac.local_a]
+            math.DVec3.new(isl.grad[d], isl.grad[d + 1u64], isl.grad[d + 2u64])
+        } else {
+            math.DVec3.ZERO
+        }
+        let gb = if ac.local_b != std.u64.MAX {
+            let d = isl.body_dof[ac.local_b]
+            math.DVec3.new(isl.grad[d], isl.grad[d + 1u64], isl.grad[d + 2u64])
+        } else {
+            math.DVec3.ZERO
+        }
+        let f_drive = math.DVec3.neg(math.DVec3.sub(ga, gb))
+        let r_prev = math.DVec3.sub(pa_prev, pb_prev)
+        match friction_grad_hess(syn, r_rel, r_prev, eps_u, f_drive) {
+            .Some(ghf) => {
+                energy += friction_energy(syn, r_rel, r_prev, eps_u)
+                if ac.local_a != std.u64.MAX {
+                    let ra = lv_qrot(isl.bq[ac.local_a], ac.ra)
+                    let sa = lt_dmat3_skew(ra)
+                    let dof = isl.body_dof[ac.local_a]
+                    lv_add_body_point_gh(
+                        mut isl,
+                        dof,
+                        sa,
+                        ghf.0,
+                        lt_dmat3_scale(ghf.1, ac.hess_a),
+                    )
+                }
+                if ac.local_b != std.u64.MAX {
+                    let rb = lv_qrot(isl.bq[ac.local_b], ac.rb)
+                    let sb = lt_dmat3_skew(rb)
+                    let dof = isl.body_dof[ac.local_b]
+                    lv_add_body_point_gh(
+                        mut isl,
+                        dof,
+                        sb,
+                        math.DVec3.neg(ghf.0),
+                        lt_dmat3_scale(ghf.1, ac.hess_b),
+                    )
+                }
+            }
+            .None => {}
+        }
+        pci += 1u64
+    }
+    energy
+}
+
+priv fn lv_energy_trial(
+    isl: Island,
+    ctx: Links,
+    verts1: [[f32; 3]],
+    targets1: [[f32; 12]],
+    h: f64,
+    alpha1: f32,
+    eps_u: f64,
+    gravity: math.DVec3,
+    wind: math.DVec3,
+    extra_damping: f64,
+    explicit_wind: bool,
+) -> f64 {
+    let inv_h = lv_inv_h(h)
+    let inv_h2 = lv_sq_finite(inv_h)
+    let energy = 0.0f64
+    let has_wind = math.DVec3.length_sq(wind) > 0.0
+    let wind2 = math.DVec3.length_sq(wind)
+    let wind3 = wind2 * std.f64.sqrt(wind2)
+
+    let li = 0u64
+    while li < isl.nodes.len() {
+        let gi = isl.nodes[li]
+        let meta = ctx.node_meta[gi]
+        let rod = ctx.rods[meta.rod]
+        let m = meta.mass
+        let damp = rod.damping.to_f64() + extra_damping
+        let dx = math.DVec3.sub(isl.x_try[li], isl.x_prev[li])
+        let res = math.DVec3.sub(dx, math.DVec3.scale(isl.v[li], h))
+        let f_ext = math.DVec3.scale(gravity, m)
+        if has_wind {
+            let rmax = if rod.radius > rod.half_width {
+                rod.radius
+            } else {
+                rod.half_width
+            }
+            let width = std.f64.max(2.0 * rmax.to_f64(), 1e-4)
+            let c_air = 0.5 * 1.225 * width * meta.length
+            if lv_wind_implicit(m, c_air, wind, isl.v[li], h, explicit_wind) {
+                let v_try = math.DVec3.scale(dx, inv_h)
+                let v_rel = math.DVec3.sub(wind, v_try)
+                let r2 = math.DVec3.length_sq(v_rel)
+                let vr_len = std.f64.sqrt(r2)
+                let wind_energy = c_air * h * (r2 * vr_len - wind3) / 3.0
+                energy += 0.5 * m * inv_h2 * math.DVec3.length_sq(res)
+                    + 0.5 * m * damp * inv_h * math.DVec3.length_sq(dx)
+                    - math.DVec3.dot(f_ext, dx)
+                    + wind_energy
+            } else {
+                let v_rel = math.DVec3.sub(wind, isl.v[li])
+                let vr_len = lv_len(v_rel)
+                f_ext = math.DVec3.add(
+                    f_ext,
+                    math.DVec3.scale(v_rel, 0.5 * 1.225 * width * meta.length * vr_len),
+                )
+                energy += 0.5 * m * inv_h2 * math.DVec3.length_sq(res)
+                    + 0.5 * m * damp * inv_h * math.DVec3.length_sq(dx)
+                    - math.DVec3.dot(f_ext, dx)
+            }
+        } else {
+            energy += 0.5 * m * inv_h2 * math.DVec3.length_sq(res)
+                + 0.5 * m * damp * inv_h * math.DVec3.length_sq(dx)
+                - math.DVec3.dot(f_ext, dx)
+        }
+        li += 1u64
+    }
+
+    let bi = 0u64
+    while bi < isl.bodies.len() {
+        let gi = isl.bodies[bi]
+        let b = ctx.bodies[gi]
+        let m = b.mass
+        let dl = b.desc.damping[0].to_f64() + extra_damping
+        let da = b.desc.damping[1].to_f64() + extra_damping
+        let dx = math.DVec3.sub(isl.bx_try[bi], isl.bx_prev[bi])
+        let res = math.DVec3.sub(dx, math.DVec3.scale(isl.bv[bi], h))
+        let f_ext = math.DVec3.scale(gravity, m)
+        energy += 0.5 * m * inv_h2 * math.DVec3.length_sq(res)
+            + 0.5 * m * dl * inv_h * math.DVec3.length_sq(dx)
+            - math.DVec3.dot(f_ext, dx)
+        let iw = lv_world_inertia(b, isl.bq_try[bi])
+        let dth = isl.bdtheta_try[bi]
+        let rth = math.DVec3.sub(dth, math.DVec3.scale(isl.bw_ang[bi], h))
+        energy += 0.5 * inv_h2 * math.DVec3.dot(rth, math.DMat3.mul_vec3(iw, rth))
+            + 0.5 * da * inv_h * math.DVec3.dot(dth, math.DMat3.mul_vec3(iw, dth))
+        bi += 1u64
+    }
+
+    let ei = 0u64
+    while ei < isl.edges.len() {
+        let e = isl.edges[ei]
+        let dl = lv_len(math.DVec3.sub(isl.x_try[e.1], isl.x_try[e.0])) - e.2
+        energy += 0.5 * e.3 * dl * dl
+        ei += 1u64
+    }
+
+    let bi2 = 0u64
+    while bi2 < isl.bends.len() {
+        let b = isl.bends[bi2]
+        let la = b.0
+        let lb = b.1
+        let lc = b.2
+        let l0 = b.3
+        let l1 = b.4
+        let bend = b.5
+        let bend_flat = b.6
+        let inv_lb = 2.0 / (l0 + l1)
+        let c = math.DVec3.add(
+            math.DVec3.sub(
+                lv_vdiv_scalar(isl.x_try[la], l0),
+                math.DVec3.scale(isl.x_try[lb], 1.0 / l0 + 1.0 / l1),
+            ),
+            lv_vdiv_scalar(isl.x_try[lc], l1),
+        )
+        if std.f64.abs(bend_flat - bend) > 1e-15 {
+            let n = lv_qrot(isl.q_node[lb], math.DVec3.Y)
+            let cn = math.DVec3.dot(c, n)
+            let ct2 = std.f64.max(
+                math.DVec3.length_sq(c) - cn * cn,
+                0.0,
+            )
+            energy += 0.5 * inv_lb * (bend_flat * cn * cn + bend * ct2)
+        } else {
+            energy += 0.5 * inv_lb * bend * math.DVec3.length_sq(c)
+        }
+        bi2 += 1u64
+    }
+
+    let lji = 0u64
+    while lji < isl.joints.len() {
+        let gji = isl.joints[lji]
+        let jd = ctx.joints[gji]
+        let j = jd.desc
+        let kk = lv_joint_stiffness(isl, j, inv_h2)
+        let k_lin = kk.0
+        let k_ang = kk.1
+        let d_lin = j.damping.to_f64() * inv_h
+        let ea = lv_endpoint_pose(
+            isl, ctx, verts1, targets1,
+            j.a_kind, j.a, j.a_at, 2u32, alpha1,
+        )
+        let eb = lv_endpoint_pose(
+            isl, ctx, verts1, targets1,
+            j.b_kind, j.b, j.b_at, 2u32, alpha1,
+        )
+        let pa = ea.0
+        let qa = ea.1
+        let pb = eb.0
+        let qb = eb.1
+        let c = math.DVec3.sub(pa, pb)
+        let dc = math.DVec3.sub(c, isl.joint_prev_c[lji])
+        energy += 0.5 * k_lin * math.DVec3.length_sq(c)
+            + 0.5 * d_lin * math.DVec3.length_sq(dc)
+        if j.kind == JOINT_HINGE {
+            let ua = lv_normalize_or_zero(lv_qrot(qa, jd.axis_a))
+            let ub = lv_normalize_or_zero(lv_qrot(qb, jd.axis_b))
+            let c_rot = lv_quat_log(lt_q_from_rotation_arc(ua, ub))
+            energy += 0.5 * k_ang * math.DVec3.length_sq(c_rot)
+            let lo = j.limit[0].to_f64()
+            let hi = j.limit[1].to_f64()
+            if lo < hi {
+                let phi = lv_hinge_angle(qa, qb, ua, jd.ref_a, jd.ref_b)
+                let viol = if phi < lo {
+                    phi - lo
+                } else if phi > hi {
+                    phi - hi
+                } else {
+                    0.0
+                }
+                energy += 0.5 * k_ang * viol * viol
+            }
+            if j.damping > 0.0f32 {
+                let da = lv_endpoint_dofs(isl, ctx, j.a_kind, j.a)
+                let db = lv_endpoint_dofs(isl, ctx, j.b_kind, j.b)
+                let dth_a = match da.1 {
+                    .Some(_) => isl.bdtheta_try[ctx.body_to_local[j.a.to_u64()]],
+                    .None => math.DVec3.ZERO,
+                }
+                let dth_b = match db.1 {
+                    .Some(_) => isl.bdtheta_try[ctx.body_to_local[j.b.to_u64()]],
+                    .None => math.DVec3.ZERO,
+                }
+                let dphi = math.DVec3.dot(ua, math.DVec3.sub(dth_b, dth_a))
+                energy += 0.5 * j.damping.to_f64() * inv_h * dphi * dphi
+            }
+        } else if j.kind == JOINT_CONE {
+            let ua = lv_normalize_or_zero(lv_qrot(qa, jd.axis_a))
+            let ub = lv_normalize_or_zero(lv_qrot(qb, jd.axis_b))
+            let max_swing = j.limit[0].to_f64()
+            if max_swing < std.f64.PI {
+                let theta = std.f64.acos(lt_safe_clamp_f64(
+                    math.DVec3.dot(ua, ub),
+                    -1.0,
+                    1.0,
+                ))
+                if theta > max_swing {
+                    let viol = theta - max_swing
+                    energy += 0.5 * k_ang * viol * viol
+                }
+            }
+            let max_twist = j.limit[1].to_f64()
+            if max_twist < std.f64.PI {
+                let phi = lv_cone_twist_angle(qa, qb, jd.axis_a)
+                let viol = if phi > max_twist {
+                    phi - max_twist
+                } else if phi < -max_twist {
+                    phi + max_twist
+                } else {
+                    0.0
+                }
+                energy += 0.5 * k_ang * viol * viol
+            }
+        } else if j.kind == JOINT_WELD {
+            let da = lv_endpoint_dofs(isl, ctx, j.a_kind, j.a)
+            let db = lv_endpoint_dofs(isl, ctx, j.b_kind, j.b)
+            let has_rot = match da.1 {
+                .Some(_) => true,
+                .None => match db.1 {
+                    .Some(_) => true,
+                    .None => false,
+                },
+            }
+            if has_rot {
+                let q_rel = math.DQuat.mul(qa, jd.q_rel0)
+                let c_rot = lv_quat_log(
+                    math.DQuat.mul(qb, math.DQuat.conjugate(q_rel)),
+                )
+                energy += 0.5 * k_ang * math.DVec3.length_sq(c_rot)
+            } else {
+                match jd.node_tangent_nb {
+                    .Some(tup) => {
+                        let nb_g = tup.0
+                        let seg_len = tup.1
+                        let root_p = if j.b_kind == LINK_NODE { pa } else { pb }
+                        let dir = if j.b_kind == LINK_NODE {
+                            lv_normalize_or_zero(lv_qrot(qa, jd.axis_a))
+                        } else {
+                            lv_normalize_or_zero(lv_qrot(qb, jd.axis_b))
+                        }
+                        let nb_l = ctx.node_to_local[nb_g]
+                        let target = math.DVec3.add(
+                            root_p,
+                            math.DVec3.scale(dir, seg_len),
+                        )
+                        let err_v = math.DVec3.sub(isl.x_try[nb_l], target)
+                        let k_t = std.f64.min(
+                            std.f64.max(isl.max_stretch_k * 0.1, 1e3),
+                            k_lin,
+                        )
+                        energy += 0.5 * k_t * math.DVec3.length_sq(err_v)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        lji += 1u64
+    }
+
+    let ci = 0u64
+    while ci < isl.node_contacts.len() {
+        let ac = isl.node_contacts[ci]
+        let li2 = ac.local_node
+        energy += normal_energy(ac.contact, isl.x_try[li2])
+        energy += friction_energy(ac.contact, isl.x_try[li2], isl.x_prev[li2], eps_u)
+        ci += 1u64
+    }
+
+    let bci = 0u64
+    while bci < isl.body_contacts.len() {
+        let ac = isl.body_contacts[bci]
+        let li2 = ac.local_body
+        let p = math.DVec3.add(
+            isl.bx_try[li2],
+            lv_qrot(isl.bq_try[li2], ac.local_r),
+        )
+        let p_prev = math.DVec3.add(
+            isl.bx_prev[li2],
+            lv_qrot(isl.bq_prev[li2], ac.local_r),
+        )
+        energy += normal_energy(ac.contact, p)
+        energy += friction_energy(ac.contact, p, p_prev, eps_u)
+        bci += 1u64
+    }
+
+    let pci = 0u64
+    while pci < isl.pair_contacts.len() {
+        let ac = isl.pair_contacts[pci]
+        let pa = if ac.local_a != std.u64.MAX {
+            math.DVec3.add(isl.bx_try[ac.local_a], lv_qrot(isl.bq_try[ac.local_a], ac.ra))
+        } else {
+            let b = ctx.bodies[ac.global_a]
+            math.DVec3.add(b.com_pos, lv_qrot(b.rot, ac.ra))
+        }
+        let pb = if ac.local_b != std.u64.MAX {
+            math.DVec3.add(isl.bx_try[ac.local_b], lv_qrot(isl.bq_try[ac.local_b], ac.rb))
+        } else {
+            let b = ctx.bodies[ac.global_b]
+            math.DVec3.add(b.com_pos, lv_qrot(b.rot, ac.rb))
+        }
+        let pa_prev = if ac.local_a != std.u64.MAX {
+            math.DVec3.add(
+                isl.bx_prev[ac.local_a],
+                lv_qrot(isl.bq_prev[ac.local_a], ac.ra),
+            )
+        } else {
+            let b = ctx.bodies[ac.global_a]
+            math.DVec3.add(b.com_pos, lv_qrot(b.rot, ac.ra))
+        }
+        let pb_prev = if ac.local_b != std.u64.MAX {
+            math.DVec3.add(
+                isl.bx_prev[ac.local_b],
+                lv_qrot(isl.bq_prev[ac.local_b], ac.rb),
+            )
+        } else {
+            let b = ctx.bodies[ac.global_b]
+            math.DVec3.add(b.com_pos, lv_qrot(b.rot, ac.rb))
+        }
+        let r_rel = math.DVec3.sub(pa, pb)
+        let gap = math.DVec3.dot(r_rel, ac.normal) - ac.clearance
+        if gap < 0.0 {
+            energy += 0.5 * ac.stiffness * gap * gap
+        }
+        let syn = Contact {
+            point: math.DVec3.ZERO,
+            normal: ac.normal,
+            clearance: 0.0,
+            disp: math.DVec3.ZERO,
+            mu_s: ac.mu_s,
+            mu_k: ac.mu_k,
+            lambda_n: ac.lambda_n,
+            collider: 0u64,
+            tri: 0u32,
+            stiffness: ac.stiffness,
+        }
+        let r_prev = math.DVec3.sub(pa_prev, pb_prev)
+        energy += friction_energy(syn, r_rel, r_prev, eps_u)
+        pci += 1u64
+    }
+    energy
+}
+
+priv fn lv_update_node_frames(mut isl: Island, ctx: Links) {
+    let rix = 0u64
+    while rix < isl.rods.len() {
+        let ri = isl.rods[rix]
+        let rod = ctx.rods[ri]
+        let first = rod.first.to_u64()
+        let count = rod.count.to_u64()
+        let closed = rod.closed != 0u32
+        let l0 = ctx.node_to_local[first]
+        let prev_t = lv_normalize_or(
+            lv_qrot(isl.q_node[l0], math.DVec3.Z),
+            math.DVec3.Z,
+        )
+        let prev_n = lv_normalize_or(
+            lv_qrot(isl.q_node[l0], math.DVec3.Y),
+            math.DVec3.Y,
+        )
+        let align_rate = if rod.half_width > 0.0f32 {
+            1.0 / (1.0 + rod.twist.to_f64() * 100.0)
+        } else {
+            0.0
+        }
+        let k = 0u64
+        while k < count {
+            let lk = ctx.node_to_local[first + k]
+            let t = lv_island_tangent(
+                isl.x,
+                ctx.node_to_local,
+                first,
+                count,
+                closed,
+                k,
+            )
+            let rot = lt_q_from_rotation_arc(prev_t, t)
+            let n0 = lv_qrot(rot, prev_n)
+            let n1 = if math.DVec3.is_finite(n0) { n0 } else { math.DVec3.Y }
+            let n2 = if align_rate > 0.0 {
+                let cn = math.DVec3.ZERO
+                let ci = 0u64
+                while ci < isl.node_contacts.len() {
+                    let ac = isl.node_contacts[ci]
+                    if ac.local_node == lk {
+                        cn = math.DVec3.add(cn, ac.contact.normal)
+                    }
+                    ci += 1u64
+                }
+                let cn_perp = math.DVec3.sub(
+                    cn,
+                    math.DVec3.scale(t, math.DVec3.dot(cn, t)),
+                )
+                match lv_try_normalize(cn_perp) {
+                    .Some(u) => {
+                        let blended = math.DVec3.add(
+                            math.DVec3.scale(n1, 1.0 - align_rate),
+                            math.DVec3.scale(u, align_rate),
+                        )
+                        lv_normalize_or(blended, n1)
+                    }
+                    .None => n1,
+                }
+            } else {
+                n1
+            }
+            let projected = math.DVec3.sub(
+                n2,
+                math.DVec3.scale(t, math.DVec3.dot(n2, t)),
+            )
+            let n = match lv_try_normalize(projected) {
+                .Some(u) => u,
+                .None => lt_any_perp(t),
+            }
+            let x_axis = lv_normalize_or_zero(math.DVec3.cross(n, t))
+            let mat = math.DMat3.from_cols(x_axis, n, t)
+            let qraw = lt_qfrom_mat3(mat)
+            let q = match lv_dq_normalize(qraw) {
+                .Some(qn) => qn,
+                .None => match lv_dq_normalize(isl.q_node[lk]) {
+                    .Some(qp) => qp,
+                    .None => math.DQuat.IDENTITY,
+                },
+            }
+            isl.q_node[lk] = q
+            prev_t = t
+            prev_n = n
+            k += 1u64
+        }
+        rix += 1u64
+    }
+}
+
+priv fn lv_run_substep(
+    mut isl: Island,
+    ctx: Links,
+    verts1: [[f32; 3]],
+    targets1: [[f32; 12]],
+    h: f64,
+    alpha0: f32,
+    alpha1: f32,
+    settling: bool,
+    gravity: math.DVec3,
+    wind: math.DVec3,
+    extra_damping: f64,
+    explicit_wind: bool,
+) -> IslandStats fails { LinksError } {
+    let inv_h = lv_inv_h(h)
+    let eps_u = std.f64.max(lt_FRICTION_EPS_V * h, 1e-9)
+
+    let ci = 0u64
+    while ci < isl.nodes.len() {
+        isl.x_prev[ci] = isl.x[ci]
+        ci += 1u64
+    }
+    let cj = 0u64
+    while cj < isl.bodies.len() {
+        isl.bx_prev[cj] = isl.bx[cj]
+        isl.bq_prev[cj] = isl.bq[cj]
+        cj += 1u64
+    }
+
+    let pred_failed = false
+    let li = 0u64
+    while li < isl.nodes.len() {
+        let gi = isl.nodes[li]
+        let rod = ctx.rods[ctx.node_meta[gi].rod]
+        let damp = rod.damping.to_f64() + extra_damping
+        let decay = 1.0 / (1.0 + damp * h)
+        let v_pred = math.DVec3.scale(
+            math.DVec3.add(isl.v[li], math.DVec3.scale(gravity, h)),
+            decay,
+        )
+        let x_new = math.DVec3.add(
+            isl.x_prev[li],
+            math.DVec3.scale(v_pred, h),
+        )
+        isl.x[li] = x_new
+        if !math.DVec3.is_finite(x_new) {
+            pred_failed = true
+        }
+        li += 1u64
+    }
+    let bi = 0u64
+    while bi < isl.bodies.len() {
+        let gi = isl.bodies[bi]
+        let b = ctx.bodies[gi]
+        let dl = b.desc.damping[0].to_f64() + extra_damping
+        let da = b.desc.damping[1].to_f64() + extra_damping
+        let v_pred = lv_vdiv_scalar(
+            math.DVec3.add(isl.bv[bi], math.DVec3.scale(gravity, h)),
+            1.0 + dl * h,
+        )
+        let w_pred = lv_vdiv_scalar(isl.bw_ang[bi], 1.0 + da * h)
+        let bx_new = math.DVec3.add(
+            isl.bx_prev[bi],
+            math.DVec3.scale(v_pred, h),
+        )
+        let dth = math.DVec3.scale(w_pred, h)
+        isl.bdtheta[bi] = dth
+        let qraw = math.DQuat.mul(lv_quat_exp(dth), isl.bq_prev[bi])
+        match lv_dq_normalize(qraw) {
+            .Some(qn) => {
+                isl.bq[bi] = qn
+                if !math.DQuat.is_finite(qn) {
+                    pred_failed = true
+                }
+            }
+            .None => {
+                isl.bq[bi] = isl.bq_prev[bi]
+                pred_failed = true
+            }
+        }
+        isl.bx[bi] = bx_new
+        if !math.DVec3.is_finite(bx_new) {
+            pred_failed = true
+        }
+        bi += 1u64
+    }
+    if pred_failed {
+        let pi0 = 0u64
+        while pi0 < isl.nodes.len() {
+            isl.x[pi0] = isl.x_prev[pi0]
+            pi0 += 1u64
+        }
+        let pi1 = 0u64
+        while pi1 < isl.bodies.len() {
+            isl.bx[pi1] = isl.bx_prev[pi1]
+            isl.bq[pi1] = isl.bq_prev[pi1]
+            isl.bdtheta[pi1] = math.DVec3.ZERO
+            pi1 += 1u64
+        }
+    }
+
+    let lji = 0u64
+    while lji < isl.joints.len() {
+        let gji = isl.joints[lji]
+        let jd = ctx.joints[gji]
+        let pts = lv_joint_points_at(
+            isl, ctx, verts1, targets1, jd, 1u32, alpha0,
+        )
+        isl.joint_prev_c[lji] = math.DVec3.sub(pts.0, pts.1)
+        lji += 1u64
+    }
+
+    lv_detect_contacts(mut isl, ctx, verts1, h, alpha0, alpha1)
+
+    // Diagnostic counters wrap like optimized release arithmetic and never trap
+    // or abort a valid step.
+    let solves = 0u32
+    let max_iters = if settling { 6u64 } else { lt_MAX_NEWTON }
+    let tol = if settling {
+        1e-7
+    } else {
+        lt_safe_clamp_f64(5e-4 * h, 1e-7, 2e-6)
+    }
+    let reseeded_friction = false
+    let redetected = false
+    let iter = 0u64
+    while iter < max_iters {
+        let e0 = lv_assemble(
+            mut isl, ctx, verts1, targets1, h, alpha1, eps_u,
+            gravity, wind, extra_damping, explicit_wind,
+        )?
+        let e0_finite = std.f64.is_finite(e0)
+        let grad_ok = lv_grad_finite(isl)
+        if !e0_finite || !grad_ok {
+            if !lv_state_finite(isl) || !e0_finite || !grad_ok {
+                lv_restore_prev(mut isl)
+            }
+            break
+        }
+        isl.rhs.clear()
+        let rk = 0u64
+        while rk < isl.grad.len() {
+            isl.rhs.push(-isl.grad[rk])
+            rk += 1u64
+        }
+        let solved = lv_solve(mut isl)
+        if !solved {
+            let ok = false
+            let mut_shift = 0.0f64
+            let attempt = 0u64
+            let mut_nonfinite = !lv_state_finite(isl) || !e0_finite
+            while attempt < 8u64 {
+                let e_re = lv_assemble(
+                    mut isl, ctx, verts1, targets1, h, alpha1, eps_u,
+                    gravity, wind, extra_damping, explicit_wind,
+                )?
+                if !std.f64.is_finite(e_re) || !lv_grad_finite(isl) {
+                    mut_nonfinite = true
+                    break
+                }
+                if attempt == 0u64 {
+                    let md = isl.mat.max_diag()
+                    if !std.f64.is_finite(md) || md <= 0.0 {
+                        mut_nonfinite = true
+                        break
+                    }
+                    mut_shift = std.f64.max(md * 1e-12, 1e-18)
+                }
+                isl.mat.add_diag_shift(mut_shift)
+                isl.rhs.clear()
+                let rk2 = 0u64
+                while rk2 < isl.grad.len() {
+                    isl.rhs.push(-isl.grad[rk2])
+                    rk2 += 1u64
+                }
+                if lv_solve(mut isl) {
+                    ok = true
+                    break
+                }
+                mut_shift *= 10.0
+                attempt += 1u64
+            }
+            if !ok {
+                if mut_nonfinite || !lv_state_finite(isl) || !e0_finite {
+                    lv_restore_prev(mut isl)
+                }
+                break
+            }
+        }
+        solves = solves.wrapping_add(1u32)
+
+        let dir_deriv = 0.0f64
+        let max_step = 0.0f64
+        let dx_ok = lv_dx_finite(isl)
+        if dx_ok {
+            let dk = 0u64
+            while dk < isl.rhs.len() {
+                let g = isl.grad[dk]
+                let dxv = isl.rhs[dk]
+                dir_deriv += g * dxv
+                let a = std.f64.abs(dxv)
+                if a > max_step {
+                    max_step = a
+                }
+                dk += 1u64
+            }
+        }
+        if !dx_ok || !std.f64.is_finite(dir_deriv) || !std.f64.is_finite(max_step) {
+            if !lv_state_finite(isl) || !e0_finite {
+                lv_restore_prev(mut isl)
+            }
+            break
+        }
+        if max_step < tol {
+            if !reseeded_friction && lv_seed_new_friction(mut isl, ctx) {
+                reseeded_friction = true
+                iter += 1u64
+                continue
+            }
+            break
+        }
+
+        let alpha = 1.0f64
+        let bd = 0u64
+        while bd < isl.body_dof.len() {
+            let dof = isl.body_dof[bd]
+            let dth = math.DVec3.new(
+                isl.rhs[dof + 3u64],
+                isl.rhs[dof + 4u64],
+                isl.rhs[dof + 5u64],
+            )
+            let ang = lv_len(dth)
+            if ang > 0.5 {
+                let cand = 0.5 / ang
+                if cand < alpha {
+                    alpha = cand
+                }
+            }
+            bd += 1u64
+        }
+        let accepted = false
+        let c1 = 1e-4
+        let target_slope = if dir_deriv < 0.0 {
+            c1 * dir_deriv
+        } else {
+            0.0
+        }
+        let ls_attempt = 0u64
+        while ls_attempt < 16u64 {
+            lv_apply_trial(mut isl, alpha)
+            let e_try = lv_energy_trial(
+                isl, ctx, verts1, targets1, h, alpha1, eps_u,
+                gravity, wind, extra_damping, explicit_wind,
+            )
+            let bound = e0 + alpha * target_slope
+                + 1e-12 * std.f64.max(std.f64.abs(e0), 1.0)
+            if std.f64.is_finite(e_try) && e_try <= bound {
+                accepted = true
+                break
+            }
+            alpha *= 0.5
+            ls_attempt += 1u64
+        }
+        if !accepted {
+            if !lv_state_finite(isl) || !e0_finite {
+                lv_restore_prev(mut isl)
+            }
+            break
+        }
+        let ck = 0u64
+        while ck < isl.x.len() {
+            isl.x[ck] = isl.x_try[ck]
+            ck += 1u64
+        }
+        let cb = 0u64
+        while cb < isl.bx.len() {
+            isl.bx[cb] = isl.bx_try[cb]
+            isl.bq[cb] = isl.bq_try[cb]
+            isl.bdtheta[cb] = isl.bdtheta_try[cb]
+            cb += 1u64
+        }
+        if !lv_state_finite(isl) {
+            lv_restore_prev(mut isl)
+            break
+        }
+        if !reseeded_friction
+            && max_step * alpha < 1e-4
+            && lv_seed_new_friction(mut isl, ctx)
+        {
+            reseeded_friction = true
+            iter += 1u64
+            continue
+        }
+        if iter == 1u64
+            && !redetected
+            && (ctx.colliders.len() > 0u64 || isl.pairs.len() > 0u64)
+            && max_step * alpha > 0.005
+        {
+            redetected = true
+            lv_detect_contacts(mut isl, ctx, verts1, h, alpha0, alpha1)
+        }
+        if max_step * alpha < tol && (iter >= 1u64 || !reseeded_friction) {
+            break
+        }
+        iter += 1u64
+    }
+
+    let nc = ctx.colliders.len()
+    let lf0 = 0u64
+    while lf0 < isl.node_lambda.len() {
+        isl.node_lambda[lf0] = 0.0
+        lf0 += 1u64
+    }
+    let lf1 = 0u64
+    while lf1 < isl.body_lambda.len() {
+        isl.body_lambda[lf1] = 0.0
+        lf1 += 1u64
+    }
+    let lf2 = 0u64
+    while lf2 < isl.pair_lambda.len() {
+        isl.pair_lambda[lf2] = 0.0
+        lf2 += 1u64
+    }
+    let max_pen = 0.0f64
+    let active_contacts = 0u32
+    let nci = 0u64
+    while nci < isl.node_contacts.len() {
+        let ac = isl.node_contacts[nci]
+        let gap = math.DVec3.dot(
+            math.DVec3.sub(isl.x[ac.local_node], ac.contact.point),
+            ac.contact.normal,
+        ) - ac.contact.clearance
+        if gap < 0.0 {
+            let pen = -gap
+            if pen > max_pen {
+                max_pen = pen
+            }
+            let idx = ac.local_node * nc + ac.contact.collider
+            isl.node_lambda[idx] += ac.contact.stiffness * pen
+            active_contacts = active_contacts.wrapping_add(1u32)
+        }
+        nci += 1u64
+    }
+    let bci = 0u64
+    while bci < isl.body_contacts.len() {
+        let ac = isl.body_contacts[bci]
+        let p = math.DVec3.add(
+            isl.bx[ac.local_body],
+            lv_qrot(isl.bq[ac.local_body], ac.local_r),
+        )
+        let gap = math.DVec3.dot(
+            math.DVec3.sub(p, ac.contact.point),
+            ac.contact.normal,
+        ) - ac.contact.clearance
+        if gap < 0.0 {
+            let pen = -gap
+            if pen > max_pen {
+                max_pen = pen
+            }
+            let idx = ac.pt_slot * nc + ac.contact.collider
+            isl.body_lambda[idx] += ac.contact.stiffness * pen
+            active_contacts = active_contacts.wrapping_add(1u32)
+        }
+        bci += 1u64
+    }
+    let pci = 0u64
+    while pci < isl.pair_contacts.len() {
+        let ac = isl.pair_contacts[pci]
+        let pa = if ac.local_a != std.u64.MAX {
+            math.DVec3.add(isl.bx[ac.local_a], lv_qrot(isl.bq[ac.local_a], ac.ra))
+        } else {
+            let b = ctx.bodies[ac.global_a]
+            math.DVec3.add(b.com_pos, lv_qrot(b.rot, ac.ra))
+        }
+        let pb = if ac.local_b != std.u64.MAX {
+            math.DVec3.add(isl.bx[ac.local_b], lv_qrot(isl.bq[ac.local_b], ac.rb))
+        } else {
+            let b = ctx.bodies[ac.global_b]
+            math.DVec3.add(b.com_pos, lv_qrot(b.rot, ac.rb))
+        }
+        let gap = math.DVec3.dot(math.DVec3.sub(pa, pb), ac.normal) - ac.clearance
+        if gap < 0.0 {
+            let pen = -gap
+            if pen > max_pen {
+                max_pen = pen
+            }
+            isl.pair_lambda[ac.slot] = ac.stiffness * pen
+            active_contacts = active_contacts.wrapping_add(1u32)
+        }
+        pci += 1u64
+    }
+
+    let max_disp = 0.0f64
+    let vi = 0u64
+    while vi < isl.nodes.len() {
+        let dx = math.DVec3.sub(isl.x[vi], isl.x_prev[vi])
+        let dl = lv_len(dx)
+        if dl > max_disp {
+            max_disp = dl
+        }
+        if !math.DVec3.is_finite(isl.x[vi]) {
+            isl.x[vi] = isl.x_prev[vi]
+        }
+        let vv = math.DVec3.scale(dx, inv_h)
+        if math.DVec3.is_finite(vv) {
+            isl.v[vi] = vv
+        } else {
+            isl.v[vi] = math.DVec3.ZERO
+        }
+        if !isl.node_safe.is_empty() {
+            let base = vi * nc
+            let sk = 0u64
+            while sk < nc {
+                let sidx = base + sk
+                let cur = isl.node_safe[sidx] - dl
+                isl.node_safe[sidx] = std.f64.max(cur, 0.0)
+                sk += 1u64
+            }
+        }
+        vi += 1u64
+    }
+    let vj = 0u64
+    while vj < isl.bodies.len() {
+        let dx = math.DVec3.sub(isl.bx[vj], isl.bx_prev[vj])
+        let dlen = lv_len(dx)
+        let thlen = lv_len(isl.bdtheta[vj])
+        if dlen > max_disp {
+            max_disp = dlen
+        }
+        if thlen > max_disp {
+            max_disp = thlen
+        }
+        if !math.DVec3.is_finite(isl.bx[vj]) {
+            isl.bx[vj] = isl.bx_prev[vj]
+        }
+        if !math.DQuat.is_finite(isl.bq[vj]) {
+            isl.bq[vj] = isl.bq_prev[vj]
+        }
+        let bvv = math.DVec3.scale(dx, inv_h)
+        if math.DVec3.is_finite(bvv) {
+            isl.bv[vj] = bvv
+        } else {
+            isl.bv[vj] = math.DVec3.ZERO
+        }
+        let ww = math.DVec3.scale(isl.bdtheta[vj], inv_h)
+        if math.DVec3.is_finite(ww) {
+            isl.bw_ang[vj] = ww
+        } else {
+            isl.bw_ang[vj] = math.DVec3.ZERO
+        }
+        vj += 1u64
+    }
+    let bs0 = 0u64
+    while bs0 < isl.body_safe.len() {
+        isl.body_safe[bs0] = 0.0
+        bs0 += 1u64
+    }
+
+    IslandStats {
+        solves: solves,
+        contacts: active_contacts,
+        max_stretch: 0.0,
+        max_pen: max_pen,
+        max_speed: 0.0,
+        max_disp: max_disp,
+    }
+}
+
+priv fn lv_run_frame(
+    mut isl: Island,
+    ctx: Links,
+    verts1: [[f32; 3]],
+    targets1: [[f32; 12]],
+    gravity: math.DVec3,
+    wind: math.DVec3,
+    extra_damping: f64,
+    substeps: u32,
+    h: f64,
+    settling: bool,
+    explicit_wind: bool,
+) -> (IslandStats, u32) fails { LinksError } {
+    let stats = IslandStats.default()
+    if isl.total_dofs == 0u64 {
+        return (stats, 0u32)
+    }
+    let ran = 0u32
+    let prev_ke = 0.0f64
+    let s = 0u32
+    while s < substeps {
+        let alpha0 = if settling {
+            1.0f32
+        } else {
+            s.to_f32() / substeps.to_f32()
+        }
+        let alpha1 = if settling {
+            1.0f32
+        } else {
+            (s + 1u32).to_f32() / substeps.to_f32()
+        }
+        let st = lv_run_substep(
+            mut isl, ctx, verts1, targets1, h, alpha0, alpha1,
+            settling, gravity, wind, extra_damping, explicit_wind,
+        )?
+        stats.solves = stats.solves.wrapping_add(st.solves)
+        stats.contacts = st.contacts
+        stats.max_pen = st.max_pen
+        stats.max_disp = st.max_disp
+        ran += 1u32
+        if settling {
+            let ke = 0.0f64
+            let kn = 0u64
+            while kn < isl.nodes.len() {
+                let gi = isl.nodes[kn]
+                ke += 0.5 * ctx.node_meta[gi].mass
+                    * math.DVec3.length_sq(isl.v[kn])
+                kn += 1u64
+            }
+            let kb = 0u64
+            while kb < isl.bodies.len() {
+                let gi = isl.bodies[kb]
+                let b = ctx.bodies[gi]
+                ke += 0.5 * b.mass * math.DVec3.length_sq(isl.bv[kb])
+                let iw = lv_world_inertia(b, isl.bq[kb])
+                let bwv = isl.bw_ang[kb]
+                ke += 0.5 * math.DVec3.dot(bwv, math.DMat3.mul_vec3(iw, bwv))
+                kb += 1u64
+            }
+            if s > 0u32 && ke < prev_ke * 0.999 {
+                let z0 = 0u64
+                while z0 < isl.v.len() {
+                    isl.v[z0] = math.DVec3.ZERO
+                    z0 += 1u64
+                }
+                let z1 = 0u64
+                while z1 < isl.bv.len() {
+                    isl.bv[z1] = math.DVec3.ZERO
+                    isl.bw_ang[z1] = math.DVec3.ZERO
+                    z1 += 1u64
+                }
+                prev_ke = 0.0
+            } else {
+                prev_ke = ke
+            }
+            if s >= 4u32 && st.max_disp < 1e-7 {
+                break
+            }
+        }
+        s += 1u32
+    }
+    if settling {
+        let z2 = 0u64
+        while z2 < isl.v.len() {
+            isl.v[z2] = math.DVec3.ZERO
+            z2 += 1u64
+        }
+        let z3 = 0u64
+        while z3 < isl.bv.len() {
+            isl.bv[z3] = math.DVec3.ZERO
+            isl.bw_ang[z3] = math.DVec3.ZERO
+            z3 += 1u64
+        }
+    }
+
+    lv_update_node_frames(mut isl, ctx)
+
+    let max_stretch = 0.0f64
+    let ei = 0u64
+    while ei < isl.edges.len() {
+        let e = isl.edges[ei]
+        let l = lv_len(math.DVec3.sub(isl.x[e.1], isl.x[e.0]))
+        let sr = (l - e.2) / e.2
+        if sr > max_stretch {
+            max_stretch = sr
+        }
+        ei += 1u64
+    }
+    let max_speed = 0.0f64
+    let vi = 0u64
+    while vi < isl.v.len() {
+        let sp = lv_len(isl.v[vi])
+        if sp > max_speed {
+            max_speed = sp
+        }
+        vi += 1u64
+    }
+    let vj = 0u64
+    while vj < isl.bv.len() {
+        let sp = lv_len(isl.bv[vj])
+        if sp > max_speed {
+            max_speed = sp
+        }
+        vj += 1u64
+    }
+    stats.max_stretch = max_stretch
+    stats.max_speed = max_speed
+    (stats, ran)
+}
+
+priv fn lv_f32_finite3(v: math.DVec3) -> bool {
+    std.f32.is_finite(v.x.to_f32())
+        && std.f32.is_finite(v.y.to_f32())
+        && std.f32.is_finite(v.z.to_f32())
+}
+
+priv fn lv_f32_finite_quat(q: math.DQuat) -> bool {
+    std.f32.is_finite(q.x.to_f32())
+        && std.f32.is_finite(q.y.to_f32())
+        && std.f32.is_finite(q.z.to_f32())
+        && std.f32.is_finite(q.w.to_f32())
+}
+
+priv fn lv_f32_finite_scalar(x: f64) -> bool {
+    std.f32.is_finite(x.to_f32())
+}
+
+priv fn lv_step_core(
+    mut l: Links,
+    step: LinksStep,
+    vertices: [[f32; 3]],
+    targets: [[f32; 12]],
+    explicit_wind: bool,
+) -> LinksStats fails { LinksError } {
+    if !std.f32.is_finite(step.dt) || step.dt <= 0.0f32 {
+        fail LinksError.Invalid("step dt must be finite and positive")
+    }
+    let g0 = step.gravity
+    let w0 = step.wind
+    if !std.f32.is_finite(g0[0])
+        || !std.f32.is_finite(g0[1])
+        || !std.f32.is_finite(g0[2])
+        || !std.f32.is_finite(w0[0])
+        || !std.f32.is_finite(w0[1])
+        || !std.f32.is_finite(w0[2])
+    {
+        fail LinksError.Invalid("step gravity/wind must be finite")
+    }
+    if vertices.len() < l.required_verts {
+        fail LinksError.Invalid(
+            "expected at least ${l.required_verts} collider vertices, got ${vertices.len()}",
+        )
+    }
+    if l.required_verts > 0u64 {
+        let vi = 0u64
+        while vi < l.required_verts {
+            let v = vertices[vi]
+            if !std.f32.is_finite(v[0])
+                || !std.f32.is_finite(v[1])
+                || !std.f32.is_finite(v[2])
+            {
+                fail LinksError.Invalid("collider vertex ${vi} is not finite")
+            }
+            vi += 1u64
+        }
+    }
+    let ti = 0u64
+    while ti < targets.len() {
+        let m = targets[ti]
+        let k = 0u64
+        while k < 12u64 {
+            if !std.f32.is_finite(m[k]) {
+                fail LinksError.Invalid("target ${ti} is not finite")
+            }
+            k += 1u64
+        }
+        ti += 1u64
+    }
+    if targets.len() > 0u64 {
+        let ji = 0u64
+        while ji < l.joints.len() {
+            let j = l.joints[ji].desc
+            if j.a_kind == LINK_WORLD
+                && j.a != std.u32.MAX
+                && j.a.to_u64() >= targets.len()
+            {
+                fail LinksError.Invalid(
+                    "joint ${ji} world target ${j.a} out of bounds (${targets.len()})",
+                )
+            }
+            if j.b_kind == LINK_WORLD
+                && j.b != std.u32.MAX
+                && j.b.to_u64() >= targets.len()
+            {
+                fail LinksError.Invalid(
+                    "joint ${ji} world target ${j.b} out of bounds (${targets.len()})",
+                )
+            }
+            ji += 1u64
+        }
+    }
+
+    // Recompute rod-derived masses, lengths, and stiffness bounds from the edge rest
+    // lengths every step: a caller that rebuilds the solver with moved node positions
+    // and restores the original edge rest keeps the rest-pose inertia and joint stiffness
+    // instead of the current deformed segment lengths.
+    let ni0 = 0u64
+    while ni0 < l.node_meta.len() {
+        let nm = l.node_meta[ni0]
+        nm.mass = 0.0f64
+        nm.length = 0.0f64
+        l.node_meta[ni0] = nm
+        ni0 += 1u64
+    }
+    let ei0 = 0u64
+    while ei0 < l.all_edges.len() {
+        let e = l.all_edges[ei0]
+        let rod = l.rods[l.node_meta[e.a].rod]
+        let half_m = 0.5 * rod.kg_m.to_f64() * e.rest
+        let half_l = 0.5 * e.rest
+        let ma = l.node_meta[e.a]
+        ma.mass = ma.mass + half_m
+        ma.length = ma.length + half_l
+        l.node_meta[e.a] = ma
+        let mb = l.node_meta[e.b]
+        mb.mass = mb.mass + half_m
+        mb.length = mb.length + half_l
+        l.node_meta[e.b] = mb
+        ei0 += 1u64
+    }
+    let ii0 = 0u64
+    while ii0 < l.islands.len() {
+        let tm = 0.0f64
+        let mm = std.f64.INFINITY
+        let ni1 = 0u64
+        while ni1 < l.islands[ii0].nodes.len() {
+            let gn = l.islands[ii0].nodes[ni1]
+            let m = l.node_meta[gn].mass
+            tm = tm + m
+            if m < mm { mm = m }
+            ni1 += 1u64
+        }
+        let bi0 = 0u64
+        while bi0 < l.islands[ii0].bodies.len() {
+            let gb = l.islands[ii0].bodies[bi0]
+            let m = l.bodies[gb].mass
+            tm = tm + m
+            if m < mm { mm = m }
+            bi0 += 1u64
+        }
+        let minm = if std.f64.is_finite(mm) { mm } else { 1e-3f64 }
+        let mk = 0.0f64
+        let ee0 = 0u64
+        while ee0 < l.islands[ii0].edges.len() {
+            let kk = l.islands[ii0].edges[ee0].3
+            if kk > mk { mk = kk }
+            ee0 += 1u64
+        }
+        l.islands[ii0].total_mass = tm
+        l.islands[ii0].min_mass = minm
+        l.islands[ii0].max_stretch_k = mk
+        ii0 += 1u64
+    }
+
+    let old_islands = l.islands.clone()
+    let old_bvhs = l.bvhs.clone()
+    let old_prev_verts = l.prev_verts.clone()
+    let old_prev_targets = l.prev_targets.clone()
+    let old_has_prev = l.has_prev_frame
+
+    let settling = step.settle != 0u32
+    let static_frame = settling
+        || !l.has_prev_frame
+        || l.prev_verts.len() != vertices.len()
+    if static_frame {
+        l.prev_verts.clear()
+        let pv = 0u64
+        while pv < vertices.len() {
+            l.prev_verts.push(vertices[pv])
+            pv += 1u64
+        }
+        l.prev_targets.clear()
+        let pt = 0u64
+        while pt < targets.len() {
+            l.prev_targets.push(targets[pt])
+            pt += 1u64
+        }
+    } else if l.prev_targets.len() != targets.len() {
+        l.prev_targets.clear()
+        let pt2 = 0u64
+        while pt2 < targets.len() {
+            l.prev_targets.push(targets[pt2])
+            pt2 += 1u64
+        }
+    }
+
+    let bi = 0u64
+    while bi < l.bvhs.len() {
+        l.bvhs[bi].update_frame(l.prev_verts, vertices, static_frame)
+        bi += 1u64
+    }
+
+    let substeps = if step.substeps == 0u32 {
+        lt_DEFAULT_SUBSTEPS
+    } else {
+        step.substeps
+    }
+    let gravity = math.DVec3.new(
+        step.gravity[0].to_f64(),
+        step.gravity[1].to_f64(),
+        step.gravity[2].to_f64(),
+    )
+    let wind = math.DVec3.new(
+        step.wind[0].to_f64(),
+        step.wind[1].to_f64(),
+        step.wind[2].to_f64(),
+    )
+
+    if settling {
+        let ii = 0u64
+        while ii < l.islands.len() {
+            let a0 = 0u64
+            while a0 < l.islands[ii].v.len() {
+                l.islands[ii].v[a0] = math.DVec3.ZERO
+                a0 += 1u64
+            }
+            let a1 = 0u64
+            while a1 < l.islands[ii].bv.len() {
+                l.islands[ii].bv[a1] = math.DVec3.ZERO
+                l.islands[ii].bw_ang[a1] = math.DVec3.ZERO
+                a1 += 1u64
+            }
+            let a2 = 0u64
+            while a2 < l.islands[ii].node_safe.len() {
+                l.islands[ii].node_safe[a2] = 0.0
+                l.islands[ii].node_lambda[a2] = 0.0
+                a2 += 1u64
+            }
+            let a3 = 0u64
+            while a3 < l.islands[ii].body_safe.len() {
+                l.islands[ii].body_safe[a3] = 0.0
+                l.islands[ii].body_lambda[a3] = 0.0
+                a3 += 1u64
+            }
+            let a4 = 0u64
+            while a4 < l.islands[ii].pair_lambda.len() {
+                l.islands[ii].pair_lambda[a4] = 0.0
+                a4 += 1u64
+            }
+            let a5 = 0u64
+            while a5 < l.islands[ii].joint_prev_c.len() {
+                l.islands[ii].joint_prev_c[a5] = math.DVec3.ZERO
+                a5 += 1u64
+            }
+            ii += 1u64
+        }
+    }
+
+    let total_substeps = if settling {
+        if step.settle == 1u32 {
+            lt_DEFAULT_SETTLE_STEPS
+        } else {
+            step.settle
+        }
+    } else {
+        substeps
+    }
+    let dt_sub = if settling {
+        let min_sub = if substeps < 8u32 { substeps } else { 8u32 }
+        lt_safe_clamp_f64(
+            step.dt.to_f64() / min_sub.to_f64(),
+            0.002,
+            0.015,
+        )
+    } else {
+        step.dt.to_f64() / substeps.to_f64()
+    }
+    let extra_damping: f64 = if settling { 6.0 } else { 0.0 }
+
+    let agg = IslandStats.default()
+    let ran_substeps = 0u32
+    let ii = 0u64
+    while ii < l.islands.len() {
+        let isl = std.mem.replace(mut l.islands[ii], move lv_empty_island())
+        let rf_res = try lv_run_frame(
+            mut isl, l, vertices, targets, gravity, wind, extra_damping,
+            total_substeps, dt_sub, settling, explicit_wind,
+        )
+        let rf = match rf_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                l.islands = old_islands
+                l.bvhs = old_bvhs
+                l.prev_verts = old_prev_verts
+                l.prev_targets = old_prev_targets
+                l.has_prev_frame = old_has_prev
+                fail LinksError.Invalid(LinksError.message(e))
+            },
+        }
+        let st = rf.0
+        let ran = rf.1
+        agg.solves = agg.solves.wrapping_add(st.solves)
+        agg.contacts = agg.contacts.wrapping_add(st.contacts)
+        if st.max_stretch > agg.max_stretch {
+            agg.max_stretch = st.max_stretch
+        }
+        if st.max_pen > agg.max_pen {
+            agg.max_pen = st.max_pen
+        }
+        if st.max_speed > agg.max_speed {
+            agg.max_speed = st.max_speed
+        }
+        if st.max_disp > agg.max_disp {
+            agg.max_disp = st.max_disp
+        }
+        if ran > ran_substeps {
+            ran_substeps = ran
+        }
+        std.mem.replace(mut l.islands[ii], move isl)
+        ii += 1u64
+    }
+
+    let f32_ok = true
+    let vc = 0u64
+    while vc < l.islands.len() {
+        let li = 0u64
+        while li < l.islands[vc].nodes.len() {
+            if !lv_f32_finite3(l.islands[vc].x[li])
+                || !lv_f32_finite_quat(l.islands[vc].q_node[li])
+            {
+                f32_ok = false
+            }
+            li += 1u64
+        }
+        let bl = 0u64
+        while bl < l.islands[vc].bodies.len() {
+            let gi = l.islands[vc].bodies[bl]
+            let origin = math.DVec3.sub(
+                l.islands[vc].bx[bl],
+                lv_qrot(l.islands[vc].bq[bl], l.bodies[gi].local_com),
+            )
+            if !lv_f32_finite3(origin) || !lv_f32_finite_quat(l.islands[vc].bq[bl]) {
+                f32_ok = false
+            }
+            bl += 1u64
+        }
+        vc += 1u64
+    }
+    let kb = 0u64
+    while kb < l.bodies.len() {
+        let b = l.bodies[kb]
+        if b.kinematic {
+            let origin = math.DVec3.sub(
+                b.com_pos,
+                lv_qrot(b.rot, b.local_com),
+            )
+            if !lv_f32_finite3(origin) || !lv_f32_finite_quat(b.rot) {
+                f32_ok = false
+            }
+        }
+        kb += 1u64
+    }
+    if !lv_f32_finite_scalar(agg.max_stretch)
+        || !lv_f32_finite_scalar(agg.max_pen)
+        || !lv_f32_finite_scalar(agg.max_speed)
+    {
+        f32_ok = false
+    }
+    if !f32_ok {
+        l.islands = old_islands
+        l.bvhs = old_bvhs
+        l.prev_verts = old_prev_verts
+        l.prev_targets = old_prev_targets
+        l.has_prev_frame = old_has_prev
+        fail LinksError.Invalid("step produced non-finite f32 state")
+    }
+
+    let ci = 0u64
+    while ci < l.islands.len() {
+        let li = 0u64
+        while li < l.islands[ci].nodes.len() {
+            let gi = l.islands[ci].nodes[li]
+            let p = l.islands[ci].x[li]
+            let vv = l.islands[ci].v[li]
+            let q = l.islands[ci].q_node[li]
+            l.node_pos[gi] = p
+            l.node_vel[gi] = vv
+            l.node_quat[gi] = q
+            li += 1u64
+        }
+        let bl = 0u64
+        while bl < l.islands[ci].bodies.len() {
+            let gi = l.islands[ci].bodies[bl]
+            let cpos = l.islands[ci].bx[bl]
+            let rot = l.islands[ci].bq[bl]
+            let bv = l.islands[ci].bv[bl]
+            let om = l.islands[ci].bw_ang[bl]
+            l.bodies[gi].com_pos = cpos
+            l.bodies[gi].rot = rot
+            l.bodies[gi].vel = bv
+            l.bodies[gi].omega = om
+            bl += 1u64
+        }
+        ci += 1u64
+    }
+
+    l.prev_verts.clear()
+    let pv2 = 0u64
+    while pv2 < vertices.len() {
+        l.prev_verts.push(vertices[pv2])
+        pv2 += 1u64
+    }
+    l.prev_targets.clear()
+    let pt3 = 0u64
+    while pt3 < targets.len() {
+        l.prev_targets.push(targets[pt3])
+        pt3 += 1u64
+    }
+    l.has_prev_frame = true
+
+    LinksStats {
+        struct_size: 32u32,
+        substeps: ran_substeps,
+        solves: agg.solves,
+        contacts: agg.contacts,
+        stretch: agg.max_stretch.to_f32(),
+        penetration: agg.max_pen.to_f32(),
+        speed: agg.max_speed.to_f32(),
+        ms: 0.0f32,
+    }
+}
+
+pub fn Links.step(
+    mut l: Links,
+    step: LinksStep,
+    vertices: [[f32; 3]],
+    targets: [[f32; 12]],
+) -> LinksStats fails { LinksError } {
+    lv_step_core(mut l, step, vertices, targets, false)?
+}
+
+pub fn Links.step_explicit_wind(
+    mut l: Links,
+    step: LinksStep,
+    vertices: [[f32; 3]],
+    targets: [[f32; 12]],
+) -> LinksStats fails { LinksError } {
+    lv_step_core(mut l, step, vertices, targets, true)?
+}
+
+pub fn Links.step_timed(
+    mut l: Links,
+    step: LinksStep,
+    vertices: [[f32; 3]],
+    targets: [[f32; 12]],
+) -> LinksStats needs { std.sys.Clock } fails { LinksError } {
+    let t0 = std.sys.Clock.now()
+    let st = lv_step_core(mut l, step, vertices, targets, false)?
+    let t1 = std.sys.Clock.now()
+    let elapsed_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    st.ms = (elapsed_ns.to_f64() / 1_000_000.0).to_f32()
+    st
+}

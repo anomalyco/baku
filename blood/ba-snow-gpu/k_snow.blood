@@ -1,0 +1,241 @@
+namespace ba_snow_gpu
+
+// Constitutive model ported bit for bit from crates/ba-snow-gpu/shaders/snow.wgsl:
+// cohesive granular solid in Hencky (logarithmic) strain with second-order
+// spin rotation, wet/melt/glaze funicular softening, and an elliptical
+// pressure/shear cap return mapping. Every operation mirrors the WGSL source
+// order, constant, clamp, and select polarity.
+
+pub struct KSym {
+    pub d: graphics.shaders.Vec3
+    pub o: graphics.shaders.Vec3
+}
+
+pub struct KFlow {
+    pub strain: KSym
+    pub stress: KSym
+    pub compaction: graphics.shaders.Scalar
+    pub damage: graphics.shaders.Scalar
+    // Per-mass dry powder loss factor from step.wgsl:
+    // damage * (1 - smoothstep(0.0, 0.25, m.limits.y)).
+    pub lost: graphics.shaders.Scalar
+}
+
+pub fn ks_sym_mul(s: KSym, v: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let sd = s.d
+    let so = s.o
+    kv3(
+        sd.x.mul(v.x).add(so.x.mul(v.y)).add(so.y.mul(v.z)),
+        so.x.mul(v.x).add(sd.y.mul(v.y)).add(so.z.mul(v.z)),
+        so.y.mul(v.x).add(so.z.mul(v.y)).add(sd.z.mul(v.z)),
+    )
+}
+
+pub fn ks_strain_step(e: KSym, c0: graphics.shaders.Vec3, c1: graphics.shaders.Vec3, c2: graphics.shaders.Vec3) -> KSym needs { graphics.shaders.ComputeBuild } {
+    let ed = e.d
+    let eo = e.o
+    let half = kf(0.5f32)
+    let zero = kf(0.0f32)
+    let one = kf(1.0f32)
+    // w = 0.5 * vec3(c[1].z - c[2].y, c[2].x - c[0].z, c[0].y - c[1].x)
+    let wx = half.mul(c1.z.sub(c2.y))
+    let wy = half.mul(c2.x.sub(c0.z))
+    let wz = half.mul(c0.y.sub(c1.x))
+    let w = kv3(wx, wy, wz)
+    let half2 = half.mul(w.dot(w))
+    // Second-order rotation columns r0, r1, r2 of r = I + W + 0.5 W^2.
+    let r0 = kv3(
+        one.sub(half2).add(half.mul(wx).mul(wx)),
+        wz.add(half.mul(wx).mul(wy)),
+        wy.neg().add(half.mul(wx).mul(wz)),
+    )
+    let r1 = kv3(
+        wz.neg().add(half.mul(wx).mul(wy)),
+        one.sub(half2).add(half.mul(wy).mul(wy)),
+        wx.add(half.mul(wy).mul(wz)),
+    )
+    let r2 = kv3(
+        wy.add(half.mul(wx).mul(wz)),
+        wx.neg().add(half.mul(wy).mul(wz)),
+        one.sub(half2).add(half.mul(wz).mul(wz)),
+    )
+    // Columns of the symmetric strain matrix E.
+    let e0 = kv3(ed.x, eo.x, eo.y)
+    let e1 = kv3(eo.x, ed.y, eo.z)
+    let e2 = kv3(eo.y, eo.z, ed.z)
+    // Columns of m = r * E.
+    let m0 = r0.times(e0.x).add(r1.times(e0.y)).add(r2.times(e0.z))
+    let m1 = r0.times(e1.x).add(r1.times(e1.y)).add(r2.times(e1.z))
+    let m2 = r0.times(e2.x).add(r1.times(e2.y)).add(r2.times(e2.z))
+    // rows = transpose(r). WGSL uses rows[0].x + rows[1].x + rows[2].x per
+    // output column, so q0 = m0*r0.x + m1*r0.y + m2*r0.z, and likewise for q1/q2.
+    let q0 = m0.times(r0.x).add(m1.times(r0.y)).add(m2.times(r0.z))
+    let q1 = m0.times(r1.x).add(m1.times(r1.y)).add(m2.times(r1.z))
+    let q2 = m0.times(r2.x).add(m1.times(r2.y)).add(m2.times(r2.z))
+    let trace = c0.x.add(c1.y).add(c2.z)
+    let a0 = c0.add(kv3(one, zero, zero))
+    let a1 = c1.add(kv3(zero, one, zero))
+    let a2 = c2.add(kv3(zero, zero, one))
+    let j = a0.dot(a1.cross(a2))
+    let fix = j.max(kf(0.05f32)).log().sub(trace).div(kf(3.0f32))
+    let nd = kv3(
+        q0.x.add(c0.x).add(fix),
+        q1.y.add(c1.y).add(fix),
+        q2.z.add(c2.z).add(fix),
+    )
+    let no = kv3(
+        q1.x.add(half.mul(c1.x.add(c0.y))),
+        q2.x.add(half.mul(c2.x.add(c0.z))),
+        q2.y.add(half.mul(c2.y.add(c1.z))),
+    )
+    KSym { d: nd, o: no }
+}
+
+pub fn ks_snow_flow_wet(m: KMaterial, spread: graphics.shaders.Scalar, strain: KSym, compaction: graphics.shaders.Scalar, damage: graphics.shaders.Scalar, extra_wet: graphics.shaders.Scalar, melt: graphics.shaders.Scalar, glaze: graphics.shaders.Scalar) -> KFlow needs { graphics.shaders.ComputeBuild } {
+    let zero = kf(0.0f32)
+    let one = kf(1.0f32)
+    let half = kf(0.5f32)
+    let sd = strain.d
+    let so = strain.o
+    let a = graphics.shaders.local_f32(compaction)
+    let broken = graphics.shaders.local_f32(damage)
+    let g_lock = k_smoothstep(kf(0.04f32), kf(0.55f32), glaze)
+    let funic = k_smoothstep(kf(0.06f32), kf(0.55f32), extra_wet).mul(one.sub(g_lock))
+    let melt_keep = one.sub(melt).mul(one.sub(kf(0.78f32).mul(melt)))
+    let wet_soft = one.mix(kf(0.08f32), funic).mul(melt_keep).mix(kf(3.0f32), g_lock)
+    let max_fm = funic.max(melt)
+    let fric_scale = one.mix(kf(0.40f32), max_fm).mix(kf(1.15f32), g_lock)
+    let crush_scale = one.mix(kf(0.08f32), max_fm).mix(kf(3.2f32), g_lock)
+    let swell_scale = one.sub(max_fm).mul(one.sub(kf(0.8f32).mul(g_lock)))
+    let stiff_soft = one.mix(kf(0.30f32), funic.mul(kf(0.72f32)).max(melt)).mix(one, g_lock)
+    let volume = graphics.shaders.local_f32(sd.x.add(sd.y).add(sd.z))
+    let dev = LVec3.new(sd.sub(kv3s(volume.get().div(kf(3.0f32)))))
+    let off = LVec3.new(so)
+    // Irreversible first-wetting capillary densification.
+    graphics.shaders.begin_if(funic.gt(zero).and(volume.get().lt(zero)))
+        let target_a = m.elastic.w.mul(kf(0.46f32)).min(kf(0.58f32))
+        graphics.shaders.begin_if(a.get().lt(target_a))
+            let settle = volume.get().neg().mul(kf(0.22f32).mul(funic)).min(target_a.sub(a.get())).min(kf(0.04f32))
+            volume.set(volume.get().add(settle))
+            a.set(a.get().add(settle))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    let dense = a.get().clamp(kf(-0.7f32), m.elastic.w)
+    let stiff = m.elastic.z.mul(dense.min(m.limits.x)).exp()
+    let bulk = m.elastic.x.mul(stiff).mul(stiff_soft)
+    let shear2 = m.elastic.y.mul(stiff).mul(stiff_soft)
+    let spread_term = kf(2.0f32).mul(spread).sub(one)
+    let strength = one.add(m.extra.z.mul(spread_term)).mul(m.bond.x.mul(dense).exp())
+    // Crushing: pores collapse and the snow hardens towards ice.
+    let closed = one.add(a.get().mul(kf(12.0f32))).clamp(zero, one)
+    let pores = one.add(half.mul(m.extra.z).mul(spread_term))
+    let friction = m.flow.x.mul(fric_scale)
+    let bond = one.sub(broken.get().mul(one.sub(m.extra.w)))
+    let tensile = m.strength.z.mul(strength).mul(bond).mul(wet_soft)
+    let glue = m.strength.w.mul(strength).mul(bond).mul(wet_soft)
+    let p = graphics.shaders.local_f32(bulk.neg().mul(volume.get()))
+    let size = dev.get().dot(dev.get()).add(kf(2.0f32).mul(off.get().dot(off.get()))).sqrt()
+    let q = graphics.shaders.local_f32(shear2.mul(size))
+    let first = a.get()
+    let _ = graphics.shaders.begin_for(ku(0u32), ku(4u32), 4u32)
+        let now = a.get().clamp(kf(-0.7f32), m.elastic.w)
+        let open = one.sub(now.sub(m.elastic.w).exp())
+        let half_crush = half.mul(
+            m.strength.x.mul(crush_scale).mul(pores).mul(m.strength.y.mul(now).exp()).mul(closed).div(open.max(kf(0.02f32))).max(one)
+        )
+        let grow_closed = k_sel_f(
+            closed.gt(zero).and(closed.lt(one)),
+            kf(12.0f32).div(closed.max(kf(0.05f32))),
+            zero,
+        )
+        let grow_open = k_sel_f(
+            open.gt(kf(0.02f32)),
+            one.sub(open).div(open.max(kf(0.02f32))),
+            zero,
+        )
+        let growth = m.strength.y.add(grow_closed).add(grow_open)
+        graphics.shaders.break_if(p.get().le(half_crush))
+        let height = friction.mul(half_crush).add(glue)
+        let u = p.get().div(half_crush).sub(one)
+        let w = q.get().div(height)
+        let r = u.mul(u).add(w.mul(w)).sqrt()
+        graphics.shaders.break_if(r.le(kf(1.001f32)))
+        let fp = u.div(r.mul(half_crush))
+        let gp = fp.mul(k_sel_f(w.lt(kf(0.05f32)), one, m.extra.x))
+        let fq = w.div(r.mul(height))
+        let harden = gp.mul(growth).mul(
+            u.mul(one.add(u)).add(w.mul(w).mul(friction).mul(half_crush).div(height))
+        ).div(r)
+        let cap_step = r.sub(one).div(
+            bulk.mul(fp).mul(gp).add(shear2.mul(fq).mul(fq)).add(harden)
+        )
+        a.set(a.get().add(cap_step.mul(gp)))
+        p.set(p.get().sub(bulk.mul(cap_step).mul(gp)))
+        q.set(q.get().sub(shear2.mul(cap_step).mul(fq)).max(zero))
+    graphics.shaders.end_for()
+    a.set(a.get().min(m.elastic.w))
+    graphics.shaders.begin_if(a.get().gt(first))
+        broken.set(broken.get().sub(m.flow.w.mul(a.get().sub(first))).max(zero))
+        volume.set(p.get().neg().div(bulk))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(p.get().lt(tensile.neg()))
+        let d = tensile.neg().sub(p.get()).div(bulk)
+        volume.set(volume.get().sub(d))
+        a.set(a.get().sub(d).max(kf(-4.0f32)))
+        broken.set(broken.get().add(d.mul(m.flow.y)).min(one))
+        p.set(tensile.neg())
+    graphics.shaders.end_if()
+    let limit = friction.mul(p.get().max(zero)).add(
+        glue.mul(one.add(p.get().div(tensile.max(one))).clamp(zero, one))
+    )
+    graphics.shaders.begin_if(q.get().gt(limit))
+        let slip = q.get().sub(limit).div(shear2)
+        broken.set(broken.get().add(slip.mul(m.flow.z)).min(one))
+        q.set(limit)
+        graphics.shaders.begin_if(p.get().gt(zero))
+            let swell = m.limits.z.mul(swell_scale).mul(slip).min(a.get().add(kf(0.35f32)).max(zero))
+            a.set(a.get().sub(swell))
+            volume.set(volume.get().sub(swell))
+            p.set(bulk.neg().mul(volume.get()))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    let keep = q.get().div(shear2.mul(size).max(kf(1.0e-12f32))).min(one)
+    dev.set(dev.get().times(keep))
+    off.set(off.get().times(keep))
+    broken.set(broken.get().mul(k_sel_f(p.get().gt(zero), one.sub(m.bond.y), one)))
+    let strain_out = KSym {
+        d: dev.get().add(kv3s(volume.get().div(kf(3.0f32)))),
+        o: off.get(),
+    }
+    let stress_out = KSym {
+        d: dev.get().times(shear2).add(kv3s(bulk.mul(volume.get()))),
+        o: off.get().times(shear2),
+    }
+    let lost = broken.get().mul(one.sub(k_smoothstep(zero, kf(0.25f32), m.limits.y)))
+    KFlow {
+        strain: strain_out,
+        stress: stress_out,
+        compaction: a.get(),
+        damage: broken.get(),
+        lost: lost,
+    }
+}
+
+pub fn ks_snow_flow(m: KMaterial, spread: graphics.shaders.Scalar, strain: KSym, compaction: graphics.shaders.Scalar, damage: graphics.shaders.Scalar, support: graphics.shaders.Scalar) -> KFlow needs { graphics.shaders.ComputeBuild } {
+    let zero = kf(0.0f32)
+    let one = kf(1.0f32)
+    // In dry snow residual interlock requires confinement. On an opening
+    // crack, remove residual tension and shear; compression still sees the cap.
+    let opening = one.sub(k_smoothstep(kf(0.15f32), kf(0.45f32), support))
+    let loose = k_smoothstep(kf(0.5f32), kf(1.0f32), damage).mul(one.sub(k_smoothstep(zero, kf(0.25f32), m.limits.y)))
+    let rem = one.sub(loose.mul(opening))
+    let dry = KMaterial {
+        elastic: m.elastic,
+        strength: m.strength,
+        flow: m.flow,
+        bond: m.bond,
+        extra: kv4(m.extra.x, m.extra.y, m.extra.z, m.extra.w.mul(rem)),
+        limits: kv4(m.limits.x, m.limits.y, m.limits.z.mul(rem), m.limits.w),
+    }
+    ks_snow_flow_wet(dry, spread, strain, compaction, damage, zero, zero, zero)
+}

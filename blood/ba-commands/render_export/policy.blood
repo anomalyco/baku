@@ -1,0 +1,1292 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render_export.policy
+
+/// Machine-readable refusal codes. The wire-safe code is always one of these
+/// closed strings; local diagnostics (paths, causes) are kept in `path`/`detail`
+/// and NEVER sent over the wire.
+pub const ASSET_OUTSIDE_ROOT: str = "ASSET_OUTSIDE_ROOT"
+pub const MISSING_DATA: str = "MISSING_DATA"
+pub const LIBRARY_OVERRIDE: str = "LIBRARY_OVERRIDE"
+pub const SIM_UNSUPPORTED: str = "SIM_UNSUPPORTED"
+pub const TOO_LARGE: str = "TOO_LARGE"
+
+/// Environment variable naming the allowed asset root for Home farm export.
+pub const BAKU_FARM_ASSET_ROOT: str = "BAKU_FARM_ASSET_ROOT"
+
+priv const MAX_SYMLINK_HOPS: u64 = 40u64
+
+/// Structured export refusal. `code` is the closed machine code safe for the
+/// wire and broker snapshots; `path`/`detail` are strictly local to Home CLI
+/// warnings and errors and are NEVER sent over the wire.
+@derive(Eq)
+pub struct ExportError {
+    pub code: str
+    pub message: str
+    pub path: Option<str>
+    pub detail: Option<str>
+}
+
+pub fn ExportError.new(code: str, message: str) -> ExportError {
+    ExportError { code: code.clone(), message: message.clone(), path: .None, detail: .None }
+}
+
+pub fn ExportError.reason(reason: str) -> ExportError {
+    ExportError { code: reason.clone(), message: reason.clone(), path: .None, detail: .None }
+}
+
+pub fn ExportError.missing(cause: str) -> ExportError {
+    ExportError {
+        code: MISSING_DATA,
+        message: cause.clone(),
+        path: .None,
+        detail: .Some(cause.clone()),
+    }
+}
+
+pub fn ExportError.missing_path(cause: str, path: str) -> ExportError {
+    ExportError {
+        code: MISSING_DATA,
+        message: cause.clone(),
+        path: .Some(path.clone()),
+        detail: .Some(cause.clone()),
+    }
+}
+
+pub fn ExportError.denied(path: str) -> ExportError {
+    ExportError {
+        code: ASSET_OUTSIDE_ROOT,
+        message: "asset outside allowed root",
+        path: .Some(path.clone()),
+        detail: .Some(path.clone()),
+    }
+}
+
+pub fn ExportError.denied_symlink(path: str, target: str) -> ExportError {
+    ExportError {
+        code: ASSET_OUTSIDE_ROOT,
+        message: "asset symlink target outside allowed root",
+        path: .Some(path.clone()),
+        detail: .Some(target.clone()),
+    }
+}
+
+pub fn ExportError.with_detail(e: ExportError, detail: str) -> ExportError {
+    ExportError {
+        code: e.code.clone(),
+        message: e.message.clone(),
+        path: e.path.clone(),
+        detail: .Some(detail.clone()),
+    }
+}
+
+pub fn ExportError.local_detail(e: ExportError) -> Option<str> {
+    let detail_c: Option<str> = e.detail.clone()
+    let path_c: Option<str> = e.path.clone()
+    match detail_c {
+        .Some(d) => match path_c {
+            .Some(p) => if p == d { .Some(d.clone()) } else { .Some("${p}: ${d}") },
+            .None => .Some(d.clone()),
+        },
+        .None => match path_c {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        },
+    }
+}
+
+pub fn ExportError.to_str(e: ExportError) -> str {
+    match ExportError.local_detail(e) {
+        .Some(d) => "${e.code} (${d})",
+        .None => e.code.clone(),
+    }
+}
+
+/// Single path components that always denote sensitive user credentials or Baku
+/// runtime state, matched case-insensitively on every OS.
+priv fn denied_components() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(".ssh")
+    v.push(".gnupg")
+    v.push(".aws")
+    v.push(".kube")
+    v.push(".docker")
+    v.push(".netrc")
+    v.push("_netrc")
+    v.push(".npmrc")
+    v.push(".pypirc")
+    v.push(".git-credentials")
+    v.push(".baku")
+    v
+}
+
+priv fn push_sub1(mut out: Vec<Vec<str>>, a: str) {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    out.push(v)
+}
+
+priv fn push_sub(mut out: Vec<Vec<str>>, a: str, b: str) {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    out.push(v)
+}
+
+priv fn push_sub3(mut out: Vec<Vec<str>>, a: str, b: str, c: str) {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(c.clone())
+    out.push(v)
+}
+
+/// Contiguous multi-component subpaths denoting Baku config/state or OS
+/// credential stores across OSes, matched case-insensitively.
+priv fn denied_subpaths() -> Vec<Vec<str>> {
+    let out = Vec.new<Vec<str>>()
+    push_sub(mut out, ".config", "baku")
+    push_sub3(mut out, ".config", "git", "credentials")
+    push_sub3(mut out, ".local", "state", "baku")
+    push_sub3(mut out, ".local", "share", "keyrings")
+    push_sub3(mut out, "appdata", "local", "baku")
+    push_sub3(mut out, "appdata", "roaming", "baku")
+    push_sub3(mut out, "appdata", "roaming", "gnupg")
+    push_sub3(mut out, "library", "application support", "baku")
+    push_sub(mut out, "library", "keychains")
+    out
+}
+
+/// Absolute Unix kernel/virtual/auth path prefixes (also checked after
+/// stripping macOS `/System/Volumes/Data` and `/private` prefixes).
+priv fn denied_unix_prefixes() -> Vec<Vec<str>> {
+    let out = Vec.new<Vec<str>>()
+    push_sub1(mut out, "proc")
+    push_sub1(mut out, "sys")
+    push_sub1(mut out, "dev")
+    push_sub(mut out, "etc", "shadow")
+    push_sub(mut out, "etc", "shadow-")
+    push_sub(mut out, "etc", "gshadow")
+    push_sub(mut out, "etc", "gshadow-")
+    push_sub(mut out, "etc", "sudoers")
+    push_sub(mut out, "etc", "sudoers.d")
+    push_sub(mut out, "etc", "security")
+    push_sub(mut out, "etc", "master.passwd")
+    push_sub(mut out, "etc", "ssh")
+    push_sub3(mut out, "var", "db", "dslocal")
+    out
+}
+
+priv fn has_windows_prefix(s: str) -> bool {
+    let n = s.len()
+    if n >= 2u64 && s.byte(1u64) == 58u8 {
+        let d = s.byte(0u64)
+        if (d >= 65u8 && d <= 90u8) || (d >= 97u8 && d <= 122u8) {
+            return true
+        }
+    }
+    if n >= 2u64 && s.byte(0u64) == 92u8 && s.byte(1u64) == 92u8 {
+        return true
+    }
+    false
+}
+
+priv fn starts_with_device_ns(s: str) -> bool {
+    let n = s.len()
+    if n < 4u64 { return false }
+    s.byte(0u64) == 92u8 && s.byte(1u64) == 92u8 && s.byte(2u64) == 46u8 && s.byte(3u64) == 92u8
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let bs = std.bytes.Bytes.new()
+    let i = start
+    while i < end {
+        bs.push_byte(s.byte(i))
+        i += 1u64
+    }
+    bs.into_str_lossy()
+}
+
+priv fn split_and_lower(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let cur_start = start
+    let j = i
+    while j < n {
+        let b = s.byte(j)
+        if b == 47u8 || b == 92u8 {
+            if j > cur_start {
+                let low = ba_commands.jv.lower(s[cur_start..j])
+                if !low.is_empty() { out.push(low) }
+            }
+            cur_start = j + 1u64
+        }
+        j += 1u64
+    }
+    if n > cur_start {
+        let low = ba_commands.jv.lower(s[cur_start..n])
+        if !low.is_empty() { out.push(low) }
+    }
+    out
+}
+
+/// Tokenize a path into lowercase non-empty components, plus root/prefix flags.
+priv fn tokenize_lower(path: str) -> (bool, bool, Vec<str>) {
+    let cleaned = ba_commands.path.normalize(path)
+    let has_root: bool = cleaned.len() > 0u64 && cleaned.byte(0u64) == 47u8
+    let has_prefix: bool = has_windows_prefix(cleaned)
+    let parts = split_and_lower(cleaned)
+    (has_root, has_prefix, parts)
+}
+
+priv fn contains_subpath(haystack: [str], needle: [str]) -> bool {
+    let h = haystack.len()
+    let n = needle.len()
+    if n == 0u64 || h < n { return false }
+    let i: u64 = 0u64
+    while i + n <= h {
+        let ok = true
+        let j: u64 = 0u64
+        while j < n {
+            if haystack[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn matches_any_subpath(haystack: [str], needles: [Vec<str>]) -> bool {
+    let i: u64 = 0u64
+    while i < needles.len() {
+        if contains_subpath(haystack, needles[i].view_of()) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn strip_macos_prefixes(parts: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = parts.len()
+    let start: u64 = 0u64
+    if n >= 3u64 && parts[0u64] == "system" && parts[1u64] == "volumes" && parts[2u64] == "data" {
+        start = 3u64
+    }
+    if start < n && parts[start] == "private" {
+        start += 1u64
+    }
+    let i = start
+    while i < n {
+        out.push(parts[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Lexical denylist check (no filesystem access, no canonicalization).
+priv fn is_denied_lexical(path: str) -> bool {
+    if starts_with_device_ns(path) { return true }
+    let (has_root, has_prefix, parts) = tokenize_lower(path)
+    let denied_comps = denied_components()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if ba_commands.jv.contains_str(denied_comps.view_of(), parts[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    let subpaths = denied_subpaths()
+    if matches_any_subpath(parts.view_of(), subpaths.view_of()) {
+        return true
+    }
+    if has_root && !has_prefix {
+        let stripped = strip_macos_prefixes(parts.view_of())
+        let unix_prefixes = denied_unix_prefixes()
+        if matches_any_subpath(stripped.view_of(), unix_prefixes.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn path_starts_with_dir_ci(path: str, dir: str) -> bool {
+    let os = std.os.target()
+    match os {
+        .Windows | .MacOs => {
+            let (_, _, pparts) = tokenize_lower(path)
+            let (_, _, dparts) = tokenize_lower(dir)
+            if pparts.len() < dparts.len() { return false }
+            let i: u64 = 0u64
+            while i < dparts.len() {
+                if pparts[i] != dparts[i] { return false }
+                i += 1u64
+            }
+            true
+        }
+        _ => ba_commands.path.is_under(path, dir),
+    }
+}
+
+priv fn path_starts_with_dir(path: str, dir: str) -> bool {
+    let os = std.os.target()
+    match os {
+        .Windows => path_starts_with_dir_ci(path, dir),
+        _ => ba_commands.path.is_under(path, dir),
+    }
+}
+
+priv fn narrow_root(p: str) -> bool {
+    if p.is_empty() { return false }
+    let norm = ba_commands.path.normalize(p)
+    let n = norm.len()
+    if n == 0u64 { return false }
+    let depth: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if norm.byte(i) == 47u8 {
+            depth += 1u64
+        }
+        i += 1u64
+    }
+    depth >= 2u64
+}
+
+priv fn canonicalize_opt(p: str) -> Option<str> needs { std.sys.Fs } {
+    let r: Result<str, std.sys.IoError> = ba_commands.path.physical(p)
+    match r {
+        .Ok(s) => .Some(s.clone()),
+        .Err(_e) => .None,
+    }
+}
+
+/// Raw Baku config/state/runtime directories (matches platform::{config,state,runtime}_dir).
+priv fn baku_raw_protected_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<str>()
+    let cfg = ba_protocol.config_dir()
+    if !cfg.is_empty() { out.push(cfg) }
+    let st = ba_protocol.state_dir()
+    if !st.is_empty() { out.push(st) }
+    let rt = ba_protocol.runtime_dir()
+    if !rt.is_empty() { out.push(rt) }
+    out
+}
+
+/// Return every Baku config/state/runtime directory that should never leak out.
+/// Each candidate is normalized lexically and, when it resolves, also in its
+/// canonical physical form (deduplicated).
+pub fn protected_dirs() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let dirs = Vec.new<str>()
+    let raw_dirs = baku_raw_protected_dirs()
+    let i: u64 = 0u64
+    while i < raw_dirs.len() {
+        let raw = raw_dirs[i].clone()
+        let norm = ba_commands.path.normalize(raw)
+        if narrow_root(norm) && !ba_commands.jv.contains_str(dirs.view_of(), norm) {
+            dirs.push(norm.clone())
+        }
+        match canonicalize_opt(raw) {
+            .Some(c) => {
+                let cn = ba_commands.path.normalize(c)
+                if narrow_root(cn) && !ba_commands.jv.contains_str(dirs.view_of(), cn) {
+                    dirs.push(cn.clone())
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    dirs
+}
+
+/// Returns `true` if `path` matches the sensitive credential/secret/system
+/// denylist or resides inside Baku's own config/state/runtime directories.
+pub fn is_protected_path(path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if is_denied_lexical(path) { return true }
+    let norm = ba_commands.path.normalize(path)
+    let dirs = protected_dirs()
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        if path_starts_with_dir_ci(norm, dirs[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Build the path-ancestor chain of `p` deepest-first (p itself first, root last).
+priv fn path_ancestors(p: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push(p.clone())
+    let cur = p.clone()
+    let guard: u64 = 0u64
+    while guard < 256u64 {
+        guard += 1u64
+        match ba_commands.path.parent(cur) {
+            .Some(par) => {
+                if par == cur { break }
+                out.push(par.clone())
+                let next = par.clone()
+                let same = next == cur
+                if same { break }
+                // continue with the parent
+                let tail = path_ancestors_continue(next, mut out)
+                return tail
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Helper: push remaining ancestors of `start` (exclusive) into `out`.
+priv fn path_ancestors_continue(start: str, mut out: Vec<str>) -> Vec<str> {
+    let cur = start.clone()
+    let guard: u64 = 0u64
+    while guard < 256u64 {
+        guard += 1u64
+        match ba_commands.path.parent(cur) {
+            .Some(par) => {
+                if par == cur { break }
+                out.push(par.clone())
+                cur = par.clone()
+            }
+            .None => break,
+        }
+    }
+    take_vec(mut out)
+}
+
+priv fn take_vec(mut v: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < v.len() {
+        out.push(v[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Inspect a failing path and its symlink chains (including dangling links) so
+/// a symlink pointing into a sensitive directory ALWAYS returns
+/// `ASSET_OUTSIDE_ROOT` rather than leaking existence via `MISSING_DATA`.
+pub fn check_symlink_confinement(raw_path: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let current: str = raw_path.clone()
+    let hop: u64 = 0u64
+    while hop < MAX_SYMLINK_HOPS {
+        hop += 1u64
+        if is_protected_path(current) { return .Some(current.clone()) }
+        // Check direct symlink at `current`.
+        let link_res: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(current)
+        match link_res {
+            .Ok(target) => {
+                let next: str = if ba_commands.path.is_abs(target) {
+                    target.clone()
+                } else {
+                    let parent = ba_commands.path.parent_or_empty(current)
+                    ba_commands.path.join(parent, target)
+                }
+                if is_protected_path(next) { return .Some(next.clone()) }
+                let canon_res: Result<str, std.sys.IoError> = ba_commands.path.physical(next)
+                match canon_res {
+                    .Ok(c) => {
+                        if is_protected_path(c) { return .Some(c.clone()) }
+                    }
+                    .Err(_e) => {}
+                }
+                current = next
+                continue
+            }
+            .Err(_e) => {}
+        }
+        // Walk ancestors from deepest to shallowest: check both `read_link`
+        // (for dangling directory symlinks) and `physical` (for live ones).
+        let ancestors = path_ancestors(current)
+        let followed_ancestor = false
+        let k: u64 = 1u64
+        while k < ancestors.len() {
+            let ancestor = ancestors[k].clone()
+            let alink_res: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(ancestor)
+            match alink_res {
+                .Ok(atarget) => {
+                    let resolved_anc: str = if ba_commands.path.is_abs(atarget) {
+                        atarget.clone()
+                    } else {
+                        let ap = ba_commands.path.parent_or_empty(ancestor)
+                        ba_commands.path.join(ap, atarget)
+                    }
+                    let rest: str = match ba_commands.path.strip_prefix_path(current, ancestor) {
+                        .Some(r) => r.clone(),
+                        .None => "",
+                    }
+                    let next = ba_commands.path.join(resolved_anc, rest)
+                    if is_protected_path(resolved_anc) || is_protected_path(next) {
+                        return .Some(next.clone())
+                    }
+                    current = next
+                    followed_ancestor = true
+                    break
+                }
+                .Err(_e) => {}
+            }
+            let ac_res: Result<str, std.sys.IoError> = ba_commands.path.physical(ancestor)
+            match ac_res {
+                .Ok(ac) => {
+                    if is_protected_path(ac) { return .Some(ac.clone()) }
+                    let rest: str = match ba_commands.path.strip_prefix_path(current, ancestor) {
+                        .Some(r) => r.clone(),
+                        .None => "",
+                    }
+                    let combined = ba_commands.path.join(ac, rest)
+                    if is_protected_path(combined) { return .Some(combined.clone()) }
+                    break
+                }
+                .Err(_e) => {}
+            }
+            k += 1u64
+        }
+        if !followed_ancestor { break }
+    }
+    .None
+}
+
+priv fn contains_ascii_lower(hay: str, needle: str) -> bool {
+    let h = hay.len()
+    let n = needle.len()
+    if n == 0u64 || h < n { return false }
+    let i: u64 = 0u64
+    while i + n <= h {
+        let ok = true
+        let j: u64 = 0u64
+        while j < n {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn is_io_permission_denied(e: std.sys.IoError) -> bool {
+    let raw: str = std.text.show(e)
+    let low = ba_commands.jv.lower(raw)
+    if contains_ascii_lower(low, "denied") { return true }
+    if contains_ascii_lower(low, "permission") { return true }
+    if contains_ascii_lower(low, "permitt") { return true }
+    false
+}
+
+pub fn is_io_not_found(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .NotFound => true,
+        _ => false,
+    }
+}
+
+
+/// True when `p` (already normalized) is contained by either the lexical
+/// root spelling or its canonical physical form.
+priv fn path_inside_root_any(p: str, root_norm: str, canon_root: str) -> bool {
+    let pn = ba_commands.path.normalize(p)
+    if root_norm.len() > 0u64 && path_starts_with_dir(pn.clone(), root_norm) { return true }
+    if canon_root.len() > 0u64 && path_starts_with_dir(pn, canon_root) { return true }
+    false
+}
+
+/// Lexical root check that accepts case variants on case-insensitive volume
+/// spelling before the physical target is verified case-sensitively.
+priv fn path_inside_root_any_lexical(p: str, root_norm: str, canon_root: str) -> bool {
+    let pn = ba_commands.path.normalize(p)
+    if root_norm.len() > 0u64 && path_starts_with_dir_ci(pn.clone(), root_norm) { return true }
+    if canon_root.len() > 0u64 && path_starts_with_dir_ci(pn, canon_root) { return true }
+    false
+}
+
+/// Relative path of `p` inside either the lexical root spelling or its canonical form.
+priv fn rel_inside_root_any(p: str, root_norm: str, canon_root: str) -> Option<str> {
+    let pn = ba_commands.path.normalize(p)
+    if canon_root.len() > 0u64 {
+        match ba_commands.path.strip_prefix_path(pn.clone(), canon_root) {
+            .Some(rel) => return .Some(rel.clone()),
+            .None => {}
+        }
+    }
+    if root_norm.len() > 0u64 {
+        match ba_commands.path.strip_prefix_path(pn, root_norm) {
+            .Some(rel) => return .Some(rel.clone()),
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Protected-path predicate for rooted checks. In sandbox-root mode, Baku's own
+/// state/runtime directories above the explicit root are allowed, while the full
+/// sensitive denylist is still enforced on the relative path inside the root.
+priv fn mode_path_denied(
+    path: str,
+    root_norm: str,
+    canon_root: str,
+    allow_baku_state_root: bool,
+) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if allow_baku_state_root {
+        match rel_inside_root_any(path, root_norm, canon_root) {
+            .Some(rel) => is_denied_lexical(rel),
+            .None => true,
+        }
+    } else {
+        is_protected_path(path)
+    }
+}
+
+/// Root-aware symlink chain walk for explicit asset roots. Returns the first
+/// protected or out-of-root lexical target (including dangling links).
+priv fn check_symlink_confinement_root(
+    raw_path: str,
+    root_norm: str,
+    canon_root: str,
+    allow_baku_state_root: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let current: str = raw_path.clone()
+    let hop: u64 = 0u64
+    while hop < MAX_SYMLINK_HOPS {
+        hop += 1u64
+        if !path_inside_root_any(current.clone(), root_norm, canon_root) {
+            return .Some(current.clone())
+        }
+        let link_res: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(current)
+        match link_res {
+            .Ok(target) => {
+                let next: str = if ba_commands.path.is_abs(target) {
+                    target.clone()
+                } else {
+                    let parent = ba_commands.path.parent_or_empty(current)
+                    ba_commands.path.join(parent, target)
+                }
+                if mode_path_denied(next.clone(), root_norm.clone(), canon_root.clone(), allow_baku_state_root) { return .Some(next.clone()) }
+                if !path_inside_root_any(next.clone(), root_norm.clone(), canon_root.clone()) {
+                    return .Some(next.clone())
+                }
+                let canon_res: Result<str, std.sys.IoError> = ba_commands.path.physical(next)
+                match canon_res {
+                    .Ok(c) => {
+                        if mode_path_denied(c.clone(), root_norm.clone(), canon_root.clone(), allow_baku_state_root) { return .Some(c.clone()) }
+                        if !path_starts_with_dir(ba_commands.path.normalize(c.clone()), canon_root) {
+                            return .Some(c.clone())
+                        }
+                    }
+                    .Err(_e) => {}
+                }
+                current = next
+                continue
+            }
+            .Err(_e) => {}
+        }
+        let ancestors = path_ancestors(current)
+        let followed_ancestor = false
+        let k: u64 = 1u64
+        while k < ancestors.len() {
+            let ancestor = ancestors[k].clone()
+            if !path_inside_root_any(ancestor.clone(), root_norm.clone(), canon_root.clone()) {
+                break
+            }
+            let alink_res: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(ancestor)
+            match alink_res {
+                .Ok(atarget) => {
+                    let resolved_anc: str = if ba_commands.path.is_abs(atarget) {
+                        atarget.clone()
+                    } else {
+                        let ap = ba_commands.path.parent_or_empty(ancestor)
+                        ba_commands.path.join(ap, atarget)
+                    }
+                    let rest: str = match ba_commands.path.strip_prefix_path(current, ancestor) {
+                        .Some(r) => r.clone(),
+                        .None => "",
+                    }
+                    let next = ba_commands.path.join(resolved_anc, rest)
+                    if mode_path_denied(resolved_anc.clone(), root_norm.clone(), canon_root.clone(), allow_baku_state_root)
+                        || mode_path_denied(next.clone(), root_norm.clone(), canon_root.clone(), allow_baku_state_root) {
+                        return .Some(next.clone())
+                    }
+                    if !path_inside_root_any(resolved_anc.clone(), root_norm.clone(), canon_root.clone())
+                        || !path_inside_root_any(next.clone(), root_norm.clone(), canon_root.clone()) {
+                        return .Some(next.clone())
+                    }
+                    current = next
+                    followed_ancestor = true
+                    break
+                }
+                .Err(_e) => {}
+            }
+            let ac_res: Result<str, std.sys.IoError> = ba_commands.path.physical(ancestor)
+            match ac_res {
+                .Ok(ac) => {
+                    let rest: str = match ba_commands.path.strip_prefix_path(current, ancestor) {
+                        .Some(r) => r.clone(),
+                        .None => "",
+                    }
+                    let combined = ba_commands.path.join(ac, rest)
+                    if mode_path_denied(ac.clone(), root_norm.clone(), canon_root.clone(), allow_baku_state_root)
+                        || mode_path_denied(combined.clone(), root_norm.clone(), canon_root.clone(), allow_baku_state_root) {
+                        return .Some(combined.clone())
+                    }
+                    if !path_inside_root_any(ac.clone(), root_norm.clone(), canon_root.clone())
+                        || !path_inside_root_any(combined.clone(), root_norm.clone(), canon_root.clone()) {
+                        return .Some(combined.clone())
+                    }
+                    break
+                }
+                .Err(_e) => {}
+            }
+            k += 1u64
+        }
+        if !followed_ancestor { break }
+    }
+    .None
+}
+
+/// Validate a path against an EXPLICIT asset root: canonical/physical target
+/// must remain inside the canonical root, sensitive paths are denied both
+/// lexically and after following symlinks (including dangling targets), and
+/// the target must be a non-empty regular file/directory as requested.
+pub fn check_rooted_asset(raw_path: str, root_raw: str, require_file: bool) -> Result<str, ExportError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    check_rooted_asset_impl(raw_path, root_raw, require_file, false)
+}
+
+/// Same strict rooted checks as `check_rooted_asset`, but permits the explicit
+/// root itself to live under Baku's own state/runtime directories (a farm
+/// worker's extracted linked sandbox). The sensitive denylist is still fully
+/// enforced on the relative path inside the root.
+pub fn check_sandbox_rooted_asset(raw_path: str, root_raw: str, require_file: bool) -> Result<str, ExportError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    check_rooted_asset_impl(raw_path, root_raw, require_file, true)
+}
+
+priv fn check_rooted_asset_impl(
+    raw_path: str,
+    root_raw: str,
+    require_file: bool,
+    allow_baku_state_root: bool,
+) -> Result<str, ExportError> needs { std.sys.Fs, std.sys.Env } {
+    if !ba_commands.path.is_abs(raw_path) || !ba_commands.path.is_abs(root_raw) || !narrow_root(root_raw) {
+        return .Err(ExportError.denied(raw_path))
+    }
+    let lexical = ba_commands.path.normalize(raw_path)
+    let root_norm = ba_commands.path.normalize(root_raw)
+    let canon_root = match canonicalize_opt(root_raw) {
+        .Some(c) => ba_commands.path.normalize(c),
+        .None => root_norm.clone(),
+    }
+    if allow_baku_state_root {
+        if mode_path_denied(lexical.clone(), root_norm.clone(), canon_root.clone(), true) {
+            return .Err(ExportError.denied(lexical))
+        }
+    } else {
+        if is_protected_path(raw_path) || is_protected_path(lexical) {
+            return .Err(ExportError.denied(lexical))
+        }
+        if is_protected_path(canon_root) {
+            return .Err(ExportError.denied(canon_root))
+        }
+    }
+    if !path_inside_root_any_lexical(lexical.clone(), root_norm.clone(), canon_root.clone()) {
+        return .Err(ExportError.denied(lexical))
+    }
+    let canon_res: Result<str, std.sys.IoError> = ba_commands.path.physical(raw_path)
+    match canon_res {
+        .Ok(canonical_raw) => {
+            let canonical = ba_commands.path.normalize(canonical_raw)
+            if mode_path_denied(canonical.clone(), root_norm.clone(), canon_root.clone(), allow_baku_state_root) {
+                if canonical != lexical {
+                    return .Err(ExportError.denied_symlink(lexical, canonical))
+                }
+                return .Err(ExportError.denied(canonical))
+            }
+            if !path_starts_with_dir(canonical.clone(), canon_root) {
+                if canonical != lexical {
+                    return .Err(ExportError.denied_symlink(lexical, canonical))
+                }
+                return .Err(ExportError.denied(canonical))
+            }
+            let meta_res: Result<std.sys.Stat, std.sys.IoError> = ba_commands.path.stat_follow(canonical)
+            let meta = match meta_res {
+                .Ok(m) => m,
+                .Err(e) => {
+                    match e.kind {
+                        .NotFound => return .Err(ExportError.missing_path("file not found", lexical)),
+                        _ => return .Err(ExportError.missing_path("cannot inspect file", lexical)),
+                    }
+                },
+            }
+            if require_file {
+                match meta.kind {
+                    .File => {}
+                    _ => return .Err(ExportError.denied(lexical)),
+                }
+                if meta.len == 0u64 {
+                    return .Err(ExportError.missing_path("file is empty", lexical))
+                }
+            } else {
+                match meta.kind {
+                    .Dir => {}
+                    _ => return .Err(ExportError.missing_path("target is not a directory", lexical)),
+                }
+            }
+            .Ok(canonical)
+        }
+        .Err(err) => {
+            if !allow_baku_state_root {
+                match check_symlink_confinement(raw_path) {
+                    .Some(target) => return .Err(ExportError.denied_symlink(lexical, target)),
+                    .None => {}
+                }
+            }
+            match check_symlink_confinement_root(raw_path, root_norm, canon_root, allow_baku_state_root) {
+                .Some(target) => return .Err(ExportError.denied_symlink(lexical, target)),
+                .None => {}
+            }
+            if is_io_permission_denied(err) {
+                return .Err(ExportError.denied(lexical))
+            }
+            if is_io_not_found(err) {
+                return .Err(ExportError.missing_path("file not found", lexical))
+            }
+            .Err(ExportError.missing_path("cannot resolve path", lexical))
+        }
+    }
+}
+
+/// Validate a resolved Home asset path against the sensitive-path denylist,
+/// both lexically AND after canonicalization so symlinks can NEVER bypass it.
+///
+/// `physical()` is called directly (BEFORE lexical `..` collapsing) so
+/// POSIX/Blender symlink-before-`..` semantics match 100%.
+///
+/// When `require_file` is `true`, verifies the canonical target is a non-empty
+/// regular file (rejecting directories, FIFOs, sockets and device nodes).
+/// When `require_file` is `false`, verifies the canonical target is a directory.
+pub fn check_home_asset(raw_path: str, require_file: bool) -> Result<str, ExportError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    if !ba_commands.path.is_abs(raw_path) {
+        return .Err(ExportError.denied(raw_path))
+    }
+    let lexical = ba_commands.path.normalize(raw_path)
+    if is_protected_path(raw_path) || is_protected_path(lexical) {
+        return .Err(ExportError.denied(lexical))
+    }
+    let canon_res: Result<str, std.sys.IoError> = ba_commands.path.physical(raw_path)
+    match canon_res {
+        .Ok(canonical) => {
+            if is_protected_path(canonical) {
+                if canonical != lexical {
+                    return .Err(ExportError.denied_symlink(lexical, canonical))
+                }
+                return .Err(ExportError.denied(canonical))
+            }
+            let meta_res: Result<std.sys.Stat, std.sys.IoError> = ba_commands.path.stat_follow(canonical)
+            let meta = match meta_res {
+                .Ok(m) => m,
+                .Err(e) => {
+                    match e.kind {
+                        .NotFound => return .Err(ExportError.missing_path("file not found", lexical)),
+                        _ => return .Err(ExportError.missing_path("cannot inspect file", lexical)),
+                    }
+                },
+            }
+            if require_file {
+                match meta.kind {
+                    .File => {}
+                    _ => return .Err(ExportError.denied(lexical)),
+                }
+                if meta.len == 0u64 {
+                    return .Err(ExportError.missing_path("file is empty", lexical))
+                }
+            } else {
+                match meta.kind {
+                    .Dir => {}
+                    _ => return .Err(ExportError.missing_path("target is not a directory", lexical)),
+                }
+            }
+            .Ok(canonical)
+        }
+        .Err(err) => {
+            match check_symlink_confinement(raw_path) {
+                .Some(target) => return .Err(ExportError.denied_symlink(lexical, target)),
+                .None => {}
+            }
+            if is_io_permission_denied(err) {
+                return .Err(ExportError.denied(lexical))
+            }
+            if is_io_not_found(err) {
+                return .Err(ExportError.missing_path("file not found", lexical))
+            }
+            .Err(ExportError.missing_path("cannot resolve path", lexical))
+        }
+    }
+}
+
+/// Sanitize a filename into a single portable component (no separators, no
+/// control chars, no Windows reserved device stems, length <= 128).
+pub fn sanitize_portable_filename(path: str) -> str {
+    let cleaned: str = match ba_commands.path.file_name(path) {
+        .Some(fname) => clean_filename_chars(fname),
+        .None => "",
+    }
+    let out: str = strip_trailing_dots_spaces(cleaned)
+    if out.is_empty() || out == "." || out == ".." {
+        out = "asset"
+    }
+    if out.len() > 128u64 {
+        let ext = extract_safe_ext(path)
+        let keep: u64 = if 128u64 > ext.len() { 128u64 - ext.len() } else { 0u64 }
+        let cut = utf8_cut(out, keep)
+        out = slice_str(out, 0u64, cut)
+        out = strip_trailing_dots_spaces(out)
+        if out.is_empty() { out = "asset" }
+        out = "${out}${ext}"
+    }
+    if !ba_farm.linked_name_portable(out) {
+        out = "f_${out}"
+    }
+    if !ba_farm.linked_name_portable(out) {
+        return "asset.bin"
+    }
+    out
+}
+
+/// Deterministic, host-path-free relative slot under `/in/linked/` for any
+/// external asset. Hashes the canonical parent directory so sibling files from
+/// the same folder colocate under `_ext/<dir_hash>/` without colliding across
+/// distinct directories. Guaranteed to pass `ba_farm.linked_name_portable`.
+pub fn external_slot(canonical: str) -> str {
+    let dir: str = match ba_commands.path.parent(canonical) {
+        .Some(p) => p.clone(),
+        .None => canonical.clone(),
+    }
+    let dir_bytes = str_to_bytes(dir)
+    let hash = ba_commands.jv.blake3_hex(dir_bytes.view_of())
+    let hex16 = slice_str(hash, 0u64, 16u64)
+    let leaf = sanitize_portable_filename(canonical)
+    "_ext/${hex16}/${leaf}"
+}
+
+/// Compute a unique portable slot name given the already-used names.
+pub fn unique_portable_name(base: str, existing: [str]) -> str {
+    let base_clean = sanitize_portable_filename(base)
+    if !ba_commands.jv.contains_str(existing, base_clean) {
+        return base_clean
+    }
+    let (stem, ext) = split_ext(base_clean)
+    let i: u64 = 1u64
+    loop {
+        let tmp: str = ""
+        push_u64(mut tmp, i)
+        let cand = "${stem}_${tmp}${ext}"
+        if !ba_commands.jv.contains_str(existing, cand) {
+            return cand
+        }
+        i += 1u64
+    }
+}
+
+/// Resolve the allowed asset root from `BAKU_FARM_ASSET_ROOT`.
+pub fn resolve_asset_root() -> Result<str, ExportError> needs { std.sys.Env, std.sys.Fs } {
+    let root_opt: Option<str> = std.sys.Env.var(BAKU_FARM_ASSET_ROOT)
+    let raw: str = match root_opt {
+        .Some(s) => s.clone(),
+        .None => return .Err(ExportError.reason(MISSING_DATA).with_detail("BAKU_FARM_ASSET_ROOT not set")),
+    }
+    if raw.is_empty() {
+        return .Err(ExportError.reason(MISSING_DATA).with_detail("BAKU_FARM_ASSET_ROOT is empty"))
+    }
+    let phys_res: Result<str, std.sys.IoError> = ba_commands.path.physical(raw)
+    let resolved: str = match phys_res {
+        .Ok(c) => c.clone(),
+        .Err(_e) => return .Err(ExportError.missing_path("cannot resolve asset root", raw)),
+    }
+    if is_protected_path(resolved) {
+        return .Err(ExportError.denied(resolved))
+    }
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = ba_commands.path.stat_follow(resolved)
+    match stat_res {
+        .Ok(st) => match st.kind {
+            .Dir => {}
+            _ => return .Err(ExportError.missing_path("asset root is not a directory", resolved)),
+        },
+        .Err(_e) => return .Err(ExportError.missing_path("cannot stat asset root", resolved)),
+    }
+    .Ok(resolved)
+}
+
+// ---------------------------------------------------------------------------
+// Internal string/byte helpers.
+// ---------------------------------------------------------------------------
+
+priv fn clean_filename_chars(raw: str) -> str {
+    let bs = std.bytes.Bytes.new()
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        let bad: bool = b == 47u8 || b == 92u8 || b == 58u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 124u8 || b == 63u8 || b == 42u8 || b < 32u8 || b == 127u8
+        if bad {
+            bs.push_byte(95u8)
+        } else {
+            bs.push_byte(b)
+        }
+        i += 1u64
+    }
+    bs.into_str_lossy()
+}
+
+priv fn strip_trailing_dots_spaces(s: str) -> str {
+    let n = s.len()
+    while n > 0u64 {
+        let b = s.byte(n - 1u64)
+        if b == 46u8 || b == 32u8 {
+            n -= 1u64
+        } else {
+            break
+        }
+    }
+    slice_str(s, 0u64, n)
+}
+
+priv fn utf8_char_len(b: u8) -> u64 {
+    if b < 128u8 { 1u64 }
+    else if b < 224u8 { 2u64 }
+    else if b < 240u8 { 3u64 }
+    else { 4u64 }
+}
+
+priv fn utf8_cut(s: str, max_bytes: u64) -> u64 {
+    let n = s.len()
+    let i: u64 = 0u64
+    let cut: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        let cl = utf8_char_len(b)
+        if i + cl > max_bytes { break }
+        i += cl
+        cut = i
+    }
+    cut
+}
+
+priv fn extract_safe_ext(path: str) -> str {
+    match ba_commands.path.extension(path) {
+        .Some(ext) => {
+            if ext.is_empty() || ext.len() > 16u64 { return "" }
+            let n = ext.len()
+            let i: u64 = 0u64
+            while i < n {
+                let b = ext.byte(i)
+                let is_alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+                if !is_alnum { return "" }
+                i += 1u64
+            }
+            ".${ext}"
+        }
+        .None => "",
+    }
+}
+
+priv fn split_ext(s: str) -> (str, str) {
+    let n = s.len()
+    let last_dot: i64 = -1i64
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 46u8 {
+            last_dot = i.to_i64()
+        }
+        i += 1u64
+    }
+    if last_dot <= 0i64 {
+        return (s.clone(), "")
+    }
+    let dot = last_dot.to_u64()
+    let stem = slice_str(s, 0u64, dot)
+    let ext = slice_str(s, dot, n)
+    (stem, ext)
+}
+
+priv fn push_u64(mut s: str, v: u64) {
+    if v == 0u64 {
+        std.text.push_byte(mut s, 48u8)
+        return
+    }
+    let digits = Vec.new<u8>()
+    let x = v
+    while x > 0u64 {
+        let d = (x % 10u64).to_u8()
+        digits.push(d)
+        x = x / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        let ch: u8 = 48u8 + digits[i]
+        if ch < 128u8 {
+            std.text.push_byte(mut s, ch)
+        }
+    }
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let v = Vec.new<u8>()
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        v.push(s.byte(i))
+        i += 1u64
+    }
+    v
+}
+priv fn verified_path_eq(a: str, b: str) -> bool {
+    let na = ba_commands.path.normalize(a)
+    let nb = ba_commands.path.normalize(b)
+    match std.os.target() {
+        .Windows => ba_commands.jv.lower(na) == ba_commands.jv.lower(nb),
+        _ => na == nb,
+    }
+}
+
+/// Open a previously canonicalized asset path with O_NOFOLLOW / FILE_FLAG_OPEN_REPARSE_POINT,
+/// re-verify the kernel-resolved path of the opened descriptor against the expected canonical
+/// path, the protected-path denylist, and any explicit `strict_root` BEFORE reading bytes,
+/// and read directly from that verified descriptor (closing the check/open TOCTOU window).
+pub fn read_verified_asset(
+    canonical: str,
+    strict_root: Option<str>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    read_verified_asset_impl(canonical, strict_root, max_bytes, false)
+}
+
+/// Same verified-fd read as `read_verified_asset`, for a farm worker's explicit
+/// sandbox root that may live under Baku's own state/runtime directories.
+pub fn read_verified_sandbox_asset(
+    canonical: str,
+    root_raw: str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    read_verified_asset_impl(canonical, .Some(root_raw.clone()), max_bytes, true)
+}
+
+priv fn read_verified_asset_impl(
+    canonical: str,
+    strict_root: Option<str>,
+    max_bytes: u64,
+    allow_baku_state_root: bool,
+) -> Result<Vec<u8>, ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    let expected = ba_commands.path.normalize(canonical)
+    if !ba_commands.path.is_abs(expected) {
+        return .Err(ExportError.denied(expected))
+    }
+    let root_norm: str = "".clone()
+    let canon_root: str = "".clone()
+    if allow_baku_state_root {
+        let root_raw = match strict_root.clone() {
+            .Some(r) => r.clone(),
+            .None => return .Err(ExportError.denied(expected)),
+        }
+        if !ba_commands.path.is_abs(root_raw) || !narrow_root(root_raw) {
+            return .Err(ExportError.denied(expected))
+        }
+        root_norm = ba_commands.path.normalize(root_raw)
+        canon_root = match canonicalize_opt(root_raw) {
+            .Some(c) => ba_commands.path.normalize(c),
+            .None => root_norm.clone(),
+        }
+        if !path_starts_with_dir(expected.clone(), canon_root.clone()) {
+            return .Err(ExportError.denied(expected))
+        }
+        if mode_path_denied(expected.clone(), root_norm.clone(), canon_root.clone(), true) {
+            return .Err(ExportError.denied(expected))
+        }
+    } else {
+        if is_protected_path(expected) {
+            return .Err(ExportError.denied(expected))
+        }
+    }
+    let canon_root_opt: Option<str> = if allow_baku_state_root {
+        .Some(canon_root.clone())
+    } else {
+        match strict_root {
+            .Some(root_raw) => {
+                if !ba_commands.path.is_abs(root_raw) || !narrow_root(root_raw) {
+                    return .Err(ExportError.denied(expected))
+                }
+                let cr = match canonicalize_opt(root_raw) {
+                    .Some(c) => ba_commands.path.normalize(c),
+                    .None => ba_commands.path.normalize(root_raw),
+                }
+                if is_protected_path(cr) || !path_starts_with_dir(expected.clone(), cr.clone()) {
+                    return .Err(ExportError.denied(expected))
+                }
+                .Some(cr)
+            },
+            .None => .None,
+        }
+    }
+    let opened: Result<(i32, str, u64), ba_farm.FosError> = try ba_farm.fos_open_verified_fd(expected.clone(), max_bytes)
+    let (fd, actual_raw, size_hint) = match opened {
+        .Ok(t) => t,
+        .Err(e) => {
+            if e.code == -8i32 {
+                return .Err(ExportError.reason(TOO_LARGE).with_detail(e.msg))
+            }
+            if e.code == -6i32 {
+                return .Err(ExportError.denied(expected))
+            }
+            return .Err(ExportError.missing_path("cannot open file: ${e.msg}", expected))
+        },
+    }
+    defer { let _ = ba_farm.FarmOs.fd_close(fd) }
+    let actual = ba_commands.path.normalize(actual_raw)
+    if allow_baku_state_root {
+        if !verified_path_eq(actual.clone(), expected.clone()) {
+            return .Err(ExportError.denied_symlink(expected, actual))
+        }
+        if mode_path_denied(actual.clone(), root_norm.clone(), canon_root.clone(), true) {
+            return .Err(ExportError.denied(expected))
+        }
+    } else {
+        if is_protected_path(actual) || !verified_path_eq(actual.clone(), expected.clone()) {
+            return .Err(ExportError.denied_symlink(expected, actual))
+        }
+    }
+    match canon_root_opt {
+        .Some(cr) => {
+            if !path_starts_with_dir(actual.clone(), cr) {
+                return .Err(ExportError.denied_symlink(expected, actual))
+            }
+        },
+        .None => {},
+    }
+    let read_res: Result<Vec<u8>, ba_farm.FosError> = try ba_farm.fos_read_opened_fd(fd, expected.clone(), size_hint, max_bytes)
+    match read_res {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(e) => {
+            if e.code == -8i32 {
+                return .Err(ExportError.reason(TOO_LARGE).with_detail(e.msg))
+            }
+            .Err(ExportError.missing_path("cannot read file: ${e.msg}", expected))
+        },
+    }
+}

@@ -1,7 +1,8 @@
 namespace ba_remote_edit
 
 // Remote builds share one process-wide encoder slot in the engine. Each project
-// retains only its latest job, never a request queue.
+// retains only its latest job, never a request queue. Jobs run on a Blood thread
+// and their state is carried in a shared hot box handle.
 
 pub const BUILD_REVOKED: str = "build access revoked"
 
@@ -62,7 +63,410 @@ pub fn preflight_timeline(t: Timeline, revision: u64, allowed: bool) -> ()  fail
     (())
 }
 
-pub fn Builds.start(mut b: Builds, dir: str, t: Timeline, expected_rev: u64, allowed: bool) -> EditJob needs { ba_bridge.Bridge }  fails { RemoteEditError } {
+priv struct BuildState {
+    state: str,
+    progress: f64,
+    message: str,
+    output: str,
+    bytes: u64,
+    error: str,
+}
+
+priv struct BuildSlot {
+    state: std.sync.Shared<std.sync.Mutex<BuildState>>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    thread: Option<std.sys.Thread<()>>,
+}
+
+priv struct BuildJobArg {
+    project: Option<ba_edit.Project>,
+    revision: u64,
+    state: std.sync.Shared<std.sync.Mutex<BuildState>>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    marker: str,
+}
+
+priv struct BuildSnapshot {
+    state: str,
+    progress: f64,
+    message: str,
+    output: str,
+    bytes: u64,
+    error: str,
+}
+
+priv fn claim_build_slot(handle: u64) -> Option<BuildSlot> {
+    loop {
+        match std.hot.try_box_claim<BuildSlot>(handle) {
+            .Claimed { value: slot } => return Option<BuildSlot>.Some(slot),
+            .Busy => continue,
+            .Invalid => return Option<BuildSlot>.None,
+        }
+    }
+}
+
+priv fn cancel_build_job(handle: u64) {
+    let slot_opt = claim_build_slot(handle)
+    let slot = match slot_opt {
+        .Some(s) => s,
+        .None => return,
+    }
+    let BuildSlot { state: st_sh, cancel: ca_sh, thread: th_opt } = move slot
+    ca_sh.with { a => a.store(true, std.sync.Ordering.SeqCst) }
+    std.hot.box_put<BuildSlot>(handle, BuildSlot { state: st_sh, cancel: ca_sh, thread: th_opt })
+}
+
+priv fn build_poll_bytes_opt(handle: u64) -> Option<Vec<u8>> {
+    let slot_opt = claim_build_slot(handle)
+    let slot = match slot_opt {
+        .Some(s) => s,
+        .None => return Option<Vec<u8>>.None,
+    }
+    let BuildSlot { state: st_sh, cancel: ca_sh, thread: th_opt } = move slot
+    let snap = st_sh.with_mutex { st => BuildSnapshot {
+        state: st.state.clone(),
+        progress: st.progress,
+        message: st.message.clone(),
+        output: st.output.clone(),
+        bytes: st.bytes,
+        error: st.error.clone(),
+    } }
+    let keep_thread: Option<std.sys.Thread<()>> = match move th_opt {
+        .Some(t) => if std.sys.Thread.is_finished(t) {
+            std.sys.Thread.join(move t)
+            Option<std.sys.Thread<()>>.None
+        } else {
+            Option<std.sys.Thread<()>>.Some(t)
+        },
+        .None => Option<std.sys.Thread<()>>.None,
+    }
+    std.hot.box_put<BuildSlot>(handle, BuildSlot { state: st_sh, cancel: ca_sh, thread: keep_thread })
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(6u64)
+    pairs.push(("state", ba_edit.j_str(snap.state.clone())))
+    pairs.push(("progress", ba_edit.j_f64(snap.progress)))
+    pairs.push(("message", ba_edit.j_str(snap.message.clone())))
+    pairs.push(("output", ba_edit.j_str(snap.output.clone())))
+    pairs.push(("bytes", ba_edit.j_u64(snap.bytes)))
+    pairs.push(("error", ba_edit.j_str(snap.error.clone())))
+    let value = ba_edit.j_sort_recursive(ba_edit.j_obj(move pairs))
+    Option<Vec<u8>>.Some(ba_edit.j_encode_bytes(value))
+}
+
+priv fn source_kind_allowed(s: ba_edit.Source) -> bool {
+    match s {
+        .Reel { .. } => true,
+        .RasterReel { .. } => true,
+        .Image { .. } => true,
+        .Solid { .. } => true,
+        .Card { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn run_master_build(
+    project_opt: Option<ba_edit.Project>,
+    revision: u64,
+    state: view std.sync.Shared<std.sync.Mutex<BuildState>>,
+    cancel: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(str, u64), str>
+    needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let opened = match project_opt {
+        .Some(p) => p,
+        .None => return Result<(str, u64), str>.Err("cannot inspect project".clone()),
+    }
+    let project_res: Result<ba_edit.Project, ba_edit.Error> = try {
+        let r = opened.for_remote()?
+        r
+    }
+    let project = match project_res {
+        .Ok(p) => p,
+        .Err(_) => return Result<(str, u64), str>.Err("cannot inspect project".clone()),
+    }
+    let timeline_res: Result<ba_edit.Timeline, ba_edit.Error> = try {
+        let t = project.inspect()?
+        t
+    }
+    let timeline = match timeline_res {
+        .Ok(t) => t,
+        .Err(_) => return Result<(str, u64), str>.Err("cannot inspect project".clone()),
+    }
+    if timeline.revision != revision {
+        return Result<(str, u64), str>.Err("REV_CONFLICT: stale build revision".clone())
+    }
+    let end = ba_edit.Timeline.end(timeline.clone())
+    if end == 0u32 {
+        return Result<(str, u64), str>.Err("empty cut".clone())
+    }
+    let w = timeline.canvas[0u64]
+    let h = timeline.canvas[1u64]
+    let pixels = w.to_u64() * h.to_u64()
+    if w == 0u32 || h == 0u32 || pixels > std.u64.MAX / 4u64 {
+        return Result<(str, u64), str>.Err("invalid cut".clone())
+    }
+    let samples_res: Result<i64, ba_edit.Error> = try {
+        let s = timeline.samples()?
+        s
+    }
+    match samples_res {
+        .Ok(_) => {},
+        .Err(_) => return Result<(str, u64), str>.Err("invalid duration".clone()),
+    }
+    let ci: u64 = 0u64
+    while ci < timeline.clips.len() {
+        let shot = timeline.clips[ci].shot.clone()
+        let take_res: Result<ba_edit.Take, ba_edit.Error> = try {
+            let tk = timeline.selected(shot.clone())?
+            tk
+        }
+        let take = match take_res {
+            .Ok(t) => t,
+            .Err(_) => return Result<(str, u64), str>.Err("invalid take".clone()),
+        }
+        if !source_kind_allowed(take.source) {
+            return Result<(str, u64), str>.Err("unsupported remote build source".clone())
+        }
+        ci = ci + 1u64
+    }
+    let already_cancelled = cancel.with { a => a.load(std.sync.Ordering.SeqCst) }
+    if already_cancelled {
+        return Result<(str, u64), str>.Err(BUILD_REVOKED.clone())
+    }
+    let build_res: Result<ba_edit.Build, ba_edit.Error> = try {
+        let b = project.build_with_progress(Option<u64>.Some(revision), { p => {
+            let is_c = cancel.with { a => a.load(std.sync.Ordering.SeqCst) }
+            if is_c {
+                Result<(), ba_edit.Error>.Err(ba_edit.err(BUILD_REVOKED))
+            } else {
+                state.with_mutex { mut st => {
+                    st.progress = p.to_f64()
+                } }
+                Result<(), ba_edit.Error>.Ok(())
+            }
+        } })?
+        b
+    }
+    let build = match build_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            let msg = e.message.clone()
+            if msg == BUILD_REVOKED || std.text.contains(msg.clone(), "build access revoked") {
+                return Result<(str, u64), str>.Err(BUILD_REVOKED.clone())
+            }
+            if std.text.starts_with(msg.clone(), "REV_CONFLICT:") {
+                return Result<(str, u64), str>.Err("REV_CONFLICT: superseded build".clone())
+            }
+            return Result<(str, u64), str>.Err("master build failed".clone())
+        },
+    }
+    if build.movies.len() == 0u64 {
+        return Result<(str, u64), str>.Err("missing master".clone())
+    }
+    let movie = build.movies[0u64].clone()
+    let hash_raw = movie.blake3.clone()
+    if !ba_edit.is_hex64(hash_raw.clone()) {
+        return Result<(str, u64), str>.Err("invalid master hash".clone())
+    }
+    Result<(str, u64), str>.Ok((lower_hex(hash_raw), movie.bytes))
+}
+
+priv fn build_job_worker(move arg: BuildJobArg) -> ()
+    needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    let BuildJobArg { project, revision, state, cancel, marker } = move arg
+    state.with_mutex { mut st => {
+        st.state = "running".clone()
+    } }
+    let run_res = run_master_build(project, revision, state, cancel)
+    match run_res {
+        .Ok(ret) => {
+            let hash = ret.0
+            let bytes = ret.1
+            state.with_mutex { mut st => {
+                st.state = "done".clone()
+                st.progress = 1000.0f64
+                st.output = hash.clone()
+                st.bytes = bytes
+                st.error = "".clone()
+                st.message = "".clone()
+            } }
+        },
+        .Err(error) => {
+            let cancelled = cancel.with { a => a.load(std.sync.Ordering.SeqCst) }
+            let new_state = if cancelled { "cancelled".clone() } else { "failed".clone() }
+            state.with_mutex { mut st => {
+                st.state = new_state.clone()
+                st.error = error.clone()
+                st.message = error.clone()
+                st.output = "".clone()
+                st.bytes = 0u64
+            } }
+        },
+    }
+    let _ = std.sys.Fs.remove(marker) catch { _ => () }
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_atomic(move cancel)
+}
+
+priv fn build_start_job(dir: str, revision: u64) -> u64
+    needs { std.sys.Fs, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia }
+    fails { RemoteEditError } {
+    let marker = ba_edit.path_join(
+        ba_edit.os_temp_dir(),
+        "baku-remote-edit-build-${ba_edit.os_pid()}.slot"
+    )
+    let fd_opt: Option<std.os.Fd> = try {
+        Option<std.os.Fd>.Some(std.sys.Fs.open(marker.clone(), std.sys.OpenHow.CreateNew)?)
+    } catch {
+        e => if e.kind is .Exists {
+            fail edit_error("Busy")
+        } else {
+            fail edit_error("cannot start build worker")
+        }
+    }
+    let fd = match fd_opt {
+        .Some(v) => v,
+        .None => fail edit_error("cannot start build worker"),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let state = std.sync.Shared.new_mutex(BuildState {
+        state: "queued".clone(),
+        progress: 0.0f64,
+        message: "".clone(),
+        output: "".clone(),
+        bytes: 0u64,
+        error: "".clone(),
+    })
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let w_state = std.sync.Shared.share(state)
+    let w_cancel = std.sync.Shared.share(cancel)
+    let slot_res = std.hot.try_box_new_shared<BuildSlot>(BuildSlot {
+        state: state,
+        cancel: cancel,
+        thread: Option<std.sys.Thread<()>>.None,
+    })
+    let handle = match slot_res {
+        .Ok(h) => h,
+        .Err(slot) => {
+            std.sync.Shared.release_mutex(move w_state)
+            std.sync.Shared.release_atomic(move w_cancel)
+            let BuildSlot { state: e_state, cancel: e_cancel, thread: e_th } = move slot
+            std.sync.Shared.release_mutex(move e_state)
+            std.sync.Shared.release_atomic(move e_cancel)
+            match move e_th {
+                .Some(t) => std.sys.Thread.join(move t),
+                .None => {},
+            }
+            let _ = std.sys.Fs.remove(marker.clone()) catch { _ => () }
+            fail edit_error("cannot start build worker")
+        },
+    }
+    let project_res: Result<ba_edit.Project, ba_edit.Error> = provide { std.sys.Env.Empty } {
+        try ba_edit.Project.open(dir.clone())
+    }
+    let project_opt: Option<ba_edit.Project> = match project_res {
+        .Ok(p) => Option<ba_edit.Project>.Some(p),
+        .Err(_) => Option<ba_edit.Project>.None,
+    }
+    let arg = BuildJobArg {
+        project: project_opt,
+        revision: revision,
+        state: w_state,
+        cancel: w_cancel,
+        marker: marker.clone(),
+    }
+    let spawn_res = std.sys.Thread.spawn(
+        move arg,
+        std.sys.Thread.Options {
+            name: Option<str>.Some("remote-edit-build".clone()),
+            stack_bytes: Option<u64>.None,
+        },
+        build_job_worker
+    )
+    match spawn_res {
+        .Ok(th) => {
+            let slot_opt = claim_build_slot(handle)
+            let slot = match slot_opt {
+                .Some(s) => s,
+                .None => {
+                    std.sys.Thread.join(move th)
+                    let _ = std.sys.Fs.remove(marker.clone()) catch { _ => () }
+                    fail edit_error("cannot start build worker")
+                },
+            }
+            let BuildSlot { state: st_sh, cancel: ca_sh, thread: old_th } = move slot
+            match move old_th {
+                .Some(t) => std.sys.Thread.join(move t),
+                .None => {},
+            }
+            std.hot.box_put<BuildSlot>(handle, BuildSlot {
+                state: st_sh,
+                cancel: ca_sh,
+                thread: Option<std.sys.Thread<()>>.Some(th),
+            })
+            handle
+        },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let _ = error
+            let BuildJobArg { project: _p, revision: _r, state: a_state, cancel: a_cancel, marker: a_marker } = move arg
+            std.sync.Shared.release_mutex(move a_state)
+            std.sync.Shared.release_atomic(move a_cancel)
+            let inner_opt = std.hot.try_box_into_inner<BuildSlot>(handle)
+            match inner_opt {
+                .Some(slot) => {
+                    let BuildSlot { state: b_state, cancel: b_cancel, thread: b_th } = move slot
+                    std.sync.Shared.release_mutex(move b_state)
+                    std.sync.Shared.release_atomic(move b_cancel)
+                    match move b_th {
+                        .Some(t) => std.sys.Thread.join(move t),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            let _ = std.sys.Fs.remove(a_marker.clone()) catch { _ => () }
+            fail edit_error("cannot start build worker")
+        },
+    }
+}
+
+priv fn build_start_op(p: [u8]) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia }
+    fails { RemoteEditError } {
+    let (ds, de) = lp_bounds(p, 0u64)?
+    let (ps, pe) = lp_bounds(p, de)?
+    let dir = as_utf8_text(p[ds..de])?
+    let params = json_parse_bytes(p[ps..pe])?
+    let rev_opt: Option<u64> = match ba_edit.j_get(params.clone(), "revision") {
+        .Some(rv) => match rv.as_u64() { .Some(v) => Option<u64>.Some(v), .None => Option<u64>.None },
+        .None => Option<u64>.None,
+    }
+    let revision = match rev_opt {
+        .Some(v) => v,
+        .None => fail edit_error("build_start requires revision"),
+    }
+    let handle = build_start_job(dir, revision)?
+    let out = Vec.new<u8>()
+    out.push_u64_le(handle)
+    out
+}
+
+priv fn build_poll_op(p: [u8]) -> Vec<u8> fails { RemoteEditError } {
+    let handle = read_u64_payload(p)?
+    match build_poll_bytes_opt(handle) {
+        .Some(v) => v,
+        .None => fail edit_error("unknown build job handle ${handle}"),
+    }
+}
+
+priv fn build_cancel_op(p: [u8]) -> Vec<u8> fails { RemoteEditError } {
+    let handle = read_u64_payload(p)?
+    cancel_build_job(handle)
+    Vec.new<u8>()
+}
+
+pub fn Builds.start(mut b: Builds, dir: str, t: Timeline, expected_rev: u64, allowed: bool) -> EditJob
+    needs { std.sys.Fs, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia }
+    fails { RemoteEditError } {
     if !allowed {
         fail edit_error("build access denied")
     }
@@ -83,15 +487,7 @@ pub fn Builds.start(mut b: Builds, dir: str, t: Timeline, expected_rev: u64, all
         .None => 0u64,
     }
     let next_id = try { std.u64.checked_add(prev_id, 1u64)? } catch { _ => fail edit_error("job id exhausted") }
-    let params = "{\"preset\":\"sdr\",\"output\":\"\",\"revision\":${expected_rev},\"options\":{}}"
-    let payload = Vec.new<u8>()
-    push_lp_text(mut payload, dir)
-    push_lp_text(mut payload, params)
-    let out = engine_media(7u8, payload)?
-    if out.len() < 8u64 {
-        fail edit_error("cannot start build worker")
-    }
-    let handle = std.bytes.load_u64_le(out, 0u64)
+    let handle = build_start_job(dir, expected_rev)?
     let job = EditJob {
         id: next_id,
         revision: expected_rev,
@@ -105,7 +501,7 @@ pub fn Builds.start(mut b: Builds, dir: str, t: Timeline, expected_rev: u64, all
     (job)
 }
 
-pub fn Builds.poll(mut b: Builds) -> EditJob needs { ba_bridge.Bridge }  fails { RemoteEditError } {
+pub fn Builds.poll(mut b: Builds) -> EditJob fails { RemoteEditError } {
     let cur = Builds.status(b)
     if cur.state != 1u8 {
         return (cur)
@@ -113,13 +509,7 @@ pub fn Builds.poll(mut b: Builds) -> EditJob needs { ba_bridge.Bridge }  fails {
     if b.handle == 0u64 {
         return (cur)
     }
-    let payload = Vec.new<u8>()
-    payload.push_u64_le(b.handle)
-    let out_opt: Option<Vec<u8>> = try {
-        Option<Vec<u8>>.Some(engine_media(8u8, payload)?)
-    } catch {
-        _ => Option<Vec<u8>>.None
-    }
+    let out_opt = build_poll_bytes_opt(b.handle)
     let out = match out_opt {
         .Some(v) => v,
         .None => {
@@ -136,7 +526,7 @@ pub fn Builds.poll(mut b: Builds) -> EditJob needs { ba_bridge.Bridge }  fails {
         },
     }
     let parsed: Option<std.json.Value> = try {
-        Option<std.json.Value>.Some(std.json.Value.parse_bytes(out)?)
+        Option<std.json.Value>.Some(std.json.Value.parse_bytes(out.view_of())?)
     } catch {
         _ => Option<std.json.Value>.None
     }
@@ -199,12 +589,10 @@ pub fn Builds.poll(mut b: Builds) -> EditJob needs { ba_bridge.Bridge }  fails {
     (updated)
 }
 
-pub fn Builds.cancel(mut b: Builds) -> () needs { ba_bridge.Bridge }  fails { RemoteEditError } {
+pub fn Builds.cancel(mut b: Builds) -> () fails { RemoteEditError } {
     if b.handle == 0u64 {
         return (())
     }
-    let payload = Vec.new<u8>()
-    payload.push_u64_le(b.handle)
-    let _ = engine_media(9u8, payload)?
+    cancel_build_job(b.handle)
     (())
 }

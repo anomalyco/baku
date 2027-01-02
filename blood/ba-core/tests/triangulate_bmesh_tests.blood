@@ -1,0 +1,2411 @@
+namespace ba_core.t_tri_bmesh
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn t_near(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn t_assert_near(a: f64, b: f64, tol: f64) {
+    assert (a - b).abs() <= tol
+}
+
+priv fn t_vec3_near(a: math.Vec3, b: math.Vec3, tol: f32) -> bool {
+    std.f32.abs(a.x - b.x) <= tol && std.f32.abs(a.y - b.y) <= tol && std.f32.abs(a.z - b.z) <= tol
+}
+
+priv fn t_vec2_near(a: math.Vec2, b: math.Vec2, tol: f32) -> bool {
+    std.f32.abs(a.x - b.x) <= tol && std.f32.abs(a.y - b.y) <= tol
+}
+
+priv fn t_linear_val(x: f32, y: f32) -> f32 {
+    2.0f32 * x + 3.0f32 * y
+}
+
+priv fn t_corner_val(x: f32, y: f32) -> f32 {
+    5.0f32 * x + 7.0f32 * y
+}
+
+priv fn t_u64_set(vals: [u64]) -> std.BTreeSet<u64> {
+    let s = std.BTreeSet.new<u64>()
+    for v in vals {
+        let _ = s.insert(v)
+    }
+    s
+}
+
+priv fn t_apply(mesh: ba_core.bmesh.Mesh, text: str) -> Result<ba_core.bmesh.Mesh, ba_core.Error> {
+    let ops = Vec.with_capacity<std.json.Value>(1u64)
+    ops.push(ba_core.j_parse(text)?)
+    ba_core.bmesh.Mesh.apply(mesh, ops)
+}
+
+priv fn t_apply_ops(mesh: ba_core.bmesh.Mesh, texts: [str]) -> Result<ba_core.bmesh.Mesh, ba_core.Error> {
+    let ops = Vec.with_capacity<std.json.Value>(texts.len())
+    for text in texts {
+        ops.push(ba_core.j_parse(text)?)
+    }
+    ba_core.bmesh.Mesh.apply(mesh, ops)
+}
+
+priv fn t_attr_float(e: ba_core.bmesh.AttrElem) -> f32 {
+    match e {
+        ba_core.bmesh.AttrElem.Float(v) => v,
+        _ => {
+            assert false
+            return 0.0f32
+        }
+    }
+}
+
+priv fn t_attr_int(e: ba_core.bmesh.AttrElem) -> i32 {
+    match e {
+        ba_core.bmesh.AttrElem.Int(v) => v,
+        _ => {
+            assert false
+            return 0i32
+        }
+    }
+}
+
+priv fn t_attr_float2(e: ba_core.bmesh.AttrElem) -> math.Vec2 {
+    match e {
+        ba_core.bmesh.AttrElem.Float2(v) => math.Vec2.new(v[0u64], v[1u64]),
+        _ => {
+            assert false
+            return math.Vec2.ZERO
+        }
+    }
+}
+
+priv fn t_attr_float3(e: ba_core.bmesh.AttrElem) -> math.Vec3 {
+    match e {
+        ba_core.bmesh.AttrElem.Float3(v) => math.Vec3.new(v[0u64], v[1u64], v[2u64]),
+        _ => {
+            assert false
+            return math.Vec3.ZERO
+        }
+    }
+}
+
+priv fn t_weight_of(row: [(u32, f32)], group: u32) -> f32 {
+    for pair in row {
+        if pair.0 == group {
+            return pair.1
+        }
+    }
+    0.0f32
+}
+
+priv fn t_total_weight(row: [(u32, f32)]) -> f32 {
+    let sum = 0.0f32
+    for pair in row {
+        sum = sum + pair.1
+    }
+    sum
+}
+
+// ---------------------------------------------------------------------------
+// Triangulation helpers and tests
+// ---------------------------------------------------------------------------
+
+priv fn t_tri_cross(pts: [[f32; 3]], tri: [u64; 3]) -> math.Vec3 {
+    let a = pts[tri[0u64]]
+    let b = pts[tri[1u64]]
+    let c = pts[tri[2u64]]
+    let va = math.Vec3.new(a[0u64], a[1u64], a[2u64])
+    let vb = math.Vec3.new(b[0u64], b[1u64], b[2u64])
+    let vc = math.Vec3.new(c[0u64], c[1u64], c[2u64])
+    math.Vec3.cross(vb.sub(va), vc.sub(va))
+}
+
+priv fn t_triang(n: u64, pts: [[f32; 3]], strict: bool) -> Result<Vec<[u64; 3]>, ba_core.Error> {
+    let out = Vec.new<[u64; 3]>()
+    let res: Result<(), ba_core.Error> = if strict {
+        ba_core.triangulate.checked_triangles(n, { i => pts[i] }, mut out)
+    } else {
+        ba_core.triangulate.triangles(n, { i => pts[i] }, mut out)
+    }
+    let _ = res?
+    return .Ok(out)
+}
+
+priv fn t_tri_area_sum(pts: [[f32; 3]], tris: [[u64; 3]]) -> f64 {
+    let total = 0.0f64
+    for tri in tris {
+        total = total + math.Vec3.length(t_tri_cross(pts, tri)).to_f64() * 0.5f64
+    }
+    total
+}
+
+priv fn t_tri_indices_valid(n: u64, tris: [[u64; 3]]) -> bool {
+    for tri in tris {
+        if !(tri[0u64] < n && tri[1u64] < n && tri[2u64] < n) {
+            return false
+        }
+        if tri[0u64] == tri[1u64] || tri[1u64] == tri[2u64] || tri[0u64] == tri[2u64] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn t_tri_winding_positive(pts: [[f32; 3]], tris: [[u64; 3]], normal: math.Vec3) -> bool {
+    for tri in tris {
+        if !(math.Vec3.dot(t_tri_cross(pts, tri), normal) > 0.0f32) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn t_poly_area2(pts: [[f32; 3]]) -> f64 {
+    let sum = 0.0f64
+    let i = 0u64
+    while i < pts.len() {
+        let j = (i + 1u64) % pts.len()
+        sum = sum + pts[i][0u64].to_f64() * pts[j][1u64].to_f64() - pts[i][1u64].to_f64() * pts[j][0u64].to_f64()
+        i = i + 1u64
+    }
+    sum.abs() * 0.5f64
+}
+
+priv fn t_poly_area3(pts: [[f32; 3]]) -> f64 {
+    let origin = math.Vec3.new(pts[0u64][0u64], pts[0u64][1u64], pts[0u64][2u64])
+    let acc = math.Vec3.ZERO
+    let i = 1u64
+    while i + 1u64 < pts.len() {
+        let a = math.Vec3.new(pts[i][0u64], pts[i][1u64], pts[i][2u64])
+        let b = math.Vec3.new(pts[i + 1u64][0u64], pts[i + 1u64][1u64], pts[i + 1u64][2u64])
+        acc = acc.add(math.Vec3.cross(a.sub(origin), b.sub(origin)))
+        i = i + 1u64
+    }
+    return math.Vec3.length(acc).to_f64() * 0.5f64
+}
+
+// ---------------------------------------------------------------------------
+// BMesh helpers and tests
+// ---------------------------------------------------------------------------
+
+priv fn t_face_uv_full(verts: [u64], material: u32, smooth: bool) -> ba_core.bmesh.Face {
+    let corners = Vec.with_capacity<ba_core.bmesh.Corner>(verts.len())
+    let i = 0u64
+    while i < verts.len() {
+        let uv = if i == 0u64 {
+            math.Vec2.new(0.0f32, 0.0f32)
+        } else if i == 1u64 {
+            math.Vec2.new(1.0f32, 0.0f32)
+        } else if i == 2u64 {
+            math.Vec2.new(1.0f32, 1.0f32)
+        } else {
+            math.Vec2.new(0.0f32, 1.0f32)
+        }
+        corners.push(ba_core.bmesh.Corner { vertex: verts[i], uv: uv })
+        i = i + 1u64
+    }
+    ba_core.bmesh.Face { corners: corners, material: material, smooth: smooth }
+}
+
+priv fn t_cube() -> ba_core.bmesh.Mesh {
+    let positions: Vec<math.Vec3> = [
+        math.Vec3.new(-1.0f32, -1.0f32, -1.0f32),
+        math.Vec3.new(1.0f32, -1.0f32, -1.0f32),
+        math.Vec3.new(1.0f32, 1.0f32, -1.0f32),
+        math.Vec3.new(-1.0f32, 1.0f32, -1.0f32),
+        math.Vec3.new(-1.0f32, -1.0f32, 1.0f32),
+        math.Vec3.new(1.0f32, -1.0f32, 1.0f32),
+        math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+        math.Vec3.new(-1.0f32, 1.0f32, 1.0f32),
+    ].to_vec()
+    let faces: Vec<ba_core.bmesh.Face> = [
+        ba_core.bmesh.Face.new([0u64, 3u64, 2u64, 1u64]),
+        ba_core.bmesh.Face.new([4u64, 5u64, 6u64, 7u64]),
+        ba_core.bmesh.Face.new([0u64, 1u64, 5u64, 4u64]),
+        ba_core.bmesh.Face.new([3u64, 7u64, 6u64, 2u64]),
+        ba_core.bmesh.Face.new([0u64, 4u64, 7u64, 3u64]),
+        ba_core.bmesh.Face.new([1u64, 2u64, 6u64, 5u64]),
+    ].to_vec()
+    let mesh = ba_core.bmesh.Mesh {
+        positions: positions
+        edges: Vec.new<[u64; 2]>()
+        faces: faces
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    let empty = std.BTreeSet.new<ba_core.U64Pair>()
+    mesh.rebuild(empty)
+    return mesh
+}
+
+priv fn t_cube_attrs() -> ba_core.bmesh.Mesh {
+    let positions: Vec<math.Vec3> = [
+        math.Vec3.new(-1.0f32, -1.0f32, -1.0f32),
+        math.Vec3.new(1.0f32, -1.0f32, -1.0f32),
+        math.Vec3.new(1.0f32, 1.0f32, -1.0f32),
+        math.Vec3.new(-1.0f32, 1.0f32, -1.0f32),
+        math.Vec3.new(-1.0f32, -1.0f32, 1.0f32),
+        math.Vec3.new(1.0f32, -1.0f32, 1.0f32),
+        math.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+        math.Vec3.new(-1.0f32, 1.0f32, 1.0f32),
+    ].to_vec()
+    let defs = Vec.with_capacity<[u64; 4]>(6u64)
+    defs.push([0u64, 3u64, 2u64, 1u64])
+    defs.push([4u64, 5u64, 6u64, 7u64])
+    defs.push([0u64, 1u64, 5u64, 4u64])
+    defs.push([3u64, 7u64, 6u64, 2u64])
+    defs.push([0u64, 4u64, 7u64, 3u64])
+    defs.push([1u64, 2u64, 6u64, 5u64])
+    let faces = Vec.with_capacity<ba_core.bmesh.Face>(6u64)
+    let fids = Vec.with_capacity<ba_core.bmesh.AttrElem>(6u64)
+    let crows = Vec.with_capacity<Vec<ba_core.bmesh.AttrElem>>(6u64)
+    let fi = 0u64
+    while fi < 6u64 {
+        let verts = defs[fi]
+        faces.push(t_face_uv_full(verts, 4u32, true))
+        fids.push(ba_core.bmesh.AttrElem.Int(100i32 + fi.to_i32()))
+        let row = Vec.with_capacity<ba_core.bmesh.AttrElem>(4u64)
+        for v in verts {
+            let p = positions[v]
+            row.push(ba_core.bmesh.AttrElem.Float(p.x + 2.0f32 * p.y + 3.0f32 * p.z))
+        }
+        crows.push(move row)
+        fi = fi + 1u64
+    }
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(8u64)
+    let kdeltas = Vec.with_capacity<math.Vec3>(8u64)
+    let vals = Vec.with_capacity<ba_core.bmesh.AttrElem>(8u64)
+    let normals = Vec.with_capacity<ba_core.bmesh.AttrElem>(8u64)
+    let i = 0u64
+    while i < 8u64 {
+        let p = positions[i]
+        let g0 = (p.x + 1.0f32) * 0.5f32
+        let wrow = Vec.with_capacity<(u32, f32)>(2u64)
+        wrow.push((0u32, g0))
+        wrow.push((1u32, 1.0f32 - g0))
+        weights.push(move wrow)
+        kdeltas.push(math.Vec3.new(p.x, p.y * 2.0f32, p.z * 3.0f32))
+        vals.push(ba_core.bmesh.AttrElem.Float(p.x + 2.0f32 * p.y + 3.0f32 * p.z))
+        let n = math.Vec3.normalize_or_zero(p)
+        normals.push(ba_core.bmesh.AttrElem.Float3([n.x, n.y, n.z]))
+        i = i + 1u64
+    }
+    let point_attrs = Vec.with_capacity<ba_core.bmesh.DomainAttr>(2u64)
+    point_attrs.push(ba_core.bmesh.DomainAttr { name: "val", data_type: 1i16, values: vals })
+    point_attrs.push(ba_core.bmesh.DomainAttr { name: "custom_normal", data_type: 0i16, values: normals })
+    let face_attrs = Vec.with_capacity<ba_core.bmesh.DomainAttr>(1u64)
+    face_attrs.push(ba_core.bmesh.DomainAttr { name: "fid", data_type: 1i16, values: fids })
+    let corner_attrs = Vec.with_capacity<ba_core.bmesh.CornerDomainAttr>(1u64)
+    corner_attrs.push(ba_core.bmesh.CornerDomainAttr {
+        name: "cval"
+        data_type: 1i16
+        default: ba_core.bmesh.AttrElem.Float(0.0f32)
+        values: crows
+    })
+    let shape_keys = Vec.with_capacity<ba_core.bmesh.ShapeKeyLayer>(2u64)
+    shape_keys.push(ba_core.bmesh.ShapeKeyLayer {
+        name: "Basis"
+        block_old: 0u64
+        is_basis: true
+        deltas: Vec.filled<math.Vec3>(8u64, math.Vec3.ZERO)
+    })
+    shape_keys.push(ba_core.bmesh.ShapeKeyLayer {
+        name: "Smile"
+        block_old: 1u64
+        is_basis: false
+        deltas: kdeltas
+    })
+    let names = Vec.with_capacity<str>(2u64)
+    names.push("g0")
+    names.push("g1")
+    let attrs = ba_core.bmesh.MeshAttrs {
+        vertex_group_names: names
+        vertex_weights: weights
+        shape_keys: shape_keys
+        point_attrs: point_attrs
+        edge_attrs: Vec.new<ba_core.bmesh.EdgeDomainAttr>()
+        face_attrs: face_attrs
+        corner_attrs: corner_attrs
+    }
+    let mesh = ba_core.bmesh.Mesh {
+        positions: positions
+        edges: Vec.new<[u64; 2]>()
+        faces: faces
+        attrs: attrs
+    }
+    let empty = std.BTreeSet.new<ba_core.U64Pair>()
+    mesh.rebuild(empty)
+    return mesh
+}
+
+priv fn t_quad_attrs() -> ba_core.bmesh.Mesh {
+    let positions: Vec<math.Vec3> = [
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 1.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    ].to_vec()
+    let face = t_face_uv_full([0u64, 1u64, 2u64, 3u64], 3u32, true)
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(4u64)
+    let deltas = Vec.with_capacity<math.Vec3>(4u64)
+    let vals = Vec.with_capacity<ba_core.bmesh.AttrElem>(4u64)
+    let normals = Vec.with_capacity<ba_core.bmesh.AttrElem>(4u64)
+    let cvals = Vec.with_capacity<ba_core.bmesh.AttrElem>(4u64)
+    let cuvs = Vec.with_capacity<ba_core.bmesh.AttrElem>(4u64)
+    let i = 0u64
+    while i < 4u64 {
+        let p = positions[i]
+        let wrow = Vec.with_capacity<(u32, f32)>(2u64)
+        wrow.push((0u32, p.x))
+        wrow.push((1u32, 1.0f32 - p.x))
+        weights.push(move wrow)
+        deltas.push(math.Vec3.new(2.0f32 * p.x, 3.0f32 * p.y, 1.0f32))
+        vals.push(ba_core.bmesh.AttrElem.Float(t_linear_val(p.x, p.y)))
+        let n = if i == 0u64 {
+            math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+        } else if i == 1u64 {
+            math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        } else if i == 2u64 {
+            math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+        } else {
+            math.Vec3.new(0.0f32, -1.0f32, 0.0f32)
+        }
+        normals.push(ba_core.bmesh.AttrElem.Float3([n.x, n.y, n.z]))
+        cvals.push(ba_core.bmesh.AttrElem.Float(t_corner_val(p.x, p.y)))
+        cuvs.push(ba_core.bmesh.AttrElem.Float2([p.x, p.y]))
+        i = i + 1u64
+    }
+    let cval_rows = Vec.with_capacity<Vec<ba_core.bmesh.AttrElem>>(1u64)
+    cval_rows.push(move cvals)
+    let cuv_rows = Vec.with_capacity<Vec<ba_core.bmesh.AttrElem>>(1u64)
+    cuv_rows.push(move cuvs)
+    let point_attrs = Vec.with_capacity<ba_core.bmesh.DomainAttr>(2u64)
+    point_attrs.push(ba_core.bmesh.DomainAttr { name: "val", data_type: 1i16, values: vals })
+    point_attrs.push(ba_core.bmesh.DomainAttr { name: "custom_normal", data_type: 0i16, values: normals })
+    let edge_vals = std.BTreeMap.new<ba_core.U64Pair, ba_core.bmesh.AttrElem>()
+    edge_vals.insert(ba_core.bmesh.key(0u64, 1u64), ba_core.bmesh.AttrElem.Int(42i32))
+    let edge_attrs = Vec.with_capacity<ba_core.bmesh.EdgeDomainAttr>(1u64)
+    edge_attrs.push(ba_core.bmesh.EdgeDomainAttr {
+        name: "eid"
+        data_type: 1i16
+        default: ba_core.bmesh.AttrElem.Int(-1i32)
+        values: edge_vals
+    })
+    let face_attrs = Vec.with_capacity<ba_core.bmesh.DomainAttr>(1u64)
+    face_attrs.push(ba_core.bmesh.DomainAttr {
+        name: "fid"
+        data_type: 1i16
+        values: [ba_core.bmesh.AttrElem.Int(7i32)].to_vec()
+    })
+    let corner_attrs = Vec.with_capacity<ba_core.bmesh.CornerDomainAttr>(2u64)
+    corner_attrs.push(ba_core.bmesh.CornerDomainAttr {
+        name: "cval"
+        data_type: 1i16
+        default: ba_core.bmesh.AttrElem.Float(0.0f32)
+        values: cval_rows
+    })
+    corner_attrs.push(ba_core.bmesh.CornerDomainAttr {
+        name: "cuv"
+        data_type: 2i16
+        default: ba_core.bmesh.AttrElem.Float2([0.0f32, 0.0f32])
+        values: cuv_rows
+    })
+    let shape_keys = Vec.with_capacity<ba_core.bmesh.ShapeKeyLayer>(2u64)
+    shape_keys.push(ba_core.bmesh.ShapeKeyLayer {
+        name: "Basis"
+        block_old: 0u64
+        is_basis: true
+        deltas: Vec.filled<math.Vec3>(4u64, math.Vec3.ZERO)
+    })
+    shape_keys.push(ba_core.bmesh.ShapeKeyLayer {
+        name: "Smile"
+        block_old: 1u64
+        is_basis: false
+        deltas: deltas
+    })
+    let names = Vec.with_capacity<str>(2u64)
+    names.push("g0")
+    names.push("g1")
+    let attrs = ba_core.bmesh.MeshAttrs {
+        vertex_group_names: names
+        vertex_weights: weights
+        shape_keys: shape_keys
+        point_attrs: point_attrs
+        edge_attrs: edge_attrs
+        face_attrs: face_attrs
+        corner_attrs: corner_attrs
+    }
+    let faces = Vec.with_capacity<ba_core.bmesh.Face>(1u64)
+    faces.push(move face)
+    let mesh = ba_core.bmesh.Mesh {
+        positions: positions
+        edges: Vec.new<[u64; 2]>()
+        faces: faces
+        attrs: attrs
+    }
+    let empty = std.BTreeSet.new<ba_core.U64Pair>()
+    mesh.rebuild(empty)
+    return mesh
+}
+
+priv fn t_euler(mesh: ba_core.bmesh.Mesh) -> i64 {
+    mesh.positions.len().to_i64() - mesh.edges.len().to_i64() + mesh.faces.len().to_i64()
+}
+
+priv fn t_total_area(mesh: ba_core.bmesh.Mesh) -> f64 {
+    let total = 0.0f64
+    for f in mesh.faces {
+        let a = ba_core.bmesh.Face.area(f, mesh.positions)
+        total = total + math.Vec3.length(a).to_f64() * 0.5f64
+    }
+    total
+}
+
+priv fn t_signed_volume(mesh: ba_core.bmesh.Mesh) -> f64 {
+    let total = 0.0f64
+    for f in mesh.faces {
+        let n = f.corners.len()
+        if n < 3u64 {
+            continue
+        }
+        let p0 = mesh.positions[f.corners[0u64].vertex]
+        let i = 1u64
+        while i + 1u64 < n {
+            let pa = mesh.positions[f.corners[i].vertex]
+            let pb = mesh.positions[f.corners[i + 1u64].vertex]
+            let term = math.Vec3.dot(p0, math.Vec3.cross(pa, pb))
+            total = total + term.to_f64() / 6.0f64
+            i = i + 1u64
+        }
+    }
+    total
+}
+
+priv fn t_face_normals_outward(mesh: ba_core.bmesh.Mesh) -> bool {
+    for f in mesh.faces {
+        let n = f.corners.len()
+        if n < 3u64 {
+            return false
+        }
+        let area = ba_core.bmesh.Face.area(f, mesh.positions)
+        if !(math.Vec3.length_sq(area) > 1e-8f32) {
+            return false
+        }
+        let normal = math.Vec3.normalize_or_zero(area)
+        let c = math.Vec3.ZERO
+        for corner in f.corners {
+            c = c.add(mesh.positions[corner.vertex])
+        }
+        let center = c.scale(1.0f32 / n.to_f32())
+        if !(math.Vec3.dot(normal, center) > 0.0f32) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn t_is_closed_manifold(mesh: ba_core.bmesh.Mesh) -> bool {
+    let undirected = std.BTreeMap.new<ba_core.U64Pair, u64>()
+    let directed = std.BTreeMap.new<ba_core.U64Pair, u64>()
+    for f in mesh.faces {
+        let n = f.corners.len()
+        if n < 3u64 {
+            return false
+        }
+        let i = 0u64
+        while i < n {
+            let a = f.corners[i].vertex
+            let b = f.corners[(i + 1u64) % n].vertex
+            let ku = ba_core.bmesh.key(a, b)
+            let prev = undirected.get_cloned(ku) ?? 0u64
+            undirected.insert(ku, prev + 1u64)
+            let kd = ba_core.U64Pair { a: a, b: b }
+            let prev_d = directed.get_cloned(kd) ?? 0u64
+            directed.insert(kd, prev_d + 1u64)
+            i = i + 1u64
+        }
+    }
+    for ent in undirected.entries_cloned() {
+        if ent.1 != 2u64 {
+            return false
+        }
+    }
+    for ent in directed.entries_cloned() {
+        if ent.1 != 1u64 {
+            return false
+        }
+    }
+    if mesh.edges.len() != undirected.len() {
+        return false
+    }
+    let ei = 0u64
+    while ei < mesh.edges.len() {
+        let e = mesh.edges[ei]
+        let k = ba_core.bmesh.key(e[0u64], e[1u64])
+        if !undirected.contains(k) {
+            return false
+        }
+        ei = ei + 1u64
+    }
+    true
+}
+
+priv fn t_is_consistently_oriented(mesh: ba_core.bmesh.Mesh) -> bool {
+    let undirected = std.BTreeMap.new<ba_core.U64Pair, u64>()
+    let directed = std.BTreeMap.new<ba_core.U64Pair, u64>()
+    for f in mesh.faces {
+        let n = f.corners.len()
+        if n < 3u64 {
+            return false
+        }
+        let i = 0u64
+        while i < n {
+            let a = f.corners[i].vertex
+            let b = f.corners[(i + 1u64) % n].vertex
+            let ku = ba_core.bmesh.key(a, b)
+            let prev = undirected.get_cloned(ku) ?? 0u64
+            undirected.insert(ku, prev + 1u64)
+            let kd = ba_core.U64Pair { a: a, b: b }
+            let prev_d = directed.get_cloned(kd) ?? 0u64
+            directed.insert(kd, prev_d + 1u64)
+            i = i + 1u64
+        }
+    }
+    for ent in undirected.entries_cloned() {
+        if !(ent.1 <= 2u64) {
+            return false
+        }
+    }
+    for ent in directed.entries_cloned() {
+        if ent.1 != 1u64 {
+            return false
+        }
+        let rev = ba_core.U64Pair { a: ent.0.b, b: ent.0.a }
+        if directed.contains(rev) {
+            let ku = ba_core.bmesh.key(ent.0.a, ent.0.b)
+            let c = undirected.get_cloned(ku) ?? 0u64
+            if c != 2u64 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn t_find_edge(mesh: ba_core.bmesh.Mesh, a: u64, b: u64) -> u64 {
+    let target = ba_core.bmesh.key(a, b)
+    let i = 0u64
+    while i < mesh.edges.len() {
+        let e = mesh.edges[i]
+        let k = ba_core.bmesh.key(e[0u64], e[1u64])
+        if k.a == target.a && k.b == target.b {
+            return i
+        }
+        i = i + 1u64
+    }
+    assert false
+    return 0u64
+}
+
+priv fn t_max_abs_coord(mesh: ba_core.bmesh.Mesh) -> f32 {
+    let m = 0.0f32
+    for p in mesh.positions {
+        let ax = std.f32.abs(p.x)
+        let ay = std.f32.abs(p.y)
+        let az = std.f32.abs(p.z)
+        if ax > m {
+            m = ax
+        }
+        if ay > m {
+            m = ay
+        }
+        if az > m {
+            m = az
+        }
+    }
+    m
+}
+
+priv fn t_max_pos_diff(a: ba_core.bmesh.Mesh, b: ba_core.bmesh.Mesh) -> f32 {
+    let m = 0.0f32
+    let n = if a.positions.len() < b.positions.len() {
+        a.positions.len()
+    } else {
+        b.positions.len()
+    }
+    let i = 0u64
+    while i < n {
+        let d = math.Vec3.distance(a.positions[i], b.positions[i])
+        if d > m {
+            m = d
+        }
+        i = i + 1u64
+    }
+    m
+}
+
+priv fn t_check_attrs_linear_impl(mesh: ba_core.bmesh.Mesh, copied_from_corners: bool) {
+    assert ba_core.bmesh.Mesh.validate(mesh).is_ok()
+    let npos = mesh.positions.len()
+    assert mesh.attrs.vertex_group_names.len() == 2u64
+    assert mesh.attrs.vertex_weights.len() == npos
+    assert mesh.attrs.shape_keys.len() == 2u64
+    assert mesh.attrs.point_attrs.len() == 2u64
+    assert mesh.attrs.face_attrs.len() == 1u64
+    assert mesh.attrs.corner_attrs.len() == 2u64
+    assert mesh.attrs.face_attrs[0u64].values.len() == mesh.faces.len()
+    let i = 0u64
+    while i < npos {
+        let p = mesh.positions[i]
+        // Inset copies point-domain data from the source quad corner while its
+        // corner-domain layers are tangentially interpolated.
+        let sp = if copied_from_corners {
+            math.Vec3.new(
+                if p.x > 0.5f32 { 1.0f32 } else { 0.0f32 },
+                if p.y > 0.5f32 { 1.0f32 } else { 0.0f32 },
+                0.0f32,
+            )
+        } else {
+            p
+        }
+        let val = t_attr_float(mesh.attrs.point_attrs[0u64].values[i])
+        assert std.f32.abs(val - t_linear_val(sp.x, sp.y)) <= 2e-3f32
+        let nrm = t_attr_float3(mesh.attrs.point_attrs[1u64].values[i])
+        assert std.f32.abs(nrm.length() - 1.0f32) <= 2e-3f32
+        let row = mesh.attrs.vertex_weights[i]
+        assert std.f32.abs(t_weight_of(row, 0u32) - sp.x) <= 3e-3f32
+        assert std.f32.abs(t_weight_of(row, 1u32) - (1.0f32 - sp.x)) <= 3e-3f32
+        assert std.f32.abs(t_total_weight(row) - 1.0f32) <= 3e-3f32
+        let basis = mesh.attrs.shape_keys[0u64].deltas[i]
+        assert t_vec3_near(basis, math.Vec3.ZERO, 1e-4f32)
+        let kd = mesh.attrs.shape_keys[1u64].deltas[i]
+        assert t_vec3_near(kd, math.Vec3.new(2.0f32 * sp.x, 3.0f32 * sp.y, 1.0f32), 3e-3f32)
+        i = i + 1u64
+    }
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        assert f.material == 3u32
+        assert f.smooth
+        assert t_attr_int(mesh.attrs.face_attrs[0u64].values[fi]) == 7i32
+        let ci = 0u64
+        while ci < f.corners.len() {
+            let c = f.corners[ci]
+            let p = mesh.positions[c.vertex]
+            assert t_vec2_near(c.uv, math.Vec2.new(p.x, p.y), 3e-3f32)
+            assert mesh.attrs.corner_attrs[0u64].values.len() == mesh.faces.len()
+            assert mesh.attrs.corner_attrs[1u64].values.len() == mesh.faces.len()
+            assert mesh.attrs.corner_attrs[0u64].values[fi].len() == f.corners.len()
+            assert mesh.attrs.corner_attrs[1u64].values[fi].len() == f.corners.len()
+            let cv = t_attr_float(mesh.attrs.corner_attrs[0u64].values[fi][ci])
+            assert std.f32.abs(cv - t_corner_val(p.x, p.y)) <= 4e-3f32
+            let cuv = t_attr_float2(mesh.attrs.corner_attrs[1u64].values[fi][ci])
+            assert t_vec2_near(cuv, math.Vec2.new(p.x, p.y), 4e-3f32)
+            ci = ci + 1u64
+        }
+    }
+}
+
+priv fn t_check_attrs_linear(mesh: ba_core.bmesh.Mesh) {
+    t_check_attrs_linear_impl(mesh, false)
+}
+
+priv fn t_check_cube_attrs(mesh: ba_core.bmesh.Mesh) {
+    assert ba_core.bmesh.Mesh.validate(mesh).is_ok()
+    let npos = mesh.positions.len()
+    assert mesh.attrs.vertex_group_names.len() == 2u64
+    assert mesh.attrs.vertex_weights.len() == npos
+    assert mesh.attrs.shape_keys.len() == 2u64
+    assert mesh.attrs.point_attrs.len() == 2u64
+    assert mesh.attrs.face_attrs.len() == 1u64
+    assert mesh.attrs.corner_attrs.len() == 1u64
+    assert mesh.attrs.face_attrs[0u64].values.len() == mesh.faces.len()
+    assert mesh.attrs.corner_attrs[0u64].values.len() == mesh.faces.len()
+    let i = 0u64
+    while i < npos {
+        let val = t_attr_float(mesh.attrs.point_attrs[0u64].values[i])
+        assert std.f32.is_finite(val) && std.f32.abs(val) <= 6.1f32
+        let nrm = t_attr_float3(mesh.attrs.point_attrs[1u64].values[i])
+        assert std.f32.abs(nrm.length() - 1.0f32) <= 3e-3f32
+        let row = mesh.attrs.vertex_weights[i]
+        let g0 = t_weight_of(row, 0u32)
+        let g1 = t_weight_of(row, 1u32)
+        assert g0 >= -1e-4f32 && g0 <= 1.0001f32 && g1 >= -1e-4f32 && g1 <= 1.0001f32
+        assert std.f32.abs(g0 + g1 - 1.0f32) <= 3e-3f32
+        let basis = mesh.attrs.shape_keys[0u64].deltas[i]
+        assert t_vec3_near(basis, math.Vec3.ZERO, 1e-4f32)
+        let kd = mesh.attrs.shape_keys[1u64].deltas[i]
+        assert std.f32.is_finite(kd.x) && std.f32.is_finite(kd.y) && std.f32.is_finite(kd.z)
+        assert std.f32.abs(kd.x) <= 1.1f32 && std.f32.abs(kd.y) <= 2.1f32 && std.f32.abs(kd.z) <= 3.1f32
+        i = i + 1u64
+    }
+    for fi in 0..mesh.faces.len() {
+        let f = mesh.faces[fi]
+        assert f.material == 4u32
+        assert f.smooth
+        let fid = t_attr_int(mesh.attrs.face_attrs[0u64].values[fi])
+        assert fid >= 100i32 && fid <= 105i32
+        assert mesh.attrs.corner_attrs[0u64].values[fi].len() == f.corners.len()
+        let ci = 0u64
+        while ci < f.corners.len() {
+            let c = f.corners[ci]
+            assert c.uv.x >= -0.001f32 && c.uv.x <= 1.001f32 && c.uv.y >= -0.001f32 && c.uv.y <= 1.001f32
+            let cv = t_attr_float(mesh.attrs.corner_attrs[0u64].values[fi][ci])
+            assert std.f32.is_finite(cv) && std.f32.abs(cv) <= 6.1f32
+            ci = ci + 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Triangulate tests
+// ---------------------------------------------------------------------------
+
+test "triangulate triangle convex quad winding and area" {
+    let tri_pts: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 3.0f32, 0.0f32],
+    ].to_vec()
+    let tri = t_triang(tri_pts.len(), tri_pts, false)?
+    assert tri.len() == 1u64
+    assert tri[0u64][0u64] == 0u64 && tri[0u64][1u64] == 1u64 && tri[0u64][2u64] == 2u64
+    assert t_near(t_tri_area_sum(tri_pts, tri), 3.0, 1e-6)
+    let flat_tri: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+    ].to_vec()
+    let flat_out = t_triang(3u64, flat_tri, false)?
+    assert flat_out.len() == 1u64
+    assert flat_out[0u64][0u64] == 0u64 && flat_out[0u64][1u64] == 1u64 && flat_out[0u64][2u64] == 2u64
+
+    let sq: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    ].to_vec()
+    let ccw = t_triang(sq.len(), sq, false)?
+    assert ccw.len() == 2u64
+    assert t_tri_indices_valid(4u64, ccw)
+    assert t_tri_winding_positive(sq, ccw, math.Vec3.Z)
+    assert t_near(t_tri_area_sum(sq, ccw), 1.0, 1e-6)
+    let strict = t_triang(sq.len(), sq, true)?
+    assert strict.len() == 2u64
+    assert t_tri_indices_valid(4u64, strict)
+    assert t_tri_winding_positive(sq, strict, math.Vec3.Z)
+    assert t_near(t_tri_area_sum(sq, strict), 1.0, 1e-6)
+
+    let cw: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+    ].to_vec()
+    let neg = t_triang(cw.len(), cw, false)?
+    assert neg.len() == 2u64
+    assert t_tri_indices_valid(4u64, neg)
+    assert t_tri_winding_positive(cw, neg, math.Vec3.new(0.0f32, 0.0f32, -1.0f32))
+    assert t_near(t_tri_area_sum(cw, neg), 1.0, 1e-6)
+
+    let small_out = Vec.new<[u64; 3]>()
+    assert ba_core.triangulate.triangles(2u64, { i => [i.to_f32(), 0.0f32, 0.0f32] }, mut small_out).is_err()
+    let small_out2 = Vec.new<[u64; 3]>()
+    assert ba_core.triangulate.checked_triangles(2u64, { i => [i.to_f32(), 0.0f32, 0.0f32] }, mut small_out2).is_err()
+}
+
+test "triangulate concave dart picks interior diagonal and conserves area" {
+    let dart: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.5f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 2.0f32, 0.0f32],
+    ].to_vec()
+    let tris = t_triang(dart.len(), dart, false)?
+    assert tris.len() == 2u64
+    assert t_tri_indices_valid(4u64, tris)
+    assert t_tri_winding_positive(dart, tris, math.Vec3.Z)
+    assert t_near(t_tri_area_sum(dart, tris), 1.5, 1e-6)
+    let tri_hit = (tris[0u64][0u64] == 1u64 && tris[0u64][2u64] == 3u64) ||
+        (tris[1u64][0u64] == 1u64 && tris[1u64][2u64] == 3u64)
+    assert tri_hit
+    let strict = t_triang(dart.len(), dart, true)?
+    assert strict.len() == 2u64
+    assert t_tri_indices_valid(4u64, strict)
+    assert t_tri_winding_positive(dart, strict, math.Vec3.Z)
+    assert t_near(t_tri_area_sum(dart, strict), 1.5, 1e-6)
+
+    let concave_ok: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32],
+        [0.5f32, 0.5f32, 0.0f32],
+        [0.0f32, 2.0f32, 0.0f32],
+    ].to_vec()
+    let ok_tris = t_triang(concave_ok.len(), concave_ok, true)?
+    assert ok_tris.len() == 2u64
+    assert t_tri_winding_positive(concave_ok, ok_tris, math.Vec3.Z)
+    assert t_near(t_tri_area_sum(concave_ok, ok_tris), 1.0, 1e-6)
+}
+
+test "triangulate L shape star tilted 3D and large polygon conserve area" {
+    let l_shape: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 1.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.0f32],
+        [1.0f32, 2.0f32, 0.0f32],
+        [0.0f32, 2.0f32, 0.0f32],
+    ].to_vec()
+    let l_tris = t_triang(l_shape.len(), l_shape, false)?
+    assert l_tris.len() == 4u64
+    assert t_tri_indices_valid(6u64, l_tris)
+    assert t_tri_winding_positive(l_shape, l_tris, math.Vec3.Z)
+    assert t_near(t_tri_area_sum(l_shape, l_tris), 3.0, 1e-5)
+    let l_strict = t_triang(l_shape.len(), l_shape, true)?
+    assert l_strict.len() == 4u64
+    assert t_tri_winding_positive(l_shape, l_strict, math.Vec3.Z)
+    assert t_near(t_tri_area_sum(l_shape, l_strict), 3.0, 1e-5)
+
+    let star = Vec.with_capacity<[f32; 3]>(10u64)
+    let si = 0u64
+    while si < 10u64 {
+        let ang = si.to_f32() * ba_core.PI_F32 * 2.0f32 / 10.0f32
+        let rad = if si % 2u64 == 0u64 { 2.0f32 } else { 0.8f32 }
+        star.push([std.f32.cos(ang) * rad, std.f32.sin(ang) * rad, 0.0f32])
+        si = si + 1u64
+    }
+    let star_area = t_poly_area2(star)
+    assert t_near(star_area, 8.0 * 0.58778525229, 1e-4)
+    let star_tris = t_triang(star.len(), star, false)?
+    assert star_tris.len() == 8u64
+    assert t_tri_indices_valid(10u64, star_tris)
+    assert t_tri_winding_positive(star, star_tris, math.Vec3.Z)
+    assert t_near(t_tri_area_sum(star, star_tris), star_area, 1e-4)
+    let star_strict = t_triang(star.len(), star, true)?
+    assert star_strict.len() == 8u64
+    assert t_tri_winding_positive(star, star_strict, math.Vec3.Z)
+    assert t_near(t_tri_area_sum(star, star_strict), star_area, 1e-4)
+
+    let tilted = Vec.with_capacity<[f32; 3]>(6u64)
+    let ti = 0u64
+    while ti < 6u64 {
+        let ang = ti.to_f32() * ba_core.PI_F32 * 2.0f32 / 6.0f32
+        let x = std.f32.cos(ang)
+        let y = std.f32.sin(ang)
+        tilted.push([x, y, 0.5f32 * x + 0.25f32 * y])
+        ti = ti + 1u64
+    }
+    let tilted_area = t_poly_area3(tilted)
+    let normal = math.Vec3.new(-0.5f32, -0.25f32, 1.0f32).normalize_or_zero()
+    let t_tris = t_triang(tilted.len(), tilted, false)?
+    assert t_tris.len() == 4u64
+    assert t_tri_indices_valid(6u64, t_tris)
+    assert t_tri_winding_positive(tilted, t_tris, normal)
+    assert t_near(t_tri_area_sum(tilted, t_tris), tilted_area, 1e-5)
+    let t_strict = t_triang(tilted.len(), tilted, true)?
+    assert t_tri_winding_positive(tilted, t_strict, normal)
+    assert t_near(t_tri_area_sum(tilted, t_strict), tilted_area, 1e-5)
+
+    let big = Vec.with_capacity<[f32; 3]>(200u64)
+    let bi = 0u64
+    while bi < 200u64 {
+        let ang = bi.to_f32() * ba_core.PI_F32 * 2.0f32 / 200.0f32
+        big.push([std.f32.cos(ang), std.f32.sin(ang), 0.0f32])
+        bi = bi + 1u64
+    }
+    let big_area = t_poly_area2(big)
+    let big_tris = t_triang(big.len(), big, false)?
+    assert big_tris.len() == 198u64
+    assert t_tri_indices_valid(200u64, big_tris)
+    assert t_tri_winding_positive(big, big_tris, math.Vec3.Z)
+    assert t_near(t_tri_area_sum(big, big_tris), big_area, 1e-5)
+    let big_strict = t_triang(big.len(), big, true)?
+    assert big_strict.len() == 198u64
+    assert t_tri_winding_positive(big, big_strict, math.Vec3.Z)
+    assert t_near(t_tri_area_sum(big, big_strict), big_area, 1e-5)
+}
+
+test "triangulate collinear degenerate and self-intersecting rules" {
+    let col_poly: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 2.0f32, 0.0f32],
+        [0.0f32, 2.0f32, 0.0f32],
+    ].to_vec()
+    let ct = t_triang(col_poly.len(), col_poly, false)?
+    assert ct.len() == 3u64
+    assert t_tri_indices_valid(5u64, ct)
+    assert t_tri_winding_positive(col_poly, ct, math.Vec3.Z)
+    assert t_near(t_tri_area_sum(col_poly, ct), 4.0, 1e-5)
+    let cts = t_triang(col_poly.len(), col_poly, true)?
+    assert cts.len() == 3u64
+    assert t_tri_indices_valid(5u64, cts)
+    assert t_tri_winding_positive(col_poly, cts, math.Vec3.Z)
+    assert t_near(t_tri_area_sum(col_poly, cts), 4.0, 1e-5)
+
+    let line: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32],
+        [3.0f32, 0.0f32, 0.0f32],
+    ].to_vec()
+    let flat = t_triang(line.len(), line, false)?
+    assert flat.len() == 2u64
+    assert t_tri_indices_valid(4u64, flat)
+    assert t_near(t_tri_area_sum(line, flat), 0.0, 1e-6)
+    assert t_triang(line.len(), line, true).is_err()
+    let col_tri: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32],
+    ].to_vec()
+    let ct3 = t_triang(col_tri.len(), col_tri, true)?
+    assert ct3.len() == 1u64
+
+    let bowtie: Vec<[f32; 3]> = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [3.0f32, 2.0f32, 0.0f32],
+        [0.0f32, 2.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32],
+    ].to_vec()
+    assert t_triang(bowtie.len(), bowtie, true).is_err()
+    let bow_loose = t_triang(bowtie.len(), bowtie, false)?
+    assert bow_loose.len() == 2u64
+    assert t_tri_indices_valid(4u64, bow_loose)
+
+    let pentagram: Vec<[f32; 3]> = [
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.951f32, -0.309f32, 0.0f32],
+        [-0.588f32, 0.809f32, 0.0f32],
+        [0.588f32, 0.809f32, 0.0f32],
+        [-0.951f32, -0.309f32, 0.0f32],
+    ].to_vec()
+    assert t_triang(pentagram.len(), pentagram, true).is_err()
+    let pent_loose = t_triang(pentagram.len(), pentagram, false)?
+    assert pent_loose.len() == 3u64
+    assert t_tri_indices_valid(5u64, pent_loose)
+}
+
+priv fn t_json(text: str) -> Result<std.json.Value, ba_core.Error> {
+    ba_core.j_parse(text)
+}
+
+// ---------------------------------------------------------------------------
+// BMesh tests
+// ---------------------------------------------------------------------------
+
+test "bmesh cube validate euler closed manifold volume area normals" {
+    let cube = t_cube()
+    assert ba_core.bmesh.Mesh.validate(cube).is_ok()
+    assert cube.positions.len() == 8u64
+    assert cube.edges.len() == 12u64
+    assert cube.faces.len() == 6u64
+    assert t_euler(cube) == 2i64
+    assert t_is_closed_manifold(cube)
+    assert t_face_normals_outward(cube)
+    t_assert_near(t_total_area(cube), 24.0, 1e-4)
+    t_assert_near(t_signed_volume(cube), 8.0, 1e-4)
+    let normals = ba_core.bmesh.Mesh.normals(cube)
+    assert normals.len() == 8u64
+    let i = 0u64
+    while i < 8u64 {
+        let p = cube.positions[i]
+        let expected = math.Vec3.normalize_or_zero(p)
+        assert t_vec3_near(normals[i], expected, 1e-3f32)
+        i = i + 1u64
+    }
+}
+
+test "bmesh validation rejects malformed geometry and edges" {
+    let good = ba_core.bmesh.Mesh {
+        positions: [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y].to_vec()
+        edges: [[0u64, 1u64]].to_vec()
+        faces: [ba_core.bmesh.Face.new([0u64, 1u64, 2u64])].to_vec()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    assert ba_core.bmesh.Mesh.validate(good).is_ok()
+
+    let short_face = ba_core.bmesh.Mesh {
+        positions: [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y].to_vec()
+        edges: Vec.new<[u64; 2]>()
+        faces: [ba_core.bmesh.Face.new([0u64, 1u64])].to_vec()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    assert ba_core.bmesh.Mesh.validate(short_face).is_err()
+
+    let dup_vert = ba_core.bmesh.Mesh {
+        positions: [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y].to_vec()
+        edges: Vec.new<[u64; 2]>()
+        faces: [ba_core.bmesh.Face.new([0u64, 0u64, 1u64])].to_vec()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    assert ba_core.bmesh.Mesh.validate(dup_vert).is_err()
+
+    let out_of_range = ba_core.bmesh.Mesh {
+        positions: [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y].to_vec()
+        edges: Vec.new<[u64; 2]>()
+        faces: [ba_core.bmesh.Face.new([0u64, 1u64, 5u64])].to_vec()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    assert ba_core.bmesh.Mesh.validate(out_of_range).is_err()
+
+    let nan_pos = ba_core.bmesh.Mesh {
+        positions: [math.Vec3.new(std.f32.NAN, 0.0f32, 0.0f32), math.Vec3.X, math.Vec3.Y].to_vec()
+        edges: Vec.new<[u64; 2]>()
+        faces: [ba_core.bmesh.Face.new([0u64, 1u64, 2u64])].to_vec()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    assert ba_core.bmesh.Mesh.validate(nan_pos).is_err()
+
+    let self_edge = ba_core.bmesh.Mesh {
+        positions: [math.Vec3.ZERO, math.Vec3.X].to_vec()
+        edges: [[0u64, 0u64]].to_vec()
+        faces: Vec.new<ba_core.bmesh.Face>()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    assert ba_core.bmesh.Mesh.validate(self_edge).is_err()
+
+    let dup_edge = ba_core.bmesh.Mesh {
+        positions: [math.Vec3.ZERO, math.Vec3.X].to_vec()
+        edges: [[0u64, 1u64], [1u64, 0u64]].to_vec()
+        faces: Vec.new<ba_core.bmesh.Face>()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    assert ba_core.bmesh.Mesh.validate(dup_edge).is_err()
+
+    let bad_edge = ba_core.bmesh.Mesh {
+        positions: [math.Vec3.ZERO, math.Vec3.X].to_vec()
+        edges: [[0u64, 2u64]].to_vec()
+        faces: Vec.new<ba_core.bmesh.Face>()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    assert ba_core.bmesh.Mesh.validate(bad_edge).is_err()
+
+    let bad_uv_corners = Vec.with_capacity<ba_core.bmesh.Corner>(3u64)
+    bad_uv_corners.push(ba_core.bmesh.Corner { vertex: 0u64, uv: math.Vec2.new(std.f32.NAN, 0.0f32) })
+    bad_uv_corners.push(ba_core.bmesh.Corner { vertex: 1u64, uv: math.Vec2.ZERO })
+    bad_uv_corners.push(ba_core.bmesh.Corner { vertex: 2u64, uv: math.Vec2.ZERO })
+    let bad_uv = ba_core.bmesh.Mesh {
+        positions: [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y].to_vec()
+        edges: Vec.new<[u64; 2]>()
+        faces: [ba_core.bmesh.Face { corners: bad_uv_corners, material: 0u32, smooth: false }].to_vec()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    assert ba_core.bmesh.Mesh.validate(bad_uv).is_err()
+}
+
+test "bmesh selection domains map downward and reject upward or out of range" {
+    let cube = t_cube()
+    let sel_face = cube.select(t_json("{\"selection\":{\"faces\":[1]}}")?, ba_core.bmesh.Domain.Face)?
+    assert sel_face.domain == ba_core.bmesh.Domain.Face
+    assert sel_face.ids.len() == 1u64 && sel_face.ids.contains(1u64)
+    let sel_edge = cube.select(t_json("{\"selection\":{\"faces\":[1]}}")?, ba_core.bmesh.Domain.Edge)?
+    assert sel_edge.domain == ba_core.bmesh.Domain.Edge
+    assert sel_edge.ids.len() == 4u64
+    let sel_vert = cube.select(t_json("{\"selection\":{\"faces\":[1]}}")?, ba_core.bmesh.Domain.Vert)?
+    assert sel_vert.domain == ba_core.bmesh.Domain.Vert
+    assert sel_vert.ids.len() == 4u64
+    let want = t_u64_set([4u64, 5u64, 6u64, 7u64])
+    let want_list = want.to_vec_cloned()
+    for v in want_list {
+        assert sel_vert.ids.contains(v)
+    }
+    let sel_all = cube.select(t_json("{}")?, ba_core.bmesh.Domain.Face)?
+    assert sel_all.ids.len() == 6u64
+    let sel_named_all = cube.select(t_json("{\"selection\":\"all\"}")?, ba_core.bmesh.Domain.Edge)?
+    assert sel_named_all.ids.len() == 12u64
+    assert cube.select(t_json("{\"selection\":{\"verts\":[0]}}")?, ba_core.bmesh.Domain.Face).is_err()
+    assert cube.select(t_json("{\"selection\":{\"faces\":[99]}}")?, ba_core.bmesh.Domain.Face).is_err()
+    assert cube.select(t_json("{\"selection\":{\"faces\":[-1]}}")?, ba_core.bmesh.Domain.Face).is_err()
+    assert cube.select(t_json("{\"selection\":{\"faces\":[1],\"verts\":[0]}}")?, ba_core.bmesh.Domain.Face).is_err()
+    assert cube.select(t_json("{\"selection\":{\"bogus\":[0]}}")?, ba_core.bmesh.Domain.Face).is_err()
+    assert cube.select(t_json("{\"selection\":{\"faces\":\"all\"}}")?, ba_core.bmesh.Domain.Face).is_err()
+    assert cube.select(t_json("{\"selection\":5}")?, ba_core.bmesh.Domain.Face).is_err()
+    let ex_sel = cube.select(t_json("{\"op\":\"extrude\",\"selection\":{\"verts\":[0]}}")?, ba_core.bmesh.Domain.Face)?
+    assert ex_sel.domain == ba_core.bmesh.Domain.Vert
+    assert ex_sel.ids.len() == 1u64 && ex_sel.ids.contains(0u64)
+}
+
+test "bmesh json helper parses vectors integers counts flags and seeds" {
+    let op = t_json("{\"a\":2.5,\"flag\":true,\"n\":2.0,\"seed\":42}")?
+    t_assert_near(ba_core.bmesh.number(op, "a", 0.0f32).to_f64(), 2.5, 1e-6)
+    t_assert_near(ba_core.bmesh.number(op, "missing", 3.0f32).to_f64(), 3.0, 1e-6)
+    assert ba_core.bmesh.flag(op, "flag", false)
+    assert !ba_core.bmesh.flag(op, "missing", false)
+    assert ba_core.bmesh.flag(op, "missing", true)
+    assert ba_core.bmesh.integer(std.json.Value.from_f64(2.0))? == 2i64
+    assert ba_core.bmesh.integer(std.json.Value.from_i64(-7i64))? == -7i64
+    assert ba_core.bmesh.integer(std.json.Value.from_f64(2.5)).is_err()
+    assert ba_core.bmesh.integer(std.json.Value.from_f64(std.f64.NAN)).is_err()
+    assert ba_core.bmesh.integer(t_json("\"text\"")?).is_err()
+    assert ba_core.bmesh.seed(op)? == 42u32
+    assert ba_core.bmesh.seed(t_json("{}")?)? == 0u32
+    assert ba_core.bmesh.seed(t_json("{\"seed\":\"bad\"}")?).is_err()
+    assert ba_core.bmesh.count(op, "n", 1u64, 5u64)? == 2u64
+    assert ba_core.bmesh.count(op, "missing", 2u64, 5u64)? == 2u64
+    assert ba_core.bmesh.count(t_json("{\"n\":6}")?, "n", 1u64, 5u64).is_err()
+    assert ba_core.bmesh.count(t_json("{\"n\":0}")?, "n", 1u64, 5u64).is_err()
+    assert ba_core.bmesh.count(t_json("{\"n\":2.5}")?, "n", 1u64, 5u64).is_err()
+    assert ba_core.bmesh.positive_count(op, "n", 1u64)? == 2u64
+    assert ba_core.bmesh.positive_count(t_json("{\"n\":0}")?, "n", 1u64).is_err()
+
+    let sv = t_json("{\"scale\":2.5}")?
+    assert t_vec3_near(ba_core.bmesh.vector(sv, "scale", math.Vec3.ZERO)?, math.Vec3.splat(2.5f32), 1e-6f32)
+    let lv = t_json("{\"v\":[1.0,2.0,3.0]}")?
+    assert t_vec3_near(ba_core.bmesh.vector(lv, "v", math.Vec3.ZERO)?, math.Vec3.new(1.0f32, 2.0f32, 3.0f32), 1e-6f32)
+    assert ba_core.bmesh.vector(t_json("{\"v\":[1,2]}")?, "v", math.Vec3.ZERO).is_err()
+    assert ba_core.bmesh.vector(t_json("{\"v\":[1,\"x\",3]}")?, "v", math.Vec3.ZERO).is_err()
+    assert ba_core.bmesh.vector(t_json("{\"scale\":\"two\"}")?, "scale", math.Vec3.ZERO).is_err()
+}
+
+test "bmesh subdivide quad grid preserves area euler and attributes" {
+    let g1 = t_apply(t_quad_attrs(), "{\"op\":\"subdivide\",\"cuts\":1}")?
+    assert g1.positions.len() == 9u64
+    assert g1.edges.len() == 12u64
+    assert g1.faces.len() == 4u64
+    assert t_euler(g1) == 1i64
+    assert t_is_consistently_oriented(g1)
+    t_assert_near(t_total_area(g1), 1.0, 1e-5)
+    assert g1.faces[0u64].corners.len() == 4u64
+    t_check_attrs_linear(g1)
+    let bottom_edges = 0u64
+    let ei = 0u64
+    while ei < g1.edges.len() {
+        let e = g1.edges[ei]
+        let p0 = g1.positions[e[0u64]]
+        let p1 = g1.positions[e[1u64]]
+        if std.f32.abs(p0.y) < 1e-4f32 && std.f32.abs(p1.y) < 1e-4f32 {
+            bottom_edges = bottom_edges + 1u64
+            let key = ba_core.bmesh.key(e[0u64], e[1u64])
+            let val = g1.attrs.edge_attrs[0u64].values.get_cloned(key)
+            assert val.is_some()
+            assert t_attr_int(val ?? ba_core.bmesh.AttrElem.Int(-1i32)) == 42i32
+        }
+        if std.f32.abs(p0.y - 1.0f32) < 1e-4f32 && std.f32.abs(p1.y - 1.0f32) < 1e-4f32 {
+            let key = ba_core.bmesh.key(e[0u64], e[1u64])
+            assert g1.attrs.edge_attrs[0u64].values.get_cloned(key).is_none()
+        }
+        ei = ei + 1u64
+    }
+    assert bottom_edges == 2u64
+
+    let g2 = t_apply(t_quad_attrs(), "{\"op\":\"subdivide\",\"cuts\":2}")?
+    assert g2.positions.len() == 16u64
+    assert g2.edges.len() == 24u64
+    assert g2.faces.len() == 9u64
+    assert t_euler(g2) == 1i64
+    t_assert_near(t_total_area(g2), 1.0, 1e-5)
+    t_check_attrs_linear(g2)
+    for f in g2.faces {
+        assert f.corners.len() == 4u64
+    }
+}
+
+test "bmesh subdivide fan grid toggle smoothing fractal and invalid cuts" {
+    let fan = t_apply(t_quad_attrs(), "{\"op\":\"subdivide\",\"cuts\":1,\"selection\":{\"edges\":[0]}}")?
+    assert fan.positions.len() == 6u64
+    assert fan.edges.len() == 10u64
+    assert fan.faces.len() == 5u64
+    assert t_euler(fan) == 1i64
+    assert t_is_consistently_oriented(fan)
+    t_assert_near(t_total_area(fan), 1.0, 1e-5)
+    t_check_attrs_linear(fan)
+    for f in fan.faces {
+        assert f.corners.len() == 3u64
+    }
+
+    let no_grid = t_apply(t_quad_attrs(), "{\"op\":\"subdivide\",\"cuts\":1,\"use_grid_fill\":false}")?
+    assert no_grid.positions.len() == 9u64
+    assert no_grid.edges.len() == 16u64
+    assert no_grid.faces.len() == 8u64
+    assert t_euler(no_grid) == 1i64
+    t_assert_near(t_total_area(no_grid), 1.0, 1e-5)
+    t_check_attrs_linear(no_grid)
+    for f in no_grid.faces {
+        assert f.corners.len() == 3u64
+    }
+
+    let base = t_apply(t_cube(), "{\"op\":\"subdivide\",\"cuts\":1}")?
+    assert base.positions.len() == 26u64
+    assert base.edges.len() == 48u64
+    assert base.faces.len() == 24u64
+    assert t_euler(base) == 2i64
+    assert t_is_closed_manifold(base)
+    t_assert_near(t_total_area(base), 24.0, 1e-4)
+
+    let smoothed = t_apply(t_cube(), "{\"op\":\"subdivide\",\"cuts\":1,\"smoothness\":1.0}")?
+    assert smoothed.positions.len() == 26u64
+    assert smoothed.faces.len() == 24u64
+    assert t_euler(smoothed) == 2i64
+    assert t_is_closed_manifold(smoothed)
+    let sm_area = t_total_area(smoothed)
+    t_assert_near(sm_area, 18.0, 1e-4)
+
+    let frac_text = "{\"op\":\"subdivide\",\"cuts\":1,\"fractal\":0.2,\"seed\":3}"
+    let frac = t_apply(t_cube(), frac_text)?
+    let frac2 = t_apply(t_cube(), frac_text)?
+    assert frac.positions.len() == 26u64
+    assert frac.faces.len() == 24u64
+    assert t_euler(frac) == 2i64
+    assert t_is_closed_manifold(frac)
+    assert t_max_pos_diff(base, frac) > 1e-3f32
+    assert t_max_pos_diff(frac, frac2) <= 1e-6f32
+
+    assert t_apply(t_quad_attrs(), "{\"op\":\"subdivide\",\"cuts\":0}").is_err()
+    assert t_apply(t_quad_attrs(), "{\"op\":\"subdivide\",\"cuts\":-1}").is_err()
+}
+
+test "bmesh bevel single cube edge segments preserve closed manifold bounds" {
+    let cube = t_cube()
+    let eid = t_find_edge(cube, 0u64, 4u64)
+    let texts = Vec.with_capacity<str>(3u64)
+    let segs: Vec<u64> = [1u64, 2u64, 3u64].to_vec()
+    for seg in segs {
+        texts.push("{\"op\":\"bevel\",\"selection\":{\"edges\":[${eid}]},\"offset\":0.2,\"segments\":${seg}}")
+    }
+    let counts = Vec.with_capacity<u64>(3u64)
+    for text in texts {
+        let bev = t_apply(cube, text)?
+        assert ba_core.bmesh.Mesh.validate(bev).is_ok()
+        assert t_is_closed_manifold(bev)
+        assert t_euler(bev) == 2i64
+        assert t_face_normals_outward(bev)
+        assert t_max_abs_coord(bev) <= 1.0001f32
+        assert bev.faces.len() > 6u64 && bev.positions.len() > 8u64
+        let vol = t_signed_volume(bev)
+        assert vol > 0.0 && vol < 8.0
+        counts.push(bev.positions.len())
+    }
+    assert counts[0u64] <= counts[1u64] && counts[1u64] <= counts[2u64] && counts[2u64] > counts[0u64]
+}
+
+test "bmesh bevel all edges attrs profile and clamp overlap" {
+    let bev_all = t_apply(t_cube_attrs(), "{\"op\":\"bevel\",\"offset\":0.2,\"segments\":2}")?
+    assert ba_core.bmesh.Mesh.validate(bev_all).is_ok()
+    assert t_is_closed_manifold(bev_all)
+    assert t_euler(bev_all) == 2i64
+    assert t_face_normals_outward(bev_all)
+    assert t_max_abs_coord(bev_all) <= 1.0001f32
+    assert bev_all.faces.len() > 6u64
+    let vol_all = t_signed_volume(bev_all)
+    assert vol_all > 0.0 && vol_all < 8.0
+    t_check_cube_attrs(bev_all)
+
+    let prof0 = t_apply(t_cube(), "{\"op\":\"bevel\",\"offset\":0.2,\"segments\":2,\"profile\":0.0}")?
+    let prof1 = t_apply(t_cube(), "{\"op\":\"bevel\",\"offset\":0.2,\"segments\":2,\"profile\":1.0}")?
+    let profm = t_apply(t_cube(), "{\"op\":\"bevel\",\"offset\":0.2,\"segments\":2,\"profile\":-1.0}")?
+    let prof2 = t_apply(t_cube(), "{\"op\":\"bevel\",\"offset\":0.2,\"segments\":2,\"profile\":2.0}")?
+    assert t_is_closed_manifold(prof0) && t_is_closed_manifold(prof1)
+    assert t_euler(prof0) == 2i64 && t_euler(prof1) == 2i64
+    let a0 = t_total_area(prof0)
+    let a1 = t_total_area(prof1)
+    assert (a0 - a1).abs() > 1e-3
+    t_assert_near(t_total_area(profm), a0, 1e-4)
+    t_assert_near(t_total_area(prof2), a1, 1e-4)
+
+    let cube = t_cube()
+    let eid = t_find_edge(cube, 0u64, 4u64)
+    let clamped = t_apply(cube, "{\"op\":\"bevel\",\"selection\":{\"edges\":[${eid}]},\"offset\":3.0,\"segments\":1,\"clamp_overlap\":true}")?
+    let unclamped = t_apply(cube, "{\"op\":\"bevel\",\"selection\":{\"edges\":[${eid}]},\"offset\":3.0,\"segments\":1,\"clamp_overlap\":false}")?
+    assert ba_core.bmesh.Mesh.validate(clamped).is_ok()
+    assert ba_core.bmesh.Mesh.validate(unclamped).is_ok()
+    assert t_is_closed_manifold(clamped) && t_is_closed_manifold(unclamped)
+    assert t_euler(clamped) == 2i64 && t_euler(unclamped) == 2i64
+    assert clamped.positions.len() == unclamped.positions.len()
+    assert clamped.faces.len() == unclamped.faces.len()
+    assert t_max_abs_coord(clamped) <= 1.0001f32
+    assert t_max_abs_coord(unclamped) > 1.5f32
+}
+
+test "bmesh bevel vertex zero offset and invalid params" {
+    let cube = t_cube()
+    let vbev = t_apply(cube, "{\"op\":\"bevel\",\"affect\":\"VERTICES\",\"selection\":{\"verts\":[0]},\"offset\":0.2,\"segments\":1}")?
+    assert ba_core.bmesh.Mesh.validate(vbev).is_ok()
+    assert t_is_closed_manifold(vbev)
+    assert t_euler(vbev) == 2i64
+    assert t_face_normals_outward(vbev)
+    assert t_max_abs_coord(vbev) <= 1.0001f32
+    assert vbev.faces.len() > 6u64
+    let vvol = t_signed_volume(vbev)
+    assert vvol > 0.0 && vvol < 8.0
+
+    let zero = t_apply(cube, "{\"op\":\"bevel\",\"selection\":{\"edges\":[0]},\"offset\":0}")?
+    assert zero.positions.len() == 8u64
+    assert zero.edges.len() == 12u64
+    assert zero.faces.len() == 6u64
+    assert t_euler(zero) == 2i64
+    t_assert_near(t_total_area(zero), 24.0, 1e-4)
+
+    assert t_apply(cube, "{\"op\":\"bevel\",\"offset\":-1}").is_err()
+    assert t_apply(cube, "{\"op\":\"bevel\",\"segments\":0}").is_err()
+    assert t_apply(cube, "{\"op\":\"bevel\",\"segments\":33}").is_err()
+    assert t_apply(cube, "{\"op\":\"bevel\",\"segments\":1.5}").is_err()
+    assert t_apply(cube, "{\"op\":\"bevel\",\"selection\":{\"edges\":[99]}}").is_err()
+}
+
+test "bmesh extrude single quad creates closed box and preserves attributes" {
+    let ex = t_apply(t_quad_attrs(), "{\"op\":\"extrude\",\"offset\":[0,0,1]}")?
+    assert ba_core.bmesh.Mesh.validate(ex).is_ok()
+    assert ex.positions.len() == 8u64
+    assert ex.edges.len() == 12u64
+    assert ex.faces.len() == 6u64
+    assert t_euler(ex) == 2i64
+    assert t_is_closed_manifold(ex)
+    t_assert_near(t_total_area(ex), 6.0, 1e-4)
+    t_assert_near(t_signed_volume(ex), 1.0, 1e-4)
+    t_check_attrs_linear(ex)
+    let zmax = 0.0f32
+    let zmin = 0.0f32
+    for p in ex.positions {
+        if p.z > zmax {
+            zmax = p.z
+        }
+        if p.z < zmin {
+            zmin = p.z
+        }
+    }
+    assert std.f32.abs(zmin) <= 1e-4f32 && std.f32.abs(zmax - 1.0f32) <= 1e-4f32
+}
+
+test "bmesh extrude cube top region edge and vertex" {
+    let ex_top = t_apply(t_cube(), "{\"op\":\"extrude\",\"selection\":{\"faces\":[1]},\"offset\":[0,0,0.5]}")?
+    assert ba_core.bmesh.Mesh.validate(ex_top).is_ok()
+    assert ex_top.positions.len() == 12u64
+    assert ex_top.edges.len() == 20u64
+    assert ex_top.faces.len() == 10u64
+    assert t_euler(ex_top) == 2i64
+    assert t_is_closed_manifold(ex_top)
+    assert t_face_normals_outward(ex_top)
+    t_assert_near(t_total_area(ex_top), 28.0, 1e-4)
+    t_assert_near(t_signed_volume(ex_top), 10.0, 1e-4)
+    t_assert_near(t_max_abs_coord(ex_top).to_f64(), 1.5, 1e-4)
+
+    let ex_region = t_apply(t_cube_attrs(), "{\"op\":\"extrude\",\"selection\":{\"faces\":[1,2]},\"offset\":[0,0.5,0.5]}")?
+    assert ba_core.bmesh.Mesh.validate(ex_region).is_ok()
+    assert ex_region.positions.len() == 14u64
+    assert ex_region.edges.len() == 24u64
+    assert ex_region.faces.len() == 12u64
+    assert t_euler(ex_region) == 2i64
+    assert t_is_closed_manifold(ex_region)
+    assert t_signed_volume(ex_region) > 8.0
+    t_check_cube_attrs(ex_region)
+
+    let edge_mesh = ba_core.bmesh.Mesh {
+        positions: [math.Vec3.ZERO, math.Vec3.X].to_vec()
+        edges: [[0u64, 1u64]].to_vec()
+        faces: Vec.new<ba_core.bmesh.Face>()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    let ex_edge = t_apply(edge_mesh, "{\"op\":\"extrude\",\"selection\":{\"edges\":[0]},\"offset\":[0,1,0]}")?
+    assert ba_core.bmesh.Mesh.validate(ex_edge).is_ok()
+    assert ex_edge.positions.len() == 4u64
+    assert ex_edge.edges.len() == 4u64
+    assert ex_edge.faces.len() == 1u64
+    let ef = ex_edge.faces[0u64]
+    assert ef.corners.len() == 4u64
+    let earea = ba_core.bmesh.Face.area(ef, ex_edge.positions)
+    t_assert_near(math.Vec3.length(earea).to_f64() * 0.5, 1.0, 1e-5)
+    assert earea.z > 1.99f32
+
+    let vertex_mesh = ba_core.bmesh.Mesh {
+        positions: [math.Vec3.ZERO].to_vec()
+        edges: Vec.new<[u64; 2]>()
+        faces: Vec.new<ba_core.bmesh.Face>()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    let ex_vert = t_apply(vertex_mesh, "{\"op\":\"extrude\",\"selection\":{\"verts\":[0]},\"offset\":[0,2,0]}")?
+    assert ba_core.bmesh.Mesh.validate(ex_vert).is_ok()
+    assert ex_vert.positions.len() == 2u64
+    assert ex_vert.edges.len() == 1u64
+    assert ex_vert.faces.is_empty()
+    let ve = ex_vert.edges[0u64]
+    t_assert_near(math.Vec3.distance(ex_vert.positions[ve[0u64]], ex_vert.positions[ve[1u64]]).to_f64(), 2.0, 1e-5)
+}
+
+test "bmesh inset quad thickness depth and attributes" {
+    let inset = t_apply(t_quad_attrs(), "{\"op\":\"inset\",\"thickness\":0.25}")?
+    assert ba_core.bmesh.Mesh.validate(inset).is_ok()
+    assert inset.positions.len() == 8u64
+    assert inset.edges.len() == 12u64
+    assert inset.faces.len() == 5u64
+    assert t_euler(inset) == 1i64
+    assert t_is_consistently_oriented(inset)
+    t_assert_near(t_total_area(inset), 1.0, 1e-4)
+    t_check_attrs_linear_impl(inset, true)
+    let inner = inset.faces[0u64]
+    let inner_area = ba_core.bmesh.Face.area(inner, inset.positions)
+    t_assert_near(math.Vec3.length(inner_area).to_f64() * 0.5, 0.25, 1e-4)
+    assert inner_area.z > 0.0f32
+    for c in inner.corners {
+        let p = inset.positions[c.vertex]
+        assert p.x > 0.249f32 && p.x < 0.751f32 && p.y > 0.249f32 && p.y < 0.751f32
+        assert std.f32.abs(p.z) < 1e-4f32
+    }
+
+    let inset_d = t_apply(t_quad_attrs(), "{\"op\":\"inset\",\"thickness\":0.25,\"depth\":0.1}")?
+    assert ba_core.bmesh.Mesh.validate(inset_d).is_ok()
+    assert inset_d.positions.len() == 8u64
+    assert inset_d.edges.len() == 12u64
+    assert inset_d.faces.len() == 5u64
+    assert t_euler(inset_d) == 1i64
+    t_check_attrs_linear_impl(inset_d, true)
+    let inner_d = inset_d.faces[0u64]
+    for c in inner_d.corners {
+        let p = inset_d.positions[c.vertex]
+        assert std.f32.abs(p.z - 0.1f32) < 1e-4f32
+    }
+    let slant = std.f32.sqrt(0.25f32 * 0.25f32 + 0.1f32 * 0.1f32)
+    let expected_area = 0.25f64 + 4.0f64 * 0.75f64 * slant.to_f64()
+    t_assert_near(t_total_area(inset_d), expected_area, 2e-3)
+}
+
+test "bmesh transform translate scale axis mask rotation and center" {
+    let moved = t_apply(t_cube(), "{\"op\":\"transform\",\"selection\":{\"verts\":[0,1]},\"translate\":[1,2,3]}")?
+    assert ba_core.bmesh.Mesh.validate(moved).is_ok()
+    assert t_vec3_near(moved.positions[0u64], math.Vec3.new(0.0f32, 1.0f32, 2.0f32), 1e-5f32)
+    assert t_vec3_near(moved.positions[1u64], math.Vec3.new(2.0f32, 1.0f32, 2.0f32), 1e-5f32)
+    assert t_vec3_near(moved.positions[2u64], math.Vec3.new(1.0f32, 1.0f32, -1.0f32), 1e-5f32)
+    assert t_vec3_near(moved.positions[7u64], math.Vec3.new(-1.0f32, 1.0f32, 1.0f32), 1e-5f32)
+
+    let scaled = t_apply(t_cube(), "{\"op\":\"scale_verts\",\"scale\":[2,3,4],\"axis_mask\":\"x\"}")?
+    assert ba_core.bmesh.Mesh.validate(scaled).is_ok()
+    assert t_vec3_near(scaled.positions[2u64], math.Vec3.new(2.0f32, 1.0f32, -1.0f32), 1e-5f32)
+    t_assert_near(t_signed_volume(scaled), 16.0, 1e-4)
+    t_assert_near(t_max_abs_coord(scaled).to_f64(), 2.0, 1e-4)
+
+    let uniform = t_apply(t_cube(), "{\"op\":\"transform\",\"scale\":2}")?
+    assert ba_core.bmesh.Mesh.validate(uniform).is_ok()
+    assert t_euler(uniform) == 2i64
+    t_assert_near(t_signed_volume(uniform), 64.0, 1e-3)
+    t_assert_near(t_total_area(uniform), 96.0, 1e-3)
+    t_assert_near(t_max_abs_coord(uniform).to_f64(), 2.0, 1e-4)
+
+    let line = ba_core.bmesh.Mesh {
+        positions: [math.Vec3.new(2.0f32, 0.0f32, 0.0f32), math.Vec3.new(3.0f32, 0.0f32, 0.0f32)].to_vec()
+        edges: [[0u64, 1u64]].to_vec()
+        faces: Vec.new<ba_core.bmesh.Face>()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    let rot = t_apply(line, "{\"op\":\"transform\",\"selection\":{\"verts\":[0]},\"center\":[1,0,0],\"rotate_degrees\":[0,0,90]}")?
+    assert ba_core.bmesh.Mesh.validate(rot).is_ok()
+    let q = math.Quat.from_euler(math.EulerRot.Zyx, ba_core.PI_F32 * 0.5f32, 0.0f32, 0.0f32)
+    let expected = math.Quat.mul_vec3(q, math.Vec3.new(1.0f32, 0.0f32, 0.0f32)).add(math.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+    assert t_vec3_near(rot.positions[0u64], expected, 1e-4f32)
+    t_assert_near(math.Vec3.distance(rot.positions[0u64], math.Vec3.new(1.0f32, 0.0f32, 0.0f32)).to_f64(), 1.0, 1e-4)
+    assert t_vec3_near(rot.positions[1u64], math.Vec3.new(3.0f32, 0.0f32, 0.0f32), 1e-5f32)
+}
+
+test "bmesh transform updates shape deltas and custom normals" {
+    let source = t_quad_attrs()
+    let tr = t_apply(source, "{\"op\":\"transform\",\"scale\":[2,3,1],\"rotate_degrees\":[0,0,90]}")?
+    assert ba_core.bmesh.Mesh.validate(tr).is_ok()
+    let q = math.Quat.from_euler(math.EulerRot.Zyx, ba_core.PI_F32 * 0.5f32, 0.0f32, 0.0f32)
+    let i = 0u64
+    while i < 4u64 {
+        let expected_pos = math.Quat.mul_vec3(q, math.Vec3.mul(source.positions[i], math.Vec3.new(2.0f32, 3.0f32, 1.0f32)))
+        assert t_vec3_near(tr.positions[i], expected_pos, 1e-4f32)
+        let orig_delta = source.attrs.shape_keys[1u64].deltas[i]
+        let expected_delta = math.Quat.mul_vec3(q, math.Vec3.mul(orig_delta, math.Vec3.new(2.0f32, 3.0f32, 1.0f32)))
+        assert t_vec3_near(tr.attrs.shape_keys[1u64].deltas[i], expected_delta, 1e-4f32)
+        assert t_vec3_near(tr.attrs.shape_keys[0u64].deltas[i], math.Vec3.ZERO, 1e-4f32)
+        let orig_n = t_attr_float3(source.attrs.point_attrs[1u64].values[i])
+        let inv_scale = math.Vec3.new(0.5f32, 1.0f32 / 3.0f32, 1.0f32)
+        let expected_n = math.Quat.mul_vec3(q, math.Vec3.normalize_or_zero(math.Vec3.mul(orig_n, inv_scale)))
+        let got_n = t_attr_float3(tr.attrs.point_attrs[1u64].values[i])
+        assert t_vec3_near(got_n, expected_n, 1e-4f32)
+        let val_orig = t_attr_float(source.attrs.point_attrs[0u64].values[i])
+        let val_got = t_attr_float(tr.attrs.point_attrs[0u64].values[i])
+        t_assert_near(val_got.to_f64(), val_orig.to_f64(), 1e-5)
+        let c0 = source.faces[0u64].corners[i]
+        let c1 = tr.faces[0u64].corners[i]
+        assert t_vec2_near(c0.uv, c1.uv, 1e-6f32)
+        i = i + 1u64
+    }
+}
+
+test "bmesh deform gaussian noise smooth and noise function invariants" {
+    let gmesh = ba_core.bmesh.Mesh {
+        positions: [
+            math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+        ].to_vec()
+        edges: Vec.new<[u64; 2]>()
+        faces: Vec.new<ba_core.bmesh.Face>()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    let gout = t_apply(gmesh, "{\"op\":\"gaussian_deform\",\"center\":[0,0,0],\"radius\":1.0,\"offset\":[0,0,2],\"along_normal\":false}")?
+    assert ba_core.bmesh.Mesh.validate(gout).is_ok()
+    let gi = 0u64
+    while gi < 3u64 {
+        let x = gi.to_f32()
+        let weight = std.f32.exp(0.0f32 - x * x)
+        t_assert_near(gout.positions[gi].z.to_f64(), (2.0f32 * weight).to_f64(), 1e-4)
+        t_assert_near(gout.positions[gi].x.to_f64(), x.to_f64(), 1e-5)
+        t_assert_near(gout.positions[gi].y.to_f64(), 0.0, 1e-5)
+        gi = gi + 1u64
+    }
+    assert t_apply(gmesh, "{\"op\":\"gaussian_deform\",\"radius\":0}").is_err()
+    assert t_apply(gmesh, "{\"op\":\"gaussian_deform\",\"radius\":-1}").is_err()
+
+    let orig: Vec<math.Vec3> = [
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    ].to_vec()
+    let nmesh = ba_core.bmesh.Mesh {
+        positions: orig.clone()
+        edges: Vec.new<[u64; 2]>()
+        faces: [ba_core.bmesh.Face.new([0u64, 1u64, 2u64])].to_vec()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    let nout = t_apply(nmesh, "{\"op\":\"noise_displace\",\"scale\":2.0,\"seed\":7,\"octaves\":2,\"strength\":0.5,\"direction\":[0,0,1],\"along_normal\":false}")?
+    assert ba_core.bmesh.Mesh.validate(nout).is_ok()
+    let ni = 0u64
+    while ni < 3u64 {
+        let p0 = nout.positions[ni]
+        let op = orig[ni]
+        let q0 = op.scale(2.0f32)
+        let n0 = ba_core.bmesh.noise(q0, 7u32)
+        let n1 = ba_core.bmesh.noise(q0.scale(2.0f32), 7u32)
+        let disp = (n0 * 1.0f32 + n1 * 0.5f32) / 1.5f32 * 0.5f32
+        t_assert_near(p0.x.to_f64(), op.x.to_f64(), 1e-5)
+        t_assert_near(p0.y.to_f64(), op.y.to_f64(), 1e-5)
+        t_assert_near(p0.z.to_f64(), (op.z + disp).to_f64(), 1e-4)
+        ni = ni + 1u64
+    }
+
+    let np = math.Vec3.new(0.3f32, 0.7f32, 0.1f32)
+    let nv = ba_core.bmesh.noise(np, 11u32)
+    assert std.f32.is_finite(nv) && std.f32.abs(nv) <= 1.0001f32
+    assert ba_core.bmesh.noise(np, 11u32) == nv
+    assert std.f32.abs(ba_core.bmesh.noise(np, 12u32) - nv) > 1e-5f32
+    let ns = 0u64
+    while ns < 16u64 {
+        let pp = math.Vec3.new(ns.to_f32() * 0.37f32, ns.to_f32() * -0.11f32, ns.to_f32() * 0.23f32)
+        let val = ba_core.bmesh.noise(pp, 5u32)
+        assert std.f32.is_finite(val) && std.f32.abs(val) <= 1.0001f32
+        ns = ns + 1u64
+    }
+
+    let star = ba_core.bmesh.Mesh {
+        positions: [
+            math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+            math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(-1.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+            math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+        ].to_vec()
+        edges: [[0u64, 1u64], [0u64, 2u64], [0u64, 3u64], [0u64, 4u64]].to_vec()
+        faces: Vec.new<ba_core.bmesh.Face>()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    let sm = t_apply(star, "{\"op\":\"smooth\",\"selection\":{\"verts\":[0]},\"factor\":0.5,\"iterations\":2}")?
+    assert ba_core.bmesh.Mesh.validate(sm).is_ok()
+    t_assert_near(sm.positions[0u64].z.to_f64(), 0.25, 1e-5)
+    t_assert_near(sm.positions[0u64].x.to_f64(), 0.0, 1e-5)
+    assert t_vec3_near(sm.positions[1u64], math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1e-5f32)
+    assert t_apply(star, "{\"op\":\"smooth\",\"factor\":0.5,\"iterations\":0}").is_err()
+    star.relax(t_u64_set([0u64]), 0.5f32, 1u64)
+    t_assert_near(star.positions[0u64].z.to_f64(), 0.5, 1e-5)
+}
+
+test "bmesh normals recompute closes orientation and rejects nonmanifold" {
+    let flipped = t_cube()
+    flipped.faces[0u64].corners.reverse()
+    let fixed = t_apply(flipped, "{\"op\":\"recalc_normals\"}")?
+    assert ba_core.bmesh.Mesh.validate(fixed).is_ok()
+    assert t_is_closed_manifold(fixed)
+    assert t_euler(fixed) == 2i64
+    assert t_face_normals_outward(fixed)
+    t_assert_near(t_signed_volume(fixed), 8.0, 1e-4)
+    let fnormals = ba_core.bmesh.Mesh.normals(fixed)
+    let i = 0u64
+    while i < 8u64 {
+        assert std.f32.abs(fnormals[i].length() - 1.0f32) <= 1e-3f32
+        assert math.Vec3.dot(fnormals[i], math.Vec3.normalize_or_zero(fixed.positions[i])) > 0.99f32
+        i = i + 1u64
+    }
+
+    let inverted = t_cube()
+    let fi = 0u64
+    while fi < 6u64 {
+        inverted.faces[fi].corners.reverse()
+        fi = fi + 1u64
+    }
+    let restored = t_apply(inverted, "{\"op\":\"recalc_normals\"}")?
+    assert t_is_closed_manifold(restored)
+    assert t_face_normals_outward(restored)
+    t_assert_near(t_signed_volume(restored), 8.0, 1e-4)
+}
+
+test "bmesh normals recalc open patch consistency and nonmanifold error" {
+    let open = ba_core.bmesh.Mesh {
+        positions: [
+            math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(1.0f32, 1.0f32, 0.0f32),
+            math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        ].to_vec()
+        edges: Vec.new<[u64; 2]>()
+        faces: [
+            ba_core.bmesh.Face.new([0u64, 1u64, 2u64]),
+            ba_core.bmesh.Face.new([0u64, 3u64, 2u64]),
+        ].to_vec()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    let fixed = t_apply(open, "{\"op\":\"recalc_normals\"}")?
+    assert ba_core.bmesh.Mesh.validate(fixed).is_ok()
+    assert t_is_consistently_oriented(fixed)
+    assert t_euler(fixed) == 1i64
+    t_assert_near(t_total_area(fixed), 1.0, 1e-5)
+    for f in fixed.faces {
+        let a = ba_core.bmesh.Face.area(f, fixed.positions)
+        assert a.z > 0.999f32
+    }
+
+    let nonmanifold = ba_core.bmesh.Mesh {
+        positions: [
+            math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+            math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+            math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+        ].to_vec()
+        edges: Vec.new<[u64; 2]>()
+        faces: [
+            ba_core.bmesh.Face.new([0u64, 1u64, 2u64]),
+            ba_core.bmesh.Face.new([0u64, 1u64, 3u64]),
+            ba_core.bmesh.Face.new([0u64, 1u64, 4u64]),
+        ].to_vec()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    assert ba_core.bmesh.Mesh.validate(nonmanifold).is_ok()
+    assert t_apply(nonmanifold, "{\"op\":\"recalc_normals\"}").is_err()
+}
+
+test "bmesh triangulate cube quad methods and concave ngon" {
+    let cube_tri = t_apply(t_cube(), "{\"op\":\"triangulate\"}")?
+    assert ba_core.bmesh.Mesh.validate(cube_tri).is_ok()
+    assert cube_tri.positions.len() == 8u64
+    assert cube_tri.edges.len() == 18u64
+    assert cube_tri.faces.len() == 12u64
+    assert t_euler(cube_tri) == 2i64
+    assert t_is_closed_manifold(cube_tri)
+    assert t_face_normals_outward(cube_tri)
+    t_assert_near(t_total_area(cube_tri), 24.0, 1e-4)
+    t_assert_near(t_signed_volume(cube_tri), 8.0, 1e-4)
+    for f in cube_tri.faces {
+        assert f.corners.len() == 3u64
+    }
+
+    let fixed = t_apply(t_quad_attrs(), "{\"op\":\"triangulate\",\"quad_method\":\"FIXED\"}")?
+    assert fixed.positions.len() == 4u64
+    assert fixed.edges.len() == 5u64
+    assert fixed.faces.len() == 2u64
+    assert t_euler(fixed) == 1i64
+    t_assert_near(t_total_area(fixed), 1.0, 1e-5)
+    t_check_attrs_linear(fixed)
+    assert fixed.faces[0u64].corners[0u64].vertex == 0u64
+    assert fixed.faces[0u64].corners[1u64].vertex == 1u64
+    assert fixed.faces[0u64].corners[2u64].vertex == 2u64
+    assert fixed.faces[1u64].corners[0u64].vertex == 0u64
+    assert fixed.faces[1u64].corners[1u64].vertex == 2u64
+    assert fixed.faces[1u64].corners[2u64].vertex == 3u64
+
+    let alt = t_apply(t_quad_attrs(), "{\"op\":\"triangulate\",\"quad_method\":\"ALTERNATE\"}")?
+    assert alt.faces.len() == 2u64
+    assert t_euler(alt) == 1i64
+    t_assert_near(t_total_area(alt), 1.0, 1e-5)
+    t_check_attrs_linear(alt)
+    assert alt.faces[0u64].corners[0u64].vertex == 0u64
+    assert alt.faces[0u64].corners[1u64].vertex == 1u64
+    assert alt.faces[0u64].corners[2u64].vertex == 3u64
+    assert alt.faces[1u64].corners[0u64].vertex == 1u64
+    assert alt.faces[1u64].corners[1u64].vertex == 2u64
+    assert alt.faces[1u64].corners[2u64].vertex == 3u64
+
+    let trap_pos: Vec<math.Vec3> = [
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 1.0f32, 0.0f32),
+        math.Vec3.new(0.2f32, 1.0f32, 0.0f32),
+    ].to_vec()
+    let trap = ba_core.bmesh.Mesh {
+        positions: trap_pos
+        edges: Vec.new<[u64; 2]>()
+        faces: [ba_core.bmesh.Face.new([0u64, 1u64, 2u64, 3u64])].to_vec()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    let short = t_apply(trap, "{\"op\":\"triangulate\",\"quad_method\":\"SHORT_EDGE\"}")?
+    let long = t_apply(trap, "{\"op\":\"triangulate\",\"quad_method\":\"LONG_EDGE\"}")?
+    assert short.faces[0u64].corners[2u64].vertex == 3u64
+    assert long.faces[0u64].corners[2u64].vertex == 2u64
+    t_assert_near(t_total_area(short), 0.9, 1e-5)
+    t_assert_near(t_total_area(long), 0.9, 1e-5)
+
+    let l_verts = Vec.with_capacity<ba_core.bmesh.Corner>(6u64)
+    let l_pts: Vec<[f32; 2]> = [
+        [0.0f32, 0.0f32], [2.0f32, 0.0f32], [2.0f32, 1.0f32],
+        [1.0f32, 1.0f32], [1.0f32, 2.0f32], [0.0f32, 2.0f32],
+    ].to_vec()
+    let li = 0u64
+    while li < 6u64 {
+        l_verts.push(ba_core.bmesh.Corner { vertex: li, uv: math.Vec2.new(l_pts[li][0u64], l_pts[li][1u64]) })
+        li = li + 1u64
+    }
+    let l_mesh = ba_core.bmesh.Mesh {
+        positions: [
+            math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(2.0f32, 1.0f32, 0.0f32),
+            math.Vec3.new(1.0f32, 1.0f32, 0.0f32),
+            math.Vec3.new(1.0f32, 2.0f32, 0.0f32),
+            math.Vec3.new(0.0f32, 2.0f32, 0.0f32),
+        ].to_vec()
+        edges: Vec.new<[u64; 2]>()
+        faces: [ba_core.bmesh.Face { corners: l_verts, material: 5u32, smooth: true }].to_vec()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    let l_ear = t_apply(l_mesh, "{\"op\":\"triangulate\",\"ngon_method\":\"EAR_CLIP\"}")?
+    assert l_ear.positions.len() == 6u64
+    assert l_ear.edges.len() == 9u64
+    assert l_ear.faces.len() == 4u64
+    assert t_euler(l_ear) == 1i64
+    t_assert_near(t_total_area(l_ear), 3.0, 1e-4)
+    for f in l_ear.faces {
+        assert f.corners.len() == 3u64
+        assert f.material == 5u32
+        assert f.smooth
+        let a = ba_core.bmesh.Face.area(f, l_ear.positions)
+        assert a.z > 0.0f32
+    }
+    let l_beauty = t_apply(l_mesh, "{\"op\":\"triangulate\"}")?
+    assert t_euler(l_beauty) == 1i64
+    t_assert_near(t_total_area(l_beauty), 3.0, 1e-4)
+    for f in l_beauty.faces {
+        assert f.corners.len() == 3u64
+        let a = ba_core.bmesh.Face.area(f, l_beauty.positions)
+        assert a.z > 0.0f32
+    }
+
+    let subset = t_apply(t_cube(), "{\"op\":\"triangulate\",\"selection\":{\"faces\":[0]}}")?
+    assert subset.positions.len() == 8u64
+    assert subset.faces.len() == 7u64
+    assert t_euler(subset) == 2i64
+    assert t_is_closed_manifold(subset)
+    assert subset.faces[0u64].corners.len() == 3u64
+    assert subset.faces[1u64].corners.len() == 3u64
+    let sfi = 2u64
+    while sfi < 7u64 {
+        assert subset.faces[sfi].corners.len() == 4u64
+        sfi = sfi + 1u64
+    }
+    t_assert_near(t_total_area(subset), 24.0, 1e-4)
+}
+
+priv fn t_attr_bool(e: ba_core.bmesh.AttrElem) -> bool {
+    match e {
+        ba_core.bmesh.AttrElem.Bool(v) => v,
+        _ => {
+            assert false
+            return false
+        }
+    }
+}
+
+priv fn t_attr_int2(e: ba_core.bmesh.AttrElem) -> [i32; 2] {
+    match e {
+        ba_core.bmesh.AttrElem.Int2(v) => v,
+        _ => {
+            assert false
+            return [0i32, 0i32]
+        }
+    }
+}
+
+priv fn t_attr_color_byte(e: ba_core.bmesh.AttrElem) -> [u8; 4] {
+    match e {
+        ba_core.bmesh.AttrElem.ColorByte(v) => v,
+        _ => {
+            assert false
+            return [0u8, 0u8, 0u8, 0u8]
+        }
+    }
+}
+
+test "bmesh weld merges duplicate shells blends attrs and drops degenerates" {
+    let positions: Vec<math.Vec3> = [
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 1.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 1.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    ].to_vec()
+    let faces: Vec<ba_core.bmesh.Face> = [
+        ba_core.bmesh.Face.new([0u64, 1u64, 2u64, 3u64]),
+        ba_core.bmesh.Face.new([4u64, 5u64, 6u64, 7u64]),
+    ].to_vec()
+    let names: Vec<str> = ["g0"].to_vec()
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(8u64)
+    let wi = 0u64
+    while wi < 8u64 {
+        let wrow = Vec.with_capacity<(u32, f32)>(1u64)
+        wrow.push((0u32, if wi < 4u64 { 1.0f32 } else { 0.0f32 }))
+        weights.push(move wrow)
+        wi = wi + 1u64
+    }
+    let shape_keys = Vec.with_capacity<ba_core.bmesh.ShapeKeyLayer>(1u64)
+    shape_keys.push(ba_core.bmesh.ShapeKeyLayer {
+        name: "K"
+        block_old: 0u64
+        is_basis: false
+        deltas: [
+            math.Vec3.ZERO,
+            math.Vec3.ZERO,
+            math.Vec3.ZERO,
+            math.Vec3.ZERO,
+            math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+        ].to_vec()
+    })
+    let point_attrs = Vec.with_capacity<ba_core.bmesh.DomainAttr>(1u64)
+    point_attrs.push(ba_core.bmesh.DomainAttr {
+        name: "val"
+        data_type: 1i16
+        values: [
+            ba_core.bmesh.AttrElem.Float(1.0f32),
+            ba_core.bmesh.AttrElem.Float(2.0f32),
+            ba_core.bmesh.AttrElem.Float(3.0f32),
+            ba_core.bmesh.AttrElem.Float(4.0f32),
+            ba_core.bmesh.AttrElem.Float(11.0f32),
+            ba_core.bmesh.AttrElem.Float(12.0f32),
+            ba_core.bmesh.AttrElem.Float(13.0f32),
+            ba_core.bmesh.AttrElem.Float(14.0f32),
+        ].to_vec()
+    })
+    let face_attrs = Vec.with_capacity<ba_core.bmesh.DomainAttr>(1u64)
+    face_attrs.push(ba_core.bmesh.DomainAttr {
+        name: "fid"
+        data_type: 1i16
+        values: [ba_core.bmesh.AttrElem.Int(1i32), ba_core.bmesh.AttrElem.Int(2i32)].to_vec()
+    })
+    let c0 = Vec.with_capacity<ba_core.bmesh.AttrElem>(4u64)
+    c0.push(ba_core.bmesh.AttrElem.Float(0.0f32))
+    c0.push(ba_core.bmesh.AttrElem.Float(1.0f32))
+    c0.push(ba_core.bmesh.AttrElem.Float(2.0f32))
+    c0.push(ba_core.bmesh.AttrElem.Float(3.0f32))
+    let c1 = Vec.with_capacity<ba_core.bmesh.AttrElem>(4u64)
+    c1.push(ba_core.bmesh.AttrElem.Float(4.0f32))
+    c1.push(ba_core.bmesh.AttrElem.Float(5.0f32))
+    c1.push(ba_core.bmesh.AttrElem.Float(6.0f32))
+    c1.push(ba_core.bmesh.AttrElem.Float(7.0f32))
+    let crows: Vec<Vec<ba_core.bmesh.AttrElem>> = [c0, c1].to_vec()
+    let corner_attrs = Vec.with_capacity<ba_core.bmesh.CornerDomainAttr>(1u64)
+    corner_attrs.push(ba_core.bmesh.CornerDomainAttr {
+        name: "c"
+        data_type: 1i16
+        default: ba_core.bmesh.AttrElem.Float(0.0f32)
+        values: crows
+    })
+    let attrs = ba_core.bmesh.MeshAttrs {
+        vertex_group_names: names
+        vertex_weights: weights
+        shape_keys: shape_keys
+        point_attrs: point_attrs
+        edge_attrs: Vec.new<ba_core.bmesh.EdgeDomainAttr>()
+        face_attrs: face_attrs
+        corner_attrs: corner_attrs
+    }
+    let shell = ba_core.bmesh.Mesh {
+        positions: positions.clone()
+        edges: Vec.new<[u64; 2]>()
+        faces: faces
+        attrs: attrs
+    }
+    let merged = t_apply(shell, "{\"op\":\"merge_by_distance\",\"distance\":0.01}")?
+    assert ba_core.bmesh.Mesh.validate(merged).is_ok()
+    assert merged.positions.len() == 4u64
+    assert merged.edges.len() == 4u64
+    assert merged.faces.len() == 1u64
+    assert t_euler(merged) == 1i64
+    t_assert_near(t_total_area(merged), 1.0, 1e-5)
+    let i = 0u64
+    while i < 4u64 {
+        let p = merged.positions[i]
+        assert t_vec3_near(p, positions[i], 1e-5f32)
+        let val = t_attr_float(merged.attrs.point_attrs[0u64].values[i])
+        t_assert_near(val.to_f64(), (6.0f32 + i.to_f32()).to_f64(), 1e-4)
+        let row = merged.attrs.vertex_weights[i]
+        t_assert_near(t_weight_of(row, 0u32).to_f64(), 0.5, 1e-4)
+        let d = merged.attrs.shape_keys[0u64].deltas[i]
+        assert t_vec3_near(d, math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 1e-4f32)
+        assert t_attr_float(merged.attrs.corner_attrs[0u64].values[0u64][i]) == i.to_f32()
+        i = i + 1u64
+    }
+    assert t_attr_int(merged.attrs.face_attrs[0u64].values[0u64]) == 1i32
+
+    let degen = ba_core.bmesh.Mesh {
+        positions: [
+            math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(0.001f32, 0.0f32, 0.0f32),
+            math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(3.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(2.0f32, 1.0f32, 0.0f32),
+        ].to_vec()
+        edges: Vec.new<[u64; 2]>()
+        faces: [
+            ba_core.bmesh.Face.new([0u64, 1u64, 2u64]),
+            ba_core.bmesh.Face.new([3u64, 4u64, 5u64]),
+        ].to_vec()
+        attrs: ba_core.bmesh.MeshAttrs {}
+    }
+    let fixed = t_apply(degen, "{\"op\":\"merge_by_distance\",\"distance\":0.01}")?
+    assert ba_core.bmesh.Mesh.validate(fixed).is_ok()
+    assert fixed.positions.len() == 3u64
+    assert fixed.edges.len() == 3u64
+    assert fixed.faces.len() == 1u64
+    t_assert_near(t_total_area(fixed), 0.5, 1e-4)
+    for p in fixed.positions {
+        assert p.x >= 1.99f32
+    }
+
+    let cube = t_cube()
+    assert t_apply(cube, "{\"op\":\"merge_by_distance\",\"distance\":0}").is_err()
+    assert t_apply(cube, "{\"op\":\"merge_by_distance\",\"distance\":-1}").is_err()
+}
+
+test "bmesh topology cleanup remove_unused loose and attribute compaction" {
+    let attrs = ba_core.bmesh.MeshAttrs {
+        vertex_group_names: Vec.new<str>()
+        vertex_weights: Vec.new<Vec<(u32, f32)>>()
+        shape_keys: Vec.new<ba_core.bmesh.ShapeKeyLayer>()
+        point_attrs: [ba_core.bmesh.DomainAttr {
+            name: "val"
+            data_type: 1i16
+            values: [
+                ba_core.bmesh.AttrElem.Int(10i32),
+                ba_core.bmesh.AttrElem.Int(20i32),
+                ba_core.bmesh.AttrElem.Int(30i32),
+                ba_core.bmesh.AttrElem.Int(40i32),
+            ].to_vec()
+        }].to_vec()
+        edge_attrs: Vec.new<ba_core.bmesh.EdgeDomainAttr>()
+        face_attrs: Vec.new<ba_core.bmesh.DomainAttr>()
+        corner_attrs: Vec.new<ba_core.bmesh.CornerDomainAttr>()
+    }
+    let mesh = ba_core.bmesh.Mesh {
+        positions: [
+            math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(3.0f32, 0.0f32, 0.0f32),
+        ].to_vec()
+        edges: [[0u64, 2u64]].to_vec()
+        faces: Vec.new<ba_core.bmesh.Face>()
+        attrs: attrs
+    }
+    let loose = mesh.loose()
+    assert loose.len() == 4u64
+    assert !loose[0u64] && loose[1u64] && !loose[2u64] && loose[3u64]
+    let keep = Vec.with_capacity<bool>(4u64)
+    keep.push(false)
+    keep.push(false)
+    keep.push(false)
+    keep.push(false)
+    mesh.remove_unused(move keep)
+    assert mesh.positions.len() == 2u64
+    assert mesh.edges.len() == 1u64
+    assert mesh.edges[0u64][0u64] == 0u64 && mesh.edges[0u64][1u64] == 1u64
+    assert t_vec3_near(mesh.positions[0u64], math.Vec3.ZERO, 1e-6f32)
+    t_assert_near(mesh.positions[1u64].x.to_f64(), 2.0, 1e-6)
+    assert mesh.attrs.point_attrs[0u64].values.len() == 2u64
+    assert t_attr_int(mesh.attrs.point_attrs[0u64].values[0u64]) == 10i32
+    assert t_attr_int(mesh.attrs.point_attrs[0u64].values[1u64]) == 30i32
+
+    let attrs2 = ba_core.bmesh.MeshAttrs {
+        vertex_group_names: Vec.new<str>()
+        vertex_weights: Vec.new<Vec<(u32, f32)>>()
+        shape_keys: Vec.new<ba_core.bmesh.ShapeKeyLayer>()
+        point_attrs: [ba_core.bmesh.DomainAttr {
+            name: "val"
+            data_type: 1i16
+            values: [
+                ba_core.bmesh.AttrElem.Int(10i32),
+                ba_core.bmesh.AttrElem.Int(20i32),
+                ba_core.bmesh.AttrElem.Int(30i32),
+                ba_core.bmesh.AttrElem.Int(40i32),
+            ].to_vec()
+        }].to_vec()
+        edge_attrs: Vec.new<ba_core.bmesh.EdgeDomainAttr>()
+        face_attrs: Vec.new<ba_core.bmesh.DomainAttr>()
+        corner_attrs: Vec.new<ba_core.bmesh.CornerDomainAttr>()
+    }
+    let mesh2 = ba_core.bmesh.Mesh {
+        positions: [
+            math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(3.0f32, 0.0f32, 0.0f32),
+        ].to_vec()
+        edges: [[0u64, 2u64]].to_vec()
+        faces: Vec.new<ba_core.bmesh.Face>()
+        attrs: attrs2
+    }
+    let keep2 = Vec.with_capacity<bool>(4u64)
+    keep2.push(false)
+    keep2.push(true)
+    keep2.push(false)
+    keep2.push(false)
+    mesh2.remove_unused(move keep2)
+    assert mesh2.positions.len() == 3u64
+    t_assert_near(mesh2.positions[1u64].x.to_f64(), 1.0, 1e-6)
+    assert mesh2.edges[0u64][0u64] == 0u64 && mesh2.edges[0u64][1u64] == 2u64
+    assert mesh2.attrs.point_attrs[0u64].values.len() == 3u64
+    assert t_attr_int(mesh2.attrs.point_attrs[0u64].values[1u64]) == 20i32
+}
+
+test "bmesh attribute elem lerp bary and tangent step" {
+    let lf = ba_core.bmesh.AttrElem.lerp(
+        ba_core.bmesh.AttrElem.Float(1.0f32),
+        ba_core.bmesh.AttrElem.Float(5.0f32),
+        0.25f32,
+        false,
+    )
+    t_assert_near(t_attr_float(lf).to_f64(), 2.0, 1e-6)
+    let lb0 = ba_core.bmesh.AttrElem.lerp(
+        ba_core.bmesh.AttrElem.Bool(true),
+        ba_core.bmesh.AttrElem.Bool(false),
+        0.4f32,
+        false,
+    )
+    assert t_attr_bool(lb0)
+    let lb1 = ba_core.bmesh.AttrElem.lerp(
+        ba_core.bmesh.AttrElem.Bool(true),
+        ba_core.bmesh.AttrElem.Bool(false),
+        0.5f32,
+        false,
+    )
+    assert !t_attr_bool(lb1)
+    let li = ba_core.bmesh.AttrElem.lerp(
+        ba_core.bmesh.AttrElem.Int(2i32),
+        ba_core.bmesh.AttrElem.Int(8i32),
+        0.1f32,
+        false,
+    )
+    assert t_attr_int(li) == 3i32
+    let li2 = ba_core.bmesh.AttrElem.lerp(
+        ba_core.bmesh.AttrElem.Int2([1i32, 2i32]),
+        ba_core.bmesh.AttrElem.Int2([5i32, 6i32]),
+        0.5f32,
+        false,
+    )
+    let i2 = t_attr_int2(li2)
+    assert i2[0u64] == 3i32 && i2[1u64] == 4i32
+    let lf2 = ba_core.bmesh.AttrElem.lerp(
+        ba_core.bmesh.AttrElem.Float2([1.0f32, 2.0f32]),
+        ba_core.bmesh.AttrElem.Float2([3.0f32, 6.0f32]),
+        0.5f32,
+        false,
+    )
+    assert t_vec2_near(t_attr_float2(lf2), math.Vec2.new(2.0f32, 4.0f32), 1e-6f32)
+    let lv_non = ba_core.bmesh.AttrElem.lerp(
+        ba_core.bmesh.AttrElem.Float3([1.0f32, 0.0f32, 0.0f32]),
+        ba_core.bmesh.AttrElem.Float3([0.0f32, 1.0f32, 0.0f32]),
+        0.5f32,
+        false,
+    )
+    assert t_vec3_near(t_attr_float3(lv_non), math.Vec3.new(0.5f32, 0.5f32, 0.0f32), 1e-6f32)
+    let lv_norm = ba_core.bmesh.AttrElem.lerp(
+        ba_core.bmesh.AttrElem.Float3([1.0f32, 0.0f32, 0.0f32]),
+        ba_core.bmesh.AttrElem.Float3([0.0f32, 1.0f32, 0.0f32]),
+        0.5f32,
+        true,
+    )
+    let nv = t_attr_float3(lv_norm)
+    t_assert_near(nv.length().to_f64(), 1.0, 1e-6)
+    t_assert_near(nv.x.to_f64(), nv.y.to_f64(), 1e-6)
+    let lc = ba_core.bmesh.AttrElem.lerp(
+        ba_core.bmesh.AttrElem.ColorByte([0u8, 0u8, 0u8, 255u8]),
+        ba_core.bmesh.AttrElem.ColorByte([255u8, 255u8, 255u8, 255u8]),
+        0.25f32,
+        false,
+    )
+    let cb = t_attr_color_byte(lc)
+    assert cb[0u64] == 64u8 && cb[1u64] == 64u8 && cb[2u64] == 64u8 && cb[3u64] == 255u8
+    let mixed = ba_core.bmesh.AttrElem.lerp(
+        ba_core.bmesh.AttrElem.Int(5i32),
+        ba_core.bmesh.AttrElem.Float(2.0f32),
+        0.5f32,
+        false,
+    )
+    assert t_attr_int(mixed) == 5i32
+
+    let empty = Vec.new<(ba_core.bmesh.AttrElem, f32)>()
+    assert ba_core.bmesh.AttrElem.bary(empty, false).is_none()
+    let items = Vec.with_capacity<(ba_core.bmesh.AttrElem, f32)>(2u64)
+    items.push((ba_core.bmesh.AttrElem.Float(10.0f32), 1.0f32))
+    items.push((ba_core.bmesh.AttrElem.Float(20.0f32), 3.0f32))
+    let bf = ba_core.bmesh.AttrElem.bary(items, false) ?? ba_core.bmesh.AttrElem.Float(0.0f32)
+    t_assert_near(t_attr_float(bf).to_f64(), 17.5, 1e-5)
+    let bitems = Vec.with_capacity<(ba_core.bmesh.AttrElem, f32)>(2u64)
+    bitems.push((ba_core.bmesh.AttrElem.Bool(true), 1.0f32))
+    bitems.push((ba_core.bmesh.AttrElem.Bool(false), 2.0f32))
+    let bb = ba_core.bmesh.AttrElem.bary(bitems, false) ?? ba_core.bmesh.AttrElem.Bool(true)
+    assert !t_attr_bool(bb)
+    let iitems = Vec.with_capacity<(ba_core.bmesh.AttrElem, f32)>(2u64)
+    iitems.push((ba_core.bmesh.AttrElem.Int(1i32), 1.0f32))
+    iitems.push((ba_core.bmesh.AttrElem.Int(2i32), 2.0f32))
+    assert t_attr_int(ba_core.bmesh.AttrElem.bary(iitems, false) ?? ba_core.bmesh.AttrElem.Int(0i32)) == 2i32
+    let i2items = Vec.with_capacity<(ba_core.bmesh.AttrElem, f32)>(2u64)
+    i2items.push((ba_core.bmesh.AttrElem.Int2([1i32, 2i32]), 1.0f32))
+    i2items.push((ba_core.bmesh.AttrElem.Int2([3i32, 6i32]), 2.0f32))
+    let bi2 = t_attr_int2(ba_core.bmesh.AttrElem.bary(i2items, false) ?? ba_core.bmesh.AttrElem.Int2([0i32, 0i32]))
+    assert bi2[0u64] == 2i32 && bi2[1u64] == 5i32
+    let nitems = Vec.with_capacity<(ba_core.bmesh.AttrElem, f32)>(2u64)
+    nitems.push((ba_core.bmesh.AttrElem.Float3([1.0f32, 0.0f32, 0.0f32]), 1.0f32))
+    nitems.push((ba_core.bmesh.AttrElem.Float3([0.0f32, 1.0f32, 0.0f32]), 1.0f32))
+    let bn = t_attr_float3(ba_core.bmesh.AttrElem.bary(nitems, true) ?? ba_core.bmesh.AttrElem.Float3([0.0f32, 0.0f32, 1.0f32]))
+    t_assert_near(bn.length().to_f64(), 1.0, 1e-6)
+    t_assert_near(bn.x.to_f64(), bn.y.to_f64(), 1e-6)
+    let fallback_items = Vec.with_capacity<(ba_core.bmesh.AttrElem, f32)>(2u64)
+    fallback_items.push((ba_core.bmesh.AttrElem.Int8(7i8), 1.0f32))
+    fallback_items.push((ba_core.bmesh.AttrElem.Int8(9i8), 1.0f32))
+    match ba_core.bmesh.AttrElem.bary(fallback_items, false) {
+        .Some(ba_core.bmesh.AttrElem.Int8(v)) => {
+            assert v == 7i8
+        }
+        _ => {
+            assert false
+        }
+    }
+    let zero_items = Vec.with_capacity<(ba_core.bmesh.AttrElem, f32)>(2u64)
+    zero_items.push((ba_core.bmesh.AttrElem.Float(7.0f32), 0.0f32))
+    zero_items.push((ba_core.bmesh.AttrElem.Float(9.0f32), 0.0f32))
+    let bz = ba_core.bmesh.AttrElem.bary(zero_items, false) ?? ba_core.bmesh.AttrElem.Float(0.0f32)
+    t_assert_near(t_attr_float(bz).to_f64(), 7.0, 1e-6)
+
+    let ts = ba_core.bmesh.AttrElem.tangent_step(
+        ba_core.bmesh.AttrElem.Float(2.0f32),
+        ba_core.bmesh.AttrElem.Float(10.0f32),
+        ba_core.bmesh.AttrElem.Float(6.0f32),
+        0.25f32,
+        0.5f32,
+        false,
+    )
+    t_assert_near(t_attr_float(ts).to_f64(), 6.0, 1e-6)
+    let ts_n = ba_core.bmesh.AttrElem.tangent_step(
+        ba_core.bmesh.AttrElem.Float3([0.0f32, 0.0f32, 1.0f32]),
+        ba_core.bmesh.AttrElem.Float3([1.0f32, 0.0f32, 0.0f32]),
+        ba_core.bmesh.AttrElem.Float3([0.0f32, 1.0f32, 0.0f32]),
+        0.5f32,
+        0.5f32,
+        true,
+    )
+    let tsn = t_attr_float3(ts_n)
+    t_assert_near(tsn.length().to_f64(), 1.0, 1e-6)
+    t_assert_near(tsn.x.to_f64(), tsn.y.to_f64(), 1e-6)
+    assert tsn.z >= -1e-6f32
+    let ts_cb = ba_core.bmesh.AttrElem.tangent_step(
+        ba_core.bmesh.AttrElem.ColorByte([0u8, 0u8, 0u8, 255u8]),
+        ba_core.bmesh.AttrElem.ColorByte([100u8, 0u8, 0u8, 255u8]),
+        ba_core.bmesh.AttrElem.ColorByte([0u8, 100u8, 0u8, 255u8]),
+        0.5f32,
+        0.5f32,
+        false,
+    )
+    let tcb = t_attr_color_byte(ts_cb)
+    assert tcb[0u64] == 50u8 && tcb[1u64] == 50u8 && tcb[2u64] == 0u8 && tcb[3u64] == 255u8
+}
+
+test "bmesh mesh attrs weights vertex pushes compact and corner capture" {
+    let all: Vec<Vec<(u32, f32)>> = [
+        [(0u32, 1.0f32), (1u32, 0.5f32)].to_vec(),
+        [(1u32, 0.5f32), (2u32, 1.0f32)].to_vec(),
+    ].to_vec()
+    let out = ba_core.bmesh.blend_weights([(0u64, 1.0f32), (1u64, 1.0f32)], all)
+    assert out.len() == 3u64
+    assert out[0u64].0 == 0u32 && out[1u64].0 == 1u32 && out[2u64].0 == 2u32
+    t_assert_near(out[0u64].1.to_f64(), 0.5, 1e-6)
+    t_assert_near(out[1u64].1.to_f64(), 0.5, 1e-6)
+    t_assert_near(out[2u64].1.to_f64(), 0.5, 1e-6)
+    let zero = ba_core.bmesh.blend_weights([(1u64, 0.0f32)], all)
+    assert zero.len() == 2u64
+    assert zero[0u64].0 == 1u32 && zero[1u64].0 == 2u32
+    t_assert_near(zero[0u64].1.to_f64(), 0.5, 1e-6)
+    t_assert_near(zero[1u64].1.to_f64(), 1.0, 1e-6)
+    assert ba_core.bmesh.MeshAttrs.is_empty(ba_core.bmesh.MeshAttrs {})
+
+    let shape_keys = Vec.with_capacity<ba_core.bmesh.ShapeKeyLayer>(1u64)
+    shape_keys.push(ba_core.bmesh.ShapeKeyLayer {
+        name: "K"
+        block_old: 0u64
+        is_basis: false
+        deltas: [
+            math.Vec3.ZERO,
+            math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        ].to_vec()
+    })
+    let point_attrs = Vec.with_capacity<ba_core.bmesh.DomainAttr>(1u64)
+    point_attrs.push(ba_core.bmesh.DomainAttr {
+        name: "val"
+        data_type: 1i16
+        values: [
+            ba_core.bmesh.AttrElem.Float(10.0f32),
+            ba_core.bmesh.AttrElem.Float(20.0f32),
+        ].to_vec()
+    })
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(2u64)
+    let r0 = Vec.with_capacity<(u32, f32)>(1u64)
+    r0.push((0u32, 1.0f32))
+    let r1 = Vec.with_capacity<(u32, f32)>(1u64)
+    r1.push((1u32, 1.0f32))
+    weights.push(move r0)
+    weights.push(move r1)
+    let names: Vec<str> = ["g0", "g1"].to_vec()
+    let attrs = ba_core.bmesh.MeshAttrs {
+        vertex_group_names: names
+        vertex_weights: weights
+        shape_keys: shape_keys
+        point_attrs: point_attrs
+        edge_attrs: Vec.new<ba_core.bmesh.EdgeDomainAttr>()
+        face_attrs: Vec.new<ba_core.bmesh.DomainAttr>()
+        corner_attrs: Vec.new<ba_core.bmesh.CornerDomainAttr>()
+    }
+    attrs.push_vert_lerp(0u64, 1u64, 0.25f32)
+    assert attrs.point_attrs[0u64].values.len() == 3u64
+    assert attrs.vertex_weights.len() == 3u64
+    t_assert_near(t_attr_float(attrs.point_attrs[0u64].values[2u64]).to_f64(), 12.5, 1e-5)
+    let row2 = attrs.vertex_weights[2u64]
+    t_assert_near(t_weight_of(row2, 0u32).to_f64(), 0.75, 1e-5)
+    t_assert_near(t_weight_of(row2, 1u32).to_f64(), 0.25, 1e-5)
+    assert t_vec3_near(attrs.shape_keys[0u64].deltas[2u64], math.Vec3.new(0.25f32, 0.0f32, 0.0f32), 1e-5f32)
+
+    attrs.push_vert_bary([(0u64, 1.0f32), (1u64, 3.0f32)])
+    assert attrs.point_attrs[0u64].values.len() == 4u64
+    t_assert_near(t_attr_float(attrs.point_attrs[0u64].values[3u64]).to_f64(), 17.5, 1e-5)
+    let row3 = attrs.vertex_weights[3u64]
+    t_assert_near(t_weight_of(row3, 0u32).to_f64(), 0.25, 1e-5)
+    t_assert_near(t_weight_of(row3, 1u32).to_f64(), 0.75, 1e-5)
+    assert t_vec3_near(attrs.shape_keys[0u64].deltas[3u64], math.Vec3.new(0.75f32, 0.0f32, 0.0f32), 1e-5f32)
+
+    attrs.push_vert_default()
+    assert attrs.point_attrs[0u64].values.len() == 5u64
+    assert attrs.vertex_weights[4u64].is_empty()
+    t_assert_near(t_attr_float(attrs.point_attrs[0u64].values[4u64]).to_f64(), 0.0, 1e-6)
+    assert t_vec3_near(attrs.shape_keys[0u64].deltas[4u64], math.Vec3.ZERO, 1e-6f32)
+
+    attrs.push_vert_copy(3u64)
+    assert attrs.point_attrs[0u64].values.len() == 6u64
+    t_assert_near(t_attr_float(attrs.point_attrs[0u64].values[5u64]).to_f64(), 17.5, 1e-5)
+    t_assert_near(t_weight_of(attrs.vertex_weights[5u64], 1u32).to_f64(), 0.75, 1e-5)
+    assert t_vec3_near(attrs.shape_keys[0u64].deltas[5u64], math.Vec3.new(0.75f32, 0.0f32, 0.0f32), 1e-5f32)
+
+    let keep: Vec<bool> = [false, true, false, true, false, true].to_vec()
+    attrs.compact_verts(keep)
+    assert attrs.point_attrs[0u64].values.len() == 3u64
+    assert attrs.vertex_weights.len() == 3u64
+    t_assert_near(t_attr_float(attrs.point_attrs[0u64].values[0u64]).to_f64(), 20.0, 1e-5)
+    t_assert_near(t_attr_float(attrs.point_attrs[0u64].values[1u64]).to_f64(), 17.5, 1e-5)
+    t_assert_near(t_attr_float(attrs.point_attrs[0u64].values[2u64]).to_f64(), 17.5, 1e-5)
+    t_assert_near(t_weight_of(attrs.vertex_weights[0u64], 1u32).to_f64(), 1.0, 1e-5)
+    t_assert_near(t_weight_of(attrs.vertex_weights[1u64], 0u32).to_f64(), 0.25, 1e-5)
+
+    let qa = t_quad_attrs()
+    let face_vals = qa.attrs.capture_face(0u64)
+    assert face_vals.len() == 1u64 && t_attr_int(face_vals[0u64]) == 7i32
+    let face_default = qa.attrs.default_face()
+    assert face_default.len() == 1u64 && t_attr_int(face_default[0u64]) == 0i32
+    let corners = qa.attrs.capture_face_corners(0u64, 4u64)
+    assert corners.len() == 4u64
+    t_assert_near(t_attr_float(corners[0u64][0u64]).to_f64(), 0.0, 1e-6)
+    t_assert_near(t_attr_float(corners[2u64][0u64]).to_f64(), 12.0, 1e-6)
+    assert t_vec2_near(t_attr_float2(corners[3u64][1u64]), math.Vec2.new(0.0f32, 1.0f32), 1e-6f32)
+    let default_corner = qa.attrs.default_corner()
+    assert default_corner.len() == 2u64
+    t_assert_near(t_attr_float(default_corner[0u64]).to_f64(), 0.0, 1e-6)
+    assert t_vec2_near(t_attr_float2(default_corner[1u64]), math.Vec2.ZERO, 1e-6f32)
+    let lerped = qa.attrs.lerp_corner(corners[0u64], corners[2u64], 0.5f32)
+    t_assert_near(t_attr_float(lerped[0u64]).to_f64(), 6.0, 1e-5)
+    assert t_vec2_near(t_attr_float2(lerped[1u64]), math.Vec2.new(0.5f32, 0.5f32), 1e-5f32)
+    qa.attrs.reverse_face_corners(0u64)
+    let reversed = qa.attrs.capture_face_corners(0u64, 4u64)
+    t_assert_near(t_attr_float(reversed[0u64][0u64]).to_f64(), 7.0, 1e-6)
+    t_assert_near(t_attr_float(reversed[3u64][0u64]).to_f64(), 0.0, 1e-6)
+}
+
+test "bmesh face helpers mesh add methods and apply validation" {
+    let f = ba_core.bmesh.Face.new([0u64, 1u64, 2u64, 3u64])
+    assert f.corners.len() == 4u64
+    assert f.material == 0u32 && !f.smooth
+    for c in f.corners {
+        assert t_vec2_near(c.uv, math.Vec2.ZERO, 1e-6f32)
+    }
+    let pairs = f.pairs()
+    assert pairs.len() == 4u64
+    assert pairs[0u64].0.vertex == 0u64 && pairs[0u64].1.vertex == 1u64
+    assert pairs[3u64].0.vertex == 3u64 && pairs[3u64].1.vertex == 0u64
+    let unit_positions: Vec<math.Vec3> = [
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 1.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    ].to_vec()
+    let area = ba_core.bmesh.Face.area(f, unit_positions)
+    t_assert_near(math.Vec3.length(area).to_f64() * 0.5, 1.0, 1e-5)
+    assert area.z > 1.999f32
+    let src = t_face_uv_full([0u64, 1u64, 2u64, 3u64], 5u32, true)
+    let child = ba_core.bmesh.Face.child(src, [
+        ba_core.bmesh.Corner { vertex: 1u64, uv: math.Vec2.new(0.25f32, 0.5f32) },
+        ba_core.bmesh.Corner { vertex: 2u64, uv: math.Vec2.new(0.75f32, 0.5f32) },
+    ])
+    assert child.material == 5u32 && child.smooth && child.corners.len() == 2u64
+    assert t_vec2_near(child.corners[0u64].uv, math.Vec2.new(0.25f32, 0.5f32), 1e-6f32)
+
+    let m = t_quad_attrs()
+    let i1 = m.add_lerp(0u64, 1u64, 0.25f32, math.Vec3.new(0.25f32, 0.0f32, 0.0f32))
+    assert i1 == 4u64 && m.positions.len() == 5u64
+    t_assert_near(t_attr_float(m.attrs.point_attrs[0u64].values[4u64]).to_f64(), 0.5, 1e-5)
+    t_assert_near(t_weight_of(m.attrs.vertex_weights[4u64], 0u32).to_f64(), 0.25, 1e-5)
+    assert t_vec3_near(m.attrs.shape_keys[1u64].deltas[4u64], math.Vec3.new(0.5f32, 0.0f32, 1.0f32), 1e-5f32)
+    let i2 = m.add_bary([(0u64, 1.0f32), (1u64, 3.0f32)], math.Vec3.new(0.75f32, 0.0f32, 0.0f32))
+    assert i2 == 5u64 && m.positions.len() == 6u64
+    t_assert_near(t_attr_float(m.attrs.point_attrs[0u64].values[5u64]).to_f64(), 1.5, 1e-5)
+    t_assert_near(t_weight_of(m.attrs.vertex_weights[5u64], 0u32).to_f64(), 0.75, 1e-5)
+    assert t_vec3_near(m.attrs.shape_keys[1u64].deltas[5u64], math.Vec3.new(1.5f32, 0.0f32, 1.0f32), 1e-5f32)
+    let i3 = m.add_copy(2u64, math.Vec3.new(2.0f32, 2.0f32, 0.0f32))
+    assert i3 == 6u64 && m.positions.len() == 7u64
+    t_assert_near(t_attr_float(m.attrs.point_attrs[0u64].values[6u64]).to_f64(), 5.0, 1e-5)
+    t_assert_near(t_weight_of(m.attrs.vertex_weights[6u64], 0u32).to_f64(), 1.0, 1e-5)
+    assert t_vec3_near(m.attrs.shape_keys[1u64].deltas[6u64], math.Vec3.new(2.0f32, 3.0f32, 1.0f32), 1e-5f32)
+    assert m.attrs.point_attrs[0u64].values.len() == 7u64
+    assert m.attrs.vertex_weights.len() == 7u64
+
+    let cube = t_cube()
+    let empty_ops = Vec.new<std.json.Value>()
+    assert ba_core.bmesh.Mesh.apply(cube, empty_ops).is_err()
+    assert t_apply(cube, "{}").is_err()
+    assert t_apply(cube, "{\"op\":\"unknown\"}").is_err()
+    assert t_apply(cube, "{\"op\":\"transform\",\"translate\":[1,2]}").is_err()
+    assert t_apply(cube, "{\"op\":\"transform\",\"selection\":{\"verts\":[99]}}").is_err()
+    assert t_apply(cube, "{\"op\":\"inset\",\"offset\":[1,2]}").is_err()
+    assert t_apply(cube, "{\"op\":\"triangulate\",\"selection\":{\"faces\":[99]}}").is_err()
+    let multi = t_apply_ops(cube, [
+        "{\"op\":\"transform\",\"translate\":[1,0,0]}",
+        "{\"op\":\"scale_verts\",\"scale\":[2,2,2]}",
+    ])?
+    assert ba_core.bmesh.Mesh.validate(multi).is_ok()
+    assert t_euler(multi) == 2i64
+    t_assert_near(t_signed_volume(multi), 64.0, 1e-3)
+    t_assert_near(t_max_abs_coord(multi).to_f64(), 4.0, 1e-4)
+    assert t_vec3_near(multi.positions[1u64], math.Vec3.new(4.0f32, -2.0f32, -2.0f32), 1e-4f32)
+    assert cube.faces.len() == 6u64
+    assert t_vec3_near(cube.positions[1u64], math.Vec3.new(1.0f32, -1.0f32, -1.0f32), 1e-5f32)
+}

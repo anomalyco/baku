@@ -1,0 +1,2031 @@
+// Circular edge profiles on rectangular grids. A subdivision along a
+// crease has a single profile shared by both strips, not a pair of caps.
+// Build that profile from the incident edges (never by spatial welding).
+namespace ba_core.blend_bridge.grid_bevel
+
+@derive(Copy)
+priv struct Side {
+    face: u64,
+    start: u64,
+    end: u64,
+    normal: math.Vec3,
+}
+
+priv struct Disk {
+    edges: Vec<math.Vec3> = []
+    offsets: Vec<math.Vec3> = []
+    normal: math.Vec3 = math.Vec3.ZERO
+    first: i32 = 0i32
+    owners: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct UvSum {
+    x: f64 = 0.0f64,
+    y: f64 = 0.0f64,
+    count: u32 = 0u32,
+}
+
+priv fn gb_v3_div(v: math.Vec3, s: f32) -> math.Vec3 {
+    math.Vec3.new(v.x / s, v.y / s, v.z / s)
+}
+
+priv fn gb_v3_abs_diff_eq(a: math.Vec3, b: math.Vec3, eps: f32) -> bool {
+    std.f32.abs(a.x - b.x) <= eps &&
+        std.f32.abs(a.y - b.y) <= eps &&
+        std.f32.abs(a.z - b.z) <= eps
+}
+
+priv fn gb_normalize(v: math.Vec3) -> math.Vec3 {
+    match v.try_normalize() {
+        .Some(x) => x
+        .None => math.Vec3.ZERO
+    }
+}
+
+priv fn gb_vertex(src: ba_blend.Mesh, i: u64) -> u64 {
+    src.corner_verts[i].to_u64()
+}
+
+priv fn gb_pos(src: ba_blend.Mesh, v: u64) -> math.Vec3 {
+    let p = src.positions[v]
+    math.Vec3.new(p[0], p[1], p[2])
+}
+
+priv fn gb_point(src: ba_blend.Mesh, i: u64) -> math.Vec3 {
+    gb_pos(src, gb_vertex(src, i))
+}
+
+priv fn gb_all_quads(offsets: [i32]) -> bool {
+    let i: u64 = 0u64
+    while i + 1u64 < offsets.len() {
+        if offsets[i + 1u64] - offsets[i] != 4i32 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn gb_push_pos(
+    mut out: ba_blend.Mesh,
+    mut orig: Vec<u64>,
+    p: math.Vec3,
+    width: f32,
+    delta: math.Vec3,
+    i: u64,
+) {
+    let q = p.add(delta.scale(width))
+    out.positions.push([q.x, q.y, q.z])
+    orig.push(i)
+}
+
+priv fn gb_emit(
+    mut out: ba_blend.Mesh,
+    mut uv: Vec<[f32; 2]>,
+    src: ba_blend.Mesh,
+    indices: [i32; 4],
+    nidx: u64,
+    owner: u64,
+    values: [[f32; 2]; 4],
+    has_uv: bool,
+) {
+    let k: u64 = 0u64
+    while k < nidx {
+        out.corner_verts.push(indices[k])
+        k += 1u64
+    }
+    out.face_offsets.push(out.corner_verts.len().to_i32())
+    let sharp: bool = if owner < src.sharp_face.len() {
+        src.sharp_face[owner]
+    } else {
+        false
+    }
+    out.sharp_face.push(sharp)
+    let mat: i32 = if owner < src.material_indices.len() {
+        src.material_indices[owner]
+    } else {
+        0i32
+    }
+    out.material_indices.push(mat)
+    if has_uv {
+        let k2: u64 = 0u64
+        while k2 < nidx {
+            uv.push(values[k2])
+            k2 += 1u64
+        }
+    }
+}
+
+priv fn gb_tex(corner_uv: [[f32; 2]], i: u64) -> [f32; 2] {
+    if i < corner_uv.len() {
+        return corner_uv[i]
+    }
+    [0.0f32, 0.0f32]
+}
+
+priv fn gb_blend_uv(a: [f32; 2], b: [f32; 2], k: u64, segments: u64) -> [f32; 2] {
+    let w0 = (segments - k).to_f64()
+    let w1 = k.to_f64()
+    let denom = segments.to_f64()
+    let x = (a[0].to_f64() * w0 + b[0].to_f64() * w1) / denom
+    let y = (a[1].to_f64() * w0 + b[1].to_f64() * w1) / denom
+    [x.to_f32(), y.to_f32()]
+}
+
+priv fn uv_layers(src: ba_blend.Mesh, corners: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < src.uv_maps.len() {
+        let layer = src.uv_maps[i]
+        if layer.domain == ba_blend.MeshDomain.Corner && layer.values.len() == corners {
+            out.push(i)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn layer_value(src: ba_blend.Mesh, layer: u64, active: bool, i: u64) -> [f32; 2] {
+    if active {
+        src.uvs[i]
+    } else {
+        src.uv_maps[layer].values[i]
+    }
+}
+
+priv fn contig_layer(
+    src: ba_blend.Mesh,
+    layer: u64,
+    active: bool,
+    a: Side,
+    b: Side,
+) -> bool {
+    let p = layer_value(src, layer, active, a.start)
+    let q = layer_value(src, layer, active, b.end)
+    if std.f32.to_bits(p[0]) != std.f32.to_bits(q[0]) ||
+        std.f32.to_bits(p[1]) != std.f32.to_bits(q[1]) {
+        return false
+    }
+    let p2 = layer_value(src, layer, active, a.end)
+    let q2 = layer_value(src, layer, active, b.start)
+    std.f32.to_bits(p2[0]) == std.f32.to_bits(q2[0]) &&
+        std.f32.to_bits(p2[1]) == std.f32.to_bits(q2[1])
+}
+
+priv fn contig_across(
+    src: ba_blend.Mesh,
+    layers: [u64],
+    active: bool,
+    a: Side,
+    b: Side,
+) -> bool {
+    if !active && layers.len() == 0u64 {
+        return true
+    }
+    if active {
+        return contig_layer(src, 0u64, active, a, b)
+    }
+    let i: u64 = 0u64
+    while i < layers.len() {
+        if !contig_layer(src, layers[i], active, a, b) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn face_pts(src: ba_blend.Mesh, face: u64) -> Option<[math.DVec3; 4]> {
+    if face > std.u64.MAX / 4u64 {
+        return .None
+    }
+    let start = face * 4u64
+    let pts: [math.DVec3; 4] = [math.DVec3.ZERO, math.DVec3.ZERO, math.DVec3.ZERO, math.DVec3.ZERO]
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let v = match src.corner_verts.get_cloned(start + k) {
+            .Some(x) => x
+            .None => return .None
+        }
+        if v < 0i32 {
+            return .None
+        }
+        let pos = match src.positions.get_cloned(v.to_u64()) {
+            .Some(x) => x
+            .None => return .None
+        }
+        pts[k] = math.DVec3.new(pos[0].to_f64(), pos[1].to_f64(), pos[2].to_f64())
+        k += 1u64
+    }
+    .Some(pts)
+}
+
+priv fn face_center_bounds(pts: [math.DVec3; 4]) -> [f64; 3] {
+    let lo = pts[0]
+    let hi = pts[0]
+    let i: u64 = 1u64
+    while i < 4u64 {
+        let p = pts[i]
+        lo = lo.min(p)
+        hi = hi.max(p)
+        i += 1u64
+    }
+    let mid = lo.add(hi).scale(0.5f64)
+    [mid.x, mid.y, mid.z]
+}
+
+priv fn gb_mvw_dv(pts: [[f64; 2]; 4], i: u64, co: [f64; 2]) -> [f64; 2] {
+    [pts[i][0] - co[0], pts[i][1] - co[1]]
+}
+
+priv fn gb_mvw_len(d: [f64; 2]) -> f64 {
+    std.f64.sqrt(d[0] * d[0] + d[1] * d[1])
+}
+
+priv fn gb_mvw_ht(dc: [f64; 2], dn: [f64; 2]) -> f64 {
+    let area = dc[0] * dn[1] - dc[1] * dn[0]
+    if area != 0.0f64 {
+        let dot = dc[0] * dn[0] + dc[1] * dn[1]
+        let r = (gb_mvw_len(dc) * gb_mvw_len(dn) - dot) / area
+        if std.f64.is_finite(r) {
+            return r
+        }
+    }
+    0.0f64
+}
+
+priv fn mean_value_weights(pts: [[f64; 2]; 4], co: [f64; 2]) -> [f64; 4] {
+    let maxv: f64 = 0.0f64
+    let mi: u64 = 0u64
+    while mi < 4u64 {
+        let p = pts[mi]
+        maxv = std.f64.max(maxv, std.f64.abs(p[0] - co[0]))
+        maxv = std.f64.max(maxv, std.f64.abs(p[1] - co[1]))
+        mi += 1u64
+    }
+    let eps = 16.0f64 * std.f32.EPSILON.to_f64() * maxv
+    let eps_sq = eps * eps
+    let w: [f64; 4] = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    let ic: u64 = 3u64
+    let inext: u64 = 0u64
+    let dcurr = gb_mvw_dv(pts, 2u64, co)
+    let dnext = gb_mvw_dv(pts, 3u64, co)
+    let ht_prev = gb_mvw_ht(dcurr, dnext)
+    let flag: u8 = 0u8
+    let mut_dcurr = dcurr
+    let mut_dnext = dnext
+    let mut_ht_prev = ht_prev
+    let mut_ic = ic
+    let mut_inext = inext
+    let mut_flag = flag
+    while mut_inext < 4u64 {
+        if gb_mvw_len(mut_dnext) < eps {
+            mut_flag = 1u8
+            break
+        }
+        let a = pts[mut_ic]
+        let b = pts[mut_inext]
+        let ab = [b[0] - a[0], b[1] - a[1]]
+        let ap = [co[0] - a[0], co[1] - a[1]]
+        let ab2 = ab[0] * ab[0] + ab[1] * ab[1]
+        let t: f64 = if ab2 > 0.0f64 {
+            std.f64.clamp((ap[0] * ab[0] + ap[1] * ab[1]) / ab2, 0.0f64, 1.0f64)
+        } else {
+            0.0f64
+        }
+        let dx = co[0] - (a[0] + ab[0] * t)
+        let dy = co[1] - (a[1] + ab[1] * t)
+        if dx * dx + dy * dy < eps_sq {
+            mut_flag = 2u8
+            break
+        }
+        mut_dcurr = mut_dnext
+        mut_dnext = gb_mvw_dv(pts, mut_inext, co)
+        let h = gb_mvw_ht(mut_dcurr, mut_dnext)
+        let l = gb_mvw_len(mut_dcurr)
+        w[mut_ic] = if l == 0.0f64 { 0.0f64 } else { (mut_ht_prev + h) / l }
+        mut_ic = mut_inext
+        mut_inext += 1u64
+        mut_ht_prev = h
+    }
+    if mut_flag != 0u8 {
+        let wi: u64 = 0u64
+        while wi < 4u64 {
+            w[wi] = 0.0f64
+            wi += 1u64
+        }
+        if (mut_flag & 1u8) != 0u8 {
+            w[mut_ic] = 1.0f64
+        } else {
+            let a = pts[mut_ic]
+            let b = pts[mut_inext % 4u64]
+            let ab = [b[0] - a[0], b[1] - a[1]]
+            let ap = [co[0] - a[0], co[1] - a[1]]
+            let ab2 = ab[0] * ab[0] + ab[1] * ab[1]
+            let fac: f64 = if ab2 > 0.0f64 {
+                std.f64.clamp((ap[0] * ab[0] + ap[1] * ab[1]) / ab2, 0.0f64, 1.0f64)
+            } else {
+                0.0f64
+            }
+            w[mut_ic] = 1.0f64 - fac
+            w[mut_inext % 4u64] = fac
+        }
+    } else {
+        let tot: f64 = w[0] + w[1] + w[2] + w[3]
+        if tot != 0.0f64 {
+            let wi2: u64 = 0u64
+            while wi2 < 4u64 {
+                w[wi2] = w[wi2] / tot
+                wi2 += 1u64
+            }
+        }
+    }
+    w
+}
+
+priv fn interp_uv(
+    src: ba_blend.Mesh,
+    active: bool,
+    layer: u64,
+    face: u64,
+    co: math.DVec3,
+    snap: Option<(u64, u64)>,
+) -> Option<[f32; 2]> {
+    let target = co
+    match snap {
+        .Some(pair) => {
+            let a_raw = match src.positions.get_cloned(pair.0) {
+                .Some(x) => x
+                .None => return .None
+            }
+            let b_raw = match src.positions.get_cloned(pair.1) {
+                .Some(x) => x
+                .None => return .None
+            }
+            let pa = math.DVec3.new(a_raw[0].to_f64(), a_raw[1].to_f64(), a_raw[2].to_f64())
+            let pb = math.DVec3.new(b_raw[0].to_f64(), b_raw[1].to_f64(), b_raw[2].to_f64())
+            let ab = pb.sub(pa)
+            let ab2 = ab.length_sq()
+            let t: f64 = if ab2 > 0.0f64 {
+                std.f64.clamp(target.sub(pa).dot(ab) / ab2, 0.0f64, 1.0f64)
+            } else {
+                0.0f64
+            }
+            target = pa.add(ab.scale(t))
+        }
+        .None => {}
+    }
+    let pts = match face_pts(src, face) {
+        .Some(x) => x
+        .None => return .None
+    }
+    let normal = match pts[1].sub(pts[0]).cross(pts[2].sub(pts[0])).try_normalize() {
+        .Some(x) => x
+        .None => math.DVec3.Z
+    }
+    let axis_choice = if std.f64.abs(normal.x) < 0.9f64 {
+        math.DVec3.X
+    } else {
+        math.DVec3.Y
+    }
+    let u = match normal.cross(axis_choice).try_normalize() {
+        .Some(x) => x
+        .None => return .None
+    }
+    let v = normal.cross(u)
+    let pts2: [[f64; 2]; 4] = [[0.0f64, 0.0f64], [0.0f64, 0.0f64], [0.0f64, 0.0f64], [0.0f64, 0.0f64]]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        pts2[i] = [pts[i].dot(u), pts[i].dot(v)]
+        i += 1u64
+    }
+    let co2 = [target.dot(u), target.dot(v)]
+    let w = mean_value_weights(pts2, co2)
+    let start = face * 4u64
+    let out: [f64; 2] = [0.0f64, 0.0f64]
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let uv = layer_value(src, layer, active, start + k)
+        out[0] = out[0] + w[k] * uv[0].to_f64()
+        out[1] = out[1] + w[k] * uv[1].to_f64()
+        k += 1u64
+    }
+    .Some([out[0].to_f32(), out[1].to_f32()])
+}
+
+priv fn swap_components(mut comp: Vec<u64>, a: u64, b: u64) {
+    if a == b {
+        return
+    }
+    let i: u64 = 0u64
+    while i < comp.len() {
+        if comp[i] == a {
+            comp[i] = b
+        } else if comp[i] == b {
+            comp[i] = a
+        }
+        i += 1u64
+    }
+}
+
+priv fn face_graph(
+    src: ba_blend.Mesh,
+    sides: [[Option<Side>; 2]],
+    layers: [u64],
+    active: bool,
+) -> (Vec<u64>, Vec<bool>) {
+    let faces = src.face_count()
+    let seam = Vec.filled<bool>(sides.len(), false)
+    let adj = Vec.with_capacity<Vec<u64>>(faces)
+    let fi: u64 = 0u64
+    while fi < faces {
+        adj.push(Vec.new<u64>())
+        fi += 1u64
+    }
+    let eid: u64 = 0u64
+    while eid < sides.len() {
+        let pair = sides[eid]
+        let a = match pair[0] {
+            .Some(x) => x
+            .None => {
+                seam[eid] = true
+                eid += 1u64
+                continue
+            }
+        }
+        let b = match pair[1] {
+            .Some(x) => x
+            .None => {
+                seam[eid] = true
+                eid += 1u64
+                continue
+            }
+        }
+        let ok = contig_across(src, layers, active, a, b)
+        seam[eid] = !ok
+        if ok {
+            adj[a.face].push(b.face)
+            adj[b.face].push(a.face)
+        }
+        eid += 1u64
+    }
+    let comp = Vec.filled<u64>(faces, std.u64.MAX)
+    let count: u64 = 0u64
+    let stack = Vec.new<u64>()
+    let f: u64 = 0u64
+    while f < faces {
+        if comp[f] != std.u64.MAX {
+            f += 1u64
+            continue
+        }
+        let id = count
+        count += 1u64
+        stack.push(f)
+        while stack.len() > 0u64 {
+            let x = match stack.try_pop() {
+                .Some(v) => v
+                .None => break
+            }
+            if comp[x] != std.u64.MAX {
+                continue
+            }
+            comp[x] = id
+            let ai: u64 = 0u64
+            while ai < adj[x].len() {
+                let y = adj[x][ai]
+                if comp[y] == std.u64.MAX {
+                    stack.push(y)
+                }
+                ai += 1u64
+            }
+        }
+        f += 1u64
+    }
+    if count > 1u64 {
+        let centers = Vec.filled<[f64; 3]>(faces, [0.0f64, 0.0f64, 0.0f64])
+        let top: u64 = 0u64
+        let bot: u64 = 0u64
+        let top_z: f64 = std.f64.NEG_INFINITY
+        let bot_z: f64 = std.f64.INFINITY
+        let f2: u64 = 0u64
+        while f2 < faces {
+            let c = match face_pts(src, f2) {
+                .Some(pts) => face_center_bounds(pts)
+                .None => centers[f2]
+            }
+            centers[f2] = c
+            if c[2] > top_z {
+                top_z = c[2]
+                top = f2
+            }
+            if c[2] < bot_z {
+                bot_z = c[2]
+                bot = f2
+            }
+            f2 += 1u64
+        }
+        let tc = comp[top]
+        let bc = comp[bot]
+        let c0 = comp[0]
+        swap_components(mut comp, c0, tc)
+        if bc != tc {
+            let bc2 = if bc == 0u64 { tc } else { bc }
+            let c1 = comp[1]
+            swap_components(mut comp, c1, bc2)
+        }
+    }
+    (comp, seam)
+}
+
+priv fn gb_rank_cmp(
+    a: u64,
+    b: u64,
+    comp: [u64],
+    centers: [[f64; 3]],
+    materials: [i32],
+) -> Ordering {
+    let ac = if a < comp.len() { comp[a] } else { 0u64 }
+    let bc = if b < comp.len() { comp[b] } else { 0u64 }
+    if ac < bc {
+        return Ordering.Less
+    }
+    if ac > bc {
+        return Ordering.Greater
+    }
+    let am = if a < materials.len() { materials[a] } else { 0i32 }
+    let bm = if b < materials.len() { materials[b] } else { 0i32 }
+    if am < bm {
+        return Ordering.Less
+    }
+    if am > bm {
+        return Ordering.Greater
+    }
+    let a_c: [f64; 3] = if a < centers.len() {
+        centers[a]
+    } else {
+        [0.0f64, 0.0f64, 0.0f64]
+    }
+    let b_c: [f64; 3] = if b < centers.len() {
+        centers[b]
+    } else {
+        [0.0f64, 0.0f64, 0.0f64]
+    }
+    let az = a_c[2]
+    let bz = b_c[2]
+    if az < bz {
+        return Ordering.Less
+    }
+    if az > bz {
+        return Ordering.Greater
+    }
+    if az != bz {
+        return Ordering.Equal
+    }
+    let ax = a_c[0]
+    let bx = b_c[0]
+    if ax < bx {
+        return Ordering.Less
+    }
+    if ax > bx {
+        return Ordering.Greater
+    }
+    if ax != bx {
+        return Ordering.Equal
+    }
+    let ay = a_c[1]
+    let by = b_c[1]
+    if ay < by {
+        return Ordering.Less
+    }
+    if ay > by {
+        return Ordering.Greater
+    }
+    if ay != by {
+        return Ordering.Equal
+    }
+    Ordering.Equal
+}
+
+priv fn choose_rep(
+    faces: [u64],
+    comp: [u64],
+    centers: [[f64; 3]],
+    materials: [i32],
+) -> Option<u64> {
+    let best: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < faces.len() {
+        let f = faces[i]
+        if best is .None {
+            best = .Some(f)
+        } else {
+            let b = match best {
+                .Some(v) => v
+                .None => 0u64
+            }
+            if gb_rank_cmp(f, b, comp, centers, materials) == Ordering.Less {
+                best = .Some(f)
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn base_corner_of(src: ba_blend.Mesh, face: u64, v: u64) -> Option<u64> {
+    if face > std.u64.MAX / 4u64 {
+        return .None
+    }
+    let start = face * 4u64
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let cv = match src.corner_verts.get_cloned(start + k) {
+            .Some(x) => x
+            .None => return .None
+        }
+        if cv < 0i32 {
+            return .None
+        }
+        if cv.to_u64() == v {
+            return .Some(start + k)
+        }
+        k += 1u64
+    }
+    .None
+}
+
+priv fn pair_edge_id(
+    v: u64,
+    f1: u64,
+    f2: u64,
+    sides: [[Option<Side>; 2]],
+    incident: [Vec<u64>],
+) -> Option<u64> {
+    if v >= incident.len() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < incident[v].len() {
+        let eid = incident[v][i]
+        if eid >= sides.len() {
+            return .None
+        }
+        let pair = sides[eid]
+        if pair[0] is .Some(a) {
+            if pair[1] is .Some(b) {
+                if (a.face == f1 && b.face == f2) || (a.face == f2 && b.face == f1) {
+                    return .Some(eid)
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn gb_center_snap(
+    i: u64,
+    beats: [bool; 3],
+    reps: [u64; 3],
+    cfrep: Option<u64>,
+    edge_snaps: [Option<(u64, u64)>; 3],
+) -> Option<(u64, u64)> {
+    let previ = (i + 2u64) % 3u64
+    let nexti = (i + 1u64) % 3u64
+    if beats[previ] {
+        match cfrep {
+            .Some(c) => {
+                if c == reps[previ] {
+                    return edge_snaps[previ]
+                }
+            }
+            .None => {}
+        }
+    }
+    if !beats[i] {
+        match cfrep {
+            .Some(c2) => {
+                if c2 == reps[nexti] {
+                    return edge_snaps[i]
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn gb_local_of(
+    src: ba_blend.Mesh,
+    disks: [Disk],
+    delta: [math.Vec3],
+    i: u64,
+) -> Option<u64> {
+    let v = gb_vertex(src, i)
+    if disks[v].edges.len() == 0u64 {
+        return .Some(0u64)
+    }
+    let k: u64 = 0u64
+    while k < disks[v].offsets.len() {
+        if gb_v3_abs_diff_eq(disks[v].offsets[k], delta[i], 1e-5f32) {
+            return .Some(k)
+        }
+        k += 1u64
+    }
+    .None
+}
+
+priv fn gb_add_loop(
+    src: ba_blend.Mesh,
+    out: ba_blend.Mesh,
+    orig_vertex: [u64],
+    corner_bucket: [u32],
+    mut pre: Vec<[f32; 2]>,
+    mut keys: Vec<(u32, u32)>,
+    face: [i32],
+    li: u64,
+    src_face: u64,
+    att_face: u64,
+    snap: Option<(u64, u64)>,
+) -> bool {
+    if li >= face.len() {
+        return false
+    }
+    let raw = face[li]
+    if raw < 0i32 {
+        return false
+    }
+    let vid = raw.to_u64()
+    if vid >= orig_vertex.len() {
+        return false
+    }
+    let ov = orig_vertex[vid]
+    if vid >= out.positions.len() {
+        return false
+    }
+    let p = out.positions[vid]
+    let uv = match interp_uv(
+        src,
+        true,
+        0u64,
+        src_face,
+        math.DVec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64()),
+        snap,
+    ) {
+        .Some(x) => x
+        .None => return false
+    }
+    let base = match base_corner_of(src, att_face, ov) {
+        .Some(x) => x
+        .None => return false
+    }
+    if base >= corner_bucket.len() {
+        return false
+    }
+    pre.push(uv)
+    keys.push((vid.to_u32(), corner_bucket[base]))
+    true
+}
+
+priv fn gb_emit_patch(
+    mut out: ba_blend.Mesh,
+    mut uv: Vec<[f32; 2]>,
+    src: ba_blend.Mesh,
+    disk: Disk,
+    boundary: [[f32; 2]; 12],
+    center: [f32; 2],
+    face: [i32; 4],
+    nface: u64,
+    has_uv: bool,
+) {
+    let ids: [i32; 4] = [
+        disk.first + face[0],
+        disk.first + face[1],
+        disk.first + face[2],
+        disk.first + face[3],
+    ]
+    let attr: [[f32; 2]; 4] = [center, center, center, center]
+    let k: u64 = 0u64
+    while k < nface {
+        let idx = face[k]
+        attr[k] = boundary[idx.to_u64()]
+        k += 1u64
+    }
+    let f0 = face[0]
+    let sector: u64 = if f0 >= 0i32 && f0 <= 2i32 {
+        f0.to_u64()
+    } else {
+        (f0.to_u64() - 3u64) / 3u64
+    }
+    gb_emit(mut out, mut uv, src, ids, nface, disk.owners[sector], attr, has_uv)
+}
+
+priv fn grid_uvs(
+    src: ba_blend.Mesh,
+    out: ba_blend.Mesh,
+    sides: [[Option<Side>; 2]],
+    disks: [Disk],
+    selected: [bool],
+    orig_vertex: [u64],
+    segments: u64,
+) -> Option<Vec<[f32; 2]>> {
+    let corners = src.corner_verts.len()
+    if segments != 3u64 || corners == 0u64 || src.uvs.len() != corners {
+        return .None
+    }
+    if src.face_offsets.len() != src.face_count() + 1u64 ||
+        !gb_all_quads(src.face_offsets.view_of()) ||
+        out.face_offsets.len() == 0u64 ||
+        out.corner_verts.len() != out.face_offsets[out.face_offsets.len() - 1u64].to_u64() {
+        return .None
+    }
+    let layers = uv_layers(src, corners)
+    let active = layers.len() == 0u64
+    let graph = face_graph(src, sides, layers.view_of(), active)
+    let comp = graph.0
+    let edge_seam = graph.1
+    let face_count = src.face_count()
+    let centers = Vec.with_capacity<[f64; 3]>(face_count)
+    let f: u64 = 0u64
+    while f < face_count {
+        let pts = match face_pts(src, f) {
+            .Some(x) => x
+            .None => return .None
+        }
+        centers.push(face_center_bounds(pts))
+        f += 1u64
+    }
+    let incident = Vec.with_capacity<Vec<u64>>(src.positions.len())
+    let pi: u64 = 0u64
+    while pi < src.positions.len() {
+        incident.push(Vec.new<u64>())
+        pi += 1u64
+    }
+    let eid0: u64 = 0u64
+    while eid0 < src.edges.len() {
+        let edge = src.edges[eid0]
+        let ek: u64 = 0u64
+        while ek < 2u64 {
+            let vr = edge[ek]
+            if vr >= 0i32 {
+                let vu = vr.to_u64()
+                if vu < incident.len() {
+                    incident[vu].push(eid0)
+                }
+            }
+            ek += 1u64
+        }
+        eid0 += 1u64
+    }
+    let corner_bucket = Vec.filled<u32>(corners, 0u32)
+    let buckets = Vec.with_capacity<Vec<(u32, [f32; 2])>>(src.positions.len())
+    let bi0: u64 = 0u64
+    while bi0 < src.positions.len() {
+        buckets.push(Vec.new<(u32, [f32; 2])>())
+        bi0 += 1u64
+    }
+    let next_bucket: u32 = 0u32
+    let c: u64 = 0u64
+    while c < corners {
+        let vraw = match src.corner_verts.get_cloned(c) {
+            .Some(x) => x
+            .None => return .None
+        }
+        if vraw < 0i32 {
+            return .None
+        }
+        let v = vraw.to_u64()
+        let uv = src.uvs[c]
+        if v >= buckets.len() {
+            return .None
+        }
+        let found: Option<u32> = .None
+        let li: u64 = 0u64
+        while li < buckets[v].len() {
+            let item = buckets[v][li]
+            let id0 = item.0
+            let rep = item.1
+            if std.f32.abs(uv[0] - rep[0]) < 0.0001f32 &&
+                std.f32.abs(uv[1] - rep[1]) < 0.0001f32 {
+                found = .Some(id0)
+                break
+            }
+            li += 1u64
+        }
+        let id: u32 = match found {
+            .Some(x) => x
+            .None => {
+                let new_id = next_bucket
+                next_bucket += 1u32
+                buckets[v].push((new_id, uv))
+                new_id
+            }
+        }
+        corner_bucket[c] = id
+        c += 1u64
+    }
+    let pre = Vec.with_capacity<[f32; 2]>(out.corner_verts.len())
+    let keys = Vec.with_capacity<(u32, u32)>(out.corner_verts.len())
+    let cursor: u64 = 0u64
+    let f0: u64 = 0u64
+    while f0 < face_count {
+        let face = match out.face_verts(cursor) {
+            .Some(x) => x
+            .None => return .None
+        }
+        if face.len() != 4u64 {
+            return .None
+        }
+        let li: u64 = 0u64
+        while li < 4u64 {
+            if !gb_add_loop(
+                src,
+                out,
+                orig_vertex,
+                corner_bucket.view_of(),
+                mut pre,
+                mut keys,
+                face,
+                li,
+                f0,
+                f0,
+                Option<(u64, u64)>.None,
+            ) {
+                return .None
+            }
+            li += 1u64
+        }
+        cursor += 1u64
+        f0 += 1u64
+    }
+    let eid: u64 = 0u64
+    while eid < sides.len() {
+        if !selected[eid] {
+            eid += 1u64
+            continue
+        }
+        let pair = sides[eid]
+        let a = match pair[0] {
+            .Some(x) => x
+            .None => return .None
+        }
+        let b = match pair[1] {
+            .Some(x) => x
+            .None => return .None
+        }
+        let f1 = a.face
+        let f2 = b.face
+        if eid >= edge_seam.len() {
+            return .None
+        }
+        let is_seam = edge_seam[eid]
+        if a.start >= src.corner_verts.len() || a.end >= src.corner_verts.len() {
+            return .None
+        }
+        let ev0_raw = src.corner_verts[a.start]
+        let ev1_raw = src.corner_verts[a.end]
+        if ev0_raw < 0i32 || ev1_raw < 0i32 {
+            return .None
+        }
+        let edge_pts: Option<(u64, u64)> = .Some((ev0_raw.to_u64(), ev1_raw.to_u64()))
+        let fch: u64 = if is_seam {
+            let pair_arr: [u64; 2] = [f1, f2]
+            match choose_rep(pair_arr, comp.view_of(), centers.view_of(), src.material_indices.view_of()) {
+                .Some(x) => x
+                .None => return .None
+            }
+        } else {
+            f1
+        }
+        let cak: u64 = if fch == f1 { 3u64 } else { 1u64 }
+        let k: u64 = 0u64
+        while k < segments {
+            let face = match out.face_verts(cursor) {
+                .Some(x) => x
+                .None => return .None
+            }
+            if face.len() != 4u64 {
+                return .None
+            }
+            let no_snap: Option<(u64, u64)> = .None
+            let snaps: [Option<(u64, u64)>; 4] = [no_snap, no_snap, no_snap, no_snap]
+            let srcs: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+            let atts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+            if is_seam {
+                let kb = k + 1u64
+                if kb == 2u64 {
+                    if fch == f1 {
+                        snaps[2] = edge_pts
+                        snaps[3] = edge_pts
+                    } else {
+                        snaps[0] = edge_pts
+                        snaps[1] = edge_pts
+                    }
+                    srcs = [fch, fch, fch, fch]
+                    atts = [fch, fch, fch, fch]
+                } else if kb == cak {
+                    let pick: (u64, u64, u64) = if kb == 1u64 {
+                        (f1, 2u64, 3u64)
+                    } else {
+                        (f2, 0u64, 1u64)
+                    }
+                    snaps[pick.1] = edge_pts
+                    snaps[pick.2] = edge_pts
+                    srcs = [pick.0, pick.0, pick.0, pick.0]
+                    atts = [pick.0, pick.0, pick.0, pick.0]
+                } else {
+                    let src_face: u64 = if kb <= 1u64 { f1 } else { f2 }
+                    srcs = [src_face, src_face, src_face, src_face]
+                    atts = [src_face, src_face, src_face, src_face]
+                }
+            } else if k == 0u64 {
+                srcs = [f1, f1, f1, f1]
+                atts = [f1, f1, f1, f1]
+            } else if k == segments - 1u64 {
+                srcs = [f2, f2, f2, f2]
+                atts = [f2, f2, f2, f2]
+            } else {
+                srcs = [f1, f1, f2, f2]
+                atts = [f1, f1, f1, f1]
+            }
+            let li: u64 = 0u64
+            while li < 4u64 {
+                if !gb_add_loop(
+                    src,
+                    out,
+                    orig_vertex,
+                    corner_bucket.view_of(),
+                    mut pre,
+                    mut keys,
+                    face,
+                    li,
+                    srcs[li],
+                    atts[li],
+                    snaps[li],
+                ) {
+                    return .None
+                }
+                li += 1u64
+            }
+            cursor += 1u64
+            k += 1u64
+        }
+        eid += 1u64
+    }
+    let v: u64 = 0u64
+    while v < disks.len() {
+        if disks[v].offsets.len() != 3u64 {
+            v += 1u64
+            continue
+        }
+        if disks[v].owners.len() != 3u64 {
+            return .None
+        }
+        let reps: [u64; 3] = [disks[v].owners[0], disks[v].owners[1], disks[v].owners[2]]
+        let edge_ok: [bool; 3] = [false, false, false]
+        let no_snap3: Option<(u64, u64)> = .None
+        let edge_snaps: [Option<(u64, u64)>; 3] = [no_snap3, no_snap3, no_snap3]
+        let i: u64 = 0u64
+        while i < 3u64 {
+            let f1 = reps[i]
+            let f2 = reps[(i + 1u64) % 3u64]
+            let eid_opt = pair_edge_id(v, f1, f2, sides, incident.view_of())
+            match eid_opt {
+                .Some(eid) => {
+                    let ok = if eid < edge_seam.len() {
+                        edge_seam[eid]
+                    } else {
+                        false
+                    }
+                    edge_ok[i] = ok
+                    if ok {
+                        if eid >= src.edges.len() {
+                            return .None
+                        }
+                        let e = src.edges[eid]
+                        if e[0] < 0i32 || e[1] < 0i32 {
+                            return .None
+                        }
+                        edge_snaps[i] = .Some((e[0].to_u64(), e[1].to_u64()))
+                    }
+                }
+                .None => {}
+            }
+            i += 1u64
+        }
+        let any_seam = edge_ok[0] || edge_ok[1] || edge_ok[2]
+        let beats: [bool; 3] = [false, false, false]
+        let bi: u64 = 0u64
+        while bi < 3u64 {
+            let pair_arr: [u64; 2] = [reps[bi], reps[(bi + 1u64) % 3u64]]
+            match choose_rep(pair_arr, comp.view_of(), centers.view_of(), src.material_indices.view_of()) {
+                .Some(x) => beats[bi] = x == reps[bi]
+                .None => beats[bi] = false
+            }
+            bi += 1u64
+        }
+        let cfrep: Option<u64> = .None
+        if any_seam {
+            let cand = Vec.new<u64>()
+            let any: Option<u64> = .None
+            let ci: u64 = 0u64
+            while ci < 3u64 {
+                let pair_arr: [u64; 2] = [reps[ci], reps[(ci + 1u64) % 3u64]]
+                let bmf = match choose_rep(pair_arr, comp.view_of(), centers.view_of(), src.material_indices.view_of()) {
+                    .Some(x) => x
+                    .None => return .None
+                }
+                if any is .None {
+                    any = .Some(bmf)
+                }
+                if !cand.contains(bmf) {
+                    cand.push(bmf)
+                }
+                ci += 1u64
+            }
+            match choose_rep(cand.view_of(), comp.view_of(), centers.view_of(), src.material_indices.view_of()) {
+                .Some(x) => {
+                    cfrep = .Some(x)
+                }
+                .None => {
+                    cfrep = any
+                }
+            }
+        }
+        let si: u64 = 0u64
+        while si < 3u64 {
+            let previ = (si + 2u64) % 3u64
+            let nexti = (si + 1u64) % 3u64
+            // Quad adjacent to this boundvert.
+            {
+                let face = match out.face_verts(cursor) {
+                    .Some(x) => x
+                    .None => return .None
+                }
+                if face.len() != 4u64 {
+                    return .None
+                }
+                let no_snap: Option<(u64, u64)> = .None
+                let snaps: [Option<(u64, u64)>; 4] = [no_snap, no_snap, no_snap, no_snap]
+                if any_seam {
+                    if !beats[si] {
+                        snaps[1] = edge_snaps[si]
+                    }
+                    snaps[2] = gb_center_snap(si, beats, reps, cfrep, edge_snaps)
+                    if beats[previ] {
+                        snaps[3] = edge_snaps[previ]
+                    }
+                }
+                let li: u64 = 0u64
+                while li < 4u64 {
+                    if !gb_add_loop(
+                        src,
+                        out,
+                        orig_vertex,
+                        corner_bucket.view_of(),
+                        mut pre,
+                        mut keys,
+                        face,
+                        li,
+                        reps[si],
+                        reps[si],
+                        snaps[li],
+                    ) {
+                        return .None
+                    }
+                    li += 1u64
+                }
+                cursor += 1u64
+            }
+            // Quad between this boundvert and the next.
+            {
+                let face = match out.face_verts(cursor) {
+                    .Some(x) => x
+                    .None => return .None
+                }
+                if face.len() != 4u64 {
+                    return .None
+                }
+                let fi_face = reps[si]
+                let fnext = reps[nexti]
+                let e = edge_ok[si]
+                let srcs: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+                let atts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+                if e {
+                    let fc = if beats[si] { fi_face } else { fnext }
+                    srcs = [fc, fc, fc, fc]
+                    atts = [fc, fc, fc, fc]
+                } else {
+                    srcs = [fi_face, fnext, fnext, fi_face]
+                    atts = [fi_face, fi_face, fi_face, fi_face]
+                }
+                let no_snap: Option<(u64, u64)> = .None
+                let snaps: [Option<(u64, u64)>; 4] = [no_snap, no_snap, no_snap, no_snap]
+                if any_seam {
+                    if !beats[si] {
+                        snaps[0] = edge_snaps[si]
+                    }
+                    if beats[si] {
+                        snaps[1] = edge_snaps[si]
+                    }
+                    snaps[2] = gb_center_snap(nexti, beats, reps, cfrep, edge_snaps)
+                    snaps[3] = gb_center_snap(si, beats, reps, cfrep, edge_snaps)
+                }
+                let li: u64 = 0u64
+                while li < 4u64 {
+                    if !gb_add_loop(
+                        src,
+                        out,
+                        orig_vertex,
+                        corner_bucket.view_of(),
+                        mut pre,
+                        mut keys,
+                        face,
+                        li,
+                        srcs[li],
+                        atts[li],
+                        snaps[li],
+                    ) {
+                        return .None
+                    }
+                    li += 1u64
+                }
+                cursor += 1u64
+            }
+            si += 1u64
+        }
+        // Center triangle.
+        {
+            let face = match out.face_verts(cursor) {
+                .Some(x) => x
+                .None => return .None
+            }
+            if face.len() != 3u64 {
+                return .None
+            }
+            let no_snap: Option<(u64, u64)> = .None
+            let snaps: [Option<(u64, u64)>; 3] = [no_snap, no_snap, no_snap]
+            let srcs: [u64; 3] = [0u64, 0u64, 0u64]
+            let atts: [u64; 3] = [0u64, 0u64, 0u64]
+            if any_seam {
+                let cval = match cfrep {
+                    .Some(x) => x
+                    .None => return .None
+                }
+                let s2: u64 = 0u64
+                while s2 < 3u64 {
+                    snaps[s2] = gb_center_snap(s2, beats, reps, cfrep, edge_snaps)
+                    s2 += 1u64
+                }
+                srcs = [cval, cval, cval]
+                atts = [cval, cval, cval]
+            } else {
+                srcs = [reps[0], reps[1], reps[2]]
+                atts = [reps[0], reps[0], reps[0]]
+            }
+            let li: u64 = 0u64
+            while li < 3u64 {
+                if !gb_add_loop(
+                    src,
+                    out,
+                    orig_vertex,
+                    corner_bucket.view_of(),
+                    mut pre,
+                    mut keys,
+                    face,
+                    li,
+                    srcs[li],
+                    atts[li],
+                    snaps[li],
+                ) {
+                    return .None
+                }
+                li += 1u64
+            }
+            cursor += 1u64
+        }
+        v += 1u64
+    }
+    if cursor != out.face_count() || pre.len() != out.corner_verts.len() {
+        return .None
+    }
+    let sums = Map.with_capacity<ba_core.U32Pair, UvSum>(keys.len())
+    let pi: u64 = 0u64
+    while pi < pre.len() {
+        let kk = keys[pi]
+        let pk = ba_core.U32Pair { a: kk.0, b: kk.1 }
+        let uv = pre[pi]
+        match sums.get_cloned(pk) {
+            .Some(entry) => {
+                let ns = UvSum {
+                    x: entry.x + uv[0].to_f64(),
+                    y: entry.y + uv[1].to_f64(),
+                    count: entry.count + 1u32,
+                }
+                sums.insert(pk, ns)
+            }
+            .None => {
+                let ns = UvSum {
+                    x: uv[0].to_f64(),
+                    y: uv[1].to_f64(),
+                    count: 1u32,
+                }
+                sums.insert(pk, ns)
+            }
+        }
+        pi += 1u64
+    }
+    let out_uv = Vec.filled<[f32; 2]>(pre.len(), [0.0f32, 0.0f32])
+    let oi: u64 = 0u64
+    while oi < keys.len() {
+        let kk = keys[oi]
+        let pk = ba_core.U32Pair { a: kk.0, b: kk.1 }
+        let entry = match sums.get_cloned(pk) {
+            .Some(e) => e
+            .None => return .None
+        }
+        let cntf = entry.count.to_f64()
+        out_uv[oi] = [(entry.x / cntf).to_f32(), (entry.y / cntf).to_f32()]
+        oi += 1u64
+    }
+    .Some(out_uv)
+}
+
+priv fn Disk.path(s: Disk, from: u64, to: u64, segments: u64) -> Option<[i32; 4]> {
+    if from == to {
+        return .None
+    }
+    let ids: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+    match (s.offsets.len(), segments) {
+        (2u64, 2u64) => {
+            ids = [0i32, 2i32, 1i32, 0i32]
+        }
+        (2u64, 3u64) => {
+            ids = [0i32, 2i32, 3i32, 1i32]
+        }
+        (3u64, 2u64) => {
+            let table: [[i32; 4]; 3] = [[0i32, 3i32, 1i32, 0i32], [1i32, 5i32, 2i32, 0i32], [2i32, 6i32, 0i32, 0i32]]
+            let idx = if to == (from + 1u64) % 3u64 { from } else { to }
+            ids = table[idx]
+        }
+        (3u64, 3u64) => {
+            let table: [[i32; 4]; 3] = [[0i32, 3i32, 7i32, 1i32], [1i32, 6i32, 10i32, 2i32], [2i32, 9i32, 4i32, 0i32]]
+            let idx = if to == (from + 1u64) % 3u64 { from } else { to }
+            ids = table[idx]
+        }
+        _ => return .None
+    }
+    if ids[0] != from.to_i32() {
+        let lo: u64 = 0u64
+        let hi: u64 = segments
+        while lo < hi {
+            let tmp = ids[lo]
+            ids[lo] = ids[hi]
+            ids[hi] = tmp
+            lo += 1u64
+            hi -= 1u64
+        }
+    }
+    let out_ids: [i32; 4] = [
+        ids[0] + s.first,
+        ids[1] + s.first,
+        ids[2] + s.first,
+        ids[3] + s.first,
+    ]
+    .Some(out_ids)
+}
+
+priv fn gb_project(p: math.Vec3, inv: f32, r: f32) -> math.Vec2 {
+    let denom = std.f32.pow(
+        std.f32.pow(p.x, r) + std.f32.pow(p.y, r) + std.f32.pow(p.z, r),
+        inv,
+    )
+    math.Vec2.new(p.x / denom, p.y / denom)
+}
+
+// Blender builds a unit octant, refines its two-segment control mesh
+// once and projects the resampled patch onto x^r + y^r + z^r = 1.
+// Symmetry leaves only two distinct points for each corner orientation.
+priv fn octant(profile: f32, segments: u64) -> Option<(math.Vec2, math.Vec2)> {
+    let r = match ba_core.blend_bridge.bevel_geometry.profile_exponent(profile) {
+        .Ok(x) => x
+        .Err(_) => return .None
+    }
+    if !(r >= 1.0f32 && r < 10000.0f32) {
+        return .None
+    }
+    let inv = 1.0f32 / r
+    let half = std.f32.pow(0.5f32, inv)
+    if segments == 2u64 {
+        return .Some((
+            math.Vec2.splat(half),
+            math.Vec2.splat(std.f32.pow(3.0f32, 0.0f32 - inv)),
+        ))
+    }
+    let basis: [math.Vec3; 3] = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+    let mid: [math.Vec3; 3] = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    let adjusted: [math.Vec3; 3] = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    let face: [math.Vec3; 3] = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    let edge: [math.Vec3; 3] = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let a = basis[i]
+        let b = basis[(i + 1u64) % 3u64]
+        mid[i] = a.add(b).scale(half)
+        adjusted[i] = mid[i].add(gb_v3_div(mid[i].scale(2.0f32).sub(a).sub(b), 6.0f32))
+        i += 1u64
+    }
+    let c_scale: f32 = if r > 1.5f32 { 1.4f32 } else { 1.0f32 }
+    let control = gb_v3_div(math.Vec3.splat(c_scale), std.f32.sqrt(3.0f32))
+    let i2: u64 = 0u64
+    while i2 < 3u64 {
+        face[i2] = basis[i2]
+            .add(adjusted[i2])
+            .add(adjusted[(i2 + 2u64) % 3u64])
+            .add(control)
+            .scale(0.25f32)
+        i2 += 1u64
+    }
+    let i3: u64 = 0u64
+    while i3 < 3u64 {
+        edge[i3] = adjusted[i3]
+            .add(control)
+            .add(face[i3])
+            .add(face[(i3 + 1u64) % 3u64])
+            .scale(0.25f32)
+        i3 += 1u64
+    }
+    let edge_sum = edge[0].add(edge[1]).add(edge[2])
+    let face_sum = face[0].add(face[1]).add(face[2])
+    let center = gb_v3_div(edge_sum, 3.0f32).add(
+        control.sub(gb_v3_div(face_sum, 3.0f32)).scale(0.06524758f32),
+    )
+    let profile4 = match ba_core.blend_bridge.bevel_geometry.BevelProfile.new(profile, 4u64) {
+        .Ok(x) => x
+        .Err(_) => return .None
+    }
+    let q = profile4.xy(1u64)
+    let boundary = gb_project(
+        math.Vec3.new(q.y, q.x, 0.0f32).lerp(mid[0], 1.0f32 / 3.0f32),
+        inv,
+        r,
+    )
+    let interior_src = gb_v3_div(
+        face[0].scale(4.0f32).add(edge[0].add(edge[2]).scale(2.0f32)).add(center),
+        9.0f32,
+    )
+    let interior = gb_project(interior_src, inv, r)
+    if boundary.is_finite() && interior.is_finite() {
+        return .Some((boundary, interior))
+    }
+    .None
+}
+
+pub fn apply(
+    src: ba_blend.Mesh,
+    width: f32,
+    segments: u64,
+    angle: f32,
+) -> Option<ba_blend.Mesh> {
+    let options = ba_core.blend_bridge.bevel_geometry.BevelGeometryOptions {
+        profile: 0.5f32,
+        clamp_overlap: true,
+    }
+    apply_with_options(src, width, segments, angle, options)
+}
+
+pub fn apply_with_options(
+    src: ba_blend.Mesh,
+    width: f32,
+    segments: u64,
+    angle: f32,
+    options: ba_core.blend_bridge.bevel_geometry.BevelGeometryOptions,
+) -> Option<ba_blend.Mesh> {
+    let n = src.corner_verts.len()
+    let validate_err = match options.validate() {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    if validate_err ||
+        !(segments >= 2u64 && segments <= 3u64) ||
+        !(angle >= 0.001f32 && angle < 1.57f32) ||
+        !std.f32.is_finite(width) ||
+        width <= 0.0f32 ||
+        src.corner_edges.len() != n ||
+        src.edges.len() > n ||
+        src.positions.len() > n ||
+        !gb_all_quads(src.face_offsets.view_of()) ||
+        src.edges.len() == 0u64 {
+        return .None
+    }
+    let no_side: Option<Side> = .None
+    let no_pair: [Option<Side>; 2] = [no_side, no_side]
+    let sides = Vec.with_capacity<[Option<Side>; 2]>(src.edges.len())
+    let si0: u64 = 0u64
+    while si0 < src.edges.len() {
+        sides.push(no_pair)
+        si0 += 1u64
+    }
+    let face_idx: u64 = 0u64
+    let start: u64 = 0u64
+    while start < n {
+        let normal = math.Vec3.ZERO
+        let i: u64 = 0u64
+        while i < 4u64 {
+            let a = start + i
+            let b = start + (i + 1u64) % 4u64
+            let c = start + (i + 3u64) % 4u64
+            let dir = match gb_point(src, b).sub(gb_point(src, a)).try_normalize() {
+                .Some(x) => x
+                .None => return .None
+            }
+            let other = match gb_point(src, c).sub(gb_point(src, a)).try_normalize() {
+                .Some(x) => x
+                .None => return .None
+            }
+            if std.f32.abs(dir.dot(other)) > 1e-5f32 {
+                return .None
+            }
+            let cross = dir.cross(other)
+            if i == 0u64 {
+                normal = cross
+            }
+            if !gb_v3_abs_diff_eq(cross, normal, 1e-5f32) {
+                return .None
+            }
+            let edge = src.corner_edges[a].to_u64()
+            if edge >= src.edges.len() {
+                return .None
+            }
+            let edge_verts = src.edges[edge]
+            let x = edge_verts[0]
+            let y = edge_verts[1]
+            let u = src.corner_verts[a]
+            let v = src.corner_verts[b]
+            if !((x == u && y == v) || (y == u && x == v)) {
+                return .None
+            }
+            match sides[edge][1] {
+                .Some(_) => return .None
+                .None => {}
+            }
+            let target_slot: u64 = match sides[edge][0] {
+                .Some(_) => 1u64
+                .None => 0u64
+            }
+            sides[edge][target_slot] = .Some(Side {
+                face: face_idx,
+                start: a,
+                end: b,
+                normal: normal,
+            })
+            i += 1u64
+        }
+        face_idx += 1u64
+        start += 4u64
+    }
+    let disks = Vec.with_capacity<Disk>(src.positions.len())
+    let di: u64 = 0u64
+    while di < src.positions.len() {
+        disks.push(Disk {})
+        di += 1u64
+    }
+    let selected = Vec.filled<bool>(sides.len(), false)
+    let i2: u64 = 0u64
+    while i2 < sides.len() {
+        let pair = sides[i2]
+        let a = match pair[0] {
+            .Some(x) => x
+            .None => return .None
+        }
+        let b = match pair[1] {
+            .Some(x) => x
+            .None => {
+                i2 += 1u64
+                continue
+            }
+        }
+        if gb_vertex(src, a.start) != gb_vertex(src, b.end) ||
+            gb_vertex(src, a.end) != gb_vertex(src, b.start) {
+            return .None
+        }
+        let dot = a.normal.dot(b.normal)
+        if dot > 0.99999f32 {
+            i2 += 1u64
+            continue
+        }
+        if std.f32.abs(dot) > 1e-5f32 {
+            return .None
+        }
+        selected[i2] = true
+        let edge_verts = src.edges[i2]
+        let v = edge_verts[0].to_u64()
+        let w = edge_verts[1].to_u64()
+        let d = gb_pos(src, w).sub(gb_pos(src, v))
+        if d.length() <= 1e-9f32 || (options.clamp_overlap && d.length() <= width * 2.0f32) {
+            return .None
+        }
+        let dn = gb_normalize(d)
+        disks[v].edges.push(dn)
+        disks[w].edges.push(dn.neg())
+        i2 += 1u64
+    }
+    if !selected.contains(true) {
+        return .None
+    }
+    let profile = match ba_core.blend_bridge.bevel_geometry.BevelProfile.new(options.profile, segments) {
+        .Ok(x) => x
+        .Err(_) => return .None
+    }
+    let out = ba_blend.Mesh.empty()
+    out.face_offsets.push(0i32)
+    let out_orig_vertex = Vec.new<u64>()
+    let corner_uv: Vec<[f32; 2]> = src.uvs.clone()
+    let delta = Vec.filled<math.Vec3>(n, math.Vec3.ZERO)
+    let i3: u64 = 0u64
+    while i3 < n {
+        let vi = gb_vertex(src, i3)
+        if disks[vi].edges.len() == 0u64 {
+            i3 += 1u64
+            continue
+        }
+        let pass: u64 = 0u64
+        while pass < 2u64 {
+            let next: u64 = if pass == 0u64 { 1u64 } else { 3u64 }
+            let prev: u64 = if pass == 0u64 { 3u64 } else { 1u64 }
+            let peer = (i3 / 4u64) * 4u64 + (i3 + next) % 4u64
+            let other = (i3 / 4u64) * 4u64 + (i3 + prev) % 4u64
+            let edge = src.corner_edges[if next == 1u64 { i3 } else { peer }].to_u64()
+            if selected[edge] {
+                let axis = gb_point(src, other).sub(gb_point(src, i3))
+                if axis.length() <= 1e-9f32 ||
+                    (options.clamp_overlap && axis.length() <= 2.0f32 * width) {
+                    return .None
+                }
+                delta[i3] = delta[i3].add(gb_normalize(axis))
+                if corner_uv.len() > 0u64 {
+                    let uv_i = math.Vec2.new(corner_uv[i3][0], corner_uv[i3][1])
+                    let uv_other = math.Vec2.new(src.uvs[other][0], src.uvs[other][1])
+                    let uv_src_i = math.Vec2.new(src.uvs[i3][0], src.uvs[i3][1])
+                    let new_uv = uv_i.add(uv_other.sub(uv_src_i).scale(width / axis.length()))
+                    corner_uv[i3] = [new_uv.x, new_uv.y]
+                }
+            }
+            pass += 1u64
+        }
+        let dval = delta[i3]
+        let found = false
+        let oi: u64 = 0u64
+        while oi < disks[vi].offsets.len() {
+            if gb_v3_abs_diff_eq(disks[vi].offsets[oi], dval, 1e-5f32) {
+                found = true
+                break
+            }
+            oi += 1u64
+        }
+        if !found {
+            disks[vi].offsets.push(dval)
+            disks[vi].owners.push(i3 / 4u64)
+            let p = gb_point(src, i3)
+            let p2 = gb_point(src, (i3 / 4u64) * 4u64 + (i3 + 1u64) % 4u64).sub(p)
+            let p3 = gb_point(src, (i3 / 4u64) * 4u64 + (i3 + 3u64) % 4u64).sub(p)
+            disks[vi].normal = disks[vi].normal.add(gb_normalize(p2.cross(p3)))
+        }
+        i3 += 1u64
+    }
+    let i4: u64 = 0u64
+    while i4 < disks.len() {
+        if disks[i4].edges.len() == 0u64 {
+            disks[i4].first = out.positions.len().to_i32()
+            out.positions.push(src.positions[i4])
+            out_orig_vertex.push(i4)
+        }
+        i4 += 1u64
+    }
+    let i5: u64 = 0u64
+    while i5 < disks.len() {
+        if disks[i5].edges.len() == 0u64 {
+            i5 += 1u64
+            continue
+        }
+        disks[i5].first = out.positions.len().to_i32()
+        let p = gb_pos(src, i5)
+        let edge_count = disks[i5].edges.len()
+        let off_len = disks[i5].offsets.len()
+        if (edge_count == 1u64 || edge_count == 2u64) && off_len == 2u64 {
+            if edge_count == 2u64 {
+                if disks[i5].edges[0].dot(disks[i5].edges[1]) > -0.99999f32 {
+                    return .None
+                }
+            }
+            if std.f32.abs(disks[i5].offsets[0].dot(disks[i5].offsets[1])) > 1e-5f32 {
+                return .None
+            }
+            let oi: u64 = 0u64
+            while oi < disks[i5].offsets.len() {
+                let lsq = disks[i5].offsets[oi].length_sq()
+                if std.f32.abs(lsq - 1.0f32) > 1e-5f32 {
+                    return .None
+                }
+                oi += 1u64
+            }
+            if disks[i5].offsets[1].cross(disks[i5].offsets[0]).dot(disks[i5].edges[0]) < 0.0f32 {
+                disks[i5].offsets.swap(0u64, 1u64)
+                disks[i5].owners.swap(0u64, 1u64)
+            }
+            let a = disks[i5].offsets[0]
+            let b = disks[i5].offsets[1]
+            gb_push_pos(mut out, mut out_orig_vertex, p, width, a, i5)
+            gb_push_pos(mut out, mut out_orig_vertex, p, width, b, i5)
+            let j: u64 = 1u64
+            while j < segments {
+                let q = profile.xy(j)
+                let d = a.scale(1.0f32 - q.x).add(b.scale(1.0f32 - q.y))
+                gb_push_pos(mut out, mut out_orig_vertex, p, width, d, i5)
+                j += 1u64
+            }
+        } else if edge_count == 3u64 && off_len == 3u64 {
+            let shape_val = match octant(options.profile, segments) {
+                .Some(x) => x
+                .None => return .None
+            }
+            let boundary = shape_val.0
+            let inner = shape_val.1
+            let a = disks[i5].edges[0]
+            let b = disks[i5].edges[1]
+            let c = disks[i5].edges[2]
+            let center = a.add(b).add(c)
+            let axes: [math.Vec3; 3] = [b.neg(), a.neg(), c.neg()]
+            if axes[0].cross(axes[1]).dot(disks[i5].normal) < 0.0f32 {
+                let tmp = axes[1]
+                axes[1] = axes[2]
+                axes[2] = tmp
+            }
+            let j: u64 = 0u64
+            while j < 3u64 {
+                let target = center.add(axes[j])
+                let found_k: Option<u64> = .None
+                let kk: u64 = 0u64
+                while j + kk < disks[i5].offsets.len() {
+                    if gb_v3_abs_diff_eq(disks[i5].offsets[j + kk], target, 1e-5f32) {
+                        found_k = .Some(kk)
+                        break
+                    }
+                    kk += 1u64
+                }
+                let k = match found_k {
+                    .Some(x) => x
+                    .None => return .None
+                }
+                disks[i5].offsets.swap(j, j + k)
+                disks[i5].owners.swap(j, j + k)
+                gb_push_pos(mut out, mut out_orig_vertex, p, width, target, i5)
+                j += 1u64
+            }
+            if segments == 2u64 {
+                let j2: u64 = 0u64
+                while j2 < 3u64 {
+                    let d = center.add(axes[j2].add(axes[(j2 + 1u64) % 3u64]).scale(boundary.x))
+                    gb_push_pos(mut out, mut out_orig_vertex, p, width, d, i5)
+                    if j2 == 0u64 {
+                        let d0 = center.scale(1.0f32 - inner.x)
+                        gb_push_pos(mut out, mut out_orig_vertex, p, width, d0, i5)
+                    }
+                    j2 += 1u64
+                }
+            } else {
+                let j3: u64 = 0u64
+                while j3 < 3u64 {
+                    let d = axes[j3]
+                    let s = axes[(j3 + 1u64) % 3u64]
+                    let t = axes[(j3 + 2u64) % 3u64]
+                    let p1 = center.add(d.scale(boundary.x)).add(s.scale(boundary.y))
+                    let p2 = center.add(d.scale(boundary.x)).add(t.scale(boundary.y))
+                    let p3 = center.add(d.scale(inner.x)).add(s.add(t).scale(inner.y))
+                    gb_push_pos(mut out, mut out_orig_vertex, p, width, p1, i5)
+                    gb_push_pos(mut out, mut out_orig_vertex, p, width, p2, i5)
+                    gb_push_pos(mut out, mut out_orig_vertex, p, width, p3, i5)
+                    j3 += 1u64
+                }
+            }
+        } else {
+            return .None
+        }
+        i5 += 1u64
+    }
+    let uv = Vec.new<[f32; 2]>()
+    let patch_uv = Vec.with_capacity<[[f32; 2]; 3]>(disks.len())
+    let pvi: u64 = 0u64
+    while pvi < disks.len() {
+        patch_uv.push([[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]])
+        pvi += 1u64
+    }
+    let has_uv = corner_uv.len() > 0u64
+    let f1i: u64 = 0u64
+    let start1: u64 = 0u64
+    while start1 < n {
+        let face: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+        let j: u64 = 0u64
+        while j < 4u64 {
+            let i = start1 + j
+            let v = gb_vertex(src, i)
+            let k = match gb_local_of(src, disks.view_of(), delta.view_of(), i) {
+                .Some(x) => x
+                .None => return .None
+            }
+            face[j] = disks[v].first + k.to_i32()
+            let pv = patch_uv[v]
+            pv[k] = gb_tex(corner_uv.view_of(), i)
+            patch_uv[v] = pv
+            j += 1u64
+        }
+        let vals: [[f32; 2]; 4] = [
+            gb_tex(corner_uv.view_of(), start1),
+            gb_tex(corner_uv.view_of(), start1 + 1u64),
+            gb_tex(corner_uv.view_of(), start1 + 2u64),
+            gb_tex(corner_uv.view_of(), start1 + 3u64),
+        ]
+        gb_emit(mut out, mut uv, src, face, 4u64, f1i, vals, has_uv)
+        f1i += 1u64
+        start1 += 4u64
+    }
+    let edge1: u64 = 0u64
+    while edge1 < sides.len() {
+        if !selected[edge1] {
+            edge1 += 1u64
+            continue
+        }
+        let pair = sides[edge1]
+        let a = match pair[0] {
+            .Some(x) => x
+            .None => return .None
+        }
+        let b = match pair[1] {
+            .Some(x) => x
+            .None => return .None
+        }
+        let la_start = match gb_local_of(src, disks.view_of(), delta.view_of(), a.start) {
+            .Some(x) => x
+            .None => return .None
+        }
+        let lb_end = match gb_local_of(src, disks.view_of(), delta.view_of(), b.end) {
+            .Some(x) => x
+            .None => return .None
+        }
+        let la_end = match gb_local_of(src, disks.view_of(), delta.view_of(), a.end) {
+            .Some(x) => x
+            .None => return .None
+        }
+        let lb_start = match gb_local_of(src, disks.view_of(), delta.view_of(), b.start) {
+            .Some(x) => x
+            .None => return .None
+        }
+        let start_ids = match disks[gb_vertex(src, a.start)].path(la_start, lb_end, segments) {
+            .Some(x) => x
+            .None => return .None
+        }
+        let end_ids = match disks[gb_vertex(src, a.end)].path(la_end, lb_start, segments) {
+            .Some(x) => x
+            .None => return .None
+        }
+        let k: u64 = 0u64
+        while k < segments {
+            let indices: [i32; 4] = [end_ids[k], start_ids[k], start_ids[k + 1u64], end_ids[k + 1u64]]
+            let owner: u64 = if k < (segments + 1u64) / 2u64 {
+                a.face
+            } else {
+                b.face
+            }
+            let vals: [[f32; 2]; 4] = [
+                gb_blend_uv(gb_tex(corner_uv.view_of(), a.end), gb_tex(corner_uv.view_of(), b.start), k, segments),
+                gb_blend_uv(gb_tex(corner_uv.view_of(), a.start), gb_tex(corner_uv.view_of(), b.end), k, segments),
+                gb_blend_uv(gb_tex(corner_uv.view_of(), a.start), gb_tex(corner_uv.view_of(), b.end), k + 1u64, segments),
+                gb_blend_uv(gb_tex(corner_uv.view_of(), a.end), gb_tex(corner_uv.view_of(), b.start), k + 1u64, segments),
+            ]
+            gb_emit(mut out, mut uv, src, indices, 4u64, owner, vals, has_uv)
+            k += 1u64
+        }
+        edge1 += 1u64
+    }
+    let v: u64 = 0u64
+    while v < disks.len() {
+        if disks[v].offsets.len() != 3u64 {
+            v += 1u64
+            continue
+        }
+        let values: [math.Vec2; 3] = [
+            math.Vec2.new(patch_uv[v][0][0], patch_uv[v][0][1]),
+            math.Vec2.new(patch_uv[v][1][0], patch_uv[v][1][1]),
+            math.Vec2.new(patch_uv[v][2][0], patch_uv[v][2][1]),
+        ]
+        let cx = (values[0].x + values[1].x + values[2].x) / 3.0f32
+        let cy = (values[0].y + values[1].y + values[2].y) / 3.0f32
+        let center: [f32; 2] = [cx, cy]
+        let boundary: [[f32; 2]; 12] = [
+            center, center, center, center, center, center,
+            center, center, center, center, center, center,
+        ]
+        let j: u64 = 0u64
+        while j < 3u64 {
+            let next = (j + 1u64) % 3u64
+            let ids = match disks[v].path(j, next, segments) {
+                .Some(x) => x
+                .None => return .None
+            }
+            let k: u64 = 0u64
+            while k < segments {
+                let idx = (ids[k] - disks[v].first).to_u64()
+                boundary[idx] = gb_blend_uv(patch_uv[v][j], patch_uv[v][next], k, segments)
+                k += 1u64
+            }
+            j += 1u64
+        }
+        if segments == 2u64 {
+            let faces: [[i32; 4]; 3] = [[0i32, 3i32, 4i32, 6i32], [1i32, 5i32, 4i32, 3i32], [2i32, 6i32, 4i32, 5i32]]
+            let fi2: u64 = 0u64
+            while fi2 < 3u64 {
+                gb_emit_patch(mut out, mut uv, src, disks[v], boundary, center, faces[fi2], 4u64, has_uv)
+                fi2 += 1u64
+            }
+        } else {
+            let faces: [[i32; 4]; 6] = [
+                [0i32, 3i32, 5i32, 4i32],
+                [3i32, 7i32, 8i32, 5i32],
+                [1i32, 6i32, 8i32, 7i32],
+                [6i32, 10i32, 11i32, 8i32],
+                [2i32, 9i32, 11i32, 10i32],
+                [9i32, 4i32, 5i32, 11i32],
+            ]
+            let fi2: u64 = 0u64
+            while fi2 < 6u64 {
+                gb_emit_patch(mut out, mut uv, src, disks[v], boundary, center, faces[fi2], 4u64, has_uv)
+                fi2 += 1u64
+            }
+            let tri: [i32; 4] = [5i32, 8i32, 11i32, 0i32]
+            gb_emit_patch(mut out, mut uv, src, disks[v], boundary, center, tri, 3u64, has_uv)
+        }
+        v += 1u64
+    }
+    out.uvs = uv
+    if segments == 3u64 && src.uvs.len() > 0u64 {
+        match grid_uvs(
+            src,
+            out,
+            sides.view_of(),
+            disks.view_of(),
+            selected.view_of(),
+            out_orig_vertex.view_of(),
+            segments,
+        ) {
+            .Some(new_uv) => {
+                out.uvs = new_uv
+            }
+            .None => {}
+        }
+    }
+    let all_sharp = true
+    let sfi: u64 = 0u64
+    while sfi < out.sharp_face.len() {
+        if !out.sharp_face[sfi] {
+            all_sharp = false
+            break
+        }
+        sfi += 1u64
+    }
+    if all_sharp {
+        // Suppress round-off seams where successive flat strips meet.
+        // Blender's glTF exporter identifies normals at four decimal places.
+        // Keep a unit, full-precision representative for each direction.
+        let directions = Map.new<(i32, i32, i32), [f32; 3]>()
+        let normals = Vec.with_capacity<[f32; 3]>(out.face_count())
+        let fi3: u64 = 0u64
+        while fi3 < out.face_count() {
+            let face = match out.face_verts(fi3) {
+                .Some(x) => x
+                .None => return .None
+            }
+            let n = ba_core.blend_bridge.polygon_caps.normal(out, face)
+            let key = (
+                (n[0] * 10000.0f32).round_ties_even().to_i32(),
+                (n[1] * 10000.0f32).round_ties_even().to_i32(),
+                (n[2] * 10000.0f32).round_ties_even().to_i32(),
+            )
+            match directions.lookup(key) {
+                .Some(existing) => {
+                    normals.push(existing)
+                }
+                .None => {
+                    directions.insert(key, n)
+                    normals.push(n)
+                }
+            }
+            fi3 += 1u64
+        }
+        out.custom_normals = .Some(ba_blend.CustomNormals.Float {
+            domain: ba_blend.MeshDomain.Face,
+            values: normals,
+        })
+    }
+    .Some(out)
+}

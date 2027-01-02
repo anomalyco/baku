@@ -1,0 +1,771 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.svg.geometry
+
+pub const MAX_PATH_POINTS: u64 = 2_000_000u64
+pub const MAX_PATH_TOKENS: u64 = 4_000_000u64
+
+@derive(Copy)
+pub struct Corner {
+    pub x: f64
+    pub y: f64
+    pub handle_right: Option<(f64, f64)>
+}
+
+pub struct SvgPoint {
+    pub x: f64
+    pub y: f64
+    pub handle_left: Option<(f64, f64)>
+    pub handle_left_type: str
+    pub handle_right: Option<(f64, f64)>
+    pub handle_right_type: str
+}
+
+pub struct Spline {
+    pub points: Vec<SvgPoint>
+    pub closed: bool
+}
+
+pub fn Spline.fix_up_closing_handles(mut s: Spline) {
+    if !s.closed || s.points.len() < 2u64 {
+        return
+    }
+    let n: u64 = s.points.len()
+    let last_idx: u64 = n - 1u64
+    if s.points[0u64].handle_left_type == "FREE" && s.points[last_idx].handle_right_type == "VECTOR" {
+        let lx: f64 = s.points[last_idx].x
+        let ly: f64 = s.points[last_idx].y
+        s.points[last_idx].handle_right_type = "FREE"
+        s.points[last_idx].handle_right = .Some((lx, ly))
+    }
+    if s.points[last_idx].handle_right_type == "FREE" && s.points[0u64].handle_left_type == "VECTOR" {
+        let fx: f64 = s.points[0u64].x
+        let fy: f64 = s.points[0u64].y
+        s.points[0u64].handle_left_type = "FREE"
+        s.points[0u64].handle_left = .Some((fx, fy))
+    }
+}
+
+priv struct PathData {
+    pub tokens: Vec<str>
+    pub index: u64
+}
+
+priv fn is_command(c: u8) -> bool {
+    c == 'm' || c == 'l' || c == 'h' || c == 'v' || c == 'c' || c == 's' || c == 'q' || c == 't' || c == 'a' || c == 'z' || c == 'M' || c == 'L' || c == 'H' || c == 'V' || c == 'C' || c == 'S' || c == 'Q' || c == 'T' || c == 'A' || c == 'Z'
+}
+
+priv fn is_ascii_digit_byte(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_lower_char(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    let c: u8 = s.byte(0u64)
+    c >= 'a' && c <= 'z'
+}
+
+priv fn is_alpha(token: str) -> bool {
+    if token.len() != 1u64 {
+        return false
+    }
+    let c: u8 = token.byte(0u64)
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn point_finite(pt: (f64, f64)) -> bool {
+    std.f64.is_finite(pt.0) && std.f64.is_finite(pt.1)
+}
+
+priv fn is_valid_path_command(cmd: str) -> bool {
+    cmd == "M" || cmd == "m" || cmd == "L" || cmd == "l" || cmd == "H" || cmd == "h" || cmd == "V" || cmd == "v" || cmd == "C" || cmd == "c" || cmd == "S" || cmd == "s" || cmd == "Q" || cmd == "q" || cmd == "T" || cmd == "t" || cmd == "A" || cmd == "a" || cmd == "Z" || cmd == "z"
+}
+
+priv fn PathData.new(d: str) -> Result<PathData, str> {
+    let n: u64 = d.len()
+    let tokens: Vec<str> = Vec.new<str>()
+    let current_command: u8 = 0u8
+    let arg_index: u32 = 1u32
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = d.byte(i)
+        if c == ' ' || c == ',' || c == '\t' {
+            // separator
+        } else if is_command(c) {
+            if tokens.len() >= MAX_PATH_TOKENS {
+                return .Err("SVG path data has more than the ${MAX_PATH_TOKENS} token limit")
+            }
+            tokens.push(d[i..i + 1u64].clone())
+            current_command = c
+            arg_index = 1u32
+        } else if c == '-' || c == '.' || is_ascii_digit_byte(c) {
+            let is_arc_flag: bool = (current_command == 'a' || current_command == 'A') && (arg_index % 7u32 == 4u32 || arg_index % 7u32 == 5u32)
+            if is_arc_flag {
+                if tokens.len() >= MAX_PATH_TOKENS {
+                    return .Err("SVG path data has more than the ${MAX_PATH_TOKENS} token limit")
+                }
+                tokens.push(d[i..i + 1u64].clone())
+                arg_index += 1u32
+                i += 1u64
+                continue
+            }
+            let rf: Result<(str, u64), str> = ba_commands.assets.svg.util.read_float_span(d, i)
+            let pair: (str, u64) = match rf {
+                .Ok(p) => p
+                .Err(e) => return .Err(e)
+            }
+            if tokens.len() >= MAX_PATH_TOKENS {
+                return .Err("SVG path data has more than the ${MAX_PATH_TOKENS} token limit")
+            }
+            arg_index += 1u32
+            tokens.push(pair.0.clone())
+            i = pair.1
+            continue
+        }
+        i += 1u64
+    }
+    .Ok(PathData { tokens: tokens, index: 0u64 })
+}
+
+priv fn PathData.eof(d: PathData) -> bool {
+    d.index >= d.tokens.len()
+}
+
+priv fn PathData.cur(d: PathData) -> Option<str> {
+    if d.index >= d.tokens.len() {
+        .None
+    } else {
+        .Some(d.tokens[d.index].clone())
+    }
+}
+
+priv fn PathData.lookup_next(d: PathData) -> Option<str> {
+    if d.index >= d.tokens.len() {
+        .None
+    } else {
+        .Some(d.tokens[d.index].clone())
+    }
+}
+
+priv fn PathData.next(mut d: PathData) -> Option<str> {
+    if d.index >= d.tokens.len() {
+        return .None
+    }
+    let tok: str = d.tokens[d.index].clone()
+    d.index += 1u64
+    .Some(tok)
+}
+
+priv fn PathData.next_coord(mut d: PathData) -> Result<f64, str> {
+    let nxt: Option<str> = d.next()
+    let token: str = match nxt {
+        .Some(t) => t
+        .None => return .Err("SVG path data ends in the middle of a command")
+    }
+    let pa: Option<f64> = ba_commands.jv.parse_f64_opt(token)
+    let value: f64 = match pa {
+        .Some(v) => v
+        .None => return .Err("Invalid path coordinate '${token}'")
+    }
+    if !std.f64.is_finite(value) {
+        return .Err("Non-finite path coordinate '${token}'")
+    }
+    .Ok(value)
+}
+
+pub struct PathParser {
+    priv data: PathData
+    priv point: Option<(f64, f64)>
+    priv handle: Option<(f64, f64)>
+    priv splines: Vec<Spline>
+    priv spline: Option<u64>
+    priv points: u64
+    priv use_fill: bool
+}
+
+pub fn PathParser.new(d: str, use_fill: bool) -> Result<PathParser, str> {
+    let data_r: Result<PathData, str> = PathData.new(d)
+    let data: PathData = match data_r {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(PathParser {
+        data: data
+        point: .None
+        handle: .None
+        splines: Vec.new<Spline>()
+        spline: .None
+        points: 0u64
+        use_fill: use_fill
+    })
+}
+
+priv fn PathParser.current(p: PathParser, command: str) -> Result<(f64, f64), str> {
+    match p.point {
+        .Some(pt) => .Ok(pt)
+        .None => .Err("SVG path data uses '${command}' before a moveto command establishes a point")
+    }
+}
+
+priv fn PathParser.coord_pair(mut p: PathParser, relative: bool) -> Result<(f64, f64), str> {
+    let xr: f64 = p.data.next_coord()?
+    let yr: f64 = p.data.next_coord()?
+    let x: f64 = xr
+    let y: f64 = yr
+    if relative {
+        match p.point {
+            .Some(pt) => {
+                x = x + pt.0
+                y = y + pt.1
+            }
+            .None => {}
+        }
+    }
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        return .Err("SVG path data has a non-finite coordinate")
+    }
+    .Ok((x, y))
+}
+
+priv fn PathParser.append_point(
+    mut p: PathParser,
+    x: f64,
+    y: f64,
+    handle_left: Option<(f64, f64)>,
+    handle_left_type: str,
+    handle_right: Option<(f64, f64)>,
+    handle_right_type: str,
+) -> Result<(), str> {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        return .Err("SVG path data has a non-finite coordinate")
+    }
+    let lbad: bool = match handle_left {
+        .Some(h) => !point_finite(h)
+        .None => false
+    }
+    if lbad {
+        return .Err("SVG path data has a non-finite coordinate")
+    }
+    let rbad: bool = match handle_right {
+        .Some(h) => !point_finite(h)
+        .None => false
+    }
+    if rbad {
+        return .Err("SVG path data has a non-finite coordinate")
+    }
+    let sp_opt: Option<u64> = p.spline
+    let index: u64 = match sp_opt {
+        .Some(i) => i
+        .None => {
+            p.splines.push(Spline { points: Vec.new<SvgPoint>(), closed: false })
+            let ni: u64 = p.splines.len() - 1u64
+            p.spline = .Some(ni)
+            ni
+        }
+    }
+    let cnt: u64 = p.splines[index].points.len()
+    if cnt > 0u64 {
+        let fx: f64 = p.splines[index].points[0u64].x
+        let fy: f64 = p.splines[index].points[0u64].y
+        if ba_commands.assets.svg.util.check_points_equal((fx, fy), (x, y)) {
+            match handle_left {
+                .Some(hl) => {
+                    p.splines[index].points[0u64].handle_left = .Some(hl)
+                    p.splines[index].points[0u64].handle_left_type = "FREE"
+                }
+                .None => {}
+            }
+            if handle_left_type != "VECTOR" {
+                p.splines[index].points[0u64].handle_left_type = handle_left_type.clone()
+            }
+            let is_eof: bool = p.data.eof()
+            let next_is_m: bool = match p.data.lookup_next() {
+                .Some(tok) => ba_commands.jv.eq_ci(tok, "m")
+                .None => false
+            }
+            if is_eof || next_is_m {
+                p.splines[index].closed = true
+            }
+            return .Ok(())
+        }
+        let last_i: u64 = cnt - 1u64
+        if p.splines[index].points[last_i].handle_right_type == "VECTOR" && handle_left_type == "FREE" {
+            let lx: f64 = p.splines[index].points[last_i].x
+            let ly: f64 = p.splines[index].points[last_i].y
+            p.splines[index].points[last_i].handle_right = .Some((lx, ly))
+            p.splines[index].points[last_i].handle_right_type = "FREE"
+        }
+    }
+    let cnt2: u64 = p.splines[index].points.len()
+    let last_type_free: bool = if cnt2 == 0u64 {
+        false
+    } else {
+        p.splines[index].points[cnt2 - 1u64].handle_right_type == "FREE"
+    }
+    let do_vector_fix: bool = last_type_free && handle_left_type == "VECTOR"
+    let hl_final: Option<(f64, f64)> = if do_vector_fix {
+        .Some((x, y))
+    } else {
+        handle_left
+    }
+    let hlt_final: str = if do_vector_fix {
+        "FREE"
+    } else {
+        handle_left_type.clone()
+    }
+    if p.points >= MAX_PATH_POINTS {
+        return .Err("SVG path data has more than the ${MAX_PATH_POINTS} point limit")
+    }
+    p.points += 1u64
+    p.splines[index].points.push(SvgPoint {
+        x: x
+        y: y
+        handle_left: hl_final
+        handle_left_type: hlt_final
+        handle_right: handle_right
+        handle_right_type: handle_right_type.clone()
+    })
+    .Ok(())
+}
+
+priv fn PathParser.update_handle(
+    mut p: PathParser,
+    handle: Option<(f64, f64)>,
+    handle_type: Option<str>,
+) -> Result<(), str> {
+    let si: u64 = match p.spline {
+        .Some(i) => i
+        .None => return .Ok(())
+    }
+    let cnt: u64 = p.splines[si].points.len()
+    if cnt == 0u64 {
+        return .Ok(())
+    }
+    let last_i: u64 = cnt - 1u64
+    match handle_type {
+        .Some(ht) => {
+            p.splines[si].points[last_i].handle_right_type = ht.clone()
+        }
+        .None => {}
+    }
+    match handle {
+        .Some(h) => {
+            if !std.f64.is_finite(h.0) || !std.f64.is_finite(h.1) {
+                return .Err("SVG path data has a non-finite handle")
+            }
+            p.splines[si].points[last_i].handle_right = .Some(h)
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+priv fn PathParser.move_to(mut p: PathParser, code: str) -> Result<(), str> {
+    let relative: bool = is_lower_char(code)
+    let cp0: (f64, f64) = p.coord_pair(relative)?
+    let x0: f64 = cp0.0
+    let y0: f64 = cp0.1
+    p.spline = .None
+    p.point = .Some((x0, y0))
+    let cur: Option<str> = p.data.cur()
+    loop {
+        let token: str = match cur {
+            .Some(t) => t
+            .None => break
+        }
+        if is_alpha(token) {
+            break
+        }
+        let cp1: (f64, f64) = p.coord_pair(relative)?
+        let x1: f64 = cp1.0
+        let y1: f64 = cp1.1
+        if p.spline is .None {
+            let cx: (f64, f64) = p.current(code)?
+            p.append_point(cx.0, cx.1, .None, "VECTOR", .None, "VECTOR")?
+        }
+        p.append_point(x1, y1, .None, "VECTOR", .None, "VECTOR")?
+        p.point = .Some((x1, y1))
+        cur = p.data.cur()
+    }
+    p.handle = .None
+    .Ok(())
+}
+
+priv fn PathParser.line_to(mut p: PathParser, code: str) -> Result<(), str> {
+    let c_lower: str = ba_commands.jv.lower(code)
+    let cur: Option<str> = p.data.cur()
+    loop {
+        let token: str = match cur {
+            .Some(t) => t
+            .None => break
+        }
+        if is_alpha(token) {
+            break
+        }
+        let cpair: (f64, f64) = p.current(code)?
+        let cx: f64 = cpair.0
+        let cy: f64 = cpair.1
+        let xy: (f64, f64) = if c_lower == "l" {
+            p.coord_pair(code == "l")?
+        } else if c_lower == "h" {
+            let hx: f64 = p.data.next_coord()?
+            if code == "h" {
+                (hx + cx, cy)
+            } else {
+                (hx, cy)
+            }
+        } else {
+            let vy: f64 = p.data.next_coord()?
+            if code == "v" {
+                (cx, vy + cy)
+            } else {
+                (cx, vy)
+            }
+        }
+        let x: f64 = xy.0
+        let y: f64 = xy.1
+        if p.spline is .None {
+            p.append_point(cx, cy, .None, "VECTOR", .None, "VECTOR")?
+        }
+        p.append_point(x, y, .None, "VECTOR", .None, "VECTOR")?
+        p.point = .Some((x, y))
+        cur = p.data.cur()
+    }
+    p.handle = .None
+    .Ok(())
+}
+
+priv fn PathParser.curve_to_cs(mut p: PathParser, code: str) -> Result<(), str> {
+    let c_lower: str = ba_commands.jv.lower(code)
+    let relative: bool = is_lower_char(code)
+    let cur: Option<str> = p.data.cur()
+    loop {
+        let token: str = match cur {
+            .Some(t) => t
+            .None => break
+        }
+        if is_alpha(token) {
+            break
+        }
+        let pt: (f64, f64) = p.current(code)?
+        let px: f64 = pt.0
+        let py: f64 = pt.1
+        let cp1: (f64, f64) = if c_lower == "c" {
+            p.coord_pair(relative)?
+        } else {
+            match p.handle {
+                .Some(h) => (px + (px - h.0), py + (py - h.1))
+                .None => pt
+            }
+        }
+        let x1: f64 = cp1.0
+        let y1: f64 = cp1.1
+        let cp2: (f64, f64) = p.coord_pair(relative)?
+        let x2: f64 = cp2.0
+        let y2: f64 = cp2.1
+        let cp3: (f64, f64) = p.coord_pair(relative)?
+        let x: f64 = cp3.0
+        let y: f64 = cp3.1
+        if p.spline is .None {
+            p.append_point(px, py, .Some(pt), "FREE", .Some((x1, y1)), "FREE")?
+        } else {
+            p.update_handle(.Some((x1, y1)), .Some("FREE"))?
+        }
+        p.append_point(x, y, .Some((x2, y2)), "FREE", .Some((x, y)), "FREE")?
+        p.point = .Some((x, y))
+        p.handle = .Some((x2, y2))
+        cur = p.data.cur()
+    }
+    .Ok(())
+}
+
+priv fn PathParser.curve_to_qt(mut p: PathParser, code: str) -> Result<(), str> {
+    let c_lower: str = ba_commands.jv.lower(code)
+    let relative: bool = is_lower_char(code)
+    let cur: Option<str> = p.data.cur()
+    loop {
+        let token: str = match cur {
+            .Some(t) => t
+            .None => break
+        }
+        if is_alpha(token) {
+            break
+        }
+        let pt: (f64, f64) = p.current(code)?
+        let px: f64 = pt.0
+        let py: f64 = pt.1
+        let cp1: (f64, f64) = if c_lower == "q" {
+            p.coord_pair(relative)?
+        } else {
+            match p.handle {
+                .Some(h) => (px + (px - h.0), py + (py - h.1))
+                .None => pt
+            }
+        }
+        let x1: f64 = cp1.0
+        let y1: f64 = cp1.1
+        let cp2: (f64, f64) = p.coord_pair(relative)?
+        let x: f64 = cp2.0
+        let y: f64 = cp2.1
+        let pts_equal: bool = ba_commands.assets.svg.util.check_points_equal((x, y), pt)
+        if !pts_equal {
+            if p.spline is .None {
+                p.append_point(px, py, .Some(pt), "FREE", .Some(pt), "FREE")?
+            }
+            p.append_point(x, y, .Some((x1, y1)), "FREE", .Some((x, y)), "FREE")?
+        }
+        p.point = .Some((x, y))
+        p.handle = .Some((x1, y1))
+        cur = p.data.cur()
+    }
+    .Ok(())
+}
+
+priv fn PathParser.calc_arc(
+    mut p: PathParser,
+    rx_in: f64,
+    ry_in: f64,
+    ang: f64,
+    fa: f64,
+    fs: f64,
+    x: f64,
+    y: f64,
+) -> Result<(), str> {
+    let cpt: (f64, f64) = p.current("a")?
+    let cpx: f64 = cpt.0
+    let cpy: f64 = cpt.1
+    let rx0: f64 = std.f64.abs(rx_in)
+    let ry0: f64 = std.f64.abs(ry_in)
+    let py_raw: f64 = (std.f64.cos(ang) * (cpy - y) - std.f64.sin(ang) * (cpx - x)) * 0.5
+    let pyv: f64 = std.f64.pow(std.f64.abs(py_raw), 2.0)
+    let rpy: f64 = if std.f64.abs(ry0) > 0.0 {
+        pyv / std.f64.pow(ry0, 2.0)
+    } else {
+        0.0
+    }
+    let pl_gt: bool = rpy > 1.0
+    let pl1: f64 = if pl_gt { std.f64.sqrt(rpy) } else { rpy }
+    let rx: f64 = if pl_gt { rx0 * pl1 } else { rx0 }
+    let ry: f64 = if pl_gt { ry0 * pl1 } else { ry0 }
+    let ca_a: f64 = std.f64.cos(ang)
+    let sa_a: f64 = std.f64.sin(ang)
+    let carx: f64 = if std.f64.abs(rx) > 0.0 { ca_a / rx } else { 0.0 }
+    let sarx: f64 = if std.f64.abs(rx) > 0.0 { sa_a / rx } else { 0.0 }
+    let cary: f64 = if std.f64.abs(ry) > 0.0 { ca_a / ry } else { 0.0 }
+    let sary: f64 = if std.f64.abs(ry) > 0.0 { sa_a / ry } else { 0.0 }
+    let tx0: f64 = carx * cpx + sarx * cpy
+    let ty0: f64 = -sary * cpx + cary * cpy
+    let tx1: f64 = carx * x + sarx * y
+    let ty1: f64 = -sary * x + cary * y
+    let d: f64 = (tx1 - tx0) * (tx1 - tx0) + (ty1 - ty0) * (ty1 - ty0)
+    let sq_raw: f64 = if std.f64.abs(d) > 0.0 { 1.0 / d - 0.25 } else { -0.25 }
+    let sq: f64 = if sq_raw < 0.0 { 0.0 } else { sq_raw }
+    let sf_mag: f64 = std.f64.sqrt(sq)
+    let sf: f64 = if fs == fa { -sf_mag } else { sf_mag }
+    let xc: f64 = 0.5 * (tx0 + tx1) - sf * (ty1 - ty0)
+    let yc: f64 = 0.5 * (ty0 + ty1) + sf * (tx1 - tx0)
+    let ang_0: f64 = std.f64.atan2(ty0 - yc, tx0 - xc)
+    let ang_1: f64 = std.f64.atan2(ty1 - yc, tx1 - xc)
+    let ang_arc_raw: f64 = ang_1 - ang_0
+    let ang_arc: f64 = if ang_arc_raw < 0.0 && fs == 1.0 {
+        ang_arc_raw + 2.0 * std.f64.PI
+    } else if ang_arc_raw > 0.0 && fs == 0.0 {
+        ang_arc_raw - 2.0 * std.f64.PI
+    } else {
+        ang_arc_raw
+    }
+    let n_segs_f: f64 = std.f64.ceil(std.f64.abs(ang_arc) * 2.0 / (std.f64.PI * 0.5 + 0.001))
+    if !std.f64.is_finite(n_segs_f) {
+        return .Err("SVG arc produced an invalid segment count")
+    }
+    let n_segs: i64 = n_segs_f.to_i64()
+    if n_segs < 0i64 {
+        return .Err("SVG arc produced an invalid segment count")
+    }
+    let n_segs_u: u64 = n_segs.to_u64()
+    if std.u64.saturating_add(p.points, n_segs_u) > MAX_PATH_POINTS {
+        return .Err("SVG path data has more than the ${MAX_PATH_POINTS} point limit")
+    }
+    if p.spline is .None {
+        p.append_point(cpx, cpy, .Some((cpx, cpy)), "FREE", .Some((cpx, cpy)), "FREE")?
+    }
+    let n_segs_f2: f64 = n_segs_u.to_f64()
+    let ca: f64 = std.f64.cos(ang)
+    let sa: f64 = std.f64.sin(ang)
+    for i in 0u64..n_segs_u {
+        let i_f: f64 = i.to_f64()
+        let i1_f: f64 = (i + 1u64).to_f64()
+        let ang_a: f64 = ang_0 + i_f * ang_arc / n_segs_f2
+        let ang_b: f64 = ang_0 + i1_f * ang_arc / n_segs_f2
+        let ang_demi: f64 = 0.25 * (ang_b - ang_a)
+        let sd: f64 = std.f64.sin(ang_demi)
+        let t: f64 = 2.66666 * sd * sd / std.f64.sin(ang_demi * 2.0)
+        let ax1: f64 = xc + std.f64.cos(ang_a) - t * std.f64.sin(ang_a)
+        let ay1: f64 = yc + std.f64.sin(ang_a) + t * std.f64.cos(ang_a)
+        let ax2: f64 = xc + std.f64.cos(ang_b)
+        let ay2: f64 = yc + std.f64.sin(ang_b)
+        let ax3: f64 = ax2 + t * std.f64.sin(ang_b)
+        let ay3: f64 = ay2 - t * std.f64.cos(ang_b)
+        let coord1: (f64, f64) = (
+            (ca * rx) * ax1 + (-sa * ry) * ay1,
+            (sa * rx) * ax1 + (ca * ry) * ay1,
+        )
+        let coord2: (f64, f64) = (
+            (ca * rx) * ax3 + (-sa * ry) * ay3,
+            (sa * rx) * ax3 + (ca * ry) * ay3,
+        )
+        let coord3: (f64, f64) = (
+            (ca * rx) * ax2 + (-sa * ry) * ay2,
+            (sa * rx) * ax2 + (ca * ry) * ay2,
+        )
+        p.update_handle(.Some(coord1), .Some("FREE"))?
+        p.append_point(coord3.0, coord3.1, .Some(coord2), "FREE", .Some(coord3), "FREE")?
+    }
+    .Ok(())
+}
+
+priv fn PathParser.curve_to_a(mut p: PathParser, code: str) -> Result<(), str> {
+    let relative: bool = is_lower_char(code)
+    let cur: Option<str> = p.data.cur()
+    loop {
+        let token: str = match cur {
+            .Some(t) => t
+            .None => break
+        }
+        if is_alpha(token) {
+            break
+        }
+        let rx: f64 = p.next_float()?
+        let ry: f64 = p.next_float()?
+        let ang: f64 = p.next_float()? / 180.0 * std.f64.PI
+        let fa: f64 = p.next_float()?
+        let fs: f64 = p.next_float()?
+        let xy: (f64, f64) = p.coord_pair(relative)?
+        let x: f64 = xy.0
+        let y: f64 = xy.1
+        p.calc_arc(rx, ry, ang, fa, fs, x, y)?
+        p.point = .Some((x, y))
+        p.handle = .None
+        cur = p.data.cur()
+    }
+    .Ok(())
+}
+
+priv fn PathParser.next_float(mut p: PathParser) -> Result<f64, str> {
+    let nxt: Option<str> = p.data.next()
+    let token: str = match nxt {
+        .Some(t) => t
+        .None => return .Err("SVG path data ends in the middle of a command")
+    }
+    let pf: Option<f64> = ba_commands.jv.parse_f64_opt(token)
+    let value: f64 = match pf {
+        .Some(v) => v
+        .None => return .Err("Invalid path number '${token}'")
+    }
+    if !std.f64.is_finite(value) {
+        return .Err("Non-finite path number '${token}'")
+    }
+    .Ok(value)
+}
+
+priv fn PathParser.close(mut p: PathParser) {
+    let si_r: Option<u64> = p.spline
+    match si_r {
+        .Some(idx) => {
+            let cnt: u64 = p.splines[idx].points.len()
+            if cnt > 0u64 {
+                let fx: f64 = p.splines[idx].points[0u64].x
+                let fy: f64 = p.splines[idx].points[0u64].y
+                p.splines[idx].closed = true
+                p.point = .Some((fx, fy))
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn PathParser.close_implicitly(mut p: PathParser) {
+    match p.spline {
+        .Some(idx) => {
+            p.splines[idx].closed = true
+        }
+        .None => {}
+    }
+}
+
+pub fn PathParser.parse(mut p: PathParser) -> Result<Vec<Spline>, str> {
+    let closed: bool = false
+    while !p.data.eof() {
+        let cmd: str = match p.data.next() {
+            .Some(c) => c
+            .None => break
+        }
+        if !is_valid_path_command(cmd) {
+            return .Err("Unknown path command: ${cmd}")
+        }
+        closed = cmd == "Z" || cmd == "z"
+        if (cmd == "M" || cmd == "m") && p.use_fill && !closed {
+            p.close_implicitly()
+        }
+        match cmd {
+            "M" | "m" => { p.move_to(cmd)? }
+            "L" | "l" | "H" | "h" | "V" | "v" => { p.line_to(cmd)? }
+            "C" | "c" | "S" | "s" => { p.curve_to_cs(cmd)? }
+            "Q" | "q" | "T" | "t" => { p.curve_to_qt(cmd)? }
+            "A" | "a" => { p.curve_to_a(cmd)? }
+            _ => { p.close() }
+        }
+    }
+    if p.use_fill && !closed {
+        p.close_implicitly()
+    }
+    .Ok(p.splines.clone())
+}
+
+pub fn rect_corners(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> (Vec<Corner>, bool) {
+    if rx != 0.0 || ry != 0.0 {
+        let v: Vec<Corner> = Vec.new<Corner>()
+        v.push(Corner { x: x + rx, y: y, handle_right: .None })
+        v.push(Corner { x: x + w - rx, y: y, handle_right: .Some((x + w, y)) })
+        v.push(Corner { x: x + w, y: y + ry, handle_right: .None })
+        v.push(Corner { x: x + w, y: y + h - ry, handle_right: .Some((x + w, y + h)) })
+        v.push(Corner { x: x + w - rx, y: y + h, handle_right: .None })
+        v.push(Corner { x: x + rx, y: y + h, handle_right: .Some((x, y + h)) })
+        v.push(Corner { x: x, y: y + h - ry, handle_right: .None })
+        v.push(Corner { x: x, y: y + ry, handle_right: .Some((x, y)) })
+        (v, true)
+    } else {
+        let v: Vec<Corner> = Vec.new<Corner>()
+        v.push(Corner { x: x, y: y, handle_right: .None })
+        v.push(Corner { x: x + w, y: y, handle_right: .None })
+        v.push(Corner { x: x + w, y: y + h, handle_right: .None })
+        v.push(Corner { x: x, y: y + h, handle_right: .None })
+        (v, false)
+    }
+}
+
+pub fn ellipse_points(cx: f64, cy: f64, rx: f64, ry: f64) -> [[(f64, f64); 3]; 4] {
+    [
+        [
+            (cx - rx, cy),
+            (cx - rx, cy + ry * 0.552),
+            (cx - rx, cy - ry * 0.552),
+        ],
+        [
+            (cx, cy - ry),
+            (cx - rx * 0.552, cy - ry),
+            (cx + rx * 0.552, cy - ry),
+        ],
+        [
+            (cx + rx, cy),
+            (cx + rx, cy - ry * 0.552),
+            (cx + rx, cy + ry * 0.552),
+        ],
+        [
+            (cx, cy + ry),
+            (cx + rx * 0.552, cy + ry),
+            (cx - rx * 0.552, cy + ry),
+        ],
+    ]
+}

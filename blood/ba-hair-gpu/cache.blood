@@ -1,0 +1,693 @@
+namespace ba_hair_gpu
+
+// Blender PC2 point caches, take identity keys, and BAHAIR01/02/03 asset codecs.
+// All numeric data is little-endian; failures are checked, never trapped.
+
+priv const cac_PC2_MAGIC: [u8; 12] = b"POINTCACHE2\x00"
+priv const cac_PC2_HEADER: u64 = 32u64
+priv const cac_PC2_MAX_FRAMES: u32 = 2147483647u32
+priv const cac_BAHAIR01_MAGIC: [u8; 8] = b"BAHAIR01"
+priv const cac_BAHAIR02_MAGIC: [u8; 8] = b"BAHAIR02"
+priv const cac_BAHAIR03_MAGIC: [u8; 8] = b"BAHAIR03"
+
+priv fn cac_finite3(p: [f32; 3]) -> bool {
+    std.f32.is_finite(p[0])
+        && std.f32.is_finite(p[1])
+        && std.f32.is_finite(p[2])
+}
+
+priv fn cac_color_bits(v: f32) -> u32 {
+    std.f32.to_bits(if v == 0.0f32 { 0.0f32 } else { v })
+}
+
+priv fn cac_need(bytes: [u8], at: u64, n: u64, what: str) fails { Error } {
+    if at > bytes.len() || n > bytes.len() - at {
+        fail err_invalid("truncated ${what}")
+    }
+}
+
+priv fn cac_read_u32_le(bytes: [u8], at: u64, what: str) -> u32 fails { Error } {
+    cac_need(bytes, at, 4u64, what)?
+    std.bytes.load_u32_le(bytes, at)
+}
+
+priv fn cac_read_color_f32_le(bytes: [u8], at: u64, what: str) -> f32 fails { Error } {
+    let bits = cac_read_u32_le(bytes, at, what)?
+    if bits == 0x80000000u32 {
+        fail err_invalid("noncanonical float in ${what}")
+    }
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) {
+        fail err_invalid("nonfinite float in ${what}")
+    }
+    v
+}
+
+priv fn cac_read_hash32(bytes: [u8], at: u64, what: str) -> [u8; 32] fails { Error } {
+    cac_need(bytes, at, 32u64, what)?
+    let out: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        out[i] = bytes[at + i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn cac_read_geometry16(bytes: [u8], at: u64, what: str) -> [u8; 16] fails { Error } {
+    cac_need(bytes, at, 16u64, what)?
+    let out: [u8; 16] = [0u8; 16]
+    let i = 0u64
+    while i < 16u64 {
+        out[i] = bytes[at + i]
+        i += 1u64
+    }
+    out
+}
+
+// Validate a complete POINTCACHE2 file and return its point and frame counts.
+priv fn cac_pc2_validate(file: [u8]) -> (u32, u32) fails { Error } {
+    if file.len() < cac_PC2_HEADER || !std.bytes.starts_with(file, cac_PC2_MAGIC) {
+        fail err_invalid("wrong cache signature")
+    }
+    let version = std.bytes.load_u32_le(file, 12u64)
+    let points = std.bytes.load_u32_le(file, 16u64)
+    let reserved = std.bytes.load_u32_le(file, 20u64)
+    let unit = std.bytes.load_u32_le(file, 24u64)
+    let frames = std.bytes.load_u32_le(file, 28u64)
+    if version != 1u32
+        || reserved != 0u32
+        || unit != 0x3f800000u32
+        || points == 0u32
+        || frames == 0u32
+        || frames > cac_PC2_MAX_FRAMES
+    {
+        fail err_invalid("invalid or nonfinite PC2 payload")
+    }
+    let frame_bytes = checked_mul_u64(points.to_u64(), 12u64)
+        ?? fail err_invalid("invalid or nonfinite PC2 payload")
+    let payload_bytes = checked_mul_u64(frame_bytes, frames.to_u64())
+        ?? fail err_invalid("invalid or nonfinite PC2 payload")
+    let total = checked_add_u64(payload_bytes, cac_PC2_HEADER)
+        ?? fail err_invalid("invalid or nonfinite PC2 payload")
+    if total != file.len() {
+        fail err_invalid("invalid or nonfinite PC2 payload")
+    }
+    let at = cac_PC2_HEADER
+    while at < file.len() {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(file, at))
+        if !std.f32.is_finite(v) {
+            fail err_invalid("invalid or nonfinite PC2 payload")
+        }
+        at += 4u64
+    }
+    (points, frames)
+}
+
+/// Streaming POINTCACHE2 writer. Frame-major, little-endian f32 XYZ triples.
+pub struct PointCache {
+    priv out: std.bytes.Bytes
+    priv count: u64
+    priv left: u32
+}
+
+pub fn PointCache.new(guides: u64, frames: u32) -> PointCache fails { Error } {
+    let count = checked_mul_u64(guides, POINTS) ?? fail err_invalid("invalid PC2 dimensions")
+    if guides == 0u64 || frames == 0u32 || frames > cac_PC2_MAX_FRAMES {
+        fail err_invalid("invalid PC2 dimensions")
+    }
+    PointCache.new_points(count, frames)?
+}
+
+pub fn PointCache.new_points(count: u64, frames: u32) -> PointCache fails { Error } {
+    if count == 0u64
+        || count > 4294967295u64
+        || frames == 0u32
+        || frames > cac_PC2_MAX_FRAMES
+    {
+        fail err_invalid("invalid PC2 shape")
+    }
+    let out = std.bytes.Bytes.with_capacity(cac_PC2_HEADER)
+    out.push_bytes(cac_PC2_MAGIC)
+    out.push_u32_le(1u32)
+    out.push_u32_le(count.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(0x3f800000u32)
+    out.push_u32_le(frames)
+    PointCache { out: out, count: count, left: frames }
+}
+
+pub fn PointCache.write_frame(mut c: PointCache, values: [[f32; 3]]) -> () fails { Error } {
+    if c.left == 0u32 || values.len() != c.count {
+        fail err_invalid("invalid PC2 frame")
+    }
+    let i = 0u64
+    while i < values.len() {
+        if !cac_finite3(values[i]) {
+            fail err_invalid("invalid PC2 frame")
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < values.len() {
+        let p = values[i]
+        c.out.push_u32_le(std.f32.to_bits(p[0]))
+        c.out.push_u32_le(std.f32.to_bits(p[1]))
+        c.out.push_u32_le(std.f32.to_bits(p[2]))
+        i += 1u64
+    }
+    c.left -= 1u32
+}
+
+pub fn PointCache.finish(move c: PointCache) -> Vec<u8> fails { Error } {
+    if c.left != 0u32 {
+        fail err_invalid("incomplete PC2 sequence")
+    }
+    std.bytes.Bytes.into_vec(move c.out)
+}
+
+/// Streaming POINTCACHE2 writer that writes frame by frame to a file descriptor
+/// without buffering the whole sequence in memory.
+pub linear struct PointCacheFile {
+    priv fd: std.os.Fd
+    priv count: u64
+    priv left: u32
+}
+
+pub fn PointCacheFile.open(path: str, guides: u64, frames: u32) -> PointCacheFile needs { std.sys.Fs } fails { Error } {
+    let count = checked_mul_u64(guides, POINTS) ?? fail err_invalid("invalid PC2 dimensions")
+    if guides == 0u64 || frames == 0u32 || frames > cac_PC2_MAX_FRAMES {
+        fail err_invalid("invalid PC2 dimensions")
+    }
+    PointCacheFile.open_points(path, count, frames)?
+}
+
+pub fn PointCacheFile.open_points(path: str, count: u64, frames: u32) -> PointCacheFile needs { std.sys.Fs } fails { Error } {
+    if count == 0u64
+        || count > 4294967295u64
+        || frames == 0u32
+        || frames > cac_PC2_MAX_FRAMES
+    {
+        fail err_invalid("invalid PC2 shape")
+    }
+    let header = std.bytes.Bytes.with_capacity(cac_PC2_HEADER)
+    header.push_bytes(cac_PC2_MAGIC)
+    header.push_u32_le(1u32)
+    header.push_u32_le(count.to_u32())
+    header.push_u32_le(0u32)
+    header.push_u32_le(0x3f800000u32)
+    header.push_u32_le(frames)
+    let fd = try {
+        std.sys.Fs.open(path, .Truncate)?
+    } catch {
+        std.sys.IoError { .. } => fail err_io("failed to open PC2 file for writing")
+    }
+    try {
+        std.sys.Fs.write_all(fd, header.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.close_quiet(move fd)
+            fail err_io("failed to write PC2 header")
+        }
+    }
+    PointCacheFile { fd: fd, count: count, left: frames }
+}
+
+pub fn PointCacheFile.write_frame(mut c: PointCacheFile, values: [[f32; 3]]) needs { std.sys.Fs } fails { Error } {
+    if c.left == 0u32 || values.len() != c.count {
+        fail err_invalid("invalid PC2 frame")
+    }
+    let i = 0u64
+    while i < values.len() {
+        if !cac_finite3(values[i]) {
+            fail err_invalid("invalid PC2 frame")
+        }
+        i += 1u64
+    }
+    let frame_bytes = checked_mul_u64(c.count, 12u64) ?? fail err_invalid("invalid PC2 frame")
+    let frame = std.bytes.Bytes.with_capacity(frame_bytes)
+    i = 0u64
+    while i < values.len() {
+        let p = values[i]
+        frame.push_u32_le(std.f32.to_bits(p[0]))
+        frame.push_u32_le(std.f32.to_bits(p[1]))
+        frame.push_u32_le(std.f32.to_bits(p[2]))
+        i += 1u64
+    }
+    try {
+        std.sys.Fs.write_all(c.fd, frame.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail err_io("failed to write PC2 frame")
+    }
+    c.left -= 1u32
+}
+
+/// Closes the underlying file descriptor without requiring all frames (for `errdefer`).
+pub fn PointCacheFile.abort(move c: PointCacheFile) needs { std.sys.Fs } {
+    let PointCacheFile { fd, count: _, left: _ } = c
+    std.sys.close_quiet(move fd)
+}
+
+pub fn PointCacheFile.finish(move c: PointCacheFile) needs { std.sys.Fs } fails { Error } {
+    let PointCacheFile { fd, count, left } = c
+    let _ = count
+    if left != 0u32 {
+        std.sys.close_quiet(move fd)
+        fail err_invalid("incomplete PC2 sequence")
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { .. } => fail err_io("failed to close PC2 file")
+    }
+}
+
+/// Read a validated POINTCACHE2 file into (points per frame, frames, frame-major values).
+pub fn read_pc2(bytes: [u8]) -> (u32, u32, Vec<[f32; 3]>) fails { Error } {
+    let (points, frames) = cac_pc2_validate(bytes)?
+    let total = checked_mul_u64(points.to_u64(), frames.to_u64())
+        ?? fail err_invalid("invalid or nonfinite PC2 payload")
+    let values: Vec<[f32; 3]> = Vec.with_capacity(total)
+    let p = cac_PC2_HEADER
+    let i = 0u64
+    while i < total {
+        let x = std.f32.from_bits(std.bytes.load_u32_le(bytes, p))
+        let y = std.f32.from_bits(std.bytes.load_u32_le(bytes, p + 4u64))
+        let z = std.f32.from_bits(std.bytes.load_u32_le(bytes, p + 8u64))
+        values.push([x, y, z])
+        p += 12u64
+        i += 1u64
+    }
+    (points, frames, values)
+}
+
+/// Bind the ordered material stream to its input packet.
+@derive(Eq, Show)
+pub struct CacheKey {
+    pub request: [u8; 32]
+    pub data: [u8; 32]
+    pub points: u32
+    pub frames: u32
+}
+
+pub fn CacheKey.inspect(packet: [u8], file: [u8]) -> CacheKey fails { Error } {
+    let (points, frames) = cac_pc2_validate(file)?
+    let request = sha256_bytes(packet)
+    let data = sha256_bytes(file)
+    CacheKey { request: request, data: data, points: points, frames: frames }
+}
+
+pub fn CacheKey.verify(k: CacheKey, packet: [u8], file: [u8]) -> () fails { Error } {
+    let got = CacheKey.inspect(packet, file)?
+    if got != k {
+        fail err_invalid("take identity mismatch")
+    }
+}
+
+/// BAHAIR01 per-strand curve payload bound to a proxy mesh's hashes.
+@derive(Eq)
+pub struct BaHair01 {
+    pub pos_hash: [u8; 32] = [0u8; 32]
+    pub tri_hash: [u8; 32] = [0u8; 32]
+    pub points: Vec<[f32; 3]> = []
+    pub radii: Vec<f32> = []
+    pub offsets: Vec<u32> = []
+}
+
+priv fn cac_check_offsets(offsets: [u32], npoints: u64) fails { Error } {
+    if offsets.len() == 0u64 {
+        fail err_invalid("missing BAHAIR01 curve offsets")
+    }
+    if offsets[0u64] != 0u32 || offsets[offsets.len() - 1u64].to_u64() != npoints {
+        fail err_invalid("invalid BAHAIR01 curve offsets")
+    }
+    let i = 1u64
+    while i < offsets.len() {
+        let prev = offsets[i - 1u64].to_u64()
+        let cur = offsets[i].to_u64()
+        if cur <= prev || cur - prev < 2u64 {
+            fail err_invalid("invalid BAHAIR01 curve offsets")
+        }
+        i += 1u64
+    }
+}
+
+pub fn BaHair01.encode(b: BaHair01) -> Vec<u8> fails { Error } {
+    let points_len = b.points.len()
+    let offsets_len = b.offsets.len()
+    if offsets_len == 0u64 || b.radii.len() != points_len {
+        fail err_invalid("invalid BAHAIR01 point, radius or offset counts")
+    }
+    let npoints = to_u32_checked(points_len) ?? fail err_invalid("BAHAIR01 point count overflow")
+    let nstrands = to_u32_checked(offsets_len - 1u64) ?? fail err_invalid("BAHAIR01 strand count overflow")
+    cac_check_offsets(b.offsets, points_len)?
+    let i = 0u64
+    while i < points_len {
+        if !cac_finite3(b.points[i]) {
+            fail err_invalid("nonfinite strand position")
+        }
+        let r = b.radii[i]
+        if !std.f32.is_finite(r) || r < 0.0f32 {
+            fail err_invalid("invalid strand radius")
+        }
+        i += 1u64
+    }
+    let point_payload = checked_mul_u64(points_len, 16u64)
+        ?? fail err_invalid("BAHAIR01 payload size overflow")
+    let offset_payload = checked_mul_u64(offsets_len, 4u64)
+        ?? fail err_invalid("BAHAIR01 payload size overflow")
+    let with_points = checked_add_u64(80u64, point_payload)
+        ?? fail err_invalid("BAHAIR01 payload size overflow")
+    let total = checked_add_u64(with_points, offset_payload)
+        ?? fail err_invalid("BAHAIR01 payload size overflow")
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(cac_BAHAIR01_MAGIC)
+    out.push_bytes(b.pos_hash)
+    out.push_bytes(b.tri_hash)
+    out.push_u32_le(npoints)
+    out.push_u32_le(nstrands)
+    i = 0u64
+    while i < points_len {
+        let p = b.points[i]
+        out.push_u32_le(cac_color_bits(p[0]))
+        out.push_u32_le(cac_color_bits(p[1]))
+        out.push_u32_le(cac_color_bits(p[2]))
+        i += 1u64
+    }
+    i = 0u64
+    while i < points_len {
+        out.push_u32_le(cac_color_bits(b.radii[i]))
+        i += 1u64
+    }
+    i = 0u64
+    while i < offsets_len {
+        out.push_u32_le(b.offsets[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn BaHair01.decode(bytes: [u8]) -> BaHair01 fails { Error } {
+    if bytes.len() < 80u64 || !std.bytes.starts_with(bytes, cac_BAHAIR01_MAGIC) {
+        fail err_invalid("wrong BAHAIR01 signature")
+    }
+    let pos_hash = cac_read_hash32(bytes, 8u64, "BAHAIR01 position hash")?
+    let tri_hash = cac_read_hash32(bytes, 40u64, "BAHAIR01 triangle hash")?
+    let npoints = cac_read_u32_le(bytes, 72u64, "BAHAIR01 header")?
+    let nstrands = cac_read_u32_le(bytes, 76u64, "BAHAIR01 header")?
+    let npoints64 = npoints.to_u64()
+    let offsets_len = nstrands.to_u64() + 1u64
+    let point_payload = checked_mul_u64(npoints64, 16u64)
+        ?? fail err_invalid("BAHAIR01 payload size overflow")
+    let offset_payload = checked_mul_u64(offsets_len, 4u64)
+        ?? fail err_invalid("BAHAIR01 payload size overflow")
+    let with_points = checked_add_u64(80u64, point_payload)
+        ?? fail err_invalid("BAHAIR01 payload size overflow")
+    let total = checked_add_u64(with_points, offset_payload)
+        ?? fail err_invalid("BAHAIR01 payload size overflow")
+    if total != bytes.len() {
+        fail err_invalid("BAHAIR01 payload size mismatch")
+    }
+    let points: Vec<[f32; 3]> = Vec.with_capacity(npoints64)
+    let radii: Vec<f32> = Vec.with_capacity(npoints64)
+    let p = 80u64
+    let i = 0u64
+    while i < npoints64 {
+        let x = cac_read_color_f32_le(bytes, p, "BAHAIR01 position")?
+        let y = cac_read_color_f32_le(bytes, p + 4u64, "BAHAIR01 position")?
+        let z = cac_read_color_f32_le(bytes, p + 8u64, "BAHAIR01 position")?
+        points.push([x, y, z])
+        p += 12u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < npoints64 {
+        let r = cac_read_color_f32_le(bytes, p, "BAHAIR01 radius")?
+        if r < 0.0f32 {
+            fail err_invalid("invalid strand radius")
+        }
+        radii.push(r)
+        p += 4u64
+        i += 1u64
+    }
+    let offsets: Vec<u32> = Vec.with_capacity(offsets_len)
+    i = 0u64
+    while i < offsets_len {
+        offsets.push(cac_read_u32_le(bytes, p, "BAHAIR01 offsets")?)
+        p += 4u64
+        i += 1u64
+    }
+    cac_check_offsets(offsets, npoints64)?
+    BaHair01 {
+        pos_hash: pos_hash,
+        tri_hash: tri_hash,
+        points: points,
+        radii: radii,
+        offsets: offsets,
+    }
+}
+
+/// BAHAIR02 Cycles curve intersection basis settings and poly-curve objects.
+@derive(Eq, Show)
+pub struct BaHair02 {
+    pub shape: u8 = 0u8
+    pub subdivisions: u8 = 2u8
+    pub objects: Vec<str> = []
+}
+
+pub fn BaHair02.encode(b: BaHair02) -> Vec<u8> fails { Error } {
+    if b.shape > 2u8 || b.subdivisions > 24u8 {
+        fail err_invalid("invalid BAHAIR02 shape or subdivisions")
+    }
+    let total = 10u64
+    for name in b.objects {
+        let n = name.len()
+        if n > 0u64 {
+            let n32 = to_u32_checked(n) ?? fail err_invalid("BAHAIR02 object name overflow")
+            let entry = checked_add_u64(4u64, n32.to_u64())
+                ?? fail err_invalid("BAHAIR02 payload size overflow")
+            total = checked_add_u64(total, entry)
+                ?? fail err_invalid("BAHAIR02 payload size overflow")
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(cac_BAHAIR02_MAGIC)
+    out.push_byte(b.shape)
+    out.push_byte(b.subdivisions)
+    for name in b.objects {
+        let n = name.len()
+        if n > 0u64 {
+            let n32 = to_u32_checked(n) ?? fail err_invalid("BAHAIR02 object name overflow")
+            out.push_u32_le(n32)
+            out.push_bytes(std.bytes.of_str(name.clone()))
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn BaHair02.decode(bytes: [u8]) -> BaHair02 fails { Error } {
+    if bytes.len() < 10u64 || !std.bytes.starts_with(bytes, cac_BAHAIR02_MAGIC) {
+        fail err_invalid("wrong BAHAIR02 signature")
+    }
+    let shape = bytes[8u64]
+    let subdivisions = bytes[9u64]
+    if shape > 2u8 || subdivisions > 24u8 {
+        fail err_invalid("invalid BAHAIR02 shape or subdivisions")
+    }
+    let objects: Vec<str> = Vec.new<str>()
+    let p = 10u64
+    while p < bytes.len() {
+        let nlen = cac_read_u32_le(bytes, p, "BAHAIR02 object name")?
+        p += 4u64
+        let n64 = nlen.to_u64()
+        if n64 == 0u64 {
+            fail err_invalid("empty BAHAIR02 object name")
+        }
+        cac_need(bytes, p, n64, "BAHAIR02 object name")?
+        let raw = bytes[p..p + n64]
+        let name = try {
+            std.bytes.to_str(raw)?
+        } catch {
+            _ => fail err_invalid("invalid BAHAIR02 object name")
+        }
+        objects.push(name)
+        p += n64
+    }
+    BaHair02 { shape: shape, subdivisions: subdivisions, objects: objects }
+}
+
+@derive(Eq, Show)
+pub struct BaHairAttr {
+    pub name: str = ""
+    pub per_strand: bool = false
+    pub width: u8 = 1u8
+    pub is_uv: bool = false
+    pub values: Vec<f32> = []
+}
+
+/// BAHAIR03 named per-strand or per-point strand attributes for one Curves entity.
+@derive(Eq, Show)
+pub struct BaHair03 {
+    pub geometry: [u8; 16] = [0u8; 16]
+    pub points: u32 = 0u32
+    pub strands: u32 = 0u32
+    pub attrs: Vec<BaHairAttr> = []
+}
+
+priv fn cac_attr_value_count(
+    per_strand: bool,
+    width: u8,
+    points: u32,
+    strands: u32,
+) -> u64 fails { Error } {
+    if width == 0u8 {
+        fail err_invalid("invalid BAHAIR03 attribute width")
+    }
+    let base = if per_strand { strands.to_u64() } else { points.to_u64() }
+    checked_mul_u64(base, width.to_u64())
+        ?? fail err_invalid("BAHAIR03 attribute value count overflow")
+}
+
+pub fn BaHair03.encode(t: BaHair03) -> Vec<u8> fails { Error } {
+    let attr_count = to_u32_checked(t.attrs.len())
+        ?? fail err_invalid("BAHAIR03 attribute count overflow")
+    let total = 36u64
+    for a in t.attrs {
+        let count = cac_attr_value_count(a.per_strand, a.width, t.points, t.strands)?
+        if a.values.len() != count {
+            fail err_invalid("BAHAIR03 attribute value count mismatch")
+        }
+        let nlen = a.name.len()
+        if to_u32_checked(nlen) is .None {
+            fail err_invalid("BAHAIR03 attribute name overflow")
+        }
+        let name_part = checked_add_u64(4u64, nlen)
+            ?? fail err_invalid("BAHAIR03 attribute size overflow")
+        let flag_part = checked_add_u64(name_part, 4u64)
+            ?? fail err_invalid("BAHAIR03 attribute size overflow")
+        let value_bytes = checked_mul_u64(count, 4u64)
+            ?? fail err_invalid("BAHAIR03 attribute size overflow")
+        let entry_len = checked_add_u64(flag_part, value_bytes)
+            ?? fail err_invalid("BAHAIR03 attribute size overflow")
+        total = checked_add_u64(total, entry_len)
+            ?? fail err_invalid("BAHAIR03 payload size overflow")
+        let vi = 0u64
+        while vi < count {
+            if !std.f32.is_finite(a.values[vi]) {
+                fail err_invalid("nonfinite BAHAIR03 attribute value")
+            }
+            vi += 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(cac_BAHAIR03_MAGIC)
+    out.push_bytes(t.geometry)
+    out.push_u32_le(t.points)
+    out.push_u32_le(t.strands)
+    out.push_u32_le(attr_count)
+    for a in t.attrs {
+        let nlen = a.name.len()
+        let n32 = to_u32_checked(nlen)
+            ?? fail err_invalid("BAHAIR03 attribute name overflow")
+        out.push_u32_le(n32)
+        out.push_bytes(std.bytes.of_str(a.name.clone()))
+        out.push_byte(if a.per_strand { 1u8 } else { 0u8 })
+        out.push_byte(a.width)
+        out.push_byte(if a.is_uv { 1u8 } else { 0u8 })
+        out.push_byte(0u8)
+        let count = cac_attr_value_count(a.per_strand, a.width, t.points, t.strands)?
+        let vi = 0u64
+        while vi < count {
+            out.push_u32_le(cac_color_bits(a.values[vi]))
+            vi += 1u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn BaHair03.decode(bytes: [u8]) -> BaHair03 fails { Error } {
+    if bytes.len() < 36u64 || !std.bytes.starts_with(bytes, cac_BAHAIR03_MAGIC) {
+        fail err_invalid("wrong BAHAIR03 signature")
+    }
+    let geometry = cac_read_geometry16(bytes, 8u64, "BAHAIR03 geometry")?
+    let points = cac_read_u32_le(bytes, 24u64, "BAHAIR03 header")?
+    let strands = cac_read_u32_le(bytes, 28u64, "BAHAIR03 header")?
+    let attr_count = cac_read_u32_le(bytes, 32u64, "BAHAIR03 header")?
+    let attrs: Vec<BaHairAttr> = Vec.new<BaHairAttr>()
+    let p = 36u64
+    let i = 0u64
+    while i < attr_count.to_u64() {
+        let nlen = cac_read_u32_le(bytes, p, "BAHAIR03 attribute name")?
+        p += 4u64
+        let n64 = nlen.to_u64()
+        cac_need(bytes, p, n64, "BAHAIR03 attribute name")?
+        let raw = bytes[p..p + n64]
+        let name = try {
+            std.bytes.to_str(raw)?
+        } catch {
+            _ => fail err_invalid("invalid BAHAIR03 attribute name")
+        }
+        p += n64
+        cac_need(bytes, p, 4u64, "BAHAIR03 attribute flags")?
+        let per_byte = bytes[p]
+        let width = bytes[p + 1u64]
+        let uv_byte = bytes[p + 2u64]
+        let reserved = bytes[p + 3u64]
+        p += 4u64
+        if (per_byte != 0u8 && per_byte != 1u8)
+            || (uv_byte != 0u8 && uv_byte != 1u8)
+            || reserved != 0u8
+        {
+            fail err_invalid("invalid BAHAIR03 attribute flags")
+        }
+        let per_strand = per_byte == 1u8
+        let is_uv = uv_byte == 1u8
+        let count = cac_attr_value_count(per_strand, width, points, strands)?
+        let value_bytes = checked_mul_u64(count, 4u64)
+            ?? fail err_invalid("BAHAIR03 attribute size overflow")
+        cac_need(bytes, p, value_bytes, "BAHAIR03 attribute values")?
+        let values: Vec<f32> = Vec.with_capacity(count)
+        let vi = 0u64
+        while vi < count {
+            let v = cac_read_color_f32_le(bytes, p, "BAHAIR03 attribute value")?
+            values.push(v)
+            p += 4u64
+            vi += 1u64
+        }
+        attrs.push(BaHairAttr {
+            name: name,
+            per_strand: per_strand,
+            width: width,
+            is_uv: is_uv,
+            values: values,
+        })
+        i += 1u64
+    }
+    if p != bytes.len() {
+        fail err_invalid("BAHAIR03 trailing bytes")
+    }
+    BaHair03 {
+        geometry: geometry,
+        points: points,
+        strands: strands,
+        attrs: attrs,
+    }
+}
+
+pub fn write_bahair03_file(path: str, table: BaHair03) -> () needs { std.sys.Fs } fails { Error } {
+    let bytes = BaHair03.encode(table)?
+    try {
+        std.sys.Fs.write_atomic(path.clone(), bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail err_io("failed to write BAHAIR03 file")
+    }
+}
+
+pub fn read_bahair03_file(path: str) -> BaHair03 needs { std.sys.Fs } fails { Error } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail err_io("failed to read BAHAIR03 file")
+    }
+    BaHair03.decode(bytes)?
+}

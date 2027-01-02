@@ -1,0 +1,1016 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.frame
+
+pub struct FrameFiles {
+    pub frame: i32
+    pub format: str
+    pub out: str
+    pub reference: Option<str>
+}
+
+priv fn invalid(msg: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(msg, hint)
+}
+
+priv fn check_range(name: str, value: i32, lo: i32, hi: i32) -> Result<(), ba_protocol.CommandError> {
+    if value < lo || value > hi {
+        return .Err(invalid("$name must be between ${lo} and ${hi}", "Pass a value in the supported range."))
+    }
+    .Ok(())
+}
+
+priv fn opt_i32_u32(v: Option<i32>) -> u32 {
+    match v {
+        .Some(x) => x.to_u32(),
+        .None => 0u32,
+    }
+}
+
+priv fn preset_allowed(preset: str) -> bool {
+    match preset {
+        "scene" | "workbench" | "wireframe" | "eevee_fast" | "eevee_full" => true,
+        _ => false,
+    }
+}
+
+priv fn preview_engine(preset: str) -> str {
+    match preset {
+        "workbench" => "BLENDER_WORKBENCH",
+        "wireframe" => "BLENDER_WORKBENCH",
+        "eevee_fast" | "eevee_full" => "BLENDER_EEVEE",
+        _ => "BLENDER_EEVEE",
+    }
+}
+
+priv fn opt_flag(params: std.json.Value, key: str) -> Result<Option<bool>, ba_protocol.CommandError> {
+    if ba_commands.jv.has_non_null(params, key) {
+        let b = ba_commands.jv.flag(params, key, false)?
+        return .Ok(.Some(b))
+    }
+    .Ok(.None)
+}
+
+priv fn selector_is_home(selector: str) -> bool {
+    ba_commands.jv.eq_ci(selector, "home") || ba_commands.jv.eq_ci(selector, "local")
+}
+
+priv fn frame_files(mut ctx: ba_commands.state.CommandContext, params: std.json.Value, preview: bool, frame_override: Option<i32>) -> Result<FrameFiles, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env } {
+    let frame: i32 = match ba_commands.jv.opt_i32(params, "frame")? {
+        .Some(f) => f,
+        .None => match frame_override {
+            .Some(f) => f,
+            .None => ctx.engine.frame(),
+        },
+    }
+    let scene_format: str = match ctx.engine.active_scene_data() {
+        .Ok(sc) => sc.render.file_format.clone(),
+        .Err(_) => "",
+    }
+    let scene_format_empty = scene_format.is_empty()
+    let format: str = match ba_commands.jv.text_opt(params, "file_format")? {
+        .Some(f) => f,
+        .None => {
+            if preview || scene_format_empty {
+                "PNG"
+            } else {
+                scene_format
+            }
+        },
+    }
+    if !ba_commands.render.core.allowed_format(format) {
+        return .Err(invalid("Unsupported file_format '$format'", "Pass file_format, one of: PNG, OPEN_EXR, OPEN_EXR_MULTILAYER, TIFF, TGA."))
+    }
+    let ext = ba_commands.render.core.format_ext(format)
+    let raw_out_opt: Option<str> = match ba_commands.jv.text_opt(params, "path")? {
+        .Some(p) => .Some(p),
+        .None => ba_commands.jv.text_opt(params, "out")?,
+    }
+    let out: str = match raw_out_opt {
+        .Some(raw) => {
+            let p = ba_commands.path.expand_path(raw, "")?
+            if ba_commands.path.extension(p) is .None {
+                let with_ext = ba_commands.path.with_extension(p, ext)
+                match with_ext {
+                    .Some(v) => p = v,
+                    .None => (),
+                }
+            }
+            p
+        }
+        .None => {
+            let pad = ba_commands.jv.fmt_i32_pad(frame, 4u64)
+            let name = "frame_${pad}.${ext}"
+            ba_commands.path.join(ctx.state.scratch_dir, name)
+        },
+    }
+    ba_commands.render.core.check_still_path(out, format)?
+    ba_commands.path.ensure_parent(out)?
+    let reference: Option<str> = match ba_commands.jv.text_opt(params, "reference")? {
+        .Some(raw_ref) => {
+            let rp = ba_commands.path.expand_path(raw_ref, "")?
+            if rp == out {
+                return .Err(invalid("The render output would overwrite its reference image.", "Choose a different output path."))
+            }
+            if ba_commands.path.exists(out) {
+                let out_phys = ba_commands.path.physical(out)
+                let ref_phys = ba_commands.path.physical(rp)
+                match (out_phys, ref_phys) {
+                    (.Ok(a), .Ok(b)) => {
+                        if a == b {
+                            return .Err(invalid("The render output would overwrite its reference image.", "Choose a different output path."))
+                        }
+                    }
+                    (.Err(e), _) => return .Err(ba_commands.jv.err_io("check output path", out, e)),
+                    (_, .Err(e)) => return .Err(ba_commands.jv.err_io("check reference path", rp, e)),
+                }
+            }
+            let bytes = match ba_commands.path.read_bytes(rp) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(ba_commands.jv.err_io("read reference", rp, e)),
+            }
+            match ba_commands.codec.img.image_dims(bytes.view_of()) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(invalid("reference: $e", "Pass the path of a PNG or JPEG image to compare the render with.")),
+            }
+            .Some(rp)
+        }
+        .None => .None,
+    }
+    .Ok(FrameFiles {
+        frame: frame,
+        format: format,
+        out: out,
+        reference: reference,
+    })
+}
+
+pub fn ensure_live_sim_frame(mut ctx: ba_commands.state.CommandContext, frame: i32) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let allow_solve: bool = !ctx.state.render_replica
+    let prepared: bool = false
+    if frame >= 0i32 {
+        let uf: u32 = frame.to_u32()
+        let arr: [u32; 1] = [uf]
+        prepared = ba_commands.svc.host.PluginSvc.prepare_render_frames(mut ctx.engine, arr, .Some(uf), allow_solve)?
+    }
+    if prepared {
+        match ctx.engine.active_scene() {
+            .Ok(h) => {
+                match ctx.engine.idprop_get_bytes(h, ba_commands.state.SIM_SOURCES_PROP) {
+                    .Ok(bytes) => {
+                        match ba_commands.state.EngineOverlay.decode_basimsrc(bytes.view_of()) {
+                            .Ok(ov) => {
+                                if ov.has_snow() || ov.has_liquids() {
+                                    ctx.state.blood_scene = .Some(ba_commands.state.BloodSceneState {
+                                        overlay: ov,
+                                        last_hash: "",
+                                    })
+                                }
+                            },
+                            .Err(_) => ()
+                        }
+                    },
+                    .Err(_) => ()
+                }
+            },
+            .Err(_) => ()
+        }
+        return .Ok(())
+    }
+    let sim_bound = match ctx.engine.doc.extra_props.get_cloned("__ba_sim_bound".clone()) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    if sim_bound {
+        return .Ok(())
+    }
+    let has_sim = match ctx.state.blood_scene {
+        .Some(bs) => bs.overlay.has_snow() || bs.overlay.has_liquids(),
+        .None => false,
+    }
+    if !has_sim {
+        return .Ok(())
+    }
+    if ctx.state.blood_scene is .Some(bs) {
+        for sn in bs.overlay.snow {
+            let found: u64 = 0u64
+            for fr in sn.frames {
+                if fr.0 == frame {
+                    let _ = ba_commands.physics.snow.load_bsnow_frame(mut ctx.engine, sn.object_name, fr.1.view_of(), sn.cache_dir)?
+                    found = 1u64
+                }
+            }
+            if found == 0u64 && !sn.cache_dir.is_empty() {
+                let pad6 = ba_commands.jv.fmt_i32_pad(frame, 6u64)
+                let path6 = ba_commands.path.join(sn.cache_dir.clone(), "snow_${pad6}.bsnow")
+                let pad4 = ba_commands.jv.fmt_i32_pad(frame, 4u64)
+                let path4 = ba_commands.path.join(sn.cache_dir.clone(), "snow_${pad4}.bsnow")
+                let cache_path: str = if ba_commands.path.exists(path6.clone()) {
+                    path6
+                } else {
+                    path4
+                }
+                if !cache_path.is_empty() && ba_commands.path.exists(cache_path.clone()) {
+                    let cache_bytes = match ba_commands.path.read_bytes(cache_path.clone()) {
+                        .Ok(b) => b,
+                        .Err(e) => return .Err(ba_commands.jv.err_io("read snow cache", cache_path, e)),
+                    }
+                    let _ = ba_commands.physics.snow.load_bsnow_frame(mut ctx.engine, sn.object_name, cache_bytes.view_of(), sn.cache_dir)?
+                    found = 1u64
+                }
+            }
+            if found == 0u64 && frame >= sn.frame_start && frame <= sn.frame_end {
+                return .Err(ba_commands.jv.err_state_hint(
+                    "Live snow overlay '${sn.name}' has no cached frame ${frame}",
+                    "Bake the snow simulation for frame ${frame} (bake.snow or snow.solve) before rendering.",
+                ))
+            }
+        }
+        for lq in bs.overlay.liquids {
+            if !lq.cache_dir.is_empty() && ba_commands.path.is_dir(lq.cache_dir) {
+                if ba_commands.render_export.fluids.is_bfluid01_dir(lq.cache_dir.clone(), frame) {
+                    let _ = ba_commands.render_export.fluids.apply_bfluid01_dir_frame(mut ctx.engine, lq.cache_dir.clone(), lq.index, frame)?
+                } else {
+                    let _ = ba_commands.physics.fluid.playback.load_sequence_frame(mut ctx.engine, lq.cache_dir, lq.object_name, frame, true)?
+                }
+            } else if frame >= lq.frame_start && frame <= lq.frame_end {
+                return .Err(ba_commands.jv.err_state_hint(
+                    "Live liquid overlay '${lq.name}' has no cache directory for frame ${frame}",
+                    "Bake the fluid simulation for frame ${frame} (bake.physics) before rendering.",
+                ))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn compare_reference(ref_path: str, rw: u32, rh: u32, img_w: u32, img_h: u32, out_img: ba_commands.codec.img.Rgba8, ref_img: ba_commands.codec.img.Rgba8) -> std.json.Value {
+    let w = if img_w < rw { img_w } else { rw }
+    let h = if img_h < rh { img_h } else { rh }
+    let sum: f64 = 0.0
+    let max: f64 = 0.0
+    let changed: u64 = 0u64
+    let threshold: f64 = 8.0 / 255.0
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let a = out_img.get_px(x, y)
+            let b = ref_img.get_px(x, y)
+            let dr = std.f64.abs(a[0].to_f64() - b[0].to_f64()) / 255.0
+            let dg = std.f64.abs(a[1].to_f64() - b[1].to_f64()) / 255.0
+            let db = std.f64.abs(a[2].to_f64() - b[2].to_f64()) / 255.0
+            let d = (dr + dg + db) / 3.0
+            if d > threshold {
+                changed = changed + 1u64
+            }
+            if d > max {
+                max = d
+            }
+            sum = sum + d
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    let count = w.to_u64() * h.to_u64()
+    let mean = if count > 0u64 { sum / count.to_f64() } else { 0.0 }
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "path", ba_commands.jv.str_v(ref_path))
+    ba_commands.jv.set(mut o, "width", ba_commands.jv.u32_v(rw))
+    ba_commands.jv.set(mut o, "height", ba_commands.jv.u32_v(rh))
+    ba_commands.jv.set(mut o, "compared_width", ba_commands.jv.u32_v(w))
+    ba_commands.jv.set(mut o, "compared_height", ba_commands.jv.u32_v(h))
+    ba_commands.jv.set(mut o, "mean_diff", ba_commands.jv.f64_v(ba_commands.jv.round4(mean)))
+    ba_commands.jv.set(mut o, "max_diff", ba_commands.jv.f64_v(ba_commands.jv.round4(max)))
+    ba_commands.jv.set(mut o, "changed_pixels", ba_commands.jv.u64_v(changed))
+    ba_commands.jv.set(mut o, "mean_abs_diff", ba_commands.jv.f64_v(ba_commands.jv.round4(mean)))
+    o
+}
+
+priv fn cam_unit_axis(a: [f64; 3]) -> Option<[f64; 3]> {
+    let l: f64 = std.f64.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+    if !std.f64.is_finite(l) || l <= 0.0 { return .None }
+    .Some([a[0] / l, a[1] / l, a[2] / l])
+}
+
+priv fn cam_json_f64(v: std.json.Value) -> Option<f64> {
+    v.as_f64()
+}
+
+priv fn cam_meta_panel(
+    name: str,
+    meta: std.json.Value,
+    rect_px: [u32; 4],
+    pixel_aspect: [f64; 2],
+) -> Option<ba_commands.svc.types.CamPanel> {
+    if rect_px[2] == 0u32 || rect_px[3] == 0u32 { return .None }
+    let mw_v: std.json.Value = match ba_commands.jv.get(meta.clone(), "matrix_world") { .Some(v) => v, .None => return .None }
+    let mw = ba_commands.jv.items(mw_v)
+    if mw.len() != 16u64 { return .None }
+    let cols: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let x = match cam_json_f64(mw[i].clone()) { .Some(v) => v, .None => return .None }
+        if !std.f64.is_finite(x) { return .None }
+        cols[i] = x
+        i = i + 1u64
+    }
+    let right = match cam_unit_axis([cols[0u64], cols[1u64], cols[2u64]]) { .Some(v) => v, .None => return .None }
+    let up = match cam_unit_axis([cols[4u64], cols[5u64], cols[6u64]]) { .Some(v) => v, .None => return .None }
+    let back = match cam_unit_axis([cols[8u64], cols[9u64], cols[10u64]]) { .Some(v) => v, .None => return .None }
+    let forward: [f64; 3] = [0.0 - back[0u64], 0.0 - back[1u64], 0.0 - back[2u64]]
+    let camera_pos: [f64; 3] = [cols[12u64], cols[13u64], cols[14u64]]
+    let cam_type: str = ba_commands.jv.lower(ba_commands.jv.str_or(meta.clone(), "cam_type", "PERSP"))
+    let is_ortho: bool = cam_type == "ortho" || cam_type == "orthographic"
+    let lens_mm: f64 = ba_commands.jv.f64_at(meta.clone(), "lens") ?? 50.0
+    let sensor_w: f64 = ba_commands.jv.f64_at(meta.clone(), "sensor_width") ?? 36.0
+    let sensor_h: f64 = ba_commands.jv.f64_at(meta.clone(), "sensor_height") ?? 24.0
+    let sensor_fit: str = ba_commands.jv.upper(ba_commands.jv.str_or(meta.clone(), "sensor_fit", "AUTO"))
+    let shift_x: f64 = ba_commands.jv.f64_at(meta.clone(), "shift_x") ?? 0.0
+    let shift_y: f64 = ba_commands.jv.f64_at(meta.clone(), "shift_y") ?? 0.0
+    let near: f64 = ba_commands.jv.f64_at(meta.clone(), "clip_start") ?? 0.1
+    let far: f64 = ba_commands.jv.f64_at(meta.clone(), "clip_end") ?? 1000.0
+    let ortho_scale: f64 = ba_commands.jv.f64_at(meta.clone(), "ortho_scale") ?? 6.0
+    let n_ok: f64 = if std.f64.is_finite(near) { near } else { 0.1 }
+    let f_ok: f64 = if std.f64.is_finite(far) { far } else { 1000.0 }
+    if f_ok <= n_ok { return .None }
+    let full_w: f64 = rect_px[2].to_f64()
+    let full_h: f64 = rect_px[3].to_f64()
+    let asp_x: f64 = if std.f64.is_finite(pixel_aspect[0]) && pixel_aspect[0] > 0.0 { pixel_aspect[0] } else { 1.0 }
+    let asp_y: f64 = if std.f64.is_finite(pixel_aspect[1]) && pixel_aspect[1] > 0.0 { pixel_aspect[1] } else { 1.0 }
+    let ax: f64 = full_w * asp_x
+    let ay: f64 = full_h * asp_y
+    if ax <= 0.0 || ay <= 0.0 { return .None }
+    let horizontal: bool = if sensor_fit == "HORIZONTAL" { true } else if sensor_fit == "VERTICAL" { false } else { ax >= ay }
+    let sensor: f64 = if sensor_fit == "VERTICAL" { sensor_h } else { sensor_w }
+    let plane_size: f64 = if is_ortho {
+        if !std.f64.is_finite(ortho_scale) || ortho_scale <= 0.0 { return .None }
+        ortho_scale
+    } else {
+        if !std.f64.is_finite(lens_mm) || lens_mm <= 0.0 || !std.f64.is_finite(sensor) || sensor <= 0.0 { return .None }
+        sensor / lens_mm
+    }
+    let half_x: f64 = if horizontal { 0.5 * plane_size } else { 0.5 * plane_size * ax / ay }
+    let half_y: f64 = if horizontal { 0.5 * plane_size * ay / ax } else { 0.5 * plane_size }
+    let sx: f64 = shift_x * plane_size
+    let sy: f64 = shift_y * plane_size
+    let view_plane: [f64; 4] = [sx - half_x, sx + half_x, sy - half_y, sy + half_y]
+    let _ = (full_w, full_h)
+    if !std.f64.is_finite(view_plane[0]) || !std.f64.is_finite(view_plane[1]) || !std.f64.is_finite(view_plane[2]) || !std.f64.is_finite(view_plane[3]) || view_plane[1] <= view_plane[0] || view_plane[3] <= view_plane[2] { return .None }
+    let projection: ba_commands.svc.types.CamProjection = if is_ortho { .Ortho } else { .Perspective }
+    let fov_y_rad: Option<f64> = if is_ortho { .None } else {
+        let fov: f64 = 2.0 * std.f64.atan(0.5 * (view_plane[3] - view_plane[2]))
+        if std.f64.is_finite(fov) && fov > 0.0 && fov < std.f64.PI { .Some(fov) } else { .None }
+    }
+    let ortho_out: Option<f64> = if is_ortho { .Some(ortho_scale) } else { .None }
+    let pname: str = if name.len() == 0u64 { "Camera".clone() } else { name }
+    .Some(ba_commands.svc.types.CamPanel {
+        name: pname,
+        rect_px: rect_px,
+        projection: projection,
+        camera_pos: camera_pos,
+        forward: forward,
+        right: right,
+        up: up,
+        fov_y_rad: fov_y_rad,
+        ortho_scale: ortho_out,
+        view_plane: .Some(view_plane),
+        near: n_ok,
+        far: f_ok,
+    })
+}
+
+priv fn write_frame_cam_sidecar(
+    mut ctx: ba_commands.state.CommandContext,
+    out: str,
+    frame: i32,
+    camera_name: Option<str>,
+    view_opt: Option<std.json.Value>,
+    format: str,
+    out_w: u32,
+    out_h: u32,
+) needs { ba_commands.svc.host.CmdEnv } {
+    if format != "PNG" { return }
+    if ba_commands.path.is_under(out.clone(), ctx.state.scratch_dir.clone()) { return }
+    if ba_commands.svc.core.CoreSvc.is_internal_staging_file(out.clone()) { return }
+    let parsed_view: Option<ba_commands.render.views.View> = match view_opt {
+        .Some(vv) => {
+            if vv.is_null() { .None } else {
+                match ba_commands.render.views.View.parse(vv, "view") {
+                    .Ok(v) => .Some(v),
+                    .Err(_) => return,
+                }
+            }
+        },
+        .None => .None,
+    }
+    let meta = match ba_commands.render.views.capture(mut ctx.engine, frame, camera_name.clone(), parsed_view.clone(), [out_w, out_h]) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let asp_x: f64 = match ctx.engine.active_scene_data() {
+        .Ok(sc) => sc.render.pixel_aspect_x.to_f64(),
+        .Err(_) => 1.0,
+    }
+    let asp_y: f64 = match ctx.engine.active_scene_data() {
+        .Ok(sc) => sc.render.pixel_aspect_y.to_f64(),
+        .Err(_) => 1.0,
+    }
+    let panel_name: str = match camera_name {
+        .Some(n) => if n.len() > 0u64 { n } else { if parsed_view is .Some(_) { "View".clone() } else { "Camera".clone() } },
+        .None => if parsed_view is .Some(_) { "View".clone() } else { "Camera".clone() },
+    }
+    let panel = match cam_meta_panel(panel_name, meta, [0u32, 0u32, out_w, out_h], [asp_x, asp_y]) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let panels = Vec.new<ba_commands.svc.types.CamPanel>()
+    panels.push(panel)
+    let raw_path: str = ctx.engine.file_path()
+    let scene_path: Option<str> = if raw_path.len() == 0u64 { .None } else {
+        let abs = match ba_commands.path.absolutize(raw_path.clone()) { .Ok(p) => p, .Err(_) => raw_path.clone() }
+        .Some(abs)
+    }
+    let sidecar = ba_commands.svc.types.CamSidecar {
+        version: 1u32,
+        width: out_w,
+        height: out_h,
+        scene_path: scene_path,
+        frame: frame,
+        panels: panels,
+    }
+    let _ = ba_commands.svc.core.CoreSvc.write_cam_sidecar(out, sidecar)
+}
+
+pub fn handle_frame(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    handle_frame_with_sidecar(mut ctx, params, true)
+}
+
+pub fn handle_frame_no_sidecar(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    handle_frame_with_sidecar(mut ctx, params, false)
+}
+
+priv fn handle_frame_with_sidecar(mut ctx: ba_commands.state.CommandContext, params: std.json.Value, write_sidecar: bool) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let _ext_opts = ba_commands.farm_abi.parse_ext_options(params.clone())?
+    if ctx.state.active_remote_scene(ctx.engine) is .Some(pin) {
+        return handle_frame_remote_pinned(mut ctx, pin, params)
+    }
+    let checkpoint = ctx.engine.checkpoint()
+    let result = handle_frame_inner(mut ctx, params, false, write_sidecar)
+    let _ = ctx.engine.restore(checkpoint)
+    result
+}
+
+pub fn handle_frame_remote_pinned(mut ctx: ba_commands.state.CommandContext, pin: ba_farm.RemoteScenePin, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let _ext_opts = ba_commands.farm_abi.parse_ext_options(params.clone())?
+    let _ = ba_commands.farm_abi.remote_run.seeder_hex(pin)
+    let ff = frame_files(mut ctx, params, false, .None)?
+    let w_eff: u32 = match ba_commands.jv.opt_i32(params, "width")? {
+        .Some(w) => w.to_u32(),
+        .None => pin.meta.width,
+    }
+    let h_eff: u32 = match ba_commands.jv.opt_i32(params, "height")? {
+        .Some(h) => h.to_u32(),
+        .None => pin.meta.height,
+    }
+    let p_eff: u32 = match ba_commands.jv.opt_i32(params, "percentage")? {
+        .Some(p) => p.to_u32(),
+        .None => pin.meta.percentage,
+    }
+    let s_eff: u32 = match ba_commands.jv.opt_i32(params, "samples")? {
+        .Some(s) => s.to_u32(),
+        .None => pin.meta.samples,
+    }
+    let dev_eff: str = match ba_commands.jv.text_opt(params, "device")? {
+        .Some(d) => d,
+        .None => ba_farm.Device.to_str(pin.meta.device),
+    }
+    let frame_eff: i32 = match ba_commands.jv.opt_i32(params, "frame")? {
+        .Some(f) => f,
+        .None => ctx.engine.frame(),
+    }
+    let dev_enum = ba_commands.farm_abi.device_from_backend(dev_eff) ?? pin.meta.device
+    let cal_str = ba_commands.jv.str_or(params, "farm_calibration", "default")
+    let cal = ba_commands.farm_abi.calibration_from_str(cal_str) ?? ba_farm.Calibration.Default
+    let worker_req = ba_commands.jv.text_opt(params, "worker")?
+    let worker_sel: Option<str> = match worker_req {
+        .Some(w) => .Some(w),
+        .None => .Some(ba_commands.farm_abi.remote_run.seeder_hex(pin)),
+    }
+    let spec = ba_farm.RunSpec {
+        worker: worker_sel,
+        calibration: cal,
+        session: ctx.state.session_id.clone(),
+        job: ctx.state.current_job_id.clone(),
+        recipe: ba_farm.Recipe {
+            product: ba_farm.Product.Sequence,
+            device: dev_enum,
+            width: if w_eff > 0u32 { w_eff } else { 1920u32 },
+            height: if h_eff > 0u32 { h_eff } else { 1080u32 },
+            percentage: if p_eff > 0u32 { p_eff } else { 100u32 },
+            samples: if s_eff > 0u32 { s_eff } else { 1u32 },
+        },
+        frames: [frame_eff],
+        chunk_size: 1u32,
+        extensions: ba_commands.render.sequence.build_ext_spec(mut ctx, params.clone())?,
+    }
+    let farm_fmt = ba_commands.render.farm.FarmFrameFormat.from_str(ff.format) ?? ba_commands.render.farm.FarmFrameFormat.Png
+    ba_commands.render.farm.run_remote_pinned_frame(mut ctx, pin, spec, ff.out, farm_fmt)
+}
+
+priv fn handle_frame_inner(mut ctx: ba_commands.state.CommandContext, params: std.json.Value, pinned: bool, write_sidecar: bool) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let _ext_opts = ba_commands.farm_abi.parse_ext_options(params.clone())?
+    let started = std.sys.Clock.now()
+    ba_commands.handlers.session.scene_guard(ctx.engine, params)?
+    let preset: str = match ba_commands.jv.text_opt(params, "preset")? {
+        .Some(p) => p,
+        .None => "scene",
+    }
+    if !preset_allowed(preset) {
+        return .Err(invalid("Unknown preset '$preset'", "Use scene, workbench, wireframe, eevee_fast or eevee_full."))
+    }
+    let is_preview = preset != "scene"
+    let simplify_opt: Option<i32> = ba_commands.jv.opt_i32(params, "simplify_subdiv")?
+    if simplify_opt is .Some(s) {
+        check_range("simplify_subdiv", s, -1i32, 12i32)?
+    }
+    let internal_binary: bool = ba_commands.jv.bool_or(params, "_internal_binary", false)
+    if is_preview && !internal_binary {
+        for key in ["engine", "file_format", "passes"] {
+            if ba_commands.jv.has_non_null(params, key) {
+                return .Err(invalid("'$key' applies to preset scene only, not '$preset'", "Drop '$key', or pass preset scene to override it."))
+            }
+        }
+    }
+    let scene_engine: str = match ctx.engine.active_scene_data() {
+        .Ok(sc) => sc.render.engine.clone(),
+        .Err(se) => { return .Err(se.to_command_error("reading active scene")) },
+    }
+    let scene_engine_default: str = match ba_commands.render.core.normalize_engine(scene_engine) {
+        .Ok(n) => {
+            if ba_commands.render.core.allowed_engine(n) {
+                n
+            } else {
+                "BLENDER_EEVEE"
+            }
+        },
+        .Err(_) => "BLENDER_EEVEE",
+    }
+    let requested: Option<str> = if is_preview {
+        .Some(preview_engine(preset))
+    } else {
+        ba_commands.jv.text_opt(params, "engine")?
+    }
+    let canonical_req: Option<str> = match requested {
+        .Some(req) => {
+            let norm = ba_commands.render.core.normalize_engine(req)?
+            if !ba_commands.render.core.allowed_engine(norm) {
+                return .Err(invalid("Unknown render engine '$norm'", "Use CYCLES, BLENDER_EEVEE or BLENDER_WORKBENCH."))
+            }
+            .Some(norm)
+        }
+        .None => .None,
+    }
+    let daemon_gpu_free: bool = !ctx.engine.gpu_enabled()
+        && !ba_commands.render_executor.enabled()
+        && ba_commands.handlers.gpu.has_daemon_session(ctx.state)
+    let explicit_eevee_fallback: bool = match canonical_req.clone() {
+        .Some(e) => !daemon_gpu_free && e == "BLENDER_EEVEE",
+        .None => false,
+    }
+    let scene_eevee_omitted_fallback: bool = canonical_req is .None && scene_engine == "BLENDER_EEVEE"
+    let fallback: bool = explicit_eevee_fallback || scene_eevee_omitted_fallback
+    let engine_name: str = if fallback {
+        "CYCLES".clone()
+    } else {
+        match canonical_req.clone() {
+            .Some(e) => e,
+            .None => scene_engine_default.clone(),
+        }
+    }
+    let samples_opt: Option<i32> = ba_commands.jv.opt_i32(params, "samples")?
+    if samples_opt is .Some(n) {
+        check_range("samples", n, 1i32, 16777216i32)?
+    }
+    if samples_opt is .None {
+        if is_preview {
+            samples_opt = .Some(4i32)
+        } else {
+            let sc_samples: i32 = match ctx.engine.active_scene_data() {
+                .Ok(sc) => {
+                    if fallback {
+                        sc.render.eevee_samples
+                    } else if engine_name == "CYCLES" {
+                        sc.render.cycles_samples
+                    } else {
+                        sc.render.eevee_samples
+                    }
+                },
+                .Err(_) => 0i32,
+            }
+            if sc_samples > 0i32 {
+                samples_opt = .Some(sc_samples)
+            }
+        }
+    }
+    let width_opt: Option<i32> = ba_commands.jv.opt_i32(params, "width")?
+    if width_opt is .Some(w) {
+        check_range("width", w, 4i32, 65536i32)?
+    }
+    let height_opt: Option<i32> = ba_commands.jv.opt_i32(params, "height")?
+    if height_opt is .Some(h) {
+        check_range("height", h, 4i32, 65536i32)?
+    }
+    let override_size = width_opt is .Some(_) || height_opt is .Some(_)
+    let percentage_opt: Option<i32> = ba_commands.jv.opt_i32(params, "percentage")?
+    if percentage_opt is .Some(p) {
+        check_range("percentage", p, 1i32, 32767i32)?
+    }
+    if override_size && percentage_opt is .None {
+        percentage_opt = .Some(100i32)
+    }
+    let frame_opt: Option<i32> = ba_commands.jv.opt_i32(params, "frame")?
+    let ff = frame_files(mut ctx, params, is_preview, frame_opt)?
+    let passes = ba_commands.render.abi.parse_passes(params, ff.format)?
+    if !passes.is_empty() && ff.format != "OPEN_EXR" && ff.format != "OPEN_EXR_MULTILAYER" {
+        return .Err(invalid("'passes' requires file_format OPEN_EXR or OPEN_EXR_MULTILAYER", "Pass file_format: \"OPEN_EXR_MULTILAYER\" or omit 'passes'."))
+    }
+    if !passes.is_empty() {
+        ba_commands.render.abi.set_scene_exr_passes_override(mut ctx.engine, passes.view_of())?
+    }
+    let worker_opt: Option<str> = ba_commands.jv.text_opt(params, "worker")?
+    let use_farm = ba_commands.jv.flag(params, "farm", false)?
+    let permit_skip_home: bool = ctx.state.active_cloud_skip_home || match ctx.state.active_cloud_permit.clone() {
+        .Some(p) => std.text.starts_with(p.clone(), "cloud-only:") || std.text.starts_with(p.clone(), "cloud-forward:"),
+        .None => false,
+    }
+    let cloud_only = ba_commands.jv.flag(params, "cloud_only", false)? || ba_commands.jv.bool_or(params, "_cloud_only", false) || permit_skip_home
+    let home_worker = match worker_opt.clone() {
+        .Some(w) => selector_is_home(w),
+        .None => false,
+    }
+    let remote_worker = match worker_opt {
+        .Some(w) => !selector_is_home(w),
+        .None => false,
+    }
+    let wants_farm = !home_worker && (use_farm || remote_worker || cloud_only)
+    if wants_farm && is_preview {
+        return .Err(invalid("Farm rendering requires preset 'scene', not '$preset'", "Pass preset 'scene' (the default) with CYCLES, or omit --worker/--farm."))
+    }
+    if wants_farm && ff.format != "PNG" && ff.format != "OPEN_EXR" && ff.format != "OPEN_EXR_MULTILAYER" {
+        return .Err(invalid("Farm rendering supports PNG, OPEN_EXR and OPEN_EXR_MULTILAYER, not ${ff.format}", "Pass file_format PNG, OPEN_EXR or OPEN_EXR_MULTILAYER, or omit --worker/--farm."))
+    }
+    if wants_farm && engine_name != "CYCLES" {
+        if remote_worker || cloud_only {
+            return .Err(ba_commands.render.farm.farm_worker_refusal("not_cycles"))
+        }
+        wants_farm = false
+    }
+    let _applied_frames: u64 = ba_commands.physics.fluid.playback.apply_frame_all(mut ctx.engine, ff.frame)?
+    ensure_live_sim_frame(mut ctx, ff.frame)?
+    let view_opt = ba_commands.jv.get(params, "view")
+    let requested_camera: Option<str> = ba_commands.jv.text_opt(params, "camera")?
+    let cam_tuple: (Option<str>, str, bool) = match ba_commands.render.abi.resolve_camera_at(ctx.engine, requested_camera, ff.frame) {
+        .Ok(t) => t,
+        .Err(ce) => {
+            if view_opt is .Some(vv0) {
+                if vv0.is_null() {
+                    return .Err(ce)
+                }
+                (.None, "view", false)
+            } else {
+                return .Err(ce)
+            }
+        },
+    }
+    let (camera_name, camera_source, auto_camera) = cam_tuple
+    let device_opt: Option<str> = ba_commands.jv.text_opt(params, "device")?
+    let dev_req: str = match device_opt {
+        .Some(d) => d.clone(),
+        .None => "AUTO",
+    }
+    let gpu_on: bool = ctx.engine.gpu_enabled() || ba_commands.render.abi.gpu_lazy_allowed(ctx)
+    let dev_report = ba_commands.render.core.render_device_report(engine_name, dev_req, "auto", gpu_on)
+    let device_used: str = ba_commands.jv.str_or(dev_report, "device", engine_name)
+    let cpu_warning: Option<str> = ba_commands.jv.text_opt(dev_report, "fallback_reason")?
+    let film_opt = opt_flag(params, "film_transparent")?
+    let denoise_opt = opt_flag(params, "denoise")?
+    let isolate_opt = ba_commands.jv.get(params, "isolate")
+    let bloom_opt = ba_commands.jv.get(params, "bloom")
+    let border_opt = ba_commands.jv.get(params, "border")
+    if simplify_opt is .Some(sv) {
+        match ctx.engine.active_scene_data() {
+            .Ok(sc) => {
+                sc.render.use_simplify = sv >= 0i32
+                if sv >= 0i32 {
+                    sc.render.simplify_subdivision_render = sv
+                }
+                match ctx.engine.set_active_scene_data(move sc) {
+                    .Ok(_) => (),
+                    .Err(se) => return .Err(ba_commands.dom.ShimError.to_command_error(se, "apply simplify_subdiv")),
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    if isolate_opt is .Some(iso_v) {
+        if !iso_v.is_null() {
+            let iso_names = ba_commands.jv.names(params, "isolate")?
+            if !iso_names.is_empty() {
+                let _ = ba_commands.render.isolate.apply(mut ctx.engine, iso_names.view_of(), true, true)?
+            }
+        }
+    }
+    let parsed_border: Option<[f32; 4]> = match border_opt {
+        .Some(bv) => {
+            if bv.is_array() {
+                let bi = ba_commands.jv.items(bv)
+                if bi.len() == 4u64 {
+                    let b0 = (bi[0].as_f64() ?? 0.0).to_f32()
+                    let b1 = (bi[1].as_f64() ?? 1.0).to_f32()
+                    let b2 = (bi[2].as_f64() ?? 0.0).to_f32()
+                    let b3 = (bi[3].as_f64() ?? 1.0).to_f32()
+                    .Some([b0, b1, b2, b3])
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
+        .None => ba_commands.render.window.border(ctx.engine),
+    }
+    let crop_border = ba_commands.jv.bool_or(params, "crop_to_border", false)
+    let denoiser_opt = ba_commands.jv.text_opt(params, "denoiser")?
+    let sc_now = match ctx.engine.active_scene_data() {
+        .Ok(sc) => sc,
+        .Err(se) => { return .Err(se.to_command_error("reading active scene")) },
+    }
+    let raw_w: u32 = opt_i32_u32(width_opt)
+    let raw_h: u32 = opt_i32_u32(height_opt)
+    let eff_w: u32 = if raw_w > 0u32 { raw_w } else if sc_now.render.resolution_x > 0 { sc_now.render.resolution_x.to_u32() } else { 1920u32 }
+    let eff_h: u32 = if raw_h > 0u32 { raw_h } else if sc_now.render.resolution_y > 0 { sc_now.render.resolution_y.to_u32() } else { 1080u32 }
+    let eff_pct: i32 = match percentage_opt {
+        .Some(p) => p,
+        .None => if sc_now.render.resolution_percentage > 0 { sc_now.render.resolution_percentage } else { 100i32 },
+    }
+    if wants_farm {
+        let farm_fmt = ba_commands.render.farm.FarmFrameFormat.from_str(ff.format) ?? ba_commands.render.farm.FarmFrameFormat.Png
+        let dev_enum = ba_commands.farm_abi.resolve_farm_device(ctx.engine, ctx.state, ctx.config, dev_req.clone(), engine_name.clone())?
+        let cal_str = ba_commands.jv.str_or(params, "farm_calibration", "default")
+        let cal = ba_commands.farm_abi.calibration_from_str(cal_str) ?? ba_farm.Calibration.Default
+        let farm_samples: u32 = match samples_opt {
+            .Some(sv) => if sv > 0i32 { sv.to_u32() } else { 1u32 },
+            .None => if sc_now.render.cycles_samples > 0i32 { sc_now.render.cycles_samples.to_u32() } else { 1u32 },
+        }
+        let spec = ba_farm.RunSpec {
+            worker: worker_opt.clone(),
+            calibration: cal,
+            session: ctx.state.session_id.clone(),
+            job: ctx.state.current_job_id.clone(),
+            recipe: ba_farm.Recipe {
+                product: ba_farm.Product.Sequence,
+                device: dev_enum,
+                width: eff_w,
+                height: eff_h,
+                percentage: if eff_pct > 0i32 { eff_pct.to_u32() } else { 100u32 },
+                samples: farm_samples,
+            },
+            frames: [ff.frame],
+            chunk_size: 1u32,
+            extensions: ba_commands.render.sequence.build_ext_spec(mut ctx, params.clone())?,
+        }
+        let asset_root = ba_commands.jv.text_opt(params, "asset_root")?
+        let no_wait = ba_commands.jv.flag(params, "no_wait", false)?
+        let explicit = use_farm || remote_worker || cloud_only
+        let farm_res = ba_commands.render.farm.run_farm_frame(mut ctx, spec, ff.out, farm_fmt, asset_root, no_wait, explicit)?
+        match farm_res {
+            .Some(res) => {
+    let fw: u32 = match ba_commands.jv.u64_at(res.clone(), "width") { .Some(v) => v.to_u32(), .None => 0u32 }
+                let fh: u32 = match ba_commands.jv.u64_at(res.clone(), "height") { .Some(v) => v.to_u32(), .None => 0u32 }
+                let out_w: u32 = if fw > 0u32 { fw } else { eff_w }
+                let out_h: u32 = if fh > 0u32 { fh } else { eff_h }
+                if write_sidecar {
+                    write_frame_cam_sidecar(mut ctx, ff.out, ff.frame, camera_name.clone(), view_opt.clone(), ff.format.clone(), out_w, out_h)
+                }
+                return .Ok(res)
+            },
+            .None => {
+                if explicit {
+                    return .Err(ba_commands.jv.err_state_hint("Farm rendering was explicitly requested, but no farm broker is available (refusing local fallback).", "Start the farm broker or omit worker/farm to render locally."))
+                }
+            },
+        }
+    }
+    let view_matrix_opt: Option<[f32; 16]> = .None
+    let proj_matrix_opt: Option<[f32; 16]> = .None
+    if view_opt is .Some(vv) {
+        if !vv.is_null() {
+            let svt = ba_commands.render.views.software_view(vv)?
+            let (view_mat, focal_ratio, near_d, far_d) = svt
+            let aspect: f64 = eff_w.to_f64() / eff_h.to_f64()
+            let fy_f: f64 = 2.0 * focal_ratio
+            let fx_f: f64 = fy_f / aspect
+            let n_f: f64 = near_d
+            let f_f: f64 = far_d
+            let ma: f64 = -(f_f + n_f) / (f_f - n_f)
+            let mb: f64 = (-2.0 * f_f * n_f) / (f_f - n_f)
+            let proj_rows: [f64; 16] = [
+                fx_f, 0.0, 0.0, 0.0,
+                0.0, fy_f, 0.0, 0.0,
+                0.0, 0.0, ma, mb,
+                0.0, 0.0, -1.0, 0.0,
+            ]
+            let proj_mat = ba_commands.math.Mat4 { m: proj_rows }
+            view_matrix_opt = .Some(view_mat.to_rows_f32())
+            proj_matrix_opt = .Some(proj_mat.to_rows_f32())
+            camera_source = "view"
+        }
+    }
+    let ov = ba_commands.render.abi.RenderOverrides {
+        preset: preset.clone(),
+        engine: engine_name.clone(),
+        device: dev_req,
+        width: eff_w,
+        height: eff_h,
+        percentage: eff_pct,
+        samples: opt_i32_u32(samples_opt),
+        frame: ff.frame,
+        subframe: 0.0f32,
+        camera: camera_name.clone(),
+        file_format: ff.format.clone(),
+        film_transparent: film_opt,
+        denoise: denoise_opt,
+        denoiser: denoiser_opt,
+        passes: passes,
+        border: parsed_border,
+        crop_to_border: crop_border,
+        bloom: bloom_opt,
+        tile_size: ctx.state.metal_tile_cap,
+        view_matrix: view_matrix_opt,
+        proj_matrix: proj_matrix_opt,
+    }
+    let comp_dir = ba_commands.path.parent_or_empty(ff.out)
+    let rendered = ba_commands.render.abi.native_render_one(mut ctx, ov, comp_dir)?
+    let width_px = rendered.width
+    let height_px = rendered.height
+    let render_ms = rendered.output.render_ms
+    let rendered_img = ba_commands.codec.img.Rgba8 { width: rendered.output.width, height: rendered.output.height, data: rendered.output.rgba.clone() }
+    let stats = ba_commands.render.image.image_stats_json(rendered_img)
+    let max_luma: f64 = 0.0
+    let sum_luma: f64 = 0.0
+    let y_px: u32 = 0u32
+    while y_px < height_px {
+        let x_px: u32 = 0u32
+        while x_px < width_px {
+            let px = rendered_img.get_px(x_px, y_px)
+            let r = px[0].to_f64() / 255.0
+            let g = px[1].to_f64() / 255.0
+            let b = px[2].to_f64() / 255.0
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            if luma > max_luma {
+                max_luma = luma
+            }
+            sum_luma = sum_luma + luma
+            x_px = x_px + 1u32
+        }
+        y_px = y_px + 1u32
+    }
+    let total_px = width_px.to_u64() * height_px.to_u64()
+    let mean_luma = if total_px > 0u64 { sum_luma / total_px.to_f64() } else { 0.0 }
+    let warnings: Vec<str> = Vec.new<str>()
+    if ba_commands.render.image.is_all_black_luma(max_luma, mean_luma) {
+        warnings.push(ba_commands.render.image.ALL_BLACK_WARNING.clone())
+    }
+    if cpu_warning is .Some(w) {
+        warnings.push(w.clone())
+    }
+    let wi: u64 = 0u64
+    while wi < rendered.warnings.len() {
+        let rw = rendered.warnings[wi].clone()
+        if rw != "" {
+            if !ba_commands.jv.contains_str(warnings.view_of(), rw.clone()) {
+                warnings.push(move rw)
+            }
+        }
+        wi = wi + 1u64
+    }
+    let compared: Option<std.json.Value> = if ff.reference is .Some(ref_path) {
+        let ref_bytes = match ba_commands.path.read_bytes(ref_path) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(ba_commands.jv.err_io("read reference", ref_path, e)),
+        }
+        let dims = match ba_commands.codec.img.image_dims(ref_bytes.view_of()) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(ba_commands.jv.err(ba_protocol.ErrorCode.ValidationError, "reference: $e")),
+        }
+        let (rw, rh) = dims
+        let ref_img = match ba_commands.codec.img.decode_any_rgba8(ref_bytes.view_of()) {
+            .Ok(i) => i,
+            .Err(e) => return .Err(ba_commands.jv.err(ba_protocol.ErrorCode.ValidationError, "reference: $e")),
+        }
+        .Some(compare_reference(ref_path, rw, rh, width_px, height_px, rendered_img, ref_img))
+    } else {
+        .None
+    }
+    let out_bytes = std.mem.take(mut rendered.encoded)
+    let out_len = out_bytes.len()
+    let out_sha256: str = ba_commands.jv.sha256_hex(out_bytes.view_of())
+    ba_commands.render.core.write_journaled(mut ctx, ff.out, out_bytes.view_of())?
+    if write_sidecar {
+        write_frame_cam_sidecar(mut ctx, ff.out, ff.frame, camera_name.clone(), view_opt.clone(), ff.format.clone(), width_px, height_px)
+    }
+    let first_render = !ctx.state.first_render_done
+    if first_render {
+        ctx.state.first_render_done = true
+    }
+    let attach = ba_commands.jv.str_or(params, "attach", "full")
+    let result = ba_commands.jv.obj()
+    ba_commands.jv.set(mut result, "path", ba_commands.jv.str_v(ff.out))
+    ba_commands.jv.set(mut result, "frame", ba_commands.jv.i32_v(ff.frame))
+    ba_commands.jv.set(mut result, "width", ba_commands.jv.u32_v(width_px))
+    ba_commands.jv.set(mut result, "height", ba_commands.jv.u32_v(height_px))
+    ba_commands.jv.set(mut result, "bytes", ba_commands.jv.u64_v(out_len))
+    ba_commands.jv.set(mut result, "render_ms", ba_commands.jv.f64_v(ba_commands.jv.round2(render_ms)))
+    ba_commands.jv.set(mut result, "first_render_in_session", ba_commands.jv.bool_v(first_render))
+    ba_commands.jv.set(mut result, "elapsed_ms", ba_commands.jv.f64_v(ba_commands.jv.ns_to_ms_round2(ba_commands.jv.elapsed_ns(started, std.sys.Clock.now()))))
+    ba_commands.jv.set(mut result, "file_format", ba_commands.jv.str_v(ff.format))
+    ba_commands.jv.set(mut result, "preset", ba_commands.jv.str_v(preset))
+    ba_commands.jv.set(mut result, "engine", ba_commands.jv.str_v(engine_name))
+    let reported_device: str = if rendered.output.device.is_empty() {
+        device_used.clone()
+    } else {
+        rendered.output.device.clone()
+    }
+    ba_commands.jv.set(mut result, "device", ba_commands.jv.str_v(reported_device))
+    ba_commands.jv.set(mut result, "camera", ba_commands.jv.opt_str_v(camera_name))
+    ba_commands.jv.set(mut result, "camera_source", ba_commands.jv.str_v(camera_source))
+    ba_commands.jv.set(mut result, "sha256", move ba_commands.jv.str_v(out_sha256))
+    if ff.format == "OPEN_EXR" || ff.format == "OPEN_EXR_MULTILAYER" {
+        match ba_commands.render.window.receipt(ff.out.clone(), [width_px, height_px], parsed_border, crop_border) {
+            .Ok(rec) => {
+                for key in ["dataWindow", "displayWindow", "canvas", "border", "render_window"] {
+                    match ba_commands.jv.get(rec.clone(), key) {
+                        .Some(v) => ba_commands.jv.set(mut result, key, move v),
+                        .None => (),
+                    }
+                }
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+    ba_commands.jv.set(mut result, "stats", move stats)
+    ba_commands.jv.set(mut result, "warnings", ba_commands.jv.str_list_v(warnings.view_of()))
+    if auto_camera {
+        ba_commands.jv.set(mut result, "auto_camera", ba_commands.jv.opt_str_v(camera_name))
+    }
+    if fallback {
+        ba_commands.jv.set(mut result, "fallback_engine", ba_commands.jv.str_v("CYCLES"))
+    }
+    if cpu_warning is .Some(reason) {
+        ba_commands.jv.set(mut result, "device_fallback_reason", ba_commands.jv.str_v(reason))
+    }
+    if attach != "none" {
+        let max_edge: u32 = if attach == "small" { 512u32 } else { 1568u32 }
+        let need_convert = ff.format != "PNG" || width_px > max_edge || height_px > max_edge
+        let preview_out: std.json.Value = if need_convert {
+            let pv_opt = ba_commands.render.image.write_preview_png(mut ctx, rendered_img, ff.out.clone(), max_edge)?
+            match pv_opt {
+                .Some(pv) => {
+                    ba_commands.jv.set(mut pv, "mime", ba_commands.jv.str_v("image/png"))
+                    pv
+                }
+                .None => ba_commands.jv.obj(),
+            }
+        } else {
+            let preview = ba_commands.jv.obj()
+            ba_commands.jv.set(mut preview, "path", ba_commands.jv.str_v(ff.out.clone()))
+            ba_commands.jv.set(mut preview, "width", ba_commands.jv.u32_v(width_px))
+            ba_commands.jv.set(mut preview, "height", ba_commands.jv.u32_v(height_px))
+            ba_commands.jv.set(mut preview, "bytes", ba_commands.jv.u64_v(out_len))
+            ba_commands.jv.set(mut preview, "mime", ba_commands.jv.str_v("image/png"))
+            preview
+        }
+        ba_commands.jv.set(mut result, "preview", move preview_out)
+    }
+    if compared is .Some(cmp) {
+        ba_commands.jv.set(mut result, "reference", move cmp)
+    }
+    if samples_opt is .Some(s) {
+        ba_commands.jv.set(mut result, "samples", ba_commands.jv.i32_v(s))
+    }
+    if is_preview {
+        let sv = match simplify_opt {
+            .Some(s) => {
+                if s >= 0i32 {
+                    ba_commands.jv.i32_v(s)
+                } else {
+                    ba_commands.jv.null_v()
+                }
+            }
+            .None => ba_commands.jv.null_v(),
+        }
+        ba_commands.jv.set(mut result, "simplify_subdiv", move sv)
+    }
+    let _ = pinned
+    .Ok(result)
+}

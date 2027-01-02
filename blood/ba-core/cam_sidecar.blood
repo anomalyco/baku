@@ -1,0 +1,1063 @@
+namespace ba_core.cam_sidecar
+
+// Camera and contact-sheet sidecar (`<image>.cam.json`, schema version 1).
+
+/// Schema version emitted in `<image>.cam.json`.
+pub const CAM_SIDECAR_VERSION: u32 = 1u32
+
+/// Camera projection model for a panel.
+@derive(Copy, Eq, Show)
+pub enum CamProjection {
+    Perspective
+    Ortho
+}
+
+/// One rendered camera panel on a single frame or multi-panel contact sheet.
+@derive(Eq)
+pub struct CamPanel {
+    pub name: str
+    pub rect_px: [u32; 4]
+    pub projection: CamProjection
+    pub camera_pos: [f64; 3]
+    pub forward: [f64; 3]
+    pub right: [f64; 3]
+    pub up: [f64; 3]
+    pub fov_y_rad: Option<f64>
+    pub ortho_scale: Option<f64>
+    pub view_plane: Option<[f64; 4]>
+    pub near: f64
+    pub far: f64
+}
+
+/// Top-level `<image>.cam.json` sidecar document.
+@derive(Eq)
+pub struct CamSidecar {
+    pub version: u32
+    pub width: u32
+    pub height: u32
+    pub scene_path: Option<str>
+    pub frame: i32
+    pub panels: Vec<CamPanel>
+}
+
+pub fn CamProjection.json_name(p: CamProjection) -> str {
+    match p {
+        .Perspective => "perspective"
+        .Ortho => "ortho"
+    }
+}
+
+priv fn cs_json_u32x4(r: [u32; 4]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(ba_core.j_u32(r[0u64]))
+    items.push(ba_core.j_u32(r[1u64]))
+    items.push(ba_core.j_u32(r[2u64]))
+    items.push(ba_core.j_u32(r[3u64]))
+    ba_core.j_arr(move items)
+}
+
+pub fn CamPanel.to_json(p: CamPanel) -> std.json.Value {
+    let fields = Vec.with_capacity<(str, std.json.Value)>(12u64)
+    fields.push(("name", ba_core.j_str(p.name)))
+    fields.push(("rect_px", cs_json_u32x4(p.rect_px)))
+    fields.push(("projection", ba_core.j_str(CamProjection.json_name(p.projection))))
+    fields.push(("camera_pos", ba_core.j_f64_3(p.camera_pos)))
+    fields.push(("forward", ba_core.j_f64_3(p.forward)))
+    fields.push(("right", ba_core.j_f64_3(p.right)))
+    fields.push(("up", ba_core.j_f64_3(p.up)))
+    if p.fov_y_rad is .Some(v) {
+        fields.push(("fov_y_rad", ba_core.j_f64(v)))
+    }
+    if p.ortho_scale is .Some(v) {
+        fields.push(("ortho_scale", ba_core.j_f64(v)))
+    }
+    if p.view_plane is .Some(v) {
+        fields.push(("view_plane", ba_core.j_f64_4(v)))
+    }
+    fields.push(("near", ba_core.j_f64(p.near)))
+    fields.push(("far", ba_core.j_f64(p.far)))
+    ba_core.j_obj(move fields)
+}
+
+pub fn CamSidecar.to_json(s: CamSidecar) -> std.json.Value {
+    let fields = Vec.with_capacity<(str, std.json.Value)>(6u64)
+    fields.push(("version", ba_core.j_u32(s.version)))
+    fields.push(("width", ba_core.j_u32(s.width)))
+    fields.push(("height", ba_core.j_u32(s.height)))
+    if s.scene_path is .Some(v) {
+        fields.push(("scene_path", ba_core.j_str(v)))
+    }
+    fields.push(("frame", ba_core.j_i32(s.frame)))
+    let panels = Vec.with_capacity<std.json.Value>(s.panels.len())
+    let i: u64 = 0u64
+    while i < s.panels.len() {
+        panels.push(CamPanel.to_json(s.panels[i]))
+        i = i + 1u64
+    }
+    fields.push(("panels", ba_core.j_arr(move panels)))
+    ba_core.j_obj(move fields)
+}
+
+/// Sibling camera sidecar path by appending `.cam.json` to the full PNG path
+/// (e.g. `hero.png` -> `hero.png.cam.json`).
+pub fn cam_sidecar_path(image_path: str) -> str {
+    "${image_path}.cam.json"
+}
+
+priv fn cs_is_file(path: str) -> bool needs { std.sys.Fs } {
+    match ba_core.fs_is_file(path) {
+        .Ok(v) => v
+        .Err(_e) => false,
+    }
+}
+
+/// Auto-discover `<image>.cam.json` first, falling back to `<stem>.cam.json`.
+pub fn discover_cam_sidecar(image_path: str) -> Option<str> needs { std.sys.Fs } {
+    let primary = cam_sidecar_path(image_path)
+    if cs_is_file(primary) {
+        return .Some(primary)
+    }
+    let fallback: str = match ba_core.path_with_ext(image_path, "cam.json") {
+        .Some(v) => v
+        .None => image_path.clone()
+    }
+    if fallback != primary && cs_is_file(fallback) {
+        return .Some(fallback)
+    }
+    .None
+}
+
+/// Normalize a scene path for storage in `.cam.json`: returns `None` when empty.
+pub fn normalize_scene_path(raw: str) -> Option<str> needs { std.sys.FsSys } {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    if ba_core.path_is_abs(trimmed) {
+        return .Some(trimmed.clone())
+    }
+    let cwd_raw = try {
+        std.sys.cwd()?
+    } catch {
+        std.sys.IoError { .. } => return .Some(trimmed.clone()),
+    }
+    let abs = ba_core.path_join(cwd_raw, trimmed)
+    .Some(abs)
+}
+
+/// Whether `path` is an internal `.ba-*` staging sibling that should not get a sidecar.
+pub fn is_internal_staging_file(path: str) -> bool {
+    match ba_core.path_file_name(path) {
+        .Some(n) => std.text.starts_with(n, ".ba-") || std.text.starts_with(n, ".baku-")
+        .None => false,
+    }
+}
+
+/// Write `<image>.cam.json` beside `image_path`. Removes any partial file on I/O failure.
+pub fn write_cam_sidecar(image_path: str, sidecar: CamSidecar) needs { std.sys.Fs } {
+    if sidecar.panels.is_empty() || is_internal_staging_file(image_path) {
+        return
+    }
+    let target = cam_sidecar_path(image_path)
+    let bytes = ba_core.j_encode_pretty(CamSidecar.to_json(sidecar))
+    match ba_core.fs_write_text(target, bytes) {
+        .Ok(_) => {}
+        .Err(_e) => {
+            match ba_core.fs_remove(target) {
+                .Ok(_) => {}
+                .Err(_e2) => {}
+            }
+        }
+    }
+}
+
+/// Build a `CamPanel` from `ba-commands` `views::capture` metadata JSON.
+pub fn panel_from_metadata_json(
+    name: str,
+    meta: std.json.Value,
+    rect_px: [u32; 4],
+    pixel_aspect: [f64; 2],
+    crop_subwindow: Option<([u32; 2], [u32; 4])>,
+) -> Option<CamPanel> {
+    if rect_px[2] == 0u32 || rect_px[3] == 0u32 {
+        return .None
+    }
+    let mw_val: std.json.Value = match ba_core.j_get(meta, "matrix_world") {
+        .Some(v) => v
+        .None => return .None,
+    }
+    let cols: [f64; 16] = match mw_val {
+        .List { items } => {
+            if items.len() != 16u64 {
+                return .None
+            }
+            let out: [f64; 16] = [0.0f64; 16]
+            let i: u64 = 0u64
+            while i < 16u64 {
+                let x = match items[i].as_f64() {
+                    .Some(f) => f
+                    .None => return .None,
+                }
+                if !std.f64.is_finite(x) {
+                    return .None
+                }
+                out[i] = x
+                i = i + 1u64
+            }
+            out
+        }
+        _ => return .None,
+    }
+    let right = match unit_axis([cols[0u64], cols[1u64], cols[2u64]]) {
+        .Some(v) => v
+        .None => return .None,
+    }
+    let up = match unit_axis([cols[4u64], cols[5u64], cols[6u64]]) {
+        .Some(v) => v
+        .None => return .None,
+    }
+    let back = match unit_axis([cols[8u64], cols[9u64], cols[10u64]]) {
+        .Some(v) => v
+        .None => return .None,
+    }
+    let forward = ba_core.dom.geom.scale(back, -1.0f64)
+    let camera_pos: [f64; 3] = [cols[12u64], cols[13u64], cols[14u64]]
+
+    let is_ortho: bool = match ba_core.j_get_str(meta, "projection") {
+        .Some(p) => p == "ORTHO" || p == "ortho" || p == "orthographic"
+        .None => false
+    }
+    let lens_mm: f64 = match ba_core.j_get_f64(meta, "lens_mm") {
+        .Some(v) => v
+        .None => 50.0f64,
+    }
+    let sensor_w: f64 = match ba_core.j_get_f64(meta, "sensor_width_mm") {
+        .Some(v) => v
+        .None => 36.0f64,
+    }
+    let sensor_h: f64 = match ba_core.j_get_f64(meta, "sensor_height_mm") {
+        .Some(v) => v
+        .None => 24.0f64,
+    }
+    let sensor_fit: str = match ba_core.j_get_str(meta, "sensor_fit") {
+        .Some(v) => v
+        .None => "AUTO",
+    }
+    let shift_x: f64 = match ba_core.j_get_f64(meta, "shift_x") {
+        .Some(v) => v
+        .None => 0.0f64,
+    }
+    let shift_y: f64 = match ba_core.j_get_f64(meta, "shift_y") {
+        .Some(v) => v
+        .None => 0.0f64,
+    }
+    let near: f64 = match ba_core.j_get_f64(meta, "clip_start") {
+        .Some(v) => v
+        .None => return .None,
+    }
+    let far: f64 = match ba_core.j_get_f64(meta, "clip_end") {
+        .Some(v) => v
+        .None => return .None,
+    }
+    let ortho_scale: f64 = match ba_core.j_get_f64(meta, "ortho_scale") {
+        .Some(v) => v
+        .None => 6.0f64,
+    }
+    if !std.f64.is_finite(near) || !std.f64.is_finite(far) || far <= near {
+        return .None
+    }
+
+    let full: [u32; 2] = match crop_subwindow {
+        .Some(crop) => crop.0
+        .None => [rect_px[2], rect_px[3]],
+    }
+    let full_w = full[0u64]
+    let full_h = full[1u64]
+    let asp_x: f64 = if std.f64.is_finite(pixel_aspect[0u64]) && pixel_aspect[0u64] > 0.0f64 {
+        pixel_aspect[0u64]
+    } else {
+        1.0f64
+    }
+    let asp_y: f64 = if std.f64.is_finite(pixel_aspect[1u64]) && pixel_aspect[1u64] > 0.0f64 {
+        pixel_aspect[1u64]
+    } else {
+        1.0f64
+    }
+    let ax = full_w.to_f64() * asp_x
+    let ay = full_h.to_f64() * asp_y
+    if ax <= 0.0f64 || ay <= 0.0f64 {
+        return .None
+    }
+    let horizontal: bool = if sensor_fit == "HORIZONTAL" {
+        true
+    } else if sensor_fit == "VERTICAL" {
+        false
+    } else {
+        ax >= ay
+    }
+    let sensor: f64 = if sensor_fit == "VERTICAL" {
+        sensor_h
+    } else {
+        sensor_w
+    }
+    let plane_size: f64 = if is_ortho {
+        if !std.f64.is_finite(ortho_scale) || ortho_scale <= 0.0f64 {
+            return .None
+        }
+        ortho_scale
+    } else {
+        if !std.f64.is_finite(lens_mm) || lens_mm <= 0.0f64 || !std.f64.is_finite(sensor) || sensor <= 0.0f64 {
+            return .None
+        }
+        sensor / lens_mm
+    }
+    let half_x: f64 = if horizontal {
+        0.5f64 * plane_size
+    } else {
+        0.5f64 * plane_size * ax / ay
+    }
+    let half_y: f64 = if horizontal {
+        0.5f64 * plane_size * ay / ax
+    } else {
+        0.5f64 * plane_size
+    }
+    let sx = shift_x * plane_size
+    let sy = shift_y * plane_size
+    let view_plane: [f64; 4] = [sx - half_x, sx + half_x, sy - half_y, sy + half_y]
+    if crop_subwindow is .Some(crop) {
+        let full_sub = crop.0
+        let win = crop.1
+        let fw = full_sub[0u64]
+        let fh = full_sub[1u64]
+        let wx = win[0u64]
+        let wy = win[1u64]
+        let ww = win[2u64]
+        let wh = win[3u64]
+        if fw > 0u32 && fh > 0u32 && ww > 0u32 && wh > 0u32 {
+            let x0 = view_plane[0u64]
+            let x1 = view_plane[1u64]
+            let y0 = view_plane[2u64]
+            let y1 = view_plane[3u64]
+            let u0 = wx.to_f64() / fw.to_f64()
+            let u1 = (wx + ww).to_f64() / fw.to_f64()
+            let vf0 = 1.0f64 - (wy + wh).to_f64() / fh.to_f64()
+            let vf1 = 1.0f64 - wy.to_f64() / fh.to_f64()
+            view_plane[0u64] = x0 + u0 * (x1 - x0)
+            view_plane[1u64] = x0 + u1 * (x1 - x0)
+            view_plane[2u64] = y0 + vf0 * (y1 - y0)
+            view_plane[3u64] = y0 + vf1 * (y1 - y0)
+        }
+    }
+    if !std.f64.is_finite(view_plane[0u64])
+        || !std.f64.is_finite(view_plane[1u64])
+        || !std.f64.is_finite(view_plane[2u64])
+        || !std.f64.is_finite(view_plane[3u64])
+        || view_plane[1u64] <= view_plane[0u64]
+        || view_plane[3u64] <= view_plane[2u64]
+    {
+        return .None
+    }
+
+    let projection: CamProjection = if is_ortho {
+        CamProjection.Ortho
+    } else {
+        CamProjection.Perspective
+    }
+    let fov_out: Option<f64> = if is_ortho {
+        .None
+    } else {
+        let fov = 2.0f64 * std.f64.atan(0.5f64 * (view_plane[3u64] - view_plane[2u64]))
+        if !std.f64.is_finite(fov) || fov <= 0.0f64 || fov >= std.f64.PI {
+            return .None
+        }
+        .Some(fov)
+    }
+    let ortho_scale_out: Option<f64> = if is_ortho {
+        let eff_ortho: f64 = if crop_subwindow is .Some(_) {
+            if rect_px[2] >= rect_px[3] {
+                view_plane[1u64] - view_plane[0u64]
+            } else {
+                view_plane[3u64] - view_plane[2u64]
+            }
+        } else {
+            ortho_scale
+        }
+        .Some(eff_ortho)
+    } else {
+        .None
+    }
+
+    let panel_name: str = if std.text.trim(name).is_empty() {
+        "Camera"
+    } else {
+        name.clone()
+    }
+    .Some(CamPanel {
+        name: panel_name,
+        rect_px: rect_px,
+        projection: projection,
+        camera_pos: camera_pos,
+        forward: forward,
+        right: right,
+        up: up,
+        fov_y_rad: fov_out,
+        ortho_scale: ortho_scale_out,
+        view_plane: .Some(view_plane),
+        near: near,
+        far: far,
+    })
+}
+
+priv fn entity_name(snapshot: ba_scene_graph.Snapshot, entity: ba_scene_graph.Entity) -> Option<str> {
+    let bytes = match snapshot.bytes(entity.name) {
+        .Some(b) => b
+        .None => return .None,
+    }
+    if bytes.len() < 8u64 {
+        return .None
+    }
+    let vw: [u8] = bytes.view_of()
+    let len = std.bytes.load_u32_le(vw, 4u64).to_u64()
+    let text_len = bytes.len() - 8u64
+    if len != text_len {
+        return .None
+    }
+    let tail = bytes.slice(8u64, bytes.len())
+    match ba_core.str_from_utf8(tail.view_of()) {
+        .Ok(text) => .Some(text)
+        .Err(_e) => .None,
+    }
+}
+
+/// Build a `CamPanel` directly from a BSG1 `Snapshot` (used by `ba-cli` renders).
+pub fn panel_from_snapshot(
+    snapshot: ba_scene_graph.Snapshot,
+    cam_name: Option<str>,
+    rect_px: [u32; 4],
+) -> Option<CamPanel> {
+    if rect_px[2] == 0u32 || rect_px[3] == 0u32 {
+        return .None
+    }
+    let settings = snapshot.render_settings()
+    let root = snapshot.root_record()
+
+    let chosen_id: Option<[u8; 16]> = .None
+    if cam_name is .Some(wanted) {
+        if !wanted.is_empty() {
+            let cam_ids = ba_core.scene.ids(snapshot, root.cameras)
+            let ci = 0u64
+            while ci < cam_ids.len() {
+                let id = cam_ids[ci]
+                let cam_opt = snapshot.camera(id)
+                if cam_opt is .Some(cam) {
+                    let ent_opt = match snapshot.entity(cam.entity) {
+                        .Some(e) => Option<ba_scene_graph.Entity>.Some(e)
+                        .None => snapshot.entity(id),
+                    }
+                    if ent_opt is .Some(ent) {
+                        let nm_opt = entity_name(snapshot, ent)
+                        if nm_opt is .Some(nm) {
+                            if nm == wanted {
+                                chosen_id = .Some(id)
+                                break
+                            }
+                        }
+                    }
+                }
+                ci = ci + 1u64
+            }
+        }
+    }
+    let camera_id: [u8; 16] = match chosen_id {
+        .Some(id) => id
+        .None => {
+            if snapshot.camera(settings.camera) is .Some(_) {
+                settings.camera
+            } else {
+                let cam_ids = ba_core.scene.ids(snapshot, root.cameras)
+                if cam_ids.len() == 0u64 {
+                    return .None
+                }
+                cam_ids[0u64]
+            }
+        }
+    }
+    let camera = match snapshot.camera(camera_id) {
+        .Some(c) => c
+        .None => return .None,
+    }
+    let entity = match snapshot.entity(camera.entity) {
+        .Some(e) => e
+        .None => match snapshot.entity(camera_id) {
+            .Some(e2) => e2
+            .None => return .None,
+        },
+    }
+    let affine: [f32; 12] = entity.transform
+    let ai: u64 = 0u64
+    while ai < 12u64 {
+        if !std.f32.is_finite(affine[ai]) {
+            return .None
+        }
+        ai = ai + 1u64
+    }
+    let right = match unit_axis([
+        affine[0u64].to_f64(),
+        affine[4u64].to_f64(),
+        affine[8u64].to_f64(),
+    ]) {
+        .Some(v) => v
+        .None => return .None,
+    }
+    let up = match unit_axis([
+        affine[1u64].to_f64(),
+        affine[5u64].to_f64(),
+        affine[9u64].to_f64(),
+    ]) {
+        .Some(v) => v
+        .None => return .None,
+    }
+    let back = match unit_axis([
+        affine[2u64].to_f64(),
+        affine[6u64].to_f64(),
+        affine[10u64].to_f64(),
+    ]) {
+        .Some(v) => v
+        .None => return .None,
+    }
+    let forward = ba_core.dom.geom.scale(back, -1.0f64)
+    let camera_pos: [f64; 3] = [
+        affine[3u64].to_f64(),
+        affine[7u64].to_f64(),
+        affine[11u64].to_f64(),
+    ]
+
+    let near: f64 = if std.f32.is_finite(camera.near) && camera.near > 0.0f32 {
+        camera.near.to_f64()
+    } else {
+        0.01f64
+    }
+    let far: f64 = if std.f32.is_finite(camera.far) && camera.far.to_f64() > near {
+        camera.far.to_f64()
+    } else {
+        near + 1000.0f64
+    }
+    let asp_x: f64 = if std.f32.is_finite(settings.aspect[0u64]) && settings.aspect[0u64] > 0.0f32 {
+        settings.aspect[0u64].to_f64()
+    } else {
+        1.0f64
+    }
+    let asp_y: f64 = if std.f32.is_finite(settings.aspect[1u64]) && settings.aspect[1u64] > 0.0f32 {
+        settings.aspect[1u64].to_f64()
+    } else {
+        1.0f64
+    }
+    let ax = rect_px[2].to_f64() * asp_x
+    let ay = rect_px[3].to_f64() * asp_y
+    let horizontal: bool = camera.fit == 1u32 || (camera.fit == 0u32 && ax >= ay)
+
+    let cam_name_filtered: Option<str> = match cam_name {
+        .Some(s) => {
+            if s.is_empty() {
+                .None
+            } else {
+                .Some(s.clone())
+            }
+        }
+        .None => .None,
+    }
+    let resolved_name: str = match cam_name_filtered {
+        .Some(s) => s
+        .None => match entity_name(snapshot, entity) {
+            .Some(n) => n
+            .None => "Camera",
+        },
+    }
+
+    match camera.projection {
+        1 => {
+            let lens = camera.lens_mm.to_f64()
+            let sensor: f64 = if camera.fit == 2u32 {
+                camera.sensor_y_mm.to_f64()
+            } else {
+                camera.sensor_x_mm.to_f64()
+            }
+            if !std.f64.is_finite(lens) || lens <= 0.0f64 || !std.f64.is_finite(sensor) || sensor <= 0.0f64 {
+                return .None
+            }
+            let plane_size = sensor / lens
+            let half_x: f64 = if horizontal {
+                0.5f64 * plane_size
+            } else {
+                0.5f64 * plane_size * ax / ay
+            }
+            let half_y: f64 = if horizontal {
+                0.5f64 * plane_size * ay / ax
+            } else {
+                0.5f64 * plane_size
+            }
+            let sx = camera.shift_x.to_f64() * plane_size
+            let sy = camera.shift_y.to_f64() * plane_size
+            let view_plane: [f64; 4] = [sx - half_x, sx + half_x, sy - half_y, sy + half_y]
+            let fov_y_rad = 2.0f64 * std.f64.atan(half_y)
+            if !std.f64.is_finite(fov_y_rad) || fov_y_rad <= 0.0f64 || fov_y_rad >= std.f64.PI {
+                return .None
+            }
+            .Some(CamPanel {
+                name: resolved_name,
+                rect_px: rect_px,
+                projection: CamProjection.Perspective,
+                camera_pos: camera_pos,
+                forward: forward,
+                right: right,
+                up: up,
+                fov_y_rad: .Some(fov_y_rad),
+                ortho_scale: .None,
+                view_plane: .Some(view_plane),
+                near: near,
+                far: far,
+            })
+        }
+        2 => {
+            let ortho_scale = camera.ortho_scale.to_f64()
+            if !std.f64.is_finite(ortho_scale) || ortho_scale <= 0.0f64 {
+                return .None
+            }
+            let half_x: f64 = if horizontal {
+                0.5f64 * ortho_scale
+            } else {
+                0.5f64 * ortho_scale * ax / ay
+            }
+            let half_y: f64 = if horizontal {
+                0.5f64 * ortho_scale * ay / ax
+            } else {
+                0.5f64 * ortho_scale
+            }
+            let sx = camera.shift_x.to_f64() * ortho_scale
+            let sy = camera.shift_y.to_f64() * ortho_scale
+            let view_plane: [f64; 4] = [sx - half_x, sx + half_x, sy - half_y, sy + half_y]
+            .Some(CamPanel {
+                name: resolved_name,
+                rect_px: rect_px,
+                projection: CamProjection.Ortho,
+                camera_pos: camera_pos,
+                forward: forward,
+                right: right,
+                up: up,
+                fov_y_rad: .None,
+                ortho_scale: .Some(ortho_scale),
+                view_plane: .Some(view_plane),
+                near: near,
+                far: far,
+            })
+        }
+        _ => .None,
+    }
+}
+
+priv fn cs_fmt_u32x4(r: [u32; 4]) -> str {
+    "[${r[0u64]}, ${r[1u64]}, ${r[2u64]}, ${r[3u64]}]"
+}
+
+priv fn cs_fmt_f64x4(v: [f64; 4]) -> str {
+    "[${v[0u64]}, ${v[1u64]}, ${v[2u64]}, ${v[3u64]}]"
+}
+
+/// Parse a `CamSidecar` from a JSON object (either a `{ panels: [...] }` sidecar object
+/// or a single-panel inline `{ projection, camera_pos, forward, right, up, ... }` object).
+pub fn parse_cam_meta_value(value: std.json.Value, default_size: [u32; 2]) -> Result<CamSidecar, str> needs { std.sys.FsSys } {
+    if !value.is_object() {
+        return .Err("cam_meta must be a JSON object or file path")
+    }
+
+    let width: u32 = match ba_core.j_get(value, "width") {
+        .Some(v) => {
+            if v.is_null() {
+                default_size[0u64]
+            } else {
+                let n = match v.as_u64() {
+                    .Some(u) => u
+                    .None => return .Err("cam_meta.width must be a positive integer"),
+                }
+                if n == 0u64 {
+                    return .Err("cam_meta.width must be a positive integer")
+                }
+                if n > 4294967295u64 {
+                    return .Err("cam_meta.width overflows u32")
+                }
+                n.to_u32()
+            }
+        }
+        .None => default_size[0u64],
+    }
+    let height: u32 = match ba_core.j_get(value, "height") {
+        .Some(v) => {
+            if v.is_null() {
+                default_size[1u64]
+            } else {
+                let n = match v.as_u64() {
+                    .Some(u) => u
+                    .None => return .Err("cam_meta.height must be a positive integer"),
+                }
+                if n == 0u64 {
+                    return .Err("cam_meta.height must be a positive integer")
+                }
+                if n > 4294967295u64 {
+                    return .Err("cam_meta.height overflows u32")
+                }
+                n.to_u32()
+            }
+        }
+        .None => default_size[1u64],
+    }
+    let scene_path: Option<str> = match ba_core.j_get_str(value, "scene_path") {
+        .Some(raw) => normalize_scene_path(raw)
+        .None => .None,
+    }
+    let frame: i32 = match ba_core.j_get(value, "frame") {
+        .Some(v) => {
+            if v.is_null() {
+                1i32
+            } else {
+                let n = match v.as_i64() {
+                    .Some(x) => x
+                    .None => return .Err("cam_meta.frame must be an integer"),
+                }
+                if n < -2147483648i64 || n > 2147483647i64 {
+                    return .Err("cam_meta.frame out of i32 range")
+                }
+                n.to_i32()
+            }
+        }
+        .None => 1i32,
+    }
+
+    let panels: Vec<CamPanel> = match ba_core.j_get(value, "panels") {
+        .Some(arr_val) => match arr_val {
+            .List { items } => {
+                if items.len() == 0u64 {
+                    return .Err("cam_meta.panels must contain at least one panel")
+                }
+                let out = Vec.with_capacity<CamPanel>(items.len())
+                let idx: u64 = 0u64
+                while idx < items.len() {
+                    let p = parse_panel_value(items[idx].clone(), [0u32, 0u32, width, height], idx)?
+                    out.push(move p)
+                    idx = idx + 1u64
+                }
+                out
+            }
+            _ => return .Err("cam_meta.panels must be an array of panel objects"),
+        },
+        .None => {
+            let one = parse_panel_value(value, [0u32, 0u32, width, height], 0u64)?
+            let out = Vec.with_capacity<CamPanel>(1u64)
+            out.push(move one)
+            out
+        }
+    }
+
+    let version: u32 = match ba_core.j_get_u64(value, "version") {
+        .Some(n) => {
+            if n > 4294967295u64 {
+                CAM_SIDECAR_VERSION
+            } else {
+                n.to_u32()
+            }
+        }
+        .None => CAM_SIDECAR_VERSION,
+    }
+    .Ok(CamSidecar {
+        version: version,
+        width: width,
+        height: height,
+        scene_path: scene_path,
+        frame: frame,
+        panels: panels,
+    })
+}
+
+priv fn parse_panel_value(
+    value: std.json.Value,
+    default_rect: [u32; 4],
+    idx: u64,
+) -> Result<CamPanel, str> {
+    let label = "panel[${idx}]"
+    if !value.is_object() {
+        return .Err("${label} must be a JSON object")
+    }
+
+    let name: str = match ba_core.j_get_str(value, "name") {
+        .Some(s) => {
+            if std.text.trim(s).is_empty() {
+                "Camera"
+            } else {
+                s
+            }
+        }
+        .None => "Camera",
+    }
+
+    let rect_px: [u32; 4] = match ba_core.j_get(value, "rect_px") {
+        .None => default_rect,
+        .Some(v) => {
+            if v.is_null() {
+                default_rect
+            } else {
+                match v {
+                    .List { items } => {
+                        if items.len() != 4u64 {
+                            return .Err("${label}.rect_px must be [x, y, w, h]")
+                        }
+                        let r: [u32; 4] = [0u32; 4]
+                        let i: u64 = 0u64
+                        while i < 4u64 {
+                            let n = match items[i].as_u64() {
+                                .Some(u) => u
+                                .None => return .Err("${label}.rect_px[${i}] must be a non-negative integer"),
+                            }
+                            if n > 4294967295u64 {
+                                return .Err("${label}.rect_px[${i}] overflows u32")
+                            }
+                            r[i] = n.to_u32()
+                            i = i + 1u64
+                        }
+                        r
+                    }
+                    _ => return .Err("${label}.rect_px must be [x, y, w, h]"),
+                }
+            }
+        }
+    }
+    if rect_px[2] == 0u32 || rect_px[3] == 0u32 {
+        return .Err("${label}.rect_px width and height must be positive, got ${cs_fmt_u32x4(rect_px)}")
+    }
+
+    let proj_raw: str = match ba_core.j_get_str(value, "projection") {
+        .Some(s) => s
+        .None => return .Err("${label}.projection is required (\"perspective\" or \"ortho\")"),
+    }
+    let proj_norm = std.text.ascii_lower_str(std.text.trim(proj_raw))
+    let projection: CamProjection = if proj_norm == "perspective" || proj_norm == "persp" {
+        CamProjection.Perspective
+    } else if proj_norm == "ortho" || proj_norm == "orthographic" {
+        CamProjection.Ortho
+    } else {
+        return .Err("${label}.projection must be \"perspective\" or \"ortho\", got '${proj_norm}'")
+    }
+
+    let camera_pos = parse_vec3(ba_core.j_get(value, "camera_pos"), "${label}.camera_pos")?
+    let forward_raw = parse_vec3(ba_core.j_get(value, "forward"), "${label}.forward")?
+    let forward = match unit_axis(forward_raw) {
+        .Some(v) => v
+        .None => return .Err("${label}.forward must be a non-zero finite vector"),
+    }
+    let right_raw = parse_vec3(ba_core.j_get(value, "right"), "${label}.right")?
+    let right = match unit_axis(right_raw) {
+        .Some(v) => v
+        .None => return .Err("${label}.right must be a non-zero finite vector"),
+    }
+    let up_raw = parse_vec3(ba_core.j_get(value, "up"), "${label}.up")?
+    let up = match unit_axis(up_raw) {
+        .Some(v) => v
+        .None => return .Err("${label}.up must be a non-zero finite vector"),
+    }
+
+    let near: f64 = match ba_core.j_get(value, "near") {
+        .None => 0.1f64,
+        .Some(v) => {
+            if v.is_null() {
+                0.1f64
+            } else {
+                match v.as_f64() {
+                    .Some(x) => {
+                        if !std.f64.is_finite(x) {
+                            return .Err("${label}.near must be a finite number")
+                        }
+                        x
+                    }
+                    .None => return .Err("${label}.near must be a finite number"),
+                }
+            }
+        }
+    }
+    let far: f64 = match ba_core.j_get(value, "far") {
+        .None => 1000.0f64,
+        .Some(v) => {
+            if v.is_null() {
+                1000.0f64
+            } else {
+                match v.as_f64() {
+                    .Some(x) => {
+                        if !std.f64.is_finite(x) {
+                            return .Err("${label}.far must be a finite number")
+                        }
+                        x
+                    }
+                    .None => return .Err("${label}.far must be a finite number"),
+                }
+            }
+        }
+    }
+    if far <= near {
+        return .Err("${label}.far (${far}) must be greater than near (${near})")
+    }
+    if projection is .Perspective && near < 0.0f64 {
+        return .Err("${label}.near (${near}) must be non-negative for perspective projection")
+    }
+
+    let view_plane: Option<[f64; 4]> = match ba_core.j_get(value, "view_plane") {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                match v {
+                    .List { items } => {
+                        if items.len() != 4u64 {
+                            return .Err("${label}.view_plane must be [xmin, xmax, ymin, ymax]")
+                        }
+                        let vp: [f64; 4] = [0.0f64; 4]
+                        let i: u64 = 0u64
+                        while i < 4u64 {
+                            let x = match items[i].as_f64() {
+                                .Some(f) => f
+                                .None => return .Err("${label}.view_plane[${i}] must be a finite number"),
+                            }
+                            if !std.f64.is_finite(x) {
+                                return .Err("${label}.view_plane[${i}] must be a finite number")
+                            }
+                            vp[i] = x
+                            i = i + 1u64
+                        }
+                        if vp[1u64] <= vp[0u64] || vp[3u64] <= vp[2u64] {
+                            return .Err("${label}.view_plane requires xmin < xmax and ymin < ymax, got ${cs_fmt_f64x4(vp)}")
+                        }
+                        .Some(vp)
+                    }
+                    _ => return .Err("${label}.view_plane must be [xmin, xmax, ymin, ymax]"),
+                }
+            }
+        }
+    }
+
+    let fov_y_rad: Option<f64> = match ba_core.j_get(value, "fov_y_rad") {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                let f = match v.as_f64() {
+                    .Some(x) => x
+                    .None => return .Err("${label}.fov_y_rad must be in (0, pi)"),
+                }
+                if !std.f64.is_finite(f) || f <= 0.0f64 || f >= std.f64.PI {
+                    return .Err("${label}.fov_y_rad must be in (0, pi)")
+                }
+                .Some(f)
+            }
+        }
+    }
+
+    let ortho_scale: Option<f64> = match ba_core.j_get(value, "ortho_scale") {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                let s = match v.as_f64() {
+                    .Some(x) => x
+                    .None => return .Err("${label}.ortho_scale must be > 0"),
+                }
+                if !std.f64.is_finite(s) || s <= 0.0f64 {
+                    return .Err("${label}.ortho_scale must be > 0")
+                }
+                .Some(s)
+            }
+        }
+    }
+
+    if view_plane is .None {
+        match projection {
+            .Perspective => {
+                if fov_y_rad is .None {
+                    return .Err("${label}: perspective panel requires fov_y_rad or view_plane")
+                }
+            }
+            .Ortho => {
+                if ortho_scale is .None {
+                    return .Err("${label}: ortho panel requires ortho_scale or view_plane")
+                }
+            }
+        }
+    }
+
+    let fov_out: Option<f64> = if projection is .Perspective {
+        fov_y_rad
+    } else {
+        .None
+    }
+    let ortho_out: Option<f64> = if projection is .Ortho {
+        ortho_scale
+    } else {
+        .None
+    }
+    .Ok(CamPanel {
+        name: name,
+        rect_px: rect_px,
+        projection: projection,
+        camera_pos: camera_pos,
+        forward: forward,
+        right: right,
+        up: up,
+        fov_y_rad: fov_out,
+        ortho_scale: ortho_out,
+        view_plane: view_plane,
+        near: near,
+        far: far,
+    })
+}
+
+priv fn parse_vec3(val: Option<std.json.Value>, label: str) -> Result<[f64; 3], str> {
+    let arr_val: std.json.Value = match val {
+        .Some(v) => v
+        .None => return .Err("${label} must be a [x, y, z] array of 3 finite numbers"),
+    }
+    match arr_val {
+        .List { items } => {
+            if items.len() != 3u64 {
+                return .Err("${label} must be a [x, y, z] array of 3 finite numbers")
+            }
+            let out: [f64; 3] = [0.0f64; 3]
+            let i: u64 = 0u64
+            while i < 3u64 {
+                let x = match items[i].as_f64() {
+                    .Some(f) => f
+                    .None => return .Err("${label}[${i}] must be a finite number"),
+                }
+                if !std.f64.is_finite(x) {
+                    return .Err("${label}[${i}] must be a finite number")
+                }
+                out[i] = x
+                i = i + 1u64
+            }
+            .Ok(out)
+        }
+        _ => .Err("${label} must be a [x, y, z] array of 3 finite numbers"),
+    }
+}
+
+priv fn unit_axis(v: [f64; 3]) -> Option<[f64; 3]> {
+    let i: u64 = 0u64
+    while i < 3u64 {
+        if !std.f64.is_finite(v[i]) {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let len = ba_core.dom.geom.length(v)
+    if !std.f64.is_finite(len) || len <= 1e-12f64 {
+        return .None
+    }
+    .Some(ba_core.dom.geom.normalize(v))
+}

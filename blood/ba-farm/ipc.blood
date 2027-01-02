@@ -51,6 +51,7 @@ pub const ipc_TAG_QUEUE_WORKER: u8 = 4u8
 pub const ipc_TAG_RELEASE_WAITER: u8 = 5u8
 pub const ipc_TAG_LOCAL_ONLY: u8 = 6u8
 pub const ipc_TAG_INELIGIBLE: u8 = 7u8
+pub const ipc_TAG_RECORD_CANCELLED: u8 = 8u8
 pub const ipc_TAG_START: u8 = 10u8
 pub const ipc_TAG_START_REPLY: u8 = 11u8
 pub const ipc_TAG_RENDER: u8 = 12u8
@@ -545,7 +546,10 @@ priv fn ipc_wait_frame_for(s: view IpcStream, max: u64, timeout_ms: u64)
         fail ipc_farm_err_io("poll farm IPC socket", e)
     }
     let r = ipc_frame_read(s, max)?
-    r
+    match r {
+        .Some(frame) => .Some(frame),
+        .None => fail farm_err_at(.Closed, "farm broker closed the connection", "read farm IPC frame", "Check that the Home broker is running and retry."),
+    }
 }
 
 priv fn ipc_read_chunk_stop(fd: i32, mut buf: [u8],
@@ -1414,6 +1418,48 @@ pub fn ipc_client_queue_worker(c: IpcClient, scope: Hash32, worker: str, waiter:
     .Some(pos)
 }
 
+pub fn ipc_client_release_waiter(c: IpcClient, scope: Hash32, worker: str, waiter: Id16) -> ()
+    needs { FarmOs, std.sys.Clock } fails { FarmError } {
+    let w = BinWriter.with_cap(128u64)
+    w.put_raw(scope.raw)
+    w.put_le_str(c.session)
+    w.put_le_str(worker)
+    w.put_raw(waiter.raw)
+    let body = BinWriter.into_vec(move w)
+    ipc_frame_write(c.stream, ipc_TAG_RELEASE_WAITER, 1u32, body)?
+    let fr = ipc_frame_read(c.stream, ipc_MAX_FRAME)?
+    let frame = fr ?? fail farm_err_at(.Closed, "farm broker closed before the release waiter reply", "read RELEASE_WAITER reply", "Restart the broker and retry.")
+    if frame.tag != ipc_TAG_RELEASE_WAITER {
+        fail farm_err_at(.Protocol, "unexpected release waiter reply tag ${frame.tag}", "read RELEASE_WAITER reply", "Use matching broker and client builds.")
+    }
+}
+
+pub fn ipc_client_record_cancelled(c: IpcClient, scope: Hash32, session: str,
+    job: str, total: u32, device: Device, skip_home: bool) -> ()
+    needs { FarmOs, std.sys.Clock } {
+    let w = BinWriter.with_cap(256u64)
+    w.put_raw(scope.raw)
+    w.put_le_str(session)
+    w.put_le_str(job)
+    w.put_u32_le(total)
+    w.put_u8(Device.to_u8(device))
+    w.put_u8(if skip_home { 1u8 } else { 0u8 })
+    let body = BinWriter.into_vec(move w)
+    let sent = try {
+        ipc_frame_write(c.stream, ipc_TAG_RECORD_CANCELLED, 1u32, body)?
+        true
+    } catch { _ => false }
+    if !sent { return }
+    let acked = try {
+        let fr = ipc_frame_read(c.stream, ipc_MAX_FRAME)?
+        match fr {
+            .Some(f) => f.tag == ipc_TAG_RECORD_CANCELLED,
+            .None => false,
+        }
+    } catch { _ => false }
+    let _ = acked
+}
+
 pub fn ipc_client_local_only(c: IpcClient, reason: str) -> ()
     needs { FarmOs, std.sys.Clock } {
     let w = BinWriter.with_cap(64u64)
@@ -1785,7 +1831,7 @@ priv fn ipc_preflight_missing_parse(msg: str) -> Vec<(str, str, str)> {
 }
 
 priv fn ipc_handle_preflight(s: view IpcStream, id: u32, body: [u8],
-    names: TrustNames) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+    names: TrustNames) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
     let c = BinCur.new()
     let sraw = ipc_cur_arr32(mut c, body, "decode PREFLIGHT_EXT scope")?
     let _session = ipc_cur_str(mut c, body, "decode PREFLIGHT_EXT session")?
@@ -2241,7 +2287,7 @@ priv fn ipc_wait_published(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             ipc_cur_finish(mut c, frame.body, "decode CLIENT_PUBLISHED")?
             let accepted = broker_finish_publication(h, run_id, published)?
             let refu: Option<BrokerRefusal> = if accepted {
-                ipc_run_refusal(h, run_id)
+                .None
             } else {
                 .Some(BrokerRefusal {
                     reason: "publication_failed",
@@ -2390,7 +2436,7 @@ priv fn ipc_async_client_frame(h: view std.sync.Shared<std.sync.Mutex<BrokerStat
         ipc_cur_finish(mut c, frame.body, "decode CLIENT_PUBLISHED")?
         let accepted = broker_finish_publication(h, run_id, published)?
         let refu: Option<BrokerRefusal> = if accepted {
-            ipc_run_refusal(h, run_id)
+            .None
         } else {
             .Some(BrokerRefusal {
                 reason: "publication_failed",
@@ -2534,6 +2580,11 @@ priv fn ipc_drive_run(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
                         if !ok {
                             return
                         }
+                        let done_ev: Option<BrokerEvent> = try { broker_next_event(h, run_id, 100u64)? } catch { _ => Option.None }
+                        match done_ev {
+                            .Some(.Complete { .. }) => {},
+                            _ => {},
+                        }
                         return
                     },
                     .Complete { other, refusal } => {
@@ -2559,7 +2610,7 @@ priv fn ipc_handle_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     root: str, s: view IpcStream, id: u32, body: [u8],
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let req_opt: Option<IpcStartReq> = try { Option.Some(ipc_decode_start_req(body)?) } catch {
         FarmError { kind, message, where_at, fix } => {
             ipc_log("start request decode failed: ${message} (${where_at})")
@@ -2736,11 +2787,34 @@ priv fn ipc_handle_start(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     broker_remove_bundle_file(h, run_id)
 }
 
+priv fn ipc_handle_record_cancelled(s: view IpcStream, id: u32, body: [u8],
+    h: view std.sync.Shared<std.sync.Mutex<BrokerState>>) -> ()
+    needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
+    let c = BinCur.new()
+    let sraw = ipc_cur_arr32(mut c, body, "decode RECORD_CANCELLED scope")?
+    let session = ipc_cur_str(mut c, body, "decode RECORD_CANCELLED session")?
+    let job = ipc_cur_str(mut c, body, "decode RECORD_CANCELLED job")?
+    let total = ipc_cur_u32(mut c, body, "decode RECORD_CANCELLED total")?
+    let dcode = ipc_cur_u8(mut c, body, "decode RECORD_CANCELLED device")?
+    let skip_raw = ipc_cur_u8(mut c, body, "decode RECORD_CANCELLED skip_home")?
+    ipc_cur_finish(mut c, body, "decode RECORD_CANCELLED")?
+    let scope = Hash32 { raw: sraw }
+    let names = ipc_names_of(h)
+    if hash32_eq(scope, trust_names_scope(names)) {
+        let dev_opt = Device.from_u8(dcode)
+        if dev_opt is .Some(dev) && (skip_raw == 0u8 || skip_raw == 1u8) {
+            broker_record_cancelled(h, session, job, total, dev, skip_raw == 1u8, fos_now_ms())
+        }
+    }
+    let empty = Vec.new<u8>()
+    ipc_frame_write(s, ipc_TAG_RECORD_CANCELLED, id, empty)?
+}
+
 priv fn ipc_handle_bfc1_frame(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     root: str, s: view IpcStream, frame: WireFrame,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let tag = frame.tag
     let id = frame.id
     let body = frame.body
@@ -2771,6 +2845,10 @@ priv fn ipc_handle_bfc1_frame(h: view std.sync.Shared<std.sync.Mutex<BrokerState
     }
     if tag == ipc_TAG_INELIGIBLE {
         ipc_handle_ineligible(s, id, body, h)?
+        return
+    }
+    if tag == ipc_TAG_RECORD_CANCELLED {
+        ipc_handle_record_cancelled(s, id, body, h)?
         return
     }
     if tag == ipc_TAG_START {
@@ -2812,7 +2890,7 @@ priv fn ipc_read_magic_stop(fd: i32,
 priv fn ipc_session_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     root: str, s: IpcStream, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let magic_opt = ipc_read_magic_stop(s.fd, stop, ipc_INITIAL_MS)?
     let magic = match magic_opt {
         .Some(m) => m,
@@ -2865,7 +2943,7 @@ priv fn ipc_session_serve(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
 
 priv fn ipc_session_thread(move arg: IpcSessionArg) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll,
-        FarmTransport, ba_bridge.Bridge } {
+        FarmTransport } {
     let IpcSessionArg { h: hh, root: rt, fd: fd, stop: st, slots: sl } = move arg
     defer std.sync.Shared.release_mutex(move hh)
     defer std.sync.Shared.release_mutex(move sl)
@@ -2879,7 +2957,7 @@ priv fn ipc_session_thread(move arg: IpcSessionArg) -> ()
 pub fn ipc_server_session(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     root: str, listener: IpcListener, stop: view std.sync.Shared<std.sync.Atomic<bool>>)
     -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll,
-        std.sys.Threads, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        std.sys.Threads, FarmTransport } fails { FarmError } {
     let slots = std.sync.Shared.new_mutex(IpcSlots { active: 0u32 })
     defer std.sync.Shared.release_mutex(move slots)
     let threads = ThreadBag.new()
@@ -3182,7 +3260,7 @@ priv fn ipc_cloud_forward_start(cache: view std.sync.Shared<std.sync.Mutex<CasSt
     mut w: WorkerState, root: str, s: view IpcStream, id: u32, body: [u8],
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Threads,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let _ = cache
     let req = ipc_decode_start_req(body)?
     if req.scene_len == 0u64 || req.scene_len > MAX_SCENE_BYTES {
@@ -3377,7 +3455,7 @@ priv fn ipc_cloud_wait_published(s: view IpcStream, id: u32,
 }
 
 priv fn ipc_cloud_handle_preflight(s: view IpcStream, id: u32, body: [u8],
-    w: WorkerState) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+    w: WorkerState) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
     let names_opt = ipc_cloud_worker_names(w)
     match names_opt {
         .Some(names) => ipc_handle_preflight(s, id, body, names)?,
@@ -3399,7 +3477,7 @@ priv fn ipc_cloud_handle_bfc1(cache: view std.sync.Shared<std.sync.Mutex<CasStat
     mut w: WorkerState, root: str, s: view IpcStream, frame: WireFrame,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Threads,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let tag = frame.tag
     let id = frame.id
     let body = frame.body
@@ -3459,6 +3537,19 @@ priv fn ipc_cloud_handle_bfc1(cache: view std.sync.Shared<std.sync.Mutex<CasStat
         ipc_frame_write(s, ipc_TAG_INELIGIBLE, id, BinWriter.into_vec(move wb))?
         return
     }
+    if tag == ipc_TAG_RECORD_CANCELLED {
+        let c = BinCur.new()
+        let _ = ipc_cur_arr32(mut c, body, "decode RECORD_CANCELLED scope")?
+        let _ = ipc_cur_str(mut c, body, "decode RECORD_CANCELLED session")?
+        let _ = ipc_cur_str(mut c, body, "decode RECORD_CANCELLED job")?
+        let _ = ipc_cur_u32(mut c, body, "decode RECORD_CANCELLED total")?
+        let _ = ipc_cur_u8(mut c, body, "decode RECORD_CANCELLED device")?
+        let _ = ipc_cur_u8(mut c, body, "decode RECORD_CANCELLED skip_home")?
+        ipc_cur_finish(mut c, body, "decode RECORD_CANCELLED")?
+        let empty = Vec.new<u8>()
+        ipc_frame_write(s, ipc_TAG_RECORD_CANCELLED, id, empty)?
+        return
+    }
     if tag == ipc_TAG_START {
         ipc_cloud_forward_start(cache, mut w, root, s, id, body, stop)?
         return
@@ -3470,7 +3561,7 @@ priv fn ipc_cloud_serve(cache: view std.sync.Shared<std.sync.Mutex<CasState>>,
     mut w: WorkerState, root: str, s: IpcStream,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Threads,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let magic_opt = ipc_read_magic_stop(s.fd, stop, ipc_INITIAL_MS)?
     let magic = match magic_opt {
         .Some(m) => m,
@@ -3523,7 +3614,7 @@ priv fn ipc_cloud_serve(cache: view std.sync.Shared<std.sync.Mutex<CasState>>,
 
 priv fn ipc_cloud_thread(move arg: IpcCloudArg) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Threads,
-        FarmTransport, ba_bridge.Bridge } {
+        FarmTransport } {
     let IpcCloudArg { cache: ca, w: ww, root: rt, fd: fd, stop: st, slots: sl } = move arg
     defer std.sync.Shared.release_mutex(move ca)
     defer std.sync.Shared.release_mutex(move sl)
@@ -3538,7 +3629,7 @@ pub fn ipc_server_cloud_forward(root: str, listener: IpcListener,
     cache: view std.sync.Shared<std.sync.Mutex<CasState>>, mut w: WorkerState,
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Threads,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let slots = std.sync.Shared.new_mutex(IpcSlots { active: 0u32 })
     defer std.sync.Shared.release_mutex(move slots)
     let threads = ThreadBag.new()

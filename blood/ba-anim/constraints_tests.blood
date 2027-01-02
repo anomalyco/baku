@@ -1,0 +1,471 @@
+namespace ba_anim.constraints
+
+// Unit tests for pose constraint evaluation and Stretch To.
+
+priv const cst_KIND_CHILD_OF: i32 = 1i32
+priv const cst_KIND_TRACK_TO: i32 = 2i32
+priv const cst_KIND_LIMIT_ROTATION: i32 = 5i32
+priv const cst_KIND_LIMIT_LOCATION: i32 = 6i32
+priv const cst_KIND_LIMIT_SCALE: i32 = 7i32
+priv const cst_KIND_COPY_ROTATION: i32 = 8i32
+priv const cst_KIND_COPY_LOCATION: i32 = 9i32
+priv const cst_KIND_COPY_SCALE: i32 = 10i32
+priv const cst_KIND_DAMPED_TRACK: i32 = 21i32
+priv const cst_KIND_COPY_TRANSFORMS: i32 = 23i32
+
+priv const cst_CONSTRAINT_OFF: i32 = 512i32
+
+priv const cst_LOCLIKE_X: i32 = 1i32
+priv const cst_LOCLIKE_Y: i32 = 2i32
+priv const cst_LOCLIKE_Z: i32 = 4i32
+priv const cst_LOCLIKE_Z_INVERT: i32 = 64i32
+priv const cst_LOCLIKE_OFFSET: i32 = 128i32
+
+priv const cst_ROTLIKE_X: i32 = 1i32
+priv const cst_ROTLIKE_Y: i32 = 2i32
+priv const cst_ROTLIKE_Z: i32 = 4i32
+priv const cst_ROTLIKE_MIX_ADD: i32 = 2i32
+priv const cst_ROTLIKE_MIX_BEFORE: i32 = 3i32
+
+priv const cst_SIZELIKE_X: i32 = 1i32
+priv const cst_SIZELIKE_Y: i32 = 2i32
+priv const cst_SIZELIKE_Z: i32 = 4i32
+priv const cst_SIZELIKE_OFFSET: i32 = 8i32
+priv const cst_SIZELIKE_MULTIPLY: i32 = 16i32
+priv const cst_SIZELIKE_UNIFORM: i32 = 32i32
+
+priv const cst_TRANSLIKE_MIX_AFTER_SPLIT: i32 = 4i32
+priv const cst_TRANSLIKE_MIX_BEFORE_FULL: i32 = 5i32
+priv const cst_TRANSLIKE_MIX_AFTER_FULL: i32 = 6i32
+
+priv const cst_LIMIT_XMIN: i32 = 1i32
+priv const cst_LIMIT_XMAX: i32 = 2i32
+priv const cst_LIMIT_YMIN: i32 = 4i32
+priv const cst_LIMIT_ZMAX: i32 = 32i32
+priv const cst_LIMIT_ZROT: i32 = 4i32
+priv const cst_LIMIT_ROT_LEGACY_BEHAVIOR: i32 = 8i32
+
+priv const cst_CHILDOF_LOCX: i32 = 1i32
+priv const cst_CHILDOF_LOCY: i32 = 2i32
+priv const cst_CHILDOF_LOCZ: i32 = 4i32
+priv const cst_CHILDOF_ROTZ: i32 = 32i32
+priv const cst_CHILDOF_ALL: i32 = 511i32
+
+priv const cst_EULER_ORDER_XYZ: i32 = 1i32
+
+priv const cst_PLANE_X: i32 = 0i32
+priv const cst_SWING_Y: i32 = 1i32
+priv const cst_PLANE_Z: i32 = 2i32
+priv const cst_USE_BULGE_MIN: i32 = 1i32
+priv const cst_VOLUME_X: i32 = 1i32
+
+priv fn cst_xyz_quat(e: [f32; 3]) -> math.Quat {
+    let rz = math.Quat.from_rotation_z(e[2])
+    let ry = math.Quat.from_rotation_y(e[1])
+    let rx = math.Quat.from_rotation_x(e[0])
+    return math.Quat.mul(math.Quat.mul(rz, ry), rx)
+}
+
+priv fn cst_base(kind: i32) -> ba_anim.blend.Constraint {
+    let c = ba_anim.blend.Constraint.default()
+    c.kind = kind
+    return c
+}
+
+priv fn cst_identity4() -> [[f32; 4]; 4] {
+    return [
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    ]
+}
+
+priv fn cst_assert_vec3(v: math.Vec3, e: [f32; 3]) {
+    let expected = math.Vec3.new(e[0], e[1], e[2])
+    assert math.Vec3.distance(v, expected) < 1.0e-4f32
+}
+
+priv fn cst_assert_mat4(a: math.Mat4, b: math.Mat4) {
+    let ca = ba_anim.m4_to_cols_arr(a)
+    let cb = ba_anim.m4_to_cols_arr(b)
+    let i = 0u64
+    while i < 16u64 {
+        assert std.f32.abs(ca[i] - cb[i]) < 1.0e-4f32
+        i += 1u64
+    }
+}
+
+priv fn cst_apply_ok(
+    c: ba_anim.blend.Constraint,
+    owner: math.Mat4,
+    target: Option<math.Mat4>,
+) -> math.Mat4 {
+    let res = try apply(c, owner, target)
+    match res {
+        .Ok(v) => return v
+        .Err(_) => {
+            assert false
+            return math.Mat4.IDENTITY
+        }
+    }
+}
+
+priv fn cst_apply_fails(
+    c: ba_anim.blend.Constraint,
+    owner: math.Mat4,
+    target: Option<math.Mat4>,
+) -> bool {
+    let res = try apply(c, owner, target)
+    match res {
+        .Ok(_) => return false
+        .Err(_) => return true
+    }
+}
+
+priv fn cst_stretch_ok(
+    owner: math.Mat4,
+    target: Option<math.Mat4>,
+    data: StretchTo,
+) -> math.Mat4 {
+    let res = try evaluate_raw(owner, target, data)
+    match res {
+        .Ok(v) => return v
+        .Err(_) => {
+            assert false
+            return math.Mat4.IDENTITY
+        }
+    }
+}
+
+priv fn cst_stretch_fails(
+    owner: math.Mat4,
+    target: Option<math.Mat4>,
+    data: StretchTo,
+) -> bool {
+    let res = try evaluate_raw(owner, target, data)
+    match res {
+        .Ok(_) => return false
+        .Err(_) => return true
+    }
+}
+
+priv fn cst_stretch_trs(m: math.Mat4) -> (math.Vec3, math.Quat, math.Vec3) {
+    return ba_anim.m4_to_scale_rot_trans(m)
+}
+
+test "copy_location_axes_invert_offset" {
+    let owner = math.Mat4.from_translation(math.Vec3.new(1.0f32, 2.0f32, 3.0f32))
+    let target = math.Mat4.from_translation(math.Vec3.new(10.0f32, 20.0f32, 30.0f32))
+    let c = cst_base(cst_KIND_COPY_LOCATION)
+    c.data_flags = cst_LOCLIKE_X | cst_LOCLIKE_Z | cst_LOCLIKE_Z_INVERT | cst_LOCLIKE_OFFSET
+    let out = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_vec3(math.Vec4.truncate(out.w_axis), [11.0f32, 2.0f32, -27.0f32])
+    c.data_flags = cst_LOCLIKE_X | cst_LOCLIKE_Y | cst_LOCLIKE_Z
+    let out2 = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_vec3(math.Vec4.truncate(out2.w_axis), [10.0f32, 20.0f32, 30.0f32])
+    let none = cst_apply_ok(c, owner, .None)
+    assert none == owner
+}
+
+test "copy_rotation_replace_and_mix" {
+    let owner = math.Mat4.from_rotation_translation(
+        cst_xyz_quat([0.1f32, 0.2f32, 0.3f32]),
+        math.Vec3.new(4.0f32, 5.0f32, 6.0f32),
+    )
+    let target = math.Mat4.from_quat(cst_xyz_quat([0.0f32, 0.0f32, 1.0f32]))
+    let c = cst_base(cst_KIND_COPY_ROTATION)
+    c.data_flags = cst_ROTLIKE_X | cst_ROTLIKE_Y | cst_ROTLIKE_Z
+    let out = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_vec3(math.Vec4.truncate(out.w_axis), [4.0f32, 5.0f32, 6.0f32])
+    assert std.f32.abs(math.Quat.dot(cst_stretch_trs(out).1, math.Quat.from_rotation_z(1.0f32))) > 0.9999f32
+
+    c.data_flags = cst_ROTLIKE_Z
+    c.mix_mode = cst_ROTLIKE_MIX_BEFORE
+    let out_b = cst_apply_ok(c, owner, .Some(target))
+    let expect = math.Mat4.mul(
+        math.Mat4.from_quat(cst_xyz_quat([0.0f32, 0.0f32, 1.0f32])),
+        math.Mat4.from_quat(cst_xyz_quat([0.1f32, 0.2f32, 0.3f32])),
+    )
+    let out_q = cst_stretch_trs(out_b).1
+    let exp_q = cst_stretch_trs(expect).1
+    assert std.f32.abs(math.Quat.dot(out_q, exp_q)) > 0.9999f32
+
+    c.mix_mode = cst_ROTLIKE_MIX_ADD
+    c.data_flags = cst_ROTLIKE_X | cst_ROTLIKE_Y | cst_ROTLIKE_Z
+    let out_a = cst_apply_ok(c, owner, .Some(target))
+    let expect_add = cst_xyz_quat([0.1f32, 0.2f32, 1.3f32])
+    assert std.f32.abs(math.Quat.dot(cst_stretch_trs(out_a).1, expect_add)) > 0.9999f32
+}
+
+test "copy_scale_modes" {
+    let owner = math.Mat4.from_scale(math.Vec3.new(2.0f32, 3.0f32, 4.0f32))
+    let target = math.Mat4.from_scale(math.Vec3.new(5.0f32, 6.0f32, 7.0f32))
+    let c = cst_base(cst_KIND_COPY_SCALE)
+    c.data_flags = cst_SIZELIKE_X | cst_SIZELIKE_Z
+    let out = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_vec3(cst_stretch_trs(out).0, [5.0f32, 3.0f32, 7.0f32])
+    c.data_flags = cst_SIZELIKE_X | cst_SIZELIKE_Y | cst_SIZELIKE_Z | cst_SIZELIKE_UNIFORM
+    let out_u = cst_apply_ok(c, owner, .Some(target))
+    let u = std.f32.cbrt(5.0f32 * 6.0f32 * 7.0f32)
+    cst_assert_vec3(cst_stretch_trs(out_u).0, [u, u, u])
+    c.data_flags = cst_SIZELIKE_X | cst_SIZELIKE_Y | cst_SIZELIKE_Z | cst_SIZELIKE_OFFSET | cst_SIZELIKE_MULTIPLY
+    let out_m = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_vec3(cst_stretch_trs(out_m).0, [10.0f32, 18.0f32, 28.0f32])
+    c.data_flags = cst_SIZELIKE_X | cst_SIZELIKE_Y | cst_SIZELIKE_Z
+    c.power = 2.0f32
+    let out_p = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_vec3(cst_stretch_trs(out_p).0, [25.0f32, 36.0f32, 49.0f32])
+    c.power = std.f32.NAN
+    assert cst_apply_fails(c, owner, .Some(target))
+}
+
+test "copy_transforms_mix_modes" {
+    let owner = math.Mat4.from_scale_rotation_translation(
+        math.Vec3.new(2.0f32, 1.0f32, 3.0f32),
+        math.Quat.from_rotation_z(0.5f32),
+        math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+    )
+    let target = math.Mat4.from_scale_rotation_translation(
+        math.Vec3.new(1.0f32, 4.0f32, 2.0f32),
+        math.Quat.from_rotation_x(0.3f32),
+        math.Vec3.new(-1.0f32, 0.0f32, 2.0f32),
+    )
+    let c = cst_base(cst_KIND_COPY_TRANSFORMS)
+    let out_r = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_mat4(out_r, target)
+    c.mix_mode = cst_TRANSLIKE_MIX_BEFORE_FULL
+    let out_b = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_mat4(out_b, math.Mat4.mul(target, owner))
+    c.mix_mode = cst_TRANSLIKE_MIX_AFTER_FULL
+    let out_a = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_mat4(out_a, math.Mat4.mul(owner, target))
+    c.mix_mode = cst_TRANSLIKE_MIX_AFTER_SPLIT
+    let out_s = cst_apply_ok(c, owner, .Some(target))
+    let trs = cst_stretch_trs(out_s)
+    assert math.Vec3.distance(trs.0, math.Vec3.new(2.0f32, 4.0f32, 6.0f32)) < 1.0e-4f32
+    assert math.Vec3.distance(trs.2, math.Vec3.new(0.0f32, 2.0f32, 5.0f32)) < 1.0e-4f32
+    let expect_q = math.Quat.mul(math.Quat.from_rotation_z(0.5f32), math.Quat.from_rotation_x(0.3f32))
+    assert std.f32.abs(math.Quat.dot(trs.1, expect_q)) > 0.9999f32
+}
+
+test "damped_track_axes_and_opposite" {
+    let owner = math.Mat4.IDENTITY
+    let target = math.Mat4.from_translation(math.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+    let c = cst_base(cst_KIND_DAMPED_TRACK)
+    c.track_axis = 0i32
+    let out = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_vec3(math.Vec4.truncate(out.x_axis), [0.0f32, 1.0f32, 0.0f32])
+    c.track_axis = 3i32
+    let out_neg = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_vec3(math.Vec4.truncate(out_neg.x_axis), [0.0f32, -1.0f32, 0.0f32])
+    c.track_axis = 0i32
+    let opposite = math.Mat4.from_translation(math.Vec3.new(-1.0f32, 0.0f32, 0.0f32))
+    let out_opp = cst_apply_ok(c, owner, .Some(opposite))
+    cst_assert_vec3(math.Vec4.truncate(out_opp.x_axis), [-1.0f32, 0.0f32, 0.0f32])
+    c.track_axis = 7i32
+    assert cst_apply_fails(c, owner, .Some(target))
+}
+
+test "track_to_basic_and_flags" {
+    let owner = math.Mat4.IDENTITY
+    let target = math.Mat4.from_translation(math.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+    let c = cst_base(cst_KIND_TRACK_TO)
+    c.track_axis = 1i32
+    c.up_axis = 2i32
+    let out = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_vec3(math.Vec4.truncate(out.y_axis), [1.0f32, 0.0f32, 0.0f32])
+    cst_assert_vec3(math.Vec4.truncate(out.z_axis), [0.0f32, 0.0f32, 1.0f32])
+    cst_assert_vec3(math.Vec4.truncate(out.x_axis), [0.0f32, -1.0f32, 0.0f32])
+    c.track_axis = 9i32
+    assert cst_apply_fails(c, owner, .Some(target))
+}
+
+test "limits_location_and_scale" {
+    let owner = math.Mat4.from_scale_rotation_translation(
+        math.Vec3.new(2.0f32, 0.5f32, 4.0f32),
+        math.Quat.IDENTITY,
+        math.Vec3.new(-5.0f32, 0.25f32, 10.0f32),
+    )
+    let c = cst_base(cst_KIND_LIMIT_LOCATION)
+    c.data_flags = cst_LIMIT_XMIN | cst_LIMIT_XMAX | cst_LIMIT_ZMAX
+    c.min = [-1.0f32, 0.0f32, 0.0f32]
+    c.max = [2.0f32, 0.0f32, 3.0f32]
+    let out = cst_apply_ok(c, owner, .None)
+    cst_assert_vec3(math.Vec4.truncate(out.w_axis), [-1.0f32, 0.25f32, 3.0f32])
+    c.min = [3.0f32, 0.0f32, 0.0f32]
+    assert cst_apply_fails(c, owner, .None)
+
+    let cs = cst_base(cst_KIND_LIMIT_SCALE)
+    cs.data_flags = cst_LIMIT_XMIN | cst_LIMIT_XMAX | cst_LIMIT_YMIN | cst_LIMIT_ZMAX
+    cs.min = [1.0f32, 1.0f32, 0.0f32]
+    cs.max = [3.0f32, 2.0f32, 2.0f32]
+    let out_s = cst_apply_ok(cs, owner, .None)
+    cst_assert_vec3(cst_stretch_trs(out_s).0, [2.0f32, 1.0f32, 2.0f32])
+}
+
+test "limit_rotation_wraps_and_legacy" {
+    let owner = math.Mat4.from_rotation_translation(
+        math.Quat.from_rotation_z(3.0f32),
+        math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+    )
+    let c = cst_base(cst_KIND_LIMIT_ROTATION)
+    c.data_flags = cst_LIMIT_ZROT
+    c.min = [-1.0f32, 0.0f32, 0.0f32]
+    c.max = [0.0f32, 0.0f32, 1.0f32]
+    let out = cst_apply_ok(c, owner, .None)
+    let eul = cs_mat4_to_eul_ordered(out, cst_EULER_ORDER_XYZ)
+    assert std.f32.abs(eul[2] - 1.0f32) < 1.0e-4f32
+    cst_assert_vec3(math.Vec4.truncate(out.w_axis), [1.0f32, 2.0f32, 3.0f32])
+    c.data_flags = cst_LIMIT_ZROT | cst_LIMIT_ROT_LEGACY_BEHAVIOR
+    c.min = [-1.0f32, 0.0f32, 0.0f32]
+    c.max = [0.0f32, 0.0f32, 1.0f32]
+    let out_l = cst_apply_ok(c, owner, .None)
+    let eul_l = cs_mat4_to_eul_ordered(out_l, cst_EULER_ORDER_XYZ)
+    assert std.f32.abs(eul_l[2] - 1.0f32) < 1.0e-4f32
+    c.min = [0.0f32, 0.0f32, 2.0f32]
+    c.max = [0.0f32, 0.0f32, 1.0f32]
+    assert cst_apply_fails(c, owner, .None)
+}
+
+test "child_of_all_and_partial_channels" {
+    let owner = math.Mat4.from_rotation_translation(
+        math.Quat.from_rotation_y(0.5f32),
+        math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+    )
+    let target = math.Mat4.from_rotation_translation(
+        math.Quat.from_rotation_z(0.4f32),
+        math.Vec3.new(4.0f32, 5.0f32, 6.0f32),
+    )
+    let c = cst_base(cst_KIND_CHILD_OF)
+    c.data_flags = cst_CHILDOF_ALL
+    c.inverse = cst_identity4()
+    let out = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_mat4(out, math.Mat4.mul(target, owner))
+    c.inverse = ba_anim.m4_to_cols_2d(ba_anim.m4_inverse(target))
+    let out_i = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_mat4(out_i, owner)
+
+    c.data_flags = cst_CHILDOF_LOCX | cst_CHILDOF_LOCY | cst_CHILDOF_LOCZ | cst_CHILDOF_ROTZ
+    c.inverse = cst_identity4()
+    let out_p = cst_apply_ok(c, owner, .Some(target))
+    let expect = math.Mat4.mul(
+        math.Mat4.from_rotation_translation(
+            math.Quat.from_rotation_z(0.4f32),
+            math.Vec3.new(4.0f32, 5.0f32, 6.0f32),
+        ),
+        owner,
+    )
+    cst_assert_mat4(out_p, expect)
+    assert cst_apply_ok(c, owner, .None) == owner
+}
+
+test "influence_flags_and_validation" {
+    let owner = math.Mat4.from_translation(math.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    let target = math.Mat4.from_translation(math.Vec3.new(10.0f32, 0.0f32, 0.0f32))
+    let c = cst_base(cst_KIND_COPY_LOCATION)
+    c.data_flags = cst_LOCLIKE_X | cst_LOCLIKE_Y | cst_LOCLIKE_Z
+    c.influence = 0.5f32
+    let out = cst_apply_ok(c, owner, .Some(target))
+    cst_assert_vec3(math.Vec4.truncate(out.w_axis), [5.0f32, 0.0f32, 0.0f32])
+    c.influence = 0.0f32
+    assert cst_apply_ok(c, owner, .Some(target)) == owner
+    c.influence = 1.0f32
+    c.flags = cst_CONSTRAINT_OFF
+    assert cst_apply_ok(c, owner, .Some(target)) == owner
+    c.flags = 0i32
+    c.influence = 1.5f32
+    assert cst_apply_fails(c, owner, .Some(target))
+    c.influence = std.f32.NAN
+    assert cst_apply_fails(c, owner, .Some(target))
+    c.kind = 999i32
+    c.influence = 1.0f32
+    assert cst_apply_fails(c, owner, .Some(target))
+}
+
+test "euler_helpers_round_trip" {
+    let order = 1i32
+    while order <= 6i32 {
+        let e = [0.3f32, -0.7f32, 1.1f32]
+        let m = cs_eul_ordered_to_mat3(e, order)
+        let back = cs_mat3_to_eul_ordered(m, order)
+        let m2 = cs_eul_ordered_to_mat3(back, order)
+        let a_arr = cs_mat3_array(m)
+        let b_arr = cs_mat3_array(m2)
+        let i = 0u64
+        while i < 3u64 {
+            let j = 0u64
+            while j < 3u64 {
+                assert std.f32.abs(a_arr[i][j] - b_arr[i][j]) < 1.0e-4f32
+                j += 1u64
+            }
+            i += 1u64
+        }
+        order += 1i32
+    }
+}
+
+test "polar_interpolation_is_stable" {
+    let a = math.Mat4.from_scale_rotation_translation(
+        math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+        math.Quat.from_rotation_z(0.2f32),
+        math.Vec3.new(1.0f32, 2.0f32, 3.0f32),
+    )
+    let sheared = math.Mat4.from_rotation_z(0.4f32)
+    let x = sheared.x_axis
+    sheared.x_axis = math.Vec4.new(x.x, x.y + 0.3f32, x.z, x.w)
+    let half = interp_m4_m4m4(a, sheared, 0.5f32)
+    assert math.Mat4.is_finite(half)
+    cst_assert_mat4(interp_m4_m4m4(a, a, 0.5f32), a)
+    let one = interp_m4_m4m4(a, a, 1.0f32)
+    cst_assert_mat4(one, a)
+}
+
+test "stretch_aims_y_and_preserves_volume" {
+    let plane = cst_PLANE_X
+    let any_fail = false
+    while plane <= cst_PLANE_Z {
+        let data = StretchTo.default()
+        data.plane = plane
+        data.orglength = 2.0f32
+        data.bulge = 1.0f32
+        let start = math.Vec3.new(3.0f32, 4.0f32, -1.0f32)
+        let owner = math.Mat4.from_scale_rotation_translation(
+            math.Vec3.new(2.0f32, 3.0f32, 4.0f32),
+            math.Quat.IDENTITY,
+            start,
+        )
+        let target = math.Vec3.new(8.0f32, -2.0f32, 3.0f32)
+        let m = cst_stretch_ok(owner, .Some(math.Mat4.from_translation(target)), data)
+        let p = math.Mat4.transform_point3(m, math.Vec3.scale(math.Vec3.Y, 2.0f32))
+        if !(std.f32.abs(p.x - target.x) <= 2.0e-5f32
+            && std.f32.abs(p.y - target.y) <= 2.0e-5f32
+            && std.f32.abs(p.z - target.z) <= 2.0e-5f32)
+        {
+            any_fail = true
+        }
+        let det_diff = std.f32.abs(
+            math.Mat4.determinant(m) - math.Mat4.determinant(owner)
+        )
+        if !(det_diff < 3.0e-5f32) {
+            any_fail = true
+        }
+        plane += 1i32
+    }
+    assert !any_fail
+}
+
+test "hard_bulge_limits_and_unbound_length" {
+    let target: Option<math.Mat4> = .Some(math.Mat4.from_translation(math.Vec3.scale(math.Vec3.Y, 4.0f32)))
+    let data = StretchTo.default()
+    data.flag = cst_USE_BULGE_MIN
+    data.bulge = 1.0f32
+    data.bulge_min = 0.5f32
+    data.volmode = cst_VOLUME_X
+    assert cst_stretch_fails(math.Mat4.IDENTITY, target, data)
+    data.orglength = 1.0f32
+    let m = cst_stretch_ok(math.Mat4.IDENTITY, target, data)
+    assert m.x_axis.x == 0.5f32
+    assert m.y_axis.y == 4.0f32
+    assert m.z_axis.z == 1.0f32
+}

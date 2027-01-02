@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Faithful port of crates/ba-chaos/src/scenarios/watch.rs: BKU1 FarmWatch
+// subscriptions, farm watch storm (F5) and paired p2p route verification.
+
+pub struct WatchSub {
+    pub fd: i64
+    pub r: WireReader
+    pub w: Watch
+}
+
+pub fn watch_next(mut r: WireReader, mut w: Watch) needs { ChaosOs } fails { ChaosError } {
+    loop {
+        let frame = wire_read_frame_from_reader(mut r, 1u32)?
+        let bufs = frame.buffers
+        match move frame.response {
+            .FarmWatch { .. } => {
+                w.apply(bufs[0u64].view_of())?
+                return
+            }
+            .Heartbeat { .. } => {}
+            .Error { code, .. } => fail cerr("watch refused: ${code}")
+            _ => fail cerr("unexpected watch response")
+        }
+    }
+}
+
+pub fn watch_next_poll(mut r: WireReader, mut w: Watch) -> bool needs { ChaosOs } fails { ChaosError } {
+    match r.read_first_byte_poll()? {
+        .None => return false,
+        .Some(_) => {}
+    }
+    let frame = wire_read_frame_from_reader(mut r, 1u32)?
+    let bufs = frame.buffers
+    match move frame.response {
+        .FarmWatch { .. } => {
+            w.apply(bufs[0u64].view_of())?
+            true
+        }
+        .Heartbeat { .. } => false
+        .Error { code, .. } => fail cerr("watch refused: ${code}")
+        _ => fail cerr("unexpected watch response")
+    }
+}
+
+pub fn watch_subscribe(rt: str) -> WatchSub needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let fd = wire_connect(rt, .None, 1u32, Call.FarmWatch {})?
+    let t_res = try os_uds_set_timeouts(fd, 5000u64, BROKER_WRITE_TIMEOUT_MS)
+    match t_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            os_fd_close(fd)
+            fail e
+        }
+    }
+    WatchSub {
+        fd: fd,
+        r: WireReader.from_fd(fd),
+        w: Watch.new(),
+    }
+}
+
+pub fn watch_subscribe_poll(rt: str, timeout_ms: u64) -> WatchSub needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let fd = wire_connect(rt, .None, 1u32, Call.FarmWatch {})?
+    let t_res = try os_uds_set_timeouts(fd, timeout_ms, BROKER_WRITE_TIMEOUT_MS)
+    match t_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            os_fd_close(fd)
+            fail e
+        }
+    }
+    WatchSub {
+        fd: fd,
+        r: WireReader.from_fd(fd),
+        w: Watch.new(),
+    }
+}
+
+pub fn WatchSub.next_snapshot(mut s: WatchSub) -> Option<FarmSnapshot> needs { ChaosOs } fails { ChaosError } {
+    let updated = watch_next_poll(mut s.r, mut s.w)?
+    if updated {
+        return .Some(Watch.snapshot(s.w))
+    }
+    .None
+}
+
+pub fn WatchSub.snapshot(s: WatchSub) -> FarmSnapshot {
+    Watch.snapshot(s.w)
+}
+
+pub fn WatchSub.close(mut s: WatchSub) needs { ChaosOs } {
+    os_fd_shutdown(s.fd)
+    os_fd_close(s.fd)
+}
+
+/// Open a BKU1 FarmWatch subscription and read a single initial snapshot.
+pub fn watch_initial_snapshot(rt: str) -> FarmSnapshot needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let sub = watch_subscribe(rt)?
+    let res = try {
+        watch_next(mut sub.r, mut sub.w)?
+        Watch.snapshot(sub.w)
+    } catch {
+        e => {
+            WatchSub.close(mut sub)
+            fail e
+        }
+    }
+    WatchSub.close(mut sub)
+    res
+}
+
+/// Open a BKU1 FarmWatch subscription and read a single initial snapshot.
+pub fn watch_probe_snapshot(rt: str) -> FarmSnapshot needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let sub = watch_subscribe(rt)?
+    let res = try {
+        watch_next(mut sub.r, mut sub.w)?
+        Watch.snapshot(sub.w)
+    } catch {
+        e => {
+            WatchSub.close(mut sub)
+            fail e
+        }
+    }
+    WatchSub.close(mut sub)
+    res
+}
+
+priv struct sw_Client {
+    pub fd: i64
+    pub r: WireReader
+    pub w: Watch
+    pub viewer: Option<Viewer>
+    pub packets: u64
+}
+
+priv fn sw_Client.poll_once(mut c: sw_Client) -> bool needs { ChaosOs } fails { ChaosError } {
+    if !WireReader.has_buffered(c.r) {
+        if !os_fd_poll_read(c.fd, 20i32)? {
+            return false
+        }
+    }
+    let updated = watch_next_poll(mut c.r, mut c.w)?
+    if updated {
+        c.packets = c.packets + 1u64
+    }
+    updated
+}
+
+priv fn sw_Client.drain_ready(mut c: sw_Client) -> u64 needs { ChaosOs } fails { ChaosError } {
+    let drained = 0u64
+    while true {
+        let ready = true
+        if !WireReader.has_buffered(c.r) {
+            ready = os_fd_poll_read(c.fd, 0i32)?
+        }
+        if !ready {
+            break
+        }
+        let updated = watch_next_poll(mut c.r, mut c.w)?
+        if updated {
+            c.packets = c.packets + 1u64
+            drained = drained + 1u64
+        }
+    }
+    drained
+}
+
+priv fn sw_Client.finish(mut c: sw_Client) -> u64 needs { ChaosOs } {
+    let count = c.packets
+    if c.fd >= 0i64 {
+        os_fd_shutdown(c.fd)
+        os_fd_close(c.fd)
+        c.fd = -1i64
+    }
+    let viewer_opt = std.mem.replace(mut c.viewer, .None)
+    match move viewer_opt {
+        .Some(v) => {
+            v.close()
+        }
+        .None => {}
+    }
+    count
+}
+
+priv fn sw_abort_process(mut p: Process, deadline_ns: u64) needs { ChaosOs } {
+    if p.child.handle < 0i64 {
+        return
+    }
+    p.kill()
+    let res: Result<bool, ChaosError> = try {
+        let _ = p.wait_output_cleanup(deadline_ns)?
+        Result.Ok(true)
+    } catch {
+        ChaosError { .. } => Result.Ok(false)
+    }
+    let _ = res
+}
+
+priv fn sw_find_lane(h: Harness, host: str) -> u64 fails { ChaosError } {
+    let i = 0u64
+    while i < h.workers.len() {
+        if h.workers[i].worker.host == host {
+            return i
+        }
+        i = i + 1u64
+    }
+    fail cerr("missing paired viewer")
+}
+
+priv fn sw_client_start(h: Harness, w: Watcher) -> sw_Client needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    if w.kind == "p2p" {
+        let lane_idx = sw_find_lane(h, w.host)?
+        let args = Vec.new<str>()
+        args.push("--peer")
+        args.push(h.home_id.clone())
+        args.push("farm-watch")
+        let bridge = h.workers[lane_idx].viewer(w.binary, args, IO_PIPE)?
+        let fd_res: Result<i64, ChaosError> = try {
+            Result.Ok(bridge.take_stdout()?)
+        } catch {
+            e => {
+                bridge.close()
+                Result.Err(e)
+            }
+        }
+        let fd = match fd_res {
+            .Ok(v) => v
+            .Err(e) => { fail e }
+        }
+        let t_res = try os_uds_set_timeouts(fd, 5000u64, 5000u64)
+        match t_res {
+            .Ok(_) => {}
+            .Err(e) => {
+                os_fd_close(fd)
+                bridge.close()
+                fail e
+            }
+        }
+        return sw_Client {
+            fd: fd,
+            r: WireReader.from_fd(fd),
+            w: Watch.new(),
+            viewer: .Some(bridge),
+            packets: 0u64,
+        }
+    }
+    let sub = watch_subscribe_poll(h.rt, 5000u64)?
+    let WatchSub { fd, r, w } = move sub
+    sw_Client {
+        fd: fd,
+        r: r,
+        w: w,
+        viewer: .None,
+        packets: 0u64,
+    }
+}
+
+pub fn scen_watch_storm(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let specs = Vec.new<Watcher>()
+    for w in h.cfg.watchers {
+        if w.kind != "baku_ui" {
+            let c = 0u64
+            while c < w.count {
+                specs.push(w.clone())
+                c = c + 1u64
+            }
+        }
+    }
+    ensure_ok(specs.len() >= 30u64, "F5 requires at least 30 clients")?
+    let before = proc_home_fds(h.rt)?
+    let clients = Vec.new<sw_Client>()
+    let open_res: Result<bool, ChaosError> = try {
+        for w in specs {
+            clients.push(sw_client_start(h, w)?)
+        }
+        Result.Ok(true)
+    } catch {
+        e => .Err(e)
+    }
+    if open_res is .Err(e) {
+        for client in mut clients {
+            let _ = client.finish()
+        }
+        fail e
+    }
+    let waves: u64 = match h.cfg.run.profile {
+        .Quick => 4u64
+        .Standard => 12u64
+        .Nightmare => 30u64
+    }
+    let packets: u64 = 0u64
+    let opens: u64 = clients.len()
+    let wave: u64 = 0u64
+    let run_res: Result<bool, ChaosError> = try {
+        while wave <= waves {
+            let argv1 = Vec.new<str>()
+            argv1.push("status")
+            let argv2 = Vec.new<str>()
+            argv2.push("status")
+            let hammer1 = Process.spawn(sw_ba_spec(h, argv1))?
+            let hammer2_res: Result<Process, ChaosError> = try {
+                Result.Ok(Process.spawn(sw_ba_spec(h, argv2))?)
+            } catch {
+                e => .Err(e)
+            }
+            let hammer2 = match hammer2_res {
+                .Ok(p) => p
+                .Err(e) => {
+                    sw_abort_process(mut hammer1, h.deadline_ns)
+                    fail e
+                }
+            }
+            let wave_res: Result<bool, ChaosError> = try {
+                let until = now_mono_ms() + 12000u64
+                loop {
+                    let ready = true
+                    let ci = 0u64
+                    while ci < clients.len() {
+                        let _ = clients[ci].poll_once()?
+                        if clients[ci].packets < 2u64 {
+                            ready = false
+                        }
+                        ci = ci + 1u64
+                    }
+                    if ready {
+                        break
+                    }
+                    ensure_ok(now_mono_ms() < until, "watch stalled")?
+                    h.pause(20u64)?
+                }
+                if wave < waves {
+                    let i = wave % 2u64
+                    while i < clients.len() {
+                        let _ = clients[i].drain_ready()?
+                        packets = packets + clients[i].finish()
+                        clients[i] = sw_client_start(h, specs[i])?
+                        opens = opens + 1u64
+                        i = i + 2u64
+                    }
+                }
+                let _ = hammer1.wait(h.deadline_ns)?
+                let _ = hammer2.wait(h.deadline_ns)?
+                Result.Ok(true)
+            } catch {
+                e => .Err(e)
+            }
+            if wave_res is .Err(e) {
+                sw_abort_process(mut hammer1, h.deadline_ns)
+                sw_abort_process(mut hammer2, h.deadline_ns)
+                fail e
+            }
+            wave = wave + 1u64
+        }
+        Result.Ok(true)
+    } catch {
+        e => .Err(e)
+    }
+    if run_res is .Err(e) {
+        for client in mut clients {
+            let _ = client.finish()
+        }
+        fail e
+    }
+    let close_res: Result<bool, ChaosError> = try {
+        for client in mut clients {
+            let _ = client.drain_ready()?
+            packets = packets + client.finish()
+        }
+        Result.Ok(true)
+    } catch {
+        e => .Err(e)
+    }
+    if close_res is .Err(e) {
+        for client in mut clients {
+            let _ = client.finish()
+        }
+        fail e
+    }
+    let end = now_mono_ms() + 5000u64
+    let after = loop {
+        h.pause(100u64)?
+        let now = proc_home_fds(h.rt)?
+        if now == before {
+            break now
+        }
+        ensure_ok(now_mono_ms() < end, "broker FD count ${before} -> ${now}")?
+    }
+    let out = j_obj()
+    j_set(mut out, "clients", j_u64(clients.len()))
+    j_set(mut out, "generations", j_u64(opens))
+    j_set(mut out, "snapshots", j_u64(packets))
+    j_set(mut out, "churn_waves", j_u64(waves))
+    j_set(mut out, "cli_commands", j_u64(2u64 * (waves + 1u64)))
+    j_set(mut out, "fd_before", j_u64(before))
+    j_set(mut out, "fd_after", j_u64(after))
+    j_set(mut out, "fd_delta", j_u64(0u64))
+    j_set(mut out, "sequence_gaps", j_u64(0u64))
+    j_set(mut out, "stream_errors", j_u64(0u64))
+    out
+}
+
+pub fn watch_verify_routes(mut h: Harness) -> () needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let i = 0u64
+    while i < h.cfg.watchers.len() {
+        let w = h.cfg.watchers[i].clone()
+        if w.kind == "p2p" {
+            let client = sw_client_start(h, w)?
+            let body_res: Result<bool, ChaosError> = try {
+                let end = now_mono_ms() + 15000u64
+                while client.packets == 0u64 {
+                    let _ = client.poll_once()?
+                    if client.packets == 0u64 {
+                        ensure_ok(now_mono_ms() < end, "no full snapshot after restart")?
+                        h.pause(30u64)?
+                    }
+                }
+                Result.Ok(true)
+            } catch {
+                e => .Err(e)
+            }
+            let _ = client.finish()
+            if body_res is .Err(e) {
+                fail e
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn sw_ba_spec(h: Harness, argv: Vec<str>) -> CmdSpec {
+    let spec = proc_isolated(h, h.cfg.home.ba_bin)
+    spec = spec.arg("--session").arg("chaos")
+    spec = spec.args(argv)
+    spec
+}

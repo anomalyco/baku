@@ -1,0 +1,523 @@
+// CONTRACT:
+// Module: cellular (port of cellular.wgsl, which is concatenated after
+// packed_drop.wgsl + whitewater.wgsl in the original WGSL build).
+// Namespace: ba_fluid_gpu.k.cellular
+//
+// Entry points (5):
+//   clear_foam_bins  workgroup (128,1,1)  flat_id(128)  pr_params = 100
+//   bin_foam         workgroup (64,1,1)   flat_id(64)   pr_params = 100
+//   foam_lambda      workgroup (64,1,1)   flat_id(64)   pr_params = 100
+//   foam_correct     workgroup (64,1,1)   flat_id(64)   pr_params = 100
+//   foam_finish      workgroup (64,1,1)   flat_id(64)   pr_params = 100
+//
+// pr_params word layout (100 words = 400 bytes, multiple of 4):
+//   0..99 = GpuSimParams verbatim, matching types.blood / whitewater.wgsl:
+//     0..3   grid_dims (u32 x,y,z,w)          [grid_dims.xyz = words 0,1,2]
+//     4..7   domain_min_dx (f32 x,y,z,w)      [domain_min_dx.w = word 7]
+//     8..11  domain_max_inv_dx (f32 x,y,z,w)  [domain_max_inv_dx.w = word 11]
+//     12..15 gravity_dt (f32 x,y,z,w)         [gravity_dt.w = word 15]
+//     16..19 fluid_phys (f32 x,y,z,w)
+//     20..23 rheology (f32 x,y,z,w)           [rheology.w = word 23]
+//     24..27 adhesion_a (f32 x,y,z,w)
+//     28..31 adhesion_b (f32 x,y,z,w)
+//     32..35 whitewater_cfg (xyz f32, word 35 = exact u32 capacity)
+//     36..39 force_field (f32 x,y,z,w)
+//     40..43 bounds_flags (u32 x,y,z,w)       [bounds_flags.y = word 41]
+//     44..47 extra (f32 x,y,z,w)
+//     48..51 witness_min (f32 x,y,z,w)
+//     52..55 witness_max (f32 x,y,z,w)        [witness_max.w = word 55]
+//     56..59 foam_a (f32 x,y,z,w)
+//     60..63 foam_b (f32 x,y,z,w)             [foam_b.y = word 61]
+//     64..99 densities, viscosities, exponents, yields, tensions, mixing,
+//            zero_mu, inf_mu, seconds (9 x vec4<f32>, unused by cellular)
+//   No trailing override/arrayLength words are needed: CARBONATED,
+//   AIR_SHEAR_EJECT and population_len are not referenced by any cellular
+//   entry point. PARAM_WORDS = 100.
+//
+// Buffer slots (per entry point; only accessed slots enter manifest()):
+//   whitewater   = rw_u(0)  packed_drop 6 u32 words per drop (all entries using it)
+//   population   = rw_u(1)  atomic u32, 8 words per grid cell
+//   solved       = rw_f(0)  array<vec4<f32>> snapshots (pure f32)
+//   delta_lambda = rw_f(1)  array<f32>
+//   grid_vel     = ro_f(0)  array<vec4<f32>> MAC velocity/occupancy (pure f32)
+//   frozen       = ro_f(1)  array<vec4<f32>> snapshots (pure f32)
+//   clear_foam_bins: params, rw_u(1)=population
+//   bin_foam:        params, rw_u(0)=whitewater, rw_u(1)=population, rw_f(0)=solved
+//   foam_lambda:     params, ro_f(0)=grid_vel, ro_f(1)=frozen, rw_u(0)=whitewater, rw_u(1)=population, rw_f(1)=delta_lambda
+//   foam_correct:    params, ro_f(0)=grid_vel, ro_f(1)=frozen, rw_u(0)=whitewater, rw_u(1)=population, rw_f(0)=solved, rw_f(1)=delta_lambda
+//   foam_finish:     params, ro_f(1)=frozen, rw_u(0)=whitewater
+//
+// Exported slot constants:
+//   SLOT_WHITEWATER (rw_u 0), SLOT_POPULATION (rw_u 1), SLOT_SOLVED (rw_f 0),
+//   SLOT_DELTA_LAMBDA (rw_f 1), SLOT_GRID_VEL (ro_f 0), SLOT_FROZEN (ro_f 1)
+
+namespace ba_fluid_gpu.k.cellular
+
+pub const PARAM_WORDS: u32 = 100u32
+pub const SLOT_WHITEWATER: u32 = 0u32
+pub const SLOT_POPULATION: u32 = 1u32
+pub const SLOT_SOLVED: u32 = 0u32
+pub const SLOT_DELTA_LAMBDA: u32 = 1u32
+pub const SLOT_GRID_VEL: u32 = 0u32
+pub const SLOT_FROZEN: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Short constructors and uniform-param readers
+// ---------------------------------------------------------------------------
+
+priv fn cf(v: f32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    graphics.shaders.f(v)
+}
+priv fn cu(v: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    graphics.shaders.u(v)
+}
+priv fn ci(v: i32) -> graphics.shaders.Int needs { graphics.shaders.Build } {
+    graphics.shaders.i(v)
+}
+priv fn cb(v: bool) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    graphics.shaders.b(v)
+}
+priv fn pu(lane: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.pu(lane)
+}
+priv fn pf(lane: u32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.pf(lane)
+}
+priv fn pu3(base: u32) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.pu3(base)
+}
+
+// ---------------------------------------------------------------------------
+// whitewater.wgsl / packed_drop.wgsl helpers used by cellular.wgsl
+// ---------------------------------------------------------------------------
+
+// Exact port of whitewater hash32; GPU uint ops wrap by hardware definition.
+priv fn hash32(n: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let h = n
+    let h1 = h.bit_xor(h.shr(cu(16u32))).mul(cu(2146121005u32))
+    let h2 = h1.bit_xor(h1.shr(cu(15u32))).mul(cu(2221713035u32))
+    h2.bit_xor(h2.shr(cu(16u32)))
+}
+
+// WGSL radius_limit(): max(1e-5, min(0.36*domain_min_dx.w, witness_max.w))
+priv fn radius_limit() -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    cf(1.0e-5f32).max(cf(0.36f32).mul(pf(7u32)).min(pf(55u32)))
+}
+
+// ---------------------------------------------------------------------------
+// cellular.wgsl helpers
+// ---------------------------------------------------------------------------
+
+priv fn foam_slot(i: graphics.shaders.Uint) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    let lim = pu(35u32)
+    let ok = graphics.shaders.local_bool(cb(false))
+    graphics.shaders.begin_if(i.lt(lim))
+        let ww = graphics.shaders.rw_buffer_u32(SLOT_WHITEWATER)
+        let w = ba_fluid_gpu.kc.load_drop_rw(ww, i)
+        ok.set(ba_fluid_gpu.kc.drop_live(w).and(ba_fluid_gpu.kc.drop_kind(w).eq(cf(1.0f32))))
+    graphics.shaders.end_if()
+    ok.get()
+}
+
+priv fn foam_bin(c: graphics.shaders.UVec3, n: graphics.shaders.UVec3) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    cu(8u32).mul(c.x.add(n.x.mul(c.y.add(n.y.mul(c.z)))))
+}
+
+// WGSL foam_dt(): max(1e-6, params.gravity_dt.w * f32(params.bounds_flags.y >> 17u))
+priv fn foam_dt() -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let dt = pf(15u32)
+    let interval = pu(41u32).shr(cu(17u32)).to_f32()
+    cf(1.0e-6f32).max(dt.mul(interval))
+}
+
+priv fn grid_vel_occupancy(index: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    graphics.shaders.load_at(SLOT_GRID_VEL, index.mul(cu(4u32)).add(cu(3u32)))
+}
+
+// Trilinear volume fraction and analytic outward gradient (whitewater.wgsl).
+priv fn interface_sample(g: graphics.shaders.Vec3) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let shifted = g.sub(graphics.shaders.splat(cf(0.5f32)))
+    let origin_f = shifted.floor()
+    let t = shifted.fract()
+    let ox_i: graphics.shaders.Int = origin_f.x.to_int()
+    let oy_i: graphics.shaders.Int = origin_f.y.to_int()
+    let oz_i: graphics.shaders.Int = origin_f.z.to_int()
+    let origin = graphics.shaders.ivec3(ox_i, oy_i, oz_i)
+    let n = pu3(0u32)
+    let nx1 = n.x.add(cu(1u32))
+    let ny1 = n.y.add(cu(1u32))
+    let nmax = graphics.shaders.ivec3(n.x.sub(cu(1u32)).to_int(), n.y.sub(cu(1u32)).to_int(), n.z.sub(cu(1u32)).to_int())
+    let zero_i = graphics.shaders.ivec3(ci(0i32), ci(0i32), ci(0i32))
+    let result = ba_fluid_gpu.kc.lv4(graphics.shaders.vec4(cf(0.0f32), cf(0.0f32), cf(0.0f32), cf(0.0f32)))
+    let idx_loop = graphics.shaders.begin_for(cu(0u32), cu(8u32), 8u32)
+        let ox = idx_loop.bit_and(cu(1u32))
+        let oy = idx_loop.shr(cu(1u32)).bit_and(cu(1u32))
+        let oz = idx_loop.shr(cu(2u32))
+        let o = graphics.shaders.ivec3(ox.to_int(), oy.to_int(), oz.to_int())
+        let qv = origin.add(o).max(zero_i).min(nmax)
+        let q = qv.to_uvec3()
+        let index = q.x.add(nx1.mul(q.y.add(ny1.mul(q.z))))
+        let m = grid_vel_occupancy(index).clamp(cf(0.0f32), cf(1.0f32))
+        let ox_nz = ox.eq(cu(0u32)).not()
+        let oy_nz = oy.eq(cu(0u32)).not()
+        let oz_nz = oz.eq(cu(0u32)).not()
+        let wx = ba_fluid_gpu.kc.wsel_f(cf(1.0f32).sub(t.x), t.x, ox_nz)
+        let wy = ba_fluid_gpu.kc.wsel_f(cf(1.0f32).sub(t.y), t.y, oy_nz)
+        let wz = ba_fluid_gpu.kc.wsel_f(cf(1.0f32).sub(t.z), t.z, oz_nz)
+        let oxf = ox.to_f32()
+        let oyf = oy.to_f32()
+        let ozf = oz.to_f32()
+        let gx: graphics.shaders.Scalar = cf(1.0f32).sub(cf(2.0f32).mul(oxf)).mul(wy).mul(wz)
+        let gy: graphics.shaders.Scalar = cf(1.0f32).sub(cf(2.0f32).mul(oyf)).mul(wz).mul(wx)
+        let gz: graphics.shaders.Scalar = cf(1.0f32).sub(cf(2.0f32).mul(ozf)).mul(wx).mul(wy)
+        let wprod: graphics.shaders.Scalar = wx.mul(wy).mul(wz)
+        let cx: graphics.shaders.Scalar = m.mul(gx)
+        let cy: graphics.shaders.Scalar = m.mul(gy)
+        let cz: graphics.shaders.Scalar = m.mul(gz)
+        let cw: graphics.shaders.Scalar = m.mul(wprod)
+        let contrib = graphics.shaders.Vec4 { x: cx, y: cy, z: cz, w: cw }
+        result.set(result.get().add(contrib))
+    graphics.shaders.end_for()
+    result.get()
+}
+
+// Virtual void centres in a surface sheet (three angular noise octaves).
+priv fn void_pressure(
+    j: graphics.shaders.Uint,
+    dir: graphics.shaders.Vec3,
+    normal: graphics.shaders.Vec3,
+    r: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let res = graphics.shaders.local_f32(cf(0.0f32))
+    let seed = hash32(j.add(cu(7919u32)))
+    graphics.shaders.begin_if(seed.bit_and(cu(31u32)).eq(cu(0u32)))
+        let axis_no = graphics.shaders.vec(cf(1.0f32), cf(0.0f32), cf(0.0f32))
+        let axis_yes = graphics.shaders.vec(cf(0.0f32), cf(1.0f32), cf(0.0f32))
+        let axis = ba_fluid_gpu.kc.wsel_v3(axis_no, axis_yes, normal.x.abs().gt(cf(0.8f32)))
+        let tvec = ba_fluid_gpu.kc.norm3(normal.cross(axis))
+        let nt = normal.cross(tvec)
+        let arg_y: graphics.shaders.Scalar = dir.dot(tvec)
+        let arg_x: graphics.shaders.Scalar = dir.dot(nt)
+        let ang1: graphics.shaders.Scalar = cf(2.0f32).mul(arg_y.atan2(arg_x))
+        let ang2: graphics.shaders.Scalar = cf(6.2831853f32).mul(seed.shr(cu(16u32)).to_f32()).div(cf(65536.0f32))
+        let angle: graphics.shaders.Scalar = ang1.add(ang2)
+        let s1: graphics.shaders.Scalar = angle.sin()
+        let s2: graphics.shaders.Scalar = cf(2.0f32).mul(angle).sin()
+        let s3: graphics.shaders.Scalar = cf(4.0f32).mul(angle).sin()
+        let noise: graphics.shaders.Scalar = s1.add(cf(0.3f32).mul(s2)).add(cf(0.09f32).mul(s3))
+        let radius: graphics.shaders.Scalar = cf(0.72f32).add(cf(0.10f32).mul(noise))
+        let uu = cf(0.0f32).max(cf(1.0f32).sub(r.mul(r).div(radius.mul(radius))))
+        let val: graphics.shaders.Scalar = cf(0.045f32).mul(uu).mul(uu).mul(uu)
+        res.set(val)
+    graphics.shaders.end_if()
+    res.get()
+}
+
+// Foam XPBD gather. correcting=true emits the projection branch only;
+// correcting=false emits the density/lambda branch only.
+priv fn foam_gather(i: graphics.shaders.Uint, correcting: bool) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let rwf_dl = graphics.shaders.rw_buffer_f32(SLOT_DELTA_LAMBDA)
+    let rwu_ww = graphics.shaders.rw_buffer_u32(SLOT_WHITEWATER)
+    let rwu_pop = graphics.shaders.rw_buffer_u32(SLOT_POPULATION)
+
+    let p = ba_fluid_gpu.kc.ro_f_v4(SLOT_FROZEN, i)
+    let pxyz: graphics.shaders.Vec3 = p.xyz()
+    let pw: graphics.shaders.Scalar = p.w
+    let s = interface_sample(pxyz)
+    let sxyz: graphics.shaders.Vec3 = s.xyz()
+    let sw: graphics.shaders.Scalar = s.w
+    let slope = sxyz.length()
+    let sheet = slope.gt(cf(0.05f32)).and(sw.gt(cf(0.025f32))).and(sw.lt(cf(0.9f32)))
+    let zeros = graphics.shaders.splat(cf(0.0f32))
+    let snorm = sxyz.div(graphics.shaders.splat(cf(1.0e-6f32).max(slope)))
+    let normal = ba_fluid_gpu.kc.wsel_v3(zeros, snorm, sheet)
+    let h = cf(0.88f32)
+    let h2 = h.mul(h)
+    let w0 = ba_fluid_gpu.kc.wsel_f(cf(6.5625f32), cf(4.0f32), sheet).div(cf(20.0f32))
+    let grad0 = ba_fluid_gpu.kc.wsel_f(cf(60.0f32), cf(30.0f32), sheet).div(cf(20.0f32).mul(h))
+    let radius_scale = radius_limit().mul(pf(11u32)).div(cf(4095.0f32))
+    let dz_i = rwu_ww.load(i.mul(cu(6u32)).add(cu(2u32)))
+    let radius = dz_i.shr(cu(20u32)).to_f32().mul(radius_scale)
+    let n = pu3(0u32)
+    let one_u3 = graphics.shaders.uvec3(cu(1u32), cu(1u32), cu(1u32))
+    let nm1 = n.sub(one_u3)
+
+    let di = ba_fluid_gpu.kc.load_drop_rw(rwu_ww, i)
+    let gi = ba_fluid_gpu.kc.drop_cell(di, n)
+    let gix: graphics.shaders.Scalar = gi.x
+    let giy: graphics.shaders.Scalar = gi.y
+    let giz: graphics.shaders.Scalar = gi.z
+    let gi_u = graphics.shaders.uvec3(gix.to_uint(), giy.to_uint(), giz.to_uint())
+    let own = gi_u.min(nm1)
+
+    let flo = pxyz.floor()
+    let fone = graphics.shaders.splat(cf(1.0f32))
+    let fzero = graphics.shaders.splat(cf(0.0f32))
+    let lo_f = flo.sub(fone).max(fzero)
+    let hi_f = flo.add(fone).max(fzero)
+    let lo = graphics.shaders.uvec3(lo_f.x.to_uint(), lo_f.y.to_uint(), lo_f.z.to_uint())
+    let hi_raw = graphics.shaders.uvec3(hi_f.x.to_uint(), hi_f.y.to_uint(), hi_f.z.to_uint())
+    let hi = hi_raw.min(nm1)
+    let span = hi.sub(lo).add(one_u3)
+    let span_xy = span.x.mul(span.y)
+    let total = span_xy.mul(span.z)
+    let rev_i = i.add(cu(1u32)).reverse_bits()
+
+    let density = graphics.shaders.local_f32(w0)
+    let gradient = ba_fluid_gpu.kc.lv3(zeros)
+    let grad_sq = graphics.shaders.local_f32(cf(0.0f32))
+    let correction = ba_fluid_gpu.kc.lv3(zeros)
+    let weight = graphics.shaders.local_f32(cf(1.0f32))
+    let shift = graphics.shaders.local_f32(cf(0.0f32))
+
+    let k = graphics.shaders.begin_for(cu(0u32), total, 0xffffffffu32)
+        let kx = k.rem(span.x)
+        let ky = k.div(span.x).rem(span.y)
+        let kz = k.div(span_xy)
+        let c = lo.add(graphics.shaders.uvec3(kx, ky, kz))
+        let base = foam_bin(c, n)
+        let count = rwu_pop.atomic_load(base.add(cu(7u32)))
+        graphics.shaders.begin_if(count.eq(cu(0u32)).not())
+            let samples = count.min(cu(7u32))
+            weight.set(cf(1.0f32))
+            graphics.shaders.begin_if(count.gt(samples))
+                let here = c.x.eq(own.x).and(c.y.eq(own.y)).and(c.z.eq(own.z))
+                let elect_val = rwu_pop.atomic_load(base.add(cu(6u32)))
+                let elected = here.and(rev_i.ge(elect_val))
+                let here_u = here.select_uint(cu(1u32), cu(0u32))
+                let elect_u = elected.select_uint(cu(1u32), cu(0u32))
+                let w_new = count.sub(here_u).to_f32().div(samples.sub(elect_u).to_f32())
+                weight.set(w_new)
+            graphics.shaders.end_if()
+            let b = graphics.shaders.begin_for(cu(0u32), samples, 0xffffffffu32)
+                let key = rwu_pop.atomic_load(base.add(b))
+                let j = key.reverse_bits().sub(cu(1u32))
+                graphics.shaders.begin_if(j.eq(i).not())
+                    let fj = ba_fluid_gpu.kc.ro_f_v4(SLOT_FROZEN, j)
+                    let fj_xyz: graphics.shaders.Vec3 = fj.xyz()
+                    let diff = fj_xyz.sub(pxyz)
+                    let depth = diff.dot(normal)
+                    let skip = depth.abs().gt(cf(0.32f32)).or(diff.dot(diff).ge(h2))
+                    graphics.shaders.begin_if(skip.not())
+                        let tangent = diff.sub(normal.times(depth))
+                        let r = tangent.length()
+                        let uu = cf(0.0f32).max(cf(1.0f32).sub(r.mul(r).div(h2)))
+                        let poly6 = uu.mul(uu).mul(uu)
+                        if !correcting {
+                            let dens_add = weight.get().mul(w0).mul(poly6)
+                            density.set(density.get().add(dens_add))
+                        }
+                        graphics.shaders.begin_if(r.lt(cf(1.0e-6f32)).not())
+                            let dir = tangent.div(graphics.shaders.splat(r))
+                            let falloff = cf(1.0f32).sub(r.div(h))
+                            let grad = grad0.mul(falloff).mul(falloff)
+                            if correcting {
+                                let denr = cf(0.99f32).mul(cf(0.99f32)).mul(cf(0.99f32))
+                                let ratio = poly6.div(denr)
+                                let sq = ratio.mul(ratio)
+                                let s_corr = cf(0.001f32).mul(sq).mul(sq)
+                                let dl_i = rwf_dl.load(i)
+                                let dl_j = rwf_dl.load(j)
+                                shift.set(grad.mul(dl_i.add(dl_j).sub(s_corr)))
+                                let zj = rwu_ww.load(j.mul(cu(6u32)).add(cu(2u32))).shr(cu(20u32)).to_f32()
+                                let contact = radius.add(zj.mul(radius_scale))
+                                let shift_cap = cf(0.25f32).mul(diff.length().sub(contact))
+                                shift.set(shift.get().min(shift_cap))
+                                graphics.shaders.begin_if(sheet)
+                                    let vp = void_pressure(j, dir, normal, r)
+                                    shift.set(shift.get().sub(vp))
+                                graphics.shaders.end_if()
+                                let wshift = weight.get().mul(shift.get())
+                                let cadd = dir.times(wshift)
+                                correction.set(correction.get().add(cadd))
+                            } else {
+                                let wgrad = weight.get().mul(grad)
+                                let gadd = dir.times(wgrad)
+                                gradient.set(gradient.get().add(gadd))
+                                let gsq_add = wgrad.mul(grad)
+                                grad_sq.set(grad_sq.get().add(gsq_add))
+                            }
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_for()
+        graphics.shaders.end_if()
+    graphics.shaders.end_for()
+
+    if correcting {
+        let corr = correction.get()
+        let lenc = corr.length()
+        let scale = cf(1.0f32).min(cf(0.02f32).div(lenc.max(cf(1.0e-6f32))))
+        let cx: graphics.shaders.Scalar = corr.x.mul(scale)
+        let cy: graphics.shaders.Scalar = corr.y.mul(scale)
+        let cz: graphics.shaders.Scalar = corr.z.mul(scale)
+        return graphics.shaders.Vec4 { x: cx, y: cy, z: cz, w: cf(0.0f32) }
+    }
+    let dt = foam_dt()
+    let mb = pf(61u32).max(cf(1.0e-5f32))
+    let denom = cf(24000.0f32).mul(mb).mul(dt).mul(dt)
+    let compliance = cf(1.0f32).div(denom)
+    let gv = gradient.get()
+    let num = cf(1.0f32).sub(density.get()).sub(compliance.mul(pw))
+    let den = grad_sq.get().add(gv.dot(gv)).add(compliance)
+    let dl = num.div(den)
+    graphics.shaders.Vec4 { x: cf(0.0f32), y: cf(0.0f32), z: cf(0.0f32), w: dl }
+}
+
+// ---------------------------------------------------------------------------
+// Programs
+// ---------------------------------------------------------------------------
+
+pub fn clear_foam_bins_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        let n = pu3(0u32)
+        let total = n.x.mul(n.y).mul(n.z)
+        graphics.shaders.return_if(i.ge(total))
+        let pop = graphics.shaders.rw_buffer_u32(SLOT_POPULATION)
+        let base = i.mul(cu(8u32))
+        let j = graphics.shaders.begin_for(cu(0u32), cu(8u32), 8u32)
+            pop.atomic_store(base.add(j), cu(0u32))
+        graphics.shaders.end_for()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "cellular.clear_foam_bins")?
+    }
+}
+
+pub fn bin_foam_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(64u32)
+        graphics.shaders.return_if(foam_slot(i).not())
+        let ww = graphics.shaders.rw_buffer_u32(SLOT_WHITEWATER)
+        let n = pu3(0u32)
+        let d = ba_fluid_gpu.kc.load_drop_rw(ww, i)
+        let g = ba_fluid_gpu.kc.drop_cell(d, n)
+        let gx: graphics.shaders.Scalar = g.x
+        let gy: graphics.shaders.Scalar = g.y
+        let gz: graphics.shaders.Scalar = g.z
+        let solved = graphics.shaders.rw_buffer_f32(SLOT_SOLVED)
+        let zero = cf(0.0f32)
+        let s4 = graphics.shaders.Vec4 { x: gx, y: gy, z: gz, w: zero }
+        ba_fluid_gpu.kc.rw_f_store_v4(solved, i, s4)
+        let gi_u = graphics.shaders.uvec3(gx.to_uint(), gy.to_uint(), gz.to_uint())
+        let one_u3 = graphics.shaders.uvec3(cu(1u32), cu(1u32), cu(1u32))
+        let cmin = gi_u.min(n.sub(one_u3))
+        let base = foam_bin(cmin, n)
+        let pop = graphics.shaders.rw_buffer_u32(SLOT_POPULATION)
+        let _ = pop.atomic_add(base.add(cu(7u32)), cu(1u32))
+        let key = graphics.shaders.local_u32(i.add(cu(1u32)).reverse_bits())
+        let j = graphics.shaders.local_u32(cu(0u32))
+        graphics.shaders.begin_compute_loop(7u32)
+            graphics.shaders.break_if(j.get().ge(cu(7u32)))
+            let prev = pop.atomic_max(base.add(j.get()), key.get())
+            j.set(j.get().add(cu(1u32)))
+            graphics.shaders.break_if(prev.eq(cu(0u32)))
+            key.set(key.get().min(prev))
+        graphics.shaders.end_compute_loop()
+        ba_fluid_gpu.kc.finish_checked(64u32, 1u32, 1u32, "cellular.bin_foam")?
+    }
+}
+
+pub fn foam_lambda_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(64u32)
+        let ok = foam_slot(i)
+        let dl = graphics.shaders.rw_buffer_f32(SLOT_DELTA_LAMBDA)
+        graphics.shaders.begin_if(ok)
+            let gathered = foam_gather(i, false)
+            let wval = gathered.w
+            dl.store(i, wval)
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(64u32, 1u32, 1u32, "cellular.foam_lambda")?
+    }
+}
+
+pub fn foam_correct_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(64u32)
+        graphics.shaders.return_if(foam_slot(i).not())
+        let correction = foam_gather(i, true)
+        let corrx: graphics.shaders.Scalar = correction.x
+        let corry: graphics.shaders.Scalar = correction.y
+        let corrz: graphics.shaders.Scalar = correction.z
+        let p = ba_fluid_gpu.kc.ro_f_v4(SLOT_FROZEN, i)
+        let dl = graphics.shaders.rw_buffer_f32(SLOT_DELTA_LAMBDA)
+        let dli = dl.load(i)
+        let sx: graphics.shaders.Scalar = p.x.add(corrx)
+        let sy: graphics.shaders.Scalar = p.y.add(corry)
+        let sz: graphics.shaders.Scalar = p.z.add(corrz)
+        let sw: graphics.shaders.Scalar = p.w.add(dli)
+        let sum = graphics.shaders.Vec4 { x: sx, y: sy, z: sz, w: sw }
+        let solved = graphics.shaders.rw_buffer_f32(SLOT_SOLVED)
+        ba_fluid_gpu.kc.rw_f_store_v4(solved, i, sum)
+        ba_fluid_gpu.kc.finish_checked(64u32, 1u32, 1u32, "cellular.foam_correct")?
+    }
+}
+
+pub fn foam_finish_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(64u32)
+        graphics.shaders.return_if(foam_slot(i).not())
+        let ww = graphics.shaders.rw_buffer_u32(SLOT_WHITEWATER)
+        let w = ba_fluid_gpu.kc.load_drop_rw(ww, i)
+        let n = pu3(0u32)
+        let g = ba_fluid_gpu.kc.drop_cell(w, n)
+        let p = ba_fluid_gpu.kc.ro_f_v4(SLOT_FROZEN, i)
+        let pxyz: graphics.shaders.Vec3 = p.xyz()
+        let correction = pxyz.sub(g)
+        let dt = foam_dt()
+        let dv_scale = cf(0.5f32).mul(pf(61u32)).mul(pf(7u32)).div(dt)
+        let dv = correction.times(dv_scale)
+        let vel = ba_fluid_gpu.kc.drop_velocity(w).add(dv)
+        let vlen = vel.length()
+        let speed_cap = cf(1.0f32).min(pf(23u32).div(cf(1.0e-6f32).max(vlen)))
+        let bounded = vel.times(speed_cap)
+        let bx: graphics.shaders.Scalar = bounded.x
+        let by: graphics.shaders.Scalar = bounded.y
+        let bz: graphics.shaders.Scalar = bounded.z
+        let base = i.mul(cu(6u32))
+        let pxy = graphics.shaders.pack2x16float(graphics.shaders.vec2(bx, by))
+        ww.store(base.add(cu(3u32)), pxy)
+        let pz0 = graphics.shaders.pack2x16float(graphics.shaders.vec2(bz, cf(0.0f32)))
+        let vz_time = w.vz_time.bit_and(cu(0xffff0000u32)).bit_or(pz0.bit_and(cu(65535u32)))
+        ww.store(base.add(cu(4u32)), vz_time)
+        ba_fluid_gpu.kc.finish_checked(64u32, 1u32, 1u32, "cellular.foam_finish")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public exports
+// ---------------------------------------------------------------------------
+
+pub fn kernel_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("clear_foam_bins")
+    out.push("bin_foam")
+    out.push("foam_lambda")
+    out.push("foam_correct")
+    out.push("foam_finish")
+    move out
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "clear_foam_bins" {
+        let prog = clear_foam_bins_program()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "cellular", name: "clear_foam_bins", param_words: PARAM_WORDS, program: prog })
+    }
+    if name == "bin_foam" {
+        let prog = bin_foam_program()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "cellular", name: "bin_foam", param_words: PARAM_WORDS, program: prog })
+    }
+    if name == "foam_lambda" {
+        let prog = foam_lambda_program()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "cellular", name: "foam_lambda", param_words: PARAM_WORDS, program: prog })
+    }
+    if name == "foam_correct" {
+        let prog = foam_correct_program()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "cellular", name: "foam_correct", param_words: PARAM_WORDS, program: prog })
+    }
+    if name == "foam_finish" {
+        let prog = foam_finish_program()?
+        return .Some(ba_fluid_gpu.KernelSpec { group: "cellular", name: "foam_finish", param_words: PARAM_WORDS, program: prog })
+    }
+    .None
+}

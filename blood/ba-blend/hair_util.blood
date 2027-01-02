@@ -1,0 +1,1002 @@
+namespace ba_blend
+
+// Hair evaluation utilities: saved parent-path curve baking, 3D KD-tree parent
+// lookup, Blender particle math helpers, drand48 RNG and psys_frand tables.
+// Clean-room SplitMix64 noise tables come from noise.blood.
+
+// ---------------------------------------------------------------------------
+// HrCurve: baked CurveMapping lookup matching BKE_curvemapping_evaluateF.
+// ---------------------------------------------------------------------------
+
+pub struct HrCurve {
+    pub lo: f32,
+    pub hi: f32,
+    pub left: f32,
+    pub right: f32,
+    pub lut: Vec<f32>,
+}
+
+pub fn HrCurve.eval(c: HrCurve, x: f32) -> f32 {
+    if x <= c.lo {
+        return c.lut[0u64] + (x - c.lo) * c.left
+    }
+    if x >= c.hi {
+        return c.lut[256u64] + (x - c.hi) * c.right
+    }
+    let f = (x - c.lo) * (256.0f32 / (c.hi - c.lo))
+    let raw = f.to_u64()
+    let i = if raw > 255u64 { 255u64 } else { raw }
+    c.lut[i] + (c.lut[i + 1u64] - c.lut[i]) * (f - i.to_f32())
+}
+
+@derive(Copy)
+priv struct HruCurvePoint {
+    p: [f32; 2],
+    flags: i64,
+}
+
+priv fn hru_v2_add(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [a[0] + b[0], a[1] + b[1]]
+}
+
+priv fn hru_v2_sub(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+priv fn hru_v2_mul(a: [f32; 2], s: f32) -> [f32; 2] {
+    [a[0] * s, a[1] * s]
+}
+
+priv fn hru_v2_div(a: [f32; 2], s: f32) -> [f32; 2] {
+    [a[0] / s, a[1] / s]
+}
+
+priv fn hru_v2_len(a: [f32; 2]) -> f32 {
+    std.f32.sqrt(a[0] * a[0] + a[1] * a[1])
+}
+
+priv fn hru_v2_norm_or_zero(a: [f32; 2]) -> [f32; 2] {
+    let l = hru_v2_len(a)
+    if l > 0.0f32 {
+        [a[0] / l, a[1] / l]
+    } else {
+        [0.0f32, 0.0f32]
+    }
+}
+
+priv fn hru_v2_distance(a: [f32; 2], b: [f32; 2]) -> f32 {
+    std.f32.hypot(a[0] - b[0], a[1] - b[1])
+}
+
+priv fn hru_v2_is_finite(a: [f32; 2]) -> bool {
+    std.f32.is_finite(a[0]) && std.f32.is_finite(a[1])
+}
+
+/// Bake the same cubic table Blender builds in BKE_curvemapping_changed.
+pub fn HrCurve.read(map: Value) -> Option<HrCurve> {
+    let .Some(cm0) = map.field("cm") else {
+        return .None
+    }
+    let .Some(cm) = cm0.at(0u64) else {
+        return .None
+    }
+    let totpoint = cm.int("totpoint")
+    if totpoint < 2i64 {
+        return .None
+    }
+    let n = totpoint.to_u64()
+    let arr = cm.array("curve")
+    if arr.len() < n {
+        return .None
+    }
+    let points = Vec.with_capacity<HruCurvePoint>(n)
+    for i in 0u64..n {
+        let p = arr[i]
+        points.push(HruCurvePoint {
+            p: [p.float("x"), p.float("y")],
+            flags: p.int("flag"),
+        })
+    }
+    let clip0 = map.float("clipr.xmin")
+    let clip1 = map.float("clipr.xmax")
+    let extend = (map.int("flag") & 16i64) != 0i64
+    hru_curve_bake(points, clip0, clip1, extend)
+}
+
+priv fn hru_curve_bake(points: Vec<HruCurvePoint>, clip0: f32, clip1: f32, extend: bool) -> Option<HrCurve> {
+    let n = points.len()
+    if n < 2u64 {
+        return .None
+    }
+    for i in 0u64..n {
+        let p = points[i].p
+        if !hru_v2_is_finite(p) {
+            return .None
+        }
+    }
+    for i in 1u64..n {
+        if points[i - 1u64].p[0] > points[i].p[0] {
+            return .None
+        }
+    }
+    let lo = std.f32.min(clip0, points[0u64].p[0])
+    let hi = std.f32.max(clip1, points[n - 1u64].p[0])
+    let span = hi - lo
+    if !std.f32.is_finite(span) || span <= 0.0f32 {
+        return .None
+    }
+    let handles = Vec.with_capacity<[[f32; 2]; 3]>(n)
+    for i in 0u64..n {
+        let p = points[i].p
+        let flags = points[i].flags
+        let a = if i > 0u64 {
+            hru_v2_sub(p, points[i - 1u64].p)
+        } else {
+            hru_v2_sub(points[1u64].p, p)
+        }
+        let b = if i + 1u64 < n {
+            hru_v2_sub(points[i + 1u64].p, p)
+        } else {
+            a
+        }
+        let dir = hru_v2_div(
+            hru_v2_norm_or_zero(hru_v2_add(hru_v2_norm_or_zero(a), hru_v2_norm_or_zero(b))),
+            2.5614f32,
+        )
+        let ht_left: [f32; 2] = if (flags & 2i64) != 0i64 {
+            hru_v2_sub(p, hru_v2_div(a, 3.0f32))
+        } else {
+            hru_v2_sub(p, hru_v2_mul(dir, hru_v2_len(a)))
+        }
+        let ht_right: [f32; 2] = if (flags & 2i64) != 0i64 {
+            hru_v2_add(p, hru_v2_div(b, 3.0f32))
+        } else {
+            hru_v2_add(p, hru_v2_mul(dir, hru_v2_len(b)))
+        }
+        let lx: f32 = ht_left[0]
+        let ly: f32 = ht_left[1]
+        let rx: f32 = ht_right[0]
+        let ry: f32 = ht_right[1]
+        if (flags & 6i64) == 4i64 && i > 0u64 && i + 1u64 < n {
+            if a[1] * b[1] <= 0.0f32 {
+                ly = p[1]
+                ry = p[1]
+            } else {
+                let prev_y = points[i - 1u64].p[1]
+                let next_y = points[i + 1u64].p[1]
+                ly = std.f32.clamp(ly, std.f32.min(p[1], prev_y), std.f32.max(p[1], prev_y))
+                ry = std.f32.clamp(ry, std.f32.min(p[1], next_y), std.f32.max(p[1], next_y))
+            }
+        }
+        handles.push([[lx, ly], p, [rx, ry]])
+    }
+    if n > 2u64 {
+        for k in 0u64..2u64 {
+            let i = if k == 0u64 { 0u64 } else { n - 1u64 }
+            let j = if k == 0u64 { 1u64 } else { n - 2u64 }
+            let side = if k == 0u64 { 2u64 } else { 0u64 }
+            if (points[i].flags & 6i64) != 0i64 {
+                continue
+            }
+            let p = points[i].p
+            let other = 2u64 - side
+            let handle_j = handles[j]
+            let v0 = hru_v2_sub(handle_j[other], p)
+            let vx = if i == 0u64 { std.f32.max(v0[0], 0.0f32) } else { std.f32.min(v0[0], 0.0f32) }
+            let v: [f32; 2] = [vx, v0[1]]
+            let vlen = hru_v2_len(v)
+            if vlen > std.f32.EPSILON {
+                let handle_i = handles[i]
+                let scale = hru_v2_distance(handle_i[side], p) / vlen
+                let scaled = hru_v2_mul(v, scale)
+                let mut_h = handle_i
+                mut_h[side] = hru_v2_add(p, scaled)
+                mut_h[other] = hru_v2_sub(p, scaled)
+                handles[i] = mut_h
+            }
+        }
+    }
+    let first_handle = handles[0u64]
+    let last_handle = handles[n - 1u64]
+    let left = hru_curve_slope(hru_v2_sub(first_handle[0u64], points[0u64].p), extend)
+    let right = hru_curve_slope(hru_v2_sub(last_handle[2u64], points[n - 1u64].p), extend)
+    let .Some(cap) = bl_checked_mul(n - 1u64, 32u64) else {
+        return .None
+    }
+    let samples = Vec.with_capacity<[f32; 2]>(cap)
+    for pair_idx in 0u64..(n - 1u64) {
+        let pair0 = handles[pair_idx]
+        let pair1 = handles[pair_idx + 1u64]
+        let p = pair0[1u64]
+        let q = pair1[1u64]
+        let mut_a = pair0[2u64]
+        let mut_b = pair1[0u64]
+        let width = q[0] - p[0]
+        let extent = std.f32.abs(mut_a[0] - p[0]) + std.f32.abs(mut_b[0] - q[0])
+        if extent > width {
+            mut_a = hru_v2_add(p, hru_v2_mul(hru_v2_sub(mut_a, p), width / extent))
+            mut_b = hru_v2_add(q, hru_v2_mul(hru_v2_sub(mut_b, q), width / extent))
+        }
+        let d1 = hru_v2_div(hru_v2_mul(hru_v2_sub(mut_a, p), 3.0f32), 31.0f32)
+        let d2 = hru_v2_div(
+            hru_v2_mul(hru_v2_add(hru_v2_sub(p, hru_v2_mul(mut_a, 2.0f32)), mut_b), 3.0f32),
+            961.0f32,
+        )
+        let d3 = hru_v2_div(
+            hru_v2_add(hru_v2_sub(q, p), hru_v2_mul(hru_v2_sub(mut_a, mut_b), 3.0f32)),
+            29791.0f32,
+        )
+        let pos = p
+        let step = hru_v2_add(hru_v2_add(d1, d2), d3)
+        let delta = hru_v2_add(hru_v2_mul(d2, 2.0f32), hru_v2_mul(d3, 6.0f32))
+        let d3x6 = hru_v2_mul(d3, 6.0f32)
+        for _ in 0u64..32u64 {
+            samples.push(pos)
+            pos = hru_v2_add(pos, step)
+            step = hru_v2_add(step, delta)
+            delta = hru_v2_add(delta, d3x6)
+        }
+    }
+    let lut = Vec.with_capacity<f32>(257u64)
+    let j: u64 = 0u64
+    for i in 0u64..257u64 {
+        let x = lo + (hi - lo) / 256.0f32 * i.to_f32()
+        while j + 1u64 < samples.len() && samples[j][0] <= x {
+            j += 1u64
+        }
+        let b = samples[j]
+        let value: f32 = if j == 0u64 || x >= b[0] {
+            if std.f32.abs(x - b[0]) < 0.000001f32 {
+                b[1]
+            } else {
+                let slope = if j == 0u64 { left } else { right }
+                b[1] + (x - b[0]) * slope
+            }
+        } else {
+            let a = samples[j - 1u64]
+            let t = if b[0] == a[0] { 0.0f32 } else { (x - a[0]) / (b[0] - a[0]) }
+            a[1] * (1.0f32 - t) + b[1] * t
+        }
+        lut.push(value)
+    }
+    return .Some(HrCurve {
+        lo: lo,
+        hi: hi,
+        left: left,
+        right: right,
+        lut: lut,
+    })
+}
+
+priv fn hru_curve_slope(v: [f32; 2], extend: bool) -> f32 {
+    if !extend || v[0] == 0.0f32 {
+        0.0f32
+    } else {
+        v[1] / v[0]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HrKdTree3: flat 3D KD-tree for parent guide strand lookup.
+// ---------------------------------------------------------------------------
+
+priv const HRU_KD_NONE: u32 = 0xffffffffu32
+
+@derive(Copy)
+pub struct HruKdNode {
+    pub point: [f32; 3],
+    pub index: u32,
+    pub left: u32,
+    pub right: u32,
+    pub axis: u8,
+}
+
+@derive(Copy)
+priv struct HruKdItem {
+    point: [f32; 3],
+    index: u32,
+}
+
+pub struct HrKdTree3 {
+    pub nodes: Vec<HruKdNode>,
+    pub root: u32,
+}
+
+priv fn hru_f32_order_key(v: f32) -> u32 {
+    let bits = std.f32.to_bits(v)
+    if (bits >> 31u32) != 0u32 {
+        bits ^ 0xffffffffu32
+    } else {
+        bits | 0x80000000u32
+    }
+}
+
+priv fn hru_kd_cmp_axis(a: HruKdItem, b: HruKdItem, axis: u8) -> std.Ordering {
+    let ai = axis.to_u64()
+    let ka = hru_f32_order_key(a.point[ai])
+    let kb = hru_f32_order_key(b.point[ai])
+    if ka < kb {
+        return std.Ordering.Less
+    }
+    if ka > kb {
+        return std.Ordering.Greater
+    }
+    if a.index < b.index {
+        return std.Ordering.Less
+    }
+    if a.index > b.index {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+pub fn HrKdTree3.build(points: [([f32; 3], u32)]) -> HrKdTree3 {
+    let nodes = Vec.new<HruKdNode>()
+    if points.len() == 0u64 {
+        return HrKdTree3 { nodes: nodes, root: HRU_KD_NONE }
+    }
+    let items = Vec.with_capacity<HruKdItem>(points.len())
+    for i in 0u64..points.len() {
+        let p = points[i]
+        items.push(HruKdItem { point: p.0, index: p.1 })
+    }
+    let root = hru_kd_build_rec(mut items, mut nodes)
+    return HrKdTree3 { nodes: nodes, root: root }
+}
+
+priv fn hru_kd_build_rec(mut items: Vec<HruKdItem>, mut nodes: Vec<HruKdNode>) -> u32 {
+    let n = items.len()
+    if n == 0u64 {
+        return HRU_KD_NONE
+    }
+    if n == 1u64 {
+        let p = items[0u64]
+        let id = nodes.len().to_u32()
+        nodes.push(HruKdNode {
+            point: p.point,
+            index: p.index,
+            left: HRU_KD_NONE,
+            right: HRU_KD_NONE,
+            axis: 0u8,
+        })
+        return id
+    }
+    let first = items[0u64].point
+    let mut_mn0: f32 = first[0]
+    let mut_mn1: f32 = first[1]
+    let mut_mn2: f32 = first[2]
+    let mut_mx0: f32 = first[0]
+    let mut_mx1: f32 = first[1]
+    let mut_mx2: f32 = first[2]
+    for i in 1u64..n {
+        let p = items[i].point
+        if p[0] < mut_mn0 {
+            mut_mn0 = p[0]
+        }
+        if p[0] > mut_mx0 {
+            mut_mx0 = p[0]
+        }
+        if p[1] < mut_mn1 {
+            mut_mn1 = p[1]
+        }
+        if p[1] > mut_mx1 {
+            mut_mx1 = p[1]
+        }
+        if p[2] < mut_mn2 {
+            mut_mn2 = p[2]
+        }
+        if p[2] > mut_mx2 {
+            mut_mx2 = p[2]
+        }
+    }
+    let ex = mut_mx0 - mut_mn0
+    let ey = mut_mx1 - mut_mn1
+    let ez = mut_mx2 - mut_mn2
+    let axis: u8 = if ex >= ey && ex >= ez {
+        0u8
+    } else if ey >= ez {
+        1u8
+    } else {
+        2u8
+    }
+    items.sort_by { a, b => hru_kd_cmp_axis(a, b, axis) }
+    let mid = n / 2u64
+    let pivot = items[mid]
+    let id = nodes.len().to_u32()
+    nodes.push(HruKdNode {
+        point: pivot.point,
+        index: pivot.index,
+        left: HRU_KD_NONE,
+        right: HRU_KD_NONE,
+        axis: axis,
+    })
+    let left_items = Vec.with_capacity<HruKdItem>(mid)
+    for i in 0u64..mid {
+        left_items.push(items[i])
+    }
+    let right_items = Vec.with_capacity<HruKdItem>(n - mid - 1u64)
+    for i in (mid + 1u64)..n {
+        right_items.push(items[i])
+    }
+    let left = hru_kd_build_rec(mut left_items, mut nodes)
+    let right = hru_kd_build_rec(mut right_items, mut nodes)
+    nodes[id.to_u64()].left = left
+    nodes[id.to_u64()].right = right
+    return id
+}
+
+pub fn HrKdTree3.is_empty(t: HrKdTree3) -> bool {
+    t.root == HRU_KD_NONE
+}
+
+/// Find the single nearest point, returning its stored index.
+pub fn HrKdTree3.find_nearest(t: HrKdTree3, query: [f32; 3]) -> Option<u32> {
+    if t.root == HRU_KD_NONE {
+        return .None
+    }
+    let best_d2: f32 = std.f32.INFINITY
+    let best_idx: u32 = HRU_KD_NONE
+    let stack = Vec.with_capacity<u32>(64u64)
+    stack.push(t.root)
+    while stack.len() > 0u64 {
+        let sp = stack.len() - 1u64
+        let nid = stack[sp]
+        stack.truncate(sp)
+        let node = t.nodes[nid.to_u64()]
+        let dx = node.point[0] - query[0]
+        let dy = node.point[1] - query[1]
+        let dz = node.point[2] - query[2]
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 < best_d2 || (d2 == best_d2 && node.index < best_idx) {
+            best_d2 = d2
+            best_idx = node.index
+        }
+        let axis = node.axis.to_u64()
+        let diff = query[axis] - node.point[axis]
+        let near: u32 = if diff <= 0.0f32 { node.left } else { node.right }
+        let far: u32 = if diff <= 0.0f32 { node.right } else { node.left }
+        if far != HRU_KD_NONE && diff * diff <= best_d2 {
+            stack.push(far)
+        }
+        if near != HRU_KD_NONE {
+            stack.push(near)
+        }
+    }
+    if best_idx != HRU_KD_NONE {
+        .Some(best_idx)
+    } else {
+        .None
+    }
+}
+
+/// Find up to 3 nearest points sorted by ascending Euclidean distance.
+pub fn HrKdTree3.find_nearest_3(t: HrKdTree3, query: [f32; 3]) -> (u64, [(f32, u64); 3]) {
+    let best: [(f32, u64); 3] = [
+        (std.f32.INFINITY, std.u64.MAX),
+        (std.f32.INFINITY, std.u64.MAX),
+        (std.f32.INFINITY, std.u64.MAX),
+    ]
+    if t.root == HRU_KD_NONE {
+        return (0u64, best)
+    }
+    let stack = Vec.with_capacity<(u32, f32)>(64u64)
+    stack.push((t.root, 0.0f32))
+    while stack.len() > 0u64 {
+        let sp = stack.len() - 1u64
+        let entry = stack[sp]
+        stack.truncate(sp)
+        let nid = entry.0
+        let min_d2 = entry.1
+        if min_d2 > best[2u64].0 {
+            continue
+        }
+        let node = t.nodes[nid.to_u64()]
+        let dx = node.point[0] - query[0]
+        let dy = node.point[1] - query[1]
+        let dz = node.point[2] - query[2]
+        let d2 = dx * dx + dy * dy + dz * dz
+        let idx = node.index.to_u64()
+        if d2 < best[2u64].0 || (d2 == best[2u64].0 && idx < best[2u64].1) {
+            best[2u64] = (d2, idx)
+            if best[2u64].0 < best[1u64].0 || (best[2u64].0 == best[1u64].0 && best[2u64].1 < best[1u64].1) {
+                let tmp = best[2u64]
+                best[2u64] = best[1u64]
+                best[1u64] = tmp
+            }
+            if best[1u64].0 < best[0u64].0 || (best[1u64].0 == best[0u64].0 && best[1u64].1 < best[0u64].1) {
+                let tmp = best[1u64]
+                best[1u64] = best[0u64]
+                best[0u64] = tmp
+            }
+        }
+        let axis = node.axis.to_u64()
+        let diff = query[axis] - node.point[axis]
+        let diff2 = diff * diff
+        let near: u32 = if diff <= 0.0f32 { node.left } else { node.right }
+        let far: u32 = if diff <= 0.0f32 { node.right } else { node.left }
+        if far != HRU_KD_NONE && diff2 <= best[2u64].0 {
+            stack.push((far, diff2))
+        }
+        if near != HRU_KD_NONE {
+            stack.push((near, 0.0f32))
+        }
+    }
+    let count: u64 = 0u64
+    let mut_best = best
+    for slot_i in 0u64..3u64 {
+        let slot = mut_best[slot_i]
+        if slot.1 != std.u64.MAX && std.f32.is_finite(slot.0) {
+            mut_best[slot_i] = (std.f32.sqrt(slot.0), slot.1)
+            count += 1u64
+        } else {
+            break
+        }
+    }
+    return (count, mut_best)
+}
+
+// ---------------------------------------------------------------------------
+// Particle math helpers (matching math.rs).
+// ---------------------------------------------------------------------------
+
+pub fn hru_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn hru_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub fn hru_mul(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+pub fn hru_madd(a: [f32; 3], b: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s]
+}
+
+pub fn hru_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn hru_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub fn hru_len(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(hru_dot(a, a))
+}
+
+pub fn hru_normalize(a: [f32; 3]) -> [f32; 3] {
+    let l = hru_len(a)
+    if l != 0.0f32 {
+        hru_mul(a, 1.0f32 / l)
+    } else {
+        a
+    }
+}
+
+pub fn hru_normalize_len(a: [f32; 3]) -> ([f32; 3], f32) {
+    let l = hru_len(a)
+    let n = if l != 0.0f32 { hru_mul(a, 1.0f32 / l) } else { a }
+    (n, l)
+}
+
+pub fn hru_project(p: [f32; 3], v: [f32; 3]) -> [f32; 3] {
+    if v[0] == 0.0f32 && v[1] == 0.0f32 && v[2] == 0.0f32 {
+        return [0.0f32, 0.0f32, 0.0f32]
+    }
+    hru_mul(v, hru_dot(p, v) / hru_dot(v, v))
+}
+
+pub fn hru_interp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let s = 1.0f32 - t
+    [
+        s * a[0] + t * b[0],
+        s * a[1] + t * b[1],
+        s * a[2] + t * b[2],
+    ]
+}
+
+pub fn hru_interp3(a: [f32; 3], b: [f32; 3], c: [f32; 3], w: [f32; 3]) -> [f32; 3] {
+    [
+        a[0] * w[0] + b[0] * w[1] + c[0] * w[2],
+        a[1] * w[0] + b[1] * w[1] + c[1] * w[2],
+        a[2] * w[0] + b[2] * w[1] + c[2] * w[2],
+    ]
+}
+
+pub fn hru_interp4(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3], w: [f32; 4]) -> [f32; 3] {
+    [
+        a[0] * w[0] + b[0] * w[1] + c[0] * w[2] + d[0] * w[3],
+        a[1] * w[0] + b[1] * w[1] + c[1] * w[2] + d[1] * w[3],
+        a[2] * w[0] + b[2] * w[1] + c[2] * w[2] + d[2] * w[3],
+    ]
+}
+
+pub fn hru_interp4_scalar(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let s = 1.0f32 - t
+    [s * a[0] + t * b[0], s * a[1] + t * b[1], s * a[2] + t * b[2], s * a[3] + t * b[3]]
+}
+
+pub fn hru_safe_acos(v: f32) -> f32 {
+    std.f32.acos(std.f32.clamp(v, -1.0f32, 1.0f32))
+}
+
+pub fn hru_unit_qt() -> [f32; 4] {
+    [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn hru_mul_qt_qtqt(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let t0 = a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3]
+    let t1 = a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2]
+    let t2 = a[0] * b[2] + a[2] * b[0] + a[3] * b[1] - a[1] * b[3]
+    let t3 = a[0] * b[3] + a[3] * b[0] + a[1] * b[2] - a[2] * b[1]
+    [t0, t1, t2, t3]
+}
+
+pub fn hru_mul_qt_v3(q: [f32; 4], r: [f32; 3]) -> [f32; 3] {
+    let t0 = -q[1] * r[0] - q[2] * r[1] - q[3] * r[2]
+    let t1 = q[0] * r[0] + q[2] * r[2] - q[3] * r[1]
+    let t2 = q[0] * r[1] + q[3] * r[0] - q[1] * r[2]
+    let t3 = q[0] * r[2] + q[1] * r[1] - q[2] * r[0]
+    let t1b = t0 * -q[1] + t1 * q[0] - t2 * q[3] + t3 * q[2]
+    let t2b = t0 * -q[2] + t2 * q[0] - t3 * q[1] + t1 * q[3]
+    let t3b = t0 * -q[3] + t3 * q[0] - t1 * q[2] + t2 * q[1]
+    [t1b, t2b, t3b]
+}
+
+pub fn hru_axis_angle_to_quat(axis: [f32; 3], angle: f32) -> [f32; 4] {
+    let (nor, l) = hru_normalize_len(axis)
+    if l == 0.0f32 {
+        return hru_unit_qt()
+    }
+    let phi = 0.5f32 * angle
+    let si = std.f32.sin(phi)
+    let co = std.f32.cos(phi)
+    [co, nor[0] * si, nor[1] * si, nor[2] * si]
+}
+
+pub fn hru_rotate_normalized(p: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
+    let sin = std.f32.sin(angle)
+    let cos = std.f32.cos(angle)
+    let c = 1.0f32 - cos
+    [
+        (cos + c * axis[0] * axis[0]) * p[0]
+            + (c * axis[0] * axis[1] - axis[2] * sin) * p[1]
+            + (c * axis[0] * axis[2] + axis[1] * sin) * p[2],
+        (c * axis[0] * axis[1] + axis[2] * sin) * p[0]
+            + (cos + c * axis[1] * axis[1]) * p[1]
+            + (c * axis[1] * axis[2] - axis[0] * sin) * p[2],
+        (c * axis[0] * axis[2] - axis[1] * sin) * p[0]
+            + (c * axis[1] * axis[2] + axis[0] * sin) * p[1]
+            + (cos + c * axis[2] * axis[2]) * p[2],
+    ]
+}
+
+pub fn hru_rotate(p: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
+    let (n, _) = hru_normalize_len(axis)
+    hru_rotate_normalized(p, n, angle)
+}
+
+pub fn hru_quat_to_mat3(q: [f32; 4]) -> [[f32; 3]; 3] {
+    let s = 1.4142135623730951f64
+    let q0 = s * q[0].to_f64()
+    let q1 = s * q[1].to_f64()
+    let q2 = s * q[2].to_f64()
+    let q3 = s * q[3].to_f64()
+    let qda = q0 * q1
+    let qdb = q0 * q2
+    let qdc = q0 * q3
+    let qaa = q1 * q1
+    let qab = q1 * q2
+    let qac = q1 * q3
+    let qbb = q2 * q2
+    let qbc = q2 * q3
+    let qcc = q3 * q3
+    [
+        [
+            (1.0f64 - qbb - qcc).to_f32(),
+            (qdc + qab).to_f32(),
+            (-qdb + qac).to_f32(),
+        ],
+        [
+            (-qdc + qab).to_f32(),
+            (1.0f64 - qaa - qcc).to_f32(),
+            (qda + qbc).to_f32(),
+        ],
+        [
+            (qdb + qac).to_f32(),
+            (-qda + qbc).to_f32(),
+            (1.0f64 - qaa - qbb).to_f32(),
+        ],
+    ]
+}
+
+pub fn hru_mat3_to_quat_legacy(wmat: [[f32; 3]; 3]) -> [f32; 4] {
+    let mat: [[f32; 3]; 3] = [
+        hru_normalize(wmat[0u64]),
+        hru_normalize(wmat[1u64]),
+        hru_normalize(wmat[2u64]),
+    ]
+    let mut_nor = hru_normalize([mat[2u64][1u64], -mat[2u64][0u64], 0.0f32])
+    let nor = mut_nor
+    let angle = 0.5f32 * hru_safe_acos(mat[2u64][2u64])
+    let si = std.f32.sin(angle)
+    let co = std.f32.cos(angle)
+    let q1 = [co, -nor[0] * si, -nor[1] * si, -nor[2] * si]
+    let matr = hru_quat_to_mat3(q1)
+    let matn = hru_invert_m3(matr)
+    let x0 = matn[0u64][0u64] * mat[0u64][0u64]
+        + matn[1u64][0u64] * mat[0u64][1u64]
+        + matn[2u64][0u64] * mat[0u64][2u64]
+    let x1 = matn[0u64][1u64] * mat[0u64][0u64]
+        + matn[1u64][1u64] * mat[0u64][1u64]
+        + matn[2u64][1u64] * mat[0u64][2u64]
+    let angle2 = 0.5f32 * std.f32.atan2(x1, x0)
+    let si2 = std.f32.sin(angle2)
+    let co2 = std.f32.cos(angle2)
+    let q2 = [co2, 0.0f32, 0.0f32, si2]
+    hru_mul_qt_qtqt(q1, q2)
+}
+
+pub fn hru_invert_m3(m: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let c00 = m[1u64][1u64] * m[2u64][2u64] - m[1u64][2u64] * m[2u64][1u64]
+    let c01 = m[0u64][2u64] * m[2u64][1u64] - m[0u64][1u64] * m[2u64][2u64]
+    let c02 = m[0u64][1u64] * m[1u64][2u64] - m[0u64][2u64] * m[1u64][1u64]
+    let det = m[0u64][0u64] * c00 + m[1u64][0u64] * c01 + m[2u64][0u64] * c02
+    if det == 0.0f32 || !std.f32.is_finite(det) {
+        return [[1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32]]
+    }
+    let inv = 1.0f32 / det
+    [
+        [c00 * inv, c01 * inv, c02 * inv],
+        [
+            (m[1u64][2u64] * m[2u64][0u64] - m[1u64][0u64] * m[2u64][2u64]) * inv,
+            (m[0u64][0u64] * m[2u64][2u64] - m[0u64][2u64] * m[2u64][0u64]) * inv,
+            (m[0u64][2u64] * m[1u64][0u64] - m[0u64][0u64] * m[1u64][2u64]) * inv,
+        ],
+        [
+            (m[1u64][0u64] * m[2u64][1u64] - m[1u64][1u64] * m[2u64][0u64]) * inv,
+            (m[0u64][1u64] * m[2u64][0u64] - m[0u64][0u64] * m[2u64][1u64]) * inv,
+            (m[0u64][0u64] * m[1u64][1u64] - m[0u64][1u64] * m[1u64][0u64]) * inv,
+        ],
+    ]
+}
+
+pub fn hru_interp_qt(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let cosom_in = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    let cosom: f32 = cosom_in
+    let aa: [f32; 4] = if cosom < 0.0f32 {
+        cosom = -cosom
+        [-a[0], -a[1], -a[2], -a[3]]
+    } else {
+        a
+    }
+    let small = (1.0f32 - cosom) <= 0.0001f32
+    let omega = if small { 0.0f32 } else { hru_safe_acos(cosom) }
+    let sinom = if small { 1.0f32 } else { std.f32.sin(omega) }
+    let w0: f32 = if small {
+        1.0f32 - t
+    } else {
+        std.f32.sin((1.0f32 - t) * omega) / sinom
+    }
+    let w1: f32 = if small {
+        t
+    } else {
+        std.f32.sin(t * omega) / sinom
+    }
+    if (1.0f32 - cosom) > 0.0001f32 {
+        let omega = hru_safe_acos(cosom)
+        let sinom = std.f32.sin(omega)
+        w0 = std.f32.sin((1.0f32 - t) * omega) / sinom
+        w1 = std.f32.sin(t * omega) / sinom
+    } else {
+        w0 = 1.0f32 - t
+        w1 = t
+    }
+    let q = [
+        w0 * aa[0] + w1 * b[0],
+        w0 * aa[1] + w1 * b[1],
+        w0 * aa[2] + w1 * b[2],
+        w0 * aa[3] + w1 * b[3],
+    ]
+    let l = std.f32.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if l > 0.0f32 {
+        [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+    } else {
+        hru_unit_qt()
+    }
+}
+
+/// Blender KEY_CARDINAL / KEY_BSPLINE position weights.
+pub fn hru_key_weights(t: f32, bspline: bool) -> [f32; 4] {
+    let t2 = t * t
+    let t3 = t2 * t
+    if bspline {
+        [
+            -0.16666666f32 * t3 + 0.5f32 * t2 - 0.5f32 * t + 0.16666666f32,
+            0.5f32 * t3 - t2 + 2.0f32 / 3.0f32,
+            -0.5f32 * t3 + 0.5f32 * t2 + 0.5f32 * t + 0.16666666f32,
+            0.16666666f32 * t3,
+        ]
+    } else {
+        let fc = 0.71f32
+        [
+            -fc * t3 + 2.0f32 * fc * t2 - fc * t,
+            (2.0f32 - fc) * t3 + (fc - 3.0f32) * t2 + 1.0f32,
+            (fc - 2.0f32) * t3 + (3.0f32 - 2.0f32 * fc) * t2 + fc * t,
+            fc * t3 - fc * t2,
+        ]
+    }
+}
+
+/// Particle key cubic interpolation: hair keys have no velocity, so only the
+/// weighted position sum is used.
+pub fn hru_interpolate_particle(keys: [[f32; 3]; 4], t: f32, bspline: bool) -> [f32; 3] {
+    let w = hru_key_weights(t, bspline)
+    hru_interp4(keys[0u64], keys[1u64], keys[2u64], keys[3u64], w)
+}
+
+priv fn hru_v2_dir(vp: [f32; 2], p: [f32; 2]) -> ([f32; 2], f32) {
+    let d = [vp[0] - p[0], vp[1] - p[1]]
+    let l = std.f32.sqrt(d[0] * d[0] + d[1] * d[1])
+    (d, l)
+}
+
+priv fn hru_half_tan(a: ([f32; 2], f32), b: ([f32; 2], f32)) -> f32 {
+    let area = a.0[0] * b.0[1] - a.0[1] * b.0[0]
+    if area != 0.0f32 {
+        let dot = a.0[0] * b.0[0] + a.0[1] * b.0[1]
+        let len = a.1 * b.1
+        let r = (len - dot) / area
+        if std.f32.is_finite(r) {
+            return r
+        }
+    }
+    0.0f32
+}
+
+/// Mean value weights of a triangle or quad in the XY plane (matching
+/// Blender's interp_weights_poly_v3 with z = 0).
+pub fn hru_poly_weights_4(v: [[f32; 2]], p: [f32; 2]) -> [f32; 4] {
+    let n = v.len()
+    let w: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    if n < 3u64 || n > 4u64 {
+        return w
+    }
+    let i_curr: u64 = n - 1u64
+    let i_next: u64 = 0u64
+    let d_curr: ([f32; 2], f32) = hru_v2_dir(v[n - 2u64], p)
+    let d_next: ([f32; 2], f32) = hru_v2_dir(v[n - 1u64], p)
+    let ht_prev: f32 = hru_half_tan(d_curr, d_next)
+    while i_next < n {
+        d_curr = d_next
+        d_next = hru_v2_dir(v[i_next], p)
+        let ht = hru_half_tan(d_curr, d_next)
+        if d_curr.1 == 0.0f32 {
+            let zero: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            zero[i_curr] = 1.0f32
+            return zero
+        }
+        w[i_curr] = (ht_prev + ht) / d_curr.1
+        i_curr = i_next
+        i_next += 1u64
+        ht_prev = ht
+    }
+    let tot = w[0] + w[1] + w[2] + w[3]
+    if tot != 0.0f32 {
+        let inv = 1.0f32 / tot
+        for i in 0u64..n {
+            w[i] *= inv
+        }
+    }
+    w
+}
+
+// ---------------------------------------------------------------------------
+// HrRng: Blender RandomNumberGenerator (drand48) and psys_frand tables.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct HrRng {
+    pub x: u64,
+}
+
+pub fn HrRng.new(seed: u32) -> HrRng {
+    let r = HrRng { x: 0u64 }
+    HrRng.seed(mut r, seed)
+    r
+}
+
+pub fn HrRng.seed(mut r: HrRng, seed: u32) {
+    r.x = (seed.to_u64() << 16u64) | 0x330Eu64
+}
+
+pub fn HrRng.seed_random(mut r: HrRng, nt: NoiseTables, seed: u32) {
+    let h0 = noise_hash(nt, (seed & 255u32).to_u64()).to_u32()
+    HrRng.seed(mut r, std.u32.wrapping_add(seed, h0))
+    let s1 = HrRng.get_uint32(mut r)
+    let h1 = noise_hash(nt, (s1 & 255u32).to_u64()).to_u32()
+    HrRng.seed(mut r, std.u32.wrapping_add(s1, h1))
+    let s2 = HrRng.get_uint32(mut r)
+    let h2 = noise_hash(nt, (s2 & 255u32).to_u64()).to_u32()
+    HrRng.seed(mut r, std.u32.wrapping_add(s2, h2))
+}
+
+pub fn HrRng.from_random(nt: NoiseTables, seed: u32) -> HrRng {
+    let r = HrRng { x: 0u64 }
+    HrRng.seed_random(mut r, nt, seed)
+    r
+}
+
+pub fn HrRng.step(mut r: HrRng) {
+    r.x = std.u64.wrapping_add(
+        std.u64.wrapping_mul(r.x, 0x5DEECE66Du64),
+        11u64,
+    ) & 0xffffffffffffu64
+}
+
+pub fn HrRng.get_uint32(mut r: HrRng) -> u32 {
+    HrRng.step(mut r)
+    (r.x >> 17u64).to_u32()
+}
+
+pub fn HrRng.get_int32(mut r: HrRng) -> i32 {
+    HrRng.get_uint32(mut r).to_i32()
+}
+
+pub fn HrRng.get_float(mut r: HrRng) -> f32 {
+    HrRng.get_int32(mut r).to_f32() / 2147483648.0f32
+}
+
+pub struct HrFrandTables {
+    pub base: Vec<f32>,
+    pub offset: Vec<u32>,
+    pub multiplier: Vec<u32>,
+}
+
+pub fn hr_frand_tables(nt: NoiseTables) -> HrFrandTables {
+    let rng = HrRng.from_random(nt, 5831u32)
+    let base = Vec.with_capacity<f32>(1024u64)
+    let offset = Vec.with_capacity<u32>(1024u64)
+    let multiplier = Vec.with_capacity<u32>(1024u64)
+    for i in 0u64..1024u64 {
+        base.push(HrRng.get_float(mut rng))
+        offset.push(HrRng.get_int32(mut rng).to_u32())
+        multiplier.push(HrRng.get_int32(mut rng).to_u32())
+    }
+    HrFrandTables { base: base, offset: offset, multiplier: multiplier }
+}
+
+priv fn hru_seed_index(psys_seed: i64) -> u64 {
+    let rem = psys_seed % 1024i64
+    let normalized = if rem < 0i64 { rem + 1024i64 } else { rem }
+    normalized.to_u64()
+}
+
+priv fn hru_frand_index(t: HrFrandTables, i: u64, seed: u32) -> u64 {
+    let idx = std.u32.wrapping_add(
+        t.offset[i],
+        std.u32.wrapping_mul(seed, t.multiplier[i]),
+    ) % 1024u32
+    idx.to_u64()
+}
+
+pub fn hr_psys_frand(t: HrFrandTables, psys_seed: i64, seed: u32) -> f32 {
+    let i = hru_seed_index(psys_seed)
+    let idx = hru_frand_index(t, i, seed)
+    t.base[idx]
+}
+
+pub fn hr_psys_frand_vec(t: HrFrandTables, psys_seed: i64, seed: u32) -> [f32; 3] {
+    let i = hru_seed_index(psys_seed)
+    let x = t.base[hru_frand_index(t, i, seed)]
+    let y = t.base[hru_frand_index(t, i, std.u32.wrapping_add(seed, 1u32))]
+    let z = t.base[hru_frand_index(t, i, std.u32.wrapping_add(seed, 2u32))]
+    [x, y, z]
+}

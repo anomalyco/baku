@@ -1,0 +1,897 @@
+// Surface thickening, subdivision, deformation, plane cleave, mirror/flip, grid and datum detailing.
+namespace ba_shape.modify
+
+priv fn mo_f32_str(x: f32) -> str {
+    let out: str = ""
+    out.push_f32_shortest(x)
+    out
+}
+
+priv fn mo_axis_fix(h: str) -> str {
+    "\"${h}\""
+}
+
+priv fn mo_dir_fix(h: str) -> str {
+    "\"${h}\""
+}
+
+priv fn mo_deform_fix(h: str) -> str {
+    ".deform(\"${h}\", { axis: \"x\", angle: 25 })"
+}
+
+priv fn mo_axis_index(s: str) -> u64 fails { ba_shape.ShapeError } {
+    if s == "x" || s == "X" {
+        return 0u64
+    }
+    if s == "y" || s == "Y" {
+        return 1u64
+    }
+    if s == "z" || s == "Z" {
+        return 2u64
+    }
+    fail ba_shape.diag.unknown("axis", s, ["x", "y", "z"], mo_axis_fix)
+}
+
+priv fn mo_dir_vec(s: str) -> math.Vec3 fails { ba_shape.ShapeError } {
+    if s == "+x" || s == "x" || s == "right" {
+        return math.Vec3.X
+    }
+    if s == "-x" || s == "left" {
+        return math.Vec3.NEG_X
+    }
+    if s == "+y" || s == "y" || s == "back" {
+        return math.Vec3.Y
+    }
+    if s == "-y" || s == "front" {
+        return math.Vec3.NEG_Y
+    }
+    if s == "+z" || s == "z" || s == "top" {
+        return math.Vec3.Z
+    }
+    if s == "-z" || s == "bottom" {
+        return math.Vec3.NEG_Z
+    }
+    fail ba_shape.diag.unknown(
+        "direction",
+        s,
+        ["+x", "-x", "+y", "-y", "+z", "-z", "front", "back", "left", "right", "top", "bottom"],
+        mo_dir_fix,
+    )
+}
+
+priv fn mo_v3_comp(v: math.Vec3, ax: u64) -> f32 {
+    if ax == 0u64 {
+        v.x
+    } else if ax == 1u64 {
+        v.y
+    } else {
+        v.z
+    }
+}
+
+priv fn mo_v3_with(v: math.Vec3, ax: u64, x: f32) -> math.Vec3 {
+    if ax == 0u64 {
+        math.Vec3.new(x, v.y, v.z)
+    } else if ax == 1u64 {
+        math.Vec3.new(v.x, x, v.z)
+    } else {
+        math.Vec3.new(v.x, v.y, x)
+    }
+}
+
+priv fn mo_v3_max_position(v: math.Vec3) -> u64 {
+    let x = v.x
+    let y = v.y
+    let z = v.z
+    if x > y {
+        if x > z {
+            0u64
+        } else {
+            2u64
+        }
+    } else if y > z {
+        1u64
+    } else {
+        2u64
+    }
+}
+
+priv fn mo_edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    lo.to_u64() * 4294967296u64 + hi.to_u64()
+}
+
+priv fn mo_mid_of(
+    mut positions: Vec<[f32; 3]>,
+    mut mids: Map<u64, u32>,
+    u: u32,
+    v: u32,
+) -> u32 {
+    let key = mo_edge_key(u, v)
+    match mids.lookup(key) {
+        .Some(m) => return m,
+        .None => {}
+    }
+    let pu = ba_shape.v3_from_arr(positions[u.to_u64()])
+    let pv = ba_shape.v3_from_arr(positions[v.to_u64()])
+    let mid = math.Vec3.scale(math.Vec3.add(pu, pv), 0.5f32)
+    let m = positions.len().to_u32()
+    positions.push(ba_shape.v3_to_arr(mid))
+    mids.insert(key, m)
+    m
+}
+
+/// Simple midpoint subdivision on edges longer than max_edge so coarse boxes bend smoothly.
+priv fn mo_subdivide_long_edges(g: ba_shape.Geometry, max_edge: f32) -> ba_shape.Geometry {
+    let positions = g.positions.clone()
+    let indices = g.indices.clone()
+    for _pass in 0u64..5u64 {
+        let any_long = for fi in 0u64..indices.len() {
+            let t = indices[fi]
+            let pa = ba_shape.v3_from_arr(positions[t[0].to_u64()])
+            let pb = ba_shape.v3_from_arr(positions[t[1].to_u64()])
+            let pc = ba_shape.v3_from_arr(positions[t[2].to_u64()])
+            if math.Vec3.distance(pa, pb) > max_edge
+                || math.Vec3.distance(pb, pc) > max_edge
+                || math.Vec3.distance(pc, pa) > max_edge
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !any_long {
+            break
+        }
+        if indices.len() > std.u32.MAX.to_u64() / 4u64 {
+            break
+        }
+        let next_len = indices.len() * 4u64
+        let mids: Map<u64, u32> = Map.new<u64, u32>()
+        let next = Vec.with_capacity<[u32; 3]>(next_len)
+        for fi in 0u64..indices.len() {
+            let t = indices[fi]
+            let a = t[0]
+            let b = t[1]
+            let c = t[2]
+            let ab = mo_mid_of(mut positions, mut mids, a, b)
+            let bc = mo_mid_of(mut positions, mut mids, b, c)
+            let ca = mo_mid_of(mut positions, mut mids, c, a)
+            next.push([a, ab, ca])
+            next.push([ab, b, bc])
+            next.push([ca, bc, c])
+            next.push([ab, bc, ca])
+        }
+        indices = next
+    }
+    ba_shape.Geometry { positions: positions, indices: indices }
+}
+
+pub fn deform(g: ba_shape.Geometry, a: [ba_shape.Value], o: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let kind: str = if a.len() > 0u64 {
+        match ba_shape.Value.as_str(a[0]) {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+    } else {
+        ""
+    }
+    let axis_arg: str = match ba_shape.Value.get(o, "axis") {
+        .Some(v) => match ba_shape.Value.as_str(v) {
+            .Some(s) => s.clone()
+            .None => "x"
+        }
+        .None => "x"
+    }
+    let ax = mo_axis_index(axis_arg)?
+    let (lo, hi) = ba_shape.shape.bounds(g)
+    let lo_ax = ba_shape.v3_at(lo, ax)
+    let hi_ax = ba_shape.v3_at(hi, ax)
+    let span = std.f32.max(hi_ax - lo_ax, 1e-6f32)
+    let origin = match ba_shape.Value.get(o, "origin") {
+        .Some(v) => ba_shape.shape.num(v, "origin")?
+        .None => (lo_ax + hi_ax) * 0.5f32
+    }
+    if kind == "bend" {
+        let angle_deg = match ba_shape.Value.get(o, "angle") {
+            .Some(v) => ba_shape.shape.num(v, "angle")?
+            .None => 0.0f32
+        }
+        if std.f32.abs(angle_deg) < 1e-4f32 {
+            return g.clone()
+        }
+        let default_dir: str = if ax == 2u64 { "+x" } else { "+z" }
+        let dir_arg: str = match ba_shape.Value.get(o, "towards") {
+            .Some(v) => match ba_shape.Value.as_str(v) {
+                .Some(s) => s.clone()
+                .None => default_dir.clone()
+            }
+            .None => default_dir.clone()
+        }
+        let towards = mo_dir_vec(dir_arg)?
+        let abs_t = math.Vec3.abs(towards)
+        let up_ax = mo_v3_max_position(abs_t)
+        if up_ax == ax {
+            fail ba_shape.err("bend 'towards' direction must be perpendicular to bend 'axis'")
+        }
+        let sign = std.f32.signum(mo_v3_comp(towards, up_ax))
+        let rad = ba_shape.f32_to_rad(angle_deg)
+        let radius = match ba_shape.Value.get(o, "radius") {
+            .Some(v) => ba_shape.shape.positive(v, "radius")?
+            .None => span / std.f32.abs(rad)
+        }
+        let k = std.f32.signum(rad) / radius
+        let refined = mo_subdivide_long_edges(g, std.f32.max(span / 20.0f32, radius * 0.08f32))
+        let mid_up = (ba_shape.v3_at(lo, up_ax) + ba_shape.v3_at(hi, up_ax)) * 0.5f32
+        let out = refined.clone()
+        for pi in 0u64..out.positions.len() {
+            let p = out.positions[pi]
+            let s = p[ax] - origin
+            let h = (p[up_ax] - mid_up) * sign
+            let theta = s * k
+            let r = (1.0f32 / k) - h
+            let sc = std.f32.sin_cos(theta)
+            p[ax] = origin + r * sc.0
+            p[up_ax] = mid_up + sign * ((1.0f32 / k) - r * sc.1)
+            out.positions[pi] = p
+        }
+        ba_shape.shape.orient(mut out)
+        return out
+    }
+    if kind == "twist" {
+        let angle_deg = match ba_shape.Value.get(o, "angle") {
+            .Some(v) => ba_shape.shape.num(v, "angle")?
+            .None => 0.0f32
+        }
+        if std.f32.abs(angle_deg) < 1e-4f32 {
+            return g.clone()
+        }
+        let u = (ax + 1u64) % 3u64
+        let v = (ax + 2u64) % 3u64
+        let cu = (ba_shape.v3_at(lo, u) + ba_shape.v3_at(hi, u)) * 0.5f32
+        let cv = (ba_shape.v3_at(lo, v) + ba_shape.v3_at(hi, v)) * 0.5f32
+        let out = mo_subdivide_long_edges(g, std.f32.max(span / 18.0f32, 1e-3f32))
+        let rad = ba_shape.f32_to_rad(angle_deg)
+        for pi in 0u64..out.positions.len() {
+            let p = out.positions[pi]
+            let t = (p[ax] - origin) / span
+            let sc = std.f32.sin_cos(rad * t)
+            let du = p[u] - cu
+            let dv = p[v] - cv
+            p[u] = cu + du * sc.1 - dv * sc.0
+            p[v] = cv + du * sc.0 + dv * sc.1
+            out.positions[pi] = p
+        }
+        ba_shape.shape.orient(mut out)
+        return out
+    }
+    if kind == "taper" {
+        let factor = match ba_shape.Value.get(o, "factor") {
+            .Some(v) => ba_shape.shape.num(v, "factor")?
+            .None => 1.0f32
+        }
+        if !(factor > 0.0f32) {
+            fail ba_shape.err("taper factor must be positive")
+        }
+        let u = (ax + 1u64) % 3u64
+        let v = (ax + 2u64) % 3u64
+        let cu = (ba_shape.v3_at(lo, u) + ba_shape.v3_at(hi, u)) * 0.5f32
+        let cv = (ba_shape.v3_at(lo, v) + ba_shape.v3_at(hi, v)) * 0.5f32
+        let out = g.clone()
+        for pi in 0u64..out.positions.len() {
+            let p = out.positions[pi]
+            let t = std.f32.clamp((p[ax] - lo_ax) / span, 0.0f32, 1.0f32)
+            let s = 1.0f32 + (factor - 1.0f32) * t
+            p[u] = cu + (p[u] - cu) * s
+            p[v] = cv + (p[v] - cv) * s
+            out.positions[pi] = p
+        }
+        ba_shape.shape.orient(mut out)
+        return out
+    }
+    fail ba_shape.diag.unknown("deform kind", kind, ["bend", "twist", "taper"], mo_deform_fix)
+}
+
+pub fn cleave(g: ba_shape.Geometry, a: [ba_shape.Value], o: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let axis_arg: str = if a.len() > 0u64 {
+        match ba_shape.Value.as_str(a[0]) {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+    } else {
+        ""
+    }
+    let ax = mo_axis_index(axis_arg)?
+    let at_arg = if a.len() > 1u64 { a[1].clone() } else { ba_shape.Value.null() }
+    let at = ba_shape.shape.num(at_arg, "at")?
+    let keep_arg: str = match ba_shape.Value.get(o, "keep") {
+        .Some(v) => match ba_shape.Value.as_str(v) {
+            .Some(s) => s.clone()
+            .None => "+"
+        }
+        .None => "+"
+    }
+    let keep_plus = if keep_arg == "+" || keep_arg == "pos" || keep_arg == "positive" {
+        true
+    } else if keep_arg == "-" || keep_arg == "neg" || keep_arg == "negative" {
+        false
+    } else {
+        fail ba_shape.diag.unknown(
+            "keep side",
+            keep_arg,
+            ["+", "-"],
+            mo_keep_fix,
+        )
+    }
+    let n = mo_v3_with(math.Vec3.ZERO, ax, 1.0f32)
+    ba_shape.boolean.trim_plane(g, n, at, keep_plus)?
+}
+
+priv fn mo_keep_fix(h: str) -> str {
+    "{ keep: \"${h}\" }"
+}
+
+pub fn flip(g: ba_shape.Geometry, a: [ba_shape.Value], o: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let axis_arg: str = if a.len() > 0u64 {
+        match ba_shape.Value.as_str(a[0]) {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+    } else {
+        ""
+    }
+    let ax = mo_axis_index(axis_arg)?
+    let about = match ba_shape.Value.get(o, "about") {
+        .Some(v) => ba_shape.shape.num(v, "about")?
+        .None => 0.0f32
+    }
+    let out = g.clone()
+    for pi in 0u64..out.positions.len() {
+        let p = out.positions[pi]
+        p[ax] = 2.0f32 * about - p[ax]
+        out.positions[pi] = p
+    }
+    for ti in 0u64..out.indices.len() {
+        let t = out.indices[ti]
+        out.indices[ti] = [t[0], t[2], t[1]]
+    }
+    out
+}
+
+/// Mirror returns original + reflected copy (the 90% modeling case), unioning overlapping halves.
+pub fn mirror_pair(g: ba_shape.Geometry, a: [ba_shape.Value], o: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let reflected = flip(g, a, o)?
+    let (a0, a1) = ba_shape.shape.bounds(g)
+    let (b0, b1) = ba_shape.shape.bounds(reflected)
+    let overlap = a0.x <= b1.x + 1e-4f32 && b0.x <= a1.x + 1e-4f32
+        && a0.y <= b1.y + 1e-4f32 && b0.y <= a1.y + 1e-4f32
+        && a0.z <= b1.z + 1e-4f32 && b0.z <= a1.z + 1e-4f32
+    if overlap {
+        let merged = try ba_shape.boolean.combine(g, reflected, "add")
+        match merged {
+            .Ok(m) => return m,
+            .Err(_) => {}
+        }
+    }
+    let parts = Vec.with_capacity<ba_shape.Geometry>(2u64)
+    parts.push(g.clone())
+    parts.push(reflected.clone())
+    ba_shape.placement.join(parts.view_of())?
+}
+
+priv fn mo_append_copy(mut out: ba_shape.Geometry, src: ba_shape.Geometry, m: math.Mat4) {
+    let base = out.positions.len().to_u32()
+    for pi in 0u64..src.positions.len() {
+        let p = math.Mat4.transform_point3(m, ba_shape.v3_from_arr(src.positions[pi]))
+        out.positions.push(ba_shape.v3_to_arr(p))
+    }
+    for ti in 0u64..src.indices.len() {
+        let t = src.indices[ti]
+        out.indices.push([t[0] + base, t[1] + base, t[2] + base])
+    }
+}
+
+pub fn grid(g: ba_shape.Geometry, a: [ba_shape.Value]) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let nb_arg = if a.len() > 0u64 { a[0].clone() } else { ba_shape.Value.null() }
+    let ny_arg = if a.len() > 1u64 { a[1].clone() } else { ba_shape.Value.null() }
+    let dx_arg = if a.len() > 2u64 { a[2].clone() } else { ba_shape.Value.null() }
+    let dy_arg = if a.len() > 3u64 { a[3].clone() } else { ba_shape.Value.null() }
+    let nx = ba_shape.shape.count(nb_arg, 1u64, 1u64, std.u64.MAX, "nx")?
+    let ny = ba_shape.shape.count(ny_arg, 1u64, 1u64, std.u64.MAX, "ny")?
+    let dx = ba_shape.shape.num(dx_arg, "dx")?
+    let dy = ba_shape.shape.num(dy_arg, "dy")?
+    let n = std.u64.checked_mul(nx, ny) ?? fail ba_shape.err("grid count overflow")
+    let verts = std.u64.checked_mul(g.positions.len(), n) ?? fail ba_shape.err("grid vertex overflow")
+    let tris = std.u64.checked_mul(g.indices.len(), n) ?? fail ba_shape.err("grid triangle overflow")
+    ba_shape.shape.check_size(verts, tris)?
+    let transforms = Vec.with_capacity<math.Mat4>(n)
+    let ox = (nx.to_f32() - 1.0f32) * 0.5f32 * dx
+    let oy = (ny.to_f32() - 1.0f32) * 0.5f32 * dy
+    for ix in 0u64..nx {
+        for iy in 0u64..ny {
+            transforms.push(math.Mat4.from_translation(math.Vec3.new(
+                ix.to_f32() * dx - ox,
+                iy.to_f32() * dy - oy,
+                0.0f32,
+            )))
+        }
+    }
+    let groups = ba_shape.boolean.copy_groups(g, transforms.view_of())?
+    let out = ba_shape.Geometry.new()
+    if groups.disjoint {
+        for mi in 0u64..transforms.len() {
+            mo_append_copy(mut out, g, transforms[mi])
+        }
+    } else {
+        let grps = ba_shape.boolean.Groups.groups(groups)
+        for gi in 0u64..grps.len() {
+            let grp = grps[gi]
+            if grp.len() == 1u64 {
+                mo_append_copy(mut out, g, transforms[grp[0]])
+            } else {
+                let merged = ba_shape.boolean.union_copies(g, transforms.view_of(), grp.view_of())?
+                mo_append_copy(mut out, merged, math.Mat4.IDENTITY)
+            }
+        }
+    }
+    out
+}
+
+/// Face basis (origin at bbox face center, u = right, v = up, n = outward normal).
+pub fn face_frame(g: ba_shape.Geometry, side: str) -> (math.Vec3, math.Vec3, math.Vec3, math.Vec3, f32, f32) fails { ba_shape.ShapeError } {
+    let (lo, hi) = ba_shape.shape.bounds(g)
+    let mid = math.Vec3.scale(math.Vec3.add(lo, hi), 0.5f32)
+    let sz = math.Vec3.sub(hi, lo)
+    if side == "front" || side == "-y" {
+        return (math.Vec3.new(mid.x, lo.y, mid.z), math.Vec3.X, math.Vec3.Z, math.Vec3.NEG_Y, sz.x, sz.z)
+    }
+    if side == "back" || side == "+y" {
+        return (math.Vec3.new(mid.x, hi.y, mid.z), math.Vec3.NEG_X, math.Vec3.Z, math.Vec3.Y, sz.x, sz.z)
+    }
+    if side == "right" || side == "+x" {
+        return (math.Vec3.new(hi.x, mid.y, mid.z), math.Vec3.Y, math.Vec3.Z, math.Vec3.X, sz.y, sz.z)
+    }
+    if side == "left" || side == "-x" {
+        return (math.Vec3.new(lo.x, mid.y, mid.z), math.Vec3.NEG_Y, math.Vec3.Z, math.Vec3.NEG_X, sz.y, sz.z)
+    }
+    if side == "top" || side == "+z" {
+        return (math.Vec3.new(mid.x, mid.y, hi.z), math.Vec3.X, math.Vec3.Y, math.Vec3.Z, sz.x, sz.y)
+    }
+    if side == "bottom" || side == "-z" {
+        return (math.Vec3.new(mid.x, mid.y, lo.z), math.Vec3.X, math.Vec3.NEG_Y, math.Vec3.NEG_Z, sz.x, sz.y)
+    }
+    fail ba_shape.diag.unknown(
+        "face",
+        side,
+        ["front", "back", "left", "right", "top", "bottom"],
+        mo_dir_fix,
+    )
+}
+
+priv fn mo_orient_to_frame(
+    mut g: ba_shape.Geometry,
+    origin: math.Vec3,
+    u: math.Vec3,
+    v: math.Vec3,
+    n: math.Vec3,
+) {
+    for pi in 0u64..g.positions.len() {
+        let p = g.positions[pi]
+        let q1 = math.Vec3.add(origin, math.Vec3.scale(u, p[0]))
+        let q2 = math.Vec3.add(q1, math.Vec3.scale(v, p[1]))
+        let q3 = math.Vec3.add(q2, math.Vec3.scale(n, p[2]))
+        g.positions[pi] = ba_shape.v3_to_arr(q3)
+    }
+    ba_shape.shape.orient(mut g)
+}
+
+priv fn mo_rbox_args(w: f32, h: f32, ch: f32, r: f32, segs: u64) -> (Vec<ba_shape.Value>, ba_shape.Value) {
+    let rad = ba_shape.Value.obj()
+    rad.set("xy", ba_shape.Value.f32(r))
+    rad.set("top", ba_shape.Value.int(0i64))
+    rad.set("bottom", ba_shape.Value.int(0i64))
+    let args = Vec.with_capacity<ba_shape.Value>(4u64)
+    args.push(ba_shape.Value.f32(w))
+    args.push(ba_shape.Value.f32(h))
+    args.push(ba_shape.Value.f32(ch))
+    args.push(rad)
+    let opts = ba_shape.Value.obj()
+    opts.set("segs", ba_shape.Value.uint(segs))
+    (args, opts)
+}
+
+pub fn detail(g: ba_shape.Geometry, kind: str, a: [ba_shape.Value], o: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let side: str = if a.len() > 0u64 {
+        match ba_shape.Value.as_str(a[0]) {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+    } else {
+        ""
+    }
+    let frame = face_frame(g, side)?
+    let origin = frame.0
+    let u = frame.1
+    let v = frame.2
+    let n = frame.3
+    let fw = frame.4
+    let (lo, hi) = ba_shape.shape.bounds(g)
+    let sz = math.Vec3.sub(hi, lo)
+    let thickness = std.f32.max(math.Vec3.dot(math.Vec3.abs(n), sz), 1e-4f32)
+    let ou = 0.0f32
+    let ov = 0.0f32
+    match ba_shape.Value.get(o, "offset") {
+        .Some(vv) => {
+            if ba_shape.Value.is_array(vv) && ba_shape.Value.len(vv) == 2u64 {
+                ou = ba_shape.shape.num(ba_shape.Value.at_or_null(vv, 0u64), "offset[0]")?
+                ov = ba_shape.shape.num(ba_shape.Value.at_or_null(vv, 1u64), "offset[1]")?
+            }
+        }
+        .None => {}
+    }
+    let center = math.Vec3.add(
+        math.Vec3.add(origin, math.Vec3.scale(u, ou)),
+        math.Vec3.scale(v, ov),
+    )
+    let pierce = std.f32.max(thickness * 0.05f32, 0.002f32)
+    if kind == "recess" || kind == "hole" {
+        let shape: str = if kind == "hole" {
+            "circle"
+        } else {
+            match ba_shape.Value.get(o, "shape") {
+                .Some(sv) => match ba_shape.Value.as_str(sv) {
+                    .Some(s) => s.clone()
+                    .None => "rect"
+                }
+                .None => "rect"
+            }
+        }
+        let through = false
+        match ba_shape.Value.get(o, "through") {
+            .Some(tv) => {
+                match ba_shape.Value.as_bool(tv) {
+                    .Some(b) => through = b
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        if !through {
+            match ba_shape.Value.get(o, "depth") {
+                .Some(dv) => {
+                    match ba_shape.Value.as_str(dv) {
+                        .Some(s) => {
+                            if s == "through" {
+                                through = true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {
+                    if kind == "hole" {
+                        through = true
+                    }
+                }
+            }
+        }
+        let depth = if through {
+            thickness + pierce * 2.0f32
+        } else {
+            ba_shape.shape.positive(ba_shape.Value.get_or_null(o, "depth"), "depth")?
+        }
+        let cz = if through { 0.0f32 - thickness * 0.5f32 } else { (pierce - depth) * 0.5f32 }
+        let ch = if through { depth } else { depth + pierce }
+        let cutter: ba_shape.Geometry = if shape == "circle" {
+            let r = ba_shape.shape.positive(ba_shape.Value.get_or_null(o, "r"), "r")?
+            let args = Vec.with_capacity<ba_shape.Value>(2u64)
+            args.push(ba_shape.Value.f32(r))
+            args.push(ba_shape.Value.f32(ch))
+            let opts = ba_shape.Value.obj()
+            opts.set("segs", ba_shape.Value.uint(40u64))
+            ba_shape.solids.build("cyl", args.view_of(), opts)?
+        } else if shape == "slot" {
+            let w = match ba_shape.Value.get(o, "w") {
+                .Some(wv) => ba_shape.shape.positive(wv, "w")?
+                .None => match ba_shape.Value.get(o, "len") {
+                    .Some(lv) => ba_shape.shape.positive(lv, "w")?
+                    .None => fw * 0.4f32
+                }
+            }
+            let h = ba_shape.shape.positive(ba_shape.Value.get_or_null(o, "h"), "h")?
+            let r = std.f32.min(w, h) * 0.49f32
+            let pair = mo_rbox_args(w, h, ch, r, 8u64)
+            ba_shape.solids.build("rbox", pair.0.view_of(), pair.1)?
+        } else {
+            let w = ba_shape.shape.positive(ba_shape.Value.get_or_null(o, "w"), "w")?
+            let h = ba_shape.shape.positive(ba_shape.Value.get_or_null(o, "h"), "h")?
+            let r = match ba_shape.Value.get(o, "r") {
+                .Some(rv) => ba_shape.shape.num(rv, "r")?
+                .None => 0.0f32
+            }
+            if r > 0.0f32 {
+                let pair = mo_rbox_args(w, h, ch, r, 8u64)
+                ba_shape.solids.build("rbox", pair.0.view_of(), pair.1)?
+            } else {
+                let args = Vec.with_capacity<ba_shape.Value>(3u64)
+                args.push(ba_shape.Value.f32(w))
+                args.push(ba_shape.Value.f32(h))
+                args.push(ba_shape.Value.f32(ch))
+                let opts = ba_shape.Value.obj()
+                ba_shape.solids.build("box", args.view_of(), opts)?
+            }
+        }
+        let cpos = math.Vec3.add(center, math.Vec3.scale(n, cz))
+        mo_orient_to_frame(mut cutter, cpos, u, v, n)
+        return ba_shape.boolean.combine(g, cutter, "cut")?
+    }
+    if kind == "louver" {
+        let cnt = ba_shape.shape.count(ba_shape.Value.get_or_null(o, "count"), 5u64, 1u64, std.u64.MAX, "count")?
+        let w = ba_shape.shape.positive(ba_shape.Value.get_or_null(o, "w"), "w")?
+        let h = ba_shape.shape.positive(ba_shape.Value.get_or_null(o, "h"), "h")?
+        let depth = match ba_shape.Value.get(o, "depth") {
+            .Some(dv) => ba_shape.shape.positive(dv, "depth")?
+            .None => std.f32.min(thickness * 0.25f32, 0.015f32)
+        }
+        let gap = match ba_shape.Value.get(o, "gap") {
+            .Some(gv) => ba_shape.shape.positive(gv, "gap")?
+            .None => h * 1.4f32
+        }
+        let total_h = (cnt.to_f32() - 1.0f32) * (h + gap) + h
+        let r = std.f32.min(h * 0.45f32, w * 0.25f32)
+        let pair = mo_rbox_args(w, h, depth + pierce, r, 6u64)
+        let slot_base = ba_shape.solids.build("rbox", pair.0.view_of(), pair.1)?
+        let cur = g.clone()
+        let all_slots = ba_shape.Geometry.new()
+        for ii in 0u64..cnt {
+            let dv = 0.0f32 - total_h * 0.5f32 + h * 0.5f32 + ii.to_f32() * (h + gap)
+            let s = slot_base.clone()
+            let sp = math.Vec3.add(
+                math.Vec3.add(center, math.Vec3.scale(v, dv)),
+                math.Vec3.scale(n, (pierce - depth) * 0.5f32),
+            )
+            mo_orient_to_frame(mut s, sp, u, v, n)
+            let base = all_slots.positions.len().to_u32()
+            for pi in 0u64..s.positions.len() {
+                all_slots.positions.push(s.positions[pi])
+            }
+            for ti in 0u64..s.indices.len() {
+                let t = s.indices[ti]
+                all_slots.indices.push([t[0] + base, t[1] + base, t[2] + base])
+            }
+        }
+        let cut = ba_shape.boolean.combine(cur, all_slots, "cut")?
+        return cut
+    }
+    fail ba_shape.err("detail \"${kind}\" does not exist")
+}
+
+priv fn mo_on_open(g: ba_shape.Geometry, index: u32, ax: u64, target_ext: f32, tol: f32) -> bool {
+    let p = g.positions[index.to_u64()]
+    std.f32.abs(p[ax] - target_ext) <= tol
+}
+
+priv fn mo_dmat3_add(a: math.DMat3, b: math.DMat3) -> math.DMat3 {
+    math.DMat3.from_cols(
+        math.DVec3.add(a.x_axis, b.x_axis),
+        math.DVec3.add(a.y_axis, b.y_axis),
+        math.DVec3.add(a.z_axis, b.z_axis),
+    )
+}
+
+priv fn mo_dmat3_is_zero(m: math.DMat3) -> bool {
+    m.x_axis.x == 0.0f64 && m.x_axis.y == 0.0f64 && m.x_axis.z == 0.0f64
+        && m.y_axis.x == 0.0f64 && m.y_axis.y == 0.0f64 && m.y_axis.z == 0.0f64
+        && m.z_axis.x == 0.0f64 && m.z_axis.y == 0.0f64 && m.z_axis.z == 0.0f64
+}
+
+pub fn apply(g: ba_shape.Geometry, kind: str, a: [ba_shape.Value], o: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    if kind == "subsurf" {
+        let lv_arg = if a.len() > 0u64 { a[0].clone() } else { ba_shape.Value.null() }
+        let levels = ba_shape.shape.count(lv_arg, 1u64, 0u64, std.u32.MAX.to_u64(), "levels")?
+        return ba_shape.modifiers.subdivide(g, levels.to_u32())?
+    }
+    if a.len() < 1u64 {
+        fail ba_shape.err("${kind}: missing required positional arguments")
+    }
+    let thickness = ba_shape.shape.positive(a[0], "thickness")?
+    let open_face: Option<str> = match ba_shape.Value.get(o, "open") {
+        .Some(v) => ba_shape.Value.as_str(v)
+        .None => .None
+    }
+    let open = if kind == "shell" {
+        match open_face {
+            .None => ba_shape.shape.flag(ba_shape.Value.get_or_null(o, "openTop"), true, "openTop")?
+            .Some(s) => s != "none"
+        }
+    } else {
+        false
+    }
+    let open_dir = match open_face {
+        .Some(s) => {
+            if s == "none" {
+                math.Vec3.ZERO
+            } else {
+                mo_dir_vec(s)?
+            }
+        }
+        .None => mo_dir_vec("top")?
+    }
+    let (lo, hi) = ba_shape.shape.bounds(g)
+    let extent = math.Vec3.sub(hi, lo)
+    if kind == "shell" {
+        let lim = std.f32.max(std.f32.min(extent.x, extent.y), 1e-5f32) * 1.001f32
+        if !(thickness * 2.0f32 < lim) {
+            let tstr = mo_f32_str(thickness)
+            let ex = std.text.fmt_f32_fixed(extent.x, 4u64)
+            let ey = std.text.fmt_f32_fixed(extent.y, 4u64)
+            let ez = std.text.fmt_f32_fixed(extent.z, 4u64)
+            fail ba_shape.err("shell thickness (${tstr}) is too large for extent (${ex} x ${ey} x ${ez})")
+        }
+    }
+    let abs_dir = math.Vec3.abs(open_dir)
+    let ax = mo_v3_max_position(abs_dir)
+    let target_ext = if mo_v3_comp(open_dir, ax) >= 0.0f32 {
+        mo_v3_comp(hi, ax)
+    } else {
+        mo_v3_comp(lo, ax)
+    }
+    let tol = std.f32.max(mo_v3_comp(extent, ax), 1e-5f32) * 1e-4f32
+    let planar = false
+    if open {
+        for fi in 0u64..g.indices.len() {
+            let t = g.indices[fi]
+            if mo_on_open(g, t[0], ax, target_ext, tol)
+                && mo_on_open(g, t[1], ax, target_ext, tol)
+                && mo_on_open(g, t[2], ax, target_ext, tol)
+            {
+                planar = true
+                break
+            }
+        }
+    }
+    let edges: std.BTreeMap<u64, (u32, u32, u64)> = std.BTreeMap.new<u64, (u32, u32, u64)>()
+    let lhs_planes = Vec.with_capacity<math.DMat3>(g.positions.len())
+    let rhs_planes = Vec.with_capacity<math.DVec3>(g.positions.len())
+    for _ in 0u64..g.positions.len() {
+        lhs_planes.push(math.DMat3.ZERO.clone())
+        rhs_planes.push(math.DVec3.ZERO)
+    }
+    let faces = Vec.new<[u32; 3]>()
+    let normals = Vec.new<math.DVec3>()
+    let open_dir_d = ba_shape.dv3_from_v3(open_dir)
+    for fi in 0u64..g.indices.len() {
+        let face = g.indices[fi]
+        let pa = ba_shape.dv3_from_arr(g.positions[face[0].to_u64()])
+        let pb = ba_shape.dv3_from_arr(g.positions[face[1].to_u64()])
+        let pc = ba_shape.dv3_from_arr(g.positions[face[2].to_u64()])
+        let cross = math.DVec3.cross(math.DVec3.sub(pb, pa), math.DVec3.sub(pc, pa))
+        let n = match math.DVec3.try_normalize(cross) {
+            .Some(v) => v
+            .None => fail ba_shape.err("the surface has triangles with no area, so it has no direction to thicken in | fix: remove them first")
+        }
+        if open {
+            let skip = if planar {
+                mo_on_open(g, face[0], ax, target_ext, tol)
+                    && mo_on_open(g, face[1], ax, target_ext, tol)
+                    && mo_on_open(g, face[2], ax, target_ext, tol)
+            } else {
+                math.DVec3.dot(n, open_dir_d) > 0.0f64
+                    && (mo_on_open(g, face[0], ax, target_ext, tol)
+                        || mo_on_open(g, face[1], ax, target_ext, tol)
+                        || mo_on_open(g, face[2], ax, target_ext, tol))
+            }
+            if skip {
+                continue
+            }
+        }
+        faces.push(face)
+        normals.push(n)
+        for j in 0u64..3u64 {
+            let x = face[j]
+            let y = face[(j + 1u64) % 3u64]
+            let key = mo_edge_key(x, y)
+            match edges.get_cloned(key) {
+                .Some(entry) => {
+                    let cnt = entry.2 + 1u64
+                    if cnt > 2u64 {
+                        fail ba_shape.err("an edge joins more than two faces, so the surface has no single side to thicken | fix: split the mesh there first")
+                    }
+                    edges.insert(key, (entry.0, entry.1, cnt))
+                }
+                .None => {
+                    edges.insert(key, (x, y, 1u64))
+                }
+            }
+            let outer = math.DMat3.from_cols(
+                math.DVec3.scale(n, n.x),
+                math.DVec3.scale(n, n.y),
+                math.DVec3.scale(n, n.z),
+            )
+            lhs_planes[x.to_u64()] = mo_dmat3_add(lhs_planes[x.to_u64()], outer)
+            rhs_planes[x.to_u64()] = math.DVec3.add(rhs_planes[x.to_u64()], n)
+        }
+    }
+    if faces.len() == 0u64 {
+        fail ba_shape.err("the surface is flat, so shelling leaves nothing | fix: call .solidify(...) on it")
+    }
+    let edge_rows = edges.entries_cloned()
+    let boundary = 0u64
+    for ei in 0u64..edge_rows.len() {
+        if edge_rows[ei].1.2 == 1u64 {
+            boundary += 1u64
+        }
+    }
+    let layer = 0u64
+    for pi in 0u64..lhs_planes.len() {
+        if !mo_dmat3_is_zero(lhs_planes[pi]) {
+            layer += 1u64
+        }
+    }
+    let verts = std.u64.checked_mul(layer, 2u64) ?? fail ba_shape.err("shell vertex count overflow")
+    let t1 = std.u64.checked_mul(faces.len(), 2u64) ?? fail ba_shape.err("shell triangle count overflow")
+    let t2 = std.u64.checked_mul(boundary, 2u64) ?? fail ba_shape.err("shell triangle count overflow")
+    let tri_total = std.u64.checked_add(t1, t2) ?? fail ba_shape.err("shell triangle count overflow")
+    ba_shape.shape.check_size(verts, tri_total)?
+    let remap = Vec.filled<u32>(lhs_planes.len(), 0u32)
+    let positions = Vec.with_capacity<[f32; 3]>(2u64 * layer)
+    for _ in 0u64..(2u64 * layer) {
+        positions.push([0.0f32, 0.0f32, 0.0f32])
+    }
+    let i = 0u64
+    for idx in 0u64..lhs_planes.len() {
+        if mo_dmat3_is_zero(lhs_planes[idx]) {
+            continue
+        }
+        remap[idx] = i.to_u32()
+        let adjusted = mo_dmat3_add(lhs_planes[idx], math.DMat3.from_diagonal(math.DVec3.new(1e-8f64, 1e-8f64, 1e-8f64)))
+        let inv = match math.DMat3.try_inverse(adjusted) {
+            .Some(v) => v
+            .None => fail ba_shape.err("a fold in the surface is too sharp to thicken | fix: bevel that fold first")
+        }
+        let shift = math.DMat3.mul_vec3(inv, rhs_planes[idx])
+        if !(math.DVec3.is_finite(shift) && math.DVec3.length(shift) <= 50.0f64) {
+            fail ba_shape.err("a fold in the surface is too sharp to thicken | fix: bevel that fold first")
+        }
+        let p = ba_shape.dv3_from_arr(g.positions[idx])
+        positions[i] = g.positions[idx]
+        let off = math.DVec3.sub(p, math.DVec3.scale(shift, thickness.to_f64()))
+        positions[i + layer] = ba_shape.dv3_to_arr(off)
+        i += 1u64
+    }
+    let layer32 = layer.to_u32()
+    let indices = Vec.with_capacity<[u32; 3]>(tri_total)
+    let inner = ba_shape.Geometry { positions: positions, indices: Vec.with_capacity<[u32; 3]>(faces.len()) }
+    for fi in 0u64..faces.len() {
+        let face = faces[fi]
+        let pa = remap[face[0].to_u64()]
+        let pb = remap[face[1].to_u64()]
+        let pc = remap[face[2].to_u64()]
+        indices.push([pa, pb, pc])
+        inner.indices.push([pa + layer32, pb + layer32, pc + layer32])
+    }
+    let retry = try ba_shape.edges.retessellate(mut inner, normals.view_of())
+    match retry {
+        .Ok(_) => {}
+        .Err(_) => fail ba_shape.err("reduce thickness below the local corner radius to avoid folding an inner wall")
+    }
+    for ki in 0u64..inner.indices.len() {
+        let t = inner.indices[ki]
+        indices.push([t[2], t[1], t[0]])
+    }
+    for ei in 0u64..edge_rows.len() {
+        let row = edge_rows[ei]
+        if row.1.2 == 1u64 {
+            let x = row.1.0
+            let y = row.1.1
+            let pa = remap[x.to_u64()]
+            let pb = remap[y.to_u64()]
+            indices.push([pa, pa + layer32, pb + layer32])
+            indices.push([pa, pb + layer32, pb])
+        }
+    }
+    let out = ba_shape.Geometry { positions: inner.positions.clone(), indices: indices }
+    ba_shape.shape.orient(mut out)
+    ba_shape.shape.require_solid(out, "reduce thickness or remove self-intersections")?
+}

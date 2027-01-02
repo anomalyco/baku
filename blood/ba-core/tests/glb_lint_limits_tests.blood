@@ -1,0 +1,2991 @@
+namespace ba_core.t_glb_lint_limits
+
+// Behavioral tests for glb export/stats, shader limits, lint, store, session,
+// viewport, cam_sidecar, lasso and studio.
+
+priv fn tgl_id(n: u32) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    out[0u64] = (n & 255u32).to_u8()
+    out[1u64] = ((n >> 8u32) & 255u32).to_u8()
+    out[2u64] = ((n >> 16u32) & 255u32).to_u8()
+    out[3u64] = ((n >> 24u32) & 255u32).to_u8()
+    out
+}
+
+priv fn tgl_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn tgl_has_id(ids: Vec<[u8; 16]>, id: [u8; 16]) -> bool {
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ba_scene_graph.id_eq(ids[i], id) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn tgl_has_field(changes: Vec<([u8; 16], str)>, id: [u8; 16], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < changes.len() {
+        if ba_scene_graph.id_eq(changes[i].0, id) && changes[i].1 == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn tgl_opt_f32_eq(v: Option<f32>, want: f32) -> bool {
+    match v {
+        .Some(x) => x == want
+        .None => false
+    }
+}
+
+priv fn tgl_opt_id_eq(v: Option<[u8; 16]>, want: [u8; 16]) -> bool {
+    match v {
+        .Some(x) => ba_scene_graph.id_eq(x, want)
+        .None => false
+    }
+}
+
+priv fn tgl_opt_affine_eq(v: Option<[f32; 12]>, want: [f32; 12]) -> bool {
+    match v {
+        .Some(x) => x == want
+        .None => false
+    }
+}
+
+priv fn tgl_hash_nonzero(h: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if h[i] != 0u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn tgl_tag_eq(raw: [u8], at: u64, tag: [u8]) -> bool {
+    if at + tag.len() > raw.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tag.len() {
+        if raw[at + i] != tag[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tgl_png_sig(bs: [u8]) -> bool {
+    let want: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    if bs.len() < 8u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if bs[i] != want[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tgl_jget(v: std.json.Value, key: str) -> std.json.Value {
+    match ba_core.j_get(v, key) {
+        .Some(x) => x
+        .None => ba_core.j_null()
+    }
+}
+
+priv fn tgl_jat(v: std.json.Value, idx: u64) -> std.json.Value {
+    match ba_core.j_at(v, idx) {
+        .Some(x) => x
+        .None => ba_core.j_null()
+    }
+}
+
+priv fn tgl_jstr(v: std.json.Value, key: str) -> str {
+    match ba_core.j_get_str(v, key) {
+        .Some(x) => x
+        .None => "<missing>"
+    }
+}
+
+priv fn tgl_jnum(v: std.json.Value, key: str) -> f64 {
+    match ba_core.j_get_f64(v, key) {
+        .Some(x) => x
+        .None => 777777.0f64
+    }
+}
+
+priv fn tgl_ju64(v: std.json.Value, key: str) -> u64 {
+    match ba_core.j_get_u64(v, key) {
+        .Some(x) => x
+        .None => 777777u64
+    }
+}
+
+priv fn tgl_jbool(v: std.json.Value, key: str, want: bool) -> bool {
+    match ba_core.j_get_bool(v, key) {
+        .Some(x) => x == want
+        .None => false
+    }
+}
+
+priv fn tgl_jlen(v: std.json.Value, key: str) -> u64 {
+    let arr = ba_core.j_as_vec(tgl_jget(v, key))
+    arr.len()
+}
+
+priv fn tgl_ji64(v: std.json.Value, key: str) -> i64 {
+    match ba_core.j_get_i64(v, key) {
+        .Some(x) => x
+        .None => 777777i64
+    }
+}
+
+priv fn tgl_arr_i64(v: std.json.Value, idx: u64) -> i64 {
+    let arr = ba_core.j_as_vec(v)
+    let item = arr[idx].clone()
+    match item.as_i64() {
+        .Some(x) => x
+        .None => 777777i64
+    }
+}
+
+priv fn tgl_arr_num(v: std.json.Value, idx: u64) -> f64 {
+    let arr = ba_core.j_as_vec(v)
+    let item = arr[idx].clone()
+    match item.as_f64() {
+        .Some(x) => x
+        .None => 777777.0f64
+    }
+}
+
+priv fn tgl_arr_str(v: std.json.Value, idx: u64) -> str {
+    let arr = ba_core.j_as_vec(v)
+    let item = arr[idx].clone()
+    match item.as_str() {
+        .Some(x) => x
+        .None => "<missing>"
+    }
+}
+
+priv fn tgl_arr_has_str(v: std.json.Value, want: str) -> bool {
+    let arr = ba_core.j_as_vec(v)
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let item = arr[i].clone()
+        match item.as_str() {
+            .Some(x) => {
+                if x == want {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn tgl_find_named(list: std.json.Value, name: str) -> std.json.Value {
+    let arr = ba_core.j_as_vec(list)
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let item = arr[i].clone()
+        match ba_core.j_get_str(item, "name") {
+            .Some(n) => {
+                if n == name {
+                    return item
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    ba_core.j_null()
+}
+
+priv fn tgl_find_studio_obj(list: std.json.Value, name: str) -> std.json.Value {
+    let arr = ba_core.j_as_vec(list)
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let item = arr[i].clone()
+        let tr = tgl_jget(item, "transform")
+        if tgl_jstr(tr, "object") == name {
+            return item
+        }
+        i = i + 1u64
+    }
+    ba_core.j_null()
+}
+
+priv fn tgl_temp(prefix: str) -> Result<str, ba_core.Error> needs { std.sys.Env, ba_core.CoreOs } {
+    let full = ba_core.path_join(ba_core.path_temp_dir(), prefix)
+    ba_core.os_mkdtemp(full)
+}
+
+priv fn tgl_fdrop(dir: str) needs { std.sys.Fs } {
+    let _ = ba_core.fs_remove_tree(dir)
+}
+
+priv fn tgl_scene_color_only() -> ba_scene_graph.Scene {
+    let scene = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+    let .Ok(ls) = scene.resources.string("scene_linear") else { assert false; return scene }
+    let .Ok(disp) = scene.resources.string("sRGB") else { assert false; return scene }
+    let .Ok(view) = scene.resources.string("Standard") else { assert false; return scene }
+    scene.color.linear_space = ls
+    scene.color.display = disp
+    scene.color.view = view
+    scene
+}
+
+priv fn tgl_mesh_quad(slot_id: [u8; 16]) -> ba_scene_graph.Mesh {
+    let m = ba_scene_graph.Mesh {}
+    m.positions.push([0.0f32, 0.0f32, 0.0f32])
+    m.positions.push([1.0f32, 0.0f32, 0.0f32])
+    m.positions.push([1.0f32, 1.0f32, 0.0f32])
+    m.positions.push([0.0f32, 1.0f32, 0.0f32])
+    m.normals.push([0.0f32, 0.0f32, 1.0f32])
+    m.normals.push([0.0f32, 0.0f32, 1.0f32])
+    m.normals.push([0.0f32, 0.0f32, 1.0f32])
+    m.normals.push([0.0f32, 0.0f32, 1.0f32])
+    m.indices.push([0u32, 1u32, 2u32])
+    m.indices.push([0u32, 2u32, 3u32])
+    m.uv.push([0.0f32, 0.0f32])
+    m.uv.push([1.0f32, 0.0f32])
+    m.uv.push([1.0f32, 1.0f32])
+    m.uv.push([0.0f32, 0.0f32])
+    m.uv.push([1.0f32, 1.0f32])
+    m.uv.push([0.0f32, 1.0f32])
+    m.tri_material.push(0u32)
+    m.tri_material.push(0u32)
+    m.tri_flags.push(0u8)
+    m.tri_flags.push(0u8)
+    m.slots.push(slot_id)
+    m
+}
+
+priv fn tgl_scene_basic() -> ba_scene_graph.Scene {
+    let scene = tgl_scene_color_only()
+    let mat = tgl_id(10u32)
+    let graph = ba_scene_graph.MaterialGraph.principled([0.2f32, 0.4f32, 0.6f32])
+    scene.materials.insert(ba_scene_graph.id_to_key(mat), move graph)
+    let mesh1 = tgl_id(11u32)
+    let mesh2 = tgl_id(12u32)
+    let m1 = tgl_mesh_quad(mat)
+    let m2 = tgl_mesh_quad(mat)
+    scene.meshes.insert(ba_scene_graph.id_to_key(mesh1), move m1)
+    scene.meshes.insert(ba_scene_graph.id_to_key(mesh2), move m2)
+    let a = tgl_id(1u32)
+    let b = tgl_id(2u32)
+    let .Ok(name_a) = scene.resources.string("CubeA") else { assert false; return scene }
+    let .Ok(name_b) = scene.resources.string("CubeB") else { assert false; return scene }
+    let ea = ba_scene_graph.Entity.new(a)
+    ea.geometry = mesh1
+    ea.name = name_a
+    scene.entities.insert(ba_scene_graph.id_to_key(a), move ea)
+    let eb = ba_scene_graph.Entity.new(b)
+    eb.geometry = mesh2
+    eb.name = name_b
+    eb.transform[3] = 5.0f32
+    scene.entities.insert(ba_scene_graph.id_to_key(b), move eb)
+    let cam_id = tgl_id(3u32)
+    let .Ok(name_cam) = scene.resources.string("CamMain") else { assert false; return scene }
+    let ec = ba_scene_graph.Entity.new(cam_id)
+    ec.name = name_cam
+    scene.entities.insert(ba_scene_graph.id_to_key(cam_id), move ec)
+    let cam = ba_scene_graph.Camera.new()
+    cam.entity = cam_id
+    cam.projection = 1u32
+    cam.fit = 0u32
+    cam.lens_mm = 50.0f32
+    cam.sensor_x_mm = 36.0f32
+    cam.sensor_y_mm = 24.0f32
+    cam.ortho_scale = 2.0f32
+    cam.near = 0.1f32
+    cam.far = 100.0f32
+    cam.focus_m = 10.0f32
+    cam.fstop = 2.8f32
+    cam.aperture_ratio = 1.0f32
+    scene.cameras.insert(ba_scene_graph.id_to_key(cam_id), move cam)
+    let light_id = tgl_id(4u32)
+    let .Ok(name_lamp) = scene.resources.string("LampMain") else { assert false; return scene }
+    let el = ba_scene_graph.Entity.new(light_id)
+    el.name = name_lamp
+    el.transform[11] = 4.0f32
+    scene.entities.insert(ba_scene_graph.id_to_key(light_id), move el)
+    let lamp = ba_scene_graph.Light.new()
+    lamp.entity = light_id
+    lamp.kind = 1u32
+    lamp.rgb = [1.0f32, 0.5f32, 0.25f32]
+    lamp.energy = 100.0f32
+    lamp.radius = 0.1f32
+    scene.lights.insert(ba_scene_graph.id_to_key(light_id), move lamp)
+    scene.render.width = 120u32
+    scene.render.height = 80u32
+    scene.render.aspect = [1.0f32, 1.0f32]
+    scene.render.camera = cam_id
+    scene
+}
+
+priv fn tgl_scene_variant(shift_a: f32, include_b: bool, frame: i32) -> ba_scene_graph.Scene {
+    let scene = tgl_scene_basic()
+    scene.frame = frame
+    let a = tgl_id(1u32)
+    match scene.entities.get_cloned(ba_scene_graph.id_to_key(a)) {
+        .Some(ea) => {
+            ea.transform[3] = shift_a
+            scene.entities.insert(ba_scene_graph.id_to_key(a), move ea)
+        }
+        .None => assert false
+    }
+    if !include_b {
+        let b = tgl_id(2u32)
+        let _ = scene.entities.remove(ba_scene_graph.id_to_key(b))
+    }
+    scene
+}
+
+priv fn tgl_build(scene: ba_scene_graph.Scene) -> Result<ba_scene_graph.Snapshot, ba_core.Error> {
+    ba_core.lift_bsg(scene.build())
+}
+
+priv fn tgl_snapshot_basic() -> Result<ba_scene_graph.Snapshot, ba_core.Error> {
+    tgl_build(tgl_scene_basic())
+}
+
+priv fn tgl_snapshot_variant(shift_a: f32, include_b: bool, frame: i32) -> Result<ba_scene_graph.Snapshot, ba_core.Error> {
+    tgl_build(tgl_scene_variant(shift_a, include_b, frame))
+}
+
+priv fn tgl_scene_material(mat_id: [u8; 16], graph: ba_scene_graph.MaterialGraph) -> ba_scene_graph.Scene {
+    let scene = tgl_scene_color_only()
+    scene.materials.insert(ba_scene_graph.id_to_key(mat_id), graph.clone())
+    let mesh_id = tgl_id(200u32)
+    let m = tgl_mesh_quad(mat_id)
+    scene.meshes.insert(ba_scene_graph.id_to_key(mesh_id), move m)
+    let holder = tgl_id(201u32)
+    let .Ok(hname) = scene.resources.string("Holder") else { assert false; return scene }
+    let e = ba_scene_graph.Entity.new(holder)
+    e.geometry = mesh_id
+    e.name = hname
+    scene.entities.insert(ba_scene_graph.id_to_key(holder), move e)
+    scene
+}
+
+priv fn tgl_snapshot_with_graph(mat_id: [u8; 16], graph: ba_scene_graph.MaterialGraph) -> Result<ba_scene_graph.Snapshot, ba_core.Error> {
+    let scene = tgl_scene_material(mat_id, graph)
+    tgl_build(scene)
+}
+
+priv fn tgl_pbsdf_node() -> ba_scene_graph.ShaderNode {
+    let p = Map.new<str, ba_scene_graph.ShaderValue>()
+    p.insert("base_color", ba_scene_graph.ShaderValue.F3([0.8f32, 0.8f32, 0.8f32]))
+    p.insert("metallic", ba_scene_graph.ShaderValue.F32(0.0f32))
+    p.insert("roughness", ba_scene_graph.ShaderValue.F32(0.5f32))
+    p.insert("ior", ba_scene_graph.ShaderValue.F32(1.5f32))
+    p.insert("alpha", ba_scene_graph.ShaderValue.F32(1.0f32))
+    p.insert("emission_color", ba_scene_graph.ShaderValue.F3([1.0f32, 1.0f32, 1.0f32]))
+    p.insert("emission_strength", ba_scene_graph.ShaderValue.F32(0.0f32))
+    p.insert("transmission", ba_scene_graph.ShaderValue.F32(0.0f32))
+    p.insert("coat", ba_scene_graph.ShaderValue.F32(0.0f32))
+    ba_scene_graph.ShaderNode { ty: "principled_bsdf", params: move p }
+}
+
+priv fn tgl_node(ty: str) -> ba_scene_graph.ShaderNode {
+    ba_scene_graph.ShaderNode {
+        ty: ty.clone()
+        params: Map.new<str, ba_scene_graph.ShaderValue>()
+    }
+}
+
+priv fn tgl_link(src: u32, out: str, dst: u32, inlet: str) -> ba_scene_graph.ShaderLink {
+    ba_scene_graph.ShaderLink {
+        src: src
+        out: out.clone()
+        dst: dst
+        inlet: inlet.clone()
+    }
+}
+
+priv fn tgl_graph_diffuse() -> ba_scene_graph.MaterialGraph {
+    let nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    nodes.push((1u32, tgl_node("diffuse_bsdf")))
+    let links = Vec.new<ba_scene_graph.ShaderLink>()
+    links.push(tgl_link(1u32, "BSDF", 0u32, "surface"))
+    ba_scene_graph.MaterialGraph { nodes: move nodes, links: move links }
+}
+
+priv fn tgl_graph_volume_mix() -> ba_scene_graph.MaterialGraph {
+    let nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    nodes.push((1u32, tgl_pbsdf_node()))
+    nodes.push((2u32, tgl_node("absorption_volume")))
+    let links = Vec.new<ba_scene_graph.ShaderLink>()
+    links.push(tgl_link(1u32, "BSDF", 0u32, "surface"))
+    links.push(tgl_link(2u32, "volume", 0u32, "volume"))
+    ba_scene_graph.MaterialGraph { nodes: move nodes, links: move links }
+}
+
+priv fn tgl_graph_70() -> ba_scene_graph.MaterialGraph {
+    let nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    let p: u32 = 0u32
+    while p < 5u32 {
+        nodes.push((1u32 + p, tgl_pbsdf_node()))
+        p = p + 1u32
+    }
+    let d: u32 = 0u32
+    while d < 10u32 {
+        nodes.push((6u32 + d, tgl_node("diffuse_bsdf")))
+        d = d + 1u32
+    }
+    let add: u32 = 0u32
+    while add < 14u32 {
+        nodes.push((16u32 + add, tgl_node("add_closure")))
+        add = add + 1u32
+    }
+    let links = Vec.new<ba_scene_graph.ShaderLink>()
+    let k: u32 = 0u32
+    while k < 14u32 {
+        let add_id = 16u32 + k
+        let left: u32 = if k == 0u32 { 1u32 } else { 15u32 + k }
+        let right = k + 2u32
+        let left_out: str = if k == 0u32 { "BSDF" } else { "closure" }
+        links.push(tgl_link(left, left_out, add_id, "closure1"))
+        links.push(tgl_link(right, "BSDF", add_id, "closure2"))
+        k = k + 1u32
+    }
+    links.push(tgl_link(29u32, "closure", 0u32, "surface"))
+    ba_scene_graph.MaterialGraph { nodes: move nodes, links: move links }
+}
+
+priv fn tgl_graph_wide(emitters: u32) -> ba_scene_graph.MaterialGraph {
+    let nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    let i: u32 = 0u32
+    while i < emitters {
+        nodes.push((1u32 + i, tgl_node("emission")))
+        i = i + 1u32
+    }
+    let adds = emitters - 1u32
+    let a: u32 = 0u32
+    while a < adds {
+        nodes.push((1u32 + emitters + a, tgl_node("add_closure")))
+        a = a + 1u32
+    }
+    let links = Vec.new<ba_scene_graph.ShaderLink>()
+    let k: u32 = 0u32
+    while k < adds {
+        let add_id = 1u32 + emitters + k
+        let left: u32 = if k == 0u32 { 1u32 } else { emitters + k }
+        let right = k + 2u32
+        let left_out: str = if k == 0u32 { "emission" } else { "closure" }
+        links.push(tgl_link(left, left_out, add_id, "closure1"))
+        links.push(tgl_link(right, "emission", add_id, "closure2"))
+        k = k + 1u32
+    }
+    links.push(tgl_link(emitters + adds, "closure", 0u32, "surface"))
+    ba_scene_graph.MaterialGraph { nodes: move nodes, links: move links }
+}
+
+priv fn tgl_glb_scene() -> ba_scene_graph.Scene {
+    let scene = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+    let mat_id = tgl_id(10u32)
+    let graph = ba_scene_graph.MaterialGraph.principled([0.2f32, 0.4f32, 0.6f32])
+    scene.materials.insert(ba_scene_graph.id_to_key(mat_id), move graph)
+    let mesh_id = tgl_id(2u32)
+    let m = tgl_mesh_quad(mat_id)
+    scene.meshes.insert(ba_scene_graph.id_to_key(mesh_id), move m)
+    let mesh_ent = tgl_id(3u32)
+    let .Ok(cube_name) = scene.resources.string("Cube") else { assert false; return scene }
+    let me = ba_scene_graph.Entity.new(mesh_ent)
+    me.geometry = mesh_id
+    me.name = cube_name
+    me.transform[3] = 1.0f32
+    me.transform[7] = 2.0f32
+    me.transform[11] = 3.0f32
+    scene.entities.insert(ba_scene_graph.id_to_key(mesh_ent), move me)
+    let cam_ent = tgl_id(4u32)
+    let .Ok(cam_name) = scene.resources.string("Cam") else { assert false; return scene }
+    let ce = ba_scene_graph.Entity.new(cam_ent)
+    ce.name = cam_name
+    ce.transform[7] = -10.0f32
+    ce.transform[11] = 5.0f32
+    scene.entities.insert(ba_scene_graph.id_to_key(cam_ent), move ce)
+    let cam = ba_scene_graph.Camera.new()
+    cam.entity = cam_ent
+    cam.projection = 1u32
+    cam.fit = 0u32
+    cam.lens_mm = 50.0f32
+    cam.sensor_x_mm = 36.0f32
+    cam.sensor_y_mm = 24.0f32
+    cam.ortho_scale = 1.0f32
+    cam.near = 0.1f32
+    cam.far = 100.0f32
+    cam.focus_m = 10.0f32
+    cam.fstop = 2.8f32
+    cam.aperture_ratio = 1.0f32
+    scene.cameras.insert(ba_scene_graph.id_to_key(cam_ent), move cam)
+    let light_ent = tgl_id(5u32)
+    let .Ok(lamp_name) = scene.resources.string("Lamp") else { assert false; return scene }
+    let le = ba_scene_graph.Entity.new(light_ent)
+    le.name = lamp_name
+    le.transform[3] = 2.0f32
+    le.transform[7] = 3.0f32
+    le.transform[11] = 4.0f32
+    scene.entities.insert(ba_scene_graph.id_to_key(light_ent), move le)
+    let lamp = ba_scene_graph.Light.new()
+    lamp.entity = light_ent
+    lamp.kind = 1u32
+    lamp.rgb = [1.0f32, 0.5f32, 0.25f32]
+    lamp.energy = 100.0f32
+    lamp.radius = 0.1f32
+    lamp.spot_angle = 1.0f32
+    scene.lights.insert(ba_scene_graph.id_to_key(light_ent), move lamp)
+    scene.render.width = 120u32
+    scene.render.height = 80u32
+    scene.render.aspect = [1.0f32, 1.0f32]
+    scene.render.camera = cam_ent
+    scene.render.samples = 1u32
+    scene
+}
+
+priv fn tgl_glb_notes() -> std.BTreeMap<ba_core.OrdId16, ba_core.glb.MaterialNote> {
+    let notes = std.BTreeMap.new<ba_core.OrdId16, ba_core.glb.MaterialNote>()
+    let note = ba_core.glb.MaterialNote.default()
+    note.name = "Optics"
+    note.base_color_factor = Option<[f32; 4]>.Some([0.25f32, 0.5f32, 0.75f32, 1.0f32])
+    note.metallic_factor = Option<f32>.Some(0.8f32)
+    note.roughness_factor = Option<f32>.Some(0.3f32)
+    note.ior = Option<f32>.Some(1.45f32)
+    note.transmission_factor = Option<f32>.Some(0.6f32)
+    note.volume_thickness_factor = Option<f32>.Some(0.25f32)
+    note.volume_attenuation_distance = Option<f32>.Some(2.0f32)
+    note.volume_attenuation_color = Option<[f32; 3]>.Some([0.9f32, 1.0f32, 0.8f32])
+    note.emissive_factor = Option<[f32; 3]>.Some([1.0f32, 0.5f32, 0.25f32])
+    note.emissive_strength = Option<f32>.Some(4.0f32)
+    notes.insert(ba_core.OrdId16.from_id(tgl_id(10u32)), move note)
+    notes
+}
+
+priv fn tgl_glb_entities() -> std.BTreeMap<ba_core.OrdId16, ba_core.glb.EntityNote> {
+    let entities = std.BTreeMap.new<ba_core.OrdId16, ba_core.glb.EntityNote>()
+    let ln = ba_core.glb.EntityNote.default()
+    ln.light_range = Option<f32>.Some(5.0f32)
+    entities.insert(ba_core.OrdId16.from_id(tgl_id(5u32)), move ln)
+    let mn = ba_core.glb.EntityNote.default()
+    let mnote = ba_core.glb.MeshNote.default()
+    let colors = Vec.with_capacity<[f32; 4]>(6u64)
+    let ci: u32 = 0u32
+    while ci < 6u32 {
+        colors.push([1.0f32, 0.25f32, 0.5f32, 1.0f32])
+        ci = ci + 1u32
+    }
+    mnote.colors.push(move colors)
+    let attr = ba_core.glb.CustomAttributeNote.default()
+    attr.name = "_WEIGHT"
+    attr.width = 1u64
+    let vals = Vec.with_capacity<f32>(6u64)
+    vals.push(0.1f32)
+    vals.push(0.2f32)
+    vals.push(0.3f32)
+    vals.push(0.1f32)
+    vals.push(0.3f32)
+    vals.push(0.4f32)
+    attr.values = move vals
+    mnote.custom.push(move attr)
+    mn.mesh = Option<ba_core.glb.MeshNote>.Some(mnote)
+    entities.insert(ba_core.OrdId16.from_id(tgl_id(3u32)), move mn)
+    entities
+}
+
+priv fn tgl_glb_check(path: str) -> Result<std.json.Value, ba_core.Error> needs { std.sys.Fs } {
+    let raw = ba_core.fs_read(path)?
+    let total = raw.len()
+    let rv = raw.view_of()
+    assert total >= 20u64
+    assert std.bytes.starts_with(rv, b"glTF")
+    assert ba_core.load_u32_le(rv, 4u64) == 2u32
+    assert ba_core.load_u32_le(rv, 8u64).to_u64() == total
+    let json_len = ba_core.load_u32_le(rv, 12u64).to_u64()
+    assert json_len % 4u64 == 0u64
+    assert tgl_tag_eq(rv, 16u64, b"JSON")
+    let json_end = 20u64 + json_len
+    assert json_end + 8u64 <= total
+    let root = ba_core.j_parse_bytes(rv[20u64..json_end])?
+    let asset = tgl_jget(root, "asset")
+    assert tgl_jstr(asset, "version") == "2.0"
+    assert tgl_ju64(root, "scene") == 0u64
+    let bin_len = ba_core.load_u32_le(rv, json_end).to_u64()
+    assert bin_len % 4u64 == 0u64
+    assert tgl_tag_eq(rv, json_end + 4u64, b"BIN\0")
+    assert json_end + 8u64 + bin_len == total
+    let buffers = tgl_jget(root, "buffers")
+    assert ba_core.j_as_vec(buffers).len() == 1u64
+    let b0 = tgl_jat(buffers, 0u64)
+    assert tgl_ju64(b0, "byteLength") == bin_len
+    .Ok(root)
+}
+
+priv fn tgl_counts(
+    positions: [[f32; 3]],
+    indices: [u32],
+) -> (u64, u64, u64, u64, u64) {
+    let s = ba_core.glb.Stats.default()
+    let w = ba_core.glb.Weld.default()
+    s.primitive(mut w, positions, indices)
+    s.node(w)
+    (s.objects, s.vertices, s.triangles, s.degenerate, s.non_manifold)
+}
+
+priv fn tgl_edits1(move op: ba_core.session.Edit) -> Vec<ba_core.session.Edit> {
+    let v = Vec.new<ba_core.session.Edit>()
+    v.push(move op)
+    v
+}
+
+priv fn tgl_edits2(move op1: ba_core.session.Edit, move op2: ba_core.session.Edit) -> Vec<ba_core.session.Edit> {
+    let v = Vec.new<ba_core.session.Edit>()
+    v.push(move op1)
+    v.push(move op2)
+    v
+}
+
+priv fn tgl_commit_res(
+    mut s: ba_core.session.Session,
+    base: u64,
+    actor: str,
+    move ops: Vec<ba_core.session.Edit>,
+) -> Result<ba_core.session.Receipt, ba_core.session.ConflictError> needs { std.sys.Clock } {
+    let req = ba_core.session.CommitRequest {
+        base_revision: base
+        actor_id: actor.clone()
+        ops: move ops
+    }
+    s.commit(req)
+}
+
+priv fn tgl_commit_as_res(
+    mut s: ba_core.session.Session,
+    base: u64,
+    actor: str,
+    role: ba_scene_graph.ActorRole,
+    move ops: Vec<ba_core.session.Edit>,
+) -> Result<ba_core.session.Receipt, ba_core.session.ConflictError> needs { std.sys.Clock } {
+    let req = ba_core.session.CommitRequest {
+        base_revision: base
+        actor_id: actor.clone()
+        ops: move ops
+    }
+    s.commit_as(req, role)
+}
+
+priv fn tgl_conflict_cause(e: ba_core.session.ConflictError) -> str {
+    match e.cause {
+        .StaleBase => "StaleBase"
+        .DeletedIdReuse => "DeletedIdReuse"
+        .Invalid(reason) => "Invalid:${reason}"
+        .RevisionExhausted => "RevisionExhausted"
+    }
+}
+
+priv fn tgl_entity(snap: ba_scene_graph.Snapshot, id: [u8; 16]) -> ba_scene_graph.Entity {
+    match snap.entity(id) {
+        .Some(e) => e
+        .None => {
+            assert false
+            ba_scene_graph.Entity.new(id)
+        }
+    }
+}
+
+priv fn tgl_entity_name(snap: ba_scene_graph.Snapshot, id: [u8; 16]) -> Result<str, ba_core.Error> {
+    let e = tgl_entity(snap, id)
+    let bs = match snap.bytes(e.name) {
+        .Some(v) => v
+        .None => return .Err(ba_core.err("missing entity name slab"))
+    }
+    ba_core.scene.decode_string(bs.view_of(), "entity name")
+}
+
+priv fn tgl_frame(rev: u64, samples: u32, w: u32, h: u32, seed: u8) -> ba_core.cycles_live.LiveFrame {
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let rgba = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        rgba.push(((i * 7u64 + seed.to_u64() * 13u64) % 256u64).to_u8())
+        i = i + 1u64
+    }
+    ba_core.cycles_live.LiveFrame {
+        revision: rev
+        samples_done: samples
+        width: w
+        height: h
+        elapsed_ms: 12.5f64
+        rgba8: move rgba
+        linear: Vec.new<[f32; 4]>()
+    }
+}
+
+priv fn tgl_snapshot_cam(projection: u32, ortho_scale: f32, w: u32, h: u32, loc: [f32; 3]) -> Result<ba_scene_graph.Snapshot, ba_core.Error> {
+    let scene = tgl_scene_color_only()
+    let cam_id = tgl_id(3u32)
+    let .Ok(nm) = scene.resources.string("HeroCam") else { assert false; return .Err(ba_core.err("camera name")) }
+    let e = ba_scene_graph.Entity.new(cam_id)
+    e.name = nm
+    e.transform[3] = loc[0u64]
+    e.transform[7] = loc[1u64]
+    e.transform[11] = loc[2u64]
+    scene.entities.insert(ba_scene_graph.id_to_key(cam_id), move e)
+    let cam = ba_scene_graph.Camera.new()
+    cam.entity = cam_id
+    cam.projection = projection
+    cam.fit = 0u32
+    cam.lens_mm = 50.0f32
+    cam.sensor_x_mm = 36.0f32
+    cam.sensor_y_mm = 24.0f32
+    cam.ortho_scale = ortho_scale
+    cam.near = 0.1f32
+    cam.far = 100.0f32
+    cam.focus_m = 10.0f32
+    cam.fstop = 2.8f32
+    cam.aperture_ratio = 1.0f32
+    scene.cameras.insert(ba_scene_graph.id_to_key(cam_id), move cam)
+    scene.render.width = w
+    scene.render.height = h
+    scene.render.aspect = [1.0f32, 1.0f32]
+    scene.render.camera = cam_id
+    tgl_build(scene)
+}
+
+priv fn tgl_wgeo(
+    positions: [[f32; 3]],
+    face_offsets: [i32],
+    corners: [i32],
+    uvs: [[f32; 2]],
+    mats: [i32],
+) -> ba_blend.WriterGeometry {
+    let g = ba_blend.WriterGeometry.default()
+    let p: u64 = 0u64
+    while p < positions.len() {
+        g.positions.push(positions[p])
+        p = p + 1u64
+    }
+    let fo: u64 = 0u64
+    while fo < face_offsets.len() {
+        g.face_offsets.push(face_offsets[fo])
+        fo = fo + 1u64
+    }
+    let c: u64 = 0u64
+    while c < corners.len() {
+        g.corner_verts.push(corners[c])
+        c = c + 1u64
+    }
+    let u: u64 = 0u64
+    while u < uvs.len() {
+        g.uvs.push(uvs[u])
+        u = u + 1u64
+    }
+    let m: u64 = 0u64
+    while m < mats.len() {
+        g.material_indices.push(mats[m])
+        m = m + 1u64
+    }
+    g
+}
+
+priv fn tgl_writer_scene_one(move geo: ba_blend.WriterGeometry) -> ba_blend.WriterScene {
+    let scene = ba_blend.WriterScene.default()
+    let mat = ba_blend.WriterShader.default()
+    mat.name = "LintMat"
+    scene.materials.push(mat)
+    let obj = ba_blend.WriterMeshObject.default()
+    obj.name = "Quad"
+    obj.geometry = move geo
+    scene.meshes.push(obj)
+    scene
+}
+
+priv fn tgl_writer_scene_two(move geo_a: ba_blend.WriterGeometry, move geo_b: ba_blend.WriterGeometry) -> ba_blend.WriterScene {
+    let scene = ba_blend.WriterScene.default()
+    let mat = ba_blend.WriterShader.default()
+    mat.name = "LintMat"
+    scene.materials.push(mat)
+    let oa = ba_blend.WriterMeshObject.default()
+    oa.name = "NearA"
+    oa.geometry = move geo_a
+    scene.meshes.push(oa)
+    let ob = ba_blend.WriterMeshObject.default()
+    ob.name = "NearB"
+    ob.geometry = move geo_b
+    scene.meshes.push(ob)
+    scene
+}
+
+priv fn tgl_write_blend(dir: str, name: str, scene: ba_blend.WriterScene) -> Result<str, ba_core.Error> needs { std.sys.Fs } {
+    let bytes = ba_core.lift_blend(ba_blend.WriterScene.encode(scene, ba_blend.Compression.Raw))?
+    let path = ba_core.path_join(dir, name)
+    ba_core.fs_write(path, bytes.view_of())?
+    .Ok(path)
+}
+
+priv fn tgl_lint_opts() -> std.json.Value {
+    ba_core.j_obj_empty()
+}
+
+priv fn tgl_option_str(key: str, val: str) -> std.json.Value {
+    let v = ba_core.j_obj_empty()
+    ba_core.j_set(mut v, key, ba_core.j_str(val))
+    v
+}
+
+priv fn tgl_option_bool(key: str, val: bool) -> std.json.Value {
+    let v = ba_core.j_obj_empty()
+    ba_core.j_set(mut v, key, ba_core.j_bool(val))
+    v
+}
+
+priv fn tgl_studio_scene(tri_x: f32) -> ba_blend.WriterScene {
+    let scene = ba_blend.WriterScene.default()
+    let mat = ba_blend.WriterShader.default()
+    mat.name = "StudioMat"
+    mat.base_color = [0.2f32, 0.4f32, 0.6f32, 1.0f32]
+    mat.roughness = 0.3f32
+    mat.metallic = 0.7f32
+    mat.emission_color = [1.0f32, 0.5f32, 0.25f32]
+    mat.emission_strength = 2.5f32
+    mat.transmission = 0.2f32
+    mat.bump_strength = 0.15f32
+    mat.noise_scale = 7.5f32
+    scene.materials.push(mat)
+    let geo = ba_blend.WriterGeometry.default()
+    geo.positions.push([tri_x, 0.0f32, 0.0f32])
+    geo.positions.push([tri_x + 1.0f32, 0.0f32, 0.0f32])
+    geo.positions.push([tri_x + 1.0f32, 1.0f32, 0.0f32])
+    geo.positions.push([tri_x, 1.0f32, 0.0f32])
+    geo.face_offsets.push(0i32)
+    geo.face_offsets.push(3i32)
+    geo.face_offsets.push(6i32)
+    geo.corner_verts.push(0i32)
+    geo.corner_verts.push(1i32)
+    geo.corner_verts.push(2i32)
+    geo.corner_verts.push(0i32)
+    geo.corner_verts.push(2i32)
+    geo.corner_verts.push(3i32)
+    geo.uvs.push([0.0f32, 0.0f32])
+    geo.uvs.push([1.0f32, 0.0f32])
+    geo.uvs.push([1.0f32, 1.0f32])
+    geo.uvs.push([0.0f32, 0.0f32])
+    geo.uvs.push([1.0f32, 1.0f32])
+    geo.uvs.push([0.0f32, 1.0f32])
+    geo.material_indices.push(0i32)
+    geo.material_indices.push(0i32)
+    let obj = ba_blend.WriterMeshObject.default()
+    obj.name = "Tri"
+    obj.geometry = move geo
+    scene.meshes.push(obj)
+    scene
+}
+
+// ------------------------------- glb tests -------------------------------
+
+priv fn tgl_run_glb_export() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let dir = tgl_temp("tgl-glb-exp-")?
+    let path = ba_core.path_join(dir, "scene.glb")
+    let scene = tgl_glb_scene()
+    let notes = tgl_glb_notes()
+    let entities = tgl_glb_entities()
+    let options = ba_core.glb.ExportOptions.default()
+    let report = ba_core.glb.export_with(scene, path, true, move notes, move entities, move options)?
+    let root = tgl_glb_check(path)?
+    let raw = ba_core.fs_read(path)?
+    assert tgl_jstr(report, "path") == path
+    assert tgl_ju64(report, "bytes") == raw.len()
+    assert tgl_ju64(report, "objects") == 1u64
+    assert tgl_ju64(report, "vertices") == 4u64
+    assert tgl_ju64(report, "triangles") == 2u64
+    assert tgl_ju64(report, "degenerate_tris") == 0u64
+    assert tgl_ju64(report, "non_manifold_edges") == 4u64
+    let bounds = tgl_jget(report, "bounds_yup")
+    let bmin = tgl_jget(bounds, "min")
+    let bmax = tgl_jget(bounds, "max")
+    let bsize = tgl_jget(bounds, "size")
+    assert tgl_close(tgl_arr_num(bmin, 0u64), 1.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bmin, 1u64), 3.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bmin, 2u64), -3.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bmax, 0u64), 2.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bmax, 1u64), 3.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bmax, 2u64), -2.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bsize, 0u64), 1.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bsize, 1u64), 0.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bsize, 2u64), 1.0f64, 1e-5f64)
+    assert tgl_jlen(root, "meshes") == 1u64
+    assert tgl_jlen(root, "accessors") == 6u64
+    assert tgl_jlen(root, "bufferViews") == 6u64
+    assert tgl_jlen(root, "materials") == 1u64
+    assert tgl_jlen(root, "cameras") == 1u64
+    assert tgl_jlen(root, "nodes") == 3u64
+    let scenes = tgl_jget(root, "scenes")
+    assert ba_core.j_as_vec(scenes).len() == 1u64
+    let scene0 = tgl_jat(scenes, 0u64)
+    assert tgl_jlen(scene0, "nodes") == 3u64
+    let views = tgl_jget(root, "bufferViews")
+    let v0 = tgl_jat(views, 0u64)
+    let v1 = tgl_jat(views, 1u64)
+    let v2 = tgl_jat(views, 2u64)
+    let v3 = tgl_jat(views, 3u64)
+    let v4 = tgl_jat(views, 4u64)
+    let v5 = tgl_jat(views, 5u64)
+    assert tgl_ju64(v0, "byteOffset") == 0u64 && tgl_ju64(v0, "byteLength") == 48u64
+    assert tgl_ju64(v1, "byteOffset") == 48u64 && tgl_ju64(v1, "byteLength") == 48u64
+    assert tgl_ju64(v2, "byteOffset") == 96u64 && tgl_ju64(v2, "byteLength") == 32u64
+    assert tgl_ju64(v3, "byteOffset") == 128u64 && tgl_ju64(v3, "byteLength") == 64u64
+    assert tgl_ju64(v4, "byteOffset") == 192u64 && tgl_ju64(v4, "byteLength") == 16u64
+    assert tgl_ju64(v5, "byteOffset") == 208u64 && tgl_ju64(v5, "byteLength") == 24u64
+    assert tgl_ju64(v0, "target") == 34962u64
+    assert tgl_ju64(v5, "target") == 34963u64
+    let b0 = tgl_jat(tgl_jget(root, "buffers"), 0u64)
+    assert tgl_ju64(b0, "byteLength") == 232u64
+    let meshes = tgl_jget(root, "meshes")
+    let mesh0 = tgl_jat(meshes, 0u64)
+    assert tgl_jlen(mesh0, "primitives") == 1u64
+    let prim = tgl_jat(tgl_jget(mesh0, "primitives"), 0u64)
+    let attrs = tgl_jget(prim, "attributes")
+    assert ba_core.j_has(attrs, "POSITION")
+    assert ba_core.j_has(attrs, "NORMAL")
+    assert ba_core.j_has(attrs, "TEXCOORD_0")
+    assert ba_core.j_has(attrs, "COLOR_0")
+    assert ba_core.j_has(attrs, "_WEIGHT")
+    assert tgl_ju64(prim, "material") == 0u64
+    let accessors = tgl_jget(root, "accessors")
+    let apos = tgl_jat(accessors, tgl_ju64(attrs, "POSITION"))
+    assert tgl_jstr(apos, "type") == "VEC3"
+    assert tgl_ju64(apos, "componentType") == 5126u64
+    assert tgl_ju64(apos, "count") == 4u64
+    let abmin = tgl_jget(apos, "min")
+    let abmax = tgl_jget(apos, "max")
+    assert tgl_close(tgl_arr_num(abmin, 0u64), 1.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(abmin, 2u64), -3.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(abmax, 0u64), 2.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(abmax, 2u64), -2.0f64, 1e-5f64)
+    let anorm = tgl_jat(accessors, tgl_ju64(attrs, "NORMAL"))
+    assert tgl_ju64(anorm, "count") == 4u64
+    let auv = tgl_jat(accessors, tgl_ju64(attrs, "TEXCOORD_0"))
+    assert tgl_jstr(auv, "type") == "VEC2" && tgl_ju64(auv, "count") == 4u64
+    let acol = tgl_jat(accessors, tgl_ju64(attrs, "COLOR_0"))
+    assert tgl_jstr(acol, "type") == "VEC4" && tgl_ju64(acol, "count") == 4u64
+    let acus = tgl_jat(accessors, tgl_ju64(attrs, "_WEIGHT"))
+    assert tgl_jstr(acus, "type") == "SCALAR" && tgl_ju64(acus, "count") == 4u64
+    let aidx = tgl_jat(accessors, tgl_ju64(prim, "indices"))
+    assert tgl_jstr(aidx, "type") == "SCALAR"
+    assert tgl_ju64(aidx, "componentType") == 5125u64
+    assert tgl_ju64(aidx, "count") == 6u64
+    let mat0 = tgl_jat(tgl_jget(root, "materials"), 0u64)
+    let pbr = tgl_jget(mat0, "pbrMetallicRoughness")
+    assert tgl_close(tgl_jnum(pbr, "metallicFactor"), 0.8f64, 1e-5f64)
+    assert tgl_close(tgl_jnum(pbr, "roughnessFactor"), 0.3f64, 1e-5f64)
+    let bcf = tgl_jget(pbr, "baseColorFactor")
+    assert tgl_close(tgl_arr_num(bcf, 0u64), 0.25f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bcf, 1u64), 0.5f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bcf, 2u64), 0.75f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bcf, 3u64), 1.0f64, 1e-5f64)
+    let mext = tgl_jget(mat0, "extensions")
+    assert tgl_close(tgl_jnum(tgl_jget(mext, "KHR_materials_ior"), "ior"), 1.45f64, 1e-5f64)
+    assert tgl_close(tgl_jnum(tgl_jget(mext, "KHR_materials_transmission"), "transmissionFactor"), 0.6f64, 1e-5f64)
+    let vol = tgl_jget(mext, "KHR_materials_volume")
+    assert tgl_close(tgl_jnum(vol, "thicknessFactor"), 0.25f64, 1e-5f64)
+    assert tgl_close(tgl_jnum(vol, "attenuationDistance"), 2.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(tgl_jget(vol, "attenuationColor"), 0u64), 0.9f64, 1e-5f64)
+    assert tgl_close(tgl_jnum(tgl_jget(mext, "KHR_materials_emissive_strength"), "emissiveStrength"), 4.0f64, 1e-5f64)
+    let emf = tgl_jget(mat0, "emissiveFactor")
+    assert tgl_close(tgl_arr_num(emf, 0u64), 1.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(emf, 1u64), 0.5f64, 1e-5f64)
+    let used = tgl_jget(root, "extensionsUsed")
+    assert tgl_arr_has_str(used, "KHR_materials_ior")
+    assert tgl_arr_has_str(used, "KHR_materials_transmission")
+    assert tgl_arr_has_str(used, "KHR_materials_volume")
+    assert tgl_arr_has_str(used, "KHR_lights_punctual")
+    let nodes = tgl_jget(root, "nodes")
+    let cam_node = tgl_find_named(nodes, "Cam")
+    assert !cam_node.is_null()
+    let ct = tgl_jget(cam_node, "translation")
+    assert tgl_close(tgl_arr_num(ct, 0u64), 0.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(ct, 1u64), 5.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(ct, 2u64), 10.0f64, 1e-5f64)
+    assert tgl_ju64(cam_node, "camera") == 0u64
+    let cam0 = tgl_jat(tgl_jget(root, "cameras"), 0u64)
+    assert tgl_jstr(cam0, "type") == "perspective"
+    let persp = tgl_jget(cam0, "perspective")
+    assert tgl_close(tgl_jnum(persp, "aspectRatio"), 1.5f64, 1e-6f64)
+    let yfov_want = (2.0f64 * std.f64.atan(0.24f64)).to_f32()
+    assert tgl_close(tgl_jnum(persp, "yfov"), yfov_want.to_f64(), 1e-5f64)
+    assert tgl_close(tgl_jnum(persp, "znear"), 0.1f64, 1e-6f64)
+    assert tgl_close(tgl_jnum(persp, "zfar"), 100.0f64, 1e-6f64)
+    let lamp_node = tgl_find_named(nodes, "Lamp")
+    assert !lamp_node.is_null()
+    let lt = tgl_jget(lamp_node, "translation")
+    assert tgl_close(tgl_arr_num(lt, 0u64), 2.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(lt, 1u64), 4.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(lt, 2u64), -3.0f64, 1e-5f64)
+    let lamp_ext = tgl_jget(lamp_node, "extensions")
+    assert tgl_ju64(tgl_jget(lamp_ext, "KHR_lights_punctual"), "light") == 0u64
+    let root_ext = tgl_jget(root, "extensions")
+    let lights = tgl_jget(tgl_jget(root_ext, "KHR_lights_punctual"), "lights")
+    assert ba_core.j_as_vec(lights).len() == 1u64
+    let light0 = tgl_jat(lights, 0u64)
+    assert tgl_jstr(light0, "type") == "point"
+    let lcol = tgl_jget(light0, "color")
+    assert tgl_close(tgl_arr_num(lcol, 0u64), 1.0f64, 1e-6f64)
+    assert tgl_close(tgl_arr_num(lcol, 1u64), 0.5f64, 1e-6f64)
+    assert tgl_close(tgl_arr_num(lcol, 2u64), 0.25f64, 1e-6f64)
+    let intensity_want = 100.0f64 * 683.0f64 / (4.0f64 * std.f64.PI)
+    assert tgl_close(tgl_jnum(light0, "intensity"), intensity_want, 1e-4f64)
+    assert tgl_close(tgl_jnum(light0, "range"), 5.0f64, 1e-5f64)
+    tgl_fdrop(dir)
+    .Ok(())
+}
+
+priv fn tgl_run_glb_overwrite() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let dir = tgl_temp("tgl-glb-ow-")?
+    let path = ba_core.path_join(dir, "scene.glb")
+    let scene = tgl_glb_scene()
+    let _ = ba_core.glb.export(scene, path, true)?
+    let before = ba_core.fs_read(path)?
+    let scene2 = tgl_glb_scene()
+    let refused = match ba_core.glb.export(scene2, path, false) {
+        .Err(_) => true
+        .Ok(_) => false
+    }
+    assert refused
+    let after = ba_core.fs_read(path)?
+    assert ba_core.bytes_eq(before.view_of(), after.view_of())
+    let replaced = match ba_core.glb.export(scene2, path, true) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    assert replaced
+    let root = tgl_glb_check(path)?
+    assert tgl_jlen(root, "meshes") == 1u64
+    let path2 = ba_core.path_join(dir, "written.glb")
+    ba_core.glb.write(scene2, path2)?
+    let root2 = tgl_glb_check(path2)?
+    assert tgl_jlen(root2, "meshes") == 1u64
+    tgl_fdrop(dir)
+    .Ok(())
+}
+
+priv fn tgl_run_glb_options() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let dir = tgl_temp("tgl-glb-opt-")?
+    let path = ba_core.path_join(dir, "filtered.glb")
+    let opts = ba_core.glb.ExportOptions.default()
+    opts.y_up = false
+    opts.texcoords = false
+    opts.normals = false
+    opts.materials = false
+    opts.cameras = false
+    opts.lights = false
+    let notes = std.BTreeMap.new<ba_core.OrdId16, ba_core.glb.MaterialNote>()
+    let entities = std.BTreeMap.new<ba_core.OrdId16, ba_core.glb.EntityNote>()
+    let _ = ba_core.glb.export_with(tgl_glb_scene(), path, true, move notes, move entities, move opts)?
+    let root = tgl_glb_check(path)?
+    assert tgl_jlen(root, "nodes") == 1u64
+    assert !ba_core.j_has(root, "cameras")
+    assert !ba_core.j_has(root, "materials")
+    assert !ba_core.j_has(root, "extensions")
+    let mesh0 = tgl_jat(tgl_jget(root, "meshes"), 0u64)
+    let prim = tgl_jat(tgl_jget(mesh0, "primitives"), 0u64)
+    let attrs = tgl_jget(prim, "attributes")
+    assert ba_core.j_has(attrs, "POSITION")
+    assert !ba_core.j_has(attrs, "NORMAL")
+    assert !ba_core.j_has(attrs, "TEXCOORD_0")
+    assert !ba_core.j_has(prim, "material")
+    assert tgl_jlen(root, "accessors") == 2u64
+    let accessors = tgl_jget(root, "accessors")
+    let apos = tgl_jat(accessors, tgl_ju64(attrs, "POSITION"))
+    let pmin = tgl_jget(apos, "min")
+    let pmax = tgl_jget(apos, "max")
+    assert tgl_close(tgl_arr_num(pmin, 0u64), 1.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(pmin, 1u64), 2.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(pmin, 2u64), 3.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(pmax, 0u64), 2.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(pmax, 1u64), 3.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(pmax, 2u64), 3.0f64, 1e-5f64)
+    let path_t = ba_core.path_join(dir, "tangents.glb")
+    let opts2 = ba_core.glb.ExportOptions.default()
+    opts2.tangents = true
+    let notes2 = std.BTreeMap.new<ba_core.OrdId16, ba_core.glb.MaterialNote>()
+    let entities2 = std.BTreeMap.new<ba_core.OrdId16, ba_core.glb.EntityNote>()
+    let _ = ba_core.glb.export_with(tgl_glb_scene(), path_t, true, move notes2, move entities2, move opts2)?
+    let root2 = tgl_glb_check(path_t)?
+    let mesh_t = tgl_jat(tgl_jget(root2, "meshes"), 0u64)
+    let prim_t = tgl_jat(tgl_jget(mesh_t, "primitives"), 0u64)
+    let attrs_t = tgl_jget(prim_t, "attributes")
+    assert ba_core.j_has(attrs_t, "TANGENT")
+    let acc_t = tgl_jat(tgl_jget(root2, "accessors"), tgl_ju64(attrs_t, "TANGENT"))
+    assert tgl_jstr(acc_t, "type") == "VEC4"
+    assert tgl_ju64(acc_t, "count") == 4u64
+    let bv_t = tgl_jat(tgl_jget(root2, "bufferViews"), tgl_ju64(acc_t, "bufferView"))
+    let off_t = tgl_ju64(bv_t, "byteOffset")
+    let raw = ba_core.fs_read(path_t)?
+    let rv = raw.view_of()
+    let json_len = ba_core.load_u32_le(rv, 12u64).to_u64()
+    let base = 20u64 + json_len + 8u64 + off_t
+    let vi: u64 = 0u64
+    while vi < 4u64 {
+        let at = base + vi * 16u64
+        let tx = ba_core.load_f32_le(rv, at).to_f64()
+        let ty = ba_core.load_f32_le(rv, at + 4u64).to_f64()
+        let tz = ba_core.load_f32_le(rv, at + 8u64).to_f64()
+        let tw = ba_core.load_f32_le(rv, at + 12u64).to_f64()
+        let tlen = std.f64.sqrt(tx * tx + ty * ty + tz * tz)
+        assert tgl_close(tlen, 1.0f64, 1e-4f64)
+        assert tgl_close(std.f64.abs(tw), 1.0f64, 1e-4f64)
+        assert std.f64.abs(ty) < 1e-4f64
+        vi = vi + 1u64
+    }
+    tgl_fdrop(dir)
+    .Ok(())
+}
+
+priv fn tgl_run_glb_stats() -> Result<(), ba_core.Error> {
+    let p_tri: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]]
+    let i_tri: [u32; 3] = [0u32, 1u32, 2u32]
+    let r1 = tgl_counts(p_tri, i_tri)
+    assert r1.0 == 1u64 && r1.1 == 3u64 && r1.2 == 1u64 && r1.3 == 0u64 && r1.4 == 3u64
+    let p_quad: [[f32; 3]; 4] = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]]
+    let i_quad: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    let r2 = tgl_counts(p_quad, i_quad)
+    assert r2.1 == 4u64 && r2.2 == 2u64 && r2.3 == 0u64 && r2.4 == 4u64
+    let p_seam: [[f32; 3]; 6] = [
+        [0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 0.0f32],
+    ]
+    let i_seam: [u32; 6] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]
+    let r3 = tgl_counts(p_seam, i_seam)
+    assert r3.1 == 6u64 && r3.2 == 2u64 && r3.3 == 0u64 && r3.4 == 4u64
+    let p_fan: [[f32; 3]; 5] = [
+        [0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, -1.0f32, 0.0f32], [1.0f32, -1.0f32, 0.0f32],
+    ]
+    let i_fan: [u32; 9] = [0u32, 1u32, 2u32, 0u32, 1u32, 3u32, 0u32, 1u32, 4u32]
+    let r4 = tgl_counts(p_fan, i_fan)
+    assert r4.1 == 5u64 && r4.2 == 3u64 && r4.3 == 0u64 && r4.4 == 7u64
+    let p_col: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [2.0f32, 0.0f32, 0.0f32]]
+    let r5 = tgl_counts(p_col, i_tri)
+    assert r5.2 == 1u64 && r5.3 == 1u64 && r5.4 == 3u64
+    let p_coll: [[f32; 3]; 2] = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32]]
+    let i_coll: [u32; 3] = [0u32, 0u32, 1u32]
+    let r6 = tgl_counts(p_coll, i_coll)
+    assert r6.1 == 2u64 && r6.2 == 1u64 && r6.3 == 1u64 && r6.4 == 1u64
+    let s = ba_core.glb.Stats.default()
+    let w = ba_core.glb.Weld.default()
+    let pa: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]]
+    let pb: [[f32; 3]; 3] = [[1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [1.0f32, 1.0f32, 0.0f32]]
+    s.primitive(mut w, pa, i_tri)
+    s.primitive(mut w, pb, i_tri)
+    s.node(w)
+    assert s.objects == 1u64 && s.vertices == 6u64 && s.triangles == 2u64 && s.non_manifold == 4u64
+    .Ok(())
+}
+
+priv fn tgl_run_glb_stats_report() -> Result<(), ba_core.Error> {
+    let st = ba_core.glb.Stats.default()
+    st.objects = 2u64
+    st.vertices = 8u64
+    st.triangles = 4u64
+    st.degenerate = 1u64
+    st.non_manifold = 2u64
+    st.min = math.Vec3.new(-1.0f32, 2.0f32, -3.0f32)
+    st.max = math.Vec3.new(4.0f32, 5.0f32, 6.0f32)
+    let rep = ba_core.glb.Stats.report(st, "x.glb", 1234u64)
+    assert tgl_jstr(rep, "path") == "x.glb"
+    assert tgl_ju64(rep, "bytes") == 1234u64
+    assert tgl_ju64(rep, "objects") == 2u64
+    assert tgl_ju64(rep, "vertices") == 8u64
+    assert tgl_ju64(rep, "triangles") == 4u64
+    assert tgl_ju64(rep, "degenerate_tris") == 1u64
+    assert tgl_ju64(rep, "non_manifold_edges") == 2u64
+    let bounds = tgl_jget(rep, "bounds_yup")
+    let bmin = tgl_jget(bounds, "min")
+    let bmax = tgl_jget(bounds, "max")
+    let bsize = tgl_jget(bounds, "size")
+    assert tgl_close(tgl_arr_num(bmin, 0u64), -1.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bmin, 1u64), 2.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bmin, 2u64), -3.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bmax, 0u64), 4.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bmax, 1u64), 5.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bmax, 2u64), 6.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bsize, 0u64), 5.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bsize, 1u64), 3.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bsize, 2u64), 9.0f64, 1e-5f64)
+    .Ok(())
+}
+
+// -------------------------- shader_limits tests --------------------------
+
+priv fn tgl_run_closure_counts() -> Result<(), ba_core.Error> {
+    let m1 = tgl_id(300u32)
+    let g1 = tgl_graph_diffuse()
+    let s1 = tgl_snapshot_with_graph(m1, g1)?
+    let c1 = ba_core.shader_limits.closure_counts(s1, g1)
+    assert c1.surface == 1u32 && c1.volume == 0u32 && c1.total == 1u32 && c1.cycles_main == 1u32
+    assert ba_core.shader_limits.graph_closure_count(s1, g1) == 1u32
+    assert ba_core.shader_limits.graph_stack_slots(g1) == 0u64
+    let m2 = tgl_id(301u32)
+    let g2 = ba_scene_graph.MaterialGraph.principled([0.2f32, 0.4f32, 0.6f32])
+    let s2 = tgl_snapshot_with_graph(m2, g2)?
+    let c2 = ba_core.shader_limits.closure_counts(s2, g2)
+    assert c2.surface == 12u32 && c2.volume == 0u32 && c2.total == 12u32 && c2.cycles_main == 12u32
+    assert ba_core.shader_limits.graph_closure_count(s2, g2) == 12u32
+    assert ba_core.shader_limits.graph_stack_slots(g2) == 0u64
+    let m3 = tgl_id(302u32)
+    let g3 = tgl_graph_volume_mix()
+    let s3 = tgl_snapshot_with_graph(m3, g3)?
+    let c3 = ba_core.shader_limits.closure_counts(s3, g3)
+    assert c3.surface == 12u32 && c3.volume == 32u32 && c3.total == 44u32 && c3.cycles_main == 32u32
+    assert ba_core.shader_limits.graph_stack_slots(g3) == 0u64
+    .Ok(())
+}
+
+priv fn tgl_run_closure70() -> Result<(), ba_core.Error> {
+    let mat = tgl_id(310u32)
+    let g = tgl_graph_70()
+    let snap = tgl_snapshot_with_graph(mat, g)?
+    let c = ba_core.shader_limits.closure_counts(snap, g)
+    assert c.surface == 70u32 && c.volume == 0u32 && c.total == 70u32 && c.cycles_main == 70u32
+    assert ba_core.shader_limits.graph_closure_count(snap, g) == 70u32
+    assert ba_core.shader_limits.graph_stack_slots(g) == 28u64
+    .Ok(())
+}
+
+priv fn tgl_run_wide_stack() -> Result<(), ba_core.Error> {
+    let mat = tgl_id(311u32)
+    let g = tgl_graph_wide(300u32)
+    let snap = tgl_snapshot_with_graph(mat, g)?
+    assert ba_core.shader_limits.graph_closure_count(snap, g) == 300u32
+    let c = ba_core.shader_limits.closure_counts(snap, g)
+    assert c.surface == 300u32 && c.volume == 0u32 && c.total == 300u32
+    let slots = ba_core.shader_limits.graph_stack_slots(g)
+    assert slots == 598u64 && slots > 255u64
+    .Ok(())
+}
+
+priv fn tgl_names_map(mat_id: [u8; 16], name: str) -> Map<ba_scene_graph.IdKey16, str> {
+    let names = Map.new<ba_scene_graph.IdKey16, str>()
+    names.insert(ba_scene_graph.id_to_key(mat_id), name.clone())
+    names
+}
+
+priv fn tgl_run_notices() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ba_core.CoreOs } {
+    let mat = tgl_id(320u32)
+    let g = tgl_graph_70()
+    let snap = tgl_snapshot_with_graph(mat, g)?
+    let n = ba_core.shader_limits.Notices {}
+    assert n.is_empty()
+    n.read("hello world\nno limits here\n")
+    assert n.is_empty()
+    n.read("noise\nMaximum number of closures exceeded: 75 > 64\nmore\nMaximum number of closures exceeded: 82 > 64\n")
+    assert !n.is_empty()
+    let l1 = ba_core.shader_limits.Ledger {}
+    l1.observe(n, "worker", snap)
+    let names = tgl_names_map(mat, "Glass")
+    let ws = l1.take_warnings({ => names.clone() })
+    assert ws.len() == 1u64
+    let text = ws[0u64].clone()
+    assert std.text.contains(text, "82 > 64")
+    assert std.text.contains(text, "most likely material 'Glass'")
+    let low = ba_core.shader_limits.Notices {}
+    low.read("Maximum number of closures exceeded: 70 > 64")
+    let n2 = ba_core.shader_limits.Notices {}
+    n2.read("Maximum number of closures exceeded: 80 > 64")
+    n2.merge(low)
+    let l2 = ba_core.shader_limits.Ledger {}
+    l2.observe(n2, "worker", snap)
+    let ws2 = l2.take_warnings({ => names.clone() })
+    assert ws2.len() == 1u64
+    let t2 = ws2[0u64].clone()
+    assert std.text.contains(t2, "80 > 64")
+    let high = ba_core.shader_limits.Notices {}
+    high.read("Maximum number of closures exceeded: 90 > 64")
+    n2.merge(high)
+    let l3 = ba_core.shader_limits.Ledger {}
+    l3.observe(n2, "worker", snap)
+    let ws3 = l3.take_warnings({ => names.clone() })
+    assert ws3.len() == 1u64
+    let t3 = ws3[0u64].clone()
+    assert std.text.contains(t3, "90 > 64")
+    .Ok(())
+}
+
+priv fn tgl_run_ledger_closure() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ba_core.CoreOs } {
+    let mat = tgl_id(321u32)
+    let g = tgl_graph_70()
+    let snap = tgl_snapshot_with_graph(mat, g)?
+    let names = tgl_names_map(mat, "Glass")
+    let ledger = ba_core.shader_limits.Ledger {}
+    let sb = std.bytes.of_str("Maximum number of closures exceeded: 70 > 64\n")
+    ledger.observe_stderr(sb.view_of(), snap, "worker")
+    ledger.observe_stderr(sb.view_of(), snap, "worker")
+    let ws = ledger.take_warnings({ => names.clone() })
+    assert ws.len() == 1u64
+    let text = ws[0u64].clone()
+    assert std.text.contains(text, "Material 'Glass' exceeds Cycles' shader closure limit (70 > 64 closures)")
+    assert std.text.contains(text, "drops the rest")
+    assert !std.text.contains(text, "most likely")
+    let ws_again = ledger.take_warnings({ => names.clone() })
+    assert ws_again.is_empty()
+    let clean = tgl_build(tgl_scene_color_only())?
+    let empty = std.bytes.of_str("")
+    ledger.observe_stderr(empty.view_of(), clean, "worker")
+    let ws_clean = ledger.take_warnings({ => names.clone() })
+    assert ws_clean.is_empty()
+    .Ok(())
+}
+
+priv fn tgl_run_ledger_stack() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ba_core.CoreOs } {
+    let mat = tgl_id(322u32)
+    let g = tgl_graph_70()
+    let snap = tgl_snapshot_with_graph(mat, g)?
+    let names = tgl_names_map(mat, "Glass")
+    let ledger = ba_core.shader_limits.Ledger {}
+    let sb = std.bytes.of_str("cycles: out of SVM stack space\n")
+    ledger.observe_stderr(sb.view_of(), snap, "worker")
+    let ws = ledger.take_warnings({ => names.clone() })
+    assert ws.len() == 1u64
+    let text = ws[0u64].clone()
+    assert std.text.contains(text, "SVM stack > 255 slots")
+    assert std.text.contains(text, "most likely material 'Glass'")
+    assert std.text.contains(text, "renders the surface black")
+    .Ok(())
+}
+
+// -------------------------------- lint tests -----------------------------
+
+priv fn tgl_run_lint_clean() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let dir = tgl_temp("tgl-lint-clean-")?
+    let pos: [[f32; 3]; 4] = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]]
+    let fo: [i32; 2] = [0i32, 4i32]
+    let cv: [i32; 4] = [0i32, 1i32, 2i32, 3i32]
+    let uvs: [[f32; 2]; 4] = [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32]]
+    let mats: [i32; 1] = [0i32]
+    let geo = tgl_wgeo(pos, fo, cv, uvs, mats)
+    let blend_path = tgl_write_blend(dir, "clean.blend", tgl_writer_scene_one(move geo))?
+    let opts = tgl_lint_opts()
+    let root = ba_core.lint.lint(blend_path, opts)?
+    assert tgl_jbool(root, "ok", true)
+    assert tgl_ju64(root, "errors") == 0u64
+    assert tgl_ju64(root, "warnings") == 0u64
+    assert tgl_jlen(root, "findings") == 0u64
+    assert tgl_jlen(root, "frames") == 1u64
+    let frames = tgl_jget(root, "frames")
+    assert tgl_arr_i64(frames, 0u64) == 1i64
+    tgl_fdrop(dir)
+    .Ok(())
+}
+
+priv fn tgl_uv_blend(dir: str, name: str, uvs: [[f32; 2]]) -> Result<std.json.Value, ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let pos: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]]
+    let fo: [i32; 2] = [0i32, 3i32]
+    let cv: [i32; 3] = [0i32, 1i32, 2i32]
+    let mats: [i32; 1] = [0i32]
+    let geo = tgl_wgeo(pos, fo, cv, uvs, mats)
+    let path = tgl_write_blend(dir, name, tgl_writer_scene_one(move geo))?
+    let opts = tgl_lint_opts()
+    ba_core.lint.lint(path, opts)
+}
+
+priv fn tgl_run_lint_uv_bad() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let dir = tgl_temp("tgl-lint-uv-")?
+    let uv_col: [[f32; 2]; 3] = [[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]]
+    let r_col = tgl_uv_blend(dir, "collapsed.blend", uv_col)?
+    assert tgl_jbool(r_col, "ok", true)
+    assert tgl_ju64(r_col, "errors") == 1u64
+    assert tgl_ju64(r_col, "warnings") == 0u64
+    assert tgl_jlen(r_col, "findings") == 1u64
+    let f_col = tgl_jat(tgl_jget(r_col, "findings"), 0u64)
+    assert tgl_jstr(f_col, "kind") == "uv_collapsed"
+    assert tgl_jstr(f_col, "severity") == "error"
+    assert std.text.contains(tgl_jstr(f_col, "message"), "uv collapsed")
+    let objs = tgl_jget(f_col, "objects")
+    assert ba_core.j_as_vec(objs).len() == 1u64
+    assert !tgl_arr_str(objs, 0u64).is_empty()
+    let uv_flip: [[f32; 2]; 3] = [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [0.0f32, -1.0f32]]
+    let r_flip = tgl_uv_blend(dir, "flipped.blend", uv_flip)?
+    assert tgl_jbool(r_flip, "ok", true)
+    assert tgl_ju64(r_flip, "errors") == 0u64
+    assert tgl_ju64(r_flip, "warnings") == 1u64
+    let f_flip = tgl_jat(tgl_jget(r_flip, "findings"), 0u64)
+    assert tgl_jstr(f_flip, "kind") == "uv_flipped"
+    assert tgl_jstr(f_flip, "severity") == "warning"
+    let flip_fail_opts = tgl_option_str("fail_on", "warning")
+    let flip_path = ba_core.path_join(dir, "flipped.blend")
+    let r_flip_fail = ba_core.lint.lint(flip_path, flip_fail_opts)?
+    assert tgl_jbool(r_flip_fail, "ok", false)
+    let uv_aniso: [[f32; 2]; 3] = [[0.0f32, 0.0f32], [4.0f32, 0.0f32], [0.0f32, 1.0f32]]
+    let r_aniso = tgl_uv_blend(dir, "aniso.blend", uv_aniso)?
+    assert tgl_ju64(r_aniso, "errors") == 1u64
+    assert tgl_ju64(r_aniso, "warnings") == 0u64
+    let f_aniso = tgl_jat(tgl_jget(r_aniso, "findings"), 0u64)
+    assert tgl_jstr(f_aniso, "kind") == "uv_anisotropy"
+    assert tgl_jstr(f_aniso, "severity") == "error"
+    assert tgl_close(tgl_jnum(f_aniso, "ratio"), 4.0f64, 1e-4f64)
+    tgl_fdrop(dir)
+    .Ok(())
+}
+
+priv fn tgl_run_lint_density_profile() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let dir = tgl_temp("tgl-lint-dens-")?
+    let pos = Vec.new<[f32; 3]>()
+    let uvs = Vec.new<[f32; 2]>()
+    let f: u32 = 0u32
+    while f < 3u32 {
+        let ox = f.to_f32() * 3.0f32
+        pos.push([ox, 0.0f32, 0.0f32])
+        pos.push([ox + 1.0f32, 0.0f32, 0.0f32])
+        pos.push([ox, 1.0f32, 0.0f32])
+        let sc: f32 = if f == 2u32 { 1.6f32 } else { 1.0f32 }
+        uvs.push([0.0f32, 0.0f32])
+        uvs.push([sc, 0.0f32])
+        uvs.push([0.0f32, sc])
+        f = f + 1u32
+    }
+    let fo = Vec.new<i32>()
+    fo.push(0i32)
+    fo.push(3i32)
+    fo.push(6i32)
+    fo.push(9i32)
+    let cv = Vec.new<i32>()
+    let c: u32 = 0u32
+    while c < 9u32 {
+        cv.push(c.to_i32())
+        c = c + 1u32
+    }
+    let mats = Vec.new<i32>()
+    mats.push(0i32)
+    mats.push(0i32)
+    mats.push(0i32)
+    let geo = tgl_wgeo(pos.view_of(), fo.view_of(), cv.view_of(), uvs.view_of(), mats.view_of())
+    let path = tgl_write_blend(dir, "density.blend", tgl_writer_scene_one(move geo))?
+    let opts = tgl_lint_opts()
+    let root = ba_core.lint.lint(path, opts)?
+    assert tgl_jbool(root, "ok", true)
+    assert tgl_ju64(root, "errors") == 0u64
+    assert tgl_ju64(root, "warnings") == 1u64
+    assert tgl_jlen(root, "findings") == 1u64
+    let row = tgl_jat(tgl_jget(root, "findings"), 0u64)
+    assert tgl_jstr(row, "kind") == "uv_density"
+    assert tgl_jstr(row, "severity") == "warning"
+    assert tgl_close(tgl_jnum(row, "ratio"), 1.6f64, 1e-4f64)
+    let warn_opts = tgl_option_str("fail_on", "warning")
+    let root_warn = ba_core.lint.lint(path, warn_opts)?
+    assert tgl_jbool(root_warn, "ok", false)
+    let geom_opts = tgl_option_str("profile", "geometry_only")
+    let root_geom = ba_core.lint.lint(path, geom_opts)?
+    assert tgl_ju64(root_geom, "errors") == 0u64
+    assert tgl_ju64(root_geom, "warnings") == 0u64
+    assert tgl_jlen(root_geom, "findings") == 0u64
+    tgl_fdrop(dir)
+    .Ok(())
+}
+
+priv fn tgl_run_lint_pairs() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let dir = tgl_temp("tgl-lint-pair-")?
+    let pos_a: [[f32; 3]; 4] = [[0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32]]
+    let pos_gap: [[f32; 3]; 4] = [[0.0f32, 0.0f32, 0.005f32], [1.0f32, 0.0f32, 0.005f32], [1.0f32, 1.0f32, 0.005f32], [0.0f32, 1.0f32, 0.005f32]]
+    let fo_q: [i32; 2] = [0i32, 4i32]
+    let cv_q: [i32; 4] = [0i32, 1i32, 2i32, 3i32]
+    let no_uv = Vec.new<[f32; 2]>()
+    let mats_q: [i32; 1] = [0i32]
+    let ga = tgl_wgeo(pos_a, fo_q, cv_q, no_uv.view_of(), mats_q)
+    let gb = tgl_wgeo(pos_gap, fo_q, cv_q, no_uv.view_of(), mats_q)
+    let gap_path = tgl_write_blend(dir, "gap.blend", tgl_writer_scene_two(move ga, move gb))?
+    let opts = tgl_lint_opts()
+    let r_gap = ba_core.lint.lint(gap_path, opts)?
+    assert tgl_jbool(r_gap, "ok", true)
+    assert tgl_ju64(r_gap, "errors") == 0u64
+    assert tgl_ju64(r_gap, "warnings") == 1u64
+    assert tgl_jlen(r_gap, "findings") == 1u64
+    let f_gap = tgl_jat(tgl_jget(r_gap, "findings"), 0u64)
+    assert tgl_jstr(f_gap, "kind") == "near_gap"
+    assert tgl_jstr(f_gap, "severity") == "warning"
+    assert tgl_close(tgl_jnum(f_gap, "gap_mm"), 5.0f64, 1e-3f64)
+    assert ba_core.j_as_vec(tgl_jget(f_gap, "objects")).len() == 2u64
+    let warn_opts = tgl_option_str("fail_on", "warning")
+    let r_gap_fail = ba_core.lint.lint(gap_path, warn_opts)?
+    assert tgl_jbool(r_gap_fail, "ok", false)
+    let pos_b: [[f32; 3]; 4] = [[0.5f32, 0.0f32, -0.5f32], [0.5f32, 1.0f32, -0.5f32], [0.5f32, 1.0f32, 0.5f32], [0.5f32, 0.0f32, 0.5f32]]
+    let gc = tgl_wgeo(pos_b, fo_q, cv_q, no_uv.view_of(), mats_q)
+    let ga2 = tgl_wgeo(pos_a, fo_q, cv_q, no_uv.view_of(), mats_q)
+    let cross_path = tgl_write_blend(dir, "cross.blend", tgl_writer_scene_two(move ga2, move gc))?
+    let default_cross = ba_core.lint.lint(cross_path, tgl_lint_opts())?
+    assert tgl_jlen(default_cross, "findings") == 0u64
+    let static_opts = tgl_option_bool("include_static", true)
+    let r_cross = ba_core.lint.lint(cross_path, static_opts)?
+    assert tgl_jbool(r_cross, "ok", true)
+    assert tgl_ju64(r_cross, "errors") == 1u64
+    assert tgl_ju64(r_cross, "warnings") == 0u64
+    let f_cross = tgl_jat(tgl_jget(r_cross, "findings"), 0u64)
+    assert tgl_jstr(f_cross, "kind") == "intersection"
+    assert tgl_jstr(f_cross, "severity") == "error"
+    assert tgl_ju64(f_cross, "intersecting_tris") > 0u64
+    let err_opts = ba_core.j_obj_empty()
+    ba_core.j_set(mut err_opts, "include_static", ba_core.j_bool(true))
+    ba_core.j_set(mut err_opts, "fail_on", ba_core.j_str("error"))
+    let r_cross_fail = ba_core.lint.lint(cross_path, err_opts)?
+    assert tgl_jbool(r_cross_fail, "ok", false)
+    tgl_fdrop(dir)
+    .Ok(())
+}
+
+// ------------------------------- store tests -----------------------------
+
+priv fn tgl_run_store_basic() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let snap = tgl_snapshot_basic()?
+    let store = ba_core.store.SceneStore.new(snap)
+    let a = tgl_id(1u32)
+    let c = tgl_id(50u32)
+    assert store.head().revision() == 0u64
+    assert store.base_revision() == 0u64
+    assert store.notified() == 0u64
+    let t0 = store.timing(0u64)
+    assert t0.0 == 0u64 && t0.1 == 1i32
+    assert store.oldest_retained_revision() == 0u64
+    let sub = store.since(0u64)
+    assert sub.cursor() == 0u64
+    assert sub.subscriber_id() == "since"
+    let ec = ba_scene_graph.Entity.new(c)
+    let ops = Vec.new<ba_scene_graph.SceneOp>()
+    ops.push(ba_scene_graph.SceneOp.Put { entity: ec })
+    let req = ba_scene_graph.CommitRequest {
+        base_revision: 0u64
+        actor_id: "writer"
+        ops: move ops
+    }
+    let r1 = match store.commit(req) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert r1.revision == 1u64
+    assert tgl_hash_nonzero(r1.root)
+    assert store.head().revision() == 1u64
+    assert store.notified() == 1u64
+    let d1 = match sub.try_recv(mut store) {
+        .Some(d) => d
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert d1.revision == 1u64 && d1.parent_revision == 0u64
+    assert tgl_has_id(d1.added_entities, c)
+    assert sub.cursor() == 1u64
+    let none1 = sub.try_recv(mut store)
+    assert none1 is .None
+    let tr = ba_scene_graph.identity_affine()
+    tr[3] = 2.5f32
+    let fields = Vec.new<ba_scene_graph.FieldEdit>()
+    fields.push(ba_scene_graph.FieldEdit.Transform { id: a, transform: tr })
+    let req2 = ba_scene_graph.CommitRequest {
+        base_revision: 1u64
+        actor_id: "writer"
+        ops: Vec.new<ba_scene_graph.SceneOp>()
+    }
+    let r2 = match store.commit_as(req2, ba_scene_graph.ActorRole.Other, fields) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert r2.revision == 2u64
+    assert store.notified() == 2u64
+    let d2 = match sub.try_recv(mut store) {
+        .Some(d) => d
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert d2.revision == 2u64
+    assert tgl_has_field(d2.changed_fields, a, "transform")
+    assert tgl_has_id(d2.modified_entities, a)
+    let h2 = store.head()
+    assert tgl_entity(h2, a).transform[3] == 2.5f32
+    let p1 = match store.pin(1u64) {
+        .Some(s) => s
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert p1.revision() == 1u64
+    assert tgl_entity(p1, a).transform[3] == 0.0f32
+    assert store.pin(2u64).is_some()
+    assert store.pin(99u64).is_none()
+    assert store.pin(0u64).is_some()
+    let sub2 = store.subscribe("ui")
+    assert sub2.cursor() == 2u64 && sub2.subscriber_id() == "ui"
+    assert sub2.try_recv(mut store) is .None
+    let r3 = match store.touch("toucher") {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert r3.revision == 3u64
+    assert store.notified() == 3u64
+    let polled = store.poll(sub2)
+    assert polled is .Some(_)
+    match polled {
+        .Some(d) => { assert d.revision == 3u64 }
+        .None => {}
+    }
+    assert sub2.cursor() == 2u64
+    let d3 = match sub2.try_recv(mut store) {
+        .Some(d) => d
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert d3.revision == 3u64
+    assert sub2.cursor() == 3u64
+    let tr_dup = ba_scene_graph.identity_affine()
+    tr_dup[3] = 3.5f32
+    let fields2 = Vec.new<ba_scene_graph.FieldEdit>()
+    fields2.push(ba_scene_graph.FieldEdit.Transform { id: a, transform: tr_dup })
+    let req_stale = ba_scene_graph.CommitRequest {
+        base_revision: 1u64
+        actor_id: "stale"
+        ops: Vec.new<ba_scene_graph.SceneOp>()
+    }
+    let conflict = match store.commit_as(req_stale, ba_scene_graph.ActorRole.Other, fields2) {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert conflict.base_revision == 1u64 && conflict.head_revision == 3u64
+    assert tgl_has_id(conflict.conflicting_entities, a)
+    let cause_str = match conflict.cause {
+        .StaleBase => "StaleBase"
+        .DeletedIdReuse => "DeletedIdReuse"
+        .Invalid { reason } => reason
+        .RevisionExhausted => "RevisionExhausted"
+    }
+    assert cause_str == "StaleBase"
+    assert store.head().revision() == 3u64
+    assert store.notified() == 3u64
+    .Ok(())
+}
+
+priv fn tgl_run_store_publish() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let snap = tgl_snapshot_basic()?
+    let store = ba_core.store.SceneStore.new(snap)
+    let a = tgl_id(1u32)
+    let b = tgl_id(2u32)
+    let variant = tgl_snapshot_variant(7.0f32, false, 5i32)?
+    let r1 = store.publish(0u64, "eval", variant)?
+    assert r1.revision == 1u64
+    assert store.head().revision() == 1u64
+    assert tgl_entity(store.head(), a).transform[3] == 7.0f32
+    assert store.head().entity(b).is_none()
+    let t1 = store.timing(1u64)
+    assert t1.0 == 1u64 && t1.1 == 5i32
+    let p0 = match store.pin(0u64) {
+        .Some(s) => s
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_entity(p0, a).transform[3] == 0.0f32
+    assert p0.entity(b).is_some()
+    let eb = ba_scene_graph.Entity.new(b)
+    let ops = Vec.new<ba_scene_graph.SceneOp>()
+    ops.push(ba_scene_graph.SceneOp.Put { entity: eb })
+    let req = ba_scene_graph.CommitRequest {
+        base_revision: 1u64
+        actor_id: "reuser"
+        ops: move ops
+    }
+    let tomb = match store.commit(req) {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_has_id(tomb.conflicting_entities, b)
+    let waste_cause = match tomb.cause {
+        .DeletedIdReuse => true
+        _ => false
+    }
+    assert waste_cause
+    let again = store.publish(0u64, "stale_eval", variant)
+    let refused = match again {
+        .Err(_) => true
+        .Ok(_) => false
+    }
+    assert refused
+    let variant2 = tgl_snapshot_variant(8.0f32, false, 6i32)?
+    let r2 = store.replace(1u64, "eval2", variant2)?
+    assert r2.revision == 2u64
+    assert tgl_entity(store.head(), a).transform[3] == 8.0f32
+    let t2 = store.timing(2u64)
+    assert t2.0 == 2u64 && t2.1 == 6i32
+    assert store.oldest_retained_revision() == 0u64
+    store.prune_before(1u64)
+    assert store.oldest_retained_revision() == 1u64
+    assert store.pin(0u64).is_none()
+    assert store.pin(1u64).is_some()
+    assert store.pin(2u64).is_some()
+    let variant3 = tgl_snapshot_variant(9.0f32, false, 7i32)?
+    let installed = store.install(2u64, variant3)?
+    assert installed.revision() == 3u64
+    assert tgl_entity(installed, a).transform[3] == 9.0f32
+    assert store.base_revision() == 3u64
+    let t3 = store.timing(3u64)
+    assert t3.0 == 3u64 && t3.1 == 7i32
+    let base_snap = tgl_snapshot_variant(1.0f32, true, 1i32)?
+    let rt_ok = match ba_core.store.retag(base_snap, 2u64) {
+        .Ok(v) => v.revision() == 2u64
+        .Err(_) => false
+    }
+    assert rt_ok
+    let ahead = match ba_core.store.retag(base_snap, 2u64) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    let rt_back = match ba_core.store.retag(ahead, 1u64) {
+        .Err(_) => true
+        .Ok(_) => false
+    }
+    assert rt_back
+    let rt_same = match ba_core.store.retag(ahead, 2u64) {
+        .Ok(v) => v.revision() == 2u64
+        .Err(_) => false
+    }
+    assert rt_same
+    .Ok(())
+}
+
+// ------------------------------ session tests ----------------------------
+
+priv fn tgl_run_session_conflicts() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ba_core.CoreOs } {
+    let snap = tgl_snapshot_basic()?
+    let s = ba_core.session.Session.new(snap)
+    let a = tgl_id(1u32)
+    let b = tgl_id(2u32)
+    assert s.head().revision() == 0u64
+    let tr1 = ba_scene_graph.identity_affine()
+    tr1[3] = 2.0f32
+    let r1 = match tgl_commit_res(mut s, 0u64, "actor1", tgl_edits1(ba_core.session.Edit.UpdateTransform { id: a, transform: tr1 })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert r1.revision == 1u64
+    let r2 = match tgl_commit_res(mut s, 0u64, "actor2", tgl_edits1(ba_core.session.Edit.SetVisibility { id: b, visibility: 5u32 })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert r2.revision == 2u64
+    let h2 = s.head()
+    assert tgl_entity(h2, a).transform[3] == 2.0f32
+    assert tgl_entity(h2, b).visibility == 5u32
+    let tr_c = ba_scene_graph.identity_affine()
+    tr_c[3] = 9.0f32
+    let c_res = tgl_commit_res(mut s, 0u64, "actor3", tgl_edits1(ba_core.session.Edit.UpdateTransform { id: a, transform: tr_c }))
+    let conflict = match c_res {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_conflict_cause(conflict) == "StaleBase"
+    assert conflict.base_revision == 0u64 && conflict.head_revision == 2u64
+    assert tgl_has_id(conflict.conflicting_entities, a)
+    assert s.head().revision() == 2u64
+    let tr_b = ba_scene_graph.identity_affine()
+    tr_b[3] = 4.0f32
+    let r3 = match tgl_commit_res(mut s, 2u64, "actor4", tgl_edits1(ba_core.session.Edit.UpdateTransform { id: b, transform: tr_b })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert r3.revision == 3u64
+    let h3 = s.head()
+    assert tgl_entity(h3, b).visibility == 5u32
+    assert tgl_entity(h3, b).transform[3] == 4.0f32
+    let tr_dup = ba_scene_graph.identity_affine()
+    tr_dup[3] = 6.0f32
+    let c2 = match tgl_commit_res(mut s, 2u64, "actor5", tgl_edits1(ba_core.session.Edit.UpdateTransform { id: b, transform: tr_dup })) {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_conflict_cause(c2) == "StaleBase"
+    let stale_base = match tgl_commit_res(mut s, 99u64, "actor6", tgl_edits1(ba_core.session.Edit.SetVisibility { id: a, visibility: 1u32 })) {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_conflict_cause(stale_base) == "StaleBase"
+    let bad_actor = match tgl_commit_res(mut s, 3u64, "  ", tgl_edits1(ba_core.session.Edit.SetVisibility { id: a, visibility: 1u32 })) {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_conflict_cause(bad_actor) == "Invalid:actor or operation count"
+    let empty_ops = Vec.new<ba_core.session.Edit>()
+    let bad_ops = match tgl_commit_res(mut s, 3u64, "actor7", empty_ops) {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_conflict_cause(bad_ops) == "Invalid:actor or operation count"
+    let dup_add = match tgl_commit_res(mut s, 3u64, "actor8", tgl_edits1(ba_core.session.Edit.AddEntity { id: a, geometry: tgl_id(11u32), transform: ba_scene_graph.identity_affine() })) {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_conflict_cause(dup_add) == "Invalid:entity already exists"
+    let bad_mesh = match tgl_commit_res(mut s, 3u64, "actor9", tgl_edits1(ba_core.session.Edit.ReplaceMesh { id: a, geometry: tgl_id(99u32) })) {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_conflict_cause(bad_mesh) == "Invalid:unknown mesh"
+    assert tgl_has_id(bad_mesh.conflicting_entities, a)
+    assert s.head().revision() == 3u64
+    .Ok(())
+}
+
+priv fn tgl_run_session_edits() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ba_core.CoreOs } {
+    let snap = tgl_snapshot_basic()?
+    let s = ba_core.session.Session.new(snap)
+    let a = tgl_id(1u32)
+    let b = tgl_id(2u32)
+    let cam = tgl_id(3u32)
+    let lamp = tgl_id(4u32)
+    let mesh2 = tgl_id(12u32)
+    let new_mat = tgl_id(60u32)
+    let new_ent = tgl_id(61u32)
+    let r1 = match tgl_commit_res(mut s, 0u64, "ed", tgl_edits1(ba_core.session.Edit.AddMaterial { id: new_mat, color: [1.0f32, 0.0f32, 0.0f32] })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert r1.revision == 1u64
+    assert s.head().material(new_mat).is_some()
+    let _ = match tgl_commit_res(mut s, 1u64, "ed", tgl_edits1(ba_core.session.Edit.SetMaterial { id: a, material: new_mat })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_opt_id_eq(s.head().material_binding(a), tgl_id(60u32))
+    let _ = match tgl_commit_res(mut s, 2u64, "ed", tgl_edits1(ba_core.session.Edit.SetLens { id: cam, lens: 35.0f32 })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_opt_f32_eq(s.head().lens(cam), 35.0f32)
+    let _ = match tgl_commit_res(mut s, 3u64, "ed", tgl_edits1(ba_core.session.Edit.SetEnergy { id: lamp, energy: 250.0f32 })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_opt_f32_eq(s.head().energy(lamp), 250.0f32)
+    let _ = match tgl_commit_res(mut s, 4u64, "ed", tgl_edits1(ba_core.session.Edit.SetAttribute { id: a, name: "weight", value: 2.5f32 })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_opt_f32_eq(s.head().attribute_value(a, "weight"), 2.5f32)
+    let tk = ba_scene_graph.identity_affine()
+    tk[3] = 4.0f32
+    let _ = match tgl_commit_res(mut s, 5u64, "ed", tgl_edits1(ba_core.session.Edit.SetKeyframe { id: a, frame: 7i32, transform: tk })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_opt_affine_eq(s.head().keyframe(a, 7i32), tk)
+    let _ = match tgl_commit_res(mut s, 6u64, "ed", tgl_edits1(ba_core.session.Edit.SetName { id: a, name: "Renamed" })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_entity_name(s.head(), a)? == "Renamed"
+    let _ = match tgl_commit_res(mut s, 7u64, "ed", tgl_edits1(ba_core.session.Edit.ReplaceMesh { id: a, geometry: mesh2 })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert ba_scene_graph.id_eq(tgl_entity(s.head(), a).geometry, mesh2)
+    let _ = match tgl_commit_res(mut s, 8u64, "ed", tgl_edits1(ba_core.session.Edit.SetVisibility { id: a, visibility: 0u32 })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_entity(s.head(), a).visibility == 0u32
+    let tr_new = ba_scene_graph.identity_affine()
+    tr_new[3] = 11.0f32
+    let _ = match tgl_commit_res(mut s, 9u64, "ed", tgl_edits1(ba_core.session.Edit.AddEntity { id: new_ent, geometry: mesh2, transform: tr_new })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    let he = tgl_entity(s.head(), new_ent)
+    assert ba_scene_graph.id_eq(he.geometry, mesh2)
+    assert he.transform[3] == 11.0f32
+    let _ = match tgl_commit_res(mut s, 10u64, "ed", tgl_edits1(ba_core.session.Edit.RemoveEntity { id: b })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert s.head().entity(b).is_none()
+    assert s.head().revision() == 11u64
+    .Ok(())
+}
+
+priv fn tgl_run_session_rules() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ba_core.CoreOs } {
+    let snap = tgl_snapshot_basic()?
+    let s = ba_core.session.Session.new(snap)
+    let a = tgl_id(1u32)
+    let b = tgl_id(2u32)
+    let tr = ba_scene_graph.identity_affine()
+    let r1 = match tgl_commit_res(mut s, 0u64, "rem", tgl_edits1(ba_core.session.Edit.RemoveEntity { id: b })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert r1.revision == 1u64
+    assert s.head().entity(b).is_none()
+    let reuse = match tgl_commit_res(mut s, 1u64, "rem", tgl_edits1(ba_core.session.Edit.AddEntity { id: b, geometry: tgl_id(11u32), transform: tr })) {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_conflict_cause(reuse) == "DeletedIdReuse"
+    assert tgl_has_id(reuse.conflicting_entities, b)
+    assert s.head().revision() == 1u64
+    let tr2 = ba_scene_graph.identity_affine()
+    tr2[3] = 3.5f32
+    let legacy = ba_core.session.CommitRequest {
+        base_revision: 1u64
+        actor_id: "legacy"
+        ops: tgl_edits2(
+            ba_core.session.Edit.UpdateTransform { id: a, transform: tr },
+            ba_core.session.Edit.UpdateTransform { id: a, transform: tr2 },
+        )
+    }
+    let legacy_err = match s.commit_legacy(legacy, ba_scene_graph.ActorRole.Agent) {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_conflict_cause(legacy_err) == "Invalid:multiple operations on one ID"
+    assert tgl_has_id(legacy_err.conflicting_entities, a)
+    let ok = match tgl_commit_res(mut s, 1u64, "rem", tgl_edits1(ba_core.session.Edit.UpdateTransform { id: a, transform: tr2 })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert ok.revision == 2u64
+    assert tgl_entity(s.head(), a).transform[3] == 3.5f32
+    .Ok(())
+}
+
+priv fn tgl_run_session_batch() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ba_core.CoreOs } {
+    let snap = tgl_snapshot_basic()?
+    let s = ba_core.session.Session.new(snap)
+    let a = tgl_id(1u32)
+    let b = tgl_id(2u32)
+    let fields: [([u8; 16], str); 1] = [(a, "transform")]
+    let batch = s.agent_batch(fields)
+    let tr1 = ba_scene_graph.identity_affine()
+    tr1[3] = 1.0f32
+    let blocked = match tgl_commit_as_res(mut s, 0u64, "ui", ba_scene_graph.ActorRole.Ui, tgl_edits1(ba_core.session.Edit.UpdateTransform { id: a, transform: tr1 })) {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_conflict_cause(blocked) == "StaleBase"
+    assert tgl_has_id(blocked.conflicting_entities, a)
+    let vis = match tgl_commit_as_res(mut s, 0u64, "ui", ba_scene_graph.ActorRole.Ui, tgl_edits1(ba_core.session.Edit.SetVisibility { id: a, visibility: 4u32 })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert vis.revision == 1u64
+    let trb = ba_scene_graph.identity_affine()
+    trb[3] = 2.0f32
+    let other_ok = match tgl_commit_as_res(mut s, 1u64, "ui", ba_scene_graph.ActorRole.Ui, tgl_edits1(ba_core.session.Edit.UpdateTransform { id: b, transform: trb })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert other_ok.revision == 2u64
+    let agent_ok = match tgl_commit_as_res(mut s, 2u64, "agent", ba_scene_graph.ActorRole.Agent, tgl_edits1(ba_core.session.Edit.UpdateTransform { id: a, transform: tr1 })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert agent_ok.revision == 3u64
+    batch.release(mut s)
+    let tr4 = ba_scene_graph.identity_affine()
+    tr4[3] = 6.0f32
+    let after = match tgl_commit_as_res(mut s, 3u64, "ui", ba_scene_graph.ActorRole.Ui, tgl_edits1(ba_core.session.Edit.UpdateTransform { id: a, transform: tr4 })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert after.revision == 4u64
+    assert tgl_entity(s.head(), a).transform[3] == 6.0f32
+    .Ok(())
+}
+
+priv fn tgl_run_session_external() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ba_core.CoreOs } {
+    let snap = tgl_snapshot_basic()?
+    let s = ba_core.session.Session.new(snap)
+    let a = tgl_id(1u32)
+    let b = tgl_id(2u32)
+    let tr1 = ba_scene_graph.identity_affine()
+    tr1[3] = 2.0f32
+    let r1 = match tgl_commit_res(mut s, 0u64, "actor1", tgl_edits1(ba_core.session.Edit.UpdateTransform { id: a, transform: tr1 })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert r1.revision == 1u64
+    let r2 = match tgl_commit_res(mut s, 0u64, "actor2", tgl_edits1(ba_core.session.Edit.SetVisibility { id: b, visibility: 5u32 })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert r2.revision == 2u64
+    assert r2.external_edits.len() == 1u64
+    assert r2.external_edits[0u64].rev == 1u64
+    assert r2.external_edits[0u64].actor == "actor1"
+    assert r2.external_edits[0u64].changed.contains("CubeA.transform")
+    let trb = ba_scene_graph.identity_affine()
+    trb[3] = 7.0f32
+    let r3 = match tgl_commit_res(mut s, 2u64, "actor1", tgl_edits1(ba_core.session.Edit.UpdateTransform { id: b, transform: trb })) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert r3.revision == 3u64
+    assert r3.external_edits.len() == 1u64
+    assert r3.external_edits[0u64].rev == 2u64
+    assert r3.external_edits[0u64].actor == "actor2"
+    assert r3.external_edits[0u64].changed.contains("CubeB.visibility")
+    let none = s.external_edits("nobody", ba_scene_graph.ActorRole.Other, 2u64, 3u64)
+    assert none.is_empty()
+    .Ok(())
+}
+
+// ------------------------------ viewport tests ---------------------------
+
+priv fn tgl_run_viewport_encode() -> Result<(), ba_core.Error> {
+    let f = tgl_frame(7u64, 32u32, 3u32, 2u32, 1u8)
+    let ev = ba_core.viewport.encode(f, true)?
+    assert ev.revision == 7u64
+    assert ev.samples == 32u32
+    assert ev.width == 3u32 && ev.height == 2u32
+    assert ev.converged
+    assert tgl_png_sig(ev.png.view_of())
+    assert ev.png.len() > 33u64
+    let img = ba_core.img_io.decode_rgba8(ev.png.view_of())?
+    assert img.width == 3u32 && img.height == 2u32
+    assert ba_core.bytes_eq(img.pixels.view_of(), f.rgba8.view_of())
+    let ev2 = ba_core.viewport.encode(f, false)?
+    assert !ev2.converged
+    let img2 = ba_core.img_io.decode_rgba8(ev2.png.view_of())?
+    assert ba_core.bytes_eq(img2.pixels.view_of(), f.rgba8.view_of())
+    let zero = tgl_frame(0u64, 1u32, 0u32, 2u32, 1u8)
+    let bad_dim = match ba_core.viewport.encode(zero, true) {
+        .Err(_) => true
+        .Ok(_) => false
+    }
+    assert bad_dim
+    let bad = tgl_frame(1u64, 1u32, 2u32, 2u32, 1u8)
+    bad.rgba8 = Vec.filled<u8>(4u64, 0u8)
+    let bad_len = match ba_core.viewport.encode(bad, true) {
+        .Err(_) => true
+        .Ok(_) => false
+    }
+    assert bad_len
+    .Ok(())
+}
+
+priv fn tgl_run_viewport_hub() -> Result<(), ba_core.Error> {
+    let vp = ba_core.viewport.Viewport.new()
+    assert !vp.is_active()
+    assert vp.sequence() == 0u64
+    assert vp.latest(0u64) is .None
+    let reader = vp.attach()
+    assert reader.is_active()
+    assert vp.is_active()
+    let f1 = tgl_frame(1u64, 4u32, 2u32, 2u32, 2u8)
+    vp.publish(f1, true)?
+    assert vp.sequence() == 1u64
+    let pair1 = match vp.latest(0u64) {
+        .Some(p) => p
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert pair1.0 == 1u64
+    assert pair1.1.converged
+    assert pair1.1.revision == 1u64 && pair1.1.samples == 4u32
+    assert pair1.1.width == 2u32 && pair1.1.height == 2u32
+    let dec1 = ba_core.img_io.decode_rgba8(pair1.1.png.view_of())?
+    assert ba_core.bytes_eq(dec1.pixels.view_of(), f1.rgba8.view_of())
+    assert vp.latest(1u64) is .None
+    let f2 = tgl_frame(2u64, 8u32, 2u32, 2u32, 3u8)
+    vp.publish(f2, false)?
+    assert vp.sequence() == 2u64
+    let pair2 = match vp.latest(0u64) {
+        .Some(p) => p
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert pair2.0 == 2u64 && pair2.1.revision == 2u64 && !pair2.1.converged
+    let f3 = tgl_frame(3u64, 2u32, 2u32, 2u32, 4u8)
+    vp.stage(f3, false)
+    assert vp.sequence() == 3u64
+    let pair3 = match vp.latest(2u64) {
+        .Some(p) => p
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert pair3.0 == 3u64 && pair3.1.revision == 3u64 && !pair3.1.converged
+    let dec3 = ba_core.img_io.decode_rgba8(pair3.1.png.view_of())?
+    assert ba_core.bytes_eq(dec3.pixels.view_of(), f3.rgba8.view_of())
+    let f4 = tgl_frame(4u64, 1u32, 2u32, 2u32, 5u8)
+    vp.stage(f4, true)
+    let pair4 = match reader.latest(3u64) {
+        .Some(p) => p
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert pair4.0 == 4u64 && pair4.1.revision == 4u64 && pair4.1.converged
+    let bad = tgl_frame(5u64, 1u32, 0u32, 2u32, 1u8)
+    let rejected = match vp.publish(bad, true) {
+        .Err(_) => true
+        .Ok(_) => false
+    }
+    assert rejected
+    assert vp.sequence() == 4u64
+    let def = ba_core.viewport.Viewport.default()
+    assert !def.is_active() && def.sequence() == 0u64
+    .Ok(())
+}
+
+// ---------------------------- cam_sidecar tests --------------------------
+
+priv fn tgl_run_cam_panel() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let s = tgl_snapshot_cam(1u32, 2.0f32, 120u32, 80u32, [1.0f32, 2.0f32, 3.0f32])?
+    let panel = match ba_core.cam_sidecar.panel_from_snapshot(s, Option<str>.Some("HeroCam"), [0u32, 0u32, 120u32, 80u32]) {
+        .Some(p) => p
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert panel.name == "HeroCam"
+    assert panel.rect_px == [0u32, 0u32, 120u32, 80u32]
+    assert panel.projection == ba_core.cam_sidecar.CamProjection.Perspective
+    assert tgl_close(panel.camera_pos[0u64], 1.0f64, 1e-6f64)
+    assert tgl_close(panel.camera_pos[1u64], 2.0f64, 1e-6f64)
+    assert tgl_close(panel.camera_pos[2u64], 3.0f64, 1e-6f64)
+    assert tgl_close(panel.forward[2u64], -1.0f64, 1e-6f64)
+    assert tgl_close(panel.right[0u64], 1.0f64, 1e-6f64)
+    assert tgl_close(panel.up[1u64], 1.0f64, 1e-6f64)
+    assert tgl_close(panel.near, 0.1f32.to_f64(), 1e-9f64)
+    assert tgl_close(panel.far, 100.0f64, 1e-9f64)
+    let fov = match panel.fov_y_rad {
+        .Some(v) => v
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    let fov_want = 2.0f64 * std.f64.atan(0.24f64)
+    assert tgl_close(fov, fov_want, 1e-9f64)
+    assert panel.ortho_scale is .None
+    let vp = match panel.view_plane {
+        .Some(v) => v
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_close(vp[0u64], -0.36f64, 1e-9f64)
+    assert tgl_close(vp[1u64], 0.36f64, 1e-9f64)
+    assert tgl_close(vp[2u64], -0.24f64, 1e-9f64)
+    assert tgl_close(vp[3u64], 0.24f64, 1e-9f64)
+    let zero_rect = ba_core.cam_sidecar.panel_from_snapshot(s, Option<str>.Some("HeroCam"), [0u32, 0u32, 0u32, 80u32])
+    let zero_none = match zero_rect {
+        .None => true
+        .Some(_) => false
+    }
+    assert zero_none
+    let so = tgl_snapshot_cam(2u32, 2.0f32, 100u32, 100u32, [0.0f32, 0.0f32, 5.0f32])?
+    let po = match ba_core.cam_sidecar.panel_from_snapshot(so, Option<str>.None, [0u32, 0u32, 100u32, 100u32]) {
+        .Some(p) => p
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert po.name == "HeroCam"
+    assert po.projection == ba_core.cam_sidecar.CamProjection.Ortho
+    assert po.fov_y_rad is .None
+    let os = match po.ortho_scale {
+        .Some(v) => v
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_close(os, 2.0f64, 1e-9f64)
+    let vpo = match po.view_plane {
+        .Some(v) => v
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_close(vpo[0u64], -1.0f64, 1e-9f64)
+    assert tgl_close(vpo[3u64], 1.0f64, 1e-9f64)
+    .Ok(())
+}
+
+priv fn tgl_inline_panel(fov: Option<f64>, near: f64, far: f64, with_plane: bool) -> std.json.Value {
+    let fields = Vec.with_capacity<(str, std.json.Value)>(12u64)
+    fields.push(("width", ba_core.j_u32(100u32)))
+    fields.push(("height", ba_core.j_u32(100u32)))
+    fields.push(("projection", ba_core.j_str("perspective")))
+    fields.push(("camera_pos", ba_core.j_f64_3([0.0f64, 0.0f64, 5.0f64])))
+    fields.push(("forward", ba_core.j_f64_3([0.0f64, 0.0f64, -1.0f64])))
+    fields.push(("right", ba_core.j_f64_3([1.0f64, 0.0f64, 0.0f64])))
+    fields.push(("up", ba_core.j_f64_3([0.0f64, 1.0f64, 0.0f64])))
+    if with_plane {
+        fields.push(("view_plane", ba_core.j_f64_4([-1.0f64, 1.0f64, -1.0f64, 1.0f64])))
+    }
+    if fov is .Some(v) {
+        fields.push(("fov_y_rad", ba_core.j_f64(v)))
+    }
+    fields.push(("near", ba_core.j_f64(near)))
+    fields.push(("far", ba_core.j_f64(far)))
+    ba_core.j_obj(move fields)
+}
+
+priv fn tgl_run_cam_parse() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.FsSys, ba_core.CoreOs } {
+    let s = tgl_snapshot_cam(1u32, 2.0f32, 100u32, 100u32, [0.0f32, 0.0f32, 5.0f32])?
+    let panel = match ba_core.cam_sidecar.panel_from_snapshot(s, Option<str>.None, [0u32, 0u32, 100u32, 100u32]) {
+        .Some(p) => p
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    let ps = Vec.new<ba_core.cam_sidecar.CamPanel>()
+    ps.push(panel)
+    let sidecar = ba_core.cam_sidecar.CamSidecar {
+        version: ba_core.cam_sidecar.CAM_SIDECAR_VERSION
+        width: 100u32
+        height: 100u32
+        scene_path: Option<str>.None
+        frame: 3i32
+        panels: move ps
+    }
+    let encoded = ba_core.cam_sidecar.CamSidecar.to_json(sidecar)
+    let parsed = match ba_core.cam_sidecar.parse_cam_meta_value(encoded, [64u32, 64u32]) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert parsed.version == 1u32
+    assert parsed.width == 100u32 && parsed.height == 100u32
+    assert parsed.frame == 3i32
+    assert parsed.scene_path is .None
+    assert parsed.panels.len() == 1u64
+    let p2 = parsed.panels[0u64].clone()
+    assert p2.name == "HeroCam"
+    assert p2.rect_px == [0u32, 0u32, 100u32, 100u32]
+    assert p2.projection == ba_core.cam_sidecar.CamProjection.Perspective
+    assert tgl_close(p2.camera_pos[2u64], 5.0f64, 1e-9f64)
+    assert tgl_close(p2.forward[2u64], -1.0f64, 1e-9f64)
+    assert tgl_close(p2.near, 0.1f32.to_f64(), 1e-9f64)
+    assert tgl_close(p2.far, 100.0f64, 1e-9f64)
+    let bad_obj = ba_core.cam_sidecar.parse_cam_meta_value(ba_core.j_u64(7u64), [64u32, 64u32])
+    let bad_obj_err = match bad_obj {
+        .Err(_) => true
+        .Ok(_) => false
+    }
+    assert bad_obj_err
+    let no_fov = tgl_inline_panel(Option<f64>.None, 0.1f64, 100.0f64, false)
+    let no_fov_res = ba_core.cam_sidecar.parse_cam_meta_value(no_fov, [64u32, 64u32])
+    let no_fov_err = match no_fov_res {
+        .Err(_) => true
+        .Ok(_) => false
+    }
+    assert no_fov_err
+    let good_inline = tgl_inline_panel(Option<f64>.Some(0.5f64), 0.1f64, 100.0f64, false)
+    let inline_sc = match ba_core.cam_sidecar.parse_cam_meta_value(good_inline, [64u32, 64u32]) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert inline_sc.width == 100u32 && inline_sc.panels.len() == 1u64
+    let ip = inline_sc.panels[0u64].clone()
+    assert ip.rect_px == [0u32, 0u32, 100u32, 100u32]
+    let fov_ok = match ip.fov_y_rad {
+        .Some(v) => tgl_close(v, 0.5f64, 1e-9f64)
+        .None => false
+    }
+    assert fov_ok
+    let bad_range = tgl_inline_panel(Option<f64>.None, 10.0f64, 5.0f64, true)
+    let bad_range_res = ba_core.cam_sidecar.parse_cam_meta_value(bad_range, [64u32, 64u32])
+    let bad_range_err = match bad_range_res {
+        .Err(_) => true
+        .Ok(_) => false
+    }
+    assert bad_range_err
+    assert ba_core.cam_sidecar.cam_sidecar_path("foo.png") == "foo.png.cam.json"
+    assert ba_core.cam_sidecar.is_internal_staging_file("/x/.ba-tmp.png")
+    assert !ba_core.cam_sidecar.is_internal_staging_file("/x/hero.png")
+    let dir = tgl_temp("tgl-cam-")?
+    let image = ba_core.path_join(dir, "shot.png")
+    ba_core.cam_sidecar.write_cam_sidecar(image, sidecar)
+    let cam_path = ba_core.cam_sidecar.cam_sidecar_path(image)
+    assert ba_core.fs_is_file(cam_path)?
+    let found = ba_core.cam_sidecar.discover_cam_sidecar(image)
+    let found_ok = match found {
+        .Some(p) => p == cam_path
+        .None => false
+    }
+    assert found_ok
+    let text = ba_core.fs_read_text(cam_path)?
+    let decoded = ba_core.j_parse(text)?
+    assert tgl_ju64(decoded, "width") == 100u64
+    assert tgl_ji64(decoded, "frame") == 3i64
+    let staging = ba_core.path_join(dir, ".ba-stage.png")
+    ba_core.cam_sidecar.write_cam_sidecar(staging, sidecar)
+    assert !ba_core.fs_is_file(ba_core.cam_sidecar.cam_sidecar_path(staging))?
+    tgl_fdrop(dir)
+    .Ok(())
+}
+
+// ------------------------------- lasso tests ------------------------------
+
+priv fn tgl_run_lasso_geometry() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let pts: [[f64; 2]; 3] = [[-1.0f64, 2.0f64], [3.0f64, -4.0f64], [0.0f64, 0.0f64]]
+    let bb = ba_core.lasso.bbox_2d(pts)
+    assert tgl_close(bb[0u64], -1.0f64, 1e-12f64)
+    assert tgl_close(bb[1u64], -4.0f64, 1e-12f64)
+    assert tgl_close(bb[2u64], 3.0f64, 1e-12f64)
+    assert tgl_close(bb[3u64], 2.0f64, 1e-12f64)
+    let rect_fields = Vec.new<(str, std.json.Value)>()
+    rect_fields.push(("rect", ba_core.j_f64_4([0.25f64, 0.25f64, 0.75f64, 0.75f64])))
+    let params_rect = ba_core.j_obj(move rect_fields)
+    let reg_rect = match ba_core.lasso.parse_region_params(params_rect) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    match reg_rect.clone() {
+        .Rect(r) => {
+            assert tgl_close(r[0u64], 0.25f64, 1e-12f64)
+            assert tgl_close(r[2u64], 0.75f64, 1e-12f64)
+        }
+        _ => assert false
+    }
+    let p1 = ba_core.j_f32_2([0.1f32, 0.2f32])
+    let p2 = ba_core.j_f32_2([0.8f32, 0.2f32])
+    let p3 = ba_core.j_f32_2([0.5f32, 0.9f32])
+    let poly_pts = Vec.with_capacity<std.json.Value>(3u64)
+    poly_pts.push(p1)
+    poly_pts.push(p2)
+    poly_pts.push(p3)
+    let poly_fields = Vec.new<(str, std.json.Value)>()
+    poly_fields.push(("polygon", ba_core.j_arr(move poly_pts)))
+    let reg_poly = match ba_core.lasso.parse_region_params(ba_core.j_obj(move poly_fields)) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    match reg_poly {
+        .Polygon(pts_v) => {
+            assert pts_v.len() == 3u64
+            assert tgl_close(pts_v[0u64][0u64], 0.1f64, 1e-5f64)
+            assert tgl_close(pts_v[2u64][1u64], 0.9f64, 1e-5f64)
+        }
+        _ => assert false
+    }
+    let px1 = ba_core.j_f32_2([10.0f32, 20.0f32])
+    let px2 = ba_core.j_f32_2([80.0f32, 20.0f32])
+    let px3 = ba_core.j_f32_2([50.0f32, 90.0f32])
+    let px_pts = Vec.with_capacity<std.json.Value>(3u64)
+    px_pts.push(px1)
+    px_pts.push(px2)
+    px_pts.push(px3)
+    let px_fields = Vec.new<(str, std.json.Value)>()
+    px_fields.push(("polygon_px", ba_core.j_arr(move px_pts)))
+    let reg_px = match ba_core.lasso.parse_region_params(ba_core.j_obj(move px_fields)) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    let px_ok = match reg_px {
+        .PolygonPx(v) => v.len() == 3u64 && tgl_close(v[0u64][0u64], 10.0f64, 1e-5f64)
+        _ => false
+    }
+    assert px_ok
+    let missing = ba_core.lasso.parse_region_params(ba_core.j_obj_empty())
+    let missing_err = match missing {
+        .Err(e) => e.code == ba_core.engine_abi.ErrorCode.ValidationError
+        .Ok(_) => false
+    }
+    assert missing_err
+    let both_fields = Vec.new<(str, std.json.Value)>()
+    both_fields.push(("rect", ba_core.j_f64_4([0.1f64, 0.1f64, 0.9f64, 0.9f64])))
+    both_fields.push(("polygon", ba_core.j_arr(Vec.new<std.json.Value>())))
+    let both = ba_core.lasso.parse_region_params(ba_core.j_obj(move both_fields))
+    let both_err = match both {
+        .Err(e) => e.code == ba_core.engine_abi.ErrorCode.ValidationError
+        .Ok(_) => false
+    }
+    assert both_err
+    let conv = match ba_core.lasso.convert_region(reg_rect, 100u32, 80u32) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    let poly_px = conv.0
+    assert poly_px.len() == 4u64
+    assert tgl_close(poly_px[0u64][0u64], 25.0f64, 1e-9f64)
+    assert tgl_close(poly_px[0u64][1u64], 20.0f64, 1e-9f64)
+    assert tgl_close(poly_px[2u64][0u64], 75.0f64, 1e-9f64)
+    assert tgl_close(poly_px[2u64][1u64], 60.0f64, 1e-9f64)
+    let cbb = ba_core.lasso.bbox_2d(poly_px.view_of())
+    assert tgl_close(cbb[0u64], 25.0f64, 1e-9f64) && tgl_close(cbb[3u64], 60.0f64, 1e-9f64)
+    let degen = match ba_core.lasso.convert_region(ba_core.lasso.LassoRegion.Rect([0.5f64, 0.5f64, 0.5f64, 0.6f64]), 100u32, 80u32) {
+        .Err(e) => e.code == ba_core.engine_abi.ErrorCode.ValidationError
+        .Ok(_) => false
+    }
+    assert degen
+    let col_poly = Vec.with_capacity<[f64; 2]>(3u64)
+    col_poly.push([0.0f64, 0.0f64])
+    col_poly.push([0.5f64, 0.5f64])
+    col_poly.push([1.0f64, 1.0f64])
+    let col = match ba_core.lasso.convert_region(ba_core.lasso.LassoRegion.Polygon(col_poly), 100u32, 80u32) {
+        .Err(e) => e.code == ba_core.engine_abi.ErrorCode.ValidationError
+        .Ok(_) => false
+    }
+    assert col
+    let s = tgl_snapshot_cam(1u32, 1.0f32, 100u32, 100u32, [0.0f32, 0.0f32, 5.0f32])?
+    let panel = match ba_core.cam_sidecar.panel_from_snapshot(s, Option<str>.None, [0u32, 0u32, 100u32, 100u32]) {
+        .Some(p) => p
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    let panels = Vec.new<ba_core.cam_sidecar.CamPanel>()
+    panels.push(panel)
+    let filter = ba_core.lasso.build_frustum_filter(panels.view_of(), [25.0f64, 20.0f64, 75.0f64, 60.0f64])
+    let fs = match filter {
+        .Some(v) => v
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert fs.len() == 1u64
+    let pf = fs[0u64].clone()
+    assert pf.overlaps_tri([-0.1f64, -0.1f64, 0.0f64], [0.1f64, -0.1f64, 0.0f64], [0.0f64, 0.1f64, 0.0f64])
+    assert !pf.overlaps_tri([5.0f64, 5.0f64, 0.0f64], [6.0f64, 5.0f64, 0.0f64], [5.0f64, 6.0f64, 0.0f64])
+    assert pf.overlaps_aabb(([-0.1f64, -0.1f64, 0.0f64], [0.1f64, 0.1f64, 0.0f64]))
+    assert !pf.overlaps_aabb(([5.0f64, 5.0f64, 0.0f64], [6.0f64, 6.0f64, 0.0f64]))
+    let outside_filter = ba_core.lasso.build_frustum_filter(panels.view_of(), [200.0f64, 200.0f64, 250.0f64, 250.0f64])
+    let empty = match outside_filter {
+        .Some(v) => v.len() == 0u64
+        .None => false
+    }
+    assert empty
+    .Ok(())
+}
+
+priv fn tgl_run_lasso_eval() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, ba_core.CoreOs } {
+    let s = tgl_snapshot_cam(1u32, 1.0f32, 100u32, 100u32, [0.0f32, 0.0f32, 5.0f32])?
+    let panel = match ba_core.cam_sidecar.panel_from_snapshot(s, Option<str>.None, [0u32, 0u32, 100u32, 100u32]) {
+        .Some(p) => p
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    let panels = Vec.new<ba_core.cam_sidecar.CamPanel>()
+    panels.push(panel)
+    let sidecar = ba_core.cam_sidecar.CamSidecar {
+        version: ba_core.cam_sidecar.CAM_SIDECAR_VERSION
+        width: 100u32
+        height: 100u32
+        scene_path: Option<str>.None
+        frame: 1i32
+        panels: move panels
+    }
+    let positions: [[f64; 3]; 4] = [
+        [-0.75f64, -0.75f64, 0.0f64], [0.75f64, -0.75f64, 0.0f64],
+        [0.75f64, 0.75f64, 0.0f64], [-0.75f64, 0.75f64, 0.0f64],
+    ]
+    let tris: [[u32; 3]; 2] = [[0u32, 1u32, 2u32], [0u32, 2u32, 3u32]]
+    let bvh = ba_core.dom.geom.TriBvh.build(positions, tris)
+    let surf = match ba_core.lasso.LassoSurface.from_bvh("Floor", move bvh) {
+        .Some(v) => v
+        .None => {
+            assert false
+            return .Ok(())
+        }
+    }
+    let surfaces = Vec.new<ba_core.lasso.LassoSurface>()
+    surfaces.push(surf)
+    let dims: [u32; 2] = [100u32, 100u32]
+    let req_in = ba_core.lasso.LassoRequest {
+        image: "/ba-lasso-test.png"
+        reg: ba_core.lasso.LassoRegion.Rect([0.49f64, 0.49f64, 0.51f64, 0.51f64])
+        cam_meta: Option<std.json.Value>.None
+        frame: Option<i32>.Some(1i32)
+        out_crop: Option<str>.None
+        margin: 0.35f64
+        note: Option<str>.Some("focus")
+    }
+    let res_in = ba_core.lasso.evaluate_lasso(req_in, dims, Option<ba_core.img_io.Rgba8Image>.None, sidecar, 1i32, mut surfaces, 0u64)
+    let out_in = match res_in {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_jbool(out_in, "hit", true)
+    assert tgl_ju64(out_in, "hit_count") > 0u64
+    assert tgl_ju64(out_in, "rays_cast") > 0u64
+    assert tgl_jlen(out_in, "hit_objects") == 1u64
+    let ho = tgl_jat(tgl_jget(out_in, "hit_objects"), 0u64)
+    assert tgl_jstr(ho, "name") == "Floor"
+    assert tgl_jstr(out_in, "panel") == "HeroCam"
+    assert tgl_jstr(out_in, "note") == "focus"
+    let nearest = tgl_jget(out_in, "nearest")
+    assert std.f64.abs(tgl_arr_num(nearest, 0u64)) < 0.08f64
+    assert std.f64.abs(tgl_arr_num(nearest, 1u64)) < 0.08f64
+    assert tgl_close(tgl_arr_num(nearest, 2u64), 0.0f64, 1e-5f64)
+    let nrm = tgl_jget(out_in, "normal")
+    assert tgl_arr_num(nrm, 2u64) > 0.999f64
+    let center = tgl_jget(out_in, "center")
+    assert std.f64.abs(tgl_arr_num(center, 0u64)) < 0.08f64
+    assert std.f64.abs(tgl_arr_num(center, 1u64)) < 0.08f64
+    assert tgl_jnum(out_in, "radius") < 0.1f64
+    let req_out = ba_core.lasso.LassoRequest {
+        image: "/ba-lasso-test.png"
+        reg: ba_core.lasso.LassoRegion.Rect([0.02f64, 0.02f64, 0.12f64, 0.12f64])
+        cam_meta: Option<std.json.Value>.None
+        frame: Option<i32>.None
+        out_crop: Option<str>.None
+        margin: 0.35f64
+        note: Option<str>.None
+    }
+    let res_out = ba_core.lasso.evaluate_lasso(req_out, dims, Option<ba_core.img_io.Rgba8Image>.None, sidecar, 1i32, mut surfaces, 0u64)
+    let out_out = match res_out {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            return .Ok(())
+        }
+    }
+    assert tgl_jbool(out_out, "hit", false)
+    assert tgl_ju64(out_out, "hit_count") == 0u64
+    assert tgl_jlen(out_out, "hit_objects") == 0u64
+    assert tgl_ju64(out_out, "rays_cast") > 0u64
+    assert tgl_jstr(out_out, "panel") == "HeroCam"
+    assert !tgl_jstr(out_out, "agent_prompt").is_empty()
+    .Ok(())
+}
+
+// ------------------------------- studio tests -----------------------------
+
+priv fn tgl_run_studio() -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let dir = tgl_temp("tgl-studio-")?
+    let path1 = tgl_write_blend(dir, "studio1.blend", tgl_studio_scene(0.0f32))?
+    let path2 = tgl_write_blend(dir, "studio2.blend", tgl_studio_scene(0.5f32))?
+    let root = ba_core.studio.import(path1)?
+    let mats = tgl_jget(root, "materials")
+    assert ba_core.j_as_vec(mats).len() == 1u64
+    let m0 = tgl_jat(mats, 0u64)
+    assert tgl_jstr(m0, "name") == "StudioMat"
+    let bc = tgl_jget(m0, "base_color")
+    assert tgl_close(tgl_arr_num(bc, 0u64), 0.2f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bc, 1u64), 0.4f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bc, 2u64), 0.6f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(bc, 3u64), 1.0f64, 1e-5f64)
+    assert tgl_close(tgl_jnum(m0, "roughness"), 0.3f64, 1e-5f64)
+    assert tgl_close(tgl_jnum(m0, "metallic"), 0.7f64, 1e-5f64)
+    let ec = tgl_jget(m0, "emission_color")
+    assert tgl_close(tgl_arr_num(ec, 0u64), 1.0f64, 1e-5f64)
+    assert tgl_close(tgl_arr_num(ec, 1u64), 0.5f64, 1e-5f64)
+    assert tgl_close(tgl_jnum(m0, "emission_strength"), 2.5f64, 1e-5f64)
+    assert tgl_close(tgl_jnum(m0, "transmission"), 0.2f64, 1e-5f64)
+    assert tgl_close(tgl_jnum(m0, "noise_scale"), 7.5f64, 1e-5f64)
+    assert tgl_close(tgl_jnum(m0, "bump_strength"), 0.15f64, 1e-5f64)
+    let objs = tgl_jget(root, "objects")
+    assert ba_core.j_as_vec(objs).len() == 3u64
+    let tri_obj = tgl_find_studio_obj(objs, "Tri")
+    assert !tri_obj.is_null()
+    let mesh = tgl_jget(tri_obj, "mesh")
+    assert !mesh.is_null()
+    assert ba_core.j_has(mesh, "material")
+    let pos = tgl_jget(mesh, "positions")
+    assert ba_core.j_as_vec(pos).len() == 4u64
+    assert tgl_close(tgl_arr_num(tgl_jat(pos, 0u64), 0u64), 0.0f64, 1e-6f64)
+    assert tgl_close(tgl_arr_num(tgl_jat(pos, 3u64), 1u64), 1.0f64, 1e-6f64)
+    let idx = tgl_jget(mesh, "indices")
+    assert ba_core.j_as_vec(idx).len() == 6u64
+    assert tgl_arr_i64(idx, 0u64) == 0i64
+    assert tgl_arr_i64(idx, 1u64) == 1i64
+    assert tgl_arr_i64(idx, 2u64) == 2i64
+    let cam_obj = tgl_find_studio_obj(objs, "Camera")
+    assert !cam_obj.is_null()
+    let cam = tgl_jget(cam_obj, "camera")
+    assert tgl_close(tgl_jnum(cam, "lens"), 50.0f64, 1e-5f64)
+    let light_obj = tgl_find_studio_obj(objs, "Light")
+    assert !light_obj.is_null()
+    let light = tgl_jget(light_obj, "light")
+    assert tgl_jstr(light, "type") == "POINT"
+    assert tgl_close(tgl_jnum(light, "energy"), 1000.0f64, 1e-4f64)
+    let same = ba_core.studio.equivalent(path1, path1)?
+    assert same
+    let diff = ba_core.studio.equivalent(path1, path2)?
+    assert !diff
+    let missing_path = ba_core.path_join(dir, "missing.blend")
+    let missing_err = match ba_core.studio.equivalent(path1, missing_path) {
+        .Err(_) => true
+        .Ok(_) => false
+    }
+    assert missing_err
+    tgl_fdrop(dir)
+    .Ok(())
+}
+
+// ---------------------------------- tests ---------------------------------
+
+test "glb export writes conforming chunks geometry optics camera and light" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_glb_export()?
+    }
+}
+
+test "glb overwrite false refuses existing output and preserves bytes" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_glb_overwrite()?
+    }
+}
+
+test "glb option filters z-up coordinates and tangent frames" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_glb_options()?
+    }
+}
+
+test "glb primitive stats count degenerate and non-manifold edges" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_glb_stats()?
+    }
+}
+
+test "glb stats report exposes bounds and counts" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_glb_stats_report()?
+    }
+}
+
+test "glb exportable and name helpers" {
+    let e = ba_scene_graph.Entity.new(tgl_id(1u32))
+    assert ba_core.glb.exportable(e)
+    e.visibility = 0u32
+    assert !ba_core.glb.exportable(e)
+    e.flags = ba_scene_graph.ENTITY_AUTHORED_HIDDEN
+    assert ba_core.glb.exportable(e)
+    let scene = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+    let none_res = ba_core.glb.name(scene, e)
+    let none_ok = match none_res {
+        .Ok(opt) => opt is .None
+        .Err(_) => false
+    }
+    assert none_ok
+    let .Ok(h) = scene.resources.string("Hero") else {
+        assert false
+        return
+    }
+    let e2 = ba_scene_graph.Entity.new(tgl_id(2u32))
+    e2.name = h
+    let named_res = ba_core.glb.name(scene, e2)
+    let named_ok = match named_res {
+        .Ok(opt) => match opt {
+            .Some(n) => n == "Hero"
+            .None => false
+        }
+        .Err(_) => false
+    }
+    assert named_ok
+}
+
+test "shader closure counts simple principled and volume" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_closure_counts()?
+    }
+}
+
+test "shader 70 closure mix tree counts exact total and stack" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_closure70()?
+    }
+}
+
+test "shader wide graph overflows closure and stack limits" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_wide_stack()?
+    }
+}
+
+test "shader notices parse merge and empty checks" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_notices()?
+    }
+}
+
+test "shader ledger names closure limit material and deduplicates warnings" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_ledger_closure()?
+    }
+}
+
+test "shader ledger stack warning suspects without worker" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_ledger_stack()?
+    }
+}
+
+test "lint clean generated scene has no findings" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_lint_clean()?
+    }
+}
+
+test "lint collapsed flipped and anisotropic UVs report exact findings" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_lint_uv_bad()?
+    }
+}
+
+test "lint uv density warns and geometry_only skips uv checks" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_lint_density_profile()?
+    }
+}
+
+test "lint near gap warning and intersection error reflect options" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_lint_pairs()?
+    }
+}
+
+test "store commit pin subscribe delta notify and timing" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_store_basic()?
+    }
+}
+
+test "store publish retag tombstones history prune and install" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_store_publish()?
+    }
+}
+
+test "session optimistic disjoint edits succeed and conflicts report entity" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_session_conflicts()?
+    }
+}
+
+test "session edit variants update lens energy attributes keyframes material names" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_session_edits()?
+    }
+}
+
+test "session deleted id reuse and legacy duplicate op rejection" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_session_rules()?
+    }
+}
+
+test "session agent batch blocks overlapping UI fields until released" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_session_batch()?
+    }
+}
+
+test "session external edits tracks other actors changes since last commit" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_session_external()?
+    }
+}
+
+test "viewport encode produces lossless PNG and rejects malformed frames" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_viewport_encode()?
+    }
+}
+
+test "viewport publish stage latest and shared reader sequence" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_viewport_hub()?
+    }
+}
+
+test "cam_sidecar panel_from_snapshot perspective and ortho optics" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_cam_panel()?
+    }
+}
+
+test "cam_sidecar parse metadata round trip write discover and reject invalid" {
+    provide { std.sys.Host, std.sys.FsSys, ba_core.CoreOs } {
+        let _ = tgl_run_cam_parse()?
+    }
+}
+
+test "lasso bbox parse region convert frustum culling" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_lasso_geometry()?
+    }
+}
+
+test "lasso evaluate hits inside and misses outside on triangle surface" {
+    provide { std.sys.Host, std.sys.FsSys, ba_core.CoreOs } {
+        let _ = tgl_run_lasso_eval()?
+    }
+}
+
+test "studio import generated blend json and equivalent comparison" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let _ = tgl_run_studio()?
+    }
+}

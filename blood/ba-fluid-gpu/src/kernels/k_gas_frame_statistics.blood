@@ -1,0 +1,76 @@
+// CONTRACT: gas_frame_statistics (exact port of shaders/gas_frame_statistics.wgsl)
+//
+// Entry points:
+//   reduce_max_temperature  workgroup_size = (64, 1, 1)  param_words = 8
+//
+// pr_params layout (8 u32 words, multiple of 4):
+//   word 0: grid_dims.x = nx
+//   word 1: grid_dims.y = ny
+//   word 2: grid_dims.z = nz
+//   word 3: grid_dims.w = cell_count (count)
+//   word 4: counters_len   = arrayLength(&counters) in u32 elements
+//   word 5: scalars_in_len = arrayLength(&scalars_in) in vec4<f32> elements
+//   word 6: _pad
+//   word 7: _pad
+//
+// Buffer slots (reduce_max_temperature):
+//   ro_f slot 0 (SLOT_SCALARS_IN): scalars_in, array<vec4<f32>> (read-only, pure f32)
+//                                  element "row" lives at words row*4 .. row*4+3; .y at row*4+1
+//   rw_u slot 0 (SLOT_COUNTERS):   counters, array<atomic<u32>> (atomic_max at index 6)
+//
+// Dispatch: flat 1D convention matching dispatch_1d(count, 64):
+//   row = gid.x + gid.y * (65535 * 64)  (kc.flat_id(64u32); zero num_workgroups dependency)
+// Exact WGSL:
+//   count = grid_dims.w
+//   if (row >= count) return
+//   if (row >= scalars_in_len || counters_len <= 6) return
+//   temperature = max(scalars_in[row].y, 0.0)
+//   atomicMax(&counters[6], bitcast<u32>(temperature))
+
+namespace ba_fluid_gpu.k.gas_frame_statistics
+
+pub const WG_SIZE: u32 = 64u32
+pub const PARAM_WORDS: u32 = 8u32
+pub const SLOT_SCALARS_IN: u32 = 0u32
+pub const SLOT_COUNTERS: u32 = 0u32
+
+pub fn kernel_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("reduce_max_temperature")
+    move out
+}
+
+priv fn program_reduce_max_temperature() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let count = ba_fluid_gpu.kc.pu(3u32)
+        let counters_len = ba_fluid_gpu.kc.pu(4u32)
+        let scalars_in_len = ba_fluid_gpu.kc.pu(5u32)
+        let row = ba_fluid_gpu.kc.flat_id(WG_SIZE)
+        let counters = graphics.shaders.rw_buffer_u32(SLOT_COUNTERS)
+
+        graphics.shaders.return_if(row.ge(count))
+        let bad_scalars = row.ge(scalars_in_len)
+        let bad_counters = counters_len.le(ba_fluid_gpu.kc.u(6u32))
+        graphics.shaders.return_if(bad_scalars.or(bad_counters))
+
+        // Non-negative IEEE-754 bit patterns order exactly like the floats they
+        // encode, so an integer atomicMax is a float max with no float atomics.
+        let temp_word = row.mul(ba_fluid_gpu.kc.u(4u32)).add(ba_fluid_gpu.kc.u(1u32))
+        let temperature = graphics.shaders.load_at(SLOT_SCALARS_IN, temp_word).max(ba_fluid_gpu.kc.f(0.0f32))
+        let _ = counters.atomic_max(ba_fluid_gpu.kc.u(6u32), temperature.as_uint())
+
+        ba_fluid_gpu.kc.finish_checked(64u32, 1u32, 1u32, "gas_frame_statistics.reduce_max_temperature")?
+    }
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "reduce_max_temperature" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "gas_frame_statistics",
+            name: "reduce_max_temperature",
+            param_words: PARAM_WORDS,
+            program: program_reduce_max_temperature()?,
+        })
+    }
+    .None
+}

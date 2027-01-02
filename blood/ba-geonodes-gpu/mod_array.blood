@@ -1,0 +1,964 @@
+// Array modifier: linear and relative copies with optional adjacent-copy welding.
+// Faithful port of crates/ba-geonodes-gpu/src/modifiers/array.rs.
+
+namespace ba_geonodes_gpu
+
+@derive(Eq)
+pub struct Array {
+    pub count: u32
+    pub constant: Vec3
+    pub relative: Vec3
+    pub object: Mat4
+    pub merge: Option<f32>
+}
+
+pub fn Array.requires_coordinates(op: Array) -> bool {
+    op.merge.is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+priv fn may_sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a != 0u64 && b > std.u64.MAX / a {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+priv fn may_is_zero_vec3(v: Vec3) -> bool {
+    v.x == 0.0f32 && v.y == 0.0f32 && v.z == 0.0f32
+}
+
+priv fn may_norm_bits(x: f32) -> u32 {
+    if x == 0.0f32 {
+        std.f32.to_bits(0.0f32)
+    } else {
+        std.f32.to_bits(x)
+    }
+}
+
+priv fn may_repeat_ids(len: u64, count: u64) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.with_capacity(may_sat_mul_u64(len, count))
+    if len == 0u64 || count == 0u64 {
+        return ids
+    }
+    let end = len.to_u32()
+    let copy = 0u64
+    while copy < count {
+        let v = 0u32
+        while v < end {
+            ids.push(v)
+            v += 1u32
+        }
+        copy += 1u64
+    }
+    ids
+}
+
+priv fn may_build_topology(
+    m: Mesh,
+    object: Mat4,
+    n: u64,
+    count: u64,
+    f_count: u64,
+    total_indices: u64,
+    total_faces: u64,
+) -> Topology {
+    let topology = Topology.empty()
+    if f_count > 0u64 {
+        let indices: Vec<u32> = Vec.with_capacity(total_indices)
+        let offsets: Vec<u32> = Vec.with_capacity(total_faces + 1u64)
+        offsets.push(0u32)
+        let det_neg = object.determinant() < 0.0f32
+        let copy = 0u64
+        while copy < count {
+            let v_off = (copy * n).to_u32()
+            let fi = 0u64
+            while fi < f_count {
+                let start = m.topology.face_offsets[fi].to_u64()
+                let end = m.topology.face_offsets[fi + 1u64].to_u64()
+                let k = start
+                while k < end {
+                    indices.push(m.topology.indices[k] + v_off)
+                    k += 1u64
+                }
+                if copy % 2u64 == 1u64 && det_neg {
+                    let begin = indices.len() - (end - start)
+                    let lo = begin
+                    let hi = indices.len() - 1u64
+                    while lo < hi {
+                        let tmp = indices[lo]
+                        indices[lo] = indices[hi]
+                        indices[hi] = tmp
+                        lo += 1u64
+                        hi -= 1u64
+                    }
+                }
+                offsets.push(indices.len().to_u32())
+                fi += 1u64
+            }
+            copy += 1u64
+        }
+        topology.indices = indices
+        topology.face_offsets = offsets
+    }
+    topology
+}
+
+// ---------------------------------------------------------------------------
+// Weld helpers
+// ---------------------------------------------------------------------------
+
+priv struct may_WeldOut {
+    pos: Vec<Vec4>
+    uv: Vec<Vec2>
+    remap: Vec<u32>
+}
+
+priv struct may_Grid {
+    cells: Map<DetKey3i64, Vec<u32>>
+    keys: Vec<DetKey3i64>
+}
+
+priv fn may_uf_find(mut parent: Vec<u32>, x0: u32) -> u32 {
+    let x = x0
+    while parent[x.to_u64()] != x {
+        let p = parent[x.to_u64()]
+        parent[x.to_u64()] = parent[p.to_u64()]
+        x = p
+    }
+    x
+}
+
+priv fn may_uf_union(mut parent: Vec<u32>, mut rank: Vec<u8>, a: u32, b: u32) {
+    let ra0 = may_uf_find(mut parent, a)
+    let rb0 = may_uf_find(mut parent, b)
+    if ra0 == rb0 {
+        return
+    }
+    let ra = ra0
+    let rb = rb0
+    let ia = ra.to_u64()
+    let ib = rb.to_u64()
+    if rank[ia] < rank[ib] {
+        let tmp = ra
+        ra = rb
+        rb = tmp
+    }
+    parent[rb.to_u64()] = ra
+    if rank[ia] == rank[ib] {
+        rank[ia] = rank[ia].saturating_add(1u8)
+    }
+}
+
+priv fn may_wg_bounds(pos: [Vec4], list: [u32]) -> ([f32; 3], [f32; 3]) {
+    let p = pos[list[0u64].to_u64()]
+    let lx = p.x
+    let ly = p.y
+    let lz = p.z
+    let hx = p.x
+    let hy = p.y
+    let hz = p.z
+    let i = 1u64
+    while i < list.len() {
+        let q = pos[list[i].to_u64()]
+        lx = std.f32.min(lx, q.x)
+        ly = std.f32.min(ly, q.y)
+        lz = std.f32.min(lz, q.z)
+        hx = std.f32.max(hx, q.x)
+        hy = std.f32.max(hy, q.y)
+        hz = std.f32.max(hz, q.z)
+        i += 1u64
+    }
+    ([lx, ly, lz], [hx, hy, hz])
+}
+
+priv fn may_wg_cmp(pos: [Vec4], axis: u64, a: u32, b: u32) -> std.Ordering {
+    let pa = pos[a.to_u64()]
+    let pb = pos[b.to_u64()]
+    let ca = if axis == 0u64 { pa.x } else if axis == 1u64 { pa.y } else { pa.z }
+    let cb = if axis == 0u64 { pb.x } else if axis == 1u64 { pb.y } else { pb.z }
+    let ord = f32_total_cmp(ca, cb)
+    if ord is .Less {
+        return std.Ordering.Less
+    }
+    if ord is .Greater {
+        return std.Ordering.Greater
+    }
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn may_wg_split(pos: [Vec4], list: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let (lo, hi) = may_wg_bounds(pos, list)
+    let axis = 0u64
+    let extent = hi[0u64] - lo[0u64]
+    let ax = 1u64
+    while ax < 3u64 {
+        let e = hi[ax] - lo[ax]
+        if e > extent {
+            extent = e
+            axis = ax
+        }
+        ax += 1u64
+    }
+    let order = list.to_vec()
+    let mid = order.len() / 2u64
+    order.sort_by { a, b => may_wg_cmp(pos, axis, a, b) }
+    let right: Vec<u32> = Vec.with_capacity(order.len() - mid)
+    let k = mid
+    while k < order.len() {
+        right.push(order[k])
+        k += 1u64
+    }
+    order.truncate(mid)
+    (order, right)
+}
+
+priv fn may_wg_unite_group(
+    mut unified: Vec<bool>,
+    starts: [u32],
+    members: [u32],
+    mut parent: Vec<u32>,
+    mut rank: Vec<u8>,
+    g: u32,
+) {
+    if unified[g.to_u64()] {
+        return
+    }
+    let start = starts[g.to_u64()].to_u64()
+    let end = starts[g.to_u64() + 1u64].to_u64()
+    let rep = members[start]
+    let i = start + 1u64
+    while i < end {
+        may_uf_union(mut parent, mut rank, rep, members[i])
+        i += 1u64
+    }
+    unified[g.to_u64()] = true
+}
+
+priv fn may_wg_union_groups(
+    mut parent: Vec<u32>,
+    mut rank: Vec<u8>,
+    mut unified: Vec<bool>,
+    starts: [u32],
+    members: [u32],
+    a: u32,
+    b: u32,
+) {
+    if a == b {
+        may_wg_unite_group(mut unified, starts, members, mut parent, mut rank, a)
+        return
+    }
+    may_wg_unite_group(mut unified, starts, members, mut parent, mut rank, a)
+    may_wg_unite_group(mut unified, starts, members, mut parent, mut rank, b)
+    let ra = members[starts[a.to_u64()].to_u64()]
+    let rb = members[starts[b.to_u64()].to_u64()]
+    may_uf_union(mut parent, mut rank, ra, rb)
+}
+
+priv fn may_wg_link_complete(
+    mut parent: Vec<u32>,
+    mut rank: Vec<u8>,
+    mut unified: Vec<bool>,
+    starts: [u32],
+    members: [u32],
+    left: [u32],
+    right: [u32],
+) {
+    if left.len() == 0u64 && right.len() == 0u64 {
+        return
+    }
+    let first = if left.len() > 0u64 { left[0u64] } else { right[0u64] }
+    may_wg_unite_group(mut unified, starts, members, mut parent, mut rank, first)
+    let li = 0u64
+    while li < left.len() {
+        may_wg_union_groups(mut parent, mut rank, mut unified, starts, members, first, left[li])
+        li += 1u64
+    }
+    let ri = 0u64
+    while ri < right.len() {
+        may_wg_union_groups(mut parent, mut rank, mut unified, starts, members, first, right[ri])
+        ri += 1u64
+    }
+}
+
+priv fn may_wg_link(
+    mut parent: Vec<u32>,
+    mut rank: Vec<u8>,
+    mut unified: Vec<bool>,
+    pos: [Vec4],
+    starts: [u32],
+    members: [u32],
+    threshold_sq: f32,
+    skip_sq: f64,
+    complete_sq: f64,
+    left: [u32],
+    right: [u32],
+) {
+    if left.len() == 0u64 || right.len() == 0u64 {
+        return
+    }
+    let (alo, ahi) = may_wg_bounds(pos, left)
+    let (blo, bhi) = may_wg_bounds(pos, right)
+    let min_sq = 0.0f64
+    let ax = 0u64
+    while ax < 3u64 {
+        let gap = if ahi[ax] < blo[ax] {
+            blo[ax].to_f64() - ahi[ax].to_f64()
+        } else if bhi[ax] < alo[ax] {
+            alo[ax].to_f64() - bhi[ax].to_f64()
+        } else {
+            0.0f64
+        }
+        min_sq = min_sq + gap * gap
+        ax += 1u64
+    }
+    if min_sq > skip_sq {
+        return
+    }
+    let max_sq = 0.0f64
+    ax = 0u64
+    while ax < 3u64 {
+        let d1 = std.f64.abs(ahi[ax].to_f64() - blo[ax].to_f64())
+        let d2 = std.f64.abs(bhi[ax].to_f64() - alo[ax].to_f64())
+        let d = if d1 > d2 { d1 } else { d2 }
+        max_sq = max_sq + d * d
+        ax += 1u64
+    }
+    if max_sq <= complete_sq {
+        may_wg_link_complete(mut parent, mut rank, mut unified, starts, members, left, right)
+        return
+    }
+    if may_sat_mul_u64(left.len(), right.len()) <= 64u64 {
+        let li = 0u64
+        while li < left.len() {
+            let a = left[li]
+            let p = pos[a.to_u64()]
+            let rj = 0u64
+            while rj < right.len() {
+                let b = right[rj]
+                let q = pos[b.to_u64()]
+                let ox = q.x - p.x
+                let oy = q.y - p.y
+                let oz = q.z - p.z
+                let d2v = (ox * ox + oy * oy) + oz * oz
+                if d2v <= threshold_sq {
+                    may_wg_union_groups(mut parent, mut rank, mut unified, starts, members, a, b)
+                }
+                rj += 1u64
+            }
+            li += 1u64
+        }
+        return
+    }
+    if left.len() >= right.len() {
+        let (l0, l1) = may_wg_split(pos, left)
+        may_wg_link(
+            mut parent,
+            mut rank,
+            mut unified,
+            pos,
+            starts,
+            members,
+            threshold_sq,
+            skip_sq,
+            complete_sq,
+            l0.view_of(),
+            right
+        )
+        may_wg_link(
+            mut parent,
+            mut rank,
+            mut unified,
+            pos,
+            starts,
+            members,
+            threshold_sq,
+            skip_sq,
+            complete_sq,
+            l1.view_of(),
+            right
+        )
+    } else {
+        let (r0, r1) = may_wg_split(pos, right)
+        may_wg_link(
+            mut parent,
+            mut rank,
+            mut unified,
+            pos,
+            starts,
+            members,
+            threshold_sq,
+            skip_sq,
+            complete_sq,
+            left,
+            r0.view_of()
+        )
+        may_wg_link(
+            mut parent,
+            mut rank,
+            mut unified,
+            pos,
+            starts,
+            members,
+            threshold_sq,
+            skip_sq,
+            complete_sq,
+            left,
+            r1.view_of()
+        )
+    }
+}
+
+priv fn may_cmp_key(a: DetKey3i64, b: DetKey3i64) -> std.Ordering {
+    if a.x != b.x {
+        if a.x < b.x {
+            return std.Ordering.Less
+        }
+        return std.Ordering.Greater
+    }
+    if a.y != b.y {
+        if a.y < b.y {
+            return std.Ordering.Less
+        }
+        return std.Ordering.Greater
+    }
+    if a.z < b.z {
+        return std.Ordering.Less
+    }
+    if a.z > b.z {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn may_sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 {
+        if a > std.i64.MAX - b {
+            return std.i64.MAX
+        }
+    } else if b < 0i64 {
+        if a < std.i64.MIN - b {
+            return std.i64.MIN
+        }
+    }
+    a + b
+}
+
+priv fn may_build_grid(lo: u64, hi: u64, positions: [Vec4], threshold: f32) -> may_Grid {
+    let cells: Map<DetKey3i64, Vec<u32>> = Map.new<DetKey3i64, Vec<u32>>()
+    let keys: Vec<DetKey3i64> = Vec.new<DetKey3i64>()
+    let gid = lo
+    while gid < hi {
+        let p = positions[gid]
+        let kx = std.f32.floor(p.x / threshold).to_i64()
+        let ky = std.f32.floor(p.y / threshold).to_i64()
+        let kz = std.f32.floor(p.z / threshold).to_i64()
+        let key = DetKey3i64.new(kx, ky, kz)
+        if !cells.contains(key) {
+            keys.push(key)
+        }
+        cells.push_entry(key, gid.to_u32())
+        gid += 1u64
+    }
+    keys.sort_by { a, b => may_cmp_key(a, b) }
+    may_Grid { cells: cells, keys: keys }
+}
+
+priv fn may_weld_adjacent(
+    n: u64,
+    count: u64,
+    positions: [Vec4],
+    has_uvs: bool,
+    uvs: [Vec2],
+    threshold: f32,
+) -> may_WeldOut fails { Error } {
+    let total = positions.len()
+    let pi = 0u64
+    while pi < total {
+        if !positions[pi].is_finite() {
+            fail err("non-finite array weld position")
+        }
+        pi += 1u64
+    }
+    if has_uvs && uvs.len() != total {
+        fail err("uv buffer length mismatch during merge")
+    }
+    let parent: Vec<u32> = Vec.with_capacity(total)
+    let i = 0u64
+    while i < total {
+        parent.push(i.to_u32())
+        i += 1u64
+    }
+    if count <= 1u64 {
+        let remap: Vec<u32> = Vec.with_capacity(total)
+        let ri = 0u64
+        while ri < total {
+            remap.push(ri.to_u32())
+            ri += 1u64
+        }
+        let out_uv: Vec<Vec2> = if has_uvs {
+            uvs.to_vec()
+        } else {
+            Vec.new<Vec2>()
+        }
+        return may_WeldOut {
+            pos: positions.to_vec()
+            uv: out_uv
+            remap: remap
+        }
+    }
+    let rank: Vec<u8> = Vec.filled(total, 0u8)
+
+    let group_pos: Vec<Vec4> = Vec.new<Vec4>()
+    let vertex_group: Vec<u32> = Vec.filled(total, 0u32)
+    let copy_groups: Vec<(u64, u64)> = Vec.with_capacity(count)
+    let lookup: Map<DetKey3u32, u32> = Map.new<DetKey3u32, u32>()
+    let copy = 0u64
+    while copy < count {
+        lookup.clear()
+        let start = group_pos.len()
+        let base = copy * n
+        let j = 0u64
+        while j < n {
+            let p = positions[base + j]
+            let key = DetKey3u32.new(may_norm_bits(p.x), may_norm_bits(p.y), may_norm_bits(p.z))
+            if lookup.lookup(key) is .Some(gid) {
+                vertex_group[base + j] = gid
+            } else {
+                if group_pos.len() > std.u32.MAX.to_u64() {
+                    fail err("welded group count exceeds u32")
+                }
+                let gid2 = group_pos.len().to_u32()
+                group_pos.push(p)
+                lookup.insert(key, gid2)
+                vertex_group[base + j] = gid2
+            }
+            j += 1u64
+        }
+        copy_groups.push((start, group_pos.len()))
+        copy += 1u64
+    }
+
+    let group_count = group_pos.len()
+    let group_starts: Vec<u32> = Vec.filled(group_count + 1u64, 0u32)
+    let vi = 0u64
+    while vi < total {
+        let g = vertex_group[vi]
+        let idx = g.to_u64() + 1u64
+        group_starts[idx] = group_starts[idx] + 1u32
+        vi += 1u64
+    }
+    let gi = 0u64
+    while gi < group_count {
+        group_starts[gi + 1u64] = group_starts[gi + 1u64] + group_starts[gi]
+        gi += 1u64
+    }
+    let cursor: Vec<u32> = Vec.with_capacity(group_count)
+    let ci = 0u64
+    while ci < group_count {
+        cursor.push(group_starts[ci])
+        ci += 1u64
+    }
+    let members: Vec<u32> = Vec.filled(total, 0u32)
+    let old = 0u64
+    while old < total {
+        let g = vertex_group[old]
+        let dst = cursor[g.to_u64()]
+        members[dst.to_u64()] = old.to_u32()
+        cursor[g.to_u64()] = dst + 1u32
+        old += 1u64
+    }
+
+    let th2 = threshold * threshold
+    let skip_sq = th2.to_f64() * 1.0001f64 + 1e-30f64
+    let complete_sq = th2.to_f64() * 0.9999f64
+    let unified: Vec<bool> = Vec.filled(group_count, false)
+    let first_group = copy_groups[0u64]
+    let prev_grid = may_build_grid(
+        first_group.0,
+        first_group.1,
+        group_pos.view_of(),
+        threshold
+    )
+    let cc = 0u64
+    while cc < count - 1u64 {
+        let next_g = copy_groups[cc + 1u64]
+        let cur_grid = may_build_grid(next_g.0, next_g.1, group_pos.view_of(), threshold)
+        let kk = 0u64
+        while kk < cur_grid.keys.len() {
+            let key = cur_grid.keys[kk]
+            if cur_grid.cells.lookup(key) is .Some(right_vec) {
+                let right_slice = right_vec.view_of()
+                let dx = -1i64
+                while dx <= 1i64 {
+                    let dy = -1i64
+                    while dy <= 1i64 {
+                        let dz = -1i64
+                        while dz <= 1i64 {
+                            let neighbor = DetKey3i64.new(
+                                may_sat_add_i64(key.x, dx),
+                                may_sat_add_i64(key.y, dy),
+                                may_sat_add_i64(key.z, dz)
+                            )
+                            if prev_grid.cells.lookup(neighbor) is .Some(left_vec) {
+                                may_wg_link(
+                                    mut parent,
+                                    mut rank,
+                                    mut unified,
+                                    group_pos.view_of(),
+                                    group_starts.view_of(),
+                                    members.view_of(),
+                                    th2,
+                                    skip_sq,
+                                    complete_sq,
+                                    left_vec.view_of(),
+                                    right_slice
+                                )
+                            }
+                            dz += 1i64
+                        }
+                        dy += 1i64
+                    }
+                    dx += 1i64
+                }
+            }
+            kk += 1u64
+        }
+        prev_grid = cur_grid
+        cc += 1u64
+    }
+
+    let remap: Vec<u32> = Vec.filled(total, 0u32)
+    let root_to_new: Vec<u32> = Vec.filled(total, std.u32.MAX)
+    let out_positions: Vec<Vec4> = Vec.with_capacity(total)
+    let out_uvs: Vec<Vec2> = if has_uvs {
+        Vec.with_capacity(total)
+    } else {
+        Vec.new<Vec2>()
+    }
+    let old2 = 0u64
+    while old2 < total {
+        let root = may_uf_find(mut parent, old2.to_u32()).to_u64()
+        let new_id = root_to_new[root]
+        if new_id == std.u32.MAX {
+            let id = out_positions.len().to_u32()
+            out_positions.push(positions[old2])
+            if has_uvs {
+                out_uvs.push(uvs[old2])
+            }
+            root_to_new[root] = id
+            new_id = id
+        }
+        remap[old2] = new_id
+        old2 += 1u64
+    }
+    may_WeldOut { pos: out_positions, uv: out_uvs, remap: remap }
+}
+
+// ---------------------------------------------------------------------------
+// Modifier apply (GPU paths + CPU path with exact weld)
+// ---------------------------------------------------------------------------
+
+pub fn Array.apply(op: Array, mut e: Engine, m: Mesh) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    if op.count < 1u32 {
+        fail err("array count must be at least 1")
+    }
+    if !op.constant.is_finite() {
+        fail err("array constant offset must be finite")
+    }
+    if !op.relative.is_finite() {
+        fail err("array relative offset must be finite")
+    }
+    let object = affine(op.object)?
+    if op.merge is .Some(merge) {
+        if !(std.f32.is_finite(merge) && merge > 0.0f32) {
+            fail err("array merge threshold must be positive and finite")
+        }
+    }
+    if op.merge.is_some() && e.is_gpu() {
+        fail err("Array merge requires CPU topology planning; use the CPU engine")
+    }
+
+    m.validate()?
+    let n = m.vertex_count()
+    let count = op.count.to_u64()
+    if n != 0u64 && count > std.u64.MAX / n {
+        fail err("array vertex count overflow")
+    }
+    let total_vertices = n * count
+    let total_vertices_u32 = check_size(total_vertices)?
+
+    let f_count = m.topology.face_count()
+    let orig_offsets_len = m.topology.face_offsets.len()
+    if orig_offsets_len == 0u64 {
+        fail err("topology has no face offsets")
+    }
+    if m.topology.face_offsets[0u64] != 0u32 {
+        fail err("topology face offsets must start at 0")
+    }
+    if m.topology.face_offsets[orig_offsets_len - 1u64].to_u64() > m.topology.indices.len() {
+        fail err("topology face offsets exceed index buffer")
+    }
+    let oi = 0u64
+    while oi + 1u64 < orig_offsets_len {
+        if m.topology.face_offsets[oi + 1u64] < m.topology.face_offsets[oi] {
+            fail err("topology face offsets must be monotonic")
+        }
+        oi += 1u64
+    }
+    let ii = 0u64
+    while ii < m.topology.indices.len() {
+        if m.topology.indices[ii].to_u64() >= n {
+            fail err("topology index out of bounds")
+        }
+        ii += 1u64
+    }
+
+    if n == 0u64 {
+        if f_count != 0u64 {
+            fail err("mesh has faces without vertices")
+        }
+        return m.clone()
+    }
+
+    let orig_indices_len = m.topology.indices.len()
+    if orig_indices_len != 0u64 && count > std.u64.MAX / orig_indices_len {
+        fail err("array index count overflow")
+    }
+    let total_indices = orig_indices_len * count
+    let _ = check_size(total_indices)?
+    if f_count != 0u64 && count > std.u64.MAX / f_count {
+        fail err("array face count overflow")
+    }
+    let total_faces = f_count * count
+    let _ = check_size(total_faces)?
+
+    if f_count > 0u64 {
+        if m.materials.len() != f_count {
+            fail err("material count mismatch")
+        }
+        if m.smooth.len() != f_count {
+            fail err("smooth count mismatch")
+        }
+    } else {
+        if !m.materials.is_empty() {
+            fail err("material count mismatch")
+        }
+        if !m.smooth.is_empty() {
+            fail err("smooth count mismatch")
+        }
+    }
+    if !m.uvs.is_empty() && m.uvs.len() != n {
+        fail err("uv count mismatch")
+    }
+
+    let topology = may_build_topology(m, object, n, count, f_count, total_indices, total_faces)
+
+    if e.is_gpu() {
+        let bounds: Buf = if may_is_zero_vec3(op.relative) {
+            let zero_bounds: Vec<Vec4> = Vec.with_capacity(2u64)
+            zero_bounds.push(Vec4.ZERO)
+            zero_bounds.push(Vec4.ZERO)
+            e.upload_vec4(zero_bounds.view_of())?
+        } else {
+            let bnd = e.alloc(2u64, 4u32)?
+            let n_u32 = n.to_u32()
+            let bb: Vec<BufBind> = Vec.with_capacity(2u64)
+            bb.push(BufBind.ro_f32(0u32, m.positions.clone()))
+            bb.push(BufBind.rw_f32(0u32, bnd.clone()))
+            e.dispatch(
+                KernelId.ArrayBounds,
+                64u64,
+                bb.view_of(),
+                [n_u32, 0u32, 0u32, 0u32]
+            )?
+            bnd
+        }
+        defer { e.release(bounds) }
+        let cols: Vec<Vec4> = Vec.with_capacity(4u64)
+        cols.push(object.x_axis)
+        cols.push(object.y_axis)
+        cols.push(object.z_axis)
+        cols.push(object.w_axis)
+        let obj_cols = e.upload_vec4(cols.view_of())?
+        defer { e.release(obj_cols) }
+        let out_positions = e.alloc(total_vertices, 4u32)?
+        let n_u32 = n.to_u32()
+        let ob: Vec<BufBind> = Vec.with_capacity(4u64)
+        ob.push(BufBind.ro_f32(0u32, m.positions.clone()))
+        ob.push(BufBind.ro_f32(1u32, bounds.clone()))
+        ob.push(BufBind.ro_f32(2u32, obj_cols.clone()))
+        ob.push(BufBind.rw_f32(0u32, out_positions.clone()))
+        e.dispatch(
+            KernelId.ArrayTransform,
+            total_vertices,
+            ob.view_of(),
+            [
+                total_vertices_u32,
+                0u32,
+                n_u32,
+                0u32,
+                pack_f32(op.constant.x),
+                pack_f32(op.constant.y),
+                pack_f32(op.constant.z),
+                pack_f32(op.relative.x),
+                pack_f32(op.relative.y),
+                pack_f32(op.relative.z),
+                0u32,
+                0u32
+            ]
+        )?
+
+        let out_uvs = if m.uvs.is_empty() {
+            m.uvs.clone()
+        } else {
+            let ids = may_repeat_ids(n, count)
+            gather(mut e, m.uvs, ids.view_of())?
+        }
+        let ids_f = may_repeat_ids(f_count, count)
+        let out_materials: Buf = if f_count > 0u64 {
+            gather(mut e, m.materials, ids_f.view_of())?
+        } else {
+            m.materials.clone()
+        }
+        let out_smooth: Buf = if f_count > 0u64 {
+            gather(mut e, m.smooth, ids_f.view_of())?
+        } else {
+            m.smooth.clone()
+        }
+        return Mesh.from_parts(
+            mut e,
+            move out_positions,
+            move out_uvs,
+            move topology,
+            move out_materials,
+            move out_smooth
+        )?
+    }
+
+    let positions = m.positions.cpu_vec4()?
+    let lo = Vec3.splat(std.f32.INFINITY)
+    let hi = Vec3.splat(std.f32.NEG_INFINITY)
+    let size = if may_is_zero_vec3(op.relative) {
+        Vec3.ZERO
+    } else {
+        let pi = 0u64
+        while pi < positions.len() {
+            let p = positions[pi]
+            let v = Vec3.new(p.x, p.y, p.z)
+            lo = lo.min(v)
+            hi = hi.max(v)
+            pi += 1u64
+        }
+        hi.sub(lo)
+    }
+    let base_offset = Vec3.new(
+        op.constant.x + op.relative.x * size.x,
+        op.constant.y + op.relative.y * size.y,
+        op.constant.z + op.relative.z * size.z
+    )
+
+    let out_positions: Vec<Vec4> = Vec.with_capacity(total_vertices)
+    let step = Mat4.from_translation(base_offset).mul(object)
+    let xf = Mat4.IDENTITY
+    let copy = 0u64
+    while copy < count {
+        let pi = 0u64
+        while pi < positions.len() {
+            out_positions.push(xf.mul_vec4(positions[pi]))
+            pi += 1u64
+        }
+        xf = xf.mul(step)
+        copy += 1u64
+    }
+
+    let uvs_present = !m.uvs.is_empty()
+    let out_uvs: Vec<Vec2> = if uvs_present {
+        Vec.with_capacity(total_vertices)
+    } else {
+        Vec.new<Vec2>()
+    }
+    if uvs_present {
+        let uvs = m.uvs.cpu_vec2()?
+        let cc = 0u64
+        while cc < count {
+            let ui = 0u64
+            while ui < uvs.len() {
+                out_uvs.push(uvs[ui])
+                ui += 1u64
+            }
+            cc += 1u64
+        }
+    }
+
+    let owners: Vec<u32> = Vec.with_capacity(total_faces)
+    let topology_mut = topology
+    if op.merge is .Some(threshold) {
+        let welded = may_weld_adjacent(
+            n,
+            count,
+            out_positions.view_of(),
+            uvs_present,
+            out_uvs.view_of(),
+            threshold
+        )?
+        out_positions = welded.pos
+        out_uvs = welded.uv
+        let compact = Topology.empty()
+        let seen: Vec<u32> = Vec.filled(out_positions.len(), 0u32)
+        let generation = 0u32
+        let face_n = topology_mut.face_count()
+        let fi = 0u64
+        while fi < face_n {
+            generation = generation.wrapping_add(1u32)
+            let face = topology_mut.face(fi)
+            let mapped: Vec<u32> = Vec.with_capacity(face.len())
+            let k = 0u64
+            while k < face.len() {
+                let v = face[k]
+                let r = welded.remap[v.to_u64()]
+                if seen[r.to_u64()] != generation {
+                    seen[r.to_u64()] = generation
+                    mapped.push(r)
+                }
+                k += 1u64
+            }
+            if mapped.len() >= 3u64 {
+                compact.push(mapped.view_of())?
+                owners.push((fi % f_count).to_u32())
+            }
+            fi += 1u64
+        }
+        topology_mut = compact
+    } else {
+        let f_ids = may_repeat_ids(f_count, count)
+        let oi2 = 0u64
+        while oi2 < f_ids.len() {
+            owners.push(f_ids[oi2])
+            oi2 += 1u64
+        }
+    }
+
+    let pbuf = e.upload_vec4(out_positions.view_of())?
+    let ubuf = e.upload_vec2(out_uvs.view_of())?
+    let mbuf = gather(mut e, m.materials, owners.view_of())?
+    let sbuf = gather(mut e, m.smooth, owners.view_of())?
+    Mesh.from_parts(
+        mut e,
+        move pbuf,
+        move ubuf,
+        move topology_mut,
+        move mbuf,
+        move sbuf
+    )?
+}

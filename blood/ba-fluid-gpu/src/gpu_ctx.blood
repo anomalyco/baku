@@ -1,0 +1,634 @@
+namespace ba_fluid_gpu
+
+// GPU execution substrate over `graphics.gpu` + `graphics.dispatch` + `graphics.dispatch.gpu`.
+//
+// Binding ABI (mirrors `graphics.shaders` exactly):
+//   UBO params : (0, 0)         Metal [[buffer(0)]]       (arbitrary multiple-of-4-word size via add_uniform!)
+//   RO f32  s  : (0, 1 + s)     Metal [[buffer(1 + s)]]   s in 0..=6
+//   RO u32  s  : (0, 8 + s)     Metal [[buffer(8 + s)]]   s in 0..=7
+//   RW f32  s  : (3, 16 + s)    Metal [[buffer(16 + s)]]  s in 0..=7
+//   RW u32  s  : (3, 24 + s)    Metal [[buffer(24 + s)]]  s in 0..=6
+//   RW i32  s  : (3, 24 + s)    Metal [[buffer(24 + s)]]  s in 0..=6 (shared with RW u32)
+//
+// All solver buffers are `Lifetime.Persistent` inside `graphics.dispatch.gpu.Runner`
+// so `CmdBatch` can transparently chunk submissions below `graphics.gpu_runtime`'s
+// per-command-buffer resource-use limit (16384) without ever capping total iterations,
+// substeps, particles, or frames.
+
+/// Per-submission chunk thresholds (stay safely below gpu_runtime's 16384 uses / 4096 resources).
+/// These are command-buffer flush points, NOT caps on solver work.
+priv const BATCH_FLUSH_STEPS: u64 = 512u64
+priv const BATCH_FLUSH_USES: u64 = 4096u64
+
+/// Precompiled MSL + SPIR-V (base64) + BLAKE3 hex hash of the wrapped Slang source.
+@derive(Eq, Show)
+pub struct CompiledBlob {
+    pub hash: str
+    pub msl: str
+    pub spv_b64: str
+}
+
+/// Metadata + builder output for one portable `graphics.shaders` compute entry point.
+pub struct KernelSpec {
+    pub group: str
+    pub name: str
+    pub param_words: u32
+    pub program: graphics.shaders.ComputeProgram
+}
+
+pub fn KernelSpec.full_name(s: KernelSpec) -> str {
+    "fluid.${s.group}.${s.name}"
+}
+
+pub fn kernel_full_name(group: str, name: str) -> str {
+    "fluid.$group.$name"
+}
+
+/// Summary of the active GPU adapter (no hardcoded caps; reflects real driver limits).
+@derive(Eq, Show)
+pub struct GpuAdapterSummary {
+    pub backend: str
+    pub max_buffer_size: u64
+    pub max_storage_buffer_binding_size: u64
+    pub max_storage_buffers_per_stage: u32
+    pub max_workgroup_storage_bytes: u32
+    pub max_compute_workgroup_invocations: u32
+    pub max_compute_workgroups_per_dim: u32
+    pub supports_timestamps: bool
+}
+
+pub fn backend_label(b: graphics.gpu.BackendKind) -> str {
+    match b {
+        .Sim => "Sim"
+        .Metal => "Metal"
+        .Vulkan => "Vulkan"
+        .D3d12 => "D3D12"
+        .WebGpu => "WebGPU"
+    }
+}
+
+/// Lightweight handle to a persistent buffer owned by `GpuContext`'s `Runner`.
+/// `bytes` is always a nonzero multiple of 4.
+@derive(Eq, Show)
+pub struct GpuBuf {
+    pub name: str
+    pub bytes: u64
+    pub generation: u64 = 0u64
+    pub indirect: bool = false
+}
+
+pub fn GpuBuf.words(b: GpuBuf) -> u64 { b.bytes / 4u64 }
+
+/// Symbolic buffer binding for `CmdBatch`.
+@derive(Eq, Show)
+pub struct BufBind {
+    pub group: u32
+    pub binding: u32
+    pub buf: GpuBuf
+    pub access: graphics.dispatch.Access
+    pub offset: u64 = 0u64
+    pub size: Option<u64> = .None
+}
+
+pub fn bind_ro_f(slot: u32, buf: GpuBuf) -> BufBind {
+    BufBind { group: 0u32, binding: 1u32 + slot, buf: buf.clone(), access: .Read }
+}
+
+pub fn bind_ro_u(slot: u32, buf: GpuBuf) -> BufBind {
+    BufBind { group: 0u32, binding: 8u32 + slot, buf: buf.clone(), access: .Read }
+}
+
+pub fn bind_rw_f(slot: u32, buf: GpuBuf) -> BufBind {
+    BufBind { group: 3u32, binding: 16u32 + slot, buf: buf.clone(), access: .ReadWrite }
+}
+
+pub fn bind_rw_u(slot: u32, buf: GpuBuf) -> BufBind {
+    BufBind { group: 3u32, binding: 24u32 + slot, buf: buf.clone(), access: .ReadWrite }
+}
+
+pub fn bind_rw_i(slot: u32, buf: GpuBuf) -> BufBind {
+    BufBind { group: 3u32, binding: 24u32 + slot, buf: buf.clone(), access: .ReadWrite }
+}
+
+pub fn bind_ro_f_range(slot: u32, buf: GpuBuf, offset: u64, size: u64) -> BufBind {
+    BufBind { group: 0u32, binding: 1u32 + slot, buf: buf.clone(), access: .Read, offset, size: .Some(size) }
+}
+
+pub fn bind_ro_u_range(slot: u32, buf: GpuBuf, offset: u64, size: u64) -> BufBind {
+    BufBind { group: 0u32, binding: 8u32 + slot, buf: buf.clone(), access: .Read, offset, size: .Some(size) }
+}
+
+pub fn bind_rw_f_range(slot: u32, buf: GpuBuf, offset: u64, size: u64) -> BufBind {
+    BufBind { group: 3u32, binding: 16u32 + slot, buf: buf.clone(), access: .ReadWrite, offset, size: .Some(size) }
+}
+
+pub fn bind_rw_u_range(slot: u32, buf: GpuBuf, offset: u64, size: u64) -> BufBind {
+    BufBind { group: 3u32, binding: 24u32 + slot, buf: buf.clone(), access: .ReadWrite, offset, size: .Some(size) }
+}
+
+/// 2D-wrapped 1D workgroup dispatch using fixed row pitch `DISPATCH_ROW_MAX = 65535`.
+/// Whenever `y > 1`, `x == 65535`, so `gid.x + gid.y * (65535 * wg_x)` equals the exact
+/// linear thread index with zero `num_workgroups` builtin dependency on Metal.
+/// Supports up to `65535 * 65535 * wg_x` threads (over 5e11 at wg=128).
+pub fn dispatch_groups_1d(groups: u64) -> (u32, u32, u32) fails { FluidError } {
+    if groups == 0u64 { return (0u32, 0u32, 0u32) }
+    let row = DISPATCH_ROW_MAX.to_u64()
+    if groups <= row {
+        return (groups.to_u32(), 1u32, 1u32)
+    }
+    let y = div_ceil_u64(groups, row)
+    if y <= row {
+        return (DISPATCH_ROW_MAX, y.to_u32(), 1u32)
+    }
+    let z = div_ceil_u64(y, row)
+    if z > row {
+        fail err_gpu("dispatch group count $groups exceeds 3D hardware workgroup grid 65535^3")
+    }
+    (DISPATCH_ROW_MAX, DISPATCH_ROW_MAX, z.to_u32())
+}
+
+pub fn dispatch_1d(count: u64, wg_x: u32) -> (u32, u32, u32) fails { FluidError } {
+    if count == 0u64 { return (0u32, 0u32, 0u32) }
+    let groups = div_ceil_u64(count, wg_x.to_u64())
+    dispatch_groups_1d(groups)?
+}
+
+/// Cached compiled kernel signatures, keyed by `"fluid.<group>.<name>"`.
+pub struct KernelCache {
+    priv sigs: Map<str, graphics.dispatch.Kernel>
+}
+
+pub fn KernelCache.new() -> KernelCache {
+    KernelCache { sigs: Map.new<str, graphics.dispatch.Kernel>() }
+}
+
+pub fn KernelCache.get(c: KernelCache, full_name: str) -> Option<graphics.dispatch.Kernel> {
+    c.sigs.lookup(full_name)
+}
+
+pub fn KernelCache.insert(mut c: KernelCache, full_name: str, move sig: graphics.dispatch.Kernel) {
+    c.sigs.insert(full_name.clone(), move sig)
+}
+
+pub fn KernelCache.len(c: KernelCache) -> u64 { c.sigs.len() }
+
+priv fn gpu_err_detail(msg: str) -> FluidError needs { graphics.gpu.Gpu } {
+    let detail = graphics.gpu.Gpu.last_error_detail() ?? ""
+    if detail.is_empty() {
+        err_gpu(msg)
+    } else {
+        err_gpu("$msg: $detail")
+    }
+}
+
+pub fn map_dispatch_gpu_error(e: graphics.dispatch.gpu.Error) -> FluidError needs { graphics.gpu.Gpu } {
+    let step_s = match e.step {
+        .Some(i) => " (step $i)"
+        .None => ""
+    }
+    match e.kind {
+        .Gpu { cause } => match cause {
+            .NoDevice => err_gpu_unavailable("no GPU adapter available$step_s: ${e.kind}")
+            _ => gpu_err_detail("GPU dispatch error$step_s: ${e.kind}")
+        }
+        _ => gpu_err_detail("GPU dispatch error$step_s: ${e.kind}")
+    }
+}
+
+pub fn map_dispatch_error(e: graphics.dispatch.Error) -> FluidError {
+    err_gpu("dispatch list validation error: $e")
+}
+
+/// Register a kernel into an arbitrary `Runner` + `KernelCache` using `BindingManifest.add_uniform`
+/// for arbitrary-size UBOs at `(0, 0)` / Metal `buffer(0)` (no 128-byte push-constant ceiling).
+pub fn register_kernel_blob(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    full_name: str,
+    program: graphics.shaders.ComputeProgram,
+    param_words: u32,
+    blob: CompiledBlob,
+    is_metal: bool,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { FluidError } {
+    if cache.get(full_name) is .Some(sig) {
+        return sig
+    }
+    let manifest = program.manifest()
+    if param_words > 0u32 && manifest.reads_inputs {
+        let ubo_bytes = param_words * 4u32
+        manifest.add_uniform("pr_params", 0u32, 0u32, 0u32, ubo_bytes, graphics.shaders.StageMask.compute()) catch {
+            _ => fail err_gpu("kernel $full_name manifest add_uniform($ubo_bytes) failed")
+        }
+    }
+    let module = if is_metal {
+        graphics.dispatch.gpu.KernelModule {
+            format: .Msl,
+            entry: "cs_main",
+            bytes: std.bytes.of_str(blob.msl),
+            params: .Some(graphics.dispatch.gpu.ParamsMode.None),
+        }
+    } else {
+        let enc = std.bytes.of_str(blob.spv_b64)
+        let decoded = std.enc.base64_decode_vec(enc.view_of(), .Standard) catch {
+            _ => fail err_gpu("kernel $full_name has invalid SPIR-V base64")
+        }
+        // Slang -O2 strips descriptors it proves dead, while Vulkan's bind-group
+        // replay rejects any binding absent from the reflected SPIR-V layout.
+        // Prune the manifest against the compiled SPIR-V so both always agree.
+        let spv_info = graphics.shader_reflect.parse_spirv(decoded.view_of()) catch {
+            _ => fail err_gpu("kernel $full_name SPIR-V reflection failed")
+        }
+        let kept = Vec.with_capacity<graphics.shaders.ManifestBinding>(manifest.bindings.len())
+        let kept_ubo = false
+        for mb in manifest.bindings {
+            if spv_info.binding_for(mb.group, mb.binding).is_some() {
+                if mb.group == 0u32 && mb.binding == 0u32 { kept_ubo = true }
+                kept.push(mb.clone())
+            }
+        }
+        manifest.bindings = move kept
+        if !kept_ubo {
+            manifest.reads_inputs = false
+            manifest.input_lanes = 0u64
+        }
+        graphics.dispatch.gpu.KernelModule {
+            format: .Spirv,
+            entry: "main",
+            bytes: move decoded,
+            params: .Some(graphics.dispatch.gpu.ParamsMode.None),
+        }
+    }
+    let sig = runner.set_compiled_kernel(full_name, manifest, module) catch {
+        ge => fail map_dispatch_gpu_error(ge)
+    }
+    let ret = sig.clone()
+    cache.insert(full_name, move sig)
+    move ret
+}
+
+/// Owned GPU context wrapping a `graphics.dispatch.gpu.Runner`, lazy `KernelCache`,
+/// and unique scoped buffer naming.
+pub linear struct GpuContext {
+    pub runner: graphics.dispatch.gpu.Runner
+    pub cache: KernelCache
+    pub caps: graphics.gpu.DeviceCapabilities
+    priv next_scope: u64
+    priv next_buf: u64
+    priv total_gpu_ns: u64
+}
+
+pub fn GpuContext.new() -> GpuContext needs { graphics.gpu.Gpu } fails { FluidError } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    if caps.max_buffer_size == 0u64 {
+        fail err_gpu_unavailable("no GPU adapter available (max_buffer_size == 0)")
+    }
+    GpuContext {
+        runner: graphics.dispatch.gpu.Runner.new(),
+        cache: KernelCache.new(),
+        caps,
+        next_scope: 1u64,
+        next_buf: 1u64,
+        total_gpu_ns: 0u64,
+    }
+}
+
+pub fn GpuContext.destroy(move ctx: GpuContext) needs { graphics.gpu.Gpu } {
+    let GpuContext { runner, cache: _, caps: _, next_scope: _, next_buf: _, total_gpu_ns: _ } = move ctx
+    runner.destroy()
+}
+
+pub fn GpuContext.is_metal(ctx: GpuContext) -> bool {
+    ctx.caps.backend is .Metal
+}
+
+pub fn GpuContext.storage_limit(ctx: GpuContext) -> u64 {
+    if ctx.caps.max_storage_buffer_binding_size > 0u64 {
+        min_u64(ctx.caps.max_buffer_size, ctx.caps.max_storage_buffer_binding_size)
+    } else {
+        ctx.caps.max_buffer_size
+    }
+}
+
+pub fn GpuContext.adapter_summary(ctx: GpuContext) -> GpuAdapterSummary {
+    GpuAdapterSummary {
+        backend: backend_label(ctx.caps.backend),
+        max_buffer_size: ctx.caps.max_buffer_size,
+        max_storage_buffer_binding_size: ctx.caps.max_storage_buffer_binding_size,
+        max_storage_buffers_per_stage: ctx.caps.max_storage_buffers_per_stage,
+        max_workgroup_storage_bytes: ctx.caps.max_workgroup_storage_bytes,
+        max_compute_workgroup_invocations: ctx.caps.max_compute_workgroup_invocations,
+        max_compute_workgroups_per_dim: ctx.caps.max_compute_workgroups_per_dim,
+        supports_timestamps: ctx.caps.supports_timestamps,
+    }
+}
+
+pub fn GpuContext.last_gpu_time_ns(ctx: GpuContext) -> Option<u64> {
+    ctx.runner.last_gpu_time_ns()
+}
+
+pub fn GpuContext.total_gpu_time_ns(ctx: GpuContext) -> u64 {
+    ctx.total_gpu_ns
+}
+
+pub fn GpuContext.reset_gpu_time(mut ctx: GpuContext) {
+    ctx.total_gpu_ns = 0u64
+}
+
+pub fn GpuContext.alloc_scope(mut ctx: GpuContext, tag: str) -> str {
+    let id = ctx.next_scope
+    ctx.next_scope += 1u64
+    "fl/$tag/$id/"
+}
+
+pub fn GpuContext.check_buf_size(ctx: GpuContext, label: str, bytes: u64) fails { FluidError } {
+    let lim = ctx.storage_limit()
+    if lim > 0u64 && bytes > lim {
+        fail err_budget(bytes, lim, label)
+    }
+}
+
+/// Allocate a zero-seeded persistent GPU buffer handle (lazily backed on first `run` or `write`).
+/// `bytes` is rounded up to a nonzero multiple of 4.
+pub fn GpuContext.alloc_buf(mut ctx: GpuContext, scope: str, label: str, bytes: u64, indirect: bool = false) -> GpuBuf fails { FluidError } {
+    let actual = if bytes == 0u64 { 4u64 } else { align_up_u64(bytes, 4u64) }
+    ctx.check_buf_size(label, actual)?
+    let id = ctx.next_buf
+    ctx.next_buf += 1u64
+    GpuBuf { name: "$scope$label#$id", bytes: actual, generation: 1u64, indirect }
+}
+
+/// Allocate and immediately seed a persistent GPU buffer with `words` (empty -> single zero word).
+pub fn GpuContext.alloc_buf_init(mut ctx: GpuContext, scope: str, label: str, words: [u32], indirect: bool = false) -> GpuBuf needs { graphics.gpu.Gpu } fails { FluidError } {
+    let actual_bytes = if words.is_empty() { 4u64 } else { checked_mul_u64(words.len(), 4u64, label)? }
+    let buf = ctx.alloc_buf(scope, label, actual_bytes, indirect)?
+    if words.is_empty() {
+        let z: [u32; 1] = [0u32]
+        ctx.runner.write(buf.name, z, .Some(buf.generation))
+    } else {
+        ctx.runner.write(buf.name, words, .Some(buf.generation))
+    }
+    move buf
+}
+
+/// Replace the entire contents of `buf` (must match `buf.bytes`).
+pub fn GpuContext.write_buf(mut ctx: GpuContext, buf: GpuBuf, words: [u32]) needs { graphics.gpu.Gpu } fails { FluidError } {
+    let got = words.len() * 4u64
+    if got != buf.bytes {
+        fail err_gpu("write_buf(${buf.name}): got $got bytes, expected ${buf.bytes}")
+    }
+    ctx.runner.write(buf.name, words, .Some(buf.generation))
+}
+
+/// Overwrite a sub-range of `buf` starting at `offset_bytes` (must be 4-byte aligned).
+/// If the buffer has not yet been materialized on GPU, materializes it zero-filled first.
+pub fn GpuContext.write_range(mut ctx: GpuContext, buf: GpuBuf, offset_bytes: u64, words: [u32]) needs { graphics.gpu.Gpu } fails { FluidError } {
+    if words.is_empty() { return }
+    let res = try ctx.runner.write_range(buf.name, offset_bytes, words)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e.kind is .NotStored {
+                let byte_len = checked_mul_u64(words.len(), 4u64, "write_range")?
+                if offset_bytes % 4u64 != 0u64 || offset_bytes > buf.bytes || byte_len > buf.bytes - offset_bytes {
+                    fail err_gpu("write_range(${buf.name}): range out of bounds (offset=$offset_bytes, words=${words.len()}, cap=${buf.bytes})")
+                }
+                if offset_bytes == 0u64 && byte_len == buf.bytes {
+                    ctx.runner.write(buf.name, words, .Some(buf.generation))
+                } else {
+                    // Materialize zero-filled directly on the GPU (avoids huge host Vec allocs).
+                    let init_batch = CmdBatch.new()
+                    init_batch.fill(mut ctx, buf, 0u32)?
+                    init_batch.flush(mut ctx)?
+                    ctx.runner.write_range(buf.name, offset_bytes, words) catch {
+                        e2 => fail map_dispatch_gpu_error(e2)
+                    }
+                }
+            } else {
+                fail map_dispatch_gpu_error(e)
+            }
+        }
+    }
+}
+
+/// Read back the entire buffer as `Vec<u32>`.
+pub fn GpuContext.read_buf(ctx: GpuContext, buf: GpuBuf) -> Vec<u32> needs { graphics.gpu.Gpu } fails { FluidError } {
+    ctx.runner.read(buf.name) catch {
+        e => {
+            if e.kind is .NotStored {
+                return Vec.filled<u32>(buf.words(), 0u32)
+            }
+            fail map_dispatch_gpu_error(e)
+        }
+    }
+}
+
+/// Read back `[offset_bytes, offset_bytes + size_bytes)` as `Vec<u32>`.
+pub fn GpuContext.read_range(ctx: GpuContext, buf: GpuBuf, offset_bytes: u64, size_bytes: u64) -> Vec<u32> needs { graphics.gpu.Gpu } fails { FluidError } {
+    if size_bytes == 0u64 { return [] }
+    ctx.runner.read_range(buf.name, offset_bytes, size_bytes) catch {
+        e => {
+            if e.kind is .NotStored {
+                if offset_bytes % 4u64 != 0u64 || size_bytes % 4u64 != 0u64 || offset_bytes + size_bytes > buf.bytes {
+                    fail err_gpu("read_range(${buf.name}): out of bounds")
+                }
+                return Vec.filled<u32>(size_bytes / 4u64, 0u32)
+            }
+            fail map_dispatch_gpu_error(e)
+        }
+    }
+}
+
+pub fn GpuContext.free_buf(mut ctx: GpuContext, buf: GpuBuf) needs { graphics.gpu.Gpu } {
+    let _ = ctx.runner.remove(buf.name)
+}
+
+pub fn GpuContext.free_scope(mut ctx: GpuContext, scope: str) needs { graphics.gpu.Gpu } {
+    let _ = ctx.runner.remove_prefix(scope)
+}
+
+/// Lazily compile and cache a registered kernel by `(group, name)` using `k_registry` + `gen_index`.
+pub fn GpuContext.ensure_kernel(mut ctx: GpuContext, group: str, name: str) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { FluidError } {
+    let full = kernel_full_name(group, name)
+    if ctx.cache.get(full) is .Some(sig) {
+        return sig
+    }
+    let .Some(spec) = ba_fluid_gpu.k.build_kernel(group, name)? else {
+        fail err_gpu("unknown fluid kernel $group.$name")
+    }
+    let .Some(blob) = ba_fluid_gpu.gen.compiled_blob(group, name) else {
+        fail err_gpu("missing precompiled shader blob for $group.$name (run tools/compile-blood-shaders.sh --pkg fluid)")
+    }
+    let is_metal = ctx.is_metal()
+    register_kernel_blob(mut ctx.runner, mut ctx.cache, full, spec.program, spec.param_words, blob, is_metal)?
+}
+
+/// Execute a single `graphics.dispatch.List` and accumulate GPU timestamp duration if available.
+priv fn step_label(list: graphics.dispatch.List, step: Option<u64>) -> str {
+    let .Some(i) = step else { return "" }
+    if i >= list.steps.len() { return "" }
+    match list.steps[i] {
+        .Compute(d) => " [kernel=${d.kernel}]"
+        .Fill(_) => " [fill]"
+        .Copy(_) => " [copy]"
+    }
+}
+
+pub fn GpuContext.run_list(mut ctx: GpuContext, list: graphics.dispatch.List) needs { graphics.gpu.Gpu } fails { FluidError } {
+    if list.steps.is_empty() { return }
+    ctx.runner.run(list) catch {
+        graphics.dispatch.Error { step, kind } => {
+            let lbl = step_label(list, step)
+            let base = map_dispatch_error(graphics.dispatch.Error { step, kind })
+            fail err_gpu("${base.message()}$lbl")
+        }
+        graphics.dispatch.gpu.Error { step, kind } => {
+            let lbl = step_label(list, step)
+            let base = map_dispatch_gpu_error(graphics.dispatch.gpu.Error { step, kind })
+            if base.is_gpu_unavailable() { fail base }
+            fail err_gpu("${base.message()}$lbl")
+        }
+    }
+    if ctx.runner.last_gpu_time_ns() is .Some(ns) {
+        ctx.total_gpu_ns = std.u64.saturating_add(ctx.total_gpu_ns, ns)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CmdBatch: ergonomic, auto-chunking command recorder over graphics.dispatch.List
+// ---------------------------------------------------------------------------
+
+pub struct CmdBatch {
+    priv list: graphics.dispatch.List
+    priv res_map: Map<str, graphics.dispatch.ResourceId>
+    priv uses: u64
+}
+
+pub fn CmdBatch.new() -> CmdBatch {
+    CmdBatch {
+        list: graphics.dispatch.List {},
+        res_map: Map.new<str, graphics.dispatch.ResourceId>(),
+        uses: 0u64,
+    }
+}
+
+pub fn CmdBatch.is_empty(b: CmdBatch) -> bool { b.list.steps.is_empty() }
+pub fn CmdBatch.step_count(b: CmdBatch) -> u64 { b.list.steps.len() }
+
+priv fn batch_intern(mut b: CmdBatch, buf: GpuBuf) -> graphics.dispatch.ResourceId {
+    if b.res_map.lookup(buf.name) is .Some(id) {
+        return id
+    }
+    let usage: Vec<graphics.dispatch.Usage> = if buf.indirect { [.IndirectDraw] } else { [] }
+    let id = b.list.push(graphics.dispatch.Resource {
+        name: buf.name.clone(),
+        kind: .Buffer { size: buf.bytes },
+        lifetime: .Persistent,
+        seed: .Zero,
+        generation: .Some(buf.generation),
+        usage: move usage,
+    })
+    b.res_map.insert(buf.name.clone(), id)
+    id
+}
+
+pub fn CmdBatch.flush(mut b: CmdBatch, mut ctx: GpuContext) needs { graphics.gpu.Gpu } fails { FluidError } {
+    if b.list.steps.is_empty() { return }
+    let to_run = std.mem.replace(mut b.list, graphics.dispatch.List {})
+    b.res_map = Map.new<str, graphics.dispatch.ResourceId>()
+    b.uses = 0u64
+    ctx.run_list(to_run)?
+}
+
+priv fn batch_maybe_flush(mut b: CmdBatch, mut ctx: GpuContext, extra_uses: u64) needs { graphics.gpu.Gpu } fails { FluidError } {
+    if !b.list.steps.is_empty() && (b.list.steps.len() >= BATCH_FLUSH_STEPS || b.uses + extra_uses > BATCH_FLUSH_USES) {
+        b.flush(mut ctx)?
+    }
+}
+
+pub fn CmdBatch.fill(mut b: CmdBatch, mut ctx: GpuContext, buf: GpuBuf, value: u32, offset: u64 = 0u64, size: Option<u64> = .None) needs { graphics.gpu.Gpu } fails { FluidError } {
+    if size is .Some(sz) && sz == 0u64 { return }
+    batch_maybe_flush(mut b, mut ctx, 1u64)?
+    let id = batch_intern(mut b, buf)
+    b.list.fill(graphics.dispatch.Fill { resource: id, offset, size, value, barrier: true })
+    b.uses += 1u64
+}
+
+pub fn CmdBatch.copy_buf(mut b: CmdBatch, mut ctx: GpuContext, src: GpuBuf, src_off: u64, dst: GpuBuf, dst_off: u64, size: u64) needs { graphics.gpu.Gpu } fails { FluidError } {
+    if size == 0u64 { return }
+    batch_maybe_flush(mut b, mut ctx, 2u64)?
+    let sid = batch_intern(mut b, src)
+    let did = batch_intern(mut b, dst)
+    b.list.copy_range(graphics.dispatch.BufferCopy {
+        source: sid,
+        source_offset: src_off,
+        target: did,
+        target_offset: dst_off,
+        size,
+        barrier: true,
+    })
+    b.uses += 2u64
+}
+
+priv fn batch_push_dispatch(
+    mut b: CmdBatch,
+    sig: graphics.dispatch.Kernel,
+    extent: graphics.dispatch.Extent,
+    binds: [BufBind],
+    move params: Vec<u32>,
+    extra_use: u64,
+) {
+    let kname = sig.name.clone()
+    let has_uniform = !sig.uniforms.is_empty()
+    b.list.declare(sig.clone())
+    let d_binds = Vec.with_capacity<graphics.dispatch.Binding>(sig.bindings.len())
+    for bb in binds {
+        let wanted = for sb in sig.bindings {
+            if sb.group == bb.group && sb.binding == bb.binding { break true }
+        } else { false }
+        if !wanted { continue }
+        let rid = batch_intern(mut b, bb.buf)
+        d_binds.push(graphics.dispatch.Binding.buffer(bb.group, bb.binding, rid, bb.access, bb.offset, bb.size, false))
+    }
+    let d_unis: Vec<graphics.dispatch.UniformBinding> = []
+    if has_uniform {
+        d_unis.push(graphics.dispatch.UniformBinding.inline(0u32, 0u32, move params))
+    }
+    b.list.compute(graphics.dispatch.Dispatch {
+        kernel: move kname,
+        extent,
+        bindings: move d_binds,
+        uniforms: move d_unis,
+        params: .None,
+        barrier: true,
+    })
+    b.uses += binds.len() + 2u64 + extra_use
+}
+
+pub fn CmdBatch.dispatch(
+    mut b: CmdBatch,
+    mut ctx: GpuContext,
+    sig: graphics.dispatch.Kernel,
+    groups: (u32, u32, u32),
+    binds: [BufBind],
+    move params: Vec<u32>,
+) needs { graphics.gpu.Gpu } fails { FluidError } {
+    if groups.0 == 0u32 || groups.1 == 0u32 || groups.2 == 0u32 { return }
+    batch_maybe_flush(mut b, mut ctx, binds.len() + 2u64)?
+    let extent = graphics.dispatch.Extent.Groups { x: groups.0, y: groups.1, z: groups.2 }
+    batch_push_dispatch(mut b, sig, extent, binds, move params, 0u64)
+}
+
+pub fn CmdBatch.dispatch_indirect(
+    mut b: CmdBatch,
+    mut ctx: GpuContext,
+    sig: graphics.dispatch.Kernel,
+    args_buf: GpuBuf,
+    args_offset: u64,
+    binds: [BufBind],
+    move params: Vec<u32>,
+) needs { graphics.gpu.Gpu } fails { FluidError } {
+    batch_maybe_flush(mut b, mut ctx, binds.len() + 3u64)?
+    let aid = batch_intern(mut b, args_buf)
+    let extent = graphics.dispatch.Extent.Indirect { args: aid, offset: args_offset }
+    batch_push_dispatch(mut b, sig, extent, binds, move params, 1u64)
+}

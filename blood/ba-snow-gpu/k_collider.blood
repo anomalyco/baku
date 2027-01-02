@@ -1,0 +1,1148 @@
+namespace ba_snow_gpu
+
+// Bit-for-bit port of crates/ba-snow-gpu/shaders/collider.wgsl.
+//
+// Fixed bindings (see SLOT_CONTRACT.txt):
+//   shapes  = ro_buf(13u32)  (20 u32 words per Shape: kind 0..3, dims 4..7,
+//                             origin 8..11, p0 12..15, p1 16..19)
+//   poses   = ro_buf(14u32)  (16 u32 words per Pose: rotation 0..3,
+//                             origin 4..7, linear 8..11, angular 12..15)
+//   lattice = ro_buf(15u32)  (one f32 word per element; raw u32 reads via .u)
+//   Frame UBO: frame.pages.w = u_param(3u32), frame.origin_dx.w = f_param(7u32).
+//
+// collide is recorded ONCE per compute program as a reusable ComputeFn named
+// "collide", with its geometry helpers recorded as separate ComputeFns so the
+// Slang emitter does not duplicate the collider code at every call site.
+
+priv const KCOL_DEFORM_HDR: u32 = 16u32
+priv const KCOL_DEFORM_NODE_STRIDE: u32 = 16u32
+priv const KCOL_DEFORM_TRI_STRIDE: u32 = 32u32
+
+// Collision result: normal is world space, phi is metres, velocity is m/s.
+// Over 64 bytes, so deliberately not Copy; callers borrow or call .clone().
+pub struct KHit {
+    pub normal: graphics.shaders.Vec3
+    pub phi: graphics.shaders.Scalar
+    pub velocity: graphics.shaders.Vec3
+}
+
+// ---------------------------------------------------------------------------
+// Small inlined emitter helpers (expanded into the active ComputeFn body)
+// ---------------------------------------------------------------------------
+
+priv fn kcol_turn(q: graphics.shaders.Vec4, v: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let qv = q.xyz()
+    let inner = qv.cross(v).add(v.times(q.w))
+    v.add(qv.cross(inner).times(kf(2.0f32)))
+}
+
+priv fn kcol_deform_vec3(at: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let lat = ro_buf(15u32)
+    kv3(
+        lat.f(at),
+        lat.f(at.add(ku(1u32))),
+        lat.f(at.add(ku(2u32))),
+    )
+}
+
+priv fn kcol_deform_box_d2(
+    x: graphics.shaders.Vec3,
+    nat: graphics.shaders.Uint,
+    alpha: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let lo = kcol_deform_vec3(nat).mix(kcol_deform_vec3(nat.add(ku(8u32))), alpha)
+    let hi = kcol_deform_vec3(nat.add(ku(4u32))).mix(kcol_deform_vec3(nat.add(ku(12u32))), alpha)
+    let reps = kv3s(kf(1.0e-6f32)).mul(kv3s(kf(1.0f32)).add(lo.abs().max(hi.abs())))
+    let d = x.sub(x.clamp(lo.sub(reps), hi.add(reps)))
+    d.dot(d)
+}
+
+priv fn kcol_deform_norm_or(v: graphics.shaders.Vec3, fb: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    k_v3_norm_or(v, fb)
+}
+
+// ---------------------------------------------------------------------------
+// Helper ComputeFns (each emitted once per compute program)
+// ---------------------------------------------------------------------------
+
+priv fn kcol_make_box_phi_fn() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let bld = graphics.shaders.begin_fn(
+        "kcol_box_phi",
+        [
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+        ],
+        .Default,
+    )
+    let px = bld.arg_f32(0u32)
+    let py = bld.arg_f32(1u32)
+    let pz = bld.arg_f32(2u32)
+    let hx = bld.arg_f32(3u32)
+    let hy = bld.arg_f32(4u32)
+    let hz = bld.arg_f32(5u32)
+
+    let p = kv3(px, py, pz)
+    let h = kv3(hx, hy, hz)
+    let q = p.abs().sub(h)
+    let sx = p.x.ge(kf(0.0f32)).select(kf(1.0f32), kf(-1.0f32))
+    let sy = p.y.ge(kf(0.0f32)).select(kf(1.0f32), kf(-1.0f32))
+    let sz = p.z.ge(kf(0.0f32)).select(kf(1.0f32), kf(-1.0f32))
+    let s = kv3(sx, sy, sz)
+    let o = q.max(kv3s(kf(0.0f32)))
+    let l = o.length()
+
+    let done = graphics.shaders.local_bool(kb(false))
+    let out_n = LVec3.new(kv3s(kf(0.0f32)))
+    let out_phi = graphics.shaders.local_f32(l)
+
+    // if (l > 1e-9) { return vec4(o * s / l, l); }
+    graphics.shaders.begin_if(l.gt(kf(1.0e-9f32)))
+        out_n.set(o.mul(s).div(kv3s(l)))
+        out_phi.set(l)
+        done.set(kb(true))
+    graphics.shaders.end_if()
+    // if (q.x >= q.y && q.x >= q.z) { return vec4(s.x, 0.0, 0.0, q.x); }
+    graphics.shaders.begin_if(done.get().not().and(q.x.ge(q.y)).and(q.x.ge(q.z)))
+        out_n.set(kv3(sx, kf(0.0f32), kf(0.0f32)))
+        out_phi.set(q.x)
+        done.set(kb(true))
+    graphics.shaders.end_if()
+    // if (q.y >= q.z) { return vec4(0.0, s.y, 0.0, q.y); }
+    graphics.shaders.begin_if(done.get().not().and(q.y.ge(q.z)))
+        out_n.set(kv3(kf(0.0f32), sy, kf(0.0f32)))
+        out_phi.set(q.y)
+        done.set(kb(true))
+    graphics.shaders.end_if()
+    // return vec4(0.0, 0.0, s.z, q.z);
+    graphics.shaders.begin_if(done.get().not())
+        out_n.set(kv3(kf(0.0f32), kf(0.0f32), sz))
+        out_phi.set(q.z)
+        done.set(kb(true))
+    graphics.shaders.end_if()
+
+    let on = out_n.get()
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(on.x),
+        graphics.shaders.arg_f32(on.y),
+        graphics.shaders.arg_f32(on.z),
+        graphics.shaders.arg_f32(out_phi.get()),
+    ])
+}
+
+priv fn kcol_make_lattice_phi_fn() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let bld = graphics.shaders.begin_fn(
+        "kcol_lattice_phi",
+        [
+            graphics.shaders.FnParam.in_u32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+        ],
+        .Default,
+    )
+    let index = bld.arg_u32(0u32)
+    let px = bld.arg_f32(1u32)
+    let py = bld.arg_f32(2u32)
+    let pz = bld.arg_f32(3u32)
+
+    let p = kv3(px, py, pz)
+    let sh = ro_buf(13u32)
+    let sbase = index.mul(ku(20u32))
+    let dims_u = sh.u4(sbase.add(ku(4u32)))
+    let orig = sh.f4(sbase.add(ku(8u32)))
+    let kind_y = sh.u(sbase.add(ku(1u32)))
+    let dims_x = dims_u.x
+    let dims_y = dims_u.y
+    let top = k_u3_to_v3(k_u4_xyz(dims_u)).sub(kv3s(kf(1.0f32)))
+    let orig_xyz = orig.xyz()
+    let orig_w = orig.w
+    let g = p.sub(orig_xyz).div(kv3s(orig_w))
+    let c = g.clamp(kv3s(kf(0.0f32)), top.sub(kv3s(kf(1.0e-3f32))))
+    let i_u3 = k_v3_to_u3(c)
+    let i_f3 = k_u3_to_v3(i_u3)
+    let f = c.sub(i_f3)
+    let sx = ku(1u32)
+    let sy = dims_x
+    let sz = dims_x.mul(dims_y)
+    let lat = ro_buf(15u32)
+    let k = kind_y.add(i_u3.x).add(i_u3.y.mul(sy)).add(i_u3.z.mul(sz))
+    let a = kv4(
+        lat.f(k),
+        lat.f(k.add(sx)),
+        lat.f(k.add(sy)),
+        lat.f(k.add(sx).add(sy)),
+    )
+    let b = kv4(
+        lat.f(k.add(sz)),
+        lat.f(k.add(sx).add(sz)),
+        lat.f(k.add(sy).add(sz)),
+        lat.f(k.add(sx).add(sy).add(sz)),
+    )
+    let z = a.mix(b, f.z)
+    let zxy = z.xy()
+    let zzw = kv2(z.z, z.w)
+    let y = zxy.mix(zzw, f.y)
+    let phi0 = y.x.mix(y.y, f.x)
+    let dz = b.sub(a)
+    let dzxy = dz.xy()
+    let dzzw = kv2(dz.z, dz.w)
+    let dzy = dzxy.mix(dzzw, f.y)
+    let dy = zzw.sub(zxy)
+    let grad = kv3(
+        y.y.sub(y.x),
+        dy.x.mix(dy.y, f.x),
+        dzy.x.mix(dzy.y, f.x),
+    )
+    let outside = g.sub(c).times(orig_w)
+    let gap = outside.length()
+
+    let out_n = LVec3.new(kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)))
+    let out_phi = graphics.shaders.local_f32(phi0.add(gap))
+    let done = graphics.shaders.local_bool(kb(false))
+
+    // if (gap > 0.5 * s.origin.w) { return vec4(outside / gap, phi + gap); }
+    graphics.shaders.begin_if(gap.gt(kf(0.5f32).mul(orig_w)))
+        out_n.set(outside.div(kv3s(gap)))
+        out_phi.set(phi0.add(gap))
+        done.set(kb(true))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(done.get().not())
+        let l = grad.length()
+        let ok = l.gt(kf(1.0e-9f32))
+        let gn = k_sel_v3(
+            ok,
+            grad.div(kv3s(l.max(kf(1.0e-12f32)))),
+            kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)),
+        )
+        out_n.set(gn)
+        out_phi.set(phi0.add(gap))
+    graphics.shaders.end_if()
+
+    let on = out_n.get()
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(on.x),
+        graphics.shaders.arg_f32(on.y),
+        graphics.shaders.arg_f32(on.z),
+        graphics.shaders.arg_f32(out_phi.get()),
+    ])
+}
+
+priv fn kcol_make_lattice_velocity_fn() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let bld = graphics.shaders.begin_fn(
+        "kcol_lattice_velocity",
+        [
+            graphics.shaders.FnParam.in_u32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+        ],
+        .Default,
+    )
+    let index = bld.arg_u32(0u32)
+    let px = bld.arg_f32(1u32)
+    let py = bld.arg_f32(2u32)
+    let pz = bld.arg_f32(3u32)
+
+    let p = kv3(px, py, pz)
+    let sh = ro_buf(13u32)
+    let sbase = index.mul(ku(20u32))
+    let dims_u = sh.u4(sbase.add(ku(4u32)))
+    let orig = sh.f4(sbase.add(ku(8u32)))
+    let kind_z = sh.u(sbase.add(ku(2u32)))
+    let dims3 = k_u4_xyz(dims_u)
+    let lo3 = k_u3_to_v3(dims3).sub(kv3s(kf(1.0f32)))
+    let c = p.sub(orig.xyz()).div(kv3s(orig.w)).add(kv3s(kf(0.5f32))).clamp(kv3s(kf(0.0f32)), lo3)
+    let i = k_v3_to_u3(c)
+    let dims_x = dims_u.x
+    let dims_y = dims_u.y
+    let iz = dims_y.mul(i.z)
+    let iy = i.y.add(iz)
+    let ix = dims_x.mul(iy)
+    let k = kind_z.add(ku(3u32).mul(i.x.add(ix)))
+    let lat = ro_buf(15u32)
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(lat.f(k)),
+        graphics.shaders.arg_f32(lat.f(k.add(ku(1u32)))),
+        graphics.shaders.arg_f32(lat.f(k.add(ku(2u32)))),
+    ])
+}
+
+priv fn kcol_make_deform_tri_closest_fn() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let bld = graphics.shaders.begin_fn(
+        "kcol_deform_tri_closest",
+        [
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_u32(),
+        ],
+        .NoInline,
+    )
+    let px = bld.arg_f32(0u32)
+    let py = bld.arg_f32(1u32)
+    let pz = bld.arg_f32(2u32)
+    let ax = bld.arg_f32(3u32)
+    let ay = bld.arg_f32(4u32)
+    let az = bld.arg_f32(5u32)
+    let bx = bld.arg_f32(6u32)
+    let by = bld.arg_f32(7u32)
+    let bz = bld.arg_f32(8u32)
+    let cx = bld.arg_f32(9u32)
+    let cy = bld.arg_f32(10u32)
+    let cz = bld.arg_f32(11u32)
+
+    let p = kv3(px, py, pz)
+    let a = kv3(ax, ay, az)
+    let b = kv3(bx, by, bz)
+    let c = kv3(cx, cy, cz)
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    let vc = d1.mul(d4).sub(d3.mul(d2))
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    let vb = d5.mul(d2).sub(d1.mul(d6))
+    let va = d3.mul(d6).sub(d5.mul(d4))
+    let d43 = d4.sub(d3)
+    let d56 = d5.sub(d6)
+
+    let done = graphics.shaders.local_bool(kb(false))
+    let out_d = LVec3.new(kv3s(kf(0.0f32)))
+    let out_b = LVec3.new(kv3(kf(1.0f32), kf(0.0f32), kf(0.0f32)))
+    let out_feat = graphics.shaders.local_u32(ku(0u32))
+
+    // if (d1 <= 0.0 && d2 <= 0.0) vertex a, feature 1
+    graphics.shaders.begin_if(done.get().not().and(d1.le(kf(0.0f32))).and(d2.le(kf(0.0f32))))
+        out_d.set(ap)
+        out_b.set(kv3(kf(1.0f32), kf(0.0f32), kf(0.0f32)))
+        out_feat.set(ku(1u32))
+        done.set(kb(true))
+    graphics.shaders.end_if()
+    // if (d3 >= 0.0 && d4 <= d3) vertex b, feature 2
+    graphics.shaders.begin_if(done.get().not().and(d3.ge(kf(0.0f32))).and(d4.le(d3)))
+        out_d.set(bp)
+        out_b.set(kv3(kf(0.0f32), kf(1.0f32), kf(0.0f32)))
+        out_feat.set(ku(2u32))
+        done.set(kb(true))
+    graphics.shaders.end_if()
+    // if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) edge ab, feature 4
+    graphics.shaders.begin_if(done.get().not().and(vc.le(kf(0.0f32))).and(d1.ge(kf(0.0f32))).and(d3.le(kf(0.0f32))))
+        let den_ab = d1.sub(d3)
+        let v_ab = k_sel_f(den_ab.gt(kf(0.0f32)), d1.div(den_ab), kf(0.0f32))
+        out_d.set(p.sub(a.add(ab.times(v_ab))))
+        out_b.set(kv3(kf(1.0f32).sub(v_ab), v_ab, kf(0.0f32)))
+        out_feat.set(ku(4u32))
+        done.set(kb(true))
+    graphics.shaders.end_if()
+    // if (d6 >= 0.0 && d5 <= d6) vertex c, feature 3
+    graphics.shaders.begin_if(done.get().not().and(d6.ge(kf(0.0f32))).and(d5.le(d6)))
+        out_d.set(cp)
+        out_b.set(kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)))
+        out_feat.set(ku(3u32))
+        done.set(kb(true))
+    graphics.shaders.end_if()
+    // if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) edge ca, feature 6
+    graphics.shaders.begin_if(done.get().not().and(vb.le(kf(0.0f32))).and(d2.ge(kf(0.0f32))).and(d6.le(kf(0.0f32))))
+        let den_ac = d2.sub(d6)
+        let w_ac = k_sel_f(den_ac.gt(kf(0.0f32)), d2.div(den_ac), kf(0.0f32))
+        out_d.set(p.sub(a.add(ac.times(w_ac))))
+        out_b.set(kv3(kf(1.0f32).sub(w_ac), kf(0.0f32), w_ac))
+        out_feat.set(ku(6u32))
+        done.set(kb(true))
+    graphics.shaders.end_if()
+    // if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) edge bc, feature 5
+    graphics.shaders.begin_if(done.get().not().and(va.le(kf(0.0f32))).and(d43.ge(kf(0.0f32))).and(d56.ge(kf(0.0f32))))
+        let den_bc = d43.add(d56)
+        let w_bc = k_sel_f(den_bc.gt(kf(0.0f32)), d43.div(den_bc), kf(0.0f32))
+        out_d.set(p.sub(b.add(c.sub(b).times(w_bc))))
+        out_b.set(kv3(kf(0.0f32), kf(1.0f32).sub(w_bc), w_bc))
+        out_feat.set(ku(5u32))
+        done.set(kb(true))
+    graphics.shaders.end_if()
+
+    // Face region
+    let sum = va.add(vb).add(vc)
+    let inv = k_sel_f(sum.gt(kf(0.0f32)), kf(1.0f32).div(sum), kf(0.0f32))
+    let face_v = vb.mul(inv)
+    let face_w = vc.mul(inv)
+    let n = ab.cross(ac)
+    let nl2 = n.dot(n)
+    let delta0 = p.sub(a.add(ab.times(face_v)).add(ac.times(face_w)))
+    let face_d = LVec3.new(delta0)
+    graphics.shaders.begin_if(nl2.gt(kf(1.0e-24f32)))
+        let unit = n.times(nl2.rsqrt())
+        face_d.set(unit.times(unit.dot(ap)))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(done.get().not())
+        out_d.set(face_d.get())
+        out_b.set(kv3(kf(1.0f32).sub(face_v).sub(face_w), face_v, face_w))
+        out_feat.set(ku(0u32))
+    graphics.shaders.end_if()
+
+    let d_out = out_d.get()
+    let b_out = out_b.get()
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(d_out.x),
+        graphics.shaders.arg_f32(d_out.y),
+        graphics.shaders.arg_f32(d_out.z),
+        graphics.shaders.arg_f32(b_out.x),
+        graphics.shaders.arg_f32(b_out.y),
+        graphics.shaders.arg_f32(b_out.z),
+        graphics.shaders.arg_u32(out_feat.get()),
+    ])
+}
+
+priv fn kcol_call_tri_closest(
+    h: graphics.shaders.ComputeFn,
+    p: graphics.shaders.Vec3,
+    a: graphics.shaders.Vec3,
+    b: graphics.shaders.Vec3,
+    c: graphics.shaders.Vec3,
+) -> (graphics.shaders.Vec3, graphics.shaders.Vec3, graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(p.x),
+        graphics.shaders.arg_f32(p.y),
+        graphics.shaders.arg_f32(p.z),
+        graphics.shaders.arg_f32(a.x),
+        graphics.shaders.arg_f32(a.y),
+        graphics.shaders.arg_f32(a.z),
+        graphics.shaders.arg_f32(b.x),
+        graphics.shaders.arg_f32(b.y),
+        graphics.shaders.arg_f32(b.z),
+        graphics.shaders.arg_f32(c.x),
+        graphics.shaders.arg_f32(c.y),
+        graphics.shaders.arg_f32(c.z),
+    ])
+    (
+        kv3(
+            graphics.shaders.FnResult.f32(r, 0u32),
+            graphics.shaders.FnResult.f32(r, 1u32),
+            graphics.shaders.FnResult.f32(r, 2u32),
+        ),
+        kv3(
+            graphics.shaders.FnResult.f32(r, 3u32),
+            graphics.shaders.FnResult.f32(r, 4u32),
+            graphics.shaders.FnResult.f32(r, 5u32),
+        ),
+        graphics.shaders.FnResult.u32(r, 6u32),
+    )
+}
+
+priv fn kcol_make_deform_collide_fn(h_tri: graphics.shaders.ComputeFn) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let bld = graphics.shaders.begin_fn(
+        "kcol_deform_collide",
+        [
+            graphics.shaders.FnParam.in_u32(),
+            graphics.shaders.FnParam.in_u32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+        ],
+        .NoInline,
+    )
+    let index = bld.arg_u32(0u32)
+    let step = bld.arg_u32(1u32)
+    let px = bld.arg_f32(2u32)
+    let py = bld.arg_f32(3u32)
+    let pz = bld.arg_f32(4u32)
+    let x = kv3(px, py, pz)
+
+    let sh = ro_buf(13u32)
+    let sbase = index.mul(ku(20u32))
+    let kind_y = sh.u(sbase.add(ku(1u32)))
+    let kind_z = sh.u(sbase.add(ku(2u32)))
+    let ps = ro_buf(14u32)
+    let collider_count = u_param(3u32)
+    let pbase = step.mul(collider_count).add(index).mul(ku(16u32))
+    let pose_ow = ps.f(pbase.add(ku(7u32)))
+    let lat = ro_buf(15u32)
+
+    let done = graphics.shaders.local_bool(kb(false))
+    let out_n = LVec3.new(kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)))
+    let out_phi = graphics.shaders.local_f32(kf(1.0e9f32))
+    let out_v = LVec3.new(kv3s(kf(0.0f32)))
+
+    // if (pose.origin.w < -0.5) return Hit((0,0,1), 1e9, (0,0,0));
+    graphics.shaders.begin_if(pose_ow.lt(kf(-0.5f32)))
+        out_n.set(kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)))
+        out_phi.set(kf(1.0e9f32))
+        out_v.set(kv3s(kf(0.0f32)))
+        done.set(kb(true))
+    graphics.shaders.end_if()
+
+    graphics.shaders.begin_if(done.get().not())
+        let use_next = pose_ow.ge(kf(1.5f32))
+        let alpha = k_sel_f(use_next, pose_ow.sub(kf(2.0f32)), pose_ow).clamp(kf(0.0f32), kf(1.0f32))
+        let base = k_sel_u(use_next, kind_z, kind_y)
+        let inv_dt = lat.f(base.add(ku(3u32)))
+        let max_speed = lat.f(base.add(ku(7u32)))
+        let count = lat.u(base.add(ku(8u32)))
+
+        // if (count == 0u) return Hit((0,0,1), 1e9, (0,0,0));
+        graphics.shaders.begin_if(count.eq(ku(0u32)))
+            out_n.set(kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)))
+            out_phi.set(kf(1.0e9f32))
+            out_v.set(kv3s(kf(0.0f32)))
+            done.set(kb(true))
+        graphics.shaders.end_if()
+
+        graphics.shaders.begin_if(done.get().not())
+            let is_open = lat.u(base.add(ku(9u32))).bit_and(ku(1u32)).eq(ku(0u32)).not()
+            let shell = k_sel_f(is_open, lat.f(base.add(ku(10u32))), kf(0.0f32))
+            let dx = f_param(7u32)
+            let band = kf(2.0f32).mul(dx)
+            let nodes = base.add(ku(KCOL_DEFORM_HDR))
+            let rlo = kcol_deform_vec3(nodes).mix(kcol_deform_vec3(nodes.add(ku(8u32))), alpha)
+            let rhi = kcol_deform_vec3(nodes.add(ku(4u32))).mix(kcol_deform_vec3(nodes.add(ku(12u32))), alpha)
+            let reps = kv3s(kf(1.0e-6f32)).mul(kv3s(kf(1.0f32)).add(rlo.abs().max(rhi.abs())))
+            let outside = x.sub(x.clamp(rlo.sub(reps), rhi.add(reps)))
+            let gap = outside.length()
+
+            // if (gap - shell > band) return Hit(outside / max(gap, 1e-12), gap - shell, (max_speed,0,0));
+            graphics.shaders.begin_if(gap.sub(shell).gt(band))
+                out_n.set(outside.div(kv3s(gap.max(kf(1.0e-12f32)))))
+                out_phi.set(gap.sub(shell))
+                out_v.set(kv3(max_speed, kf(0.0f32), kf(0.0f32)))
+                done.set(kb(true))
+            graphics.shaders.end_if()
+
+            graphics.shaders.begin_if(done.get().not())
+                // Narrow-band midpoint SDF fast reject.
+                let sdf_off = lat.u(base.add(ku(11u32)))
+                graphics.shaders.begin_if(sdf_off.eq(ku(K_NONE)).not())
+                    let s_dims = ku3(
+                        lat.u(base.add(ku(12u32))),
+                        lat.u(base.add(ku(13u32))),
+                        lat.u(base.add(ku(14u32))),
+                    )
+                    let vox = lat.f(base.add(ku(15u32)))
+                    let s_orig = kcol_deform_vec3(sdf_off)
+                    let half_disp = lat.f(sdf_off.add(ku(3u32)))
+                    let sg = x.sub(s_orig).div(kv3s(vox))
+                    let sdf_dims = k_u3_to_v3(s_dims)
+                    let in_range = sg.x.ge(kf(0.0f32)).and(sg.y.ge(kf(0.0f32))).and(sg.z.ge(kf(0.0f32)))
+                        .and(sg.x.lt(sdf_dims.x)).and(sg.y.lt(sdf_dims.y)).and(sg.z.lt(sdf_dims.z))
+                    graphics.shaders.begin_if(in_range)
+                        let gi = k_v3_to_u3(sg)
+                        let sdf_idx = sdf_off.add(ku(4u32)).add(gi.x)
+                            .add(s_dims.x.mul(gi.y.add(s_dims.y.mul(gi.z))))
+                        let d_mid = lat.f(sdf_idx)
+                        let two_half_disp = kf(2.0f32).mul(half_disp)
+                        let disp = alpha.sub(kf(0.5f32)).abs().mul(two_half_disp)
+                        let lower = d_mid.sub(disp).sub(kf(0.9f32).mul(vox))
+                        graphics.shaders.begin_if(lower.gt(band))
+                            out_n.set(kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)))
+                            out_phi.set(lower)
+                            out_v.set(kv3(max_speed, kf(0.0f32), kf(0.0f32)))
+                            done.set(kb(true))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+
+                graphics.shaders.begin_if(done.get().not())
+                    let tris = nodes.add(count.mul(ku(KCOL_DEFORM_NODE_STRIDE)))
+                    let uk = graphics.shaders.local_u32(ku(0u32))
+                    let alt = graphics.shaders.local_u32(ku(K_NONE))
+                    let alt_d2 = graphics.shaders.local_f32(kf(1.0e30f32))
+
+                    // Seed descent to nearest leaf, remembering one alternate sibling.
+                    graphics.shaders.begin_compute_loop(K_UNBOUNDED_ITERS)
+                        let uat = nodes.add(uk.get().mul(ku(KCOL_DEFORM_NODE_STRIDE)))
+                        let uend = lat.u(uat.add(ku(3u32)))
+                        let left = uk.get().add(ku(1u32))
+                        graphics.shaders.break_if(left.ge(uend))
+                        let lat_node = nodes.add(left.mul(ku(KCOL_DEFORM_NODE_STRIDE)))
+                        let right = lat.u(lat_node.add(ku(3u32)))
+                        graphics.shaders.begin_if(right.lt(uend))
+                            let dl2 = kcol_deform_box_d2(x, lat_node, alpha)
+                            let dr2 = kcol_deform_box_d2(x, nodes.add(right.mul(ku(KCOL_DEFORM_NODE_STRIDE))), alpha)
+                            graphics.shaders.begin_if(dr2.lt(dl2))
+                                graphics.shaders.begin_if(dl2.le(alt_d2.get()))
+                                    alt.set(left)
+                                    alt_d2.set(dl2)
+                                graphics.shaders.end_if()
+                                uk.set(right)
+                            graphics.shaders.begin_else()
+                                graphics.shaders.begin_if(dr2.le(alt_d2.get()))
+                                    alt.set(right)
+                                    alt_d2.set(dr2)
+                                graphics.shaders.end_if()
+                                uk.set(left)
+                            graphics.shaders.end_if()
+                        graphics.shaders.begin_else()
+                            uk.set(left)
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_compute_loop()
+
+                    let best2 = graphics.shaders.local_f32(kf(1.0e30f32))
+                    let uleaf = nodes.add(uk.get().mul(ku(KCOL_DEFORM_NODE_STRIDE)))
+                    graphics.shaders.begin_if(lat.u(uleaf.add(ku(7u32))).bit_and(ku(1u32)).eq(ku(0u32)))
+                        let utat = tris.add(uk.get().mul(ku(KCOL_DEFORM_TRI_STRIDE)))
+                        let ua = kcol_deform_vec3(utat).mix(kcol_deform_vec3(utat.add(ku(12u32))), alpha)
+                        let ub = kcol_deform_vec3(utat.add(ku(4u32))).mix(kcol_deform_vec3(utat.add(ku(16u32))), alpha)
+                        let uc = kcol_deform_vec3(utat.add(ku(8u32))).mix(kcol_deform_vec3(utat.add(ku(20u32))), alpha)
+                        let (usd, _usb, _usf) = kcol_call_tri_closest(h_tri, x, ua, ub, uc)
+                        best2.set(usd.dot(usd).mul(kf(1.0001f32)).add(kf(1.0e-12f32)))
+                    graphics.shaders.end_if()
+
+                    // Alternate sibling descent.
+                    graphics.shaders.begin_if(alt.get().eq(ku(K_NONE)).not().and(alt_d2.get().lt(best2.get())))
+                        let ak = graphics.shaders.local_u32(alt.get())
+                        graphics.shaders.begin_compute_loop(K_UNBOUNDED_ITERS)
+                            let aat = nodes.add(ak.get().mul(ku(KCOL_DEFORM_NODE_STRIDE)))
+                            let aend = lat.u(aat.add(ku(3u32)))
+                            let aleft = ak.get().add(ku(1u32))
+                            graphics.shaders.break_if(aleft.ge(aend))
+                            ak.set(aleft)
+                            let alat_node = nodes.add(aleft.mul(ku(KCOL_DEFORM_NODE_STRIDE)))
+                            let aright = lat.u(alat_node.add(ku(3u32)))
+                            graphics.shaders.begin_if(aright.lt(aend))
+                                let adl2 = kcol_deform_box_d2(x, alat_node, alpha)
+                                let adr2 = kcol_deform_box_d2(x, nodes.add(aright.mul(ku(KCOL_DEFORM_NODE_STRIDE))), alpha)
+                                graphics.shaders.begin_if(adr2.lt(adl2))
+                                    ak.set(aright)
+                                graphics.shaders.end_if()
+                            graphics.shaders.end_if()
+                        graphics.shaders.end_compute_loop()
+                        let aleaf = nodes.add(ak.get().mul(ku(KCOL_DEFORM_NODE_STRIDE)))
+                        graphics.shaders.begin_if(lat.u(aleaf.add(ku(7u32))).bit_and(ku(1u32)).eq(ku(0u32)))
+                            let atat = tris.add(ak.get().mul(ku(KCOL_DEFORM_TRI_STRIDE)))
+                            let aua = kcol_deform_vec3(atat).mix(kcol_deform_vec3(atat.add(ku(12u32))), alpha)
+                            let aub = kcol_deform_vec3(atat.add(ku(4u32))).mix(kcol_deform_vec3(atat.add(ku(16u32))), alpha)
+                            let auc = kcol_deform_vec3(atat.add(ku(8u32))).mix(kcol_deform_vec3(atat.add(ku(20u32))), alpha)
+                            let (asd, _asb, _asf) = kcol_call_tri_closest(h_tri, x, aua, aub, auc)
+                            best2.set(best2.get().min(asd.dot(asd).mul(kf(1.0001f32)).add(kf(1.0e-12f32))))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+
+                    // Open shells cap the search radius at band + shell.
+                    graphics.shaders.begin_if(is_open)
+                        let lim = band.add(shell)
+                        best2.set(best2.get().min(lim.mul(lim).mul(kf(1.0001f32)).add(kf(1.0e-12f32))))
+                    graphics.shaders.end_if()
+
+                    let best_i = graphics.shaders.local_u32(ku(K_NONE))
+                    let closest_d = LVec3.new(kv3s(kf(0.0f32)))
+                    let closest_b = LVec3.new(kv3(kf(1.0f32), kf(0.0f32), kf(0.0f32)))
+                    let closest_feat = graphics.shaders.local_u32(ku(0u32))
+                    let kk = graphics.shaders.local_u32(ku(0u32))
+
+                    // while (k < count): full traversal using node skip links.
+                    graphics.shaders.begin_compute_loop(K_UNBOUNDED_ITERS)
+                        graphics.shaders.break_if(kk.get().ge(count))
+                        let nat = nodes.add(kk.get().mul(ku(KCOL_DEFORM_NODE_STRIDE)))
+                        graphics.shaders.begin_if(kcol_deform_box_d2(x, nat, alpha).ge(best2.get()))
+                            kk.set(lat.u(nat.add(ku(3u32))))
+                            graphics.shaders.continue_loop()
+                        graphics.shaders.end_if()
+                        let cur = kk.get()
+                        kk.set(kk.get().add(ku(1u32)))
+                        graphics.shaders.begin_if(lat.u(nat.add(ku(7u32))).bit_and(ku(1u32)).eq(ku(1u32)))
+                            graphics.shaders.continue_loop()
+                        graphics.shaders.end_if()
+                        let tat = tris.add(cur.mul(ku(KCOL_DEFORM_TRI_STRIDE)))
+                        let ta = kcol_deform_vec3(tat).mix(kcol_deform_vec3(tat.add(ku(12u32))), alpha)
+                        let tb = kcol_deform_vec3(tat.add(ku(4u32))).mix(kcol_deform_vec3(tat.add(ku(16u32))), alpha)
+                        let tc = kcol_deform_vec3(tat.add(ku(8u32))).mix(kcol_deform_vec3(tat.add(ku(20u32))), alpha)
+                        let tlo = ta.min(tb.min(tc))
+                        let thi = ta.max(tb.max(tc))
+                        let td = x.sub(x.clamp(tlo, thi))
+                        graphics.shaders.begin_if(td.dot(td).ge(best2.get()))
+                            graphics.shaders.continue_loop()
+                        graphics.shaders.end_if()
+                        let (csd, csb, csf) = kcol_call_tri_closest(h_tri, x, ta, tb, tc)
+                        let d2c = csd.dot(csd)
+                        graphics.shaders.begin_if(d2c.lt(best2.get()))
+                            best2.set(d2c)
+                            best_i.set(cur)
+                            closest_d.set(csd)
+                            closest_b.set(csb)
+                            closest_feat.set(csf)
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_compute_loop()
+
+                    let none_bi = best_i.get().eq(ku(K_NONE))
+                    // if (best_i == NONE && is_open) return Hit((0,0,1), band + 1e-4, (max_speed,0,0));
+                    graphics.shaders.begin_if(none_bi.and(is_open))
+                        out_n.set(kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)))
+                        out_phi.set(band.add(kf(1.0e-4f32)))
+                        out_v.set(kv3(max_speed, kf(0.0f32), kf(0.0f32)))
+                        done.set(kb(true))
+                    graphics.shaders.end_if()
+                    // if (best_i == NONE) return Hit((0,0,1), 1e9, (0,0,0));
+                    graphics.shaders.begin_if(done.get().not().and(none_bi))
+                        out_n.set(kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)))
+                        out_phi.set(kf(1.0e9f32))
+                        out_v.set(kv3s(kf(0.0f32)))
+                        done.set(kb(true))
+                    graphics.shaders.end_if()
+
+                    graphics.shaders.begin_if(done.get().not())
+                        let at = tris.add(best_i.get().mul(ku(KCOL_DEFORM_TRI_STRIDE)))
+                        let a0 = kcol_deform_vec3(at)
+                        let b0 = kcol_deform_vec3(at.add(ku(4u32)))
+                        let c0 = kcol_deform_vec3(at.add(ku(8u32)))
+                        let a1 = kcol_deform_vec3(at.add(ku(12u32)))
+                        let b1 = kcol_deform_vec3(at.add(ku(16u32)))
+                        let c1 = kcol_deform_vec3(at.add(ku(20u32)))
+                        let fa = a0.mix(a1, alpha)
+                        let fb = b0.mix(b1, alpha)
+                        let fc = c0.mix(c1, alpha)
+                        let face_n = kcol_deform_norm_or(
+                            fb.sub(fa).cross(fc.sub(fa)),
+                            kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)),
+                        )
+                        let dist = best2.get().sqrt()
+
+                        graphics.shaders.begin_if(is_open)
+                            out_phi.set(dist.sub(shell))
+                            out_n.set(kcol_deform_norm_or(closest_d.get(), face_n))
+                        graphics.shaders.begin_else()
+                            let pseudo = LVec3.new(face_n)
+                            graphics.shaders.begin_if(closest_feat.get().eq(ku(1u32)))
+                                let cp0 = kcol_deform_norm_or(k_unpack_n10(lat.u(at.add(ku(3u32)))), face_n)
+                                let cp1 = kcol_deform_norm_or(k_unpack_n10(lat.u(at.add(ku(15u32)))), face_n)
+                                pseudo.set(kcol_deform_norm_or(cp0.mix(cp1, alpha), face_n))
+                            graphics.shaders.end_if()
+                            graphics.shaders.begin_if(closest_feat.get().eq(ku(2u32)))
+                                let cq0 = kcol_deform_norm_or(k_unpack_n10(lat.u(at.add(ku(7u32)))), face_n)
+                                let cq1 = kcol_deform_norm_or(k_unpack_n10(lat.u(at.add(ku(19u32)))), face_n)
+                                pseudo.set(kcol_deform_norm_or(cq0.mix(cq1, alpha), face_n))
+                            graphics.shaders.end_if()
+                            graphics.shaders.begin_if(closest_feat.get().eq(ku(3u32)))
+                                let cr0 = kcol_deform_norm_or(k_unpack_n10(lat.u(at.add(ku(11u32)))), face_n)
+                                let cr1 = kcol_deform_norm_or(k_unpack_n10(lat.u(at.add(ku(23u32)))), face_n)
+                                pseudo.set(kcol_deform_norm_or(cr0.mix(cr1, alpha), face_n))
+                            graphics.shaders.end_if()
+                            graphics.shaders.begin_if(closest_feat.get().eq(ku(4u32)))
+                                let ce40 = kcol_deform_norm_or(k_unpack_n10(lat.u(at.add(ku(24u32)))), face_n)
+                                let ce41 = kcol_deform_norm_or(k_unpack_n10(lat.u(at.add(ku(27u32)))), face_n)
+                                pseudo.set(kcol_deform_norm_or(ce40.mix(ce41, alpha), face_n))
+                            graphics.shaders.end_if()
+                            graphics.shaders.begin_if(closest_feat.get().eq(ku(5u32)))
+                                let ce50 = kcol_deform_norm_or(k_unpack_n10(lat.u(at.add(ku(25u32)))), face_n)
+                                let ce51 = kcol_deform_norm_or(k_unpack_n10(lat.u(at.add(ku(28u32)))), face_n)
+                                pseudo.set(kcol_deform_norm_or(ce50.mix(ce51, alpha), face_n))
+                            graphics.shaders.end_if()
+                            graphics.shaders.begin_if(closest_feat.get().eq(ku(6u32)))
+                                let ce60 = kcol_deform_norm_or(k_unpack_n10(lat.u(at.add(ku(26u32)))), face_n)
+                                let ce61 = kcol_deform_norm_or(k_unpack_n10(lat.u(at.add(ku(29u32)))), face_n)
+                                pseudo.set(kcol_deform_norm_or(ce60.mix(ce61, alpha), face_n))
+                            graphics.shaders.end_if()
+                            let cdot = closest_d.get().dot(pseudo.get())
+                            let side = k_sel_f(cdot.lt(kf(0.0f32)), kf(-1.0f32), kf(1.0f32))
+                            out_phi.set(side.mul(dist))
+                            out_n.set(kcol_deform_norm_or(closest_d.get().times(side), pseudo.get()))
+                        graphics.shaders.end_if()
+
+                        // if (phi > band) return Hit(normal, phi, (max_speed, 0, 0));
+                        graphics.shaders.begin_if(out_phi.get().gt(band))
+                            out_v.set(kv3(max_speed, kf(0.0f32), kf(0.0f32)))
+                            done.set(kb(true))
+                        graphics.shaders.end_if()
+                        graphics.shaders.begin_if(done.get().not())
+                            let dva = a1.sub(a0).times(inv_dt)
+                            let dvb = b1.sub(b0).times(inv_dt)
+                            let dvc = c1.sub(c0).times(inv_dt)
+                            let bary_c = closest_b.get()
+                            let vel_f = dva.times(bary_c.x).add(dvb.times(bary_c.y)).add(dvc.times(bary_c.z))
+                            out_v.set(vel_f)
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+
+    let on = out_n.get()
+    let ov = out_v.get()
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(on.x),
+        graphics.shaders.arg_f32(on.y),
+        graphics.shaders.arg_f32(on.z),
+        graphics.shaders.arg_f32(out_phi.get()),
+        graphics.shaders.arg_f32(ov.x),
+        graphics.shaders.arg_f32(ov.y),
+        graphics.shaders.arg_f32(ov.z),
+    ])
+}
+
+priv fn kcol_call_box_phi(
+    h: graphics.shaders.ComputeFn,
+    p: graphics.shaders.Vec3,
+    half: graphics.shaders.Vec3,
+) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(p.x),
+        graphics.shaders.arg_f32(p.y),
+        graphics.shaders.arg_f32(p.z),
+        graphics.shaders.arg_f32(half.x),
+        graphics.shaders.arg_f32(half.y),
+        graphics.shaders.arg_f32(half.z),
+    ])
+    kv4(
+        graphics.shaders.FnResult.f32(r, 0u32),
+        graphics.shaders.FnResult.f32(r, 1u32),
+        graphics.shaders.FnResult.f32(r, 2u32),
+        graphics.shaders.FnResult.f32(r, 3u32),
+    )
+}
+
+priv fn kcol_call_lattice_phi(
+    h: graphics.shaders.ComputeFn,
+    index: graphics.shaders.Uint,
+    p: graphics.shaders.Vec3,
+) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_u32(index),
+        graphics.shaders.arg_f32(p.x),
+        graphics.shaders.arg_f32(p.y),
+        graphics.shaders.arg_f32(p.z),
+    ])
+    kv4(
+        graphics.shaders.FnResult.f32(r, 0u32),
+        graphics.shaders.FnResult.f32(r, 1u32),
+        graphics.shaders.FnResult.f32(r, 2u32),
+        graphics.shaders.FnResult.f32(r, 3u32),
+    )
+}
+
+priv fn kcol_call_lattice_velocity(
+    h: graphics.shaders.ComputeFn,
+    index: graphics.shaders.Uint,
+    p: graphics.shaders.Vec3,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_u32(index),
+        graphics.shaders.arg_f32(p.x),
+        graphics.shaders.arg_f32(p.y),
+        graphics.shaders.arg_f32(p.z),
+    ])
+    kv3(
+        graphics.shaders.FnResult.f32(r, 0u32),
+        graphics.shaders.FnResult.f32(r, 1u32),
+        graphics.shaders.FnResult.f32(r, 2u32),
+    )
+}
+
+priv fn kcol_make_collide_fn(
+    h_box: graphics.shaders.ComputeFn,
+    h_lphi: graphics.shaders.ComputeFn,
+    h_lvel: graphics.shaders.ComputeFn,
+    h_deform: graphics.shaders.ComputeFn,
+) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let bld = graphics.shaders.begin_fn(
+        "collide",
+        [
+            graphics.shaders.FnParam.in_u32(),
+            graphics.shaders.FnParam.in_u32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.in_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+            graphics.shaders.FnParam.out_f32(),
+        ],
+        .NoInline,
+    )
+    let index = bld.arg_u32(0u32)
+    let step = bld.arg_u32(1u32)
+    let px = bld.arg_f32(2u32)
+    let py = bld.arg_f32(3u32)
+    let pz = bld.arg_f32(4u32)
+    let x = kv3(px, py, pz)
+
+    let sh = ro_buf(13u32)
+    let sbase = index.mul(ku(20u32))
+    let kind = sh.u4(sbase)
+    let p0 = sh.f4(sbase.add(ku(12u32)))
+    let p1 = sh.f4(sbase.add(ku(16u32)))
+
+    let ps = ro_buf(14u32)
+    let collider_count = u_param(3u32)
+    let pose_base = step.mul(collider_count).add(index).mul(ku(16u32))
+    let rot = ps.f4(pose_base)
+    let pose_orig = ps.f4(pose_base.add(ku(4u32)))
+    let pose_lin = ps.f4(pose_base.add(ku(8u32)))
+    let pose_ang = ps.f4(pose_base.add(ku(12u32)))
+
+    let done = graphics.shaders.local_bool(kb(false))
+    let out_n = LVec3.new(kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)))
+    let out_phi = graphics.shaders.local_f32(kf(1.0e9f32))
+    let out_v = LVec3.new(kv3s(kf(0.0f32)))
+
+    // if (s.kind.x == 6u) return deform_collide(s, pose, x);
+    graphics.shaders.begin_if(kind.x.eq(ku(6u32)))
+        let dr = graphics.shaders.call_fn(h_deform, [
+            graphics.shaders.arg_u32(index),
+            graphics.shaders.arg_u32(step),
+            graphics.shaders.arg_f32(px),
+            graphics.shaders.arg_f32(py),
+            graphics.shaders.arg_f32(pz),
+        ])
+        out_n.set(kv3(
+            graphics.shaders.FnResult.f32(dr, 0u32),
+            graphics.shaders.FnResult.f32(dr, 1u32),
+            graphics.shaders.FnResult.f32(dr, 2u32),
+        ))
+        out_phi.set(graphics.shaders.FnResult.f32(dr, 3u32))
+        out_v.set(kv3(
+            graphics.shaders.FnResult.f32(dr, 4u32),
+            graphics.shaders.FnResult.f32(dr, 5u32),
+            graphics.shaders.FnResult.f32(dr, 6u32),
+        ))
+        done.set(kb(true))
+    graphics.shaders.end_if()
+
+    graphics.shaders.begin_if(done.get().not())
+        let q_inv = kv4(rot.x.neg(), rot.y.neg(), rot.z.neg(), rot.w)
+        let p_local = kcol_turn(q_inv, x.sub(pose_orig.xyz()))
+        let p0xyz = p0.xyz()
+        let p1xyz = p1.xyz()
+
+        let r_x = graphics.shaders.local_f32(kf(0.0f32))
+        let r_y = graphics.shaders.local_f32(kf(0.0f32))
+        let r_z = graphics.shaders.local_f32(kf(0.0f32))
+        let r_w = graphics.shaders.local_f32(kf(1.0e9f32))
+
+        // case 0u: plane
+        graphics.shaders.begin_if(kind.x.eq(ku(0u32)))
+            r_x.set(p0xyz.x)
+            r_y.set(p0xyz.y)
+            r_z.set(p0xyz.z)
+            r_w.set(p_local.dot(p0xyz).sub(p1.w))
+        graphics.shaders.end_if()
+
+        // case 1u: box
+        graphics.shaders.begin_if(kind.x.eq(ku(1u32)))
+            let br = kcol_call_box_phi(h_box, p_local.sub(p0xyz), p1xyz)
+            r_x.set(br.x)
+            r_y.set(br.y)
+            r_z.set(br.z)
+            r_w.set(br.w)
+        graphics.shaders.end_if()
+
+        // case 2u: sphere
+        graphics.shaders.begin_if(kind.x.eq(ku(2u32)))
+            let ds = p_local.sub(p0xyz)
+            let ls = ds.length()
+            let oks = ls.gt(kf(1.0e-9f32))
+            let ns = k_sel_v3(
+                oks,
+                ds.div(kv3s(ls.max(kf(1.0e-9f32)))),
+                kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)),
+            )
+            r_x.set(ns.x)
+            r_y.set(ns.y)
+            r_z.set(ns.z)
+            r_w.set(ls.sub(p0.w))
+        graphics.shaders.end_if()
+
+        // case 3u: capsule
+        graphics.shaders.begin_if(kind.x.eq(ku(3u32)))
+            let ab3 = p1xyz.sub(p0xyz)
+            let ap3 = p_local.sub(p0xyz)
+            let t3 = ap3.dot(ab3).div(ab3.dot(ab3).max(kf(1.0e-12f32))).clamp(kf(0.0f32), kf(1.0f32))
+            let dc = ap3.sub(ab3.times(t3))
+            let lc = dc.length()
+            let okc = lc.gt(kf(1.0e-9f32))
+            let nc = k_sel_v3(
+                okc,
+                dc.div(kv3s(lc.max(kf(1.0e-9f32)))),
+                kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)),
+            )
+            r_x.set(nc.x)
+            r_y.set(nc.y)
+            r_z.set(nc.z)
+            r_w.set(lc.sub(p0.w))
+        graphics.shaders.end_if()
+
+        // case 4u: cylinder
+        graphics.shaders.begin_if(kind.x.eq(ku(4u32)))
+            let dcy = p_local.sub(p0xyz)
+            let dxy = dcy.xy()
+            let lrad = dxy.length()
+            let okr = lrad.gt(kf(1.0e-9f32))
+            let lrs = lrad.max(kf(1.0e-9f32))
+            let radial = k_sel_v2(
+                okr,
+                dxy.div(kv2(lrs, lrs)),
+                kv2(kf(1.0f32), kf(0.0f32)),
+            )
+            let side_c = k_sel_f(dcy.z.ge(kf(0.0f32)), kf(1.0f32), kf(-1.0f32))
+            let qx_c = lrad.sub(p0.w)
+            let qy_c = dcy.z.abs().sub(p1.w)
+            graphics.shaders.begin_if(qx_c.gt(kf(0.0f32)).and(qy_c.gt(kf(0.0f32))))
+                let ec = kv2(qx_c, qy_c).length()
+                let ec2 = kv2(ec, ec)
+                let rn = radial.times(qx_c).div(ec2)
+                r_x.set(rn.x)
+                r_y.set(rn.y)
+                r_z.set(side_c.mul(qy_c).div(ec))
+                r_w.set(ec)
+            graphics.shaders.begin_else()
+                graphics.shaders.begin_if(qx_c.gt(qy_c))
+                    r_x.set(radial.x)
+                    r_y.set(radial.y)
+                    r_z.set(kf(0.0f32))
+                    r_w.set(qx_c)
+                graphics.shaders.begin_else()
+                    r_x.set(kf(0.0f32))
+                    r_y.set(kf(0.0f32))
+                    r_z.set(side_c)
+                    r_w.set(qy_c)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+
+        // default: lattice SDF (kind 5 and any other non-analytic kind)
+        let analytic = kind.x.eq(ku(0u32)).or(kind.x.eq(ku(1u32))).or(kind.x.eq(ku(2u32)))
+            .or(kind.x.eq(ku(3u32))).or(kind.x.eq(ku(4u32)))
+        graphics.shaders.begin_if(analytic.not())
+            let lr = kcol_call_lattice_phi(h_lphi, index, p_local)
+            r_x.set(lr.x)
+            r_y.set(lr.y)
+            r_z.set(lr.z)
+            r_w.set(lr.w)
+        graphics.shaders.end_if()
+
+        let r_xyz = kv3(r_x.get(), r_y.get(), r_z.get())
+        out_phi.set(r_w.get())
+        out_n.set(kcol_turn(rot, r_xyz))
+
+        let base_vel = pose_lin.xyz().add(pose_ang.xyz().cross(x))
+        let vel_state = LVec3.new(base_vel)
+        graphics.shaders.begin_if(kind.z.eq(ku(K_NONE)).not())
+            let lvel = kcol_call_lattice_velocity(h_lvel, index, p_local)
+            vel_state.set(vel_state.get().add(kcol_turn(rot, lvel)))
+        graphics.shaders.end_if()
+        out_v.set(vel_state.get())
+    graphics.shaders.end_if()
+
+    let on = out_n.get()
+    let ov = out_v.get()
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(on.x),
+        graphics.shaders.arg_f32(on.y),
+        graphics.shaders.arg_f32(on.z),
+        graphics.shaders.arg_f32(out_phi.get()),
+        graphics.shaders.arg_f32(ov.x),
+        graphics.shaders.arg_f32(ov.y),
+        graphics.shaders.arg_f32(ov.z),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Public collider API
+// ---------------------------------------------------------------------------
+
+// Define the reusable "collide" ComputeFn and its helpers. Call at top level of
+// a ComputeRecord before opening any control flow or loops.
+pub fn kcol_define_collide() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let h_box = kcol_make_box_phi_fn()
+    let h_lphi = kcol_make_lattice_phi_fn()
+    let h_lvel = kcol_make_lattice_velocity_fn()
+    let h_tri = kcol_make_deform_tri_closest_fn()
+    let h_deform = kcol_make_deform_collide_fn(h_tri)
+    kcol_make_collide_fn(h_box, h_lphi, h_lvel, h_deform)
+}
+
+pub fn kcol_call_collide(
+    fn_h: graphics.shaders.ComputeFn,
+    index: graphics.shaders.Uint,
+    step: graphics.shaders.Uint,
+    x: graphics.shaders.Vec3,
+) -> KHit needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(fn_h, [
+        graphics.shaders.arg_u32(index),
+        graphics.shaders.arg_u32(step),
+        graphics.shaders.arg_f32(x.x),
+        graphics.shaders.arg_f32(x.y),
+        graphics.shaders.arg_f32(x.z),
+    ])
+    KHit {
+        normal: kv3(
+            graphics.shaders.FnResult.f32(r, 0u32),
+            graphics.shaders.FnResult.f32(r, 1u32),
+            graphics.shaders.FnResult.f32(r, 2u32),
+        ),
+        phi: graphics.shaders.FnResult.f32(r, 3u32),
+        velocity: kv3(
+            graphics.shaders.FnResult.f32(r, 4u32),
+            graphics.shaders.FnResult.f32(r, 5u32),
+            graphics.shaders.FnResult.f32(r, 6u32),
+        ),
+    }
+}
+
+pub fn kcol_shape_kind_x(index: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let sh = ro_buf(13u32)
+    sh.u(index.mul(ku(20u32)))
+}
+
+pub fn kcol_pose_friction(
+    index: graphics.shaders.Uint,
+    step: graphics.shaders.Uint,
+    count: graphics.shaders.Uint,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let ps = ro_buf(14u32)
+    let slot = step.mul(count).add(index)
+    ps.f(slot.mul(ku(16u32)).add(ku(11u32)))
+}
+
+pub fn kcol_pose_adhesion(
+    index: graphics.shaders.Uint,
+    step: graphics.shaders.Uint,
+    count: graphics.shaders.Uint,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let ps = ro_buf(14u32)
+    let slot = step.mul(count).add(index)
+    ps.f(slot.mul(ku(16u32)).add(ku(15u32)))
+}

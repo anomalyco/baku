@@ -1,0 +1,1433 @@
+namespace ba_snow_gpu
+
+// CPU geometry unit tests ported from the Rust ba-snow-gpu crate:
+// cover.rs (8 tests), crystal.rs (8 tests), and mesher.rs (CPU unpack plus
+// boundary skirt conformance). All assertions and tolerances mirror the Rust
+// tests exactly.
+
+priv const cgt_MIN_PIXEL_RADIUS: f32 = 0.55f32
+priv const cgt_ICE_DENSITY: f32 = 917.0f32
+priv const cgt_FRAC_PI_3: f32 = 1.0471976f32
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn cgt_plane_quad(
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    z: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let v = Vec.with_capacity<[f32; 3]>(4u64)
+    v.push([x0, y0, z])
+    v.push([x1, y0, z])
+    v.push([x1, y1, z])
+    v.push([x0, y1, z])
+    let t = Vec.with_capacity<[u32; 3]>(2u64)
+    t.push([0u32, 1u32, 2u32])
+    t.push([0u32, 2u32, 3u32])
+    (v, t)
+}
+
+priv fn cgt_sloped_plane(half: f32, angle_deg: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let rad = f32_to_radians(angle_deg)
+    let t = std.f32.tan(rad)
+    let v = Vec.with_capacity<[f32; 3]>(4u64)
+    v.push([-half, -half, -half * t])
+    v.push([half, -half, half * t])
+    v.push([half, half, half * t])
+    v.push([-half, half, -half * t])
+    let tris = Vec.with_capacity<[u32; 3]>(2u64)
+    tris.push([0u32, 1u32, 2u32])
+    tris.push([0u32, 2u32, 3u32])
+    (v, tris)
+}
+
+priv fn cgt_box_mesh(
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    z0: f32,
+    z1: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let v = Vec.with_capacity<[f32; 3]>(8u64)
+    v.push([x0, y0, z0])
+    v.push([x1, y0, z0])
+    v.push([x1, y1, z0])
+    v.push([x0, y1, z0])
+    v.push([x0, y0, z1])
+    v.push([x1, y0, z1])
+    v.push([x1, y1, z1])
+    v.push([x0, y1, z1])
+    let t = Vec.with_capacity<[u32; 3]>(12u64)
+    let tris: [[u32; 3]; 12] = [
+        [0u32, 2u32, 1u32],
+        [0u32, 3u32, 2u32],
+        [4u32, 5u32, 6u32],
+        [4u32, 6u32, 7u32],
+        [0u32, 1u32, 5u32],
+        [0u32, 5u32, 4u32],
+        [2u32, 3u32, 7u32],
+        [2u32, 7u32, 6u32],
+        [0u32, 4u32, 7u32],
+        [0u32, 7u32, 3u32],
+        [1u32, 2u32, 6u32],
+        [1u32, 6u32, 5u32],
+    ]
+    let ti: u64 = 0u64
+    while ti < 12u64 {
+        t.push(tris[ti])
+        ti += 1u64
+    }
+    (v, t)
+}
+
+priv fn cgt_sphere_ring(i: u64, j: u64, lon: u64) -> u32 {
+    (1u64 + (i - 1u64) * lon + j % lon).to_u32()
+}
+
+priv fn cgt_sphere_mesh(
+    center: [f32; 3],
+    radius: f32,
+    lat: u64,
+    lon: u64,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let vcount: u64 = 2u64 + (lat - 1u64) * lon
+    let v = Vec.with_capacity<[f32; 3]>(vcount)
+    v.push([center[0], center[1], center[2] + radius])
+    let i: u64 = 1u64
+    while i < lat {
+        let theta = std.f32.PI * i.to_f32() / lat.to_f32()
+        let st = std.f32.sin(theta)
+        let ct = std.f32.cos(theta)
+        let j: u64 = 0u64
+        while j < lon {
+            let phi = std.f32.TAU * j.to_f32() / lon.to_f32()
+            v.push([
+                center[0] + radius * st * std.f32.cos(phi),
+                center[1] + radius * st * std.f32.sin(phi),
+                center[2] + radius * ct,
+            ])
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let bottom = v.len().to_u32()
+    v.push([center[0], center[1], center[2] - radius])
+    let t = Vec.with_capacity<[u32; 3]>(lon * (2u64 * lat - 2u64))
+    let j0: u64 = 0u64
+    while j0 < lon {
+        t.push([0u32, cgt_sphere_ring(1u64, j0, lon), cgt_sphere_ring(1u64, j0 + 1u64, lon)])
+        j0 += 1u64
+    }
+    let ii: u64 = 1u64
+    while ii < lat - 1u64 {
+        let jj: u64 = 0u64
+        while jj < lon {
+            let u = cgt_sphere_ring(ii, jj, lon)
+            let un = cgt_sphere_ring(ii, jj + 1u64, lon)
+            let l = cgt_sphere_ring(ii + 1u64, jj, lon)
+            let ln = cgt_sphere_ring(ii + 1u64, jj + 1u64, lon)
+            t.push([u, l, ln])
+            t.push([u, ln, un])
+            jj += 1u64
+        }
+        ii += 1u64
+    }
+    let jb: u64 = 0u64
+    while jb < lon {
+        t.push([
+            bottom,
+            cgt_sphere_ring(lat - 1u64, jb + 1u64, lon),
+            cgt_sphere_ring(lat - 1u64, jb, lon),
+        ])
+        jb += 1u64
+    }
+    (v, t)
+}
+
+priv fn cgt_top_at(top: CoverTop, x: f32, y: f32) -> Option<f32> {
+    let ix = std.f32.round((x - top.min[0]) / top.spacing_m - 0.5f32)
+    let iy = std.f32.round((y - top.min[1]) / top.spacing_m - 0.5f32)
+    if ix < 0.0f32 || iy < 0.0f32 || ix.to_u64() >= top.cols || iy.to_u64() >= top.rows {
+        return .None
+    }
+    let h = top.heights[iy.to_u64() * top.cols + ix.to_u64()]
+    if std.f32.is_finite(h) {
+        return .Some(h)
+    }
+    .None
+}
+
+priv fn cgt_flake(position: [f32; 3], radius: f32, kind: u32, seed: u32) -> AirborneSnow {
+    AirborneSnow {
+        position: position,
+        radius: radius,
+        velocity: [0.0f32, 0.0f32, -1.0f32],
+        kind: kind,
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        mass: 1.0e-7f32,
+        age: 2.0f32,
+        id: seed,
+        seed: seed,
+    }
+}
+
+priv fn cgt_one_flake(position: [f32; 3], radius: f32, kind: u32, seed: u32) -> Vec<AirborneSnow> {
+    let out = Vec.with_capacity<AirborneSnow>(1u64)
+    out.push(cgt_flake(position, radius, kind, seed))
+    return move out
+}
+
+priv struct cgt_Rng {
+    priv state: u64
+}
+
+priv fn cgt_Rng.new(seed: u64) -> cgt_Rng {
+    cgt_Rng {
+        state: seed,
+    }
+}
+
+@overflow(wrap)
+priv fn cgt_Rng.next_u64(mut r: cgt_Rng) -> u64 {
+    r.state = r.state.wrapping_add(0x9e3779b97f4a7c15u64)
+    let z0: u64 = r.state
+    let z1: u64 = (z0 ^ (z0 >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    let z2: u64 = (z1 ^ (z1 >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    z2 ^ (z2 >> 31u64)
+}
+
+priv fn cgt_Rng.next_u32(mut r: cgt_Rng) -> u32 {
+    (r.next_u64() >> 32u64).to_u32()
+}
+
+priv fn cgt_Rng.unit(mut r: cgt_Rng) -> f32 {
+    (r.next_u32() >> 8u32).to_f32() / 16777216.0f32
+}
+
+priv fn cgt_Rng.range(mut r: cgt_Rng, lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * r.unit()
+}
+
+priv fn cgt_random_quat(mut rng: cgt_Rng) -> [f32; 4] {
+    let u1: f32 = rng.unit()
+    let u2: f32 = rng.unit()
+    let u3: f32 = rng.unit()
+    let r1: f32 = std.f32.sqrt(1.0f32 - u1)
+    let r2: f32 = std.f32.sqrt(u1)
+    let t1: f32 = std.f32.TAU * u2
+    let t2: f32 = std.f32.TAU * u3
+    let q: [f32; 4] = [
+        r1 * std.f32.sin(t1),
+        r1 * std.f32.cos(t1),
+        r2 * std.f32.sin(t2),
+        r2 * std.f32.cos(t2),
+    ]
+    quat_normalize(q)
+}
+
+priv fn cgt_mist_empty() -> Mist {
+    Mist {
+        dims: [0u32, 0u32, 0u32],
+        origin: [0.0f32, 0.0f32, 0.0f32],
+        cell: 0.0f32,
+        density: Vec.new<f32>(),
+        velocity: Vec.new<[f32; 3]>(),
+    }
+}
+
+priv fn cgt_skirt_empty() -> CoverSkirt {
+    CoverSkirt {
+        min: [0.0f32, 0.0f32],
+        max: [0.0f32, 0.0f32],
+        feather_m: 0.0f32,
+        depth_m: 0.0f32,
+        spacing_m: 0.0f32,
+        cols: 0u64,
+        rows: 0u64,
+        ground_z: Vec.new<f32>(),
+        ground_n: Vec.new<[f32; 3]>(),
+    }
+}
+
+priv fn cgt_expect_skirt(opt: Option<CoverSkirt>) -> CoverSkirt {
+    match opt {
+        .Some(s) => s.clone(),
+        .None => {
+            assert false
+            cgt_skirt_empty()
+        }
+    }
+}
+
+priv fn cgt_mk_packed(position: [f32; 3]) -> PackedVertex {
+    PackedVertex {
+        position: position,
+        normal: 0u32,
+        surface: 0u32,
+        velocity: [0u32, 0u32],
+        spare: 0u32,
+    }
+}
+
+priv fn cgt_receiver_single(
+    move vertices: Vec<[f32; 3]>,
+    move triangles: Vec<[u32; 3]>,
+) -> Receiver {
+    Receiver {
+        vertices: move vertices,
+        triangles: move triangles,
+        holds_snow: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// cover.rs tests
+// ---------------------------------------------------------------------------
+
+test "flat_plane_mass_matches_area_times_depth" {
+    let (v, t) = cgt_plane_quad(-4.0f32, 4.0f32, -4.0f32, 4.0f32, 0.0f32)
+    let receivers = Vec.with_capacity<Receiver>(1u64)
+    receivers.push(cgt_receiver_single(move v, move t))
+    let depths: [f32; 4] = [0.0005f32, 0.02f32, 0.3f32, 1.2f32]
+    let spacings: [f32; 4] = [0.01f32, 0.01f32, 0.03f32, 0.04f32]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let depth: f32 = depths[ci]
+        let spacing: f32 = spacings[ci]
+        let cfg = CoverConfig.default()
+        cfg.depth_m = depth
+        let particles = sample_cover(receivers.view_of(), cfg, spacing)?
+        let margin: f32 = 1.275f32 * depth + 4.0f32 * spacing
+        let inner: f32 = 8.0f32 - 2.0f32 * margin
+        let volume: f64 = 0.0f64
+        let pi: u64 = 0u64
+        while pi < particles.len() {
+            let p: SnowParticle = particles[pi]
+            let x: f32 = p.position[0]
+            let y: f32 = p.position[1]
+            if x > -4.0f32 + margin && x < 4.0f32 - margin && y > -4.0f32 + margin && y < 4.0f32 - margin {
+                volume += p.fill.to_f64()
+            }
+            pi += 1u64
+        }
+        let s64: f64 = spacing.to_f64()
+        volume *= s64 * s64 * s64
+        let expected: f64 = (inner * inner).to_f64() * depth.to_f64()
+        let rel: f64 = std.f64.abs(volume - expected) / expected
+        std.test.assert_msg(
+            rel < 0.02f64,
+            "depth ${depth}: mass ${volume} vs ${expected}, rel ${rel}",
+        )
+        ci += 1u64
+    }
+}
+
+test "sphere_gets_top_cap_only" {
+    let (v, t) = cgt_sphere_mesh([0.0f32, 0.0f32, 1.0f32], 1.0f32, 16u64, 32u64)
+    let receivers = Vec.with_capacity<Receiver>(1u64)
+    receivers.push(cgt_receiver_single(move v, move t))
+    let cfg = CoverConfig.default()
+    cfg.depth_m = 0.05f32
+    let particles = sample_cover(receivers.view_of(), cfg, 0.02f32)?
+    std.test.assert_msg(!particles.is_empty(), "sphere cover must produce snow")
+    let max_z: f32 = std.f32.NEG_INFINITY
+    let pi: u64 = 0u64
+    while pi < particles.len() {
+        let p: SnowParticle = particles[pi]
+        let r2: f32 = p.position[0] * p.position[0] + p.position[1] * p.position[1]
+        std.test.assert_msg(r2 < 0.90f32 * 0.90f32, "snow on sphere side at r2 ${r2}")
+        std.test.assert_msg(p.position[2] > 1.5f32, "snow below sphere cap at z ${p.position[2]}")
+        let top: f32 = p.position[2] + p.overburden
+        max_z = std.f32.max(max_z, top)
+        pi += 1u64
+    }
+    std.test.assert_msg(max_z > 2.01f32, "top cap top ${max_z}")
+}
+
+test "table_over_floor_both_receive_with_taper" {
+    let (fv, ft) = cgt_plane_quad(-2.0f32, 2.0f32, -2.0f32, 2.0f32, 0.0f32)
+    let (tv, tt) = cgt_box_mesh(-0.5f32, 0.5f32, -0.6f32, 0.6f32, 0.7f32, 0.74f32)
+    let receivers = Vec.with_capacity<Receiver>(2u64)
+    receivers.push(cgt_receiver_single(move fv, move ft))
+    receivers.push(cgt_receiver_single(move tv, move tt))
+    let cfg = CoverConfig.default()
+    cfg.depth_m = 0.05f32
+    let particles = sample_cover(receivers.view_of(), cfg, 0.02f32)?
+    let table_snow: u64 = 0u64
+    let center_floor: f32 = std.f32.NEG_INFINITY
+    let edge_floor: f32 = std.f32.NEG_INFINITY
+    let outer_floor: f32 = std.f32.NEG_INFINITY
+    let pi: u64 = 0u64
+    while pi < particles.len() {
+        let p: SnowParticle = particles[pi]
+        let x: f32 = p.position[0]
+        let y: f32 = p.position[1]
+        let z: f32 = p.position[2]
+        let top: f32 = z + p.overburden
+        if z > 0.74f32 {
+            table_snow += 1u64
+        } else if z < 0.5f32 {
+            if std.f32.abs(x) < 0.12f32 && std.f32.abs(y) < 0.12f32 {
+                center_floor = std.f32.max(center_floor, top)
+            }
+            if x > 0.36f32 && x < 0.5f32 && std.f32.abs(y) < 0.12f32 {
+                edge_floor = std.f32.max(edge_floor, top)
+            }
+            if x > 1.0f32 && std.f32.abs(y) < 0.12f32 {
+                outer_floor = std.f32.max(outer_floor, top)
+            }
+        }
+        pi += 1u64
+    }
+    std.test.assert_msg(table_snow > 0u64, "table top bare")
+    std.test.assert_msg(center_floor > 0.0f32, "floor under table center bare")
+    std.test.assert_msg(
+        edge_floor > center_floor * 1.2f32,
+        "no taper: edge ${edge_floor}, center ${center_floor}",
+    )
+    std.test.assert_msg(
+        outer_floor > center_floor,
+        "outer floor ${outer_floor} vs center ${center_floor}",
+    )
+}
+
+test "two_slats_bridge_gap" {
+    let (lv, lt) = cgt_box_mesh(-0.2f32, -0.03f32, -0.5f32, 0.5f32, 0.6f32, 0.8f32)
+    let (rv, rt) = cgt_box_mesh(0.03f32, 0.2f32, -0.5f32, 0.5f32, 0.6f32, 0.8f32)
+    let receivers = Vec.with_capacity<Receiver>(2u64)
+    receivers.push(cgt_receiver_single(move lv, move lt))
+    receivers.push(cgt_receiver_single(move rv, move rt))
+    let cfg = CoverConfig.default()
+    cfg.depth_m = 0.2f32
+    let top = cover_top(receivers.view_of(), cfg, 0.01f32)?
+    let bridged_cols: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 6u64 {
+        let x: f32 = -0.025f32 + k.to_f32() * 0.01f32
+        let h: f32 = match cgt_top_at(top, x, 0.005f32) {
+            .Some(value) => value,
+            .None => {
+                std.test.assert_msg(false, "bridged gap column bare")
+                0.0f32
+            }
+        }
+        std.test.assert_msg(h > 0.85f32, "gap column x ${x} snow top ${h}")
+        bridged_cols += 1u64
+        k += 1u64
+    }
+    std.test.assert_msg(bridged_cols == 6u64, "bridged column count ${bridged_cols}")
+}
+
+test "wall_abutment_keeps_full_height" {
+    let (fv, ft) = cgt_plane_quad(-2.0f32, 2.0f32, -2.0f32, 2.0f32, 0.0f32)
+    let (wv, wt) = cgt_box_mesh(0.0f32, 0.2f32, -0.5f32, 0.5f32, 0.0f32, 1.0f32)
+    let receivers = Vec.with_capacity<Receiver>(2u64)
+    receivers.push(cgt_receiver_single(move fv, move ft))
+    receivers.push(cgt_receiver_single(move wv, move wt))
+    let cfg = CoverConfig.default()
+    cfg.depth_m = 0.1f32
+    cfg.undulation = 0.0f32
+    let top = cover_top(receivers.view_of(), cfg, 0.05f32)?
+    let near_wall: f32 = match cgt_top_at(top, -0.025f32, 0.025f32) {
+        .Some(value) => value,
+        .None => {
+            std.test.assert_msg(false, "ground at wall bare")
+            0.0f32
+        }
+    }
+    let open_edge: f32 = match cgt_top_at(top, -1.975f32, 0.025f32) {
+        .Some(value) => value,
+        .None => {
+            std.test.assert_msg(false, "open edge bare")
+            0.0f32
+        }
+    }
+    std.test.assert_msg(
+        std.f32.abs(near_wall - 0.1f32) < 1.0e-3f32,
+        "wall abutment rounded: ${near_wall}",
+    )
+    std.test.assert_msg(open_edge < 0.09f32, "open edge did not round: ${open_edge}")
+}
+
+test "steep_roof_stays_bare" {
+    let slope: f32 = f32_to_radians(70.0f32)
+    let z0: f32 = -std.f32.tan(slope)
+    let z1: f32 = std.f32.tan(slope)
+    let v = Vec.with_capacity<[f32; 3]>(4u64)
+    v.push([-1.0f32, -1.0f32, z0])
+    v.push([1.0f32, -1.0f32, z1])
+    v.push([1.0f32, 1.0f32, z1])
+    v.push([-1.0f32, 1.0f32, z0])
+    let t = Vec.with_capacity<[u32; 3]>(2u64)
+    t.push([0u32, 1u32, 2u32])
+    t.push([0u32, 2u32, 3u32])
+    let receivers = Vec.with_capacity<Receiver>(1u64)
+    receivers.push(cgt_receiver_single(move v, move t))
+    let cfg = CoverConfig.default()
+    cfg.depth_m = 0.05f32
+    let err_ok = try {
+        let _ = sample_cover(receivers.view_of(), cfg, 0.05f32)?
+        false
+    } catch {
+        e => {
+            match e {
+                .InvalidGeometry { message } => !message.is_empty()
+                _ => false
+            }
+        }
+    }
+    std.test.assert_msg(err_ok, "steep roof must fail with non-empty InvalidGeometry")
+}
+
+test "cover_is_deterministic" {
+    let (fv, ft) = cgt_plane_quad(-1.5f32, 1.5f32, -1.5f32, 1.5f32, 0.0f32)
+    let (tv, tt) = cgt_box_mesh(-0.3f32, 0.3f32, -0.3f32, 0.3f32, 0.5f32, 0.54f32)
+    let receivers = Vec.with_capacity<Receiver>(2u64)
+    receivers.push(cgt_receiver_single(move fv, move ft))
+    receivers.push(cgt_receiver_single(move tv, move tt))
+    let cfg = CoverConfig.default()
+    cfg.depth_m = 0.08f32
+    cfg.seed = 7u32
+    cfg.wind = [2.0f32, -1.0f32]
+    let a = sample_cover(receivers.view_of(), cfg, 0.03f32)?
+    let b = sample_cover(receivers.view_of(), cfg, 0.03f32)?
+    assert a == b
+    let ta = cover_top(receivers.view_of(), cfg, 0.03f32)?
+    let tb = cover_top(receivers.view_of(), cfg, 0.03f32)?
+    assert ta == tb
+}
+
+test "speed_million_columns_at_one_cm" {
+    let (v, t) = cgt_plane_quad(-5.0f32, 5.0f32, -5.0f32, 5.0f32, 0.0f32)
+    let receivers = Vec.with_capacity<Receiver>(1u64)
+    receivers.push(cgt_receiver_single(move v, move t))
+    let cfg = CoverConfig.default()
+    cfg.depth_m = 0.1f32
+    cfg.min = [-5.0f32, -5.0f32]
+    cfg.max = [5.0f32, 5.0f32]
+    let particles = sample_cover(receivers.view_of(), cfg, 0.01f32)?
+    assert !particles.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// crystal.rs tests
+// ---------------------------------------------------------------------------
+
+test "fragment_core_tracks_mass_and_keeps_its_spin" {
+    let a = cgt_flake([0.0f32, 0.0f32, 0.0f32], 0.004f32, AirKind.Fragment.code(), 7u32)
+    let core_r: f32 = 0.002f32
+    a.mass = 4.0f32 / 3.0f32 * std.f32.PI * (core_r * core_r * core_r) * cgt_ICE_DENSITY
+    let air0 = Vec.with_capacity<AirborneSnow>(1u64)
+    air0.push(a)
+    let initial = crystal_mesh(air0.view_of(), .None, 0.001f32)?
+    let rotation: [f32; 4] = quat_from_axis_angle([0.0f32, 1.0f32, 0.0f32], 0.7f32)
+    let r0: [f32; 4] = a.rotation
+    a.rotation = quat_mul(rotation, r0)
+    a.mass = a.mass / 8.0f32
+    let air1 = Vec.with_capacity<AirborneSnow>(1u64)
+    air1.push(a)
+    let turned = crystal_mesh(air1.view_of(), .None, 0.001f32)?
+    assert !initial.positions.is_empty()
+    assert initial.indices == turned.indices
+    let pi: u64 = 0u64
+    while pi < initial.positions.len() {
+        let p: [f32; 3] = initial.positions[pi]
+        let q: [f32; 3] = turned.positions[pi]
+        std.test.assert_msg(v3_len(p) <= 0.002001f32, "fragment core radius ${v3_len(p)}")
+        let expected: [f32; 3] = quat_mul_vec3(rotation, v3_scale(p, 0.5f32))
+        let d: f32 = v3_len(v3_sub(expected, q))
+        std.test.assert_msg(d < 1.0e-7f32, "rotated fragment vertex off by ${d}")
+        pi += 1u64
+    }
+}
+
+test "templates_are_sound" {
+    let templates = CrystalTemplates.build()
+    let slot: u64 = 0u64
+    while slot < 180u64 {
+        let kind: u64 = slot / 36u64
+        let rem: u64 = slot % 36u64
+        let variant: u64 = rem / 3u64
+        let lod: u64 = rem % 3u64
+        let tag: str = "kind ${kind} variant ${variant} lod ${lod}"
+        let pos: [[f32; 3]] = templates.entries[slot].pos.view_of()
+        let nrm: [[f32; 3]] = templates.entries[slot].nrm.view_of()
+        let idx: [u32] = templates.entries[slot].idx.view_of()
+        std.test.assert_msg(!pos.is_empty() && !idx.is_empty(), "${tag} empty template")
+        std.test.assert_msg(idx.len() % 3u64 == 0u64, "${tag} index count ${idx.len()}")
+        std.test.assert_msg(pos.len() == nrm.len(), "${tag} pos/nrm mismatch")
+        let max_r: f32 = 0.0f32
+        let pi: u64 = 0u64
+        while pi < pos.len() {
+            let p: [f32; 3] = pos[pi]
+            max_r = std.f32.max(max_r, v3_len(p))
+            std.test.assert_msg(
+                std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2]),
+                "${tag} non-finite position",
+            )
+            pi += 1u64
+        }
+        std.test.assert_msg(std.f32.abs(max_r - 1.0f32) < 1.0e-4f32, "${tag} radius ${max_r}")
+        let ni: u64 = 0u64
+        while ni < nrm.len() {
+            let n: [f32; 3] = nrm[ni]
+            std.test.assert_msg(
+                std.f32.is_finite(n[0]) && std.f32.is_finite(n[1]) && std.f32.is_finite(n[2]),
+                "${tag} non-finite normal",
+            )
+            let l: f32 = v3_len(n)
+            std.test.assert_msg(std.f32.abs(l - 1.0f32) < 1.0e-4f32, "${tag} normal ${l}")
+            ni += 1u64
+        }
+        let nverts_u32: u32 = pos.len().to_u32()
+        let volume: f64 = 0.0f64
+        let ti: u64 = 0u64
+        while ti < idx.len() {
+            let a: u32 = idx[ti]
+            let b: u32 = idx[ti + 1u64]
+            let c: u32 = idx[ti + 2u64]
+            std.test.assert_msg(
+                a < nverts_u32 && b < nverts_u32 && c < nverts_u32,
+                "${tag} index out of range",
+            )
+            std.test.assert_msg(a != b && b != c && a != c, "${tag} repeated index")
+            let pa: [f32; 3] = pos[a.to_u64()]
+            let pb: [f32; 3] = pos[b.to_u64()]
+            let pc: [f32; 3] = pos[c.to_u64()]
+            let cross: [f32; 3] = v3_cross(v3_sub(pb, pa), v3_sub(pc, pa))
+            std.test.assert_msg(v3_len(cross) > 1.0e-9f32, "${tag} degenerate")
+            let triple: f32 = v3_dot(pa, v3_cross(pb, pc))
+            volume += triple.to_f64() / 6.0f64
+            let face: [f32; 3] = v3_norm_or_zero(cross)
+            let verts: [u32; 3] = [a, b, c]
+            let vi: u64 = 0u64
+            while vi < 3u64 {
+                let v: u32 = verts[vi]
+                let n: [f32; 3] = nrm[v.to_u64()]
+                std.test.assert_msg(v3_dot(face, n) > 0.0f32, "${tag} normal against winding")
+                vi += 1u64
+            }
+            ti += 3u64
+        }
+        std.test.assert_msg(volume > 0.0f64, "${tag} volume ${volume}")
+        slot += 1u64
+    }
+}
+
+test "dendrite_and_plate_are_sixfold" {
+    let templates = CrystalTemplates.build()
+    let sc = std.f32.sin_cos(cgt_FRAC_PI_3)
+    let sin_v: f32 = sc.0
+    let cos_v: f32 = sc.1
+    let kinds: [u64; 2] = [0u64, 1u64]
+    let ki: u64 = 0u64
+    while ki < 2u64 {
+        let kind: u64 = kinds[ki]
+        let variant: u64 = 0u64
+        while variant < 12u64 {
+            let lod: u64 = 0u64
+            while lod < 3u64 {
+                let slot: u64 = (kind * 12u64 + variant) * 3u64 + lod
+                let pos: [[f32; 3]] = templates.entries[slot].pos.view_of()
+                let pi: u64 = 0u64
+                while pi < pos.len() {
+                    let p: [f32; 3] = pos[pi]
+                    let r: [f32; 3] = [
+                        p[0] * cos_v - p[1] * sin_v,
+                        p[0] * sin_v + p[1] * cos_v,
+                        p[2],
+                    ]
+                    let found: bool = false
+                    let qi: u64 = 0u64
+                    while qi < pos.len() && !found {
+                        let q: [f32; 3] = pos[qi]
+                        if std.f32.abs(q[0] - r[0]) < 1.0e-3f32
+                            && std.f32.abs(q[1] - r[1]) < 1.0e-3f32
+                            && std.f32.abs(q[2] - r[2]) < 1.0e-3f32
+                        {
+                            found = true
+                        }
+                        qi += 1u64
+                    }
+                    std.test.assert_msg(
+                        found,
+                        "kind ${kind} variant ${variant} lod ${lod} vertex ${p[0]},${p[1]},${p[2]}",
+                    )
+                    pi += 1u64
+                }
+                lod += 1u64
+            }
+            variant += 1u64
+        }
+        ki += 1u64
+    }
+    let variant: u64 = 0u64
+    while variant < 12u64 {
+        let lod: u64 = 0u64
+        while lod < 3u64 {
+            let slot: u64 = variant * 3u64 + lod
+            let pos: [[f32; 3]] = templates.entries[slot].pos.view_of()
+            let thickness: f32 = 0.0f32
+            let pi: u64 = 0u64
+            while pi < pos.len() {
+                let p: [f32; 3] = pos[pi]
+                thickness = std.f32.max(thickness, std.f32.abs(p[2]))
+                pi += 1u64
+            }
+            std.test.assert_msg(thickness <= 0.031f32, "dendrite thickness ${thickness}")
+            lod += 1u64
+        }
+        variant += 1u64
+    }
+}
+
+test "lod_choice_and_minimum_size" {
+    let pa: f32 = 0.001f32
+    let r: f32 = 0.01f32
+    let kind: u32 = 0u32
+    while kind < 5u32 {
+        let near: f32 = r / (20.0f32 * pa)
+        let mid: f32 = r / (5.0f32 * pa)
+        let far: f32 = r / (0.2f32 * pa)
+        let eye: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let air0: Vec<AirborneSnow> = cgt_one_flake([0.0f32, 0.0f32, near], r, kind, 7u32)
+        let air1: Vec<AirborneSnow> = cgt_one_flake([0.0f32, 0.0f32, mid], r, kind, 7u32)
+        let air2: Vec<AirborneSnow> = cgt_one_flake([0.0f32, 0.0f32, far], r, kind, 7u32)
+        let m0 = crystal_mesh(air0.view_of(), .Some(eye), pa)?
+        let m1 = crystal_mesh(air1.view_of(), .Some(eye), pa)?
+        let m2 = crystal_mesh(air2.view_of(), .Some(eye), pa)?
+        std.test.assert_msg(
+            m0.indices.len() > m1.indices.len() && m1.indices.len() > m2.indices.len(),
+            "kind ${kind} lods ${m0.indices.len()} ${m1.indices.len()} ${m2.indices.len()}",
+        )
+        let expected: f32 = cgt_MIN_PIXEL_RADIUS * far * pa
+        let grown: f32 = 0.0f32
+        let p2: [[f32; 3]] = m2.positions.view_of()
+        let pi: u64 = 0u64
+        while pi < p2.len() {
+            grown = std.f32.max(grown, v3_dist(p2[pi], [0.0f32, 0.0f32, far]))
+            pi += 1u64
+        }
+        std.test.assert_msg(
+            std.f32.abs(grown / expected - 1.0f32) < 1.0e-3f32,
+            "kind ${kind} grown ${grown} expected ${expected}",
+        )
+        let plain = crystal_mesh(air2.view_of(), .None, pa)?
+        let plain_r: f32 = 0.0f32
+        let pp: [[f32; 3]] = plain.positions.view_of()
+        let qi: u64 = 0u64
+        while qi < pp.len() {
+            plain_r = std.f32.max(plain_r, v3_dist(pp[qi], [0.0f32, 0.0f32, far]))
+            qi += 1u64
+        }
+        std.test.assert_msg(
+            std.f32.abs(plain_r / r - 1.0f32) < 1.0e-3f32,
+            "kind ${kind} plain ${plain_r}",
+        )
+        std.test.assert_msg(plain.indices.len() == m0.indices.len(), "plain/m0 index mismatch")
+        std.test.assert_msg(m0.positions.len() == m0.normals.len(), "m0 pos/nrm mismatch")
+        std.test.assert_msg(m0.positions.len() == m0.velocities.len(), "m0 pos/vel mismatch")
+        std.test.assert_msg(m0.positions.len() == m0.shade.len(), "m0 pos/shade mismatch")
+        let shade: [[f32; 4]] = m2.shade.view_of()
+        let si: u64 = 0u64
+        while si < shade.len() {
+            let s: [f32; 4] = shade[si]
+            std.test.assert_msg(s[0] == kind.to_f32() / 4.0f32, "shade kind ${s[0]}")
+            std.test.assert_msg(s[1] >= 0.0f32 && s[1] < 1.0f32, "shade random ${s[1]}")
+            std.test.assert_msg(s[2] > 0.0f32 && s[2] <= 1.0f32, "shade age ${s[2]}")
+            std.test.assert_msg(s[3] > 0.0f32 && s[3] <= 1.0f32, "shade thin ${s[3]}")
+            si += 1u64
+        }
+        kind += 1u32
+    }
+}
+
+test "mesh_is_deterministic_and_validates" {
+    let rng = cgt_Rng.new(99u64)
+    let air = Vec.with_capacity<AirborneSnow>(300u64)
+    let i: u32 = 0u32
+    while i < 300u32 {
+        let kind: u32 = i % 5u32
+        let px: f32 = rng.range(-4.0f32, 4.0f32)
+        let py: f32 = rng.range(-4.0f32, 4.0f32)
+        let pz: f32 = rng.range(1.0f32, 20.0f32)
+        let radius: f32 = rng.range(0.001f32, 0.01f32)
+        let vx: f32 = rng.range(-1.0f32, 1.0f32)
+        let vz: f32 = rng.range(-3.0f32, -0.5f32)
+        let rotation: [f32; 4] = cgt_random_quat(mut rng)
+        let age: f32 = rng.range(0.0f32, 20.0f32)
+        let seed: u32 = i * 7u32 + 3u32
+        air.push(AirborneSnow {
+            position: [px, py, pz],
+            radius: radius,
+            velocity: [vx, 0.0f32, vz],
+            kind: kind,
+            rotation: rotation,
+            mass: 1.0e-7f32,
+            age: age,
+            id: i,
+            seed: seed,
+        })
+        i += 1u32
+    }
+    let eye: [f32; 3] = [0.5f32, -0.25f32, 0.0f32]
+    let a = crystal_mesh(air.view_of(), .Some(eye), 0.0009f32)?
+    let b = crystal_mesh(air.view_of(), .Some(eye), 0.0009f32)?
+    assert a == b
+    let nvert_u32: u32 = a.positions.len().to_u32()
+    let ii: u64 = 0u64
+    while ii < a.indices.len() {
+        std.test.assert_msg(a.indices[ii] < nvert_u32, "index out of range")
+        ii += 1u64
+    }
+    let pp: [[f32; 3]] = a.positions.view_of()
+    let pi: u64 = 0u64
+    while pi < pp.len() {
+        let p: [f32; 3] = pp[pi]
+        std.test.assert_msg(
+            std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2]),
+            "non-finite position",
+        )
+        pi += 1u64
+    }
+    let nn: [[f32; 3]] = a.normals.view_of()
+    let ni: u64 = 0u64
+    while ni < nn.len() {
+        let l: f32 = v3_len(nn[ni])
+        std.test.assert_msg(std.f32.abs(l - 1.0f32) < 1.0e-3f32, "unnormalized normal ${l}")
+        ni += 1u64
+    }
+    let bad: AirborneSnow = air[0]
+    bad.radius = 0.0f32
+    let bad_radius_err = try {
+        let probe = Vec.with_capacity<AirborneSnow>(1u64)
+        probe.push(bad)
+        let _ = crystal_mesh(probe.view_of(), .Some(eye), 0.0009f32)?
+        false
+    } catch {
+        SnowError.InvalidGeometry { .. } => true
+        e => {
+            std.test.assert_msg(false, "unexpected error ${e.message()}")
+            false
+        }
+    }
+    std.test.assert_msg(bad_radius_err, "zero radius must fail")
+    bad = air[0]
+    bad.kind = 9u32
+    let bad_kind_err = try {
+        let probe2 = Vec.with_capacity<AirborneSnow>(1u64)
+        probe2.push(bad)
+        let _ = crystal_mesh(probe2.view_of(), .Some(eye), 0.0009f32)?
+        false
+    } catch {
+        SnowError.InvalidGeometry { .. } => true
+        e => {
+            std.test.assert_msg(false, "unexpected error ${e.message()}")
+            false
+        }
+    }
+    std.test.assert_msg(bad_kind_err, "unknown kind must fail")
+    let zero_pa_err = try {
+        let _ = crystal_mesh(air.view_of(), .Some(eye), 0.0f32)?
+        false
+    } catch {
+        SnowError.InvalidGeometry { .. } => true
+        e => {
+            std.test.assert_msg(false, "unexpected error ${e.message()}")
+            false
+        }
+    }
+    std.test.assert_msg(zero_pa_err, "zero pixel angle must fail")
+    let empty = Vec.new<AirborneSnow>()
+    let me = crystal_mesh(empty.view_of(), .None, 0.0009f32)?
+    assert me.positions.is_empty()
+}
+
+test "density_grid_conserves_mass" {
+    let rng = cgt_Rng.new(1234u64)
+    let air = Vec.with_capacity<AirborneSnow>(500u64)
+    let total: f64 = 0.0f64
+    let i: u32 = 0u32
+    while i < 500u32 {
+        let kind: u32 = if i % 5u32 == 4u32 {
+            AirKind.Powder.code()
+        } else {
+            i % 4u32
+        }
+        let mass: f32 = if kind == 4u32 {
+            rng.range(1.0e-6f32, 1.0e-4f32)
+        } else {
+            rng.range(1.0e-5f32, 1.0e-3f32)
+        }
+        let px: f32 = rng.range(-0.5f32, 0.5f32)
+        let py: f32 = rng.range(-0.3f32, 0.4f32)
+        let pz: f32 = rng.range(0.1f32, 0.9f32)
+        let vx: f32 = rng.range(-2.0f32, 2.0f32)
+        let vy: f32 = rng.range(-2.0f32, 2.0f32)
+        let vz: f32 = rng.range(-2.0f32, 2.0f32)
+        air.push(AirborneSnow {
+            position: [px, py, pz],
+            radius: 0.001f32,
+            velocity: [vx, vy, vz],
+            kind: kind,
+            rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            mass: mass,
+            age: 1.0f32,
+            id: i,
+            seed: i,
+        })
+        if kind == 4u32 {
+            total += mass.to_f64()
+        }
+        i += 1u32
+    }
+    let cell: f32 = 0.05f32
+    let mist_opt = crystal_density_grid(air.view_of(), cell)?
+    let mist: Mist = match mist_opt {
+        .Some(m) => m,
+        .None => {
+            std.test.assert_msg(false, "powder air must produce a mist grid")
+            cgt_mist_empty()
+        }
+    }
+    let density_sum: f64 = 0.0f64
+    let di: u64 = 0u64
+    while di < mist.density.len() {
+        density_sum += mist.density[di].to_f64()
+        di += 1u64
+    }
+    let c64: f64 = cell.to_f64()
+    let cell_vol: f64 = c64 * c64 * c64
+    let grid_mass: f64 = density_sum * cell_vol
+    let rel: f64 = std.f64.abs(grid_mass - total) / total
+    std.test.assert_msg(rel < 1.0e-4f64, "grid mass ${grid_mass} vs ${total}")
+    let cells: u64 = mist.dims[0].to_u64() * mist.dims[1].to_u64() * mist.dims[2].to_u64()
+    std.test.assert_msg(mist.density.len() == cells, "density len ${mist.density.len()} vs ${cells}")
+    std.test.assert_msg(mist.velocity.len() == cells, "velocity len ${mist.velocity.len()} vs ${cells}")
+    let dv: [f32] = mist.density.view_of()
+    let vi: u64 = 0u64
+    while vi < dv.len() {
+        let d: f32 = dv[vi]
+        std.test.assert_msg(std.f32.is_finite(d) && d >= 0.0f32, "bad density ${d}")
+        vi += 1u64
+    }
+    let vv: [[f32; 3]] = mist.velocity.view_of()
+    let wi: u64 = 0u64
+    while wi < vv.len() {
+        let v: [f32; 3] = vv[wi]
+        std.test.assert_msg(
+            std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2]),
+            "non-finite mist velocity",
+        )
+        wi += 1u64
+    }
+    let empty = Vec.new<AirborneSnow>()
+    let empty_opt = crystal_density_grid(empty.view_of(), cell)?
+    let empty_none = match empty_opt {
+        .None => true,
+        .Some(_) => false,
+    }
+    std.test.assert_msg(empty_none, "empty air must not produce a mist grid")
+    let others = Vec.with_capacity<AirborneSnow>(500u64)
+    let oi: u64 = 0u64
+    while oi < air.len() {
+        let p: AirborneSnow = air[oi]
+        if p.kind != 4u32 {
+            others.push(p)
+        }
+        oi += 1u64
+    }
+    let others_opt = crystal_density_grid(others.view_of(), cell)?
+    let others_none = match others_opt {
+        .None => true,
+        .Some(_) => false,
+    }
+    std.test.assert_msg(others_none, "non-powder air must not produce a mist grid")
+    let a_opt = crystal_density_grid(air.view_of(), cell)?
+    let b_opt = crystal_density_grid(air.view_of(), cell)?
+    let ma: Mist = match a_opt {
+        .Some(m) => m,
+        .None => {
+            std.test.assert_msg(false, "first mist grid must be Some")
+            cgt_mist_empty()
+        }
+    }
+    let mb: Mist = match b_opt {
+        .Some(m) => m,
+        .None => {
+            std.test.assert_msg(false, "second mist grid must be Some")
+            cgt_mist_empty()
+        }
+    }
+    assert ma == mb
+}
+
+test "density_grid_checks_sizes" {
+    let a: AirborneSnow = cgt_flake([0.0f32, 0.0f32, 0.0f32], 0.001f32, 4u32, 1u32)
+    let b: AirborneSnow = a
+    b.position = [1.0e12f32, 0.0f32, 0.0f32]
+    let pair = Vec.with_capacity<AirborneSnow>(2u64)
+    pair.push(a)
+    pair.push(b)
+    let over_ok = try {
+        let _ = crystal_density_grid(pair.view_of(), 1.0f32)?
+        false
+    } catch {
+        e => {
+            match e {
+                .Overflow { .. } => true
+                _ => false
+            }
+        }
+    }
+    std.test.assert_msg(over_ok, "huge extent must fail with Overflow")
+    let one = Vec.with_capacity<AirborneSnow>(1u64)
+    one.push(a)
+    let zero_ok = try {
+        let _ = crystal_density_grid(one.view_of(), 0.0f32)?
+        false
+    } catch {
+        SnowError.InvalidGeometry { .. } => true
+        e => {
+            std.test.assert_msg(false, "unexpected error ${e.message()}")
+            false
+        }
+    }
+    std.test.assert_msg(zero_ok, "zero mist cell must fail")
+    let nan_ok = try {
+        let _ = crystal_density_grid(one.view_of(), std.f32.NAN)?
+        false
+    } catch {
+        SnowError.InvalidGeometry { .. } => true
+        e => {
+            std.test.assert_msg(false, "unexpected error ${e.message()}")
+            false
+        }
+    }
+    std.test.assert_msg(nan_ok, "NaN mist cell must fail")
+}
+
+test "speed_mixed_far" {
+    let rng = cgt_Rng.new(42u64)
+    let n: u64 = 200000u64
+    let air = Vec.with_capacity<AirborneSnow>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let kind: u32 = (i % 5u64).to_u32()
+        let d: f32 = rng.range(15.0f32, 45.0f32)
+        let z: f32 = rng.range(-1.0f32, 1.0f32)
+        let a: f32 = rng.range(0.0f32, std.f32.TAU)
+        let radial: f32 = std.f32.sqrt(1.0f32 - z * z)
+        let pos: [f32; 3] = [
+            radial * std.f32.cos(a) * d * 0.5f32,
+            radial * std.f32.sin(a) * d * 0.5f32,
+            z * d * 0.5f32,
+        ]
+        let radius: f32 = if kind == 0u32 {
+            rng.range(0.001f32, 0.004f32)
+        } else if kind == 1u32 {
+            rng.range(0.0008f32, 0.003f32)
+        } else if kind == 2u32 {
+            rng.range(0.0004f32, 0.0015f32)
+        } else if kind == 3u32 {
+            rng.range(0.002f32, 0.007f32)
+        } else {
+            rng.range(0.0003f32, 0.001f32)
+        }
+        let rotation: [f32; 4] = cgt_random_quat(mut rng)
+        let age: f32 = rng.range(0.0f32, 30.0f32)
+        air.push(AirborneSnow {
+            position: pos,
+            radius: radius,
+            velocity: [0.0f32, 0.0f32, -1.0f32],
+            kind: kind,
+            rotation: rotation,
+            mass: 1.0e-7f32,
+            age: age,
+            id: i.to_u32(),
+            seed: i.to_u32(),
+        })
+        i += 1u64
+    }
+    let warm = Vec.with_capacity<AirborneSnow>(1u64)
+    warm.push(air[0])
+    let _ = crystal_mesh(warm.view_of(), .Some([0.0f32, 0.0f32, 0.0f32]), 0.0008f32)?
+    let m = crystal_mesh(air.view_of(), .Some([0.0f32, 0.0f32, 0.0f32]), 0.0008f32)?
+    assert !m.positions.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// mesher.rs CPU tests
+// ---------------------------------------------------------------------------
+
+test "unpack_flips_collinear_quad_diagonal_and_stays_watertight" {
+    let verts: [PackedVertex; 8] = [
+        cgt_mk_packed([0.5f32, 0.5f32, 0.0f32]),
+        cgt_mk_packed([-0.5f32, 0.5f32, 0.0f32]),
+        cgt_mk_packed([-0.5f32, -0.5f32, 0.0f32]),
+        cgt_mk_packed([0.5f32, -0.5f32, 0.0f32]),
+        cgt_mk_packed([0.25f32, 0.75f32, 1.0f32]),
+        cgt_mk_packed([-0.25f32, 0.25f32, 1.0f32]),
+        cgt_mk_packed([-0.75f32, -0.25f32, 1.0f32]),
+        cgt_mk_packed([0.5f32, -0.5f32, 1.0f32]),
+    ]
+    let quads: [[u32; 4]; 6] = [
+        [0u32, 3u32, 2u32, 1u32],
+        [4u32, 5u32, 6u32, 7u32],
+        [0u32, 1u32, 5u32, 4u32],
+        [1u32, 2u32, 6u32, 5u32],
+        [2u32, 3u32, 7u32, 6u32],
+        [3u32, 0u32, 4u32, 7u32],
+    ]
+    let raw_indices = Vec.with_capacity<u32>(36u64)
+    let qi: u64 = 0u64
+    while qi < 6u64 {
+        let q: [u32; 4] = quads[qi]
+        raw_indices.push(q[0])
+        raw_indices.push(q[1])
+        raw_indices.push(q[2])
+        raw_indices.push(q[0])
+        raw_indices.push(q[2])
+        raw_indices.push(q[3])
+        qi += 1u64
+    }
+    let vbytes = std.bytes.Bytes.with_capacity(8u64 * 32u64)
+    let vi: u64 = 0u64
+    while vi < 8u64 {
+        PackedVertex.pack_into(verts[vi], mut vbytes)
+        vi += 1u64
+    }
+    let ibytes = std.bytes.Bytes.with_capacity(36u64 * 4u64)
+    let ii: u64 = 0u64
+    while ii < raw_indices.len() {
+        ibytes.push_u32_le(raw_indices[ii])
+        ii += 1u64
+    }
+    let mesh = mc_unpack_raw_for_test(vbytes.view_of(), 8u64, ibytes.view_of(), false)
+    std.test.assert_msg(mesh.indices.len() == 36u64, "no triangles may be dropped")
+    let expected: [u32; 6] = [5u32, 6u32, 7u32, 5u32, 7u32, 4u32]
+    let ei: u64 = 0u64
+    while ei < 6u64 {
+        std.test.assert_msg(
+            mesh.indices[6u64 + ei] == expected[ei],
+            "flipped top quad diagonal mismatch at ${ei}",
+        )
+        ei += 1u64
+    }
+    let edges: Set<u64> = Set.new<u64>()
+    let ti: u64 = 0u64
+    while ti < mesh.indices.len() {
+        let a: u32 = mesh.indices[ti]
+        let b: u32 = mesh.indices[ti + 1u64]
+        let c: u32 = mesh.indices[ti + 2u64]
+        std.test.assert_msg(
+            mc_tri_area_sq(mesh.positions.view_of(), a, b, c) > 0.0f64,
+            "triangle (${a}, ${b}, ${c}) must be non-degenerate",
+        )
+        let ab: u64 = (a.to_u64() << 32u64) | b.to_u64()
+        let bc: u64 = (b.to_u64() << 32u64) | c.to_u64()
+        let ca: u64 = (c.to_u64() << 32u64) | a.to_u64()
+        std.test.assert_msg(edges.insert(ab), "duplicate directed half-edge (${a}, ${b})")
+        std.test.assert_msg(edges.insert(bc), "duplicate directed half-edge (${b}, ${c})")
+        std.test.assert_msg(edges.insert(ca), "duplicate directed half-edge (${c}, ${a})")
+        ti += 3u64
+    }
+    let edge_items: [u64] = edges.items_view()
+    let hi: u64 = 0u64
+    while hi < edge_items.len() {
+        let key: u64 = edge_items[hi]
+        let u: u64 = key >> 32u64
+        let v: u64 = key & 0xffffffffu64
+        let rev: u64 = (v << 32u64) | u
+        std.test.assert_msg(edges.contains(rev), "unpaired boundary half-edge (${u}, ${v})")
+        hi += 1u64
+    }
+}
+
+test "apply_boundary_skirt_conforms_rim_and_tucks_underside" {
+    // Probe vertices: conformed outer rim, tucked side/underside, untouched interior.
+    let cell: f32 = 0.014f32
+    let spacing: f32 = cell * 0.5f32
+    let half: f32 = 0.30f32
+    let depth: f32 = 0.08f32
+    let angles: [f32; 3] = [0.0f32, 20.0f32, 35.0f32]
+    let feathers: [f32; 2] = [0.05f32, 0.18f32]
+    let ai: u64 = 0u64
+    while ai < 3u64 {
+        let angle: f32 = angles[ai]
+        let rad: f32 = f32_to_radians(angle)
+        let tan_a: f32 = std.f32.tan(rad)
+        let exact_n: [f32; 3] = [-std.f32.sin(rad), 0.0f32, std.f32.cos(rad)]
+        let fi: u64 = 0u64
+        while fi < 2u64 {
+            let feather: f32 = feathers[fi]
+            let (v, t) = cgt_sloped_plane(0.6f32, angle)
+            let receivers = Vec.with_capacity<Receiver>(1u64)
+            receivers.push(cgt_receiver_single(move v, move t))
+            let cfg = CoverConfig.default()
+            cfg.depth_m = depth
+            cfg.min = [-half, -half]
+            cfg.max = [half, half]
+            cfg.undulation = 0.0f32
+            cfg.feather_m = feather
+            let (_pts, skirt_opt) = sample_cover_with_skirt(receivers.view_of(), cfg, spacing)?
+            let skirt: CoverSkirt = cgt_expect_skirt(skirt_opt)
+            let probe_xy: [[f32; 2]; 5] = [
+                [-half, 0.0f32],
+                [half + 0.004f32, 0.12f32],
+                [0.0f32, -half],
+                [half, half],
+                [0.0f32, 0.0f32],
+            ]
+            let mesh = SnowMesh {
+                positions: Vec.with_capacity<[f32; 3]>(15u64),
+                normals: Vec.with_capacity<[f32; 3]>(15u64),
+                indices: Vec.new<u32>(),
+                surface: Vec.with_capacity<[f32; 4]>(15u64),
+                velocities: Vec.new<[f32; 3]>(),
+                stain: Vec.with_capacity<[f32; 4]>(15u64),
+                glaze: Vec.with_capacity<f32>(15u64),
+            }
+            let pi: u64 = 0u64
+            while pi < 5u64 {
+                let x: f32 = probe_xy[pi][0]
+                let y: f32 = probe_xy[pi][1]
+                let zg: f32 = x * tan_a
+                mesh.positions.push([x, y, zg + depth])
+                mesh.normals.push([0.3f32, -0.2f32, 0.9327f32])
+                mesh.surface.push([0.4f32, 0.2f32, 0.5f32, 0.1f32])
+                mesh.stain.push([0.35f32, 0.02f32, 0.01f32, 0.8f32])
+                mesh.glaze.push(0.5f32)
+                mesh.positions.push([x, y, zg + 0.02f32])
+                mesh.normals.push([1.0f32, 0.0f32, 0.0f32])
+                mesh.surface.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+                mesh.stain.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+                mesh.glaze.push(0.0f32)
+                mesh.positions.push([x, y, zg - 0.002f32])
+                mesh.normals.push([0.0f32, 0.0f32, -1.0f32])
+                mesh.surface.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+                mesh.stain.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+                mesh.glaze.push(0.0f32)
+                pi += 1u64
+            }
+            apply_boundary_skirt(mut mesh, skirt, cell)
+            let k: u64 = 0u64
+            while k < 5u64 {
+                let x: f32 = probe_xy[k][0]
+                let zg: f32 = x * tan_a
+                let top_i: u64 = 3u64 * k
+                let side_i: u64 = 3u64 * k + 1u64
+                let bot_i: u64 = 3u64 * k + 2u64
+                if k < 4u64 {
+                    let ptop: [f32; 3] = mesh.positions[top_i]
+                    std.test.assert_msg(
+                        std.f32.abs(ptop[2] - zg) < 1.0e-4f32,
+                        "angle ${angle} feather ${feather} rim height ${ptop[2]} vs ${zg}",
+                    )
+                    let n: [f32; 3] = mesh.normals[top_i]
+                    let raw_dot: f32 = n[0] * exact_n[0] + n[1] * exact_n[1] + n[2] * exact_n[2]
+                    let cd: f32 = std.f32.clamp(raw_dot, -1.0f32, 1.0f32)
+                    std.test.assert_msg(
+                        f32_to_degrees(std.f32.acos(cd)) < 0.2f32,
+                        "angle ${angle} feather ${feather} rim normal off by ${f32_to_degrees(std.f32.acos(cd))}",
+                    )
+                    let st: [f32; 4] = mesh.stain[top_i]
+                    std.test.assert_msg(st[3] == 0.0f32, "rim stain alpha ${st[3]}")
+                    std.test.assert_msg(mesh.glaze[top_i] == 0.0f32, "rim glaze ${mesh.glaze[top_i]}")
+                    let pside: [f32; 3] = mesh.positions[side_i]
+                    std.test.assert_msg(pside[2] < zg, "side-wall not tucked")
+                    let pbot: [f32; 3] = mesh.positions[bot_i]
+                    std.test.assert_msg(pbot[2] < zg, "underside not tucked")
+                } else {
+                    let ptop: [f32; 3] = mesh.positions[top_i]
+                    std.test.assert_msg(
+                        std.f32.abs(ptop[2] - (zg + depth)) < 1.0e-6f32,
+                        "interior top moved",
+                    )
+                    let st: [f32; 4] = mesh.stain[top_i]
+                    std.test.assert_msg(std.f32.abs(st[3] - 0.8f32) < 1.0e-6f32, "interior stain changed")
+                }
+                k += 1u64
+            }
+            fi += 1u64
+        }
+        ai += 1u64
+    }
+
+    // Grid mesh: monotonic rim taper, smooth normals, zero step seam.
+    let half2: f32 = 0.25f32
+    let depth2: f32 = 0.08f32
+    let cover_spacing: f32 = 0.02f32
+    let cell2: f32 = 0.0125f32
+    let n: u64 = std.f32.round(2.0f32 * half2 / cell2).to_u64()
+    let rng = cgt_Rng.new(0x5704u64)
+    let ai2: u64 = 0u64
+    while ai2 < 16u64 {
+        let angle: f32 = rng.range(0.0f32, 35.0f32)
+        let rad: f32 = f32_to_radians(angle)
+        let tan_a: f32 = std.f32.tan(rad)
+        let exact_n: [f32; 3] = [-std.f32.sin(rad), 0.0f32, std.f32.cos(rad)]
+        let feather: f32 = rng.range(0.05f32, 0.60f32)
+        let (v, t) = cgt_sloped_plane(0.35f32, angle)
+        let receivers = Vec.with_capacity<Receiver>(1u64)
+        receivers.push(cgt_receiver_single(move v, move t))
+        let cfg = CoverConfig.default()
+        cfg.depth_m = depth2
+        cfg.min = [-half2, -half2]
+        cfg.max = [half2, half2]
+        cfg.undulation = 0.0f32
+        cfg.grain = 0.0f32
+        cfg.feather_m = feather
+        let (_pts, skirt_opt) = sample_cover_with_skirt(receivers.view_of(), cfg, cover_spacing)?
+        let skirt: CoverSkirt = cgt_expect_skirt(skirt_opt)
+        let side: u64 = n + 1u64
+        let grid_verts: u64 = side * side
+        let grid_indices: u64 = n * n * 6u64
+        let mesh = SnowMesh {
+            positions: Vec.with_capacity<[f32; 3]>(grid_verts),
+            normals: Vec.with_capacity<[f32; 3]>(grid_verts),
+            indices: Vec.with_capacity<u32>(grid_indices),
+            surface: Vec.with_capacity<[f32; 4]>(grid_verts),
+            velocities: Vec.new<[f32; 3]>(),
+            stain: Vec.with_capacity<[f32; 4]>(grid_verts),
+            glaze: Vec.with_capacity<f32>(grid_verts),
+        }
+        let j: u64 = 0u64
+        while j <= n {
+            let i: u64 = 0u64
+            while i <= n {
+                let x: f32 = -half2 + i.to_f32() * cell2
+                let y: f32 = -half2 + j.to_f32() * cell2
+                let zg: f32 = x * tan_a
+                mesh.positions.push([x, y, zg + depth2])
+                mesh.normals.push(exact_n)
+                mesh.surface.push([0.4f32, 0.2f32, 0.5f32, 0.1f32])
+                mesh.stain.push([0.35f32, 0.02f32, 0.01f32, 0.8f32])
+                mesh.glaze.push(0.5f32)
+                i += 1u64
+            }
+            j += 1u64
+        }
+        let gj: u64 = 0u64
+        while gj < n {
+            let gi: u64 = 0u64
+            while gi < n {
+                let a: u32 = (gj * side + gi).to_u32()
+                let b: u32 = a + 1u32
+                let c: u32 = a + side.to_u32()
+                let d: u32 = c + 1u32
+                mesh.indices.push(a)
+                mesh.indices.push(b)
+                mesh.indices.push(c)
+                mesh.indices.push(b)
+                mesh.indices.push(d)
+                mesh.indices.push(c)
+                gi += 1u64
+            }
+            gj += 1u64
+        }
+        apply_boundary_skirt(mut mesh, skirt, cell2)
+        let k: u64 = 0u64
+        while k < mesh.positions.len() {
+            let p: [f32; 3] = mesh.positions[k]
+            std.test.assert_msg(
+                std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2]),
+                "angle ${angle} feather ${feather} vertex ${k} non-finite",
+            )
+            let zg: f32 = p[0] * tan_a
+            let h: f32 = p[2] - zg
+            std.test.assert_msg(
+                h >= -2.0e-4f32 && h <= depth2 + 2.0e-4f32,
+                "angle ${angle} feather ${feather} vertex ${k}: outside slab ${h}",
+            )
+            let nrm: [f32; 3] = mesh.normals[k]
+            std.test.assert_msg(nrm[2] > 0.0f32, "vertex ${k} flipped normal")
+            k += 1u64
+        }
+        let row: u64 = n / 2u64
+        let rim_pad: f32 = std.f32.min(1.25f32 * cell2, 0.45f32 * feather)
+        let span: f32 = std.f32.max(feather - rim_pad, 1.0e-6f32)
+        let max_step: f32 = 1.9f32 * depth2 * cell2 / span + 2.0e-4f32
+        let prev_h: Option<f32> = .None
+        let i2: u64 = 0u64
+        while i2 <= n {
+            let idx: u64 = row * side + i2
+            let p: [f32; 3] = mesh.positions[idx]
+            let zg: f32 = p[0] * tan_a
+            let h: f32 = p[2] - zg
+            match prev_h {
+                .Some(prev) => {
+                    if i2 <= n / 2u64 {
+                        std.test.assert_msg(
+                            h >= prev - 2.0e-4f32,
+                            "angle ${angle} feather ${feather}: rim height fell on approach ${prev} -> ${h}",
+                        )
+                    } else {
+                        std.test.assert_msg(
+                            h <= prev + 2.0e-4f32,
+                            "angle ${angle} feather ${feather}: rim height rose on departure ${prev} -> ${h}",
+                        )
+                    }
+                    std.test.assert_msg(
+                        std.f32.abs(h - prev) <= max_step,
+                        "angle ${angle} feather ${feather}: rim step seam ${std.f32.abs(h - prev)} > ${max_step}",
+                    )
+                }
+                .None => {}
+            }
+            if i2 > 0u64 {
+                let prev_idx: u64 = row * side + i2 - 1u64
+                let pn: [f32; 3] = mesh.normals[prev_idx]
+                let cn: [f32; 3] = mesh.normals[idx]
+                let raw: f32 = pn[0] * cn[0] + pn[1] * cn[1] + pn[2] * cn[2]
+                let dot: f32 = std.f32.clamp(raw, -1.0f32, 1.0f32)
+                std.test.assert_msg(
+                    dot > 0.15f32,
+                    "angle ${angle} feather ${feather}: normal flipped ${f32_to_degrees(std.f32.acos(dot))} deg at ${i2}",
+                )
+            }
+            prev_h = .Some(h)
+            i2 += 1u64
+        }
+        let rim_idx: [u64; 4] = [0u64, 1u64, n - 1u64, n]
+        let ri: u64 = 0u64
+        while ri < 4u64 {
+            let idx: u64 = row * side + rim_idx[ri]
+            let p: [f32; 3] = mesh.positions[idx]
+            let zg: f32 = p[0] * tan_a
+            std.test.assert_msg(
+                std.f32.abs(p[2] - zg) < 2.0e-4f32,
+                "angle ${angle} feather ${feather}: rim not conformed at ${rim_idx[ri]}: ${p[2] - zg}",
+            )
+            let cn: [f32; 3] = mesh.normals[idx]
+            let raw: f32 = cn[0] * exact_n[0] + cn[1] * exact_n[1] + cn[2] * exact_n[2]
+            let dot: f32 = std.f32.clamp(raw, -1.0f32, 1.0f32)
+            std.test.assert_msg(
+                f32_to_degrees(std.f32.acos(dot)) < 0.5f32,
+                "angle ${angle} feather ${feather}: rim normal off by ${f32_to_degrees(std.f32.acos(dot))} deg",
+            )
+            let sf: [f32; 4] = mesh.surface[idx]
+            std.test.assert_msg(sf[0] == 0.0f32, "rim surface not zero")
+            let st: [f32; 4] = mesh.stain[idx]
+            std.test.assert_msg(st[3] == 0.0f32, "rim stain not zero")
+            std.test.assert_msg(mesh.glaze[idx] == 0.0f32, "rim glaze not zero")
+            ri += 1u64
+        }
+        let center_idx: u64 = (n / 2u64) * side + n / 2u64
+        let center_dx: f32 = half2 - 0.5f32 * cell2
+        if center_dx >= feather + cell2 {
+            let p: [f32; 3] = mesh.positions[center_idx]
+            let want_z: f32 = p[0] * tan_a + depth2
+            std.test.assert_msg(p[2] == want_z, "interior center height changed")
+            let st: [f32; 4] = mesh.stain[center_idx]
+            std.test.assert_msg(st[3] == 0.8f32, "interior center stain changed")
+            std.test.assert_msg(mesh.glaze[center_idx] == 0.5f32, "interior center glaze changed")
+        }
+        ai2 += 1u64
+    }
+}

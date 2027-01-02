@@ -2446,10 +2446,10 @@ priv fn rpc_hex_byte(b: u8) -> str {
     std.enc.hex_str(raw.view_of())
 }
 
-pub fn rpc_build_commit() -> str needs { ba_bridge.Bridge } {
-    let items = ba_bridge.decode_bsl(ba_bridge.rt_static_data(6u8))
+pub fn rpc_build_commit() -> str {
+    let items = ba_spec.build_info_list()
     if items.len() > 1u64 {
-        items[1].clone()
+        items[1u64].clone()
     } else {
         "unknown".clone()
     }
@@ -2465,7 +2465,7 @@ pub fn rpc_cli_static_code(code: str) -> str {
     "INTERNAL_ERROR".clone()
 }
 
-priv fn rpc_attach_daemon_stale(mut value: std.json.Value, daemon: Option<str>, session: str) needs { ba_bridge.Bridge } {
+priv fn rpc_attach_daemon_stale(mut value: std.json.Value, daemon: Option<str>, session: str) {
     let cli = rpc_build_commit()
     let same = match daemon {
         .Some(d) => d == cli,
@@ -2487,7 +2487,7 @@ priv fn rpc_attach_daemon_stale(mut value: std.json.Value, daemon: Option<str>, 
     }
 }
 
-pub fn rpc_print_response_error(resp: ba_protocol.Response, session: str, pretty: bool) needs { std.sys.Stdio, ba_bridge.Bridge } {
+pub fn rpc_print_response_error(resp: ba_protocol.Response, session: str, pretty: bool) needs { std.sys.Stdio } {
     let value = ba_protocol.Response.to_json_value(resp.clone())
     ba_protocol.json_obj_remove(mut value, "build")
     if ba_protocol.json_obj_get(value.clone(), "error") is .Some(err) {
@@ -2706,7 +2706,7 @@ priv fn rpc_preflight_err(e: CliError) -> Vec<u8> {
 }
 
 pub fn cfarm_rpc_preflight_fields(g: CfarmGlobals, pre_pairs: Vec<str>) -> Vec<u8>
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, FarmHost } {
     let tokens = Vec.new<str>()
     let special_keys = Vec.new<str>()
     let special_vals = Vec.new<str>()
@@ -2805,13 +2805,38 @@ pub fn cfarm_rpc_preflight_fields(g: CfarmGlobals, pre_pairs: Vec<str>) -> Vec<u
     }
 }
 
+priv fn rpc_preflight_gate(g: CfarmGlobals, pre_pairs: Vec<str>) -> Result<(), CliError> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, FarmHost } {
+    let pre_out = cfarm_rpc_preflight_fields(g, pre_pairs)
+    let off: u64 = 20u64
+    let _local_dev = cfarm_lp_read(pre_out, off) ?? ""
+    off = off + 4u64 + _local_dev.len()
+    let error_code = cfarm_lp_read(pre_out, off) ?? ""
+    off = off + 4u64 + error_code.len()
+    let error_message = cfarm_lp_read(pre_out, off) ?? ""
+    off = off + 4u64 + error_message.len()
+    let error_hint = cfarm_lp_read(pre_out, off) ?? ""
+    off = off + 4u64 + error_hint.len()
+    let error_reason = cfarm_lp_read(pre_out, off) ?? ""
+    if error_code.len() == 0u64 {
+        return .Ok(())
+    }
+    let e = cli_err(rpc_cli_static_code(error_code.clone()), error_message)
+    if error_hint.len() > 0u64 { e.fix_hint = error_hint }
+    if error_reason.len() > 0u64 {
+        let d = std.json.object()
+        d.push("reason", std.json.Value.Str { value: error_reason.clone() })
+        e.details = .Some(d.finish())
+    }
+    .Err(e)
+}
+
 pub fn cfarm_rpc_render_with_id(
     g: CfarmGlobals,
     command: str,
     tokens: Vec<str>,
     request_id: str,
     eta_warning: str,
-) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+) -> i32 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ba_supervisor.SupOs, FarmHost } {
     let wants_help = false
     for t in tokens.clone() {
         if t == "--help" || t == "-h" {
@@ -2925,7 +2950,7 @@ pub fn cfarm_rpc_render_with_id(
     }
 }
 
-pub const cfarm_RUN_GUIDE: str = "run — single-command Blood 0.0.28 workflow\nUsage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]\n  Compiles Blood 0.0.28 source into a cached plugin, executes `pub fn run(s: baku.Scene)`\n  atomically (with rollback on error), appends inline QA, and optionally renders/exports.\n  Pass `--session NAME` to keep the scene and Cycles worker warm; save with\n  `ba --session NAME session.save --path shot.blend` and stop with `ba --session NAME session.shutdown`.\n  For Blood language and stdlib syntax, load the `blood` skill (or run `blood guide`).\n\n  Stdin (`-`) & warm in-place edits:\n    Pass `-` to read a Blood snippet from stdin and mutate the open `--session NAME` scene\n    in place (e.g. `ba run - --session s01 --preset workbench --render check.png <<'EOF' ... EOF`).\n    Existing objects, materials, lights, cameras, and live sims stay intact unless `--reset` is passed.\n\n  Multi-file local modules:\n    Pass `ba run shot/main.blood` or `ba run ./shot/` to compile sibling `.blood` files\n    (e.g. `lib.blood`, `robot.blood`, `scene.blood`) together automatically into one\n    shared module scope — call sibling functions directly.\n    All local `.blood` files are hashed so editing any module recompiles cleanly.\n\n  Typed CLI arguments (zero recompile on parameter tweaks):\n    Pass `-- beat=2 spp=96 out=b2`, `-- --beat 2`, or repeatable `--arg key=val`.\n    Args are excluded from the compiled artifact hash (instant cache hit).\n    Read in Blood: `baku.arg(\"k\")`, `baku.arg_str(\"k\", \"d\")`, `baku.arg_u32(\"k\", 1u32)`,\n    `baku.arg_i32(\"k\", 0)`, `baku.arg_f32(\"k\", 1.0)`, `baku.arg_bool(\"k\", false)`.\n\n  Flags:\n    --session NAME           Use a persistent warm session (default: ephemeral in-process run)\n    --reset                  Reset the warm session's scene before running (one session, many scenes)\n    --arg KEY=VAL            Pass a runtime argument to the script (repeatable; or after `--`)\n    --in FILE                Import .blend/.glb/.gltf asset inside the transaction (repeatable)\n    --root DIR               Working directory for relative asset/output paths (default: .)\n    --preview                Fast 400x400 @ 8 spp render (requires --render; composes with --preset)\n    --preset NAME            Fast preview: workbench | wireframe (with --provider: cloud GPU preset name)\n    --render FILE.png        Render still (or contact sheet when combined with --views)\n    --views PRESET           four_angles | six_angles | orbit | ortho3 | turntable\n    --rulers                 Overlay orthographic meter rulers on --views contact sheets\n    --at / --frame N         Target frame integer (e.g. 6 or f6) for --render / --views\n    --target NAME            Restrict --views framing to named object (repeatable)\n    --size WxH               Render resolution (default 960x960)\n    --spp N                  Samples per pixel (default 32)\n    --device GPU|CPU         Render device (AUTO, CPU, GPU, OPTIX, METAL; default CPU, or AUTO with --preset)\n    --denoise / --no-denoise Enable/disable OpenImageDenoise (default: ON for post-render)\n    --out FILE.glb           Export binary glTF\n    --save FILE.blend        Save .blend snapshot\n    --frames N --out-dir DIR Render frames 1..N sequence into DIR (--frame-size WxH --frame-spp N)\n    --frame_start A --frame_end B  Explicit frame range (also --out_dir, --width, --height, --samples, --file_format, --film_transparent)\n    --provider NAME --preset P --count N --cloud-only\n                             Compile & solve on a cloud pod, seed bakes pod-to-pod in the DC, return frames + CAS hashes\n    --worker W | --remote-run  Compile & solve on a targeted or idle paired worker\n    --pull-scene FILE.blend  Explicitly download the baked remote .blend (+ BASIM001) to Home\n    --ext-source ID=URL|PATH Share an extension source with the run (repeatable; or --bake-actors).\n                             Supports ID@TARGET=..., #sha256=64hex, #blake3=64hex, .baext, .tar.zst,\n                             .tar.gz, .tar, .git, and $$BAKU_EXT_REGISTRY_URL. URL sources are fetched\n                             directly by one worker pod per target triple (0 bytes through Home), compiled\n                             natively on-pod via Blood when source-only, and fanned out P2P to sibling pods.\n                             Local extension dirs/assets upload once from Home and share via BLAKE3 P2P.\n    --no-qa                  Omit inline QA from output\n\n  Cloud-only in-DC build, bake & render (see `ba guide farm` for provider setup & options):\n    ba run scene.blood --provider studio --preset rtx5090,rtx4090,l40s --count 4 --cloud-only --frame_start 1 --frame_end 48 --out_dir frames\n    ba run scene.blood --session s01 --provider studio --preset rtx5090,rtx4090,l40s --cloud-only --keep-warm 10m\n    ba run - --session s01 --provider studio --cloud-only <<'EOF' ... EOF\n    ba --session s01 render.sequence --provider studio --count 4 --cloud-only --out_dir frames\n\n  Native video & contact sheets (ba edit):\n    ba edit conform --project . --images \"frames/*.png\" --fps 24 --size 1280x720 --audio mix.wav --fade-out-ms 25 --lufs -16 --out cut.mp4\n    ba edit sheet --project . --images \"frames/*.png\" --cols 3 --labels --out sheet.png\n    ba edit build --project . --out cut.mp4\n    --images accepts a glob or directory; on sheet, omit --images to tile project frames.\n\nExamples:\n  ba run scene.blood --preset workbench --render out.png\n  ba run scene.blood --preset wireframe --preview --render wire.png\n  ba run scene.blood --preset workbench --frames 12 --out-dir frames --device CPU\n  ba run scene.blood --preview --render check.png --device GPU\n  ba run ./shot/ -- beat=2 spp=96 frames=32,33 out=b2\n  ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --spp 16 --device GPU\n  ba run scene.blood --render final.png --spp 32 --size 960x960 --out model.glb --device GPU\n  ba run --session desk relight.blood --render edited.png --frames 4 --out-dir frames --device GPU\n  ba bake --object Hero --path lm.exr --type DIFFUSE --pass-filter DIRECT,INDIRECT --uv-map Lightmap --resolution 2048 --samples 192 --margin 6 --device GPU\n  ba bake.snow --snow-index 0 --frame 12 --output-dir maps --format exr32 --width 1024 --height 1024\n  ba asset.import --path hero.glb\n  ba asset.export --path hero.glb --export_animations true --export_animation_mode ACTIONS\n"
+pub const cfarm_RUN_GUIDE: str = "run — single-command Blood 0.0.30 workflow\nUsage: ba run <program.blood | dir/ | -> [options] [-- key=val ...]\n  Compiles Blood 0.0.30 source into a cached plugin, executes `pub fn run(s: baku.Scene)`\n  atomically (with rollback on error), appends inline QA, and optionally renders/exports.\n  Pass `--session NAME` to keep the scene and Cycles worker warm; save with\n  `ba --session NAME session.save --path shot.blend` and stop with `ba --session NAME session.shutdown`.\n  For Blood language and stdlib syntax, load the `blood` skill (or run `blood guide`).\n\n  Stdin (`-`) & warm in-place edits:\n    Pass `-` to read a Blood snippet from stdin and mutate the open `--session NAME` scene\n    in place (e.g. `ba run - --session s01 --preset workbench --render check.png <<'EOF' ... EOF`).\n    Existing objects, materials, lights, cameras, and live sims stay intact unless `--reset` is passed.\n\n  Multi-file local modules:\n    Pass `ba run shot/main.blood` or `ba run ./shot/` to compile sibling `.blood` files\n    (e.g. `lib.blood`, `robot.blood`, `scene.blood`) together automatically into one\n    shared module scope — call sibling functions directly.\n    All local `.blood` files are hashed so editing any module recompiles cleanly.\n\n  Typed CLI arguments (zero recompile on parameter tweaks):\n    Pass `-- beat=2 spp=96 out=b2`, `-- --beat 2`, or repeatable `--arg key=val`.\n    Args are excluded from the compiled artifact hash (instant cache hit).\n    Read in Blood: `baku.arg(\"k\")`, `baku.arg_str(\"k\", \"d\")`, `baku.arg_u32(\"k\", 1u32)`,\n    `baku.arg_i32(\"k\", 0)`, `baku.arg_f32(\"k\", 1.0)`, `baku.arg_bool(\"k\", false)`.\n\n  Flags:\n    --session NAME           Use a persistent warm session (default: ephemeral in-process run)\n    --reset                  Reset the warm session's scene before running (one session, many scenes)\n    --arg KEY=VAL            Pass a runtime argument to the script (repeatable; or after `--`)\n    --in FILE                Import .blend/.glb/.gltf asset inside the transaction (repeatable)\n    --root DIR               Working directory for relative asset/output paths (default: .)\n    --preview                Fast 400x400 @ 8 spp render (requires --render; composes with --preset)\n    --preset NAME            Fast preview: workbench | wireframe (with --provider: cloud GPU preset name)\n    --render FILE.png        Render still (or contact sheet when combined with --views)\n    --views PRESET           four_angles | six_angles | orbit | ortho3 | turntable\n    --rulers                 Overlay orthographic meter rulers on --views contact sheets\n    --at / --frame N         Target frame integer (e.g. 6 or f6) for --render / --views\n    --target NAME            Restrict --views framing to named object (repeatable)\n    --size WxH               Render resolution (default 960x960)\n    --spp N                  Samples per pixel (default 32)\n    --device GPU|CPU         Render device (AUTO, CPU, GPU, OPTIX, METAL; default CPU, or AUTO with --preset)\n    --denoise / --no-denoise Enable/disable OpenImageDenoise (default: ON for post-render)\n    --out FILE.glb           Export binary glTF\n    --save FILE.blend        Save .blend snapshot\n    --frames N --out-dir DIR Render frames 1..N sequence into DIR (--frame-size WxH --frame-spp N)\n    --frame_start A --frame_end B  Explicit frame range (also --out_dir, --width, --height, --samples, --file_format, --film_transparent)\n    --provider NAME --preset P --count N --cloud-only\n                             Compile & solve on a cloud pod, seed bakes pod-to-pod in the DC, return frames + CAS hashes\n    --worker W | --remote-run  Compile & solve on a targeted or idle paired worker\n    --pull-scene FILE.blend  Explicitly download the baked remote .blend (+ BASIM001) to Home\n    --ext-source ID=URL|PATH Share an extension source with the run (repeatable; or --bake-actors).\n                             Supports ID@TARGET=..., #sha256=64hex, #blake3=64hex, .baext, .tar.zst,\n                             .tar.gz, .tar, .git, and $$BAKU_EXT_REGISTRY_URL. URL sources are fetched\n                             directly by one worker pod per target triple (0 bytes through Home), compiled\n                             natively on-pod via Blood when source-only, and fanned out P2P to sibling pods.\n                             Local extension dirs/assets upload once from Home and share via BLAKE3 P2P.\n    --no-qa                  Omit inline QA from output\n\n  Cloud-only in-DC build, bake & render (see `ba guide farm` for provider setup & options):\n    ba run scene.blood --provider studio --preset rtx5090,rtx4090,l40s --count 4 --cloud-only --frame_start 1 --frame_end 48 --out_dir frames\n    ba run scene.blood --session s01 --provider studio --preset rtx5090,rtx4090,l40s --cloud-only --keep-warm 10m\n    ba run - --session s01 --provider studio --cloud-only <<'EOF' ... EOF\n    ba --session s01 render.sequence --provider studio --count 4 --cloud-only --out_dir frames\n\n  Native video & contact sheets (ba edit):\n    ba edit conform --project . --images \"frames/*.png\" --fps 24 --size 1280x720 --audio mix.wav --fade-out-ms 25 --lufs -16 --out cut.mp4\n    ba edit sheet --project . --images \"frames/*.png\" --cols 3 --labels --out sheet.png\n    ba edit build --project . --out cut.mp4\n    --images accepts a glob or directory; on sheet, omit --images to tile project frames.\n\nExamples:\n  ba run scene.blood --preset workbench --render out.png\n  ba run scene.blood --preset wireframe --preview --render wire.png\n  ba run scene.blood --preset workbench --frames 12 --out-dir frames --device CPU\n  ba run scene.blood --preview --render check.png --device GPU\n  ba run ./shot/ -- beat=2 spp=96 frames=32,33 out=b2\n  ba run scene.blood --session s01 --views four_angles --rulers --render sheet.png --spp 16 --device GPU\n  ba run scene.blood --render final.png --spp 32 --size 960x960 --out model.glb --device GPU\n  ba run --session desk relight.blood --render edited.png --frames 4 --out-dir frames --device GPU\n  ba bake --object Hero --path lm.exr --type DIFFUSE --pass-filter DIRECT,INDIRECT --uv-map Lightmap --resolution 2048 --samples 192 --margin 6 --device GPU\n  ba bake.snow --snow-index 0 --frame 12 --output-dir maps --format exr32 --width 1024 --height 1024\n  ba asset.import --path hero.glb\n  ba asset.export --path hero.glb --export_animations true --export_animation_mode ACTIONS\n"
 
 
 // ---------------- remote `ba run` (run_cmd.rs remote path) ----------------
@@ -4060,6 +4085,18 @@ priv fn rpc_i32_list(items: Vec<i32>) -> std.json.Value {
     .List { items: b }
 }
 
+priv fn rpc_i32_csv(items: Vec<i32>) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        let v = items[i]
+        std.text.push(mut out, "${v}")
+        i = i + 1u64
+    }
+    out
+}
+
 priv fn rpc_mint_permit(
     env: FarmEnv,
     g: CfarmGlobals,
@@ -4073,7 +4110,7 @@ priv fn rpc_mint_permit(
     ext_sources: Vec<ExtSource>,
     keep_warm_override: Option<u64>,
 ) -> Result<str, CliError>
-    needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, FarmOs, ba_bridge.Bridge } {
+    needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, FarmOs, FarmHost } {
     if !has_cloud {
         return .Ok("".clone())
     }
@@ -4127,7 +4164,7 @@ priv fn rpc_remote_run_exec(
     meta_opt: Option<CloudSelection>,
 ) -> Result<std.json.Value, CliError>
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-        std.sys.Env, ba_supervisor.SupOs, ba_bridge.Bridge, FarmOs } {
+        std.sys.Env, ba_supervisor.SupOs, FarmHost, FarmOs } {
     match rsess_logical_dispatch(scoped.clone(), "session.info", ba_protocol.json_empty_obj()) {
         .Ok(_) => {}
         .Err(e) => return .Err(e),
@@ -4291,7 +4328,7 @@ priv fn rpc_remote_run_exec(
     }
     let input_vals = Vec.new<std.json.Value>()
     for raw in opts.inputs.clone() {
-        input_vals.push(.Str { value: rpc_abs_path(cwd.clone(), raw) })
+        input_vals.push(.Str { value: rpc_abs_path(work_cwd.clone(), raw) })
     }
     let inputs_buf = std.buf.new<std.json.Value>()
     for iv in input_vals {
@@ -4322,15 +4359,16 @@ priv fn rpc_remote_run_exec(
             let pack_payload = Vec.with_capacity<u8>(16u64 + pack_params.len())
             pack_payload.push_byte(1u8)
             rpc_lp_push(mut pack_payload, pack_params)
-            let rc = ba_bridge.Bridge.eng_runtime(59u32, pack_payload.view_of())
+            let pack_reply = FarmHost.remote_bundle_op(pack_payload.view_of())
+            let rc = pack_reply.0
             if rc != 0i32 {
-                let errmsg = ba_bridge.take_err_str()
+                let errmsg = pack_reply.2
                 if rc < 0i32 {
                     return .Err(cli_err_internal(errmsg))
                 }
                 return .Err(cli_err_validation(errmsg))
             }
-            let pack_out = ba_bridge.take_out_bytes()
+            let pack_out = pack_reply.1
             let pack_text = std.text.from_utf8_lossy(pack_out.view_of())
             let packed_v_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(pack_text)
             let packed_v = match packed_v_res {
@@ -4516,6 +4554,17 @@ priv fn rpc_remote_run_exec(
                     params.push("worker", std.json.Value.Str { value: worker_sel.clone() })
                 }
                 let still_keep: Option<u64> = if wants_sequence || opts.out_dir is .Some(_) { keep_warm_intermediate.clone() } else { Option.None }
+                let pre_pairs = Vec.new<str>()
+                pre_pairs.push("out_dir".clone())
+                pre_pairs.push(".".clone())
+                let still_frame: i32 = match opts.at_frame { .Some(f) => f.to_i32(), .None => 1i32 }
+                pre_pairs.push("frames".clone())
+                pre_pairs.push("[${still_frame}]".clone())
+                match eff_width { .Some(w) => { pre_pairs.push("width".clone()); pre_pairs.push("${w.to_u64()}") }, .None => {} }
+                match eff_height { .Some(h) => { pre_pairs.push("height".clone()); pre_pairs.push("${h.to_u64()}") }, .None => {} }
+                match eff_samples { .Some(s) => { pre_pairs.push("samples".clone()); pre_pairs.push("${s.to_u64()}") }, .None => {} }
+                if opts.device_explicit { pre_pairs.push("device".clone()); pre_pairs.push(opts.device.clone()) }
+                match rpc_preflight_gate(scoped.clone(), pre_pairs) { .Ok(_) => {}, .Err(e) => return .Err(e) }
                 let req_id_opt: Option<str> = if has_cloud {
                     let p_res = rpc_mint_permit(env.clone(), scoped.clone(), has_cloud, forward, cloud_only, ids.clone(), forward_sel.clone(), target_count, false, ext_sources.clone(), still_keep)
                     match p_res { .Ok(v) => .Some(v), .Err(e) => return .Err(e) }
@@ -4567,6 +4616,26 @@ priv fn rpc_remote_run_exec(
                     params.push("worker", std.json.Value.Str { value: worker_sel.clone() })
                 }
                 let seq_keep: Option<u64> = Option.None
+                let pre_pairs = Vec.new<str>()
+                pre_pairs.push("out_dir".clone())
+                pre_pairs.push(out_dir.clone())
+                if opts.frame_list.len() > 0u64 {
+                    pre_pairs.push("frames".clone())
+                    pre_pairs.push("[${rpc_i32_csv(opts.frame_list.clone())}]".clone())
+                } else if opts.frame_start is .Some(_) || opts.frame_end is .Some(_) {
+                    match opts.frame_start { .Some(a) => { pre_pairs.push("frame_start".clone()); pre_pairs.push("${a.to_i64()}") }, .None => {} }
+                    match opts.frame_end { .Some(b) => { pre_pairs.push("frame_end".clone()); pre_pairs.push("${b.to_i64()}") }, .None => {} }
+                } else if opts.frames is .Some(n) {
+                    pre_pairs.push("frame_start".clone())
+                    pre_pairs.push("1".clone())
+                    pre_pairs.push("frame_end".clone())
+                    pre_pairs.push("${n.to_i64()}")
+                }
+                match eff_width { .Some(w) => { pre_pairs.push("width".clone()); pre_pairs.push("${w.to_u64()}") }, .None => {} }
+                match eff_height { .Some(h) => { pre_pairs.push("height".clone()); pre_pairs.push("${h.to_u64()}") }, .None => {} }
+                match eff_samples { .Some(s) => { pre_pairs.push("samples".clone()); pre_pairs.push("${s.to_u64()}") }, .None => {} }
+                if opts.device_explicit { pre_pairs.push("device".clone()); pre_pairs.push(opts.device.clone()) }
+                match rpc_preflight_gate(scoped.clone(), pre_pairs) { .Ok(_) => {}, .Err(e) => return .Err(e) }
                 let req_id_opt: Option<str> = if has_cloud {
                     let p_res = rpc_mint_permit(env.clone(), scoped.clone(), has_cloud, forward, cloud_only, ids.clone(), forward_sel.clone(), target_count, true, ext_sources.clone(), seq_keep)
                     match p_res { .Ok(v) => .Some(v), .Err(e) => return .Err(e) }
@@ -4680,7 +4749,7 @@ priv fn rpc_cleanup_ephemeral(root: str, scoped: CfarmGlobals, session_name: str
 pub fn cfarm_rpc_remote_run_cmd(env: FarmEnv, globals_bsl: [u8], args: Vec<str>, meta_opt: Option<CloudSelection>) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Env,
-        ba_supervisor.SupOs, FarmOs, ba_bridge.Bridge, tls.Tls } {
+        ba_supervisor.SupOs, FarmOs, FarmHost, tls.Tls } {
     let g = cfarm_globals_from_bsl(globals_bsl, env.clone())
     let pretty = g.pretty
     let wants_help = false

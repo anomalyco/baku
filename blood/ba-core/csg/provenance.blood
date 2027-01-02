@@ -1,0 +1,141 @@
+/// Source-triangle provenance, face-id mapping and f32 mesh adapters for booleans.
+namespace ba_core.csg
+
+/// Which input mesh and input triangle a boolean output triangle came from.
+/// `source` is `0` for mesh `a` and `1` for mesh `b`; `flipped` is true when the
+/// output winding is reversed relative to that source triangle.
+@derive(Copy, Eq, Hash, Show)
+pub struct TriSource {
+    pub source: u8 = 0
+    pub tri_index: u32 = 0
+    pub flipped: bool = false
+}
+
+/// A boolean result mesh with one `TriSource` per output triangle.
+pub struct ProvenanceMesh {
+    pub mesh: Mesh
+    pub sources: Vec<TriSource>
+}
+
+priv fn provenance_empty() -> ProvenanceMesh {
+    ProvenanceMesh { mesh: Mesh.new(), sources: [] }
+}
+
+priv fn provenance_clone_mesh(mesh: Mesh, source: u8) -> ProvenanceMesh {
+    let positions = mesh.positions.clone()
+    let triangles = mesh.triangles.clone()
+    let sources: Vec<TriSource> = Vec.with_capacity(triangles.len())
+    for i in 0..triangles.len() {
+        sources.push(TriSource { source, tri_index: i.to_u32(), flipped: false })
+    }
+    ProvenanceMesh { mesh: Mesh { positions, triangles }, sources }
+}
+
+/// Boolean operation `op` on two closed manifold meshes, keeping one source record per
+/// output triangle. `sources.len()` always equals `mesh.triangles.len()`.
+pub fn boolean_with_provenance(a: Mesh, b: Mesh, op: BooleanOp) -> ProvenanceMesh fails { Error } {
+    a.validate()?
+    b.validate()?
+    if a.triangles.len() == 0 && b.triangles.len() == 0 { return provenance_empty() }
+    if a.triangles.len() == 0 {
+        match op {
+            .Union => return provenance_clone_mesh(b, 1u8)
+            .Difference => return provenance_empty()
+            .Intersection => return provenance_empty()
+        }
+    }
+    if b.triangles.len() == 0 {
+        match op {
+            .Union => return provenance_clone_mesh(a, 0u8)
+            .Difference => return provenance_clone_mesh(a, 0u8)
+            .Intersection => return provenance_empty()
+        }
+    }
+    let coref = corefine(a, b)?
+    let raw: Vec<BooleanRawTri> = []
+    boolean_process_splits(coref.pool, coref.a_splits, b, op, .SourceA, mut raw)?
+    boolean_process_splits(coref.pool, coref.b_splits, a, op, .SourceB, mut raw)?
+    boolean_stitch(coref.pool, raw)?
+}
+
+priv fn provenance_face_ids(
+    a: Mesh,
+    a_face_ids: [u64],
+    b: Mesh,
+    b_face_ids: [u64],
+    op: BooleanOp,
+) -> (Mesh, Vec<u64>) fails { Error } {
+    let prov = boolean_with_provenance(a, b, op)?
+    let ids: Vec<u64> = Vec.with_capacity(prov.sources.len())
+    for src in prov.sources {
+        if src.source == 0u8 {
+            ids.push(a_face_ids[src.tri_index.to_u64()])
+        } else {
+            ids.push(b_face_ids[src.tri_index.to_u64()])
+        }
+    }
+    (prov.mesh, ids)
+}
+
+/// Boolean operation mapping each input triangle to a caller-supplied face id and returning
+/// one face id per output triangle. Input id arrays must match the triangle counts.
+pub fn try_boolean_with_face_ids(
+    a: Mesh,
+    a_face_ids: [u64],
+    b: Mesh,
+    b_face_ids: [u64],
+    op: BooleanOp,
+) -> Result<(Mesh, Vec<u64>), Error> {
+    if a_face_ids.len() != a.triangles.len() {
+        return .Err(Error.InvalidIndex { at: 0u64, index: a_face_ids.len().to_u32() })
+    }
+    if b_face_ids.len() != b.triangles.len() {
+        return .Err(Error.InvalidIndex { at: 0u64, index: b_face_ids.len().to_u32() })
+    }
+    let result: Result<(Mesh, Vec<u64>), Error> = try {
+        .Ok(provenance_face_ids(a, a_face_ids, b, b_face_ids, op)?)
+    } catch {
+        e => .Err(e)
+    }
+    result
+}
+
+/// Boolean operation mapping each input triangle to a caller-supplied face id and returning
+/// one face id per output triangle.
+pub fn boolean_with_face_ids(
+    a: Mesh,
+    a_face_ids: [u64],
+    b: Mesh,
+    b_face_ids: [u64],
+    op: BooleanOp,
+) -> (Mesh, Vec<u64>) fails { Error } {
+    match try_boolean_with_face_ids(a, a_face_ids, b, b_face_ids, op) {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+}
+
+/// Builds a mesh from f32 positions and index triangles, widening each coordinate to f64.
+pub fn Mesh.from_f32(positions: [[f32; 3]], triangles: [[u32; 3]]) -> Mesh {
+    let converted: Vec<Vec3> = Vec.with_capacity(positions.len())
+    for p in positions {
+        converted.push(Vec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64()))
+    }
+    let tris: Vec<[u32; 3]> = Vec.with_capacity(triangles.len())
+    for tri in triangles { tris.push(tri) }
+    Mesh { positions: converted, triangles: tris }
+}
+
+/// Converts every mesh position to f32 coordinates.
+pub fn Mesh.to_f32_positions(m: Mesh) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity(m.positions.len())
+    for p in m.positions {
+        out.push([p.x.to_f32(), p.y.to_f32(), p.z.to_f32()])
+    }
+    out
+}
+
+/// Whether the mesh is a valid closed consistently oriented 2-manifold.
+pub fn Mesh.is_closed_manifold(m: Mesh) -> bool {
+    m.is_closed() && m.is_manifold()
+}

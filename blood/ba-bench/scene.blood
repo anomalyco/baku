@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Toy scene construction and camera math for `ba-bench`.
+//
+// The toy scene is built natively in-process on `BenchEngine`: native scene
+// objects, mesh geometry, transforms, camera/lights and custom properties.
+// No Python and no subprocess.
+
+pub const TOY_OBJECTS: u64 = 24u64
+
+pub struct ToyBuild {
+    pub object_count: u64
+    pub reset_ms: f64
+    pub build_ms: f64
+    pub per_object_ms: f64
+    pub setup_ms: f64
+    pub notes: Vec<str>
+}
+
+priv fn scn_elapsed_ms(t0: u64) -> f64 needs { BenchOs } {
+    let dt = now_mono_ns() - t0
+    dt.to_f64() / 1_000_000.0
+}
+
+priv fn scn_tri_indices(faces: Vec<i32>, sizes: Vec<i32>) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(faces.len())
+    let fi: u64 = 0u64
+    for sz in sizes {
+        let n = sz.to_u64()
+        let k: u64 = 0u64
+        while k < n && fi < faces.len() {
+            out.push(faces[fi].to_u32())
+            fi = fi + 1u64
+            k = k + 1u64
+        }
+    }
+    out
+}
+
+priv fn scn_ring_index(i: u64, j: u64, lon: u64) -> i32 {
+    let idx = 1u64 + ((i - 1u64) * lon + (j % lon))
+    idx.to_i32()
+}
+
+// Set one float custom property through the engine facade.
+pub fn set_custom_prop(mut eng: BenchEngine, object: str, prop: str, value: f64) -> () needs { BenchFfi } fails { BenchError } {
+    eng.set_custom_prop(object, prop, value)?
+}
+
+// Read one float custom property (0.0 when absent).
+priv fn get_custom_prop(mut eng: BenchEngine, object: str, prop: str) -> f64 needs { BenchFfi } fails { BenchError } {
+    bench_engine_get_custom_prop(mut eng, object, prop)?
+}
+
+// Build a small lit scene: a ring of shaded spheres over a ground plane, a
+// camera framed with computed look-at euler angles, and three point lights.
+pub fn build_toy_scene(mut eng: BenchEngine) -> ToyBuild needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    let notes = Vec.new<str>()
+
+    let t = now_mono_ns()
+    eng.file_reset(320i32, 180i32, 4i32, 24i32)?
+    let reset_ms = scn_elapsed_ms(t)
+
+    let (verts, faces, sizes) = sphere_geometry(16u64, 32u64)
+    let sphere_tris = scn_tri_indices(faces, sizes)
+    let (plane_verts, plane_faces, plane_sizes) = plane_geometry(6.0f32)
+    let plane_tris = scn_tri_indices(plane_faces, plane_sizes)
+
+    let t = now_mono_ns()
+    let i: u64 = 0u64
+    while i < TOY_OBJECTS {
+        let name = "Toy_${fmt_u64_pad(i, 2u64)}"
+        let obj_id = eng.add_mesh_object(name, verts.view_of(), sphere_tris.view_of(), true)?
+        let angle = i.to_f64() * std.f64.TAU / TOY_OBJECTS.to_f64()
+        let radius = 2.4f64
+        let z = 0.35f64 + 0.25f64 * (i.to_f64() * 0.9f64).sin()
+        let scale = 0.28f32 + 0.05f32 * (i % 3u64).to_f32()
+        let loc: [f32; 3] = [
+            (angle.cos() * radius).to_f32(),
+            (angle.sin() * radius).to_f32(),
+            z.to_f32(),
+        ]
+        let rot: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let scl: [f32; 3] = [scale, scale, scale]
+        eng.set_transform(obj_id, loc, rot, scl)?
+        i = i + 1u64
+    }
+    let build_ms = scn_elapsed_ms(t)
+    let per_object_ms = build_ms / TOY_OBJECTS.to_f64()
+
+    let t = now_mono_ns()
+    let ground_id = eng.add_mesh_object("Toy_Ground", plane_verts.view_of(), plane_tris.view_of(), false)?
+    eng.set_transform(ground_id, [0.0f32, 0.0f32, -1.0f32], [0.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32])?
+
+    let _controls = eng.add_empty_object("Controls_Toy")?
+    set_custom_prop(mut eng, "Controls_Toy", "amount", 0.0f64)?
+    set_custom_prop(mut eng, "Controls_Toy", "offset", 0.0f64)?
+
+    let camera_pos: [f32; 3] = [5.8f32, -5.8f32, 4.2f32]
+    let _cam = eng.add_camera("Toy_Cam", camera_pos, [0.0f32, 0.0f32, 0.0f32], 50.0f32, true)?
+
+    let light_specs: [(str, [f32; 3], f32, f32); 3] = [
+        ("Key", [4.5f32, -3.5f32, 5.5f32], 1200.0f32, 2.0f32),
+        ("Fill", [-4.0f32, -2.5f32, 3.0f32], 500.0f32, 2.5f32),
+        ("Rim", [0.0f32, 4.0f32, 4.5f32], 800.0f32, 1.5f32),
+    ]
+    for spec in light_specs {
+        let _lid = eng.add_point_light(spec.0, spec.1, spec.2, spec.3)?
+    }
+    let setup_ms = scn_elapsed_ms(t)
+
+    let t = now_mono_ns()
+    eng.depsgraph_update()?
+    let eval_ms = scn_elapsed_ms(t)
+    notes.push("toy depsgraph build ${std.text.fmt_f64_fixed_ties_even(eval_ms, 2u64)} ms")
+
+    ToyBuild {
+        object_count: TOY_OBJECTS + 6u64,
+        reset_ms: reset_ms,
+        build_ms: build_ms,
+        per_object_ms: per_object_ms,
+        setup_ms: setup_ms,
+        notes: notes,
+    }
+}
+
+// Distance of a camera position from the toy origin.
+priv fn camera_distance_to_origin(pos: [f64; 3]) -> f64 {
+    (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt()
+}
+
+priv fn scn_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn scn_neg(a: [f64; 3]) -> [f64; 3] {
+    [-a[0], -a[1], -a[2]]
+}
+
+priv fn scn_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn scn_normalize(a: [f64; 3]) -> [f64; 3] {
+    let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+    if len <= std.f64.EPSILON {
+        [0.0f64, 1.0f64, 0.0f64]
+    } else {
+        [a[0] / len, a[1] / len, a[2] / len]
+    }
+}
+
+// Euler XYZ (radians) for a camera at `position` looking at `target`.
+priv fn look_at_euler(position: [f64; 3], target: [f64; 3], up: [f64; 3]) -> [f32; 3] {
+    let forward = scn_normalize(scn_sub(target, position))
+    let right = scn_normalize(scn_cross(forward, up))
+    let true_up = scn_cross(right, forward)
+    let back = scn_neg(forward)
+
+    // Rotation matrix whose columns are the camera's local axes in world space.
+    let m0: [f64; 3] = [right[0], true_up[0], back[0]]
+    let m1: [f64; 3] = [right[1], true_up[1], back[1]]
+    let m2: [f64; 3] = [right[2], true_up[2], back[2]]
+
+    // Blender's default rotation_mode is XYZ (R = Rz * Ry * Rx).
+    let sy = -m2[0]
+    let cy = std.f64.max(1.0f64 - sy * sy, 0.0f64).sqrt()
+    let rx: f64 = 0.0f64
+    let ry: f64 = 0.0f64
+    let rz: f64 = 0.0f64
+    if std.f64.abs(cy) > 1.0e-6f64 {
+        rx = std.f64.atan2(m2[1], m2[2])
+        ry = std.f64.asin(sy)
+        rz = std.f64.atan2(m1[0], m0[0])
+    } else {
+        rx = std.f64.atan2(-m1[2], m1[1])
+        ry = std.f64.asin(sy)
+        rz = 0.0f64
+    }
+    [rx.to_f32(), ry.to_f32(), rz.to_f32()]
+}
+
+// UV-sphere geometry as flat triangle data for mesh upload.
+pub fn sphere_geometry(lat: u64, lon: u64) -> (Vec<f32>, Vec<i32>, Vec<i32>) {
+    let lat_n: u64 = if lat < 3u64 { 3u64 } else { lat }
+    let lon_n: u64 = if lon < 3u64 { 3u64 } else { lon }
+    let verts = Vec.with_capacity<f32>((2u64 + (lat_n - 1u64) * lon_n) * 3u64)
+    verts.push(0.0f32)
+    verts.push(0.0f32)
+    verts.push(1.0f32)
+    let i: u64 = 1u64
+    while i < lat_n {
+        let theta = std.f64.PI * i.to_f64() / lat_n.to_f64()
+        let z = theta.cos()
+        let ring = theta.sin()
+        let j: u64 = 0u64
+        while j < lon_n {
+            let phi = std.f64.TAU * j.to_f64() / lon_n.to_f64()
+            verts.push((ring * phi.cos()).to_f32())
+            verts.push((ring * phi.sin()).to_f32())
+            verts.push(z.to_f32())
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let south = (1u64 + (lat_n - 1u64) * lon_n).to_i32()
+    verts.push(0.0f32)
+    verts.push(0.0f32)
+    verts.push(-1.0f32)
+
+    let faces = Vec.new<i32>()
+    let sizes = Vec.new<i32>()
+
+    let j0: u64 = 0u64
+    while j0 < lon_n {
+        faces.push(0i32)
+        faces.push(scn_ring_index(1u64, j0, lon_n))
+        faces.push(scn_ring_index(1u64, j0 + 1u64, lon_n))
+        sizes.push(3i32)
+        j0 = j0 + 1u64
+    }
+    let i2: u64 = 1u64
+    while i2 < lat_n - 1u64 {
+        let j: u64 = 0u64
+        while j < lon_n {
+            let a = scn_ring_index(i2, j, lon_n)
+            let b = scn_ring_index(i2, j + 1u64, lon_n)
+            let c = scn_ring_index(i2 + 1u64, j + 1u64, lon_n)
+            let d = scn_ring_index(i2 + 1u64, j, lon_n)
+            faces.push(a)
+            faces.push(d)
+            faces.push(c)
+            sizes.push(3i32)
+            faces.push(a)
+            faces.push(c)
+            faces.push(b)
+            sizes.push(3i32)
+            j = j + 1u64
+        }
+        i2 = i2 + 1u64
+    }
+    let j1: u64 = 0u64
+    while j1 < lon_n {
+        faces.push(south)
+        faces.push(scn_ring_index(lat_n - 1u64, j1 + 1u64, lon_n))
+        faces.push(scn_ring_index(lat_n - 1u64, j1, lon_n))
+        sizes.push(3i32)
+        j1 = j1 + 1u64
+    }
+
+    (verts, faces, sizes)
+}
+
+// Unit ground plane (4 vertices, 2 triangles) scaled at build time.
+pub fn plane_geometry(size: f32) -> (Vec<f32>, Vec<i32>, Vec<i32>) {
+    let s: f32 = size / 2.0f32
+    let verts = Vec.new<f32>()
+    verts.push(-s)
+    verts.push(-s)
+    verts.push(0.0f32)
+    verts.push(s)
+    verts.push(-s)
+    verts.push(0.0f32)
+    verts.push(s)
+    verts.push(s)
+    verts.push(0.0f32)
+    verts.push(-s)
+    verts.push(s)
+    verts.push(0.0f32)
+    let faces = Vec.new<i32>()
+    faces.push(0i32)
+    faces.push(1i32)
+    faces.push(2i32)
+    faces.push(0i32)
+    faces.push(2i32)
+    faces.push(3i32)
+    let sizes = Vec.new<i32>()
+    sizes.push(3i32)
+    sizes.push(3i32)
+    (verts, faces, sizes)
+}

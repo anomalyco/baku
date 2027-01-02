@@ -1,0 +1,1423 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.session.unused
+
+@derive(Copy, Eq)
+priv enum BlockKind {
+    Scene
+    Object
+    Mesh
+    Material
+    NodeGroup
+    Camera
+    Light
+    World
+    Armature
+    Action
+    Collection
+    Image
+    Text
+    Volume
+    PointCloud
+    Curves
+    Library
+}
+
+priv fn kind_index(k: BlockKind) -> u64 {
+    match k {
+        .Scene => 0u64
+        .Object => 1u64
+        .Mesh => 2u64
+        .Material => 3u64
+        .NodeGroup => 4u64
+        .Camera => 5u64
+        .Light => 6u64
+        .World => 7u64
+        .Armature => 8u64
+        .Action => 9u64
+        .Collection => 10u64
+        .Image => 11u64
+        .Text => 12u64
+        .Volume => 13u64
+        .PointCloud => 14u64
+        .Curves => 15u64
+        .Library => 16u64
+    }
+}
+
+priv fn kind_label(k: BlockKind) -> str {
+    match k {
+        .Scene => "scene"
+        .Object => "object"
+        .Mesh => "mesh"
+        .Material => "material"
+        .NodeGroup => "node group"
+        .Camera => "camera"
+        .Light => "light"
+        .World => "world"
+        .Armature => "armature"
+        .Action => "action"
+        .Collection => "collection"
+        .Image => "image"
+        .Text => "text"
+        .Volume => "volume"
+        .PointCloud => "point cloud"
+        .Curves => "curves"
+        .Library => "library"
+    }
+}
+
+priv fn kind_tag(k: BlockKind) -> str {
+    match k {
+        .Scene => "sc"
+        .Object => "ob"
+        .Mesh => "me"
+        .Material => "ma"
+        .NodeGroup => "ng"
+        .Camera => "ca"
+        .Light => "la"
+        .World => "wo"
+        .Armature => "ar"
+        .Action => "ac"
+        .Collection => "co"
+        .Image => "im"
+        .Text => "te"
+        .Volume => "vo"
+        .PointCloud => "pc"
+        .Curves => "cu"
+        .Library => "li"
+    }
+}
+
+priv fn is_linked_name(lib: Option<str>) -> bool {
+    match lib {
+        .Some(s) => s.len() > 0u64
+        .None => false
+    }
+}
+
+priv struct Dangling {
+    priv src: Option<u64>
+    priv msg: str
+}
+
+priv struct BlockEntry {
+    priv kind: BlockKind
+    priv name: str
+    priv id: u64
+    priv library: Option<str>
+    priv fake_user: bool
+    priv always_written: bool
+    priv index: u64
+}
+
+priv fn name_key(kind: BlockKind, name: str) -> str {
+    let tag = kind_tag(kind)
+    "${tag}:${name}"
+}
+
+priv fn id_key(kind: BlockKind, id: u64) -> str {
+    let tag = kind_tag(kind)
+    let num = ba_commands.jv.fmt_u64_pad(id, 1u64)
+    "${tag}:${num}"
+}
+
+priv struct Catalog {
+    priv entries: Vec<BlockEntry>
+    priv by_name: std.BTreeMap<str, u64>
+    priv by_id: std.BTreeMap<str, u64>
+    priv starts: Vec<u64>
+}
+
+priv fn Catalog.new() -> Catalog {
+    Catalog {
+        entries: Vec.new<BlockEntry>(),
+        by_name: std.BTreeMap.new<str, u64>(),
+        by_id: std.BTreeMap.new<str, u64>(),
+        starts: Vec.filled<u64>(17u64, 0u64),
+    }
+}
+
+priv fn Catalog.begin_kind(mut c: Catalog, kind: BlockKind) {
+    let ki = kind_index(kind)
+    let start = c.entries.len()
+    c.starts[ki] = start
+}
+
+priv fn Catalog.add(
+    mut c: Catalog,
+    kind: BlockKind,
+    name: str,
+    id: u64,
+    library: Option<str>,
+    fake_user: bool,
+    always_written: bool,
+    index: u64,
+) -> u64 {
+    let entry = BlockEntry {
+        kind: kind,
+        name: name.clone(),
+        id: id,
+        library: library.clone(),
+        fake_user: fake_user,
+        always_written: always_written,
+        index: index,
+    }
+    let entry_index = c.entries.len()
+    c.entries.push(move entry)
+    let nk = name_key(kind, name)
+    c.by_name.insert(move nk, entry_index)
+    if id != 0u64 {
+        let ik = id_key(kind, id)
+        c.by_id.insert(move ik, entry_index)
+    }
+    entry_index
+}
+
+priv fn Catalog.lookup_name(c: Catalog, kind: BlockKind, name: str) -> Option<u64> {
+    let k = name_key(kind, name)
+    c.by_name.get_cloned(k)
+}
+
+priv fn Catalog.lookup_id(c: Catalog, kind: BlockKind, id: u64) -> Option<u64> {
+    if id == 0u64 {
+        return .None
+    }
+    let k = id_key(kind, id)
+    c.by_id.get_cloned(k)
+}
+
+priv fn block_kind_of_dom(k: ba_commands.dom.Kind) -> Option<BlockKind> {
+    match k {
+        .Scene => .Some(BlockKind.Scene)
+        .Object => .Some(BlockKind.Object)
+        .Mesh => .Some(BlockKind.Mesh)
+        .Material => .Some(BlockKind.Material)
+        .ShaderNodeTree => .Some(BlockKind.NodeGroup)
+        .NodeGroup => .Some(BlockKind.NodeGroup)
+        .Camera => .Some(BlockKind.Camera)
+        .Light => .Some(BlockKind.Light)
+        .World => .Some(BlockKind.World)
+        .Armature => .Some(BlockKind.Armature)
+        .Action => .Some(BlockKind.Action)
+        .Collection => .Some(BlockKind.Collection)
+        .Image => .Some(BlockKind.Image)
+        .Text => .Some(BlockKind.Text)
+        .Volume => .Some(BlockKind.Volume)
+        .PointCloud => .Some(BlockKind.PointCloud)
+        .Curve => .Some(BlockKind.Curves)
+        .Curves => .Some(BlockKind.Curves)
+        .Library => .Some(BlockKind.Library)
+        _ => .None
+    }
+}
+
+priv fn block_kind_from_text(s: str) -> Option<BlockKind> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    match ba_commands.dom.Kind.from_id_code(s) {
+        .Some(k) => {
+            match block_kind_of_dom(k) {
+                .Some(bk) => {
+                    return .Some(bk)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match ba_commands.dom.Kind.from_str(s) {
+        .Some(k) => {
+            match block_kind_of_dom(k) {
+                .Some(bk) => {
+                    return .Some(bk)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let up = ba_commands.jv.upper(s)
+    match up {
+        "SCENE" | "SC" => .Some(BlockKind.Scene),
+        "OBJECT" | "OB" => .Some(BlockKind.Object),
+        "MESH" | "ME" => .Some(BlockKind.Mesh),
+        "MATERIAL" | "MA" => .Some(BlockKind.Material),
+        "NODETREE" | "NODEGROUP" | "NT" => .Some(BlockKind.NodeGroup),
+        "CAMERA" | "CA" => .Some(BlockKind.Camera),
+        "LIGHT" | "LA" => .Some(BlockKind.Light),
+        "WORLD" | "WO" => .Some(BlockKind.World),
+        "ARMATURE" | "AR" => .Some(BlockKind.Armature),
+        "ACTION" | "AC" => .Some(BlockKind.Action),
+        "COLLECTION" | "CO" => .Some(BlockKind.Collection),
+        "IMAGE" | "IM" => .Some(BlockKind.Image),
+        "TEXT" | "TE" => .Some(BlockKind.Text),
+        "VOLUME" | "VO" => .Some(BlockKind.Volume),
+        "POINTCLOUD" | "POINT_CLOUD" | "PC" => .Some(BlockKind.PointCloud),
+        "CURVES" | "CURVE" | "CU" => .Some(BlockKind.Curves),
+        "LIBRARY" | "LI" => .Some(BlockKind.Library),
+        _ => .None,
+    }
+}
+
+priv fn build_catalog(doc: ba_commands.dom.MemDoc) -> Catalog {
+    let c = Catalog.new()
+    c.begin_kind(BlockKind.Scene)
+    for i in 0..doc.scenes.len() {
+        let s = doc.scenes[i]
+        c.add(BlockKind.Scene, s.name, s.id, .None, false, true, i)
+    }
+    c.begin_kind(BlockKind.Object)
+    for i in 0..doc.objects.len() {
+        let o = doc.objects[i]
+        c.add(BlockKind.Object, o.name, o.id, o.library, o.use_fake_user, false, i)
+    }
+    c.begin_kind(BlockKind.Mesh)
+    for i in 0..doc.meshes.len() {
+        let m = doc.meshes[i]
+        c.add(BlockKind.Mesh, m.name, m.id, m.library, m.use_fake_user, false, i)
+    }
+    c.begin_kind(BlockKind.Material)
+    for i in 0..doc.materials.len() {
+        let m = doc.materials[i]
+        c.add(BlockKind.Material, m.name, m.id, m.library, m.use_fake_user, false, i)
+    }
+    c.begin_kind(BlockKind.NodeGroup)
+    for i in 0..doc.node_groups.len() {
+        let nt = doc.node_groups[i]
+        c.add(BlockKind.NodeGroup, nt.name, nt.id, .None, false, false, i)
+    }
+    c.begin_kind(BlockKind.Camera)
+    for i in 0..doc.cameras.len() {
+        let cam = doc.cameras[i]
+        c.add(BlockKind.Camera, cam.name, cam.id, cam.library, cam.use_fake_user, false, i)
+    }
+    c.begin_kind(BlockKind.Light)
+    for i in 0..doc.lights.len() {
+        let l = doc.lights[i]
+        c.add(BlockKind.Light, l.name, l.id, l.library, l.use_fake_user, false, i)
+    }
+    c.begin_kind(BlockKind.World)
+    for i in 0..doc.worlds.len() {
+        let w = doc.worlds[i]
+        c.add(BlockKind.World, w.name, w.id, w.library, w.use_fake_user, false, i)
+    }
+    c.begin_kind(BlockKind.Armature)
+    for i in 0..doc.armatures.len() {
+        let a = doc.armatures[i]
+        c.add(BlockKind.Armature, a.name, a.id, a.library, a.use_fake_user, false, i)
+    }
+    c.begin_kind(BlockKind.Action)
+    for i in 0..doc.actions.len() {
+        let a = doc.actions[i]
+        c.add(BlockKind.Action, a.name, a.id, a.library, a.use_fake_user, false, i)
+    }
+    c.begin_kind(BlockKind.Collection)
+    for i in 0..doc.collections.len() {
+        let col = doc.collections[i]
+        c.add(BlockKind.Collection, col.name, col.id, col.library, col.use_fake_user, false, i)
+    }
+    c.begin_kind(BlockKind.Image)
+    for i in 0..doc.images.len() {
+        let img = doc.images[i]
+        c.add(BlockKind.Image, img.name, img.id, img.library, img.use_fake_user, false, i)
+    }
+    c.begin_kind(BlockKind.Text)
+    for i in 0..doc.texts.len() {
+        let t = doc.texts[i]
+        c.add(BlockKind.Text, t.name, t.id, t.library, true, false, i)
+    }
+    c.begin_kind(BlockKind.Volume)
+    for i in 0..doc.volumes.len() {
+        let v = doc.volumes[i]
+        c.add(BlockKind.Volume, v.name, v.id, v.library, false, false, i)
+    }
+    c.begin_kind(BlockKind.PointCloud)
+    for i in 0..doc.pointclouds.len() {
+        let pc = doc.pointclouds[i]
+        c.add(BlockKind.PointCloud, pc.name, pc.id, pc.library, pc.use_fake_user, false, i)
+    }
+    c.begin_kind(BlockKind.Curves)
+    for i in 0..doc.curves.len() {
+        let cv = doc.curves[i]
+        c.add(BlockKind.Curves, cv.name, cv.id, cv.library, cv.use_fake_user, false, i)
+    }
+    c.begin_kind(BlockKind.Library)
+    for i in 0..doc.libraries.len() {
+        let lib = doc.libraries[i]
+        c.add(BlockKind.Library, lib.name, lib.id, .None, false, false, i)
+    }
+    // Local overrides shadow same-named linked references; resolve names to the override.
+    let obj_start = c.starts[kind_index(BlockKind.Object)]
+    for i in 0..doc.objects.len() {
+        let o = doc.objects[i]
+        if o.is_override {
+            c.by_name.insert(name_key(BlockKind.Object, o.name), obj_start + i)
+        }
+    }
+    let col_start = c.starts[kind_index(BlockKind.Collection)]
+    for i in 0..doc.collections.len() {
+        let col = doc.collections[i]
+        if col.is_override {
+            c.by_name.insert(name_key(BlockKind.Collection, col.name), col_start + i)
+        }
+    }
+    let mesh_start = c.starts[kind_index(BlockKind.Mesh)]
+    for i in 0..doc.meshes.len() {
+        let m = doc.meshes[i]
+        let ov = match m.props.get_cloned("is_override".clone()) {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        if ov {
+            c.by_name.insert(name_key(BlockKind.Mesh, m.name), mesh_start + i)
+        }
+    }
+    let mat_start = c.starts[kind_index(BlockKind.Material)]
+    for i in 0..doc.materials.len() {
+        let m = doc.materials[i]
+        let ov = match m.props.get_cloned("is_override".clone()) {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        if ov {
+            c.by_name.insert(name_key(BlockKind.Material, m.name), mat_start + i)
+        }
+    }
+    c
+}
+
+priv struct RefBuilder {
+    priv targets: Vec<u64>
+    priv offsets: Vec<u64>
+    priv dangling: Vec<Dangling>
+    priv cur_src: u64
+    priv cur_desc: str
+}
+
+priv fn RefBuilder.new() -> RefBuilder {
+    RefBuilder {
+        targets: Vec.new<u64>(),
+        offsets: Vec.new<u64>(),
+        dangling: Vec.new<Dangling>(),
+        cur_src: 0u64,
+        cur_desc: "",
+    }
+}
+
+priv fn RefBuilder.begin(mut b: RefBuilder, src_idx: u64, kind: BlockKind, name: str) {
+    b.cur_src = src_idx
+    let label = kind_label(kind)
+    b.cur_desc = "${label} '${name}'"
+    let off = b.targets.len()
+    b.offsets.push(off)
+}
+
+priv fn RefBuilder.finish(mut b: RefBuilder) {
+    let off = b.targets.len()
+    b.offsets.push(off)
+}
+
+priv fn RefBuilder.add_target(mut b: RefBuilder, t: u64) {
+    if t != b.cur_src {
+        b.targets.push(t)
+    }
+}
+
+priv fn RefBuilder.add_name(
+    mut b: RefBuilder,
+    c: Catalog,
+    kind: BlockKind,
+    name: str,
+    field: str,
+) {
+    if name.len() == 0u64 {
+        return
+    }
+    match c.lookup_name(kind, name) {
+        .Some(t) => {
+            if t != b.cur_src {
+                b.targets.push(t)
+            }
+        }
+        .None => {
+            let label = kind_label(kind)
+            let msg = "${b.cur_desc} (${field}) references missing ${label} '${name}'"
+            let s_idx = b.cur_src
+            b.dangling.push(Dangling { src: .Some(s_idx), msg: msg })
+        }
+    }
+}
+
+priv fn RefBuilder.add_id(
+    mut b: RefBuilder,
+    c: Catalog,
+    kind: BlockKind,
+    id: u64,
+    field: str,
+) {
+    if id == 0u64 {
+        return
+    }
+    match c.lookup_id(kind, id) {
+        .Some(t) => {
+            if t != b.cur_src {
+                b.targets.push(t)
+            }
+        }
+        .None => {
+            let label = kind_label(kind)
+            let num = ba_commands.jv.fmt_u64_pad(id, 1u64)
+            let msg = "${b.cur_desc} (${field}) references missing ${label} id ${num}"
+            let s_idx = b.cur_src
+            b.dangling.push(Dangling { src: .Some(s_idx), msg: msg })
+        }
+    }
+}
+
+priv fn RefBuilder.add_action_handle(
+    mut b: RefBuilder,
+    c: Catalog,
+    h: ba_commands.dom.Handle,
+    field: str,
+) {
+    if h.is_null() {
+        return
+    }
+    if h.id == 0u64 {
+        return
+    }
+    match c.lookup_id(BlockKind.Action, h.id) {
+        .Some(t) => {
+            if t != b.cur_src {
+                b.targets.push(t)
+            }
+        }
+        .None => {
+            let num = ba_commands.jv.fmt_u64_pad(h.id, 1u64)
+            let msg = "${b.cur_desc} (${field}) references missing action id ${num}"
+            let s_idx = b.cur_src
+            b.dangling.push(Dangling { src: .Some(s_idx), msg: msg })
+        }
+    }
+}
+
+priv fn RefBuilder.add_nodetree(
+    mut b: RefBuilder,
+    c: Catalog,
+    nt: ba_commands.dom.NodeTreeData,
+) {
+    for ni in 0..nt.nodes.len() {
+        let node = nt.nodes[ni]
+        if node.image is .Some(img) {
+            b.add_name(c, BlockKind.Image, img, "node.image")
+        }
+        if node.node_tree is .Some(ng) {
+            b.add_name(c, BlockKind.NodeGroup, ng, "node.node_tree")
+        }
+    }
+}
+
+priv fn RefBuilder.add_driver_vars(
+    mut b: RefBuilder,
+    c: Catalog,
+    drv: ba_commands.dom.DriverData,
+) {
+    for vi in 0..drv.variables.len() {
+        let v = drv.variables[vi]
+        if v.target_id.len() == 0u64 {
+            continue
+        }
+        match block_kind_from_text(v.target_kind) {
+            .Some(bk) => {
+                b.add_name(c, bk, v.target_id, "driver_variable")
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn RefBuilder.add_entry_refs(
+    mut b: RefBuilder,
+    c: Catalog,
+    doc: ba_commands.dom.MemDoc,
+    kind: BlockKind,
+    idx: u64,
+) {
+    match kind {
+        .Scene => {
+            let s = doc.scenes[idx]
+            if s.camera is .Some(v) {
+                b.add_name(c, BlockKind.Object, v, "camera")
+            }
+            if s.world is .Some(v) {
+                b.add_name(c, BlockKind.World, v, "world")
+            }
+            b.add_name(c, BlockKind.Collection, s.master_collection, "master_collection")
+            if s.rigidbody_collection is .Some(v) {
+                b.add_name(c, BlockKind.Collection, v, "rigidbody_collection")
+            }
+            if s.compositor_tree is .Some(nt) {
+                b.add_nodetree(c, nt)
+            }
+            if s.action is .Some(ba) {
+                b.add_action_handle(c, ba.action, "action")
+            }
+            for mi in 0..s.markers.len() {
+                let m = s.markers[mi]
+                if m.camera is .Some(v) {
+                    b.add_name(c, BlockKind.Object, v, "marker.camera")
+                }
+            }
+        }
+        .Object => {
+            let o = doc.objects[idx]
+            if o.parent is .Some(v) {
+                b.add_name(c, BlockKind.Object, v, "parent")
+            }
+            if o.instance_collection is .Some(v) {
+                b.add_name(c, BlockKind.Collection, v, "instance_collection")
+            }
+            for j in 0..o.material_slots.len() {
+                b.add_name(c, BlockKind.Material, o.material_slots[j], "material_slot")
+            }
+            for j in 0..o.modifiers.len() {
+                let m = o.modifiers[j]
+                if m.object is .Some(v) {
+                    b.add_name(c, BlockKind.Object, v, "modifier.object")
+                }
+            }
+            for j in 0..o.constraints.len() {
+                let cn = o.constraints[j]
+                if cn.target is .Some(v) {
+                    b.add_name(c, BlockKind.Object, v, "constraint.target")
+                }
+            }
+            for j in 0..o.pose_bones.len() {
+                let pb = o.pose_bones[j]
+                for k in 0..pb.constraints.len() {
+                    let cn = pb.constraints[k]
+                    if cn.target is .Some(v) {
+                        b.add_name(c, BlockKind.Object, v, "pose_bone.constraint.target")
+                    }
+                }
+            }
+            if o.action is .Some(ba) {
+                b.add_action_handle(c, ba.action, "action")
+            }
+            for j in 0..o.nla_tracks.len() {
+                let tr = o.nla_tracks[j]
+                for k in 0..tr.strips.len() {
+                    let st = tr.strips[k]
+                    b.add_name(c, BlockKind.Action, st.action, "nla_strip.action")
+                }
+            }
+            if o.data_id != 0u64 {
+                match block_kind_of_dom(o.data_kind) {
+                    .Some(bk) => {
+                        b.add_id(c, bk, o.data_id, "data")
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .Mesh => {
+            let m = doc.meshes[idx]
+            for j in 0..m.materials.len() {
+                b.add_name(c, BlockKind.Material, m.materials[j], "materials")
+            }
+        }
+        .Material => {
+            let m = doc.materials[idx]
+            b.add_nodetree(c, m.node_tree)
+        }
+        .NodeGroup => {
+            let nt = doc.node_groups[idx]
+            b.add_nodetree(c, nt)
+        }
+        .Camera => {
+            let cam = doc.cameras[idx]
+            if cam.dof_object is .Some(v) {
+                b.add_name(c, BlockKind.Object, v, "dof_object")
+            }
+        }
+        .Light => {
+            let l = doc.lights[idx]
+            if l.node_tree is .Some(nt) {
+                b.add_nodetree(c, nt)
+            }
+        }
+        .World => {
+            let w = doc.worlds[idx]
+            b.add_nodetree(c, w.node_tree)
+        }
+        .Armature => {}
+        .Action => {}
+        .Collection => {
+            let col = doc.collections[idx]
+            for j in 0..col.objects.len() {
+                b.add_name(c, BlockKind.Object, col.objects[j], "objects")
+            }
+            for j in 0..col.children.len() {
+                b.add_name(c, BlockKind.Collection, col.children[j], "children")
+            }
+        }
+        .Image => {}
+        .Text => {}
+        .Volume => {
+            let v = doc.volumes[idx]
+            for j in 0..v.materials.len() {
+                b.add_name(c, BlockKind.Material, v.materials[j], "materials")
+            }
+        }
+        .PointCloud => {
+            let pc = doc.pointclouds[idx]
+            for j in 0..pc.materials.len() {
+                b.add_name(c, BlockKind.Material, pc.materials[j], "materials")
+            }
+            if pc.instance_proto_object is .Some(v) {
+                b.add_name(c, BlockKind.Object, v, "instance_proto_object")
+            }
+            if pc.instance_proto_mesh is .Some(v) {
+                b.add_name(c, BlockKind.Mesh, v, "instance_proto_mesh")
+            }
+        }
+        .Curves => {
+            let cv = doc.curves[idx]
+            for j in 0..cv.materials.len() {
+                b.add_name(c, BlockKind.Material, cv.materials[j], "materials")
+            }
+        }
+        .Library => {
+            let lib = doc.libraries[idx]
+            if lib.parent is .Some(v) {
+                b.add_name(c, BlockKind.Library, v, "parent")
+            }
+        }
+    }
+}
+
+priv struct GlobalRefs {
+    priv refs: Vec<u64>
+    priv dangling: Vec<Dangling>
+}
+
+priv fn GlobalRefs.new() -> GlobalRefs {
+    GlobalRefs {
+        refs: Vec.new<u64>(),
+        dangling: Vec.new<Dangling>(),
+    }
+}
+
+priv fn GlobalRefs.add_name(
+    mut g: GlobalRefs,
+    c: Catalog,
+    kind: BlockKind,
+    name: str,
+    field: str,
+) {
+    if name.len() == 0u64 {
+        return
+    }
+    match c.lookup_name(kind, name) {
+        .Some(t) => {
+            g.refs.push(t)
+        }
+        .None => {
+            let label = kind_label(kind)
+            let msg = "file globals (${field}) references missing ${label} '${name}'"
+            g.dangling.push(Dangling { src: .None, msg: msg })
+        }
+    }
+}
+
+priv fn GlobalRefs.add_globals(
+    mut g: GlobalRefs,
+    c: Catalog,
+    doc: ba_commands.dom.MemDoc,
+) {
+    if doc.active_scene_name.len() > 0u64 {
+        g.add_name(c, BlockKind.Scene, doc.active_scene_name, "active_scene")
+    }
+    if doc.active_object is .Some(v) {
+        g.add_name(c, BlockKind.Object, v, "active_object")
+    }
+    for i in 0..doc.selected.len() {
+        g.add_name(c, BlockKind.Object, doc.selected[i], "selected")
+    }
+}
+
+priv struct Analysis {
+    priv entries: Vec<BlockEntry>
+    priv starts: Vec<u64>
+    priv offsets: Vec<u64>
+    priv targets: Vec<u64>
+    priv global_refs: Vec<u64>
+    priv dangling: Vec<Dangling>
+    priv left_out: Vec<bool>
+    priv users: Vec<u64>
+    priv driver_owners: Vec<Option<u64>>
+}
+
+priv fn resolve_driver_owner(
+    c: Catalog,
+    drv: ba_commands.dom.DriverData,
+) -> Option<u64> {
+    match block_kind_from_text(drv.owner_kind) {
+        .None => .None
+        .Some(bk) => {
+            if drv.owner_id != 0u64 {
+                match c.lookup_id(bk, drv.owner_id) {
+                    .Some(e) => {
+                        return .Some(e)
+                    }
+                    .None => {}
+                }
+            }
+            if drv.owner_name.len() > 0u64 {
+                match c.lookup_name(bk, drv.owner_name) {
+                    .Some(e) => {
+                        return .Some(e)
+                    }
+                    .None => {}
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn override_ref_path(raw: str) -> str {
+    match ba_commands.jv.rsplit_once(raw.clone(), ":") {
+        .Some(pair) => std.text.trim(pair.0)
+        .None => std.text.trim(raw)
+    }
+}
+
+priv fn lib_path_slash(p: str) -> str {
+    let s = ba_commands.path.to_slash(p.clone())
+    let out: str = ""
+    let n = s.len
+    let i: u64 = 0u64
+    let prev_sep: bool = true
+    while i < n {
+        let b = s.byte(i)
+        if b == 47u8 {
+            if !prev_sep && out.len > 0u64 {
+                std.text.push_byte(mut out, b)
+            }
+            prev_sep = true
+        } else {
+            std.text.push_byte(mut out, b)
+            prev_sep = false
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn lib_path_components(p: str) -> Vec<str> {
+    let s = lib_path_slash(p)
+    let out = Vec.new<str>()
+    let n = s.len
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end: bool = i == n
+        if at_end || s.byte(i) == 47u8 {
+            if i > start {
+                let seg = s[start..i].clone()
+                if seg != "." {
+                    out.push(move seg)
+                }
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn lib_components_ends_with(a: Vec<str>, b: Vec<str>) -> bool {
+    let alen = a.len()
+    let blen = b.len()
+    if blen == 0u64 || alen < blen {
+        return false
+    }
+    let off = alen - blen
+    let i: u64 = 0u64
+    while i < blen {
+        if a[off + i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn lib_rel_drop_dotdot(parts: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i].clone()
+        if p != ".." {
+            out.push(move p)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn lib_path_is_abs(raw: str) -> bool {
+    if ba_commands.jv.strip_prefix(raw.clone(), "//").is_some() {
+        return false
+    }
+    ba_commands.path.is_abs(ba_commands.path.to_slash(raw.clone()))
+}
+
+priv fn lib_path_matches(raw_path: str, lib_fp: str, lib_name: str, allow_suffix: bool) -> bool {
+    if raw_path.len() == 0u64 {
+        return false
+    }
+    if lib_fp == raw_path || (lib_name.len() > 0u64 && lib_name == raw_path) {
+        return true
+    }
+    let ns = lib_path_slash(raw_path)
+    if lib_fp.len() > 0u64 {
+        let ls = lib_path_slash(lib_fp)
+        if ls == ns {
+            return true
+        }
+        if allow_suffix {
+            let rp = lib_path_components(raw_path.clone())
+            let rp_rel = if lib_path_is_abs(raw_path.clone()) { rp } else { lib_rel_drop_dotdot(rp) }
+            let lp = lib_path_components(lib_fp.clone())
+            let lp_rel = if lib_path_is_abs(lib_fp.clone()) { lp } else { lib_rel_drop_dotdot(lp) }
+            if lib_components_ends_with(lp.clone(), rp_rel.clone()) || lib_components_ends_with(rp.clone(), lp_rel.clone()) {
+                return true
+            }
+            let lrel = lib_rel_drop_dotdot(lp)
+            let rrel = lib_rel_drop_dotdot(rp)
+            if lib_components_ends_with(lrel, rrel.clone()) || lib_components_ends_with(rrel, lrel) {
+                return true
+            }
+        }
+    }
+    if lib_name.len() > 0u64 && lib_path_slash(lib_name.clone()) == ns {
+        return true
+    }
+    false
+}
+
+priv fn library_name_index(doc: ba_commands.dom.MemDoc, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.libraries.len() {
+        let lib = doc.libraries[i]
+        if lib.name == name || lib.filepath == name || lib_path_slash(lib.filepath.clone()) == lib_path_slash(name.clone()) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn override_used_libraries(doc: ba_commands.dom.MemDoc) -> Vec<bool> {
+    let n = doc.libraries.len()
+    let used = Vec.filled<bool>(n, false)
+    for oi in 0..doc.objects.len() {
+        let o = doc.objects[oi]
+        let rf_opt = o.override_ref
+        let .Some(rf) = rf_opt else { continue }
+        let path = override_ref_path(rf)
+        if path.len() == 0u64 {
+            continue
+        }
+        let exact = false
+        for li in 0..n {
+            let lib = doc.libraries[li]
+            if lib_path_matches(path.clone(), lib.filepath, lib.name, false) {
+                used[li] = true
+                exact = true
+            }
+        }
+        if !exact {
+            for li in 0..n {
+                let lib = doc.libraries[li]
+                if lib_path_matches(path.clone(), lib.filepath, lib.name, true) {
+                    used[li] = true
+                }
+            }
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for li in 0..n {
+            let lib = doc.libraries[li]
+            match lib.parent {
+                .Some(p) => {
+                    match library_name_index(doc, p) {
+                        .Some(pi) => {
+                            if used[li] && !used[pi] {
+                                used[pi] = true
+                                changed = true
+                            }
+                            if used[pi] && !used[li] {
+                                used[li] = true
+                                changed = true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    used
+}
+
+priv fn analyze(doc: ba_commands.dom.MemDoc) -> Analysis {
+    let catalog = build_catalog(doc)
+    let n = catalog.entries.len()
+
+    let dangling = Vec.new<Dangling>()
+    let lib_entries = Vec.new<Option<u64>>()
+    for i in 0..n {
+        let e = catalog.entries[i]
+        match e.library {
+            .Some(libname) => {
+                if libname.len() > 0u64 {
+                    match catalog.lookup_name(BlockKind.Library, libname) {
+                        .Some(li) => {
+                            lib_entries.push(.Some(li))
+                        }
+                        .None => {
+                            lib_entries.push(.None)
+                            let label = kind_label(e.kind)
+                            let msg = "${label} '${e.name}' is linked from missing library '${libname}'"
+                            dangling.push(Dangling { src: .Some(i), msg: msg })
+                        }
+                    }
+                } else {
+                    lib_entries.push(.None)
+                }
+            }
+            .None => {
+                lib_entries.push(.None)
+            }
+        }
+    }
+
+    let owner_drivers = std.BTreeMap.new<u64, Vec<u64>>()
+    let driver_owners = Vec.new<Option<u64>>()
+    for di in 0..doc.drivers.len() {
+        let drv = doc.drivers[di]
+        match resolve_driver_owner(catalog, drv) {
+            .Some(oi) => {
+                driver_owners.push(.Some(oi))
+                match owner_drivers.get_cloned(oi) {
+                    .Some(v) => {
+                        v.push(di)
+                        owner_drivers.insert(oi, move v)
+                    }
+                    .None => {
+                        let v = Vec.new<u64>()
+                        v.push(di)
+                        owner_drivers.insert(oi, move v)
+                    }
+                }
+            }
+            .None => {
+                driver_owners.push(.None)
+                let msg = "driver (${drv.owner_kind} '${drv.owner_name}', path '${drv.data_path}') has no owner datablock"
+                dangling.push(Dangling { src: .None, msg: msg })
+            }
+        }
+    }
+
+    let rb = RefBuilder.new()
+    for i in 0..n {
+        let ek = catalog.entries[i].kind
+        let ei = catalog.entries[i].index
+        let ename = catalog.entries[i].name
+        rb.begin(i, ek, ename)
+        rb.add_entry_refs(catalog, doc, ek, ei)
+        match owner_drivers.get_cloned(i) {
+            .Some(ds) => {
+                for k in 0..ds.len() {
+                    let di = ds[k]
+                    let drv = doc.drivers[di]
+                    rb.add_driver_vars(catalog, drv)
+                }
+            }
+            .None => {}
+        }
+    }
+    rb.finish()
+
+    let gr = GlobalRefs.new()
+    gr.add_globals(catalog, doc)
+
+    let rbd = std.mem.take(mut rb.dangling)
+    dangling.append_move(move rbd)
+    let grd = std.mem.take(mut gr.dangling)
+    dangling.append_move(move grd)
+
+    let offsets = std.mem.take(mut rb.offsets)
+    let targets = std.mem.take(mut rb.targets)
+    let global_refs = std.mem.take(mut gr.refs)
+    let entries = std.mem.take(mut catalog.entries)
+    let starts = std.mem.take(mut catalog.starts)
+
+    let pointed_at = Vec.filled<u64>(n, 0u64)
+    for i in 0..n {
+        let s = offsets[i]
+        let e2 = offsets[i + 1u64]
+        for j in s..e2 {
+            let t = targets[j]
+            let old = pointed_at[t]
+            pointed_at[t] = std.u64.saturating_add(old, 1u64)
+        }
+    }
+    for j in 0..global_refs.len() {
+        let t = global_refs[j]
+        let old = pointed_at[t]
+        pointed_at[t] = std.u64.saturating_add(old, 1u64)
+    }
+
+    let left_out = Vec.filled<bool>(n, false)
+    for i in 0..n {
+        let e = entries[i]
+        let linked = is_linked_name(e.library)
+        let is_lib = e.kind == BlockKind.Library
+        if !linked && !is_lib && !e.always_written && !e.fake_user && pointed_at[i] == 0u64 {
+            left_out[i] = true
+        }
+    }
+
+    let users = Vec.filled<u64>(n, 0u64)
+    let linked_from = Vec.filled<u64>(n, 0u64)
+    for i in 0..n {
+        if left_out[i] {
+            continue
+        }
+        let s = offsets[i]
+        let e2 = offsets[i + 1u64]
+        for j in s..e2 {
+            let t = targets[j]
+            let old = users[t]
+            users[t] = std.u64.saturating_add(old, 1u64)
+        }
+    }
+    for j in 0..global_refs.len() {
+        let t = global_refs[j]
+        let old = users[t]
+        users[t] = std.u64.saturating_add(old, 1u64)
+    }
+    for i in 0..n {
+        if left_out[i] {
+            continue
+        }
+        let e = entries[i]
+        if is_linked_name(e.library) {
+            match lib_entries[i] {
+                .Some(li) => {
+                    let old = linked_from[li]
+                    linked_from[li] = std.u64.saturating_add(old, 1u64)
+                }
+                .None => {}
+            }
+        }
+    }
+    let override_libs = override_used_libraries(doc)
+    let lib_start = starts[kind_index(BlockKind.Library)]
+    for i in 0..override_libs.len() {
+        if override_libs[i] {
+            let li = lib_start + i
+            if li < n {
+                let old = linked_from[li]
+                linked_from[li] = std.u64.saturating_add(old, 1u64)
+            }
+        }
+    }
+
+    let pending = Vec.new<u64>()
+    for i in 0..n {
+        let e = entries[i]
+        if is_linked_name(e.library) || e.kind == BlockKind.Library {
+            pending.push(i)
+        }
+    }
+    while pending.len() > 0u64 {
+        let g_opt: Option<u64> = match (try pending.pop()) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+        if g_opt is .Some(g) {
+            if !left_out[g] {
+                let e = entries[g]
+                let is_lib = e.kind == BlockKind.Library
+                let linked = is_linked_name(e.library)
+                let unused = users[g] == 0u64
+                let leave_out = if is_lib {
+                    if unused && linked_from[g] == 0u64 { true } else { false }
+                } else if linked {
+                    if !e.fake_user && unused { true } else { false }
+                } else {
+                    false
+                }
+                if leave_out {
+                    left_out[g] = true
+                    let s = offsets[g]
+                    let e2 = offsets[g + 1u64]
+                    for j in s..e2 {
+                        let t = targets[j]
+                        if users[t] > 0u64 {
+                            let old = users[t]
+                            users[t] = old - 1u64
+                        }
+                        if users[t] == 0u64 {
+                            pending.push(t)
+                        }
+                    }
+                    if linked {
+                        match lib_entries[g] {
+                            .Some(li) => {
+                                if linked_from[li] > 0u64 {
+                                    let old = linked_from[li]
+                                    linked_from[li] = old - 1u64
+                                }
+                                if linked_from[li] == 0u64 {
+                                    pending.push(li)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Analysis {
+        entries: entries,
+        starts: starts,
+        offsets: offsets,
+        targets: targets,
+        global_refs: global_refs,
+        dangling: dangling,
+        left_out: left_out,
+        users: users,
+        driver_owners: driver_owners,
+    }
+}
+
+priv fn clamp_u32(n: u64) -> u32 {
+    if n > 4294967295u64 {
+        4294967295u32
+    } else {
+        n.to_u32()
+    }
+}
+
+priv fn keep_items<T: std.Storable>(
+    mut items: Vec<T>,
+    mut flags: Vec<bool>,
+) -> Vec<T> {
+    let len = items.len()
+    let out = Vec.with_capacity<T>(len)
+    let trash = Vec.with_capacity<T>(len)
+    let i: u64 = 0u64
+    while i < len {
+        let keep = match (try flags.pop()) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        match (try items.pop()) {
+            .Ok(item) => {
+                if keep {
+                    out.push(move item)
+                } else {
+                    trash.push(move item)
+                }
+            }
+            .Err(_) => {}
+        }
+        i = i + 1u64
+    }
+    out.reverse()
+    items.append_move(move trash)
+    out
+}
+
+priv fn keep_flags_from(a: Analysis, kind: BlockKind, len: u64) -> Vec<bool> {
+    let flags = Vec.with_capacity<bool>(len)
+    let start = a.starts[kind_index(kind)]
+    for j in 0..len {
+        let idx = start + j
+        let keep = if idx < a.left_out.len() {
+            !a.left_out[idx]
+        } else {
+            false
+        }
+        flags.push(keep)
+    }
+    flags
+}
+
+pub fn strip_unused(mut doc: ba_commands.dom.MemDoc) -> Vec<str> {
+    let a = analyze(doc)
+    let removed = Vec.new<str>()
+    for i in 0..a.entries.len() {
+        if a.left_out[i] {
+            removed.push(a.entries[i].name.clone())
+        }
+    }
+
+    for i in 0..a.entries.len() {
+        if !a.left_out[i] {
+            let e = a.entries[i]
+            if is_linked_name(e.library) {
+                let fake = if e.fake_user { 1u64 } else { 0u64 }
+                let expected = std.u64.saturating_add(a.users[i], fake)
+                if e.always_written && expected == 0u64 {
+                    expected = 1u64
+                }
+                if e.kind == BlockKind.Mesh {
+                    doc.meshes[e.index].users = clamp_u32(expected)
+                }
+                if e.kind == BlockKind.Material {
+                    doc.materials[e.index].users = clamp_u32(expected)
+                }
+            }
+        }
+    }
+
+    let old_scenes = std.mem.take(mut doc.scenes)
+    let flags_scenes = keep_flags_from(a, BlockKind.Scene, old_scenes.len())
+    doc.scenes = keep_items(mut old_scenes, mut flags_scenes)
+
+    let old_objects = std.mem.take(mut doc.objects)
+    let flags_objects = keep_flags_from(a, BlockKind.Object, old_objects.len())
+    doc.objects = keep_items(mut old_objects, mut flags_objects)
+
+    let old_meshes = std.mem.take(mut doc.meshes)
+    let flags_meshes = keep_flags_from(a, BlockKind.Mesh, old_meshes.len())
+    doc.meshes = keep_items(mut old_meshes, mut flags_meshes)
+
+    let old_materials = std.mem.take(mut doc.materials)
+    let flags_materials = keep_flags_from(a, BlockKind.Material, old_materials.len())
+    doc.materials = keep_items(mut old_materials, mut flags_materials)
+
+    let old_node_groups = std.mem.take(mut doc.node_groups)
+    let flags_node_groups = keep_flags_from(a, BlockKind.NodeGroup, old_node_groups.len())
+    doc.node_groups = keep_items(mut old_node_groups, mut flags_node_groups)
+
+    let old_cameras = std.mem.take(mut doc.cameras)
+    let flags_cameras = keep_flags_from(a, BlockKind.Camera, old_cameras.len())
+    doc.cameras = keep_items(mut old_cameras, mut flags_cameras)
+
+    let old_lights = std.mem.take(mut doc.lights)
+    let flags_lights = keep_flags_from(a, BlockKind.Light, old_lights.len())
+    doc.lights = keep_items(mut old_lights, mut flags_lights)
+
+    let old_worlds = std.mem.take(mut doc.worlds)
+    let flags_worlds = keep_flags_from(a, BlockKind.World, old_worlds.len())
+    doc.worlds = keep_items(mut old_worlds, mut flags_worlds)
+
+    let old_armatures = std.mem.take(mut doc.armatures)
+    let flags_armatures = keep_flags_from(a, BlockKind.Armature, old_armatures.len())
+    doc.armatures = keep_items(mut old_armatures, mut flags_armatures)
+
+    let old_actions = std.mem.take(mut doc.actions)
+    let flags_actions = keep_flags_from(a, BlockKind.Action, old_actions.len())
+    doc.actions = keep_items(mut old_actions, mut flags_actions)
+
+    let old_collections = std.mem.take(mut doc.collections)
+    let flags_collections = keep_flags_from(a, BlockKind.Collection, old_collections.len())
+    doc.collections = keep_items(mut old_collections, mut flags_collections)
+
+    let old_images = std.mem.take(mut doc.images)
+    let flags_images = keep_flags_from(a, BlockKind.Image, old_images.len())
+    doc.images = keep_items(mut old_images, mut flags_images)
+
+    let old_texts = std.mem.take(mut doc.texts)
+    let flags_texts = keep_flags_from(a, BlockKind.Text, old_texts.len())
+    doc.texts = keep_items(mut old_texts, mut flags_texts)
+
+    let old_volumes = std.mem.take(mut doc.volumes)
+    let flags_volumes = keep_flags_from(a, BlockKind.Volume, old_volumes.len())
+    doc.volumes = keep_items(mut old_volumes, mut flags_volumes)
+
+    let old_pointclouds = std.mem.take(mut doc.pointclouds)
+    let flags_pointclouds = keep_flags_from(a, BlockKind.PointCloud, old_pointclouds.len())
+    doc.pointclouds = keep_items(mut old_pointclouds, mut flags_pointclouds)
+
+    let old_curves = std.mem.take(mut doc.curves)
+    let flags_curves = keep_flags_from(a, BlockKind.Curves, old_curves.len())
+    doc.curves = keep_items(mut old_curves, mut flags_curves)
+
+    let old_libraries = std.mem.take(mut doc.libraries)
+    let flags_libraries = keep_flags_from(a, BlockKind.Library, old_libraries.len())
+    doc.libraries = keep_items(mut old_libraries, mut flags_libraries)
+
+    let old_drivers = std.mem.take(mut doc.drivers)
+    let flags_drivers = Vec.with_capacity<bool>(old_drivers.len())
+    for i in 0..old_drivers.len() {
+        let keep = match a.driver_owners[i] {
+            .Some(oi) => !a.left_out[oi],
+            .None => false,
+        }
+        flags_drivers.push(keep)
+    }
+    doc.drivers = keep_items(mut old_drivers, mut flags_drivers)
+
+    removed
+}
+
+pub fn reopen_loss_problems(doc: ba_commands.dom.MemDoc) -> Vec<str> {
+    let a = analyze(doc)
+    let problems = Vec.new<str>()
+
+    for i in 0..a.dangling.len() {
+        let d = a.dangling[i]
+        let report = match d.src {
+            .Some(si) => !a.left_out[si],
+            .None => true,
+        }
+        if report {
+            problems.push(d.msg.clone())
+        }
+    }
+
+    for i in 0..a.entries.len() {
+        if !a.left_out[i] {
+            let e = a.entries[i]
+            if is_linked_name(e.library) {
+                let fake = if e.fake_user { 1u64 } else { 0u64 }
+                let expected = std.u64.saturating_add(a.users[i], fake)
+                if e.kind == BlockKind.Mesh {
+                    let stored = doc.meshes[e.index].users.to_u64()
+                    if stored != 0u64 && stored != expected {
+                        let s_stored = ba_commands.jv.fmt_u64_pad(stored, 1u64)
+                        let s_expected = ba_commands.jv.fmt_u64_pad(expected, 1u64)
+                        let msg = "linked mesh '${e.name}' stores ${s_stored} users but the written stream uses it ${s_expected} times"
+                        problems.push(msg)
+                    }
+                }
+                if e.kind == BlockKind.Material {
+                    let stored = doc.materials[e.index].users.to_u64()
+                    if stored != 0u64 && stored != expected {
+                        let s_stored = ba_commands.jv.fmt_u64_pad(stored, 1u64)
+                        let s_expected = ba_commands.jv.fmt_u64_pad(expected, 1u64)
+                        let msg = "linked material '${e.name}' stores ${s_stored} users but the written stream uses it ${s_expected} times"
+                        problems.push(msg)
+                    }
+                }
+            }
+        }
+    }
+
+    problems
+}

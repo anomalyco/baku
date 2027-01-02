@@ -1,0 +1,539 @@
+namespace ba_farm
+
+priv fn p2pt_core_ip_is_v6(ip: p2p_core.IpAddr) -> bool {
+    match ip {
+        .V6 { .. } => true,
+        .V4 { .. } => false,
+    }
+}
+
+priv fn p2pt_pending_fps_add(mut rs: P2ptReactorState, peer: [u8; 32], fp: str) {
+    let i: u64 = 0u64
+    while i < rs.pending_fps.len() {
+        if p2pt_arr32_eq(rs.pending_fps[i].0, peer) {
+            rs.pending_fps[i].1 = fp.clone()
+            return
+        }
+        i += 1u64
+    }
+    rs.pending_fps.push((peer, fp.clone()))
+}
+
+priv fn p2pt_pending_fps_take(mut rs: P2ptReactorState, peer: [u8; 32]) -> str {
+    let out = ""
+    let kept = Vec.new<([u8; 32], str)>()
+    let old = std.mem.replace<Vec<([u8; 32], str)>>(mut rs.pending_fps, Vec.new<([u8; 32], str)>())
+    for item in old {
+        if p2pt_arr32_eq(item.0, peer) {
+            out = item.1.clone()
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    rs.pending_fps = kept
+    out
+}
+
+priv fn p2pt_new_carrier(
+    mut rs: P2ptReactorState,
+    peer_pub: [u8; 32],
+    state: u8,
+    sig_mode: u8,
+    is_init: bool,
+    deadline_ns: u64,
+) -> u64 {
+    let cid0 = rs.next_carrier_id
+    rs.next_carrier_id = if cid0 == 0u64 || cid0 == 0xFFFF_FFFF_FFFF_FFFFu64 { 1u64 } else { cid0 + 1u64 }
+    let carrier = P2ptCarrier {
+        carrier_id: if cid0 == 0u64 { 1u64 } else { cid0 },
+        peer_pub: peer_pub,
+        state: state,
+        conn: .None,
+        ep_id: .None,
+        is_initiator: is_init,
+        sig_mode: sig_mode,
+        dial_id: [0u8; 16],
+        offer_sdp: "",
+        answer_sdp: "",
+        answered: false,
+        offer_targets: Vec.new<P2ptOfferTarget>(),
+        offer_cookie: .None,
+        challenges: Vec.new<P2ptChallenge>(),
+        pending_resets: Vec.new<P2ptPendingReset>(),
+        has_relay: false,
+        relay_ready_set: false,
+        ctrl_sid: .None,
+        ctrl_tag_sent: false,
+        ctrl_tx: std.VecDeque.new(),
+        incoming_sids: Vec.new<u16>(),
+        ctrl_in_sids: Vec.new<u16>(),
+        sid_to_stream: Map.new(),
+        stream_ids: Vec.new<u64>(),
+        conn_seq_to_conn: Map.new(),
+        next_conn_seq: 0u32,
+        pending_connects: Vec.new<P2ptPendingLogical>(),
+        remote_fp: "",
+        connect_deadline_ns: deadline_ns,
+        dial_next_rtx_ns: 0u64,
+        dial_rto_ms: 0u64,
+        close_drain_deadline_ns: 0u64,
+        close_sent: false,
+        app_close_flushed: false,
+        mdns_querying: false,
+        mdns_next_query_ns: 0u64,
+        metrics_next_ns: 0u64,
+        last_remote: .None,
+        had_activity: false,
+        path: .Unknown,
+        path_detail: "",
+        rtt_us: 0u64,
+        srflx: "",
+        ice_gen: 0u64,
+        ice_restarts: 0u32,
+        direct_upgrades: 0u32,
+        relay_failovers: 0u32,
+        bytes_tx_direct: 0u64,
+        bytes_tx_relay: 0u64,
+        bytes_rx_direct: 0u64,
+        bytes_rx_relay: 0u64,
+        relay_max_data_bytes: 0u64,
+        relay_max_tx_buf_bytes: 0u64,
+        relay_rate_per_sec: 0u64,
+        relay_rate_burst: 0u64,
+        relay_paused: false,
+        relay_bp_pauses: 0u64,
+        relay_bp_resumes: 0u64,
+        relay_bp_drops: 0u64,
+        relay_cwnd_bytes: 0u64,
+        relay_max_cwnd_bytes: 0u64,
+        relay_rate_limited: 0u64,
+        relay_fast_rtx: 0u64,
+        dup_frames_dropped: 0u64,
+        tx_full_count: 0u64,
+    }
+    let idx = rs.carriers.len()
+    rs.carriers.push(carrier)
+    idx
+}
+
+priv fn p2pt_make_conn_view(rs: P2ptReactorState, ci: u64, conn_id: u64, remote_pub: [u8; 32], alpn: str) -> P2ptConnView {
+    P2ptConnView {
+        conn_id: conn_id,
+        carrier_id: rs.carriers[ci].carrier_id,
+        remote_pub: remote_pub,
+        alpn: alpn.clone(),
+        path: rs.carriers[ci].path,
+        rtt_us: rs.carriers[ci].rtt_us,
+        closed: false,
+        close_kind: .Other,
+        close_code: 0u64,
+        reason: "",
+        close_req_pending: false,
+        close_req_code: 0u32,
+        close_req_reason: "",
+        close_req_flush_once: false,
+        drop_requested: false,
+        handle_dropped: false,
+        handle_retired: false,
+        stream_ids: Vec.new<u64>(),
+        accept_bi_q: std.VecDeque.new(),
+        accept_uni_q: std.VecDeque.new(),
+        path_detail: rs.carriers[ci].path_detail.clone(),
+        srflx: rs.carriers[ci].srflx.clone(),
+        ice_gen: rs.carriers[ci].ice_gen,
+        ice_restarts: rs.carriers[ci].ice_restarts,
+        direct_upgrades: rs.carriers[ci].direct_upgrades,
+        relay_failovers: rs.carriers[ci].relay_failovers,
+        bytes_tx_direct: rs.carriers[ci].bytes_tx_direct,
+        bytes_tx_relay: rs.carriers[ci].bytes_tx_relay,
+        bytes_rx_direct: rs.carriers[ci].bytes_rx_direct,
+        bytes_rx_relay: rs.carriers[ci].bytes_rx_relay,
+        relay_max_data_bytes: rs.carriers[ci].relay_max_data_bytes,
+        relay_max_tx_buf_bytes: rs.carriers[ci].relay_max_tx_buf_bytes,
+        relay_rate_per_sec: rs.carriers[ci].relay_rate_per_sec,
+        relay_rate_burst: rs.carriers[ci].relay_rate_burst,
+        relay_paused: rs.carriers[ci].relay_paused,
+        relay_bp_pauses: rs.carriers[ci].relay_bp_pauses,
+        relay_bp_resumes: rs.carriers[ci].relay_bp_resumes,
+        relay_bp_drops: rs.carriers[ci].relay_bp_drops,
+        relay_cwnd_bytes: rs.carriers[ci].relay_cwnd_bytes,
+        relay_max_cwnd_bytes: rs.carriers[ci].relay_max_cwnd_bytes,
+        relay_rate_limited: rs.carriers[ci].relay_rate_limited,
+        relay_fast_rtx: rs.carriers[ci].relay_fast_rtx,
+        dup_frames_dropped: rs.carriers[ci].dup_frames_dropped,
+        tx_full_count: rs.carriers[ci].tx_full_count,
+    }
+}
+
+priv fn p2pt_create_logical(
+    mut rs: P2ptReactorState,
+    ci: u64,
+    conn_seq: u32,
+    alpn: str,
+    req_id: u64,
+    established: bool,
+) -> u64 {
+    let conn_id = rs.next_conn_id
+    rs.next_conn_id = conn_id + 1u64
+    let peer = rs.carriers[ci].peer_pub
+    let carrier_id = rs.carriers[ci].carrier_id
+    rs.logical.push(P2ptConnRt {
+        conn_id: conn_id,
+        carrier_id: carrier_id,
+        peer_pub: peer,
+        conn_seq: conn_seq,
+        alpn: alpn.clone(),
+        req_id: req_id,
+        established: established,
+        stream_ids: Vec.new<u64>(),
+        sid_to_stream: Map.new(),
+        next_open_seq: 1u32,
+        done_remote_seqs: Vec.new<u32>(),
+        pending_stops: Vec.new<(u16, u32, u32)>(),
+        deferred_close_sids: Vec.new<u16>(),
+        deferred_reset_sids: Vec.new<(u16, u16)>(),
+        close_req_active: false,
+        close_req_code: 0u32,
+        close_req_reason: "",
+        close_req_flush_once: false,
+        drop_requested: false,
+        app_close_sent: false,
+        remote_closed: false,
+        close_drain_deadline_ns: 0u64,
+        remove_now: false,
+    })
+    let view = p2pt_make_conn_view(rs, ci, conn_id, peer, alpn)
+    let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
+        g.conns.insert(conn_id, move view)
+        p2pt_ring_bell(mut g)
+        true
+    })
+    rs.carriers[ci].conn_seq_to_conn.insert(conn_seq, conn_id)
+    rs.carriers[ci].had_activity = true
+    conn_id
+}
+
+
+priv fn p2pt_sync_carrier_views(mut rs: P2ptReactorState, ci: u64) {
+    let carrier_id = rs.carriers[ci].carrier_id
+    let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
+        g.conns.for_each_mut({ k, mut c =>
+            if c.carrier_id == carrier_id {
+                c.path = rs.carriers[ci].path
+                c.rtt_us = rs.carriers[ci].rtt_us
+                c.path_detail = rs.carriers[ci].path_detail.clone()
+                c.srflx = rs.carriers[ci].srflx.clone()
+                c.ice_gen = rs.carriers[ci].ice_gen
+                c.ice_restarts = rs.carriers[ci].ice_restarts
+                c.direct_upgrades = rs.carriers[ci].direct_upgrades
+                c.relay_failovers = rs.carriers[ci].relay_failovers
+                c.bytes_tx_direct = rs.carriers[ci].bytes_tx_direct
+                c.bytes_tx_relay = rs.carriers[ci].bytes_tx_relay
+                c.bytes_rx_direct = rs.carriers[ci].bytes_rx_direct
+                c.bytes_rx_relay = rs.carriers[ci].bytes_rx_relay
+                c.relay_max_data_bytes = rs.carriers[ci].relay_max_data_bytes
+                c.relay_max_tx_buf_bytes = rs.carriers[ci].relay_max_tx_buf_bytes
+                c.relay_rate_per_sec = rs.carriers[ci].relay_rate_per_sec
+                c.relay_rate_burst = rs.carriers[ci].relay_rate_burst
+                c.relay_paused = rs.carriers[ci].relay_paused
+                c.relay_bp_pauses = rs.carriers[ci].relay_bp_pauses
+                c.relay_bp_resumes = rs.carriers[ci].relay_bp_resumes
+                c.relay_bp_drops = rs.carriers[ci].relay_bp_drops
+                c.relay_cwnd_bytes = rs.carriers[ci].relay_cwnd_bytes
+                c.relay_max_cwnd_bytes = rs.carriers[ci].relay_max_cwnd_bytes
+                c.relay_rate_limited = rs.carriers[ci].relay_rate_limited
+                c.relay_fast_rtx = rs.carriers[ci].relay_fast_rtx
+                c.dup_frames_dropped = rs.carriers[ci].dup_frames_dropped
+                c.tx_full_count = rs.carriers[ci].tx_full_count
+            }
+        })
+        true
+    })
+}
+
+priv fn p2pt_refresh_carrier_metrics(mut rs: P2ptReactorState, ci: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    let cid_opt = rs.carriers[ci].ep_id
+    rs.carriers[ci].metrics_next_ns = p2p_core.mc_sat_add(now, P2PT_STATS_INTERVAL_NS)
+    if cid_opt is .Some(cid) {
+        let pi = p2p_endpoint.me_path_info(mut rs.ep, cid)
+        if pi is .Some(p) {
+            rs.carriers[ci].path = p2pt_path_kind(p.mode)
+            rs.carriers[ci].path_detail = p2p_endpoint.me_path_mode_str(p.mode)
+            rs.carriers[ci].rtt_us = p.rtt_ms.saturating_mul(1000u64)
+            rs.carriers[ci].ice_gen = p.ice_gen
+            match p.srflx_addr {
+                .Some(sa) => { rs.carriers[ci].srflx = p2p_endpoint.me_format_sockaddr(sa) },
+                .None => (),
+            }
+        }
+        let st = p2p_endpoint.me_stats(mut rs.ep, cid)
+        if st is .Some(s) {
+            rs.carriers[ci].direct_upgrades = s.direct_upgrades
+            rs.carriers[ci].relay_failovers = s.relay_failovers
+            rs.carriers[ci].ice_restarts = s.ice_restarts
+            rs.carriers[ci].bytes_tx_direct = s.bytes_tx_direct
+            rs.carriers[ci].bytes_tx_relay = s.bytes_tx_relay
+            rs.carriers[ci].bytes_rx_direct = s.bytes_rx_direct
+            rs.carriers[ci].bytes_rx_relay = s.bytes_rx_relay
+            rs.carriers[ci].relay_cwnd_bytes = s.relay_cwnd_bytes
+            rs.carriers[ci].relay_max_cwnd_bytes = s.relay_max_cwnd_bytes
+            rs.carriers[ci].relay_paused = s.relay_paused
+            rs.carriers[ci].relay_bp_pauses = s.relay_bp_pauses
+            rs.carriers[ci].relay_bp_resumes = s.relay_bp_resumes
+            rs.carriers[ci].relay_bp_drops = s.relay_bp_drops
+            rs.carriers[ci].relay_rate_limited = s.relay_rate_limited
+            rs.carriers[ci].relay_fast_rtx = s.relay_fast_rtx
+            rs.carriers[ci].dup_frames_dropped = s.dup_frames_dropped
+            rs.carriers[ci].tx_full_count = s.tx_full_count
+            match s.srflx_addr {
+                .Some(sa) => { rs.carriers[ci].srflx = p2p_endpoint.me_format_sockaddr(sa) },
+                .None => (),
+            }
+        }
+    }
+    let srflx_opt = p2p_endpoint.me_srflx(rs.ep)
+    match srflx_opt {
+        .Some(sa) => { rs.carriers[ci].srflx = p2p_endpoint.me_format_sockaddr(sa) },
+        .None => (),
+    }
+    let lim = p2p_endpoint.me_relay_limits(rs.ep)
+    match lim {
+        .Some(l) => {
+            rs.carriers[ci].relay_max_data_bytes = l.max_relay_data_bytes
+            rs.carriers[ci].relay_max_tx_buf_bytes = l.max_tx_buf_bytes
+            rs.carriers[ci].relay_rate_per_sec = l.rate_per_sec.to_u64()
+            rs.carriers[ci].relay_rate_burst = l.rate_burst.to_u64()
+        },
+        .None => (),
+    }
+    p2pt_sync_carrier_views(mut rs, ci)
+}
+priv fn p2pt_carrier_remove_incoming(mut rs: P2ptReactorState, ci: u64, sid: u16) {
+    let kept = Vec.new<u16>()
+    for x in rs.carriers[ci].incoming_sids {
+        if x != sid { kept.push(x) }
+    }
+    rs.carriers[ci].incoming_sids = kept
+}
+
+priv fn p2pt_alpn_configured_rs(rs: P2ptReactorState, alpn: str) -> bool {
+    for a in rs.alpns { if a == alpn { return true } }
+    false
+}
+
+priv fn p2pt_carrier_abort_entry(mut rs: P2ptReactorState, ci: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto } {
+    let cid_opt = rs.carriers[ci].ep_id
+    if cid_opt is .Some(cid) {
+        p2p_endpoint.me_abort_conn(mut rs.ep, cid, .LocalClose, 0u64)
+    }
+    rs.carriers[ci].ep_id = .None
+    rs.carriers[ci].conn = .None
+}
+
+priv fn p2pt_carrier_fail_pending(mut rs: P2ptReactorState, ci: u64, kind: TransportErrKind, msg: str) {
+    let old = std.mem.replace<Vec<P2ptPendingLogical>>(mut rs.carriers[ci].pending_connects, Vec.new<P2ptPendingLogical>())
+    for p in old {
+        if p.req_id != 0u64 {
+            p2pt_resolve_connect(rs, p.req_id, false, 0u64, kind, 0u64, msg.clone())
+        }
+    }
+}
+
+priv fn p2pt_carrier_fail_logicals(mut rs: P2ptReactorState, ci: u64, kind: CloseKind, code: u64, reason: str, now: u64) {
+    let carrier_id = rs.carriers[ci].carrier_id
+    let i: u64 = 0u64
+    let nlog = rs.logical.len()
+    while i < nlog {
+        let is_carrier = rs.logical[i].carrier_id == carrier_id
+        if is_carrier && !rs.logical[i].remote_closed {
+            rs.logical[i].remote_closed = true
+            rs.logical[i].app_close_sent = true
+            rs.logical[i].close_req_active = false
+            if rs.logical[i].close_drain_deadline_ns == 0u64 {
+                rs.logical[i].close_drain_deadline_ns = p2p_core.mc_sat_add(now, P2PT_APP_CLOSE_DRAIN_NS)
+            }
+        }
+        i += 1u64
+    }
+    let _ = std.sync.Shared.with_mutex(rs.state, { mut g =>
+        let changed = false
+        let cids = Vec.new<u64>()
+        g.conns.for_each_mut({ k, mut c =>
+            if c.carrier_id == carrier_id {
+                cids.push(c.conn_id)
+                if !c.closed {
+                    c.closed = true
+                    c.close_kind = kind
+                    c.close_code = code
+                    c.reason = reason.clone()
+                    c.close_req_pending = false
+                    changed = true
+                }
+            }
+        })
+        for idv in cids {
+            g.streams.for_each_mut({ k, mut st =>
+                if st.conn_id == idv {
+                    if !st.conn_closed {
+                        st.conn_closed = true
+                        st.conn_close_code = code
+                        st.conn_reason = reason.clone()
+                    }
+                    p2pt_discard_stream_tx(mut st)
+                }
+            })
+        }
+        if changed { p2pt_ring_bell(mut g) }
+        true
+    })
+}
+
+priv fn p2pt_carrier_remove_at(mut rs: P2ptReactorState, ci: u64) {
+    let _ = try { let _ = rs.carriers.remove(ci)?; true } catch { _ => false }
+}
+
+priv fn p2pt_carrier_open_ctrl(mut rs: P2ptReactorState, ci: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    if rs.carriers[ci].state != 3u8 { return }
+    if rs.carriers[ci].ctrl_sid is .Some(_) { return }
+    let cid_opt = rs.carriers[ci].ep_id
+    if cid_opt is .Some(cid) {
+        match p2p_endpoint.me_open_stream(mut rs.ep, cid) {
+            .Ok(st) => { rs.carriers[ci].ctrl_sid = .Some(st.id) },
+            .Err(_) => (),
+        }
+    }
+}
+
+priv fn p2pt_carrier_send_pending_opens(mut rs: P2ptReactorState, ci: u64) {
+    if rs.carriers[ci].state != 3u8 { return }
+    let is_init = rs.carriers[ci].is_initiator
+    if rs.carriers[ci].next_conn_seq == 0u32 {
+        rs.carriers[ci].next_conn_seq = if is_init { 2u32 } else { 1u32 }
+    }
+    let n = rs.carriers[ci].pending_connects.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !rs.carriers[ci].pending_connects[i].conn_seq_set {
+            let seq = rs.carriers[ci].next_conn_seq
+            rs.carriers[ci].next_conn_seq = seq.wrapping_add(2u32)
+            rs.carriers[ci].pending_connects[i].conn_seq = seq
+            rs.carriers[ci].pending_connects[i].conn_seq_set = true
+            let alpns = rs.carriers[ci].pending_connects[i].alpns.clone()
+            let f = p2pt_cc_encode(P2ptCarrierCtrl.OpenConn { conn_seq: seq, alpns: alpns })
+            rs.carriers[ci].ctrl_tx.push_back(move f)
+            rs.carriers[ci].had_activity = true
+        }
+        i += 1u64
+    }
+}
+
+priv fn p2pt_carrier_on_connected(mut rs: P2ptReactorState, ci: u64, conn: p2p_endpoint.Conn, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto } {
+    if rs.carriers[ci].state == 3u8 { return }
+    if rs.carriers[ci].state == 4u8 { return }
+    rs.carriers[ci].state = 3u8
+    rs.carriers[ci].conn = .Some(conn)
+    rs.carriers[ci].ep_id = .Some(conn.id)
+    rs.carriers[ci].is_initiator = conn.is_initiator
+    p2pt_carrier_clear_timers(mut rs, ci)
+    p2pt_carrier_open_ctrl(mut rs, ci)
+    p2pt_carrier_send_pending_opens(mut rs, ci)
+    p2pt_carrier_flush_ctrl(mut rs, ci)
+    p2pt_refresh_carrier_metrics(mut rs, ci, now)
+}
+
+priv fn p2pt_find_dedup(rs: P2ptReactorState, dial_id: [u8; 16], src_pub: [u8; 32]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rs.dedup.len() {
+        if p2pt_arr16_eq(rs.dedup[i].dial_id, dial_id) && p2pt_arr32_eq(rs.dedup[i].src_pub, src_pub) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn p2pt_prune_dedup(mut rs: P2ptReactorState, now: u64) {
+    let old = std.mem.replace<Vec<P2ptDedupEntry>>(mut rs.dedup, Vec.new<P2ptDedupEntry>())
+    for e in move old {
+        if e.expires_ns > now { rs.dedup.push(e) }
+    }
+    while rs.dedup.len() >= P2PT_DEDUP_CAP {
+        let _ = try { let _ = rs.dedup.remove(0u64)?; true } catch { _ => false }
+    }
+}
+
+priv fn p2pt_push_dedup(mut rs: P2ptReactorState, dial_id: [u8; 16], src_pub: [u8; 32], bytes: Vec<u8>, now: u64) {
+    p2pt_prune_dedup(mut rs, now)
+    rs.dedup.push(P2ptDedupEntry { dial_id: dial_id, src_pub: src_pub, direct_bytes: bytes.clone(), expires_ns: p2p_core.mc_sat_add(now, P2PT_DEDUP_TTL_NS) })
+}
+
+priv fn p2pt_send_direct_bytes(mut rs: P2ptReactorState, to: p2p_core.SocketAddr, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    p2p_endpoint.me_udp_send_ep(mut rs.ep, false, to, bytes)
+}
+
+priv fn p2pt_direct_send_reject(mut rs: P2ptReactorState, to_pub: [u8; 32], remote: p2p_core.SocketAddr, dial_id: [u8; 16], code: u8, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
+    let _ = now
+    let enc = p2pt_sig_encode(rs.ed_seed, rs.local_pub, to_pub, dial_id, P2ptSigBody.Reject { code: code, hint_alpn: "" })
+    if enc is .Some(bt) {
+        let _ = p2pt_send_direct_bytes(mut rs, remote, bt.view_of())
+    }
+}
+
+
+priv fn p2pt_carrier_clear_timers(mut rs: P2ptReactorState, ci: u64) {
+    if ci >= rs.carriers.len() { return }
+    rs.carriers[ci].mdns_querying = false
+    rs.carriers[ci].mdns_next_query_ns = 0u64
+    rs.carriers[ci].dial_next_rtx_ns = 0u64
+}
+
+priv fn p2pt_carrier_wants_mdns_query(c: P2ptCarrier) -> bool {
+    c.mdns_querying && c.state == 2u8 && c.sig_mode == 1u8 && c.is_initiator && !c.answered && c.mdns_next_query_ns != 0u64
+}
+
+priv fn p2pt_carrier_wants_direct_rtx(c: P2ptCarrier) -> bool {
+    c.state == 2u8 && c.sig_mode == 1u8 && c.is_initiator && !c.answered && c.dial_next_rtx_ns != 0u64 && c.offer_targets.len() > 0u64
+}
+
+priv fn p2pt_carrier_prune_challenges(mut rs: P2ptReactorState, ci: u64, now: u64) {
+    let kept = Vec.new<P2ptChallenge>()
+    let old = std.mem.replace<Vec<P2ptChallenge>>(mut rs.carriers[ci].challenges, Vec.new<P2ptChallenge>())
+    for ch in old {
+        if ch.expires_ns > now { kept.push(ch.clone()) }
+    }
+    rs.carriers[ci].challenges = kept
+}
+
+priv fn p2pt_carrier_reuse_challenge(rs: P2ptReactorState, ci: u64, dial_id: [u8; 16], now: u64) -> Option<[u8; 32]> {
+    let i: u64 = 0u64
+    while i < rs.carriers[ci].challenges.len() {
+        if p2pt_arr16_eq(rs.carriers[ci].challenges[i].dial_id, dial_id) && rs.carriers[ci].challenges[i].expires_ns > now {
+            return .Some(rs.carriers[ci].challenges[i].nonce)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+
+priv fn p2pt_carrier_push_challenge(mut rs: P2ptReactorState, ci: u64, dial_id: [u8; 16], nonce: [u8; 32], now: u64) {
+    p2pt_carrier_prune_challenges(mut rs, ci, now)
+    while rs.carriers[ci].challenges.len() >= P2PT_CHALLENGE_CAP {
+        let _ = try { let _ = rs.carriers[ci].challenges.remove(0u64)?; true } catch { _ => false }
+    }
+    rs.carriers[ci].challenges.push(P2ptChallenge { dial_id: dial_id, nonce: nonce, expires_ns: p2p_core.mc_sat_add(now, P2PT_DEDUP_TTL_NS) })
+}
+
+priv fn p2pt_carrier_consume_challenge(mut rs: P2ptReactorState, ci: u64, dial_id: [u8; 16], cookie: [u8; 32], now: u64) -> bool {
+    p2pt_carrier_prune_challenges(mut rs, ci, now)
+    let n = rs.carriers[ci].challenges.len()
+    let i: u64 = 0u64
+    while i < n {
+        if p2pt_arr16_eq(rs.carriers[ci].challenges[i].dial_id, dial_id) && p2pt_ct_eq_32(rs.carriers[ci].challenges[i].nonce, cookie) {
+            let _ = try { let _ = rs.carriers[ci].challenges.remove(i)?; true } catch { _ => false }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}

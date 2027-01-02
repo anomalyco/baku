@@ -1,0 +1,787 @@
+namespace ba_core.blend_bridge.stack_geometry
+
+// Domain boundaries between the polygon planner and mesh modifiers.
+
+priv fn sg_checked_mul(a: u64, b: u64) -> Option<u64> {
+    if a != 0u64 && b > std.u64.MAX / a {
+        return .None
+    }
+    .Some(a * b)
+}
+
+priv fn sg_checked_add_i32(a: i32, b: i32) -> Option<i32> {
+    let sum: i64 = a.to_i64() + b.to_i64()
+    if sum < -2147483648i64 || sum > 2147483647i64 {
+        return .None
+    }
+    .Some(sum.to_i32())
+}
+
+priv fn sg_max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// A generated cage has corner vertices but no edge indices. Reconstruct
+/// undirected edges in encounter order, without welding coincident vertices.
+pub fn edges(mut mesh: ba_blend.Mesh) -> Result<(), ba_core.Error> {
+    if mesh.corner_edges.len() == mesh.corner_verts.len() {
+        return .Ok(())
+    }
+    ba_core.ensure(
+        mesh.edges.is_empty() && mesh.corner_edges.is_empty(),
+        "incomplete edge domain"
+    )?
+    let indices = Map.new<ba_core.I32Pair, i32>()
+    let wi = 0u64
+    while wi + 1u64 < mesh.face_offsets.len() {
+        let start_raw = mesh.face_offsets[wi]
+        let end_raw = mesh.face_offsets[wi + 1u64]
+        if start_raw >= 0i32 && end_raw >= 0i32 {
+            let start = start_raw.to_u64()
+            let end = end_raw.to_u64()
+            if start <= end && end <= mesh.corner_verts.len() {
+                let face_len = end - start
+                let k = 0u64
+                while k < face_len {
+                    let a = mesh.corner_verts[start + k]
+                    let b = mesh.corner_verts[start + ((k + 1u64) % face_len)]
+                    ba_core.ensure(a != b, "collapsed polygon edge")?
+                    let lo: i32 = if a < b { a } else { b }
+                    let hi: i32 = if a > b { a } else { b }
+                    let key = ba_core.I32Pair { a: lo, b: hi }
+                    let id: i32 = 0i32
+                    if indices.lookup(key) is .Some(existing) {
+                        id = existing
+                    } else {
+                        id = mesh.edges.len().to_i32()
+                        mesh.edges.push([a, b])
+                        indices.insert(key, id)
+                    }
+                    mesh.corner_edges.push(id)
+                    k += 1u64
+                }
+            } else {
+                return .Err(ba_core.err("incomplete edge domain"))
+            }
+        } else {
+            return .Err(ba_core.err("incomplete edge domain"))
+        }
+        wi += 1u64
+    }
+    .Ok(())
+}
+
+/// Compute hardened split normals for a beveled mesh.
+///
+/// On a closed all-edge bevel without sharp edges or prior custom normals, the
+/// planner emits the inset faces first, then segments quads per edge and
+/// finally the corner patches, so one normal per vertex suffices. On partial
+/// bevel masks, open meshes, sharp edges, or meshes with prior custom normals,
+/// per-corner split normals are emitted: rebuilt faces keep their own face
+/// normal, bevel corners touching a single rebuilt face inherit that face's
+/// normal, and remaining bevel corners bisect adjacent strip normals or use
+/// angle-weighted vertex normals.
+pub fn harden(src: ba_blend.Mesh, mut mesh: ba_blend.Mesh, segments: u64) -> Result<(), ba_core.Error> {
+    let face_count_a = src.face_count()
+    let face_count_b = mesh.face_count()
+    let rebuilt: u64 = if face_count_a < face_count_b { face_count_a } else { face_count_b }
+    let strips = rebuilt.saturating_add(src.edges.len().saturating_mul(segments))
+    let face_count = mesh.face_count()
+    let vert_count = mesh.positions.len()
+    if face_count == 0u64 || vert_count == 0u64 {
+        return .Ok(())
+    }
+    let face_normals = Vec.with_capacity<math.Vec3>(face_count)
+    let i0 = 0u64
+    while i0 < face_count {
+        let face = match mesh.face_verts(i0) {
+            .Some(f) => f,
+            .None => return .Err(ba_core.err("missing bevel face")),
+        }
+        let n = face.len()
+        let sum = math.Vec3.ZERO
+        let k = 1u64
+        while k + 1u64 < n {
+            let p0 = ba_core.v3_arr(mesh.positions[face[0u64].to_u64()])
+            let pk = ba_core.v3_arr(mesh.positions[face[k % n].to_u64()])
+            let pk1 = ba_core.v3_arr(mesh.positions[face[(k + 1u64) % n].to_u64()])
+            let e1 = pk.sub(p0)
+            let e2 = pk1.sub(p0)
+            sum = sum.add(e1.cross(e2))
+            k += 1u64
+        }
+        let normal = match sum.try_normalize() {
+            .Some(v) => v,
+            .None => math.Vec3.Z,
+        }
+        face_normals.push(normal)
+        i0 += 1u64
+    }
+
+    let original = Vec.filled<Option<math.Vec3>>(vert_count, .None)
+    let multi_original = Vec.filled<bool>(vert_count, false)
+    let profile = Vec.filled<math.Vec3>(vert_count, math.Vec3.ZERO)
+    let interior = Vec.filled<math.Vec3>(vert_count, math.Vec3.ZERO)
+    let strip_end_a = face_count
+    let strip_end: u64 = if strips < strip_end_a { strips } else { strip_end_a }
+    let i = 0u64
+    while i < face_normals.len() {
+        let normal = face_normals[i]
+        let face = match mesh.face_verts(i) {
+            .Some(f) => f,
+            .None => return .Err(ba_core.err("missing bevel face")),
+        }
+        let n = face.len()
+        let k = 0u64
+        while k < n {
+            let index = face[k]
+            let v = index.to_u64()
+            if i < rebuilt {
+                if original[v] is .Some(prev) {
+                    if prev.dot(normal) < 1.0f32 - 1.0e-6f32 {
+                        multi_original[v] = true
+                    }
+                    let combined = match prev.add(normal).try_normalize() {
+                        .Some(x) => x,
+                        .None => normal,
+                    }
+                    original[v] = .Some(combined)
+                } else {
+                    original[v] = .Some(normal)
+                }
+            } else if i < strip_end {
+                profile[v] = profile[v].add(normal)
+            } else {
+                let pcur = ba_core.v3_arr(mesh.positions[face[k].to_u64()])
+                let pprev = ba_core.v3_arr(mesh.positions[face[(k + n - 1u64) % n].to_u64()])
+                let pnext = ba_core.v3_arr(mesh.positions[face[(k + 1u64) % n].to_u64()])
+                let prev = pprev.sub(pcur)
+                let next = pnext.sub(pcur)
+                let angle = prev.cross(next).length().atan2(prev.dot(next))
+                interior[v] = interior[v].add(normal.scale(angle))
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+
+    let fast_point = src.edges.len().saturating_mul(2u64) == src.corner_verts.len()
+        && src.custom_normals is .None
+        && !src.sharp_edge.contains(true)
+        && strips <= face_count
+        && !multi_original.contains(true)
+    if fast_point {
+        let values = Vec.with_capacity<[f32; 3]>(vert_count)
+        let vi = 0u64
+        while vi < vert_count {
+            let first: Option<math.Vec3> = match original[vi] {
+                .Some(f) => .Some(f),
+                .None => profile[vi].try_normalize(),
+            }
+            let second: Option<math.Vec3> = match first {
+                .Some(f) => .Some(f),
+                .None => interior[vi].try_normalize(),
+            }
+            let chosen = match second {
+                .Some(f) => f,
+                .None => math.Vec3.Z,
+            }
+            values.push([chosen.x, chosen.y, chosen.z])
+            vi += 1u64
+        }
+        mesh.custom_normals = .Some(ba_blend.CustomNormals.Float {
+            domain: ba_blend.MeshDomain.Point
+            values: values
+        })
+        return .Ok(())
+    }
+
+    let corner_normals = Vec.with_capacity<[f32; 3]>(mesh.corner_verts.len())
+    let i1 = 0u64
+    while i1 < face_normals.len() {
+        let fno = face_normals[i1]
+        let face = match mesh.face_verts(i1) {
+            .Some(f) => f,
+            .None => return .Err(ba_core.err("missing bevel face")),
+        }
+        let fi = 0u64
+        while fi < face.len() {
+            let index = face[fi]
+            fi += 1u64
+            let v = index.to_u64()
+            let n: math.Vec3 = math.Vec3.Z
+            if i1 < rebuilt {
+                n = fno
+            } else {
+                let use_orig = false
+                let orig_val: math.Vec3 = math.Vec3.Z
+                if !multi_original[v] {
+                    if original[v] is .Some(orig) {
+                        use_orig = true
+                        orig_val = orig
+                    }
+                }
+                if use_orig {
+                    n = orig_val
+                } else {
+                    let first = profile[v].try_normalize()
+                    let second: Option<math.Vec3> = match first {
+                        .Some(f) => .Some(f),
+                        .None => interior[v].try_normalize(),
+                    }
+                    let third: Option<math.Vec3> = match second {
+                        .Some(f) => .Some(f),
+                        .None => original[v],
+                    }
+                    n = match third {
+                        .Some(f) => f,
+                        .None => fno,
+                    }
+                }
+            }
+            corner_normals.push([n.x, n.y, n.z])
+        }
+        i1 += 1u64
+    }
+    mesh.custom_normals = .Some(ba_blend.CustomNormals.Float {
+        domain: ba_blend.MeshDomain.Corner
+        values: corner_normals
+    })
+    .Ok(())
+}
+
+/// A non-welded Array preserves the disk order of each authored copy.
+/// Recover that order for the adjacent corner planner, using the actual
+/// transformed positions rather than recomputing the offset accumulation.
+pub fn array_source(mesh: ba_blend.Mesh, cage: ba_core.geonodes.Mesh, copies: u64) -> Option<ba_blend.Mesh> {
+    let n = mesh.positions.len()
+    if n == 0u64 {
+        return .None
+    }
+    let total_n = match sg_checked_mul(n, copies) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if total_n != cage.vertex_count() {
+        return .None
+    }
+    let edge_x2 = match sg_checked_mul(mesh.edges.len(), 2u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if edge_x2 != 3u64 * n {
+        return .None
+    }
+    if mesh.corner_verts.len() != 3u64 * n {
+        return .None
+    }
+    if cage.topology.indices.len() != 3u64 * cage.vertex_count() {
+        return .None
+    }
+    let edge_cap = match sg_checked_mul(mesh.edges.len(), copies) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let edges_out = Vec.with_capacity<[i32; 2]>(edge_cap)
+    let i = 0u64
+    while i < copies {
+        let start_raw = match sg_checked_mul(n, i) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if start_raw > 2147483647u64 {
+            return .None
+        }
+        let start = start_raw.to_i32()
+        let ei = 0u64
+        while ei < mesh.edges.len() {
+            let edge = mesh.edges[ei]
+            let a = match sg_checked_add_i32(start, edge[0]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let b = match sg_checked_add_i32(start, edge[1]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            edges_out.push([a, b])
+            ei += 1u64
+        }
+        i += 1u64
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(cage.positions.len())
+    let pi = 0u64
+    while pi < cage.positions.len() {
+        let p = cage.positions[pi].truncate()
+        positions.push([p.x, p.y, p.z])
+        pi += 1u64
+    }
+    let face_offsets = Vec.with_capacity<i32>(cage.topology.face_offsets.len())
+    let ffi = 0u64
+    while ffi < cage.topology.face_offsets.len() {
+        face_offsets.push(cage.topology.face_offsets[ffi].to_i32())
+        ffi += 1u64
+    }
+    let corner_verts = Vec.with_capacity<i32>(cage.topology.indices.len())
+    let cvi = 0u64
+    while cvi < cage.topology.indices.len() {
+        corner_verts.push(cage.topology.indices[cvi].to_i32())
+        cvi += 1u64
+    }
+    let out = ba_blend.Mesh.empty()
+    out.positions = positions
+    out.face_offsets = face_offsets
+    out.corner_verts = corner_verts
+    out.edges = edges_out
+    .Some(out)
+}
+
+priv fn safe_acos_approx(x: f32) -> f32 {
+    let f = std.f32.abs(x)
+    let m = if f < 1.0f32 { f } else { 1.0f32 }
+    let a = std.f32.sqrt(1.0f32 - m)
+        * (ba_core.FRAC_PI_2_F32
+            + m * (-0.213_300_99f32 + m * (0.077_980_48f32 - m * 0.021_640_95f32)))
+    if x < 0.0f32 { ba_core.PI_F32 - a } else { a }
+}
+
+priv fn calc_tangent_loop(prev: math.Vec3, next: math.Vec3) -> Option<math.Mat3> {
+    let eps = std.f32.EPSILON * 10.0f32
+    if std.f32.abs(prev.x - next.x) <= eps
+        && std.f32.abs(prev.y - next.y) <= eps
+        && std.f32.abs(prev.z - next.z) <= eps
+    {
+        return .None
+    }
+    let t2 = prev.cross(next).normalize_or_zero()
+    let t0 = prev.add(next).normalize_or_zero()
+    let t1 = t2.cross(t0)
+    .Some(math.Mat3.from_cols(t0, t1, t2))
+}
+
+priv fn calc_tangent_spaces(
+    mesh: ba_blend.Mesh,
+    coords: [[f32; 3]],
+    with_weights: bool,
+) -> (Vec<math.Mat3>, Vec<f32>, Vec<f32>) {
+    let nc = mesh.corner_verts.len()
+    let nv = coords.len()
+    let spaces = Vec.filled<math.Mat3>(nc, math.Mat3.IDENTITY)
+    let weights = if with_weights { Vec.filled<f32>(nc, 0.0f32) } else { Vec.new<f32>() }
+    let per_vert = if with_weights { Vec.filled<f32>(nv, 0.0f32) } else { Vec.new<f32>() }
+    let wi = 0u64
+    while wi + 1u64 < mesh.face_offsets.len() {
+        let start_raw = mesh.face_offsets[wi]
+        let term_raw = mesh.face_offsets[wi + 1u64]
+        if start_raw >= 0i32 && term_raw >= 0i32 {
+            let start = start_raw.to_u64()
+            let term = term_raw.to_u64()
+            if !(term < start + 3u64 || term > nc) {
+                let prev_c = term - 2u64
+                let curr_c = term - 1u64
+                let v_prev = ba_core.v3_arr(coords[mesh.corner_verts[prev_c].to_u64()])
+                    .sub(ba_core.v3_arr(coords[mesh.corner_verts[curr_c].to_u64()]))
+                    .normalize_or_zero()
+                let next_c = start
+                while next_c < term {
+                    let v_curr_idx = mesh.corner_verts[curr_c].to_u64()
+                    let v_next_idx = mesh.corner_verts[next_c].to_u64()
+                    let v_next = ba_core.v3_arr(coords[v_curr_idx])
+                        .sub(ba_core.v3_arr(coords[v_next_idx]))
+                        .normalize_or_zero()
+                    let ts_opt = calc_tangent_loop(v_prev, v_next)
+                    if ts_opt is .Some(ts) {
+                        spaces[curr_c] = ts
+                        if with_weights {
+                            let w = std.f32.abs(safe_acos_approx(v_next.dot(v_prev)))
+                            weights[curr_c] = w
+                            per_vert[v_curr_idx] = per_vert[v_curr_idx] + w
+                        }
+                    }
+                    v_prev = v_next
+                    curr_c = next_c
+                    next_c += 1u64
+                }
+            }
+        }
+        wi += 1u64
+    }
+    (spaces, weights, per_vert)
+}
+
+priv fn smooth_positions(
+    edges: [[i32; 2]],
+    mut coords: Vec<[f32; 3]>,
+    degree: [f32],
+    smooth_weights: Option<Vec<f32>>,
+    weighted: bool,
+    factor: f32,
+    iterations: u64,
+) -> Result<(), ba_core.Error> {
+    let n = coords.len()
+    if weighted {
+        let lambda = factor * 2.0f32
+        let delta = Vec.filled<math.Vec4>(n, math.Vec4.ZERO)
+        let iter = 0u64
+        while iter < iterations {
+            let ei = 0u64
+            while ei < edges.len() {
+                let a_raw = edges[ei][0]
+                let b_raw = edges[ei][1]
+                if a_raw < 0i32 || b_raw < 0i32 {
+                    return .Err(ba_core.err("bad smooth edge"))
+                }
+                let a = a_raw.to_u64()
+                let b = b_raw.to_u64()
+                if a >= n || b >= n {
+                    return .Err(ba_core.err("bad smooth edge"))
+                }
+                let diff = ba_core.v3_arr(coords[b]).sub(ba_core.v3_arr(coords[a]))
+                let dist = diff.length()
+                let d = diff.scale(dist)
+                delta[a] = delta[a].add(d.extend(dist))
+                delta[b] = delta[b].add(d.neg().extend(dist))
+                ei += 1u64
+            }
+            let i = 0u64
+            while i < n {
+                let sum = delta[i]
+                let count = degree[i]
+                let div = count * sum.w
+                if div > 10.0f32 * std.f32.EPSILON {
+                    let w = if smooth_weights is .Some(sw) { lambda * sw[i] } else { lambda }
+                    let q = ba_core.v3_arr(coords[i]).add(sum.truncate().scale(w / div))
+                    ba_core.ensure(q.is_finite(), "non-finite smoothing result")?
+                    coords[i] = [q.x, q.y, q.z]
+                }
+                delta[i] = math.Vec4.ZERO
+                i += 1u64
+            }
+            iter += 1u64
+        }
+    } else {
+        let div = Vec.with_capacity<f32>(n)
+        let di = 0u64
+        while di < n {
+            let inv = if degree[di] != 0.0f32 { 1.0f32 / degree[di] } else { 1.0f32 }
+            let val = if smooth_weights is .Some(sw) { sw[di] * factor * inv } else { factor * inv }
+            div.push(val)
+            di += 1u64
+        }
+        let delta = Vec.filled<math.Vec3>(n, math.Vec3.ZERO)
+        let iter = 0u64
+        while iter < iterations {
+            let ei = 0u64
+            while ei < edges.len() {
+                let a_raw = edges[ei][0]
+                let b_raw = edges[ei][1]
+                if a_raw < 0i32 || b_raw < 0i32 {
+                    return .Err(ba_core.err("bad smooth edge"))
+                }
+                let a = a_raw.to_u64()
+                let b = b_raw.to_u64()
+                if a >= n || b >= n {
+                    return .Err(ba_core.err("bad smooth edge"))
+                }
+                let diff = ba_core.v3_arr(coords[b]).sub(ba_core.v3_arr(coords[a]))
+                delta[a] = delta[a].add(diff)
+                delta[b] = delta[b].sub(diff)
+                ei += 1u64
+            }
+            let i = 0u64
+            while i < n {
+                let sum = delta[i]
+                let d_scale = div[i]
+                let q = ba_core.v3_arr(coords[i]).add(sum.scale(d_scale))
+                ba_core.ensure(q.is_finite(), "non-finite smoothing result")?
+                coords[i] = [q.x, q.y, q.z]
+                delta[i] = math.Vec3.ZERO
+                i += 1u64
+            }
+            iter += 1u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn corrective_delta(
+    cv: i32,
+    ts: math.Mat3,
+    rest_coords: [[f32; 3]],
+    smooth_rest: [[f32; 3]],
+) -> math.Vec3 {
+    let v_idx = cv.to_u64()
+    let delta = ba_core.v3_arr(rest_coords[v_idx]).sub(ba_core.v3_arr(smooth_rest[v_idx]))
+    let imat: math.Mat3 = math.Mat3.IDENTITY
+    if std.f32.abs(ts.determinant()) > 1.0e-12f32 {
+        imat = match ts.try_inverse() {
+            .Some(inv) => inv,
+            .None => ts.transpose(),
+        }
+    } else {
+        imat = ts.transpose()
+    }
+    imat.mul_vec3(delta)
+}
+
+/// Port of Blender 5.3 MOD_correctivesmooth.cc: supports Only Smooth as well
+/// as ORCO / BIND tangent-space rest-delta ("delta-mush"), vertex groups,
+/// group inversion, boundary pinning and scale.
+pub fn corrective(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    raw: ba_blend.Value,
+    mut mesh: ba_blend.Mesh,
+    mut remaining: u64,
+) -> Result<(), ba_core.Error> {
+    let flag = raw.int("flag")
+    let smooth_type = raw.int("smooth_type")
+    let rest_source: i64 = match raw.field("rest_source") {
+        .Some(f) => f.int(""),
+        .None => 0i64,
+    }
+    let settings_ok = raw.ty == "CorrectiveSmoothModifierData"
+        && (flag & -8i64) == 0i64
+        && (smooth_type == 0i64 || smooth_type == 1i64)
+        && (rest_source == 0i64 || rest_source == 1i64)
+    ba_core.ensure(settings_ok, "invalid corrective smooth modifier settings")?
+    let invert_vgroup = (flag & 1i64) != 0i64
+    let only_smooth = (flag & 2i64) != 0i64
+    let pin_boundary = (flag & 4i64) != 0i64
+    let weighted = smooth_type == 1i64
+    let repeat_raw = raw.int("repeat")
+    let iterations: u64 = if repeat_raw < 0i64 { 0u64 } else { repeat_raw.to_u64() }
+    let factor = raw.float("lambda")
+    let scale: f32 = match raw.field("scale") {
+        .Some(f) => f.float(""),
+        .None => 1.0f32,
+    }
+    ba_core.ensure(
+        std.f32.is_finite(factor) && std.f32.is_finite(scale),
+        "invalid corrective smooth settings"
+    )?
+    if iterations == 0u64 || factor == 0.0f32 || mesh.positions.is_empty() {
+        return .Ok(())
+    }
+    edges(mut mesh)?
+    let n = mesh.positions.len()
+    let cvi = 0u64
+    while cvi < mesh.corner_verts.len() {
+        let cv = mesh.corner_verts[cvi]
+        ba_core.ensure(
+            cv >= 0i32 && cv.to_u64() < n,
+            "corrective smooth corner vertex out of range"
+        )?
+        cvi += 1u64
+    }
+    let charge_size = sg_max_u64(sg_max_u64(n, mesh.edges.len()), mesh.corner_verts.len())
+    let charge_cost = iterations.saturating_add(2u64).saturating_mul(charge_size)
+    ba_core.blend_bridge.eval.charge(mut remaining, charge_cost)?
+
+    let degree = Vec.filled<f32>(n, 0.0f32)
+    let ei = 0u64
+    while ei < mesh.edges.len() {
+        let edge = mesh.edges[ei]
+        let vi = 0u64
+        while vi < 2u64 {
+            let v = edge[vi]
+            if v < 0i32 {
+                return .Err(ba_core.err("bad smooth edge"))
+            }
+            let v_idx = v.to_u64()
+            if v_idx >= n {
+                return .Err(ba_core.err("bad smooth edge"))
+            }
+            degree[v_idx] = degree[v_idx] + 1.0f32
+            vi += 1u64
+        }
+        ei += 1u64
+    }
+
+    let defgrp_name = raw.string("defgrp_name")
+    let vgroup: Option<u64> = .None
+    if !defgrp_name.is_empty() && mesh.weights.len() == n {
+        let gi = 0u64
+        while gi < mesh.vertex_groups.len() {
+            if mesh.vertex_groups[gi] == defgrp_name {
+                vgroup = .Some(gi)
+                break
+            }
+            gi += 1u64
+        }
+    }
+    let smooth_weights_opt: Option<Vec<f32>> = .None
+    if vgroup is .Some(_) || pin_boundary {
+        let sw = Vec.with_capacity<f32>(n)
+        if vgroup is .Some(grp) {
+            let li = 0u64
+            while li < mesh.weights.len() {
+                let list = mesh.weights[li].view_of()
+                let w: f32 = 0.0f32
+                let wi = 0u64
+                while wi < list.len() {
+                    let entry = list[wi]
+                    if entry.0.to_u64() == grp {
+                        w = entry.1
+                        break
+                    }
+                    wi += 1u64
+                }
+                if invert_vgroup {
+                    sw.push(1.0f32 - w)
+                } else {
+                    sw.push(w)
+                }
+                li += 1u64
+            }
+        } else {
+            let fill_i = 0u64
+            while fill_i < n {
+                sw.push(1.0f32)
+                fill_i += 1u64
+            }
+        }
+        if pin_boundary {
+            let boundaries = Vec.filled<u8>(mesh.edges.len(), 0u8)
+            let ci = 0u64
+            while ci < mesh.corner_edges.len() {
+                let ce = mesh.corner_edges[ci]
+                if ce >= 0i32 {
+                    let ce_u = ce.to_u64()
+                    if ce_u < boundaries.len() {
+                        let b = boundaries[ce_u]
+                        boundaries[ce_u] = b | b.wrapping_add(1u8)
+                    }
+                }
+                ci += 1u64
+            }
+            let bi = 0u64
+            while bi < boundaries.len() {
+                if boundaries[bi] == 1u8 {
+                    let edge = mesh.edges[bi]
+                    if edge[0] < 0i32 || edge[1] < 0i32 {
+                        return .Err(ba_core.err("bad smooth edge"))
+                    }
+                    let u = edge[0].to_u64()
+                    let v = edge[1].to_u64()
+                    if u >= n || v >= n {
+                        return .Err(ba_core.err("bad smooth edge"))
+                    }
+                    sw[u] = 0.0f32
+                    sw[v] = 0.0f32
+                }
+                bi += 1u64
+            }
+        }
+        smooth_weights_opt = .Some(sw)
+    }
+    let edge_list = mesh.edges.clone()
+
+    if only_smooth {
+        smooth_positions(
+            edge_list.view_of(),
+            mut mesh.positions,
+            degree.view_of(),
+            smooth_weights_opt,
+            weighted,
+            factor,
+            iterations
+        )?
+        mesh.normals.clear()
+        return .Ok(())
+    }
+
+    let rest_coords = Vec.new<[f32; 3]>()
+    if rest_source == 0i64 {
+        let orig = match file.mesh(object.data) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(ba_core.ctx(ba_core.from_blend(e), "missing corrective smooth rest mesh")),
+        }
+        if orig.positions.len() != n {
+            // Match Blender's BKE_modifier_set_error(..., "Original vertex count mismatch"):
+            // leave vertexCos unchanged when topology changed upstream.
+            return .Ok(())
+        }
+        rest_coords = orig.positions
+    } else {
+        let bind_num_raw = raw.int("bind_coords_num")
+        let bind_num: u64 = if bind_num_raw < 0i64 { 0u64 } else { bind_num_raw.to_u64() }
+        let bytes_opt = raw.data_bytes("bind_coords")
+        if bytes_opt is .None {
+            return .Ok(())
+        }
+        let .Some(bytes) = bytes_opt else {
+            return .Ok(())
+        }
+        if bind_num != n || bytes.len() < n.saturating_mul(12u64) {
+            return .Ok(())
+        }
+        let endian = file.header.endian
+        let ci2 = 0u64
+        while ci2 < n {
+            let base = ci2 * 12u64
+            let p: [f32; 3] = [
+                ba_blend.Endian.f32(endian, [bytes[base], bytes[base + 1u64], bytes[base + 2u64], bytes[base + 3u64]]),
+                ba_blend.Endian.f32(endian, [bytes[base + 4u64], bytes[base + 5u64], bytes[base + 6u64], bytes[base + 7u64]]),
+                ba_blend.Endian.f32(endian, [bytes[base + 8u64], bytes[base + 9u64], bytes[base + 10u64], bytes[base + 11u64]])
+            ]
+            ba_core.ensure(
+                std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2]),
+                "non-finite corrective bind coord"
+            )?
+            rest_coords.push(p)
+            ci2 += 1u64
+        }
+    }
+
+    let smooth_rest = rest_coords.clone()
+    smooth_positions(
+        edge_list.view_of(),
+        mut smooth_rest,
+        degree.view_of(),
+        smooth_weights_opt,
+        weighted,
+        factor,
+        iterations
+    )?
+    let (rest_tangents, _rest_weights, _rest_per_vert) = calc_tangent_spaces(mesh, smooth_rest.view_of(), false)
+    let nc = mesh.corner_verts.len()
+    let rest_deltas = Vec.with_capacity<math.Vec3>(nc)
+    let di2 = 0u64
+    while di2 < nc {
+        rest_deltas.push(corrective_delta(
+            mesh.corner_verts[di2],
+            rest_tangents[di2],
+            rest_coords.view_of(),
+            smooth_rest.view_of()
+        ))
+        di2 += 1u64
+    }
+
+    smooth_positions(
+        edge_list.view_of(),
+        mut mesh.positions,
+        degree.view_of(),
+        smooth_weights_opt,
+        weighted,
+        factor,
+        iterations
+    )?
+    let (posed_tangents, tangent_weights, weights_per_vert) = calc_tangent_spaces(mesh, mesh.positions.view_of(), true)
+    let l_idx = 0u64
+    while l_idx < nc {
+        let cv = mesh.corner_verts[l_idx]
+        let v_idx = cv.to_u64()
+        let denom = weights_per_vert[v_idx]
+        let weight = if denom > 0.0f32 { tangent_weights[l_idx] / denom } else { 0.0f32 }
+        if weight > 0.0f32 && std.f32.is_finite(weight) {
+            let d = posed_tangents[l_idx].mul_vec3(rest_deltas[l_idx]).scale(weight * scale)
+            let q = ba_core.v3_arr(mesh.positions[v_idx]).add(d)
+            ba_core.ensure(q.is_finite(), "non-finite corrective smooth output")?
+            mesh.positions[v_idx] = [q.x, q.y, q.z]
+        }
+        l_idx += 1u64
+    }
+    mesh.normals.clear()
+    .Ok(())
+}

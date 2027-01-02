@@ -1,0 +1,333 @@
+/// OpenEXR v2 container decoder: headers, offset tables, chunks, and codec dispatch.
+namespace ba_core.exr
+
+priv const OPENEXR_MAGIC: u32 = 0x0131_2f76u32
+priv const VERSION_NUMBER: u32 = 2u32
+priv const FLAG_TILED: u32 = 0x200u32
+priv const FLAG_LONG_NAMES: u32 = 0x400u32
+priv const FLAG_NON_IMAGE: u32 = 0x800u32
+priv const FLAG_MULTIPART: u32 = 0x1000u32
+priv const KNOWN_FLAGS: u32 = 0x1e00u32
+
+priv fn mul_checked(a: u64, b: u64) -> u64 fails { Error } {
+    match checked_mul(a, b) {
+        .Some(v) => v,
+        .None => { fail Error.Overflow },
+    }
+}
+
+/// Allocates zeroed sample buffers for every level in `shapes` and channel in `channels`.
+priv fn allocate_levels(channels: [Channel], shapes: [LevelShape]) -> Vec<Level> fails { Error } {
+    let levels: Vec<Level> = []
+    for s in shapes {
+        let pixels = mul_checked(s.width.to_u64(), s.height.to_u64())?
+        let data: Vec<ChannelData> = []
+        for c in channels {
+            let bytes = mul_checked(pixels, c.pixel_type.byte_size())?
+            data.push(ChannelData {
+                name: c.name.clone(),
+                pixel_type: c.pixel_type,
+                samples: Vec.zeroed_u8(bytes),
+            })
+        }
+        levels.push(Level {
+            level_x: s.level_x,
+            level_y: s.level_y,
+            width: s.width,
+            height: s.height,
+            channels: data,
+        })
+    }
+    levels
+}
+
+/// Inflates one compressed chunk or copies a verbatim raw chunk.
+priv fn decode_block_data(
+    data: [u8],
+    channels: [Channel],
+    width: u32,
+    height: u32,
+    compression: Compression,
+    raw_size: u64,
+) -> Vec<u8> fails { Error } {
+    if data.len() == raw_size {
+        let out: Vec<u8> = Vec.with_capacity<u8>(raw_size)
+        out.push_bytes(data)
+        return out
+    }
+    if compression == .Uncompressed { fail Error.InvalidChunk }
+    if data.len() > raw_size { fail Error.CompressedSize }
+    let decoded: Vec<u8> = match compression {
+        .Uncompressed => { fail Error.InvalidChunk },
+        .Rle => rle_decompress(data, raw_size)?,
+        .Zips | .Zip => zip_decompress(data, raw_size)?,
+        .Piz => piz_decompress(data, raw_size)?,
+        .Pxr24 => pxr24_decompress(data, channels, width, height)?,
+        .B44 | .B44a => b44_decompress(data, channels, width, height)?,
+        .Dwaa | .Dwab => dwa_decompress(data, channels, width, height)?,
+    }
+    if decoded.len() != raw_size { fail Error.CompressedSize }
+    decoded
+}
+
+/// Copies one decoded scanline or tile block into its level's channel buffers.
+priv fn scatter_block(
+    mut levels: Vec<Level>,
+    header: Header,
+    pos: ChunkPos,
+    block: [u8],
+) fails { Error } {
+    let nch = header.channels.len()
+    let lw = pos.level_width.to_u64()
+    let lh = pos.level_height.to_u64()
+    let bps: u64 = 0u64
+    for ch in header.channels {
+        bps += ch.pixel_type.byte_size()
+    }
+    if pos.is_tile {
+        let td = match header.tiles {
+            .Some(t) => t,
+            .None => { fail Error.InvalidTile },
+        }
+        let tile_w = pos.block_width.to_u64()
+        let tile_h = pos.block_height.to_u64()
+        let row_stride = mul_checked(tile_w, bps)?
+        let x0 = pos.tile_x.to_u64() * td.width.to_u64()
+        let y0 = pos.tile_y.to_u64() * td.height.to_u64()
+        let copy_w = if x0 >= lw { 0u64 } else {
+            let rem = lw - x0
+            if rem < tile_w { rem } else { tile_w }
+        }
+        if copy_w == 0u64 { return }
+        let py: u64 = 0u64
+        while py < tile_h {
+            let gy = y0 + py
+            if gy < lh {
+                let row_base = mul_checked(py, row_stride)?
+                let prefix: u64 = 0u64
+                let c: u64 = 0u64
+                while c < nch {
+                    let bsz = header.channels[c].pixel_type.byte_size()
+                    let src_off = row_base + prefix
+                    let dst_off = mul_checked(mul_checked(gy, lw)? + x0, bsz)?
+                    let count = mul_checked(copy_w, bsz)?
+                    let dst: [u8] = levels[pos.level_index].channels[c].samples.view_of_mut()
+                    let _ = std.slice.copy_bytes(
+                        mut dst[dst_off..dst_off + count],
+                        block[src_off..src_off + count],
+                    )
+                    prefix += mul_checked(tile_w, bsz)?
+                    c += 1u64
+                }
+            }
+            py += 1u64
+        }
+        return
+    }
+    let row0_i = pos.block_y.to_i64() - header.data_window.min_y.to_i64()
+    if row0_i < 0i64 { fail Error.InvalidChunk }
+    let row0 = row0_i.to_u64()
+    let width = pos.block_width.to_u64()
+    let rows = pos.block_height.to_u64()
+    let row_stride = mul_checked(width, bps)?
+    let r: u64 = 0u64
+    while r < rows {
+        let gy = row0 + r
+        if gy < lh {
+            let row_base = mul_checked(r, row_stride)?
+            let prefix: u64 = 0u64
+            let c: u64 = 0u64
+            while c < nch {
+                let bsz = header.channels[c].pixel_type.byte_size()
+                let src_off = row_base + prefix
+                let dst_off = mul_checked(mul_checked(gy, lw)?, bsz)?
+                let count = mul_checked(width, bsz)?
+                let dst: [u8] = levels[pos.level_index].channels[c].samples.view_of_mut()
+                let _ = std.slice.copy_bytes(
+                    mut dst[dst_off..dst_off + count],
+                    block[src_off..src_off + count],
+                )
+                prefix += mul_checked(width, bsz)?
+                c += 1u64
+            }
+        }
+        r += 1u64
+    }
+}
+
+/// Decodes one single-part or multi-part OpenEXR v2 image.
+pub fn decode(bytes: [u8], limits: Limits) -> Image fails { Error } {
+    let at: u64 = 0u64
+    let magic = read_u32_le(bytes, mut at)?
+    if magic != OPENEXR_MAGIC { fail Error.InvalidMagic }
+    let version_field = read_u32_le(bytes, mut at)?
+    if (version_field & 0xffu32) != VERSION_NUMBER { fail Error.InvalidVersion }
+    if (version_field & (0xffff_ffffu32 ^ (KNOWN_FLAGS | 0xffu32))) != 0u32 { fail Error.InvalidVersion }
+    let single_tiled = (version_field & FLAG_TILED) != 0u32
+    let long_names = (version_field & FLAG_LONG_NAMES) != 0u32
+    let non_image = (version_field & FLAG_NON_IMAGE) != 0u32
+    let multipart = (version_field & FLAG_MULTIPART) != 0u32
+    if non_image { fail Error.Unsupported }
+    if multipart && single_tiled { fail Error.InvalidVersion }
+    if multipart && limits.max_parts == 0u32 {
+        fail Error.LimitExceeded { limit: .Parts, value: 2u64, max: 0u64 }
+    }
+    let max_name = effective_name_max(limits, long_names)
+    let headers: Vec<Header> = []
+    if multipart {
+        while true {
+            if at >= bytes.len() { fail Error.Truncated }
+            if bytes[at] == 0u8 {
+                at += 1u64
+                break
+            }
+            if headers.len() >= limits.max_parts.to_u64() {
+                fail Error.LimitExceeded {
+                    limit: .Parts,
+                    value: headers.len() + 1u64,
+                    max: limits.max_parts.to_u64(),
+                }
+            }
+            let h = parse_header_attrs(bytes, mut at, limits, max_name, true, false)?
+            headers.push(h)
+        }
+        if headers.len() < 2u64 { fail Error.InvalidVersion }
+        let i: u64 = 0u64
+        while i < headers.len() {
+            let ni = headers[i].name ?? ""
+            let j = i + 1u64
+            while j < headers.len() {
+                let nj = headers[j].name ?? ""
+                if ni == nj { fail Error.InvalidAttribute }
+                j += 1u64
+            }
+            i += 1u64
+        }
+    } else {
+        if limits.max_parts == 0u32 {
+            fail Error.LimitExceeded { limit: .Parts, value: 1u64, max: 0u64 }
+        }
+        let h = parse_header_attrs(bytes, mut at, limits, max_name, false, single_tiled)?
+        headers.push(h)
+    }
+
+    let shapes_list: Vec<Vec<LevelShape>> = []
+    let counts: Vec<u64> = []
+    let pi: u64 = 0u64
+    while pi < headers.len() {
+        let header = match headers.get_cloned(pi) {
+            .Some(v) => v,
+            .None => { fail Error.InvalidChunk },
+        }
+        let shapes = validate_header(header, limits, multipart)?
+        let count = expected_chunk_count(header, shapes.view_of())?
+        if count > std.i32.MAX.to_u64() && multipart {
+            fail Error.LimitExceeded {
+                limit: .ChunkBytes,
+                value: count,
+                max: std.i32.MAX.to_u64(),
+            }
+        }
+        shapes_list.push(shapes)
+        counts.push(count)
+        pi += 1u64
+    }
+
+    let offsets: Vec<Vec<u64>> = []
+    let ti: u64 = 0u64
+    while ti < counts.len() {
+        let count = counts[ti]
+        let table_bytes = mul_checked(count, 8u64)?
+        ensure_available(bytes, at, table_bytes)?
+        let table: Vec<u64> = Vec.with_capacity<u64>(count)
+        let j: u64 = 0u64
+        while j < count {
+            table.push(read_u64_le(bytes, mut at)?)
+            j += 1u64
+        }
+        offsets.push(table)
+        ti += 1u64
+    }
+    let data_start = at
+
+    let image = Image.new()
+    let part_index: u64 = 0u64
+    while part_index < headers.len() {
+        let header = match headers.get_cloned(part_index) {
+            .Some(v) => v,
+            .None => { fail Error.InvalidChunk },
+        }
+        let shapes = match shapes_list.get_cloned(part_index) {
+            .Some(v) => v,
+            .None => { fail Error.InvalidChunk },
+        }
+        let table = match offsets.get_cloned(part_index) {
+            .Some(v) => v,
+            .None => { fail Error.InvalidChunk },
+        }
+        let levels = allocate_levels(header.channels, shapes.view_of())?
+        let chunk_index: u64 = 0u64
+        while chunk_index < table.len() {
+            let offset = table[chunk_index]
+            if offset < data_start || offset >= bytes.len() {
+                fail Error.InvalidChunk
+            }
+            let chunk_at = offset
+            if multipart {
+                let pnum = read_i32_le(bytes, mut chunk_at)?
+                if pnum < 0i32 || pnum.to_u64() != part_index {
+                    fail Error.InvalidChunk
+                }
+            }
+            let pos = locate_chunk(header, shapes.view_of(), chunk_index)?
+            if pos.is_tile {
+                let tx = read_i32_le(bytes, mut chunk_at)?
+                let ty = read_i32_le(bytes, mut chunk_at)?
+                let lx = read_i32_le(bytes, mut chunk_at)?
+                let ly = read_i32_le(bytes, mut chunk_at)?
+                if tx < 0i32 || ty < 0i32 || lx < 0i32 || ly < 0i32 {
+                    fail Error.InvalidChunk
+                }
+                if tx.to_u32() != pos.tile_x || ty.to_u32() != pos.tile_y
+                    || lx.to_u32() != pos.level_x || ly.to_u32() != pos.level_y {
+                    fail Error.InvalidChunk
+                }
+            } else {
+                let y = read_i32_le(bytes, mut chunk_at)?
+                if y != pos.block_y { fail Error.InvalidChunk }
+            }
+            let packed_i32 = read_i32_le(bytes, mut chunk_at)?
+            if packed_i32 < 0i32 { fail Error.InvalidChunk }
+            let packed_len = packed_i32.to_u64()
+            if packed_len > limits.max_chunk_bytes {
+                fail Error.LimitExceeded {
+                    limit: .ChunkBytes,
+                    value: packed_len,
+                    max: limits.max_chunk_bytes,
+                }
+            }
+            let chunk_data = read_slice(bytes, mut chunk_at, packed_len)?
+            let raw_size = block_raw_size(header.channels, pos.block_width, pos.block_height)?
+            if raw_size > limits.max_chunk_bytes {
+                fail Error.LimitExceeded {
+                    limit: .ChunkBytes,
+                    value: raw_size,
+                    max: limits.max_chunk_bytes,
+                }
+            }
+            let decoded = decode_block_data(
+                chunk_data,
+                header.channels,
+                pos.block_width,
+                pos.block_height,
+                header.compression,
+                raw_size,
+            )?
+            scatter_block(mut levels, header, pos, decoded)?
+            chunk_index += 1u64
+        }
+        image.parts.push(Part { header, levels })
+        part_index += 1u64
+    }
+    image
+}

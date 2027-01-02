@@ -1,0 +1,587 @@
+namespace ba_core
+
+@overflow(wrap)
+pub fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+pub fn wrap_sub_u32(a: u32, b: u32) -> u32 { a - b }
+
+@overflow(wrap)
+pub fn wrap_mul_u32(a: u32, b: u32) -> u32 { a * b }
+
+@overflow(wrap)
+pub fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+pub fn wrap_sub_u64(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+pub fn wrap_mul_u64(a: u64, b: u64) -> u64 { a * b }
+
+@overflow(wrap)
+pub fn wrap_add_i32(a: i32, b: i32) -> i32 { a + b }
+
+@overflow(wrap)
+pub fn wrap_sub_i32(a: i32, b: i32) -> i32 { a - b }
+
+@overflow(wrap)
+pub fn wrap_mul_i32(a: i32, b: i32) -> i32 { a * b }
+
+@overflow(wrap)
+pub fn wrap_add_i64(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+pub fn wrap_sub_i64(a: i64, b: i64) -> i64 { a - b }
+
+@overflow(wrap)
+pub fn wrap_mul_i64(a: i64, b: i64) -> i64 { a * b }
+
+@overflow(wrap)
+pub fn rotl_u32(x: u32, n: u32) -> u32 { std.u32.rotate_left(x, n) }
+
+@overflow(wrap)
+pub fn rotr_u32(x: u32, n: u32) -> u32 { std.u32.rotate_right(x, n) }
+
+@overflow(wrap)
+pub fn rotl_u64(x: u64, n: u64) -> u64 { std.u64.rotate_left(x, n) }
+
+@overflow(wrap)
+pub fn rotr_u64(x: u64, n: u64) -> u64 { std.u64.rotate_right(x, n) }
+
+@overflow(wrap)
+pub fn shl_u32_wrap(x: u32, n: u32) -> u32 { x << (n & 31u32) }
+
+@overflow(wrap)
+pub fn shr_u32_wrap(x: u32, n: u32) -> u32 { x >> (n & 31u32) }
+
+@overflow(wrap)
+pub fn shl_u64_wrap(x: u64, n: u64) -> u64 { x << (n & 63u64) }
+
+@overflow(wrap)
+pub fn shr_u64_wrap(x: u64, n: u64) -> u64 { x >> (n & 63u64) }
+
+pub fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    try {
+        .Some(std.u64.checked_add(a, b)?)
+    } catch {
+        std.Overflow { .. } => .None
+    }
+}
+
+pub fn checked_sub_u64(a: u64, b: u64) -> Option<u64> {
+    try {
+        .Some(std.u64.checked_sub(a, b)?)
+    } catch {
+        std.Overflow { .. } => .None
+    }
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    try {
+        .Some(std.u64.checked_mul(a, b)?)
+    } catch {
+        std.Overflow { .. } => .None
+    }
+}
+
+pub fn checked_add_u32(a: u32, b: u32) -> Option<u32> {
+    try {
+        .Some(std.u32.checked_add(a, b)?)
+    } catch {
+        std.Overflow { .. } => .None
+    }
+}
+
+pub fn checked_mul_u32(a: u32, b: u32) -> Option<u32> {
+    try {
+        .Some(std.u32.checked_mul(a, b)?)
+    } catch {
+        std.Overflow { .. } => .None
+    }
+}
+
+pub fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    try {
+        .Some(std.i64.checked_add(a, b)?)
+    } catch {
+        std.Overflow { .. } => .None
+    }
+}
+
+pub fn checked_sub_i64(a: i64, b: i64) -> Option<i64> {
+    try {
+        .Some(std.i64.checked_sub(a, b)?)
+    } catch {
+        std.Overflow { .. } => .None
+    }
+}
+
+pub fn checked_mul_i64(a: i64, b: i64) -> Option<i64> {
+    try {
+        .Some(std.i64.checked_mul(a, b)?)
+    } catch {
+        std.Overflow { .. } => .None
+    }
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    std.u64.saturating_add(a, b)
+}
+
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    std.u64.saturating_sub(a, b)
+}
+
+pub fn sat_add_u32(a: u32, b: u32) -> u32 {
+    std.u32.saturating_add(a, b)
+}
+
+pub fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    std.u32.saturating_sub(a, b)
+}
+
+pub fn sat_add_i32(a: i32, b: i32) -> i32 {
+    std.i32.saturating_add(a, b)
+}
+
+pub fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    std.i32.saturating_sub(a, b)
+}
+
+pub fn align_up_u64(v: u64, align: u64) -> Option<u64> {
+    if align == 0u64 || (align & (align - 1u64)) != 0u64 {
+        return .None
+    }
+    let mask: u64 = align - 1u64
+    if v > std.u64.MAX - mask {
+        return .None
+    }
+    .Some((v + mask) & (std.u64.MAX - mask))
+}
+
+pub fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if b == 0u64 {
+        return 0u64
+    }
+    let q: u64 = a / b
+    if a % b != 0u64 {
+        return q + 1u64
+    }
+    q
+}
+
+pub fn div_ceil_u32(a: u32, b: u32) -> u32 {
+    if b == 0u32 {
+        return 0u32
+    }
+    let q: u32 = a / b
+    if a % b != 0u32 {
+        return q + 1u32
+    }
+    q
+}
+
+pub fn load_u16_le(bs: [u8], at: u64) -> u16 { std.bytes.load_u16_le(bs, at) }
+pub fn load_u32_le(bs: [u8], at: u64) -> u32 { std.bytes.load_u32_le(bs, at) }
+pub fn load_u64_le(bs: [u8], at: u64) -> u64 { std.bytes.load_u64_le(bs, at) }
+pub fn load_i16_le(bs: [u8], at: u64) -> i16 { std.bytes.load_i16_le(bs, at) }
+pub fn load_i32_le(bs: [u8], at: u64) -> i32 { std.bytes.load_i32_le(bs, at) }
+pub fn load_i64_le(bs: [u8], at: u64) -> i64 { std.bytes.load_i64_le(bs, at) }
+
+pub fn load_f32_le(bs: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bs, at))
+}
+
+pub fn load_f64_le(bs: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(bs, at))
+}
+
+pub fn load_u32_be(bs: [u8], at: u64) -> u32 { std.bytes.load_u32_be(bs, at) }
+pub fn load_u16_be(bs: [u8], at: u64) -> u16 { std.bytes.load_u16_be(bs, at) }
+
+pub fn try_load_u16_le(bs: [u8], at: u64) -> Option<u16> {
+    if at > bs.len() || bs.len() - at < 2u64 {
+        return .None
+    }
+    .Some(load_u16_le(bs, at))
+}
+
+pub fn try_load_u32_le(bs: [u8], at: u64) -> Option<u32> {
+    if at > bs.len() || bs.len() - at < 4u64 {
+        return .None
+    }
+    .Some(load_u32_le(bs, at))
+}
+
+pub fn try_load_u64_le(bs: [u8], at: u64) -> Option<u64> {
+    if at > bs.len() || bs.len() - at < 8u64 {
+        return .None
+    }
+    .Some(load_u64_le(bs, at))
+}
+
+pub fn try_load_i32_le(bs: [u8], at: u64) -> Option<i32> {
+    if at > bs.len() || bs.len() - at < 4u64 {
+        return .None
+    }
+    .Some(load_i32_le(bs, at))
+}
+
+pub fn try_load_f32_le(bs: [u8], at: u64) -> Option<f32> {
+    if at > bs.len() || bs.len() - at < 4u64 {
+        return .None
+    }
+    .Some(load_f32_le(bs, at))
+}
+
+pub fn try_load_f64_le(bs: [u8], at: u64) -> Option<f64> {
+    if at > bs.len() || bs.len() - at < 8u64 {
+        return .None
+    }
+    .Some(load_f64_le(bs, at))
+}
+
+pub fn push_u16_le(mut out: Vec<u8>, v: u16) { out.push_u16_le(v) }
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) { out.push_u32_le(v) }
+pub fn push_u64_le(mut out: Vec<u8>, v: u64) { out.push_u64_le(v) }
+pub fn push_i16_le(mut out: Vec<u8>, v: i16) { out.push_u16_le(v.to_u16()) }
+pub fn push_i32_le(mut out: Vec<u8>, v: i32) { out.push_u32_le(v.to_u32()) }
+pub fn push_i64_le(mut out: Vec<u8>, v: i64) { out.push_u64_le(v.to_u64()) }
+
+pub fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn push_f64_le(mut out: Vec<u8>, v: f64) {
+    out.push_u64_le(std.f64.to_bits(v))
+}
+
+pub fn push_bytes(mut out: Vec<u8>, bs: [u8]) {
+    out.push_bytes(bs)
+}
+
+pub fn push_zeros(mut out: Vec<u8>, n: u64) {
+    if n > 0u64 {
+        out.resize_u8(out.len() + n, 0u8)
+    }
+}
+
+pub fn store_u32_le(mut b: [u8], at: u64, v: u32) {
+    std.bytes.store_u32_le_slice(mut b, at, v)
+}
+
+pub fn store_u64_le(mut b: [u8], at: u64, v: u64) {
+    std.bytes.store_u64_le_slice(mut b, at, v)
+}
+
+pub fn store_f32_le(mut b: [u8], at: u64, v: f32) {
+    std.bytes.store_u32_le_slice(mut b, at, std.f32.to_bits(v))
+}
+
+pub fn store_f64_le(mut b: [u8], at: u64, v: f64) {
+    std.bytes.store_u64_le_slice(mut b, at, std.f64.to_bits(v))
+}
+
+pub fn bytes_starts_with(bytes: [u8], prefix: [u8]) -> bool {
+    std.bytes.starts_with(bytes, prefix)
+}
+
+pub fn bytes_ends_with(bytes: [u8], suffix: [u8]) -> bool {
+    std.bytes.ends_with(bytes, suffix)
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+pub fn bytes_slice_to_vec(bs: [u8]) -> Vec<u8> {
+    bs.to_vec()
+}
+
+pub fn id_from_slice(bs: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = bs[at + i]
+        i = i + 1u64
+    }
+    return out
+}
+
+pub fn hash_from_slice(bs: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = bs[at + i]
+        i = i + 1u64
+    }
+    return out
+}
+
+pub fn hex_encode_lower(bs: [u8]) -> str {
+    std.enc.hex_str_in(bs, std.enc.Case.Lower)
+}
+
+pub fn id_to_hex(id: [u8; 16]) -> str {
+    hex_encode_lower(id)
+}
+
+pub fn hash_to_hex(h: [u8; 32]) -> str {
+    hex_encode_lower(h)
+}
+
+priv fn bu_hex_to_bytes(s: str, n: u64) -> Result<Vec<u8>, Error> {
+    if s.len() != n * 2u64 {
+        return .Err(err("invalid hex length"))
+    }
+    let decoded: Result<Vec<u8>, std.Malformed> = try {
+        .Ok(std.enc.hex_decode_vec(s)?)
+    } catch {
+        e => .Err(e)
+    }
+    let v: Vec<u8> = match decoded {
+        .Ok(v) => v
+        .Err(std.Malformed { .. }) => return .Err(err("invalid hex digit"))
+    }
+    if v.len() != n {
+        return .Err(err("invalid hex length"))
+    }
+    .Ok(v)
+}
+
+pub fn hex_to_id(s: str) -> Result<[u8; 16], Error> {
+    let v = bu_hex_to_bytes(s, 16u64)?
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = v[i]
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn hex_to_hash(s: str) -> Result<[u8; 32], Error> {
+    let v = bu_hex_to_bytes(s, 32u64)?
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = v[i]
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn hex_decode_16(s: str) -> Result<[u8; 16], Error> {
+    hex_to_id(s)
+}
+
+pub fn hex_decode_32(s: str) -> Result<[u8; 32], Error> {
+    hex_to_hash(s)
+}
+
+pub fn blake3_32(bs: [u8]) -> [u8; 32] {
+    std.hash.blake3(bs)
+}
+
+pub fn blake3_16(bs: [u8]) -> [u8; 16] {
+    let h: [u8; 32] = blake3_32(bs)
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = h[i]
+        i = i + 1u64
+    }
+    return out
+}
+
+pub fn base64_decode(s: str) -> Result<Vec<u8>, Error> {
+    let raw = std.bytes.of_str(s)
+    try {
+        .Ok(std.enc.base64_decode_vec(raw, std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .Err(err("invalid base64 input"))
+    }
+}
+
+pub fn base64_encode(bs: [u8]) -> str {
+    std.enc.base64_str(bs, std.enc.Base64.Standard)
+}
+
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign: u32 = ((h >> 15u16) & 1u16).to_u32()
+    let exp: u32 = ((h >> 10u16) & 0x1fu16).to_u32()
+    let mant: u32 = (h & 0x3ffu16).to_u32()
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign << 31u32)
+        }
+        let m: u32 = mant
+        let s: u32 = 0u32
+        while (m & 0x400u32) == 0u32 {
+            m = m << 1u32
+            s = s + 1u32
+        }
+        let fexp: u32 = 113u32 - s
+        let frac: u32 = (m & 0x3ffu32) << 13u32
+        return std.f32.from_bits((sign << 31u32) | (fexp << 23u32) | frac)
+    }
+    if exp == 31u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits((sign << 31u32) | 0x7f80_0000u32)
+        }
+        let frac: u32 = (mant << 13u32) | 0x0040_0000u32
+        return std.f32.from_bits((sign << 31u32) | 0x7f80_0000u32 | frac)
+    }
+    let fexp: u32 = exp + 112u32
+    let frac: u32 = mant << 13u32
+    std.f32.from_bits((sign << 31u32) | (fexp << 23u32) | frac)
+}
+
+pub fn f32_to_f16(f: f32) -> u16 {
+    let bits: u32 = std.f32.to_bits(f)
+    let sign: u16 = ((bits >> 16u32) & 0x8000u32).to_u16()
+    let exp: u32 = (bits >> 23u32) & 0xffu32
+    let mant: u32 = bits & 0x007f_ffffu32
+    if exp == 0xffu32 {
+        if mant == 0u32 {
+            return sign | 0x7c00u16
+        }
+        let frac: u16 = (((mant >> 13u32) & 0x3ffu32).to_u16()) | 0x0200u16
+        return sign | 0x7c00u16 | frac
+    }
+    if exp == 0u32 {
+        return sign
+    }
+    let half_exp: i64 = exp.to_i64() - 112i64
+    if half_exp >= 31i64 {
+        return sign | 0x7c00u16
+    }
+    if half_exp >= 1i64 {
+        let round_bits: u32 = mant & 0x1fffu32
+        let m10: u32 = mant >> 13u32
+        if round_bits > 0x1000u32 || (round_bits == 0x1000u32 && (m10 & 1u32) == 1u32) {
+            m10 = m10 + 1u32
+        }
+        let he: i64 = half_exp
+        if m10 >= 0x400u32 {
+            m10 = m10 >> 1u32
+            he = he + 1i64
+        }
+        if he >= 31i64 {
+            return sign | 0x7c00u16
+        }
+        let hbits: u16 = ((he.to_u32() << 10u32) | (m10 & 0x3ffu32)).to_u16()
+        return sign | hbits
+    }
+    let sh_i: i64 = 14i64 - half_exp
+    if sh_i >= 25i64 {
+        return sign
+    }
+    let sig: u64 = (0x0080_0000u32 | mant).to_u64()
+    let sh: u64 = sh_i.to_u64()
+    let q: u64 = sig >> sh
+    let mask: u64 = (1u64 << sh) - 1u64
+    let rem: u64 = sig & mask
+    let half: u64 = 1u64 << (sh - 1u64)
+    let m10: u64 = q
+    if rem > half || (rem == half && (m10 & 1u64) == 1u64) {
+        m10 = m10 + 1u64
+    }
+    sign | m10.to_u16()
+}
+
+pub fn f32_slice_to_le_bytes(xs: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(xs.len() * 4u64)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        push_f32_le(mut out, xs[i])
+        i = i + 1u64
+    }
+    return out
+}
+
+pub fn u32_slice_to_le_bytes(xs: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(xs.len() * 4u64)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        push_u32_le(mut out, xs[i])
+        i = i + 1u64
+    }
+    return out
+}
+
+pub fn f32_3_to_le_bytes(v: [f32; 3]) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        store_u32_le(mut out, i * 4u64, std.f32.to_bits(v[i]))
+        i = i + 1u64
+    }
+    return out
+}
+
+pub fn u32_3_to_le_bytes(v: [u32; 3]) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        store_u32_le(mut out, i * 4u64, v[i])
+        i = i + 1u64
+    }
+    return out
+}
+
+pub fn le_bytes_to_f32_vec(bs: [u8]) -> Vec<f32> {
+    let n: u64 = bs.len() / 4u64
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(load_f32_le(bs, i * 4u64))
+        i = i + 1u64
+    }
+    return out
+}
+
+pub fn le_bytes_to_u32_vec(bs: [u8]) -> Vec<u32> {
+    let n: u64 = bs.len() / 4u64
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(load_u32_le(bs, i * 4u64))
+        i = i + 1u64
+    }
+    return out
+}
+
+pub fn le_bytes_to_f32_3_vec(bs: [u8]) -> Vec<[f32; 3]> {
+    let n: u64 = bs.len() / 12u64
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = i * 12u64
+        let v: [f32; 3] = [
+            load_f32_le(bs, off),
+            load_f32_le(bs, off + 4u64),
+            load_f32_le(bs, off + 8u64),
+        ]
+        out.push(v)
+        i = i + 1u64
+    }
+    return out
+}
+
+pub fn le_bytes_to_u32_3_vec(bs: [u8]) -> Vec<[u32; 3]> {
+    let n: u64 = bs.len() / 12u64
+    let out: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = i * 12u64
+        let v: [u32; 3] = [
+            load_u32_le(bs, off),
+            load_u32_le(bs, off + 4u64),
+            load_u32_le(bs, off + 8u64),
+        ]
+        out.push(v)
+        i = i + 1u64
+    }
+    return out
+}

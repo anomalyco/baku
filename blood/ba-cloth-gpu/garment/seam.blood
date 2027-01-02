@@ -1,0 +1,637 @@
+namespace ba_cloth_gpu.garment
+
+// Sewing. An open seam draws its two edges together; once they meet, the cloth
+// is built anew with one row of vertices there (Assembly.sewn), so a closed
+// seam costs nothing, cannot open and bends like the cloth around it.
+
+/// Strain that the thread may put into the edges while the seam is closing.
+priv const sem_PULL: f32 = 0.005f32
+/// Width of cloth that goes along with a closing edge, m. The edge alone has no
+/// weight to speak of: moved by itself it would tear away from its panel.
+priv const sem_HEM: f32 = 0.1f32
+
+@derive(Copy)
+priv struct sem_Pair {
+    priv ids: [u32; 2]
+    /// 1 / mass that moves with each, 0 where held.
+    priv ease: [f32; 2]
+    priv start: f32
+    priv frames: f32
+    /// Largest pull, N.
+    priv force: f32
+}
+
+/// A vertex that takes a share of the motion of the closest seam vertex.
+@derive(Copy)
+priv struct sem_Follower {
+    priv id: u32
+    priv edge: u32
+    priv share: f32
+}
+
+@derive(Copy)
+priv struct sem_Edge {
+    priv a: u32
+    priv b: u32
+    priv length: f32
+}
+
+/// Min-heap key for Dijkstra over rest edges, mirroring Rust Reverse((bits, edge, i)).
+@derive(Copy)
+priv struct sem_Key {
+    priv bits: u32
+    priv edge: u32
+    priv i: u32
+}
+
+/// A seam pair with its row for a stable sort.
+@derive(Copy)
+priv struct sem_Sorted {
+    priv row: u32
+    priv idx: u64
+}
+
+/// One target buffer and byte offset for an eased rest shape.
+priv struct sem_Place {
+    priv buffer: GpuBuf
+    priv at: u64
+}
+
+/// The longer edge of a seam is drawn in as the seam closes, like cloth on a
+/// gathering thread. It would crumple into the other edge otherwise.
+priv struct sem_Easing {
+    priv start: f32
+    priv frames: f32
+    /// Rest shapes before and after.
+    priv corners: [[[f32; 2]; 3]; 2]
+    /// Shape gradients to rewrite.
+    priv places: Vec<sem_Place>
+}
+
+pub struct Seams {
+    priv close: graphics.dispatch.Kernel
+    priv carry: graphics.dispatch.Kernel
+    priv rows_buf: GpuBuf
+    priv pairs_buf: GpuBuf
+    priv followers_buf: GpuBuf
+    priv moves: GpuBuf
+    priv fps: f32
+    priv now_frame: f32
+    /// Pairs that share vertices are solved in one row, one after the other.
+    priv rows: u64
+    priv followers: u64
+    priv easings: Vec<sem_Easing>
+}
+
+priv fn sem_buf_copy(b: GpuBuf) -> GpuBuf {
+    GpuBuf {
+        name: b.name.clone()
+        bytes: b.bytes
+        gen: b.gen
+    }
+}
+
+/// Share of the gap that is left, as in the shader.
+priv fn sem_open(s: f32) -> f32 {
+    let t = 1.0f32 - std.f32.clamp(s, 0.0f32, 1.0f32)
+    t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+/// Rest corners with the same winding everywhere: a mirrored panel is seen from
+/// its other side.
+priv fn sem_upright(c: [[f32; 2]; 3]) -> [[f32; 2]; 3] {
+    let dx1 = c[1u64][0u64] - c[0u64][0u64]
+    let dy1 = c[1u64][1u64] - c[0u64][1u64]
+    let dx2 = c[2u64][0u64] - c[0u64][0u64]
+    let dy2 = c[2u64][1u64] - c[0u64][1u64]
+    let mirrored = dx1 * dy2 - dy1 * dx2 < 0.0f32
+    if mirrored {
+        return [
+            [-c[0u64][0u64], c[0u64][1u64]],
+            [-c[1u64][0u64], c[1u64][1u64]],
+            [-c[2u64][0u64], c[2u64][1u64]],
+        ]
+    }
+    c
+}
+
+/// Shape gradients of a triangle's second and third corners, 1/m.
+priv fn sem_gradients(c: [[f32; 2]; 3]) -> [f32; 4] {
+    let x0 = c[1u64][0u64] - c[0u64][0u64]
+    let x1 = c[1u64][1u64] - c[0u64][1u64]
+    let y0 = c[2u64][0u64] - c[0u64][0u64]
+    let y1 = c[2u64][1u64] - c[0u64][1u64]
+    let det = x0 * y1 - y0 * x1
+    [
+        y1 / det,
+        -y0 / det,
+        -x1 / det,
+        x0 / det,
+    ]
+}
+
+priv fn sem_key_less(a: sem_Key, b: sem_Key) -> bool {
+    if a.bits != b.bits {
+        return a.bits < b.bits
+    }
+    if a.edge != b.edge {
+        return a.edge < b.edge
+    }
+    a.i < b.i
+}
+
+priv fn sem_heap_push(mut heap: Vec<sem_Key>, key: sem_Key) {
+    heap.push(key)
+    let idx = heap.len() - 1u64
+    while idx > 0u64 {
+        let parent = (idx - 1u64) / 2u64
+        if !sem_key_less(heap[idx], heap[parent]) {
+            break
+        }
+        let tmp = heap[parent]
+        heap[parent] = heap[idx]
+        heap[idx] = tmp
+        idx = parent
+    }
+}
+
+priv fn sem_heap_pop(mut heap: Vec<sem_Key>) -> Option<sem_Key> {
+    if heap.len() == 0u64 {
+        return .None
+    }
+    let top = heap[0u64]
+    let last = heap.pop() ?? top
+    if heap.len() == 0u64 {
+        return .Some(top)
+    }
+    heap[0u64] = last
+    let idx = 0u64
+    while true {
+        let left = idx * 2u64 + 1u64
+        if left >= heap.len() {
+            break
+        }
+        let right = left + 1u64
+        let small = left
+        if right < heap.len() && sem_key_less(heap[right], heap[left]) {
+            small = right
+        }
+        if !sem_key_less(heap[small], heap[idx]) {
+            break
+        }
+        let tmp = heap[idx]
+        heap[idx] = heap[small]
+        heap[small] = tmp
+        idx = small
+    }
+    .Some(top)
+}
+
+priv fn sem_edge_cmp(x: sem_Edge, y: sem_Edge) -> std.Ordering {
+    if x.a < y.a {
+        return std.Ordering.Less
+    }
+    if x.a > y.a {
+        return std.Ordering.Greater
+    }
+    if x.b < y.b {
+        return std.Ordering.Less
+    }
+    if x.b > y.b {
+        return std.Ordering.Greater
+    }
+    ba_cloth_gpu.f32_cmp(x.length, y.length)
+}
+
+priv fn sem_sorted_cmp(x: sem_Sorted, y: sem_Sorted) -> std.Ordering {
+    if x.row < y.row {
+        return std.Ordering.Less
+    }
+    if x.row > y.row {
+        return std.Ordering.Greater
+    }
+    if x.idx < y.idx {
+        return std.Ordering.Less
+    }
+    if x.idx > y.idx {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+/// Every free vertex within sem_HEM of an open seam, along the cloth.
+priv fn sem_hems(cloth: Assembly) -> Vec<sem_Follower> {
+    let n = cloth.positions.len()
+    let triangles = std.num.min<u64>(cloth.triangles.len(), cloth.corners.len())
+    let edges = Vec.with_capacity<sem_Edge>(triangles * 6u64)
+    for ti in 0u64..triangles {
+        let face = cloth.triangles[ti]
+        let flat = cloth.corners[ti]
+        for k in 0u64..3u64 {
+            let m = (k + 1u64) % 3u64
+            let length = ba_cloth_gpu.v2_dist(flat[k], flat[m])
+            edges.push(sem_Edge { a: face[k], b: face[m], length: length })
+            edges.push(sem_Edge { a: face[m], b: face[k], length: length })
+        }
+    }
+    edges.sort_by { x, y => sem_edge_cmp(x, y) }
+    let start = Vec.filled<u64>(n + 1u64, 0u64)
+    for ei in 0u64..edges.len() {
+        let a = edges[ei].a.to_u64()
+        start[a + 1u64] = start[a + 1u64] + 1u64
+    }
+    for i in 0u64..n {
+        start[i + 1u64] = start[i + 1u64] + start[i]
+    }
+    let closest_d = Vec.filled<f32>(n, std.f32.INFINITY)
+    let closest_edge = Vec.filled<u32>(n, std.u32.MAX)
+    let heap = Vec.new<sem_Key>()
+    for si in 0u64..cloth.seams.len() {
+        let s = cloth.seams[si]
+        for j in 0u64..2u64 {
+            let i = s.ids[j]
+            let iu = i.to_u64()
+            closest_d[iu] = 0.0f32
+            closest_edge[iu] = i
+            sem_heap_push(mut heap, sem_Key { bits: 0u32, edge: i, i: i })
+        }
+    }
+    while heap.len() > 0u64 {
+        let .Some(key) = sem_heap_pop(mut heap) else {
+            break
+        }
+        let d = std.f32.from_bits(key.bits)
+        let i = key.i
+        let iu = i.to_u64()
+        if closest_d[iu] != d || closest_edge[iu] != key.edge {
+            continue
+        }
+        let from = start[iu]
+        let to = start[iu + 1u64]
+        let ei = from
+        while ei < to {
+            let e = edges[ei]
+            let j = e.b
+            let ju = j.to_u64()
+            let through = d + e.length
+            if through < sem_HEM && through < closest_d[ju] {
+                closest_d[ju] = through
+                closest_edge[ju] = key.edge
+                sem_heap_push(
+                    mut heap,
+                    sem_Key {
+                        bits: std.f32.to_bits(through)
+                        edge: key.edge
+                        i: j
+                    },
+                )
+            }
+            ei = ei + 1u64
+        }
+    }
+    let out = Vec.with_capacity<sem_Follower>(n)
+    for i in 0u64..n {
+        let edge = closest_edge[i]
+        if edge == std.u32.MAX {
+            continue
+        }
+        if !(cloth.pins[i] < 1.0f32) {
+            continue
+        }
+        let d = closest_d[i]
+        let t = 1.0f32 - d / sem_HEM
+        out.push(sem_Follower {
+            id: i.to_u32()
+            edge: edge
+            share: t * t * (3.0f32 - 2.0f32 * t)
+        })
+    }
+    out
+}
+
+/// Frames a seam takes; one that is sewn later in the film needs at least one.
+priv fn sem_frames(seam: SeamPair) -> u32 {
+    if seam.frames > 1u32 {
+        seam.frames
+    } else {
+        1u32
+    }
+}
+
+/// closed with the pairs that have met by the end of frame, if any has. They
+/// have to be as good as together: a jump over the thickness of the cloth could
+/// take them through some of it.
+priv fn sem_met(
+    seams: [SeamPair],
+    closed: [bool],
+    frame: u32,
+    points: [[f32; 4]],
+) -> Option<Vec<bool>> {
+    let next = closed.to_vec()
+    for si in 0u64..seams.len() {
+        let s = seams[si]
+        let pa = points[s.ids[0u64].to_u64()]
+        let pb = points[s.ids[1u64].to_u64()]
+        let a = [pa[0u64], pa[1u64], pa[2u64]]
+        let b = [pb[0u64], pb[1u64], pb[2u64]]
+        let late = frame.to_u64() >= s.start_frame.to_u64() + sem_frames(s).to_u64()
+        let value = late && ba_cloth_gpu.v3_dist(a, b) <= s.reach
+        next[s.index.to_u64()] = value
+    }
+    let same = next.len() == closed.len()
+    if same {
+        for i in 0u64..next.len() {
+            if next[i] != closed[i] {
+                same = false
+                break
+            }
+        }
+    }
+    if !same {
+        .Some(next)
+    } else {
+        .None
+    }
+}
+
+priv fn sem_ensure_close(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.seam.close"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_seam_close(),
+        ba_cloth_gpu.garment.PW_SEAM_CLOSE,
+        ba_cloth_gpu.MSL_SEAM_CLOSE,
+        ba_cloth_gpu.SPV_SEAM_CLOSE_B64,
+    )?
+}
+
+priv fn sem_ensure_carry(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.seam.carry"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_seam_carry(),
+        ba_cloth_gpu.garment.PW_SEAM_CARRY,
+        ba_cloth_gpu.MSL_SEAM_CARRY,
+        ba_cloth_gpu.SPV_SEAM_CARRY_B64,
+    )?
+}
+
+priv fn sem_force(cloth: Assembly, fabric: [u32], i: u32) -> f32 {
+    let iu = i.to_u64()
+    let mi = fabric[iu].to_u64()
+    let kg_m2 = cloth.materials[mi].kg_m2
+    let stretch0 = cloth.materials[mi].stretch[0u64]
+    let stretch1 = cloth.materials[mi].stretch[1u64]
+    // A vertex on an edge owns half a square of the mesh.
+    let width = std.f32.sqrt(2.0f32 / (cloth.inverse_mass[iu] * kg_m2))
+    sem_PULL * std.f32.min(stretch0, stretch1) * width
+}
+
+priv fn sem_push_pair(mut out: Vec<u32>, p: sem_Pair) {
+    out.push(p.ids[0u64])
+    out.push(p.ids[1u64])
+    out.push(std.f32.to_bits(p.ease[0u64]))
+    out.push(std.f32.to_bits(p.ease[1u64]))
+    out.push(std.f32.to_bits(p.start))
+    out.push(std.f32.to_bits(p.frames))
+    out.push(std.f32.to_bits(p.force))
+}
+
+priv fn sem_new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    core: Core,
+    config: Config,
+    cloth: Assembly,
+    slopes: [Slopes],
+) -> Seams needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let close = sem_ensure_close(mut cache, mut runner)?
+    let carry = sem_ensure_carry(mut cache, mut runner)?
+    let n = cloth.positions.len()
+    let fabric = Vec.filled<u32>(n, 0u32)
+    let nt = std.num.min<u64>(cloth.triangles.len(), cloth.triangle_material.len())
+    for ti in 0u64..nt {
+        let face = cloth.triangles[ti]
+        let material = cloth.triangle_material[ti]
+        for ci in 0u64..3u64 {
+            fabric[face[ci].to_u64()] = material
+        }
+    }
+    let pair_ids = Vec.with_capacity<[u32; 2]>(cloth.seams.len())
+    for si in 0u64..cloth.seams.len() {
+        pair_ids.push(cloth.seams[si].ids)
+    }
+    let joined = join(n, pair_ids.view_of())
+    let row_of = joined.0
+    let order = Vec.with_capacity<sem_Sorted>(cloth.seams.len())
+    for si in 0u64..cloth.seams.len() {
+        let s = cloth.seams[si]
+        order.push(sem_Sorted {
+            row: row_of[s.ids[0u64].to_u64()]
+            idx: si
+        })
+    }
+    order.sort_by { x, y => sem_sorted_cmp(x, y) }
+    let followers = sem_hems(cloth)
+    let carried = Vec.filled<f32>(n, 0.0f32)
+    for fi in 0u64..followers.len() {
+        let f = followers[fi]
+        let edge = f.edge.to_u64()
+        carried[edge] = carried[edge] + f.share / cloth.inverse_mass[f.id.to_u64()]
+    }
+    let rows_words = Vec.with_capacity<u32>(order.len() * 2u64)
+    let pairs_words = Vec.with_capacity<u32>(order.len() * 7u64)
+    let have_last = false
+    let last_row = 0u32
+    for k in 0u64..order.len() {
+        let row = order[k].row
+        if !have_last || row != last_row {
+            rows_words.push(k.to_u32())
+            rows_words.push(0u32)
+            have_last = true
+            last_row = row
+        }
+        let last_at = rows_words.len() - 1u64
+        rows_words[last_at] = rows_words[last_at] + 1u32
+        let seam = cloth.seams[order[k].idx]
+        let a = seam.ids[0u64]
+        let b = seam.ids[1u64]
+        let ease_a = if cloth.pins[a.to_u64()] == 1.0f32 {
+            0.0f32
+        } else {
+            1.0f32 / carried[a.to_u64()]
+        }
+        let ease_b = if cloth.pins[b.to_u64()] == 1.0f32 {
+            0.0f32
+        } else {
+            1.0f32 / carried[b.to_u64()]
+        }
+        let fa = sem_force(cloth, fabric.view_of(), a)
+        let fb = sem_force(cloth, fabric.view_of(), b)
+        sem_push_pair(
+            mut pairs_words,
+            sem_Pair {
+                ids: seam.ids
+                ease: [ease_a, ease_b]
+                start: seam.start_frame.to_f32()
+                frames: sem_frames(seam).to_f32()
+                force: std.f32.min(fa, fb)
+            },
+        )
+    }
+    let rows_count = rows_words.len() / 2u64
+    let followers_words = Vec.with_capacity<u32>(followers.len() * 3u64)
+    for fi in 0u64..followers.len() {
+        let f = followers[fi]
+        followers_words.push(f.id)
+        followers_words.push(f.edge)
+        followers_words.push(std.f32.to_bits(f.share))
+    }
+    let rows_buf = gb_upload(mut runner, core.scope, "seam.rows", rows_words.view_of())
+    let pairs_buf = gb_upload(mut runner, core.scope, "seam.pairs", pairs_words.view_of())
+    let followers_buf = gb_upload(
+        mut runner,
+        core.scope,
+        "seam.followers",
+        followers_words.view_of(),
+    )
+    let moves = gb_zero(mut runner, core.scope, "seam.moves", core.vertices * 32u64)
+    let easings = Vec.with_capacity<sem_Easing>(cloth.eases.len())
+    for ei in 0u64..cloth.eases.len() {
+        let e = cloth.eases[ei]
+        let t = e.triangle.to_u64()
+        let places = Vec.with_capacity<sem_Place>(slopes.len())
+        for si in 0u64..slopes.len() {
+            places.push(sem_Place {
+                buffer: sem_buf_copy(slopes[si].buffer)
+                at: slopes[si].at[t]
+            })
+        }
+        easings.push(sem_Easing {
+            start: e.start_frame.to_f32()
+            frames: e.frames.to_f32()
+            corners: [sem_upright(cloth.corners[t]), sem_upright(e.corners)]
+            places: places
+        })
+    }
+    Seams {
+        close: close
+        carry: carry
+        rows_buf: rows_buf
+        pairs_buf: pairs_buf
+        followers_buf: followers_buf
+        moves: moves
+        fps: config.fps
+        now_frame: 0.0f32
+        rows: rows_count
+        followers: followers.len()
+        easings: easings
+    }
+}
+
+priv fn sem_begin_frame(
+    mut s: Seams,
+    mut runner: graphics.dispatch.gpu.Runner,
+    _core: Core,
+    _frame: Frame,
+    _dt: f32,
+    seconds: f32,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let now_frame = std.f32.round(seconds * s.fps)
+    s.now_frame = now_frame
+    for ei in 0u64..s.easings.len() {
+        let start = s.easings[ei].start
+        let frames = s.easings[ei].frames
+        let phase = (now_frame + 1.0f32 - start) / frames
+        if phase > 0.0f32 {
+            let from = s.easings[ei].corners[0u64]
+            let to = s.easings[ei].corners[1u64]
+            let o = sem_open(phase)
+            let rest = [
+                ba_cloth_gpu.v2_lerp(to[0u64], from[0u64], o),
+                ba_cloth_gpu.v2_lerp(to[1u64], from[1u64], o),
+                ba_cloth_gpu.v2_lerp(to[2u64], from[2u64], o),
+            ]
+            let slope = sem_gradients(rest)
+            let slope_words: Vec<u32> = [
+                std.f32.to_bits(slope[0u64]),
+                std.f32.to_bits(slope[1u64]),
+                std.f32.to_bits(slope[2u64]),
+                std.f32.to_bits(slope[3u64]),
+            ]
+            for pi in 0u64..s.easings[ei].places.len() {
+                let buf = sem_buf_copy(s.easings[ei].places[pi].buffer)
+                let at = s.easings[ei].places[pi].at
+                gb_write_range(mut runner, buf, at, slope_words.view_of())?
+            }
+        }
+    }
+}
+
+priv fn sem_slots(
+    s: Seams,
+    mut list: graphics.dispatch.List,
+    core: Core,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots = core_slots(mut list, core)
+    let rows_id = gb_id(mut list, s.rows_buf)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, rows_id))
+    let pairs_id = gb_id(mut list, s.pairs_buf)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, pairs_id))
+    let followers_id = gb_id(mut list, s.followers_buf)
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, followers_id))
+    let moves_id = gb_id(mut list, s.moves)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, moves_id))
+    slots
+}
+
+priv fn sem_encode(
+    s: Seams,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+) fails { ba_cloth_gpu.Error } {
+    if s.rows == 0u64 {
+        return
+    }
+    let slots = sem_slots(s, mut list, core)
+    let extra: Vec<u32> = [
+        std.f32.to_bits(s.now_frame),
+        s.rows.to_u32(),
+        s.followers.to_u32(),
+        0u32,
+    ]
+    let params = tick_params(tick, extra.view_of())
+    g_dispatch(
+        mut list,
+        s.close,
+        s.rows,
+        64u32,
+        params.view_of(),
+        slots.view_of(),
+    )?
+    g_dispatch(
+        mut list,
+        s.carry,
+        s.followers,
+        64u32,
+        params.view_of(),
+        slots.view_of(),
+    )?
+}

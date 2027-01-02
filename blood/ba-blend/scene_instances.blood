@@ -1,0 +1,634 @@
+namespace ba_blend
+
+// Resolve Empty collection instances, including nested Empties and collections.
+//
+// Blender expands an Empty with OB_DUPLICOLLECTION and an instance_collection
+// pointer into transformed copies of every object reachable from that collection.
+// Direct members precede child collections; an object listed more than once in
+// the same collection tree appears once. Collection instance_offset is applied
+// in the Empty's local space before the Empty's world transform. Nested Empties
+// compose their collection transform with the enclosing collection transform.
+// Collection members stored in linked libraries are resolved through the same
+// SDNA address/override graph as other linked IDs.
+
+/// Collection flags from Collection.flag.
+pub const COLLECTION_HIDE_VIEWPORT: i64 = 1i64
+pub const COLLECTION_HIDE_SELECT: i64 = 2i64
+pub const COLLECTION_HIDE_RENDER: i64 = 8i64
+
+/// Object.transflag bit enabling collection instancing.
+pub const OB_DUPLICOLLECTION: i16 = 256i16
+
+/// Resource bounds for malformed or pathologically nested instance graphs.
+@derive(Copy, Eq, Show)
+pub struct InstanceLimits {
+    /// Maximum nesting of Empty collection instances (Blender MAX_DUPLI_RECUR).
+    pub max_depth: u64,
+    /// Maximum emitted instance records.
+    pub max_instances: u64,
+    /// Maximum collection links and objects inspected during expansion.
+    pub max_work: u64,
+}
+
+pub fn InstanceLimits.default() -> InstanceLimits {
+    return InstanceLimits {
+        max_depth: 8u64,
+        max_instances: std.u64.MAX,
+        max_work: std.u64.MAX,
+    }
+}
+
+/// Typed Collection record (GR ID).
+pub struct Collection {
+    pub old: u64,
+    pub name: str,
+    pub flag: i64,
+    /// Instance origin offset in file coordinates.
+    pub instance_offset: [f32; 3],
+}
+
+pub fn Collection.from_value(v: Value) -> Collection {
+    let field_name = if v.field("instance_offset") is .Some(_) { "instance_offset" } else { "dupli_ofs" }
+    let offset = v.floats3(field_name)
+    let offset_ok = std.f32.is_finite(offset[0u64]) && std.f32.is_finite(offset[1u64]) && std.f32.is_finite(offset[2u64])
+    let instance_offset: [f32; 3] = if offset_ok { offset } else { [0.0f32, 0.0f32, 0.0f32] }
+    return Collection {
+        old: v.old,
+        name: v.id_name(),
+        flag: v.int("flag"),
+        instance_offset: instance_offset,
+    }
+}
+
+pub fn Collection.hide_viewport(c: Collection) -> bool {
+    return (c.flag & COLLECTION_HIDE_VIEWPORT) != 0i64
+}
+
+pub fn Collection.hide_render(c: Collection) -> bool {
+    return (c.flag & COLLECTION_HIDE_RENDER) != 0i64
+}
+
+pub fn Collection.hide_select(c: Collection) -> bool {
+    return (c.flag & COLLECTION_HIDE_SELECT) != 0i64
+}
+
+/// One resolved object instance produced by an Empty collection instance.
+pub struct Instance {
+    /// Authored object metadata; matrix_world is replaced by matrix.
+    pub object: Object,
+    /// Complete world transform, including every enclosing Empty and collection offset.
+    pub matrix: [[f32; 4]; 4],
+    /// Stable address path: each Empty/collection step followed by the object address.
+    /// Distinct instances of one source object have distinct paths.
+    pub path: Vec<u64>,
+    /// File ordinal for each entry in path.
+    pub path_files: Vec<u64>,
+    /// Visibility after combining the source object, collection flags and enclosing Empties.
+    pub visibility: Visibility,
+    /// Index of the linked blend file that defines the source object (0 = root).
+    pub file: u64,
+    /// Collection-cache positions from the root Empty to the member, one per level.
+    pub indices: Vec<u32>,
+}
+
+/// The source object address these copies came from.
+pub fn Instance.object_old(ins: Instance) -> u64 {
+    return ins.object.old
+}
+
+priv fn ins_translate_neg(offset: [f32; 3]) -> [[f32; 4]; 4] {
+    let m = mat4_identity()
+    m[3u64][0u64] = -offset[0u64]
+    m[3u64][1u64] = -offset[1u64]
+    m[3u64][2u64] = -offset[2u64]
+    return m
+}
+
+/// File-backed collection view. The root stays borrowed; linked files
+/// reuse the same confined loader and decompression budget as rig imports.
+pub struct LinkedFiles {
+    pub graph: Option<LinkedGraph>,
+    pub files: Vec<BlendOwned>,
+}
+
+/// Borrow a document by its graph ordinal.
+pub fn LinkedFiles.blend(f: LinkedFiles, root: Blend, index: u64) -> Option<Blend> from { f, root } {
+    if index == 0u64 {
+        return .Some(root)
+    }
+    if index >= f.files.len() {
+        return .None
+    }
+    return .Some(BlendOwned.as_view(f.files[index]))
+}
+
+/// Only ID placeholders cross a file boundary. Keep a local library
+/// override's own evaluated properties and mesh bindings.
+pub fn LinkedFiles.resolve(f: LinkedFiles, root: Blend, file: u64, old: u64) -> Option<(u64, u64)> {
+    if old == 0u64 {
+        return .None
+    }
+    let .Some(b) = LinkedFiles.blend(f, root, file) else {
+        return .None
+    }
+    let .Some(value) = Blend.get(b, old) else {
+        return .None
+    }
+    if value.ty != "ID" {
+        return .Some((file, old))
+    }
+    let .Some(g) = f.graph else {
+        return .None
+    }
+    let .Some(info) = LinkedGraph.id(g, file, old) else {
+        return .None
+    }
+    let .Some(loc) = info.original else {
+        return .None
+    }
+    return .Some((loc.file, loc.old))
+}
+
+/// Lexically resolved path of a graph file, relative to the root document directory.
+pub fn LinkedFiles.path(f: LinkedFiles, index: u64) -> Option<str> {
+    let .Some(g) = f.graph else {
+        return .None
+    }
+    let .Some(lf) = LinkedGraph.file(g, index) else {
+        return .None
+    }
+    return .Some(lf.path.clone())
+}
+
+/// Number of documents in this view (root plus loaded libraries).
+pub fn LinkedFiles.document_count(f: LinkedFiles) -> u64 {
+    let .Some(_) = f.graph else {
+        return 1u64
+    }
+    if f.files.len() == 0u64 {
+        return 1u64
+    }
+    return f.files.len()
+}
+
+@derive(Copy, Eq, Show)
+priv struct ins_Member {
+    file: u64,
+    old: u64,
+    hidden_render: bool,
+    hidden_viewport: bool,
+    hidden_select: bool,
+}
+
+priv fn ins_member_merge(m: ins_Member, hidden_render: bool, hidden_viewport: bool, hidden_select: bool) -> ins_Member {
+    return ins_Member {
+        file: m.file,
+        old: m.old,
+        hidden_render: m.hidden_render && hidden_render,
+        hidden_viewport: m.hidden_viewport && hidden_viewport,
+        hidden_select: m.hidden_select && hidden_select,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ins_FileKey {
+    file: u64,
+    old: u64,
+}
+
+@derive(Copy)
+priv enum ins_Task {
+    Enter { file: u64, old: u64, hidden_render: bool, hidden_viewport: bool, hidden_select: bool },
+    Exit { file: u64, old: u64 },
+}
+
+priv fn ins_collect_order(root: Blend, f: LinkedFiles, file: u64, old: u64, mut budget: u64) -> Result<(Vec<ins_Member>, u64), BlendError> {
+    let tasks: Vec<ins_Task> = Vec.new<ins_Task>()
+    tasks.push(ins_Task.Enter {
+        file: file,
+        old: old,
+        hidden_render: false,
+        hidden_viewport: false,
+        hidden_select: false,
+    })
+    let order: Vec<ins_Member> = Vec.new<ins_Member>()
+    let index: Map<ins_FileKey, u64> = Map.new<ins_FileKey, u64>()
+    let path: Set<ins_FileKey> = Set.new<ins_FileKey>()
+    while tasks.len() > 0u64 {
+        let task = try {
+            tasks.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        match task {
+            ins_Task.Exit { file: ef, old: eo } => {
+                path.remove(ins_FileKey { file: ef, old: eo })
+            }
+            ins_Task.Enter { file: tf, old: to, hidden_render: hr0, hidden_viewport: hv0, hidden_select: hs0 } => {
+                let key = ins_FileKey { file: tf, old: to }
+                if to == 0u64 || path.contains(key) {
+                    continue
+                }
+                path.insert(key)
+                let .Some(cb) = LinkedFiles.blend(f, root, tf) else {
+                    path.remove(key)
+                    continue
+                }
+                let .Some(cv) = Blend.get(cb, to) else {
+                    path.remove(key)
+                    continue
+                }
+                if cv.ty != "Collection" {
+                    path.remove(key)
+                    continue
+                }
+                let collection = cv
+                let flag = collection.int("flag")
+                let hidden_render = hr0 || (flag & COLLECTION_HIDE_RENDER) != 0i64
+                let hidden_viewport = hv0 || (flag & COLLECTION_HIDE_VIEWPORT) != 0i64
+                let hidden_select = hs0 || (flag & COLLECTION_HIDE_SELECT) != 0i64
+
+                let links = collection.list("gobject")
+                let li = 0u64
+                while li < links.len() {
+                    if budget == 0u64 {
+                        return .Err(err_invalid("collection instance work limit exceeded"))
+                    }
+                    budget -= 1u64
+                    let link = links[li]
+                    li += 1u64
+                    if link.ty != "CollectionObject" {
+                        continue
+                    }
+                    let object = link.ptr("ob")
+                    if object == 0u64 {
+                        continue
+                    }
+                    let resolved_opt = LinkedFiles.resolve(f, root, tf, object)
+                    let .Some(resolved) = resolved_opt else {
+                        continue
+                    }
+                    let rk = ins_FileKey { file: resolved.0, old: resolved.1 }
+                    let existing = index.lookup(rk)
+                    if existing is .Some(oi) {
+                        let old_m = order.get_cloned(oi) ?? ins_Member {
+                            file: rk.file,
+                            old: rk.old,
+                            hidden_render: hidden_render,
+                            hidden_viewport: hidden_viewport,
+                            hidden_select: hidden_select,
+                        }
+                        order[oi] = ins_member_merge(old_m, hidden_render, hidden_viewport, hidden_select)
+                    } else {
+                        index.insert(rk, order.len())
+                        order.push(ins_Member {
+                            file: rk.file,
+                            old: rk.old,
+                            hidden_render: hidden_render,
+                            hidden_viewport: hidden_viewport,
+                            hidden_select: hidden_select,
+                        })
+                    }
+                }
+
+                let children: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+                let clinks = collection.list("children")
+                let ci = 0u64
+                while ci < clinks.len() {
+                    if budget == 0u64 {
+                        return .Err(err_invalid("collection instance work limit exceeded"))
+                    }
+                    budget -= 1u64
+                    let link = clinks[ci]
+                    ci += 1u64
+                    if link.ty != "CollectionChild" {
+                        continue
+                    }
+                    let child = link.ptr("collection")
+                    if child != 0u64 {
+                        if LinkedFiles.resolve(f, root, tf, child) is .Some(child_res) {
+                            children.push(child_res)
+                        }
+                    }
+                }
+                tasks.push(ins_Task.Exit { file: tf, old: to })
+                let cidx = children.len()
+                while cidx > 0u64 {
+                    cidx -= 1u64
+                    let child = children[cidx]
+                    tasks.push(ins_Task.Enter {
+                        file: child.0,
+                        old: child.1,
+                        hidden_render: hidden_render,
+                        hidden_viewport: hidden_viewport,
+                        hidden_select: hidden_select,
+                    })
+                }
+            }
+        }
+    }
+    return .Ok((order, budget))
+}
+
+priv struct ins_Walk {
+    path: Vec<u64>,
+    indices: Vec<u32>,
+}
+
+priv struct ins_Resolver {
+    objects: Map<ins_FileKey, Object>,
+    mode: InstanceMode,
+    limits: InstanceLimits,
+    work: u64,
+    instances: Vec<Instance>,
+}
+
+priv fn ins_stack_contains(stack: Vec<(u64, u64)>, file: u64, old: u64) -> bool {
+    let i = 0u64
+    while i < stack.len() {
+        let pair = stack[i]
+        if pair.0 == file && pair.1 == old {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn ins_object_at(root: Blend, f: LinkedFiles, mut r: ins_Resolver, file: u64, old: u64) -> Option<Object> {
+    let key = ins_FileKey { file: file, old: old }
+    let cached = r.objects.lookup(key)
+    if cached is .Some(o) {
+        return .Some(o)
+    }
+    if file == 0u64 {
+        return .None
+    }
+    let .Some(b) = LinkedFiles.blend(f, root, file) else {
+        return .None
+    }
+    let .Some(object) = Blend.object(b, old) else {
+        return .None
+    }
+    let copy = object.clone()
+    r.objects.insert(key, move copy)
+    return .Some(object)
+}
+
+priv fn ins_tick_work(mut r: ins_Resolver) -> Result<(), BlendError> {
+    if r.work == 0u64 {
+        return .Err(err_invalid("collection instance work limit exceeded"))
+    }
+    r.work -= 1u64
+    return .Ok(())
+}
+
+priv fn ins_push(mut r: ins_Resolver, object: Object, file: u64, matrix: [[f32; 4]; 4], move path: Vec<u64>, move path_files: Vec<u64>, visibility: Visibility, move indices: Vec<u32>) -> Result<(), BlendError> {
+    if r.instances.len() >= r.limits.max_instances {
+        return .Err(err_invalid("collection instance count limit exceeded"))
+    }
+    let metas = object.material_slots.len()
+    let metam = object.modifiers.len()
+    let .Some(meta) = bl_checked_add(metas, metam) else {
+        return .Err(err_invalid("instance metadata limit"))
+    }
+    if r.work < meta {
+        return .Err(err_invalid("instance metadata limit"))
+    }
+    r.work -= meta
+    let out_obj = object.clone()
+    out_obj.matrix_world = matrix
+    out_obj.visibility = visibility
+    out_obj.hide_viewport = visibility.hide_viewport
+    out_obj.hide_select = visibility.hide_select
+    out_obj.hide_render = visibility.hide_render
+    out_obj.hide_camera = visibility.hide_camera
+    out_obj.holdout = visibility.holdout
+    out_obj.shadow_catcher = visibility.shadow_catcher
+    out_obj.visible = visibility.viewport() && visibility.render()
+    let inst = Instance {
+        object: out_obj,
+        matrix: matrix,
+        path: path,
+        path_files: path_files,
+        visibility: visibility,
+        file: file,
+        indices: indices,
+    }
+    r.instances.push(move inst)
+    return .Ok(())
+}
+
+priv fn ins_visible(mode: InstanceMode, member: ins_Member, object: Object) -> bool {
+    match mode {
+        .Render => return !member.hidden_render && !object.hide_render,
+        .Viewport => return !member.hidden_viewport && !object.hide_viewport,
+    }
+}
+
+priv fn ins_effective_visibility(object: Object, member: ins_Member, inherited: Visibility) -> Visibility {
+    let v = object.visibility
+    v.hide_viewport = v.hide_viewport || inherited.hide_viewport || member.hidden_viewport
+    v.hide_select = v.hide_select || inherited.hide_select || member.hidden_select
+    v.hide_render = v.hide_render || inherited.hide_render || member.hidden_render
+    v.hide_camera = v.hide_camera || inherited.hide_camera
+    v.hide_diffuse = v.hide_diffuse || inherited.hide_diffuse
+    v.hide_glossy = v.hide_glossy || inherited.hide_glossy
+    v.hide_transmission = v.hide_transmission || inherited.hide_transmission
+    v.hide_volume_scatter = v.hide_volume_scatter || inherited.hide_volume_scatter
+    v.hide_shadow = v.hide_shadow || inherited.hide_shadow
+    v.holdout = v.holdout || inherited.holdout
+    v.shadow_catcher = v.shadow_catcher || inherited.shadow_catcher
+    v.hide_probe_volume = v.hide_probe_volume || inherited.hide_probe_volume
+    v.hide_probe_cubemap = v.hide_probe_cubemap || inherited.hide_probe_cubemap
+    v.hide_probe_planar = v.hide_probe_planar || inherited.hide_probe_planar
+    v.hide_surface_pick = v.hide_surface_pick || inherited.hide_surface_pick
+    v.hide_raycast = v.hide_raycast || inherited.hide_raycast
+    return v
+}
+
+priv fn ins_expand_empty(root: Blend, f: LinkedFiles, mut r: ins_Resolver, empty: Object, file: u64, prefix: [[f32; 4]; 4], mut walk: ins_Walk, mut stack: Vec<(u64, u64)>, inherited: Visibility) -> Result<(), BlendError> {
+    if !Object.is_collection_instance(empty) || ins_stack_contains(stack, file, empty.old) {
+        return .Ok(())
+    }
+    if stack.len() >= r.limits.max_depth {
+        return .Ok(())
+    }
+    let collection_raw = empty.instance_collection
+    let .Some(cres) = LinkedFiles.resolve(f, root, file, collection_raw) else {
+        return .Ok(())
+    }
+    let collection_file = cres.0
+    let collection_old = cres.1
+    let collection_found = false
+    let collection = Collection { old: 0u64, name: "", flag: 0i64, instance_offset: [0.0f32, 0.0f32, 0.0f32] }
+    let .Some(cb) = LinkedFiles.blend(f, root, collection_file) else {
+        return .Ok(())
+    }
+    let .Some(cv) = Blend.get(cb, collection_old) else {
+        return .Ok(())
+    }
+    if cv.ty == "Collection" {
+        collection = Collection.from_value(cv)
+        collection_found = true
+    }
+    if !collection_found {
+        return .Ok(())
+    }
+    let offset = ins_translate_neg(collection.instance_offset)
+    let inner = mat4_mul(offset, empty.matrix_world)
+    let space = mat4_mul(inner, prefix)
+
+    let reader = ins_collect_order(root, f, collection_file, collection_old, mut r.work)?
+    let order = reader.0
+    r.work = reader.1
+
+    stack.push((file, empty.old))
+    let path_base_len = walk.path.len()
+    walk.path.push(empty.old)
+    walk.path.push(collection_raw)
+    let member_index = 0u64
+    while member_index < order.len() {
+        ins_tick_work(mut r)?
+        let member = order[member_index]
+        let member_pos = member_index
+        member_index += 1u64
+        let source_opt = ins_object_at(root, f, mut r, member.file, member.old)
+        let .Some(source) = source_opt else {
+            continue
+        }
+        if !ins_visible(r.mode, member, source) {
+            continue
+        }
+        if member.file == file && member.old == empty.old {
+            continue
+        }
+        let visibility = ins_effective_visibility(source, member, inherited)
+        let matrix = mat4_mul(source.matrix_world, space)
+        let instance_path = walk.path.clone()
+        instance_path.push(source.old)
+        let path_files: Vec<u64> = Vec.with_capacity<u64>(stack.len() * 2u64 + 1u64)
+        let si = 0u64
+        while si < stack.len() {
+            let pair = stack[si]
+            path_files.push(pair.0)
+            path_files.push(pair.0)
+            si += 1u64
+        }
+        path_files.push(member.file)
+        let index = if member_pos > 4294967295u64 { std.u32.MAX } else { member_pos.to_u32() }
+        let indices_before = walk.indices.len()
+        walk.indices.push(index)
+        let indices_snapshot = walk.indices.clone()
+        let source_copy = source.clone()
+        ins_push(mut r, source_copy, member.file, matrix, move instance_path, move path_files, visibility, move indices_snapshot)?
+        if Object.is_collection_instance(source) {
+            let source_copy2 = source.clone()
+            ins_expand_empty(root, f, mut r, source_copy2, member.file, space, mut walk, mut stack, visibility)?
+        }
+        walk.indices.truncate(indices_before)
+    }
+    walk.path.truncate(path_base_len)
+    stack.truncate(stack.len() - 1u64)
+    return .Ok(())
+}
+
+priv fn ins_root_hidden(mode: InstanceMode, object: Object) -> bool {
+    match mode {
+        .Render => return object.hide_render,
+        .Viewport => return object.hide_viewport,
+    }
+}
+
+priv fn ins_resolve_all(root: Blend, f: LinkedFiles, objects: [Object], roots: Set<u64>, mode: InstanceMode, limits: InstanceLimits) -> Result<Vec<Instance>, BlendError> {
+    let objects_map: Map<ins_FileKey, Object> = Map.new<ins_FileKey, Object>()
+    let oi = 0u64
+    while oi < objects.len() {
+        let ob = objects[oi]
+        let key = ins_FileKey { file: 0u64, old: ob.old }
+        let copy = ob.clone()
+        objects_map.insert(key, move copy)
+        oi += 1u64
+    }
+    let r = ins_Resolver {
+        objects: objects_map,
+        mode: mode,
+        limits: limits,
+        work: limits.max_work,
+        instances: Vec.new<Instance>(),
+    }
+    let walk = ins_Walk {
+        path: Vec.new<u64>(),
+        indices: Vec.new<u32>(),
+    }
+    let stack: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let i = 0u64
+    while i < objects.len() {
+        let object = objects[i]
+        i += 1u64
+        if !roots.contains(object.old) || !Object.is_collection_instance(object) {
+            continue
+        }
+        if ins_root_hidden(mode, object) {
+            continue
+        }
+        let source_opt = ins_object_at(root, f, mut r, 0u64, object.old)
+        let .Some(source) = source_opt else {
+            continue
+        }
+        let visibility = object.visibility
+        ins_expand_empty(root, f, mut r, source, 0u64, mat4_identity(), mut walk, mut stack, visibility)?
+    }
+    return .Ok(r.instances)
+}
+
+
+/// Expand nested Empty collection instances reachable from roots.
+pub fn Blend.collection_instances(f: Blend, mode: InstanceMode, limits: InstanceLimits) -> Result<Vec<Instance>, BlendError> {
+    let objs = Blend.objects(f)
+    let roots: Set<u64> = Set.new<u64>()
+    let i = 0u64
+    while i < objs.len() {
+        roots.insert(objs[i].old)
+        i += 1u64
+    }
+    return Blend.collection_instances_with(f, objs, roots, mode, limits)
+}
+
+/// Like collection_instances with explicit objects, roots, visibility mode and bounds.
+pub fn Blend.collection_instances_with(f: Blend, objects: [Object], roots: Set<u64>, mode: InstanceMode, limits: InstanceLimits) -> Result<Vec<Instance>, BlendError> {
+    let files: Vec<BlendOwned> = Vec.new<BlendOwned>()
+    let lf = LinkedFiles { graph: .None, files: files }
+    return ins_resolve_all(f, lf, objects, roots, mode, limits)
+}
+
+/// Iterate typed collections (GR IDs) in file order.
+pub fn Blend.collections(f: Blend) -> Vec<Collection> {
+    let vals = f.ids("GR")
+    let out: Vec<Collection> = Vec.with_capacity<Collection>(vals.len())
+    let i = 0u64
+    while i < vals.len() {
+        out.push(Collection.from_value(vals[i]))
+        i += 1u64
+    }
+    return out
+}
+
+/// Expand linked collection IDs relative to this document's location.
+pub fn Blend.open_linked_files(f: Blend, location: str) -> LinkedFiles needs { std.sys.Fs } {
+    let graph: Option<LinkedGraph> = .None
+    let files: Vec<BlendOwned> = Vec.new<BlendOwned>()
+    let libs = Blend.libraries(f)
+    if libs.len() > 0u64 {
+        if resolve_file_libraries(f, location) is .Some(pair) {
+            graph = .Some(pair.0)
+            files = pair.1
+        }
+    }
+    return LinkedFiles { graph: graph, files: files }
+}
+
+/// Resolve nested collection instances over this root and its linked files.
+pub fn LinkedFiles.collection_instances_with(f: LinkedFiles, root: Blend, objects: [Object], roots: Set<u64>, mode: InstanceMode, limits: InstanceLimits) -> Result<Vec<Instance>, BlendError> {
+    return ins_resolve_all(root, f, objects, roots, mode, limits)
+}

@@ -1,0 +1,1328 @@
+/// OpenEXR v2 header parsing, validation, chunk-count geometry, and header writing.
+namespace ba_imaging.exr_io
+
+@derive(Copy)
+priv struct exrh_VersionInfo {
+    priv version_field: u32
+    priv multipart: bool
+    priv tiled: bool
+    priv long_names: bool
+}
+
+/// Parsed OpenEXR v2 file metadata: version flags, headers, offset tables, and data start.
+pub struct ParsedMeta {
+    pub version_flags: u32
+    pub is_multipart: bool
+    pub is_tiled: bool
+    pub headers: Vec<PartHeader>
+    pub offset_tables: Vec<Vec<u64>>
+    pub data_start: u64
+}
+
+@derive(Copy)
+priv struct exrh_WritePlan {
+    priv chunk_count: u64
+    priv tiled: bool
+    priv write_chunk_count: bool
+}
+
+// ---- Bounds-checked little-endian readers ----
+
+priv fn exrh_ensure(data: [u8], at: u64, count: u64) -> () fails { ba_imaging.Error } {
+    if at > data.len() || count > data.len() - at {
+        fail exr_err("truncated EXR data")
+    }
+}
+
+priv fn exrh_read_u8(data: [u8], mut at: u64) -> u8 fails { ba_imaging.Error } {
+    exrh_ensure(data, at, 1u64)?
+    let v = data[at]
+    at += 1u64
+    v
+}
+
+priv fn exrh_read_u32_le(data: [u8], mut at: u64) -> u32 fails { ba_imaging.Error } {
+    exrh_ensure(data, at, 4u64)?
+    let v = ba_imaging.read_u32_le(data, at)
+    at += 4u64
+    v
+}
+
+priv fn exrh_read_i32_le(data: [u8], mut at: u64) -> i32 fails { ba_imaging.Error } {
+    exrh_ensure(data, at, 4u64)?
+    let v = ba_imaging.read_i32_le(data, at)
+    at += 4u64
+    v
+}
+
+priv fn exrh_read_u64_le(data: [u8], mut at: u64) -> u64 fails { ba_imaging.Error } {
+    exrh_ensure(data, at, 8u64)?
+    let v = ba_imaging.read_u64_le(data, at)
+    at += 8u64
+    v
+}
+
+priv fn exrh_read_f32_le(data: [u8], mut at: u64) -> f32 fails { ba_imaging.Error } {
+    exrh_ensure(data, at, 4u64)?
+    let v = std.f32.from_bits(ba_imaging.read_u32_le(data, at))
+    at += 4u64
+    v
+}
+
+priv fn exrh_read_bytes(data: [u8], mut at: u64, count: u64) -> [u8] fails { ba_imaging.Error } {
+    exrh_ensure(data, at, count)?
+    let start = at
+    at += count
+    data[start..start + count]
+}
+
+/// Maps each EXR text byte 0..=255 to its Unicode scalar U+0000..U+00FF.
+pub fn exr_text_from_bytes(value: [u8]) -> str {
+    let out = std.text.with_capacity(value.len())
+    let i: u64 = 0u64
+    while i < value.len() {
+        std.text.push_scalar(mut out, value[i].to_u32())
+        i += 1u64
+    }
+    out
+}
+
+/// Reverses EXR text decoding: Unicode scalars U+0000..U+00FF map back to
+/// single bytes; higher code points are rejected.
+pub fn exr_text_to_bytes(value: str) -> Vec<u8> fails { ba_imaging.Error } {
+    let out = Vec.with_capacity<u8>(value.len())
+    for c in value.chars() {
+        let cp: u32 = c
+        if cp > 255u32 {
+            fail exr_err("EXR text contains unsupported code point ${cp}")
+        }
+        out.push(cp.to_u8())
+    }
+    out
+}
+
+/// Reads a NUL-terminated EXR name or string without any length cap.
+priv fn exrh_read_cstr(data: [u8], mut at: u64) -> str fails { ba_imaging.Error } {
+    if at >= data.len() {
+        fail exr_err("truncated EXR string")
+    }
+    let end = std.bytes.find_byte(data, at, data.len(), 0u8)
+    if end >= data.len() {
+        fail exr_err("unterminated EXR string")
+    }
+    let s = exr_text_from_bytes(data[at..end])
+    at = end + 1u64
+    s
+}
+
+priv fn exrh_parse_string_value(value: [u8]) -> str {
+    exr_text_from_bytes(value)
+}
+
+// ---- Geometry and enum helpers ----
+
+/// True when byte-order name a sorts strictly before b.
+priv fn exrh_name_before(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+/// Non-empty inclusive box dimensions as u32, rejecting overflow and
+/// window coordinates outside the OpenEXR integer range.
+priv fn exrh_box_dims(b: Box2i) -> (u32, u32) fails { ba_imaging.Error } {
+    if b.max_x < b.min_x || b.max_y < b.min_y {
+        fail exr_err("empty EXR window")
+    }
+    let max_box: i64 = (std.i32.MAX / 2i32).to_i64()
+    let min_x: i64 = b.min_x.to_i64()
+    let min_y: i64 = b.min_y.to_i64()
+    let max_x_excl: i64 = b.max_x.to_i64() + 1i64
+    let max_y_excl: i64 = b.max_y.to_i64() + 1i64
+    if min_x <= -max_box || min_y <= -max_box || max_x_excl >= max_box || max_y_excl >= max_box {
+        fail exr_err("window size exceeding integer maximum")
+    }
+    let w64: i64 = b.max_x.to_i64() - b.min_x.to_i64() + 1i64
+    let h64: i64 = b.max_y.to_i64() - b.min_y.to_i64() + 1i64
+    let limit: i64 = std.u32.MAX.to_i64()
+    if w64 > limit || h64 > limit {
+        fail exr_err("EXR window dimension overflow")
+    }
+    (w64.to_u32(), h64.to_u32())
+}
+
+priv fn exrh_line_order_from_code(code: u8) -> Option<LineOrder> {
+    match code {
+        0u8 => .Some(.Increasing),
+        1u8 => .Some(.Decreasing),
+        2u8 => .Some(.Unspecified),
+        _ => .None,
+    }
+}
+
+priv fn exrh_line_order_code(l: LineOrder) -> u8 {
+    match l {
+        .Increasing => 0u8,
+        .Decreasing => 1u8,
+        .Unspecified => 2u8,
+    }
+}
+
+priv fn exrh_level_mode_from_code(code: u8) -> Option<LevelMode> {
+    match code {
+        0u8 => .Some(.OneLevel),
+        1u8 => .Some(.Mipmap),
+        2u8 => .Some(.Ripmap),
+        _ => .None,
+    }
+}
+
+priv fn exrh_level_mode_code(m: LevelMode) -> u8 {
+    match m {
+        .OneLevel => 0u8,
+        .Mipmap => 1u8,
+        .Ripmap => 2u8,
+    }
+}
+
+priv fn exrh_rounding_from_code(code: u8) -> Option<RoundingMode> {
+    match code {
+        0u8 => .Some(.Down),
+        1u8 => .Some(.Up),
+        _ => .None,
+    }
+}
+
+priv fn exrh_rounding_code(r: RoundingMode) -> u8 {
+    match r {
+        .Down => 0u8,
+        .Up => 1u8,
+    }
+}
+
+// ---- Attribute value parsers ----
+
+priv fn exrh_parse_box2i(value: [u8]) -> Box2i fails { ba_imaging.Error } {
+    if value.len() != 16u64 {
+        fail exr_err("invalid EXR box2i attribute size")
+    }
+    let at: u64 = 0u64
+    let min_x = exrh_read_i32_le(value, mut at)?
+    let min_y = exrh_read_i32_le(value, mut at)?
+    let max_x = exrh_read_i32_le(value, mut at)?
+    let max_y = exrh_read_i32_le(value, mut at)?
+    Box2i { min_x: min_x, min_y: min_y, max_x: max_x, max_y: max_y }
+}
+
+priv fn exrh_parse_v2f(value: [u8]) -> [f32; 2] fails { ba_imaging.Error } {
+    if value.len() != 8u64 {
+        fail exr_err("invalid EXR v2f attribute size")
+    }
+    let at: u64 = 0u64
+    let x = exrh_read_f32_le(value, mut at)?
+    let y = exrh_read_f32_le(value, mut at)?
+    [x, y]
+}
+
+priv fn exrh_parse_f32_value(value: [u8]) -> f32 fails { ba_imaging.Error } {
+    if value.len() != 4u64 {
+        fail exr_err("invalid EXR float attribute size")
+    }
+    let at: u64 = 0u64
+    exrh_read_f32_le(value, mut at)?
+}
+
+priv fn exrh_parse_i32_value(value: [u8]) -> i32 fails { ba_imaging.Error } {
+    if value.len() != 4u64 {
+        fail exr_err("invalid EXR int attribute size")
+    }
+    let at: u64 = 0u64
+    exrh_read_i32_le(value, mut at)?
+}
+
+priv fn exrh_parse_chromaticities(value: [u8]) -> Chromaticities fails { ba_imaging.Error } {
+    if value.len() != 32u64 {
+        fail exr_err("invalid EXR chromaticities attribute size")
+    }
+    let at: u64 = 0u64
+    let red_x = exrh_read_f32_le(value, mut at)?
+    let red_y = exrh_read_f32_le(value, mut at)?
+    let green_x = exrh_read_f32_le(value, mut at)?
+    let green_y = exrh_read_f32_le(value, mut at)?
+    let blue_x = exrh_read_f32_le(value, mut at)?
+    let blue_y = exrh_read_f32_le(value, mut at)?
+    let white_x = exrh_read_f32_le(value, mut at)?
+    let white_y = exrh_read_f32_le(value, mut at)?
+    Chromaticities {
+        red_x: red_x,
+        red_y: red_y,
+        green_x: green_x,
+        green_y: green_y,
+        blue_x: blue_x,
+        blue_y: blue_y,
+        white_x: white_x,
+        white_y: white_y,
+    }
+}
+
+/// Parses the 9-byte tiledesc payload: x_size, y_size, packed mode byte.
+priv fn exrh_parse_tiledesc(value: [u8]) -> TileDesc fails { ba_imaging.Error } {
+    if value.len() != 9u64 {
+        fail exr_err("invalid EXR tiledesc attribute size")
+    }
+    let at: u64 = 0u64
+    let x_size = exrh_read_u32_le(value, mut at)?
+    let y_size = exrh_read_u32_le(value, mut at)?
+    let mode = value[8u64]
+    let lm_code: u8 = mode % 16u8
+    let rm_code: u8 = mode / 16u8
+    let level_mode = match exrh_level_mode_from_code(lm_code) {
+        .Some(v) => v,
+        .None => { fail exr_err("invalid EXR tile level mode") }
+    }
+    let rounding_mode = match exrh_rounding_from_code(rm_code) {
+        .Some(v) => v,
+        .None => { fail exr_err("invalid EXR tile rounding mode") }
+    }
+    TileDesc {
+        x_size: x_size,
+        y_size: y_size,
+        level_mode: level_mode,
+        rounding_mode: rounding_mode,
+    }
+}
+
+/// Parses a channel list payload with strictly increasing channel names.
+priv fn exrh_parse_chlist(value: [u8]) -> Vec<ChannelDesc> fails { ba_imaging.Error } {
+    let channels: Vec<ChannelDesc> = []
+    let at: u64 = 0u64
+    while true {
+        if at >= value.len() {
+            fail exr_err("truncated EXR channel list")
+        }
+        if value[at] == 0u8 {
+            at += 1u64
+            break
+        }
+        let name = exrh_read_cstr(value, mut at)?
+        let sample_code = exrh_read_i32_le(value, mut at)?
+        if sample_code < 0i32 {
+            fail exr_err("invalid EXR channel sample type")
+        }
+        let sample_type = match SampleType.from_code(sample_code.to_u32()) {
+            .Some(v) => v,
+            .None => { fail exr_err("invalid EXR channel sample type") }
+        }
+        let linear_byte = exrh_read_u8(value, mut at)?
+        if linear_byte != 0u8 && linear_byte != 1u8 {
+            fail exr_err("invalid EXR channel linear flag")
+        }
+        exrh_ensure(value, at, 3u64)?
+        at += 3u64
+        let x_sampling = exrh_read_i32_le(value, mut at)?
+        let y_sampling = exrh_read_i32_le(value, mut at)?
+        if x_sampling <= 0i32 || y_sampling <= 0i32 {
+            fail exr_err("invalid EXR channel sampling")
+        }
+        channels.push(ChannelDesc {
+            name: name,
+            sample_type: sample_type,
+            p_linear: linear_byte == 1u8,
+            x_sampling: x_sampling.to_u32(),
+            y_sampling: y_sampling.to_u32(),
+        })
+    }
+    if at != value.len() {
+        fail exr_err("EXR channel list has trailing bytes")
+    }
+    if channels.len() == 0u64 {
+        fail exr_err("EXR channel list is empty")
+    }
+    channels
+}
+
+// ---- Header reading ----
+
+priv fn exrh_read_version(bytes: [u8], mut at: u64) -> exrh_VersionInfo fails { ba_imaging.Error } {
+    if bytes.len() < 4u64 {
+        fail exr_err("truncated EXR magic")
+    }
+    let magic = ba_imaging.read_u32_le(bytes, 0u64)
+    if magic != 0x0131_2f76u32 {
+        fail exr_err("invalid EXR magic")
+    }
+    at = 4u64
+    let version_field = exrh_read_u32_le(bytes, mut at)?
+    let version = version_field & 0xffu32
+    if version != 2u32 {
+        fail exr_err("unsupported EXR version ${version}")
+    }
+    let unknown = version_field & (0xffff_ffffu32 ^ 0x1effu32)
+    if unknown != 0u32 {
+        fail exr_err("unsupported EXR feature flags")
+    }
+    let tiled = (version_field & 0x200u32) != 0u32
+    let long_names = (version_field & 0x400u32) != 0u32
+    let deep = (version_field & 0x800u32) != 0u32
+    let multipart = (version_field & 0x1000u32) != 0u32
+    if deep {
+        fail exr_err("deep EXR data is not supported")
+    }
+    if multipart && tiled {
+        fail exr_err("multipart EXR cannot set the single-part tiled flag")
+    }
+    exrh_VersionInfo {
+        version_field: version_field,
+        multipart: multipart,
+        tiled: tiled,
+        long_names: long_names,
+    }
+}
+
+priv fn exrh_read_header(
+    bytes: [u8],
+    mut at: u64,
+    multipart: bool,
+    single_tiled: bool,
+) -> PartHeader fails { ba_imaging.Error } {
+    let channels_value: Option<Vec<ChannelDesc>> = .None
+    let compression_value: Option<Compression> = .None
+    let data_window_value: Option<Box2i> = .None
+    let display_window_value: Option<Box2i> = .None
+    let line_order_value: Option<LineOrder> = .None
+    let pixel_aspect_value: Option<f32> = .None
+    let center_value: Option<[f32; 2]> = .None
+    let screen_width_value: Option<f32> = .None
+    let tiles_value: Option<TileDesc> = .None
+    let name_value: Option<str> = .None
+    let type_value: Option<str> = .None
+    let chunk_count_value: Option<u32> = .None
+    let chromaticities_value: Option<Chromaticities> = .None
+    let time_code_value: Option<[u32; 2]> = .None
+    let color_interop_value: Option<str> = .None
+    let dwa_value: Option<f32> = .None
+    let view_value: Option<str> = .None
+
+    let seen: Vec<str> = []
+    while true {
+        let attr_name = exrh_read_cstr(bytes, mut at)?
+        if attr_name.is_empty() {
+            break
+        }
+        let dup: bool = false
+        let si: u64 = 0u64
+        while si < seen.len() {
+            if seen[si] == attr_name {
+                dup = true
+            }
+            si += 1u64
+        }
+        if dup {
+            fail exr_err("duplicate EXR attribute ${attr_name}")
+        }
+        seen.push(attr_name.clone())
+
+        let type_name = exrh_read_cstr(bytes, mut at)?
+        if type_name.is_empty() {
+            fail exr_err("empty EXR attribute type")
+        }
+        let size_i32 = exrh_read_i32_le(bytes, mut at)?
+        if size_i32 < 0i32 {
+            fail exr_err("negative EXR attribute size")
+        }
+        let value = exrh_read_bytes(bytes, mut at, size_i32.to_u64())?
+
+        if attr_name == "channels" {
+            if type_name != "chlist" {
+                fail exr_err("invalid EXR channels attribute type")
+            }
+            channels_value = .Some(exrh_parse_chlist(value)?)
+        } else if attr_name == "compression" {
+            if type_name != "compression" || value.len() != 1u64 {
+                fail exr_err("invalid EXR compression attribute")
+            }
+            let code = value[0u64]
+            compression_value = match Compression.from_code(code) {
+                .Some(v) => .Some(v),
+                .None => { fail exr_err("unsupported EXR compression code ${code}") }
+            }
+        } else if attr_name == "dataWindow" {
+            if type_name != "box2i" {
+                fail exr_err("invalid EXR dataWindow attribute type")
+            }
+            data_window_value = .Some(exrh_parse_box2i(value)?)
+        } else if attr_name == "displayWindow" {
+            if type_name != "box2i" {
+                fail exr_err("invalid EXR displayWindow attribute type")
+            }
+            display_window_value = .Some(exrh_parse_box2i(value)?)
+        } else if attr_name == "lineOrder" {
+            if type_name != "lineOrder" || value.len() != 1u64 {
+                fail exr_err("invalid EXR lineOrder attribute")
+            }
+            line_order_value = match exrh_line_order_from_code(value[0u64]) {
+                .Some(v) => .Some(v),
+                .None => { fail exr_err("invalid EXR line order code") }
+            }
+        } else if attr_name == "pixelAspectRatio" {
+            if type_name != "float" {
+                fail exr_err("invalid EXR pixelAspectRatio attribute type")
+            }
+            pixel_aspect_value = .Some(exrh_parse_f32_value(value)?)
+        } else if attr_name == "screenWindowCenter" {
+            if type_name != "v2f" {
+                fail exr_err("invalid EXR screenWindowCenter attribute type")
+            }
+            center_value = .Some(exrh_parse_v2f(value)?)
+        } else if attr_name == "screenWindowWidth" {
+            if type_name != "float" {
+                fail exr_err("invalid EXR screenWindowWidth attribute type")
+            }
+            screen_width_value = .Some(exrh_parse_f32_value(value)?)
+        } else if attr_name == "tiles" {
+            if type_name != "tiledesc" {
+                fail exr_err("invalid EXR tiles attribute type")
+            }
+            tiles_value = .Some(exrh_parse_tiledesc(value)?)
+        } else if attr_name == "name" {
+            if type_name != "string" {
+                fail exr_err("invalid EXR name attribute type")
+            }
+            name_value = .Some(exrh_parse_string_value(value))
+        } else if attr_name == "type" {
+            if type_name != "string" {
+                fail exr_err("invalid EXR type attribute type")
+            }
+            type_value = .Some(exrh_parse_string_value(value))
+        } else if attr_name == "chunkCount" {
+            if type_name != "int" {
+                fail exr_err("invalid EXR chunkCount attribute type")
+            }
+            let raw = exrh_parse_i32_value(value)?
+            if raw < 0i32 {
+                fail exr_err("negative EXR chunkCount attribute")
+            }
+            chunk_count_value = .Some(raw.to_u32())
+        } else if attr_name == "chromaticities" {
+            if type_name != "chromaticities" {
+                fail exr_err("invalid EXR chromaticities attribute type")
+            }
+            chromaticities_value = .Some(exrh_parse_chromaticities(value)?)
+        } else if attr_name == "colorInteropID" {
+            if type_name != "string" {
+                fail exr_err("invalid EXR colorInteropID attribute type")
+            }
+            color_interop_value = .Some(exrh_parse_string_value(value))
+        } else if attr_name == "timeCode" {
+            if type_name != "timeCode" || value.len() != 8u64 {
+                fail exr_err("invalid EXR timeCode attribute")
+            }
+            let tc_at: u64 = 0u64
+            let t0 = exrh_read_u32_le(value, mut tc_at)?
+            let t1 = exrh_read_u32_le(value, mut tc_at)?
+            time_code_value = .Some([t0, t1])
+        } else if attr_name == "dwaCompressionLevel" {
+            if type_name != "float" {
+                fail exr_err("invalid EXR dwaCompressionLevel attribute type")
+            }
+            dwa_value = .Some(exrh_parse_f32_value(value)?)
+        } else if attr_name == "view" {
+            if type_name != "string" {
+                fail exr_err("invalid EXR view attribute type")
+            }
+            view_value = .Some(exrh_parse_string_value(value))
+        } else {
+            // Unknown attributes are skipped using the declared value size.
+        }
+    }
+
+    let _ = multipart
+    let _ = single_tiled
+
+    let channels = match channels_value {
+        .Some(v) => v,
+        .None => { fail exr_err("EXR header is missing channels attribute") }
+    }
+    let compression = match compression_value {
+        .Some(v) => v,
+        .None => { fail exr_err("EXR header is missing compression attribute") }
+    }
+    let data_window = match data_window_value {
+        .Some(v) => v,
+        .None => { fail exr_err("EXR header is missing dataWindow attribute") }
+    }
+    let display_window = match display_window_value {
+        .Some(v) => v,
+        .None => { fail exr_err("EXR header is missing displayWindow attribute") }
+    }
+    let line_order = match line_order_value {
+        .Some(v) => v,
+        .None => LineOrder.Unspecified
+    }
+    let pixel_aspect_ratio = match pixel_aspect_value {
+        .Some(v) => v,
+        .None => 1.0f32
+    }
+    let screen_window_center = match center_value {
+        .Some(v) => v,
+        .None => [0.0f32, 0.0f32]
+    }
+    let screen_window_width = match screen_width_value {
+        .Some(v) => v,
+        .None => 1.0f32
+    }
+
+    PartHeader {
+        name: name_value,
+        part_type: type_value,
+        channels: channels,
+        compression: compression,
+        data_window: data_window,
+        display_window: display_window,
+        line_order: line_order,
+        pixel_aspect_ratio: pixel_aspect_ratio,
+        screen_window_center: screen_window_center,
+        screen_window_width: screen_window_width,
+        tiles: tiles_value,
+        chunk_count: chunk_count_value,
+        chromaticities: chromaticities_value,
+        time_code: time_code_value,
+        color_interop_id: color_interop_value,
+        dwa_compression_level: dwa_value,
+        view: view_value,
+    }
+}
+
+priv fn exrh_read_headers(
+    bytes: [u8],
+    mut at: u64,
+    multipart: bool,
+    single_tiled: bool,
+) -> Vec<PartHeader> fails { ba_imaging.Error } {
+    let headers: Vec<PartHeader> = []
+    if multipart {
+        while true {
+            if at >= bytes.len() {
+                fail exr_err("truncated EXR header list")
+            }
+            if bytes[at] == 0u8 {
+                at += 1u64
+                break
+            }
+            let h = exrh_read_header(bytes, mut at, true, false)?
+            headers.push(h)
+        }
+    } else {
+        let h = exrh_read_header(bytes, mut at, false, single_tiled)?
+        headers.push(h)
+    }
+    headers
+}
+
+// ---- Validation and chunk geometry ----
+
+priv fn exrh_validate_channels(channels: [ChannelDesc]) -> () fails { ba_imaging.Error } {
+    if channels.len() == 0u64 {
+        fail exr_err("EXR header has no channels")
+    }
+    let prev: str = ""
+    let have_prev: bool = false
+    for c in channels {
+        if c.name.is_empty() {
+            fail exr_err("EXR channel name is empty")
+        }
+        let i: u64 = 0u64
+        while i < c.name.len() {
+            if c.name.byte(i) == 0u8 {
+                fail exr_err("EXR channel name contains NUL")
+            }
+            i += 1u64
+        }
+        if c.x_sampling != 1u32 || c.y_sampling != 1u32 {
+            fail exr_err("subsampled EXR channels are not supported")
+        }
+        if have_prev {
+            if !exrh_name_before(prev, c.name) {
+                fail exr_err("EXR channel names must be unique and sorted alphabetically")
+            }
+        }
+        prev = c.name.clone()
+        have_prev = true
+    }
+}
+
+priv fn exrh_div_ceil(a: u64, b: u64) -> u64 fails { ba_imaging.Error } {
+    if b == 0u64 {
+        fail exr_err("zero EXR block size")
+    }
+    let q = a / b
+    if (a % b) == 0u64 {
+        q
+    } else {
+        ba_imaging.checked_add_u64(q, 1u64)?
+    }
+}
+
+priv fn exrh_grid_count(w: u64, h: u64, tw: u64, th: u64) -> u64 fails { ba_imaging.Error } {
+    let nx = exrh_div_ceil(w, tw)?
+    let ny = exrh_div_ceil(h, th)?
+    ba_imaging.checked_mul_u64(nx, ny)?
+}
+
+priv fn exrh_level_axis_count(base: u64, rounding: RoundingMode) -> u64 {
+    if base <= 1u64 {
+        return 1u64
+    }
+    let count: u64 = 1u64
+    let size = base
+    while size > 1u64 {
+        size = match rounding {
+            .Down => {
+                let next = size / 2u64
+                if next < 1u64 { 1u64 } else { next }
+            },
+            .Up => size / 2u64 + if (size % 2u64) != 0u64 { 1u64 } else { 0u64 },
+        }
+        count += 1u64
+    }
+    count
+}
+
+priv fn exrh_level_axis_size(base: u64, level: u32, rounding: RoundingMode) -> u64 {
+    if level == 0u32 {
+        return base
+    }
+    let shift = level.to_u64()
+    if shift >= 63u64 {
+        return 1u64
+    }
+    let div = 1u64 << shift
+    let size = match rounding {
+        .Down => base / div,
+        .Up => base / div + if (base % div) != 0u64 { 1u64 } else { 0u64 },
+    }
+    if size < 1u64 { 1u64 } else { size }
+}
+
+/// Expected number of chunks (offset table entries) for one header.
+pub fn expected_chunk_count(h: PartHeader) -> u64 fails { ba_imaging.Error } {
+    let dims = exrh_box_dims(h.data_window)?
+    let base_w = dims.0.to_u64()
+    let base_h = dims.1.to_u64()
+    if h.tiles is .Some(td) {
+        if td.x_size == 0u32 || td.y_size == 0u32 {
+            fail exr_err("invalid EXR tile size")
+        }
+        let tw = td.x_size.to_u64()
+        let th = td.y_size.to_u64()
+        let total: u64 = 0u64
+        match td.level_mode {
+            .OneLevel => {
+                total = exrh_grid_count(base_w, base_h, tw, th)?
+            },
+            .Mipmap => {
+                let max_dim = if base_w > base_h { base_w } else { base_h }
+                let n = exrh_level_axis_count(max_dim, td.rounding_mode)
+                let l: u64 = 0u64
+                while l < n {
+                    let lw = exrh_level_axis_size(base_w, l.to_u32(), td.rounding_mode)
+                    let lh = exrh_level_axis_size(base_h, l.to_u32(), td.rounding_mode)
+                    let c = exrh_grid_count(lw, lh, tw, th)?
+                    total = ba_imaging.checked_add_u64(total, c)?
+                    l += 1u64
+                }
+            },
+            .Ripmap => {
+                let nx = exrh_level_axis_count(base_w, td.rounding_mode)
+                let ny = exrh_level_axis_count(base_h, td.rounding_mode)
+                let ly: u64 = 0u64
+                while ly < ny {
+                    let lx: u64 = 0u64
+                    while lx < nx {
+                        let lw = exrh_level_axis_size(base_w, lx.to_u32(), td.rounding_mode)
+                        let lh = exrh_level_axis_size(base_h, ly.to_u32(), td.rounding_mode)
+                        let c = exrh_grid_count(lw, lh, tw, th)?
+                        total = ba_imaging.checked_add_u64(total, c)?
+                        lx += 1u64
+                    }
+                    ly += 1u64
+                }
+            },
+        }
+        return total
+    }
+    let lines = h.compression.scanlines_per_block().to_u64()
+    if lines == 0u64 {
+        fail exr_err("invalid EXR scanline block size")
+    }
+    exrh_div_ceil(base_h, lines)?
+}
+
+priv fn exrh_validate_header(h: PartHeader, multipart: bool, single_tiled: bool) -> u64 fails { ba_imaging.Error } {
+    exrh_validate_channels(h.channels)?
+    let _ = exrh_box_dims(h.data_window)?
+    let _ = exrh_box_dims(h.display_window)?
+    if !(h.pixel_aspect_ratio > 0.0f32) || !std.f32.is_finite(h.pixel_aspect_ratio) {
+        fail exr_err("invalid EXR pixel aspect ratio")
+    }
+    if h.tiles is .Some(td) {
+        if td.x_size == 0u32 || td.y_size == 0u32 {
+            fail exr_err("invalid EXR tile size")
+        }
+    }
+    let count = expected_chunk_count(h)?
+    if count == 0u64 {
+        fail exr_err("EXR header has no chunks")
+    }
+    if multipart {
+        if h.name is .Some(n) {
+            if n.is_empty() {
+                fail exr_err("EXR multipart part name is empty")
+            }
+        } else {
+            fail exr_err("EXR multipart header is missing name attribute")
+        }
+        if h.part_type.is_none() {
+            fail exr_err("EXR multipart header is missing type attribute")
+        }
+        if h.part_type is .Some(tname) {
+            if tname == "deepscanline" || tname == "deeptile" {
+                fail exr_err("deep EXR data is not supported")
+            }
+            if tname == "tiledimage" {
+                if h.tiles.is_none() {
+                    fail exr_err("tiled EXR part is missing tiles attribute")
+                }
+            } else if tname == "scanlineimage" {
+                if h.tiles.is_some() {
+                    fail exr_err("scanline EXR part has tiles attribute")
+                }
+            } else {
+                fail exr_err("unsupported EXR part type ${tname}")
+            }
+        }
+        if h.chunk_count.is_none() {
+            fail exr_err("EXR multipart header is missing chunkCount attribute")
+        }
+        if h.chunk_count is .Some(cc) {
+            if cc.to_u64() != count {
+                fail exr_err("EXR chunkCount ${cc} does not match expected ${count}")
+            }
+        }
+    } else {
+        if h.part_type is .Some(tname) {
+            if tname == "deepscanline" || tname == "deeptile" {
+                fail exr_err("deep EXR data is not supported")
+            }
+            if tname == "tiledimage" {
+                if !single_tiled {
+                    fail exr_err("EXR tiled part type does not match single-part tiled flag")
+                }
+                if h.tiles.is_none() {
+                    fail exr_err("tiled EXR part is missing tiles attribute")
+                }
+            } else if tname == "scanlineimage" {
+                if single_tiled {
+                    fail exr_err("EXR scanline part type does not match single-part tiled flag")
+                }
+                if h.tiles.is_some() {
+                    fail exr_err("scanline EXR part has tiles attribute")
+                }
+            } else {
+                fail exr_err("unsupported EXR part type ${tname}")
+            }
+        } else {
+            if single_tiled {
+                if h.tiles.is_none() {
+                    fail exr_err("tiled EXR is missing tiles attribute")
+                }
+            } else {
+                if h.tiles.is_some() {
+                    fail exr_err("scanline EXR has tiles attribute")
+                }
+            }
+        }
+        if h.chunk_count is .Some(cc) {
+            if cc.to_u64() != count {
+                fail exr_err("EXR chunkCount ${cc} does not match expected ${count}")
+            }
+        }
+    }
+    count
+}
+
+priv fn exrh_validate_headers(
+    headers: [PartHeader],
+    multipart: bool,
+    single_tiled: bool,
+) -> Vec<u64> fails { ba_imaging.Error } {
+    if headers.len() == 0u64 {
+        fail exr_err("EXR contains no headers")
+    }
+    let counts: Vec<u64> = Vec.with_capacity<u64>(headers.len())
+    for h in headers {
+        let count = exrh_validate_header(h, multipart, single_tiled)?
+        counts.push(count)
+    }
+    if multipart {
+        let names: Vec<str> = []
+        for h in headers {
+            if h.name is .Some(n) {
+                let dup: bool = false
+                let j: u64 = 0u64
+                while j < names.len() {
+                    if names[j] == n {
+                        dup = true
+                    }
+                    j += 1u64
+                }
+                if dup {
+                    fail exr_err("duplicate EXR part name ${n}")
+                }
+                names.push(n.clone())
+            }
+        }
+    }
+    counts
+}
+
+priv fn exrh_chroma_eq(a: Option<Chromaticities>, b: Option<Chromaticities>) -> bool {
+    match a {
+        .None => b is .None,
+        .Some(x) => match b {
+            .None => false,
+            .Some(y) => x.red_x == y.red_x
+                && x.red_y == y.red_y
+                && x.green_x == y.green_x
+                && x.green_y == y.green_y
+                && x.blue_x == y.blue_x
+                && x.blue_y == y.blue_y
+                && x.white_x == y.white_x
+                && x.white_y == y.white_y,
+        },
+    }
+}
+
+priv fn exrh_time_code_eq(a: Option<[u32; 2]>, b: Option<[u32; 2]>) -> bool {
+    match a {
+        .None => b is .None,
+        .Some(x) => match b {
+            .None => false,
+            .Some(y) => x[0u64] == y[0u64] && x[1u64] == y[1u64],
+        },
+    }
+}
+
+/// Strict EXR header checks used by full verification only: pedantic aspect,
+/// screen width, scanline line order, and multipart shared-attribute equality.
+pub fn validate_exr_headers_strict(headers: [PartHeader]) -> () fails { ba_imaging.Error } {
+    if headers.len() == 0u64 {
+        fail exr_err("EXR contains no headers")
+    }
+    for h in headers {
+        let _ = exrh_box_dims(h.data_window)?
+        let _ = exrh_box_dims(h.display_window)?
+        let aspect = h.pixel_aspect_ratio
+        if !std.f32.is_finite(aspect) || aspect < 1.0e-6f32 || aspect > 1.0e6f32 {
+            fail exr_err("invalid EXR pixel aspect ratio")
+        }
+        if !std.f32.is_finite(h.screen_window_width) || h.screen_window_width < 0.0f32 {
+            fail exr_err("invalid EXR screen window width")
+        }
+        if h.tiles is .None && h.line_order == .Unspecified {
+            fail exr_err("unspecified line order in scan line images")
+        }
+    }
+    if headers.len() > 1u64 {
+        let first = headers[0u64].clone()
+        let i: u64 = 1u64
+        while i < headers.len() {
+            let h = headers[i].clone()
+            let disp_eq = h.display_window.min_x == first.display_window.min_x
+                && h.display_window.min_y == first.display_window.min_y
+                && h.display_window.max_x == first.display_window.max_x
+                && h.display_window.max_y == first.display_window.max_y
+            let aspect_eq = h.pixel_aspect_ratio == first.pixel_aspect_ratio
+            let chroma_eq = exrh_chroma_eq(h.chromaticities, first.chromaticities)
+            let tc_eq = exrh_time_code_eq(h.time_code, first.time_code)
+            if !(disp_eq && aspect_eq && chroma_eq && tc_eq) {
+                fail exr_err("display window, pixel aspect, chromaticities, and time code attributes must be equal for all headers")
+            }
+            i += 1u64
+        }
+    }
+}
+
+/// Parses magic, version flags, headers, and offset tables of an OpenEXR v2 file.
+pub fn parse_exr_meta(bytes: [u8]) -> ParsedMeta fails { ba_imaging.Error } {
+    let at: u64 = 0u64
+    let info = exrh_read_version(bytes, mut at)?
+    let headers = exrh_read_headers(bytes, mut at, info.multipart, info.tiled)?
+    let counts = exrh_validate_headers(headers, info.multipart, info.tiled)?
+    let offset_tables: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(counts.len())
+    for count in counts {
+        let table_bytes = ba_imaging.checked_mul_u64(count, 8u64)?
+        exrh_ensure(bytes, at, table_bytes)?
+        let table: Vec<u64> = Vec.with_capacity<u64>(count)
+        let j: u64 = 0u64
+        while j < count {
+            let entry = exrh_read_u64_le(bytes, mut at)?
+            table.push(entry)
+            j += 1u64
+        }
+        offset_tables.push(table)
+    }
+    let data_start = at
+    ParsedMeta {
+        version_flags: info.version_field,
+        is_multipart: info.multipart,
+        is_tiled: info.tiled,
+        headers: headers,
+        offset_tables: offset_tables,
+        data_start: data_start,
+    }
+}
+
+/// Parses magic, version flags, and every part header without reading offset tables.
+pub fn parse_exr_headers_only(bytes: [u8]) -> Vec<PartHeader> fails { ba_imaging.Error } {
+    let at: u64 = 0u64
+    let info = exrh_read_version(bytes, mut at)?
+    let headers = exrh_read_headers(bytes, mut at, info.multipart, info.tiled)?
+    let _ = exrh_validate_headers(headers, info.multipart, info.tiled)?
+    headers
+}
+
+// ---- Header writing ----
+
+priv fn exrh_write_cstr(mut out: Vec<u8>, s: str) -> () fails { ba_imaging.Error } {
+    let sbytes: Vec<u8> = exr_text_to_bytes(s)?
+    let i: u64 = 0u64
+    while i < sbytes.len() {
+        let b = sbytes[i]
+        if b == 0u8 {
+            fail exr_err("EXR name contains NUL byte")
+        }
+        out.push(b)
+        i += 1u64
+    }
+    out.push(0u8)
+}
+
+priv fn exrh_write_attr(mut out: Vec<u8>, name: str, type_name: str, value: [u8]) -> () fails { ba_imaging.Error } {
+    exrh_write_cstr(mut out, name)?
+    exrh_write_cstr(mut out, type_name)?
+    if value.len() > std.i32.MAX.to_u64() {
+        fail exr_err("EXR attribute value exceeds i32 size")
+    }
+    ba_imaging.push_i32_le(mut out, value.len().to_i32())
+    out.push_bytes(value)
+}
+
+priv fn exrh_write_string_attr(mut out: Vec<u8>, name: str, type_name: str, s: str) -> () fails { ba_imaging.Error } {
+    let value: Vec<u8> = exr_text_to_bytes(s)?
+    exrh_write_attr(mut out, name, type_name, value.view_of())?
+}
+
+priv fn exrh_encode_box2i(mut buf: Vec<u8>, b: Box2i) {
+    ba_imaging.push_i32_le(mut buf, b.min_x)
+    ba_imaging.push_i32_le(mut buf, b.min_y)
+    ba_imaging.push_i32_le(mut buf, b.max_x)
+    ba_imaging.push_i32_le(mut buf, b.max_y)
+}
+
+priv fn exrh_encode_chromaticities(mut buf: Vec<u8>, c: Chromaticities) {
+    ba_imaging.push_f32_le(mut buf, c.red_x)
+    ba_imaging.push_f32_le(mut buf, c.red_y)
+    ba_imaging.push_f32_le(mut buf, c.green_x)
+    ba_imaging.push_f32_le(mut buf, c.green_y)
+    ba_imaging.push_f32_le(mut buf, c.blue_x)
+    ba_imaging.push_f32_le(mut buf, c.blue_y)
+    ba_imaging.push_f32_le(mut buf, c.white_x)
+    ba_imaging.push_f32_le(mut buf, c.white_y)
+}
+
+priv fn exrh_header_uses_long_names(h: PartHeader) -> bool {
+    for c in h.channels {
+        let n: u64 = 0u64
+        for _ch in c.name.chars() {
+            n += 1u64
+        }
+        if n > 31u64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn exrh_plan_write(h: PartHeader, multipart: bool) -> exrh_WritePlan fails { ba_imaging.Error } {
+    exrh_validate_channels(h.channels)?
+    let _ = exrh_box_dims(h.data_window)?
+    let _ = exrh_box_dims(h.display_window)?
+    if !(h.pixel_aspect_ratio > 0.0f32) || !std.f32.is_finite(h.pixel_aspect_ratio) {
+        fail exr_err("invalid EXR pixel aspect ratio")
+    }
+    if h.tiles is .Some(td) {
+        if td.x_size == 0u32 || td.y_size == 0u32 {
+            fail exr_err("invalid EXR tile size")
+        }
+    }
+    let tiled = h.tiles.is_some()
+    let count = expected_chunk_count(h)?
+    if count == 0u64 {
+        fail exr_err("EXR header has no chunks")
+    }
+    if multipart {
+        if h.name is .Some(n) {
+            if n.is_empty() {
+                fail exr_err("EXR multipart part name is empty")
+            }
+        }
+        if h.part_type is .Some(tname) {
+            if tname == "deepscanline" || tname == "deeptile" {
+                fail exr_err("deep EXR data is not supported")
+            }
+            let want: str = if tiled { "tiledimage" } else { "scanlineimage" }
+            if tname != want {
+                fail exr_err("EXR part type ${tname} does not match tiles")
+            }
+        }
+        if h.chunk_count is .Some(cc) {
+            if cc.to_u64() != count {
+                fail exr_err("EXR chunkCount ${cc} does not match expected ${count}")
+            }
+        }
+        if count > std.i32.MAX.to_u64() {
+            fail exr_err("EXR chunkCount exceeds i32 range")
+        }
+        return exrh_WritePlan { chunk_count: count, tiled: tiled, write_chunk_count: true }
+    }
+    if h.part_type is .Some(tname) {
+        if tname == "deepscanline" || tname == "deeptile" {
+            fail exr_err("deep EXR data is not supported")
+        }
+        let want: str = if tiled { "tiledimage" } else { "scanlineimage" }
+        if tname != want {
+            fail exr_err("EXR part type ${tname} does not match tiles")
+        }
+    }
+    let write_cc = h.chunk_count.is_some()
+    if h.chunk_count is .Some(cc) {
+        if cc.to_u64() != count {
+            fail exr_err("EXR chunkCount ${cc} does not match expected ${count}")
+        }
+        if count > std.i32.MAX.to_u64() {
+            fail exr_err("EXR chunkCount exceeds i32 range")
+        }
+    }
+    exrh_WritePlan { chunk_count: count, tiled: tiled, write_chunk_count: write_cc }
+}
+
+priv fn exrh_write_header(
+    mut out: Vec<u8>,
+    h: PartHeader,
+    plan: exrh_WritePlan,
+    multipart: bool,
+    part_index: u64,
+) -> () fails { ba_imaging.Error } {
+    let chlist: Vec<u8> = []
+    for c in h.channels {
+        let cname: str = c.name.clone()
+        exrh_write_cstr(mut chlist, cname)?
+        ba_imaging.push_i32_le(mut chlist, c.sample_type.code().to_i32())
+        if c.p_linear {
+            chlist.push(1u8)
+        } else {
+            chlist.push(0u8)
+        }
+        chlist.push(0u8)
+        chlist.push(0u8)
+        chlist.push(0u8)
+        ba_imaging.push_i32_le(mut chlist, c.x_sampling.to_i32())
+        ba_imaging.push_i32_le(mut chlist, c.y_sampling.to_i32())
+    }
+    chlist.push(0u8)
+    exrh_write_attr(mut out, "channels", "chlist", chlist.view_of())?
+
+    let compression_bytes: Vec<u8> = []
+    compression_bytes.push(h.compression.code())
+    exrh_write_attr(mut out, "compression", "compression", compression_bytes.view_of())?
+
+    let data_window_bytes: Vec<u8> = []
+    exrh_encode_box2i(mut data_window_bytes, h.data_window)
+    exrh_write_attr(mut out, "dataWindow", "box2i", data_window_bytes.view_of())?
+
+    let display_window_bytes: Vec<u8> = []
+    exrh_encode_box2i(mut display_window_bytes, h.display_window)
+    exrh_write_attr(mut out, "displayWindow", "box2i", display_window_bytes.view_of())?
+
+    let line_order_bytes: Vec<u8> = []
+    line_order_bytes.push(exrh_line_order_code(h.line_order))
+    exrh_write_attr(mut out, "lineOrder", "lineOrder", line_order_bytes.view_of())?
+
+    let aspect_bytes: Vec<u8> = []
+    ba_imaging.push_f32_le(mut aspect_bytes, h.pixel_aspect_ratio)
+    exrh_write_attr(mut out, "pixelAspectRatio", "float", aspect_bytes.view_of())?
+
+    let center_bytes: Vec<u8> = []
+    ba_imaging.push_f32_le(mut center_bytes, h.screen_window_center[0u64])
+    ba_imaging.push_f32_le(mut center_bytes, h.screen_window_center[1u64])
+    exrh_write_attr(mut out, "screenWindowCenter", "v2f", center_bytes.view_of())?
+
+    let screen_width_bytes: Vec<u8> = []
+    ba_imaging.push_f32_le(mut screen_width_bytes, h.screen_window_width)
+    exrh_write_attr(mut out, "screenWindowWidth", "float", screen_width_bytes.view_of())?
+
+    if plan.tiled {
+        if h.tiles is .Some(td) {
+            let tile_bytes: Vec<u8> = []
+            ba_imaging.push_u32_le(mut tile_bytes, td.x_size)
+            ba_imaging.push_u32_le(mut tile_bytes, td.y_size)
+            let mode: u8 = exrh_level_mode_code(td.level_mode) + exrh_rounding_code(td.rounding_mode) * 16u8
+            tile_bytes.push(mode)
+            exrh_write_attr(mut out, "tiles", "tiledesc", tile_bytes.view_of())?
+        } else {
+            fail exr_err("tiled EXR is missing tiles attribute")
+        }
+    }
+
+    if h.name is .Some(n) {
+        let owned: str = n.clone()
+        exrh_write_string_attr(mut out, "name", "string", owned)?
+    } else if multipart {
+        let generated: str = "part${part_index}"
+        exrh_write_string_attr(mut out, "name", "string", generated)?
+    }
+
+    if h.part_type is .Some(t) {
+        let owned: str = t.clone()
+        exrh_write_string_attr(mut out, "type", "string", owned)?
+    } else if multipart {
+        let derived: str = if plan.tiled { "tiledimage" } else { "scanlineimage" }
+        exrh_write_string_attr(mut out, "type", "string", derived)?
+    }
+
+    if plan.write_chunk_count {
+        let count_bytes: Vec<u8> = []
+        ba_imaging.push_i32_le(mut count_bytes, plan.chunk_count.to_i32())
+        exrh_write_attr(mut out, "chunkCount", "int", count_bytes.view_of())?
+    }
+
+    if h.dwa_compression_level is .Some(level) {
+        let dwa_bytes: Vec<u8> = []
+        ba_imaging.push_f32_le(mut dwa_bytes, level)
+        exrh_write_attr(mut out, "dwaCompressionLevel", "float", dwa_bytes.view_of())?
+    }
+
+    if h.chromaticities is .Some(chr) {
+        let chroma_bytes: Vec<u8> = []
+        exrh_encode_chromaticities(mut chroma_bytes, chr)
+        exrh_write_attr(mut out, "chromaticities", "chromaticities", chroma_bytes.view_of())?
+    }
+
+    if h.time_code is .Some(tc) {
+        let tc_bytes: Vec<u8> = []
+        ba_imaging.push_u32_le(mut tc_bytes, tc[0u64])
+        ba_imaging.push_u32_le(mut tc_bytes, tc[1u64])
+        exrh_write_attr(mut out, "timeCode", "timeCode", tc_bytes.view_of())?
+    }
+
+    if h.color_interop_id is .Some(cid) {
+        let owned: str = cid.clone()
+        exrh_write_string_attr(mut out, "colorInteropID", "string", owned)?
+    }
+
+    if h.view is .Some(vname) {
+        let owned: str = vname.clone()
+        exrh_write_string_attr(mut out, "view", "string", owned)?
+    }
+
+    out.push(0u8)
+}
+
+/// Writes magic, version flags, every header, and zeroed offset table placeholders.
+/// Returns the byte offset of each part's offset table start.
+pub fn write_exr_headers(headers: [PartHeader], mut out: Vec<u8>) -> Vec<u64> fails { ba_imaging.Error } {
+    if headers.len() == 0u64 {
+        fail exr_err("EXR requires at least one header")
+    }
+    let multipart = headers.len() > 1u64
+    let single_tiled = if multipart {
+        false
+    } else if headers[0u64].tiles.is_some() {
+        true
+    } else {
+        false
+    }
+    let plans: Vec<exrh_WritePlan> = Vec.with_capacity<exrh_WritePlan>(headers.len())
+    let seen_names: Vec<str> = []
+    let any_long: bool = false
+    let idx: u64 = 0u64
+    for h in headers {
+        let plan = exrh_plan_write(h, multipart)?
+        if exrh_header_uses_long_names(h) {
+            any_long = true
+        }
+        if multipart {
+            let nm: str = if h.name is .Some(n) {
+                n.clone()
+            } else {
+                "part${idx}"
+            }
+            let dup: bool = false
+            let j: u64 = 0u64
+            while j < seen_names.len() {
+                if seen_names[j] == nm {
+                    dup = true
+                }
+                j += 1u64
+            }
+            if dup {
+                fail exr_err("duplicate EXR part name ${nm}")
+            }
+            seen_names.push(nm)
+        }
+        plans.push(plan)
+        idx += 1u64
+    }
+
+    let magic: u32 = 0x0131_2f76u32
+    ba_imaging.push_u32_le(mut out, magic)
+    let flags: u32 = 0u32
+    if single_tiled {
+        flags |= 0x200u32
+    }
+    if any_long {
+        flags |= 0x400u32
+    }
+    if multipart {
+        flags |= 0x1000u32
+    }
+    ba_imaging.push_u32_le(mut out, 2u32 | flags)
+
+    let wi: u64 = 0u64
+    while wi < headers.len() {
+        exrh_write_header(mut out, headers[wi], plans[wi], multipart, wi)?
+        wi += 1u64
+    }
+    if multipart {
+        out.push(0u8)
+    }
+
+    let starts: Vec<u64> = Vec.with_capacity<u64>(plans.len())
+    for plan in plans {
+        let table_start = out.len()
+        starts.push(table_start)
+        let table_bytes = ba_imaging.checked_mul_u64(plan.chunk_count, 8u64)?
+        let new_len = ba_imaging.checked_add_u64(table_start, table_bytes)?
+        out.resize_u8(new_len, 0u8)
+    }
+    starts
+}

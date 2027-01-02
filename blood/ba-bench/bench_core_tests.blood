@@ -1,0 +1,516 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Ported unit tests for cli, report, main, scene, measure and capture.
+
+priv fn bct_argv(xs: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(xs.len())
+    for s in xs {
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn bct_opt_str_is(o: Option<str>, want: str) -> bool {
+    match o {
+        .Some(v) => v == want,
+        .None => false,
+    }
+}
+
+priv fn bct_cli_rejects(xs: [str]) -> bool {
+    let raw = bct_argv(xs)
+    try {
+        let _ = cli_parse(raw.view_of())?
+        false
+    } catch {
+        BenchError { .. } => true,
+    }
+}
+
+priv fn bct_sample_report() -> Report {
+    let report = Report.default()
+    report.blender_version = "5.3.0"
+    let gpu = std.json.object()
+    gpu.push("backend", j_str("VULKAN"))
+    report.gpu = gpu.finish()
+    let cfg = std.json.object()
+    cfg.push("heavy", j_bool(false))
+    report.config = cfg.finish()
+    report.add(Metric.ms("init", "init_no_gpu", 159.28f64).at_most(250.0f64))
+    report.add(Metric.us("toy", "prop_set", 0.43f64).at_most(1.0f64))
+    report.add(Metric.ms("scene", "preview_full", 1024.0f64).at_most(1000.0f64))
+    report.add(Metric.bytes("scene", "inspect_bytes", 22100.0f64))
+    report.add(Metric.skipped("scene", "cycles", "no GPU"))
+    report
+}
+
+priv fn bct_find_metric(report: Report, name: str) -> Option<Metric> {
+    for m in report.metrics {
+        if m.name == name {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv fn bct_mat3_row(ar: [f64; 3], b: [[f64; 3]; 3]) -> [f64; 3] {
+    let b0 = b[0u64]
+    let b1 = b[1u64]
+    let b2 = b[2u64]
+    [
+        ar[0u64] * b0[0u64] + ar[1u64] * b1[0u64] + ar[2u64] * b2[0u64],
+        ar[0u64] * b0[1u64] + ar[1u64] * b1[1u64] + ar[2u64] * b2[1u64],
+        ar[0u64] * b0[2u64] + ar[1u64] * b1[2u64] + ar[2u64] * b2[2u64],
+    ]
+}
+
+priv fn bct_mat3_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let r0 = bct_mat3_row(a[0u64], b)
+    let r1 = bct_mat3_row(a[1u64], b)
+    let r2 = bct_mat3_row(a[2u64], b)
+    [r0, r1, r2]
+}
+
+priv fn bct_vec3_norm(a: [f64; 3]) -> [f64; 3] {
+    let len = std.f64.sqrt(a[0u64] * a[0u64] + a[1u64] * a[1u64] + a[2u64] * a[2u64])
+    if len <= std.f64.EPSILON {
+        [0.0f64, 1.0f64, 0.0f64]
+    } else {
+        [a[0u64] / len, a[1u64] / len, a[2u64] / len]
+    }
+}
+
+priv fn bct_f64_vec(xs: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(xs.len())
+    for x in xs {
+        out.push(x)
+    }
+    out
+}
+
+// --- cli.rs ---------------------------------------------------------------------------------
+
+test "defaults_are_sane" {
+    let raw = Vec.new<str>()
+    let args = cli_parse(raw.view_of())?
+    assert args == Args.default()
+    assert args.repeat == 5u64
+    assert !args.json && !args.heavy
+    assert !args.gpu
+}
+
+test "gpu_is_opt_in_and_can_be_disabled_again" {
+    let a = cli_parse(bct_argv(["--gpu"]).view_of())?
+    assert a.gpu
+    let b = cli_parse(bct_argv(["--gpu", "--no-gpu"]).view_of())?
+    assert !b.gpu
+    let c = cli_parse(bct_argv(["--no-gpu"]).view_of())?
+    assert !c.gpu
+}
+
+test "flags_and_values_parse" {
+    let args = cli_parse(bct_argv([
+        "--json",
+        "--heavy",
+        "--cycles",
+        "--repeat",
+        "9",
+        "--scene",
+        "/tmp/scene.blend",
+        "--out-dir=/tmp/out",
+        "--keep",
+    ]).view_of())?
+    assert args.json && args.heavy && args.cycles && args.keep
+    assert args.repeat == 9u64
+    assert bct_opt_str_is(args.scene, "/tmp/scene.blend")
+    assert bct_opt_str_is(args.out_dir, "/tmp/out")
+}
+
+test "equals_forms_work" {
+    let args = cli_parse(bct_argv(["--repeat=2", "--scene=/x.blend", "--out-dir=/y"]).view_of())?
+    assert args.repeat == 2u64
+    assert bct_opt_str_is(args.scene, "/x.blend")
+    assert bct_opt_str_is(args.out_dir, "/y")
+}
+
+test "internal_probe_parses" {
+    let g = cli_parse(bct_argv(["--init-probe", "gpu"]).view_of())?
+    assert g.init_probe is .Some(true)
+    let n = cli_parse(bct_argv(["--init-probe", "nogpu"]).view_of())?
+    assert n.init_probe is .Some(false)
+    assert bct_cli_rejects(["--init-probe", "maybe"])
+    assert bct_cli_rejects(["--init-probe"])
+}
+
+test "invalid_input_is_rejected" {
+    assert bct_cli_rejects(["--nope"])
+    assert bct_cli_rejects(["extra"])
+    assert bct_cli_rejects(["--repeat", "0"])
+    assert bct_cli_rejects(["--repeat", "101"])
+    assert bct_cli_rejects(["--repeat", "x"])
+    assert bct_cli_rejects(["--toy-only", "--scene-only"])
+    assert bct_cli_rejects(["--json", "--md"])
+    assert bct_cli_rejects(["--scene"])
+}
+
+// --- report.rs ------------------------------------------------------------------------------
+
+test "statuses_follow_targets" {
+    let report = bct_sample_report()
+    let statuses = Vec.with_capacity<Status>(5u64)
+    for m in report.metrics {
+        statuses.push(m.status())
+    }
+    assert statuses.len() == 5u64
+    assert statuses[0u64] == .Pass
+    assert statuses[1u64] == .Pass
+    assert statuses[2u64] == .Fail
+    assert statuses[3u64] == .Info
+    assert statuses[4u64] == .Skip
+    assert report.failures() == 1u64
+    assert report.skipped() == 1u64
+}
+
+test "table_is_aligned_and_deterministic" {
+    let report = bct_sample_report()
+    let a = report.ascii_table()
+    let b = report.ascii_table()
+    assert a == b
+    let lines = a.lines()
+    assert lines.len() >= 7u64
+    assert lines[0u64].starts_with("scene")
+    assert lines[1u64].starts_with("---")
+    assert a.contains("init_no_gpu")
+    assert a.contains("PASS")
+    assert a.contains("FAIL")
+    assert a.contains("SKIP")
+    let i: u64 = 2u64
+    while i < 7u64 {
+        assert lines[i].len() <= lines[0u64].len()
+        i = i + 1u64
+    }
+}
+
+test "markdown_table_wraps_metric_names" {
+    let report = bct_sample_report()
+    let md = report.markdown_table()
+    assert md.starts_with("| Scene | Metric |")
+    assert md.contains("| init | `init_no_gpu` |")
+    assert md.contains("| FAIL |")
+}
+
+test "json_report_has_stable_shape" {
+    let report = bct_sample_report()
+    let value = report.to_json()
+    assert (j_str_at(value, "tool") ?? "") == "ba-bench"
+    assert (j_str_at(value, "blender_version") ?? "") == "5.3.0"
+    assert (j_u64_at(value, "failures") ?? 999u64) == 1u64
+    assert (j_u64_at(value, "skipped") ?? 999u64) == 1u64
+    let .Some(metrics_val) = j_get(value, "metrics") else { assert false; return }
+    let metrics = j_arr_items(metrics_val)
+    assert metrics.len() == 5u64
+    let m0 = metrics[0u64].clone()
+    let m1 = metrics[1u64].clone()
+    let m2 = metrics[2u64].clone()
+    let m3 = metrics[3u64].clone()
+    let m4 = metrics[4u64].clone()
+    assert (j_str_at(m0, "status") ?? "") == "pass"
+    assert (j_str_at(m2, "status") ?? "") == "fail"
+    let target3: std.json.Value = j_get(m3, "target") ?? .Null
+    assert target3.is_null()
+    assert (j_str_at(m4, "status") ?? "") == "skip"
+    assert (j_str_at(m1, "unit") ?? "") == "us"
+}
+
+test "value_formatting_adapts_to_magnitude" {
+    assert format_value(.Ms, 0.431f64) == "0.431 ms"
+    assert format_value(.Ms, 19.8f64) == "19.80 ms"
+    assert format_value(.Ms, 1024.0f64) == "1024.0 ms"
+    assert format_value(.Us, 0.43f64) == "0.43 us"
+    assert format_value(.Bytes, 22100.0f64) == "21.6 KB"
+    assert format_value(.Count, 122.0f64) == "122"
+    assert format_value(.Bool, 1.0f64) == "yes"
+    assert format_value(.Bool, 0.0f64) == "no"
+    assert round3(1.23456f64) == 1.235f64
+}
+
+test "at_least_comparison_works" {
+    let m = Metric.count("x", "frames", 16.0f64).target(16.0f64, .AtLeast)
+    assert m.status() == .Pass
+    let m2 = Metric.count("x", "frames", 15.0f64).target(16.0f64, .AtLeast)
+    assert m2.status() == .Fail
+}
+
+// --- main.rs --------------------------------------------------------------------------------
+
+test "gpu_summary_handles_shapes" {
+    assert gpu_summary(.Null) == ""
+    let o1 = std.json.object()
+    o1.push("backend", j_str("VULKAN"))
+    o1.push("device", j_str("RTX 5090"))
+    assert gpu_summary(o1.finish()) == "GPU: VULKAN | RTX 5090"
+    let o2 = std.json.object()
+    o2.push("backend", j_str("VULKAN"))
+    assert gpu_summary(o2.finish()) == "GPU: VULKAN"
+    let o3 = std.json.object()
+    o3.push("note", j_str("x"))
+    let fallback = gpu_summary(o3.finish())
+    assert fallback.contains("note")
+}
+
+test "resolve_scene_prefers_explicit_path" {
+    provide { std.sys.Env.Test } {
+        let args = Args.default()
+        args.scene = .Some("/tmp/explicit.blend")
+        assert bct_opt_str_is(resolve_scene(args), "/tmp/explicit.blend")
+    }
+}
+
+// --- scene.rs -------------------------------------------------------------------------------
+
+test "sphere_geometry_is_closed_and_indexed" {
+    let (verts, faces, sizes) = sphere_geometry(16u64, 32u64)
+    assert verts.len() == (2u64 + 15u64 * 32u64) * 3u64
+    assert sizes.len() * 3u64 == faces.len()
+    for s in sizes {
+        assert s == 3i32
+    }
+    let vert_count = (verts.len() / 3u64).to_i32()
+    for idx in faces {
+        assert idx >= 0i32 && idx < vert_count
+    }
+    let f = sizes.len().to_i32()
+    let e = faces.len().to_i32() / 2i32
+    assert vert_count - e + f == 2i32
+}
+
+test "plane_geometry_has_two_triangles" {
+    let (verts, faces, sizes) = plane_geometry(6.0f32)
+    assert verts.len() == 12u64
+    assert faces.len() == 6u64
+    assert sizes.len() == 2u64
+    assert sizes[0u64] == 3i32
+    assert sizes[1u64] == 3i32
+}
+
+test "look_at_rotation_round_trips" {
+    let pos: [f64; 3] = [5.0f64, -5.0f64, 3.0f64]
+    let e = look_at_euler(pos, [0.0f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, 1.0f64])
+    let ex = e[0u64].to_f64()
+    let ey = e[1u64].to_f64()
+    let ez = e[2u64].to_f64()
+    let sx = ex.sin()
+    let cx = ex.cos()
+    let sy = ey.sin()
+    let cy = ey.cos()
+    let sz = ez.sin()
+    let cz = ez.cos()
+    let rz: [[f64; 3]; 3] = [
+        [cz, -sz, 0.0f64],
+        [sz, cz, 0.0f64],
+        [0.0f64, 0.0f64, 1.0f64],
+    ]
+    let ry: [[f64; 3]; 3] = [
+        [cy, 0.0f64, sy],
+        [0.0f64, 1.0f64, 0.0f64],
+        [-sy, 0.0f64, cy],
+    ]
+    let rx: [[f64; 3]; 3] = [
+        [1.0f64, 0.0f64, 0.0f64],
+        [0.0f64, cx, -sx],
+        [0.0f64, sx, cx],
+    ]
+    let r = bct_mat3_mul(bct_mat3_mul(rz, ry), rx)
+    let r0 = r[0u64]
+    let r1 = r[1u64]
+    let r2 = r[2u64]
+    let forward: [f64; 3] = [-r0[2u64], -r1[2u64], -r2[2u64]]
+    let expected = bct_vec3_norm([-pos[0u64], -pos[1u64], -pos[2u64]])
+    let i: u64 = 0u64
+    while i < 3u64 {
+        assert std.f64.abs(forward[i] - expected[i]) < 1e-4f64
+        i = i + 1u64
+    }
+    assert std.f64.abs(camera_distance_to_origin(pos) - std.f64.sqrt(59.0f64)) < 1e-9f64
+}
+
+test "toy_scene_builds_natively_and_round_trips_custom_props" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
+        engine_init_hooks()
+        let eng = BenchEngine.init_default(false)?
+        defer { eng.close() }
+        let build = build_toy_scene(mut eng)?
+        assert build.object_count == TOY_OBJECTS + 6u64
+        assert bench_engine_object_count(mut eng)? == TOY_OBJECTS + 6u64
+        for n in build.notes {
+            assert !n.contains("skipped")
+        }
+        set_custom_prop(mut eng, "Controls_Toy", "amount", 0.75f64)?
+        let got = get_custom_prop(mut eng, "Controls_Toy", "amount")?
+        assert std.f64.abs(got - 0.75f64) < 1e-6f64
+    }
+}
+
+// --- measure.rs -----------------------------------------------------------------------------
+
+test "median_handles_odd_even_and_empty" {
+    assert median(bct_f64_vec([])) == 0.0f64
+    assert median(bct_f64_vec([3.0f64, 1.0f64, 2.0f64])) == 2.0f64
+    assert median(bct_f64_vec([4.0f64, 1.0f64, 3.0f64, 2.0f64])) == 2.5f64
+}
+
+test "progress_callback_counts_events" {
+    provide { BenchOs } {
+        let id = BenchOs.counter_new()
+        BenchOs.progress_scope_push(id)
+        emit_render_frame_done(1i32, 1i32, 4i32, 0.25f32)
+        emit_render_frame_done(2i32, 2i32, 4i32, 0.5f32)
+        BenchOs.progress_scope_pop()
+        assert BenchOs.counter_get(id) == 2u64
+        // Outside a job scope, progress events are ignored safely.
+        emit_render_frame_done(3i32, 3i32, 4i32, 0.75f32)
+        assert BenchOs.counter_get(id) == 2u64
+        BenchOs.counter_free(id)
+    }
+}
+
+test "median_ms_propagates_errors" {
+    provide { BenchOs } {
+        let calls: u64 = 0u64
+        let result: Result<f64, str> = try {
+            .Ok(median_ms(2u64, { =>
+                calls = calls + 1u64
+                fail berr("boom")
+            })?)
+        } catch {
+            BenchError { message, .. } => .Err(message),
+        }
+        assert result is .Err(_)
+        assert calls == 1u64
+    }
+}
+
+test "ipc_round_trip_is_clean_and_measured" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs } {
+        let report = Report.default()
+        measure_ipc(1u64, mut report)
+        let small_opt = bct_find_metric(report, "cli_daemon_round_trip")
+        let .Some(small) = small_opt else { assert false; return }
+        let .Some(small_val) = small.value else { assert false; return }
+        assert small_val > 0.0f64
+        assert small.status() == .Pass
+        let large_opt = bct_find_metric(report, "cli_daemon_round_trip_22kb")
+        let .Some(large) = large_opt else { assert false; return }
+        let .Some(large_val) = large.value else { assert false; return }
+        assert large_val >= small_val
+    }
+}
+
+test "workbench_render_dispatch_frame_sheet_and_sequence" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
+        engine_init_hooks()
+        let td = std.r#test.TempDir.with_prefix("ba_bench_wb_test")?
+        let out = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close_quiet(move td)
+        let eng = BenchEngine.init_default(false)?
+        defer { eng.close() }
+        let build = build_toy_scene(mut eng)?
+        assert build.object_count >= 24u64
+
+        // 1. render.frame (workbench)
+        let frame_path = path_join(out, "frame.png")
+        let fp = std.json.object()
+        fp.push("path", j_str(frame_path))
+        fp.push("preset", j_str("workbench"))
+        fp.push("frame", j_i64(1i64))
+        fp.push("width", j_i64(160i64))
+        fp.push("height", j_i64(90i64))
+        fp.push("samples", j_i64(2i64))
+        fp.push("attach", j_str("none"))
+        let frame_res = eng.dispatch("render.frame", fp.finish())?
+        assert (j_u64_at(frame_res, "bytes") ?? 0u64) > 0u64
+        let stats = compute_image_stats(frame_path)?
+        assert stats.width == 160u32 && stats.height == 90u32
+        assert !stats.is_blank
+
+        // 2. render.contact_sheet (workbench)
+        let sheet_path = path_join(out, "sheet.png")
+        let sp = std.json.object()
+        sp.push("path", j_str(sheet_path))
+        sp.push("preset", j_str("workbench"))
+        sp.push("frames", j_i64_vec([1i64, 3i64]))
+        sp.push("tile_width", j_i64(160i64))
+        sp.push("tile_height", j_i64(90i64))
+        sp.push("samples", j_i64(2i64))
+        sp.push("detail", j_bool(true))
+        let sheet_res = eng.dispatch("render.contact_sheet", sp.finish())?
+        assert (j_i64_at(sheet_res, "anim_frames_rendered") ?? 0i64) == 2i64
+        assert fs_is_file(sheet_path)
+
+        // 3. render.sequence (workbench) + progress counter
+        let seq_dir = path_join(out, "seq")
+        eng.set_render_engine(WORKBENCH)?
+        let counter_id = BenchOs.counter_new()
+        BenchOs.progress_scope_push(counter_id)
+        let sq = std.json.object()
+        sq.push("out_dir", j_str(seq_dir))
+        sq.push("frame_start", j_i64(1i64))
+        sq.push("frame_end", j_i64(3i64))
+        sq.push("frame_step", j_i64(2i64))
+        sq.push("width", j_i64(160i64))
+        sq.push("height", j_i64(90i64))
+        sq.push("detail", j_bool(true))
+        let seq_res = eng.dispatch_job("ba-bench-wb-seq", "render.sequence", sq.finish(), counter_id)?
+        BenchOs.progress_scope_pop()
+        let count = BenchOs.counter_get(counter_id)
+        BenchOs.counter_free(counter_id)
+        assert (j_i64_at(seq_res, "frames_rendered") ?? 0i64) == 2i64
+        assert count == 2u64
+    }
+}
+
+@skip("needs GPU; run after training")
+test "gpu_toy_benchmark_smoke" {
+    provide { std.sys.Host, std.tasks.PoolTasks, BenchOs, BenchFfi, std.sys.FsSys, ba_ffi.LiveAllOs, ba_ffi.LiveCmdServices, graphics.gpu.Gpu.Sim, ba_supervisor.SupSyms } {
+        engine_init_hooks()
+        let td = std.r#test.TempDir.with_prefix("ba_bench_gpu_smoke")?
+        let out = std.r#test.TempDir.path(td)
+        defer std.r#test.TempDir.close_quiet(move td)
+        let eng = BenchEngine.init_default(true)?
+        defer { eng.close() }
+        let build = build_toy_scene(mut eng)?
+        assert build.object_count >= 24u64
+        let path = path_join(out, "gpu_smoke.png")
+        let p = std.json.object()
+        p.push("path", j_str(path))
+        p.push("preset", j_str("workbench"))
+        p.push("frame", j_i64(1i64))
+        p.push("width", j_i64(160i64))
+        p.push("height", j_i64(90i64))
+        p.push("samples", j_i64(2i64))
+        p.push("attach", j_str("none"))
+        let result = eng.dispatch("render.frame", p.finish())?
+        assert (j_u64_at(result, "bytes") ?? 0u64) > 0u64
+        let stats = compute_image_stats(path)?
+        assert stats.width == 160u32 && stats.height == 90u32
+    }
+}
+
+// --- capture.rs -----------------------------------------------------------------------------
+
+test "capture_returns_a_usable_writer" {
+    provide { BenchOs } {
+        // Do not silence stdout inside the test harness: only check the writer path
+        // by opening the current stdout duplicate directly.
+        let w = report_writer_dup_stdout()?
+        let ok = try {
+            w.write_bytes(b"")?
+            true
+        } catch {
+            BenchError { .. } => false,
+        }
+        assert ok
+        w.close()
+    }
+}

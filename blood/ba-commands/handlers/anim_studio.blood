@@ -1,0 +1,2051 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.handlers.anim_studio
+
+/// Scene ID property storing Studio timeline provenance metadata.
+pub const TIMELINE_PROP: str = "baku_anim_studio"
+
+pub fn handle_fullbody_ik(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.rig.AnimSvc } {
+    let req = fullbody_ik_req_from_params(params)?
+    let resp = ba_commands.svc.rig.AnimSvc.solve_fullbody_ik(req)?
+    .Ok(fullbody_ik_resp_json(resp))
+}
+
+pub fn handle_keys_list(mut ctx: ba_commands.state.CommandContext, _params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let meta = load_meta(ctx.engine)
+    if meta.tracks.is_empty() {
+        meta.tracks = enrich_tracks(ctx.engine)
+    }
+    let n = meta.tracks.len()
+    let i: u64 = 0u64
+    while i < n {
+        if meta.tracks[i].sparkline.is_empty() {
+            let length = meta.tracks[i].length
+            let len_for = if length > 1i32 { length } else { 1i32 }
+            let actor = meta.tracks[i].actor.clone()
+            let samples = actor_samples(ctx.engine, actor, len_for)
+            let sp = compute_sparkline(len_for, samples)
+            meta.tracks[i].sparkline = sp
+        }
+        i = i + 1u64
+    }
+    .Ok(meta_json(meta))
+}
+
+pub fn handle_keys_set(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let actor = require_str_param(params, "actor")?
+    let clip_opt: Option<str> = ba_commands.jv.str_at(params, "clip")
+    let frame = require_i32_param(params, "frame")?
+    let author = parse_author(ba_commands.jv.get(params, "author"), ba_commands.svc.types.KeyAuthor.Animator)?
+    let ease_in = parse_ease(ba_commands.jv.get(params, "ease_in"), "ease_in")?
+    let ease_out = parse_ease(ba_commands.jv.get(params, "ease_out"), "ease_out")?
+    let respect = opt_bool_param(params, "respect_animator_locks", true)?
+    let meta = load_meta(ctx.engine)
+    let key = set_key(mut meta, actor, clip_opt, frame, author, ease_in, ease_out, respect)?
+    store_meta(mut ctx.engine, meta)?
+    let clip_out = resolved_clip(meta, clip_opt)
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "ok", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut out, "actor", ba_commands.jv.str_v(actor))
+    ba_commands.jv.set(mut out, "clip", ba_commands.jv.str_v(clip_out))
+    ba_commands.jv.set(mut out, "frame", ba_commands.jv.i32_v(key.frame))
+    ba_commands.jv.set(mut out, "author", ba_commands.jv.str_v(author_str(key.author)))
+    ba_commands.jv.set(mut out, "ease_in", ba_commands.jv.str_v(ease_str(key.ease_in)))
+    ba_commands.jv.set(mut out, "ease_out", ba_commands.jv.str_v(ease_str(key.ease_out)))
+    let key_val = key_json(key)
+    ba_commands.jv.set(mut out, "key", key_val)
+    .Ok(out)
+}
+
+pub fn handle_keys_delete(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let actor = require_str_param(params, "actor")?
+    let clip_opt: Option<str> = ba_commands.jv.str_at(params, "clip")
+    let frame = require_i32_param(params, "frame")?
+    let author = parse_author(ba_commands.jv.get(params, "author"), ba_commands.svc.types.KeyAuthor.Agent)?
+    let respect = opt_bool_param(params, "respect_animator_locks", true)?
+    let meta = load_meta(ctx.engine)
+    let removed = delete_key(mut meta, actor, clip_opt, frame, author, respect)?
+    store_meta(mut ctx.engine, meta)?
+    let clip_out = resolved_clip(meta, clip_opt)
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "ok", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut out, "removed", ba_commands.jv.bool_v(removed))
+    ba_commands.jv.set(mut out, "actor", ba_commands.jv.str_v(actor))
+    ba_commands.jv.set(mut out, "clip", ba_commands.jv.str_v(clip_out))
+    ba_commands.jv.set(mut out, "frame", ba_commands.jv.i32_v(frame))
+    .Ok(out)
+}
+
+pub fn handle_track_add(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let actor = require_str_param(params, "actor")?
+    let clip_opt: Option<str> = ba_commands.jv.str_at(params, "clip")
+    let length = opt_i32_param(params, "length", 120i32)?
+    let fps = opt_f32_param(params, "fps", 60.0f32)?
+    let looping = match ba_commands.jv.bool_at(params, "loop") {
+        .Some(b) => b,
+        .None => match ba_commands.jv.bool_at(params, "looping") {
+            .Some(b) => b,
+            .None => true,
+        },
+    }
+    let meta = load_meta(ctx.engine)
+    let clip_res = resolved_clip(meta, clip_opt)
+    let idx = add_track(mut meta, actor, clip_res, length, fps, looping)?
+    store_meta(mut ctx.engine, meta)?
+    let actor_out = meta.tracks[idx].actor.clone()
+    let clip_out = meta.tracks[idx].clip.clone()
+    let length_out = meta.tracks[idx].length
+    let fps_out = meta.tracks[idx].fps
+    let loop_out = meta.tracks[idx].looping
+    let track_val = track_json(meta.tracks[idx])
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "ok", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut out, "actor", ba_commands.jv.str_v(actor_out))
+    ba_commands.jv.set(mut out, "clip", ba_commands.jv.str_v(clip_out))
+    ba_commands.jv.set(mut out, "length", ba_commands.jv.i32_v(length_out))
+    ba_commands.jv.set(mut out, "fps", ba_commands.jv.f32_v(fps_out))
+    ba_commands.jv.set(mut out, "loop", ba_commands.jv.bool_v(loop_out))
+    ba_commands.jv.set(mut out, "track", track_val)
+    .Ok(out)
+}
+
+pub fn handle_clip_set_length(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let length = require_i32_param(params, "length")?
+    let sync_scene = opt_bool_param(params, "sync_scene", true)?
+    let clip_opt: Option<str> = ba_commands.jv.str_at(params, "clip")
+    let actor_opt = opt_nonblank_str(params, "actor")
+    let meta = load_meta(ctx.engine)
+    let clip_res = resolved_clip(meta, clip_opt)
+    let set_len = set_clip_length(mut meta, actor_opt, clip_res, length)?
+    store_meta(mut ctx.engine, meta)?
+    if sync_scene {
+        let scene = active_scene(ctx.engine)?
+        match ctx.engine.set_i32(scene, "frame_end", set_len) {
+            .Ok(_) => {}
+            .Err(err) => return .Err(ba_commands.jv.err_internal("setting scene frame_end: ${err.message}")),
+        }
+    }
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "ok", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut out, "clip", ba_commands.jv.str_v(clip_res))
+    ba_commands.jv.set(mut out, "length", ba_commands.jv.i32_v(set_len))
+    ba_commands.jv.set(mut out, "scene_synced", ba_commands.jv.bool_v(sync_scene))
+    .Ok(out)
+}
+
+pub fn handle_clip_set_loop(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let looping = match ba_commands.jv.get(params, "loop") {
+        .Some(_) => match ba_commands.jv.bool_at(params, "loop") {
+            .Some(b) => b,
+            .None => return .Err(ba_commands.jv.err_val("invalid parameters for 'loop': expected boolean")),
+        },
+        .None => match ba_commands.jv.bool_at(params, "looping") {
+            .Some(b) => b,
+            .None => return .Err(ba_commands.jv.err_val("invalid parameters for 'loop': expected boolean")),
+        },
+    }
+    let clip_opt: Option<str> = ba_commands.jv.str_at(params, "clip")
+    let actor_opt = opt_nonblank_str(params, "actor")
+    let meta = load_meta(ctx.engine)
+    let clip_res = resolved_clip(meta, clip_opt)
+    let loop_set = set_clip_loop(mut meta, actor_opt, clip_res, looping)?
+    store_meta(mut ctx.engine, meta)?
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "ok", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut out, "clip", ba_commands.jv.str_v(clip_res))
+    ba_commands.jv.set(mut out, "loop", ba_commands.jv.bool_v(loop_set))
+    .Ok(out)
+}
+
+pub fn handle_rig_transfer_weights(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.rig.AnimSvc } {
+    let source_name = require_str_param(params, "source")?
+    let target_name = require_str_param(params, "target")?
+    if source_name == target_name {
+        return .Err(ba_commands.jv.err_val("source and target must be distinct mesh objects"))
+    }
+    let mode_s = match ba_commands.jv.str_at(params, "mode") {
+        .None => "smooth",
+        .Some(s) => match s {
+            "smooth" => "smooth",
+            "rigid_islands" => "rigid_islands",
+            "single_bone" => "single_bone",
+            _ => return .Err(ba_commands.jv.err_val("mode must be 'smooth', 'rigid_islands' or 'single_bone', got '${s}'")),
+        },
+    }
+    let max_influences = u32_param_in_range(params, "max_influences", 4u32, 1u32, 32u32, "max_influences must be an integer in 1..=32")?
+    let min_weight = opt_f32_param(params, "min_weight", 0.0001f32)?
+    let min_normal_dot = opt_f32_param(params, "min_normal_dot", -0.15f32)?
+    let smooth_iters = u32_param_in_range(params, "smooth_iters", 2u32, 0u32, 32u32, "smooth_iters must be an integer in 0..=32")?
+    let smooth_alpha = opt_f32_param(params, "smooth_alpha", 0.35f32)?
+    let single_bone: Option<str> = ba_commands.jv.str_at(params, "single_bone")
+    let reduce_to: Option<str> = match ba_commands.jv.str_at(params, "reduce_to") {
+        .None => .None,
+        .Some(s) => if is_blank(s) { .None } else { .Some(s) },
+    }
+    let mask_covered_body = opt_bool_param(params, "mask_covered_body", false)?
+    let mask_margin_m = opt_f32_param(params, "mask_margin_m", 0.012f32)?
+    let mask_group = match ba_commands.jv.str_at(params, "mask_group") {
+        .Some(s) => if s.len() == 0u64 { "Mask" } else { s },
+        .None => "Mask",
+    }
+    let bind_armature = opt_bool_param(params, "bind_armature", true)?
+    let run_poke_audit = opt_bool_param(params, "check_poke_through", false)?
+
+    let source_h = find_mesh_object(ctx.engine, source_name, "source")?
+    let target_h = find_mesh_object(ctx.engine, target_name, "target")?
+    let explicit_arm: Option<str> = ba_commands.jv.str_at(params, "armature")
+    let arm_resolved = resolve_armature_handle(ctx.engine, source_h, explicit_arm)?
+    let arm_h_opt: Option<ba_commands.dom.Handle> = .None
+    let arm_name_opt: Option<str> = .None
+    match arm_resolved {
+        .Some(pair) => {
+            arm_h_opt = .Some(pair.0)
+            arm_name_opt = .Some(pair.1)
+        }
+        .None => {}
+    }
+
+    let source_geom = match ba_commands.dom.mesh_geometry(ctx.engine, source_h) {
+        .Ok(g) => g,
+        .Err(err) => return .Err(ba_commands.jv.err_internal("reading source mesh '${source_name}': ${err.message}")),
+    }
+    let target_geom = match ba_commands.dom.mesh_geometry(ctx.engine, target_h) {
+        .Ok(g) => g,
+        .Err(err) => return .Err(ba_commands.jv.err_internal("reading target mesh '${target_name}': ${err.message}")),
+    }
+    let source_obj_data = match ctx.engine.object_data_by_handle(source_h) {
+        .Ok(o) => o,
+        .Err(err) => return .Err(ba_commands.jv.err_internal("reading source mesh '${source_name}': ${err.message}")),
+    }
+    let source_world = ctx.engine.world_matrix_of(source_name)
+    let target_world = ctx.engine.world_matrix_of(target_name)
+    let (source_pos, source_tris) = triangulate_mesh(source_geom, source_world)
+    let (target_pos, target_tris) = triangulate_mesh(target_geom, target_world)
+    let vertex_count = target_pos.len()
+
+    let (source_bone_names, source_weights) = load_weights_from_object(source_obj_data, source_pos.len())
+    if source_bone_names.is_empty() {
+        return .Err(ba_commands.jv.err_val("source mesh '${source_name}' has no vertex groups to transfer"))
+    }
+    let bone_parents = read_bone_parent_indices(ctx.engine, arm_h_opt, source_bone_names.view_of())
+
+    let req = ba_commands.svc.types.WeightTransferReq {
+        source_positions: source_pos.clone(),
+        source_triangles: source_tris.clone(),
+        source_bone_names: source_bone_names,
+        source_bone_parents: bone_parents,
+        source_weights: source_weights,
+        target_positions: target_pos.clone(),
+        target_triangles: target_tris.clone(),
+        mode: mode_s.clone(),
+        max_influences: max_influences,
+        min_weight: min_weight,
+        min_normal_dot: min_normal_dot,
+        smooth_iters: smooth_iters,
+        smooth_alpha: smooth_alpha,
+        single_bone: single_bone,
+        reduce_to: reduce_to,
+        mask_covered_body: mask_covered_body,
+        mask_margin_m: mask_margin_m,
+    }
+    let output = ba_commands.svc.rig.AnimSvc.transfer_weights(req)?
+    let packed = pack_weights(output.bone_names.view_of(), output.vertex_weights.view_of())
+    let groups_assigned = packed.len()
+
+    clear_vertex_groups(mut ctx.engine, target_h)?
+    write_packed_groups(mut ctx.engine, target_h, packed)?
+
+    let bound_armature: Option<str> = .None
+    let modifier_name: Option<str> = .None
+    if bind_armature {
+        match arm_h_opt {
+            .Some(arm_h) => {
+                let mod_name = bind_armature_modifier(mut ctx.engine, target_h, arm_h)?
+                modifier_name = .Some(mod_name)
+                match arm_name_opt {
+                    .Some(an) => bound_armature = .Some(an.clone()),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+
+    if mask_covered_body && !output.covered_body_vertices.is_empty() {
+        let ones = Vec.filled<f32>(output.covered_body_vertices.len(), 1.0f32)
+        match ctx.engine.vertex_group_assign(source_h, mask_group, output.covered_body_vertices.view_of(), ones.view_of(), 0i32) {
+            .Ok(_) => {}
+            .Err(err) => return .Err(ba_commands.jv.err_internal("writing covered body mask '${mask_group}': ${err.message}")),
+        }
+    }
+
+    let poke_val = ba_commands.jv.null_v()
+    if run_poke_audit {
+        let audit = ba_commands.svc.rig.AnimSvc.check_poke_through(ba_commands.svc.types.PokeThroughReq {
+            body_positions: source_pos,
+            body_triangles: source_tris,
+            garment_positions: target_pos,
+            garment_triangles: target_tris,
+            shell_thickness_m: 0.025f32,
+            tolerance_m: 0.0005f32,
+        })?
+        poke_val = poke_through_json(audit)
+    }
+
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "ok", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut out, "source", ba_commands.jv.str_v(source_name))
+    ba_commands.jv.set(mut out, "target", ba_commands.jv.str_v(target_name))
+    ba_commands.jv.set(mut out, "armature", opt_str_value(bound_armature))
+    ba_commands.jv.set(mut out, "modifier", opt_str_value(modifier_name))
+    ba_commands.jv.set(mut out, "mode", ba_commands.jv.str_v(mode_s))
+    ba_commands.jv.set(mut out, "vertices", ba_commands.jv.u64_v(vertex_count))
+    ba_commands.jv.set(mut out, "groups_assigned", ba_commands.jv.u64_v(groups_assigned))
+    ba_commands.jv.set(mut out, "max_influences", ba_commands.jv.u32_v(max_influences))
+    ba_commands.jv.set(mut out, "island_count", ba_commands.jv.u64_v(output.island_count))
+    ba_commands.jv.set(mut out, "fallback_vertices", ba_commands.jv.u64_v(output.fallback_vertices))
+    ba_commands.jv.set(mut out, "max_projection_distance_m", ba_commands.jv.f32_v(output.max_projection_distance_m))
+    ba_commands.jv.set(mut out, "masked_body_vertices", ba_commands.jv.u64_v(output.covered_body_vertices.len()))
+    ba_commands.jv.set(mut out, "poke_through", poke_val)
+    ba_commands.jv.set(mut out, "transfer_us", ba_commands.jv.u64_v(output.transfer_us))
+    .Ok(out)
+}
+
+pub fn handle_rig_reduce_game_rig(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.rig.AnimSvc } {
+    let obj_name = require_str_param(params, "object")?
+    let preset_str = match ba_commands.jv.str_at(params, "preset") {
+        .Some(s) => s,
+        .None => match ba_commands.jv.str_at(params, "reduce_to") {
+            .Some(s) => s,
+            .None => "ue_mannequin",
+        },
+    }
+    let max_influences = u32_param_in_range(params, "max_influences", 4u32, 1u32, 32u32, "max_influences must be an integer in 1..=32")?
+    let min_weight = opt_f32_param(params, "min_weight", 0.0001f32)?
+
+    let obj_h = find_mesh_object(ctx.engine, obj_name, "object")?
+    let explicit_arm: Option<str> = ba_commands.jv.str_at(params, "armature")
+    let arm_resolved = resolve_armature_handle(ctx.engine, obj_h, explicit_arm)?
+    let arm_h_opt: Option<ba_commands.dom.Handle> = .None
+    match arm_resolved {
+        .Some(pair) => arm_h_opt = .Some(pair.0),
+        .None => {}
+    }
+    let geom = match ba_commands.dom.mesh_geometry(ctx.engine, obj_h) {
+        .Ok(g) => g,
+        .Err(err) => return .Err(ba_commands.jv.err_internal("reading mesh '${obj_name}': ${err.message}")),
+    }
+    let n_verts = geom.positions.len()
+    let obj_data = match ctx.engine.object_data_by_handle(obj_h) {
+        .Ok(o) => o,
+        .Err(err) => return .Err(ba_commands.jv.err_internal("reading mesh '${obj_name}': ${err.message}")),
+    }
+    let (group_names, weights) = load_weights_from_object(obj_data, n_verts)
+    if group_names.is_empty() {
+        return .Err(ba_commands.jv.err_val("mesh '${obj_name}' has no vertex groups to reduce"))
+    }
+    let groups_before = group_names.len()
+    let bone_parents = read_bone_parent_indices(ctx.engine, arm_h_opt, group_names.view_of())
+    let req = ba_commands.svc.types.GameRigReduceReq {
+        bone_names: group_names,
+        bone_parents: bone_parents,
+        vertex_weights: weights,
+        preset: preset_str.clone(),
+        max_influences: max_influences,
+        min_weight: min_weight,
+    }
+    let resp = ba_commands.svc.rig.AnimSvc.reduce_game_rig(req)?
+    let packed = pack_weights(resp.bone_names.view_of(), resp.vertex_weights.view_of())
+    let groups_after = packed.len()
+
+    clear_vertex_groups(mut ctx.engine, obj_h)?
+    write_packed_groups(mut ctx.engine, obj_h, packed)?
+    let bones_arr = ba_commands.jv.arr()
+    let bi: u64 = 0u64
+    let bn = resp.bone_names.len()
+    while bi < bn {
+        let name = resp.bone_names[bi].clone()
+        let nv = ba_commands.jv.str_v(name)
+        ba_commands.jv.push(mut bones_arr, nv)
+        bi = bi + 1u64
+    }
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "ok", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut out, "object", ba_commands.jv.str_v(obj_name))
+    ba_commands.jv.set(mut out, "preset", ba_commands.jv.str_v(preset_str))
+    ba_commands.jv.set(mut out, "vertices", ba_commands.jv.u64_v(n_verts))
+    ba_commands.jv.set(mut out, "groups_before", ba_commands.jv.u64_v(groups_before))
+    ba_commands.jv.set(mut out, "groups_after", ba_commands.jv.u64_v(groups_after))
+    ba_commands.jv.set(mut out, "max_influences", ba_commands.jv.u32_v(max_influences))
+    ba_commands.jv.set(mut out, "bones", bones_arr)
+    .Ok(out)
+}
+
+pub fn handle_rig_check_poke_through(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.rig.AnimSvc } {
+    let body_name = alias_str_req(params, "body", "source", "expected non-empty 'body' (or 'source') object name")?
+    let garment_name = alias_str_req(params, "garment", "target", "expected non-empty 'garment' (or 'target') object name")?
+    let evaluated = opt_bool_param(params, "evaluated", true)?
+    let shell_thickness_m = opt_f32_param(params, "shell_thickness_m", 0.025f32)?
+    let tolerance_m = opt_f32_param(params, "tolerance_m", 0.0005f32)?
+    let body_geo = surface_world_triangles(ctx.engine, body_name, "body", evaluated)?
+    let garment_geo = surface_world_triangles(ctx.engine, garment_name, "garment", evaluated)?
+    let report = ba_commands.svc.rig.AnimSvc.check_poke_through(ba_commands.svc.types.PokeThroughReq {
+        body_positions: body_geo.1,
+        body_triangles: body_geo.2,
+        garment_positions: garment_geo.1,
+        garment_triangles: garment_geo.2,
+        shell_thickness_m: shell_thickness_m,
+        tolerance_m: tolerance_m,
+    })?
+    .Ok(poke_through_json(report))
+}
+
+priv fn invalid(message: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val(message)
+}
+
+priv fn internal(message: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_internal(message)
+}
+
+priv fn animator_locked(actor: str, clip: str, frame: i32) -> ba_protocol.CommandError {
+    let msg = "keyframe ${frame} of ${actor}/${clip} is locked by an animator"
+    let hint = "Set respect_animator_locks=false only when intentionally overriding an animator key."
+    ba_commands.jv.err_state_hint(msg, hint)
+}
+
+priv fn active_scene(e: ba_commands.dom.NativeEngine) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    match e.active_scene() {
+        .Ok(h) => .Ok(h),
+        .Err(err) => .Err(internal("reading the active scene: ${err.message}")),
+    }
+}
+
+priv fn default_meta() -> ba_commands.svc.types.StudioTimelineMeta {
+    ba_commands.svc.types.StudioTimelineMeta {
+        schema: ba_commands.svc.types.TIMELINE_SCHEMA.clone(),
+        active_clip: "",
+        tracks: Vec.new<ba_commands.svc.types.TimelineTrack>(),
+    }
+}
+
+priv fn load_meta(e: ba_commands.dom.NativeEngine) -> ba_commands.svc.types.StudioTimelineMeta {
+    let def = default_meta()
+    let sc = match e.active_scene() {
+        .Ok(h) => h,
+        .Err(_) => return def,
+    }
+    let prop_val = match e.idprop_get(sc, TIMELINE_PROP) {
+        .Ok(v) => v,
+        .Err(_) => return def,
+    }
+    let text = match prop_val {
+        .Str { value } => value,
+        _ => return def,
+    }
+    let parsed = match ba_commands.jv.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => return def,
+    }
+    let meta = meta_from_json(parsed)
+    meta.schema = ba_commands.svc.types.TIMELINE_SCHEMA.clone()
+    meta
+}
+
+priv fn store_meta(mut e: ba_commands.dom.NativeEngine, meta: ba_commands.svc.types.StudioTimelineMeta) -> Result<(), ba_protocol.CommandError> {
+    let scene = active_scene(e)?
+    let val = meta_json(meta)
+    let text = ba_commands.jv.encode(val)
+    match e.idprop_set(scene, TIMELINE_PROP, ba_commands.jv.str_v(text)) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(internal("storing timeline metadata: ${err.message}")),
+    }
+}
+
+priv fn scene_frame_end(e: ba_commands.dom.NativeEngine) -> i32 {
+    match e.active_scene_data() {
+        .Ok(sc) => if sc.frame_end > 1i32 { sc.frame_end } else { 1i32 },
+        .Err(_) => 250i32,
+    }
+}
+
+priv fn scene_fps(e: ba_commands.dom.NativeEngine) -> f32 {
+    match e.active_scene_data() {
+        .Ok(sc) => {
+            let rs = sc.render
+            let num = if rs.fps > 0i32 { rs.fps } else { 1i32 }
+            let base = rs.fps_base
+            let b = if std.f32.is_finite(base) && base > 0.0f32 { base } else { 1.0f32 }
+            num.to_f32() / b
+        }
+        .Err(_) => 24.0f32,
+    }
+}
+
+priv fn is_blank(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if !(b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn val_is_null(v: std.json.Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn require_str_param(v: std.json.Value, key: str) -> Result<str, ba_protocol.CommandError> {
+    match ba_commands.jv.str_at(v, key) {
+        .Some(s) => if s.len() == 0u64 { .Err(invalid("invalid parameters for '${key}': expected non-empty string")) } else { .Ok(s) },
+        .None => .Err(invalid("invalid parameters for '${key}': expected non-empty string")),
+    }
+}
+
+priv fn require_i32_param(v: std.json.Value, key: str) -> Result<i32, ba_protocol.CommandError> {
+    match ba_commands.jv.i32_at(v, key) {
+        .Some(n) => .Ok(n),
+        .None => .Err(invalid("invalid parameters for '${key}': expected integer")),
+    }
+}
+
+priv fn opt_i32_param(v: std.json.Value, key: str, default: i32) -> Result<i32, ba_protocol.CommandError> {
+    match ba_commands.jv.get(v, key) {
+        .None => .Ok(default),
+        .Some(raw) => match raw {
+            .Null => .Ok(default),
+            _ => match ba_commands.jv.i32_at(v, key) {
+                .Some(n) => .Ok(n),
+                .None => .Err(invalid("invalid parameters for '${key}': expected integer")),
+            },
+        },
+    }
+}
+
+priv fn opt_bool_param(v: std.json.Value, key: str, default: bool) -> Result<bool, ba_protocol.CommandError> {
+    match ba_commands.jv.get(v, key) {
+        .None => .Ok(default),
+        .Some(raw) => match raw {
+            .Null => .Ok(default),
+            _ => match ba_commands.jv.bool_at(v, key) {
+                .Some(b) => .Ok(b),
+                .None => .Err(invalid("invalid parameters for '${key}': expected boolean")),
+            },
+        },
+    }
+}
+
+priv fn opt_f32_param(v: std.json.Value, key: str, default: f32) -> Result<f32, ba_protocol.CommandError> {
+    match ba_commands.jv.get(v, key) {
+        .None => .Ok(default),
+        .Some(raw) => match raw {
+            .Null => .Ok(default),
+            _ => match ba_commands.jv.f32_at(v, key) {
+                .Some(x) => .Ok(x),
+                .None => .Err(invalid("invalid parameters for '${key}': expected number")),
+            },
+        },
+    }
+}
+
+priv fn opt_u32_param(v: std.json.Value, key: str, default: u32) -> Result<u32, ba_protocol.CommandError> {
+    match ba_commands.jv.get(v, key) {
+        .None => .Ok(default),
+        .Some(raw) => match raw {
+            .Null => .Ok(default),
+            _ => match ba_commands.jv.u32_at(v, key) {
+                .Some(n) => .Ok(n),
+                .None => .Err(invalid("invalid parameters for '${key}': expected integer")),
+            },
+        },
+    }
+}
+
+priv fn u32_param_in_range(v: std.json.Value, key: str, default: u32, lo: u32, hi: u32, msg: str) -> Result<u32, ba_protocol.CommandError> {
+    match ba_commands.jv.get(v, key) {
+        .None => .Ok(default),
+        .Some(raw) => match raw {
+            .Null => .Ok(default),
+            _ => match ba_commands.jv.u64_at(v, key) {
+                .Some(n) => {
+                    if n < lo.to_u64() || n > hi.to_u64() {
+                        .Err(invalid(msg))
+                    } else {
+                        .Ok(n.to_u32())
+                    }
+                }
+                .None => .Err(invalid(msg)),
+            },
+        },
+    }
+}
+
+priv fn opt_nonblank_str(v: std.json.Value, key: str) -> Option<str> {
+    match ba_commands.jv.str_at(v, key) {
+        .Some(s) => if is_blank(s) { .None } else { .Some(s) },
+        .None => .None,
+    }
+}
+
+priv fn alias_str_req(v: std.json.Value, primary: str, alias: str, msg: str) -> Result<str, ba_protocol.CommandError> {
+    let s = match ba_commands.jv.str_at(v, primary) {
+        .Some(x) => Option.Some(x),
+        .None => ba_commands.jv.str_at(v, alias),
+    }
+    match s {
+        .Some(x) => if x.len() == 0u64 { .Err(invalid(msg)) } else { .Ok(x) },
+        .None => .Err(invalid(msg)),
+    }
+}
+
+priv fn parse_author(value: Option<std.json.Value>, default: ba_commands.svc.types.KeyAuthor) -> Result<ba_commands.svc.types.KeyAuthor, ba_protocol.CommandError> {
+    match value {
+        .None => .Ok(default),
+        .Some(v) => match v {
+            .Null => .Ok(default),
+            .Str { value: s } => match s {
+                "animator" => .Ok(ba_commands.svc.types.KeyAuthor.Animator),
+                "agent" => .Ok(ba_commands.svc.types.KeyAuthor.Agent),
+                _ => .Err(invalid("author must be 'animator' or 'agent'")),
+            },
+            _ => .Err(invalid("author must be 'animator' or 'agent'")),
+        },
+    }
+}
+
+priv fn parse_ease(value: Option<std.json.Value>, field: str) -> Result<Option<ba_commands.svc.types.KeyEase>, ba_protocol.CommandError> {
+    match value {
+        .None => .Ok(.None),
+        .Some(v) => match v {
+            .Null => .Ok(.None),
+            .Str { value: s } => match s {
+                "auto" => .Ok(.Some(ba_commands.svc.types.KeyEase.Auto)),
+                "linear" => .Ok(.Some(ba_commands.svc.types.KeyEase.Linear)),
+                "step" => .Ok(.Some(ba_commands.svc.types.KeyEase.Step)),
+                "ease" => .Ok(.Some(ba_commands.svc.types.KeyEase.Ease)),
+                _ => .Err(invalid("${field} must be one of auto, linear, step, ease")),
+            },
+            _ => .Err(invalid("${field} must be one of auto, linear, step, ease")),
+        },
+    }
+}
+
+priv fn key_author_from_str(s: str) -> ba_commands.svc.types.KeyAuthor {
+    match s {
+        "agent" => ba_commands.svc.types.KeyAuthor.Agent,
+        _ => ba_commands.svc.types.KeyAuthor.Animator,
+    }
+}
+
+priv fn key_ease_from_str(s: str) -> ba_commands.svc.types.KeyEase {
+    match s {
+        "linear" => ba_commands.svc.types.KeyEase.Linear,
+        "step" => ba_commands.svc.types.KeyEase.Step,
+        "ease" => ba_commands.svc.types.KeyEase.Ease,
+        _ => ba_commands.svc.types.KeyEase.Auto,
+    }
+}
+
+priv fn author_str(a: ba_commands.svc.types.KeyAuthor) -> str {
+    match a {
+        ba_commands.svc.types.KeyAuthor.Animator => "animator",
+        ba_commands.svc.types.KeyAuthor.Agent => "agent",
+    }
+}
+
+priv fn ease_str(e: ba_commands.svc.types.KeyEase) -> str {
+    match e {
+        ba_commands.svc.types.KeyEase.Auto => "auto",
+        ba_commands.svc.types.KeyEase.Linear => "linear",
+        ba_commands.svc.types.KeyEase.Step => "step",
+        ba_commands.svc.types.KeyEase.Ease => "ease",
+    }
+}
+
+priv fn resolved_clip(meta: ba_commands.svc.types.StudioTimelineMeta, clip: Option<str>) -> str {
+    match clip {
+        .Some(c) => {
+            if !is_blank(c) {
+                c.clone()
+            } else if is_blank(meta.active_clip) {
+                "default"
+            } else {
+                meta.active_clip.clone()
+            }
+        }
+        .None => if is_blank(meta.active_clip) { "default" } else { meta.active_clip.clone() },
+    }
+}
+
+priv fn resolve_clip_strict(meta: ba_commands.svc.types.StudioTimelineMeta, clip: Option<str>) -> Result<str, ba_protocol.CommandError> {
+    match clip {
+        .Some(c) => {
+            if is_blank(c) {
+                return .Err(invalid("clip must not be empty"))
+            }
+            .Ok(c.clone())
+        },
+        .None => {
+            if is_blank(meta.active_clip) {
+                .Ok("default")
+            } else {
+                .Ok(meta.active_clip.clone())
+            }
+        }
+    }
+}
+
+priv fn find_track_index(meta: ba_commands.svc.types.StudioTimelineMeta, actor: str, clip: str) -> Option<u64> {
+    let n = meta.tracks.len()
+    let i: u64 = 0u64
+    while i < n {
+        if meta.tracks[i].actor == actor && meta.tracks[i].clip == clip {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn add_track(mut meta: ba_commands.svc.types.StudioTimelineMeta, actor: str, clip: str, length: i32, fps: f32, looping: bool) -> Result<u64, ba_protocol.CommandError> {
+    if is_blank(actor) {
+        return .Err(invalid("actor must not be empty"))
+    }
+    if length < 1i32 {
+        return .Err(invalid("length must be positive"))
+    }
+    if !std.f32.is_finite(fps) || fps <= 0.0f32 {
+        return .Err(invalid("fps must be a positive number"))
+    }
+    match find_track_index(meta, actor.clone(), clip.clone()) {
+        .Some(idx) => {
+            meta.tracks[idx].length = length
+            meta.tracks[idx].fps = fps
+            meta.tracks[idx].looping = looping
+            return .Ok(idx)
+        },
+        .None => {}
+    }
+    let idx = meta.tracks.len()
+    let track = ba_commands.svc.types.TimelineTrack {
+        actor: actor.clone(),
+        clip: clip.clone(),
+        length: length,
+        fps: fps,
+        looping: looping,
+        keys: Vec.new<ba_commands.svc.types.TimelineKey>(),
+        sparkline: Vec.new<f32>(),
+    }
+    meta.tracks.push(track)
+    .Ok(idx)
+}
+
+priv fn set_key(mut meta: ba_commands.svc.types.StudioTimelineMeta, actor: str, clip: Option<str>, frame: i32, author: ba_commands.svc.types.KeyAuthor, ease_in: Option<ba_commands.svc.types.KeyEase>, ease_out: Option<ba_commands.svc.types.KeyEase>, respect: bool) -> Result<ba_commands.svc.types.TimelineKey, ba_protocol.CommandError> {
+    if is_blank(actor) {
+        return .Err(invalid("actor must not be empty"))
+    }
+    let clip_res = resolve_clip_strict(meta, clip)?
+    let idx = match find_track_index(meta, actor, clip_res) {
+        .Some(i) => i,
+        .None => {
+            let new_idx = meta.tracks.len()
+            let track = ba_commands.svc.types.TimelineTrack {
+                actor: actor.clone(),
+                clip: clip_res.clone(),
+                length: 120i32,
+                fps: 60.0f32,
+                looping: true,
+                keys: Vec.new<ba_commands.svc.types.TimelineKey>(),
+                sparkline: Vec.new<f32>(),
+            }
+            meta.tracks.push(track)
+            new_idx
+        }
+    }
+    let found: Option<u64> = .None
+    let kn = meta.tracks[idx].keys.len()
+    let ki: u64 = 0u64
+    while ki < kn {
+        if meta.tracks[idx].keys[ki].frame == frame {
+            found = .Some(ki)
+            break
+        }
+        ki = ki + 1u64
+    }
+    match found {
+        .Some(pos) => {
+            let existing_author = meta.tracks[idx].keys[pos].author
+            if respect && existing_author == ba_commands.svc.types.KeyAuthor.Animator && author == ba_commands.svc.types.KeyAuthor.Agent {
+                return .Err(animator_locked(actor, clip_res, frame))
+            }
+            meta.tracks[idx].keys[pos].author = author
+            match ease_in {
+                .Some(e) => meta.tracks[idx].keys[pos].ease_in = e,
+                .None => {}
+            }
+            match ease_out {
+                .Some(e) => meta.tracks[idx].keys[pos].ease_out = e,
+                .None => {}
+            }
+            let k = meta.tracks[idx].keys[pos]
+            .Ok(k)
+        }
+        .None => {
+            let ei = match ease_in {
+                .Some(e) => e,
+                .None => ba_commands.svc.types.KeyEase.Auto,
+            }
+            let eo = match ease_out {
+                .Some(e) => e,
+                .None => ba_commands.svc.types.KeyEase.Auto,
+            }
+            let new_key = ba_commands.svc.types.TimelineKey {
+                frame: frame,
+                author: author,
+                ease_in: ei,
+                ease_out: eo,
+            }
+            meta.tracks[idx].keys.push(new_key)
+            let klen = meta.tracks[idx].keys.len()
+            if klen > 1u64 {
+                let ii: u64 = 1u64
+                while ii < klen {
+                    let jj: u64 = ii
+                    while jj > 0u64 {
+                        let prev = meta.tracks[idx].keys[jj - 1u64]
+                        let cur = meta.tracks[idx].keys[jj]
+                        if prev.frame > cur.frame {
+                            meta.tracks[idx].keys[jj - 1u64] = cur
+                            meta.tracks[idx].keys[jj] = prev
+                        } else {
+                            break
+                        }
+                        jj = jj - 1u64
+                    }
+                    ii = ii + 1u64
+                }
+            }
+            .Ok(new_key)
+        }
+    }
+}
+
+priv fn delete_key(mut meta: ba_commands.svc.types.StudioTimelineMeta, actor: str, clip: Option<str>, frame: i32, author: ba_commands.svc.types.KeyAuthor, respect: bool) -> Result<bool, ba_protocol.CommandError> {
+    if is_blank(actor) {
+        return .Err(invalid("actor must not be empty"))
+    }
+    let clip_res = resolve_clip_strict(meta, clip)?
+    let idx = match find_track_index(meta, actor, clip_res) {
+        .Some(i) => i,
+        .None => return .Ok(false),
+    }
+    let found: Option<u64> = .None
+    let kn = meta.tracks[idx].keys.len()
+    let ki: u64 = 0u64
+    while ki < kn {
+        if meta.tracks[idx].keys[ki].frame == frame {
+            found = .Some(ki)
+            break
+        }
+        ki = ki + 1u64
+    }
+    match found {
+        .Some(pos) => {
+            let existing_author = meta.tracks[idx].keys[pos].author
+            if respect && existing_author == ba_commands.svc.types.KeyAuthor.Animator && author == ba_commands.svc.types.KeyAuthor.Agent {
+                return .Err(animator_locked(actor, clip_res, frame))
+            }
+            match (try meta.tracks[idx].keys.remove(pos)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            .Ok(true)
+        }
+        .None => .Ok(false),
+    }
+}
+
+priv fn set_clip_length(mut meta: ba_commands.svc.types.StudioTimelineMeta, actor: Option<str>, clip: str, length: i32) -> Result<i32, ba_protocol.CommandError> {
+    if length < 1i32 {
+        return .Err(invalid("length must be positive"))
+    }
+    let n = meta.tracks.len()
+    let i: u64 = 0u64
+    while i < n {
+        let actor_ok = match actor {
+            .Some(a) => if is_blank(a) { true } else { meta.tracks[i].actor == a },
+            .None => true,
+        }
+        if actor_ok && meta.tracks[i].clip == clip {
+            meta.tracks[i].length = length
+        }
+        i = i + 1u64
+    }
+    .Ok(length)
+}
+
+priv fn set_clip_loop(mut meta: ba_commands.svc.types.StudioTimelineMeta, actor: Option<str>, clip: str, looping: bool) -> Result<bool, ba_protocol.CommandError> {
+    let n = meta.tracks.len()
+    let i: u64 = 0u64
+    while i < n {
+        let actor_ok = match actor {
+            .Some(a) => if is_blank(a) { true } else { meta.tracks[i].actor == a },
+            .None => true,
+        }
+        if actor_ok && meta.tracks[i].clip == clip {
+            meta.tracks[i].looping = looping
+        }
+        i = i + 1u64
+    }
+    .Ok(looping)
+}
+
+priv fn key_from_json(v: std.json.Value) -> ba_commands.svc.types.TimelineKey {
+    let frame = ba_commands.jv.i32_or(v, "frame", 0i32)
+    let author = key_author_from_str(ba_commands.jv.str_or(v, "author", "animator"))
+    let ease_in = key_ease_from_str(ba_commands.jv.str_or(v, "ease_in", "auto"))
+    let ease_out = key_ease_from_str(ba_commands.jv.str_or(v, "ease_out", "auto"))
+    ba_commands.svc.types.TimelineKey {
+        frame: frame,
+        author: author,
+        ease_in: ease_in,
+        ease_out: ease_out,
+    }
+}
+
+priv fn key_json(k: ba_commands.svc.types.TimelineKey) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "frame", ba_commands.jv.i32_v(k.frame))
+    ba_commands.jv.set(mut o, "author", ba_commands.jv.str_v(author_str(k.author)))
+    ba_commands.jv.set(mut o, "ease_in", ba_commands.jv.str_v(ease_str(k.ease_in)))
+    ba_commands.jv.set(mut o, "ease_out", ba_commands.jv.str_v(ease_str(k.ease_out)))
+    o
+}
+
+priv fn track_from_json(v: std.json.Value) -> ba_commands.svc.types.TimelineTrack {
+    let actor = ba_commands.jv.str_or(v, "actor", "")
+    let clip = ba_commands.jv.str_or(v, "clip", "")
+    let length = ba_commands.jv.i32_or(v, "length", 120i32)
+    let fps = ba_commands.jv.f32_or(v, "fps", 60.0f32)
+    let looping = match ba_commands.jv.bool_at(v, "loop") {
+        .Some(b) => b,
+        .None => ba_commands.jv.bool_or(v, "looping", false),
+    }
+    let keys = Vec.new<ba_commands.svc.types.TimelineKey>()
+    match ba_commands.jv.get(v, "keys") {
+        .Some(kv) => {
+            let items = ba_commands.jv.items(kv)
+            let i: u64 = 0u64
+            while i < items.len() {
+                let k = key_from_json(items[i])
+                keys.push(k)
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    let sparkline = match ba_commands.jv.opt_f32_list(v, "sparkline") {
+        .Ok(.Some(xs)) => xs,
+        _ => Vec.new<f32>(),
+    }
+    ba_commands.svc.types.TimelineTrack {
+        actor: actor,
+        clip: clip,
+        length: length,
+        fps: fps,
+        looping: looping,
+        keys: keys,
+        sparkline: sparkline,
+    }
+}
+
+priv fn track_json(t: ba_commands.svc.types.TimelineTrack) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "actor", ba_commands.jv.str_v(t.actor))
+    ba_commands.jv.set(mut o, "clip", ba_commands.jv.str_v(t.clip))
+    ba_commands.jv.set(mut o, "length", ba_commands.jv.i32_v(t.length))
+    ba_commands.jv.set(mut o, "fps", ba_commands.jv.f32_v(t.fps))
+    ba_commands.jv.set(mut o, "loop", ba_commands.jv.bool_v(t.looping))
+    let keys_arr = ba_commands.jv.arr()
+    let n = t.keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        let kval = key_json(t.keys[i])
+        ba_commands.jv.push(mut keys_arr, kval)
+        i = i + 1u64
+    }
+    ba_commands.jv.set(mut o, "keys", keys_arr)
+    let spark = ba_commands.jv.f32_list_v(t.sparkline.view_of())
+    ba_commands.jv.set(mut o, "sparkline", spark)
+    o
+}
+
+priv fn meta_from_json(v: std.json.Value) -> ba_commands.svc.types.StudioTimelineMeta {
+    let meta = default_meta()
+    match ba_commands.jv.str_at(v, "active_clip") {
+        .Some(ac) => meta.active_clip = ac,
+        .None => {}
+    }
+    let tracks = Vec.new<ba_commands.svc.types.TimelineTrack>()
+    match ba_commands.jv.get(v, "tracks") {
+        .Some(tv) => {
+            let items = ba_commands.jv.items(tv)
+            let i: u64 = 0u64
+            while i < items.len() {
+                let tr = track_from_json(items[i])
+                tracks.push(tr)
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    meta.tracks = tracks
+    meta
+}
+
+priv fn meta_json(meta: ba_commands.svc.types.StudioTimelineMeta) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "schema", ba_commands.jv.str_v(meta.schema))
+    ba_commands.jv.set(mut o, "active_clip", ba_commands.jv.str_v(meta.active_clip))
+    let tracks_arr = ba_commands.jv.arr()
+    let n = meta.tracks.len()
+    let i: u64 = 0u64
+    while i < n {
+        let tv = track_json(meta.tracks[i])
+        ba_commands.jv.push(mut tracks_arr, tv)
+        i = i + 1u64
+    }
+    ba_commands.jv.set(mut o, "tracks", tracks_arr)
+    o
+}
+
+priv fn find_action_index(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    let n = e.doc.actions.len()
+    let i: u64 = 0u64
+    while i < n {
+        if e.doc.actions[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn actor_action(e: ba_commands.dom.NativeEngine, actor: str) -> Option<(ba_commands.dom.ActionData, i32)> {
+    let obj = match e.object_data(actor) {
+        .Some(o) => o,
+        .None => return .None,
+    }
+    let bound = match obj.action {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let ai = match find_action_index(e, bound.action.id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let action = e.doc.actions[ai].clone()
+    .Some((action, bound.slot))
+}
+
+priv fn actor_samples(e: ba_commands.dom.NativeEngine, actor: str, length: i32) -> Vec<(i32, Vec<f32>)> {
+    let pair = match actor_action(e, actor) {
+        .Some(p) => p,
+        .None => return Vec.new<(i32, Vec<f32>)>(),
+    }
+    let action = pair.0
+    let curve_n = action.fcurves.len()
+    if curve_n == 0u64 {
+        return Vec.new<(i32, Vec<f32>)>()
+    }
+    let len = if length < 1i32 { 1i32 } else if length > 512i32 { 512i32 } else { length }
+    let samples = Vec.with_capacity<(i32, Vec<f32>)>(len.to_u64())
+    let frame: i32 = 1i32
+    while frame <= len {
+        let values = Vec.with_capacity<f32>(curve_n)
+        let ci: u64 = 0u64
+        while ci < curve_n {
+            let raw = ba_commands.dom.eval_fcurve(action.fcurves[ci], frame.to_f64())
+            let v = if std.f64.is_finite(raw) { raw.to_f32() } else { 0.0f32 }
+            values.push(v)
+            ci = ci + 1u64
+        }
+        samples.push((frame, values))
+        frame = frame + 1i32
+    }
+    samples
+}
+
+priv fn compute_sparkline(length: i32, samples: Vec<(i32, Vec<f32>)>) -> Vec<f32> {
+    let raw_len = if length < 1i32 { 1i32 } else if length > 512i32 { 512i32 } else { length }
+    let out_len = raw_len.to_u64()
+    let out = Vec.filled<f32>(out_len, 0.0f32)
+    let sn = samples.len()
+    if sn == 0u64 {
+        return out
+    }
+    let dim: u64 = 0u64
+    let si: u64 = 0u64
+    while si < sn {
+        if samples[si].1.len() > dim { dim = samples[si].1.len() }
+        si = si + 1u64
+    }
+    if dim == 0u64 {
+        return out
+    }
+    let frames = Vec.with_capacity<f32>(sn)
+    let rows = Vec.with_capacity<Vec<f32>>(sn)
+    let sj: u64 = 0u64
+    while sj < sn {
+        let pair = samples[sj].clone()
+        frames.push(pair.0.to_f32())
+        let row = Vec.with_capacity<f32>(dim)
+        let di: u64 = 0u64
+        while di < dim {
+            let val: f32 = if di < pair.1.len() { pair.1[di] } else { 0.0f32 }
+            row.push(if std.f32.is_finite(val) { val } else { 0.0f32 })
+            di = di + 1u64
+        }
+        rows.push(move row)
+        sj = sj + 1u64
+    }
+    // insertion sort by frame
+    let a: u64 = 1u64
+    while a < sn {
+        let b: u64 = a
+        while b > 0u64 {
+            if frames[b - 1u64] > frames[b] {
+                let tf = frames[b - 1u64]
+                frames[b - 1u64] = frames[b]
+                frames[b] = tf
+                let tr = rows[b - 1u64].clone()
+                rows[b - 1u64] = rows[b].clone()
+                rows[b] = tr
+            } else {
+                break
+            }
+            b = b - 1u64
+        }
+        a = a + 1u64
+    }
+    let prev = pose_at_frame(frames.view_of(), rows.view_of(), 0.0f32, dim)
+    let k: u64 = 0u64
+    while k < out_len {
+        let cur = pose_at_frame(frames.view_of(), rows.view_of(), (k + 1u64).to_f32(), dim)
+        let vel_sq = 0.0f32
+        let d: u64 = 0u64
+        while d < dim {
+            let delta = cur[d] - prev[d]
+            if std.f32.is_finite(delta) {
+                vel_sq = vel_sq + delta * delta
+            }
+            d = d + 1u64
+        }
+        let velocity = std.f32.sqrt(vel_sq)
+        out[k] = if std.f32.is_finite(velocity) { velocity } else { 0.0f32 }
+        k = k + 1u64
+    }
+    let peak = 0.0f32
+    let m: u64 = 0u64
+    while m < out_len {
+        if out[m] > peak { peak = out[m] }
+        m = m + 1u64
+    }
+    if peak > 1e-9f32 && std.f32.is_finite(peak) {
+        let n2: u64 = 0u64
+        while n2 < out_len {
+            let v = out[n2] / peak
+            out[n2] = if std.f32.is_finite(v) { std.f32.clamp(v, 0.0f32, 1.0f32) } else { 0.0f32 }
+            n2 = n2 + 1u64
+        }
+    }
+    out
+}
+
+priv fn pose_at_frame(frames: [f32], rows: [Vec<f32>], frame: f32, dim: u64) -> Vec<f32> {
+    let n = frames.len()
+    if n == 0u64 {
+        return Vec.filled<f32>(dim, 0.0f32)
+    }
+    if frame <= frames[0] {
+        return rows[0].clone()
+    }
+    if frame >= frames[n - 1u64] {
+        return rows[n - 1u64].clone()
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if frames[i] <= frame && frame <= frames[i + 1u64] {
+            lo = i
+            hi = i + 1u64
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return rows[n - 1u64].clone()
+    }
+    let span = frames[hi] - frames[lo]
+    if std.f32.abs(span) < 1e-6f32 {
+        return rows[lo].clone()
+    }
+    let t = std.f32.clamp((frame - frames[lo]) / span, 0.0f32, 1.0f32)
+    let out = Vec.with_capacity<f32>(dim)
+    let d: u64 = 0u64
+    while d < dim {
+        out.push(rows[lo][d] + (rows[hi][d] - rows[lo][d]) * t)
+        d = d + 1u64
+    }
+    out
+}
+
+priv fn enrich_tracks(e: ba_commands.dom.NativeEngine) -> Vec<ba_commands.svc.types.TimelineTrack> {
+    let tracks = Vec.new<ba_commands.svc.types.TimelineTrack>()
+    let scene_len = scene_frame_end(e)
+    let fps = scene_fps(e)
+    let obj_n = e.doc.objects.len()
+    let oi: u64 = 0u64
+    while oi < obj_n {
+        let actor = e.doc.objects[oi].name.clone()
+        let bound = match e.doc.objects[oi].action {
+            .Some(b) => b,
+            .None => {
+                oi = oi + 1u64
+                continue
+            }
+        }
+        let ai = match find_action_index(e, bound.action.id) {
+            .Some(i) => i,
+            .None => {
+                oi = oi + 1u64
+                continue
+            }
+        }
+        let frames = Vec.new<i32>()
+        let fc_n = e.doc.actions[ai].fcurves.len()
+        let fi: u64 = 0u64
+        while fi < fc_n {
+            let kf_n = e.doc.actions[ai].fcurves[fi].keyframes.len()
+            let ki: u64 = 0u64
+            while ki < kf_n {
+                let kf = e.doc.actions[ai].fcurves[fi].keyframes[ki].frame
+                if std.f32.is_finite(kf) {
+                    frames.push(std.f32.round(kf).to_i32())
+                }
+                ki = ki + 1u64
+            }
+            fi = fi + 1u64
+        }
+        ba_commands.jv.sort_i32(mut frames)
+        ba_commands.jv.dedup_sorted_i32(mut frames)
+        let keys = Vec.with_capacity<ba_commands.svc.types.TimelineKey>(frames.len())
+        let i: u64 = 0u64
+        while i < frames.len() {
+            let key = ba_commands.svc.types.TimelineKey {
+                frame: frames[i],
+                author: ba_commands.svc.types.KeyAuthor.Animator,
+                ease_in: ba_commands.svc.types.KeyEase.Auto,
+                ease_out: ba_commands.svc.types.KeyEase.Auto,
+            }
+            keys.push(key)
+            i = i + 1u64
+        }
+        let start = std.f32.round(e.doc.actions[ai].frame_start).to_i32()
+        let end = std.f32.round(e.doc.actions[ai].frame_end).to_i32()
+        let clip_start = 1i32
+        let clip_end = scene_len
+        if e.doc.actions[ai].frame_end > e.doc.actions[ai].frame_start {
+            clip_start = start
+            clip_end = end
+        } else {
+            if frames.is_empty() {
+                clip_end = scene_len
+            } else {
+                clip_end = frames[frames.len() - 1u64]
+            }
+        }
+        let length = clip_end - clip_start + 1i32
+        if length < 1i32 {
+            length = 1i32
+        }
+        let track = ba_commands.svc.types.TimelineTrack {
+            actor: actor,
+            clip: e.doc.actions[ai].name.clone(),
+            length: length,
+            fps: fps,
+            looping: false,
+            keys: keys,
+            sparkline: Vec.new<f32>(),
+        }
+        tracks.push(track)
+        oi = oi + 1u64
+    }
+    tracks
+}
+
+priv fn parse_f32_4_opt(v: std.json.Value, field: str) -> Result<Option<[f32; 4]>, ba_protocol.CommandError> {
+    match ba_commands.jv.opt_f32_list(v, field)? {
+        .None => .Ok(.None),
+        .Some(xs) => {
+            if xs.len() != 4u64 {
+                return .Err(invalid("invalid parameters for '${field}': expected array of 4 numbers"))
+            }
+            let arr: [f32; 4] = [xs[0], xs[1], xs[2], xs[3]]
+            .Ok(.Some(arr))
+        }
+    }
+}
+
+priv fn ik_req_joint_name(v: std.json.Value) -> Result<str, ba_protocol.CommandError> {
+    match ba_commands.jv.str_at(v, "id") {
+        .Some(s) => if s.len() > 0u64 { return .Ok(s) },
+        .None => {}
+    }
+    match ba_commands.jv.str_at(v, "name") {
+        .Some(s) => if s.len() > 0u64 { return .Ok(s) },
+        .None => {}
+    }
+    .Err(invalid("joint requires non-empty 'id' (or 'name')"))
+}
+
+priv fn parse_ik_joint_parent(v: std.json.Value, names: [str]) -> Result<i32, ba_protocol.CommandError> {
+    match ba_commands.jv.get(v, "parent") {
+        .None => .Ok(-1i32),
+        .Some(pv) => match pv {
+            .Null => .Ok(-1i32),
+            .Str { value: pname } => {
+                if pname.len() == 0u64 {
+                    return .Ok(-1i32)
+                }
+                let j: u64 = 0u64
+                while j < names.len() {
+                    if names[j] == pname {
+                        return .Ok(j.to_i32())
+                    }
+                    j = j + 1u64
+                }
+                .Err(invalid("joint parent '${pname}' was not found"))
+            }
+            _ => match ba_commands.jv.i32_at(v, "parent") {
+                .Some(pi) => .Ok(pi),
+                .None => .Err(invalid("joint 'parent' must be a joint id or index"))
+            }
+        }
+    }
+}
+
+priv fn ik_role_known(role: str) -> bool {
+    match role {
+        "pelvis" | "spine" | "spine1" | "chest" | "neck" | "head"
+        | "l_shoulder" | "l_upper_arm" | "l_forearm" | "l_hand"
+        | "r_shoulder" | "r_upper_arm" | "r_forearm" | "r_hand"
+        | "l_thigh" | "l_shin" | "l_foot" | "l_toe"
+        | "r_thigh" | "r_shin" | "r_foot" | "r_toe" => true,
+        _ => false,
+    }
+}
+
+priv fn parse_ik_joint(
+    v: std.json.Value,
+    names: [str],
+    world_pos: [f32; 3],
+) -> Result<ba_commands.svc.types.IkJoint, ba_protocol.CommandError> {
+    let name = ik_req_joint_name(v)?
+    match ba_commands.jv.get(v, "role") {
+        .None => {}
+        .Some(rv) => match rv {
+            .Null => {}
+            .Str { value } => {
+                if !ik_role_known(value.clone()) {
+                    return .Err(invalid("unknown humanoid role '${value}'"))
+                }
+            }
+            _ => return .Err(invalid("joint 'role' must be a humanoid role name")),
+        },
+    }
+    let parent = parse_ik_joint_parent(v, names)?
+    let rot = match parse_f32_4_opt(v, "local_rot")? {
+        .Some(q) => [q[3], q[0], q[1], q[2]],
+        .None => match parse_f32_4_opt(v, "rotation")? {
+            .Some(q) => q,
+            .None => [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        },
+    }
+    let min_angles = ba_commands.jv.opt_f32_3(v, "min_angles")?
+    let max_angles = ba_commands.jv.opt_f32_3(v, "max_angles")?
+    let stiffness = opt_f32_param(v, "stiffness", 1.0f32)?
+    .Ok(ba_commands.svc.types.IkJoint {
+        name: name,
+        parent: parent,
+        position: world_pos,
+        rotation: rot,
+        min_angles: min_angles,
+        max_angles: max_angles,
+        stiffness: stiffness,
+    })
+}
+
+priv fn parse_ik_target(v: std.json.Value) -> Result<ba_commands.svc.types.IkTarget, ba_protocol.CommandError> {
+    let joint = match ba_commands.jv.str_at(v, "joint_id") {
+        .Some(s) => if s.len() > 0u64 { s } else { require_str_param(v, "joint")? },
+        .None => require_str_param(v, "joint")?,
+    }
+    let mode = match ba_commands.jv.str_at(v, "mode") {
+        .Some(m) => m,
+        .None => return .Err(invalid("drag requires 'mode' ('pull' or 'rotate')")),
+    }
+    let weight = opt_f32_param(v, "weight", 1.0f32)?
+    if mode == "pull" {
+        let pos = match ba_commands.jv.opt_f32_3(v, "target_pos")? {
+            .Some(a) => a,
+            .None => match ba_commands.jv.opt_f32_3(v, "position")? {
+                .Some(a) => a,
+                .None => return .Err(invalid("pull drag requires target_pos")),
+            },
+        }
+        return .Ok(ba_commands.svc.types.IkTarget {
+            joint: joint,
+            position: pos,
+            rotation: Option.None,
+            weight: weight,
+        })
+    }
+    if mode == "rotate" {
+        let rot = match parse_f32_4_opt(v, "target_rot")? {
+            .Some(q) => Option.Some([q[3], q[0], q[1], q[2]]),
+            .None => match parse_f32_4_opt(v, "rotation")? {
+                .Some(q) => Option.Some(q),
+                .None => return .Err(invalid("rotate drag requires target_rot")),
+            },
+        }
+        return .Ok(ba_commands.svc.types.IkTarget {
+            joint: joint,
+            position: [0.0f32, 0.0f32, 0.0f32],
+            rotation: rot,
+            weight: weight,
+        })
+    }
+    .Err(invalid("unknown drag mode '${mode}'"))
+}
+
+priv fn parse_ik_pin(v: std.json.Value) -> Result<ba_commands.svc.types.IkPin, ba_protocol.CommandError> {
+    let joint = match ba_commands.jv.str_at(v, "joint_id") {
+        .Some(s) => if s.len() > 0u64 { s } else { require_str_param(v, "joint")? },
+        .None => require_str_param(v, "joint")?,
+    }
+    let mode = match ba_commands.jv.str_at(v, "mode") {
+        .Some(m) => m,
+        .None => "floor".clone(),
+    }
+    if mode != "floor" && mode != "world" {
+        return .Err(invalid("unknown pin mode '${mode}'"))
+    }
+    let pos = match ba_commands.jv.opt_f32_3(v, "target_pos")? {
+        .Some(a) => a,
+        .None => match ba_commands.jv.opt_f32_3(v, "position")? {
+            .Some(a) => a,
+            .None => return .Err(invalid("pin requires target_pos")),
+        },
+    }
+    let rot = match parse_f32_4_opt(v, "target_rot")? {
+        .Some(q) => Option.Some([q[3], q[0], q[1], q[2]]),
+        .None => parse_f32_4_opt(v, "rotation")?,
+    }
+    let lock_rotation = match rot {
+        .Some(_) => opt_bool_param(v, "lock_rotation", true)?,
+        .None => opt_bool_param(v, "lock_rotation", false)?,
+    }
+    .Ok(ba_commands.svc.types.IkPin {
+        joint: joint,
+        position: pos,
+        rotation: rot,
+        lock_rotation: lock_rotation,
+    })
+}
+
+priv fn fullbody_ik_req_from_params(params: std.json.Value) -> Result<ba_commands.svc.types.FullBodyIkReq, ba_protocol.CommandError> {
+    let items = Vec.new<std.json.Value>()
+    match ba_commands.jv.get(params, "joints") {
+        .Some(jv) => {
+            if !val_is_null(jv) {
+                let raw = ba_commands.jv.items(jv)
+                let ri: u64 = 0u64
+                while ri < raw.len() {
+                    items.push(raw[ri].clone())
+                    ri = ri + 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    let n = items.len()
+    let names = Vec.with_capacity<str>(n)
+    let ni: u64 = 0u64
+    while ni < n {
+        names.push(ik_req_joint_name(items[ni])?)
+        ni = ni + 1u64
+    }
+    let parents = Vec.with_capacity<i32>(n)
+    let local_pos = Vec.with_capacity<[f32; 3]>(n)
+    let is_local = Vec.with_capacity<bool>(n)
+    let pi: u64 = 0u64
+    while pi < n {
+        let item = items[pi]
+        parents.push(parse_ik_joint_parent(item, names.view_of())?)
+        let lp = match ba_commands.jv.opt_f32_3(item, "local_pos")? {
+            .Some(a) => {
+                is_local.push(true)
+                a
+            }
+            .None => {
+                is_local.push(false)
+                match ba_commands.jv.opt_f32_3(item, "position")? {
+                    .Some(a) => a,
+                    .None => match ba_commands.jv.opt_f32_3(item, "pos")? {
+                        .Some(a) => a,
+                        .None => [0.0f32, 0.0f32, 0.0f32],
+                    },
+                }
+            }
+        }
+        local_pos.push(lp)
+        pi = pi + 1u64
+    }
+    let world = Vec.with_capacity<[f32; 3]>(n)
+    let done = Vec.filled<bool>(n, false)
+    let wi: u64 = 0u64
+    while wi < n {
+        world.push(local_pos[wi])
+        wi = wi + 1u64
+    }
+    let pass: u64 = 0u64
+    while pass < n {
+        let i: u64 = 0u64
+        while i < n {
+            if !done[i] {
+                let p: i32 = parents[i]
+                if p < 0i32 {
+                    done[i] = true
+                } else {
+                    let pu: u64 = p.to_u64()
+                    if !is_local[i] {
+                        done[i] = true
+                    } else if done[pu] {
+                        let a: [f32; 3] = world[pu]
+                        let b: [f32; 3] = local_pos[i]
+                        world[i] = [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+                        done[i] = true
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+        pass = pass + 1u64
+    }
+    let joints = Vec.with_capacity<ba_commands.svc.types.IkJoint>(n)
+    let ji: u64 = 0u64
+    while ji < n {
+        joints.push(parse_ik_joint(items[ji], names.view_of(), world[ji])?)
+        ji = ji + 1u64
+    }
+    let drag: Option<ba_commands.svc.types.IkTarget> = match ba_commands.jv.get(params, "drag") {
+        .Some(dv) => match dv {
+            .Null => Option.None,
+            _ => Option.Some(parse_ik_target(dv)?),
+        },
+        .None => Option.None,
+    }
+    let pins = Vec.new<ba_commands.svc.types.IkPin>()
+    match ba_commands.jv.get(params, "pins") {
+        .Some(pv) => {
+            if !val_is_null(pv) {
+                let pin_items = ba_commands.jv.items(pv)
+                let i: u64 = 0u64
+                while i < pin_items.len() {
+                    let p = parse_ik_pin(pin_items[i])?
+                    pins.push(p)
+                    i = i + 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    let balance = opt_bool_param(params, "balance", false)?
+    let floor_z = opt_f32_param(params, "floor_z", 0.0f32)?
+    let iterations = opt_u32_param(params, "iterations", 16u32)?
+    let tolerance = opt_f32_param(params, "tolerance", 0.001f32)?
+    .Ok(ba_commands.svc.types.FullBodyIkReq {
+        joints: joints,
+        drag: drag,
+        pins: pins,
+        balance: balance,
+        floor_z: floor_z,
+        iterations: iterations,
+        tolerance: tolerance,
+    })
+}
+
+priv fn wxyz_to_xyzw(q: [f32; 4]) -> [f32; 4] {
+    [q[1], q[2], q[3], q[0]]
+}
+
+priv fn ik_joint_json(j: ba_commands.svc.types.IkJoint, local_pos: [f32; 3], local_rot: [f32; 4], world_pos: [f32; 3], world_rot: [f32; 4]) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "id", ba_commands.jv.str_v(j.name))
+    ba_commands.jv.set(mut o, "local_pos", ba_commands.jv.f32_3_v(local_pos))
+    ba_commands.jv.set(mut o, "local_rot", ba_commands.jv.f32_4_v(wxyz_to_xyzw(local_rot)))
+    ba_commands.jv.set(mut o, "world_pos", ba_commands.jv.f32_3_v(world_pos))
+    ba_commands.jv.set(mut o, "world_rot", ba_commands.jv.f32_4_v(wxyz_to_xyzw(world_rot)))
+    o
+}
+
+priv fn fullbody_ik_resp_json(resp: ba_commands.svc.types.FullBodyIkResp) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    let n = resp.joints.len()
+    let world_pos = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let world_rot = Vec.filled<[f32; 4]>(n, [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let local_pos = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let local_rot = Vec.filled<[f32; 4]>(n, [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let done = Vec.filled<bool>(n, false)
+    let pass = 0u64
+    while pass <= n && pass < 128u64 {
+        let changed = false
+        let i: u64 = 0u64
+        while i < n {
+            if !done[i] {
+                let j = resp.joints[i].clone()
+                let p = j.parent
+                if p < 0i32 {
+                    world_pos[i] = j.position
+                    world_rot[i] = j.rotation
+                    local_pos[i] = j.position
+                    local_rot[i] = j.rotation
+                    done[i] = true
+                    changed = true
+                } else if p.to_u64() < n && done[p.to_u64()] {
+                    let pi = p.to_u64()
+                    let pwp = world_pos[pi]
+                    let pwr = world_rot[pi]
+                    let pwr_q = ba_commands.math.Quat.from_wxyz_f32(pwr)
+                    let pinv = ba_commands.math.Quat.inv(pwr_q)
+                    let wp = j.position
+                    let wp_q = ba_commands.math.Quat.from_wxyz_f32(j.rotation)
+                    let rel = ba_commands.math.Vec3.new(
+                        wp[0].to_f64() - pwp[0].to_f64(),
+                        wp[1].to_f64() - pwp[1].to_f64(),
+                        wp[2].to_f64() - pwp[2].to_f64())
+                    let lp = ba_commands.math.Quat.rotate(pinv, rel)
+                    let lr = ba_commands.math.Quat.mul(pinv, wp_q)
+                    world_pos[i] = wp
+                    world_rot[i] = j.rotation
+                    local_pos[i] = lp.to_f32()
+                    local_rot[i] = ba_commands.math.Quat.to_wxyz_f32(lr)
+                    done[i] = true
+                    changed = true
+                }
+            }
+            i = i + 1u64
+        }
+        if !changed {
+            break
+        }
+        pass = pass + 1u64
+    }
+    let i2: u64 = 0u64
+    while i2 < n {
+        if !done[i2] {
+            world_pos[i2] = resp.joints[i2].position
+            world_rot[i2] = resp.joints[i2].rotation
+            local_pos[i2] = resp.joints[i2].position
+            local_rot[i2] = resp.joints[i2].rotation
+        }
+        i2 = i2 + 1u64
+    }
+    let joints_arr = ba_commands.jv.arr()
+    let i3: u64 = 0u64
+    while i3 < n {
+        let jv_item = ik_joint_json(resp.joints[i3].clone(), local_pos[i3], local_rot[i3], world_pos[i3], world_rot[i3])
+        ba_commands.jv.push(mut joints_arr, jv_item)
+        i3 = i3 + 1u64
+    }
+    ba_commands.jv.set(mut o, "joints", joints_arr)
+    ba_commands.jv.set(mut o, "com", ba_commands.jv.f32_3_v(resp.com))
+    ba_commands.jv.set(mut o, "support_distance", ba_commands.jv.f32_v(0.0f32))
+    ba_commands.jv.set(mut o, "max_pin_error", ba_commands.jv.f32_v(resp.error_m))
+    ba_commands.jv.set(mut o, "solve_us", ba_commands.jv.u64_v(0u64))
+    o
+}
+
+priv fn opt_str_value(o: Option<str>) -> std.json.Value {
+    match o {
+        .Some(s) => ba_commands.jv.str_v(s),
+        .None => ba_commands.jv.null_v(),
+    }
+}
+
+priv fn poke_through_json(r: ba_commands.svc.types.PokeThroughResp) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "ok", ba_commands.jv.bool_v(r.ok))
+    ba_commands.jv.set(mut o, "penetrating_triangles", ba_commands.jv.u64_v(r.penetrating_triangles))
+    ba_commands.jv.set(mut o, "penetrating_vertices", ba_commands.jv.u64_v(r.penetrating_vertices))
+    ba_commands.jv.set(mut o, "max_penetration_mm", ba_commands.jv.f32_v(r.max_penetration_mm))
+    let samples = ba_commands.jv.arr()
+    let n = r.samples.len()
+    let i: u64 = 0u64
+    while i < n {
+        let h = r.samples[i]
+        let ho = ba_commands.jv.obj()
+        ba_commands.jv.set(mut ho, "body_triangle", ba_commands.jv.u64_v(h.body_triangle))
+        ba_commands.jv.set(mut ho, "garment_triangle", ba_commands.jv.u64_v(h.garment_triangle))
+        ba_commands.jv.set(mut ho, "penetration_mm", ba_commands.jv.f32_v(h.penetration_mm))
+        ba_commands.jv.set(mut ho, "position", ba_commands.jv.f32_3_v(h.position))
+        ba_commands.jv.push(mut samples, ho)
+        i = i + 1u64
+    }
+    ba_commands.jv.set(mut o, "samples", samples)
+    ba_commands.jv.set(mut o, "check_us", ba_commands.jv.u64_v(r.check_us))
+    o
+}
+
+priv fn find_mesh_object(e: ba_commands.dom.NativeEngine, name: str, param_name: str) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let h = match e.find(ba_commands.dom.Kind.Object, name) {
+        .Ok(x) => x,
+        .Err(_) => return .Err(ba_commands.jv.err_not_found("${param_name} object '${name}' not found")),
+    }
+    let obj = match e.object_data_by_handle(h) {
+        .Ok(o) => o,
+        .Err(err) => return .Err(internal("reading object '${name}': ${err.message}")),
+    }
+    if !ba_commands.jv.eq_ci(obj.obj_type, "MESH") {
+        return .Err(invalid("${param_name} object '${name}' is not a MESH object"))
+    }
+    .Ok(h)
+}
+
+priv fn resolve_armature_handle(e: ba_commands.dom.NativeEngine, source_obj: ba_commands.dom.Handle, explicit_name: Option<str>) -> Result<Option<(ba_commands.dom.Handle, str)>, ba_protocol.CommandError> {
+    match explicit_name {
+        .Some(name) => {
+            if !is_blank(name) {
+                let h = match e.find(ba_commands.dom.Kind.Object, name) {
+                    .Ok(x) => x,
+                    .Err(_) => return .Err(ba_commands.jv.err_not_found("armature object '${name}' not found")),
+                }
+                let obj = match e.object_data_by_handle(h) {
+                    .Ok(o) => o,
+                    .Err(err) => return .Err(internal("reading armature '${name}': ${err.message}")),
+                }
+                if !ba_commands.jv.eq_ci(obj.obj_type, "ARMATURE") {
+                    return .Err(invalid("object '${name}' is not an ARMATURE"))
+                }
+                return .Ok(.Some((h, name.clone())))
+            }
+        }
+        .None => {}
+    }
+    match e.modifiers(source_obj) {
+        .Ok(mods) => {
+            let mi: u64 = 0u64
+            while mi < mods.len() {
+                let m = mods[mi]
+                match e.modifier_kind(m) {
+                    .Ok(kind) => {
+                        if ba_commands.jv.eq_ci(kind, "ARMATURE") {
+                            match e.ptr(m, "object") {
+                                .Ok(.Some(target)) => {
+                                    match e.object_data_by_handle(target) {
+                                        .Ok(tobj) => {
+                                            if ba_commands.jv.eq_ci(tobj.obj_type, "ARMATURE") {
+                                                return .Ok(.Some((target, tobj.name.clone())))
+                                            }
+                                        }
+                                        .Err(_) => {}
+                                    }
+                                }
+                                .Ok(.None) => {}
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+                mi = mi + 1u64
+            }
+        }
+        .Err(_) => {}
+    }
+    match e.ptr(source_obj, "parent") {
+        .Ok(.Some(parent)) => {
+            match e.object_data_by_handle(parent) {
+                .Ok(pobj) => {
+                    if ba_commands.jv.eq_ci(pobj.obj_type, "ARMATURE") {
+                        return .Ok(.Some((parent, pobj.name.clone())))
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        _ => {}
+    }
+    .Ok(.None)
+}
+
+priv fn read_bone_parent_indices(e: ba_commands.dom.NativeEngine, armature_obj: Option<ba_commands.dom.Handle>, group_names: [str]) -> Option<Vec<i32>> {
+    let arm_obj = match armature_obj {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    let aod = match e.object_data_by_handle(arm_obj) {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    let ai_opt: Option<u64> = .None
+    let arm_n = e.doc.armatures.len()
+    let ai: u64 = 0u64
+    while ai < arm_n {
+        if e.doc.armatures[ai].id == aod.data_id {
+            ai_opt = .Some(ai)
+            break
+        }
+        ai = ai + 1u64
+    }
+    let ai = match ai_opt {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let out = Vec.with_capacity<i32>(group_names.len())
+    let gi: u64 = 0u64
+    while gi < group_names.len() {
+        let gname = group_names[gi]
+        let parent_name: Option<str> = .None
+        let bones_n = e.doc.armatures[ai].bones.len()
+        let bi: u64 = 0u64
+        while bi < bones_n {
+            if e.doc.armatures[ai].bones[bi].name == gname {
+                match e.doc.armatures[ai].bones[bi].parent {
+                    .Some(pn) => parent_name = .Some(pn.clone()),
+                    .None => {}
+                }
+                break
+            }
+            bi = bi + 1u64
+        }
+        let pidx: i32 = -1i32
+        match parent_name {
+            .Some(pn) => {
+                let gj: u64 = 0u64
+                while gj < group_names.len() {
+                    if group_names[gj] == pn {
+                        pidx = gj.to_i32()
+                        break
+                    }
+                    gj = gj + 1u64
+                }
+            }
+            .None => {}
+        }
+        out.push(pidx)
+        gi = gi + 1u64
+    }
+    .Some(out)
+}
+
+priv fn load_weights_from_object(obj: ba_commands.dom.ObjectData, vert_count: u64) -> (Vec<str>, Vec<Vec<(u32, f32)>>) {
+    let group_names = Vec.with_capacity<str>(obj.vertex_groups.len())
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(vert_count)
+    let i: u64 = 0u64
+    while i < vert_count {
+        weights.push(Vec.new<(u32, f32)>())
+        i = i + 1u64
+    }
+    let gn = obj.vertex_groups.len()
+    let gi: u64 = 0u64
+    while gi < gn {
+        let g = obj.vertex_groups[gi]
+        group_names.push(g.name.clone())
+        let wn = g.weights.len()
+        let wi: u64 = 0u64
+        while wi < wn {
+            let pair = g.weights[wi]
+            let vi = pair.0.to_u64()
+            if vi < vert_count {
+                weights[vi].push((gi.to_u32(), pair.1))
+            }
+            wi = wi + 1u64
+        }
+        gi = gi + 1u64
+    }
+    (group_names, weights)
+}
+
+priv fn pack_weights(bone_names: [str], vertex_weights: [Vec<(u32, f32)>]) -> Vec<(str, Vec<i32>, Vec<f32>)> {
+    let packed = Vec.with_capacity<(str, Vec<i32>, Vec<f32>)>(bone_names.len())
+    let bn = bone_names.len()
+    let vn = vertex_weights.len()
+    let bi: u64 = 0u64
+    while bi < bn {
+        let indices = Vec.new<i32>()
+        let weights = Vec.new<f32>()
+        let vi: u64 = 0u64
+        while vi < vn {
+            let row = vertex_weights[vi]
+            let rn = row.len()
+            let wi: u64 = 0u64
+            while wi < rn {
+                let pair = row[wi]
+                if pair.0.to_u64() == bi && pair.1 > 0.0f32 {
+                    indices.push(vi.to_i32())
+                    weights.push(pair.1)
+                }
+                wi = wi + 1u64
+            }
+            vi = vi + 1u64
+        }
+        if !indices.is_empty() {
+            packed.push((bone_names[bi].clone(), indices, weights))
+        }
+        bi = bi + 1u64
+    }
+    packed
+}
+
+priv fn clear_vertex_groups(mut e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle) -> Result<(), ba_protocol.CommandError> {
+    let empty = Vec.new<str>()
+    match e.vertex_groups_remove(h, empty.view_of(), true) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(internal("clearing vertex groups: ${err.message}")),
+    }
+}
+
+priv fn write_packed_groups(mut e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle, packed: Vec<(str, Vec<i32>, Vec<f32>)>) -> Result<(), ba_protocol.CommandError> {
+    let n = packed.len()
+    let i: u64 = 0u64
+    while i < n {
+        let name = packed[i].0.clone()
+        match e.vertex_group_assign(h, name, packed[i].1.view_of(), packed[i].2.view_of(), 0i32) {
+            .Ok(_) => {}
+            .Err(err) => return .Err(internal("assigning vertex group '${name}': ${err.message}")),
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn bind_armature_modifier(mut e: ba_commands.dom.NativeEngine, target_obj: ba_commands.dom.Handle, armature_obj: ba_commands.dom.Handle) -> Result<str, ba_protocol.CommandError> {
+    let mods = match e.modifiers(target_obj) {
+        .Ok(ms) => ms,
+        .Err(err) => return .Err(internal("listing target modifiers: ${err.message}")),
+    }
+    let existing: Option<ba_commands.dom.Handle> = .None
+    let mi: u64 = 0u64
+    while mi < mods.len() {
+        let m = mods[mi]
+        match e.modifier_kind(m) {
+            .Ok(kind) => {
+                if ba_commands.jv.eq_ci(kind, "ARMATURE") {
+                    existing = .Some(m)
+                    break
+                }
+            }
+            .Err(_) => {}
+        }
+        mi = mi + 1u64
+    }
+    let modifier = match existing {
+        .Some(m) => m,
+        .None => match e.create_modifier(target_obj, "ARMATURE", "Armature") {
+            .Ok(m) => m,
+            .Err(err) => return .Err(internal("creating ARMATURE modifier: ${err.message}")),
+        },
+    }
+    match e.set_ptr(modifier, "object", .Some(armature_obj)) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(internal("binding ARMATURE modifier target: ${err.message}")),
+    }
+    match e.name_of(modifier) {
+        .Ok(nm) => if nm.len() > 0u64 { .Ok(nm) } else { .Ok("Armature") },
+        .Err(_) => .Ok("Armature"),
+    }
+}
+
+priv fn triangulate_mesh(geom: ba_commands.dom.MeshGeometry, world: ba_commands.math.Mat4) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let positions = Vec.with_capacity<[f32; 3]>(geom.positions.len())
+    let i: u64 = 0u64
+    while i < geom.positions.len() {
+        let p = geom.positions[i]
+        let wp = ba_commands.math.Mat4.transform_point(world, ba_commands.math.Vec3.from_f32(p)).to_f32()
+        positions.push(wp)
+        i = i + 1u64
+    }
+    let n_verts = positions.len()
+    let triangles = Vec.new<[u32; 3]>()
+    let off_len = geom.face_offsets.len()
+    let corner_len = geom.corner_verts.len()
+    if off_len >= 2u64 {
+        let face_count = off_len - 1u64
+        let fi: u64 = 0u64
+        while fi < face_count {
+            let start_i = geom.face_offsets[fi]
+            let end_i = geom.face_offsets[fi + 1u64]
+            if start_i >= 0i32 && end_i >= 0i32 {
+                let start = start_i.to_u64()
+                let end = end_i.to_u64()
+                if end >= start + 3u64 && end <= corner_len {
+                    let v0_i = geom.corner_verts[start]
+                    if v0_i >= 0i32 && v0_i.to_u64() < n_verts {
+                        let v0 = v0_i.to_u32()
+                        let k = start + 1u64
+                        while k + 1u64 < end {
+                            let v1_i = geom.corner_verts[k]
+                            let v2_i = geom.corner_verts[k + 1u64]
+                            if v1_i >= 0i32 && v2_i >= 0i32 && v1_i.to_u64() < n_verts && v2_i.to_u64() < n_verts {
+                                triangles.push([v0, v1_i.to_u32(), v2_i.to_u32()])
+                            }
+                            k = k + 1u64
+                        }
+                    }
+                }
+            }
+            fi = fi + 1u64
+        }
+    }
+    (positions, triangles)
+}
+
+priv fn surface_world_triangles(e: ba_commands.dom.NativeEngine, name: str, param_name: str, evaluated: bool) -> Result<(ba_commands.dom.Handle, Vec<[f32; 3]>, Vec<[u32; 3]>), ba_protocol.CommandError> {
+    let h = find_mesh_object(e, name, param_name)?
+    if evaluated {
+        match e.evaluated_mesh_named(name) {
+            .Ok(ev) => {
+                if !ev.positions.is_empty() && !ev.triangles.is_empty() {
+                    let positions = Vec.with_capacity<[f32; 3]>(ev.positions.len())
+                    let i: u64 = 0u64
+                    while i < ev.positions.len() {
+                        let p = ev.positions[i]
+                        let wp = ba_commands.math.affine_transform_point_f32(ev.transform, p)
+                        positions.push(wp)
+                        i = i + 1u64
+                    }
+                    return .Ok((h, positions, ev.triangles))
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let geom = match ba_commands.dom.mesh_geometry(e, h) {
+        .Ok(g) => g,
+        .Err(err) => return .Err(internal("reading mesh '${name}': ${err.message}")),
+    }
+    let world = e.world_matrix_of(name)
+    let tri = triangulate_mesh(geom, world)
+    .Ok((h, tri.0, tri.1))
+}

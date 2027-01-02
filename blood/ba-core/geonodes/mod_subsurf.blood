@@ -1,0 +1,1240 @@
+/// Subdivision surface modifier: Catmull-Clark, simple subdivision, creases,
+/// boundary rules, stencil plans and arbitrary per-point interpolation.
+namespace ba_core.geonodes
+
+priv const gnms_SHARPNESS_INFINITE: f32 = 10.0f32
+
+@derive(Copy, Eq)
+priv enum gnms_VertexRule {
+    Smooth
+    Crease
+    Corner
+}
+
+@derive(Copy)
+priv struct gnms_EdgeRec {
+    a: u32
+    b: u32
+    f0: u32
+    f1: u32
+    face_count: u32
+    first_forward: bool
+    flipped: bool
+}
+
+priv struct gnms_Plan {
+    offsets: Vec<u32>
+    ids: Vec<u32>
+    weights: Vec<f32>
+    topology: Topology
+    face_owner: Vec<u32>
+    vertex_count: u64
+    sharp_edges: Vec<(u32, u32, f32)>
+}
+
+@derive(Copy)
+pub struct Subsurf {
+    pub levels: u32
+    pub simple: bool
+}
+
+priv fn gnms_crease_to_sharpness(crease: f32) -> f32 {
+    if !crease.is_finite() || crease <= 0.0f32 {
+        0.0f32
+    } else if crease >= 1.0f32 {
+        gnms_SHARPNESS_INFINITE
+    } else {
+        crease * crease * gnms_SHARPNESS_INFINITE
+    }
+}
+
+priv fn gnms_decrement_sharpness(s: f32) -> f32 {
+    if s <= 0.0f32 {
+        0.0f32
+    } else if s >= gnms_SHARPNESS_INFINITE {
+        gnms_SHARPNESS_INFINITE
+    } else if s > 1.0f32 {
+        s - 1.0f32
+    } else {
+        0.0f32
+    }
+}
+
+priv fn gnms_vertex_rule(sharp_count: u64) -> gnms_VertexRule {
+    if sharp_count <= 1u64 {
+        .Smooth
+    } else if sharp_count == 2u64 {
+        .Crease
+    } else {
+        .Corner
+    }
+}
+
+priv fn gnms_edge_key(a: u32, b: u32) -> ba_core.U32Pair {
+    if a < b {
+        ba_core.U32Pair { a: a, b: b }
+    } else {
+        ba_core.U32Pair { a: b, b: a }
+    }
+}
+
+priv fn gnms_add_contrib(mut atom: Vec<(u32, f32)>, id: u32, w: f32) {
+    atom.push((id, w))
+}
+
+priv fn gnms_atom_cmp(a: (u32, f32), b: (u32, f32)) -> std.Ordering {
+    if a.0 < b.0 {
+        .Less
+    } else if a.0 > b.0 {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn gnms_normalize_atom(mut atom: Vec<(u32, f32)>) -> Vec<(u32, f32)> {
+    atom.sort_by { a, b => gnms_atom_cmp(a, b) }
+    let out: Vec<(u32, f32)> = Vec.with_capacity(atom.len())
+    let i = 0u64
+    while i < atom.len() {
+        let id = atom[i].0
+        let w = atom[i].1
+        if out.len() > 0u64 && out[out.len() - 1u64].0 == id {
+            let prev = out[out.len() - 1u64]
+            out[out.len() - 1u64] = (prev.0, prev.1 + w)
+        } else {
+            out.push((id, w))
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn gnms_blend_atoms(
+    a: [(u32, f32)],
+    wa: f32,
+    b: [(u32, f32)],
+    wb: f32,
+) -> Vec<(u32, f32)> {
+    let atom: Vec<(u32, f32)> = Vec.with_capacity(a.len() + b.len())
+    let i = 0u64
+    while i < a.len() {
+        gnms_add_contrib(mut atom, a[i].0, wa * a[i].1)
+        i += 1u64
+    }
+    let j = 0u64
+    while j < b.len() {
+        gnms_add_contrib(mut atom, b[j].0, wb * b[j].1)
+        j += 1u64
+    }
+    gnms_normalize_atom(mut atom)
+}
+
+priv fn gnms_smooth_vertex_atom(
+    v: u32,
+    faces: [Vec<u32>],
+    edges: [gnms_EdgeRec],
+    inc_edges: [u32],
+    inc_faces: [u32],
+) -> Result<Vec<(u32, f32)>, ba_core.Error> {
+    if inc_faces.is_empty() {
+        let single: Vec<(u32, f32)> = Vec.new()
+        single.push((v, 1.0f32))
+        return .Ok(single)
+    }
+    let a: Vec<(u32, f32)> = Vec.new()
+    let n = inc_edges.len()
+    let n_f = n.to_f32()
+    let nf_f = inc_faces.len().to_f32()
+    gnms_add_contrib(mut a, v, (n_f - 3.0f32) / n_f)
+    let fi_i = 0u64
+    while fi_i < inc_faces.len() {
+        let fi = inc_faces[fi_i].to_u64()
+        if fi >= faces.len() {
+            return ba_core.bail("subsurf: invalid face")
+        }
+        let face = faces[fi]
+        let w = 1.0f32 / (n_f * nf_f * face.len().to_f32())
+        let u = 0u64
+        while u < face.len() {
+            gnms_add_contrib(mut a, face[u], w)
+            u += 1u64
+        }
+        fi_i += 1u64
+    }
+    let w_edge = 1.0f32 / (n_f * n_f)
+    let ei_i = 0u64
+    while ei_i < inc_edges.len() {
+        let ei = inc_edges[ei_i].to_u64()
+        if ei >= edges.len() {
+            return ba_core.bail("subsurf: invalid edge")
+        }
+        let ed = edges[ei]
+        gnms_add_contrib(mut a, ed.a, w_edge)
+        gnms_add_contrib(mut a, ed.b, w_edge)
+        ei_i += 1u64
+    }
+    .Ok(gnms_normalize_atom(mut a))
+}
+
+priv fn gnms_append_composed(
+    atom: [(u32, f32)],
+    cur_off: [u32],
+    cur_ids: [u32],
+    cur_w: [f32],
+    mut new_off: Vec<u32>,
+    mut new_ids: Vec<u32>,
+    mut new_w: Vec<f32>,
+) -> Result<(), ba_core.Error> {
+    let entries: Vec<(u32, f32)> = Vec.new()
+    let i = 0u64
+    while i < atom.len() {
+        let old_v = atom[i].0.to_u64()
+        let aw = atom[i].1
+        if old_v >= cur_off.len() {
+            return ba_core.bail("subsurf: invalid stencil offset")
+        }
+        let start = cur_off[old_v].to_u64()
+        if old_v + 1u64 >= cur_off.len() {
+            return ba_core.bail("subsurf: invalid stencil offset")
+        }
+        let end = cur_off[old_v + 1u64].to_u64()
+        if end > cur_ids.len() || end > cur_w.len() {
+            return ba_core.bail("subsurf: invalid stencil range")
+        }
+        let k = start
+        while k < end {
+            let id = cur_ids[k]
+            let cw = cur_w[k]
+            entries.push((id, aw * cw))
+            k += 1u64
+        }
+        i += 1u64
+    }
+    entries.sort_by { a, b => gnms_atom_cmp(a, b) }
+    let start_len = new_ids.len()
+    let j = 0u64
+    while j < entries.len() {
+        let id = entries[j].0
+        let w = entries[j].1
+        if new_ids.len() != start_len && new_ids[new_ids.len() - 1u64] == id {
+            let last = new_ids.len() - 1u64
+            new_w[last] = new_w[last] + w
+        } else {
+            if new_ids.len() >= 4294967295u64 {
+                return ba_core.bail("subsurf: stencil table index overflow")
+            }
+            new_ids.push(id)
+            new_w.push(w)
+        }
+        j += 1u64
+    }
+    new_off.push(new_ids.len().to_u32())
+    .Ok(())
+}
+
+priv fn gnms_validate_topology(t: Topology) -> Result<(), ba_core.Error> {
+    if t.face_offsets.is_empty() {
+        return ba_core.bail("subsurf: missing face offsets")
+    }
+    if t.face_offsets[0u64] != 0u32 {
+        return ba_core.bail("subsurf: face offsets must start at zero")
+    }
+    let last = t.face_offsets[t.face_offsets.len() - 1u64]
+    if last.to_u64() != t.indices.len() {
+        return ba_core.bail("subsurf: face offsets do not match indices")
+    }
+    let i = 0u64
+    while i + 1u64 < t.face_offsets.len() {
+        if !(t.face_offsets[i] <= t.face_offsets[i + 1u64]) {
+            return ba_core.bail("subsurf: face offsets must be nondecreasing")
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn gnms_root(mut parent: [u64], i_in: u64) -> u64 {
+    let i = i_in
+    while parent[i] != i {
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    }
+    i
+}
+
+pub fn subdivision_junctions(mesh: Mesh) -> Result<Vec<bool>, ba_core.Error> {
+    let topology = mesh.topology
+    gnms_validate_topology(topology)?
+    let parent: Vec<u64> = Vec.with_capacity(topology.indices.len())
+    let pi = 0u64
+    while pi < topology.indices.len() {
+        parent.push(pi)
+        pi += 1u64
+    }
+    let halves = Map.new<ba_core.U32Pair, u64>()
+    let fc = topology.face_count()
+    let fi = 0u64
+    while fi < fc {
+        let face = topology.face(fi)
+        let n = face.len()
+        let start = topology.face_offsets[fi].to_u64()
+        let i = 0u64
+        while i < n {
+            let v = face[i]
+            let prev_v = face[(i + n - 1u64) % n]
+            let next_v = face[(i + 1u64) % n]
+            let neighbors: [u32; 2] = [prev_v, next_v]
+            let ni = 0u64
+            while ni < 2u64 {
+                let w = neighbors[ni]
+                let key = ba_core.U32Pair { a: v, b: w }
+                match halves.lookup(key) {
+                    .Some(other) => {
+                        let a = gnms_root(mut parent, start + i)
+                        let b = gnms_root(mut parent, other)
+                        parent[a] = b
+                    }
+                    .None => {
+                        halves.insert(key, start + i)
+                    }
+                }
+                ni += 1u64
+            }
+            i += 1u64
+        }
+        fi += 1u64
+    }
+    let vc = mesh.positions.len()
+    let seen: Vec<bool> = Vec.filled(vc, false)
+    let seen_comp: Vec<u64> = Vec.filled(vc, 0u64)
+    let pins: Vec<bool> = Vec.filled(vc, false)
+    let ci = 0u64
+    while ci < topology.indices.len() {
+        let v = topology.indices[ci].to_u64()
+        if v >= vc {
+            return ba_core.bail("subsurf: invalid vertex")
+        }
+        let component = gnms_root(mut parent, ci)
+        if seen[v] {
+            if seen_comp[v] != component {
+                pins[v] = true
+            }
+        } else {
+            seen[v] = true
+        }
+        seen_comp[v] = component
+        ci += 1u64
+    }
+    .Ok(pins)
+}
+
+priv fn gnms_build_plan(
+    m: Mesh,
+    levels: u32,
+    simple: bool,
+    creases: [(u32, u32, f32)],
+) -> Result<gnms_Plan, ba_core.Error> {
+    let orig_v = m.positions.len()
+    let orig_faces = m.topology.face_count()
+    gnms_validate_topology(m.topology)?
+    if orig_v > 4294967295u64 {
+        return ba_core.bail("subsurf: too many vertices")
+    }
+    if orig_faces > 4294967295u64 {
+        return ba_core.bail("subsurf: too many faces")
+    }
+    let pins: Vec<bool> = if simple {
+        Vec.new()
+    } else {
+        subdivision_junctions(m)?
+    }
+    let cur_v = orig_v
+    let cur_faces = orig_faces
+    let cur_indices = m.topology.indices.clone()
+    let cur_face_offsets = m.topology.face_offsets.clone()
+    let cur_owner: Vec<u32> = Vec.with_capacity(orig_faces)
+    let oi0 = 0u64
+    while oi0 < orig_faces {
+        cur_owner.push(oi0.to_u32())
+        oi0 += 1u64
+    }
+
+    let off: Vec<u32> = Vec.with_capacity(orig_v + 1u64)
+    let i0 = 0u64
+    while i0 <= orig_v {
+        off.push(i0.to_u32())
+        i0 += 1u64
+    }
+    let ids: Vec<u32> = Vec.with_capacity(orig_v)
+    let weights: Vec<f32> = Vec.filled(orig_v, 1.0f32)
+    let ii0 = 0u64
+    while ii0 < orig_v {
+        ids.push(ii0.to_u32())
+        ii0 += 1u64
+    }
+    let prev_sharp = Map.new<ba_core.U32Pair, f32>()
+    if !simple {
+        let ci = 0u64
+        while ci < creases.len() {
+            let a = creases[ci].0
+            let b = creases[ci].1
+            let crease = creases[ci].2
+            if a != b {
+                let s = gnms_crease_to_sharpness(crease)
+                if s > 0.0f32 {
+                    let key = gnms_edge_key(a, b)
+                    let old = prev_sharp.lookup(key) ?? 0.0f32
+                    prev_sharp.insert(key, std.f32.max(old, s))
+                }
+            }
+            ci += 1u64
+        }
+    }
+
+    let level = 0u32
+    while level < levels {
+        let topo = Topology { indices: cur_indices, face_offsets: cur_face_offsets }
+        let faces = topo.faces()
+        if faces.len() != cur_faces {
+            return ba_core.bail("subsurf: inconsistent topology face count")
+        }
+        let edge_map = Map.new<ba_core.U32Pair, u32>()
+        let edges: Vec<gnms_EdgeRec> = Vec.new()
+        let fi = 0u64
+        while fi < faces.len() {
+            let face = faces[fi]
+            if face.len() < 3u64 {
+                return ba_core.bail("subsurf: face ${fi} has fewer than three vertices")
+            }
+            let vk = 0u64
+            while vk < face.len() {
+                if face[vk].to_u64() >= cur_v {
+                    return ba_core.bail("subsurf: vertex ${face[vk]} out of range")
+                }
+                vk += 1u64
+            }
+            if fi > 4294967295u64 {
+                return ba_core.bail("subsurf: too many faces")
+            }
+            let fi_u = fi.to_u32()
+            let ei = 0u64
+            while ei < face.len() {
+                let a = face[ei]
+                let b = face[(ei + 1u64) % face.len()]
+                if a == b {
+                    return ba_core.bail("subsurf: degenerate edge")
+                }
+                let key = gnms_edge_key(a, b)
+                let idx = match edge_map.lookup(key) {
+                    .Some(v) => v
+                    .None => {
+                        if edges.len() > 4294967295u64 {
+                            return ba_core.bail("subsurf: too many edges")
+                        }
+                        let new_idx = edges.len().to_u32()
+                        edge_map.insert(key, new_idx)
+                        edges.push(gnms_EdgeRec {
+                            a: key.a
+                            b: key.b
+                            f0: 4294967295u32
+                            f1: 4294967295u32
+                            face_count: 0u32
+                            first_forward: a < b
+                            flipped: false
+                        })
+                        new_idx
+                    }
+                }
+                let ed = edges[idx.to_u64()]
+                if ed.face_count == 0u32 {
+                    ed.f0 = fi_u
+                } else if ed.face_count == 1u32 {
+                    ed.f1 = fi_u
+                    ed.flipped = ed.first_forward == (a < b)
+                }
+                ed.face_count = match ba_core.checked_add_u32(ed.face_count, 1u32) {
+                    .Some(v) => v
+                    .None => return ba_core.bail("subsurf: edge face count overflow")
+                }
+                edges[idx.to_u64()] = ed
+                ei += 1u64
+            }
+            fi += 1u64
+        }
+
+        let e_count = edges.len()
+        let edge_sharp: Vec<f32> = Vec.filled(e_count, 0.0f32)
+        if !simple {
+            let ei = 0u64
+            while ei < edges.len() {
+                let ed = edges[ei]
+                edge_sharp[ei] = if ed.face_count != 2u32 || ed.flipped {
+                    gnms_SHARPNESS_INFINITE
+                } else {
+                    prev_sharp.lookup(gnms_edge_key(ed.a, ed.b)) ?? 0.0f32
+                }
+                ei += 1u64
+            }
+        }
+        let f_count = faces.len()
+        let new_v = match ba_core.checked_add_u64(cur_v, e_count) {
+            .Some(x) => x
+            .None => return ba_core.bail("subsurf: vertex count overflow")
+        }
+        new_v = match ba_core.checked_add_u64(new_v, f_count) {
+            .Some(y) => y
+            .None => return ba_core.bail("subsurf: vertex count overflow")
+        }
+        gnmt_check_size(new_v)?
+
+        let new_face_count = 0u64
+        let fi2 = 0u64
+        while fi2 < faces.len() {
+            let add = faces[fi2].len()
+            new_face_count = match ba_core.checked_add_u64(new_face_count, add) {
+                .Some(v) => v
+                .None => return ba_core.bail("subsurf: face count overflow")
+            }
+            fi2 += 1u64
+        }
+        gnmt_check_size(new_face_count)?
+        let new_idx_len = match ba_core.checked_mul_u64(new_face_count, 4u64) {
+            .Some(v) => v
+            .None => return ba_core.bail("subsurf: index count overflow")
+        }
+        gnmt_check_size(new_idx_len)?
+
+        let cur_v_u = cur_v.to_u32()
+        let e_count_u = e_count.to_u32()
+
+        let vert_edge_offsets: Vec<u32> = Vec.filled(cur_v + 1u64, 0u32)
+        let ei3 = 0u64
+        while ei3 < edges.len() {
+            let ed = edges[ei3]
+            vert_edge_offsets[ed.a.to_u64() + 1u64] = vert_edge_offsets[ed.a.to_u64() + 1u64] + 1u32
+            vert_edge_offsets[ed.b.to_u64() + 1u64] = vert_edge_offsets[ed.b.to_u64() + 1u64] + 1u32
+            ei3 += 1u64
+        }
+        let vi = 0u64
+        while vi < cur_v {
+            vert_edge_offsets[vi + 1u64] = vert_edge_offsets[vi + 1u64] + vert_edge_offsets[vi]
+            vi += 1u64
+        }
+        let vert_edge_cursor: Vec<u32> = Vec.with_capacity(cur_v)
+        let ci2 = 0u64
+        while ci2 < cur_v {
+            vert_edge_cursor.push(vert_edge_offsets[ci2])
+            ci2 += 1u64
+        }
+        let vert_edges: Vec<u32> = Vec.filled(vert_edge_offsets[cur_v].to_u64(), 0u32)
+        let ei4 = 0u64
+        while ei4 < edges.len() {
+            let ed = edges[ei4]
+            let ei_u = ei4.to_u32()
+            let va = ed.a.to_u64()
+            let dst_a = vert_edge_cursor[va].to_u64()
+            vert_edges[dst_a] = ei_u
+            vert_edge_cursor[va] = vert_edge_cursor[va] + 1u32
+            let vb = ed.b.to_u64()
+            let dst_b = vert_edge_cursor[vb].to_u64()
+            vert_edges[dst_b] = ei_u
+            vert_edge_cursor[vb] = vert_edge_cursor[vb] + 1u32
+            ei4 += 1u64
+        }
+        let vert_face_offsets: Vec<u32> = Vec.filled(cur_v + 1u64, 0u32)
+        let fi4 = 0u64
+        while fi4 < faces.len() {
+            let face = faces[fi4]
+            let k = 0u64
+            while k < face.len() {
+                let vv = face[k].to_u64()
+                vert_face_offsets[vv + 1u64] = vert_face_offsets[vv + 1u64] + 1u32
+                k += 1u64
+            }
+            fi4 += 1u64
+        }
+        let vi2 = 0u64
+        while vi2 < cur_v {
+            vert_face_offsets[vi2 + 1u64] = vert_face_offsets[vi2 + 1u64] + vert_face_offsets[vi2]
+            vi2 += 1u64
+        }
+        let vert_face_cursor: Vec<u32> = Vec.with_capacity(cur_v)
+        let ci3 = 0u64
+        while ci3 < cur_v {
+            vert_face_cursor.push(vert_face_offsets[ci3])
+            ci3 += 1u64
+        }
+        let vert_faces: Vec<u32> = Vec.filled(vert_face_offsets[cur_v].to_u64(), 0u32)
+        let fi5 = 0u64
+        while fi5 < faces.len() {
+            let face = faces[fi5]
+            let fi_u = fi5.to_u32()
+            let k = 0u64
+            while k < face.len() {
+                let vv = face[k].to_u64()
+                let dst = vert_face_cursor[vv].to_u64()
+                vert_faces[dst] = fi_u
+                vert_face_cursor[vv] = vert_face_cursor[vv] + 1u32
+                k += 1u64
+            }
+            fi5 += 1u64
+        }
+        let new_off: Vec<u32> = Vec.with_capacity(new_v + 1u64)
+        new_off.push(0u32)
+        let new_ids: Vec<u32> = Vec.new()
+        let new_w: Vec<f32> = Vec.new()
+
+        let vi3 = 0u64
+        while vi3 < cur_v {
+            let v = vi3.to_u32()
+            let atom: Vec<(u32, f32)> = Vec.new()
+            if simple || (vi3 < pins.len() && pins[vi3]) {
+                atom.push((v, 1.0f32))
+            } else {
+                let es = vert_edge_offsets[vi3].to_u64()
+                let ee = vert_edge_offsets[vi3 + 1u64].to_u64()
+                let fs = vert_face_offsets[vi3].to_u64()
+                let fe = vert_face_offsets[vi3 + 1u64].to_u64()
+                if ee == es {
+                    atom.push((v, 1.0f32))
+                } else {
+                    let inc_edges = vert_edges.view_of()[es..ee]
+                    let inc_faces = vert_faces.view_of()[fs..fe]
+                    let boundary: Vec<u32> = Vec.new()
+                    let non_manifold = 0u64
+                    let interior_crease = 0u64
+                    let eii = 0u64
+                    while eii < inc_edges.len() {
+                        let ei_v = inc_edges[eii].to_u64()
+                        let ed = edges[ei_v]
+                        if ed.face_count > 2u32 || ed.flipped {
+                            non_manifold += 1u64
+                        }
+                        if ed.face_count != 2u32 || ed.flipped {
+                            boundary.push(if ed.a == v { ed.b } else { ed.a })
+                        } else if edge_sharp[ei_v] > 0.0f32 {
+                            interior_crease += 1u64
+                        }
+                        eii += 1u64
+                    }
+                    if boundary.len() > 0u64 {
+                        let a: Vec<(u32, f32)> = Vec.new()
+                        if interior_crease == 0u64 {
+                            if boundary.len() == 2u64 && non_manifold != 1u64 {
+                                gnms_add_contrib(mut a, v, 6.0f32 / 8.0f32)
+                                gnms_add_contrib(mut a, boundary[0u64], 1.0f32 / 8.0f32)
+                                gnms_add_contrib(mut a, boundary[1u64], 1.0f32 / 8.0f32)
+                            } else if boundary.len() == 1u64 && non_manifold == 0u64 {
+                                gnms_add_contrib(mut a, v, 3.0f32 / 4.0f32)
+                                gnms_add_contrib(mut a, boundary[0u64], 1.0f32 / 4.0f32)
+                            } else {
+                                gnms_add_contrib(mut a, v, 1.0f32)
+                            }
+                        } else {
+                            let sharp_neighbors: Vec<u32> = Vec.new()
+                            let eii2 = 0u64
+                            while eii2 < inc_edges.len() {
+                                let ei_v = inc_edges[eii2].to_u64()
+                                let ed = edges[ei_v]
+                                if ed.face_count != 2u32 || ed.flipped || edge_sharp[ei_v] > 0.0f32 {
+                                    sharp_neighbors.push(if ed.a == v { ed.b } else { ed.a })
+                                }
+                                eii2 += 1u64
+                            }
+                            if sharp_neighbors.len() >= 3u64 {
+                                gnms_add_contrib(mut a, v, 1.0f32)
+                            } else if sharp_neighbors.len() == 2u64 {
+                                gnms_add_contrib(mut a, v, 0.75f32)
+                                gnms_add_contrib(mut a, sharp_neighbors[0u64], 0.125f32)
+                                gnms_add_contrib(mut a, sharp_neighbors[1u64], 0.125f32)
+                            } else if sharp_neighbors.len() == 1u64 && non_manifold == 0u64 {
+                                gnms_add_contrib(mut a, v, 3.0f32 / 4.0f32)
+                                gnms_add_contrib(mut a, sharp_neighbors[0u64], 1.0f32 / 4.0f32)
+                            } else {
+                                gnms_add_contrib(mut a, v, 1.0f32)
+                            }
+                        }
+                        atom = gnms_normalize_atom(mut a)
+                    } else {
+                        let sharp: Vec<(u32, f32)> = Vec.new()
+                        let eii3 = 0u64
+                        while eii3 < inc_edges.len() {
+                            let ei_v = inc_edges[eii3].to_u64()
+                            let ed = edges[ei_v]
+                            let s = edge_sharp[ei_v]
+                            if s > 0.0f32 {
+                                sharp.push((if ed.a == v { ed.b } else { ed.a }, s))
+                            }
+                            eii3 += 1u64
+                        }
+                        if sharp.len() <= 1u64 {
+                            atom = gnms_smooth_vertex_atom(v, faces, edges, inc_edges, inc_faces)?
+                        } else {
+                            let parent_rule = gnms_vertex_rule(sharp.len())
+                            let parent_mask: Vec<(u32, f32)> = Vec.new()
+                            match parent_rule {
+                                .Crease => {
+                                    parent_mask.push((v, 0.75f32))
+                                    parent_mask.push((sharp[0u64].0, 0.125f32))
+                                    parent_mask.push((sharp[1u64].0, 0.125f32))
+                                }
+                                .Corner => {
+                                    parent_mask.push((v, 1.0f32))
+                                }
+                                .Smooth => {
+                                    parent_mask.push((v, 1.0f32))
+                                }
+                            }
+                            let child_edges: Vec<(u32, f32)> = Vec.new()
+                            let si = 0u64
+                            while si < sharp.len() {
+                                let sv = sharp[si].1
+                                if gnms_decrement_sharpness(sv) > 0.0f32 {
+                                    child_edges.push(sharp[si])
+                                }
+                                si += 1u64
+                            }
+                            let child_rule = gnms_vertex_rule(child_edges.len())
+                            if parent_rule == child_rule {
+                                atom = parent_mask
+                            } else {
+                                let sum = 0.0f32
+                                let count = 0u64
+                                let si2 = 0u64
+                                while si2 < sharp.len() {
+                                    let sv = sharp[si2].1
+                                    if sv <= 1.0f32 {
+                                        sum += sv
+                                        count += 1u64
+                                    }
+                                    si2 += 1u64
+                                }
+                                let p_weight = if count == 0u64 {
+                                    0.0f32
+                                } else {
+                                    std.f32.clamp(sum / count.to_f32(), 0.0f32, 1.0f32)
+                                }
+                                let child_mask: Vec<(u32, f32)> = Vec.new()
+                                match child_rule {
+                                    .Crease => {
+                                        child_mask.push((v, 0.75f32))
+                                        child_mask.push((child_edges[0u64].0, 0.125f32))
+                                        child_mask.push((child_edges[1u64].0, 0.125f32))
+                                    }
+                                    .Corner => {
+                                        child_mask.push((v, 1.0f32))
+                                    }
+                                    .Smooth => {
+                                        child_mask = gnms_smooth_vertex_atom(v, faces, edges, inc_edges, inc_faces)?
+                                    }
+                                }
+                                atom = gnms_blend_atoms(parent_mask, p_weight, child_mask, 1.0f32 - p_weight)
+                            }
+                        }
+                    }
+                }
+            }
+            gnms_append_composed(atom, off, ids, weights, mut new_off, mut new_ids, mut new_w)?
+            vi3 += 1u64
+        }
+
+        let ei5 = 0u64
+        while ei5 < edges.len() {
+            let ed = edges[ei5]
+            let s = edge_sharp[ei5]
+            let atom: Vec<(u32, f32)> = Vec.new()
+            if simple {
+                atom.push((ed.a, 0.5f32))
+                atom.push((ed.b, 0.5f32))
+            } else if ed.face_count == 2u32 && !ed.flipped {
+                if s <= 0.0f32 {
+                    gnms_add_contrib(mut atom, ed.a, 0.25f32)
+                    gnms_add_contrib(mut atom, ed.b, 0.25f32)
+                    let f0 = ed.f0.to_u64()
+                    let f1 = ed.f1.to_u64()
+                    let adj: [u64; 2] = [f0, f1]
+                    let ai = 0u64
+                    while ai < 2u64 {
+                        let fi_v = adj[ai]
+                        if fi_v >= faces.len() {
+                            return ba_core.bail("subsurf: invalid adjacent face")
+                        }
+                        let face = faces[fi_v]
+                        let w = 0.25f32 / face.len().to_f32()
+                        let u = 0u64
+                        while u < face.len() {
+                            gnms_add_contrib(mut atom, face[u], w)
+                            u += 1u64
+                        }
+                        ai += 1u64
+                    }
+                    atom = gnms_normalize_atom(mut atom)
+                } else if s >= 1.0f32 {
+                    atom.push((ed.a, 0.5f32))
+                    atom.push((ed.b, 0.5f32))
+                } else {
+                    let w_end = 0.25f32 + 0.25f32 * s
+                    atom.push((ed.a, w_end))
+                    atom.push((ed.b, w_end))
+                    let face_w = 0.25f32 * (1.0f32 - s)
+                    let f0 = ed.f0.to_u64()
+                    let f1 = ed.f1.to_u64()
+                    let adj: [u64; 2] = [f0, f1]
+                    let ai = 0u64
+                    while ai < 2u64 {
+                        let fi_v = adj[ai]
+                        if fi_v >= faces.len() {
+                            return ba_core.bail("subsurf: invalid adjacent face")
+                        }
+                        let face = faces[fi_v]
+                        let w = face_w / face.len().to_f32()
+                        let u = 0u64
+                        while u < face.len() {
+                            gnms_add_contrib(mut atom, face[u], w)
+                            u += 1u64
+                        }
+                        ai += 1u64
+                    }
+                    atom = gnms_normalize_atom(mut atom)
+                }
+            } else {
+                atom.push((ed.a, 0.5f32))
+                atom.push((ed.b, 0.5f32))
+            }
+            gnms_append_composed(atom, off, ids, weights, mut new_off, mut new_ids, mut new_w)?
+            ei5 += 1u64
+        }
+
+        let next_sharp = Map.new<ba_core.U32Pair, f32>()
+        if !simple {
+            let ei6 = 0u64
+            while ei6 < edges.len() {
+                let ed = edges[ei6]
+                if ed.face_count == 2u32 && !ed.flipped {
+                    let s = edge_sharp[ei6]
+                    if s > 0.0f32 {
+                        let child = gnms_decrement_sharpness(s)
+                        if child > 0.0f32 {
+                            let ei_u = ei6.to_u32()
+                            let ep = cur_v_u + ei_u
+                            next_sharp.insert(gnms_edge_key(ed.a, ep), child)
+                            next_sharp.insert(gnms_edge_key(ep, ed.b), child)
+                        }
+                    }
+                }
+                ei6 += 1u64
+            }
+        }
+
+        let fi6 = 0u64
+        while fi6 < faces.len() {
+            let face = faces[fi6]
+            let w = 1.0f32 / face.len().to_f32()
+            let a: Vec<(u32, f32)> = Vec.with_capacity(face.len())
+            let k = 0u64
+            while k < face.len() {
+                gnms_add_contrib(mut a, face[k], w)
+                k += 1u64
+            }
+            let atom = gnms_normalize_atom(mut a)
+            gnms_append_composed(atom, off, ids, weights, mut new_off, mut new_ids, mut new_w)?
+            fi6 += 1u64
+        }
+        if new_off.len() != new_v + 1u64 {
+            return ba_core.bail("subsurf: stencil offset count mismatch")
+        }
+
+        let new_indices: Vec<u32> = Vec.with_capacity(new_idx_len)
+        let new_face_offsets: Vec<u32> = Vec.with_capacity(new_face_count + 1u64)
+        new_face_offsets.push(0u32)
+        let new_owner: Vec<u32> = Vec.with_capacity(new_face_count)
+        let fi7 = 0u64
+        while fi7 < faces.len() {
+            if fi7 >= cur_owner.len() {
+                return ba_core.bail("subsurf: missing face owner")
+            }
+            let owner = cur_owner[fi7]
+            let fi_u = fi7.to_u32()
+            let fp = cur_v_u + e_count_u + fi_u
+            let face = faces[fi7]
+            let n = face.len()
+            let i7 = 0u64
+            while i7 < n {
+                let v = face[i7]
+                let v_next = face[(i7 + 1u64) % n]
+                let v_prev = face[(i7 + n - 1u64) % n]
+                let e_next = match edge_map.lookup(gnms_edge_key(v, v_next)) {
+                    .Some(x) => x
+                    .None => return ba_core.bail("subsurf: missing edge")
+                }
+                let e_prev = match edge_map.lookup(gnms_edge_key(v_prev, v)) {
+                    .Some(x) => x
+                    .None => return ba_core.bail("subsurf: missing edge")
+                }
+                new_indices.push(v)
+                new_indices.push(cur_v_u + e_next)
+                new_indices.push(fp)
+                new_indices.push(cur_v_u + e_prev)
+                if new_indices.len() > 4294967295u64 {
+                    return ba_core.bail("subsurf: index overflow")
+                }
+                new_face_offsets.push(new_indices.len().to_u32())
+                new_owner.push(owner)
+                i7 += 1u64
+            }
+            fi7 += 1u64
+        }
+        if new_indices.len() != new_idx_len {
+            return ba_core.bail("subsurf: index count mismatch")
+        }
+        if new_owner.len() != new_face_count {
+            return ba_core.bail("subsurf: face owner count mismatch")
+        }
+
+        cur_v = new_v
+        cur_faces = new_face_count
+        cur_indices = new_indices
+        cur_face_offsets = new_face_offsets
+        cur_owner = new_owner
+        off = new_off
+        ids = new_ids
+        weights = new_w
+        prev_sharp = next_sharp
+        level += 1u32
+    }
+
+    let sharp_keys = prev_sharp.keys()
+    sharp_keys.sort()
+    let sharp_edges: Vec<(u32, u32, f32)> = Vec.new()
+    let ki = 0u64
+    while ki < sharp_keys.len() {
+        let key = sharp_keys[ki]
+        let s = prev_sharp.lookup(key) ?? 0.0f32
+        if s > 0.0f32 {
+            sharp_edges.push((key.a, key.b, s))
+        }
+        ki += 1u64
+    }
+    .Ok(gnms_Plan {
+        offsets: off
+        ids: ids
+        weights: weights
+        topology: Topology { indices: cur_indices, face_offsets: cur_face_offsets }
+        face_owner: cur_owner
+        vertex_count: cur_v
+        sharp_edges: sharp_edges
+    })
+}
+
+priv fn gnms_gather_u32(attr: [u32], ids: [u32]) -> Result<Vec<u32>, ba_core.Error> {
+    let out: Vec<u32> = Vec.with_capacity(ids.len())
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i].to_u64()
+        if id >= attr.len() {
+            return ba_core.bail("gather index out of range")
+        }
+        out.push(attr[id])
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+pub fn Subsurf.apply(slf: Subsurf, e: Engine, m: Mesh) -> Result<Mesh, ba_core.Error> {
+    let result = slf.apply_with_creases(e, m, [])?
+    .Ok(result.0)
+}
+
+pub fn Subsurf.apply_with_creases(
+    slf: Subsurf,
+    _e: Engine,
+    m: Mesh,
+    creases: [(u32, u32, f32)],
+) -> Result<(Mesh, Vec<(u32, u32, f32)>), ba_core.Error> {
+    gnmt_mesh_validate(m)?
+    let orig_v = m.positions.len()
+    if slf.levels == 0u32 || orig_v == 0u64 || m.topology.face_count() == 0u64 {
+        return .Ok((m.clone(), Vec.new<(u32, u32, f32)>()))
+    }
+    if !m.uvs.is_empty() && m.uvs.len() != orig_v {
+        return ba_core.bail("subsurf: uv count does not match vertex count")
+    }
+    let out_faces = m.topology.indices.len()
+    let lv = 1u32
+    while lv < slf.levels {
+        gnmt_check_size(out_faces)?
+        out_faces = match ba_core.checked_mul_u64(out_faces, 4u64) {
+            .Some(v) => v
+            .None => return ba_core.bail("subsurf: index count overflow")
+        }
+        lv += 1u32
+    }
+    gnmt_check_size(out_faces)?
+    let plan = gnms_build_plan(m, slf.levels, slf.simple, creases)?
+    let sharp_edges = plan.sharp_edges.clone()
+
+    let src_pos = m.positions.clone()
+    if src_pos.len() < orig_v {
+        return ba_core.bail("subsurf: position buffer is too short")
+    }
+    let has_uvs = !m.uvs.is_empty()
+    let src_uv = m.uvs.clone()
+    if has_uvs && src_uv.len() < orig_v {
+        return ba_core.bail("subsurf: uv buffer is too short")
+    }
+    let out_pos: Vec<math.Vec4> = Vec.with_capacity(plan.vertex_count)
+    let out_uv: Vec<math.Vec2> = Vec.with_capacity(plan.vertex_count)
+    let i = 0u64
+    while i < plan.vertex_count {
+        if i >= plan.offsets.len() {
+            return ba_core.bail("subsurf: missing stencil offset")
+        }
+        let start = plan.offsets[i].to_u64()
+        if i + 1u64 >= plan.offsets.len() {
+            return ba_core.bail("subsurf: missing stencil offset")
+        }
+        let end = plan.offsets[i + 1u64].to_u64()
+        let p = math.Vec4.ZERO
+        let uv = math.Vec2.ZERO
+        let k = start
+        while k < end {
+            if k >= plan.ids.len() {
+                return ba_core.bail("subsurf: missing stencil id")
+            }
+            if k >= plan.weights.len() {
+                return ba_core.bail("subsurf: missing stencil weight")
+            }
+            let id = plan.ids[k].to_u64()
+            let w = plan.weights[k]
+            if id >= src_pos.len() {
+                return ba_core.bail("subsurf: stencil vertex out of range")
+            }
+            p = p.add(src_pos[id].scale(w))
+            if has_uvs {
+                if id >= src_uv.len() {
+                    return ba_core.bail("subsurf: stencil uv out of range")
+                }
+                uv = uv.add(src_uv[id].scale(w))
+            }
+            k += 1u64
+        }
+        out_pos.push(math.Vec4.new(p.x, p.y, p.z, 1.0f32))
+        out_uv.push(uv)
+        i += 1u64
+    }
+    let out_materials = gnms_gather_u32(m.materials, plan.face_owner)?
+    let out_smooth = gnms_gather_u32(m.smooth, plan.face_owner)?
+    let mesh = gnmt_mesh_from_parts(out_pos, out_uv, plan.topology, out_materials, out_smooth)?
+    .Ok((mesh, sharp_edges))
+}
+
+pub fn Subsurf.face_owner(slf: Subsurf, m: Mesh) -> Result<Vec<u32>, ba_core.Error> {
+    gnmt_mesh_validate(m)?
+    let faces = m.topology.face_count()
+    if slf.levels == 0u32 || m.positions.len() == 0u64 || faces == 0u64 {
+        let out: Vec<u32> = Vec.with_capacity(faces)
+        let i = 0u64
+        while i < faces {
+            out.push(i.to_u32())
+            i += 1u64
+        }
+        return .Ok(out)
+    }
+    let plan = gnms_build_plan(m, slf.levels, slf.simple, [])?
+    .Ok(plan.face_owner)
+}
+
+priv fn gnms_interpolate_scalar_impl(
+    slf: Subsurf,
+    m: Mesh,
+    values: [f32],
+) -> Result<Vec<f32>, ba_core.Error> {
+    gnmt_mesh_validate(m)?
+    if values.len() != m.positions.len() {
+        return ba_core.bail("subsurf: point value count does not match vertex count")
+    }
+    if slf.levels == 0u32 || values.is_empty() || m.topology.face_count() == 0u64 {
+        return .Ok(values.to_vec())
+    }
+    let plan = gnms_build_plan(m, slf.levels, slf.simple, [])?
+    let out: Vec<f32> = Vec.with_capacity(plan.vertex_count)
+    let i = 0u64
+    while i < plan.vertex_count {
+        if i >= plan.offsets.len() {
+            return ba_core.bail("subsurf: missing stencil offset")
+        }
+        let start = plan.offsets[i].to_u64()
+        if i + 1u64 >= plan.offsets.len() {
+            return ba_core.bail("subsurf: missing stencil offset")
+        }
+        let end = plan.offsets[i + 1u64].to_u64()
+        let acc = 0.0f32
+        let k = start
+        while k < end {
+            if k >= plan.ids.len() {
+                return ba_core.bail("subsurf: missing stencil id")
+            }
+            if k >= plan.weights.len() {
+                return ba_core.bail("subsurf: missing stencil weight")
+            }
+            let id = plan.ids[k].to_u64()
+            if id >= values.len() {
+                return ba_core.bail("subsurf: stencil vertex out of range")
+            }
+            acc += values[id] * plan.weights[k]
+            k += 1u64
+        }
+        if !acc.is_finite() {
+            return ba_core.bail("subsurf: non-finite interpolated point")
+        }
+        out.push(acc)
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+pub fn Subsurf.interpolate_scalar(slf: Subsurf, m: Mesh, values: [f32]) -> Result<Vec<f32>, ba_core.Error> {
+    gnms_interpolate_scalar_impl(slf, m, values)
+}
+
+pub fn Subsurf.interpolate_points(
+    slf: Subsurf,
+    m: Mesh,
+    values: [[f32; 1]],
+) -> Result<Vec<[f32; 1]>, ba_core.Error> {
+    let scalar: Vec<f32> = Vec.with_capacity(values.len())
+    let i = 0u64
+    while i < values.len() {
+        scalar.push(values[i][0u64])
+        i += 1u64
+    }
+    let out = gnms_interpolate_scalar_impl(slf, m, scalar)?
+    let result: Vec<[f32; 1]> = Vec.with_capacity(out.len())
+    let j = 0u64
+    while j < out.len() {
+        result.push([out[j]])
+        j += 1u64
+    }
+    .Ok(result)
+}
+
+priv fn gnms_interpolate_vec_impl2(slf: Subsurf, m: Mesh, values: [[f32; 2]]) -> Result<Vec<[f32; 2]>, ba_core.Error> {
+    gnmt_mesh_validate(m)?
+    if values.len() != m.positions.len() {
+        return ba_core.bail("subsurf: point value count does not match vertex count")
+    }
+    if slf.levels == 0u32 || values.is_empty() || m.topology.face_count() == 0u64 {
+        return .Ok(values.to_vec())
+    }
+    let plan = gnms_build_plan(m, slf.levels, slf.simple, [])?
+    let out: Vec<[f32; 2]> = Vec.with_capacity(plan.vertex_count)
+    let i = 0u64
+    while i < plan.vertex_count {
+        let start = plan.offsets[i].to_u64()
+        let end = plan.offsets[i + 1u64].to_u64()
+        let acc: [f32; 2] = [0.0f32, 0.0f32]
+        let k = start
+        while k < end {
+            let id = plan.ids[k].to_u64()
+            let weight = plan.weights[k]
+            let value = values[id]
+            let slot = 0u64
+            while slot < 2u64 {
+                acc[slot] = acc[slot] + value[slot] * weight
+                slot += 1u64
+            }
+            k += 1u64
+        }
+        if !(acc[0u64].is_finite() && acc[1u64].is_finite()) {
+            return ba_core.bail("subsurf: non-finite interpolated point")
+        }
+        out.push(acc)
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+pub fn Subsurf.interpolate_points2(slf: Subsurf, m: Mesh, values: [[f32; 2]]) -> Result<Vec<[f32; 2]>, ba_core.Error> {
+    gnms_interpolate_vec_impl2(slf, m, values)
+}
+
+priv fn gnms_interpolate_vec_impl3(slf: Subsurf, m: Mesh, values: [[f32; 3]]) -> Result<Vec<[f32; 3]>, ba_core.Error> {
+    gnmt_mesh_validate(m)?
+    if values.len() != m.positions.len() {
+        return ba_core.bail("subsurf: point value count does not match vertex count")
+    }
+    if slf.levels == 0u32 || values.is_empty() || m.topology.face_count() == 0u64 {
+        return .Ok(values.to_vec())
+    }
+    let plan = gnms_build_plan(m, slf.levels, slf.simple, [])?
+    let out: Vec<[f32; 3]> = Vec.with_capacity(plan.vertex_count)
+    let i = 0u64
+    while i < plan.vertex_count {
+        let start = plan.offsets[i].to_u64()
+        let end = plan.offsets[i + 1u64].to_u64()
+        let acc: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let k = start
+        while k < end {
+            let id = plan.ids[k].to_u64()
+            let weight = plan.weights[k]
+            let value = values[id]
+            let slot = 0u64
+            while slot < 3u64 {
+                acc[slot] = acc[slot] + value[slot] * weight
+                slot += 1u64
+            }
+            k += 1u64
+        }
+        if !(acc[0u64].is_finite() && acc[1u64].is_finite() && acc[2u64].is_finite()) {
+            return ba_core.bail("subsurf: non-finite interpolated point")
+        }
+        out.push(acc)
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+pub fn Subsurf.interpolate_points3(slf: Subsurf, m: Mesh, values: [[f32; 3]]) -> Result<Vec<[f32; 3]>, ba_core.Error> {
+    gnms_interpolate_vec_impl3(slf, m, values)
+}
+
+priv fn gnms_interpolate_vec_impl4(slf: Subsurf, m: Mesh, values: [[f32; 4]]) -> Result<Vec<[f32; 4]>, ba_core.Error> {
+    gnmt_mesh_validate(m)?
+    if values.len() != m.positions.len() {
+        return ba_core.bail("subsurf: point value count does not match vertex count")
+    }
+    if slf.levels == 0u32 || values.is_empty() || m.topology.face_count() == 0u64 {
+        return .Ok(values.to_vec())
+    }
+    let plan = gnms_build_plan(m, slf.levels, slf.simple, [])?
+    let out: Vec<[f32; 4]> = Vec.with_capacity(plan.vertex_count)
+    let i = 0u64
+    while i < plan.vertex_count {
+        let start = plan.offsets[i].to_u64()
+        let end = plan.offsets[i + 1u64].to_u64()
+        let acc: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let k = start
+        while k < end {
+            let id = plan.ids[k].to_u64()
+            let weight = plan.weights[k]
+            let value = values[id]
+            let slot = 0u64
+            while slot < 4u64 {
+                acc[slot] = acc[slot] + value[slot] * weight
+                slot += 1u64
+            }
+            k += 1u64
+        }
+        if !(acc[0u64].is_finite() && acc[1u64].is_finite() && acc[2u64].is_finite() && acc[3u64].is_finite()) {
+            return ba_core.bail("subsurf: non-finite interpolated point")
+        }
+        out.push(acc)
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+pub fn Subsurf.interpolate_points4(slf: Subsurf, m: Mesh, values: [[f32; 4]]) -> Result<Vec<[f32; 4]>, ba_core.Error> {
+    gnms_interpolate_vec_impl4(slf, m, values)
+}

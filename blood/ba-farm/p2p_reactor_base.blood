@@ -1,0 +1,455 @@
+namespace ba_farm
+
+// Shared state, handles, and reactor types for the p2p_endpoint-backed farm transport.
+
+priv const P2PT_NS_PER_MS: u64 = 1000000u64
+priv const P2PT_NS_PER_SEC: u64 = 1000000000u64
+priv const P2PT_CHUNK_BYTES: u64 = 32768u64
+priv const P2PT_TX_QUEUE_CAP: u64 = 524288u64
+priv const P2PT_TX_WRITE_MAX: u64 = 262144u64
+priv const P2PT_LOW_PRI_UNACKED_CAP: u64 = 2097152u64
+priv const P2PT_HI_PRIORITY: i32 = 50i32
+priv const P2PT_SIG_MSG_MAX: u64 = 65536u64
+priv const P2PT_DEDUP_CAP: u64 = 256u64
+priv const P2PT_DEDUP_TTL_NS: u64 = 10000000000u64
+priv const P2PT_TXFROM_CAP: u64 = 64u64
+priv const P2PT_MDNS_CACHE_CAP: u64 = 128u64
+priv const P2PT_MDNS_TTL_MAX: u32 = 120u32
+priv const P2PT_MDNS_ANNOUNCE_NS: u64 = 30000000000u64
+priv const P2PT_STUN_REFRESH_NS: u64 = 60000000000u64
+priv const P2PT_STUN_RETRY_NS: u64 = 500000000u64
+priv const P2PT_SHUTDOWN_DRAIN_NS: u64 = 300000000u64
+priv const P2PT_CLOSE_DRAIN_NS: u64 = 1500000000u64
+priv const P2PT_APP_CLOSE_DRAIN_NS: u64 = 300000000u64
+priv const P2PT_HANDSHAKE_DIRECT_NS: u64 = 5000000000u64
+priv const P2PT_HANDSHAKE_RELAY_NS: u64 = 15000000000u64
+priv const P2PT_RELAY_OFFER_RTX_NS: u64 = 1500000000u64
+priv const P2PT_MDNS_RTX_MIN_NS: u64 = 500000000u64
+priv const P2PT_RESTART_DEADLINE_NS: u64 = 10000000000u64
+priv const P2PT_RESTART_RTX_NS: u64 = 250000000u64
+priv const P2PT_ACCEPT_Q_CAP: u64 = 256u64
+priv const P2PT_DONE_SEQ_CAP: u64 = 4096u64
+// Pre-replacement anti-DoS replay-table bound for pending direct-offer challenges.
+// Matches P2PT_DEDUP_CAP; this bounds adversarial challenge table growth, not workload.
+priv const P2PT_CHALLENGE_CAP: u64 = P2PT_DEDUP_CAP
+priv const P2PT_MAX_WAIT_NS: u64 = 5000000000u64
+priv const P2PT_WAIT_CHUNK_NS: u64 = 60000000000u64
+priv const P2PT_RX_HIGH_WATER: u64 = 4194304u64
+priv const P2PT_STATS_INTERVAL_NS: u64 = 50000000u64
+
+priv struct P2ptConnView {
+    conn_id: u64
+    carrier_id: u64
+    remote_pub: [u8; 32]
+    alpn: str
+    path: PathKind
+    rtt_us: u64
+    closed: bool
+    close_kind: CloseKind
+    close_code: u64
+    reason: str
+    close_req_pending: bool
+    close_req_code: u32
+    close_req_reason: str
+    close_req_flush_once: bool
+    drop_requested: bool
+    handle_dropped: bool
+    handle_retired: bool
+    stream_ids: Vec<u64>
+    accept_bi_q: std.VecDeque<u64>
+    accept_uni_q: std.VecDeque<u64>
+    path_detail: str
+    srflx: str
+    ice_gen: u64
+    ice_restarts: u32
+    direct_upgrades: u32
+    relay_failovers: u32
+    bytes_tx_direct: u64
+    bytes_tx_relay: u64
+    bytes_rx_direct: u64
+    bytes_rx_relay: u64
+    relay_max_data_bytes: u64
+    relay_max_tx_buf_bytes: u64
+    relay_rate_per_sec: u64
+    relay_rate_burst: u64
+    relay_paused: bool
+    relay_bp_pauses: u64
+    relay_bp_resumes: u64
+    relay_bp_drops: u64
+    relay_cwnd_bytes: u64
+    relay_max_cwnd_bytes: u64
+    relay_rate_limited: u64
+    relay_fast_rtx: u64
+    dup_frames_dropped: u64
+    tx_full_count: u64
+}
+
+priv struct P2ptStreamView {
+    stream_id: u64
+    conn_id: u64
+    carrier_id: u64
+    sid: u16
+    open_seq: u32
+    is_uni: bool
+    local_opened: bool
+    has_send: bool
+    has_recv: bool
+    priority: i32
+    handle_dropped: bool
+    header_done: bool
+    header_sent: bool
+    hdr_buf: Vec<u8>
+    local_finished: bool
+    local_fin_sent: bool
+    tx_fin_requested: bool
+    local_send_reset: bool
+    send_hard_stopped: bool
+    local_send_stopped: Option<u64>
+    local_recv_stopped: bool
+    remote_fin: bool
+    remote_reset: Option<u64>
+    p2p_remote_reset: bool
+    conn_closed: bool
+    conn_close_code: u64
+    conn_reason: str
+    rx_buf: Vec<u8>
+    rx_off: u64
+    rx_consume_pending: u64
+    tx_pending: std.VecDeque<Vec<u8>>
+    tx_queued_bytes: u64
+    pending_reset_send: bool
+    pending_reset_send_code: u32
+    pending_p2p_reset: bool
+    pending_p2p_reset_code: u16
+    pending_p2p_close_send: bool
+    pending_stop_recv: bool
+    pending_stop_recv_code: u32
+    pending_reset_silent: bool
+}
+
+priv struct P2ptChallenge {
+    dial_id: [u8; 16]
+    nonce: [u8; 32]
+    expires_ns: u64
+}
+
+priv struct P2ptPendingReset {
+    conn_id: u64
+    sid: u16
+    open_seq: u32
+    is_uni: bool
+    code: u32
+    expires_ns: u64
+}
+
+priv struct P2ptPendingConnect {
+    req_id: u64
+    done: bool
+    ok: bool
+    conn_id: u64
+    kind: TransportErrKind
+    code: u64
+    msg: str
+}
+
+priv struct P2ptPendingOpen {
+    req_id: u64
+    done: bool
+    ok: bool
+    stream_id: u64
+    kind: TransportErrKind
+    code: u64
+    msg: str
+}
+
+priv enum P2ptCmd {
+    Connect { req_id: u64, target_pub: [u8; 32], ip_addrs: Vec<p2p_core.SocketAddr>, has_relay: bool, alpns: Vec<str>, deadline_ns: u64 }
+    CancelConnect { req_id: u64 }
+    OpenStream { req_id: u64, conn_id: u64, mode: u32, priority: i32, deadline_ns: u64 }
+    CancelOpen { req_id: u64 }
+}
+
+priv linear struct P2ptEpShared {
+    policy: NetworkPolicy
+    configured_relay: Option<P2ptRelayUrl>
+    relay_canonical: str
+    local_pub: [u8; 32]
+    alpns: Vec<str>
+    bound_v4_port: u16
+    bound_v6_port: u16
+    bell: std.sync.Shared<std.sync.WaitFlag>
+    bell_waiters: u64
+    waker: Option<std.sys.Waker>
+    shutting_down: bool
+    relay_authed: bool
+    init_done: bool
+    init_failed: bool
+    init_kind: TransportErrKind
+    init_msg: str
+    next_req_id: u64
+    conns: Map<u64, P2ptConnView>
+    streams: Map<u64, P2ptStreamView>
+    accept_q: std.VecDeque<u64>
+    cmds: std.VecDeque<P2ptCmd>
+    connects: Map<u64, P2ptPendingConnect>
+    opens: Map<u64, P2ptPendingOpen>
+}
+
+priv struct P2ptOfferTarget {
+    addr: p2p_core.SocketAddr
+    bytes: Vec<u8>
+    wrong_peer: bool
+    seen_challenge_nonces: Vec<[u8; 32]>
+}
+
+priv struct P2ptDedupEntry {
+    dial_id: [u8; 16]
+    src_pub: [u8; 32]
+    direct_bytes: Vec<u8>
+    expires_ns: u64
+}
+
+priv struct P2ptMdnsEntry {
+    peer_id: [u8; 32]
+    port: u16
+    addrs: Vec<[u8; 4]>
+    expires_ns: u64
+}
+
+priv struct P2ptPendingOpenRt {
+    req_id: u64
+    conn_id: u64
+    mode: u32
+    priority: i32
+    deadline_ns: u64
+}
+
+priv struct P2ptConnSync {
+    conn_id: u64
+    closed: bool
+    close_req_pending: bool
+    close_req_code: u32
+    close_req_reason: str
+    close_req_flush_once: bool
+    drop_requested: bool
+    handle_dropped: bool
+}
+
+priv struct P2ptStreamSync {
+    conn_id: u64
+    stream_id: u64
+    sid: u16
+    open_seq: u32
+    is_uni: bool
+    pending_reset_send: bool
+    reset_send_code: u32
+    pending_p2p_reset: bool
+    p2p_reset_code: u16
+    pending_p2p_close_send: bool
+    pending_stop_recv: bool
+    stop_recv_code: u32
+    pending_reset_silent: bool
+}
+
+priv struct P2ptRxCredit {
+    conn_id: u64
+    sid: u16
+    bytes: u64
+}
+
+priv struct P2ptPendingLogical {
+    req_id: u64
+    conn_seq: u32
+    conn_seq_set: bool
+    alpns: Vec<str>
+    deadline_ns: u64
+}
+
+priv struct P2ptCarrier {
+    carrier_id: u64
+    peer_pub: [u8; 32]
+    state: u8
+    conn: Option<p2p_endpoint.Conn>
+    ep_id: Option<p2p_core.ConnId>
+    is_initiator: bool
+    sig_mode: u8
+    dial_id: [u8; 16]
+    offer_sdp: str
+    answer_sdp: str
+    answered: bool
+    offer_targets: Vec<P2ptOfferTarget>
+    offer_cookie: Option<[u8; 32]>
+    challenges: Vec<P2ptChallenge>
+    pending_resets: Vec<P2ptPendingReset>
+    has_relay: bool
+    relay_ready_set: bool
+    ctrl_sid: Option<u16>
+    ctrl_tag_sent: bool
+    ctrl_tx: std.VecDeque<Vec<u8>>
+    incoming_sids: Vec<u16>
+    ctrl_in_sids: Vec<u16>
+    sid_to_stream: Map<u16, u64>
+    stream_ids: Vec<u64>
+    conn_seq_to_conn: Map<u32, u64>
+    next_conn_seq: u32
+    pending_connects: Vec<P2ptPendingLogical>
+    remote_fp: str
+    connect_deadline_ns: u64
+    dial_next_rtx_ns: u64
+    dial_rto_ms: u64
+    close_drain_deadline_ns: u64
+    close_sent: bool
+    app_close_flushed: bool
+    mdns_querying: bool
+    mdns_next_query_ns: u64
+    metrics_next_ns: u64
+    last_remote: Option<p2p_core.SocketAddr>
+    had_activity: bool
+    path: PathKind
+    path_detail: str
+    rtt_us: u64
+    srflx: str
+    ice_gen: u64
+    ice_restarts: u32
+    direct_upgrades: u32
+    relay_failovers: u32
+    bytes_tx_direct: u64
+    bytes_tx_relay: u64
+    bytes_rx_direct: u64
+    bytes_rx_relay: u64
+    relay_max_data_bytes: u64
+    relay_max_tx_buf_bytes: u64
+    relay_rate_per_sec: u64
+    relay_rate_burst: u64
+    relay_paused: bool
+    relay_bp_pauses: u64
+    relay_bp_resumes: u64
+    relay_bp_drops: u64
+    relay_cwnd_bytes: u64
+    relay_max_cwnd_bytes: u64
+    relay_rate_limited: u64
+    relay_fast_rtx: u64
+    dup_frames_dropped: u64
+    tx_full_count: u64
+}
+
+priv struct P2ptConnRt {
+    conn_id: u64
+    carrier_id: u64
+    peer_pub: [u8; 32]
+    conn_seq: u32
+    alpn: str
+    req_id: u64
+    established: bool
+    stream_ids: Vec<u64>
+    sid_to_stream: Map<u16, u64>
+    next_open_seq: u32
+    done_remote_seqs: Vec<u32>
+    pending_stops: Vec<(u16, u32, u32)>
+    deferred_close_sids: Vec<u16>
+    deferred_reset_sids: Vec<(u16, u16)>
+    close_req_active: bool
+    close_req_code: u32
+    close_req_reason: str
+    close_req_flush_once: bool
+    drop_requested: bool
+    app_close_sent: bool
+    remote_closed: bool
+    close_drain_deadline_ns: u64
+    remove_now: bool
+}
+
+priv linear enum P2ptHandle {
+    Ep {
+        state: std.sync.Shared<std.sync.Mutex<P2ptEpShared>>
+        reactor: Option<std.sys.Thread<()>>
+    }
+    Conn {
+        state: std.sync.Shared<std.sync.Mutex<P2ptEpShared>>
+        conn_id: u64
+    }
+    Stream {
+        state: std.sync.Shared<std.sync.Mutex<P2ptEpShared>>
+        conn_id: u64
+        stream_id: u64
+    }
+}
+
+priv struct P2ptAddrSnap {
+    local_pub: [u8; 32]
+    policy: NetworkPolicy
+    configured_relay: Option<P2ptRelayUrl>
+    relay_canonical: str
+    relay_authed: bool
+    bound_v4_port: u16
+    bound_v6_port: u16
+}
+
+priv linear struct P2ptConnClaim {
+    state: std.sync.Shared<std.sync.Mutex<P2ptEpShared>>
+    conn_id: u64
+}
+
+priv linear struct P2ptStreamClaim {
+    state: std.sync.Shared<std.sync.Mutex<P2ptEpShared>>
+    conn_id: u64
+    stream_id: u64
+}
+
+priv linear struct P2ptEpOwned {
+    state: std.sync.Shared<std.sync.Mutex<P2ptEpShared>>
+    reactor: Option<std.sys.Thread<()>>
+}
+
+priv linear struct P2ptConnOwned {
+    state: std.sync.Shared<std.sync.Mutex<P2ptEpShared>>
+    conn_id: u64
+}
+
+priv linear struct P2ptStreamOwned {
+    state: std.sync.Shared<std.sync.Mutex<P2ptEpShared>>
+    conn_id: u64
+    stream_id: u64
+}
+
+priv linear enum P2ptAcceptStreamStep {
+    Wait { bell: std.sync.Shared<std.sync.WaitFlag> }
+    Done { stream_id: u64, is_uni: bool }
+    Fail { kind: TransportErrKind, code: u64, msg: str }
+}
+
+priv linear enum P2ptIoStep {
+    Wait { bell: std.sync.Shared<std.sync.WaitFlag> }
+    Done { n: u64, bytes: Vec<u8> }
+    Fail { kind: TransportErrKind, code: u64, msg: str }
+}
+
+priv linear enum P2ptWaitStep {
+    Wait { bell: std.sync.Shared<std.sync.WaitFlag> }
+    Done { n: u64 }
+    Fail { kind: TransportErrKind, code: u64, msg: str }
+}
+
+priv fn p2pt_path_kind(mode: p2p_core.PathMode) -> PathKind {
+    match mode {
+        .None => .Unknown,
+        .Relay => .Relay,
+        .DirectV4 => .Direct,
+        .DirectV6 => .Direct,
+        .DirectLan => .Direct,
+    }
+}
+
+priv fn p2pt_map_close_reason(r: p2p_conn.CloseReason) -> (CloseKind, u64, str) {
+    match r {
+        .Revoked => (.ApplicationClosed, 2u64, "revoked"),
+        .IdleTimeout => (.TimedOut, 0u64, "connection timed out"),
+        .LocalClose => (.LocallyClosed, 0u64, "connection closed locally"),
+        .RemoteClose => (.ConnectionClosed, 0u64, "connection closed by peer"),
+        .Shutdown => (.ConnectionClosed, 0u64, "connection closed by peer"),
+        .PolicyDenied => (.ApplicationClosed, 2u64, "denied"),
+        .Busy => (.ApplicationClosed, 1u64, "busy"),
+        _ => (.Other, 0u64, "connection closed"),
+    }
+}
+

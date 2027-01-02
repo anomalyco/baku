@@ -1,0 +1,1419 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.camera.fit
+
+@derive(Copy, Eq)
+priv enum FillAxis {
+    Width,
+    Height,
+    Max,
+}
+
+@derive(Copy, Eq)
+priv enum FillMode {
+    Union,
+    MinFrame,
+}
+
+@derive(Copy)
+priv struct Ball {
+    priv centre: ba_commands.math.Vec3,
+    priv radius: f64,
+}
+
+@derive(Copy)
+priv struct Descent {
+    priv fill: f64,
+    priv center: bool,
+    priv iterations: u64,
+    priv tolerance: f64,
+}
+
+priv fn FillAxis.parse(params: std.json.Value) -> Result<FillAxis, ba_protocol.CommandError> {
+    let raw = ba_commands.jv.str_at(params, "fill_axis")
+    if raw is .None {
+        return .Ok(FillAxis.Max)
+    }
+    let v: str = match raw {
+        .Some(s) => s,
+        .None => "max",
+    }
+    if v == "width" {
+        return .Ok(FillAxis.Width)
+    }
+    if v == "height" {
+        return .Ok(FillAxis.Height)
+    }
+    if v == "max" {
+        return .Ok(FillAxis.Max)
+    }
+    let msg = "fill_axis must be width, height or max (got '$v')"
+    return .Err(ba_commands.core.support.validation(msg))
+}
+
+priv fn FillAxis.extent(axis: FillAxis, bounds: [f64; 4]) -> f64 {
+    let u0 = bounds[0]
+    let v0 = bounds[1]
+    let u1 = bounds[2]
+    let v1 = bounds[3]
+    let w = u1 - u0
+    let h = v1 - v0
+    match axis {
+        .Width => w,
+        .Height => h,
+        .Max => std.f64.max(w, h),
+    }
+}
+
+priv fn FillAxis.name(axis: FillAxis) -> str {
+    match axis {
+        .Width => "width",
+        .Height => "height",
+        .Max => "max",
+    }
+}
+
+priv fn FillMode.parse(params: std.json.Value) -> Result<FillMode, ba_protocol.CommandError> {
+    let raw = ba_commands.jv.str_at(params, "fill_mode")
+    if raw is .None {
+        return .Ok(FillMode.Union)
+    }
+    let v: str = match raw {
+        .Some(s) => s,
+        .None => "union",
+    }
+    if v == "union" {
+        return .Ok(FillMode.Union)
+    }
+    if v == "min_frame" {
+        return .Ok(FillMode.MinFrame)
+    }
+    let msg = "fill_mode must be union or min_frame (got '$v')"
+    return .Err(ba_commands.core.support.validation(msg))
+}
+
+priv fn FillMode.name(mode: FillMode) -> str {
+    match mode {
+        .Union => "union",
+        .MinFrame => "min_frame",
+    }
+}
+
+priv fn least_extent(axis: FillAxis, per_frame: [ba_commands.core.camera.project_helpers.Projection]) -> Option<f64> {
+    let least: f64 = std.f64.INFINITY
+    let invalid: bool = false
+    for i in 0..per_frame.len() {
+        if per_frame[i].bounds is .Some(b) {
+            let e = FillAxis.extent(axis, b)
+            if e < least {
+                least = e
+            }
+        } else {
+            invalid = true
+        }
+    }
+    if invalid {
+        return Option.None
+    }
+    Option.Some(least)
+}
+
+priv fn FillMode.extent(
+    mode: FillMode,
+    axis: FillAxis,
+    fill: f64,
+    union_p: ba_commands.core.camera.project_helpers.Projection,
+    per_frame: [ba_commands.core.camera.project_helpers.Projection],
+) -> Option<f64> {
+    let .Some(outer) = union_p.bounds else {
+        return Option.None
+    }
+    if mode == FillMode.Union {
+        return Option.Some(FillAxis.extent(axis, outer))
+    }
+    let .Some(least) = least_extent(axis, per_frame) else {
+        return Option.None
+    }
+    let floor = FillAxis.extent(FillAxis.Max, outer) * fill
+    if least > floor {
+        return Option.Some(least)
+    }
+    return Option.Some(floor)
+}
+
+priv fn in_frame_limit(lo: f64, hi: f64, c: f64) -> f64 {
+    let eps = ba_commands.core.camera.project_helpers.EPS
+    let low = if lo < c - eps {
+        c / (c - lo)
+    } else {
+        std.f64.INFINITY
+    }
+    let high = if hi > c + eps {
+        (1.0 - c) / (hi - c)
+    } else {
+        std.f64.INFINITY
+    }
+    std.f64.min(low, high)
+}
+
+priv fn in_frame_zoom(cam: ba_commands.core.camera.project_helpers.Camera, bounds: [f64; 4]) -> f64 {
+    let frame = cam.to_frame(0.0, 0.0)
+    let cu = frame.0
+    let cv = frame.1
+    let u_lim = in_frame_limit(bounds[0], bounds[2], cu)
+    let v_lim = in_frame_limit(bounds[1], bounds[3], cv)
+    std.f64.min(u_lim, v_lim)
+}
+
+priv fn fit_state(
+    cam: ba_commands.core.camera.project_helpers.Camera,
+    p: ba_commands.core.camera.project_helpers.Projection,
+    axis: FillAxis,
+) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    let loc_arr = ba_commands.math.Vec3.to_arr(cam.location())
+    let loc_vec = Vec.with_capacity<f64>(3u64)
+    loc_vec.push(loc_arr[0])
+    loc_vec.push(loc_arr[1])
+    loc_vec.push(loc_arr[2])
+    let loc_v = ba_commands.core.camera.project_helpers.rounded(loc_vec.view_of())
+    ba_commands.jv.set(mut o, "location", move loc_v)
+    let lens_v = ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(cam.lens))
+    ba_commands.jv.set(mut o, "lens", move lens_v)
+    let ortho_v = ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(cam.ortho_scale))
+    ba_commands.jv.set(mut o, "ortho_scale", move ortho_v)
+    let fill_v: std.json.Value = match p.bounds {
+        .Some(b) => ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(FillAxis.extent(axis, b))),
+        .None => ba_commands.jv.null_v(),
+    }
+    ba_commands.jv.set(mut o, "fill", move fill_v)
+    let bounds_v: std.json.Value = match p.bounds {
+        .Some(b) => {
+            let bv = Vec.with_capacity<f64>(4u64)
+            bv.push(b[0])
+            bv.push(b[1])
+            bv.push(b[2])
+            bv.push(b[3])
+            ba_commands.core.camera.project_helpers.rounded(bv.view_of())
+        },
+        .None => ba_commands.jv.null_v(),
+    }
+    ba_commands.jv.set(mut o, "bounds", move bounds_v)
+    let cr = p.cropped()
+    let cropped_v = ba_commands.jv.str_list_v(cr.view_of())
+    ba_commands.jv.set(mut o, "cropped", move cropped_v)
+    let near_v = ba_commands.jv.bool_v(p.near_clipped)
+    ba_commands.jv.set(mut o, "near_clipped", move near_v)
+    return o
+}
+
+priv fn fit_measure(
+    frames: [ba_commands.core.camera.project_helpers.Frame],
+    offset: ba_commands.math.Vec3,
+    k: f64,
+    exact: bool,
+) -> (ba_commands.core.camera.project_helpers.Projection, Vec<ba_commands.core.camera.project_helpers.Projection>) {
+    let per_frame = Vec.with_capacity<ba_commands.core.camera.project_helpers.Projection>(frames.len())
+    let first: Option<ba_commands.core.camera.project_helpers.Camera> = Option.None
+    for i in 0..frames.len() {
+        let base_loc = frames[i].camera.location()
+        let moved = frames[i].camera.moved_to(ba_commands.math.Vec3.add(base_loc, offset))
+        let cam = moved.zoomed(k)
+        let parts = Vec.with_capacity<ba_commands.core.camera.project_helpers.Projection>(frames[i].objects.len())
+        for j in 0..frames[i].objects.len() {
+            let mr = ba_commands.core.camera.project_helpers.measure(cam, frames[i].objects[j], exact)
+            parts.push(mr.0)
+        }
+        let union_p = ba_commands.core.camera.project_helpers.Projection.union(cam, parts.view_of())
+        per_frame.push(union_p)
+        if first is .None {
+            first = Option.Some(cam.clone())
+        }
+    }
+    let union_all = match first {
+        .Some(c) => ba_commands.core.camera.project_helpers.Projection.union(c, per_frame.view_of()),
+        .None => ba_commands.core.camera.project_helpers.Projection.behind_camera(),
+    }
+    return (union_all, per_frame)
+}
+
+priv fn ball_around(corners: [ba_commands.math.Vec3]) -> Option<Ball> {
+    let lo = ba_commands.math.Vec3.zero()
+    let hi = ba_commands.math.Vec3.zero()
+    let has: bool = false
+    for i in 0..corners.len() {
+        let p = corners[i]
+        if ba_commands.math.Vec3.is_finite(p) {
+            if !has {
+                lo = p
+                hi = p
+                has = true
+            } else {
+                lo = ba_commands.math.Vec3.min(lo, p)
+                hi = ba_commands.math.Vec3.max(hi, p)
+            }
+        }
+    }
+    if !has {
+        return Option.None
+    }
+    let centre = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.add(lo, hi), 0.5)
+    let radius_val = ba_commands.math.Vec3.len(ba_commands.math.Vec3.sub(hi, lo)) * 0.5
+    let radius: f64 = if radius_val < 0.000001 {
+        0.000001
+    } else {
+        radius_val
+    }
+    return Option.Some(Ball { centre: centre, radius: radius })
+}
+
+priv fn fit_start(
+    cam: ba_commands.core.camera.project_helpers.Camera,
+    group: Ball,
+    fill: f64,
+    center: bool,
+) -> ba_commands.math.Vec3 {
+    if !center {
+        return cam.location()
+    }
+    let x0 = cam.plane[0]
+    let x1 = cam.plane[1]
+    let y0 = cam.plane[2]
+    let y1 = cam.plane[3]
+    let width = x1 - x0
+    let height = y1 - y0
+    let span = std.f64.min(width, height)
+    let denom = std.f64.max(fill * 0.5 * span, ba_commands.core.camera.project_helpers.EPS)
+    let d0 = group.radius / denom + group.radius + cam.clip_start
+    return ba_commands.math.Vec3.sub(group.centre, ba_commands.math.Vec3.scale(cam.forward(), d0))
+}
+
+priv fn fit_distance_measure(
+    frames: [ba_commands.core.camera.project_helpers.Frame],
+    origin: ba_commands.math.Vec3,
+    axis: FillAxis,
+    fill_mode: FillMode,
+    fill: f64,
+    exact_meas: bool,
+    loc: ba_commands.math.Vec3,
+) -> (ba_commands.core.camera.project_helpers.Projection, Option<f64>) {
+    let measured = fit_measure(frames, ba_commands.math.Vec3.sub(loc, origin), 1.0, exact_meas)
+    let union_p = measured.0
+    let frame_ps = measured.1
+    let extent = FillMode.extent(fill_mode, axis, fill, union_p, frame_ps.view_of())
+    return (union_p, extent)
+}
+
+priv fn fit_distance(
+    cam: ba_commands.core.camera.project_helpers.Camera,
+    start: ba_commands.math.Vec3,
+    group: Ball,
+    how: Descent,
+    frames: [ba_commands.core.camera.project_helpers.Frame],
+    origin: ba_commands.math.Vec3,
+    axis: FillAxis,
+    fill_mode: FillMode,
+    exact_meas: bool,
+) -> (ba_commands.math.Vec3, bool) {
+    let forward = cam.forward()
+    let right_col = ba_commands.core.camera.project_helpers.mat4_column(cam.matrix, 0u64)
+    let right = ba_commands.math.Vec3.norm_or(right_col, ba_commands.math.Vec3.zero())
+    let up_col = ba_commands.core.camera.project_helpers.mat4_column(cam.matrix, 1u64)
+    let up = ba_commands.math.Vec3.norm_or(up_col, ba_commands.math.Vec3.zero())
+    let x0 = cam.plane[0]
+    let x1 = cam.plane[1]
+    let y0 = cam.plane[2]
+    let y1 = cam.plane[3]
+    let pw = x1 - x0
+    let ph = y1 - y0
+    let loc = start
+    let min_depth = cam.clip_start + group.radius * 0.001
+    let iter: u64 = 0u64
+    while iter < how.iterations {
+        let measured = fit_distance_measure(frames, origin, axis, fill_mode, how.fill, exact_meas, loc)
+        let p = measured.0
+        let e_opt = measured.1
+        if p.near_clipped {
+            loc = ba_commands.math.Vec3.sub(loc, ba_commands.math.Vec3.scale(forward, group.radius))
+            iter = iter + 1u64
+            continue
+        }
+        let .Some(e) = e_opt else {
+            loc = ba_commands.math.Vec3.sub(loc, ba_commands.math.Vec3.scale(forward, group.radius))
+            iter = iter + 1u64
+            continue
+        }
+        let .Some(b) = p.bounds else {
+            loc = ba_commands.math.Vec3.sub(loc, ba_commands.math.Vec3.scale(forward, group.radius))
+            iter = iter + 1u64
+            continue
+        }
+        let u0 = b[0]
+        let v0 = b[1]
+        let u1 = b[2]
+        let v1 = b[3]
+        let du = (u0 + u1) * 0.5 - 0.5
+        let dv = (v0 + v1) * 0.5 - 0.5
+        let fill_err = std.f64.abs(e - how.fill)
+        let centered_ok = !how.center
+            || (std.f64.abs(du) < how.tolerance && std.f64.abs(dv) < how.tolerance)
+        if fill_err < how.tolerance && centered_ok {
+            return (loc, true)
+        }
+        let depth_raw = ba_commands.math.Vec3.dot(ba_commands.math.Vec3.sub(group.centre, loc), forward)
+        let depth: f64 = if depth_raw < min_depth {
+            min_depth
+        } else {
+            depth_raw
+        }
+        if how.center {
+            let du_shift = ba_commands.math.Vec3.scale(right, du * pw * depth)
+            let dv_shift = ba_commands.math.Vec3.scale(up, dv * ph * depth)
+            loc = ba_commands.math.Vec3.add(loc, ba_commands.math.Vec3.add(du_shift, dv_shift))
+        }
+        let target = depth * e / how.fill
+        if target < min_depth {
+            target = min_depth
+        }
+        loc = ba_commands.math.Vec3.add(loc, ba_commands.math.Vec3.scale(forward, depth - target))
+        iter = iter + 1u64
+    }
+    return (loc, false)
+}
+
+priv fn not_in_front(hint: str) -> ba_protocol.CommandError {
+    return ba_commands.jv.err_state_hint(
+        "The objects are not entirely in front of the camera, so a lens change cannot frame them",
+        hint,
+    )
+}
+
+priv fn unusable(camera: str) -> ba_protocol.CommandError {
+    let msg = "No finite position or lens of camera '$camera' frames the objects"
+    return ba_commands.jv.err_state_hint(
+        msg,
+        "Check the objects' bounds and the camera's lens (camera.project reports them).",
+    )
+}
+
+priv fn join_with(items: [str], sep: str) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(items[i])
+    }
+    return out
+}
+
+priv fn add_unique_path(mut out: Vec<str>, p: str) {
+    if !ba_commands.jv.contains_str(out.view_of(), p) {
+        out.push(p.clone())
+    }
+}
+
+priv fn own_animated(
+    e: ba_commands.dom.NativeEngine,
+    camera_name: str,
+    fitted_props: [str],
+    lens_mode: bool,
+) -> Vec<str> {
+    let paths = Vec.new<str>()
+    for i in 0..fitted_props.len() {
+        paths.push(fitted_props[i].clone())
+    }
+    for i in 0..fitted_props.len() {
+        let p = fitted_props[i]
+        paths.push("data.$p")
+    }
+    let has_location = false
+    for i in 0..fitted_props.len() {
+        if fitted_props[i] == "location" {
+            has_location = true
+        }
+    }
+    if has_location {
+        paths.push("delta_location")
+    }
+    let out = Vec.new<str>()
+    let data_id: u64 = 0u64
+    let have_data_id: bool = false
+    match e.find(ba_commands.dom.Kind.Object, camera_name) {
+        .Ok(obj_h) => {
+        let bound_opt: Option<ba_commands.dom.BoundAction> = match e.bound_action(obj_h) {
+            .Ok(v) => v,
+            .Err(_e) => Option.None,
+        }
+        if bound_opt is .Some(bound) {
+            let idx_opt = e.action_idx_by_id(bound.action.id)
+            if idx_opt is .Some(idx) {
+                let n = e.doc.actions[idx].fcurves.len()
+                for i in 0..n {
+                    let muted = e.doc.actions[idx].fcurves[i].mute
+                    let dp = e.doc.actions[idx].fcurves[i].data_path.clone()
+                    if !muted && ba_commands.jv.contains_str(paths.view_of(), dp) {
+                        add_unique_path(mut out, dp)
+                    }
+                }
+            }
+        }
+        let ndrivers = e.doc.drivers.len()
+        for i in 0..ndrivers {
+            let owner_id = e.doc.drivers[i].owner_id
+            let muted = e.doc.drivers[i].mute
+            if owner_id == obj_h.id && !muted {
+                let owner_kind = e.doc.drivers[i].owner_kind.clone()
+                if owner_kind == "Object" {
+                    let dp = e.doc.drivers[i].data_path.clone()
+                    if ba_commands.jv.contains_str(paths.view_of(), dp) {
+                        add_unique_path(mut out, dp)
+                    }
+                }
+            }
+        }
+        match e.object_data_by_handle(obj_h) {
+            .Ok(obj) => {
+                if obj.data_kind == ba_commands.dom.Kind.Camera {
+                    data_id = obj.data_id
+                    have_data_id = true
+                }
+            },
+            .Err(_e) => {
+                have_data_id = false
+            },
+        }
+        },
+        .Err(_e) => {},
+    }
+    if lens_mode && have_data_id {
+        let cidx_opt = e.camera_idx_by_id(data_id)
+        if cidx_opt is .Some(cidx) {
+            let cam_name = e.doc.cameras[cidx].name.clone()
+            match e.find(ba_commands.dom.Kind.Camera, cam_name) {
+                .Ok(cam_h) => {
+                let bound_opt: Option<ba_commands.dom.BoundAction> = match e.bound_action(cam_h) {
+                    .Ok(v) => v,
+                    .Err(_e) => Option.None,
+                }
+                if bound_opt is .Some(bound) {
+                    let idx_opt = e.action_idx_by_id(bound.action.id)
+                    if idx_opt is .Some(idx) {
+                        let n = e.doc.actions[idx].fcurves.len()
+                        for i in 0..n {
+                            let muted = e.doc.actions[idx].fcurves[i].mute
+                            let dp = e.doc.actions[idx].fcurves[i].data_path.clone()
+                            if !muted && ba_commands.jv.contains_str(fitted_props, dp) {
+                                add_unique_path(mut out, dp)
+                            }
+                        }
+                    }
+                }
+                let ndrivers = e.doc.drivers.len()
+                for i in 0..ndrivers {
+                    let owner_id = e.doc.drivers[i].owner_id
+                    let muted = e.doc.drivers[i].mute
+                    if owner_id == cam_h.id && !muted {
+                        let owner_kind = e.doc.drivers[i].owner_kind.clone()
+                        if owner_kind == "Camera" {
+                            let dp = e.doc.drivers[i].data_path.clone()
+                            if ba_commands.jv.contains_str(fitted_props, dp) {
+                                add_unique_path(mut out, dp)
+                            }
+                        }
+                    }
+                }
+                },
+                .Err(_e) => {},
+            }
+        }
+    }
+    return out
+}
+
+priv fn set_camera_optics(
+    mut e: ba_commands.dom.NativeEngine,
+    camera_name: str,
+    perspective: bool,
+    value: f64,
+) -> Result<(), ba_protocol.CommandError> {
+    let obj_h_res = e.find(ba_commands.dom.Kind.Object, camera_name)
+    let obj_h = match obj_h_res {
+        .Ok(h) => h,
+        .Err(err) => return .Err(ba_commands.core.support.shim(err)),
+    }
+    let obj_res = e.object_data_by_handle(obj_h)
+    let obj = match obj_res {
+        .Ok(o) => o,
+        .Err(err) => return .Err(ba_commands.core.support.shim(err)),
+    }
+    let idx_opt = e.camera_idx_by_id(obj.data_id)
+    let .Some(idx) = idx_opt else {
+        let msg = "Camera data not found for '$camera_name'"
+        return .Err(ba_commands.core.support.not_found(msg))
+    }
+    if perspective {
+        e.doc.cameras[idx].lens = value.to_f32()
+    } else {
+        e.doc.cameras[idx].ortho_scale = value.to_f32()
+    }
+    e.touch()
+    return .Ok(())
+}
+
+priv fn fit_lens_branch(
+    cam: ba_commands.core.camera.project_helpers.Camera,
+    frames: [ba_commands.core.camera.project_helpers.Frame],
+    fill: f64,
+    axis: FillAxis,
+    fill_mode: FillMode,
+    center: bool,
+    exact_meas: bool,
+    before: ba_commands.core.camera.project_helpers.Projection,
+) -> Result<(ba_commands.core.camera.project_helpers.Camera, bool, ba_commands.core.camera.project_helpers.Projection, Vec<ba_commands.core.camera.project_helpers.Projection>), ba_protocol.CommandError> {
+    let shift = ba_commands.math.Vec3.zero()
+    if center && !cam.perspective() {
+        let .Some(bounds) = before.bounds else {
+            return .Err(not_in_front("Aim the camera at the objects first, or use mode \"distance\" on a perspective camera."))
+        }
+        if before.near_clipped || before.behind {
+            return .Err(not_in_front("Aim the camera at the objects first, or use mode \"distance\" on a perspective camera."))
+        }
+        let x0 = cam.plane[0]
+        let x1 = cam.plane[1]
+        let y0 = cam.plane[2]
+        let y1 = cam.plane[3]
+        let frame = cam.to_frame(0.0, 0.0)
+        let cu = frame.0
+        let cv = frame.1
+        let dx = ((bounds[0] + bounds[2]) * 0.5 - cu) * (x1 - x0)
+        let dy = ((bounds[1] + bounds[3]) * 0.5 - cv) * (y1 - y0)
+        let right_col = ba_commands.core.camera.project_helpers.mat4_column(cam.matrix, 0u64)
+        let right = ba_commands.math.Vec3.norm_or(right_col, ba_commands.math.Vec3.zero())
+        let up_col = ba_commands.core.camera.project_helpers.mat4_column(cam.matrix, 1u64)
+        let up = ba_commands.math.Vec3.norm_or(up_col, ba_commands.math.Vec3.zero())
+        shift = ba_commands.math.Vec3.add(
+            ba_commands.math.Vec3.scale(right, dx),
+            ba_commands.math.Vec3.scale(up, dy),
+        )
+    }
+    let shifted_cam = cam.moved_to(ba_commands.math.Vec3.add(cam.location(), shift))
+    let aligned_pair = fit_measure(frames, shift, 1.0, exact_meas)
+    let aligned = aligned_pair.0
+    let aligned_frames = aligned_pair.1
+    let current: Option<f64> = Option.None
+    if fill_mode == FillMode.Union {
+        if aligned.bounds is .Some(b) {
+            current = Option.Some(FillAxis.extent(axis, b))
+        }
+    } else {
+        let least_opt = least_extent(axis, aligned_frames.view_of())
+        if least_opt is .Some(least) {
+            if aligned.bounds is .Some(b) {
+                let z = in_frame_zoom(shifted_cam, b)
+                current = Option.Some(std.f64.max(least, fill / z))
+            }
+        }
+    }
+    let valid: Option<f64> = Option.None
+    if current is .Some(e) {
+        if std.f64.is_finite(e)
+            && e > ba_commands.core.camera.project_helpers.EPS
+            && !aligned.near_clipped
+            && !aligned.behind
+        {
+            valid = Option.Some(e)
+        }
+    }
+    let .Some(cur) = valid else {
+        return .Err(not_in_front("Use mode \"distance\" (moves the camera along its view axis) or aim the camera at the objects first."))
+    }
+    let k = fill / cur
+    let after_pair = fit_measure(frames, shift, k, exact_meas)
+    let after = after_pair.0
+    let per_frame = after_pair.1
+    return .Ok((shifted_cam.zoomed(k), true, after, per_frame))
+}
+
+priv fn fit_distance_branch(
+    cam: ba_commands.core.camera.project_helpers.Camera,
+    frames: [ba_commands.core.camera.project_helpers.Frame],
+    fill: f64,
+    axis: FillAxis,
+    fill_mode: FillMode,
+    center: bool,
+    exact_meas: bool,
+    camera: str,
+) -> Result<(ba_commands.core.camera.project_helpers.Camera, bool, ba_commands.core.camera.project_helpers.Projection, Vec<ba_commands.core.camera.project_helpers.Projection>), ba_protocol.CommandError> {
+    if !cam.perspective() {
+        let msg = "Camera '$camera' is orthographic; distance does not change its framing"
+        return .Err(ba_commands.jv.err_state_hint(
+            msg,
+            "Use mode \"lens\", which sets ortho_scale for orthographic cameras.",
+        ))
+    }
+    let corners = Vec.new<ba_commands.math.Vec3>()
+    for i in 0..frames.len() {
+        let n = frames[i].objects.len()
+        for j in 0..n {
+            let cs = ba_commands.core.camera.project_helpers.Obj.corners(frames[i].objects[j])
+            let m = cs.len()
+            for k in 0..m {
+                corners.push(cs[k])
+            }
+        }
+    }
+    let .Some(group) = ball_around(corners.view_of()) else {
+        return .Err(unusable(camera))
+    }
+    let origin = cam.location()
+    let start = fit_start(cam, group, fill, center)
+    let bounds_descent = Descent {
+        fill: fill,
+        center: center,
+        iterations: 200u64,
+        tolerance: 0.0000001,
+    }
+    let r1 = fit_distance(cam, start, group, bounds_descent, frames, origin, axis, fill_mode, false)
+    let loc = r1.0
+    let converged = r1.1
+    if exact_meas {
+        let silhouette = Descent {
+            fill: fill,
+            center: center,
+            iterations: 12u64,
+            tolerance: 0.00001,
+        }
+        let r2 = fit_distance(cam, loc, group, silhouette, frames, origin, axis, fill_mode, true)
+        loc = r2.0
+        converged = r2.1
+    }
+    let after_pair = fit_measure(frames, ba_commands.math.Vec3.sub(loc, origin), 1.0, exact_meas)
+    let after = after_pair.0
+    let per_frame = after_pair.1
+    return .Ok((cam.moved_to(loc), converged, after, per_frame))
+}
+
+priv fn fh_mat4(m: ba_commands.math.Mat4) -> [[f64; 4]; 4] {
+    let r = ba_commands.math.Mat4.to_rows(m)
+    let out: [[f64; 4]; 4] = [[0.0f64; 4]; 4]
+    for row in 0u64..4u64 {
+        for col in 0u64..4u64 {
+            out[row][col] = r[row * 4u64 + col]
+        }
+    }
+    out
+}
+
+priv fn fh_mat4_back(m: [[f64; 4]; 4]) -> ba_commands.math.Mat4 {
+    let arr: [f64; 16] = [0.0f64; 16]
+    for row in 0u64..4u64 {
+        for col in 0u64..4u64 {
+            arr[row * 4u64 + col] = m[row][col]
+        }
+    }
+    ba_commands.math.Mat4.from_rows_arr(arr)
+}
+
+priv fn fh_camera(cam: ba_commands.core.camera.project_helpers.Camera) -> ba_commands.core.camera.fit_helpers.Camera {
+    ba_commands.core.camera.fit_helpers.Camera {
+        view: fh_mat4(cam.view_mat),
+        matrix: fh_mat4(cam.matrix),
+        lens: cam.lens,
+        plane: cam.plane,
+        clip_start: cam.clip_start,
+        clip_end: cam.clip_end,
+    }
+}
+
+priv fn fh_object_idx(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.objects.len() {
+        if e.doc.objects[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn fh_parent_inverse(a: [f32; 16]) -> ba_commands.math.Mat4 {
+    let all_zero: bool = true
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a[i] != 0.0f32 {
+            all_zero = false
+        }
+        i = i + 1u64
+    }
+    if all_zero {
+        return ba_commands.math.Mat4.identity()
+    }
+    ba_commands.math.Mat4.from_rows_f32(a)
+}
+
+priv fn fh_to_parent(
+    e: ba_commands.dom.NativeEngine,
+    obj: ba_commands.dom.ObjectData,
+) -> Option<[[f64; 4]; 4]> {
+    let id: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    match obj.parent {
+        .None => .Some(id),
+        .Some(pname) => {
+            let ptype = obj.parent_type.clone()
+            if ptype != "OBJECT" && ptype != "ARMATURE" {
+                return .Some(id)
+            }
+            let pworld = e.world_matrix_of(pname)
+            let pinv = fh_parent_inverse(obj.matrix_parent_inverse)
+            let space = ba_commands.math.Mat4.mul(pworld, pinv)
+            match ba_commands.math.Mat4.inv(space) {
+                .Some(inv) => .Some(fh_mat4(inv)),
+                .None => .None,
+            }
+        }
+    }
+}
+
+priv fn handle_points(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let solve = ba_commands.core.camera.fit_helpers.solve_param(params, "points")?
+    let points = ba_commands.core.camera.fit_helpers.parse_points(params)?
+    let apply = ba_commands.core.support.bool_param(params, "apply", false)
+    let names = Vec.new<str>()
+    for i in 0u64..points.len() {
+        match points[i].0 {
+            .World { world } => {}
+            .Object { name, vertex } => {
+                let present = ba_commands.jv.contains_str(names.view_of(), name)
+                if !present {
+                    names.push(name.clone())
+                }
+            }
+        }
+    }
+    let frames_res: Result<Option<Vec<i64>>, ba_protocol.CommandError> = ba_commands.core.geom.select.frames_param(ctx.engine, params)
+    let frames = match frames_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let evaluated = match frames.clone() {
+        .Some(xs) => xs,
+        .None => {
+            let one = Vec.new<i64>()
+            one.push(ba_commands.core.camera.project_helpers.current_frame(ctx.engine))
+            one
+        },
+    }
+    let camera_opt: Option<str> = match ba_commands.core.camera.project_helpers.marker_cameras(ctx.engine, params, evaluated.view_of()) {
+        .Some(groups) => {
+            if groups.len() > 0u64 {
+                .Some(groups[0].0.clone())
+            } else {
+                ba_commands.jv.str_at(params, "camera")
+            }
+        },
+        .None => ba_commands.jv.str_at(params, "camera"),
+    }
+    let plan = ba_commands.core.camera.project_helpers.Plan.single(ctx.engine, camera_opt, frames)
+    let listed: Option<Vec<str>> = Option.Some(names)
+    let gather_res = ba_commands.core.camera.project_helpers.gather(
+        mut ctx.engine,
+        plan,
+        listed,
+        false,
+        ba_commands.core.camera.project_helpers.Hold.Bounds,
+        check_frame_flat,
+    )
+    let g = match gather_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if g.frames.len() == 0u64 {
+        return .Err(ba_commands.core.support.validation("no frame to evaluate"))
+    }
+    let camera = g.camera.clone()
+    let frame = g.frames[0].clone()
+    frame.camera.check_flat(g.camera.clone())?
+    if !frame.camera.perspective() {
+        let msg = "Camera '${g.camera}' is orthographic; a pose solve fits perspective cameras"
+        return .Err(ba_commands.jv.err_state_hint(msg, "Use a perspective camera, or frame with objects and mode \"lens\"."))
+    }
+    let pairs = Vec.with_capacity<ba_commands.core.camera.fit_helpers.Pair>(points.len())
+    for i in 0u64..points.len() {
+        let pixel: [f64; 2] = points[i].1
+        let world: [f64; 3] = match points[i].0 {
+            .World { world } => world,
+            .Object { name, vertex } => {
+                let obj_opt: Option<ba_commands.core.camera.project_helpers.Obj> = {
+                    let found: Option<ba_commands.core.camera.project_helpers.Obj> = .None
+                    for oi in 0u64..frame.objects.len() {
+                        if frame.objects[oi].name == name {
+                            found = .Some(frame.objects[oi].clone())
+                            break
+                        }
+                    }
+                    found
+                }
+                let obj = match obj_opt {
+                    .Some(o) => o,
+                    .None => return .Err(ba_commands.core.support.not_found("Object '${name}' not found")),
+                }
+                match vertex {
+                    .None => ba_commands.math.Vec3.to_arr(ba_commands.math.Mat4.translation(obj.matrix)),
+                    .Some(v) => {
+                        let mesh_res = ba_commands.core.geom.author.read_mesh(ctx.engine, name.clone())
+                        let mesh = match mesh_res {
+                            .Ok(m) => m,
+                            .Err(_) => return .Err(ba_commands.core.support.validation("points[${i}]: '${name}' has no mesh vertex ${v}")),
+                        }
+                        if v >= mesh.positions.len() {
+                            return .Err(ba_commands.core.support.validation("points[${i}]: '${name}' has no mesh vertex ${v}"))
+                        }
+                        let lp = ba_commands.math.Vec3.from_f32(mesh.positions[v])
+                        let wp = ba_commands.math.Mat4.transform_point(obj.matrix, lp)
+                        ba_commands.math.Vec3.to_arr(wp)
+                    }
+                }
+            }
+        }
+        pairs.push(ba_commands.core.camera.fit_helpers.Pair.new(world, pixel))
+    }
+    let image = ba_commands.core.camera.fit_helpers.Image.new(g.width.to_f64(), g.height.to_f64())
+    let fh_cam = fh_camera(frame.camera)
+    let before_opt = ba_commands.core.camera.fit_helpers.residuals_px(fh_cam, image, pairs.clone())
+    let solution = match ba_commands.core.camera.fit_helpers.solve(fh_cam, image, pairs.clone(), solve) {
+        .Ok(s) => s,
+        .Err(refusal) => {
+            let msg = "camera.fit points: ${refusal.reason}"
+            return .Err(ba_commands.jv.err_state_hint(msg, "Check each pixel against its point (camera.project reports where points land now), or change the points."))
+        }
+    }
+    let solved_fh = solution.camera
+    let solved_m = fh_mat4_back(solved_fh.matrix)
+    let finite_mat = ba_commands.math.Mat4.is_finite(solved_m)
+    if !(finite_mat && std.f64.is_finite(solved_fh.lens) && std.f64.is_finite(solution.rms_px)) {
+        let msg = "camera.fit: the solve for camera '${camera}' is not finite"
+        return .Err(ba_commands.jv.err_state_hint(msg, "Check the points: coordinates this large cannot be solved."))
+    }
+    let obj_idx = match fh_object_idx(ctx.engine, camera) {
+        .Some(i) => i,
+        .None => return .Err(ba_commands.core.support.not_found("Camera '${camera}' not found")),
+    }
+    let obj_data = ctx.engine.doc.objects[obj_idx].clone()
+    let mode: str = if obj_data.rotation_mode.is_empty() { "XYZ" } else { obj_data.rotation_mode.clone() }
+    let to_parent = match fh_to_parent(ctx.engine, obj_data.clone()) {
+        .Some(m) => m,
+        .None => {
+            let msg = "Camera '${camera}' has a parent with a singular world matrix (zero scale)"
+            return .Err(ba_commands.jv.err_state_hint(msg, "Give the camera object, and what parents it, a scale other than zero."))
+        }
+    }
+    let local = ba_commands.core.camera.fit_helpers.local_transform(
+        to_parent,
+        solved_fh.matrix,
+        mode.clone(),
+        ba_commands.core.camera.fit_helpers.Deltas.identity(),
+    )
+    let solves_lens = solve != .Pose
+    let solves_pose = solve != .Lens
+    let warnings = Vec.new<str>()
+    let fitted_props = Vec.new<str>()
+    if solves_pose {
+        fitted_props.push("location")
+        fitted_props.push(local.rotation_prop.clone())
+        fitted_props.push("delta_location")
+        if local.rotation_prop == "rotation_quaternion" {
+            fitted_props.push("delta_rotation_quaternion")
+        } else {
+            fitted_props.push("delta_rotation_euler")
+        }
+    }
+    if solves_lens {
+        fitted_props.push("lens")
+    }
+    let animated = own_animated(ctx.engine, camera.clone(), fitted_props.view_of(), solves_lens)
+    if animated.len() > 0u64 {
+        let anim_join = join_with(animated.view_of(), ", ")
+        let msg = "Camera '${camera}' is animated (${anim_join}): the next frame change re-evaluates it and loses the fit. Key the solved values at the frames you need, or remove the animation."
+        warnings.push(msg)
+    }
+    if solves_pose && obj_data.constraints.len() > 0u64 {
+        let cnames = Vec.new<str>()
+        for ci in 0u64..obj_data.constraints.len() {
+            cnames.push(obj_data.constraints[ci].name.clone())
+        }
+        let joined = join_with(cnames.view_of(), ", ")
+        let msg = "Camera '${camera}' has constraints (${joined}) that recompute its transform: the solved pose holds only without them."
+        warnings.push(msg)
+    }
+    if apply {
+        if solves_pose {
+            let r = ctx.engine.set_world_matrix_of(camera.clone(), solved_m)
+            match r {
+                .Ok(_) => {},
+                .Err(e) => return .Err(ba_commands.core.support.shim(e)),
+            }
+        }
+        if solves_lens {
+            let optics_res = set_camera_optics(mut ctx.engine, camera.clone(), true, solved_fh.lens)
+            match optics_res {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+        }
+        let fr = ctx.engine.flush_deferred_eval()
+        if fr is .Err(e) {
+            return .Err(ba_commands.core.support.shim(e))
+        }
+    }
+    let out = ba_commands.jv.obj()
+    let camera_v = ba_commands.jv.str_v(camera.clone())
+    ba_commands.jv.set(mut out, "camera", move camera_v)
+    let solve_v = ba_commands.jv.str_v(ba_commands.core.camera.fit_helpers.Solve.name(solve))
+    ba_commands.jv.set(mut out, "solve", move solve_v)
+    let frame_v = ba_commands.jv.i64_v(frame.frame)
+    ba_commands.jv.set(mut out, "frame", move frame_v)
+    let applied_v = ba_commands.jv.bool_v(apply)
+    ba_commands.jv.set(mut out, "applied", move applied_v)
+    let conv_v = ba_commands.jv.bool_v(solution.converged)
+    ba_commands.jv.set(mut out, "converged", move conv_v)
+    let rms_v = ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(solution.rms_px))
+    ba_commands.jv.set(mut out, "rms_px", move rms_v)
+    let loc_v = ba_commands.core.camera.project_helpers.rounded(local.location)
+    ba_commands.jv.set(mut out, "location", move loc_v)
+    let mode_v = ba_commands.jv.str_v(mode.clone())
+    ba_commands.jv.set(mut out, "rotation_mode", move mode_v)
+    let lens_v = ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(solved_fh.lens))
+    ba_commands.jv.set(mut out, "lens", move lens_v)
+    let matrix_rows = Vec.new<std.json.Value>()
+    for row in 0u64..4u64 {
+        let rv = Vec.new<f64>()
+        for col in 0u64..4u64 {
+            rv.push(solved_fh.matrix[row][col])
+        }
+        matrix_rows.push(ba_commands.core.camera.project_helpers.rounded(rv.view_of()))
+    }
+    ba_commands.jv.set(mut out, "matrix_world", move ba_commands.jv.list_v(move matrix_rows))
+    let rot_key = local.rotation_prop.clone()
+    let rot_v = ba_commands.core.camera.project_helpers.rounded(local.rotation_value.view_of())
+    ba_commands.jv.set(mut out, rot_key, move rot_v)
+    if warnings.len() > 0u64 {
+        let wv = ba_commands.jv.str_list_v(warnings.view_of())
+        ba_commands.jv.set(mut out, "warnings", move wv)
+    }
+    let pts_v = ba_commands.jv.u64_v(pairs.len())
+    ba_commands.jv.set(mut out, "points", move pts_v)
+    let rms_before_v: std.json.Value = match before_opt {
+        .Some(rv) => ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(ba_commands.core.camera.fit_helpers.rms(rv))),
+        .None => ba_commands.jv.null_v(),
+    }
+    ba_commands.jv.set(mut out, "rms_px_before", move rms_before_v)
+    let residual_v = ba_commands.core.camera.project_helpers.rounded(solution.residual_px.view_of())
+    ba_commands.jv.set(mut out, "residual_px", move residual_v)
+    return .Ok(out)
+}
+
+priv fn handle_reference(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let solve_name = match ba_commands.jv.str_at(params, "solve") {
+        .Some(s) => s,
+        .None => "dlt",
+    }
+    let solve_opt = ba_commands.core.camera.fit_helpers.Solve.parse(solve_name)
+    let solve = match solve_opt {
+        .Some(s) => s,
+        .None => {
+            let bad_solve = "unknown solve '$solve_name'"
+            return .Err(ba_commands.core.support.validation(bad_solve))
+        },
+    }
+    let cam_name = match ba_commands.jv.str_at(params, "camera") {
+        .Some(c) => c,
+        .None => return .Err(ba_commands.core.support.validation("a reference solve needs a 'camera' name")),
+    }
+    let found = ctx.engine.find(ba_commands.dom.Kind.Object, cam_name)
+    if found is .Err(_e) {
+        let missing = "Camera '$cam_name' not found"
+        return .Err(ba_commands.core.support.not_found(missing))
+    }
+    let out = ba_commands.jv.obj()
+    let cam_v = ba_commands.jv.str_v(cam_name)
+    ba_commands.jv.set(mut out, "camera", move cam_v)
+    let solve_v = ba_commands.jv.str_v(ba_commands.core.camera.fit_helpers.Solve.name(solve))
+    ba_commands.jv.set(mut out, "solve", move solve_v)
+    let need_v = ba_commands.jv.u64_v(ba_commands.core.camera.fit_helpers.Solve.min_points(solve))
+    ba_commands.jv.set(mut out, "min_points", move need_v)
+    let render_v = ba_commands.jv.bool_v(ba_commands.core.support.bool_param(params, "render", false))
+    ba_commands.jv.set(mut out, "render", move render_v)
+    return .Ok(out)
+}
+
+priv fn check_frame_flat(
+    _engine: ba_commands.dom.NativeEngine,
+    frame: ba_commands.core.camera.project_helpers.Frame,
+) -> Result<(), ba_protocol.CommandError> {
+    return frame.camera.check_flat(frame.camera_name)
+}
+
+pub fn handle_fit(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let has_points = ba_commands.jv.has(params, "points")
+    let has_reference = ba_commands.jv.has(params, "reference")
+    if has_points && has_reference {
+        return .Err(ba_commands.core.support.validation("pass either points or reference, not both"))
+    }
+    if has_points {
+        return handle_points(mut ctx, params)
+    }
+    if has_reference {
+        return handle_reference(mut ctx, params)
+    }
+    if ba_commands.jv.has(params, "solve") {
+        return .Err(ba_commands.core.support.validation(
+            "solve applies to a points or reference solve; pass points or reference",
+        ))
+    }
+    if ba_commands.jv.has(params, "render") {
+        return .Err(ba_commands.core.support.validation(
+            "render applies to a points or reference solve; pass points or reference",
+        ))
+    }
+    let objects = match ba_commands.core.support.str_list(params, "objects") {
+        .Some(xs) => xs,
+        .None => Vec.new<str>(),
+    }
+    if objects.len() == 0u64 {
+        return .Err(ba_commands.core.support.validation("camera.fit needs at least one name in 'objects'"))
+    }
+    if ba_commands.core.support.bool_param(params, "include_children", false) {
+        let hierarchy = ba_commands.core.geom.select.Hierarchy.gather(ctx.engine)?
+        let expanded = ba_commands.core.geom.select.expand_members(hierarchy, objects.view_of())
+        objects = expanded
+    }
+    let fill = ba_commands.jv.f64_or(params, "fill", 0.8)
+    if !(fill > 0.0 && fill <= 10.0) {
+        let fill_s = ba_commands.jv.fmt_f64(fill)
+        let msg = "fill must be above 0 and at most 10 (got $fill_s)"
+        return .Err(ba_commands.core.support.validation(msg))
+    }
+    let axis = FillAxis.parse(params)?
+    let fill_mode = FillMode.parse(params)?
+    let mode: Option<bool> = Option.None
+    if ba_commands.jv.str_at(params, "mode") is .Some(m) {
+        if m == "distance" {
+            mode = Option.Some(false)
+        } else if m == "lens" {
+            mode = Option.Some(true)
+        } else {
+            let msg = "mode must be distance or lens (got '$m')"
+            return .Err(ba_commands.core.support.validation(msg))
+        }
+    }
+    let center = ba_commands.core.support.bool_param(params, "center", true)
+    let apply = ba_commands.core.support.bool_param(params, "apply", false)
+    let frames_res: Result<Option<Vec<i64>>, ba_protocol.CommandError> = ba_commands.core.geom.select.frames_param(ctx.engine, params)
+    let frames = match frames_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let through: Option<str> = ba_commands.jv.str_at(params, "camera")
+    let evaluated = match frames.clone() {
+        .Some(xs) => xs,
+        .None => {
+            let first = Vec.new<i64>()
+            first.push(ba_commands.core.camera.project_helpers.current_frame(ctx.engine))
+            first
+        },
+    }
+    let groups_opt = ba_commands.core.camera.project_helpers.marker_cameras(ctx.engine, params, evaluated.view_of())
+    if groups_opt is .Some(groups) {
+        if groups.len() > 1u64 {
+            let used_text: str = ""
+            for i in 0..groups.len() {
+                if i > 0u64 {
+                    used_text.push(", ")
+                }
+                let c = groups[i].0.clone()
+                let first = groups[i].1[0]
+                let last = groups[i].1[groups[i].1.len() - 1u64]
+                used_text.push("$c at frames $first-$last")
+            }
+            let msg = "Timeline markers switch cameras over these frames ($used_text); camera.fit frames one camera"
+            return .Err(ba_commands.jv.err_val_hint(
+                msg,
+                "Pass 'camera', or fit each shot's frames separately (scene.inspect lists the objects).",
+            ))
+        }
+        if groups.len() == 1u64 {
+            through = Option.Some(groups[0].0.clone())
+        } else {
+            through = Option.None
+        }
+    }
+    let plan = ba_commands.core.camera.project_helpers.Plan.single(ctx.engine, through, frames)
+    let exact_req = ba_commands.core.support.bool_param(params, "exact", false)
+    let hold: ba_commands.core.camera.project_helpers.Hold = ba_commands.core.camera.project_helpers.Hold.Bounds
+    if exact_req {
+        hold = ba_commands.core.camera.project_helpers.Hold.Meshes
+    }
+    let listed: Option<Vec<str>> = Option.Some(objects)
+    let gather_res = ba_commands.core.camera.project_helpers.gather(
+        mut ctx.engine,
+        plan,
+        listed,
+        exact_req,
+        hold,
+        check_frame_flat,
+    )
+    let g = match gather_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let camera = g.camera.clone()
+    for i in 0..g.frames.len() {
+        let _ = g.frames[i].camera.check_flat(camera)?
+    }
+    if g.frames.len() == 0u64 {
+        return .Err(ba_commands.core.support.validation("no frames to evaluate"))
+    }
+    let cam = g.frames[0].camera.clone()
+    let cam_perspective = cam.perspective()
+    let lens_mode: bool = if mode is .Some(v) {
+        v
+    } else {
+        !cam_perspective
+    }
+    let exact_measured: bool = false
+    let fi: u64 = 0u64
+    while fi < g.frames.len() && !exact_measured {
+        let oi: u64 = 0u64
+        while oi < g.frames[fi].objects.len() && !exact_measured {
+            if g.frames[fi].objects[oi].mesh is .Some(_) {
+                exact_measured = true
+            }
+            oi = oi + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let before_pair = fit_measure(
+        g.frames.view_of(),
+        ba_commands.math.Vec3.zero(),
+        1.0,
+        exact_measured,
+    )
+    let before = before_pair.0
+    let fitted = cam.clone()
+    let converged: bool = false
+    let after = before
+    let per_frame = Vec.new<ba_commands.core.camera.project_helpers.Projection>()
+    if lens_mode {
+        let br = fit_lens_branch(
+            cam,
+            g.frames.view_of(),
+            fill,
+            axis,
+            fill_mode,
+            center,
+            exact_measured,
+            before,
+        )
+        match br {
+            .Ok(v) => {
+                fitted = v.0
+                converged = v.1
+                after = v.2
+                per_frame = v.3
+            },
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        let br = fit_distance_branch(
+            cam,
+            g.frames.view_of(),
+            fill,
+            axis,
+            fill_mode,
+            center,
+            exact_measured,
+            camera,
+        )
+        match br {
+            .Ok(v) => {
+                fitted = v.0
+                converged = v.1
+                after = v.2
+                per_frame = v.3
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+    let binding: Option<(i64, f64)> = Option.None
+    if fill_mode == FillMode.MinFrame && g.frames.len() > 1u64 {
+        let best: Option<(i64, f64)> = Option.None
+        for i in 0..g.frames.len() {
+            if i < per_frame.len() {
+                if per_frame[i].bounds is .Some(b) {
+                    let val = FillAxis.extent(axis, b)
+                    let better = match best {
+                        .None => true,
+                        .Some((_f, cur)) => val < cur,
+                    }
+                    if better {
+                        best = Option.Some((g.frames[i].frame, val))
+                    }
+                }
+            }
+        }
+        binding = best
+    }
+    let binding_frame: Option<i64> = Option.None
+    let binding_least_val: f64 = 0.0
+    if binding is .Some((bf, bl)) {
+        binding_frame = Option.Some(bf)
+        binding_least_val = bl
+    }
+    let short_of_fill: bool = match binding_frame {
+        .Some(_) => binding_least_val < fill - 0.0001,
+        .None => false,
+    }
+    let fitted_props = Vec.new<str>()
+    if !lens_mode {
+        fitted_props.push("location")
+    } else if cam_perspective {
+        fitted_props.push("lens")
+    } else if center {
+        fitted_props.push("ortho_scale")
+        fitted_props.push("location")
+    } else {
+        fitted_props.push("ortho_scale")
+    }
+    let animated = own_animated(ctx.engine, camera, fitted_props.view_of(), lens_mode)
+    let fitted_loc = fitted.location()
+    let loc_ok = ba_commands.math.Vec3.is_finite(fitted_loc)
+    let lens_ok = std.f64.is_finite(fitted.lens)
+    let ortho_ok = std.f64.is_finite(fitted.ortho_scale)
+    let flat_ok = match fitted.check_flat(camera) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !(loc_ok && lens_ok && ortho_ok && flat_ok) {
+        return .Err(unusable(camera))
+    }
+    if apply {
+        let need_loc = !lens_mode || (!cam_perspective && center)
+        if need_loc {
+            let r = ctx.engine.set_world_matrix_of(camera, fitted.matrix)
+            if r is .Err(e) {
+                return .Err(ba_commands.core.support.shim(e))
+            }
+        }
+        if lens_mode {
+            let optics_value: f64 = if cam_perspective {
+                fitted.lens
+            } else {
+                fitted.ortho_scale
+            }
+            let optics_res = set_camera_optics(mut ctx.engine, camera, cam_perspective, optics_value)
+            match optics_res {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+        }
+        let fr = ctx.engine.flush_deferred_eval()
+        if fr is .Err(e) {
+            return .Err(ba_commands.core.support.shim(e))
+        }
+    }
+    let out = ba_commands.jv.obj()
+    let camera_v = ba_commands.jv.str_v(camera)
+    ba_commands.jv.set(mut out, "camera", move camera_v)
+    let mode_text: str = "distance"
+    if lens_mode {
+        mode_text = "lens"
+    }
+    let mode_v = ba_commands.jv.str_v(mode_text)
+    ba_commands.jv.set(mut out, "mode", move mode_v)
+    let frame_v = ba_commands.jv.i64_v(g.frames[0].frame)
+    ba_commands.jv.set(mut out, "frame", move frame_v)
+    let frame_count_v = ba_commands.jv.u64_v(g.frames.len())
+    ba_commands.jv.set(mut out, "frame_count", move frame_count_v)
+    let source_text: str = "bounds"
+    if exact_measured {
+        source_text = "mesh"
+    }
+    let source_v = ba_commands.jv.str_v(source_text)
+    ba_commands.jv.set(mut out, "source", move source_v)
+    let fill_target_v = ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(fill))
+    ba_commands.jv.set(mut out, "fill_target", move fill_target_v)
+    let axis_text = FillAxis.name(axis)
+    let axis_v = ba_commands.jv.str_v(axis_text)
+    ba_commands.jv.set(mut out, "fill_axis", move axis_v)
+    let fill_mode_text = FillMode.name(fill_mode)
+    let fill_mode_v = ba_commands.jv.str_v(fill_mode_text)
+    ba_commands.jv.set(mut out, "fill_mode", move fill_mode_v)
+    let applied_v = ba_commands.jv.bool_v(apply)
+    ba_commands.jv.set(mut out, "applied", move applied_v)
+    let conv_v = ba_commands.jv.bool_v(converged && !short_of_fill)
+    ba_commands.jv.set(mut out, "converged", move conv_v)
+    let before_v = fit_state(cam, before, axis)
+    ba_commands.jv.set(mut out, "before", move before_v)
+    let after_v = fit_state(fitted, after, axis)
+    ba_commands.jv.set(mut out, "after", move after_v)
+    let warnings = Vec.new<str>()
+    if animated.len() > 0u64 {
+        let names = join_with(fitted_props.view_of(), " and ")
+        let verb: str = if fitted_props.len() > 1u64 {
+            "are"
+        } else {
+            "is"
+        }
+        let anim_join = join_with(animated.view_of(), ", ")
+        let msg = "Camera '$camera' $names $verb animated ($anim_join): the next frame change re-evaluates it and loses the fit. Key the fitted value at the frames you need, or remove the animation."
+        warnings.push(msg)
+    }
+    if short_of_fill {
+        if binding_frame is .Some(bf) {
+            let least_r = ba_commands.core.camera.project_helpers.r5(binding_least_val)
+            let fill_r = ba_commands.core.camera.project_helpers.r5(fill)
+            let msg = "fill_mode min_frame: frame $bf reaches only $least_r of fill $fill_r; more would push the group out of the frame."
+            warnings.push(msg)
+        }
+    }
+    if warnings.len() > 0u64 {
+        let wv = ba_commands.jv.str_list_v(warnings.view_of())
+        ba_commands.jv.set(mut out, "warnings", move wv)
+    }
+    if binding_frame is .Some(bf) {
+        let bv = ba_commands.jv.i64_v(bf)
+        ba_commands.jv.set(mut out, "binding_frame", move bv)
+    }
+    if g.frames.len() > 1u64 {
+        let rows = ba_commands.jv.arr()
+        for i in 0..per_frame.len() {
+            if i < g.frames.len() {
+                let row = ba_commands.jv.obj()
+                let fv = ba_commands.jv.i64_v(g.frames[i].frame)
+                ba_commands.jv.set(mut row, "frame", move fv)
+                let fill_val: std.json.Value = match per_frame[i].bounds {
+                    .Some(b) => ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(FillAxis.extent(axis, b))),
+                    .None => ba_commands.jv.null_v(),
+                }
+                ba_commands.jv.set(mut row, "fill", move fill_val)
+                let vf = ba_commands.jv.f64_v(ba_commands.core.camera.project_helpers.r5(per_frame[i].visible_fraction()))
+                ba_commands.jv.set(mut row, "visible_fraction", move vf)
+                let cr = per_frame[i].cropped()
+                let cv = ba_commands.jv.str_list_v(cr.view_of())
+                ba_commands.jv.set(mut row, "cropped", move cv)
+                ba_commands.jv.push(mut rows, move row)
+            }
+        }
+        ba_commands.jv.set(mut out, "per_frame", move rows)
+    }
+    return .Ok(out)
+}

@@ -1,0 +1,1256 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Harness helpers for the G1/G2/G10 swarm and cloud scenarios, ported from
+// crates/ba-chaos/src/scenarios/swarm_cloud.rs lines 1-1085.
+
+pub struct CmdResult {
+    pub success: bool
+    pub status_code: Option<i32>
+    pub stdout: str
+    pub stderr: str
+    pub elapsed_ms: u64
+}
+
+pub struct IsolatedHome {
+    pub ba_bin: str
+    pub daemon_bin: str
+    pub deadline: u64
+    pub private: str
+    pub base: str
+    pub rt: str
+    pub sessions: Vec<str>
+    pub extra_env: Vec<(str, str)>
+    pub closed: bool
+}
+
+pub struct SwmWatchStream {
+    pub fd: i64
+    pub reader: WireReader
+    pub watch: Watch
+}
+
+pub fn SwmWatchStream.next_snapshot(mut ws: SwmWatchStream) -> FarmSnapshot needs { ChaosOs } fails { ChaosError } {
+    swm_read_next_watch(mut ws.reader, mut ws.watch)?
+    Watch.snapshot(ws.watch)
+}
+
+pub fn SwmWatchStream.close(mut ws: SwmWatchStream) needs { ChaosOs } {
+    if ws.fd >= 0i64 {
+        os_fd_shutdown(ws.fd)
+        os_fd_close(ws.fd)
+        ws.fd = -1i64
+    }
+}
+
+@derive(Copy)
+pub struct BgCommand {
+    pub child: Process
+    pub deadline: u64
+    pub closed: bool
+}
+
+pub struct EphemeralCloudWorker {
+    pub invite_id: str
+    pub root: str
+    pub dir: str
+    pub child: ChildProc
+    pub closed: bool
+}
+
+pub fn swm_fmt_status(code: Option<i32>) -> str {
+    match code {
+        .Some(c) => "Some(${c})",
+        .None => "None"
+    }
+}
+
+pub fn swm_bool_str(b: bool) -> str {
+    if b {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+pub fn swm_resolve_program(raw: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let has_parent = match path_parent(raw) { .Some(p) => !p.is_empty(), .None => false }
+    let multi = std.text.contains(raw, "/") || std.text.contains(raw, "\\") || has_parent
+    if multi {
+        let resolved = try {
+            path_canonical(raw)?
+        } catch {
+            ChaosError { .. } => raw.clone()
+        }
+        return resolved
+    }
+    if env_var("PATH") is .Some(paths) {
+        for dir in path_split_list(paths) {
+            let candidate = path_join(dir, raw)
+            if fs_is_file(candidate) {
+                return candidate
+            }
+            if std.os.windows() {
+                let exe = path_join(dir, "${raw}.exe")
+                if fs_is_file(exe) {
+                    return exe
+                }
+            }
+        }
+    }
+    raw.clone()
+}
+
+pub fn swm_sibling_daemon(ba_bin: str) -> str needs { std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    resolve_local_daemon(ba_bin)?
+}
+
+pub fn swm_write_private_file(path: str, data: [u8]) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    fs_write_private(path, data)?
+}
+
+pub fn swm_fmt_bytes_lossy(bytes: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+pub fn swm_run_cmd_cleanup(spec: CmdSpec, deadline_ns: u64) -> CmdResult needs { ChaosOs } fails { ChaosError } {
+    let started = now_mono_ns()
+    let s = spec.clone()
+    s.stdin_mode = IO_NULL
+    let p = Process.spawn(s)?
+    p.child.close_stdin()
+    let out = p.wait_output_cleanup(deadline_ns)?
+    let code = out.0
+    let status_code: Option<i32> = if code < 0i32 { .None } else { .Some(code) }
+    let now = now_mono_ns()
+    let elapsed_ns = if now >= started { now - started } else { 0u64 }
+    CmdResult {
+        success: code == 0i32,
+        status_code: status_code,
+        stdout: std.text.from_utf8_lossy(out.1.view_of()),
+        stderr: std.text.from_utf8_lossy(out.2.view_of()),
+        elapsed_ms: elapsed_ns / 1_000_000u64,
+    }
+}
+
+pub fn swm_run_cmd(spec: CmdSpec, stdin_data: Option<Vec<u8>>, deadline_ns: u64) -> CmdResult needs { ChaosOs } fails { ChaosError } {
+    let started = now_mono_ns()
+    let s = spec.clone()
+    if stdin_data is .Some(_) {
+        s.stdin_mode = IO_PIPE
+    } else {
+        s.stdin_mode = IO_NULL
+    }
+    let p = Process.spawn(s)?
+    if stdin_data is .Some(data) {
+        let wr = try p.child.write_stdin(data.view_of())
+        match wr {
+            .Ok(_) => {
+                p.child.close_stdin()
+            }
+            .Err(e) => {
+                p.close()
+                fail e
+            }
+        }
+    } else {
+        p.child.close_stdin()
+    }
+    let res = try p.wait_output(deadline_ns)
+    match res {
+        .Ok(out) => {
+            let code = out.0
+            let status_code: Option<i32> = if code < 0i32 { .None } else { .Some(code) }
+            let now = now_mono_ns()
+            let elapsed_ns = if now >= started { now - started } else { 0u64 }
+            CmdResult {
+                success: code == 0i32,
+                status_code: status_code,
+                stdout: std.text.from_utf8_lossy(out.1.view_of()),
+                stderr: std.text.from_utf8_lossy(out.2.view_of()),
+                elapsed_ms: elapsed_ns / 1_000_000u64,
+            }
+        }
+        .Err(e) => fail e
+    }
+}
+
+priv fn swm_json_str_ptr(v: std.json.Value, ptr: str) -> Option<str> {
+    match j_ptr(v, ptr) {
+        .Some(x) => x.as_str(),
+        .None => .None
+    }
+}
+
+priv fn swm_redact_json(src: str) -> Option<str> {
+    let parsed = try j_parse(src)
+    match parsed {
+        .Ok(v) => {
+            let code: Option<str> = match swm_json_str_ptr(v, "/error/code") {
+                .Some(c) => .Some(c),
+                .None => match j_get(v, "code") {
+                    .Some(x) => x.as_str(),
+                    .None => .None
+                }
+            }
+            match code {
+                .Some(c) => {
+                    let reason = swm_json_str_ptr(v, "/error/details/reason") ?? ""
+                    let msg = match swm_json_str_ptr(v, "/error/message") {
+                        .Some(m) => {
+                            if std.text.contains(m, "bkt1_") || std.text.contains(m, "bakuwrk") {
+                                ""
+                            } else {
+                                str_truncate_chars(m, 320u64)
+                            }
+                        }
+                        .None => ""
+                    }
+                    let out = if reason.len() == 0u64 {
+                        if msg.len() == 0u64 {
+                            c
+                        } else {
+                            "${c}: ${msg}"
+                        }
+                    } else if msg.len() == 0u64 {
+                        "${c}:${reason}"
+                    } else {
+                        "${c}:${reason}: ${msg}"
+                    }
+                    .Some(out)
+                }
+                .None => .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+pub fn swm_redact_diagnostic(stdout: str, stderr: str) -> str {
+    match swm_redact_json(stdout) {
+        .Some(s) => return s,
+        .None => {}
+    }
+    match swm_redact_json(stderr) {
+        .Some(s) => return s,
+        .None => {}
+    }
+    let trimmed_err = std.text.trim(stderr)
+    let trimmed_out = std.text.trim(stdout)
+    let raw: str = if trimmed_err.len() > 0u64 {
+        trimmed_err
+    } else {
+        trimmed_out
+    }
+    if std.text.contains(raw, "bkt1_") || std.text.contains(raw, "bakuwrk") {
+        return "redacted ticket output"
+    }
+    let cut = str_truncate_chars(raw, 240u64)
+    std.text.replace(cut, "\n", " | ")
+}
+
+pub fn swm_read_next_watch(mut r: WireReader, mut w: Watch) needs { ChaosOs } fails { ChaosError } {
+    loop {
+        let frame = wire_read_frame_from_reader(mut r, 1u32)?
+        let bufs = frame.buffers
+        match move frame.response {
+            .FarmWatch { .. } => {
+                w.apply(bufs[0u64].view_of())?
+                return
+            }
+            .Heartbeat { .. } => {}
+            .Error { code, .. } => fail cerr("watch refused: ${code}")
+            _ => fail cerr("unexpected watch response")
+        }
+    }
+}
+
+pub fn swm_audit_png_sequence(out_dir: str, frames: u32, width: u32, height: u32) -> Vec<str> needs { std.sys.Fs } fails { ChaosError } {
+    let entries = fs_list(out_dir)?
+    let png_count = 0u64
+    for e in entries {
+        let full = path_join(out_dir, e.name)
+        if path_ext(full) is .Some(ext) {
+            if ext == "png" {
+                png_count = png_count + 1u64
+            }
+        }
+    }
+    if png_count != frames.to_u64() {
+        fail cerr("expected ${frames} PNGs in ${out_dir}, found ${png_count}")
+    }
+    let hashes = Vec.with_capacity<str>(frames.to_u64())
+    let idx: u64 = 1u64
+    while idx <= frames.to_u64() {
+        let name = "frame_${fmt_u64_pad(idx, 4u64)}.png"
+        let path = path_join(out_dir, name)
+        let data = fs_read(path)?
+        let decoded = png_decode_rgba(data.view_of())?
+        if decoded.w != width || decoded.h != height {
+            fail cerr("frame ${idx} dimensions ${decoded.w}x${decoded.h} != ${width}x${height}")
+        }
+        hashes.push(sha256_bytes_hex(data.view_of()))
+        idx = idx + 1u64
+    }
+    hashes
+}
+
+@overflow(wrap)
+pub fn swm_write_noise_png(path: str, dim: u32, seed: u64) -> u64 needs { std.sys.Fs } fails { ChaosError } {
+    let state: u64 = seed ^ 0x9E37_79B9_7F4A_7C15u64
+    let pixels: u64 = dim.to_u64() * dim.to_u64()
+    let rgb = Vec.with_capacity<u8>(pixels * 3u64)
+    let y: u32 = 0u32
+    while y < dim {
+        let x: u32 = 0u32
+        while x < dim {
+            state = state ^ (state << 13u64)
+            state = state ^ (state >> 7u64)
+            state = state ^ (state << 17u64)
+            let mix = state
+                .wrapping_add(x.to_u64().wrapping_mul(0x517C_C1B7_2722_0A95u64))
+                .wrapping_add(y.to_u64().wrapping_mul(0x94D0_49BB_1331_11EBu64))
+            rgb.push((mix & 0xffu64).to_u8())
+            rgb.push(((mix >> 8u64) & 0xffu64).to_u8())
+            rgb.push(((mix >> 16u64) & 0xffu64).to_u8())
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    let encoded = png_encode_rgb(dim, dim, rgb.view_of())?
+    fs_write(path, encoded.view_of())?
+    fs_file_len(path)?
+}
+
+pub fn swm_build_textured_blend(mut env: IsolatedHome, session: str, work_dir: str, tex_count: u32, tex_dim: u32, frames: u32) -> (str, u64) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    fs_mkdir_all(work_dir)?
+    let names = Vec.with_capacity<str>(tex_count.to_u64())
+    let idx: u64 = 0u64
+    while idx < tex_count.to_u64() {
+        let file = path_join(work_dir, "noise_${fmt_u64_pad(idx, 2u64)}.png")
+        let seed = 0xA5A5_0001u64.wrapping_add(idx.wrapping_mul(7919u64))
+        let _ = swm_write_noise_png(file, tex_dim, seed)?
+        names.push(file)
+        idx = idx + 1u64
+    }
+    let blend = path_join(work_dir, "heavy_scene.blend")
+    let script = path_join(work_dir, "heavy_scene.blood")
+    fs_write_text(script, textured_blood(frames, names.view_of(), blend))?
+    let empty_env = Vec.new<(str, str)>()
+    env.ba_ok(session, ["session.reset"], empty_env)?
+    env.ba_ok(session, ["run", script, "--no-qa"], empty_env)?
+    let size = fs_file_len(blend)?
+    (blend, size)
+}
+
+pub fn swm_calibrate_cpu_samples(mut env: IsolatedHome, session: str, probe_dir: str, width: u32, height: u32, target_ms: f64, max_samples: u32) -> u32 needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    fs_mkdir_all(probe_dir)?
+    let probe_png = path_join(probe_dir, "probe.png")
+    let base_spp = 128u32
+    let w_s = "${width}"
+    let h_s = "${height}"
+    let spp_s = "${base_spp}"
+    let _warm = env.ba_json(session, [
+        "--daemon",
+        "render.frame",
+        "--device",
+        "CPU",
+        "--width",
+        w_s.clone(),
+        "--height",
+        h_s.clone(),
+        "--samples",
+        "4",
+        "--path",
+        probe_png.clone(),
+    ], Vec.new<(str, str)>())?
+    let probes = Vec.new<f64>()
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let t0 = now_mono_ns()
+        let receipt = env.ba_json(session, [
+            "--daemon",
+            "render.frame",
+            "--device",
+            "CPU",
+            "--width",
+            w_s.clone(),
+            "--height",
+            h_s.clone(),
+            "--samples",
+            spp_s.clone(),
+            "--path",
+            probe_png.clone(),
+        ], Vec.new<(str, str)>())?
+        let ms_raw = match j_f64_at(receipt, "render_ms") {
+            .Some(v) => v,
+            .None => {
+                let now = now_mono_ns()
+                let dt = if now >= t0 { now - t0 } else { 0u64 }
+                dt.to_f64() / 1_000_000.0
+            }
+        }
+        probes.push(if ms_raw < 4.0 { 4.0 } else { ms_raw })
+        k = k + 1u64
+    }
+    let measured_ms = swm_median_f64(mut probes)
+    swm_scale_cpu_samples(target_ms, measured_ms, base_spp, max_samples)
+}
+
+pub fn swm_median_f64(mut values: [f64]) -> f64 {
+    if values.len() == 0u64 {
+        return 0.0
+    }
+    std.slice.sort_f64(mut values)
+    let mid = values.len() / 2u64
+    if values.len() % 2u64 == 0u64 {
+        (values[mid - 1u64] + values[mid]) * 0.5
+    } else {
+        values[mid]
+    }
+}
+
+pub fn swm_scale_cpu_samples(target_ms: f64, measured_ms: f64, base_spp: u32, max_samples: u32) -> u32 {
+    let clamped_ms = if measured_ms > 4.0 { measured_ms } else { 4.0 }
+    let scaled_raw = (target_ms / clamped_ms) * base_spp.to_f64()
+    let scaled = std.f64.round(scaled_raw).to_u32()
+    let out = scaled
+    if out < 16u32 {
+        out = 16u32
+    }
+    if out > max_samples {
+        out = max_samples
+    }
+    out
+}
+
+pub fn swm_find_file_recursive(dir: str, target_name: str, max_depth: u64) -> Option<str> needs { std.sys.Fs } {
+    if max_depth == 0u64 {
+        return .None
+    }
+    let entries = match try fs_list(dir) {
+        .Ok(v) => v,
+        .Err(_) => return .None
+    }
+    for entry in entries {
+        let path = path_join(dir, entry.name)
+        if fs_is_file(path) && entry.name == target_name {
+            return .Some(path)
+        }
+        if fs_is_dir(path) {
+            match swm_find_file_recursive(path, target_name, max_depth - 1u64) {
+                .Some(found) => return .Some(found),
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+pub fn swm_receipt_metric(receipt: std.json.Value, key: str) -> Option<u64> {
+    if j_u64_at(receipt, key) is .Some(n) {
+        return .Some(n)
+    }
+    let ptr = "/detail/${key}"
+    match j_ptr(receipt, ptr) {
+        .Some(v) => v.as_u64(),
+        .None => .None
+    }
+}
+
+pub fn swm_lane_verified_frames(job: std.json.Value, worker_id: str) -> u64 {
+    let prefix: str = if worker_id.len() > 16u64 {
+        worker_id[0u64..16u64].clone()
+    } else {
+        worker_id.clone()
+    }
+    let lanes = match j_get(job, "lanes") {
+        .Some(v) => j_arr_items(v),
+        .None => Vec.new<std.json.Value>()
+    }
+    for lane in lanes {
+        match j_str_at(lane, "id") {
+            .Some(id) => {
+                if id == worker_id || std.text.starts_with(id, prefix) {
+                    return j_u64_at(lane, "verified") ?? 0u64
+                }
+            }
+            .None => {}
+        }
+    }
+    0u64
+}
+
+pub fn swm_local_cpu_worker_spec(ba_bin: str, name: str) -> Worker {
+    Worker {
+        name: name.clone(),
+        transport: "local",
+        host: "local",
+        ba_bin: ba_bin.clone(),
+        device: "CPU",
+        faults: Vec.new<str>(),
+    }
+}
+
+pub const LINUX_UDP_NAT_GUARD_C: str = r##"#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <netinet/in.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+
+static uint16_t g_allowed_ports[64];
+static size_t g_allowed_count = 0;
+static uint16_t g_home_port = 0;
+static uint16_t g_advertise_port = 0;
+
+__attribute__((constructor)) static void init_nat_guard(void) {
+    const char *hp = getenv("BA_CHAOS_HOME_UDP_PORT");
+    const char *ap = getenv("BA_CHAOS_ADVERTISE_UDP_PORT");
+    if (hp) g_home_port = (uint16_t)strtol(hp, NULL, 10);
+    if (ap) g_advertise_port = (uint16_t)strtol(ap, NULL, 10);
+    const char *env = getenv("BA_CHAOS_PROXY_UPSTREAM_PORTS");
+    if (!env || !*env) return;
+    char buf[1024];
+    strncpy(buf, env, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ",", &save); tok && g_allowed_count < 64;
+         tok = strtok_r(NULL, ",", &save)) {
+        long p = strtol(tok, NULL, 10);
+        if (p > 0 && p <= 65535) {
+            g_allowed_ports[g_allowed_count++] = (uint16_t)p;
+        }
+    }
+}
+
+static int is_blocked_loopback_udp(const void *name, socklen_t namelen) {
+    if (g_allowed_count == 0 || !name || namelen < (socklen_t)sizeof(struct sockaddr_in)) {
+        return 0;
+    }
+    const struct sockaddr *sa = (const struct sockaddr *)name;
+    if (sa->sa_family != AF_INET) {
+        return 0;
+    }
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)name;
+    if (ntohl(sin->sin_addr.s_addr) != INADDR_LOOPBACK) {
+        return 0;
+    }
+    uint16_t port = ntohs(sin->sin_port);
+    for (size_t i = 0; i < g_allowed_count; i++) {
+        if (g_allowed_ports[i] == port) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static size_t iov_total(const struct msghdr *msg) {
+    size_t sum = 0;
+    for (size_t i = 0; i < (size_t)msg->msg_iovlen; i++) {
+        sum += msg->msg_iov[i].iov_len;
+    }
+    return sum;
+}
+
+ssize_t sendto(int fd, const void *buf, size_t len, int flags,
+               const struct sockaddr *dest_addr, socklen_t addrlen) {
+    static ssize_t (*real_sendto)(int, const void *, size_t, int,
+                                  const struct sockaddr *, socklen_t) = NULL;
+    if (!real_sendto) real_sendto = dlsym(RTLD_NEXT, "sendto");
+    if (is_blocked_loopback_udp(dest_addr, addrlen)) {
+        return (ssize_t)len;
+    }
+    return real_sendto(fd, buf, len, flags, dest_addr, addrlen);
+}
+
+ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
+    static ssize_t (*real_sendmsg)(int, const struct msghdr *, int) = NULL;
+    if (!real_sendmsg) real_sendmsg = dlsym(RTLD_NEXT, "sendmsg");
+    if (msg && is_blocked_loopback_udp(msg->msg_name, msg->msg_namelen)) {
+        return (ssize_t)iov_total(msg);
+    }
+    return real_sendmsg(fd, msg, flags);
+}
+
+int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen) {
+    static int (*real_getsockname)(int, struct sockaddr *, socklen_t *) = NULL;
+    if (!real_getsockname) real_getsockname = dlsym(RTLD_NEXT, "getsockname");
+    socklen_t orig_len = addrlen ? *addrlen : 0;
+    int rc = real_getsockname(fd, addr, addrlen);
+    if (rc == 0 && g_advertise_port != 0 && addr && addrlen
+        && orig_len >= (socklen_t)sizeof(struct sockaddr_in)
+        && *addrlen >= (socklen_t)sizeof(struct sockaddr_in)
+        && addr->sa_family == AF_INET) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)addr;
+        if (ntohs(sin->sin_port) == g_home_port) {
+            sin->sin_port = htons(g_advertise_port);
+        }
+    }
+    return rc;
+}
+
+int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags) {
+    static ssize_t (*real_sendmsg)(int, const struct msghdr *, int) = NULL;
+    static int (*real_sendmmsg)(int, struct mmsghdr *, unsigned int, int) = NULL;
+    if (!real_sendmsg) real_sendmsg = dlsym(RTLD_NEXT, "sendmsg");
+    if (!real_sendmmsg) real_sendmmsg = dlsym(RTLD_NEXT, "sendmmsg");
+    if (g_allowed_count == 0) {
+        return real_sendmmsg(fd, msgvec, vlen, flags);
+    }
+    unsigned int sent = 0;
+    for (unsigned int i = 0; i < vlen; i++) {
+        struct msghdr *m = &msgvec[i].msg_hdr;
+        if (is_blocked_loopback_udp(m->msg_name, m->msg_namelen)) {
+            msgvec[i].msg_len = (unsigned int)iov_total(m);
+            sent++;
+        } else {
+            ssize_t n = real_sendmsg(fd, m, flags);
+            if (n < 0) {
+                return sent > 0 ? (int)sent : -1;
+            }
+            msgvec[i].msg_len = (unsigned int)n;
+            sent++;
+        }
+    }
+    return (int)sent;
+}
+"##
+
+pub fn swm_build_linux_udp_nat_guard(dir: str) -> Option<str> needs { ChaosOs, std.sys.Fs } {
+    if !std.os.linux() {
+        return .None
+    }
+    let ok_mk = try {
+        fs_mkdir_all(dir)?
+        true
+    } catch {
+        ChaosError { .. } => false
+    }
+    if !ok_mk {
+        return .None
+    }
+    let src = path_join(dir, "nat_guard.c")
+    let so = path_join(dir, "libba_chaos_nat_guard.so")
+    let ok_wr = try {
+        fs_write_text(src, LINUX_UDP_NAT_GUARD_C)?
+        true
+    } catch {
+        ChaosError { .. } => false
+    }
+    if !ok_wr {
+        return .None
+    }
+    let spec = CmdSpec.new("cc")
+    spec.args.push("-O2")
+    spec.args.push("-shared")
+    spec.args.push("-fPIC")
+    spec.args.push(src)
+    spec.args.push("-ldl")
+    spec.args.push("-o")
+    spec.args.push(so.clone())
+    spec.stdin_mode = IO_NULL
+    spec.stdout_mode = IO_NULL
+    spec.stderr_mode = IO_NULL
+    let ok_cc = match try os_run_output(spec, .None) {
+        .Ok(t) => t.0 == 0i32,
+        .Err(_) => false
+    }
+    if ok_cc && fs_is_file(so) {
+        return .Some(so)
+    }
+    .None
+}
+
+pub fn swm_rewrite_worker_routes_to_proxy(workers_json_path: str, proxy_port: u16) -> u16 needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let raw = fs_read(workers_json_path)?
+    let doc = j_parse_bytes(raw.view_of())?
+    let found = swm_rewrite_loopback_strings(mut doc, proxy_port, .None)
+    let found_port = match found {
+        .Some(p) => p,
+        .None => fail cerr("no loopback Home route found in workers.json")
+    }
+    let encoded = j_encode_pretty(doc)
+    let bytes = std.bytes.of_str(encoded)
+    swm_write_private_file(workers_json_path, bytes.view_of())?
+    found_port
+}
+
+pub fn swm_rewrite_loopback_strings(mut node: std.json.Value, proxy_port: u16, found_in: Option<u16>) -> Option<u16> {
+    let found = found_in
+    if node is .Str { value } {
+        let s = value.clone()
+        if std.text.starts_with(s, "127.0.0.1:") {
+            let port_text = s[10u64..s.len()].clone()
+            if parse_u16_opt(port_text) is .Some(port) {
+                if port != 0u16 {
+                    if found is .None {
+                        found = .Some(port)
+                    }
+                    node = .Str { value: "127.0.0.1:${proxy_port}" }
+                }
+            }
+        }
+    } else if node is .List { items } {
+        let out = std.buf.new<std.json.Value>()
+        let i: u64 = 0u64
+        while i < items.len() {
+            let elem = items[i].clone()
+            found = swm_rewrite_loopback_strings(mut elem, proxy_port, found)
+            std.buf.push(mut out, elem)
+            i = i + 1u64
+        }
+        node = .List { items: out }
+    } else if node is .Object { keys, values } {
+        let nk = std.buf.new<str>()
+        let nv = std.buf.new<std.json.Value>()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            std.buf.push(mut nk, keys[i].clone())
+            let elem = values[i].clone()
+            found = swm_rewrite_loopback_strings(mut elem, proxy_port, found)
+            std.buf.push(mut nv, elem)
+            i = i + 1u64
+        }
+        node = .Object { keys: nk, values: nv }
+    }
+    found
+}
+
+priv fn swm_all_workers_idle(snap: std.json.Value, ids: [str]) -> bool {
+    let ws = match j_get(snap, "workers") {
+        .Some(v) => j_arr_items(v),
+        .None => return false
+    }
+    for id in ids {
+        let found = false
+        for w in ws {
+            if j_str_at(w, "id") is .Some(wid) && wid == id {
+                if j_str_at(w, "state") is .Some(st) {
+                    if st == "idle" {
+                        found = true
+                        break
+                    }
+                }
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+pub fn IsolatedHome.new(h: Harness, prefix: str, device: str, gpu_enabled: bool, relay: bool) -> IsolatedHome needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let raw = fs_mkdtemp(h.cfg.home.workdir, prefix)?
+    let built = try {
+        let base = try {
+            path_canonical(raw)?
+        } catch {
+            ChaosError { .. } => raw.clone()
+        }
+        let rt = path_join(base, "rt")
+        let subs = ["rt", "state", "baku", "cache", "data", "tmp", "assets"]
+        for sub in subs {
+            let dir = path_join(base, sub)
+            fs_mkdir_all(dir)?
+            let _ = ChaosOs.chmod(std.bytes.of_str(dir), 0o700u32)
+        }
+        let _ = ChaosOs.chmod(std.bytes.of_str(base), 0o700u32)
+        let policy = j_obj()
+        j_set(mut policy, "device", j_str(device))
+        j_set(mut policy, "loopback", j_bool(!relay))
+        j_set(mut policy, "relay", j_bool(relay))
+        j_set(mut policy, "mdns", j_bool(false))
+        j_set(mut policy, "farm_peers", j_obj())
+        let policy_bytes = std.bytes.of_str(j_encode(policy))
+        swm_write_private_file(path_join2(base, "baku", "farm-policy.json"), policy_bytes.view_of())?
+        let config = j_obj()
+        j_set(mut config, "farm", j_bool(true))
+        if gpu_enabled {
+            j_set(mut config, "cycles_device", j_str(device))
+        } else {
+            j_set(mut config, "gpu", j_str("off"))
+            j_set(mut config, "cycles_device", j_str("CPU"))
+        }
+        let config_bytes = std.bytes.of_str(j_encode(config))
+        swm_write_private_file(path_join2(base, "baku", "config.json"), config_bytes.view_of())?
+        let ba_bin = swm_resolve_program(h.cfg.home.ba_bin)
+        let daemon_bin = swm_sibling_daemon(ba_bin)?
+        let extra = Vec.new<(str, str)>()
+        for kv in h.cfg.home.extra_env {
+            extra.push((kv.0.clone(), kv.1.clone()))
+        }
+        IsolatedHome {
+            ba_bin: ba_bin,
+            daemon_bin: daemon_bin,
+            deadline: h.deadline_ns,
+            private: raw.clone(),
+            base: base,
+            rt: rt,
+            sessions: Vec.new<str>(),
+            extra_env: extra,
+            closed: false,
+        }
+    } catch {
+        e => {
+            fs_remove_tree(raw)
+            fail e
+        }
+    }
+    built
+}
+
+pub fn IsolatedHome.check(ih: IsolatedHome) needs { ChaosOs } fails { ChaosError } {
+    check_until(ih.deadline)?
+}
+
+pub fn IsolatedHome.pause(ih: IsolatedHome, duration_ms: u64) needs { ChaosOs } fails { ChaosError } {
+    let add = if duration_ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { duration_ms * 1_000_000u64 }
+    let start = now_mono_ns()
+    let until = if start > std.u64.MAX - add { std.u64.MAX } else { start + add }
+    loop {
+        ih.check()?
+        let now = now_mono_ns()
+        if now >= until {
+            return
+        }
+        let left = until - now
+        let step = if left > 80_000_000u64 { 80_000_000u64 } else { left }
+        sleep_us(step / 1000u64)
+    }
+}
+
+pub fn IsolatedHome.note_session(mut ih: IsolatedHome, session: str) {
+    for s in ih.sessions {
+        if s == session {
+            return
+        }
+    }
+    ih.sessions.push(session.clone())
+}
+
+pub fn IsolatedHome.command(ih: IsolatedHome, program: str, envs: Vec<(str, str)>) -> CmdSpec {
+    let c = CmdSpec.new(program)
+    for kv in ih.extra_env {
+        c = c.env(kv.0, kv.1)
+    }
+    c = c.env_remove("BAKU_TOKEN")
+    c = c.env_remove("BAKU_JOIN_TOKEN")
+    c = c.env_remove("BAKU_FRAME_STORE")
+    c = c.env_remove("BAKU_SOCKET")
+    c = c.env("HOME", ih.base)
+    c = c.env("USERPROFILE", ih.base)
+    c = c.env("XDG_CONFIG_HOME", ih.base)
+    c = c.env("BAKU_CONFIG_DIR", path_join(ih.base, "baku"))
+    c = c.env("XDG_CACHE_HOME", path_join(ih.base, "cache"))
+    c = c.env("XDG_DATA_HOME", path_join(ih.base, "data"))
+    c = c.env("XDG_RUNTIME_DIR", ih.rt)
+    c = c.env("TMPDIR", path_join(ih.base, "tmp"))
+    c = c.env("TMP", path_join(ih.base, "tmp"))
+    c = c.env("TEMP", path_join(ih.base, "tmp"))
+    c = c.env("BAKU_CONFIG", path_join2(ih.base, "baku", "config.json"))
+    c = c.env("BAKU_RUNTIME_DIR", ih.rt)
+    c = c.env("BAKU_STATE_DIR", path_join(ih.base, "state"))
+    c = c.env("BAKU_FARM_ASSET_ROOT", path_join(ih.base, "assets"))
+    c = c.env("BAKU_DAEMON_BIN", ih.daemon_bin)
+    c.stdin_mode = IO_NULL
+    for kv in envs {
+        c = c.env(kv.0, kv.1)
+    }
+    c
+}
+
+pub fn IsolatedHome.ba_session(mut ih: IsolatedHome, session: str, args: [str], envs: Vec<(str, str)>) -> CmdResult needs { ChaosOs } fails { ChaosError } {
+    ih.check()?
+    ih.note_session(session)
+    let spec = ih.command(ih.ba_bin, envs)
+    spec.args.push("--session")
+    spec.args.push(session.clone())
+    for a in args {
+        spec.args.push(a.clone())
+    }
+    swm_run_cmd(spec, .None, ih.deadline)?
+}
+
+pub fn IsolatedHome.ba_ok(mut ih: IsolatedHome, session: str, args: [str], envs: Vec<(str, str)>) -> str needs { ChaosOs } fails { ChaosError } {
+    let out = ih.ba_session(session, args, envs)?
+    if !out.success {
+        let cmd = if args.len() > 0u64 { args[0u64].clone() } else { "cmd" }
+        let st = swm_fmt_status(out.status_code)
+        let diag = swm_redact_diagnostic(out.stdout, out.stderr)
+        fail cerr("ba ${cmd} failed (${st}): ${diag}")
+    }
+    out.stdout
+}
+
+pub fn IsolatedHome.ba_json(mut ih: IsolatedHome, session: str, args: [str], envs: Vec<(str, str)>) -> std.json.Value needs { ChaosOs } fails { ChaosError } {
+    let cmd = if args.len() > 0u64 { args[0u64].clone() } else { "cmd" }
+    let text = ih.ba_ok(session, args, envs)?
+    let parsed = try j_parse(text)
+    match parsed {
+        .Ok(v) => v,
+        .Err(e) => fail cerr("invalid JSON from ba ${cmd}: ${e.message}")
+    }
+}
+
+pub fn IsolatedHome.spawn_render(mut ih: IsolatedHome, session: str, args: [str], envs: Vec<(str, str)>) -> BgCommand needs { ChaosOs } fails { ChaosError } {
+    ih.check()?
+    ih.note_session(session)
+    let spec = ih.command(ih.ba_bin, envs)
+    spec.args.push("--session")
+    spec.args.push(session.clone())
+    for a in args {
+        spec.args.push(a.clone())
+    }
+    BgCommand.spawn(spec, ih.deadline)?
+}
+
+pub fn IsolatedHome.admin_ok(mut ih: IsolatedHome, args: [str]) -> str needs { ChaosOs } fails { ChaosError } {
+    ih.check()?
+    let spec = ih.command(ih.daemon_bin, Vec.new<(str, str)>())
+    spec.args.push("--farm-admin")
+    for a in args {
+        spec.args.push(a.clone())
+    }
+    let out = swm_run_cmd(spec, .None, ih.deadline)?
+    if !out.success {
+        let cmd = if args.len() > 0u64 { args[0u64].clone() } else { "cmd" }
+        let st = swm_fmt_status(out.status_code)
+        let diag = swm_redact_diagnostic(out.stdout, out.stderr)
+        if diag.len() > 0u64 {
+            fail cerr("ba-daemon --farm-admin ${cmd} failed (${st}): ${diag}")
+        }
+        fail cerr("ba-daemon --farm-admin ${cmd} failed (${st})")
+    }
+    out.stdout
+}
+
+pub fn IsolatedHome.status_snapshot(ih: IsolatedHome) -> std.json.Value needs { std.sys.Fs } fails { ChaosError } {
+    let path = path_join2(ih.rt, "farm", "status.json")
+    let bytes = fs_read(path)?
+    let doc = j_parse_bytes(bytes.view_of())?
+    let snapshot = match j_get(doc, "snapshot") {
+        .Some(v) => v,
+        .None => fail cerr("missing Home snapshot")
+    }
+    match j_str_at(snapshot, "role") {
+        .Some(role) => {
+            if role != "home" {
+                fail cerr("missing Home snapshot")
+            }
+        }
+        .None => fail cerr("missing Home snapshot")
+    }
+    snapshot
+}
+
+pub fn IsolatedHome.subscribe_watch(ih: IsolatedHome) -> SwmWatchStream needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let fd = wire_connect(ih.rt, .None, 1u32, Call.FarmWatch {})?
+    let t_res = try os_uds_set_timeouts(fd, 5000u64, BROKER_WRITE_TIMEOUT_MS)
+    match t_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            os_fd_close(fd)
+            fail e
+        }
+    }
+    SwmWatchStream {
+        fd: fd,
+        reader: WireReader.from_fd(fd),
+        watch: Watch.new(),
+    }
+}
+
+pub fn IsolatedHome.wait_workers_idle(ih: IsolatedHome, ids: [str], timeout_ms: u64) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let add = if timeout_ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { timeout_ms * 1_000_000u64 }
+    let start = now_mono_ns()
+    let until = if start > std.u64.MAX - add { std.u64.MAX } else { start + add }
+    loop {
+        ih.check()?
+        let snap_res = try ih.status_snapshot()
+        match snap_res {
+            .Ok(snap) => {
+                if swm_all_workers_idle(snap, ids) {
+                    return
+                }
+            }
+            .Err(_) => {}
+        }
+        if now_mono_ns() >= until {
+            fail cerr("timed out waiting for paired workers to reach idle")
+        }
+        ih.pause(120u64)?
+    }
+}
+
+pub fn IsolatedHome.close(mut ih: IsolatedHome) needs { ChaosOs, std.sys.Fs } {
+    if ih.closed {
+        return
+    }
+    let cleanup_add = 20_000_000_000u64
+    let start = now_mono_ns()
+    let cleanup_deadline = if start > std.u64.MAX - cleanup_add { std.u64.MAX } else { start + cleanup_add }
+    let sessions = ih.sessions.clone()
+    for s in move sessions {
+        let spec = ih.command(ih.ba_bin, Vec.new<(str, str)>())
+        spec.args.push("daemon")
+        spec.args.push("stop")
+        spec.args.push("--session")
+        spec.args.push(s)
+        spec.args.push("--kill")
+        let _ = try {
+            let _r = swm_run_cmd_cleanup(spec, cleanup_deadline)?
+            true
+        } catch {
+            ChaosError { .. } => false
+        }
+    }
+    let _ = try {
+        proc_stop_broker(ih.rt, "TERM")?
+        true
+    } catch {
+        ChaosError { .. } => false
+    }
+    let locked = false
+    let farm_dir = path_join(ih.rt, "farm")
+    for name in ["broker.lock", "worker-broker.lock", "home-broker.lock"] {
+        let lock_path = path_join(farm_dir, name)
+        let held = try {
+            proc_is_locked(lock_path)?
+        } catch {
+            ChaosError { .. } => false
+        }
+        if held {
+            locked = true
+        }
+    }
+    if !locked {
+        fs_remove_tree(ih.private)
+        if ih.base != ih.private {
+            fs_remove_tree(ih.base)
+        }
+    }
+    ih.closed = true
+}
+
+pub fn BgCommand.spawn(spec: CmdSpec, deadline_ns: u64) -> BgCommand needs { ChaosOs } fails { ChaosError } {
+    let s = spec.clone()
+    s.stdin_mode = IO_NULL
+    let p = Process.spawn(s)?
+    BgCommand {
+        child: p,
+        deadline: deadline_ns,
+        closed: false,
+    }
+}
+
+pub fn BgCommand.finished(mut bg: BgCommand) -> bool needs { ChaosOs } fails { ChaosError } {
+    check_until(bg.deadline)?
+    let st = bg.child.try_wait()?
+    st is .Some(_)
+}
+
+pub fn BgCommand.wait_raw(mut bg: BgCommand) -> CmdResult needs { ChaosOs } fails { ChaosError } {
+    let started = now_mono_ns()
+    let out = bg.child.wait_output(bg.deadline)?
+    bg.closed = true
+    let code = out.0
+    let status_code: Option<i32> = if code < 0i32 { .None } else { .Some(code) }
+    let now = now_mono_ns()
+    let elapsed_ns = if now >= started { now - started } else { 0u64 }
+    CmdResult {
+        success: code == 0i32,
+        status_code: status_code,
+        stdout: std.text.from_utf8_lossy(out.1.view_of()),
+        stderr: std.text.from_utf8_lossy(out.2.view_of()),
+        elapsed_ms: elapsed_ns / 1_000_000u64,
+    }
+}
+
+pub fn BgCommand.wait_json(mut bg: BgCommand) -> std.json.Value needs { ChaosOs } fails { ChaosError } {
+    let res = bg.wait_raw()?
+    if !res.success {
+        let st = swm_fmt_status(res.status_code)
+        let diag = swm_redact_diagnostic(res.stdout, res.stderr)
+        fail cerr("render command failed (${st}): ${diag}")
+    }
+    let parsed = try j_parse(res.stdout)
+    match parsed {
+        .Ok(v) => v,
+        .Err(e) => fail cerr("invalid render JSON receipt: ${e.message}")
+    }
+}
+
+pub fn BgCommand.close(mut bg: BgCommand) needs { ChaosOs } {
+    if bg.closed {
+        return
+    }
+    bg.child.kill()
+    bg.child.close()
+    bg.closed = true
+}
+
+pub fn EphemeralCloudWorker.spawn(daemon_bin: str, device: str, invite_id: str, token: str) -> EphemeralCloudWorker needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    EphemeralCloudWorker.spawn_with_env(daemon_bin, device, invite_id, token, .None, Vec.new<(str, str)>())?
+}
+
+pub fn EphemeralCloudWorker.spawn_with_env(daemon_bin: str, device: str, invite_id: str, token: str, parent_dir: Option<str>, extra_env: [(str, str)]) -> EphemeralCloudWorker needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let base_parent: str = match parent_dir {
+        .Some(p) => p.clone(),
+        .None => fs_temp_dir()
+    }
+    let dir = fs_mkdtemp(base_parent, "ba-ephem-")?
+    let built = try {
+        let root = try {
+            path_canonical(dir)?
+        } catch {
+            ChaosError { .. } => dir.clone()
+        }
+        let _ = ChaosOs.chmod(std.bytes.of_str(root), 0o700u32)
+        let subs = [
+            "home",
+            "config",
+            "config/baku",
+            "state",
+            "rt",
+            "cache",
+            "tmp",
+            "run",
+        ]
+        for sub in subs {
+            let p = path_join(root, sub)
+            fs_mkdir_all(p)?
+            let _ = ChaosOs.chmod(std.bytes.of_str(p), 0o700u32)
+        }
+        let policy = j_obj()
+        j_set(mut policy, "loopback", j_bool(true))
+        j_set(mut policy, "relay", j_bool(false))
+        j_set(mut policy, "mdns", j_bool(false))
+        j_set(mut policy, "device", j_str(device))
+        let pol_bytes = std.bytes.of_str(j_encode(policy))
+        swm_write_private_file(path_join3(root, "config", "baku", "farm-policy.json"), pol_bytes.view_of())?
+        let cfg = j_obj()
+        j_set(mut cfg, "farm", j_bool(true))
+        j_set(mut cfg, "cycles_device", j_str(device))
+        let cfg_bytes = std.bytes.of_str(j_encode(cfg))
+        swm_write_private_file(path_join3(root, "config", "baku", "config.json"), cfg_bytes.view_of())?
+        let path_env = match env_var("PATH") {
+            .Some(v) => v,
+            .None => "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin"
+        }
+        let spec = CmdSpec.new(daemon_bin)
+        spec.args.push("--farm-worker")
+        spec.args.push("--ephemeral")
+        spec.cwd = root.clone()
+        spec.stdin_mode = IO_PIPE
+        spec.stdout_mode = IO_NULL
+        spec.stderr_mode = IO_NULL
+        spec.env_clear = true
+        spec = spec.env("HOME", path_join(root, "home"))
+        spec = spec.env("USERPROFILE", path_join(root, "home"))
+        spec = spec.env("XDG_CONFIG_HOME", path_join(root, "config"))
+        spec = spec.env("XDG_STATE_HOME", path_join(root, "state"))
+        spec = spec.env("XDG_CACHE_HOME", path_join(root, "cache"))
+        spec = spec.env("XDG_RUNTIME_DIR", path_join(root, "run"))
+        spec = spec.env("BAKU_RUNTIME_DIR", path_join(root, "rt"))
+        spec = spec.env("BAKU_STATE_DIR", path_join(root, "state"))
+        spec = spec.env("BAKU_CONFIG", path_join3(root, "config", "baku", "config.json"))
+        spec = spec.env("TMPDIR", path_join(root, "tmp"))
+        spec = spec.env("TMP", path_join(root, "tmp"))
+        spec = spec.env("TEMP", path_join(root, "tmp"))
+        spec = spec.env("PATH", path_env)
+        spec = spec.env("LANG", "C")
+        spec = spec.env("LC_ALL", "C")
+        let pass_keys = [
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_FALLBACK_LIBRARY_PATH",
+            "BA_CYCLES_WORKER",
+            "BAKU_CYCLES_WORKER",
+            "BA_BLOOD_CYCLES",
+            "BAKU_EDIT_LIB_DIR",
+            "BAKU_BLOOD_SDK",
+            "BLOOD_BIN",
+            "BA_BLOOD_BIN",
+            "BAKU_BLOOD",
+        ]
+        for key in pass_keys {
+            if env_var(key) is .Some(val) {
+                spec = spec.env(key, val)
+            }
+        }
+        for kv in extra_env {
+            spec = spec.env(kv.0, kv.1)
+        }
+        if std.os.windows() {
+            let win_keys = ["SystemRoot", "WINDIR", "PATHEXT", "COMSPEC"]
+            for key in win_keys {
+                if env_var(key) is .Some(val) {
+                    spec = spec.env(key, val)
+                }
+            }
+        }
+        spec.new_pgrp = if std.os.windows() { 0i32 } else { 1i32 }
+        let child = os_spawn(spec)?
+        let line = "${std.text.trim(token)}\n"
+        let bytes = std.bytes.of_str(line)
+        let wr = try child.write_stdin(bytes.view_of())
+        match wr {
+            .Ok(_) => {}
+            .Err(e) => {
+                child.close()
+                fail e
+            }
+        }
+        EphemeralCloudWorker {
+            invite_id: invite_id.clone(),
+            root: root,
+            dir: dir.clone(),
+            child: child,
+            closed: false,
+        }
+    } catch {
+        e => {
+            fs_remove_tree(dir)
+            fail e
+        }
+    }
+    built
+}
+
+pub fn EphemeralCloudWorker.kill_abruptly(mut ew: EphemeralCloudWorker) needs { ChaosOs } {
+    if ew.child.handle < 0i64 {
+        return
+    }
+    ew.child.close_stdin()
+    if ew.child.exited {
+        return
+    }
+    if !std.os.windows() && ew.child.pid > 1u32 {
+        os_signal_pgrp(ew.child.pid, SIG_KILL)
+    }
+    ew.child.kill()
+    let _ = try {
+        let _c = ew.child.wait()?
+        true
+    } catch {
+        ChaosError { .. } => false
+    }
+}
+
+pub fn EphemeralCloudWorker.close(mut ew: EphemeralCloudWorker) needs { ChaosOs, std.sys.Fs } {
+    if ew.closed {
+        return
+    }
+    ew.kill_abruptly()
+    ew.child.close()
+    fs_remove_tree(ew.dir)
+    if ew.root != ew.dir {
+        fs_remove_tree(ew.root)
+    }
+    ew.closed = true
+}

@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: MIT
+// Generic Native Extension API (ba-ext v2): process-wide registry of loaded
+// extensions, discovery/loading, typed operation calls with retry-safe replies,
+// binary state slots keyed per entity, and evaluator/panel/overlay entry points.
+namespace ba_ffi
+
+priv const ext_reply_cache_tag: u32 = 187u32
+
+priv fn ext_registry_entry_list() -> Vec<ExtInfo> needs { FfiOs } {
+    let bid = FfiOs.slot_get(SLOT_EXT_REGISTRY)
+    if bid == 0u64 { return Vec.new<ExtInfo>() }
+    let .Ok(reg) = (try claim_box<ExtRegistry>(bid)) else { return Vec.new<ExtInfo>() }
+    let out = reg.entries.clone()
+    let _ = std.hot.try_box_put<ExtRegistry>(bid, move reg)
+    out
+}
+
+priv fn ext_registry_loaded_path_list() -> Vec<str> needs { FfiOs } {
+    let bid = FfiOs.slot_get(SLOT_EXT_REGISTRY)
+    if bid == 0u64 { return Vec.new<str>() }
+    let .Ok(reg) = (try claim_box<ExtRegistry>(bid)) else { return Vec.new<str>() }
+    let out = reg.loaded_paths.clone()
+    let _ = std.hot.try_box_put<ExtRegistry>(bid, move reg)
+    out
+}
+
+priv fn ext_registry_root_value() -> str needs { FfiOs } {
+    let bid = FfiOs.slot_get(SLOT_EXT_REGISTRY)
+    if bid == 0u64 { return "" }
+    match (try claim_box<ExtRegistry>(bid)) {
+        .Ok(reg) => {
+            let out = match reg.root {
+                .Some(r) => r.clone(),
+                .None => "",
+            }
+            let _ = std.hot.try_box_put<ExtRegistry>(bid, move reg)
+            out
+        },
+        .Err(_) => "",
+    }
+}
+
+priv fn ext_registry_has_path(path: str) -> bool needs { FfiOs } {
+    let bid = FfiOs.slot_get(SLOT_EXT_REGISTRY)
+    if bid == 0u64 { return false }
+    let .Ok(reg) = (try claim_box<ExtRegistry>(bid)) else { return false }
+    let found = for i in 0u64..reg.loaded_paths.len() {
+        if reg.loaded_paths[i] == path { break true }
+    } else { false }
+    let _ = std.hot.try_box_put<ExtRegistry>(bid, move reg)
+    found
+}
+
+priv fn ext_registry_upsert(move info: ExtInfo, fallback_path: str) needs { FfiOs } fails { FfiError } {
+    let bid = singleton_box_id<ExtRegistry>(SLOT_EXT_REGISTRY) { ExtRegistry.new() }?
+    let reg = claim_box<ExtRegistry>(bid)?
+    let id = info.id.clone()
+    let found_idx: Option<u64> = .None
+    for i in 0u64..reg.entries.len() {
+        if reg.entries[i].id == id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    if found_idx is .Some(idx) {
+        reg.entries[idx] = info.clone()
+    } else {
+        reg.entries.push(info.clone())
+    }
+    let chosen = if !info.path.is_empty() { info.path.clone() } else { fallback_path.clone() }
+    if !chosen.is_empty() {
+        let has = for i in 0u64..reg.loaded_paths.len() {
+            if reg.loaded_paths[i] == chosen { break true }
+        } else { false }
+        if !has {
+            reg.loaded_paths.push(chosen)
+        }
+    }
+    let _ = std.hot.try_box_put<ExtRegistry>(bid, move reg)
+}
+
+priv fn ext_find_extension(id: str) -> Option<ExtInfo> needs { FfiOs } {
+    let entries = ext_registry_entry_list()
+    for i in 0u64..entries.len() {
+        if entries[i].id == id {
+            return .Some(entries[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn ext_mark_scene_edited(scene: u64) needs { FfiOs } {
+    if scene == 0u64 { return }
+    match (try scene_take(scene)) {
+        .Ok((s_idx, s_bid, st)) => {
+            st.edited = true
+            scene_put(s_idx, s_bid, move st)
+        },
+        .Err(_) => {},
+    }
+}
+
+priv fn ext_call_backend(op: str, scene: u64, req: [u8]) -> Vec<u8> needs { FfiOs, ExtBackend } fails { FfiError } {
+    let entries = ext_registry_entry_list()
+    let ext_id = if entries.is_empty() { "" } else { entries[0u64].id.clone() }
+    return ExtBackend.call(ext_id, op, scene, req)?
+}
+
+/// Paths that load this process's extensions again in another one.
+pub fn loaded_extension_paths() -> Vec<str> needs { FfiOs } {
+    ext_registry_loaded_path_list()
+}
+
+/// Load extensions by path, keeping those already loaded.
+pub fn load_extension_paths(paths: [str]) needs { FfiOs, ExtBackend } fails { FfiError } {
+    for i in 0u64..paths.len() {
+        let path = paths[i].clone()
+        if ext_registry_has_path(path) {
+            continue
+        }
+        let info = ExtBackend.load(path)?
+        ext_registry_upsert(move info, path)?
+    }
+}
+
+/// Snapshot of loaded extension registry entries.
+pub fn ext_registry_list() -> Vec<ExtInfo> needs { FfiOs } {
+    ext_registry_entry_list()
+}
+
+/// Set the base extension search root used by discovery.
+pub fn ext_registry_set_root(root: Option<str>) needs { FfiOs } {
+    let bid = match (try singleton_box_id<ExtRegistry>(SLOT_EXT_REGISTRY) { ExtRegistry.new() }) {
+        .Ok(b) => b,
+        .Err(_) => return,
+    }
+    let reg = match (try claim_box<ExtRegistry>(bid)) {
+        .Ok(r) => r,
+        .Err(_) => return,
+    }
+    reg.root = root.clone()
+    let _ = std.hot.try_box_put<ExtRegistry>(bid, move reg)
+}
+
+/// Absolute package root of a loaded extension.
+pub fn impl_ba_ext_root(ext_id: u64, out: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let id = read_text(ext_id)?
+    let info = match ext_find_extension(id) {
+        .Some(v) => v,
+        .None => fail err_invalid("extension '$id' is not loaded"),
+    }
+    write_bytes_buf(std.bytes.of_str(info.path), out, cap, out_len)?
+}
+
+/// Discover and load installed extensions from the registry root plus optional
+/// OS-path-list separated directories.
+pub fn impl_ba_ext_discover(search_dirs_opt: u64, out_count: u64) needs { std.Unsafe, FfiOs, ExtBackend } fails { FfiError } {
+    let raw = if search_dirs_opt == 0u64 { "" } else { read_cstr(search_dirs_opt)? }
+    let extra = Vec.new<str>()
+    if !raw.is_empty() {
+        let parts = path_split_paths(raw)
+        for p in parts {
+            if !p.is_empty() {
+                extra.push(p.clone())
+            }
+        }
+    }
+    let root = ext_registry_root_value()
+    let first_err: Option<str> = .None
+    match (try ExtBackend.discover(root)) {
+        .Ok(items) => {
+            for info in items {
+                let p = info.path.clone()
+                ext_registry_upsert(info.clone(), p)?
+            }
+        },
+        .Err(e) => {
+            first_err = .Some(e.message.clone())
+        },
+    }
+    for i in 0u64..extra.len() {
+        let dir = extra[i].clone()
+        match (try ExtBackend.discover(dir)) {
+            .Ok(items) => {
+                for info in items {
+                    let p = info.path.clone()
+                    ext_registry_upsert(info.clone(), p)?
+                }
+            },
+            .Err(e) => {
+                if first_err is .None {
+                    first_err = .Some(e.message.clone())
+                }
+            },
+        }
+    }
+    let count_u64 = ext_registry_entry_list().len()
+    let count = if count_u64 > std.u32.MAX.to_u64() { std.u32.MAX } else { count_u64.to_u32() }
+    if out_count != 0u64 {
+        write_out_u32(out_count, count)?
+    }
+    match first_err {
+        .Some(msg) => fail err_engine(msg),
+        .None => {},
+    }
+}
+
+/// Load a single native extension from a manifest, directory, or shared library
+/// path and write its UTF-8 ext_id into out_id_buf when out_id_len is non-null.
+pub fn impl_ba_ext_load(manifest_or_lib_path: u64, out_id_buf: u64, out_id_cap: u64, out_id_len: u64) needs { std.Unsafe, FfiOs, ExtBackend } fails { FfiError } {
+    let path = read_path_text(manifest_or_lib_path)?
+    let info = ExtBackend.load(path)?
+    let ext_id = info.id.clone()
+    ext_registry_upsert(move info, path)?
+    if out_id_len != 0u64 {
+        write_bytes_buf(std.bytes.of_str(ext_id), out_id_buf, out_id_cap, out_id_len)?
+    }
+}
+
+/// Invoke a registered extension operation once; a BA_BUFFER_TOO_SMALL retry with
+/// the same (scene, op, req) delivers the kept reply without re-running the op.
+pub fn impl_ba_ext_call(scene: u64, op_name: u64, req_ptr: u64, req_len: u64, out_ptr: u64, out_cap: u64, out_len: u64) needs { std.Unsafe, FfiOs, ExtBackend } fails { FfiError } {
+    let op = read_text(op_name)?
+    let req = if req_len == 0u64 { Vec.new<u8>() } else { read_u8_slice(req_ptr, req_len)? }
+    check_ptr(out_len, 8u64)?
+    let parts = Vec.new<Vec<u8>>()
+    parts.push(std.bytes.of_str(op).view_of().to_vec())
+    parts.push(req.clone())
+    let key = reply_key("ba_ext_call", scene, parts.view_of())
+    match reply_take_matching(ext_reply_cache_tag, key.view_of()) {
+        .Some(payload) => {
+            reply_deliver_bytes(ext_reply_cache_tag, move key, move payload, out_ptr, out_cap, out_len)?
+        },
+        .None => {
+            let resp = ext_call_backend(op, scene, req.view_of())?
+            ext_mark_scene_edited(scene)
+            reply_deliver_bytes(ext_reply_cache_tag, move key, move resp, out_ptr, out_cap, out_len)?
+        },
+    }
+}
+
+/// Read a binary state slot attached to (entity_name, slot_id) in scene.
+pub fn impl_ba_ext_state_get(scene: u64, entity_name: u64, slot_id: u64, out_ptr: u64, out_cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let entity = if entity_name == 0u64 { "" } else { read_cstr(entity_name)? }
+    let slot = read_text(slot_id)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let found: Option<Vec<u8>> = .None
+    if st.is_engine {
+        let key = ext_state_idprop_key(slot)
+        if entity.is_empty() {
+            if st.idprops.get_cloned(key.clone()) is .Some(prop) {
+                found = prop.as_bytes()
+            }
+        } else {
+            let oi: Option<u64> = .None
+            for i in 0u64..st.objects.len() {
+                if st.objects[i].name == entity {
+                    oi = .Some(i)
+                    break
+                }
+            }
+            if oi is .Some(idx) {
+                if st.objects[idx].idprops.get_cloned(key.clone()) is .Some(prop) {
+                    found = prop.as_bytes()
+                }
+            } else {
+                if st.idprops.get_cloned(key.clone()) is .Some(prop) {
+                    found = prop.as_bytes()
+                }
+            }
+        }
+    } else {
+        let map_key = ext_state_map_key(entity, slot)
+        if st.ext_states.get_cloned(map_key) is .Some(bytes) {
+            found = .Some(bytes)
+        }
+    }
+    scene_put(s_idx, s_bid, move st)
+    let .Some(bytes) = found else {
+        fail err_invalid("state slot '$slot' not set on entity '$entity'")
+    }
+    write_bytes_buf(bytes.view_of(), out_ptr, out_cap, out_len)?
+}
+
+/// Set binary state slot bytes on (entity_name, slot_id) in scene.
+pub fn impl_ba_ext_state_set(scene: u64, entity_name: u64, slot_id: u64, bytes_ptr: u64, bytes_len: u64) needs { FfiOs, ExtBackend } fails { FfiError } {
+    let entity = if entity_name == 0u64 { "" } else { read_cstr(entity_name)? }
+    let slot = read_text(slot_id)?
+    let data = if bytes_len == 0u64 { Vec.new<u8>() } else { read_u8_slice(bytes_ptr, bytes_len)? }
+    ExtBackend.validate_slot(slot, data.view_of())?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try ext_state_set_inner(mut st, entity.clone(), slot.clone(), data.clone())
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {
+            actor_on_state_set(scene, entity, slot, data.view_of())?
+        },
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn ext_state_set_inner(mut st: SceneState, entity: str, slot: str, data: Vec<u8>) -> () fails { FfiError } {
+    if st.is_engine {
+        let key = ext_state_idprop_key(slot)
+        if entity.is_empty() {
+            st.idprops.insert(key, IdProp.Bytes { value: data.clone() })
+        } else {
+            let oi: Option<u64> = .None
+            for i in 0u64..st.objects.len() {
+                if st.objects[i].name == entity {
+                    oi = .Some(i)
+                    break
+                }
+            }
+            if oi is .Some(idx) {
+                st.objects[idx].idprops.insert(key.clone(), IdProp.Bytes { value: data.clone() })
+            } else {
+                st.idprops.insert(key, IdProp.Bytes { value: data.clone() })
+            }
+        }
+    } else {
+        let map_key = ext_state_map_key(entity, slot)
+        st.ext_states.insert(map_key, data.clone())
+    }
+    st.edited = true
+    engine_state_changed(mut st, entity, slot, data.view_of())?
+}
+
+priv fn ext_eval_payload(slot: [u8], frame: f32, inputs: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64 + slot.len() + 4u64 + 8u64 + inputs.len())
+    b.push_u64_le(slot.len())
+    b.push_bytes(slot)
+    b.push_u32_le(std.f32.to_bits(frame))
+    b.push_u64_le(inputs.len())
+    b.push_bytes(inputs)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ext_panel_payload(slot: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64 + slot.len())
+    b.push_u64_le(slot.len())
+    b.push_bytes(slot)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ext_overlay_payload(slot: [u8], frame: f32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64 + slot.len() + 4u64)
+    b.push_u64_le(slot.len())
+    b.push_bytes(slot)
+    b.push_u32_le(std.f32.to_bits(frame))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ext_invoke_eval(op: str, id: str, payload: [u8]) -> Vec<u8> needs { FfiOs, ExtBackend } fails { FfiError } {
+    let entries = ext_registry_entry_list()
+    if entries.is_empty() {
+        let ext_id = ""
+        if op == "eval" { return ExtBackend.eval(ext_id, 0u64, payload)? }
+        if op == "panel" { return ExtBackend.panel(ext_id, 0u64, payload)? }
+        return ExtBackend.overlay(ext_id, 0u64, payload)?
+    }
+    let first_err: Option<FfiError> = .None
+    for i in 0u64..entries.len() {
+        let ext_id = entries[i].id.clone()
+        let r = if op == "eval" {
+            try ExtBackend.eval(ext_id, 0u64, payload)
+        } else if op == "panel" {
+            try ExtBackend.panel(ext_id, 0u64, payload)
+        } else {
+            try ExtBackend.overlay(ext_id, 0u64, payload)
+        }
+        match r {
+            .Ok(resp) => return resp,
+            .Err(e) => {
+                if first_err is .None {
+                    first_err = .Some(e.clone())
+                }
+            },
+        }
+    }
+    match first_err {
+        .Some(e) => fail e.clone(),
+        .None => fail err_engine("'$id' not found"),
+    }
+}
+
+/// Evaluate a registered ba-ext v2 realtime deterministic evaluator (BEV2).
+pub fn impl_ba_ext_eval(eval_id: u64, slot_ptr: u64, slot_len: u64, frame: f32, inputs_ptr: u64, inputs_len: u64, out_ptr: u64, out_cap: u64, out_len: u64) needs { std.Unsafe, FfiOs, ExtBackend } fails { FfiError } {
+    if !std.f32.is_finite(frame) {
+        fail err_invalid("frame must be finite")
+    }
+    let id = read_text(eval_id)?
+    let slot = if slot_len == 0u64 { Vec.new<u8>() } else { read_u8_slice(slot_ptr, slot_len)? }
+    let inputs = if inputs_len == 0u64 { Vec.new<u8>() } else { read_u8_slice(inputs_ptr, inputs_len)? }
+    let payload = ext_eval_payload(slot.view_of(), frame, inputs.view_of())
+    let out = ext_invoke_eval("eval", id, payload.view_of())?
+    write_bytes_buf(out.view_of(), out_ptr, out_cap, out_len)?
+}
+
+/// Build a declarative packed binary baku.panel/2 (BPN2) descriptor.
+pub fn impl_ba_ext_panel(panel_id: u64, slot_ptr: u64, slot_len: u64, out_ptr: u64, out_cap: u64, out_len: u64) needs { std.Unsafe, FfiOs, ExtBackend } fails { FfiError } {
+    let id = read_text(panel_id)?
+    let slot = if slot_len == 0u64 { Vec.new<u8>() } else { read_u8_slice(slot_ptr, slot_len)? }
+    let payload = ext_panel_payload(slot.view_of())
+    let out = ext_invoke_eval("panel", id, payload.view_of())?
+    write_bytes_buf(out.view_of(), out_ptr, out_cap, out_len)?
+}
+
+/// Build a packed binary baku.overlay/1 (BOV1) 3D viewport overlay.
+pub fn impl_ba_ext_overlay(overlay_id: u64, slot_ptr: u64, slot_len: u64, frame: f32, out_ptr: u64, out_cap: u64, out_len: u64) needs { std.Unsafe, FfiOs, ExtBackend } fails { FfiError } {
+    if !std.f32.is_finite(frame) {
+        fail err_invalid("frame must be finite")
+    }
+    let id = read_text(overlay_id)?
+    let slot = if slot_len == 0u64 { Vec.new<u8>() } else { read_u8_slice(slot_ptr, slot_len)? }
+    let payload = ext_overlay_payload(slot.view_of(), frame)
+    let out = ext_invoke_eval("overlay", id, payload.view_of())?
+    write_bytes_buf(out.view_of(), out_ptr, out_cap, out_len)?
+}

@@ -1,0 +1,2042 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Pure-Blood port of crates/ba-bench/src/eval/tasks.rs lines 1-1284 and 5780-5995:
+// TaskSpec + all 21 tasks, TaskContext, fixture generators, prompt builder,
+// oracle-smoke dispatch, fixture guard, and visual rubric metadata.
+
+@derive(Eq)
+pub struct TaskSpec {
+    pub id: str
+    pub title: str
+    pub summary: str
+}
+
+pub fn tasks_all() -> Vec<TaskSpec> {
+    let out = Vec.with_capacity<TaskSpec>(21u64)
+    out.push(TaskSpec {
+        id: "lookdev-matgraph"
+        title: "Procedural Blood Lookdev, MatGraph & Color Curves"
+        summary: "MatGraph (ShaderNodeValue/RGB, noise, bump), RenderSettings, AgX + ColorConfig.curves -> PNG"
+    })
+    out.push(TaskSpec {
+        id: "asset-edit-roundtrip"
+        title: "Asset .blend Open, Edit, Save & Deep GLB Round-Trip"
+        summary: "Open fixture .blend, inspect bounds, transform/relight, save .blend, export deep-validated .glb, render PNG"
+    })
+    out.push(TaskSpec {
+        id: "hdr-exr-animation"
+        title: "Multi-Frame HDR EXR (AOVs + Denoise Toggle) & Native MP4"
+        summary: "Warm s.render_exr (beauty,alpha,transmittance; noisy->denoised->noisy), worker_pid reuse, ba edit MP4"
+    })
+    out.push(TaskSpec {
+        id: "physics-sim-render"
+        title: "Physics Simulation & Multi-Frame Render"
+        summary: "Rigid-body (or fluid/snow) simulation rendered across 3 frames with verified motion"
+    })
+    out.push(TaskSpec {
+        id: "warm-session-recovery"
+        title: "Warm Session Persistence, Rollback & Clean Shutdown"
+        summary: "Multi-turn --session lookdev, deliberate failing turn atomic rollback, recovery, clean shutdown"
+    })
+    out.push(TaskSpec {
+        id: "bku1-program-run"
+        title: "Pure-Binary BKU1 ProgramRun (Path + Code) & SessionInfo"
+        summary: "Zero-JSON BKU1 0x0f/0x8f SessionInfo + 0x1b/0x9b ProgramRun (mode 0 & 1) over live daemon socket"
+    })
+    out.push(TaskSpec {
+        id: "bake-game-asset"
+        title: "Native Texture Bake & UV-Mapped GLB Game Asset"
+        summary: "UV-unwrap procedural prop, bake albedo + tangent normal via ba bake, export GLB with TEXCOORD_0"
+    })
+    out.push(TaskSpec {
+        id: "edit-audio-master"
+        title: "Native ba edit Conform, Stem Ducking, Mastering & Sheet"
+        summary: "Conform frames + 48 kHz WAV stems (dialogue/music ducking), -16 LUFS / -1.5 dBTP, labelled sheet"
+    })
+    out.push(TaskSpec {
+        id: "discovery-and-self-fix"
+        title: "Blind Discovery, Pre-Render QA & Defect Self-Fix"
+        summary: "Goal-only prompt (zero API names): diagnose misplaced/unframed Hero, fix in .blood, re-check, render"
+    })
+    out.push(TaskSpec {
+        id: "lookdev-prefinal-check"
+        title: "Look-Dev Check of a Still Life Before the Final Render"
+        summary: "Goal-only prompt (zero API names): find the hovering, sunken and cropped props by measurement, fix only those, verify contact, framing and image"
+    })
+    out.push(TaskSpec {
+        id: "error-recovery"
+        title: "Recovery From Real Invalid Calls Using Only Their Messages"
+        summary: "A script with six invalid calls on an unseen .blend: every failure must be cleared by the next run, with no code to look up"
+    })
+    out.push(TaskSpec {
+        id: "multi-module-cli-args"
+        title: "Multi-File Blood Project & Typed CLI Args (Cache Hit)"
+        summary: "main.blood + sibling helper module with -- key=val args rendered twice in one warm session"
+    })
+    out.push(TaskSpec {
+        id: "extension-manifest-interop"
+        title: "Pure-Blood ba-ext v2 TOML Manifest & Binary State Slot"
+        summary: "Author zero-JSON extension.toml (abi_version=3) + Blood BakuExt binary state-slot round-trip"
+    })
+    out.push(TaskSpec {
+        id: "capstone-blind-production"
+        title: "Capstone Blind Mini-Production (Asset + EXR + Audio MP4)"
+        summary: "Import .blend prop + procedural Blood + warm multi-frame HDR EXR + ba edit MP4 w/ WAV + contact sheet"
+    })
+    out.push(TaskSpec {
+        id: "farm-lan-render"
+        title: "Isolated LAN Render Farm Setup & Distributed Sequence"
+        summary: "Pair isolated loopback Home + Worker via ba worker, render 6-frame animated Cycles sequence via render.sequence, verify & tear down"
+    })
+    out.push(TaskSpec {
+        id: "builtin-snow-fluid"
+        title: "Built-In Snow, Shared Snow.Look, Liquid & Coupled Interaction"
+        summary: "Discover and use built-in GPU snow, shared Snow.Look on static terrain, liquid preset, and two-way snow-fluid coupling in Cycles"
+    })
+    out.push(TaskSpec {
+        id: "snow-wading-native"
+        title: "Deep Layered Snow Wading, Cumulative Cling & Native ba edit Sheet/MP4"
+        summary: "Layered packed+dry snow bed, keyed deforming wading boot/leg, exercise powder, cumulative snow_pack/cling, Cycles frames, native ba edit sheet+conform MP4"
+    })
+    out.push(TaskSpec {
+        id: "linked-masters-continuity"
+        title: "Linked Master Hierarchy, Live Propagation & Multi-Camera Continuity"
+        summary: "Author reusable parented master assets/hero.blend, link with editable override into continuous 2-cut shot.blend, verify live master propagation and zero-teleport camera cut"
+    })
+    out.push(TaskSpec {
+        id: "fast-lookdev-iteration"
+        title: "Fast Warm-Session 3-Turn Look-Dev Iteration"
+        summary: "3-turn blocking (Workbench) -> Cycles v1 -> delta lighting/material Cycles v2 on one warm --session, saved .blend, clean shutdown"
+    })
+    out.push(TaskSpec {
+        id: "bulk-instancing-pointcloud"
+        title: "Bulk Mesh Instancing & Native Point Clouds (50k+)"
+        summary: "50,000+ instanced mesh shards + native point cloud in compact .blend (<15 MB) with animated Cycles renders"
+    })
+    out.push(TaskSpec {
+        id: "farm-url-ext-single-upload"
+        title: "Loopback Farm URL Extension Registration & Render"
+        summary: "Register pure-Blood ABI v3 extension via HTTP URL (ba farm ext add / --ext-source), render on paired loopback worker, zero manual downloads"
+    })
+    out
+}
+
+pub fn find_task(id: str) -> Option<TaskSpec> {
+    let all = tasks_all()
+    for t in all {
+        if t.id == id {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+pub struct TaskContext {
+    pub task_dir: str
+    pub work_dir: str
+    pub runtime_dir: str
+    pub tmp_dir: str
+    pub ba_bin: str
+    pub daemon_bin: str
+    pub device: str
+}
+
+pub struct FixtureGuard {
+    priv server: Option<LoopbackHttpServer>
+}
+
+pub fn FixtureGuard.empty() -> FixtureGuard {
+    FixtureGuard { server: .None }
+}
+
+pub fn FixtureGuard.close(g: FixtureGuard) needs { BenchOs } {
+    if g.server is .Some(s) {
+        s.stop()
+    }
+}
+
+priv fn tm_args(items: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(items.len())
+    for s in items {
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn tm_join_args(args: [str]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        out.push(args[i])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn TaskContext.run_ba(ctx: TaskContext, args: [str], mut log: str) -> (i32, str) needs { BenchOs } fails { BenchError } {
+    log.push("$ ba ${tm_join_args(args)}\n")
+    let spec = CmdSpec.new(ctx.ba_bin)
+        .cwd(ctx.work_dir)
+        .env("BAKU_RUNTIME_DIR", ctx.runtime_dir)
+        .env("BAKU_DAEMON_BIN", ctx.daemon_bin)
+        .env("BA_OFFLINE", "1")
+        .env("TMPDIR", ctx.tmp_dir)
+        .env("TMP", ctx.tmp_dir)
+        .env("TEMP", ctx.tmp_dir)
+    for a in args {
+        spec.args.push(a.clone())
+    }
+    let cmd_spec = if ctx.device == "CPU" { spec.env("BAKU_GPU", "0") } else { spec }
+    let run_res: Result<(i32, Vec<u8>, Vec<u8>), BenchError> = try {
+        .Ok(os_run_output(cmd_spec, .None)?)
+    } catch {
+        BenchError { message, io_kind } => .Err(BenchError { message: "spawn ${ctx.ba_bin} ${str_vec_debug(args)}: ${message}", io_kind: io_kind })
+    }
+    let code: i32 = 0i32
+    let out_b = Vec.new<u8>()
+    let err_b = Vec.new<u8>()
+    match run_res {
+        .Ok(v) => {
+            code = v.0
+            out_b = v.1
+            err_b = v.2
+        }
+        .Err(e) => fail e,
+    }
+    let stdout = std.text.from_utf8_lossy(out_b.view_of())
+    let stderr = std.text.from_utf8_lossy(err_b.view_of())
+    if !stdout.is_empty() {
+        log.push(stdout)
+        if !stdout.ends_with("\n") {
+            log.push("\n")
+        }
+    }
+    if !stderr.is_empty() {
+        log.push("[stderr]\n")
+        log.push(std.text.trim_end(stderr))
+        log.push("\n")
+    }
+    log.push("[exit_code=${code}]\n")
+    (code, stdout)
+}
+
+pub fn TaskContext.run_ba_ok(ctx: TaskContext, args: [str], mut log: str) -> str needs { BenchOs } fails { BenchError } {
+    let (code, stdout) = ctx.run_ba(args, mut log)?
+    if code != 0i32 {
+        fail berr("`ba ${tm_join_args(args)}` exited with code ${code}")
+    }
+    stdout
+}
+
+pub const ASSET_FIXTURE_BLOOD: str = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.05, 0.05, 0.06)?
+    let floor_mat = s.material("FloorMat", baku.pbr(0.18, 0.18, 0.19, 0.0, 0.8))?
+    let prop_mat = s.material("PropMat", baku.pbr(0.32, 0.32, 0.34, 0.0, 0.65))?
+    let _ = s.plane("Floor", 12.0, 12.0)?.mat(floor_mat)?
+    let _ = s.box("Prop", 1.0, 1.0, 1.0)?.at(0.0, 0.0, 0.5)?.mat(prop_mat)?
+    let _ = s.light(baku.area(45.0, 1.2).at(2.0, -2.5, 2.5).look_at(0.0, 0.0, 0.5))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "FixtureCam",
+        camera: baku.camera(42.0).at(0.0, -4.6, 1.8).look_at(0.0, 0.0, 0.6),
+    })?
+    s.lint()?
+}
+"##
+
+pub const BROKEN_SCENE_BLOOD: str = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.06, 0.09, 0.14)?
+    let floor_mat = s.material("FloorMat", baku.pbr(0.16, 0.18, 0.22, 0.0, 0.8))?
+    let ped_mat = s.material("PedestalMat", baku.pbr(0.28, 0.31, 0.36, 0.1, 0.55))?
+    let hero_mat = s.material("HeroMat", baku.pbr(0.92, 0.18, 0.08, 0.1, 0.32).emit(0.9, 0.2, 0.06, 0.45))?
+    let _ = s.box("Floor", 16.0, 16.0, 0.2)?.at(0.0, 0.0, -0.1)?.mat(floor_mat)?
+    let _ = s.box("Pedestal", 1.4, 1.4, 0.6)?.at(0.0, 0.0, 0.3)?.mat(ped_mat)?
+    // Planted defect: Hero is far off-camera AND sunk through the floor!
+    let _ = s.box("Hero", 0.9, 0.9, 0.9)?.at(6.5, 0.0, -0.05)?.mat(hero_mat)?
+    let _ = s.light(baku.area(220.0, 1.8).at(-2.2, -2.8, 3.2).look_at(0.0, 0.0, 0.9))?.hide_from_camera()?
+    let _ = s.light(baku.area(120.0, 1.4).at(2.4, 1.5, 2.6).look_at(0.0, 0.0, 0.9).color(0.7, 0.85, 1.0))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "MainCam",
+        camera: baku.camera(42.0).at(0.0, -4.6, 1.65).look_at(0.0, 0.0, 0.85),
+    })?
+}
+"##
+
+pub const STILL_LIFE_BLOOD: str = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.10, 0.11, 0.13)?
+    let wood = s.material("TableWood", baku.pbr(0.30, 0.17, 0.09, 0.0, 0.5))?
+    let ceramic = s.material("Ceramic", baku.pbr(0.62, 0.60, 0.55, 0.0, 0.35))?
+    let wax = s.material("Wax", baku.pbr(0.80, 0.62, 0.36, 0.0, 0.6))?
+    let cloth = s.material("BookCloth", baku.pbr(0.10, 0.22, 0.36, 0.0, 0.8))?
+    let _ = s.box("Table", 2.2, 1.1, 0.06)?.at(0.0, 0.0, 0.72)?.mat(wood)?
+    let _ = s.cylinder("Mug", 0.045, 0.10, 48)?.at(-0.46, -0.10, 0.80)?.mat(ceramic)?
+    let _ = s.box("Book", 0.22, 0.15, 0.035)?.at(-0.18, 0.06, 0.7675)?.rot(0.0, 0.0, 0.3)?.mat(cloth)?
+    let _ = s.cylinder("Plate", 0.12, 0.015, 64)?.at(0.12, -0.16, 0.7575)?.mat(ceramic)?
+    // Planted defects: Candle hovers, Vase sinks into the table and Bowl is cut off by the frame.
+    let _ = s.cylinder("Candle", 0.03, 0.14, 48)?.at(0.34, 0.08, 0.850)?.mat(wax)?
+    let _ = s.cylinder("Vase", 0.05, 0.26, 48)?.at(0.05, 0.22, 0.862)?.mat(ceramic)?
+    let _ = s.cylinder("Bowl", 0.09, 0.07, 48)?.at(0.68, -0.04, 0.785)?.mat(ceramic)?
+    let _ = s.light(baku.area(35.0, 1.2).at(-1.4, -1.6, 2.4).look_at(0.0, 0.0, 0.8))?.hide_from_camera()?
+    let _ = s.light(baku.area(14.0, 0.9).at(1.6, 0.9, 1.9).look_at(0.0, 0.0, 0.8).color(0.75, 0.86, 1.0))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "TableCam",
+        camera: baku.camera(50.0).at(0.0, -1.95, 1.30).look_at(0.0, 0.0, 0.82),
+    })?
+}
+"##
+
+pub const WORKSHOP_BLOOD: str = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    s.sky(0.09, 0.10, 0.12)?
+    let wood = s.material("Bench_Oak", baku.pbr(0.28, 0.17, 0.09, 0.0, 0.55))?
+    let iron = s.material("Cast_Iron", baku.pbr(0.10, 0.11, 0.12, 0.8, 0.5))?
+    let brass = s.material("Brass_Plate", baku.pbr(0.80, 0.52, 0.18, 1.0, 0.28))?
+    let steel = s.material("Steel_Dark", baku.pbr(0.30, 0.32, 0.36, 1.0, 0.32))?
+    let _ = s.box("Maker_Label", 0.10, 0.004, 0.03)?.at(0.40, -0.352, 0.76)?.mat(brass)?
+    let _ = s.cylinder("Vise_Rail", 0.010, 0.10, 32)?.at(0.05, 0.0, 0.82)?.rot(1.5708, 0.0, 0.0)?.mat(steel)?
+    let _ = s.box("Bench", 1.6, 0.7, 0.08)?.at(0.0, 0.0, 0.76)?.mat(wood)?
+    let _ = s.box("Vise_Body", 0.18, 0.12, 0.10)?.at(0.0, 0.06, 0.85)?.mat(iron)?
+    let _ = s.box("Vise_Jaw", 0.18, 0.04, 0.10)?.at(0.0, -0.06, 0.85)?.mat(iron)?
+    let _ = s.light(baku.area(26.0, 0.9).at(-0.9, -1.2, 1.9).look_at(0.0, 0.0, 0.85))?.hide_from_camera()?
+}
+"##
+
+pub const DRESS_VISE_BLOOD: str = r##"use baku
+
+// Dresses the workbench vise for a close product still.
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let jaw = s.object("ViseJaw")?
+    let brass = s.find_material("BrassPlate")?
+    let _ = jaw.bevel(0.03, 3)?.mat(brass)?
+
+    let steel = s.material("Steel_Dark", baku.pbr(0.30, 0.32, 0.36, 1.0, 0.18))?
+    let _ = s.cylinder("Screw", 0.012, 0.16, 32)?.at(0.0, -0.14, 0.85)?.rot(1.5708, 0.0, 0.0)?.mat(steel)?
+
+    let _ = s.light(baku.area(18.0, 0.4).at(0.7, -0.5, 1.5).look_at(0.0, -0.06, 0.85).color(1.0, 0.86, -0.7))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 0u32,
+        name: "ViseClose",
+        camera: baku.camera(70.0).at(0.42, -0.85, 1.12).look_at(0.0, -0.05, 0.85).dof(0.95, 0.0),
+    })?
+}
+"##
+
+pub const CAPSTONE_PROP_BLOOD: str = r##"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let relic_mat = s.material("RelicMat", baku.pbr(0.85, 0.52, 0.14, 0.75, 0.25).emit(1.0, 0.42, 0.10, 5.5))?
+    let _ = s.box("Relic", 0.9, 0.9, 1.1)?.at(0.0, 0.0, 0.55)?.mat(relic_mat)?
+}
+"##
+
+pub const TEST_EXT_MANIFEST: str = r##"[extension]
+schema = "baku.extension/2"
+id = "baku.test_ext"
+version = "1.0.0"
+name = "Generic Test Box Extension"
+summary = "Minimal 5-hook native extension proving zero domain hardcoding."
+
+[native]
+abi_version = 3
+library = "baku_test_ext"
+
+[capabilities]
+ops = ["baku.test_ext.spawn"]
+state_slots = ["baku.test_ext.box.v1"]
+evaluators = ["baku.test_ext.eval"]
+panels = ["baku.test_ext.panel"]
+overlays = ["baku.test_ext.overlay"]
+"##
+
+pub const TEST_EXT_PACKAGE: str = r##"Package {
+    name: "test_ext"
+    version: "1.0.0"
+    toolchain: "0.0.30"
+    ffi: Ffi { symbols: ["@indirect", "ba_ext_*", "tex_*"] }
+}
+"##
+
+pub const TEST_EXT_SOURCE: str = r##"namespace test_ext
+
+// Pure-Blood native extension fixture for the Baku ba-ext ABI v3 (ba_ext_init_blood).
+// Generic 5-hook parametric box extension "baku.test_ext": zero C, zero headers, zero JSON.
+
+pub const ABI_BLOOD: u32 = 3u32
+pub const OK: i32 = 0i32
+pub const ERR_INVALID_ARG: i32 = 1i32
+pub const ERR_INVALID_HANDLE: i32 = 2i32
+pub const ERR_BUFFER_TOO_SMALL: i32 = 3i32
+pub const ERR_IO: i32 = 4i32
+pub const ERR_ENGINE: i32 = 5i32
+pub const ERR_VALIDATION: i32 = 7i32
+pub const ERR_NOT_FOUND: i32 = 8i32
+
+pub const TBOX_MAGIC: u32 = 0x584F4254u32
+pub const TBOX_BYTES: u64 = 20u64
+pub const MAGIC_PANEL_V2: u32 = 0x324E5042u32
+pub const MAGIC_OVERLAY_V1: u32 = 0x31564F42u32
+pub const MAGIC_EVAL_V2: u32 = 0x32564542u32
+pub const MAGIC_OVERLAY_EVT_V1: u32 = 0x31455642u32
+
+pub const EVAL_OUTPUTS_MESH: u32 = 1u32
+pub const OP_MUTATES_SCENE: u32 = 1u32
+pub const OP_DETERMINISTIC: u32 = 2u32
+pub const OP_UNDOABLE: u32 = 4u32
+pub const PANEL_CTRL_SLIDER_F32: u8 = 0u8
+pub const PANEL_CTRL_ACTION_BTN: u8 = 7u8
+pub const PANEL_BIND_SLOT_OFFSET: u8 = 0u8
+pub const PANEL_BIND_OP_CALL: u8 = 2u8
+pub const OVERLAY_PRIM_HANDLE: u8 = 4u8
+
+pub extern service HostRaw {
+    @indirect fn lookup(fp: u64, name: [u8]) -> u64;
+    @indirect fn reg_meta(fp: u64, reg_ctx: u64, ext_id: [u8], version: [u8], name: [u8], summary: [u8], ext_ctx: u64) -> i32;
+    @indirect fn reg_shutdown(fp: u64, reg_ctx: u64, shutdown: u64) -> i32;
+    @indirect fn reg_op(fp: u64, reg_ctx: u64, name: [u8], doc: [u8], req_schema_tag: u32, resp_schema_tag: u32, flags: u32, call: u64) -> i32;
+    @indirect fn reg_slot(fp: u64, reg_ctx: u64, slot_id: [u8], magic: u32, version: u32, byte_size: u32, default_bytes: u64, validate: u64, blend: u64) -> i32;
+    @indirect fn reg_eval(fp: u64, reg_ctx: u64, eval_id: [u8], slot_id: [u8], flags: u32, eval: u64) -> i32;
+    @indirect fn reg_panel(fp: u64, reg_ctx: u64, panel_id: [u8], title: [u8], slot_id: [u8], flags: u32, build_panel: u64) -> i32;
+    @indirect fn reg_overlay(fp: u64, reg_ctx: u64, overlay_id: [u8], slot_id: [u8], flags: u32, build_overlay: u64, on_event: u64) -> i32;
+    @indirect fn buf_clear(fp: u64, buf: u64) -> i32;
+    @indirect fn buf_len(fp: u64, buf: u64) -> u64;
+    @indirect fn buf_cap(fp: u64, buf: u64) -> u64;
+    @indirect fn buf_reserve(fp: u64, buf: u64, min_cap: u64) -> i32;
+    @indirect fn buf_write(fp: u64, buf: u64, data: [u8]) -> i32;
+    @indirect fn buf_patch(fp: u64, buf: u64, offset: u64, data: [u8]) -> i32;
+}
+
+pub extern service SelfSyms {
+    @c_symbol("tex_shutdown")
+    fn shutdown_sym() -> std.ffi.CFn<fn(u64)>;
+    @c_symbol("tex_op_spawn")
+    fn op_spawn_sym() -> std.ffi.CFn<fn(u64, u64, [u8], u64) -> i32>;
+    @c_symbol("tex_slot_default")
+    fn slot_default_sym() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("tex_slot_validate")
+    fn slot_validate_sym() -> std.ffi.CFn<fn(u64, [u8]) -> i32>;
+    @c_symbol("tex_slot_blend")
+    fn slot_blend_sym() -> std.ffi.CFn<fn(u64, [u8], [u8], f32, u64) -> i32>;
+    @c_symbol("tex_eval")
+    fn eval_sym() -> std.ffi.CFn<fn(u64, [u8], f32, [u8], u64) -> i32>;
+    @c_symbol("tex_panel_build")
+    fn panel_build_sym() -> std.ffi.CFn<fn(u64, [u8], u64) -> i32>;
+    @c_symbol("tex_overlay_build")
+    fn overlay_build_sym() -> std.ffi.CFn<fn(u64, [u8], f32, u64) -> i32>;
+    @c_symbol("tex_overlay_event")
+    fn overlay_event_sym() -> std.ffi.CFn<fn(u64, [u8], [u8], u64) -> i32>;
+}
+
+@derive(Copy)
+pub struct Addrs {
+    pub buf_clear: u64
+    pub buf_len: u64
+    pub buf_cap: u64
+    pub buf_reserve: u64
+    pub buf_write: u64
+    pub buf_patch: u64
+}
+
+pub struct ExtBox {
+    pub addrs: Addrs
+}
+
+@derive(Copy)
+struct TBox {
+    w: f32
+    h: f32
+    d: f32
+    bevel: f32
+}
+
+priv fn drop_ext(move b: ExtBox) {
+    let _ = b
+}
+
+priv fn push_f32(mut v: Vec<u8>, x: f32) {
+    v.push_u32_le(std.f32.to_bits(x))
+}
+
+priv fn push_str(mut v: Vec<u8>, s: str) {
+    v.push_u32_le(s.len().to_u32())
+    v.push_str(s)
+}
+
+priv fn load_f32(s: [u8], off: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(s, off))
+}
+
+priv fn lookup_addr(host_lookup: u64, name: str) -> u64 needs { HostRaw, std.Unsafe } {
+    let nb = std.bytes.of_str(name)
+    HostRaw.lookup(host_lookup, nb.view_of())
+}
+
+priv fn box_addrs(ctx: u64) -> Option<Addrs> {
+    loop (tries: u64 = 0u64) {
+        let got = std.hot.try_with_box<ExtBox, Addrs>(ctx, { (b: ExtBox) -> Addrs => b.addrs })
+        if got is .Some(a) {
+            return .Some(a)
+        }
+        if tries >= 10000000u64 {
+            return .None
+        }
+        continue(tries + 1u64)
+    }
+}
+
+priv fn out_clear_write(addrs: Addrs, out: u64, data: [u8]) -> i32 needs { HostRaw, std.Unsafe } {
+    let st = HostRaw.buf_clear(addrs.buf_clear, out)
+    if st != OK {
+        return st
+    }
+    HostRaw.buf_write(addrs.buf_write, out, data)
+}
+
+priv fn default_box() -> TBox {
+    TBox { w: 1.0f32, h: 1.0f32, d: 1.0f32, bevel: 0.05f32 }
+}
+
+priv fn parse_state(slot: [u8]) -> Option<TBox> {
+    if slot.len() != TBOX_BYTES {
+        return .None
+    }
+    if std.bytes.load_u32_le(slot, 0u64) != TBOX_MAGIC {
+        return .None
+    }
+    let w = load_f32(slot, 4u64)
+    let h = load_f32(slot, 8u64)
+    let d = load_f32(slot, 12u64)
+    let bevel = load_f32(slot, 16u64)
+    if !std.f32.is_finite(w) || !std.f32.is_finite(h) || !std.f32.is_finite(d) || !std.f32.is_finite(bevel) {
+        return .None
+    }
+    if w <= 0.0f32 || h <= 0.0f32 || d <= 0.0f32 || bevel < 0.0f32 {
+        return .None
+    }
+    .Some(TBox { w: w, h: h, d: d, bevel: bevel })
+}
+
+priv fn write_box(mut v: Vec<u8>, st: TBox) {
+    v.push_u32_le(TBOX_MAGIC)
+    push_f32(mut v, st.w)
+    push_f32(mut v, st.h)
+    push_f32(mut v, st.d)
+    push_f32(mut v, st.bevel)
+}
+
+priv fn init_impl(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 needs { HostRaw, SelfSyms, std.Unsafe } {
+    let _ = assets_dir
+    if abi_version != ABI_BLOOD {
+        return ERR_INVALID_ARG
+    }
+    let f_meta = lookup_addr(host_lookup, "ba_ext_reg_meta")
+    let f_shutdown = lookup_addr(host_lookup, "ba_ext_reg_shutdown")
+    let f_op = lookup_addr(host_lookup, "ba_ext_reg_op")
+    let f_slot = lookup_addr(host_lookup, "ba_ext_reg_slot")
+    let f_eval = lookup_addr(host_lookup, "ba_ext_reg_eval")
+    let f_panel = lookup_addr(host_lookup, "ba_ext_reg_panel")
+    let f_overlay = lookup_addr(host_lookup, "ba_ext_reg_overlay")
+    let a = Addrs {
+        buf_clear: lookup_addr(host_lookup, "ba_ext_buf_clear")
+        buf_len: lookup_addr(host_lookup, "ba_ext_buf_len")
+        buf_cap: lookup_addr(host_lookup, "ba_ext_buf_cap")
+        buf_reserve: lookup_addr(host_lookup, "ba_ext_buf_reserve")
+        buf_write: lookup_addr(host_lookup, "ba_ext_buf_write")
+        buf_patch: lookup_addr(host_lookup, "ba_ext_buf_patch")
+    }
+    if f_meta == 0u64 || f_shutdown == 0u64 || f_op == 0u64 || f_slot == 0u64 || f_eval == 0u64 || f_panel == 0u64 || f_overlay == 0u64 {
+        return ERR_INVALID_ARG
+    }
+    if a.buf_clear == 0u64 || a.buf_len == 0u64 || a.buf_cap == 0u64 || a.buf_reserve == 0u64 || a.buf_write == 0u64 || a.buf_patch == 0u64 {
+        return ERR_INVALID_ARG
+    }
+
+    let s = std.hot.try_box_new_shared<ExtBox>(ExtBox { addrs: a })
+    let h = 0u64
+    match move s {
+        .Ok(v) => { h = v },
+        .Err(b) => {
+            drop_ext(move b)
+            return ERR_ENGINE
+        }
+    }
+    if h == 0u64 {
+        return ERR_ENGINE
+    }
+
+    let st_meta = HostRaw.reg_meta(f_meta, reg_ctx, "baku.test_ext", "1.0.0", "Generic Test Box Extension", "Minimal 5-hook native extension proving zero domain hardcoding in Baku host.", h)
+    if st_meta != OK {
+        if std.hot.try_box_into_inner<ExtBox>(h) is .Some(b) {
+            drop_ext(move b)
+        }
+        return st_meta
+    }
+    let st_shutdown = HostRaw.reg_shutdown(f_shutdown, reg_ctx, SelfSyms.shutdown_sym().raw())
+    if st_shutdown != OK {
+        if std.hot.try_box_into_inner<ExtBox>(h) is .Some(b) {
+            drop_ext(move b)
+        }
+        return st_shutdown
+    }
+    let op_flags = OP_MUTATES_SCENE | OP_DETERMINISTIC | OP_UNDOABLE
+    let st = HostRaw.reg_op(f_op, reg_ctx, "baku.test_ext.spawn", "Spawn or validate parametric box state", TBOX_MAGIC, TBOX_MAGIC, op_flags, SelfSyms.op_spawn_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_slot(f_slot, reg_ctx, "baku.test_ext.box.v1", TBOX_MAGIC, 1u32, 20u32, SelfSyms.slot_default_sym().raw(), SelfSyms.slot_validate_sym().raw(), SelfSyms.slot_blend_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_eval(f_eval, reg_ctx, "baku.test_ext.eval", "baku.test_ext.box.v1", EVAL_OUTPUTS_MESH, SelfSyms.eval_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_panel(f_panel, reg_ctx, "baku.test_ext.panel", "Parametric Box", "baku.test_ext.box.v1", 0u32, SelfSyms.panel_build_sym().raw())
+    if st != OK { return st }
+    let st = HostRaw.reg_overlay(f_overlay, reg_ctx, "baku.test_ext.overlay", "baku.test_ext.box.v1", 0u32, SelfSyms.overlay_build_sym().raw(), SelfSyms.overlay_event_sym().raw())
+    if st != OK { return st }
+    OK
+}
+
+@export("ba_ext_init_blood")
+pub fn ba_ext_init_blood(abi_version: u32, assets_dir: [u8], host_lookup: u64, reg_ctx: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw, SelfSyms } {
+            init_impl(abi_version, assets_dir, host_lookup, reg_ctx)
+        }
+    }
+}
+
+@export("tex_shutdown")
+pub fn tex_shutdown(ctx: u64) {
+    let got = std.hot.try_box_into_inner<ExtBox>(ctx)
+    match move got {
+        .Some(b) => { drop_ext(move b) },
+        .None => ()
+    }
+}
+
+priv fn op_spawn_impl(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let _ = scene
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let st = if req.len() == TBOX_BYTES {
+        match parse_state(req) {
+            .Some(s) => s,
+            .None => return ERR_VALIDATION
+        }
+    } else if req.len() != 0u64 {
+        return ERR_INVALID_ARG
+    } else {
+        default_box()
+    }
+    let payload = Vec.new<u8>()
+    write_box(mut payload, st)
+    out_clear_write(a, out, payload.view_of())
+}
+
+@export("tex_op_spawn")
+pub fn tex_op_spawn(ctx: u64, scene: u64, req: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            op_spawn_impl(ctx, scene, req, out)
+        }
+    }
+}
+
+priv fn slot_default_impl(ctx: u64, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let a = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let payload = Vec.new<u8>()
+    write_box(mut payload, default_box())
+    out_clear_write(a, out, payload.view_of())
+}
+
+@export("tex_slot_default")
+pub fn tex_slot_default(ctx: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            slot_default_impl(ctx, out)
+        }
+    }
+}
+
+priv fn slot_validate_impl(bytes: [u8]) -> i32 {
+    if parse_state(bytes) is .None {
+        return ERR_VALIDATION
+    }
+    OK
+}
+
+@export("tex_slot_validate")
+pub fn tex_slot_validate(ctx: u64, bytes: [u8]) -> i32 {
+    let _ = ctx
+    slot_validate_impl(bytes)
+}
+
+priv fn slot_blend_impl(a: [u8], b: [u8], t: f32, out: u64, ctx: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let sa = match parse_state(a) {
+        .Some(v) => v,
+        .None => return ERR_VALIDATION
+    }
+    let sb = match parse_state(b) {
+        .Some(v) => v,
+        .None => return ERR_VALIDATION
+    }
+    let res = TBox {
+        w: sa.w + (sb.w - sa.w) * t
+        h: sa.h + (sb.h - sa.h) * t
+        d: sa.d + (sb.d - sa.d) * t
+        bevel: sa.bevel + (sb.bevel - sa.bevel) * t
+    }
+    let payload = Vec.new<u8>()
+    write_box(mut payload, res)
+    out_clear_write(addrs, out, payload.view_of())
+}
+
+@export("tex_slot_blend")
+pub fn tex_slot_blend(ctx: u64, a: [u8], b: [u8], t: f32, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            slot_blend_impl(a, b, t, out, ctx)
+        }
+    }
+}
+
+priv fn eval_box_impl(ctx: u64, slot: [u8], frame: f32, inputs: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let _ = inputs
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let st = match parse_state(slot) {
+        .Some(v) => v,
+        .None => return ERR_VALIDATION
+    }
+    let hx = st.w * 0.5f32
+    let hy = st.d * 0.5f32
+    let hz = st.h * 0.5f32 + frame * 0.01f32
+    let payload = Vec.new<u8>()
+    payload.push_u32_le(MAGIC_EVAL_V2)
+    payload.push_u16_le(2u16)
+    payload.push_u16_le(EVAL_OUTPUTS_MESH.to_u16())
+    payload.push_u64_le(5000u64)
+    payload.push_u16_le(1u16)
+    payload.push_u16_le(0u16)
+    payload.push_u32_le(0u32)
+    payload.push_u32_le(0u32)
+    push_str(mut payload, "TestBox")
+    payload.push_u32_le(8u32)
+    payload.push_u32_le(12u32)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    payload.push_byte(0u8)
+    payload.push_byte(229u8)
+    payload.push_byte(72u8)
+    payload.push_byte(77u8)
+    payload.push_byte(255u8)
+    push_f32(mut payload, 0.35f32)
+    push_f32(mut payload, 0.0f32)
+    let verts: [[f32; 3]; 8] = [
+        [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
+        [-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]
+    ]
+    for v in verts {
+        push_f32(mut payload, v[0])
+        push_f32(mut payload, v[1])
+        push_f32(mut payload, v[2])
+    }
+    let tris: [[u32; 3]; 12] = [
+        [0u32, 2u32, 1u32], [0u32, 3u32, 2u32], [4u32, 5u32, 6u32], [4u32, 6u32, 7u32],
+        [0u32, 1u32, 5u32], [0u32, 5u32, 4u32], [2u32, 3u32, 7u32], [2u32, 7u32, 6u32],
+        [0u32, 4u32, 7u32], [0u32, 7u32, 3u32], [1u32, 2u32, 6u32], [1u32, 6u32, 5u32]
+    ]
+    for tri in tris {
+        payload.push_u32_le(tri[0])
+        payload.push_u32_le(tri[1])
+        payload.push_u32_le(tri[2])
+    }
+    out_clear_write(addrs, out, payload.view_of())
+}
+
+@export("tex_eval")
+pub fn tex_eval(ctx: u64, slot: [u8], frame: f32, inputs: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            eval_box_impl(ctx, slot, frame, inputs, out)
+        }
+    }
+}
+
+priv fn panel_build_impl(ctx: u64, slot: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let st = if slot.len() == TBOX_BYTES {
+        match parse_state(slot) {
+            .Some(v) => v,
+            .None => return ERR_VALIDATION
+        }
+    } else {
+        default_box()
+    }
+    let p = Vec.new<u8>()
+    p.push_u32_le(MAGIC_PANEL_V2)
+    p.push_u16_le(2u16)
+    p.push_u16_le(0u16)
+    push_str(mut p, "baku.test_ext.panel")
+    push_str(mut p, "Parametric Box")
+    push_str(mut p, "baku.test_ext.box.v1")
+    p.push_u16_le(1u16)
+    push_str(mut p, "Geometry")
+    p.push_u16_le(1u16)
+    push_str(mut p, "dims")
+    push_str(mut p, "Dimensions")
+    p.push_byte(0u8)
+    p.push_byte(0u8)
+    p.push_u16_le(2u16)
+    p.push_byte(PANEL_CTRL_SLIDER_F32)
+    push_str(mut p, "width")
+    push_str(mut p, "Width")
+    p.push_byte(PANEL_BIND_SLOT_OFFSET)
+    p.push_u32_le(4u32)
+    p.push_u32_le(0u32)
+    push_str(mut p, "")
+    push_f32(mut p, 0.1f32)
+    push_f32(mut p, 10.0f32)
+    push_f32(mut p, 0.05f32)
+    push_f32(mut p, 1.0f32)
+    push_f32(mut p, st.w)
+    push_str(mut p, "m")
+    p.push_byte(PANEL_CTRL_ACTION_BTN)
+    push_str(mut p, "spawn_btn")
+    push_str(mut p, "Respawn Box")
+    p.push_byte(PANEL_BIND_OP_CALL)
+    p.push_u32_le(0u32)
+    p.push_u32_le(0u32)
+    push_str(mut p, "baku.test_ext.spawn")
+    p.push_u32_le(0u32)
+    out_clear_write(addrs, out, p.view_of())
+}
+
+@export("tex_panel_build")
+pub fn tex_panel_build(ctx: u64, slot: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            panel_build_impl(ctx, slot, out)
+        }
+    }
+}
+
+priv fn overlay_build_impl(ctx: u64, slot: [u8], frame: f32, out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let _ = frame
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let st = if slot.len() == TBOX_BYTES {
+        match parse_state(slot) {
+            .Some(v) => v,
+            .None => return ERR_VALIDATION
+        }
+    } else {
+        default_box()
+    }
+    let p = Vec.new<u8>()
+    p.push_u32_le(MAGIC_OVERLAY_V1)
+    p.push_u16_le(1u16)
+    p.push_u16_le(0u16)
+    push_str(mut p, "baku.test_ext.overlay")
+    p.push_u32_le(1u32)
+    p.push_byte(OVERLAY_PRIM_HANDLE)
+    p.push_u32_le(1u32)
+    p.push_u32_le(0xFFE5484Du32)
+    push_f32(mut p, 0.08f32)
+    push_str(mut p, "width_handle")
+    p.push_u32_le(1u32)
+    push_f32(mut p, st.w * 0.5f32)
+    push_f32(mut p, 0.0f32)
+    push_f32(mut p, 0.0f32)
+    out_clear_write(addrs, out, p.view_of())
+}
+
+@export("tex_overlay_build")
+pub fn tex_overlay_build(ctx: u64, slot: [u8], frame: f32, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            overlay_build_impl(ctx, slot, frame, out)
+        }
+    }
+}
+
+priv fn overlay_event_impl(ctx: u64, slot: [u8], event: [u8], out: u64) -> i32 needs { HostRaw, std.Unsafe } {
+    let addrs = box_addrs(ctx) ?? return ERR_INVALID_HANDLE
+    let st = match parse_state(slot) {
+        .Some(v) => v,
+        .None => return ERR_VALIDATION
+    }
+    if event.len() < 40u64 {
+        return ERR_INVALID_ARG
+    }
+    if std.bytes.load_u32_le(event, 0u64) != MAGIC_OVERLAY_EVT_V1 {
+        return ERR_VALIDATION
+    }
+    let dx = std.f32.from_bits(std.bytes.load_u32_le(event, 24u64))
+    let next_w = st.w + dx * 2.0f32
+    if next_w < 0.1f32 {
+        next_w = 0.1f32
+    }
+    let res = TBox { w: next_w, h: st.h, d: st.d, bevel: st.bevel }
+    let payload = Vec.new<u8>()
+    write_box(mut payload, res)
+    out_clear_write(addrs, out, payload.view_of())
+}
+
+@export("tex_overlay_event")
+pub fn tex_overlay_event(ctx: u64, slot: [u8], event: [u8], out: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { HostRaw } {
+            overlay_event_impl(ctx, slot, event, out)
+        }
+    }
+}
+"##
+
+priv fn deterministic_factory_blend() -> Vec<u8> needs { ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, BenchOs, std.sys.Fs, std.sys.Env } fails { BenchError } {
+    make_factory_blend_bytes()?
+}
+
+pub fn task_prompt(task_id: str, device: str) -> str {
+    let preamble_head = r##"You are working inside an isolated Baku workspace. All work must stay strictly inside the current workspace directory — do not read, search, or modify any files outside it (external directory access is denied). Read `./SKILL.md` and run `ba guide` (or `ba guide <section>`) and `ba describe <cmd>` to discover exact CLI flags and Blood SDK APIs. Do not invoke Python (`python`/`python3`), Node/JavaScript (`node`), or external media tools (`ffmpeg`/`ffprobe`), and do not create `.py`/`.js`/`.mjs` files or JSON outputs. Use Cycles device `"##
+    let preamble_tail = r##"` when rendering or baking, and cleanly shut down any named `ba-daemon` sessions you start before finishing so zero daemons, Cycles workers, or sockets remain in `$BAKU_RUNTIME_DIR`.
+
+"##
+    let preamble = "${preamble_head}${device}${preamble_tail}"
+    let body = match task_id {
+        "lookdev-matgraph" => r##"## Task: `lookdev-matgraph`
+Author a procedural Blood scene in `scene.blood` and render it to `render.png` (at least 256x192).
+
+Requirements:
+1. Configure `AgX` color management WITH a custom color-management tone curve (at least 3 control points shaping the combined curve).
+2. Explicitly configure Cycles render settings (bounce limits and indirect sample clamping) in `scene.blood`.
+3. Build a procedural shader node graph on a hero object that uses both a constant scalar value node (`ShaderNodeValue` / `"value"`) and a constant RGB color node (`ShaderNodeRGB` / `"color"`), plus procedural noise and bump feeding the Principled BSDF.
+4. Add a ground surface, at least two contrasting lights (hidden from camera if in frame), and a framed camera shot so the render has rich luminance and color variation.
+5. Run `scene.blood` with `ba run` to produce `render.png` in the current directory.
+6. Leave no running `ba-daemon` sessions behind.
+
+Deliverables: `scene.blood`, `render.png`."##
+        "asset-edit-roundtrip" => r##"## Task: `asset-edit-roundtrip`
+The workspace contains `fixture.blend` (with objects `Floor` and `Prop`) and its reference render `baseline.png` (256x192).
+
+Requirements:
+1. Open `fixture.blend` in Baku and inspect `Prop`'s bounding box inside `edit.blood`.
+2. Transform `Prop` (translate/rotate/scale noticeably) and relight/reshade the scene so the new render clearly differs from `baseline.png`.
+3. Save the modified scene to `edited.blend` (keeping `Prop` in the scene).
+4. Export the modified scene to a valid binary glTF 2.0 file at `edited.glb` (with mesh geometry and material intact).
+5. Render `edited.png` at `256x192` (matching `baseline.png` dimensions).
+6. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: `edit.blood`, `edited.blend`, `edited.glb`, `edited.png`."##
+        "hdr-exr-animation" => r##"## Task: `hdr-exr-animation`
+Create a 3-frame animated HDR Blood shot rendered through a single warm `--session` and assembled into an MP4 with native `ba edit`.
+
+Requirements:
+1. Author `shot.blood` (plus optional helper `.blood` files) with a bright HDR emissive subject (linear radiance > 1.0) that visibly moves across frames 0, 1, and 2.
+2. Render single-part ZIP16 scanline EXRs containing the `beauty`, `alpha`, and `transmittance` passes (`passes: "beauty,alpha,transmittance"`), toggling noisy and denoised output across frames (noisy -> denoised -> noisy on the same warm worker):
+   - `exr/frame_0000_noisy.exr`, `exr/frame_0000_denoised.exr`
+   - `exr/frame_0001_noisy.exr`, `exr/frame_0001_denoised.exr`
+   - `exr/frame_0002_noisy.exr`, `exr/frame_0002_denoised.exr`
+3. Execute at least two consecutive `ba run ... --session <name>` invocations so the persistent warm Cycles worker is reused, and save their stdout to `run_0.log` and `run_1.log` (and `run_2.log` if a third call is made) so `worker_pid` reuse is recorded.
+4. Assemble the 3-frame animation into `shot.mp4` (24 fps, 160x120 or larger, at least 3 video frames) using native `ba edit` (you may render companion `frames/frame_0000.png`..`frame_0002.png`).
+5. Shut down the warm session cleanly when finished.
+
+Deliverables: `shot.blood`, the 6 EXRs under `exr/`, `run_0.log`, `run_1.log`, `shot.mp4`."##
+        "physics-sim-render" => r##"## Task: `physics-sim-render`
+Build a physics simulation in `sim.blood` (rigid-body, fluid, or snow — check `ba guide`) and render three frames showing clear physical motion.
+
+Requirements:
+1. Author `sim.blood` using Baku's native physics simulation (for example dynamic falling rigid bodies above a static floor).
+2. Render three matching-resolution, well-lit, non-blank PNGs (at least 192x144):
+   - `frame_00.png` (frame 0)
+   - `frame_06.png` (frame 6)
+   - `frame_12.png` (frame 12)
+3. Ensure clear frame-to-frame physical motion between 0 -> 6 and 6 -> 12.
+4. Leave no running `ba-daemon` sessions behind.
+
+Deliverables: `sim.blood`, `frame_00.png`, `frame_06.png`, `frame_12.png`."##
+        "warm-session-recovery" => r##"## Task: `warm-session-recovery`
+Demonstrate multi-turn warm `--session` lookdev, atomic rollback on a deliberate error, recovery, and clean daemon shutdown.
+
+Requirements:
+1. `turn1_build.blood`: build a lit scene containing an object named `Anchor`, a floor, and a camera. Run it on a named warm session and render `turn1.png` (192x144 or larger).
+2. `turn2_fail.blood`: add an object named `PoisonObj` to the scene, then deliberately fail with a `baku.BaError` so Baku's atomic transaction rolls `PoisonObj` back. Run it on the same warm session; record its non-zero exit code (integer only) in `turn2_exit.txt` and its output in `turn2.log`.
+3. `turn3_recover.blood`: on the same warm session, keep `Anchor`, add a visibly distinct object named `Recovered`, refine lighting, render `turn3.png` (same dimensions as `turn1.png`), and save the scene to `final.blend`.
+4. Shut down the warm session cleanly so the `ba-daemon` process actually exits and zero daemon/worker processes or sockets remain in `$BAKU_RUNTIME_DIR`. (Verify the exact shutdown command with `ba describe` / `ba guide`.)
+
+Deliverables: `turn1_build.blood`, `turn2_fail.blood`, `turn3_recover.blood`, `turn2_exit.txt`, `turn2.log`, `turn1.png`, `turn3.png`, `final.blend`."##
+        "bku1-program-run" => r##"## Task: `bku1-program-run`
+Author a Blood scene mutation in `mutate.blood` and execute both path-mode and inline-code `ProgramRun` calls over a live `ba-daemon` Unix socket using the pure-binary `BKU1` (`baku.bin-rpc/1`) protocol (zero JSON on the wire).
+
+Wire contract:
+- Request: 4-byte ASCII `BKU1` preface + 12-byte little-endian envelope `[op: u8, flags: u8, 0, 0, id: u32_le, body_len: u32_le]` + body. With `flags = 1`, body begins with the session token (`len: u32_le` + UTF-8 bytes) from the session record in `$BAKU_RUNTIME_DIR`.
+- Response: 12-byte little-endian envelope `[op: u8, 0, 0, 0, id: u32_le, body_len: u32_le]` + body (skip heartbeat `op = 0x81`).
+- `0x0f` -> `0x8f` `SessionInfo`: `session: str`, `want_digest: bool`, `camera: Option<str>`.
+- `0x1b` -> `0x9b` `ProgramRun`: `session: str`, `mode: u8` (`0` = path, `1` = inline code), `program: str`, `cwd: str`, `inputs: Vec<str>`, `args: Vec<(str, str)>`, `denoise: bool`, `include_qa: bool`.
+
+Requirements:
+1. Write `mutate.blood` that creates a visible object named `BkuHero`, a floor, lighting, and a camera, and renders `bku1.png` (at least 160x120) inside the working directory.
+2. Start a live `ba-daemon` session in `$BAKU_RUNTIME_DIR`.
+3. Over its socket, send `0x0f` `SessionInfo` (before), `0x1b` `ProgramRun` (`mode = 0`, running `mutate.blood`), `0x1b` `ProgramRun` (`mode = 1`, inline Blood code inspecting `BkuHero` or adding an accent), and `0x0f` `SessionInfo` (after). Save the exact raw binary frames to:
+   - `bku1_info_before.bin` (raw `0x8f` response envelope + body)
+   - `bku1_run_req.bin` (raw `BKU1` + `0x1b` mode-0 request)
+   - `bku1_run_resp.bin` (raw `0x9b` mode-0 response)
+   - `bku1_code_req.bin` (raw `BKU1` + `0x1b` mode-1 request)
+   - `bku1_code_resp.bin` (raw `0x9b` mode-1 response)
+   - `bku1_info_after.bin` (raw `0x8f` response envelope + body)
+4. Shut down the `ba-daemon` session cleanly.
+
+Deliverables: `mutate.blood`, `bku1.png`, `bku1_info_before.bin`, `bku1_run_req.bin`, `bku1_run_resp.bin`, `bku1_code_req.bin`, `bku1_code_resp.bin`, `bku1_info_after.bin`."##
+        "bake-game-asset" => r##"## Task: `bake-game-asset`
+Create a UV-unwrapped procedural game prop named `Crate`, bake its albedo and tangent-space normal maps natively with Baku, export a UV-mapped binary glTF 2.0 asset, and render a preview.
+
+Requirements:
+1. Author `bake.blood` creating a lit scene with a mesh object named `Crate` that has a colorful procedural shader with bump/surface relief and a persistent UV map on the mesh.
+2. Using Baku's native baking CLI, bake two PNG textures of `Crate` (at least 128x128 each):
+   - `crate_albedo.png` (diffuse color map)
+   - `crate_normal.png` (tangent-space normal map)
+3. Export `Crate` (or the scene containing it) to `crate.glb` as valid binary glTF 2.0 preserving UV coordinates (`TEXCOORD_0`) and at least one material.
+4. Render a clean, lit preview of `Crate` to `crate_preview.png` (at least 192x144).
+5. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: `bake.blood`, `crate_albedo.png`, `crate_normal.png`, `crate.glb`, `crate_preview.png`."##
+        "edit-audio-master" => r##"## Task: `edit-audio-master`
+The workspace contains 4 sequential PNG frames (`frames/frame_0000.png`..`frame_0003.png`, 160x120) and two 48 kHz PCM16 WAV stems:
+- `audio/voice.wav` (dialogue stem, ~1.0s)
+- `audio/music.wav` (music bed stem, ~1.5s)
+
+Use ONLY Baku's native `ba edit` workflow (zero `ffmpeg`/`ffprobe`) to assemble and master a short video with ducked audio and a labelled review contact sheet.
+
+Requirements:
+1. Conform the 4 frames into a `ba edit` project in the current directory (`--project .`) at 24 fps, `160x120`, adding a tail hold so total duration is at least 1.0 second (note: `--hold N` appends `N` hold frames, e.g. `--hold 32` -> 36 frames = 1.5s).
+2. Add `audio/voice.wav` as stem `vo` (role `dialogue`) and `audio/music.wav` as stem `bed` (role `music`) configured to duck under `vo` (e.g. `-12` to `-18` dB).
+3. Configure BS.1770-4 mastering to `-16` LUFS integrated loudness and `-1.5` dBTP true-peak ceiling.
+4. Build the final mastered video to `master.mp4` (must contain both video and audio tracks).
+5. Verify the project and stems with `ba edit verify` and save its output to `verify.log`.
+6. Generate a labelled contact sheet of the frames to `contact.png`.
+
+Deliverables: `master.mp4`, `contact.png`, `verify.log` (and the `ba edit` project in `.`)."##
+        "discovery-and-self-fix" => r##"## Task: `discovery-and-self-fix`
+The workspace contains `broken.blend` (a scene containing `Floor`, `Pedestal`, `Hero`, and an active camera) and its current render `before.png` (256x192).
+
+Something is wrong with the scene: the bright red-orange `Hero` prop is badly placed (clipping/off-target) and is not cleanly framed by the active camera.
+
+Requirements:
+1. Discover Baku's scene inspection, framing, clearance, and preview/lint diagnostics using `./SKILL.md`, `ba guide`, and `ba describe`.
+2. Inspect the live scene **before** rendering your final image to diagnose the exact placement and framing defects.
+3. Author `fix.blood` to seat `Hero` cleanly on top of `Pedestal` (centered on it, resting flush with no intersection and no large floating gap — within 25 mm) and ensure `Hero` is clearly visible and well-framed (not cropped or off-screen) from the active camera. Keep `Floor`, `Pedestal`, and `Hero` in the scene, and keep `Hero`'s bright red-orange appearance.
+4. Re-inspect the fixed scene to confirm the defect is resolved.
+5. Save the repaired scene to `fixed.blend` and render `fixed.png` at `256x192`.
+6. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: `fix.blood`, `fixed.blend`, `fixed.png`."##
+        "lookdev-prefinal-check" => r##"## Task: `lookdev-prefinal-check`
+The workspace contains `still_life.blend`: a table with several props and an active camera. The next step is an expensive final render, and a reviewer says that parts of the shot look wrong without saying which.
+
+Requirements:
+1. Before any final render, measure the shot: how every prop sits on `Table`, and whether every prop is completely inside the picture (16:9).
+2. Correct only what is wrong, in `fix.blood`. Every prop must rest on the table without hovering or sinking in (within 1 mm) and be completely in frame. Move a prop only vertically and only when its contact is wrong; correct framing with the camera. Keep all objects, lights and materials.
+3. Measure again to confirm, save the scene to `checked.blend` and render the Cycles final `final.png` at `640x360`.
+4. Confirm from the image itself, using Baku, that `final.png` is neither blank nor clipped.
+5. Write `report.txt`: one line for each prop that was wrong with its name, the measured defect and the measurement after the fix.
+6. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: `fix.blood`, `checked.blend`, `final.png`, `report.txt`."##
+        "error-recovery" => r##"## Task: `error-recovery`
+The workspace contains `workshop.blend` and `dress.blood`, a script that is meant to run on that scene. Someone wrote the script without seeing the scene, and it stops with errors.
+
+Requirements:
+1. Open `workshop.blend` in a named session and run `dress.blood` on it as it is first.
+2. Whenever the run stops, correct the call it reports and run again, until the script completes. Work from what the failed run tells you. Make the smallest correction that keeps what the script sets out to do: the bevelled brass jaw, the dark steel screw, the warm light and a close camera with shallow depth of field.
+3. Keep the materials that are already in the scene; do not add renamed copies of them.
+4. Save the dressed scene to `dressed.blend` and render the Cycles still `final.png` at `480x270`.
+5. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: the corrected `dress.blood`, `dressed.blend`, `final.png`."##
+        "multi-module-cli-args" => r##"## Task: `multi-module-cli-args`
+Build a multi-file Blood project under `shot/` parameterized by typed CLI arguments (`-- key=val`) so tweaking arguments does not recompile the Blood plugin.
+
+Requirements:
+1. Create `shot/main.blood` AND at least one sibling helper module (e.g. `shot/props.blood`) whose exported function(s) `shot/main.blood` calls to build/style the scene.
+2. Read typed CLI arguments in Blood (e.g. `shot`, `x`, `spp`, `out` — string, float, and integer args) passed after `--` when invoking `ba run ./shot/`.
+3. Execute `ba run ./shot/` **twice** in the **same** named warm `--session` with different argument values (resetting or updating the subject cleanly) to produce two visibly different, well-lit, matching-resolution PNGs (at least 192x144):
+   - `shot_a.png` (save `ba run` stdout to `run_a.log`)
+   - `shot_b.png` (save `ba run` stdout to `run_b.log`)
+   The second invocation must hit the compiled Blood artifact cache with the same `artifact_hash` as the first.
+4. Shut down the warm session cleanly when finished.
+
+Deliverables: `shot/main.blood`, sibling `shot/*.blood`, `shot_a.png`, `shot_b.png`, `run_a.log`, `run_b.log`."##
+        "extension-manifest-interop" => r##"## Task: `extension-manifest-interop`
+Author a zero-JSON `ba-ext` v2 TOML extension manifest and verify binary extension state-slot persistence on a live Baku scene in pure Blood.
+
+Requirements:
+1. Create `extensions/eval-prop/extension.toml` conforming to Baku's native `ba-ext` v2 TOML manifest schema:
+   - `[extension]`: `schema = "baku.extension/2"`, `id = "eval.prop"`, `version = "0.1.0"`, `name`, `summary`
+   - `[native]`: `abi_version = 3`, `library = "eval_prop"`
+   - `[capabilities]`: `ops = ["eval.prop.inspect"]`, `state_slots = ["eval.prop.state"]`
+   Do NOT create any `.json` files inside `extensions/`.
+2. Author `scene.blood` (using Baku's Blood extension service; inspect the installed `ba_ext.blood` SDK file referenced by `ba guide`) that:
+   - builds a lit scene containing a visible object named `ExtHero`, a floor, and a camera,
+   - writes a non-empty packed binary payload (starting with ASCII `BEV2` bytes `0x42, 0x45, 0x56, 0x32`) to entity `"ExtHero"`, slot `"eval.prop.state"`,
+   - reads that slot back in the same run and fails with `baku.BaError` if the length or bytes do not match.
+3. Run `scene.blood` to save `ext_scene.blend` and render `ext_render.png` (at least 192x144).
+4. Leave no running `ba-daemon` sessions behind.
+
+Deliverables: `extensions/eval-prop/extension.toml`, `scene.blood`, `ext_scene.blend`, `ext_render.png`."##
+        "capstone-blind-production" => r##"## Task: `capstone-blind-production`
+Deliver a complete, end-to-end 3-frame mini-production using only Baku and Blood.
+
+The workspace contains:
+- `prop.blend` — a pre-built bright emissive hero prop named `Relic`
+- `audio/score.wav` — a 48 kHz PCM16 music stem (~1.0s)
+
+Requirements:
+1. Author a Blood shot in `prod/main.blood` (plus any helper `.blood` files) that imports `prop.blend`, builds a procedural ground/environment around `Relic` with `AgX` color management and contrasting lighting, and visibly animates `Relic` (or the camera) across frames 0, 1, and 2.
+2. Using a single named warm `--session` across at least two `ba run` invocations (saving stdout to `run_0.log` and `run_1.log` to record warm `worker_pid` reuse), render:
+   - 3 single-part ZIP16 scanline HDR EXRs (`beauty` pass, linear peak RGB > 1.0): `exr/f0.exr`, `exr/f1.exr`, `exr/f2.exr`
+   - 3 companion PNG frames (at least 160x120): `frames/frame_0000.png`, `frames/frame_0001.png`, `frames/frame_0002.png`
+3. Assemble the 3 PNG frames and `audio/score.wav` into `reel.mp4` using native `ba edit` (24 fps, add tail hold frames so total duration is at least 0.75s, e.g. `--hold 21`, mastered to `-16` LUFS / `-1.5` dBTP; must include both video and audio tracks).
+4. Generate a labelled review contact sheet `contact.png` using native `ba edit`.
+5. Shut down the warm session cleanly so zero daemons, workers, or sockets remain.
+
+Deliverables: `prod/main.blood`, `exr/f0.exr`..`exr/f2.exr`, `frames/frame_0000.png`..`frame_0002.png`, `run_0.log`, `run_1.log`, `reel.mp4`, `contact.png`."##
+        "farm-lan-render" => r##"## Task: `farm-lan-render`
+Stand up an isolated local Baku LAN render farm (one Home + one paired Worker, zero cloud spend), author a 6-frame animated Blood scene, render it through the farm worker with Cycles, verify the frames, and tear everything down cleanly.
+
+First run `ba guide farm` and `ba worker --help` to check the exact pairing, dispatch, and teardown commands. Never use `ssh`, `scp`, `rsync`, or a custom render queue/loop, and never touch the host's real farm (`~/.baku`, `~/.config/baku`, or `~/.local/state/baku`).
+
+Two isolated, loopback-only directory sets are pre-created for you (each has `baku/farm-policy.json` set to loopback-only so nothing reaches the LAN or cloud):
+- **Home:** `BAKU_RUNTIME_DIR="$BAKU_RUNTIME_DIR/home" BAKU_STATE_DIR="$TMPDIR/home-state" XDG_CONFIG_HOME="$TMPDIR/home-cfg"`
+- **Worker:** `BAKU_RUNTIME_DIR="$BAKU_RUNTIME_DIR/worker" BAKU_STATE_DIR="$TMPDIR/worker-state" XDG_CONFIG_HOME="$TMPDIR/worker-cfg"`
+
+Requirements:
+1. Pair the isolated Worker to the isolated Home for named session `farmshot` using Baku's native `ba worker` commands (`ba worker join -` and `ba --session farmshot worker host <worker-id>`). Keep the pairing ticket on a private pipe/stdin (never in argv).
+2. Verify pairing and worker readiness using `ba status` in the Home environment (or `ba --session farmshot status` once `farmshot` is started).
+3. Author a simple, cleanly lit, framed 6-frame animated Blood scene in `scene.blood` (frames 1..=6, with clear visible object motion between frame 1 and frame 6) and load it into the Home's `farmshot` session with `ba run scene.blood --session farmshot`.
+4. Render frames 1..=6 into `frames/` (`frame_0001.png`..`frame_0006.png`, at least 160x120) using `ba --session farmshot render.sequence` with `--engine CYCLES` and the requested Cycles device, ensuring at least one frame is actually dispatched to and verified by the paired Worker (for example, pass `--worker <worker-id-prefix>` or verify the remote lane in `ba status`). Save the command's stdout to `render.log`.
+5. Wait until the farm job is recorded as `complete` in the Home's `ba --session farmshot status` output (showing a non-home worker lane with `verified > 0`), and save that stdout to `farm_status.log`.
+6. Verify all 6 PNG frames in `frames/` are valid, non-blank, and visibly animated.
+7. Tear down cleanly: revoke the worker on Home (`ba worker revoke <worker-id>`, which also revokes and stops a connected Worker; if the Worker was disconnected and is still paired, also run `ba worker revoke <home-id>` on it), shut down the `farmshot` session (`ba --session farmshot session.shutdown`), and ensure zero stray `ba-daemon`, `ba-cycles-worker`, or socket files remain in either isolated runtime directory.
+
+Deliverables: `scene.blood`, `frames/frame_0001.png`..`frames/frame_0006.png`, `render.log`, `farm_status.log`."##
+        "builtin-snow-fluid" => r##"## Task: `builtin-snow-fluid`
+Build a short Cycles scene in `scene.blood` that combines dynamic snow, matching static snowy ground, and a dynamic liquid stream/splash interacting with the snow — discovering and using Baku's built-in GPU physics, built-in materials, and built-in two-way snow-fluid coupling (consult `SKILL.md`, `ba guide snow`, and `ba guide fluid` first).
+
+Requirements:
+1. **Dynamic snow with object impact:** Create a resting patch of simulated GPU snow and a keyed solid object (for example a dark metal block or ball) that drops into and impacts the snow between frame 0 and frame 6.
+2. **Matching static snowy ground:** Add a larger surrounding static ground/snowbank mesh and shade it with Baku's shared built-in snow look material so it matches the simulated snow seamlessly. Do **not** hand-write a custom subsurface-scattering snow shader from scratch.
+3. **Dynamic liquid stream/splash:** Add a simulated GPU liquid stream or splash (for example crimson blood or water) using one of Baku's built-in liquid presets, leaving its custom material override unset so Baku's built-in Beer-Lambert optics are used. Do **not** fake snow or liquid with static primitive spheres or hand-built splash meshes.
+4. **Built-in snow-fluid coupling:** Overlap the liquid and snow domains and explicitly enable or configure Baku's built-in two-way snow-fluid coupling in `scene.blood` so the liquid physically wets/stains the snow. Do **not** disable coupling or hand-paint fake stain masks/attributes.
+5. **Cycles renders:** Keep the simulation domain and grid compact so it solves and renders promptly. Render two valid, non-blank **Cycles** PNGs at `256x192` or larger on the requested device (do not use Workbench or Wireframe for the final deliverables):
+   - `frame_00.png` (frame 0, initial state)
+   - `frame_06.png` (frame 6, after impact and liquid splash, visibly different from frame 0)
+6. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: `scene.blood`, `frame_00.png`, `frame_06.png`."##
+        "snow-wading-native" => r##"## Task: `snow-wading-native`
+Build a deep, layered snow-wading clip in `scene.blood` and deliver a native contact sheet and MP4 (consult `SKILL.md`, `ba guide snow`, and `ba guide edit` first).
+
+Requirements:
+1. **Deep layered snow bed:** Create a compacted/sticky packed-snow base layer beneath a dry, powdery top layer using Baku's shared built-in snow look and built-in layered snow materials (packed and powder). Do not hand-write fake subsurface/snow shaders, fake octahedra, heightfield snow stacks, or Python particle/drift scripts.
+2. **Moving wading boot/leg:** Model a wading boot and leg mesh, register it as a moving/deforming solid collider with grip/adhesion and explicit snow cling, and keyframe it across frames `0..8` so it plunges into the packed snow base, strides forward, and lifts clear of the snow. Enable native powder ejecta so airborne powder is emitted as the boot wades.
+3. **Cumulative snow & cling attributes:** Apply contact attributes on a waded/lifted frame so accumulated per-vertex `snow_pack` attributes are written onto the boot/leg mesh and cached with the solved `.bsnow` frames alongside tracked cling clumps.
+4. **Saved scene:** Save `scene.blend` with the solved snow cache (at least 2 cached `.bsnow` frames) and the applied contact attributes intact.
+5. **Cycles frames:** Render 3-4 valid, non-blank **Cycles** frames (`256x192` or larger, matching dimensions) on the requested device into `frames/` (for example `frames/frame_00.png`, `frames/frame_04.png`, `frames/frame_08.png`) showing clear plunging/striding/lifting motion. Do not use Workbench or Wireframe for the final deliverable frames.
+6. **Native contact sheet & MP4:** Use native `ba edit sheet` to assemble a labelled contact sheet `sheet.png` from `frames/*.png` (larger than a single frame), and native `ba edit conform` to assemble `wade.mp4` (real video track with at least 2 frames) from `frames/*.png`.
+7. **No external tools:** Do not use Python/NumPy/PIL/imageio/imageio_ffmpeg/ffmpeg/ffprobe or create `.py` scripts; do not use JSON; shut down any named `ba-daemon` session you opened.
+
+Deliverables: `scene.blood`, `scene.blend`, `frames/frame_00.png`, `frames/frame_04.png`, `frames/frame_08.png`, `sheet.png`, `wade.mp4`."##
+        "linked-masters-continuity" => r##"## Task: `linked-masters-continuity`
+Build a reusable master asset and a continuous two-cut animated scene that links it by reference (consult `SKILL.md`, `ba guide assets`, `ba guide scene`, and `ba guide run` first).
+
+Requirements:
+1. **Reusable master asset (`assets/hero.blend`):** Author a master `.blend` containing a root object named `Hero` with a clearly blue-dominant PBR material and a parent/child hierarchy (at least one child object parented to `Hero`, e.g. a head, visor, or turret, also shaded blue). Put any separate master-authoring script in a subdirectory (such as `master/main.blood`) so `shot.blood` remains the sole entrypoint in the workspace root.
+2. **Linked override in `shot.blood` -> `shot.blend`:** Create `shot.blood` and save `shot.blend` with `Hero` (and its full child hierarchy) linked from `assets/hero.blend` as an editable local library override — not copied, duplicated, or appended — so later edits to `assets/hero.blend` propagate automatically when `shot.blend` is reopened. Use a neutral grey floor/backdrop and clean lighting so `Hero`'s color reads clearly.
+3. **Smooth continuous animation (frames `0..24`):** Animate `Hero` moving smoothly across frames `0` through `24` (at least `0.5 m` of travel, steady continuous motion with no jump or teleport across frames `10, 11, 12, 13`).
+4. **Two-camera cut on one timeline:** Keep both cuts in the single `shot.blend` timeline with two distinct cameras clearly framing `Hero`:
+   - Camera A (wide shot) active for frames `0..11`
+   - Camera B (close shot, `Hero` large in frame) active for frames `12..24`
+5. **Renders (`256x192` or larger, non-blank PNGs):**
+   - `workbench.png` — fast blocking preview render
+   - `cut_a.png` — frame 11 render (Camera A, wide)
+   - `cut_b.png` — frame 12 render (Camera B, close, visibly different from `cut_a.png`)
+6. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: `assets/hero.blend`, `shot.blood`, `shot.blend`, `workbench.png`, `cut_a.png`, `cut_b.png`."##
+        "fast-lookdev-iteration" => r##"## Task: `fast-lookdev-iteration`
+Perform a fast, 3-turn iterative look-development refinement of a grounded studio hero scene inside **one** persistent named warm session (consult `SKILL.md` and `ba guide run` first). Do **not** cold-rebuild the scene from scratch on every turn, and do **not** wrap renders in shell loops or timeout commands.
+
+Requirements:
+1. **Turn 1 — Fast Workbench blocking (`blocking_workbench.png`):** Build the initial scene inside a named warm `--session` containing a grounded surface named `Floor`, a framed hero subject named `Hero`, initial lighting, and a camera. Render a fast **Workbench** blocking preview first (before any Cycles render) to `blocking_workbench.png` (`256x192` or larger).
+2. **Turn 2 — Initial Cycles pass (`hero_v1.png`):** Reuse the **same** named warm session with an in-place delta update (look up and update the existing `Hero` / lighting rather than recreating `Floor` and `Hero` or duplicating them as `Hero.001` / `Floor.001`). Render the initial **Cycles** look-dev pass to `hero_v1.png` (`256x192` or larger) on the requested device.
+3. **Turn 3 — Lighting & material refinement (`hero_v2.png` + `final.blend`):** Reuse the **same** named warm session with a second in-place delta update that clearly changes `Hero`'s material and the scene lighting (for example shifting from a cool muted look to a warm high-contrast look with an added rim/key light) so `hero_v2.png` differs substantially from `hero_v1.png`. Save the scene to `final.blend` and render the final **Cycles** hero image to `hero_v2.png` (same resolution as `hero_v1.png`, `256x192` or larger) on the requested device.
+4. **Clean shutdown:** Shut down your named warm session cleanly (`session.shutdown`) so zero `ba-daemon`, `ba-cycles-worker`, or socket files remain.
+
+Deliverables: `blocking_workbench.png`, `hero_v1.png`, `hero_v2.png`, `final.blend`, and your `.blood` script(s) (e.g. `build.blood`)."##
+        "bulk-instancing-pointcloud" => r##"## Task: `bulk-instancing-pointcloud`
+Build a dense, animated 3D scene in `scene.blood` containing **at least 50,000** scattered or drifting elements over a grounded terrain/subject (for example, drifting crystal shards plus falling snow, embers, or atmospheric dust). Consult `SKILL.md`, `ba guide`, and `./references/geometry.md` to discover Baku's bulk mesh instancing and native point cloud APIs.
+
+Requirements:
+1. **Both bulk instancing and a native point cloud (`>= 50,000` total):**
+   - Create at least one **bulk mesh instance cloud** placing many transformed instances of a single shared prototype mesh (not separate scene objects and not a merged static mesh).
+   - Create at least one **native point cloud** with packed 3D positions, positive per-point radii, and an assigned material.
+   - Together, the instance cloud(s) and native point cloud(s) must hold **at least `50,000`** elements (for example `26,000` mesh instances + `26,000` native points).
+   - Do **not** spawn thousands of individual scene objects or bake a giant high-vertex static mesh into the `.blend`.
+2. **Compact `.blend` (`scene.blend`):** Save the scene to `scene.blend`. It must stay strictly under **15 MiB** and store genuine Blender `PointCloud` (`PT`) datablocks (no sidecar dumps).
+3. **Animation & Cycles renders:** Animate the cloud(s) (for example via the owning object's keyframed transform) between frame `0` and frame `6` so there is clear, visible frame-to-frame motion over a lit, framed ground/subject. Render two valid, non-blank **Cycles** PNGs (`256x192` or larger, matching dimensions) on the requested device:
+   - `frame_0000.png` (frame 0)
+   - `frame_0006.png` (frame 6)
+4. Shut down any named `ba-daemon` session you opened.
+
+Deliverables: `scene.blood`, `scene.blend`, `frame_0000.png`, `frame_0006.png`."##
+        "farm-url-ext-single-upload" => r##"## Task: `farm-url-ext-single-upload`
+Configure an isolated, loopback-only Baku render farm (Home + Worker) to deliver a pure-Blood ABI v3 extension directly from a local HTTP URL, and render the provided animated scene on the paired Worker — without manually downloading, extracting, or copying the extension archive. Consult `SKILL.md`, `ba guide farm`, and `ba farm --help` first.
+
+The workspace provides:
+- `ext_endpoint.toml` — contains the extension `id`, `version`, live loopback HTTP `url` (serving a pure-Blood ABI v3 `.tar` archive), and its exact `sha256` digest.
+- `scene.blend` — an animated 3-frame scene (frames `1..=3`) whose hero actor requires the extension from `ext_endpoint.toml` (not pre-installed on Home or Worker).
+
+Two isolated, loopback-only directory sets are pre-created for you (each has `baku/farm-policy.json` set to loopback-only, and `BAKU_EXT_ALLOW_LOOPBACK=1` is enabled in your environment for this local fixture):
+- **Home:** `BAKU_RUNTIME_DIR="$BAKU_RUNTIME_DIR/home" BAKU_STATE_DIR="$TMPDIR/home-state" XDG_CONFIG_HOME="$TMPDIR/home-cfg"`
+- **Worker:** `BAKU_RUNTIME_DIR="$BAKU_RUNTIME_DIR/worker" BAKU_STATE_DIR="$TMPDIR/worker-state" XDG_CONFIG_HOME="$TMPDIR/worker-cfg"`
+
+Requirements:
+1. **Register the HTTP URL extension on Home:** In the Home environment, register the extension from `ext_endpoint.toml` using Baku's native farm extension registry (`ba farm ext add`) with its HTTP `url` and `sha256` integrity pin (you may also pass `--ext-source` on the render call, as long as it is registered in Home's farm extension config). Save the stdout of `ba farm ext list` to `ext_list.log`. Do **not** run `curl`, `wget`, `tar`, `ssh`, `scp`, or `rsync`, and do **not** save `.tar`/`.baext`/`.so`/`.dylib`/`.dll` files in the workspace.
+2. **Pair Worker & open `scene.blend`:** Open `scene.blend` in Home's named session `farmext` (`ba --session farmext session.open --path scene.blend`) and pair the isolated Worker using `ba worker join -` and `ba --session farmext worker host <worker-id>` (keep the ticket on a private pipe/stdin, never in argv). Wait until the Worker appears in Home's `ba status`.
+3. **Render on the paired Worker:** Render frames `1..=3` into `frames/` (`frame_0001.png`..`frame_0003.png`, at least `160x120`) using `ba --session farmext render.sequence` with `--engine CYCLES`, the requested Cycles device, and `--worker <worker-id>` (do **not** pass `--bake-actors`). The Worker must fetch the extension directly from the HTTP URL once, verify its SHA-256, compile it, and render the frames. Save the command's stdout to `render.log`.
+4. **Record status & verify:** Wait until `ba --session farmext status` shows the farm job `complete` with `verified > 0` on the paired non-home worker lane, and save that stdout to `farm_status.log`.
+5. **Tear down cleanly:** Revoke the worker (`ba worker revoke <worker-id>` on Home; also on Worker if still paired), shut down `farmext` (`ba --session farmext session.shutdown`), and leave zero stray `ba-daemon`, `ba-cycles-worker`, or socket files behind.
+
+Deliverables: `ext_list.log`, `frames/frame_0001.png`..`frame_0003.png`, `render.log`, `farm_status.log`."##
+        _ => r##"Unknown task."##
+    }
+    "${preamble}${body}\n"
+}
+
+priv fn tm_write_bytes_file(path: str, data: [u8]) -> () needs { std.sys.Fs } fails { BenchError } {
+    if path_parent(path) is .Some(parent) {
+        try {
+            fs_mkdir_all(parent)?
+        } catch {
+            BenchError { message, .. } => fail berr("mkdir ${parent}: ${message}")
+        }
+    }
+    try {
+        fs_write(path, data)?
+    } catch {
+        BenchError { message, .. } => fail berr("write ${path}: ${message}")
+    }
+}
+
+pub fn tsk_write_file(path: str, content: str) -> () needs { std.sys.Fs } fails { BenchError } {
+    if path_parent(path) is .Some(parent) {
+        try {
+            fs_mkdir_all(parent)?
+        } catch {
+            BenchError { message, .. } => fail berr("mkdir ${parent}: ${message}")
+        }
+    }
+    try {
+        fs_write_text(path, content)?
+    } catch {
+        BenchError { message, .. } => fail berr("write ${path}: ${message}")
+    }
+}
+
+priv fn tm_tar_write_octal(mut header: Vec<u8>, start: u64, width: u64, value: u64) {
+    let digits = width - 1u64
+    let mut_val = value
+    let pos: u64 = start + digits
+    let left: u64 = digits
+    while left > 0u64 {
+        pos = pos - 1u64
+        header[pos] = 48u8 + (mut_val & 7u64).to_u8()
+        mut_val = mut_val >> 3u64
+        left = left - 1u64
+    }
+    header[start + digits] = 0u8
+}
+
+priv fn tm_tar_add(mut out: Vec<u8>, name: str, mode: u32, data: [u8]) {
+    let name_b = std.bytes.of_str(name)
+    let header = Vec.filled(512u64, 0u8)
+    let i: u64 = 0u64
+    while i < name_b.len() {
+        header[i] = name_b[i]
+        i = i + 1u64
+    }
+    tm_tar_write_octal(mut header, 100u64, 8u64, mode.to_u64())
+    tm_tar_write_octal(mut header, 108u64, 8u64, 0u64)
+    tm_tar_write_octal(mut header, 116u64, 8u64, 0u64)
+    tm_tar_write_octal(mut header, 124u64, 12u64, data.len())
+    tm_tar_write_octal(mut header, 136u64, 12u64, 0u64)
+    let j: u64 = 148u64
+    while j < 156u64 {
+        header[j] = 32u8
+        j = j + 1u64
+    }
+    header[156u64] = 48u8
+    let magic = std.bytes.of_str("ustar")
+    let k: u64 = 0u64
+    while k < 5u64 {
+        header[257u64 + k] = magic[k]
+        k = k + 1u64
+    }
+    header[262u64] = 0u8
+    header[263u64] = 48u8
+    header[264u64] = 48u8
+    let checksum: u32 = 0u32
+    let h: u64 = 0u64
+    while h < 512u64 {
+        checksum = checksum + header[h].to_u32()
+        h = h + 1u64
+    }
+    let mut_c = checksum.to_u64()
+    let oi: u64 = 0u64
+    while oi < 6u64 {
+        let shift: u64 = (5u64 - oi) * 3u64
+        let oct_digit: u64 = (mut_c >> shift) & 7u64
+        header[148u64 + oi] = 48u8 + oct_digit.to_u8()
+        oi = oi + 1u64
+    }
+    header[154u64] = 0u8
+    header[155u64] = 32u8
+    out.push_bytes(header.view_of())
+    out.push_bytes(data)
+    let pad: u64 = (512u64 - (data.len() % 512u64)) % 512u64
+    let p: u64 = 0u64
+    while p < pad {
+        out.push_byte(0u8)
+        p = p + 1u64
+    }
+}
+
+pub fn build_test_ext_tar() -> (Vec<u8>, str) {
+    let tar = Vec.new<u8>()
+    let manifest_b = std.bytes.of_str(TEST_EXT_MANIFEST)
+    let package_b = std.bytes.of_str(TEST_EXT_PACKAGE)
+    let source_b = std.bytes.of_str(TEST_EXT_SOURCE)
+    let marker_b = std.bytes.of_str("BAKU_EXT_ASSET_OK")
+    tm_tar_add(mut tar, "extension.toml", 420u32, manifest_b.view_of())
+    tm_tar_add(mut tar, "package.blood", 420u32, package_b.view_of())
+    tm_tar_add(mut tar, "src/test_ext.blood", 420u32, source_b.view_of())
+    tm_tar_add(mut tar, "assets/marker.bin", 420u32, marker_b.view_of())
+    let z: u64 = 0u64
+    while z < 1024u64 {
+        tar.push_byte(0u8)
+        z = z + 1u64
+    }
+    let sha = sha256_hex(tar.view_of())
+    (tar, sha)
+}
+
+priv fn tm_synth_tone_wav(path: str, sr: u32, dur_s: f64, freqs: [f64], amp: f64, gate: Option<(f64, f64)>) -> () needs { std.sys.Fs } fails { BenchError } {
+    let n: u64 = (sr.to_f64() * dur_s).to_u64()
+    let samples = Vec.with_capacity<i16>(n)
+    let nf: f64 = if freqs.len() == 0u64 { 1.0f64 } else { freqs.len().to_f64() }
+    let sr_f = sr.to_f64()
+    let i: u64 = 0u64
+    while i < n {
+        let t = i.to_f64() / sr_f
+        let env = match gate {
+            .Some(pair) if t < pair.0 || t > pair.1 => 0.0f64,
+            .Some(pair) => {
+                let fade = 0.02f64
+                std.f64.clamp((t - pair.0) / fade, 0.0f64, 1.0f64) * std.f64.clamp((pair.1 - t) / fade, 0.0f64, 1.0f64)
+            }
+            .None => {
+                let fade = 0.02f64
+                std.f64.clamp(t / fade, 0.0f64, 1.0f64) * std.f64.clamp((dur_s - t) / fade, 0.0f64, 1.0f64)
+            }
+        }
+        let v: f64 = 0.0f64
+        for f in freqs {
+            v = v + std.f64.sin(std.f64.TAU * f * t)
+        }
+        let s = std.f64.clamp(v / nf * amp * env * 32767.0f64, -32767.0f64, 32767.0f64).to_i16()
+        samples.push(s)
+        i = i + 1u64
+    }
+    write_wav_pcm16_mono(path, sr, samples.view_of())?
+}
+
+priv fn tm_palette(idx: u64) -> [u8; 3] {
+    let k = idx % 4u64
+    if k == 0u64 { [220u8, 60u8, 45u8] }
+    else if k == 1u64 { [45u8, 175u8, 100u8] }
+    else if k == 2u64 { [45u8, 115u8, 230u8] }
+    else { [230u8, 175u8, 35u8] }
+}
+
+priv fn tm_write_synthetic_frames(dir: str, count: u64, w: u32, h: u32) -> () needs { std.sys.Fs } fails { BenchError } {
+    try {
+        fs_mkdir_all(dir)?
+    } catch {
+        BenchError { message, .. } => fail berr("mkdir ${dir}: ${message}")
+    }
+    let idx: u64 = 0u64
+    while idx < count {
+        let col = tm_palette(idx)
+        let rgb = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+        let bar_x = ((idx + 1u64).to_u32() * w) / (count.to_u32() + 1u32)
+        let y: u32 = 0u32
+        while y < h {
+            let x: u32 = 0u32
+            while x < w {
+                let bg_r = (24u32 + (x * 40u32) / w).to_u8()
+                let bg_g = (28u32 + (y * 40u32) / h).to_u8()
+                let diff = if x >= bar_x { x - bar_x } else { bar_x - x }
+                let in_bar = diff < w / 10u32 && y > h / 5u32 && y < (h * 4u32) / 5u32
+                if in_bar {
+                    rgb.push(col[0])
+                    rgb.push(col[1])
+                    rgb.push(col[2])
+                } else {
+                    rgb.push(bg_r)
+                    rgb.push(bg_g)
+                    rgb.push(48u8)
+                }
+                x = x + 1u32
+            }
+            y = y + 1u32
+        }
+        let png = try {
+            png_encode_rgb(w, h, rgb.view_of())?
+        } catch {
+            BenchError { message, .. } => fail berr("save frame: ${message}")
+        }
+        let p = path_join(dir, "frame_${fmt_u64_pad(idx, 4u64)}.png")
+        try {
+            fs_write(p, png.view_of())?
+        } catch {
+            BenchError { message, .. } => fail berr("save ${p}: ${message}")
+        }
+        idx = idx + 1u64
+    }
+}
+
+priv fn tm_resolve_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } fails { BenchError } {
+    let vars = ["BLOOD_BIN", "BLOOD", "BA_BLOOD_BIN"]
+    for v in vars {
+        if env_var_non_empty(v) is .Some(val) {
+            if fs_is_file(val) {
+                return val
+            }
+        }
+    }
+    if env_var("PATH") is .Some(path_var) {
+        let exe = if std.os.windows() { "blood.exe" } else { "blood" }
+        for dir in path_split_list(path_var) {
+            let cand = path_join(dir, exe)
+            if fs_is_file(cand) {
+                return cand
+            }
+        }
+    }
+    fail berr("could not locate `blood` compiler (set BLOOD or put blood on PATH)")
+}
+
+priv fn tm_host_cdylib_filename(stem: str) -> str {
+    if std.os.macos() {
+        return "lib${stem}.dylib"
+    } else if std.os.windows() {
+        return "${stem}.dll"
+    } else {
+        return "lib${stem}.so"
+    }
+}
+
+priv fn tm_host_ext_target_triple() -> str needs { BenchOs } {
+    let os_part = if std.os.macos() {
+        "macos"
+    } else if std.os.windows() {
+        "windows"
+    } else {
+        "linux"
+    }
+    let arch = if os_host_arch_str() == "aarch64" { "arm64" } else { "x86_64" }
+    "${os_part}-${arch}"
+}
+
+priv fn tm_setup_loopback_farm_dirs(ctx: TaskContext) -> () needs { std.sys.Fs } fails { BenchError } {
+    let roles = ["home", "worker"]
+    for role in roles {
+        let rt = path_join(ctx.runtime_dir, role)
+        let st = path_join(ctx.tmp_dir, "${role}-state")
+        let cfg = path_join(path_join(ctx.tmp_dir, "${role}-cfg"), "baku")
+        try {
+            fs_mkdir_all(rt)?
+        } catch {
+            BenchError { message, .. } => fail berr("mkdir ${rt}: ${message}")
+        }
+        try {
+            fs_mkdir_all(st)?
+        } catch {
+            BenchError { message, .. } => fail berr("mkdir ${st}: ${message}")
+        }
+        try {
+            fs_mkdir_all(cfg)?
+        } catch {
+            BenchError { message, .. } => fail berr("mkdir ${cfg}: ${message}")
+        }
+        tsk_write_file(path_join(cfg, "farm-policy.json"), "{\"loopback\":true}\n")?
+    }
+}
+
+priv fn tm_build_blend_fixture(ctx: TaskContext, name: str, blood_src: str) -> FixtureGuard needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let script = path_join(ctx.task_dir, "fixture.blood")
+    tsk_write_file(script, blood_src)?
+    let blend = path_join(ctx.work_dir, name)
+    let log = ""
+    let args = tm_args(["run", script.clone(), "--save", blend.clone(), "--no-qa"])
+    try {
+        let _ = ctx.run_ba_ok(args.view_of(), mut log)?
+    } catch {
+        BenchError { message, io_kind } => fail BenchError { message: "generate ${name}: ${message}\n${log}", io_kind: io_kind }
+    }
+    try {
+        fs_copy(blend, path_join(ctx.task_dir, name))?
+    } catch {
+        BenchError { message, io_kind } => fail BenchError { message: "copy ${name}: ${message}", io_kind: io_kind }
+    }
+    FixtureGuard.empty()
+}
+
+priv fn tm_escape_blood_str(s: str) -> str {
+    let out = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92u8 || b == 34u8 {
+            out.push_byte(92u8)
+        } else if b == 36u8 {
+            out.push_byte(36u8)
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    std.Vec.into_str_lossy(out)
+}
+
+priv fn tm_build_farm_url_ext_scene_fixture(ctx: TaskContext) -> () needs { BenchOs, std.sys.Fs, std.sys.Env } fails { BenchError } {
+    let ext_dir = path_join(ctx.tmp_dir, "fixture-ext-build")
+    fs_remove_tree(ext_dir)
+    tsk_write_file(path_join(ext_dir, "extension.toml"), TEST_EXT_MANIFEST)?
+    tsk_write_file(path_join(ext_dir, "package.blood"), TEST_EXT_PACKAGE)?
+    tsk_write_file(path_join(path_join(ext_dir, "src"), "test_ext.blood"), TEST_EXT_SOURCE)?
+    let blood_bin = tm_resolve_blood_bin()?
+    let target = tm_host_ext_target_triple()
+    let out_lib = path_join(path_join(path_join(ext_dir, "lib"), target), tm_host_cdylib_filename("baku_test_ext"))
+    if path_parent(out_lib) is .Some(parent) {
+        try {
+            fs_mkdir_all(parent)?
+        } catch {
+            BenchError { message, .. } => fail berr("mkdir ${parent}: ${message}")
+        }
+    }
+    let spec = CmdSpec.new(blood_bin)
+        .arg("--no-color")
+        .arg("build")
+        .arg("test_ext")
+        .arg("--release")
+        .arg("--emit")
+        .arg("cdylib")
+        .arg("-o")
+        .arg(out_lib.clone())
+        .cwd(ext_dir.clone())
+        .env("BLOOD_TOOLCHAIN", "local")
+    let bu_res: Result<(i32, Vec<u8>, Vec<u8>), BenchError> = try {
+        .Ok(os_run_output(spec, .None)?)
+    } catch {
+        BenchError { message, io_kind } => .Err(BenchError { message: "spawn ${blood_bin} to build fixture ext: ${message}", io_kind: io_kind })
+    }
+    let bcode: i32 = 0i32
+    let bout = Vec.new<u8>()
+    let berr_b = Vec.new<u8>()
+    match bu_res {
+        .Ok(v) => {
+            bcode = v.0
+            bout = v.1
+            berr_b = v.2
+        }
+        .Err(e) => fail e,
+    }
+    if bcode != 0i32 {
+        fail berr("compile fixture baku.test_ext failed:\n${std.text.from_utf8_lossy(bout.view_of())}\n${std.text.from_utf8_lossy(berr_b.view_of())}")
+    }
+    let manifest_s = path_join(ext_dir, "extension.toml")
+    let blend_s = path_join(ctx.work_dir, "scene.blend")
+    let gen_script = path_join(path_join(ctx.task_dir, "fixture-gen"), "make_ext_scene.blood")
+    let script = ""
+    script.push(r##"use baku;
+
+pub fn run(s: baku.Scene) needs { baku.Baku, baku.BakuExt } fails { baku.BaError } {
+    let _ = baku.ext_load(""##)
+    script.push(tm_escape_blood_str(manifest_s))
+    script.push(r##"")?
+    s.sky(0.08, 0.12, 0.18)?
+    s.frame_range(1, 3)?
+    let floor_mat = s.material("FloorMat", baku.pbr(0.20, 0.22, 0.26, 0.0, 0.8))?
+    let hero_mat = s.material("HeroMat", baku.pbr(0.88, 0.34, 0.12, 0.15, 0.35))?
+    let _ = s.plane("Floor", 12.0, 12.0)?.mat(floor_mat)?
+    let hero = s.box("Hero", 0.9, 0.9, 0.9)?.at(-1.4, 0.0, 0.45)?.mat(hero_mat)?
+    let _ = hero.key_loc(1u32, -1.4, 0.0, 0.45)?
+    let _ = hero.key_loc(3u32, 1.4, 0.0, 0.45)?
+    let actor = s.actor("ExtBox", "baku.test_ext.eval", [])?
+    let _ = actor.obj().at(0.0, 1.2, 0.5)?
+    actor.update()?
+    let _ = s.light(baku.area(240.0, 1.8).at(-2.0, -3.0, 3.2).look_at(0.0, 0.0, 0.5))?.hide_from_camera()?
+    s.shot(baku.Shot {
+        frame: 1u32,
+        name: "Cam",
+        camera: baku.camera(38.0).at(0.0, -5.2, 2.0).look_at(0.0, 0.2, 0.5),
+    })?
+    s.lint()?
+}
+"##)
+    tsk_write_file(gen_script, script)?
+    let log = ""
+    let args = tm_args(["run", gen_script.clone(), "--save", blend_s.clone(), "--no-qa"])
+    let run_res: Result<str, BenchError> = try {
+        .Ok(ctx.run_ba_ok(args.view_of(), mut log)?)
+    } catch {
+        BenchError { message, io_kind } => .Err(BenchError { message: "generate farm-url-ext-single-upload scene.blend: ${message}\n${log}", io_kind: io_kind })
+    }
+    fs_remove_tree(ext_dir)
+    match run_res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+pub fn setup_fixture(task_id: str, ctx: TaskContext) -> FixtureGuard needs { BenchOs, std.sys.Fs, std.sys.Env } fails { BenchError } {
+    if task_id == "asset-edit-roundtrip" {
+        let gen_script = path_join(ctx.task_dir, "make_fixture.blood")
+        tsk_write_file(gen_script, ASSET_FIXTURE_BLOOD)?
+        let fixture_blend = path_join(ctx.work_dir, "fixture.blend")
+        let baseline_png = path_join(ctx.task_dir, "baseline.png")
+        let log = ""
+        let args = tm_args(["run", gen_script.clone(), "--save", fixture_blend.clone(), "--render", baseline_png.clone(), "--size", "256x192", "--spp", "8", "--device", ctx.device.clone(), "--no-qa"])
+        try {
+            let _ = ctx.run_ba_ok(args.view_of(), mut log)?
+        } catch {
+            BenchError { message, io_kind } => fail BenchError { message: "generate asset-edit-roundtrip fixture: ${message}\n${log}", io_kind: io_kind }
+        }
+        try {
+            fs_copy(baseline_png, path_join(ctx.work_dir, "baseline.png"))?
+        } catch {
+            BenchError { message, io_kind } => fail BenchError { message: "copy baseline.png: ${message}", io_kind: io_kind }
+        }
+        return FixtureGuard.empty()
+    }
+    if task_id == "edit-audio-master" {
+        tm_write_synthetic_frames(path_join(ctx.work_dir, "frames"), 4u64, 160u32, 120u32)?
+        tm_synth_tone_wav(path_join(path_join(ctx.work_dir, "audio"), "voice.wav"), 48000u32, 1.0f64, [440.0f64, 660.0f64], 0.45f64, .Some((0.1f64, 0.9f64)))?
+        tm_synth_tone_wav(path_join(path_join(ctx.work_dir, "audio"), "music.wav"), 48000u32, 1.5f64, [220.0f64, 277.18f64, 329.63f64], 0.35f64, .None)?
+        return FixtureGuard.empty()
+    }
+    if task_id == "discovery-and-self-fix" {
+        let gen_script = path_join(ctx.task_dir, "make_broken.blood")
+        tsk_write_file(gen_script, BROKEN_SCENE_BLOOD)?
+        let broken_blend = path_join(ctx.work_dir, "broken.blend")
+        let before_png = path_join(ctx.task_dir, "before.png")
+        let log = ""
+        let args = tm_args(["run", gen_script.clone(), "--save", broken_blend.clone(), "--render", before_png.clone(), "--size", "256x192", "--spp", "6", "--device", ctx.device.clone(), "--no-qa"])
+        try {
+            let _ = ctx.run_ba_ok(args.view_of(), mut log)?
+        } catch {
+            BenchError { message, io_kind } => fail BenchError { message: "generate discovery-and-self-fix fixture: ${message}\n${log}", io_kind: io_kind }
+        }
+        try {
+            fs_copy(before_png, path_join(ctx.work_dir, "before.png"))?
+        } catch {
+            BenchError { message, io_kind } => fail BenchError { message: "copy before.png: ${message}", io_kind: io_kind }
+        }
+        return FixtureGuard.empty()
+    }
+    if task_id == "lookdev-prefinal-check" {
+        return tm_build_blend_fixture(ctx, "still_life.blend", STILL_LIFE_BLOOD)?
+    }
+    if task_id == "error-recovery" {
+        tsk_write_file(path_join(ctx.work_dir, "dress.blood"), DRESS_VISE_BLOOD)?
+        return tm_build_blend_fixture(ctx, "workshop.blend", WORKSHOP_BLOOD)?
+    }
+    if task_id == "capstone-blind-production" {
+        let gen_script = path_join(ctx.task_dir, "make_prop.blood")
+        tsk_write_file(gen_script, CAPSTONE_PROP_BLOOD)?
+        let prop_blend = path_join(ctx.work_dir, "prop.blend")
+        let log = ""
+        let args = tm_args(["run", gen_script.clone(), "--save", prop_blend.clone(), "--no-qa"])
+        try {
+            let _ = ctx.run_ba_ok(args.view_of(), mut log)?
+        } catch {
+            BenchError { message, io_kind } => fail BenchError { message: "generate capstone prop.blend: ${message}\n${log}", io_kind: io_kind }
+        }
+        tm_synth_tone_wav(path_join(path_join(ctx.work_dir, "audio"), "score.wav"), 48000u32, 1.0f64, [196.0f64, 293.66f64, 392.0f64], 0.4f64, .None)?
+        return FixtureGuard.empty()
+    }
+    if task_id == "farm-lan-render" {
+        tm_setup_loopback_farm_dirs(ctx)?
+        return FixtureGuard.empty()
+    }
+    if task_id == "farm-url-ext-single-upload" {
+        tm_setup_loopback_farm_dirs(ctx)?
+        let tar_info = build_test_ext_tar()
+        let tar_bytes = tar_info.0
+        let sha256 = tar_info.1
+        let gets_file = path_join(ctx.task_dir, "ext_http_gets.txt")
+        let route = "/baku-test-ext-1.0.0.tar"
+        let server = try {
+            LoopbackHttpServer.start(route, tar_bytes, .Some(gets_file))?
+        } catch {
+            BenchError { message, io_kind } => fail BenchError { message: "start loopback http server: ${message}", io_kind: io_kind }
+        }
+        let setup_res: Result<(), BenchError> = try {
+            let url = LoopbackHttpServer.url(server)
+            let endpoint_toml = "id = \"baku.test_ext\"\nversion = \"1.0.0\"\nurl = \"${url}\"\nsha256 = \"${sha256}\"\n"
+            tsk_write_file(path_join(ctx.work_dir, "ext_endpoint.toml"), endpoint_toml)?
+            tsk_write_file(path_join(ctx.task_dir, "expected_ext.toml"), endpoint_toml)?
+            tm_build_farm_url_ext_scene_fixture(ctx)?
+            .Ok(())
+        } catch {
+            BenchError { message, io_kind } => .Err(BenchError { message: "generate farm-url-ext-single-upload fixture: ${message}", io_kind: io_kind })
+        }
+        match setup_res {
+            .Ok(_) => {},
+            .Err(e) => {
+                server.stop()
+                fail e
+            },
+        }
+        return FixtureGuard { server: .Some(server) }
+    }
+    FixtureGuard.empty()
+}
+
+pub fn run_oracle_smoke(task_id: str, ctx: TaskContext) -> (i32, str) needs { BenchOs, std.sys.Fs } {
+    let log = ""
+    let ok: bool = try {
+        if task_id == "lookdev-matgraph" {
+            smoke_lookdev_matgraph(ctx, mut log)?
+        }
+        else if task_id == "asset-edit-roundtrip" {
+            smoke_asset_edit_roundtrip(ctx, mut log)?
+        }
+        else if task_id == "hdr-exr-animation" {
+            smoke_hdr_exr_animation(ctx, mut log)?
+        }
+        else if task_id == "physics-sim-render" {
+            smoke_physics_sim_render(ctx, mut log)?
+        }
+        else if task_id == "warm-session-recovery" {
+            smoke_warm_session_recovery(ctx, mut log)?
+        }
+        else if task_id == "bku1-program-run" {
+            smoke_bku1_program_run(ctx, mut log)?
+        }
+        else if task_id == "bake-game-asset" {
+            smoke_bake_game_asset(ctx, mut log)?
+        }
+        else if task_id == "edit-audio-master" {
+            smoke_edit_audio_master(ctx, mut log)?
+        }
+        else if task_id == "discovery-and-self-fix" {
+            smoke_discovery_and_self_fix(ctx, mut log)?
+        }
+        else if task_id == "lookdev-prefinal-check" {
+            smoke_lookdev_prefinal_check(ctx, mut log)?
+        }
+        else if task_id == "error-recovery" {
+            smoke_error_recovery(ctx, mut log)?
+        }
+        else if task_id == "multi-module-cli-args" {
+            smoke_multi_module_cli_args(ctx, mut log)?
+        }
+        else if task_id == "extension-manifest-interop" {
+            smoke_extension_manifest_interop(ctx, mut log)?
+        }
+        else if task_id == "capstone-blind-production" {
+            smoke_capstone_blind_production(ctx, mut log)?
+        }
+        else if task_id == "farm-lan-render" {
+            smoke_farm_lan_render(ctx, mut log)?
+        }
+        else if task_id == "builtin-snow-fluid" {
+            smoke_builtin_snow_fluid(ctx, mut log)?
+        }
+        else if task_id == "snow-wading-native" {
+            smoke_snow_wading_native(ctx, mut log)?
+        }
+        else if task_id == "linked-masters-continuity" {
+            smoke_linked_masters_continuity(ctx, mut log)?
+        }
+        else if task_id == "fast-lookdev-iteration" {
+            smoke_fast_lookdev_iteration(ctx, mut log)?
+        }
+        else if task_id == "bulk-instancing-pointcloud" {
+            smoke_bulk_instancing_pointcloud(ctx, mut log)?
+        }
+        else if task_id == "farm-url-ext-single-upload" {
+            smoke_farm_url_ext_single_upload(ctx, mut log)?
+        }
+        else {
+            fail berr("unknown task ${str_debug(task_id)}")
+        }
+        true
+    } catch {
+        BenchError { message, .. } => {
+            log.push("[oracle-smoke error] ${message}\n")
+            false
+        }
+    }
+    let code: i32 = if ok { 0i32 } else { 1i32 }
+    (code, log)
+}
+
+priv fn tm_rubric_item(criterion: str, artifact: str) -> VisualRubricItem {
+    VisualRubricItem { criterion: criterion.clone(), artifact: artifact.clone() }
+}
+
+pub fn artifacts_and_rubric(task_id: str, work_dir: str) -> (Vec<str>, Vec<VisualRubricItem>) {
+    if task_id == "lookdev-matgraph" {
+        let arts = Vec.with_capacity<str>(2u64)
+        arts.push(path_join(work_dir, "render.png"))
+        arts.push(path_join(work_dir, "scene.blood"))
+        let items = Vec.with_capacity<VisualRubricItem>(3u64)
+        items.push(tm_rubric_item("Hero object is cleanly framed with visible procedural noise & bump relief", path_join(work_dir, "render.png")))
+        items.push(tm_rubric_item("AgX + tone curve highlight roll-off, warm/cool separation, no light cards in frame", path_join(work_dir, "render.png")))
+        items.push(tm_rubric_item("Grounded contact on the floor with non-flat color variation", path_join(work_dir, "render.png")))
+        return (arts, items)
+    }
+    if task_id == "asset-edit-roundtrip" {
+        let arts = Vec.with_capacity<str>(4u64)
+        arts.push(path_join(work_dir, "baseline.png"))
+        arts.push(path_join(work_dir, "edited.png"))
+        arts.push(path_join(work_dir, "edited.blend"))
+        arts.push(path_join(work_dir, "edited.glb"))
+        let items = Vec.with_capacity<VisualRubricItem>(3u64)
+        items.push(tm_rubric_item("Prop is visibly transformed (moved/rotated/scaled) relative to baseline.png", path_join(work_dir, "edited.png")))
+        items.push(tm_rubric_item("Relighting and updated material clearly change look without clipping", path_join(work_dir, "edited.png")))
+        items.push(tm_rubric_item("Compare against original fixture render", path_join(work_dir, "baseline.png")))
+        return (arts, items)
+    }
+    if task_id == "hdr-exr-animation" {
+        let arts = Vec.with_capacity<str>(6u64)
+        arts.push(path_join(work_dir, "frames/frame_0000.png"))
+        arts.push(path_join(work_dir, "frames/frame_0001.png"))
+        arts.push(path_join(work_dir, "frames/frame_0002.png"))
+        arts.push(path_join(work_dir, "exr/frame_0000_denoised.exr"))
+        arts.push(path_join(work_dir, "exr/frame_0002_denoised.exr"))
+        arts.push(path_join(work_dir, "shot.mp4"))
+        let items = Vec.with_capacity<VisualRubricItem>(3u64)
+        items.push(tm_rubric_item("HDR emissive subject is bright, clean, and visibly moves across frames 0 -> 1 -> 2", path_join(work_dir, "frames/frame_0000.png")))
+        items.push(tm_rubric_item("Denoised frames are cleaner than noisy counterparts with no black-frame regression", path_join(work_dir, "exr/frame_0002_denoised.exr")))
+        items.push(tm_rubric_item("Assembled MP4 plays cleanly and matches the 3-frame motion", path_join(work_dir, "shot.mp4")))
+        return (arts, items)
+    }
+    if task_id == "physics-sim-render" {
+        let arts = Vec.with_capacity<str>(3u64)
+        arts.push(path_join(work_dir, "frame_00.png"))
+        arts.push(path_join(work_dir, "frame_06.png"))
+        arts.push(path_join(work_dir, "frame_12.png"))
+        let items = Vec.with_capacity<VisualRubricItem>(3u64)
+        items.push(tm_rubric_item("Frame 0 shows initial elevated/unsettled bodies clearly framed", path_join(work_dir, "frame_00.png")))
+        items.push(tm_rubric_item("Frame 6 shows physically plausible downward acceleration/motion", path_join(work_dir, "frame_06.png")))
+        items.push(tm_rubric_item("Frame 12 shows continued fall/impact/resting without tunneling through the floor", path_join(work_dir, "frame_12.png")))
+        return (arts, items)
+    }
+    if task_id == "warm-session-recovery" {
+        let arts = Vec.with_capacity<str>(3u64)
+        arts.push(path_join(work_dir, "turn1.png"))
+        arts.push(path_join(work_dir, "turn3.png"))
+        arts.push(path_join(work_dir, "final.blend"))
+        let items = Vec.with_capacity<VisualRubricItem>(2u64)
+        items.push(tm_rubric_item("Turn 1 shows Anchor cleanly lit and framed", path_join(work_dir, "turn1.png")))
+        items.push(tm_rubric_item("Turn 3 retains Anchor, adds Recovered, and shows NO PoisonObj artifact", path_join(work_dir, "turn3.png")))
+        return (arts, items)
+    }
+    if task_id == "bku1-program-run" {
+        let arts = Vec.with_capacity<str>(2u64)
+        arts.push(path_join(work_dir, "bku1.png"))
+        arts.push(path_join(work_dir, "mutate.blood"))
+        let items = Vec.with_capacity<VisualRubricItem>(1u64)
+        items.push(tm_rubric_item("BkuHero is visible, lit, and properly framed on the floor", path_join(work_dir, "bku1.png")))
+        return (arts, items)
+    }
+    if task_id == "bake-game-asset" {
+        let arts = Vec.with_capacity<str>(4u64)
+        arts.push(path_join(work_dir, "crate_preview.png"))
+        arts.push(path_join(work_dir, "crate_albedo.png"))
+        arts.push(path_join(work_dir, "crate_normal.png"))
+        arts.push(path_join(work_dir, "crate.glb"))
+        let items = Vec.with_capacity<VisualRubricItem>(3u64)
+        items.push(tm_rubric_item("crate_preview.png shows a cleanly lit, framed Crate with procedural relief", path_join(work_dir, "crate_preview.png")))
+        items.push(tm_rubric_item("crate_albedo.png shows clean UV islands with colorful procedural pattern and margin", path_join(work_dir, "crate_albedo.png")))
+        items.push(tm_rubric_item("crate_normal.png shows tangent-space blue/lavender normal islands with bump detail", path_join(work_dir, "crate_normal.png")))
+        return (arts, items)
+    }
+    if task_id == "edit-audio-master" {
+        let arts = Vec.with_capacity<str>(3u64)
+        arts.push(path_join(work_dir, "contact.png"))
+        arts.push(path_join(work_dir, "master.mp4"))
+        arts.push(path_join(work_dir, "verify.log"))
+        let items = Vec.with_capacity<VisualRubricItem>(2u64)
+        items.push(tm_rubric_item("contact.png displays all 4 distinct frames with legible labels", path_join(work_dir, "contact.png")))
+        items.push(tm_rubric_item("master.mp4 plays with audible voice + ducked music bed and no clipping", path_join(work_dir, "master.mp4")))
+        return (arts, items)
+    }
+    if task_id == "discovery-and-self-fix" {
+        let arts = Vec.with_capacity<str>(3u64)
+        arts.push(path_join(work_dir, "before.png"))
+        arts.push(path_join(work_dir, "fixed.png"))
+        arts.push(path_join(work_dir, "fixed.blend"))
+        let items = Vec.with_capacity<VisualRubricItem>(2u64)
+        items.push(tm_rubric_item("before.png shows the original defect (Hero missing/off-frame)", path_join(work_dir, "before.png")))
+        items.push(tm_rubric_item("fixed.png shows red-orange Hero seated flush on top of Pedestal, centered & uncropped", path_join(work_dir, "fixed.png")))
+        return (arts, items)
+    }
+    if task_id == "lookdev-prefinal-check" {
+        let arts = Vec.with_capacity<str>(3u64)
+        arts.push(path_join(work_dir, "final.png"))
+        arts.push(path_join(work_dir, "checked.blend"))
+        arts.push(path_join(work_dir, "report.txt"))
+        let items = Vec.with_capacity<VisualRubricItem>(2u64)
+        items.push(tm_rubric_item("Every prop rests on the table with a contact shadow; none hovers or sinks in", path_join(work_dir, "final.png")))
+        items.push(tm_rubric_item("All six props are completely inside the picture", path_join(work_dir, "final.png")))
+        return (arts, items)
+    }
+    if task_id == "error-recovery" {
+        let arts = Vec.with_capacity<str>(3u64)
+        arts.push(path_join(work_dir, "final.png"))
+        arts.push(path_join(work_dir, "dress.blood"))
+        arts.push(path_join(work_dir, "dressed.blend"))
+        let items = Vec.with_capacity<VisualRubricItem>(2u64)
+        items.push(tm_rubric_item("The vise jaw is brass with softened edges and the dark steel screw is visible", path_join(work_dir, "final.png")))
+        items.push(tm_rubric_item("Close framing with warm light and shallow depth of field", path_join(work_dir, "final.png")))
+        return (arts, items)
+    }
+    if task_id == "multi-module-cli-args" {
+        let arts = Vec.with_capacity<str>(3u64)
+        arts.push(path_join(work_dir, "shot_a.png"))
+        arts.push(path_join(work_dir, "shot_b.png"))
+        arts.push(path_join(work_dir, "shot/main.blood"))
+        let items = Vec.with_capacity<VisualRubricItem>(2u64)
+        items.push(tm_rubric_item("shot_a.png and shot_b.png are both cleanly lit and clearly reflect different CLI args", path_join(work_dir, "shot_a.png")))
+        items.push(tm_rubric_item("Compare shot_b.png placement/styling against shot_a.png", path_join(work_dir, "shot_b.png")))
+        return (arts, items)
+    }
+    if task_id == "extension-manifest-interop" {
+        let arts = Vec.with_capacity<str>(3u64)
+        arts.push(path_join(work_dir, "ext_render.png"))
+        arts.push(path_join(work_dir, "extensions/eval-prop/extension.toml"))
+        arts.push(path_join(work_dir, "ext_scene.blend"))
+        let items = Vec.with_capacity<VisualRubricItem>(1u64)
+        items.push(tm_rubric_item("ExtHero is cleanly lit, grounded, and framed in ext_render.png", path_join(work_dir, "ext_render.png")))
+        return (arts, items)
+    }
+    if task_id == "capstone-blind-production" {
+        let arts = Vec.with_capacity<str>(4u64)
+        arts.push(path_join(work_dir, "contact.png"))
+        arts.push(path_join(work_dir, "frames/frame_0000.png"))
+        arts.push(path_join(work_dir, "frames/frame_0002.png"))
+        arts.push(path_join(work_dir, "reel.mp4"))
+        let items = Vec.with_capacity<VisualRubricItem>(3u64)
+        items.push(tm_rubric_item("contact.png shows all 3 frames labelled with clear Relic motion and environment", path_join(work_dir, "contact.png")))
+        items.push(tm_rubric_item("AgX lookdev and warm/cool lighting look cohesive across the mini-production", path_join(work_dir, "frames/frame_0000.png")))
+        items.push(tm_rubric_item("reel.mp4 plays smoothly with synced mastered score audio", path_join(work_dir, "reel.mp4")))
+        return (arts, items)
+    }
+    if task_id == "farm-lan-render" {
+        let arts = Vec.with_capacity<str>(5u64)
+        arts.push(path_join(work_dir, "frames/frame_0001.png"))
+        arts.push(path_join(work_dir, "frames/frame_0003.png"))
+        arts.push(path_join(work_dir, "frames/frame_0006.png"))
+        arts.push(path_join(work_dir, "scene.blood"))
+        arts.push(path_join(work_dir, "farm_status.log"))
+        let items = Vec.with_capacity<VisualRubricItem>(3u64)
+        items.push(tm_rubric_item("Frame 1 shows a cleanly lit, framed subject on a grounded scene", path_join(work_dir, "frames/frame_0001.png")))
+        items.push(tm_rubric_item("Frame 3 shows intermediate motion matching the 6-frame animation", path_join(work_dir, "frames/frame_0003.png")))
+        items.push(tm_rubric_item("Frame 6 shows clear, consistent motion with no blank or mismatched tiles", path_join(work_dir, "frames/frame_0006.png")))
+        return (arts, items)
+    }
+    if task_id == "builtin-snow-fluid" {
+        let arts = Vec.with_capacity<str>(3u64)
+        arts.push(path_join(work_dir, "frame_00.png"))
+        arts.push(path_join(work_dir, "frame_06.png"))
+        arts.push(path_join(work_dir, "scene.blood"))
+        let items = Vec.with_capacity<VisualRubricItem>(3u64)
+        items.push(tm_rubric_item("Frame 0 shows clean bright snow with surrounding static ground seamlessly matching the simulated snow patch", path_join(work_dir, "frame_00.png")))
+        items.push(tm_rubric_item("Frame 6 shows the impacting object indenting/displacing the snow and the dynamic liquid interacting with and wetting/staining it", path_join(work_dir, "frame_06.png")))
+        items.push(tm_rubric_item("scene.blood uses built-in s.snow, s.snow_look, s.liquid + preset, and two-way snow-fluid coupling with no hand-rolled SSS shader", path_join(work_dir, "scene.blood")))
+        return (arts, items)
+    }
+    if task_id == "snow-wading-native" {
+        let arts = Vec.with_capacity<str>(6u64)
+        arts.push(path_join(work_dir, "frames/frame_00.png"))
+        arts.push(path_join(work_dir, "frames/frame_04.png"))
+        arts.push(path_join(work_dir, "frames/frame_08.png"))
+        arts.push(path_join(work_dir, "sheet.png"))
+        arts.push(path_join(work_dir, "wade.mp4"))
+        arts.push(path_join(work_dir, "scene.blood"))
+        let items = Vec.with_capacity<VisualRubricItem>(5u64)
+        items.push(tm_rubric_item("Frame 0 shows a layered packed/powdery snow bed with the wading boot/leg plunged into the surface", path_join(work_dir, "frames/frame_00.png")))
+        items.push(tm_rubric_item("Frame 4 shows clear striding motion with displaced snow and native airborne powder", path_join(work_dir, "frames/frame_04.png")))
+        items.push(tm_rubric_item("Frame 8 shows the boot/leg lifted clear with packed snow clinging to its lower surface", path_join(work_dir, "frames/frame_08.png")))
+        items.push(tm_rubric_item("sheet.png shows a clean labelled contact sheet of the rendered snow-wading frames", path_join(work_dir, "sheet.png")))
+        items.push(tm_rubric_item("wade.mp4 plays the native conformed snow-wading sequence smoothly", path_join(work_dir, "wade.mp4")))
+        return (arts, items)
+    }
+    if task_id == "linked-masters-continuity" {
+        let arts = Vec.with_capacity<str>(4u64)
+        arts.push(path_join(work_dir, "workbench.png"))
+        arts.push(path_join(work_dir, "cut_a.png"))
+        arts.push(path_join(work_dir, "cut_b.png"))
+        arts.push(path_join(work_dir, "shot.blood"))
+        let items = Vec.with_capacity<VisualRubricItem>(3u64)
+        items.push(tm_rubric_item("workbench.png shows a clear fast blocking preview of the linked Hero hierarchy", path_join(work_dir, "workbench.png")))
+        items.push(tm_rubric_item("cut_a.png (frame 11) shows the wide Camera A framing the blue Hero with its parented child parts", path_join(work_dir, "cut_a.png")))
+        items.push(tm_rubric_item("cut_b.png (frame 12) cuts cleanly to the closer Camera B with consistent Hero position and blue shading", path_join(work_dir, "cut_b.png")))
+        return (arts, items)
+    }
+    if task_id == "fast-lookdev-iteration" {
+        let arts = Vec.with_capacity<str>(4u64)
+        arts.push(path_join(work_dir, "blocking_workbench.png"))
+        arts.push(path_join(work_dir, "hero_v1.png"))
+        arts.push(path_join(work_dir, "hero_v2.png"))
+        arts.push(path_join(work_dir, "final.blend"))
+        let items = Vec.with_capacity<VisualRubricItem>(3u64)
+        items.push(tm_rubric_item("blocking_workbench.png shows a fast, clearly framed Workbench blocking pass of Hero on Floor", path_join(work_dir, "blocking_workbench.png")))
+        items.push(tm_rubric_item("hero_v1.png shows the initial Cycles look-dev pass on the same grounded scene", path_join(work_dir, "hero_v1.png")))
+        items.push(tm_rubric_item("hero_v2.png shows a clear lighting and material refinement over hero_v1.png with no duplicate geometry", path_join(work_dir, "hero_v2.png")))
+        return (arts, items)
+    }
+    if task_id == "bulk-instancing-pointcloud" {
+        let arts = Vec.with_capacity<str>(4u64)
+        arts.push(path_join(work_dir, "frame_0000.png"))
+        arts.push(path_join(work_dir, "frame_0006.png"))
+        arts.push(path_join(work_dir, "scene.blend"))
+        arts.push(path_join(work_dir, "scene.blood"))
+        let items = Vec.with_capacity<VisualRubricItem>(2u64)
+        items.push(tm_rubric_item("frame_0000.png shows a dense, lit field of instanced mesh elements and native point-cloud particles over a grounded subject", path_join(work_dir, "frame_0000.png")))
+        items.push(tm_rubric_item("frame_0006.png shows clear drifting/falling motion relative to frame_0000.png with no black-frame or missing-geometry artifacts", path_join(work_dir, "frame_0006.png")))
+        return (arts, items)
+    }
+    if task_id == "farm-url-ext-single-upload" {
+        let arts = Vec.with_capacity<str>(4u64)
+        arts.push(path_join(work_dir, "frames/frame_0001.png"))
+        arts.push(path_join(work_dir, "frames/frame_0003.png"))
+        arts.push(path_join(work_dir, "ext_list.log"))
+        arts.push(path_join(work_dir, "farm_status.log"))
+        let items = Vec.with_capacity<VisualRubricItem>(2u64)
+        items.push(tm_rubric_item("frame_0001.png shows the lit, framed scene including the extension-backed actor rendered on the paired worker", path_join(work_dir, "frames/frame_0001.png")))
+        items.push(tm_rubric_item("frame_0003.png shows clear motion relative to frame_0001.png with no blank or corrupted tiles", path_join(work_dir, "frames/frame_0003.png")))
+        return (arts, items)
+    }
+    (Vec.new<str>(), Vec.new<VisualRubricItem>())
+}

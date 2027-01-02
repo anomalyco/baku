@@ -31,21 +31,21 @@ pub struct ResponseOutcome {
     pub msg: str
 }
 
-priv fn sess_build_items() -> Vec<str> needs { ba_bridge.Bridge } {
-    ba_bridge.decode_bsl(ba_bridge.rt_static_data(6u8))
+priv fn sess_build_items() -> Vec<str> needs { ba_host.HostOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
+    ba_host.decode_bsl(rt_static_data(6u8))
 }
 
-pub fn sess_build_version() -> str needs { ba_bridge.Bridge } {
+pub fn sess_build_version() -> str needs { ba_host.HostOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
     let items = sess_build_items()
     if items.len() > 0u64 { items[0].clone() } else { "0.0.0".clone() }
 }
 
-pub fn sess_build_commit() -> str needs { ba_bridge.Bridge } {
+pub fn sess_build_commit() -> str needs { ba_host.HostOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
     let items = sess_build_items()
     if items.len() > 1u64 { items[1].clone() } else { "unknown".clone() }
 }
 
-pub fn sess_build_commit_time() -> str needs { ba_bridge.Bridge } {
+pub fn sess_build_commit_time() -> str needs { ba_host.HostOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
     let items = sess_build_items()
     if items.len() > 3u64 { items[3].clone() } else { "".clone() }
 }
@@ -129,7 +129,7 @@ priv fn sess_idle_override(g: Globals) -> Option<u64> {
 }
 
 pub fn sess_manager(g: Globals) -> ba_supervisor.SessionManager
-    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
     let cfg = match cli_load_config() {
         .Ok(c) => c
         .Err(_) => ba_protocol.BaConfig.default()
@@ -402,7 +402,7 @@ priv fn sess_liveness_pid(l: ba_supervisor.Liveness) -> Option<u32> {
 }
 
 pub fn sess_check_protocol(g: Globals, session: CliSession) -> Result<(), CliError>
-    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
     let mgr = sess_manager(g.clone())
     let ours = ba_protocol.PROTOCOL_VERSION
     let theirs_opt = ba_supervisor.SessionManager.protocol_of(mgr, session.session_id.clone())
@@ -483,7 +483,7 @@ priv fn sess_older_build(peer: std.json.Value, version: str, stamp: str) -> bool
 }
 
 pub fn sess_park_stale(g: Globals, session: CliSession) -> bool
-    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
     let _ = g
     if std.sys.Env.var("BAKU_DAEMON_BIN") is .Some(_) {
         return false
@@ -574,7 +574,7 @@ priv fn sess_abs_cwd(path: str) -> str needs { std.sys.Fs } {
 }
 
 priv fn sess_fast_record_session(g: Globals, name: str) -> Option<CliSession>
-    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
     let mgr = sess_manager(g)
     let .Some(rec) = ba_supervisor.SessionManager.read_record(mgr.clone(), name) else { return .None }
     let liveness = ba_supervisor.probe_lock(ba_supervisor.life_lock_path(mgr.runtime_root.clone(), name))
@@ -601,7 +601,7 @@ priv fn sess_mark_adopted(mut mgr: ba_supervisor.SessionManager, name: str, toke
 }
 
 priv fn sess_ensure_slow(g: Globals, name: str) -> Result<CliSession, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs } {
     let root = cli_runtime_root(g.clone())
     let mgr = sess_manager(g.clone())
     if name != ba_supervisor.DEFAULT_SESSION {
@@ -647,7 +647,7 @@ priv fn sess_ensure_slow(g: Globals, name: str) -> Result<CliSession, CliError>
 }
 
 pub fn sess_ensure_session(g: Globals, name: str, start: SessionStart) -> Result<CliSession, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs } {
     sess_validate_name(name.clone())?
     if sess_fast_record_session(g.clone(), name.clone()) is .Some(fast) {
         let shutdown_attach = match start {
@@ -721,7 +721,7 @@ priv fn sess_same_path(a: str, b: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn sess_token_for_socket(g: Globals, socket: str) -> Option<str>
-    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
     let mgr = sess_manager(g)
     let recs = ba_supervisor.SessionManager.list_records(mgr)
     let i: u64 = 0
@@ -735,7 +735,7 @@ priv fn sess_token_for_socket(g: Globals, socket: str) -> Option<str>
 }
 
 pub fn sess_resolve_for_call(g: Globals, start: SessionStart) -> Result<CliSession, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs } {
     if g.socket.len() > 0u64 {
         let token: Option<str> = .None
         if sess_explicit_token(g.clone()) is .Some(t) {
@@ -814,13 +814,13 @@ pub fn sess_status_json(st: ba_supervisor.SessionStatus) -> std.json.Value {
     o.finish()
 }
 
-pub fn sess_worker_status() -> std.json.Value needs { ba_bridge.Bridge } {
+pub fn sess_worker_status() -> std.json.Value needs { ba_host.HostOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
     let payload = Vec.new<u8>()
     payload.push(4u8)
-    let rc = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_NATIVE_FRAME_OP, payload)
+    let res = ba_host.native_frame_op(payload)
     let o = std.json.object()
-    if rc == 0 {
-        let raw = ba_bridge.take_out_str()
+    if res.0 == 0 {
+        let raw = std.Vec.into_str_lossy(res.1)
         let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw)
         match parsed {
             .Ok(v) => {
@@ -862,7 +862,7 @@ priv fn sess_command_error(e: ba_protocol.CommandError) -> CliError {
 }
 
 priv fn sess_augment_status(g: Globals, root: str, info: std.json.Value) -> Result<std.json.Value, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.FsSys, ba_core.CoreOs } {
     let cfg_res = ba_protocol.BaConfig.load()
     let cfg = match cfg_res {
         .Ok(c) => c
@@ -1020,7 +1020,7 @@ priv fn sess_tasks_status_board(root: str, cfg: ba_protocol.BaConfig) -> Result<
 }
 
 pub fn sess_parked_status(g: Globals, root: str, name: str) -> Result<Option<std.json.Value>, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.FsSys, ba_core.CoreOs } {
     match ba_supervisor.validate_session_id(name.clone()) {
         .Err(_) => return .Ok(.None)
         .Ok(_) => {}
@@ -1128,7 +1128,7 @@ priv fn sess_attach_logical_list(root: str, value: std.json.Value) -> std.json.V
 }
 
 priv fn sess_build_inactive_status(g: Globals, root: str, name: str, state: str, note: str, warn: bool) -> Result<std.json.Value, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.FsSys, ba_core.CoreOs } {
     let o = std.json.object()
     o.push("session_id", .Str { value: name.clone() })
     o.push("state", .Str { value: state.clone() })
@@ -1151,7 +1151,7 @@ priv fn sess_build_inactive_status(g: Globals, root: str, name: str, state: str,
 }
 
 pub fn sess_offline_status(g: Globals, root: str, name: str) -> Result<Option<std.json.Value>, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.FsSys, ba_core.CoreOs } {
     match ba_supervisor.validate_session_id(name.clone()) {
         .Err(_) => return .Ok(.None)
         .Ok(_) => {}
@@ -1184,7 +1184,7 @@ pub fn sess_offline_status(g: Globals, root: str, name: str) -> Result<Option<st
 }
 
 pub fn sess_list_logical(g: Globals) -> Result<std.json.Value, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.FsSys, ba_core.CoreOs } {
     if g.socket.len() > 0u64 {
         let opts = ba_mcp.SessionClientOptions.default()
         opts.session_id = "default".clone()
@@ -1217,7 +1217,7 @@ pub fn sess_list_logical(g: Globals) -> Result<std.json.Value, CliError>
 }
 
 pub fn sess_logical_dispatch(g: Globals, command: str, params: std.json.Value) -> Result<Option<std.json.Value>, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ba_supervisor.SupOs, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs } {
     let creating = ba_mcp.policy(command.clone()) == ba_mcp.ToolPolicy.CreateOrReplace
     let key_opt: Option<str> = if g.request_key.len() > 0u64 { .Some(g.request_key.clone()) } else { .None }
     if key_opt is .Some(_) && !creating {
@@ -1265,7 +1265,7 @@ pub fn sess_call_logical(
     params: std.json.Value,
     key: Option<str>,
 ) -> Result<std.json.Value, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ba_supervisor.SupOs, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs } {
     let opts = ba_mcp.SessionClientOptions.default()
     opts.session_id = name.clone()
     opts.runtime_dir = sess_runtime_opt(g.clone())
@@ -1333,7 +1333,7 @@ pub fn sess_stop_json(name: str, outcome: ba_supervisor.SessionStopOutcome, kill
 }
 
 pub fn sess_stop_session(g: Globals, name: str, kill: bool) -> Result<std.json.Value, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.FsSys, ba_core.CoreOs } {
     sess_validate_name(name.clone())?
     let mgr = sess_manager(g.clone())
     let outcome = match ba_supervisor.session_stop_outcome(mut mgr, name.clone(), kill) {
@@ -1345,7 +1345,7 @@ pub fn sess_stop_session(g: Globals, name: str, kill: bool) -> Result<std.json.V
 }
 
 pub fn sess_stop_default_or_hint(g: Globals, kill: bool) -> Result<std.json.Value, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.FsSys, ba_core.CoreOs } {
     let mgr = sess_manager(g.clone())
     let outcome = match ba_supervisor.session_stop_outcome(mut mgr, "default".clone(), kill) {
         .Ok(o) => o
@@ -1383,7 +1383,7 @@ pub fn sess_stop_default_or_hint(g: Globals, kill: bool) -> Result<std.json.Valu
 }
 
 pub fn sess_stop_all_sessions(g: Globals, kill: bool) -> Result<std.json.Value, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.FsSys, ba_core.CoreOs } {
     let mgr0 = sess_manager(g.clone())
     let recs = ba_supervisor.SessionManager.list_records(mgr0)
     let results = std.buf.new<std.json.Value>()
@@ -1411,7 +1411,7 @@ pub fn sess_stop_all_sessions(g: Globals, kill: bool) -> Result<std.json.Value, 
 }
 
 pub fn sess_session_status(g: Globals, name: str) -> Result<std.json.Value, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.FsSys, ba_core.CoreOs } {
     sess_validate_name(name.clone())?
     let mgr = sess_manager(g)
     match ba_supervisor.SessionManager.status(mgr, name) {
@@ -1421,7 +1421,7 @@ pub fn sess_session_status(g: Globals, name: str) -> Result<std.json.Value, CliE
 }
 
 pub fn sess_list_sessions(g: Globals) -> std.json.Value
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.FsSys, ba_core.CoreOs } {
     let mgr = sess_manager(g)
     let states = ba_supervisor.SessionManager.list_sessions(mut mgr)
     let sessions = std.buf.new<std.json.Value>()
@@ -1439,7 +1439,7 @@ pub fn sess_list_sessions(g: Globals) -> std.json.Value
 // --- response / RPC plumbing ----------------------------------------------------------------
 
 pub fn sess_response_value(resp: ba_protocol.Response, session: str) -> std.json.Value
-    needs { ba_bridge.Bridge } {
+    needs { ba_host.HostOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
     let value = ba_protocol.Response.to_json_value(resp.clone())
     ba_protocol.json_obj_remove(mut value, "build")
     if ba_protocol.json_obj_get(value.clone(), "error") is .Some(errv) {
@@ -1453,7 +1453,7 @@ pub fn sess_response_value(resp: ba_protocol.Response, session: str) -> std.json
 }
 
 pub fn sess_print_response_error(resp: ba_protocol.Response, session: str, pretty: bool) -> ()
-    needs { ba_bridge.Bridge, std.sys.Stdio } {
+    needs { ba_host.HostOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs, std.sys.Stdio } {
     let value = sess_response_value(resp, session)
     let text = if pretty {
         ba_protocol.json_encode_pretty_sorted(value)
@@ -1524,7 +1524,7 @@ priv fn sess_connect_fail(session: CliSession, msg: str) -> CliError {
 }
 
 priv fn sess_recover_session(g: Globals) -> Result<CliSession, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ba_supervisor.SupOs, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs } {
     let name = session_name(g.clone())
     let fresh = sess_ensure_slow(g.clone(), name)?
     if sess_explicit_token(g.clone()) is .Some(t) {
@@ -1746,7 +1746,7 @@ pub fn sess_daemon_info(mut value: std.json.Value) {
 }
 
 priv fn sess_daemon_status(g: Globals, value_in: std.json.Value, resolved: CliSession) -> Result<std.json.Value, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.FsSys, ba_core.CoreOs } {
     let value = value_in.clone()
     if ba_protocol.json_obj_get(value.clone(), "entities") is .None {
         let client = ba_supervisor.SessionClient.new(resolved.socket_path.clone(), resolved.token ?? "".clone())
@@ -1775,7 +1775,7 @@ priv fn sess_daemon_status(g: Globals, value_in: std.json.Value, resolved: CliSe
 }
 
 priv fn sess_annotate(g: Globals, command: str, status: bool, value: std.json.Value) -> Result<std.json.Value, CliError>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ba_supervisor.SupOs, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs } {
     if status {
         let owner = sess_resolve_for_call(g.clone(), .Disabled)?
         return sess_daemon_status(g, value.clone(), owner)
@@ -1816,7 +1816,7 @@ priv fn sess_try_logical_result(
     pretty: bool,
     eta_warning: str,
 ) -> i32
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, ba_supervisor.SupOs, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs } {
     let annotated = match sess_annotate(g.clone(), command, status, value) {
         .Ok(v) => v
         .Err(e) => return sess_print_err(e, pretty)
@@ -1878,7 +1878,7 @@ pub fn cli_run_command_with_id(
     request_id: Option<str>,
     eta_warning: str,
 ) -> i32
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs, ba_supervisor.SupOs, ba_ext.ExtOs } {
     let status = cmd == "status" && tokens.len() == 0u64
     let command = cmd.clone()
     if status {
@@ -2045,7 +2045,7 @@ pub fn cli_run_command_with_id(
 }
 
 pub fn cli_run_command(g: Globals, cmd: str, tokens: Vec<str>) -> i32
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Tty, std.sys.Signals, std.sys.Unix, std.sys.Threads, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs, ba_supervisor.SupOs, ba_ext.ExtOs } {
     cli_run_command_with_id(g, cmd, tokens, .None, "".clone())
 }
 
@@ -2058,7 +2058,7 @@ priv fn sess_daemon_command(
     request_id: Option<str>,
     eta_warning: str,
 ) -> i32
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs, ba_supervisor.SupOs } {
     if status && g.socket.len() == 0u64 {
         let root = cli_runtime_root(g.clone())
         let name = session_name(g.clone())
@@ -2318,7 +2318,7 @@ priv fn sess_noreply_error(msg: str) -> CliError {
 }
 
 pub fn cli_ensure_session(g: Globals) -> Result<(str, str, str), CliError>
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs, ba_supervisor.SupOs } {
     let start: SessionStart = if g.no_start { .Disabled } else { .Auto }
     let resolved = sess_resolve_for_call(g, start)?
     let tok = match resolved.token {
@@ -2329,7 +2329,7 @@ pub fn cli_ensure_session(g: Globals) -> Result<(str, str, str), CliError>
 }
 
 pub fn cli_send_session_rpc(g: Globals, cmd: str, params: std.json.Value) -> Result<std.json.Value, CliError>
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs, ba_supervisor.SupOs } {
     let start = sess_start_for_command(cmd.clone(), g.no_start)
     let resolved = sess_resolve_for_call(g.clone(), start.clone())?
     if g.socket.len() == 0u64 && cmd != "session.ping" && cmd != "session.shutdown" {
@@ -2419,7 +2419,7 @@ pub fn cli_send_session_rpc(g: Globals, cmd: str, params: std.json.Value) -> Res
 }
 
 priv fn sess_explain_other_build(g: Globals, error: CliError, daemon: Option<str>, session: str) -> CliError
-    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_bridge.Bridge } {
+    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_host.HostOs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
     let _ = g
     let out = error.clone()
     let cli_build = sess_build_commit()
@@ -2449,7 +2449,7 @@ priv fn sess_explain_other_build(g: Globals, error: CliError, daemon: Option<str
 // --- daemon subcommands and session.list ----------------------------------------------------
 
 pub fn exec_daemon(g: Globals, args: Vec<str>) -> i32
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs, ba_supervisor.SupOs } {
     let operation: Option<str> = .None
     let name: Option<str> = .None
     let all = false
@@ -2576,7 +2576,7 @@ pub fn exec_daemon(g: Globals, args: Vec<str>) -> i32
 }
 
 pub fn exec_session_list(g: Globals, args: Vec<str>) -> i32
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs, ba_supervisor.SupOs } {
     let pretty = g.pretty
     let i: u64 = 0
     while i < args.len() {
@@ -2667,7 +2667,7 @@ priv fn sess_mcp_canonical_project(path: str) -> Result<str, CliError> needs { s
 }
 
 pub fn exec_mcp(g: Globals, args: Vec<str>) -> i32
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Threads, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Threads, ba_host.HostOs, std.sys.FsSys, ba_core.CoreOs, ba_supervisor.SupOs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     if sess_mcp_edit_arg(args.clone()) is .Some(raw_edit) {
         match sess_mcp_canonical_project(raw_edit) {
             .Ok(project) => {

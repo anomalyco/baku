@@ -1,0 +1,129 @@
+//! Listing a mesh's attributes.
+
+namespace ba_core.dom
+
+/// One attribute of a mesh, with Blender's names for its domain and its type.
+pub struct MeshAttributeInfo {
+    pub name: str
+    /// `POINT`, `EDGE`, `FACE` or `CORNER`.
+    pub domain: str
+    /// `FLOAT`, `INT`, `FLOAT_VECTOR`, `FLOAT_COLOR`, `BYTE_COLOR`, ...
+    pub data_type: str
+    /// The elements of its domain the mesh has.
+    pub len: u64
+}
+
+priv fn dbat_mesh_domain_name(domain: i64) -> str {
+    if domain == 0i64 {
+        return "POINT"
+    }
+    if domain == 1i64 {
+        return "EDGE"
+    }
+    if domain == 2i64 {
+        return "FACE"
+    }
+    if domain == 3i64 {
+        return "CORNER"
+    }
+    ""
+}
+
+priv fn dbat_mesh_data_type_name(data_type: i64) -> str {
+    if data_type == 0i64 {
+        return "BOOLEAN"
+    }
+    if data_type == 1i64 {
+        return "INT8"
+    }
+    if data_type == 2i64 {
+        return "INT16_2D"
+    }
+    if data_type == 3i64 {
+        return "INT"
+    }
+    if data_type == 4i64 {
+        return "INT32_2D"
+    }
+    if data_type == 5i64 {
+        return "FLOAT"
+    }
+    if data_type == 6i64 {
+        return "FLOAT2"
+    }
+    if data_type == 7i64 {
+        return "FLOAT_VECTOR"
+    }
+    if data_type == 8i64 {
+        return "FLOAT4X4"
+    }
+    if data_type == 9i64 {
+        return "BYTE_COLOR"
+    }
+    if data_type == 10i64 {
+        return "FLOAT_COLOR"
+    }
+    if data_type == 11i64 {
+        return "QUATERNION"
+    }
+    if data_type == 12i64 {
+        return "STRING"
+    }
+    if data_type == 13i64 {
+        return "FLOAT4"
+    }
+    ""
+}
+
+/// The attributes a mesh (a Mesh, or an Object using one) stores, in stored order. An
+/// attribute on a domain or of a type Blender has no name for is left out.
+pub fn NativeEngine.mesh_attributes(eng: NativeEngine, h: Handle) -> Result<Vec<MeshAttributeInfo>, ShimError> {
+    let value = eng.value(h)?
+    let mesh: ba_blend.Value = value
+    if value.ty == "Object" {
+        match value.follow("data") {
+            .Some(m) => {
+                if m.ty != "Mesh" {
+                    return .Err(ShimError.invalid("object has no mesh data"))
+                }
+                mesh = m
+            }
+            .None => {
+                return .Err(ShimError.invalid("object has no mesh data"))
+            }
+        }
+    } else if value.ty != "Mesh" {
+        let ty = value.ty.clone()
+        return .Err(ShimError.invalid("expected a Mesh or Object handle, got ${ty}"))
+    }
+    let counts = bulk_mesh_counts(mesh)?
+    let attrs = bulk_collect_attrs(mesh, counts)?
+    let out = Vec.with_capacity<MeshAttributeInfo>(attrs.len())
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        let attr = attrs[i]
+        let domain = dbat_mesh_domain_name(attr.domain)
+        if !domain.is_empty() {
+            let data_type = dbat_mesh_data_type_name(attr.data_type)
+            if !data_type.is_empty() {
+                let len: u64 = if attr.domain == 0i64 {
+                    counts.verts
+                } else if attr.domain == 1i64 {
+                    counts.edges
+                } else if attr.domain == 2i64 {
+                    counts.faces
+                } else {
+                    counts.corners
+                }
+                out.push(MeshAttributeInfo {
+                    name: attr.name.clone()
+                    domain: domain
+                    data_type: data_type
+                    len: len
+                })
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(out)
+}

@@ -1,0 +1,1045 @@
+namespace ba_anim.rig
+
+// Unit tests for pose evaluation and rig weight mapping.
+
+priv const rgt_BONE_CONNECTED: i32 = 16i32
+priv const rgt_INHERIT_FULL: i32 = 0i32
+priv const rgt_INHERIT_NONE: i32 = 3i32
+
+priv fn rgt_assert_mat(a: math.Mat4, b: math.Mat4, eps: f32) {
+    let ca = ba_anim.m4_to_cols_arr(a)
+    let cb = ba_anim.m4_to_cols_arr(b)
+    let i = 0u64
+    while i < 16u64 {
+        assert std.f32.abs(ca[i] - cb[i]) <= eps
+        i += 1u64
+    }
+}
+
+priv fn rgt_assert_vec(a: math.Vec3, b: math.Vec3, eps: f32) {
+    assert math.Vec3.distance(a, b) <= eps
+}
+
+priv fn rgt_make_bone(
+    name: str,
+    parent: Option<u64>,
+    parent_length: f32,
+    bone_mat: math.Mat3,
+    rest: math.Mat4,
+    length: f32,
+    flag: i32,
+    inherit: i32,
+) -> ba_anim.blend.Bone {
+    let head = math.Vec4.truncate(rest.w_axis)
+    let tail = math.Vec3.add(head, math.Vec3.scale(math.Vec4.truncate(rest.y_axis), length))
+    let local_head = head
+    if (flag & rgt_BONE_CONNECTED) != 0i32 {
+        local_head = math.Vec3.ZERO
+    } else if parent is .Some(_) {
+        local_head = math.Vec3.new(head.x, head.y - parent_length, head.z)
+    }
+    let bone = ba_anim.blend.Bone.default()
+    bone.old = 0u64
+    bone.name = name.clone()
+    bone.parent = parent
+    bone.parent_old = 0u64
+    bone.children = Vec.new<u64>()
+    bone.head = ba_anim.v3_to_arr(local_head)
+    bone.tail = ba_anim.v3_to_arr(tail)
+    bone.roll = 0.0f32
+    bone.arm_head = ba_anim.v3_to_arr(head)
+    bone.arm_tail = ba_anim.v3_to_arr(tail)
+    bone.arm_roll = 0.0f32
+    bone.rest = ba_anim.m4_to_cols_2d(rest)
+    bone.bone_mat = ba_anim.m3_to_cols_2d(bone_mat)
+    bone.length = length
+    bone.flag = flag
+    bone.segments = 1i16
+    bone.inherit_scale_mode = inherit
+    return bone
+}
+
+priv fn rgt_armature(bones: Vec<ba_anim.blend.Bone>) -> ba_anim.blend.Armature {
+    let roots = Vec.with_capacity<u64>(bones.len())
+    let i = 0u64
+    while i < bones.len() {
+        if bones[i].parent is .None {
+            roots.push(i)
+        }
+        i += 1u64
+    }
+    let arm = ba_anim.blend.Armature.default()
+    arm.old = 0u64
+    arm.name = "Armature"
+    arm.flag = 0i32
+    arm.bones = bones.clone()
+    arm.roots = roots
+    return arm
+}
+
+priv fn rgt_chain() -> ba_anim.blend.Armature {
+    let root = rgt_make_bone(
+        "root",
+        .None,
+        0.0f32,
+        math.Mat3.IDENTITY,
+        math.Mat4.IDENTITY,
+        1.0f32,
+        0i32,
+        rgt_INHERIT_FULL,
+    )
+    let child = rgt_make_bone(
+        "child",
+        .Some(0u64),
+        1.0f32,
+        math.Mat3.IDENTITY,
+        math.Mat4.from_translation(math.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+        1.0f32,
+        rgt_BONE_CONNECTED,
+        rgt_INHERIT_FULL,
+    )
+    let tip = rgt_make_bone(
+        "tip",
+        .Some(1u64),
+        1.0f32,
+        math.Mat3.IDENTITY,
+        math.Mat4.from_translation(math.Vec3.new(0.0f32, 2.0f32, 0.0f32)),
+        1.0f32,
+        rgt_BONE_CONNECTED,
+        rgt_INHERIT_FULL,
+    )
+    let bones = Vec.with_capacity<ba_anim.blend.Bone>(3)
+    bones.push(root)
+    bones.push(child)
+    bones.push(tip)
+    return rgt_armature(bones)
+}
+
+priv fn rgt_space(x: f32, y: f32) -> ba_anim.pose.ObjectSpace {
+    let world = math.Mat4.from_translation(math.Vec3.new(x, y, 0.0f32))
+    return ba_anim.pose.ObjectSpace { world: world, local: math.Mat4.IDENTITY }
+}
+
+priv fn rgt_single_channel_pose(channel: ba_anim.blend.PoseChannel) -> ba_anim.blend.Pose {
+    let channels = Vec.with_capacity<ba_anim.blend.PoseChannel>(1)
+    channels.push(channel.clone())
+    let pose = ba_anim.blend.Pose.default()
+    pose.channels = channels
+    return pose
+}
+
+test "out_of_range_vertex_groups_are_ignored" {
+    let map = Vec.with_capacity<Option<u64>>(3)
+    map.push(.Some(2u64))
+    map.push(.None)
+    map.push(.Some(0u64))
+    assert rg_mapped_weight(map, 0u32) == .Some(2u64)
+    assert rg_mapped_weight(map, 1u32) is .None
+    assert rg_mapped_weight(map, 2u32) == .Some(0u64)
+    assert rg_mapped_weight(map, 3u32) is .None
+    assert rg_mapped_weight(map, 4294967295u32) is .None
+}
+
+test "pose_child_of_returns_world_only_once" {
+    let world = math.Mat4.from_translation(math.Vec3.scale(math.Vec3.X, 10.0f32))
+    let targets = Map.new<u64, ba_anim.pose.ObjectSpace>()
+    targets.insert(2u64, ba_anim.pose.ObjectSpace { world: world, local: world })
+    let flags_cases = [511i32, 1023i32]
+    let fi = 0u64
+    while fi < 2u64 {
+        let channel = ba_anim.blend.PoseChannel.default()
+        channel.name = "root"
+        let constraint = ba_anim.blend.Constraint.default()
+        constraint.kind = ba_anim.blend.CHILD_OF
+        constraint.owner_space = 2i32
+        constraint.target = 2u64
+        constraint.data_flags = flags_cases[fi]
+        constraint.influence = 0.5f32
+        let constraints = Vec.with_capacity<ba_anim.blend.Constraint>(1)
+        constraints.push(constraint)
+        channel.constraints = constraints
+        let pose = rgt_single_channel_pose(channel)
+        let plan = ba_anim.pose.PosePlan.new(rgt_chain(), 1u64, pose)?
+        let values = ba_anim.action.Values.new()
+        let matrices = ba_anim.pose.PosePlan.evaluate(
+            plan,
+            ba_anim.pose.PosePlan.channels(plan),
+            world,
+            targets,
+            values,
+        )?
+        rgt_assert_mat(matrices[0u64], math.Mat4.IDENTITY, 1e-6f32)
+        fi += 1u64
+    }
+}
+
+test "limit_location_uses_parent_scale_even_without_rotation_scale_inheritance" {
+    let arm = rgt_chain()
+    arm.bones[1u64].flag = 0i32
+    arm.bones[1u64].inherit_scale_mode = rgt_INHERIT_NONE
+    let root = ba_anim.blend.PoseChannel.default()
+    root.name = "root"
+    root.scale = [2.0f32, 1.0f32, 1.0f32]
+    let channel = ba_anim.blend.PoseChannel.default()
+    channel.name = "child"
+    channel.location = [1.0f32, 0.0f32, 0.0f32]
+    let constraint = ba_anim.blend.Constraint.default()
+    constraint.kind = ba_anim.blend.LIMIT_LOCATION
+    constraint.owner_space = 1i32
+    constraint.data_flags = 2i32
+    constraint.max = [0.5f32, 0.0f32, 0.0f32]
+    let constraints = Vec.with_capacity<ba_anim.blend.Constraint>(1)
+    constraints.push(constraint)
+    channel.constraints = constraints
+    let channels = Vec.with_capacity<ba_anim.blend.PoseChannel>(2)
+    channels.push(root)
+    channels.push(channel.clone())
+    let pose = ba_anim.blend.Pose.default()
+    pose.channels = channels
+    let plan = ba_anim.pose.PosePlan.new(arm, 1u64, pose)?
+    let targets = Map.new<u64, ba_anim.pose.ObjectSpace>()
+    let values = ba_anim.action.Values.new()
+    let matrices = ba_anim.pose.PosePlan.evaluate(
+        plan,
+        ba_anim.pose.PosePlan.channels(plan),
+        math.Mat4.IDENTITY,
+        targets,
+        values,
+    )?
+    rgt_assert_vec(
+        math.Vec4.truncate(matrices[1u64].w_axis),
+        math.Vec3.new(1.0f32, 1.0f32, 0.0f32),
+        1e-6f32,
+    )
+}
+
+test "partial_ik_keeps_joints_connected_and_accepts_pre_ik_targets" {
+    let channel = ba_anim.blend.PoseChannel.default()
+    channel.name = "child"
+    let copy_rot = ba_anim.blend.Constraint.default()
+    copy_rot.kind = ba_anim.blend.COPY_ROTATION
+    copy_rot.target = 1u64
+    copy_rot.subtarget = "root"
+    copy_rot.data_flags = 7i32
+    let ik_c = ba_anim.blend.Constraint.default()
+    ik_c.kind = ba_anim.blend.IK
+    ik_c.target = 2u64
+    ik_c.pole_target = 3u64
+    ik_c.chain_length = 2u64
+    ik_c.iterations = 32u64
+    ik_c.data_flags = 1i32
+    ik_c.influence = 0.5f32
+    let constraints = Vec.with_capacity<ba_anim.blend.Constraint>(2)
+    constraints.push(copy_rot)
+    constraints.push(ik_c)
+    channel.constraints = constraints
+    let pose = rgt_single_channel_pose(channel)
+    let targets = Map.new<u64, ba_anim.pose.ObjectSpace>()
+    targets.insert(2u64, rgt_space(-2.0f32, 0.0f32))
+    targets.insert(3u64, rgt_space(-1.0f32, -1.0f32))
+    let plan = ba_anim.pose.PosePlan.new(rgt_chain(), 1u64, pose)?
+    let values = ba_anim.action.Values.new()
+    let matrices = ba_anim.pose.PosePlan.evaluate(
+        plan,
+        ba_anim.pose.PosePlan.channels(plan),
+        math.Mat4.IDENTITY,
+        targets,
+        values,
+    )?
+    rgt_assert_vec(
+        math.Vec4.truncate(matrices[1u64].w_axis),
+        math.Mat4.transform_point3(matrices[0u64], math.Vec3.Y),
+        1e-6f32,
+    )
+}
+
+test "pole_reference_survives_disconnected_offsets" {
+    let cases = [
+        (
+            math.Vec3.new(0.5f32, 1.0f32, 0.5f32),
+            math.Vec3.scale(math.Vec3.X, 2.0f32),
+        ),
+        (
+            math.Vec3.new(2.0f32, -1.5f32, 0.0f32),
+            math.Vec3.scale(math.Vec3.Y, 2.0f32),
+        ),
+    ]
+    let ci = 0u64
+    while ci < 2u64 {
+        let offset = cases[ci].0
+        let pole = cases[ci].1
+        let arm = rgt_chain()
+        arm.bones[1u64].flag = 0i32
+        arm.bones[1u64].head = ba_anim.v3_to_arr(math.Vec3.sub(offset, math.Vec3.Y))
+        arm.bones[1u64].rest = ba_anim.m4_to_cols_2d(math.Mat4.from_translation(offset))
+        let channel = ba_anim.blend.PoseChannel.default()
+        channel.name = "child"
+        let constraint = ba_anim.blend.Constraint.default()
+        constraint.kind = ba_anim.blend.IK
+        constraint.target = 2u64
+        constraint.pole_target = 3u64
+        constraint.chain_length = 2u64
+        constraint.iterations = 500u64
+        constraint.data_flags = 1i32
+        let constraints = Vec.with_capacity<ba_anim.blend.Constraint>(1)
+        constraints.push(constraint)
+        channel.constraints = constraints
+        let pose = rgt_single_channel_pose(channel)
+        let targets = Map.new<u64, ba_anim.pose.ObjectSpace>()
+        let target_pos = math.Vec3.add(offset, math.Vec3.Y)
+        let target_world = math.Mat4.from_translation(target_pos)
+        targets.insert(2u64, ba_anim.pose.ObjectSpace {
+            world: target_world,
+            local: math.Mat4.IDENTITY,
+        })
+        let pole_world = math.Mat4.from_translation(pole)
+        targets.insert(3u64, ba_anim.pose.ObjectSpace {
+            world: pole_world,
+            local: math.Mat4.IDENTITY,
+        })
+        let plan = ba_anim.pose.PosePlan.new(arm, 1u64, pose)?
+        let values = ba_anim.action.Values.new()
+        let matrices = ba_anim.pose.PosePlan.evaluate(
+            plan,
+            ba_anim.pose.PosePlan.channels(plan),
+            math.Mat4.IDENTITY,
+            targets,
+            values,
+        )?
+        rgt_assert_mat(matrices[0u64], math.Mat4.IDENTITY, 1e-5f32)
+        rgt_assert_mat(
+            matrices[1u64],
+            math.Mat4.from_translation(offset),
+            1e-5f32,
+        )
+        ci += 1u64
+    }
+}
+
+priv fn rgt_locate_blend() -> str needs { std.sys.Fs, std.sys.Env } {
+    let flavor = std.path.host_flavor()
+    let tear_one = std.path.join_in(flavor, "tear", "blackbox")
+    let tear_two = std.path.join_in(flavor, tear_one, "tests")
+    let tear_three = std.path.join_in(flavor, tear_two, "fixtures")
+    let tear_direct = std.path.join_in(flavor, tear_three, "driver_parity.blend")
+    if std.sys.Fs.exists(tear_direct) ?? false {
+        return tear_direct
+    }
+    let tear_up1 = std.path.join_in(flavor, "../..", "tear")
+    let tear_up2 = std.path.join_in(flavor, tear_up1, "blackbox")
+    let tear_up3 = std.path.join_in(flavor, tear_up2, "tests")
+    let tear_up4 = std.path.join_in(flavor, tear_up3, "fixtures")
+    let tear_relative = std.path.join_in(flavor, tear_up4, "driver_parity.blend")
+    if std.sys.Fs.exists(tear_relative) ?? false {
+        return tear_relative
+    }
+    let one = std.path.join_in(flavor, "crates", "ba-anim")
+    let two = std.path.join_in(flavor, one, "tests")
+    let direct = std.path.join_in(flavor, two, "driver_parity.blend")
+    if std.sys.Fs.exists(direct) ?? false {
+        return direct
+    }
+    let up1 = std.path.join_in(flavor, "../..", "crates")
+    let up2 = std.path.join_in(flavor, up1, "ba-anim")
+    let up3 = std.path.join_in(flavor, up2, "tests")
+    let relative = std.path.join_in(flavor, up3, "driver_parity.blend")
+    if std.sys.Fs.exists(relative) ?? false {
+        return relative
+    }
+    let root = std.os.env("BAKU_REPO_ROOT") ?? ""
+    if root.len() > 0u64 {
+        let env1 = std.path.join_in(flavor, root, "tear")
+        let env2 = std.path.join_in(flavor, env1, "blackbox")
+        let env3 = std.path.join_in(flavor, env2, "tests")
+        let env4 = std.path.join_in(flavor, env3, "fixtures")
+        let from_env = std.path.join_in(flavor, env4, "driver_parity.blend")
+        if std.sys.Fs.exists(from_env) ?? false {
+            return from_env
+        }
+        let old1 = std.path.join_in(flavor, root, "crates")
+        let old2 = std.path.join_in(flavor, old1, "ba-anim")
+        let old3 = std.path.join_in(flavor, old2, "tests")
+        let old_env = std.path.join_in(flavor, old3, "driver_parity.blend")
+        if std.sys.Fs.exists(old_env) ?? false {
+            return old_env
+        }
+    }
+    return ""
+}
+
+priv fn rgt_lin_curve(
+    path: str,
+    index: i32,
+    frames: [f32],
+    values: [f32],
+) -> ba_anim.blend.FCurve {
+    let keyframes = Vec.with_capacity<ba_anim.blend.Keyframe>(frames.len())
+    let i = 0u64
+    while i < frames.len() {
+        let k = ba_anim.blend.Keyframe.default()
+        k.frame = frames[i]
+        k.value = values[i]
+        k.co = [frames[i], values[i]]
+        k.interpolation = 1u8
+        keyframes.push(k)
+        i += 1u64
+    }
+    let c = ba_anim.blend.FCurve.default()
+    c.rna_path = path.clone()
+    c.array_index = index
+    c.keyframes = keyframes
+    return c
+}
+
+priv fn rgt_simple_action(
+    old: u64,
+    curves: Vec<ba_anim.blend.FCurve>,
+) -> ba_anim.blend.Action {
+    let bag = ba_anim.blend.ActionChannelBag.default()
+    bag.name = "OBTest"
+    bag.slot_handle = 1i32
+    bag.fcurves = curves.clone()
+    let bags = Vec.new<ba_anim.blend.ActionChannelBag>()
+    bags.push(bag)
+    let strip = ba_anim.blend.ActionStrip.default()
+    strip.frame_start = std.f32.NEG_INFINITY
+    strip.frame_end = std.f32.INFINITY
+    strip.frame_offset = 0.0f32
+    strip.strip_type = 0i8
+    strip.channelbags = bags
+    let strips = Vec.new<ba_anim.blend.ActionStrip>()
+    strips.push(strip)
+    let layer = ba_anim.blend.ActionLayer.default()
+    layer.name = "Layer"
+    layer.influence = 1.0f32
+    layer.flags = 0i32
+    layer.mix_mode = 0i32
+    layer.strips = strips
+    let layers = Vec.new<ba_anim.blend.ActionLayer>()
+    layers.push(layer)
+    let slots = Vec.new<ba_anim.blend.ActionSlot>()
+    let s = ba_anim.blend.ActionSlot.default()
+    s.old = old + 1u64
+    s.name = "OBTest"
+    s.idtype = 1i16
+    s.handle = 1i32
+    s.flag = 0i32
+    slots.push(s)
+    let a = ba_anim.blend.Action.default()
+    a.old = old
+    a.name = "Test"
+    a.frame_start = 0.0f32
+    a.frame_end = 10.0f32
+    a.idroot = 0i32
+    a.slots = slots
+    a.layers = layers
+    return a
+}
+
+priv fn rgt_simple_anim(old: u64) -> ba_anim.blend.AnimData {
+    let d = ba_anim.blend.AnimData.default()
+    d.action = old
+    d.slot_handle = 1i32
+    d.influence = 1.0f32
+    d.blend_mode = 0i32
+    d.extend_mode = 0i32
+    d.flags = 0i32
+    return d
+}
+
+priv fn rgt_owner_index(rig: Rig) -> u64 {
+    let i = 0u64
+    while i < rig.objects.len() {
+        if rig.objects[i].id == rig.id {
+            return i
+        }
+        i += 1u64
+    }
+    return 0u64
+}
+
+priv fn rgt_hex_join(chunks: [str]) -> str {
+    let out = ""
+    for chunk in chunks {
+        out.push(chunk)
+    }
+    return out
+}
+
+priv fn rgt_segments(arm: ba_anim.blend.Armature, file: ba_anim.blend.Blend) -> ba_anim.bendy.Segments fails { ba_anim.AnimError } {
+    let owner = rg_find_object(file, "Rig")?
+    let .Some(data) = owner.follow("data") else {
+        fail ba_anim.err("missing armature data")
+    }
+    return ba_anim.bendy.Segments.new(arm, data, owner)?
+}
+
+priv fn rgt_pb_field(ty: u64, name: u64) -> ba_anim.blend.Field {
+    return ba_anim.blend.Field {
+        name: name,
+        offset: 0u64,
+        size: 0u64,
+        count: 1u64,
+        pointer: false,
+        ty: ty
+    }
+}
+
+priv fn rgt_pb_struct(name: str, ty: u64, size: u64, fields: Vec<ba_anim.blend.Field>) -> ba_anim.blend.Structure {
+    return ba_anim.blend.Structure {
+        name: name.clone(),
+        size: size,
+        ty: ty,
+        fields: fields.clone(),
+        field_index: Map.new<str, u64>()
+    }
+}
+
+priv fn rgt_pb_push_block(mut out: Vec<u8>, header: ba_anim.blend.Header, code: [u8; 4], old: u64, sdna: u64, len: u64, count: u64) -> () fails { ba_anim.blend.BlendError } {
+    let b = ba_anim.blend.Block {
+        code: code,
+        old: old,
+        sdna: sdna,
+        count: count,
+        len: len,
+        start: 0u64
+    }
+    let hdr = ba_anim.blend.Block.encode(b, header)?
+    for byte in hdr { out.push(byte) }
+}
+
+priv fn rgt_ramp_blend() -> Vec<u8> fails { ba_anim.blend.BlendError } {
+    let names = Vec.new<str>()
+    names.push("*next")
+    names.push("name[64]")
+    names.push("idname[64]")
+    names.push("*storage")
+    names.push("tot")
+    names.push("cur")
+    names.push("data[32]")
+    names.push("pos")
+    names.push("r")
+    names.push("g")
+    names.push("b")
+    names.push("a")
+    names.push("*nodetree")
+    names.push("nodes")
+    names.push("*first")
+    names.push("*last")
+    names.push("metallic")
+    names.push("roughness")
+    names.push("use_nodes")
+    let types = Vec.new<str>()
+    types.push("char")
+    types.push("int")
+    types.push("float")
+    types.push("CBData")
+    types.push("ColorBand")
+    types.push("ListBase")
+    types.push("bNode")
+    types.push("bNodeTree")
+    types.push("Material")
+    let sizes = Vec.new<u64>()
+    sizes.push(1u64)
+    sizes.push(4u64)
+    sizes.push(4u64)
+    sizes.push(20u64)
+    sizes.push(648u64)
+    sizes.push(16u64)
+    sizes.push(144u64)
+    sizes.push(16u64)
+    sizes.push(36u64)
+    let structs = Vec.new<ba_anim.blend.Structure>()
+    let fake = Vec.new<ba_anim.blend.Field>()
+    fake.push(rgt_pb_field(1u64, 4u64))
+    structs.push(rgt_pb_struct("Dummy", 1u64, 4u64, fake))
+    let mf = Vec.new<ba_anim.blend.Field>()
+    mf.push(rgt_pb_field(2u64, 8u64))
+    mf.push(rgt_pb_field(2u64, 9u64))
+    mf.push(rgt_pb_field(2u64, 10u64))
+    mf.push(rgt_pb_field(2u64, 11u64))
+    mf.push(rgt_pb_field(2u64, 16u64))
+    mf.push(rgt_pb_field(2u64, 17u64))
+    mf.push(rgt_pb_field(1u64, 18u64))
+    mf.push(rgt_pb_field(7u64, 12u64))
+    structs.push(rgt_pb_struct("Material", 8u64, 36u64, mf))
+    let tf = Vec.new<ba_anim.blend.Field>()
+    tf.push(rgt_pb_field(5u64, 13u64))
+    structs.push(rgt_pb_struct("bNodeTree", 7u64, 16u64, tf))
+    let lf = Vec.new<ba_anim.blend.Field>()
+    lf.push(rgt_pb_field(6u64, 14u64))
+    lf.push(rgt_pb_field(6u64, 15u64))
+    structs.push(rgt_pb_struct("ListBase", 5u64, 16u64, lf))
+    let nf = Vec.new<ba_anim.blend.Field>()
+    nf.push(rgt_pb_field(6u64, 0u64))
+    nf.push(rgt_pb_field(0u64, 1u64))
+    nf.push(rgt_pb_field(0u64, 2u64))
+    nf.push(rgt_pb_field(4u64, 3u64))
+    structs.push(rgt_pb_struct("bNode", 6u64, 144u64, nf))
+    let cf = Vec.new<ba_anim.blend.Field>()
+    cf.push(rgt_pb_field(1u64, 4u64))
+    cf.push(rgt_pb_field(1u64, 5u64))
+    cf.push(rgt_pb_field(3u64, 6u64))
+    structs.push(rgt_pb_struct("ColorBand", 4u64, 648u64, cf))
+    let df = Vec.new<ba_anim.blend.Field>()
+    df.push(rgt_pb_field(2u64, 7u64))
+    df.push(rgt_pb_field(2u64, 8u64))
+    df.push(rgt_pb_field(2u64, 9u64))
+    df.push(rgt_pb_field(2u64, 10u64))
+    df.push(rgt_pb_field(2u64, 11u64))
+    structs.push(rgt_pb_struct("CBData", 3u64, 20u64, df))
+    let dna = ba_anim.blend.Dna {
+        names: names,
+        bare_names: Vec.new<str>(),
+        types: types,
+        type_sizes: sizes,
+        structures: structs,
+        by_name: Map.new<str, u64>(),
+        pointer_size: 8u64,
+        endian: ba_anim.blend.Endian.Little
+    }
+    let header = ba_anim.blend.Header {
+        endian: ba_anim.blend.Endian.Little,
+        pointer_size: 8u64,
+        version: 503u16,
+        large: true
+    }
+    let out = Vec.new<u8>()
+    for b in ba_anim.blend.Header.encode(header)? { out.push(b) }
+    let ma = std.bytes.Bytes.zeroed(36u64)
+    ma.put_u64_le(28u64, 50u64)
+    rgt_pb_push_block(mut out, header, ['M','A',0u8,0u8], 40u64, 1u64, 36u64, 1u64)?
+    for b in ma.view_of() { out.push(b) }
+    let nt = std.bytes.Bytes.zeroed(16u64)
+    nt.put_u64_le(0u64, 60u64)
+    rgt_pb_push_block(mut out, header, ['N','T',0u8,0u8], 50u64, 2u64, 16u64, 1u64)?
+    for b in nt.view_of() { out.push(b) }
+    let nd = std.bytes.Bytes.zeroed(144u64)
+    nd.copy_from_str(72u64, "ShaderNodeValToRGB", 0u64, 18u64)
+    nd.put_u64_le(136u64, 70u64)
+    rgt_pb_push_block(mut out, header, ['N','T',0u8,0u8], 60u64, 4u64, 144u64, 1u64)?
+    for b in nd.view_of() { out.push(b) }
+    let cb = std.bytes.Bytes.zeroed(648u64)
+    cb.put_u32_le(0u64, 33u32)
+    cb.put_u32_le(4u64, 99u32)
+    let i = 0u64
+    while i < 32u64 {
+        cb.put_u32_le(8u64 + i * 20u64, (i.to_f32() / 32.0f32).to_bits())
+        i += 1u64
+    }
+    rgt_pb_push_block(mut out, header, ['D','A','T','A'], 70u64, 5u64, 648u64, 1u64)?
+    for b in cb.view_of() { out.push(b) }
+    let dna_bytes = ba_anim.blend.Dna.encode(dna)?
+    rgt_pb_push_block(mut out, header, ['D','N','A','1'], 0u64, 0u64, dna_bytes.len(), 1u64)?
+    for b in dna_bytes { out.push(b) }
+    rgt_pb_push_block(mut out, header, ['E','N','D','B'], 0u64, 0u64, 0u64, 0u64)?
+    return out
+}
+
+test "rig_evaluate_uses_dense_and_sparse_sampled_channels" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let path = rgt_locate_blend()
+        if path.len() == 0u64 {
+            assert false
+            return
+        }
+        let owned = ba_anim.blend.Blend.open(path)?
+        let file = ba_anim.blend.BlendOwned.as_view(owned)
+        let dense_rig = Rig.read(file, "Rig", [])?
+        let curve = rgt_lin_curve(
+            "pose.bones[\"Upper\"].location",
+            0i32,
+            [0.0f32, 1.0f32],
+            [0.0f32, 3.0f32],
+        )
+        let curves = Vec.new<ba_anim.blend.FCurve>()
+        curves.push(curve)
+        let action = rgt_simple_action(100u64, curves)
+        let data = rgt_simple_anim(100u64)
+        let oi = rgt_owner_index(dense_rig)
+        dense_rig.objects[oi].animation = .Some(data.clone())
+        dense_rig.actions.push(action.clone())
+        dense_rig.dense = ba_anim.dense.DensePose.bind(data, dense_rig.actions, dense_rig.pose)
+        assert dense_rig.dense is .Some(_)
+        dense_rig.saved_frame = .None
+        let dense_eval = Rig.evaluate(mut dense_rig, 1.0f32)?
+        assert std.f32.abs(dense_eval.bones[0u64].w_axis.x - 3.0f32) <= 1e-4f32
+
+        let sparse_rig = Rig.read(file, "Rig", [])?
+        let curve2 = rgt_lin_curve(
+            "pose.bones[\"Upper\"].location",
+            0i32,
+            [0.0f32, 1.0f32],
+            [0.0f32, 3.0f32],
+        )
+        let curves2 = Vec.new<ba_anim.blend.FCurve>()
+        curves2.push(curve2)
+        let action2 = rgt_simple_action(100u64, curves2)
+        let data2 = rgt_simple_anim(100u64)
+        let oi2 = rgt_owner_index(sparse_rig)
+        sparse_rig.objects[oi2].animation = .Some(data2.clone())
+        sparse_rig.actions.push(action2.clone())
+        sparse_rig.dense = .None
+        let rig_val = rg_find_object(file, "Rig")?
+        sparse_rig.drivers = .Some(ba_anim.driver.Drivers.read(rig_val)?)
+        sparse_rig.saved_frame = .None
+        let sparse_eval = Rig.evaluate(mut sparse_rig, 1.0f32)?
+        assert std.f32.abs(sparse_eval.bones[0u64].w_axis.x - 3.0f32) <= 1e-4f32
+    }
+}
+
+test "rig_evaluate_pose_applies_quaternion_override" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let path = rgt_locate_blend()
+        if path.len() == 0u64 {
+            assert false
+            return
+        }
+        let owned = ba_anim.blend.Blend.open(path)?
+        let file = ba_anim.blend.BlendOwned.as_view(owned)
+        let base_rig = Rig.read(file, "Rig", [])?
+        let base = Rig.evaluate(mut base_rig.clone(), 12.0f32)?
+        let over_rig = Rig.read(file, "Rig", [])?
+        let q = math.Quat.from_xyzw(0.70710677f32, 0.0f32, 0.0f32, 0.70710677f32)
+        let rots = Vec.new<(u64, math.Quat)>()
+        rots.push((0u64, q))
+        let over = Rig.evaluate_pose(mut over_rig, 12.0f32, rots)?
+        let a = ba_anim.m4_to_cols_arr(base.bones[0u64])
+        let b = ba_anim.m4_to_cols_arr(over.bones[0u64])
+        let max_diff = 0.0f32
+        let i = 0u64
+        while i < 16u64 {
+            max_diff = std.f32.max(max_diff, std.f32.abs(a[i] - b[i]))
+            i += 1u64
+        }
+        assert max_diff > 0.1f32
+    }
+}
+
+test "rig_scope_and_action_key_use_source_identity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let path = rgt_locate_blend()
+        if path.len() == 0u64 {
+            assert false
+            return
+        }
+        let first_owned = ba_anim.blend.Blend.open(path)?
+        let second_owned = ba_anim.blend.Blend.open(path)?
+        let first = ba_anim.blend.BlendOwned.as_view(first_owned)
+        let second = ba_anim.blend.BlendOwned.as_view(second_owned)
+        assert ba_anim.blend.Blend.source_id(first) != ba_anim.blend.Blend.source_id(second)
+        let v1 = rg_find_object(first, "Rig")?
+        let v2 = rg_find_object(second, "Rig")?
+        assert v1.old == v2.old
+        let scope = rg_scope_default()
+        let id1 = rg_scope_id(mut scope, v1)
+        let id2 = rg_scope_id(mut scope, v2)
+        assert id1 != id2
+        let k1 = ba_anim.constraints.action_source_key(v1)
+        let k2 = ba_anim.constraints.action_source_key(v2)
+        assert k1.source_id != k2.source_id
+        assert k1.old == k2.old
+    }
+}
+
+test "external_rig_retry_keeps_source_after_error" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let path = rgt_locate_blend()
+        if path.len() == 0u64 {
+            assert false
+            return
+        }
+        let owned = ba_anim.blend.Blend.open(path)?
+        let file = ba_anim.blend.BlendOwned.as_view(owned)
+        let arm = rgt_chain()
+        let plan = ba_anim.pose.PosePlan.from_saved(
+            arm,
+            ba_anim.blend.Pose.default(),
+            ba_anim.pose_order.Saved.default(),
+        )?
+        let segments = rgt_segments(arm, file)?
+        let obj = rg_Object {
+            id: 1u64,
+            parent: 0u64,
+            parent_inverse: math.Mat4.IDENTITY,
+            base: ba_anim.armature.Transform.default(),
+            delta: ba_anim.armature.Transform.default(),
+            animation: .None,
+            drivers: .None,
+            drivers_failed: false,
+        }
+        let objects = Vec.new<rg_Object>()
+        objects.push(obj)
+        let rig = Rig {
+            external: Sources.default(),
+            id: 1u64,
+            pose: plan,
+            objects: objects,
+            drivers: .None,
+            actions: Vec.new<ba_anim.blend.Action>(),
+            stacks: ba_anim.fmodifier.Stacks.new(),
+            dense: .None,
+            segments: segments,
+            skins: Vec.new<Skin>(),
+            saved_frame: .Some(1.0f32),
+            drivers_failed: false,
+        }
+        let targets = Vec.new<re_target>()
+        targets.push(re_target { proxy: 99u64, bone: 0u64, space: 0i32, head_tail: 0.0f32 })
+        let source = re_source { rig: rig, targets: targets }
+        let sources = Sources.default()
+        sources.rigs.insert(8u64, source)
+        let metas = Map.new<u64, ba_anim.pose.ObjectSpace>()
+        let first = try Sources.sample(mut sources, 0.0f32, mut metas)
+        assert first.is_err()
+        Sources.sample(mut sources, 1.0f32, mut metas)?
+        assert metas.contains(99u64)
+    }
+}
+
+test "dense_bind_declines_ragged_curves_before_allocation" {
+    let pose = ba_anim.pose.PosePlan.new(rgt_chain(), 1u64, ba_anim.blend.Pose.default())?
+    let rows = 65536u64
+    let keyframes = Vec.with_capacity<ba_anim.blend.Keyframe>(rows)
+    let r = 0u64
+    while r < rows {
+        let k = ba_anim.blend.Keyframe.default()
+        k.frame = r.to_f32()
+        k.value = 0.0f32
+        k.interpolation = 1u8
+        keyframes.push(k)
+        r += 1u64
+    }
+    let first = ba_anim.blend.FCurve.default()
+    first.rna_path = "pose.bones[\"root\"].location"
+    first.array_index = 0i32
+    first.keyframes = keyframes
+    let curves = Vec.with_capacity<ba_anim.blend.FCurve>(rows)
+    curves.push(first)
+    while curves.len() < rows {
+        curves.push(ba_anim.blend.FCurve.default())
+    }
+    let action = rgt_simple_action(200u64, curves)
+    let data = rgt_simple_anim(200u64)
+    let actions = Vec.new<ba_anim.blend.Action>()
+    actions.push(action)
+    assert ba_anim.dense.DensePose.bind(data, actions, pose) is .None
+}
+
+test "dense_bind_declines_inexact_large_frame_grid" {
+    let pose = ba_anim.pose.PosePlan.new(rgt_chain(), 1u64, ba_anim.blend.Pose.default())?
+    let curve = rgt_lin_curve(
+        "pose.bones[\"root\"].location",
+        0i32,
+        [8388607.5f32, 8388608.0f32],
+        [0.0f32, 3.0f32],
+    )
+    let evaluated = ba_anim.fcurve.evaluate(curve, 8388608.0f32)?
+    assert evaluated == 3.0f32
+    let curves = Vec.new<ba_anim.blend.FCurve>()
+    curves.push(curve)
+    let action = rgt_simple_action(300u64, curves)
+    let data = rgt_simple_anim(300u64)
+    let actions = Vec.new<ba_anim.blend.Action>()
+    actions.push(action)
+    assert ba_anim.dense.DensePose.bind(data, actions, pose) is .None
+}
+
+test "targetless_ik_is_ignored_without_stale_membership" {
+    let ch = ba_anim.blend.PoseChannel.default()
+    ch.name = "root"
+    let con = ba_anim.blend.Constraint.default()
+    con.kind = 3i32
+    con.data_flags = 1i32
+    con.flags = 0i32
+    con.target = 0u64
+    con.influence = 1.0f32
+    let cs = Vec.new<ba_anim.blend.Constraint>()
+    cs.push(con)
+    ch.constraints = cs
+    let plan = ba_anim.pose.PosePlan.new(rgt_chain(), 1u64, rgt_single_channel_pose(ch))?
+    assert ba_anim.pose.PosePlan.channels(plan).len() == 3u64
+    let targets = Map.new<u64, ba_anim.pose.ObjectSpace>()
+    let values = ba_anim.action.Values.new()
+    let mats = ba_anim.pose.PosePlan.evaluate(
+        plan,
+        ba_anim.pose.PosePlan.channels(plan),
+        math.Mat4.IDENTITY,
+        targets,
+        values,
+    )?
+    assert mats.len() == 3u64
+}
+
+test "blend_classic_headers_are_rejected" {
+    assert ba_anim.blend.Header.parse(std.bytes.of_str("BLENDER-v493")).is_err()
+    assert ba_anim.blend.Header.parse(std.bytes.of_str("BLENDER-v403")).is_err()
+}
+
+test "blend_mesh_computes_normals_and_rejects_bad_corner" {
+    let bytes = std.text.from_hex(rgt_hex_join(
+    [
+        "424c454e44455231372d303176303530334d45000001000000010000000000000028000000000000000100000000000000020000000000000004000000000000",
+        "0003000000030000000100000003000000030000000000000044415441030000000200000000000000d0000000000000000400000000000000706f736974696f",
+        "6e0000000000000000000000000000000000000000000000000700000000000000000000000a000000000000002e656467655f76657274730000000000000000",
+        "000000000000000000000000000400000001000000000000000b000000000000002e636f726e65725f7665727400000000000000000000000000000000000000",
+        "000300000003000000000000000c000000000000002e636f726e65725f6564676500000000000000000000000000000000000000000300000003000000000000",
+        "000d000000000000004441544100000000030000000000000008000000000000000100000000000000000000000300000044415441040000000a000000000000",
+        "00100000000000000001000000000000001400000000000000030000000000000044415441000000001400000000000000240000000000000001000000000000",
+        "000000000000000000000000000000803f0000000000000000000000000000803f0000000044415441040000000b000000000000001000000000000000010000",
+        "00000000001500000000000000030000000000000044415441000000001500000000000000180000000000000001000000000000000000000001000000010000",
+        "0002000000020000000000000044415441040000000c000000000000001000000000000000010000000000000016000000000000000300000000000000444154",
+        "410000000016000000000000000c00000000000000010000000000000000000000010000000200000044415441040000000d0000000000000010000000000000",
+        "00010000000000000017000000000000000300000000000000444154410000000017000000000000000c00000000000000010000000000000000000000010000",
+        "00020000004e54000005000000320000000000000008000000000000000100000000000000330000000000000044415441060000003300000000000000880200",
+        "00000000000100000000000000210000006300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000444e4131000000000000000000000000f001000000000000010000000000000053444e414e414d45190000",
+        "007a65726f006174747269627574655f73746f726167650076657274735f6e756d0065646765735f6e756d0066616365735f6e756d00636f726e6572735f6e75",
+        "6d002a666163655f6f66667365745f696e6469636573002a646e615f6174747269627574657300646e615f617474726962757465735f6e756d00706164006e61",
+        "6d655b33325d00646174615f7479706500646f6d61696e0073746f726167655f74797065002a646174610073697a65002a73746f7261676500746f7400637572",
+        "00646174615b33325d00706f73007200670062006100000000545950450d0000006368617200696e7400666c6f617400696e7436345f7400766f69640044756d",
+        "6d79004d6573680053746f72616765004174747200417272617900624e6f646500436f6c6f7242616e640043424461746100000000544c454e01000400040008",
+        "00000004002800100034001000080088021400000053545243080000000500010001000000060006000700010001000200010003000100040001000500010006",
+        "00070003000800070001000800010009000800050000000a0001000b0001000c0001000d0009000e000900020004000e0003000f000a0001000b0010000b0003",
+        "0001001100010012000c0013000c0005000200140002001500020016000200170002001800454e44420000000000000000000000000000000000000000000000",
+        "0000000000",
+    ]
+    ))?
+    let owned = ba_anim.blend.Blend.parse(bytes.view_of())?
+    let file = ba_anim.blend.BlendOwned.as_view(owned)
+    let mesh = file.mesh(1u64)?
+    assert mesh.positions.len() == 3u64
+    assert mesh.normals.len() == 3u64
+    assert mesh.normals[0u64][2] == 1.0f32
+    let bad = bytes.clone()
+    bad[677u64] = 37u8
+    let bad_owned = ba_anim.blend.Blend.parse(bad.view_of())?
+    let bad_file = ba_anim.blend.BlendOwned.as_view(bad_owned)
+    assert bad_file.mesh(1u64).is_err()
+}
+
+test "blend_color_ramp_clamps_tot_and_active" {
+    let owned = ba_anim.blend.Blend.parse(rgt_ramp_blend()?.view_of())?
+    let file = ba_anim.blend.BlendOwned.as_view(owned)
+    let .Some(ma) = file.get(40u64) else {
+        assert false
+        return
+    }
+    let mat = ba_anim.blend.material_from_value(ma)
+    let .Some(tree) = mat.node_tree else {
+        assert false
+        return
+    }
+    assert tree.nodes.len() == 1u64
+    let node = tree.nodes[0u64]
+    let .Some(ramp) = node.color_ramp else {
+        assert false
+        return
+    }
+    assert ramp.stops.len() == 32u64
+    assert ramp.active == 31u64
+}
+
+test "empty_linked_graph_root_returns_none" {
+    let graph = ba_anim.blend.LinkedGraph.default()
+    assert ba_anim.blend.LinkedGraph.root(graph) is .None
+    let empty = ba_anim.blend.LinkedGraph.from_files(
+        Vec.new<ba_anim.blend.LinkedFile>(),
+        Vec.new<ba_anim.blend.LinkedWarning>(),
+    )
+    assert ba_anim.blend.LinkedGraph.root(empty) is .None
+}
+
+
+test "rig_evaluate_pose_applies_constraints_for_driver_targets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let path = rgt_locate_blend()
+        if path.len() == 0u64 {
+            assert false
+            return
+        }
+        let owned = ba_anim.blend.Blend.open(path)?
+        let file = ba_anim.blend.BlendOwned.as_view(owned)
+        let rig0 = Rig.read(file, "Rig", [])?
+        let arm = ba_anim.pose.PosePlan.armature(Rig.pose(rig0)).clone()
+        let ch = ba_anim.blend.PoseChannel.default()
+        ch.name = "Lower"
+        let con = ba_anim.blend.Constraint.default()
+        con.kind = ba_anim.blend.COPY_ROTATION
+        con.target = 2u64
+        con.subtarget = ""
+        con.influence = 1.0f32
+        con.owner_space = 0i32
+        con.target_space = 0i32
+        con.data_flags = 7i32
+        let cs = Vec.new<ba_anim.blend.Constraint>()
+        cs.push(con)
+        ch.constraints = cs
+        let pose = ba_anim.blend.Pose.default()
+        let chs = Vec.new<ba_anim.blend.PoseChannel>()
+        chs.push(ch)
+        pose.channels = chs
+        let plan = ba_anim.pose.PosePlan.new(arm.clone(), 1u64, pose)?
+        let plan_ch = ba_anim.pose.PosePlan.channels(plan).to_vec()
+        let raw = ba_anim.armature.solve(arm.clone(), plan_ch.view_of(), math.Mat4.IDENTITY)?
+        let owner = rig0.objects[0u64].clone()
+        owner.id = 1u64
+        owner.parent = 0u64
+        owner.parent_inverse = math.Mat4.IDENTITY
+        owner.base = ba_anim.armature.Transform.default()
+        owner.delta = ba_anim.armature.Transform.default()
+        owner.animation = .None
+        owner.drivers = .None
+        owner.drivers_failed = false
+        let target = rig0.objects[0u64].clone()
+        target.id = 2u64
+        target.parent = 0u64
+        target.parent_inverse = math.Mat4.IDENTITY
+        target.base = ba_anim.armature.Transform.default()
+        target.base.rotation_mode = 1i32
+        target.base.rotation_euler = math.Vec3.new(0.0f32, 0.0f32, 1.5707963f32)
+        target.delta = ba_anim.armature.Transform.default()
+        target.animation = .None
+        target.drivers = .None
+        target.drivers_failed = false
+        let objects = Vec.new<rg_Object>()
+        objects.push(owner)
+        objects.push(target)
+        let rig = Rig {
+            external: Sources.default(),
+            id: 1u64,
+            pose: plan,
+            objects: objects,
+            drivers: .None,
+            actions: Vec.new<ba_anim.blend.Action>(),
+            stacks: ba_anim.fmodifier.Stacks.new(),
+            dense: .None,
+            segments: rig0.segments.clone(),
+            skins: Vec.new<Skin>(),
+            saved_frame: .None,
+            drivers_failed: false,
+        }
+        let guard = ba_anim.driver.DriverGuard.new()
+        let rots = Vec.new<(u64, math.Quat)>()
+        let frame = Rig.evaluate_pose_guarded(mut rig, 0.0f32, rots, mut guard)?
+        let a = ba_anim.m4_to_cols_arr(frame.bones[1u64])
+        let b = ba_anim.m4_to_cols_arr(raw[1u64])
+        let diff = 0.0f32
+        let i = 0u64
+        while i < 16u64 {
+            diff = diff + std.f32.abs(a[i] - b[i])
+            i += 1u64
+        }
+        assert diff > 0.5f32
+    }
+}
+

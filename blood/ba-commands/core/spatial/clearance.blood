@@ -1,0 +1,1297 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.spatial.clearance
+
+@derive(Copy, Eq)
+priv enum Target {
+    Mesh,
+    Instancer,
+    Other,
+    Shared
+}
+
+priv struct Scene {
+    priv targets: std.BTreeMap<str, (Target, u64)>
+}
+
+priv struct FrameReader {
+    priv instances: Option<ba_commands.core.spatial.clearance_instances.Instances>
+}
+
+@derive(Copy, Eq, Ord)
+priv struct VertKey {
+    priv x: u64,
+    priv y: u64,
+    priv z: u64
+}
+
+priv struct Welded {
+    priv positions: Vec<ba_commands.math.Vec3>,
+    priv triangles: Vec<[u32; 3]>
+}
+
+priv struct Welder {
+    priv positions: Vec<ba_commands.math.Vec3>,
+    priv triangles: Vec<[u32; 3]>
+}
+
+priv struct Solid {
+    priv mesh: Welded,
+    priv bvh: ba_commands.math.Bvh,
+    priv compared: ba_commands.core.mesh.compare_helpers.Solid,
+    priv id: u64
+}
+
+@derive(Copy)
+priv struct CachedMeasure {
+    priv a_id: u64,
+    priv b_id: u64,
+    priv distance: f64,
+    priv hit: bool
+}
+
+@derive(Copy)
+priv struct MeasuredOut {
+    priv distance: f64,
+    priv hit: bool
+}
+
+priv struct Request {
+    priv names: Vec<str>,
+    priv pairs: Vec<[u64; 2]>,
+    priv frames: Option<Vec<i32>>
+}
+
+priv struct Sweep {
+    priv solids: Vec<Option<Solid>>,
+    priv measured: Vec<Option<CachedMeasure>>,
+    priv next_id: u64
+}
+
+priv struct Worst {
+    priv signed: f64,
+    priv hit: bool,
+    priv frame: i32,
+    priv pair: u64,
+    priv state: str
+}
+
+priv struct ScratchPlan {
+    priv linking: ba_commands.core.spatial.clearance_instances.Linking,
+    priv realize: Vec<str>,
+    priv need: bool
+}
+
+priv fn empty_mesh(name: str) -> ba_protocol.CommandError {
+    ba_commands.core.support.validation("${name}: expected a nonempty finite triangle mesh")
+}
+
+priv fn no_copy() -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, "the session could not be copied for a read")
+}
+
+priv fn cancelled() -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, "Clearance cancelled")
+}
+
+priv fn shared_error(name: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint("${name}: more than one object of the scene has this name", "Rename one of them: evaluated geometry is read by name.")
+}
+
+priv fn instanced_error(name: str, reason: str) -> ba_protocol.CommandError {
+    let msg = "${name}: ${reason}"
+    match ba_commands.jv.strip_prefix(reason, ba_commands.core.spatial.clearance_instances.SHARED_NAME) {
+        .Some(_) => ba_commands.jv.err_val_hint(msg, "Rename one of them: evaluated geometry is read by name."),
+        .None => ba_commands.core.support.validation(msg)
+    }
+}
+
+priv fn unevaluated_error(name: str, member: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state_hint("${name}: '${member}' of the instanced collection is not evaluated in the scene", "Link the object into the scene, or name it instead of its instancer.")
+}
+
+priv fn unlinked_error(name: str, reason: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state_hint("'${name}' of an instanced collection cannot be evaluated: ${reason}", "Link the object into the scene, or name it instead of its instancer.")
+}
+
+priv fn shim_unit(r: Result<(), ba_commands.dom.ShimError>) -> Result<(), ba_protocol.CommandError> {
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(ba_commands.core.support.invalid_state(ba_commands.dom.ShimError.to_str(e)))
+    }
+}
+
+priv fn shim_handle(r: Result<ba_commands.dom.Handle, ba_commands.dom.ShimError>) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ba_commands.core.support.invalid_state(ba_commands.dom.ShimError.to_str(e)))
+    }
+}
+
+priv fn shim_handle_unit(r: Result<ba_commands.dom.Handle, ba_commands.dom.ShimError>) -> Result<(), ba_protocol.CommandError> {
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(ba_commands.core.support.invalid_state(ba_commands.dom.ShimError.to_str(e)))
+    }
+}
+
+priv fn shim_pair_unit(r: Result<(str, str), ba_commands.dom.ShimError>) -> Result<(), ba_protocol.CommandError> {
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(ba_commands.core.support.invalid_state(ba_commands.dom.ShimError.to_str(e)))
+    }
+}
+
+priv fn value_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None
+    }
+}
+
+priv fn integer(value: std.json.Value) -> Option<i64> {
+    let text = ba_commands.jv.encode(value)
+    match ba_commands.jv.parse_i64_opt(text) {
+        .Some(n) => return .Some(n),
+        .None => {}
+    }
+    match ba_commands.jv.parse_f64_opt(text) {
+        .Some(x) => {
+            if x == std.f64.trunc(x) && std.f64.abs(x) <= 9007199254740992.0 {
+                return .Some(x.to_i64())
+            }
+        },
+        .None => {}
+    }
+    .None
+}
+
+priv fn frame_of(value: std.json.Value) -> Result<i32, ba_protocol.CommandError> {
+    match integer(value) {
+        .Some(f) => {
+            let lim: i64 = ba_commands.core.geom.select.FRAME_LIMIT
+            if f >= (0i64 - lim) && f <= lim {
+                .Ok(f.to_i32())
+            } else {
+                .Err(ba_commands.core.support.validation("Expected a valid integer frame"))
+            }
+        },
+        .None => .Err(ba_commands.core.support.validation("Expected a valid integer frame"))
+    }
+}
+
+priv fn Scene.read(engine: ba_commands.dom.NativeEngine) -> Result<Scene, ba_protocol.CommandError> {
+    let described = ba_commands.core.spatial.clearance_instances.described(engine)?
+    let targets: std.BTreeMap<str, (Target, u64)> = std.BTreeMap.new<str, (Target, u64)>()
+    for i in 0..described.len() {
+        if !described[i].1.in_scene {
+            continue
+        }
+        let target: Target = if described[i].1.kind == "MESH" {
+            Target.Mesh
+        } else if ba_commands.core.spatial.clearance_instances.instances_collection(described[i].0) {
+            Target.Instancer
+        } else {
+            Target.Other
+        }
+        let obj_id: u64 = described[i].0.id
+        match targets.get_cloned(described[i].1.name) {
+            .Some(held) => {
+                let key = described[i].1.name.clone()
+                targets.insert(move key, (Target.Shared, held.1))
+            },
+            .None => {
+                let key = described[i].1.name.clone()
+                targets.insert(move key, (target, obj_id))
+            }
+        }
+    }
+    .Ok(Scene { targets: targets })
+}
+
+priv fn Scene.instancer(scene: Scene, name: str) -> Option<u64> {
+    match scene.targets.get_cloned(name) {
+        .Some(held) => {
+            if held.0 == Target.Instancer {
+                .Some(held.1)
+            } else {
+                .None
+            }
+        },
+        .None => .None
+    }
+}
+
+priv fn FrameReader.new(engine: ba_commands.dom.NativeEngine, scene: Scene, names: Vec<str>) -> Result<FrameReader, ba_protocol.CommandError> {
+    let need = false
+    for i in 0..names.len() {
+        match scene.instancer(names[i]) {
+            .Some(_) => {
+                need = true
+                break
+            },
+            .None => {}
+        }
+    }
+    if need {
+        match ba_commands.core.spatial.clearance_instances.Instances.read(engine) {
+            .Ok(inst) => .Ok(FrameReader { instances: .Some(inst) }),
+            .Err(e) => .Err(e)
+        }
+    } else {
+        .Ok(FrameReader { instances: .None })
+    }
+}
+
+priv fn FrameReader.object(mut r: FrameReader, engine: ba_commands.dom.NativeEngine, scene: Scene, name: str) -> Result<Welded, ba_protocol.CommandError> {
+    let held: (Target, u64) = match scene.targets.get_cloned(name) {
+        .Some(h) => h,
+        .None => return .Err(ba_commands.jv.err_val_hint("Unknown object: ${name}", "Use a mesh object name listed by `scene.inspect`."))
+    }
+    let target = held.0
+    let obj_id = held.1
+    if target == Target.Other {
+        return .Err(ba_commands.core.support.validation("${name}: Expected a mesh or collection instance"))
+    }
+    if target == Target.Shared {
+        return .Err(shared_error(name))
+    }
+    if r.instances is .Some(inst) {
+        if inst.shared(name) {
+            return .Err(shared_error(name))
+        }
+    }
+    let welder = Welder.new()
+    if target == Target.Mesh {
+        match ba_commands.core.geom.capture.capture_surface(engine, name) {
+            .Ok(surface) => {
+                if !welder.add(surface.positions, surface.triangles) {
+                    return .Err(empty_mesh(name))
+                }
+            },
+            .Err(_) => {}
+        }
+    } else {
+        r.instanced(engine, name, obj_id, mut welder)?
+    }
+    match welder_finish(move welder) {
+        .Some(w) => .Ok(w),
+        .None => .Err(empty_mesh(name))
+    }
+}
+
+priv fn FrameReader.instanced(mut r: FrameReader, engine: ba_commands.dom.NativeEngine, name: str, root: u64, mut welder: Welder) -> Result<(), ba_protocol.CommandError> {
+    let placed: ba_commands.core.spatial.clearance_instances.Placed = if r.instances is .Some(inst) {
+        let inst_copy = inst.clone()
+        match inst_copy.members(root) {
+            .Ok(p) => p,
+            .Err(reason) => return .Err(instanced_error(name, reason))
+        }
+    } else {
+        ba_commands.core.spatial.clearance_instances.Placed.empty()
+    }
+    if placed.outside.len() > 0 {
+        return .Err(unevaluated_error(name, placed.outside[0].name))
+    }
+    let cache: std.BTreeMap<str, i64> = std.BTreeMap.new<str, i64>()
+    let surfaces: Vec<Option<ba_commands.core.geom.capture.Surface>> = Vec.new<Option<ba_commands.core.geom.capture.Surface>>()
+    for mi in 0..placed.members.len() {
+        let member_name = placed.members[mi].name.clone()
+        let idx: i64 = -1i64
+        match cache.get_cloned(member_name) {
+            .Some(i) => {
+                idx = i
+            },
+            .None => {}
+        }
+        if idx < 0i64 {
+            let surf_opt: Option<ba_commands.core.geom.capture.Surface> = match ba_commands.core.geom.capture.capture_surface(engine, member_name) {
+                .Ok(s) => .Some(s),
+                .Err(_) => .None
+            }
+            surfaces.push(move surf_opt)
+            idx = surfaces.len().to_i64() - 1i64
+            let key = member_name.clone()
+            cache.insert(move key, idx)
+        }
+        let si = idx.to_u64()
+        if surfaces[si] is .Some(surface) {
+            let placed_pts: Vec<ba_commands.math.Vec3> = Vec.with_capacity(surface.local_positions.len())
+            for li in 0..surface.local_positions.len() {
+                let wp = ba_commands.math.Mat4.transform_point(placed.members[mi].world, surface.local_positions[li])
+                placed_pts.push(wp)
+            }
+            if !welder.add(placed_pts, surface.triangles) {
+                return .Err(empty_mesh(name))
+            }
+        } else {
+            let faces: u64 = match ba_commands.core.geom.author.read_mesh(engine, member_name) {
+                .Ok(mesh) => std.u64.saturating_sub(mesh.face_offsets.len(), 1u64),
+                .Err(_) => 1u64
+            }
+            if faces == 0u64 {
+                continue
+            }
+            return .Err(unevaluated_error(name, member_name))
+        }
+    }
+    .Ok(())
+}
+
+priv fn add_pair(mut names: Vec<str>, mut index: std.BTreeMap<str, u64>, pair: std.json.Value) -> Result<[u64; 2], ba_protocol.CommandError> {
+    let a_obj = ba_commands.jv.str_at(pair, "a")
+    let b_obj = ba_commands.jv.str_at(pair, "b")
+    let items = ba_commands.jv.items(pair)
+    let a_res: Option<str> = match a_obj {
+        .Some(s) => .Some(s),
+        .None => {
+            if items.len() >= 1u64 {
+                value_str(items[0])
+            } else {
+                .None
+            }
+        }
+    }
+    let b_res: Option<str> = match b_obj {
+        .Some(s) => .Some(s),
+        .None => {
+            if items.len() >= 2u64 {
+                value_str(items[1])
+            } else {
+                .None
+            }
+        }
+    }
+    let a = match a_res {
+        .Some(s) => s,
+        .None => return .Err(ba_commands.core.support.validation("Expected a and b for each pair"))
+    }
+    let b = match b_res {
+        .Some(s) => s,
+        .None => return .Err(ba_commands.core.support.validation("Expected a and b for each pair"))
+    }
+    if a == b {
+        return .Err(ba_commands.core.support.validation("Expected distinct objects"))
+    }
+    let ia: u64 = match index.get_cloned(a) {
+        .Some(v) => v,
+        .None => {
+            let key_for_map = a.clone()
+            names.push(move a)
+            let idx = names.len() - 1u64
+            index.insert(move key_for_map, idx)
+            idx
+        }
+    }
+    let ib: u64 = match index.get_cloned(b) {
+        .Some(v) => v,
+        .None => {
+            let key_for_map = b.clone()
+            names.push(move b)
+            let idx = names.len() - 1u64
+            index.insert(move key_for_map, idx)
+            idx
+        }
+    }
+    .Ok([ia, ib])
+}
+
+priv fn Request.parse(params: std.json.Value) -> Result<Request, ba_protocol.CommandError> {
+    let names: Vec<str> = Vec.new<str>()
+    let index: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let pairs: Vec<[u64; 2]> = Vec.new<[u64; 2]>()
+    if ba_commands.jv.has(params, "pairs") {
+        let value = ba_commands.jv.get_or_null(params, "pairs")
+        let enc = ba_commands.jv.encode(value)
+        if ba_commands.jv.strip_prefix(enc, "[").is_none() {
+            return .Err(ba_commands.core.support.validation("Expected an array of pairs"))
+        }
+        let list = ba_commands.jv.items(value)
+        if ba_commands.jv.has(params, "a") || ba_commands.jv.has(params, "b") || list.len() < 1u64 || list.len() > 64u64 {
+            return .Err(ba_commands.core.support.validation("Pass a,b or 1–64 pairs, not both"))
+        }
+        for i in 0..list.len() {
+            let enc_item = ba_commands.jv.encode(list[i])
+            let is_arr = ba_commands.jv.strip_prefix(enc_item, "[").is_some() && ba_commands.jv.items(list[i]).len() == 2u64
+            let is_obj = ba_commands.jv.strip_prefix(enc_item, "{").is_some() && ba_commands.jv.entries(list[i]).len() == 2u64
+            if !is_arr && !is_obj {
+                return .Err(ba_commands.core.support.validation("Expected {a,b} or [a,b] for each pair"))
+            }
+            let pair_idx = add_pair(mut names, mut index, list[i])?
+            pairs.push(pair_idx)
+        }
+    } else {
+        let pair_idx = add_pair(mut names, mut index, params)?
+        pairs.push(pair_idx)
+    }
+    let range = ba_commands.jv.has(params, "frame_start") || ba_commands.jv.has(params, "frame_end") || ba_commands.jv.has(params, "frame_step")
+    let has_frames = ba_commands.jv.has(params, "frames")
+    let has_frame = ba_commands.jv.has(params, "frame")
+    if (range && has_frames) || ((range || has_frames) && has_frame) {
+        return .Err(ba_commands.core.support.validation("Choose frame, frames or a frame range"))
+    }
+    let frames_opt: Option<Vec<i32>> = if range {
+        let start_i = frame_of(ba_commands.jv.get_or_null(params, "frame_start"))?
+        let end_i = frame_of(ba_commands.jv.get_or_null(params, "frame_end"))?
+        let start: i64 = start_i.to_i64()
+        let end: i64 = end_i.to_i64()
+        let step: i64 = if ba_commands.jv.has(params, "frame_step") {
+            match integer(ba_commands.jv.get_or_null(params, "frame_step")) {
+                .Some(s) => {
+                    if s > 0i64 {
+                        s
+                    } else {
+                        return .Err(ba_commands.core.support.validation("Expected positive frame_step"))
+                    }
+                },
+                .None => return .Err(ba_commands.core.support.validation("Expected positive frame_step"))
+            }
+        } else {
+            1i64
+        }
+        let span: i64 = end - start
+        if span < 0i64 || (span / step) >= 256i64 {
+            return .Err(ba_commands.core.support.validation("Expected an ascending range of 1–256 frames"))
+        }
+        let count: i64 = span / step + 1i64
+        let out_frames = Vec.with_capacity<i32>(count.to_u64())
+        for i in 0..count {
+            out_frames.push((start + i * step).to_i32())
+        }
+        .Some(out_frames)
+    } else if has_frames {
+        let value = ba_commands.jv.get_or_null(params, "frames")
+        let enc = ba_commands.jv.encode(value)
+        if ba_commands.jv.strip_prefix(enc, "[").is_none() {
+            return .Err(ba_commands.core.support.validation("Expected an array of frames"))
+        }
+        let list = ba_commands.jv.items(value)
+        if list.len() < 1u64 || list.len() > 256u64 {
+            return .Err(ba_commands.core.support.validation("Expected 1–256 frames"))
+        }
+        let out_frames = Vec.with_capacity<i32>(list.len())
+        for i in 0..list.len() {
+            let f = frame_of(list[i])?
+            out_frames.push(f)
+        }
+        .Some(out_frames)
+    } else if has_frame {
+        let f = frame_of(ba_commands.jv.get_or_null(params, "frame"))?
+        let out_frames = Vec.new<i32>()
+        out_frames.push(f)
+        .Some(out_frames)
+    } else {
+        .None
+    }
+    .Ok(Request { names: names, pairs: pairs, frames: frames_opt })
+}
+
+priv fn VertKey.of(p: ba_commands.math.Vec3) -> VertKey {
+    let arr = ba_commands.math.Vec3.to_arr(p)
+    let xb = std.f64.to_bits(arr[0])
+    let yb = std.f64.to_bits(arr[1])
+    let zb = std.f64.to_bits(arr[2])
+    if arr[0] == 0.0 {
+        xb = std.f64.to_bits(0.0)
+    }
+    if arr[1] == 0.0 {
+        yb = std.f64.to_bits(0.0)
+    }
+    if arr[2] == 0.0 {
+        zb = std.f64.to_bits(0.0)
+    }
+    VertKey { x: xb, y: yb, z: zb }
+}
+
+priv fn Welder.new() -> Welder {
+    Welder { positions: Vec.new<ba_commands.math.Vec3>(), triangles: Vec.new<[u32; 3]>() }
+}
+
+priv fn Welder.add(mut w: Welder, positions: Vec<ba_commands.math.Vec3>, triangles: Vec<[u32; 3]>) -> bool {
+    if positions.len() == 0 {
+        return false
+    }
+    let map: std.BTreeMap<VertKey, u32> = std.BTreeMap.new<VertKey, u32>()
+    let local_to_global: Vec<u32> = Vec.with_capacity(positions.len())
+    for i in 0..positions.len() {
+        let p: ba_commands.math.Vec3 = match positions.get_cloned(i) {
+            .Some(v) => v,
+            .None => return false
+        }
+        if !ba_commands.math.Vec3.is_finite(p) {
+            return false
+        }
+        let key = VertKey.of(p)
+        let mapped: u32 = match map.get_cloned(key) {
+            .Some(g) => g,
+            .None => {
+                let new_idx: u32 = w.positions.len().to_u32()
+                w.positions.push(p)
+                let key2 = VertKey.of(p)
+                map.insert(key2, new_idx)
+                new_idx
+            }
+        }
+        local_to_global.push(mapped)
+    }
+    for ti in 0..triangles.len() {
+        let tri: [u32; 3] = match triangles.get_cloned(ti) {
+            .Some(t) => t,
+            .None => return false
+        }
+        let i0: u64 = tri[0].to_u64()
+        let i1: u64 = tri[1].to_u64()
+        let i2: u64 = tri[2].to_u64()
+        if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+            return false
+        }
+        let a: u32 = local_to_global[i0]
+        let b: u32 = local_to_global[i1]
+        let c: u32 = local_to_global[i2]
+        if a == b || b == c || a == c {
+            continue
+        }
+        w.triangles.push([a, b, c])
+    }
+    true
+}
+
+priv fn welder_finish(move w: Welder) -> Option<Welded> {
+    if w.triangles.len() == 0 || w.positions.len() < 3 {
+        .None
+    } else {
+        .Some(Welded { positions: w.positions, triangles: w.triangles })
+    }
+}
+
+priv fn welded_eq(a: Welded, b: Welded) -> bool {
+    if a.positions.len() != b.positions.len() || a.triangles.len() != b.triangles.len() {
+        return false
+    }
+    for i in 0..a.positions.len() {
+        let pa = ba_commands.math.Vec3.to_arr(a.positions[i])
+        let pb = ba_commands.math.Vec3.to_arr(b.positions[i])
+        if pa[0] != pb[0] || pa[1] != pb[1] || pa[2] != pb[2] {
+            return false
+        }
+    }
+    for i in 0..a.triangles.len() {
+        let ta: [u32; 3] = match a.triangles.get_cloned(i) {
+            .Some(t) => t,
+            .None => return false
+        }
+        let tb: [u32; 3] = match b.triangles.get_cloned(i) {
+            .Some(t) => t,
+            .None => return false
+        }
+        if ta[0] != tb[0] || ta[1] != tb[1] || ta[2] != tb[2] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn solid_new(move welded: Welded, id: u64) -> Option<Solid> {
+    if welded.positions.len() < 3 || welded.triangles.len() == 0 {
+        return .None
+    }
+    let compared = match ba_commands.core.mesh.compare_helpers.Solid.new(welded.positions.view_of(), welded.triangles.view_of()) {
+        .Some(c) => c,
+        .None => return .None
+    }
+    let bvh = {
+        let pv = welded.positions.view_of()
+        let tv = welded.triangles.view_of()
+        ba_commands.math.Bvh.build(pv, tv)
+    }
+    .Some(Solid { mesh: welded, bvh: bvh, compared: compared, id: id })
+}
+
+priv fn solid_measure(a: Solid, b: Solid) -> (f64, ba_commands.math.Vec3, ba_commands.math.Vec3, bool) {
+    let measured = ba_commands.core.mesh.compare_helpers.measure(a.compared, b.compared)
+    let signed_measured: f64 = measured.0
+    let hit: bool = measured.1
+    let p: ba_commands.math.Vec3 = ba_commands.math.Vec3.zero()
+    let q: ba_commands.math.Vec3 = ba_commands.math.Vec3.zero()
+    match ba_commands.math.Bvh.min_distance_bvh(a.bvh, b.bvh, std.f64.INFINITY) {
+        .Some(res) => {
+            p = res.1
+            q = res.2
+        },
+        .None => {}
+    }
+    let signed_out: f64 = if signed_measured == 0.0 { 0.0 } else { signed_measured }
+    (signed_out, p, q, hit)
+}
+
+priv fn Sweep.capture(mut s: Sweep, engine: ba_commands.dom.NativeEngine, scene: Scene, req: Request) -> Result<Vec<u64>, ba_protocol.CommandError> {
+    let reader = FrameReader.new(engine, scene, req.names)?
+    let out: Vec<u64> = Vec.with_capacity(req.names.len())
+    for i in 0..req.names.len() {
+        let welded = reader.object(engine, scene, req.names[i])?
+        let reuse = false
+        if s.solids[i] is .Some(existing) {
+            reuse = welded_eq(existing.mesh, welded)
+        }
+        if !reuse {
+            let id = s.next_id
+            s.next_id = s.next_id + 1u64
+            match solid_new(move welded, id) {
+                .Some(solid) => {
+                    s.solids[i] = .Some(solid)
+                },
+                .None => return .Err(empty_mesh(req.names[i]))
+            }
+        }
+        if s.solids[i] is .Some(existing) {
+            out.push(existing.id)
+        } else {
+            return .Err(empty_mesh(req.names[i]))
+        }
+    }
+    .Ok(out)
+}
+
+priv fn Sweep.measure(mut s: Sweep, ctx: ba_commands.state.CommandContext, ids: Vec<u64>, req: Request) -> Result<Vec<MeasuredOut>, ba_protocol.CommandError> needs { ba_commands.svc.host.JobSvc } {
+    let out: Vec<MeasuredOut> = Vec.with_capacity(req.pairs.len())
+    for p in 0..req.pairs.len() {
+        if ctx.is_cancelled() {
+            return .Err(cancelled())
+        }
+        let pair_rec: [u64; 2] = match req.pairs.get_cloned(p) {
+            .Some(x) => x,
+            .None => return .Err(ba_commands.core.support.validation("Missing pair"))
+        }
+        let ia: u64 = pair_rec[0]
+        let ib: u64 = pair_rec[1]
+        match ba_commands.jv.cmp_str(req.names[ia], req.names[ib]) {
+            .Greater => {
+                let tmp = ia
+                ia = ib
+                ib = tmp
+            },
+            _ => {}
+        }
+        let id_a: u64 = ids[ia]
+        let id_b: u64 = ids[ib]
+        let reuse = false
+        let dist: f64 = 0.0
+        let hit: bool = false
+        match s.measured.get_cloned(p) {
+            .Some(inner) => {
+                match inner {
+                    .Some(c) => {
+                        if c.a_id == id_a && c.b_id == id_b {
+                            dist = c.distance
+                            hit = c.hit
+                            reuse = true
+                        }
+                    },
+                    .None => {}
+                }
+            },
+            .None => {}
+        }
+        if !reuse {
+            if s.solids[ia] is .Some(sa) {
+                if s.solids[ib] is .Some(sb) {
+                    let m = solid_measure(sa, sb)
+                    dist = m.0
+                    hit = m.3
+                } else {
+                    return .Err(empty_mesh(req.names[ib]))
+                }
+            } else {
+                return .Err(empty_mesh(req.names[ia]))
+            }
+            s.measured[p] = .Some(CachedMeasure { a_id: id_a, b_id: id_b, distance: dist, hit: hit })
+        }
+        out.push(MeasuredOut { distance: dist, hit: hit })
+    }
+    .Ok(out)
+}
+
+priv fn unit_mm(system_nonzero: bool, scale_length: f64) -> f64 {
+    let cm: f64 = if system_nonzero && std.f64.is_finite(scale_length) && scale_length > 0.0 {
+        100.0 * scale_length
+    } else {
+        100.0
+    }
+    cm * 10.0
+}
+
+priv fn mm_per_unit(engine: ba_commands.dom.NativeEngine) -> f64 {
+    match engine.active_scene_data() {
+        .Ok(scene) => {
+            let system_nonzero: bool = scene.unit_system != "NONE" && scene.unit_system != ""
+            unit_mm(system_nonzero, scene.unit_scale.to_f64())
+        },
+        .Err(_) => 1000.0
+    }
+}
+
+priv fn classify(signed: f64, hit: bool, contact: f64, near: f64) -> Result<str, ba_protocol.CommandError> {
+    if !std.f64.is_finite(signed) {
+        return .Err(ba_commands.core.support.validation("Non-finite surface distance"))
+    }
+    if hit {
+        .Ok("INTERSECTING")
+    } else if signed <= contact {
+        .Ok("CONTACT")
+    } else if signed <= near {
+        .Ok("NEAR_GAP")
+    } else {
+        .Ok("DISJOINT")
+    }
+}
+
+priv fn gap_of(signed: f64) -> f64 {
+    std.f64.max(signed, 0.0) + 0.0
+}
+
+priv fn any_disabled(engine: ba_commands.dom.NativeEngine, names: Vec<str>) -> bool {
+    for i in 0..names.len() {
+        match engine.object_data(names[i]) {
+            .Some(obj) => {
+                if obj.hide_viewport && obj.hide_render {
+                    return true
+                }
+            },
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn show_hidden(mut engine: ba_commands.dom.NativeEngine, names: Vec<str>) {
+    for i in 0..names.len() {
+        match engine.object_data(names[i]) {
+            .Some(obj) => {
+                if obj.hide_viewport && obj.hide_render {
+                    let modified = obj
+                    modified.hide_viewport = false
+                    modified.hide_render = false
+                    match engine.set_object_data(move modified) {
+                        .Ok(_) => {},
+                        .Err(_) => {}
+                    }
+                }
+            },
+            .None => {}
+        }
+    }
+}
+
+priv fn link_one_object(mut engine: ba_commands.dom.NativeEngine, scene_opt: Option<ba_commands.dom.Handle>, named: ba_commands.core.spatial.clearance_instances.Named) -> Result<(), ba_protocol.CommandError> {
+    let sc = match scene_opt {
+        .Some(s) => s,
+        .None => return .Err(unlinked_error(named.name, "the scene has no collection"))
+    }
+    let obj_h = match ba_commands.core.geom.author.object_handle(engine, named.name) {
+        .Ok(h) => h,
+        .Err(_) => return .Err(unlinked_error(named.name, "another object has its name"))
+    }
+    if obj_h.old() != named.old {
+        return .Err(unlinked_error(named.name, "another object has its name"))
+    }
+    match engine.link_object(sc, obj_h) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(unlinked_error(named.name, ba_commands.dom.ShimError.to_str(e)))
+    }
+}
+
+priv fn link_into_scene(mut engine: ba_commands.dom.NativeEngine, linking: ba_commands.core.spatial.clearance_instances.Linking) -> Result<(), ba_protocol.CommandError> {
+    let scene_opt: Option<ba_commands.dom.Handle> = .None
+    match engine.active_scene() {
+        .Ok(sc) => {
+            match engine.ptr(sc, "master_collection") {
+                .Ok(mc) => {
+                    scene_opt = mc
+                },
+                .Err(_) => {}
+            }
+        },
+        .Err(_) => {}
+    }
+    for ci in 0..linking.collections.len() {
+        let coll_old = linking.collections[ci].0.old
+        let linked = false
+        match scene_opt {
+            .Some(sc) => {
+                match engine.find(ba_commands.dom.Kind.Collection, linking.collections[ci].0.name) {
+                    .Ok(found) => {
+                        if found.old() == coll_old {
+                            match engine.link_child(sc, found) {
+                                .Ok(_) => {
+                                    linked = true
+                                },
+                                .Err(_) => {}
+                            }
+                        }
+                    },
+                    .Err(_) => {}
+                }
+            },
+            .None => {}
+        }
+        if !linked {
+            for ni in 0..linking.collections[ci].1.len() {
+                match link_one_object(mut engine, scene_opt, linking.collections[ci].1[ni]) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+    }
+    for oi in 0..linking.objects.len() {
+        match link_one_object(mut engine, scene_opt, linking.objects[oi]) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
+priv fn gn_needs_realize(engine: ba_commands.dom.NativeEngine, names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..names.len() {
+        match engine.object_data(names[i]) {
+            .None => {
+                continue
+            },
+            .Some(obj) => {
+                let obj_h = match ba_commands.core.geom.author.object_handle(engine, names[i]) {
+                    .Ok(h) => h,
+                    .Err(_) => continue
+                }
+                let mods = match engine.modifiers(obj_h) {
+                    .Ok(v) => v,
+                    .Err(_) => continue
+                }
+                let has_gn_instances = false
+                let last_is_realize = false
+                for mi in 0..mods.len() {
+                    if mi >= obj.modifiers.len() {
+                        continue
+                    }
+                    let show_v: bool = obj.modifiers[mi].show_viewport
+                    let show_r: bool = obj.modifiers[mi].show_render
+                    let show_e: bool = obj.modifiers[mi].show_in_editmode
+                    let mode: i64 = (if show_v { 1i64 } else { 0i64 }) | (if show_r { 2i64 } else { 0i64 }) | (if show_e { 4i64 } else { 0i64 })
+                    if (mode & 2i64) == 0i64 {
+                        continue
+                    }
+                    let mh = mods[mi]
+                    let kind = match engine.modifier_kind(mh) {
+                        .Ok(k) => k,
+                        .Err(_) => continue
+                    }
+                    if kind != "NODES" {
+                        continue
+                    }
+                    let tree_opt = match engine.ptr(mh, "node_group") {
+                        .Ok(o) => o,
+                        .Err(_) => continue
+                    }
+                    let tree_h = match tree_opt {
+                        .Some(h) => h,
+                        .None => continue
+                    }
+                    let tree = match engine.node_tree_data(tree_h) {
+                        .Ok(t) => t,
+                        .Err(_) => continue
+                    }
+                    let emits = false
+                    let has_realize = false
+                    for ni in 0..tree.nodes.len() {
+                        let idn = tree.nodes[ni].bl_idname
+                        if idn == "GeometryNodeInstanceOnPoints" || idn == "GeometryNodeCollectionInfo" || idn == "GeometryNodeObjectInfo" || idn == "GeometryNodeGeometryToInstance" {
+                            emits = true
+                        }
+                        if idn == "GeometryNodeRealizeInstances" {
+                            has_realize = true
+                        }
+                    }
+                    if emits {
+                        has_gn_instances = true
+                        last_is_realize = has_realize
+                    } else if has_realize {
+                        last_is_realize = true
+                    }
+                }
+                if has_gn_instances && !last_is_realize {
+                    out.push(names[i].clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn attach_realize_modifiers(mut engine: ba_commands.dom.NativeEngine, targets: Vec<str>) -> Result<(), ba_protocol.CommandError> {
+    if targets.len() == 0 {
+        return .Ok(())
+    }
+    let tree = shim_handle(engine.create_node_group("ClearanceRealize", "GeometryNodeTree"))?
+    shim_pair_unit(engine.tree_interface_new_socket(tree, "Geometry", "INPUT", "NodeSocketGeometry", ""))?
+    shim_pair_unit(engine.tree_interface_new_socket(tree, "Geometry", "OUTPUT", "NodeSocketGeometry", ""))?
+    let input = shim_handle(engine.create_node(tree, "NodeGroupInput", "Group Input"))?
+    let in_geo = shim_handle(engine.create_output_socket(input, "NodeSocketGeometry", "Geometry", "Geometry"))?
+    let realize = shim_handle(engine.create_node(tree, "GeometryNodeRealizeInstances", "Realize Instances"))?
+    let r_geo_in = shim_handle(engine.create_input_socket(realize, "NodeSocketGeometry", "Geometry", "Geometry"))?
+    let r_sel = shim_handle(engine.create_input_socket(realize, "NodeSocketBool", "Selection", "Selection"))?
+    shim_unit(engine.set_socket_bool(r_sel, true))?
+    let r_all = shim_handle(engine.create_input_socket(realize, "NodeSocketBool", "Realize All", "Realize All"))?
+    shim_unit(engine.set_socket_bool(r_all, true))?
+    let r_depth = shim_handle(engine.create_input_socket(realize, "NodeSocketInt", "Depth", "Depth"))?
+    shim_unit(engine.set_socket_int(r_depth, 0i32))?
+    let r_norm = shim_handle(engine.create_input_socket(realize, "NodeSocketBool", "Preserve Normals", "Preserve Normals"))?
+    shim_unit(engine.set_socket_bool(r_norm, false))?
+    let r_geo_out = shim_handle(engine.create_output_socket(realize, "NodeSocketGeometry", "Geometry", "Geometry"))?
+    let output = shim_handle(engine.create_node(tree, "NodeGroupOutput", "Group Output"))?
+    let out_geo = shim_handle(engine.create_input_socket(output, "NodeSocketGeometry", "Geometry", "Geometry"))?
+    shim_handle_unit(engine.create_link(tree, input, in_geo, realize, r_geo_in))?
+    shim_handle_unit(engine.create_link(tree, realize, r_geo_out, output, out_geo))?
+    for i in 0..targets.len() {
+        match ba_commands.core.geom.author.object_handle(engine, targets[i]) {
+            .Ok(object) => {
+                match engine.create_modifier(object, "NODES", "ClearanceRealize") {
+                    .Ok(m) => {
+                        match engine.set_ptr(m, "node_group", .Some(tree)) {
+                            .Ok(_) => {},
+                            .Err(_) => {}
+                        }
+                    },
+                    .Err(_) => {}
+                }
+            },
+            .Err(_) => {}
+        }
+    }
+    .Ok(())
+}
+
+priv fn scratch_plan(engine: ba_commands.dom.NativeEngine, scene: Scene, names: Vec<str>) -> Result<ScratchPlan, ba_protocol.CommandError> {
+    let instancers: Vec<u64> = Vec.new<u64>()
+    for i in 0..names.len() {
+        match scene.instancer(names[i]) {
+            .Some(root) => {
+                instancers.push(root)
+            },
+            .None => {}
+        }
+    }
+    let linking = if instancers.len() == 0 {
+        ba_commands.core.spatial.clearance_instances.Linking.empty()
+    } else {
+        let roots_view = instancers.view_of()
+        match ba_commands.core.spatial.clearance_instances.linking(engine, roots_view) {
+            .Ok(l) => l,
+            .Err(e) => return .Err(e)
+        }
+    }
+    let realize = gn_needs_realize(engine, names)
+    let need: bool = !ba_commands.core.spatial.clearance_instances.Linking.is_empty(linking) || realize.len() > 0u64
+    .Ok(ScratchPlan { linking: linking, realize: realize, need: need })
+}
+
+priv fn read_pair_solids(engine: ba_commands.dom.NativeEngine, scene: Scene, names: Vec<str>) -> Result<(Solid, Solid, f64), ba_protocol.CommandError> {
+    let reader = FrameReader.new(engine, scene, names)?
+    let w0 = reader.object(engine, scene, names[0])?
+    let w1 = reader.object(engine, scene, names[1])?
+    let s0 = match solid_new(move w0, 1u64) {
+        .Some(s) => s,
+        .None => return .Err(empty_mesh(names[0]))
+    }
+    let s1 = match solid_new(move w1, 2u64) {
+        .Some(s) => s,
+        .None => return .Err(empty_mesh(names[1]))
+    }
+    let mm_now = mm_per_unit(engine)
+    .Ok((s0, s1, mm_now))
+}
+
+priv fn run_batch_frames(
+    mut ctx: ba_commands.state.CommandContext,
+    req: Request,
+    scene: Scene,
+    mut sweep: Sweep,
+    frames: Option<Vec<i32>>,
+    mm: f64,
+    contact: f64,
+    near: f64,
+    set_frames: bool,
+    mut results_arr: std.json.Value,
+    mut worst_opt: Option<Worst>,
+    mut failing: Vec<i32>
+) -> Result<(), ba_protocol.CommandError> needs { ba_commands.svc.host.JobSvc, std.sys.Clock } {
+    let frame_list: Vec<i32> = Vec.new<i32>()
+    match frames {
+        .Some(fs) => {
+            for fi in 0..fs.len() {
+                frame_list.push(fs[fi])
+            }
+        },
+        .None => {
+            frame_list.push(ctx.engine.frame())
+        }
+    }
+    for fi in 0..frame_list.len() {
+        if ctx.is_cancelled() {
+            return .Err(cancelled())
+        }
+        let frame: i32 = match frame_list.get_cloned(fi) {
+            .Some(v) => v,
+            .None => continue
+        }
+        if set_frames {
+            shim_unit(ctx.engine.frame_set(frame))?
+        }
+        let ids = sweep.capture(ctx.engine, scene, req)?
+        let t0 = std.sys.Clock.now()
+        ctx.state.phase_clock.start(t0)
+        let results_res = sweep.measure(ctx, ids, req)
+        let t1 = std.sys.Clock.now()
+        ctx.state.phase_clock.stop(t1)
+        let results = match results_res {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e)
+        }
+        for p in 0..results.len() {
+            let r: MeasuredOut = match results.get_cloned(p) {
+                .Some(v) => v,
+                .None => continue
+            }
+            let signed: f64 = r.distance * mm
+            let state = classify(signed, r.hit, contact, near)?
+            if r.hit {
+                let already = false
+                for fk in 0..failing.len() {
+                    if failing[fk] == frame {
+                        already = true
+                        break
+                    }
+                }
+                if !already {
+                    failing.push(frame)
+                }
+            }
+            let is_worse: bool = if worst_opt is .Some(held) {
+                if r.hit == held.hit {
+                    signed < held.signed
+                } else {
+                    r.hit
+                }
+            } else {
+                true
+            }
+            let row = ba_commands.jv.obj()
+            ba_commands.jv.set(mut row, "frame", ba_commands.jv.i32_v(frame))
+            ba_commands.jv.set(mut row, "pair", ba_commands.jv.u64_v(p))
+            ba_commands.jv.set(mut row, "state", ba_commands.jv.str_v(state))
+            ba_commands.jv.set(mut row, "signed_distance_mm", ba_commands.jv.f64_v(signed))
+            ba_commands.jv.set(mut row, "gap_mm", ba_commands.jv.f64_v(gap_of(signed)))
+            if is_worse {
+                worst_opt = .Some(Worst { signed: signed, hit: r.hit, frame: frame, pair: p, state: state })
+            }
+            ba_commands.jv.push(mut results_arr, move row)
+        }
+    }
+    .Ok(())
+}
+
+priv fn batch(mut ctx: ba_commands.state.CommandContext, params: std.json.Value, contact: f64, near: f64) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.JobSvc, std.sys.Clock } {
+    let req = Request.parse(params)?
+    let mm = mm_per_unit(ctx.engine)
+    let scene = Scene.read(ctx.engine)?
+    let solids: Vec<Option<Solid>> = Vec.with_capacity(req.names.len())
+    for _ in 0..req.names.len() {
+        solids.push(.None)
+    }
+    let measured: Vec<Option<CachedMeasure>> = Vec.with_capacity(req.pairs.len())
+    for _ in 0..req.pairs.len() {
+        measured.push(.None)
+    }
+    let sweep = Sweep { solids: solids, measured: measured, next_id: 1u64 }
+    let plan = scratch_plan(ctx.engine, scene, req.names)?
+    let frames_present: bool = match req.frames {
+        .Some(_) => true,
+        .None => false
+    }
+    let disabled = any_disabled(ctx.engine, req.names)
+    let direct = !plan.need && !frames_present && !disabled
+    let results_arr = ba_commands.jv.arr()
+    let worst_opt: Option<Worst> = .None
+    let failing: Vec<i32> = Vec.new<i32>()
+    if direct {
+        run_batch_frames(mut ctx, req, scene, mut sweep, req.frames, mm, contact, near, false, mut results_arr, mut worst_opt, mut failing)?
+    } else {
+        let cp = ctx.engine.checkpoint()
+        let prep: Result<(), ba_protocol.CommandError> = if plan.need {
+            match link_into_scene(mut ctx.engine, plan.linking) {
+                .Ok(_) => attach_realize_modifiers(mut ctx.engine, plan.realize),
+                .Err(e) => .Err(e)
+            }
+        } else {
+            .Ok(())
+        }
+        let loop_res: Result<(), ba_protocol.CommandError> = match prep {
+            .Err(e) => .Err(e),
+            .Ok(_) => {
+                show_hidden(mut ctx.engine, req.names)
+                run_batch_frames(mut ctx, req, scene, mut sweep, req.frames, mm, contact, near, true, mut results_arr, mut worst_opt, mut failing)
+            }
+        }
+        let restore_res = ctx.engine.restore(cp)
+        match loop_res {
+            .Err(e) => return .Err(e),
+            .Ok(_) => {}
+        }
+        match restore_res {
+            .Err(e) => return .Err(ba_commands.core.support.invalid_state(ba_commands.dom.ShimError.to_str(e))),
+            .Ok(_) => {}
+        }
+    }
+    let worst: Worst = match worst_opt {
+        .Some(w) => w,
+        .None => return .Err(ba_commands.core.support.validation("Empty clearance batch"))
+    }
+    let out = ba_commands.jv.obj()
+    let pairs_json: Vec<std.json.Value> = Vec.with_capacity(req.pairs.len())
+    for p in 0..req.pairs.len() {
+        match req.pairs.get_cloned(p) {
+            .Some(pair) => {
+                let ia = pair[0]
+                let ib = pair[1]
+                let pair_arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                pair_arr.push(ba_commands.jv.str_v(req.names[ia]))
+                pair_arr.push(ba_commands.jv.str_v(req.names[ib]))
+                pairs_json.push(ba_commands.jv.list_v(move pair_arr))
+            },
+            .None => {}
+        }
+    }
+    ba_commands.jv.set(mut out, "pairs", ba_commands.jv.list_v(move pairs_json))
+    ba_commands.jv.set(mut out, "gpu", ba_commands.jv.arr())
+    ba_commands.jv.set(mut out, "worst_frame", ba_commands.jv.i32_v(worst.frame))
+    ba_commands.jv.set(mut out, "worst_pair", ba_commands.jv.u64_v(worst.pair))
+    ba_commands.jv.set(mut out, "worst_state", ba_commands.jv.str_v(worst.state))
+    ba_commands.jv.set(mut out, "min_distance_mm", ba_commands.jv.f64_v(gap_of(worst.signed)))
+    let failing_json: Vec<std.json.Value> = Vec.with_capacity(failing.len())
+    for i in 0..failing.len() {
+        failing_json.push(ba_commands.jv.i32_v(failing[i]))
+    }
+    ba_commands.jv.set(mut out, "failing_frames", ba_commands.jv.list_v(move failing_json))
+    ba_commands.jv.set(mut out, "results", move results_arr)
+    .Ok(out)
+}
+
+pub fn handle_clearance(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let contact: f64 = match ba_commands.jv.f64_at(params, "contact_mm") {
+        .Some(x) => x,
+        .None => 0.5
+    }
+    let near: f64 = match ba_commands.jv.f64_at(params, "near_gap_mm") {
+        .Some(x) => x,
+        .None => 5.0
+    }
+    if near < contact {
+        return .Err(ba_commands.core.support.validation("near_gap_mm must be at least contact_mm"))
+    }
+    let is_batch = ba_commands.jv.has(params, "pairs") || ba_commands.jv.has(params, "frames") || ba_commands.jv.has(params, "frame_start") || ba_commands.jv.has(params, "frame_end") || ba_commands.jv.has(params, "frame_step")
+    if is_batch {
+        return batch(mut ctx, params, contact, near)
+    }
+    let a = ba_commands.jv.str_or(params, "a", "")
+    let b = ba_commands.jv.str_or(params, "b", "")
+    if a == b {
+        return .Err(ba_commands.core.support.validation("Expected distinct objects"))
+    }
+    let frame: Option<i32> = if ba_commands.jv.has(params, "frame") {
+        let f = frame_of(ba_commands.jv.get_or_null(params, "frame"))?
+        .Some(f)
+    } else {
+        .None
+    }
+    let cmp = ba_commands.jv.cmp_str(a, b)
+    let a_first: bool = match cmp {
+        .Greater => false,
+        _ => true
+    }
+    let n0: str = if a_first { a.clone() } else { b.clone() }
+    let n1: str = if a_first { b.clone() } else { a.clone() }
+    let names: Vec<str> = Vec.new<str>()
+    names.push(move n0)
+    names.push(move n1)
+    let scene = Scene.read(ctx.engine)?
+    let plan = scratch_plan(ctx.engine, scene, names)?
+    let has_frame: bool = match frame {
+        .Some(_) => true,
+        .None => false
+    }
+    let disabled = any_disabled(ctx.engine, names)
+    let direct = !plan.need && !has_frame && !disabled
+    let read_final: (Solid, Solid, f64) = if direct {
+        read_pair_solids(ctx.engine, scene, names)?
+    } else {
+        let cp = ctx.engine.checkpoint()
+        let prep: Result<(), ba_protocol.CommandError> = if plan.need {
+            match link_into_scene(mut ctx.engine, plan.linking) {
+                .Ok(_) => attach_realize_modifiers(mut ctx.engine, plan.realize),
+                .Err(e) => .Err(e)
+            }
+        } else {
+            .Ok(())
+        }
+        let read_res: Result<(Solid, Solid, f64), ba_protocol.CommandError> = match prep {
+            .Err(e) => .Err(e),
+            .Ok(_) => {
+                show_hidden(mut ctx.engine, names)
+                let f: i32 = match frame {
+                    .Some(fr) => fr,
+                    .None => ctx.engine.frame()
+                }
+                match shim_unit(ctx.engine.frame_set(f)) {
+                    .Err(e) => .Err(e),
+                    .Ok(_) => read_pair_solids(ctx.engine, scene, names)
+                }
+            }
+        }
+        let restore_res = ctx.engine.restore(cp)
+        let t = match read_res {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e)
+        }
+        match restore_res {
+            .Err(e) => return .Err(ba_commands.core.support.invalid_state(ba_commands.dom.ShimError.to_str(e))),
+            .Ok(_) => {}
+        }
+        t
+    }
+    let (x, y, mm_used) = read_final
+    let t0 = std.sys.Clock.now()
+    ctx.state.phase_clock.start(t0)
+    let m = solid_measure(x, y)
+    let t1 = std.sys.Clock.now()
+    ctx.state.phase_clock.stop(t1)
+    let distance = m.0
+    let keep_order: bool = match ba_commands.jv.cmp_str(a, b) {
+        .Less => true,
+        _ => false
+    }
+    let pa: ba_commands.math.Vec3 = if keep_order { m.1 } else { m.2 }
+    let pb: ba_commands.math.Vec3 = if keep_order { m.2 } else { m.1 }
+    let signed: f64 = distance * mm_used
+    let state = classify(signed, m.3, contact, near)?
+    if !(ba_commands.math.Vec3.is_finite(pa) && ba_commands.math.Vec3.is_finite(pb)) {
+        return .Err(ba_commands.core.support.validation("Non-finite surface distance"))
+    }
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "a", ba_commands.jv.str_v(a))
+    ba_commands.jv.set(mut out, "b", ba_commands.jv.str_v(b))
+    ba_commands.jv.set(mut out, "gap_mm", ba_commands.jv.f64_v(gap_of(signed)))
+    ba_commands.jv.set(mut out, "signed_distance_mm", ba_commands.jv.f64_v(signed))
+    ba_commands.jv.set(mut out, "state", ba_commands.jv.str_v(state))
+    ba_commands.jv.set(mut out, "closest_a", ba_commands.jv.f64_3_v(ba_commands.math.Vec3.to_arr(pa)))
+    ba_commands.jv.set(mut out, "closest_b", ba_commands.jv.f64_3_v(ba_commands.math.Vec3.to_arr(pb)))
+    .Ok(out)
+}

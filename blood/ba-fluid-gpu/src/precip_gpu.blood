@@ -1,0 +1,1269 @@
+namespace ba_fluid_gpu.precipitation
+
+// Analytic precipitation field with optional GPU capillary, shallow-water,
+// thin-film and surface-drop receivers. Ported from
+// crates/ba-fluid-gpu/src/precipitation/gpu.rs (+ mapping.rs is covered by the
+// surface solver's chart mapping). All buffers live in the caller-owned
+// ba_fluid_gpu.GpuContext so receivers and downstream consumers share one
+// Runner and KernelCache with zero-copy VRAM handoff.
+
+priv const PG_WORKGROUP: u32 = 128u32
+priv const PG_STREAK_BYTES: u64 = 48u64
+priv const PG_DROPLET_STRIDE_BYTES: u64 = 40u64
+priv const PG_RAIN_FRAME_MAX: u32 = 1048574u32
+priv const PG_INTEROP_TAG: str = "interop"
+
+/// Opt-in pass times (BA_RAIN_TIMINGS=1) and the wall time of the last export.
+@derive(Eq)
+pub struct RainTiming {
+    pub gpu_ms: Option<[f64; 5]> = .None
+    pub simulation_ms: f64 = 0.0f64
+    pub export_ms: f64 = 0.0f64
+    pub impacts: u32 = 0u32
+}
+
+pub fn RainTiming.default() -> RainTiming {
+    RainTiming {}
+}
+
+/// Live GPU handles + element capacities of one precipitation field, with zero
+/// readback and zero disk I/O. `streaks` holds `streak_count` compacted Streak
+/// slots (48 bytes each). `puddle` and `wall` are the precipitation kernel's
+/// receiver forcing targets (shallow-water / thin-film or the surface-hit
+/// buffer), and `beads` is the surface-drop bead buffer when enabled.
+@derive(Eq, Show)
+pub struct PrecipitationVramOutputs {
+    pub streaks: ba_fluid_gpu.GpuBuf
+    pub streak_count: u32
+    pub puddle: ba_fluid_gpu.GpuBuf
+    pub wall: ba_fluid_gpu.GpuBuf
+    pub beads: Option<ba_fluid_gpu.GpuBuf>
+    pub bead_count: u32
+}
+
+/// GPU precipitation field owning its scoped buffers and receiver solvers.
+pub struct PrecipitationField {
+    priv scope: str
+    priv config: RainConfig
+    priv params: Params
+    priv uniform: ba_fluid_gpu.GpuBuf
+    priv canopy: ba_fluid_gpu.GpuBuf
+    priv scratch: ba_fluid_gpu.GpuBuf
+    priv output: ba_fluid_gpu.GpuBuf
+    priv deposits: ba_fluid_gpu.GpuBuf
+    priv totals: ba_fluid_gpu.GpuBuf
+    priv empty_water: ba_fluid_gpu.GpuBuf
+    priv hits: ba_fluid_gpu.GpuBuf
+    priv chart: ba_fluid_gpu.GpuBuf
+    priv water: Option<ba_fluid_gpu.shallow_water.ShallowWaterSolver>
+    priv basin: Option<Basin>
+    priv twin: Option<ba_fluid_gpu.shallow_water.ShallowWaterSolver>
+    priv loop_start: Option<[ba_fluid_gpu.GpuBuf; 2]>
+    priv surface: Option<SurfaceSolver>
+    priv film: Option<ba_fluid_gpu.thin_film.ThinFilmSolver>
+    priv last: u32
+    priv last_rain_gpu_ms: f64
+    priv last_water_gpu_ms: f64
+    pub timing: RainTiming
+}
+
+// ---------------------------------------------------------------------------
+// Configuration conversions (precip_cfg types -> per-solver GPU config types)
+// ---------------------------------------------------------------------------
+
+priv fn pg_to_cap_pool(p: Pool) -> ba_fluid_gpu.capillary.Pool {
+    ba_fluid_gpu.capillary.Pool {
+        center: p.center,
+        radii: p.radii,
+        depth_m: p.depth_m,
+    }
+}
+
+priv fn pg_to_cap_grout(g: Grout) -> ba_fluid_gpu.capillary.Grout {
+    ba_fluid_gpu.capillary.Grout {
+        spacing: g.spacing,
+        offset: g.offset,
+        width_m: g.width_m,
+        depth_m: g.depth_m,
+    }
+}
+
+priv fn pg_to_cap_drop(d: Drop) -> ba_fluid_gpu.capillary.Drop {
+    ba_fluid_gpu.capillary.Drop {
+        frame: d.frame,
+        center: d.center,
+        radius_m: d.radius_m,
+        impulse_m_s: d.impulse_m_s,
+        volume_ml: d.volume_ml,
+    }
+}
+
+priv fn pg_to_cap_rain(r: Rain) -> ba_fluid_gpu.capillary.Rain {
+    ba_fluid_gpu.capillary.Rain {
+        rate_mm_hr: r.rate_mm_hr,
+        total_depth_mm: r.total_depth_mm,
+        drop_radius_m: r.drop_radius_m,
+        seed: r.seed,
+        start_frame: r.start_frame,
+        end_frame: r.end_frame,
+    }
+}
+
+priv fn pg_to_cap_config(c: CapillaryConfig) -> ba_fluid_gpu.capillary.CapillaryConfig {
+    let pool: Option<ba_fluid_gpu.capillary.Pool> = match c.pool {
+        .Some(p) => .Some(pg_to_cap_pool(p)),
+        .None => .None,
+    }
+    let grout: Option<ba_fluid_gpu.capillary.Grout> = match c.grout {
+        .Some(g) => .Some(pg_to_cap_grout(g)),
+        .None => .None,
+    }
+    let drops = Vec.with_capacity<ba_fluid_gpu.capillary.Drop>(c.drops.len())
+    let di: u64 = 0u64
+    while di < c.drops.len() {
+        drops.push(pg_to_cap_drop(c.drops[di]))
+        di += 1u64
+    }
+    let rain: Option<ba_fluid_gpu.capillary.Rain> = match c.rain {
+        .Some(r) => .Some(pg_to_cap_rain(r)),
+        .None => .None,
+    }
+    let driver: Option<str> = match c.driver {
+        .Some(d) => .Some(d.clone()),
+        .None => .None,
+    }
+    ba_fluid_gpu.capillary.CapillaryConfig {
+        pool: pool,
+        grout: grout,
+        bed: c.bed.clone(),
+        drops: move drops,
+        rain: rain,
+        local_depth_m: c.local_depth_m,
+        driver: driver,
+        sigma_n_m: c.sigma_n_m,
+        density_kg_m3: c.density_kg_m3,
+        depth_m: c.depth_m,
+        damping_s: c.damping_s,
+        viscosity: c.viscosity,
+        yield_pa: c.yield_pa,
+        wake_gain: c.wake_gain,
+    }
+}
+
+priv fn pg_to_sw_transport(t: Transport) -> ba_fluid_gpu.shallow_water.Transport {
+    match t {
+        .Conservative => .Conservative,
+        .Contact => .Contact,
+        .Pinned => .Pinned,
+    }
+}
+
+priv fn pg_to_sw_sink(s: Sink) -> ba_fluid_gpu.shallow_water.Sink {
+    ba_fluid_gpu.shallow_water.Sink {
+        center: s.center,
+        radius_m: s.radius_m,
+        rate_m_s: s.rate_m_s,
+    }
+}
+
+priv fn pg_to_sw_config(w: ShallowWaterConfig) -> ba_fluid_gpu.shallow_water.ShallowWaterConfig {
+    let capillary: Option<ba_fluid_gpu.capillary.CapillaryConfig> = match w.capillary {
+        .Some(c) => .Some(pg_to_cap_config(c)),
+        .None => .None,
+    }
+    let sinks = Vec.with_capacity<ba_fluid_gpu.shallow_water.Sink>(w.sinks.len())
+    let si: u64 = 0u64
+    while si < w.sinks.len() {
+        sinks.push(pg_to_sw_sink(w.sinks[si]))
+        si += 1u64
+    }
+    let transport: Option<ba_fluid_gpu.shallow_water.Transport> = match w.transport {
+        .Some(t) => .Some(pg_to_sw_transport(t)),
+        .None => .None,
+    }
+    ba_fluid_gpu.shallow_water.ShallowWaterConfig {
+        capillary: capillary,
+        bed: w.bed.clone(),
+        sinks: move sinks,
+        warmup_steps: w.warmup_steps,
+        resolution: w.resolution,
+        origin_xy: w.origin_xy,
+        size_xy: w.size_xy,
+        base_depth_m: w.base_depth_m,
+        surface_z: w.surface_z,
+        gravity: w.gravity,
+        drag_rate: w.drag_rate,
+        manning_n: w.manning_n,
+        transport: transport,
+        sponge_border: w.sponge_border,
+        sponge_strength: w.sponge_strength,
+        substeps_per_frame: w.substeps_per_frame,
+    }
+}
+
+priv fn pg_to_thin_config(f: ThinFilmConfig) -> ba_fluid_gpu.thin_film.ThinFilmConfig {
+    let capillary: Option<ba_fluid_gpu.capillary.CapillaryConfig> = match f.capillary {
+        .Some(c) => .Some(pg_to_cap_config(c)),
+        .None => .None,
+    }
+    ba_fluid_gpu.thin_film.ThinFilmConfig {
+        capillary: capillary,
+        resolution: f.resolution,
+        origin: f.origin,
+        tangent_u: f.tangent_u,
+        tangent_v: f.tangent_v,
+        width_m: f.width_m,
+        height_m: f.height_m,
+        density: f.density,
+        viscosity: f.viscosity,
+        surface_tension: f.surface_tension,
+        slip_length: f.slip_length,
+        contact_angle_deg: f.contact_angle_deg,
+        hysteresis_pa: f.hysteresis_pa,
+        yield_stress: f.yield_stress,
+        heterogeneity: f.heterogeneity,
+        gravity: f.gravity,
+        absorption_rate: f.absorption_rate,
+        capture_band_m: f.capture_band_m,
+        open_bottom: f.open_bottom,
+        substeps_per_frame: f.substeps_per_frame,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host-side packing/decoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn pg_canopy_words(canopies: [Canopy]) -> Vec<u32> {
+    let count = if canopies.len() == 0u64 { 1u64 } else { canopies.len() }
+    let words = Vec.filled<u32>(count * 8u64, 0u32)
+    let i: u64 = 0u64
+    while i < canopies.len() {
+        let roof = canopies[i]
+        let base = i * 8u64
+        words[base] = std.f32.to_bits(roof.min[0])
+        words[base + 1u64] = std.f32.to_bits(roof.min[1])
+        words[base + 2u64] = std.f32.to_bits(roof.max[0])
+        words[base + 3u64] = std.f32.to_bits(roof.max[1])
+        words[base + 4u64] = std.f32.to_bits(roof.height)
+        i += 1u64
+    }
+    move words
+}
+
+priv fn pg_chart_words(drops: Option<SurfaceDrops>) -> Vec<u32> {
+    let words = Vec.new<u32>()
+    match drops {
+        .Some(cfg) => {
+            let rows = geometry(cfg)
+            if rows.is_empty() {
+                ba_fluid_gpu.push_u32x4_words(mut words, [0u32, 0u32, 0u32, 0u32])
+            } else {
+                let i: u64 = 0u64
+                while i < rows.len() {
+                    ba_fluid_gpu.push_f32x4_words(mut words, rows[i])
+                    i += 1u64
+                }
+            }
+        }
+        .None => {
+            ba_fluid_gpu.push_u32x4_words(mut words, [0u32, 0u32, 0u32, 0u32])
+        }
+    }
+    move words
+}
+
+priv fn pg_decode_streaks(words: [u32], count: u32) -> Vec<Streak> {
+    let out = Vec.with_capacity<Streak>(count.to_u64())
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let base = i * 12u64
+        let head = ba_fluid_gpu.load_f32x4_words(words, base)
+        let tail = ba_fluid_gpu.load_f32x4_words(words, base + 4u64)
+        let motion = ba_fluid_gpu.load_f32x4_words(words, base + 8u64)
+        out.push(Streak {
+            head: head,
+            tail: tail,
+            motion: motion,
+        })
+        i += 1u64
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Cleanup helpers
+// ---------------------------------------------------------------------------
+
+priv fn pg_free_sw_opt(
+    move w: Option<ba_fluid_gpu.shallow_water.ShallowWaterSolver>,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) -> () needs { graphics.gpu.Gpu } {
+    match move w {
+        .Some(sol_in) => {
+            let sol = move sol_in
+            ba_fluid_gpu.shallow_water.ShallowWaterSolver.destroy(mut sol, mut ctx)
+        }
+        .None => {}
+    }
+}
+
+priv fn pg_free_basin_opt(move b: Option<Basin>, mut ctx: ba_fluid_gpu.GpuContext) -> () needs { graphics.gpu.Gpu } {
+    match move b {
+        .Some(b_in) => {
+            let basin = move b_in
+            Basin.destroy(mut basin, mut ctx)
+        }
+        .None => {}
+    }
+}
+
+priv fn pg_free_film_opt(
+    move f: Option<ba_fluid_gpu.thin_film.ThinFilmSolver>,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) -> () needs { graphics.gpu.Gpu } {
+    match move f {
+        .Some(sol_in) => {
+            let sol = move sol_in
+            ba_fluid_gpu.thin_film.ThinFilmSolver.destroy(mut sol, mut ctx)
+        }
+        .None => {}
+    }
+}
+
+priv fn pg_free_surface_opt(move ss: Option<SurfaceSolver>, mut ctx: ba_fluid_gpu.GpuContext) -> () needs { graphics.gpu.Gpu } {
+    match move ss {
+        .Some(sol_in) => {
+            let sol = move sol_in
+            SurfaceSolver.destroy(mut sol, mut ctx)
+        }
+        .None => {}
+    }
+}
+
+priv fn pg_destroy_children(mut s: PrecipitationField, mut ctx: ba_fluid_gpu.GpuContext) -> () needs { graphics.gpu.Gpu } {
+    match move std.mem.replace(mut s.twin, .None) {
+        .Some(twin_in) => {
+            let twin = move twin_in
+            ba_fluid_gpu.shallow_water.ShallowWaterSolver.destroy(mut twin, mut ctx)
+        }
+        .None => {}
+    }
+    match move std.mem.replace(mut s.basin, .None) {
+        .Some(basin_in) => {
+            let basin = move basin_in
+            Basin.destroy(mut basin, mut ctx)
+        }
+        .None => {}
+    }
+    match move std.mem.replace(mut s.water, .None) {
+        .Some(water_in) => {
+            let water = move water_in
+            ba_fluid_gpu.shallow_water.ShallowWaterSolver.destroy(mut water, mut ctx)
+        }
+        .None => {}
+    }
+    match move std.mem.replace(mut s.surface, .None) {
+        .Some(surface_in) => {
+            let surface = move surface_in
+            SurfaceSolver.destroy(mut surface, mut ctx)
+        }
+        .None => {}
+    }
+    match move std.mem.replace(mut s.film, .None) {
+        .Some(film_in) => {
+            let film = move film_in
+            ba_fluid_gpu.thin_film.ThinFilmSolver.destroy(mut film, mut ctx)
+        }
+        .None => {}
+    }
+}
+
+priv fn pg_puddle_target(s: PrecipitationField) -> ba_fluid_gpu.GpuBuf {
+    match s.water {
+        .Some(w) => ba_fluid_gpu.shallow_water.ShallowWaterSolver.rain_forcing(w),
+        .None => s.empty_water.clone(),
+    }
+}
+
+priv fn pg_wall_target(s: PrecipitationField) -> ba_fluid_gpu.GpuBuf {
+    match s.film {
+        .Some(f) => ba_fluid_gpu.thin_film.ThinFilmSolver.rain_forcing(f),
+        .None => s.hits.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
+
+priv fn pg_with_context(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    config: RainConfig,
+) -> PrecipitationField needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    config.validate()?
+    let water_config: Option<ShallowWaterConfig> = config.water()
+    let params = Params.new(config, water_config)
+    ctx.ensure_kernel("precipitation", "emit")?
+    ctx.ensure_kernel("precipitation", "prefix")?
+    ctx.ensure_kernel("precipitation", "resolve")?
+    let scope = ctx.alloc_scope("rain")
+    errdefer ctx.free_scope(scope)
+
+    let drops = config.drops
+    let drops64 = drops.to_u64()
+    let lanes: u64 = if config.show_streaks {
+        ba_fluid_gpu.checked_mul_u64(5u64, drops64, "rain stream lanes")?
+    } else {
+        1u64
+    }
+    let stream_bytes = ba_fluid_gpu.checked_mul_u64(lanes, PG_STREAK_BYTES, "rain streak buffer")?
+    let water_cells = ba_fluid_gpu.checked_mul_u64(
+        params.dims[0].to_u64(),
+        params.dims[1].to_u64(),
+        "rain water cells",
+    )?
+    let film_cells = ba_fluid_gpu.checked_mul_u64(
+        params.dims[2].to_u64(),
+        params.dims[3].to_u64(),
+        "rain film cells",
+    )?
+    let deposit_cells = ba_fluid_gpu.checked_add_u64(water_cells, film_cells, "rain deposit cells")?
+    let deposit_raw_bytes = ba_fluid_gpu.checked_mul_u64(deposit_cells, 8u64, "rain fixed point impacts")?
+    let deposit_bytes = ba_fluid_gpu.max_u64(deposit_raw_bytes, 16u64)
+    let block_groups = ba_fluid_gpu.div_ceil_u32(drops, PG_WORKGROUP).to_u64()
+    let base_entries = ba_fluid_gpu.checked_add_u64(2u64, drops64, "rain totals entries")?
+    let total_entries = ba_fluid_gpu.checked_add_u64(base_entries, block_groups, "rain totals entries")?
+    let totals_bytes = ba_fluid_gpu.checked_mul_u64(total_entries, 4u64, "rain ranks and group offsets")?
+
+    let surface_present = config.surface_drops is .Some(_)
+    let weather_present = match config.surface_drops {
+        .Some(d) => d.weather is .Some(_),
+        .None => false,
+    }
+    let hits_bytes: u64 = if weather_present {
+        ba_fluid_gpu.checked_mul_u64(64u64, drops64, "rain surface hits")?
+    } else if surface_present {
+        ba_fluid_gpu.checked_mul_u64(32u64, drops64, "rain surface hits")?
+    } else {
+        16u64
+    }
+
+    let canopy_words = pg_canopy_words(config.canopies.view_of())
+    let chart_words = pg_chart_words(config.surface_drops)
+    let initial_params = params.to_words()
+    let uniform = ctx.alloc_buf_init(scope, "rain parameters", initial_params.view_of())?
+    let canopy = ctx.alloc_buf_init(scope, "rain canopy", canopy_words.view_of())?
+    let scratch = ctx.alloc_buf(scope, "rain active lanes", stream_bytes)?
+    let output = ctx.alloc_buf(scope, "rain shutter exposures", stream_bytes)?
+    let deposits = ctx.alloc_buf(scope, "rain fixed point impacts", deposit_bytes)?
+    let totals = ctx.alloc_buf(scope, "rain ranks and group offsets", totals_bytes)?
+    let empty_water = ctx.alloc_buf(scope, "rain empty water", 16u64)?
+    let hits = ctx.alloc_buf(scope, "rain surface hits", hits_bytes)?
+    let chart = ctx.alloc_buf_init(scope, "rain catchment", chart_words.view_of())?
+
+    let water_cfg_opt: Option<ba_fluid_gpu.shallow_water.ShallowWaterConfig> = .None
+    let twin_cfg_opt: Option<ba_fluid_gpu.shallow_water.ShallowWaterConfig> = .None
+    match water_config {
+        .Some(w) => {
+            water_cfg_opt = .Some(pg_to_sw_config(w))
+            match config.puddle {
+                .Some(p) => {
+                    if p.loop_frames > 0u32 {
+                        twin_cfg_opt = .Some(pg_to_sw_config(w))
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let water_opt: Option<ba_fluid_gpu.shallow_water.ShallowWaterSolver> = match move water_cfg_opt {
+        .Some(cfg_in) => {
+            let water_cfg = move cfg_in
+            .Some(ba_fluid_gpu.shallow_water.ShallowWaterSolver.new(mut ctx, move water_cfg)?)
+        }
+        .None => .None,
+    }
+    errdefer pg_free_sw_opt(move water_opt, mut ctx)
+
+    let basin_opt: Option<Basin> = match config.puddle {
+        .Some(p) => match water_opt {
+            .Some(w) => {
+                let bed = ba_fluid_gpu.shallow_water.ShallowWaterSolver.rain_bed(w)
+                let wave = ba_fluid_gpu.shallow_water.ShallowWaterSolver.rain_wave(w)?
+                let basin_new = Basin.new(mut ctx, p, bed, wave)?
+                .Some(move basin_new)
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+    errdefer pg_free_basin_opt(move basin_opt, mut ctx)
+
+    let twin_opt: Option<ba_fluid_gpu.shallow_water.ShallowWaterSolver> = match move twin_cfg_opt {
+        .Some(cfg_in) => {
+            let twin_cfg = move cfg_in
+            .Some(ba_fluid_gpu.shallow_water.ShallowWaterSolver.new(mut ctx, move twin_cfg)?)
+        }
+        .None => .None,
+    }
+    errdefer pg_free_sw_opt(move twin_opt, mut ctx)
+
+    let film_opt: Option<ba_fluid_gpu.thin_film.ThinFilmSolver> = match config.thin_film {
+        .Some(f) => .Some(ba_fluid_gpu.thin_film.ThinFilmSolver.new(
+            mut ctx,
+            pg_to_thin_config(f),
+        )?),
+        .None => .None,
+    }
+    errdefer pg_free_film_opt(move film_opt, mut ctx)
+
+    let surface_opt: Option<SurfaceSolver> = match config.surface_drops {
+        .Some(d) => .Some(SurfaceSolver.new(mut ctx, d, config.seed)?),
+        .None => .None,
+    }
+    errdefer pg_free_surface_opt(move surface_opt, mut ctx)
+
+    PrecipitationField {
+        scope: move scope,
+        config: config.clone(),
+        params: move params,
+        uniform: move uniform,
+        canopy: move canopy,
+        scratch: move scratch,
+        output: move output,
+        deposits: move deposits,
+        totals: move totals,
+        empty_water: move empty_water,
+        hits: move hits,
+        chart: move chart,
+        water: move water_opt,
+        basin: move basin_opt,
+        twin: move twin_opt,
+        loop_start: .None,
+        surface: move surface_opt,
+        film: move film_opt,
+        last: 0u32,
+        last_rain_gpu_ms: 0.0f64,
+        last_water_gpu_ms: 0.0f64,
+        timing: RainTiming {},
+    }
+}
+
+/// Create an export-capable field for rendering the instantaneous heads of
+/// airborne drops as native Cycles spheres. Shutter ribbons and receiver
+/// simulations continue to use the ordinary sequence export.
+pub fn PrecipitationField.for_droplets(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    config: RainConfig,
+) -> PrecipitationField needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    config.validate()?
+    let has_water = match config.water() {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !config.show_streaks
+        || has_water
+        || config.surface_drops is .Some(_)
+        || config.thin_film is .Some(_)
+    {
+        fail ba_fluid_gpu.err_config("droplet streaming requires an airborne field without receivers")
+    }
+    pg_with_context(mut ctx, config)?
+}
+
+/// Create a rain-driven wetness field: evaluates the thin-film receiver
+/// without exporting streaks or mapping the film to host memory.
+pub fn PrecipitationField.for_wetness(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    config: RainConfig,
+) -> PrecipitationField needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    config.validate()?
+    if config.thin_film is .None {
+        fail ba_fluid_gpu.err_config("a rain atlas needs a thin film receiver")
+    }
+    pg_with_context(mut ctx, config)?
+}
+
+/// Create a precipitation field for config, validating configuration and
+/// allocating its persistent buffers and receiver solvers.
+pub fn PrecipitationField.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    config: RainConfig,
+) -> PrecipitationField needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    pg_with_context(mut ctx, config)?
+}
+
+/// Release every GPU buffer and receiver solver owned by this field.
+pub fn PrecipitationField.destroy(
+    mut s: PrecipitationField,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) -> () needs { graphics.gpu.Gpu } {
+    pg_destroy_children(mut s, mut ctx)
+    ctx.free_scope(s.scope)
+}
+
+/// Live GPU handles for downstream zero-copy consumers (no readback, no disk).
+pub fn PrecipitationField.vram_outputs(s: PrecipitationField) -> PrecipitationVramOutputs {
+    let streak_count: u32 = if s.config.show_streaks {
+        std.u32.wrapping_mul(5u32, s.config.drops)
+    } else {
+        0u32
+    }
+    let puddle_buf = pg_puddle_target(s)
+    let wall_buf = pg_wall_target(s)
+    let beads: Option<ba_fluid_gpu.GpuBuf> = match s.surface {
+        .Some(surf) => .Some(SurfaceSolver.beads_buf(surf)),
+        .None => .None,
+    }
+    let bead_count: u32 = match s.config.surface_drops {
+        .Some(d) => d.count,
+        .None => 0u32,
+    }
+    PrecipitationVramOutputs {
+        streaks: s.output.clone(),
+        streak_count: streak_count,
+        puddle: move puddle_buf,
+        wall: move wall_buf,
+        beads: move beads,
+        bead_count: bead_count,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch + receiver stepping
+// ---------------------------------------------------------------------------
+
+priv fn pg_dispatch(
+    mut s: PrecipitationField,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame: u32,
+    render: bool,
+    drive_twin: bool,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    s.params.counts[2] = frame
+    s.params.modes[2] = if render && s.config.show_streaks { 1u32 } else { 0u32 }
+    let param_words = s.params.to_words()
+    ctx.write_buf(s.uniform, param_words.view_of())?
+
+    let dims_x = s.params.dims[0]
+    let dims_y = s.params.dims[1]
+    let dims_z = s.params.dims[2]
+    let dims_w = s.params.dims[3]
+    let water_cells = ba_fluid_gpu.checked_mul_u32(dims_x, dims_y, "rain water cells")?
+    let film_cells = ba_fluid_gpu.checked_mul_u32(dims_z, dims_w, "rain film cells")?
+    let cell_total = ba_fluid_gpu.checked_add_u32(water_cells, film_cells, "rain receiver cells")?
+    let visible = s.params.modes[2] != 0u32
+    let streams = if visible { s.config.drops } else { 0u32 }
+    let resolve_items = ba_fluid_gpu.max_u32(streams, cell_total)
+    let puddle_buf = pg_puddle_target(s)
+    let wall_buf = pg_wall_target(s)
+
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    batch.fill(mut ctx, s.deposits, 0u32, 0u64, .None)?
+    batch.fill(mut ctx, s.totals, 0u32, 0u64, .Some(8u64))?
+    if s.surface is .Some(_) {
+        batch.fill(mut ctx, s.hits, 0u32, 0u64, .None)?
+    }
+
+    if s.config.drops > 0u32 {
+        let groups = ba_fluid_gpu.dispatch_1d(s.config.drops.to_u64(), PG_WORKGROUP)?
+        let sig = ctx.ensure_kernel("precipitation", "emit")?
+        let words = s.params.to_words()
+        let binds: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_ro_f(ba_fluid_gpu.k.precipitation.SLOT_CONTACT, s.chart),
+            ba_fluid_gpu.bind_ro_f(ba_fluid_gpu.k.precipitation.SLOT_ROOFS, s.canopy),
+            ba_fluid_gpu.bind_rw_f(ba_fluid_gpu.k.precipitation.SLOT_SCRATCH, s.scratch),
+            ba_fluid_gpu.bind_rw_f(ba_fluid_gpu.k.precipitation.SLOT_WALL, wall_buf),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.precipitation.SLOT_DEPOSITS, s.deposits),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.precipitation.SLOT_TOTALS, s.totals),
+        ]
+        batch.dispatch(mut ctx, sig, groups, binds, move words)?
+    }
+
+    if visible {
+        let groups = ba_fluid_gpu.dispatch_1d(1u64, PG_WORKGROUP)?
+        let sig = ctx.ensure_kernel("precipitation", "prefix")?
+        let words = s.params.to_words()
+        let binds: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.precipitation.SLOT_TOTALS, s.totals),
+        ]
+        batch.dispatch(mut ctx, sig, groups, binds, move words)?
+    }
+
+    if resolve_items > 0u32 {
+        let groups = ba_fluid_gpu.dispatch_1d(resolve_items.to_u64(), PG_WORKGROUP)?
+        let sig = ctx.ensure_kernel("precipitation", "resolve")?
+        let words = s.params.to_words()
+        let binds: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_rw_f(ba_fluid_gpu.k.precipitation.SLOT_SCRATCH, s.scratch),
+            ba_fluid_gpu.bind_rw_f(ba_fluid_gpu.k.precipitation.SLOT_OUTPUT_ROWS, s.output),
+            ba_fluid_gpu.bind_rw_f(ba_fluid_gpu.k.precipitation.SLOT_PUDDLE, puddle_buf),
+            ba_fluid_gpu.bind_rw_f(ba_fluid_gpu.k.precipitation.SLOT_WALL, wall_buf),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.precipitation.SLOT_DEPOSITS, s.deposits),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.precipitation.SLOT_TOTALS, s.totals),
+        ]
+        batch.dispatch(mut ctx, sig, groups, binds, move words)?
+    }
+
+    if drive_twin {
+        match s.water {
+            .Some(w) => match s.twin {
+                .Some(other) => {
+                    let src = ba_fluid_gpu.shallow_water.ShallowWaterSolver.rain_forcing(w)
+                    let dst = ba_fluid_gpu.shallow_water.ShallowWaterSolver.rain_forcing(other)
+                    batch.copy_buf(mut ctx, src, 0u64, dst, 0u64, src.bytes)?
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+
+    batch.flush(mut ctx)?
+    if ctx.caps.supports_timestamps {
+        match ctx.last_gpu_time_ns() {
+            .Some(ns) => s.last_rain_gpu_ms = ns.to_f64() * 1.0e-6f64,
+            .None => s.last_rain_gpu_ms = 0.0f64,
+        }
+    }
+}
+
+priv fn pg_water_step(
+    mut s: PrecipitationField,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    drive_twin: bool,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let dt = 1.0f32 / s.config.fps
+    match move std.mem.replace(mut s.water, .None) {
+        .Some(water_in) => {
+            let water = move water_in
+            let res = try ba_fluid_gpu.shallow_water.ShallowWaterSolver.step_rain(mut water, mut ctx, dt)
+            s.water = .Some(move water)
+            match res {
+                .Ok(_) => {
+                    if ctx.caps.supports_timestamps {
+                        match ctx.last_gpu_time_ns() {
+                            .Some(ns) => s.last_water_gpu_ms = ns.to_f64() * 1.0e-6f64,
+                            .None => {}
+                        }
+                    }
+                }
+                .Err(e) => fail e,
+            }
+        }
+        .None => {}
+    }
+    if drive_twin {
+        match move std.mem.replace(mut s.twin, .None) {
+            .Some(twin_in) => {
+                let twin = move twin_in
+                let res = try ba_fluid_gpu.shallow_water.ShallowWaterSolver.step_rain(mut twin, mut ctx, dt)
+                s.twin = .Some(move twin)
+                match res {
+                    .Ok(_) => {}
+                    .Err(e) => fail e,
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+// Only the two capillary wave fronts evolve on a pinned bed. Save them once,
+// then restore in-place without resetting the bead clock or rebuilding the
+// receiver pipelines at a loop boundary.
+priv fn pg_wave_checkpoint(
+    mut s: PrecipitationField,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    match s.water {
+        .Some(w) => match s.twin {
+            .Some(other) => {
+                let wave0 = ba_fluid_gpu.shallow_water.ShallowWaterSolver.rain_wave(w)?
+                let wave1 = ba_fluid_gpu.shallow_water.ShallowWaterSolver.rain_wave(other)?
+                let batch = ba_fluid_gpu.CmdBatch.new()
+                match s.loop_start {
+                    .Some(saved) => {
+                        let from0 = saved[0].clone()
+                        let from1 = saved[1].clone()
+                        batch.copy_buf(mut ctx, from0, 0u64, wave0, 0u64, from0.bytes)?
+                        batch.copy_buf(mut ctx, from1, 0u64, wave1, 0u64, from1.bytes)?
+                        batch.flush(mut ctx)?
+                    }
+                    .None => {
+                        let snap0 = ctx.alloc_buf(s.scope, "puddle loop start", wave0.bytes)?
+                        let snap1 = ctx.alloc_buf(s.scope, "puddle loop start", wave1.bytes) catch {
+                            e => {
+                                ctx.free_buf(snap0)
+                                fail e
+                            }
+                        }
+                        batch.copy_buf(mut ctx, wave0, 0u64, snap0, 0u64, wave0.bytes)?
+                        batch.copy_buf(mut ctx, wave1, 0u64, snap1, 0u64, wave1.bytes)?
+                        batch.flush(mut ctx)?
+                        s.loop_start = .Some([move snap0, move snap1])
+                    }
+                }
+            }
+            .None => {}
+        },
+        .None => {}
+    }
+}
+
+priv fn pg_surface_step(
+    mut s: PrecipitationField,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let dt = 1.0f32 / s.config.fps
+    match move std.mem.replace(mut s.film, .None) {
+        .Some(film_in) => {
+            let film = move film_in
+            let res = try ba_fluid_gpu.thin_film.ThinFilmSolver.step_rain(mut film, mut ctx, dt)
+            s.film = .Some(move film)
+            match res {
+                .Ok(_) => {}
+                .Err(e) => fail e,
+            }
+        }
+        .None => {}
+    }
+    if s.surface is .Some(_) {
+        let slots = ba_fluid_gpu.checked_mul_u32(2u32, s.config.drops, "bead contact slots")?
+        let hits_pair: Option<(ba_fluid_gpu.GpuBuf, u32)> = .Some((s.hits.clone(), slots))
+        match move std.mem.replace(mut s.surface, .None) {
+            .Some(surface_in) => {
+                let surf = move surface_in
+                let res = try SurfaceSolver.step(mut surf, mut ctx, dt, s.config.wind, hits_pair)
+                s.surface = .Some(move surf)
+                match res {
+                    .Ok(_) => {}
+                    .Err(e) => fail e,
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn pg_sample_water(
+    mut s: PrecipitationField,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    sample: u32,
+    period: u32,
+) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if s.basin is .Some(_) {
+        let wave_first = match s.water {
+            .Some(w) => ba_fluid_gpu.shallow_water.ShallowWaterSolver.rain_wave(w)?,
+            .None => return Vec.with_capacity<[f32; 4]>(0u64),
+        }
+        let bed = match s.water {
+            .Some(w) => ba_fluid_gpu.shallow_water.ShallowWaterSolver.rain_bed(w),
+            .None => s.empty_water.clone(),
+        }
+        let other: Option<(ba_fluid_gpu.GpuBuf, f32)> = match s.twin {
+            .Some(tw) => {
+                let wave_second = ba_fluid_gpu.shallow_water.ShallowWaterSolver.rain_wave(tw)?
+                let t = sample.to_f32() / period.to_f32()
+                let smooth = t * t * (3.0f32 - 2.0f32 * t)
+                .Some((move wave_second, smooth))
+            }
+            .None => .None,
+        }
+        match move std.mem.replace(mut s.basin, .None) {
+            .Some(basin_in) => {
+                let basin = move basin_in
+                let res = try Basin.sample(mut basin, mut ctx, wave_first, bed, other)
+                s.basin = .Some(move basin)
+                match res {
+                    .Ok(v) => move v,
+                    .Err(e) => fail e,
+                }
+            }
+            .None => Vec.with_capacity<[f32; 4]>(0u64),
+        }
+    } else {
+        match s.water {
+            .Some(w) => ba_fluid_gpu.shallow_water.ShallowWaterSolver.render_state(w, ctx)?,
+            .None => Vec.with_capacity<[f32; 4]>(0u64),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame sampling + baking
+// ---------------------------------------------------------------------------
+
+/// Advance the field to `frame`, returning the periodic sample phase and period.
+pub fn PrecipitationField.advance_until(
+    mut s: PrecipitationField,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame: u32,
+    cancelled: () -> bool,
+) -> (u32, u32) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if frame == 0u32 || frame > PG_RAIN_FRAME_MAX {
+        fail ba_fluid_gpu.err_config("rain frames must be in 1..=1048574")
+    }
+    let period = match s.config.puddle {
+        .Some(p) => p.loop_frames,
+        .None => 0u32,
+    }
+    let sample = if period > 0u32 { (frame - 1u32) % period + 1u32 } else { frame }
+    if s.water is .Some(_) || s.film is .Some(_) || s.surface is .Some(_) {
+        if frame < s.last {
+            let fresh = pg_with_context(mut ctx, s.config)?
+            let old = std.mem.replace(mut s, move fresh)
+            PrecipitationField.destroy(mut old, mut ctx)
+        }
+        let warm = s.config.preroll()
+        if s.last == 0u32 {
+            let warm_end = ba_fluid_gpu.checked_add_u32(warm, period, "rain preroll span")?
+            let f = 1u32
+            while f <= warm_end {
+                if cancelled() {
+                    fail .Cancelled
+                }
+                pg_dispatch(mut s, mut ctx, f, false, f <= warm)?
+                pg_water_step(mut s, mut ctx, f <= warm)?
+                if f <= warm {
+                    pg_surface_step(mut s, mut ctx)?
+                }
+                if f == warm_end {
+                    break
+                }
+                f += 1u32
+            }
+            pg_wave_checkpoint(mut s, mut ctx)?
+        }
+        // Only the pinned basin is periodic. Evaluate one absolute
+        // precipitation stream for all other receivers, including on later
+        // cycles, without reapplying any of its hits to the bed.
+        let separate = s.surface is .Some(_) || s.film is .Some(_) || s.config.show_streaks
+        let first = if period > 0u32 && !separate {
+            ba_fluid_gpu.max_u32(s.last + 1u32, frame - sample + 1u32)
+        } else {
+            s.last + 1u32
+        }
+        let f = first
+        while f <= frame {
+            if cancelled() {
+                fail .Cancelled
+            }
+            let local = if period > 0u32 { (f - 1u32) % period + 1u32 } else { f }
+            if local == 1u32 && f != 1u32 {
+                pg_wave_checkpoint(mut s, mut ctx)?
+            }
+            let warm_local = ba_fluid_gpu.checked_add_u32(warm, local, "rain frame offset")?
+            let render_here = f == frame && local == f
+            pg_dispatch(mut s, mut ctx, warm_local, render_here, true)?
+            pg_water_step(mut s, mut ctx, true)?
+            if local != f && separate {
+                let warm_f = ba_fluid_gpu.checked_add_u32(warm, f, "rain frame offset")?
+                pg_dispatch(mut s, mut ctx, warm_f, f == frame, false)?
+            }
+            pg_surface_step(mut s, mut ctx)?
+            s.last = f
+            if f == frame {
+                break
+            }
+            f += 1u32
+        }
+    } else {
+        pg_dispatch(mut s, mut ctx, frame, true, false)?
+    }
+    (sample, period)
+}
+
+/// One absolute, one-based sample. Replay only when there is a receiver.
+pub fn PrecipitationField.frame(
+    mut s: PrecipitationField,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame: u32,
+) -> RainFrame needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    PrecipitationField.frame_until(mut s, mut ctx, frame, { => false })?
+}
+
+/// Alias for `frame`.
+pub fn PrecipitationField.step(
+    mut s: PrecipitationField,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame: u32,
+) -> RainFrame needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    PrecipitationField.frame_until(mut s, mut ctx, frame, { => false })?
+}
+
+/// Alias for `frame`.
+pub fn PrecipitationField.sample(
+    mut s: PrecipitationField,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame: u32,
+) -> RainFrame needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    PrecipitationField.frame_until(mut s, mut ctx, frame, { => false })?
+}
+
+pub fn PrecipitationField.frame_until(
+    mut s: PrecipitationField,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame: u32,
+    cancelled: () -> bool,
+) -> RainFrame needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let started = std.perf.now_ns()
+    let phase_pair = PrecipitationField.advance_until(mut s, mut ctx, frame, cancelled)?
+    let sample = phase_pair.0
+    let period = phase_pair.1
+    let simulation_ms = std.u64.saturating_sub(std.perf.now_ns(), started).to_f64() / 1000000.0f64
+    let export_start = std.perf.now_ns()
+    let counts = ctx.read_range(s.totals, 0u64, 8u64)?
+    let impacts = counts[0]
+    let count = counts[1]
+    let max_streams = ba_fluid_gpu.checked_mul_u32(5u32, s.config.drops, "rain stream capacity")?
+    if count > max_streams {
+        fail ba_fluid_gpu.err_gpu("rain prefix exceeded stream capacity")
+    }
+    let max_slots = s.output.bytes / PG_STREAK_BYTES
+    if count.to_u64() > max_slots {
+        fail ba_fluid_gpu.err_gpu("rain prefix exceeded stream capacity")
+    }
+    let streak_bytes = count.to_u64() * PG_STREAK_BYTES
+    let streak_words = if count == 0u32 {
+        Vec.new<u32>()
+    } else {
+        ctx.read_range(s.output, 0u64, streak_bytes)?
+    }
+    let streaks = pg_decode_streaks(streak_words.view_of(), count)
+    let water = pg_sample_water(mut s, mut ctx, sample, period)?
+    let beads: Vec<Bead> = match s.surface {
+        .Some(surf) => SurfaceSolver.read(surf, ctx)?,
+        .None => Vec.with_capacity<Bead>(0u64),
+    }
+    let snapshot: WeatherSnapshot = match s.surface {
+        .Some(surf) => SurfaceSolver.snapshot(surf, ctx)?,
+        .None => WeatherSnapshot {},
+    }
+    let WeatherSnapshot { traces, sites } = move snapshot
+    let film_fields: Vec<[f32; 4]> = match s.film {
+        .Some(f) => ba_fluid_gpu.thin_film.ThinFilmSolver.render_state(f, ctx)?,
+        .None => Vec.with_capacity<[f32; 4]>(0u64),
+    }
+    let gpu_ms: Option<[f64; 5]> = if ctx.caps.supports_timestamps {
+        .Some([
+            s.last_rain_gpu_ms,
+            0.0f64,
+            0.0f64,
+            s.last_water_gpu_ms,
+            0.0f64,
+        ])
+    } else {
+        .None
+    }
+    let export_ms = std.u64.saturating_sub(std.perf.now_ns(), export_start).to_f64() / 1000000.0f64
+    s.timing = RainTiming {
+        gpu_ms: gpu_ms,
+        simulation_ms: simulation_ms,
+        export_ms: export_ms,
+        impacts: impacts,
+    }
+    RainFrame {
+        frame: frame,
+        streaks: move streaks,
+        water: move water,
+        film: move film_fields,
+        beads: move beads,
+        traces: move traces,
+        condensation: move sites,
+    }
+}
+
+/// Export one compacted stream without mapping streaks to the CPU. Only the
+/// two counters needed to size the BLAS cross the device boundary.
+pub fn PrecipitationField.droplets(
+    mut s: PrecipitationField,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame: u32,
+) -> Option<(u32, ba_fluid_gpu.interop.Export)> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if frame == 0u32 || frame > PG_RAIN_FRAME_MAX {
+        fail ba_fluid_gpu.err_config("invalid precipitation frame")
+    }
+    if !s.config.show_streaks || s.surface is .Some(_) || s.water is .Some(_) || s.film is .Some(_) {
+        return .None
+    }
+    pg_dispatch(mut s, mut ctx, frame, true, false)?
+    let counts = ctx.read_range(s.totals, 0u64, 8u64)?
+    let count = counts[1]
+    let max_streams = ba_fluid_gpu.checked_mul_u32(5u32, s.config.drops, "rain stream capacity")?
+    if count < 2u32 || count > max_streams {
+        return .None
+    }
+    let bytes = ba_fluid_gpu.checked_mul_u64(count.to_u64(), PG_DROPLET_STRIDE_BYTES, "drop bounds allocation")?
+    if bytes == 0u64 || bytes % 4u64 != 0u64 || bytes > ctx.storage_limit() {
+        return .None
+    }
+    let target_len = ba_fluid_gpu.checked_mul_u32(count, 10u32, "drop bounds length")?
+    let sig = ctx.ensure_kernel("droplets", "main")?
+    let groups = ba_fluid_gpu.dispatch_1d(count.to_u64(), PG_WORKGROUP)?
+    let scope = ctx.alloc_scope(PG_INTEROP_TAG)
+    let out = ctx.alloc_buf(scope, "rain_droplets", bytes) catch {
+        e => {
+            ctx.free_scope(scope)
+            fail e
+        }
+    }
+    let params = Vec.with_capacity<u32>(ba_fluid_gpu.k.droplets.PARAM_WORDS.to_u64())
+    params.push(target_len)
+    params.push(0u32)
+    params.push(0u32)
+    params.push(0u32)
+    let binds: [ba_fluid_gpu.BufBind] = [
+        ba_fluid_gpu.bind_ro_f(ba_fluid_gpu.k.droplets.SLOT_SOURCE, s.output),
+        ba_fluid_gpu.bind_rw_f(ba_fluid_gpu.k.droplets.SLOT_TARGET_DATA, out),
+    ]
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    batch.dispatch(mut ctx, sig, groups, binds, move params) catch {
+        e => {
+            ctx.free_scope(scope)
+            fail e
+        }
+    }
+    batch.flush(mut ctx) catch {
+        e => {
+            ctx.free_scope(scope)
+            fail e
+        }
+    }
+    let export = ba_fluid_gpu.interop.Export {
+        scope: move scope,
+        buf: move out,
+        bytes: bytes,
+        kind: ba_fluid_gpu.interop.ExportKind.Droplets,
+    }
+    return .Some((count, move export))
+}
+
+/// A rain-driven wetness texture, evaluated without exporting streaks or
+/// mapping the receiver's film to host memory.
+pub fn PrecipitationField.wetness_atlas(
+    mut s: PrecipitationField,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame: u32,
+) -> Option<ba_fluid_gpu.interop.Atlas> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let _ = PrecipitationField.advance_until(mut s, mut ctx, frame, { => false })?
+    match s.film {
+        .Some(f) => ba_fluid_gpu.thin_film.ThinFilmSolver.wetness_atlas(f, mut ctx)?,
+        .None => .None,
+    }
+}
+
+priv fn pg_bake_sequence(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    config: RainConfig,
+    first: u32,
+    last: u32,
+    dir: str,
+    cancelled: () -> bool,
+) -> RainSequence needs { std.sys.Fs, graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    check_window(first, last)?
+    config.validate()?
+    if cancelled() {
+        fail .Cancelled
+    }
+    cache_fs_make_dir_all(dir)?
+    let st = cache_fs_stat(dir)?
+    if !(st.kind is .Dir) {
+        fail ba_fluid_gpu.err_config("rain needs a new or empty directory")
+    }
+    if cache_fs_list_len(dir)? != 0u64 {
+        fail ba_fluid_gpu.err_config("rain needs a new or empty directory")
+    }
+    let seal_tmp = ba_fluid_gpu.path_join(dir, ".rain_seal.tmp")
+    let frame_temps = Vec.new<str>()
+    let samples = Vec.new<RainSample>()
+    let installed = Vec.new<str>()
+    let sequence: RainSequence = try {
+        cache_fs_write(seal_tmp, Vec.new<u8>())?
+        if cache_fs_list_len(dir)? != 1u64 {
+            fail invalid_cache("rain cache directory is in use")
+        }
+        {
+            let field = pg_with_context(mut ctx, config)?
+            defer PrecipitationField.destroy(mut field, mut ctx)
+            let f = first
+            while f <= last {
+                if cancelled() {
+                    fail .Cancelled
+                }
+                let data = PrecipitationField.frame_until(mut field, mut ctx, f, cancelled)?
+                let pair = encode_rain_frame(data, config)?
+                let tmp_path = ba_fluid_gpu.path_join(dir, frame_temp_file(f))
+                cache_fs_write(tmp_path, pair.0)?
+                frame_temps.push(tmp_path)
+                samples.push(pair.1)
+                f += 1u32
+            }
+        }
+        if cancelled() {
+            fail .Cancelled
+        }
+        let seq = RainSequence {
+            version: cache_version(config),
+            config: config.clone(),
+            first: first,
+            last: last,
+            samples: move samples,
+        }
+        let manifest_text = rain_manifest_json(seq)
+        cache_fs_write(seal_tmp, std.bytes.of_str(manifest_text))?
+        if cache_fs_list_len(dir)? != 1u64 + frame_temps.len() {
+            fail invalid_cache("rain cache directory changed during bake")
+        }
+        let i: u64 = 0u64
+        while i < frame_temps.len() {
+            let target = ba_fluid_gpu.path_join(dir, frame_file(first + i.to_u32()))
+            if cache_fs_exists(target) {
+                fail ba_fluid_gpu.err_io("rain cache file already exists: $target")
+            }
+            cache_fs_rename(frame_temps[i], target)?
+            installed.push(target)
+            i += 1u64
+        }
+        let manifest_path = ba_fluid_gpu.path_join(dir, RAIN_MANIFEST)
+        if cache_fs_exists(manifest_path) {
+            fail ba_fluid_gpu.err_io("rain manifest already exists: $manifest_path")
+        }
+        cache_fs_rename(seal_tmp, manifest_path)?
+        installed.push(manifest_path)
+        move seq
+    } catch {
+        e => {
+            cache_cleanup(installed.view_of(), frame_temps.view_of(), seal_tmp)
+            fail e
+        }
+    }
+    move sequence
+}
+
+/// Bake a GPU-evaluated precipitation field into `dir` using the canonical
+/// rain cache layout.
+pub fn RainSequence.bake(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    config: RainConfig,
+    first: u32,
+    last: u32,
+    dir: str,
+    cancelled: () -> bool,
+) -> RainSequence needs { std.sys.Fs, graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    pg_bake_sequence(mut ctx, config, first, last, dir, cancelled)?
+}
+
+/// Convenience alias for `RainSequence.bake`.
+pub fn PrecipitationField.bake(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    config: RainConfig,
+    first: u32,
+    last: u32,
+    dir: str,
+    cancelled: () -> bool,
+) -> RainSequence needs { std.sys.Fs, graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    pg_bake_sequence(mut ctx, config, first, last, dir, cancelled)?
+}

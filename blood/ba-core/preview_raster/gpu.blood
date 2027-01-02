@@ -1,0 +1,1937 @@
+/// Portable compute backend for `preview_raster`: GPU-driven instance/point
+/// culling, frustum clipping, reverse-Z rasterization/shading, analytic point
+/// splats, SSAA resolve, content-keyed mesh/cloud caching, and CPU-dispatch parity.
+namespace ba_core.preview_raster
+
+priv const PRGPU_CLOUD_CHUNK_BYTES: u64 = 16777216u64
+priv const PRGPU_MAX_GROUPS: u32 = 65535u32
+
+pub struct PrgpuKernelSig {
+    pub name: str = ""
+    pub kernel: graphics.dispatch.Kernel
+}
+
+pub struct PrgpuKernelSet {
+    pub items: Vec<PrgpuKernelSig> = []
+}
+
+pub struct PrgpuWrite {
+    pub name: str = ""
+    pub words: Vec<u32> = []
+}
+
+pub struct PrgpuDrawRun {
+    pub id: str = ""
+    pub tri_count: u32 = 0u32
+    pub start: u32 = 0u32
+    pub end: u32 = 0u32
+    pub pos_name: str = ""
+    pub idx_name: str = ""
+    pub flg_name: str = ""
+    pub sn_name: str = ""
+    pub fn_name: str = ""
+}
+
+pub struct PrgpuCloudWork {
+    pub id: str = ""
+    pub chunk: u64 = 0u64
+    pub occ: u64 = 0u64
+    pub tri_count: u32 = 0u32
+    pub count: u32 = 0u32
+    pub groups: u32 = 0u32
+    pub gx: u32 = 0u32
+    pub gy: u32 = 0u32
+    pub block_base: u32 = 0u32
+    pub pos_name: str = ""
+    pub idx_name: str = ""
+    pub flg_name: str = ""
+    pub sn_name: str = ""
+    pub fn_name: str = ""
+    pub data_name: str = ""
+    pub cand_name: str = ""
+    pub groups_name: str = ""
+    pub ind_name: str = ""
+    pub bases_name: str = ""
+    pub vis_name: str = ""
+    pub visible_count: u32 = 0u32
+    pub src_base: u32 = 0u32
+}
+
+pub struct PrgpuPointWork {
+    pub id: str = ""
+    pub chunk: u64 = 0u64
+    pub occ: u64 = 0u64
+    pub count: u32 = 0u32
+    pub groups: u32 = 0u32
+    pub gx: u32 = 0u32
+    pub gy: u32 = 0u32
+    pub block_base: u32 = 0u32
+    pub data_name: str = ""
+    pub cand_op_name: str = ""
+    pub cand_sf_name: str = ""
+    pub groups_name: str = ""
+    pub ind_name: str = ""
+    pub bases_name: str = ""
+    pub record_base: u32 = 0u32
+    pub op_count: u32 = 0u32
+    pub sf_count: u32 = 0u32
+    pub op_off: u32 = 0u32
+    pub sf_off: u32 = 0u32
+}
+
+pub struct PrgpuPlan {
+    pub out_w: u32 = 0u32
+    pub out_h: u32 = 0u32
+    pub sample_w: u32 = 0u32
+    pub sample_h: u32 = 0u32
+    pub ssaa: bool = false
+    pub perspective: bool = false
+    pub near: f32 = 0.0f32
+    pub far: f32 = 0.0f32
+    pub bg_pack: u32 = 0u32
+    pub params_words: Vec<u32> = []
+    pub instance_words: Vec<u32> = []
+    pub data_writes: Vec<PrgpuWrite> = []
+    pub reset_writes: Vec<PrgpuWrite> = []
+    pub base_writes: Vec<PrgpuWrite> = []
+    pub draws: Vec<PrgpuDrawRun> = []
+    pub inst_works: Vec<PrgpuCloudWork> = []
+    pub point_works: Vec<PrgpuPointWork> = []
+    pub mesh_keys: Vec<[u8; 32]> = []
+    pub inst_keys: Vec<[u8; 32]> = []
+    pub point_keys: Vec<[u8; 32]> = []
+    pub normal_pairs: u64 = 0u64
+    pub total_pairs: u64 = 0u64
+    pub total_slots: u64 = 0u64
+    pub point_input_total: u64 = 0u64
+    pub op_total: u32 = 0u32
+    pub sf_total: u32 = 0u32
+}
+
+priv fn prgpu_err(msg: str) -> ba_core.Error {
+    ba_core.err(msg)
+}
+
+priv fn prgpu_max_col_len(m: math.Mat4) -> f32 {
+    let lx = std.f32.sqrt(m.x_axis.x * m.x_axis.x + m.x_axis.y * m.x_axis.y + m.x_axis.z * m.x_axis.z)
+    let ly = std.f32.sqrt(m.y_axis.x * m.y_axis.x + m.y_axis.y * m.y_axis.y + m.y_axis.z * m.y_axis.z)
+    let lz = std.f32.sqrt(m.z_axis.x * m.z_axis.x + m.z_axis.y * m.z_axis.y + m.z_axis.z * m.z_axis.z)
+    lx.max(ly).max(lz)
+}
+
+priv fn prgpu_normal_matrix(m: math.Mat4) -> math.Mat4 {
+    let upper = math.Mat3.from_mat4(m)
+    let det = math.Mat3.determinant(upper)
+    let normal = upper
+    if det.is_finite() && det.abs() > std.f32.MIN_POSITIVE {
+        match math.Mat3.try_inverse(upper) {
+            .Some(inv) => {
+                let it = math.Mat3.transpose(inv)
+                if it.is_finite() { normal = it }
+            }
+            .None => ()
+        }
+    }
+    math.Mat4.from_mat3(normal)
+}
+
+priv fn prgpu_aabb_in_frustum(bmin: math.Vec3, bmax: math.Vec3, model_to_view: math.Mat4, view: View) -> bool {
+    if !bmin.is_finite() || !bmax.is_finite() {
+        return true
+    }
+    let xs: [f32; 2] = [bmin.x, bmax.x]
+    let ys: [f32; 2] = [bmin.y, bmax.y]
+    let zs: [f32; 2] = [bmin.z, bmax.z]
+    let all_out = 63u8
+    for xi in 0..2u64 {
+        for yi in 0..2u64 {
+            for zi in 0..2u64 {
+                let v = math.Mat4.transform_point3(model_to_view, math.Vec3.new(xs[xi], ys[yi], zs[zi]))
+                let depth = -v.z
+                let w = if view.perspective { depth } else { 1.0f32 }
+                let x_c = v.x * view.scale.x - view.shift_ndc.x * w
+                let y_c = v.y * view.scale.y - view.shift_ndc.y * w
+                if !x_c.is_finite() || !y_c.is_finite() || !depth.is_finite() {
+                    return true
+                }
+                let code = 0u8
+                if depth < view.near { code = code | 1u8 }
+                if depth > view.far { code = code | 2u8 }
+                if x_c < -w { code = code | 4u8 }
+                if x_c > w { code = code | 8u8 }
+                if y_c < -w { code = code | 16u8 }
+                if y_c > w { code = code | 32u8 }
+                all_out = all_out & code
+                if all_out == 0u8 {
+                    return true
+                }
+            }
+        }
+    }
+    all_out == 0u8
+}
+
+priv fn prgpu_frustum_planes(view: View) -> [f32; 24] {
+    let planes: [f32; 24] = [0.0f32; 24]
+    planes[0] = 0.0f32; planes[1] = 0.0f32; planes[2] = -1.0f32; planes[3] = -view.near
+    planes[4] = 0.0f32; planes[5] = 0.0f32; planes[6] = 1.0f32; planes[7] = view.far
+    let sx = view.scale.x
+    let sy = view.scale.y
+    let shx = view.shift_ndc.x
+    let shy = view.shift_ndc.y
+    if view.perspective {
+        planes[8] = sx; planes[9] = 0.0f32; planes[10] = shx - 1.0f32; planes[11] = 0.0f32
+        planes[12] = -sx; planes[13] = 0.0f32; planes[14] = -(shx + 1.0f32); planes[15] = 0.0f32
+        planes[16] = 0.0f32; planes[17] = sy; planes[18] = shy - 1.0f32; planes[19] = 0.0f32
+        planes[20] = 0.0f32; planes[21] = -sy; planes[22] = -(shy + 1.0f32); planes[23] = 0.0f32
+    } else {
+        planes[8] = sx; planes[9] = 0.0f32; planes[10] = 0.0f32; planes[11] = 1.0f32 - shx
+        planes[12] = -sx; planes[13] = 0.0f32; planes[14] = 0.0f32; planes[15] = 1.0f32 + shx
+        planes[16] = 0.0f32; planes[17] = sy; planes[18] = 0.0f32; planes[19] = 1.0f32 - shy
+        planes[20] = 0.0f32; planes[21] = -sy; planes[22] = 0.0f32; planes[23] = 1.0f32 + shy
+    }
+    let pi = 0u64
+    while pi < 6u64 {
+        let base = pi * 4u64
+        let nx = planes[base]
+        let ny = planes[base + 1u64]
+        let nz = planes[base + 2u64]
+        let d = planes[base + 3u64]
+        let inv = 1.0f32 / std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+        planes[base] = nx * inv
+        planes[base + 1u64] = ny * inv
+        planes[base + 2u64] = nz * inv
+        planes[base + 3u64] = d * inv
+        pi += 1u64
+    }
+    planes
+}
+
+priv fn prgpu_view_block(view: View, settings: Settings, sample_w: u32, sample_h: u32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(32u64)
+    v.push(view.scale.x)
+    v.push(view.scale.y)
+    v.push(view.shift_ndc.x)
+    v.push(view.shift_ndc.y)
+    v.push(view.near)
+    v.push(view.far)
+    v.push(sample_w.to_f32())
+    v.push(sample_h.to_f32())
+    v.push(1.0f32 / sample_w.to_f32())
+    v.push(1.0f32 / sample_h.to_f32())
+    let wire_width = if settings.ssaa { 2.5f32 } else { 1.25f32 }
+    v.push(wire_width)
+    v.push(if view.perspective { 1.0f32 } else { 0.0f32 })
+    v.push(settings.clay[0u64].to_f32())
+    v.push(settings.clay[1u64].to_f32())
+    v.push(settings.clay[2u64].to_f32())
+    let shading = match settings.shading {
+        .Clay => 0.0f32
+        .Flat => 1.0f32
+        .Smooth => 2.0f32
+        .Matcap => 3.0f32
+    }
+    v.push(shading)
+    v.push(settings.ink[0u64].to_f32())
+    v.push(settings.ink[1u64].to_f32())
+    v.push(settings.ink[2u64].to_f32())
+    v.push(if settings.preset is .Wireframe { 1.0f32 } else { 0.0f32 })
+    v.push(settings.background[0u64].to_f32())
+    v.push(settings.background[1u64].to_f32())
+    v.push(settings.background[2u64].to_f32())
+    v.push(settings.background[3u64].to_f32())
+    v.push(if settings.ssaa { 1.0f32 } else { 0.0f32 })
+    let k = 0u64
+    while k < 7u64 {
+        v.push(0.0f32)
+        k += 1u64
+    }
+    move v
+}
+
+priv fn prgpu_f32_words(vals: Vec<f32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(vals.len())
+    for x in vals { out.push(std.f32.to_bits(x)) }
+    move out
+}
+
+priv fn prgpu_pack_vec3(items: [[f32; 3]]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(items.len() * 3u64)
+    for p in items {
+        out.push(std.f32.to_bits(p[0u64]))
+        out.push(std.f32.to_bits(p[1u64]))
+        out.push(std.f32.to_bits(p[2u64]))
+    }
+    move out
+}
+
+priv fn prgpu_check_buf(words: Vec<u32>, what: str) -> Result<(), ba_core.Error> {
+    if words.len() == 0u64 {
+        return ba_core.bail("${what} buffer is empty")
+    }
+    if words.len() > std.u32.MAX.to_u64() {
+        return ba_core.bail("${what} buffer exceeds u32 word indexing")
+    }
+    .Ok(())
+}
+
+priv fn prgpu_pack_tri_flags(flags: [u8]) -> Vec<u32> {
+    let n = flags.len()
+    let nw = (n + 3u64) / 4u64
+    let out: Vec<u32> = Vec.with_capacity(nw)
+    let wi = 0u64
+    while wi < nw {
+        let b0 = flags[wi * 4u64]
+        let b1 = if wi * 4u64 + 1u64 < n { flags[wi * 4u64 + 1u64] } else { 0u8 }
+        let b2 = if wi * 4u64 + 2u64 < n { flags[wi * 4u64 + 2u64] } else { 0u8 }
+        let b3 = if wi * 4u64 + 3u64 < n { flags[wi * 4u64 + 3u64] } else { 0u8 }
+        let w = b0.to_u32() | (b1.to_u32() << 8u32) | (b2.to_u32() << 16u32) | (b3.to_u32() << 24u32)
+        out.push(w)
+        wi += 1u64
+    }
+    move out
+}
+
+priv fn prgpu_add_mesh(mut plan: PrgpuPlan, mesh: PreparedMesh) -> Result<(), ba_core.Error> {
+    if mesh.positions.is_empty() {
+        return ba_core.bail("mesh has triangles but no vertices")
+    }
+    if mesh.tri_flags.len() != mesh.indices.len() {
+        return ba_core.bail("mesh tri_flags length mismatch")
+    }
+    if mesh.indices.len() > std.u32.MAX.to_u64() {
+        return ba_core.bail("mesh triangle count exceeds u32")
+    }
+    let tri_count = mesh.indices.len().to_u32()
+    if tri_count.to_u64() * 3u64 > std.u32.MAX.to_u64() {
+        return ba_core.bail("mesh vertex pull count exceeds u32")
+    }
+    let id = std.enc.hex_32(mesh.key.hash)
+    let pos_words = prgpu_pack_vec3(mesh.positions.view_of())
+    let idx_words: Vec<u32> = Vec.with_capacity(mesh.indices.len() * 3u64)
+    for t in mesh.indices {
+        idx_words.push(t[0u64])
+        idx_words.push(t[1u64])
+        idx_words.push(t[2u64])
+    }
+    let flg_words = prgpu_pack_tri_flags(mesh.tri_flags.view_of())
+    let sn_words: Vec<u32> = if mesh.smooth_normals.len() > 0u64 {
+        prgpu_pack_vec3(mesh.smooth_normals.view_of())
+    } else {
+        let calc = prs_smooth_normals(mesh.positions.view_of(), mesh.indices.view_of())
+        prgpu_pack_vec3(calc.view_of())
+    }
+    let fn_words: Vec<u32> = if mesh.face_normals.len() > 0u64 {
+        prgpu_pack_vec3(mesh.face_normals.view_of())
+    } else {
+        let calc = prs_face_normals(mesh.positions.view_of(), mesh.indices.view_of())
+        prgpu_pack_vec3(calc.view_of())
+    }
+    prgpu_check_buf(pos_words, "positions")?
+    prgpu_check_buf(idx_words, "indices")?
+    prgpu_check_buf(flg_words, "tri_flags")?
+    prgpu_check_buf(sn_words, "smooth_normals")?
+    prgpu_check_buf(fn_words, "face_normals")?
+    plan.data_writes.push(PrgpuWrite { name: "pr/m/${id}/pos", words: pos_words })
+    plan.data_writes.push(PrgpuWrite { name: "pr/m/${id}/idx", words: idx_words })
+    plan.data_writes.push(PrgpuWrite { name: "pr/m/${id}/flg", words: flg_words })
+    plan.data_writes.push(PrgpuWrite { name: "pr/m/${id}/sn", words: sn_words })
+    plan.data_writes.push(PrgpuWrite { name: "pr/m/${id}/fn", words: fn_words })
+    .Ok(())
+}
+
+priv fn prgpu_cloud_color(colors: Option<Vec<[f32; 4]>>, index: u64) -> [f32; 4] {
+    match colors {
+        .Some(list) => {
+            if index < list.len() {
+                let c = list[index]
+                let r = if c[0u64].is_finite() { std.f32.clamp(c[0u64], 0.0f32, 1.0f32) } else { 0.0f32 }
+                let g = if c[1u64].is_finite() { std.f32.clamp(c[1u64], 0.0f32, 1.0f32) } else { 0.0f32 }
+                let b = if c[2u64].is_finite() { std.f32.clamp(c[2u64], 0.0f32, 1.0f32) } else { 0.0f32 }
+                [r, g, b, 1.0f32]
+            } else {
+                [1.0f32, 1.0f32, 1.0f32, 0.0f32]
+            }
+        }
+        .None => [1.0f32, 1.0f32, 1.0f32, 0.0f32]
+    }
+}
+
+priv fn prgpu_grid(count: u32, what: str) -> Result<(u32, u32), ba_core.Error> {
+    let total_wgs = (count.to_u64() + 255u64) / 256u64
+    if total_wgs == 0u64 {
+        return .Ok((1u32, 1u32))
+    }
+    let max_wg = PRGPU_MAX_GROUPS.to_u64()
+    let gx64 = if total_wgs < max_wg { total_wgs } else { max_wg }
+    let gy64 = (total_wgs + gx64 - 1u64) / gx64
+    if gy64 > max_wg {
+        return ba_core.bail("${what} compute dispatch exceeds max workgroups per dimension")
+    }
+    .Ok((gx64.to_u32(), gy64.to_u32()))
+}
+
+priv fn prgpu_append_affine(mut dst: Vec<f32>, m: math.Mat4) {
+    let a = ba_core.mat4_to_affine12(m)
+    let i = 0u64
+    while i < 12u64 {
+        dst.push(a[i])
+        i += 1u64
+    }
+}
+
+priv fn prgpu_collect(
+    scene: PreparedScene,
+    view: View,
+    settings: Settings,
+    out_w: u32,
+    out_h: u32,
+    sample_w: u32,
+    sample_h: u32,
+) -> Result<PrgpuPlan, ba_core.Error> {
+    if sample_w.to_u64() * sample_h.to_u64() > std.u32.MAX.to_u64() || out_w.to_u64() * out_h.to_u64() > std.u32.MAX.to_u64() {
+        return ba_core.bail("preview pixel count exceeds u32 indexing")
+    }
+    let plan = PrgpuPlan {
+        out_w: out_w,
+        out_h: out_h,
+        sample_w: sample_w,
+        sample_h: sample_h,
+        ssaa: settings.ssaa,
+        perspective: view.perspective,
+        near: view.near,
+        far: view.far,
+        bg_pack: settings.background[0u64].to_u32() | (settings.background[1u64].to_u32() << 8u32) | (settings.background[2u64].to_u32() << 16u32) | (settings.background[3u64].to_u32() << 24u32),
+    }
+    let params_f = prgpu_view_block(view, settings, sample_w, sample_h)
+    let seen_meshes = Set.new<ba_scene_graph.HashKey32>()
+    let seen_ic = Set.new<ba_scene_graph.HashKey32>()
+    let seen_pc = Set.new<ba_scene_graph.HashKey32>()
+    let occ_ic = Map.new<ba_scene_graph.HashKey32, u64>()
+    let occ_pc = Map.new<ba_scene_graph.HashKey32, u64>()
+    let stats_meshes: Vec<[u8; 32]> = Vec.new<[u8; 32]>()
+
+    // Normal instances (CPU AABB culled exactly like the GPU reference path).
+    for inst in scene.instances {
+        if inst.mesh_idx >= scene.meshes.len() {
+            continue
+        }
+        if scene.meshes[inst.mesh_idx].indices.is_empty() {
+            continue
+        }
+        let model_to_view = math.Mat4.mul(view.world_to_view, inst.transform)
+        if !model_to_view.is_finite() {
+            return ba_core.bail("projection overflow")
+        }
+        if !prgpu_aabb_in_frustum(scene.meshes[inst.mesh_idx].bounds_min, scene.meshes[inst.mesh_idx].bounds_max, model_to_view, view) {
+            continue
+        }
+        let _ = scenario_push_mesh(mut plan, mut seen_meshes, mut stats_meshes, scene.meshes[inst.mesh_idx])?
+        let idx = plan.instance_words.len() / 28u64
+        if idx >= std.u32.MAX.to_u64() {
+            return ba_core.bail("instance count exceeds u32")
+        }
+        let aff = ba_core.mat4_to_affine12(model_to_view)
+        let nm = ba_core.mat4_to_affine12(prgpu_normal_matrix(model_to_view))
+        let k = 0u64
+        while k < 12u64 {
+            plan.instance_words.push(std.f32.to_bits(aff[k]))
+            k += 1u64
+        }
+        k = 0u64
+        while k < 12u64 {
+            plan.instance_words.push(std.f32.to_bits(nm[k]))
+            k += 1u64
+        }
+        plan.instance_words.push(std.f32.to_bits(1.0f32))
+        plan.instance_words.push(std.f32.to_bits(1.0f32))
+        plan.instance_words.push(std.f32.to_bits(1.0f32))
+        plan.instance_words.push(std.f32.to_bits(0.0f32))
+        let idx32 = idx.to_u32()
+        let next32 = idx32 + 1u32
+        let mesh_id = std.enc.hex_32(scene.meshes[inst.mesh_idx].key.hash)
+        let last = plan.draws.len()
+        let same = last > 0u64 && plan.draws[last - 1u64].id == mesh_id
+        if same {
+            plan.draws[last - 1u64].end = next32
+        } else {
+            plan.draws.push(PrgpuDrawRun {
+                id: mesh_id
+                tri_count: scene.meshes[inst.mesh_idx].indices.len().to_u32()
+                start: idx32
+                end: next32
+                pos_name: "pr/m/${mesh_id}/pos"
+                idx_name: "pr/m/${mesh_id}/idx"
+                flg_name: "pr/m/${mesh_id}/flg"
+                sn_name: "pr/m/${mesh_id}/sn"
+                fn_name: "pr/m/${mesh_id}/fn"
+            })
+        }
+    }
+    plan.normal_pairs = 0u64
+    let rni = 0u64
+    while rni < plan.draws.len() {
+        let count_inst = plan.draws[rni].end - plan.draws[rni].start
+        let pairs = count_inst.to_u64() * plan.draws[rni].tri_count.to_u64()
+        plan.normal_pairs += pairs
+        if plan.normal_pairs > std.u32.MAX.to_u64() {
+            return ba_core.bail("draw pair count exceeds u32")
+        }
+        rni += 1u64
+    }
+
+    // GPU-culled instance clouds.
+    for cloud in scene.instance_clouds {
+        if cloud.mesh.indices.is_empty() || cloud.transforms.is_empty() {
+            continue
+        }
+        let parent_to_view = math.Mat4.mul(view.world_to_view, cloud.parent)
+        if !parent_to_view.is_finite() {
+            return ba_core.bail("projection overflow")
+        }
+        let _ = scenario_push_mesh(mut plan, mut seen_meshes, mut stats_meshes, cloud.mesh)?
+        let key = MeshKey.to_key(cloud.key)
+        let _ = seen_ic.insert(key)
+        let occ = match occ_ic.get_cloned(key) { .Some(v) => v, .None => 0u64 }
+        occ_ic.replace(key, occ + 1u64)
+        plan.inst_keys.push(cloud.key.hash)
+        let id = std.enc.hex_32(cloud.key.hash)
+        let mesh_id = std.enc.hex_32(cloud.mesh.key.hash)
+        let tri_count = cloud.mesh.indices.len().to_u32()
+        let bmin = cloud.mesh.bounds_min
+        let bmax = cloud.mesh.bounds_max
+        let bounds_finite = bmin.is_finite() && bmax.is_finite()
+        let center_x = (bmin.x + bmax.x) * 0.5f32
+        let center_y = (bmin.y + bmax.y) * 0.5f32
+        let center_z = (bmin.z + bmax.z) * 0.5f32
+        let ext_x = (bmax.x - bmin.x) * 0.5f32
+        let ext_y = (bmax.y - bmin.y) * 0.5f32
+        let ext_z = (bmax.z - bmin.z) * 0.5f32
+        let planes = prgpu_frustum_planes(view)
+        let max_per_chunk = PRGPU_CLOUD_CHUNK_BYTES / 64u64
+        let n_total = cloud.transforms.len()
+        let chunk_idx = 0u64
+        let start = 0u64
+        while start < n_total {
+            let len = if n_total - start > max_per_chunk { max_per_chunk } else { n_total - start }
+            let words: Vec<u32> = Vec.with_capacity(len * 16u64)
+            let j = 0u64
+            while j < len {
+                let t = cloud.transforms[start + j]
+                let col = prgpu_cloud_color(cloud.colors, start + j)
+                let k = 0u64
+                while k < 12u64 {
+                    words.push(std.f32.to_bits(t[k]))
+                    k += 1u64
+                }
+                words.push(std.f32.to_bits(col[0u64]))
+                words.push(std.f32.to_bits(col[1u64]))
+                words.push(std.f32.to_bits(col[2u64]))
+                words.push(std.f32.to_bits(col[3u64]))
+                j += 1u64
+            }
+            prgpu_check_buf(words, "cloud_instances")?
+            let count64 = len
+            if count64 > std.u32.MAX.to_u64() {
+                return ba_core.bail("instance cloud chunk count exceeds u32")
+            }
+            let count = count64.to_u32()
+            let (gx, gy) = prgpu_grid(count, "instance cloud")?
+            let groups = (count64 + 255u64) / 256u64
+            let data_name = "pr/ic/${id}/${chunk_idx}"
+            plan.data_writes.push(PrgpuWrite { name: data_name.clone(), words: words })
+            let block_base = (params_f.len()).to_u32()
+            prgpu_append_affine(mut params_f, parent_to_view)
+            let pi = 0u64
+            while pi < 24u64 {
+                params_f.push(planes[pi])
+                pi += 1u64
+            }
+            params_f.push(center_x); params_f.push(center_y); params_f.push(center_z); params_f.push(0.0f32)
+            params_f.push(ext_x); params_f.push(ext_y); params_f.push(ext_z); params_f.push(0.0f32)
+            params_f.push(std.f32.from_bits(count))
+            params_f.push(std.f32.from_bits(gx))
+            params_f.push(std.f32.from_bits(if bounds_finite { 1u32 } else { 0u32 }))
+            params_f.push(std.f32.from_bits(0u32))
+            let cand_name = "pr/cull/ic/${id}/${chunk_idx}/${occ}/cand"
+            let groups_name = "pr/cull/ic/${id}/${chunk_idx}/${occ}/groups"
+            let ind_name = "pr/cull/ic/${id}/${chunk_idx}/${occ}/ind"
+            let bases_name = "pr/cull/ic/${id}/${chunk_idx}/${occ}/bases"
+            let vis_name = "pr/r2/iv/${id}/${chunk_idx}/${occ}"
+            let ind_words: Vec<u32> = [tri_count * 3u32, 0u32, 0u32, 0u32]
+            plan.reset_writes.push(PrgpuWrite { name: ind_name.clone(), words: ind_words })
+            plan.inst_works.push(PrgpuCloudWork {
+                id: id.clone()
+                chunk: chunk_idx
+                occ: occ
+                tri_count: tri_count
+                count: count
+                groups: groups.to_u32()
+                gx: gx
+                gy: gy
+                block_base: block_base
+                pos_name: "pr/m/${mesh_id}/pos"
+                idx_name: "pr/m/${mesh_id}/idx"
+                flg_name: "pr/m/${mesh_id}/flg"
+                sn_name: "pr/m/${mesh_id}/sn"
+                fn_name: "pr/m/${mesh_id}/fn"
+                data_name: data_name
+                cand_name: cand_name
+                groups_name: groups_name
+                ind_name: ind_name
+                bases_name: bases_name
+                vis_name: vis_name
+            })
+            chunk_idx += 1u64
+            start += len
+        }
+    }
+    let _ = seen_ic
+
+    // Point clouds.
+    for cloud in scene.point_clouds {
+        if cloud.points.is_empty() {
+            continue
+        }
+        let parent_to_view = math.Mat4.mul(view.world_to_view, cloud.parent)
+        if !parent_to_view.is_finite() {
+            return ba_core.bail("projection overflow")
+        }
+        let key = MeshKey.to_key(cloud.key)
+        let _ = seen_pc.insert(key)
+        let occ = match occ_pc.get_cloned(key) { .Some(v) => v, .None => 0u64 }
+        occ_pc.replace(key, occ + 1u64)
+        plan.point_keys.push(cloud.key.hash)
+        let id = std.enc.hex_32(cloud.key.hash)
+        let radius_scale = prgpu_max_col_len(parent_to_view)
+        let max_per_chunk = PRGPU_CLOUD_CHUNK_BYTES / 32u64
+        let n_total = cloud.points.len()
+        let chunk_idx = 0u64
+        let start = 0u64
+        while start < n_total {
+            let len = if n_total - start > max_per_chunk { max_per_chunk } else { n_total - start }
+            let words: Vec<u32> = Vec.with_capacity(len * 8u64)
+            let j = 0u64
+            while j < len {
+                let p = cloud.points[start + j]
+                let col = prgpu_cloud_color(cloud.colors, start + j)
+                words.push(std.f32.to_bits(p[0u64]))
+                words.push(std.f32.to_bits(p[1u64]))
+                words.push(std.f32.to_bits(p[2u64]))
+                words.push(std.f32.to_bits(p[3u64]))
+                words.push(std.f32.to_bits(col[0u64]))
+                words.push(std.f32.to_bits(col[1u64]))
+                words.push(std.f32.to_bits(col[2u64]))
+                words.push(std.f32.to_bits(col[3u64]))
+                j += 1u64
+            }
+            prgpu_check_buf(words, "point_cloud")?
+            if len > std.u32.MAX.to_u64() {
+                return ba_core.bail("point cloud chunk count exceeds u32")
+            }
+            let count = len.to_u32()
+            let (gx, gy) = prgpu_grid(count, "point cloud")?
+            let groups = (len + 255u64) / 256u64
+            let data_name = "pr/pc/${id}/${chunk_idx}"
+            plan.data_writes.push(PrgpuWrite { name: data_name.clone(), words: words })
+            let block_base = params_f.len().to_u32()
+            prgpu_append_affine(mut params_f, parent_to_view)
+            params_f.push(radius_scale)
+            params_f.push(0.75f32)
+            params_f.push(std.f32.from_bits(count))
+            params_f.push(std.f32.from_bits(gx))
+            params_f.push(0.0f32)
+            params_f.push(0.0f32)
+            params_f.push(0.0f32)
+            params_f.push(0.0f32)
+            if plan.point_input_total > std.u32.MAX.to_u64() {
+                return ba_core.bail("point record index exceeds u32")
+            }
+            let rec_base = plan.point_input_total.to_u32()
+            if plan.point_input_total + len > std.u32.MAX.to_u64() {
+                return ba_core.bail("point record index exceeds u32")
+            }
+            plan.point_input_total += len
+            let cand_op_name = "pr/cull/pc/${id}/${chunk_idx}/${occ}/op"
+            let cand_sf_name = "pr/cull/pc/${id}/${chunk_idx}/${occ}/sf"
+            let groups_name = "pr/cull/pc/${id}/${chunk_idx}/${occ}/groups"
+            let ind_name = "pr/cull/pc/${id}/${chunk_idx}/${occ}/ind"
+            let bases_name = "pr/cull/pc/${id}/${chunk_idx}/${occ}/bases"
+            let ind_words: Vec<u32> = [3u32, 0u32, 0u32, 0u32, 3u32, 0u32, 0u32, 0u32]
+            plan.reset_writes.push(PrgpuWrite { name: ind_name.clone(), words: ind_words })
+            plan.point_works.push(PrgpuPointWork {
+                id: id.clone()
+                chunk: chunk_idx
+                occ: occ
+                count: count
+                groups: groups.to_u32()
+                gx: gx
+                gy: gy
+                block_base: block_base
+                data_name: data_name
+                cand_op_name: cand_op_name
+                cand_sf_name: cand_sf_name
+                groups_name: groups_name
+                ind_name: ind_name
+                bases_name: bases_name
+                record_base: rec_base
+            })
+            chunk_idx += 1u64
+            start += len
+        }
+    }
+    let _ = seen_pc
+    let _ = stats_meshes
+    plan.params_words = prgpu_f32_words(params_f)
+    .Ok(plan)
+}
+
+priv fn scenario_push_mesh(
+    mut plan: PrgpuPlan,
+    mut seen: Set<ba_scene_graph.HashKey32>,
+    mut stats: Vec<[u8; 32]>,
+    mesh: PreparedMesh,
+) -> Result<bool, ba_core.Error> {
+    let key = MeshKey.to_key(mesh.key)
+    if seen.insert(key) {
+        stats.push(mesh.key.hash)
+        plan.mesh_keys.push(mesh.key.hash)
+        prgpu_add_mesh(mut plan, mesh)?
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+priv fn prgpu_assign(
+    mut plan: PrgpuPlan,
+    inst_groups: Vec<Vec<u32>>,
+    point_groups: Vec<Vec<u32>>,
+) -> Result<(), ba_core.Error> {
+    let cur = plan.normal_pairs
+    let iw = 0u64
+    while iw < plan.inst_works.len() {
+        let work = plan.inst_works[iw].clone()
+        let counts = inst_groups[iw]
+        let bases: Vec<u32> = Vec.with_capacity(work.groups.to_u64())
+        let sum = 0u64
+        let g = 0u64
+        while g < counts.len() {
+            bases.push(sum.to_u32())
+            sum += counts[g].to_u64()
+            g += 1u64
+        }
+        if sum > work.count.to_u64() {
+            return ba_core.bail("instance cull visible count exceeds chunk count")
+        }
+        let pairs = sum * work.tri_count.to_u64()
+        if cur + pairs > std.u32.MAX.to_u64() {
+            return ba_core.bail("clipped triangle pair count exceeds u32")
+        }
+        plan.inst_works[iw].visible_count = sum.to_u32()
+        plan.inst_works[iw].src_base = cur.to_u32()
+        plan.base_writes.push(PrgpuWrite { name: work.bases_name.clone(), words: bases })
+        cur += pairs
+        iw += 1u64
+    }
+    plan.total_pairs = cur
+    let slots = cur * 7u64
+    if slots > std.u32.MAX.to_u64() || slots * 24u64 > std.u32.MAX.to_u64() {
+        return ba_core.bail("clipped triangle slot count exceeds u32")
+    }
+    plan.total_slots = slots
+    let op_off = 0u32
+    let sf_off = 0u32
+    let pw = 0u64
+    while pw < plan.point_works.len() {
+        let work = plan.point_works[pw].clone()
+        let counts = point_groups[pw]
+        let bases: Vec<u32> = Vec.with_capacity(work.groups.to_u64() * 2u64)
+        let sop = 0u64
+        let ssf = 0u64
+        let g = 0u64
+        while g < work.groups.to_u64() {
+            bases.push(sop.to_u32())
+            bases.push(ssf.to_u32())
+            sop += counts[g * 2u64].to_u64()
+            ssf += counts[g * 2u64 + 1u64].to_u64()
+            g += 1u64
+        }
+        if sop > work.count.to_u64() || ssf > work.count.to_u64() {
+            return ba_core.bail("point cull visible counts exceed chunk count")
+        }
+        if sop.to_u32().to_u64() + op_off.to_u64() > std.u32.MAX.to_u64() || ssf.to_u32().to_u64() + sf_off.to_u64() > std.u32.MAX.to_u64() {
+            return ba_core.bail("visible point list exceeds u32")
+        }
+        plan.point_works[pw].op_count = sop.to_u32()
+        plan.point_works[pw].sf_count = ssf.to_u32()
+        plan.point_works[pw].op_off = op_off
+        plan.point_works[pw].sf_off = sf_off
+        plan.base_writes.push(PrgpuWrite { name: work.bases_name.clone(), words: bases })
+        op_off += sop.to_u32()
+        sf_off += ssf.to_u32()
+        pw += 1u64
+    }
+    plan.op_total = op_off
+    plan.sf_total = sf_off
+    if plan.point_input_total * 12u64 > std.u32.MAX.to_u64() {
+        return ba_core.bail("point record buffer exceeds u32 word indexing")
+    }
+    .Ok(())
+}
+
+priv fn prgpu_declare(mut list: graphics.dispatch.List, kset: PrgpuKernelSet, name: str) -> Result<(), ba_core.Error> {
+    let i = 0u64
+    while i < kset.items.len() {
+        if kset.items[i].name == name {
+            list.declare(kset.items[i].kernel.clone())
+            return .Ok(())
+        }
+        i += 1u64
+    }
+    ba_core.bail("missing registered preview kernel")
+}
+
+priv fn prgpu_res(
+    mut list: graphics.dispatch.List,
+    name: str,
+    size: u64,
+    lifetime: graphics.dispatch.Lifetime,
+) -> graphics.dispatch.ResourceId {
+    match list.find(name) {
+        .Some(id) => id
+        .None => list.push_resource(name, size, lifetime)
+    }
+}
+
+priv fn prgpu_data_size(plan: PrgpuPlan, name: str) -> Result<u64, ba_core.Error> {
+    let i = 0u64
+    while i < plan.data_writes.len() {
+        if plan.data_writes[i].name == name {
+            return .Ok(plan.data_writes[i].words.len() * 4u64)
+        }
+        i += 1u64
+    }
+    ba_core.bail("missing data buffer '${name}'")
+}
+
+priv fn prgpu_build_run1(plan: PrgpuPlan, kset: PrgpuKernelSet) -> Result<graphics.dispatch.List, ba_core.Error> {
+    let list = graphics.dispatch.List {}
+    if !plan.inst_works.is_empty() {
+        prgpu_declare(mut list, kset, "instance_cull")?
+    }
+    if !plan.point_works.is_empty() {
+        prgpu_declare(mut list, kset, "point_cull")?
+    }
+    let params = prgpu_res(mut list, "pr/frame/params", plan.params_words.len() * 4u64, .Persistent)
+    let iw = 0u64
+    while iw < plan.inst_works.len() {
+        let w = plan.inst_works[iw]
+        let data = prgpu_res(mut list, w.data_name.clone(), prgpu_data_size(plan, w.data_name)?, .Persistent)
+        let cand = prgpu_res(mut list, w.cand_name.clone(), w.groups.to_u64() * 256u64 * 4u64, .Persistent)
+        let groups = prgpu_res(mut list, w.groups_name.clone(), w.groups.to_u64() * 4u64, .Persistent)
+        let ind = prgpu_res(mut list, w.ind_name.clone(), 16u64, .Persistent)
+        let words: Vec<u32> = [w.block_base]
+        list.compute(graphics.dispatch.Dispatch {
+            kernel: "instance_cull"
+            extent: .Groups { x: w.gx, y: w.gy }
+            bindings: [
+                graphics.dispatch.Binding.read(0, 1, params)
+                graphics.dispatch.Binding.read(0, 2, data)
+                graphics.dispatch.Binding.read_write(3, 24, cand)
+                graphics.dispatch.Binding.read_write(3, 25, groups)
+                graphics.dispatch.Binding.update(3, 26, ind)
+            ]
+            params: .Some(.Inline { words: move words })
+        })
+        iw += 1u64
+    }
+    let pw = 0u64
+    while pw < plan.point_works.len() {
+        let w = plan.point_works[pw]
+        let data = prgpu_res(mut list, w.data_name.clone(), prgpu_data_size(plan, w.data_name)?, .Persistent)
+        let csize = w.groups.to_u64() * 256u64 * 4u64
+        let candop = prgpu_res(mut list, w.cand_op_name.clone(), csize, .Persistent)
+        let candsf = prgpu_res(mut list, w.cand_sf_name.clone(), csize, .Persistent)
+        let groups = prgpu_res(mut list, w.groups_name.clone(), w.groups.to_u64() * 8u64, .Persistent)
+        let ind = prgpu_res(mut list, w.ind_name.clone(), 32u64, .Persistent)
+        let words: Vec<u32> = [w.block_base]
+        list.compute(graphics.dispatch.Dispatch {
+            kernel: "point_cull"
+            extent: .Groups { x: w.gx, y: w.gy }
+            bindings: [
+                graphics.dispatch.Binding.read(0, 1, params)
+                graphics.dispatch.Binding.read(0, 2, data)
+                graphics.dispatch.Binding.read_write(3, 24, candop)
+                graphics.dispatch.Binding.read_write(3, 25, candsf)
+                graphics.dispatch.Binding.read_write(3, 26, groups)
+                graphics.dispatch.Binding.update(3, 27, ind)
+            ]
+            params: .Some(.Inline { words: move words })
+        })
+        pw += 1u64
+    }
+    .Ok(list)
+}
+
+pub fn render_scene_dispatch_cpu(scene: PreparedScene, camera: Camera, settings: Settings) -> Result<Frame, ba_core.Error> {
+    let (n, sw, sh) = prm_pixels(settings.width, settings.height, settings.ssaa)?
+    let view = View.new(camera, sw, sh)?
+    let out_w = settings.width.to_u32()
+    let out_h = settings.height.to_u32()
+    let sample_w = sw.to_u32()
+    let sample_h = sh.to_u32()
+    let plan = prgpu_collect(scene, view, settings, out_w, out_h, sample_w, sample_h)?
+    if plan.draws.is_empty() && plan.inst_works.is_empty() && plan.point_works.is_empty() {
+        return prgpu_empty_frame(settings, n)
+    }
+    let runner = graphics.dispatch.cpu.Runner.new()
+    let kset = prgpu_cpu_register_all(mut runner)?
+    // pending writes
+    let di = 0u64
+    while di < plan.data_writes.len() {
+        runner.write(plan.data_writes[di].name.clone(), plan.data_writes[di].words.view_of())
+        di += 1u64
+    }
+    let ri = 0u64
+    while ri < plan.reset_writes.len() {
+        runner.write(plan.reset_writes[ri].name.clone(), plan.reset_writes[ri].words.view_of())
+        ri += 1u64
+    }
+    runner.write("pr/frame/params", plan.params_words.view_of())
+    if plan.instance_words.len() > 0u64 {
+        let iname = "pr/frame/instances/${plan.instance_words.len()}"
+        runner.write(iname, plan.instance_words.view_of())
+    }
+    let inst_groups: Vec<Vec<u32>> = Vec.with_capacity(plan.inst_works.len())
+    let point_groups: Vec<Vec<u32>> = Vec.with_capacity(plan.point_works.len())
+    if !plan.inst_works.is_empty() || !plan.point_works.is_empty() {
+        let list1 = prgpu_build_run1(plan, kset)?
+        prgpu_cpu_run(mut runner, list1)?
+        let iw = 0u64
+        while iw < plan.inst_works.len() {
+            let words = prgpu_cpu_read(runner, plan.inst_works[iw].groups_name.clone())?
+            inst_groups.push(words)
+            iw += 1u64
+        }
+        let pw = 0u64
+        while pw < plan.point_works.len() {
+            let words = prgpu_cpu_read(runner, plan.point_works[pw].groups_name.clone())?
+            point_groups.push(words)
+            pw += 1u64
+        }
+    }
+    prgpu_assign(mut plan, inst_groups, point_groups)?
+    let bi = 0u64
+    while bi < plan.base_writes.len() {
+        runner.write(plan.base_writes[bi].name.clone(), plan.base_writes[bi].words.view_of())
+        bi += 1u64
+    }
+    let list2 = prgpu_build_run2(plan, kset)?
+    prgpu_cpu_run(mut runner, list2)?
+    let cw = prgpu_cpu_read(runner, "pr/r2/color_out")?
+    let dw = prgpu_cpu_read(runner, "pr/r2/depth_out")?
+    prgpu_unpack_frame(out_w.to_u64(), out_h.to_u64(), cw, dw, view.perspective, view.near, view.far)
+}
+
+priv fn prgpu_empty_frame(settings: Settings, n: u64) -> Result<Frame, ba_core.Error> {
+    let rgba: Vec<[u8; 4]> = Vec.filled(n, settings.background)
+    let depth: Vec<f32> = Vec.filled(n, std.f32.INFINITY)
+    .Ok(Frame { width: settings.width, height: settings.height, rgba: rgba, depth: depth })
+}
+
+priv fn prgpu_unpack_frame(width: u64, height: u64, cw: Vec<u32>, dw: Vec<u32>, persp: bool, near: f32, far: f32) -> Result<Frame, ba_core.Error> {
+    let n = width * height
+    if cw.len() < n || dw.len() < n {
+        return ba_core.bail("preview GPU output buffer is short")
+    }
+    let rgba: Vec<[u8; 4]> = Vec.with_capacity(n)
+    let depth: Vec<f32> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let w = cw[i]
+        rgba.push([
+            (w & 255u32).to_u8(),
+            ((w >> 8u32) & 255u32).to_u8(),
+            ((w >> 16u32) & 255u32).to_u8(),
+            ((w >> 24u32) & 255u32).to_u8(),
+        ])
+        let z = std.f32.from_bits(dw[i])
+        let d = if z <= 0.0f32 || z.is_nan() {
+            std.f32.INFINITY
+        } else if persp {
+            let n64 = near.to_f64()
+            let f64v = far.to_f64()
+            ((n64 * f64v) / (n64 + z.to_f64() * (f64v - n64))).to_f32()
+        } else {
+            (far.to_f64() - z.to_f64() * (far.to_f64() - near.to_f64())).to_f32()
+        }
+        depth.push(d)
+        i += 1u64
+    }
+    .Ok(Frame { width: width, height: height, rgba: rgba, depth: depth })
+}
+
+pub linear struct GpuPreviewState {
+    priv runner: graphics.dispatch.gpu.Runner
+    priv kernels: PrgpuKernelSet
+    priv meshes: Map<ba_scene_graph.HashKey32, u64>
+    priv inst_clouds: Map<ba_scene_graph.HashKey32, u64>
+    priv point_clouds: Map<ba_scene_graph.HashKey32, u64>
+    priv stats: GpuCacheStats
+    priv frame_counter: u64
+    priv use_spirv: bool
+}
+
+priv fn prgpu_gpu_set(mut r: graphics.dispatch.gpu.Runner, mut kset: PrgpuKernelSet, name: str, p: graphics.shaders.ComputeProgram, use_spirv: bool) -> Result<(), ba_core.Error> needs { graphics.gpu.Gpu } {
+    let module = kernel_module(name, use_spirv)?
+    let k = r.set_kernel(name, p, module) catch {
+        graphics.dispatch.gpu.Error { .. } => { return .Err(ba_core.err("preview kernel registration failed")) }
+    }
+    kset.items.push(PrgpuKernelSig { name: name.clone(), kernel: k })
+    .Ok(())
+}
+
+priv struct PrgpuAttemptFailure {
+    oom: bool
+    cause: ba_core.Error
+}
+
+priv fn prgpu_error_kind_oom(kind: graphics.dispatch.gpu.Error.Kind) -> bool {
+    match kind {
+        .Gpu { cause } => {
+            match cause {
+                .OutOfMemory => true
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn prgpu_gpu_run(mut r: graphics.dispatch.gpu.Runner, list: graphics.dispatch.List) -> Result<(), PrgpuAttemptFailure> needs { graphics.gpu.Gpu } {
+    let _ = r.run(list) catch {
+        graphics.dispatch.gpu.Error { kind, .. } => {
+            return .Err(PrgpuAttemptFailure {
+                oom: prgpu_error_kind_oom(kind)
+                cause: ba_core.err("preview GPU dispatch failed")
+            })
+        }
+        graphics.dispatch.Error { .. } => {
+            return .Err(PrgpuAttemptFailure {
+                oom: false
+                cause: ba_core.err("preview dispatch list invalid")
+            })
+        }
+    }
+    .Ok(())
+}
+
+priv fn prgpu_gpu_read(r: graphics.dispatch.gpu.Runner, name: str) -> Result<Vec<u32>, PrgpuAttemptFailure> needs { graphics.gpu.Gpu } {
+    let words = r.read(name) catch {
+        graphics.dispatch.gpu.Error { kind, .. } => {
+            return .Err(PrgpuAttemptFailure {
+                oom: prgpu_error_kind_oom(kind)
+                cause: ba_core.err("preview GPU readback failed: ${name}")
+            })
+        }
+    }
+    .Ok(words)
+}
+
+priv fn prgpu_cpu_set(mut r: graphics.dispatch.cpu.Runner, mut kset: PrgpuKernelSet, name: str, move p: graphics.shaders.ComputeProgram) -> Result<(), ba_core.Error> {
+    let k = r.set_kernel(name, move p) catch {
+        graphics.dispatch.cpu.Error { .. } => { return .Err(ba_core.err("preview CPU kernel registration failed")) }
+    }
+    kset.items.push(PrgpuKernelSig { name: name.clone(), kernel: k })
+    .Ok(())
+}
+
+priv fn prgpu_cpu_register_all(mut r: graphics.dispatch.cpu.Runner) -> Result<PrgpuKernelSet, ba_core.Error> {
+    let kset = PrgpuKernelSet {}
+    prgpu_cpu_set(mut r, mut kset, "instance_cull", prog_instance_cull())?
+    prgpu_cpu_set(mut r, mut kset, "instance_scatter", prog_instance_scatter())?
+    prgpu_cpu_set(mut r, mut kset, "point_cull", prog_point_cull())?
+    prgpu_cpu_set(mut r, mut kset, "point_scatter", prog_point_scatter())?
+    prgpu_cpu_set(mut r, mut kset, "clear", prog_clear())?
+    prgpu_cpu_set(mut r, mut kset, "clip_setup", prog_clip_setup())?
+    prgpu_cpu_set(mut r, mut kset, "clip_setup_cloud", prog_clip_setup_cloud())?
+    prgpu_cpu_set(mut r, mut kset, "bin_count", prog_bin_count())?
+    prgpu_cpu_set(mut r, mut kset, "tri_size_work", prog_tri_size_work())?
+    prgpu_cpu_set(mut r, mut kset, "raster_depth", prog_raster_depth())?
+    prgpu_cpu_set(mut r, mut kset, "raster_id", prog_raster_id())?
+    prgpu_cpu_set(mut r, mut kset, "raster_shade", prog_raster_shade())?
+    prgpu_cpu_set(mut r, mut kset, "point_prepare", prog_point_prepare())?
+    prgpu_cpu_set(mut r, mut kset, "point_depth", prog_point_depth())?
+    prgpu_cpu_set(mut r, mut kset, "point_id", prog_point_id())?
+    prgpu_cpu_set(mut r, mut kset, "point_shade", prog_point_shade())?
+    prgpu_cpu_set(mut r, mut kset, "point_soft", prog_point_soft())?
+    prgpu_cpu_set(mut r, mut kset, "resolve_1x", prog_resolve_1x())?
+    prgpu_cpu_set(mut r, mut kset, "resolve_ssaa2x2", prog_resolve_ssaa2x2())?
+    .Ok(kset)
+}
+
+priv fn prgpu_cpu_run(mut r: graphics.dispatch.cpu.Runner, list: graphics.dispatch.List) -> Result<(), ba_core.Error> {
+    let _ = r.run(list) catch {
+        graphics.dispatch.cpu.Error { .. } => { return .Err(ba_core.err("preview CPU dispatch failed")) }
+        graphics.dispatch.Error { .. } => { return .Err(ba_core.err("preview dispatch list invalid")) }
+    }
+    .Ok(())
+}
+
+priv fn prgpu_cpu_read(r: graphics.dispatch.cpu.Runner, name: str) -> Result<Vec<u32>, ba_core.Error> {
+    let words = r.read(name) catch {
+        graphics.dispatch.cpu.Error { .. } => { return .Err(ba_core.err("preview CPU readback failed: ${name}")) }
+    }
+    .Ok(words)
+}
+
+priv fn prgpu_gpu_register_all(mut r: graphics.dispatch.gpu.Runner, use_spirv: bool) -> Result<PrgpuKernelSet, ba_core.Error> needs { graphics.gpu.Gpu } {
+    let kset = PrgpuKernelSet {}
+    prgpu_gpu_set(mut r, mut kset, "instance_cull", prog_instance_cull(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "instance_scatter", prog_instance_scatter(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "point_cull", prog_point_cull(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "point_scatter", prog_point_scatter(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "clear", prog_clear(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "clip_setup", prog_clip_setup(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "clip_setup_cloud", prog_clip_setup_cloud(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "bin_count", prog_bin_count(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "tri_size_work", prog_tri_size_work(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "raster_depth", prog_raster_depth(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "raster_id", prog_raster_id(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "raster_shade", prog_raster_shade(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "point_prepare", prog_point_prepare(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "point_depth", prog_point_depth(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "point_id", prog_point_id(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "point_shade", prog_point_shade(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "point_soft", prog_point_soft(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "resolve_1x", prog_resolve_1x(), use_spirv)?
+    prgpu_gpu_set(mut r, mut kset, "resolve_ssaa2x2", prog_resolve_ssaa2x2(), use_spirv)?
+    .Ok(kset)
+}
+
+pub fn GpuPreviewState.new() -> Result<GpuPreviewState, ba_core.Error> needs { graphics.gpu.Gpu } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    if caps.backend is .Sim || caps.backend is .D3d12 || caps.backend is .WebGpu {
+        return .Err(ba_core.err("GPU preview requires Vulkan or Metal"))
+    }
+    if caps.max_storage_buffers_per_stage < 10u32 {
+        return .Err(ba_core.err("GPU preview requires at least 10 storage buffers per stage"))
+    }
+    if caps.max_buffer_size == 0u64 {
+        return .Err(ba_core.err("GPU preview requires a nonzero max buffer size"))
+    }
+    let use_spirv = caps.backend is .Vulkan
+    let runner = graphics.dispatch.gpu.Runner.new()
+    let kset = match prgpu_gpu_register_all(mut runner, use_spirv) {
+        .Ok(k) => k
+        .Err(e) => {
+            runner.destroy()
+            return .Err(e)
+        }
+    }
+    .Ok(GpuPreviewState {
+        runner: runner
+        kernels: kset
+        meshes: Map.new<ba_scene_graph.HashKey32, u64>()
+        inst_clouds: Map.new<ba_scene_graph.HashKey32, u64>()
+        point_clouds: Map.new<ba_scene_graph.HashKey32, u64>()
+        stats: GpuCacheStats { uploads: 0u64, hits: 0u64, frames: 0u64, cached_meshes: 0u64 }
+        frame_counter: 0u64
+        use_spirv: use_spirv
+    })
+}
+
+pub fn GpuPreviewState.destroy(move s: GpuPreviewState) needs { graphics.gpu.Gpu } {
+    let GpuPreviewState { runner, kernels: _, meshes: _, inst_clouds: _, point_clouds: _, stats: _, frame_counter: _, use_spirv: _ } = move s
+    runner.destroy()
+}
+
+pub fn GpuPreviewState.stats(s: GpuPreviewState) -> GpuCacheStats {
+    let out = s.stats
+    out.cached_meshes = s.meshes.len()
+    out
+}
+
+pub fn GpuPreviewState.clear_cache(mut s: GpuPreviewState) needs { graphics.gpu.Gpu } {
+    let _ = s.runner.remove_prefix("pr/")
+    s.meshes.clear()
+    s.inst_clouds.clear()
+    s.point_clouds.clear()
+    s.stats.cached_meshes = 0u64
+}
+
+priv fn prgpu_update_cache(mut s: GpuPreviewState, plan: PrgpuPlan) {
+    let frame = s.frame_counter
+    let i = 0u64
+    while i < plan.mesh_keys.len() {
+        let key = ba_core.hash_key(plan.mesh_keys[i])
+        match s.meshes.replace(key, frame) {
+            .Some(_) => s.stats.hits += 1u64
+            .None => s.stats.uploads += 1u64
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < plan.inst_keys.len() {
+        let key = ba_core.hash_key(plan.inst_keys[i])
+        match s.inst_clouds.replace(key, frame) {
+            .Some(_) => s.stats.hits += 1u64
+            .None => s.stats.uploads += 1u64
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < plan.point_keys.len() {
+        let key = ba_core.hash_key(plan.point_keys[i])
+        match s.point_clouds.replace(key, frame) {
+            .Some(_) => s.stats.hits += 1u64
+            .None => s.stats.uploads += 1u64
+        }
+        i += 1u64
+    }
+    s.stats.cached_meshes = s.meshes.len()
+}
+
+priv fn prgpu_prepare_writes(mut s: GpuPreviewState, plan: PrgpuPlan) needs { graphics.gpu.Gpu } {
+    let di = 0u64
+    while di < plan.data_writes.len() {
+        let name = plan.data_writes[di].name.clone()
+        let have = match s.runner.buffer_usage(name) {
+            .Some(_) => true
+            .None => false
+        }
+        if !have {
+            s.runner.write(plan.data_writes[di].name.clone(), plan.data_writes[di].words.view_of())
+        }
+        di += 1u64
+    }
+    let ri = 0u64
+    while ri < plan.reset_writes.len() {
+        s.runner.write(plan.reset_writes[ri].name.clone(), plan.reset_writes[ri].words.view_of())
+        ri += 1u64
+    }
+    s.runner.write("pr/frame/params", plan.params_words.view_of())
+    if plan.instance_words.len() > 0u64 {
+        let iname = "pr/frame/instances/${plan.instance_words.len()}"
+        s.runner.write(iname, plan.instance_words.view_of())
+    }
+}
+
+priv fn prgpu_evict_inactive(mut s: GpuPreviewState, plan: PrgpuPlan) -> bool needs { graphics.gpu.Gpu } {
+    let active_meshes = Set.new<ba_scene_graph.HashKey32>()
+    let i = 0u64
+    while i < plan.mesh_keys.len() {
+        let _ = active_meshes.insert(ba_core.hash_key(plan.mesh_keys[i]))
+        i += 1u64
+    }
+    let active_inst = Set.new<ba_scene_graph.HashKey32>()
+    i = 0u64
+    while i < plan.inst_keys.len() {
+        let _ = active_inst.insert(ba_core.hash_key(plan.inst_keys[i]))
+        i += 1u64
+    }
+    let active_point = Set.new<ba_scene_graph.HashKey32>()
+    i = 0u64
+    while i < plan.point_keys.len() {
+        let _ = active_point.insert(ba_core.hash_key(plan.point_keys[i]))
+        i += 1u64
+    }
+    let before = s.meshes.len() + s.inst_clouds.len() + s.point_clouds.len()
+    let old_meshes = s.meshes.entries()
+    let kept_meshes = Map.new<ba_scene_graph.HashKey32, u64>()
+    for pair in move old_meshes {
+        if active_meshes.contains(pair.0) {
+            kept_meshes.insert(pair.0, pair.1)
+        } else {
+            let id = std.enc.hex_32(ba_core.key_hash(pair.0))
+            let _ = s.runner.remove_prefix("pr/m/${id}/")
+        }
+    }
+    s.meshes = move kept_meshes
+    let old_inst = s.inst_clouds.entries()
+    let kept_inst = Map.new<ba_scene_graph.HashKey32, u64>()
+    for pair in move old_inst {
+        if active_inst.contains(pair.0) {
+            kept_inst.insert(pair.0, pair.1)
+        } else {
+            let id = std.enc.hex_32(ba_core.key_hash(pair.0))
+            let _ = s.runner.remove_prefix("pr/ic/${id}/")
+            let _ = s.runner.remove_prefix("pr/cull/ic/${id}/")
+        }
+    }
+    s.inst_clouds = move kept_inst
+    let old_point = s.point_clouds.entries()
+    let kept_point = Map.new<ba_scene_graph.HashKey32, u64>()
+    for pair in move old_point {
+        if active_point.contains(pair.0) {
+            kept_point.insert(pair.0, pair.1)
+        } else {
+            let id = std.enc.hex_32(ba_core.key_hash(pair.0))
+            let _ = s.runner.remove_prefix("pr/pc/${id}/")
+            let _ = s.runner.remove_prefix("pr/cull/pc/${id}/")
+        }
+    }
+    s.point_clouds = move kept_point
+    let after = s.meshes.len() + s.inst_clouds.len() + s.point_clouds.len()
+    s.stats.cached_meshes = s.meshes.len()
+    after < before
+}
+
+priv fn prgpu_render_attempt(
+    mut s: GpuPreviewState,
+    mut plan: PrgpuPlan,
+    view: View,
+    out_w: u32,
+    out_h: u32,
+) -> Result<Frame, PrgpuAttemptFailure> needs { graphics.gpu.Gpu } {
+    prgpu_prepare_writes(mut s, plan)
+    let inst_groups: Vec<Vec<u32>> = Vec.with_capacity(plan.inst_works.len())
+    let point_groups: Vec<Vec<u32>> = Vec.with_capacity(plan.point_works.len())
+    if !plan.inst_works.is_empty() || !plan.point_works.is_empty() {
+        let list1 = match prgpu_build_run1(plan, s.kernels) {
+            .Ok(list) => list
+            .Err(e) => { return .Err(PrgpuAttemptFailure { oom: false, cause: e }) }
+        }
+        prgpu_gpu_run(mut s.runner, list1)?
+        let iw = 0u64
+        while iw < plan.inst_works.len() {
+            let words = prgpu_gpu_read(s.runner, plan.inst_works[iw].groups_name.clone())?
+            inst_groups.push(words)
+            iw += 1u64
+        }
+        let pw = 0u64
+        while pw < plan.point_works.len() {
+            let words = prgpu_gpu_read(s.runner, plan.point_works[pw].groups_name.clone())?
+            point_groups.push(words)
+            pw += 1u64
+        }
+    }
+    let assigned = prgpu_assign(mut plan, inst_groups, point_groups)
+    if assigned is .Err(e) {
+        return .Err(PrgpuAttemptFailure { oom: false, cause: e })
+    }
+    let bi = 0u64
+    while bi < plan.base_writes.len() {
+        s.runner.write(plan.base_writes[bi].name.clone(), plan.base_writes[bi].words.view_of())
+        bi += 1u64
+    }
+    let list2 = match prgpu_build_run2(plan, s.kernels) {
+        .Ok(list) => list
+        .Err(e) => { return .Err(PrgpuAttemptFailure { oom: false, cause: e }) }
+    }
+    prgpu_gpu_run(mut s.runner, list2)?
+    let cw = prgpu_gpu_read(s.runner, "pr/r2/color_out")?
+    let dw = prgpu_gpu_read(s.runner, "pr/r2/depth_out")?
+    match prgpu_unpack_frame(out_w.to_u64(), out_h.to_u64(), cw, dw, view.perspective, view.near, view.far) {
+        .Ok(frame) => .Ok(frame)
+        .Err(e) => .Err(PrgpuAttemptFailure { oom: false, cause: e })
+    }
+}
+
+pub fn GpuPreviewState.render(mut s: GpuPreviewState, scene: PreparedScene, camera: Camera, settings: Settings) -> Result<Frame, ba_core.Error> needs { graphics.gpu.Gpu } {
+    let (n, sw, sh) = prm_pixels(settings.width, settings.height, settings.ssaa)?
+    let view = View.new(camera, sw, sh)?
+    let out_w = settings.width.to_u32()
+    let out_h = settings.height.to_u32()
+    let sample_w = sw.to_u32()
+    let sample_h = sh.to_u32()
+    let plan = prgpu_collect(scene, view, settings, out_w, out_h, sample_w, sample_h)?
+    if plan.draws.is_empty() && plan.inst_works.is_empty() && plan.point_works.is_empty() {
+        return prgpu_empty_frame(settings, n)
+    }
+    let frame_id = s.frame_counter + 1u64
+    let first = prgpu_render_attempt(mut s, mut plan, view, out_w, out_h)
+    match first {
+        .Ok(out_frame) => {
+            s.frame_counter = frame_id
+            prgpu_update_cache(mut s, plan)
+            s.stats.frames += 1u64
+            s.stats.cached_meshes = s.meshes.len()
+            return .Ok(out_frame)
+        }
+        .Err(first_err) => {
+            if !first_err.oom {
+                return .Err(ba_core.err("${first_err.cause.message}"))
+            }
+            let retry_plan = prgpu_collect(scene, view, settings, out_w, out_h, sample_w, sample_h)?
+            if !prgpu_evict_inactive(mut s, retry_plan) {
+                return .Err(ba_core.err("${first_err.cause.message}"))
+            }
+            let second = prgpu_render_attempt(mut s, mut retry_plan, view, out_w, out_h)
+            match second {
+                .Ok(out_frame) => {
+                    s.frame_counter = frame_id
+                    prgpu_update_cache(mut s, retry_plan)
+                    s.stats.frames += 1u64
+                    s.stats.cached_meshes = s.meshes.len()
+                    return .Ok(out_frame)
+                }
+                .Err(second_err) => return .Err(second_err.cause)
+            }
+        }
+    }
+}
+
+pub fn render_scene_gpu(scene: PreparedScene, camera: Camera, settings: Settings) -> Result<Frame, ba_core.Error> needs { graphics.gpu.Gpu } {
+    let state = GpuPreviewState.new()?
+    defer state.destroy()
+    state.render(scene, camera, settings)
+}
+
+pub fn gpu_available() -> bool needs { graphics.gpu.Gpu } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    if caps.backend is .Vulkan || caps.backend is .Metal {
+        caps.max_storage_buffers_per_stage >= 10u32 && caps.max_buffer_size > 0u64
+    } else {
+        false
+    }
+}
+
+priv fn prgpu_frame_unrendered(frame: Frame, settings: Settings) -> bool {
+    if frame.rgba.len() == 0u64 {
+        return true
+    }
+    let bg_zero = settings.background[0] == 0u8 && settings.background[1] == 0u8 && settings.background[2] == 0u8 && settings.background[3] == 0u8
+    if !bg_zero {
+        let all_zero = true
+        let i = 0u64
+        while i < frame.rgba.len() {
+            let px = frame.rgba[i]
+            if px[0] != 0u8 || px[1] != 0u8 || px[2] != 0u8 || px[3] != 0u8 {
+                all_zero = false
+                break
+            }
+            i += 1u64
+        }
+        if all_zero {
+            return true
+        }
+    }
+    false
+}
+
+pub fn render_scene_auto(scene: PreparedScene, camera: Camera, settings: Settings) -> Result<Frame, ba_core.Error> needs { graphics.gpu.Gpu } {
+    if !gpu_available() {
+        return render_scene_cpu(scene, camera, settings)
+    }
+    match render_scene_gpu(scene, camera, settings) {
+        .Ok(frame) => {
+            if prgpu_frame_unrendered(frame, settings) {
+                return render_scene_cpu(scene, camera, settings)
+            }
+            .Ok(frame)
+        }
+        .Err(_e) => render_scene_cpu(scene, camera, settings)
+    }
+}
+
+// ---- run2 builder and tiled pixel helpers ----
+
+priv fn prgpu_xtiles(w: u32) -> u32 {
+    let gx = (w + 7u32) / 8u32
+    (gx + PRGPU_MAX_GROUPS - 1u32) / PRGPU_MAX_GROUPS
+}
+
+priv fn prgpu_ytiles(h: u32) -> u32 {
+    let gy = (h + 7u32) / 8u32
+    (gy + PRGPU_MAX_GROUPS - 1u32) / PRGPU_MAX_GROUPS
+}
+
+priv fn prgpu_tile_groups(w: u32, h: u32, cx: u32, cy: u32) -> (u32, u32, u32, u32) {
+    let gxtotal = (w + 7u32) / 8u32
+    let gytotal = (h + 7u32) / 8u32
+    let x0 = cx * PRGPU_MAX_GROUPS
+    let y0 = cy * PRGPU_MAX_GROUPS
+    let rx = gxtotal - x0
+    let ry = gytotal - y0
+    let gx = if rx > PRGPU_MAX_GROUPS { PRGPU_MAX_GROUPS } else { rx }
+    let gy = if ry > PRGPU_MAX_GROUPS { PRGPU_MAX_GROUPS } else { ry }
+    (gx, gy, x0 * 8u32, y0 * 8u32)
+}
+
+priv fn prgpu_build_run2(plan: PrgpuPlan, kset: PrgpuKernelSet) -> Result<graphics.dispatch.List, ba_core.Error> {
+    let list = graphics.dispatch.List {}
+    prgpu_declare(mut list, kset, "clear")?
+    prgpu_declare(mut list, kset, "resolve_1x")?
+    prgpu_declare(mut list, kset, "resolve_ssaa2x2")?
+    if !plan.draws.is_empty() {
+        prgpu_declare(mut list, kset, "clip_setup")?
+    }
+    if plan.total_pairs > 0u64 {
+        prgpu_declare(mut list, kset, "bin_count")?
+        prgpu_declare(mut list, kset, "tri_size_work")?
+        prgpu_declare(mut list, kset, "raster_depth")?
+        prgpu_declare(mut list, kset, "raster_id")?
+        prgpu_declare(mut list, kset, "raster_shade")?
+    }
+    if !plan.inst_works.is_empty() {
+        prgpu_declare(mut list, kset, "instance_scatter")?
+        prgpu_declare(mut list, kset, "clip_setup_cloud")?
+    }
+    if !plan.point_works.is_empty() {
+        prgpu_declare(mut list, kset, "point_scatter")?
+        prgpu_declare(mut list, kset, "point_prepare")?
+        prgpu_declare(mut list, kset, "point_depth")?
+        prgpu_declare(mut list, kset, "point_id")?
+        prgpu_declare(mut list, kset, "point_shade")?
+        prgpu_declare(mut list, kset, "point_soft")?
+    }
+    let params = prgpu_res(mut list, "pr/frame/params", plan.params_words.len() * 4u64, .Persistent)
+    let inst_name = "pr/frame/instances/${plan.instance_words.len()}"
+    let inst_bytes = if plan.instance_words.len() > 0u64 { plan.instance_words.len() * 4u64 } else { 4u64 }
+    let inst_res = prgpu_res(mut list, inst_name, inst_bytes, .Persistent)
+    let sample_bytes = plan.sample_w.to_u64() * plan.sample_h.to_u64() * 4u64
+    let out_bytes = plan.out_w.to_u64() * plan.out_h.to_u64() * 4u64
+    let color_s = prgpu_res(mut list, "pr/r2/color_s", sample_bytes, .Scratch)
+    let depth_s = prgpu_res(mut list, "pr/r2/depth_s", sample_bytes, .Scratch)
+    let wtri_s = prgpu_res(mut list, "pr/r2/wtri_s", sample_bytes, .Scratch)
+    let wpt_s = prgpu_res(mut list, "pr/r2/wpt_s", sample_bytes, .Scratch)
+    let color_out = prgpu_res(mut list, "pr/r2/color_out", out_bytes, .Output)
+    let depth_out = prgpu_res(mut list, "pr/r2/depth_out", out_bytes, .Output)
+    let cf_bytes = if plan.total_slots > 0u64 { plan.total_slots * 24u64 * 4u64 } else { 4u64 }
+    let cu_bytes = if plan.total_slots > 0u64 { plan.total_slots * 4u64 } else { 4u64 }
+    let clip_f = prgpu_res(mut list, "pr/r2/clip_f", cf_bytes, .Scratch)
+    let clip_u = prgpu_res(mut list, "pr/r2/clip_u", cu_bytes, .Scratch)
+    // 1. Clear
+    let xtc = prgpu_xtiles(plan.sample_w)
+    let ytc = prgpu_ytiles(plan.sample_h)
+    let cy = 0u32
+    while cy < ytc {
+        let cx = 0u32
+        while cx < xtc {
+            let (gx, gy, xb, yb) = prgpu_tile_groups(plan.sample_w, plan.sample_h, cx, cy)
+            let words: Vec<u32> = [plan.sample_w, plan.sample_h, plan.bg_pack, xb, yb]
+            list.compute(graphics.dispatch.Dispatch {
+                kernel: "clear"
+                extent: .Groups { x: gx, y: gy }
+                bindings: [
+                    graphics.dispatch.Binding.read_write(3, 24, depth_s)
+                    graphics.dispatch.Binding.read_write(3, 25, wtri_s)
+                    graphics.dispatch.Binding.read_write(3, 26, wpt_s)
+                    graphics.dispatch.Binding.read_write(3, 27, color_s)
+                ]
+                params: .Some(.Inline { words: move words })
+            })
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+    // 2. Instance cloud scatter
+    let iw = 0u64
+    while iw < plan.inst_works.len() {
+        let w = plan.inst_works[iw]
+        if w.groups > 0u32 {
+            let cand = prgpu_res(mut list, w.cand_name.clone(), w.groups.to_u64() * 256u64 * 4u64, .Persistent)
+            let groups = prgpu_res(mut list, w.groups_name.clone(), w.groups.to_u64() * 4u64, .Persistent)
+            let bases = prgpu_res(mut list, w.bases_name.clone(), w.groups.to_u64() * 4u64, .Persistent)
+            let vis = prgpu_res(mut list, w.vis_name.clone(), w.groups.to_u64() * 256u64 * 4u64, .Scratch)
+            let total = w.groups.to_u64()
+            let startg = 0u64
+            while startg < total {
+                let chunkg = if total - startg > PRGPU_MAX_GROUPS.to_u64() { PRGPU_MAX_GROUPS.to_u64() } else { total - startg }
+                let words: Vec<u32> = [w.groups, 0u32, startg.to_u32()]
+                list.compute(graphics.dispatch.Dispatch {
+                    kernel: "instance_scatter"
+                    extent: .Groups { x: chunkg.to_u32() }
+                    bindings: [
+                        graphics.dispatch.Binding.read(0, 8, cand)
+                        graphics.dispatch.Binding.read(0, 9, groups)
+                        graphics.dispatch.Binding.read(0, 10, bases)
+                        graphics.dispatch.Binding.read_write(3, 24, vis)
+                    ]
+                    params: .Some(.Inline { words: move words })
+                })
+                startg += chunkg
+            }
+        }
+        iw += 1u64
+    }
+    // 3. Point scatter
+    let prec = prgpu_res(mut list, "pr/r2/prec", (plan.point_input_total + 1u64) * 12u64 * 4u64, .Scratch)
+    let opids = prgpu_res(mut list, "pr/r2/opids", (plan.point_input_total + 1u64) * 4u64, .Scratch)
+    let sfids = prgpu_res(mut list, "pr/r2/sfids", (plan.point_input_total + 1u64) * 4u64, .Scratch)
+    let pw = 0u64
+    while pw < plan.point_works.len() {
+        let w = plan.point_works[pw]
+        if w.groups > 0u32 {
+            let candop = prgpu_res(mut list, w.cand_op_name.clone(), w.groups.to_u64() * 256u64 * 4u64, .Persistent)
+            let candsf = prgpu_res(mut list, w.cand_sf_name.clone(), w.groups.to_u64() * 256u64 * 4u64, .Persistent)
+            let groups = prgpu_res(mut list, w.groups_name.clone(), w.groups.to_u64() * 8u64, .Persistent)
+            let bases = prgpu_res(mut list, w.bases_name.clone(), w.groups.to_u64() * 8u64, .Persistent)
+            let total = w.groups.to_u64()
+            let startg = 0u64
+            while startg < total {
+                let chunkg = if total - startg > PRGPU_MAX_GROUPS.to_u64() { PRGPU_MAX_GROUPS.to_u64() } else { total - startg }
+                let words: Vec<u32> = [w.groups, w.record_base, w.op_off, w.sf_off, startg.to_u32()]
+                list.compute(graphics.dispatch.Dispatch {
+                    kernel: "point_scatter"
+                    extent: .Groups { x: chunkg.to_u32() }
+                    bindings: [
+                        graphics.dispatch.Binding.read(0, 8, candop)
+                        graphics.dispatch.Binding.read(0, 9, candsf)
+                        graphics.dispatch.Binding.read(0, 10, groups)
+                        graphics.dispatch.Binding.read(0, 11, bases)
+                        graphics.dispatch.Binding.read_write(3, 24, opids)
+                        graphics.dispatch.Binding.read_write(3, 25, sfids)
+                    ]
+                    params: .Some(.Inline { words: move words })
+                })
+                startg += chunkg
+            }
+        }
+        pw += 1u64
+    }
+    // Point global buffers + prepare
+    pw = 0u64
+    while pw < plan.point_works.len() {
+        let w = plan.point_works[pw]
+        let data = prgpu_res(mut list, w.data_name.clone(), prgpu_data_size(plan, w.data_name)?, .Persistent)
+        let total_threads = w.count.to_u64()
+        let total_groups = (total_threads + 63u64) / 64u64
+        let startg = 0u64
+        while startg < total_groups {
+            let chunkg = if total_groups - startg > PRGPU_MAX_GROUPS.to_u64() { PRGPU_MAX_GROUPS.to_u64() } else { total_groups - startg }
+            let words: Vec<u32> = [w.block_base, w.record_base, w.count, startg.to_u32()]
+            list.compute(graphics.dispatch.Dispatch {
+                kernel: "point_prepare"
+                extent: .Groups { x: chunkg.to_u32() }
+                bindings: [
+                    graphics.dispatch.Binding.read(0, 1, params)
+                    graphics.dispatch.Binding.read(0, 2, data)
+                    graphics.dispatch.Binding.read_write(3, 16, prec)
+                ]
+                params: .Some(.Inline { words: move words })
+            })
+            startg += chunkg
+        }
+        pw += 1u64
+    }
+    // 4. Clip setup normal draws
+    let dr = 0u64
+    let cur_pair = 0u64
+    while dr < plan.draws.len() {
+        let run = plan.draws[dr]
+        let pairs = (run.end - run.start).to_u64() * run.tri_count.to_u64()
+        let src_base = cur_pair
+        let pos = prgpu_res(mut list, run.pos_name.clone(), prgpu_data_size(plan, run.pos_name)?, .Persistent)
+        let idx = prgpu_res(mut list, run.idx_name.clone(), prgpu_data_size(plan, run.idx_name)?, .Persistent)
+        let flg = prgpu_res(mut list, run.flg_name.clone(), prgpu_data_size(plan, run.flg_name)?, .Persistent)
+        let sn = prgpu_res(mut list, run.sn_name.clone(), prgpu_data_size(plan, run.sn_name)?, .Persistent)
+        let fnm = prgpu_res(mut list, run.fn_name.clone(), prgpu_data_size(plan, run.fn_name)?, .Persistent)
+        let total_groups = (pairs + 63u64) / 64u64
+        let startg = 0u64
+        while startg < total_groups {
+            let chunkg = if total_groups - startg > PRGPU_MAX_GROUPS.to_u64() { PRGPU_MAX_GROUPS.to_u64() } else { total_groups - startg }
+            let tb = startg * 64u64
+            let words_tmp: Vec<u32> = [pairs.to_u32(), run.tri_count, run.start, src_base.to_u32(), tb.to_u32()]
+            list.compute(graphics.dispatch.Dispatch {
+                kernel: "clip_setup"
+                extent: .Groups { x: chunkg.to_u32() }
+                bindings: [
+                    graphics.dispatch.Binding.read(0, 1, params)
+                    graphics.dispatch.Binding.read(0, 2, pos)
+                    graphics.dispatch.Binding.read(0, 3, sn)
+                    graphics.dispatch.Binding.read(0, 4, fnm)
+                    graphics.dispatch.Binding.read(0, 5, inst_res)
+                    graphics.dispatch.Binding.read(0, 8, idx)
+                    graphics.dispatch.Binding.read(0, 9, flg)
+                    graphics.dispatch.Binding.read_write(3, 16, clip_f)
+                    graphics.dispatch.Binding.read_write(3, 24, clip_u)
+                ]
+                params: .Some(.Inline { words: move words_tmp })
+            })
+            startg += chunkg
+        }
+        cur_pair += pairs
+        dr += 1u64
+    }
+    // 5. Clip setup clouds
+    iw = 0u64
+    while iw < plan.inst_works.len() {
+        let w = plan.inst_works[iw]
+        if w.visible_count > 0u32 {
+            let pairs = w.visible_count.to_u64() * w.tri_count.to_u64()
+            let src_base = w.src_base.to_u64()
+            let pos = prgpu_res(mut list, w.pos_name.clone(), prgpu_data_size(plan, w.pos_name)?, .Persistent)
+            let idx = prgpu_res(mut list, w.idx_name.clone(), prgpu_data_size(plan, w.idx_name)?, .Persistent)
+            let flg = prgpu_res(mut list, w.flg_name.clone(), prgpu_data_size(plan, w.flg_name)?, .Persistent)
+            let sn = prgpu_res(mut list, w.sn_name.clone(), prgpu_data_size(plan, w.sn_name)?, .Persistent)
+            let fnm = prgpu_res(mut list, w.fn_name.clone(), prgpu_data_size(plan, w.fn_name)?, .Persistent)
+            let data = prgpu_res(mut list, w.data_name.clone(), prgpu_data_size(plan, w.data_name)?, .Persistent)
+            let vis = prgpu_res(mut list, w.vis_name.clone(), w.groups.to_u64() * 256u64 * 4u64, .Scratch)
+            let total_groups = (pairs + 63u64) / 64u64
+            let startg = 0u64
+            while startg < total_groups {
+                let chunkg = if total_groups - startg > PRGPU_MAX_GROUPS.to_u64() { PRGPU_MAX_GROUPS.to_u64() } else { total_groups - startg }
+                let tb = startg * 64u64
+                let words: Vec<u32> = [pairs.to_u32(), w.tri_count, src_base.to_u32(), w.block_base, tb.to_u32()]
+                list.compute(graphics.dispatch.Dispatch {
+                    kernel: "clip_setup_cloud"
+                    extent: .Groups { x: chunkg.to_u32() }
+                    bindings: [
+                        graphics.dispatch.Binding.read(0, 1, params)
+                        graphics.dispatch.Binding.read(0, 2, pos)
+                        graphics.dispatch.Binding.read(0, 3, sn)
+                        graphics.dispatch.Binding.read(0, 4, fnm)
+                        graphics.dispatch.Binding.read(0, 5, data)
+                        graphics.dispatch.Binding.read(0, 8, idx)
+                        graphics.dispatch.Binding.read(0, 9, flg)
+                        graphics.dispatch.Binding.read(0, 10, vis)
+                        graphics.dispatch.Binding.read_write(3, 16, clip_f)
+                        graphics.dispatch.Binding.read_write(3, 24, clip_u)
+                    ]
+                    params: .Some(.Inline { words: move words })
+                })
+                startg += chunkg
+            }
+        }
+        iw += 1u64
+    }
+    // 6. Triangle raster passes
+    if plan.total_pairs > 0u64 {
+        let work_ids = prgpu_res(mut list, "pr/r2/work_ids", plan.total_slots * 4u64, .Scratch)
+        let counter = prgpu_res(mut list, "pr/r2/counter", 4u64, .Scratch)
+        let indirect = prgpu_res(mut list, "pr/r2/indirect", 12u64, .Scratch)
+        list.fill(graphics.dispatch.Fill { resource: counter, value: 0u32 })
+        let bgroups = (plan.total_slots + 255u64) / 256u64
+        let startg = 0u64
+        while startg < bgroups {
+            let chunkg = if bgroups - startg > PRGPU_MAX_GROUPS.to_u64() { PRGPU_MAX_GROUPS.to_u64() } else { bgroups - startg }
+            let words: Vec<u32> = [plan.total_slots.to_u32(), startg.to_u32()]
+            list.compute(graphics.dispatch.Dispatch {
+                kernel: "bin_count"
+                extent: .Groups { x: chunkg.to_u32() }
+                bindings: [
+                    graphics.dispatch.Binding.read(0, 8, clip_u)
+                    graphics.dispatch.Binding.read_write(3, 24, work_ids)
+                    graphics.dispatch.Binding.update(3, 25, counter)
+                ]
+                params: .Some(.Inline { words: move words })
+            })
+            startg += chunkg
+        }
+        let sizewords: Vec<u32> = [PRGPU_MAX_GROUPS]
+        list.compute(graphics.dispatch.Dispatch {
+            kernel: "tri_size_work"
+            extent: .Groups { x: 1 }
+            bindings: [
+                graphics.dispatch.Binding.read(0, 8, counter)
+                graphics.dispatch.Binding.read_write(3, 24, indirect)
+            ]
+            params: .Some(.Inline { words: move sizewords })
+        })
+        let dwords: Vec<u32> = [PRGPU_MAX_GROUPS]
+        list.compute(graphics.dispatch.Dispatch {
+            kernel: "raster_depth"
+            extent: .Indirect { args: indirect, offset: 0 }
+            bindings: [
+                graphics.dispatch.Binding.read(0, 1, params)
+                graphics.dispatch.Binding.read(0, 2, clip_f)
+                graphics.dispatch.Binding.read(0, 8, clip_u)
+                graphics.dispatch.Binding.read(0, 9, work_ids)
+                graphics.dispatch.Binding.read(0, 10, counter)
+                graphics.dispatch.Binding.update(3, 24, depth_s)
+            ]
+            params: .Some(.Inline { words: move dwords })
+        })
+        if plan.op_total > 0u32 {
+            let gx = if plan.op_total > PRGPU_MAX_GROUPS { PRGPU_MAX_GROUPS } else { plan.op_total }
+            let pdwords: Vec<u32> = [plan.op_total, PRGPU_MAX_GROUPS]
+            list.compute(graphics.dispatch.Dispatch {
+                kernel: "point_depth"
+                extent: .Groups { x: gx }
+                bindings: [
+                    graphics.dispatch.Binding.read(0, 1, params)
+                    graphics.dispatch.Binding.read(0, 2, prec)
+                    graphics.dispatch.Binding.read(0, 8, opids)
+                    graphics.dispatch.Binding.update(3, 24, depth_s)
+                ]
+                params: .Some(.Inline { words: move pdwords })
+            })
+        }
+        let idwords: Vec<u32> = [PRGPU_MAX_GROUPS]
+        list.compute(graphics.dispatch.Dispatch {
+            kernel: "raster_id"
+            extent: .Indirect { args: indirect, offset: 0 }
+            bindings: [
+                graphics.dispatch.Binding.read(0, 1, params)
+                graphics.dispatch.Binding.read(0, 2, clip_f)
+                graphics.dispatch.Binding.read(0, 8, clip_u)
+                graphics.dispatch.Binding.read(0, 9, work_ids)
+                graphics.dispatch.Binding.read(0, 10, counter)
+                graphics.dispatch.Binding.read(0, 11, depth_s)
+                graphics.dispatch.Binding.update(3, 24, wtri_s)
+            ]
+            params: .Some(.Inline { words: move idwords })
+        })
+        if plan.op_total > 0u32 {
+            let gx = if plan.op_total > PRGPU_MAX_GROUPS { PRGPU_MAX_GROUPS } else { plan.op_total }
+            let piwords: Vec<u32> = [plan.op_total, PRGPU_MAX_GROUPS]
+            list.compute(graphics.dispatch.Dispatch {
+                kernel: "point_id"
+                extent: .Groups { x: gx }
+                bindings: [
+                    graphics.dispatch.Binding.read(0, 1, params)
+                    graphics.dispatch.Binding.read(0, 2, prec)
+                    graphics.dispatch.Binding.read(0, 8, opids)
+                    graphics.dispatch.Binding.read(0, 9, depth_s)
+                    graphics.dispatch.Binding.update(3, 24, wpt_s)
+                ]
+                params: .Some(.Inline { words: move piwords })
+            })
+        }
+        // Raster shade pixels
+        let xt = prgpu_xtiles(plan.sample_w)
+        let yt = prgpu_ytiles(plan.sample_h)
+        cy = 0u32
+        while cy < yt {
+            let cx = 0u32
+            while cx < xt {
+                let (gx, gy, xb, yb) = prgpu_tile_groups(plan.sample_w, plan.sample_h, cx, cy)
+                let words: Vec<u32> = [plan.sample_w, plan.sample_h, xb, yb]
+                list.compute(graphics.dispatch.Dispatch {
+                    kernel: "raster_shade"
+                    extent: .Groups { x: gx, y: gy }
+                    bindings: [
+                        graphics.dispatch.Binding.read(0, 1, params)
+                        graphics.dispatch.Binding.read(0, 2, clip_f)
+                        graphics.dispatch.Binding.read(0, 8, clip_u)
+                        graphics.dispatch.Binding.read(0, 9, wtri_s)
+                        graphics.dispatch.Binding.update(3, 24, color_s)
+                    ]
+                    params: .Some(.Inline { words: move words })
+                })
+                cx += 1u32
+            }
+            cy += 1u32
+        }
+    }
+    // Point depth/id passes when there are no triangle pairs.
+    if plan.total_pairs == 0u64 && plan.op_total > 0u32 {
+        let gx = if plan.op_total > PRGPU_MAX_GROUPS { PRGPU_MAX_GROUPS } else { plan.op_total }
+        let pdw: Vec<u32> = [plan.op_total, PRGPU_MAX_GROUPS]
+        list.compute(graphics.dispatch.Dispatch {
+            kernel: "point_depth"
+            extent: .Groups { x: gx }
+            bindings: [
+                graphics.dispatch.Binding.read(0, 1, params)
+                graphics.dispatch.Binding.read(0, 2, prec)
+                graphics.dispatch.Binding.read(0, 8, opids)
+                graphics.dispatch.Binding.update(3, 24, depth_s)
+            ]
+            params: .Some(.Inline { words: move pdw })
+        })
+        let piw: Vec<u32> = [plan.op_total, PRGPU_MAX_GROUPS]
+        list.compute(graphics.dispatch.Dispatch {
+            kernel: "point_id"
+            extent: .Groups { x: gx }
+            bindings: [
+                graphics.dispatch.Binding.read(0, 1, params)
+                graphics.dispatch.Binding.read(0, 2, prec)
+                graphics.dispatch.Binding.read(0, 8, opids)
+                graphics.dispatch.Binding.read(0, 9, depth_s)
+                graphics.dispatch.Binding.update(3, 24, wpt_s)
+            ]
+            params: .Some(.Inline { words: move piw })
+        })
+    }
+    // Point shade (even if no triangle pairs)
+    if plan.op_total > 0u32 {
+        let xtp = prgpu_xtiles(plan.sample_w)
+        let ytp = prgpu_ytiles(plan.sample_h)
+        let cyp = 0u32
+        while cyp < ytp {
+            let cxp = 0u32
+            while cxp < xtp {
+                let (gx, gy, xb, yb) = prgpu_tile_groups(plan.sample_w, plan.sample_h, cxp, cyp)
+                let words: Vec<u32> = [plan.sample_w, plan.sample_h, xb, yb]
+                list.compute(graphics.dispatch.Dispatch {
+                    kernel: "point_shade"
+                    extent: .Groups { x: gx, y: gy }
+                    bindings: [
+                        graphics.dispatch.Binding.read(0, 1, params)
+                        graphics.dispatch.Binding.read(0, 2, prec)
+                        graphics.dispatch.Binding.read(0, 8, wtri_s)
+                        graphics.dispatch.Binding.read(0, 9, wpt_s)
+                        graphics.dispatch.Binding.update(3, 24, color_s)
+                    ]
+                    params: .Some(.Inline { words: move words })
+                })
+                cxp += 1u32
+            }
+            cyp += 1u32
+        }
+    }
+    // Soft point splats per chunk (ordered)
+    pw = 0u64
+    while pw < plan.point_works.len() {
+        let w = plan.point_works[pw]
+        if w.sf_count > 0u32 {
+            let xts = prgpu_xtiles(plan.sample_w)
+            let yts = prgpu_ytiles(plan.sample_h)
+            let cys = 0u32
+            while cys < yts {
+                let cxs = 0u32
+                while cxs < xts {
+                    let (gx, gy, xb, yb) = prgpu_tile_groups(plan.sample_w, plan.sample_h, cxs, cys)
+                    let words: Vec<u32> = [plan.sample_w, plan.sample_h, xb, yb, w.sf_off, w.sf_count]
+                    list.compute(graphics.dispatch.Dispatch {
+                        kernel: "point_soft"
+                        extent: .Groups { x: gx, y: gy }
+                        bindings: [
+                            graphics.dispatch.Binding.read(0, 1, params)
+                            graphics.dispatch.Binding.read(0, 2, prec)
+                            graphics.dispatch.Binding.read(0, 8, depth_s)
+                            graphics.dispatch.Binding.read(0, 9, sfids)
+                            graphics.dispatch.Binding.update(3, 24, color_s)
+                        ]
+                        params: .Some(.Inline { words: move words })
+                    })
+                    cxs += 1u32
+                }
+                cys += 1u32
+            }
+        }
+        pw += 1u64
+    }
+    // Resolve
+    let xtr = prgpu_xtiles(plan.out_w)
+    let ytr = prgpu_ytiles(plan.out_h)
+    let cyr = 0u32
+    while cyr < ytr {
+        let cxr = 0u32
+        while cxr < xtr {
+            let (gx, gy, xb, yb) = prgpu_tile_groups(plan.out_w, plan.out_h, cxr, cyr)
+            if plan.ssaa {
+                let words: Vec<u32> = [plan.out_w, plan.out_h, xb, yb, plan.bg_pack]
+                list.compute(graphics.dispatch.Dispatch {
+                    kernel: "resolve_ssaa2x2"
+                    extent: .Groups { x: gx, y: gy }
+                    bindings: [
+                        graphics.dispatch.Binding.read(0, 8, color_s)
+                        graphics.dispatch.Binding.read(0, 9, depth_s)
+                        graphics.dispatch.Binding.read_write(3, 24, color_out)
+                        graphics.dispatch.Binding.read_write(3, 25, depth_out)
+                    ]
+                    params: .Some(.Inline { words: move words })
+                })
+            } else {
+                let words2: Vec<u32> = [plan.out_w, plan.out_h, xb, yb]
+                list.compute(graphics.dispatch.Dispatch {
+                    kernel: "resolve_1x"
+                    extent: .Groups { x: gx, y: gy }
+                    bindings: [
+                        graphics.dispatch.Binding.read(0, 8, color_s)
+                        graphics.dispatch.Binding.read(0, 9, depth_s)
+                        graphics.dispatch.Binding.read_write(3, 24, color_out)
+                        graphics.dispatch.Binding.read_write(3, 25, depth_out)
+                    ]
+                    params: .Some(.Inline { words: move words2 })
+                })
+            }
+            cxr += 1u32
+        }
+        cyr += 1u32
+    }
+    .Ok(list)
+}

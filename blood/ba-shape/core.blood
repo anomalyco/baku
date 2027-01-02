@@ -1,0 +1,897 @@
+namespace ba_shape
+
+// Core data model for the pure-Blood geometry kernel: error type, transform /
+// geometry / document types, a plain dynamic option value, and shared math
+// helpers. Ported from crates/ba-shape/src/lib.rs and shape/mod.rs.
+
+@derive(Eq, Show)
+pub enum ShapeError {
+    Invalid { message: str },
+    Fallback { reason: str },
+}
+
+pub fn ShapeError.message(e: ShapeError) -> str {
+    match e {
+        .Invalid { message } => message.clone(),
+        .Fallback { reason } => "FallbackRequired: ${reason}",
+    }
+}
+
+pub fn ShapeError.is_fallback(e: ShapeError) -> bool {
+    e is .Fallback { .. }
+}
+
+pub fn err(msg: str) -> ShapeError {
+    ShapeError.Invalid { message: msg.clone() }
+}
+
+pub fn fallback(reason: str) -> ShapeError {
+    ShapeError.Fallback { reason: reason.clone() }
+}
+
+pub fn ensure_ok(cond: bool, msg: str) fails { ShapeError } {
+    if !cond {
+        fail ShapeError.Invalid { message: msg.clone() }
+    }
+}
+
+@derive(Eq)
+pub struct Geometry {
+    pub positions: Vec<[f32; 3]> = []
+    pub indices: Vec<[u32; 3]> = []
+}
+
+pub fn Geometry.new() -> Geometry {
+    Geometry { positions: Vec.new<[f32; 3]>(), indices: Vec.new<[u32; 3]>() }
+}
+
+pub fn Geometry.is_empty(g: Geometry) -> bool {
+    g.positions.len() == 0u64 || g.indices.len() == 0u64
+}
+impl std.Show for Geometry {
+    fn show(g: Geometry, mut out: str) {
+        out.push("Geometry { positions: [")
+        for i in 0u64..g.positions.len() {
+            if i > 0u64 { out.push(", ") }
+            let p = g.positions[i]
+            out.push("[")
+            out.push(std.text.show(p[0]))
+            out.push(", ")
+            out.push(std.text.show(p[1]))
+            out.push(", ")
+            out.push(std.text.show(p[2]))
+            out.push("]")
+        }
+        out.push("], indices: [")
+        for i in 0u64..g.indices.len() {
+            if i > 0u64 { out.push(", ") }
+            let t = g.indices[i]
+            out.push("[")
+            out.push(std.text.show(t[0]))
+            out.push(", ")
+            out.push(std.text.show(t[1]))
+            out.push(", ")
+            out.push(std.text.show(t[2]))
+            out.push("]")
+        }
+        out.push("] }")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Transform {
+    pub location: [f32; 3] = [0.0, 0.0, 0.0],
+    pub rotation: [f32; 3] = [0.0, 0.0, 0.0],
+    pub scale: [f32; 3] = [1.0, 1.0, 1.0],
+}
+
+pub fn Transform.default() -> Transform {
+    Transform {
+        location: [0.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }
+}
+
+pub fn Transform.matrix(t: Transform) -> math.Mat4 {
+    let x = t.rotation[0]
+    let y = t.rotation[1]
+    let z = t.rotation[2]
+    math.Mat4.from_scale_rotation_translation(
+        v3_from_arr(t.scale),
+        math.Quat.from_euler(math.EulerRot.Zyx, z, y, x),
+        v3_from_arr(t.location),
+    )
+}
+
+@derive(Eq, Show)
+pub struct Object {
+    pub name: str = "",
+    pub transform: Transform = Transform {
+        location: [0.0, 0.0, 0.0],
+        rotation: [0.0, 0.0, 0.0],
+        scale: [1.0, 1.0, 1.0],
+    },
+    pub geometry: Geometry = Geometry { positions: [], indices: [] },
+    pub material: Option<str> = .None,
+}
+
+pub fn Object.new() -> Object {
+    Object {
+        name: "",
+        transform: Transform.default(),
+        geometry: Geometry.new(),
+        material: .None,
+    }
+}
+
+pub fn Object.with_geometry(name: str, move g: Geometry) -> Object {
+    Object {
+        name: name.clone(),
+        transform: Transform.default(),
+        geometry: g,
+        material: .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Document {
+    pub meshes: Vec<Object> = [],
+}
+
+pub fn Document.new() -> Document {
+    Document { meshes: Vec.new<Object>() }
+}
+
+pub const CUBE_QUADS: [[u32; 4]; 6] = [
+    [0u32, 3u32, 2u32, 1u32],
+    [4u32, 5u32, 6u32, 7u32],
+    [0u32, 1u32, 5u32, 4u32],
+    [1u32, 2u32, 6u32, 5u32],
+    [2u32, 3u32, 7u32, 6u32],
+    [3u32, 0u32, 4u32, 7u32],
+]
+
+pub fn unit_cube() -> Geometry {
+    let s = 0.5f32
+    let positions = Vec.with_capacity<[f32; 3]>(8u64)
+    positions.push([-s, -s, -s])
+    positions.push([s, -s, -s])
+    positions.push([s, s, -s])
+    positions.push([-s, s, -s])
+    positions.push([-s, -s, s])
+    positions.push([s, -s, s])
+    positions.push([s, s, s])
+    positions.push([-s, s, s])
+    let indices = Vec.with_capacity<[u32; 3]>(12u64)
+    for q in CUBE_QUADS {
+        let a = q[0]
+        let b = q[1]
+        let c = q[2]
+        let d = q[3]
+        indices.push([a, b, c])
+        indices.push([a, c, d])
+    }
+    Geometry { positions, indices }
+}
+
+pub fn unit_plane() -> Geometry {
+    let s = 0.5f32
+    let positions = Vec.with_capacity<[f32; 3]>(4u64)
+    positions.push([-s, -s, 0.0f32])
+    positions.push([s, -s, 0.0f32])
+    positions.push([s, s, 0.0f32])
+    positions.push([-s, s, 0.0f32])
+    let indices = Vec.with_capacity<[u32; 3]>(2u64)
+    indices.push([0u32, 1u32, 2u32])
+    indices.push([0u32, 2u32, 3u32])
+    Geometry { positions, indices }
+}
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub key: str,
+    pub value: Value,
+}
+
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Str(str),
+    Array(Vec<Value>),
+    Object(Vec<Entry>),
+}
+
+pub fn Value.null() -> Value {
+    Value.Null
+}
+
+pub fn Value.bool(b: bool) -> Value {
+    Value.Bool(b)
+}
+
+pub fn Value.int(v: i64) -> Value {
+    Value.Int(v)
+}
+
+pub fn Value.uint(v: u64) -> Value {
+    Value.Uint(v)
+}
+
+pub fn Value.float(v: f64) -> Value {
+    Value.Float(v)
+}
+
+pub fn Value.f32(v: f32) -> Value {
+    Value.Float(v.to_f64())
+}
+
+pub fn Value.str(s: str) -> Value {
+    Value.Str(s.clone())
+}
+
+pub fn Value.arr(move xs: Vec<Value>) -> Value {
+    Value.Array(move xs)
+}
+
+pub fn Value.obj() -> Value {
+    Value.Object(Vec.new<Entry>())
+}
+
+pub fn Value.set(mut v: Value, key: str, move val: Value) {
+    let entries = match move v {
+        .Object(xs) => xs,
+        _ => Vec.new<Entry>(),
+    }
+    let found: i64 = -1i64
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if entries[i].key == key {
+            found = i.to_i64()
+            break
+        }
+    }
+    if found >= 0i64 {
+        let idx = found.to_u64()
+        entries[idx] = Entry { key: key.clone(), value: move val }
+    } else {
+        entries.push(Entry { key: key.clone(), value: move val })
+    }
+    v = Value.Object(move entries)
+}
+
+pub fn Value.with(move v: Value, key: str, move val: Value) -> Value {
+    let out = move v
+    out.set(key, move val)
+    out
+}
+
+pub fn Value.vec2(a: [f32; 2]) -> Value {
+    let out = Vec.with_capacity<Value>(2u64)
+    out.push(Value.Float(a[0].to_f64()))
+    out.push(Value.Float(a[1].to_f64()))
+    Value.Array(move out)
+}
+
+pub fn Value.vec3(a: [f32; 3]) -> Value {
+    let out = Vec.with_capacity<Value>(3u64)
+    out.push(Value.Float(a[0].to_f64()))
+    out.push(Value.Float(a[1].to_f64()))
+    out.push(Value.Float(a[2].to_f64()))
+    Value.Array(move out)
+}
+
+pub fn Value.dvec3(a: [f64; 3]) -> Value {
+    let out = Vec.with_capacity<Value>(3u64)
+    out.push(Value.Float(a[0]))
+    out.push(Value.Float(a[1]))
+    out.push(Value.Float(a[2]))
+    Value.Array(move out)
+}
+
+pub fn Value.vec2_list(xs: [[f32; 2]]) -> Value {
+    let out = Vec.with_capacity<Value>(xs.len())
+    for a in xs {
+        out.push(Value.vec2(a))
+    }
+    Value.Array(move out)
+}
+
+pub fn Value.vec3_list(xs: [[f32; 3]]) -> Value {
+    let out = Vec.with_capacity<Value>(xs.len())
+    for a in xs {
+        out.push(Value.vec3(a))
+    }
+    Value.Array(move out)
+}
+
+pub fn Value.bool_list(xs: [bool]) -> Value {
+    let out = Vec.with_capacity<Value>(xs.len())
+    for b in xs {
+        out.push(Value.Bool(b))
+    }
+    Value.Array(move out)
+}
+
+pub fn Value.is_null(v: Value) -> bool {
+    v is .Null
+}
+
+pub fn Value.is_object(v: Value) -> bool {
+    v is .Object(_)
+}
+
+pub fn Value.is_array(v: Value) -> bool {
+    v is .Array(_)
+}
+
+pub fn Value.is_bool(v: Value) -> bool {
+    v is .Bool(_)
+}
+
+pub fn Value.is_str(v: Value) -> bool {
+    v is .Str(_)
+}
+
+pub fn Value.is_number(v: Value) -> bool {
+    v is .Int(_) || v is .Uint(_) || v is .Float(_)
+}
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64()),
+        .Uint(n) => .Some(n.to_f64()),
+        .Float(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        .Uint(n) => if n <= std.i64.MAX.to_u64() { .Some(n.to_i64()) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    match v {
+        .Uint(n) => .Some(n),
+        .Int(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_str_view(v: Value) -> Option<view str> from { v } {
+    match v {
+        .Str(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_array_view(v: Value) -> Option<[Value]> from { v } {
+    match v {
+        .Array(xs) => .Some(xs.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_object_view(v: Value) -> Option<[Entry]> from { v } {
+    match v {
+        .Object(es) => .Some(es.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Value.get_view(v: Value, key: str) -> Option<view Value> from { v } {
+    match v {
+        .Object(es) => {
+            let i = es.len()
+            while i > 0u64 {
+                i -= 1u64
+                if es[i].key == key {
+                    return .Some(es[i].value)
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    match Value.get_view(v, key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn Value.get_or_null(v: Value, key: str) -> Value {
+    match Value.get(v, key) {
+        .Some(x) => x,
+        .None => Value.Null,
+    }
+}
+
+pub fn Value.at_view(v: Value, i: u64) -> Option<view Value> from { v } {
+    match v {
+        .Array(xs) => if i < xs.len() { .Some(xs[i]) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn Value.at_or_null(v: Value, i: u64) -> Value {
+    match Value.at_view(v, i) {
+        .Some(x) => x.to_owned(),
+        .None => Value.Null,
+    }
+}
+
+pub fn Value.contains_key(v: Value, key: str) -> bool {
+    Value.get_view(v, key) is .Some(_)
+}
+
+pub fn Value.len(v: Value) -> u64 {
+    match v {
+        .Str(s) => s.len(),
+        .Array(xs) => xs.len(),
+        .Object(es) => es.len(),
+        _ => 0u64,
+    }
+}
+
+pub fn Value.keys(v: Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    match v {
+        .Object(es) => {
+            for e in es {
+                out.push(e.key.clone())
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn bs_core_display_into(v: Value, mut out: str) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) => out.push_i64(n),
+        .Uint(n) => out.push_u64(n),
+        .Float(x) => out.push_f64_shortest(x),
+        .Str(s) => out.push(std.text.fmt_quoted(s)),
+        .Array(xs) => {
+            out.push("[")
+            for i in 0u64..xs.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                bs_core_display_into(xs[i], mut out)
+            }
+            out.push("]")
+        }
+        .Object(es) => {
+            out.push("{")
+            for i in 0u64..es.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                out.push(std.text.fmt_quoted(es[i].key))
+                out.push(":")
+                bs_core_display_into(es[i].value, mut out)
+            }
+            out.push("}")
+        }
+    }
+}
+
+pub fn Value.display(v: Value) -> str {
+    let out: str = ""
+    bs_core_display_into(v, mut out)
+    out
+}
+
+pub fn only(p: Value, keys: [str]) fails { ShapeError } {
+    let .Object(es) = p else {
+        fail err("expected an options object")
+    }
+    for e in es {
+        let known = for k in keys {
+            if e.key == k {
+                break true
+            }
+        } else {
+            false
+        }
+        if !known {
+            fail fallback("unsupported option: ${e.key}")
+        }
+    }
+}
+
+pub fn v2_from_arr(a: [f32; 2]) -> math.Vec2 {
+    math.Vec2.new(a[0], a[1])
+}
+
+pub fn v2_to_arr(v: math.Vec2) -> [f32; 2] {
+    [v.x, v.y]
+}
+
+pub fn v3_from_arr(a: [f32; 3]) -> math.Vec3 {
+    math.Vec3.new(a[0], a[1], a[2])
+}
+
+pub fn v3_to_arr(v: math.Vec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+pub fn dv2_from_f32(v: math.Vec2) -> math.DVec2 {
+    math.DVec2.new(v.x.to_f64(), v.y.to_f64())
+}
+
+pub fn dv3_from_f32(v: math.Vec3) -> math.DVec3 {
+    math.DVec3.new(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+}
+
+pub fn dv3_from_v3(v: math.Vec3) -> math.DVec3 {
+    math.DVec3.new(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+}
+
+pub fn dv3_to_v3(v: math.DVec3) -> math.Vec3 {
+    math.Vec3.new(v.x.to_f32(), v.y.to_f32(), v.z.to_f32())
+}
+
+pub fn dv3_from_arr(a: [f32; 3]) -> math.DVec3 {
+    math.DVec3.new(a[0].to_f64(), a[1].to_f64(), a[2].to_f64())
+}
+
+pub fn dv3_to_arr(v: math.DVec3) -> [f32; 3] {
+    [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()]
+}
+
+pub fn dv2_perp_dot(a: math.DVec2, b: math.DVec2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+pub fn v3_min_elem(v: math.Vec3) -> f32 {
+    std.f32.min(v.x, std.f32.min(v.y, v.z))
+}
+
+pub fn v3_max_elem(v: math.Vec3) -> f32 {
+    std.f32.max(v.x, std.f32.max(v.y, v.z))
+}
+
+pub fn dv3_min_elem(v: math.DVec3) -> f64 {
+    let xy = if v.x < v.y { v.x } else { v.y }
+    if xy < v.z { xy } else { v.z }
+}
+
+pub fn dv3_max_elem(v: math.DVec3) -> f64 {
+    let xy = if v.x > v.y { v.x } else { v.y }
+    if xy > v.z { xy } else { v.z }
+}
+
+pub fn v3_at(v: math.Vec3, i: u64) -> f32 requires i < 3u64 {
+    if i == 0u64 { v.x } else if i == 1u64 { v.y } else { v.z }
+}
+
+pub fn dv3_at(v: math.DVec3, i: u64) -> f64 requires i < 3u64 {
+    if i == 0u64 { v.x } else if i == 1u64 { v.y } else { v.z }
+}
+
+pub fn v3_any_ortho(v: math.Vec3) -> math.Vec3 {
+    let ax = if v.x < 0.0f32 { -v.x } else { v.x }
+    let ay = if v.y < 0.0f32 { -v.y } else { v.y }
+    if ax > ay {
+        math.Vec3.new(-v.z, 0.0f32, v.x)
+    } else {
+        math.Vec3.new(0.0f32, v.z, -v.y)
+    }
+}
+
+pub fn m4_inverse(m: math.Mat4) -> math.Mat4 {
+    match math.Mat4.try_inverse(m) {
+        .Some(inv) => inv,
+        .None => math.Mat4.ZERO,
+    }
+}
+
+pub fn m4_from_cols_array(a: [f32; 16]) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(a[0], a[1], a[2], a[3]),
+        math.Vec4.new(a[4], a[5], a[6], a[7]),
+        math.Vec4.new(a[8], a[9], a[10], a[11]),
+        math.Vec4.new(a[12], a[13], a[14], a[15]),
+    )
+}
+
+pub fn m4_to_cols_array(m: math.Mat4) -> [f32; 16] {
+    [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w,
+        m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w,
+        m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w,
+        m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w,
+    ]
+}
+
+priv fn bs_core_sign_f32(x: f32) -> f32 {
+    if std.f32.is_nan(x) { std.f32.NAN } else { std.f32.copysign(1.0f32, x) }
+}
+
+pub fn m4_to_scale_rot_trans(m: math.Mat4) -> (math.Vec3, math.Quat, math.Vec3) {
+    let det = math.Mat4.determinant(m)
+    let sign = bs_core_sign_f32(det)
+    let x = math.Vec4.truncate(m.x_axis)
+    let y = math.Vec4.truncate(m.y_axis)
+    let z = math.Vec4.truncate(m.z_axis)
+    let sx = math.Vec3.length(x) * sign
+    let sy = math.Vec3.length(y)
+    let sz = math.Vec3.length(z)
+    let scale = math.Vec3.new(sx, sy, sz)
+    let inv = math.Vec3.new(1.0f32 / sx, 1.0f32 / sy, 1.0f32 / sz)
+    let rotation = bs_core_q_from_rotation_axes(
+        math.Vec3.mul(x, inv),
+        math.Vec3.mul(y, inv),
+        math.Vec3.mul(z, inv),
+    )
+    (scale, rotation, math.Vec4.truncate(m.w_axis))
+}
+
+priv fn bs_core_q_from_rotation_axes(x_axis: math.Vec3, y_axis: math.Vec3, z_axis: math.Vec3) -> math.Quat {
+    let m00 = x_axis.x
+    let m01 = x_axis.y
+    let m02 = x_axis.z
+    let m10 = y_axis.x
+    let m11 = y_axis.y
+    let m12 = y_axis.z
+    let m20 = z_axis.x
+    let m21 = z_axis.y
+    let m22 = z_axis.z
+    if m22 <= 0.0f32 {
+        let dif10 = m11 - m00
+        let omm22 = 1.0f32 - m22
+        if dif10 <= 0.0f32 {
+            let four_xsq = omm22 - dif10
+            let inv4x = 0.5f32 / std.f32.sqrt(four_xsq)
+            math.Quat.from_xyzw(
+                four_xsq * inv4x,
+                (m01 + m10) * inv4x,
+                (m02 + m20) * inv4x,
+                (m12 - m21) * inv4x,
+            )
+        } else {
+            let four_ysq = omm22 + dif10
+            let inv4y = 0.5f32 / std.f32.sqrt(four_ysq)
+            math.Quat.from_xyzw(
+                (m01 + m10) * inv4y,
+                four_ysq * inv4y,
+                (m12 + m21) * inv4y,
+                (m20 - m02) * inv4y,
+            )
+        }
+    } else {
+        let sum10 = m11 + m00
+        let opm22 = 1.0f32 + m22
+        if sum10 <= 0.0f32 {
+            let four_zsq = opm22 - sum10
+            let inv4z = 0.5f32 / std.f32.sqrt(four_zsq)
+            math.Quat.from_xyzw(
+                (m02 + m20) * inv4z,
+                (m12 + m21) * inv4z,
+                four_zsq * inv4z,
+                (m01 - m10) * inv4z,
+            )
+        } else {
+            let four_wsq = opm22 + sum10
+            let inv4w = 0.5f32 / std.f32.sqrt(four_wsq)
+            math.Quat.from_xyzw(
+                (m12 - m21) * inv4w,
+                (m20 - m02) * inv4w,
+                (m01 - m10) * inv4w,
+                four_wsq * inv4w,
+            )
+        }
+    }
+}
+
+pub fn quat_from_mat3(m: math.Mat3) -> math.Quat {
+    bs_core_q_from_rotation_axes(m.x_axis, m.y_axis, m.z_axis)
+}
+
+priv fn bs_core_quat_to_mat3(q: math.Quat) -> math.Mat3 {
+    let x2 = q.x + q.x
+    let y2 = q.y + q.y
+    let z2 = q.z + q.z
+    let xx = q.x * x2
+    let xy = q.x * y2
+    let xz = q.x * z2
+    let yy = q.y * y2
+    let yz = q.y * z2
+    let zz = q.z * z2
+    let wx = q.w * x2
+    let wy = q.w * y2
+    let wz = q.w * z2
+    math.Mat3.from_cols(
+        math.Vec3.new(1.0f32 - (yy + zz), xy + wz, xz - wy),
+        math.Vec3.new(xy - wz, 1.0f32 - (xx + zz), yz + wx),
+        math.Vec3.new(xz + wy, yz - wx, 1.0f32 - (xx + yy)),
+    )
+}
+
+pub fn quat_to_euler_zyx(q: math.Quat) -> (f32, f32, f32) {
+    let m = bs_core_quat_to_mat3(q)
+    let cols: [[f32; 3]; 3] = [
+        [m.x_axis.x, m.x_axis.y, m.x_axis.z],
+        [m.y_axis.x, m.y_axis.y, m.y_axis.z],
+        [m.z_axis.x, m.z_axis.y, m.z_axis.z],
+    ]
+    let cy = std.f32.sqrt(cols[2][2] * cols[2][2] + cols[1][2] * cols[1][2])
+    if cy > 16.0f32 * std.f32.EPSILON {
+        (
+            std.f32.atan2(cols[0][1], cols[0][0]),
+            std.f32.atan2(-cols[0][2], cy),
+            std.f32.atan2(cols[1][2], cols[2][2]),
+        )
+    } else {
+        (
+            std.f32.atan2(-cols[1][0], cols[1][1]),
+            std.f32.atan2(-cols[0][2], cy),
+            0.0f32,
+        )
+    }
+}
+
+priv fn bs_core_f32_total_key(x: f32) -> u32 {
+    let bits = std.f32.to_bits(x)
+    if (bits & 0x80000000u32) != 0u32 {
+        bits ^ 0xffffffffu32
+    } else {
+        bits | 0x80000000u32
+    }
+}
+
+priv fn bs_core_f64_total_key(x: f64) -> u64 {
+    let bits = std.f64.to_bits(x)
+    if (bits & 0x8000000000000000u64) != 0u64 {
+        bits ^ 0xffffffffffffffffu64
+    } else {
+        bits | 0x8000000000000000u64
+    }
+}
+
+pub fn f32_total_cmp(a: f32, b: f32) -> Ordering {
+    let ka = bs_core_f32_total_key(a)
+    let kb = bs_core_f32_total_key(b)
+    if ka < kb {
+        std.Ordering.Less
+    } else if ka > kb {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+pub fn f64_total_cmp(a: f64, b: f64) -> Ordering {
+    let ka = bs_core_f64_total_key(a)
+    let kb = bs_core_f64_total_key(b)
+    if ka < kb {
+        std.Ordering.Less
+    } else if ka > kb {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+pub fn safe_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if std.f32.is_nan(lo) || std.f32.is_nan(hi) || lo > hi {
+        return x
+    }
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+pub fn safe_clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if std.f64.is_nan(lo) || std.f64.is_nan(hi) || lo > hi {
+        return x
+    }
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+pub fn f32_to_rad(x: f32) -> f32 {
+    x * (std.f32.PI / 180.0f32)
+}
+
+pub fn f32_to_deg(x: f32) -> f32 {
+    x * (180.0f32 / std.f32.PI)
+}
+
+pub fn f64_to_rad(x: f64) -> f64 {
+    x * (std.f64.PI / 180.0f64)
+}
+
+pub fn f64_to_deg(x: f64) -> f64 {
+    x * (180.0f64 / std.f64.PI)
+}
+
+pub fn bounds(g: Geometry) -> (math.Vec3, math.Vec3) {
+    let lo = math.Vec3.splat(std.f32.INFINITY)
+    let hi = math.Vec3.splat(std.f32.NEG_INFINITY)
+    for p in g.positions {
+        let v = v3_from_arr(p)
+        lo = math.Vec3.min(lo, v)
+        hi = math.Vec3.max(hi, v)
+    }
+    (lo, hi)
+}
+
+pub fn aabb_gap(a0: math.Vec3, a1: math.Vec3, b0: math.Vec3, b1: math.Vec3) -> f32 {
+    let sep = math.Vec3.max(math.Vec3.sub(a0, b1), math.Vec3.sub(b0, a1))
+    let outside = math.Vec3.max(sep, math.Vec3.ZERO)
+    if math.Vec3.length_sq(outside) > 0.0f32 {
+        math.Vec3.length(outside)
+    } else {
+        v3_max_elem(sep)
+    }
+}
+
+pub fn orient(mut g: Geometry) {
+    if g.positions.len() == 0u64 {
+        return
+    }
+    let origin = dv3_from_f32(v3_from_arr(g.positions[0]))
+    let volume: f64 = 0.0f64
+    for i in 0u64..g.indices.len() {
+        let t = g.indices[i]
+        let a = math.DVec3.sub(dv3_from_f32(v3_from_arr(g.positions[t[0].to_u64()])), origin)
+        let b = math.DVec3.sub(dv3_from_f32(v3_from_arr(g.positions[t[1].to_u64()])), origin)
+        let c = math.DVec3.sub(dv3_from_f32(v3_from_arr(g.positions[t[2].to_u64()])), origin)
+        volume += math.DVec3.dot(a, math.DVec3.cross(b, c))
+    }
+    if volume < 0.0f64 {
+        for i in 0u64..g.indices.len() {
+            let t = g.indices[i]
+            g.indices[i] = [t[0], t[2], t[1]]
+        }
+    }
+}
+
+pub fn check_size(verts: u64, tris: u64) fails { ShapeError } {
+    let max_u32 = std.u32.MAX.to_u64()
+    let verts_ok = verts <= max_u32 && verts <= std.u64.MAX / 12u64
+    let tris_ok = tris <= max_u32 && tris <= std.u64.MAX / 12u64 && tris <= max_u32 / 3u64
+    if !(verts_ok && tris_ok) {
+        fail err("the mesh would have ${verts} vertices and ${tris} triangles, more than a mesh can hold | fix: lower the segment count")
+    }
+}

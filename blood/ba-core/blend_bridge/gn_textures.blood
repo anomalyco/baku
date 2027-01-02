@@ -1,0 +1,988 @@
+namespace ba_core.blend_bridge.gn_textures
+
+// Procedural textures, curve mapping, color ramp, and color mix helpers for
+// the Geometry Nodes interpreter, matching Blender 5.3 math.
+
+@inline
+@overflow(wrap)
+priv fn hash_int_to_f(x: i32) -> f32 {
+    return ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash1(x.to_u32()))
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_int2_to_f2(x: i32, y: i32) -> [f32; 2] {
+    return [
+        ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash2(x.to_u32(), y.to_u32())),
+        ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash3(x.to_u32(), y.to_u32(), 1u32))
+    ]
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_int3_to_f3(x: i32, y: i32, z: i32) -> [f32; 3] {
+    return [
+        ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash3(x.to_u32(), y.to_u32(), z.to_u32())),
+        ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash4(x.to_u32(), y.to_u32(), z.to_u32(), 1u32)),
+        ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash4(x.to_u32(), y.to_u32(), z.to_u32(), 2u32))
+    ]
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_int4_to_f4(x: i32, y: i32, z: i32, w: i32) -> [f32; 4] {
+    let h = ba_core.blend_bridge.node_noise.hash4(x.to_u32(), y.to_u32(), z.to_u32(), w.to_u32())
+    return [
+        ba_core.blend_bridge.node_noise.uint_to_float_01(h),
+        ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash2(h, 1u32)),
+        ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash2(h, 2u32)),
+        ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash2(h, 3u32))
+    ]
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_cell_color(dim: u64, c: [i32; 4]) -> [f32; 3] {
+    if dim == 1u64 {
+        return [
+            ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash1(c[0].to_u32())),
+            ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash2(c[0].to_u32(), 1u32)),
+            ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash2(c[0].to_u32(), 2u32))
+        ]
+    }
+    if dim == 2u64 {
+        return [
+            ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash2(c[0].to_u32(), c[1].to_u32())),
+            ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash3(c[0].to_u32(), c[1].to_u32(), 1u32)),
+            ba_core.blend_bridge.node_noise.uint_to_float_01(ba_core.blend_bridge.node_noise.hash3(c[0].to_u32(), c[1].to_u32(), 2u32))
+        ]
+    }
+    if dim == 3u64 {
+        return hash_int3_to_f3(c[0], c[1], c[2])
+    }
+    let v = hash_int4_to_f4(c[0], c[1], c[2], c[3])
+    return [v[0], v[1], v[2]]
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_cell_offset(dim: u64, c: [i32; 4]) -> [f32; 4] {
+    if dim == 1u64 {
+        return [hash_int_to_f(c[0]), 0.0f32, 0.0f32, 0.0f32]
+    }
+    if dim == 2u64 {
+        let v = hash_int2_to_f2(c[0], c[1])
+        return [v[0], v[1], 0.0f32, 0.0f32]
+    }
+    if dim == 3u64 {
+        let v = hash_int3_to_f3(c[0], c[1], c[2])
+        return [v[0], v[1], v[2], 0.0f32]
+    }
+    return hash_int4_to_f4(c[0], c[1], c[2], c[3])
+}
+
+@inline
+priv fn voronoi_metric(dim: u64, a: [f32; 4], b: [f32; 4], metric: i32, exponent: f32) -> f32 {
+    if dim == 1u64 {
+        return (b[0] - a[0]).abs()
+    }
+    if metric == 0i32 {
+        // EUCLIDEAN
+        let s = 0.0f32
+        for i in 0u64..dim {
+            let d = b[i] - a[i]
+            s += d * d
+        }
+        return s.sqrt()
+    }
+    if metric == 1i32 {
+        // MANHATTAN
+        let s = 0.0f32
+        for i in 0u64..dim {
+            s += (b[i] - a[i]).abs()
+        }
+        return s
+    }
+    if metric == 2i32 {
+        // CHEBYCHEV
+        let m = 0.0f32
+        for i in 0u64..dim {
+            m = m.max((b[i] - a[i]).abs())
+        }
+        return m
+    }
+    // MINKOWSKI
+    let exp = exponent.max(1e-6f32)
+    let s = 0.0f32
+    for i in 0u64..dim {
+        s += (b[i] - a[i]).abs().pow(exp)
+    }
+    return s.pow(1.0f32 / exp)
+}
+
+@derive(Copy)
+pub struct VoronoiOut {
+    pub distance: f32,
+    pub color: [f32; 4],
+    pub position: [f32; 4],
+    pub radius: f32,
+}
+
+@derive(Copy)
+pub struct VoronoiParams {
+    pub dim: u64,
+    pub feature: i32,
+    pub metric: i32,
+    pub normalize: bool,
+    pub exponent: f32,
+    pub smoothness: f32,
+    pub randomness: f32,
+}
+
+@overflow(wrap)
+priv fn voronoi_single(coord: [f32; 4], p: VoronoiParams) -> VoronoiOut {
+    let raw_dim = p.dim
+    let dim = if raw_dim < 1u64 { 1u64 } else if raw_dim > 4u64 { 4u64 } else { raw_dim }
+    let rand = p.randomness.clamp(0.0f32, 1.0f32)
+    let cell = [0i32, 0i32, 0i32, 0i32]
+    let local = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for i in 0u64..dim {
+        let fl = coord[i].floor()
+        cell[i] = fl.to_i32()
+        local[i] = coord[i] - fl
+    }
+
+    let r_range = if p.feature == 2i32 { 2i32 } else { 1i32 }
+    let span = (r_range * 2i32 + 1i32).to_u64()
+    let span_x = span
+    let span_y = if dim >= 2u64 { span } else { 1u64 }
+    let span_z = if dim >= 3u64 { span } else { 1u64 }
+    let span_w = if dim >= 4u64 { span } else { 1u64 }
+
+    if p.feature == 0i32 || p.feature == 1i32 {
+        // F1 (0) or F2 (1)
+        let d1 = std.f32.MAX
+        let d2 = std.f32.MAX
+        let p1 = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let p2 = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let o1 = [0i32, 0i32, 0i32, 0i32]
+        let o2 = [0i32, 0i32, 0i32, 0i32]
+        for jw in 0u64..span_w {
+            let dw = if dim >= 4u64 { jw.to_i32() - r_range } else { 0i32 }
+            for jz in 0u64..span_z {
+                let dz = if dim >= 3u64 { jz.to_i32() - r_range } else { 0i32 }
+                for jy in 0u64..span_y {
+                    let dy = if dim >= 2u64 { jy.to_i32() - r_range } else { 0i32 }
+                    for jx in 0u64..span_x {
+                        let dx = jx.to_i32() - r_range
+                        let off = [dx, dy, dz, dw]
+                        let c = [
+                            cell[0] + dx,
+                            cell[1] + dy,
+                            cell[2] + dz,
+                            cell[3] + dw
+                        ]
+                        let h = hash_cell_offset(dim, c)
+                        let pt = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                        for i in 0u64..dim {
+                            pt[i] = off[i].to_f32() + h[i] * rand
+                        }
+                        let d = voronoi_metric(dim, pt, local, p.metric, p.exponent)
+                        if d < d1 {
+                            d2 = d1
+                            p2 = p1
+                            o2 = o1
+                            d1 = d
+                            p1 = pt
+                            o1 = c
+                        } else if d < d2 {
+                            d2 = d
+                            p2 = pt
+                            o2 = c
+                        }
+                    }
+                }
+            }
+        }
+        let dist = if p.feature == 0i32 { d1 } else { d2 }
+        let pt = if p.feature == 0i32 { p1 } else { p2 }
+        let oc = if p.feature == 0i32 { o1 } else { o2 }
+        let col = hash_cell_color(dim, oc)
+        let pos = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        for i in 0u64..dim {
+            pos[i] = pt[i] + cell[i].to_f32()
+        }
+        return VoronoiOut {
+            distance: dist,
+            color: [col[0], col[1], col[2], 1.0f32],
+            position: pos,
+            radius: 0.0f32,
+        }
+    }
+    if p.feature == 2i32 {
+        // SMOOTH_F1 (2)
+        let smooth = p.smoothness.clamp(0.0f32, 1.0f32) * 0.5f32
+        let smooth_d = 8.0f32
+        let smooth_col = [0.0f32, 0.0f32, 0.0f32]
+        let smooth_pos = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        for jw in 0u64..span_w {
+            let dw = if dim >= 4u64 { jw.to_i32() - r_range } else { 0i32 }
+            for jz in 0u64..span_z {
+                let dz = if dim >= 3u64 { jz.to_i32() - r_range } else { 0i32 }
+                for jy in 0u64..span_y {
+                    let dy = if dim >= 2u64 { jy.to_i32() - r_range } else { 0i32 }
+                    for jx in 0u64..span_x {
+                        let dx = jx.to_i32() - r_range
+                        let off = [dx, dy, dz, dw]
+                        let c = [
+                            cell[0] + dx,
+                            cell[1] + dy,
+                            cell[2] + dz,
+                            cell[3] + dw
+                        ]
+                        let h = hash_cell_offset(dim, c)
+                        let pt = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                        for i in 0u64..dim {
+                            pt[i] = off[i].to_f32() + h[i] * rand
+                        }
+                        let d = voronoi_metric(dim, pt, local, p.metric, p.exponent)
+                        let col = hash_cell_color(dim, c)
+                        let k = if smooth > 1e-6f32 {
+                            (0.5f32 + 0.5f32 * (smooth_d - d) / smooth).clamp(0.0f32, 1.0f32)
+                        } else if d < smooth_d {
+                            1.0f32
+                        } else {
+                            0.0f32
+                        }
+                        let corr = smooth * k * (1.0f32 - k)
+                        smooth_d = smooth_d * (1.0f32 - k) + d * k - corr
+                        for i in 0u64..3u64 {
+                            smooth_col[i] = smooth_col[i] * (1.0f32 - k) + col[i] * k - corr
+                        }
+                        for i in 0u64..dim {
+                            smooth_pos[i] = smooth_pos[i] * (1.0f32 - k) + pt[i] * k - corr
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0u64..dim {
+            smooth_pos[i] += cell[i].to_f32()
+        }
+        return VoronoiOut {
+            distance: smooth_d,
+            color: [smooth_col[0], smooth_col[1], smooth_col[2], 1.0f32],
+            position: smooth_pos,
+            radius: 0.0f32,
+        }
+    }
+    if p.feature == 3i32 {
+        // DISTANCE_TO_EDGE (3)
+        let min_d = 8.0f32
+        let vec_to_closest = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let cell_off = [0i32, 0i32, 0i32, 0i32]
+        for jw in 0u64..span_w {
+            let dw = if dim >= 4u64 { jw.to_i32() - r_range } else { 0i32 }
+            for jz in 0u64..span_z {
+                let dz = if dim >= 3u64 { jz.to_i32() - r_range } else { 0i32 }
+                for jy in 0u64..span_y {
+                    let dy = if dim >= 2u64 { jy.to_i32() - r_range } else { 0i32 }
+                    for jx in 0u64..span_x {
+                        let dx = jx.to_i32() - r_range
+                        let off = [dx, dy, dz, dw]
+                        let c = [
+                            cell[0] + dx,
+                            cell[1] + dy,
+                            cell[2] + dz,
+                            cell[3] + dw
+                        ]
+                        let h = hash_cell_offset(dim, c)
+                        let v = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                        let d2 = 0.0f32
+                        for i in 0u64..dim {
+                            v[i] = off[i].to_f32() + h[i] * rand - local[i]
+                            d2 += v[i] * v[i]
+                        }
+                        if d2 < min_d {
+                            min_d = d2
+                            vec_to_closest = v
+                            cell_off = off
+                        }
+                    }
+                }
+            }
+        }
+        let edge_d = 8.0f32
+        for jw in 0u64..span_w {
+            let dw = if dim >= 4u64 { jw.to_i32() - r_range } else { 0i32 }
+            for jz in 0u64..span_z {
+                let dz = if dim >= 3u64 { jz.to_i32() - r_range } else { 0i32 }
+                for jy in 0u64..span_y {
+                    let dy = if dim >= 2u64 { jy.to_i32() - r_range } else { 0i32 }
+                    for jx in 0u64..span_x {
+                        let dx = jx.to_i32() - r_range
+                        let off = [
+                            cell_off[0] + dx,
+                            cell_off[1] + dy,
+                            cell_off[2] + dz,
+                            cell_off[3] + dw
+                        ]
+                        let c = [
+                            cell[0] + off[0],
+                            cell[1] + off[1],
+                            cell[2] + off[2],
+                            cell[3] + off[3]
+                        ]
+                        let h = hash_cell_offset(dim, c)
+                        let v = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                        let diff = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                        let diff2 = 0.0f32
+                        for i in 0u64..dim {
+                            v[i] = off[i].to_f32() + h[i] * rand - local[i]
+                            diff[i] = v[i] - vec_to_closest[i]
+                            diff2 += diff[i] * diff[i]
+                        }
+                        if diff2 > 1e-10f32 {
+                            let inv = 1.0f32 / diff2.sqrt()
+                            let proj = 0.0f32
+                            for i in 0u64..dim {
+                                proj += (vec_to_closest[i] + v[i]) * 0.5f32 * (diff[i] * inv)
+                            }
+                            edge_d = edge_d.min(proj)
+                        }
+                    }
+                }
+            }
+        }
+        return VoronoiOut {
+            distance: edge_d,
+            color: [edge_d, edge_d, edge_d, 1.0f32],
+            position: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            radius: 0.0f32,
+        }
+    }
+    // N_SPHERE_RADIUS (4)
+    let min_d = 8.0f32
+    let closest_pt = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let closest_off = [0i32, 0i32, 0i32, 0i32]
+    for jw in 0u64..span_w {
+        let dw = if dim >= 4u64 { jw.to_i32() - r_range } else { 0i32 }
+        for jz in 0u64..span_z {
+            let dz = if dim >= 3u64 { jz.to_i32() - r_range } else { 0i32 }
+            for jy in 0u64..span_y {
+                let dy = if dim >= 2u64 { jy.to_i32() - r_range } else { 0i32 }
+                for jx in 0u64..span_x {
+                    let dx = jx.to_i32() - r_range
+                    let off = [dx, dy, dz, dw]
+                    let c = [
+                        cell[0] + dx,
+                        cell[1] + dy,
+                        cell[2] + dz,
+                        cell[3] + dw
+                    ]
+                    let h = hash_cell_offset(dim, c)
+                    let pt = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    let d2 = 0.0f32
+                    for i in 0u64..dim {
+                        pt[i] = off[i].to_f32() + h[i] * rand
+                        let d = pt[i] - local[i]
+                        d2 += d * d
+                    }
+                    let d = d2.sqrt()
+                    if d < min_d {
+                        min_d = d
+                        closest_pt = pt
+                        closest_off = off
+                    }
+                }
+            }
+        }
+    }
+    let min_other = 8.0f32
+    for jw in 0u64..span_w {
+        let dw = if dim >= 4u64 { jw.to_i32() - r_range } else { 0i32 }
+        for jz in 0u64..span_z {
+            let dz = if dim >= 3u64 { jz.to_i32() - r_range } else { 0i32 }
+            for jy in 0u64..span_y {
+                let dy = if dim >= 2u64 { jy.to_i32() - r_range } else { 0i32 }
+                for jx in 0u64..span_x {
+                    let dx = jx.to_i32() - r_range
+                    if dx == 0i32 && dy == 0i32 && dz == 0i32 && dw == 0i32 {
+                        continue
+                    }
+                    let off = [
+                        closest_off[0] + dx,
+                        closest_off[1] + dy,
+                        closest_off[2] + dz,
+                        closest_off[3] + dw
+                    ]
+                    let c = [
+                        cell[0] + off[0],
+                        cell[1] + off[1],
+                        cell[2] + off[2],
+                        cell[3] + off[3]
+                    ]
+                    let h = hash_cell_offset(dim, c)
+                    let d2 = 0.0f32
+                    for i in 0u64..dim {
+                        let d = off[i].to_f32() + h[i] * rand - closest_pt[i]
+                        d2 += d * d
+                    }
+                    min_other = min_other.min(d2.sqrt())
+                }
+            }
+        }
+    }
+    let radius = min_other * 0.5f32
+    return VoronoiOut {
+        distance: min_d,
+        color: [radius, radius, radius, 1.0f32],
+        position: closest_pt,
+        radius: radius,
+    }
+}
+
+/// Evaluate Blender's fractal Voronoi texture at `coord` (already scaled by `scale`).
+@overflow(wrap)
+pub fn eval_voronoi(
+    coord: [f32; 4],
+    scale: f32,
+    detail: f32,
+    roughness: f32,
+    lacunarity: f32,
+    params: VoronoiParams,
+) -> VoronoiOut {
+    let p = coord
+    let n_p_dim = if params.dim < 4u64 { params.dim } else { 4u64 }
+    for i in 0u64..n_p_dim {
+        p[i] = p[i] * scale
+    }
+    let detail_c = detail.clamp(0.0f32, 15.0f32)
+    let roughness_c = roughness.max(0.0f32)
+    let lac = lacunarity.max(0.0f32)
+    let octaves = detail_c.ceil().to_u64()
+    let amp = 1.0f32
+    let max_amp = 0.0f32
+    let scale_acc = 1.0f32
+    let out_d = 0.0f32
+    let out_c = [0.0f32, 0.0f32, 0.0f32]
+    let out_p = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let out_r = 0.0f32
+    let total = if params.feature == 4i32 { 1u64 } else { octaves + 1u64 }
+    for i in 0u64..total {
+        let q = p
+        for k in 0u64..n_p_dim {
+            q[k] = q[k] * scale_acc
+        }
+        let oct = voronoi_single(q, params)
+        let is_last = i == octaves && detail_c.fract() > 0.0f32
+        let w = if is_last {
+            amp * detail_c.fract()
+        } else {
+            amp
+        }
+        out_d += oct.distance * w
+        for k in 0u64..3u64 {
+            out_c[k] += oct.color[k] * w
+        }
+        for k in 0u64..params.dim {
+            out_p[k] += (oct.position[k] / scale_acc.max(1e-6f32)) * w
+        }
+        out_r += oct.radius * w
+        max_amp += w
+        scale_acc *= lac
+        amp *= roughness_c
+        if amp <= 1e-6f32 {
+            break
+        }
+    }
+    let inv_amp = if max_amp > 0.0f32 { 1.0f32 / max_amp } else { 1.0f32 }
+    if params.normalize && params.feature != 4i32 {
+        let max_d = if params.metric == 0i32 {
+            params.dim.to_f32().sqrt()
+        } else if params.metric == 1i32 {
+            params.dim.to_f32()
+        } else if params.metric == 2i32 {
+            1.0f32
+        } else {
+            params.dim.to_f32().pow(1.0f32 / params.exponent.max(1e-6f32))
+        }
+        out_d = out_d * (inv_amp / max_d.max(1e-6f32))
+    } else if total > 1u64 {
+        out_d = out_d * inv_amp
+    }
+    for k in 0u64..3u64 {
+        out_c[k] = out_c[k] * inv_amp
+    }
+    let inv_scale = if scale.abs() > 1e-6f32 { 1.0f32 / scale } else { 0.0f32 }
+    let pos_factor = inv_amp * inv_scale
+    for k in 0u64..n_p_dim {
+        out_p[k] = out_p[k] * pos_factor
+    }
+    return VoronoiOut {
+        distance: out_d,
+        color: [out_c[0], out_c[1], out_c[2], 1.0f32],
+        position: out_p,
+        radius: out_r * inv_amp,
+    }
+}
+
+/// Evaluate Blender's `ShaderNodeTexWave` at `p`.
+pub fn eval_wave(
+    p: [f32; 3],
+    scale: f32,
+    distortion: f32,
+    detail: f32,
+    detail_scale: f32,
+    detail_roughness: f32,
+    phase: f32,
+    wave_type: i32,
+    bands_dir: i32,
+    rings_dir: i32,
+    profile: i32,
+) -> f32 {
+    let sp = [p[0] * scale, p[1] * scale, p[2] * scale]
+    let n0 = if wave_type == 0i32 {
+        // BANDS
+        if bands_dir == 0i32 {
+            sp[0] * 20.0f32
+        } else if bands_dir == 1i32 {
+            sp[1] * 20.0f32
+        } else if bands_dir == 2i32 {
+            sp[2] * 20.0f32
+        } else {
+            (sp[0] + sp[1] + sp[2]) * 10.0f32
+        }
+    } else {
+        // RINGS
+        let rp = if rings_dir == 0i32 {
+            [0.0f32, sp[1], sp[2]]
+        } else if rings_dir == 1i32 {
+            [sp[0], 0.0f32, sp[2]]
+        } else if rings_dir == 2i32 {
+            [sp[0], sp[1], 0.0f32]
+        } else {
+            sp
+        }
+        (rp[0] * rp[0] + rp[1] * rp[1] + rp[2] * rp[2]).sqrt() * 20.0f32
+    }
+    let n = n0 + phase
+    if distortion != 0.0f32 {
+        let dp = [
+            sp[0] * detail_scale,
+            sp[1] * detail_scale,
+            sp[2] * detail_scale,
+            0.0f32
+        ]
+        let noise = ba_core.blend_bridge.node_noise.fractal_distorted(
+            3u64,
+            dp,
+            detail.clamp(0.0f32, 15.0f32),
+            detail_roughness.clamp(0.0f32, 1.0f32),
+            2.0f32,
+            0.0f32,
+            0.0f32,
+            0.0f32,
+            1i32,
+            true,
+        )
+        n += distortion * (noise * 2.0f32 - 1.0f32)
+    }
+    if profile == 0i32 {
+        // SIN
+        return 0.5f32 + 0.5f32 * (n - 0.5f32 * std.f32.PI).sin()
+    }
+    if profile == 1i32 {
+        // SAW
+        let t = n / (2.0f32 * std.f32.PI)
+        return t - t.floor()
+    }
+    // TRI
+    let t = n / (2.0f32 * std.f32.PI)
+    return (2.0f32 * (t - (t + 0.5f32).floor())).abs()
+}
+
+/// A 1D curve mapping (`ShaderNodeFloatCurve`) decoded from Blender's `CurveMapping` SDNA.
+pub struct FloatCurve {
+    priv points: Vec<(f32, f32, bool)>,
+    priv extrapolate: bool,
+    priv clip: Option<[f32; 4]>,
+}
+
+priv fn gn_tex_total_cmp_f32(a: f32, b: f32) -> Ordering {
+    let ab = a.to_bits().to_i32()
+    let bb = b.to_bits().to_i32()
+    let ao = if ab < 0i32 { ab ^ 0x7fff_ffffi32 } else { ab }
+    let bo = if bb < 0i32 { bb ^ 0x7fff_ffffi32 } else { bb }
+    if ao < bo {
+        return .Less
+    }
+    if ao > bo {
+        return .Greater
+    }
+    return .Equal
+}
+
+pub fn FloatCurve.from_node(file: ba_blend.Blend, node_old: u64) -> Result<FloatCurve, ba_core.Error> {
+    let .Some(nv) = file.get(node_old) else {
+        return .Err(ba_core.err("missing CurveMapping"))
+    }
+    let .Some(sv) = nv.follow("storage") else {
+        return .Err(ba_core.err("missing CurveMapping"))
+    }
+    if sv.ty_str() != "CurveMapping" {
+        return .Err(ba_core.err("missing CurveMapping"))
+    }
+    let cm_block = sv
+    let flag = cm_block.int("flag")
+    let use_clip = (flag & 1i64) != 0i64 // CUMA_DO_CLIP
+    let extrapolate = (flag & 16i64) != 0i64 // CUMA_EXTEND_EXTRAPOLATE
+    let clip: Option<[f32; 4]> = if use_clip {
+        .Some([
+            cm_block.float("clipr.xmin"),
+            cm_block.float("clipr.ymin"),
+            cm_block.float("clipr.xmax"),
+            cm_block.float("clipr.ymax")
+        ])
+    } else {
+        .None
+    }
+    let .Some(cm_f) = cm_block.field("cm") else {
+        return .Err(ba_core.err("missing CurveMap"))
+    }
+    let .Some(cm0) = cm_f.at(0u64) else {
+        return .Err(ba_core.err("missing CurveMap"))
+    }
+    let tot_in = cm0.int("totpoint")
+    let tot_raw = if tot_in < 0i64 { 0i64 } else { tot_in }
+    let tot = tot_raw.to_u64()
+    let points = Vec.with_capacity<(f32, f32, bool)>(tot)
+    let curve_v = cm0.array("curve")
+    let take_n = if tot < curve_v.len() { tot } else { curve_v.len() }
+    for i in 0u64..take_n {
+        let .Some(pt) = curve_v.get_view(i) else {
+            continue
+        }
+        let x = pt.float("x")
+        let y = pt.float("y")
+        let pflag = pt.int("flag")
+        // CUMA_HANDLE_VECTOR = 2
+        let is_vec = (pflag & 2i64) != 0i64
+        points.push((x, y, is_vec))
+    }
+    points.sort_by { a, b => gn_tex_total_cmp_f32(a.0, b.0) }
+    if points.len() == 0u64 {
+        points.push((0.0f32, 0.0f32, true))
+        points.push((1.0f32, 1.0f32, true))
+    }
+    return .Ok(FloatCurve {
+        points: points,
+        extrapolate: extrapolate,
+        clip: clip,
+    })
+}
+
+pub fn FloatCurve.eval(s: FloatCurve, x: f32) -> f32 {
+    let pts = s.points.view_of()
+    let n = pts.len()
+    if n == 1u64 {
+        return pts[0].1
+    }
+    let y = if x <= pts[0].0 {
+        if s.extrapolate && (pts[1].0 - pts[0].0).abs() > 1e-6f32 {
+            let slope = (pts[1].1 - pts[0].1) / (pts[1].0 - pts[0].0)
+            pts[0].1 + slope * (x - pts[0].0)
+        } else {
+            pts[0].1
+        }
+    } else if x >= pts[n - 1u64].0 {
+        if s.extrapolate && (pts[n - 1u64].0 - pts[n - 2u64].0).abs() > 1e-6f32 {
+            let slope = (pts[n - 1u64].1 - pts[n - 2u64].1) / (pts[n - 1u64].0 - pts[n - 2u64].0)
+            pts[n - 1u64].1 + slope * (x - pts[n - 1u64].0)
+        } else {
+            pts[n - 1u64].1
+        }
+    } else {
+        let part_idx = pts.partition_point { p => p.0 <= x }
+        let lo = 1u64
+        let hi = n - 1u64
+        let idx = if part_idx < lo { lo } else if part_idx > hi { hi } else { part_idx }
+        let p0 = pts[idx - 1u64]
+        let p1 = pts[idx]
+        let x0 = p0.0
+        let y0 = p0.1
+        let v0 = p0.2
+        let x1 = p1.0
+        let y1 = p1.1
+        let v1 = p1.2
+        let dx = x1 - x0
+        if dx <= 1e-7f32 {
+            y0
+        } else {
+            let t = (x - x0) / dx
+            if v0 && v1 {
+                y0 + (y1 - y0) * t
+            } else {
+                // Monotone cubic Hermite (matches Blender auto-clamped curve handles closely)
+                let sec = (y1 - y0) / dx
+                let m0 = if v0 || idx == 1u64 {
+                    sec
+                } else {
+                    let pp = pts[idx - 2u64]
+                    let xp = pp.0
+                    let yp = pp.1
+                    let sp = (y0 - yp) / (x0 - xp).max(1e-6f32)
+                    if sp * sec <= 0.0f32 {
+                        0.0f32
+                    } else {
+                        0.5f32 * (sp + sec)
+                    }
+                }
+                let m1 = if v1 || idx + 1u64 >= n {
+                    sec
+                } else {
+                    let pn = pts[idx + 1u64]
+                    let xn = pn.0
+                    let yn = pn.1
+                    let sn = (yn - y1) / (xn - x1).max(1e-6f32)
+                    if sn * sec <= 0.0f32 {
+                        0.0f32
+                    } else {
+                        0.5f32 * (sec + sn)
+                    }
+                }
+                let t2 = t * t
+                let t3 = t2 * t
+                (2.0f32 * t3 - 3.0f32 * t2 + 1.0f32) * y0 + (t3 - 2.0f32 * t2 + t) * dx * m0 + (-2.0f32 * t3 + 3.0f32 * t2) * y1 + (t3 - t2) * dx * m1
+            }
+        }
+    }
+    if s.clip is .Some(clr) {
+        return y.clamp(clr[1], clr[3])
+    }
+    return y
+}
+
+priv fn rgb_to_hsv(c: [f32; 3]) -> [f32; 3] {
+    let r = c[0]
+    let g = c[1]
+    let b = c[2]
+    let max = r.max(g).max(b)
+    let min = r.min(g).min(b)
+    let d = max - min
+    let sat = if max > 1e-6f32 { d / max } else { 0.0f32 }
+    let h = if d <= 1e-6f32 {
+        0.0f32
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.0f32) / 6.0f32
+    } else if max == g {
+        ((b - r) / d + 2.0f32) / 6.0f32
+    } else {
+        ((r - g) / d + 4.0f32) / 6.0f32
+    }
+    return [h, sat, max]
+}
+
+priv fn hsv_to_rgb(c: [f32; 3]) -> [f32; 3] {
+    let h = c[0]
+    let sat = c[1]
+    let v = c[2]
+    let cc = v * sat
+    let hp = (h.rem_euclid(1.0f32)) * 6.0f32
+    let x = cc * (1.0f32 - (hp % 2.0f32 - 1.0f32).abs())
+    let r = if hp < 1.0f32 {
+        cc
+    } else if hp < 2.0f32 {
+        x
+    } else if hp < 3.0f32 {
+        0.0f32
+    } else if hp < 4.0f32 {
+        0.0f32
+    } else if hp < 5.0f32 {
+        x
+    } else {
+        cc
+    }
+    let g = if hp < 1.0f32 {
+        x
+    } else if hp < 2.0f32 {
+        cc
+    } else if hp < 3.0f32 {
+        cc
+    } else if hp < 4.0f32 {
+        x
+    } else if hp < 5.0f32 {
+        0.0f32
+    } else {
+        0.0f32
+    }
+    let b = if hp < 1.0f32 {
+        0.0f32
+    } else if hp < 2.0f32 {
+        0.0f32
+    } else if hp < 3.0f32 {
+        x
+    } else if hp < 4.0f32 {
+        cc
+    } else if hp < 5.0f32 {
+        cc
+    } else {
+        x
+    }
+    let m = v - cc
+    return [r + m, g + m, b + m]
+}
+
+/// Blender's `ramp_blend` (`ShaderNodeMix` with `data_type = RGBA`).
+pub fn mix_color(
+    blend_type: i32,
+    fac: f32,
+    a: [f32; 4],
+    b: [f32; 4],
+    clamp_factor: bool,
+    clamp_result: bool,
+) -> [f32; 4] {
+    let f = if clamp_factor { fac.clamp(0.0f32, 1.0f32) } else { fac }
+    let mf = 1.0f32 - f
+    let out = [a[0], a[1], a[2], a[3]]
+    if blend_type == 0i32 {
+        // MIX
+        for i in 0u64..4u64 {
+            out[i] = mf * a[i] + f * b[i]
+        }
+    } else if blend_type == 1i32 {
+        // ADD
+        for i in 0u64..3u64 {
+            out[i] = a[i] + f * b[i]
+        }
+    } else if blend_type == 2i32 {
+        // MULTIPLY
+        for i in 0u64..3u64 {
+            out[i] = (mf + f * b[i]) * a[i]
+        }
+    } else if blend_type == 3i32 {
+        // SUBTRACT
+        for i in 0u64..3u64 {
+            out[i] = a[i] - f * b[i]
+        }
+    } else if blend_type == 4i32 {
+        // SCREEN
+        for i in 0u64..3u64 {
+            out[i] = 1.0f32 - (mf + f * (1.0f32 - b[i])) * (1.0f32 - a[i])
+        }
+    } else if blend_type == 5i32 {
+        // DIVIDE
+        for i in 0u64..3u64 {
+            if b[i] != 0.0f32 {
+                out[i] = (mf * a[i]) + f * (a[i] / b[i])
+            }
+        }
+    } else if blend_type == 6i32 {
+        // DIFFERENCE
+        for i in 0u64..3u64 {
+            out[i] = mf * a[i] + f * (a[i] - b[i]).abs()
+        }
+    } else if blend_type == 7i32 {
+        // DARKEN
+        for i in 0u64..3u64 {
+            out[i] = a[i].min(b[i]) * f + a[i] * mf
+        }
+    } else if blend_type == 8i32 {
+        // LIGHTEN
+        for i in 0u64..3u64 {
+            out[i] = a[i].max(b[i] * f)
+        }
+    } else if blend_type == 9i32 {
+        // OVERLAY
+        for i in 0u64..3u64 {
+            out[i] = if a[i] < 0.5f32 {
+                a[i] * (mf + 2.0f32 * f * b[i])
+            } else {
+                1.0f32 - (mf + 2.0f32 * f * (1.0f32 - b[i])) * (1.0f32 - a[i])
+            }
+        }
+    } else if blend_type == 10i32 {
+        // DODGE
+        for i in 0u64..3u64 {
+            if a[i] != 0.0f32 {
+                let tmp = 1.0f32 - f * b[i]
+                out[i] = if tmp <= 0.0f32 {
+                    1.0f32
+                } else {
+                    (a[i] / tmp).min(1.0f32)
+                }
+            }
+        }
+    } else if blend_type == 11i32 {
+        // BURN
+        for i in 0u64..3u64 {
+            let tmp = mf + f * b[i]
+            out[i] = if tmp <= 0.0f32 {
+                0.0f32
+            } else {
+                (1.0f32 - (1.0f32 - a[i]) / tmp).clamp(0.0f32, 1.0f32)
+            }
+        }
+    } else if blend_type == 12i32 || blend_type == 13i32 || blend_type == 14i32 || blend_type == 15i32 {
+        // HUE / SATURATION / VALUE / COLOR
+        let ha = rgb_to_hsv([a[0], a[1], a[2]])
+        let hb = rgb_to_hsv([b[0], b[1], b[2]])
+        if blend_type == 12i32 {
+            if hb[1] != 0.0f32 {
+                ha[0] = hb[0]
+                let rgb = hsv_to_rgb(ha)
+                for i in 0u64..3u64 {
+                    out[i] = mf * a[i] + f * rgb[i]
+                }
+            }
+        } else if blend_type == 13i32 {
+            if ha[1] != 0.0f32 {
+                ha[1] = mf * ha[1] + f * hb[1]
+                let rgb = hsv_to_rgb(ha)
+                for i in 0u64..3u64 {
+                    out[i] = rgb[i]
+                }
+            }
+        } else if blend_type == 14i32 {
+            ha[2] = mf * ha[2] + f * hb[2]
+            let rgb = hsv_to_rgb(ha)
+            for i in 0u64..3u64 {
+                out[i] = rgb[i]
+            }
+        } else {
+            if hb[1] != 0.0f32 {
+                let rgb = hsv_to_rgb([hb[0], hb[1], ha[2]])
+                for i in 0u64..3u64 {
+                    out[i] = mf * a[i] + f * rgb[i]
+                }
+            }
+        }
+    } else if blend_type == 16i32 {
+        // SOFT_LIGHT
+        for i in 0u64..3u64 {
+            let scr = 1.0f32 - (1.0f32 - b[i]) * (1.0f32 - a[i])
+            let soft = (1.0f32 - a[i]) * b[i] * a[i] + a[i] * scr
+            out[i] = mf * a[i] + f * soft
+        }
+    } else if blend_type == 17i32 {
+        // LINEAR_LIGHT
+        for i in 0u64..3u64 {
+            out[i] = if b[i] > 0.5f32 {
+                a[i] + f * (2.0f32 * (b[i] - 0.5f32))
+            } else {
+                a[i] + f * (2.0f32 * b[i] - 1.0f32)
+            }
+        }
+    } else {
+        // EXCLUSION
+        for i in 0u64..3u64 {
+            out[i] = (mf * a[i] + f * (a[i] + b[i] - 2.0f32 * a[i] * b[i])).max(0.0f32)
+        }
+    }
+    if clamp_result {
+        for i in 0u64..4u64 {
+            out[i] = out[i].clamp(0.0f32, 1.0f32)
+        }
+    }
+    return out
+}

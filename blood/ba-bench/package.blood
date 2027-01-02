@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MIT
+Package {
+    name: "ba_bench"
+    version: "0.7.5"
+    entry: "ba_bench.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "ba_protocol", caps: [.Env, .Fs, .Clock] }
+        Dep { name: "ba_spec" }
+        Dep { name: "ba_supervisor", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random] }
+        Dep { name: "ba_host", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_ffi", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_commands", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_core", allow_ffi: true, caps: [.Fs, .Env, .Process, .Stdio, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_edit", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Random, .Scheduler] }
+        Dep { name: "ba_ext", allow_ffi: true, caps: [.Fs, .Env] }
+        Dep { name: "ba_frames", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Random] }
+        Dep { name: "ba_farm", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "graphics.gpu", source: .Git { url: "https://github.com/anomalyco/blood-graphics.git", rev: "30a2468380ec06eb528d827286bda33c7566efb8", path: "pkg/gpu" } }
+        Dep { name: "graphics.gpu_runtime", source: .Git { url: "https://github.com/anomalyco/blood-graphics.git", rev: "30a2468380ec06eb528d827286bda33c7566efb8", path: "pkg/gpu_runtime" }, allow_ffi: true }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "ba_bos_*",
+            "ba_sos_*",
+            "ba_sup_*",
+            "ba_scene_*",
+            "ba_object_*",
+            "ba_camera_*",
+            "ba_light_*",
+            "ba_mesh_*",
+            "ba_shader_*",
+            "ba_material_*",
+            "ba_ext_*",
+            "ba_last_error",
+            "ba_bytes_free",
+            "ba_bench_root_run",
+        ]
+        common: Link {
+            c_sources: ["bench_os.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
+        linux: Link {
+            libs: ["pthread", "dl", "m"]
+        }
+        macos: Link {
+            libs: ["pthread"]
+            frameworks: ["Metal", "Foundation", "QuartzCore", "IOSurface", "CoreFoundation"]
+            ld_flags: [
+                "-Wl,-rpath,@executable_path/../lib"
+                "-Wl,-rpath,@loader_path/../lib"
+            ]
+        }
+        windows: Link {
+            libs: ["advapi32", "bcrypt", "kernel32", "ntdll", "psapi", "shell32", "userenv", "ws2_32"]
+        }
+    }
+}

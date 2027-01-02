@@ -1,0 +1,540 @@
+namespace ba_ext
+
+// Extension guide discovery, Markdown section extraction and alias resolution.
+// Mirrors crates/ba-ext/src/native_v2.rs (ExtensionGuide / ExtensionSubGuide).
+
+priv fn exg_cmp_str(a: str, b: str) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn exg_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let op = std.path.OsPath.from_str(path.clone())
+    let st = try { std.sys.Fs.stat_follow_os(op)? } catch { _ => return false }
+    st.kind is std.sys.FileKind.Dir
+}
+
+priv fn exg_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let op = std.path.OsPath.from_str(path.clone())
+    let st = try { std.sys.Fs.stat_follow_os(op)? } catch { _ => return false }
+    st.kind is std.sys.FileKind.File
+}
+
+priv fn exg_path_within(path: str, root: str) -> bool {
+    if path == root { return true }
+    std.path.is_under_in(std.path.host_flavor(), path, root)
+}
+
+priv fn exg_file_name(path: str) -> Option<str> {
+    let flavor = std.path.host_flavor()
+    let name = try { std.path.file_name_in(flavor, path.clone())? } catch { _ => return .None }
+    .Some(name)
+}
+
+priv fn exg_file_stem(path: str) -> Option<str> {
+    let flavor = std.path.host_flavor()
+    let stripped = try { std.path.with_extension_in(flavor, path.clone(), "")? } catch { _ => return .None }
+    let name = try { std.path.file_name_in(flavor, stripped)? } catch { _ => return .None }
+    .Some(name)
+}
+
+priv fn exg_extension_is_md(path: str) -> bool {
+    let flavor = std.path.host_flavor()
+    let ext = try { std.path.extension_in(flavor, path.clone())? } catch { _ => return false }
+    std.text.eq_ignore_ascii_case(ext, "md")
+}
+
+priv fn exg_fold_guide_alias(s: str) -> str {
+    let a = std.text.replace_ascii_byte(s, 46u8, 45u8)
+    let b = std.text.replace_ascii_byte(a, 95u8, 45u8)
+    std.text.ascii_lower_str(b)
+}
+
+priv fn exg_after_last_dot(s: str) -> Option<str> {
+    let bs = std.bytes.of_str(s)
+    let i = bs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if bs[i] == 46u8 {
+            return .Some(s[i + 1u64..s.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn exg_has_unsafe_topic_chars(raw: str) -> bool {
+    if raw.contains("..") { return true }
+    let bs = std.bytes.of_str(raw)
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b == 47u8 || b == 92u8 || b == 0u8 { return true }
+    }
+    false
+}
+
+priv fn exg_parse_h2_heading(line: str) -> Option<str> {
+    let rest = ""
+    if line.starts_with("## ") {
+        rest = line[3u64..line.len()].clone()
+    } else if line.starts_with("##\t") {
+        rest = line[3u64..line.len()].clone()
+    } else {
+        return .None
+    }
+    let trimmed = rest.trim()
+    if trimmed.is_empty() { return .None }
+    .Some(trimmed)
+}
+
+/// Return true when raw is a safe single-segment topic slug (no .., leading .,
+/// path separators, whitespace, or control characters).
+pub fn is_safe_guide_topic_slug(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() { return false }
+    if s.starts_with(".") { return false }
+    if s.contains("..") { return false }
+    let bs = std.bytes.of_str(s)
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        let alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !(alnum || b == 45u8 || b == 95u8 || b == 46u8) { return false }
+    }
+    true
+}
+
+/// Convert a Markdown heading into a lowercase ASCII hyphen-separated slug.
+pub fn guide_heading_slug(heading: str) -> str {
+    let out = ""
+    let need_dash = false
+    let bs = std.bytes.of_str(heading)
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        let alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if alnum {
+            if need_dash && !out.is_empty() {
+                out.push("-")
+            }
+            let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            out.push_byte(lower)
+            need_dash = false
+        } else if !out.is_empty() {
+            need_dash = true
+        }
+    }
+    out
+}
+
+priv fn exg_trim_trailing_blank(mut lines: Vec<str>) {
+    while lines.len() > 0u64 {
+        let n = lines.len()
+        if !lines[n - 1u64].trim().is_empty() { break }
+        lines.truncate(n - 1u64)
+    }
+}
+
+priv fn exg_join_lines(lines: [str]) -> str {
+    let body = ""
+    for i in 0u64..lines.len() {
+        if i > 0u64 { body.push("\n") }
+        body.push(lines[i])
+    }
+    body
+}
+
+/// Extract top-level '## <Heading>' sections from a Markdown guide in document
+/// order, ignoring lines inside fenced code blocks. Each section runs from its
+/// heading line to the next '##' heading (or EOF), normalized to end with one newline.
+pub fn extract_guide_sections(text: str) -> Vec<(str, str)> {
+    let sections: Vec<(str, str)> = Vec.new<(str, str)>()
+    let in_fence = false
+    let current_heading: Option<str> = .None
+    let current_lines = Vec.new<str>()
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].clone()
+        let trimmed = line.trim_start()
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence
+        }
+        let h_opt: Option<str> = if !in_fence { exg_parse_h2_heading(line.clone()) } else { .None }
+        if h_opt is .Some(h) {
+            if current_heading is .Some(cur) {
+                exg_trim_trailing_blank(mut current_lines)
+                let body = exg_join_lines(current_lines.view_of())
+                body.push("\n")
+                sections.push((cur.clone(), body))
+                current_lines.clear()
+            }
+            current_heading = .Some(h)
+            current_lines.push(line)
+        } else if current_heading is .Some(_) {
+            current_lines.push(line)
+        }
+    }
+    if current_heading is .Some(cur) {
+        exg_trim_trailing_blank(mut current_lines)
+        let body = exg_join_lines(current_lines.view_of())
+        body.push("\n")
+        sections.push((cur, body))
+    }
+    sections
+}
+
+/// Find a '## <Heading>' section in text using ASCII case-insensitive exact,
+/// prefix, or word matching. Rejects empty queries and path-traversal tokens.
+pub fn find_guide_section(text: str, query: str) -> Option<str> {
+    let q = query.trim()
+    if q.is_empty() { return .None }
+    if exg_has_unsafe_topic_chars(q.clone()) { return .None }
+    let q_lower = std.text.ascii_lower_str(q.clone())
+    let q_slug = guide_heading_slug(q.clone())
+    if q_slug.is_empty() { return .None }
+    let sections = extract_guide_sections(text)
+    for i in 0u64..sections.len() {
+        let h = sections[i].0.clone()
+        if std.text.eq_ignore_ascii_case(h.clone(), q.clone()) || guide_heading_slug(h) == q_slug {
+            return .Some(sections[i].1.clone())
+        }
+    }
+    for i in 0u64..sections.len() {
+        let h = sections[i].0.clone()
+        let hl = std.text.ascii_lower_str(h.clone())
+        if hl.starts_with(q_lower.clone()) || guide_heading_slug(h).starts_with(q_slug.clone()) {
+            return .Some(sections[i].1.clone())
+        }
+    }
+    for i in 0u64..sections.len() {
+        let h = sections[i].0.clone()
+        let slug = guide_heading_slug(h)
+        let words = slug.split("-")
+        for j in 0u64..words.len() {
+            let word = words[j].clone()
+            if word == q_slug || word.starts_with(q_slug.clone()) {
+                return .Some(sections[i].1.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// List sorted, deduplicated sub-topic names for guide: guides/*.md stems
+/// when present, otherwise slugified '##' headings from body.
+pub fn guide_topic_names(guide: ExtensionGuide, body: str) -> Vec<str> {
+    let names = Vec.new<str>()
+    if guide.subguides.len() > 0u64 {
+        for i in 0u64..guide.subguides.len() {
+            names.push(guide.subguides[i].topic.clone())
+        }
+        return names
+    }
+    let sections = extract_guide_sections(body)
+    let raw = Vec.new<str>()
+    for i in 0u64..sections.len() {
+        let heading = sections[i].0.clone()
+        let slug = guide_heading_slug(heading)
+        if !slug.is_empty() {
+            raw.push(slug)
+        }
+    }
+    raw.sort_by { a, b => exg_cmp_str(a.clone(), b.clone()) }
+    for i in 0u64..raw.len() {
+        if i == 0u64 || raw[i] != raw[i - 1u64] {
+            names.push(raw[i].clone())
+        }
+    }
+    names
+}
+
+/// Find a confined guides/<topic>.md sub-guide by safe, ASCII case-insensitive slug.
+pub fn find_subguide(guide: ExtensionGuide, topic: str) -> Option<ExtensionSubGuide> {
+    if !is_safe_guide_topic_slug(topic.clone()) { return .None }
+    let q = topic.trim()
+    for i in 0u64..guide.subguides.len() {
+        let s = guide.subguides[i]
+        if std.text.eq_ignore_ascii_case(s.topic.clone(), q.clone()) {
+            return .Some(ExtensionSubGuide { topic: s.topic.clone(), path: s.path.clone() })
+        }
+    }
+    .None
+}
+
+priv fn exg_confined_candidate(ext_dir: str, root: str, candidate: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let path = std.path.join_in(flavor, ext_dir, candidate)
+    if !exg_is_file(path.clone()) { return .None }
+    let canonical = match ext_canonicalize(path) { .Ok(p) => p, .Err(_) => return .None }
+    if exg_path_within(canonical.clone(), root.clone()) && exg_is_file(canonical.clone()) {
+        return .Some((root.clone(), canonical))
+    }
+    .None
+}
+
+priv fn exg_find_confined_guide_file(ext_dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let root = match ext_canonicalize(ext_dir.clone()) { .Ok(p) => p, .Err(_) => return .None }
+    let first = exg_confined_candidate(ext_dir.clone(), root.clone(), "GUIDE.md")
+    if first is .Some(pair) { return .Some(pair) }
+    exg_confined_candidate(ext_dir, root, "guide.md")
+}
+
+priv fn exg_read_guide_manifest_header(ext_dir: str) -> (Option<str>, str) needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let manifest_path = std.path.join_in(flavor, ext_dir, "extension.toml")
+    let text = try { std.sys.Fs.read_text(manifest_path)? } catch { _ => return (.None, "") }
+    let parsed = try { toml.parse(text)? } catch { _ => return (.None, "") }
+    let ext_val = match toml.Value.get_table(parsed, "extension") {
+        .Some(v) => v,
+        .None => return (.None, ""),
+    }
+    let raw_id = ""
+    match toml.Value.get(ext_val.clone(), "id") {
+        .Some(v) => {
+            if v is toml.Value.Str { v: s } {
+                raw_id = s
+            } else {
+                return (.None, "")
+            }
+        }
+        .None => {}
+    }
+    let raw_summary = ""
+    match toml.Value.get(ext_val, "summary") {
+        .Some(v) => {
+            if v is toml.Value.Str { v: s } {
+                raw_summary = s
+            } else {
+                return (.None, "")
+            }
+        }
+        .None => {}
+    }
+    let id_opt: Option<str> = .None
+    let tid = raw_id.trim()
+    if tid.len() > 0u64 { id_opt = .Some(tid) }
+    let summary = raw_summary.trim()
+    (id_opt, summary)
+}
+
+priv fn exg_extract_guide_summary(text: str, fallback: str) -> str {
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() { continue }
+        let bs = std.bytes.of_str(trimmed.clone())
+        let k = 0u64
+        while k < bs.len() && bs[k] == 35u8 {
+            k = k + 1u64
+        }
+        let stripped = trimmed[k..trimmed.len()].trim()
+        if !stripped.is_empty() {
+            return stripped
+        }
+    }
+    fallback.trim()
+}
+
+priv fn exg_discover_confined_subguides(ext_dir: str, canonical_root: str) -> Vec<ExtensionSubGuide> needs { std.sys.Fs } {
+    let out = Vec.new<ExtensionSubGuide>()
+    let flavor = std.path.host_flavor()
+    let guides_dir = std.path.join_in(flavor, ext_dir, "guides")
+    if !exg_is_dir(guides_dir.clone()) { return out }
+    let canonical_guides = match ext_canonicalize(guides_dir.clone()) {
+        .Ok(p) => p,
+        .Err(_) => return out,
+    }
+    if !exg_path_within(canonical_guides.clone(), canonical_root.clone()) || !exg_is_dir(canonical_guides) {
+        return out
+    }
+    let entries = try { std.sys.Fs.list(guides_dir.clone())? } catch { _ => return out }
+    let names = Vec.new<str>()
+    for i in 0u64..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort_by { a, b => exg_cmp_str(a.clone(), b.clone()) }
+    let seen = Set.new<str>()
+    for i in 0u64..names.len() {
+        let path = std.path.join_in(flavor, guides_dir.clone(), names[i].clone())
+        if !exg_extension_is_md(path.clone()) { continue }
+        let stem = match exg_file_stem(path.clone()) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        if !is_safe_guide_topic_slug(stem.clone()) { continue }
+        let canonical = match ext_canonicalize(path) { .Ok(p) => p, .Err(_) => continue }
+        if !exg_path_within(canonical.clone(), canonical_root.clone()) || !exg_is_file(canonical.clone()) {
+            continue
+        }
+        let topic = std.text.ascii_lower_str(stem)
+        if seen.contains(topic.clone()) { continue }
+        let _ = seen.insert(topic.clone())
+        out.push(ExtensionSubGuide { topic: topic, path: canonical })
+    }
+    out.sort_by { a, b => exg_cmp_str(a.topic.clone(), b.topic.clone()) }
+    out
+}
+
+priv fn exg_inspect_extension_guide_dir(ext_dir: str) -> Option<ExtensionGuide> needs { std.sys.Fs } {
+    let pair = match exg_find_confined_guide_file(ext_dir.clone()) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let root_dir = pair.0
+    let guide_path = pair.1
+    let text = try { std.sys.Fs.read_text(guide_path.clone())? } catch { _ => return .None }
+    let dir_name = if exg_file_name(ext_dir.clone()) is .Some(n) {
+        n.clone()
+    } else if exg_file_name(root_dir.clone()) is .Some(n) {
+        n.clone()
+    } else {
+        ""
+    }
+    let header = exg_read_guide_manifest_header(ext_dir.clone())
+    let manifest_id = header.0
+    let manifest_summary = header.1
+    let id = match manifest_id {
+        .Some(mid) => mid,
+        .None => dir_name.clone(),
+    }
+    if id.is_empty() { return .None }
+    let summary = exg_extract_guide_summary(text, manifest_summary)
+    let subguides = exg_discover_confined_subguides(ext_dir, root_dir.clone())
+    .Some(ExtensionGuide {
+        id: id,
+        dir_name: dir_name,
+        summary: summary,
+        root_dir: root_dir,
+        path: guide_path,
+        subguides: subguides,
+    })
+}
+
+priv fn exg_record_guide_dir(ext_dir: str, mut out: Vec<ExtensionGuide>, mut seen: Set<str>) needs { std.sys.Fs } {
+    let guide_opt = exg_inspect_extension_guide_dir(ext_dir)
+    if guide_opt is .Some(g) {
+        let key = std.text.ascii_lower_str(g.id.clone())
+        if !seen.contains(key.clone()) {
+            let _ = seen.insert(key)
+            out.push(g)
+        }
+    }
+}
+
+/// Discover installed extension guides (GUIDE.md or guide.md) across dirs in
+/// precedence order, deduplicated by canonical ID (ASCII case-insensitive) and
+/// sorted by ID.
+pub fn discover_guides_in_dirs(dirs: [str]) -> Vec<ExtensionGuide> needs { std.sys.Fs } {
+    let found = Vec.new<ExtensionGuide>()
+    let seen = Set.new<str>()
+    let flavor = std.path.host_flavor()
+    for i in 0u64..dirs.len() {
+        let dir = dirs[i].clone()
+        if !exg_is_dir(dir.clone()) { continue }
+        let direct = std.path.join_in(flavor, dir.clone(), "extension.toml")
+        let has_guide = match exg_find_confined_guide_file(dir.clone()) {
+            .Some(_) => true,
+            .None => false,
+        }
+        if exg_is_file(direct) || has_guide {
+            exg_record_guide_dir(dir, mut found, mut seen)
+            continue
+        }
+        let entries = try { std.sys.Fs.list(dir.clone())? } catch { _ => continue }
+        let names = Vec.new<str>()
+        for j in 0u64..entries.len() {
+            names.push(entries[j].name.clone())
+        }
+        names.sort_by { a, b => exg_cmp_str(a.clone(), b.clone()) }
+        for j in 0u64..names.len() {
+            let child = std.path.join_in(flavor, dir.clone(), names[j].clone())
+            if exg_is_dir(child.clone()) {
+                exg_record_guide_dir(child, mut found, mut seen)
+            }
+        }
+    }
+    found.sort_by { a, b => exg_cmp_str(std.text.ascii_lower_str(a.id.clone()), std.text.ascii_lower_str(b.id.clone())) }
+    found
+}
+
+/// Discover installed extension guides across default_search_dirs.
+pub fn discover_guides(extra_dirs: [str], project_dir: Option<str>) -> Vec<ExtensionGuide> needs { std.sys.Fs, std.sys.Env } {
+    let dirs = default_search_dirs(extra_dirs.to_vec(), project_dir)
+    discover_guides_in_dirs(dirs.view_of())
+}
+
+priv fn exg_clone_guide(g: ExtensionGuide) -> ExtensionGuide {
+    let subs = Vec.new<ExtensionSubGuide>()
+    for i in 0u64..g.subguides.len() {
+        subs.push(ExtensionSubGuide { topic: g.subguides[i].topic.clone(), path: g.subguides[i].path.clone() })
+    }
+    ExtensionGuide {
+        id: g.id.clone(),
+        dir_name: g.dir_name.clone(),
+        summary: g.summary.clone(),
+        root_dir: g.root_dir.clone(),
+        path: g.path.clone(),
+        subguides: subs,
+    }
+}
+
+priv fn exg_unique_dir(guides: [ExtensionGuide], q: str) -> Option<ExtensionGuide> {
+    let found: i64 = -1i64
+    for i in 0u64..guides.len() {
+        let g = guides[i]
+        if g.dir_name.len() > 0u64 && std.text.eq_ignore_ascii_case(g.dir_name.clone(), q.clone()) {
+            if found >= 0i64 { return .None }
+            found = i.to_i64()
+        }
+    }
+    if found < 0i64 { return .None }
+    .Some(exg_clone_guide(guides[found.to_u64()]))
+}
+
+priv fn exg_unique_folded(guides: [ExtensionGuide], folded: str) -> Option<ExtensionGuide> {
+    let found: i64 = -1i64
+    for i in 0u64..guides.len() {
+        let g = guides[i]
+        let hit = exg_fold_guide_alias(g.id.clone()) == folded
+            || (g.dir_name.len() > 0u64 && exg_fold_guide_alias(g.dir_name.clone()) == folded)
+        if hit {
+            if found >= 0i64 { return .None }
+            found = i.to_i64()
+        }
+    }
+    if found < 0i64 { return .None }
+    .Some(exg_clone_guide(guides[found.to_u64()]))
+}
+
+priv fn exg_unique_tail(guides: [ExtensionGuide], folded: str) -> Option<ExtensionGuide> {
+    let found: i64 = -1i64
+    for i in 0u64..guides.len() {
+        let g = guides[i]
+        let tail = match exg_after_last_dot(g.id.clone()) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        if tail.len() > 0u64 && exg_fold_guide_alias(tail) == folded {
+            if found >= 0i64 { return .None }
+            found = i.to_i64()
+        }
+    }
+    if found < 0i64 { return .None }
+    .Some(exg_clone_guide(guides[found.to_u64()]))
+}
+
+/// Resolve an extension guide by canonical ID, directory name, separator-folded
+/// alias (./_/-), or trailing dot-segment short name when unambiguous.
+pub fn find_guide(guides: [ExtensionGuide], query: str) -> Option<ExtensionGuide> {
+    let q = query.trim()
+    if q.is_empty() { return .None }
+    for i in 0u64..guides.len() {
+        if std.text.eq_ignore_ascii_case(guides[i].id.clone(), q.clone()) {
+            return .Some(exg_clone_guide(guides[i]))
+        }
+    }
+    let by_dir = exg_unique_dir(guides, q.clone())
+    if by_dir is .Some(g) { return .Some(g) }
+    let folded = exg_fold_guide_alias(q.clone())
+    let by_folded = exg_unique_folded(guides, folded.clone())
+    if by_folded is .Some(g) { return .Some(g) }
+    exg_unique_tail(guides, folded)
+}

@@ -1,0 +1,866 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.model
+
+pub const IDENTITY: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+@derive(Copy)
+pub struct UvTransform {
+    pub offset: [f32; 2]
+    pub rotation: f32
+    pub scale: [f32; 2]
+}
+
+pub fn UvTransform.identity() -> UvTransform {
+    UvTransform {
+        offset: [0.0f32, 0.0f32],
+        rotation: 0.0f32,
+        scale: [1.0f32, 1.0f32]
+    }
+}
+
+pub struct Material {
+    pub name: str
+    pub base_color: [f32; 4]
+    pub vertex_color: Option<str>
+    pub metallic: f32
+    pub roughness: f32
+    pub emissive: [f32; 3]
+    pub texture: Option<u64>
+    pub alpha_texture: bool
+    pub metallic_roughness_texture: Option<u64>
+    pub roughness_texture: Option<u64>
+    pub metallic_texture: Option<u64>
+    pub bump_texture: Option<u64>
+    pub alpha_map_texture: Option<u64>
+    pub normal_texture: Option<u64>
+    pub normal_scale: f32
+    pub occlusion_texture: Option<u64>
+    pub occlusion_strength: f32
+    pub emissive_texture: Option<u64>
+    pub alpha_mode: str
+    pub alpha_cutoff: f32
+    pub double_sided: bool
+    pub uv_transforms: std.BTreeMap<str, UvTransform>
+    pub tex_coords: std.BTreeMap<str, u32>
+    pub unlit: bool
+    pub ior: Option<f32>
+    pub clearcoat_factor: Option<f32>
+    pub clearcoat_roughness: Option<f32>
+    pub clearcoat_texture: Option<u64>
+    pub clearcoat_roughness_texture: Option<u64>
+    pub clearcoat_normal_texture: Option<u64>
+    pub transmission_factor: Option<f32>
+    pub transmission_texture: Option<u64>
+    pub sheen_color: Option<[f32; 3]>
+    pub sheen_roughness: Option<f32>
+    pub sheen_color_texture: Option<u64>
+    pub sheen_roughness_texture: Option<u64>
+    pub specular_factor: Option<f32>
+    pub specular_color: Option<[f32; 3]>
+    pub specular_texture: Option<u64>
+    pub specular_color_texture: Option<u64>
+    pub volume_thickness: Option<f32>
+    pub volume_attenuation_distance: Option<f32>
+    pub volume_attenuation_color: Option<[f32; 3]>
+    pub anisotropy_strength: Option<f32>
+    pub anisotropy_rotation: Option<f32>
+    pub iridescence_factor: Option<f32>
+    pub iridescence_ior: Option<f32>
+    pub iridescence_thickness_min: Option<f32>
+    pub iridescence_thickness_max: Option<f32>
+    pub dispersion: Option<f32>
+}
+
+pub fn Material.default_mat(name: str) -> Material {
+    Material {
+        name: name.clone(),
+        base_color: [0.8f32, 0.8f32, 0.8f32, 1.0f32],
+        vertex_color: .None,
+        metallic: 0.0f32,
+        roughness: 0.5f32,
+        emissive: [0.0f32, 0.0f32, 0.0f32],
+        texture: .None,
+        alpha_texture: false,
+        metallic_roughness_texture: .None,
+        roughness_texture: .None,
+        metallic_texture: .None,
+        bump_texture: .None,
+        alpha_map_texture: .None,
+        normal_texture: .None,
+        normal_scale: 1.0f32,
+        occlusion_texture: .None,
+        occlusion_strength: 1.0f32,
+        emissive_texture: .None,
+        alpha_mode: "OPAQUE",
+        alpha_cutoff: 0.5f32,
+        double_sided: true,
+        uv_transforms: std.BTreeMap.new<str, UvTransform>(),
+        tex_coords: std.BTreeMap.new<str, u32>(),
+        unlit: false,
+        ior: .None,
+        clearcoat_factor: .None,
+        clearcoat_roughness: .None,
+        clearcoat_texture: .None,
+        clearcoat_roughness_texture: .None,
+        clearcoat_normal_texture: .None,
+        transmission_factor: .None,
+        transmission_texture: .None,
+        sheen_color: .None,
+        sheen_roughness: .None,
+        sheen_color_texture: .None,
+        sheen_roughness_texture: .None,
+        specular_factor: .None,
+        specular_color: .None,
+        specular_texture: .None,
+        specular_color_texture: .None,
+        volume_thickness: .None,
+        volume_attenuation_distance: .None,
+        volume_attenuation_color: .None,
+        anisotropy_strength: .None,
+        anisotropy_rotation: .None,
+        iridescence_factor: .None,
+        iridescence_ior: .None,
+        iridescence_thickness_min: .None,
+        iridescence_thickness_max: .None,
+        dispersion: .None
+    }
+}
+
+pub fn Material.images(m: Material) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    push_opt_u64(mut out, m.texture)
+    push_opt_u64(mut out, m.metallic_roughness_texture)
+    push_opt_u64(mut out, m.roughness_texture)
+    push_opt_u64(mut out, m.metallic_texture)
+    push_opt_u64(mut out, m.bump_texture)
+    push_opt_u64(mut out, m.alpha_map_texture)
+    push_opt_u64(mut out, m.normal_texture)
+    push_opt_u64(mut out, m.occlusion_texture)
+    push_opt_u64(mut out, m.emissive_texture)
+    push_opt_u64(mut out, m.clearcoat_texture)
+    push_opt_u64(mut out, m.clearcoat_roughness_texture)
+    push_opt_u64(mut out, m.clearcoat_normal_texture)
+    push_opt_u64(mut out, m.transmission_texture)
+    push_opt_u64(mut out, m.sheen_color_texture)
+    push_opt_u64(mut out, m.sheen_roughness_texture)
+    push_opt_u64(mut out, m.specular_texture)
+    push_opt_u64(mut out, m.specular_color_texture)
+    out
+}
+
+pub struct Texture {
+    pub name: str
+    pub bytes: Vec<u8>
+}
+
+pub struct MorphTarget {
+    pub name: str
+    pub deltas: Vec<[f32; 3]>
+    pub default_weight: f32
+}
+
+pub struct Mesh {
+    pub name: str
+    pub transform: [f32; 12]
+    pub positions: Vec<[f32; 3]>
+    pub edges: Vec<[u32; 2]>
+    pub face_offsets: Vec<u32>
+    pub corners: Vec<u32>
+    pub normals: Vec<[f32; 3]>
+    pub uvs: Vec<[f32; 2]>
+    pub extra_uvs: Vec<(str, Vec<[f32; 2]>)>
+    pub colors: Vec<(str, Vec<[f32; 4]>)>
+    pub custom_attrs: Vec<(str, u64, Vec<f32>)>
+    pub face_slots: Vec<u32>
+    pub slots: Vec<Option<u64>>
+    pub skin: Option<u64>
+    pub weights: Vec<Vec<(u32, f32)>>
+    pub morph_targets: Vec<MorphTarget>
+    pub variant_materials: Vec<(str, Vec<Option<u64>>)>
+}
+
+pub fn Mesh.new(name: str) -> Mesh {
+    Mesh {
+        name: name.clone(),
+        transform: IDENTITY,
+        positions: Vec.new<[f32; 3]>(),
+        edges: Vec.new<[u32; 2]>(),
+        face_offsets: Vec.new<u32>(),
+        corners: Vec.new<u32>(),
+        normals: Vec.new<[f32; 3]>(),
+        uvs: Vec.new<[f32; 2]>(),
+        extra_uvs: Vec.new<(str, Vec<[f32; 2]>)>(),
+        colors: Vec.new<(str, Vec<[f32; 4]>)>(),
+        custom_attrs: Vec.new<(str, u64, Vec<f32>)>(),
+        face_slots: Vec.new<u32>(),
+        slots: Vec.new<Option<u64>>(),
+        skin: .None,
+        weights: Vec.new<Vec<(u32, f32)>>(),
+        morph_targets: Vec.new<MorphTarget>(),
+        variant_materials: Vec.new<(str, Vec<Option<u64>>)>()
+    }
+}
+
+pub fn Mesh.face_count(m: Mesh) -> u64 {
+    std.u64.saturating_sub(m.face_offsets.len(), 1u64)
+}
+
+pub fn Mesh.slot_of(m: Mesh, face: u64) -> u32 {
+    if face < m.face_slots.len() {
+        m.face_slots[face]
+    } else {
+        0u32
+    }
+}
+
+pub fn Mesh.triangle_count(m: Mesh) -> u64 {
+    let total = 0u64
+    if m.face_offsets.len() >= 2u64 {
+        let n = m.face_offsets.len() - 1u64
+        for i in 0..n {
+            let a = m.face_offsets[i].to_u64()
+            let b = m.face_offsets[i + 1u64].to_u64()
+            let len = std.u64.saturating_sub(b, a)
+            let tris = std.u64.saturating_sub(len, 2u64)
+            total = std.u64.saturating_add(total, tris)
+        }
+    }
+    total
+}
+
+pub fn Mesh.push_face(mut m: Mesh, corners: [u32]) {
+    if m.face_offsets.is_empty() {
+        m.face_offsets.push(0u32)
+    }
+    for c in corners {
+        m.corners.push(c)
+    }
+    m.face_offsets.push(m.corners.len().to_u32())
+}
+
+pub fn Mesh.matrix(m: Mesh) -> ba_commands.math.Mat4 {
+    ba_commands.assets.model.matrix(m.transform)
+}
+
+pub fn Mesh.set_matrix(mut m: Mesh, mat: ba_commands.math.Mat4) {
+    m.transform = ba_commands.assets.model.rows(mat)
+}
+
+pub fn Mesh.bake(mut m: Mesh) {
+    let same = true
+    for i in 0..12u64 {
+        if m.transform[i] != IDENTITY[i] {
+            same = false
+            break
+        }
+    }
+    if same {
+        return
+    }
+    let mat = m.matrix()
+    m.apply(mat)
+    m.transform = IDENTITY
+}
+
+pub fn Mesh.apply(mut m: Mesh, mat: ba_commands.math.Mat4) {
+    for i in 0..m.positions.len() {
+        let p = ba_commands.math.Vec3.from_f32(m.positions[i])
+        let q = ba_commands.math.Mat4.transform_point(mat, p)
+        m.positions[i] = ba_commands.math.Vec3.to_f32(q)
+    }
+    for ti in 0..m.morph_targets.len() {
+        for di in 0..m.morph_targets[ti].deltas.len() {
+            let d = ba_commands.math.Vec3.from_f32(m.morph_targets[ti].deltas[di])
+            let q = ba_commands.math.Mat4.transform_vec(mat, d)
+            m.morph_targets[ti].deltas[di] = ba_commands.math.Vec3.to_f32(q)
+        }
+    }
+    let linear = ba_commands.math.Mat4.upper3(mat)
+    let det = ba_commands.math.Mat3.det(linear)
+    if !m.normals.is_empty() {
+        let cols = ba_commands.math.Mat3.to_cols(linear)
+        let x = ba_commands.math.Vec3.new(cols[0], cols[1], cols[2])
+        let y = ba_commands.math.Vec3.new(cols[3], cols[4], cols[5])
+        let z = ba_commands.math.Vec3.new(cols[6], cols[7], cols[8])
+        let sign = if det < 0.0f64 { -1.0f64 } else { 1.0f64 }
+        let c0 = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.cross(y, z), sign)
+        let c1 = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.cross(z, x), sign)
+        let c2 = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.cross(x, y), sign)
+        let cof = ba_commands.math.Mat3.from_cols(c0, c1, c2)
+        for ni in 0..m.normals.len() {
+            let nv = ba_commands.math.Vec3.from_f32(m.normals[ni])
+            let tn = ba_commands.math.Mat3.mul_vec(cof, nv)
+            let nn = ba_commands.math.Vec3.norm_or(tn, ba_commands.math.Vec3.zero())
+            m.normals[ni] = ba_commands.math.Vec3.to_f32(nn)
+        }
+    }
+    if det < 0.0f64 {
+        let face_count = m.face_count()
+        for fi in 0..face_count {
+            let start = m.face_offsets[fi].to_u64() + 1u64
+            let end = m.face_offsets[fi + 1u64].to_u64()
+            if start < end {
+                reverse_u32(mut m.corners, start, end)
+                if !m.normals.is_empty() {
+                    reverse_f32_3(mut m.normals, start, end)
+                }
+                if !m.uvs.is_empty() {
+                    reverse_f32_2(mut m.uvs, start, end)
+                }
+                let corner_len = m.corners.len()
+                for ei in 0..m.extra_uvs.len() {
+                    if m.extra_uvs[ei].1.len() == corner_len {
+                        reverse_f32_2(mut m.extra_uvs[ei].1, start, end)
+                    }
+                }
+                for ci in 0..m.colors.len() {
+                    if m.colors[ci].1.len() == corner_len {
+                        reverse_f32_4(mut m.colors[ci].1, start, end)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn Mesh.face_normal(m: Mesh, start: u64, end: u64) -> ba_commands.math.Vec3 {
+    let ring_len = std.u64.saturating_sub(end, start)
+    if ring_len == 0u64 {
+        return ba_commands.math.Vec3.zero()
+    }
+    let nx = 0.0f64
+    let ny = 0.0f64
+    let nz = 0.0f64
+    for i in 0..ring_len {
+        let a_idx = m.corners[start + i].to_u64()
+        let b_idx = m.corners[start + ((i + 1u64) % ring_len)].to_u64()
+        let a = m.positions[a_idx]
+        let b = m.positions[b_idx]
+        let ax = a[0].to_f64()
+        let ay = a[1].to_f64()
+        let az = a[2].to_f64()
+        let bx = b[0].to_f64()
+        let by = b[1].to_f64()
+        let bz = b[2].to_f64()
+        nx = nx + (ay - by) * (az + bz)
+        ny = ny + (az - bz) * (ax + bx)
+        nz = nz + (ax - bx) * (ay + by)
+    }
+    let n = ba_commands.math.Vec3.new(nx, ny, nz)
+    ba_commands.math.Vec3.norm_or(n, ba_commands.math.Vec3.zero())
+}
+
+pub fn Mesh.face_normal_at(m: Mesh, face: u64) -> ba_commands.math.Vec3 {
+    if m.face_offsets.len() < 2u64 {
+        return ba_commands.math.Vec3.zero()
+    }
+    if face + 1u64 >= m.face_offsets.len() {
+        return ba_commands.math.Vec3.zero()
+    }
+    let start = m.face_offsets[face].to_u64()
+    let end = m.face_offsets[face + 1u64].to_u64()
+    m.face_normal(start, end)
+}
+
+
+pub fn Mesh.weld(mut m: Mesh) -> Result<(), str> {
+    let seen = std.BTreeMap.new<(u32, u32, u32, u64), u64>()
+    let positions = Vec.with_capacity<[f32; 3]>(m.positions.len())
+    let has_weights = m.weights.len() == m.positions.len()
+    let remap = Vec.with_capacity<u64>(m.positions.len())
+    for idx in 0..m.positions.len() {
+        let p = m.positions[idx]
+        let px: u32 = if p[0] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[0]) }
+        let py: u32 = if p[1] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[1]) }
+        let pz: u32 = if p[2] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[2]) }
+        let wk: u64 = if has_weights {
+            let acc = 0u64
+            let wlist = m.weights[idx]
+            for wi in 0..wlist.len() {
+                acc = acc + (wlist[wi].0.to_u64() * 1000003u64) + (std.f32.round(wlist[wi].1 * 10000.0f32).to_u64() * 7u64)
+            }
+            acc
+        } else {
+            0u64
+        }
+        let key = (px, py, pz, wk)
+        match seen.get_cloned(key) {
+            .Some(dst) => remap.push(dst),
+            .None => {
+                let dst = positions.len()
+                positions.push(p)
+                seen.insert(key, dst)
+                remap.push(dst)
+            }
+        }
+    }
+    let new_len = positions.len()
+    if has_weights {
+        let weights = Vec.new<Vec<(u32, f32)>>()
+        for i in 0..new_len {
+            weights.push(Vec.new<(u32, f32)>())
+        }
+        let done = Vec.filled<bool>(new_len, false)
+        for old in 0..m.weights.len() {
+            let dst = remap[old]
+            if dst < new_len && !done[dst] {
+                done[dst] = true
+                weights[dst] = m.weights[old].clone()
+            }
+        }
+        m.weights = weights
+    }
+    for ti in 0..m.morph_targets.len() {
+        let dlen = m.morph_targets[ti].deltas.len()
+        if dlen == remap.len() {
+            let deltas = Vec.new<[f32; 3]>()
+            let filled = Vec.new<bool>()
+            for i in 0..new_len {
+                deltas.push([0.0f32, 0.0f32, 0.0f32])
+                filled.push(false)
+            }
+            for old in 0..dlen {
+                let dst = remap[old]
+                if dst < new_len && !filled[dst] {
+                    deltas[dst] = m.morph_targets[ti].deltas[old]
+                    filled[dst] = true
+                }
+            }
+            m.morph_targets[ti].deltas = deltas
+        }
+    }
+    m.positions = positions
+    for i in 0..m.corners.len() {
+        let old = m.corners[i].to_u64()
+        if old < remap.len() {
+            m.corners[i] = remap[old].to_u32()
+        }
+    }
+    for i in 0..m.edges.len() {
+        let a = m.edges[i][0].to_u64()
+        let b = m.edges[i][1].to_u64()
+        if a < remap.len() && b < remap.len() {
+            m.edges[i] = [remap[a].to_u32(), remap[b].to_u32()]
+        }
+    }
+    .Ok(())
+}
+
+pub fn Mesh.sanitize(mut m: Mesh) -> Result<u64, str> {
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .Err("mesh '${m.name}' has a non-finite position")
+        }
+    }
+    for i in 0..12u64 {
+        if !std.f32.is_finite(m.transform[i]) {
+            return .Err("mesh '${m.name}' has a non-finite transform")
+        }
+    }
+    for i in 0..m.normals.len() {
+        let n = m.normals[i]
+        if !std.f32.is_finite(n[0]) || !std.f32.is_finite(n[1]) || !std.f32.is_finite(n[2]) {
+            return .Err("mesh '${m.name}' has a non-finite normal")
+        }
+    }
+    if m.slots.is_empty() {
+        m.face_slots.clear()
+    } else {
+        for i in 0..m.face_slots.len() {
+            let slot = m.face_slots[i].to_u64()
+            if slot >= m.slots.len() {
+                return .Err("mesh '${m.name}' uses material slot ${slot} of ${m.slots.len()}")
+            }
+        }
+    }
+    for i in 0..m.normals.len() {
+        let nv = ba_commands.math.Vec3.from_f32(m.normals[i])
+        let nn = ba_commands.math.Vec3.norm_or(nv, ba_commands.math.Vec3.zero())
+        m.normals[i] = ba_commands.math.Vec3.to_f32(nn)
+    }
+    if m.face_offsets.is_empty() && !m.corners.is_empty() {
+        return .Err("mesh '${m.name}' has corners without faces")
+    }
+    if !m.face_offsets.is_empty() {
+        if m.face_offsets[0] != 0u32 {
+            return .Err("mesh '${m.name}' has invalid face offsets")
+        }
+        for i in 0..(m.face_offsets.len() - 1u64) {
+            if m.face_offsets[i + 1u64] < m.face_offsets[i] {
+                return .Err("mesh '${m.name}' has invalid face offsets")
+            }
+        }
+        if m.face_offsets[m.face_offsets.len() - 1u64].to_u64() != m.corners.len() {
+            return .Err("mesh '${m.name}' has invalid face offsets")
+        }
+    }
+    for i in 0..m.corners.len() {
+        if m.corners[i].to_u64() >= m.positions.len() {
+            return .Err("mesh '${m.name}' indexes a vertex it has not got")
+        }
+    }
+    if m.normals.len() != 0u64 && m.normals.len() != m.corners.len() {
+        return .Err("mesh '${m.name}' has ${m.normals.len()} normals for ${m.corners.len()} corners")
+    }
+    if m.uvs.len() != 0u64 && m.uvs.len() != m.corners.len() {
+        return .Err("mesh '${m.name}' has ${m.uvs.len()} UVs for ${m.corners.len()} corners")
+    }
+    if !m.face_slots.is_empty() && m.face_slots.len() != m.face_count() {
+        return .Err("mesh '${m.name}' has material indices for another face count")
+    }
+    for i in 0..m.uvs.len() {
+        let uv = m.uvs[i]
+        if !std.f32.is_finite(uv[0]) || !std.f32.is_finite(uv[1]) {
+            return .Err("mesh '${m.name}' has a non-finite UV")
+        }
+    }
+    let kept = Mesh.new(m.name)
+    let dropped = 0u64
+    let face_count = m.face_count()
+    for fi in 0..face_count {
+        let start = m.face_offsets[fi].to_u64()
+        let end = m.face_offsets[fi + 1u64].to_u64()
+        let ring_len = std.u64.saturating_sub(end, start)
+        let distinct = false
+        if ring_len >= 3u64 {
+            if ring_len > 32u64 {
+                let seen = std.BTreeMap.new<u32, u8>()
+                let unique = true
+                for ri in 0..ring_len {
+                    let v = m.corners[start + ri]
+                    if seen.contains(v) {
+                        unique = false
+                        break
+                    }
+                    seen.insert(v, 1u8)
+                }
+                distinct = unique
+            } else {
+                let unique = true
+                for i in 0..ring_len {
+                    let vi = m.corners[start + i]
+                    for j in 0..i {
+                        if m.corners[start + j] == vi {
+                            unique = false
+                            break
+                        }
+                    }
+                    if !unique {
+                        break
+                    }
+                }
+                distinct = unique
+            }
+        }
+        if distinct {
+            let cs = m.corners.view_of()
+            kept.push_face(cs[start..end])
+            if !m.normals.is_empty() {
+                for k in start..end {
+                    kept.normals.push(m.normals[k])
+                }
+            }
+            if !m.uvs.is_empty() {
+                for k in start..end {
+                    kept.uvs.push(m.uvs[k])
+                }
+            }
+            if !m.face_slots.is_empty() {
+                kept.face_slots.push(m.face_slots[fi])
+            }
+        } else {
+            dropped = std.u64.saturating_add(dropped, 1u64)
+        }
+    }
+    kept.transform = m.transform
+    kept.positions = std.mem.take(mut m.positions)
+    kept.edges = std.mem.take(mut m.edges)
+    kept.slots = std.mem.take(mut m.slots)
+    kept.skin = m.skin
+    kept.weights = std.mem.take(mut m.weights)
+    kept.morph_targets = std.mem.take(mut m.morph_targets)
+    kept.variant_materials = std.mem.take(mut m.variant_materials)
+    if dropped == 0u64 {
+        kept.extra_uvs = std.mem.take(mut m.extra_uvs)
+        kept.colors = std.mem.take(mut m.colors)
+        kept.custom_attrs = std.mem.take(mut m.custom_attrs)
+    }
+    m = kept
+    .Ok(dropped)
+}
+
+@derive(Copy)
+pub enum Projection {
+    Perspective { yfov: f32 }
+    Orthographic { xmag: f32, ymag: f32 }
+}
+
+pub struct Camera {
+    pub name: str
+    pub transform: [f32; 12]
+    pub projection: Projection
+    pub near: f32
+    pub far: Option<f32>
+}
+
+@derive(Copy)
+pub enum LightKind {
+    Point
+    Sun
+    Spot { inner: f32, outer: f32 }
+    Area
+}
+
+pub struct Light {
+    pub name: str
+    pub transform: [f32; 12]
+    pub kind: LightKind
+    pub color: [f32; 3]
+    pub intensity: f32
+    pub range: Option<f32>
+}
+
+pub struct Joint {
+    pub name: str
+    pub head: [f32; 3]
+    pub tail: [f32; 3]
+    pub parent: Option<u64>
+    pub axes: Option<[f32; 4]>
+}
+
+pub struct Skin {
+    pub name: str
+    pub joints: Vec<Joint>
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Target {
+    Mesh { index: u64 }
+    Camera { index: u64 }
+    Light { index: u64 }
+}
+
+pub struct Motion {
+    pub animation: u64
+    pub target: Target
+    pub first_frame: i32
+    pub transforms: Vec<[f32; 12]>
+}
+
+pub struct BoneMotion {
+    pub animation: u64
+    pub skin: u64
+    pub joint: u64
+    pub first_frame: i32
+    pub transforms: Vec<[f32; 12]>
+}
+
+pub struct MorphMotion {
+    pub animation: u64
+    pub mesh: u64
+    pub target: u64
+    pub first_frame: i32
+    pub weights: Vec<f32>
+}
+
+pub struct Model {
+    pub meshes: Vec<Mesh>
+    pub cameras: Vec<Camera>
+    pub lights: Vec<Light>
+    pub skins: Vec<Skin>
+    pub animations: Vec<str>
+    pub motions: Vec<Motion>
+    pub bone_motions: Vec<BoneMotion>
+    pub morph_motions: Vec<MorphMotion>
+    pub variants: Vec<str>
+    pub materials: Vec<Material>
+    pub textures: Vec<Texture>
+    pub warnings: Vec<str>
+    pub by_name: std.BTreeMap<str, u64>
+}
+
+pub fn Model.new() -> Model {
+    Model {
+        meshes: Vec.new<Mesh>(),
+        cameras: Vec.new<Camera>(),
+        lights: Vec.new<Light>(),
+        skins: Vec.new<Skin>(),
+        animations: Vec.new<str>(),
+        motions: Vec.new<Motion>(),
+        bone_motions: Vec.new<BoneMotion>(),
+        morph_motions: Vec.new<MorphMotion>(),
+        variants: Vec.new<str>(),
+        materials: Vec.new<Material>(),
+        textures: Vec.new<Texture>(),
+        warnings: Vec.new<str>(),
+        by_name: std.BTreeMap.new<str, u64>()
+    }
+}
+
+pub fn Model.material(mut m: Model, name: str) -> u64 {
+    if m.by_name.len() != m.materials.len() {
+        m.by_name.clear()
+        for i in 0..m.materials.len() {
+            let mname = m.materials[i].name.clone()
+            if !m.by_name.contains(mname) {
+                m.by_name.insert(mname.clone(), i)
+            }
+        }
+    }
+    let existing: Option<u64> = m.by_name.get_cloned(name)
+    if existing is .Some(index) {
+        return index
+    }
+    m.materials.push(Material.default_mat(name))
+    let idx = std.u64.saturating_sub(m.materials.len(), 1u64)
+    m.by_name.insert(name.clone(), idx)
+    idx
+}
+
+pub fn Model.triangle_count(m: Model) -> u64 {
+    let total = 0u64
+    for i in 0..m.meshes.len() {
+        let tc = m.meshes[i].triangle_count()
+        total = std.u64.saturating_add(total, tc)
+    }
+    total
+}
+
+pub fn Model.vertex_count(m: Model) -> u64 {
+    let total = 0u64
+    for i in 0..m.meshes.len() {
+        let vc = m.meshes[i].positions.len()
+        total = std.u64.saturating_add(total, vc)
+    }
+    total
+}
+
+pub fn Model.sanitize(mut m: Model) -> Result<(), str> {
+    for mi in 0..m.materials.len() {
+        let imgs = m.materials[mi].images()
+        for ii in 0..imgs.len() {
+            if imgs[ii] >= m.textures.len() {
+                return .Err("material '${m.materials[mi].name}' names a texture the file has not got")
+            }
+        }
+    }
+    for mi in 0..m.meshes.len() {
+        let dropped = m.meshes[mi].sanitize()?
+        if dropped > 0u64 {
+            let mname = m.meshes[mi].name.clone()
+            m.warnings.push("${mname}: dropped ${dropped} face(s) with fewer than three distinct vertices")
+        }
+        let bad_slot: Option<u64> = .None
+        for si in 0..m.meshes[mi].slots.len() {
+            if m.meshes[mi].slots[si] is .Some(mat_idx) {
+                if mat_idx >= m.materials.len() {
+                    bad_slot = .Some(mat_idx)
+                    break
+                }
+            }
+        }
+        if bad_slot is .Some(slot) {
+            let mname = m.meshes[mi].name.clone()
+            return .Err("mesh '${mname}' names material ${slot}, which the file has not got")
+        }
+    }
+    .Ok(())
+}
+
+pub fn rows(m: ba_commands.math.Mat4) -> [f32; 12] {
+    let r = ba_commands.math.Mat4.to_rows_f32(m)
+    [
+        r[0], r[1], r[2], r[3],
+        r[4], r[5], r[6], r[7],
+        r[8], r[9], r[10], r[11]
+    ]
+}
+
+pub fn matrix(t: [f32; 12]) -> ba_commands.math.Mat4 {
+    ba_commands.math.Mat4.from_rows_f32([
+        t[0], t[1], t[2], t[3],
+        t[4], t[5], t[6], t[7],
+        t[8], t[9], t[10], t[11],
+        0.0f32, 0.0f32, 0.0f32, 1.0f32
+    ])
+}
+
+pub fn y_up_to_z_up() -> ba_commands.math.Mat4 {
+    ba_commands.math.Mat4.from_cols_f32([
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, -1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32
+    ])
+}
+
+pub fn z_up_to_y_up() -> ba_commands.math.Mat4 {
+    ba_commands.math.Mat4.transpose(ba_commands.assets.model.y_up_to_z_up())
+}
+
+priv fn push_opt_u64(mut v: Vec<u64>, o: Option<u64>) {
+    if o is .Some(x) {
+        v.push(x)
+    }
+}
+
+priv fn reverse_u32(mut v: Vec<u32>, start: u64, end: u64) {
+    let lo = start
+    let hi = end
+    while lo < hi {
+        hi = hi - 1u64
+        if lo == hi {
+            break
+        }
+        let tmp = v[lo]
+        v[lo] = v[hi]
+        v[hi] = tmp
+        lo = lo + 1u64
+    }
+}
+
+priv fn reverse_f32_2(mut v: Vec<[f32; 2]>, start: u64, end: u64) {
+    let lo = start
+    let hi = end
+    while lo < hi {
+        hi = hi - 1u64
+        if lo == hi {
+            break
+        }
+        let tmp = v[lo]
+        v[lo] = v[hi]
+        v[hi] = tmp
+        lo = lo + 1u64
+    }
+}
+
+priv fn reverse_f32_3(mut v: Vec<[f32; 3]>, start: u64, end: u64) {
+    let lo = start
+    let hi = end
+    while lo < hi {
+        hi = hi - 1u64
+        if lo == hi {
+            break
+        }
+        let tmp = v[lo]
+        v[lo] = v[hi]
+        v[hi] = tmp
+        lo = lo + 1u64
+    }
+}
+
+priv fn reverse_f32_4(mut v: Vec<[f32; 4]>, start: u64, end: u64) {
+    let lo = start
+    let hi = end
+    while lo < hi {
+        hi = hi - 1u64
+        if lo == hi {
+            break
+        }
+        let tmp = v[lo]
+        v[lo] = v[hi]
+        v[hi] = tmp
+        lo = lo + 1u64
+    }
+}

@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.xform
+
+// Rotation and matrix conventions shared by the transform key writers: row-major 4x4 world
+// matrices, quaternions in w, x, y, z order and Euler angles in Blender's six orders.
+
+priv fn v_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn v_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn v_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn v_len(a: [f64; 3]) -> f64 {
+    std.f64.sqrt(v_dot(a, a))
+}
+
+pub fn mat3_from_quat(q: [f64; 4]) -> [[f64; 3]; 3] {
+    let w: f64 = q[0]
+    let x: f64 = q[1]
+    let y: f64 = q[2]
+    let z: f64 = q[3]
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - w * z),
+            2.0 * (x * z + w * y),
+        ],
+        [
+            2.0 * (x * y + w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - w * x),
+        ],
+        [
+            2.0 * (x * z - w * y),
+            2.0 * (y * z + w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+priv fn quat_normalized(q: [f64; 4]) -> [f64; 4] {
+    let l: f64 = std.f64.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if l > 0.000000000001 {
+        [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+    } else {
+        [1.0, 0.0, 0.0, 0.0]
+    }
+}
+
+pub fn quat_from_mat3(m: [[f64; 3]; 3]) -> [f64; 4] {
+    let trace: f64 = m[0][0] + m[1][1] + m[2][2]
+    let q: [f64; 4] = if trace > 0.0 {
+        let s: f64 = std.f64.sqrt(trace + 1.0) * 2.0
+        [
+            0.25 * s,
+            (m[2][1] - m[1][2]) / s,
+            (m[0][2] - m[2][0]) / s,
+            (m[1][0] - m[0][1]) / s,
+        ]
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s: f64 = std.f64.sqrt(1.0 + m[0][0] - m[1][1] - m[2][2]) * 2.0
+        [
+            (m[2][1] - m[1][2]) / s,
+            0.25 * s,
+            (m[0][1] + m[1][0]) / s,
+            (m[0][2] + m[2][0]) / s,
+        ]
+    } else if m[1][1] > m[2][2] {
+        let s: f64 = std.f64.sqrt(1.0 + m[1][1] - m[0][0] - m[2][2]) * 2.0
+        [
+            (m[0][2] - m[2][0]) / s,
+            (m[0][1] + m[1][0]) / s,
+            0.25 * s,
+            (m[1][2] + m[2][1]) / s,
+        ]
+    } else {
+        let s: f64 = std.f64.sqrt(1.0 + m[2][2] - m[0][0] - m[1][1]) * 2.0
+        [
+            (m[1][0] - m[0][1]) / s,
+            (m[0][2] + m[2][0]) / s,
+            (m[1][2] + m[2][1]) / s,
+            0.25 * s,
+        ]
+    }
+    quat_normalized(q)
+}
+
+pub fn quat_normalize(mut q: [f64; 4]) {
+    let l: f64 = std.f64.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if l > 0.000000000001 {
+        q[0] = q[0] / l
+        q[1] = q[1] / l
+        q[2] = q[2] / l
+        q[3] = q[3] / l
+    } else {
+        q[0] = 1.0
+        q[1] = 0.0
+        q[2] = 0.0
+        q[3] = 0.0
+    }
+}
+
+pub fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
+}
+
+pub fn quat_conj(q: [f64; 4]) -> [f64; 4] {
+    [q[0], -q[1], -q[2], -q[3]]
+}
+
+priv fn rot_axis(axis: u8, angle: f64) -> [[f64; 3]; 3] {
+    let s: f64 = std.f64.sin(angle)
+    let c: f64 = std.f64.cos(angle)
+    if axis == 'X' {
+        [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+    } else if axis == 'Y' {
+        [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+    } else {
+        [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+    }
+}
+
+priv fn mat3_cell(a: [[f64; 3]; 3], b: [[f64; 3]; 3], r: u64, c: u64) -> f64 {
+    a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c]
+}
+
+priv fn mat3_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    [
+        [mat3_cell(a, b, 0u64, 0u64), mat3_cell(a, b, 0u64, 1u64), mat3_cell(a, b, 0u64, 2u64)],
+        [mat3_cell(a, b, 1u64, 0u64), mat3_cell(a, b, 1u64, 1u64), mat3_cell(a, b, 1u64, 2u64)],
+        [mat3_cell(a, b, 2u64, 0u64), mat3_cell(a, b, 2u64, 1u64), mat3_cell(a, b, 2u64, 2u64)],
+    ]
+}
+
+priv fn euler_axis_angle(e: [f64; 3], axis: u8) -> f64 {
+    if axis == 'X' {
+        e[0]
+    } else if axis == 'Y' {
+        e[1]
+    } else {
+        e[2]
+    }
+}
+
+pub fn euler_to_quat(e: [f64; 3], order: str) -> [f64; 4] {
+    let m0: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    // Blender applies the axes in string order: "XYZ" = Rz * Ry * Rx.
+    let axis0: u8 = order.byte(0u64)
+    let m1: [[f64; 3]; 3] = mat3_mul(rot_axis(axis0, euler_axis_angle(e, axis0)), m0)
+    let axis1: u8 = order.byte(1u64)
+    let m2: [[f64; 3]; 3] = mat3_mul(rot_axis(axis1, euler_axis_angle(e, axis1)), m1)
+    let axis2: u8 = order.byte(2u64)
+    let m3: [[f64; 3]; 3] = mat3_mul(rot_axis(axis2, euler_axis_angle(e, axis2)), m2)
+    quat_from_mat3(m3)
+}
+
+priv fn clamp_unit(v: f64) -> f64 {
+    std.f64.clamp(v, -1.0, 1.0)
+}
+
+// Inverse of `euler_to_quat`: Blender's order "ABC" is R = Rc * Rb * Ra.
+pub fn mat3_to_euler(m: [[f64; 3]; 3], order: str) -> [f64; 3] {
+    let m11: f64 = m[0][0]
+    let m12: f64 = m[0][1]
+    let m13: f64 = m[0][2]
+    let m21: f64 = m[1][0]
+    let m22: f64 = m[1][1]
+    let m23: f64 = m[1][2]
+    let m31: f64 = m[2][0]
+    let m32: f64 = m[2][1]
+    let m33: f64 = m[2][2]
+    if order == "YZX" {
+        let z: f64 = std.f64.asin(clamp_unit(-m12))
+        if std.f64.abs(m12) < 0.9999999 {
+            [std.f64.atan2(m32, m22), std.f64.atan2(m13, m11), z]
+        } else {
+            [0.0, std.f64.atan2(-m31, m33), z]
+        }
+    } else if order == "ZXY" {
+        let x: f64 = std.f64.asin(clamp_unit(-m23))
+        if std.f64.abs(m23) < 0.9999999 {
+            [x, std.f64.atan2(m13, m33), std.f64.atan2(m21, m22)]
+        } else {
+            [x, std.f64.atan2(-m31, m11), 0.0]
+        }
+    } else if order == "XZY" {
+        let z: f64 = std.f64.asin(clamp_unit(m21))
+        if std.f64.abs(m21) < 0.9999999 {
+            [std.f64.atan2(-m23, m22), std.f64.atan2(-m31, m11), z]
+        } else {
+            [0.0, std.f64.atan2(m13, m33), z]
+        }
+    } else if order == "YXZ" {
+        let x: f64 = std.f64.asin(clamp_unit(m32))
+        if std.f64.abs(m32) < 0.9999999 {
+            [x, std.f64.atan2(-m31, m33), std.f64.atan2(-m12, m22)]
+        } else {
+            [x, 0.0, std.f64.atan2(m21, m11)]
+        }
+    } else if order == "ZYX" {
+        let y: f64 = std.f64.asin(clamp_unit(m13))
+        if std.f64.abs(m13) < 0.9999999 {
+            [std.f64.atan2(-m23, m33), y, std.f64.atan2(-m12, m11)]
+        } else {
+            [std.f64.atan2(m32, m22), y, 0.0]
+        }
+    } else {
+        // "XYZ": R = Rz * Ry * Rx.
+        let y: f64 = std.f64.asin(clamp_unit(-m31))
+        if std.f64.abs(m31) < 0.9999999 {
+            [std.f64.atan2(m32, m33), y, std.f64.atan2(m21, m11)]
+        } else {
+            [std.f64.atan2(-m23, m22), y, 0.0]
+        }
+    }
+}
+
+priv fn mat3_from_cols(x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> [[f64; 3]; 3] {
+    [
+        [x[0], y[0], z[0]],
+        [x[1], y[1], z[1]],
+        [x[2], y[2], z[2]],
+    ]
+}
+
+pub fn decompose(m: [[f64; 4]; 4]) -> ([f64; 3], [f64; 4], [f64; 3]) {
+    let t: [f64; 3] = [m[0][3], m[1][3], m[2][3]]
+    let c0_init: [f64; 3] = [m[0][0], m[1][0], m[2][0]]
+    let c1_init: [f64; 3] = [m[0][1], m[1][1], m[2][1]]
+    let c2: [f64; 3] = [m[0][2], m[1][2], m[2][2]]
+    let len0: f64 = v_len(c0_init)
+    let len1: f64 = v_len(c1_init)
+    let len2: f64 = v_len(c2)
+    let det: f64 = v_dot(c0_init, v_cross(c1_init, c2))
+    let s0: f64 = if det < 0.0 {
+        -len0
+    } else {
+        len0
+    }
+    let c0_signed: [f64; 3] = if det < 0.0 {
+        v_scale(c0_init, -1.0)
+    } else {
+        c0_init
+    }
+    let c0n: [f64; 3] = if s0 == 0.0 {
+        [1.0, 0.0, 0.0]
+    } else {
+        v_scale(c0_signed, 1.0 / std.f64.abs(s0))
+    }
+    let c1n: [f64; 3] = if len1 == 0.0 {
+        [0.0, 1.0, 0.0]
+    } else {
+        v_scale(c1_init, 1.0 / len1)
+    }
+    let c2n: [f64; 3] = if len2 == 0.0 {
+        v_cross(c0n, c1n)
+    } else {
+        v_scale(c2, 1.0 / len2)
+    }
+    let q: [f64; 4] = quat_from_mat3(mat3_from_cols(c0n, c1n, c2n))
+    let s: [f64; 3] = [s0, len1, len2]
+    (t, q, s)
+}
+
+priv fn order_axis_idx(order: str, position: u64) -> u64 {
+    if position >= 3u64 {
+        2u64
+    } else {
+        let b: u8 = order.byte(position)
+        if b == 'X' {
+            0u64
+        } else if b == 'Y' {
+            1u64
+        } else {
+            2u64
+        }
+    }
+}
+
+priv fn wind_scalar(v: f64, prev: f64) -> f64 {
+    let out: f64 = v
+    while out - prev > std.f64.PI {
+        out = out - std.f64.TAU
+    }
+    while prev - out > std.f64.PI {
+        out = out + std.f64.TAU
+    }
+    out
+}
+
+priv fn wind_euler(e: [f64; 3], prev: [f64; 3]) -> [f64; 3] {
+    [
+        wind_scalar(e[0], prev[0]),
+        wind_scalar(e[1], prev[1]),
+        wind_scalar(e[2], prev[2]),
+    ]
+}
+
+priv fn euler_distance(e: [f64; 3], prev: [f64; 3]) -> f64 {
+    std.f64.abs(e[0] - prev[0]) + std.f64.abs(e[1] - prev[1]) + std.f64.abs(e[2] - prev[2])
+}
+
+/// Euler angles of `q` in `order`, in the branch and winding nearest `prev`: of the two
+/// equivalent Euler solutions, each wound to within half a turn of `prev`, the closer one.
+/// Sampled rotations otherwise jump by a full turn or between the two solutions mid-curve
+/// (bpy: Matrix.to_euler(order, previous)).
+pub fn continuous_euler(q: [f64; 4], order: str, prev: Option<[f64; 3]>) -> [f64; 3] {
+    let first0: [f64; 3] = mat3_to_euler(mat3_from_quat(q), order)
+    let .Some(prev_v) = prev else { return first0 }
+    // Order "ABC" has a second solution A + pi, pi - B, C + pi in the axis slots of A, B, C.
+    let a0: u64 = order_axis_idx(order, 0u64)
+    let a1: u64 = order_axis_idx(order, 1u64)
+    let a2: u64 = order_axis_idx(order, 2u64)
+    let second0: [f64; 3] = first0
+    second0[a0] = first0[a0] + std.f64.PI
+    second0[a1] = std.f64.PI - first0[a1]
+    second0[a2] = first0[a2] + std.f64.PI
+    let first: [f64; 3] = wind_euler(first0, prev_v)
+    let second: [f64; 3] = wind_euler(second0, prev_v)
+    if euler_distance(second, prev_v) < euler_distance(first, prev_v) {
+        second
+    } else {
+        first
+    }
+}
+
+pub fn identity4() -> [[f64; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+priv fn mat4_cell(a: [[f64; 4]; 4], b: [[f64; 4]; 4], r: u64, c: u64) -> f64 {
+    a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + a[r][3] * b[3][c]
+}
+
+pub fn mat4_mul(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    [
+        [
+            mat4_cell(a, b, 0u64, 0u64),
+            mat4_cell(a, b, 0u64, 1u64),
+            mat4_cell(a, b, 0u64, 2u64),
+            mat4_cell(a, b, 0u64, 3u64),
+        ],
+        [
+            mat4_cell(a, b, 1u64, 0u64),
+            mat4_cell(a, b, 1u64, 1u64),
+            mat4_cell(a, b, 1u64, 2u64),
+            mat4_cell(a, b, 1u64, 3u64),
+        ],
+        [
+            mat4_cell(a, b, 2u64, 0u64),
+            mat4_cell(a, b, 2u64, 1u64),
+            mat4_cell(a, b, 2u64, 2u64),
+            mat4_cell(a, b, 2u64, 3u64),
+        ],
+        [
+            mat4_cell(a, b, 3u64, 0u64),
+            mat4_cell(a, b, 3u64, 1u64),
+            mat4_cell(a, b, 3u64, 2u64),
+            mat4_cell(a, b, 3u64, 3u64),
+        ],
+    ]
+}
+
+priv fn mat4_flatten(m: [[f64; 4]; 4]) -> [f64; 16] {
+    [
+        m[0][0], m[0][1], m[0][2], m[0][3],
+        m[1][0], m[1][1], m[1][2], m[1][3],
+        m[2][0], m[2][1], m[2][2], m[2][3],
+        m[3][0], m[3][1], m[3][2], m[3][3],
+    ]
+}
+
+priv fn mat4_unflatten(a: [f64; 16]) -> [[f64; 4]; 4] {
+    [
+        [a[0], a[1], a[2], a[3]],
+        [a[4], a[5], a[6], a[7]],
+        [a[8], a[9], a[10], a[11]],
+        [a[12], a[13], a[14], a[15]],
+    ]
+}
+
+/// Inverse of an affine or projective 4x4 matrix, `None` when it is singular.
+pub fn mat4_inv(m: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+    let flat: [f64; 16] = mat4_flatten(m)
+    let matrix: ba_commands.math.Mat4 = ba_commands.math.Mat4.from_rows_arr(flat)
+    let determinant: f64 = ba_commands.math.Mat4.det(matrix)
+    if !std.f64.is_finite(determinant) || std.f64.abs(determinant) < 0.000000000000000001 {
+        return .None
+    }
+    match ba_commands.math.Mat4.inv(matrix) {
+        .Some(inverse) => .Some(mat4_unflatten(ba_commands.math.Mat4.to_rows(inverse))),
+        .None => .None,
+    }
+}
+
+pub fn invert4(m: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+    mat4_inv(m)
+}
+
+pub fn mat4_from_math(matrix: ba_commands.math.Mat4) -> [[f64; 4]; 4] {
+    mat4_unflatten(ba_commands.math.Mat4.to_rows(matrix))
+}
+
+pub fn mat4_to_math(matrix: [[f64; 4]; 4]) -> ba_commands.math.Mat4 {
+    ba_commands.math.Mat4.from_rows_arr(mat4_flatten(matrix))
+}
+
+pub fn transform_vec4(m: [[f64; 4]; 4], v: [f64; 4]) -> [f64; 4] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2] + m[0][3] * v[3],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2] + m[1][3] * v[3],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2] + m[2][3] * v[3],
+        m[3][0] * v[0] + m[3][1] * v[1] + m[3][2] * v[2] + m[3][3] * v[3],
+    ]
+}
+
+pub fn transform_point(m: [[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
+    let x: f64 = m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3]
+    let y: f64 = m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3]
+    let z: f64 = m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3]
+    let w: f64 = m[3][0] * p[0] + m[3][1] * p[1] + m[3][2] * p[2] + m[3][3]
+    if w != 0.0 && w != 1.0 {
+        [x / w, y / w, z / w]
+    } else {
+        [x, y, z]
+    }
+}
+
+pub fn transform_dir(m: [[f64; 4]; 4], d: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * d[0] + m[0][1] * d[1] + m[0][2] * d[2],
+        m[1][0] * d[0] + m[1][1] * d[1] + m[1][2] * d[2],
+        m[2][0] * d[0] + m[2][1] * d[1] + m[2][2] * d[2],
+    ]
+}

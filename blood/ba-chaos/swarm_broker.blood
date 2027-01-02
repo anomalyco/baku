@@ -1,0 +1,910 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// G4 (nonblocking_status_storm), G5 (short_job_upload_eta_guard),
+// G6 (runpod_region_and_volume_wiring) and G9 (lan_peer_cloud_broker)
+// ported from crates/ba-chaos/src/scenarios/swarm_cloud.rs lines 3166-4246.
+
+priv fn swb_join_strs(xs: [str], sep: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(xs[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn swb_repeat(text: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < n {
+        out.push(text)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn swb_ascii_upper(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_char(std.text.Char((b - 32u8).to_u32()))
+        } else {
+            out.push_char(std.text.Char(b.to_u32()))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn strip_cloud_api_keys(mut spec: CmdSpec) needs { std.sys.Env } {
+    for pair in std.sys.Env.vars() {
+        let key = swb_ascii_upper(pair.0)
+        if std.text.starts_with(key, "BAKU_") && std.text.ends_with(key, "_API_KEY") {
+            spec.env_unset.push(pair.0.clone())
+        }
+    }
+    let kept = Vec.new<(str, str)>()
+    for kv in spec.env_set {
+        let key = swb_ascii_upper(kv.0)
+        if !(std.text.starts_with(key, "BAKU_") && std.text.ends_with(key, "_API_KEY")) {
+            kept.push((kv.0.clone(), kv.1.clone()))
+        }
+    }
+    spec.env_set = kept
+}
+
+pub fn find_secret_leaks(root: str, needles: [str]) -> Vec<str> needs { std.sys.Fs } fails { ChaosError } {
+    let hits = Vec.new<str>()
+    let stack = Vec.new<str>()
+    stack.push(root.clone())
+    while stack.len() > 0u64 {
+        let top = match stack.try_pop() {
+            .Some(d) => d,
+            .None => break
+        }
+        let entries_res: Result<Vec<std.sys.DirEntry>, ChaosError> = try fs_list(top)
+        let entries = match entries_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                if e.io_kind is .NotFound {
+                    continue
+                }
+                fail e
+            }
+        }
+        for entry in entries {
+            let path = path_join(top, entry.name.clone())
+            if fs_is_symlink(path.clone()) {
+                continue
+            }
+            if fs_is_dir(path.clone()) {
+                stack.push(path)
+            } else if fs_is_file(path.clone()) {
+                let data_res: Result<Vec<u8>, ChaosError> = try fs_read(path.clone())
+                let data = match data_res {
+                    .Ok(v) => v,
+                    .Err(_) => continue
+                }
+                let hit = false
+                for n in needles {
+                    if n.len() > 0u64 {
+                        let nb = std.bytes.of_str(n)
+                        if bytes_contains(data.view_of(), nb.view_of()) {
+                            hit = true
+                            break
+                        }
+                    }
+                }
+                if hit {
+                    hits.push(path)
+                }
+            }
+        }
+    }
+    sort_strings(mut hits)
+    hits
+}
+
+priv fn swb_json_str_ptr(v: std.json.Value, ptr: str) -> str {
+    match j_ptr(v, ptr) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s.clone(),
+            .None => ""
+        },
+        .None => ""
+    }
+}
+
+priv fn swb_req_u64_ptr(v: std.json.Value, ptr: str, what: str) -> u64 fails { ChaosError } {
+    match j_ptr(v, ptr) {
+        .Some(x) => match x.as_u64() {
+            .Some(n) => n,
+            .None => fail cerr("missing ${what}")
+        },
+        .None => fail cerr("missing ${what}")
+    }
+}
+
+priv fn swb_req_f64_ptr(v: std.json.Value, ptr: str, what: str) -> f64 fails { ChaosError } {
+    match j_ptr(v, ptr) {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => n,
+            .None => fail cerr("missing ${what}")
+        },
+        .None => fail cerr("missing ${what}")
+    }
+}
+
+priv fn swb_opt_f64_ptr(v: std.json.Value, ptr: str) -> f64 {
+    match j_ptr(v, ptr) {
+        .Some(x) => x.as_f64() ?? 0.0f64,
+        .None => 0.0f64
+    }
+}
+
+priv fn swb_reason_from_text(text: str) -> str {
+    let parsed_res: Result<std.json.Value, ChaosError> = try j_parse(std.text.trim(text))
+    match parsed_res {
+        .Ok(v) => swb_json_str_ptr(v, "/error/details/reason"),
+        .Err(_) => ""
+    }
+}
+
+priv fn swb_build_isolated_spec(program: str, base: str, rt: str, daemon_bin: str, extra_json: str) -> CmdSpec {
+    let spec = CmdSpec.new(program)
+    let parsed_res: Result<std.json.Value, ChaosError> = try j_parse(extra_json.clone())
+    match parsed_res {
+        .Ok(doc) => {
+            for k in j_keys(doc) {
+                if j_str_at(doc, k.clone()) is .Some(v) {
+                    spec.env_set.push((k.clone(), v.clone()))
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    spec.env_unset.push("BAKU_TOKEN")
+    spec.env_unset.push("BAKU_JOIN_TOKEN")
+    spec.env_unset.push("BAKU_FRAME_STORE")
+    spec.env_unset.push("BAKU_SOCKET")
+    spec.env_set.push(("HOME", base.clone()))
+    spec.env_set.push(("USERPROFILE", base.clone()))
+    spec.env_set.push(("XDG_CONFIG_HOME", base.clone()))
+    spec.env_set.push(("BAKU_CONFIG_DIR", path_join(base.clone(), "baku")))
+    spec.env_set.push(("XDG_CACHE_HOME", path_join(base.clone(), "cache")))
+    spec.env_set.push(("XDG_DATA_HOME", path_join(base.clone(), "data")))
+    spec.env_set.push(("XDG_RUNTIME_DIR", rt.clone()))
+    spec.env_set.push(("TMPDIR", path_join(base.clone(), "tmp")))
+    spec.env_set.push(("TMP", path_join(base.clone(), "tmp")))
+    spec.env_set.push(("TEMP", path_join(base.clone(), "tmp")))
+    spec.env_set.push(("BAKU_CONFIG", path_join2(base.clone(), "baku", "config.json")))
+    spec.env_set.push(("BAKU_RUNTIME_DIR", rt.clone()))
+    spec.env_set.push(("BAKU_STATE_DIR", path_join(base.clone(), "state")))
+    spec.env_set.push(("BAKU_FARM_ASSET_ROOT", path_join(base.clone(), "assets")))
+    spec.env_set.push(("BAKU_DAEMON_BIN", daemon_bin.clone()))
+    spec.stdin_mode = IO_NULL
+    spec
+}
+
+priv fn swb_status_worker(base: str, rt: str, ba_bin: str, daemon_bin: str, extra_json: str, session: str, per_worker: u64, deadline: u64) -> (Vec<f64>, u64, Vec<str>) needs { ChaosOs } {
+    let local_ms = Vec.new<f64>()
+    let local_running: u64 = 0u64
+    let local_errs = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < per_worker {
+        let spec = swb_build_isolated_spec(ba_bin, base, rt, daemon_bin, extra_json)
+        spec.args.push("--session")
+        spec.args.push(session.clone())
+        spec.args.push("status")
+        let t0 = now_mono_ns()
+        let res_res: Result<CmdResult, ChaosError> = try swm_run_cmd(spec, .None, deadline)
+        match res_res {
+            .Ok(res) => {
+                if res.success {
+                    let t1 = now_mono_ns()
+                    let dt = if t1 >= t0 { t1 - t0 } else { 0u64 }
+                    let ms = dt.to_f64() / 1000000.0f64
+                    local_ms.push(ms)
+                    let parsed_res: Result<std.json.Value, ChaosError> = try j_parse(res.stdout.clone())
+                    match parsed_res {
+                        .Ok(v) => {
+                            match j_str_at(v.clone(), "session_id") {
+                                .Some(sid) => {
+                                    if sid != session {
+                                        local_errs.push("wrong session_id")
+                                    }
+                                }
+                                .None => {
+                                    local_errs.push("missing session_id")
+                                }
+                            }
+                            if (j_u64_at(v.clone(), "entities") ?? 0u64) < 3u64 {
+                                local_errs.push("missing entities in status")
+                            }
+                            let run_cmd = match j_get(v, "running") {
+                                .Some(r) => j_str_at(r, "command") ?? "",
+                                .None => ""
+                            }
+                            if run_cmd == "render.sequence" {
+                                local_running = local_running + 1u64
+                            }
+                        }
+                        .Err(e) => {
+                            local_errs.push("invalid JSON: ${e.message}")
+                        }
+                    }
+                } else {
+                    let code_s = swm_fmt_status(res.status_code)
+                    let diag = swm_redact_diagnostic(res.stdout, res.stderr)
+                    local_errs.push("status exited ${code_s}: ${diag}")
+                }
+            }
+            .Err(e) => {
+                local_errs.push("status error: ${e.message}")
+            }
+        }
+        i = i + 1u64
+    }
+    (local_ms, local_running, local_errs)
+}
+
+pub fn scen_nonblocking_status_storm(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { ChaosError } {
+    let env = IsolatedHome.new(h, "ba-g4-", "CPU", false, false)?
+    defer { env.close() }
+    let session = "g4-storm"
+    let frames = 16u32
+    let width = 512u32
+    let height = 384u32
+    let scene_dir = path_join2(env.base.clone(), "assets", "g4-scene")
+    let _ = swm_build_textured_blend(mut env, session, scene_dir.clone(), 1u32, 256u32, frames)?
+    env.ba_ok(session, ["--daemon", "session.ping"], Vec.new<(str, str)>())?
+
+    let samples = swm_calibrate_cpu_samples(mut env, session, path_join(scene_dir.clone(), "probe"), width, height, 550.0f64, 16384u32)?
+    let out_dir = path_join(h.root.clone(), "g4-out")
+    let render_args = Vec.new<str>()
+    render_args.push("--daemon")
+    render_args.push("render.sequence")
+    render_args.push("--out_dir")
+    render_args.push(out_dir.clone())
+    render_args.push("--frame_start")
+    render_args.push("1")
+    render_args.push("--frame_end")
+    render_args.push("${frames}")
+    render_args.push("--width")
+    render_args.push("${width}")
+    render_args.push("--height")
+    render_args.push("${height}")
+    render_args.push("--samples")
+    render_args.push("${samples}")
+    render_args.push("--device")
+    render_args.push("CPU")
+    let render = env.spawn_render(session, render_args, Vec.new<(str, str)>())?
+    defer { render.close() }
+
+    let active_deadline_ms = now_mono_ms() + 20000u64
+    let active = false
+    while !active {
+        env.check()?
+        let status = env.ba_json(session, ["status"], Vec.new<(str, str)>())?
+        let running_cmd = match j_get(status, "running") {
+            .Some(r) => j_str_at(r, "command") ?? "",
+            .None => ""
+        }
+        if running_cmd == "render.sequence" {
+            active = true
+        } else {
+            ensure_ok(!render.finished()?, "foreground render finished before status storm started")?
+            ensure_ok(now_mono_ms() < active_deadline_ms, "foreground render.sequence never appeared in running status")?
+            env.pause(25u64)?
+        }
+    }
+
+    let workers = 4u64
+    let per_worker = match h.cfg.run.profile {
+        .Quick => 14u64
+        .Standard => 16u64
+        .Nightmare => 24u64
+    }
+    let extra_obj = j_obj()
+    for kv in env.extra_env {
+        j_set(mut extra_obj, kv.0.clone(), j_str(kv.1.clone()))
+    }
+    let extra_json = j_encode(extra_obj)
+    let base_s = env.base.clone()
+    let rt_s = env.rt.clone()
+    let ba_bin_s = env.ba_bin.clone()
+    let daemon_bin_s = env.daemon_bin.clone()
+    let deadline_s = env.deadline
+    let session_s = session.clone()
+
+    let r0: (Vec<f64>, u64, Vec<str>) = (Vec.new<f64>(), 0u64, Vec.new<str>())
+    let r1: (Vec<f64>, u64, Vec<str>) = (Vec.new<f64>(), 0u64, Vec.new<str>())
+    let r2: (Vec<f64>, u64, Vec<str>) = (Vec.new<f64>(), 0u64, Vec.new<str>())
+    let r3: (Vec<f64>, u64, Vec<str>) = (Vec.new<f64>(), 0u64, Vec.new<str>())
+    scope {
+        let t0 = fork { swb_status_worker(base_s.clone(), rt_s.clone(), ba_bin_s.clone(), daemon_bin_s.clone(), extra_json.clone(), session_s.clone(), per_worker, deadline_s) }
+        let t1 = fork { swb_status_worker(base_s.clone(), rt_s.clone(), ba_bin_s.clone(), daemon_bin_s.clone(), extra_json.clone(), session_s.clone(), per_worker, deadline_s) }
+        let t2 = fork { swb_status_worker(base_s.clone(), rt_s.clone(), ba_bin_s.clone(), daemon_bin_s.clone(), extra_json.clone(), session_s.clone(), per_worker, deadline_s) }
+        let t3 = fork { swb_status_worker(base_s.clone(), rt_s.clone(), ba_bin_s.clone(), daemon_bin_s.clone(), extra_json.clone(), session_s.clone(), per_worker, deadline_s) }
+        r0 = t0.join_ok()
+        r1 = t1.join_ok()
+        r2 = t2.join_ok()
+        r3 = t3.join_ok()
+    }
+
+    let latencies_ms = Vec.new<f64>()
+    let running_hits: u64 = 0u64
+    let failures = Vec.new<str>()
+    let results = Vec.new<(Vec<f64>, u64, Vec<str>)>()
+    results.push(r0)
+    results.push(r1)
+    results.push(r2)
+    results.push(r3)
+    for res in results {
+        for ms in res.0 {
+            latencies_ms.push(ms)
+        }
+        running_hits = running_hits + res.1
+        for err in res.2 {
+            failures.push(err.clone())
+        }
+    }
+
+    let receipt = render.wait_json()?
+    let _ = swm_audit_png_sequence(out_dir.clone(), frames, width, height)?
+    ensure_ok(swm_receipt_metric(receipt.clone(), "frames_rendered") == .Some(frames.to_u64()), "foreground render failed during status storm")?
+    let failure_text = swb_join_strs(failures.view_of(), "; ")
+    ensure_ok(failures.len() == 0u64, "status storm errors: ${failure_text}")?
+    let total_calls = latencies_ms.len()
+    ensure_ok(total_calls >= 50u64, "expected >= 50 status calls, completed ${total_calls}")?
+    ensure_ok(running_hits >= 50u64, "expected >= 50 status calls overlapping active render.sequence, got ${running_hits}")?
+
+    sort_f64(mut latencies_ms)
+    let p50_ms = latencies_ms[total_calls / 2u64]
+    let p99_idx_raw = (total_calls * 99u64) / 100u64
+    let p99_idx = if p99_idx_raw < total_calls - 1u64 { p99_idx_raw } else { total_calls - 1u64 }
+    let p99_ms = latencies_ms[p99_idx]
+    let max_ms = latencies_ms[total_calls - 1u64]
+    let over_200: u64 = 0u64
+    for ms in latencies_ms {
+        if ms >= 200.0f64 {
+            over_200 = over_200 + 1u64
+        }
+    }
+    ensure_ok(over_200 == 0u64 && p99_ms < 200.0f64 && max_ms < 200.0f64, "status storm exceeded 200 ms budget: over_200=${over_200}, p99=${fmt_f64(p99_ms, 2u8)} ms, max=${fmt_f64(max_ms, 2u8)} ms")?
+
+    let out = j_obj()
+    j_set(mut out, "total_calls", j_u64(total_calls))
+    j_set(mut out, "concurrent_workers", j_u64(workers))
+    j_set(mut out, "overlapping_running_calls", j_u64(running_hits))
+    j_set(mut out, "failures", j_u64(0u64))
+    j_set(mut out, "over_200ms", j_u64(over_200))
+    j_set(mut out, "p50_ms", j_f64(p50_ms))
+    j_set(mut out, "p99_ms", j_f64(p99_ms))
+    j_set(mut out, "max_ms", j_f64(max_ms))
+    out
+}
+
+pub fn scen_short_job_upload_eta_guard(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let preferred_device = if h.cfg.home.device == "CPU" { "AUTO" } else { h.cfg.home.device.clone() }
+    let env = IsolatedHome.new(h, "ba-g5-", preferred_device, true, false)?
+    defer { env.close() }
+    let session = "g5-eta"
+    let scene_dir = path_join2(env.base.clone(), "assets", "g5-scene")
+    let blend_res = swm_build_textured_blend(mut env, session, scene_dir.clone(), 4u32, 1024u32, 4u32)?
+    let blend_bytes = blend_res.1
+    ensure_ok(blend_bytes >= 10485760u64, "expected >= 10 MiB scene for upload-ETA guard, got ${blend_bytes}")?
+
+    let dummy_env = Vec.new<(str, str)>()
+    dummy_env.push(("BAKU_G5_API_KEY", "uncontacted_eta_guard_key_0001"))
+    let pinned_image = "registry.io/baku/worker@sha256:${swb_repeat("a", 64u64)}"
+    let add_args = Vec.new<str>()
+    add_args.push("farm")
+    add_args.push("provider")
+    add_args.push("add")
+    add_args.push("g5eta")
+    add_args.push("--builtin")
+    add_args.push("runpod")
+    add_args.push("--api-key-env")
+    add_args.push("BAKU_G5_API_KEY")
+    add_args.push("--image")
+    add_args.push(pinned_image.clone())
+    add_args.push("--funding-project")
+    add_args.push("g5-eta-guard")
+    add_args.push("--funding-cap-usd")
+    add_args.push("25.0")
+    add_args.push("--sandbox-ready")
+    env.ba_ok(session, add_args, dummy_env.clone())?
+
+    let out_dir = path_join(h.root.clone(), "g5-out")
+    let out_str = out_dir.clone()
+    let probe_png = path_join(scene_dir.clone(), "gpu_probe.png")
+    let probe_args = Vec.new<str>()
+    probe_args.push("render.frame")
+    probe_args.push("--device")
+    probe_args.push("GPU")
+    probe_args.push("--width")
+    probe_args.push("32")
+    probe_args.push("--height")
+    probe_args.push("32")
+    probe_args.push("--samples")
+    probe_args.push("1")
+    probe_args.push("--path")
+    probe_args.push(probe_png.clone())
+    let gpu_probe = env.ba_session(session, probe_args, dummy_env.clone())?
+    let host_has_gpu = gpu_probe.success
+
+    let slow_env = Vec.new<(str, str)>()
+    slow_env.push(("BAKU_G5_API_KEY", "uncontacted_eta_guard_key_0001"))
+    slow_env.push(("BAKU_CLOUD_UPLINK_MBPS", "0.2"))
+
+    let base_args = Vec.new<str>()
+    base_args.push("render.sequence")
+    base_args.push("--provider")
+    base_args.push("g5eta")
+    base_args.push("--preset")
+    base_args.push("rtx5090")
+    base_args.push("--count")
+    base_args.push("2")
+    base_args.push("--frame_start")
+    base_args.push("1")
+    base_args.push("--frame_end")
+    base_args.push("2")
+    base_args.push("--width")
+    base_args.push("192")
+    base_args.push("--height")
+    base_args.push("128")
+    base_args.push("--samples")
+    base_args.push("1")
+    base_args.push("--out_dir")
+    base_args.push(out_str.clone())
+    if host_has_gpu {
+        base_args.push("--device")
+        base_args.push("GPU")
+    }
+
+    let guarded = env.ba_session(session, base_args.clone(), slow_env.clone())?
+    ensure_ok(!guarded.success, "short job unexpectedly passed paid cloud provisioning without override")?
+    let err_raw = if std.text.trim(guarded.stdout.clone()).len() > 0u64 { guarded.stdout.clone() } else { guarded.stderr.clone() }
+    let err_json = j_parse(std.text.trim(err_raw))?
+    let reason = swb_json_str_ptr(err_json.clone(), "/error/details/reason")
+    let est_bytes = blend_bytes
+    let est_local_s: f64 = 0.0
+    if host_has_gpu {
+        let code_s = swb_json_str_ptr(err_json.clone(), "/error/code")
+        ensure_ok(code_s == "INVALID_STATE" && reason == "upload_slower_than_local", "expected INVALID_STATE upload_slower_than_local, got ${j_encode(err_json.clone())}")?
+        est_bytes = swb_req_u64_ptr(err_json.clone(), "/error/details/estimated_scene_bytes", "guarded error missing estimated_scene_bytes")?
+        est_local_s = swb_req_f64_ptr(err_json.clone(), "/error/details/estimated_local_render_s", "guarded error missing estimated_local_render_s")?
+        ensure_ok(est_bytes >= 8388608u64 && est_local_s > 0.0f64, "unexpected preflight estimates: bytes=${est_bytes}, local_s=${est_local_s}")?
+        let up_s = swb_opt_f64_ptr(err_json.clone(), "/error/details/estimated_upload_s")
+        let loc_s = swb_opt_f64_ptr(err_json.clone(), "/error/details/estimated_local_render_s")
+        ensure_ok(up_s > loc_s, "expected estimated_upload_s (${up_s}) > estimated_local_render_s (${loc_s})")?
+        let hint = swb_json_str_ptr(err_json.clone(), "/error/fix_hint")
+        ensure_ok(std.text.contains(hint, "--cloud-only") && std.text.contains(hint, "--force-cloud"), "fix_hint missing override flags: ${hint}")?
+    } else {
+        let code_s = swb_json_str_ptr(err_json.clone(), "/error/code")
+        let ok_reason = reason == "cpu_only_device" || reason == "upload_slower_than_local"
+        ensure_ok(code_s == "INVALID_STATE" && ok_reason, "unexpected preflight refusal on CPU-only host: ${j_encode(err_json.clone())}")?
+    }
+
+    if host_has_gpu {
+        let force_args = base_args.clone()
+        force_args.push("--force-cloud")
+        let forced = env.ba_session(session, force_args, slow_env.clone())?
+        ensure_ok(!forced.success, "expected non-relay broker stop after ETA override")?
+        ensure_ok(std.text.contains(forced.stderr, "upload_slower_than_local"), "expected --force-cloud to emit upload_slower_than_local warning on stderr")?
+        let forced_reason_out = swb_reason_from_text(forced.stdout.clone())
+        let forced_reason = if forced_reason_out.len() > 0u64 { forced_reason_out } else { swb_reason_from_text(forced.stderr.clone()) }
+        ensure_ok(forced_reason != "upload_slower_than_local", "--force-cloud failed to override upload_slower_than_local refusal")?
+    }
+
+    let cloud_only_args = Vec.new<str>()
+    cloud_only_args.push("render.sequence")
+    cloud_only_args.push("--provider")
+    cloud_only_args.push("g5eta")
+    cloud_only_args.push("--preset")
+    cloud_only_args.push("rtx5090")
+    cloud_only_args.push("--count")
+    cloud_only_args.push("2")
+    cloud_only_args.push("--cloud-only")
+    cloud_only_args.push("--frame_start")
+    cloud_only_args.push("1")
+    cloud_only_args.push("--frame_end")
+    cloud_only_args.push("2")
+    cloud_only_args.push("--width")
+    cloud_only_args.push("192")
+    cloud_only_args.push("--height")
+    cloud_only_args.push("128")
+    cloud_only_args.push("--samples")
+    cloud_only_args.push("1")
+    cloud_only_args.push("--out_dir")
+    cloud_only_args.push(out_str.clone())
+    let co_res = env.ba_session(session, cloud_only_args, slow_env.clone())?
+    ensure_ok(!co_res.success, "expected non-relay broker stop after --cloud-only override")?
+    let co_reason_out = swb_reason_from_text(co_res.stdout.clone())
+    let co_reason = if co_reason_out.len() > 0u64 { co_reason_out } else { swb_reason_from_text(co_res.stderr.clone()) }
+    ensure_ok(co_reason != "upload_slower_than_local" && co_reason != "cpu_only_device", "--cloud-only did not bypass preflight guard (reason=${co_reason})")?
+
+    if host_has_gpu {
+        let vol_args = base_args.clone()
+        vol_args.push("--cloud-volume")
+        vol_args.push("vol_shared_01:/runpod-volume")
+        let vol_res = env.ba_session(session, vol_args, slow_env.clone())?
+        ensure_ok(!vol_res.success, "expected non-relay broker stop after --cloud-volume override")?
+        ensure_ok(!std.text.contains(vol_res.stderr, "upload_slower_than_local"), "--cloud-volume should skip upload_slower_than_local warning entirely")?
+        let vol_reason_out = swb_reason_from_text(vol_res.stdout.clone())
+        let vol_reason = if vol_reason_out.len() > 0u64 { vol_reason_out } else { swb_reason_from_text(vol_res.stderr.clone()) }
+        ensure_ok(vol_reason != "upload_slower_than_local", "--cloud-volume did not bypass upload_slower_than_local refusal")?
+    }
+
+    let rm_res: Result<str, ChaosError> = try env.ba_ok(session, ["farm", "provider", "rm", "g5eta"], dummy_env)
+    match rm_res {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+
+    let out = j_obj()
+    j_set(mut out, "host_has_gpu", j_bool(host_has_gpu))
+    j_set(mut out, "estimated_scene_bytes", j_u64(est_bytes))
+    j_set(mut out, "estimated_local_render_s", j_f64(est_local_s))
+    j_set(mut out, "guarded_reason", j_str(reason))
+    j_set(mut out, "cloud_only_override_verified", j_bool(true))
+    j_set(mut out, "force_cloud_override_verified", j_bool(host_has_gpu))
+    j_set(mut out, "cloud_volume_override_verified", j_bool(host_has_gpu))
+    out
+}
+
+pub fn scen_runpod_region_and_volume_wiring(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let env = IsolatedHome.new(h, "ba-g6-", "CPU", false, false)?
+    defer { env.close() }
+    let session = "g6-wiring"
+    let key_env = Vec.new<(str, str)>()
+    key_env.push(("BAKU_G6_API_KEY", "uncontacted_g6_wiring_key_0001"))
+    let pinned_image = "registry.io/baku/worker@sha256:${swb_repeat("b", 64u64)}"
+
+    let add_args = Vec.new<str>()
+    add_args.push("farm")
+    add_args.push("provider")
+    add_args.push("add")
+    add_args.push("g6rp")
+    add_args.push("--builtin")
+    add_args.push("runpod")
+    add_args.push("--api-key-env")
+    add_args.push("BAKU_G6_API_KEY")
+    add_args.push("--image")
+    add_args.push(pinned_image.clone())
+    add_args.push("--funding-project")
+    add_args.push("g6-wiring-project")
+    add_args.push("--funding-cap-usd")
+    add_args.push("6.0")
+    add_args.push("--sandbox-ready")
+    add_args.push("--cloud-region")
+    add_args.push("EU")
+    add_args.push("--cloud-volume")
+    add_args.push("vol_eu_default")
+    env.ba_ok(session, add_args, key_env.clone())?
+
+    let shown = env.ba_json(session, ["farm", "provider", "show", "g6rp"], key_env.clone())?
+    ensure_ok(
+        swb_json_str_ptr(shown.clone(), "/presets/rtx4090/region") == "EU"
+        && swb_json_str_ptr(shown.clone(), "/presets/rtx5090/region") == "EU"
+        && swb_json_str_ptr(shown.clone(), "/presets/rtx4090/volume_id") == "vol_eu_default"
+        && swb_json_str_ptr(shown.clone(), "/presets/rtx4090/volume_mount") == "/runpod-volume",
+        "provider show did not persist --cloud-region/--cloud-volume defaults: ${j_encode(shown.clone())}"
+    )?
+
+    let reg_path = match swm_find_file_recursive(env.base.clone(), "g6rp.json", 6u64) {
+        .Some(p) => p,
+        .None => fail cerr("locate registered g6rp.json under isolated root")
+    }
+    let reg_bytes = fs_read(reg_path.clone())?
+    let reg_doc = j_parse_bytes(reg_bytes.view_of())?
+    ensure_ok(
+        swb_json_str_ptr(reg_doc.clone(), "/config/adapter/create/path") == "/v2/pods"
+        && swb_json_str_ptr(reg_doc.clone(), "/config/adapter/create/body/data_centers") == "/dataCenterIds"
+        && swb_json_str_ptr(reg_doc.clone(), "/config/adapter/create/body/volume_id") == "/mounts/network/0/volumeId"
+        && swb_json_str_ptr(reg_doc.clone(), "/config/adapter/create/body/volume_mount") == "/mounts/network/0/path"
+        && swb_json_str_ptr(reg_doc.clone(), "/config/adapter/create/body/private_env/map") == "/env",
+        "unexpected RunPod create body mapping: ${j_encode(reg_doc.clone())}"
+    )?
+
+    let dry_eu = env.ba_json(session, [
+        "farm", "up", "--provider", "g6rp", "--preset", "rtx4090", "--count", "2", "--dry-run"
+    ], key_env.clone())?
+    ensure_ok(
+        (j_bool_at(dry_eu.clone(), "dry_run") ?? false)
+        && swb_json_str_ptr(dry_eu.clone(), "/region") == "EU"
+        && swb_json_str_ptr(dry_eu.clone(), "/volume_id") == "vol_eu_default"
+        && swb_json_str_ptr(dry_eu.clone(), "/volume_mount") == "/runpod-volume",
+        "unexpected EU dry-run output: ${j_encode(dry_eu.clone())}"
+    )?
+
+    let out_dir = path_join(h.root.clone(), "g6-dry-out")
+    let dry_us_args = Vec.new<str>()
+    dry_us_args.push("render.sequence")
+    dry_us_args.push("--provider")
+    dry_us_args.push("g6rp")
+    dry_us_args.push("--preset")
+    dry_us_args.push("rtx5090")
+    dry_us_args.push("--count")
+    dry_us_args.push("2")
+    dry_us_args.push("--cloud-only")
+    dry_us_args.push("--cloud-region")
+    dry_us_args.push("US")
+    dry_us_args.push("--cloud-volume")
+    dry_us_args.push("vol_us_99:/workspace/shared-cas")
+    dry_us_args.push("--dry-run")
+    dry_us_args.push("--out_dir")
+    dry_us_args.push(out_dir.clone())
+    let dry_us = env.ba_json(session, dry_us_args, key_env.clone())?
+    ensure_ok(
+        (j_bool_at(dry_us.clone(), "dry_run") ?? false)
+        && swb_json_str_ptr(dry_us.clone(), "/region") == "US"
+        && swb_json_str_ptr(dry_us.clone(), "/volume_id") == "vol_us_99"
+        && swb_json_str_ptr(dry_us.clone(), "/volume_mount") == "/workspace/shared-cas",
+        "unexpected US render.sequence dry-run output: ${j_encode(dry_us.clone())}"
+    )?
+
+    let tzs = ["Europe/Berlin", "America/New_York"]
+    for tz in tzs {
+        let tz_env = Vec.new<(str, str)>()
+        tz_env.push(("BAKU_G6_API_KEY", "uncontacted_g6_wiring_key_0001"))
+        tz_env.push(("TZ", tz.clone()))
+        let dry_auto = env.ba_json(session, [
+            "farm", "up", "--provider", "g6rp", "--preset", "rtx4090", "--count", "2", "--cloud-region", "auto", "--dry-run"
+        ], tz_env)?
+        ensure_ok(
+            (j_bool_at(dry_auto.clone(), "dry_run") ?? false) && swb_json_str_ptr(dry_auto.clone(), "/region") == "auto",
+            "auto region dry-run failed for TZ=${tz}: ${j_encode(dry_auto.clone())}"
+        )?
+    }
+
+    let dry_explicit_dcs = env.ba_json(session, [
+        "farm", "up", "--provider", "g6rp", "--preset", "rtx4090", "--count", "2", "--cloud-region", "EU-RO-1,EU-NL-1", "--dry-run"
+    ], key_env.clone())?
+    ensure_ok(swb_json_str_ptr(dry_explicit_dcs.clone(), "/region") == "EU-RO-1,EU-NL-1", "explicit datacenter list rejected: ${j_encode(dry_explicit_dcs.clone())}")?
+
+    env.ba_ok(session, [
+        "farm", "provider", "preset", "g6rp", "rtx4090", "--cloud-region", "CA", "--cloud-volume", "vol_ca_7:/mnt/baku-cas"
+    ], key_env.clone())?
+    let preset_env = Vec.new<(str, str)>()
+    preset_env.push(("BAKU_G6_API_KEY", "uncontacted_g6_wiring_key_0001"))
+    preset_env.push(("BAKU_CLOUD_REGION", "AP"))
+    let dry_preset = env.ba_json(session, [
+        "farm", "up", "--provider", "g6rp", "--preset", "rtx4090", "--count", "1", "--dry-run"
+    ], preset_env)?
+    ensure_ok(
+        swb_json_str_ptr(dry_preset.clone(), "/region") == "AP"
+        && swb_json_str_ptr(dry_preset.clone(), "/volume_id") == "vol_ca_7"
+        && swb_json_str_ptr(dry_preset.clone(), "/volume_mount") == "/mnt/baku-cas",
+        "BAKU_CLOUD_REGION env or preset volume update mismatch: ${j_encode(dry_preset.clone())}"
+    )?
+
+    let bad_cases = Vec.new<Vec<str>>()
+    let c0 = Vec.new<str>()
+    for a in ["farm", "up", "--provider", "g6rp", "--preset", "rtx4090", "--count", "1", "--cloud-region", "../escape", "--dry-run"] {
+        c0.push(a.clone())
+    }
+    bad_cases.push(c0)
+    let c1 = Vec.new<str>()
+    for a in ["farm", "up", "--provider", "g6rp", "--preset", "rtx4090", "--count", "1", "--cloud-region", "EU-RO-1,EU-RO-1", "--dry-run"] {
+        c1.push(a.clone())
+    }
+    bad_cases.push(c1)
+    let c2 = Vec.new<str>()
+    for a in ["farm", "up", "--provider", "g6rp", "--preset", "rtx4090", "--count", "1", "--cloud-region", "EU", "--region", "US", "--dry-run"] {
+        c2.push(a.clone())
+    }
+    bad_cases.push(c2)
+    let c3 = Vec.new<str>()
+    for a in ["farm", "up", "--provider", "g6rp", "--preset", "rtx4090", "--count", "1", "--cloud-volume", "vol_1:", "--dry-run"] {
+        c3.push(a.clone())
+    }
+    bad_cases.push(c3)
+    let c4 = Vec.new<str>()
+    for a in ["farm", "up", "--provider", "g6rp", "--preset", "rtx4090", "--count", "1", "--cloud-volume", "vol_1", "--volume-id", "vol_2", "--dry-run"] {
+        c4.push(a.clone())
+    }
+    bad_cases.push(c4)
+    for case in bad_cases {
+        let res = env.ba_session(session, case, key_env)?
+        ensure_ok(!res.success, "invalid placement arguments unexpectedly succeeded")?
+    }
+
+    env.ba_ok(session, ["farm", "provider", "rm", "g6rp"], key_env)?
+
+    let regions = Vec.new<str>()
+    for r in ["EU", "US", "auto", "EU-RO-1,EU-NL-1", "AP"] {
+        regions.push(r.clone())
+    }
+    let volumes = Vec.new<str>()
+    for v in ["vol_eu_default:/runpod-volume", "vol_us_99:/workspace/shared-cas", "vol_ca_7:/mnt/baku-cas"] {
+        volumes.push(v.clone())
+    }
+    let out = j_obj()
+    j_set(mut out, "create_path", j_str("/v2/pods"))
+    j_set(mut out, "data_centers_pointer", j_str("/dataCenterIds"))
+    j_set(mut out, "volume_id_pointer", j_str("/mounts/network/0/volumeId"))
+    j_set(mut out, "volume_mount_pointer", j_str("/mounts/network/0/path"))
+    j_set(mut out, "regions_verified", j_str_vec(regions.view_of()))
+    j_set(mut out, "volumes_verified", j_str_vec(volumes.view_of()))
+    j_set(mut out, "negative_cases_rejected", j_u64(bad_cases.len()))
+    out
+}
+
+priv fn swb_peer_run(mut peer: IsolatedHome, peer_session: str, args: [str], input: Option<Vec<u8>>) -> CmdResult needs { ChaosOs, std.sys.Env } fails { ChaosError } {
+    peer.check()?
+    let spec = peer.command(peer.ba_bin.clone(), Vec.new<(str, str)>())
+    strip_cloud_api_keys(mut spec)
+    spec.args.push("--session")
+    spec.args.push(peer_session.clone())
+    for a in args {
+        spec.args.push(a.clone())
+    }
+    swm_run_cmd(spec, input, peer.deadline)?
+}
+
+pub fn scen_lan_peer_cloud_broker(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let secret_env = "BAKU_G7_BROKER_API_KEY"
+    let secret_val = "g7_sentinel_secret_9f8e7d6c5b4a3210_never_on_peer"
+    let provider = "g7studio"
+    let image_v1 = "ghcr.io/anomalyco/baku-worker:g7-v1"
+    let image_v2 = "ghcr.io/anomalyco/baku-worker:g7-v2"
+    let home_env = Vec.new<(str, str)>()
+    home_env.push((secret_env.clone(), secret_val.clone()))
+
+    let home = IsolatedHome.new(h, "ba-chaos-g7-home-", "CPU", false, false)?
+    defer { home.close() }
+    let peer = IsolatedHome.new(h, "ba-chaos-g7-peer-", "CPU", false, false)?
+    defer { peer.close() }
+    let session = "g7-home"
+    let peer_session = "g7-peer"
+
+    let add_args = Vec.new<str>()
+    for a in [
+        "farm", "provider", "add", provider.clone(), "--builtin", "runpod", "--api-key-env", secret_env.clone(),
+        "--image", image_v1.clone(), "--max-instances", "2", "--max-usd-per-hour", "4.0",
+        "--max-total-usd", "10.0", "--idle-shutdown-s", "60", "--max-lifetime-s", "600"
+    ] {
+        add_args.push(a.clone())
+    }
+    home.ba_ok(session, add_args, home_env.clone())?
+
+    let id_spec = peer.command(peer.daemon_bin.clone(), Vec.new<(str, str)>())
+    strip_cloud_api_keys(mut id_spec)
+    id_spec.args.push("--farm-admin")
+    id_spec.args.push("id")
+    let id_out = swm_run_cmd(id_spec, .None, peer.deadline)?
+    ensure_ok(id_out.success, "peer worker id failed: ${std.text.trim(id_out.stderr.clone())}")?
+    let id_toks = std.text.split_whitespace(id_out.stdout.clone())
+    let peer_id = if id_toks.len() > 0u64 { id_toks[0u64].clone() } else { fail cerr("missing peer worker ID") }
+
+    let unpaired = swb_peer_run(mut peer, peer_session, ["farm", "provider", "list", "--remote"], .None)?
+    ensure_ok(!unpaired.success, "unpaired peer unexpectedly listed Home's cloud providers")?
+
+    let ticket_raw = home.ba_ok(session, ["worker", "host", peer_id.clone()], home_env.clone())?
+    let ticket = std.text.trim(ticket_raw)
+    ensure_ok(ticket.len() > 0u64, "Home did not emit a pairing ticket")?
+    let join_line = "${ticket}\n"
+    let join_bytes = std.bytes.of_str(join_line)
+    let joined = swb_peer_run(mut peer, peer_session, ["worker", "join", "-"], .Some(join_bytes))?
+    ensure_ok(joined.success, "peer failed to join Home: ${std.text.trim(joined.stdout.clone())} ${std.text.trim(joined.stderr.clone())}")?
+
+    let list_res = swb_peer_run(mut peer, peer_session, ["farm", "provider", "list", "--remote"], .None)?
+    ensure_ok(list_res.success, "peer remote provider list failed: ${std.text.trim(list_res.stdout.clone())} ${std.text.trim(list_res.stderr.clone())}")?
+    for needle in [secret_val.clone(), secret_env.clone()] {
+        ensure_ok(!std.text.contains(list_res.stdout, needle) && !std.text.contains(list_res.stderr, needle), "secret marker '${needle}' leaked in peer provider list output")?
+    }
+    let list_json = j_parse(std.text.trim(list_res.stdout.clone()))?
+    let remote = match j_ptr(list_json, "/remote") {
+        .Some(v) => j_arr_items(v),
+        .None => fail cerr("missing remote array in peer provider list")
+    }
+    let entry_found = false
+    let entry = j_obj()
+    for p in remote {
+        if swb_json_str_ptr(p, "/provider") == provider {
+            entry = p.clone()
+            entry_found = true
+            break
+        }
+    }
+    ensure_ok(entry_found, "Home provider missing from peer remote catalog")?
+    ensure_ok(swb_json_str_ptr(entry.clone(), "/image") == image_v1.clone(), "unexpected initial image: ${j_encode(entry.clone())}")?
+    ensure_ok(j_bool_at(entry.clone(), "ready") ?? false, "expected Home provider ready=true when Home broker started with key: ${j_encode(entry.clone())}")?
+    let peer_provider_file = path_join(path_join3(peer.base.clone(), "baku", "farm", "providers"), "${provider}.json")
+    ensure_ok(!fs_exists(peer_provider_file), "peer must not replicate Home's provider config to disk")?
+
+    home.ba_ok(session, ["farm", "provider", "set-image", provider.clone(), image_v2.clone()], home_env.clone())?
+    let show_res = swb_peer_run(mut peer, peer_session, ["farm", "provider", "show", provider.clone()], .None)?
+    ensure_ok(show_res.success, "peer provider show failed: ${std.text.trim(show_res.stdout.clone())} ${std.text.trim(show_res.stderr.clone())}")?
+    for needle in [secret_val.clone(), secret_env.clone()] {
+        ensure_ok(!std.text.contains(show_res.stdout, needle) && !std.text.contains(show_res.stderr, needle), "secret marker '${needle}' leaked in peer provider show output")?
+    }
+    let show_json = j_parse(std.text.trim(show_res.stdout.clone()))?
+    ensure_ok(swb_json_str_ptr(show_json.clone(), "/image") == image_v2.clone(), "Home set-image did not propagate to peer: expected ${image_v2}, got ${swb_json_str_ptr(show_json.clone(), "/image")}")?
+
+    let home_out = path_join(home.base.clone(), "out-home")
+    let peer_out = path_join(peer.base.clone(), "out-peer")
+    let home_spec = home.command(home.ba_bin.clone(), home_env.clone())
+    home_spec.args.push("--session")
+    home_spec.args.push(session.clone())
+    for a in ["render.sequence", "--provider", provider.clone(), "--preset", "rtx4090", "--count", "1", "--dry-run", "--out_dir", home_out.clone()] {
+        home_spec.args.push(a.clone())
+    }
+    let peer_spec = peer.command(peer.ba_bin.clone(), Vec.new<(str, str)>())
+    strip_cloud_api_keys(mut peer_spec)
+    peer_spec.args.push("--session")
+    peer_spec.args.push(peer_session.clone())
+    for a in ["render.sequence", "--provider", provider.clone(), "--preset", "rtx4090", "--count", "1", "--dry-run", "--out_dir", peer_out.clone()] {
+        peer_spec.args.push(a.clone())
+    }
+    let home_p = Process.spawn(home_spec)?
+    defer { home_p.close() }
+    let peer_p = Process.spawn(peer_spec)?
+    defer { peer_p.close() }
+    let home_dry_out = home_p.wait_output(home.deadline)?
+    let peer_dry_out = peer_p.wait_output(peer.deadline)?
+    let home_dry_success = home_dry_out.0 == 0i32
+    let peer_dry_success = peer_dry_out.0 == 0i32
+    let home_dry_stdout = std.text.from_utf8_lossy(home_dry_out.1.view_of())
+    let home_dry_stderr = std.text.from_utf8_lossy(home_dry_out.2.view_of())
+    let peer_dry_stdout = std.text.from_utf8_lossy(peer_dry_out.1.view_of())
+    let peer_dry_stderr = std.text.from_utf8_lossy(peer_dry_out.2.view_of())
+    ensure_ok(home_dry_success, "Home dry-run failed: ${std.text.trim(home_dry_stdout.clone())} ${std.text.trim(home_dry_stderr.clone())}")?
+    ensure_ok(peer_dry_success, "Peer forwarded dry-run failed: ${std.text.trim(peer_dry_stdout.clone())} ${std.text.trim(peer_dry_stderr.clone())}")?
+    let peer_dry_json = j_parse(std.text.trim(peer_dry_stdout.clone()))?
+    ensure_ok(
+        swb_json_str_ptr(peer_dry_json.clone(), "/source") == "home" && swb_json_str_ptr(peer_dry_json.clone(), "/image") == image_v2.clone(),
+        "unexpected peer dry-run summary: ${j_encode(peer_dry_json.clone())}"
+    )?
+
+    let over_instances_args = Vec.new<str>()
+    for a in ["render.sequence", "--provider", provider.clone(), "--preset", "rtx4090", "--count", "3", "--dry-run", "--out_dir", peer_out.clone()] {
+        over_instances_args.push(a.clone())
+    }
+    let over_instances = swb_peer_run(mut peer, peer_session, over_instances_args, .None)?
+    ensure_ok(!over_instances.success, "peer over-max_instances request unexpectedly succeeded")?
+
+    let over_budget_args = Vec.new<str>()
+    for a in ["render.sequence", "--provider", provider.clone(), "--preset", "rtx4090", "--count", "1", "--max-usd", "0.000001", "--dry-run", "--out_dir", peer_out.clone()] {
+        over_budget_args.push(a.clone())
+    }
+    let over_budget = swb_peer_run(mut peer, peer_session, over_budget_args, .None)?
+    ensure_ok(!over_budget.success, "peer over-budget request unexpectedly succeeded")?
+
+    home.ba_ok(session, ["worker", "revoke", peer_id.clone()], home_env.clone())?
+    let revoked = swb_peer_run(mut peer, peer_session, ["farm", "provider", "list", "--remote"], .None)?
+    ensure_ok(!revoked.success, "revoked peer unexpectedly listed Home's cloud providers")?
+
+    let leaks = find_secret_leaks(peer.base.clone(), [secret_val.clone(), secret_env.clone()])?
+    ensure_ok(leaks.len() == 0u64, "secret leaked onto peer filesystem: ${j_encode(j_str_vec(leaks.view_of()))}")?
+
+    let status = home.ba_json(session, ["farm", "status", "--provider", provider.clone()], home_env.clone())?
+    let remaining = match j_ptr(status.clone(), "/instances") {
+        .Some(v) => j_arr_items(v).len(),
+        .None => 0u64
+    }
+    ensure_ok(remaining == 0u64, "expected 0 remaining ledger instances after G7, got ${remaining}")?
+    home.ba_ok(session, ["farm", "provider", "rm", provider.clone()], home_env.clone())?
+
+    let out = j_obj()
+    j_set(mut out, "provider", j_str(provider.clone()))
+    j_set(mut out, "peer_id", j_str(peer_id.clone()))
+    j_set(mut out, "image_propagated", j_str(image_v2.clone()))
+    j_set(mut out, "unpaired_rejected", j_bool(true))
+    j_set(mut out, "revoked_rejected", j_bool(true))
+    j_set(mut out, "concurrent_dry_run_ok", j_bool(true))
+    j_set(mut out, "over_instances_rejected", j_bool(true))
+    j_set(mut out, "over_budget_rejected", j_bool(true))
+    j_set(mut out, "secret_leaks_on_peer", j_u64(0u64))
+    j_set(mut out, "leaked_pods", j_u64(0u64))
+    out
+}

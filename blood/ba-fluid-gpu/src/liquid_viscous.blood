@@ -1,0 +1,372 @@
+namespace ba_fluid_gpu.liquid_solver
+
+// Matrix-free, mass-preconditioned CG for staggered symmetric stress.
+// The first 32 bytes per face of fixed-point P2G storage are dead here:
+// reuse them for p, Ap, frozen viscosity and apertures. The residual fits
+// in vel_rhs.xyz, leaving occupancy, mixture data and the FLIP snapshot live.
+// Ported from crates/ba-fluid-gpu/src/liquid_solver/viscous.rs.
+
+priv const VIS_GROUP: str = "viscous"
+
+priv const VIS_SLOT_SDF: u32 = 0u32
+priv const VIS_SLOT_WALL: u32 = 1u32
+priv const VIS_SLOT_VELOCITY: u32 = 0u32
+priv const VIS_SLOT_RHS: u32 = 0u32
+priv const VIS_SLOT_WORK: u32 = 1u32
+priv const VIS_SLOT_CG: u32 = 2u32
+priv const VIS_SLOT_ARGS: u32 = 3u32
+
+/// Live GPU-resident buffers and layout metadata of the viscous solver.
+@derive(Eq)
+pub struct ViscousVramOutputs {
+    pub dims: [u32; 3]
+    pub face_dims: [u32; 3]
+    pub bricks: [u32; 3]
+    pub bricks_len: u32
+    pub iterations: u32
+    pub cell_count: u32
+    pub face_count: u32
+    pub face_stride_bytes: u64
+    pub cell_stride_bytes: u64
+    pub schedule_bytes: u64
+    pub schedule_words: u64
+    pub args_words: u64
+    pub velocity: ba_fluid_gpu.GpuBuf
+    pub rhs: ba_fluid_gpu.GpuBuf
+    pub work: ba_fluid_gpu.GpuBuf
+    pub sdf: ba_fluid_gpu.GpuBuf
+    pub wall: ba_fluid_gpu.GpuBuf
+    pub schedule: ba_fluid_gpu.GpuBuf
+    pub args: ba_fluid_gpu.GpuBuf
+}
+
+/// Persistent viscous CG schedule state and shared grid buffer handles.
+pub struct Viscous {
+    priv scope: str
+    priv dims: [u32; 3]
+    priv face_dims: [u32; 3]
+    priv bricks: [u32; 3]
+    priv bricks_len: u32
+    priv iterations: u32
+    priv cell_count: u32
+    priv face_count: u32
+    priv vel: ba_fluid_gpu.GpuBuf
+    priv vel_rhs: ba_fluid_gpu.GpuBuf
+    priv fixed: ba_fluid_gpu.GpuBuf
+    priv obs_sdf: ba_fluid_gpu.GpuBuf
+    priv obs_vel: ba_fluid_gpu.GpuBuf
+    priv schedule: ba_fluid_gpu.GpuBuf
+    priv args: ba_fluid_gpu.GpuBuf
+    priv schedule_bytes: u64
+}
+
+priv fn vis_bricks_axis(n: u32) -> u32 {
+    ba_fluid_gpu.div_ceil_u64(n.to_u64() + 1u64, 8u64).to_u32()
+}
+
+priv fn vis_bricks(resolution: [u32; 3]) -> [u32; 3] {
+    [
+        vis_bricks_axis(resolution[0]),
+        vis_bricks_axis(resolution[1]),
+        vis_bricks_axis(resolution[2]),
+    ]
+}
+
+priv fn vis_bricks_count_u64(bricks: [u32; 3]) -> u64 {
+    std.u64.saturating_mul(
+        std.u64.saturating_mul(bricks[0].to_u64(), bricks[1].to_u64()),
+        bricks[2].to_u64(),
+    )
+}
+
+priv fn vis_schedule_bytes_from_count(count: u64) -> u64 {
+    std.u64.saturating_add(std.u64.saturating_mul(12u64, count), 28u64)
+}
+
+/// Resident scratch bytes required by the viscous solver for domain.
+pub fn viscous_bytes(domain: ba_fluid_gpu.config.DomainConfig) -> u64 {
+    let bricks = vis_bricks(domain.resolution)
+    let count = vis_bricks_count_u64(bricks)
+    std.u64.saturating_add(vis_schedule_bytes_from_count(count), 12u64)
+}
+
+priv fn vis_params_words(
+    s: Viscous,
+    params: [u32],
+) -> Vec<u32> fails { ba_fluid_gpu.FluidError } {
+    if params.len() < 100u64 {
+        fail ba_fluid_gpu.err_gpu("viscous requires 100 GpuSimParams words, got ${params.len()}")
+    }
+    let words = Vec.with_capacity<u32>(104u64)
+    let i: u64 = 0u64
+    while i < 100u64 {
+        words.push(params[i])
+        i += 1u64
+    }
+    words.push(s.bricks_len)
+    words.push(0u32)
+    words.push(0u32)
+    words.push(0u32)
+    move words
+}
+
+/// Allocates viscous CG schedule/args buffers and binds live grid handles.
+///
+/// vel, vel_rhs, fixed, obs_sdf and obs_vel are supplied by the liquid solver.
+/// The args buffer is allocated as an indirect-dispatch buffer at offset 0.
+pub fn Viscous.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    vel: ba_fluid_gpu.GpuBuf,
+    vel_rhs: ba_fluid_gpu.GpuBuf,
+    fixed: ba_fluid_gpu.GpuBuf,
+    obs_sdf: ba_fluid_gpu.GpuBuf,
+    obs_vel: ba_fluid_gpu.GpuBuf,
+    domain: ba_fluid_gpu.config.DomainConfig,
+) -> Viscous fails { ba_fluid_gpu.FluidError } {
+    let dims = domain.resolution
+    let bricks = vis_bricks(dims)
+    let count64 = ba_fluid_gpu.checked_mul_u64(
+        ba_fluid_gpu.checked_mul_u64(bricks[0].to_u64(), bricks[1].to_u64(), "viscous brick grid")?,
+        bricks[2].to_u64(),
+        "viscous brick grid",
+    )?
+    if count64 > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_config("viscous: brick count $count64 exceeds u32")
+    }
+    let schedule_bytes = ba_fluid_gpu.checked_add_u64(
+        ba_fluid_gpu.checked_mul_u64(12u64, count64, "viscous schedule bytes")?,
+        28u64,
+        "viscous schedule bytes",
+    )?
+    let fx = ba_fluid_gpu.checked_add_u32(dims[0], 1u32, "viscous face dims")?
+    let fy = ba_fluid_gpu.checked_add_u32(dims[1], 1u32, "viscous face dims")?
+    let fz = ba_fluid_gpu.checked_add_u32(dims[2], 1u32, "viscous face dims")?
+    let face_dims: [u32; 3] = [fx, fy, fz]
+    let cell64 = ba_fluid_gpu.checked_mul_u64(
+        ba_fluid_gpu.checked_mul_u64(dims[0].to_u64(), dims[1].to_u64(), "viscous cell count")?,
+        dims[2].to_u64(),
+        "viscous cell count",
+    )?
+    if cell64 > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_config("viscous: cell count $cell64 exceeds u32")
+    }
+    let face64 = ba_fluid_gpu.checked_mul_u64(
+        ba_fluid_gpu.checked_mul_u64(face_dims[0].to_u64(), face_dims[1].to_u64(), "viscous face count")?,
+        face_dims[2].to_u64(),
+        "viscous face count",
+    )?
+    if face64 > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_config("viscous: face count $face64 exceeds u32")
+    }
+    let vel_min = ba_fluid_gpu.checked_mul_u64(face64, 16u64, "viscous velocity bytes")?
+    let work_min = ba_fluid_gpu.checked_mul_u64(face64, 32u64, "viscous work bytes")?
+    let cell_min = ba_fluid_gpu.checked_mul_u64(cell64, 16u64, "viscous cell bytes")?
+    if vel.bytes < vel_min {
+        fail ba_fluid_gpu.err_config("viscous: vel buffer ${vel.bytes} B cannot hold $face64 faces ($vel_min B)")
+    }
+    if vel_rhs.bytes < vel_min {
+        fail ba_fluid_gpu.err_config("viscous: vel_rhs buffer ${vel_rhs.bytes} B cannot hold $face64 faces ($vel_min B)")
+    }
+    if fixed.bytes < work_min {
+        fail ba_fluid_gpu.err_config("viscous: fixed buffer ${fixed.bytes} B cannot hold $face64 face slots ($work_min B)")
+    }
+    if obs_sdf.bytes < cell_min {
+        fail ba_fluid_gpu.err_config("viscous: obs_sdf buffer ${obs_sdf.bytes} B cannot hold $cell64 cells ($cell_min B)")
+    }
+    if obs_vel.bytes < cell_min {
+        fail ba_fluid_gpu.err_config("viscous: obs_vel buffer ${obs_vel.bytes} B cannot hold $cell64 cells ($cell_min B)")
+    }
+    let scope = ctx.alloc_scope("viscous")
+    let schedule = ctx.alloc_buf(scope, "stress bricks and partial dots", schedule_bytes)?
+    let args = ctx.alloc_buf(scope, "stress dispatch", 12u64, true)?
+    let cs = Viscous {
+        scope: scope,
+        dims: dims,
+        face_dims: face_dims,
+        bricks: bricks,
+        bricks_len: count64.to_u32(),
+        iterations: domain.liquid.viscosity_iters,
+        cell_count: cell64.to_u32(),
+        face_count: face64.to_u32(),
+        vel: vel.clone(),
+        vel_rhs: vel_rhs.clone(),
+        fixed: fixed.clone(),
+        obs_sdf: obs_sdf.clone(),
+        obs_vel: obs_vel.clone(),
+        schedule: move schedule,
+        args: move args,
+        schedule_bytes: schedule_bytes,
+    }
+    move cs
+}
+
+/// Release every GPU buffer owned by this viscous solver state.
+pub fn Viscous.destroy(mut s: Viscous, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ctx.free_scope(s.scope)
+}
+
+/// Live GPU handles and layout metadata without readback or disk I/O.
+pub fn Viscous.vram_outputs(s: Viscous) -> ViscousVramOutputs {
+    ViscousVramOutputs {
+        dims: s.dims,
+        face_dims: s.face_dims,
+        bricks: s.bricks,
+        bricks_len: s.bricks_len,
+        iterations: s.iterations,
+        cell_count: s.cell_count,
+        face_count: s.face_count,
+        face_stride_bytes: 16u64,
+        cell_stride_bytes: 16u64,
+        schedule_bytes: s.schedule_bytes,
+        schedule_words: s.schedule.words(),
+        args_words: s.args.words(),
+        velocity: s.vel.clone(),
+        rhs: s.vel_rhs.clone(),
+        work: s.fixed.clone(),
+        sdf: s.obs_sdf.clone(),
+        wall: s.obs_vel.clone(),
+        schedule: s.schedule.clone(),
+        args: s.args.clone(),
+    }
+}
+
+/// Iteration count of the viscous CG solve.
+pub fn Viscous.iterations(s: Viscous) -> u32 {
+    s.iterations
+}
+
+/// Brick grid dimensions of the viscous schedule.
+pub fn Viscous.bricks(s: Viscous) -> [u32; 3] {
+    s.bricks
+}
+
+/// Number of CG brick entries (the kernel's cg_bricks_len word).
+pub fn Viscous.bricks_len(s: Viscous) -> u32 {
+    s.bricks_len
+}
+
+/// The viscous schedule buffer (CG scalars and brick list).
+pub fn Viscous.schedule_buf(s: Viscous) -> ba_fluid_gpu.GpuBuf {
+    s.schedule.clone()
+}
+
+/// The indirect dispatch argument buffer (x groups, y rows, z = 2).
+pub fn Viscous.args_buf(s: Viscous) -> ba_fluid_gpu.GpuBuf {
+    s.args.clone()
+}
+
+/// Record the complete viscous CG solve for one substep into batch.
+///
+/// params is the 100-word GpuSimParams block for the current substep; the
+/// kernel's trailing cg_bricks_len (word 100) and padding are appended here.
+pub fn Viscous.encode(
+    s: Viscous,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    params: [u32],
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let one: (u32, u32, u32) = (1u32, 1u32, 1u32)
+    let groups: (u32, u32, u32) = (s.bricks[0], s.bricks[1], s.bricks[2])
+    let pbase = vis_params_words(s, params)?
+    let k_freeze = ctx.ensure_kernel(VIS_GROUP, "freeze")?
+    let k_size_bricks = ctx.ensure_kernel(VIS_GROUP, "size_bricks")?
+    let k_start = ctx.ensure_kernel(VIS_GROUP, "start")?
+    let k_beta = ctx.ensure_kernel(VIS_GROUP, "beta")?
+    let k_direction = ctx.ensure_kernel(VIS_GROUP, "direction")?
+    let k_apply = ctx.ensure_kernel(VIS_GROUP, "apply_matrix")?
+    let k_alpha = ctx.ensure_kernel(VIS_GROUP, "alpha")?
+    let k_update = ctx.ensure_kernel(VIS_GROUP, "update")?
+
+    let binds_freeze: [ba_fluid_gpu.BufBind] = [
+        ba_fluid_gpu.bind_ro_f(VIS_SLOT_SDF, s.obs_sdf),
+        ba_fluid_gpu.bind_rw_f(VIS_SLOT_VELOCITY, s.vel),
+        ba_fluid_gpu.bind_rw_u(VIS_SLOT_WORK, s.fixed),
+        ba_fluid_gpu.bind_rw_u(VIS_SLOT_CG, s.schedule),
+    ]
+    batch.dispatch(mut ctx, k_freeze, groups, binds_freeze, pbase.clone())?
+
+    let binds_size_bricks: [ba_fluid_gpu.BufBind] = [
+        ba_fluid_gpu.bind_rw_u(VIS_SLOT_CG, s.schedule),
+        ba_fluid_gpu.bind_rw_u(VIS_SLOT_ARGS, s.args),
+    ]
+    batch.dispatch(mut ctx, k_size_bricks, one, binds_size_bricks, pbase.clone())?
+
+    let binds_start: [ba_fluid_gpu.BufBind] = [
+        ba_fluid_gpu.bind_ro_f(VIS_SLOT_SDF, s.obs_sdf),
+        ba_fluid_gpu.bind_ro_f(VIS_SLOT_WALL, s.obs_vel),
+        ba_fluid_gpu.bind_rw_f(VIS_SLOT_VELOCITY, s.vel),
+        ba_fluid_gpu.bind_rw_u(VIS_SLOT_RHS, s.vel_rhs),
+        ba_fluid_gpu.bind_rw_u(VIS_SLOT_WORK, s.fixed),
+        ba_fluid_gpu.bind_rw_u(VIS_SLOT_CG, s.schedule),
+    ]
+    batch.dispatch_indirect(mut ctx, k_start, s.args, 0u64, binds_start, pbase.clone())?
+
+    let iteration: u32 = 0u32
+    while iteration < s.iterations {
+        let binds_beta: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_rw_u(VIS_SLOT_CG, s.schedule),
+            ba_fluid_gpu.bind_rw_u(VIS_SLOT_ARGS, s.args),
+        ]
+        batch.dispatch(mut ctx, k_beta, one, binds_beta, pbase.clone())?
+        if iteration != 0u32 {
+            let binds_direction: [ba_fluid_gpu.BufBind] = [
+                ba_fluid_gpu.bind_rw_u(VIS_SLOT_RHS, s.vel_rhs),
+                ba_fluid_gpu.bind_rw_u(VIS_SLOT_WORK, s.fixed),
+                ba_fluid_gpu.bind_rw_u(VIS_SLOT_CG, s.schedule),
+            ]
+            batch.dispatch_indirect(mut ctx, k_direction, s.args, 0u64, binds_direction, pbase.clone())?
+        }
+        let binds_apply: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_rw_u(VIS_SLOT_RHS, s.vel_rhs),
+            ba_fluid_gpu.bind_rw_u(VIS_SLOT_WORK, s.fixed),
+            ba_fluid_gpu.bind_rw_u(VIS_SLOT_CG, s.schedule),
+        ]
+        batch.dispatch_indirect(mut ctx, k_apply, s.args, 0u64, binds_apply, pbase.clone())?
+        let binds_alpha: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_rw_u(VIS_SLOT_CG, s.schedule),
+            ba_fluid_gpu.bind_rw_u(VIS_SLOT_ARGS, s.args),
+        ]
+        batch.dispatch(mut ctx, k_alpha, one, binds_alpha, pbase.clone())?
+        let binds_update: [ba_fluid_gpu.BufBind] = [
+            ba_fluid_gpu.bind_rw_f(VIS_SLOT_VELOCITY, s.vel),
+            ba_fluid_gpu.bind_rw_u(VIS_SLOT_RHS, s.vel_rhs),
+            ba_fluid_gpu.bind_rw_u(VIS_SLOT_WORK, s.fixed),
+            ba_fluid_gpu.bind_rw_u(VIS_SLOT_CG, s.schedule),
+        ]
+        batch.dispatch_indirect(mut ctx, k_update, s.args, 0u64, binds_update, pbase.clone())?
+        iteration += 1u32
+    }
+}
+
+/// Convenience wrapper accepting a typed GpuSimParams block.
+pub fn Viscous.encode_sim(
+    s: Viscous,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    sim_params: ba_fluid_gpu.GpuSimParams,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let words = sim_params.to_words()
+    s.encode(mut batch, mut ctx, words.view_of())?
+}
+
+/// Run the complete viscous CG solve in its own batch and submit it to ctx.
+pub fn Viscous.run(
+    s: Viscous,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    params: [u32],
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    s.encode(mut batch, mut ctx, params)?
+    batch.flush(mut ctx)?
+}
+
+/// Run the complete viscous CG solve from a typed GpuSimParams block.
+pub fn Viscous.run_sim(
+    s: Viscous,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    sim_params: ba_fluid_gpu.GpuSimParams,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    s.encode_sim(mut batch, mut ctx, sim_params)?
+    batch.flush(mut ctx)?
+}

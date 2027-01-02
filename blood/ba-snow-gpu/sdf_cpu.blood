@@ -1,0 +1,1286 @@
+namespace ba_snow_gpu
+
+// Mesh distance fields (CPU builder and sampler).
+// Mirrors crates/ba-snow-gpu/src/sdf.rs MeshSdf CPU production code.
+
+priv const sdfc_BAND_VOXELS: f32 = 3.0f32
+// u64 MAX / 4
+priv const sdfc_INF_DIST: u64 = 0x3fffffffffffffffu64
+
+/// A regular-lattice signed distance field built from a triangle mesh.
+pub struct MeshSdf {
+    pub origin: [f32; 3]
+    pub voxel: f32
+    pub dims: [u32; 3]
+    /// Metres, x fastest, sample i at origin + i * voxel, negative inside.
+    pub phi: Vec<f32>
+    /// Empty, or per sample surface velocity.
+    pub velocity: Vec<[f32; 3]>
+}
+
+/// Margin: metres of lattice kept around the bounds. Shell: half thickness for
+/// surfaces of open meshes (closed meshes ignore it).
+pub fn MeshSdf.build(
+    vertices: [[f32; 3]],
+    triangles: [[u32; 3]],
+    voxel: f32,
+    margin: f32,
+    shell: f32,
+) -> MeshSdf fails { SnowError } {
+    let no_velocities: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let no_clamp: Option<([f32; 3], [f32; 3])> = .None
+    let out: MeshSdf = sdfc_build_inner(
+        vertices,
+        no_velocities.view_of(),
+        false,
+        triangles,
+        voxel,
+        margin,
+        shell,
+        no_clamp,
+    )?
+    out
+}
+
+/// Builds a mesh distance field clamped to clamp = (min, max) (plus margin).
+/// For large static terrain meshes, avoids building voxels outside the active
+/// simulation domain.
+pub fn MeshSdf.build_in_bounds(
+    vertices: [[f32; 3]],
+    triangles: [[u32; 3]],
+    voxel: f32,
+    margin: f32,
+    shell: f32,
+    clamp: Option<([f32; 3], [f32; 3])>,
+) -> MeshSdf fails { SnowError } {
+    let no_velocities: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let out: MeshSdf = sdfc_build_inner(
+        vertices,
+        no_velocities.view_of(),
+        false,
+        triangles,
+        voxel,
+        margin,
+        shell,
+        clamp,
+    )?
+    out
+}
+
+pub fn MeshSdf.build_moving(
+    vertices: [[f32; 3]],
+    velocities: [[f32; 3]],
+    triangles: [[u32; 3]],
+    voxel: f32,
+    margin: f32,
+    shell: f32,
+) -> MeshSdf fails { SnowError } {
+    let no_clamp: Option<([f32; 3], [f32; 3])> = .None
+    let out: MeshSdf = sdfc_build_inner(
+        vertices,
+        velocities,
+        true,
+        triangles,
+        voxel,
+        margin,
+        shell,
+        no_clamp,
+    )?
+    out
+}
+
+pub fn MeshSdf.sample(s: MeshSdf, p: [f32; 3]) -> f32 {
+    let q: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let outside2: f64 = 0.0f64
+    let c: u64 = 0u64
+    while c < 3u64 {
+        let maxq: f64 = (s.dims[c] - 1u32).to_f64()
+        let raw: f64 = (p[c].to_f64() - s.origin[c].to_f64()) / s.voxel.to_f64()
+        let clamped: f64 = std.f64.clamp(raw, 0.0f64, maxq)
+        let d: f64 = (raw - clamped) * s.voxel.to_f64()
+        outside2 += d * d
+        q[c] = clamped
+        c += 1u64
+    }
+    let lo: [u64; 3] = [0u64, 0u64, 0u64]
+    let t: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let c2: u64 = 0u64
+    while c2 < 3u64 {
+        let n: u64 = s.dims[c2].to_u64()
+        if n == 1u64 {
+            lo[c2] = 0u64
+            t[c2] = 0.0f64
+        } else {
+            let raw_l: u64 = std.f64.floor(q[c2]).to_u64()
+            let l: u64 = if raw_l < n - 2u64 { raw_l } else { n - 2u64 }
+            lo[c2] = l
+            t[c2] = q[c2] - l.to_f64()
+        }
+        c2 += 1u64
+    }
+    let nx: u64 = s.dims[0].to_u64()
+    let ny: u64 = s.dims[1].to_u64()
+    let layer: u64 = nx * ny
+    let dx: u64 = if s.dims[0] > 1u32 { 1u64 } else { 0u64 }
+    let dy: u64 = if s.dims[1] > 1u32 { layer } else { 0u64 }
+    let dz: u64 = if s.dims[2] > 1u32 { nx } else { 0u64 }
+    let base: u64 = lo[2] * layer + lo[1] * nx + lo[0]
+    let i000: u64 = base
+    let i100: u64 = base + dx
+    let i010: u64 = base + dz
+    let i110: u64 = base + dz + dx
+    let i001: u64 = base + dy
+    let i101: u64 = base + dy + dx
+    let i011: u64 = base + dy + dz
+    let i111: u64 = base + dy + dz + dx
+    let c00: f64 = sdfc_lerp(s.phi[i000].to_f64(), s.phi[i100].to_f64(), t[0])
+    let c10: f64 = sdfc_lerp(s.phi[i010].to_f64(), s.phi[i110].to_f64(), t[0])
+    let c01: f64 = sdfc_lerp(s.phi[i001].to_f64(), s.phi[i101].to_f64(), t[0])
+    let c11: f64 = sdfc_lerp(s.phi[i011].to_f64(), s.phi[i111].to_f64(), t[0])
+    let c0: f64 = sdfc_lerp(c00, c10, t[1])
+    let c1: f64 = sdfc_lerp(c01, c11, t[1])
+    let value: f64 = sdfc_lerp(c0, c1, t[2])
+    (value + std.f64.sqrt(outside2)).to_f32()
+}
+
+pub fn MeshSdf.normal(s: MeshSdf, p: [f32; 3]) -> [f32; 3] {
+    let h: f32 = 0.5f32 * s.voxel
+    let n: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let c: u64 = 0u64
+    while c < 3u64 {
+        let a: [f32; 3] = p
+        let b: [f32; 3] = p
+        a[c] -= h
+        b[c] += h
+        n[c] = s.sample(b) - s.sample(a)
+        c += 1u64
+    }
+    let len: f32 = std.f32.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+    if len > 0.0f32 && std.f32.is_finite(len) {
+        [n[0] / len, n[1] / len, n[2] / len]
+    } else {
+        [0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+priv fn sdfc_lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+priv fn sdfc_imax(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn sdfc_imin(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct sdfc_Key {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+@derive(Copy)
+priv struct sdfc_SeedCodec {
+    priv bx: u32
+    priv by: u32
+    priv mask_x: u64
+    priv mask_y: u64
+    priv mask_z: u64
+}
+
+priv fn sdfc_coord_bits(n: u32) -> u32 {
+    32u32 - std.u32.leading_zeros(n - 1u32)
+}
+
+priv fn sdfc_seed_mask(bits: u32) -> u64 {
+    if bits == 0u32 { 0u64 } else { (1u64 << bits.to_u64()) - 1u64 }
+}
+
+priv fn sdfc_seed_codec_new(dims: [u32; 3]) -> Option<sdfc_SeedCodec> {
+    let bx: u32 = sdfc_coord_bits(dims[0])
+    let by: u32 = sdfc_coord_bits(dims[1])
+    let bz: u32 = sdfc_coord_bits(dims[2])
+    if bx + by + bz >= 64u32 {
+        return Option.None
+    }
+    Option.Some(sdfc_SeedCodec {
+        bx: bx
+        by: by
+        mask_x: sdfc_seed_mask(bx)
+        mask_y: sdfc_seed_mask(by)
+        mask_z: sdfc_seed_mask(bz)
+    })
+}
+
+@overflow(wrap)
+priv fn sdfc_seed_pack(codec: sdfc_SeedCodec, x: u32, y: u32, z: u32) -> u64 {
+    x.to_u64() | (y.to_u64() << codec.bx.to_u64()) | (z.to_u64() << (codec.bx + codec.by).to_u64())
+}
+
+@overflow(wrap)
+priv fn sdfc_seed_decode(codec: sdfc_SeedCodec, packed: u64) -> (u32, u32, u32) {
+    let x: u32 = (packed & codec.mask_x).to_u32()
+    let y: u32 = ((packed >> codec.bx.to_u64()) & codec.mask_y).to_u32()
+    let z: u32 = ((packed >> (codec.bx + codec.by).to_u64()) & codec.mask_z).to_u32()
+    (x, y, z)
+}
+
+priv fn sdfc_validate(
+    vertices: [[f32; 3]],
+    velocities: [[f32; 3]],
+    has_velocities: bool,
+    triangles: [[u32; 3]],
+    voxel: f32,
+    margin: f32,
+    shell: f32,
+) fails { SnowError } {
+    if vertices.len() == 0u64 {
+        fail err_geom("mesh needs at least one vertex")
+    }
+    if triangles.len() == 0u64 {
+        fail err_geom("mesh needs at least one triangle")
+    }
+    if vertices.len() > 4294967295u64 {
+        fail err_geom("too many vertices for index storage")
+    }
+    if !std.f32.is_finite(voxel) || voxel <= 0.0f32 {
+        fail err_config("voxel size must be finite and positive")
+    }
+    if !std.f32.is_finite(margin) || margin < 0.0f32 {
+        fail err_config("margin must be finite and non-negative")
+    }
+    if !std.f32.is_finite(shell) || shell < 0.0f32 {
+        fail err_config("shell must be finite and non-negative")
+    }
+    let vi: u64 = 0u64
+    while vi < vertices.len() {
+        let v: [f32; 3] = vertices[vi]
+        if !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2]) {
+            fail err_geom("vertex ${vi} is not finite")
+        }
+        vi += 1u64
+    }
+    if has_velocities {
+        if velocities.len() != vertices.len() {
+            fail err_geom("velocity count ${velocities.len()} does not match vertex count ${vertices.len()}")
+        }
+        let vj: u64 = 0u64
+        while vj < velocities.len() {
+            let v: [f32; 3] = velocities[vj]
+            if !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2]) {
+                fail err_geom("velocity ${vj} is not finite")
+            }
+            vj += 1u64
+        }
+    }
+    let ti: u64 = 0u64
+    while ti < triangles.len() {
+        let t: [u32; 3] = triangles[ti]
+        let corner: u64 = 0u64
+        while corner < 3u64 {
+            let idx: u32 = t[corner]
+            if idx.to_u64() >= vertices.len() {
+                fail err_geom("triangle ${ti} references vertex ${idx} out of range")
+            }
+            corner += 1u64
+        }
+        ti += 1u64
+    }
+}
+
+priv fn sdfc_canon_bits(x: f32) -> u32 {
+    if x == 0.0f32 { 0u32 } else { std.f32.to_bits(x) }
+}
+
+priv fn sdfc_push_raw_edge(mut raw: Vec<u64>, a: u32, b: u32) {
+    if a != b {
+        let lo: u32 = if a < b { a } else { b }
+        let hi: u32 = if a < b { b } else { a }
+        raw.push((lo.to_u64() << 32u64) | hi.to_u64())
+    }
+}
+
+priv fn sdfc_weld_of(mut ids: Map<sdfc_Key, u32>, vertices: [[f32; 3]], vi: u32) -> u32 {
+    let v: [f32; 3] = vertices[vi.to_u64()]
+    let key: sdfc_Key = sdfc_Key {
+        x: sdfc_canon_bits(v[0])
+        y: sdfc_canon_bits(v[1])
+        z: sdfc_canon_bits(v[2])
+    }
+    let found: Option<u32> = ids.lookup(key)
+    if found is .Some(id) {
+        return id
+    }
+    let next: u32 = ids.len().to_u32()
+    ids.insert(key, next)
+    next
+}
+
+priv fn sdfc_is_open_mesh(vertices: [[f32; 3]], triangles: [[u32; 3]]) -> bool {
+    let raw: Vec<u64> = Vec.with_capacity<u64>(triangles.len() * 3u64)
+    let ti: u64 = 0u64
+    while ti < triangles.len() {
+        let t: [u32; 3] = triangles[ti]
+        sdfc_push_raw_edge(mut raw, t[0], t[1])
+        sdfc_push_raw_edge(mut raw, t[1], t[2])
+        sdfc_push_raw_edge(mut raw, t[2], t[0])
+        ti += 1u64
+    }
+    raw.sort()
+    let unpaired: Vec<u64> = Vec.with_capacity<u64>(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let k: u64 = raw[i]
+        let j: u64 = i + 1u64
+        while j < raw.len() && raw[j] == k {
+            j += 1u64
+        }
+        if j - i == 1u64 {
+            unpaired.push(k)
+        }
+        i = j
+    }
+    if unpaired.len() == 0u64 {
+        return false
+    }
+    let ids: Map<sdfc_Key, u32> = Map.with_capacity<sdfc_Key, u32>(unpaired.len())
+    let edges: Map<u64, u32> = Map.with_capacity<u64, u32>(unpaired.len())
+    let up: u64 = 0u64
+    while up < unpaired.len() {
+        let k: u64 = unpaired[up]
+        let a: u32 = (k >> 32u64).to_u32()
+        let b: u32 = k.to_u32()
+        let wa: u32 = sdfc_weld_of(mut ids, vertices, a)
+        let wb: u32 = sdfc_weld_of(mut ids, vertices, b)
+        if wa != wb {
+            let lo: u32 = if wa < wb { wa } else { wb }
+            let hi: u32 = if wa < wb { wb } else { wa }
+            let key: u64 = (lo.to_u64() << 32u64) | hi.to_u64()
+            let cur: u32 = edges.lookup(key) ?? 0u32
+            edges.insert(key, cur + 1u32)
+        }
+        up += 1u64
+    }
+    let vals: [u32] = edges.values_view()
+    let vi: u64 = 0u64
+    while vi < vals.len() {
+        if vals[vi] == 1u32 {
+            return true
+        }
+        vi += 1u64
+    }
+    false
+}
+
+priv fn sdfc_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn sdfc_dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx: f32 = a[0] - b[0]
+    let dy: f32 = a[1] - b[1]
+    let dz: f32 = a[2] - b[2]
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn sdfc_point_weights_dist2(
+    p: [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+    w: [f32; 3],
+) -> f32 {
+    let x: f32 = w[0] * a[0] + w[1] * b[0] + w[2] * c[0]
+    let y: f32 = w[0] * a[1] + w[1] * b[1] + w[2] * c[1]
+    let z: f32 = w[0] * a[2] + w[1] * b[2] + w[2] * c[2]
+    let dx: f32 = p[0] - x
+    let dy: f32 = p[1] - y
+    let dz: f32 = p[2] - z
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn sdfc_closest_triangle(
+    p: [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+) -> (f32, [f32; 3]) {
+    let ab: [f32; 3] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    let ac: [f32; 3] = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+    let ap: [f32; 3] = [p[0] - a[0], p[1] - a[1], p[2] - a[2]]
+    let d1: f32 = sdfc_dot3(ab, ap)
+    let d2: f32 = sdfc_dot3(ac, ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 {
+        return (sdfc_dist2(p, a), [1.0f32, 0.0f32, 0.0f32])
+    }
+    let bp: [f32; 3] = [p[0] - b[0], p[1] - b[1], p[2] - b[2]]
+    let d3: f32 = sdfc_dot3(ab, bp)
+    let d4: f32 = sdfc_dot3(ac, bp)
+    if d3 >= 0.0f32 && d4 <= d3 {
+        return (sdfc_dist2(p, b), [0.0f32, 1.0f32, 0.0f32])
+    }
+    let vc: f32 = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let den_ab: f32 = d1 - d3
+        let v_ab: f32 = if den_ab == 0.0f32 { 0.0f32 } else { d1 / den_ab }
+        let w_ab: [f32; 3] = [1.0f32 - v_ab, v_ab, 0.0f32]
+        return (sdfc_point_weights_dist2(p, a, b, c, w_ab), w_ab)
+    }
+    let cp: [f32; 3] = [p[0] - c[0], p[1] - c[1], p[2] - c[2]]
+    let d5: f32 = sdfc_dot3(ab, cp)
+    let d6: f32 = sdfc_dot3(ac, cp)
+    if d6 >= 0.0f32 && d5 <= d6 {
+        return (sdfc_dist2(p, c), [0.0f32, 0.0f32, 1.0f32])
+    }
+    let vb: f32 = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let den_ac: f32 = d2 - d6
+        let w_ac_s: f32 = if den_ac == 0.0f32 { 0.0f32 } else { d2 / den_ac }
+        let w_ac: [f32; 3] = [1.0f32 - w_ac_s, 0.0f32, w_ac_s]
+        return (sdfc_point_weights_dist2(p, a, b, c, w_ac), w_ac)
+    }
+    let va: f32 = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        let den_bc: f32 = (d4 - d3) + (d5 - d6)
+        let w_bc_s: f32 = if den_bc == 0.0f32 { 0.0f32 } else { (d4 - d3) / den_bc }
+        let w_bc: [f32; 3] = [0.0f32, 1.0f32 - w_bc_s, w_bc_s]
+        return (sdfc_point_weights_dist2(p, a, b, c, w_bc), w_bc)
+    }
+    let sum: f32 = va + vb + vc
+    if sum == 0.0f32 || !std.f32.is_finite(sum) {
+        let da: f32 = sdfc_dist2(p, a)
+        let db: f32 = sdfc_dist2(p, b)
+        let dc: f32 = sdfc_dist2(p, c)
+        if da <= db && da <= dc {
+            return (da, [1.0f32, 0.0f32, 0.0f32])
+        }
+        if db <= dc {
+            return (db, [0.0f32, 1.0f32, 0.0f32])
+        }
+        return (dc, [0.0f32, 0.0f32, 1.0f32])
+    }
+    let v_face: f32 = vb / sum
+    let w_face: f32 = vc / sum
+    let weights: [f32; 3] = [1.0f32 - v_face - w_face, v_face, w_face]
+    (sdfc_point_weights_dist2(p, a, b, c, weights), weights)
+}
+
+@overflow(wrap)
+priv fn sdfc_edt_line(
+    f: Vec<u64>,
+    fa: Vec<u64>,
+    mut d: Vec<u64>,
+    mut da: Vec<u64>,
+    mut v: Vec<u64>,
+    mut z: Vec<f64>,
+) {
+    let n: u64 = f.len()
+    let have: bool = false
+    let k: u64 = 0u64
+    let q: u64 = 0u64
+    while q < n {
+        let fq: u64 = f[q]
+        if fq < sdfc_INF_DIST {
+            if !have {
+                v[0u64] = q
+                z[0u64] = std.f64.NEG_INFINITY
+                have = true
+            } else {
+                let fq_term: f64 = fq.to_f64() + (q * q).to_f64()
+                let settled: bool = false
+                while !settled {
+                    let vk0: u64 = v[k]
+                    let s: f64 = (fq_term - (f[vk0].to_f64() + (vk0 * vk0).to_f64())) / (2.0f64 * (q.to_f64() - vk0.to_f64()))
+                    if s <= z[k] {
+                        k -= 1u64
+                    } else {
+                        k += 1u64
+                        v[k] = q
+                        z[k] = s
+                        settled = true
+                    }
+                }
+            }
+        }
+        q += 1u64
+    }
+    if !have {
+        let qe: u64 = 0u64
+        while qe < n {
+            d[qe] = sdfc_INF_DIST
+            da[qe] = std.u64.MAX
+            qe += 1u64
+        }
+        return
+    }
+    z[k + 1u64] = std.f64.INFINITY
+    let kk: u64 = 0u64
+    let qs: u64 = 0u64
+    while qs < n {
+        while z[kk + 1u64] < qs.to_f64() {
+            kk += 1u64
+        }
+        let vk: u64 = v[kk]
+        let diff: i64 = qs.to_i64() - vk.to_i64()
+        d[qs] = f[vk] + (diff * diff).to_u64()
+        da[qs] = fa[vk]
+        qs += 1u64
+    }
+}
+
+priv fn sdfc_edt_axis(
+    mut dist: Vec<u64>,
+    mut arg: Vec<u64>,
+    dims: [u32; 3],
+    axis: u64,
+) {
+    let nx: u64 = dims[0].to_u64()
+    let ny: u64 = dims[1].to_u64()
+    let nz: u64 = dims[2].to_u64()
+    let layer: u64 = nx * ny
+    let n: u64 = 0u64
+    let stride: u64 = 0u64
+    let lines: u64 = 0u64
+    if axis == 0u64 {
+        n = nx
+        stride = 1u64
+        lines = ny * nz
+    } else if axis == 1u64 {
+        n = ny
+        stride = nx
+        lines = nz * nx
+    } else {
+        n = nz
+        stride = layer
+        lines = nx * ny
+    }
+    let f: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let fa: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let d: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let da: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let v: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let z: Vec<f64> = Vec.filled<f64>(n + 1u64, 0.0f64)
+    let line: u64 = 0u64
+    while line < lines {
+        let offset: u64 = if axis == 0u64 {
+            line * nx
+        } else if axis == 1u64 {
+            (line / nx) * layer + line % nx
+        } else {
+            line
+        }
+        let q: u64 = 0u64
+        while q < n {
+            let idx: u64 = offset + q * stride
+            f[q] = dist[idx]
+            fa[q] = arg[idx]
+            q += 1u64
+        }
+        sdfc_edt_line(f, fa, mut d, mut da, mut v, mut z)
+        let q2: u64 = 0u64
+        while q2 < n {
+            let idx: u64 = offset + q2 * stride
+            dist[idx] = d[q2]
+            arg[idx] = da[q2]
+            q2 += 1u64
+        }
+        line += 1u64
+    }
+}
+
+priv fn sdfc_owns_edge(a_u: f64, a_v: f64, b_u: f64, b_v: f64) -> bool {
+    let du: f64 = b_u - a_u
+    let dv: f64 = b_v - a_v
+    dv > 0.0f64 || (dv == 0.0f64 && du < 0.0f64)
+}
+
+priv fn sdfc_projection_hit(
+    a_u: f64,
+    a_v: f64,
+    b_u: f64,
+    b_v: f64,
+    c_u: f64,
+    c_v: f64,
+    wa: f64,
+    wb: f64,
+    wc: f64,
+    pu: f64,
+    pv: f64,
+    area: f64,
+) -> Option<f64> {
+    let e_ab: f64 = (b_u - a_u) * (pv - a_v) - (b_v - a_v) * (pu - a_u)
+    if e_ab < 0.0f64 || (e_ab == 0.0f64 && !sdfc_owns_edge(a_u, a_v, b_u, b_v)) {
+        return Option.None
+    }
+    let e_bc: f64 = (c_u - b_u) * (pv - b_v) - (c_v - b_v) * (pu - b_u)
+    if e_bc < 0.0f64 || (e_bc == 0.0f64 && !sdfc_owns_edge(b_u, b_v, c_u, c_v)) {
+        return Option.None
+    }
+    let e_ca: f64 = (a_u - c_u) * (pv - c_v) - (a_v - c_v) * (pu - c_u)
+    if e_ca < 0.0f64 || (e_ca == 0.0f64 && !sdfc_owns_edge(c_u, c_v, a_u, a_v)) {
+        return Option.None
+    }
+    Option.Some((e_bc * wa + e_ca * wb + e_ab * wc) / area)
+}
+
+@overflow(wrap)
+priv fn sdfc_emit_vote(
+    mut diff: Vec<i32>,
+    a_u: f64,
+    a_v: f64,
+    b_u: f64,
+    b_v: f64,
+    c_u: f64,
+    c_v: f64,
+    wa_ax: f64,
+    wb_ax: f64,
+    wc_ax: f64,
+    pu: f64,
+    pv: f64,
+    area_abs: f64,
+    sign: i32,
+    row: i64,
+    l: u64,
+) {
+    let hit: Option<f64> = sdfc_projection_hit(
+        a_u, a_v, b_u, b_v, c_u, c_v, wa_ax, wb_ax, wc_ax, pu, pv, area_abs,
+    )
+    if hit is .Some(t_hit) {
+        let kf: f64 = std.f64.ceil(t_hit)
+        if kf > 0.0f64 {
+            let k: u64 = if kf >= l.to_f64() { l } else { kf.to_u64() }
+            let off: u64 = row.to_u64() * l
+            diff[off] += sign
+            if k < l {
+                diff[off + k] -= sign
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn sdfc_compute_votes(
+    q64: Vec<[f64; 3]>,
+    triangles: [[u32; 3]],
+    dims: [u32; 3],
+) -> Vec<u8> {
+    let nx: u64 = dims[0].to_u64()
+    let ny: u64 = dims[1].to_u64()
+    let nz: u64 = dims[2].to_u64()
+    let total: u64 = nx * ny * nz
+    let votes: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let diff: Vec<i32> = Vec.filled<i32>(total, 0i32)
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        let u_idx: u64 = 0u64
+        let v_idx: u64 = 0u64
+        let ax_idx: u64 = 0u64
+        let nu: u64 = 0u64
+        let nv: u64 = 0u64
+        let l: u64 = 0u64
+        let v_major: bool = false
+        if axis == 0u64 {
+            u_idx = 1u64
+            v_idx = 2u64
+            ax_idx = 0u64
+            nu = ny
+            nv = nz
+            l = nx
+            v_major = true
+        } else if axis == 1u64 {
+            u_idx = 2u64
+            v_idx = 0u64
+            ax_idx = 1u64
+            nu = nz
+            nv = nx
+            l = ny
+            v_major = false
+        } else {
+            u_idx = 0u64
+            v_idx = 1u64
+            ax_idx = 2u64
+            nu = nx
+            nv = ny
+            l = nz
+            v_major = true
+        }
+        let rows: u64 = nu * nv
+        let nu_i: i64 = nu.to_i64()
+        let rows_i: i64 = rows.to_i64()
+        let ti: u64 = 0u64
+        while ti < triangles.len() {
+            let tri: [u32; 3] = triangles[ti]
+            let a: [f64; 3] = q64[tri[0].to_u64()]
+            let b: [f64; 3] = q64[tri[1].to_u64()]
+            let c: [f64; 3] = q64[tri[2].to_u64()]
+            let pau: f64 = a[u_idx]
+            let pav: f64 = a[v_idx]
+            let pbu: f64 = b[u_idx]
+            let pbv: f64 = b[v_idx]
+            let pcu: f64 = c[u_idx]
+            let pcv: f64 = c[v_idx]
+            let area: f64 = (pbu - pau) * (pcv - pav) - (pbv - pav) * (pcu - pau)
+            if area != 0.0f64 {
+                let pa_u: f64 = pau
+                let pa_v: f64 = pav
+                let pb_u: f64 = pbu
+                let pb_v: f64 = pbv
+                let pc_u: f64 = pcu
+                let pc_v: f64 = pcv
+                let wa_ax: f64 = a[ax_idx]
+                let wb_ax: f64 = b[ax_idx]
+                let wc_ax: f64 = c[ax_idx]
+                let sign: i32 = 1i32
+                let area_abs: f64 = area
+                if area < 0.0f64 {
+                    pb_u = pcu
+                    pb_v = pcv
+                    pc_u = pbu
+                    pc_v = pbv
+                    wb_ax = c[ax_idx]
+                    wc_ax = b[ax_idx]
+                    sign = -1i32
+                    area_abs = 0.0f64 - area
+                }
+                let umin: i64 = sdfc_imax(
+                    std.f64.floor(std.f64.min(std.f64.min(pa_u, pb_u), pc_u)).to_i64(),
+                    0i64,
+                )
+                let umax: i64 = sdfc_imin(
+                    std.f64.ceil(std.f64.max(std.f64.max(pa_u, pb_u), pc_u)).to_i64(),
+                    nu_i - 1i64,
+                )
+                let vmin: i64 = sdfc_imax(
+                    std.f64.floor(std.f64.min(std.f64.min(pa_v, pb_v), pc_v)).to_i64(),
+                    0i64,
+                )
+                let vmax: i64 = sdfc_imin(
+                    std.f64.ceil(std.f64.max(std.f64.max(pa_v, pb_v), pc_v)).to_i64(),
+                    nv.to_i64() - 1i64,
+                )
+                if umin <= umax && vmin <= vmax {
+                    let r_min: i64 = if v_major {
+                        vmin * nu_i + umin
+                    } else {
+                        umin * nv.to_i64() + vmin
+                    }
+                    let r_max: i64 = if v_major {
+                        vmax * nu_i + umax
+                    } else {
+                        umax * nv.to_i64() + vmax
+                    }
+                    if !(r_max < 0i64 || r_min >= rows_i) {
+                        if v_major {
+                            let vv: i64 = vmin
+                            while vv <= vmax {
+                                let rbase: i64 = vv * nu_i
+                                let uu: i64 = umin
+                                while uu <= umax {
+                                    let row: i64 = rbase + uu
+                                    sdfc_emit_vote(
+                                        mut diff,
+                                        pa_u,
+                                        pa_v,
+                                        pb_u,
+                                        pb_v,
+                                        pc_u,
+                                        pc_v,
+                                        wa_ax,
+                                        wb_ax,
+                                        wc_ax,
+                                        uu.to_f64(),
+                                        vv.to_f64(),
+                                        area_abs,
+                                        sign,
+                                        row,
+                                        l,
+                                    )
+                                    uu += 1i64
+                                }
+                                vv += 1i64
+                            }
+                        } else {
+                            let uu: i64 = umin
+                            while uu <= umax {
+                                let rbase2: i64 = uu * nv.to_i64()
+                                let vv: i64 = vmin
+                                while vv <= vmax {
+                                    let row: i64 = rbase2 + vv
+                                    sdfc_emit_vote(
+                                        mut diff,
+                                        pa_u,
+                                        pa_v,
+                                        pb_u,
+                                        pb_v,
+                                        pc_u,
+                                        pc_v,
+                                        wa_ax,
+                                        wb_ax,
+                                        wc_ax,
+                                        uu.to_f64(),
+                                        vv.to_f64(),
+                                        area_abs,
+                                        sign,
+                                        row,
+                                        l,
+                                    )
+                                    vv += 1i64
+                                }
+                                uu += 1i64
+                            }
+                        }
+                    }
+                }
+            }
+            ti += 1u64
+        }
+        if axis == 0u64 {
+            let r: u64 = 0u64
+            while r < rows {
+                let off: u64 = r * l
+                let acc: i32 = 0i32
+                let sbase: u64 = r * nx
+                let i2: u64 = 0u64
+                while i2 < l {
+                    acc += diff[off + i2]
+                    diff[off + i2] = 0i32
+                    if acc != 0i32 {
+                        votes[sbase + i2] += 1u8
+                    }
+                    i2 += 1u64
+                }
+                r += 1u64
+            }
+        } else if axis == 1u64 {
+            let r: u64 = 0u64
+            while r < rows {
+                let off: u64 = r * l
+                let acc: i32 = 0i32
+                let z2: u64 = r / nx
+                let x2: u64 = r % nx
+                let sbase: u64 = z2 * ny * nx + x2
+                let i2: u64 = 0u64
+                while i2 < l {
+                    acc += diff[off + i2]
+                    diff[off + i2] = 0i32
+                    if acc != 0i32 {
+                        votes[sbase + i2 * nx] += 1u8
+                    }
+                    i2 += 1u64
+                }
+                r += 1u64
+            }
+        } else {
+            let r: u64 = 0u64
+            while r < rows {
+                let off: u64 = r * l
+                let acc: i32 = 0i32
+                let i2: u64 = 0u64
+                while i2 < l {
+                    acc += diff[off + i2]
+                    diff[off + i2] = 0i32
+                    if acc != 0i32 {
+                        votes[i2 * ny * nx + r] += 1u8
+                    }
+                    i2 += 1u64
+                }
+                r += 1u64
+            }
+        }
+        axis += 1u64
+    }
+    votes
+}
+
+priv fn sdfc_build_inner(
+    vertices: [[f32; 3]],
+    velocities: [[f32; 3]],
+    has_velocities: bool,
+    triangles: [[u32; 3]],
+    voxel: f32,
+    margin: f32,
+    shell: f32,
+    clamp: Option<([f32; 3], [f32; 3])>,
+) -> MeshSdf fails { SnowError } {
+    sdfc_validate(vertices, velocities, has_velocities, triangles, voxel, margin, shell)?
+
+    let bmin: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let bmax: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    let vi: u64 = 0u64
+    while vi < vertices.len() {
+        let v: [f32; 3] = vertices[vi]
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let x: f64 = v[c].to_f64()
+            bmin[c] = std.f64.min(bmin[c], x)
+            bmax[c] = std.f64.max(bmax[c], x)
+            c += 1u64
+        }
+        vi += 1u64
+    }
+    let margin64: f64 = margin.to_f64()
+    let has_clamp: bool = false
+    let clamp_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let clamp_max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    if clamp is .Some(bounds) {
+        has_clamp = true
+        clamp_min = bounds.0
+        clamp_max = bounds.1
+    }
+    if has_clamp {
+        let pad: f64 = margin64 + sdfc_BAND_VOXELS.to_f64() * voxel.to_f64()
+        let c: u64 = 0u64
+        while c < 3u64 {
+            bmin[c] = std.f64.max(bmin[c], clamp_min[c].to_f64() - pad)
+            bmax[c] = std.f64.min(bmax[c], clamp_max[c].to_f64() + pad)
+            c += 1u64
+        }
+        if bmin[0] > bmax[0] || bmin[1] > bmax[1] || bmin[2] > bmax[2] {
+            let phi_empty: Vec<f32> = Vec.filled<f32>(1u64, 1.0e6f32)
+            let vel_empty: Vec<[f32; 3]> = if has_velocities {
+                Vec.filled<[f32; 3]>(1u64, [0.0f32, 0.0f32, 0.0f32])
+            } else {
+                Vec.new<[f32; 3]>()
+            }
+            return MeshSdf {
+                origin: clamp_min
+                voxel: voxel
+                dims: [1u32, 1u32, 1u32]
+                phi: move phi_empty
+                velocity: move vel_empty
+            }
+        }
+    }
+    let origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let c_orig: u64 = 0u64
+    while c_orig < 3u64 {
+        origin[c_orig] = (bmin[c_orig] - margin64).to_f32()
+        c_orig += 1u64
+    }
+    let dims: [u32; 3] = [0u32, 0u32, 0u32]
+    let c_dim: u64 = 0u64
+    while c_dim < 3u64 {
+        let span: f64 = bmax[c_dim] + margin64 - origin[c_dim].to_f64()
+        if span <= 0.0f64 {
+            dims[c_dim] = 1u32
+        } else {
+            let step: f64 = std.f64.ceil(span / voxel.to_f64())
+            if !std.f64.is_finite(step) || step > (4294967295.0f64 - 1.0f64) {
+                fail err_config("lattice dimensions overflow")
+            }
+            dims[c_dim] = step.to_u32() + 1u32
+        }
+        c_dim += 1u64
+    }
+    let nx: u64 = dims[0].to_u64()
+    let ny: u64 = dims[1].to_u64()
+    let nz: u64 = dims[2].to_u64()
+    if ny > std.u64.MAX / nx {
+        fail err_config("lattice size overflow")
+    }
+    let total_xy: u64 = nx * ny
+    if nz > std.u64.MAX / total_xy {
+        fail err_config("lattice size overflow")
+    }
+    let total: u64 = total_xy * nz
+    if total > 9223372036854775807u64 / 12u64 {
+        fail err_config("lattice size overflow")
+    }
+    if triangles.len() > 4294967295u64 {
+        fail err_geom("too many triangles for index storage")
+    }
+
+    let open0: bool = sdfc_is_open_mesh(vertices, triangles)
+
+    let active_tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(triangles.len())
+    if has_clamp {
+        let band_m: f32 = (sdfc_BAND_VOXELS + 1.0f32) * voxel
+        let tlo: [f32; 3] = [
+            origin[0] - band_m,
+            origin[1] - band_m,
+            origin[2] - band_m,
+        ]
+        let thi: [f32; 3] = [
+            origin[0] + dims[0].to_f32() * voxel + band_m,
+            origin[1] + dims[1].to_f32() * voxel + band_m,
+            origin[2] + dims[2].to_f32() * voxel + band_m,
+        ]
+        let ti: u64 = 0u64
+        while ti < triangles.len() {
+            let t: [u32; 3] = triangles[ti]
+            let a: [f32; 3] = vertices[t[0].to_u64()]
+            let b: [f32; 3] = vertices[t[1].to_u64()]
+            let c: [f32; 3] = vertices[t[2].to_u64()]
+            let mx0: f32 = std.f32.max(std.f32.max(a[0], b[0]), c[0])
+            let mn0: f32 = std.f32.min(std.f32.min(a[0], b[0]), c[0])
+            let mx1: f32 = std.f32.max(std.f32.max(a[1], b[1]), c[1])
+            let mn1: f32 = std.f32.min(std.f32.min(a[1], b[1]), c[1])
+            let mx2: f32 = std.f32.max(std.f32.max(a[2], b[2]), c[2])
+            let mn2: f32 = std.f32.min(std.f32.min(a[2], b[2]), c[2])
+            if mx0 >= tlo[0]
+                && mn0 <= thi[0]
+                && mx1 >= tlo[1]
+                && mn1 <= thi[1]
+                && mx2 >= tlo[2]
+                && mn2 <= thi[2] {
+                active_tris.push(t)
+            }
+            ti += 1u64
+        }
+        if active_tris.len() == 0u64 {
+            let phi_empty2: Vec<f32> = Vec.filled<f32>(1u64, 1.0e6f32)
+            let vel_empty2: Vec<[f32; 3]> = if has_velocities {
+                Vec.filled<[f32; 3]>(1u64, [0.0f32, 0.0f32, 0.0f32])
+            } else {
+                Vec.new<[f32; 3]>()
+            }
+            return MeshSdf {
+                origin: origin
+                voxel: voxel
+                dims: [1u32, 1u32, 1u32]
+                phi: move phi_empty2
+                velocity: move vel_empty2
+            }
+        }
+    } else {
+        let ti2: u64 = 0u64
+        while ti2 < triangles.len() {
+            active_tris.push(triangles[ti2])
+            ti2 += 1u64
+        }
+    }
+
+    let voxel64: f64 = voxel.to_f64()
+    let origin64: [f64; 3] = [origin[0].to_f64(), origin[1].to_f64(), origin[2].to_f64()]
+    let q64: Vec<[f64; 3]> = Vec.with_capacity<[f64; 3]>(vertices.len())
+    let qvi: u64 = 0u64
+    while qvi < vertices.len() {
+        let v: [f32; 3] = vertices[qvi]
+        q64.push([
+            (v[0].to_f64() - origin64[0]) / voxel64,
+            (v[1].to_f64() - origin64[1]) / voxel64,
+            (v[2].to_f64() - origin64[2]) / voxel64,
+        ])
+        qvi += 1u64
+    }
+    let q32: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertices.len())
+    let q32i: u64 = 0u64
+    while q32i < q64.len() {
+        let src: [f64; 3] = q64[q32i]
+        q32.push([src[0].to_f32(), src[1].to_f32(), src[2].to_f32()])
+        q32i += 1u64
+    }
+
+    let layer: u64 = nx * ny
+    let base: Vec<u32> = Vec.filled<u32>(total, 4294967295u32)
+    {
+        let band: Vec<f32> = Vec.filled<f32>(total, std.f32.INFINITY)
+        let nxi: i64 = dims[0].to_i64()
+        let nyi: i64 = dims[1].to_i64()
+        let nzi: i64 = dims[2].to_i64()
+        let tri_i: u64 = 0u64
+        while tri_i < active_tris.len() {
+            let t: [u32; 3] = active_tris[tri_i]
+            let a: [f32; 3] = q32[t[0].to_u64()]
+            let b: [f32; 3] = q32[t[1].to_u64()]
+            let c: [f32; 3] = q32[t[2].to_u64()]
+            let minx: f32 = std.f32.min(std.f32.min(a[0], b[0]), c[0]) - sdfc_BAND_VOXELS
+            let maxx: f32 = std.f32.max(std.f32.max(a[0], b[0]), c[0]) + sdfc_BAND_VOXELS
+            let miny: f32 = std.f32.min(std.f32.min(a[1], b[1]), c[1]) - sdfc_BAND_VOXELS
+            let maxy: f32 = std.f32.max(std.f32.max(a[1], b[1]), c[1]) + sdfc_BAND_VOXELS
+            let minz: f32 = std.f32.min(std.f32.min(a[2], b[2]), c[2]) - sdfc_BAND_VOXELS
+            let maxz: f32 = std.f32.max(std.f32.max(a[2], b[2]), c[2]) + sdfc_BAND_VOXELS
+            let ix0: i64 = sdfc_imax(std.f32.floor(minx).to_i64(), 0i64)
+            let ix1: i64 = sdfc_imin(std.f32.ceil(maxx).to_i64(), nxi - 1i64)
+            let iy0: i64 = sdfc_imax(std.f32.floor(miny).to_i64(), 0i64)
+            let iy1: i64 = sdfc_imin(std.f32.ceil(maxy).to_i64(), nyi - 1i64)
+            let iz0: i64 = sdfc_imax(std.f32.floor(minz).to_i64(), 0i64)
+            let iz1: i64 = sdfc_imin(sdfc_imin(std.f32.ceil(maxz).to_i64(), nzi - 1i64), nzi - 1i64)
+            if !(ix0 > ix1 || iy0 > iy1 || iz0 > iz1 || iz1 < 0i64 || iz0 >= nzi) {
+                let iz: i64 = iz0
+                while iz <= iz1 {
+                    let zl: u64 = (iz - 0i64).to_u64()
+                    let zbase: u64 = zl * ny
+                    let iy: i64 = iy0
+                    while iy <= iy1 {
+                        let row: u64 = zbase + iy.to_u64()
+                        let ix: i64 = ix0
+                        while ix <= ix1 {
+                            let idx: u64 = row * nx + ix.to_u64()
+                            let p: [f32; 3] = [ix.to_f32(), iy.to_f32(), iz.to_f32()]
+                            let res: (f32, [f32; 3]) = sdfc_closest_triangle(p, a, b, c)
+                            let d2: f32 = res.0
+                            if d2 <= sdfc_BAND_VOXELS * sdfc_BAND_VOXELS && d2 < band[idx] {
+                                band[idx] = d2
+                                base[idx] = tri_i.to_u32()
+                            }
+                            ix += 1i64
+                        }
+                        iy += 1i64
+                    }
+                    iz += 1i64
+                }
+            }
+            tri_i += 1u64
+        }
+    }
+
+    let votes: Vec<u8> = if open0 {
+        Vec.new<u8>()
+    } else {
+        sdfc_compute_votes(q64, triangles, dims)
+    }
+    let any_inside: bool = false
+    let vv: u64 = 0u64
+    while vv < votes.len() {
+        if votes[vv] >= 2u8 {
+            any_inside = true
+            break
+        }
+        vv += 1u64
+    }
+    let open_sheet: bool = open0 || !any_inside
+
+    let codec_opt: Option<sdfc_SeedCodec> = sdfc_seed_codec_new(dims)
+    let codec: sdfc_SeedCodec = match codec_opt {
+        .Some(c) => c
+        .None => fail err_config("lattice too large to pack seed coordinates")
+    }
+    let dist: Vec<u64> = Vec.filled<u64>(total, sdfc_INF_DIST)
+    let arg: Vec<u64> = Vec.filled<u64>(total, std.u64.MAX)
+    let zs: u64 = 0u64
+    while zs < nz {
+        let zbase_s: u64 = zs * layer
+        let ys: u64 = 0u64
+        while ys < ny {
+            let row_s: u64 = zbase_s + ys * nx
+            let xs: u64 = 0u64
+            while xs < nx {
+                let idx: u64 = row_s + xs
+                if base[idx] != 4294967295u32 {
+                    dist[idx] = 0u64
+                    arg[idx] = sdfc_seed_pack(codec, xs.to_u32(), ys.to_u32(), zs.to_u32())
+                }
+                xs += 1u64
+            }
+            ys += 1u64
+        }
+        zs += 1u64
+    }
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        sdfc_edt_axis(mut dist, mut arg, dims, axis)
+        axis += 1u64
+    }
+    let uncovered: bool = false
+    let av: u64 = 0u64
+    while av < arg.len() {
+        if arg[av] == std.u64.MAX {
+            uncovered = true
+            break
+        }
+        av += 1u64
+    }
+    if uncovered {
+        fail err_geom("distance propagation left uncovered samples")
+    }
+
+    let phi: Vec<f32> = Vec.filled<f32>(total, 0.0f32)
+    let velocity: Vec<[f32; 3]> = if has_velocities {
+        Vec.filled<[f32; 3]>(total, [0.0f32, 0.0f32, 0.0f32])
+    } else {
+        Vec.new<[f32; 3]>()
+    }
+    let ny_nx: u64 = ny * nx
+    let shell64: f64 = shell.to_f64()
+    let ze: u64 = 0u64
+    while ze < nz {
+        let zbase_g: u64 = ze * layer
+        let ye: u64 = 0u64
+        while ye < ny {
+            let row_g: u64 = zbase_g + ye * nx
+            let xe: u64 = 0u64
+            while xe < nx {
+                let idx: u64 = row_g + xe
+                let packed: u64 = arg[idx]
+                let decoded: (u32, u32, u32) = sdfc_seed_decode(codec, packed)
+                let sx: u32 = decoded.0
+                let sy: u32 = decoded.1
+                let sz: u32 = decoded.2
+                let p: [f32; 3] = [xe.to_f32(), ye.to_f32(), ze.to_f32()]
+                let best_d2: f32 = std.f32.INFINITY
+                let best_w: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                let best_t: [u32; 3] = [0u32, 0u32, 0u32]
+                let oz: i64 = -1i64
+                while oz <= 1i64 {
+                    let cz: i64 = sz.to_i64() + oz
+                    if cz >= 0i64 && cz < dims[2].to_i64() {
+                        let oy: i64 = -1i64
+                        while oy <= 1i64 {
+                            let cy: i64 = sy.to_i64() + oy
+                            if cy >= 0i64 && cy < dims[1].to_i64() {
+                                let ox: i64 = -1i64
+                                while ox <= 1i64 {
+                                    let cx: i64 = sx.to_i64() + ox
+                                    if cx >= 0i64 && cx < dims[0].to_i64() {
+                                        let seed_idx: u64 = cz.to_u64() * ny_nx + cy.to_u64() * nx + cx.to_u64()
+                                        let tri_idx: u32 = base[seed_idx]
+                                        if tri_idx != 4294967295u32 {
+                                            let t: [u32; 3] = active_tris[tri_idx.to_u64()]
+                                            let a: [f32; 3] = q32[t[0].to_u64()]
+                                            let b: [f32; 3] = q32[t[1].to_u64()]
+                                            let c: [f32; 3] = q32[t[2].to_u64()]
+                                            let res: (f32, [f32; 3]) = sdfc_closest_triangle(p, a, b, c)
+                                            let d2: f32 = res.0
+                                            let w: [f32; 3] = res.1
+                                            if d2 < best_d2 {
+                                                best_d2 = d2
+                                                best_w = w
+                                                best_t = t
+                                            }
+                                        }
+                                    }
+                                    ox += 1i64
+                                }
+                            }
+                            oy += 1i64
+                        }
+                    }
+                    oz += 1i64
+                }
+                let dist_m: f64 = std.f32.sqrt(best_d2).to_f64() * voxel.to_f64()
+                let phi_val: f64 = if open_sheet {
+                    dist_m - shell64
+                } else {
+                    let inside: bool = votes[idx] >= 2u8
+                    if inside { 0.0f64 - dist_m } else { dist_m }
+                }
+                phi[idx] = phi_val.to_f32()
+                if has_velocities {
+                    let va: [f32; 3] = velocities[best_t[0].to_u64()]
+                    let vb: [f32; 3] = velocities[best_t[1].to_u64()]
+                    let vc: [f32; 3] = velocities[best_t[2].to_u64()]
+                    velocity[idx] = [
+                        best_w[0] * va[0] + best_w[1] * vb[0] + best_w[2] * vc[0],
+                        best_w[0] * va[1] + best_w[1] * vb[1] + best_w[2] * vc[1],
+                        best_w[0] * va[2] + best_w[1] * vb[2] + best_w[2] * vc[2],
+                    ]
+                }
+                xe += 1u64
+            }
+            ye += 1u64
+        }
+        ze += 1u64
+    }
+
+    MeshSdf {
+        origin: origin
+        voxel: voxel
+        dims: dims
+        phi: move phi
+        velocity: move velocity
+    }
+}

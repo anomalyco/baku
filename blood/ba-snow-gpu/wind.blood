@@ -1,0 +1,657 @@
+namespace ba_snow_gpu
+
+// Coarse GPU incompressible wind around moving solids. Mirrors the WindGrid
+// and Wind half of crates/ba-snow-gpu/src/wind.rs on top of gpu.blood and the
+// combined WIND_UBO (48 words = 192 B, dynamic 256 B stride ring).
+
+pub const WIND_SLOT_FIELD_0: u32 = 0u32
+pub const WIND_SLOT_FIELD_1: u32 = 1u32
+pub const WIND_SLOT_SCRATCH: u32 = 2u32
+pub const WIND_SLOT_SOLID: u32 = 3u32
+pub const WIND_SLOT_PRESSURE: u32 = 4u32
+pub const WIND_SLOT_DIVERGENCE: u32 = 5u32
+pub const WIND_SLOT_MASK: u32 = 6u32
+pub const WIND_SLOT_STEP_UBO: u32 = 7u32
+pub const WIND_SLOT_COUNT: u32 = 8u32
+
+priv const WD_SUBSTEPS: u32 = 2u32
+priv const WD_PRE_ROLL: u32 = 40u32
+priv const WD_PRESSURE_ITERATIONS: u32 = 32u32
+priv const WD_WORKGROUP: u32 = 256u32
+priv const WD_UBO_BYTES: u64 = 192u64
+
+priv const WD_K_INIT: u64 = 0u64
+priv const WD_K_VOXELISE: u64 = 1u64
+priv const WD_K_ADVECT_FORWARD: u64 = 2u64
+priv const WD_K_ADVECT_CORRECT: u64 = 3u64
+priv const WD_K_DIVERGE: u64 = 4u64
+priv const WD_K_PRESSURE_RED: u64 = 5u64
+priv const WD_K_PRESSURE_BLACK: u64 = 6u64
+priv const WD_K_PROJECT: u64 = 7u64
+
+// ---------------------------------------------------------------------------
+// Grid descriptor (WIND_UBO words 28..43)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct WindGrid {
+    pub dims: [u32; 4]
+    pub origin_cell: [f32; 4]
+    pub mean: [f32; 4]
+    pub eddy: [f32; 4]
+}
+
+pub fn WindGrid.to_words(g: WindGrid) -> [u32; 16] {
+    [
+        g.dims[0],
+        g.dims[1],
+        g.dims[2],
+        g.dims[3],
+        std.f32.to_bits(g.origin_cell[0]),
+        std.f32.to_bits(g.origin_cell[1]),
+        std.f32.to_bits(g.origin_cell[2]),
+        std.f32.to_bits(g.origin_cell[3]),
+        std.f32.to_bits(g.mean[0]),
+        std.f32.to_bits(g.mean[1]),
+        std.f32.to_bits(g.mean[2]),
+        std.f32.to_bits(g.mean[3]),
+        std.f32.to_bits(g.eddy[0]),
+        std.f32.to_bits(g.eddy[1]),
+        std.f32.to_bits(g.eddy[2]),
+        std.f32.to_bits(g.eddy[3]),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Wind solver state
+// ---------------------------------------------------------------------------
+
+pub linear struct Wind {
+    pub pool: GpuBufPool
+    pub data: WindGrid
+    pub cells: u32
+    pub stride: u64
+    pub gust: f32
+    pub started: bool
+    priv kernels: Vec<GpuKernel>
+}
+
+// ---------------------------------------------------------------------------
+// Bind-spec helpers
+// ---------------------------------------------------------------------------
+
+priv fn wd_slot_bind(binding: u32, slot: u32) -> SlotBind {
+    SlotBind {
+        binding: binding
+        slot: slot
+        offset: 0u64
+        size: 0u64
+        dynamic: false
+    }
+}
+
+priv fn wd_ubo_bind() -> SlotBind {
+    SlotBind {
+        binding: 0u32
+        slot: WIND_SLOT_STEP_UBO
+        offset: 0u64
+        size: WD_UBO_BYTES
+        dynamic: true
+    }
+}
+
+priv fn wd_dual_bind(binding: u32, source: u8, slot: u32) -> DualBind {
+    DualBind {
+        binding: binding
+        source: source
+        slot: slot
+        offset: 0u64
+        size: 0u64
+        dynamic: false
+    }
+}
+
+priv fn wd_dual_ubo() -> DualBind {
+    DualBind {
+        binding: 0u32
+        source: 0u8
+        slot: WIND_SLOT_STEP_UBO
+        offset: 0u64
+        size: WD_UBO_BYTES
+        dynamic: true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Allocation, kernel compilation and cleanup helpers
+// ---------------------------------------------------------------------------
+
+priv fn wd_alloc_pool(total: u64, step_bytes: u64) -> GpuBufPool needs { graphics.gpu.Gpu } fails { SnowError } {
+    let field_bytes: u64 = std.u64.checked_mul(total, 16u64) catch {
+        std.Overflow { .. } => fail err_overflow("snow wind field", std.u64.MAX, gpu_buffer_limit())
+    }
+    let scalar_bytes: u64 = std.u64.checked_mul(total, 4u64) catch {
+        std.Overflow { .. } => fail err_overflow("snow wind pressure", std.u64.MAX, gpu_buffer_limit())
+    }
+    let pool = GpuBufPool.new(WIND_SLOT_COUNT.to_u64())
+    errdefer GpuBufPool.destroy(move pool)
+    let f0 = gpu_create_storage("snow wind field", field_bytes, gpu_usage_empty())?
+    pool.set(WIND_SLOT_FIELD_0, move f0)
+    let f1 = gpu_create_storage("snow wind field", field_bytes, gpu_usage_empty())?
+    pool.set(WIND_SLOT_FIELD_1, move f1)
+    let scratch = gpu_create_storage("snow wind scratch", field_bytes, gpu_usage_empty())?
+    pool.set(WIND_SLOT_SCRATCH, move scratch)
+    let solid = gpu_create_storage("snow wind solid", field_bytes, gpu_usage_empty())?
+    pool.set(WIND_SLOT_SOLID, move solid)
+    let pressure = gpu_create_storage("snow wind pressure", scalar_bytes, gpu_usage_empty())?
+    pool.set(WIND_SLOT_PRESSURE, move pressure)
+    let divergence = gpu_create_storage("snow wind divergence", scalar_bytes, gpu_usage_empty())?
+    pool.set(WIND_SLOT_DIVERGENCE, move divergence)
+    let mask = gpu_create_storage("snow wind mask", scalar_bytes, gpu_usage_empty())?
+    pool.set(WIND_SLOT_MASK, move mask)
+    let step = gpu_create_uniform(step_bytes)?
+    pool.set(WIND_SLOT_STEP_UBO, move step)
+    move pool
+}
+
+priv fn wd_destroy_kernels(move ks: Vec<GpuKernel>) needs { graphics.gpu.Gpu } {
+    ks.drain_with { move k => GpuKernel.destroy(move k) }
+}
+
+priv fn wd_compile_kernels() -> Vec<GpuKernel> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let ks = Vec.new_linear<GpuKernel>()
+    errdefer wd_destroy_kernels(move ks)
+    let k0 = compile_named_kernel("wind_init")?
+    ks.push_linear(move k0)
+    let k1 = compile_named_kernel("wind_voxelise")?
+    ks.push_linear(move k1)
+    let k2 = compile_named_kernel("wind_advect_forward")?
+    ks.push_linear(move k2)
+    let k3 = compile_named_kernel("wind_advect_correct")?
+    ks.push_linear(move k3)
+    let k4 = compile_named_kernel("wind_diverge")?
+    ks.push_linear(move k4)
+    let k5 = compile_named_kernel("wind_pressure_red")?
+    ks.push_linear(move k5)
+    let k6 = compile_named_kernel("wind_pressure_black")?
+    ks.push_linear(move k6)
+    let k7 = compile_named_kernel("wind_project")?
+    ks.push_linear(move k7)
+    move ks
+}
+
+priv fn wd_destroy_binds(move b: GpuBinds) needs { graphics.gpu.Gpu } {
+    let GpuBinds { entries } = move b
+    entries.drain_with { move e =>
+        let GpuBindEntry { set_index: _, has_dynamic: _, group } = move e
+        graphics.gpu.Gpu.destroy_bind_group(move group)
+    }
+}
+
+priv fn wd_destroy_binds_list(move bs: Vec<GpuBinds>) needs { graphics.gpu.Gpu } {
+    bs.drain_with { move b => wd_destroy_binds(move b) }
+}
+
+priv fn wd_trash_binds(mut trash: GpuBindTrash, move bs: Vec<GpuBinds>) {
+    bs.drain_with { move b => GpuBindTrash.push(mut trash, move b) }
+}
+
+priv fn wd_div_ceil_u32(n: u32, d: u32) -> u32 {
+    let q = n / d
+    if n % d == 0u32 { return q }
+    q + 1u32
+}
+
+// ---------------------------------------------------------------------------
+// Bind groups (one set per kernel per encode, reused across all dispatches)
+// ---------------------------------------------------------------------------
+
+priv fn wd_make_binds(w: Wind, solver_pool: GpuBufPool) -> Vec<GpuBinds> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let out = Vec.new_linear<GpuBinds>()
+    {
+        errdefer wd_destroy_binds_list(move out)
+        // 16 slot map per SLOT_CONTRACT section 9:
+        // init: 16=field_0
+        let b0 = gpu_bind_pool(
+            w.kernels.view_linear()[WD_K_INIT],
+            w.pool,
+            [wd_ubo_bind(), wd_slot_bind(16u32, WIND_SLOT_FIELD_0)],
+        )?
+        out.push_linear(move b0)
+        // voxelise: 17=solid plus solver shapes/poses/lattice
+        let b1 = gpu_bind_two_pools(
+            w.kernels.view_linear()[WD_K_VOXELISE],
+            w.pool,
+            solver_pool,
+            [
+                wd_dual_ubo(),
+                wd_dual_bind(13u32, 1u8, SLOT_SHAPES),
+                wd_dual_bind(14u32, 1u8, SLOT_POSES),
+                wd_dual_bind(15u32, 1u8, SLOT_LATTICE),
+                wd_dual_bind(17u32, 0u8, WIND_SLOT_SOLID),
+            ],
+        )?
+        out.push_linear(move b1)
+        // advect_forward: 8=field_0 read, 16=scratch write, 17=solid read (no 18)
+        let b2 = gpu_bind_pool(
+            w.kernels.view_linear()[WD_K_ADVECT_FORWARD],
+            w.pool,
+            [
+                wd_ubo_bind(),
+                wd_slot_bind(8u32, WIND_SLOT_FIELD_0),
+                wd_slot_bind(16u32, WIND_SLOT_SCRATCH),
+                wd_slot_bind(17u32, WIND_SLOT_SOLID),
+            ],
+        )?
+        out.push_linear(move b2)
+        // advect_correct: 8=field_0, 16=field_1, 17=solid, 18=scratch
+        let b3 = gpu_bind_pool(
+            w.kernels.view_linear()[WD_K_ADVECT_CORRECT],
+            w.pool,
+            [
+                wd_ubo_bind(),
+                wd_slot_bind(8u32, WIND_SLOT_FIELD_0),
+                wd_slot_bind(16u32, WIND_SLOT_FIELD_1),
+                wd_slot_bind(17u32, WIND_SLOT_SOLID),
+                wd_slot_bind(18u32, WIND_SLOT_SCRATCH),
+            ],
+        )?
+        out.push_linear(move b3)
+        // diverge: 8=field_1, 20=divergence, 21=mask
+        let b4 = gpu_bind_pool(
+            w.kernels.view_linear()[WD_K_DIVERGE],
+            w.pool,
+            [
+                wd_ubo_bind(),
+                wd_slot_bind(8u32, WIND_SLOT_FIELD_1),
+                wd_slot_bind(20u32, WIND_SLOT_DIVERGENCE),
+                wd_slot_bind(21u32, WIND_SLOT_MASK),
+            ],
+        )?
+        out.push_linear(move b4)
+        // pressure_red: 19=pressure, 20=divergence, 21=mask
+        let b5 = gpu_bind_pool(
+            w.kernels.view_linear()[WD_K_PRESSURE_RED],
+            w.pool,
+            [
+                wd_ubo_bind(),
+                wd_slot_bind(19u32, WIND_SLOT_PRESSURE),
+                wd_slot_bind(20u32, WIND_SLOT_DIVERGENCE),
+                wd_slot_bind(21u32, WIND_SLOT_MASK),
+            ],
+        )?
+        out.push_linear(move b5)
+        let b6 = gpu_bind_pool(
+            w.kernels.view_linear()[WD_K_PRESSURE_BLACK],
+            w.pool,
+            [
+                wd_ubo_bind(),
+                wd_slot_bind(19u32, WIND_SLOT_PRESSURE),
+                wd_slot_bind(20u32, WIND_SLOT_DIVERGENCE),
+                wd_slot_bind(21u32, WIND_SLOT_MASK),
+            ],
+        )?
+        out.push_linear(move b6)
+        // project: 8=field_1, 16=field_0, 17=solid, 19=pressure
+        let b7 = gpu_bind_pool(
+            w.kernels.view_linear()[WD_K_PROJECT],
+            w.pool,
+            [
+                wd_ubo_bind(),
+                wd_slot_bind(8u32, WIND_SLOT_FIELD_1),
+                wd_slot_bind(16u32, WIND_SLOT_FIELD_0),
+                wd_slot_bind(17u32, WIND_SLOT_SOLID),
+                wd_slot_bind(19u32, WIND_SLOT_PRESSURE),
+            ],
+        )?
+        out.push_linear(move b7)
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Compute pass encoding
+// ---------------------------------------------------------------------------
+
+priv fn wd_barrier(mut pass: graphics.gpu.ComputePass) needs { graphics.gpu.Gpu } fails { SnowError } {
+    graphics.gpu.Gpu.compute_barrier(mut pass, .Buffers) catch {
+        cause => fail err_from_gpu_detail(cause, "wind compute barrier")
+    }
+}
+
+priv fn wd_dispatch_slot(
+    mut pass: graphics.gpu.ComputePass,
+    w: Wind,
+    binds: Vec<GpuBinds>,
+    slot: u64,
+    groups: u32,
+    dyn_off: u32,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    graphics.gpu.Gpu.set_compute_pipeline(mut pass, w.kernels.view_linear()[slot].pipeline) catch {
+        cause => fail err_from_gpu_detail(cause, "set compute pipeline wind")
+    }
+    gpu_apply_binds(mut pass, binds.view_linear()[slot], .Some(dyn_off))?
+    gpu_dispatch_rows(mut pass, groups)?
+}
+
+priv fn wd_pass_abort(move pass: graphics.gpu.ComputePass) needs { graphics.gpu.Gpu } {
+    match try graphics.gpu.Gpu.end_compute(move pass) {
+        .Ok(back) => graphics.gpu.Gpu.discard_encoder(move back)
+        .Err(_) => {}
+    }
+}
+
+priv fn wd_row_pass_body(
+    mut pass: graphics.gpu.ComputePass,
+    w: Wind,
+    binds: Vec<GpuBinds>,
+    groups: u32,
+    dyn_off: u32,
+) needs { graphics.gpu.Gpu } fails { SnowError } {
+    wd_dispatch_slot(mut pass, w, binds, WD_K_VOXELISE, groups, dyn_off)?
+    wd_barrier(mut pass)?
+    wd_dispatch_slot(mut pass, w, binds, WD_K_ADVECT_FORWARD, groups, dyn_off)?
+    wd_barrier(mut pass)?
+    wd_dispatch_slot(mut pass, w, binds, WD_K_ADVECT_CORRECT, groups, dyn_off)?
+    wd_barrier(mut pass)?
+    wd_dispatch_slot(mut pass, w, binds, WD_K_DIVERGE, groups, dyn_off)?
+    wd_barrier(mut pass)?
+    let it: u32 = 0u32
+    while it < WD_PRESSURE_ITERATIONS {
+        wd_dispatch_slot(mut pass, w, binds, WD_K_PRESSURE_RED, groups, dyn_off)?
+        wd_barrier(mut pass)?
+        wd_dispatch_slot(mut pass, w, binds, WD_K_PRESSURE_BLACK, groups, dyn_off)?
+        wd_barrier(mut pass)?
+        it += 1u32
+    }
+    wd_dispatch_slot(mut pass, w, binds, WD_K_PROJECT, groups, dyn_off)?
+}
+
+priv fn wd_row_pass(
+    w: Wind,
+    binds: Vec<GpuBinds>,
+    groups: u32,
+    dyn_off: u32,
+    move enc: graphics.gpu.Encoder,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let pass = graphics.gpu.Gpu.begin_compute(move enc) catch {
+        cause => fail err_from_gpu_detail(cause, "wind begin compute")
+    }
+    let outcome = try wd_row_pass_body(mut pass, w, binds, groups, dyn_off)
+    if outcome is .Err(err) {
+        wd_pass_abort(move pass)
+        fail err
+    }
+    let back = graphics.gpu.Gpu.end_compute(move pass) catch {
+        cause => fail err_from_gpu_detail(cause, "wind end compute")
+    }
+    move back
+}
+
+priv fn wd_encode_passes(
+    w: Wind,
+    binds: Vec<GpuBinds>,
+    starting: bool,
+    groups: u32,
+    row_count: u64,
+    move enc: graphics.gpu.Encoder,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let e: graphics.gpu.Encoder = move enc
+    if starting {
+        let e_init = gpu_pass_dispatch(
+            move e,
+            w.kernels.view_linear()[WD_K_INIT],
+            binds.view_linear()[WD_K_INIT],
+            .Some(0u32),
+            groups,
+        )?
+        e = move e_init
+    }
+    let r: u64 = 0u64
+    while r < row_count {
+        let off: u32 = (r * w.stride).to_u32()
+        let e_row = wd_row_pass(w, binds, groups, off, move e)?
+        e = move e_row
+        r += 1u64
+    }
+    move e
+}
+
+// ---------------------------------------------------------------------------
+// Wind public API
+// ---------------------------------------------------------------------------
+
+pub fn Wind.new(config: SnowConfig, cfg: WindConfig) -> Wind needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !std.f32.is_finite(cfg.velocity[0]) || !std.f32.is_finite(cfg.velocity[1]) || !std.f32.is_finite(cfg.velocity[2]) {
+        fail err_config("wind velocity must be finite")
+    }
+    if !std.f32.is_finite(cfg.gust) || cfg.gust < 0.0f32 || cfg.gust > 1.0f32 {
+        fail err_config("wind gust must be within [0, 1]")
+    }
+    if !std.f32.is_finite(cfg.turbulence) || cfg.turbulence < 0.0f32 {
+        fail err_config("wind turbulence must be zero or more")
+    }
+    if !std.f32.is_finite(cfg.eddy) || cfg.eddy <= 0.0f32 {
+        fail err_config("wind eddy size must be positive")
+    }
+    if !std.f32.is_finite(cfg.cell) || cfg.cell < 0.0f32 {
+        fail err_config("wind cell must be zero or more")
+    }
+    let ex: f32 = config.max[0] - config.min[0]
+    let ey: f32 = config.max[1] - config.min[1]
+    let ez: f32 = config.max[2] - config.min[2]
+    let longest: f32 = std.f32.max(ex, std.f32.max(ey, ez))
+    let cell: f32 = if cfg.cell > 0.0f32 {
+        cfg.cell
+    } else {
+        std.f32.max(longest / 96.0f32, 4.0f32 * config.cell)
+    }
+    let extents: [f32; 3] = [ex, ey, ez]
+    let dims: [u32; 3] = [0u32, 0u32, 0u32]
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        let raw: f32 = std.f32.ceil(extents[axis] / cell)
+        let n: f32 = std.f32.max(raw, 1.0f32)
+        if !std.f32.is_finite(n) || n > std.u32.MAX.to_f32() {
+            fail err_overflow("snow wind grid", std.u64.MAX, std.u32.MAX.to_u64())
+        }
+        dims[axis] = n.to_u32()
+        axis += 1u64
+    }
+    let t01: u64 = std.u64.checked_mul(dims[0].to_u64(), dims[1].to_u64()) catch {
+        std.Overflow { .. } => fail err_overflow("snow wind grid", std.u64.MAX, std.u32.MAX.to_u64())
+    }
+    let total: u64 = std.u64.checked_mul(t01, dims[2].to_u64()) catch {
+        std.Overflow { .. } => fail err_overflow("snow wind grid", std.u64.MAX, std.u32.MAX.to_u64())
+    }
+    if total > std.u32.MAX.to_u64() {
+        fail err_overflow("snow wind grid", total, std.u32.MAX.to_u64())
+    }
+    let cells: u32 = total.to_u32()
+    let stride: u64 = gpu_uniform_align()
+    if stride < WD_UBO_BYTES || stride % 4u64 != 0u64 {
+        fail err_gpu("wind uniform stride ${stride} cannot hold a ${WD_UBO_BYTES}-byte step record")
+    }
+    let row_cap: u64 = WD_PRE_ROLL.to_u64() + WD_SUBSTEPS.to_u64()
+    let step_bytes: u64 = std.u64.checked_mul(row_cap, stride) catch {
+        std.Overflow { .. } => fail err_overflow("snow wind step uniform", std.u64.MAX, gpu_buffer_limit())
+    }
+    let last_off: u64 = std.u64.checked_mul(row_cap - 1u64, stride) catch {
+        std.Overflow { .. } => fail err_overflow("snow wind step uniform", std.u64.MAX, std.u32.MAX.to_u64())
+    }
+    if last_off > std.u32.MAX.to_u64() {
+        fail err_overflow("snow wind step uniform", last_off, std.u32.MAX.to_u64())
+    }
+    let pool = wd_alloc_pool(total, step_bytes)?
+    errdefer GpuBufPool.destroy(move pool)
+    let kernels = wd_compile_kernels()?
+    errdefer wd_destroy_kernels(move kernels)
+    let data = WindGrid {
+        dims: [dims[0], dims[1], dims[2], 0u32]
+        origin_cell: [config.min[0], config.min[1], config.min[2], cell]
+        mean: [cfg.velocity[0], cfg.velocity[1], cfg.velocity[2], 0.0f32]
+        eddy: [cfg.turbulence, 1.0f32 / cfg.eddy, cfg.seed.to_f32(), 0.0f32]
+    }
+    Wind {
+        pool: move pool
+        data: data
+        cells: cells
+        stride: stride
+        gust: cfg.gust
+        started: false
+        kernels: move kernels
+    }
+}
+
+pub fn Wind.destroy(move w: Wind) needs { graphics.gpu.Gpu } {
+    let Wind { pool, data: _, cells: _, stride: _, gust: _, started: _, kernels } = move w
+    GpuBufPool.destroy(move pool)
+    wd_destroy_kernels(move kernels)
+}
+
+pub fn Wind.encode(
+    mut w: Wind,
+    solver_pool: GpuBufPool,
+    frame_u: FrameUniform,
+    fps: f32,
+    substeps: u32,
+    frame: u32,
+    move enc: graphics.gpu.Encoder,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let dframe: f32 = 1.0f32 / fps
+    let dt: f32 = dframe / WD_SUBSTEPS.to_f32()
+    let t_end: f32 = frame.to_f32() * dframe
+    let t0: f32 = t_end - dframe
+    let starting: bool = !w.started
+    let row_count: u64 = if starting {
+        WD_PRE_ROLL.to_u64() + WD_SUBSTEPS.to_u64()
+    } else {
+        WD_SUBSTEPS.to_u64()
+    }
+    w.data.mean[3] = t_end
+    let frame_words: [u32; 28] = frame_u.to_words()
+    let grid_words: [u32; 16] = w.data.to_words()
+    let stride: u64 = w.stride
+    let words_per_row: u64 = stride / 4u64
+    let total_words: u64 = row_count * words_per_row
+    let words: Vec<u32> = Vec.filled<u32>(total_words, 0u32)
+    let gust_bits: u32 = std.f32.to_bits(w.gust)
+    let nsub: u64 = WD_SUBSTEPS.to_u64()
+    let r: u64 = 0u64
+    while r < row_count {
+        let base: u64 = r * words_per_row
+        let is_pre: bool = starting && r < WD_PRE_ROLL.to_u64()
+        let t: f32 = 0.0f32
+        let sp: f32 = 0.0f32
+        if is_pre {
+            t = t0 - (WD_PRE_ROLL.to_u64() - r).to_f32() * dt
+        } else {
+            let s: u64 = if starting { r - WD_PRE_ROLL.to_u64() } else { r }
+            t = t0 + s.to_f32() * dt
+            if substeps > 1u32 {
+                let k: u64 = ((s + 1u64) * substeps.to_u64()) / nsub
+                let km: u64 = if k > 0u64 { k - 1u64 } else { 0u64 }
+                let cap: u64 = (substeps - 1u32).to_u64()
+                let kc: u64 = if km > cap { cap } else { km }
+                sp = kc.to_f32()
+            }
+        }
+        let wi: u64 = 0u64
+        while wi < 28u64 {
+            words[base + wi] = frame_words[wi]
+            wi += 1u64
+        }
+        let gi: u64 = 0u64
+        while gi < 16u64 {
+            words[base + 28u64 + gi] = grid_words[gi]
+            gi += 1u64
+        }
+        words[base + 44u64] = std.f32.to_bits(t)
+        words[base + 45u64] = std.f32.to_bits(dt)
+        words[base + 46u64] = std.f32.to_bits(sp)
+        words[base + 47u64] = gust_bits
+        r += 1u64
+    }
+    let _ = w.pool.write_words(WIND_SLOT_STEP_UBO, 0u64, words.view_of()) catch {
+        err => {
+            graphics.gpu.Gpu.discard_encoder(move enc)
+            fail err
+        }
+    }
+    if starting {
+        let pressure_bytes: u64 = w.pool.size(WIND_SLOT_PRESSURE)
+        let _ = w.pool.fill_enc(mut enc, WIND_SLOT_PRESSURE, 0u64, pressure_bytes, 0u32) catch {
+            err => {
+                graphics.gpu.Gpu.discard_encoder(move enc)
+                fail err
+            }
+        }
+    }
+    let binds: Vec<GpuBinds> = wd_make_binds(w, solver_pool) catch {
+        err => {
+            graphics.gpu.Gpu.discard_encoder(move enc)
+            fail err
+        }
+    }
+    let groups: u32 = wd_div_ceil_u32(w.cells, WD_WORKGROUP)
+    let enc_out: graphics.gpu.Encoder = {
+        errdefer wd_destroy_binds_list(move binds)
+        wd_encode_passes(w, binds, starting, groups, row_count, move enc)?
+    }
+    wd_trash_binds(mut trash, move binds)
+    w.started = true
+    move enc_out
+}
+
+pub fn Wind.read_field(w: Wind) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let cells: u64 = w.cells.to_u64()
+    let pos: u64 = w.pool.pos(WIND_SLOT_FIELD_0)
+    if pos == GPU_NO_SLOT {
+        fail err_gpu("wind field buffer is not allocated")
+    }
+    let raw: Vec<u8> = gpu_read_bytes(w.pool.entries.view_linear()[pos].buf, 0u64, cells * 16u64)?
+    let view = raw.view_of()
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(cells)
+    let i: u64 = 0u64
+    while i < cells {
+        let off: u64 = i * 16u64
+        out.push([
+            std.f32.from_bits(std.bytes.load_u32_le(view, off)),
+            std.f32.from_bits(std.bytes.load_u32_le(view, off + 4u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(view, off + 8u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(view, off + 12u64)),
+        ])
+        i += 1u64
+    }
+    move out
+}
+
+pub fn Wind.read_divergence(w: Wind) -> Vec<f32> needs { graphics.gpu.Gpu } fails { SnowError } {
+    let cells: u64 = w.cells.to_u64()
+    let pos: u64 = w.pool.pos(WIND_SLOT_DIVERGENCE)
+    if pos == GPU_NO_SLOT {
+        fail err_gpu("wind divergence buffer is not allocated")
+    }
+    let raw: Vec<u8> = gpu_read_bytes(w.pool.entries.view_linear()[pos].buf, 0u64, cells * 4u64)?
+    let view = raw.view_of()
+    let out: Vec<f32> = Vec.with_capacity<f32>(cells)
+    let i: u64 = 0u64
+    while i < cells {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(view, i * 4u64)))
+        i += 1u64
+    }
+    move out
+}
+
+pub fn Wind.dims(w: Wind) -> [u32; 3] {
+    [w.data.dims[0], w.data.dims[1], w.data.dims[2]]
+}
+
+pub fn Wind.cell_size(w: Wind) -> f32 {
+    w.data.origin_cell[3]
+}
+
+pub fn Wind.origin(w: Wind) -> [f32; 3] {
+    [w.data.origin_cell[0], w.data.origin_cell[1], w.data.origin_cell[2]]
+}

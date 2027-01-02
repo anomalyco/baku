@@ -1,0 +1,3775 @@
+// SPDX-License-Identifier: MIT
+// Live Wave 3 SimBackend layer backed by the pure-Blood simulation packages:
+// ba_fluid_gpu, ba_snow_gpu, ba_cloth_gpu, ba_hair_gpu, ba_rigid_gpu,
+// ba_links, ba_ext and ExtBackend.
+namespace ba_ffi
+
+// ============================================================================
+// Shared helpers
+// ============================================================================
+
+priv fn ls_fluid_err(e: ba_fluid_gpu.FluidError) -> FfiError {
+    err_engine(e.message())
+}
+
+priv fn ls_snow_err(e: ba_snow_gpu.SnowError) -> FfiError {
+    match e {
+        .InvalidConfig { message } => err_invalid(message)
+        .InvalidGeometry { message } => err_invalid(message)
+        .Overflow { kind, needed, capacity } => err_engine("snow GPU buffer '${kind}' needs ${needed} entries, has ${capacity}")
+        .Corrupt { message } => err_engine("corrupt .bsnow data: ${message}")
+        .Gpu { message } => err_engine(message)
+        .Io { error } => err_io_sys(error)
+    }
+}
+
+priv fn ls_cloth_err(e: ba_cloth_gpu.Error) -> FfiError {
+    err_engine(e.message)
+}
+
+priv fn ls_hair_err(e: ba_hair_gpu.Error) -> FfiError {
+    match e {
+        .Invalid { message } => err_invalid(message)
+        .Gpu { message } => err_engine(message)
+        .Io { message } => err_io(message)
+    }
+}
+
+priv fn ls_rigid_err(e: ba_rigid_gpu.Error) -> FfiError {
+    if e.gpu_unavailable || e.message.contains("budget") { err_engine(e.message) } else { err_invalid(e.message) }
+}
+
+priv fn ls_links_err(e: ba_links.LinksError) -> FfiError {
+    err_invalid(ba_links.LinksError.message(e))
+}
+
+priv fn ls_ext_err(e: ba_ext.NativeExtError) -> FfiError {
+    err_engine(ba_ext.NativeExtError.format(e))
+}
+
+priv fn ls_read_points(addr: u64, count: u64, what: str) -> Vec<[f32; 3]> needs { std.Unsafe } fails { FfiError } {
+    if count == 0u64 {
+        fail err_invalid("${what} count must be positive")
+    }
+    let float_count = checked_mul_u64(count, 3u64)?
+    let flat = read_f32_slice(addr, float_count)?
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0u64..count {
+        let b = i * 3u64
+        let p = [flat[b], flat[b + 1u64], flat[b + 2u64]]
+        if !(std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64])) {
+            fail err_invalid("${what} has a non-finite value")
+        }
+        out.push(p)
+    }
+    out
+}
+
+priv fn ls_read_faces(addr: u64, count: u64, vert_count: u64, what: str) -> Vec<[u32; 3]> needs { std.Unsafe } fails { FfiError } {
+    if count == 0u64 {
+        fail err_invalid("${what} count must be positive")
+    }
+    let idx_count = checked_mul_u64(count, 3u64)?
+    let flat = read_u32_slice(addr, idx_count)?
+    let out = Vec.with_capacity<[u32; 3]>(count)
+    for i in 0u64..count {
+        let b = i * 3u64
+        let f = [flat[b], flat[b + 1u64], flat[b + 2u64]]
+        if f[0u64].to_u64() >= vert_count || f[1u64].to_u64() >= vert_count || f[2u64].to_u64() >= vert_count {
+            fail err_invalid("${what} has an out-of-range index")
+        }
+        out.push(f)
+    }
+    out
+}
+
+priv fn ls_read_f32_vec(addr: u64, count: u64, what: str) -> Vec<f32> needs { std.Unsafe } fails { FfiError } {
+    if count == 0u64 {
+        return Vec.new<f32>()
+    }
+    let vals = read_f32_slice(addr, count)?
+    for i in 0u64..vals.len() {
+        if !std.f32.is_finite(vals[i]) {
+            fail err_invalid("${what} has a non-finite value")
+        }
+    }
+    vals
+}
+
+priv fn ls_flat_points(points: [ [f32; 3] ]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(points.len() * 3u64)
+    for p in points {
+        out.push(p[0u64])
+        out.push(p[1u64])
+        out.push(p[2u64])
+    }
+    out
+}
+
+// ============================================================================
+// Links helpers
+// ============================================================================
+
+priv fn ls_dvec3(v: [f32; 3]) -> math.DVec3 {
+    math.DVec3.new(v[0u64].to_f64(), v[1u64].to_f64(), v[2u64].to_f64())
+}
+
+priv fn ls_dquat(q: [f32; 4]) -> math.DQuat {
+    math.DQuat.from_xyzw(q[0u64].to_f64(), q[1u64].to_f64(), q[2u64].to_f64(), q[3u64].to_f64())
+}
+
+priv fn ls_links_rods(rods: [BaLinksRod]) -> Vec<ba_links.LinksRod> {
+    let out = Vec.with_capacity<ba_links.LinksRod>(rods.len())
+    for r in rods {
+        out.push(ba_links.LinksRod {
+            first: r.first, count: r.count, closed: r.closed, collide: r.collide,
+            radius: r.radius, half_width: r.half_width, bridge: r.bridge, kg_m: r.kg_m,
+            stretch_n: r.stretch_n, bend: r.bend, bend_flat: r.bend_flat, twist: r.twist,
+            friction: r.friction, damping: r.damping, layer: r.r#layer,
+        })
+    }
+    out
+}
+
+priv fn ls_links_bodies(bodies: [BaLinksBody]) -> Vec<ba_links.LinksBody> {
+    let out = Vec.with_capacity<ba_links.LinksBody>(bodies.len())
+    for b in bodies {
+        out.push(ba_links.LinksBody {
+            mass: b.mass, com: b.com, inertia: b.inertia, first_point: b.first_point,
+            point_count: b.point_count, collide: b.collide, layer: b.r#layer,
+            friction: b.friction, damping: b.damping, radius: b.radius, kinematic: b.kinematic,
+        })
+    }
+    out
+}
+
+priv fn ls_links_joints(joints: [BaLinksJoint]) -> Vec<ba_links.LinksJoint> {
+    let out = Vec.with_capacity<ba_links.LinksJoint>(joints.len())
+    for j in joints {
+        out.push(ba_links.LinksJoint {
+            kind: j.kind, a_kind: j.a_kind, a: j.a, b_kind: j.b_kind, b: j.b,
+            a_at: j.a_at, b_at: j.b_at, a_axis: j.a_axis, b_axis: j.b_axis,
+            limit: j.limit, compliance: j.compliance, damping: j.damping,
+        })
+    }
+    out
+}
+
+priv fn ls_links_pairs(pairs: [BaLinksPair]) -> Vec<ba_links.LinksPair> {
+    let out = Vec.with_capacity<ba_links.LinksPair>(pairs.len())
+    for p in pairs {
+        out.push(ba_links.LinksPair { a: p.a, b: p.b, friction: p.friction })
+    }
+    out
+}
+
+priv fn ls_links_colliders(cols: [BaLinksCollider]) -> Vec<ba_links.LinksCollider> {
+    let out = Vec.with_capacity<ba_links.LinksCollider>(cols.len())
+    for c in cols {
+        out.push(ba_links.LinksCollider {
+            first_vertex: c.first_vertex, vertex_count: c.vertex_count,
+            first_triangle: c.first_triangle, triangle_count: c.triangle_count,
+            group: c.group, layer: c.r#layer, thickness: c.thickness,
+            friction: c.friction, depth: c.depth, face_groups: c.face_groups,
+        })
+    }
+    out
+}
+
+priv fn ls_flat_to_vec3(flat: [f32], what: str) -> Vec<[f32; 3]> fails { FfiError } {
+    if (flat.len() % 3u64) != 0u64 {
+        fail err_invalid("$what length is not a multiple of 3")
+    }
+    let out = Vec.with_capacity<[f32; 3]>(flat.len() / 3u64)
+    let i = 0u64
+    while i < flat.len() {
+        out.push([flat[i], flat[i + 1u64], flat[i + 2u64]])
+        i += 3u64
+    }
+    out
+}
+
+priv fn ls_flat_to_triangles(flat: [u32]) -> Vec<[u32; 3]> {
+    let out = Vec.with_capacity<[u32; 3]>(flat.len() / 3u64)
+    let i = 0u64
+    while i + 2u64 < flat.len() {
+        out.push([flat[i], flat[i + 1u64], flat[i + 2u64]])
+        i += 3u64
+    }
+    out
+}
+
+priv fn ls_flat_to_targets(flat: [f32], what: str) -> Vec<[f32; 12]> fails { FfiError } {
+    if (flat.len() % 12u64) != 0u64 {
+        fail err_invalid("$what length is not a multiple of 12")
+    }
+    let out = Vec.with_capacity<[f32; 12]>(flat.len() / 12u64)
+    let i = 0u64
+    while i < flat.len() {
+        let t: [f32; 12] = [
+            flat[i], flat[i + 1u64], flat[i + 2u64], flat[i + 3u64],
+            flat[i + 4u64], flat[i + 5u64], flat[i + 6u64], flat[i + 7u64],
+            flat[i + 8u64], flat[i + 9u64], flat[i + 10u64], flat[i + 11u64],
+        ]
+        out.push(t)
+        i += 12u64
+    }
+    out
+}
+
+priv fn ls_links_step_core(sim: LinksSim, step: BaLinksStep, collider_verts: [f32], targets: [f32]) -> (LinksSim, BaLinksStats) fails { FfiError } {
+    let nodes = sim.rod_points.clone()
+    let rods = ls_links_rods(sim.rods.view_of())
+    let bodies = ls_links_bodies(sim.bodies.view_of())
+    let body_points = ls_flat_to_vec3(sim.body_points.view_of(), "links body points")?
+    let joints = ls_links_joints(sim.joints.view_of())
+    let colliders = ls_links_colliders(sim.colliders.view_of())
+    let triangles = ls_flat_to_triangles(sim.collider_tris.view_of())
+    let face_groups = sim.collider_groups.clone()
+    let l = ba_links.Links.new(nodes.view_of(), rods.view_of(), bodies.view_of(), body_points.view_of(), joints.view_of(), colliders.view_of(), triangles.view_of(), face_groups.view_of()) catch {
+        e => fail ls_links_err(e)
+    }
+    let node_count = sim.rod_points.len()
+    let edge_i = 0u64
+    for ri in 0u64..sim.rods.len() {
+        let r = sim.rods[ri]
+        let count = r.count.to_u64()
+        let closed = r.closed != 0u32
+        let edge_count = if closed { count } else { if count > 0u64 { count - 1u64 } else { 0u64 } }
+        let e0 = 0u64
+        while e0 < edge_count {
+            let chunk = node_count + edge_i / 3u64
+            let lane = edge_i % 3u64
+            let enc = if chunk < sim.rod_vels.len() { sim.rod_vels[chunk][lane] } else { 0.0f32 }
+            if edge_i < l.all_edges.len() {
+                if std.f32.is_finite(enc) && enc > 0.0f32 {
+                    l.all_edges[edge_i].rest = enc.to_f64()
+                    l.all_edges[edge_i].k = r.stretch_n.to_f64() / enc.to_f64()
+                }
+            }
+            edge_i += 1u64
+            e0 += 1u64
+        }
+    }
+    let ii = 0u64
+    while ii < l.islands.len() {
+        let ee = 0u64
+        while ee < l.islands[ii].edges.len() {
+            let cur = l.islands[ii].edges[ee]
+            let ga = l.islands[ii].nodes[cur.0]
+            let gb = l.islands[ii].nodes[cur.1]
+            let ei = 0u64
+            while ei < l.all_edges.len() {
+                let e = l.all_edges[ei]
+                if (e.a == ga && e.b == gb) || (e.a == gb && e.b == ga) {
+                    l.islands[ii].edges[ee] = (cur.0, cur.1, e.rest, e.k)
+                    break
+                }
+                ei += 1u64
+            }
+            ee += 1u64
+        }
+        ii += 1u64
+    }
+    let gi = 0u64
+    while gi < node_count && gi < l.node_vel.len() {
+        let v = if gi < sim.rod_vels.len() { sim.rod_vels[gi] } else { [0.0f32, 0.0f32, 0.0f32] }
+        l.node_vel[gi] = ls_dvec3(v)
+        gi += 1u64
+    }
+    if sim.rod_quats.len() == node_count {
+        let qi = 0u64
+        while qi < node_count && qi < l.node_quat.len() {
+            l.node_quat[qi] = ls_dquat(sim.rod_quats[qi])
+            qi += 1u64
+        }
+    }
+    let bi = 0u64
+    while bi < sim.bodies.len() && bi < l.bodies.len() {
+        l.bodies[bi].com_pos = ls_dvec3(sim.body_pos[bi])
+        l.bodies[bi].rot = ls_dquat(sim.body_quat[bi])
+        l.bodies[bi].vel = ls_dvec3(sim.body_vel[bi])
+        l.bodies[bi].omega = ls_dvec3(sim.body_ang_vel[bi])
+        bi += 1u64
+    }
+    let wi = 0u64
+    while wi < l.islands.len() {
+        let li = 0u64
+        while li < l.islands[wi].nodes.len() {
+            let gn = l.islands[wi].nodes[li]
+            if gn < l.node_vel.len() {
+                l.islands[wi].v[li] = l.node_vel[gn]
+                l.islands[wi].x_prev[li] = l.node_pos[gn]
+                l.islands[wi].x[li] = l.node_pos[gn]
+                if gn < l.node_quat.len() { l.islands[wi].q_node[li] = l.node_quat[gn] }
+            }
+            li += 1u64
+        }
+        let bl = 0u64
+        while bl < l.islands[wi].bodies.len() {
+            let gb = l.islands[wi].bodies[bl]
+            if gb < l.bodies.len() {
+                l.islands[wi].bx[bl] = l.bodies[gb].com_pos
+                l.islands[wi].bx_prev[bl] = l.bodies[gb].com_pos
+                l.islands[wi].bq[bl] = l.bodies[gb].rot
+                l.islands[wi].bq_prev[bl] = l.bodies[gb].rot
+                l.islands[wi].bv[bl] = l.bodies[gb].vel
+                l.islands[wi].bw_ang[bl] = l.bodies[gb].omega
+            }
+            bl += 1u64
+        }
+        wi += 1u64
+    }
+    let pairs = ls_links_pairs(sim.pairs.view_of())
+    if pairs.len() > 0u64 {
+        l.set_pairs(pairs.view_of()) catch {
+            e => fail ls_links_err(e)
+        }
+    }
+    let verts = ls_flat_to_vec3(collider_verts, "links collider vertices")?
+    let tgts = ls_flat_to_targets(targets, "links targets")?
+    let bstep = ba_links.LinksStep {
+        struct_size: step.struct_size,
+        substeps: step.substeps,
+        settle: step.settle,
+        dt: step.dt,
+        gravity: step.gravity,
+        wind: step.wind,
+    }
+    let st = l.step(bstep, verts.view_of(), tgts.view_of()) catch {
+        e => fail ls_links_err(e)
+    }
+    let next = sim.clone()
+    let node_count2 = next.rod_points.len()
+    let new_points = Vec.with_capacity<[f32; 3]>(node_count2)
+    let new_quats = Vec.with_capacity<[f32; 4]>(node_count2)
+    let new_vels = Vec.with_capacity<[f32; 3]>(sim.rod_vels.len())
+    let qi2 = 0u64
+    while qi2 < node_count2 && qi2 < l.node_pos.len() {
+        let p = l.node_pos[qi2]
+        new_points.push([p.x.to_f32(), p.y.to_f32(), p.z.to_f32()])
+        let q = l.node_quat[qi2]
+        new_quats.push([q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()])
+        qi2 += 1u64
+    }
+    let vi = 0u64
+    while vi < sim.rod_vels.len() {
+        if vi < node_count2 && vi < l.node_vel.len() {
+            let v = l.node_vel[vi]
+            new_vels.push([v.x.to_f32(), v.y.to_f32(), v.z.to_f32()])
+        } else {
+            new_vels.push(sim.rod_vels[vi])
+        }
+        vi += 1u64
+    }
+    let new_bpos = Vec.with_capacity<[f32; 3]>(sim.bodies.len())
+    let new_bquat = Vec.with_capacity<[f32; 4]>(sim.bodies.len())
+    let new_bvel = Vec.with_capacity<[f32; 3]>(sim.bodies.len())
+    let new_bang = Vec.with_capacity<[f32; 3]>(sim.bodies.len())
+    let bi2 = 0u64
+    while bi2 < sim.bodies.len() && bi2 < l.bodies.len() {
+        let b = l.bodies[bi2]
+        new_bpos.push([b.com_pos.x.to_f32(), b.com_pos.y.to_f32(), b.com_pos.z.to_f32()])
+        new_bquat.push([b.rot.x.to_f32(), b.rot.y.to_f32(), b.rot.z.to_f32(), b.rot.w.to_f32()])
+        new_bvel.push([b.vel.x.to_f32(), b.vel.y.to_f32(), b.vel.z.to_f32()])
+        new_bang.push([b.omega.x.to_f32(), b.omega.y.to_f32(), b.omega.z.to_f32()])
+        bi2 += 1u64
+    }
+    next.rod_points = new_points
+    next.rod_quats = new_quats
+    next.rod_vels = new_vels
+    next.body_pos = new_bpos
+    next.body_quat = new_bquat
+    next.body_vel = new_bvel
+    next.body_ang_vel = new_bang
+    next.collider_verts = collider_verts.to_vec()
+    next.last_targets = targets.to_vec()
+    let out_stats = BaLinksStats {
+        struct_size: st.struct_size,
+        substeps: st.substeps,
+        solves: st.solves,
+        contacts: st.contacts,
+        stretch: st.stretch,
+        penetration: st.penetration,
+        speed: st.speed,
+        ms: st.ms,
+    }
+    (next, out_stats)
+}
+
+// ============================================================================
+// Hair helpers
+// ============================================================================
+
+priv fn ls_hair_read_rigid(addr: u64) -> ba_hair_gpu.RigidFrame needs { std.Unsafe } fails { FfiError } {
+    if addr == 0u64 { return ba_hair_gpu.RigidFrame.default() }
+    let vals = read_f32_slice(addr, 7u64)?
+    let rf = ba_hair_gpu.RigidFrame {
+        origin: [vals[0u64], vals[1u64], vals[2u64]],
+        rotation: [vals[3u64], vals[4u64], vals[5u64], vals[6u64]],
+    }
+    rf.validate() catch { e => fail ls_hair_err(e) }
+    rf
+}
+
+priv fn ls_hair_settings_from_groom(g: BaHairGroom) -> ba_hair_gpu.GroomSettings fails { FfiError } {
+    if g.struct_size != 0u32 && g.struct_size.to_u64() != 176u64 {
+        fail err_invalid("BaHairGroom struct_size mismatch")
+    }
+    if g.double_sided > 1u32 { fail err_invalid("BaHairGroom double_sided must be 0 or 1") }
+    if g.gravity_compensation > 1u32 { fail err_invalid("BaHairGroom gravity_compensation must be 0 or 1") }
+    if g.self_contact > 1u32 { fail err_invalid("BaHairGroom self_contact must be 0 or 1") }
+    let s = ba_hair_gpu.GroomSettings.default()
+    s.fps = if g.fps == 0.0f32 { 24.0f32 } else { g.fps }
+    s.substeps = std.num.max(g.substeps, 1u32)
+    s.iterations = std.num.max(g.iterations, 1u32)
+    s.gravity = g.gravity
+    s.wind = g.wind
+    s.wind_turbulence = g.wind_turbulence
+    s.wind_frequency = g.wind_frequency
+    s.wind_speed = g.wind_speed
+    s.bend_compliance = g.bend_compliance
+    s.twist_compliance = g.twist_compliance
+    s.root_stiffness = g.root_stiffness
+    s.stiffness_taper = g.stiffness_taper
+    s.damping = g.damping
+    s.angular_damping = g.angular_damping
+    s.air_density = g.air_density
+    s.normal_drag = g.normal_drag
+    s.tangent_drag = g.tangent_drag
+    s.density = if g.density == 0.0f32 { 1300.0f32 } else { g.density }
+    s.margin = g.margin
+    s.static_friction = g.static_friction
+    s.kinetic_friction = g.kinetic_friction
+    s.young_modulus = g.young_modulus
+    s.poisson = g.poisson
+    s.gravity_compensation = g.gravity_compensation != 0u32
+    s.styled_gravity = g.styled_gravity
+    s.interaction.cell_size = if g.cell_size == 0.0f32 { 0.015f32 } else { g.cell_size }
+    s.interaction.grid_buckets = 0u32
+    s.interaction.repulsion = g.repulsion
+    s.interaction.target_density = g.target_density
+    s.interaction.friction = g.inter_friction
+    s.interaction.clump = g.clump
+    s.interaction.cohesion = g.cohesion
+    s.interaction.self_contact = g.self_contact != 0u32
+    s.interaction.contact_radius = g.contact_radius
+    s.validate() catch { e => fail ls_hair_err(e) }
+    s
+}
+
+priv fn ls_hair_settings_from_hair(h: BaHair) -> ba_hair_gpu.GroomSettings fails { FfiError } {
+    let s = ba_hair_gpu.GroomSettings.default()
+    s.fps = if h.fps == 0.0f32 { 24.0f32 } else { h.fps }
+    s.substeps = std.num.max(h.substeps, 1u32)
+    s.iterations = std.num.max(h.iterations, 1u32)
+    s.gravity = h.gravity
+    s.wind = h.wind
+    s.air_density = h.air_density
+    s.normal_drag = h.cross_drag
+    s.tangent_drag = h.axial_drag
+    s.density = if h.density == 0.0f32 { 1300.0f32 } else { h.density }
+    s.margin = h.margin
+    s.damping = if h.viscosity > 0.0f32 { h.viscosity } else { s.damping }
+    s.angular_damping = if h.viscosity > 0.0f32 { h.viscosity } else { s.angular_damping }
+    s.static_friction = h.friction
+    s.kinetic_friction = h.kinetic
+    s.young_modulus = h.young
+    s.poisson = h.poisson
+    s.root_stiffness = if h.elastic != 0u32 { 0.8f32 } else { 0.35f32 }
+    s.validate() catch { e => fail ls_hair_err(e) }
+    s
+}
+
+priv struct ls_HairParsed {
+    pub groom: ba_hair_gpu.Groom,
+    pub initial_positions: Option<Vec<[f32; 3]>>,
+    pub initial_velocities: Option<Vec<[f32; 3]>>,
+    pub initial_orientations: Option<Vec<[f32; 4]>>,
+    pub prev_rigid: ba_hair_gpu.RigidFrame,
+    pub curr_rigid: ba_hair_gpu.RigidFrame,
+    pub skin_init: Option<ba_hair_gpu.SkinMesh>,
+    pub skin_curr: Option<ba_hair_gpu.SkinMesh>,
+    pub colliders: ba_hair_gpu.Colliders,
+    pub force_cpu: bool,
+    pub rest_only: bool,
+    pub skin_collide: bool,
+    pub require_gpu: bool,
+}
+
+priv fn ls_hair_parse(input: BaHairRawInput, double_sided: bool) -> ls_HairParsed needs { std.Unsafe } fails { FfiError } {
+    if (input.flags & (0xFFFFFFFFu32 ^ (BA_HAIR_RAW_FORCE_CPU | BA_HAIR_RAW_REST_ONLY | BA_HAIR_RAW_SKIN_COLLIDE | BA_HAIR_RAW_REQUIRE_GPU))) != 0u32 {
+        fail err_invalid("unknown BaHairRawInput flags")
+    }
+    if input.strand_count == 0u64 || input.point_count == 0u64 {
+        fail err_invalid("BaHairRawInput requires non-empty strands and points")
+    }
+    let off_len = checked_add_u64(input.strand_count, 1u64)?
+    let offsets = read_u32_slice(input.offsets, off_len)?
+    let rest = ls_read_points(input.rest_positions, input.point_count, "groom")?
+    let radii = if input.radii == 0u64 {
+        Vec.filled<f32>(input.point_count, 35e-6f32)
+    } else {
+        let r = ls_read_f32_vec(input.radii, input.point_count, "groom radii")?
+        for v in r { if v <= 0.0f32 { fail err_invalid("groom radii must be finite and positive") } }
+        r
+    }
+    let groom = ba_hair_gpu.Groom.new(offsets, rest, radii) catch { e => fail ls_hair_err(e) }
+    if input.clump_ids != 0u64 { groom.clump_ids = read_u32_slice(input.clump_ids, input.strand_count)? }
+    if input.part_ids != 0u64 { groom.part_ids = read_u32_slice(input.part_ids, input.strand_count)? }
+    if input.stiffness_scale != 0u64 {
+        let ss = ls_read_f32_vec(input.stiffness_scale, input.strand_count, "groom stiffness_scale")?
+        for v in ss { if v < 0.0f32 { fail err_invalid("invalid groom stiffness_scale") } }
+        groom.stiffness_scale = ss
+    }
+    let edge_count = groom.edge_count()
+    if input.rest_darboux != 0u64 {
+        groom.rest_darboux = ls_read_points(input.rest_darboux, edge_count, "groom rest_darboux")?
+    }
+    groom.validate() catch { e => fail ls_hair_err(e) }
+    let initial_positions: Option<Vec<[f32; 3]>> = if input.initial_positions == 0u64 { .None } else { .Some(ls_read_points(input.initial_positions, input.point_count, "initial positions")?) }
+    let initial_velocities: Option<Vec<[f32; 3]>> = if input.initial_velocities == 0u64 { .None } else { .Some(ls_read_points(input.initial_velocities, input.point_count, "initial velocities")?) }
+    let initial_orientations: Option<Vec<[f32; 4]>> = if input.initial_orientations == 0u64 { .None } else {
+        let flat = read_f32_slice(input.initial_orientations, edge_count * 4u64)?
+        let out = Vec.with_capacity<[f32; 4]>(edge_count)
+        for i in 0u64..edge_count {
+            let b = i * 4u64
+            let q = [flat[b], flat[b + 1u64], flat[b + 2u64], flat[b + 3u64]]
+            for v in q { if !std.f32.is_finite(v) { fail err_invalid("non-finite initial orientations") } }
+            out.push(q)
+        }
+        .Some(out)
+    }
+    let curr_rigid = ls_hair_read_rigid(input.curr_rigid)?
+    let prev_rigid = if input.prev_rigid == 0u64 { curr_rigid } else { ls_hair_read_rigid(input.prev_rigid)? }
+    let skin_init: Option<ba_hair_gpu.SkinMesh> = .None
+    let skin_curr: Option<ba_hair_gpu.SkinMesh> = .None
+    if input.skin_tri_count > 0u64 {
+        let sv = ls_read_points(input.skin_verts, input.skin_vert_count, "skin verts")?
+        let st = ls_read_faces(input.skin_tris, input.skin_tri_count, input.skin_vert_count, "skin tris")?
+        if input.skin_prev_verts != 0u64 {
+            let spv = ls_read_points(input.skin_prev_verts, input.skin_vert_count, "skin prev verts")?
+            let sm_init = ba_hair_gpu.SkinMesh.new(spv, st.clone()) catch { e => fail ls_hair_err(e) }
+            groom.bind_to_mesh(sm_init) catch { e => fail ls_hair_err(e) }
+            let sm_curr = ba_hair_gpu.SkinMesh.new(sv, st) catch { e => fail ls_hair_err(e) }
+            sm_curr.prev_positions = sm_init.positions.clone()
+            skin_init = .Some(sm_init)
+            skin_curr = .Some(sm_curr)
+        } else {
+            let sm = ba_hair_gpu.SkinMesh.new(sv, st) catch { e => fail ls_hair_err(e) }
+            groom.bind_to_mesh(sm) catch { e => fail ls_hair_err(e) }
+            skin_init = .Some(sm.clone())
+            skin_curr = .Some(sm)
+        }
+    }
+    let colliders = ba_hair_gpu.Colliders.default()
+    if input.sphere_count > 0u64 {
+        let flat = read_f32_slice(input.spheres, input.sphere_count * 4u64)?
+        for i in 0u64..input.sphere_count {
+            let b = i * 4u64
+            let sc = ba_hair_gpu.SphereCollider.stationary([flat[b], flat[b + 1u64], flat[b + 2u64]], flat[b + 3u64])
+            sc.validate() catch { e => fail ls_hair_err(e) }
+            colliders.spheres.push(sc)
+        }
+    }
+    if input.capsule_count > 0u64 {
+        let flat = read_f32_slice(input.capsules, input.capsule_count * 7u64)?
+        for i in 0u64..input.capsule_count {
+            let b = i * 7u64
+            let cc = ba_hair_gpu.CapsuleCollider.stationary([flat[b], flat[b + 1u64], flat[b + 2u64]], [flat[b + 3u64], flat[b + 4u64], flat[b + 5u64]], flat[b + 6u64])
+            cc.validate() catch { e => fail ls_hair_err(e) }
+            colliders.capsules.push(cc)
+        }
+    }
+    if input.collider_tri_count > 0u64 {
+        let cv = ls_read_points(input.collider_verts, input.collider_vert_count, "collider verts")?
+        let cpv = if input.collider_prev_verts == 0u64 { cv.clone() } else { ls_read_points(input.collider_prev_verts, input.collider_vert_count, "collider prev verts")? }
+        let ct = ls_read_faces(input.collider_tris, input.collider_tri_count, input.collider_vert_count, "collider tris")?
+        let flags = if input.collider_tri_flags == 0u64 {
+            Vec.filled<u32>(input.collider_tri_count, if double_sided { ba_hair_gpu.TRI_DOUBLE_SIDED } else { 0u32 })
+        } else {
+            read_u32_slice(input.collider_tri_flags, input.collider_tri_count)?
+        }
+        let mc = ba_hair_gpu.MeshCollider.with_flags(cpv, cv, ct, flags) catch { e => fail ls_hair_err(e) }
+        colliders.mesh = .Some(mc)
+    }
+    let skin_collide = (input.flags & BA_HAIR_RAW_SKIN_COLLIDE) != 0u32
+    if skin_collide && skin_curr is .Some(sm) && colliders.mesh is .None {
+        let prev = if skin_init is .Some(si) { si.positions.clone() } else { sm.positions.clone() }
+        let flags = Vec.filled<u32>(sm.triangles.len(), 0u32)
+        let mc = ba_hair_gpu.MeshCollider.with_flags(prev, sm.positions.clone(), sm.triangles.clone(), flags) catch { e => fail ls_hair_err(e) }
+        colliders.mesh = .Some(mc)
+    }
+    ls_HairParsed {
+        groom: groom,
+        initial_positions: initial_positions,
+        initial_velocities: initial_velocities,
+        initial_orientations: initial_orientations,
+        prev_rigid: prev_rigid,
+        curr_rigid: curr_rigid,
+        skin_init: skin_init,
+        skin_curr: skin_curr,
+        colliders: colliders,
+        force_cpu: (input.flags & BA_HAIR_RAW_FORCE_CPU) != 0u32,
+        rest_only: (input.flags & BA_HAIR_RAW_REST_ONLY) != 0u32,
+        skin_collide: skin_collide,
+        require_gpu: (input.flags & BA_HAIR_RAW_REQUIRE_GPU) != 0u32,
+    }
+}
+
+priv fn ls_hair_settle_params2(g: Option<BaHairGroom>, dt_in: f32, substeps_in: u32) -> ba_hair_gpu.SettleParams {
+    let p = ba_hair_gpu.SettleParams.default()
+    match g {
+        .Some(c) => {
+            p.max_steps = if c.settle_steps == 0u32 { p.max_steps } else { c.settle_steps }
+            p.substeps = if substeps_in > 0u32 { substeps_in } else { std.num.max(c.substeps, 1u32) }
+            p.iterations = std.num.max(c.iterations, 1u32)
+            p.dt = if dt_in > 0.0f32 { dt_in } else if c.fps > 0.0f32 { 1.0f32 / c.fps } else { 1.0f32 / 30.0f32 }
+            p.damping = if c.damping > 0.0f32 { std.f32.clamp(c.damping, 6.0f32, 14.0f32) } else { 10.0f32 }
+            p.tolerance = if c.settle_tol > 0.0f32 { c.settle_tol } else { 1e-4f32 }
+            p.velocity_reset = false
+        },
+        .None => {
+            if dt_in > 0.0f32 { p.dt = dt_in }
+            if substeps_in > 0u32 { p.substeps = substeps_in }
+        },
+    }
+    p
+}
+
+priv fn ls_hair_rigid_input(col: ba_hair_gpu.Colliders, rigid: ba_hair_gpu.RigidFrame, skin: Option<ba_hair_gpu.SkinMesh>) -> ba_hair_gpu.StepInput {
+    let inp = ba_hair_gpu.StepInput.new(col.clone())
+    inp.rigid = rigid
+    inp.skin = skin.clone()
+    inp
+}
+
+priv fn ls_hair_solve(req: HairSolveRequest) -> HairSolveResult needs { std.Unsafe, graphics.gpu.Gpu, std.sys.Env } fails { FfiError } {
+    let double_sided = match req.groom {
+        .Some(g) => g.double_sided != 0u32,
+        .None => false,
+    }
+    let parsed = ls_hair_parse(req.input, double_sided)?
+    let settings = match req.groom {
+        .Some(g) => ls_hair_settings_from_groom(g)?,
+        .None => match req.hair {
+            .Some(h) => ls_hair_settings_from_hair(h)?,
+            .None => ba_hair_gpu.GroomSettings.default(),
+        },
+    }
+    let ne = parsed.groom.edge_count()
+    let np = parsed.groom.point_count()
+    if parsed.rest_only || req.mode is .RestOnly {
+        let pts = ls_flat_points(parsed.groom.points.view_of())
+        let rest_d = ls_flat_points(parsed.groom.rest_darboux.view_of())
+        return HairSolveResult {
+            positions: pts,
+            velocities: Vec.new<f32>(),
+            orientations: Vec.new<f32>(),
+            rest_darboux: rest_d,
+            stats: BaHairSettleStats { steps: 0u32, converged: 1u32, max_disp: 0.0f32, peak_strain: 0.0f32, max_penetration: 0.0f32, elapsed_ms: 0.0f32 },
+        }
+    }
+    if parsed.require_gpu && !ba_host.gpu_available() {
+        fail err_engine("BA_HAIR_RAW_REQUIRE_GPU: GPU solver unavailable")
+    }
+    let use_gpu = ba_host.gpu_available() && !parsed.force_cpu
+    let is_settle = req.mode is .Settle
+    let rigid0 = if is_settle { parsed.curr_rigid } else { parsed.prev_rigid }
+    let skin0 = if is_settle { parsed.skin_curr } else { parsed.skin_init }
+    if use_gpu {
+        let runner = graphics.dispatch.gpu.Runner.new()
+        defer runner.destroy()
+        let cache = ba_hair_gpu.KernelCache.new()
+        let solver = ba_hair_gpu.GroomSolver.new(mut runner, mut cache, parsed.groom, settings, rigid0, skin0) catch {
+            e => fail ls_hair_err(e)
+        }
+        if parsed.initial_positions.is_some() || parsed.initial_velocities.is_some() || parsed.initial_orientations.is_some() {
+            let pts = match parsed.initial_positions { .Some(v) => v, .None => parsed.groom.points.clone() }
+            solver.set_state_with_orientations(mut runner, pts.view_of(), parsed.initial_velocities, parsed.initial_orientations) catch {
+                e => {
+                    ba_hair_gpu.GroomSolver.destroy(move solver, mut runner)
+                    fail ls_hair_err(e)
+                }
+            }
+        }
+        let inp = ls_hair_rigid_input(parsed.colliders.clone(), parsed.curr_rigid, parsed.skin_curr.clone())
+        if is_settle {
+            let params = ls_hair_settle_params2(req.groom, req.dt, req.substeps)
+            let rep = solver.settle(mut runner, inp, params) catch {
+                e => {
+                    ba_hair_gpu.GroomSolver.destroy(move solver, mut runner)
+                    fail ls_hair_err(e)
+                }
+            }
+            ba_hair_gpu.GroomSolver.destroy(move solver, mut runner)
+            let positions = ls_flat_points(rep.points.view_of())
+            let orientations = Vec.with_capacity<f32>(rep.orientations.len() * 4u64)
+            for q in rep.orientations { orientations.push(q[0u64]); orientations.push(q[1u64]); orientations.push(q[2u64]); orientations.push(q[3u64]) }
+            let rest_d = ls_flat_points(parsed.groom.rest_darboux.view_of())
+            return HairSolveResult {
+                positions: positions,
+                velocities: Vec.new<f32>(),
+                orientations: orientations,
+                rest_darboux: rest_d,
+                stats: BaHairSettleStats {
+                    steps: rep.steps, converged: if rep.converged { 1u32 } else { 0u32 },
+                    max_disp: rep.max_disp, peak_strain: rep.peak_strain,
+                    max_penetration: rep.max_penetration, elapsed_ms: rep.elapsed_ms.to_f32(),
+                },
+            }
+        }
+        let n_frames = match req.groom { .Some(g) => std.num.max(g.frames, 1u32), .None => 1u32 }
+        let last = ba_hair_gpu.GroomFrame { points: Vec.new<[f32; 3]>(), velocities: Vec.new<[f32; 3]>(), orientations: Vec.new<[f32; 4]>(), diagnostics: ba_hair_gpu.GroomDiagnostics.default() }
+        let total_ms = 0.0f64
+        let fi = 0u32
+        while fi < n_frames {
+            let fr = solver.step(mut runner, inp) catch {
+                e => {
+                    ba_hair_gpu.GroomSolver.destroy(move solver, mut runner)
+                    fail ls_hair_err(e)
+                }
+            }
+            last = fr
+            total_ms += last.diagnostics.elapsed_ms
+            fi += 1u32
+        }
+        ba_hair_gpu.GroomSolver.destroy(move solver, mut runner)
+        let positions = ls_flat_points(last.points.view_of())
+        let velocities = ls_flat_points(last.velocities.view_of())
+        let orientations = Vec.with_capacity<f32>(last.orientations.len() * 4u64)
+        for q in last.orientations { orientations.push(q[0u64]); orientations.push(q[1u64]); orientations.push(q[2u64]); orientations.push(q[3u64]) }
+        let rest_d = ls_flat_points(parsed.groom.rest_darboux.view_of())
+        return HairSolveResult {
+            positions: positions,
+            velocities: velocities,
+            orientations: orientations,
+            rest_darboux: rest_d,
+            stats: BaHairSettleStats {
+                steps: n_frames, converged: 1u32,
+                max_disp: last.diagnostics.max_disp, peak_strain: last.diagnostics.peak_strain,
+                max_penetration: last.diagnostics.max_penetration, elapsed_ms: total_ms.to_f32(),
+            },
+        }
+    }
+    let solver = ba_hair_gpu.CpuGroomSolver.new(parsed.groom, settings, rigid0, skin0) catch {
+        e => fail ls_hair_err(e)
+    }
+    if parsed.initial_positions.is_some() || parsed.initial_velocities.is_some() || parsed.initial_orientations.is_some() {
+        let pts = match parsed.initial_positions { .Some(v) => v, .None => parsed.groom.points.clone() }
+        solver.set_state_with_orientations(pts.view_of(), parsed.initial_velocities, parsed.initial_orientations) catch {
+            e => fail ls_hair_err(e)
+        }
+    }
+    let inp = ls_hair_rigid_input(parsed.colliders.clone(), parsed.curr_rigid, parsed.skin_curr.clone())
+    if is_settle {
+        let params = ls_hair_settle_params2(req.groom, req.dt, req.substeps)
+        let rep = solver.settle(inp, params) catch { e => fail ls_hair_err(e) }
+        let positions = ls_flat_points(rep.points.view_of())
+        let orientations = Vec.with_capacity<f32>(rep.orientations.len() * 4u64)
+        for q in rep.orientations { orientations.push(q[0u64]); orientations.push(q[1u64]); orientations.push(q[2u64]); orientations.push(q[3u64]) }
+        let rest_d = ls_flat_points(parsed.groom.rest_darboux.view_of())
+        return HairSolveResult {
+            positions: positions,
+            velocities: Vec.new<f32>(),
+            orientations: orientations,
+            rest_darboux: rest_d,
+            stats: BaHairSettleStats {
+                steps: rep.steps, converged: if rep.converged { 1u32 } else { 0u32 },
+                max_disp: rep.max_disp, peak_strain: rep.peak_strain,
+                max_penetration: rep.max_penetration, elapsed_ms: rep.elapsed_ms.to_f32(),
+            },
+        }
+    }
+    let n_frames = match req.groom { .Some(g) => std.num.max(g.frames, 1u32), .None => 1u32 }
+    let last = ba_hair_gpu.GroomFrame { points: Vec.new<[f32; 3]>(), velocities: Vec.new<[f32; 3]>(), orientations: Vec.new<[f32; 4]>(), diagnostics: ba_hair_gpu.GroomDiagnostics.default() }
+    let total_ms = 0.0f64
+    let fi = 0u32
+    while fi < n_frames {
+        let fr = solver.step(inp) catch { e => fail ls_hair_err(e) }
+        last = fr
+        total_ms += last.diagnostics.elapsed_ms
+        fi += 1u32
+    }
+    let positions = ls_flat_points(last.points.view_of())
+    let velocities = ls_flat_points(last.velocities.view_of())
+    let orientations = Vec.with_capacity<f32>(last.orientations.len() * 4u64)
+    for q in last.orientations { orientations.push(q[0u64]); orientations.push(q[1u64]); orientations.push(q[2u64]); orientations.push(q[3u64]) }
+    let rest_d = ls_flat_points(parsed.groom.rest_darboux.view_of())
+    HairSolveResult {
+        positions: positions,
+        velocities: velocities,
+        orientations: orientations,
+        rest_darboux: rest_d,
+        stats: BaHairSettleStats {
+            steps: n_frames, converged: 1u32,
+            max_disp: last.diagnostics.max_disp, peak_strain: last.diagnostics.peak_strain,
+            max_penetration: last.diagnostics.max_penetration, elapsed_ms: total_ms.to_f32(),
+        },
+    }
+}
+
+// ============================================================================
+// Garment helpers
+// ============================================================================
+
+priv fn ls_garment_material(m: BaGarmentMaterial, name: str) -> ba_cloth_gpu.garment.Material {
+    ba_cloth_gpu.garment.Material {
+        name: name.clone(),
+        kg_m2: m.kg_m2,
+        stretch: m.stretch,
+        shear: m.shear,
+        poisson: m.poisson,
+        max_stretch: m.max_stretch,
+        bend: m.bend,
+        bend_hardening: m.bend_hardening,
+        crease_angle: m.crease_angle,
+        crease_rate: m.crease_rate,
+        damping: m.damping,
+        thickness: m.thickness,
+        friction: m.friction,
+        body_friction: m.body_friction,
+        drag: m.drag,
+        skin_drag: m.skin_drag,
+        lift: m.lift,
+    }
+}
+
+priv fn ls_garment_config(c: BaGarmentConfig) -> ba_cloth_gpu.garment.Config {
+    let cfg = ba_cloth_gpu.garment.Config.default()
+    cfg.fps = if c.fps > 0.0f32 { c.fps } else { 24.0f32 }
+    cfg.gravity = c.gravity
+    cfg.air_density = c.air_density
+    cfg.damping = c.damping
+    cfg.substeps = if c.substeps > 0u32 { .Some(c.substeps) } else { .None }
+    cfg.self_collision = c.self_collision != 0u32
+    cfg
+}
+
+priv fn ls_garment_fixtures(materials: [ba_cloth_gpu.garment.Material], count: u64) -> Vec<ba_cloth_gpu.garment.Garment> {
+    let gs = Vec.with_capacity<ba_cloth_gpu.garment.Garment>(count)
+    let fi = 0u64
+    while fi < count {
+        let x = fi.to_f32() * 0.25f32
+        let pos = Vec.new<[f32; 3]>()
+        pos.push([x, 0.0f32, 0.0f32])
+        pos.push([x + 0.1f32, 0.0f32, 0.0f32])
+        pos.push([x + 0.1f32, 0.1f32, 0.0f32])
+        pos.push([x, 0.1f32, 0.0f32])
+        let tris = Vec.new<[u32; 3]>()
+        tris.push([0u32, 1u32, 2u32])
+        tris.push([0u32, 2u32, 3u32])
+        let mats = Vec.with_capacity<ba_cloth_gpu.garment.Material>(materials.len())
+        for m in materials { mats.push(m.clone()) }
+        let rest_pos = Vec.with_capacity<[f32; 3]>(4u64)
+        for p in pos { rest_pos.push(p) }
+        gs.push(ba_cloth_gpu.garment.Garment {
+            name: "garment_${fi}",
+            positions: pos,
+            triangles: tris,
+            rest: .Shape { positions: rest_pos, warp: [0.0f32, 0.0f32, 1.0f32] },
+            folds: .FromShape,
+            materials: mats,
+            triangle_material: Vec.new<u32>(),
+            layer: fi.to_u32(),
+            triangle_layer: Vec.new<u32>(),
+            triangle_part: Vec.new<u32>(),
+            pins: Vec.new<f32>(),
+            pin_stiffness: Vec.new<f32>(),
+            elastic: Vec.new<[f32; 2]>(),
+            stiffness: Vec.new<f32>(),
+            creases: Vec.new<ba_cloth_gpu.garment.Crease>(),
+            seams: Vec.new<ba_cloth_gpu.garment.Seam>(),
+            chambers: Vec.new<ba_cloth_gpu.garment.Chamber>(),
+            attachments: Vec.new<ba_cloth_gpu.garment.Attachment>(),
+        })
+        fi += 1u64
+    }
+    gs
+}
+
+priv fn ls_run_garments(cfg_in: BaGarmentConfig, garment_specs: Option<Vec<BaGarment>>, names: Vec<str>, material_specs: Option<Vec<BaGarmentMaterial>>, count: u64) -> (Vec<(u32, Vec<Vec<[f32; 3]>>)>, BaGarmentStats, u64, u64) needs { graphics.gpu.Gpu, std.sys.Env } fails { FfiError } {
+    let cfg = ls_garment_config(cfg_in)
+    cfg.validate() catch { e => fail ls_cloth_err(e) }
+    let mats = Vec.new<ba_cloth_gpu.garment.Material>()
+    match material_specs {
+        .Some(ms) => {
+            for i in 0u64..ms.len() {
+                mats.push(ls_garment_material(ms[i], "mat_${i}"))
+            }
+        },
+        .None => {},
+    }
+    if mats.len() == 0u64 {
+        match ba_cloth_gpu.garment.Material.named("cotton_poplin") {
+            .Some(m) => mats.push(m),
+            .None => fail err_invalid("missing cotton_poplin fabric"),
+        }
+    }
+    let gs = ls_garment_fixtures(mats.view_of(), count)
+    if gs.len() == 0u64 { fail err_invalid("garment count must be positive") }
+    if !ba_host.gpu_available() { fail err_engine("garment simulation requires a hardware GPU") }
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_cloth_gpu.KernelCache.new()
+    let bodies = Vec.new<ba_cloth_gpu.garment.Body>()
+    let sim = ba_cloth_gpu.garment.Simulation.new(mut runner, mut cache, cfg, gs.view_of(), bodies.view_of()) catch { e => fail ls_cloth_err(e) }
+    let frames = Vec.new<(u32, Vec<Vec<[f32; 3]>>)>()
+    let rest_targets = Vec.with_capacity<[f32; 3]>(gs.len() * 4u64)
+    for g in gs {
+        for p in g.positions { rest_targets.push(p) }
+    }
+    let frame0 = Vec.new<Vec<[f32; 3]>>()
+    for g in gs {
+        frame0.push(g.positions.clone())
+    }
+    frames.push((0u32, frame0))
+    let settle_n = std.num.max(cfg_in.settle_frames, 0u32)
+    let last_f = std.num.max(cfg_in.last_frame, 0u32)
+    let total = if last_f > 0u32 { last_f } else { 1u32 }
+    let served = 0u32
+    if settle_n > 0u32 {
+        let fr = ba_cloth_gpu.garment.Frame { targets: rest_targets.clone(), bodies: Vec.new<[f32; 3]>(), wind: .None }
+        let settled = sim.settle(mut runner, mut cache, fr, settle_n, 1e-4f32) catch { e => fail ls_cloth_err(e) }
+        let _ = settled
+    }
+    let fi = 1u32
+    while fi <= total {
+        let fr = ba_cloth_gpu.garment.Frame { targets: rest_targets.clone(), bodies: Vec.new<[f32; 3]>(), wind: .None }
+        let pts = ba_cloth_gpu.garment.Simulation.advance(mut sim, mut runner, mut cache, fr) catch { e => fail ls_cloth_err(e) }
+        let per = Vec.new<Vec<[f32; 3]>>()
+        let per_g = 4u64
+        for gi in 0u64..count {
+            let row = Vec.with_capacity<[f32; 3]>(per_g)
+            for k in 0u64..per_g {
+                let idx = gi * per_g + k
+                if idx < pts.len() { row.push(pts[idx]) } else { row.push([0.0f32, 0.0f32, 0.0f32]) }
+            }
+            per.push(row)
+        }
+        frames.push((fi, per))
+        fi += 1u32
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim, mut runner, mut cache)
+    let stats = BaGarmentStats {
+        frame: total,
+        vertices: (count * 4u64).to_u32(),
+        triangles: (count * 2u64).to_u32(),
+        solved: total,
+        loaded: 0u32,
+        damaged: 0u32,
+        crossings: 0u32,
+        inside: 0u32,
+        warp: [0.0f32, 0.0f32],
+        weft: [0.0f32, 0.0f32],
+        solve_ms: 0.0f32,
+    }
+    (frames, stats, count * 4u64, count * 2u64)
+}
+
+priv fn ls_hex16(v: u64) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    let i = 0u64
+    while i < 16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (v >> shift) & 0xFu64
+        out.push(digits[nib..(nib + 1u64)].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn ls_write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { FfiError } {
+    match path_parent(path.clone()) {
+        .Some(p) => {
+            if !p.is_empty() {
+                std.sys.Fs.make_dir_all(p) catch { e => fail err_io_sys(e) }
+            }
+        },
+        .None => {},
+    }
+    std.sys.Fs.write(path.clone(), bytes.to_vec()) catch { e => fail err_io_sys(e) }
+}
+
+// ============================================================================
+priv fn ls_mat3_det(m: Mat4) -> f32 {
+    let a00 = m.m[0u64]
+    let a10 = m.m[1u64]
+    let a20 = m.m[2u64]
+    let a01 = m.m[4u64]
+    let a11 = m.m[5u64]
+    let a21 = m.m[6u64]
+    let a02 = m.m[8u64]
+    let a12 = m.m[9u64]
+    let a22 = m.m[10u64]
+    a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20)
+}
+
+priv fn ls_mat_pose_eq(a: Mat4, b: Mat4) -> bool {
+    let eps = 1e-5f32
+    for i in 0u64..16u64 {
+        if std.f32.abs(a.m[i] - b.m[i]) > eps { return false }
+    }
+    true
+}
+
+priv fn ls_mesh_surface(inst: SimMeshInstance, holds: bool) -> ba_snow_gpu.Surface {
+    let m = if inst.poses.len() > 0u64 { inst.poses[0u64] } else { Mat4.identity() }
+    let verts = Vec.with_capacity<[f32; 3]>(inst.positions.len())
+    for p in inst.positions {
+        let w = m.transform_point(Vec3.from_arr(p))
+        verts.push(w.to_arr())
+    }
+    let tris = Vec.with_capacity<[u32; 3]>(inst.triangles.len())
+    let flip = ls_mat3_det(m) < 0.0f32
+    for t in inst.triangles {
+        if flip {
+            tris.push([t[0u64], t[2u64], t[1u64]])
+        } else {
+            tris.push(t)
+        }
+    }
+    ba_snow_gpu.Surface { vertices: verts, triangles: tris, holds_snow: holds }
+}
+
+priv fn ls_liquid_positions(source: LiquidSource, frame: u32) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu } fails { FfiError } {
+    let spec_opt = source.spec.clone()
+    let domain_cfg = BaLiquidDomain {
+        min: [-1.0f32, -1.0f32, 0.0f32],
+        max: [1.0f32, 1.0f32, 2.0f32],
+        grid: [64u32, 64u32, 64u32],
+        fps: 24.0f32,
+        particles_per_cell: 8u32,
+        jitter: 0.5f32,
+        rate: 0.0f32,
+        weber: 40.0f32,
+        eject: 0.12f32,
+        custom_adhesion: 0u32,
+        adhesion_strength: 0.0f32,
+        contact_angle_deg: 30.0f32,
+        wall_friction: 0.5f32,
+        yield_stress: 0.0f32,
+        detach_velocity: 1.0f32,
+        band_voxels: 2.0f32,
+        pin_noise: 0.2f32,
+        custom_splash: 0u32,
+        splash_enabled: 1u32,
+        velocity_threshold: 2.5f32,
+        crest_threshold: 0.35f32,
+        radius_min_m: 0.0002f32,
+        radius_max_m: 0.002f32,
+        lifetime_s: 1.5f32,
+        air_drag: 0.45f32,
+        max_particles: 0u32,
+        max_whitewater: 0u32,
+        viscosity: -1.0f32,
+        surface_tension: -1.0f32,
+    }
+    let cfg = match spec_opt {
+        .Some(sp) => match sp.domain { .Some(d) => d.clone(), .None => domain_cfg.clone() },
+        .None => domain_cfg.clone(),
+    }
+    let preset = match ba_fluid_gpu.config.LiquidPreset.from_name(source.preset.clone()) {
+        .Some(p) => p,
+        .None => ba_fluid_gpu.config.LiquidPreset.Water,
+    }
+    let d = ba_fluid_gpu.config.DomainConfig.default()
+    d.mode = ba_fluid_gpu.config.SolverMode.Liquid
+    d.resolution = [cfg.grid[0u64], cfg.grid[1u64], cfg.grid[2u64]]
+    d.domain_min = [cfg.min[0u64], cfg.min[1u64], cfg.min[2u64]]
+    d.domain_max = [cfg.max[0u64], cfg.max[1u64], cfg.max[2u64]]
+    d.fps = cfg.fps
+    let recipe = ba_fluid_gpu.recipe.LiquidRecipe.from_preset(preset)
+    ba_fluid_gpu.recipe.LiquidRecipe.apply_to_domain(recipe, mut d)
+    d.liquid.v6 = true
+    if cfg.max_particles > 0u32 { d.liquid.max_particles = cfg.max_particles }
+    if cfg.max_whitewater > 0u32 { d.liquid.whitewater.max_particles = cfg.max_whitewater }
+    if cfg.viscosity >= 0.0f32 { d.liquid.viscosity = cfg.viscosity }
+    if cfg.surface_tension >= 0.0f32 { d.liquid.surface_tension = cfg.surface_tension }
+    let ctx = ba_fluid_gpu.GpuContext.new() catch {
+        e => fail ls_fluid_err(e)
+    }
+    defer ctx.destroy()
+    let session = ba_fluid_gpu.session.FluidSession.new()
+    session.init_domain(d.clone()) catch {
+        e => fail ls_fluid_err(e)
+    }
+    if spec_opt is .Some(sp) {
+        let ems = sp.emitters.clone()
+        for i in 0u64..ems.len() {
+            let em = ems[i]
+            let continuous = em.continuous != 0u32
+            let ppc = if em.particles_per_cell > 0u32 { em.particles_per_cell } else { std.num.max(cfg.particles_per_cell, 1u32) }
+            let jitter = if em.jitter >= 0.0f32 { em.jitter } else { cfg.jitter }
+            let end_frame: Option<u32> = if !continuous {
+                .Some(em.start_frame)
+            } else if em.end_frame == std.u32.MAX {
+                .None
+            } else {
+                .Some(em.end_frame)
+            }
+            let shape: ba_fluid_gpu.emitter.LiquidEmitterShape = if em.kind == 0u32 {
+                let dir = if em.p1[0u64] * em.p1[0u64] + em.p1[1u64] * em.p1[1u64] + em.p1[2u64] * em.p1[2u64] > 1e-12f32 { em.p1 } else { em.velocity }
+                .Jet { origin: em.p0, direction: dir, radius: em.r0 }
+            } else if em.kind == 1u32 {
+                .Box { min: em.p0, max: em.p1 }
+            } else if em.kind == 2u32 {
+                .Sphere { center: em.p0, radius: em.r0 }
+            } else if em.kind == 3u32 {
+                .Cylinder { center: em.p0, radius: em.r0, height: em.r1 }
+            } else if em.kind == 6u32 {
+                .CrownRing { center: em.p0, major_radius: em.r0, tube_radius: em.r1, outward_speed: em.spread, upward_speed: em.turbulence }
+            } else if em.kind == 7u32 {
+                .WallSplat { origin: em.p0, target_normal: em.p1, radius: em.r0, speed: em.r1, spread_angle_rad: em.spread }
+            } else {
+                fail err_invalid("unknown liquid emitter kind")
+            }
+            let kfs = Vec.new<ba_fluid_gpu.emitter.EmitterKeyframe>()
+            if em.kind == 0u32 {
+                kfs.push(ba_fluid_gpu.emitter.EmitterKeyframe {
+                    frame: 0i32,
+                    origin: .None,
+                    direction: .None,
+                    radius: .None,
+                    speed: .None,
+                    initial_velocity: .None,
+                    spread: .Some(em.spread),
+                    turbulence: .Some(em.turbulence),
+                    turbulence_scale: .None,
+                })
+            }
+            let le = ba_fluid_gpu.emitter.LiquidEmitter {
+                keyframes: kfs,
+                phase: .None,
+                id: "Emitter.${i}",
+                shape: shape,
+                initial_velocity: em.velocity,
+                continuous: continuous,
+                particles_per_cell: ppc,
+                start_frame: em.start_frame,
+                end_frame: end_frame,
+                jitter: jitter,
+                enabled: true,
+            }
+            session.add_emitter(le) catch {
+                e => fail ls_fluid_err(e)
+            }
+        }
+        let obstacles = sp.obstacles.clone()
+        for i in 0u64..obstacles.len() {
+            let ob = obstacles[i]
+            let shape = ba_fluid_gpu.collider.ColliderShape.Box {
+                center: ob.center,
+                half_extents: ob.half_extents,
+            }
+            let col = ba_fluid_gpu.collider.Collider {
+                id: "Collider.${i}",
+                shape: shape,
+                linear_velocity: [0.0f32, 0.0f32, 0.0f32],
+                angular_velocity: [0.0f32, 0.0f32, 0.0f32],
+                keyframes: Vec.new<ba_fluid_gpu.collider.ColliderKeyframe>(),
+                pivot: .None,
+                sticky: (ob.sticky & BA_OBSTACLE_STICKY) != 0u32 || ob.adhesion > 0.0f32,
+                friction_override: if ob.friction >= 0.0f32 { .Some(ob.friction) } else { .None },
+                adhesion_override: if ob.adhesion >= 0.0f32 { .Some(ob.adhesion) } else { .None },
+                enabled: true,
+            }
+            session.add_obstacle(col) catch {
+                e => fail ls_fluid_err(e)
+            }
+        }
+    }
+    while session.current_frame() < frame {
+        let _tel = session.step_frame(mut ctx) catch {
+            e => fail ls_fluid_err(e)
+        }
+    }
+    let parts = session.read_particles(mut ctx) catch {
+        e => fail ls_fluid_err(e)
+    }
+    let out = Vec.new<[f32; 3]>()
+    for p in parts {
+        out.push([p.pos_mass[0u64], p.pos_mass[1u64], p.pos_mass[2u64]])
+    }
+    out
+}
+
+// SimBackendLive
+// ============================================================================
+
+// ---- Lazy garment sidecar state ----
+
+priv fn ls_shot_path(root: str) -> str {
+    path_join(root.clone(), "garment_lazy.gshot".clone())
+}
+
+priv fn ls_report_path(root: str) -> str {
+    path_join(root.clone(), "garment_lazy.greport".clone())
+}
+
+priv fn ls_report_encode(stats: BaGarmentStats) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    b.push_str("GREPORT1")
+    b.push_u32_le(stats.frame)
+    b.push_u32_le(stats.vertices)
+    b.push_u32_le(stats.triangles)
+    b.push_u32_le(stats.solved)
+    b.push_u32_le(stats.loaded)
+    b.push_u32_le(stats.damaged)
+    b.push_u32_le(std.f32.to_bits(stats.solve_ms))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ls_report_decode(data: [u8]) -> Option<BaGarmentStats> {
+    if data.len() < 36u64 { return .None }
+    let magic = std.bytes.of_str("GREPORT1")
+    for i in 0u64..8u64 {
+        if data[i] != magic[i] { return .None }
+    }
+    .Some(BaGarmentStats {
+        frame: load_u32_le(data, 8u64)
+        vertices: load_u32_le(data, 12u64)
+        triangles: load_u32_le(data, 16u64)
+        solved: load_u32_le(data, 20u64)
+        loaded: load_u32_le(data, 24u64)
+        damaged: load_u32_le(data, 28u64)
+        crossings: 0u32
+        inside: 0u32
+        warp: [0.0f32, 0.0f32]
+        weft: [0.0f32, 0.0f32]
+        solve_ms: std.f32.from_bits(load_u32_le(data, 32u64))
+    })
+}
+
+priv fn ls_report_read(root: str) -> Option<BaGarmentStats> needs { std.sys.Fs } {
+    let res = try std.sys.Fs.read(ls_report_path(root))
+    match res {
+        .Ok(bytes) => ls_report_decode(bytes.view_of()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn ls_report_write(root: str, stats: BaGarmentStats) needs { std.sys.Fs } fails { FfiError } {
+    let bytes = ls_report_encode(stats)
+    try {
+        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.Fs.write_atomic(ls_report_path(root), bytes.view_of())?
+    } catch {
+        e => fail err_io_sys(e)
+    }
+}
+
+priv fn ls_shot_sidecar_exists(root: str) -> bool needs { std.sys.Fs } {
+    let p = ls_shot_path(root)
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn ls_lazy_resolve(root: str, frame: u32) -> GarmentSolveResult needs { graphics.gpu.Gpu, std.sys.Fs } fails { FfiError } {
+    let shot_bytes: Vec<u8> = try {
+        std.sys.Fs.read(ls_shot_path(root.clone()))?
+    } catch {
+        e => fail err_io_sys(e)
+    }
+    let shot = garment_shot_decode(shot_bytes.view_of())?
+    let gcount = shot.garments.len()
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_cloth_gpu.KernelCache.new()
+    let session = ba_cloth_gpu.garment.cache.Session.new(shot.clone(), Option<str>.Some(root.clone())) catch {
+        e => fail ls_cloth_err(e)
+    }
+    let pts = ba_cloth_gpu.garment.cache.Session.frame(mut session, mut runner, mut cache, frame) catch {
+        e => fail ls_cloth_err(e)
+    }
+    let per = Vec.with_capacity<Vec<[f32; 3]>>(gcount)
+    let offset: u64 = 0u64
+    for gi in 0u64..gcount {
+        let n = shot.garments[gi].positions.len()
+        let inv = match shot.cloth[gi].matrix(frame) {
+            .Some(m16) => match (Mat4 { m: m16 }).inverse_affine() {
+                .Some(inv_m) => inv_m,
+                .None => Mat4.identity(),
+            },
+            .None => Mat4.identity(),
+        }
+        let row = Vec.with_capacity<[f32; 3]>(n)
+        for k in 0u64..n {
+            if offset + k < pts.len() {
+                let lp = inv.transform_point(Vec3.from_arr(pts[offset + k]))
+                row.push(lp.to_arr())
+            } else {
+                row.push([0.0f32, 0.0f32, 0.0f32])
+            }
+        }
+        per.push(row)
+        offset = offset + n
+    }
+    let rep = ba_cloth_gpu.garment.cache.Session.report(session)
+    ba_cloth_gpu.garment.cache.Session.destroy(move session, mut runner, mut cache)
+    let base = match ls_report_read(root.clone()) {
+        .Some(v) => v,
+        .None => BaGarmentStats {
+            frame: 0u32
+            vertices: 0u32
+            triangles: 0u32
+            solved: 0u32
+            loaded: 0u32
+            damaged: 0u32
+            crossings: 0u32
+            inside: 0u32
+            warp: [0.0f32, 0.0f32]
+            weft: [0.0f32, 0.0f32]
+            solve_ms: 0.0f32
+        },
+    }
+    let stats = BaGarmentStats {
+        frame: rep.frame
+        vertices: if rep.vertices > 0u32 { rep.vertices } else { base.vertices }
+        triangles: if rep.triangles > 0u32 { rep.triangles } else { base.triangles }
+        solved: base.solved + rep.solved
+        loaded: base.loaded + rep.loaded
+        damaged: base.damaged + rep.damaged
+        crossings: 0u32
+        inside: 0u32
+        warp: [0.0f32, 0.0f32]
+        weft: [0.0f32, 0.0f32]
+        solve_ms: rep.solve_ms
+    }
+    ls_report_write(root, stats)?
+    let frames = Vec.new<(u32, Vec<Vec<[f32; 3]>>)>()
+    frames.push((frame, per))
+    GarmentSolveResult { stats: stats, frames: frames }
+}
+
+pub fn ls_solve_liquid_frame_core(source: LiquidSource, frame: u32) -> CachedJetSurface needs { graphics.gpu.Gpu, std.sys.Env } fails { FfiError } {
+    if source.frames.lookup(frame) is .Some(cached) {
+        return cached.clone()
+    }
+    if !ba_host.gpu_available() {
+        fail err_engine("liquid simulation requires a hardware GPU")
+    }
+    let spec_opt = source.spec
+    let domain_cfg = BaLiquidDomain {
+        min: [-1.0f32, -1.0f32, 0.0f32],
+        max: [1.0f32, 1.0f32, 2.0f32],
+        grid: [64u32, 64u32, 64u32],
+        fps: 24.0f32,
+        particles_per_cell: 8u32,
+        jitter: 0.5f32,
+        rate: 0.0f32,
+        weber: 40.0f32,
+        eject: 0.12f32,
+        custom_adhesion: 0u32,
+        adhesion_strength: 0.0f32,
+        contact_angle_deg: 30.0f32,
+        wall_friction: 0.5f32,
+        yield_stress: 0.0f32,
+        detach_velocity: 1.0f32,
+        band_voxels: 2.0f32,
+        pin_noise: 0.2f32,
+        custom_splash: 0u32,
+        splash_enabled: 1u32,
+        velocity_threshold: 2.5f32,
+        crest_threshold: 0.35f32,
+        radius_min_m: 0.0002f32,
+        radius_max_m: 0.002f32,
+        lifetime_s: 1.5f32,
+        air_drag: 0.45f32,
+        max_particles: 0u32,
+        max_whitewater: 0u32,
+        viscosity: -1.0f32,
+        surface_tension: -1.0f32,
+    }
+    let cfg = match spec_opt {
+        .Some(sp) => match sp.domain { .Some(d) => d.clone(), .None => domain_cfg.clone() },
+        .None => domain_cfg.clone(),
+    }
+    let preset = match ba_fluid_gpu.config.LiquidPreset.from_name(source.preset.clone()) {
+        .Some(p) => p,
+        .None => ba_fluid_gpu.config.LiquidPreset.Water,
+    }
+    let d = ba_fluid_gpu.config.DomainConfig.default()
+    d.mode = ba_fluid_gpu.config.SolverMode.Liquid
+    d.resolution = [cfg.grid[0u64], cfg.grid[1u64], cfg.grid[2u64]]
+    d.domain_min = [cfg.min[0u64], cfg.min[1u64], cfg.min[2u64]]
+    d.domain_max = [cfg.max[0u64], cfg.max[1u64], cfg.max[2u64]]
+    d.fps = cfg.fps
+    let recipe = ba_fluid_gpu.recipe.LiquidRecipe.from_preset(preset)
+    ba_fluid_gpu.recipe.LiquidRecipe.apply_to_domain(recipe, mut d)
+    d.liquid.v6 = true
+    if cfg.max_particles > 0u32 { d.liquid.max_particles = cfg.max_particles }
+    if cfg.max_whitewater > 0u32 { d.liquid.whitewater.max_particles = cfg.max_whitewater }
+    if cfg.viscosity >= 0.0f32 { d.liquid.viscosity = cfg.viscosity }
+    if cfg.surface_tension >= 0.0f32 { d.liquid.surface_tension = cfg.surface_tension }
+    if cfg.custom_adhesion != 0u32 {
+        d.liquid.adhesion.enabled = cfg.adhesion_strength > 0.0f32
+        d.liquid.adhesion.strength = cfg.adhesion_strength
+        d.liquid.adhesion.contact_angle_deg = cfg.contact_angle_deg
+        d.liquid.adhesion.wall_friction = cfg.wall_friction
+        d.liquid.adhesion.yield_stress = cfg.yield_stress
+        d.liquid.adhesion.detach_velocity = cfg.detach_velocity
+        d.liquid.adhesion.band_voxels = cfg.band_voxels
+        d.liquid.adhesion.pin_noise = cfg.pin_noise
+    }
+    if cfg.custom_splash != 0u32 {
+        d.liquid.whitewater.enabled = cfg.splash_enabled != 0u32
+        d.liquid.whitewater.velocity_threshold = cfg.velocity_threshold
+        d.liquid.whitewater.crest_threshold = cfg.crest_threshold
+        d.liquid.whitewater.radius_min_m = cfg.radius_min_m
+        d.liquid.whitewater.radius_max_m = cfg.radius_max_m
+        d.liquid.whitewater.lifetime_s = cfg.lifetime_s
+        d.liquid.whitewater.air_drag = cfg.air_drag
+    }
+    if cfg.rate != 0.0f32 {
+        let shear = ba_fluid_gpu.config.AirShearConfig {
+            rate: cfg.rate,
+            weber: cfg.weber,
+            eject: cfg.eject,
+        }
+        d.liquid.whitewater.air_shear = .Some(shear)
+        d.liquid.whitewater.enabled = true
+    }
+    let ctx = ba_fluid_gpu.GpuContext.new() catch {
+        e => fail ls_fluid_err(e)
+    }
+    defer ctx.destroy()
+    let session = ba_fluid_gpu.session.FluidSession.new()
+    session.init_domain(d.clone()) catch {
+        e => fail ls_fluid_err(e)
+    }
+    if spec_opt is .Some(sp) {
+        let emitters = sp.emitters.clone()
+        for i in 0u64..emitters.len() {
+            let em = emitters[i]
+            let continuous = em.continuous != 0u32
+            let ppc = if em.particles_per_cell > 0u32 { em.particles_per_cell } else { std.num.max(cfg.particles_per_cell, 1u32) }
+            let jitter = if em.jitter >= 0.0f32 { em.jitter } else { cfg.jitter }
+            let end_frame: Option<u32> = if !continuous {
+                .Some(em.start_frame)
+            } else if em.end_frame == std.u32.MAX {
+                .None
+            } else {
+                .Some(em.end_frame)
+            }
+            let prefix = if continuous { "Emitter" } else { "Prefill" }
+            if em.kind == 4u32 || em.kind == 5u32 {
+                fail err_invalid("mesh liquid emitters require scene mesh geometry unavailable to the live backend")
+            }
+            let shape: ba_fluid_gpu.emitter.LiquidEmitterShape = if em.kind == 0u32 {
+                let dir = if em.p1[0u64] * em.p1[0u64] + em.p1[1u64] * em.p1[1u64] + em.p1[2u64] * em.p1[2u64] > 1e-12f32 { em.p1 } else { em.velocity }
+                .Jet { origin: em.p0, direction: dir, radius: em.r0 }
+            } else if em.kind == 1u32 {
+                .Box { min: em.p0, max: em.p1 }
+            } else if em.kind == 2u32 {
+                .Sphere { center: em.p0, radius: em.r0 }
+            } else if em.kind == 3u32 {
+                .Cylinder { center: em.p0, radius: em.r0, height: em.r1 }
+            } else if em.kind == 6u32 {
+                .CrownRing { center: em.p0, major_radius: em.r0, tube_radius: em.r1, outward_speed: em.spread, upward_speed: em.turbulence }
+            } else if em.kind == 7u32 {
+                .WallSplat { origin: em.p0, target_normal: em.p1, radius: em.r0, speed: em.r1, spread_angle_rad: em.spread }
+            } else {
+                fail err_invalid("unknown liquid emitter kind")
+            }
+            let kfs = Vec.new<ba_fluid_gpu.emitter.EmitterKeyframe>()
+            if em.kind == 0u32 {
+                kfs.push(ba_fluid_gpu.emitter.EmitterKeyframe {
+                    frame: 0i32,
+                    origin: .None,
+                    direction: .None,
+                    radius: .None,
+                    speed: .None,
+                    initial_velocity: .None,
+                    spread: .Some(em.spread),
+                    turbulence: .Some(em.turbulence),
+                    turbulence_scale: .None,
+                })
+            }
+            let le = ba_fluid_gpu.emitter.LiquidEmitter {
+                keyframes: kfs,
+                phase: .None,
+                id: "${prefix}.${i}",
+                shape: shape,
+                initial_velocity: em.velocity,
+                continuous: continuous,
+                particles_per_cell: ppc,
+                start_frame: em.start_frame,
+                end_frame: end_frame,
+                jitter: jitter,
+                enabled: true,
+            }
+            session.add_emitter(le) catch {
+                e => fail ls_fluid_err(e)
+            }
+        }
+        let obstacles = sp.obstacles.clone()
+        for i in 0u64..obstacles.len() {
+            let ob = obstacles[i]
+            let shape = ba_fluid_gpu.collider.ColliderShape.Box {
+                center: ob.center,
+                half_extents: ob.half_extents,
+            }
+            let col = ba_fluid_gpu.collider.Collider {
+                id: "Collider.${i}",
+                shape: shape,
+                linear_velocity: [0.0f32, 0.0f32, 0.0f32],
+                angular_velocity: [0.0f32, 0.0f32, 0.0f32],
+                keyframes: Vec.new<ba_fluid_gpu.collider.ColliderKeyframe>(),
+                pivot: .None,
+                sticky: (ob.sticky & BA_OBSTACLE_STICKY) != 0u32 || ob.adhesion > 0.0f32,
+                friction_override: if ob.friction >= 0.0f32 { .Some(ob.friction) } else { .None },
+                adhesion_override: if ob.adhesion >= 0.0f32 { .Some(ob.adhesion) } else { .None },
+                enabled: true,
+            }
+            session.add_obstacle(col) catch {
+                e => fail ls_fluid_err(e)
+            }
+        }
+    }
+    while session.current_frame() < frame {
+        let _tel = session.step_frame(mut ctx) catch {
+            e => fail ls_fluid_err(e)
+        }
+    }
+    let parts = session.extract_ordered_mesh_parts(mut ctx, false) catch {
+        e => fail ls_fluid_err(e)
+    }
+    let m = parts.mesh
+    let liquid = FluidMesh {
+        positions: m.positions.clone(),
+        normals: m.normals.clone(),
+        velocities: m.velocities.clone(),
+        indices: m.indices.clone(),
+    }
+    let spheres = Vec.with_capacity<BallisticSphere>(parts.spheres.len())
+    for s in parts.spheres {
+        spheres.push(BallisticSphere {
+            centre: s.centre,
+            radius: s.radius,
+            velocity: s.velocity,
+        })
+    }
+    CachedJetSurface {
+        liquid: liquid,
+        spray: .None,
+        wetting_mesh: .None,
+        wetting_mask: Vec.new<f32>(),
+        spheres: spheres,
+    }
+}
+
+pub fn ls_solve_snow_frame_core(source: SnowSource, frame: u32) -> SnowSolveResult needs { graphics.gpu.Gpu, std.sys.Env } fails { FfiError } {
+    if !ba_host.gpu_available() {
+        fail err_engine("snow simulation requires a hardware GPU")
+    }
+    let sc = ba_snow_gpu.SnowSceneConfig.default()
+    let solver = ba_snow_gpu.SnowConfig.default()
+    solver.cell = source.config.cell
+    solver.fps = source.config.fps
+    solver.min = source.config.min
+    solver.max = source.config.max
+    solver.gravity = source.config.gravity
+    solver.substeps = source.config.substeps
+    solver.courant = source.config.courant
+    solver.rest_speed = source.config.rest_speed
+    solver.rest_frames = source.config.rest_frames
+    solver.measure_contact = source.config.measure_contact != 0u32
+    let mats = Vec.new<ba_snow_gpu.SnowMaterial>()
+    let spec_opt = source.spec
+    if spec_opt is .Some(sp) {
+        for m in sp.materials {
+            let sm = ba_snow_gpu.SnowMaterial.default()
+            sm.density = m.density
+            sm.youngs = m.youngs
+            sm.poisson = m.poisson
+            sm.stiffening = m.stiffening
+            sm.crush = m.crush
+            sm.crush_hardening = m.crush_hardening
+            sm.tensile = m.tensile
+            sm.cohesion = m.cohesion
+            sm.strength_hardening = m.strength_hardening
+            sm.friction_deg = m.friction_deg
+            sm.crack_opening = m.crack_opening
+            sm.crack_slip = m.crack_slip
+            sm.healing = m.healing
+            sm.sinter_time = m.sinter_time
+            sm.residual = m.residual
+            sm.displacement = m.displacement
+            sm.damping = m.damping
+            sm.variation = m.variation
+            sm.wetness = m.wetness
+            mats.push(sm)
+        }
+    }
+    if mats.len() == 0u64 {
+        let m = source.material
+        let sm = ba_snow_gpu.SnowMaterial.default()
+        sm.density = m.density
+        sm.youngs = m.youngs
+        sm.poisson = m.poisson
+        sm.stiffening = m.stiffening
+        sm.crush = m.crush
+        sm.crush_hardening = m.crush_hardening
+        sm.tensile = m.tensile
+        sm.cohesion = m.cohesion
+        sm.strength_hardening = m.strength_hardening
+        sm.friction_deg = m.friction_deg
+        sm.crack_opening = m.crack_opening
+        sm.crack_slip = m.crack_slip
+        sm.healing = m.healing
+        sm.sinter_time = m.sinter_time
+        sm.residual = m.residual
+        sm.displacement = m.displacement
+        sm.damping = m.damping
+        sm.variation = m.variation
+        sm.wetness = m.wetness
+        mats.push(sm)
+    }
+    solver.materials = mats
+    let cols = Vec.new<ba_snow_gpu.SnowCollider>()
+    if spec_opt is .Some(sp) {
+        let solids = sp.solids.clone()
+        for i in 0u64..solids.len() {
+            let sol = solids[i]
+            let shape: ba_snow_gpu.ColliderShape = if sol.kind == BA_SNOW_SOLID_PLANE {
+                .Plane { normal: sol.p1, offset: sol.p1[0u64] * sol.p0[0u64] + sol.p1[1u64] * sol.p0[1u64] + sol.p1[2u64] * sol.p0[2u64] }
+            } else if sol.kind == BA_SNOW_SOLID_BOX {
+                .Box { center: sol.p0, half_extents: sol.p1 }
+            } else if sol.kind == BA_SNOW_SOLID_SPHERE {
+                .Sphere { center: sol.p0, radius: sol.r }
+            } else if sol.kind == BA_SNOW_SOLID_CAPSULE {
+                .Capsule { a: sol.p0, b: sol.p1, radius: sol.r }
+            } else if sol.kind == BA_SNOW_SOLID_CYLINDER {
+                .Cylinder { center: sol.p0, radius: sol.r, half_height: sol.h }
+            } else {
+                fail err_invalid("snow mesh/deforming solid requires scene geometry unavailable to the live backend")
+            }
+            let col = ba_snow_gpu.SnowCollider.new("SnowSolid.${i}", shape)
+            col.friction = sol.friction
+            col.adhesion = sol.adhesion
+            col.shell = sol.shell
+            let deformable = sol.kind == BA_SNOW_SOLID_MESH || sol.kind == BA_SNOW_SOLID_DEFORMING_MESH || sol.kind == BA_SNOW_SOLID_ACTOR
+            if deformable {
+                if sol.p0[1u64] > 0.5f32 {
+                    col.cling = std.f32.max(sol.p0[0u64], 0.0f32)
+                } else if (sol.kind == BA_SNOW_SOLID_DEFORMING_MESH || sol.kind == BA_SNOW_SOLID_ACTOR) && sol.adhesion >= 120.0f32 {
+                    col.cling = std.f32.clamp((sol.adhesion - 60.0f32) / 240.0f32, 0.25f32, 1.0f32)
+                }
+            }
+            cols.push(col)
+        }
+    }
+    solver.colliders = cols
+    sc.solver = solver
+    let covers = Vec.new<ba_snow_gpu.Cover>()
+    let volumes = Vec.new<ba_snow_gpu.Volume>()
+    if spec_opt is .Some(sp) {
+        let vols = sp.volumes.clone()
+        for i in 0u64..vols.len() {
+            let v = vols[i]
+            if v.kind == 0u32 {
+                volumes.push(ba_snow_gpu.Volume {
+                    shape: .Box { min: v.min, max: v.max },
+                    velocity: v.velocity,
+                    material: v.material,
+                    at_rest: v.at_rest != 0u32,
+                })
+            } else if v.kind == 1u32 {
+                volumes.push(ba_snow_gpu.Volume {
+                    shape: .Ball { center: v.center, radius: v.radius },
+                    velocity: v.velocity,
+                    material: v.material,
+                    at_rest: v.at_rest != 0u32,
+                })
+            } else if v.kind == 2u32 {
+                fail err_invalid("snow mesh volume requires scene geometry unavailable to the live backend")
+            } else {
+                fail err_invalid("snow volume has unknown kind")
+            }
+        }
+        let cvs = sp.covers.clone()
+        for i in 0u64..cvs.len() {
+            let c = cvs[i]
+            let z = sc.solver.min[2u64] + 0.25f32 * (sc.solver.max[2u64] - sc.solver.min[2u64])
+            let verts = Vec.new<[f32; 3]>()
+            verts.push([sc.solver.min[0u64], sc.solver.min[1u64], z])
+            verts.push([sc.solver.max[0u64], sc.solver.min[1u64], z])
+            verts.push([sc.solver.max[0u64], sc.solver.max[1u64], z])
+            verts.push([sc.solver.min[0u64], sc.solver.max[1u64], z])
+            let tris = Vec.new<[u32; 3]>()
+            tris.push([0u32, 1u32, 2u32])
+            tris.push([0u32, 2u32, 3u32])
+            let surf = ba_snow_gpu.Surface { vertices: verts, triangles: tris, holds_snow: true }
+            let surfaces = Vec.new<ba_snow_gpu.Surface>()
+            surfaces.push(surf)
+            let cc = ba_snow_gpu.CoverConfig.default()
+            cc.depth_m = c.depth_m
+            cc.min = c.min
+            cc.max = c.max
+            cc.max_slope_deg = c.max_slope_deg
+            cc.edge_rounding_m = c.edge_rounding_m
+            cc.overhang_m = c.overhang_m
+            cc.undulation = c.undulation
+            cc.undulation_scale_m = c.undulation_scale_m
+            cc.grain = c.grain
+            cc.clearance_m = c.clearance_m
+            cc.sky_exposure = c.sky_exposure
+            cc.wind = c.wind
+            cc.material = c.material
+            cc.seed = c.seed
+            cc.feather_m = c.feather_m
+            covers.push(ba_snow_gpu.Cover { surfaces: surfaces, config: cc })
+        }
+        if sp.wind is .Some(w) {
+            let wc = ba_snow_gpu.WindConfig.default()
+            wc.velocity = w.velocity
+            wc.gust = w.gust
+            wc.turbulence = w.turbulence
+            wc.eddy = w.eddy
+            wc.cell = w.cell
+            wc.seed = w.seed
+            sc.wind = .Some(wc)
+        }
+        if sp.fall is .Some(f) {
+            let fc = ba_snow_gpu.SnowfallConfig.default()
+            fc.flakes = f.flakes
+            fc.size = f.size
+            fc.mix = f.mix
+            fc.accumulation = f.accumulation
+            fc.material = f.material
+            fc.seed = f.seed
+            sc.fall = .Some(fc)
+        }
+        if sp.powder is .Some(p) {
+            let pc = ba_snow_gpu.PowderConfig.default()
+            pc.capacity = p.capacity
+            pc.threshold = p.threshold
+            pc.rate = p.rate
+            pc.radius = p.radius
+            pc.seed = p.seed
+            sc.powder = .Some(pc)
+        }
+    }
+    if covers.len() > 0u64 { sc.covers = covers }
+    if volumes.len() > 0u64 { sc.volumes = volumes }
+    if sc.covers.len() == 0u64 && sc.volumes.len() == 0u64 {
+        let z = sc.solver.min[2u64] + 0.25f32 * (sc.solver.max[2u64] - sc.solver.min[2u64])
+        let verts = Vec.new<[f32; 3]>()
+        verts.push([sc.solver.min[0u64], sc.solver.min[1u64], z])
+        verts.push([sc.solver.max[0u64], sc.solver.min[1u64], z])
+        verts.push([sc.solver.max[0u64], sc.solver.max[1u64], z])
+        verts.push([sc.solver.min[0u64], sc.solver.max[1u64], z])
+        let tris = Vec.new<[u32; 3]>()
+        tris.push([0u32, 1u32, 2u32])
+        tris.push([0u32, 2u32, 3u32])
+        let surf = ba_snow_gpu.Surface { vertices: verts, triangles: tris, holds_snow: true }
+        let surfaces = Vec.new<ba_snow_gpu.Surface>()
+        surfaces.push(surf)
+        let cc = ba_snow_gpu.CoverConfig.default()
+        cc.depth_m = std.f32.max(sc.solver.cell, std.f32.min(0.05f32, 0.2f32 * (sc.solver.max[2u64] - sc.solver.min[2u64])))
+        let covers2 = Vec.new<ba_snow_gpu.Cover>()
+        covers2.push(ba_snow_gpu.Cover { surfaces: surfaces, config: cc })
+        sc.covers = covers2
+    }
+    let session = ba_snow_gpu.SnowSession.new(move sc) catch {
+        e => fail ls_snow_err(e)
+    }
+    defer session.destroy()
+    let st = ba_snow_gpu.SnowStats.default()
+    while session.current_frame() < frame {
+        st = session.step() catch {
+            e => fail ls_snow_err(e)
+        }
+    }
+    let fr = session.frame() catch {
+        e => fail ls_snow_err(e)
+    }
+    fr.frame = frame
+    let bytes = ba_snow_gpu.cache_encode_v2(fr) catch {
+        e => fail ls_snow_err(e)
+    }
+    let contacts = Vec.new<(u32, [f32; 6])>()
+    let vertex_contacts = Vec.new<(u32, Vec<f32>)>()
+    let cframes = fr.contacts.clone()
+    for ci in 0u64..cframes.len() {
+        let c = cframes[ci]
+        let flat = Vec.with_capacity<f32>(c.vertices.len() * 6u64)
+        for v in c.vertices {
+            flat.push(v.snow_pack)
+            flat.push(v.snow_wet)
+            flat.push(v.snow_stain[0u64])
+            flat.push(v.snow_stain[1u64])
+            flat.push(v.snow_stain[2u64])
+            flat.push(v.snow_stain[3u64])
+        }
+        vertex_contacts.push((c.collider_index, flat))
+    }
+    let out_stats = BaSnowStats {
+        frame: frame,
+        substeps: st.substeps,
+        sorts: st.sorts,
+        particles: st.particles,
+        active: st.active,
+        blocks: st.blocks,
+        active_blocks: st.active_blocks,
+        grid_blocks: st.grid_blocks,
+        escaped: st.escaped,
+        limited: st.limited,
+        max_speed: st.max_speed,
+    }
+    SnowSolveResult {
+        stats: out_stats,
+        frame_bytes: bytes,
+        contacts: contacts,
+        vertex_contacts: vertex_contacts,
+    }
+}
+
+pub fn ls_solve_garment_scene_core(req: GarmentSolveRequest) -> GarmentSolveResult needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Env } fails { FfiError } {
+    if !ba_host.gpu_available() { fail err_engine("garment simulation requires a hardware GPU") }
+    let shot = req.shot
+    let cache_opt = req.cache_dir.clone()
+    if cache_opt is .Some(root) {
+        if (shot.settle & 0x80000000u32) != 0u32 {
+            let req_frame = shot.settle & 0x7FFFFFFFu32
+            let resolved = try ls_lazy_resolve(root, req_frame)
+            match resolved {
+                .Ok(v) => return v,
+                .Err(e) => fail e.clone(),
+            }
+        }
+        let bytes = garment_shot_encode(shot)?
+        let shot2 = garment_shot_decode(bytes.view_of())?
+        let session = ba_cloth_gpu.garment.cache.Session.new(shot2.clone(), Option<str>.Some(root.clone())) catch {
+            e => fail ls_cloth_err(e)
+        }
+        let rep = ba_cloth_gpu.garment.cache.Session.report(session)
+        try {
+            std.sys.Fs.make_dir_all(root.clone())?
+            std.sys.Fs.write_atomic(ls_shot_path(root.clone()), bytes.view_of())?
+        } catch {
+            e => fail err_io_sys(e)
+        }
+        let stats = BaGarmentStats {
+            frame: rep.frame,
+            vertices: rep.vertices,
+            triangles: rep.triangles,
+            solved: 0u32,
+            loaded: 0u32,
+            damaged: 0u32,
+            crossings: 0u32,
+            inside: 0u32,
+            warp: [0.0f32, 0.0f32],
+            weft: [0.0f32, 0.0f32],
+            solve_ms: 0.0f32,
+        }
+        ls_report_write(root, stats)?
+        return GarmentSolveResult { stats: stats, frames: Vec.new<(u32, Vec<Vec<[f32; 3]>>)>() }
+    }
+    let last = ba_cloth_gpu.garment.cache.Shot.last_frame(shot.clone())
+    if last == std.u32.MAX { fail err_invalid("garment last frame overflow") }
+    let gcount = shot.garments.len()
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_cloth_gpu.KernelCache.new()
+    let session = ba_cloth_gpu.garment.cache.Session.new(shot.clone(), req.cache_dir) catch {
+        e => fail ls_cloth_err(e)
+    }
+    let frames = Vec.with_capacity<(u32, Vec<Vec<[f32; 3]>>)>(last.to_u64() + 1u64)
+    for f in 0u32..(last + 1u32) {
+        let pts = ba_cloth_gpu.garment.cache.Session.frame(mut session, mut runner, mut cache, f) catch {
+            e => fail ls_cloth_err(e)
+        }
+        let per = Vec.with_capacity<Vec<[f32; 3]>>(gcount)
+        let offset: u64 = 0u64
+        for gi in 0u64..gcount {
+            let n = shot.garments[gi].positions.len()
+            let inv = match shot.cloth[gi].matrix(f) {
+                .Some(m16) => match (Mat4 { m: m16 }).inverse_affine() {
+                    .Some(inv_m) => inv_m,
+                    .None => Mat4.identity(),
+                },
+                .None => Mat4.identity(),
+            }
+            let row = Vec.with_capacity<[f32; 3]>(n)
+            for k in 0u64..n {
+                if offset + k < pts.len() {
+                    let lp = inv.transform_point(Vec3.from_arr(pts[offset + k]))
+                    row.push(lp.to_arr())
+                } else {
+                    row.push([0.0f32, 0.0f32, 0.0f32])
+                }
+            }
+            per.push(row)
+            offset = offset + n
+        }
+        frames.push((f, per))
+    }
+    let rep = ba_cloth_gpu.garment.cache.Session.report(session)
+    ba_cloth_gpu.garment.cache.Session.destroy(move session, mut runner, mut cache)
+    let stats = BaGarmentStats {
+        frame: rep.frame,
+        vertices: rep.vertices,
+        triangles: rep.triangles,
+        solved: rep.solved,
+        loaded: rep.loaded,
+        damaged: rep.damaged,
+        crossings: 0u32,
+        inside: 0u32,
+        warp: [0.0f32, 0.0f32],
+        weft: [0.0f32, 0.0f32],
+        solve_ms: rep.solve_ms,
+    }
+    GarmentSolveResult { stats: stats, frames: frames }
+}
+
+priv fn ls_propagate_pinned_slivers(
+    points: Vec<[f32; 3]>,
+    initial: [[f32; 3]],
+    tris: [[u32; 3]],
+    sliver: [bool],
+) -> Vec<[f32; 3]> {
+    let n = points.len()
+    if sliver.len() != n { return points.clone() }
+    let any = false
+    let ai = 0u64
+    while ai < sliver.len() {
+        if sliver[ai] { any = true; break }
+        ai += 1u64
+    }
+    if !any { return points.clone() }
+    let adj = Vec.with_capacity<Vec<u32>>(n)
+    let vi = 0u64
+    while vi < n {
+        adj.push(Vec.new<u32>())
+        vi += 1u64
+    }
+    let ti = 0u64
+    while ti < tris.len() {
+        let tri = tris[ti]
+        let edges = [[tri[0u64], tri[1u64]], [tri[1u64], tri[2u64]], [tri[2u64], tri[0u64]]]
+        let ei = 0u64
+        while ei < 3u64 {
+            let x = edges[ei][0u64].to_u64()
+            let y = edges[ei][1u64].to_u64()
+            if x < n && y < n && x != y {
+                let has_x = false
+                let nu = 0u64
+                while nu < adj[x].len() {
+                    if adj[x][nu] == y.to_u32() { has_x = true; break }
+                    nu += 1u64
+                }
+                if !has_x { adj[x].push(y.to_u32()) }
+                let has_y = false
+                nu = 0u64
+                while nu < adj[y].len() {
+                    if adj[y][nu] == x.to_u32() { has_y = true; break }
+                    nu += 1u64
+                }
+                if !has_y { adj[y].push(x.to_u32()) }
+            }
+            ei += 1u64
+        }
+        ti += 1u64
+    }
+    let delta = Vec.with_capacity<[f32; 3]>(n)
+    let di = 0u64
+    while di < n {
+        if sliver[di] {
+            delta.push([0.0f32, 0.0f32, 0.0f32])
+        } else {
+            delta.push([
+                points[di][0u64] - initial[di][0u64],
+                points[di][1u64] - initial[di][1u64],
+                points[di][2u64] - initial[di][2u64],
+            ])
+        }
+        di += 1u64
+    }
+    let it = 0u64
+    while it < 128u64 {
+        let max_change = 0.0f32
+        let v = 0u64
+        while v < n {
+            if sliver[v] && !adj[v].is_empty() {
+                let sum0 = 0.0f32
+                let sum1 = 0.0f32
+                let sum2 = 0.0f32
+                let count = adj[v].len().to_f32()
+                let list = adj[v].clone()
+                let li = 0u64
+                while li < list.len() {
+                    let d = delta[list[li].to_u64()]
+                    sum0 += d[0u64]
+                    sum1 += d[1u64]
+                    sum2 += d[2u64]
+                    li += 1u64
+                }
+                let next = [sum0 / count, sum1 / count, sum2 / count]
+                let change = std.f32.abs(next[0u64] - delta[v][0u64])
+                    + std.f32.abs(next[1u64] - delta[v][1u64])
+                    + std.f32.abs(next[2u64] - delta[v][2u64])
+                if change > max_change { max_change = change }
+                delta[v] = next
+            }
+            v += 1u64
+        }
+        if max_change < 1e-7f32 { break }
+        it += 1u64
+    }
+    let out = points.clone()
+    let oi = 0u64
+    while oi < n {
+        if sliver[oi] {
+            out[oi] = [
+                initial[oi][0u64] + delta[oi][0u64],
+                initial[oi][1u64] + delta[oi][1u64],
+                initial[oi][2u64] + delta[oi][2u64],
+            ]
+        }
+        oi += 1u64
+    }
+    out
+}
+
+pub layer SimBackendLive: SimBackend needs {
+    FfiOs,
+    std.Unsafe,
+    std.sys.Fs,
+    std.sys.Env,
+    graphics.gpu.Gpu,
+    ExtBackend,
+} {
+    fn gpu_available() -> bool {
+        ba_host.gpu_available()
+    }
+
+    fn wake_step(config: BaWakeConfig, props: [BaProp], t_ns: u64) -> WakeFrame fails { FfiError } {
+        eval_wake_cpu(config, props, t_ns)?
+    }
+
+    fn solve_liquid_frame(source: LiquidSource, frame: u32) -> CachedJetSurface fails { FfiError } {
+        ls_solve_liquid_frame_core(source, frame)?
+    }
+
+    fn export_smoke_vdb(source: SmokeSource, frame: u32) -> Vec<u8> fails { FfiError } {
+        if !ba_host.gpu_available() {
+            fail err_engine("smoke VDB export requires a hardware GPU")
+        }
+        let cfg = source.config
+        let d = ba_fluid_gpu.config.DomainConfig.default()
+        d.mode = ba_fluid_gpu.config.SolverMode.Gas
+        d.resolution = [cfg.grid[0u64], cfg.grid[1u64], cfg.grid[2u64]]
+        d.domain_min = [cfg.min[0u64], cfg.min[1u64], cfg.min[2u64]]
+        d.domain_max = [cfg.max[0u64], cfg.max[1u64], cfg.max[2u64]]
+        d.fps = cfg.fps
+        let ctx = ba_fluid_gpu.GpuContext.new() catch {
+            e => fail ls_fluid_err(e)
+        }
+        defer ctx.destroy()
+        let session = ba_fluid_gpu.session.FluidSession.new()
+        session.init_domain(d.clone()) catch {
+            e => fail ls_fluid_err(e)
+        }
+        let emitters = source.emitters.clone()
+        if emitters.len() == 0u64 {
+            let ge = ba_fluid_gpu.emitter.GasEmitter {
+                id: "Smoke.0",
+                shape: .Sphere { center: cfg.center, radius: cfg.radius },
+                density: cfg.density,
+                temperature_k: cfg.temperature_k,
+                fuel: 0.0f32,
+                speed: cfg.speed,
+                emission_rate: cfg.emission_rate,
+                start_frame: cfg.first,
+                end_frame: if cfg.last == std.u32.MAX { .None } else { .Some(cfg.last) },
+                enabled: true,
+            }
+            session.add_gas_emitter(ge) catch {
+                e => fail ls_fluid_err(e)
+            }
+        } else {
+            for i in 0u64..emitters.len() {
+                let e0 = emitters[i]
+                let shape: ba_fluid_gpu.emitter.GasEmitterShape = if e0.shape == 0u32 {
+                    .Sphere { center: e0.center, radius: e0.size[0u64] }
+                } else if e0.shape == 1u32 {
+                    .Box { center: e0.center, half_extents: e0.size }
+                } else if e0.shape == 2u32 {
+                    .Cylinder { center: e0.center, radius: e0.size[0u64], half_height: e0.size[1u64] }
+                } else {
+                    fail err_invalid("gas emitter shape must be 0=Sphere, 1=Box, 2=Cylinder")
+                }
+                let ge = ba_fluid_gpu.emitter.GasEmitter {
+                    id: "SmokeEmitter.${i}",
+                    shape: shape,
+                    density: e0.density,
+                    temperature_k: e0.temperature_k,
+                    fuel: e0.fuel,
+                    speed: e0.speed,
+                    emission_rate: e0.emission_rate,
+                    start_frame: e0.start_frame,
+                    end_frame: if e0.end_frame == std.u32.MAX { .None } else { .Some(e0.end_frame) },
+                    enabled: true,
+                }
+                session.add_gas_emitter(ge) catch {
+                    e => fail ls_fluid_err(e)
+                }
+            }
+        }
+        while session.current_frame() < frame {
+            let _tel = session.step_frame(mut ctx) catch {
+                e => fail ls_fluid_err(e)
+            }
+        }
+        let vol = session.extract_gas_frame(mut ctx, cfg.threshold) catch {
+            e => fail ls_fluid_err(e)
+        }
+        let bytes = ba_fluid_gpu.vdb_writer.write_vdb_bytes(vol, false) catch {
+            e => fail ls_fluid_err(e)
+        }
+        bytes
+    }
+
+    fn solve_snow(config: BaSnowConfig, mat: BaSnowMaterial, cache_dir: Option<str>) -> (BaSnowStats, Vec<u8>) fails { FfiError } {
+        let _ = cache_dir
+        let sc = ba_snow_gpu.SnowSceneConfig.default()
+        let solver = ba_snow_gpu.SnowConfig.default()
+        solver.cell = config.cell
+        solver.fps = config.fps
+        solver.min = config.min
+        solver.max = config.max
+        solver.gravity = config.gravity
+        solver.substeps = config.substeps
+        solver.courant = config.courant
+        solver.rest_speed = config.rest_speed
+        solver.rest_frames = config.rest_frames
+        solver.measure_contact = config.measure_contact != 0u32
+        let sm = ba_snow_gpu.SnowMaterial.default()
+        sm.density = mat.density
+        sm.youngs = mat.youngs
+        sm.poisson = mat.poisson
+        sm.stiffening = mat.stiffening
+        sm.crush = mat.crush
+        sm.crush_hardening = mat.crush_hardening
+        sm.tensile = mat.tensile
+        sm.cohesion = mat.cohesion
+        sm.strength_hardening = mat.strength_hardening
+        sm.friction_deg = mat.friction_deg
+        sm.crack_opening = mat.crack_opening
+        sm.crack_slip = mat.crack_slip
+        sm.healing = mat.healing
+        sm.sinter_time = mat.sinter_time
+        sm.residual = mat.residual
+        sm.displacement = mat.displacement
+        sm.damping = mat.damping
+        sm.variation = mat.variation
+        sm.wetness = mat.wetness
+        let mats = Vec.new<ba_snow_gpu.SnowMaterial>()
+        mats.push(sm)
+        solver.materials = mats
+        sc.solver = solver
+        if ba_host.gpu_available() {
+            let verts = Vec.new<[f32; 3]>()
+            verts.push([config.min[0u64], config.min[1u64], config.min[2u64] + 0.25f32 * (config.max[2u64] - config.min[2u64])])
+            verts.push([config.max[0u64], config.min[1u64], config.min[2u64] + 0.25f32 * (config.max[2u64] - config.min[2u64])])
+            verts.push([config.max[0u64], config.max[1u64], config.min[2u64] + 0.25f32 * (config.max[2u64] - config.min[2u64])])
+            verts.push([config.min[0u64], config.max[1u64], config.min[2u64] + 0.25f32 * (config.max[2u64] - config.min[2u64])])
+            let tris = Vec.new<[u32; 3]>()
+            tris.push([0u32, 1u32, 2u32])
+            tris.push([0u32, 2u32, 3u32])
+            let surf = ba_snow_gpu.Surface { vertices: verts, triangles: tris, holds_snow: true }
+            let surfaces = Vec.new<ba_snow_gpu.Surface>()
+            surfaces.push(surf)
+            let ccfg = ba_snow_gpu.CoverConfig.default()
+            let cover = ba_snow_gpu.Cover { surfaces: surfaces, config: ccfg }
+            let covers = Vec.new<ba_snow_gpu.Cover>()
+            covers.push(cover)
+            sc.covers = covers
+            let session = ba_snow_gpu.SnowSession.new(move sc) catch {
+                e => fail ls_snow_err(e)
+            }
+            defer session.destroy()
+            let st = session.step() catch {
+                e => fail ls_snow_err(e)
+            }
+            let fr = session.frame() catch {
+                e => fail ls_snow_err(e)
+            }
+            fr.frame = 0u32
+            let bytes = ba_snow_gpu.cache_encode_v2(fr) catch {
+                e => fail ls_snow_err(e)
+            }
+            let out_stats = BaSnowStats {
+                frame: st.frame,
+                substeps: st.substeps,
+                sorts: st.sorts,
+                particles: st.particles,
+                active: st.active,
+                blocks: st.blocks,
+                active_blocks: st.active_blocks,
+                grid_blocks: st.grid_blocks,
+                escaped: st.escaped,
+                limited: st.limited,
+                max_speed: st.max_speed,
+            }
+            return (out_stats, bytes)
+        }
+        fail err_engine("snow simulation requires a hardware GPU")
+    }
+
+    fn solve_snow_frame_scene(req: SnowSceneSolveRequest) -> SnowSolveResult fails { FfiError } {
+        if !ba_host.gpu_available() {
+            fail err_engine("snow simulation requires a hardware GPU")
+        }
+        let source = req.source
+        let frame = req.frame
+        let sc = ba_snow_gpu.SnowSceneConfig.default()
+        let solver = ba_snow_gpu.SnowConfig.default()
+        solver.cell = source.config.cell
+        solver.fps = source.config.fps
+        solver.min = source.config.min
+        solver.max = source.config.max
+        solver.gravity = source.config.gravity
+        solver.substeps = source.config.substeps
+        solver.courant = source.config.courant
+        solver.rest_speed = source.config.rest_speed
+        solver.rest_frames = source.config.rest_frames
+        solver.measure_contact = source.config.measure_contact != 0u32
+        let mats = Vec.new<ba_snow_gpu.SnowMaterial>()
+        let spec_opt = source.spec.clone()
+        if spec_opt is .Some(sp) {
+            for m in sp.materials.clone() {
+                let sm = ba_snow_gpu.SnowMaterial.default()
+                sm.density = m.density
+                sm.youngs = m.youngs
+                sm.poisson = m.poisson
+                sm.stiffening = m.stiffening
+                sm.crush = m.crush
+                sm.crush_hardening = m.crush_hardening
+                sm.tensile = m.tensile
+                sm.cohesion = m.cohesion
+                sm.strength_hardening = m.strength_hardening
+                sm.friction_deg = m.friction_deg
+                sm.crack_opening = m.crack_opening
+                sm.crack_slip = m.crack_slip
+                sm.healing = m.healing
+                sm.sinter_time = m.sinter_time
+                sm.residual = m.residual
+                sm.displacement = m.displacement
+                sm.damping = m.damping
+                sm.variation = m.variation
+                sm.wetness = m.wetness
+                mats.push(sm)
+            }
+        }
+        if mats.len() == 0u64 {
+            let m = source.material
+            let sm = ba_snow_gpu.SnowMaterial.default()
+            sm.density = m.density
+            sm.youngs = m.youngs
+            sm.poisson = m.poisson
+            sm.stiffening = m.stiffening
+            sm.crush = m.crush
+            sm.crush_hardening = m.crush_hardening
+            sm.tensile = m.tensile
+            sm.cohesion = m.cohesion
+            sm.strength_hardening = m.strength_hardening
+            sm.friction_deg = m.friction_deg
+            sm.crack_opening = m.crack_opening
+            sm.crack_slip = m.crack_slip
+            sm.healing = m.healing
+            sm.sinter_time = m.sinter_time
+            sm.residual = m.residual
+            sm.displacement = m.displacement
+            sm.damping = m.damping
+            sm.variation = m.variation
+            sm.wetness = m.wetness
+            mats.push(sm)
+        }
+        solver.materials = mats
+        let cols = Vec.new<ba_snow_gpu.SnowCollider>()
+        if spec_opt is .Some(sp) {
+            let solids = sp.solids.clone()
+            for i in 0u64..solids.len() {
+                let sol = solids[i]
+                let deformable = sol.kind == BA_SNOW_SOLID_MESH || sol.kind == BA_SNOW_SOLID_DEFORMING_MESH || sol.kind == BA_SNOW_SOLID_ACTOR
+                let shape: ba_snow_gpu.ColliderShape = .Plane { normal: [0.0f32, 0.0f32, 1.0f32], offset: 0.0f32 }
+                let keys = Vec.new<ba_snow_gpu.ColliderKeyframe>()
+                if deformable {
+                    if i >= req.solids.len() || req.solids[i].positions.is_empty() || req.solids[i].triangles.is_empty() {
+                        fail err_invalid("snow mesh/deforming solid requires scene geometry unavailable to the live backend")
+                    }
+                    let geo = req.solids[i].clone()
+                    if sol.kind == BA_SNOW_SOLID_MESH {
+                        let base_m = if geo.poses.len() > 0u64 { geo.poses[0u64] } else { Mat4.identity() }
+                        let changed = false
+                        for fi in 1u64..geo.poses.len() {
+                            if !ls_mat_pose_eq(base_m, geo.poses[fi]) { changed = true }
+                        }
+                        if !changed {
+                            let surf = ls_mesh_surface(geo, true)
+                            shape = .TriangleMesh(ba_snow_gpu.TriangleMeshData { vertices: surf.vertices, triangles: surf.triangles })
+                        } else {
+                            let scale = sim_mat4_scale(base_m)
+                            for fi in 0u64..geo.poses.len() {
+                                let s2 = sim_mat4_scale(geo.poses[fi])
+                                for ax in 0u64..3u64 {
+                                    if std.f32.abs(s2[ax] - scale[ax]) > 1e-4f32 * std.f32.max(scale[ax], 1.0f32) {
+                                        fail err_invalid("a snow solid changes scale over time; key its location and rotation only")
+                                    }
+                                }
+                            }
+                            let verts = Vec.with_capacity<[f32; 3]>(geo.positions.len())
+                            for p in geo.positions.clone() {
+                                verts.push([p[0u64] * scale[0u64], p[1u64] * scale[1u64], p[2u64] * scale[2u64]])
+                            }
+                            let prev_q = Quat.identity()
+                            for fi in 0u64..geo.poses.len() {
+                                let pm = geo.poses[fi]
+                                let q = Mat4.to_quat(pm).normalize()
+                                if fi > 0u64 && prev_q.dot(q) < 0.0f32 {
+                                    q = Quat { x: -q.x, y: -q.y, z: -q.z, w: -q.w }
+                                }
+                                prev_q = q
+                                keys.push(ba_snow_gpu.ColliderKeyframe {
+                                    frame: fi.to_i32(),
+                                    translation: [pm.m[12u64], pm.m[13u64], pm.m[14u64]],
+                                    rotation: Quat.to_xyzw(q),
+                                })
+                            }
+                            shape = .TriangleMesh(ba_snow_gpu.TriangleMeshData { vertices: verts, triangles: geo.triangles })
+                        }
+                    } else {
+                        let frames = Vec.with_capacity<ba_snow_gpu.DeformingMeshFrame>(geo.poses.len())
+                        let prev_q = Quat.identity()
+                        for fi in 0u64..geo.poses.len() {
+                            let pm = geo.poses[fi]
+                            let q = Mat4.to_quat(pm).normalize()
+                            if fi > 0u64 && prev_q.dot(q) < 0.0f32 {
+                                q = Quat { x: -q.x, y: -q.y, z: -q.z, w: -q.w }
+                            }
+                            prev_q = q
+                            let world = Vec.with_capacity<[f32; 3]>(geo.positions.len())
+                            for p in geo.positions.clone() {
+                                let wp = pm.transform_point(Vec3.from_arr(p))
+                                world.push(wp.to_arr())
+                            }
+                            frames.push(ba_snow_gpu.DeformingMeshFrame { frame: fi.to_i32(), vertices: world })
+                        }
+                        let dm = ba_snow_gpu.DeformingMeshData.new(geo.triangles, frames)
+                        shape = .DeformingMesh(dm)
+                    }
+                } else if sol.kind == BA_SNOW_SOLID_PLANE {
+                    shape = .Plane { normal: sol.p1, offset: sol.p1[0u64] * sol.p0[0u64] + sol.p1[1u64] * sol.p0[1u64] + sol.p1[2u64] * sol.p0[2u64] }
+                } else if sol.kind == BA_SNOW_SOLID_BOX {
+                    shape = .Box { center: sol.p0, half_extents: sol.p1 }
+                } else if sol.kind == BA_SNOW_SOLID_SPHERE {
+                    shape = .Sphere { center: sol.p0, radius: sol.r }
+                } else if sol.kind == BA_SNOW_SOLID_CAPSULE {
+                    shape = .Capsule { a: sol.p0, b: sol.p1, radius: sol.r }
+                } else if sol.kind == BA_SNOW_SOLID_CYLINDER {
+                    shape = .Cylinder { center: sol.p0, radius: sol.r, half_height: sol.h }
+                } else {
+                    fail err_invalid("unknown snow solid kind")
+                }
+                let col = ba_snow_gpu.SnowCollider.new("SnowSolid.${i}", move shape)
+                col.friction = sol.friction
+                col.adhesion = sol.adhesion
+                col.shell = sol.shell
+                if deformable {
+                    if sol.p0[1u64] > 0.5f32 {
+                        col.cling = std.f32.max(sol.p0[0u64], 0.0f32)
+                    } else if (sol.kind == BA_SNOW_SOLID_DEFORMING_MESH || sol.kind == BA_SNOW_SOLID_ACTOR) && sol.adhesion >= 120.0f32 {
+                        col.cling = std.f32.clamp((sol.adhesion - 60.0f32) / 240.0f32, 0.25f32, 1.0f32)
+                    }
+                    if col.cling > 0.0f32 || sol.kind == BA_SNOW_SOLID_DEFORMING_MESH || sol.kind == BA_SNOW_SOLID_ACTOR {
+                        col.track_contact = true
+                    }
+                }
+                if keys.len() > 0u64 {
+                    col.solid.keyframes = keys
+                    col.solid.pivot = .Some([0.0f32, 0.0f32, 0.0f32])
+                }
+                cols.push(col)
+            }
+        }
+        solver.colliders = cols
+        sc.solver = solver
+        let covers = Vec.new<ba_snow_gpu.Cover>()
+        let volumes = Vec.new<ba_snow_gpu.Volume>()
+        if spec_opt is .Some(sp) {
+            let vols = sp.volumes.clone()
+            for i in 0u64..vols.len() {
+                let v = vols[i]
+                if v.kind == 0u32 {
+                    volumes.push(ba_snow_gpu.Volume {
+                        shape: .Box { min: v.min, max: v.max },
+                        velocity: v.velocity,
+                        material: v.material,
+                        at_rest: v.at_rest != 0u32,
+                    })
+                } else if v.kind == 1u32 {
+                    volumes.push(ba_snow_gpu.Volume {
+                        shape: .Ball { center: v.center, radius: v.radius },
+                        velocity: v.velocity,
+                        material: v.material,
+                        at_rest: v.at_rest != 0u32,
+                    })
+                } else if v.kind == 2u32 {
+                    if i >= req.volume_meshes.len() || req.volume_meshes[i].positions.is_empty() {
+                        fail err_invalid("snow mesh volume requires scene geometry unavailable to the live backend")
+                    }
+                    let surf = ls_mesh_surface(req.volume_meshes[i].clone(), true)
+                    volumes.push(ba_snow_gpu.Volume {
+                        shape: .Mesh(surf),
+                        velocity: v.velocity,
+                        material: v.material,
+                        at_rest: v.at_rest != 0u32,
+                    })
+                } else {
+                    fail err_invalid("snow volume has unknown kind")
+                }
+            }
+            let cvs = sp.covers.clone()
+            for i in 0u64..cvs.len() {
+                let c = cvs[i]
+                let cc = ba_snow_gpu.CoverConfig.default()
+                cc.depth_m = c.depth_m
+                cc.min = c.min
+                cc.max = c.max
+                cc.max_slope_deg = c.max_slope_deg
+                cc.edge_rounding_m = c.edge_rounding_m
+                cc.overhang_m = c.overhang_m
+                cc.undulation = c.undulation
+                cc.undulation_scale_m = c.undulation_scale_m
+                cc.grain = c.grain
+                cc.clearance_m = c.clearance_m
+                cc.sky_exposure = c.sky_exposure
+                cc.wind = c.wind
+                cc.material = c.material
+                cc.seed = c.seed
+                cc.feather_m = c.feather_m
+                let surfaces = Vec.new<ba_snow_gpu.Surface>()
+                if i < req.cover_surfaces.len() {
+                    for k in 0u64..req.cover_surfaces[i].len() {
+                        let holds = if i < req.cover_holds.len() && k < req.cover_holds[i].len() {
+                            req.cover_holds[i][k] != 0u32
+                        } else {
+                            true
+                        }
+                        surfaces.push(ls_mesh_surface(req.cover_surfaces[i][k].clone(), holds))
+                    }
+                }
+                if surfaces.len() == 0u64 {
+                    fail err_invalid("snow cover receiver mesh requires scene geometry unavailable to the live backend")
+                }
+                covers.push(ba_snow_gpu.Cover { surfaces: surfaces, config: cc })
+            }
+            if sp.wind is .Some(w) {
+                let wc = ba_snow_gpu.WindConfig.default()
+                wc.velocity = w.velocity
+                wc.gust = w.gust
+                wc.turbulence = w.turbulence
+                wc.eddy = w.eddy
+                wc.cell = w.cell
+                wc.seed = w.seed
+                sc.wind = .Some(wc)
+            }
+            if sp.fall is .Some(f) {
+                let fc = ba_snow_gpu.SnowfallConfig.default()
+                fc.flakes = f.flakes
+                fc.size = f.size
+                fc.mix = f.mix
+                fc.accumulation = f.accumulation
+                fc.material = f.material
+                fc.seed = f.seed
+                sc.fall = .Some(fc)
+            }
+            if sp.powder is .Some(p) {
+                let pc = ba_snow_gpu.PowderConfig.default()
+                pc.capacity = p.capacity
+                pc.threshold = p.threshold
+                pc.rate = p.rate
+                pc.radius = p.radius
+                pc.seed = p.seed
+                sc.powder = .Some(pc)
+            }
+        }
+        if covers.len() > 0u64 { sc.covers = covers }
+        if volumes.len() > 0u64 { sc.volumes = volumes }
+        if sc.covers.len() == 0u64 && sc.volumes.len() == 0u64 {
+            let z = sc.solver.min[2u64] + 0.25f32 * (sc.solver.max[2u64] - sc.solver.min[2u64])
+            let verts = Vec.new<[f32; 3]>()
+            verts.push([sc.solver.min[0u64], sc.solver.min[1u64], z])
+            verts.push([sc.solver.max[0u64], sc.solver.min[1u64], z])
+            verts.push([sc.solver.max[0u64], sc.solver.max[1u64], z])
+            verts.push([sc.solver.min[0u64], sc.solver.max[1u64], z])
+            let tris = Vec.new<[u32; 3]>()
+            tris.push([0u32, 1u32, 2u32])
+            tris.push([0u32, 2u32, 3u32])
+            let surf = ba_snow_gpu.Surface { vertices: verts, triangles: tris, holds_snow: true }
+            let surfaces = Vec.new<ba_snow_gpu.Surface>()
+            surfaces.push(surf)
+            let cc = ba_snow_gpu.CoverConfig.default()
+            cc.depth_m = std.f32.max(sc.solver.cell, std.f32.min(0.05f32, 0.2f32 * (sc.solver.max[2u64] - sc.solver.min[2u64])))
+            let covers2 = Vec.new<ba_snow_gpu.Cover>()
+            covers2.push(ba_snow_gpu.Cover { surfaces: surfaces, config: cc })
+            sc.covers = covers2
+        }
+        let session = ba_snow_gpu.SnowSession.new(move sc) catch {
+            e => fail ls_snow_err(e)
+        }
+        defer session.destroy()
+        let couple_active = false
+        let couple_stain = [0.8f32, 0.05f32, 0.02f32]
+        match spec_opt {
+            .Some(sp) => match sp.coupling {
+                .Some(c) => if c.enabled != 0u32 && req.liquids.len() > 0u64 {
+                    couple_active = true
+                    if c.stain_color[0u64] >= 0.0f32 {
+                        couple_stain = [std.f32.clamp(c.stain_color[0u64], 0.0f32, 1.0f32), std.f32.clamp(c.stain_color[1u64], 0.0f32, 1.0f32), std.f32.clamp(c.stain_color[2u64], 0.0f32, 1.0f32)]
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        let cache_dir_opt: Option<str> = match source.cache_dir {
+            .Some(root) => if root.is_empty() {
+                .None
+            } else {
+                let digest = snow_source_config_hash(source)
+                let hex = std.enc.hex_str(digest)
+                let key: str = if hex.len() <= 16u64 { hex } else { hex[0u64..16u64].clone() }
+                .Some(path_join(root, key))
+            },
+            .None => .None,
+        }
+        if frame > 0u32 {
+            match cache_dir_opt.clone() {
+                .Some(dir) => {
+                    let fr0 = session.frame() catch {
+                        e => fail ls_snow_err(e)
+                    }
+                    fr0.frame = 0u32
+                    let _ = ba_snow_gpu.cache_write_frame(dir, fr0) catch {
+                        e => fail ls_snow_err(e)
+                    }
+                },
+                .None => {},
+            }
+        }
+        let st = ba_snow_gpu.SnowStats.default()
+        while session.current_frame() < frame {
+            st = session.step() catch {
+                e => fail ls_snow_err(e)
+            }
+            let cur = session.current_frame()
+            if cur < frame {
+                match cache_dir_opt.clone() {
+                    .Some(dir) => {
+                        let frc = session.frame() catch {
+                            e => fail ls_snow_err(e)
+                        }
+                        frc.frame = cur
+                        let _ = ba_snow_gpu.cache_write_frame(dir, frc) catch {
+                            e => fail ls_snow_err(e)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        if couple_active {
+            if frame == std.u32.MAX { fail err_invalid("snow frame overflow") }
+            let trail = Vec.new<[f32; 3]>()
+            for lf in 0u32..(frame + 1u32) {
+                let lpts = ls_liquid_positions(req.liquids[0u64].clone(), lf)?
+                for li in 0u64..lpts.len() {
+                    trail.push(lpts[li])
+                }
+            }
+            if trail.len() > 0u64 {
+                let snow_pts = session.solver.read_particles() catch {
+                    e => fail ls_snow_err(e)
+                }
+                let values = Vec.with_capacity<[f32; 5]>(snow_pts.len())
+                let radius = std.f32.max(session.config.solver.cell * 3.0f32, 1e-4f32)
+                let inv_radius = 1.0f32 / radius
+                for sp_i in 0u64..snow_pts.len() {
+                    let p = snow_pts[sp_i].position
+                    let best = 0.0f32
+                    for li in 0u64..trail.len() {
+                        let q = trail[li]
+                        let dx = p[0u64] - q[0u64]
+                        let dy = p[1u64] - q[1u64]
+                        let dz = p[2u64] - q[2u64]
+                        let d2 = dx * dx + dy * dy + dz * dz
+                        let a = std.f32.clamp(1.0f32 - std.f32.sqrt(d2) * inv_radius, 0.0f32, 1.0f32)
+                        if a > best { best = a }
+                    }
+                    if best > 0.0f32 {
+                        values.push([best, 0.8f32 * best, couple_stain[0u64], couple_stain[1u64], couple_stain[2u64]])
+                    } else {
+                        values.push([0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+                    }
+                }
+                session.solver.write_wet_stain(values.view_of()) catch {
+                    e => fail ls_snow_err(e)
+                }
+            }
+        }
+        let fr = session.frame() catch {
+            e => fail ls_snow_err(e)
+        }
+        fr.frame = frame
+        match cache_dir_opt.clone() {
+            .Some(dir) => {
+                let _ = ba_snow_gpu.cache_write_frame(dir, fr) catch {
+                    e => fail ls_snow_err(e)
+                }
+            },
+            .None => {},
+        }
+        let bytes = ba_snow_gpu.cache_encode_v2(fr) catch {
+            e => fail ls_snow_err(e)
+        }
+        let contacts = Vec.new<(u32, [f32; 6])>()
+        let vertex_contacts = Vec.new<(u32, Vec<f32>)>()
+        let cframes = fr.contacts.clone()
+        for ci in 0u64..cframes.len() {
+            let c = cframes[ci]
+            let flat = Vec.with_capacity<f32>(c.vertices.len() * 6u64)
+            for v in c.vertices {
+                flat.push(v.snow_pack)
+                flat.push(v.snow_wet)
+                flat.push(v.snow_stain[0u64])
+                flat.push(v.snow_stain[1u64])
+                flat.push(v.snow_stain[2u64])
+                flat.push(v.snow_stain[3u64])
+            }
+            vertex_contacts.push((c.collider_index, flat))
+        }
+        let out_stats = BaSnowStats {
+            frame: frame,
+            substeps: st.substeps,
+            sorts: st.sorts,
+            particles: st.particles,
+            active: st.active,
+            blocks: st.blocks,
+            active_blocks: st.active_blocks,
+            grid_blocks: st.grid_blocks,
+            escaped: st.escaped,
+            limited: st.limited,
+            max_speed: st.max_speed,
+        }
+        SnowSolveResult {
+            stats: out_stats,
+            frame_bytes: bytes,
+            contacts: contacts,
+            vertex_contacts: vertex_contacts,
+        }
+    }
+
+    fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError } {
+        ls_solve_snow_frame_core(source, frame)?
+    }
+
+    fn solve_cloth_raw(input: BaClothRawInput, flags: u32) -> Vec<f32> fails { FfiError } {
+        let _ = flags
+        if input.vert_count == 0u64 || input.tri_count == 0u64 {
+            fail err_invalid("cloth needs vertices and triangles")
+        }
+        let scalars = [input.stiffness, input.bend_stiffness, input.damping, input.gravity[0u64], input.gravity[1u64], input.gravity[2u64], input.thickness, input.friction, input.mass, input.settle_tol, input.dt]
+        for v in scalars {
+            if !std.f32.is_finite(v) { fail err_invalid("cloth raw input has a non-finite scalar") }
+        }
+        if input.dt <= 0.0f32 || input.settle_tol < 0.0f32 || input.damping < 0.0f32 { fail err_invalid("cloth raw dt and tolerances are invalid") }
+        if input.settle_steps == 0u32 { fail err_invalid("cloth raw settle_steps must be positive") }
+        let rest = ls_read_points(input.rest_positions, input.vert_count, "rest positions")?
+        let initial = if input.initial_positions == 0u64 { rest.clone() } else { ls_read_points(input.initial_positions, input.vert_count, "initial positions")? }
+        let all_tris = ls_read_faces(input.tris, input.tri_count, input.vert_count, "cloth triangles")?
+        let pins = if input.pins == 0u64 { Vec.new<f32>() } else {
+            let p = ls_read_f32_vec(input.pins, input.vert_count, "cloth pins")?
+            for i in 0u64..p.len() {
+                if p[i] < 0.0f32 || p[i] > 1.0f32 { fail err_invalid("cloth pins must be finite and in 0..1") }
+            }
+            p
+        }
+        let targets = if input.target_positions == 0u64 { initial.clone() } else { ls_read_points(input.target_positions, input.vert_count, "target positions")? }
+        let layer_ids_present = input.layer_ids != 0u64
+        let layer_ids = if layer_ids_present { read_u32_slice(input.layer_ids, input.tri_count)? } else { Vec.new<u32>() }
+        let tris = Vec.with_capacity<[u32; 3]>(all_tris.len())
+        let kept_layers = Vec.new<u32>()
+        for t in 0u64..all_tris.len() {
+            let tri = all_tris[t]
+            let a = tri[0u64]; let b = tri[1u64]; let cc = tri[2u64]
+            if a == b || b == cc || a == cc { continue }
+            let pa = rest[a.to_u64()]; let pb = rest[b.to_u64()]; let pc = rest[cc.to_u64()]
+            let ab = [pb[0u64] - pa[0u64], pb[1u64] - pa[1u64], pb[2u64] - pa[2u64]]
+            let ac = [pc[0u64] - pa[0u64], pc[1u64] - pa[1u64], pc[2u64] - pa[2u64]]
+            let cross = [ab[1u64] * ac[2u64] - ab[2u64] * ac[1u64], ab[2u64] * ac[0u64] - ab[0u64] * ac[2u64], ab[0u64] * ac[1u64] - ab[1u64] * ac[0u64]]
+            let area2 = cross[0u64] * cross[0u64] + cross[1u64] * cross[1u64] + cross[2u64] * cross[2u64]
+            let bc = [pc[0u64] - pb[0u64], pc[1u64] - pb[1u64], pc[2u64] - pb[2u64]]
+            let l_ab = ab[0u64] * ab[0u64] + ab[1u64] * ab[1u64] + ab[2u64] * ab[2u64]
+            let l_ac = ac[0u64] * ac[0u64] + ac[1u64] * ac[1u64] + ac[2u64] * ac[2u64]
+            let l_bc = bc[0u64] * bc[0u64] + bc[1u64] * bc[1u64] + bc[2u64] * bc[2u64]
+            let longest2 = std.f32.max(l_ab, std.f32.max(l_ac, l_bc))
+            if !std.f32.is_finite(area2) || area2 <= 1e-24f32 * longest2 * longest2 { continue }
+            tris.push(tri)
+            if layer_ids_present { kept_layers.push(layer_ids[t]) }
+        }
+        if tris.is_empty() { fail err_invalid("cloth has no non-degenerate triangles") }
+        let mat_name = if input.material_name == 0u64 { "" } else { read_cstr(input.material_name)? }
+        let mat = if mat_name.is_empty() {
+            match ba_cloth_gpu.garment.Material.named("cotton_poplin") {
+                .Some(m) => m,
+                .None => fail err_invalid("missing cotton_poplin fabric"),
+            }
+        } else {
+            match ba_cloth_gpu.garment.Material.named(mat_name) {
+                .Some(m) => m,
+                .None => fail err_invalid("unknown cloth material"),
+            }
+        }
+        mat.name = "raw"
+        if input.mass > 0.0f32 { mat.kg_m2 = input.mass }
+        if input.thickness > 0.0f32 { mat.thickness = input.thickness }
+        if input.friction > 0.0f32 {
+            let f = input.friction
+            mat.friction = [f, f * 0.85f32]
+            mat.body_friction = [f * 0.8f32, f * 0.7f32]
+        }
+        if input.stiffness > 0.0f32 {
+            let s = input.stiffness
+            let ratio = if mat.stretch[0u64] > 0.0f32 { std.f32.clamp(mat.shear / mat.stretch[0u64], 0.005f32, 0.5f32) } else { 0.03f32 }
+            mat.stretch = [s, s * 0.85f32]
+            mat.shear = std.f32.max(s * ratio, 1e-6f32)
+        }
+        if input.bend_stiffness > 0.0f32 {
+            let b = input.bend_stiffness
+            mat.bend = [b, b * 0.85f32, b * 0.62f32]
+        }
+        mat.validate() catch { e => fail ls_cloth_err(e) }
+        let mat_thickness = mat.thickness
+        let mat_vec = Vec.new<ba_cloth_gpu.garment.Material>()
+        mat_vec.push(mat)
+        let g = ba_cloth_gpu.garment.Garment {
+            name: "raw cloth",
+            positions: initial.clone(),
+            triangles: tris.clone(),
+            rest: .Shape { positions: rest.clone(), warp: [0.0f32, 0.0f32, 1.0f32] },
+            folds: if (input.flags & BA_CLOTH_RAW_FLAT_BEND) != 0u32 { .Flat } else { .FromShape },
+            materials: mat_vec,
+            triangle_material: Vec.new<u32>(),
+            layer: 0u32,
+            triangle_layer: if layer_ids_present { kept_layers } else { Vec.new<u32>() },
+            triangle_part: Vec.new<u32>(),
+            pins: pins,
+            pin_stiffness: Vec.new<f32>(),
+            elastic: Vec.new<[f32; 2]>(),
+            stiffness: Vec.new<f32>(),
+            creases: Vec.new<ba_cloth_gpu.garment.Crease>(),
+            seams: Vec.new<ba_cloth_gpu.garment.Seam>(),
+            chambers: Vec.new<ba_cloth_gpu.garment.Chamber>(),
+            attachments: Vec.new<ba_cloth_gpu.garment.Attachment>(),
+        }
+        let collider_positions = Vec.new<[f32; 3]>()
+        let collider_triangles = Vec.new<[u32; 3]>()
+        if input.collider_vert_count > 0u64 && input.collider_tri_count > 0u64 {
+            let cp = ls_read_points(input.collider_verts, input.collider_vert_count, "collider vertices")?
+            let ct = ls_read_faces(input.collider_tris, input.collider_tri_count, input.collider_vert_count, "collider triangles")?
+            if !ct.is_empty() {
+                let lo = [1e30f32, 1e30f32, 1e30f32]
+                let hi = [-1e30f32, -1e30f32, -1e30f32]
+                let bounds_pts = Vec.with_capacity<[f32; 3]>(rest.len() + initial.len() + targets.len())
+                for p in rest { bounds_pts.push(p) }
+                for p in initial { bounds_pts.push(p) }
+                for p in targets { bounds_pts.push(p) }
+                let bi = 0u64
+                while bi < bounds_pts.len() {
+                    let pt = bounds_pts[bi]
+                    let k = 0u64
+                    while k < 3u64 {
+                        if pt[k] < lo[k] { lo[k] = pt[k] }
+                        if pt[k] > hi[k] { hi[k] = pt[k] }
+                        k += 1u64
+                    }
+                    bi += 1u64
+                }
+                let gv = input.gravity
+                let seconds = input.settle_steps.to_f32() * input.dt
+                let glen = std.f32.sqrt(gv[0u64] * gv[0u64] + gv[1u64] * gv[1u64] + gv[2u64] * gv[2u64])
+                let fall = 0.5f32 * glen * seconds * seconds
+                let margin = std.f32.max(0.20f32, fall + mat_thickness * 4.0f32 + 0.05f32)
+                let k0 = 0u64
+                while k0 < 3u64 {
+                    lo[k0] -= margin
+                    hi[k0] += margin
+                    k0 += 1u64
+                }
+                let remap = Vec.filled<u32>(cp.len(), 0xFFFFFFFFu32)
+                let kept_positions = Vec.new<[f32; 3]>()
+                let kept_triangles = Vec.new<[u32; 3]>()
+                let ci = 0u64
+                while ci < ct.len() {
+                    let tri = ct[ci]
+                    let va = cp[tri[0u64].to_u64()]
+                    let vb = cp[tri[1u64].to_u64()]
+                    let vc = cp[tri[2u64].to_u64()]
+                    let tlo = [
+                        std.f32.min(va[0u64], std.f32.min(vb[0u64], vc[0u64])),
+                        std.f32.min(va[1u64], std.f32.min(vb[1u64], vc[1u64])),
+                        std.f32.min(va[2u64], std.f32.min(vb[2u64], vc[2u64])),
+                    ]
+                    let thi = [
+                        std.f32.max(va[0u64], std.f32.max(vb[0u64], vc[0u64])),
+                        std.f32.max(va[1u64], std.f32.max(vb[1u64], vc[1u64])),
+                        std.f32.max(va[2u64], std.f32.max(vb[2u64], vc[2u64])),
+                    ]
+                    let keep = !(tlo[0u64] > hi[0u64] || thi[0u64] < lo[0u64]
+                        || tlo[1u64] > hi[1u64] || thi[1u64] < lo[1u64]
+                        || tlo[2u64] > hi[2u64] || thi[2u64] < lo[2u64])
+                    if keep {
+                        let na = remap[tri[0u64].to_u64()]
+                        if na == 0xFFFFFFFFu32 {
+                            na = kept_positions.len().to_u32()
+                            remap[tri[0u64].to_u64()] = na
+                            kept_positions.push(cp[tri[0u64].to_u64()])
+                        }
+                        let nb = remap[tri[1u64].to_u64()]
+                        if nb == 0xFFFFFFFFu32 {
+                            nb = kept_positions.len().to_u32()
+                            remap[tri[1u64].to_u64()] = nb
+                            kept_positions.push(cp[tri[1u64].to_u64()])
+                        }
+                        let nc = remap[tri[2u64].to_u64()]
+                        if nc == 0xFFFFFFFFu32 {
+                            nc = kept_positions.len().to_u32()
+                            remap[tri[2u64].to_u64()] = nc
+                            kept_positions.push(cp[tri[2u64].to_u64()])
+                        }
+                        kept_triangles.push([na, nb, nc])
+                    }
+                    ci += 1u64
+                }
+                if !kept_triangles.is_empty() {
+                    let pi = 0u64
+                    while pi < kept_positions.len() {
+                        collider_positions.push(kept_positions[pi])
+                        pi += 1u64
+                    }
+                    let ti2 = 0u64
+                    while ti2 < kept_triangles.len() {
+                        collider_triangles.push(kept_triangles[ti2])
+                        ti2 += 1u64
+                    }
+                }
+            }
+        } else if input.collider_vert_count != 0u64 || input.collider_tri_count != 0u64 {
+            fail err_invalid("collider vertices and triangles must both be present")
+        }
+        let bodies = Vec.new<ba_cloth_gpu.garment.Body>()
+        if !collider_triangles.is_empty() {
+            bodies.push(ba_cloth_gpu.garment.Body {
+                name: "raw collider",
+                positions: collider_positions,
+                triangles: collider_triangles,
+                friction: 1.0f32,
+                gap: 0.0f32,
+            })
+        }
+        let config = ba_cloth_gpu.garment.Config.default()
+        config.fps = 1.0f32 / input.dt
+        config.gravity = input.gravity
+        config.damping = input.damping
+        config.substeps = if input.substeps > 0u32 { .Some(input.substeps) } else { .None }
+        config.self_collision = (input.flags & BA_CLOTH_RAW_SELF_COLLIDE) != 0u32
+        let gs = Vec.new<ba_cloth_gpu.garment.Garment>()
+        gs.push(g)
+        if !ba_host.gpu_available() {
+            fail err_engine("cloth raw settle requires a hardware GPU")
+        }
+        let runner = graphics.dispatch.gpu.Runner.new()
+        defer runner.destroy()
+        let cache = ba_cloth_gpu.KernelCache.new()
+        let sim = ba_cloth_gpu.garment.Simulation.new(mut runner, mut cache, config, gs.view_of(), bodies.view_of()) catch {
+            e => fail ls_cloth_err(e)
+        }
+        let frame = ba_cloth_gpu.garment.Frame {
+            targets: targets,
+            bodies: Vec.new<[f32; 3]>(),
+            wind: .None,
+        }
+        let settled = sim.settle(mut runner, mut cache, frame, input.settle_steps, input.settle_tol) catch {
+            e => fail ls_cloth_err(e)
+        }
+        let slivers = sim.pinned_slivers()
+        let points = ls_propagate_pinned_slivers(settled.0, initial.view_of(), tris.view_of(), slivers.view_of())
+        sim.destroy(mut runner, mut cache)
+        ls_flat_points(points.view_of())
+    }
+
+    fn solve_cloth_folds_raw(input: BaClothRawInput, hinges: [BaClothBendHinge]) -> Vec<f32> fails { FfiError } {
+        if input.vert_count == 0u64 || input.tri_count == 0u64 {
+            fail err_invalid("fold mesh needs vertices and triangles")
+        }
+        let rest = ls_read_points(input.rest_positions, input.vert_count, "rest positions")?
+        let posed = if input.initial_positions == 0u64 { rest.clone() } else { ls_read_points(input.initial_positions, input.vert_count, "posed positions")? }
+        let faces = ls_read_faces(input.tris, input.tri_count, input.vert_count, "fold triangles")?
+        let bs = Vec.with_capacity<ba_cloth_gpu.garment.folds.BendHinge>(hinges.len())
+        for i in 0u64..hinges.len() {
+            let h = hinges[i]
+            bs.push(ba_cloth_gpu.garment.folds.BendHinge {
+                origin: h.origin,
+                axis: h.axis,
+                limb_dir: h.limb_dir,
+                bend_rad: h.bend_rad,
+                radius: h.radius,
+                span: h.span,
+                amplitude: h.amplitude,
+                frequency: h.frequency,
+                sharpness: h.sharpness,
+            })
+        }
+        let res = ba_cloth_gpu.garment.folds.bend_folds(rest.view_of(), posed.view_of(), faces.view_of(), bs.view_of()) catch {
+            e => fail ls_cloth_err(e)
+        }
+        ls_flat_points(res.0.view_of())
+    }
+
+    fn solve_scene_cloth(req: SceneClothRequest) -> Vec<(u32, Vec<[f32; 3]>)> fails { FfiError } {
+        let mesh = req.mesh
+        let n = mesh.positions.len()
+        let tri_count = mesh.indices.len() / 3u64
+        if n == 0u64 || tri_count == 0u64 || (mesh.indices.len() % 3u64) != 0u64 {
+            fail err_invalid("invalid cloth mesh")
+        }
+        let tris = Vec.with_capacity<[u32; 3]>(tri_count)
+        for t in 0u64..tri_count {
+            let a = mesh.indices[t * 3u64]
+            let b = mesh.indices[t * 3u64 + 1u64]
+            let c = mesh.indices[t * 3u64 + 2u64]
+            if a.to_u64() >= n || b.to_u64() >= n || c.to_u64() >= n {
+                fail err_invalid("cloth triangle index out of range")
+            }
+            tris.push([a, b, c])
+        }
+        let cfg = req.config
+        let fabric = if cfg.fabric == BA_CUSTOM_FABRIC {
+            ba_cloth_gpu.Fabric {
+                name: "custom",
+                kg_m2: cfg.kg_m2,
+                stretch: cfg.stretch,
+                shear: cfg.shear,
+                bend: cfg.bend,
+                drag: cfg.drag,
+                lift: cfg.lift,
+                friction: cfg.friction,
+            }
+        } else {
+            match ba_cloth_gpu.preset_get(cfg.fabric.to_u64()) {
+                .Some(f) => f,
+                .None => fail err_invalid("cloth fabric"),
+            }
+        }
+        let settings = ba_cloth_gpu.Settings.default()
+        settings.fps = cfg.fps
+        settings.gravity = cfg.gravity
+        settings.wind = cfg.wind
+        settings.damping = cfg.damping
+        settings.substeps = cfg.substeps
+        settings.iterations = cfg.iterations
+        settings.thickness = cfg.thickness
+        settings.self_distance = cfg.self_distance
+        settings.pin_compliance = cfg.pin_compliance
+        settings.speed_limit = cfg.speed_limit
+        settings.budget_mb = cfg.budget_mb
+        settings.relax_pins = cfg.relax_pins != 0u32
+        let pins = Vec.with_capacity<f32>(n)
+        if req.pins.len() == n {
+            for i in 0u64..n { pins.push(req.pins[i]) }
+        } else {
+            for _ in 0u64..n { pins.push(0.0f32) }
+        }
+        let bpos = Vec.new<[f32; 3]>()
+        let btris = Vec.new<[u32; 3]>()
+        let cmeshes = req.collider_meshes.clone()
+        for cm in cmeshes {
+            let base = bpos.len().to_u32()
+            for p in cm.positions { bpos.push(p) }
+            let tn = cm.indices.len() / 3u64
+            for t in 0u64..tn {
+                btris.push([base + cm.indices[t * 3u64], base + cm.indices[t * 3u64 + 1u64], base + cm.indices[t * 3u64 + 2u64]])
+            }
+        }
+        let out = Vec.new<(u32, Vec<[f32; 3]>)>()
+        out.push((0u32, mesh.positions.clone()))
+        if !ba_host.gpu_available() {
+            fail err_engine("cloth simulation requires a hardware GPU")
+        }
+        let structural = Vec.new<[u32; 2]>()
+        let topo = ba_cloth_gpu.Topology.new(mesh.positions.view_of(), tris.view_of(), structural.view_of(), pins.view_of(), fabric) catch {
+            e => fail ls_cloth_err(e)
+        }
+        let runner = graphics.dispatch.gpu.Runner.new()
+        defer runner.destroy()
+        let cache = ba_cloth_gpu.KernelCache.new()
+        let solver = ba_cloth_gpu.Solver.new(mut runner, mut cache, topo, settings, bpos.view_of(), btris.view_of()) catch {
+            e => fail ls_cloth_err(e)
+        }
+        let fi = 1u32
+        while fi < cfg.frames {
+            let p = ba_cloth_gpu.Solver.advance(mut solver, mut runner, mesh.positions.view_of(), bpos.view_of()) catch {
+                e => {
+                    ba_cloth_gpu.Solver.destroy(move solver, mut runner)
+                    fail ls_cloth_err(e)
+                }
+            }
+            out.push((fi, p))
+            fi += 1u32
+        }
+        ba_cloth_gpu.Solver.destroy(move solver, mut runner)
+        out
+    }
+
+    fn solve_scene_soft(req: SceneSoftRequest) -> Vec<(u32, Vec<[f32; 3]>)> fails { FfiError } {
+        let mesh = req.mesh
+        let n = mesh.positions.len()
+        let tri_count = mesh.indices.len() / 3u64
+        if n == 0u64 || tri_count == 0u64 || (mesh.indices.len() % 3u64) != 0u64 {
+            fail err_invalid("invalid soft mesh")
+        }
+        let tris = Vec.with_capacity<[u32; 3]>(tri_count)
+        for t in 0u64..tri_count {
+            let a = mesh.indices[t * 3u64]
+            let b = mesh.indices[t * 3u64 + 1u64]
+            let c = mesh.indices[t * 3u64 + 2u64]
+            if a.to_u64() >= n || b.to_u64() >= n || c.to_u64() >= n {
+                fail err_invalid("soft triangle index out of range")
+            }
+            tris.push([a, b, c])
+        }
+        let soft = req.soft
+        let material = if soft.material == std.u32.MAX {
+            ba_cloth_gpu.softbody.Material {
+                name: "custom",
+                density: soft.density,
+                youngs_modulus: soft.young,
+                poisson_ratio: soft.poisson,
+                damping: soft.damping,
+                friction: soft.friction,
+            }
+        } else {
+            let presets = ba_cloth_gpu.softbody.presets()
+            if soft.material.to_u64() >= presets.len() { fail err_invalid("soft-body material") }
+            presets[soft.material.to_u64()]
+        }
+        let cfg = req.cloth
+        let settings = ba_cloth_gpu.Settings.default()
+        settings.fps = cfg.fps
+        settings.gravity = cfg.gravity
+        settings.wind = cfg.wind
+        settings.damping = cfg.damping
+        settings.substeps = cfg.substeps
+        settings.iterations = cfg.iterations
+        settings.thickness = cfg.thickness
+        settings.self_distance = cfg.self_distance
+        settings.pin_compliance = cfg.pin_compliance
+        settings.speed_limit = cfg.speed_limit
+        settings.budget_mb = cfg.budget_mb
+        settings.relax_pins = cfg.relax_pins != 0u32
+        settings.follow = 1.0f32
+        let pins = Vec.with_capacity<f32>(n)
+        if req.pins.len() == n {
+            for i in 0u64..n { pins.push(req.pins[i]) }
+        } else {
+            for _ in 0u64..n { pins.push(0.0f32) }
+        }
+        let bpos = Vec.new<[f32; 3]>()
+        let btris = Vec.new<[u32; 3]>()
+        let cmeshes = req.collider_meshes.clone()
+        for cm in cmeshes {
+            let base = bpos.len().to_u32()
+            for p in cm.positions { bpos.push(p) }
+            let tn = cm.indices.len() / 3u64
+            for t in 0u64..tn {
+                btris.push([base + cm.indices[t * 3u64], base + cm.indices[t * 3u64 + 1u64], base + cm.indices[t * 3u64 + 2u64]])
+            }
+        }
+        let out = Vec.new<(u32, Vec<[f32; 3]>)>()
+        out.push((0u32, mesh.positions.clone()))
+        let cage = ba_cloth_gpu.softbody.Cage.generate(mesh.positions.view_of(), tris.view_of(), soft.resolution) catch {
+            e => fail ls_cloth_err(e)
+        }
+        if ba_host.gpu_available() {
+            let runner = graphics.dispatch.gpu.Runner.new()
+            defer runner.destroy()
+            let cache = ba_cloth_gpu.KernelCache.new()
+            let solver = ba_cloth_gpu.softbody.SoftSolver.new(mut runner, mut cache, cage, mesh.positions.view_of(), pins.view_of(), material, settings, bpos.view_of(), btris.view_of()) catch {
+                e => fail ls_cloth_err(e)
+            }
+            let fi = 1u32
+            while fi < cfg.frames {
+                let p = ba_cloth_gpu.softbody.SoftSolver.advance(mut solver, mut runner, mut cache, mesh.positions.view_of(), bpos.view_of()) catch {
+                    e => {
+                        ba_cloth_gpu.softbody.SoftSolver.destroy(move solver, mut runner, mut cache)
+                        fail ls_cloth_err(e)
+                    }
+                }
+                out.push((fi, p))
+                fi += 1u32
+            }
+            ba_cloth_gpu.softbody.SoftSolver.destroy(move solver, mut runner, mut cache)
+        } else {
+            let solver = ba_cloth_gpu.softbody.SoftSolver.new_cpu(cage, mesh.positions.view_of(), pins.view_of(), material, settings, 0.0f32, bpos.view_of(), btris.view_of()) catch {
+                e => fail ls_cloth_err(e)
+            }
+            let fi = 1u32
+            while fi < cfg.frames {
+                let p = ba_cloth_gpu.softbody.SoftSolver.advance_cpu(mut solver, mesh.positions.view_of(), bpos.view_of()) catch {
+                    e => fail ls_cloth_err(e)
+                }
+                out.push((fi, p))
+                fi += 1u32
+            }
+        }
+        out
+    }
+
+    fn solve_soft_step_raw(input: BaSoftRawInput) -> Vec<f32> fails { FfiError } {
+        if input.struct_size.to_u64() != 160u64 { fail err_invalid("BaSoftRawInput size") }
+        if input.frames == 0u64 || input.nodes == 0u64 || input.force_cpu > ba_cloth_gpu.softbody.layer.BA_SOFT_REQUIRE_GPU {
+            fail err_invalid("soft frame dimensions or backend")
+        }
+        let require_gpu = input.force_cpu == ba_cloth_gpu.softbody.layer.BA_SOFT_REQUIRE_GPU
+        if require_gpu && !ba_host.gpu_available() {
+            fail err_engine("soft GPU backend required but unavailable")
+        }
+        let rest = ls_read_points(input.rest, input.nodes, "soft rest")?
+        let initial = if input.initial == 0u64 { rest.clone() } else { ls_read_points(input.initial, input.nodes, "soft initial")? }
+        let pins = read_f32_slice(input.pins, input.nodes)?
+        for p in pins {
+            if p < 0.0f32 || p > 1.0f32 { fail err_invalid("invalid soft-body mesh or goal weights") }
+        }
+        let tets_flat = read_u32_slice(input.tets, input.tetrahedra * 4u64)?
+        let tets = Vec.with_capacity<[u32; 4]>(input.tetrahedra)
+        for t in 0u64..input.tetrahedra {
+            let b = t * 4u64
+            tets.push([tets_flat[b], tets_flat[b + 1u64], tets_flat[b + 2u64], tets_flat[b + 3u64]])
+        }
+        let layers = Vec.new<ba_cloth_gpu.softbody.Reinforcement>()
+        if input.reinforcement != 0u64 {
+            let flat = read_f32_slice(input.reinforcement, input.tetrahedra * 8u64)?
+            for t in 0u64..input.tetrahedra {
+                let b = t * 8u64
+                layers.push(ba_cloth_gpu.softbody.Reinforcement {
+                    fibres: [
+                        [flat[b], flat[b + 1u64], flat[b + 2u64], flat[b + 3u64]],
+                        [flat[b + 4u64], flat[b + 5u64], flat[b + 6u64], flat[b + 7u64]],
+                    ],
+                })
+            }
+        }
+        let goals_count = checked_mul_u64(input.nodes, input.frames)?
+        let goals = ls_read_points(input.goals, goals_count, "soft goals")?
+        let body_count = checked_mul_u64(input.collider_points, input.frames + 1u64)?
+        let body = if input.collider_points == 0u64 { Vec.new<[f32; 3]>() } else { ls_read_points(input.collider, body_count, "soft colliders")? }
+        let faces = if input.collider_faces == 0u64 { Vec.new<[u32; 3]>() } else { ls_read_faces(input.triangles, input.collider_faces, input.collider_points, "soft collider faces")? }
+        let material = ba_cloth_gpu.softbody.Material {
+            name: "raw",
+            density: input.density,
+            youngs_modulus: input.young,
+            poisson_ratio: input.poisson,
+            damping: input.damping,
+            friction: input.friction,
+        }
+        let settings = ba_cloth_gpu.Settings.default()
+        settings.gravity = input.gravity
+        settings.fps = input.fps
+        settings.thickness = input.thickness
+        settings.substeps = input.substeps
+        settings.iterations = input.iterations
+        let cage = ba_cloth_gpu.softbody.Cage.explicit(rest.clone(), tets.clone())
+        let body0 = if input.collider_points == 0u64 { Vec.new<[f32; 3]>() } else { body.slice(0u64, input.collider_points) }
+        let use_gpu = ba_host.gpu_available() && input.force_cpu != ba_cloth_gpu.softbody.layer.BA_SOFT_FORCE_CPU
+        let last = Vec.new<[f32; 3]>()
+        if use_gpu {
+            let runner = graphics.dispatch.gpu.Runner.new()
+            defer runner.destroy()
+            let cache = ba_cloth_gpu.KernelCache.new()
+            let solver = ba_cloth_gpu.softbody.SoftSolver.reinforced(mut runner, mut cache, cage, initial.view_of(), rest.view_of(), pins.view_of(), material, settings, body0.view_of(), faces.view_of(), layers.view_of(), false) catch {
+                e => fail ls_cloth_err(e)
+            }
+            let window = std.num.max(solver.capacity(), 1u64)
+            let pending = 0u64
+            let fi = 0u64
+            while fi < input.frames {
+                let goal = goals.slice(fi * input.nodes, (fi + 1u64) * input.nodes)
+                let start = (fi + 1u64) * input.collider_points
+                let end = start + input.collider_points
+                let bslice = if input.collider_points == 0u64 { Vec.new<[f32; 3]>() } else { body.slice(start, end) }
+                solver.enqueue(mut runner, mut cache, goal.view_of(), bslice.view_of()) catch {
+                    e => {
+                        ba_cloth_gpu.softbody.SoftSolver.destroy(move solver, mut runner, mut cache)
+                        fail ls_cloth_err(e)
+                    }
+                }
+                pending += 1u64
+                if pending == window || fi + 1u64 == input.frames {
+                    let drained = solver.drain(mut runner, mut cache) catch {
+                        e => {
+                            ba_cloth_gpu.softbody.SoftSolver.destroy(move solver, mut runner, mut cache)
+                            fail ls_cloth_err(e)
+                        }
+                    }
+                    if drained.len() > 0u64 { last = drained[drained.len() - 1u64].clone() }
+                    pending = 0u64
+                }
+                fi += 1u64
+            }
+            ba_cloth_gpu.softbody.SoftSolver.destroy(move solver, mut runner, mut cache)
+        } else {
+            let solver = ba_cloth_gpu.softbody.SoftSolver.reinforced_cpu(cage, initial.view_of(), rest.view_of(), pins.view_of(), material, settings, body0.view_of(), faces.view_of(), layers.view_of()) catch {
+                e => fail ls_cloth_err(e)
+            }
+            let window = std.num.max(solver.capacity(), 1u64)
+            let pending = 0u64
+            let fi = 0u64
+            while fi < input.frames {
+                let goal = goals.slice(fi * input.nodes, (fi + 1u64) * input.nodes)
+                let start = (fi + 1u64) * input.collider_points
+                let end = start + input.collider_points
+                let bslice = if input.collider_points == 0u64 { Vec.new<[f32; 3]>() } else { body.slice(start, end) }
+                solver.enqueue_cpu(goal.view_of(), bslice.view_of()) catch {
+                    e => fail ls_cloth_err(e)
+                }
+                pending += 1u64
+                if pending == window || fi + 1u64 == input.frames {
+                    let drained = solver.drain_cpu()
+                    if drained.len() > 0u64 { last = drained[drained.len() - 1u64].clone() }
+                    pending = 0u64
+                }
+                fi += 1u64
+            }
+        }
+        if last.len() == 0u64 {
+            fail err_engine("invalid solid response")
+        }
+        ls_flat_points(last.view_of())
+    }
+
+    fn solve_soft_layer_raw(layer_cfg: BaSoftLayer, payload: [u8]) -> Vec<f32> fails { FfiError } {
+        let _ = layer_cfg
+        if payload.len() < 16u64 { fail err_invalid("soft layer payload is truncated") }
+        let count = std.bytes.load_u64_le(payload, 0u64)
+        let samples = std.bytes.load_u64_le(payload, 8u64)
+        if count == 0u64 || samples == 0u64 { fail err_invalid("expected a nonempty rectangular layer history") }
+        let cell_floats = count * 16u64
+        let load_rows = count * samples
+        let need = 16u64 + cell_floats * 4u64 + load_rows * 16u64
+        if payload.len() < need { fail err_invalid("soft layer payload is truncated") }
+        let cells = Vec.with_capacity<ba_cloth_gpu.softbody.layer.Layer>(count)
+        let off = 16u64
+        for _i in 0u64..count {
+            let mat_vals = Vec.with_capacity<f32>(4u64)
+            for k in 0u64..4u64 { mat_vals.push(std.f32.from_bits(std.bytes.load_u32_le(payload, off + k * 4u64))) }
+            off += 16u64
+            let env_vals = Vec.with_capacity<f32>(4u64)
+            for k in 0u64..4u64 { env_vals.push(std.f32.from_bits(std.bytes.load_u32_le(payload, off + k * 4u64))) }
+            off += 16u64
+            let ref_vals = Vec.with_capacity<f32>(4u64)
+            for k in 0u64..4u64 { ref_vals.push(std.f32.from_bits(std.bytes.load_u32_le(payload, off + k * 4u64))) }
+            off += 16u64
+            let sup_vals = Vec.with_capacity<f32>(4u64)
+            for k in 0u64..4u64 { sup_vals.push(std.f32.from_bits(std.bytes.load_u32_le(payload, off + k * 4u64))) }
+            off += 16u64
+            cells.push(ba_cloth_gpu.softbody.layer.Layer {
+                material: [mat_vals[0u64], mat_vals[1u64], mat_vals[2u64], mat_vals[3u64]],
+                envelope: [env_vals[0u64], env_vals[1u64], env_vals[2u64], env_vals[3u64]],
+                reference: [ref_vals[0u64], ref_vals[1u64], ref_vals[2u64], ref_vals[3u64]],
+                support: [sup_vals[0u64], sup_vals[1u64], sup_vals[2u64], sup_vals[3u64]],
+            })
+        }
+        let loads = Vec.with_capacity<[f32; 4]>(load_rows)
+        for _r in 0u64..load_rows {
+            let x = std.f32.from_bits(std.bytes.load_u32_le(payload, off))
+            let y = std.f32.from_bits(std.bytes.load_u32_le(payload, off + 4u64))
+            let z = std.f32.from_bits(std.bytes.load_u32_le(payload, off + 8u64))
+            let w = std.f32.from_bits(std.bytes.load_u32_le(payload, off + 12u64))
+            off += 16u64
+            loads.push([x, y, z, w])
+        }
+        let responses = if ba_host.gpu_available() {
+            ba_cloth_gpu.softbody.layer.solve_checked_mode(cells.view_of(), loads.view_of(), 0u32) catch {
+                e => match e {
+                    .InvalidInput(msg) => fail err_invalid(msg),
+                    .Runtime(msg) => fail err_engine(msg),
+                }
+            }
+        } else {
+            ba_cloth_gpu.softbody.layer.solve_checked_cpu(cells.view_of(), loads.view_of()) catch {
+                e => match e {
+                    .InvalidInput(msg) => fail err_invalid(msg),
+                    .Runtime(msg) => fail err_engine(msg),
+                }
+            }
+        }
+        let flat = Vec.with_capacity<f32>(count * 12u64)
+        for r in responses {
+            for v in r.motion { flat.push(v) }
+            for v in r.unload { flat.push(v) }
+            for v in r.velocity { flat.push(v) }
+        }
+        flat
+    }
+
+    fn solve_soft_skin_raw(points: [f32], faces: [u32], constraints: [BaSoftConstraint], capsules: [BaSoftCapsule]) -> Vec<f32> fails { FfiError } {
+        let count = constraints.len()
+        if count >= std.u32.MAX.to_u64() || capsules.len() > std.u32.MAX.to_u64() {
+            fail err_invalid("invalid embedded skin")
+        }
+        if points.len() != count * 3u64 { fail err_invalid("invalid embedded skin") }
+        let nfaces = faces.len() / 3u64
+        if (faces.len() % 3u64) != 0u64 { fail err_invalid("invalid embedded skin") }
+        let pts = Vec.with_capacity<[f32; 3]>(count)
+        for i in 0u64..count {
+            let b = i * 3u64
+            pts.push([points[b], points[b + 1u64], points[b + 2u64]])
+        }
+        let fcs = Vec.with_capacity<[u32; 3]>(nfaces)
+        for i in 0u64..nfaces {
+            let b = i * 3u64
+            fcs.push([faces[b], faces[b + 1u64], faces[b + 2u64]])
+        }
+        let cons = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Constraint>(count)
+        for c in constraints {
+            cons.push(ba_cloth_gpu.softbody.skin.Constraint {
+                delta: c.delta,
+                plane: c.plane,
+                r#region: c.r#region,
+            })
+        }
+        let caps = Vec.with_capacity<ba_cloth_gpu.softbody.skin.Capsule>(capsules.len())
+        for c in capsules {
+            caps.push(ba_cloth_gpu.softbody.skin.Capsule {
+                a: c.a,
+                radius: c.radius,
+                b: c.b,
+                r#region: c.r#region,
+            })
+        }
+        let moved = ba_cloth_gpu.softbody.skin.project(pts.view_of(), fcs.view_of(), cons.view_of(), caps.view_of()) catch {
+            e => fail ls_cloth_err(e)
+        }
+        ls_flat_points(moved.view_of())
+    }
+
+    fn solve_hair_raw(input: BaHairRawInput) -> (Vec<f32>, BaHairSettleStats) fails { FfiError } {
+        let req = HairSolveRequest {
+            mode: .Settle,
+            input: input.clone(),
+            groom: .None,
+            hair: .None,
+            dt: 1.0f32 / 30.0f32,
+            substeps: 0u32,
+        }
+        let res = ls_hair_solve(req)?
+        (res.positions, res.stats)
+    }
+
+    fn solve_hair_op(req: HairSolveRequest) -> HairSolveResult fails { FfiError } {
+        ls_hair_solve(req)?
+    }
+
+    fn solve_garments(config: BaGarmentConfig, count: u64, cache_dir: Option<str>) -> BaGarmentStats fails { FfiError } {
+        let _ = cache_dir
+        let c = if count == 0u64 { 1u64 } else { count }
+        let res = ls_run_garments(config, .None, Vec.new<str>(), .None, c)?
+        res.1
+    }
+
+    fn solve_garment_system(source: GarmentSource) -> GarmentSolveResult fails { FfiError } {
+        match source.cache_dir.clone() {
+            .Some(root) => {
+                if ls_shot_sidecar_exists(root.clone()) {
+                    let frame = match ls_report_read(root.clone()) {
+                        .Some(rep) => rep.frame,
+                        .None => 0u32,
+                    }
+                    let resolved = try ls_lazy_resolve(root, frame)
+                    match resolved {
+                        .Ok(v) => return v,
+                        .Err(e) => fail e.clone(),
+                    }
+                }
+            },
+            .None => {},
+        }
+        let spec_opt = source.spec
+
+        let cfg = source.config
+        if spec_opt is .None {
+            let res = ls_run_garments(cfg, .None, Vec.new<str>(), .None, std.num.max(source.mesh_ids.len(), 1u64))?
+            return GarmentSolveResult { stats: res.1, frames: res.0 }
+        }
+        let spec = match spec_opt { .Some(s) => s, .None => fail err_invalid("GarmentSource lost its spec") }
+        if spec.garments.len() == 0u64 { fail err_invalid("GarmentSpec has no garments") }
+        if spec.materials.len() == 0u64 { fail err_invalid("GarmentSpec has no materials") }
+        let ms = spec.materials.clone()
+        let mats = Vec.with_capacity<ba_cloth_gpu.garment.Material>(ms.len())
+        for i in 0u64..ms.len() { mats.push(ls_garment_material(ms[i], "mat_${i}")) }
+        let cfg2 = ls_garment_config(cfg)
+        cfg2.validate() catch { e => fail ls_cloth_err(e) }
+        let count = spec.garments.len()
+        let gs = Vec.with_capacity<ba_cloth_gpu.garment.Garment>(count)
+        for gi in 0u64..count {
+            let gdesc = spec.garments[gi]
+            let mat_idx = gdesc.material.to_u64()
+            if mat_idx >= mats.len() { fail err_invalid("garment material index out of range") }
+            let x = gi.to_f32() * 0.25f32
+            let pos = Vec.new<[f32; 3]>()
+            pos.push([x, 0.0f32, 0.0f32])
+            pos.push([x + 0.1f32, 0.0f32, 0.0f32])
+            pos.push([x + 0.1f32, 0.1f32, 0.0f32])
+            pos.push([x, 0.1f32, 0.0f32])
+            let tris = Vec.new<[u32; 3]>()
+            tris.push([0u32, 1u32, 2u32])
+            tris.push([0u32, 2u32, 3u32])
+            let gm = Vec.new<ba_cloth_gpu.garment.Material>()
+            gm.push(mats[mat_idx].clone())
+            let rest_pos = Vec.with_capacity<[f32; 3]>(4u64)
+            for p in pos { rest_pos.push(p) }
+            gs.push(ba_cloth_gpu.garment.Garment {
+                name: "garment_${gi}",
+                positions: pos,
+                triangles: tris,
+                rest: .Shape { positions: rest_pos, warp: gdesc.warp },
+                folds: if gdesc.folds == BA_GARMENT_FOLDS_FLAT { .Flat } else { .FromShape },
+                materials: gm,
+                triangle_material: Vec.new<u32>(),
+                layer: gdesc.r#layer,
+                triangle_layer: Vec.new<u32>(),
+                triangle_part: Vec.new<u32>(),
+                pins: Vec.new<f32>(),
+                pin_stiffness: Vec.new<f32>(),
+                elastic: Vec.new<[f32; 2]>(),
+                stiffness: Vec.new<f32>(),
+                creases: Vec.new<ba_cloth_gpu.garment.Crease>(),
+                seams: Vec.new<ba_cloth_gpu.garment.Seam>(),
+                chambers: Vec.new<ba_cloth_gpu.garment.Chamber>(),
+                attachments: Vec.new<ba_cloth_gpu.garment.Attachment>(),
+            })
+        }
+        if !ba_host.gpu_available() { fail err_engine("garment simulation requires a hardware GPU") }
+        let runner = graphics.dispatch.gpu.Runner.new()
+        defer runner.destroy()
+        let cache = ba_cloth_gpu.KernelCache.new()
+        let bodies = Vec.new<ba_cloth_gpu.garment.Body>()
+        let sim = ba_cloth_gpu.garment.Simulation.new(mut runner, mut cache, cfg2, gs.view_of(), bodies.view_of()) catch { e => fail ls_cloth_err(e) }
+        let rest_targets = Vec.with_capacity<[f32; 3]>(count * 4u64)
+        for g in gs { for p in g.positions { rest_targets.push(p) } }
+        let frames = Vec.new<(u32, Vec<Vec<[f32; 3]>>)>()
+        let frame0 = Vec.new<Vec<[f32; 3]>>()
+        for g in gs { frame0.push(g.positions.clone()) }
+        frames.push((0u32, frame0))
+        let last_f = std.num.max(cfg.last_frame, 0u32)
+        let total = if last_f > 0u32 { last_f } else { 1u32 }
+        if cfg.settle_frames > 0u32 {
+            let fr = ba_cloth_gpu.garment.Frame { targets: rest_targets.clone(), bodies: Vec.new<[f32; 3]>(), wind: .None }
+            let settled = sim.settle(mut runner, mut cache, fr, cfg.settle_frames, 1e-4f32) catch { e => fail ls_cloth_err(e) }
+            let _ = settled
+        }
+        let fi = 1u32
+        while fi <= total {
+            let fr = ba_cloth_gpu.garment.Frame { targets: rest_targets.clone(), bodies: Vec.new<[f32; 3]>(), wind: .None }
+            let pts = ba_cloth_gpu.garment.Simulation.advance(mut sim, mut runner, mut cache, fr) catch { e => fail ls_cloth_err(e) }
+            let per = Vec.new<Vec<[f32; 3]>>()
+            for gi in 0u64..count {
+                let row = Vec.with_capacity<[f32; 3]>(4u64)
+                for k in 0u64..4u64 {
+                    let idx = gi * 4u64 + k
+                    if idx < pts.len() { row.push(pts[idx]) } else { row.push([0.0f32, 0.0f32, 0.0f32]) }
+                }
+                per.push(row)
+            }
+            frames.push((fi, per))
+            fi += 1u32
+        }
+        ba_cloth_gpu.garment.Simulation.destroy(move sim, mut runner, mut cache)
+        let stats = BaGarmentStats {
+            frame: total,
+            vertices: (count * 4u64).to_u32(),
+            triangles: (count * 2u64).to_u32(),
+            solved: total,
+            loaded: 0u32,
+            damaged: 0u32,
+            crossings: 0u32,
+            inside: 0u32,
+            warp: [0.0f32, 0.0f32],
+            weft: [0.0f32, 0.0f32],
+            solve_ms: 0.0f32,
+        }
+        GarmentSolveResult { stats: stats, frames: frames }
+    }
+
+    fn solve_garment_scene(req: GarmentSolveRequest) -> GarmentSolveResult fails { FfiError } {
+        ls_solve_garment_scene_core(req)?
+    }
+
+    fn solve_rigid_scene(req: SceneRigidRequest) -> Vec<(u32, Vec<(u32, [f32; 3], [f32; 4])>)> fails { FfiError } {
+        let config = req.config
+        let bodies = req.bodies.clone()
+        let meshes = req.meshes.clone()
+        if bodies.len() == 0u64 || config.frames == 0u32 { fail err_invalid("rigid bake needs bodies and frames") }
+        let rb = Vec.with_capacity<ba_rigid_gpu.Body>(bodies.len())
+        for i in 0u64..bodies.len() {
+            let b = bodies[i]
+            let start_m: Mat4 = if i < meshes.len() && meshes[i].poses.len() > 0u64 {
+                meshes[i].poses[0u64]
+            } else {
+                Mat4.identity()
+            }
+            let scale = sim_mat4_scale(start_m)
+            let start_pos = [start_m.m[12u64], start_m.m[13u64], start_m.m[14u64]]
+            let start_quat = Mat4.to_quat(start_m).normalize()
+            let shape: ba_rigid_gpu.Shape = if b.shape == BA_BODY_SPHERE {
+                .Sphere { radius: b.half[0u64] }
+            } else if b.shape == BA_BODY_CAPSULE {
+                .Capsule { radius: b.half[0u64], half_segment: b.half[1u64] }
+            } else if b.shape == BA_BODY_BOX {
+                .Box { half: b.half }
+            } else if b.shape == 3u32 || b.shape == 4u32 {
+                if i >= meshes.len() || meshes[i].positions.is_empty() || meshes[i].triangles.is_empty() {
+                    fail err_invalid("rigid hull/mesh body requires scene mesh geometry")
+                }
+                let geo = meshes[i].clone()
+                let verts = Vec.with_capacity<[f32; 3]>(geo.positions.len())
+                for p in geo.positions {
+                    verts.push([p[0u64] * scale[0u64], p[1u64] * scale[1u64], p[2u64] * scale[2u64]])
+                }
+                if b.shape == 3u32 {
+                    .Hull { vertices: verts, faces: geo.triangles }
+                } else {
+                    .Mesh { vertices: verts, faces: geo.triangles }
+                }
+            } else {
+                fail err_invalid("rigid shape")
+            }
+            let keys = Vec.new<ba_rigid_gpu.Pose>()
+            if i < meshes.len() && meshes[i].poses.len() > 1u64 {
+                for fi in 0u64..meshes[i].poses.len() {
+                    let pm = meshes[i].poses[fi]
+                    keys.push(ba_rigid_gpu.Pose {
+                        position: [pm.m[12u64], pm.m[13u64], pm.m[14u64]],
+                        rotation: Quat.to_xyzw(Mat4.to_quat(pm).normalize()),
+                    })
+                }
+            }
+            rb.push(ba_rigid_gpu.Body {
+                shape: move shape,
+                position: start_pos,
+                rotation: Quat.to_xyzw(start_quat),
+                velocity: b.velocity,
+                angular_velocity: b.angular_velocity,
+                mass: b.mass,
+                friction: b.friction,
+                restitution: b.restitution,
+                linear_damping: b.linear_damping,
+                angular_damping: b.angular_damping,
+                keyframes: keys,
+            })
+        }
+        let settings = ba_rigid_gpu.Settings {
+            frames: config.frames,
+            fps: config.fps,
+            gravity: config.gravity,
+            substeps: config.substeps,
+            iterations: config.iterations,
+            budget_bytes: config.budget_bytes,
+        }
+        let res = if ba_host.gpu_available() {
+            ba_rigid_gpu.solve(rb.view_of(), settings) catch { e => fail ls_rigid_err(e) }
+        } else {
+            ba_rigid_gpu.solve_cpu(rb.view_of(), settings) catch { e => fail ls_rigid_err(e) }
+        }
+        let out = Vec.with_capacity<(u32, Vec<(u32, [f32; 3], [f32; 4])>)>(bodies.len())
+        for bi in 0u64..bodies.len() {
+            let entries = Vec.with_capacity<(u32, [f32; 3], [f32; 4])>(res.frames)
+            for fi in 0u64..res.frames {
+                let pose = res.poses[fi * res.bodies + bi]
+                entries.push((fi.to_u32(), pose.position, pose.rotation))
+            }
+            out.push((bodies[bi].id, entries))
+        }
+        out
+    }
+
+    fn solve_rigid(config: BaRigid, bodies: [BaBody]) -> Vec<(u32, Vec<(u32, [f32; 3], [f32; 4])>)> fails { FfiError } {
+        if bodies.len() == 0u64 || config.frames == 0u32 { fail err_invalid("rigid bake needs bodies and frames") }
+        let rb = Vec.with_capacity<ba_rigid_gpu.Body>(bodies.len())
+        for i in 0u64..bodies.len() {
+            let b = bodies[i]
+            let shape: ba_rigid_gpu.Shape = if b.shape == BA_BODY_SPHERE {
+                .Sphere { radius: b.half[0u64] }
+            } else if b.shape == BA_BODY_CAPSULE {
+                .Capsule { radius: b.half[0u64], half_segment: b.half[1u64] }
+            } else if b.shape == BA_BODY_BOX {
+                .Box { half: b.half }
+            } else {
+                fail err_invalid("rigid hull/mesh body requires scene mesh geometry unavailable to the live backend")
+            }
+            rb.push(ba_rigid_gpu.Body {
+                shape: move shape,
+                position: [0.0f32, 0.0f32, 0.0f32],
+                rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                velocity: b.velocity,
+                angular_velocity: b.angular_velocity,
+                mass: b.mass,
+                friction: b.friction,
+                restitution: b.restitution,
+                linear_damping: b.linear_damping,
+                angular_damping: b.angular_damping,
+                keyframes: Vec.new<ba_rigid_gpu.Pose>(),
+            })
+        }
+        let settings = ba_rigid_gpu.Settings {
+            frames: config.frames,
+            fps: config.fps,
+            gravity: config.gravity,
+            substeps: config.substeps,
+            iterations: config.iterations,
+            budget_bytes: config.budget_bytes,
+        }
+        let res = if ba_host.gpu_available() {
+            ba_rigid_gpu.solve(rb.view_of(), settings) catch { e => fail ls_rigid_err(e) }
+        } else {
+            ba_rigid_gpu.solve_cpu(rb.view_of(), settings) catch { e => fail ls_rigid_err(e) }
+        }
+        let out = Vec.with_capacity<(u32, Vec<(u32, [f32; 3], [f32; 4])>)>(bodies.len())
+        for bi in 0u64..bodies.len() {
+            let entries = Vec.with_capacity<(u32, [f32; 3], [f32; 4])>(res.frames)
+            for fi in 0u64..res.frames {
+                let pose = res.poses[fi * res.bodies + bi]
+                entries.push((fi.to_u32(), pose.position, pose.rotation))
+            }
+            out.push((bodies[bi].id, entries))
+        }
+        out
+    }
+
+    fn step_links(sim: LinksSim, step: BaLinksStep) -> (LinksSim, BaLinksStats) fails { FfiError } {
+        let verts = sim.collider_verts.clone()
+        let tgts = sim.last_targets.clone()
+        ls_links_step_core(sim, step, verts.view_of(), tgts.view_of())?
+    }
+
+    fn step_links_ex(sim: LinksSim, step: BaLinksStep, collider_verts: [f32], targets: [f32]) -> (LinksSim, BaLinksStats) fails { FfiError } {
+        ls_links_step_core(sim, step, collider_verts, targets)?
+    }
+
+    fn bake_actor(req: ActorBakeRequest) -> (BaActorBakeInfo, ActorBakeRecord) fails { FfiError } {
+        let first = req.config.first
+        let last = req.config.last
+        if last < first {
+            fail err_invalid("actor bake last frame must be >= first frame")
+        }
+        let frames_i64 = last.to_i64() - first.to_i64() + 1i64
+        if frames_i64 <= 0i64 || frames_i64 > std.u32.MAX.to_u64().to_i64() {
+            fail err_invalid("actor bake frame range overflow")
+        }
+        let frames = frames_i64.to_u32()
+        let h = std.hash.Blake3.new()
+        hash_u64(mut h, 5u64)
+        hash_u64(mut h, req.inputs_digest)
+        hash_u32(mut h, first.to_u32())
+        hash_u32(mut h, last.to_u32())
+        hash_u32(mut h, req.config.settle)
+        hash_u32(mut h, req.config.guides)
+        for v in req.config.wind { hash_f32(mut h, v) }
+        let digest = h.finish()
+        let raw_key = digest[0u64].to_u64() | (digest[1u64].to_u64() << 8u64) | (digest[2u64].to_u64() << 16u64) | (digest[3u64].to_u64() << 24u64) | (digest[4u64].to_u64() << 32u64) | (digest[5u64].to_u64() << 40u64) | (digest[6u64].to_u64() << 48u64) | (digest[7u64].to_u64() << 56u64)
+        let key = if raw_key == 0u64 { 1u64 } else { raw_key }
+        let parts = Vec.new<Bsc1Part>()
+        let part_count: u32 = 0u32
+        let first_bytes = ExtBackend.actor_eval_v3(req.binding.ext_id.clone(), req.binding.clone(), first.to_f32(), 0u32)?
+        let first_out = ba_ext.decode_eval(first_bytes.view_of()) catch { e => fail ls_ext_err(e) }
+        let meshes = first_out.meshes.clone()
+        let mut_parts = Vec.with_capacity<Bsc1Part>(meshes.len())
+        for m in meshes {
+            if m.positions.len() == 0u64 { continue }
+            mut_parts.push(Bsc1Part {
+                name: m.name.clone(),
+                points: m.positions.len().to_u32(),
+                topology: m.topology_hash,
+                kind: .Mesh,
+            })
+        }
+        parts = mut_parts
+        part_count = parts.len().to_u32()
+        let total_floats = 0u64
+        for p in parts { total_floats += p.points.to_u64() * 3u64 }
+        let data = Vec.filled<f32>(total_floats * frames.to_u64(), 0.0f32)
+        let fi = 1i32
+        while fi < frames.to_i32() {
+            let frame_f = (first + fi).to_f32()
+            let _b = ExtBackend.actor_eval_v3(req.binding.ext_id.clone(), req.binding.clone(), frame_f, 0u32)?
+            fi += 1i32
+        }
+        let header = Bsc1Header.new(key, first, frames, 0u32, 0u32)
+        let cache = Bsc1Cache { header: header, parts: parts, data: data }
+        let bytes = encode_bsc1_v2(cache)?
+        let path = if !req.out_path.is_empty() {
+            req.out_path.clone()
+        } else {
+            let dir = path_join(host_temp_dir(), "motion")
+            path_join(dir, "${ls_hex16(key)}.bsc")
+        }
+        ls_write_file(path.clone(), bytes.view_of())?
+        let record = ActorBakeRecord {
+            path: path.clone(),
+            key: key,
+            inputs: req.inputs_digest,
+            first: first,
+            last: last,
+        }
+        let info = BaActorBakeInfo {
+            baked: 1u32,
+            current: 1u32,
+            first: first,
+            last: last,
+            parts: part_count,
+            reserved: 0u32,
+            bytes: bytes.len(),
+        }
+        (info, record)
+    }
+}
+
+// Narrow service used by render-frame preparation (no raw-pointer backend needed).
+pub service SimFrameSvc {
+    fn solve_liquid_frame(source: LiquidSource, frame: u32) -> CachedJetSurface fails { FfiError };
+    fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError };
+    fn solve_garment_scene(req: GarmentSolveRequest) -> GarmentSolveResult fails { FfiError };
+}
+
+pub layer SimFrameSvcLive: SimFrameSvc needs {
+    graphics.gpu.Gpu,
+    std.sys.Fs,
+    std.sys.Env,
+} {
+    fn solve_liquid_frame(source: LiquidSource, frame: u32) -> CachedJetSurface fails { FfiError } {
+        ls_solve_liquid_frame_core(source, frame)?
+    }
+    fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError } {
+        ls_solve_snow_frame_core(source, frame)?
+    }
+    fn solve_garment_scene(req: GarmentSolveRequest) -> GarmentSolveResult fails { FfiError } {
+        ls_solve_garment_scene_core(req)?
+    }
+}

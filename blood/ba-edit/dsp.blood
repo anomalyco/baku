@@ -1,0 +1,1207 @@
+namespace ba_edit.dsp
+
+// Ordered stereo inserts, before the cue fader or the master loudness pass.
+// Coefficients are block-local; only the delay elements cross a cache boundary.
+
+priv const dsp_RATE: f64 = 48000.0f64
+
+@derive(Copy, Eq, Show)
+pub enum Detector {
+    Rms,
+    Peak
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Spectral
+}
+
+@derive(Copy, Show)
+pub enum Fx {
+    Highpass { hz: f32, order: u8, q: Option<f32> },
+    Lowpass { hz: f32, order: u8, q: Option<f32> },
+    Bandpass { hz: f32, q: f32 },
+    Notch { hz: f32, q: f32, harmonics: u8 },
+    Peaking { hz: f32, q: f32, gain_db: f32 },
+    LowShelf { hz: f32, q: f32, gain_db: f32 },
+    HighShelf { hz: f32, q: f32, gain_db: f32 },
+    Gate {
+        threshold_db: f32,
+        ratio: f32,
+        floor_db: f32,
+        attack_ms: f32,
+        hold_ms: f32,
+        release_ms: f32,
+        hysteresis_db: f32
+    },
+    Compressor {
+        threshold_db: f32,
+        ratio: f32,
+        knee_db: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        makeup_db: f32,
+        detector: Detector
+    },
+    Deesser {
+        hz: f32,
+        q: f32,
+        threshold_db: f32,
+        ratio: f32,
+        max_reduction_db: f32,
+        attack_ms: f32,
+        release_ms: f32
+    },
+    SoftClip {
+        drive_db: f32,
+        ceiling_db: f32
+    },
+    Denoise {
+        mode: Mode,
+        strength: f32,
+        floor_db: f32
+    }
+}
+
+pub fn Fx.looks_ahead(fx: Fx) -> bool {
+    match fx {
+        .Denoise { strength, .. } => strength > 0.0f32,
+        _ => false
+    }
+}
+
+priv fn dsp_between(x: f32, lo: f32, hi: f32) -> bool {
+    x >= lo && x <= hi
+}
+
+priv fn dsp_frequency(hz: f32) -> bool {
+    dsp_between(hz, 1.0f32, 23999.0f32)
+}
+
+priv fn dsp_quality(q: f32) -> bool {
+    dsp_between(q, 0.1f32, 100.0f32)
+}
+
+priv fn dsp_gain_db(db: f32) -> bool {
+    dsp_between(db, -24.0f32, 24.0f32)
+}
+
+priv fn dsp_dynamics_ok(t: f32, r: f32, a: f32, d: f32) -> bool {
+    dsp_between(t, -120.0f32, 0.0f32)
+        && dsp_between(r, 1.0f32, 100.0f32)
+        && dsp_between(a, 0.01f32, 10000.0f32)
+        && dsp_between(d, 0.01f32, 10000.0f32)
+}
+
+priv fn dsp_check_hp_lp(hz: f32, order: u8, q: Option<f32>) -> bool {
+    if !dsp_frequency(hz) {
+        return false
+    }
+    if order == 2u8 {
+        if q is .Some(qv) {
+            return dsp_quality(qv)
+        }
+        return true
+    }
+    if order == 4u8 {
+        match q {
+            .None => return true,
+            .Some(_) => return false
+        }
+    }
+    false
+}
+
+priv fn dsp_check_gain_eq(hz: f32, q: f32, gain_db: f32) -> bool {
+    dsp_frequency(hz) && dsp_quality(q) && dsp_gain_db(gain_db)
+}
+
+pub fn validate(fx: [Fx]) -> () fails { ba_edit.Error } {
+    if fx.len() > 16u64 {
+        fail ba_edit.err("at most 16 inserts per fx chain")
+    }
+    let spectral: bool = false
+    let i: u64 = 0
+    while i < fx.len() {
+        let effect = fx[i]
+        let valid: bool = match effect {
+            .Highpass { hz, order, q } => dsp_check_hp_lp(hz, order, q),
+            .Lowpass { hz, order, q } => dsp_check_hp_lp(hz, order, q),
+            .Bandpass { hz, q } => dsp_frequency(hz) && dsp_quality(q),
+            .Notch { hz, q, harmonics } => {
+                dsp_frequency(hz)
+                    && dsp_quality(q)
+                    && harmonics >= 1u8
+                    && harmonics <= 6u8
+                    && hz.to_f64() * harmonics.to_f64() < dsp_RATE / 2.0f64
+            },
+            .Peaking { hz, q, gain_db } => dsp_check_gain_eq(hz, q, gain_db),
+            .LowShelf { hz, q, gain_db } => dsp_check_gain_eq(hz, q, gain_db),
+            .HighShelf { hz, q, gain_db } => dsp_check_gain_eq(hz, q, gain_db),
+            .Gate {
+                threshold_db,
+                ratio,
+                floor_db,
+                attack_ms,
+                hold_ms,
+                release_ms,
+                hysteresis_db,
+            } => {
+                dsp_dynamics_ok(threshold_db, ratio, attack_ms, release_ms)
+                    && dsp_between(floor_db, -120.0f32, 0.0f32)
+                    && dsp_between(hold_ms, 0.0f32, 10000.0f32)
+                    && dsp_between(hysteresis_db, 0.0f32, 36.0f32)
+            },
+            .Compressor {
+                threshold_db,
+                ratio,
+                knee_db,
+                attack_ms,
+                release_ms,
+                makeup_db,
+                ..
+            } => {
+                dsp_dynamics_ok(threshold_db, ratio, attack_ms, release_ms)
+                    && dsp_between(knee_db, 0.0f32, 48.0f32)
+                    && dsp_gain_db(makeup_db)
+            },
+            .Deesser {
+                hz,
+                q,
+                threshold_db,
+                ratio,
+                max_reduction_db,
+                attack_ms,
+                release_ms,
+            } => {
+                dsp_frequency(hz)
+                    && dsp_quality(q)
+                    && dsp_dynamics_ok(threshold_db, ratio, attack_ms, release_ms)
+                    && dsp_between(max_reduction_db, 0.0f32, 60.0f32)
+            },
+            .SoftClip { drive_db, ceiling_db } => {
+                dsp_gain_db(drive_db) && dsp_between(ceiling_db, -60.0f32, 0.0f32)
+            },
+            .Denoise { strength, floor_db, .. } => {
+                if spectral {
+                    fail ba_edit.err("only one denoise per fx chain")
+                }
+                spectral = true
+                dsp_between(strength, 0.0f32, 1.0f32)
+                    && dsp_between(floor_db, -80.0f32, 0.0f32)
+            }
+        }
+        if !valid {
+            fail ba_edit.err("invalid fx[${i}]: ${effect}")
+        }
+        i += 1u64
+    }
+}
+
+priv fn dsp_linear(db: f64) -> f64 {
+    if db == 0.0f64 {
+        1.0f64
+    } else {
+        std.f64.pow(10.0f64, db / 20.0f64)
+    }
+}
+
+priv fn dsp_pole(ms: f32) -> f64 {
+    std.f64.exp(-1000.0f64 / (dsp_RATE * ms.to_f64()))
+}
+
+priv fn dsp_normal(x: f64) -> f64 {
+    if std.f64.abs(x) < 1.0e-30f64 {
+        0.0f64
+    } else {
+        x
+    }
+}
+
+@derive(Eq)
+pub struct Chain {
+    priv stages: Vec<Memory>
+    priv spectral: Spectral
+}
+
+@derive(Copy, Eq)
+priv struct Memory {
+    z: [u64; 4]
+    level: u64
+    reduction: u64
+    held: u32
+    open: bool
+}
+
+priv fn dsp_memory_default() -> Memory {
+    Memory {
+        z: [0u64, 0u64, 0u64, 0u64],
+        level: 0u64,
+        reduction: 0u64,
+        held: 0u32,
+        open: false,
+    }
+}
+
+@derive(Copy)
+priv struct Biquad {
+    b0: f64
+    b1: f64
+    b2: f64
+    a1: f64
+    a2: f64
+}
+
+priv fn dsp_biquad_new(effect: Fx, hz: f64, q: f64) -> Biquad fails { ba_edit.Error } {
+    let w0 = (std.f64.PI * 2.0f64) * hz / dsp_RATE
+    let sc = std.f64.sin_cos(w0)
+    let s = sc.0
+    let c = sc.1
+    let alpha = s / (2.0f64 * q)
+    let a0v = 1.0f64 + alpha
+    let a1v = -2.0f64 * c
+    let a2v = 1.0f64 - alpha
+    let b0v: f64 = 0.0f64
+    let b1v: f64 = 0.0f64
+    let b2v: f64 = 0.0f64
+    match effect {
+        .Lowpass { .. } => {
+            b0v = (1.0f64 - c) / 2.0f64
+            b1v = 1.0f64 - c
+            b2v = (1.0f64 - c) / 2.0f64
+        },
+        .Highpass { .. } => {
+            b0v = (1.0f64 + c) / 2.0f64
+            b1v = -1.0f64 - c
+            b2v = (1.0f64 + c) / 2.0f64
+        },
+        .Bandpass { .. } | .Deesser { .. } => {
+            b0v = alpha
+            b1v = 0.0f64
+            b2v = -alpha
+        },
+        .Notch { .. } => {
+            b0v = 1.0f64
+            b1v = -2.0f64 * c
+            b2v = 1.0f64
+        },
+        .Peaking { gain_db, .. } => {
+            let g = dsp_linear(gain_db.to_f64() / 2.0f64)
+            b0v = 1.0f64 + alpha * g
+            b1v = -2.0f64 * c
+            b2v = 1.0f64 - alpha * g
+            a0v = 1.0f64 + alpha / g
+            a1v = -2.0f64 * c
+            a2v = 1.0f64 - alpha / g
+        },
+        .LowShelf { gain_db, .. } | .HighShelf { gain_db, .. } => {
+            let g = dsp_linear(gain_db.to_f64() / 2.0f64)
+            let sign: f64 = match effect {
+                .LowShelf { .. } => 1.0f64,
+                _ => -1.0f64
+            }
+            let p = g + 1.0f64
+            let m = g - 1.0f64
+            let r = (2.0f64 * std.f64.sqrt(g)) * alpha
+            let b0p = p - sign * m * c
+            let a0p = p + sign * m * c
+            b0v = g * (b0p + r)
+            b1v = 2.0f64 * g * (sign * m - p * c)
+            b2v = g * (b0p - r)
+            a0v = a0p + r
+            a1v = -2.0f64 * (sign * m + p * c)
+            a2v = a0p - r
+        },
+        _ => {
+            fail ba_edit.err("unsupported biquad effect")
+        }
+    }
+    Biquad {
+        b0: b0v / a0v,
+        b1: b1v / a0v,
+        b2: b2v / a0v,
+        a1: a1v / a0v,
+        a2: a2v / a0v,
+    }
+}
+
+priv fn dsp_biquad_tick(b: Biquad, x: [f64; 2], m: Memory) -> ([f64; 2], Memory) {
+    let z0 = m.z[0]
+    let z1 = m.z[1]
+    let z2 = m.z[2]
+    let z3 = m.z[3]
+    let y0 = dsp_normal(b.b0 * x[0] + std.f64.from_bits(z0))
+    let nz0 = dsp_normal(b.b1 * x[0] - b.a1 * y0 + std.f64.from_bits(z1))
+    let nz1 = dsp_normal(b.b2 * x[0] - b.a2 * y0)
+    let y1 = dsp_normal(b.b0 * x[1] + std.f64.from_bits(z2))
+    let nz2 = dsp_normal(b.b1 * x[1] - b.a1 * y1 + std.f64.from_bits(z3))
+    let nz3 = dsp_normal(b.b2 * x[1] - b.a2 * y1)
+    let out = Memory {
+        z: [
+            std.f64.to_bits(nz0),
+            std.f64.to_bits(nz1),
+            std.f64.to_bits(nz2),
+            std.f64.to_bits(nz3),
+        ],
+        level: m.level,
+        reduction: m.reduction,
+        held: m.held,
+        open: m.open,
+    }
+    ([y0, y1], out)
+}
+
+priv fn dsp_compression(over: f64, ratio: f32, knee: f32) -> f64 {
+    let k = knee.to_f64()
+    let slope = 1.0f64 - 1.0f64 / ratio.to_f64()
+    if over <= (-k) / 2.0f64 {
+        0.0f64
+    } else if over >= k / 2.0f64 {
+        slope * over
+    } else {
+        let t = over + k / 2.0f64
+        (slope * (t * t)) / (2.0f64 * k)
+    }
+}
+
+@derive(Copy)
+priv struct Dynamics {
+    effect: Fx
+    attack: f64
+    release: f64
+    detector: f64
+    band: Option<Biquad>
+}
+
+priv fn dsp_dynamics_tick(d: Dynamics, x: [f64; 2], m: Memory) -> ([f64; 2], Memory) {
+    let l = x[0]
+    let r = x[1]
+    let banded = false
+    let z = m.z
+    if d.band is .Some(b) {
+        let band_result = dsp_biquad_tick(b, x, m)
+        l = band_result.0[0]
+        r = band_result.0[1]
+        z = band_result.1.z
+        banded = true
+    }
+    let peak = std.f64.max(std.f64.abs(l), std.f64.abs(r))
+    let previous = std.f64.from_bits(m.level)
+    let peak_det: bool = match d.effect {
+        .Compressor { detector, .. } => match detector {
+            .Peak => true,
+            .Rms => false
+        },
+        _ => false
+    }
+    let power: f64 = if peak_det {
+        let pp = peak * peak
+        let dp = d.detector * previous
+        std.f64.max(pp, dp)
+    } else {
+        let dp = d.detector * previous
+        let tg = (1.0f64 - d.detector) * peak
+        dp + tg * peak
+    }
+    let level_bits = std.f64.to_bits(dsp_normal(power))
+    let clamped_power = std.f64.max(power, 1.0e-24f64)
+    let db = 10.0f64 * std.f64.log10(clamped_power)
+    let open = m.open
+    let held = m.held
+    let is_gate: bool = match d.effect {
+        .Gate { .. } => true,
+        _ => false
+    }
+    let target: f64 = 0.0f64
+    let makeup: f64 = 0.0f64
+    match d.effect {
+        .Gate {
+            threshold_db,
+            ratio,
+            hold_ms,
+            hysteresis_db,
+            floor_db,
+            ..
+        } => {
+            let under = threshold_db.to_f64() - db
+            if under <= 0.0f64 || (open && under <= hysteresis_db.to_f64()) {
+                open = true
+                held = std.f32.round(hold_ms * 48.0f32).to_u32()
+            } else if held > 0u32 {
+                held -= 1u32
+            } else {
+                open = false
+            }
+            if open {
+                target = 0.0f64
+            } else {
+                let ratio_minus = (ratio - 1.0f32).to_f64()
+                target = std.f64.min(under * ratio_minus, -floor_db.to_f64())
+            }
+        },
+        .Compressor {
+            threshold_db,
+            ratio,
+            knee_db,
+            makeup_db,
+            ..
+        } => {
+            target = dsp_compression(db - threshold_db.to_f64(), ratio, knee_db)
+            makeup = makeup_db.to_f64()
+        },
+        .Deesser {
+            threshold_db,
+            ratio,
+            max_reduction_db,
+            ..
+        } => {
+            let compressed = dsp_compression(db - threshold_db.to_f64(), ratio, 0.0f32)
+            target = std.f64.min(compressed, max_reduction_db.to_f64())
+            makeup = 0.0f64
+        },
+        _ => {}
+    }
+    let previous_reduction = std.f64.from_bits(m.reduction)
+    let attacking: bool = if is_gate {
+        target < previous_reduction
+    } else {
+        target > previous_reduction
+    }
+    let ccoef = if attacking { d.attack } else { d.release }
+    let reduction = target + ccoef * (previous_reduction - target)
+    let gain = dsp_linear(makeup - reduction)
+    let out = Memory {
+        z: z,
+        level: level_bits,
+        reduction: std.f64.to_bits(dsp_normal(reduction)),
+        held: held,
+        open: open,
+    }
+    let y: [f64; 2] = if banded {
+        [
+            x[0] + (gain - 1.0f64) * l,
+            x[1] + (gain - 1.0f64) * r,
+        ]
+    } else {
+        [x[0] * gain, x[1] * gain]
+    }
+    (y, out)
+}
+
+@derive(Copy)
+priv enum Stage {
+    Filter(Biquad),
+    Dynamics(Dynamics),
+    Clip { drive: f64, ceiling: f64 }
+}
+
+priv fn dsp_compile(fx: [Fx]) -> Vec<Stage> fails { ba_edit.Error } {
+    let stages = Vec.new<Stage>()
+    let i: u64 = 0
+    while i < fx.len() {
+        let effect = fx[i]
+        match effect {
+            .Highpass { hz, order, q } => {
+                let half = order / 2u8
+                let j: u64 = 0
+                while j < half.to_u64() {
+                    let num = 2u64 * j + 1u64
+                    let angle = std.f64.PI * num.to_f64() / (2.0f64 * order.to_f64())
+                    let qv = match q {
+                        .Some(v) => v.to_f64(),
+                        .None => 0.5f64 / std.f64.cos(angle)
+                    }
+                    stages.push(Stage.Filter(dsp_biquad_new(effect, hz.to_f64(), qv)?))
+                    j += 1u64
+                }
+            },
+            .Lowpass { hz, order, q } => {
+                let half = order / 2u8
+                let j: u64 = 0
+                while j < half.to_u64() {
+                    let num = 2u64 * j + 1u64
+                    let angle = std.f64.PI * num.to_f64() / (2.0f64 * order.to_f64())
+                    let qv = match q {
+                        .Some(v) => v.to_f64(),
+                        .None => 0.5f64 / std.f64.cos(angle)
+                    }
+                    stages.push(Stage.Filter(dsp_biquad_new(effect, hz.to_f64(), qv)?))
+                    j += 1u64
+                }
+            },
+            .Notch { hz, q, harmonics } => {
+                let n: u64 = 1u64
+                while n <= harmonics.to_u64() {
+                    let hzn = hz.to_f64() * n.to_f64()
+                    stages.push(Stage.Filter(dsp_biquad_new(effect, hzn, q.to_f64())?))
+                    n += 1u64
+                }
+            },
+            .Bandpass { hz, q } => {
+                stages.push(Stage.Filter(dsp_biquad_new(effect, hz.to_f64(), q.to_f64())?))
+            },
+            .Peaking { hz, q, .. } => {
+                stages.push(Stage.Filter(dsp_biquad_new(effect, hz.to_f64(), q.to_f64())?))
+            },
+            .LowShelf { hz, q, .. } => {
+                stages.push(Stage.Filter(dsp_biquad_new(effect, hz.to_f64(), q.to_f64())?))
+            },
+            .HighShelf { hz, q, .. } => {
+                stages.push(Stage.Filter(dsp_biquad_new(effect, hz.to_f64(), q.to_f64())?))
+            },
+            .Gate { attack_ms, release_ms, .. } => {
+                stages.push(Stage.Dynamics(Dynamics {
+                    effect: effect,
+                    attack: dsp_pole(attack_ms),
+                    release: dsp_pole(release_ms),
+                    detector: dsp_pole(5.0f32),
+                    band: .None,
+                }))
+            },
+            .Compressor { attack_ms, release_ms, .. } => {
+                stages.push(Stage.Dynamics(Dynamics {
+                    effect: effect,
+                    attack: dsp_pole(attack_ms),
+                    release: dsp_pole(release_ms),
+                    detector: dsp_pole(5.0f32),
+                    band: .None,
+                }))
+            },
+            .Deesser { hz, q, attack_ms, release_ms, .. } => {
+                let band = dsp_biquad_new(effect, hz.to_f64(), q.to_f64())?
+                stages.push(Stage.Dynamics(Dynamics {
+                    effect: effect,
+                    attack: dsp_pole(attack_ms),
+                    release: dsp_pole(release_ms),
+                    detector: dsp_pole(5.0f32),
+                    band: .Some(band),
+                }))
+            },
+            .SoftClip { drive_db, ceiling_db } => {
+                stages.push(Stage.Clip {
+                    drive: dsp_linear(drive_db.to_f64()),
+                    ceiling: dsp_linear(ceiling_db.to_f64()),
+                })
+            },
+            .Denoise { .. } => {}
+        }
+        i += 1u64
+    }
+    stages
+}
+
+priv fn dsp_tick_one(stage: Stage, m: Memory, x: [f64; 2]) -> ([f64; 2], Memory) {
+    match stage {
+        .Filter(b) => dsp_biquad_tick(b, x, m),
+        .Dynamics(d) => dsp_dynamics_tick(d, x, m),
+        .Clip { drive, ceiling } => {
+            let y0 = ceiling * std.f64.tanh((x[0] * drive) / ceiling)
+            let y1 = ceiling * std.f64.tanh((x[1] * drive) / ceiling)
+            ([y0, y1], m)
+        }
+    }
+}
+
+priv fn dsp_apply_stages(
+    stages: [Stage],
+    mut memory: Vec<Memory>,
+    base: u64,
+    x: [f64; 2],
+) -> [f64; 2] {
+    let y = x
+    let i: u64 = 0
+    while i < stages.len() {
+        let st = stages[i]
+        let res = dsp_tick_one(st, memory[base + i], y)
+        y = res.0
+        memory[base + i] = res.1
+        i += 1u64
+    }
+    y
+}
+
+priv fn dsp_initial_memory(stage: Stage) -> Memory {
+    match stage {
+        .Dynamics(d) => {
+            match d.effect {
+                .Gate { floor_db, .. } => Memory {
+                    z: [0u64, 0u64, 0u64, 0u64],
+                    level: 0u64,
+                    reduction: std.f64.to_bits(-floor_db.to_f64()),
+                    held: 0u32,
+                    open: false,
+                },
+                _ => dsp_memory_default()
+            }
+        },
+        _ => dsp_memory_default()
+    }
+}
+
+priv fn dsp_first_lookahead(fx: [Fx]) -> u64 {
+    let i: u64 = 0
+    while i < fx.len() {
+        if fx[i].looks_ahead() {
+            return i
+        }
+        i += 1u64
+    }
+    fx.len()
+}
+
+pub fn Chain.new() -> Chain {
+    Chain {
+        stages: Vec.new<Memory>(),
+        spectral: Spectral.new(),
+    }
+}
+
+pub fn Chain.default() -> Chain {
+    Chain.new()
+}
+
+pub fn Chain.render(
+    mut c: Chain,
+    fx: [Fx],
+    len: u64,
+    read: (u64) -> Option<[f64; 2]>,
+) -> Vec<[f64; 2]> fails { ba_edit.Error } {
+    validate(fx)?
+    let split = dsp_first_lookahead(fx)
+    let before = dsp_compile(fx[0..split])?
+    let after = dsp_compile(fx[split..fx.len()])?
+    let before_len = before.len()
+    let after_len = after.len()
+    let want = before_len + after_len
+    if c.stages.is_empty() {
+        let i: u64 = 0
+        while i < before_len {
+            let st = before[i]
+            c.stages.push(dsp_initial_memory(st))
+            i += 1u64
+        }
+        let j: u64 = 0
+        while j < after_len {
+            let st = after[j]
+            c.stages.push(dsp_initial_memory(st))
+            j += 1u64
+        }
+    }
+    if c.stages.len() != want {
+        fail ba_edit.err("incompatible insert checkpoint")
+    }
+    let denoise_present: bool = split < fx.len()
+    let spec = std.mem.replace(mut c.spectral, Spectral.new())
+    let output: Vec<[f64; 2]> = Vec.with_capacity<[f64; 2]>(len)
+    if denoise_present {
+        let effect = fx[split]
+        let strength: f64 = match effect {
+            .Denoise { strength: s, .. } => s.to_f64(),
+            _ => 0.0f64
+        }
+        let floor_db: f64 = match effect {
+            .Denoise { floor_db: fd, .. } => fd.to_f64(),
+            _ => 0.0f64
+        }
+        let floor = dsp_linear(floor_db)
+        output = spec.render(
+            len,
+            strength,
+            floor,
+            {
+                i =>
+                if read(i) is .Some(x) {
+                    if before_len == 0u64 {
+                        x
+                    } else {
+                        dsp_apply_stages(before.view_of(), mut c.stages, 0u64, x)
+                    }
+                } else {
+                    [0.0f64, 0.0f64]
+                }
+            },
+        )?
+    } else {
+        let i: u64 = 0
+        while i < len {
+            let y = if read(i) is .Some(x) {
+                if before_len == 0u64 {
+                    x
+                } else {
+                    dsp_apply_stages(before.view_of(), mut c.stages, 0u64, x)
+                }
+            } else {
+                [0.0f64, 0.0f64]
+            }
+            output.push(y)
+            i += 1u64
+        }
+    }
+    c.spectral = spec
+    if after_len > 0u64 {
+        let i: u64 = 0
+        while i < output.len() {
+            let x = output[i]
+            output[i] = dsp_apply_stages(after.view_of(), mut c.stages, before_len, x)
+            i += 1u64
+        }
+    }
+    let max_val = std.f32.MAX.to_f64()
+    let i2: u64 = 0
+    while i2 < output.len() {
+        let x = output[i2]
+        if !(std.f64.abs(x[0]) <= max_val) || !(std.f64.abs(x[1]) <= max_val) {
+            fail ba_edit.err("fx overflow")
+        }
+        i2 += 1u64
+    }
+    output
+}
+
+// ---- JSON: internally tagged, snake_case, exact field order and defaults ----
+
+pub fn Detector.to_json(d: Detector) -> std.json.Value {
+    match d {
+        .Rms => ba_edit.j_str("rms"),
+        .Peak => ba_edit.j_str("peak")
+    }
+}
+
+pub fn Detector.from_json(v: std.json.Value) -> Detector fails { ba_edit.Error } {
+    let s = ba_edit.j_as_str(v)?
+    match s {
+        "rms" => Detector.Rms,
+        "peak" => Detector.Peak,
+        _ => fail ba_edit.err("unknown detector")
+    }
+}
+
+pub fn Mode.to_json(m: Mode) -> std.json.Value {
+    match m {
+        .Spectral => ba_edit.j_str("spectral")
+    }
+}
+
+pub fn Mode.from_json(v: std.json.Value) -> Mode fails { ba_edit.Error } {
+    let s = ba_edit.j_as_str(v)?
+    match s {
+        "spectral" => Mode.Spectral,
+        _ => fail ba_edit.err("unknown denoise mode")
+    }
+}
+
+priv fn dsp_f32_or(v: std.json.Value, key: str, fallback: f32) -> f32 fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        ba_edit.j_as_f32(x)?
+    } else {
+        fallback
+    }
+}
+
+priv fn dsp_opt_f32(v: std.json.Value, key: str) -> Option<f32> fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        if ba_edit.j_is_null(x) {
+            .None
+        } else {
+            .Some(ba_edit.j_as_f32(x)?)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn dsp_u8_or(v: std.json.Value, key: str, fallback: u8) -> u8 fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        let n = ba_edit.j_as_u64(x)?
+        if n > 255u64 {
+            fail ba_edit.err("integer out of range for u8")
+        }
+        n.to_u8()
+    } else {
+        fallback
+    }
+}
+
+priv fn dsp_detector_or(v: std.json.Value, key: str, fallback: Detector) -> Detector fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        Detector.from_json(x)?
+    } else {
+        fallback
+    }
+}
+
+priv fn dsp_mode_or(v: std.json.Value, key: str, fallback: Mode) -> Mode fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        Mode.from_json(x)?
+    } else {
+        fallback
+    }
+}
+
+pub fn Fx.to_json(fx: Fx) -> std.json.Value {
+    match fx {
+        .Highpass { hz, order, q } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("kind", ba_edit.j_str("highpass")))
+            pairs.push(("hz", ba_edit.j_f32(hz)))
+            pairs.push(("order", ba_edit.j_u32(order.to_u32())))
+            if q is .Some(qv) {
+                pairs.push(("q", ba_edit.j_f32(qv)))
+            }
+            ba_edit.j_obj(move pairs)
+        },
+        .Lowpass { hz, order, q } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("kind", ba_edit.j_str("lowpass")))
+            pairs.push(("hz", ba_edit.j_f32(hz)))
+            pairs.push(("order", ba_edit.j_u32(order.to_u32())))
+            if q is .Some(qv) {
+                pairs.push(("q", ba_edit.j_f32(qv)))
+            }
+            ba_edit.j_obj(move pairs)
+        },
+        .Bandpass { hz, q } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("kind", ba_edit.j_str("bandpass")))
+            pairs.push(("hz", ba_edit.j_f32(hz)))
+            pairs.push(("q", ba_edit.j_f32(q)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Notch { hz, q, harmonics } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("kind", ba_edit.j_str("notch")))
+            pairs.push(("hz", ba_edit.j_f32(hz)))
+            pairs.push(("q", ba_edit.j_f32(q)))
+            pairs.push(("harmonics", ba_edit.j_u32(harmonics.to_u32())))
+            ba_edit.j_obj(move pairs)
+        },
+        .Peaking { hz, q, gain_db } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("kind", ba_edit.j_str("peaking")))
+            pairs.push(("hz", ba_edit.j_f32(hz)))
+            pairs.push(("q", ba_edit.j_f32(q)))
+            pairs.push(("gain_db", ba_edit.j_f32(gain_db)))
+            ba_edit.j_obj(move pairs)
+        },
+        .LowShelf { hz, q, gain_db } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("kind", ba_edit.j_str("low_shelf")))
+            pairs.push(("hz", ba_edit.j_f32(hz)))
+            pairs.push(("q", ba_edit.j_f32(q)))
+            pairs.push(("gain_db", ba_edit.j_f32(gain_db)))
+            ba_edit.j_obj(move pairs)
+        },
+        .HighShelf { hz, q, gain_db } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("kind", ba_edit.j_str("high_shelf")))
+            pairs.push(("hz", ba_edit.j_f32(hz)))
+            pairs.push(("q", ba_edit.j_f32(q)))
+            pairs.push(("gain_db", ba_edit.j_f32(gain_db)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Gate {
+            threshold_db,
+            ratio,
+            floor_db,
+            attack_ms,
+            hold_ms,
+            release_ms,
+            hysteresis_db,
+        } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+            pairs.push(("kind", ba_edit.j_str("gate")))
+            pairs.push(("threshold_db", ba_edit.j_f32(threshold_db)))
+            pairs.push(("ratio", ba_edit.j_f32(ratio)))
+            pairs.push(("floor_db", ba_edit.j_f32(floor_db)))
+            pairs.push(("attack_ms", ba_edit.j_f32(attack_ms)))
+            pairs.push(("hold_ms", ba_edit.j_f32(hold_ms)))
+            pairs.push(("release_ms", ba_edit.j_f32(release_ms)))
+            pairs.push(("hysteresis_db", ba_edit.j_f32(hysteresis_db)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Compressor {
+            threshold_db,
+            ratio,
+            knee_db,
+            attack_ms,
+            release_ms,
+            makeup_db,
+            detector,
+        } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+            pairs.push(("kind", ba_edit.j_str("compressor")))
+            pairs.push(("threshold_db", ba_edit.j_f32(threshold_db)))
+            pairs.push(("ratio", ba_edit.j_f32(ratio)))
+            pairs.push(("knee_db", ba_edit.j_f32(knee_db)))
+            pairs.push(("attack_ms", ba_edit.j_f32(attack_ms)))
+            pairs.push(("release_ms", ba_edit.j_f32(release_ms)))
+            pairs.push(("makeup_db", ba_edit.j_f32(makeup_db)))
+            pairs.push(("detector", Detector.to_json(detector)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Deesser {
+            hz,
+            q,
+            threshold_db,
+            ratio,
+            max_reduction_db,
+            attack_ms,
+            release_ms,
+        } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+            pairs.push(("kind", ba_edit.j_str("deesser")))
+            pairs.push(("hz", ba_edit.j_f32(hz)))
+            pairs.push(("q", ba_edit.j_f32(q)))
+            pairs.push(("threshold_db", ba_edit.j_f32(threshold_db)))
+            pairs.push(("ratio", ba_edit.j_f32(ratio)))
+            pairs.push(("max_reduction_db", ba_edit.j_f32(max_reduction_db)))
+            pairs.push(("attack_ms", ba_edit.j_f32(attack_ms)))
+            pairs.push(("release_ms", ba_edit.j_f32(release_ms)))
+            ba_edit.j_obj(move pairs)
+        },
+        .SoftClip { drive_db, ceiling_db } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("kind", ba_edit.j_str("soft_clip")))
+            pairs.push(("drive_db", ba_edit.j_f32(drive_db)))
+            pairs.push(("ceiling_db", ba_edit.j_f32(ceiling_db)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Denoise { mode, strength, floor_db } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("kind", ba_edit.j_str("denoise")))
+            pairs.push(("mode", Mode.to_json(mode)))
+            pairs.push(("strength", ba_edit.j_f32(strength)))
+            pairs.push(("floor_db", ba_edit.j_f32(floor_db)))
+            ba_edit.j_obj(move pairs)
+        }
+    }
+}
+
+pub fn Fx.from_json(v: std.json.Value) -> Fx fails { ba_edit.Error } {
+    let kind = ba_edit.j_req_str(v, "kind")?
+    match kind {
+        "highpass" => {
+            ba_edit.j_deny_unknown(v, ["kind", "hz", "order", "q"], "highpass")?
+            Fx.Highpass {
+                hz: ba_edit.j_req_f32(v, "hz")?,
+                order: dsp_u8_or(v, "order", 2u8)?,
+                q: dsp_opt_f32(v, "q")?,
+            }
+        },
+        "lowpass" => {
+            ba_edit.j_deny_unknown(v, ["kind", "hz", "order", "q"], "lowpass")?
+            Fx.Lowpass {
+                hz: ba_edit.j_req_f32(v, "hz")?,
+                order: dsp_u8_or(v, "order", 2u8)?,
+                q: dsp_opt_f32(v, "q")?,
+            }
+        },
+        "bandpass" => {
+            ba_edit.j_deny_unknown(v, ["kind", "hz", "q"], "bandpass")?
+            Fx.Bandpass {
+                hz: ba_edit.j_req_f32(v, "hz")?,
+                q: ba_edit.j_req_f32(v, "q")?,
+            }
+        },
+        "notch" => {
+            ba_edit.j_deny_unknown(v, ["kind", "hz", "q", "harmonics"], "notch")?
+            Fx.Notch {
+                hz: ba_edit.j_req_f32(v, "hz")?,
+                q: ba_edit.j_req_f32(v, "q")?,
+                harmonics: dsp_u8_or(v, "harmonics", 1u8)?,
+            }
+        },
+        "peaking" => {
+            ba_edit.j_deny_unknown(v, ["kind", "hz", "q", "gain_db"], "peaking")?
+            Fx.Peaking {
+                hz: ba_edit.j_req_f32(v, "hz")?,
+                q: ba_edit.j_req_f32(v, "q")?,
+                gain_db: ba_edit.j_req_f32(v, "gain_db")?,
+            }
+        },
+        "low_shelf" => {
+            ba_edit.j_deny_unknown(v, ["kind", "hz", "q", "gain_db"], "low_shelf")?
+            Fx.LowShelf {
+                hz: ba_edit.j_req_f32(v, "hz")?,
+                q: ba_edit.j_req_f32(v, "q")?,
+                gain_db: ba_edit.j_req_f32(v, "gain_db")?,
+            }
+        },
+        "high_shelf" => {
+            ba_edit.j_deny_unknown(v, ["kind", "hz", "q", "gain_db"], "high_shelf")?
+            Fx.HighShelf {
+                hz: ba_edit.j_req_f32(v, "hz")?,
+                q: ba_edit.j_req_f32(v, "q")?,
+                gain_db: ba_edit.j_req_f32(v, "gain_db")?,
+            }
+        },
+        "gate" => {
+            ba_edit.j_deny_unknown(
+                v,
+                [
+                    "kind",
+                    "threshold_db",
+                    "ratio",
+                    "floor_db",
+                    "attack_ms",
+                    "hold_ms",
+                    "release_ms",
+                    "hysteresis_db",
+                ],
+                "gate",
+            )?
+            Fx.Gate {
+                threshold_db: ba_edit.j_req_f32(v, "threshold_db")?,
+                ratio: ba_edit.j_req_f32(v, "ratio")?,
+                floor_db: ba_edit.j_req_f32(v, "floor_db")?,
+                attack_ms: ba_edit.j_req_f32(v, "attack_ms")?,
+                hold_ms: ba_edit.j_req_f32(v, "hold_ms")?,
+                release_ms: ba_edit.j_req_f32(v, "release_ms")?,
+                hysteresis_db: ba_edit.j_req_f32(v, "hysteresis_db")?,
+            }
+        },
+        "compressor" => {
+            ba_edit.j_deny_unknown(
+                v,
+                [
+                    "kind",
+                    "threshold_db",
+                    "ratio",
+                    "knee_db",
+                    "attack_ms",
+                    "release_ms",
+                    "makeup_db",
+                    "detector",
+                ],
+                "compressor",
+            )?
+            Fx.Compressor {
+                threshold_db: ba_edit.j_req_f32(v, "threshold_db")?,
+                ratio: ba_edit.j_req_f32(v, "ratio")?,
+                knee_db: dsp_f32_or(v, "knee_db", 0.0f32)?,
+                attack_ms: ba_edit.j_req_f32(v, "attack_ms")?,
+                release_ms: ba_edit.j_req_f32(v, "release_ms")?,
+                makeup_db: dsp_f32_or(v, "makeup_db", 0.0f32)?,
+                detector: dsp_detector_or(v, "detector", Detector.Rms)?,
+            }
+        },
+        "deesser" => {
+            ba_edit.j_deny_unknown(
+                v,
+                [
+                    "kind",
+                    "hz",
+                    "q",
+                    "threshold_db",
+                    "ratio",
+                    "max_reduction_db",
+                    "attack_ms",
+                    "release_ms",
+                ],
+                "deesser",
+            )?
+            Fx.Deesser {
+                hz: dsp_f32_or(v, "hz", 6500.0f32)?,
+                q: dsp_f32_or(v, "q", 2.0f32)?,
+                threshold_db: ba_edit.j_req_f32(v, "threshold_db")?,
+                ratio: ba_edit.j_req_f32(v, "ratio")?,
+                max_reduction_db: ba_edit.j_req_f32(v, "max_reduction_db")?,
+                attack_ms: ba_edit.j_req_f32(v, "attack_ms")?,
+                release_ms: ba_edit.j_req_f32(v, "release_ms")?,
+            }
+        },
+        "soft_clip" => {
+            ba_edit.j_deny_unknown(v, ["kind", "drive_db", "ceiling_db"], "soft_clip")?
+            Fx.SoftClip {
+                drive_db: dsp_f32_or(v, "drive_db", 0.0f32)?,
+                ceiling_db: dsp_f32_or(v, "ceiling_db", 0.0f32)?,
+            }
+        },
+        "denoise" => {
+            ba_edit.j_deny_unknown(v, ["kind", "mode", "strength", "floor_db"], "denoise")?
+            Fx.Denoise {
+                mode: dsp_mode_or(v, "mode", Mode.Spectral)?,
+                strength: dsp_f32_or(v, "strength", 0.8f32)?,
+                floor_db: dsp_f32_or(v, "floor_db", -24.0f32)?,
+            }
+        },
+        _ => fail ba_edit.err("unknown fx kind")
+    }
+}
+
+pub fn Chain.to_json(c: Chain) -> std.json.Value {
+    let stages_vals = Vec.with_capacity<std.json.Value>(c.stages.len())
+    let i: u64 = 0
+    while i < c.stages.len() {
+        stages_vals.push(dsp_memory_json(c.stages[i]))
+        i += 1u64
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("stages", ba_edit.j_arr(move stages_vals)))
+    pairs.push(("spectral", Spectral.to_json(c.spectral)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Chain.from_json(v: std.json.Value) -> Chain fails { ba_edit.Error } {
+    let stages_v = ba_edit.j_req(v, "stages")?
+    let stages_arr = ba_edit.j_as_arr(stages_v)?
+    let stages = Vec.with_capacity<Memory>(stages_arr.len())
+    let i: u64 = 0
+    while i < stages_arr.len() {
+        stages.push(dsp_memory_from_json(stages_arr[i])?)
+        i += 1u64
+    }
+    let spectral = Spectral.from_json(ba_edit.j_req(v, "spectral")?)?
+    Chain {
+        stages: stages,
+        spectral: spectral,
+    }
+}
+
+priv fn dsp_memory_json(m: Memory) -> std.json.Value {
+    let row0 = Vec.with_capacity<std.json.Value>(2u64)
+    row0.push(ba_edit.j_u64(m.z[0]))
+    row0.push(ba_edit.j_u64(m.z[1]))
+    let row1 = Vec.with_capacity<std.json.Value>(2u64)
+    row1.push(ba_edit.j_u64(m.z[2]))
+    row1.push(ba_edit.j_u64(m.z[3]))
+    let rows = Vec.with_capacity<std.json.Value>(2u64)
+    rows.push(ba_edit.j_arr(move row0))
+    rows.push(ba_edit.j_arr(move row1))
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+    pairs.push(("z", ba_edit.j_arr(move rows)))
+    pairs.push(("level", ba_edit.j_u64(m.level)))
+    pairs.push(("reduction", ba_edit.j_u64(m.reduction)))
+    pairs.push(("held", ba_edit.j_u32(m.held)))
+    pairs.push(("open", ba_edit.j_bool(m.open)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn dsp_memory_from_json(v: std.json.Value) -> Memory fails { ba_edit.Error } {
+    let z = dsp_z_from_json(ba_edit.j_req(v, "z")?)?
+    Memory {
+        z: z,
+        level: ba_edit.j_req_u64(v, "level")?,
+        reduction: ba_edit.j_req_u64(v, "reduction")?,
+        held: ba_edit.j_req_u32(v, "held")?,
+        open: ba_edit.j_req_bool(v, "open")?,
+    }
+}
+
+priv fn dsp_z_from_json(v: std.json.Value) -> [u64; 4] fails { ba_edit.Error } {
+    let rows = ba_edit.j_as_arr(v)?
+    if rows.len() != 2u64 {
+        fail ba_edit.err("expected two delay rows")
+    }
+    let r0 = ba_edit.j_as_arr(rows[0])?
+    let r1 = ba_edit.j_as_arr(rows[1])?
+    if r0.len() != 2u64 || r1.len() != 2u64 {
+        fail ba_edit.err("expected two delay taps per channel")
+    }
+    [
+        ba_edit.j_as_u64(r0[0])?,
+        ba_edit.j_as_u64(r0[1])?,
+        ba_edit.j_as_u64(r1[0])?,
+        ba_edit.j_as_u64(r1[1])?,
+    ]
+}

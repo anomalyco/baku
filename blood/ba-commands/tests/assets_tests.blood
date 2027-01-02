@@ -1,0 +1,1260 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.tests.assets
+
+priv fn mk_tmp(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let base = std.sys.Env.var("TMPDIR") ?? ba_protocol.temp_dir()
+    let pid = std.sys.Process.pid()
+    let ns = std.sys.Clock.now()
+    let dir = ba_commands.path.join(base, "bacmd-${tag}-${pid}-${ns}")
+    let anchor = ba_commands.path.join(dir, "x")
+    match ba_commands.path.ensure_parent(anchor) {
+        .Ok(_) => {},
+        .Err(_) => {
+            assert false
+        }
+    }
+    dir
+}
+
+priv fn ensure_dir(d: str) needs { std.sys.Fs } {
+    let anchor = ba_commands.path.join(d, "x")
+    match ba_commands.path.ensure_parent(anchor) {
+        .Ok(_) => {},
+        .Err(_) => {
+            assert false
+        }
+    }
+}
+
+priv fn write_text_must(p: str, text: str) needs { std.sys.Fs } {
+    match ba_commands.path.write_text(p, text) {
+        .Ok(_) => {},
+        .Err(_) => {
+            assert false
+        }
+    }
+}
+
+priv fn write_bytes_must(p: str, data: [u8]) needs { std.sys.Fs } {
+    match ba_commands.path.write_bytes(p, data) {
+        .Ok(_) => {},
+        .Err(_) => {
+            assert false
+        }
+    }
+}
+
+priv fn read_text_must(p: str) -> str needs { std.sys.Fs } {
+    match ba_commands.path.read_text(p) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn read_bytes_must(p: str) -> Vec<u8> needs { std.sys.Fs } {
+    match ba_commands.path.read_bytes(p) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn dir_count(p: str) -> u64 needs { std.sys.Fs } {
+    match ba_commands.path.list_dir(p) {
+        .Ok(es) => es.len(),
+        .Err(_) => 0u64
+    }
+}
+
+priv fn json_len(v: std.json.Value) -> u64 {
+    let k = ba_commands.jv.keys(v).len()
+    if k > 0u64 {
+        return k
+    }
+    ba_commands.jv.items(v).len()
+}
+
+priv fn field_len(v: std.json.Value, k: str) -> u64 {
+    match ba_commands.jv.get(v, k) {
+        .Some(x) => json_len(x),
+        .None => 0u64
+    }
+}
+
+priv fn path_only(path: str) -> std.json.Value {
+    let p = ba_commands.jv.obj()
+    ba_commands.jv.set(mut p, "path", ba_commands.jv.str_v(path))
+    p
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0u64 {
+        return true
+    }
+    if m > n {
+        return false
+    }
+    let i: u64 = 0
+    while i <= n - m {
+        let j: u64 = 0
+        let ok: bool = true
+        while j < m {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn be32(b: [u8], at: u64) -> u32 {
+    if at + 4u64 > b.len() {
+        return 0u32
+    }
+    b[at].to_u32() * 16777216u32 + b[at + 1u64].to_u32() * 65536u32 + b[at + 2u64].to_u32() * 256u32 + b[at + 3u64].to_u32()
+}
+
+priv fn png_dims(b: [u8]) -> Option<(u32, u32)> {
+    if b.len() < 24u64 {
+        return .None
+    }
+    if b[0] != 137u8 || b[1] != 80u8 || b[2] != 78u8 || b[3] != 71u8 {
+        return .None
+    }
+    .Some((be32(b, 16u64), be32(b, 20u64)))
+}
+
+priv fn must_png_dims(b: [u8]) -> (u32, u32) {
+    match png_dims(b) {
+        .Some(d) => d,
+        .None => {
+            assert false
+            (0u32, 0u32)
+        }
+    }
+}
+
+priv fn empty_ctx(id: str, dir: str) -> Option<ba_commands.state.CommandContext> needs { std.sys.Clock } {
+    match ba_commands.make_context(id, dir, false) {
+        .Ok(c) => .Some(c),
+        .Err(_) => .None
+    }
+}
+
+priv fn cube_ctx(id: str, dir: str) -> Option<ba_commands.state.CommandContext> needs { std.sys.Clock } {
+    let ctx = match ba_commands.make_context(id, dir, false) {
+        .Ok(c) => c,
+        .Err(_) => return .None
+    }
+    let mh = match ctx.engine.create(ba_commands.dom.Kind.Mesh, "TestCubeMesh") {
+        .Ok(h) => h,
+        .Err(_) => return .None
+    }
+    match ctx.engine.mesh_replace(mh, ba_commands.dom.MeshGeometry.make_cube(1.0f32)) {
+        .Ok(_) => {},
+        .Err(_) => return .None
+    }
+    match ctx.engine.create_object("TestCube", .Some(mh)) {
+        .Ok(_) => {},
+        .Err(_) => return .None
+    }
+    .Some(ctx)
+}
+
+priv fn must_dispatch(reg: ba_commands.HandlerRegistry, cmd: str, params: std.json.Value, mut ctx: ba_commands.state.CommandContext) -> std.json.Value needs { ba_commands.svc.host.CmdEnv } {
+    match ba_commands.HandlerRegistry.dispatch_ctx(reg, cmd, params, mut ctx) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            ba_commands.jv.null_v()
+        }
+    }
+}
+
+priv fn dispatch_failed(reg: ba_commands.HandlerRegistry, cmd: str, params: std.json.Value, mut ctx: ba_commands.state.CommandContext) -> bool needs { ba_commands.svc.host.CmdEnv } {
+    match ba_commands.HandlerRegistry.dispatch_ctx(reg, cmd, params, mut ctx) {
+        .Ok(_) => false,
+        .Err(_) => true
+    }
+}
+
+priv fn cube_datablocks() -> std.json.Value {
+    let dbs = ba_commands.jv.obj()
+    let objs = Vec.new<str>()
+    objs.push("TestCube")
+    ba_commands.jv.set(mut dbs, "objects", ba_commands.jv.str_list_v(objs.view_of()))
+    dbs
+}
+
+priv fn export_try_formats(reg: ba_commands.HandlerRegistry, mut ctx: ba_commands.state.CommandContext, path: str, keys: [str]) -> bool needs { ba_commands.svc.host.CmdEnv } {
+    let i: u64 = 0
+    let n = keys.len()
+    while i < n {
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "path", ba_commands.jv.str_v(path))
+        ba_commands.jv.set(mut p, keys[i], ba_commands.jv.bool_v(true))
+        match ba_commands.handlers.assets.dispatch(mut ctx, "asset.export", p) {
+            .Ok(_) => return true,
+            .Err(_) => {}
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn export_meshopt(reg: ba_commands.HandlerRegistry, mut ctx: ba_commands.state.CommandContext, path: str) -> bool needs { ba_commands.svc.host.CmdEnv } {
+    let p1 = ba_commands.jv.obj()
+    ba_commands.jv.set(mut p1, "path", ba_commands.jv.str_v(path))
+    ba_commands.jv.set(mut p1, "gltf_compression", ba_commands.jv.str_v("meshopt"))
+    match ba_commands.HandlerRegistry.dispatch_ctx(reg, "asset.export", p1, mut ctx) {
+        .Ok(_) => return true,
+        .Err(_) => {}
+    }
+    let p2 = ba_commands.jv.obj()
+    ba_commands.jv.set(mut p2, "path", ba_commands.jv.str_v(path))
+    ba_commands.jv.set(mut p2, "gltf_compression", ba_commands.jv.bool_v(true))
+    match ba_commands.HandlerRegistry.dispatch_ctx(reg, "asset.export", p2, mut ctx) {
+        .Ok(_) => true,
+        .Err(_) => false
+    }
+}
+
+priv fn make_test_png(red_first: bool, w: u32, h: u32) -> Vec<u8> {
+    let rgba = Vec.new<u8>()
+    let n = w.to_u64() * h.to_u64()
+    let i: u64 = 0
+    while i < n {
+        let even = i % 2u64 == 0u64
+        if even {
+            if red_first {
+                rgba.push(255u8)
+                rgba.push(0u8)
+                rgba.push(0u8)
+                rgba.push(255u8)
+            } else {
+                rgba.push(0u8)
+                rgba.push(0u8)
+                rgba.push(255u8)
+                rgba.push(255u8)
+            }
+        } else {
+            if red_first {
+                rgba.push(0u8)
+                rgba.push(255u8)
+                rgba.push(0u8)
+                rgba.push(255u8)
+            } else {
+                rgba.push(255u8)
+                rgba.push(255u8)
+                rgba.push(0u8)
+                rgba.push(255u8)
+            }
+        }
+        i = i + 1
+    }
+    let ktx = ba_commands.assets.ktx2.from_rgba8(w, h, rgba.view_of(), true)
+    match ba_commands.assets.ktx2.to_png(ktx.view_of()) {
+        .Ok(png) => png,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn model_tri_count(m: ba_commands.assets.model.Model) -> u64 {
+    ba_commands.assets.model.Model.triangle_count(m)
+}
+
+priv fn model_vert_count(m: ba_commands.assets.model.Model) -> u64 {
+    ba_commands.assets.model.Model.vertex_count(m)
+}
+
+test "asset export glb roundtrip preserves geometry" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("glb")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Some(ctx1) = cube_ctx("c1", dir) else {
+            assert false
+            return
+        }
+        let out1 = ba_commands.path.join(dir, "cube1.glb")
+        let r1 = must_dispatch(reg, "export.glb", path_only(out1), mut ctx1)
+        let v1 = ba_commands.jv.i64_or(r1, "vertices", 0i64)
+        let t1 = ba_commands.jv.i64_or(r1, "triangles", 0i64)
+        assert v1 > 0i64
+        assert t1 > 0i64
+        assert ba_commands.jv.has(r1, "bounds_yup")
+        assert ba_commands.path.exists(out1)
+
+        let .Some(ctx2) = empty_ctx("c2", dir) else {
+            assert false
+            return
+        }
+        let imp = must_dispatch(reg, "asset.import", path_only(out1), mut ctx2)
+        assert ba_commands.jv.i64_or(imp, "loaded_count", 0i64) > 0i64
+        let out2 = ba_commands.path.join(dir, "cube2.glb")
+        let r2 = must_dispatch(reg, "export.glb", path_only(out2), mut ctx2)
+        assert ba_commands.jv.i64_or(r2, "vertices", 0i64) == v1
+        assert ba_commands.jv.i64_or(r2, "triangles", 0i64) == t1
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "asset export gltf split roundtrip preserves triangles" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("gltf")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Some(ctx1) = cube_ctx("g1", dir) else {
+            assert false
+            return
+        }
+        let ref_glb = ba_commands.path.join(dir, "ref.glb")
+        let ref = must_dispatch(reg, "export.glb", path_only(ref_glb), mut ctx1)
+        let t1 = ba_commands.jv.i64_or(ref, "triangles", 0i64)
+        assert t1 > 0i64
+
+        let gltf_path = ba_commands.path.join(dir, "model.gltf")
+        let _ = must_dispatch(reg, "asset.export", path_only(gltf_path), mut ctx1)
+        assert ba_commands.path.exists(gltf_path)
+        let bin_path = ba_commands.path.join(dir, "model.bin")
+        assert ba_commands.path.exists(bin_path)
+        let txt = read_text_must(gltf_path)
+        assert str_contains(txt, "\"asset\"")
+        assert str_contains(txt, "\"buffers\"")
+
+        let .Some(ctx2) = empty_ctx("g2", dir) else {
+            assert false
+            return
+        }
+        let imp = must_dispatch(reg, "asset.import", path_only(gltf_path), mut ctx2)
+        assert ba_commands.jv.i64_or(imp, "loaded_count", 0i64) > 0i64
+        let out = ba_commands.path.join(dir, "back.glb")
+        let r2 = must_dispatch(reg, "export.glb", path_only(out), mut ctx2)
+        assert ba_commands.jv.i64_or(r2, "triangles", 0i64) == t1
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "asset export obj and mtl roundtrip preserves triangles" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("obj")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Some(ctx1) = cube_ctx("o1", dir) else {
+            assert false
+            return
+        }
+        let obj_h = match ctx1.engine.find(ba_commands.dom.Kind.Object, "TestCube") {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let mat_h = match ctx1.engine.create(ba_commands.dom.Kind.Material, "TestMat") {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        match ctx1.engine.append_material(obj_h, mat_h) {
+            .Ok(_) => {},
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let ref_glb = ba_commands.path.join(dir, "ref.glb")
+        let ref = must_dispatch(reg, "export.glb", path_only(ref_glb), mut ctx1)
+        let t1 = ba_commands.jv.i64_or(ref, "triangles", 0i64)
+        assert t1 > 0i64
+
+        let obj_path = ba_commands.path.join(dir, "cube.obj")
+        let _ = must_dispatch(reg, "asset.export", path_only(obj_path), mut ctx1)
+        assert ba_commands.path.exists(obj_path)
+        let mtl_path = ba_commands.path.join(dir, "cube.mtl")
+        assert ba_commands.path.exists(mtl_path)
+        let obj_txt = read_text_must(obj_path)
+        assert str_contains(obj_txt, "mtllib")
+        let mtl_txt = read_text_must(mtl_path)
+        assert mtl_txt.len() > 0u64
+
+        let .Some(ctx2) = empty_ctx("o2", dir) else {
+            assert false
+            return
+        }
+        let imp = must_dispatch(reg, "asset.import", path_only(obj_path), mut ctx2)
+        assert ba_commands.jv.i64_or(imp, "loaded_count", 0i64) > 0i64
+        let out = ba_commands.path.join(dir, "back.glb")
+        let r2 = must_dispatch(reg, "export.glb", path_only(out), mut ctx2)
+        assert ba_commands.jv.i64_or(r2, "triangles", 0i64) == t1
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "asset ply ascii and binary roundtrip and imports" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("ply")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Some(ctx1) = cube_ctx("p1", dir) else {
+            assert false
+            return
+        }
+        let ref_glb = ba_commands.path.join(dir, "ref.glb")
+        let ref = must_dispatch(reg, "export.glb", path_only(ref_glb), mut ctx1)
+        let t1 = ba_commands.jv.i64_or(ref, "triangles", 0i64)
+        assert t1 > 0i64
+
+        let bin_ply = ba_commands.path.join(dir, "cube_bin.ply")
+        let _ = must_dispatch(reg, "asset.export", path_only(bin_ply), mut ctx1)
+        let bin_bytes = read_bytes_must(bin_ply)
+        let bin_txt = ba_commands.assets.fbx.bytes_to_str_lossy(bin_bytes.view_of())
+        assert str_contains(bin_txt, "ply")
+        let m_bin = match ba_commands.assets.ply.read(bin_bytes.view_of(), "cube") {
+            .Ok(m) => m,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert model_tri_count(m_bin) == t1.to_u64()
+
+        let .Some(ctx2) = empty_ctx("p2", dir) else {
+            assert false
+            return
+        }
+        let _ = must_dispatch(reg, "asset.import", path_only(bin_ply), mut ctx2)
+        let out2 = ba_commands.path.join(dir, "back_bin.glb")
+        let r2 = must_dispatch(reg, "export.glb", path_only(out2), mut ctx2)
+        assert ba_commands.jv.i64_or(r2, "triangles", 0i64) == t1
+
+        let asc_ply = ba_commands.path.join(dir, "cube_asc.ply")
+        let fmts = Vec.new<str>()
+        fmts.push("ascii_format")
+        fmts.push("ascii")
+        let ok_ascii = export_try_formats(reg, mut ctx1, asc_ply, fmts.view_of())
+        assert ok_ascii
+        let asc_bytes = read_bytes_must(asc_ply)
+        let asc_txt = ba_commands.assets.fbx.bytes_to_str_lossy(asc_bytes.view_of())
+        assert str_contains(asc_txt, "ply")
+        let m_asc = match ba_commands.assets.ply.read(asc_bytes.view_of(), "cube") {
+            .Ok(m) => m,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert model_tri_count(m_asc) == t1.to_u64()
+
+        let .Some(ctx3) = empty_ctx("p3", dir) else {
+            assert false
+            return
+        }
+        let _ = must_dispatch(reg, "asset.import", path_only(asc_ply), mut ctx3)
+        let out3 = ba_commands.path.join(dir, "back_asc.glb")
+        let r3 = must_dispatch(reg, "export.glb", path_only(out3), mut ctx3)
+        assert ba_commands.jv.i64_or(r3, "triangles", 0i64) == t1
+
+        let hand_ascii = ba_commands.path.join(dir, "hand.ply")
+        let hand_text = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n"
+        write_text_must(hand_ascii, hand_text)
+        let .Some(ctx4) = empty_ctx("p4", dir) else {
+            assert false
+            return
+        }
+        let _ = must_dispatch(reg, "asset.import", path_only(hand_ascii), mut ctx4)
+        let out4 = ba_commands.path.join(dir, "hand_asc.glb")
+        let r4 = must_dispatch(reg, "export.glb", path_only(out4), mut ctx4)
+        assert ba_commands.jv.i64_or(r4, "triangles", 0i64) == 1i64
+        assert ba_commands.jv.i64_or(r4, "vertices", 0i64) == 3i64
+
+        let hand_bin = ba_commands.path.join(dir, "hand_bin.ply")
+        let mut_w = ba_commands.jv.BinWriter.new()
+        let hdr = "ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n"
+        let hb = ba_commands.assets.fbx.str_to_bytes(hdr)
+        mut_w.put_raw(hb.view_of())
+        mut_w.put_f32_le(0.0f32)
+        mut_w.put_f32_le(0.0f32)
+        mut_w.put_f32_le(0.0f32)
+        mut_w.put_f32_le(1.0f32)
+        mut_w.put_f32_le(0.0f32)
+        mut_w.put_f32_le(0.0f32)
+        mut_w.put_f32_le(0.0f32)
+        mut_w.put_f32_le(1.0f32)
+        mut_w.put_f32_le(0.0f32)
+        mut_w.put_u8(3u8)
+        mut_w.put_i32_le(0i32)
+        mut_w.put_i32_le(1i32)
+        mut_w.put_i32_le(2i32)
+        let bin_out = mut_w.into_vec()
+        write_bytes_must(hand_bin, bin_out.view_of())
+        let .Some(ctx5) = empty_ctx("p5", dir) else {
+            assert false
+            return
+        }
+        let _ = must_dispatch(reg, "asset.import", path_only(hand_bin), mut ctx5)
+        let out5 = ba_commands.path.join(dir, "hand_bin.glb")
+        let r5 = must_dispatch(reg, "export.glb", path_only(out5), mut ctx5)
+        assert ba_commands.jv.i64_or(r5, "triangles", 0i64) == 1i64
+        assert ba_commands.jv.i64_or(r5, "vertices", 0i64) == 3i64
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "asset stl ascii and binary roundtrip and imports" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("stl")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Some(ctx1) = cube_ctx("s1", dir) else {
+            assert false
+            return
+        }
+        let ref_glb = ba_commands.path.join(dir, "ref.glb")
+        let ref = must_dispatch(reg, "export.glb", path_only(ref_glb), mut ctx1)
+        let t1 = ba_commands.jv.i64_or(ref, "triangles", 0i64)
+        assert t1 > 0i64
+
+        let bin_stl = ba_commands.path.join(dir, "cube.stl")
+        let _ = must_dispatch(reg, "asset.export", path_only(bin_stl), mut ctx1)
+        let bin_bytes = read_bytes_must(bin_stl)
+        assert bin_bytes.len() >= 84u64
+        let m_bin = match ba_commands.assets.stl.read(bin_bytes.view_of(), "cube") {
+            .Ok(m) => m,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert model_tri_count(m_bin) == t1.to_u64()
+
+        let .Some(ctx2) = empty_ctx("s2", dir) else {
+            assert false
+            return
+        }
+        let _ = must_dispatch(reg, "asset.import", path_only(bin_stl), mut ctx2)
+        let out2 = ba_commands.path.join(dir, "back_bin.glb")
+        let r2 = must_dispatch(reg, "export.glb", path_only(out2), mut ctx2)
+        assert ba_commands.jv.i64_or(r2, "triangles", 0i64) == t1
+
+        let asc_stl = ba_commands.path.join(dir, "cube_asc.stl")
+        let fmts = Vec.new<str>()
+        fmts.push("ascii")
+        fmts.push("ascii_format")
+        let ok_ascii = export_try_formats(reg, mut ctx1, asc_stl, fmts.view_of())
+        assert ok_ascii
+        let asc_bytes = read_bytes_must(asc_stl)
+        let asc_txt = ba_commands.assets.fbx.bytes_to_str_lossy(asc_bytes.view_of())
+        assert str_contains(asc_txt, "solid")
+        assert str_contains(asc_txt, "facet")
+        let m_asc = match ba_commands.assets.stl.read(asc_bytes.view_of(), "cube") {
+            .Ok(m) => m,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert model_tri_count(m_asc) == t1.to_u64()
+
+        let .Some(ctx3) = empty_ctx("s3", dir) else {
+            assert false
+            return
+        }
+        let _ = must_dispatch(reg, "asset.import", path_only(asc_stl), mut ctx3)
+        let out3 = ba_commands.path.join(dir, "back_asc.glb")
+        let r3 = must_dispatch(reg, "export.glb", path_only(out3), mut ctx3)
+        assert ba_commands.jv.i64_or(r3, "triangles", 0i64) == t1
+
+        let hand_ascii = ba_commands.path.join(dir, "hand_ascii.stl")
+        let hand_text = "solid tri\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid tri\n"
+        write_text_must(hand_ascii, hand_text)
+        let .Some(ctx4) = empty_ctx("s4", dir) else {
+            assert false
+            return
+        }
+        let _ = must_dispatch(reg, "asset.import", path_only(hand_ascii), mut ctx4)
+        let out4 = ba_commands.path.join(dir, "hand_asc.glb")
+        let r4 = must_dispatch(reg, "export.glb", path_only(out4), mut ctx4)
+        assert ba_commands.jv.i64_or(r4, "triangles", 0i64) == 1i64
+        assert ba_commands.jv.i64_or(r4, "vertices", 0i64) == 3i64
+
+        let hand_bin = ba_commands.path.join(dir, "hand_bin.stl")
+        let w2 = ba_commands.jv.BinWriter.new()
+        w2.zeros(80u64)
+        w2.put_u32_le(1u32)
+        w2.put_f32_le(0.0f32)
+        w2.put_f32_le(0.0f32)
+        w2.put_f32_le(1.0f32)
+        w2.put_f32_le(0.0f32)
+        w2.put_f32_le(0.0f32)
+        w2.put_f32_le(0.0f32)
+        w2.put_f32_le(1.0f32)
+        w2.put_f32_le(0.0f32)
+        w2.put_f32_le(0.0f32)
+        w2.put_f32_le(0.0f32)
+        w2.put_f32_le(1.0f32)
+        w2.put_f32_le(0.0f32)
+        w2.put_u16_le(0u16)
+        let bin_out = w2.into_vec()
+        write_bytes_must(hand_bin, bin_out.view_of())
+        let .Some(ctx5) = empty_ctx("s5", dir) else {
+            assert false
+            return
+        }
+        let _ = must_dispatch(reg, "asset.import", path_only(hand_bin), mut ctx5)
+        let out5 = ba_commands.path.join(dir, "hand_bin.glb")
+        let r5 = must_dispatch(reg, "export.glb", path_only(out5), mut ctx5)
+        assert ba_commands.jv.i64_or(r5, "triangles", 0i64) == 1i64
+        assert ba_commands.jv.i64_or(r5, "vertices", 0i64) == 3i64
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "asset usda and fbx binary export and import roundtrip" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("usdfbx")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Some(ctx1) = cube_ctx("u1", dir) else {
+            assert false
+            return
+        }
+        let ref_glb = ba_commands.path.join(dir, "ref.glb")
+        let ref = must_dispatch(reg, "export.glb", path_only(ref_glb), mut ctx1)
+        let t1 = ba_commands.jv.i64_or(ref, "triangles", 0i64)
+        assert t1 > 0i64
+
+        let usda = ba_commands.path.join(dir, "cube.usda")
+        let _ = must_dispatch(reg, "asset.export", path_only(usda), mut ctx1)
+        let usda_bytes = read_bytes_must(usda)
+        let m_usd = match ba_commands.assets.usd.read(usda_bytes.view_of(), "cube") {
+            .Ok(m) => m,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert model_tri_count(m_usd) == t1.to_u64()
+        assert model_vert_count(m_usd) > 0u64
+
+        let .Some(ctx2) = empty_ctx("u2", dir) else {
+            assert false
+            return
+        }
+        let _ = must_dispatch(reg, "asset.import", path_only(usda), mut ctx2)
+        let out_usd = ba_commands.path.join(dir, "usd_back.glb")
+        let r_usd = must_dispatch(reg, "export.glb", path_only(out_usd), mut ctx2)
+        assert ba_commands.jv.i64_or(r_usd, "triangles", 0i64) == t1
+
+        let fbx_path = ba_commands.path.join(dir, "cube.fbx")
+        let _ = must_dispatch(reg, "asset.export", path_only(fbx_path), mut ctx1)
+        let fbx_bytes = read_bytes_must(fbx_path)
+        assert fbx_bytes.len() >= 27u64
+        assert fbx_bytes[0] == 75u8
+        assert fbx_bytes[23] == 232u8
+        assert fbx_bytes[24] == 28u8
+        let parsed_ok = match ba_commands.assets.fbx.parse_tree(fbx_bytes.view_of()) {
+            .Ok(nodes) => nodes.len() > 0u64,
+            .Err(_) => false
+        }
+        assert parsed_ok
+        let m_fbx = match ba_commands.assets.fbx.read(fbx_bytes.view_of(), "cube") {
+            .Ok(m) => m,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert model_tri_count(m_fbx) == t1.to_u64()
+
+        let .Some(ctx3) = empty_ctx("u3", dir) else {
+            assert false
+            return
+        }
+        let _ = must_dispatch(reg, "asset.import", path_only(fbx_path), mut ctx3)
+        let out_fbx = ba_commands.path.join(dir, "fbx_back.glb")
+        let r_fbx = must_dispatch(reg, "export.glb", path_only(out_fbx), mut ctx3)
+        assert ba_commands.jv.i64_or(r_fbx, "triangles", 0i64) == t1
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "export glb meshopt compression roundtrip preserves geometry" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("meshopt")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Some(ctx1) = cube_ctx("m1", dir) else {
+            assert false
+            return
+        }
+        let ref_glb = ba_commands.path.join(dir, "ref.glb")
+        let ref = must_dispatch(reg, "export.glb", path_only(ref_glb), mut ctx1)
+        let v1 = ba_commands.jv.i64_or(ref, "vertices", 0i64)
+        let t1 = ba_commands.jv.i64_or(ref, "triangles", 0i64)
+        assert v1 > 0i64
+        assert t1 > 0i64
+
+        let comp = ba_commands.path.join(dir, "comp.glb")
+        let ok = export_meshopt(reg, mut ctx1, comp)
+        assert ok
+        let bytes = read_bytes_must(comp)
+        assert bytes.len() > 12u64
+        let txt = ba_commands.assets.fbx.bytes_to_str_lossy(bytes.view_of())
+        assert str_contains(txt, "EXT_meshopt_compression")
+
+        let .Some(ctx2) = empty_ctx("m2", dir) else {
+            assert false
+            return
+        }
+        let imp = must_dispatch(reg, "asset.import", path_only(comp), mut ctx2)
+        assert ba_commands.jv.i64_or(imp, "loaded_count", 0i64) > 0i64
+        let out = ba_commands.path.join(dir, "back.glb")
+        let r2 = must_dispatch(reg, "export.glb", path_only(out), mut ctx2)
+        assert ba_commands.jv.i64_or(r2, "vertices", 0i64) == v1
+        assert ba_commands.jv.i64_or(r2, "triangles", 0i64) == t1
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "bvh parse write import export roundtrip" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("bvh")
+        let text = "HIERARCHY\nROOT Hips\n{\n\tOFFSET 0.0 0.0 0.0\n\tCHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n\tJOINT Spine\n\t{\n\t\tOFFSET 0.0 10.0 0.0\n\t\tCHANNELS 3 Zrotation Xrotation Yrotation\n\t\tEnd Site\n\t\t{\n\t\t\tOFFSET 0.0 10.0 0.0\n\t\t}\n\t}\n}\nMOTION\nFrames: 2\nFrame Time: 0.033333\n0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0\n0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0\n"
+        let file = match ba_commands.assets.bvh.parse_bvh(text) {
+            .Ok(f) => f,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let out_text = ba_commands.assets.bvh.write_bvh(file)
+        assert str_contains(out_text, "HIERARCHY")
+        assert str_contains(out_text, "ROOT Hips")
+        assert str_contains(out_text, "MOTION")
+
+        let .Some(ctx) = cube_ctx("b1", dir) else {
+            assert false
+            return
+        }
+        let iopts = ba_commands.assets.bvh.BvhImportOptions.default_options()
+        let imp = match ba_commands.assets.bvh.import_bvh_str(mut ctx.engine, text, iopts) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert json_len(imp) > 0u64
+
+        let objs = ctx.engine.items(ba_commands.dom.Kind.Object)
+        let arm_name: str = ""
+        for h in objs {
+            match ctx.engine.object_data_by_handle(h) {
+                .Ok(od) => {
+                    if od.data_kind == ba_commands.dom.Kind.Armature {
+                        arm_name = od.name.clone()
+                    }
+                },
+                .Err(_) => {}
+            }
+        }
+        assert arm_name.len() > 0u64
+        let eopts = ba_commands.assets.bvh.BvhExportOptions.default_options()
+        let exported = match ba_commands.assets.bvh.export_bvh_str(ctx.engine, arm_name, eopts) {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert str_contains(exported, "HIERARCHY")
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "svg import creates curves data object" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("svg")
+        let .Some(ctx) = empty_ctx("svg1", dir) else {
+            assert false
+            return
+        }
+        let svg_text = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><path d="M 1 1 L 9 1 L 9 9 Z"/></svg>"#
+        let coll_h = match ctx.engine.create(ba_commands.dom.Kind.Collection, "SVGCol") {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        match ctx.engine.active_scene() {
+            .Ok(scene_h) => {
+                if !scene_h.is_null() {
+                    match ctx.engine.link_child(scene_h, coll_h) {
+                        .Ok(_) => {},
+                        .Err(_) => {}
+                    }
+                }
+            },
+            .Err(_) => {}
+        }
+        let names = match ba_commands.assets.svg.import_svg_str(mut ctx.engine, svg_text, "SVGCol") {
+            .Ok(ns) => ns,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert names.len() > 0u64
+        let n_curves = ctx.engine.items(ba_commands.dom.Kind.Curves).len() + ctx.engine.items(ba_commands.dom.Kind.Curve).len()
+        assert n_curves > 0u64
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "unsupported format refusals and gltf traversal guard" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("refuse")
+        let reg = ba_commands.HandlerRegistry.new()
+        let .Some(ctx) = cube_ctx("r1", dir) else {
+            assert false
+            return
+        }
+        let f_usdc = ba_commands.path.join(dir, "out.usdc")
+        let f_usdz = ba_commands.path.join(dir, "out.usdz")
+        let f_abc = ba_commands.path.join(dir, "out.abc")
+        assert dispatch_failed(reg, "asset.export", path_only(f_usdc), mut ctx)
+        assert dispatch_failed(reg, "asset.export", path_only(f_usdz), mut ctx)
+        assert dispatch_failed(reg, "asset.export", path_only(f_abc), mut ctx)
+
+        let i_usdc = ba_commands.path.join(dir, "in.usdc")
+        let i_usdz = ba_commands.path.join(dir, "in.usdz")
+        let i_abc = ba_commands.path.join(dir, "in.abc")
+        write_text_must(i_usdc, "PXR-USDC")
+        write_text_must(i_usdz, "PK")
+        write_text_must(i_abc, "Alembic")
+        assert dispatch_failed(reg, "asset.import", path_only(i_usdc), mut ctx)
+        assert dispatch_failed(reg, "asset.import", path_only(i_usdz), mut ctx)
+        assert dispatch_failed(reg, "asset.import", path_only(i_abc), mut ctx)
+
+        let base = ba_commands.path.join(dir, "gltfcase")
+        let sub = ba_commands.path.join(base, "sub")
+        ensure_dir(sub)
+        let outside = ba_commands.path.join(base, "outside.bin")
+        let zeros = Vec.filled<u8>(36u64, 0u8)
+        write_bytes_must(outside, zeros.view_of())
+        let model = ba_commands.path.join(sub, "model.gltf")
+        let doc = r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"../outside.bin","byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}"#
+        write_text_must(model, doc)
+        assert dispatch_failed(reg, "asset.import", path_only(model), mut ctx)
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "uv png layout renders painted pixels and exact dimensions" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let uvs = Vec.new<[f64; 2]>()
+        uvs.push([0.0f64, 0.0f64])
+        uvs.push([1.0f64, 0.0f64])
+        uvs.push([1.0f64, 1.0f64])
+        uvs.push([0.0f64, 1.0f64])
+        let col = [0.2f32, 0.5f32, 0.8f32, 1.0f32]
+        let face = (uvs, col)
+        let faces = Vec.new<(Vec<[f64; 2]>, [f32; 4])>()
+        faces.push(move face)
+        let img = match ba_commands.assets.uv_layout.png.render_rgba8(faces.view_of(), 16u32, 16u32, 1.0f64) {
+            .Ok(i) => i,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let px = img.get_px(8u32, 8u32)
+        assert px[3] > 200u8
+        assert px[2] > px[0]
+        assert px[2] > 100u8
+
+        let png = match ba_commands.assets.uv_layout.png.render_png(faces.view_of(), 16u32, 16u32, 1.0f64) {
+            .Ok(b) => b,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let (w, h) = must_png_dims(png.view_of())
+        assert w == 16u32
+        assert h == 16u32
+        let decoded = match ba_commands.codec.img.decode_png_rgba8(png.view_of()) {
+            .Ok(i) => i,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert decoded.width == 16u32
+        assert decoded.height == 16u32
+        let dpx = decoded.get_px(8u32, 8u32)
+        assert dpx[0] == px[0]
+        assert dpx[1] == px[1]
+        assert dpx[2] == px[2]
+        assert dpx[3] == px[3]
+    }
+}
+
+test "ktx2 encode decode exact rgba and png conversion" {
+    let rgba = Vec.new<u8>()
+    rgba.push(255u8)
+    rgba.push(0u8)
+    rgba.push(0u8)
+    rgba.push(255u8)
+    rgba.push(0u8)
+    rgba.push(255u8)
+    rgba.push(0u8)
+    rgba.push(255u8)
+    rgba.push(0u8)
+    rgba.push(0u8)
+    rgba.push(255u8)
+    rgba.push(255u8)
+    rgba.push(255u8)
+    rgba.push(255u8)
+    rgba.push(0u8)
+    rgba.push(255u8)
+
+    let ktx = ba_commands.assets.ktx2.from_rgba8(2u32, 2u32, rgba.view_of(), true)
+    assert ba_commands.assets.ktx2.is_ktx2(ktx.view_of())
+    match ba_commands.assets.ktx2.header(ktx.view_of()) {
+        .Ok(_) => {},
+        .Err(_) => {
+            assert false
+        }
+    }
+    let back = match ba_commands.assets.ktx2.to_rgba8(ktx.view_of()) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert back.len() == 16u64
+    let expected: [u8; 16] = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 0u8, 255u8]
+    let i: u64 = 0
+    while i < 16u64 {
+        assert back[i] == expected[i]
+        i = i + 1
+    }
+    let png = match ba_commands.assets.ktx2.to_png(ktx.view_of()) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let (w, h) = must_png_dims(png.view_of())
+    assert w == 2u32
+    assert h == 2u32
+}
+
+test "asset library catalog and load append link override" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("lib")
+        let reg = ba_commands.HandlerRegistry.new()
+        let libdir = ba_commands.path.join(dir, "assets")
+        ensure_dir(libdir)
+        let .Some(ctx_src) = cube_ctx("libsrc", dir) else {
+            assert false
+            return
+        }
+        let lib_path = ba_commands.path.join(libdir, "lib.blend")
+        let saved = must_dispatch(reg, "session.save", path_only(lib_path), mut ctx_src)
+        assert ba_commands.jv.i64_or(saved, "bytes", 0i64) > 0i64
+        assert ba_commands.path.exists(lib_path)
+
+        let cat_file = ba_commands.path.join(libdir, ba_commands.assets.library.CATALOG_FILE)
+        write_text_must(cat_file, "VERSION 1\n11111111-1111-1111-1111-111111111111:Props/Chairs:Props-Chairs\n")
+
+        let .Some(ctx_lib) = empty_ctx("libread", dir) else {
+            assert false
+            return
+        }
+        let lib_res = must_dispatch(reg, "asset.library", path_only(lib_path), mut ctx_lib)
+        assert ba_commands.jv.i64_or(lib_res, "datablock_count", 0i64) > 0i64
+        assert ba_commands.jv.has(lib_res, "version")
+
+        let cat_ok: bool = false
+        match ba_commands.HandlerRegistry.dispatch_ctx(reg, "asset.catalog", path_only(libdir), mut ctx_lib) {
+            .Ok(v) => {
+                let ev = ba_commands.jv.bool_or(v, "exists", false)
+                let n = field_len(v, "catalogs")
+                if ev || n > 0u64 {
+                    cat_ok = true
+                }
+            },
+            .Err(_) => {}
+        }
+        if !cat_ok {
+            match ba_commands.HandlerRegistry.dispatch_ctx(reg, "asset.catalog", path_only(lib_path), mut ctx_lib) {
+                .Ok(v) => {
+                    let ev = ba_commands.jv.bool_or(v, "exists", false)
+                    let n = field_len(v, "catalogs")
+                    if ev || n > 0u64 {
+                        cat_ok = true
+                    }
+                },
+                .Err(_) => {}
+            }
+        }
+        assert cat_ok
+
+        let .Some(ctx_app) = empty_ctx("app", dir) else {
+            assert false
+            return
+        }
+        let app_p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut app_p, "path", ba_commands.jv.str_v(lib_path))
+        ba_commands.jv.set(mut app_p, "datablocks", move cube_datablocks())
+        let app_res = must_dispatch(reg, "asset.load", app_p, mut ctx_app)
+        assert ba_commands.jv.i64_or(app_res, "loaded_count", 0i64) > 0i64
+        let app_objs = ctx_app.engine.items(ba_commands.dom.Kind.Object)
+        assert app_objs.len() > 0u64
+        let any_local: bool = false
+        for h in app_objs {
+            if !ctx_app.engine.is_linked(h) {
+                any_local = true
+            }
+        }
+        assert any_local
+
+        let .Some(ctx_link) = empty_ctx("link", dir) else {
+            assert false
+            return
+        }
+        let lp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut lp, "path", ba_commands.jv.str_v(lib_path))
+        ba_commands.jv.set(mut lp, "link", ba_commands.jv.bool_v(true))
+        ba_commands.jv.set(mut lp, "datablocks", move cube_datablocks())
+        let link_res = must_dispatch(reg, "asset.load", lp, mut ctx_link)
+        assert ba_commands.jv.i64_or(link_res, "loaded_count", 0i64) > 0i64
+        let link_objs = ctx_link.engine.items(ba_commands.dom.Kind.Object)
+        assert link_objs.len() > 0u64
+        let any_linked: bool = false
+        for h in link_objs {
+            if ctx_link.engine.is_linked(h) {
+                match ctx_link.engine.library_of(h) {
+                    .Some(p) => {
+                        if p.len() > 0u64 {
+                            any_linked = true
+                        }
+                    },
+                    .None => {}
+                }
+            }
+        }
+        assert any_linked
+
+        let .Some(ctx_ovr) = empty_ctx("ovr", dir) else {
+            assert false
+            return
+        }
+        let op = ba_commands.jv.obj()
+        ba_commands.jv.set(mut op, "path", ba_commands.jv.str_v(lib_path))
+        ba_commands.jv.set(mut op, "link", ba_commands.jv.bool_v(true))
+        ba_commands.jv.set(mut op, "override", ba_commands.jv.bool_v(true))
+        ba_commands.jv.set(mut op, "datablocks", move cube_datablocks())
+        let ovr_res = must_dispatch(reg, "asset.load", op, mut ctx_ovr)
+        assert ba_commands.jv.i64_or(ovr_res, "loaded_count", 0i64) > 0i64
+        let ovr_objs = ctx_ovr.engine.items(ba_commands.dom.Kind.Object)
+        assert ovr_objs.len() > 0u64
+        let ovr_linked: bool = false
+        for h in ovr_objs {
+            if ctx_ovr.engine.is_linked(h) {
+                match ctx_ovr.engine.library_of(h) {
+                    .Some(p) => {
+                        if p.len() > 0u64 {
+                            ovr_linked = true
+                        }
+                    },
+                    .None => {}
+                }
+            }
+        }
+        assert ovr_linked
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "image save stats resize and diff" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("img")
+        let reg = ba_commands.HandlerRegistry.new()
+        let src1 = ba_commands.path.join(dir, "src1.png")
+        let src2 = ba_commands.path.join(dir, "src2.png")
+        let png1 = make_test_png(true, 8u32, 8u32)
+        let png2 = make_test_png(false, 8u32, 8u32)
+        write_bytes_must(src1, png1.view_of())
+        write_bytes_must(src2, png2.view_of())
+        let (w0, h0) = must_png_dims(png1.view_of())
+        assert w0 == 8u32
+        assert h0 == 8u32
+
+        let .Some(ctx) = empty_ctx("img1", dir) else {
+            assert false
+            return
+        }
+        let img_h = match ctx.engine.create_packed_image("src1", "", png1.view_of()) {
+            .Ok(h) => h,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let imgs = ctx.engine.items(ba_commands.dom.Kind.Image)
+        assert imgs.len() > 0u64
+        let img_name = match ctx.engine.name_of(img_h) {
+            .Ok(n) => n,
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert img_name.len() > 0u64
+
+        let saved_path = ba_commands.path.join(dir, "saved.png")
+        let sp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut sp, "image", ba_commands.jv.str_v(img_name))
+        ba_commands.jv.set(mut sp, "path", ba_commands.jv.str_v(saved_path))
+        let save_res = must_dispatch(reg, "image.save", sp, mut ctx)
+        assert ba_commands.jv.i64_or(save_res, "bytes", 0i64) > 0i64
+        assert ba_commands.path.exists(saved_path)
+        let saved_bytes = read_bytes_must(saved_path)
+        let (sw, sh) = must_png_dims(saved_bytes.view_of())
+        assert sw == 8u32
+        assert sh == 8u32
+
+        let stats = must_dispatch(reg, "image.stats", path_only(src1), mut ctx)
+        assert json_len(stats) > 0u64
+
+        let xs = Vec.new<std.json.Value>()
+        xs.push(ba_commands.jv.str_v(src1))
+        xs.push(ba_commands.jv.str_v(src2))
+        let bp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut bp, "paths", ba_commands.jv.list_v(move xs))
+        let batch = must_dispatch(reg, "image.stats", bp, mut ctx)
+        assert json_len(batch) > 0u64
+
+        let resized_path = ba_commands.path.join(dir, "resized.png")
+        let rp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut rp, "path", ba_commands.jv.str_v(src1))
+        ba_commands.jv.set(mut rp, "out", ba_commands.jv.str_v(resized_path))
+        ba_commands.jv.set(mut rp, "width", ba_commands.jv.u64_v(16u64))
+        ba_commands.jv.set(mut rp, "height", ba_commands.jv.u64_v(16u64))
+        let rz = must_dispatch(reg, "image.resize", rp, mut ctx)
+        assert ba_commands.jv.i64_or(rz, "width", 0i64) == 16i64
+        assert ba_commands.jv.i64_or(rz, "height", 0i64) == 16i64
+        let rzb = read_bytes_must(resized_path)
+        let (rw, rh) = must_png_dims(rzb.view_of())
+        assert rw == 16u32
+        assert rh == 16u32
+
+        let dp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut dp, "a", ba_commands.jv.str_v(src1))
+        ba_commands.jv.set(mut dp, "b", ba_commands.jv.str_v(src1))
+        let d1 = must_dispatch(reg, "image.diff", dp, mut ctx)
+        assert json_len(d1) > 0u64
+
+        let dp2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut dp2, "a", ba_commands.jv.str_v(src1))
+        ba_commands.jv.set(mut dp2, "b", ba_commands.jv.str_v(src2))
+        let d2 = must_dispatch(reg, "image.diff", dp2, mut ctx)
+        assert json_len(d2) > 0u64
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "texture extract and delight produce output maps" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("tex")
+        let reg = ba_commands.HandlerRegistry.new()
+        let src = ba_commands.path.join(dir, "tex_src.png")
+        let png = make_test_png(true, 8u32, 8u32)
+        write_bytes_must(src, png.view_of())
+        let .Some(ctx) = cube_ctx("t1", dir) else {
+            assert false
+            return
+        }
+        let extract_dir = ba_commands.path.join(dir, "extract")
+        ensure_dir(extract_dir)
+        let ep = ba_commands.jv.obj()
+        ba_commands.jv.set(mut ep, "image", ba_commands.jv.str_v(src))
+        ba_commands.jv.set(mut ep, "out", ba_commands.jv.str_v(extract_dir))
+        let box_v = ba_commands.jv.f64_list_v([0.0f64, 0.0f64, 7.0f64, 7.0f64])
+        ba_commands.jv.set(mut ep, "box", move box_v)
+        ba_commands.jv.set(mut ep, "size", ba_commands.jv.u64_v(8u64))
+        let er = must_dispatch(reg, "texture.extract", ep, mut ctx)
+        assert ba_commands.jv.has(er, "files")
+        assert dir_count(extract_dir) > 0u64 || dir_count(dir) > 2u64
+
+        let delight_dir = ba_commands.path.join(dir, "delight")
+        ensure_dir(delight_dir)
+        let lp = ba_commands.jv.obj()
+        ba_commands.jv.set(mut lp, "image", ba_commands.jv.str_v(src))
+        ba_commands.jv.set(mut lp, "out", ba_commands.jv.str_v(delight_dir))
+        let lr = must_dispatch(reg, "texture.delight", lp, mut ctx)
+        assert ba_commands.jv.has(lr, "files")
+        assert field_len(lr, "maps") > 0u64 || field_len(lr, "files") > 0u64
+        assert dir_count(delight_dir) > 0u64 || dir_count(dir) > 3u64
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}
+
+test "publish direct atomic success and rollback" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("pub")
+        let p1 = ba_commands.path.join(dir, "a.txt")
+        let p2 = ba_commands.path.join(dir, "b.txt")
+
+        let outs_ok = Vec.new<ba_commands.assets.files.Output>()
+        let b1 = ba_commands.assets.fbx.str_to_bytes("AAA")
+        outs_ok.push(ba_commands.assets.files.Output.bytes(p1, move b1))
+        let b2 = ba_commands.assets.fbx.str_to_bytes("BBB")
+        outs_ok.push(ba_commands.assets.files.Output.bytes(p2, move b2))
+        match ba_commands.assets.files.publish_direct(outs_ok) {
+            .Ok(_) => {},
+            .Err(_) => {
+                assert false
+            }
+        }
+        assert read_text_must(p1) == "AAA"
+        assert read_text_must(p2) == "BBB"
+
+        write_text_must(p1, "OLD")
+        let blocker = ba_commands.path.join(dir, "blocker")
+        write_text_must(blocker, "x")
+        let bad_path = ba_commands.path.join(blocker, "bad.txt")
+
+        let outs_bad = Vec.new<ba_commands.assets.files.Output>()
+        let nb1 = ba_commands.assets.fbx.str_to_bytes("NEW")
+        outs_bad.push(ba_commands.assets.files.Output.bytes(p1, move nb1))
+        let nb2 = ba_commands.assets.fbx.str_to_bytes("BAD")
+        outs_bad.push(ba_commands.assets.files.Output.bytes(bad_path, move nb2))
+        match ba_commands.assets.files.publish_direct(outs_bad) {
+            .Ok(_) => {
+                assert false
+            },
+            .Err(_) => {}
+        }
+        assert read_text_must(p1) == "OLD"
+        ba_commands.path.remove_tree_quiet(dir)
+    }
+}

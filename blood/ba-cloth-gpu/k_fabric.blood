@@ -1,0 +1,331 @@
+namespace ba_cloth_gpu
+
+// Legacy fabric kernels ported from fabric.wgsl: distance, hinge and
+// curvature constraint solvers plus the unilateral envelope passes (strain,
+// polish, residual) and the recovery pass. Each constraint takes 12 words in
+// the RW_WORD(1) rules buffer: ids[4], fit[4], data[4] (rest, compliance,
+// lambda, unused).
+
+pub const PW_FABRIC_DISTANCE_RULE: u32 = 32u32
+pub const PW_FABRIC_HINGE: u32 = 32u32
+pub const PW_FABRIC_CURVATURE: u32 = 32u32
+pub const PW_FABRIC_STRAIN: u32 = 32u32
+pub const PW_FABRIC_POLISH: u32 = 32u32
+pub const PW_FABRIC_RESIDUAL: u32 = 32u32
+pub const PW_FABRIC_RECOVER: u32 = 32u32
+
+// ---------------------------------------------------------------------------
+// Constraint word accessors.
+// ---------------------------------------------------------------------------
+
+priv fn kf_rules_base(i: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    i.mul(su(12u32))
+}
+
+priv fn kf_rules_ids(
+    rules: graphics.shaders.RWStructBuffer,
+    i: graphics.shaders.Uint,
+) -> U4 needs { graphics.shaders.ComputeBuild } {
+    let base = kf_rules_base(i)
+    U4 {
+        x: rw_w_u(rules, base),
+        y: rw_w_u(rules, base.add(su(1u32))),
+        z: rw_w_u(rules, base.add(su(2u32))),
+        w: rw_w_u(rules, base.add(su(3u32))),
+    }
+}
+
+priv fn kf_rules_fit(
+    rules: graphics.shaders.RWStructBuffer,
+    i: graphics.shaders.Uint,
+) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let base = kf_rules_base(i).add(su(4u32))
+    S4 {
+        x: rw_w_u(rules, base).as_f32(),
+        y: rw_w_u(rules, base.add(su(1u32))).as_f32(),
+        z: rw_w_u(rules, base.add(su(2u32))).as_f32(),
+        w: rw_w_u(rules, base.add(su(3u32))).as_f32(),
+    }
+}
+
+priv fn kf_rules_data(
+    rules: graphics.shaders.RWStructBuffer,
+    i: graphics.shaders.Uint,
+) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let base = kf_rules_base(i).add(su(8u32))
+    S4 {
+        x: rw_w_u(rules, base).as_f32(),
+        y: rw_w_u(rules, base.add(su(1u32))).as_f32(),
+        z: rw_w_u(rules, base.add(su(2u32))).as_f32(),
+        w: rw_w_u(rules, base.add(su(3u32))).as_f32(),
+    }
+}
+
+priv fn kf_rules_set_data_z(
+    rules: graphics.shaders.RWStructBuffer,
+    i: graphics.shaders.Uint,
+    v: graphics.shaders.Scalar,
+) needs { graphics.shaders.ComputeBuild } {
+    rw_w_set_u(rules, kf_rules_base(i).add(su(10u32)), v.as_uint())
+}
+
+// Shared XPBD multiplier update. The first sweep (counts.w == 0) resets the
+// accumulated lambda before applying the correction.
+priv fn kf_multiplier(
+    rules: graphics.shaders.RWStructBuffer,
+    i: graphics.shaders.Uint,
+    c: graphics.shaders.Scalar,
+    weight: graphics.shaders.Scalar,
+    compliance: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let dt = kc_dt()
+    let alpha = compliance.div(dt.mul(dt))
+    let stored = rw_w_u(rules, kf_rules_base(i).add(su(10u32))).as_f32()
+    let prior = s_select(kc_counts().w.eq(su(0u32)), sf(0.0f32), stored)
+    let dl = c.neg().sub(alpha.mul(prior)).div(weight.add(alpha).max(sf(1e-20f32)))
+    kf_rules_set_data_z(rules, i, prior.add(dl))
+    dl
+}
+
+// Unilateral envelope. The endpoints have equal mobility even across a
+// kinematic seam, otherwise two prescribed targets can make it infeasible.
+priv fn kf_envelope(
+    rules: graphics.shaders.RWStructBuffer,
+    idx: graphics.shaders.Uint,
+    polishing: bool,
+    residual_pass: bool,
+) needs { graphics.shaders.ComputeBuild } {
+    let ids = kf_rules_ids(rules, idx)
+    let data = kf_rules_data(rules, idx)
+    let a = s4_xyz(kc_particle_p(ids.x))
+    let b = s4_xyz(kc_particle_p(ids.y))
+    let d = s3_sub(b, a)
+    // Short seam edges amplify the residual from much longer neighbors.
+    // Leave extra strain headroom on those edges during over-relaxation.
+    let fit = sf(0.037f32).mix(sf(0.072f32), data.x.smooth(0.0006f32, 0.003f32))
+    let inner = if polishing { fit } else { sf(0.037f32) }
+    let margin = if residual_pass { sf(0.085f32) } else { inner }
+    let limit = data.x.mul(sf(1.0f32).add(margin))
+    let d2 = s3_dot(d, d)
+    graphics.shaders.begin_if(d2.gt(limit.mul(limit)))
+        let weight = if polishing { sf(0.92f32) } else { sf(0.5f32) }
+        // Both ends move. Even a grossly stretched edge must retain at
+        // least 30% of its direction vector after this pair correction.
+        let offset = s3_scale(
+            d,
+            sf(0.35f32).min(weight.mul(sf(1.0f32).sub(limit.mul(d2.rsqrt())))),
+        )
+        let x = s3_add(a, offset)
+        let y = s3_sub(b, offset)
+        if polishing {
+            // Reconcile the connected set before restoring contact:
+            // independently snapping each endpoint back onto a plane
+            // can undo the previous color's entire correction.
+            kc_put(ids.x, x)
+            kc_put(ids.y, y)
+        } else {
+            kc_put(ids.x, kc_project(ids.x, x))
+            kc_put(ids.y, kc_project(ids.y, y))
+        }
+    graphics.shaders.end_if()
+}
+
+// ---------------------------------------------------------------------------
+// distance_rule
+// ---------------------------------------------------------------------------
+
+pub fn prog_fabric_distance_rule() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let gid = tid_flat(128u32)
+        let batch = kc_batch()
+        graphics.shaders.return_if(gid.ge(batch.y))
+        let i = gid.add(batch.x)
+        let rules = rw_word(1u32)
+        let ids = kf_rules_ids(rules, i)
+        let a = kc_particle_p(ids.x)
+        let b = kc_particle_p(ids.y)
+        let d = s3_sub(s4_xyz(a), s4_xyz(b))
+        let len = s3_len(d)
+        let bad = len.lt(sf(1e-9f32)).or(a.w.add(b.w).eq(sf(0.0f32)))
+        graphics.shaders.begin_if(bad)
+            kf_rules_set_data_z(rules, i, sf(0.0f32))
+        graphics.shaders.end_if()
+        graphics.shaders.return_if(bad)
+        let data = kf_rules_data(rules, i)
+        let factor = kf_multiplier(rules, i, len.sub(data.x), a.w.add(b.w), data.y).div(len)
+        let delta = s3_scale(d, factor)
+        kc_put(ids.x, s3_add(s4_xyz(a), s3_scale(delta, a.w)))
+        kc_put(ids.y, s3_sub(s4_xyz(b), s3_scale(delta, b.w)))
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// hinge
+// ---------------------------------------------------------------------------
+
+pub fn prog_fabric_hinge() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let gid = tid_flat(128u32)
+        let batch = kc_batch()
+        graphics.shaders.return_if(gid.ge(batch.y))
+        let i = gid.add(batch.x)
+        let rules = rw_word(1u32)
+        let ids = kf_rules_ids(rules, i)
+        let a = kc_particle_p(ids.x)
+        let b = kc_particle_p(ids.y)
+        let c = kc_particle_p(ids.z)
+        let d = kc_particle_p(ids.w)
+        let edge = s3_sub(s4_xyz(b), s4_xyz(a))
+        let ca = s3_sub(s4_xyz(c), s4_xyz(a))
+        let da = s3_sub(s4_xyz(d), s4_xyz(a))
+        let l = s3_cross(edge, ca)
+        let r = s3_cross(da, edge)
+        let e2 = s3_dot(edge, edge)
+        let bad = s3_len2(l).min(s3_len2(r)).lt(sf(1e-22f32)).or(e2.lt(sf(1e-16f32)))
+        graphics.shaders.begin_if(bad)
+            kf_rules_set_data_z(rules, i, sf(0.0f32))
+        graphics.shaders.end_if()
+        graphics.shaders.return_if(bad)
+        let len = e2.sqrt()
+        let angle = s_atan2(s3_dot(s3_div_s(edge, len), s3_cross(l, r)), s3_dot(l, r))
+        let data = kf_rules_data(rules, i)
+        let raw_err = angle.sub(data.x)
+        let err = raw_err.sub(sf(6.283185307f32).mul(s_round_even(raw_err.mul(sf(0.159154943f32)))))
+        let gc = s3_div_s(s3_scale(l, len.neg()), s3_len2(l))
+        let gd = s3_div_s(s3_scale(r, len.neg()), s3_len2(r))
+        let gb = s3_div_s(
+            s3_neg(s3_add(
+                s3_scale(gc, s3_dot(ca, edge)),
+                s3_scale(gd, s3_dot(da, edge)),
+            )),
+            e2,
+        )
+        let ga = s3_sub(s3_sub(s3_neg(gb), gc), gd)
+        let w = a.w.mul(s3_len2(ga))
+            .add(b.w.mul(s3_len2(gb)))
+            .add(c.w.mul(s3_len2(gc)))
+            .add(d.w.mul(s3_len2(gd)))
+        graphics.shaders.return_if(w.eq(sf(0.0f32)))
+        let dl = kf_multiplier(rules, i, err, w, data.y)
+        kc_put(ids.x, s3_add(s4_xyz(a), s3_scale(ga, a.w.mul(dl))))
+        kc_put(ids.y, s3_add(s4_xyz(b), s3_scale(gb, b.w.mul(dl))))
+        kc_put(ids.z, s3_add(s4_xyz(c), s3_scale(gc, c.w.mul(dl))))
+        kc_put(ids.w, s3_add(s4_xyz(d), s3_scale(gd, d.w.mul(dl))))
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// curvature
+// ---------------------------------------------------------------------------
+
+// The angular gradient is ill-conditioned at folded, nearly flat
+// triangles. On a yielding fit use the norm of the rest stencil instead.
+pub fn prog_fabric_curvature() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let gid = tid_flat(128u32)
+        let batch = kc_batch()
+        graphics.shaders.return_if(gid.ge(batch.y))
+        let i = gid.add(batch.x)
+        let rules = rw_word(1u32)
+        let ids = kf_rules_ids(rules, i)
+        let a = kc_particle_p(ids.x)
+        let b = kc_particle_p(ids.y)
+        let c = kc_particle_p(ids.z)
+        let d = kc_particle_p(ids.w)
+        let fit = kf_rules_fit(rules, i)
+        let w = s4(sf(-1.0f32).sub(fit.x), fit.x, fit.y, sf(1.0f32).sub(fit.y))
+        let ba = s3_sub(s4_xyz(b), s4_xyz(a))
+        let ca = s3_sub(s4_xyz(c), s4_xyz(a))
+        let da = s3_sub(s4_xyz(d), s4_xyz(a))
+        let delta = s3_add(
+            s3_add(s3_scale(ba, w.y), s3_scale(ca, w.z)),
+            s3_scale(da, w.w),
+        )
+        let len = s3_len(delta)
+        let denom = s4_dot(s4(a.w, b.w, c.w, d.w), s4_mul(w, w))
+        let bad = len.lt(sf(1e-9f32)).or(denom.eq(sf(0.0f32)))
+        graphics.shaders.begin_if(bad)
+            kf_rules_set_data_z(rules, i, sf(0.0f32))
+        graphics.shaders.end_if()
+        graphics.shaders.return_if(bad)
+        let factor = kf_multiplier(rules, i, len.sub(fit.w), denom, fit.z).div(len)
+        let change = s3_scale(delta, factor)
+        kc_put(ids.x, s3_add(s4_xyz(a), s3_scale(change, a.w.mul(w.x))))
+        kc_put(ids.y, s3_add(s4_xyz(b), s3_scale(change, b.w.mul(w.y))))
+        kc_put(ids.z, s3_add(s4_xyz(c), s3_scale(change, c.w.mul(w.z))))
+        kc_put(ids.w, s3_add(s4_xyz(d), s3_scale(change, d.w.mul(w.w))))
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// strain, polish, residual
+// ---------------------------------------------------------------------------
+
+pub fn prog_fabric_strain() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let gid = tid_flat(128u32)
+        let batch = kc_batch()
+        graphics.shaders.return_if(gid.ge(batch.y))
+        let rules = rw_word(1u32)
+        kf_envelope(rules, gid.add(batch.x), false, false)
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+pub fn prog_fabric_polish() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let gid = tid_flat(128u32)
+        let batch = kc_batch()
+        graphics.shaders.return_if(gid.ge(batch.y))
+        let rules = rw_word(1u32)
+        kf_envelope(rules, gid.add(batch.x), true, false)
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+pub fn prog_fabric_residual() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let gid = tid_flat(128u32)
+        let batch = kc_batch()
+        graphics.shaders.return_if(gid.ge(batch.y))
+        let rules = rw_word(1u32)
+        kf_envelope(rules, gid.add(batch.x), true, true)
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// recover
+// ---------------------------------------------------------------------------
+
+// Re-query after the tangential fit. Share the remaining edge slack
+// between endpoints using a frozen snapshot. By the triangle inequality
+// simultaneous repairs cannot stretch a satisfied edge past the envelope,
+// even when two nearest surfaces pull in opposite directions.
+pub fn prog_fabric_recover() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(128u32)
+        let counts = kc_counts()
+        graphics.shaders.return_if(i.ge(counts.x))
+        let p = s4_xyz(kc_snap(i))
+        let prev = s4_xyz(kc_particle_prev(i))
+        let _ = kc_contact(i, p, prev)
+        let correction = s3_sub(kc_project(i, p), p)
+        let budget = graphics.shaders.local_f32(s3_len(correction))
+        graphics.shaders.begin_if(budget.get().gt(sf(0.0f32)))
+            let origin = kc_rest(i)
+            let start = kc_incident(i)
+            let end = kc_incident(i.add(su(1u32)))
+            let t = graphics.shaders.begin_for_hint(start, end, std.u32.MAX, .Loop)
+                let j = kc_incident(t)
+                let slack = sf(1.09f32).mul(s3_dist(origin, kc_rest(j))).sub(s3_dist(p, s4_xyz(kc_snap(j))))
+                budget.set(budget.get().min(sf(0.5f32).mul(slack.max(sf(0.0f32)))))
+            graphics.shaders.end_for()
+            kc_put(i, s3_add(p, kc_cap(correction, budget.get())))
+        graphics.shaders.end_if()
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}

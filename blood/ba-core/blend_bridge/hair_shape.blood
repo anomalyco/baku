@@ -1,0 +1,111 @@
+namespace ba_core.blend_bridge.hair_shape
+
+// Cycles chooses the intersection basis per Curves data-block. As in
+// BlenderSync::sync_hair the first curve determines the poly override.
+
+priv fn active_scene(file: ba_blend.Blend) -> Option<ba_blend.Value> from { file } {
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        let cur_old = globs[0u64].ptr("curscene")
+        if cur_old != 0u64 {
+            if file.get(cur_old) is .Some(cur) {
+                return .Some(cur)
+            }
+        }
+    }
+    let scenes = file.ids("SC")
+    if scenes.len() > 0u64 {
+        return file.get(scenes[0u64].old)
+    }
+    return .None
+}
+
+priv fn curve_settings(file: ba_blend.Blend) -> Option<ba_blend.Value> from { file } {
+    match active_scene(file) {
+        .Some(sc) => match ba_core.blend_bridge.light_settings.properties(sc, "cycles_curves") {
+            .Some(prop) => file.get(prop.old),
+            .None => .None
+        },
+        .None => .None
+    }
+}
+
+priv fn poly(cv: ba_blend.Value) -> bool {
+    let attrs = cv.array("geometry.attribute_storage.dna_attributes")
+    let found: Option<ba_blend.Value> = .None
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        let v = attrs[i]
+        if v.string("name") == "curve_type" && v.int("domain") == 4i64 && v.int("data_type") == 1i64 && v.int("storage_type") == 0i64 {
+            found = .Some(v)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(a) = found else {
+        return false
+    }
+    let .Some(data_val) = a.follow("data") else {
+        return false
+    }
+    if data_val.ty != "AttributeArray" || data_val.int("size") <= 0i64 {
+        return false
+    }
+    let .Some(bytes) = data_val.data_bytes("data") else {
+        return false
+    }
+    if bytes.len() == 0u64 {
+        return false
+    }
+    return bytes[0u64] == 1u8
+}
+
+pub fn shape(file: ba_blend.Blend) -> u8 {
+    let settings = curve_settings(file)
+    let num_opt = ba_core.blend_bridge.light_settings.number(settings, "shape")
+    let v: f32 = match num_opt {
+        .Some(x) => x,
+        .None => 0.0f32
+    }
+    std.f32.clamp(v, 0.0f32, 2.0f32).to_u8()
+}
+
+pub fn stage(file: ba_blend.Blend, mut scene: ba_scene_graph.Scene) {
+    let settings = curve_settings(file)
+    let shp: u8 = shape(file)
+    let sub_num = ba_core.blend_bridge.light_settings.number(settings, "subdivisions")
+    let sub_v: f32 = match sub_num {
+        .Some(x) => x,
+        .None => 2.0f32
+    }
+    let subdivisions: u8 = std.f32.clamp(sub_v, 0.0f32, 24.0f32).to_u8()
+    let record: Vec<u8> = Vec.new<u8>()
+    record.push_bytes(b"BAHAIR02")
+    record.push_bytes([shp, subdivisions])
+    let curves: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    let cvs = file.ids("CV")
+    let ci: u64 = 0u64
+    while ci < cvs.len() {
+        curves.insert(cvs[ci].old, poly(cvs[ci]))
+        ci += 1u64
+    }
+    let obs = file.ids("OB")
+    let oi: u64 = 0u64
+    while oi < obs.len() {
+        let object = obs[oi]
+        let name = object.id_name()
+        if !name.is_empty() {
+            let flag_opt = curves.get_cloned(object.ptr("data"))
+            if flag_opt is .Some(flag_val) && flag_val {
+                record.push_u32_le(name.len().to_u32())
+                record.push_str(name)
+            }
+        }
+        oi += 1u64
+    }
+    if record.len() > 10u64 || shp != 0u8 || subdivisions != 2u8 {
+        let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, record.len(), record.view_of())
+        let id16 = ba_core.id_from_slice(hash, 0u64)
+        scene.assets.insert(id16, move record)
+    }
+}

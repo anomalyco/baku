@@ -1,0 +1,794 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.ktx2
+
+/// The 12-byte KTX2 file identifier: AB KTX 20 BB CR LF 1A LF.
+pub const IDENTIFIER: [u8; 12] = [
+    0xABu8, 0x4Bu8, 0x54u8, 0x58u8, 0x20u8, 0x32u8,
+    0x30u8, 0xBBu8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+]
+
+/// ASTC block sizes in VkFormat order, width and height in texels; sixteen
+/// bytes a block.
+priv const ASTC_BLOCKS: [[u64; 2]; 14] = [
+    [4u64, 4u64],
+    [5u64, 4u64],
+    [5u64, 5u64],
+    [6u64, 5u64],
+    [6u64, 6u64],
+    [8u64, 5u64],
+    [8u64, 6u64],
+    [8u64, 8u64],
+    [10u64, 5u64],
+    [10u64, 6u64],
+    [10u64, 8u64],
+    [10u64, 10u64],
+    [12u64, 10u64],
+    [12u64, 12u64],
+]
+
+@derive(Copy, Eq)
+pub struct Header {
+    pub vk_format: u32
+    pub width: u32
+    pub height: u32
+    pub depth: u32
+    pub layers: u32
+    pub faces: u32
+    pub levels: u32
+    pub supercompression: u32
+}
+
+pub fn is_ktx2(bytes: [u8]) -> bool {
+    if bytes.len < 12u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if bytes[i] != IDENTIFIER[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn in_range(v: u32, lo: u32, hi: u32) -> bool {
+    v >= lo && v <= hi
+}
+
+priv fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 {
+        0u64
+    } else {
+        ((a - 1u64) / b) + 1u64
+    }
+}
+
+priv fn next_multiple_of_16(v: u64) -> u64 {
+    let rem: u64 = v % 16u64
+    if rem == 0u64 {
+        v
+    } else {
+        v + (16u64 - rem)
+    }
+}
+
+priv fn le32(bytes: [u8], at: u64) -> Option<u32> {
+    if at > bytes.len {
+        return .None
+    }
+    if bytes.len - at < 4u64 {
+        return .None
+    }
+    let b0: u32 = bytes[at].to_u32()
+    let b1: u32 = bytes[at + 1u64].to_u32()
+    let b2: u32 = bytes[at + 2u64].to_u32()
+    let b3: u32 = bytes[at + 3u64].to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+priv fn le64(bytes: [u8], at: u64) -> Option<u64> {
+    if at > bytes.len {
+        return .None
+    }
+    if bytes.len - at < 8u64 {
+        return .None
+    }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let b: u64 = bytes[at + i].to_u64()
+        v = v | (b << (i * 8u64))
+        i = i + 1u64
+    }
+    .Some(v)
+}
+
+priv fn field_u32(bytes: [u8], at: u64) -> Result<u32, str> {
+    match le32(bytes, at) {
+        .Some(v) => .Ok(v),
+        .None => .Err("truncated KTX2 header"),
+    }
+}
+
+pub fn header(bytes: [u8]) -> Result<Header, str> {
+    if !is_ktx2(bytes) {
+        return .Err("not a KTX2 file")
+    }
+    if bytes.len < 80u64 {
+        return .Err("truncated KTX2 header")
+    }
+    let vk_format: u32 = field_u32(bytes, 12u64)?
+    let width: u32 = field_u32(bytes, 20u64)?
+    let height: u32 = field_u32(bytes, 24u64)?
+    let depth: u32 = field_u32(bytes, 28u64)?
+    let layers: u32 = field_u32(bytes, 32u64)?
+    let faces: u32 = field_u32(bytes, 36u64)?
+    let levels: u32 = field_u32(bytes, 40u64)?
+    let supercompression: u32 = field_u32(bytes, 44u64)?
+    if width == 0u32 {
+        return .Err("KTX2 image has no width")
+    }
+    .Ok(Header {
+        vk_format: vk_format,
+        width: width,
+        height: height,
+        depth: depth,
+        layers: layers,
+        faces: faces,
+        levels: levels,
+        supercompression: supercompression,
+    })
+}
+
+/// GPU bytes of `levels` mip levels from `width` x `height` down (0: the full
+/// chain), in blocks of `block` texels of `bytes` each.
+pub fn level_bytes(
+    width: u32,
+    height: u32,
+    levels: u32,
+    block: (u64, u64),
+    copies: u64,
+    bytes: u64,
+) -> u64 {
+    let (bw, bh) = block
+    let w: u64 = if width > 1u32 { width.to_u64() } else { 1u64 }
+    let h: u64 = if height > 1u32 { height.to_u64() } else { 1u64 }
+    let total: u64 = 0u64
+    let level: u64 = 0u64
+    let levels64: u64 = levels.to_u64()
+    loop {
+        let blocks_w: u64 = div_ceil_u64(w, bw)
+        let blocks_h: u64 = div_ceil_u64(h, bh)
+        let blocks: u64 = std.u64.saturating_mul(blocks_w, blocks_h)
+        let level_size: u64 = std.u64.saturating_mul(blocks, bytes)
+        total = std.u64.saturating_add(total, level_size)
+        level = level + 1u64
+        if (w == 1u64 && h == 1u64) || (levels > 0u32 && level >= levels64) {
+            return std.u64.saturating_mul(total, copies)
+        }
+        let half_w: u64 = w / 2u64
+        w = if half_w < 1u64 { 1u64 } else { half_w }
+        let half_h: u64 = h / 2u64
+        h = if half_h < 1u64 { 1u64 } else { half_h }
+    }
+}
+
+/// Estimated resident GPU bytes: the format's texel size over the stored
+/// levels, layers and faces. Basis Universal counts as BC7 or ASTC 4x4,
+/// and a format not listed as RGBA8.
+pub fn Header.resident_bytes(h: Header) -> u64 {
+    let f: u32 = h.vk_format
+    let bw: u64 = 1u64
+    let bh: u64 = 1u64
+    let bytes: u64 = 4u64
+    if f == 0u32 || in_range(f, 135u32, 138u32) || in_range(f, 141u32, 146u32) || f == 151u32 || f == 152u32 || f == 155u32 || f == 156u32 {
+        bw = 4u64
+        bh = 4u64
+        bytes = 16u64
+    } else if in_range(f, 131u32, 134u32) || f == 139u32 || f == 140u32 || in_range(f, 147u32, 150u32) || f == 153u32 || f == 154u32 {
+        bw = 4u64
+        bh = 4u64
+        bytes = 8u64
+    } else if in_range(f, 157u32, 184u32) {
+        let idx: u64 = (f - 157u32).to_u64() / 2u64
+        bw = ASTC_BLOCKS[idx][0u64]
+        bh = ASTC_BLOCKS[idx][1u64]
+        bytes = 16u64
+    } else if in_range(f, 1000066000u32, 1000066013u32) {
+        let idx: u64 = (f - 1000066000u32).to_u64()
+        bw = ASTC_BLOCKS[idx][0u64]
+        bh = ASTC_BLOCKS[idx][1u64]
+        bytes = 16u64
+    } else if f == 1u32 || in_range(f, 9u32, 15u32) || f == 127u32 {
+        bw = 1u64
+        bh = 1u64
+        bytes = 1u64
+    } else if in_range(f, 2u32, 8u32) || in_range(f, 16u32, 22u32) || in_range(f, 70u32, 76u32) || f == 124u32 {
+        bw = 1u64
+        bh = 1u64
+        bytes = 2u64
+    } else if in_range(f, 23u32, 36u32) {
+        bytes = 3u64
+    } else if in_range(f, 84u32, 90u32) {
+        bytes = 6u64
+    } else if in_range(f, 91u32, 97u32) || in_range(f, 101u32, 103u32) || in_range(f, 110u32, 112u32) {
+        bytes = 8u64
+    } else if in_range(f, 104u32, 106u32) {
+        bytes = 12u64
+    } else if in_range(f, 107u32, 109u32) || in_range(f, 113u32, 115u32) {
+        bytes = 16u64
+    } else if in_range(f, 116u32, 118u32) {
+        bytes = 24u64
+    } else if in_range(f, 119u32, 121u32) {
+        bytes = 32u64
+    } else {
+        bytes = 4u64
+    }
+    let layers: u64 = if h.layers > 1u32 { h.layers.to_u64() } else { 1u64 }
+    let faces: u64 = if h.faces > 1u32 { h.faces.to_u64() } else { 1u64 }
+    let copies: u64 = layers * faces
+    let width: u32 = h.width
+    let height: u32 = if h.height > 1u32 { h.height } else { 1u32 }
+    level_bytes(width, height, h.levels, (bw, bh), copies, bytes)
+}
+
+/// Why a valid KTX2 file was not decoded.
+pub fn undecoded(h: Header) -> Option<str> {
+    if h.supercompression == 1u32 {
+        return .Some("Basis Universal (BasisLZ/ETC1S) needs a transcoder")
+    }
+    if h.supercompression == 3u32 {
+        return .Some("zlib supercompression is not supported")
+    }
+    if h.supercompression != 0u32 && h.supercompression != 2u32 {
+        return .Some("supercompression scheme ${h.supercompression} is not supported")
+    }
+    if h.depth > 1u32 || h.layers > 1u32 || h.faces != 1u32 {
+        return .Some("3D, array and cube textures are not imported")
+    }
+    let f: u32 = h.vk_format
+    if f == 9u32 || f == 15u32 || f == 16u32 || f == 22u32 || f == 23u32 || f == 29u32 || f == 37u32 || f == 43u32 || f == 44u32 || f == 50u32 {
+        return .None
+    }
+    if in_range(f, 131u32, 134u32) || in_range(f, 137u32, 142u32) {
+        return .None
+    }
+    if f == 0u32 {
+        return .Some("Basis Universal (UASTC) needs a transcoder")
+    }
+    .Some("vkFormat ${f} is not a supported uncompressed 8-bit or BCn format")
+}
+
+priv fn channels_for(f: u32) -> u64 {
+    if f == 9u32 || f == 15u32 {
+        1u64
+    } else if f == 16u32 || f == 22u32 {
+        2u64
+    } else if f == 23u32 || f == 29u32 {
+        3u64
+    } else {
+        4u64
+    }
+}
+
+priv fn zstd_level(stored: [u8], expected: u64) -> Result<Vec<u8>, str> {
+    let r = try std.compress.zstd.decompress(stored, expected)
+    match r {
+        .Ok(v) => {
+            if v.len() != expected {
+                return .Err("KTX2 level length does not match its dimensions")
+            }
+            .Ok(v)
+        }
+        .Err(_) => .Err("invalid zstd level"),
+    }
+}
+
+/// The base level as raw RGBA8 pixels (width * height * 4 bytes). The `Err`
+/// names the reason, for a warning.
+pub fn to_rgba8(bytes: [u8]) -> Result<Vec<u8>, str> {
+    let h: Header = header(bytes)?
+    to_rgba8_with_header(h, bytes)
+}
+
+priv fn to_rgba8_with_header(h: Header, bytes: [u8]) -> Result<Vec<u8>, str> {
+    match undecoded(h) {
+        .Some(reason) => return .Err(reason),
+        .None => {}
+    }
+    let width: u32 = h.width
+    let height: u32 = if h.height > 0u32 { h.height } else { 1u32 }
+    let pixels: u64 = width.to_u64() * height.to_u64()
+    let out_len: u64 = match ba_commands.jv.mul_u64(pixels, 4u64) {
+        .Some(v) => v,
+        .None => return .Err("${width}x${height} texels cannot be addressed"),
+    }
+    let offset: u64 = match le64(bytes, 80u64) {
+        .Some(v) => v,
+        .None => return .Err("truncated KTX2 level index"),
+    }
+    let length: u64 = match le64(bytes, 88u64) {
+        .Some(v) => v,
+        .None => return .Err("truncated KTX2 level index"),
+    }
+    let plain: u64 = match le64(bytes, 96u64) {
+        .Some(v) => v,
+        .None => return .Err("truncated KTX2 level index"),
+    }
+    let end: u64 = match ba_commands.jv.add_u64(offset, length) {
+        .Some(v) => v,
+        .None => return .Err("KTX2 level data lies outside the file"),
+    }
+    if end > bytes.len {
+        return .Err("KTX2 level data lies outside the file")
+    }
+    let stored: [u8] = bytes[offset .. end]
+    let is_bcn: bool = in_range(h.vk_format, 131u32, 134u32) || in_range(h.vk_format, 137u32, 142u32)
+    let expected: u64 = if is_bcn {
+        let bx: u64 = div_ceil_u64(width.to_u64(), 4u64)
+        let by: u64 = div_ceil_u64(height.to_u64(), 4u64)
+        let bsz: u64 = if in_range(h.vk_format, 131u32, 134u32) || h.vk_format == 139u32 || h.vk_format == 140u32 {
+            8u64
+        } else {
+            16u64
+        }
+        let blocks: u64 = match ba_commands.jv.mul_u64(bx, by) {
+            .Some(v) => v,
+            .None => return .Err("KTX2 BCn dimensions overflow"),
+        }
+        match ba_commands.jv.mul_u64(blocks, bsz) {
+            .Some(v) => v,
+            .None => return .Err("KTX2 BCn dimensions overflow"),
+        }
+    } else {
+        let channels: u64 = channels_for(h.vk_format)
+        match ba_commands.jv.mul_u64(pixels, channels) {
+            .Some(v) => v,
+            .None => return .Err("${width}x${height} texels cannot be addressed"),
+        }
+    }
+    let level: Vec<u8> = if h.supercompression == 2u32 {
+        if plain != expected {
+            return .Err("KTX2 level length does not match its dimensions")
+        }
+        zstd_level(stored, plain)?
+    } else {
+        let v: Vec<u8> = Vec.with_capacity<u8>(stored.len)
+        let i: u64 = 0u64
+        while i < stored.len {
+            v.push(stored[i])
+            i = i + 1u64
+        }
+        v
+    }
+    if level.len() != expected {
+        return .Err("KTX2 level length does not match its dimensions")
+    }
+    if is_bcn {
+        decode_bcn(h.vk_format, width, height, level.view_of())
+    } else {
+        let channels: u64 = channels_for(h.vk_format)
+        let lv: [u8] = level.view_of()
+        let rgba: Vec<u8> = Vec.with_capacity<u8>(out_len)
+        let swap_rb: bool = h.vk_format == 44u32 || h.vk_format == 50u32
+        let t: u64 = 0u64
+        while t < pixels {
+            let base: u64 = t * channels
+            if channels == 1u64 {
+                let v0: u8 = lv[base]
+                rgba.push(v0)
+                rgba.push(v0)
+                rgba.push(v0)
+                rgba.push(255u8)
+            } else if channels == 2u64 {
+                rgba.push(lv[base])
+                rgba.push(lv[base + 1u64])
+                rgba.push(0u8)
+                rgba.push(255u8)
+            } else if channels == 3u64 {
+                rgba.push(lv[base])
+                rgba.push(lv[base + 1u64])
+                rgba.push(lv[base + 2u64])
+                rgba.push(255u8)
+            } else {
+                let c0: u8 = lv[base]
+                let c1: u8 = lv[base + 1u64]
+                let c2: u8 = lv[base + 2u64]
+                let c3: u8 = lv[base + 3u64]
+                if swap_rb {
+                    rgba.push(c2)
+                    rgba.push(c1)
+                    rgba.push(c0)
+                    rgba.push(c3)
+                } else {
+                    rgba.push(c0)
+                    rgba.push(c1)
+                    rgba.push(c2)
+                    rgba.push(c3)
+                }
+            }
+            t = t + 1u64
+        }
+        .Ok(rgba)
+    }
+}
+
+/// The base level as an RGBA8 PNG. The `Err` names the reason, for a warning.
+pub fn to_png(bytes: [u8]) -> Result<Vec<u8>, str> {
+    let h: Header = header(bytes)?
+    let rgba: Vec<u8> = to_rgba8_with_header(h, bytes)?
+    let width: u32 = h.width
+    let height: u32 = if h.height > 0u32 { h.height } else { 1u32 }
+    let img: ba_commands.codec.img.Rgba8 = ba_commands.codec.img.Rgba8.new(width, height)
+    let view: [u8] = rgba.view_of()
+    let y: u64 = 0u64
+    while y < height.to_u64() {
+        let x: u64 = 0u64
+        while x < width.to_u64() {
+            let at: u64 = (y * width.to_u64() + x) * 4u64
+            let px: [u8; 4] = [view[at], view[at + 1u64], view[at + 2u64], view[at + 3u64]]
+            img.set_px(x.to_u32(), y.to_u32(), px)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    ba_commands.codec.img.encode_png_rgba8(img)
+}
+
+priv fn push_u16_le(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xffu16).to_u8())
+    v.push(((x >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn push_u32_le(mut v: Vec<u8>, x: u32) {
+    let i: u32 = 0u32
+    while i < 4u32 {
+        let b: u8 = ((x >> (i * 8u32)) & 0xffu32).to_u8()
+        v.push(b)
+        i = i + 1u32
+    }
+}
+
+priv fn push_u64_le(mut v: Vec<u8>, x: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let b: u8 = ((x >> (i * 8u64)) & 0xffu64).to_u8()
+        v.push(b)
+        i = i + 1u64
+    }
+}
+
+/// Encode an RGBA8 image into a valid KTX2 v2 container (uncompressed single-level
+/// VK_FORMAT_R8G8B8A8_SRGB when `srgb` is true or VK_FORMAT_R8G8B8A8_UNORM otherwise).
+pub fn from_rgba8(width: u32, height: u32, rgba: [u8], srgb: bool) -> Vec<u8> {
+    let vk_format: u32 = if srgb { 43u32 } else { 37u32 }
+    let dfd: Vec<u8> = Vec.with_capacity<u8>(92u64)
+    push_u32_le(mut dfd, 92u32)
+    push_u32_le(mut dfd, 0u32)
+    push_u32_le(mut dfd, 2u32 | (88u32 << 16u32))
+    let transfer: u8 = if srgb { 2u8 } else { 1u8 }
+    dfd.push(1u8)
+    dfd.push(1u8)
+    dfd.push(transfer)
+    dfd.push(0u8)
+    dfd.push(0u8)
+    dfd.push(0u8)
+    dfd.push(0u8)
+    dfd.push(0u8)
+    dfd.push(4u8)
+    dfd.push(0u8)
+    dfd.push(0u8)
+    dfd.push(0u8)
+    dfd.push(0u8)
+    dfd.push(0u8)
+    dfd.push(0u8)
+    dfd.push(0u8)
+    let chans: [u8; 4] = [0u8, 1u8, 2u8, 15u8]
+    let bit_offsets: [u16; 4] = [0u16, 8u16, 16u16, 24u16]
+    let s: u64 = 0u64
+    while s < 4u64 {
+        push_u16_le(mut dfd, bit_offsets[s])
+        dfd.push(7u8)
+        dfd.push(chans[s])
+        dfd.push(0u8)
+        dfd.push(0u8)
+        dfd.push(0u8)
+        dfd.push(0u8)
+        push_u32_le(mut dfd, 0u32)
+        push_u32_le(mut dfd, 255u32)
+        s = s + 1u64
+    }
+    let dfd_offset: u32 = 104u32
+    let dfd_length: u32 = dfd.len().to_u32()
+    let dfd_end: u64 = dfd_offset.to_u64() + dfd_length.to_u64()
+    let level_offset: u64 = next_multiple_of_16(dfd_end)
+    let level_len: u64 = rgba.len
+    let out: Vec<u8> = Vec.with_capacity<u8>(level_offset + level_len)
+    let k: u64 = 0u64
+    while k < 12u64 {
+        out.push(IDENTIFIER[k])
+        k = k + 1u64
+    }
+    push_u32_le(mut out, vk_format)
+    push_u32_le(mut out, 1u32)
+    push_u32_le(mut out, width)
+    push_u32_le(mut out, height)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 1u32)
+    push_u32_le(mut out, 1u32)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, dfd_offset)
+    push_u32_le(mut out, dfd_length)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, 0u32)
+    push_u64_le(mut out, 0u64)
+    push_u64_le(mut out, 0u64)
+    push_u64_le(mut out, level_offset)
+    push_u64_le(mut out, level_len)
+    push_u64_le(mut out, level_len)
+    let dv: [u8] = dfd.view_of()
+    let d: u64 = 0u64
+    while d < dv.len {
+        out.push(dv[d])
+        d = d + 1u64
+    }
+    while out.len() < level_offset {
+        out.push(0u8)
+    }
+    let r: u64 = 0u64
+    while r < rgba.len {
+        out.push(rgba[r])
+        r = r + 1u64
+    }
+    out
+}
+
+priv fn decode_rgb565(c: u16) -> [u8; 3] {
+    let r: u16 = (c >> 11u16) & 0x1fu16
+    let g: u16 = (c >> 5u16) & 0x3fu16
+    let b: u16 = c & 0x1fu16
+    let r8: u8 = ((r << 3u16) | (r >> 2u16)).to_u8()
+    let g8: u8 = ((g << 2u16) | (g >> 4u16)).to_u8()
+    let b8: u8 = ((b << 3u16) | (b >> 2u16)).to_u8()
+    [r8, g8, b8]
+}
+
+priv fn decode_bc1_block(block: [u8], punchthrough: bool) -> [[u8; 4]; 16] {
+    let c0: u16 = block[0u64].to_u16() | (block[1u64].to_u16() << 8u16)
+    let c1: u16 = block[2u64].to_u16() | (block[3u64].to_u16() << 8u16)
+    let bits: u32 = block[4u64].to_u32()
+        | (block[5u64].to_u32() << 8u32)
+        | (block[6u64].to_u32() << 16u32)
+        | (block[7u64].to_u32() << 24u32)
+    let rgb0: [u8; 3] = decode_rgb565(c0)
+    let rgb1: [u8; 3] = decode_rgb565(c1)
+    let pal: [[u8; 4]; 4] = [[0u8; 4]; 4]
+    pal[0u64] = [rgb0[0u64], rgb0[1u64], rgb0[2u64], 255u8]
+    pal[1u64] = [rgb1[0u64], rgb1[1u64], rgb1[2u64], 255u8]
+    if c0 > c1 || !punchthrough {
+        let i: u64 = 0u64
+        while i < 3u64 {
+            let a: u16 = rgb0[i].to_u16()
+            let b: u16 = rgb1[i].to_u16()
+            pal[2u64][i] = ((2u16 * a + b + 1u16) / 3u16).to_u8()
+            pal[3u64][i] = ((a + 2u16 * b + 1u16) / 3u16).to_u8()
+            i = i + 1u64
+        }
+        pal[2u64][3u64] = 255u8
+        pal[3u64][3u64] = 255u8
+    } else {
+        let i: u64 = 0u64
+        while i < 3u64 {
+            let a: u16 = rgb0[i].to_u16()
+            let b: u16 = rgb1[i].to_u16()
+            pal[2u64][i] = ((a + b) / 2u16).to_u8()
+            i = i + 1u64
+        }
+        pal[2u64][3u64] = 255u8
+        pal[3u64] = [0u8, 0u8, 0u8, 0u8]
+    }
+    let out: [[u8; 4]; 16] = [[0u8; 4]; 16]
+    let k: u64 = 0u64
+    while k < 16u64 {
+        let idx: u32 = (bits >> (2u32 * k.to_u32())) & 3u32
+        out[k] = pal[idx.to_u64()]
+        k = k + 1u64
+    }
+    out
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn signed_byte(b: u8) -> i32 {
+    if b >= 128u8 {
+        b.to_i32() - 256i32
+    } else {
+        b.to_i32()
+    }
+}
+
+priv fn bc4_signed_to_u8(v: i32) -> u8 {
+    let c: i32 = clamp_i32(v, -127i32, 127i32)
+    let scaled: i32 = ((c + 127i32) * 255i32) / 254i32
+    scaled.to_u8()
+}
+
+priv fn decode_bc4_block(block: [u8], signed: bool) -> [u8; 16] {
+    let pal: [u8; 8] = [0u8; 8]
+    if signed {
+        let a0: i32 = signed_byte(block[0u64])
+        let a1: i32 = signed_byte(block[1u64])
+        pal[0u64] = bc4_signed_to_u8(a0)
+        pal[1u64] = bc4_signed_to_u8(a1)
+        if a0 > a1 {
+            let k: i32 = 1i32
+            while k < 7i32 {
+                let num: i32 = (7i32 - k) * a0 + k * a1
+                pal[(k + 1i32).to_u64()] = bc4_signed_to_u8(num / 7i32)
+                k = k + 1i32
+            }
+        } else {
+            let k: i32 = 1i32
+            while k < 5i32 {
+                let num: i32 = (5i32 - k) * a0 + k * a1
+                pal[(k + 1i32).to_u64()] = bc4_signed_to_u8(num / 5i32)
+                k = k + 1i32
+            }
+            pal[6u64] = 0u8
+            pal[7u64] = 255u8
+        }
+    } else {
+        let a0: u16 = block[0u64].to_u16()
+        let a1: u16 = block[1u64].to_u16()
+        pal[0u64] = block[0u64]
+        pal[1u64] = block[1u64]
+        if a0 > a1 {
+            let k: u16 = 1u16
+            while k < 7u16 {
+                let num: u16 = (7u16 - k) * a0 + k * a1 + 3u16
+                pal[(k + 1u16).to_u64()] = (num / 7u16).to_u8()
+                k = k + 1u16
+            }
+        } else {
+            let k: u16 = 1u16
+            while k < 5u16 {
+                let num: u16 = (5u16 - k) * a0 + k * a1 + 2u16
+                pal[(k + 1u16).to_u64()] = (num / 5u16).to_u8()
+                k = k + 1u16
+            }
+            pal[6u64] = 0u8
+            pal[7u64] = 255u8
+        }
+    }
+    let idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 6u64 {
+        idx = idx | (block[2u64 + i].to_u64() << (i * 8u64))
+        i = i + 1u64
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let j: u64 = 0u64
+    while j < 16u64 {
+        let pi: u64 = (idx >> (3u64 * j)) & 7u64
+        out[j] = pal[pi]
+        j = j + 1u64
+    }
+    out
+}
+
+priv fn decode_bcn(vk_format: u32, width: u32, height: u32, level: [u8]) -> Result<Vec<u8>, str> {
+    let bx: u64 = div_ceil_u64(width.to_u64(), 4u64)
+    let by: u64 = div_ceil_u64(height.to_u64(), 4u64)
+    let is_eight: bool = in_range(vk_format, 131u32, 134u32) || vk_format == 139u32 || vk_format == 140u32
+    let is_sixteen: bool = vk_format == 137u32 || vk_format == 138u32 || vk_format == 141u32 || vk_format == 142u32
+    let block_bytes: u64 = if is_eight {
+        8u64
+    } else if is_sixteen {
+        16u64
+    } else {
+        return .Err("unsupported BCn vkFormat ${vk_format}")
+    }
+    let nblocks: u64 = match ba_commands.jv.mul_u64(bx, by) {
+        .Some(v) => v,
+        .None => return .Err("KTX2 BCn dimensions overflow"),
+    }
+    let expected: u64 = match ba_commands.jv.mul_u64(nblocks, block_bytes) {
+        .Some(v) => v,
+        .None => return .Err("KTX2 BCn dimensions overflow"),
+    }
+    if level.len < expected {
+        return .Err("KTX2 BCn level length does not match its dimensions")
+    }
+    let texel_count: u64 = width.to_u64() * height.to_u64()
+    let out_len: u64 = match ba_commands.jv.mul_u64(texel_count, 4u64) {
+        .Some(v) => v,
+        .None => return .Err("KTX2 BCn dimensions overflow"),
+    }
+    let rgba: Vec<u8> = Vec.filled<u8>(out_len, 0u8)
+    let ty: u64 = 0u64
+    while ty < by {
+        let tx: u64 = 0u64
+        while tx < bx {
+            let start: u64 = (ty * bx + tx) * block_bytes
+            let block: [u8] = level[start .. start + block_bytes]
+            let texels: [[u8; 4]; 16] = if vk_format == 131u32 || vk_format == 132u32 {
+                decode_bc1_block(block, false)
+            } else if vk_format == 133u32 || vk_format == 134u32 {
+                decode_bc1_block(block, true)
+            } else if vk_format == 137u32 || vk_format == 138u32 {
+                let alpha: [u8; 16] = decode_bc4_block(block[0u64 .. 8u64], false)
+                let rgb: [[u8; 4]; 16] = decode_bc1_block(block[8u64 .. 16u64], false)
+                let i: u64 = 0u64
+                while i < 16u64 {
+                    let p: [u8; 4] = rgb[i]
+                    rgb[i] = [p[0u64], p[1u64], p[2u64], alpha[i]]
+                    i = i + 1u64
+                }
+                rgb
+            } else if vk_format == 139u32 || vk_format == 140u32 {
+                let r: [u8; 16] = decode_bc4_block(block, vk_format == 140u32)
+                let t: [[u8; 4]; 16] = [[0u8; 4]; 16]
+                let i: u64 = 0u64
+                while i < 16u64 {
+                    t[i] = [r[i], r[i], r[i], 255u8]
+                    i = i + 1u64
+                }
+                t
+            } else if vk_format == 141u32 || vk_format == 142u32 {
+                let sg: bool = vk_format == 142u32
+                let r: [u8; 16] = decode_bc4_block(block[0u64 .. 8u64], sg)
+                let g: [u8; 16] = decode_bc4_block(block[8u64 .. 16u64], sg)
+                let t: [[u8; 4]; 16] = [[0u8; 4]; 16]
+                let i: u64 = 0u64
+                while i < 16u64 {
+                    let nx: f64 = r[i].to_f64() / 127.5 - 1.0
+                    let ny: f64 = g[i].to_f64() / 127.5 - 1.0
+                    let nz_sq: f64 = 1.0 - nx * nx - ny * ny
+                    let nz_raw: f64 = if nz_sq > 0.0 { nz_sq } else { 0.0 }
+                    let nz: f64 = std.f64.sqrt(nz_raw)
+                    let enc: f64 = std.f64.clamp(nz * 0.5 + 0.5, 0.0, 1.0)
+                    let b200: f64 = std.f64.round(enc * 255.0)
+                    let b8: u8 = b200.to_u8()
+                    t[i] = [r[i], g[i], b8, 255u8]
+                    i = i + 1u64
+                }
+                t
+            } else {
+                [[0u8; 4]; 16]
+            }
+            let py: u64 = 0u64
+            while py < 4u64 {
+                let y: u64 = ty * 4u64 + py
+                if y < height.to_u64() {
+                    let px: u64 = 0u64
+                    while px < 4u64 {
+                        let x: u64 = tx * 4u64 + px
+                        if x < width.to_u64() {
+                            let dst: u64 = (y * width.to_u64() + x) * 4u64
+                            let tp: [u8; 4] = texels[py * 4u64 + px]
+                            rgba[dst] = tp[0u64]
+                            rgba[dst + 1u64] = tp[1u64]
+                            rgba[dst + 2u64] = tp[2u64]
+                            rgba[dst + 3u64] = tp[3u64]
+                        }
+                        px = px + 1u64
+                    }
+                }
+                py = py + 1u64
+            }
+            tx = tx + 1u64
+        }
+        ty = ty + 1u64
+    }
+    .Ok(rgba)
+}

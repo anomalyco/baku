@@ -1,0 +1,1614 @@
+// SPDX-License-Identifier: MIT
+// Topology-bound edits, decals handled below, hair curves, instance clouds and native point
+// clouds over the unified pure-Blood SceneState model.
+// Port of crates/ba-ffi/src/objects.rs + engine/curve_ops.rs + engine/pointcloud_ops.rs.
+namespace ba_ffi
+
+priv const objects_SURFACE_UV: str = "surface_uv_coordinate"
+
+// ---- Small shared helpers ----
+
+priv fn objects_bytes_of_str(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn objects_all_finite(vals: [f32]) -> bool {
+    for i in 0u64..vals.len() {
+        if !std.f32.is_finite(vals[i]) { return false }
+    }
+    true
+}
+
+priv fn objects_all_finite_nonneg(vals: [f32]) -> bool {
+    for i in 0u64..vals.len() {
+        if !std.f32.is_finite(vals[i]) || vals[i] < 0.0f32 { return false }
+    }
+    true
+}
+
+priv fn objects_finite_vec3_list(vals: [[f32; 3]]) -> bool {
+    for i in 0u64..vals.len() {
+        let p = vals[i]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn objects_finite_vec2_list(vals: [[f32; 2]]) -> bool {
+    for i in 0u64..vals.len() {
+        let p = vals[i]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) { return false }
+    }
+    true
+}
+
+priv fn objects_read_vec2_slice(addr: u64, count: u64) -> Vec<[f32; 2]> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 8u64, 4u64)?
+    let out = Vec.with_capacity<[f32; 2]>(count)
+    for i in 0u64..count {
+        let base = addr + i * 8u64
+        out.push([raw_read_f32(base), raw_read_f32(base + 4u64)])
+    }
+    out
+}
+
+priv fn objects_read_vec3_slice(addr: u64, count: u64) -> Vec<[f32; 3]> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 12u64, 4u64)?
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0u64..count {
+        let base = addr + i * 12u64
+        out.push([raw_read_f32(base), raw_read_f32(base + 4u64), raw_read_f32(base + 8u64)])
+    }
+    out
+}
+
+priv fn objects_read_u32_pairs(addr: u64, pair_count: u64) -> Vec<[u32; 2]> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, pair_count, 8u64, 4u64)?
+    let out = Vec.with_capacity<[u32; 2]>(pair_count)
+    for i in 0u64..pair_count {
+        let base = addr + i * 8u64
+        out.push([raw_read_u32(base), raw_read_u32(base + 4u64)])
+    }
+    out
+}
+
+priv fn objects_flat_to_vec3(flat: Vec<f32>, count: u64) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(count)
+    for i in 0u64..count {
+        let base = i * 3u64
+        out.push([flat[base], flat[base + 1u64], flat[base + 2u64]])
+    }
+    out
+}
+
+priv fn objects_flat_to_affine(flat: Vec<f32>, count: u64) -> Vec<[f32; 12]> {
+    let out = Vec.with_capacity<[f32; 12]>(count)
+    for i in 0u64..count {
+        let base = i * 12u64
+        out.push([
+            flat[base],
+            flat[base + 1u64],
+            flat[base + 2u64],
+            flat[base + 3u64],
+            flat[base + 4u64],
+            flat[base + 5u64],
+            flat[base + 6u64],
+            flat[base + 7u64],
+            flat[base + 8u64],
+            flat[base + 9u64],
+            flat[base + 10u64],
+            flat[base + 11u64],
+        ])
+    }
+    out
+}
+
+// ---- Names, materials and object/data resolution ----
+
+priv fn objects_obj_removed(o: SceneObject) -> bool {
+    match o.idprops.get_cloned("baku_removed") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+priv fn objects_name_used(s: SceneState, name: str) -> bool {
+    for i in 0u64..s.objects.len() {
+        let o = s.objects[i]
+        if objects_obj_removed(o) { continue }
+        if o.hidden_viewport && o.hidden_render { continue }
+        if o.name == name { return true }
+    }
+    false
+}
+
+priv fn objects_valid_new_name(s: SceneState, requested: str) -> str fails { FfiError } {
+    if !s.is_engine {
+        if requested == "Camera" || requested == "Light" {
+            fail err_invalid("invalid or duplicate mesh name")
+        }
+        if objects_name_used(s, requested) {
+            fail err_invalid("invalid or duplicate mesh name")
+        }
+        return requested.clone()
+    }
+    if !objects_name_used(s, requested) { return requested.clone() }
+    let n: u32 = 1u32
+    while true {
+        let cand = format_suffix_3(requested, n)
+        if !objects_name_used(s, cand) { return cand }
+        n += 1u32
+    }
+    requested.clone()
+}
+
+priv fn objects_material_id(s: SceneState, mat: u32) -> u32 fails { FfiError } {
+    if s.find_material_idx(mat) is .Some(_) { return mat }
+    if mat.to_u64() < s.materials.len() {
+        return s.materials[mat.to_u64()].id
+    }
+    fail err_invalid("material index")
+}
+
+priv fn objects_object_index(s: SceneState, id: u32) -> Option<u64> {
+    if s.find_object_idx(id) is .Some(oi) { return .Some(oi) }
+    for i in 0u64..s.objects.len() {
+        if s.objects[i].data_id is .Some(did) {
+            if did == id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn objects_curve_index(s: SceneState, id: u32) -> Option<u64> {
+    if s.find_object_idx(id) is .Some(oi) {
+        let kind = s.objects[oi].kind
+        if kind == BA_OBJ_CURVE || kind == BA_OBJ_CURVES {
+            if s.objects[oi].data_id is .Some(did) {
+                return s.find_curve_idx(did)
+            }
+        }
+        return .None
+    }
+    s.find_curve_idx(id)
+}
+
+priv fn objects_pointcloud_pair(s: SceneState, id: u32) -> (u64, u64) fails { FfiError } {
+    let .Some(oi) = objects_object_index(s, id) else {
+        fail err_invalid("unknown object id $id")
+    }
+    if s.objects[oi].kind != BA_OBJ_POINTCLOUD {
+        fail err_invalid("object $id is not a point cloud object")
+    }
+    let .Some(did) = s.objects[oi].data_id else {
+        fail err_invalid("object $id has no point cloud data")
+    }
+    let .Some(pi) = s.find_pointcloud_idx(did) else {
+        fail err_invalid("object $id is not a point cloud object")
+    }
+    (oi, pi)
+}
+
+priv fn objects_pc_is_instance_cloud(pc: PointCloudData) -> bool {
+    if pc.instance_proto is .Some(p) {
+        if !p.is_empty() { return true }
+    }
+    match pc.idprops.get_view(INSTANCE_PROTO_PROP) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn objects_pc_point_count(pc: PointCloudData) -> u64 {
+    if !pc.instance_transforms.is_empty() { return pc.instance_transforms.len() }
+    pc.positions.len()
+}
+
+// ---- Geometry helpers ----
+
+priv fn objects_signum32(v: f32) -> f32 {
+    if std.f32.is_nan(v) { return v }
+    if (std.f32.to_bits(v) & 0x80000000u32) != 0u32 {
+        -1.0f32
+    } else {
+        1.0f32
+    }
+}
+
+priv fn objects_any_orthonormal(v: Vec3) -> Vec3 {
+    let sign = objects_signum32(v.z)
+    let a = -1.0f32 / (sign + v.z)
+    let b = v.x * v.y * a
+    Vec3.new(b, sign + v.y * v.y * a, -v.y)
+}
+
+priv fn objects_canon_pair(a: u32, b: u32) -> [u32; 2] {
+    if a < b { [a, b] } else { [b, a] }
+}
+
+priv fn objects_pair_contains(pairs: [[u32; 2]], key: [u32; 2]) -> bool {
+    for i in 0u64..pairs.len() {
+        if pairs[i][0u64] == key[0u64] && pairs[i][1u64] == key[1u64] { return true }
+    }
+    false
+}
+
+priv fn objects_push_pair_unique(mut pairs: Vec<[u32; 2]>, key: [u32; 2]) {
+    if objects_pair_contains(pairs.view_of(), key) { return }
+    pairs.push(key)
+}
+
+priv fn objects_derived_edges(mesh: MeshData) -> Vec<[u32; 2]> {
+    if !mesh.edges.is_empty() {
+        let out = Vec.with_capacity<[u32; 2]>(mesh.edges.len())
+        for i in 0u64..mesh.edges.len() {
+            out.push([mesh.edges[i][0u64].to_u32(), mesh.edges[i][1u64].to_u32()])
+        }
+        return out
+    }
+    let out = Vec.new<[u32; 2]>()
+    if mesh.face_offsets.len() >= 2u64 && mesh.corner_verts.len() > 0u64 {
+        let face_count = mesh.face_offsets.len() - 1u64
+        for f in 0u64..face_count {
+            let start = mesh.face_offsets[f].to_u64()
+            let end = mesh.face_offsets[f + 1u64].to_u64()
+            if end > mesh.corner_verts.len() || end <= start { continue }
+            let m = end - start
+            for k in 0u64..m {
+                let a = mesh.corner_verts[start + k]
+                let b = mesh.corner_verts[start + ((k + 1u64) % m)]
+                if a != b { objects_push_pair_unique(mut out, objects_canon_pair(a, b)) }
+            }
+        }
+    } else {
+        if (mesh.indices.len() % 3u64) != 0u64 { return out }
+        let face_count = mesh.indices.len() / 3u64
+        for f in 0u64..face_count {
+            let base = f * 3u64
+            let a = mesh.indices[base]
+            let b = mesh.indices[base + 1u64]
+            let c = mesh.indices[base + 2u64]
+            if a != b { objects_push_pair_unique(mut out, objects_canon_pair(a, b)) }
+            if b != c { objects_push_pair_unique(mut out, objects_canon_pair(b, c)) }
+            if c != a { objects_push_pair_unique(mut out, objects_canon_pair(c, a)) }
+        }
+    }
+    out.sort_by { x, y =>
+        if x[0u64] < y[0u64] {
+            .Less
+        } else if x[0u64] > y[0u64] {
+            .Greater
+        } else if x[1u64] < y[1u64] {
+            .Less
+        } else if x[1u64] > y[1u64] {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+priv fn objects_mesh_edge_count(mesh: MeshData) -> u64 {
+    if !mesh.edges.is_empty() { return mesh.edges.len() }
+    objects_derived_edges(mesh).len()
+}
+
+priv fn objects_ribbon(points: [[f32; 3]], radii: [f32], offsets: [u32]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(points.len() * 2u64)
+    if offsets.len() < 2u64 { return out }
+    let spans = offsets.len() - 1u64
+    for wi in 0u64..spans {
+        let start = offsets[wi].to_u64()
+        let end = offsets[wi + 1u64].to_u64()
+        if end > points.len() || start > end { continue }
+        for i in start..end {
+            let p = Vec3.from_arr(points[i])
+            let next_i = if i + 1u64 < end { i + 1u64 } else { end - 1u64 }
+            let prev_i = if i > start { i - 1u64 } else { start }
+            let next = Vec3.from_arr(points[next_i])
+            let prev = Vec3.from_arr(points[prev_i])
+            let dir = next.sub(prev).try_normalize() ?? Vec3.unit_z()
+            let side = objects_any_orthonormal(dir).scale(radii[i])
+            out.push(p.sub(side).to_arr())
+            out.push(p.add(side).to_arr())
+        }
+    }
+    out
+}
+
+// ---- Decal projection ----
+
+priv fn objects_face_point(positions: [[f32; 3]], indices: [u32], face: u64, corner: u64) -> Vec3 fails { FfiError } {
+    let vi = indices[face * 3u64 + corner].to_u64()
+    if vi >= positions.len() { fail err_invalid("decal face index") }
+    Vec3.from_arr(positions[vi])
+}
+
+priv fn objects_face_normal(positions: [[f32; 3]], indices: [u32], face: u64) -> Vec3 fails { FfiError } {
+    let p0 = objects_face_point(positions, indices, face, 0u64)?
+    let p1 = objects_face_point(positions, indices, face, 1u64)?
+    let p2 = objects_face_point(positions, indices, face, 2u64)?
+    let c = p1.sub(p0).cross(p2.sub(p0))
+    match c.try_normalize() {
+        .Some(v) => v,
+        .None => Vec3.zero(),
+    }
+}
+
+priv fn objects_project_decal(
+    positions: [[f32; 3]],
+    indices: [u32],
+    c: BaDecal,
+    aspect: f32,
+) -> (Vec<[f32; 3]>, Vec<u32>, Vec<[f32; 2]>) fails { FfiError } {
+    if !std.f32.is_finite(c.at_u)
+        || !std.f32.is_finite(c.at_v)
+        || !std.f32.is_finite(c.size_x)
+        || !std.f32.is_finite(c.size_y)
+        || !std.f32.is_finite(c.rotation)
+        || c.size_x < 0.0f32
+        || c.size_y < 0.0f32
+        || std.f32.max(c.size_x, c.size_y) == 0.0f32 {
+        fail err_invalid("decal placement")
+    }
+    if (indices.len() % 3u64) != 0u64 { fail err_invalid("decal face index") }
+    let face_count = indices.len() / 3u64
+    let n: Vec3 = if c.face == 0u32 {
+        Vec3.new(0.0f32, -1.0f32, 0.0f32)
+    } else if c.face == 1u32 {
+        Vec3.new(0.0f32, 1.0f32, 0.0f32)
+    } else if c.face == 2u32 {
+        Vec3.new(-1.0f32, 0.0f32, 0.0f32)
+    } else if c.face == 3u32 {
+        Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    } else if c.face == 4u32 {
+        Vec3.new(0.0f32, 0.0f32, 1.0f32)
+    } else if c.face == 5u32 {
+        Vec3.new(0.0f32, 0.0f32, -1.0f32)
+    } else {
+        let fi = c.face.to_u64() - 6u64
+        if fi >= face_count { fail err_invalid("decal face index") }
+        objects_face_normal(positions, indices, fi)?
+    }
+    if n.x == 0.0f32 && n.y == 0.0f32 && n.z == 0.0f32 {
+        fail err_invalid("degenerate face")
+    }
+    let base_u = if std.f32.abs(n.z) > 0.9999f32 {
+        Vec3.unit_y()
+    } else {
+        Vec3.unit_z()
+    }
+    let u = base_u.cross(n).normalize_or(Vec3.unit_x())
+    let v = n.cross(u)
+    let faces = Vec.new<u64>()
+    if c.face >= 6u32 {
+        faces.push(c.face.to_u64() - 6u64)
+    } else {
+        for f in 0u64..face_count {
+            let fn0 = objects_face_normal(positions, indices, f)?
+            if fn0.dot(n) > 0.0001f32 { faces.push(f) }
+        }
+    }
+    if faces.is_empty() { fail err_invalid("no faces toward projector") }
+    let lo = [std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for fi_idx in 0u64..faces.len() {
+        let f = faces[fi_idx]
+        for k in 0u64..3u64 {
+            let p = objects_face_point(positions, indices, f, k)?
+            let x = p.dot(u)
+            let y = p.dot(v)
+            if x < lo[0u64] { lo[0u64] = x }
+            if y < lo[1u64] { lo[1u64] = y }
+            if x > hi[0u64] { hi[0u64] = x }
+            if y > hi[1u64] { hi[1u64] = y }
+        }
+    }
+    let center_x = lo[0u64] + (hi[0u64] - lo[0u64]) * c.at_u
+    let center_y = lo[1u64] + (hi[1u64] - lo[1u64]) * c.at_v
+    let width: f32 = if c.size_x == 0.0f32 {
+        c.size_y * aspect
+    } else if c.size_y == 0.0f32 {
+        c.size_x
+    } else {
+        std.f32.min(c.size_x, c.size_y * aspect)
+    }
+    let size_w = width
+    let size_h = width / aspect
+    if !std.f32.is_finite(size_w)
+        || !std.f32.is_finite(size_h)
+        || !std.f32.is_finite(center_x)
+        || !std.f32.is_finite(center_y)
+        || std.f32.min(size_w, size_h) <= 0.0f32 {
+        fail err_invalid("decal size or center")
+    }
+    let extent = std.f32.max(hi[0u64] - lo[0u64], hi[1u64] - lo[1u64])
+    let offset = n.scale(extent * 0.00002f32)
+    let cos_r = std.f32.cos(-c.rotation)
+    let sin_r = std.f32.sin(-c.rotation)
+    let out_pos = Vec.new<[f32; 3]>()
+    let out_idx = Vec.new<u32>()
+    let out_uv = Vec.new<[f32; 2]>()
+    for fi_idx in 0u64..faces.len() {
+        let f = faces[fi_idx]
+        if out_pos.len() + 3u64 > I32_MAX_U64 { fail err_invalid("decal projection overflow") }
+        let base = out_pos.len().to_u32()
+        for k in 0u64..3u64 {
+            let p = objects_face_point(positions, indices, f, k)?
+            let px = p.dot(u) - center_x
+            let py = p.dot(v) - center_y
+            let rx = cos_r * px - sin_r * py
+            let ry = sin_r * px + cos_r * py
+            let uu = rx / size_w + 0.5f32
+            let vv = ry / size_h + 0.5f32
+            if !std.f32.is_finite(uu) || !std.f32.is_finite(vv) {
+                fail err_invalid("decal projection overflow")
+            }
+            out_uv.push([uu, vv])
+            out_pos.push(p.add(offset).to_arr())
+        }
+        out_idx.push(base)
+        out_idx.push(base + 1u32)
+        out_idx.push(base + 2u32)
+    }
+    (out_pos, out_idx, out_uv)
+}
+
+priv fn objects_val_f32(v: f32) -> ShaderVal {
+    ShaderVal.F32 { v: v }
+}
+
+priv fn objects_val_vec3(v: [f32; 3]) -> ShaderVal {
+    ShaderVal.Vec3 { v: v }
+}
+
+priv fn objects_val_str(v: str) -> ShaderVal {
+    ShaderVal.Str { v: v.clone() }
+}
+
+priv fn objects_graph_node_index(g: MaterialGraph, id: u32) -> Option<u64> {
+    for i in 0u64..g.nodes.len() {
+        if g.nodes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn objects_graph_link(mut g: MaterialGraph, src: u32, output: str, dst: u32, input: str) {
+    if objects_graph_node_index(g, dst) is .Some(idx) {
+        let _ = g.nodes[idx].params.remove(input.clone())
+    }
+    let next = Vec.with_capacity<ShaderLink>(g.links.len() + 1u64)
+    for i in 0u64..g.links.len() {
+        let l = g.links[i].clone()
+        if !(l.dst_node == dst && l.dst_input == input) {
+            next.push(l)
+        }
+    }
+    next.push(ShaderLink {
+        src_node: src,
+        src_output: output.clone(),
+        dst_node: dst,
+        dst_input: input.clone(),
+    })
+    g.links = next
+}
+
+priv fn objects_decal_inner(
+    mut st: SceneState,
+    target: u32,
+    path: str,
+    c: BaDecal,
+    move img: ImageData,
+) -> u32 fails { FfiError } {
+    let (toi, tmi) = st.resolve_mesh_obj(target)?
+    if img.width == 0u32 || img.height == 0u32 {
+        fail err_engine("invalid image dimensions")
+    }
+    let aspect = img.width.to_f32() / img.height.to_f32()
+    if !std.f32.is_finite(aspect) || aspect <= 0.0f32 {
+        fail err_engine("invalid image dimensions")
+    }
+    let tmesh = st.meshes[tmi].clone()
+    let projected = objects_project_decal(tmesh.positions.view_of(), tmesh.indices.view_of(), c, aspect)?
+    let out_pos = projected.0
+    let out_idx = projected.1
+    let out_uv = projected.2
+    let target_obj_id = st.objects[toi].id
+    let old_len = st.materials.len()
+    let mat_index = if old_len < 1u64 { 1u64 } else { old_len }
+    let base_name = "Decal.$target.$mat_index"
+    let mesh_name = objects_valid_new_name(st, base_name)?
+    if st.materials.is_empty() {
+        let fb_id = st.alloc_mat_id()?
+        let fb = MaterialData.new(fb_id, "Material")
+        st.materials.push(fb)
+    }
+    let mat_id = st.alloc_mat_id()?
+    let image_id = st.alloc_img_id()?
+    img.id = image_id
+    if img.name.is_empty() {
+        match path_file_stem(path) {
+            .Some(stem) => {
+                img.name = stem.clone()
+            },
+            .None => {
+                img.name = path.clone()
+            },
+        }
+    }
+    img.source_path = Option<str>.Some(path.clone())
+    img.color_space = "sRGB"
+    img.alpha_mode = "auto"
+    st.images.push(img)
+    let mat = MaterialData.new(mat_id, mesh_name.clone())
+    mat.base_color = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    mat.metallic = 0.0f32
+    mat.roughness = 0.5f32
+    mat.ior = 1.45f32
+    mat.specular = 0.5f32
+    mat.alpha = 1.0f32
+    mat.users = 1u32
+    let g = MaterialGraph.new()
+    let pp = Map.new<str, ShaderVal>()
+    pp.insert("base_color", objects_val_vec3([1.0f32, 1.0f32, 1.0f32]))
+    pp.insert("metallic", objects_val_f32(0.0f32))
+    pp.insert("roughness", objects_val_f32(0.5f32))
+    pp.insert("ior", objects_val_f32(1.45f32))
+    pp.insert("alpha", objects_val_f32(1.0f32))
+    pp.insert("emission_color", objects_val_vec3([0.0f32, 0.0f32, 0.0f32]))
+    pp.insert("emission_strength", objects_val_f32(0.0f32))
+    pp.insert("transmission", objects_val_f32(0.0f32))
+    pp.insert("coat", objects_val_f32(0.0f32))
+    pp.insert("specular_ior_level", objects_val_f32(0.5f32))
+    g.nodes.push(ShaderNode {
+        id: 1u32,
+        node_type: "principled_bsdf",
+        label: "",
+        params: pp,
+    })
+    g.next_node_id = 2u32
+    g.surface_out = Option<(u32, str)>.Some((1u32, "BSDF"))
+    let img_node = g.next_node_id
+    g.next_node_id += 1u32
+    g.nodes.push(ShaderNode {
+        id: img_node,
+        node_type: "image_texture",
+        label: "",
+        params: Map.new<str, ShaderVal>(),
+    })
+    if objects_graph_node_index(g, img_node) is .Some(ni) {
+        g.nodes[ni].params.insert("filename", ShaderVal.ImagePath { path: path.clone() })
+        g.nodes[ni].params.insert("colorspace", objects_val_str("sRGB"))
+        g.nodes[ni].params.insert("alpha_type", objects_val_str("auto"))
+        g.nodes[ni].params.insert("extension", objects_val_str("black"))
+    }
+    objects_graph_link(mut g, img_node, "color", 1u32, "base_color")
+    objects_graph_link(mut g, img_node, "alpha", 1u32, "alpha")
+    mat.graph = g
+    mat.maps.push(MaterialMapSlot {
+        channel: 0u32,
+        path: Option<str>.Some(path.clone()),
+        image_id: Option<u32>.Some(image_id),
+        strength: 1.0f32,
+    })
+    let data_id = st.alloc_id()?
+    let mesh = MeshData.new(data_id, mesh_name.clone())
+    let face_count = out_idx.len() / 3u64
+    mesh.positions = out_pos
+    mesh.indices = out_idx
+    mesh.material_indices = Vec.filled<u32>(face_count, 0u32)
+    mesh.sharp_faces = Vec.filled<bool>(face_count, false)
+    mesh.sharp_edges = Vec.new<bool>()
+    mesh.uv_layers.push(UvLayer { name: "UVMap", uvs: out_uv })
+    mesh.active_uv = 0u32
+    mesh.render_uv = 0u32
+    mesh.users = 1u32
+    st.meshes.push(mesh)
+    st.materials.push(mat)
+    let obj_id = st.alloc_obj_id()?
+    let obj = SceneObject.new(obj_id, mesh_name, BA_OBJ_MESH, Option<u32>.Some(data_id))
+    obj.parent = Option<u32>.Some(target_obj_id)
+    obj.materials.push(mat_id)
+    obj.ray_visibility = 31u32
+    obj.holdout = false
+    obj.shadow_catcher = false
+    st.objects.push(obj)
+    st.edited = true
+    obj_id
+}
+
+pub fn impl_ba_scene_decal(p0: u64, target: u32, path: u64, p3: u64, mesh: u64) needs { std.Unsafe, FfiOs, MediaBackend } fails { FfiError } {
+    check_ptr(mesh, 4u64)?
+    let c = read_BaDecal(p3)?
+    let path_text = read_path_text(path)?
+    let img = MediaBackend.load_image(path_text, "sRGB", "auto")?
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try objects_decal_inner(mut st, target, path_text, c, move img)
+    scene_put(s_idx, s_bid, move st)
+    let id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(mesh, id)?
+}
+
+// ---- Mesh attributes, shape keys, visibility ----
+
+priv fn objects_set_attribute_inner(
+    mut st: SceneState,
+    mesh: u32,
+    name: str,
+    domain: u32,
+    components: u32,
+    move data_vec: Vec<f32>,
+    count: u64,
+) -> () fails { FfiError } {
+    let oi_opt = objects_object_index(st, mesh)
+    if oi_opt is .Some(oi) {
+        if st.objects[oi].kind == BA_OBJ_POINTCLOUD {
+            if domain != 0u32 {
+                fail err_invalid("point cloud attributes require point domain")
+            }
+            let .Some(did) = st.objects[oi].data_id else {
+                fail err_invalid("object $mesh has no point cloud data")
+            }
+            let .Some(pi) = st.find_pointcloud_idx(did) else {
+                fail err_invalid("object $mesh is not a point cloud object")
+            }
+            let pc = st.pointclouds[pi].clone()
+            let expected = if pc.positions.is_empty() && !pc.instance_transforms.is_empty() {
+                pc.instance_transforms.len()
+            } else {
+                pc.positions.len()
+            }
+            if count != expected {
+                fail err_invalid("attribute tuple count or width")
+            }
+            if !objects_all_finite(data_vec.view_of()) {
+                fail err_invalid("nonfinite attribute")
+            }
+            let data_type = if components == 4u32 { 3u32 } else { 0u32 }
+            let pc2 = pc.clone()
+            pc2.set_attr_floats(name, components, data_type, move data_vec)
+            st.pointclouds[pi] = pc2
+            st.edited = true
+            return
+        }
+    }
+    let (_oi, mi) = st.resolve_mesh_obj(mesh)?
+    let mesh_copy = st.meshes[mi].clone()
+    let expected = match domain {
+        0u32 => mesh_copy.positions.len(),
+        1u32 => mesh_copy.corner_count(),
+        2u32 => mesh_copy.face_count(),
+        3u32 => objects_derived_edges(mesh_copy).len(),
+        _ => fail err_invalid("attribute domain"),
+    }
+    if count != expected {
+        fail err_invalid("attribute tuple count or width")
+    }
+    if !objects_all_finite(data_vec.view_of()) {
+        fail err_invalid("nonfinite attribute")
+    }
+    let data_type = if components == 4u32 { 3u32 } else { 0u32 }
+    let mesh2 = mesh_copy.clone()
+    mesh2.set_attr_floats(name, domain, components, data_type, move data_vec)
+    st.meshes[mi] = mesh2
+    st.edited = true
+}
+
+pub fn impl_ba_mesh_set_attribute(p0: u64, mesh: u32, name: u64, domain: u32, components: u32, data: u64, count: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let attr_name = read_text(name)?
+    if !(components == 1u32 || components == 3u32 || components == 4u32) {
+        fail err_invalid("attribute tuple count or width")
+    }
+    if domain > 3u32 {
+        fail err_invalid("attribute domain")
+    }
+    let len = checked_mul_u64(count, components.to_u64())?
+    let data_vec = read_f32_slice(data, len)?
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try objects_set_attribute_inner(mut st, mesh, attr_name, domain, components, move data_vec, count)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn objects_add_shape_key_inner(
+    mut st: SceneState,
+    mesh: u32,
+    name: str,
+    move positions: Vec<[f32; 3]>,
+    count: u64,
+) -> u32 fails { FfiError } {
+    let (_oi, mi) = st.resolve_mesh_obj(mesh)?
+    let mesh_copy = st.meshes[mi].clone()
+    if mesh_copy.positions.len() != count {
+        fail err_invalid("shape key point count")
+    }
+    if !objects_finite_vec3_list(positions.view_of()) {
+        fail err_invalid("invalid morph positions or target")
+    }
+    for k in 0u64..mesh_copy.shape_keys.len() {
+        if mesh_copy.shape_keys[k].name == name {
+            fail err_invalid("duplicate shape key")
+        }
+    }
+    if mesh_copy.shape_keys.is_empty() && name == "Basis" {
+        fail err_invalid("duplicate shape key")
+    }
+    let mesh2 = mesh_copy.clone()
+    if mesh2.shape_keys.is_empty() {
+        mesh2.shape_keys.push(ShapeKey {
+            name: "Basis".clone(),
+            positions: mesh2.positions.clone(),
+            weight: 1.0f32,
+            keys: Vec.new<(u32, f32)>(),
+        })
+    }
+    let index = mesh2.shape_keys.len()
+    if index > std.u32.MAX.to_u64() {
+        fail err_invalid("shape key id overflow")
+    }
+    mesh2.shape_keys.push(ShapeKey {
+        name: name.clone(),
+        positions: positions,
+        weight: 0.0f32,
+        keys: Vec.new<(u32, f32)>(),
+    })
+    st.meshes[mi] = mesh2
+    st.edited = true
+    index.to_u32()
+}
+
+pub fn impl_ba_mesh_add_shape_key(p0: u64, mesh: u32, name: u64, xyz: u64, count: u64, key: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(key, 4u64)?
+    let key_name = read_text(name)?
+    let positions = objects_read_vec3_slice(xyz, count)?
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try objects_add_shape_key_inner(mut st, mesh, key_name, move positions, count)
+    scene_put(s_idx, s_bid, move st)
+    let index = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(key, index)?
+}
+
+priv fn objects_set_shape_key_inner(mut st: SceneState, mesh_id: u32, key: u32, weight: f32) -> () fails { FfiError } {
+    let (_oi, mi) = st.resolve_mesh_obj(mesh_id)?
+    let mesh_copy = st.meshes[mi].clone()
+    if key.to_u64() >= mesh_copy.shape_keys.len() {
+        fail err_invalid("shape key id")
+    }
+    let mesh2 = mesh_copy.clone()
+    let ki = key.to_u64()
+    mesh2.shape_keys[ki].weight = weight
+    mesh2.shape_keys[ki].keys = Vec.new<(u32, f32)>()
+    st.meshes[mi] = mesh2
+    st.edited = true
+}
+
+priv fn objects_key_shape_key_inner(mut st: SceneState, mesh_id: u32, key: u32, frame: u32, weight: f32) -> () fails { FfiError } {
+    let (_oi, mi) = st.resolve_mesh_obj(mesh_id)?
+    let mesh_copy = st.meshes[mi].clone()
+    if key.to_u64() >= mesh_copy.shape_keys.len() {
+        fail err_invalid("shape key id")
+    }
+    let mesh2 = mesh_copy.clone()
+    let ki = key.to_u64()
+    let found = mesh2.shape_keys[ki].keys.len()
+    let slot = found
+    for k in 0u64..mesh2.shape_keys[ki].keys.len() {
+        if mesh2.shape_keys[ki].keys[k].0 == frame {
+            slot = k
+            break
+        }
+    }
+    if slot < found {
+        mesh2.shape_keys[ki].keys[slot] = (frame, weight)
+    } else {
+        mesh2.shape_keys[ki].keys.push((frame, weight))
+    }
+    st.meshes[mi] = mesh2
+    st.edited = true
+}
+
+pub fn impl_ba_mesh_set_shape_key(p0: u64, mesh: u32, key: u32, weight: f32) needs { FfiOs } fails { FfiError } {
+    check_finite_f32("shape key weight", weight)?
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try objects_set_shape_key_inner(mut st, mesh, key, weight)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_mesh_key_shape_key(p0: u64, mesh: u32, key: u32, frame: u32, weight: f32) needs { FfiOs } fails { FfiError } {
+    check_finite_f32("shape key weight", weight)?
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try objects_key_shape_key_inner(mut st, mesh, key, frame, weight)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn objects_set_visibility_inner(mut st: SceneState, id: u32, rays: u32, holdout: u32, shadow_catcher: u32) -> () fails { FfiError } {
+    if rays > 63u32 || holdout > 1u32 || shadow_catcher > 1u32 {
+        fail err_invalid("visibility bits")
+    }
+    let .Some(oi) = objects_object_index(st, id) else {
+        fail err_invalid("unknown object id $id")
+    }
+    st.objects[oi].ray_visibility = rays
+    st.objects[oi].holdout = holdout != 0u32
+    st.objects[oi].shadow_catcher = shadow_catcher != 0u32
+    st.edited = true
+}
+
+pub fn impl_ba_object_set_visibility(p0: u64, mesh: u32, rays: u32, holdout: u32, shadow_catcher: u32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try objects_set_visibility_inner(mut st, mesh, rays, holdout, shadow_catcher)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+// ---- Curves ----
+
+priv fn objects_add_curves_inner(
+    mut st: SceneState,
+    name: str,
+    mat: u32,
+    move positions: Vec<[f32; 3]>,
+    move radii: Vec<f32>,
+    move offsets: Vec<u32>,
+    move surface_uv: Vec<[f32; 2]>,
+) -> u32 fails { FfiError } {
+    let mat_id = objects_material_id(st, mat)?
+    let curve_name = objects_valid_new_name(st, name)?
+    let attrs = Vec.new<MeshAttr>()
+    if !surface_uv.is_empty() {
+        let flat = Vec.with_capacity<f32>(surface_uv.len() * 2u64)
+        for i in 0u64..surface_uv.len() {
+            flat.push(surface_uv[i][0u64])
+            flat.push(surface_uv[i][1u64])
+        }
+        attrs.push(MeshAttr {
+            name: objects_SURFACE_UV.clone(),
+            domain: 1u32,
+            width: 2u32,
+            data_type: 0u32,
+            floats: flat,
+            ints: Vec.new<i32>(),
+        })
+    }
+    let cid = st.alloc_id()?
+    let curve = CurveData {
+        id: cid,
+        name: curve_name.clone(),
+        points: positions,
+        radii: radii,
+        offsets: offsets,
+        material: mat_id,
+        kind: 0u32,
+        cyclic: false,
+        bevel_depth: 0.0f32,
+        bevel_resolution: 0u32,
+        attrs: attrs,
+        frames: Map.new<u32, Vec<[f32; 3]>>(),
+        idprops: Map.new<str, IdProp>(),
+    }
+    st.curves.push(curve)
+    let oid = st.alloc_obj_id()?
+    let obj = SceneObject.new(oid, curve_name, BA_OBJ_CURVES, Option<u32>.Some(cid))
+    obj.materials.push(mat_id)
+    st.objects.push(obj)
+    st.edited = true
+    oid
+}
+
+priv fn objects_scene_curves_impl(
+    scene: u64,
+    name: u64,
+    mat: u32,
+    xyz: u64,
+    radius: u64,
+    count: u64,
+    offsets: u64,
+    strands: u64,
+    surface_uv: u64,
+    out_id: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_id, 4u64)?
+    if strands == std.u64.MAX {
+        fail err_invalid("strand counts or offsets")
+    }
+    let ends = strands + 1u64
+    let positions = objects_read_vec3_slice(xyz, count)?
+    let radii = read_f32_slice(radius, count)?
+    let offsets_vec = read_u32_slice(offsets, ends)?
+    let uv_vec: Vec<[f32; 2]> = if surface_uv == 0u64 {
+        Vec.new<[f32; 2]>()
+    } else {
+        objects_read_vec2_slice(surface_uv, strands)?
+    }
+    let points = positions.len()
+    let strand_count = offsets_vec.len().saturating_sub(1u64)
+    if strand_count == 0u64
+        || radii.len() != points
+        || points > I32_MAX_U64
+        || offsets_vec[0u64] != 0u32
+        || offsets_vec[strand_count].to_u64() != points {
+        fail err_invalid("strand counts or offsets")
+    }
+    for si in 0u64..strand_count {
+        let a = offsets_vec[si]
+        let b = offsets_vec[si + 1u64]
+        let span: u32 = if b > a { b - a } else { 0u32 }
+        if span < 2u32 {
+            fail err_invalid("strand counts or offsets")
+        }
+    }
+    if !objects_finite_vec3_list(positions.view_of())
+        || !objects_all_finite_nonneg(radii.view_of()) {
+        fail err_invalid("strand points must be finite and radii not negative")
+    }
+    if surface_uv != 0u64 {
+        if uv_vec.len() != strand_count || !objects_finite_vec2_list(uv_vec.view_of()) {
+            fail err_invalid("strand UVs need one finite pair per strand")
+        }
+    }
+    let name_text = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try objects_add_curves_inner(mut st, name_text, mat, move positions, move radii, move offsets_vec, move uv_vec)
+    scene_put(s_idx, s_bid, move st)
+    let id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_id, id)?
+}
+
+pub fn impl_ba_scene_curves(p0: u64, name: u64, mat: u32, xyz: u64, radius: u64, count: u64, offsets: u64, strands: u64, mesh: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    objects_scene_curves_impl(p0, name, mat, xyz, radius, count, offsets, strands, 0u64, mesh)?
+}
+
+pub fn impl_ba_scene_curves_uv(scene: u64, name: u64, mat: u32, xyz: u64, radius: u64, count: u64, offsets: u64, strands: u64, surface_uv: u64, id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    objects_scene_curves_impl(scene, name, mat, xyz, radius, count, offsets, strands, surface_uv, id)?
+}
+
+priv fn objects_curves_update_inner(
+    mut st: SceneState,
+    id: u32,
+    move positions: Vec<[f32; 3]>,
+    move radii: Vec<f32>,
+) -> () fails { FfiError } {
+    let .Some(ci) = objects_curve_index(st, id) else {
+        fail err_invalid("not a curves object")
+    }
+    let curve = st.curves[ci].clone()
+    if curve.points.len() != positions.len() {
+        fail err_invalid("curves update must keep the point count")
+    }
+    let curve2 = curve.clone()
+    curve2.points = positions
+    curve2.frames = Map.new<u32, Vec<[f32; 3]>>()
+    if !radii.is_empty() {
+        curve2.radii = radii
+    }
+    st.curves[ci] = curve2
+    st.edited = true
+}
+
+pub fn impl_ba_curves_update(scene: u64, id: u32, xyz: u64, radius: u64, count: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let positions = objects_read_vec3_slice(xyz, count)?
+    let radii: Vec<f32> = if radius == 0u64 {
+        Vec.new<f32>()
+    } else {
+        read_f32_slice(radius, count)?
+    }
+    if !objects_finite_vec3_list(positions.view_of())
+        || !objects_all_finite_nonneg(radii.view_of()) {
+        fail err_invalid("strand points must be finite and radii not negative")
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try objects_curves_update_inner(mut st, id, move positions, move radii)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn objects_curves_set_attribute_inner(
+    mut st: SceneState,
+    id: u32,
+    name: str,
+    domain: u32,
+    components: u32,
+    move values: Vec<f32>,
+    count: u64,
+) -> () fails { FfiError } {
+    let .Some(ci) = objects_curve_index(st, id) else {
+        fail err_invalid("not a curves object")
+    }
+    let curve = st.curves[ci].clone()
+    let expected = if domain == 1u32 {
+        curve.offsets.len().saturating_sub(1u64)
+    } else {
+        curve.points.len()
+    }
+    if count != expected {
+        fail err_invalid("strand attribute count")
+    }
+    let data_type = if components == 4u32 { 3u32 } else { 0u32 }
+    let stored_domain = if domain == 1u32 { 1u32 } else { 0u32 }
+    let attr = MeshAttr {
+        name: name.clone(),
+        domain: stored_domain,
+        width: components,
+        data_type: data_type,
+        floats: values,
+        ints: Vec.new<i32>(),
+    }
+    let curve2 = curve.clone()
+    let found = curve2.attrs.len()
+    let slot = found
+    for ai in 0u64..curve2.attrs.len() {
+        if curve2.attrs[ai].name == name {
+            slot = ai
+            break
+        }
+    }
+    if slot < found {
+        curve2.attrs[slot] = attr
+    } else {
+        curve2.attrs.push(attr)
+    }
+    st.curves[ci] = curve2
+    st.edited = true
+}
+
+pub fn impl_ba_curves_set_attribute(scene: u64, id: u32, name: u64, domain: u32, components: u32, data: u64, count: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let attr_name = read_text(name)?
+    let len = checked_mul_u64(count, components.to_u64())?
+    let values = read_f32_slice(data, len)?
+    if attr_name.is_empty()
+        || attr_name == "position"
+        || attr_name == "radius"
+        || attr_name == "curve_type"
+        || attr_name == "cyclic"
+        || attr_name == "resolution" {
+        fail err_invalid("strand geometry is not a named attribute")
+    }
+    if components < 1u32 || components > 4u32 || !objects_all_finite(values.view_of()) {
+        fail err_invalid("strand attributes have 1 to 4 finite components")
+    }
+    if domain > 1u32 {
+        fail err_invalid("strand attributes live on points or strands")
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try objects_curves_set_attribute_inner(mut st, id, attr_name, domain, components, move values, count)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn objects_curves_shape_inner(mut st: SceneState, shape: u32, subdivisions: u32) -> () fails { FfiError } {
+    if shape > 2u32 || subdivisions > 24u32 {
+        fail err_invalid("curve shape is 0..2 and subdivisions 0..24")
+    }
+    let packed = Vec.with_capacity<u8>(8u64)
+    packed.push((shape & 0xFFu32).to_u8())
+    packed.push(((shape >> 8u32) & 0xFFu32).to_u8())
+    packed.push(((shape >> 16u32) & 0xFFu32).to_u8())
+    packed.push(((shape >> 24u32) & 0xFFu32).to_u8())
+    packed.push((subdivisions & 0xFFu32).to_u8())
+    packed.push(((subdivisions >> 8u32) & 0xFFu32).to_u8())
+    packed.push(((subdivisions >> 16u32) & 0xFFu32).to_u8())
+    packed.push(((subdivisions >> 24u32) & 0xFFu32).to_u8())
+    st.idprops.insert("cycles_curves", IdProp.Bytes { value: packed })
+    st.edited = true
+}
+
+pub fn impl_ba_scene_curves_shape(scene: u64, shape: u32, subdivisions: u32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try objects_curves_shape_inner(mut st, shape, subdivisions)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+// ---- Instances and point clouds ----
+
+priv fn objects_compose_transforms(
+    positions: Vec<[f32; 3]>,
+    rotations: Vec<f32>,
+    rot_mode: u32,
+    scales: Vec<f32>,
+    scale_stride: u32,
+) -> Vec<[f32; 12]> fails { FfiError } {
+    if rot_mode > 1u32 {
+        fail err_invalid("rotation mode must be 0 (XYZ Euler) or 1 (quaternion)")
+    }
+    if !(scale_stride == 0u32 || scale_stride == 1u32 || scale_stride == 3u32) {
+        fail err_invalid("scale stride must be 0, 1 or 3")
+    }
+    let count = positions.len()
+    if !objects_finite_vec3_list(positions.view_of()) {
+        fail err_invalid("instance positions must be finite")
+    }
+    if !rotations.is_empty() {
+        let width: u64 = if rot_mode == 0u32 { 3u64 } else { 4u64 }
+        let expected = checked_mul_u64(count, width)?
+        if rotations.len() != expected {
+            fail err_invalid("instance rotations must have one tuple per position")
+        }
+        if !objects_all_finite(rotations.view_of()) {
+            fail err_invalid("instance rotations must be finite")
+        }
+    }
+    let eff_stride: u32 = if scales.is_empty() { 0u32 } else { scale_stride }
+    if eff_stride != 0u32 {
+        let expected = checked_mul_u64(count, eff_stride.to_u64())?
+        if scales.len() != expected {
+            fail err_invalid("instance scales must have one value or triple per position")
+        }
+        if !objects_all_finite(scales.view_of()) {
+            fail err_invalid("instance scales must be finite")
+        }
+    }
+    let out = Vec.with_capacity<[f32; 12]>(count)
+    for i in 0u64..count {
+        let pos = positions[i]
+        let r00: f32 = 1.0f32
+        let r01: f32 = 0.0f32
+        let r02: f32 = 0.0f32
+        let r10: f32 = 0.0f32
+        let r11: f32 = 1.0f32
+        let r12: f32 = 0.0f32
+        let r20: f32 = 0.0f32
+        let r21: f32 = 0.0f32
+        let r22: f32 = 1.0f32
+        if !rotations.is_empty() {
+            if rot_mode == 0u32 {
+                let off = i * 3u64
+                let ti = rotations[off].to_f64()
+                let tj = rotations[off + 1u64].to_f64()
+                let th = rotations[off + 2u64].to_f64()
+                let si = std.f64.sin(ti)
+                let ci = std.f64.cos(ti)
+                let sj = std.f64.sin(tj)
+                let cj = std.f64.cos(tj)
+                let sh = std.f64.sin(th)
+                let ch = std.f64.cos(th)
+                r00 = (cj * ch).to_f32()
+                r01 = (sj * si * ch - ci * sh).to_f32()
+                r02 = (sj * ci * ch + si * sh).to_f32()
+                r10 = (cj * sh).to_f32()
+                r11 = (sj * si * sh + ci * ch).to_f32()
+                r12 = (sj * ci * sh - si * ch).to_f32()
+                r20 = (-sj).to_f32()
+                r21 = (cj * si).to_f32()
+                r22 = (cj * ci).to_f32()
+            } else {
+                let off = i * 4u64
+                let qx0 = rotations[off]
+                let qy0 = rotations[off + 1u64]
+                let qz0 = rotations[off + 2u64]
+                let qw0 = rotations[off + 3u64]
+                if !std.f32.is_finite(qx0)
+                    || !std.f32.is_finite(qy0)
+                    || !std.f32.is_finite(qz0)
+                    || !std.f32.is_finite(qw0) {
+                    fail err_invalid("instance quaternion must be finite")
+                }
+                let length = std.f32.sqrt(qx0 * qx0 + qy0 * qy0 + qz0 * qz0 + qw0 * qw0)
+                if !std.f32.is_finite(length) || length <= 0.0f32 {
+                    fail err_invalid("instance quaternion must be non-zero")
+                }
+                let qx = qx0 / length
+                let qy = qy0 / length
+                let qz = qz0 / length
+                let qw = qw0 / length
+                let x2 = qx + qx
+                let y2 = qy + qy
+                let z2 = qz + qz
+                let xx = qx * x2
+                let xy = qx * y2
+                let xz = qx * z2
+                let yy = qy * y2
+                let yz = qy * z2
+                let zz = qz * z2
+                let wx = qw * x2
+                let wy = qw * y2
+                let wz = qw * z2
+                r00 = 1.0f32 - (yy + zz)
+                r01 = xy - wz
+                r02 = xz + wy
+                r10 = xy + wz
+                r11 = 1.0f32 - (xx + zz)
+                r12 = yz - wx
+                r20 = xz - wy
+                r21 = yz + wx
+                r22 = 1.0f32 - (xx + yy)
+            }
+        }
+        let sx: f32 = if eff_stride == 0u32 {
+            1.0f32
+        } else if eff_stride == 1u32 {
+            scales[i]
+        } else {
+            scales[i * 3u64]
+        }
+        let sy: f32 = if eff_stride == 0u32 {
+            1.0f32
+        } else if eff_stride == 1u32 {
+            scales[i]
+        } else {
+            scales[i * 3u64 + 1u64]
+        }
+        let sz: f32 = if eff_stride == 0u32 {
+            1.0f32
+        } else if eff_stride == 1u32 {
+            scales[i]
+        } else {
+            scales[i * 3u64 + 2u64]
+        }
+        out.push([
+            r00 * sx, r01 * sy, r02 * sz, pos[0u64],
+            r10 * sx, r11 * sy, r12 * sz, pos[1u64],
+            r20 * sx, r21 * sy, r22 * sz, pos[2u64],
+        ])
+    }
+    out
+}
+
+priv fn objects_create_instances_inner(
+    mut st: SceneState,
+    name: str,
+    prototype: u32,
+    move transforms: Vec<[f32; 12]>,
+) -> u32 fails { FfiError } {
+    if transforms.len() > I32_MAX_U64 {
+        fail err_invalid("instance count exceeds limit")
+    }
+    for i in 0u64..transforms.len() {
+        let block = transforms[i]
+        for k in 0u64..12u64 {
+            if !std.f32.is_finite(block[k]) {
+                fail err_invalid("instance transforms must be finite")
+            }
+        }
+    }
+    let (poi, pmi) = st.resolve_mesh_obj(prototype)?
+    let proto_object_name = st.objects[poi].name.clone()
+    let proto_mesh_name = st.meshes[pmi].name.clone()
+    let unique_name = objects_valid_new_name(st, name)?
+    let pc_id = st.alloc_id()?
+    let pc = PointCloudData.new(pc_id, unique_name.clone())
+    pc.users = 1u32
+    pc.instance_transforms = transforms
+    pc.instance_proto = Option<str>.Some(proto_object_name.clone())
+    pc.instance_mesh = Option<str>.Some(proto_mesh_name.clone())
+    pc.idprops.insert(INSTANCE_PROTO_PROP.clone(), IdProp.Bytes { value: objects_bytes_of_str(proto_object_name) })
+    pc.idprops.insert(INSTANCE_MESH_PROP.clone(), IdProp.Bytes { value: objects_bytes_of_str(proto_mesh_name) })
+    pc.attrs = Vec.new<MeshAttr>()
+    st.pointclouds.push(pc)
+    let oid = st.alloc_obj_id()?
+    let obj = SceneObject.new(oid, unique_name, BA_OBJ_POINTCLOUD, Option<u32>.Some(pc_id))
+    st.objects.push(obj)
+    st.edited = true
+    oid
+}
+
+pub fn impl_ba_scene_instances(scene: u64, name: u64, prototype: u32, transforms: u64, count: u64, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    require_engine_scene(scene, "ba_scene_instances")?
+    check_ptr(out_id, 4u64)?
+    if count > I32_MAX_U64 {
+        fail err_invalid("instance count exceeds limit")
+    }
+    let len = checked_mul_u64(count, 12u64)?
+    let flat = read_f32_slice(transforms, len)?
+    let blocks = objects_flat_to_affine(flat, count)
+    let name_text = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try objects_create_instances_inner(mut st, name_text, prototype, move blocks)
+    scene_put(s_idx, s_bid, move st)
+    let id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_id, id)?
+}
+
+pub fn impl_ba_scene_instances_trs(scene: u64, name: u64, prototype: u32, positions: u64, rotations: u64, rot_mode: u32, scales: u64, scale_stride: u32, count: u64, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    require_engine_scene(scene, "ba_scene_instances_trs")?
+    check_ptr(out_id, 4u64)?
+    if rot_mode > 1u32 {
+        fail err_invalid("rotation mode must be 0 (XYZ Euler) or 1 (quaternion)")
+    }
+    if !(scale_stride == 0u32 || scale_stride == 1u32 || scale_stride == 3u32) {
+        fail err_invalid("scale stride must be 0, 1 or 3")
+    }
+    if count > I32_MAX_U64 {
+        fail err_invalid("instance count exceeds limit")
+    }
+    let position_len = checked_mul_u64(count, 3u64)?
+    let pos_flat = read_f32_slice(positions, position_len)?
+    let pos_vec = objects_flat_to_vec3(pos_flat, count)
+    let rot_vec: Vec<f32> = if rotations == 0u64 {
+        Vec.new<f32>()
+    } else {
+        let width: u64 = if rot_mode == 0u32 { 3u64 } else { 4u64 }
+        let rotation_len = checked_mul_u64(count, width)?
+        read_f32_slice(rotations, rotation_len)?
+    }
+    let scale_vec: Vec<f32> = if scales == 0u64 || scale_stride == 0u32 {
+        Vec.new<f32>()
+    } else {
+        let scale_len = checked_mul_u64(count, scale_stride.to_u64())?
+        read_f32_slice(scales, scale_len)?
+    }
+    let name_text = read_text(name)?
+    let transforms = objects_compose_transforms(pos_vec, rot_vec, rot_mode, scale_vec, scale_stride)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try objects_create_instances_inner(mut st, name_text, prototype, move transforms)
+    scene_put(s_idx, s_bid, move st)
+    let id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_id, id)?
+}
+
+priv fn objects_point_cloud_inner(
+    mut st: SceneState,
+    name: str,
+    move positions: Vec<[f32; 3]>,
+    move radii: Vec<f32>,
+) -> u32 fails { FfiError } {
+    if positions.len() != radii.len() {
+        fail err_invalid("point cloud positions are xyz triples with one radius per point")
+    }
+    if positions.len() > I32_MAX_U64 {
+        fail err_invalid("point cloud count exceeds limit")
+    }
+    if !objects_finite_vec3_list(positions.view_of()) {
+        fail err_invalid("point positions must be finite")
+    }
+    if !objects_all_finite_nonneg(radii.view_of()) {
+        fail err_invalid("point radii must be finite and non-negative")
+    }
+    let unique_name = objects_valid_new_name(st, name)?
+    let pc_id = st.alloc_id()?
+    let pc = PointCloudData.new(pc_id, unique_name.clone())
+    pc.users = 1u32
+    pc.positions = positions
+    pc.radii = radii
+    pc.attrs = Vec.new<MeshAttr>()
+    st.pointclouds.push(pc)
+    let oid = st.alloc_obj_id()?
+    let obj = SceneObject.new(oid, unique_name, BA_OBJ_POINTCLOUD, Option<u32>.Some(pc_id))
+    st.objects.push(obj)
+    st.edited = true
+    oid
+}
+
+pub fn impl_ba_scene_point_cloud(scene: u64, name: u64, positions: u64, radii: u64, count: u64, out_id: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    require_engine_scene(scene, "ba_scene_point_cloud")?
+    check_ptr(out_id, 4u64)?
+    if count > I32_MAX_U64 {
+        fail err_invalid("point cloud count exceeds limit")
+    }
+    let position_len = checked_mul_u64(count, 3u64)?
+    let pos_flat = read_f32_slice(positions, position_len)?
+    let pos_vec = objects_flat_to_vec3(pos_flat, count)
+    let radii_vec = read_f32_slice(radii, count)?
+    let name_text = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try objects_point_cloud_inner(mut st, name_text, move pos_vec, move radii_vec)
+    scene_put(s_idx, s_bid, move st)
+    let id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_id, id)?
+}
+
+priv fn objects_instance_ids_inner(mut st: SceneState, object: u32, move ids: Vec<u32>) -> () fails { FfiError } {
+    let (_oi, pi) = objects_pointcloud_pair(st, object)?
+    let pc = st.pointclouds[pi].clone()
+    if !objects_pc_is_instance_cloud(pc) {
+        fail err_invalid("object is not an instance cloud")
+    }
+    let expected = objects_pc_point_count(pc)
+    if ids.len() != expected {
+        fail err_invalid("instance id count does not match instance count")
+    }
+    let pc2 = pc.clone()
+    pc2.instance_ids = ids
+    st.pointclouds[pi] = pc2
+    st.edited = true
+}
+
+pub fn impl_ba_object_set_instance_ids(scene: u64, object: u32, ids: u64, count: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    require_engine_scene(scene, "ba_object_set_instance_ids")?
+    if count > I32_MAX_U64 {
+        fail err_invalid("instance id count exceeds limit")
+    }
+    let id_vec = read_u32_slice(ids, count)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try objects_instance_ids_inner(mut st, object, move id_vec)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+// ---- Vertex groups, creases, sharp edges ----
+
+priv fn objects_set_vertex_group_inner(
+    mut st: SceneState,
+    id: u32,
+    name: str,
+    weights: Vec<f32>,
+    count: u64,
+) -> () fails { FfiError } {
+    let (_oi, mi) = st.resolve_mesh_obj(id)?
+    let mesh_copy = st.meshes[mi].clone()
+    if count != mesh_copy.positions.len() {
+        fail err_invalid("vertex group weight count must match vertex count")
+    }
+    for i in 0u64..weights.len() {
+        if !std.f32.is_finite(weights[i]) || weights[i] < 0.0f32 || weights[i] > 1.0f32 {
+            fail err_invalid("vertex group weights must be finite in [0, 1]")
+        }
+    }
+    let pairs = Vec.with_capacity<(u32, f32)>(weights.len())
+    for i in 0u64..weights.len() {
+        pairs.push((i.to_u32(), weights[i]))
+    }
+    let mesh2 = mesh_copy.clone()
+    let found = mesh2.vertex_groups.len()
+    let slot = found
+    for gi in 0u64..mesh2.vertex_groups.len() {
+        if mesh2.vertex_groups[gi].name == name {
+            slot = gi
+            break
+        }
+    }
+    if slot < found {
+        mesh2.vertex_groups[slot] = VertexGroup { name: name.clone(), weights: pairs }
+    } else {
+        mesh2.vertex_groups.push(VertexGroup { name: name.clone(), weights: pairs })
+    }
+    st.meshes[mi] = mesh2
+    st.edited = true
+}
+
+pub fn impl_ba_mesh_set_vertex_group(scene: u64, id: u32, name: u64, weights: u64, count: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let group_name = read_text(name)?
+    let ws = read_f32_slice(weights, count)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try objects_set_vertex_group_inner(mut st, id, group_name, ws, count)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn objects_set_creases_inner(mut st: SceneState, id: u32, move values: Vec<f32>) -> () fails { FfiError } {
+    let (_oi, mi) = st.resolve_mesh_obj(id)?
+    let mesh_copy = st.meshes[mi].clone()
+    for i in 0u64..values.len() {
+        if !std.f32.is_finite(values[i]) || values[i] < 0.0f32 || values[i] > 1.0f32 {
+            fail err_invalid("crease values must be finite in [0, 1]")
+        }
+    }
+    if st.is_engine {
+        let expected = objects_mesh_edge_count(mesh_copy)
+        if values.len() != expected {
+            let got = values.len()
+            fail err_invalid("got $got crease values but the mesh has $expected edges")
+        }
+    }
+    let mesh2 = mesh_copy.clone()
+    mesh2.edge_creases = values
+    st.meshes[mi] = mesh2
+    st.edited = true
+}
+
+pub fn impl_ba_mesh_set_creases(scene: u64, id: u32, values: u64, count: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let ws = read_f32_slice(values, count)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try objects_set_creases_inner(mut st, id, move ws)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn objects_set_sharp_edges_inner(mut st: SceneState, id: u32, pairs: Vec<[u32; 2]>) -> () fails { FfiError } {
+    let (_oi, mi) = st.resolve_mesh_obj(id)?
+    let mesh_copy = st.meshes[mi].clone()
+    let vcount = mesh_copy.positions.len()
+    let entries = Vec.new<[u32; 2]>()
+    for i in 0u64..pairs.len() {
+        let a = pairs[i][0u64]
+        let b = pairs[i][1u64]
+        if a == b || a.to_u64() >= vcount || b.to_u64() >= vcount {
+            fail err_invalid("invalid sharp edge vertex index")
+        }
+        objects_push_pair_unique(mut entries, objects_canon_pair(a, b))
+    }
+    entries.sort_by { x, y =>
+        if x[0u64] < y[0u64] {
+            .Less
+        } else if x[0u64] > y[0u64] {
+            .Greater
+        } else if x[1u64] < y[1u64] {
+            .Less
+        } else if x[1u64] > y[1u64] {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let mesh2 = mesh_copy.clone()
+    if mesh2.edges.is_empty() {
+        let topo = objects_derived_edges(mesh2)
+        let edges = Vec.with_capacity<[i32; 2]>(topo.len())
+        for i in 0u64..topo.len() {
+            edges.push([topo[i][0u64].to_i32(), topo[i][1u64].to_i32()])
+        }
+        mesh2.edges = edges
+    }
+    let flags = Vec.with_capacity<bool>(mesh2.edges.len())
+    for i in 0u64..mesh2.edges.len() {
+        let a = mesh2.edges[i][0u64]
+        let b = mesh2.edges[i][1u64]
+        if a < 0i32 || b < 0i32 {
+            flags.push(false)
+        } else {
+            let key = objects_canon_pair(a.to_u32(), b.to_u32())
+            flags.push(objects_pair_contains(entries.view_of(), key))
+        }
+    }
+    mesh2.sharp_edges = flags
+    st.meshes[mi] = mesh2
+    st.edited = true
+}
+
+pub fn impl_ba_mesh_set_sharp_edges(scene: u64, id: u32, edges: u64, pair_count: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let pairs = objects_read_u32_pairs(edges, pair_count)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try objects_set_sharp_edges_inner(mut st, id, pairs)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}

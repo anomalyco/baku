@@ -1,0 +1,1015 @@
+namespace ba_ext
+
+// Packed little-endian binary codecs for the generic native extension wire
+// formats: BPN2 (panel/2), BOV1 (overlay/1), BVE1 (overlay event/1),
+// BEV2 (evaluator output/2) and BLV2 (extension catalog/2).
+// Mirrors crates/ba-ext/src/native_v2.rs byte for byte. Zero JSON.
+// Shared NativeExtError, ExtWriter/ExtReader and record types live in lib.blood.
+
+priv fn exc_len_u8(n: u64) -> u8 {
+    if n > 255u64 {
+        255u8
+    } else {
+        n.to_u8()
+    }
+}
+
+priv fn exc_len_u16(n: u64) -> u16 {
+    if n > 65535u64 {
+        65535u16
+    } else {
+        n.to_u16()
+    }
+}
+
+priv fn exc_len_u32(n: u64) -> u32 {
+    if n > 4294967295u64 {
+        4294967295u32
+    } else {
+        n.to_u32()
+    }
+}
+
+priv fn exc_cap(count: u64, rem: u64, min_wire: u64) -> u64 {
+    if min_wire == 0u64 { return count }
+    std.num.min(count, rem / min_wire)
+}
+
+// Sliced string read with exact Rust Utf8Error wording on invalid bytes.
+priv fn exc_read_str(mut r: ExtReader) -> Result<str, NativeExtError> {
+    let n = r.u32()?.to_u64()
+    let bs = r.take(n)?
+    let detail = exc_utf8_detail(bs)
+    if !detail.is_empty() {
+        return .Err(ExtReader.err(r, "invalid UTF-8: $detail"))
+    }
+    let parsed = std.text.from_utf8_slice(bs) ?? return .Err(ExtReader.err(r, "invalid UTF-8: invalid utf-8 sequence"))
+    .Ok(parsed)
+}
+
+// Returns the Display text of Rust's Utf8Error for the first invalid byte
+// sequence, or an empty string when the bytes are valid UTF-8.
+priv fn exc_utf8_detail(raw: [u8]) -> str {
+    let len = raw.len()
+    let i: u64 = 0u64
+    while i < len {
+        let b0 = raw[i]
+        if b0 < 0x80u8 {
+            i = i + 1u64
+            continue
+        }
+        if b0 >= 0xc2u8 && b0 <= 0xdfu8 {
+            if i + 1u64 >= len {
+                return "incomplete utf-8 byte sequence from index $i"
+            }
+            let b1 = raw[i + 1u64]
+            if b1 < 0x80u8 || b1 > 0xbfu8 {
+                return "invalid utf-8 sequence of 1 bytes from index $i"
+            }
+            i = i + 2u64
+            continue
+        }
+        if b0 >= 0xe0u8 && b0 <= 0xefu8 {
+            let lo1: u8 = if b0 == 0xe0u8 { 0xa0u8 } else if b0 == 0xedu8 { 0x80u8 } else { 0x80u8 }
+            let hi1: u8 = if b0 == 0xedu8 { 0x9fu8 } else { 0xbfu8 }
+            if i + 1u64 >= len {
+                return "incomplete utf-8 byte sequence from index $i"
+            }
+            let b1 = raw[i + 1u64]
+            if b1 < lo1 || b1 > hi1 {
+                return "invalid utf-8 sequence of 1 bytes from index $i"
+            }
+            if i + 2u64 >= len {
+                return "incomplete utf-8 byte sequence from index $i"
+            }
+            let b2 = raw[i + 2u64]
+            if b2 < 0x80u8 || b2 > 0xbfu8 {
+                return "invalid utf-8 sequence of 2 bytes from index $i"
+            }
+            i = i + 3u64
+            continue
+        }
+        if b0 >= 0xf0u8 && b0 <= 0xf4u8 {
+            let lo1: u8 = if b0 == 0xf0u8 { 0x90u8 } else { 0x80u8 }
+            let hi1: u8 = if b0 == 0xf4u8 { 0x8fu8 } else { 0xbfu8 }
+            if i + 1u64 >= len {
+                return "incomplete utf-8 byte sequence from index $i"
+            }
+            let b1 = raw[i + 1u64]
+            if b1 < lo1 || b1 > hi1 {
+                return "invalid utf-8 sequence of 1 bytes from index $i"
+            }
+            if i + 2u64 >= len {
+                return "incomplete utf-8 byte sequence from index $i"
+            }
+            let b2 = raw[i + 2u64]
+            if b2 < 0x80u8 || b2 > 0xbfu8 {
+                return "invalid utf-8 sequence of 2 bytes from index $i"
+            }
+            if i + 3u64 >= len {
+                return "incomplete utf-8 byte sequence from index $i"
+            }
+            let b3 = raw[i + 3u64]
+            if b3 < 0x80u8 || b3 > 0xbfu8 {
+                return "invalid utf-8 sequence of 3 bytes from index $i"
+            }
+            i = i + 4u64
+            continue
+        }
+        return "invalid utf-8 sequence of 1 bytes from index $i"
+    }
+    ""
+}
+
+// ============================================================================
+// BPN2: declarative binary panel
+// ============================================================================
+
+pub struct PanelV2 {
+    pub flags: u16
+    pub panel_id: str
+    pub title: str
+    pub slot_id: str
+    pub tabs: Vec<str>
+    pub sections: Vec<PanelSectionV2>
+}
+
+pub struct PanelSectionV2 {
+    pub id: str
+    pub title: str
+    pub collapsible: bool
+    pub tab_index: u8
+    pub controls: Vec<PanelControlV2>
+}
+
+pub struct PanelControlV2 {
+    pub id: str
+    pub label: str
+    pub bind_kind: u8
+    pub byte_offset: u32
+    pub param_id: u32
+    pub op_name: str
+    pub payload: PanelControlPayloadV2
+}
+
+pub enum PanelControlPayloadV2 {
+    SliderF32 { min: f32, max: f32, step: f32, default: f32, value: f32, unit: str }
+    SliderI32 { min: i32, max: i32, step: i32, default: i32, value: i32, unit: str }
+    Dropdown { value: u32, default: u32, options: Vec<(u32, str, str)> }
+    Toggle { value: bool, default: bool, bit_mask: u32 }
+    Bitmask { value: u32, default: u32, bits: Vec<(u8, str, str)> }
+    BlendPad2D { x: f32, y: f32, min_x: f32, max_x: f32, min_y: f32, max_y: f32 }
+    BlendTriangle3 { weights: [f32; 3], corners: [str; 3], region_idx: u8, regions: Vec<str> }
+    ActionButton { payload: Vec<u8> }
+    Group { collapsed: bool }
+    Readout { text: str }
+}
+
+pub fn encode_panel_v2(p: PanelV2) -> Vec<u8> {
+    let w = ExtWriter.new()
+    w.u32(MAGIC_PANEL_V2)
+    w.u16(2u16)
+    w.u16(p.flags)
+    w.str(p.panel_id)
+    w.str(p.title)
+    w.str(p.slot_id)
+    w.u16(exc_len_u16(p.tabs.len()))
+    let ti: u64 = 0u64
+    while ti < p.tabs.len() {
+        w.str(p.tabs[ti])
+        ti = ti + 1u64
+    }
+    w.u16(exc_len_u16(p.sections.len()))
+    let si: u64 = 0u64
+    while si < p.sections.len() {
+        let sec = p.sections[si]
+        w.str(sec.id)
+        w.str(sec.title)
+        w.u8(if sec.collapsible { 1u8 } else { 0u8 })
+        w.u8(sec.tab_index)
+        w.u16(exc_len_u16(sec.controls.len()))
+        let ci: u64 = 0u64
+        while ci < sec.controls.len() {
+            let c = sec.controls[ci]
+            match c.payload {
+                .SliderF32 { .. } => w.u8(0u8)
+                .SliderI32 { .. } => w.u8(1u8)
+                .Dropdown { .. } => w.u8(2u8)
+                .Toggle { .. } => w.u8(3u8)
+                .Bitmask { .. } => w.u8(4u8)
+                .BlendPad2D { .. } => w.u8(5u8)
+                .BlendTriangle3 { .. } => w.u8(6u8)
+                .ActionButton { .. } => w.u8(7u8)
+                .Group { .. } => w.u8(8u8)
+                .Readout { .. } => w.u8(9u8)
+            }
+            w.str(c.id)
+            w.str(c.label)
+            w.u8(c.bind_kind)
+            w.u32(c.byte_offset)
+            w.u32(c.param_id)
+            w.str(c.op_name)
+            match c.payload {
+                .SliderF32 { min, max, step, default, value, unit } => {
+                    w.f32(min)
+                    w.f32(max)
+                    w.f32(step)
+                    w.f32(default)
+                    w.f32(value)
+                    w.str(unit)
+                }
+                .SliderI32 { min, max, step, default, value, unit } => {
+                    w.i32(min)
+                    w.i32(max)
+                    w.i32(step)
+                    w.i32(default)
+                    w.i32(value)
+                    w.str(unit)
+                }
+                .Dropdown { value, default, options } => {
+                    w.u32(value)
+                    w.u32(default)
+                    w.u16(exc_len_u16(options.len()))
+                    let oi: u64 = 0u64
+                    while oi < options.len() {
+                        w.u32(options[oi].0)
+                        w.str(options[oi].1)
+                        w.str(options[oi].2)
+                        oi = oi + 1u64
+                    }
+                }
+                .Toggle { value, default, bit_mask } => {
+                    w.u8(if value { 1u8 } else { 0u8 })
+                    w.u8(if default { 1u8 } else { 0u8 })
+                    w.u32(bit_mask)
+                }
+                .Bitmask { value, default, bits } => {
+                    w.u32(value)
+                    w.u32(default)
+                    w.u16(exc_len_u16(bits.len()))
+                    let bi: u64 = 0u64
+                    while bi < bits.len() {
+                        w.u8(bits[bi].0)
+                        w.str(bits[bi].1)
+                        w.str(bits[bi].2)
+                        bi = bi + 1u64
+                    }
+                }
+                .BlendPad2D { x, y, min_x, max_x, min_y, max_y } => {
+                    w.f32(x)
+                    w.f32(y)
+                    w.f32(min_x)
+                    w.f32(max_x)
+                    w.f32(min_y)
+                    w.f32(max_y)
+                }
+                .BlendTriangle3 { weights, corners, region_idx, regions } => {
+                    w.f32(weights[0])
+                    w.f32(weights[1])
+                    w.f32(weights[2])
+                    w.str(corners[0])
+                    w.str(corners[1])
+                    w.str(corners[2])
+                    w.u8(region_idx)
+                    w.u8(exc_len_u8(regions.len()))
+                    let ri: u64 = 0u64
+                    while ri < regions.len() {
+                        w.str(regions[ri])
+                        ri = ri + 1u64
+                    }
+                }
+                .ActionButton { payload } => {
+                    w.bytes(payload)
+                }
+                .Group { collapsed } => {
+                    w.u8(if collapsed { 1u8 } else { 0u8 })
+                }
+                .Readout { text } => {
+                    w.str(text)
+                }
+            }
+            ci = ci + 1u64
+        }
+        si = si + 1u64
+    }
+    ExtWriter.into_vec(move w)
+}
+
+pub fn decode_panel_v2(bytes: [u8]) -> Result<PanelV2, NativeExtError> {
+    let r = ExtReader.new(bytes, "BPN2")
+    let magic = r.u32()?
+    if magic != MAGIC_PANEL_V2 {
+        return .Err(exl_bad_magic("BPN2", magic))
+    }
+    let version = r.u16()?
+    if version != 2u16 {
+        return .Err(exl_unsupported_version("BPN2", version))
+    }
+    let flags = r.u16()?
+    let panel_id = exc_read_str(mut r)?
+    let title = exc_read_str(mut r)?
+    let slot_id = exc_read_str(mut r)?
+    let tab_count = r.u16()?.to_u64()
+    let tabs = Vec.with_capacity<str>(exc_cap(tab_count, r.remaining(), 4u64))
+    let ti: u64 = 0u64
+    while ti < tab_count {
+        let t = exc_read_str(mut r)?
+        tabs.push(move t)
+        ti = ti + 1u64
+    }
+    let section_count = r.u16()?.to_u64()
+    let sections = Vec.with_capacity<PanelSectionV2>(exc_cap(section_count, r.remaining(), 12u64))
+    let si: u64 = 0u64
+    while si < section_count {
+        let id = exc_read_str(mut r)?
+        let sec_title = exc_read_str(mut r)?
+        let collapsible = r.u8()? != 0u8
+        let tab_index = r.u8()?
+        let ctrl_count = r.u16()?.to_u64()
+        let controls = Vec.with_capacity<PanelControlV2>(exc_cap(ctrl_count, r.remaining(), 23u64))
+        let ci: u64 = 0u64
+        while ci < ctrl_count {
+            let kind = r.u8()?
+            let cid = exc_read_str(mut r)?
+            let clabel = exc_read_str(mut r)?
+            let bind_kind = r.u8()?
+            let byte_offset = r.u32()?
+            let param_id = r.u32()?
+            let op_name = exc_read_str(mut r)?
+            let payload = exc_read_payload(mut r, kind)?
+            controls.push(PanelControlV2 {
+                id: cid,
+                label: clabel,
+                bind_kind: bind_kind,
+                byte_offset: byte_offset,
+                param_id: param_id,
+                op_name: op_name,
+                payload: move payload,
+            })
+            ci = ci + 1u64
+        }
+        sections.push(PanelSectionV2 {
+            id: id,
+            title: sec_title,
+            collapsible: collapsible,
+            tab_index: tab_index,
+            controls: move controls,
+        })
+        si = si + 1u64
+    }
+    r.finish()?
+    .Ok(PanelV2 {
+        flags: flags,
+        panel_id: panel_id,
+        title: title,
+        slot_id: slot_id,
+        tabs: move tabs,
+        sections: move sections,
+    })
+}
+
+priv fn exc_read_payload(mut r: ExtReader, kind: u8) -> Result<PanelControlPayloadV2, NativeExtError> {
+    if kind == 0u8 {
+        let min_v = r.f32()?
+        let max_v = r.f32()?
+        let step_v = r.f32()?
+        let def_v = r.f32()?
+        let val_v = r.f32()?
+        let unit = exc_read_str(mut r)?
+        return .Ok(PanelControlPayloadV2.SliderF32 {
+            min: min_v,
+            max: max_v,
+            step: step_v,
+            default: def_v,
+            value: val_v,
+            unit: move unit,
+        })
+    }
+    if kind == 1u8 {
+        let min_v = r.i32()?
+        let max_v = r.i32()?
+        let step_v = r.i32()?
+        let def_v = r.i32()?
+        let val_v = r.i32()?
+        let unit = exc_read_str(mut r)?
+        return .Ok(PanelControlPayloadV2.SliderI32 {
+            min: min_v,
+            max: max_v,
+            step: step_v,
+            default: def_v,
+            value: val_v,
+            unit: move unit,
+        })
+    }
+    if kind == 2u8 {
+        let value = r.u32()?
+        let default = r.u32()?
+        let opt_count = r.u16()?.to_u64()
+        let options = Vec.with_capacity<(u32, str, str)>(exc_cap(opt_count, r.remaining(), 12u64))
+        let i: u64 = 0u64
+        while i < opt_count {
+            let ov = r.u32()?
+            let oid = exc_read_str(mut r)?
+            let olbl = exc_read_str(mut r)?
+            options.push((ov, move oid, move olbl))
+            i = i + 1u64
+        }
+        return .Ok(PanelControlPayloadV2.Dropdown {
+            value: value,
+            default: default,
+            options: move options,
+        })
+    }
+    if kind == 3u8 {
+        let value = r.u8()? != 0u8
+        let default = r.u8()? != 0u8
+        let bit_mask = r.u32()?
+        return .Ok(PanelControlPayloadV2.Toggle {
+            value: value,
+            default: default,
+            bit_mask: bit_mask,
+        })
+    }
+    if kind == 4u8 {
+        let value = r.u32()?
+        let default = r.u32()?
+        let bit_count = r.u16()?.to_u64()
+        let bits = Vec.with_capacity<(u8, str, str)>(exc_cap(bit_count, r.remaining(), 9u64))
+        let i: u64 = 0u64
+        while i < bit_count {
+            let bit = r.u8()?
+            let bid = exc_read_str(mut r)?
+            let blbl = exc_read_str(mut r)?
+            bits.push((bit, move bid, move blbl))
+            i = i + 1u64
+        }
+        return .Ok(PanelControlPayloadV2.Bitmask {
+            value: value,
+            default: default,
+            bits: move bits,
+        })
+    }
+    if kind == 5u8 {
+        let x = r.f32()?
+        let y = r.f32()?
+        let min_x = r.f32()?
+        let max_x = r.f32()?
+        let min_y = r.f32()?
+        let max_y = r.f32()?
+        return .Ok(PanelControlPayloadV2.BlendPad2D {
+            x: x,
+            y: y,
+            min_x: min_x,
+            max_x: max_x,
+            min_y: min_y,
+            max_y: max_y,
+        })
+    }
+    if kind == 6u8 {
+        let w0 = r.f32()?
+        let w1 = r.f32()?
+        let w2 = r.f32()?
+        let c0 = exc_read_str(mut r)?
+        let c1 = exc_read_str(mut r)?
+        let c2 = exc_read_str(mut r)?
+        let region_idx = r.u8()?
+        let reg_count = r.u8()?.to_u64()
+        let regions = Vec.with_capacity<str>(exc_cap(reg_count, r.remaining(), 4u64))
+        let i: u64 = 0u64
+        while i < reg_count {
+            let reg = exc_read_str(mut r)?
+            regions.push(move reg)
+            i = i + 1u64
+        }
+        let weights: [f32; 3] = [w0, w1, w2]
+        let corners: [str; 3] = [c0, c1, c2]
+        return .Ok(PanelControlPayloadV2.BlendTriangle3 {
+            weights: weights,
+            corners: corners,
+            region_idx: region_idx,
+            regions: move regions,
+        })
+    }
+    if kind == 7u8 {
+        let payload = r.bytes()?
+        return .Ok(PanelControlPayloadV2.ActionButton { payload: move payload })
+    }
+    if kind == 8u8 {
+        let collapsed = r.u8()? != 0u8
+        return .Ok(PanelControlPayloadV2.Group { collapsed: collapsed })
+    }
+    if kind == 9u8 {
+        let text = exc_read_str(mut r)?
+        return .Ok(PanelControlPayloadV2.Readout { text: move text })
+    }
+    .Err(exl_invalid_binary("BPN2", "unknown control kind $kind"))
+}
+
+// ============================================================================
+// BOV1 / BVE1: overlay primitives and overlay pointer events
+// ============================================================================
+
+pub struct OverlayPrimV1 {
+    pub kind: u8
+    pub hit_id: u32
+    pub color_rgba: u32
+    pub size: f32
+    pub label: str
+    pub points: Vec<[f32; 3]>
+}
+
+pub struct OverlayV1 {
+    pub flags: u16
+    pub overlay_id: str
+    pub primitives: Vec<OverlayPrimV1>
+}
+
+pub fn encode_overlay_v1(ov: OverlayV1) -> Vec<u8> {
+    let w = ExtWriter.new()
+    w.u32(MAGIC_OVERLAY_V1)
+    w.u16(1u16)
+    w.u16(ov.flags)
+    w.str(ov.overlay_id)
+    w.u32(exc_len_u32(ov.primitives.len()))
+    let pi: u64 = 0u64
+    while pi < ov.primitives.len() {
+        let p = ov.primitives[pi]
+        w.u8(p.kind)
+        w.u32(p.hit_id)
+        w.u32(p.color_rgba)
+        w.f32(p.size)
+        w.str(p.label)
+        w.u32(exc_len_u32(p.points.len()))
+        let ki: u64 = 0u64
+        while ki < p.points.len() {
+            w.f32(p.points[ki][0])
+            w.f32(p.points[ki][1])
+            w.f32(p.points[ki][2])
+            ki = ki + 1u64
+        }
+        pi = pi + 1u64
+    }
+    ExtWriter.into_vec(move w)
+}
+
+pub fn decode_overlay_v1(bytes: [u8]) -> Result<OverlayV1, NativeExtError> {
+    let r = ExtReader.new(bytes, "BOV1")
+    let magic = r.u32()?
+    if magic != MAGIC_OVERLAY_V1 {
+        return .Err(exl_bad_magic("BOV1", magic))
+    }
+    let version = r.u16()?
+    if version != 1u16 {
+        return .Err(exl_unsupported_version("BOV1", version))
+    }
+    let flags = r.u16()?
+    let overlay_id = exc_read_str(mut r)?
+    let count = r.u32()?.to_u64()
+    let primitives = Vec.with_capacity<OverlayPrimV1>(exc_cap(count, r.remaining(), 21u64))
+    let pi: u64 = 0u64
+    while pi < count {
+        let kind = r.u8()?
+        let hit_id = r.u32()?
+        let color_rgba = r.u32()?
+        let size = r.f32()?
+        let label = exc_read_str(mut r)?
+        let pt_count = r.u32()?.to_u64()
+        let points = Vec.with_capacity<[f32; 3]>(exc_cap(pt_count, r.remaining(), 12u64))
+        let ki: u64 = 0u64
+        while ki < pt_count {
+            let x = r.f32()?
+            let y = r.f32()?
+            let z = r.f32()?
+            points.push([x, y, z])
+            ki = ki + 1u64
+        }
+        primitives.push(OverlayPrimV1 {
+            kind: kind,
+            hit_id: hit_id,
+            color_rgba: color_rgba,
+            size: size,
+            label: move label,
+            points: move points,
+        })
+        pi = pi + 1u64
+    }
+    r.finish()?
+    .Ok(OverlayV1 {
+        flags: flags,
+        overlay_id: overlay_id,
+        primitives: move primitives,
+    })
+}
+
+@derive(Copy, std.Eq)
+pub struct OverlayEventV1 {
+    pub phase: u8
+    pub flags: u8
+    pub hit_id: u32
+    pub pos: [f32; 3]
+    pub delta: [f32; 3]
+    pub frame: f32
+}
+
+pub fn encode_overlay_event_v1(ev: OverlayEventV1) -> Vec<u8> {
+    let w = ExtWriter.new()
+    w.u32(MAGIC_OVERLAY_EVT_V1)
+    w.u8(ev.phase)
+    w.u8(ev.flags)
+    w.u16(0u16)
+    w.u32(ev.hit_id)
+    w.f32(ev.pos[0])
+    w.f32(ev.pos[1])
+    w.f32(ev.pos[2])
+    w.f32(ev.delta[0])
+    w.f32(ev.delta[1])
+    w.f32(ev.delta[2])
+    w.f32(ev.frame)
+    ExtWriter.into_vec(move w)
+}
+
+pub fn decode_overlay_event_v1(bytes: [u8]) -> Result<OverlayEventV1, NativeExtError> {
+    let r = ExtReader.new(bytes, "BVE1")
+    let magic = r.u32()?
+    if magic != MAGIC_OVERLAY_EVT_V1 {
+        return .Err(exl_bad_magic("BVE1", magic))
+    }
+    let phase = r.u8()?
+    let flags = r.u8()?
+    let _reserved = r.u16()?
+    let hit_id = r.u32()?
+    let p0 = r.f32()?
+    let p1 = r.f32()?
+    let p2 = r.f32()?
+    let d0 = r.f32()?
+    let d1 = r.f32()?
+    let d2 = r.f32()?
+    let frame = r.f32()?
+    r.finish()?
+    .Ok(OverlayEventV1 {
+        phase: phase,
+        flags: flags,
+        hit_id: hit_id,
+        pos: [p0, p1, p2],
+        delta: [d0, d1, d2],
+        frame: frame,
+    })
+}
+
+// ============================================================================
+// BEV2: evaluator mesh + bone output
+// ============================================================================
+
+pub struct EvalMeshV2 {
+    pub name: str
+    pub color_rgba: [u8; 4]
+    pub roughness: f32
+    pub metallic: f32
+    pub positions: Vec<[f32; 3]>
+    pub normals: Option<Vec<[f32; 3]>>
+    pub uvs: Option<Vec<[f32; 2]>>
+    pub triangles: Vec<[u32; 3]>
+    pub tri_mask_bits: Option<Vec<u8>>
+}
+
+pub struct EvalOutputV2 {
+    pub flags: u16
+    pub eval_ns: u64
+    pub meshes: Vec<EvalMeshV2>
+    pub bones: Vec<EvalBoneV2>
+    pub export_blob: Vec<u8>
+    pub metrics_blob: Vec<u8>
+}
+
+pub fn decode_eval_v2(bytes: [u8]) -> Result<EvalOutputV2, NativeExtError> {
+    let r = ExtReader.new(bytes, "BEV2")
+    let magic = r.u32()?
+    if magic != MAGIC_EVAL_V2 {
+        return .Err(exl_bad_magic("BEV2", magic))
+    }
+    let version = r.u16()?
+    if version != 2u16 {
+        return .Err(exl_unsupported_version("BEV2", version))
+    }
+    let flags = r.u16()?
+    let eval_ns = r.u64()?
+    let mesh_count = r.u16()?.to_u64()
+    let bone_count = r.u16()?.to_u64()
+    let export_blob_len = r.u32()?.to_u64()
+    let metrics_blob_len = r.u32()?.to_u64()
+
+    let meshes = Vec.with_capacity<EvalMeshV2>(exc_cap(mesh_count, r.remaining(), 27u64))
+    let mi: u64 = 0u64
+    while mi < mesh_count {
+        let name = exc_read_str(mut r)?
+        let vc = r.u32()?
+        let tc = r.u32()?
+        let has_normals = r.u8()? != 0u8
+        let has_uvs = r.u8()? != 0u8
+        let has_tri_mask = r.u8()? != 0u8
+        let col = r.take(4u64)?
+        let color_rgba: [u8; 4] = [col[0], col[1], col[2], col[3]]
+        let roughness = r.f32()?
+        let metallic = r.f32()?
+        let vc64 = vc.to_u64()
+        let tc64 = tc.to_u64()
+        let positions = Vec.with_capacity<[f32; 3]>(exc_cap(vc64, r.remaining(), 12u64))
+        let vi: u64 = 0u64
+        while vi < vc64 {
+            let x = r.f32()?
+            let y = r.f32()?
+            let z = r.f32()?
+            positions.push([x, y, z])
+            vi = vi + 1u64
+        }
+        let normals: Option<Vec<[f32; 3]>> = .None
+        if has_normals {
+            let nv = Vec.with_capacity<[f32; 3]>(exc_cap(vc64, r.remaining(), 12u64))
+            let ni: u64 = 0u64
+            while ni < vc64 {
+                let x = r.f32()?
+                let y = r.f32()?
+                let z = r.f32()?
+                nv.push([x, y, z])
+                ni = ni + 1u64
+            }
+            normals = .Some(move nv)
+        }
+        let uvs: Option<Vec<[f32; 2]>> = .None
+        if has_uvs {
+            let uv = Vec.with_capacity<[f32; 2]>(exc_cap(vc64, r.remaining(), 8u64))
+            let ui: u64 = 0u64
+            while ui < vc64 {
+                let u = r.f32()?
+                let v = r.f32()?
+                uv.push([u, v])
+                ui = ui + 1u64
+            }
+            uvs = .Some(move uv)
+        }
+        let triangles = Vec.with_capacity<[u32; 3]>(exc_cap(tc64, r.remaining(), 12u64))
+        let ti: u64 = 0u64
+        while ti < tc64 {
+            let a = r.u32()?
+            let b = r.u32()?
+            let c = r.u32()?
+            if a.to_u64() >= vc64 || b.to_u64() >= vc64 || c.to_u64() >= vc64 {
+                return .Err(ExtReader.err(r, "triangle vertex index out of bounds"))
+            }
+            triangles.push([a, b, c])
+            ti = ti + 1u64
+        }
+        let tri_mask_bits: Option<Vec<u8>> = .None
+        if has_tri_mask {
+            let byte_len = (tc64 + 7u64) / 8u64
+            let raw = r.take(byte_len)?
+            tri_mask_bits = .Some(raw.to_vec())
+        }
+        meshes.push(EvalMeshV2 {
+            name: name,
+            color_rgba: color_rgba,
+            roughness: roughness,
+            metallic: metallic,
+            positions: move positions,
+            normals: move normals,
+            uvs: move uvs,
+            triangles: move triangles,
+            tri_mask_bits: move tri_mask_bits,
+        })
+        mi = mi + 1u64
+    }
+
+    let bones = Vec.with_capacity<EvalBoneV2>(exc_cap(bone_count, r.remaining(), 80u64))
+    let bi: u64 = 0u64
+    while bi < bone_count {
+        let bname = exc_read_str(mut r)?
+        let parent_idx = r.i32()?
+        let h0 = r.f32()?
+        let h1 = r.f32()?
+        let h2 = r.f32()?
+        let t0 = r.f32()?
+        let t1 = r.f32()?
+        let t2 = r.f32()?
+        let mat: [f32; 12] = [0.0f32; 12]
+        let mk: u64 = 0u64
+        while mk < 12u64 {
+            mat[mk] = r.f32()?
+            mk = mk + 1u64
+        }
+        bones.push(EvalBoneV2 {
+            name: bname,
+            parent_idx: parent_idx,
+            head: [h0, h1, h2],
+            tail: [t0, t1, t2],
+            world_mat3x4: mat,
+        })
+        bi = bi + 1u64
+    }
+
+    let export_raw = r.take(export_blob_len)?
+    let export_blob = export_raw.to_vec()
+    let metrics_raw = r.take(metrics_blob_len)?
+    let metrics_blob = metrics_raw.to_vec()
+    r.finish()?
+    .Ok(EvalOutputV2 {
+        flags: flags,
+        eval_ns: eval_ns,
+        meshes: move meshes,
+        bones: move bones,
+        export_blob: move export_blob,
+        metrics_blob: move metrics_blob,
+    })
+}
+
+// ============================================================================
+// BLV2: loaded extension catalog listing
+// ============================================================================
+
+pub fn encode_ext_list_v2(list: [NativeExtInfo]) -> Vec<u8> {
+    let w = ExtWriter.new()
+    w.u32(MAGIC_EXT_LIST_V2)
+    w.u16(2u16)
+    w.u16(exc_len_u16(list.len()))
+    let ei: u64 = 0u64
+    while ei < list.len() {
+        let ext = list[ei]
+        w.str(ext.ext_id)
+        w.str(ext.version)
+        w.str(ext.name)
+        w.str(ext.summary)
+        w.str(ext.library_path)
+        w.u16(exc_len_u16(ext.ops.len()))
+        let oi: u64 = 0u64
+        while oi < ext.ops.len() {
+            let op = ext.ops[oi]
+            w.str(op.name)
+            w.str(op.doc)
+            w.u32(op.req_schema_tag)
+            w.u32(op.resp_schema_tag)
+            w.u32(op.flags)
+            oi = oi + 1u64
+        }
+        w.u16(exc_len_u16(ext.state_slots.len()))
+        let si: u64 = 0u64
+        while si < ext.state_slots.len() {
+            let sl = ext.state_slots[si]
+            w.str(sl.slot_id)
+            w.u32(sl.magic)
+            w.u32(sl.version)
+            w.u32(sl.byte_size)
+            w.u8(if sl.blendable { 1u8 } else { 0u8 })
+            si = si + 1u64
+        }
+        w.u16(exc_len_u16(ext.evaluators.len()))
+        let evi: u64 = 0u64
+        while evi < ext.evaluators.len() {
+            let ev = ext.evaluators[evi]
+            w.str(ev.eval_id)
+            w.str(ev.slot_id)
+            w.u32(ev.flags)
+            evi = evi + 1u64
+        }
+        w.u16(exc_len_u16(ext.panels.len()))
+        let pni: u64 = 0u64
+        while pni < ext.panels.len() {
+            let pn = ext.panels[pni]
+            w.str(pn.panel_id)
+            w.str(pn.title)
+            w.str(pn.slot_id)
+            w.u32(pn.flags)
+            pni = pni + 1u64
+        }
+        w.u16(exc_len_u16(ext.overlays.len()))
+        let ovi: u64 = 0u64
+        while ovi < ext.overlays.len() {
+            let ov = ext.overlays[ovi]
+            w.str(ov.overlay_id)
+            w.str(ov.slot_id)
+            w.u32(ov.flags)
+            ovi = ovi + 1u64
+        }
+        ei = ei + 1u64
+    }
+    ExtWriter.into_vec(move w)
+}
+
+pub fn decode_ext_list_v2(bytes: [u8]) -> Result<Vec<NativeExtInfo>, NativeExtError> {
+    let r = ExtReader.new(bytes, "BLV2")
+    let magic = r.u32()?
+    if magic != MAGIC_EXT_LIST_V2 {
+        return .Err(exl_bad_magic("BLV2", magic))
+    }
+    let version = r.u16()?
+    if version != 2u16 {
+        return .Err(exl_unsupported_version("BLV2", version))
+    }
+    let count = r.u16()?.to_u64()
+    let out = Vec.with_capacity<NativeExtInfo>(exc_cap(count, r.remaining(), 30u64))
+    let ei: u64 = 0u64
+    while ei < count {
+        let ext_id = exc_read_str(mut r)?
+        let ext_version = exc_read_str(mut r)?
+        let name = exc_read_str(mut r)?
+        let summary = exc_read_str(mut r)?
+        let library_path = exc_read_str(mut r)?
+        let op_count = r.u16()?.to_u64()
+        let ops = Vec.with_capacity<NativeOpInfo>(exc_cap(op_count, r.remaining(), 20u64))
+        let oi: u64 = 0u64
+        while oi < op_count {
+            let oname = exc_read_str(mut r)?
+            let odoc = exc_read_str(mut r)?
+            let req_tag = r.u32()?
+            let resp_tag = r.u32()?
+            let oflags = r.u32()?
+            ops.push(NativeOpInfo {
+                name: oname,
+                doc: odoc,
+                req_schema_tag: req_tag,
+                resp_schema_tag: resp_tag,
+                flags: oflags,
+            })
+            oi = oi + 1u64
+        }
+        let slot_count = r.u16()?.to_u64()
+        let state_slots = Vec.with_capacity<NativeSlotInfo>(exc_cap(slot_count, r.remaining(), 17u64))
+        let si: u64 = 0u64
+        while si < slot_count {
+            let slot_id = exc_read_str(mut r)?
+            let smagic = r.u32()?
+            let sversion = r.u32()?
+            let byte_size = r.u32()?
+            let blendable = r.u8()? != 0u8
+            state_slots.push(NativeSlotInfo {
+                slot_id: slot_id,
+                magic: smagic,
+                version: sversion,
+                byte_size: byte_size,
+                blendable: blendable,
+            })
+            si = si + 1u64
+        }
+        let eval_count = r.u16()?.to_u64()
+        let evaluators = Vec.with_capacity<NativeEvaluatorInfo>(exc_cap(eval_count, r.remaining(), 12u64))
+        let evi: u64 = 0u64
+        while evi < eval_count {
+            let eval_id = exc_read_str(mut r)?
+            let eslot_id = exc_read_str(mut r)?
+            let eflags = r.u32()?
+            evaluators.push(NativeEvaluatorInfo {
+                eval_id: eval_id,
+                slot_id: eslot_id,
+                flags: eflags,
+            })
+            evi = evi + 1u64
+        }
+        let panel_count = r.u16()?.to_u64()
+        let panels = Vec.with_capacity<NativePanelInfo>(exc_cap(panel_count, r.remaining(), 16u64))
+        let pni: u64 = 0u64
+        while pni < panel_count {
+            let panel_id = exc_read_str(mut r)?
+            let ptitle = exc_read_str(mut r)?
+            let pslot_id = exc_read_str(mut r)?
+            let pflags = r.u32()?
+            panels.push(NativePanelInfo {
+                panel_id: panel_id,
+                title: ptitle,
+                slot_id: pslot_id,
+                flags: pflags,
+            })
+            pni = pni + 1u64
+        }
+        let ov_count = r.u16()?.to_u64()
+        let overlays = Vec.with_capacity<NativeOverlayInfo>(exc_cap(ov_count, r.remaining(), 12u64))
+        let ovi: u64 = 0u64
+        while ovi < ov_count {
+            let overlay_id = exc_read_str(mut r)?
+            let oslot_id = exc_read_str(mut r)?
+            let ovflags = r.u32()?
+            overlays.push(NativeOverlayInfo {
+                overlay_id: overlay_id,
+                slot_id: oslot_id,
+                flags: ovflags,
+            })
+            ovi = ovi + 1u64
+        }
+        out.push(NativeExtInfo {
+            ext_id: ext_id,
+            version: ext_version,
+            name: name,
+            summary: summary,
+            library_path: library_path,
+            ops: move ops,
+            state_slots: move state_slots,
+            evaluators: move evaluators,
+            panels: move panels,
+            overlays: move overlays,
+            root_dir: "",
+            assets_dir: "",
+            actors: Vec.new<NativeActorInfo>(),
+            libraries: Vec.new<NativeLibraryInfo>(),
+        })
+        ei = ei + 1u64
+    }
+    r.finish()?
+    .Ok(move out)
+}

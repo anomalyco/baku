@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.svg.colors
+
+/// The CSS/SVG named colors (the stock add-on's spelling), as sRGB bytes.
+/// Lookup is exact and lowercase, matching how callers hand the name over.
+pub fn named_rgb_u8(name: str) -> Option<[u8; 3]> {
+    match name {
+        "aliceblue" => .Some([240u8, 248u8, 255u8]),
+        "antiquewhite" => .Some([250u8, 235u8, 215u8]),
+        "aqua" => .Some([0u8, 255u8, 255u8]),
+        "aquamarine" => .Some([127u8, 255u8, 212u8]),
+        "azure" => .Some([240u8, 255u8, 255u8]),
+        "beige" => .Some([245u8, 245u8, 220u8]),
+        "bisque" => .Some([255u8, 228u8, 196u8]),
+        "black" => .Some([0u8, 0u8, 0u8]),
+        "blanchedalmond" => .Some([255u8, 235u8, 205u8]),
+        "blue" => .Some([0u8, 0u8, 255u8]),
+        "blueviolet" => .Some([138u8, 43u8, 226u8]),
+        "brown" => .Some([165u8, 42u8, 42u8]),
+        "burlywood" => .Some([222u8, 184u8, 135u8]),
+        "cadetblue" => .Some([95u8, 158u8, 160u8]),
+        "chartreuse" => .Some([127u8, 255u8, 0u8]),
+        "chocolate" => .Some([210u8, 105u8, 30u8]),
+        "coral" => .Some([255u8, 127u8, 80u8]),
+        "cornflowerblue" => .Some([100u8, 149u8, 237u8]),
+        "cornsilk" => .Some([255u8, 248u8, 220u8]),
+        "crimson" => .Some([220u8, 20u8, 60u8]),
+        "cyan" => .Some([0u8, 255u8, 255u8]),
+        "darkblue" => .Some([0u8, 0u8, 139u8]),
+        "darkcyan" => .Some([0u8, 139u8, 139u8]),
+        "darkgoldenrod" => .Some([184u8, 134u8, 11u8]),
+        "darkgray" => .Some([169u8, 169u8, 169u8]),
+        "darkgreen" => .Some([0u8, 100u8, 0u8]),
+        "darkgrey" => .Some([169u8, 169u8, 169u8]),
+        "darkkhaki" => .Some([189u8, 183u8, 107u8]),
+        "darkmagenta" => .Some([139u8, 0u8, 139u8]),
+        "darkolivegreen" => .Some([85u8, 107u8, 47u8]),
+        "darkorange" => .Some([255u8, 140u8, 0u8]),
+        "darkorchid" => .Some([153u8, 50u8, 204u8]),
+        "darkred" => .Some([139u8, 0u8, 0u8]),
+        "darksalmon" => .Some([233u8, 150u8, 122u8]),
+        "darkseagreen" => .Some([143u8, 188u8, 143u8]),
+        "darkslateblue" => .Some([72u8, 61u8, 139u8]),
+        "darkslategray" => .Some([47u8, 79u8, 79u8]),
+        "darkslategrey" => .Some([47u8, 79u8, 79u8]),
+        "darkturquoise" => .Some([0u8, 206u8, 209u8]),
+        "darkviolet" => .Some([148u8, 0u8, 211u8]),
+        "deeppink" => .Some([255u8, 20u8, 147u8]),
+        "deepskyblue" => .Some([0u8, 191u8, 255u8]),
+        "dimgray" => .Some([105u8, 105u8, 105u8]),
+        "dimgrey" => .Some([105u8, 105u8, 105u8]),
+        "dodgerblue" => .Some([30u8, 144u8, 255u8]),
+        "firebrick" => .Some([178u8, 34u8, 34u8]),
+        "floralwhite" => .Some([255u8, 250u8, 240u8]),
+        "forestgreen" => .Some([34u8, 139u8, 34u8]),
+        "fuchsia" => .Some([255u8, 0u8, 255u8]),
+        "gainsboro" => .Some([220u8, 220u8, 220u8]),
+        "ghostwhite" => .Some([248u8, 248u8, 255u8]),
+        "gold" => .Some([255u8, 215u8, 0u8]),
+        "goldenrod" => .Some([218u8, 165u8, 32u8]),
+        "gray" => .Some([128u8, 128u8, 128u8]),
+        "grey" => .Some([128u8, 128u8, 128u8]),
+        "green" => .Some([0u8, 128u8, 0u8]),
+        "greenyellow" => .Some([173u8, 255u8, 47u8]),
+        "honeydew" => .Some([240u8, 255u8, 240u8]),
+        "hotpink" => .Some([255u8, 105u8, 180u8]),
+        "indianred" => .Some([205u8, 92u8, 92u8]),
+        "indigo" => .Some([75u8, 0u8, 130u8]),
+        "ivory" => .Some([255u8, 255u8, 240u8]),
+        "khaki" => .Some([240u8, 230u8, 140u8]),
+        "lavender" => .Some([230u8, 230u8, 250u8]),
+        "lavenderblush" => .Some([255u8, 240u8, 245u8]),
+        "lawngreen" => .Some([124u8, 252u8, 0u8]),
+        "lemonchiffon" => .Some([255u8, 250u8, 205u8]),
+        "lightblue" => .Some([173u8, 216u8, 230u8]),
+        "lightcoral" => .Some([240u8, 128u8, 128u8]),
+        "lightcyan" => .Some([224u8, 255u8, 255u8]),
+        "lightgoldenrodyellow" => .Some([250u8, 250u8, 210u8]),
+        "lightgray" => .Some([211u8, 211u8, 211u8]),
+        "lightgreen" => .Some([144u8, 238u8, 144u8]),
+        "lightgrey" => .Some([211u8, 211u8, 211u8]),
+        "lightpink" => .Some([255u8, 182u8, 193u8]),
+        "lightsalmon" => .Some([255u8, 160u8, 122u8]),
+        "lightseagreen" => .Some([32u8, 178u8, 170u8]),
+        "lightskyblue" => .Some([135u8, 206u8, 250u8]),
+        "lightslategray" => .Some([119u8, 136u8, 153u8]),
+        "lightslategrey" => .Some([119u8, 136u8, 153u8]),
+        "lightsteelblue" => .Some([176u8, 196u8, 222u8]),
+        "lightyellow" => .Some([255u8, 255u8, 224u8]),
+        "lime" => .Some([0u8, 255u8, 0u8]),
+        "limegreen" => .Some([50u8, 205u8, 50u8]),
+        "linen" => .Some([250u8, 240u8, 230u8]),
+        "magenta" => .Some([255u8, 0u8, 255u8]),
+        "maroon" => .Some([128u8, 0u8, 0u8]),
+        "mediumaquamarine" => .Some([102u8, 205u8, 170u8]),
+        "mediumblue" => .Some([0u8, 0u8, 205u8]),
+        "mediumorchid" => .Some([186u8, 85u8, 211u8]),
+        "mediumpurple" => .Some([147u8, 112u8, 219u8]),
+        "mediumseagreen" => .Some([60u8, 179u8, 113u8]),
+        "mediumslateblue" => .Some([123u8, 104u8, 238u8]),
+        "mediumspringgreen" => .Some([0u8, 250u8, 154u8]),
+        "mediumturquoise" => .Some([72u8, 209u8, 204u8]),
+        "mediumvioletred" => .Some([199u8, 21u8, 133u8]),
+        "midnightblue" => .Some([25u8, 25u8, 112u8]),
+        "mintcream" => .Some([245u8, 255u8, 250u8]),
+        "mistyrose" => .Some([255u8, 228u8, 225u8]),
+        "moccasin" => .Some([255u8, 228u8, 181u8]),
+        "navajowhite" => .Some([255u8, 222u8, 173u8]),
+        "navy" => .Some([0u8, 0u8, 128u8]),
+        "oldlace" => .Some([253u8, 245u8, 230u8]),
+        "olive" => .Some([128u8, 128u8, 0u8]),
+        "olivedrab" => .Some([107u8, 142u8, 35u8]),
+        "orange" => .Some([255u8, 165u8, 0u8]),
+        "orangered" => .Some([255u8, 69u8, 0u8]),
+        "orchid" => .Some([218u8, 112u8, 214u8]),
+        "palegoldenrod" => .Some([238u8, 232u8, 170u8]),
+        "palegreen" => .Some([152u8, 251u8, 152u8]),
+        "paleturquoise" => .Some([175u8, 238u8, 238u8]),
+        "palevioletred" => .Some([219u8, 112u8, 147u8]),
+        "papayawhip" => .Some([255u8, 239u8, 213u8]),
+        "peachpuff" => .Some([255u8, 218u8, 185u8]),
+        "peru" => .Some([205u8, 133u8, 63u8]),
+        "pink" => .Some([255u8, 192u8, 203u8]),
+        "plum" => .Some([221u8, 160u8, 221u8]),
+        "powderblue" => .Some([176u8, 224u8, 230u8]),
+        "purple" => .Some([128u8, 0u8, 128u8]),
+        "red" => .Some([255u8, 0u8, 0u8]),
+        "rosybrown" => .Some([188u8, 143u8, 143u8]),
+        "royalblue" => .Some([65u8, 105u8, 225u8]),
+        "saddlebrown" => .Some([139u8, 69u8, 19u8]),
+        "salmon" => .Some([250u8, 128u8, 114u8]),
+        "sandybrown" => .Some([244u8, 164u8, 96u8]),
+        "seagreen" => .Some([46u8, 139u8, 87u8]),
+        "seashell" => .Some([255u8, 245u8, 238u8]),
+        "sienna" => .Some([160u8, 82u8, 45u8]),
+        "silver" => .Some([192u8, 192u8, 192u8]),
+        "skyblue" => .Some([135u8, 206u8, 235u8]),
+        "slateblue" => .Some([106u8, 90u8, 205u8]),
+        "slategray" => .Some([112u8, 128u8, 144u8]),
+        "slategrey" => .Some([112u8, 128u8, 144u8]),
+        "snow" => .Some([255u8, 250u8, 250u8]),
+        "springgreen" => .Some([0u8, 255u8, 127u8]),
+        "steelblue" => .Some([70u8, 130u8, 180u8]),
+        "tan" => .Some([210u8, 180u8, 140u8]),
+        "teal" => .Some([0u8, 128u8, 128u8]),
+        "thistle" => .Some([216u8, 191u8, 216u8]),
+        "tomato" => .Some([255u8, 99u8, 71u8]),
+        "turquoise" => .Some([64u8, 224u8, 208u8]),
+        "violet" => .Some([238u8, 130u8, 238u8]),
+        "wheat" => .Some([245u8, 222u8, 179u8]),
+        "white" => .Some([255u8, 255u8, 255u8]),
+        "whitesmoke" => .Some([245u8, 245u8, 245u8]),
+        "yellow" => .Some([255u8, 255u8, 0u8]),
+        "yellowgreen" => .Some([154u8, 205u8, 50u8]),
+        _ => .None,
+    }
+}
+
+/// The RGB channels of a named color as f64 bytes, exactly as the stock table spells the name.
+pub fn named(name: str) -> Option<[f64; 3]> {
+    match named_rgb_u8(name) {
+        .Some(c) => .Some([c[0].to_f64(), c[1].to_f64(), c[2].to_f64()]),
+        .None => .None,
+    }
+}
+
+/// The RGB channels of a named color as f32 bytes (0..=255).
+pub fn lookup_color(name: str) -> Option<[f32; 3]> {
+    match named_rgb_u8(name) {
+        .Some(c) => .Some([c[0].to_f32(), c[1].to_f32(), c[2].to_f32()]),
+        .None => .None,
+    }
+}
+
+/// `SVGGetMaterial`'s color recognition: a hex color, a named color, or `rgb(r, g, b)`.
+///
+/// Returns the key the material cache uses (the color with its leading '#' removed) and the
+/// color's sRGB bytes as f64 channels. `None` is a spelling stock does not understand, which
+/// it treats as no fill when the value came from an attribute or style.
+pub fn parse_color(color: str) -> Option<(str, [f64; 3])> {
+    match ba_commands.jv.strip_prefix(color, "#") {
+        .Some(hex) => parse_hex_payload(hex),
+        .None => match named(color) {
+            .Some(rgb) => .Some((color.clone(), rgb)),
+            .None => match parse_rgb_function(color) {
+                .Some(rgb) => .Some((color.clone(), rgb)),
+                .None => .None,
+            },
+        },
+    }
+}
+
+/// `parse_color`, with the RGB channels as f32 bytes.
+pub fn parse_color_f32(color: str) -> Option<(str, [f32; 3])> {
+    match parse_color(color) {
+        .Some((key, rgb)) => .Some((key, [rgb[0].to_f32(), rgb[1].to_f32(), rgb[2].to_f32()])),
+        .None => .None,
+    }
+}
+
+/// The hex spelling after '#': a 3-char shorthand expands to 6 chars (preserving case); any
+/// spelling of at least 6 hex digits uses its first six and keeps the full text as the key.
+priv fn parse_hex_payload(hex: str) -> Option<(str, [f64; 3])> {
+    let n = hex.len()
+    if n == 3 {
+        let b0 = hex.byte(0)
+        let b1 = hex.byte(1)
+        let b2 = hex.byte(2)
+        let n0 = match hex_nibble_ascii(b0) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let n1 = match hex_nibble_ascii(b1) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let n2 = match hex_nibble_ascii(b2) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let r = n0 * 17u8
+        let g = n1 * 17u8
+        let b = n2 * 17u8
+        let c0: str = hex[0..1]
+        let c1: str = hex[1..2]
+        let c2: str = hex[2..3]
+        let expanded: str = ""
+        expanded.push(c0)
+        expanded.push(c0)
+        expanded.push(c1)
+        expanded.push(c1)
+        expanded.push(c2)
+        expanded.push(c2)
+        return .Some((expanded, [r.to_f64(), g.to_f64(), b.to_f64()]))
+    }
+    if n < 6 {
+        return .None
+    }
+    let r = match hex_pair(hex.byte(0), hex.byte(1)) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let g = match hex_pair(hex.byte(2), hex.byte(3)) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let b = match hex_pair(hex.byte(4), hex.byte(5)) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some((hex.clone(), [r.to_f64(), g.to_f64(), b.to_f64()]))
+}
+
+priv fn hex_nibble_ascii(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10u8)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10u8)
+    }
+    .None
+}
+
+priv fn hex_pair(hi: u8, lo: u8) -> Option<u8> {
+    let h = match hex_nibble_ascii(hi) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let l = match hex_nibble_ascii(lo) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(h * 16u8 + l)
+}
+
+/// `^\s*rgb\s*\(\s*(\d+)\s*,\s*(\d+)\s*,(\d+)\s*\)\s*$`, without a regex.
+priv fn parse_rgb_function(text: str) -> Option<[f64; 3]> {
+    let n = text.len()
+    let i: u64 = 0
+    i = skip_ascii_ws(text, i)
+    if i + 3 > n {
+        return .None
+    }
+    if text.byte(i) != 'r' || text.byte(i + 1) != 'g' || text.byte(i + 2) != 'b' {
+        return .None
+    }
+    i = i + 3
+    i = skip_ascii_ws(text, i)
+    if i >= n || text.byte(i) != '(' {
+        return .None
+    }
+    i = i + 1
+    i = skip_ascii_ws(text, i)
+    let .Some((r, i1)) = scan_digits(text, i) else { return .None }
+    i = i1
+    i = skip_ascii_ws(text, i)
+    if i >= n || text.byte(i) != ',' {
+        return .None
+    }
+    i = i + 1
+    i = skip_ascii_ws(text, i)
+    let .Some((g, i2)) = scan_digits(text, i) else { return .None }
+    i = i2
+    i = skip_ascii_ws(text, i)
+    if i >= n || text.byte(i) != ',' {
+        return .None
+    }
+    i = i + 1
+    let .Some((b, i3)) = scan_digits(text, i) else { return .None }
+    i = i3
+    i = skip_ascii_ws(text, i)
+    if i >= n || text.byte(i) != ')' {
+        return .None
+    }
+    i = i + 1
+    i = skip_ascii_ws(text, i)
+    if i != n {
+        return .None
+    }
+    .Some([r, g, b])
+}
+
+/// Rust's `is_ascii_whitespace`: space, tab, LF, FF, CR (not VT).
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+}
+
+priv fn skip_ascii_ws(text: str, start: u64) -> u64 {
+    let n = text.len()
+    let i: u64 = start
+    while i < n && is_ascii_ws(text.byte(i)) {
+        i = i + 1
+    }
+    i
+}
+
+priv fn scan_digits(text: str, start: u64) -> Option<(f64, u64)> {
+    let n = text.len()
+    let begin: u64 = start
+    let i: u64 = start
+    while i < n && text.byte(i) >= '0' && text.byte(i) <= '9' {
+        i = i + 1
+    }
+    if i == begin {
+        return .None
+    }
+    let part: str = text[begin..i]
+    match ba_commands.jv.parse_f64_opt(part) {
+        .Some(v) => .Some((v, i)),
+        .None => .None,
+    }
+}

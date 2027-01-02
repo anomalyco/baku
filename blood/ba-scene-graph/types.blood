@@ -1,0 +1,481 @@
+namespace ba_scene_graph
+
+// BSG1 v1 records, identifiers, keys, and builder-facing scene types.
+
+pub const ENTITY_AUTHORED_HIDDEN: u32 = 1u32
+pub const IDENTITY_AFFINE: [f32; 12] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+
+@derive(Copy, Eq, Hash, Show)
+pub struct HashKey32 {
+    pub w0: u64,
+    pub w1: u64,
+    pub w2: u64,
+    pub w3: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct IdKey16 {
+    pub w0: u64,
+    pub w1: u64,
+}
+
+pub fn h_to_key(h: [u8; 32]) -> HashKey32 {
+    HashKey32 {
+        w0: std.bytes.load_u64_le(h, 0u64),
+        w1: std.bytes.load_u64_le(h, 8u64),
+        w2: std.bytes.load_u64_le(h, 16u64),
+        w3: std.bytes.load_u64_le(h, 24u64),
+    }
+}
+
+pub fn key_to_h(k: HashKey32) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let sh = i * 8u64
+        out[i] = ((k.w0 >> sh) & 0xffu64).to_u8()
+        out[8u64 + i] = ((k.w1 >> sh) & 0xffu64).to_u8()
+        out[16u64 + i] = ((k.w2 >> sh) & 0xffu64).to_u8()
+        out[24u64 + i] = ((k.w3 >> sh) & 0xffu64).to_u8()
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn id_to_key(id: [u8; 16]) -> IdKey16 {
+    IdKey16 {
+        w0: std.bytes.load_u64_le(id, 0u64),
+        w1: std.bytes.load_u64_le(id, 8u64),
+    }
+}
+
+pub fn key_to_id(k: IdKey16) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let sh = i * 8u64
+        out[i] = ((k.w0 >> sh) & 0xffu64).to_u8()
+        out[8u64 + i] = ((k.w1 >> sh) & 0xffu64).to_u8()
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn h_cmp(a: [u8; 32], b: [u8; 32]) -> i32 {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+        i = i + 1u64
+    }
+    0i32
+}
+
+pub fn id_cmp(a: [u8; 16], b: [u8; 16]) -> i32 {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+        i = i + 1u64
+    }
+    0i32
+}
+
+pub fn h_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn id_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn h_is_null(h: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if h[i] != 0u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn id_is_zero(id: [u8; 16]) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if id[i] != 0u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn h_null() -> [u8; 32] {
+    [0u8; 32]
+}
+
+pub fn id_zero() -> [u8; 16] {
+    [0u8; 16]
+}
+
+pub fn identity_affine() -> [f32; 12] {
+    [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+}
+
+pub const IDENTITY: [f32; 12] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+
+@derive(Eq, Show)
+pub enum BsgError {
+    Invalid { msg: str },
+    Size,
+    Digest,
+    Reference,
+    Depth,
+    Io { msg: str },
+}
+
+pub fn BsgError.format(e: BsgError) -> str {
+    match e {
+        .Invalid { msg } => "BSG1: ${msg}",
+        .Size => "BSG1 size or resource limit",
+        .Digest => "BSG1 digest mismatch",
+        .Reference => "BSG1 missing or mistyped slab",
+        .Depth => "BSG1 cyclic or too deep",
+        .Io { msg } => msg.clone(),
+    }
+}
+
+pub fn bsg_require(cond: bool, why: str) -> Result<(), BsgError> {
+    if cond { .Ok(()) } else { .Err(BsgError.Invalid { msg: why.clone() }) }
+}
+
+@derive(Eq, Show)
+pub struct Root {
+    pub document_id: [u8; 16] = [0u8; 16],
+    pub scene_id: [u8; 16] = [0u8; 16],
+    pub frame: i32 = 0i32,
+    pub subframe: f32 = 0.0f32,
+    pub fps_num: u32 = 0u32,
+    pub fps_den: u32 = 0u32,
+    pub required: u64 = 0u64,
+    pub pages: [u8; 32] = [0u8; 32],
+    pub geometry: [u8; 32] = [0u8; 32],
+    pub materials: [u8; 32] = [0u8; 32],
+    pub cameras: [u8; 32] = [0u8; 32],
+    pub lights: [u8; 32] = [0u8; 32],
+    pub world: [u8; 32] = [0u8; 32],
+    pub render: [u8; 32] = [0u8; 32],
+    pub color: [u8; 32] = [0u8; 32],
+    pub assets: [u8; 32] = [0u8; 32],
+    pub provenance: [u8; 32] = [0u8; 32],
+}
+
+pub fn Root.new() -> Root {
+    Root {}
+}
+
+@derive(Eq, Show)
+pub struct MeshRecord {
+    pub subtype: u32 = 0u32,
+    pub flags: u32 = 0u32,
+    pub vertices: u32 = 0u32,
+    pub triangles: u32 = 0u32,
+    pub positions: [u8; 32] = [0u8; 32],
+    pub indices: [u8; 32] = [0u8; 32],
+    pub normals: [u8; 32] = [0u8; 32],
+    pub uv: [u8; 32] = [0u8; 32],
+    pub tri_material: [u8; 32] = [0u8; 32],
+    pub tri_flags: [u8; 32] = [0u8; 32],
+    pub attrs: [u8; 32] = [0u8; 32],
+    pub slots: [u8; 32] = [0u8; 32],
+    pub author_topology: [u8; 32] = [0u8; 32],
+    pub deform: [u8; 32] = [0u8; 32],
+}
+
+pub fn MeshRecord.new() -> MeshRecord {
+    MeshRecord {}
+}
+
+@derive(Eq, Show)
+pub struct Attribute {
+    pub name: [u8; 32] = [0u8; 32],
+    pub domain: u16 = 0u16,
+    pub format: u16 = 0u16,
+    pub semantic: u16 = 0u16,
+    pub flags: u16 = 0u16,
+    pub count: u64 = 0u64,
+    pub data: [u8; 32] = [0u8; 32],
+}
+
+pub fn Attribute.new() -> Attribute {
+    Attribute {}
+}
+
+@derive(Eq, Show)
+pub struct Entity {
+    pub id: [u8; 16] = [0u8; 16],
+    pub parent: [u8; 16] = [0u8; 16],
+    pub geometry: [u8; 16] = [0u8; 16],
+    pub override_slots: [u8; 32] = [0u8; 32],
+    pub visibility: u32 = 63u32,
+    pub flags: u32 = 0u32,
+    pub transform: [f32; 12] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32],
+    pub motion: [u8; 32] = [0u8; 32],
+    pub attrs: [u8; 32] = [0u8; 32],
+    pub name: [u8; 32] = [0u8; 32],
+}
+
+pub fn Entity.new(id: [u8; 16]) -> Entity {
+    Entity {
+        id: id,
+        parent: [0u8; 16],
+        geometry: [0u8; 16],
+        override_slots: [0u8; 32],
+        visibility: 63u32,
+        flags: 0u32,
+        transform: identity_affine(),
+        motion: [0u8; 32],
+        attrs: [0u8; 32],
+        name: [0u8; 32],
+    }
+}
+
+@derive(Eq, Show)
+pub struct Motion {
+    pub n: u32 = 0u32,
+    pub mode: u32 = 0u32,
+    pub open: f32 = 0.0f32,
+    pub close: f32 = 0.0f32,
+    pub times: [u8; 32] = [0u8; 32],
+    pub values: [u8; 32] = [0u8; 32],
+}
+
+pub fn Motion.new() -> Motion {
+    Motion {}
+}
+
+@derive(Eq, Show)
+pub struct Camera {
+    pub entity: [u8; 16] = [0u8; 16],
+    pub projection: u32 = 0u32,
+    pub fit: u32 = 0u32,
+    pub lens_mm: f32 = 0.0f32,
+    pub sensor_x_mm: f32 = 0.0f32,
+    pub sensor_y_mm: f32 = 0.0f32,
+    pub shift_x: f32 = 0.0f32,
+    pub shift_y: f32 = 0.0f32,
+    pub ortho_scale: f32 = 0.0f32,
+    pub near: f32 = 0.0f32,
+    pub far: f32 = 0.0f32,
+    pub focus_m: f32 = 0.0f32,
+    pub fstop: f32 = 0.0f32,
+    pub aperture_ratio: f32 = 0.0f32,
+    pub blade_rotation: f32 = 0.0f32,
+    pub blades: u32 = 0u32,
+    pub options: [u8; 32] = [0u8; 32],
+}
+
+pub fn Camera.new() -> Camera {
+    Camera {}
+}
+
+@derive(Eq, Show)
+pub struct Light {
+    pub entity: [u8; 16] = [0u8; 16],
+    pub kind: u32 = 0u32,
+    pub flags: u32 = 0u32,
+    pub rgb: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub energy: f32 = 0.0f32,
+    pub size_x: f32 = 0.0f32,
+    pub size_y: f32 = 0.0f32,
+    pub radius: f32 = 0.0f32,
+    pub spot_angle: f32 = 0.0f32,
+    pub blend: f32 = 0.0f32,
+    pub sun_angle: f32 = 0.0f32,
+    pub shader: [u8; 32] = [0u8; 32],
+    pub options: [u8; 32] = [0u8; 32],
+}
+
+pub fn Light.new() -> Light {
+    Light {}
+}
+
+@derive(Eq, Show)
+pub struct World {
+    pub shader: [u8; 32] = [0u8; 32],
+    pub environment: [u8; 32] = [0u8; 32],
+    pub rotation: [f32; 12] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32],
+    pub strength: f32 = 1.0f32,
+    pub visibility: u32 = 63u32,
+    pub options: [u8; 32] = [0u8; 32],
+}
+
+pub fn World.new() -> World {
+    World {}
+}
+
+@derive(Eq, Show)
+pub struct RenderSettings {
+    pub width: u32 = 1920u32,
+    pub height: u32 = 1080u32,
+    pub aspect: [f32; 2] = [1.0f32, 1.0f32],
+    pub border: [f32; 4] = [0.0f32, 0.0f32, 1.0f32, 1.0f32],
+    pub shutter: [f32; 2] = [0.0f32, 0.0f32],
+    pub samples: u32 = 1u32,
+    pub seed: u32 = 0u32,
+    pub camera: [u8; 16] = [0u8; 16],
+    pub options: [u8; 32] = [0u8; 32],
+}
+
+pub fn RenderSettings.new() -> RenderSettings {
+    RenderSettings {}
+}
+
+@derive(Eq, Show)
+pub struct ColorConfig {
+    pub ocio_digest: [u8; 32] = [0u8; 32],
+    pub linear_space: [u8; 32] = [0u8; 32],
+    pub display: [u8; 32] = [0u8; 32],
+    pub view: [u8; 32] = [0u8; 32],
+    pub look: [u8; 32] = [0u8; 32],
+    pub exposure: f32 = 0.0f32,
+    pub gamma: f32 = 1.0f32,
+}
+
+pub fn ColorConfig.new() -> ColorConfig {
+    ColorConfig {}
+}
+
+pub struct AssetIndex {
+    pub map: Map<IdKey16, Vec<u8>> = Map.new<IdKey16, Vec<u8>>(),
+}
+
+pub fn AssetIndex.new() -> AssetIndex {
+    AssetIndex {}
+}
+
+pub fn AssetIndex.len(a: AssetIndex) -> u64 {
+    a.map.len()
+}
+
+pub fn AssetIndex.is_empty(a: AssetIndex) -> bool {
+    a.map.is_empty()
+}
+
+pub fn AssetIndex.contains(a: AssetIndex, id: [u8; 16]) -> bool {
+    a.map.contains(id_to_key(id))
+}
+
+pub fn AssetIndex.insert(mut a: AssetIndex, id: [u8; 16], move data: Vec<u8>) {
+    a.map.insert(move id_to_key(id), move data)
+}
+
+pub fn AssetIndex.lookup(a: AssetIndex, id: [u8; 16]) -> Option<Vec<u8>> {
+    a.map.lookup(id_to_key(id))
+}
+
+pub fn AssetIndex.intern_encoded(mut a: AssetIndex, parts: Vec<Vec<u8>>) -> Result<[u8; 32], BsgError> {
+    try {
+        .Ok(ty_asset_intern_encoded(mut a, parts)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn ty_asset_intern_encoded(mut a: AssetIndex, parts: Vec<Vec<u8>>) -> [u8; 32] fails { BsgError } {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let plen = parts[i].len()
+        if total > std.u64.MAX - plen {
+            fail BsgError.Size
+        }
+        total = total + plen
+        i = i + 1u64
+    }
+    if total > 2147483647u64 {
+        fail BsgError.Size
+    }
+    let h = slab_hasher(13u16, 1u16, 1u32, total, total)
+    i = 0u64
+    while i < parts.len() {
+        h.update(parts[i])
+        i = i + 1u64
+    }
+    let hash = h.finish()
+    let id: [u8; 16] = [0u8; 16]
+    let j: u64 = 0u64
+    while j < 16u64 {
+        id[j] = hash[j]
+        j = j + 1u64
+    }
+    let existing = a.map.lookup(id_to_key(id))
+    if existing is .Some(prev) {
+        if prev.len() != total {
+            fail BsgError.Digest
+        }
+        let off: u64 = 0u64
+        let p: u64 = 0u64
+        while p < parts.len() {
+            let part = parts[p]
+            let k: u64 = 0u64
+            while k < part.len() {
+                if prev[off + k] != part[k] {
+                    fail BsgError.Digest
+                }
+                k = k + 1u64
+            }
+            off = off + part.len()
+            p = p + 1u64
+        }
+    } else {
+        let joined = Vec.with_capacity<u8>(total)
+        i = 0u64
+        while i < parts.len() {
+            joined.push_bytes(parts[i])
+            i = i + 1u64
+        }
+        a.map.insert(move id_to_key(id), move joined)
+    }
+    hash
+}
+
+pub struct Scene {
+    pub document_id: [u8; 16] = [1u8; 16],
+    pub scene_id: [u8; 16] = [2u8; 16],
+    pub frame: i32 = 1i32,
+    pub subframe: f32 = 0.0f32,
+    pub fps: [u32; 2] = [24u32, 1u32],
+    pub entities: Map<IdKey16, Entity> = Map.new<IdKey16, Entity>(),
+    pub meshes: Map<IdKey16, Mesh> = Map.new<IdKey16, Mesh>(),
+    pub materials: Map<IdKey16, MaterialGraph> = Map.new<IdKey16, MaterialGraph>(),
+    pub cameras: Map<IdKey16, Camera> = Map.new<IdKey16, Camera>(),
+    pub lights: Map<IdKey16, Light> = Map.new<IdKey16, Light>(),
+    pub world: World = World {},
+    pub render: RenderSettings = RenderSettings {},
+    pub color: ColorConfig = ColorConfig {},
+    pub assets: AssetIndex = AssetIndex {},
+    pub provenance: str = "native",
+    pub resources: Resources,
+}
+
+pub struct Mesh {
+    pub positions: Vec<[f32; 3]> = [],
+    pub indices: Vec<[u32; 3]> = [],
+    pub normals: Vec<[f32; 3]> = [],
+    pub corner_normals: bool = false,
+    pub uv: Vec<[f32; 2]> = [],
+    pub tri_material: Vec<u32> = [],
+    pub tri_flags: Vec<u8> = [],
+    pub attrs: Vec<Attribute> = [],
+    pub slots: Vec<[u8; 16]> = [],
+    pub author_topology: [u8; 32] = [0u8; 32],
+    pub deform: [u8; 32] = [0u8; 32],
+}

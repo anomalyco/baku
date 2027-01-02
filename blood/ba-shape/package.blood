@@ -1,0 +1,9 @@
+Package {
+    name: "ba_shape"
+    version: "0.7.5"
+    caps: []
+    test_caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "math", source: .Blood }
+    ]
+}

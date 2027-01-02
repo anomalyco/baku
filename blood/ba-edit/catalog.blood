@@ -1,0 +1,1111 @@
+namespace ba_edit
+
+// Portable catalog. project.json names immutable metadata pages by BLAKE3.
+// Timelines hold only placements and per-cut pick overrides; every cut sees
+// the same scene, media and take registry.
+
+// ---- Page JSON decode (type-directed get_page / put_page) ----
+
+pub trait PageDecode {
+    fn page_from_json(v: std.json.Value) -> Self from {} fails { Error }
+}
+
+pub trait PageEncode {
+    fn page_to_json(x: Self) -> std.json.Value
+}
+
+impl PageDecode for std.json.Value {
+    fn page_from_json(v: std.json.Value) -> Self fails { Error } {
+        v.clone()
+    }
+}
+
+impl PageEncode for std.json.Value {
+    fn page_to_json(x: Self) -> std.json.Value {
+        x.clone()
+    }
+}
+
+// ---- Catalog / RenderSettings / Scene ----
+
+@derive(Eq)
+pub struct Catalog {
+    pub active: str
+    pub scenes: Map<str, str>
+    pub media: Map<str, str>
+    pub shots: Map<str, str>
+    pub timelines: Map<str, str>
+}
+
+pub fn Catalog.default() -> Catalog {
+    Catalog {
+        active: "",
+        scenes: Map.new<str, str>(),
+        media: Map.new<str, str>(),
+        shots: Map.new<str, str>(),
+        timelines: Map.new<str, str>()
+    }
+}
+
+pub struct RenderSettings {
+    pub engine: str
+    pub samples: u32
+    pub canvas: [u32; 2]
+    pub rate: ba_edit.time.Rate
+    pub device: str
+}
+
+pub fn RenderSettings.default() -> RenderSettings {
+    RenderSettings {
+        engine: "CYCLES",
+        samples: 64u32,
+        canvas: [1920u32, 1080u32],
+        rate: ba_edit.time.Rate.default(),
+        device: "AUTO"
+    }
+}
+
+pub struct Scene {
+    pub origin: str
+    pub blend: Blob
+    pub revision: u64
+    pub scene: str
+    pub camera: str
+    pub available: [i32; 2]
+    pub settings: RenderSettings
+    pub dependencies: Map<str, str>
+}
+
+priv fn cat_pages_to_json(m: Map<str, str>) -> std.json.Value {
+    let ks = m.keys_view()
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(ks.len())
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let k = ks[i].clone()
+        if m.lookup_str(k.clone()) is .Some(v) {
+            pairs.push((k, ba_edit.j_str(v)))
+        }
+        i += 1u64
+    }
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn cat_pages_from_json(v: std.json.Value) -> Map<str, str> fails { Error } {
+    let obj = ba_edit.j_as_obj(v)?
+    let m = Map.new<str, str>()
+    let i: u64 = 0u64
+    while i < obj.len() {
+        let pair = obj[i]
+        let val = ba_edit.j_as_str(pair.1)?
+        m.insert(pair.0.clone(), val)
+        i += 1u64
+    }
+    m
+}
+
+pub fn Catalog.to_json(c: Catalog) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+    pairs.push(("active", ba_edit.j_str(c.active)))
+    pairs.push(("scenes", cat_pages_to_json(c.scenes)))
+    pairs.push(("media", cat_pages_to_json(c.media)))
+    pairs.push(("shots", cat_pages_to_json(c.shots)))
+    pairs.push(("timelines", cat_pages_to_json(c.timelines)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Catalog.from_json(v: std.json.Value) -> Catalog fails { Error } {
+    let active = ba_edit.j_req_str(v, "active")?
+    let scenes = cat_pages_from_json(ba_edit.j_req(v, "scenes")?)?
+    let media = cat_pages_from_json(ba_edit.j_req(v, "media")?)?
+    let shots = cat_pages_from_json(ba_edit.j_req(v, "shots")?)?
+    let timelines = cat_pages_from_json(ba_edit.j_req(v, "timelines")?)?
+    Catalog {
+        active: active,
+        scenes: scenes,
+        media: media,
+        shots: shots,
+        timelines: timelines
+    }
+}
+
+pub fn RenderSettings.to_json(s: RenderSettings) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+    pairs.push(("engine", ba_edit.j_str(s.engine)))
+    pairs.push(("samples", ba_edit.j_u32(s.samples)))
+    pairs.push(("canvas", ba_edit.j_u32_pair(s.canvas)))
+    pairs.push(("rate", ba_edit.time.Rate.to_json(s.rate)))
+    pairs.push(("device", ba_edit.j_str(s.device)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn cat_str_or(v: std.json.Value, key: str, def: str) -> str fails { Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        return ba_edit.j_as_str(x)?
+    }
+    def.clone()
+}
+
+priv fn cat_u32_or(v: std.json.Value, key: str, def: u32) -> u32 fails { Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        return ba_edit.j_as_u32(x)?
+    }
+    def
+}
+
+pub fn RenderSettings.from_json(v: std.json.Value) -> RenderSettings fails { Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        ["engine", "samples", "canvas", "rate", "device"],
+        "render settings"
+    )?
+    let engine = cat_str_or(v, "engine", "CYCLES")?
+    let samples = cat_u32_or(v, "samples", 64u32)?
+    let canvas: [u32; 2] = if ba_edit.j_get(v, "canvas") is .Some(x) {
+        ba_edit.j_as_u32_pair(x)?
+    } else {
+        [1920u32, 1080u32]
+    }
+    let rate: ba_edit.time.Rate = if ba_edit.j_get(v, "rate") is .Some(x) {
+        ba_edit.time.Rate.from_json(x)?
+    } else {
+        ba_edit.time.Rate.default()
+    }
+    let device = cat_str_or(v, "device", "AUTO")?
+    RenderSettings {
+        engine: engine,
+        samples: samples,
+        canvas: canvas,
+        rate: rate,
+        device: device
+    }
+}
+
+pub fn Scene.to_json(s: Scene) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+    pairs.push(("origin", ba_edit.j_str(s.origin)))
+    pairs.push(("blend", Blob.to_json(s.blend)))
+    pairs.push(("revision", ba_edit.j_u64(s.revision)))
+    pairs.push(("scene", ba_edit.j_str(s.scene)))
+    pairs.push(("camera", ba_edit.j_str(s.camera)))
+    pairs.push(("available", ba_edit.j_i32_pair(s.available)))
+    pairs.push(("settings", RenderSettings.to_json(s.settings)))
+    pairs.push(("dependencies", cat_pages_to_json(s.dependencies)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Scene.from_json(v: std.json.Value) -> Scene fails { Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        [
+            "origin",
+            "blend",
+            "revision",
+            "scene",
+            "camera",
+            "available",
+            "settings",
+            "dependencies"
+        ],
+        "scene"
+    )?
+    let origin = ba_edit.j_req_str(v, "origin")?
+    let blend = Blob.from_json(ba_edit.j_req(v, "blend")?)?
+    let revision = ba_edit.j_req_u64(v, "revision")?
+    let scene = ba_edit.j_req_str(v, "scene")?
+    let camera = ba_edit.j_req_str(v, "camera")?
+    let available = ba_edit.j_as_i32_pair(ba_edit.j_req(v, "available")?)?
+    let settings = RenderSettings.from_json(ba_edit.j_req(v, "settings")?)?
+    let dependencies = cat_pages_from_json(ba_edit.j_req(v, "dependencies")?)?
+    Scene {
+        origin: origin,
+        blend: blend,
+        revision: revision,
+        scene: scene,
+        camera: camera,
+        available: available,
+        settings: settings,
+        dependencies: dependencies
+    }
+}
+
+impl PageDecode for Scene {
+    fn page_from_json(v: std.json.Value) -> Self fails { Error } {
+        Scene.from_json(v)?
+    }
+}
+
+impl PageDecode for ba_edit.Timeline {
+    fn page_from_json(v: std.json.Value) -> Self fails { Error } {
+        ba_edit.Timeline.from_json(v)?
+    }
+}
+
+impl PageDecode for ba_edit.Shot {
+    fn page_from_json(v: std.json.Value) -> Self fails { Error } {
+        ba_edit.Shot.from_json(v)?
+    }
+}
+
+impl PageEncode for Scene {
+    fn page_to_json(x: Self) -> std.json.Value {
+        Scene.to_json(x)
+    }
+}
+
+impl PageEncode for ba_edit.Timeline {
+    fn page_to_json(x: Self) -> std.json.Value {
+        ba_edit.Timeline.to_json(x)
+    }
+}
+
+impl PageEncode for ba_edit.Shot {
+    fn page_to_json(x: Self) -> std.json.Value {
+        ba_edit.Shot.to_json(x)
+    }
+}
+
+// ---- Map / bytes helpers ----
+
+priv fn cat_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cat_sorted_keys<V>(m: Map<str, V>) -> Vec<str> {
+    let ks = m.keys_view()
+    let out = Vec.with_capacity<str>(ks.len())
+    let i: u64 = 0u64
+    while i < ks.len() {
+        out.push(ks[i].clone())
+        i += 1u64
+    }
+    out.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    out
+}
+
+priv fn cat_cmp_overlay(a: Overlay, b: Overlay) -> std.Ordering {
+    if a.z < b.z {
+        return .Less
+    }
+    if a.z > b.z {
+        return .Greater
+    }
+    std.text.cmp(a.id.clone(), b.id.clone())
+}
+
+// ---- Pages ----
+
+priv fn cat_page_path(p: Project, kind: str, hash: str) -> str needs { std.sys.Fs, EditOs } fails { Error } {
+    if !ba_edit.is_hex64(hash) {
+        fail ba_edit.err("invalid page digest")
+    }
+    let dir = ba_edit.path_join(ba_edit.path_join(p.root, "history"), kind)
+    if kind == "timelines" {
+        p.local(ba_edit.path_join(ba_edit.path_join(dir, hash), "timeline.json"))?
+    } else {
+        p.local(ba_edit.path_join(dir, "${hash}.json"))?
+    }
+}
+
+priv fn cat_write_page(p: Project, kind: str, value: std.json.Value) -> str needs { std.sys.Fs, EditOs } fails { Error } {
+    let data = ba_edit.j_encode_bytes(value)
+    let id = ba_edit.blake3_hex(data.view_of())
+    let path = cat_page_path(p, kind, id.clone())?
+    let exists = std.sys.Fs.exists(path.clone()) catch {
+        e => fail ba_edit.io_err(e)
+    }
+    if !exists {
+        ba_edit.os_atomic_write(path, data.view_of(), true)?
+        if kind == "timelines" {
+            let tdir = ba_edit.path_join(ba_edit.path_join(p.root, "history"), "timelines")
+            ba_edit.os_sync_dir(tdir)?
+        }
+    } else {
+        let existing = p.read_local(path, data.len())?
+        if !cat_bytes_eq(existing.view_of(), data.view_of()) {
+            fail ba_edit.err("damaged ${kind} page ${id}")
+        }
+    }
+    id
+}
+
+pub fn Project.put_page<T: PageEncode + std.Clone>(
+    p: Project,
+    kind: str,
+    value: T
+) -> str needs { std.sys.Fs, EditOs } fails { Error } {
+    let jsonv = PageEncode.page_to_json<T>(value.clone())
+    cat_write_page(p, kind, jsonv)?
+}
+
+priv fn cat_read_page(p: Project, kind: str, id: str) -> std.json.Value needs { std.sys.Fs, EditOs } fails { Error } {
+    let path = cat_page_path(p, kind, id.clone())?
+    let bytes = p.read_local(path, std.u64.MAX)?
+    if ba_edit.blake3_hex(bytes.view_of()) != id {
+        fail ba_edit.err("damaged ${kind} page ${id}")
+    }
+    ba_edit.j_parse_bytes(bytes.view_of())?
+}
+
+pub fn Project.get_page<T: PageDecode>(
+    p: Project,
+    kind: str,
+    id: str
+) -> T needs { std.sys.Fs, EditOs } fails { Error } {
+    let raw = cat_read_page(p, kind, id)?
+    PageDecode.page_from_json<T>(raw)?
+}
+
+// ---- Catalog lookups ----
+
+priv fn cat_get_asset(p: Project, id: str) -> Asset needs { std.sys.Fs, EditOs } fails { Error } {
+    let raw = cat_read_page(p, "media", id)?
+    Asset.from_json(raw)?
+}
+
+priv fn cat_get_scene(p: Project, id: str) -> Scene needs { std.sys.Fs, EditOs } fails { Error } {
+    let raw = cat_read_page(p, "scenes", id)?
+    Scene.from_json(raw)?
+}
+
+priv fn cat_get_timeline(p: Project, id: str) -> Timeline needs { std.sys.Fs, EditOs } fails { Error } {
+    let raw = cat_read_page(p, "timelines", id)?
+    ba_edit.Timeline.from_json(raw)?
+}
+
+pub fn Project.asset(p: Project, id: str) -> Asset needs { std.sys.Fs, EditOs } fails { Error } {
+    let index = p.catalog()?
+    let hash = match index.media.lookup_str(id) {
+        .Some(v) => v,
+        .None => fail ba_edit.err("unknown media")
+    }
+    cat_get_asset(p, hash)?
+}
+
+pub fn Project.scene(p: Project, id: str) -> Scene needs { std.sys.Fs, EditOs } fails { Error } {
+    let index = p.catalog()?
+    let hash = match index.scenes.lookup_str(id) {
+        .Some(v) => v,
+        .None => fail ba_edit.err("unknown scene")
+    }
+    cat_get_scene(p, hash)?
+}
+
+pub fn Project.take_scene(p: Project, take: Take) -> Option<Scene> needs { std.sys.Fs, EditOs } fails { Error } {
+    if take.scene_hash is .Some(h) {
+        let scene = cat_get_scene(p, h.clone())?
+        return .Some(scene)
+    }
+    .None
+}
+
+pub fn Project.scene_inputs(p: Project, scene: Scene) -> Map<str, Asset> needs { std.sys.Fs, EditOs } fails { Error } {
+    let out = Map.new<str, Asset>()
+    let keys = cat_sorted_keys(scene.dependencies)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let id = keys[i].clone()
+        let h = match scene.dependencies.lookup_str(id.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("unknown scene dependency")
+        }
+        let asset = cat_get_asset(p, h)?
+        out.insert(id, asset)
+        i += 1u64
+    }
+    out
+}
+
+priv fn cat_load_shots(p: Project, index: Catalog) -> Map<str, Shot> needs { std.sys.Fs, EditOs } fails { Error } {
+    let out = Map.new<str, Shot>()
+    let keys = cat_sorted_keys(index.shots)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let id = keys[i].clone()
+        let h = match index.shots.lookup_str(id.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("unknown shot")
+        }
+        let raw = cat_read_page(p, "shots", h)?
+        let shot = ba_edit.Shot.from_json(raw)?
+        out.insert(id, shot)
+        i += 1u64
+    }
+    out
+}
+
+priv fn cat_materialize(t: Timeline, shots: Map<str, Shot>, revision: u64) -> Timeline fails { Error } {
+    let out_shots = shots.clone()
+    let pick_keys = cat_sorted_keys(t.picks)
+    let i: u64 = 0u64
+    while i < pick_keys.len() {
+        let id = pick_keys[i].clone()
+        let pick = match t.picks.lookup_str(id.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("unknown shot pick")
+        }
+        let slot = match out_shots.get_cloned(id.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("unknown shot pick")
+        }
+        let updated = slot
+        updated.pick = pick
+        out_shots.insert(id, updated)
+        i += 1u64
+    }
+    let result = t.clone()
+    result.shots = out_shots
+    result.revision = revision
+    ba_edit.Timeline.validate(result.clone())?
+    result
+}
+
+pub fn Project.resolve(p: Project, index: Catalog, name: str, revision: u64) -> Timeline needs { std.sys.Fs, EditOs } fails { Error } {
+    let hash = match index.timelines.lookup_str(name.clone()) {
+        .Some(v) => v,
+        .None => fail ba_edit.err("unknown timeline")
+    }
+    let t = cat_get_timeline(p, hash)?
+    t.name = name.clone()
+    let shots = cat_load_shots(p, index)?
+    cat_materialize(t, shots, revision)?
+}
+
+// ---- Pinning takes and stems ----
+
+pub fn Project.pin_take(p: Project, index: Catalog, mut take: Take, size: [u32; 2]) -> () needs { std.sys.Fs, EditOs } fails { Error } {
+    let a = take.available[0]
+    let b = take.available[1]
+    if !(a < b) {
+        fail ba_edit.err("invalid take frame range")
+    }
+    let scene_opt: Option<str> = take.scene.clone()
+    if scene_opt is .Some(name) {
+        let id = match index.scenes.lookup_str(name.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("unknown scene registration")
+        }
+        if take.scene_hash is .Some(h) {
+            if h != id {
+                fail ba_edit.err("stale scene registration")
+            }
+        }
+        let scene = cat_get_scene(p, id.clone())?
+        if !(scene.available[0] <= a && b <= scene.available[1] && scene.settings.canvas == size) {
+            fail ba_edit.err("take outside registered scene raster or handles")
+        }
+        take.scene_hash = .Some(id)
+    }
+    let src = take.source.clone()
+    match src {
+        .Image { media, asset_hash } => {
+            let id = match index.media.lookup_str(media.clone()) {
+                .Some(v) => v,
+                .None => fail ba_edit.err("missing bin image")
+            }
+            let asset = cat_get_asset(p, id.clone())?
+            let kind_ok = asset.kind is .Image | .Title | .Texture
+            if !(kind_ok && (asset_hash.is_empty() || asset_hash == id)) {
+                fail ba_edit.err("invalid bin image")
+            }
+            take.source = Source.Image { media: media.clone(), asset_hash: id }
+        },
+        _ => {}
+    }
+    p.seal_reel(size, mut take)?
+    if take.source is .RasterReel { .. } {
+        let _ = p.raster_blobs(take.clone())?
+    } else {
+        p.seal_raster(mut take)?
+    }
+    let src2 = take.source.clone()
+    match src2 {
+        .Reel { index } => {
+            let raw = cat_read_page(p, "reels", index)?
+            let reel = Reel.from_json(raw)?
+            Reel.validate(reel, take.available, size)?
+        },
+        _ => {}
+    }
+}
+
+priv fn cat_bind(mut s: ba_edit.mix.Stem, id: str, a: Asset) -> () fails { Error } {
+    let kind_ok = a.kind is .Music | .Dialogue | .Sfx | .Ambience
+    if !kind_ok {
+        fail ba_edit.err("stem requires audio")
+    }
+    let total: u64 = match a.duration_samples {
+        .Some(v) => v,
+        .None => fail ba_edit.err("unknown audio length")
+    }
+    if s.source_in > total {
+        fail ba_edit.err("audio in-point past end")
+    }
+    let remaining: u64 = total - s.source_in
+    if s.samples == 0u64 {
+        s.samples = remaining
+    }
+    if s.samples > remaining {
+        fail ba_edit.err("insufficient sound handles for ${s.id}")
+    }
+    s.media = .Some(id.clone())
+    s.source = a.blob.path.clone()
+    s.sha256 = a.blob.sha256.clone()
+}
+
+priv fn cat_register_asset(
+    p: Project,
+    mut index: Catalog,
+    id: str,
+    kind: MediaKind,
+    path: str,
+    revision: u64
+) -> Asset needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    ba_edit.valid_id(id.clone())?
+    let blob = p.ingest(path.clone())?
+    let file = p.media(blob.path.clone())?
+    let duration_samples: Option<u64> = if kind is .Music | .Dialogue | .Sfx | .Ambience {
+        .Some(ba_edit.ingest.length(p, file.clone(), blob.sha256.clone())?)
+    } else if kind is .Video {
+        let timing = ba_edit.mp4.inspect(file)?
+        .Some(timing.audio_samples)
+    } else {
+        .None
+    }
+    let asset = Asset {
+        kind: kind,
+        origin: path.clone(),
+        blob: blob,
+        revision: revision,
+        duration_samples: duration_samples
+    }
+    let page = p.put_page("media", Asset.to_json(asset.clone()))?
+    index.media.insert(id.clone(), page)
+    asset
+}
+
+pub fn Project.pin_stem(
+    p: Project,
+    mut index: Catalog,
+    mut s: ba_edit.mix.Stem,
+    revision: u64
+) -> () needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let id: str = ""
+    if s.media is .Some(existing) {
+        id = existing.clone()
+    } else {
+        let base = "stem:${s.id}"
+        id = base.clone()
+        let suffix: u64 = 1u64
+        while index.media.contains(id.clone()) {
+            id = "${base}:${suffix}"
+            suffix += 1u64
+        }
+        let kind: MediaKind = match s.role {
+            .Dialogue => MediaKind.Dialogue,
+            .Music => MediaKind.Music,
+            .Sfx => MediaKind.Sfx,
+            .Ambience => MediaKind.Ambience
+        }
+        let _ = cat_register_asset(p, mut index, id.clone(), kind, s.source.clone(), revision)?
+    }
+    let hash = match index.media.lookup_str(id.clone()) {
+        .Some(v) => v,
+        .None => fail ba_edit.err("unknown audio asset")
+    }
+    let asset = cat_get_asset(p, hash)?
+    if !s.sha256.is_empty() && s.sha256 != asset.blob.sha256 {
+        fail ba_edit.err("stale stem digest")
+    }
+    cat_bind(mut s, id, asset)?
+}
+
+priv fn cat_bind_stems(mut t: Timeline, id: str, asset: Asset) -> () fails { Error } {
+    let i: u64 = 0u64
+    while i < t.stems.len() {
+        let st0 = t.stems[i].clone()
+        if st0.media is .Some(mid) {
+            if mid == id {
+                let st = st0
+                cat_bind(mut st, id, asset)?
+                t.stems[i] = st
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn Project.initial(
+    p: Project,
+    mut t: Timeline
+) -> Catalog needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let index = Catalog.default()
+    index.active = "main"
+    let sc: u64 = t.stems.len()
+    let si: u64 = 0u64
+    while si < sc {
+        let item = t.stems[si].clone()
+        let s2 = item
+        p.pin_stem(mut index, mut s2, 0u64)?
+        t.stems[si] = s2
+        si += 1u64
+    }
+    let shots = t.shots.clone()
+    t.shots.clear()
+    let shot_keys = cat_sorted_keys(shots)
+    let ski: u64 = 0u64
+    while ski < shot_keys.len() {
+        let sid = shot_keys[ski].clone()
+        let slot = match shots.get_cloned(sid.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("unknown shot")
+        }
+        let take_keys = cat_sorted_keys(slot.takes)
+        let new_takes = Map.new<str, Take>()
+        let tki: u64 = 0u64
+        while tki < take_keys.len() {
+            let tname = take_keys[tki].clone()
+            let tval = match slot.takes.get_cloned(tname.clone()) {
+                .Some(v) => v,
+                .None => fail ba_edit.err("unknown take")
+            }
+            let take = tval
+            p.pin_take(index, mut take, t.canvas)?
+            new_takes.insert(tname, take)
+            tki += 1u64
+        }
+        let updated = Shot { pick: slot.pick.clone(), takes: new_takes }
+        shots.insert(sid, updated)
+        ski += 1u64
+    }
+    let cuts = Map.new<str, Timeline>()
+    cuts.insert("main", t.clone())
+    cat_persist(p, mut index, shots, mut cuts, 0u64)?
+}
+
+priv fn cat_persist(
+    p: Project,
+    mut index: Catalog,
+    shots: Map<str, Shot>,
+    mut cuts: Map<str, Timeline>,
+    revision: u64
+) -> Catalog needs { std.sys.Fs, EditOs } fails { Error } {
+    let shot_keys = cat_sorted_keys(shots)
+    let i: u64 = 0u64
+    while i < shot_keys.len() {
+        let sid = shot_keys[i].clone()
+        let s = match shots.get_cloned(sid.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("unknown shot")
+        }
+        let page = p.put_page("shots", ba_edit.Shot.to_json(s))?
+        index.shots.insert(sid, page)
+        i += 1u64
+    }
+    index.timelines.clear()
+    let cut_keys = cat_sorted_keys(cuts)
+    let ci: u64 = 0u64
+    while ci < cut_keys.len() {
+        let name = cut_keys[ci].clone()
+        let t0 = match cuts.get_cloned(name.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("unknown timeline")
+        }
+        let t = t0
+        t.revision = 0u64
+        t.overlays.sort_by { a, b => cat_cmp_overlay(a.clone(), b.clone()) }
+        let _ = cat_materialize(t.clone(), shots, revision)?
+        let li: u64 = 0u64
+        while li < t.overlays.len() {
+            let layer = t.overlays[li].clone()
+            ba_edit.Overlay.check_paths(layer, p)?
+            li += 1u64
+        }
+        let page = p.put_page("timelines", ba_edit.Timeline.to_json(t))?
+        index.timelines.insert(name, page)
+        ci += 1u64
+    }
+    index.clone()
+}
+
+// ---- Retake notes ----
+
+priv fn cat_retake(
+    mut cut: Timeline,
+    shots: Map<str, Shot>,
+    shot: str,
+    flagged: bool,
+    rev: u64
+) -> () fails { Error } {
+    ba_edit.valid_id(shot.clone())?
+    let registered = match shots.get_cloned(shot.clone()) {
+        .Some(v) => v,
+        .None => fail ba_edit.err("unknown retake shot")
+    }
+    let id = "retake:${shot}"
+    let found: Option<u64> = .None
+    let ni: u64 = 0u64
+    while ni < cut.notes.len() {
+        if found is .None && cut.notes[ni].id == id {
+            found = .Some(ni)
+        }
+        ni += 1u64
+    }
+    match found {
+        .Some(i) => {
+            let note = cut.notes[i].clone()
+            if !(note.shot == shot && note.text == "Retake") {
+                fail ba_edit.err("retake note ID in use")
+            }
+            if !flagged {
+                let kept = Vec.with_capacity<Note>(cut.notes.len())
+                let ri: u64 = 0u64
+                while ri < cut.notes.len() {
+                    if ri != i {
+                        kept.push(cut.notes[ri].clone())
+                    }
+                    ri += 1u64
+                }
+                cut.notes = kept
+            }
+        },
+        .None => {
+            if flagged {
+                let pick = match cut.picks.lookup_str(shot.clone()) {
+                    .Some(v) => v,
+                    .None => registered.pick.clone()
+                }
+                let take = match registered.takes.get_cloned(pick.clone()) {
+                    .Some(v) => v,
+                    .None => fail ba_edit.err("unknown retake pick")
+                }
+                let record_frame: u32 = 4294967295u32
+                let source_frame: i32 = take.available[0]
+                let have_clip: bool = false
+                let ci: u64 = 0u64
+                while ci < cut.clips.len() {
+                    if !have_clip && cut.clips[ci].shot == shot {
+                        let clip = cut.clips[ci].clone()
+                        record_frame = clip.at[0]
+                        source_frame = ba_edit.Clip.source_at(clip.clone(), clip.at[0])?
+                        have_clip = true
+                    }
+                    ci += 1u64
+                }
+                let hash = ba_edit.Take.digest(take)?
+                let note = Note {
+                    id: id.clone(),
+                    rev: rev,
+                    shot: shot.clone(),
+                    take_hash: hash,
+                    record_frame: record_frame,
+                    source_frame: source_frame,
+                    text: "Retake"
+                }
+                cut.notes.push(note)
+            }
+        }
+    }
+}
+
+// ---- Content edit ----
+
+pub fn Project.edit(
+    p: Project,
+    old: Catalog,
+    rev: u64,
+    mut ops: Vec<Op>,
+    local_imports: bool
+) -> Catalog needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let index = old.clone()
+    if !old.timelines.contains(old.active.clone()) {
+        fail ba_edit.err("unknown active timeline")
+    }
+    let shots = cat_load_shots(p, old.clone())?
+    let cuts = Map.new<str, Timeline>()
+    let tkeys = cat_sorted_keys(old.timelines)
+    let ti: u64 = 0u64
+    while ti < tkeys.len() {
+        let name = tkeys[ti].clone()
+        let h = match old.timelines.lookup_str(name.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("unknown timeline")
+        }
+        let cut = cat_get_timeline(p, h)?
+        cuts.insert(name, cut)
+        ti += 1u64
+    }
+    let input_ops = ops.clone()
+    ops.clear()
+    let new_notes = Vec.new<(str, str, u32, str)>()
+    let oi_count = input_ops.len()
+    let oi: u64 = 0u64
+    while oi < oi_count {
+        let active_key = index.active.clone()
+        let active = match cuts.get_cloned(active_key.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("missing active timeline")
+        }
+        let op = input_ops[oi].clone()
+        match op.clone() {
+            .Path(input) => {
+                if !local_imports {
+                    fail ba_edit.err("expected a resolved take")
+                }
+                p.import_path(input, mut active, mut shots, mut ops)?
+                cuts.insert(active_key.clone(), active)
+                oi += 1u64
+                continue
+            },
+            .Media { id, kind, path } => {
+                let asset = cat_register_asset(p, mut index, id.clone(), kind, path.clone(), rev)?
+                let kind_ok = kind is .Image | .Title | .Texture
+                if kind_ok {
+                    let skeys = cat_sorted_keys(shots)
+                    let ki: u64 = 0u64
+                    while ki < skeys.len() {
+                        let sid = skeys[ki].clone()
+                        let slot0 = match shots.get_cloned(sid.clone()) {
+                            .Some(v) => v,
+                            .None => fail ba_edit.err("unknown shot")
+                        }
+                        let slot = slot0
+                        let pick = match active.picks.lookup_str(sid.clone()) {
+                            .Some(v) => v,
+                            .None => slot.pick.clone()
+                        }
+                        let media0 = match slot.takes.get_cloned(pick.clone()) {
+                            .Some(v) => v,
+                            .None => fail ba_edit.err("missing take pick")
+                        }
+                        let media = media0
+                        let src = media.source.clone()
+                        let changed = false
+                        match src {
+                            .Image { media: source_id, asset_hash } => {
+                                if source_id == id {
+                                    let old_asset = cat_get_asset(p, asset_hash.clone())?
+                                    if old_asset.blob != asset.blob {
+                                        let new_hash = match index.media.lookup_str(id) {
+                                            .Some(v) => v,
+                                            .None => fail ba_edit.err("unknown media")
+                                        }
+                                        media.source = Source.Image {
+                                            media: source_id.clone(),
+                                            asset_hash: new_hash
+                                        }
+                                        let base_opt: Option<str> = .None
+                                        let ver = ba_edit.takes_version(.Some(slot.clone()), base_opt, media.clone())?
+                                        let name = ver.0.clone()
+                                        slot.takes.insert(name.clone(), media.clone())
+                                        active.picks.insert(sid.clone(), name.clone())
+                                        changed = true
+                                    }
+                                }
+                            },
+                            _ => {}
+                        }
+                        if changed {
+                            shots.insert(sid, slot)
+                        }
+                        ki += 1u64
+                    }
+                    let ckeys = cat_sorted_keys(cuts)
+                    let ci: u64 = 0u64
+                    while ci < ckeys.len() {
+                        let cname = ckeys[ci].clone()
+                        if cname == active_key {
+                            cat_bind_stems(mut active, id, asset)?
+                        } else {
+                            let cut0 = match cuts.get_cloned(cname.clone()) {
+                                .Some(v) => v,
+                                .None => fail ba_edit.err("unknown timeline")
+                            }
+                            let cut = cut0
+                            cat_bind_stems(mut cut, id, asset)?
+                            cuts.insert(cname, cut)
+                        }
+                        ci += 1u64
+                    }
+                }
+            },
+            .Scene { id, path, scene, camera, available, settings, dependencies } => {
+                ba_edit.valid_id(id.clone())?
+                ba_edit.valid_id(scene.clone())?
+                ba_edit.valid_id(camera.clone())?
+                ba_edit.time.Rate.validate(settings.rate)?
+                let lower = std.text.lower(path.clone())
+                let canvas_ok = settings.canvas[0] >= 4u32 && settings.canvas[0] <= 16384u32
+                    && settings.canvas[1] >= 4u32 && settings.canvas[1] <= 16384u32
+                if !(lower.ends_with(".blend") && available[0] < available[1]
+                    && settings.samples > 0u32 && canvas_ok
+                    && !settings.engine.is_empty() && !settings.device.is_empty()) {
+                    fail ba_edit.err("invalid scene source")
+                }
+                let pins = Map.new<str, str>()
+                let di: u64 = 0u64
+                while di < dependencies.len() {
+                    let d = dependencies[di].clone()
+                    let h = match index.media.lookup_str(d.clone()) {
+                        .Some(v) => v,
+                        .None => fail ba_edit.err("unknown scene dependency")
+                    }
+                    pins.insert(d, h)
+                    di += 1u64
+                }
+                let source = Scene {
+                    origin: path.clone(),
+                    blend: p.ingest(path.clone())?,
+                    revision: rev,
+                    scene: scene.clone(),
+                    camera: camera.clone(),
+                    available: available,
+                    settings: settings.clone(),
+                    dependencies: pins
+                }
+                let page = p.put_page("scenes", Scene.to_json(source))?
+                index.scenes.insert(id, page)
+            },
+            .TimelineAdd { id, copy_from } => {
+                ba_edit.valid_id(id.clone())?
+                if cuts.contains(id.clone()) {
+                    fail ba_edit.err("timeline already exists")
+                }
+                let cut = ba_edit.Timeline.default()
+                if copy_from is .Some(src) {
+                    if src == active_key {
+                        cut = active.clone()
+                    } else {
+                        cut = match cuts.get_cloned(src.clone()) {
+                            .Some(v) => v,
+                            .None => fail ba_edit.err("unknown timeline to copy")
+                        }
+                    }
+                } else {
+                    cut.canvas = active.canvas
+                    cut.rate = active.rate
+                }
+                cuts.insert(id.clone(), cut)
+            },
+            .Select { id } => {
+                if !cuts.contains(id.clone()) {
+                    fail ba_edit.err("unknown timeline")
+                }
+                index.active = id.clone()
+            },
+            .RemoveTimeline { id } => {
+                if id == active_key {
+                    fail ba_edit.err("select another timeline before removing this cut")
+                }
+                let removed = cuts.remove(id.clone())
+                match removed {
+                    .Some(_) => {},
+                    .None => fail ba_edit.err("select another timeline before removing this cut")
+                }
+            },
+            .Add { shot, take, media } => {
+                ba_edit.valid_id(shot.clone())?
+                ba_edit.valid_id(take.clone())?
+                let slot0 = match shots.get_cloned(shot.clone()) {
+                    .Some(v) => v,
+                    .None => Shot { pick: take.clone(), takes: Map.new<str, Take>() }
+                }
+                let slot = slot0
+                if slot.takes.contains(take.clone()) {
+                    fail ba_edit.err("take ${take} already sealed")
+                }
+                let media2 = media.clone()
+                p.pin_take(index, mut media2, active.canvas)?
+                slot.takes.insert(take.clone(), media2.clone())
+                shots.insert(shot.clone(), slot)
+                op = Op.Add { shot: shot.clone(), take: take.clone(), media: media2 }
+            },
+            .Pick { shot, take } => {
+                let known = false
+                match shots.get_view(shot.clone()) {
+                    .Some(slot) => { known = slot.takes.contains(take.clone()) },
+                    .None => {}
+                }
+                if !known {
+                    if !local_imports {
+                        fail ba_edit.err("unknown take ${shot}/${take}")
+                    }
+                    let path = p.find_take(shot.clone(), take.clone()) catch {
+                        e => fail ba_edit.err_ctx("unknown take ${shot}/${take}", e)
+                    }
+                    let pop = ba_edit.PathOp.Pick {
+                        shot: shot.clone(),
+                        take: .Some(take.clone()),
+                        path: path
+                    }
+                    p.import_path(pop, mut active, mut shots, mut ops)?
+                    cuts.insert(active_key.clone(), active)
+                    oi += 1u64
+                    continue
+                }
+                let slot = match shots.get_cloned(shot.clone()) {
+                    .Some(v) => v,
+                    .None => fail ba_edit.err("missing shot")
+                }
+                ba_edit.pick(mut active, shot.clone(), take.clone(), slot, mut ops)?
+            },
+            .Retake { shot, flagged } => {
+                cat_retake(mut active, shots.clone(), shot.clone(), flagged, rev)?
+            },
+            .Note { id, record_frame, text } => {
+                if id.starts_with("retake:") {
+                    fail ba_edit.err("reserved retake note ID")
+                }
+                if !old.timelines.contains(index.active.clone()) {
+                    new_notes.push((index.active.clone(), id.clone(), record_frame, text.clone()))
+                    cuts.insert(active_key.clone(), active)
+                    oi += 1u64
+                    continue
+                }
+                let before = p.resolve(old, index.active.clone(), rev - 1u64)?
+                let note = ba_edit.Timeline.anchor(before, id.clone(), record_frame, text.clone())?
+                active.notes.push(note)
+            },
+            .Stem { stem } => {
+                let st = stem.clone()
+                p.pin_stem(mut index, mut st, rev)?
+                op = Op.Stem { stem: st }
+                ba_edit.change(mut active, op.clone())?
+            },
+            _ => {
+                ba_edit.change(mut active, op.clone())?
+            }
+        }
+        ops.push(op)
+        cuts.insert(active_key.clone(), active)
+        oi += 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < new_notes.len() {
+        let item = new_notes[ni].clone()
+        let name = item.0
+        let nid = item.1
+        let frame = item.2
+        let text = item.3
+        let t0 = match cuts.get_cloned(name.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("reviewed timeline was removed")
+        }
+        let t = t0
+        let final_cut = cat_materialize(t.clone(), shots.clone(), rev)?
+        let note = ba_edit.Timeline.anchor(final_cut, nid, frame, text)?
+        t.notes.push(note)
+        cuts.insert(name, t)
+        ni += 1u64
+    }
+    cat_persist(p, mut index, shots, mut cuts, rev)?
+}

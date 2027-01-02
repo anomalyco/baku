@@ -1,0 +1,312 @@
+/// Closed-manifold topology checks for remesh meshes.
+namespace ba_remesh_gpu
+
+/// A triangle's three vertex indices sorted ascending, compared lexicographically.
+@derive(Copy, Eq, Ord)
+priv struct TopoFace {
+    priv a: u32
+    priv b: u32
+    priv c: u32
+}
+
+/// Directed half-edge sorted by `(key, corner)`.
+@derive(Copy, Eq, Ord)
+priv struct TopoHalfEdge {
+    priv key: u64
+    priv corner: u64
+}
+
+/// Double-precision 3D point/vector for the signed-volume and solid-angle checks.
+@derive(Copy)
+priv struct TopoVec3 {
+    priv x: f64
+    priv y: f64
+    priv z: f64
+}
+
+/// One edge-connected shell with its faces in BFS discovery order and its AABB.
+priv struct TopoShell {
+    priv faces: Vec<u64>
+    priv lo: TopoVec3
+    priv hi: TopoVec3
+    priv outward: bool
+}
+
+/// Verify that `mesh` is a closed, consistently oriented, manifold surface.
+///
+/// The check runs in near-linear time using flat arrays: duplicate faces and
+/// directed half-edges are detected by sorting, half-edge pairing is verified
+/// against the reverse direction, and the face fan around every vertex must be
+/// a single cycle. Outer shells must wind outward and nested cavities inward.
+pub fn check_closed(mesh: Mesh) fails { Error } {
+    mesh.validate()?
+    let tri_count = mesh.triangles.len()
+    if tri_count > std.u64.MAX / 3u64 { fail err("mesh is too large") }
+    let corner_count = tri_count * 3u64
+
+    // Duplicate faces: the same unordered vertex triple may occur only once.
+    let faces: Vec<TopoFace> = Vec.with_capacity<TopoFace>(tri_count)
+    for t in 0u64..tri_count {
+        let tri = mesh.triangles[t]
+        faces.push(topo_sorted_face(tri[0], tri[1], tri[2]))
+    }
+    faces.sort_unstable()
+    for i in 1u64..faces.len() {
+        if faces[i] == faces[i - 1u64] { fail err("duplicate face") }
+    }
+
+    // Directed half-edges, each carrying the corner (3 * triangle + local
+    // index) of its origin vertex.
+    let half_edges: Vec<TopoHalfEdge> = Vec.with_capacity<TopoHalfEdge>(corner_count)
+    for t in 0u64..tri_count {
+        let tri = mesh.triangles[t]
+        let base = t * 3u64
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        half_edges.push(TopoHalfEdge { key: topo_edge_key(a, b), corner: base })
+        half_edges.push(TopoHalfEdge { key: topo_edge_key(b, c), corner: base + 1u64 })
+        half_edges.push(TopoHalfEdge { key: topo_edge_key(c, a), corner: base + 2u64 })
+    }
+    half_edges.sort_unstable()
+    for i in 1u64..half_edges.len() {
+        if half_edges[i].key == half_edges[i - 1u64].key { fail err("duplicate directed edge") }
+    }
+
+    // Each directed edge (u, v) must have exactly one reverse (v, u).
+    // Across that edge, the triangle corner at u moves to the next triangle
+    // corner around u, forming a permutation of all corners.
+    let next_corner: Vec<u64> = Vec.filled(corner_count, std.u64.MAX)
+    for i in 0u64..half_edges.len() {
+        let entry = half_edges[i]
+        let key = entry.key
+        let corner = entry.corner
+        let u = (key >> 32u64).to_u32()
+        let v = (key & 0xffff_ffffu64).to_u32()
+        let reverse_key = (v.to_u64() << 32u64) | u.to_u64()
+        let pos = topo_partition_point(half_edges, reverse_key)
+        let found = pos < half_edges.len() && half_edges[pos].key == reverse_key
+        if !found { fail err("open or inconsistently oriented edge") }
+        let reverse_corner = half_edges[pos].corner
+        let reverse_tri = reverse_corner / 3u64
+        let reverse_local = reverse_corner % 3u64
+        let adjacent = reverse_tri * 3u64 + (reverse_local + 1u64) % 3u64
+        next_corner[corner] = adjacent
+    }
+
+    // Traverse the corner permutation. A vertex with k incident faces must
+    // have exactly one cycle of length k; two cycles at one vertex are a
+    // non-manifold bow-tie (disconnected vertex fan).
+    let seen: Vec<bool> = Vec.filled(corner_count, false)
+    let cycles_per_vertex: Vec<u32> = Vec.filled(mesh.positions.len(), 0u32)
+    for start in 0u64..corner_count {
+        if seen[start] { continue }
+        let c = start
+        while !seen[c] {
+            seen[c] = true
+            let n = next_corner[c]
+            if n >= corner_count { fail err("unpaired corner") }
+            c = n
+        }
+        if c != start { fail err("invalid vertex fan cycle") }
+        let tri = start / 3u64
+        let local = start % 3u64
+        let vertex = mesh.triangles[tri][local].to_u64()
+        cycles_per_vertex[vertex] += 1u32
+        if cycles_per_vertex[vertex] != 1u32 { fail err("disconnected vertex fan") }
+    }
+
+    for v in 0u64..cycles_per_vertex.len() {
+        if cycles_per_vertex[v] != 1u32 { fail err("unreferenced vertex") }
+    }
+
+    // Sum around a different local origin for each edge-connected shell.
+    // A cavity has negative signed volume, a disconnected outer solid may not.
+    let visited: Vec<bool> = Vec.filled(tri_count, false)
+    let shells: Vec<TopoShell> = Vec.with_capacity<TopoShell>(tri_count)
+    for start in 0u64..tri_count {
+        if visited[start] { continue }
+        let origin = topo_point(mesh, start, 0u64)
+        let lo = origin
+        let hi = origin
+        let volume = 0.0f64
+        let absolute = 0.0f64
+        let shell_faces: Vec<u64> = Vec.with_capacity<u64>(1u64)
+        shell_faces.push(start)
+        visited[start] = true
+        let head = 0u64
+        while head < shell_faces.len() {
+            let i = shell_faces[head]
+            head += 1u64
+            let a = topo_point(mesh, i, 0u64)
+            let b = topo_point(mesh, i, 1u64)
+            let c = topo_point(mesh, i, 2u64)
+            lo = topo_min_vec(topo_min_vec(topo_min_vec(lo, a), b), c)
+            hi = topo_max_vec(topo_max_vec(topo_max_vec(hi, a), b), c)
+            let term = topo_dot(topo_sub(a, origin), topo_cross(topo_sub(b, origin), topo_sub(c, origin)))
+            volume += term
+            absolute += std.f64.abs(term)
+            for k in 0u64..3u64 {
+                let corner = next_corner[i * 3u64 + k]
+                let other = corner / 3u64
+                if !visited[other] {
+                    visited[other] = true
+                    shell_faces.push(other)
+                }
+            }
+        }
+        let nonzero = std.f64.is_finite(volume) && std.f64.abs(volume) > (256.0f64 * std.f64.EPSILON) * absolute
+        if !nonzero { fail err("zero signed volume") }
+        shells.push(TopoShell {
+            faces: move shell_faces,
+            lo: lo,
+            hi: hi,
+            outward: volume > 0.0f64,
+        })
+    }
+
+    // Only bounding boxes containing a whole shell can be its parents.
+    // Test actual enclosure by solid angle; AABBs alone fail for torus holes.
+    shells.sort_unstable_by(|x: TopoShell, y: TopoShell| -> std.Ordering { topo_total_cmp_f64(x.lo.x, y.lo.x) })
+    for i in 0u64..shells.len() {
+        let p = topo_point(mesh, shells[i].faces[0u64], 0u64)
+        let outer = true
+        for j in 0u64..i {
+            if !topo_aabb_contains(shells[j].lo, shells[j].hi, shells[i].lo, shells[i].hi) { continue }
+            let half_angle = 0.0f64
+            for k in 0u64..shells[j].faces.len() {
+                let f = shells[j].faces[k]
+                let a = topo_sub(topo_point(mesh, f, 0u64), p)
+                let b = topo_sub(topo_point(mesh, f, 1u64), p)
+                let c = topo_sub(topo_point(mesh, f, 2u64), p)
+                let x = topo_len(a)
+                let y = topo_len(b)
+                let z = topo_len(c)
+                let num = topo_dot(a, topo_cross(b, c))
+                let den = x * y * z + topo_dot(a, b) * z + topo_dot(b, c) * x + topo_dot(c, a) * y
+                half_angle += std.f64.atan2(num, den)
+            }
+            if std.f64.abs(half_angle) > std.f64.PI { outer = !outer }
+        }
+        if shells[i].outward != outer { fail err("inverted shell winding") }
+    }
+}
+
+/// Sort a triangle's three vertex indices ascending.
+priv fn topo_sorted_face(a: u32, b: u32, c: u32) -> TopoFace {
+    let x = a
+    let y = b
+    let z = c
+    if x > y {
+        let t = x
+        x = y
+        y = t
+    }
+    if y > z {
+        let t = y
+        y = z
+        z = t
+    }
+    if x > y {
+        let t = x
+        x = y
+        y = t
+    }
+    TopoFace { a: x, b: y, c: z }
+}
+
+/// Pack a directed edge `(u, v)` into one sortable `u64`.
+priv fn topo_edge_key(u: u32, v: u32) -> u64 {
+    (u.to_u64() << 32u64) | v.to_u64()
+}
+
+/// Position of triangle `tri`, corner `corner`, as f64.
+priv fn topo_point(mesh: Mesh, tri: u64, corner: u64) -> TopoVec3 {
+    let index = mesh.triangles[tri][corner]
+    let p = mesh.positions[index.to_u64()]
+    TopoVec3 {
+        x: p[0].to_f64(),
+        y: p[1].to_f64(),
+        z: p[2].to_f64(),
+    }
+}
+
+/// First index in the sorted half-edges whose key is at least `target`.
+priv fn topo_partition_point(edges: [TopoHalfEdge], target: u64) -> u64 {
+    let lo = 0u64
+    let hi = edges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if edges[mid].key < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn topo_sub(a: TopoVec3, b: TopoVec3) -> TopoVec3 {
+    TopoVec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn topo_dot(a: TopoVec3, b: TopoVec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn topo_cross(a: TopoVec3, b: TopoVec3) -> TopoVec3 {
+    TopoVec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+priv fn topo_len(a: TopoVec3) -> f64 {
+    std.f64.sqrt(topo_dot(a, a))
+}
+
+priv fn topo_min_vec(a: TopoVec3, b: TopoVec3) -> TopoVec3 {
+    TopoVec3 {
+        x: std.f64.min(a.x, b.x),
+        y: std.f64.min(a.y, b.y),
+        z: std.f64.min(a.z, b.z),
+    }
+}
+
+priv fn topo_max_vec(a: TopoVec3, b: TopoVec3) -> TopoVec3 {
+    TopoVec3 {
+        x: std.f64.max(a.x, b.x),
+        y: std.f64.max(a.y, b.y),
+        z: std.f64.max(a.z, b.z),
+    }
+}
+
+/// Bounding box `parent` encloses `child` component-wise.
+priv fn topo_aabb_contains(parent_lo: TopoVec3, parent_hi: TopoVec3, child_lo: TopoVec3, child_hi: TopoVec3) -> bool {
+    if parent_lo.x > child_lo.x { return false }
+    if parent_lo.y > child_lo.y { return false }
+    if parent_lo.z > child_lo.z { return false }
+    if parent_hi.x < child_hi.x { return false }
+    if parent_hi.y < child_hi.y { return false }
+    if parent_hi.z < child_hi.z { return false }
+    true
+}
+
+/// Map an IEEE-754 `f64` to a `u64` whose unsigned order is `f64::total_cmp`.
+priv fn topo_total_key(x: f64) -> u64 {
+    let b = std.f64.to_bits(x)
+    if (b >> 63u64) != 0u64 {
+        return b ^ 0xffff_ffff_ffff_ffffu64
+    }
+    b ^ 0x8000_0000_0000_0000u64
+}
+
+/// Total order on `f64` matching `f64::total_cmp`.
+priv fn topo_total_cmp_f64(a: f64, b: f64) -> std.Ordering {
+    let ka = topo_total_key(a)
+    let kb = topo_total_key(b)
+    if ka < kb { return std.Ordering.Less }
+    if ka > kb { return std.Ordering.Greater }
+    std.Ordering.Equal
+}

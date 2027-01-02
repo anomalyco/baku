@@ -11,7 +11,8 @@ pub struct WatchPeers { pub home: bool, pub paired: Vec<Hash32>,
   pub resolved: Vec<(Hash32,Hash32)> }
 pub struct WatchHub { pub root: str, pub peers: WatchPeers, pub grants: WatchGrants,
   pub edit_handle: u64, pub edits: Option<std.sync.Shared<std.sync.Mutex<ba_remote_edit.EditHub>>>,
-  pub control_conn: u64, pub subscribers: u32, pub stopping: bool }
+  pub control_conn: u64, pub subscribers: u32, pub stopping: bool,
+  pub broker: Option<std.sync.Shared<std.sync.Mutex<BrokerState>>> }
 pub struct WatchSections { pub active_pods: u32, pub hourly_micro: u64,
   pub spent_micro: u64, pub headroom_micro: u64, pub idle: bool, pub bytes: Vec<u8> }
 pub struct WatchCall { pub op: u8, pub flags: u8, pub id: u32, pub body: Vec<u8> }
@@ -38,11 +39,85 @@ pub fn watch_service_new(root: str, peers: WatchPeers) -> WatchHub needs {} {
         control_conn: 0u64,
         subscribers: 0u32,
         stopping: false,
+        broker: .None,
+    }
+}
+
+priv fn watch_parse_policy_id(raw: str) -> Option<Hash32> needs {} {
+    let t = std.text.trim(raw)
+    if t.len() != 64u64 { return .None }
+    let arr_opt: Option<[u8; 32]> = try { Option.Some(hex_decode_32(t.clone())?) } catch { CodecError { .. } => Option.None }
+    let .Some(arr) = arr_opt else { return .None }
+    .Some(Hash32 { raw: arr })
+}
+
+priv fn watch_grant_list_has(list: [Hash32], peer: Hash32) -> bool needs {} {
+    for p in list {
+        if hash32_eq(p, peer) { return true }
+    }
+    false
+}
+
+pub fn watch_with_policy_grants(move s: WatchHub, control_peers: Vec<str>,
+  farm_peers: Vec<(str, str)>) -> WatchHub needs {} {
+    let WatchHub { root, peers, grants, edit_handle, edits, control_conn, subscribers, stopping, broker } = move s
+    let WatchGrants { control: old_control, watch_all, farm: old_farm } = move grants
+    let control = Vec.new<Hash32>()
+    let oi: u64 = 0u64
+    while oi < old_control.len() {
+        control.push(old_control[oi])
+        oi = oi + 1u64
+    }
+    let farm = Vec.new<Hash32>()
+    let oj: u64 = 0u64
+    while oj < old_farm.len() {
+        farm.push(old_farm[oj])
+        oj = oj + 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < control_peers.len() {
+        match watch_parse_policy_id(control_peers[ci].clone()) {
+            .Some(h) => if !watch_grant_list_has(control.view_of(), h) { control.push(h) },
+            .None => {},
+        }
+        ci = ci + 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < farm_peers.len() {
+        let raw = farm_peers[fi].0.clone()
+        let role = farm_peers[fi].1.clone()
+        match watch_parse_policy_id(raw) {
+            .Some(h) => {
+                if role == "watch" || role == "farm-admin" {
+                    if !watch_grant_list_has(farm.view_of(), h) { farm.push(h) }
+                }
+                if role == "farm-admin" && peers.home {
+                    if !watch_grant_list_has(control.view_of(), h) { control.push(h) }
+                }
+            },
+            .None => {},
+        }
+        fi = fi + 1u64
+    }
+    WatchHub {
+        root: root,
+        peers: peers,
+        grants: WatchGrants { control: control, watch_all: watch_all, farm: farm },
+        edit_handle: edit_handle,
+        edits: edits,
+        control_conn: control_conn,
+        subscribers: subscribers,
+        stopping: stopping,
+        broker: broker,
     }
 }
 
 pub fn watch_hub_clone(s: WatchHub) -> WatchHub needs {} {
     let edits2: Option<std.sync.Shared<std.sync.Mutex<ba_remote_edit.EditHub>>> = match s.edits {
+        .Some(sh) => .Some(std.sync.Shared.share(sh)),
+        .None => .None,
+    }
+    let broker2: Option<std.sync.Shared<std.sync.Mutex<BrokerState>>> = match s.broker {
         .Some(sh) => .Some(std.sync.Shared.share(sh)),
         .None => .None,
     }
@@ -55,11 +130,12 @@ pub fn watch_hub_clone(s: WatchHub) -> WatchHub needs {} {
         control_conn: s.control_conn,
         subscribers: s.subscribers,
         stopping: s.stopping,
+        broker: broker2,
     }
 }
 
 pub fn watch_hub_release(move s: WatchHub) -> () needs {} {
-    let WatchHub { root, peers, grants, edit_handle, edits, control_conn, subscribers, stopping } = move s
+    let WatchHub { root, peers, grants, edit_handle, edits, control_conn, subscribers, stopping, broker } = move s
     let _ = root
     let _ = peers
     let _ = grants
@@ -71,6 +147,30 @@ pub fn watch_hub_release(move s: WatchHub) -> () needs {} {
         .Some(sh) => std.sync.Shared.release_mutex(move sh),
         .None => {},
     }
+    match broker {
+        .Some(sh) => std.sync.Shared.release_mutex(move sh),
+        .None => {},
+    }
+}
+
+pub fn watch_with_broker(move s: WatchHub,
+  h: view std.sync.Shared<std.sync.Mutex<BrokerState>>) -> WatchHub needs {} {
+    let WatchHub { root, peers, grants, edit_handle, edits, control_conn, subscribers, stopping, broker: old_broker } = move s
+    match old_broker {
+        .Some(old) => std.sync.Shared.release_mutex(move old),
+        .None => {},
+    }
+    WatchHub {
+        root: root,
+        peers: peers,
+        grants: grants,
+        edit_handle: edit_handle,
+        edits: edits,
+        control_conn: control_conn,
+        subscribers: subscribers,
+        stopping: stopping,
+        broker: .Some(std.sync.Shared.share(h)),
+    }
 }
 
 pub fn watch_host_name(s: WatchHub) -> str needs { FarmOs } {
@@ -79,7 +179,7 @@ pub fn watch_host_name(s: WatchHub) -> str needs { FarmOs } {
     if r.len() == 0u64 { "farm" } else { r }
 }
 
-priv fn sh_open_registry(mut h: ba_remote_edit.EditHub, roots: Vec<str>, read_only: bool, host: str) -> Result<u64, ba_remote_edit.RemoteEditError> needs { std.sys.Fs, ba_bridge.Bridge } {
+priv fn sh_open_registry(mut h: ba_remote_edit.EditHub, roots: Vec<str>, read_only: bool, host: str) -> Result<u64, ba_remote_edit.RemoteEditError> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     let res: Result<u64, ba_remote_edit.RemoteEditError> = try {
         let v = h.open(roots, read_only, host)?
         Result.Ok(v)
@@ -90,7 +190,7 @@ priv fn sh_open_registry(mut h: ba_remote_edit.EditHub, roots: Vec<str>, read_on
 }
 
 pub fn watch_with_edits(move s: WatchHub, projects: Vec<str>, read_only: bool)
-  -> WatchHub needs { FarmOs, std.sys.Fs, ba_bridge.Bridge } fails { FarmError } {
+  -> WatchHub needs { FarmOs, std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { FarmError } {
     let host = watch_host_name(s)
     let eh = ba_remote_edit.EditHub.new()
     let opened: Result<u64, ba_remote_edit.RemoteEditError> = sh_open_registry(mut eh, projects, read_only, host)
@@ -102,7 +202,7 @@ pub fn watch_with_edits(move s: WatchHub, projects: Vec<str>, read_only: bool)
         }
     }
     let sh = std.sync.Shared.new_mutex(eh)
-    let WatchHub { root, peers, grants, edit_handle: _old_handle, edits: old_edits, control_conn, subscribers, stopping } = move s
+    let WatchHub { root, peers, grants, edit_handle: _old_handle, edits: old_edits, control_conn, subscribers, stopping, broker } = move s
     match old_edits {
         .Some(old) => std.sync.Shared.release_mutex(move old),
         .None => {},
@@ -116,6 +216,7 @@ pub fn watch_with_edits(move s: WatchHub, projects: Vec<str>, read_only: bool)
         control_conn: control_conn,
         subscribers: subscribers,
         stopping: stopping,
+        broker: broker,
     }
 }
 
@@ -138,7 +239,6 @@ priv fn watch_grants_control(s: WatchHub, peer: Hash32) -> bool needs {} {
     for p in s.grants.control {
         if hash32_eq(p, peer) { return true }
     }
-    if s.peers.home && watch_grants_watch(s, peer) { return true }
     false
 }
 
@@ -343,115 +443,341 @@ priv fn watch_peer_names_body(s: WatchHub) -> Vec<u8> needs {} {
 
 // ---------------- telemetry sections ----------------
 
-priv fn watch_build_sections(st: BrokerState) -> (u32, u64, u64, u64, bool, Vec<u8>) needs {} {
+priv fn watch_provider_from_cluster(cluster_id: str) -> str {
+    let parts = std.text.split(cluster_id, ":")
+    if parts.len() >= 2u64 && parts[0u64] == "cloud" {
+        return parts[1u64].clone()
+    }
+    ""
+}
+
+priv fn watch_build_sections(st: BrokerState) -> (u32, u64, u64, u64, bool, Vec<u8>)
+  needs { std.sys.Clock } {
+    let now_ms = fos_now_ms()
     let active_pods: u32 = 0u32
     for g in st.cloud.grants {
         if g.binding_kind == 2u8 && g.registered {
             active_pods = active_pods + 1u32
         }
     }
-    let hourly: u64 = 0u64
-    let spent: u64 = 0u64
-    let headroom: u64 = std.u64.MAX
+    let hourly: u64 = st.cloud_hourly_micro
+    let spent: u64 = st.cloud_spent_micro
+    let headroom: u64 = match st.cloud_headroom_micro {
+        .Some(v) => v,
+        .None => std.u64.MAX,
+    }
 
-    let nw = BinWriter.with_cap(512u64)
-    let node_count = 1u32 + st.peers.len().to_u32()
-    nw.put_u32_le(node_count)
-    nw.put_le_str(hex_encode_32(st.trust.id.raw))
-    nw.put_le_str("Home")
-    nw.put_le_str("home")
-    nw.put_le_str("")
-    nw.put_le_str("idle")
-    nw.put_le_str("local")
-    nw.put_le_str("")
-    nw.put_le_str("")
-    nw.put_le_str("")
-    nw.put_le_str("")
-    nw.put_le_str("")
-    nw.put_u32_le(0u32)
-    nw.put_u32_le(0u32)
-    for _ in 0..12u64 { nw.put_u64_le(0u64) }
-    nw.put_le_str("")
-    nw.put_le_str("healthy")
-    nw.put_u32_le(0u32)
-    nw.put_u64_le(0u64)
-    for p in st.peers {
-        nw.put_le_str(hex_encode_32(p.id.raw))
-        let label = if p.hostname.len() > 0u64 { p.hostname } else { p.label }
+    let pi_max: u64 = if st.peers.len() < 254u64 { st.peers.len() } else { 254u64 }
+    let node_ids = Vec.new<Hash32>()
+    node_ids.push(ZERO_HASH32)
+    let pi: u64 = 0u64
+    while pi < pi_max {
+        node_ids.push(st.peers[pi].id)
+        pi = pi + 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < st.runs.len() {
+        let r = st.runs[ri].clone()
+        let si: u64 = 0u64
+        while si < r.scheduler.slots.len() {
+            let slot = r.scheduler.slots[si].clone()
+            if !hash32_eq(slot.peer, ZERO_HASH32) {
+                let found = false
+                let k: u64 = 0u64
+                while k < node_ids.len() {
+                    if hash32_eq(node_ids[k], slot.peer) { found = true }
+                    k = k + 1u64
+                }
+                if !found && node_ids.len() < 255u64 {
+                    node_ids.push(slot.peer)
+                }
+            }
+            si = si + 1u64
+        }
+        ri = ri + 1u64
+    }
+
+    let nw = BinWriter.with_cap(1024u64)
+    nw.put_u32_le(node_ids.len().to_u32())
+    let none_idx: u64 = 0u64
+    while none_idx < node_ids.len() {
+        let nid = node_ids[none_idx]
+        let label = ""
+        let role = "lan"
+        let cycles = ""
+        let state_s = "failed"
+        let path_s = "unknown"
+        let congestion = "ok"
+        let active_session = ""
+        let provider = ""
+        let preset = ""
+        let last_error = ""
+        let leased = Vec.new<i32>()
+        let verified_frames: u32 = 0u32
+        let rtt_us: u64 = 0u64
+        let rtt_base: u64 = 0u64
+        let cache_used: u64 = 0u64
+        let cache_budget: u64 = 0u64
+        let cache_hits: u64 = 0u64
+        let relay_hex = ""
+        let health_s = "unknown"
+        let outbox: u32 = 0u32
+        let grace: u64 = 0u64
+        if none_idx == 0u64 {
+            label = "Home"
+            role = "home"
+            cycles = "CPU"
+            state_s = "idle"
+            path_s = "local"
+            health_s = "healthy"
+            cache_used = st.cache_used_bytes
+            cache_budget = st.cache_budget_bytes
+            if st.runs.len() > 0u64 {
+                cycles = st.runs[0u64].spec.recipe.device.to_str()
+            } else if st.cohorts.len() > 0u64 {
+                cycles = st.cohorts[st.cohorts.len() - 1u64].device.to_str()
+            }
+        } else if none_idx <= pi_max {
+            let p = st.peers[none_idx - 1u64].clone()
+            label = if p.hostname.len() > 0u64 {
+                broker_label_safe(p.hostname.clone(), broker_label_safe(p.label.clone(), "worker"))
+            } else {
+                broker_label_safe(p.label.clone(), "worker")
+            }
+            let is_cloud = broker_peer_is_cloud(st, p.id)
+            role = if is_cloud { "cloud" } else { "lan" }
+            cycles = p.device.to_str()
+            state_s = if p.state == .Unavailable {
+                "failed"
+            } else if p.state == .Yielded {
+                if p.reason.len() > 0u64 { "failed" } else { "idle" }
+            } else {
+                p.state.as_str()
+            }
+            path_s = "direct"
+            congestion = "ok"
+            if is_cloud { provider = watch_provider_from_cluster(p.cluster_id.clone()) }
+            last_error = p.reason.clone()
+            let meta = match broker_meta_idx(st, p.id) {
+                .Some(mi) => st.peer_meta[mi].clone(),
+                .None => broker_meta_default(p.id),
+            }
+            rtt_us = meta.rtt_us
+            rtt_base = meta.baseline_us
+            cache_used = meta.meter_used
+            cache_budget = meta.meter_budget
+            cache_hits = meta.hits
+            relay_hex = match meta.relay_peer {
+                .Some(rp) => hex_encode_32(rp.raw),
+                .None => "",
+            }
+            health_s = broker_meta_health(st, p.id).as_str()
+            outbox = meta.outbox_frames
+            if p.state == .Reconnecting {
+                grace = match p.grace_until_ms {
+                    .Some(d) => if d > now_ms { (d - now_ms) / 1000u64 } else { 0u64 },
+                    .None => 0u64,
+                }
+            }
+        } else {
+            let nid_hex = hex_encode_32(nid.raw)
+            label = nid_hex[0u64..8u64].clone()
+            role = if broker_peer_is_cloud(st, nid) { "cloud" } else { "lan" }
+            state_s = "failed"
+            path_s = "unknown"
+            last_error = "offline"
+            health_s = "unknown"
+        }
+        let ri2: u64 = 0u64
+        while ri2 < st.runs.len() {
+            let r2 = st.runs[ri2].clone()
+            let si2: u64 = 0u64
+            while si2 < r2.scheduler.slots.len() {
+                let slot2 = r2.scheduler.slots[si2].clone()
+                if hash32_eq(slot2.peer, nid) {
+                    if slot2.state == 1u8 {
+                        leased.push(slot2.unit.frame)
+                        active_session = broker_label_safe(r2.spec.session.clone(), "session")
+                    } else if slot2.state == 2u8 {
+                        verified_frames = verified_frames + 1u32
+                    }
+                }
+                si2 = si2 + 1u64
+            }
+            ri2 = ri2 + 1u64
+        }
+        if leased.len() > 0u64 && state_s != "failed" && state_s != "reconnecting" && state_s != "terminated" {
+            state_s = "rendering"
+        }
+        nw.put_le_str(hex_encode_32(nid.raw))
         nw.put_le_str(label)
-        nw.put_le_str("lan")
-        nw.put_le_str("")
-        nw.put_le_str(p.state.as_str())
-        nw.put_le_str("direct")
-        nw.put_le_str("")
-        nw.put_le_str("")
-        nw.put_le_str("")
-        nw.put_le_str("")
-        nw.put_le_str("")
-        nw.put_u32_le(0u32)
-        nw.put_u32_le(0u32)
-        for _ in 0..12u64 { nw.put_u64_le(0u64) }
-        nw.put_le_str("")
-        nw.put_le_str("healthy")
-        nw.put_u32_le(0u32)
+        nw.put_le_str(role)
+        nw.put_le_str(cycles)
+        nw.put_le_str(state_s)
+        nw.put_le_str(path_s)
+        nw.put_le_str(congestion)
+        nw.put_le_str(active_session)
+        nw.put_le_str(provider)
+        nw.put_le_str(preset)
+        nw.put_le_str(last_error)
+        nw.put_u32_le(leased.len().to_u32())
+        for fr in leased { nw.put_u32_le(fr.to_u32()) }
+        nw.put_u32_le(verified_frames)
         nw.put_u64_le(0u64)
+        nw.put_u64_le(rtt_us)
+        nw.put_u64_le(rtt_base)
+        nw.put_u64_le(0u64)
+        nw.put_u64_le(0u64)
+        nw.put_u64_le(0u64)
+        nw.put_u64_le(0u64)
+        nw.put_u64_le(cache_used)
+        nw.put_u64_le(cache_budget)
+        nw.put_u64_le(cache_hits)
+        nw.put_u64_le(0u64)
+        nw.put_u64_le(0u64)
+        nw.put_le_str(relay_hex)
+        nw.put_le_str(health_s)
+        nw.put_u32_le(outbox)
+        nw.put_u64_le(grace)
+        none_idx = none_idx + 1u64
     }
     let nodes = BinWriter.into_vec(move nw)
 
     let lw = BinWriter.with_cap(128u64)
-    lw.put_u32_le(st.peers.len().to_u32())
-    let idx: u8 = 0u8
-    for p in st.peers {
-        let _ = p
-        lw.put_u8(idx + 1u8)
+    lw.put_u32_le(pi_max.to_u32())
+    let li: u64 = 0u64
+    while li < pi_max {
+        lw.put_u8((li + 1u64).to_u8())
         lw.put_u8(0u8)
         lw.put_le_str("direct")
         lw.put_le_str("direct")
         for _ in 0..4u64 { lw.put_u64_le(0u64) }
         lw.put_u8(0u8)
         lw.put_u8(0u8)
-        idx = idx + 1u8
+        li = li + 1u64
     }
     let links = BinWriter.into_vec(move lw)
 
-    let jw = BinWriter.with_cap(512u64)
     let rows = Vec.new<Vec<u8>>()
     let live_jobs: u32 = 0u32
-    for r in st.runs {
-        if r.cancelled { continue }
-        let total = sched_total(r.scheduler)
-        if total == 0u32 { continue }
-        let verified = sched_verified(r.scheduler)
-        let complete = sched_complete(r.scheduler)
-        if !complete { live_jobs = live_jobs + 1u32 }
+    let rb: u64 = st.runs.len()
+    while rb > 0u64 {
+        let ridx = rb - 1u64
+        let r = st.runs[ridx].clone()
+        let ex = match broker_extra_idx(st, r.id) {
+            .Some(ei) => st.run_extra[ei].clone(),
+            .None => broker_extra_blank(r.id),
+        }
+        let stage_s = broker_stage_of(r.clone())
+        if stage_s == "render" || stage_s == "publishing" {
+            live_jobs = live_jobs + 1u32
+        }
+        let elapsed_ms = if now_ms >= r.started_ms { now_ms - r.started_ms } else { 0u64 }
         let w = BinWriter.with_cap(256u64)
-        w.put_le_str(r.spec.session)
-        w.put_le_str("")
-        let stage = if complete { "publishing" } else { "render" }
-        w.put_le_str(stage)
-        w.put_u32_le(verified)
-        w.put_u32_le(total)
+        w.put_le_str(broker_label_safe(r.spec.session.clone(), "session"))
+        w.put_le_str(ex.scene_label.clone())
+        w.put_le_str(stage_s)
+        w.put_u32_le(sched_verified(r.scheduler))
+        w.put_u32_le(sched_total(r.scheduler))
         w.put_u32_le(sched_in_flight(r.scheduler))
         w.put_u32_le(sched_retries(r.scheduler))
-        for _ in 0..9u64 { w.put_u64_le(0u64) }
+        w.put_u64_le(sched_eta_s(r.scheduler))
+        w.put_u64_le(elapsed_ms / 1000u64)
+        w.put_u64_le(ex.input)
+        w.put_u64_le(ex.peer_bytes)
+        w.put_u64_le(ex.peer_bytes)
+        w.put_u64_le(ex.hits)
+        w.put_u64_le(ex.sample_bytes)
+        w.put_u64_le(ex.output)
+        w.put_u64_le(ex.relay_bytes)
         w.put_u32_le(0u32)
         w.put_u32_le(r.scheduler.slots.len().to_u32())
-        for slot in r.scheduler.slots {
+        let si3: u64 = 0u64
+        while si3 < r.scheduler.slots.len() {
+            let slot = r.scheduler.slots[si3].clone()
             w.put_u32_le(slot.unit.frame.to_u32())
-            let st_code: u8 = if slot.state == 2u8 { 2u8 } else if slot.state == 1u8 { 1u8 } else { 0u8 }
+            let st_code: u8 = if slot.state == 2u8 {
+                2u8
+            } else if slot.state == 1u8 {
+                1u8
+            } else if slot.state == 3u8 || slot.attempts > 0u8 {
+                3u8
+            } else {
+                0u8
+            }
             w.put_u8(st_code)
-            let owner_idx: u8 = if hash32_eq(slot.peer, ZERO_HASH32) { 0u8 } else { 255u8 }
+            let owner_idx: u8 = if hash32_eq(slot.peer, ZERO_HASH32) {
+                0u8
+            } else {
+                let oi: u8 = 255u8
+                let k: u64 = 0u64
+                while k < node_ids.len() {
+                    if oi == 255u8 && hash32_eq(node_ids[k], slot.peer) { oi = k.to_u8() }
+                    k = k + 1u64
+                }
+                oi
+            }
             w.put_u8(owner_idx)
             w.put_u32_le(slot.ms)
+            si3 = si3 + 1u64
         }
         rows.push(BinWriter.into_vec(move w))
+        rb = rb - 1u64
     }
+    let hb: u64 = st.history.len()
+    while hb > 0u64 {
+        let hidx = hb - 1u64
+        let h = st.history[hidx].clone()
+        let elapsed_ms = if h.ended_ms >= h.started_ms { h.ended_ms - h.started_ms } else { 0u64 }
+        let w = BinWriter.with_cap(256u64)
+        w.put_le_str(broker_label_safe(h.session.clone(), "session"))
+        w.put_le_str(h.scene_label.clone())
+        w.put_le_str(h.stats.stage.clone())
+        w.put_u32_le(h.stats.verified)
+        w.put_u32_le(h.stats.total)
+        w.put_u32_le(h.stats.in_flight)
+        w.put_u32_le(h.stats.retries)
+        w.put_u64_le(0u64)
+        w.put_u64_le(elapsed_ms / 1000u64)
+        w.put_u64_le(h.home_bytes)
+        w.put_u64_le(h.peer_bytes)
+        w.put_u64_le(h.peer_bytes)
+        w.put_u64_le(h.hits)
+        w.put_u64_le(h.sample_bytes)
+        w.put_u64_le(h.output)
+        w.put_u64_le(0u64)
+        w.put_u32_le(0u32)
+        w.put_u32_le(h.provenance.len().to_u32())
+        let pi2: u64 = 0u64
+        while pi2 < h.provenance.len() {
+            let row = h.provenance[pi2]
+            w.put_u32_le(row.0.to_u32())
+            w.put_u8(2u8)
+            let owner_idx: u8 = if hash32_eq(row.2, ZERO_HASH32) {
+                0u8
+            } else {
+                let oi: u8 = 255u8
+                let k: u64 = 0u64
+                while k < node_ids.len() {
+                    if oi == 255u8 && hash32_eq(node_ids[k], row.2) { oi = k.to_u8() }
+                    k = k + 1u64
+                }
+                oi
+            }
+            w.put_u8(owner_idx)
+            w.put_u32_le(row.3.to_u32())
+            pi2 = pi2 + 1u64
+        }
+        rows.push(BinWriter.into_vec(move w))
+        hb = hb - 1u64
+    }
+    let jw = BinWriter.with_cap(512u64)
     jw.put_u32_le(rows.len().to_u32())
     for row in rows {
         jw.put_raw(row.view_of())
     }
     let jobs = BinWriter.into_vec(move jw)
-    let idle = st.peers.len() == 0u64 && live_jobs == 0u32
+    let idle = pi_max == 0u64 && live_jobs == 0u32
 
     let packed = BinWriter.with_cap(16u64 + nodes.len() + links.len() + jobs.len())
     packed.put_u32_le(nodes.len().to_u32())
@@ -488,7 +814,7 @@ priv fn watch_split_sections(blob: [u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) needs {}
 
 pub fn watch_telemetry_sections(
   h: view std.sync.Shared<std.sync.Mutex<BrokerState>>) -> WatchSections
-  needs { FarmOs, std.sys.Fs } fails { FarmError } {
+  needs { FarmOs, std.sys.Fs, std.sys.Clock } fails { FarmError } {
     let (active_pods, hourly, spent, headroom, idle, bytes) =
         h.with_mutex { mut st => watch_build_sections(st) }
     WatchSections {
@@ -502,8 +828,9 @@ pub fn watch_telemetry_sections(
 }
 
 pub fn watch_feed_next(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
-  mut seq: u64, mut mask: u32) -> (u8, Vec<u8>)
+  seq: u64, mask: u32) -> (u8, Vec<u8>)
   needs { std.sys.Clock, FarmOs, std.sys.Fs } fails { FarmError } {
+    let _ = mask
     let sections = watch_telemetry_sections(h)?
     let (nodes, links, jobs) = watch_split_sections(sections.bytes.view_of())
     let w = BinWriter.with_cap(64u64 + nodes.len() + links.len() + jobs.len())
@@ -521,8 +848,6 @@ pub fn watch_feed_next(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     if pay.len() > 4194304u64 {
         fail farm_err_at(.OverBudget, "telemetry delta exceeds the 4 MiB frame limit", "watch feed", "reduce active runs or peer count")
     }
-    seq = seq + 1u64
-    mask = 7u32
     (0xb0u8, pay)
 }
 
@@ -589,7 +914,7 @@ priv fn watch_fd_send_json(fd: i32, json: str) -> () needs { FarmOs } fails { Fa
 // ---------------- edit hub calls ----------------
 
 priv fn watch_edit_conn_open(s: WatchHub, handle: u64) -> Option<u64>
-  needs { std.sys.Fs, ba_bridge.Bridge } {
+  needs { std.sys.Fs } {
     if handle == 0u64 { return .None }
     match s.edits {
         .Some(sh) => {
@@ -609,7 +934,7 @@ priv fn watch_edit_conn_open(s: WatchHub, handle: u64) -> Option<u64>
 }
 
 priv fn watch_edit_conn_close(s: WatchHub, conn: u64) -> ()
-  needs { std.sys.Fs, ba_bridge.Bridge } {
+  needs { std.sys.Fs } {
     if conn == 0u64 { return }
     match s.edits {
         .Some(sh) => {
@@ -626,7 +951,7 @@ priv fn watch_edit_conn_close(s: WatchHub, conn: u64) -> ()
 }
 
 priv fn watch_edit_handle_call(s: WatchHub, handle: u64, conn: u64, control: bool,
-  frame: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Fs, ba_bridge.Bridge } {
+  frame: [u8]) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     match s.edits {
         .Some(sh) => {
             let got: Result<Vec<u8>, ba_remote_edit.RemoteEditError> = sh.with_mutex { mut hub => {
@@ -645,7 +970,7 @@ priv fn watch_edit_handle_call(s: WatchHub, handle: u64, conn: u64, control: boo
 }
 
 priv fn watch_edit_slots_current(s: WatchHub, handle: u64, conn: u64, frame: [u8]) -> Option<bool>
-  needs { std.sys.Fs, ba_bridge.Bridge } {
+  needs { std.sys.Fs } {
     match s.edits {
         .Some(sh) => {
             let got: Result<u8, ba_remote_edit.RemoteEditError> = sh.with_mutex { mut hub => {
@@ -686,7 +1011,7 @@ priv fn watch_call_is_edit_frame(call: WatchCall) -> bool needs {} {
 pub fn watch_edit_call(mut s: WatchHub, stream: IpcStream, call: WatchCall,
   control: bool, cancel_ptr: u64) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    ba_bridge.Bridge } fails { FarmError } {
+    std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { FarmError } {
     if s.edit_handle == 0u64 {
         let fr = watch_error_frame(call.id, "EditUnavailable", "remote edit projects are not configured on this broker", "restart the broker with --edit-project DIR")
         watch_fd_write_all(stream.fd, fr.view_of(), 2000i32)?
@@ -769,7 +1094,7 @@ priv fn watch_ipc_accept_opt(l: view IpcListener, timeout_ms: i32) -> Option<Ipc
 pub fn watch_handle_local(mut s: WatchHub, stream: IpcStream, control: bool,
   stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+    std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport } fails { FarmError } {
     let owned = IpcStream { fd: stream.fd, is_local: stream.is_local }
     defer ipc_close(owned)
     let fd = stream.fd
@@ -881,14 +1206,19 @@ pub fn watch_handle_local(mut s: WatchHub, stream: IpcStream, control: bool,
         }
         let seq: u64 = 0u64
         while !stop_is_set(stop) {
-            let b = watch_empty_feed_body(seq)
+            let b = match s.broker {
+                .Some(sh) => {
+                    let (_op, body) = watch_feed_next(sh, seq, 0u32)?
+                    body
+                },
+                .None => watch_empty_feed_body(seq),
+            }
             let fr = Vec.with_capacity<u8>(12u64 + b.len())
             watch_push_frame(mut fr, 0xb0u8, id, b)
             watch_fd_write_all(fd, fr.view_of(), 2000i32)?
             seq = seq + 1u64
-            fos_sleep_ms(watch_PERIOD_MS)
-            let p = FarmOs.fd_poll(fd, FOS_POLL_IN, 0i32)
-            if p > 0i32 {
+            let p = FarmOs.fd_poll(fd, FOS_POLL_IN, watch_PERIOD_MS.to_i32())
+            if p != 0i32 {
                 break
             }
         }
@@ -966,7 +1296,7 @@ struct WatchConnArg {
 
 priv fn watch_conn_thread(move arg: WatchConnArg) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    FarmTransport, ba_bridge.Bridge } {
+    std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport } {
     let WatchConnArg { hub: h, fd: fd, control: control, stop: st, slots: sl } = move arg
     defer watch_hub_release(move h)
     defer std.sync.Shared.release_mutex(move sl)
@@ -980,7 +1310,7 @@ priv fn watch_spawn_conn(mut threads: ThreadBag, move hub: WatchHub, fd: i32, co
   stop: view std.sync.Shared<std.sync.Atomic<bool>>,
   move slots: std.sync.Shared<std.sync.Mutex<WatchSlots>>) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.Threads, FarmTransport, ba_bridge.Bridge } {
+    std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport } {
     let arg = WatchConnArg { hub: hub, fd: fd, control: control, stop: stop_share(stop), slots: move slots }
     let spawned = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, { move a => watch_conn_thread(a) })
     match spawned {
@@ -1002,7 +1332,7 @@ priv fn watch_spawn_conn(mut threads: ThreadBag, move hub: WatchHub, fd: i32, co
 pub fn watch_listen(mut s: WatchHub, watch_sock: str, control_sock: str,
   stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.Threads, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+    std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport } fails { FarmError } {
     let wcap = try { rand_hash32()? } catch { _ => { fail farm_err(.Io, "cannot generate the watch socket capability") } }
     let ccap = try { rand_hash32()? } catch { _ => { fail farm_err(.Io, "cannot generate the control socket capability") } }
     let wl = ipc_listen(watch_sock, Hash32 { raw: wcap })?
@@ -1108,7 +1438,7 @@ priv fn watch_remote_conn_alive(conn: u64) -> bool needs { FarmTransport } {
 pub fn watch_handle_remote(mut s: WatchHub, conn: u64,
   stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+    std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia, FarmTransport } fails { FarmError } {
     let info_opt = try { FarmTransport.conn_info(conn)? } catch { _ => { fail farm_err(.Io, "cannot read the session-watch connection info") } }
     let info = info_opt
     if info.alpn != ALPN_SESSION_WATCH {
@@ -1183,8 +1513,14 @@ pub fn watch_handle_remote(mut s: WatchHub, conn: u64,
             }
             let seq: u64 = 0u64
             while !stop_is_set(stop) {
-                if !watch_remote_conn_alive(conn) || !watch_peer_allowed(s, peer) { break }
-                let b = watch_empty_feed_body(seq)
+                if !watch_remote_conn_alive(conn) || !watch_peer_allowed(s, peer) || !watch_grants_watch(s, peer) { break }
+                let b = match s.broker {
+                    .Some(sh) => {
+                        let (_op, body) = watch_feed_next(sh, seq, 0u32)?
+                        body
+                    },
+                    .None => watch_empty_feed_body(seq),
+                }
                 let out = Vec.with_capacity<u8>(12u64 + b.len())
                 watch_push_frame(mut out, 0xb0u8, id, b)
                 if !watch_tp_write(stream, out.view_of(), 2000i64) { break }

@@ -1,0 +1,260 @@
+namespace ba_blend
+
+// Shape-key container (`Key`) and block (`KeyBlock`) extraction for meshes.
+// Blender stores mesh shape keys in a separate `KE` ID owned by the mesh
+// through `Mesh.key`. The key's `block` list holds one `KeyBlock` per shape,
+// each pointing at a raw float3 array.
+
+priv const SHP_KEY_RELATIVE: i64 = 1i64
+priv const SHP_KEYBLOCK_MUTE: i64 = 1i64
+priv const SHP_FLOAT3_SIZE: i64 = 12i64
+
+/// Shape-key data attached to a mesh (`Key` with its `KeyBlock` list).
+pub struct ShapeKeys {
+    /// Address of the `Key` ID block.
+    pub old: u64,
+    /// ID name without the `KE` prefix.
+    pub name: str,
+    /// True for relative shape keys (`Key.type == KEY_RELATIVE`).
+    pub relative: bool,
+    /// Absolute shape-key time (`Key.ctime`).
+    pub time: f32,
+    /// Index of the reference/basis block in blocks, or 0 when unset.
+    pub basis: u64,
+    /// Key blocks in linked-list order.
+    pub blocks: Vec<KeyBlock>,
+}
+
+/// One shape-key block with its positions and UI/evaluation metadata.
+pub struct KeyBlock {
+    /// User-assigned block name.
+    pub name: str,
+    /// Float3 positions for this block, decoded with the file byte order.
+    pub positions: Vec<[f32; 3]>,
+    /// Index of the reference block in `ShapeKeys.blocks` (`relative`).
+    pub relative: u64,
+    /// Current influence (`curval`).
+    pub value: f32,
+    /// UI slider lower bound (`slidermin`).
+    pub slider_min: f32,
+    /// UI slider upper bound (`slidermax`).
+    pub slider_max: f32,
+    /// Absolute shape-key position (`pos`).
+    pub position: f32,
+    /// Interpolation type for absolute shape keys (`type`).
+    pub interpolation: i32,
+    /// True when the block is muted (`KEYBLOCK_MUTE`).
+    pub muted: bool,
+    /// Optional vertex group mask name (`vgroup`).
+    pub vertex_group: str,
+}
+
+priv fn shp_first_non_pointer(value: Value, names: [str]) -> Option<Value> from { value } {
+    for name in names {
+        let o = value.field(name)
+        if o is .Some(f) {
+            if !f.pointer {
+                return .Some(f)
+            }
+        }
+    }
+    return .None
+}
+
+priv fn shp_field_int(value: Value, names: [str]) -> i64 {
+    let o = shp_first_non_pointer(value, names)
+    if o is .Some(f) {
+        return f.int("")
+    }
+    return 0i64
+}
+
+priv fn shp_field_float(value: Value, names: [str]) -> f32 {
+    let o = shp_first_non_pointer(value, names)
+    if o is .Some(f) {
+        return f.float("")
+    }
+    return 0.0f32
+}
+
+priv fn shp_field_string(value: Value, names: [str]) -> str {
+    for name in names {
+        let o = value.field(name)
+        if o is .Some(f) {
+            if !f.pointer {
+                return value.string(name)
+            }
+        }
+    }
+    return ""
+}
+
+priv fn shp_load_f32(e: Endian, bytes: [u8], at: u64) -> f32 {
+    if e == Endian.Little {
+        return bl_load_f32_le(bytes, at)
+    }
+    return bl_load_f32_be(bytes, at)
+}
+
+priv fn shp_read_positions(block: Value, count: u64, elemsize: i64) -> Result<Vec<[f32; 3]>, BlendError> {
+    let positions = Vec.new<[f32; 3]>()
+    if count == 0u64 {
+        return .Ok(positions)
+    }
+    if elemsize != SHP_FLOAT3_SIZE {
+        return .Err(err_invalid("unsupported shape key element size"))
+    }
+    let .Some(needed) = bl_checked_mul(count, 12u64) else {
+        return .Err(err_invalid("shape key data too large"))
+    }
+    if block.ptr("data") == 0u64 {
+        return .Err(err_invalid("missing shape key data"))
+    }
+    let .Some(bytes) = block.data_bytes("data") else {
+        return .Err(err_invalid("missing shape key data"))
+    }
+    if bytes.len() < needed {
+        return .Err(err_invalid("truncated shape key data"))
+    }
+    let e = block.file.header.endian
+    for i in 0u64..count {
+        let at = i * 12u64
+        positions.push([
+            shp_load_f32(e, bytes, at),
+            shp_load_f32(e, bytes, at + 4u64),
+            shp_load_f32(e, bytes, at + 8u64),
+        ])
+    }
+    for p in positions {
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .Err(err_invalid("invalid shape position"))
+        }
+    }
+    return .Ok(positions)
+}
+
+priv fn shp_parse_block(block: Value, elemsize: i64) -> Result<KeyBlock, BlendError> {
+    let relative: u64 = 0u64
+    let rel_opt = shp_first_non_pointer(block, ["relative"])
+    if rel_opt is .Some(field) {
+        let value = field.int("")
+        if value < 0i64 {
+            return .Err(err_invalid("negative shape key relative index"))
+        }
+        relative = value.to_u64()
+    }
+    let totelem: u64 = 0u64
+    let tot_opt = shp_first_non_pointer(block, ["totelem"])
+    if tot_opt is .Some(field) {
+        let value = field.int("")
+        if value < 0i64 {
+            return .Err(err_invalid("negative shape key element count"))
+        }
+        totelem = value.to_u64()
+    }
+    let positions = shp_read_positions(block, totelem, elemsize)?
+    let interp_raw = shp_field_int(block, ["type", "interpolation"])
+    let interpolation: i32 = 0i32
+    if interp_raw >= -2147483648i64 && interp_raw <= 2147483647i64 {
+        interpolation = interp_raw.to_i32()
+    }
+    let flag = shp_field_int(block, ["flag"])
+    let muted = (flag & SHP_KEYBLOCK_MUTE) != 0i64
+    let kb = KeyBlock {
+        name: shp_field_string(block, ["name"]),
+        positions: positions,
+        relative: relative,
+        value: shp_field_float(block, ["curval", "value"]),
+        slider_min: shp_field_float(block, ["slidermin", "slider_min"]),
+        slider_max: shp_field_float(block, ["slidermax", "slider_max"]),
+        position: shp_field_float(block, ["pos", "position"]),
+        interpolation: interpolation,
+        muted: muted,
+        vertex_group: shp_field_string(block, ["vgroup", "vertex_group"]),
+    }
+    return .Ok(kb)
+}
+
+/// Read the shape keys attached to a mesh, if it has a `Mesh.key` pointer.
+///
+/// Returns `.Ok(.None)` when the mesh has no shape-key container. A non-null
+/// `key` pointer that cannot be resolved to a `Key` block is an error, as are
+/// malformed block lists, unsupported element sizes and truncated data arrays.
+pub fn shape_keys_read(mesh: Value) -> Result<Option<ShapeKeys>, BlendError> {
+    let key: Value = mesh
+    if mesh.ty != "Key" {
+        if mesh.ptr("key") == 0u64 {
+            return .Ok(.None)
+        }
+        let .Some(resolved) = mesh.follow("key") else {
+            return .Err(err_invalid("missing shape key data"))
+        }
+        key = resolved
+    }
+    if key.ty != "Key" {
+        return .Err(err_invalid("invalid shape key data"))
+    }
+
+    let relative = shp_field_int(key, ["type", "relative"]) == SHP_KEY_RELATIVE
+    let time = shp_field_float(key, ["ctime", "time"])
+    if !std.f32.is_finite(time) {
+        return .Err(err_invalid("invalid shape time"))
+    }
+    let elemsize = shp_field_int(key, ["elemsize", "elem_size"])
+    if elemsize != 0i64 && elemsize != SHP_FLOAT3_SIZE {
+        return .Err(err_invalid("unsupported shape key element size"))
+    }
+
+    let has_declared = false
+    let declared: u64 = 0u64
+    let declared_opt = shp_first_non_pointer(key, ["totkey"])
+    if declared_opt is .Some(field) {
+        let value = field.int("")
+        if value < 0i64 {
+            return .Err(err_invalid("invalid shape key block count"))
+        }
+        declared = value.to_u64()
+        has_declared = true
+    }
+    let refkey = key.ptr("refkey")
+
+    let blocks = Vec.new<KeyBlock>()
+    let olds = Vec.new<u64>()
+    let items = key.list("block")
+    for item in items {
+        if has_declared && blocks.len() >= declared {
+            return .Err(err_invalid("shape key block count mismatch"))
+        }
+        if item.ty != "KeyBlock" {
+            return .Err(err_invalid("invalid shape key block"))
+        }
+        let block = shp_parse_block(item, elemsize)?
+        olds.push(item.old)
+        blocks.push(block)
+    }
+    if has_declared && blocks.len() != declared {
+        return .Err(err_invalid("shape key block count mismatch"))
+    }
+
+    let basis: u64 = 0u64
+    if !blocks.is_empty() {
+        let i = 0u64
+        while i < olds.len() {
+            if olds[i] == refkey {
+                basis = i
+                break
+            }
+            i += 1u64
+        }
+    }
+
+    let keys = ShapeKeys {
+        old: key.old,
+        name: key.id_name(),
+        relative: relative,
+        time: time,
+        basis: basis,
+        blocks: blocks,
+    }
+    return .Ok(.Some(keys))
+}

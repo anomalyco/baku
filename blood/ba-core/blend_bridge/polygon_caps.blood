@@ -1,0 +1,231 @@
+//! Blender's polyfill takes alternating ears on convex rings. A triangle
+//! fan covers the same flat region, but has different diagonals and can
+//! interpolate corner attributes differently. Split only strictly convex
+//! planar faces, and only after all cage operations are complete.
+namespace ba_core.blend_bridge.polygon_caps
+
+// Cheap preflight: avoid decoding every mesh just to find n-gons.
+pub fn has_ngons(data: ba_blend.Value) -> bool {
+    if data.ty != "Mesh" || data.ptr("key") != 0u64 {
+        return false
+    }
+    let bytes_opt: Option<[u8]> = .None
+    let face_opt = data.data_bytes("face_offset_indices")
+    if face_opt is .Some(b) {
+        bytes_opt = .Some(b)
+    } else {
+        let poly_opt = data.data_bytes("poly_offset_indices")
+        if poly_opt is .Some(b) {
+            bytes_opt = .Some(b)
+        }
+    }
+    let .Some(bytes) = bytes_opt else {
+        return false
+    }
+    let last: u32 = 0u32
+    let chunks = bytes.len() / 4u64
+    let i: u64 = 0u64
+    while i < chunks {
+        let at = i * 4u64
+        let b: [u8; 4] = [bytes[at], bytes[at + 1u64], bytes[at + 2u64], bytes[at + 3u64]]
+        let end = ba_blend.Endian.u32(data.file.header.endian, b)
+        let n: u32 = if end > last { end - last } else { 0u32 }
+        last = end
+        if n > 4u32 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn pc_point(points: [[f32; 3]], face: [i32], i: u64) -> math.DVec3 {
+    let p = points[face[i % face.len()].to_u64()]
+    math.DVec3.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64())
+}
+
+priv fn pc_turn(points: [[f32; 3]], face: [i32], normal: math.DVec3, a: u64, b: u64, c: u64) -> f64 {
+    let pa = pc_point(points, face, a)
+    let pb = pc_point(points, face, b)
+    let pc = pc_point(points, face, c)
+    pb.sub(pa).cross(pc.sub(pa)).dot(normal)
+}
+
+priv fn convex(points: [[f32; 3]], face: [i32]) -> bool {
+    let origin = pc_point(points, face, 0u64)
+    let p1 = pc_point(points, face, 1u64)
+    let p2 = pc_point(points, face, 2u64)
+    let normal_opt = p1.sub(origin).cross(p2.sub(origin)).try_normalize()
+    let .Some(normal) = normal_opt else {
+        return false
+    }
+    let n = face.len()
+    let i: u64 = 0u64
+    while i < n {
+        let p = pc_point(points, face, i).sub(origin)
+        if !(pc_turn(points, face, normal, i, i + 1u64, i + 2u64) > 0.0f64) {
+            return false
+        }
+        if !(std.f64.abs(normal.dot(p)) <= 1.0e-6f64 * p.length()) {
+            return false
+        }
+        i += 1u64
+    }
+    let j: u64 = 2u64
+    while j < n {
+        if !(pc_turn(points, face, normal, 0u64, 1u64, j) > 0.0f64) {
+            return false
+        }
+        j += 1u64
+    }
+    let k: u64 = 1u64
+    while k + 1u64 < n {
+        if !(pc_turn(points, face, normal, 0u64, k, k + 1u64) > 0.0f64) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn pc_mesh_point(mesh: ba_blend.Mesh, face: [i32], i: u64) -> math.DVec3 {
+    let p = mesh.positions[face[i].to_u64()]
+    math.DVec3.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64())
+}
+
+// Compute the area vector about a local origin. In particular a flat
+// n-gon keeps one normal when split into triangles of very different area.
+pub fn normal(mesh: ba_blend.Mesh, face: [i32]) -> [f32; 3] {
+    let origin = pc_mesh_point(mesh, face, 0u64)
+    let sum = math.DVec3.ZERO
+    let i: u64 = 1u64
+    while i + 1u64 < face.len() {
+        let a = pc_mesh_point(mesh, face, i).sub(origin)
+        let b = pc_mesh_point(mesh, face, i + 1u64).sub(origin)
+        sum = sum.add(a.cross(b))
+        i += 1u64
+    }
+    let unit = match sum.try_normalize() {
+        .Some(v) => v,
+        .None => math.DVec3.Z,
+    }
+    let v = math.DVec3.to_f32(unit)
+    [v.x, v.y, v.z]
+}
+
+priv fn pc_emit(
+    mut output: ba_blend.Mesh,
+    mut normals: Vec<[f32; 3]>,
+    mut uv: Vec<[f32; 2]>,
+    mesh: ba_blend.Mesh,
+    f: u64,
+    start: u64,
+    corners: [i32],
+    indices: Option<[u64; 3]>,
+    face_normal: Option<[f32; 3]>,
+) {
+    let ci: u64 = 0u64
+    while ci < corners.len() {
+        output.corner_verts.push(corners[ci])
+        ci += 1u64
+    }
+    if face_normal is .Some(n) {
+        normals.push(n)
+    }
+    if mesh.uvs.len() > 0u64 {
+        if indices is .Some(idx) {
+            uv.push(mesh.uvs[start + idx[0u64]])
+            uv.push(mesh.uvs[start + idx[1u64]])
+            uv.push(mesh.uvs[start + idx[2u64]])
+        } else {
+            let k: u64 = 0u64
+            while k < corners.len() {
+                uv.push(mesh.uvs[start + k])
+                k += 1u64
+            }
+        }
+    }
+    output.face_offsets.push(output.corner_verts.len().to_i32())
+    let mat: i32 = if f < mesh.material_indices.len() { mesh.material_indices[f] } else { 0i32 }
+    output.material_indices.push(mat)
+    let sharp: bool = if f < mesh.sharp_face.len() { mesh.sharp_face[f] } else { false }
+    output.sharp_face.push(sharp)
+}
+
+pub fn split(mut mesh: ba_blend.Mesh) {
+    if mesh.custom_normals is .Some(_)
+        || !mesh.colors.is_empty()
+        || mesh.sharp_edge.contains(true)
+    {
+        return
+    }
+    let has_ngon = false
+    let w: u64 = 0u64
+    while w + 1u64 < mesh.face_offsets.len() {
+        if mesh.face_offsets[w + 1u64] - mesh.face_offsets[w] > 4i32 {
+            has_ngon = true
+            break
+        }
+        w += 1u64
+    }
+    if !has_ngon {
+        return
+    }
+    let output = ba_blend.Mesh.empty()
+    output.face_offsets.push(0i32)
+    let uv = Vec.new<[f32; 2]>()
+    let normals = Vec.new<[f32; 3]>()
+    let flat = mesh.sharp_face.len() == mesh.face_count()
+    if flat {
+        let si: u64 = 0u64
+        while si < mesh.sharp_face.len() {
+            if !mesh.sharp_face[si] {
+                flat = false
+                break
+            }
+            si += 1u64
+        }
+    }
+    let face_count = if mesh.face_offsets.len() > 1u64 { mesh.face_offsets.len() - 1u64 } else { 0u64 }
+    let f: u64 = 0u64
+    while f < face_count {
+        let start = mesh.face_offsets[f].to_u64()
+        let end = mesh.face_offsets[f + 1u64].to_u64()
+        let face: [i32] = mesh.corner_verts[start..end]
+        let face_normal: Option<[f32; 3]> = if flat { .Some(normal(mesh, face)) } else { .None }
+        if face.len() > 4u64 && convex(mesh.positions.view_of(), face) {
+            let ears = ba_blend.tri_convex_ears(face.len())
+            let ei: u64 = 0u64
+            while ei < ears.len() {
+                let tri = ears[ei]
+                let corners: [i32; 3] = [
+                    face[tri[0u64]],
+                    face[tri[1u64]],
+                    face[tri[2u64]],
+                ]
+                pc_emit(mut output, mut normals, mut uv, mesh, f, start, corners, .Some(tri), face_normal)
+                ei += 1u64
+            }
+        } else {
+            pc_emit(mut output, mut normals, mut uv, mesh, f, start, face, .None, face_normal)
+        }
+        f += 1u64
+    }
+    if output.face_count() != mesh.face_count() {
+        let positions = std.mem.take(mut mesh.positions)
+        output.positions = positions
+        let stored_normals = std.mem.take(mut mesh.normals)
+        output.normals = stored_normals
+        let stored_name = std.mem.take(mut mesh.name)
+        output.name = stored_name
+        output.old = mesh.old
+        output.uvs = uv
+        if flat {
+            output.custom_normals = .Some(ba_blend.CustomNormals.Float {
+                domain: ba_blend.MeshDomain.Face,
+                values: normals,
+            })
+        }
+        mesh = output
+    }
+}

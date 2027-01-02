@@ -1,0 +1,126 @@
+//! Which action an ID's animation data plays.
+
+namespace ba_core.dom
+
+/// An action with the handle of the slot an owner plays in it.
+pub struct BoundAction {
+    pub handle: Handle
+    pub slot: i32
+}
+
+pub fn BoundAction.new(handle: Handle, slot: i32) -> BoundAction {
+    BoundAction {
+        handle: handle,
+        slot: slot,
+    }
+}
+
+priv fn dac_slot_field(adt: ba_blend.Value) -> str {
+    if adt.field("slot_handle") is .Some(_) {
+        return "slot_handle"
+    }
+    return "action_slot_handle"
+}
+
+/// The action the ID's animation data is bound to, if any.
+pub fn NativeEngine.bound_action(eng: NativeEngine, owner: Handle) -> Result<Option<BoundAction>, ShimError> {
+    let value = eng.value(owner)?
+    let adt_opt = value.follow("adt")
+    let adt = match adt_opt {
+        .Some(v) => {
+            if v.ty != "AnimData" {
+                return .Ok(.None)
+            }
+            v
+        }
+        .None => return .Ok(.None),
+    }
+    let address = adt.ptr("action")
+    let action_opt: Option<Handle> = .None
+    let actions = eng.items(Kind.Action)
+    let ai = 0u64
+    while ai < actions.len() {
+        let action = actions[ai]
+        if action.old() == address {
+            action_opt = .Some(action)
+            break
+        }
+        ai += 1u64
+    }
+    return match action_opt {
+        .Some(action) => .Ok(.Some(BoundAction.new(action, adt.int(dac_slot_field(adt)).to_i32()))),
+        .None => .Ok(.None),
+    }
+}
+
+/// Bind the ID's animation data to an action and slot, or to none. The
+/// ID must already have animation data.
+pub fn NativeEngine.bind_action(
+    mut eng: NativeEngine,
+    owner: Handle,
+    action: Option<BoundAction>,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let value = eng.value(owner)?
+    let adt_opt = value.follow("adt")
+    let adt = match adt_opt {
+        .Some(v) => {
+            if v.ty == "AnimData" {
+                v
+            } else {
+                return .Err(ShimError.missing("the ID has no animation data"))
+            }
+        }
+        .None => return .Err(ShimError.missing("the ID has no animation data")),
+    }
+    let field = dac_slot_field(adt)
+    let key = Key.data(owner.key.owner, adt.old)
+    let has_slot_name = adt.field("slot_name") is .Some(_)
+    let address: u64 = 0u64
+    let slot: i32 = 0i32
+    let slot_ident: Option<str> = .None
+    match action {
+        .Some(bound) => {
+            let action_handle = bound.handle
+            let slot_value = bound.slot
+            let act_val = eng.value(action_handle)?
+            if act_val.ty != "bAction" {
+                return .Err(ShimError.invalid("expected an action"))
+            }
+            if slot_value != 0i32 {
+                let doc = eng.document()
+                let pointers = act_val.pointers("slot_array")
+                let found = false
+                let pi = 0u64
+                while pi < pointers.len() {
+                    let p = pointers[pi]
+                    pi += 1u64
+                    match doc.get(p) {
+                        .Some(s) => {
+                            if !found && s.int("handle") == slot_value.to_i64() {
+                                slot_ident = .Some(s.string("name"))
+                                found = true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            address = action_handle.old()
+            slot = slot_value
+        }
+        .None => {
+            address = 0u64
+            slot = 0i32
+            slot_ident = .None
+        }
+    }
+    eng.writable(owner)?
+    return eng.edit({ mut e => {
+        e.ptr(key, "action", address)?
+        e.int(key, field, slot.to_i64())?
+        if has_slot_name && slot_ident is .Some(ident) && !ident.is_empty() {
+            e.string(key, "slot_name", ident)?
+        }
+        return .Ok(())
+    }})
+}

@@ -1,0 +1,314 @@
+namespace ba_core.blend_bridge.closures
+
+// Cycles closure nodes: BSDFs, emission, background and shader mixing.
+
+// Blender 5.3 DNA_node_types.h enum values.
+pub const GLOSSY_BECKMANN: i16 = 0i16
+pub const GLOSSY_GGX: i16 = 2i16
+pub const GLOSSY_ASHIKHMIN_SHIRLEY: i16 = 3i16
+pub const GLOSSY_MULTI_GGX: i16 = 4i16
+
+pub const SUBSURFACE_BURLEY: i16 = 3i16
+pub const SUBSURFACE_RANDOM_WALK_LEGACY: i16 = 4i16
+pub const SUBSURFACE_RANDOM_WALK_SKIN: i16 = 5i16
+pub const SUBSURFACE_RANDOM_WALK: i16 = 6i16
+
+priv fn principled_distribution(code: i16) -> Option<str> {
+    match code {
+        2i16 => .Some("ggx")
+        4i16 => .Some("multi_ggx")
+        _ => .None
+    }
+}
+
+priv fn glossy_distribution(code: i16) -> Option<str> {
+    match code {
+        3i16 => .Some("ashikhmin_shirley")
+        0i16 => .Some("beckmann")
+        2i16 => .Some("ggx")
+        4i16 => .Some("multi_ggx")
+        _ => .None
+    }
+}
+
+priv fn glass_distribution(code: i16) -> Option<str> {
+    match code {
+        0i16 => .Some("beckmann")
+        2i16 => .Some("ggx")
+        4i16 => .Some("multi_ggx")
+        _ => .None
+    }
+}
+
+priv fn refraction_distribution(code: i16) -> Option<str> {
+    match code {
+        0i16 => .Some("beckmann")
+        2i16 => .Some("ggx")
+        _ => .None
+    }
+}
+
+priv fn subsurface_method(code: i16) -> Option<str> {
+    match code {
+        3i16 => .Some("burley")
+        6i16 => .Some("random_walk")
+        4i16 => .Some("random_walk_legacy")
+        5i16 => .Some("random_walk_skin")
+        _ => .None
+    }
+}
+
+priv fn principled(n: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let .Some(distribution) = principled_distribution(n.custom1) else {
+        return .None
+    }
+    let .Some(method) = subsurface_method(n.custom2) else {
+        return .None
+    }
+    .Some(
+        ba_core.blend_bridge.surface.Definition.new("principled_bsdf")
+            .input("Base Color", "base_color")
+            .input("Metallic", "metallic")
+            .input("Roughness", "roughness")
+            .input("IOR", "ior")
+            .input("Alpha", "alpha")
+            .input("Thin Wall", "thin_wall")
+            .input("Normal", "normal")
+            .input("Diffuse Roughness", "diffuse_roughness")
+            .input("Subsurface Weight", "subsurface_weight")
+            .input("Subsurface Radius", "subsurface_radius")
+            .input("Subsurface Scale", "subsurface_scale")
+            .input("Subsurface IOR", "subsurface_ior")
+            .input("Subsurface Anisotropy", "subsurface_anisotropy")
+            .input("Specular IOR Level", "specular_ior_level")
+            .input("Specular Tint", "specular_tint")
+            .input("Anisotropic", "anisotropic")
+            .input("Anisotropic Rotation", "anisotropic_rotation")
+            .input("Tangent", "tangent")
+            // v1 registry names these two without the _weight suffix.
+            .input("Transmission Weight", "transmission")
+            .input("Transmission Dispersion Scale", "transmission_dispersion_scale")
+            .input("Transmission Dispersion Abbe Number", "transmission_dispersion_abbe_number")
+            .input("Coat Weight", "coat")
+            .input("Coat Roughness", "coat_roughness")
+            .input("Coat IOR", "coat_ior")
+            .input("Coat Tint", "coat_tint")
+            .input("Coat Normal", "coat_normal")
+            .input("Sheen Weight", "sheen_weight")
+            .input("Sheen Roughness", "sheen_roughness")
+            .input("Sheen Tint", "sheen_tint")
+            .input("Emission Color", "emission_color")
+            .input("Emission Strength", "emission_strength")
+            .input("Thin Film Thickness", "thin_film_thickness")
+            .input("Thin Film IOR", "thin_film_ior")
+            .param("distribution", ba_scene_graph.ShaderValue.Enum(distribution))
+            .param("subsurface_method", ba_scene_graph.ShaderValue.Enum(method))
+            .out("BSDF", "BSDF"),
+    )
+}
+
+priv fn canonical_idname(idname: str) -> str {
+    if idname == "ShaderNodeBsdfGlossy" {
+        return "ShaderNodeBsdfAnisotropic"
+    }
+    idname.clone()
+}
+
+pub fn describe(file: ba_blend.Blend, n: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let _ = file
+    let name = canonical_idname(n.idname)
+    if name == "ShaderNodeBsdfPrincipled" {
+        return principled(n)
+    }
+    if name == "ShaderNodeBsdfDiffuse" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("diffuse_bsdf")
+                .input("Color", "color")
+                .input("Roughness", "roughness")
+                .input("Normal", "normal")
+                .out("BSDF", "BSDF"),
+        )
+    }
+    if name == "ShaderNodeBsdfAnisotropic" {
+        let .Some(dist) = glossy_distribution(n.custom1) else {
+            return .None
+        }
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("glossy_bsdf")
+                .input("Color", "color")
+                .input("Roughness", "roughness")
+                .input("Anisotropy", "anisotropy")
+                .input("Rotation", "rotation")
+                .input("Normal", "normal")
+                .input("Tangent", "tangent")
+                .param("distribution", ba_scene_graph.ShaderValue.Enum(dist))
+                .out("BSDF", "BSDF"),
+        )
+    }
+    if name == "ShaderNodeBsdfRefraction" {
+        let .Some(dist) = refraction_distribution(n.custom1) else {
+            return .None
+        }
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("refraction_bsdf")
+                .input("Color", "color")
+                .input("Roughness", "roughness")
+                .input("IOR", "IOR")
+                .input("Normal", "normal")
+                .param("distribution", ba_scene_graph.ShaderValue.Enum(dist))
+                .out("BSDF", "BSDF"),
+        )
+    }
+    if name == "ShaderNodeBsdfGlass" {
+        let .Some(dist) = glass_distribution(n.custom1) else {
+            return .None
+        }
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("glass_bsdf")
+                .input("Color", "color")
+                .input("Roughness", "roughness")
+                .input("Anisotropy", "anisotropy")
+                .input("Rotation", "rotation")
+                .input("IOR", "IOR")
+                .input("Normal", "normal")
+                .input("Tangent", "tangent")
+                .input("Thin Film Thickness", "thin_film_thickness")
+                .input("Thin Film IOR", "thin_film_ior")
+                .param("distribution", ba_scene_graph.ShaderValue.Enum(dist))
+                .out("BSDF", "BSDF"),
+        )
+    }
+    if name == "ShaderNodeBsdfTranslucent" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("translucent_bsdf")
+                .input("Color", "color")
+                .input("Normal", "normal")
+                .out("BSDF", "BSDF"),
+        )
+    }
+    if name == "ShaderNodeBsdfTransparent" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("transparent_bsdf")
+                .input("Color", "color")
+                .out("BSDF", "BSDF"),
+        )
+    }
+    if name == "ShaderNodeSubsurfaceScattering" {
+        let method = match subsurface_method(n.custom1) {
+            .Some(m) => m,
+            .None => "random_walk",
+        }
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("subsurface_scattering")
+                .input("Color", "color")
+                .input("Scale", "scale")
+                .input("Radius", "radius")
+                .input("IOR", "subsurface_ior")
+                .input("Roughness", "subsurface_roughness")
+                .input("Anisotropy", "subsurface_anisotropy")
+                .input("Normal", "normal")
+                .param("method", ba_scene_graph.ShaderValue.Enum(method))
+                .out("BSSRDF", "BSSRDF"),
+        )
+    }
+    if name == "ShaderNodeBsdfToon" {
+        let component = match n.custom1 {
+            0i16 => "diffuse"
+            1i16 => "glossy"
+            _ => return .None
+        }
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("toon_bsdf")
+                .input("Color", "color")
+                .input("Size", "size")
+                .input("Smooth", "smooth")
+                .input("Normal", "normal")
+                .param("component", ba_scene_graph.ShaderValue.Enum(component))
+                .out("BSDF", "BSDF"),
+        )
+    }
+    if name == "ShaderNodeBsdfSheen" {
+        let distribution = match n.custom1 {
+            0i16 => "ashikhmin"
+            1i16 => "microfiber"
+            _ => return .None
+        }
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("sheen_bsdf")
+                .input("Color", "color")
+                .input("Roughness", "roughness")
+                .input("Normal", "normal")
+                .param("distribution", ba_scene_graph.ShaderValue.Enum(distribution))
+                .out("BSDF", "BSDF"),
+        )
+    }
+    if name == "ShaderNodeBsdfMetallic" {
+        let distribution = match n.custom1 {
+            0i16 => "beckmann"
+            2i16 => "ggx"
+            4i16 => "multi_ggx"
+            _ => return .None
+        }
+        let fresnel_type = match n.custom2 {
+            0i16 => "physical_conductor"
+            1i16 => "f82"
+            _ => "f82"
+        }
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("metallic_bsdf")
+                .input("Base Color", "color")
+                .input("Edge Tint", "edge_tint")
+                .input("IOR", "ior")
+                .input("Extinction", "k")
+                .input("Roughness", "roughness")
+                .input("Anisotropy", "anisotropy")
+                .input("Rotation", "rotation")
+                .input("Normal", "normal")
+                .input("Tangent", "tangent")
+                .input("Thin Film Thickness", "thin_film_thickness")
+                .input("Thin Film IOR", "thin_film_ior")
+                .param("distribution", ba_scene_graph.ShaderValue.Enum(distribution))
+                .param("fresnel_type", ba_scene_graph.ShaderValue.Enum(fresnel_type))
+                .out("BSDF", "BSDF"),
+        )
+    }
+    if name == "ShaderNodeHoldout" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("holdout").out("Holdout", "holdout"),
+        )
+    }
+    if name == "ShaderNodeEmission" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("emission")
+                .input("Color", "color")
+                .input("Strength", "strength")
+                .out("Emission", "emission"),
+        )
+    }
+    if name == "ShaderNodeBackground" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("background_shader")
+                .input("Color", "color")
+                .input("Strength", "strength")
+                .out("Background", "background"),
+        )
+    }
+    if name == "ShaderNodeMixShader" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("mix_closure")
+                .at(0u64, "fac")
+                .at(1u64, "closure1")
+                .at(2u64, "closure2")
+                .output_at(0u64, "closure"),
+        )
+    }
+    if name == "ShaderNodeAddShader" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("add_closure")
+                .at(0u64, "closure1")
+                .at(1u64, "closure2")
+                .output_at(0u64, "closure"),
+        )
+    }
+    .None
+}

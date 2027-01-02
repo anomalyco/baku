@@ -1,0 +1,1471 @@
+namespace ba_imaging.texture
+
+// Local, CPU-only swatch rectification, illumination separation and UV baking.
+// RGB inputs and albedo are sRGB; masks, tangent normals and scalars are data.
+// Port of crates/ba-imaging/src/texture/bake.rs.
+
+pub struct Camera {
+    pub image: str
+    pub mask: Option<str>
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub up: [f32; 3]
+    pub ortho_width: Option<f32>
+    pub focal: Option<[f32; 2]>
+    pub center: Option<[f32; 2]>
+    pub auto_bbox: bool
+}
+
+@derive(Copy)
+priv struct TbV2d {
+    x: f64
+    y: f64
+}
+
+priv struct tb_View {
+    img: ba_imaging.RgbaImage
+    depth: Vec<f32>
+    eye: Vec3
+    forward: Vec3
+    right: Vec3
+    down: Vec3
+    scale: Vec2
+    center: Vec2
+    ortho: bool
+}
+
+// ---- Small geometry helpers over texture_color's vector types ----
+
+priv fn tb_f32_abs(v: f32) -> f32 {
+    if v < 0.0f32 { -v } else { v }
+}
+
+priv fn tb_f64_abs(v: f64) -> f64 {
+    if v < 0.0f64 { -v } else { v }
+}
+
+priv fn tb_signum(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        return v
+    }
+    if v == 0.0f32 {
+        if (std.f32.to_bits(v) >> 31u32) != 0u32 {
+            return -1.0f32
+        }
+        return 1.0f32
+    }
+    if v > 0.0f32 { 1.0f32 } else { -1.0f32 }
+}
+
+priv fn tb_perp_dot(a: Vec2, b: Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+priv fn tb_v2_perp(v: Vec2) -> Vec2 {
+    Vec2 { x: -v.y, y: v.x }
+}
+
+priv fn tb_v2_min_element(v: Vec2) -> f32 {
+    if v.x < v.y { v.x } else { v.y }
+}
+
+priv fn tb_v2_max_element(v: Vec2) -> f32 {
+    if v.x > v.y { v.x } else { v.y }
+}
+
+priv fn tb_v2_div(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x / b.x, y: a.y / b.y }
+}
+
+priv fn tb_v2_div_scalar(a: Vec2, s: f32) -> Vec2 {
+    Vec2 { x: a.x / s, y: a.y / s }
+}
+
+priv fn tb_v2_is_finite(v: Vec2) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y)
+}
+
+priv fn tb_v2_length(v: Vec2) -> f32 {
+    std.f32.sqrt(v.x * v.x + v.y * v.y)
+}
+
+priv fn tb_v2_distance(a: Vec2, b: Vec2) -> f32 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+priv fn tb_v2_normalize_or_zero(v: Vec2) -> Vec2 {
+    let len = tb_v2_length(v)
+    let rcp = 1.0f32 / len
+    if std.f32.is_finite(rcp) && rcp > 0.0f32 {
+        Vec2 { x: v.x * rcp, y: v.y * rcp }
+    } else {
+        Vec2 { x: 0.0f32, y: 0.0f32 }
+    }
+}
+
+priv fn tb_v2_eq(a: Vec2, b: Vec2) -> bool {
+    a.x == b.x && a.y == b.y
+}
+
+priv fn tb_v3_abs(v: Vec3) -> Vec3 {
+    Vec3 { x: tb_f32_abs(v.x), y: tb_f32_abs(v.y), z: tb_f32_abs(v.z) }
+}
+
+priv fn tb_v3_neg(v: Vec3) -> Vec3 {
+    Vec3 { x: -v.x, y: -v.y, z: -v.z }
+}
+
+priv fn tb_v3_div_scalar(v: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: v.x / s, y: v.y / s, z: v.z / s }
+}
+
+priv fn tb_v3_is_finite(v: Vec3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+priv fn tb_v3_is_normalized(v: Vec3) -> bool {
+    tb_f32_abs(Vec3.length_squared(v) - 1.0f32) <= 2e-4f32
+}
+
+priv fn tb_v4_zero() -> Vec4 {
+    Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+}
+
+priv fn tb_min3_f32(a: f32, b: f32, c: f32) -> f32 {
+    let m = if a < b { a } else { b }
+    if m < c { m } else { c }
+}
+
+priv fn tb_min3_f64(a: f64, b: f64, c: f64) -> f64 {
+    let m = if a < b { a } else { b }
+    if m < c { m } else { c }
+}
+
+priv fn tb_max3_f64(a: f64, b: f64, c: f64) -> f64 {
+    let m = if a > b { a } else { b }
+    if m > c { m } else { c }
+}
+
+// ---- Mesh face access ----
+
+priv fn tb_face_count(mesh: Mesh) -> u64 {
+    mesh.faces.len()
+}
+
+priv fn tb_face_pos(mesh: Mesh, id: u64, k: u64) -> Vec3 {
+    mesh.faces[id].pos[k]
+}
+
+priv fn tb_face_uv(mesh: Mesh, id: u64, k: u64) -> Vec2 {
+    mesh.faces[id].uv[k]
+}
+
+priv fn tb_face_weight(mesh: Mesh, id: u64) -> Vec3 {
+    let w = mesh.faces[id].weight
+    Vec3 { x: w[0], y: w[1], z: w[2] }
+}
+
+priv fn tb_face_normal(mesh: Mesh, id: u64) -> Vec3 {
+    mesh.faces[id].normal
+}
+
+priv fn tb_face_selected(mesh: Mesh, id: u64) -> bool {
+    mesh.faces[id].selected
+}
+
+priv fn tb_face_chart(mesh: Mesh, id: u64) -> u64 {
+    mesh.faces[id].chart
+}
+
+// ---- Camera manifest JSON parsing (strict, deny unknown fields) ----
+
+priv fn tb_json_f32(v: std.json.Value) -> f32 fails { ba_imaging.Error } {
+    if !v.is_number() {
+        fail ba_imaging.err("invalid camera manifest: expected a number")
+    }
+    let .Some(f) = v.as_f64() else {
+        fail ba_imaging.err("invalid camera manifest: expected a number")
+    }
+    f.to_f32()
+}
+
+priv fn tb_json_vec2(v: std.json.Value) -> [f32; 2] fails { ba_imaging.Error } {
+    if !v.is_array() || v.len() != 2u64 {
+        fail ba_imaging.err("invalid camera manifest: expected a 2-element array")
+    }
+    let .Some(a) = v.at_view(0u64) else {
+        fail ba_imaging.err("invalid camera manifest: expected a 2-element array")
+    }
+    let .Some(b) = v.at_view(1u64) else {
+        fail ba_imaging.err("invalid camera manifest: expected a 2-element array")
+    }
+    let a0 = tb_json_f32(a)?
+    let b0 = tb_json_f32(b)?
+    [a0, b0]
+}
+
+priv fn tb_json_vec3(v: std.json.Value) -> [f32; 3] fails { ba_imaging.Error } {
+    if !v.is_array() || v.len() != 3u64 {
+        fail ba_imaging.err("invalid camera manifest: expected a 3-element array")
+    }
+    let .Some(a) = v.at_view(0u64) else {
+        fail ba_imaging.err("invalid camera manifest: expected a 3-element array")
+    }
+    let .Some(b) = v.at_view(1u64) else {
+        fail ba_imaging.err("invalid camera manifest: expected a 3-element array")
+    }
+    let .Some(c) = v.at_view(2u64) else {
+        fail ba_imaging.err("invalid camera manifest: expected a 3-element array")
+    }
+    let a0 = tb_json_f32(a)?
+    let b0 = tb_json_f32(b)?
+    let c0 = tb_json_f32(c)?
+    [a0, b0, c0]
+}
+
+priv fn tb_parse_camera(item: std.json.Value) -> Camera fails { ba_imaging.Error } {
+    let .Object { keys, values } = item else {
+        fail ba_imaging.err("invalid camera manifest: expected an object")
+    }
+    let image: Option<str> = .None
+    let mask: Option<str> = .None
+    let eye: Option<[f32; 3]> = .None
+    let target: Option<[f32; 3]> = .None
+    let up: Option<[f32; 3]> = .None
+    let ortho_width: Option<f32> = .None
+    let focal: Option<[f32; 2]> = .None
+    let center: Option<[f32; 2]> = .None
+    let auto_bbox: bool = false
+    let seen_image: bool = false
+    let seen_mask: bool = false
+    let seen_eye: bool = false
+    let seen_target: bool = false
+    let seen_up: bool = false
+    let seen_ortho: bool = false
+    let seen_focal: bool = false
+    let seen_center: bool = false
+    let seen_auto: bool = false
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        let val = values[i]
+        if k == "image" {
+            if seen_image { fail ba_imaging.err("duplicate field image") }
+            seen_image = true
+            let .Some(s) = val.as_str_view() else {
+                fail ba_imaging.err("invalid type for field image: expected a string")
+            }
+            image = .Some(s.to_owned())
+        } else if k == "mask" {
+            if seen_mask { fail ba_imaging.err("duplicate field mask") }
+            seen_mask = true
+            if !val.is_null() {
+                let .Some(s) = val.as_str_view() else {
+                    fail ba_imaging.err("invalid type for field mask: expected a string")
+                }
+                mask = .Some(s.to_owned())
+            }
+        } else if k == "eye" {
+            if seen_eye { fail ba_imaging.err("duplicate field eye") }
+            seen_eye = true
+            eye = .Some(tb_json_vec3(val)?)
+        } else if k == "target" {
+            if seen_target { fail ba_imaging.err("duplicate field target") }
+            seen_target = true
+            target = .Some(tb_json_vec3(val)?)
+        } else if k == "up" {
+            if seen_up { fail ba_imaging.err("duplicate field up") }
+            seen_up = true
+            up = .Some(tb_json_vec3(val)?)
+        } else if k == "ortho_width" {
+            if seen_ortho { fail ba_imaging.err("duplicate field ortho_width") }
+            seen_ortho = true
+            if !val.is_null() {
+                ortho_width = .Some(tb_json_f32(val)?)
+            }
+        } else if k == "focal" {
+            if seen_focal { fail ba_imaging.err("duplicate field focal") }
+            seen_focal = true
+            if !val.is_null() {
+                focal = .Some(tb_json_vec2(val)?)
+            }
+        } else if k == "center" {
+            if seen_center { fail ba_imaging.err("duplicate field center") }
+            seen_center = true
+            if !val.is_null() {
+                center = .Some(tb_json_vec2(val)?)
+            }
+        } else if k == "auto_bbox" {
+            if seen_auto { fail ba_imaging.err("duplicate field auto_bbox") }
+            seen_auto = true
+            let .Some(b) = val.as_bool() else {
+                fail ba_imaging.err("invalid type for field auto_bbox: expected a boolean")
+            }
+            auto_bbox = b
+        } else {
+            fail ba_imaging.err("unknown field in camera: ${k}")
+        }
+        i += 1u64
+    }
+    let .Some(img_path) = image else {
+        fail ba_imaging.err("missing field image")
+    }
+    let .Some(eye_v) = eye else {
+        fail ba_imaging.err("missing field eye")
+    }
+    let .Some(target_v) = target else {
+        fail ba_imaging.err("missing field target")
+    }
+    let .Some(up_v) = up else {
+        fail ba_imaging.err("missing field up")
+    }
+    Camera {
+        image: img_path
+        mask
+        eye: eye_v
+        target: target_v
+        up: up_v
+        ortho_width
+        focal
+        center
+        auto_bbox
+    }
+}
+
+priv fn tb_parse_cameras(bytes: [u8]) -> Vec<Camera> fails { ba_imaging.Error } {
+    let root = std.json.decode_value_bytes(bytes, std.json.MAX_VALUE_DEPTH) catch {
+        e => fail ba_imaging.err("invalid camera manifest JSON")
+    }
+    if !root.is_array() {
+        fail ba_imaging.err("invalid camera manifest: expected a sequence")
+    }
+    let n = root.len()
+    let out: Vec<Camera> = Vec.with_capacity<Camera>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(item) = root.at_view(i) else {
+            fail ba_imaging.err("invalid camera manifest: expected a sequence")
+        }
+        out.push(tb_parse_camera(item)?)
+        i += 1u64
+    }
+    out
+}
+
+// ---- View geometry ----
+
+priv fn tb_uv(x: u64, y: u64, n: u64) -> Vec2 {
+    let nf = n.to_f32()
+    Vec2 { x: (x.to_f32() + 0.5f32) / nf, y: 1.0f32 - (y.to_f32() + 0.5f32) / nf }
+}
+
+priv fn tb_barycentric(uvv: [Vec2; 3], p: Vec2) -> Vec3 {
+    let a = uvv[0]
+    let b = uvv[1]
+    let c = uvv[2]
+    let inv = 1.0f32 / tb_perp_dot(Vec2.sub(b, a), Vec2.sub(c, a))
+    let u = tb_perp_dot(Vec2.sub(p, a), Vec2.sub(c, a)) * inv
+    let v = tb_perp_dot(Vec2.sub(b, a), Vec2.sub(p, a)) * inv
+    Vec3 { x: 1.0f32 - u - v, y: u, z: v }
+}
+
+priv fn tb_edge_x(p: TbV2d, q: TbV2d, row: f64, left: f64, right: f64) -> (f64, f64) {
+    let l = left
+    let r = right
+    let lo = if p.y < q.y { p.y } else { q.y }
+    let hi = if p.y > q.y { p.y } else { q.y }
+    if p.y != q.y && row >= lo && row <= hi {
+        let x = p.x + (row - p.y) * (q.x - p.x) / (q.y - p.y)
+        if x < l { l = x }
+        if x > r { r = x }
+    }
+    (l, r)
+}
+
+priv fn tb_raster_depth_scan(
+    screen: [Vec2; 3],
+    w: u64,
+    h: u64,
+    mut depth: Vec<f32>,
+    depth_vals: [f32; 3],
+    ortho: bool
+) {
+    let a = TbV2d { x: screen[0].x.to_f64(), y: screen[0].y.to_f64() }
+    let b = TbV2d { x: screen[1].x.to_f64(), y: screen[1].y.to_f64() }
+    let c = TbV2d { x: screen[2].x.to_f64(), y: screen[2].y.to_f64() }
+    let det = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if !std.f64.is_finite(det) || tb_f64_abs(det) < 1e-14f64 {
+        return
+    }
+    let lo_y = tb_min3_f64(a.y, b.y, c.y)
+    let hi_y = tb_max3_f64(a.y, b.y, c.y)
+    let first_y = std.f64.ceil(lo_y - 0.5f64).to_u64()
+    let last_y0 = std.f64.floor(hi_y + 0.5f64).to_u64()
+    let last_y = if last_y0 > h { h } else { last_y0 }
+    let y: u64 = first_y
+    while y < last_y {
+        let row = y.to_f64() + 0.5f64
+        let left0: f64 = std.f64.INFINITY
+        let right0: f64 = std.f64.NEG_INFINITY
+        let lr1 = tb_edge_x(a, b, row, left0, right0)
+        let lr2 = tb_edge_x(b, c, row, lr1.0, lr1.1)
+        let lr3 = tb_edge_x(c, a, row, lr2.0, lr2.1)
+        let first = std.f64.ceil(lr3.0 - 0.500001f64).to_u64()
+        let last0 = std.f64.floor(lr3.1 + 0.500001f64).to_u64()
+        let last = if last0 > w { w } else { last0 }
+        let x: u64 = first
+        while x < last {
+            let dx = x.to_f64() + 0.5f64 - a.x
+            let dy = row - a.y
+            let u = (dx * (c.y - a.y) - dy * (c.x - a.x)) / det
+            let v = ((b.x - a.x) * dy - (b.y - a.y) * dx) / det
+            let bx = (1.0f64 - u - v).to_f32()
+            let by = u.to_f32()
+            let bz = v.to_f32()
+            if tb_min3_f32(bx, by, bz) >= -1e-6f32 {
+                let mx = if bx > 0.0f32 { bx } else { 0.0f32 }
+                let my = if by > 0.0f32 { by } else { 0.0f32 }
+                let mz = if bz > 0.0f32 { bz } else { 0.0f32 }
+                let z0 = mx * depth_vals[0] + my * depth_vals[1] + mz * depth_vals[2]
+                let z = if ortho { z0 } else { 1.0f32 / z0 }
+                if z > 0.0f32 {
+                    let idx = y * w + x
+                    let old = depth[idx]
+                    if z < old {
+                        depth[idx] = z
+                    }
+                }
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+priv fn tb_camera_space(d: Vec3, view: tb_View) -> Vec3 {
+    Vec3 {
+        x: Vec3.dot(d, view.right)
+        y: Vec3.dot(d, view.down)
+        z: Vec3.dot(d, view.forward)
+    }
+}
+
+priv fn tb_screen_point(v: Vec3, view: tb_View) -> Vec2 {
+    let den = if view.ortho { 1.0f32 } else { v.z }
+    Vec2 {
+        x: view.center.x + v.x * view.scale.x / den
+        y: view.center.y + v.y * view.scale.y / den
+    }
+}
+
+priv fn tb_view_raster_depth(mut view: tb_View, mesh: Mesh) -> () fails { ba_imaging.Error } {
+    let w = view.img.width.to_u64()
+    let h = view.img.height.to_u64()
+    let count = w * h
+    view.depth = Vec.filled(count, std.f32.INFINITY)
+    let nf = tb_face_count(mesh)
+    let id: u64 = 0u64
+    while id < nf {
+        let p0 = tb_face_pos(mesh, id, 0u64)
+        let p1 = tb_face_pos(mesh, id, 1u64)
+        let p2 = tb_face_pos(mesh, id, 2u64)
+        let cp: [Vec3; 3] = [
+            tb_camera_space(Vec3.sub(p0, view.eye), view),
+            tb_camera_space(Vec3.sub(p1, view.eye), view),
+            tb_camera_space(Vec3.sub(p2, view.eye), view)
+        ]
+        if !tb_v3_is_finite(cp[0]) || !tb_v3_is_finite(cp[1]) || !tb_v3_is_finite(cp[2]) {
+            fail ba_imaging.err("non-finite camera-space position")
+        }
+        let poly: [Vec3; 4] = [Vec3.zero(), Vec3.zero(), Vec3.zero(), Vec3.zero()]
+        let len: u64 = 0u64
+        let near = 1e-10f32
+        let i: u64 = 0u64
+        while i < 3u64 {
+            let a = cp[i]
+            let b = cp[(i + 1u64) % 3u64]
+            if a.z >= near {
+                poly[len] = a
+                len += 1u64
+            }
+            if (a.z < near) != (b.z < near) {
+                let t = (near - a.z) / (b.z - a.z)
+                let hit = Vec3.lerp(a, b, t)
+                poly[len] = Vec3 { x: hit.x, y: hit.y, z: near }
+                len += 1u64
+            }
+            i += 1u64
+        }
+        let k: u64 = 2u64
+        while k < len {
+            let tri: [Vec3; 3] = [poly[0], poly[k - 1u64], poly[k]]
+            let sc: [Vec2; 3] = [
+                tb_screen_point(tri[0], view),
+                tb_screen_point(tri[1], view),
+                tb_screen_point(tri[2], view)
+            ]
+            if !tb_v2_is_finite(sc[0]) || !tb_v2_is_finite(sc[1]) || !tb_v2_is_finite(sc[2]) {
+                fail ba_imaging.err("invalid projected extent")
+            }
+            let d0 = if view.ortho { tri[0].z } else { 1.0f32 / tri[0].z }
+            let d1 = if view.ortho { tri[1].z } else { 1.0f32 / tri[1].z }
+            let d2 = if view.ortho { tri[2].z } else { 1.0f32 / tri[2].z }
+            tb_raster_depth_scan(sc, w, h, mut view.depth, [d0, d1, d2], view.ortho)
+            k += 1u64
+        }
+        id += 1u64
+    }
+}
+
+priv fn tb_view_from_pixels(c: Camera, move img: ba_imaging.RgbaImage, mesh: Mesh) -> tb_View fails { ba_imaging.Error } {
+    let dims = Vec2 { x: img.width.to_f32(), y: img.height.to_f32() }
+    let eye = Vec3 { x: c.eye[0], y: c.eye[1], z: c.eye[2] }
+    let target = Vec3 { x: c.target[0], y: c.target[1], z: c.target[2] }
+    let up = Vec3 { x: c.up[0], y: c.up[1], z: c.up[2] }
+    let forward = Vec3.normalize_or_zero(Vec3.sub(target, eye))
+    let right = Vec3.normalize_or_zero(Vec3.cross(forward, up))
+    let down = Vec3.cross(forward, right)
+    let center: Vec2 = if c.center is .Some(a) {
+        Vec2 { x: a[0], y: a[1] }
+    } else {
+        Vec2 { x: dims.x * 0.5f32, y: dims.y * 0.5f32 }
+    }
+    let ortho = c.focal.is_none()
+    let eye_abs = tb_v3_abs(eye)
+    let eye_bad = !tb_v3_is_finite(eye) || Vec3.max_element(eye_abs) >= 1e17f32
+    if eye_bad ||
+        !tb_v3_is_normalized(forward) ||
+        !tb_v3_is_normalized(down) ||
+        !tb_v3_is_normalized(right) ||
+        !tb_v2_is_finite(center) ||
+        (c.focal.is_some() && c.ortho_width.is_some())
+    {
+        fail ba_imaging.err("invalid camera basis or intrinsics")
+    }
+    let scale: Vec2 = if c.focal is .Some(f) {
+        Vec2 { x: f[0], y: f[1] }
+    } else if c.ortho_width is .Some(width) {
+        Vec2 { x: dims.x / width, y: dims.x / width }
+    } else {
+        if !c.auto_bbox {
+            fail ba_imaging.err("supply focal, ortho_width or auto_bbox")
+        }
+        Vec2 { x: 1.0f32, y: 1.0f32 }
+    }
+    if c.auto_bbox {
+        if !ortho {
+            fail ba_imaging.err("auto_bbox requires orthographic camera")
+        }
+        let lo = Vec2 { x: std.f32.INFINITY, y: std.f32.INFINITY }
+        let hi = Vec2 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY }
+        let nf = tb_face_count(mesh)
+        let fi: u64 = 0u64
+        while fi < nf {
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let p = tb_face_pos(mesh, fi, k)
+                let d = Vec3.sub(p, eye)
+                let q = Vec2 { x: Vec3.dot(d, right), y: Vec3.dot(d, down) }
+                lo = Vec2.min(lo, q)
+                hi = Vec2.max(hi, q)
+                k += 1u64
+            }
+            fi += 1u64
+        }
+        let a = dims
+        let b = Vec2 { x: 0.0f32, y: 0.0f32 }
+        let py: u32 = 0u32
+        while py < img.height {
+            let px: u32 = 0u32
+            while px < img.width {
+                let base = (py.to_u64() * img.width.to_u64() + px.to_u64()) * 4u64
+                if img.data[base + 3u64] > 0u8 {
+                    let q = Vec2 { x: px.to_f32(), y: py.to_f32() }
+                    a = Vec2.min(a, q)
+                    b = Vec2.max(b, Vec2 { x: px.to_f32() + 1.0f32, y: py.to_f32() + 1.0f32 })
+                }
+                px += 1u32
+            }
+            py += 1u32
+        }
+        let span_hi = Vec2.sub(hi, lo)
+        let span_px = Vec2.sub(b, a)
+        if !tb_v2_is_finite(hi) ||
+            !tb_v2_is_finite(lo) ||
+            tb_v2_min_element(span_hi) <= 0.0f32 ||
+            tb_v2_min_element(span_px) <= 0.0f32
+        {
+            fail ba_imaging.err("degenerate auto bounds")
+        }
+        let ratio = tb_v2_div(span_px, span_hi)
+        let s = tb_v2_min_element(ratio)
+        scale = Vec2 { x: s, y: s }
+        let sum_px = Vec2.add(a, b)
+        let sum_world = Vec2.add(hi, lo)
+        center = Vec2.mul_scalar(Vec2.sub(sum_px, Vec2.mul(sum_world, scale)), 0.5f32)
+    }
+    let center_abs = Vec2 { x: tb_f32_abs(center.x), y: tb_f32_abs(center.y) }
+    if !tb_v2_is_finite(scale) ||
+        tb_v2_min_element(scale) < 1e-15f32 ||
+        tb_v2_max_element(scale) >= 1e18f32 ||
+        !tb_v2_is_finite(center) ||
+        tb_v2_max_element(center_abs) >= 1e18f32
+    {
+        fail ba_imaging.err("invalid image extent or focal length")
+    }
+    let got = tb_View {
+        img
+        depth: Vec.new<f32>()
+        eye
+        forward
+        right
+        down
+        scale
+        center
+        ortho
+    }
+    tb_view_raster_depth(mut got, mesh)?
+    got
+}
+
+priv fn tb_view_open(
+    c: Camera,
+    dir: str,
+    mesh: Mesh,
+    lighting: Option<Lighting>,
+    read: (str) -> Result<Vec<u8>, ba_imaging.Error>
+) -> tb_View fails { ba_imaging.Error } {
+    let path = ba_imaging.path_join(dir, c.image)
+    let bytes = read(path)?
+    let img = decode(bytes)?
+    if c.mask is .Some(mask_path) {
+        let mpath = ba_imaging.path_join(dir, mask_path)
+        let mbytes = read(mpath)?
+        let mask = decode_luma(mbytes, (img.width, img.height))?
+        if mask.width != img.width || mask.height != img.height {
+            fail ba_imaging.err("photo mask dimensions must match")
+        }
+        let count = img.width.to_u64() * img.height.to_u64()
+        let i: u64 = 0u64
+        while i < count {
+            let base = i * 4u64
+            let p = img.data[base + 3u64]
+            let m = mask.data[i]
+            img.data[base + 3u64] = ((p.to_u16() * m.to_u16()) / 255u16).to_u8()
+            i += 1u64
+        }
+    }
+    if lighting is .Some(opts) {
+        delight(mut img, opts)
+    }
+    tb_view_from_pixels(c, move img, mesh)?
+}
+
+priv fn tb_view_fetch(
+    view: tb_View,
+    i: u32,
+    j: u32,
+    uv: Vec2,
+    z: f32,
+    base: f32,
+    slopes: Vec2,
+    bias: f32,
+    denom: f32,
+    ortho: bool
+) -> Vec4 {
+    let w = view.img.width
+    let h = view.img.height
+    let ii = if i < w { i } else { w - 1u32 }
+    let jj = if j < h { j } else { h - 1u32 }
+    let d = view.depth[jj.to_u64() * w.to_u64() + ii.to_u64()]
+    if !std.f32.is_finite(d) {
+        return tb_v4_zero()
+    }
+    let shift = Vec2 {
+        x: ii.to_f32() + 0.5f32 - uv.x
+        y: jj.to_f32() + 0.5f32 - uv.y
+    }
+    let scale_term = if ortho { 1.0f32 } else { d }
+    let residual = (d - z) * base + Vec2.dot(shift, slopes) * scale_term
+    let tolerance = 32.0f32 * std.f32.EPSILON * std.f32.max(z, d) + bias + 0.01f32 * denom / tb_v2_min_element(view.scale)
+    if !std.f32.is_finite(residual) || tb_f32_abs(residual) > tolerance {
+        return tb_v4_zero()
+    }
+    let p = view.img.get_pixel(ii, jj)
+    premul(p)
+}
+
+priv fn tb_view_sample(view: tb_View, p: Vec3, mesh: Mesh, id: u64, bvh: Bvh) -> Vec4 {
+    let normal = tb_face_normal(mesh, id)
+    let delta = Vec3.sub(p, view.eye)
+    let z = Vec3.dot(delta, view.forward)
+    if !std.f32.is_finite(z) || z <= 0.0f32 {
+        return tb_v4_zero()
+    }
+    let dir: Vec3 = tb_v3_neg(view.forward)
+    let limit: f32 = z
+    let denom: f32 = 1.0f32
+    if !view.ortho {
+        let length = Vec3.length(delta)
+        if !std.f32.is_finite(length) || length == 0.0f32 {
+            return tb_v4_zero()
+        }
+        dir = tb_v3_div_scalar(tb_v3_neg(delta), length)
+        limit = length
+        denom = z
+    }
+    let cosine = Vec3.dot(normal, dir)
+    if !std.f32.is_finite(cosine) || cosine <= 0.0f32 {
+        return tb_v4_zero()
+    }
+    let side = Vec2 {
+        x: Vec3.dot(delta, view.right)
+        y: Vec3.dot(delta, view.down)
+    }
+    let uv = Vec2.add(view.center, tb_v2_div_scalar(Vec2.mul(side, view.scale), denom))
+    if !tb_v2_is_finite(uv) {
+        return tb_v4_zero()
+    }
+    let img_dims = Vec2 { x: view.img.width.to_f32(), y: view.img.height.to_f32() }
+    let edge = tb_v2_min_element(Vec2.min(uv, Vec2.sub(img_dims, uv)))
+    if edge <= 0.0f32 {
+        return tb_v4_zero()
+    }
+    let pa = tb_v3_abs(tb_face_pos(mesh, id, 0u64))
+    let pb = tb_v3_abs(tb_face_pos(mesh, id, 1u64))
+    let pc = tb_v3_abs(tb_face_pos(mesh, id, 2u64))
+    let max_pos = Vec3.max(Vec3.max(pa, pb), pc)
+    let bias = Vec3.dot(tb_v3_abs(normal), max_pos) * 8.0f32 * std.f32.EPSILON
+    let origin = Vec3.add(p, Vec3.mul_scalar(normal, bias))
+    if Bvh.blocked(bvh, origin, dir, limit, id) {
+        return tb_v4_zero()
+    }
+    let q = Vec2.max(Vec2.sub(uv, Vec2 { x: 0.5f32, y: 0.5f32 }), Vec2 { x: 0.0f32, y: 0.0f32 })
+    let x = q.x.to_u32()
+    let y = q.y.to_u32()
+    let slopes = tb_v2_div(
+        Vec2 { x: Vec3.dot(view.right, normal), y: Vec3.dot(view.down, normal) },
+        view.scale
+    )
+    let forward_dot = Vec3.dot(view.forward, normal)
+    let base = if view.ortho {
+        forward_dot
+    } else {
+        Vec3.dot(delta, normal) / z
+    }
+    let fx = q.x - std.f32.floor(q.x)
+    let fy = q.y - std.f32.floor(q.y)
+    let f00 = tb_view_fetch(view, x, y, uv, z, base, slopes, bias, denom, view.ortho)
+    let f10 = tb_view_fetch(view, x + 1u32, y, uv, z, base, slopes, bias, denom, view.ortho)
+    let f01 = tb_view_fetch(view, x, y + 1u32, uv, z, base, slopes, bias, denom, view.ortho)
+    let f11 = tb_view_fetch(view, x + 1u32, y + 1u32, uv, z, base, slopes, bias, denom, view.ortho)
+    let row0 = Vec4.lerp(f00, f10, fx)
+    let row1 = Vec4.lerp(f01, f11, fx)
+    let c = Vec4.lerp(row0, row1, fy)
+    if c.w <= 0.0f32 {
+        return tb_v4_zero()
+    }
+    let c2 = cosine * cosine
+    let c4 = c2 * c2
+    let edge_w = std.f32.min(edge / 12.0f32, 1.0f32)
+    let weight = c4 * edge_w * c.w
+    Vec4 { x: c.x / c.w, y: c.y / c.w, z: c.z / c.w, w: weight }
+}
+
+// ---- Rasterization and islands ----
+
+priv const TB_EMPTY: u32 = 4294967295u32
+
+priv fn tb_neighbors(i: u64, n: u64) -> [u64; 4] {
+    let x = i % n
+    [
+        if x > 0u64 { i - 1u64 } else { i },
+        if x + 1u64 < n { i + 1u64 } else { i },
+        if i >= n { i - n } else { i },
+        if i + n < n * n { i + n } else { i }
+    ]
+}
+
+priv fn tb_raster_ids_scan(
+    screen: [Vec2; 3],
+    n: u64,
+    mut ids: Vec<u32>,
+    id: u32,
+    weight: Vec3,
+    mask: Option<GrayImage>
+) {
+    let a = TbV2d { x: screen[0].x.to_f64(), y: screen[0].y.to_f64() }
+    let b = TbV2d { x: screen[1].x.to_f64(), y: screen[1].y.to_f64() }
+    let c = TbV2d { x: screen[2].x.to_f64(), y: screen[2].y.to_f64() }
+    let det = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if !std.f64.is_finite(det) || tb_f64_abs(det) < 1e-14f64 {
+        return
+    }
+    let lo_y = tb_min3_f64(a.y, b.y, c.y)
+    let hi_y = tb_max3_f64(a.y, b.y, c.y)
+    let first_y = std.f64.ceil(lo_y - 0.5f64).to_u64()
+    let last_y0 = std.f64.floor(hi_y + 0.5f64).to_u64()
+    let last_y = if last_y0 > n { n } else { last_y0 }
+    let y: u64 = first_y
+    while y < last_y {
+        let row = y.to_f64() + 0.5f64
+        let left0: f64 = std.f64.INFINITY
+        let right0: f64 = std.f64.NEG_INFINITY
+        let lr1 = tb_edge_x(a, b, row, left0, right0)
+        let lr2 = tb_edge_x(b, c, row, lr1.0, lr1.1)
+        let lr3 = tb_edge_x(c, a, row, lr2.0, lr2.1)
+        let first = std.f64.ceil(lr3.0 - 0.500001f64).to_u64()
+        let last0 = std.f64.floor(lr3.1 + 0.500001f64).to_u64()
+        let last = if last0 > n { n } else { last0 }
+        let x: u64 = first
+        while x < last {
+            let dx = x.to_f64() + 0.5f64 - a.x
+            let dy = row - a.y
+            let u = (dx * (c.y - a.y) - dy * (c.x - a.x)) / det
+            let v = ((b.x - a.x) * dy - (b.y - a.y) * dx) / det
+            let bx = (1.0f64 - u - v).to_f32()
+            let by = u.to_f32()
+            let bz = v.to_f32()
+            if tb_min3_f32(bx, by, bz) >= -1e-6f32 {
+                let idx = y * n + x
+                let ok_mask = if mask is .Some(m) { m.data[idx] > 0u8 } else { true }
+                if ok_mask {
+                    let mx = if bx > 0.0f32 { bx } else { 0.0f32 }
+                    let my = if by > 0.0f32 { by } else { 0.0f32 }
+                    let mz = if bz > 0.0f32 { bz } else { 0.0f32 }
+                    let wdot = mx * weight.x + my * weight.y + mz * weight.z
+                    if wdot > 0.0f32 {
+                        ids[idx] = id
+                    }
+                }
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+priv fn tb_raster(mesh: Mesh, n: u64, mask: Option<GrayImage>) -> Vec<u32> {
+    let total = n * n
+    let ids: Vec<u32> = Vec.filled(total, TB_EMPTY)
+    let nf = tb_face_count(mesh)
+    let nf_f32 = n.to_f32()
+    let id: u64 = 0u64
+    while id < nf {
+        if tb_face_selected(mesh, id) {
+            let u0 = tb_face_uv(mesh, id, 0u64)
+            let u1 = tb_face_uv(mesh, id, 1u64)
+            let u2 = tb_face_uv(mesh, id, 2u64)
+            let screen: [Vec2; 3] = [
+                Vec2 { x: u0.x * nf_f32, y: (1.0f32 - u0.y) * nf_f32 },
+                Vec2 { x: u1.x * nf_f32, y: (1.0f32 - u1.y) * nf_f32 },
+                Vec2 { x: u2.x * nf_f32, y: (1.0f32 - u2.y) * nf_f32 }
+            ]
+            let weight = tb_face_weight(mesh, id)
+            tb_raster_ids_scan(screen, n, mut ids, id.to_u32(), weight, mask)
+        }
+        id += 1u64
+    }
+    ids
+}
+
+priv fn tb_islands(ids: [u32], mesh: Mesh, n: u64) -> Vec<Vec<u64>> {
+    let total = n * n
+    let seen: Vec<bool> = Vec.filled(total, false)
+    let regions: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let i: u64 = 0u64
+    while i < total {
+        if !seen[i] && ids[i] != TB_EMPTY {
+            seen[i] = true
+            let rg: Vec<u64> = Vec.new<u64>()
+            rg.push(i)
+            let seed_chart = tb_face_chart(mesh, ids[i].to_u64())
+            let k: u64 = 0u64
+            while k < rg.len() {
+                let nb = tb_neighbors(rg[k], n)
+                let q: u64 = 0u64
+                while q < 4u64 {
+                    let j = nb[q]
+                    if !seen[j] && ids[j] != TB_EMPTY &&
+                        tb_face_chart(mesh, ids[j].to_u64()) == seed_chart
+                    {
+                        rg.push(j)
+                        seen[j] = true
+                    }
+                    q += 1u64
+                }
+                k += 1u64
+            }
+            regions.push(move rg)
+        }
+        i += 1u64
+    }
+    regions
+}
+
+// ---- Projection and seam reconciliation ----
+
+pub struct Projection {
+    pub albedo: ba_imaging.RgbaImage
+    pub coverage: GrayImage
+    pub coverage_pct: f64
+    pub seam_mae: Option<f64>
+}
+
+/// A calibrated image, in pixels (top left origin), or an orthographic photo.
+pub struct Photo {
+    pub image: ba_imaging.RgbaImage
+    pub eye: [f32; 3]
+    pub target: [f32; 3]
+    pub up: [f32; 3]
+    pub focal: Option<[f32; 2]>
+    pub center: Option<[f32; 2]>
+    pub ortho_width: Option<f32>
+}
+
+priv fn tb_sample_pixel(
+    mesh: Mesh,
+    ids: [u32],
+    view: tb_View,
+    i: u64,
+    n: u64,
+    mask: Option<GrayImage>,
+    bvh: Bvh
+) -> Vec4 {
+    let id = ids[i].to_u64()
+    let uvv: [Vec2; 3] = [
+        tb_face_uv(mesh, id, 0u64),
+        tb_face_uv(mesh, id, 1u64),
+        tb_face_uv(mesh, id, 2u64)
+    ]
+    let b = tb_barycentric(uvv, tb_uv(i % n, i / n, n))
+    let p0 = tb_face_pos(mesh, id, 0u64)
+    let p1 = tb_face_pos(mesh, id, 1u64)
+    let p2 = tb_face_pos(mesh, id, 2u64)
+    let point = Vec3.add(
+        Vec3.add(Vec3.mul_scalar(p0, b.x), Vec3.mul_scalar(p1, b.y)),
+        Vec3.mul_scalar(p2, b.z)
+    )
+    let v = tb_view_sample(view, point, mesh, id, bvh)
+    let weight = tb_face_weight(mesh, id)
+    let wdot = b.x * weight.x + b.y * weight.y + b.z * weight.z
+    let clamped = std.f32.clamp(wdot, 0.0f32, 1.0f32)
+    let mask_factor = if mask is .Some(m) { m.data[i].to_f32() / 255.0f32 } else { 1.0f32 }
+    Vec4 { x: v.x, y: v.y, z: v.z, w: v.w * clamped * mask_factor }
+}
+
+priv fn tb_bake_views(
+    mesh: Mesh,
+    size: u32,
+    mask: Option<GrayImage>,
+    gutter: u32,
+    views: Vec<tb_View>
+) -> Projection fails { ba_imaging.Error } {
+    let n = size.to_u64()
+    let ids = tb_raster(mesh, n, mask)
+    let tris: Vec<[Vec3; 3]> = Vec.with_capacity<[Vec3; 3]>(tb_face_count(mesh))
+    let ti: u64 = 0u64
+    while ti < tb_face_count(mesh) {
+        tris.push([
+            tb_face_pos(mesh, ti, 0u64),
+            tb_face_pos(mesh, ti, 1u64),
+            tb_face_pos(mesh, ti, 2u64)
+        ])
+        ti += 1u64
+    }
+    let bvh = Bvh.new(tris.view_of())
+    let albedo = ba_imaging.RgbaImage.new(size, size)?
+    let coverage = GrayImage.new(size, size)?
+    let observed: u64 = 0u64
+    let eligible: u64 = 0u64
+    let regions = tb_islands(ids.view_of(), mesh, n)
+    let ri: u64 = 0u64
+    while ri < regions.len() {
+        let rg = regions[ri]
+        eligible += rg.len()
+        let left = n
+        let top = n
+        let right: u64 = 0u64
+        let bottom: u64 = 0u64
+        let k: u64 = 0u64
+        while k < rg.len() {
+            let idx = rg[k]
+            let x = idx % n
+            let y = idx / n
+            if x < left { left = x }
+            if x > right { right = x }
+            if y < top { top = y }
+            if y > bottom { bottom = y }
+            k += 1u64
+        }
+        let w = right - left + 1u64
+        let h = bottom - top + 1u64
+        let sparse = w * h > rg.len() * 6u64
+        let pixels: Vec<Vec4> = Vec.new<Vec4>()
+        if sparse {
+            let sblend = SparseBlend.new(rg.view_of(), n)
+            let vi: u64 = 0u64
+            while vi < views.len() {
+                let view = views[vi]
+                let sampled: Vec<Vec4> = Vec.with_capacity<Vec4>(rg.len())
+                let q: u64 = 0u64
+                while q < rg.len() {
+                    sampled.push(tb_sample_pixel(mesh, ids.view_of(), view, rg[q], n, mask, bvh))
+                    q += 1u64
+                }
+                SparseBlend.add(mut sblend, move sampled)
+                vi += 1u64
+            }
+            pixels = SparseBlend.finish(move sblend)
+        } else {
+            let total_local = w * h
+            let local: Vec<u64> = Vec.filled(total_local, std.u64.MAX)
+            let q: u64 = 0u64
+            while q < rg.len() {
+                let i = rg[q]
+                let lx = i % n - left
+                let ly = i / n - top
+                local[ly * w + lx] = i
+                q += 1u64
+            }
+            let blend = Blend.new()
+            let vi: u64 = 0u64
+            while vi < views.len() {
+                let view = views[vi]
+                let sampled: Vec<Vec4> = Vec.with_capacity<Vec4>(total_local)
+                let j: u64 = 0u64
+                while j < total_local {
+                    let i = local[j]
+                    if i == std.u64.MAX {
+                        sampled.push(tb_v4_zero())
+                    } else {
+                        sampled.push(tb_sample_pixel(mesh, ids.view_of(), view, i, n, mask, bvh))
+                    }
+                    j += 1u64
+                }
+                Blend.add(mut blend, w, move sampled)
+                vi += 1u64
+            }
+            pixels = Blend.finish(move blend)
+        }
+        let any = false
+        let pi: u64 = 0u64
+        while pi < pixels.len() {
+            if pixels[pi].w > 0.0f32 {
+                any = true
+                break
+            }
+            pi += 1u64
+        }
+        if !any {
+            ri += 1u64
+            continue
+        }
+        let k2: u64 = 0u64
+        while k2 < rg.len() {
+            let i = rg[k2]
+            let px: Vec4 = if sparse {
+                pixels[k2]
+            } else {
+                let lx = i % n - left
+                let ly = i / n - top
+                pixels[ly * w + lx]
+            }
+            if px.w > 0.0f32 {
+                observed += 1u64
+            }
+            if px.w > 0.0f32 {
+                let c8 = std.f32.round(px.w * 255.0f32)
+                let mapped = if c8 < 1.0f32 { 1.0f32 } else { c8 }
+                coverage.data[i] = mapped.to_u8()
+            } else {
+                coverage.data[i] = 0u8
+            }
+            let rgb3 = encode(Vec4.truncate(px))
+            let base = i * 4u64
+            albedo.data[base] = rgb3[0]
+            albedo.data[base + 1u64] = rgb3[1]
+            albedo.data[base + 2u64] = rgb3[2]
+            albedo.data[base + 3u64] = 255u8
+            k2 += 1u64
+        }
+        ri += 1u64
+    }
+    if observed == 0u64 {
+        fail ba_imaging.err("no visible selected texels; check UVs, winding, masks and camera")
+    }
+    let albedo_mut = albedo
+    let seam_mae = tb_reconcile_seams(mesh, mut albedo_mut, ids.view_of())
+    let filled: Vec<bool> = Vec.filled(n * n, false)
+    let fi: u64 = 0u64
+    while fi < n * n {
+        if albedo_mut.data[fi * 4u64 + 3u64] != 0u8 {
+            filled[fi] = true
+        }
+        fi += 1u64
+    }
+    let frontier: Vec<u64> = Vec.new<u64>()
+    let qi: u64 = 0u64
+    while qi < n * n {
+        if filled[qi] {
+            let nb = tb_neighbors(qi, n)
+            let has_empty = false
+            let q: u64 = 0u64
+            while q < 4u64 {
+                if !filled[nb[q]] {
+                    has_empty = true
+                }
+                q += 1u64
+            }
+            if has_empty {
+                frontier.push(qi)
+            }
+        }
+        qi += 1u64
+    }
+    let g: u32 = 0u32
+    while g < gutter {
+        if frontier.is_empty() {
+            break
+        }
+        let next: Vec<u64> = Vec.new<u64>()
+        let f: u64 = 0u64
+        while f < frontier.len() {
+            let i = frontier[f]
+            let nb = tb_neighbors(i, n)
+            let q: u64 = 0u64
+            while q < 4u64 {
+                let j = nb[q]
+                if !filled[j] && ids[j] == TB_EMPTY {
+                    filled[j] = true
+                    albedo_mut.data[j * 4u64] = albedo_mut.data[i * 4u64]
+                    albedo_mut.data[j * 4u64 + 1u64] = albedo_mut.data[i * 4u64 + 1u64]
+                    albedo_mut.data[j * 4u64 + 2u64] = albedo_mut.data[i * 4u64 + 2u64]
+                    next.push(j)
+                }
+                q += 1u64
+            }
+            f += 1u64
+        }
+        frontier = next
+        g += 1u32
+    }
+    Projection {
+        albedo: albedo_mut
+        coverage
+        coverage_pct: 100.0f64 * observed.to_f64() / eligible.to_f64()
+        seam_mae: seam_mae
+    }
+}
+
+@derive(Copy)
+priv struct TbEdgeEntry {
+    pair0: Vec2
+    pair1: Vec2
+    q: Vec2
+    id: u64
+}
+
+@derive(Copy)
+priv struct TbPair {
+    a: u64
+    b: u64
+}
+
+priv fn tb_canonical(v: f32) -> u32 {
+    if v == 0.0f32 {
+        0u32
+    } else {
+        std.f32.to_bits(v)
+    }
+}
+
+priv fn tb_canonical3(p: Vec3) -> [u32; 3] {
+    [tb_canonical(p.x), tb_canonical(p.y), tb_canonical(p.z)]
+}
+
+priv fn tb_key_gt(a: [u32; 3], b: [u32; 3]) -> bool {
+    if a[0] != b[0] {
+        return a[0] > b[0]
+    }
+    if a[1] != b[1] {
+        return a[1] > b[1]
+    }
+    a[2] > b[2]
+}
+
+priv fn tb_edge_key(a: [u32; 3], b: [u32; 3]) -> str {
+    "${a[0]},${a[1]},${a[2]}|${b[0]},${b[1]},${b[2]}"
+}
+
+priv fn tb_seam_offset(p0: Vec2, p1: Vec2, opposite: Vec2, f: f32, depth: f32, n: f32) -> u64 {
+    let edge = Vec2.sub(p1, p0)
+    let perp = tb_v2_perp(edge)
+    let side = tb_perp_dot(edge, Vec2.sub(opposite, p0))
+    let normal = Vec2.mul_scalar(tb_v2_normalize_or_zero(perp), tb_signum(side))
+    let base = Vec2.mul_scalar(Vec2.lerp(p0, p1, f), n)
+    let q = Vec2.add(base, Vec2.mul_scalar(normal, depth))
+    let cl = std.f32.clamp(q.x, 0.0f32, n - 1.0f32).to_u64()
+    let cy = std.f32.clamp(n - q.y, 0.0f32, n - 1.0f32).to_u64()
+    cl + cy * n.to_u64()
+}
+
+priv fn tb_seam_belongs(
+    ids: [u32],
+    mesh: Mesh,
+    pixel: u64,
+    face_id: u64,
+    k0: [u32; 3],
+    k1: [u32; 3],
+    edge0: Vec2,
+    edge1: Vec2
+) -> bool {
+    let owner = ids[pixel]
+    if owner == face_id.to_u32() {
+        return true
+    }
+    if owner == TB_EMPTY {
+        return false
+    }
+    let owner_u = owner.to_u64()
+    if Vec3.dot(tb_face_normal(mesh, owner_u), tb_face_normal(mesh, face_id)) <= 0.9f32 {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let xyz = tb_canonical3(tb_face_pos(mesh, owner_u, k))
+        let uvk = tb_face_uv(mesh, owner_u, k)
+        if (xyz == k0 && tb_v2_eq(uvk, edge0)) || (xyz == k1 && tb_v2_eq(uvk, edge1)) {
+            return true
+        }
+        k += 1u64
+    }
+    false
+}
+
+priv fn tb_reconcile_seams(
+    mesh: Mesh,
+    mut image: ba_imaging.RgbaImage,
+    ids: [u32]
+) -> Option<f64> {
+    let edges: Map<str, TbEdgeEntry> = Map.new<str, TbEdgeEntry>()
+    let pairs: Vec<TbPair> = Vec.new<TbPair>()
+    let n = image.width.to_f32()
+    let nf = tb_face_count(mesh)
+    let id: u64 = 0u64
+    while id < nf {
+        if tb_face_selected(mesh, id) {
+            let pos: [Vec3; 3] = [
+                tb_face_pos(mesh, id, 0u64),
+                tb_face_pos(mesh, id, 1u64),
+                tb_face_pos(mesh, id, 2u64)
+            ]
+            let uvv: [Vec2; 3] = [
+                tb_face_uv(mesh, id, 0u64),
+                tb_face_uv(mesh, id, 1u64),
+                tb_face_uv(mesh, id, 2u64)
+            ]
+            let t_normal = tb_face_normal(mesh, id)
+            let i: u64 = 0u64
+            while i < 3u64 {
+                let j = (i + 1u64) % 3u64
+                let k0 = tb_canonical3(pos[i])
+                let k1 = tb_canonical3(pos[j])
+                let pair0 = uvv[i]
+                let pair1 = uvv[j]
+                let swapped = tb_key_gt(k0, k1)
+                let key_a = if swapped { k1 } else { k0 }
+                let key_b = if swapped { k0 } else { k1 }
+                let ep0 = if swapped { pair1 } else { pair0 }
+                let ep1 = if swapped { pair0 } else { pair1 }
+                let q = uvv[(i + 2u64) % 3u64]
+                let key = tb_edge_key(key_a, key_b)
+                let prev = edges.lookup(key)
+                edges.insert(move key, TbEdgeEntry { pair0: ep0, pair1: ep1, q, id })
+                if prev is .Some(entry) {
+                    let same = tb_v2_eq(entry.pair0, ep0) && tb_v2_eq(entry.pair1, ep1)
+                    if !same {
+                        let d1 = tb_v2_distance(ep0, ep1)
+                        let d2 = tb_v2_distance(entry.pair0, entry.pair1)
+                        let maxd = std.f32.max(d1, d2)
+                        let steps_f = std.f32.clamp(std.f32.ceil(maxd * n), 1.0f32, n)
+                        let steps = steps_f.to_u64()
+                        let smooth = Vec3.dot(t_normal, tb_face_normal(mesh, entry.id)) > 0.9f32
+                        let step_k: u64 = 0u64
+                        while step_k < steps {
+                            let f = (step_k.to_f32() + 0.5f32) / steps.to_f32()
+                            let depth: u64 = 0u64
+                            while depth < 3u64 {
+                                let dep = depth.to_f32() + 0.5f32
+                                let a = tb_seam_offset(ep0, ep1, q, f, dep, n)
+                                let b = tb_seam_offset(entry.pair0, entry.pair1, entry.q, f, dep, n)
+                                let ok_a = tb_seam_belongs(ids, mesh, a, id, key_a, key_b, ep0, ep1)
+                                let ok_b = tb_seam_belongs(ids, mesh, b, entry.id, key_a, key_b, entry.pair0, entry.pair1)
+                                if ok_a && ok_b {
+                                    let a3 = a * 4u64 + 3u64
+                                    let b3 = b * 4u64 + 3u64
+                                    if image.data[a3] != 0u8 && image.data[b3] != 0u8 {
+                                        let mix: f32 = if smooth {
+                                            if depth == 0u64 {
+                                                0.48f32
+                                            } else if depth == 1u64 {
+                                                0.27f32
+                                            } else {
+                                                0.10f32
+                                            }
+                                        } else {
+                                            0.0f32
+                                        }
+                                        let pa = [
+                                            image.data[a * 4u64],
+                                            image.data[a * 4u64 + 1u64],
+                                            image.data[a * 4u64 + 2u64]
+                                        ]
+                                        let pb = [
+                                            image.data[b * 4u64],
+                                            image.data[b * 4u64 + 1u64],
+                                            image.data[b * 4u64 + 2u64]
+                                        ]
+                                        let left = rgb(pa)
+                                        let right = rgb(pb)
+                                        let ea = encode(Vec3.lerp(left, right, mix))
+                                        let eb = encode(Vec3.lerp(right, left, mix))
+                                        image.data[a * 4u64] = ea[0]
+                                        image.data[a * 4u64 + 1u64] = ea[1]
+                                        image.data[a * 4u64 + 2u64] = ea[2]
+                                        image.data[b * 4u64] = eb[0]
+                                        image.data[b * 4u64 + 1u64] = eb[1]
+                                        image.data[b * 4u64 + 2u64] = eb[2]
+                                        if depth == 0u64 {
+                                            pairs.push(TbPair { a, b })
+                                        }
+                                    }
+                                }
+                                depth += 1u64
+                            }
+                            step_k += 1u64
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+        id += 1u64
+    }
+    if pairs.is_empty() {
+        return .None
+    }
+    let sum: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < pairs.len() {
+        let pair = pairs[pi]
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let av = image.data[pair.a * 4u64 + c]
+            let bv = image.data[pair.b * 4u64 + c]
+            if av >= bv {
+                sum += (av - bv).to_u64()
+            } else {
+                sum += (bv - av).to_u64()
+            }
+            c += 1u64
+        }
+        pi += 1u64
+    }
+    .Some(sum.to_f64() / (pairs.len() * 3u64).to_f64())
+}
+
+priv fn tb_fs_read(path: str) -> Result<Vec<u8>, ba_imaging.Error> needs { std.sys.Fs } {
+    let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match r {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(e) => .Err(ba_imaging.io_err(e)),
+    }
+}
+
+pub fn project(
+    mesh: Mesh,
+    manifest: str,
+    size: u32,
+    mask: Option<str>,
+    lighting: Option<Lighting>,
+    gutter: u32
+) -> Projection needs { std.sys.Fs } fails { ba_imaging.Error } {
+    project_with(mesh, manifest, size, mask, lighting, gutter, { p => tb_fs_read(p) })?
+}
+
+pub fn project_with(
+    mesh: Mesh,
+    manifest: str,
+    size: u32,
+    mask: Option<str>,
+    lighting: Option<Lighting>,
+    gutter: u32,
+    read: (str) -> Result<Vec<u8>, ba_imaging.Error>
+) -> Projection fails { ba_imaging.Error } {
+    let s = size.to_u64()
+    let max_atlas = (std.u64.MAX >> 1u64) / 16u64
+    if !(size >= 1u32 && s * s <= max_atlas) {
+        fail ba_imaging.err("invalid atlas dimensions")
+    }
+    let mask_img: Option<GrayImage> = if mask is .Some(mp) {
+        let mbytes = read(mp)?
+        let got = decode_luma(mbytes, (size, size))?
+        .Some(got)
+    } else {
+        .None
+    }
+    if mask_img is .Some(m) {
+        if m.width != size || m.height != size {
+            fail ba_imaging.err("UV mask must match target resolution")
+        }
+    }
+    let man_bytes = read(manifest)?
+    let cameras = tb_parse_cameras(man_bytes)?
+    if cameras.is_empty() {
+        fail ba_imaging.err("empty view list")
+    }
+    let dir = ba_imaging.path_parent(manifest) ?? "."
+    let views: Vec<tb_View> = Vec.with_capacity<tb_View>(cameras.len())
+    let ci: u64 = 0u64
+    while ci < cameras.len() {
+        let c = cameras[ci]
+        views.push(tb_view_open(c, dir, mesh, lighting, read)?)
+        ci += 1u64
+    }
+    tb_bake_views(mesh, size, mask_img, gutter, views)?
+}
+
+pub fn project_pixels(
+    mesh: Mesh,
+    move photos: Vec<Photo>,
+    size: u32,
+    gutter: u32
+) -> Projection fails { ba_imaging.Error } {
+    let s = size.to_u64()
+    let max_atlas = (std.u64.MAX >> 1u64) / 16u64
+    if !(size > 0u32 && s * s <= max_atlas) {
+        fail ba_imaging.err("invalid atlas dimensions")
+    }
+    if photos.is_empty() {
+        fail ba_imaging.err("empty view list")
+    }
+    let views: Vec<tb_View> = Vec.with_capacity<tb_View>(photos.len())
+    for p in move photos {
+        let c = Camera {
+            image: ""
+            mask: .None
+            eye: p.eye
+            target: p.target
+            up: p.up
+            ortho_width: p.ortho_width
+            focal: p.focal
+            center: p.center
+            auto_bbox: false
+        }
+        views.push(tb_view_from_pixels(c, move p.image, mesh)?)
+    }
+    tb_bake_views(mesh, size, .None, gutter, views)?
+}

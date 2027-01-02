@@ -1,0 +1,607 @@
+namespace ba_core.blend_bridge.volume_grid
+
+// Bind authored Blender Volume objects to OpenVDB grids for Cycles.
+//
+// A BAVDB002 asset travels in the ordinary content-addressed asset index, so
+// render-view projection keeps it without adding synthetic BSG entities. The
+// worker parses it after shader creation and owns the Cycles volume actors.
+
+/// Local Blender node-tree identities survive edits to individual sockets.
+/// Distinct material datablocks may have byte-identical volume graphs.
+@overflow(wrap)
+pub fn binding(scene: ba_scene_graph.Scene, tree: u64) -> [u8; 32] {
+    let hash = std.hash.Blake3.new()
+    hash.update(b"ba-blend/volume-tree")
+    hash.update(scene.scene_id)
+    let tb: [u8; 8] = [
+        (tree & 0xffu64).to_u8(),
+        ((tree >> 8u64) & 0xffu64).to_u8(),
+        ((tree >> 16u64) & 0xffu64).to_u8(),
+        ((tree >> 24u64) & 0xffu64).to_u8(),
+        ((tree >> 32u64) & 0xffu64).to_u8(),
+        ((tree >> 40u64) & 0xffu64).to_u8(),
+        ((tree >> 48u64) & 0xffu64).to_u8(),
+        ((tree >> 56u64) & 0xffu64).to_u8(),
+    ]
+    hash.update(tb)
+    hash.finish()
+}
+
+// File-level OB blocks include other scenes, library helpers, and unlinked
+// datablocks. Traverse membership, not view-layer visibility: a hidden
+// Boolean operand still belongs to the scene. Older files use Scene.base.
+priv fn wv_members(scene: ba_blend.Value) -> Option<std.BTreeSet<u64>> {
+    let out = std.BTreeSet.new<u64>()
+    if scene.field("master_collection") is .None {
+        if scene.field("base") is .None {
+            return .None
+        }
+        for base in scene.list("base") {
+            let _ = out.insert(base.ptr("object"))
+        }
+    } else {
+        let .Some(master) = scene.follow("master_collection") else {
+            return .None
+        }
+        let pending = Vec.new<u64>()
+        pending.push(master.old)
+        let visited = std.BTreeSet.new<u64>()
+        while !pending.is_empty() {
+            let .Some(collection_old) = pending.try_pop() else {
+                break
+            }
+            let .Some(collection) = scene.get(collection_old) else {
+                return .None
+            }
+            if !visited.contains(collection_old) {
+                let _ = visited.insert(collection_old)
+            } else {
+                continue
+            }
+            if collection.ty != "Collection" {
+                // A library placeholder is not an empty collection.
+                return .None
+            }
+            for link in collection.list("gobject") {
+                let _ = out.insert(link.ptr("ob"))
+            }
+            for child in collection.list("children") {
+                let .Some(next_collection) = child.follow("collection") else {
+                    return .None
+                }
+                pending.push(next_collection.old)
+            }
+        }
+    }
+    if out.contains(0u64) {
+        .None
+    } else {
+        .Some(out)
+    }
+}
+
+priv fn active_members(blend: ba_blend.Blend) -> Option<std.BTreeSet<u64>> {
+    let globs = blend.ids("GLOB")
+    let source: Option<ba_blend.Value> = if globs.len() > 0u64 {
+        match globs[0u64].follow("curscene") {
+            .Some(v) => if v.ty == "Scene" { .Some(v) } else { .None },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    match source {
+        .Some(s) => wv_members(s),
+        .None => {
+            let scenes = blend.ids("SC")
+            if scenes.len() > 0u64 {
+                wv_members(scenes[0u64])
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn shares_material(blend: ba_blend.Blend, o: ba_blend.Object, m: ba_blend.Material) -> bool {
+    if o.material_slots.len() > 0u64 {
+        return o.material_slots[0u64].material == m.old
+    }
+    if o.data == 0u64 {
+        return false
+    }
+    let .Some(vol) = blend.get(o.data) else {
+        return false
+    }
+    if vol.ty != "Volume" {
+        return false
+    }
+    let count = vol.int("totcol")
+    if count < 1i64 {
+        return false
+    }
+    // Blender renders only the first material on a Volume.
+    let mats = vol.pointers("mat")
+    mats.len() > 0u64 && mats[0u64] == m.old
+}
+
+priv fn finite_field(vol: ba_blend.Value, name: str, default: f32) -> Option<f32> {
+    let value: f32 = if vol.field(name) is .Some(_) {
+        vol.float(name)
+    } else {
+        default
+    }
+    if std.f32.is_finite(value) { .Some(value) } else { .None }
+}
+
+priv fn packed(vol: ba_blend.Value) -> Option<Vec<u8>> {
+    let .Some(pf) = vol.follow("packedfile") else {
+        return .None
+    }
+    if pf.ty != "PackedFile" {
+        return .None
+    }
+    let size_raw = pf.int("size")
+    if size_raw < 0i64 {
+        return .None
+    }
+    let size = size_raw.to_u64()
+    if size == 0u64 {
+        return .None
+    }
+    let .Some(data) = pf.data_bytes("data") else {
+        return .None
+    }
+    if data.len() < size {
+        return .None
+    }
+    .Some(data[0u64..size].to_vec())
+}
+
+priv fn is_vdb_extension(path: str) -> bool {
+    match ba_core.path_ext(path) {
+        .Some(ext) => std.text.eq_ignore_ascii_case(ext, "vdb"),
+        .None => false,
+    }
+}
+
+/// Read a regular OpenVDB file. Anything missing, unreadable or without the
+/// OpenVDB magic number is not a volume grid.
+priv fn read_vdb(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let is_file = match ba_core.fs_is_file(path) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !is_file {
+        return .None
+    }
+    let .Ok(bytes) = ba_core.fs_read(path) else {
+        return .None
+    }
+    if bytes.len() >= 8u64 && std.bytes.starts_with(bytes.view_of(), b" BDV") {
+        .Some(bytes)
+    } else {
+        .None
+    }
+}
+
+// Rust Component::Normal and Component::CurDir are the only permitted
+// components for blend-relative paths: reject parent, root and prefix
+// components instead of relying on POSIX-only path splitting.
+priv fn wv_components_ok(p: str) -> bool {
+    if ba_core.path_is_abs(p) {
+        return false
+    }
+    let windows = std.os.windows()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i <= p.len() {
+        let at_end = i == p.len()
+        let b: u8 = if at_end { 0u8 } else { p.byte(i) }
+        let sep = !at_end && (b == 47u8 || (windows && b == 92u8))
+        if at_end || sep {
+            let len = i - start
+            if len == 2u64 && p.byte(start) == 46u8 && p.byte(start + 1u64) == 46u8 {
+                return false
+            }
+            if windows && start == 0u64 && len >= 2u64 && p.byte(start + 1u64) == 58u8 {
+                return false
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn resolve_vdb_bytes(base: str, filepath: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if filepath.len() == 0u64 || ba_core.str_has_nul(filepath) {
+        return .None
+    }
+    match ba_core.str_strip_prefix(filepath, "//") {
+        .Some(relative) => {
+            if !wv_components_ok(relative) {
+                return .None
+            }
+            let .Ok(root) = ba_core.fs_resolve(base) else {
+                return .None
+            }
+            let joined = ba_core.path_join(root, relative)
+            let .Ok(path) = ba_core.fs_resolve(joined) else {
+                return .None
+            }
+            if !ba_core.path_is_under(path, root) {
+                return .None
+            }
+            return read_vdb(path)
+        }
+        .None => {}
+    }
+    if ba_core.path_is_abs(filepath) {
+        if !is_vdb_extension(filepath) {
+            return .None
+        }
+        return read_vdb(filepath)
+    }
+    // Relative paths without the blend-relative marker are tried against the
+    // blend folder first, then as given.
+    let candidate = ba_core.path_join(base, filepath)
+    if wv_components_ok(filepath) {
+        let res = read_vdb(candidate)
+        if res is .Some(_) {
+            return res
+        }
+    } else {
+        let root_opt: Option<str> = match ba_core.fs_resolve(base) {
+            .Ok(r) => .Some(r),
+            .Err(_) => .None,
+        }
+        let confined_opt: Option<str> = match ba_core.fs_resolve(candidate) {
+            .Ok(r) => .Some(r),
+            .Err(_) => .None,
+        }
+        if root_opt is .Some(root) && confined_opt is .Some(confined) {
+            if ba_core.path_is_under(confined, root) {
+                let res = read_vdb(confined)
+                if res is .Some(_) {
+                    return res
+                }
+            }
+        }
+    }
+    read_vdb(filepath)
+}
+
+/// Blender's volume_sequence_frame: the cycle/clip/extend/ping-pong rule,
+/// then the authored frame offset. Returns the one-based file frame number.
+priv fn sequence_frame(
+    scene_frame: i32,
+    frame_start: i64,
+    frame_duration: i64,
+    frame_offset: i64,
+    sequence_mode: i64,
+) -> Option<u32> {
+    if frame_duration <= 0i64 {
+        return .None
+    }
+    let t = scene_frame.to_i64() - frame_start
+    let relative: i64 = match sequence_mode {
+        0i64 => {
+            if t < 0i64 || t >= frame_duration {
+                return .None
+            }
+            if t > frame_duration - 1i64 { frame_duration - 1i64 } else { t }
+        }
+        1i64 => {
+            if t < 0i64 {
+                0i64
+            } else if t > frame_duration - 1i64 {
+                frame_duration - 1i64
+            } else {
+                t
+            }
+        }
+        2i64 => ba_core.rem_euclid_i64(t, frame_duration),
+        3i64 => {
+            if frame_duration == 1i64 {
+                0i64
+            } else {
+                let period = 2i64 * frame_duration - 2i64
+                let r = ba_core.rem_euclid_i64(t, period) - (frame_duration - 1i64)
+                frame_duration - 1i64 - std.i64.abs(r)
+            }
+        }
+        _ => return .None,
+    }
+    let .Some(plus1) = ba_core.checked_add_i64(relative, 1i64) else {
+        return .None
+    }
+    let .Some(file_frame) = ba_core.checked_add_i64(plus1, frame_offset) else {
+        return .None
+    }
+    if file_frame < 0i64 || file_frame > std.u32.MAX.to_u64().to_i64() {
+        return .None
+    }
+    .Some(file_frame.to_u32())
+}
+
+/// Replace the trailing run of digits (or '#' placeholders) in the VDB filename
+/// stem with the file frame, preserving the zero-padding width.
+priv fn sequence_filepath(filepath: str, frame: u32) -> Option<str> {
+    let dir_end: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i < filepath.len() {
+        let b = filepath.byte(i)
+        if b == 47u8 || b == 92u8 {
+            dir_end = i + 1u64
+            found = true
+        }
+        i += 1u64
+    }
+    let directory: str = if found { filepath[0u64..dir_end].clone() } else { "" }
+    let name: str = if found { filepath[dir_end..].clone() } else { filepath.clone() }
+    if name.len() < 4u64 {
+        return .None
+    }
+    let tail: str = name[name.len() - 4u64..].clone()
+    if !std.text.eq_ignore_ascii_case(tail, ".vdb") {
+        return .None
+    }
+    let extension_start = name.len() - 4u64
+    let stem: str = name[0u64..extension_start].clone()
+    let stem_len = stem.len()
+    let prefix_end: u64 = stem_len
+    while prefix_end > 0u64 {
+        let b = stem.byte(prefix_end - 1u64)
+        if ba_core.str_is_ascii_digit(b) || b == 35u8 {
+            prefix_end = prefix_end - 1u64
+        } else {
+            break
+        }
+    }
+    let width = stem_len - prefix_end
+    if width == 0u64 {
+        return .None
+    }
+    let prefix: str = stem[0u64..prefix_end].clone()
+    let suffix: str = name[extension_start..].clone()
+    let out: str = "${directory}${prefix}"
+    std.text.push_u64_pad_start(mut out, frame.to_u64(), width, std.text.Char(48u32))
+    out.push(suffix)
+    .Some(out)
+}
+
+priv fn volume_bytes(base: str, vol: ba_blend.Value, scene_frame: i32) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = if vol.ptr("packedfile") != 0u64 {
+        let .Some(b) = packed(vol) else {
+            return .None
+        }
+        b
+    } else {
+        let filepath = vol.string("filepath")
+        let resolved: str = if vol.int("is_sequence") != 0i64 {
+            let .Some(file_frame) = sequence_frame(
+                scene_frame,
+                vol.int("frame_start"),
+                vol.int("frame_duration"),
+                vol.int("frame_offset"),
+                vol.int("sequence_mode"),
+            ) else {
+                return .None
+            }
+            let .Some(p) = sequence_filepath(filepath, file_frame) else {
+                return .None
+            }
+            p
+        } else {
+            filepath.clone()
+        }
+        let .Some(raw) = resolve_vdb_bytes(base, resolved) else {
+            return .None
+        }
+        raw
+    }
+    if bytes.len() < 8u64 || !std.bytes.starts_with(bytes.view_of(), b" BDV") {
+        return .None
+    }
+    .Some(bytes)
+}
+
+priv struct GridData {
+    bytes: Vec<u8>
+    object_space: bool
+    precision: u32
+    clipping: f32
+    step_size: f32
+    velocity_scale: f32
+    velocity_unit: u32
+    velocity_grid: str
+}
+
+priv fn volume_data(base: str, vol: ba_blend.Value, scene_frame: i32) -> Option<GridData> needs { std.sys.Fs } {
+    let .Some(bytes) = volume_bytes(base, vol, scene_frame) else {
+        return .None
+    }
+    let .Some(clipping) = finite_field(vol, "render.clipping", 0.001f32) else {
+        return .None
+    }
+    let .Some(step_size) = finite_field(vol, "render.step_size", 0.0f32) else {
+        return .None
+    }
+    if clipping < 0.0f32 || step_size < 0.0f32 {
+        return .None
+    }
+    let precision = vol.int("render.precision")
+    if precision < 0i64 || precision > 2i64 {
+        return .None
+    }
+    let space = vol.int("render.space")
+    if space < 0i64 || space > 1i64 {
+        return .None
+    }
+    let .Some(velocity_scale) = finite_field(vol, "velocity_scale", 1.0f32) else {
+        return .None
+    }
+    let velocity_unit = vol.int("velocity_unit")
+    if velocity_unit < 0i64 || velocity_unit > 1i64 {
+        return .None
+    }
+    let velocity_grid = vol.string("velocity_grid")
+    .Some(GridData {
+        bytes: move bytes
+        object_space: space == 0i64
+        precision: precision.to_u32()
+        clipping: clipping
+        step_size: step_size
+        velocity_scale: velocity_scale
+        velocity_unit: velocity_unit.to_u32()
+        velocity_grid: move velocity_grid
+    })
+}
+
+priv fn put_f32(mut out: Vec<u8>, value: f32) -> Option<()> {
+    if !std.f32.is_finite(value) {
+        return .None
+    }
+    let bits: u32 = if value == 0.0f32 { 0u32 } else { std.f32.to_bits(value) }
+    out.push_u32_le(bits)
+    .Some(())
+}
+
+priv fn put_text(mut out: Vec<u8>, text: str) -> Option<()> {
+    if text.len() > std.u32.MAX.to_u64() {
+        return .None
+    }
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(std.bytes.of_str(text).view_of())
+    .Some(())
+}
+
+priv fn encode(
+    data: GridData,
+    name: str,
+    transform: [f32; 12],
+    visibility: u32,
+    binding_key: [u8; 32],
+) -> Option<Vec<u8>> {
+    if name.len() == 0u64 {
+        return .None
+    }
+    let flags: u32 = if data.object_space { 1u32 } else { 0u32 }
+    let .Some(c0) = ba_core.checked_add_u64(128u64, name.len()) else {
+        return .None
+    }
+    let .Some(c1) = ba_core.checked_add_u64(c0, data.velocity_grid.len()) else {
+        return .None
+    }
+    let .Some(cap) = ba_core.checked_add_u64(c1, data.bytes.len()) else {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(cap)
+    out.push_bytes(b"BAVDB002")
+    out.push_bytes(binding_key)
+    out.push_u32_le(flags)
+    out.push_u32_le(data.precision)
+    let .Some(()) = put_f32(mut out, data.clipping) else {
+        return .None
+    }
+    let .Some(()) = put_f32(mut out, data.step_size) else {
+        return .None
+    }
+    let .Some(()) = put_f32(mut out, data.velocity_scale) else {
+        return .None
+    }
+    out.push_u32_le(data.velocity_unit)
+    out.push_u32_le(visibility)
+    for value in transform {
+        let .Some(()) = put_f32(mut out, value) else {
+            return .None
+        }
+    }
+    let .Some(()) = put_text(mut out, name) else {
+        return .None
+    }
+    let .Some(()) = put_text(mut out, data.velocity_grid) else {
+        return .None
+    }
+    if data.bytes.len() > std.u32.MAX.to_u64() {
+        return .None
+    }
+    out.push_u32_le(data.bytes.len().to_u32())
+    out.push_bytes(data.bytes.view_of())
+    .Some(out)
+}
+
+pub fn generated(move bytes: Vec<u8>, name: str, key: [u8; 32]) -> Result<Vec<u8>, ba_core.Error> {
+    let grid = GridData {
+        bytes: move bytes
+        object_space: false
+        precision: 0u32
+        clipping: 0.0f32
+        step_size: 0.0f32
+        velocity_scale: 1.0f32
+        velocity_unit: 0u32
+        velocity_grid: "velocity"
+    }
+    match encode(grid, name, ba_scene_graph.IDENTITY, 63u32, key) {
+        .Some(out) => .Ok(out),
+        .None => ba_core.bail("invalid volume grid"),
+    }
+}
+
+/// Attach every authored Volume object in the active scene that uses m.
+/// Unsupported volume sources are skipped without failing the whole import.
+pub fn import(
+    blend: ba_blend.Blend,
+    m: ba_blend.Material,
+    mut scene: ba_scene_graph.Scene,
+    base: str,
+    binding_key: [u8; 32],
+) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    if binding_key == [0u8; 32] {
+        return .Ok(())
+    }
+    let vo = blend.ids("VO")
+    if vo.len() == 0u64 {
+        return .Ok(())
+    }
+    let .Some(membership) = active_members(blend) else {
+        return .Ok(())
+    }
+    for object in blend.objects() {
+        if object.ty != ba_blend.ObjectType.Volume || object.data == 0u64 {
+            continue
+        }
+        if !shares_material(blend, object, m) {
+            continue
+        }
+        if !membership.contains(object.old) {
+            continue
+        }
+        let .Some(vol) = blend.get(object.data) else {
+            continue
+        }
+        if vol.ty != "Volume" {
+            continue
+        }
+        let .Some(data) = volume_data(base, vol, scene.frame) else {
+            continue
+        }
+        let visible = ba_core.blend_bridge.visibility(object)
+        let transform = ba_core.blend_bridge.world_transform(object)
+        if visible == 0u32
+            || std.f32.abs(ba_core.blend_bridge.matrix(transform).determinant()) <= 1.0e-12f32
+        {
+            continue
+        }
+        let .Some(bytes) = encode(data, object.name, transform, visible, binding_key) else {
+            continue
+        }
+        // Directory keys identify actors, not payloads. The arena still
+        // hashes and verifies the complete bytes independently.
+        let id = ba_core.blend_bridge.key(scene.scene_id, b"VDB", object.old)
+        scene.assets.insert(id, move bytes)
+    }
+    .Ok(())
+}

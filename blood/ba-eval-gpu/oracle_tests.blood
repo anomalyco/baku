@@ -1,0 +1,1699 @@
+// Binary golden parity tests for ba_eval_gpu against the packed oracle files.
+// Each test is gated on BAKU_EVAL_ORACLE_DIR; unset or empty skips cleanly
+// unless BAKU_REQUIRE_ORACLE=1 is set.
+namespace ba_eval_gpu
+
+priv fn evo_oracle_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("BAKU_EVAL_ORACLE_DIR") {
+        .Some(d) => if d.len() > 0u64 { Option.Some(d) } else { Option.None }
+        .None => Option.None
+    }
+}
+
+priv fn evo_require_oracle() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BAKU_REQUIRE_ORACLE") {
+        .Some(v) => v == "1"
+        .None => false
+    }
+}
+
+priv fn evo_read_file(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let path = std.path.join_in(flavor, dir, name)
+    std.sys.Fs.read(path)?
+}
+
+priv fn evo_magic_ok(data: [u8], magic: str) -> bool {
+    if data.len() < 8u64 || magic.len() != 8u64 {
+        return false
+    }
+    let mb = std.bytes.of_str(magic)
+    let i = 0u64
+    while i < 8u64 {
+        if data[i] != mb[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn evo_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn evo_max_diff(cur: f32, d: f32) -> f32 {
+    if !std.f32.is_finite(d) {
+        return 1000000000.0f32
+    }
+    let a = std.f32.abs(d)
+    if a > cur { a } else { cur }
+}
+
+priv fn evo_bool_u32(v: bool) -> u32 {
+    if v { 1u32 } else { 0u32 }
+}
+
+priv fn evo_face3(a: u32, b: u32, c: u32) -> Vec<u32> {
+    let f = Vec.with_capacity<u32>(3u64)
+    f.push(a)
+    f.push(b)
+    f.push(c)
+    f
+}
+
+priv fn evo_face4(a: u32, b: u32, c: u32, d: u32) -> Vec<u32> {
+    let f = Vec.with_capacity<u32>(4u64)
+    f.push(a)
+    f.push(b)
+    f.push(c)
+    f.push(d)
+    f
+}
+
+priv fn evo_face5(a: u32, b: u32, c: u32, d: u32, e: u32) -> Vec<u32> {
+    let f = Vec.with_capacity<u32>(5u64)
+    f.push(a)
+    f.push(b)
+    f.push(c)
+    f.push(d)
+    f.push(e)
+    f
+}
+
+priv fn evo_w1(bone: u32, weight: f32) -> Vec<(u32, f32)> {
+    let w = Vec.with_capacity<(u32, f32)>(1u64)
+    w.push((bone, weight))
+    w
+}
+
+priv fn evo_make_mesh(positions: Vec<[f32; 3]>, faces: Vec<Vec<u32>>, loose: Vec<[u32; 2]>) -> Mesh {
+    let edges = Vec.new<[u32; 2]>()
+    let seen = Set.new<u64>()
+    let fi = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        let flen = face.len()
+        let ci = 0u64
+        while ci < flen {
+            let a = face[ci]
+            let b = face[(ci + 1u64) % flen]
+            let lo = if a < b { a } else { b }
+            let hi = if a > b { a } else { b }
+            let key = (lo.to_u64() << 32u64) | hi.to_u64()
+            if seen.insert(move key) {
+                edges.push([lo, hi])
+            }
+            ci = ci + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let li = 0u64
+    while li < loose.len() {
+        let e = loose[li]
+        let a = e[0u64]
+        let b = e[1u64]
+        let lo = if a < b { a } else { b }
+        let hi = if a > b { a } else { b }
+        let key = (lo.to_u64() << 32u64) | hi.to_u64()
+        if seen.insert(move key) {
+            edges.push([lo, hi])
+        }
+        li = li + 1u64
+    }
+    Mesh { positions: positions.clone(), faces: faces.clone(), edges: move edges }
+}
+
+priv fn evo_mat4(c0: [f32; 4], c1: [f32; 4], c2: [f32; 4], c3: [f32; 4]) -> Mat4 {
+    Mat4.from_cols(Vec4.from_array(c0), Vec4.from_array(c1), Vec4.from_array(c2), Vec4.from_array(c3))
+}
+
+priv fn evo_rot_z(c: f32, s: f32, t: [f32; 3]) -> Mat4 {
+    evo_mat4(
+        [c, s, 0.0f32, 0.0f32],
+        [-s, c, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [t[0u64], t[1u64], t[2u64], 1.0f32]
+    )
+}
+
+priv fn evo_rot_y(c: f32, s: f32, t: [f32; 3]) -> Mat4 {
+    evo_mat4(
+        [c, 0.0f32, -s, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [s, 0.0f32, c, 0.0f32],
+        [t[0u64], t[1u64], t[2u64], 1.0f32]
+    )
+}
+
+priv fn evo_rot_x(c: f32, s: f32, t: [f32; 3]) -> Mat4 {
+    evo_mat4(
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, c, s, 0.0f32],
+        [0.0f32, -s, c, 0.0f32],
+        [t[0u64], t[1u64], t[2u64], 1.0f32]
+    )
+}
+
+priv fn evo_fnv_u32(h: u64, v: u32) -> u64 {
+    let hh = h
+    let b = 0u32
+    while b < 4u32 {
+        let byte = (v >> (b * 8u32)) & 0xffu32
+        hh = (hh ^ byte.to_u64()).wrapping_mul(0x100000001b3u64)
+        b = b + 1u32
+    }
+    hh
+}
+
+priv fn evo_float_order_key(bits: u32) -> u32 {
+    if (bits & 0x80000000u32) == 0u32 {
+        bits ^ 0x80000000u32
+    } else {
+        ~bits
+    }
+}
+
+priv fn evo_check_eval_case(
+    dir: str,
+    name: str,
+    mesh: Mesh,
+    stack: Vec<Modifier>,
+    frames: u64,
+    budget: u64,
+    frame: Option<u32>,
+    tol: f32
+) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let out: Output = if frame is .Some(fi) {
+        let ev = Evaluator.new(mesh, stack.view_of(), frames, budget)?
+        let outcome: Result<Output, Error> = try {
+            let got = ev.run_frame(fi)?
+            .Ok(move got)
+        } catch {
+            e => .Err(e)
+        }
+        ev.destroy()
+        outcome?
+    } else {
+        evaluate(mesh, stack.view_of(), frames, budget)?
+    }
+    let raw = evo_read_file(dir, "${name}.bin")?
+    let data = raw.view_of()
+    assert evo_magic_ok(data, "BEVO0001")
+    assert data.len() >= 24u64
+    let npos_g = std.bytes.load_u32_le(data, 8u64)
+    let nnorm_g = std.bytes.load_u32_le(data, 12u64)
+    let nfaces_g = std.bytes.load_u32_le(data, 16u64)
+    let total_g = std.bytes.load_u32_le(data, 20u64)
+    assert out.positions.len() == npos_g.to_u64()
+    assert out.normals.len() == nnorm_g.to_u64()
+    assert out.faces.len() == nfaces_g.to_u64()
+    let total_out = 0u64
+    let fi0 = 0u64
+    while fi0 < out.faces.len() {
+        total_out = total_out + out.faces[fi0].len()
+        fi0 = fi0 + 1u64
+    }
+    assert total_out == total_g.to_u64()
+    let pos_off = 24u64
+    let nrm_off = pos_off + npos_g.to_u64() * 12u64
+    let off_off = nrm_off + nnorm_g.to_u64() * 12u64
+    let idx_off = off_off + (nfaces_g.to_u64() + 1u64) * 4u64
+    assert data.len() == idx_off + total_g.to_u64() * 4u64
+    let max_pos = 0.0f32
+    let max_nrm = 0.0f32
+    let pi = 0u64
+    while pi < npos_g.to_u64() {
+        let goff = pos_off + pi * 12u64
+        let gx = std.f32.from_bits(std.bytes.load_u32_le(data, goff))
+        let gy = std.f32.from_bits(std.bytes.load_u32_le(data, goff + 4u64))
+        let gz = std.f32.from_bits(std.bytes.load_u32_le(data, goff + 8u64))
+        let p = out.positions[pi]
+        max_pos = evo_max_diff(max_pos, p[0u64] - gx)
+        max_pos = evo_max_diff(max_pos, p[1u64] - gy)
+        max_pos = evo_max_diff(max_pos, p[2u64] - gz)
+        pi = pi + 1u64
+    }
+    let ni = 0u64
+    while ni < nnorm_g.to_u64() {
+        let goff = nrm_off + ni * 12u64
+        let gx = std.f32.from_bits(std.bytes.load_u32_le(data, goff))
+        let gy = std.f32.from_bits(std.bytes.load_u32_le(data, goff + 4u64))
+        let gz = std.f32.from_bits(std.bytes.load_u32_le(data, goff + 8u64))
+        let n = out.normals[ni]
+        max_nrm = evo_max_diff(max_nrm, n[0u64] - gx)
+        max_nrm = evo_max_diff(max_nrm, n[1u64] - gy)
+        max_nrm = evo_max_diff(max_nrm, n[2u64] - gz)
+        ni = ni + 1u64
+    }
+    let faces_mismatch = 0u64
+    let cum = 0u32
+    let fo = 0u64
+    while fo <= nfaces_g.to_u64() {
+        let g_off = std.bytes.load_u32_le(data, off_off + fo * 4u64)
+        if fo == 0u64 {
+            if g_off != 0u32 {
+                faces_mismatch = faces_mismatch + 1u64
+            }
+        } else {
+            let prev = out.faces[fo - 1u64]
+            cum = cum + prev.len().to_u32()
+            if g_off != cum {
+                faces_mismatch = faces_mismatch + 1u64
+            }
+        }
+        fo = fo + 1u64
+    }
+    let gi = 0u64
+    let fi = 0u64
+    while fi < nfaces_g.to_u64() {
+        let face = out.faces[fi]
+        let flen = face.len()
+        let ci = 0u64
+        while ci < flen {
+            let g_idx = std.bytes.load_u32_le(data, idx_off + gi * 4u64)
+            if g_idx != face[ci] {
+                faces_mismatch = faces_mismatch + 1u64
+            }
+            gi = gi + 1u64
+            ci = ci + 1u64
+        }
+        fi = fi + 1u64
+    }
+    dbg("ORACLE eval ${name}: max_pos=${max_pos} max_nrm=${max_nrm}")
+    assert max_pos <= tol
+    assert max_nrm <= tol
+    assert faces_mismatch == 0u64
+}
+
+priv fn evo_check_summary_case(
+    dir: str,
+    name: str,
+    mesh: Mesh,
+    levels: u32,
+    kc: bool,
+    lim: bool
+) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let stack = Vec.with_capacity<Modifier>(1u64)
+    stack.push(Modifier.Subsurf { levels: levels, keep_corners: kc, limit: lim })
+    let out = evaluate(mesh, stack.view_of(), 1u64, 2147483648u64)?
+    let raw = evo_read_file(dir, "${name}.bin")?
+    let data = raw.view_of()
+    assert evo_magic_ok(data, "BEVS0001")
+    assert data.len() >= 64u64
+    let level_g = std.bytes.load_u32_le(data, 8u64)
+    let kc_g = std.bytes.load_u32_le(data, 12u64)
+    let lim_g = std.bytes.load_u32_le(data, 16u64)
+    let npos_g = std.bytes.load_u64_le(data, 20u64)
+    let nnorm_g = std.bytes.load_u64_le(data, 28u64)
+    let nfaces_g = std.bytes.load_u64_le(data, 36u64)
+    let total_g = std.bytes.load_u64_le(data, 44u64)
+    let fnv_g = std.bytes.load_u64_le(data, 52u64)
+    assert level_g == levels
+    assert kc_g == evo_bool_u32(kc)
+    assert lim_g == evo_bool_u32(lim)
+    assert out.positions.len() == npos_g
+    assert out.normals.len() == nnorm_g
+    assert out.faces.len() == nfaces_g
+    let total_out = 0u64
+    let fi0 = 0u64
+    while fi0 < out.faces.len() {
+        total_out = total_out + out.faces[fi0].len()
+        fi0 = fi0 + 1u64
+    }
+    assert total_out == total_g
+    let h = 0xcbf29ce484222325u64
+    let cum = 0u32
+    h = evo_fnv_u32(h, cum)
+    let fi1 = 0u64
+    while fi1 < out.faces.len() {
+        let face = out.faces[fi1]
+        cum = cum + face.len().to_u32()
+        h = evo_fnv_u32(h, cum)
+        fi1 = fi1 + 1u64
+    }
+    let fi2 = 0u64
+    while fi2 < out.faces.len() {
+        let face = out.faces[fi2]
+        let flen = face.len()
+        let ci = 0u64
+        while ci < flen {
+            h = evo_fnv_u32(h, face[ci])
+            ci = ci + 1u64
+        }
+        fi2 = fi2 + 1u64
+    }
+    let sample_off = 64u64
+    let num_samples_g = std.bytes.load_u32_le(data, 60u64)
+    assert num_samples_g == 256u32
+    let max_pos = 0.0f32
+    let max_nrm = 0.0f32
+    let sample_mismatch = 0u64
+    let n_pos = out.positions.len()
+    let n_norm = out.normals.len()
+    let s = 0u64
+    while s < 256u64 {
+        let base = sample_off + s * 28u64
+        let g_idx = std.bytes.load_u32_le(data, base).to_u64()
+        let expect_idx = if s < 32u64 {
+            evo_min_u64(s, n_pos - 1u64)
+        } else {
+            if s < 64u64 {
+                evo_min_u64(n_pos - 32u64 + (s - 32u64), n_pos - 1u64)
+            } else {
+                let kk = s - 64u64
+                let raw_idx = ((2u64 * kk + 1u64) * n_pos) / 384u64
+                evo_min_u64(raw_idx, n_pos - 1u64)
+            }
+        }
+        if g_idx != expect_idx {
+            sample_mismatch = sample_mismatch + 1u64
+        }
+        let gx = std.f32.from_bits(std.bytes.load_u32_le(data, base + 4u64))
+        let gy = std.f32.from_bits(std.bytes.load_u32_le(data, base + 8u64))
+        let gz = std.f32.from_bits(std.bytes.load_u32_le(data, base + 12u64))
+        let nx = std.f32.from_bits(std.bytes.load_u32_le(data, base + 16u64))
+        let ny = std.f32.from_bits(std.bytes.load_u32_le(data, base + 20u64))
+        let nz = std.f32.from_bits(std.bytes.load_u32_le(data, base + 24u64))
+        let p = out.positions[expect_idx]
+        let n = out.normals[evo_min_u64(expect_idx, n_norm - 1u64)]
+        max_pos = evo_max_diff(max_pos, p[0u64] - gx)
+        max_pos = evo_max_diff(max_pos, p[1u64] - gy)
+        max_pos = evo_max_diff(max_pos, p[2u64] - gz)
+        max_nrm = evo_max_diff(max_nrm, n[0u64] - nx)
+        max_nrm = evo_max_diff(max_nrm, n[1u64] - ny)
+        max_nrm = evo_max_diff(max_nrm, n[2u64] - nz)
+        s = s + 1u64
+    }
+    let fnum_off = sample_off + 256u64 * 28u64
+    let num_face_samples_g = std.bytes.load_u32_le(data, fnum_off)
+    assert num_face_samples_g == 64u32
+    let fs_start = fnum_off + 4u64
+    assert data.len() == fs_start + 64u64 * 20u64
+    let face_mismatch = 0u64
+    let n_faces = out.faces.len()
+    let fk = 0u64
+    while fk < 64u64 {
+        let fbase = fs_start + fk * 20u64
+        let g_fi = std.bytes.load_u32_le(data, fbase).to_u64()
+        let exp_fi = (fk * n_faces) / 64u64
+        if g_fi != exp_fi {
+            face_mismatch = face_mismatch + 1u64
+        }
+        let face = out.faces[exp_fi]
+        let c = 0u64
+        while c < 4u64 {
+            let g_c = std.bytes.load_u32_le(data, fbase + 4u64 + c * 4u64)
+            let exp_c = if c < face.len() { face[c] } else { 0xffffffffu32 }
+            if g_c != exp_c {
+                face_mismatch = face_mismatch + 1u64
+            }
+            c = c + 1u64
+        }
+        fk = fk + 1u64
+    }
+    dbg("ORACLE subdiv ${name}: max_pos=${max_pos} max_nrm=${max_nrm} fnv=${h}")
+    assert h == fnv_g
+    assert sample_mismatch == 0u64
+    // Position error stays at 0.5-2 f32 ULPs (wgpu Metal FMA vs non-FMA).
+    // With keep_corners=true, quad edge length is h = O(2^-levels), so a 1-ULP
+    // position delta amplifies normals by O(2^levels). With keep_corners=false,
+    // valence-1 smooth boundary corners flatten with sagitta O(4^-levels),
+    // amplifying a 1-ULP delta by O(4^levels) at the corner quads.
+    let nrm_tol = if kc {
+        std.f32.max(1.0e-5f32, 1.0e-7f32 * (1u32 << levels).to_f32())
+    } else {
+        std.f32.max(1.0e-5f32, 1.5e-8f32 * (1u32 << (2u32 * levels)).to_f32())
+    }
+    assert max_pos <= 1.0e-6f32
+    assert max_nrm <= nrm_tol
+    assert face_mismatch == 0u64
+}
+
+priv fn evo_lcg_next(state: u64) -> (u64, f32) {
+    let ns = state.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+    let v = (ns >> 32u64).to_f32() / 4294967296.0f32
+    (ns, v)
+}
+
+priv fn evo_sample_bounds(count: u64, seed: u64) -> Vec<[[f32; 3]; 2]> {
+    let state = seed
+    let bounds = Vec.with_capacity<[[f32; 3]; 2]>(count)
+    let k = 0u64
+    while k < count {
+        if k % 7u64 == 0u64 {
+            let x = (k % 19u64).to_f32() * 0.5f32 - 4.0f32
+            bounds.push([[x, -1.0f32, 0.0f32], [x + 1.0f32, 0.0f32, 1.0f32]])
+        } else {
+            let r0 = evo_lcg_next(state)
+            state = r0.0
+            let r1 = evo_lcg_next(state)
+            state = r1.0
+            let r2 = evo_lcg_next(state)
+            state = r2.0
+            let r3 = evo_lcg_next(state)
+            state = r3.0
+            let r4 = evo_lcg_next(state)
+            state = r4.0
+            let r5 = evo_lcg_next(state)
+            state = r5.0
+            let cx = r0.1 * 8.0f32 - 4.0f32
+            let cy = r1.1 * 8.0f32 - 4.0f32
+            let cz = r2.1 * 8.0f32 - 4.0f32
+            let hx = r3.1 * 0.8f32
+            let hy = r4.1 * 0.8f32
+            let hz = r5.1 * 0.8f32
+            bounds.push([
+                [cx - hx, cy - hy, cz - hz],
+                [cx + hx, cy + hy, cz + hz]
+            ])
+        }
+        k = k + 1u64
+    }
+    bounds
+}
+
+priv fn evo_hw513_bounds() -> Vec<[[f32; 3]; 2]> {
+    let state = 12345u64
+    let bounds = Vec.with_capacity<[[f32; 3]; 2]>(513u64)
+    let k = 0u64
+    while k < 513u64 {
+        let r0 = evo_lcg_next(state)
+        state = r0.0
+        let r1 = evo_lcg_next(state)
+        state = r1.0
+        let r2 = evo_lcg_next(state)
+        state = r2.0
+        let r3 = evo_lcg_next(state)
+        state = r3.0
+        let r4 = evo_lcg_next(state)
+        state = r4.0
+        let r5 = evo_lcg_next(state)
+        state = r5.0
+        let cx = r0.1 * 6.0f32 - 3.0f32
+        let cy = r1.1 * 6.0f32 - 3.0f32
+        let cz = r2.1 * 6.0f32 - 3.0f32
+        let hx = r3.1 * 0.7f32
+        let hy = r4.1 * 0.7f32
+        let hz = r5.1 * 0.7f32
+        let lo0 = cx - hx
+        let lo1 = cy - hy
+        let lo2 = cz - hz
+        let hi0 = cx + hx
+        let hi1 = cy + hy
+        let hi2 = cz + hz
+        if k % 5u64 == 0u64 {
+            let x = (k % 23u64).to_f32() * 0.25f32 - 2.0f32
+            bounds.push([[x, -1.0f32, 0.0f32], [x + 0.5f32, 0.0f32, 1.0f32]])
+        } else {
+            bounds.push([[lo0, lo1, lo2], [hi0, hi1, hi2]])
+        }
+        k = k + 1u64
+    }
+    bounds
+}
+
+priv fn evo_check_overlap_case(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    dir: str,
+    name: str,
+    bounds: Vec<[[f32; 3]; 2]>
+) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let pairs = gpu_pairs_with_runner(mut runner, mut cache, bounds.view_of())?
+    let raw = evo_read_file(dir, "${name}.bin")?
+    let data = raw.view_of()
+    assert evo_magic_ok(data, "BEVP0001")
+    assert data.len() >= 12u64
+    let count_g = std.bytes.load_u32_le(data, 8u64).to_u64()
+    assert pairs.len() == count_g
+    assert data.len() == 12u64 + count_g * 8u64
+    let mismatches = 0u64
+    let k = 0u64
+    while k < count_g {
+        let gi = std.bytes.load_u32_le(data, 12u64 + k * 8u64).to_u64()
+        let gj = std.bytes.load_u32_le(data, 12u64 + k * 8u64 + 4u64).to_u64()
+        let p = pairs[k]
+        if p.0 != gi || p.1 != gj {
+            mismatches = mismatches + 1u64
+        }
+        k = k + 1u64
+    }
+    dbg("ORACLE overlap ${name}: pairs=${count_g} mismatches=${mismatches}")
+    assert mismatches == 0u64
+}
+
+priv fn evo_compare_space(data: [u8], case_base: u64, ci: u64, space: TargetSpace) {
+    let fwd = Mat4.to_cols_array(space.to_target)
+    let bwd = Mat4.to_cols_array(space.to_mesh)
+    let mismatch = 0u64
+    let max_ulp = 0u32
+    let max_diff = 0.0f32
+    let k = 0u64
+    while k < 32u64 {
+        let actual = if k < 16u64 { fwd[k] } else { bwd[k - 16u64] }
+        let act_bits = std.f32.to_bits(actual)
+        let g_bits = std.bytes.load_u32_le(data, case_base + k * 4u64)
+        if act_bits != g_bits {
+            mismatch = mismatch + 1u64
+        }
+        let gval = std.f32.from_bits(g_bits)
+        max_diff = evo_max_diff(max_diff, actual - gval)
+        let ka = evo_float_order_key(act_bits)
+        let kg = evo_float_order_key(g_bits)
+        let ulp = if ka > kg { ka - kg } else { kg - ka }
+        if ulp > max_ulp {
+            max_ulp = ulp
+        }
+        k = k + 1u64
+    }
+    dbg("ORACLE target_space case ${ci}: bit_mismatch=${mismatch} max_ulp=${max_ulp} max_diff=${max_diff}")
+    assert max_ulp <= 1u32
+}
+
+priv fn evo_check_target_space(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = evo_read_file(dir, "target_space.bin")?
+    let data = raw.view_of()
+    assert evo_magic_ok(data, "BEVT0001")
+    assert data.len() >= 12u64
+    let count = std.bytes.load_u32_le(data, 8u64)
+    assert count == 4u32
+    assert data.len() == 12u64 + 4u64 * 128u64
+    let scale0 = std.f32.from_bits(0x3f8a6057u32)
+    let mesh0 = Mat4.from_scale(Vec3.splat(scale0))
+    mesh0.w_axis = Vec4.new(
+        std.f32.from_bits(0x37c2977au32),
+        std.f32.from_bits(0x3e06dbd0u32),
+        std.f32.from_bits(0x3c31d780u32),
+        1.0f32
+    )
+    let target0 = Mat4.from_cols(
+        Vec4.new(std.f32.from_bits(0x3f8321d0u32), std.f32.from_bits(0xbeb0be4au32), 0.0f32, 0.0f32),
+        Vec4.new(std.f32.from_bits(0x3eb0be4au32), std.f32.from_bits(0x3f8321d0u32), 0.0f32, 0.0f32),
+        mesh0.z_axis,
+        Vec4.new(std.f32.from_bits(0x3d2c5720u32), std.f32.from_bits(0x3dff94f8u32), std.f32.from_bits(0x3c31d780u32), 1.0f32)
+    )
+    let sp0 = TargetSpace.from_world(mesh0, target0)
+    evo_compare_space(data, 12u64, 0u64, sp0)
+    let mesh1 = evo_mat4(
+        [0.8f32, 0.6f32, 0.0f32, 0.0f32],
+        [-0.6f32, 0.8f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [1.5f32, -0.25f32, 0.5f32, 1.0f32]
+    )
+    let target1 = evo_mat4(
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.6f32, 0.8f32, 0.0f32],
+        [0.0f32, -0.8f32, 0.6f32, 0.0f32],
+        [-0.5f32, 2.0f32, 0.25f32, 1.0f32]
+    )
+    let sp1 = TargetSpace.from_world(mesh1, target1)
+    evo_compare_space(data, 12u64 + 128u64, 1u64, sp1)
+    let single2 = evo_mat4(
+        [1.2f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.9f32, 0.1f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.05f32, 0.0f32],
+        [0.3f32, -0.4f32, 0.2f32, 1.0f32]
+    )
+    let sp2 = TargetSpace.from_mat4(single2)
+    evo_compare_space(data, 12u64 + 256u64, 2u64, sp2)
+    let single3 = evo_mat4(
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.2f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [0.5f32, -0.5f32, 0.25f32, 1.0f32]
+    )
+    let sp3 = TargetSpace.from_mat4(single3)
+    evo_compare_space(data, 12u64 + 384u64, 3u64, sp3)
+}
+
+priv fn evo_res_pose(bone: Mat4, rig: Mat4, target_mesh: Mat4) -> Pose {
+    let arms = Vec.with_capacity<(Vec<Mat4>, Mat4)>(1u64)
+    let bones = Vec.with_capacity<Mat4>(1u64)
+    bones.push(bone)
+    arms.push((bones, rig))
+    let targets = Vec.with_capacity<TargetSpace>(1u64)
+    targets.push(TargetSpace.from_mat4(target_mesh))
+    Pose { armatures: move arms, targets: move targets }
+}
+
+priv fn evo_check_resident(dir: str, mesh0: Mesh, mesh1: Mesh, stack0: Vec<Modifier>, stack1: Vec<Modifier>) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let raw = evo_read_file(dir, "resident_cases.bin")?
+    let data = raw.view_of()
+    assert evo_magic_ok(data, "BEVR0001")
+    assert data.len() >= 36u64
+    let moving_g = std.bytes.load_u64_le(data, 8u64)
+    let static_g = std.bytes.load_u64_le(data, 16u64)
+    let len_g = std.bytes.load_u64_le(data, 24u64)
+    let nposes_g = std.bytes.load_u32_le(data, 32u64)
+    assert nposes_g == 4u32
+    assert data.len() == 36u64 + nposes_g.to_u64() * 4u64 + nposes_g.to_u64() * len_g * 16u64
+    let fixed = OwnedResident.new(mesh0, stack0.view_of(), 48u64)?
+    let static_bytes = fixed.bytes()
+    fixed.destroy()
+    assert static_bytes == static_g
+    let resident = OwnedResident.new(mesh1, stack1.view_of(), DEFAULT_BUDGET)?
+    defer resident.destroy()
+    let moving_bytes = resident.bytes()
+    let len = resident.len()
+    let caps = graphics.gpu.Gpu.capabilities()
+    let align_uniform = if caps.min_uniform_offset_align > 0u32 {
+        caps.min_uniform_offset_align.to_u64()
+    } else {
+        1u64
+    }
+    let ubo_align = std.num.max(graphics.gpu.UNIFORM_OFFSET_ALIGN, align_uniform)
+    // The reference charged 2 * 16 = 32 bytes for two separate 16-byte uniform
+    // buffers; the Blood runner packs Armature and ShrinkStream into one UBO
+    // aligned to ubo_align, costing ubo_align + 16 bytes.
+    assert moving_bytes == moving_g - 32u64 + ubo_align + 16u64
+    assert len == len_g
+    let id = Mat4.IDENTITY
+    let motion = evo_mat4(
+        [0.0f32, 0.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [50.0f32, 0.0f32, 0.0f32, 1.0f32]
+    )
+    let trans = evo_mat4(
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+    )
+    let scale2 = evo_mat4(
+        [2.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 2.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 2.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    )
+    let rz = evo_rot_z(0.8f32, 0.6f32, [0.0f32, 0.0f32, 0.0f32])
+    let ry = evo_rot_y(0.8f32, 0.6f32, [0.0f32, 0.0f32, 0.0f32])
+    let pi = 0u64
+    while pi < nposes_g.to_u64() {
+        let pose = if pi == 0u64 {
+            evo_res_pose(id, id, id)
+        } else {
+            if pi == 1u64 {
+                evo_res_pose(trans, scale2, motion)
+            } else {
+                if pi == 2u64 {
+                    evo_res_pose(rz, id, rz)
+                } else {
+                    evo_res_pose(ry, id, id)
+                }
+            }
+        }
+        resident.encode(pose)?
+        let got = resident.read_positions()?
+        let status = resident.read_ambiguity()?
+        let base = 36u64 + pi * (4u64 + len_g * 16u64)
+        let status_g = std.bytes.load_u32_le(data, base)
+        let expected_status = if status_g == 0xffffffffu32 { 0u32 } else { status_g }
+        assert status == expected_status
+        assert got.len() == len_g
+        let max_pos = 0.0f32
+        let pi_i = 0u64
+        while pi_i < len_g {
+            let p = got[pi_i]
+            let goff = base + 4u64 + pi_i * 16u64
+            let gx = std.f32.from_bits(std.bytes.load_u32_le(data, goff))
+            let gy = std.f32.from_bits(std.bytes.load_u32_le(data, goff + 4u64))
+            let gz = std.f32.from_bits(std.bytes.load_u32_le(data, goff + 8u64))
+            let gw = std.f32.from_bits(std.bytes.load_u32_le(data, goff + 12u64))
+            max_pos = evo_max_diff(max_pos, p[0u64] - gx)
+            max_pos = evo_max_diff(max_pos, p[1u64] - gy)
+            max_pos = evo_max_diff(max_pos, p[2u64] - gz)
+            max_pos = evo_max_diff(max_pos, 1.0f32 - gw)
+            pi_i = pi_i + 1u64
+        }
+        dbg("ORACLE resident pose ${pi}: status=${status} max_pos=${max_pos}")
+        assert max_pos <= 1e-5f32
+        pi = pi + 1u64
+    }
+}
+
+priv fn evo_check_eval_all(dir: str) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    {
+        let pos = Vec.with_capacity<[f32; 3]>(6u64)
+        pos.push([1.0f32, 0.0f32, 0.0f32])
+        pos.push([-1.0f32, 0.0f32, 0.0f32])
+        pos.push([0.0f32, 1.0f32, 0.0f32])
+        pos.push([0.0f32, -1.0f32, 0.0f32])
+        pos.push([0.0f32, 0.0f32, 1.0f32])
+        pos.push([0.0f32, 0.0f32, -1.0f32])
+        let faces = Vec.with_capacity<Vec<u32>>(8u64)
+        faces.push(evo_face3(0u32, 2u32, 4u32))
+        faces.push(evo_face3(2u32, 1u32, 4u32))
+        faces.push(evo_face3(1u32, 3u32, 4u32))
+        faces.push(evo_face3(3u32, 0u32, 4u32))
+        faces.push(evo_face3(2u32, 0u32, 5u32))
+        faces.push(evo_face3(1u32, 2u32, 5u32))
+        faces.push(evo_face3(3u32, 1u32, 5u32))
+        faces.push(evo_face3(0u32, 3u32, 5u32))
+        let mesh = evo_make_mesh(pos, faces, Vec.new<[u32; 2]>())
+        let weights = Vec.with_capacity<Vec<(u32, f32)>>(6u64)
+        weights.push(evo_w1(0u32, 1.0f32))
+        weights.push(evo_w1(1u32, 1.0f32))
+        weights.push(evo_w1(2u32, 1.0f32))
+        weights.push(Vec.new<(u32, f32)>())
+        let w4 = Vec.with_capacity<(u32, f32)>(3u64)
+        w4.push((0u32, 0.5f32))
+        w4.push((1u32, 0.25f32))
+        w4.push((2u32, 0.25f32))
+        weights.push(move w4)
+        let w5 = Vec.with_capacity<(u32, f32)>(2u64)
+        w5.push((0u32, 0.75f32))
+        w5.push((2u32, 0.25f32))
+        weights.push(move w5)
+        let poses = Vec.with_capacity<Vec<Mat4>>(2u64)
+        let f0 = Vec.with_capacity<Mat4>(3u64)
+        f0.push(evo_mat4(
+            [1.0f32, 0.1f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+            [0.1f32, 0.2f32, 0.0f32, 1.0f32]
+        ))
+        f0.push(evo_rot_z(0.8f32, 0.6f32, [0.25f32, 0.0f32, 0.0f32]))
+        f0.push(evo_rot_y(0.8f32, 0.6f32, [0.0f32, 0.1f32, 0.2f32]))
+        poses.push(move f0)
+        let f1 = Vec.with_capacity<Mat4>(3u64)
+        f1.push(evo_mat4(
+            [0.9f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.2f32, 0.1f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.8f32, 0.0f32],
+            [-0.2f32, 0.1f32, 0.05f32, 1.0f32]
+        ))
+        f1.push(evo_rot_x(0.6f32, 0.8f32, [0.3f32, -0.2f32, 0.1f32]))
+        f1.push(evo_rot_z(0.6f32, 0.8f32, [-0.1f32, 0.25f32, 0.0f32]))
+        poses.push(move f1)
+        let rig = Vec.with_capacity<Mat4>(2u64)
+        rig.push(evo_mat4(
+            [1.1f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.9f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.05f32, 0.0f32],
+            [0.25f32, -0.5f32, 0.1f32, 1.0f32]
+        ))
+        rig.push(evo_mat4(
+            [0.72f32, 0.54f32, 0.0f32, 0.0f32],
+            [-0.54f32, 0.72f32, 0.1f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+            [-0.3f32, 0.4f32, 0.2f32, 1.0f32]
+        ))
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(Modifier.Armature { weights: move weights, poses: move poses, rig_to_mesh: move rig, preserve_volume: false })
+        evo_check_eval_case(dir, "armature_lbs_2f", mesh, stack, 2u64, DEFAULT_BUDGET, Option.None, 1e-4f32)?
+    }
+    {
+        let pos = Vec.with_capacity<[f32; 3]>(4u64)
+        pos.push([0.0f32, 0.0f32, 0.0f32])
+        pos.push([1.0f32, 0.0f32, 0.0f32])
+        pos.push([0.0f32, 1.0f32, 0.0f32])
+        pos.push([0.0f32, 0.0f32, 1.0f32])
+        let faces = Vec.with_capacity<Vec<u32>>(4u64)
+        faces.push(evo_face3(0u32, 2u32, 1u32))
+        faces.push(evo_face3(0u32, 1u32, 3u32))
+        faces.push(evo_face3(0u32, 3u32, 2u32))
+        faces.push(evo_face3(1u32, 2u32, 3u32))
+        let mesh = evo_make_mesh(pos, faces, Vec.new<[u32; 2]>())
+        let weights = Vec.with_capacity<Vec<(u32, f32)>>(4u64)
+        weights.push(evo_w1(0u32, 1.0f32))
+        weights.push(evo_w1(1u32, 1.0f32))
+        let w2 = Vec.with_capacity<(u32, f32)>(2u64)
+        w2.push((0u32, 0.5f32))
+        w2.push((1u32, 0.5f32))
+        weights.push(move w2)
+        let w3 = Vec.with_capacity<(u32, f32)>(2u64)
+        w3.push((0u32, 0.25f32))
+        w3.push((1u32, 0.75f32))
+        weights.push(move w3)
+        let poses = Vec.with_capacity<Vec<Mat4>>(2u64)
+        let f0 = Vec.with_capacity<Mat4>(2u64)
+        f0.push(evo_rot_z(0.8f32, 0.6f32, [0.2f32, 0.1f32, 0.0f32]))
+        f0.push(evo_rot_z(0.8f32, -0.6f32, [-0.1f32, 0.3f32, 0.2f32]))
+        poses.push(move f0)
+        let f1 = Vec.with_capacity<Mat4>(2u64)
+        f1.push(evo_rot_y(0.8f32, 0.6f32, [0.0f32, 0.25f32, -0.1f32]))
+        f1.push(evo_rot_x(0.8f32, -0.6f32, [0.15f32, -0.2f32, 0.3f32]))
+        poses.push(move f1)
+        let rig = Vec.with_capacity<Mat4>(2u64)
+        rig.push(evo_rot_z(0.8f32, 0.6f32, [0.5f32, 0.0f32, 0.0f32]))
+        rig.push(evo_rot_y(0.8f32, -0.6f32, [0.0f32, 0.5f32, 0.0f32]))
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(Modifier.Armature { weights: move weights, poses: move poses, rig_to_mesh: move rig, preserve_volume: true })
+        evo_check_eval_case(dir, "armature_dq_2f", mesh, stack, 2u64, DEFAULT_BUDGET, Option.None, 1e-4f32)?
+    }
+    let cube_warped = {
+        let pos = Vec.with_capacity<[f32; 3]>(8u64)
+        pos.push([0.0f32, 0.0f32, 0.0f32])
+        pos.push([1.0f32, 0.0f32, 0.0f32])
+        pos.push([1.0f32, 1.0f32, 0.0f32])
+        pos.push([0.0f32, 1.0f32, 0.0f32])
+        pos.push([0.0f32, 0.0f32, 1.0f32])
+        pos.push([1.1f32, 0.1f32, 1.2f32])
+        pos.push([0.9f32, 1.1f32, 0.8f32])
+        pos.push([-0.1f32, 0.9f32, 1.3f32])
+        let faces = Vec.with_capacity<Vec<u32>>(6u64)
+        faces.push(evo_face4(0u32, 3u32, 2u32, 1u32))
+        faces.push(evo_face4(4u32, 5u32, 6u32, 7u32))
+        faces.push(evo_face4(0u32, 1u32, 5u32, 4u32))
+        faces.push(evo_face4(1u32, 2u32, 6u32, 5u32))
+        faces.push(evo_face4(2u32, 3u32, 7u32, 6u32))
+        faces.push(evo_face4(3u32, 0u32, 4u32, 7u32))
+        evo_make_mesh(pos, faces, Vec.new<[u32; 2]>())
+    }
+    {
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(Modifier.Displace { axis: Option.Some([0.25f32, -0.5f32, 0.75f32]), distance: 0.4f32 })
+        evo_check_eval_case(dir, "displace_axis", cube_warped, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-5f32)?
+    }
+    {
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(Modifier.Displace { axis: Option.None, distance: 0.2f32 })
+        evo_check_eval_case(dir, "displace_normal", cube_warped, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-5f32)?
+    }
+    let grid4 = {
+        let pos = Vec.with_capacity<[f32; 3]>(16u64)
+        let r = 0i32
+        while r < 4i32 {
+            let c = 0i32
+            while c < 4i32 {
+                let z = (((r * 3i32 + c * 5i32) % 7i32).to_f32()) * 0.05f32 - 0.1f32
+                pos.push([c.to_f32() * 0.5f32, r.to_f32() * 0.5f32, z])
+                c = c + 1i32
+            }
+            r = r + 1i32
+        }
+        let faces = Vec.with_capacity<Vec<u32>>(9u64)
+        let fr = 0u32
+        while fr < 3u32 {
+            let fc = 0u32
+            while fc < 3u32 {
+                faces.push(evo_face4(fr * 4u32 + fc, fr * 4u32 + fc + 1u32, (fr + 1u32) * 4u32 + fc + 1u32, (fr + 1u32) * 4u32 + fc))
+                fc = fc + 1u32
+            }
+            fr = fr + 1u32
+        }
+        evo_make_mesh(pos, faces, Vec.new<[u32; 2]>())
+    }
+    {
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(Modifier.Smooth { factor: 0.5f32, iterations: 2u32, axes: [true, true, true], corrective: false, only_smooth: false })
+        evo_check_eval_case(dir, "smooth_plain", grid4, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-4f32)?
+    }
+    {
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(Modifier.Smooth { factor: 0.4f32, iterations: 3u32, axes: [true, false, true], corrective: false, only_smooth: false })
+        evo_check_eval_case(dir, "smooth_axes_xz", grid4, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-4f32)?
+    }
+    {
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(Modifier.Smooth { factor: 0.5f32, iterations: 2u32, axes: [true, true, true], corrective: true, only_smooth: false })
+        evo_check_eval_case(dir, "smooth_corrective", grid4, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-4f32)?
+    }
+    {
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(Modifier.Smooth { factor: 0.5f32, iterations: 2u32, axes: [true, true, true], corrective: true, only_smooth: true })
+        evo_check_eval_case(dir, "smooth_only_smooth", grid4, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-4f32)?
+    }
+    {
+        let pos = Vec.with_capacity<[f32; 3]>(9u64)
+        let r = 0i32
+        while r < 3i32 {
+            let c = 0i32
+            while c < 3i32 {
+                let z = 0.1f32 * ((((r * 5i32 + c * 3i32) % 4i32).to_f32()) - 1.5f32)
+                pos.push([c.to_f32() - 1.0f32, r.to_f32() - 1.0f32, z])
+                c = c + 1i32
+            }
+            r = r + 1i32
+        }
+        let faces = Vec.with_capacity<Vec<u32>>(4u64)
+        let fr = 0u32
+        while fr < 2u32 {
+            let fc = 0u32
+            while fc < 2u32 {
+                faces.push(evo_face4(fr * 3u32 + fc, fr * 3u32 + fc + 1u32, (fr + 1u32) * 3u32 + fc + 1u32, (fr + 1u32) * 3u32 + fc))
+                fc = fc + 1u32
+            }
+            fr = fr + 1u32
+        }
+        let mesh = evo_make_mesh(pos, faces, Vec.new<[u32; 2]>())
+        let tpos = Vec.with_capacity<[f32; 3]>(9u64)
+        let tr = 0i32
+        while tr < 3i32 {
+            let tc = 0i32
+            while tc < 3i32 {
+                let x = tc.to_f32() - 1.0f32
+                let y = tr.to_f32() - 1.0f32
+                let z = 0.5f32 + 0.2f32 * x - 0.1f32 * y + 0.05f32 * ((tr + tc) % 2i32).to_f32()
+                tpos.push([x, y, z])
+                tc = tc + 1i32
+            }
+            tr = tr + 1i32
+        }
+        let tris = Vec.with_capacity<[[f32; 3]; 3]>(8u64)
+        let qr = 0u64
+        while qr < 2u64 {
+            let qc = 0u64
+            while qc < 2u64 {
+                let a = qr * 3u64 + qc
+                let b = qr * 3u64 + qc + 1u64
+                let d = (qr + 1u64) * 3u64 + qc + 1u64
+                let e = (qr + 1u64) * 3u64 + qc
+                tris.push([tpos[a], tpos[b], tpos[d]])
+                tris.push([tpos[a], tpos[d], tpos[e]])
+                qc = qc + 1u64
+            }
+            qr = qr + 1u64
+        }
+        {
+            let stack = Vec.with_capacity<Modifier>(1u64)
+            stack.push(Modifier.Shrinkwrap { triangles: tris.clone(), offset: 0.0f32 })
+            evo_check_eval_case(dir, "shrink_static_0", mesh, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-5f32)?
+        }
+        {
+            let stack = Vec.with_capacity<Modifier>(1u64)
+            stack.push(Modifier.Shrinkwrap { triangles: tris.clone(), offset: 0.15f32 })
+            evo_check_eval_case(dir, "shrink_static_pos", mesh, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-5f32)?
+        }
+        {
+            let stack = Vec.with_capacity<Modifier>(1u64)
+            stack.push(Modifier.Shrinkwrap { triangles: tris.clone(), offset: -0.1f32 })
+            evo_check_eval_case(dir, "shrink_static_neg", mesh, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-5f32)?
+        }
+    }
+    let weighted_mesh = {
+        let pos = Vec.with_capacity<[f32; 3]>(315u64)
+        let faces = Vec.with_capacity<Vec<u32>>(311u64)
+        pos.push([0.0f32, 0.0f32, 0.0f32])
+        pos.push([1.0f32, 0.0f32, 0.0f32])
+        pos.push([0.0f32, 1.0f32, 0.0f32])
+        pos.push([0.0f32, 0.0f32, 1.0f32])
+        pos.push([1.1f32, 0.1f32, 1.1f32])
+        pos.push([0.1f32, 0.9f32, 0.9f32])
+        faces.push(evo_face3(0u32, 1u32, 2u32))
+        faces.push(evo_face3(3u32, 5u32, 4u32))
+        faces.push(evo_face4(0u32, 3u32, 4u32, 1u32))
+        faces.push(evo_face4(1u32, 4u32, 5u32, 2u32))
+        faces.push(evo_face4(2u32, 5u32, 3u32, 0u32))
+        pos.push([3.0f32, 0.0f32, 0.0f32])
+        pos.push([4.5f32, 0.0f32, 0.0f32])
+        pos.push([4.5f32, 2.0f32, 0.0f32])
+        pos.push([3.0f32, 2.0f32, 0.0f32])
+        pos.push([3.0f32, 0.0f32, 0.5f32])
+        pos.push([4.5f32, 0.0f32, 0.5f32])
+        pos.push([4.5f32, 2.0f32, 0.5f32])
+        pos.push([3.0f32, 2.0f32, 0.5f32])
+        faces.push(evo_face4(6u32, 9u32, 8u32, 7u32))
+        faces.push(evo_face4(10u32, 11u32, 12u32, 13u32))
+        faces.push(evo_face4(6u32, 7u32, 11u32, 10u32))
+        faces.push(evo_face4(7u32, 8u32, 12u32, 11u32))
+        faces.push(evo_face4(8u32, 9u32, 13u32, 12u32))
+        faces.push(evo_face4(9u32, 6u32, 10u32, 13u32))
+        pos.push([7.0f32, 0.0f32, 0.0f32])
+        let i = 0u32
+        while i < 300u32 {
+            let x = 7.0f32 + (((i * 37u32) % 101u32).to_f32() - 50.0f32) * 0.05f32
+            let y = (((i * 53u32) % 97u32).to_f32() - 48.0f32) * 0.05f32
+            let z = (((i * 29u32) % 31u32).to_f32() - 15.0f32) * 0.01f32
+            pos.push([x, y, z])
+            i = i + 1u32
+        }
+        let fi = 0u32
+        while fi < 300u32 {
+            let a = 15u32 + fi
+            let b = 15u32 + ((fi + 1u32) % 300u32)
+            faces.push(evo_face3(14u32, a, b))
+            fi = fi + 1u32
+        }
+        evo_make_mesh(pos, faces, Vec.new<[u32; 2]>())
+    }
+    {
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(Modifier.WeightedNormal { weight: 1u32, threshold: 0.01f32, mode: 0u32 })
+        evo_check_eval_case(dir, "weighted_m0_w1", weighted_mesh, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-4f32)?
+    }
+    {
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(Modifier.WeightedNormal { weight: 50u32, threshold: 0.01f32, mode: 0u32 })
+        evo_check_eval_case(dir, "weighted_m0_w50", weighted_mesh, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-4f32)?
+    }
+    {
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(Modifier.WeightedNormal { weight: 100u32, threshold: 0.01f32, mode: 0u32 })
+        evo_check_eval_case(dir, "weighted_m0_w100", weighted_mesh, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-4f32)?
+    }
+    {
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(Modifier.WeightedNormal { weight: 50u32, threshold: 0.01f32, mode: 1u32 })
+        evo_check_eval_case(dir, "weighted_m1_w50", weighted_mesh, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-4f32)?
+    }
+    {
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(Modifier.WeightedNormal { weight: 75u32, threshold: 0.01f32, mode: 2u32 })
+        evo_check_eval_case(dir, "weighted_m2_w75", weighted_mesh, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-4f32)?
+    }
+    {
+        let pos = Vec.with_capacity<[f32; 3]>(12u64)
+        pos.push([0.0f32, 0.0f32, 0.0f32])
+        pos.push([1.0f32, 0.0f32, 0.0f32])
+        pos.push([1.0f32, 1.0f32, 0.1f32])
+        pos.push([0.0f32, 1.0f32, 0.2f32])
+        pos.push([2.0f32, 0.0f32, 0.0f32])
+        pos.push([3.2f32, 0.1f32, 0.2f32])
+        pos.push([2.5f32, 1.1f32, 0.0f32])
+        pos.push([4.0f32, 0.0f32, 0.0f32])
+        pos.push([5.0f32, 0.1f32, 0.0f32])
+        pos.push([5.4f32, 0.9f32, 0.1f32])
+        pos.push([4.7f32, 1.4f32, 0.0f32])
+        pos.push([3.8f32, 0.8f32, -0.1f32])
+        let faces = Vec.with_capacity<Vec<u32>>(3u64)
+        faces.push(evo_face4(0u32, 1u32, 2u32, 3u32))
+        faces.push(evo_face3(4u32, 5u32, 6u32))
+        faces.push(evo_face5(7u32, 8u32, 9u32, 10u32, 11u32))
+        let mesh = evo_make_mesh(pos, faces, Vec.new<[u32; 2]>())
+        let kci = 0u64
+        while kci < 2u64 {
+            let kc = kci == 1u64
+            let limi = 0u64
+            while limi < 2u64 {
+                let lim = limi == 1u64
+                let name = "subdiv_open_l2_kc${evo_bool_u32(kc)}_lim${evo_bool_u32(lim)}"
+                let stack = Vec.with_capacity<Modifier>(1u64)
+                stack.push(Modifier.Subsurf { levels: 2u32, keep_corners: kc, limit: lim })
+                evo_check_eval_case(dir, name, mesh, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-5f32)?
+                limi = limi + 1u64
+            }
+            kci = kci + 1u64
+        }
+    }
+    {
+        let pos = Vec.with_capacity<[f32; 3]>(8u64)
+        pos.push([-1.0f32, -1.0f32, -1.0f32])
+        pos.push([1.0f32, -1.0f32, -1.0f32])
+        pos.push([1.0f32, 1.0f32, -1.0f32])
+        pos.push([-1.0f32, 1.0f32, -1.0f32])
+        pos.push([-1.0f32, -1.0f32, 1.0f32])
+        pos.push([1.0f32, -1.0f32, 1.0f32])
+        pos.push([1.0f32, 1.0f32, 1.0f32])
+        pos.push([-1.0f32, 1.0f32, 1.0f32])
+        let faces = Vec.with_capacity<Vec<u32>>(6u64)
+        faces.push(evo_face4(0u32, 1u32, 2u32, 3u32))
+        faces.push(evo_face4(4u32, 7u32, 6u32, 5u32))
+        faces.push(evo_face4(0u32, 4u32, 5u32, 1u32))
+        faces.push(evo_face4(1u32, 5u32, 6u32, 2u32))
+        faces.push(evo_face4(2u32, 6u32, 7u32, 3u32))
+        faces.push(evo_face4(3u32, 7u32, 4u32, 0u32))
+        let mesh = evo_make_mesh(pos, faces, Vec.new<[u32; 2]>())
+        let l = 1u32
+        while l <= 3u32 {
+            let limi = 0u64
+            while limi < 2u64 {
+                let lim = limi == 1u64
+                let name = "subdiv_cube_l${l}_lim${evo_bool_u32(lim)}"
+                let stack = Vec.with_capacity<Modifier>(1u64)
+                stack.push(Modifier.Subsurf { levels: l, keep_corners: false, limit: lim })
+                evo_check_eval_case(dir, name, mesh, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-5f32)?
+                limi = limi + 1u64
+            }
+            l = l + 1u32
+        }
+    }
+    {
+        let pos = Vec.with_capacity<[f32; 3]>(6u64)
+        pos.push([0.0f32, 0.0f32, 0.0f32])
+        pos.push([1.0f32, 0.0f32, 0.0f32])
+        pos.push([1.0f32, 1.0f32, 0.0f32])
+        pos.push([0.0f32, 1.0f32, 0.0f32])
+        pos.push([2.0f32, 0.0f32, 0.0f32])
+        pos.push([3.0f32, 1.0f32, 0.0f32])
+        let faces = Vec.with_capacity<Vec<u32>>(1u64)
+        faces.push(evo_face4(0u32, 1u32, 2u32, 3u32))
+        let loose = Vec.with_capacity<[u32; 2]>(1u64)
+        loose.push([4u32, 5u32])
+        let mesh = evo_make_mesh(pos, faces, loose)
+        let stack = Vec.with_capacity<Modifier>(1u64)
+        stack.push(Modifier.Subsurf { levels: 2u32, keep_corners: false, limit: false })
+        evo_check_eval_case(dir, "subdiv_loose_l2", mesh, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-5f32)?
+    }
+    {
+        let pos = Vec.with_capacity<[f32; 3]>(4u64)
+        pos.push([0.0f32, 0.0f32, 0.0f32])
+        pos.push([1.0f32, 0.0f32, 0.0f32])
+        pos.push([1.0f32, 1.0f32, 0.0f32])
+        pos.push([0.0f32, 1.0f32, 0.0f32])
+        let faces = Vec.with_capacity<Vec<u32>>(1u64)
+        faces.push(evo_face4(0u32, 1u32, 2u32, 3u32))
+        let mesh = evo_make_mesh(pos, faces, Vec.new<[u32; 2]>())
+        let l = 4u32
+        while l <= 5u32 {
+            let name = "subdiv_quad_l${l}"
+            let stack = Vec.with_capacity<Modifier>(1u64)
+            stack.push(Modifier.Subsurf { levels: l, keep_corners: false, limit: false })
+            evo_check_eval_case(dir, name, mesh, stack, 1u64, DEFAULT_BUDGET, Option.None, 1e-5f32)?
+            l = l + 1u32
+        }
+    }
+    {
+        let pos = Vec.with_capacity<[f32; 3]>(4u64)
+        pos.push([-1.0f32, -1.0f32, 0.0f32])
+        pos.push([1.0f32, -1.0f32, 0.0f32])
+        pos.push([1.0f32, 1.0f32, 0.0f32])
+        pos.push([-1.0f32, 1.0f32, 0.0f32])
+        let faces = Vec.with_capacity<Vec<u32>>(1u64)
+        faces.push(evo_face4(0u32, 1u32, 2u32, 3u32))
+        let edges = Vec.with_capacity<[u32; 2]>(4u64)
+        edges.push([0u32, 1u32])
+        edges.push([1u32, 2u32])
+        edges.push([2u32, 3u32])
+        edges.push([3u32, 0u32])
+        let mesh = Mesh { positions: move pos, faces: move faces, edges: move edges }
+        let stack = Vec.with_capacity<Modifier>(9u64)
+        stack.push(evo_hw_arm(false))
+        stack.push(evo_hw_arm(true))
+        stack.push(Modifier.Displace { axis: Option.Some([0.0f32, 0.0f32, 1.0f32]), distance: 0.1f32 })
+        stack.push(Modifier.Smooth { factor: 0.3f32, iterations: 2u32, axes: [true, true, true], corrective: true, only_smooth: false })
+        stack.push(Modifier.Subsurf { levels: 2u32, keep_corners: true, limit: false })
+        let tris = Vec.with_capacity<[[f32; 3]; 3]>(1u64)
+        tris.push([[-5.0f32, -5.0f32, 1.0f32], [5.0f32, -5.0f32, 1.0f32], [0.0f32, 5.0f32, 1.0f32]])
+        stack.push(Modifier.Shrinkwrap { triangles: tris, offset: 0.0f32 })
+        stack.push(Modifier.Smooth { factor: 0.25f32, iterations: 2u32, axes: [true, true, true], corrective: false, only_smooth: false })
+        stack.push(Modifier.Displace { axis: Option.None, distance: 0.125f32 })
+        stack.push(Modifier.WeightedNormal { weight: 50u32, threshold: 0.01f32, mode: 2u32 })
+        evo_check_eval_case(dir, "hardware_stack", mesh, stack, 2u64, DEFAULT_BUDGET, Option.None, 1e-4f32)?
+        evo_check_eval_case(dir, "hardware_stack_f1", mesh, stack, 2u64, DEFAULT_BUDGET, Option.Some(1u32), 1e-4f32)?
+    }
+}
+
+priv fn evo_hw_arm(preserve: bool) -> Modifier {
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(4u64)
+    weights.push(evo_w1(0u32, 1.0f32))
+    weights.push(evo_w1(0u32, 1.0f32))
+    weights.push(evo_w1(0u32, 1.0f32))
+    weights.push(evo_w1(0u32, 1.0f32))
+    let poses = Vec.with_capacity<Vec<Mat4>>(2u64)
+    let f0 = Vec.with_capacity<Mat4>(1u64)
+    f0.push(Mat4.IDENTITY)
+    poses.push(move f0)
+    let f1 = Vec.with_capacity<Mat4>(1u64)
+    f1.push(Mat4.from_rotation_z(0.3f32))
+    poses.push(move f1)
+    let rig = Vec.new<Mat4>()
+    Modifier.Armature { weights: move weights, poses: move poses, rig_to_mesh: move rig, preserve_volume: preserve }
+}
+
+priv fn evo_check_summary_all(dir: str) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let quad = {
+        let pos = Vec.with_capacity<[f32; 3]>(4u64)
+        pos.push([0.0f32, 0.0f32, 0.0f32])
+        pos.push([1.2f32, 0.1f32, 0.2f32])
+        pos.push([1.1f32, 1.3f32, -0.15f32])
+        pos.push([-0.1f32, 0.9f32, 0.3f32])
+        let faces = Vec.with_capacity<Vec<u32>>(1u64)
+        faces.push(evo_face4(0u32, 1u32, 2u32, 3u32))
+        evo_make_mesh(pos, faces, Vec.new<[u32; 2]>())
+    }
+    let l = 6u32
+    while l <= 11u32 {
+        let name = "subdiv_summary_l${l}"
+        evo_check_summary_case(dir, name, quad, l, false, false)?
+        let name2 = "subdiv_summary_l${l}_kc1_lim0"
+        evo_check_summary_case(dir, name2, quad, l, true, false)?
+        l = l + 1u32
+    }
+    let l1 = 6u32
+    while l1 <= 8u32 {
+        let kci = 0u64
+        while kci < 2u64 {
+            let kc = kci == 1u64
+            let name = "subdiv_summary_l${l1}_kc${evo_bool_u32(kc)}_lim1"
+            evo_check_summary_case(dir, name, quad, l1, kc, true)?
+            kci = kci + 1u64
+        }
+        l1 = l1 + 1u32
+    }
+    let tri = {
+        let pos = Vec.with_capacity<[f32; 3]>(3u64)
+        pos.push([0.0f32, 0.0f32, 0.0f32])
+        pos.push([1.3f32, 0.1f32, 0.2f32])
+        pos.push([-0.2f32, 0.9f32, 0.4f32])
+        let faces = Vec.with_capacity<Vec<u32>>(1u64)
+        faces.push(evo_face3(0u32, 1u32, 2u32))
+        evo_make_mesh(pos, faces, Vec.new<[u32; 2]>())
+    }
+    let pent = {
+        let pos = Vec.with_capacity<[f32; 3]>(5u64)
+        pos.push([0.0f32, 0.0f32, 0.0f32])
+        pos.push([1.1f32, 0.05f32, 0.1f32])
+        pos.push([1.4f32, 0.9f32, -0.1f32])
+        pos.push([0.6f32, 1.5f32, 0.2f32])
+        pos.push([-0.3f32, 0.8f32, 0.05f32])
+        let faces = Vec.with_capacity<Vec<u32>>(1u64)
+        faces.push(evo_face5(0u32, 1u32, 2u32, 3u32, 4u32))
+        evo_make_mesh(pos, faces, Vec.new<[u32; 2]>())
+    }
+    let kci2 = 0u64
+    while kci2 < 2u64 {
+        let kc = kci2 == 1u64
+        let limi = 0u64
+        while limi < 2u64 {
+            let lim = limi == 1u64
+            let name = "subdiv_summary_tri_l6_kc${evo_bool_u32(kc)}_lim${evo_bool_u32(lim)}"
+            evo_check_summary_case(dir, name, tri, 6u32, kc, lim)?
+            limi = limi + 1u64
+        }
+        kci2 = kci2 + 1u64
+    }
+    let kci3 = 0u64
+    while kci3 < 2u64 {
+        let kc = kci3 == 1u64
+        let limi = 0u64
+        while limi < 2u64 {
+            let lim = limi == 1u64
+            let name = "subdiv_summary_pent_l6_kc${evo_bool_u32(kc)}_lim${evo_bool_u32(lim)}"
+            evo_check_summary_case(dir, name, pent, 6u32, kc, lim)?
+            limi = limi + 1u64
+        }
+        kci3 = kci3 + 1u64
+    }
+}
+
+priv fn evo_check_overlap_all(dir: str) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    evo_check_overlap_case(mut runner, mut cache, dir, "overlap_70", evo_sample_bounds(70u64, 7u64))?
+    evo_check_overlap_case(mut runner, mut cache, dir, "overlap_256", evo_sample_bounds(256u64, 11u64))?
+    evo_check_overlap_case(mut runner, mut cache, dir, "overlap_513", evo_hw513_bounds())?
+    evo_check_overlap_case(mut runner, mut cache, dir, "overlap_4096", evo_sample_bounds(4096u64, 17u64))?
+}
+
+priv fn evo_check_target_all(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    evo_check_target_space(dir)?
+}
+
+priv fn evo_check_resident_all(dir: str) needs { std.sys.Fs, graphics.gpu.Gpu } fails { std.sys.IoError, Error } {
+    let mesh = evo_make_mesh(
+        {
+            let p = Vec.with_capacity<[f32; 3]>(3u64)
+            p.push([50.001f32, 0.25f32, 0.001f32])
+            p.push([50.0f32, 0.25f32, -0.25f32])
+            p.push([3.0f32, 4.0f32, 0.0f32])
+            p
+        },
+        {
+            let f = Vec.with_capacity<Vec<u32>>(1u64)
+            f.push(evo_face3(0u32, 1u32, 2u32))
+            f
+        },
+        Vec.new<[u32; 2]>()
+    )
+    let empty_stack = Vec.new<Modifier>()
+    let stack = Vec.with_capacity<Modifier>(2u64)
+    let tris = Vec.with_capacity<[[f32; 3]; 3]>(1u64)
+    tris.push([[0.0f32, 0.0f32, 0.0f32], [16.0f32, 0.0f32, 0.0f32], [0.0f32, 16.0f32, 0.0f32]])
+    stack.push(Modifier.Shrinkwrap { triangles: tris, offset: 0.1f32 })
+    let weights = Vec.with_capacity<Vec<(u32, f32)>>(3u64)
+    weights.push(evo_w1(0u32, 1.0f32))
+    weights.push(evo_w1(0u32, 1.0f32))
+    weights.push(evo_w1(0u32, 1.0f32))
+    let poses = Vec.with_capacity<Vec<Mat4>>(1u64)
+    let pose0 = Vec.with_capacity<Mat4>(1u64)
+    pose0.push(Mat4.IDENTITY)
+    poses.push(move pose0)
+    let rig = Vec.with_capacity<Mat4>(1u64)
+    rig.push(Mat4.IDENTITY)
+    stack.push(Modifier.Armature { weights: move weights, poses: move poses, rig_to_mesh: move rig, preserve_volume: true })
+    evo_check_resident(dir, mesh, mesh, empty_stack, stack)?
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "oracle eval goldens (Metal)" {
+    provide { std.sys.Host } {
+        match evo_oracle_dir() {
+            .Some(dir) => {
+                let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+                if ok {
+                    provide { graphics.gpu_runtime.Metal } {
+                        evo_check_eval_all(dir)?
+                    }
+                } else {
+                    assert !evo_require_oracle()
+                }
+            }
+            .None => {
+                assert !evo_require_oracle()
+            }
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "oracle subdiv summary goldens (Metal)" {
+    provide { std.sys.Host } {
+        match evo_oracle_dir() {
+            .Some(dir) => {
+                let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+                if ok {
+                    provide { graphics.gpu_runtime.Metal } {
+                        evo_check_summary_all(dir)?
+                    }
+                } else {
+                    assert !evo_require_oracle()
+                }
+            }
+            .None => {
+                assert !evo_require_oracle()
+            }
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "oracle overlap goldens (Metal)" {
+    provide { std.sys.Host } {
+        match evo_oracle_dir() {
+            .Some(dir) => {
+                let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+                if ok {
+                    provide { graphics.gpu_runtime.Metal } {
+                        evo_check_overlap_all(dir)?
+                    }
+                } else {
+                    assert !evo_require_oracle()
+                }
+            }
+            .None => {
+                assert !evo_require_oracle()
+            }
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "oracle target space goldens (Metal)" {
+    provide { std.sys.Host } {
+        match evo_oracle_dir() {
+            .Some(dir) => {
+                let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+                if ok {
+                    provide { graphics.gpu_runtime.Metal } {
+                        evo_check_target_all(dir)?
+                    }
+                } else {
+                    assert !evo_require_oracle()
+                }
+            }
+            .None => {
+                assert !evo_require_oracle()
+            }
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "oracle resident goldens (Metal)" {
+    provide { std.sys.Host } {
+        match evo_oracle_dir() {
+            .Some(dir) => {
+                let ok = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+                if ok {
+                    provide { graphics.gpu_runtime.Metal } {
+                        evo_check_resident_all(dir)?
+                    }
+                } else {
+                    assert !evo_require_oracle()
+                }
+            }
+            .None => {
+                assert !evo_require_oracle()
+            }
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "oracle eval goldens (Vulkan linux)" {
+    let require_oracle = provide { std.sys.SystemEnv } { evo_require_oracle() }
+    let oracle_dir = provide { std.sys.SystemEnv } { evo_oracle_dir() }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        assert !require_oracle
+        return
+    }
+    match oracle_dir {
+        .Some(dir) => {
+            provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv } {
+                    evo_check_eval_all(dir)?
+                }
+            }
+        }
+        .None => {
+            assert !require_oracle
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "oracle subdiv summary goldens (Vulkan linux)" {
+    let require_oracle = provide { std.sys.SystemEnv } { evo_require_oracle() }
+    let oracle_dir = provide { std.sys.SystemEnv } { evo_oracle_dir() }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        assert !require_oracle
+        return
+    }
+    match oracle_dir {
+        .Some(dir) => {
+            provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv } {
+                    evo_check_summary_all(dir)?
+                }
+            }
+        }
+        .None => {
+            assert !require_oracle
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "oracle overlap goldens (Vulkan linux)" {
+    let require_oracle = provide { std.sys.SystemEnv } { evo_require_oracle() }
+    let oracle_dir = provide { std.sys.SystemEnv } { evo_oracle_dir() }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        assert !require_oracle
+        return
+    }
+    match oracle_dir {
+        .Some(dir) => {
+            provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv } {
+                    evo_check_overlap_all(dir)?
+                }
+            }
+        }
+        .None => {
+            assert !require_oracle
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "oracle target space goldens (Vulkan linux)" {
+    let require_oracle = provide { std.sys.SystemEnv } { evo_require_oracle() }
+    let oracle_dir = provide { std.sys.SystemEnv } { evo_oracle_dir() }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        assert !require_oracle
+        return
+    }
+    match oracle_dir {
+        .Some(dir) => {
+            provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv } {
+                    evo_check_target_all(dir)?
+                }
+            }
+        }
+        .None => {
+            assert !require_oracle
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "oracle resident goldens (Vulkan linux)" {
+    let require_oracle = provide { std.sys.SystemEnv } { evo_require_oracle() }
+    let oracle_dir = provide { std.sys.SystemEnv } { evo_oracle_dir() }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        assert !require_oracle
+        return
+    }
+    match oracle_dir {
+        .Some(dir) => {
+            provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv } {
+                    evo_check_resident_all(dir)?
+                }
+            }
+        }
+        .None => {
+            assert !require_oracle
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "oracle eval goldens (Vulkan windows)" {
+    let require_oracle = provide { std.sys.SystemEnv } { evo_require_oracle() }
+    let oracle_dir = provide { std.sys.SystemEnv } { evo_oracle_dir() }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        assert !require_oracle
+        return
+    }
+    match oracle_dir {
+        .Some(dir) => {
+            provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv } {
+                    evo_check_eval_all(dir)?
+                }
+            }
+        }
+        .None => {
+            assert !require_oracle
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "oracle subdiv summary goldens (Vulkan windows)" {
+    let require_oracle = provide { std.sys.SystemEnv } { evo_require_oracle() }
+    let oracle_dir = provide { std.sys.SystemEnv } { evo_oracle_dir() }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        assert !require_oracle
+        return
+    }
+    match oracle_dir {
+        .Some(dir) => {
+            provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv } {
+                    evo_check_summary_all(dir)?
+                }
+            }
+        }
+        .None => {
+            assert !require_oracle
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "oracle overlap goldens (Vulkan windows)" {
+    let require_oracle = provide { std.sys.SystemEnv } { evo_require_oracle() }
+    let oracle_dir = provide { std.sys.SystemEnv } { evo_oracle_dir() }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        assert !require_oracle
+        return
+    }
+    match oracle_dir {
+        .Some(dir) => {
+            provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv } {
+                    evo_check_overlap_all(dir)?
+                }
+            }
+        }
+        .None => {
+            assert !require_oracle
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "oracle target space goldens (Vulkan windows)" {
+    let require_oracle = provide { std.sys.SystemEnv } { evo_require_oracle() }
+    let oracle_dir = provide { std.sys.SystemEnv } { evo_oracle_dir() }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        assert !require_oracle
+        return
+    }
+    match oracle_dir {
+        .Some(dir) => {
+            provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv } {
+                    evo_check_target_all(dir)?
+                }
+            }
+        }
+        .None => {
+            assert !require_oracle
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "oracle resident goldens (Vulkan windows)" {
+    let require_oracle = provide { std.sys.SystemEnv } { evo_require_oracle() }
+    let oracle_dir = provide { std.sys.SystemEnv } { evo_oracle_dir() }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+    }
+    if !ok {
+        assert !require_oracle
+        return
+    }
+    match oracle_dir {
+        .Some(dir) => {
+            provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                provide { graphics.gpu_runtime.Vulkan, std.sys.SystemFs, std.sys.SystemEnv } {
+                    evo_check_resident_all(dir)?
+                }
+            }
+        }
+        .None => {
+            assert !require_oracle
+        }
+    }
+}

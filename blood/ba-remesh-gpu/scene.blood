@@ -1,0 +1,1394 @@
+namespace ba_remesh_gpu
+
+// CPU-side remesh scene: stackless-preorder BVHs, sparse 8^3 brick coverage,
+// algebraic boundary fans, nearest-point queries, attribute transfer, and
+// sampled Chamfer distance. Grid coordinates are (world - origin) / pitch.
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Key3 {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+@derive(Copy, Eq)
+priv struct ScV3 {
+    priv x: f32
+    priv y: f32
+    priv z: f32
+}
+
+@derive(Copy, Eq)
+priv struct ScV2 {
+    priv x: f32
+    priv y: f32
+}
+
+@derive(Copy)
+priv struct ScTri {
+    priv a: ScV3
+    priv face: u32
+    priv b: ScV3
+    priv source: u32
+    priv c: ScV3
+    priv pad: u32
+}
+
+@derive(Copy)
+priv struct ScNode {
+    priv lo: ScV3
+    priv index: u32
+    priv hi: ScV3
+    priv count: u32
+}
+
+@derive(Copy)
+priv struct ScSample {
+    priv source: u32
+    priv has_tex: bool
+    priv tex: ScV2
+}
+
+@derive(Copy, Eq, Ord)
+priv struct ScEdgeKey {
+    priv u: u32
+    priv v: u32
+    priv dir: u32
+}
+
+@derive(Copy, Eq)
+priv struct ScEdgePair {
+    priv u: u32
+    priv v: u32
+}
+
+pub struct Scene {
+    pub origin: [f32; 3]
+    pub pitch: f32
+    pub nodes: Vec<u32>
+    pub triangles: Vec<u32>
+    pub bricks: Vec<Key3>
+    pub split: u32
+    pub node_count: u32
+    pub caps: [u32; 3]
+}
+
+// ---------------------------------------------------------------------------
+// Private scalar and vector helpers (matching glam operation order)
+// ---------------------------------------------------------------------------
+
+priv fn sc_v3(x: f32, y: f32, z: f32) -> ScV3 {
+    ScV3 { x: x, y: y, z: z }
+}
+
+priv fn sc_v3_from(a: [f32; 3]) -> ScV3 {
+    ScV3 { x: a[0], y: a[1], z: a[2] }
+}
+
+priv fn sc_v3_to(a: ScV3) -> [f32; 3] {
+    [a.x, a.y, a.z]
+}
+
+priv fn sc_v3_add(a: ScV3, b: ScV3) -> ScV3 {
+    ScV3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+priv fn sc_v3_sub(a: ScV3, b: ScV3) -> ScV3 {
+    ScV3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn sc_v3_scale(a: ScV3, s: f32) -> ScV3 {
+    ScV3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+priv fn sc_v3_div(a: ScV3, s: f32) -> ScV3 {
+    ScV3 { x: a.x / s, y: a.y / s, z: a.z / s }
+}
+
+priv fn sc_v3_abs(a: ScV3) -> ScV3 {
+    ScV3 { x: std.f32.abs(a.x), y: std.f32.abs(a.y), z: std.f32.abs(a.z) }
+}
+
+priv fn sc_v3_dot(a: ScV3, b: ScV3) -> f32 {
+    (a.x * b.x) + (a.y * b.y) + (a.z * b.z)
+}
+
+priv fn sc_v3_cross(a: ScV3, b: ScV3) -> ScV3 {
+    ScV3 {
+        x: a.y * b.z - b.y * a.z,
+        y: a.z * b.x - b.z * a.x,
+        z: a.x * b.y - b.x * a.y,
+    }
+}
+
+priv fn sc_v3_len_sq(a: ScV3) -> f32 {
+    sc_v3_dot(a, a)
+}
+
+priv fn sc_v3_length(a: ScV3) -> f32 {
+    std.f32.sqrt(sc_v3_len_sq(a))
+}
+
+priv fn sc_v3_dist_sq(a: ScV3, b: ScV3) -> f32 {
+    sc_v3_len_sq(sc_v3_sub(a, b))
+}
+
+priv fn sc_v3_distance(a: ScV3, b: ScV3) -> f32 {
+    sc_v3_length(sc_v3_sub(a, b))
+}
+
+priv fn sc_f32_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn sc_f32_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn sc_v3_min(a: ScV3, b: ScV3) -> ScV3 {
+    ScV3 { x: sc_f32_min(a.x, b.x), y: sc_f32_min(a.y, b.y), z: sc_f32_min(a.z, b.z) }
+}
+
+priv fn sc_v3_max(a: ScV3, b: ScV3) -> ScV3 {
+    ScV3 { x: sc_f32_max(a.x, b.x), y: sc_f32_max(a.y, b.y), z: sc_f32_max(a.z, b.z) }
+}
+
+priv fn sc_v3_min_element(a: ScV3) -> f32 {
+    sc_f32_min(a.x, sc_f32_min(a.y, a.z))
+}
+
+priv fn sc_v3_max_element(a: ScV3) -> f32 {
+    sc_f32_max(a.x, sc_f32_max(a.y, a.z))
+}
+
+priv fn sc_v3_element_sum(a: ScV3) -> f32 {
+    a.x + a.y + a.z
+}
+
+priv fn sc_v3_max_position(a: ScV3) -> u64 {
+    let m = a.x
+    let index = 0u64
+    if a.y > m {
+        m = a.y
+        index = 1u64
+    }
+    if a.z > m {
+        index = 2u64
+    }
+    index
+}
+
+priv fn sc_v3_clamp(p: ScV3, lo: ScV3, hi: ScV3) -> ScV3 {
+    sc_v3_min(sc_v3_max(p, lo), hi)
+}
+
+priv fn sc_v3_lerp(a: ScV3, b: ScV3, s: f32) -> ScV3 {
+    let t = 1.0f32 - s
+    ScV3 {
+        x: a.x * t + b.x * s,
+        y: a.y * t + b.y * s,
+        z: a.z * t + b.z * s,
+    }
+}
+
+priv fn sc_v3_is_finite(a: ScV3) -> bool {
+    std.f32.is_finite(a.x) && std.f32.is_finite(a.y) && std.f32.is_finite(a.z)
+}
+
+priv fn sc_v2(x: f32, y: f32) -> ScV2 {
+    ScV2 { x: x, y: y }
+}
+
+priv fn sc_v2_from(a: [f32; 2]) -> ScV2 {
+    ScV2 { x: a[0], y: a[1] }
+}
+
+priv fn sc_v2_to(a: ScV2) -> [f32; 2] {
+    [a.x, a.y]
+}
+
+priv fn sc_v2_add(a: ScV2, b: ScV2) -> ScV2 {
+    ScV2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+priv fn sc_v2_sub(a: ScV2, b: ScV2) -> ScV2 {
+    ScV2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+priv fn sc_v2_len_sq(a: ScV2) -> f32 {
+    a.x * a.x + a.y * a.y
+}
+
+priv fn sc_v2_dist_sq(a: ScV2, b: ScV2) -> f32 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    dx * dx + dy * dy
+}
+
+priv fn sc_f32_total_key(v: f32) -> u32 {
+    let bits = std.f32.to_bits(v)
+    if (bits & 0x80000000u32) != 0u32 {
+        bits ^ 0xFFFFFFFFu32
+    } else {
+        bits ^ 0x80000000u32
+    }
+}
+
+priv fn sc_grid_point(mesh: Mesh, i: u32, origin: [f32; 3], voxel: f32) -> ScV3 {
+    let p = mesh.positions[i.to_u64()]
+    ScV3 {
+        x: (p[0] - origin[0]) / voxel,
+        y: (p[1] - origin[1]) / voxel,
+        z: (p[2] - origin[2]) / voxel,
+    }
+}
+
+priv fn sc_to_grid(v: [f32; 3], origin: [f32; 3], voxel: f32) -> ScV3 {
+    ScV3 {
+        x: (v[0] - origin[0]) / voxel,
+        y: (v[1] - origin[1]) / voxel,
+        z: (v[2] - origin[2]) / voxel,
+    }
+}
+
+priv fn sc_to_grid_f64(v: [f32; 3], origin: [f32; 3], voxel: f32) -> [f64; 3] {
+    [
+        (v[0].to_f64() - origin[0].to_f64()) / voxel.to_f64(),
+        (v[1].to_f64() - origin[1].to_f64()) / voxel.to_f64(),
+        (v[2].to_f64() - origin[2].to_f64()) / voxel.to_f64(),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Packed word layouts for the GPU extract kernel
+// ---------------------------------------------------------------------------
+
+// Node: lo.xyz, index, hi.xyz, count (8 u32 words).
+priv fn sc_push_node(mut nodes: Vec<u32>, lo: ScV3, index: u32, hi: ScV3, count: u32) -> u64 {
+    let w = nodes.len()
+    nodes.push(std.f32.to_bits(lo.x))
+    nodes.push(std.f32.to_bits(lo.y))
+    nodes.push(std.f32.to_bits(lo.z))
+    nodes.push(index)
+    nodes.push(std.f32.to_bits(hi.x))
+    nodes.push(std.f32.to_bits(hi.y))
+    nodes.push(std.f32.to_bits(hi.z))
+    nodes.push(count)
+    w
+}
+
+priv fn sc_node_at(nodes: Vec<u32>, i: u64) -> ScNode {
+    let w = i * 8u64
+    ScNode {
+        lo: ScV3 {
+            x: std.f32.from_bits(nodes[w]),
+            y: std.f32.from_bits(nodes[w + 1u64]),
+            z: std.f32.from_bits(nodes[w + 2u64]),
+        },
+        index: nodes[w + 3u64],
+        hi: ScV3 {
+            x: std.f32.from_bits(nodes[w + 4u64]),
+            y: std.f32.from_bits(nodes[w + 5u64]),
+            z: std.f32.from_bits(nodes[w + 6u64]),
+        },
+        count: nodes[w + 7u64],
+    }
+}
+
+// Tri: a.xyz, face, b.xyz, source, c.xyz, pad (12 u32 words).
+priv fn sc_push_tri_words(mut out: Vec<u32>, t: ScTri) {
+    out.push(std.f32.to_bits(t.a.x))
+    out.push(std.f32.to_bits(t.a.y))
+    out.push(std.f32.to_bits(t.a.z))
+    out.push(t.face)
+    out.push(std.f32.to_bits(t.b.x))
+    out.push(std.f32.to_bits(t.b.y))
+    out.push(std.f32.to_bits(t.b.z))
+    out.push(t.source)
+    out.push(std.f32.to_bits(t.c.x))
+    out.push(std.f32.to_bits(t.c.y))
+    out.push(std.f32.to_bits(t.c.z))
+    out.push(t.pad)
+}
+
+priv fn sc_tri_from_words(words: Vec<u32>, i: u64) -> ScTri {
+    let w = i * 12u64
+    ScTri {
+        a: ScV3 {
+            x: std.f32.from_bits(words[w]),
+            y: std.f32.from_bits(words[w + 1u64]),
+            z: std.f32.from_bits(words[w + 2u64]),
+        },
+        face: words[w + 3u64],
+        b: ScV3 {
+            x: std.f32.from_bits(words[w + 4u64]),
+            y: std.f32.from_bits(words[w + 5u64]),
+            z: std.f32.from_bits(words[w + 6u64]),
+        },
+        source: words[w + 7u64],
+        c: ScV3 {
+            x: std.f32.from_bits(words[w + 8u64]),
+            y: std.f32.from_bits(words[w + 9u64]),
+            z: std.f32.from_bits(words[w + 10u64]),
+        },
+        pad: words[w + 11u64],
+    }
+}
+
+priv fn sc_tri_points(t: ScTri) -> [ScV3; 3] {
+    [t.a, t.b, t.c]
+}
+
+priv fn sc_v3_weighted(a: ScV3, b: ScV3, c: ScV3, w: ScV3) -> ScV3 {
+    ScV3 {
+        x: (a.x * w.x + b.x * w.y) + c.x * w.z,
+        y: (a.y * w.x + b.y * w.y) + c.y * w.z,
+        z: (a.z * w.x + b.z * w.y) + c.z * w.z,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BVH construction (preorder, leaf <= 6, median split on longest axis)
+// ---------------------------------------------------------------------------
+
+priv fn sc_centroid_key(t: ScTri, axis: u64) -> u32 {
+    let s = if axis == 0u64 {
+        t.a.x + t.b.x + t.c.x
+    } else if axis == 1u64 {
+        t.a.y + t.b.y + t.c.y
+    } else {
+        t.a.z + t.b.z + t.c.z
+    }
+    sc_f32_total_key(s)
+}
+
+priv fn sc_heap_sift(mut tris: Vec<ScTri>, base: u64, root_in: u64, end: u64, axis: u64) {
+    let root = root_in
+    while root * 2u64 + 1u64 < end {
+        let left = root * 2u64 + 1u64
+        let child = left
+        if left + 1u64 < end {
+            let kl = sc_centroid_key(tris[base + left], axis)
+            let kr = sc_centroid_key(tris[base + left + 1u64], axis)
+            if kl < kr {
+                child = left + 1u64
+            }
+        }
+        let kp = sc_centroid_key(tris[base + root], axis)
+        let kc = sc_centroid_key(tris[base + child], axis)
+        if kp >= kc {
+            return
+        }
+        let tmp = tris[base + root]
+        tris[base + root] = tris[base + child]
+        tris[base + child] = tmp
+        root = child
+    }
+}
+
+priv fn sc_sort_range(mut tris: Vec<ScTri>, start: u64, end: u64, axis: u64) {
+    let n = end - start
+    if n <= 1u64 {
+        return
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        sc_heap_sift(mut tris, start, i, n, axis)
+    }
+    let e = n
+    while e > 1u64 {
+        e -= 1u64
+        let tmp = tris[start]
+        tris[start] = tris[start + e]
+        tris[start + e] = tmp
+        sc_heap_sift(mut tris, start, 0u64, e, axis)
+    }
+}
+
+priv fn sc_build(mut nodes: Vec<u32>, mut tris: Vec<ScTri>, start: u64, end: u64) -> () fails { Error } {
+    let node_count = nodes.len() / 8u64
+    if node_count >= 4294967295u64 {
+        fail err("mesh exceeds memory budget")
+    }
+    let lo = sc_v3(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let hi = sc_v3(std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+    let i = start
+    while i < end {
+        let t = tris[i]
+        lo = sc_v3_min(lo, t.a)
+        lo = sc_v3_min(lo, t.b)
+        lo = sc_v3_min(lo, t.c)
+        hi = sc_v3_max(hi, t.a)
+        hi = sc_v3_max(hi, t.b)
+        hi = sc_v3_max(hi, t.c)
+        i += 1u64
+    }
+    let w = sc_push_node(mut nodes, lo, start.to_u32(), hi, (end - start).to_u32())
+    if end - start > 6u64 {
+        let k = sc_v3_max_position(sc_v3_sub(hi, lo))
+        let mid = start + (end - start) / 2u64
+        sc_sort_range(mut tris, start, end, k)
+        sc_build(mut nodes, mut tris, start, mid)?
+        sc_build(mut nodes, mut tris, mid, end)?
+        let after = (nodes.len() / 8u64).to_u32()
+        nodes[w + 3u64] = after
+        nodes[w + 7u64] = 0u32
+    }
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// Boundary extraction, SAT brick coverage
+// ---------------------------------------------------------------------------
+
+priv fn sc_push_edge(mut edges: Vec<ScEdgeKey>, u: u32, v: u32) {
+    let lo = if u < v { u } else { v }
+    let hi = if u < v { v } else { u }
+    let dir = if u < v { 1u32 } else { 0u32 }
+    edges.push(ScEdgeKey { u: lo, v: hi, dir: dir })
+}
+
+priv fn sc_boundary(mesh: Mesh) -> Vec<ScEdgePair> {
+    let edges = Vec.with_capacity<ScEdgeKey>(mesh.triangles.len() * 3u64)
+    let i = 0u64
+    while i < mesh.triangles.len() {
+        let tri = mesh.triangles[i]
+        sc_push_edge(mut edges, tri[0], tri[1])
+        sc_push_edge(mut edges, tri[1], tri[2])
+        sc_push_edge(mut edges, tri[2], tri[0])
+        i += 1u64
+    }
+    edges.sort_unstable()
+    let result = Vec.new<ScEdgePair>()
+    let k = 0u64
+    while k < edges.len() {
+        let e = edges[k]
+        if k + 1u64 < edges.len() {
+            let n = edges[k + 1u64]
+            if n.u == e.u && n.v == e.v && n.dir == (1u32 - e.dir) {
+                k += 2u64
+                continue
+            }
+        }
+        if e.dir == 1u32 {
+            result.push(ScEdgePair { u: e.v, v: e.u })
+        } else {
+            result.push(ScEdgePair { u: e.u, v: e.v })
+        }
+        k += 1u64
+    }
+    result
+}
+
+priv fn sc_separates(a: ScV3, b: ScV3, c: ScV3, axis: ScV3, margin: f32) -> bool {
+    let r = (4.0f32 + margin) * sc_v3_element_sum(sc_v3_abs(axis))
+    let sa = sc_v3_dot(a, axis)
+    let sb = sc_v3_dot(b, axis)
+    let sc = sc_v3_dot(c, axis)
+    let mn = sc_f32_min(sa, sc_f32_min(sb, sc))
+    let mx = sc_f32_max(sa, sc_f32_max(sb, sc))
+    mn > r || mx < -r
+}
+
+priv fn sc_touches(p: [ScV3; 3], center: ScV3, margin: f32) -> bool {
+    let a = sc_v3_sub(p[0], center)
+    let b = sc_v3_sub(p[1], center)
+    let c = sc_v3_sub(p[2], center)
+    let normal = sc_v3_cross(sc_v3_sub(b, a), sc_v3_sub(c, a))
+    if sc_separates(a, b, c, normal, margin) {
+        return false
+    }
+    let e0 = sc_v3_sub(b, a)
+    let e1 = sc_v3_sub(c, b)
+    let e2 = sc_v3_sub(a, c)
+    let ax = sc_v3(1.0f32, 0.0f32, 0.0f32)
+    let ay = sc_v3(0.0f32, 1.0f32, 0.0f32)
+    let az = sc_v3(0.0f32, 0.0f32, 1.0f32)
+    if sc_separates(a, b, c, sc_v3_cross(e0, ax), margin)
+        || sc_separates(a, b, c, sc_v3_cross(e0, ay), margin)
+        || sc_separates(a, b, c, sc_v3_cross(e0, az), margin)
+        || sc_separates(a, b, c, sc_v3_cross(e1, ax), margin)
+        || sc_separates(a, b, c, sc_v3_cross(e1, ay), margin)
+        || sc_separates(a, b, c, sc_v3_cross(e1, az), margin)
+        || sc_separates(a, b, c, sc_v3_cross(e2, ax), margin)
+        || sc_separates(a, b, c, sc_v3_cross(e2, ay), margin)
+        || sc_separates(a, b, c, sc_v3_cross(e2, az), margin) {
+        return false
+    }
+    true
+}
+
+priv fn sc_floor_key(x: f32, margin: f32) -> i32 fails { Error } {
+    let f = std.f32.floor((x - margin) / 8.0f32)
+    // Brick keys scale by 8 and add a 0..7 cell offset, so |key| must stay
+    // below 2^28 for key * 8 and key * 8 + 7 to remain i32-representable.
+    if !std.f32.is_finite(f) || f.to_f64() < -268435456.0f64 || f.to_f64() >= 268435456.0f64 {
+        fail err("grid out of range")
+    }
+    f.to_i32()
+}
+
+priv fn sc_floor_key_hi(x: f32, margin: f32) -> i32 fails { Error } {
+    let f = std.f32.floor((x + margin) / 8.0f32)
+    if !std.f32.is_finite(f) || f.to_f64() < -268435456.0f64 || f.to_f64() >= 268435456.0f64 {
+        fail err("grid out of range")
+    }
+    f.to_i32()
+}
+
+priv fn sc_key_center(key: Key3) -> ScV3 fails { Error } {
+    let cx = key.x.to_i64() * 8i64 + 4i64
+    let cy = key.y.to_i64() * 8i64 + 4i64
+    let cz = key.z.to_i64() * 8i64 + 4i64
+    if cx < -2147483648i64 || cx > 2147483647i64
+        || cy < -2147483648i64 || cy > 2147483647i64
+        || cz < -2147483648i64 || cz > 2147483647i64 {
+        fail err("grid out of range")
+    }
+    sc_v3(cx.to_i32().to_f32(), cy.to_i32().to_f32(), cz.to_i32().to_f32())
+}
+
+priv fn sc_cover(p: [ScV3; 3], margin: f32, mut keys: Set<Key3>, cap: u64) -> () fails { Error } {
+    let a = p[0]
+    let b = p[1]
+    let c = p[2]
+    let mn = sc_v3_min(sc_v3_min(a, b), c)
+    let mx = sc_v3_max(sc_v3_max(a, b), c)
+    let lo_x = sc_floor_key(mn.x, margin)?
+    let lo_y = sc_floor_key(mn.y, margin)?
+    let lo_z = sc_floor_key(mn.z, margin)?
+    let hi_x = sc_floor_key_hi(mx.x, margin)?
+    let hi_y = sc_floor_key_hi(mx.y, margin)?
+    let hi_z = sc_floor_key_hi(mx.z, margin)?
+
+    let span_x = hi_x.to_i64() - lo_x.to_i64()
+    let span_y = hi_y.to_i64() - lo_y.to_i64()
+    let span_z = hi_z.to_i64() - lo_z.to_i64()
+    let span = span_x
+    if span_y > span {
+        span = span_y
+    }
+    if span_z > span {
+        span = span_z
+    }
+    let extent = sc_v3_max_element(sc_v3_sub(mx, mn))
+    let nx = (hi_x.to_i64() - lo_x.to_i64() + 1i64).to_f64()
+    let ny = (hi_y.to_i64() - lo_y.to_i64() + 1i64).to_f64()
+    let nz = (hi_z.to_i64() - lo_z.to_i64() + 1i64).to_f64()
+    let volume = nx * ny * nz
+    // Every brick in the margin halo around a single point is touched by that
+    // point, so this halo brick count is a real lower bound on unique bricks.
+    let halo_r = std.f32.floor(margin / 8.0f32).to_f64()
+    let halo_side = 2.0f64 * halo_r + 1.0f64
+    let halo_bricks = halo_side * halo_side * halo_side
+    if halo_bricks > cap.to_f64() {
+        fail err("brick budget exceeded")
+    }
+    let split = (span > 4i64 && extent > 16.0f32) || (volume > cap.to_f64() && extent > 1.0f32)
+    if split {
+        let d0 = sc_v3_dist_sq(a, b)
+        let d1 = sc_v3_dist_sq(b, c)
+        let d2 = sc_v3_dist_sq(c, a)
+        let best = 0u64
+        let best_len = d0
+        if d1 > best_len {
+            best_len = d1
+            best = 1u64
+        }
+        if d2 > best_len {
+            best = 2u64
+        }
+        let v0 = p[best]
+        let v1 = p[(best + 1u64) % 3u64]
+        let v2 = p[(best + 2u64) % 3u64]
+        let mid = sc_v3_scale(sc_v3_add(v0, v1), 0.5f32)
+        let stalled = (mid.x == v0.x && mid.y == v0.y && mid.z == v0.z)
+            || (mid.x == v1.x && mid.y == v1.y && mid.z == v1.z)
+        if !stalled {
+            sc_cover([v0, mid, v2], margin, mut keys, cap)?
+            return sc_cover([mid, v1, v2], margin, mut keys, cap)?
+        }
+    }
+
+    let z = lo_z.to_i64()
+    while z <= hi_z.to_i64() {
+        let y = lo_y.to_i64()
+        while y <= hi_y.to_i64() {
+            let x = lo_x.to_i64()
+            while x <= hi_x.to_i64() {
+                let key = Key3 { x: x.to_i32(), y: y.to_i32(), z: z.to_i32() }
+                if !keys.contains(key) {
+                    let center = sc_key_center(key)?
+                    if sc_touches(p, center, margin) {
+                        keys.insert(key)
+                    }
+                }
+                if keys.len() > cap {
+                    fail err("brick budget exceeded")
+                }
+                x += 1i64
+            }
+            y += 1i64
+        }
+        z += 1i64
+    }
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// Mesh ingestion into BVH, triangles, fans and brick set
+// ---------------------------------------------------------------------------
+
+priv fn sc_point_in_grid(p: ScV3, margin: f32) -> bool {
+    if !sc_v3_is_finite(p) {
+        return false
+    }
+    let max_abs = sc_v3_max_element(sc_v3_abs(p))
+    // IEEE-754 single precision has ULP 1.0 at 2^24, so adjacent integer
+    // voxel coordinates stop being distinguishable there.
+    if !(max_abs < 16777216.0f32) {
+        return false
+    }
+    // Brick keys, their x8 scaling, and halo arithmetic must stay i32-representable.
+    max_abs.to_f64() + margin.to_f64() + 16.0f64 < std.i32.MAX.to_f64() - 16.0f64
+}
+
+priv fn sc_process_mesh(
+    mesh: Mesh,
+    j: u32,
+    origin: [f32; 3],
+    voxel: f32,
+    radius: f32,
+    cap: u64,
+    mut nodes: Vec<u32>,
+    mut tris: Vec<ScTri>,
+    mut fan: Vec<ScTri>,
+    mut keys: Set<Key3>,
+) -> () fails { Error } {
+    let boundary = sc_boundary(mesh)
+    if !boundary.is_empty() {
+        let sum = sc_v3(0.0f32, 0.0f32, 0.0f32)
+        let bi = 0u64
+        while bi < boundary.len() {
+            let u = boundary[bi].u
+            sum = sc_v3_add(sum, sc_grid_point(mesh, u, origin, voxel))
+            bi += 1u64
+        }
+        let anchor = sc_v3_div(sum, boundary.len().to_f32())
+        let gap = sc_v3(0.0f32, 0.0f32, 0.0f32)
+        let ei = 0u64
+        while ei < boundary.len() {
+            let u = boundary[ei].u
+            let v = boundary[ei].v
+            let a = sc_grid_point(mesh, u, origin, voxel)
+            let b = sc_grid_point(mesh, v, origin, voxel)
+            gap = sc_v3_add(gap, sc_v3_cross(sc_v3_sub(a, anchor), sc_v3_sub(b, anchor)))
+            fan.push(ScTri { a: a, face: 0u32, b: b, source: j, c: anchor, pad: 0u32 })
+            ei += 1u64
+        }
+        let gap_len = sc_v3_length(gap)
+        if !(gap_len <= 2.0f32) {
+            fail err("open surface exceeds a voxel of missing area")
+        }
+    }
+    let base = tris.len()
+    let margin = 0.01f32 + radius * 0.25f32
+    let face = 0u64
+    while face < mesh.triangles.len() {
+        let tri = mesh.triangles[face]
+        let a = sc_grid_point(mesh, tri[0], origin, voxel)
+        let b = sc_grid_point(mesh, tri[1], origin, voxel)
+        let c = sc_grid_point(mesh, tri[2], origin, voxel)
+        if !sc_point_in_grid(a, margin) || !sc_point_in_grid(b, margin) || !sc_point_in_grid(c, margin) {
+            fail err("grid out of range")
+        }
+        let normal = sc_v3_cross(sc_v3_sub(b, a), sc_v3_sub(c, a))
+        let l2 = sc_v3_len_sq(normal)
+        if !(l2 >= std.f32.MIN_POSITIVE) {
+            fail err("triangle below grid precision")
+        }
+        sc_cover([a, b, c], margin, mut keys, cap)?
+        tris.push(ScTri { a: a, face: face.to_u32(), b: b, source: j, c: c, pad: 0u32 })
+        face += 1u64
+    }
+    sc_build(mut nodes, mut tris, base, tris.len())?
+    ()
+}
+
+priv fn sc_scale8(v: i32) -> i32 fails { Error } {
+    let p = v.to_i64() * 8i64
+    if p < -2147483648i64 || p > 2147483647i64 {
+        fail err("grid out of range")
+    }
+    p.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// Scene construction
+// ---------------------------------------------------------------------------
+
+pub fn Scene.new(
+    a: Mesh,
+    b: Option<Mesh>,
+    op: u32,
+    s: Settings,
+    offset: [f32; 3],
+) -> Scene fails { Error } {
+    if !(std.f32.is_finite(s.voxel_size) && s.voxel_size > 0.0f32) {
+        fail err("invalid voxel size")
+    }
+    if !(std.f32.is_finite(s.smooth_radius) && s.smooth_radius >= 0.0f32) {
+        fail err("invalid radius")
+    }
+    let has_b = false
+    let b_tris = 0u64
+    if b is .Some(mb) {
+        has_b = true
+        b_tris = mb.triangles.len()
+    }
+    let a_tris = a.triangles.len()
+    let n = a_tris
+    if b_tris > std.u64.MAX - n {
+        fail err("mesh exceeds memory budget")
+    }
+    n += b_tris
+    let radius = 0.0f32
+    if has_b && (op == 4u32 || op == 5u32) {
+        radius = s.smooth_radius / s.voxel_size
+    }
+    let radius_margin = radius * 0.25f32
+    let radius_ok = std.f32.is_finite(radius)
+        && std.f32.is_finite(radius_margin)
+        && radius < 16777216.0f32
+        && radius_margin.to_f64() + 16.0f64 < std.i32.MAX.to_f64() - 16.0f64
+    if !radius_ok {
+        fail err("smooth radius exceeds grid range")
+    }
+    if s.budget_bytes < 16384u64 {
+        fail err("mesh exceeds memory budget")
+    }
+    let cap_tris = (s.budget_bytes - 16384u64) / 112u64
+    if n > cap_tris {
+        fail err("mesh exceeds memory budget")
+    }
+    if n > 4294967295u64 {
+        fail err("mesh exceeds memory budget")
+    }
+    let cap = (s.budget_bytes - n * 112u64) / 16400u64
+
+    a.validate()?
+    let origin_v = sc_v3(std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY)
+    let ai = 0u64
+    while ai < a.positions.len() {
+        origin_v = sc_v3_min(origin_v, sc_v3_from(a.positions[ai]))
+        ai += 1u64
+    }
+    if b is .Some(mb) {
+        mb.validate()?
+        let bi = 0u64
+        while bi < mb.positions.len() {
+            origin_v = sc_v3_min(origin_v, sc_v3_from(mb.positions[bi]))
+            bi += 1u64
+        }
+    }
+    let offset_v = sc_v3_from(offset)
+    origin_v = sc_v3_sub(origin_v, sc_v3_scale(offset_v, s.voxel_size))
+    let origin = sc_v3_to(origin_v)
+
+    let nodes = Vec.new<u32>()
+    let tris = Vec.with_capacity<ScTri>(n)
+    let fan = Vec.new<ScTri>()
+    let keys = Set.new<Key3>()
+    let caps = [n.to_u32(), n.to_u32(), n.to_u32()]
+    let split = 0u32
+
+    sc_process_mesh(a, 0u32, origin, s.voxel_size, radius, cap, mut nodes, mut tris, mut fan, mut keys)?
+    if fan.len() > std.u32.MAX.to_u64() - n {
+        fail err("cap triangle count exceeds u32 addressing")
+    }
+    let total0 = n + fan.len()
+    if total0 > 4294967295u64 {
+        fail err("mesh exceeds memory budget")
+    }
+    caps[1] = total0.to_u32()
+    let node_count0 = nodes.len() / 8u64
+    if node_count0 > 4294967295u64 {
+        fail err("mesh exceeds memory budget")
+    }
+    split = node_count0.to_u32()
+    if b is .Some(mb) {
+        sc_process_mesh(mb, 1u32, origin, s.voxel_size, radius, cap, mut nodes, mut tris, mut fan, mut keys)?
+        if fan.len() > std.u32.MAX.to_u64() - n {
+            fail err("cap triangle count exceeds u32 addressing")
+        }
+        let total1 = n + fan.len()
+        if total1 > 4294967295u64 {
+            fail err("mesh exceeds memory budget")
+        }
+        caps[2] = total1.to_u32()
+    }
+
+    let total_tris = n + fan.len()
+    if total_tris > 4294967295u64 {
+        fail err("mesh exceeds memory budget")
+    }
+    let fi = 0u64
+    while fi < fan.len() {
+        tris.push(fan[fi])
+        fi += 1u64
+    }
+
+    let words = Vec.with_capacity<u32>(tris.len() * 12u64)
+    let ti = 0u64
+    while ti < tris.len() {
+        sc_push_tri_words(mut words, tris[ti])
+        ti += 1u64
+    }
+
+    let key_items: [Key3] = keys.items_view()
+    let bricks = Vec.with_capacity<Key3>(keys.len())
+    let ki = 0u64
+    while ki < key_items.len() {
+        let k = key_items[ki]
+        bricks.push(Key3 {
+            x: sc_scale8(k.x)?,
+            y: sc_scale8(k.y)?,
+            z: sc_scale8(k.z)?,
+        })
+        ki += 1u64
+    }
+    bricks.sort_unstable()
+    if nodes.len() > std.u32.MAX.to_u64() {
+        fail err("packed nodes exceed u32 addressing")
+    }
+    if words.len() > std.u32.MAX.to_u64() {
+        fail err("packed triangles exceed u32 addressing")
+    }
+
+    let node_count_now = (nodes.len() / 8u64).to_u32()
+    Scene {
+        origin: origin,
+        pitch: s.voxel_size,
+        nodes: nodes,
+        triangles: words,
+        bricks: bricks,
+        split: split,
+        node_count: node_count_now,
+        caps: caps,
+    }
+}
+
+pub fn Scene.brick_words(s: Scene, start: u64, end: u64) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let i = start
+    while i < end {
+        let k = s.bricks[i]
+        out.push(k.x.to_u32())
+        out.push(k.y.to_u32())
+        out.push(k.z.to_u32())
+        out.push(0u32)
+        i += 1u64
+    }
+    out
+}
+
+pub fn Scene.triangle_count(s: Scene) -> u64 {
+    s.triangles.len() / 12u64
+}
+
+pub fn Scene.brick_count(s: Scene) -> u64 {
+    s.bricks.len()
+}
+
+// ---------------------------------------------------------------------------
+// Nearest point queries
+// ---------------------------------------------------------------------------
+
+priv fn sc_bary(p: ScV3, pts: [ScV3; 3]) -> ScV3 {
+    let a = pts[0]
+    let b = pts[1]
+    let c = pts[2]
+    let ab = sc_v3_sub(b, a)
+    let ac = sc_v3_sub(c, a)
+    let n = sc_v3_cross(ab, ac)
+    let v = sc_v3_dot(sc_v3_cross(sc_v3_sub(p, a), ac), n)
+    let w = sc_v3_dot(sc_v3_cross(ab, sc_v3_sub(p, a)), n)
+    let det = sc_v3_len_sq(n)
+    if v >= 0.0f32 && w >= 0.0f32 && v + w <= det {
+        return sc_v3_div(sc_v3(det - v - w, v, w), det)
+    }
+    let d = std.f32.INFINITY
+    let result = sc_v3(1.0f32, 0.0f32, 0.0f32)
+    // (a,b) -> (X,Y)
+    let t = sc_f32_clamp01(sc_v3_dot(sc_v3_sub(p, a), sc_v3_sub(b, a)) / sc_v3_len_sq(sc_v3_sub(b, a)))
+    let dd = sc_v3_dist_sq(p, sc_v3_lerp(a, b, t))
+    if dd < d {
+        d = dd
+        result = sc_v3(1.0f32 - t, t, 0.0f32)
+    }
+    // (b,c) -> (Y,Z)
+    t = sc_f32_clamp01(sc_v3_dot(sc_v3_sub(p, b), sc_v3_sub(c, b)) / sc_v3_len_sq(sc_v3_sub(c, b)))
+    dd = sc_v3_dist_sq(p, sc_v3_lerp(b, c, t))
+    if dd < d {
+        d = dd
+        result = sc_v3(0.0f32, 1.0f32 - t, t)
+    }
+    // (c,a) -> (Z,X)
+    t = sc_f32_clamp01(sc_v3_dot(sc_v3_sub(p, c), sc_v3_sub(a, c)) / sc_v3_len_sq(sc_v3_sub(a, c)))
+    dd = sc_v3_dist_sq(p, sc_v3_lerp(c, a, t))
+    if dd < d {
+        d = dd
+        result = sc_v3(t, 0.0f32, 1.0f32 - t)
+    }
+    result
+}
+
+priv fn sc_f32_clamp01(x: f32) -> f32 {
+    if x < 0.0f32 {
+        0.0f32
+    } else if x > 1.0f32 {
+        1.0f32
+    } else {
+        x
+    }
+}
+
+priv fn sc_owner_is(owner: Option<u32>, v: u32) -> bool {
+    match owner {
+        .Some(x) => x == v,
+        .None => false,
+    }
+}
+
+priv fn sc_within(s: Scene, p: ScV3, initial: f32, owner: Option<u32>) -> Option<ScTri> {
+    let best = initial
+    let i = if sc_owner_is(owner, 1u32) { s.split.to_u64() } else { 0u64 }
+    let end = if sc_owner_is(owner, 0u32) { s.split.to_u64() } else { s.node_count.to_u64() }
+    let result = Option<ScTri>.None
+    while i < end {
+        let node = sc_node_at(s.nodes, i)
+        i += 1u64
+        let q = sc_v3_clamp(p, node.lo, node.hi)
+        let box_d = sc_v3_dist_sq(p, q)
+        if box_d > best {
+            if node.count == 0u32 {
+                i = node.index.to_u64()
+            }
+            continue
+        }
+        let j = node.index.to_u64()
+        let j_end = j + node.count.to_u64()
+        while j < j_end {
+            let t = sc_tri_from_words(s.triangles, j)
+            let pts = sc_tri_points(t)
+            let w = sc_bary(p, pts)
+            let qp = sc_v3_weighted(pts[0], pts[1], pts[2], w)
+            let d = sc_v3_dist_sq(p, qp)
+            if d < best {
+                best = d
+                result = Option<ScTri>.Some(t)
+            }
+            j += 1u64
+        }
+    }
+    result
+}
+
+priv fn sc_f64_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn sc_f64_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn sc_f64_dist_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    let dz = a[2] - b[2]
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn sc_tri_points_f64(t: ScTri) -> [[f64; 3]; 3] {
+    [
+        [t.a.x.to_f64(), t.a.y.to_f64(), t.a.z.to_f64()],
+        [t.b.x.to_f64(), t.b.y.to_f64(), t.b.z.to_f64()],
+        [t.c.x.to_f64(), t.c.y.to_f64(), t.c.z.to_f64()],
+    ]
+}
+
+priv fn sc_tri_dist_sq_f64(t: ScTri, p: [f64; 3]) -> f64 {
+    let pts = sc_tri_points_f64(t)
+    let a = pts[0]
+    let b = pts[1]
+    let c = pts[2]
+    let ab = sc_f64_sub(b, a)
+    let ac = sc_f64_sub(c, a)
+    let ap = sc_f64_sub(p, a)
+    let d1 = sc_f64_dot(ab, ap)
+    let d2 = sc_f64_dot(ac, ap)
+    if d1 <= 0.0f64 && d2 <= 0.0f64 {
+        return sc_f64_dist_sq(p, a)
+    }
+    let bp = sc_f64_sub(p, b)
+    let d3 = sc_f64_dot(ab, bp)
+    let d4 = sc_f64_dot(ac, bp)
+    if d3 >= 0.0f64 && d4 <= d3 {
+        return sc_f64_dist_sq(p, b)
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f64 && d1 >= 0.0f64 && d3 <= 0.0f64 {
+        let denom = d1 - d3
+        let v = if denom != 0.0f64 { d1 / denom } else { 0.0f64 }
+        let q = [a[0] + ab[0] * v, a[1] + ab[1] * v, a[2] + ab[2] * v]
+        return sc_f64_dist_sq(p, q)
+    }
+    let cp = sc_f64_sub(p, c)
+    let d5 = sc_f64_dot(ab, cp)
+    let d6 = sc_f64_dot(ac, cp)
+    if d6 >= 0.0f64 && d5 <= d6 {
+        return sc_f64_dist_sq(p, c)
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f64 && d2 >= 0.0f64 && d6 <= 0.0f64 {
+        let denom = d2 - d6
+        let w = if denom != 0.0f64 { d2 / denom } else { 0.0f64 }
+        let q = [a[0] + ac[0] * w, a[1] + ac[1] * w, a[2] + ac[2] * w]
+        return sc_f64_dist_sq(p, q)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f64 && (d4 - d3) >= 0.0f64 && (d5 - d6) >= 0.0f64 {
+        let denom = (d4 - d3) + (d5 - d6)
+        let w = if denom != 0.0f64 { (d4 - d3) / denom } else { 0.0f64 }
+        let bc = sc_f64_sub(c, b)
+        let q = [b[0] + bc[0] * w, b[1] + bc[1] * w, b[2] + bc[2] * w]
+        return sc_f64_dist_sq(p, q)
+    }
+    let total = va + vb + vc
+    if total <= 0.0f64 {
+        let da = sc_f64_dist_sq(p, a)
+        let db = sc_f64_dist_sq(p, b)
+        let dc = sc_f64_dist_sq(p, c)
+        let m = if da < db { da } else { db }
+        return if m < dc { m } else { dc }
+    }
+    let inv = 1.0f64 / total
+    let v = vb * inv
+    let w = vc * inv
+    let q = [
+        a[0] + ab[0] * v + ac[0] * w,
+        a[1] + ab[1] * v + ac[1] * w,
+        a[2] + ab[2] * v + ac[2] * w,
+    ]
+    sc_f64_dist_sq(p, q)
+}
+
+priv fn sc_clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn sc_nearest_f64_pass(
+    s: Scene,
+    p: [f64; 3],
+    owner: Option<u32>,
+    initial: f64,
+) -> Option<ScTri> {
+    let best = initial
+    let i = if sc_owner_is(owner, 1u32) { s.split.to_u64() } else { 0u64 }
+    let end = if sc_owner_is(owner, 0u32) { s.split.to_u64() } else { s.node_count.to_u64() }
+    let tri_limit = s.caps[0].to_u64()
+    let result = Option<ScTri>.None
+    while i < end {
+        let node = sc_node_at(s.nodes, i)
+        i += 1u64
+        let q = [
+            sc_clamp_f64(p[0], node.lo.x.to_f64(), node.hi.x.to_f64()),
+            sc_clamp_f64(p[1], node.lo.y.to_f64(), node.hi.y.to_f64()),
+            sc_clamp_f64(p[2], node.lo.z.to_f64(), node.hi.z.to_f64()),
+        ]
+        let box_d = sc_f64_dist_sq(p, q)
+        if box_d > best {
+            if node.count == 0u32 {
+                i = node.index.to_u64()
+            }
+            continue
+        }
+        let j = node.index.to_u64()
+        let j_end = j + node.count.to_u64()
+        while j < j_end {
+            if j < tri_limit {
+                let t = sc_tri_from_words(s.triangles, j)
+                let d = sc_tri_dist_sq_f64(t, p)
+                if std.f64.is_finite(d) && d < best {
+                    best = d
+                    result = Option<ScTri>.Some(t)
+                }
+            }
+            j += 1u64
+        }
+    }
+    result
+}
+
+priv fn sc_nearest_f64(s: Scene, p: [f64; 3], owner: Option<u32>) -> Option<ScTri> {
+    let first = sc_nearest_f64_pass(s, p, owner, 1.0f64)
+    if first is .Some(t) {
+        return Option<ScTri>.Some(t)
+    }
+    sc_nearest_f64_pass(s, p, owner, std.f64.INFINITY)
+}
+
+priv fn sc_query_opt(s: Scene, p: ScV3, owner: Option<u32>) -> Option<ScTri> {
+    let first = sc_within(s, p, 1.0f32, owner)
+    if first is .Some(t) {
+        return Option<ScTri>.Some(t)
+    }
+    let second = sc_within(s, p, std.f32.INFINITY, owner)
+    if second is .Some(t) {
+        return Option<ScTri>.Some(t)
+    }
+    let pf = [p.x.to_f64(), p.y.to_f64(), p.z.to_f64()]
+    sc_nearest_f64(s, pf, owner)
+}
+
+priv fn sc_distance_f64(s: Scene, p: [f64; 3], owner: Option<u32>) -> f64 fails { Error } {
+    let p32 = sc_v3(p[0].to_f32(), p[1].to_f32(), p[2].to_f32())
+    let exact = sc_v3_is_finite(p32)
+        && p32.x.to_f64() == p[0]
+        && p32.y.to_f64() == p[1]
+        && p32.z.to_f64() == p[2]
+    let t_opt = if exact {
+        sc_query_opt(s, p32, owner)
+    } else {
+        sc_nearest_f64(s, p, owner)
+    }
+    let t = match t_opt {
+        .Some(t) => t,
+        .None => fail err("empty scene"),
+    }
+    let d2 = sc_tri_dist_sq_f64(t, p)
+    if !std.f64.is_finite(d2) {
+        fail err("non-finite distance")
+    }
+    std.f64.sqrt(d2)
+}
+
+pub fn Scene.distance(s: Scene, p: [f32; 3]) -> f32 {
+    let pv = sc_v3_from(p)
+    let tq = sc_query_opt(s, pv, Option<u32>.None)
+    match tq {
+        .Some(t) => {
+            let pts = sc_tri_points(t)
+            let w = sc_bary(pv, pts)
+            let q = sc_v3_weighted(pts[0], pts[1], pts[2], w)
+            let d32 = sc_v3_distance(pv, q)
+            if std.f32.is_finite(d32) {
+                return d32
+            }
+            let pf = [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()]
+            let d2 = sc_tri_dist_sq_f64(t, pf)
+            if std.f64.is_finite(d2) {
+                return std.f64.sqrt(d2).to_f32()
+            }
+            0.0f32
+        },
+        .None => 0.0f32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attribute transfer
+// ---------------------------------------------------------------------------
+
+priv fn sc_source_uvs(a: Mesh, b: Option<Mesh>, source: u32, face: u32) -> Option<[[f32; 2]; 3]> {
+    if source == 1u32 {
+        if b is .Some(mb) {
+            if face.to_u64() < mb.uvs.len() {
+                return Option<[[f32; 2]; 3]>.Some(mb.uvs[face.to_u64()])
+            }
+            return Option<[[f32; 2]; 3]>.None
+        }
+    }
+    if face.to_u64() < a.uvs.len() {
+        return Option<[[f32; 2]; 3]>.Some(a.uvs[face.to_u64()])
+    }
+    Option<[[f32; 2]; 3]>.None
+}
+
+priv fn sc_source_material(a: Mesh, b: Option<Mesh>, source: u32, face: u32) -> u32 {
+    if source == 1u32 {
+        if b is .Some(mb) {
+            if face.to_u64() < mb.materials.len() {
+                return mb.materials[face.to_u64()]
+            }
+            return 0u32
+        }
+    }
+    if face.to_u64() < a.materials.len() {
+        return a.materials[face.to_u64()]
+    }
+    0u32
+}
+
+priv fn sc_uv_project(
+    d: ScV3,
+    u: ScV2,
+    v: ScV2,
+    w: ScV2,
+    ab: ScV3,
+    ac: ScV3,
+    n: ScV3,
+) -> ScV2 {
+    let s1 = sc_v3_dot(sc_v3_cross(d, ac), n)
+    let s2 = sc_v3_dot(sc_v3_cross(ab, d), n)
+    let du = sc_v2_sub(v, u)
+    let dw = sc_v2_sub(w, u)
+    let det = sc_v3_len_sq(n)
+    ScV2 {
+        x: (du.x * s1 + dw.x * s2) / det,
+        y: (du.y * s1 + dw.y * s2) / det,
+    }
+}
+
+pub fn Scene.transfer(s: Scene, a: Mesh, b: Option<Mesh>, mut out: Mesh) {
+    let materials = !a.materials.is_empty()
+    let uv = !a.uvs.is_empty()
+    if b is .Some(mb) {
+        if !mb.materials.is_empty() {
+            materials = true
+        }
+        if !mb.uvs.is_empty() {
+            uv = true
+        }
+    }
+    if !materials && !uv {
+        out.materials = Vec.new<u32>()
+        return
+    }
+
+    let samples = Vec.with_capacity<ScSample>(if uv { out.positions.len() } else { 0u64 })
+    if uv {
+        let vi = 0u64
+        while vi < out.positions.len() {
+            let q = sc_to_grid(out.positions[vi], s.origin, s.pitch)
+            let tq = sc_query_opt(s, q, Option<u32>.None)
+            let source = 0u32
+            let has_tex = false
+            let tex = sc_v2(0.0f32, 0.0f32)
+            if tq is .Some(t) {
+                source = t.source
+                let corners = sc_source_uvs(a, b, t.source, t.face)
+                if corners is .Some(cs) {
+                    let cu = sc_v2_from(cs[0])
+                    let cv = sc_v2_from(cs[1])
+                    let cw = sc_v2_from(cs[2])
+                    let w = sc_bary(q, sc_tri_points(t))
+                    tex = ScV2 {
+                        x: (cu.x * w.x + cv.x * w.y) + cw.x * w.z,
+                        y: (cu.y * w.x + cv.y * w.y) + cw.y * w.z,
+                    }
+                    has_tex = true
+                }
+            }
+            samples.push(ScSample { source: source, has_tex: has_tex, tex: tex })
+            vi += 1u64
+        }
+    }
+
+    let mats_out = Vec.with_capacity<u32>(out.triangles.len())
+    let uvs_out = Vec.with_capacity<[[f32; 2]; 3]>(out.triangles.len())
+    let ti = 0u64
+    while ti < out.triangles.len() {
+        let tri = out.triangles[ti]
+        let p0 = sc_to_grid(out.positions[tri[0].to_u64()], s.origin, s.pitch)
+        let p1 = sc_to_grid(out.positions[tri[1].to_u64()], s.origin, s.pitch)
+        let p2 = sc_to_grid(out.positions[tri[2].to_u64()], s.origin, s.pitch)
+        let ps = [p0, p1, p2]
+        let center = sc_v3_div(sc_v3_add(sc_v3_add(p0, p1), p2), 3.0f32)
+        let owner = Option<u32>.None
+        if ti < out.materials.len() {
+            owner = Option<u32>.Some(out.materials[ti])
+        }
+        let tq = match owner {
+            .Some(id) => sc_query_opt(s, center, Option<u32>.Some(id)),
+            .None => sc_query_opt(s, center, Option<u32>.None),
+        }
+        let mat = 0u32
+        let coords = [[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]]
+        if tq is .Some(t) {
+            mat = sc_source_material(a, b, t.source, t.face)
+            if uv {
+                let corners = sc_source_uvs(a, b, t.source, t.face)
+                if corners is .Some(cs) {
+                    let cu = sc_v2_from(cs[0])
+                    let cv = sc_v2_from(cs[1])
+                    let cw = sc_v2_from(cs[2])
+                    let pts = sc_tri_points(t)
+                    let ab = sc_v3_sub(pts[1], pts[0])
+                    let ac = sc_v3_sub(pts[2], pts[0])
+                    let n = sc_v3_cross(ab, ac)
+                    let mid = sc_v2_add(cu, sc_uv_project(sc_v3_sub(center, pts[0]), cu, cv, cw, ab, ac, n))
+                    let ci = 0u64
+                    while ci < 3u64 {
+                        let q = ps[ci]
+                        let sid = tri[ci].to_u64()
+                        let sample = samples[sid]
+                        let proj_q = sc_uv_project(sc_v3_sub(q, center), cu, cv, cw, ab, ac, n)
+                        if sample.source == t.source && sample.has_tex
+                            && sc_v2_dist_sq(sample.tex, mid) <= 4.0f32 * sc_v2_len_sq(proj_q) + 1e-10f32 {
+                            coords[ci] = sc_v2_to(sample.tex)
+                        } else {
+                            coords[ci] = sc_v2_to(sc_v2_add(mid, proj_q))
+                        }
+                        ci += 1u64
+                    }
+                }
+            }
+        }
+        mats_out.push(mat)
+        uvs_out.push(coords)
+        ti += 1u64
+    }
+
+    if materials {
+        out.materials = mats_out
+    } else {
+        out.materials = Vec.new<u32>()
+    }
+    if uv {
+        out.uvs = uvs_out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sampled Chamfer distance
+// ---------------------------------------------------------------------------
+
+priv fn sc_directed_chamfer(from: Mesh, to: Mesh, pitch: f32) -> f64 fails { Error } {
+    let settings = Settings.default()
+    settings.voxel_size = pitch
+    let scene = Scene.new(to, Option<Mesh>.None, 0u32, settings, [0.0f32, 0.0f32, 0.0f32])?
+    let sum = 0.0f64
+    let i = 0u64
+    while i < from.positions.len() {
+        let p = sc_to_grid_f64(from.positions[i], scene.origin, pitch)
+        sum += sc_distance_f64(scene, p, Option<u32>.None)?
+        i += 1u64
+    }
+    sum / from.positions.len().to_f64()
+}
+
+pub fn sampled_chamfer(a: Mesh, b: Mesh, pitch: f32) -> f64 fails { Error } {
+    let ra = a.repair_degenerates()?
+    let rb = b.repair_degenerates()?
+    let ab = sc_directed_chamfer(ra, rb, pitch)?
+    let ba = sc_directed_chamfer(rb, ra, pitch)?
+    (ab + ba) * 0.5f64
+}

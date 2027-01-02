@@ -1,0 +1,927 @@
+namespace ba_links
+
+priv const BVH_LEAF_SIZE: u64 = 16
+
+@derive(Copy)
+pub struct BvhAabb {
+    pub min: math.Vec3
+    pub max: math.Vec3
+}
+
+@derive(Copy)
+pub struct BvhNode {
+    pub first: u32
+    pub count: u32
+    pub group_mask: u32
+}
+
+pub struct ColliderBvh {
+    pub order: Vec<u32>
+    pub ordered_tris: Vec<[u32; 3]>
+    pub tris: Vec<[u32; 3]>
+    pub groups: Vec<u32>
+    pub border: Vec<u8>
+    pub adj: Vec<[u32; 3]>
+    pub closed: bool
+    pub nodes: Vec<BvhNode>
+    pub boxes0: Vec<BvhAabb>
+    pub boxes1: Vec<BvhAabb>
+    pub built: bool
+    pub first_vertex: u64
+    pub vertex_count: u64
+    pub max_disp: f32
+}
+
+@derive(Copy, Eq)
+pub enum TriFeature {
+    Face
+    Edge(u8)
+    Vertex(u8)
+}
+
+@derive(Copy)
+pub struct ClosestHit {
+    pub tri: u32
+    pub point: math.Vec3
+    pub bary: [f32; 3]
+    pub dist_sq: f32
+    pub feature: TriFeature
+}
+
+priv fn bvh_aabb_empty() -> BvhAabb {
+    BvhAabb {
+        min: math.Vec3.splat(std.f32.INFINITY),
+        max: math.Vec3.splat(std.f32.NEG_INFINITY),
+    }
+}
+
+priv fn bvh_aabb_from_tri(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> BvhAabb {
+    BvhAabb {
+        min: math.Vec3.min(math.Vec3.min(a, b), c),
+        max: math.Vec3.max(math.Vec3.max(a, b), c),
+    }
+}
+
+priv fn bvh_aabb_union(a: BvhAabb, b: BvhAabb) -> BvhAabb {
+    BvhAabb {
+        min: math.Vec3.min(a.min, b.min),
+        max: math.Vec3.max(a.max, b.max),
+    }
+}
+
+priv fn bvh_aabb_lerp(a: BvhAabb, b: BvhAabb, t: f32) -> BvhAabb {
+    let s = 1.0 - t
+    BvhAabb {
+        min: math.Vec3.add(math.Vec3.scale(a.min, s), math.Vec3.scale(b.min, t)),
+        max: math.Vec3.add(math.Vec3.scale(a.max, s), math.Vec3.scale(b.max, t)),
+    }
+}
+
+priv fn bvh_aabb_dist_sq(a: BvhAabb, p: math.Vec3) -> f32 {
+    let q = math.Vec3.clamp(p, a.min, a.max)
+    math.Vec3.length_sq(math.Vec3.sub(p, q))
+}
+
+priv fn bvh_v3(a: [f32; 3]) -> math.Vec3 {
+    math.Vec3.new(a[0], a[1], a[2])
+}
+
+priv fn bvh_bit8(index: u64) -> u8 {
+    1u8 << index.to_u8()
+}
+
+priv fn bvh_f32_total_key(x: f32) -> u32 {
+    let bits = std.f32.to_bits(x)
+    if (bits & 0x8000_0000u32) != 0u32 {
+        bits ^ 0xffff_ffffu32
+    } else {
+        bits | 0x8000_0000u32
+    }
+}
+
+priv fn bvh_f32_total_cmp(a: f32, b: f32) -> std.Ordering {
+    let ka = bvh_f32_total_key(a)
+    let kb = bvh_f32_total_key(b)
+    if ka < kb {
+        .Less
+    } else if ka > kb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn bvh_sort_less(a: u32, b: u32, centroids: Vec<math.Vec3>, axis: u64) -> bool {
+    let ca = centroids[a.to_u64()]
+    let cb = centroids[b.to_u64()]
+    let va = if axis == 0u64 {
+        ca.x
+    } else if axis == 1u64 {
+        ca.y
+    } else {
+        ca.z
+    }
+    let vb = if axis == 0u64 {
+        cb.x
+    } else if axis == 1u64 {
+        cb.y
+    } else {
+        cb.z
+    }
+    match bvh_f32_total_cmp(va, vb) {
+        .Less => true,
+        .Greater => false,
+        .Equal => a < b,
+    }
+}
+
+priv fn bvh_sift_down(
+    mut order: Vec<u32>,
+    centroids: Vec<math.Vec3>,
+    start: u64,
+    root_in: u64,
+    size: u64,
+    axis: u64,
+) {
+    let root = root_in
+    loop {
+        let left = 2u64 * root + 1u64
+        if left >= size {
+            break
+        }
+        let child = left
+        let right = left + 1u64
+        if right < size
+            && bvh_sort_less(order[start + left], order[start + right], centroids, axis)
+        {
+            child = right
+        }
+        if bvh_sort_less(order[start + root], order[start + child], centroids, axis) {
+            order.swap(start + root, start + child)
+            root = child
+        } else {
+            break
+        }
+    }
+}
+
+priv fn bvh_sort_range(
+    mut order: Vec<u32>,
+    centroids: Vec<math.Vec3>,
+    start: u64,
+    end: u64,
+    axis: u64,
+) {
+    let count = end - start
+    if count <= 1u64 {
+        return
+    }
+    let mut_i = count / 2u64
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        bvh_sift_down(mut order, centroids, start, mut_i, count, axis)
+    }
+    let rem = count
+    while rem > 1u64 {
+        rem -= 1u64
+        order.swap(start, start + rem)
+        bvh_sift_down(mut order, centroids, start, 0u64, rem, axis)
+    }
+}
+
+pub fn ColliderBvh.new(
+    first_vertex: u64,
+    vertex_count: u64,
+    tris: [[u32; 3]],
+    default_group: u32,
+    face_groups: Option<[u32]>,
+) -> ColliderBvh {
+    let n = tris.len()
+    let groups = Vec.with_capacity<u32>(n)
+    match face_groups {
+        .Some(fg) => {
+            let gi = 0u64
+            while gi < fg.len() {
+                groups.push(fg[gi])
+                gi += 1u64
+            }
+        }
+        .None => {
+            let gi = 0u64
+            while gi < n {
+                groups.push(default_group)
+                gi += 1u64
+            }
+        }
+    }
+    if groups.len() < n {
+        groups.reserve(n - groups.len())
+        while groups.len() < n {
+            groups.push(default_group)
+        }
+    }
+
+    let edge_map = Map.with_capacity<u64, [u32; 3]>(n * 2u64)
+    let adj = Vec.with_capacity<[u32; 3]>(n)
+    let ti0 = 0u64
+    while ti0 < n {
+        adj.push([std.u32.MAX, std.u32.MAX, std.u32.MAX])
+        ti0 += 1u64
+    }
+    let ti = 0u64
+    while ti < n {
+        let tri = tris[ti]
+        let edges = [[tri[0], tri[1]], [tri[1], tri[2]], [tri[2], tri[0]]]
+        let ei = 0u64
+        while ei < 3u64 {
+            let u = edges[ei][0]
+            let v = edges[ei][1]
+            let key = if u < v {
+                (u.to_u64() << 32u64) | v.to_u64()
+            } else {
+                (v.to_u64() << 32u64) | u.to_u64()
+            }
+            match edge_map.lookup(key) {
+                .Some(e) => {
+                    if e[2] == 1u32 {
+                        let row = adj[ti]
+                        row[ei] = e[0]
+                        adj[ti] = row
+                        let eti = e[0].to_u64()
+                        let eei = e[1].to_u64()
+                        let erow = adj[eti]
+                        erow[eei] = ti.to_u32()
+                        adj[eti] = erow
+                    }
+                    let next_cnt = if e[2] < 2u32 { e[2] + 1u32 } else { 2u32 }
+                    edge_map.insert(key, [e[0], e[1], next_cnt])
+                }
+                .None => {
+                    edge_map.insert(key, [ti.to_u32(), ei.to_u32(), 1u32])
+                }
+            }
+            ei += 1u64
+        }
+        ti += 1u64
+    }
+
+    let border = Vec.filled<u8>(n, 0u8)
+    let mut_closed = n > 0u64
+    if n > 0u64 {
+        let border_vert = Set.new<u32>()
+        let tb = 0u64
+        while tb < n {
+            let tri = tris[tb]
+            let edges = [[tri[0], tri[1]], [tri[1], tri[2]], [tri[2], tri[0]]]
+            let ei = 0u64
+            while ei < 3u64 {
+                let u = edges[ei][0]
+                let v = edges[ei][1]
+                let key = if u < v {
+                    (u.to_u64() << 32u64) | v.to_u64()
+                } else {
+                    (v.to_u64() << 32u64) | u.to_u64()
+                }
+                let is_border = match edge_map.lookup(key) {
+                    .Some(e) => e[2] == 1u32,
+                    .None => false,
+                }
+                if is_border {
+                    let bits = border[tb]
+                    border[tb] = bits | bvh_bit8(ei)
+                    mut_closed = false
+                    border_vert.insert(u)
+                    border_vert.insert(v)
+                }
+                ei += 1u64
+            }
+            tb += 1u64
+        }
+        let tv = 0u64
+        while tv < n {
+            let tri = tris[tv]
+            let vi = 0u64
+            while vi < 3u64 {
+                let v = tri[vi]
+                if border_vert.contains(v) {
+                    let bits = border[tv]
+                    border[tv] = bits | bvh_bit8(3u64 + vi)
+                }
+                vi += 1u64
+            }
+            tv += 1u64
+        }
+    }
+
+    let order = Vec.with_capacity<u32>(n)
+    let oi = 0u64
+    while oi < n {
+        order.push(oi.to_u32())
+        oi += 1u64
+    }
+    let tris_copy = Vec.with_capacity<[u32; 3]>(n)
+    let tc = 0u64
+    while tc < n {
+        tris_copy.push(tris[tc])
+        tc += 1u64
+    }
+    ColliderBvh {
+        order: order,
+        ordered_tris: Vec.new<[u32; 3]>(),
+        tris: tris_copy,
+        groups: groups,
+        border: border,
+        adj: adj,
+        closed: mut_closed,
+        nodes: Vec.new<BvhNode>(),
+        boxes0: Vec.new<BvhAabb>(),
+        boxes1: Vec.new<BvhAabb>(),
+        built: false,
+        first_vertex: first_vertex,
+        vertex_count: vertex_count,
+        max_disp: 0.0,
+    }
+}
+
+priv fn bvh_verts_ok(b: ColliderBvh, verts: [[f32; 3]]) -> bool {
+    let n = b.tris.len()
+    let vlen = verts.len()
+    let i = 0u64
+    while i < n {
+        let tri = b.tris[i]
+        if tri[0].to_u64() >= vlen || tri[1].to_u64() >= vlen || tri[2].to_u64() >= vlen {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn ColliderBvh.build(mut b: ColliderBvh, verts: [[f32; 3]]) {
+    let n = b.tris.len()
+    b.nodes.clear()
+    b.boxes0.clear()
+    b.boxes1.clear()
+    b.max_disp = 0.0
+    if n == 0u64 {
+        b.built = true
+        return
+    }
+    if !bvh_verts_ok(b, verts) {
+        b.built = false
+        return
+    }
+    let centroids = Vec.with_capacity<math.Vec3>(n)
+    let tri_boxes = Vec.with_capacity<BvhAabb>(n)
+    let i = 0u64
+    while i < n {
+        let tri = b.tris[i]
+        let a = bvh_v3(verts[tri[0].to_u64()])
+        let bv = bvh_v3(verts[tri[1].to_u64()])
+        let c = bvh_v3(verts[tri[2].to_u64()])
+        tri_boxes.push(bvh_aabb_from_tri(a, bv, c))
+        centroids.push(math.Vec3.scale(math.Vec3.add(math.Vec3.add(a, bv), c), 1.0 / 3.0))
+        i += 1u64
+    }
+    let oi = 0u64
+    while oi < n {
+        b.order[oi] = oi.to_u32()
+        oi += 1u64
+    }
+    let cap = std.num.max(n / (BVH_LEAF_SIZE / 2u64), 1u64) * 2u64 + 4u64
+    b.nodes.reserve(cap)
+    b.boxes1.reserve(cap)
+    bvh_build_rec(
+        mut b.order,
+        centroids,
+        tri_boxes,
+        b.groups,
+        0u64,
+        n,
+        mut b.nodes,
+        mut b.boxes1,
+    )
+    b.ordered_tris.clear()
+    let k = 0u64
+    while k < n {
+        b.ordered_tris.push(b.tris[b.order[k].to_u64()])
+        k += 1u64
+    }
+    b.boxes0.clear()
+    let c = 0u64
+    let b1len = b.boxes1.len()
+    while c < b1len {
+        b.boxes0.push(b.boxes1[c])
+        c += 1u64
+    }
+    b.built = true
+}
+
+priv fn bvh_build_rec(
+    mut order: Vec<u32>,
+    centroids: Vec<math.Vec3>,
+    tri_boxes: Vec<BvhAabb>,
+    groups: Vec<u32>,
+    start: u64,
+    end: u64,
+    mut nodes: Vec<BvhNode>,
+    mut boxes: Vec<BvhAabb>,
+) -> u64 {
+    let bounds = bvh_aabb_empty()
+    let c_min = math.Vec3.splat(std.f32.INFINITY)
+    let c_max = math.Vec3.splat(std.f32.NEG_INFINITY)
+    let mask = 0u32
+    let count = end - start
+    let si = start
+    while si < end {
+        let ti = order[si].to_u64()
+        let tb = tri_boxes[ti]
+        bounds = bvh_aabb_union(bounds, tb)
+        let c = centroids[ti]
+        c_min = math.Vec3.min(c_min, c)
+        c_max = math.Vec3.max(c_max, c)
+        mask = mask | groups[ti]
+        si += 1u64
+    }
+    let idx = nodes.len()
+    if count <= BVH_LEAF_SIZE {
+        nodes.push(BvhNode {
+            first: start.to_u32(),
+            count: count.to_u32(),
+            group_mask: mask,
+        })
+        boxes.push(bounds)
+        return idx
+    }
+    let ext = math.Vec3.sub(c_max, c_min)
+    let axis = if ext.x >= ext.y && ext.x >= ext.z {
+        0u64
+    } else if ext.y >= ext.z {
+        1u64
+    } else {
+        2u64
+    }
+    let mid = start + count / 2u64
+    bvh_sort_range(mut order, centroids, start, end, axis)
+    nodes.push(BvhNode {
+        first: 0u32,
+        count: 0u32,
+        group_mask: mask,
+    })
+    boxes.push(bounds)
+    let _left = bvh_build_rec(
+        mut order, centroids, tri_boxes, groups, start, mid, mut nodes, mut boxes,
+    )
+    let right = bvh_build_rec(
+        mut order, centroids, tri_boxes, groups, mid, end, mut nodes, mut boxes,
+    )
+    let node = nodes[idx]
+    node.first = right.to_u32()
+    nodes[idx] = node
+    idx
+}
+
+pub fn ColliderBvh.update_frame(
+    mut b: ColliderBvh,
+    verts0: [[f32; 3]],
+    verts1: [[f32; 3]],
+    static_frame: bool,
+) {
+    if !b.built {
+        b.build(verts1)
+        return
+    }
+    if b.nodes.is_empty() {
+        b.max_disp = 0.0
+        return
+    }
+    if !bvh_verts_ok(b, verts1) {
+        b.max_disp = 0.0
+        return
+    }
+    if static_frame {
+        bvh_refit_into(mut b, verts1)
+        b.boxes0.clear()
+        let i = 0u64
+        while i < b.boxes1.len() {
+            b.boxes0.push(b.boxes1[i])
+            i += 1u64
+        }
+        b.max_disp = 0.0
+        return
+    }
+    if !bvh_verts_ok(b, verts0) {
+        b.max_disp = 0.0
+        return
+    }
+    std.mem.swap(mut b.boxes0, mut b.boxes1)
+    bvh_refit_into(mut b, verts1)
+    let max_sq = 0.0f32
+    let end_res = try b.first_vertex.checked_add(b.vertex_count)
+    let end = match end_res {
+        .Ok(v) => v,
+        .Err(_) => { b.max_disp = 0.0; return },
+    }
+    if end > verts0.len() || end > verts1.len() {
+        b.max_disp = 0.0
+        return
+    }
+    let i = b.first_vertex
+    while i < end {
+        let d = math.Vec3.sub(bvh_v3(verts1[i]), bvh_v3(verts0[i]))
+        let sq = math.Vec3.length_sq(d)
+        if sq > max_sq {
+            max_sq = sq
+        }
+        i += 1u64
+    }
+    b.max_disp = std.f32.sqrt(max_sq)
+}
+
+priv fn bvh_refit_into(mut b: ColliderBvh, verts: [[f32; 3]]) {
+    let ni = b.nodes.len()
+    while ni > 0u64 {
+        ni -= 1u64
+        let node = b.nodes[ni]
+        if node.count > 0u32 {
+            let start = node.first.to_u64()
+            let end = start + node.count.to_u64()
+            let acc = bvh_aabb_empty()
+            let j = start
+            while j < end {
+                let tri = b.ordered_tris[j]
+                let p0 = bvh_v3(verts[tri[0].to_u64()])
+                let p1 = bvh_v3(verts[tri[1].to_u64()])
+                let p2 = bvh_v3(verts[tri[2].to_u64()])
+                acc.min = math.Vec3.min(math.Vec3.min(math.Vec3.min(acc.min, p0), p1), p2)
+                acc.max = math.Vec3.max(math.Vec3.max(math.Vec3.max(acc.max, p0), p1), p2)
+                j += 1u64
+            }
+            b.boxes1[ni] = acc
+        } else {
+            let parent = bvh_aabb_union(b.boxes1[ni + 1u64], b.boxes1[node.first.to_u64()])
+            b.boxes1[ni] = parent
+        }
+    }
+}
+
+pub fn ColliderBvh.tri_at(
+    b: ColliderBvh,
+    local_tri: u32,
+    verts0: [[f32; 3]],
+    verts1: [[f32; 3]],
+    alpha: f32,
+) -> (math.Vec3, math.Vec3, math.Vec3) {
+    if local_tri.to_u64() >= b.tris.len() {
+        return (math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO)
+    }
+    let tri = b.tris[local_tri.to_u64()]
+    if alpha >= 1.0 {
+        return (
+            bvh_v3(verts1[tri[0].to_u64()]),
+            bvh_v3(verts1[tri[1].to_u64()]),
+            bvh_v3(verts1[tri[2].to_u64()]),
+        )
+    }
+    if alpha <= 0.0 {
+        return (
+            bvh_v3(verts0[tri[0].to_u64()]),
+            bvh_v3(verts0[tri[1].to_u64()]),
+            bvh_v3(verts0[tri[2].to_u64()]),
+        )
+    }
+    let s = 1.0 - alpha
+    let a = math.Vec3.add(
+        math.Vec3.scale(bvh_v3(verts0[tri[0].to_u64()]), s),
+        math.Vec3.scale(bvh_v3(verts1[tri[0].to_u64()]), alpha),
+    )
+    let bv = math.Vec3.add(
+        math.Vec3.scale(bvh_v3(verts0[tri[1].to_u64()]), s),
+        math.Vec3.scale(bvh_v3(verts1[tri[1].to_u64()]), alpha),
+    )
+    let c = math.Vec3.add(
+        math.Vec3.scale(bvh_v3(verts0[tri[2].to_u64()]), s),
+        math.Vec3.scale(bvh_v3(verts1[tri[2].to_u64()]), alpha),
+    )
+    (a, bv, c)
+}
+
+pub fn ColliderBvh.closest_point(
+    b: ColliderBvh,
+    p: math.Vec3,
+    max_dist: f32,
+    mask: u32,
+    alpha: f32,
+    verts0: [[f32; 3]],
+    verts1: [[f32; 3]],
+    hint: u32,
+) -> Option<ClosestHit> {
+    if b.nodes.is_empty() || (b.nodes[0u64].group_mask & mask) == 0u32 {
+        return .None
+    }
+    let best_sq = max_dist * max_dist
+    let best: Option<ClosestHit> = .None
+    if hint.to_u64() < b.tris.len() && (b.groups[hint.to_u64()] & mask) != 0u32 {
+        let (a, bv, c) = b.tri_at(hint, verts0, verts1, alpha)
+        let (q, bary, feat) = bvh_closest_on_triangle(p, a, bv, c)
+        let d2 = math.Vec3.length_sq(math.Vec3.sub(p, q))
+        if d2 <= best_sq {
+            best_sq = d2
+            best = .Some(ClosestHit {
+                tri: hint,
+                point: q,
+                bary: bary,
+                dist_sq: d2,
+                feature: feat,
+            })
+        }
+    }
+
+    let root_d2 = bvh_aabb_dist_sq(
+        bvh_aabb_lerp(b.boxes0[0u64], b.boxes1[0u64], alpha),
+        p,
+    )
+    if root_d2 > best_sq {
+        return best
+    }
+
+    let stack: [(u32, f32); 64] = [(0u32, 0.0f32); 64]
+    let overflow = Vec.new<(u32, f32)>()
+    let sp = 0u64
+    stack[0] = (0u32, root_d2)
+    sp = 1u64
+    while sp > 0u64 || overflow.len() > 0u64 {
+        let item = if overflow.len() > 0u64 {
+            overflow.pop() ?? (0u32, 0.0f32)
+        } else {
+            sp -= 1u64
+            stack[sp]
+        }
+        let idx_u = item.0
+        let box_d2 = item.1
+        if box_d2 > best_sq {
+            continue
+        }
+        let idx = idx_u.to_u64()
+        let node = b.nodes[idx]
+        if (node.group_mask & mask) == 0u32 {
+            continue
+        }
+        if node.count > 0u32 {
+            let start = node.first.to_u64()
+            let end = start + node.count.to_u64()
+            let j = start
+            while j < end {
+                let ti = b.order[j]
+                if (b.groups[ti.to_u64()] & mask) != 0u32 {
+                    let (a, bv, c) = b.tri_at(ti, verts0, verts1, alpha)
+                    let (q, bary, feat) = bvh_closest_on_triangle(p, a, bv, c)
+                    let d2 = math.Vec3.length_sq(math.Vec3.sub(p, q))
+                    let take = if d2 < best_sq {
+                        true
+                    } else if d2 == best_sq {
+                        match best {
+                            .None => true,
+                            .Some(cur) => ti < cur.tri,
+                        }
+                    } else {
+                        false
+                    }
+                    if take {
+                        best_sq = d2
+                        best = .Some(ClosestHit {
+                            tri: ti,
+                            point: q,
+                            bary: bary,
+                            dist_sq: d2,
+                            feature: feat,
+                        })
+                    }
+                }
+                j += 1u64
+            }
+        } else {
+            let left = idx + 1u64
+            let right = node.first.to_u64()
+            let dl = if (b.nodes[left].group_mask & mask) != 0u32 {
+                bvh_aabb_dist_sq(bvh_aabb_lerp(b.boxes0[left], b.boxes1[left], alpha), p)
+            } else {
+                std.f32.INFINITY
+            }
+            let dr = if (b.nodes[right].group_mask & mask) != 0u32 {
+                bvh_aabb_dist_sq(bvh_aabb_lerp(b.boxes0[right], b.boxes1[right], alpha), p)
+            } else {
+                std.f32.INFINITY
+            }
+            if dl <= dr {
+                if dr <= best_sq {
+                    if sp < 64u64 {
+                        stack[sp] = (right.to_u32(), dr)
+                        sp += 1u64
+                    } else {
+                        overflow.push((right.to_u32(), dr))
+                    }
+                }
+                if dl <= best_sq {
+                    if sp < 64u64 {
+                        stack[sp] = (left.to_u32(), dl)
+                        sp += 1u64
+                    } else {
+                        overflow.push((left.to_u32(), dl))
+                    }
+                }
+            } else {
+                if dl <= best_sq {
+                    if sp < 64u64 {
+                        stack[sp] = (left.to_u32(), dl)
+                        sp += 1u64
+                    } else {
+                        overflow.push((left.to_u32(), dl))
+                    }
+                }
+                if dr <= best_sq {
+                    if sp < 64u64 {
+                        stack[sp] = (right.to_u32(), dr)
+                        sp += 1u64
+                    } else {
+                        overflow.push((right.to_u32(), dr))
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn ColliderBvh.query_sphere(
+    b: ColliderBvh,
+    p: math.Vec3,
+    radius: f32,
+    mask: u32,
+    alpha: f32,
+    verts0: [[f32; 3]],
+    verts1: [[f32; 3]],
+    mut out: Vec<ClosestHit>,
+) {
+    out.clear()
+    if b.nodes.is_empty() || (b.nodes[0u64].group_mask & mask) == 0u32 {
+        return
+    }
+    let r2 = radius * radius
+    if bvh_aabb_dist_sq(bvh_aabb_lerp(b.boxes0[0u64], b.boxes1[0u64], alpha), p) > r2 {
+        return
+    }
+    let stack: [u32; 64] = [0u32; 64]
+    let overflow = Vec.new<u32>()
+    let sp = 0u64
+    stack[0] = 0u32
+    sp = 1u64
+    while sp > 0u64 || overflow.len() > 0u64 {
+        let idx_u = if overflow.len() > 0u64 {
+            overflow.pop() ?? 0u32
+        } else {
+            sp -= 1u64
+            stack[sp]
+        }
+        let idx = idx_u.to_u64()
+        let node = b.nodes[idx]
+        if (node.group_mask & mask) == 0u32 {
+            continue
+        }
+        if node.count > 0u32 {
+            let start = node.first.to_u64()
+            let end = start + node.count.to_u64()
+            let j = start
+            while j < end {
+                let ti = b.order[j]
+                if (b.groups[ti.to_u64()] & mask) != 0u32 {
+                    let (a, bv, c) = b.tri_at(ti, verts0, verts1, alpha)
+                    let (q, bary, feat) = bvh_closest_on_triangle(p, a, bv, c)
+                    let d2 = math.Vec3.length_sq(math.Vec3.sub(p, q))
+                    if d2 <= r2 {
+                        out.push(ClosestHit {
+                            tri: ti,
+                            point: q,
+                            bary: bary,
+                            dist_sq: d2,
+                            feature: feat,
+                        })
+                    }
+                }
+                j += 1u64
+            }
+        } else {
+            let left = idx + 1u64
+            let right = node.first.to_u64()
+            if (b.nodes[right].group_mask & mask) != 0u32
+                && bvh_aabb_dist_sq(bvh_aabb_lerp(b.boxes0[right], b.boxes1[right], alpha), p)
+                    <= r2
+            {
+                if sp < 64u64 {
+                    stack[sp] = right.to_u32()
+                    sp += 1u64
+                } else {
+                    overflow.push(right.to_u32())
+                }
+            }
+            if (b.nodes[left].group_mask & mask) != 0u32
+                && bvh_aabb_dist_sq(bvh_aabb_lerp(b.boxes0[left], b.boxes1[left], alpha), p)
+                    <= r2
+            {
+                if sp < 64u64 {
+                    stack[sp] = left.to_u32()
+                    sp += 1u64
+                } else {
+                    overflow.push(left.to_u32())
+                }
+            }
+        }
+    }
+    out.sort_unstable_by { a, b => if a.tri < b.tri {
+        std.Ordering.Less
+    } else if a.tri > b.tri {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    } }
+}
+
+priv fn bvh_closest_on_triangle(
+    p: math.Vec3,
+    a: math.Vec3,
+    b: math.Vec3,
+    c: math.Vec3,
+) -> (math.Vec3, [f32; 3], TriFeature) {
+    let ab = math.Vec3.sub(b, a)
+    let ac = math.Vec3.sub(c, a)
+    let ap = math.Vec3.sub(p, a)
+    let d1 = math.Vec3.dot(ab, ap)
+    let d2 = math.Vec3.dot(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, [1.0, 0.0, 0.0], .Vertex(0u8))
+    }
+
+    let bp = math.Vec3.sub(p, b)
+    let d3 = math.Vec3.dot(ab, bp)
+    let d4 = math.Vec3.dot(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, [0.0, 1.0, 0.0], .Vertex(1u8))
+    }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3
+        let v = if denom > 0.0 { d1 / denom } else { 0.0 }
+        return (
+            math.Vec3.add(a, math.Vec3.scale(ab, v)),
+            [1.0 - v, v, 0.0],
+            .Edge(0u8),
+        )
+    }
+
+    let cp = math.Vec3.sub(p, c)
+    let d5 = math.Vec3.dot(ab, cp)
+    let d6 = math.Vec3.dot(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, [0.0, 0.0, 1.0], .Vertex(2u8))
+    }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6
+        let w = if denom > 0.0 { d2 / denom } else { 0.0 }
+        return (
+            math.Vec3.add(a, math.Vec3.scale(ac, w)),
+            [1.0 - w, 0.0, w],
+            .Edge(2u8),
+        )
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denom = (d4 - d3) + (d5 - d6)
+        let w = if denom > 0.0 { (d4 - d3) / denom } else { 0.0 }
+        return (
+            math.Vec3.add(b, math.Vec3.scale(math.Vec3.sub(c, b), w)),
+            [0.0, 1.0 - w, w],
+            .Edge(1u8),
+        )
+    }
+
+    let sum = va + vb + vc
+    if sum <= 0.0 {
+        return (a, [1.0, 0.0, 0.0], .Vertex(0u8))
+    }
+    let inv = 1.0 / sum
+    let v = vb * inv
+    let w = vc * inv
+    let u = 1.0 - v - w
+    (
+        math.Vec3.add(
+            math.Vec3.add(a, math.Vec3.scale(ab, v)),
+            math.Vec3.scale(ac, w),
+        ),
+        [u, v, w],
+        .Face,
+    )
+}

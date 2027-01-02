@@ -1195,6 +1195,10 @@ pub fn cb_pool_estimate(b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<Brok
         r#region: sel.r#region.clone() ?? "",
         volume_id: sel.volume_id.clone() ?? "",
         image: sel.image.clone() ?? p.image.clone(),
+        volume_mount: match sel.volume_mount.clone() {
+            .Some(vm) => vm,
+            .None => if (sel.volume_id ?? "").len() > 0u64 { "/runpod-volume".clone() } else { "".clone() },
+        },
     }
 }
 
@@ -1283,7 +1287,10 @@ pub fn cb_expire_invites(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex
   needs { std.sys.Clock } {
     let _ = b
     let now_unix = fos_wall_secs().to_u64()
-    h.with_mutex { mut st => bcloud_pool_expire(mut st.cloud, now_ms, now_unix) }
+    h.with_mutex { mut st =>
+        let active = broker_active_peers(st.clone())
+        bcloud_pool_expire_keep_active(mut st.cloud, now_ms, now_unix, active)
+    }
 }
 
 pub fn cb_report_health(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
@@ -1345,7 +1352,7 @@ pub fn cb_report_health(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<
 pub fn cb_tick(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   now_ms: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Dns,
-    std.sys.Random, std.sys.TlsRoots, tls.Tls, ba_bridge.Bridge } fails { FarmError } {
+    std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
     let now = now_ms
     while !stop_is_set(stop) {
         cb_expire_invites_tick(mut b, h, now)
@@ -1408,7 +1415,7 @@ priv fn cb_fd_write_all(fd: i32, data: [u8], timeout_ms: i32) -> () needs { Farm
 pub fn cb_listen(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   cloud_forward_sock: str, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Dns,
-    std.sys.Random, std.sys.TlsRoots, tls.Tls, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+    std.sys.Random, std.sys.TlsRoots, tls.Tls, FarmTransport } fails { FarmError } {
     let cap_raw = try { rand_hash32()? } catch { e => fail farm_err(.Io, e.message) }
     let l = ipc_listen(cloud_forward_sock, Hash32 { raw: cap_raw })?
     b.forward_sock = cloud_forward_sock.clone()
@@ -1429,7 +1436,7 @@ pub fn cb_handle_forward(mut b: CBBroker,
   h: view std.sync.Shared<std.sync.Mutex<BrokerState>>, s: IpcStream,
   stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
   needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Dns,
-    std.sys.Random, std.sys.TlsRoots, tls.Tls, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+    std.sys.Random, std.sys.TlsRoots, tls.Tls, FarmTransport } fails { FarmError } {
     let _ = stop
     let owned = IpcStream { fd: s.fd, is_local: s.is_local }
     defer ipc_close(owned)
@@ -1873,7 +1880,7 @@ priv fn cb_lease_finish(mut g: CBLeaseGuard, committed: bool) -> () needs { Farm
 priv fn cb_handle_submit_job(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   stream: u64, peer: Hash32, header: CBSubmitHeader,
   stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
-  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, FarmTransport, ba_bridge.Bridge } fails { CBBrokerError } {
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, FarmTransport } fails { CBBrokerError } {
     cb_validate_submit(header)?
     let total_bytes = header.scene_len
     for ext in header.ext_bundles {
@@ -2118,7 +2125,7 @@ priv fn cb_try_acquire_lease(mut b: CBBroker, h: view std.sync.Shared<std.sync.M
 
 priv fn cb_serve_endpoint(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   ep: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
-  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } {
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport } {
     while !stop_is_set(stop) {
         let conn_opt = try { FarmTransport.accept(ep, 100i64)? } catch { _ => return }
         let _ = try { cb_handle_conn(mut b, h, conn_opt, stop)? } catch { _ => () }
@@ -2127,7 +2134,7 @@ priv fn cb_serve_endpoint(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mute
 
 pub fn cb_handle_conn(mut b: CBBroker, h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
   conn: u64, stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
-  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+  needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Random, FarmTransport } fails { FarmError } {
     let info_opt = try { FarmTransport.conn_info(conn)? } catch { _ => return }
     let peer = info_opt.remote_id
     if !cb_peer_auth_ok(h, peer) {

@@ -1,0 +1,1950 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.farm_abi
+
+pub const MAX_PEERS: u64 = ba_farm.MAX_PEERS
+pub const MAX_SIDE: u32 = ba_farm.MAX_SIDE
+pub const WORKER_FILE_BYTES: u64 = ba_farm.WORKER_FILE_BYTES
+pub const WORKER_SCRATCH_BYTES: u64 = ba_farm.WORKER_SCRATCH_BYTES
+pub const MAX_SCENE_BYTES: u64 = ba_farm.MAX_SCENE_BYTES
+pub const linked_MAX_INDEX: u64 = 2097152u64
+
+pub struct Worker {
+    pub id: str
+    pub hostname: str
+    pub label: str
+    pub state: str
+    pub device: ba_farm.Device
+    pub target: str
+    pub has_blood: bool
+    pub extensions: Vec<ba_farm.InstalledExt>
+}
+
+pub struct OfflineWorker {
+    pub id: str
+    pub hostname: str
+    pub label: str
+}
+
+pub struct Roster {
+    pub workers: Vec<Worker>
+    pub aliases: Vec<(str, str)>
+    pub offline: Vec<OfflineWorker>
+}
+
+pub enum Outcome {
+    Local { reason: str }
+    Complete
+    HomeOnly { value: std.json.Value }
+    Mixed { device: ba_farm.Device }
+}
+
+pub trait RenderLane {
+    fn scene_label(l: Self) -> Option<str> {
+        .None
+    }
+    fn render(mut l: Self, unit: ba_farm.Unit) -> Result<Vec<u8>, ba_protocol.CommandError>
+    fn verified(mut l: Self, unit: ba_farm.Unit, png: [u8], elapsed_ms: u64) -> Result<(), ba_protocol.CommandError>
+}
+
+pub fn device_from_backend(s: str) -> Option<ba_farm.Device> {
+    match s {
+        "CPU" => .Some(ba_farm.Device.Cpu),
+        "OPTIX" => .Some(ba_farm.Device.Optix),
+        "CUDA" => .Some(ba_farm.Device.Cuda),
+        "HIP" => .Some(ba_farm.Device.Hip),
+        "ONEAPI" => .Some(ba_farm.Device.Oneapi),
+        "METAL" => .Some(ba_farm.Device.Metal),
+        _ => .None
+    }
+}
+
+pub fn device_backend(d: ba_farm.Device) -> str {
+    match d {
+        .Cpu => "CPU",
+        .Optix => "OPTIX",
+        .Cuda => "CUDA",
+        .Hip => "HIP",
+        .Oneapi => "ONEAPI",
+        .Metal => "METAL"
+    }
+}
+
+pub fn calibration_from_str(s: str) -> Option<ba_farm.Calibration> {
+    if ba_commands.jv.eq_ci(s, "default") {
+        return .Some(ba_farm.Calibration.Default)
+    }
+    if ba_commands.jv.eq_ci(s, "strict") {
+        return .Some(ba_farm.Calibration.Strict)
+    }
+    if ba_commands.jv.eq_ci(s, "off") {
+        return .Some(ba_farm.Calibration.Off)
+    }
+    .None
+}
+
+pub fn calibration_as_str(c: ba_farm.Calibration) -> str {
+    match c {
+        .Default => "default",
+        .Strict => "strict",
+        .Off => "off"
+    }
+}
+
+pub fn recipe_dimensions(r: ba_farm.Recipe) -> Option<[u32; 2]> {
+    let max_pct: u32 = 32767u32
+    if r.percentage < 1u32 || r.percentage > max_pct {
+        return .None
+    }
+    if r.samples < 1u32 || r.samples > 16777216u32 {
+        return .None
+    }
+    let max_side: u32 = ba_farm.MAX_SIDE
+    if r.width < 1u32 || r.width > max_side {
+        return .None
+    }
+    if r.height < 1u32 || r.height > max_side {
+        return .None
+    }
+    let w64: u64 = (r.width.to_u64() * r.percentage.to_u64()) / 100u64
+    let h64: u64 = (r.height.to_u64() * r.percentage.to_u64()) / 100u64
+    let max_side64: u64 = max_side.to_u64()
+    if w64 < 1u64 || w64 > max_side64 {
+        return .None
+    }
+    if h64 < 1u64 || h64 > max_side64 {
+        return .None
+    }
+    .Some([w64.to_u32(), h64.to_u32()])
+}
+
+pub fn is_home(selector: str) -> bool {
+    ba_commands.jv.eq_ci(selector, "home") || ba_commands.jv.eq_ci(selector, "local")
+}
+
+pub fn Roster.from_svc(r: ba_commands.svc.types.FarmRoster) -> Roster {
+    let workers = Vec.new<Worker>()
+    let n: u64 = r.workers.len()
+    let i: u64 = 0
+    while i < n {
+        let w_opt: Option<ba_commands.svc.types.FarmWorkerInfo> = r.workers.get_cloned(i)
+        if w_opt is .Some(w) {
+            let exts = Vec.new<ba_farm.InstalledExt>()
+            let j: u64 = 0
+            while j < w.extensions.len() {
+                let e_opt: Option<str> = w.extensions.get_cloned(j)
+                if e_opt is .Some(e) {
+                    exts.push(ba_farm.InstalledExt { id: e, version: "", blake3: ba_farm.ZERO_HASH32 })
+                }
+                j = j + 1u64
+            }
+            let dev: ba_farm.Device = match device_from_any(w.device) {
+                .Some(d) => d,
+                .None => ba_farm.Device.Cpu
+            }
+            workers.push(Worker {
+                id: w.id,
+                hostname: w.hostname,
+                label: w.label,
+                state: w.state,
+                device: dev,
+                target: w.target,
+                has_blood: w.has_blood,
+                extensions: exts
+            })
+        }
+        i = i + 1u64
+    }
+    let aliases = Vec.new<(str, str)>()
+    let an: u64 = r.aliases.len()
+    let ai: u64 = 0
+    while ai < an {
+        let a_opt: Option<(str, str)> = r.aliases.get_cloned(ai)
+        if a_opt is .Some(a) {
+            aliases.push(a)
+        }
+        ai = ai + 1u64
+    }
+    let offline = Vec.new<OfflineWorker>()
+    let on: u64 = r.offline.len()
+    let oi: u64 = 0
+    while oi < on {
+        let o_opt: Option<ba_commands.svc.types.FarmOfflineWorker> = r.offline.get_cloned(oi)
+        if o_opt is .Some(o) {
+            offline.push(OfflineWorker { id: o.id, hostname: o.hostname, label: o.label })
+        }
+        oi = oi + 1u64
+    }
+    Roster { workers: workers, aliases: aliases, offline: offline }
+}
+
+pub fn Roster.from_ba_farm(r: ba_farm.Roster) -> Roster {
+    let workers = Vec.new<Worker>()
+    let n: u64 = r.workers.len()
+    let i: u64 = 0
+    while i < n {
+        let w_opt: Option<ba_farm.WorkerSummary> = r.workers.get_cloned(i)
+        if w_opt is .Some(w) {
+            workers.push(Worker {
+                id: w.id,
+                hostname: w.hostname,
+                label: w.label,
+                state: w.state,
+                device: w.device,
+                target: w.target,
+                has_blood: w.has_blood,
+                extensions: w.extensions
+            })
+        }
+        i = i + 1u64
+    }
+    let aliases = Vec.new<(str, str)>()
+    let an: u64 = r.aliases.len()
+    let ai: u64 = 0
+    while ai < an {
+        let a_opt: Option<ba_farm.RosterAlias> = r.aliases.get_cloned(ai)
+        if a_opt is .Some(a) {
+            let pair: (str, str) = (a.name, a.id)
+            aliases.push(pair)
+        }
+        ai = ai + 1u64
+    }
+    let offline = Vec.new<OfflineWorker>()
+    let on: u64 = r.offline.len()
+    let oi: u64 = 0
+    while oi < on {
+        let o_opt: Option<ba_farm.OfflineWorker> = r.offline.get_cloned(oi)
+        if o_opt is .Some(o) {
+            offline.push(OfflineWorker { id: o.id, hostname: o.hostname, label: o.label })
+        }
+        oi = oi + 1u64
+    }
+    Roster { workers: workers, aliases: aliases, offline: offline }
+}
+
+pub fn Roster.resolve(r: Roster, selector: str) -> Result<Worker, ba_protocol.CommandError> {
+    if is_home(selector) {
+        let exts = Vec.new<ba_farm.InstalledExt>()
+        return .Ok(Worker {
+            id: "home",
+            hostname: "home",
+            label: "Home",
+            state: "idle",
+            device: ba_farm.Device.Cpu,
+            target: "",
+            has_blood: true,
+            extensions: exts
+        })
+    }
+    let prefix: bool = is_hex_prefix_selector(selector)
+    let alias_ids = Vec.new<str>()
+    let an: u64 = r.aliases.len()
+    let ai: u64 = 0
+    while ai < an {
+        let a_opt: Option<(str, str)> = r.aliases.get_cloned(ai)
+        if a_opt is .Some(a) {
+            if ba_commands.jv.eq_ci(a.0, selector) {
+                alias_ids.push(a.1)
+            }
+        }
+        ai = ai + 1u64
+    }
+    let matches = Vec.new<Worker>()
+    let n: u64 = r.workers.len()
+    let i: u64 = 0
+    while i < n {
+        let w_opt: Option<Worker> = r.workers.get_cloned(i)
+        if w_opt is .Some(w) {
+            let hit: bool = selector_hits(selector, prefix, alias_ids, w.id, w.hostname, w.label)
+            if hit {
+                matches.push(w)
+            }
+        }
+        i = i + 1u64
+    }
+    if matches.len() == 0u64 {
+        let offline_matches = Vec.new<OfflineWorker>()
+        let on: u64 = r.offline.len()
+        let oi: u64 = 0
+        while oi < on {
+            let o_opt: Option<OfflineWorker> = r.offline.get_cloned(oi)
+            if o_opt is .Some(o) {
+                let hit: bool = selector_hits(selector, prefix, alias_ids, o.id, o.hostname, o.label)
+                if hit {
+                    offline_matches.push(o)
+                }
+            }
+            oi = oi + 1u64
+        }
+        if offline_matches.len() == 0u64 {
+            let detail: std.json.Value = detail_reason("unknown_offline_or_unauthorized")
+            return .Err(r.error(mut detail))
+        }
+        if offline_matches.len() == 1u64 {
+            let o_opt: Option<OfflineWorker> = offline_matches.get_cloned(0)
+            if o_opt is .Some(o) {
+                let detail: std.json.Value = detail_reason_worker("worker_offline", o.id)
+                return .Err(r.error(mut detail))
+            }
+        }
+        let mid = Vec.new<str>()
+        let j: u64 = 0
+        while j < offline_matches.len() {
+            let o_opt: Option<OfflineWorker> = offline_matches.get_cloned(j)
+            if o_opt is .Some(o) {
+                mid.push(o.id)
+            }
+            j = j + 1u64
+        }
+        let detail: std.json.Value = detail_reason_matches("ambiguous_worker", mid)
+        return .Err(r.error(mut detail))
+    }
+    if matches.len() == 1u64 {
+        let w_opt: Option<Worker> = matches.get_cloned(0)
+        if w_opt is .Some(w) {
+            if w.state == "idle" {
+                return .Ok(w)
+            }
+            let detail: std.json.Value = detail_reason_worker("worker_busy", w.id)
+            return .Err(r.error(mut detail))
+        }
+    }
+    let mid = Vec.new<str>()
+    let j: u64 = 0
+    while j < matches.len() {
+        let w_opt: Option<Worker> = matches.get_cloned(j)
+        if w_opt is .Some(w) {
+            mid.push(w.id)
+        }
+        j = j + 1u64
+    }
+    let detail: std.json.Value = detail_reason_matches("ambiguous_worker", mid)
+    return .Err(r.error(mut detail))
+}
+
+pub fn Roster.error(r: Roster, mut detail: std.json.Value) -> ba_protocol.CommandError {
+    let ids = Vec.new<str>()
+    ids.push("home")
+    let n: u64 = r.workers.len()
+    let i: u64 = 0
+    while i < n {
+        let w_opt: Option<Worker> = r.workers.get_cloned(i)
+        if w_opt is .Some(w) {
+            ids.push(w.id)
+        }
+        i = i + 1u64
+    }
+    let ids_joined: str = join_str(ids, ", ")
+    let ids_view = ids.view_of()
+    let ids_val: std.json.Value = ba_commands.jv.str_list_v(ids_view)
+    ba_commands.jv.set(mut detail, "available_workers", move ids_val)
+    let reason: str = match ba_commands.jv.str_at(detail, "reason") {
+        .Some(s) => s.clone(),
+        .None => "worker_unavailable"
+    }
+    let message: str = match ba_commands.jv.str_at(detail, "detail") {
+        .Some(s) => s.clone(),
+        .None => reason_message(reason)
+    }
+    let msg: str = "Cannot render on requested worker: $message. Available workers: $ids_joined"
+    let hint: str = match reason {
+        "asset_outside_root" => "Sensitive credential, Baku state, or system paths cannot be shared with farm workers.",
+        "library_override" => "Linked library overrides require a bundled export; check the linked .blend paths.",
+        "missing_data" => "Restore missing libraries and assets, then reopen the shot.",
+        _ => "Check ba status and the session grant; use an unambiguous worker ID."
+    }
+    let detail_owned: std.json.Value = detail.clone()
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg)
+        .with_hint(hint)
+        .with_details(detail_owned)
+}
+
+pub fn encode_run_spec_le(spec: ba_farm.RunSpec) -> Result<Vec<u8>, str> {
+    .Ok(ba_farm.cb_encode_run_spec(spec))
+}
+
+pub fn decode_run_spec_le(data: [u8]) -> Result<ba_farm.RunSpec, str> {
+    let r: Result<ba_farm.RunSpec, ba_farm.FarmError> = try ba_farm.cb_decode_run_spec(data)
+    match r {
+        .Ok(spec) => .Ok(spec),
+        .Err(e) => .Err(ba_farm.FarmError.format(e)),
+    }
+}
+
+pub fn linked_portable(name: str) -> bool {
+    ba_farm.linked_name_portable(name)
+}
+
+pub fn linked_validate(idx: ba_farm.LinkedIndex, payload: u64) -> Result<(), str> {
+    if idx.files.len() == 0u64 || idx.files.len() > ba_farm.linked_MAX_FILES.to_u64() || payload > ba_farm.MAX_SCENE_BYTES {
+        return .Err("invalid asset count or size")
+    }
+    let names: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    let remaining: u64 = payload
+    remaining = linked_validate_entry(mut names, idx.scene, idx.scene_len, remaining)?
+    let i: u64 = 0
+    while i < idx.files.len() {
+        let e_opt: Option<ba_farm.LinkedEntry> = idx.files.get_cloned(i)
+        let .Some(e) = e_opt else { return .Err("invalid or duplicate linked asset") }
+        remaining = linked_validate_entry(mut names, e.name, e.len, remaining)?
+        i = i + 1u64
+    }
+    if remaining != 0u64 {
+        return .Err("unindexed linked asset bytes")
+    }
+    .Ok(())
+}
+
+pub fn linked_encode(idx: ba_farm.LinkedIndex, payload: u64) -> Result<Vec<u8>, str> {
+    linked_validate(idx, payload)?
+    let footer: Vec<u8> = ba_farm.linked_index_encode(idx, true)
+    if footer.len() > linked_MAX_INDEX + 12u64 {
+        return .Err("linked index too large")
+    }
+    .Ok(footer)
+}
+
+pub fn linked_parse(bytes: [u8]) -> Result<Option<ba_farm.LinkedIndex>, str> {
+    let r: Result<Option<ba_farm.LinkedIndex>, ba_farm.FarmError> = try ba_farm.linked_index_parse(bytes)
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ba_farm.FarmError.format(e))
+    }
+}
+
+pub fn linked_append_bundle(mut out: Vec<u8>, idx: ba_farm.LinkedIndex) -> Result<(), str> {
+    let payload: u64 = out.len()
+    let footer: Vec<u8> = linked_encode(idx, payload)?
+    let i: u64 = 0
+    while i < footer.len() {
+        let b_opt: Option<u8> = footer.get_cloned(i)
+        if b_opt is .Some(b) {
+            out.push(b)
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+pub fn linked_unlinked_len(bytes: [u8]) -> u64 {
+    let total: u64 = bytes.len()
+    match linked_parse(bytes) {
+        .Ok(opt) => match opt {
+            .Some(idx) => {
+                let sum: u64 = idx.scene_len
+                let i: u64 = 0
+                while i < idx.files.len() {
+                    let e_opt: Option<ba_farm.LinkedEntry> = idx.files.get_cloned(i)
+                    if e_opt is .Some(e) {
+                        sum = std.u64.saturating_add(sum, e.len)
+                    }
+                    i = i + 1u64
+                }
+                sum
+            },
+            .None => total
+        },
+        .Err(_) => total
+    }
+}
+
+pub fn linked_extract_files(bytes: [u8]) -> Result<Vec<(str, Vec<u8>)>, str> {
+    let out = Vec.new<(str, Vec<u8>)>()
+    let idx_opt: Option<ba_farm.LinkedIndex> = linked_parse(bytes)?
+    let .Some(idx) = idx_opt else { return .Ok(out) }
+    let c: ba_commands.jv.BinCursor = ba_commands.jv.BinCursor.new()
+    c.skip(bytes, idx.scene_len)?
+    let i: u64 = 0
+    while i < idx.files.len() {
+        let e_opt: Option<ba_farm.LinkedEntry> = idx.files.get_cloned(i)
+        let .Some(e) = e_opt else { return .Err("invalid linked index") }
+        let data: Vec<u8> = c.bytes(bytes, e.len)?
+        let pair: (str, Vec<u8>) = (e.name, data)
+        out.push(pair)
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn device_from_any(s: str) -> Option<ba_farm.Device> {
+    let up: str = ba_commands.jv.upper(s)
+    match device_from_backend(up) {
+        .Some(d_up) => .Some(d_up),
+        .None => match ba_farm.Device.from_str(s) {
+            .Some(d_s) => .Some(d_s),
+            .None => {
+                let lo: str = ba_commands.jv.lower(s)
+                ba_farm.Device.from_str(lo)
+            }
+        }
+    }
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_hex_prefix_selector(selector: str) -> bool {
+    if selector.len() < 8u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < selector.len() {
+        if !is_ascii_hex_byte(selector.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        return b + 32u8
+    }
+    b
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn alias_ids_contains_ci(ids: Vec<str>, target: str) -> bool {
+    let i: u64 = 0
+    while i < ids.len() {
+        let s_opt: Option<str> = ids.get_cloned(i)
+        if s_opt is .Some(s) {
+            if ba_commands.jv.eq_ci(s, target) {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn selector_hits(selector: str, prefix: bool, aliases: Vec<str>, id: str, hostname: str, label: str) -> bool {
+    if prefix {
+        return starts_with_ci(id, selector)
+    }
+    if aliases.len() > 0u64 {
+        return alias_ids_contains_ci(aliases, id)
+    }
+    selector.len() > 0u64 && (ba_commands.jv.eq_ci(hostname, selector) || ba_commands.jv.eq_ci(label, selector))
+}
+
+priv fn join_str(items: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < items.len() {
+        let s_opt: Option<str> = items.get_cloned(i)
+        if s_opt is .Some(s) {
+            if i > 0u64 {
+                out.push(sep)
+            }
+            out.push(s)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn reason_message(reason: str) -> str {
+    match reason {
+        "unknown_offline_or_unauthorized" => "unknown, offline or not authorized for this session",
+        "ambiguous_worker" => "ambiguous worker name or ID prefix",
+        "strict_requires_home_comparison" => "strict calibration would require a home frame",
+        "session_not_granted" => "no worker grant for this session",
+        "local_priority" => "worker yielded to local work",
+        _ => reason.clone()
+    }
+}
+
+priv fn obj_set_str(mut obj: std.json.Value, key: str, value: str) {
+    let v: std.json.Value = ba_commands.jv.str_v(value)
+    ba_commands.jv.set(mut obj, key, move v)
+}
+
+priv fn detail_reason(reason: str) -> std.json.Value {
+    let d: std.json.Value = ba_commands.jv.obj()
+    obj_set_str(mut d, "reason", reason)
+    d
+}
+
+priv fn detail_reason_worker(reason: str, worker: str) -> std.json.Value {
+    let d: std.json.Value = detail_reason(reason)
+    obj_set_str(mut d, "worker", worker)
+    d
+}
+
+priv fn detail_reason_matches(reason: str, matches: Vec<str>) -> std.json.Value {
+    let d: std.json.Value = detail_reason(reason)
+    let arr = Vec.new<std.json.Value>()
+    let i: u64 = 0
+    while i < matches.len() {
+        let m_opt: Option<str> = matches.get_cloned(i)
+        if m_opt is .Some(m) {
+            let mv: std.json.Value = ba_commands.jv.str_v(m)
+            arr.push(mv)
+        }
+        i = i + 1u64
+    }
+    let lv: std.json.Value = ba_commands.jv.list_v(move arr)
+    ba_commands.jv.set(mut d, "matches", move lv)
+    d
+}
+
+priv fn u32_len(n: u64, what: str) -> Result<u32, str> {
+    if n > 4294967295u64 {
+        return .Err(what.clone())
+    }
+    .Ok(n.to_u32())
+}
+
+priv fn check_count(c: ba_commands.jv.BinCursor, data: [u8], n: u64, min_elem: u64, what: str) -> Result<(), str> {
+    let rem: u64 = c.remaining(data)
+    let need_opt: Option<u64> = ba_commands.jv.mul_u64(n, min_elem)
+    match need_opt {
+        .Some(need) => {
+            if need > rem {
+                return .Err(what.clone())
+            }
+            .Ok(())
+        },
+        .None => .Err(what.clone())
+    }
+}
+
+priv fn linked_validate_entry(mut names: std.BTreeMap<str, str>, name: str, len: u64, remaining: u64) -> Result<u64, str> {
+    if len == 0u64 || !linked_portable(name) {
+        return .Err("invalid or duplicate linked asset")
+    }
+    let low: str = ba_commands.jv.lower(name)
+    if names.contains(low) {
+        return .Err("invalid or duplicate linked asset")
+    }
+    let low_key: str = low.clone()
+    names.insert(move low, move low_key)
+    if len > remaining {
+        return .Err("invalid linked asset extent")
+    }
+    .Ok(remaining - len)
+}
+
+priv fn encode_provenance_str(p: ba_farm.ExtProvenance) -> str {
+    let obj: std.json.Value = ba_commands.jv.obj()
+    obj_set_str(mut obj, "id", p.id)
+    obj_set_str(mut obj, "version", p.version)
+    let ids_json = Vec.new<std.json.Value>()
+    let ei: u64 = 0
+    while ei < p.eval_ids.len() {
+        let e_opt: Option<str> = p.eval_ids.get_cloned(ei)
+        if e_opt is .Some(eid) {
+            let ev: std.json.Value = ba_commands.jv.str_v(eid)
+            ids_json.push(ev)
+        }
+        ei = ei + 1u64
+    }
+    let ids_val: std.json.Value = ba_commands.jv.list_v(move ids_json)
+    ba_commands.jv.set(mut obj, "eval_ids", move ids_val)
+    obj_set_str(mut obj, "source", p.source)
+    obj_set_str(mut obj, "repository", p.repository)
+    obj_set_str(mut obj, "commit", p.commit)
+    match p.blake3 {
+        .Some(h) => {
+            let hx: str = ba_commands.jv.hex_32(h.raw)
+            obj_set_str(mut obj, "blake3", hx)
+        },
+        .None => {
+            let nv: std.json.Value = ba_commands.jv.null_v()
+            ba_commands.jv.set(mut obj, "blake3", move nv)
+        }
+    }
+    let rel_json = Vec.new<std.json.Value>()
+    let ri: u64 = 0
+    while ri < p.releases.len() {
+        let r_opt: Option<ba_farm.ExtRelease> = p.releases.get_cloned(ri)
+        if r_opt is .Some(rel) {
+            let ro: std.json.Value = ba_commands.jv.obj()
+            obj_set_str(mut ro, "target", rel.target)
+            obj_set_str(mut ro, "url", rel.url)
+            rel_json.push(ro)
+        }
+        ri = ri + 1u64
+    }
+    let rel_val: std.json.Value = ba_commands.jv.list_v(move rel_json)
+    ba_commands.jv.set(mut obj, "releases", move rel_val)
+    let arr: std.json.Value = ba_commands.jv.arr()
+    ba_commands.jv.push(mut arr, move obj)
+    ba_commands.jv.encode(arr)
+}
+
+priv fn req_json_str(v: std.json.Value, key: str) -> Result<str, str> {
+    match ba_commands.jv.str_at(v, key) {
+        .Some(s) => .Ok(s.clone()),
+        .None => .Err("missing extension provenance field: $key")
+    }
+}
+
+priv fn decode_str_list(v: std.json.Value, key: str) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    let val_opt: Option<std.json.Value> = ba_commands.jv.get(v, key)
+    let .Some(val) = val_opt else { return .Err("missing extension provenance field: $key") }
+    let items: Vec<std.json.Value> = ba_commands.jv.items(val)
+    let i: u64 = 0
+    while i < items.len() {
+        let it_opt: Option<std.json.Value> = items.get_cloned(i)
+        let .Some(it) = it_opt else { return .Err("invalid extension provenance list") }
+        match it {
+            .Str { value } => out.push(value),
+            _ => return .Err("invalid extension provenance list")
+        }
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn decode_releases(v: std.json.Value, key: str) -> Result<Vec<ba_farm.ExtRelease>, str> {
+    let out = Vec.new<ba_farm.ExtRelease>()
+    let val_opt: Option<std.json.Value> = ba_commands.jv.get(v, key)
+    let .Some(val) = val_opt else { return .Ok(out) }
+    let items: Vec<std.json.Value> = ba_commands.jv.items(val)
+    let i: u64 = 0
+    while i < items.len() {
+        let it_opt: Option<std.json.Value> = items.get_cloned(i)
+        let .Some(it) = it_opt else { return .Err("invalid extension provenance releases") }
+        let target: str = req_json_str(it, "target")?
+        let url: str = req_json_str(it, "url")?
+        out.push(ba_farm.ExtRelease { target: target, url: url })
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn opt_hex_hash32(v: std.json.Value, key: str) -> Result<Option<ba_farm.Hash32>, str> {
+    let val_opt: Option<std.json.Value> = ba_commands.jv.get(v, key)
+    let .Some(val) = val_opt else { return .Ok(.None) }
+    match val {
+        .Null => .Ok(.None),
+        .Str { value } => {
+            let dec: Result<Vec<u8>, str> = ba_commands.jv.hex_decode(value)
+            let bytes: Vec<u8> = match dec {
+                .Ok(b) => b,
+                .Err(_) => return .Err("invalid extension provenance blake3")
+            }
+            if bytes.len() != 32u64 {
+                return .Err("invalid extension provenance blake3")
+            }
+            let bv = bytes.view_of()
+            let c: ba_commands.jv.BinCursor = ba_commands.jv.BinCursor.new()
+            let arr_res: Result<[u8; 32], str> = c.arr32(bv)
+            let raw: [u8; 32] = match arr_res {
+                .Ok(a) => a,
+                .Err(_) => return .Err("invalid extension provenance blake3")
+            }
+            .Ok(.Some(ba_farm.Hash32 { raw: raw }))
+        },
+        _ => .Err("invalid extension provenance blake3")
+    }
+}
+
+priv fn decode_provenance_value(obj: std.json.Value) -> Result<ba_farm.ExtProvenance, str> {
+    let id: str = req_json_str(obj, "id")?
+    let version: str = req_json_str(obj, "version")?
+    let eval_ids: Vec<str> = decode_str_list(obj, "eval_ids")?
+    let source: str = req_json_str(obj, "source")?
+    let repository: str = req_json_str(obj, "repository")?
+    let commit: str = req_json_str(obj, "commit")?
+    let blake3: Option<ba_farm.Hash32> = opt_hex_hash32(obj, "blake3")?
+    let releases: Vec<ba_farm.ExtRelease> = decode_releases(obj, "releases")?
+    .Ok(ba_farm.ExtProvenance {
+        id: id,
+        version: version,
+        eval_ids: eval_ids,
+        source: source,
+        repository: repository,
+        commit: commit,
+        blake3: blake3,
+        releases: releases
+    })
+}
+
+priv fn decode_provenance_bytes(pb: [u8]) -> Result<ba_farm.ExtProvenance, str> {
+    let parsed: Result<std.json.Value, str> = ba_commands.jv.parse_bytes(pb)
+    let val: std.json.Value = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return .Err("invalid extension provenance: $e")
+    }
+    let is_obj: bool = ba_commands.jv.has(val, "id")
+    let obj: std.json.Value = if is_obj {
+        val
+    } else {
+        let items: Vec<std.json.Value> = ba_commands.jv.items(val)
+        if items.len() == 0u64 {
+            return .Err("invalid extension provenance")
+        }
+        match items.get_cloned(0) {
+            .Some(x) => x,
+            .None => return .Err("invalid extension provenance")
+        }
+    }
+    decode_provenance_value(obj)
+}
+
+priv fn write_ext_spec(mut w: ba_commands.jv.BinWriter, ext: ba_farm.ExtSpec) -> Result<(), str> {
+    w.put_bool(ext.bake_actors)
+    let nreq: u32 = u32_len(ext.required.len(), "BCB1 list length exceeds u32")?
+    w.put_u32_le(nreq)
+    let i: u64 = 0
+    while i < ext.required.len() {
+        let req_opt: Option<ba_farm.ExtRequirement> = ext.required.get_cloned(i)
+        let .Some(req) = req_opt else { return .Err("invalid extension requirement") }
+        w.lp_str(req.id)
+        let neval: u32 = u32_len(req.eval_ids.len(), "BCB1 list length exceeds u32")?
+        w.put_u32_le(neval)
+        let j: u64 = 0
+        while j < req.eval_ids.len() {
+            let e_opt: Option<str> = req.eval_ids.get_cloned(j)
+            let .Some(eid) = e_opt else { return .Err("invalid extension requirement") }
+            w.lp_str(eid)
+            j = j + 1u64
+        }
+        match req.provenance {
+            .Some(p) => {
+                w.put_u8(1u8)
+                let pstr: str = encode_provenance_str(p)
+                w.lp_str(pstr)
+            },
+            .None => {
+                w.put_u8(0u8)
+            }
+        }
+        i = i + 1u64
+    }
+    let nsrc: u32 = u32_len(ext.sources.len(), "BCB1 list length exceeds u32")?
+    w.put_u32_le(nsrc)
+    let k: u64 = 0
+    while k < ext.sources.len() {
+        let s_opt: Option<ba_farm.ExtSource> = ext.sources.get_cloned(k)
+        let .Some(src) = s_opt else { return .Err("invalid extension source") }
+        w.lp_str(src.id)
+        w.lp_str(src.source)
+        w.opt_str(src.target)
+        k = k + 1u64
+    }
+    .Ok(())
+}
+
+priv fn read_ext_spec(mut c: ba_commands.jv.BinCursor, bytes: [u8]) -> Result<ba_farm.ExtSpec, str> {
+    let bake_actors: bool = c.read_bool(bytes)?
+    let nreq_u32: u32 = c.read_u32_le(bytes)?
+    let nreq: u64 = nreq_u32.to_u64()
+    check_count(c, bytes, nreq, 9u64, "BCB1 extension list")?
+    let required = Vec.new<ba_farm.ExtRequirement>()
+    let i: u64 = 0
+    while i < nreq {
+        let req_id: str = c.lp_str(bytes)?
+        let neval_u32: u32 = c.read_u32_le(bytes)?
+        let neval: u64 = neval_u32.to_u64()
+        check_count(c, bytes, neval, 4u64, "BCB1 eval_ids list")?
+        let eval_ids = Vec.new<str>()
+        let j: u64 = 0
+        while j < neval {
+            let eid: str = c.lp_str(bytes)?
+            eval_ids.push(eid)
+            j = j + 1u64
+        }
+        let prov_flag: u8 = c.read_u8(bytes)?
+        let prov: Option<ba_farm.ExtProvenance> = if prov_flag == 0u8 {
+            .None
+        } else if prov_flag == 1u8 {
+            let pb: Vec<u8> = c.lp_bytes(bytes)?
+            let pv = pb.view_of()
+            let p: ba_farm.ExtProvenance = decode_provenance_bytes(pv)?
+            .Some(p)
+        } else {
+            return .Err("invalid extension provenance flag")
+        }
+        required.push(ba_farm.ExtRequirement { id: req_id, eval_ids: eval_ids, provenance: prov })
+        i = i + 1u64
+    }
+    let nsrc_u32: u32 = c.read_u32_le(bytes)?
+    let nsrc: u64 = nsrc_u32.to_u64()
+    check_count(c, bytes, nsrc, 9u64, "BCB1 extension sources")?
+    let sources = Vec.new<ba_farm.ExtSource>()
+    let k: u64 = 0
+    while k < nsrc {
+        let sid: str = c.lp_str(bytes)?
+        let ssrc: str = c.lp_str(bytes)?
+        let stgt: Option<str> = c.opt_str(bytes)?
+        sources.push(ba_farm.ExtSource { id: sid, source: ssrc, target: stgt })
+        k = k + 1u64
+    }
+    .Ok(ba_farm.ExtSpec { required: required, sources: sources, bake_actors: bake_actors })
+}
+// ---------------------------------------------------------------------------
+// Farm extension options and scene-required extension provenance
+// ---------------------------------------------------------------------------
+
+pub fn parse_ext_source_flag(spec: str) -> Result<ba_farm.ExtSource, ba_protocol.CommandError> {
+    let pair = ba_commands.jv.split_once(spec.clone(), "=")
+    let .Some(p) = pair else {
+        return .Err(ba_commands.jv.err_val_hint("invalid --ext-source '${spec}': expected <ID>=<PATH|URL> (or <ID>@<TARGET>=<PATH|URL>)", "Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>."))
+    }
+    let source = std.text.trim(p.1.clone())
+    if source.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val_hint("invalid --ext-source '${spec}': source path or URL must not be empty", "Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>."))
+    }
+    let at = ba_commands.jv.split_once(p.0.clone(), "@")
+    let id = match at.clone() {
+        .Some(ap) => std.text.trim(ap.0.clone()),
+        .None => std.text.trim(p.0.clone()),
+    }
+    let target: Option<str> = match at {
+        .Some(ap) => {
+            let t = std.text.trim(ap.1.clone())
+            if t.len() == 0u64 {
+                return .Err(ba_commands.jv.err_val_hint("invalid --ext-source '${spec}': target after '@' must not be empty", "Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>."))
+            }
+            .Some(t)
+        },
+        .None => .None,
+    }
+    if id.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val_hint("invalid --ext-source '${spec}': extension ID must not be empty", "Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>."))
+    }
+    .Ok(ba_farm.ExtSource { id: id, source: source, target: target })
+}
+
+pub fn parse_ext_options(params: std.json.Value) -> Result<(Vec<ba_farm.ExtSource>, bool), ba_protocol.CommandError> {
+    let bake_actors: bool = ba_commands.jv.bool_or(params.clone(), "bake_actors", false)
+    let require_explicit: bool = match ba_commands.jv.bool_at(params.clone(), "require_extensions") {
+        .Some(v) => v,
+        .None => false,
+    }
+    if bake_actors && require_explicit {
+        return .Err(ba_commands.jv.err_val_hint("--require-extensions and --bake-actors are mutually exclusive", "Omit --bake-actors to run live native extensions on workers, or omit --require-extensions to bake actor geometry."))
+    }
+    let sources = Vec.new<ba_farm.ExtSource>()
+    match ba_commands.jv.get(params.clone(), "ext_sources") {
+        .Some(v) => {
+            if !(v is .Null) {
+                if !(v is .List { items: _ }) {
+                    return .Err(ba_commands.jv.err_val_hint("ext_sources entries must be strings of the form <ID>=<PATH|URL>", "Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>."))
+                }
+                let arr: Vec<std.json.Value> = ba_commands.jv.items(v)
+                let i: u64 = 0u64
+                while i < arr.len() {
+                    let item = arr[i].clone()
+                    match item {
+                        .Str { value } => {
+                            let parsed = parse_ext_source_flag(value.clone())
+                            match parsed {
+                                .Ok(src) => sources.push(src),
+                                .Err(e) => return .Err(e),
+                            }
+                        },
+                        _ => return .Err(ba_commands.jv.err_val_hint("ext_sources entries must be strings of the form <ID>=<PATH|URL>", "Use --ext-source <ID>=<PATH|URL> or --ext-source <ID>@<TARGET>=<PATH|URL>.")),
+                    }
+                    i = i + 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+    .Ok((sources, bake_actors))
+}
+
+priv fn ext_str_list_contains(items: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == needle { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn ext_starts_with_eval(eval_id: str, ext_id: str) -> bool {
+    if ext_id.len() == 0u64 || eval_id.len() <= ext_id.len() {
+        return false
+    }
+    if !std.text.starts_with(eval_id.clone(), ext_id.clone()) { return false }
+    eval_id.byte(ext_id.len()) == '.'
+}
+
+priv fn ext_derive_id(eval_id: str) -> str {
+    if std.text.ends_with(eval_id.clone(), ".eval") {
+        return eval_id[0u64..(eval_id.len() - 5u64)].clone()
+    }
+    match ba_commands.jv.rsplit_once(eval_id.clone(), ".") {
+        .Some(p) => {
+            let before = std.text.trim(p.0.clone())
+            if before.len() > 0u64 && !std.text.ends_with(before.clone(), ".eval") { before } else { eval_id }
+        },
+        .None => eval_id,
+    }
+}
+
+pub fn decode_scene_extensions(bytes: [u8]) -> Vec<ba_farm.ExtProvenance> {
+    let out = Vec.new<ba_farm.ExtProvenance>()
+    let magic: [u8; 8] = [66u8, 65u8, 69u8, 88u8, 84u8, 77u8, 48u8, 49u8]
+    let c = ba_commands.jv.BinCursor.new()
+    let mres: Result<(), str> = c.expect_magic(bytes, magic)
+    match mres { .Ok(_) => {}, .Err(_) => return out }
+    let vres: Result<u32, str> = c.read_u32_le(bytes)
+    let version = match vres { .Ok(v) => v, .Err(_) => return out }
+    if version != 1u32 { return out }
+    let cres: Result<u32, str> = c.read_u32_le(bytes)
+    let count = match cres { .Ok(v) => v.to_u64(), .Err(_) => return out }
+    let ci: u64 = 0u64
+    while ci < count {
+        let id = match c.lp_str(bytes) { .Ok(s) => s, .Err(_) => return out }
+        let ver = match c.lp_str(bytes) { .Ok(s) => s, .Err(_) => return out }
+        let ec_res: Result<u32, str> = c.read_u32_le(bytes)
+        let ec = match ec_res { .Ok(v) => v.to_u64(), .Err(_) => return out }
+        let eval_ids = Vec.new<str>()
+        let ei: u64 = 0u64
+        while ei < ec {
+            match c.lp_str(bytes) {
+                .Ok(s) => eval_ids.push(s),
+                .Err(_) => return out,
+            }
+            ei = ei + 1u64
+        }
+        let source = match c.lp_str(bytes) { .Ok(s) => s, .Err(_) => return out }
+        let repository = match c.lp_str(bytes) { .Ok(s) => s, .Err(_) => return out }
+        let commit = match c.lp_str(bytes) { .Ok(s) => s, .Err(_) => return out }
+        let flag_res: Result<u8, str> = c.read_u8(bytes)
+        let flag = match flag_res { .Ok(v) => v, .Err(_) => return out }
+        let blake3: Option<ba_farm.Hash32> = if flag == 1u8 {
+            let ares: Result<[u8; 32], str> = c.arr32(bytes)
+            match ares {
+                .Ok(raw) => .Some(ba_farm.Hash32 { raw: raw }),
+                .Err(_) => return out,
+            }
+        } else if flag == 0u8 { .None } else { return out }
+        let rc_res: Result<u32, str> = c.read_u32_le(bytes)
+        let rc = match rc_res { .Ok(v) => v.to_u64(), .Err(_) => return out }
+        let releases = Vec.new<ba_farm.ExtRelease>()
+        let ri: u64 = 0u64
+        while ri < rc {
+            let k = match c.lp_str(bytes) { .Ok(s) => s, .Err(_) => return out }
+            let u = match c.lp_str(bytes) { .Ok(s) => s, .Err(_) => return out }
+            if k != "abi_version" {
+                releases.push(ba_farm.ExtRelease { target: k, url: u })
+            }
+            ri = ri + 1u64
+        }
+        out.push(ba_farm.ExtProvenance {
+            id: id,
+            version: ver,
+            eval_ids: eval_ids,
+            source: source,
+            repository: repository,
+            commit: commit,
+            blake3: blake3,
+            releases: releases,
+        })
+        ci = ci + 1u64
+    }
+    out
+}
+
+pub fn scene_extension_provenance(e: ba_commands.dom.NativeEngine) -> Vec<ba_farm.ExtProvenance> {
+    let out = Vec.new<ba_farm.ExtProvenance>()
+    let di: u64 = 0u64
+    while di < e.doc.scenes.len() {
+        let sc = e.doc.scenes[di]
+        let b1: Option<Vec<u8>> = sc.idprop_bytes.get_cloned("ba_extensions".clone())
+        let b2: Option<Vec<u8>> = sc.idprop_bytes.get_cloned("baku_extensions".clone())
+        match b1 {
+            .Some(b) => {
+                let list = decode_scene_extensions(b.view_of())
+                let li: u64 = 0u64
+                while li < list.len() { out.push(list[li].clone()); li = li + 1u64 }
+            },
+            .None => {},
+        }
+        match b2 {
+            .Some(b) => {
+                let list = decode_scene_extensions(b.view_of())
+                let li: u64 = 0u64
+                while li < list.len() { out.push(list[li].clone()); li = li + 1u64 }
+            },
+            .None => {},
+        }
+        di = di + 1u64
+    }
+    out
+}
+
+priv fn parse_actor_binding_eval_id(bytes: [u8]) -> Option<str> {
+    let c = ba_commands.jv.BinCursor.new()
+    let mres: Result<u32, str> = c.read_u32_le(bytes)
+    let magic = match mres { .Ok(v) => v, .Err(_) => return .None }
+    if magic != 0x54434142u32 { return .None }
+    let vres: Result<u32, str> = c.read_u32_le(bytes)
+    let version = match vres { .Ok(v) => v, .Err(_) => return .None }
+    if version < 1u32 || version > 2u32 { return .None }
+    if version >= 2u32 {
+        let ares: Result<u64, str> = c.read_u64_le(bytes)
+        match ares { .Ok(_) => {}, .Err(_) => return .None }
+    }
+    match c.lp_str(bytes) {
+        .Ok(eval_id) => if eval_id.len() > 0u64 { .Some(eval_id) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+pub fn scene_actor_eval_ids(e: ba_commands.dom.NativeEngine) -> Vec<str> {
+    let out = Vec.new<str>()
+    let oi: u64 = 0u64
+    while oi < e.doc.objects.len() {
+        let obj = e.doc.objects[oi]
+        let mut_found: Option<str> = .None
+        match obj.idprop_bytes.get_cloned("ba_actor".clone()) {
+            .Some(bytes) => { mut_found = parse_actor_binding_eval_id(bytes.view_of()) },
+            .None => {},
+        }
+        if mut_found is .None {
+            // Fallback: scan binary idprops for a BACT binding under any key.
+            let keys = obj.idprop_bytes.keys_cloned()
+            let ki: u64 = 0u64
+            while ki < keys.len() && mut_found is .None {
+                match obj.idprop_bytes.get_cloned(keys[ki].clone()) {
+                    .Some(v) => { mut_found = parse_actor_binding_eval_id(v.view_of()) },
+                    .None => {},
+                }
+                ki = ki + 1u64
+            }
+        }
+        match mut_found {
+            .Some(eval_id) => {
+                if !ext_str_list_contains(out.view_of(), eval_id.clone()) {
+                    out.push(eval_id)
+                }
+            },
+            .None => {},
+        }
+        oi = oi + 1u64
+    }
+    out
+}
+
+pub fn build_ext_requirements(
+    e: ba_commands.dom.NativeEngine,
+    bake_actors: bool,
+    manifests: Vec<ba_commands.svc.types.ExtManifest>,
+) -> Vec<ba_farm.ExtRequirement> {
+    let out = Vec.new<ba_farm.ExtRequirement>()
+    if bake_actors { return out }
+    let stored = scene_extension_provenance(e)
+    let eval_ids = scene_actor_eval_ids(e)
+    if eval_ids.len() == 0u64 && stored.len() > 0u64 {
+        let si: u64 = 0u64
+        while si < stored.len() {
+            let p = stored[si].clone()
+            if p.id.len() > 0u64 {
+                out.push(ba_farm.ExtRequirement {
+                    id: p.id.clone(),
+                    eval_ids: p.eval_ids.clone(),
+                    provenance: .Some(p),
+                })
+            }
+            si = si + 1u64
+        }
+        return out
+    }
+    let req_ids = Vec.new<str>()
+    let req_evals = Vec.new<Vec<str>>()
+    let req_provs = Vec.new<Option<ba_farm.ExtProvenance>>()
+    let ei: u64 = 0u64
+    while ei < eval_ids.len() {
+        let eval_id = eval_ids[ei]
+        let ext_id_mut = ext_derive_id(eval_id.clone())
+        let prov_mut: Option<ba_farm.ExtProvenance> = .None
+        let si: u64 = 0u64
+        while si < stored.len() {
+            let p = stored[si].clone()
+            if ext_str_list_contains(p.eval_ids.view_of(), eval_id.clone()) || p.id == eval_id || ext_starts_with_eval(eval_id.clone(), p.id.clone()) {
+                ext_id_mut = p.id.clone()
+                prov_mut = .Some(p)
+                break
+            }
+            si = si + 1u64
+        }
+        let mi: u64 = 0u64
+        while mi < manifests.len() {
+            let m = manifests[mi].clone()
+            if ext_id_mut == eval_id || m.id == eval_id || ext_starts_with_eval(eval_id.clone(), m.id.clone()) || (prov_mut is .None && ext_starts_with_eval(eval_id.clone(), m.id.clone())) {
+                if ext_id_mut == eval_id || m.id == eval_id || ext_starts_with_eval(eval_id.clone(), m.id.clone()) {
+                    ext_id_mut = m.id.clone()
+                    if prov_mut is .None {
+                        let ev = Vec.new<str>()
+                        ev.push(eval_id.clone())
+                        prov_mut = .Some(ba_farm.ExtProvenance {
+                            id: m.id.clone(),
+                            version: m.version.clone(),
+                            eval_ids: ev,
+                            source: "".clone(),
+                            repository: "".clone(),
+                            commit: "".clone(),
+                            blake3: .None,
+                            releases: Vec.new<ba_farm.ExtRelease>(),
+                        })
+                    }
+                    break
+                }
+            }
+            mi = mi + 1u64
+        }
+        let found = false
+        let ri: u64 = 0u64
+        while ri < req_ids.len() {
+            if req_ids[ri] == ext_id_mut {
+                let evs = req_evals[ri].clone()
+                if !ext_str_list_contains(evs.view_of(), eval_id.clone()) { evs.push(eval_id.clone()) }
+                req_evals[ri] = evs
+                if req_provs[ri] is .None && prov_mut is .Some(_) { req_provs[ri] = prov_mut.clone() }
+                found = true
+                break
+            }
+            ri = ri + 1u64
+        }
+        if !found {
+            req_ids.push(ext_id_mut.clone())
+            let evs = Vec.new<str>()
+            evs.push(eval_id.clone())
+            req_evals.push(evs)
+            req_provs.push(prov_mut.clone())
+        }
+        ei = ei + 1u64
+    }
+    let k: u64 = 0u64
+    while k < req_ids.len() {
+        out.push(ba_farm.ExtRequirement {
+            id: req_ids[k].clone(),
+            eval_ids: req_evals[k].clone(),
+            provenance: req_provs[k].clone(),
+        })
+        k = k + 1u64
+    }
+    out
+}
+
+priv fn augment_ext_push_root(mut roots: Vec<str>, raw: str) needs { std.sys.Fs } {
+    if raw.len() == 0u64 { return }
+    let abs = match ba_commands.path.absolutize(raw.clone()) { .Ok(p) => p, .Err(_) => raw.clone() }
+    let i: u64 = 0u64
+    while i < roots.len() {
+        if roots[i] == abs { return }
+        i = i + 1u64
+    }
+    roots.push(abs)
+}
+
+priv fn augment_ext_standard_roots() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let roots = Vec.new<str>()
+    match std.sys.Env.var("BA_EXTENSIONS_DIR".clone()) {
+        .Some(v) => if v.len() > 0u64 {
+            for part in ba_commands.path.split_paths(v) {
+                if part.len() > 0u64 { augment_ext_push_root(mut roots, part.clone()) }
+            }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("BAKU_EXTENSIONS".clone()) {
+        .Some(v) => if v.len() > 0u64 {
+            for part in ba_commands.path.split_paths(v) {
+                if part.len() > 0u64 { augment_ext_push_root(mut roots, part.clone()) }
+            }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("BAKU_SESSION_EXTENSIONS".clone()) {
+        .Some(v) => if v.len() > 0u64 {
+            for part in ba_commands.path.split_paths(v) {
+                if part.len() > 0u64 { augment_ext_push_root(mut roots, part.clone()) }
+            }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("XDG_DATA_HOME".clone()) {
+        .Some(xdg) => if xdg.len() > 0u64 {
+            augment_ext_push_root(mut roots, ba_commands.path.join3(xdg.clone(), "baku".clone(), "extensions".clone()))
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("HOME".clone()) {
+        .Some(home) => if home.len() > 0u64 {
+            let p = ba_commands.path.join3(home.clone(), ".local".clone(), "share".clone())
+            augment_ext_push_root(mut roots, ba_commands.path.join3(p, "baku".clone(), "extensions".clone()))
+        },
+        .None => {},
+    }
+    roots
+}
+
+priv fn ext_split_lines(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if s.byte(i) == 10u8 {
+            let end = i
+            if end > start && s.byte(end - 1u64) == 13u8 {
+                out.push(s[start..(end - 1u64)].clone())
+            } else {
+                out.push(s[start..end].clone())
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < n {
+        let end = n
+        if end > start && s.byte(end - 1u64) == 13u8 {
+            out.push(s[start..(end - 1u64)].clone())
+        } else {
+            out.push(s[start..end].clone())
+        }
+    }
+    out
+}
+
+priv fn ext_toml_unquote(raw: str) -> str {
+    let t = std.text.trim(raw.clone())
+    let n = t.len()
+    if n >= 2u64 {
+        let a = t.byte(0u64)
+        let b = t.byte(n - 1u64)
+        if (a == 34u8 && b == 34u8) || (a == 39u8 && b == 39u8) {
+            return t[1u64..(n - 1u64)].clone()
+        }
+    }
+    t
+}
+
+pub fn ext_package_name_allowed(name: str) -> bool {
+    if name.len() == 0u64 {
+        return false
+    }
+    let i = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    let low = std.text.ascii_lower_str(name.clone())
+    if low == "baku" || low == "baku_client" || low == "std" || low == "ba_script" || low == "hotload" || low == "baku_hotload" || low == "core" || low == "main" {
+        return false
+    }
+    true
+}
+
+priv fn ext_pkg_rel_path_ok(rel: str) -> bool {
+    let n = rel.len()
+    if n == 0u64 {
+        return false
+    }
+    let i = 0u64
+    while i < n {
+        if rel.byte(i) == 0u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    let first = rel.byte(0u64)
+    if first == 47u8 || first == 92u8 {
+        return false
+    }
+    if n >= 2u64 && rel.byte(1u64) == 58u8 {
+        if (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) {
+            return false
+        }
+    }
+    let seg_start = 0u64
+    let j = 0u64
+    while j <= n {
+        if j == n || rel.byte(j) == 47u8 || rel.byte(j) == 92u8 {
+            let seglen = j - seg_start
+            if seglen == 2u64 && rel.byte(seg_start) == 46u8 && rel.byte(seg_start + 1u64) == 46u8 {
+                return false
+            }
+            seg_start = j + 1u64
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn ext_path_same_dir(a: str, b: str) -> bool {
+    match ba_commands.path.strip_prefix_path(a.clone(), b.clone()) {
+        .Some(rel) => rel.len() == 0u64 || rel == ".",
+        .None => false,
+    }
+}
+
+/// Reject filesystem roots and shared temporary directories as implicit
+/// `.baku/extensions` project discovery roots.
+pub fn ext_is_untrusted_project_dir(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if dir.len() == 0u64 {
+        return true
+    }
+    let dir_norm = ba_commands.path.normalize(dir.clone())
+    let dir_phys = match ba_commands.path.physical(dir.clone()) {
+        .Ok(p) => ba_commands.path.normalize(p),
+        .Err(_) => dir_norm.clone(),
+    }
+    let roots = Vec.new<str>()
+    roots.push("/".clone())
+    roots.push("/tmp".clone())
+    roots.push("/var/tmp".clone())
+    roots.push("/private/tmp".clone())
+    roots.push("/private/var/tmp".clone())
+    roots.push("/dev/shm".clone())
+    let td = ba_protocol.temp_dir()
+    if td.len() > 0u64 { roots.push(td) }
+    for ev in ["TMPDIR", "TMP", "TEMP"] {
+        match std.sys.Env.var(ev.clone()) {
+            .Some(v) => if v.len() > 0u64 { roots.push(v) },
+            .None => {},
+        }
+    }
+    let i = 0u64
+    while i < roots.len() {
+        let cand = roots[i].clone()
+        i = i + 1u64
+        let norm = ba_commands.path.normalize(cand.clone())
+        if ext_path_same_dir(dir_norm.clone(), norm.clone()) || ext_path_same_dir(dir_phys.clone(), norm) {
+            return true
+        }
+        match ba_commands.path.physical(cand) {
+            .Ok(cp) => {
+                let cpn = ba_commands.path.normalize(cp)
+                if ext_path_same_dir(dir_norm.clone(), cpn.clone()) || ext_path_same_dir(dir_phys.clone(), cpn) {
+                    return true
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    false
+}
+
+pub fn ext_path_strictly_inside(root_real: str, pkg_real: str) -> bool {
+    let rn = root_real.len()
+    let pn = pkg_real.len()
+    if rn == 0u64 || pn == 0u64 {
+        return false
+    }
+    let root_end = rn
+    while root_end > 1u64 {
+        let c = root_real.byte(root_end - 1u64)
+        if c == 47u8 || (std.os.windows() && c == 92u8) {
+            root_end = root_end - 1u64
+        } else {
+            break
+        }
+    }
+    if pn <= root_end {
+        return false
+    }
+    let i = 0u64
+    while i < root_end {
+        let a = root_real.byte(i)
+        let b = pkg_real.byte(i)
+        let same = if std.os.windows() {
+            let na = if a == 92u8 { 47u8 } else { a }
+            let nb = if b == 92u8 { 47u8 } else { b }
+            let la = if na >= 65u8 && na <= 90u8 { na + 32u8 } else { na }
+            let lb = if nb >= 65u8 && nb <= 90u8 { nb + 32u8 } else { nb }
+            la == lb
+        } else {
+            a == b
+        }
+        if !same {
+            return false
+        }
+        i = i + 1u64
+    }
+    let root_ends_sep = root_real.byte(root_end - 1u64) == 47u8 || (std.os.windows() && root_real.byte(root_end - 1u64) == 92u8)
+    let start = 0u64
+    if root_ends_sep {
+        start = root_end
+    } else {
+        let c = pkg_real.byte(root_end)
+        let is_sep = c == 47u8 || (std.os.windows() && c == 92u8)
+        if !is_sep {
+            return false
+        }
+        start = root_end + 1u64
+    }
+    if start >= pn {
+        return false
+    }
+    let j = start
+    while j < pn {
+        let c = pkg_real.byte(j)
+        if !(c == 47u8 || (std.os.windows() && c == 92u8)) {
+            return true
+        }
+        j = j + 1u64
+    }
+    false
+}
+
+priv fn ext_parse_manifest_file(manifest_path: str, dir: str) -> Option<ba_commands.svc.types.ExtManifest> needs { std.sys.Fs } {
+    let text = match ba_commands.path.read_text(manifest_path.clone()) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    let lines = ext_split_lines(text)
+    let id = ""
+    let name = ""
+    let version = ""
+    let pkg_name = ""
+    let pkg_path = ""
+    let pkg_path_present = false
+    let pkg_version = ""
+    let section = ""
+    let li = 0u64
+    while li < lines.len() {
+        let line = std.text.trim(lines[li].clone())
+        li = li + 1u64
+        if line.len() == 0u64 || line.byte(0u64) == 35u8 {
+            continue
+        }
+        if line.byte(0u64) == 91u8 {
+            let end = 1u64
+            while end < line.len() && line.byte(end) != 93u8 {
+                end = end + 1u64
+            }
+            let sec_raw = if end > 1u64 { line[1u64..end].clone() } else { "" }
+            section = ba_commands.jv.lower(std.text.trim(sec_raw))
+            continue
+        }
+        match ba_commands.jv.split_once(line.clone(), "=") {
+            .Some(kv) => {
+                let key = ba_commands.jv.lower(std.text.trim(kv.0.clone()))
+                let val = ext_toml_unquote(kv.1.clone())
+                if section == "extension" || section == "manifest" {
+                    if key == "id" {
+                        id = val.clone()
+                    } else if key == "name" {
+                        name = val.clone()
+                    } else if key == "version" {
+                        version = val.clone()
+                    }
+                } else if section == "blood" || section == "blood_pkg" || section == "bloodpackage" || section == "package" {
+                    if key == "package" || key == "package_name" || key == "name" {
+                        pkg_name = val.clone()
+                    } else if key == "path" || key == "dir" {
+                        pkg_path = val.clone()
+                        pkg_path_present = true
+                    } else if key == "version" {
+                        pkg_version = val.clone()
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if id.len() == 0u64 {
+        if name.len() > 0u64 {
+            id = name.clone()
+        } else {
+            match ba_commands.path.file_name(dir.clone()) {
+                .Some(b) => { id = b.clone() },
+                .None => { id = "extension".clone() },
+            }
+        }
+    }
+    if name.len() == 0u64 {
+        name = id.clone()
+    }
+    if version.len() == 0u64 {
+        version = "0.0.0".clone()
+    }
+    let bp: Option<ba_commands.svc.types.BloodPackageSpec> = .None
+    if pkg_name.len() > 0u64 && ext_package_name_allowed(pkg_name.clone()) {
+        let rel = if pkg_path_present { pkg_path.clone() } else { "blood".clone() }
+        if ext_pkg_rel_path_ok(rel.clone()) {
+            let joined = ba_commands.path.join(dir.clone(), rel.clone())
+            match ba_commands.path.physical(dir.clone()) {
+                .Ok(root_real) => match ba_commands.path.physical(joined) {
+                    .Ok(pkg_real) => {
+                        if ext_path_strictly_inside(root_real, pkg_real.clone()) && ba_commands.path.is_file(ba_commands.path.join(pkg_real.clone(), "package.blood")) {
+                            let pv = if pkg_version.len() > 0u64 { pkg_version.clone() } else { version.clone() }
+                            bp = .Some(ba_commands.svc.types.BloodPackageSpec {
+                                name: pkg_name.clone(),
+                                dir: pkg_real,
+                                entry: "package.blood".clone(),
+                                version: pv,
+                            })
+                        }
+                    },
+                    .Err(_) => {},
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+    .Some(ba_commands.svc.types.ExtManifest {
+        id: id,
+        name: name,
+        version: version,
+        api_version: 0u32,
+        dir: dir.clone(),
+        library_path: "".clone(),
+        description: "".clone(),
+        blood_pkg: bp,
+        capabilities: Vec.new<str>(),
+        commands: Vec.new<str>(),
+        ops: Vec.new<ba_commands.svc.types.ExtOpInfo>(),
+        state_slots: Vec.new<ba_commands.svc.types.ExtSlotInfo>(),
+        evaluators: Vec.new<ba_commands.svc.types.ExtEvaluatorInfo>(),
+        panels: Vec.new<str>(),
+        overlays: Vec.new<str>(),
+        loaded: false,
+    })
+}
+
+/// Discover extension manifests across standard search dirs and each project's .baku/extensions.
+pub fn discover_ext_manifests_local(projects: [str]) -> Vec<ba_commands.svc.types.ExtManifest> needs { std.sys.Fs, std.sys.Env } {
+    let roots = augment_ext_standard_roots()
+    let pi = 0u64
+    while pi < projects.len() {
+        let p = projects[pi].clone()
+        pi = pi + 1u64
+        if p.len() == 0u64 || ext_is_untrusted_project_dir(p.clone()) {
+            continue
+        }
+        augment_ext_push_root(mut roots, ba_commands.path.join3(p.clone(), ".baku".clone(), "extensions".clone()))
+    }
+    let out = Vec.new<ba_commands.svc.types.ExtManifest>()
+    let ids = Vec.new<str>()
+    let ri = 0u64
+    while ri < roots.len() {
+        let root = roots[ri].clone()
+        ri = ri + 1u64
+        if !ba_commands.path.is_dir(root.clone()) {
+            continue
+        }
+        let direct = ba_commands.path.join(root.clone(), "extension.toml")
+        if ba_commands.path.is_file(direct.clone()) {
+            match ext_parse_manifest_file(direct, root.clone()) {
+                .Some(m) => if m.id.len() > 0u64 && !ext_str_list_contains(ids.view_of(), m.id.clone()) {
+                    ids.push(m.id.clone())
+                    out.push(m)
+                },
+                .None => {},
+            }
+            continue
+        }
+        match ba_commands.path.list_dir(root.clone()) {
+            .Ok(entries) => {
+                let di = 0u64
+                while di < entries.len() {
+                    let sub = ba_commands.path.join(root.clone(), entries[di].name.clone())
+                    di = di + 1u64
+                    if !ba_commands.path.is_dir(sub.clone()) {
+                        continue
+                    }
+                    let mp = ba_commands.path.join(sub.clone(), "extension.toml")
+                    if !ba_commands.path.is_file(mp.clone()) {
+                        continue
+                    }
+                    match ext_parse_manifest_file(mp, sub) {
+                        .Some(m) => if m.id.len() > 0u64 && !ext_str_list_contains(ids.view_of(), m.id.clone()) {
+                            ids.push(m.id.clone())
+                            out.push(m)
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    out
+}
+
+priv fn augment_ext_under_roots(dir: str, roots: Vec<str>) -> bool needs {} {
+    if dir.len() == 0u64 { return false }
+    let norm = ba_commands.path.normalize(dir.clone())
+    for root in roots {
+        let rnorm = ba_commands.path.normalize(root.clone())
+        if norm == rnorm { return true }
+        if ba_commands.path.is_under(norm.clone(), rnorm.clone()) { return true }
+    }
+    false
+}
+
+pub fn augment_ext_sources(
+    required: Vec<ba_farm.ExtRequirement>,
+    explicit: Vec<ba_farm.ExtSource>,
+    manifests: Vec<ba_commands.svc.types.ExtManifest>,
+) -> Vec<ba_farm.ExtSource> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.rig.ExtSvc } {
+    let out = Vec.new<ba_farm.ExtSource>()
+    let i: u64 = 0u64
+    while i < explicit.len() {
+        out.push(explicit[i].clone())
+        i = i + 1u64
+    }
+    let extra_dirs: Vec<str> = Vec.new<str>()
+    let standard_roots = augment_ext_standard_roots()
+    let standard: Vec<ba_commands.svc.types.ExtManifest> = match ba_commands.svc.rig.ExtSvc.discover(.None, extra_dirs.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<ba_commands.svc.types.ExtManifest>(),
+    }
+    let ri: u64 = 0u64
+    while ri < required.len() {
+        let req = required[ri].clone()
+        let has = false
+        let oi: u64 = 0u64
+        while oi < out.len() {
+            if out[oi].id == req.id && out[oi].target is .None { has = true; break }
+            oi = oi + 1u64
+        }
+        if !has {
+            let found = false
+            let mi: u64 = 0u64
+            while mi < standard.len() && !found {
+                let m = standard[mi].clone()
+                if m.id == req.id || ext_starts_with_eval(req.id.clone(), m.id.clone()) {
+                    let dir = m.dir.clone()
+                    if dir.len() > 0u64 && augment_ext_under_roots(dir.clone(), standard_roots.clone()) {
+                        let abs = match ba_commands.path.absolutize(dir.clone()) { .Ok(p) => p, .Err(_) => dir }
+                        out.push(ba_farm.ExtSource { id: m.id.clone(), source: abs, target: .None })
+                        found = true
+                    }
+                }
+                mi = mi + 1u64
+            }
+            if !found {
+                let mj: u64 = 0u64
+                while mj < manifests.len() && !found {
+                    let m = manifests[mj].clone()
+                    if !m.loaded && (m.id == req.id || ext_starts_with_eval(req.id.clone(), m.id.clone())) {
+                        let dir = m.dir.clone()
+                        if dir.len() > 0u64 && augment_ext_under_roots(dir.clone(), standard_roots.clone()) {
+                            let abs = match ba_commands.path.absolutize(dir.clone()) { .Ok(p) => p, .Err(_) => dir }
+                            out.push(ba_farm.ExtSource { id: m.id.clone(), source: abs, target: .None })
+                            found = true
+                        }
+                    }
+                    mj = mj + 1u64
+                }
+            }
+        }
+        ri = ri + 1u64
+    }
+    out
+}
+
+pub fn preflight_scene_eligibility(
+    e: ba_commands.dom.NativeEngine,
+    frames: [i32],
+) -> Result<Vec<str>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    let sc_eng: str = match e.active_scene_data() {
+        .Ok(sc) => sc.render.engine.clone(),
+        .Err(_) => "".clone(),
+    }
+    preflight_scene_eligibility_for(e, frames, sc_eng)
+}
+
+pub fn preflight_scene_eligibility_for(
+    e: ba_commands.dom.NativeEngine,
+    frames: [i32],
+    engine_name: str,
+) -> Result<Vec<str>, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    let sc_eng: str = match e.active_scene_data() {
+        .Ok(sc) => sc.render.engine.clone(),
+        .Err(_) => "".clone(),
+    }
+    let override_eng: str = ba_commands.jv.upper(engine_name.clone())
+    let eng_raw: str = if override_eng.len() > 0u64 { override_eng } else { sc_eng }
+    let eng: str = ba_commands.jv.upper(eng_raw)
+    if eng != "CYCLES" {
+        return .Err(preflight_refusal_error(
+            "not_cycles",
+            .None,
+            "Set scene.render.engine = 'CYCLES' or pass --engine CYCLES before renting cloud workers.",
+        ))
+    }
+    match ba_commands.render_export.preflight_home(e, frames) {
+        .Ok(warnings) => .Ok(warnings),
+        .Err(err) => {
+            let reason: str = err.code.clone()
+            let detail: Option<str> = ba_commands.render_export.policy.ExportError.local_detail(err)
+            .Err(preflight_refusal_error(
+                reason,
+                detail,
+                "Resolve the ineligible scene dependency before renting cloud workers.",
+            ))
+        },
+    }
+}
+
+pub fn preflight_refusal(reason: str) -> ba_protocol.CommandError {
+    let hint: str = if reason == "cpu_only_device" {
+        "Set scene.cycles.device = 'GPU' or pass --device GPU before renting cloud GPU workers."
+    } else if reason == "not_cycles" {
+        "Set scene.render.engine = 'CYCLES' or pass --engine CYCLES before renting cloud workers."
+    } else {
+        "Fix the scene or render parameters before renting cloud workers."
+    }
+    preflight_refusal_error(reason, .None, hint)
+}
+
+priv fn preflight_refusal_error(
+    reason: str,
+    detail: Option<str>,
+    hint: str,
+) -> ba_protocol.CommandError {
+    let is_skip: bool = match reason.clone() {
+        "preview" | "warmup" | "cameras" | "not_cycles" | "png_settings" | "multiview"
+        | "border" | "single_frame" | "small" | "settings" | "unknown_device" => true,
+        _ => false,
+    }
+    let msg: str = if reason == "cpu_only_device" {
+        "Farm preflight refused render (cpu_only_device): cloud GPU preset requires Cycles GPU, but this scene resolves to CPU".clone()
+    } else if is_skip {
+        let warning: str = ba_commands.render_plan.skip_warning(reason.clone())
+        "Farm preflight refused render (${reason}): ${warning}"
+    } else {
+        let warning: str = ba_commands.render_plan.export_warning_detail(reason.clone(), detail.clone())
+        "Farm preflight refused render (${reason}): ${warning}"
+    }
+    let d: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut d, "reason", ba_commands.jv.str_v(reason.clone()))
+    match detail.clone() {
+        .Some(v) => if v.len() > 0u64 {
+            ba_commands.jv.set(mut d, "detail", ba_commands.jv.str_v(v))
+        },
+        .None => {},
+    }
+    let e: ba_protocol.CommandError = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg)
+    e.with_hint(hint).with_details(d)
+}
+
+priv fn farm_rna_str(e: ba_commands.dom.NativeEngine, path: str) -> Option<str> {
+    match e.rna_get_value(path.clone()) {
+        .Ok(v) => {
+            let boxed: std.json.Value = ba_commands.jv.obj()
+            ba_commands.jv.set(mut boxed, "v", v)
+            match ba_commands.jv.text_opt(boxed, "v") {
+                .Ok(opt) => opt,
+                .Err(_) => .None,
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn resolve_farm_device(
+    e: ba_commands.dom.NativeEngine,
+    state: ba_commands.state.SessionState,
+    config: ba_protocol.BaConfig,
+    requested: str,
+    engine_name: str,
+) -> Result<ba_farm.Device, ba_protocol.CommandError> needs { ba_commands.svc.core.CoreSvc, ba_commands.svc.host.RenderExecSvc, std.sys.Fs, std.sys.Env } {
+    let eng_eff: str = ba_commands.jv.upper(engine_name.clone())
+    let req = ba_commands.jv.upper(requested.clone())
+    if req == "CPU" { return .Ok(ba_farm.Device.Cpu) }
+    let lazy = ba_commands.render_executor.enabled() || (config.gpu != ba_protocol.GpuMode.Off && match state.gpu_renderer_state.clone() {
+        .Some(rsv) => ba_commands.jv.bool_or(rsv, "enabled", false),
+        .None => false,
+    })
+    let scene_dev = match farm_rna_str(e, "scene.cycles.device") { .Some(s) => ba_commands.jv.upper(s), .None => "CPU".clone() }
+    let wants_gpu = if req == "GPU" || req == "OPTIX" || req == "METAL" {
+        true
+    } else if req == "AUTO" {
+        eng_eff == "CYCLES" && scene_dev == "GPU"
+    } else {
+        eng_eff == "CYCLES" && scene_dev == "GPU"
+    }
+    if !wants_gpu { return .Ok(ba_farm.Device.Cpu) }
+    let gpu_ready = e.gpu_on || lazy
+    if !gpu_ready {
+        return .Err(ba_commands.jv.err_state_hint("device ${req} needs the GPU, but this daemon was started without GPU init (gpu = false)", "This session runs GPU-free (session.info gpu.reason says why) and never takes VRAM. Restart it with the GPU when the card is free: BAKU_GPU=1 ba --session <name> daemon restart (ba-daemon --gpu when launching the daemon directly). GPU-free sessions can still render with Cycles on the CPU (engine CYCLES)."))
+    }
+    let active_res = Vec.new<str>()
+    let ca = ba_commands.jv.upper(e.cycles_device_active.clone())
+    if ca.len() > 0u64 && ca != "CPU" && ca != "AUTO" && ca != "NONE" { active_res.push(ca) }
+    match state.gpu_renderer_state.clone() {
+        .Some(rsv) => {
+            if ba_commands.jv.bool_or(rsv.clone(), "enabled", false) {
+                let cd = match ba_commands.jv.str_at(rsv.clone(), "cycles_device") { .Some(s) => ba_commands.jv.upper(s), .None => "".clone() }
+                if cd.len() > 0u64 && cd != "CPU" && cd != "AUTO" && cd != "NONE" { active_res.push(cd) }
+                let dv = match ba_commands.jv.str_at(rsv.clone(), "device") { .Some(s) => ba_commands.jv.upper(s), .None => "".clone() }
+                if dv.len() > 0u64 && dv != "CPU" && dv != "AUTO" && dv != "NONE" { active_res.push(dv) }
+                let bk = match ba_commands.jv.str_at(rsv, "backend") { .Some(s) => ba_commands.jv.upper(s), .None => "".clone() }
+                if bk.len() > 0u64 && bk != "LAZY" && bk != "NONE" && bk != "CPU" { active_res.push(bk) }
+            }
+        },
+        .None => {},
+    }
+    let mut_active: Option<ba_farm.Device> = .None
+    let ai: u64 = 0u64
+    while ai < active_res.len() {
+        match device_from_backend(active_res[ai].clone()) {
+            .Some(d) => {
+                if d != ba_farm.Device.Cpu { mut_active = .Some(d); break }
+            },
+            .None => {},
+        }
+        ai = ai + 1u64
+    }
+    if mut_active is .None && (e.gpu_on || lazy) {
+        if std.os.macos() {
+            mut_active = .Some(ba_farm.Device.Metal)
+        } else {
+            let devs: Vec<str> = ba_commands.svc.core.CoreSvc.probe_cycles_devices(true)
+            let order = Vec.new<str>()
+            order.push("OPTIX".clone())
+            order.push("CUDA".clone())
+            order.push("HIP".clone())
+            order.push("ONEAPI".clone())
+            order.push("METAL".clone())
+            let oi: u64 = 0u64
+            while oi < order.len() && mut_active is .None {
+                let di: u64 = 0u64
+                while di < devs.len() {
+                    if ba_commands.jv.eq_ci(devs[di].clone(), order[oi].clone()) {
+                        mut_active = device_from_backend(order[oi].clone())
+                        break
+                    }
+                    di = di + 1u64
+                }
+                oi = oi + 1u64
+            }
+        }
+    }
+    if req == "GPU" {
+        match mut_active {
+            .Some(d) => return .Ok(d),
+            .None => return .Err(ba_commands.jv.err_state_hint("device GPU: the active renderer has no usable Cycles GPU", "Use a session with an active Cycles GPU backend before renting cloud workers.")),
+        }
+    }
+    if req == "METAL" { return .Ok(ba_farm.Device.Metal) }
+    if req == "OPTIX" { return .Ok(ba_farm.Device.Optix) }
+    match mut_active {
+        .Some(d) => .Ok(d),
+        .None => .Ok(ba_farm.Device.Cpu),
+    }
+}

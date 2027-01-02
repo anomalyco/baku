@@ -1,0 +1,1906 @@
+//! The subdivision planner returns a refined control cage. Blender's default
+//! Catmull-Clark modifier samples the *limit* surface at those vertices.
+//! After the first subdivision all faces are quads, so the limit masks use
+//! only the one-ring, even at extraordinary vertices.
+namespace ba_core.blend_bridge.subdivision
+
+@derive(Default)
+pub struct LimitTangents {
+    pub offsets: Vec<u32>
+    pub ids: Vec<u32>
+    pub values: Vec<[f32; 3]>
+}
+
+pub fn LimitTangents.lookup(t: LimitTangents, vertex: u32, neighbor: u32) -> Option<math.Vec3> {
+    let u = vertex.to_u64()
+    if u + 1u64 >= t.offsets.len() {
+        return .None
+    }
+    let start = t.offsets[u].to_u64()
+    let end = t.offsets[u + 1u64].to_u64()
+    let k = start
+    while k < end {
+        if k < t.ids.len() {
+            if t.ids[k] == neighbor {
+                let val = t.values[k]
+                return .Some(math.Vec3.new(val[0], val[1], val[2]))
+            }
+        }
+        k += 1u64
+    }
+    .None
+}
+
+pub fn LimitTangents.remap(mut t: LimitTangents, map: [u32]) {
+    let n = map.len()
+    let old_n = if t.offsets.len() == 0u64 { 0u64 } else { t.offsets.len() - 1u64 }
+    let counts = Vec.filled<u32>(n, 0u32)
+    let old_u = 0u64
+    while old_u < old_n {
+        let new_u = map[old_u].to_u64()
+        if new_u < n {
+            let start = t.offsets[old_u].to_u64()
+            let end = t.offsets[old_u + 1u64].to_u64()
+            let k = start
+            while k < end {
+                let old_v = t.ids[k].to_u64()
+                if old_v < map.len() {
+                    if map[old_v].to_u64() < n {
+                        counts[new_u] = counts[new_u] + 1u32
+                    }
+                }
+                k += 1u64
+            }
+        }
+        old_u += 1u64
+    }
+    let offsets = Vec.filled<u32>(n + 1u64, 0u32)
+    let i = 0u64
+    while i < n {
+        offsets[i + 1u64] = offsets[i] + counts[i]
+        i += 1u64
+    }
+    let cursor = offsets[0u64..n].to_vec()
+    let total = offsets[n].to_u64()
+    let ids = Vec.filled<u32>(total, 0u32)
+    let values = Vec.filled<[f32; 3]>(total, [0.0f32, 0.0f32, 0.0f32])
+    old_u = 0u64
+    while old_u < old_n {
+        let new_u = map[old_u].to_u64()
+        if new_u < n {
+            let start = t.offsets[old_u].to_u64()
+            let end = t.offsets[old_u + 1u64].to_u64()
+            let k = start
+            while k < end {
+                let old_v = t.ids[k].to_u64()
+                if old_v < map.len() {
+                    let new_v = map[old_v]
+                    if new_v.to_u64() < n {
+                        let slot = cursor[new_u].to_u64()
+                        cursor[new_u] = cursor[new_u] + 1u32
+                        ids[slot] = new_v
+                        values[slot] = t.values[k]
+                    }
+                }
+                k += 1u64
+            }
+        }
+        old_u += 1u64
+    }
+    t.offsets = offsets
+    t.ids = ids
+    t.values = values
+}
+
+/// Explicit per-call scratch replacing thread-local capture state.
+pub struct LimitTangentScratch {
+    pub capture: bool = false
+    pub tangents: Option<LimitTangents> = .None
+}
+
+pub fn LimitTangentScratch.new() -> LimitTangentScratch {
+    LimitTangentScratch { capture: false, tangents: .None }
+}
+
+pub fn begin_limit_tangents(mut scratch: LimitTangentScratch) {
+    scratch.capture = true
+    scratch.tangents = .None
+}
+
+pub fn take_limit_tangents(mut scratch: LimitTangentScratch) -> Option<LimitTangents> {
+    scratch.capture = false
+    std.Option.take(mut scratch.tangents)
+}
+
+pub fn LimitTangentScratch.begin(mut s: LimitTangentScratch) {
+    begin_limit_tangents(mut s)
+}
+
+pub fn LimitTangentScratch.take(mut s: LimitTangentScratch) -> Option<LimitTangents> {
+    take_limit_tangents(mut s)
+}
+
+pub fn remap_limit_tangents(mut scratch: LimitTangentScratch, map: [u32]) {
+    let cur = std.Option.take(mut scratch.tangents)
+    match cur {
+        .Some(t) => {
+            t.remap(map)
+            scratch.tangents = .Some(t)
+        }
+        .None => {}
+    }
+}
+
+priv fn sd_build_limit_tangents(positions: [math.Vec4], mesh: ba_core.geonodes.Mesh) -> Option<LimitTangents> {
+    let nv = positions.len()
+    let counts = Vec.filled<u32>(nv, 0u32)
+    let faces = mesh.topology.faces()
+    let face_count = 0u64
+    let f = 0u64
+    while f < faces.len() {
+        let face = faces[f]
+        if face.len() != 4u64 {
+            return .None
+        }
+        let k = 0u64
+        while k < face.len() {
+            let v = face[k].to_u64()
+            if v >= nv {
+                return .None
+            }
+            counts[v] = counts[v] + 1u32
+            k += 1u64
+        }
+        face_count = face_count + 1u64
+        f += 1u64
+    }
+    if face_count == 0u64 {
+        return .None
+    }
+    let offsets = Vec.filled<u32>(nv + 1u64, 0u32)
+    let i = 0u64
+    while i < nv {
+        offsets[i + 1u64] = offsets[i] + counts[i]
+        i += 1u64
+    }
+    let total = offsets[nv].to_u64()
+    let cursor = offsets[0u64..nv].to_vec()
+    let next = Vec.filled<u32>(total, 0u32)
+    let prev = Vec.filled<u32>(total, 0u32)
+    let diag = Vec.filled<u32>(total, 0u32)
+    f = 0u64
+    while f < faces.len() {
+        let face = faces[f]
+        let k = 0u64
+        while k < 4u64 {
+            let v = face[k].to_u64()
+            let slot = cursor[v].to_u64()
+            cursor[v] = cursor[v] + 1u32
+            next[slot] = face[(k + 1u64) % 4u64]
+            prev[slot] = face[(k + 3u64) % 4u64]
+            diag[slot] = face[(k + 2u64) % 4u64]
+            k += 1u64
+        }
+        f += 1u64
+    }
+    let out_offsets = Vec.with_capacity<u32>(nv + 1u64)
+    let out_ids = Vec.new<u32>()
+    let out_values = Vec.new<[f32; 3]>()
+    let v = 0u64
+    while v < nv {
+        out_offsets.push(out_ids.len().to_u32())
+        let start = offsets[v].to_u64()
+        let end = offsets[v + 1u64].to_u64()
+        let n = end - start
+        if n >= 3u64 {
+            let local = Vec.with_capacity<(u32, u32, u32)>(n)
+            let k = start
+            while k < end {
+                local.push((next[k], prev[k], diag[k]))
+                k += 1u64
+            }
+            local.sort_by_key { e => e.0 }
+            let dup = false
+            let d = 0u64
+            while d + 1u64 < local.len() {
+                if local[d].0 == local[d + 1u64].0 {
+                    dup = true
+                    break
+                }
+                d += 1u64
+            }
+            if !dup {
+                let edges = Vec.with_capacity<u32>(n)
+                let diags = Vec.with_capacity<u32>(n)
+                let first = local[0u64].0
+                let cur = first
+                let ok = true
+                let step = 0u64
+                while step < n {
+                    let idx_opt = sd_find_local(local, cur)
+                    if idx_opt is .None {
+                        ok = false
+                        break
+                    }
+                    let .Some(idx) = idx_opt else {
+                        ok = false
+                        break
+                    }
+                    edges.push(cur)
+                    diags.push(local[idx].2)
+                    cur = local[idx].1
+                    step += 1u64
+                }
+                if ok && cur == first {
+                    let unique = edges.clone()
+                    unique.sort_unstable()
+                    unique.dedup()
+                    if unique.len() == n {
+                        let nf = n.to_f64()
+                        let theta = std.f64.TAU / nf
+                        let ct = std.f64.cos(theta)
+                        let divisor = (ct + 5.0f64) + std.f64.sqrt((ct + 9.0f64) * (ct + 1.0f64))
+                        if divisor > 0.0f64 {
+                            let coeff = (16.0f64 / nf / divisor) * 0.5f64 / (nf + 5.0f64)
+                            let j = 0u64
+                            while j < n {
+                                let neighbor = edges[j]
+                                let t0 = 0.0f64
+                                let t1 = 0.0f64
+                                let t2 = 0.0f64
+                                let i = 0u64
+                                while i < n {
+                                    let a = (i.to_f64() - j.to_f64()) * theta
+                                    // The first Fourier mode of the ring's left eigenvector.
+                                    let we = coeff * (1.0f64 + ct + std.f64.sqrt((1.0f64 + ct) * (9.0f64 + ct))) * std.f64.cos(a)
+                                    let wd = coeff * (std.f64.cos(a) + std.f64.cos(a + theta))
+                                    let pe = positions[edges[i].to_u64()].truncate()
+                                    let pd = positions[diags[i].to_u64()].truncate()
+                                    t0 = t0 + we * pe.x.to_f64() + wd * pd.x.to_f64()
+                                    t1 = t1 + we * pe.y.to_f64() + wd * pd.y.to_f64()
+                                    t2 = t2 + we * pe.z.to_f64() + wd * pd.z.to_f64()
+                                    i += 1u64
+                                }
+                                out_ids.push(neighbor)
+                                out_values.push([t0.to_f32(), t1.to_f32(), t2.to_f32()])
+                                j += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v += 1u64
+    }
+    out_offsets.push(out_ids.len().to_u32())
+    .Some(LimitTangents {
+        offsets: out_offsets
+        ids: out_ids
+        values: out_values
+    })
+}
+
+priv fn sd_find_local(local: Vec<(u32, u32, u32)>, key: u32) -> Option<u64> {
+    let lo = 0u64
+    let hi = local.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let mid_key = local[mid].0
+        if mid_key < key {
+            lo = mid + 1u64
+        } else if mid_key > key {
+            hi = mid
+        } else {
+            return .Some(mid)
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Ring {
+    valence: u32
+    neighbors: math.Vec3
+    diagonal: math.Vec3
+    boundary: math.Vec3
+    ends: u32
+    non_manifold: u32
+}
+
+priv fn sd_ring_default() -> Ring {
+    Ring {
+        valence: 0u32
+        neighbors: math.Vec3.ZERO
+        diagonal: math.Vec3.ZERO
+        boundary: math.Vec3.ZERO
+        ends: 0u32
+        non_manifold: 0u32
+    }
+}
+
+priv const CREASE_INFINITE: f32 = 10.0f32
+
+priv fn child_sharpness(s: f32) -> f32 {
+    if s <= 0.0f32 {
+        0.0f32
+    } else if s >= CREASE_INFINITE {
+        CREASE_INFINITE
+    } else if s > 1.0f32 {
+        s - 1.0f32
+    } else {
+        0.0f32
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LimitRule {
+    Smooth
+    Crease
+    Corner
+}
+
+priv fn limit_rule(sharp_count: u64) -> LimitRule {
+    match sharp_count {
+        0u64 | 1u64 => .Smooth
+        2u64 => .Crease
+        _ => .Corner
+    }
+}
+
+priv fn closed_limit_point(
+    p: math.Vec3,
+    r: Ring,
+    n: f32,
+    sharp: [(u32, f32)],
+    positions: [math.Vec4],
+) -> math.Vec3 {
+    let nn = n * n
+    let smooth = p.scale(nn).add(r.neighbors.scale(4.0f32)).add(r.diagonal).div(math.Vec3.splat(n * (n + 5.0f32)))
+    let parent = limit_rule(sharp.len())
+    if parent == .Smooth {
+        return smooth
+    }
+    let parent_point = match parent {
+        .Corner => p
+        .Crease => {
+            let n1 = positions[sharp[0u64].0.to_u64()].truncate()
+            let n2 = positions[sharp[1u64].0.to_u64()].truncate()
+            p.scale(4.0f32).add(n1).add(n2).div(math.Vec3.splat(6.0f32))
+        }
+        .Smooth => smooth
+    }
+    let child = Vec.new<(u32, f32)>()
+    let si = 0u64
+    while si < sharp.len() {
+        let item = sharp[si]
+        if child_sharpness(item.1) > 0.0f32 {
+            child.push(item)
+        }
+        si += 1u64
+    }
+    let child_rule = limit_rule(child.len())
+    let child_point = match child_rule {
+        .Corner => p
+        .Crease => {
+            let n1 = positions[child[0u64].0.to_u64()].truncate()
+            let n2 = positions[child[1u64].0.to_u64()].truncate()
+            p.scale(4.0f32).add(n1).add(n2).div(math.Vec3.splat(6.0f32))
+        }
+        .Smooth => smooth
+    }
+    if parent == child_rule {
+        return parent_point
+    }
+    let sum = 0.0f32
+    let count = 0u64
+    let i = 0u64
+    while i < sharp.len() {
+        let s = sharp[i].1
+        if s > 0.0f32 && s <= 1.0f32 {
+            sum = sum + s
+            count = count + 1u64
+        }
+        i += 1u64
+    }
+    let p_weight = if count == 0u64 {
+        0.0f32
+    } else {
+        std.f32.clamp(sum / count.to_f32(), 0.0f32, 1.0f32)
+    }
+    parent_point.scale(p_weight).add(child_point.scale(1.0f32 - p_weight))
+}
+
+pub fn project(
+    engine: ba_core.geonodes.Engine,
+    mut mesh: ba_core.geonodes.Mesh,
+    corners: Option<(ba_core.geonodes.Mesh, u32, u32)>,
+    creased: bool,
+    sharp_edges: [(u32, u32, f32)],
+    mut scratch: LimitTangentScratch,
+) -> Result<(), ba_core.Error> {
+    if !creased && !scratch.capture {
+        if corners is .Some(cinfo) {
+            let coarse = cinfo.0
+            let levels = cinfo.1
+            let quality = cinfo.2
+            if ba_core.blend_bridge.osd_limit.try_project(engine, coarse, mut mesh, levels, quality)? {
+                return .Ok(())
+            }
+        }
+    }
+    let positions = mesh.positions.clone()
+    if scratch.capture {
+        let tangents_opt = sd_build_limit_tangents(positions.view_of(), mesh)
+        if tangents_opt is .Some(tangents) {
+            scratch.tangents = .Some(tangents)
+        }
+    }
+    let sharp_map: Map<u64, f32> = Map.new<u64, f32>()
+    let se_i = 0u64
+    while se_i < sharp_edges.len() {
+        let se = sharp_edges[se_i]
+        if se.0 != se.1 && std.f32.is_finite(se.2) && se.2 > 0.0f32 {
+            sharp_map.insert(base_edge_key(se.0, se.1), se.2)
+        }
+        se_i += 1u64
+    }
+    let rings = Vec.filled<Ring>(positions.len(), sd_ring_default())
+    let incidence: Map<u64, (u32, i32)> = Map.new<u64, (u32, i32)>()
+    let faces = mesh.topology.faces()
+    let f = 0u64
+    while f < faces.len() {
+        let face = faces[f]
+        ba_core.ensure(face.len() == 4u64, "invalid subdivision quad")?
+        let i = 0u64
+        while i < 4u64 {
+            let a = face[i]
+            let b = face[(i + 1u64) % 4u64]
+            let ai = a.to_u64()
+            rings[ai].valence = rings[ai].valence + 1u32
+            rings[ai].neighbors = rings[ai].neighbors.add(positions[b.to_u64()].truncate())
+            rings[ai].diagonal = rings[ai].diagonal.add(positions[face[(i + 2u64) % 4u64].to_u64()].truncate())
+            let key = base_edge_key(a, b)
+            let prev = incidence.remove(key)
+            let count = 0u32
+            let balance = 0i32
+            if prev is .Some(pv) {
+                count = pv.0 + 1u32
+                balance = pv.1 + if a < b { 1i32 } else { -1i32 }
+            } else {
+                count = 1u32
+                balance = if a < b { 1i32 } else { -1i32 }
+            }
+            incidence.insert(key, (count, balance))
+            i += 1u64
+        }
+        f += 1u64
+    }
+    let interior_sharp = Vec.with_capacity<Vec<(u32, f32)>>(positions.len())
+    let ish = 0u64
+    while ish < positions.len() {
+        interior_sharp.push(Vec.new<(u32, f32)>())
+        ish += 1u64
+    }
+    let inc_entries = incidence.entries()
+    let ei = 0u64
+    while ei < inc_entries.len() {
+        let entry = inc_entries[ei]
+        let key = entry.0
+        let count = entry.1.0
+        let balance = entry.1.1
+        let a = (key >> 32u64).to_u32()
+        let b = (key & 0xFFFF_FFFFu64).to_u32()
+        let mut_interior = false
+        if count == 2u32 && balance == 0i32 {
+            let s_opt = sharp_map.lookup(base_edge_key(a, b))
+            if s_opt is .Some(s) {
+                if s > 0.0f32 && a != b {
+                    let ua = a.to_u64()
+                    let ub = b.to_u64()
+                    if ua < interior_sharp.len() && ub < interior_sharp.len() {
+                        if ua < ub {
+                            interior_sharp[ua].push((b, s))
+                            interior_sharp[ub].push((a, s))
+                        } else {
+                            interior_sharp[ub].push((a, s))
+                            interior_sharp[ua].push((b, s))
+                        }
+                    }
+                }
+            }
+            mut_interior = true
+        }
+        if !mut_interior {
+            let pairs = [[a, b], [b, a]]
+            let pi = 0u64
+            while pi < 2u64 {
+                let v = pairs[pi][0]
+                let w = pairs[pi][1]
+                let vi = v.to_u64()
+                rings[vi].ends = rings[vi].ends + 1u32
+                let nonman = if count >= 2u32 { 1u32 } else { 0u32 }
+                rings[vi].non_manifold = rings[vi].non_manifold + nonman
+                rings[vi].boundary = rings[vi].boundary.add(positions[w.to_u64()].truncate())
+                pi += 1u64
+            }
+        }
+        ei += 1u64
+    }
+    let li = 0u64
+    while li < interior_sharp.len() {
+        interior_sharp[li].sort_by_key { e => e.0 }
+        li += 1u64
+    }
+    let result = Vec.with_capacity<math.Vec4>(positions.len())
+    let pins: Vec<bool> = Vec.new<bool>()
+    let control_source: Vec<math.Vec4> = Vec.new<math.Vec4>()
+    let control_weight = 0.0f32
+    let has_controls = false
+    if corners is .Some(cinfo) {
+        let coarse = cinfo.0
+        let quality = cinfo.2
+        pins = ba_core.geonodes.subdivision_junctions(coarse)?
+        control_source = coarse.positions.clone()
+        control_weight = std.f32.pow(0.25f32, quality.to_f32())
+        has_controls = true
+    }
+    let index = 0u64
+    while index < positions.len() {
+        let p = positions[index].truncate()
+        let r = rings[index]
+        let n = r.valence.to_f32()
+        let pinned = if index < pins.len() { pins[index] } else { false }
+        let point = match r.ends {
+            _ if pinned => p
+            0u32 if r.valence >= 3u32 => closed_limit_point(p, r, n, interior_sharp[index].view_of(), positions.view_of())
+            // A crease ending at an open edge is a pinned junction,
+            // not a smooth two-sided boundary.
+            2u32 if r.non_manifold != 1u32 => {
+                if !interior_sharp[index].is_empty() {
+                    p
+                } else {
+                    let limit = p.scale(4.0f32).add(r.boundary).div(math.Vec3.splat(6.0f32))
+                    // OpenSubdiv terminates a single-face boundary corner at
+                    // the requested isolation depth. Its displacement from the
+                    // cubic limit shrinks by 1/4 per step, independent of the
+                    // output sampling resolution. Other boundary points are
+                    // ordinary limit samples.
+                    if r.valence == 1u32 && has_controls && index < control_source.len() {
+                        let original = control_source[index].truncate()
+                        limit.add(original.sub(limit).scale(control_weight))
+                    } else {
+                        limit
+                    }
+                }
+            }
+            1u32 if interior_sharp[index].len() == 1u64 => {
+                let item = interior_sharp[index][0u64]
+                let nb = item.0
+                if nb.to_u64() < positions.len() {
+                    p.scale(4.0f32).add(r.boundary).add(positions[nb.to_u64()].truncate()).div(math.Vec3.splat(6.0f32))
+                } else {
+                    p
+                }
+            }
+            _ => p
+        }
+        ba_core.ensure(point.is_finite(), "non-finite subdivision limit")?
+        result.push(point.extend(1.0f32))
+        index += 1u64
+    }
+    let uploaded = ba_core.geonodes.Engine.upload_owned(engine, move result)?
+    let updated = ba_core.geonodes.Mesh.with_positions(mesh, engine, uploaded.view_of())?
+    mesh.positions = updated.positions
+    mesh.normals = updated.normals
+    mesh.uvs = updated.uvs
+    mesh.topology = updated.topology
+    mesh.indices = updated.indices
+    mesh.face_offsets = updated.face_offsets
+    mesh.materials = updated.materials
+    mesh.smooth = updated.smooth
+    .Ok(())
+}
+
+// The evaluator numbers new edge points in first-loop order, while
+// Blender uses the original Mesh edge domain. Only reindex a single
+// refinement of the original cage. Corner-domain attributes don't move.
+pub fn restore_order(original: ba_blend.Mesh, mut output: ba_blend.Mesh, mut scratch: LimitTangentScratch) {
+    let first = original.positions.len()
+    if original.corner_edges.len() != original.corner_verts.len()
+        || first + original.edges.len() + original.face_count() != output.positions.len()
+    {
+        return
+    }
+    let seen = Vec.filled<bool>(original.edges.len(), false)
+    let indices = Vec.with_capacity<u64>(original.edges.len())
+    let ci = 0u64
+    while ci < original.corner_edges.len() {
+        let edge = original.corner_edges[ci]
+        if edge < 0i32 {
+            return
+        }
+        let eidx = edge.to_u64()
+        if eidx >= seen.len() {
+            return
+        }
+        if !seen[eidx] {
+            seen[eidx] = true
+            indices.push(first + eidx)
+        }
+        ci += 1u64
+    }
+    if indices.len() != original.edges.len() {
+        return
+    }
+    let map = Vec.with_capacity<u32>(output.positions.len())
+    let mi = 0u64
+    while mi < output.positions.len() {
+        map.push(mi.to_u32())
+        mi += 1u64
+    }
+    let k = 0u64
+    while k < indices.len() {
+        let dest = indices[k]
+        if first + k < map.len() && dest < map.len() {
+            map[first + k] = dest.to_u32()
+        }
+        k += 1u64
+    }
+    remap_limit_tangents(mut scratch, map.view_of())
+    let old = output.positions[first..first + indices.len()].to_vec()
+    k = 0u64
+    while k < indices.len() {
+        output.positions[indices[k]] = old[k]
+        k += 1u64
+    }
+    if output.weights.len() == output.positions.len() {
+        let old_w = output.weights[first..first + indices.len()].to_vec()
+        k = 0u64
+        while k < indices.len() {
+            output.weights[indices[k]] = std.mem.take(mut old_w[k])
+            k += 1u64
+        }
+    }
+    let col_i = 0u64
+    while col_i < output.colors.len() {
+        if output.colors[col_i].domain == ba_blend.MeshDomain.Point
+            && output.colors[col_i].values.len() == output.positions.len()
+        {
+            let old_c = output.colors[col_i].values[first..first + indices.len()].to_vec()
+            k = 0u64
+            while k < indices.len() {
+                output.colors[col_i].values[indices[k]] = old_c[k]
+                k += 1u64
+            }
+        }
+        col_i += 1u64
+    }
+    let fa_i = 0u64
+    while fa_i < output.float2_attributes.len() {
+        if output.float2_attributes[fa_i].domain == ba_blend.MeshDomain.Point
+            && output.float2_attributes[fa_i].values.len() == output.positions.len()
+        {
+            let vals = output.float2_attributes[fa_i].values.clone()
+            let old_a = vals[first..first + indices.len()].to_vec()
+            k = 0u64
+            while k < indices.len() {
+                vals[indices[k]] = old_a[k]
+                k += 1u64
+            }
+            output.float2_attributes[fa_i].values = vals
+        }
+        fa_i += 1u64
+    }
+    let cv_i = 0u64
+    while cv_i < output.corner_verts.len() {
+        let v = output.corner_verts[cv_i]
+        if v >= 0i32 {
+            let vv = v.to_u64()
+            if vv >= first {
+                let rel = vv - first
+                if rel < indices.len() {
+                    output.corner_verts[cv_i] = indices[rel].to_i32()
+                }
+            }
+        }
+        cv_i += 1u64
+    }
+    // Multires reads its displacement grids in planner order first.
+    if !scratch.capture {
+        restore_loop_order(original, 1u32, mut output)
+    }
+}
+
+// Blender evaluates Catmull-Clark at resolution (1 << levels) + 1 and lays
+// out the result as: coarse vertices, then every coarse edge's interior in
+// edge-list order from edge[0] to edge[1], then each face's grid (rows along
+// the face's corner order). The planner instead keeps the nested refinement
+// vertex order, so use the authored edge directions and
+// map each nested vertex back to Blender's layout. A cage made of repeated
+// copies of the authored mesh (Array without merging) inherits the authored
+// edge order and directions per copy.
+priv struct BaseCage {
+    verts: u64
+    faces: Vec<Vec<u32>>
+    edges: Vec<[u32; 2]>
+    edge_map: Map<u64, u64>
+}
+
+priv fn base_edge_key(a: u32, b: u32) -> u64 {
+    if a < b {
+        (a.to_u64() << 32u64) | b.to_u64()
+    } else {
+        (b.to_u64() << 32u64) | a.to_u64()
+    }
+}
+
+priv fn sd_repeated_faces(authored: ba_blend.Mesh, faces: Vec<Vec<u32>>, copies: u64) -> bool {
+    let product = ba_core.checked_mul_u64(authored.face_count(), copies)
+    if product != .Some(faces.len()) {
+        return false
+    }
+    let copy = 0u64
+    while copy < copies {
+        let offset = (copy * authored.positions.len()).to_u32()
+        let fi = 0u64
+        while fi < authored.face_count() {
+            let expected_opt = authored.face_verts(fi)
+            if expected_opt is .None {
+                return false
+            }
+            let .Some(expected) = expected_opt else {
+                return false
+            }
+            let actual = faces[copy * authored.face_count() + fi]
+            if expected.len() != actual.len() {
+                return false
+            }
+            let len = expected.len()
+            let direct = true
+            let reverse = true
+            let mirror = true
+            let k = 0u64
+            while k < len {
+                let want = expected[k].to_u32() + offset
+                if actual[k] != want {
+                    direct = false
+                }
+                let want_rev = expected[len - 1u64 - k].to_u32() + offset
+                if actual[k] != want_rev {
+                    reverse = false
+                }
+                let mirror_v = if k == 0u64 { expected[0u64] } else { expected[len - k] }
+                if actual[k] != mirror_v.to_u32() + offset {
+                    mirror = false
+                }
+                k += 1u64
+            }
+            if !direct && !reverse && !mirror {
+                return false
+            }
+            fi += 1u64
+        }
+        copy += 1u64
+    }
+    true
+}
+
+priv fn sd_authored_edges(authored: ba_blend.Mesh, offset: u32, n: u64) -> Option<Vec<[u32; 2]>> {
+    let out = Vec.with_capacity<[u32; 2]>(authored.edges.len())
+    let i = 0u64
+    while i < authored.edges.len() {
+        let edge = authored.edges[i]
+        let a = edge[0]
+        let b = edge[1]
+        if a < 0i32 || b < 0i32 {
+            return .None
+        }
+        let au = a.to_u32() + offset
+        let bu = b.to_u32() + offset
+        if au.to_u64() >= n || bu.to_u64() >= n || au == bu {
+            return .None
+        }
+        out.push([au, bu])
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn base_cage_from_parts(verts: u64, faces: Vec<Vec<u32>>, edges: Vec<[u32; 2]>) -> Option<BaseCage> {
+    if faces.len() == 0u64 || edges.len() == 0u64 {
+        return .None
+    }
+    let edge_map = Map.with_capacity<u64, u64>(edges.len())
+    let i = 0u64
+    while i < edges.len() {
+        let e = edges[i]
+        let key = base_edge_key(e[0], e[1])
+        if edge_map.replace(key, i).is_some() {
+            return .None
+        }
+        i += 1u64
+    }
+    let fi = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        let k = 0u64
+        while k < face.len() {
+            let a = face[k]
+            let b = face[(k + 1u64) % face.len()]
+            if edge_map.get_view(base_edge_key(a, b)) is .None {
+                return .None
+            }
+            k += 1u64
+        }
+        fi += 1u64
+    }
+    .Some(BaseCage {
+        verts: verts
+        faces: faces.clone()
+        edges: edges.clone()
+        edge_map: edge_map
+    })
+}
+
+priv fn BaseCage.new(authored: ba_blend.Mesh, cage: ba_core.geonodes.Mesh) -> Option<BaseCage> {
+    let faces: Vec<Vec<u32>> = cage.topology.faces()
+    if faces.len() == 0u64 || authored.positions.len() == 0u64 {
+        return .None
+    }
+    let n = ba_core.geonodes.Mesh.vertex_count(cage)
+    let edges = Vec.new<[u32; 2]>()
+    let direct = if authored.positions.len() == n && faces.len() == authored.face_count() {
+        let all = true
+        let fi = 0u64
+        while fi < authored.face_count() {
+            let expected_opt = authored.face_verts(fi)
+            if expected_opt is .Some(expected) {
+                let face = faces[fi]
+                if expected.len() != face.len() {
+                    all = false
+                    break
+                }
+                let k = 0u64
+                while k < expected.len() {
+                    if expected[k].to_u32() != face[k] {
+                        all = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if !all {
+                    break
+                }
+            } else {
+                all = false
+                break
+            }
+            fi += 1u64
+        }
+        all
+    } else {
+        false
+    }
+    if direct {
+        let part = sd_authored_edges(authored, 0u32, n)
+        if part is .None {
+            return .None
+        }
+        let .Some(part_edges) = part else {
+            return .None
+        }
+        let pi = 0u64
+        while pi < part_edges.len() {
+            edges.push(part_edges[pi])
+            pi += 1u64
+        }
+    } else {
+        let v = authored.positions.len()
+        if v == 0u64 || n % v != 0u64 {
+            return .None
+        }
+        let copies = n / v
+        if copies < 2u64 || !sd_repeated_faces(authored, faces, copies) {
+            return .None
+        }
+        let copy = 0u64
+        while copy < copies {
+            let off = (copy * v).to_u32()
+            let part = sd_authored_edges(authored, off, n)
+            if part is .None {
+                return .None
+            }
+            let .Some(part_edges) = part else {
+                return .None
+            }
+            let pi = 0u64
+            while pi < part_edges.len() {
+                edges.push(part_edges[pi])
+                pi += 1u64
+            }
+            copy += 1u64
+        }
+    }
+    base_cage_from_parts(n, faces, edges)
+}
+
+priv fn BaseCage.authored(mesh: ba_blend.Mesh) -> Option<BaseCage> {
+    let n = mesh.positions.len()
+    let faces = Vec.with_capacity<Vec<u32>>(mesh.face_count())
+    let fi = 0u64
+    while fi < mesh.face_count() {
+        let face_opt = mesh.face_verts(fi)
+        if face_opt is .None {
+            return .None
+        }
+        let .Some(face) = face_opt else {
+            return .None
+        }
+        let out_face = Vec.with_capacity<u32>(face.len())
+        let k = 0u64
+        while k < face.len() {
+            let v = face[k]
+            if v < 0i32 || v.to_u64() >= n {
+                return .None
+            }
+            out_face.push(v.to_u32())
+            k += 1u64
+        }
+        faces.push(out_face)
+        fi += 1u64
+    }
+    let edges = Vec.with_capacity<[u32; 2]>(mesh.edges.len())
+    let ei = 0u64
+    while ei < mesh.edges.len() {
+        let edge = mesh.edges[ei]
+        let a = edge[0]
+        let b = edge[1]
+        if a < 0i32 || b < 0i32 || a.to_u64() >= n || b.to_u64() >= n || a == b {
+            return .None
+        }
+        edges.push([a.to_u32(), b.to_u32()])
+        ei += 1u64
+    }
+    base_cage_from_parts(n, faces, edges)
+}
+
+priv fn corner_offset(c: u32) -> (u32, u32) {
+    (
+        if c == 1u32 || c == 2u32 { 1u32 } else { 0u32 },
+        if c >= 2u32 { 1u32 } else { 0u32 }
+    )
+}
+
+priv fn edge_target(
+    base: BaseCage,
+    face: [u32],
+    corner: u64,
+    s: u32,
+    max: u32,
+    nv: u64,
+    edge_start: u64,
+) -> Option<u64> {
+    let va = face[corner]
+    let vb = face[(corner + 1u64) % face.len()]
+    let e_opt = base.edge_map.lookup(base_edge_key(va, vb))
+    if e_opt is .None {
+        return .None
+    }
+    let .Some(e) = e_opt else {
+        return .None
+    }
+    let ends = base.edges[e]
+    let a = ends[0]
+    let b = ends[1]
+    let k_opt: Option<u32> = if a == va && b == vb {
+        .Some(s)
+    } else if a == vb && b == va {
+        if max < s { .None } else { .Some(max - s) }
+    } else {
+        .None
+    }
+    if k_opt is .None {
+        return .None
+    }
+    let .Some(k) = k_opt else {
+        return .None
+    }
+    if k == 0u32 || k >= max || k.to_u64() > nv {
+        return .None
+    }
+    .Some(edge_start + e * nv + (k.to_u64() - 1u64))
+}
+
+priv fn ptex_target(
+    base: BaseCage,
+    key: (u32, u32, u32, u32),
+    max: u32,
+    nv: u64,
+    edge_start: u64,
+    inner_starts: [u64],
+) -> Option<u64> {
+    let face_id = key.0
+    let patch = key.1
+    let ix = key.2
+    let iy = key.3
+    let face_idx = face_id.to_u64()
+    if face_idx >= base.faces.len() {
+        return .None
+    }
+    let face: [u32] = base.faces[face_idx].view_of()
+    let n = face.len()
+    if face_idx >= inner_starts.len() {
+        return .None
+    }
+    let start = inner_starts[face_idx]
+    if n == 4u64 {
+        if patch != 0u32 || ix > max || iy > max {
+            return .None
+        }
+        if ix == 0u32 && iy == 0u32 {
+            return .Some(face[0u64].to_u64())
+        }
+        if ix == max && iy == 0u32 {
+            return .Some(face[1u64].to_u64())
+        }
+        if ix == max && iy == max {
+            return .Some(face[2u64].to_u64())
+        }
+        if ix == 0u32 && iy == max {
+            return .Some(face[3u64].to_u64())
+        }
+        let cs: (u64, u32) = if iy == 0u32 {
+            (0u64, ix)
+        } else if ix == max {
+            (1u64, iy)
+        } else if iy == max {
+            (2u64, max - ix)
+        } else if ix == 0u32 {
+            (3u64, max - iy)
+        } else if ix >= max || iy >= max {
+            return .None
+        } else {
+            return .Some(start + (iy.to_u64() - 1u64) * nv + (ix.to_u64() - 1u64))
+        }
+        let corner = cs.0
+        let s = cs.1
+        return edge_target(base, face, corner, s, max, nv, edge_start)
+    }
+    let half = max / 2u32
+    if patch.to_u64() >= n || ix > half || iy > half {
+        return .None
+    }
+    let patch_i = patch.to_u64()
+    if ix == 0u32 && iy == 0u32 {
+        return .Some(face[patch_i].to_u64())
+    }
+    if iy == 0u32 {
+        return edge_target(base, face, patch_i, ix, max, nv, edge_start)
+    }
+    if ix == 0u32 {
+        let prev = (patch_i + n - 1u64) % n
+        return edge_target(base, face, prev, max - iy, max, nv, edge_start)
+    }
+    if ix == half && iy == half {
+        return .Some(start)
+    }
+    let half_u = half.to_u64()
+    let per_patch = (half_u - 1u64) * half_u
+    if iy == half {
+        if ix >= half {
+            return .None
+        }
+        let prev = (patch_i + n - 1u64) % n
+        let pos = (ix.to_u64() - 1u64) * half_u + (half_u - 1u64)
+        return .Some(start + 1u64 + prev * per_patch + pos)
+    }
+    if ix <= half && iy >= 1u32 && iy < half {
+        let pos = (iy.to_u64() - 1u64) * half_u + (ix.to_u64() - 1u64)
+        return .Some(start + 1u64 + patch_i * per_patch + pos)
+    }
+    .None
+}
+
+// Start of every coarse face's interior block in Blender's vertex layout.
+priv fn inner_starts(base: BaseCage, max: u32, vcount: u64) -> Option<Vec<u64>> {
+    let nv = max.to_u64() - 1u64
+    let half = max.to_u64() / 2u64
+    let base_edges_len = base.edges.len()
+    let edge_span = ba_core.checked_mul_u64(base_edges_len, nv)
+    if edge_span is .None {
+        return .None
+    }
+    let .Some(edge_span_v) = edge_span else {
+        return .None
+    }
+    let cursor0 = ba_core.checked_add_u64(base.verts, edge_span_v)
+    if cursor0 is .None {
+        return .None
+    }
+    let .Some(cursor0_v) = cursor0 else {
+        return .None
+    }
+    let cursor = cursor0_v
+    let starts = Vec.with_capacity<u64>(base.faces.len())
+    let fi = 0u64
+    while fi < base.faces.len() {
+        starts.push(cursor)
+        let add: u64 = if base.faces[fi].len() == 4u64 {
+            let m = ba_core.checked_mul_u64(nv, nv)
+            if m is .None {
+                return .None
+            }
+            let .Some(mv) = m else {
+                return .None
+            }
+            mv
+        } else {
+            let a = ba_core.checked_mul_u64(half - 1u64, half)
+            if a is .None {
+                return .None
+            }
+            let .Some(av) = a else {
+                return .None
+            }
+            let b = ba_core.checked_mul_u64(av, base.faces[fi].len())
+            if b is .None {
+                return .None
+            }
+            let .Some(bv) = b else {
+                return .None
+            }
+            let c = ba_core.checked_add_u64(bv, 1u64)
+            if c is .None {
+                return .None
+            }
+            let .Some(cv) = c else {
+                return .None
+            }
+            cv
+        }
+        let next = ba_core.checked_add_u64(cursor, add)
+        if next is .None {
+            return .None
+        }
+        let .Some(next_v) = next else {
+            return .None
+        }
+        cursor = next_v
+        fi += 1u64
+    }
+    if cursor != vcount {
+        return .None
+    }
+    .Some(starts)
+}
+
+pub fn restore_level_order(
+    authored: ba_blend.Mesh,
+    cage: ba_core.geonodes.Mesh,
+    levels: u32,
+    mut output: ba_blend.Mesh,
+    mut scratch: LimitTangentScratch,
+) {
+    if levels < 1u32 || levels > 11u32 {
+        return
+    }
+    let base_opt = BaseCage.new(authored, cage)
+    if base_opt is .None {
+        return
+    }
+    let .Some(base) = base_opt else {
+        return
+    }
+    if levels >= 32u32 {
+        return
+    }
+    let max = 1u32 << levels
+    let nverts = ba_core.geonodes.Mesh.vertex_count(cage)
+    let vcount = output.positions.len()
+    let per_corner = 1u64 << (2u64 * (levels - 1u32).to_u64())
+    let corners_len = output.corner_verts.len()
+    if corners_len % 4u64 != 0u64 {
+        return
+    }
+    let quads_len = corners_len / 4u64
+    let expected_quads = ba_core.checked_mul_u64(cage.topology.indices.len(), per_corner)
+    if expected_quads != .Some(quads_len) {
+        return
+    }
+    if output.face_offsets.len() != quads_len + 1u64 {
+        return
+    }
+    let fo_i = 0u64
+    while fo_i < output.face_offsets.len() {
+        let v = output.face_offsets[fo_i]
+        if v < 0i32 || v.to_u64() != 4u64 * fo_i {
+            return
+        }
+        fo_i += 1u64
+    }
+    let nv = max.to_u64() - 1u64
+    let edge_start = nverts
+    let starts_opt = inner_starts(base, max, vcount)
+    if starts_opt is .None {
+        return
+    }
+    let .Some(starts) = starts_opt else {
+        return
+    }
+    // A patch coordinate determines its Blender index directly. Check
+    // consistency through the vertex permutation instead of materializing
+    // four hash entries per quad and then walking that table again.
+    let target = Vec.filled<u64>(vcount, std.u64.MAX)
+    let init_lim = if edge_start < vcount { edge_start } else { vcount }
+    let ti = 0u64
+    while ti < init_lim {
+        target[ti] = ti
+        ti += 1u64
+    }
+    // The planner emits children in parent-loop order. A quad's
+    // ordinal within a coarse corner is therefore a base-four address:
+    // each digit selects the next rotated child. Decode directly from
+    // the final stream instead of rebuilding every intermediate cage.
+    let block_index = 0u64
+    let fi = 0u64
+    while fi < base.faces.len() {
+        let face_len = base.faces[fi].len()
+        let loop_index = 0u64
+        while loop_index < face_len {
+            if block_index >= quads_len {
+                return
+            }
+            let base_q = block_index * per_corner * 4u64
+            let ordinal = 0u64
+            while ordinal < per_corner {
+                let quad_off = base_q + ordinal * 4u64
+                let corner = loop_index.to_u32()
+                let off = corner_offset(corner)
+                let is_quad = face_len == 4u64
+                let patch: u32 = if is_quad { 0u32 } else { loop_index.to_u32() }
+                let start_rot: u32 = if is_quad { corner } else { 0u32 }
+                let x0: u32 = if is_quad { off.0 } else { 0u32 }
+                let y0: u32 = if is_quad { off.1 } else { 0u32 }
+                let start_cur = start_rot
+                let x = x0
+                let y = y0
+                let depth = levels - 1u32
+                while depth > 0u32 {
+                    depth -= 1u32
+                    let shift = 2u64 * depth.to_u64()
+                    let child = ((ordinal >> shift) & 3u64).to_u32()
+                    start_cur = (start_cur + child) & 3u32
+                    let off = corner_offset(start_cur)
+                    x = 2u32 * x + off.0
+                    y = 2u32 * y + off.1
+                }
+                let pos = 0u64
+                while pos < 4u64 {
+                    let vid = output.corner_verts[quad_off + pos]
+                    let off = corner_offset((start_cur + pos.to_u32()) & 3u32)
+                    let key = (fi.to_u32(), patch, x + off.0, y + off.1)
+                    let dest_opt = ptex_target(base, key, max, nv, edge_start, starts.view_of())
+                    if dest_opt is .None {
+                        return
+                    }
+                    let .Some(dest) = dest_opt else {
+                        return
+                    }
+                    if vid < 0i32 {
+                        return
+                    }
+                    let vidx = vid.to_u64()
+                    if vidx >= vcount {
+                        return
+                    }
+                    if target[vidx] != std.u64.MAX && target[vidx] != dest {
+                        return
+                    }
+                    target[vidx] = dest
+                    pos += 1u64
+                }
+                ordinal += 1u64
+            }
+            block_index += 1u64
+            loop_index += 1u64
+        }
+        fi += 1u64
+    }
+    let ti2 = 0u64
+    while ti2 < target.len() {
+        if target[ti2] == std.u64.MAX {
+            return
+        }
+        ti2 += 1u64
+    }
+    let seen = Vec.filled<bool>(vcount, false)
+    let tk = 0u64
+    while tk < target.len() {
+        let t = target[tk]
+        if t >= vcount || seen[t] {
+            return
+        }
+        seen[t] = true
+        tk += 1u64
+    }
+    let map = Vec.with_capacity<u32>(vcount)
+    let mk = 0u64
+    while mk < target.len() {
+        map.push(target[mk].to_u32())
+        mk += 1u64
+    }
+    remap_limit_tangents(mut scratch, map.view_of())
+    // Every corner index and permutation slot was validated above.
+    let cvi = 0u64
+    while cvi < output.corner_verts.len() {
+        let c = output.corner_verts[cvi]
+        let cu = c.to_u64()
+        output.corner_verts[cvi] = target[cu].to_i32()
+        cvi += 1u64
+    }
+    let positions = Vec.filled<[f32; 3]>(vcount, [0.0f32, 0.0f32, 0.0f32])
+    let pk = 0u64
+    while pk < vcount {
+        let dest = target[pk]
+        positions[dest] = output.positions[pk]
+        pk += 1u64
+    }
+    output.positions = positions
+    if output.weights.len() == vcount {
+        let weights = Vec.with_capacity<Vec<(u32, f32)>>(vcount)
+        let wi = 0u64
+        while wi < vcount {
+            weights.push(Vec.new<(u32, f32)>())
+            wi += 1u64
+        }
+        let taken = std.mem.take(mut output.weights)
+        let wk = 0u64
+        while wk < vcount {
+            let dest = target[wk]
+            weights[dest] = std.mem.take(mut taken[wk])
+            wk += 1u64
+        }
+        output.weights = weights
+    }
+    let col_i = 0u64
+    while col_i < output.colors.len() {
+        if output.colors[col_i].domain == ba_blend.MeshDomain.Point
+            && output.colors[col_i].values.len() == vcount
+        {
+            let vals = Vec.filled<[f32; 4]>(vcount, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+            let ck = 0u64
+            while ck < vcount {
+                let dest = target[ck]
+                vals[dest] = output.colors[col_i].values[ck]
+                ck += 1u64
+            }
+            output.colors[col_i].values = vals
+        }
+        col_i += 1u64
+    }
+    let fa_i = 0u64
+    while fa_i < output.float2_attributes.len() {
+        if output.float2_attributes[fa_i].domain == ba_blend.MeshDomain.Point
+            && output.float2_attributes[fa_i].values.len() == vcount
+        {
+            let vals = Vec.filled<[f32; 2]>(vcount, [0.0f32, 0.0f32])
+            let ak = 0u64
+            while ak < vcount {
+                let dest = target[ak]
+                vals[dest] = output.float2_attributes[fa_i].values[ak]
+                ak += 1u64
+            }
+            output.float2_attributes[fa_i].values = vals
+        }
+        fa_i += 1u64
+    }
+    // Multires reads its displacement grids in planner order first.
+    if !scratch.capture {
+        let _ = reorder_loops(base, levels, mut output)
+    }
+}
+
+priv fn rotated(quad: [u64; 4], rotation: u64) -> [u64; 4] {
+    let out = [0u64, 0u64, 0u64, 0u64]
+    let k = 0u64
+    while k < 4u64 {
+        out[k] = quad[(k + 4u64 - rotation) % 4u64]
+        k += 1u64
+    }
+    out
+}
+
+priv fn sd_checked_add_signed(base: u64, delta: i64) -> Option<u64> {
+    if delta >= 0i64 {
+        ba_core.checked_add_u64(base, delta.to_u64())
+    } else {
+        let neg = (0i64 - delta).to_u64()
+        if base < neg {
+            .None
+        } else {
+            .Some(base - neg)
+        }
+    }
+}
+
+// subdiv_foreach_loops: the quads of every coarse face in Blender's order,
+// each starting at the corner nearest its ptex grid origin.
+priv fn subdivided_loops(base: BaseCage, max: u32, starts: [u64]) -> Option<Vec<[u64; 4]>> {
+    let edge_start = base.verts
+    let nv = max.to_u64() - 1u64
+    let half = max.to_u64() / 2u64
+    let out = Vec.new<[u64; 4]>()
+    let fi = 0u64
+    while fi < base.faces.len() {
+        let face: [u32] = base.faces[fi].view_of()
+        let start = starts[fi]
+        let n = face.len()
+        let inner = half - 1u64
+        let per_patch = half * inner
+        let first = start + 1u64
+        if n == 4u64 {
+            let y = 1u64
+            while y < nv {
+                let x = 1u64
+                while x < nv {
+                    let v0 = start + (y - 1u64) * nv + (x - 1u64)
+                    out.push([v0, v0 + 1u64, v0 + nv + 1u64, v0 + nv])
+                    x += 1u64
+                }
+                y += 1u64
+            }
+        } else {
+            let corner = 0u64
+            while corner < n {
+                let patch = first + corner * per_patch
+                let y = 1u64
+                while y < inner {
+                    let x = 1u64
+                    while x <= inner {
+                        let v0 = patch + (y - 1u64) * (inner + 1u64) + (x - 1u64)
+                        out.push([v0, v0 + 1u64, v0 + inner + 2u64, v0 + inner + 1u64])
+                        x += 1u64
+                    }
+                    y += 1u64
+                }
+                corner += 1u64
+            }
+            corner = 0u64
+            while corner < n {
+                if inner < 2u64 {
+                    break
+                }
+                let next = (corner + 1u64) % n
+                let current = first + corner * per_patch + inner
+                let other = first + next * per_patch + per_patch - half
+                let v0 = current
+                let v1 = other
+                let step = 1u64
+                while step < inner {
+                    current = current + inner + 1u64
+                    other = other + 1u64
+                    out.push(rotated([v0, v1, other, current], 3u64))
+                    v0 = current
+                    v1 = other
+                    step += 1u64
+                }
+                corner += 1u64
+            }
+            corner = 0u64
+            while corner < n {
+                if half < 2u64 {
+                    break
+                }
+                let end = first + corner * per_patch + per_patch - 1u64
+                let prev_end = first + ((corner + n - 1u64) % n) * per_patch + per_patch - 1u64
+                out.push(rotated([start, prev_end, end - 1u64, end], 2u64))
+                corner += 1u64
+            }
+        }
+        let corner = 0u64
+        while corner < n {
+            let prev = (corner + n - 1u64) % n
+            let vert = face[corner]
+            let prev_vert = face[prev]
+            let edge_key = base_edge_key(vert, face[(corner + 1u64) % n])
+            let edge_opt = base.edge_map.lookup(edge_key)
+            if edge_opt is .None {
+                return .None
+            }
+            let .Some(edge) = edge_opt else {
+                return .None
+            }
+            let prev_edge_opt = base.edge_map.lookup(base_edge_key(prev_vert, vert))
+            if prev_edge_opt is .None {
+                return .None
+            }
+            let .Some(prev_edge) = prev_edge_opt else {
+                return .None
+            }
+            let edge_ends = base.edges[edge]
+            let prev_ends = base.edges[prev_edge]
+            let flip = edge_ends[1] == vert
+            let prev_end = edge_start
+                + prev_edge * nv
+                + if prev_ends[0] == prev_vert { nv - 1u64 } else { 0u64 }
+            let v0_start = vert.to_u64()
+            let v3_start = prev_end
+            if n == 4u64 {
+                let side_stride: (u64, i64) = match corner {
+                    0u64 => {
+                        (start, 1i64)
+                    }
+                    1u64 => {
+                        (start + nv - 1u64, nv.to_i64())
+                    }
+                    2u64 => {
+                        (start + nv * nv - 1u64, -1i64)
+                    }
+                    _ => {
+                        (start + nv * (nv - 1u64), -(nv.to_i64()))
+                    }
+                }
+                let side = side_stride.0
+                let stride = side_stride.1
+                let v0 = v0_start
+                let v3 = v3_start
+                let i = 0u64
+                while i < nv {
+                    let v1 = edge_start + edge * nv + if flip { nv - 1u64 - i } else { i }
+                    let delta = stride * i.to_i64()
+                    let v2_opt = sd_checked_add_signed(side, delta)
+                    if v2_opt is .None {
+                        return .None
+                    }
+                    let .Some(v2) = v2_opt else {
+                        return .None
+                    }
+                    out.push(rotated([v0, v1, v2, v3], corner))
+                    v0 = v1
+                    v3 = v2
+                    i += 1u64
+                }
+                corner += 1u64
+                continue
+            }
+            let patch = first + corner * per_patch
+            let v0a = v0_start
+            let v3a = v3_start
+            let i = 0u64
+            while i <= inner {
+                let v1 = edge_start + edge * nv + if flip { nv - 1u64 - i } else { i }
+                let v2 = if inner >= 1u64 { patch + i } else { start }
+                out.push([v0a, v1, v2, v3a])
+                v0a = v1
+                v3a = v2
+                i += 1u64
+            }
+            let flip_prev = prev_ends[1] == vert
+            let v0b = patch
+            let v3b = prev_end
+            let i2 = 0u64
+            while i2 < inner {
+                let v1 = if i2 + 1u64 == inner {
+                    first + prev * per_patch + inner
+                } else {
+                    v0b + inner + 1u64
+                }
+                let v2_opt: Option<u64> = if flip_prev {
+                    if v3b == 0u64 { .None } else { .Some(v3b - 1u64) }
+                } else {
+                    .Some(v3b + 1u64)
+                }
+                if v2_opt is .None {
+                    return .None
+                }
+                let .Some(v2) = v2_opt else {
+                    return .None
+                }
+                out.push(rotated([v0b, v1, v2, v3b], 1u64))
+                v0b = v1
+                v3b = v2
+                i2 += 1u64
+            }
+            corner += 1u64
+        }
+        fi += 1u64
+    }
+    .Some(out)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct QuadKey {
+    a: i32
+    b: i32
+    c: i32
+    d: i32
+}
+
+priv fn canonical(quad: [i32; 4]) -> (QuadKey, u64) {
+    let shift = 0u64
+    let best = quad[0u64]
+    let k = 1u64
+    while k < 4u64 {
+        if quad[k] < best {
+            best = quad[k]
+            shift = k
+        }
+        k += 1u64
+    }
+    let key = QuadKey {
+        a: quad[shift]
+        b: quad[(shift + 1u64) % 4u64]
+        c: quad[(shift + 2u64) % 4u64]
+        d: quad[(shift + 3u64) % 4u64]
+    }
+    (key, shift)
+}
+
+// Vertices already follow Blender's layout. Reorder the quads, and rotate
+// each one, to the loop stream subdiv_to_mesh writes. Corner and face
+// values move with them.
+priv fn reorder_loops(base: BaseCage, levels: u32, mut output: ba_blend.Mesh) -> Option<()> {
+    if levels < 1u32 || levels > 11u32 {
+        return .None
+    }
+    let max = 1u32 << levels
+    let corners = output.corner_verts.len()
+    let nverts = output.positions.len()
+    if corners % 4u64 != 0u64 {
+        return .None
+    }
+    let quads_len = corners / 4u64
+    if output.face_offsets.len() != quads_len + 1u64 {
+        return .None
+    }
+    let fo_i = 0u64
+    while fo_i < output.face_offsets.len() {
+        let v = output.face_offsets[fo_i]
+        if v < 0i32 || v.to_u64() != 4u64 * fo_i {
+            return .None
+        }
+        fo_i += 1u64
+    }
+    if !(output.uvs.len() == 0u64 || output.uvs.len() == corners) {
+        return .None
+    }
+    if !(output.corner_edges.len() == 0u64 || output.corner_edges.len() == corners) {
+        return .None
+    }
+    if !(output.material_indices.len() == 0u64 || output.material_indices.len() == quads_len) {
+        return .None
+    }
+    if !(output.sharp_face.len() == 0u64 || output.sharp_face.len() == quads_len) {
+        return .None
+    }
+    let uvi = 0u64
+    while uvi < output.uv_maps.len() {
+        if output.uv_maps[uvi].domain != ba_blend.MeshDomain.Corner || output.uv_maps[uvi].values.len() != corners {
+            return .None
+        }
+        uvi += 1u64
+    }
+    let fai = 0u64
+    while fai < output.float2_attributes.len() {
+        let domain = output.float2_attributes[fai].domain
+        let len = output.float2_attributes[fai].values.len()
+        let ok = match domain {
+            .Corner => len == corners
+            .Point => len == nverts
+            .Face => len == quads_len
+            _ => false
+        }
+        if !ok {
+            return .None
+        }
+        fai += 1u64
+    }
+    let coli = 0u64
+    while coli < output.colors.len() {
+        let domain = output.colors[coli].domain
+        let len = output.colors[coli].values.len()
+        let ok = match domain {
+            .Corner => len == corners
+            .Point => len == nverts
+            .Face => len == quads_len
+            _ => false
+        }
+        if !ok {
+            return .None
+        }
+        coli += 1u64
+    }
+    if output.custom_normals.is_some() {
+        return .None
+    }
+    let starts_opt = inner_starts(base, max, output.positions.len())
+    if starts_opt is .None {
+        return .None
+    }
+    let .Some(starts) = starts_opt else {
+        return .None
+    }
+    let loops_opt = subdivided_loops(base, max, starts.view_of())
+    if loops_opt is .None {
+        return .None
+    }
+    let .Some(loops) = loops_opt else {
+        return .None
+    }
+    if loops.len() != quads_len {
+        return .None
+    }
+    let lookup: Map<QuadKey, (u64, u64)> = Map.with_capacity<QuadKey, (u64, u64)>(quads_len)
+    let face = 0u64
+    while face < quads_len {
+        let off = 4u64 * face
+        let quad = [output.corner_verts[off], output.corner_verts[off + 1u64], output.corner_verts[off + 2u64], output.corner_verts[off + 3u64]]
+        let can = canonical(quad)
+        if lookup.replace(can.0, (face, can.1)).is_some() {
+            return .None
+        }
+        face += 1u64
+    }
+    // Source corner of every output corner.
+    let order = Vec.with_capacity<u64>(corners)
+    let faces = Vec.with_capacity<u64>(quads_len)
+    let verts = Vec.with_capacity<i32>(corners)
+    let li = 0u64
+    while li < loops.len() {
+        let loop_quad = loops[li]
+        let quad = [loop_quad[0].to_i32(), loop_quad[1].to_i32(), loop_quad[2].to_i32(), loop_quad[3].to_i32()]
+        let can = canonical(quad)
+        let entry_opt = lookup.remove(can.0)
+        if entry_opt is .None {
+            return .None
+        }
+        let .Some(entry) = entry_opt else {
+            return .None
+        }
+        let face_id = entry.0
+        let source_shift = entry.1
+        let shift = can.1
+        faces.push(face_id)
+        let k = 0u64
+        while k < 4u64 {
+            order.push(4u64 * face_id + (source_shift + 4u64 - shift + k) % 4u64)
+            k += 1u64
+        }
+        k = 0u64
+        while k < 4u64 {
+            verts.push(loop_quad[k].to_i32())
+            k += 1u64
+        }
+        li += 1u64
+    }
+    output.corner_verts = verts
+    let active_idx = output.active_uv_index
+    if !output.uvs.is_empty() {
+        let new_uvs = Vec.with_capacity<[f32; 2]>(order.len())
+        let oi = 0u64
+        while oi < order.len() {
+            new_uvs.push(output.uvs[order[oi]])
+            oi += 1u64
+        }
+        output.uvs = new_uvs
+    }
+    let uvi2 = 0u64
+    while uvi2 < output.uv_maps.len() {
+        let is_active = active_idx == .Some(uvi2)
+        if is_active {
+            output.uv_maps[uvi2].values = output.uvs.clone()
+        } else {
+            let new_vals = Vec.with_capacity<[f32; 2]>(order.len())
+            let oi = 0u64
+            while oi < order.len() {
+                new_vals.push(output.uv_maps[uvi2].values[order[oi]])
+                oi += 1u64
+            }
+            output.uv_maps[uvi2].values = new_vals
+        }
+        uvi2 += 1u64
+    }
+    let fai2 = 0u64
+    while fai2 < output.float2_attributes.len() {
+        let domain = output.float2_attributes[fai2].domain
+        let attr_name = output.float2_attributes[fai2].name.clone()
+        match domain {
+            .Corner => {
+                let found = u64.MAX
+                let ui = 0u64
+                while ui < output.uv_maps.len() {
+                    if output.uv_maps[ui].name == attr_name {
+                        found = ui
+                        break
+                    }
+                    ui += 1u64
+                }
+                if found != u64.MAX {
+                    output.float2_attributes[fai2].values = output.uv_maps[found].values.clone()
+                } else {
+                    let new_vals = Vec.with_capacity<[f32; 2]>(order.len())
+                    let oi = 0u64
+                    while oi < order.len() {
+                        new_vals.push(output.float2_attributes[fai2].values[order[oi]])
+                        oi += 1u64
+                    }
+                    output.float2_attributes[fai2].values = new_vals
+                }
+            }
+            .Face => {
+                let new_vals = Vec.with_capacity<[f32; 2]>(faces.len())
+                let oi = 0u64
+                while oi < faces.len() {
+                    new_vals.push(output.float2_attributes[fai2].values[faces[oi]])
+                    oi += 1u64
+                }
+                output.float2_attributes[fai2].values = new_vals
+            }
+            _ => {}
+        }
+        fai2 += 1u64
+    }
+    let coli2 = 0u64
+    while coli2 < output.colors.len() {
+        let domain = output.colors[coli2].domain
+        match domain {
+            .Corner => {
+                let new_vals = Vec.with_capacity<[f32; 4]>(order.len())
+                let oi = 0u64
+                while oi < order.len() {
+                    new_vals.push(output.colors[coli2].values[order[oi]])
+                    oi += 1u64
+                }
+                output.colors[coli2].values = new_vals
+            }
+            .Face => {
+                let new_vals = Vec.with_capacity<[f32; 4]>(faces.len())
+                let oi = 0u64
+                while oi < faces.len() {
+                    new_vals.push(output.colors[coli2].values[faces[oi]])
+                    oi += 1u64
+                }
+                output.colors[coli2].values = new_vals
+            }
+            _ => {}
+        }
+        coli2 += 1u64
+    }
+    if !output.corner_edges.is_empty() {
+        let new_vals = Vec.with_capacity<i32>(order.len())
+        let oi = 0u64
+        while oi < order.len() {
+            new_vals.push(output.corner_edges[order[oi]])
+            oi += 1u64
+        }
+        output.corner_edges = new_vals
+    }
+    if !output.material_indices.is_empty() {
+        let new_vals = Vec.with_capacity<i32>(faces.len())
+        let oi = 0u64
+        while oi < faces.len() {
+            new_vals.push(output.material_indices[faces[oi]])
+            oi += 1u64
+        }
+        output.material_indices = new_vals
+    }
+    if !output.sharp_face.is_empty() {
+        let new_vals = Vec.with_capacity<bool>(faces.len())
+        let oi = 0u64
+        while oi < faces.len() {
+            new_vals.push(output.sharp_face[faces[oi]])
+            oi += 1u64
+        }
+        output.sharp_face = new_vals
+    }
+    .Some(())
+}
+
+/// Reorders a subdivided authored cage whose vertices follow Blender's
+/// layout to Blender's face and corner order.
+pub fn restore_loop_order(authored: ba_blend.Mesh, levels: u32, mut output: ba_blend.Mesh) {
+    let base_opt = BaseCage.authored(authored)
+    if base_opt is .Some(base) {
+        let _ = reorder_loops(base, levels, mut output)
+    }
+}

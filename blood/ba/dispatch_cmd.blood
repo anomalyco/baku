@@ -190,7 +190,7 @@ pub fn prepend_arg(head: str, tail: Vec<str>) -> Vec<str> {
 }
 
 pub fn exec_subcmd(g: Globals, verb: str, args: Vec<str>) -> i32
-    needs { std.sys.Host, std.sys.Threads, std.os.Libc, ba_bridge.Bridge, ba_supervisor.SupOs, tls.Tls } {
+    needs { std.sys.Host, std.sys.Threads, std.os.Libc, ba_supervisor.SupOs, tls.Tls, ba_commands.svc.host.CmdEnv, ba_edit.EditOs, graphics.gpu.Gpu, std.sys.FsSys, ba_core.CoreOs, ba_edit.codec.EditMedia, ba_host.HostOs, ba_ext.ExtOs } {
     if verb == "daemon" {
         return exec_daemon(g, args)
     }
@@ -275,7 +275,7 @@ pub fn dc_slice_from(items: Vec<str>, start: u64) -> Vec<str> {
 }
 
 pub fn exec_command(g: Globals, farm_env: ba_farm.FarmEnv, cmd: str, args: Vec<str>) -> i32
-    needs { std.sys.Host, std.sys.Threads, std.os.Libc, ba_bridge.Bridge, ba_supervisor.SupOs, ba_farm.FarmOs, tls.Tls } {
+    needs { std.sys.Host, std.sys.Threads, std.os.Libc, ba_supervisor.SupOs, ba_farm.FarmOs, tls.Tls, ba_commands.svc.host.CmdEnv, ba_edit.EditOs, ba_farm.FarmHost, graphics.gpu.Gpu, std.sys.FsSys, ba_core.CoreOs, ba_edit.codec.EditMedia, ba_host.HostOs, ba_ext.ExtOs } {
     if cmd == "farm" {
         return ba_farm.cfarm_run(farm_env, globals_to_bsl(g), args)
     }

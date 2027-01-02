@@ -1,0 +1,6 @@
+Package {
+    name: "ba_blend"
+    version: "0.7.5"
+    caps: [.Fs, .Env]
+    test_caps: [.Fs, .Env, .Stdio]
+}

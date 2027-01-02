@@ -1,0 +1,2900 @@
+namespace ufbx_write
+
+// Public Scene builder API: element creation, property editing, animation
+// authoring, and pre-save preparation. Mirrors the Rust wrapper semantics.
+
+@derive(Copy, Eq, Hash)
+priv struct SaKey2 {
+    priv a: u64
+    priv b: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SaKey4 {
+    priv a: u64
+    priv b: u64
+    priv c: u64
+    priv d: u64
+}
+
+priv enum SaSetVal {
+    Bool(bool)
+    Int(i32)
+    Int64(i64)
+    Real(f64)
+    Vec2(Vec2)
+    Vec3(Vec3)
+    Vec4(Vec4)
+    Str(str)
+}
+
+@derive(Copy, Eq, Show)
+priv enum SaSetStatus {
+    Ok
+    NotFound
+    WrongType(PropDataType)
+}
+
+priv struct SaTransform {
+    priv translation: Vec3
+    priv rotation: Quat
+    priv scale: Vec3
+}
+
+pub fn Scene.take_errors(mut s: Scene) -> Vec<str> {
+    std.mem.take(mut s.errors)
+}
+
+pub fn Scene.fatal_error(s: Scene) -> Option<str> {
+    s.fatal_error.clone()
+}
+
+pub fn Scene.global_settings_id(s: Scene) -> u64 {
+    s.global_settings_id
+}
+
+pub fn Scene.contains(s: Scene, id: u64) -> bool {
+    ss_is_registered(s, id)
+}
+
+priv fn sa_lookup(scene: Scene, id: u64) -> Option<ElementRef> {
+    if id == 0u64 {
+        return .None
+    }
+    let code = id >> 48u64
+    match ElementKind.from_code(code) {
+        .Some(kind) => {
+            match ss_find_in_kind(scene, id, kind) {
+                .Some(index) => .Some(ElementRef.new(kind, index))
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn sa_reject_handle(
+    mut s: Scene,
+    id: u64,
+    tag: u64,
+    expected: ElementKind,
+    kind_name: str,
+) -> bool {
+    match ss_check_handle(s, id, tag, expected, kind_name) {
+        .Some(err) => {
+            ss_record_error(mut s, err)
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn sa_check_handle_fail(
+    s: Scene,
+    id: u64,
+    tag: u64,
+    expected: ElementKind,
+    kind_name: str,
+) -> () fails { FbxError } {
+    match ss_check_handle(s, id, tag, expected, kind_name) {
+        .Some(err) => fail FbxError.new(err)
+        .None => ()
+    }
+}
+
+priv fn sa_require_raw(s: Scene, id: u64, kind_name: str) -> () fails { FbxError } {
+    match ss_check_raw(s, id, kind_name) {
+        .Some(err) => fail FbxError.new(err)
+        .None => ()
+    }
+}
+
+priv fn sa_has_nul(value: str) -> bool {
+    let i = 0u64
+    let n = value.len()
+    while i < n {
+        if value.byte(i) == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sa_require_cstr(value: str) -> () fails { FbxError } {
+    if sa_has_nul(value) {
+        fail FbxError.new("string contains interior NUL byte: ${value}")
+    }
+}
+
+priv fn sa_dtype_name(dt: PropDataType) -> str {
+    match dt {
+        .None => ""
+        .Bool => "bool"
+        .Int32 => "int32"
+        .Int64 => "int64"
+        .Real => "real"
+        .Vec2 => "vec2"
+        .Vec3 => "vec3"
+        .Vec4 => "vec4"
+        .Str => "string"
+        .Id => "id"
+        .RealString => "real_string"
+        .Blob => "blob"
+        .UserInt => "user_int"
+        .UserReal => "user_real"
+        .UserEnum => "user_enum"
+    }
+}
+
+priv fn sa_set_val(
+    mut list: PropList,
+    prop: str,
+    val: SaSetVal,
+) -> SaSetStatus {
+    match list.find(prop) {
+        .None => .NotFound
+        .Some(i) => {
+            let dtype = prop_entry_data_type(list.entries[i].clone())
+            let ok = match val {
+                .Bool(v) => list.set_bool(prop, v)
+                .Int(v) => list.set_int(prop, v)
+                .Int64(v) => list.set_int64(prop, v)
+                .Real(v) => list.set_real(prop, v)
+                .Vec2(v) => list.set_vec2(prop, v)
+                .Vec3(v) => list.set_vec3(prop, v)
+                .Vec4(v) => list.set_vec4(prop, v)
+                .Str(v) => list.set_string(prop, v)
+            }
+            if ok {
+                .Ok
+            } else {
+                .WrongType(dtype)
+            }
+        }
+    }
+}
+
+priv fn sa_add_val(
+    mut list: PropList,
+    prop: str,
+    kind: PropType,
+    val: SaSetVal,
+) -> PropAddStatus {
+    match val {
+        .Bool(v) => list.add_bool(prop, kind, v)
+        .Int(v) => list.add_int(prop, kind, v)
+        .Int64(v) => list.add_int64(prop, kind, v)
+        .Real(v) => list.add_real(prop, kind, v)
+        .Vec2(v) => list.add_vec2(prop, kind, v)
+        .Vec3(v) => list.add_vec3(prop, kind, v)
+        .Vec4(v) => list.add_vec4(prop, kind, v)
+        .Str(v) => list.add_string(prop, kind, v)
+    }
+}
+
+priv fn sa_report_set(mut s: Scene, status: SaSetStatus, prop: str, src_name: str) {
+    match status {
+        .Ok => {}
+        .NotFound => {
+            ss_record_error(mut s, "Property not found: ${prop}")
+        }
+        .WrongType(dt) => {
+            ss_record_error(mut s, "Could not convert value from ${src_name} to ${sa_dtype_name(dt)}")
+        }
+    }
+}
+
+priv fn sa_report_add(mut s: Scene, status: PropAddStatus, kind: PropType, src_name: str) {
+    match status {
+        .ConvertFailed => {
+            let dt = prop_type_data_type(kind)
+            ss_record_error(mut s, "Could not convert value from ${src_name} to ${sa_dtype_name(dt)}")
+        }
+        .Ok => {}
+        .Conflict => {}
+    }
+}
+
+priv fn sa_node_apply_prop(mut n: NodeData, prop: str) {
+    match n.props.get(prop) {
+        .Some(e) => {
+            match e.value {
+                .Vec3(v) => {
+                    if prop == "RotationOffset" {
+                        n.rotation_offset = v
+                    } else if prop == "RotationPivot" {
+                        n.rotation_pivot = v
+                    } else if prop == "ScalingOffset" {
+                        n.scaling_offset = v
+                    } else if prop == "ScalingPivot" {
+                        n.scaling_pivot = v
+                    } else if prop == "PreRotation" {
+                        n.pre_rotation = v
+                    } else if prop == "PostRotation" {
+                        n.post_rotation = v
+                    } else if prop == "GeometricTranslation" {
+                        n.geometric_translation = v
+                    } else if prop == "GeometricRotation" {
+                        n.geometric_rotation = v
+                    } else if prop == "GeometricScaling" {
+                        n.geometric_scaling = v
+                    } else if prop == "Lcl Translation" {
+                        n.lcl_translation = v
+                    } else if prop == "Lcl Rotation" {
+                        n.lcl_rotation = v
+                    } else if prop == "Lcl Scaling" {
+                        n.lcl_scaling = v
+                    }
+                }
+                .Int(v) => {
+                    if prop == "RotationOrder" {
+                        n.rotation_order = v
+                    } else if prop == "InheritType" {
+                        n.inherit_type = v
+                    } else if prop == "DefaultAttributeIndex" {
+                        n.default_attribute_index = v
+                    }
+                }
+                .Real(v) => {
+                    if prop == "Visibility" {
+                        n.visibility = v
+                    }
+                }
+                .Bool(v) => {
+                    if prop == "Visibility Inheritance" {
+                        n.visibility_inheritance = v
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn sa_light_apply_prop(mut l: LightData, prop: str) {
+    match l.props.get(prop) {
+        .Some(e) => {
+            match e.value {
+                .Vec3(v) => {
+                    if prop == "Color" {
+                        l.color = v
+                    }
+                }
+                .Int(v) => {
+                    if prop == "LightType" {
+                        l.light_type = v
+                    } else if prop == "DecayType" {
+                        l.decay_type = v
+                    }
+                }
+                .Real(v) => {
+                    if prop == "Intensity" {
+                        l.intensity = v
+                    } else if prop == "InnerAngle" {
+                        l.inner_angle = v
+                    } else if prop == "OuterAngle" {
+                        l.outer_angle = v
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn sa_global_settings_apply_prop(mut g: GlobalSettingsData, prop: str) {
+    match g.props.get(prop) {
+        .Some(e) => {
+            match e.value {
+                .Int(v) => {
+                    if prop == "UpAxis" {
+                        g.up_axis = v
+                    } else if prop == "UpAxisSign" {
+                        g.up_axis_sign = v
+                    } else if prop == "FrontAxis" {
+                        g.front_axis = v
+                    } else if prop == "FrontAxisSign" {
+                        g.front_axis_sign = v
+                    } else if prop == "CoordAxis" {
+                        g.coord_axis = v
+                    } else if prop == "CoordAxisSign" {
+                        g.coord_axis_sign = v
+                    } else if prop == "OriginalUpAxis" {
+                        g.original_up_axis = v
+                    } else if prop == "OriginalUpAxisSign" {
+                        g.original_up_axis_sign = v
+                    } else if prop == "TimeMode" {
+                        g.time_mode = v
+                    } else if prop == "TimeProtocol" {
+                        g.time_protocol = v
+                    } else if prop == "SnapOnFrameMode" {
+                        g.snap_on_frame_mode = v
+                    } else if prop == "CurrentTimeMarker" {
+                        g.current_time_marker = v
+                    }
+                }
+                .Real(v) => {
+                    if prop == "UnitScaleFactor" {
+                        g.unit_scale_factor = v
+                    } else if prop == "OriginalUnitScaleFactor" {
+                        g.original_unit_scale_factor = v
+                    } else if prop == "CustomFrameRate" {
+                        g.custom_frame_rate = v
+                    }
+                }
+                .Int64(v) => {
+                    if prop == "TimeSpanStart" {
+                        g.time_span_start = v
+                    } else if prop == "TimeSpanStop" {
+                        g.time_span_stop = v
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn sa_bone_apply_prop(mut b: BoneData, prop: str) {
+    match b.props.get(prop) {
+        .Some(e) => {
+            match e.value {
+                .Real(v) => {
+                    if prop == "Size" {
+                        b.size = v
+                    } else if prop == "LimbLength" {
+                        b.limb_length = v
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn sa_blend_channel_apply_prop(mut c: BlendChannelData, prop: str) {
+    match c.props.get(prop) {
+        .Some(e) => {
+            match e.value {
+                .Real(v) => {
+                    if prop == "DeformPercent" {
+                        c.deform_percent = v
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn sa_anim_layer_apply_prop(mut l: AnimLayerData, prop: str) {
+    match l.props.get(prop) {
+        .Some(e) => {
+            match e.value {
+                .Real(v) => {
+                    if prop == "Weight" {
+                        l.weight = v
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn sa_anim_stack_apply_prop(mut st: AnimStackData, prop: str) {
+    match st.props.get(prop) {
+        .Some(e) => {
+            match e.value {
+                .Int64(v) => {
+                    if prop == "LocalStart" {
+                        st.local_start = v
+                    } else if prop == "LocalStop" {
+                        st.local_stop = v
+                    } else if prop == "ReferenceStart" {
+                        st.reference_start = v
+                    } else if prop == "ReferenceStop" {
+                        st.reference_stop = v
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn sa_scene_info_apply_prop(mut si: SceneInfoData, prop: str) {
+    match si.props.get(prop) {
+        .Some(e) => {
+            match e.value {
+                .Str(v) => {
+                    if prop == "DocumentUrl" {
+                        si.document_url = v
+                    } else if prop == "SrcDocumentUrl" {
+                        si.src_document_url = v
+                    } else if prop == "Original|ApplicationVendor" {
+                        si.original_application_vendor = v
+                    } else if prop == "Original|ApplicationName" {
+                        si.original_application_name = v
+                    } else if prop == "Original|ApplicationVersion" {
+                        si.original_application_version = v
+                    } else if prop == "Original|DateTime_GMT" {
+                        si.original_date_time = v
+                    } else if prop == "Original|FileName" {
+                        si.original_filename = v
+                    } else if prop == "LastSaved|ApplicationVendor" {
+                        si.last_application_vendor = v
+                    } else if prop == "LastSaved|ApplicationName" {
+                        si.last_application_name = v
+                    } else if prop == "LastSaved|ApplicationVersion" {
+                        si.last_application_version = v
+                    } else if prop == "LastSaved|DateTime_GMT" {
+                        si.last_date_time = v
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn sa_video_apply_prop(mut v: VideoData, prop: str) {
+    match v.props.get(prop) {
+        .Some(e) => {
+            match e.value {
+                .Str(s) => {
+                    if prop == "Path" {
+                        v.filename = s
+                        v.path_set = true
+                    } else if prop == "RelPath" {
+                        v.relative_filename = s
+                        v.rel_path_set = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn sa_dispatch_set(mut s: Scene, id: u64, prop: str, val: SaSetVal) -> SaSetStatus {
+    if !s.interned_props.contains(prop) {
+        return .Ok
+    }
+    match sa_lookup(s, id) {
+        .Some(r) => {
+            let idx = r.index
+            match r.kind {
+                .Node => {
+                    let st = sa_set_val(mut s.nodes[idx].props, prop, val)
+                    if st is .Ok {
+                        sa_node_apply_prop(mut s.nodes[idx], prop)
+                    }
+                    st
+                }
+                .Mesh => sa_set_val(mut s.meshes[idx].props, prop, val)
+                .SkinDeformer => sa_set_val(mut s.skin_deformers[idx].props, prop, val)
+                .SkinCluster => sa_set_val(mut s.skin_clusters[idx].props, prop, val)
+                .BlendDeformer => sa_set_val(mut s.blend_deformers[idx].props, prop, val)
+                .BlendChannel => {
+                    let st = sa_set_val(mut s.blend_channels[idx].props, prop, val)
+                    if st is .Ok {
+                        sa_blend_channel_apply_prop(mut s.blend_channels[idx], prop)
+                    }
+                    st
+                }
+                .BlendShape => sa_set_val(mut s.blend_shapes[idx].props, prop, val)
+                .Light => {
+                    let st = sa_set_val(mut s.lights[idx].props, prop, val)
+                    if st is .Ok {
+                        sa_light_apply_prop(mut s.lights[idx], prop)
+                    }
+                    st
+                }
+                .Camera => sa_set_val(mut s.cameras[idx].props, prop, val)
+                .Bone => {
+                    let st = sa_set_val(mut s.bones[idx].props, prop, val)
+                    if st is .Ok {
+                        sa_bone_apply_prop(mut s.bones[idx], prop)
+                    }
+                    st
+                }
+                .BindPose => sa_set_val(mut s.bind_poses[idx].props, prop, val)
+                .Material => sa_set_val(mut s.materials[idx].props, prop, val)
+                .Texture => sa_set_val(mut s.textures[idx].props, prop, val)
+                .Video => {
+                    let st = sa_set_val(mut s.videos[idx].props, prop, val)
+                    if st is .Ok {
+                        sa_video_apply_prop(mut s.videos[idx], prop)
+                    }
+                    st
+                }
+                .AnimCurve => sa_set_val(mut s.anim_curves[idx].props, prop, val)
+                .AnimProp => sa_set_val(mut s.anim_props[idx].props, prop, val)
+                .AnimLayer => {
+                    let st = sa_set_val(mut s.anim_layers[idx].props, prop, val)
+                    if st is .Ok {
+                        sa_anim_layer_apply_prop(mut s.anim_layers[idx], prop)
+                    }
+                    st
+                }
+                .AnimStack => {
+                    let st = sa_set_val(mut s.anim_stacks[idx].props, prop, val)
+                    if st is .Ok {
+                        sa_anim_stack_apply_prop(mut s.anim_stacks[idx], prop)
+                    }
+                    st
+                }
+                .SceneInfo => {
+                    let st = sa_set_val(mut s.scene_infos[idx].props, prop, val)
+                    if st is .Ok {
+                        sa_scene_info_apply_prop(mut s.scene_infos[idx], prop)
+                    }
+                    st
+                }
+                .GlobalSettings => {
+                    let st = sa_set_val(mut s.global_settings[idx].props, prop, val)
+                    if st is .Ok {
+                        sa_global_settings_apply_prop(mut s.global_settings[idx], prop)
+                    }
+                    st
+                }
+                .Document => sa_set_val(mut s.documents[idx].props, prop, val)
+            }
+        }
+        .None => .NotFound
+    }
+}
+
+priv fn sa_dispatch_add(
+    mut s: Scene,
+    id: u64,
+    prop: str,
+    kind: PropType,
+    val: SaSetVal,
+) -> PropAddStatus {
+    match sa_lookup(s, id) {
+        .Some(r) => {
+            let idx = r.index
+            match r.kind {
+                .Node => {
+                    let st = sa_add_val(mut s.nodes[idx].props, prop, kind, val)
+                    if st is .Ok {
+                        sa_node_apply_prop(mut s.nodes[idx], prop)
+                    }
+                    st
+                }
+                .Mesh => sa_add_val(mut s.meshes[idx].props, prop, kind, val)
+                .SkinDeformer => sa_add_val(mut s.skin_deformers[idx].props, prop, kind, val)
+                .SkinCluster => sa_add_val(mut s.skin_clusters[idx].props, prop, kind, val)
+                .BlendDeformer => sa_add_val(mut s.blend_deformers[idx].props, prop, kind, val)
+                .BlendChannel => {
+                    let st = sa_add_val(mut s.blend_channels[idx].props, prop, kind, val)
+                    if st is .Ok {
+                        sa_blend_channel_apply_prop(mut s.blend_channels[idx], prop)
+                    }
+                    st
+                }
+                .BlendShape => sa_add_val(mut s.blend_shapes[idx].props, prop, kind, val)
+                .Light => {
+                    let st = sa_add_val(mut s.lights[idx].props, prop, kind, val)
+                    if st is .Ok {
+                        sa_light_apply_prop(mut s.lights[idx], prop)
+                    }
+                    st
+                }
+                .Camera => sa_add_val(mut s.cameras[idx].props, prop, kind, val)
+                .Bone => {
+                    let st = sa_add_val(mut s.bones[idx].props, prop, kind, val)
+                    if st is .Ok {
+                        sa_bone_apply_prop(mut s.bones[idx], prop)
+                    }
+                    st
+                }
+                .BindPose => sa_add_val(mut s.bind_poses[idx].props, prop, kind, val)
+                .Material => sa_add_val(mut s.materials[idx].props, prop, kind, val)
+                .Texture => sa_add_val(mut s.textures[idx].props, prop, kind, val)
+                .Video => {
+                    let st = sa_add_val(mut s.videos[idx].props, prop, kind, val)
+                    if st is .Ok {
+                        sa_video_apply_prop(mut s.videos[idx], prop)
+                    }
+                    st
+                }
+                .AnimCurve => sa_add_val(mut s.anim_curves[idx].props, prop, kind, val)
+                .AnimProp => sa_add_val(mut s.anim_props[idx].props, prop, kind, val)
+                .AnimLayer => {
+                    let st = sa_add_val(mut s.anim_layers[idx].props, prop, kind, val)
+                    if st is .Ok {
+                        sa_anim_layer_apply_prop(mut s.anim_layers[idx], prop)
+                    }
+                    st
+                }
+                .AnimStack => {
+                    let st = sa_add_val(mut s.anim_stacks[idx].props, prop, kind, val)
+                    if st is .Ok {
+                        sa_anim_stack_apply_prop(mut s.anim_stacks[idx], prop)
+                    }
+                    st
+                }
+                .SceneInfo => {
+                    let st = sa_add_val(mut s.scene_infos[idx].props, prop, kind, val)
+                    if st is .Ok {
+                        sa_scene_info_apply_prop(mut s.scene_infos[idx], prop)
+                    }
+                    st
+                }
+                .GlobalSettings => {
+                    let st = sa_add_val(mut s.global_settings[idx].props, prop, kind, val)
+                    if st is .Ok {
+                        sa_global_settings_apply_prop(mut s.global_settings[idx], prop)
+                    }
+                    st
+                }
+                .Document => sa_add_val(mut s.documents[idx].props, prop, kind, val)
+            }
+        }
+        .None => .Conflict
+    }
+}
+
+pub fn Scene.set_coordinate_axes(mut s: Scene, axes: CoordinateAxes) {
+    let gid = s.global_settings_id
+    match ss_find_global_settings(s, gid) {
+        .Some(gi) => {
+            let right = axes.right.to_u32()
+            let up = axes.up.to_u32()
+            let front = axes.front.to_u32()
+            s.global_settings[gi].coord_axis = (right >> 1u32).to_i32()
+            s.global_settings[gi].coord_axis_sign = if (right & 1u32) != 0u32 { -1i32 } else { 1i32 }
+            s.global_settings[gi].up_axis = (up >> 1u32).to_i32()
+            s.global_settings[gi].up_axis_sign = if (up & 1u32) != 0u32 { -1i32 } else { 1i32 }
+            s.global_settings[gi].front_axis = (front >> 1u32).to_i32()
+            s.global_settings[gi].front_axis_sign = if (front & 1u32) != 0u32 { -1i32 } else { 1i32 }
+            s.global_settings[gi].sync_props()
+        }
+        .None => {}
+    }
+}
+
+pub fn Scene.set_unit_scale_factor(mut s: Scene, scale: f64) {
+    let gid = s.global_settings_id
+    match ss_find_global_settings(s, gid) {
+        .Some(gi) => {
+            s.global_settings[gi].unit_scale_factor = scale
+            s.global_settings[gi].sync_props()
+        }
+        .None => {}
+    }
+}
+
+pub fn Scene.set_time_mode(mut s: Scene, mode: TimeMode) {
+    let gid = s.global_settings_id
+    match ss_find_global_settings(s, gid) {
+        .Some(gi) => {
+            s.global_settings[gi].time_mode = mode.to_i32()
+            s.global_settings[gi].sync_props()
+        }
+        .None => {}
+    }
+}
+
+pub fn Scene.set_custom_frame_rate(mut s: Scene, fps: f64) {
+    let gid = s.global_settings_id
+    match ss_find_global_settings(s, gid) {
+        .Some(gi) => {
+            s.global_settings[gi].custom_frame_rate = fps
+            s.global_settings[gi].sync_props()
+        }
+        .None => {}
+    }
+}
+
+pub fn Scene.set_save_info(
+    mut s: Scene,
+    document_url: str,
+    vendor: str,
+    app_name: str,
+    app_version: str,
+) -> () fails { FbxError } {
+    sa_require_cstr(document_url)?
+    sa_require_cstr(vendor)?
+    sa_require_cstr(app_name)?
+    sa_require_cstr(app_version)?
+    if s.scene_infos.len() == 0u64 {
+        s.save_info.document_url = document_url.clone()
+        s.save_info.application_vendor = vendor.clone()
+        s.save_info.application_name = app_name.clone()
+        s.save_info.application_version = app_version.clone()
+        return
+    }
+    let old_doc = s.save_info.document_url.clone()
+    let old_vendor = s.save_info.application_vendor.clone()
+    let old_name = s.save_info.application_name.clone()
+    let old_version = s.save_info.application_version.clone()
+    let src_url = if s.save_info.src_document_url.len() == 0u64 || s.save_info.src_document_url == old_doc {
+        document_url.clone()
+    } else {
+        s.save_info.src_document_url.clone()
+    }
+    let orig_filename = if s.save_info.original_filename.len() == 0u64 || s.save_info.original_filename == old_doc {
+        document_url.clone()
+    } else {
+        s.save_info.original_filename.clone()
+    }
+    let orig_vendor = if s.save_info.original_application_vendor.len() == 0u64 || s.save_info.original_application_vendor == old_vendor {
+        vendor.clone()
+    } else {
+        s.save_info.original_application_vendor.clone()
+    }
+    let orig_name = if s.save_info.original_application_name.len() == 0u64 || s.save_info.original_application_name == old_name {
+        app_name.clone()
+    } else {
+        s.save_info.original_application_name.clone()
+    }
+    let orig_version = if s.save_info.original_application_version.len() == 0u64 || s.save_info.original_application_version == old_version {
+        app_version.clone()
+    } else {
+        s.save_info.original_application_version.clone()
+    }
+    let last_utc = s.save_info.date_time_utc
+    let orig_utc = if !sa_is_zero_date(s.save_info.original_date_time_utc) {
+        s.save_info.original_date_time_utc
+    } else {
+        last_utc
+    }
+    let last_time = sa_format_date(last_utc)
+    let orig_time = sa_format_date(orig_utc)
+    s.save_info.document_url = document_url.clone()
+    s.save_info.application_vendor = vendor.clone()
+    s.save_info.application_name = app_name.clone()
+    s.save_info.application_version = app_version.clone()
+    s.save_info.src_document_url = src_url.clone()
+    s.save_info.original_filename = orig_filename.clone()
+    s.save_info.original_application_vendor = orig_vendor.clone()
+    s.save_info.original_application_name = orig_name.clone()
+    s.save_info.original_application_version = orig_version.clone()
+    s.scene_infos[0u64].document_url = document_url.clone()
+    s.scene_infos[0u64].src_document_url = src_url.clone()
+    s.scene_infos[0u64].original_application_vendor = orig_vendor.clone()
+    s.scene_infos[0u64].original_application_name = orig_name.clone()
+    s.scene_infos[0u64].original_application_version = orig_version.clone()
+    s.scene_infos[0u64].original_date_time = orig_time.clone()
+    s.scene_infos[0u64].original_filename = orig_filename.clone()
+    s.scene_infos[0u64].last_application_vendor = vendor.clone()
+    s.scene_infos[0u64].last_application_name = app_name.clone()
+    s.scene_infos[0u64].last_application_version = app_version.clone()
+    s.scene_infos[0u64].last_date_time = last_time.clone()
+    let _ = s.scene_infos[0u64].props.set_string("DocumentUrl", document_url)
+    let _ = s.scene_infos[0u64].props.set_string("SrcDocumentUrl", src_url)
+    let _ = s.scene_infos[0u64].props.set_string("Original|ApplicationVendor", orig_vendor)
+    let _ = s.scene_infos[0u64].props.set_string("Original|ApplicationName", orig_name)
+    let _ = s.scene_infos[0u64].props.set_string("Original|ApplicationVersion", orig_version)
+    let _ = s.scene_infos[0u64].props.set_string("Original|DateTime_GMT", orig_time)
+    let _ = s.scene_infos[0u64].props.set_string("Original|FileName", orig_filename)
+    let _ = s.scene_infos[0u64].props.set_string("LastSaved|ApplicationVendor", vendor)
+    let _ = s.scene_infos[0u64].props.set_string("LastSaved|ApplicationName", app_name)
+    let _ = s.scene_infos[0u64].props.set_string("LastSaved|ApplicationVersion", app_version)
+    let _ = s.scene_infos[0u64].props.set_string("LastSaved|DateTime_GMT", last_time)
+}
+
+pub fn Scene.set_name(mut s: Scene, id: u64, name: str) {
+    if !ss_is_registered(s, id) {
+        ss_record_error(mut s, "object handle ${id} was not created by this scene")
+        return
+    }
+    match sa_lookup(s, id) {
+        .Some(r) => {
+            let idx = r.index
+            match r.kind {
+                .Node => { s.nodes[idx].name = name.clone() }
+                .Mesh => { s.meshes[idx].name = name.clone() }
+                .SkinDeformer => { s.skin_deformers[idx].name = name.clone() }
+                .SkinCluster => { s.skin_clusters[idx].name = name.clone() }
+                .BlendDeformer => { s.blend_deformers[idx].name = name.clone() }
+                .BlendChannel => { s.blend_channels[idx].name = name.clone() }
+                .BlendShape => { s.blend_shapes[idx].name = name.clone() }
+                .Light => { s.lights[idx].name = name.clone() }
+                .Camera => { s.cameras[idx].name = name.clone() }
+                .Bone => { s.bones[idx].name = name.clone() }
+                .BindPose => { s.bind_poses[idx].name = name.clone() }
+                .Material => { s.materials[idx].name = name.clone() }
+                .Texture => { s.textures[idx].name = name.clone() }
+                .Video => { s.videos[idx].name = name.clone() }
+                .AnimCurve => { s.anim_curves[idx].name = name.clone() }
+                .AnimProp => { s.anim_props[idx].name = name.clone() }
+                .AnimLayer => { s.anim_layers[idx].name = name.clone() }
+                .AnimStack => { s.anim_stacks[idx].name = name.clone() }
+                .SceneInfo => { s.scene_infos[idx].name = name.clone() }
+                .GlobalSettings => { s.global_settings[idx].name = name.clone() }
+                .Document => { s.documents[idx].name = name.clone() }
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn Scene.set_bool(mut s: Scene, id: u64, prop: str, value: bool) -> () fails { FbxError } {
+    sa_require_raw(s, id, "object")?
+    sa_require_cstr(prop)?
+    let st = sa_dispatch_set(mut s, id, prop, SaSetVal.Bool(value))
+    sa_report_set(mut s, st, prop, "bool")
+}
+
+pub fn Scene.set_int(mut s: Scene, id: u64, prop: str, value: i32) -> () fails { FbxError } {
+    sa_require_raw(s, id, "object")?
+    sa_require_cstr(prop)?
+    let st = sa_dispatch_set(mut s, id, prop, SaSetVal.Int(value))
+    sa_report_set(mut s, st, prop, "int32")
+}
+
+pub fn Scene.set_int64(mut s: Scene, id: u64, prop: str, value: i64) -> () fails { FbxError } {
+    sa_require_raw(s, id, "object")?
+    sa_require_cstr(prop)?
+    let st = sa_dispatch_set(mut s, id, prop, SaSetVal.Int64(value))
+    sa_report_set(mut s, st, prop, "int64")
+}
+
+pub fn Scene.set_real(mut s: Scene, id: u64, prop: str, value: f64) -> () fails { FbxError } {
+    sa_require_raw(s, id, "object")?
+    sa_require_cstr(prop)?
+    let st = sa_dispatch_set(mut s, id, prop, SaSetVal.Real(value))
+    sa_report_set(mut s, st, prop, "real")
+}
+
+pub fn Scene.set_vec2(mut s: Scene, id: u64, prop: str, value: Vec2) -> () fails { FbxError } {
+    sa_require_raw(s, id, "object")?
+    sa_require_cstr(prop)?
+    let st = sa_dispatch_set(mut s, id, prop, SaSetVal.Vec2(value))
+    sa_report_set(mut s, st, prop, "vec2")
+}
+
+pub fn Scene.set_vec3(mut s: Scene, id: u64, prop: str, value: Vec3) -> () fails { FbxError } {
+    sa_require_raw(s, id, "object")?
+    sa_require_cstr(prop)?
+    let st = sa_dispatch_set(mut s, id, prop, SaSetVal.Vec3(value))
+    sa_report_set(mut s, st, prop, "vec3")
+}
+
+pub fn Scene.set_vec4(mut s: Scene, id: u64, prop: str, value: Vec4) -> () fails { FbxError } {
+    sa_require_raw(s, id, "object")?
+    sa_require_cstr(prop)?
+    let st = sa_dispatch_set(mut s, id, prop, SaSetVal.Vec4(value))
+    sa_report_set(mut s, st, prop, "vec4")
+}
+
+pub fn Scene.set_string(mut s: Scene, id: u64, prop: str, value: str) -> () fails { FbxError } {
+    sa_require_raw(s, id, "object")?
+    sa_require_cstr(prop)?
+    sa_require_cstr(value)?
+    let st = sa_dispatch_set(mut s, id, prop, SaSetVal.Str(value.clone()))
+    sa_report_set(mut s, st, prop, "string")
+}
+
+pub fn Scene.add_bool(mut s: Scene, id: u64, prop: str, kind: PropType, value: bool) -> () fails { FbxError } {
+    sa_require_raw(s, id, "object")?
+    sa_require_cstr(prop)?
+    let _ = s.interned_props.insert(prop.clone())
+    let st = sa_dispatch_add(mut s, id, prop, kind, SaSetVal.Bool(value))
+    sa_report_add(mut s, st, kind, "bool")
+}
+
+pub fn Scene.add_int(mut s: Scene, id: u64, prop: str, kind: PropType, value: i32) -> () fails { FbxError } {
+    sa_require_raw(s, id, "object")?
+    sa_require_cstr(prop)?
+    let _ = s.interned_props.insert(prop.clone())
+    let st = sa_dispatch_add(mut s, id, prop, kind, SaSetVal.Int(value))
+    sa_report_add(mut s, st, kind, "int32")
+}
+
+pub fn Scene.add_real(mut s: Scene, id: u64, prop: str, kind: PropType, value: f64) -> () fails { FbxError } {
+    sa_require_raw(s, id, "object")?
+    sa_require_cstr(prop)?
+    let _ = s.interned_props.insert(prop.clone())
+    let st = sa_dispatch_add(mut s, id, prop, kind, SaSetVal.Real(value))
+    sa_report_add(mut s, st, kind, "real")
+}
+
+pub fn Scene.add_vec3(mut s: Scene, id: u64, prop: str, kind: PropType, value: Vec3) -> () fails { FbxError } {
+    sa_require_raw(s, id, "object")?
+    sa_require_cstr(prop)?
+    let _ = s.interned_props.insert(prop.clone())
+    let st = sa_dispatch_add(mut s, id, prop, kind, SaSetVal.Vec3(value))
+    sa_report_add(mut s, st, kind, "vec3")
+}
+
+pub fn Scene.add_string(mut s: Scene, id: u64, prop: str, kind: PropType, value: str) -> () fails { FbxError } {
+    sa_require_raw(s, id, "object")?
+    sa_require_cstr(prop)?
+    sa_require_cstr(value)?
+    let _ = s.interned_props.insert(prop.clone())
+    let st = sa_dispatch_add(mut s, id, prop, kind, SaSetVal.Str(value.clone()))
+    sa_report_add(mut s, st, kind, "string")
+}
+
+pub fn Scene.create_node(mut s: Scene, name: str) -> Node {
+    let idx = s.nodes.len()
+    let id = ss_alloc_id(.Node, idx)
+    let node = NodeData.new(id)
+    node.name = name.clone()
+    s.nodes.push(node)
+    ss_push_order(mut s, .Node, idx)
+    ss_register(mut s, id)
+    hw_node(id, ss_scene_tag(s))
+}
+
+pub fn Scene.create_mesh(mut s: Scene, name: str) -> Mesh {
+    let idx = s.meshes.len()
+    let id = ss_alloc_id(.Mesh, idx)
+    let mesh = MeshData.new(id)
+    mesh.name = name.clone()
+    s.meshes.push(mesh)
+    ss_push_order(mut s, .Mesh, idx)
+    ss_register(mut s, id)
+    hw_mesh(id, ss_scene_tag(s))
+}
+
+priv fn sa_remove_one_u64(mut v: Vec<u64>, value: u64) {
+    let i = 0u64
+    let n = v.len()
+    while i < n {
+        if v[i] == value {
+            let _ = v.try_remove(i)
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn sa_remove_all_u64(mut v: Vec<u64>, value: u64) {
+    let i = 0u64
+    while i < v.len() {
+        if v[i] == value {
+            let _ = v.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+pub fn Scene.node_set_parent(mut s: Scene, node: Node, parent: Node) {
+    let bad_node = sa_reject_handle(mut s, node.id, hw_node_tag(node), .Node, "node")
+    let bad_parent = sa_reject_handle(mut s, parent.id, hw_node_tag(parent), .Node, "node")
+    if bad_node || bad_parent {
+        return
+    }
+    let ni = match ss_find_node(s, node.id) { .Some(i) => i, .None => 0u64 }
+    if parent.id == 0u64 {
+        let old = s.nodes[ni].parent
+        s.nodes[ni].parent = 0u64
+        if old != 0u64 {
+            match ss_find_node(s, old) {
+                .Some(oi) => { sa_remove_all_u64(mut s.nodes[oi].children, node.id) }
+                .None => {}
+            }
+        }
+        return
+    }
+    let pi = match ss_find_node(s, parent.id) { .Some(i) => i, .None => 0u64 }
+    let old = s.nodes[ni].parent
+    if old != 0u64 {
+        match ss_find_node(s, old) {
+            .Some(oi) => { sa_remove_one_u64(mut s.nodes[oi].children, node.id) }
+            .None => {}
+        }
+    }
+    s.nodes[ni].parent = parent.id
+    s.nodes[pi].children.push(node.id)
+}
+
+pub fn Scene.node_set_translation(mut s: Scene, node: Node, t: Vec3) {
+    if sa_reject_handle(mut s, node.id, hw_node_tag(node), .Node, "node") {
+        return
+    }
+    let ni = match ss_find_node(s, node.id) { .Some(i) => i, .None => 0u64 }
+    s.nodes[ni].lcl_translation = t
+    s.nodes[ni].sync_props()
+}
+
+pub fn Scene.node_set_rotation(mut s: Scene, node: Node, deg: Vec3) {
+    if sa_reject_handle(mut s, node.id, hw_node_tag(node), .Node, "node") {
+        return
+    }
+    let ni = match ss_find_node(s, node.id) { .Some(i) => i, .None => 0u64 }
+    s.nodes[ni].lcl_rotation = deg
+    s.nodes[ni].sync_props()
+}
+
+pub fn Scene.node_set_scaling(mut s: Scene, node: Node, scl: Vec3) {
+    if sa_reject_handle(mut s, node.id, hw_node_tag(node), .Node, "node") {
+        return
+    }
+    let ni = match ss_find_node(s, node.id) { .Some(i) => i, .None => 0u64 }
+    s.nodes[ni].lcl_scaling = scl
+    s.nodes[ni].sync_props()
+}
+
+pub fn Scene.node_set_rotation_order(mut s: Scene, node: Node, order: RotationOrder) {
+    if sa_reject_handle(mut s, node.id, hw_node_tag(node), .Node, "node") {
+        return
+    }
+    let ni = match ss_find_node(s, node.id) { .Some(i) => i, .None => 0u64 }
+    s.nodes[ni].rotation_order = order.to_i32()
+    s.nodes[ni].sync_props()
+}
+
+pub fn Scene.node_set_inherit_type(mut s: Scene, node: Node, inherit: InheritType) {
+    if sa_reject_handle(mut s, node.id, hw_node_tag(node), .Node, "node") {
+        return
+    }
+    let ni = match ss_find_node(s, node.id) { .Some(i) => i, .None => 0u64 }
+    s.nodes[ni].inherit_type = inherit.to_i32()
+    s.nodes[ni].sync_props()
+}
+
+pub fn Scene.node_set_visibility(mut s: Scene, node: Node, visible: bool) {
+    if sa_reject_handle(mut s, node.id, hw_node_tag(node), .Node, "node") {
+        return
+    }
+    let ni = match ss_find_node(s, node.id) { .Some(i) => i, .None => 0u64 }
+    s.nodes[ni].visibility = if visible { 1.0f64 } else { 0.0f64 }
+    s.nodes[ni].sync_props()
+}
+
+pub fn Scene.node_set_material(mut s: Scene, node: Node, index: u64, mat: Material) {
+    let bad_node = sa_reject_handle(mut s, node.id, hw_node_tag(node), .Node, "node")
+    let bad_mat = sa_reject_handle(mut s, mat.id, hw_material_tag(mat), .Material, "material")
+    if bad_node || bad_mat {
+        return
+    }
+    let needed: u64 = match try index.checked_add(1u64) {
+        .Ok(v) => v
+        .Err(_) => {
+            s.fatal_error = .Some("Allocation size overflow")
+            return
+        }
+    }
+    let _bytes: u64 = match try needed.checked_mul(8u64) {
+        .Ok(v) => v
+        .Err(_) => {
+            s.fatal_error = .Some("Allocation size overflow")
+            return
+        }
+    }
+    let ni = match ss_find_node(s, node.id) { .Some(i) => i, .None => 0u64 }
+    while s.nodes[ni].materials.len() <= index {
+        s.nodes[ni].materials.push(0u64)
+    }
+    let prev = s.nodes[ni].materials[index]
+    if prev == mat.id {
+        return
+    }
+    if mat.id != 0u64 {
+        match ss_find_material(s, mat.id) {
+            .Some(mi) => { s.materials[mi].conn_nodes.push(node.id) }
+            .None => {}
+        }
+    }
+    if prev != 0u64 {
+        match ss_find_material(s, prev) {
+            .Some(pi) => { sa_remove_one_u64(mut s.materials[pi].conn_nodes, node.id) }
+            .None => {}
+        }
+    }
+    s.nodes[ni].materials[index] = mat.id
+}
+
+pub fn Scene.mesh_add_instance(mut s: Scene, mesh: Mesh, node: Node) {
+    let bad_mesh = sa_reject_handle(mut s, mesh.id, hw_mesh_tag(mesh), .Mesh, "mesh")
+    let bad_node = sa_reject_handle(mut s, node.id, hw_node_tag(node), .Node, "node")
+    if bad_mesh || bad_node {
+        return
+    }
+    let mi = match ss_find_mesh(s, mesh.id) { .Some(i) => i, .None => 0u64 }
+    let ni = match ss_find_node(s, node.id) { .Some(i) => i, .None => 0u64 }
+    if s.nodes[ni].attribute != 0u64 {
+        return
+    }
+    s.meshes[mi].instances.push(node.id)
+    s.nodes[ni].attribute = mesh.id
+}
+
+pub fn Scene.mesh_set_vertices(mut s: Scene, mesh: Mesh, vertices: [Vec3]) {
+    if sa_reject_handle(mut s, mesh.id, hw_mesh_tag(mesh), .Mesh, "mesh") {
+        return
+    }
+    let mi = match ss_find_mesh(s, mesh.id) { .Some(i) => i, .None => 0u64 }
+    s.meshes[mi].vertices = std.slice.to_vec(vertices)
+    s.meshes[mi].has_vertices = true
+}
+
+pub fn Scene.mesh_set_polygons(
+    mut s: Scene,
+    mesh: Mesh,
+    indices: [i32],
+    face_offsets: [i32],
+) -> () fails { FbxError } {
+    sa_check_handle_fail(s, mesh.id, hw_mesh_tag(mesh), .Mesh, "mesh")?
+    if face_offsets.len() < 2u64 {
+        fail FbxError.new("mesh_set_polygons needs at least one face: face_offsets must start at 0 and end at the index count")
+    }
+    if face_offsets[0u64] != 0i32 {
+        fail FbxError.new("mesh_set_polygons face_offsets must start at 0, not ${face_offsets[0u64]}")
+    }
+    if indices.len() > std.i32.MAX.to_u64() {
+        fail FbxError.new("mesh_set_polygons index count exceeds i32")
+    }
+    let end = indices.len().to_i32()
+    let last = face_offsets[face_offsets.len() - 1u64]
+    if last != end {
+        fail FbxError.new("mesh_set_polygons face_offsets must end at the index count ${end}, not Some(${last})")
+    }
+    let i = 1u64
+    while i < face_offsets.len() {
+        if face_offsets[i] < face_offsets[i - 1u64] {
+            fail FbxError.new("mesh_set_polygons face_offsets must not decrease")
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < indices.len() {
+        if indices[j] < 0i32 {
+            fail FbxError.new("mesh_set_polygons indices must be non-negative")
+        }
+        j += 1u64
+    }
+    let mi = match ss_find_mesh(s, mesh.id) { .Some(k) => k, .None => 0u64 }
+    s.meshes[mi].polygon_vertex_index.clear()
+    s.meshes[mi].has_polygon_vertex_index = false
+    s.meshes[mi].vertex_indices = std.slice.to_vec(indices)
+    s.meshes[mi].face_offsets = std.slice.to_vec(face_offsets)
+}
+
+priv fn sa_mesh_attr_index(mut m: MeshData, attribute: MeshAttribute, set_index: i32) -> u64 {
+    let i = 0u64
+    let n = m.attributes.len()
+    while i < n {
+        if m.attributes[i].attribute == attribute && m.attributes[i].set_index == set_index {
+            return i
+        }
+        i += 1u64
+    }
+    m.attributes.push(MeshAttrLayer.new(attribute, set_index, .None))
+    m.attributes.len() - 1u64
+}
+
+priv fn sa_dedup_vec2(uvs: [Vec2]) -> (Vec<Vec2>, Vec<i32>) {
+    let uniq = Vec.with_capacity<Vec2>(uvs.len())
+    let indices = Vec.with_capacity<i32>(uvs.len())
+    let seen = Map.new<SaKey2, u64>()
+    let i = 0u64
+    while i < uvs.len() {
+        let u = uvs[i]
+        let key = SaKey2 { a: u.x.to_bits(), b: u.y.to_bits() }
+        match seen.lookup(key) {
+            .Some(ix) => {
+                indices.push(ix.to_i32())
+            }
+            .None => {
+                let ix = uniq.len()
+                seen.insert(key, ix)
+                uniq.push(u)
+                indices.push(ix.to_i32())
+            }
+        }
+        i += 1u64
+    }
+    (uniq, indices)
+}
+
+priv fn sa_dedup_vec4(colors: [Vec4]) -> (Vec<Vec4>, Vec<i32>) {
+    let uniq = Vec.with_capacity<Vec4>(colors.len())
+    let indices = Vec.with_capacity<i32>(colors.len())
+    let seen = Map.new<SaKey4, u64>()
+    let i = 0u64
+    while i < colors.len() {
+        let c = colors[i]
+        let key = SaKey4 {
+            a: c.x.to_bits(),
+            b: c.y.to_bits(),
+            c: c.z.to_bits(),
+            d: c.w.to_bits(),
+        }
+        match seen.lookup(key) {
+            .Some(ix) => {
+                indices.push(ix.to_i32())
+            }
+            .None => {
+                let ix = uniq.len()
+                seen.insert(key, ix)
+                uniq.push(c)
+                indices.push(ix.to_i32())
+            }
+        }
+        i += 1u64
+    }
+    (uniq, indices)
+}
+
+pub fn Scene.mesh_set_normals(mut s: Scene, mesh: Mesh, normals: [Vec3], mapping: AttributeMapping) {
+    if sa_reject_handle(mut s, mesh.id, hw_mesh_tag(mesh), .Mesh, "mesh") {
+        return
+    }
+    let mi = match ss_find_mesh(s, mesh.id) { .Some(i) => i, .None => 0u64 }
+    let li = sa_mesh_attr_index(mut s.meshes[mi], .Normal, 0i32)
+    let count = normals.len()
+    s.meshes[mi].attributes[li].mapping = mapping
+    s.meshes[mi].attributes[li].name = ""
+    s.meshes[mi].attributes[li].values = MeshAttrValues.Vec3(std.slice.to_vec(normals))
+    s.meshes[mi].attributes[li].has_values = true
+    s.meshes[mi].attributes[li].indices = []
+    s.meshes[mi].attributes[li].has_indices = false
+    s.meshes[mi].attributes[li].values_w = Vec.filled<f64>(count, 1.0f64)
+    s.meshes[mi].attributes[li].has_values_w = true
+}
+
+pub fn Scene.mesh_set_uvs(
+    mut s: Scene,
+    mesh: Mesh,
+    set: i32,
+    name: str,
+    uvs: [Vec2],
+    mapping: AttributeMapping,
+) {
+    if sa_reject_handle(mut s, mesh.id, hw_mesh_tag(mesh), .Mesh, "mesh") {
+        return
+    }
+    let mi = match ss_find_mesh(s, mesh.id) { .Some(i) => i, .None => 0u64 }
+    let result = sa_dedup_vec2(uvs)
+    let uniq = result.0
+    let indices = result.1
+    let li = sa_mesh_attr_index(mut s.meshes[mi], .Uv, set)
+    s.meshes[mi].attributes[li].mapping = mapping
+    s.meshes[mi].attributes[li].name = name.clone()
+    s.meshes[mi].attributes[li].values = MeshAttrValues.Vec2(uniq)
+    s.meshes[mi].attributes[li].has_values = true
+    s.meshes[mi].attributes[li].indices = indices
+    s.meshes[mi].attributes[li].has_indices = true
+    s.meshes[mi].attributes[li].values_w = []
+    s.meshes[mi].attributes[li].has_values_w = false
+}
+
+pub fn Scene.mesh_set_colors(
+    mut s: Scene,
+    mesh: Mesh,
+    set: i32,
+    name: str,
+    colors: [Vec4],
+    mapping: AttributeMapping,
+) {
+    if sa_reject_handle(mut s, mesh.id, hw_mesh_tag(mesh), .Mesh, "mesh") {
+        return
+    }
+    let mi = match ss_find_mesh(s, mesh.id) { .Some(i) => i, .None => 0u64 }
+    let result = sa_dedup_vec4(colors)
+    let uniq = result.0
+    let indices = result.1
+    let li = sa_mesh_attr_index(mut s.meshes[mi], .Color, set)
+    s.meshes[mi].attributes[li].mapping = mapping
+    s.meshes[mi].attributes[li].name = name.clone()
+    s.meshes[mi].attributes[li].values = MeshAttrValues.Vec4(uniq)
+    s.meshes[mi].attributes[li].has_values = true
+    s.meshes[mi].attributes[li].indices = indices
+    s.meshes[mi].attributes[li].has_indices = true
+    s.meshes[mi].attributes[li].values_w = []
+    s.meshes[mi].attributes[li].has_values_w = false
+}
+
+pub fn Scene.mesh_set_tangents(
+    mut s: Scene,
+    mesh: Mesh,
+    set: i32,
+    name: str,
+    tangents: [Vec3],
+    mapping: AttributeMapping,
+) {
+    if sa_reject_handle(mut s, mesh.id, hw_mesh_tag(mesh), .Mesh, "mesh") {
+        return
+    }
+    let mi = match ss_find_mesh(s, mesh.id) { .Some(i) => i, .None => 0u64 }
+    let li = sa_mesh_attr_index(mut s.meshes[mi], .Tangent, set)
+    let count = tangents.len()
+    s.meshes[mi].attributes[li].mapping = mapping
+    s.meshes[mi].attributes[li].name = name.clone()
+    s.meshes[mi].attributes[li].values = MeshAttrValues.Vec3(std.slice.to_vec(tangents))
+    s.meshes[mi].attributes[li].has_values = true
+    s.meshes[mi].attributes[li].indices = []
+    s.meshes[mi].attributes[li].has_indices = false
+    s.meshes[mi].attributes[li].values_w = Vec.filled<f64>(count, 1.0f64)
+    s.meshes[mi].attributes[li].has_values_w = true
+}
+
+pub fn Scene.mesh_set_binormals(
+    mut s: Scene,
+    mesh: Mesh,
+    set: i32,
+    name: str,
+    binormals: [Vec3],
+    mapping: AttributeMapping,
+) {
+    if sa_reject_handle(mut s, mesh.id, hw_mesh_tag(mesh), .Mesh, "mesh") {
+        return
+    }
+    let mi = match ss_find_mesh(s, mesh.id) { .Some(i) => i, .None => 0u64 }
+    let li = sa_mesh_attr_index(mut s.meshes[mi], .Binormal, set)
+    let count = binormals.len()
+    s.meshes[mi].attributes[li].mapping = mapping
+    s.meshes[mi].attributes[li].name = name.clone()
+    s.meshes[mi].attributes[li].values = MeshAttrValues.Vec3(std.slice.to_vec(binormals))
+    s.meshes[mi].attributes[li].has_values = true
+    s.meshes[mi].attributes[li].indices = []
+    s.meshes[mi].attributes[li].has_indices = false
+    s.meshes[mi].attributes[li].values_w = Vec.filled<f64>(count, 1.0f64)
+    s.meshes[mi].attributes[li].has_values_w = true
+}
+
+pub fn Scene.mesh_set_single_material(mut s: Scene, mesh: Mesh, index: i32) {
+    if sa_reject_handle(mut s, mesh.id, hw_mesh_tag(mesh), .Mesh, "mesh") {
+        return
+    }
+    let mi = match ss_find_mesh(s, mesh.id) { .Some(i) => i, .None => 0u64 }
+    let li = sa_mesh_attr_index(mut s.meshes[mi], .Material, 0i32)
+    let idxs = Vec.with_capacity<i32>(1u64)
+    idxs.push(index)
+    s.meshes[mi].attributes[li].mapping = .AllSame
+    s.meshes[mi].attributes[li].name = ""
+    s.meshes[mi].attributes[li].values = .None
+    s.meshes[mi].attributes[li].has_values = false
+    s.meshes[mi].attributes[li].indices = idxs
+    s.meshes[mi].attributes[li].has_indices = true
+    s.meshes[mi].attributes[li].values_w = []
+    s.meshes[mi].attributes[li].has_values_w = false
+}
+
+pub fn Scene.mesh_set_face_material(mut s: Scene, mesh: Mesh, indices: [i32]) {
+    if sa_reject_handle(mut s, mesh.id, hw_mesh_tag(mesh), .Mesh, "mesh") {
+        return
+    }
+    let mi = match ss_find_mesh(s, mesh.id) { .Some(i) => i, .None => 0u64 }
+    let li = sa_mesh_attr_index(mut s.meshes[mi], .Material, 0i32)
+    s.meshes[mi].attributes[li].mapping = .Polygon
+    s.meshes[mi].attributes[li].name = ""
+    s.meshes[mi].attributes[li].values = .None
+    s.meshes[mi].attributes[li].has_values = false
+    s.meshes[mi].attributes[li].indices = std.slice.to_vec(indices)
+    s.meshes[mi].attributes[li].has_indices = true
+    s.meshes[mi].attributes[li].values_w = []
+    s.meshes[mi].attributes[li].has_values_w = false
+}
+
+pub fn Scene.create_bone(mut s: Scene, kind: BoneType, node: Node, name: str) -> Bone {
+    if sa_reject_handle(mut s, node.id, hw_node_tag(node), .Node, "node") {
+        return hw_bone(0u64, ss_scene_tag(s))
+    }
+    let idx = s.bones.len()
+    let id = ss_alloc_id(.Bone, idx)
+    let bone = BoneData.new(id, kind)
+    bone.name = name.clone()
+    s.bones.push(bone)
+    ss_push_order(mut s, .Bone, idx)
+    let ni = match ss_find_node(s, node.id) { .Some(i) => i, .None => 0u64 }
+    if s.nodes[ni].attribute == 0u64 {
+        s.bones[idx].instances.push(node.id)
+        s.nodes[ni].attribute = id
+    }
+    ss_register(mut s, id)
+    hw_bone(id, ss_scene_tag(s))
+}
+
+pub fn Scene.create_skin_deformer(mut s: Scene, mesh: Mesh, name: str) -> SkinDeformer {
+    if sa_reject_handle(mut s, mesh.id, hw_mesh_tag(mesh), .Mesh, "mesh") {
+        return hw_skindeformer(0u64, ss_scene_tag(s))
+    }
+    let idx = s.skin_deformers.len()
+    let id = ss_alloc_id(.SkinDeformer, idx)
+    let skin = SkinDeformerData.new(id)
+    s.skin_deformers.push(skin)
+    ss_push_order(mut s, .SkinDeformer, idx)
+    if !name.is_empty() {
+        s.skin_deformers[idx].name = name.clone()
+    }
+    s.skin_deformers[idx].geometries.push(mesh.id)
+    let mi = match ss_find_mesh(s, mesh.id) { .Some(i) => i, .None => 0u64 }
+    s.meshes[mi].deformers.push(id)
+    ss_register(mut s, id)
+    hw_skindeformer(id, ss_scene_tag(s))
+}
+
+pub fn Scene.skin_deformer_set_skinning_type(mut s: Scene, skin: SkinDeformer, kind: SkinningType) {
+    if sa_reject_handle(mut s, skin.id, hw_skindeformer_tag(skin), .SkinDeformer, "skin deformer") {
+        return
+    }
+    let idx = match ss_find_skin_deformer(s, skin.id) { .Some(i) => i, .None => 0u64 }
+    s.skin_deformers[idx].skinning_type = kind
+}
+
+pub fn Scene.skin_deformer_set_mesh_bind_transform(mut s: Scene, skin: SkinDeformer, matrix: Matrix) {
+    if sa_reject_handle(mut s, skin.id, hw_skindeformer_tag(skin), .SkinDeformer, "skin deformer") {
+        return
+    }
+    let idx = match ss_find_skin_deformer(s, skin.id) { .Some(i) => i, .None => 0u64 }
+    s.skin_deformers[idx].has_mesh_bind_transform = true
+    s.skin_deformers[idx].mesh_bind_transform = matrix
+}
+
+pub fn Scene.skin_deformer_set_bind_pose(mut s: Scene, skin: SkinDeformer, pose: BindPose) {
+    if sa_reject_handle(mut s, skin.id, hw_skindeformer_tag(skin), .SkinDeformer, "skin deformer") {
+        return
+    }
+    if sa_reject_handle(mut s, pose.id, hw_bindpose_tag(pose), .BindPose, "bind pose") {
+        return
+    }
+    let idx = match ss_find_skin_deformer(s, skin.id) { .Some(i) => i, .None => 0u64 }
+    s.skin_deformers[idx].bind_pose = pose.id
+}
+
+pub fn Scene.create_skin_cluster(
+    mut s: Scene,
+    skin: SkinDeformer,
+    bone_node: Node,
+    name: str,
+) -> SkinCluster {
+    let bad_skin = sa_reject_handle(mut s, skin.id, hw_skindeformer_tag(skin), .SkinDeformer, "skin deformer")
+    let bad_node = sa_reject_handle(mut s, bone_node.id, hw_node_tag(bone_node), .Node, "node")
+    if bad_skin || bad_node {
+        return hw_skincluster(0u64, ss_scene_tag(s))
+    }
+    let idx = s.skin_clusters.len()
+    let id = ss_alloc_id(.SkinCluster, idx)
+    let cluster = SkinClusterData.new(id)
+    s.skin_clusters.push(cluster)
+    ss_push_order(mut s, .SkinCluster, idx)
+    if !name.is_empty() {
+        s.skin_clusters[idx].name = name.clone()
+    }
+    let si = match ss_find_skin_deformer(s, skin.id) { .Some(i) => i, .None => 0u64 }
+    let ni = match ss_find_node(s, bone_node.id) { .Some(i) => i, .None => 0u64 }
+    s.skin_clusters[idx].deformer = skin.id
+    s.skin_deformers[si].clusters.push(id)
+    s.skin_clusters[idx].node = bone_node.id
+    s.nodes[ni].skin_clusters.push(id)
+    ss_register(mut s, id)
+    hw_skincluster(id, ss_scene_tag(s))
+}
+
+pub fn Scene.skin_cluster_set_weights(
+    mut s: Scene,
+    cluster: SkinCluster,
+    indices: [i32],
+    weights: [f64],
+) -> () fails { FbxError } {
+    sa_check_handle_fail(s, cluster.id, hw_skincluster_tag(cluster), .SkinCluster, "skin cluster")?
+    if indices.len() != weights.len() {
+        fail FbxError.new("skin_cluster_set_weights has ${indices.len()} indices but ${weights.len()} weights")
+    }
+    if indices.is_empty() {
+        return
+    }
+    let idx = match ss_find_skin_cluster(s, cluster.id) { .Some(i) => i, .None => 0u64 }
+    s.skin_clusters[idx].indices = std.slice.to_vec(indices)
+    s.skin_clusters[idx].weights = std.slice.to_vec(weights)
+}
+
+pub fn Scene.skin_cluster_set_transform(mut s: Scene, cluster: SkinCluster, matrix: Matrix) {
+    if sa_reject_handle(mut s, cluster.id, hw_skincluster_tag(cluster), .SkinCluster, "skin cluster") {
+        return
+    }
+    let idx = match ss_find_skin_cluster(s, cluster.id) { .Some(i) => i, .None => 0u64 }
+    s.skin_clusters[idx].transform = matrix
+}
+
+pub fn Scene.skin_cluster_set_link_transform(mut s: Scene, cluster: SkinCluster, matrix: Matrix) {
+    if sa_reject_handle(mut s, cluster.id, hw_skincluster_tag(cluster), .SkinCluster, "skin cluster") {
+        return
+    }
+    let idx = match ss_find_skin_cluster(s, cluster.id) { .Some(i) => i, .None => 0u64 }
+    s.skin_clusters[idx].transform_link = matrix
+}
+
+pub fn Scene.create_bind_pose(mut s: Scene, name: str) -> BindPose {
+    let idx = s.bind_poses.len()
+    let id = ss_alloc_id(.BindPose, idx)
+    let pose = BindPoseData.new(id)
+    s.bind_poses.push(pose)
+    ss_push_order(mut s, .BindPose, idx)
+    if !name.is_empty() {
+        s.bind_poses[idx].name = name.clone()
+    }
+    ss_register(mut s, id)
+    hw_bindpose(id, ss_scene_tag(s))
+}
+
+pub fn Scene.bind_pose_add_node(mut s: Scene, pose: BindPose, node: Node, matrix: Matrix) {
+    if sa_reject_handle(mut s, pose.id, hw_bindpose_tag(pose), .BindPose, "bind pose") {
+        return
+    }
+    if sa_reject_handle(mut s, node.id, hw_node_tag(node), .Node, "node") {
+        return
+    }
+    let idx = match ss_find_bind_pose(s, pose.id) { .Some(i) => i, .None => 0u64 }
+    s.bind_poses[idx].pose_nodes.push(PoseNodeData.new(node.id, matrix))
+}
+
+pub fn Scene.create_blend_deformer(mut s: Scene, mesh: Mesh, name: str) -> BlendDeformer {
+    if sa_reject_handle(mut s, mesh.id, hw_mesh_tag(mesh), .Mesh, "mesh") {
+        return hw_blenddeformer(0u64, ss_scene_tag(s))
+    }
+    let idx = s.blend_deformers.len()
+    let id = ss_alloc_id(.BlendDeformer, idx)
+    let deformer = BlendDeformerData.new(id)
+    s.blend_deformers.push(deformer)
+    ss_push_order(mut s, .BlendDeformer, idx)
+    if !name.is_empty() {
+        s.blend_deformers[idx].name = name.clone()
+    }
+    s.blend_deformers[idx].geometries.push(mesh.id)
+    let mi = match ss_find_mesh(s, mesh.id) { .Some(i) => i, .None => 0u64 }
+    s.meshes[mi].deformers.push(id)
+    ss_register(mut s, id)
+    hw_blenddeformer(id, ss_scene_tag(s))
+}
+
+pub fn Scene.create_blend_channel(mut s: Scene, deformer: BlendDeformer, name: str) -> BlendChannel {
+    if sa_reject_handle(mut s, deformer.id, hw_blenddeformer_tag(deformer), .BlendDeformer, "blend deformer") {
+        return hw_blendchannel(0u64, ss_scene_tag(s))
+    }
+    let idx = s.blend_channels.len()
+    let id = ss_alloc_id(.BlendChannel, idx)
+    let channel = BlendChannelData.new(id)
+    channel.name = name.clone()
+    s.blend_channels.push(channel)
+    ss_push_order(mut s, .BlendChannel, idx)
+    let di = match ss_find_blend_deformer(s, deformer.id) { .Some(i) => i, .None => 0u64 }
+    s.blend_channels[idx].deformer = deformer.id
+    s.blend_deformers[di].channels.push(id)
+    ss_register(mut s, id)
+    hw_blendchannel(id, ss_scene_tag(s))
+}
+
+pub fn Scene.blend_channel_set_shape(mut s: Scene, channel: BlendChannel, shape: BlendShape) {
+    if sa_reject_handle(mut s, channel.id, hw_blendchannel_tag(channel), .BlendChannel, "blend channel") {
+        return
+    }
+    if sa_reject_handle(mut s, shape.id, hw_blendshape_tag(shape), .BlendShape, "blend shape") {
+        return
+    }
+    let ci = match ss_find_blend_channel(s, channel.id) { .Some(i) => i, .None => 0u64 }
+    let si = match ss_find_blend_shape(s, shape.id) { .Some(i) => i, .None => 0u64 }
+    let n = s.blend_channels[ci].blend_shapes.len()
+    let i = 0u64
+    while i < n {
+        let shape_id = s.blend_channels[ci].blend_shapes[i].shape_id
+        match ss_find_blend_shape(s, shape_id) {
+            .Some(bsi) => { sa_remove_all_u64(mut s.blend_shapes[bsi].blend_channels, channel.id) }
+            .None => {}
+        }
+        i += 1u64
+    }
+    s.blend_channels[ci].blend_shapes.clear()
+    if shape.id == 0u64 {
+        return
+    }
+    let prev = s.blend_channels[ci].blend_shapes.len()
+    let j = 0u64
+    while j < prev && s.blend_channels[ci].blend_shapes[j].target_weight <= 100.0f64 {
+        j += 1u64
+    }
+    let pos = j
+    s.blend_channels[ci].blend_shapes.push(BlendShapeConn.new(shape.id, 100.0f64))
+    let k = prev
+    while k > pos {
+        s.blend_channels[ci].blend_shapes[k] = s.blend_channels[ci].blend_shapes[k - 1u64]
+        k -= 1u64
+    }
+    s.blend_channels[ci].blend_shapes[pos] = BlendShapeConn.new(shape.id, 100.0f64)
+    s.blend_shapes[si].blend_channels.push(channel.id)
+}
+
+pub fn Scene.blend_channel_set_weight(mut s: Scene, channel: BlendChannel, percent: f64) {
+    if sa_reject_handle(mut s, channel.id, hw_blendchannel_tag(channel), .BlendChannel, "blend channel") {
+        return
+    }
+    let idx = match ss_find_blend_channel(s, channel.id) { .Some(i) => i, .None => 0u64 }
+    s.blend_channels[idx].deform_percent = percent
+    s.blend_channels[idx].sync_props()
+}
+
+pub fn Scene.blend_channel_set_custom_full_weights(
+    mut s: Scene,
+    channel: BlendChannel,
+    weights: [f64],
+) {
+    if sa_reject_handle(mut s, channel.id, hw_blendchannel_tag(channel), .BlendChannel, "blend channel") {
+        return
+    }
+    let idx = match ss_find_blend_channel(s, channel.id) { .Some(i) => i, .None => 0u64 }
+    s.blend_channels[idx].custom_full_weights = std.slice.to_vec(weights)
+    s.blend_channels[idx].has_custom_full_weights = true
+}
+
+pub fn Scene.create_blend_shape(mut s: Scene, name: str) -> BlendShape {
+    let idx = s.blend_shapes.len()
+    let id = ss_alloc_id(.BlendShape, idx)
+    let shape = BlendShapeData.new(id)
+    shape.name = name.clone()
+    s.blend_shapes.push(shape)
+    ss_push_order(mut s, .BlendShape, idx)
+    ss_register(mut s, id)
+    hw_blendshape(id, ss_scene_tag(s))
+}
+
+pub fn Scene.blend_shape_set_offsets(
+    mut s: Scene,
+    shape: BlendShape,
+    indices: [i32],
+    offsets: [Vec3],
+) -> () fails { FbxError } {
+    sa_check_handle_fail(s, shape.id, hw_blendshape_tag(shape), .BlendShape, "blend shape")?
+    if indices.len() != offsets.len() {
+        fail FbxError.new("blend_shape_set_offsets has ${indices.len()} indices but ${offsets.len()} offsets")
+    }
+    let idx = match ss_find_blend_shape(s, shape.id) { .Some(i) => i, .None => 0u64 }
+    s.blend_shapes[idx].indices = std.slice.to_vec(indices)
+    s.blend_shapes[idx].vertices = std.slice.to_vec(offsets)
+}
+
+pub fn Scene.blend_shape_set_normals(mut s: Scene, shape: BlendShape, normals: [Vec3]) {
+    if sa_reject_handle(mut s, shape.id, hw_blendshape_tag(shape), .BlendShape, "blend shape") {
+        return
+    }
+    let idx = match ss_find_blend_shape(s, shape.id) { .Some(i) => i, .None => 0u64 }
+    s.blend_shapes[idx].normals = std.slice.to_vec(normals)
+}
+
+pub fn Scene.create_light(mut s: Scene, node: Node, name: str) -> Light {
+    if sa_reject_handle(mut s, node.id, hw_node_tag(node), .Node, "node") {
+        return hw_light(0u64, ss_scene_tag(s))
+    }
+    let idx = s.lights.len()
+    let id = ss_alloc_id(.Light, idx)
+    let light = LightData.new(id)
+    light.name = name.clone()
+    s.lights.push(light)
+    ss_push_order(mut s, .Light, idx)
+    let ni = match ss_find_node(s, node.id) { .Some(i) => i, .None => 0u64 }
+    if s.nodes[ni].attribute == 0u64 {
+        s.lights[idx].instances.push(node.id)
+        s.nodes[ni].attribute = id
+    }
+    ss_register(mut s, id)
+    hw_light(id, ss_scene_tag(s))
+}
+
+pub fn Scene.light_set_color(mut s: Scene, light: Light, color: Vec3) {
+    if sa_reject_handle(mut s, light.id, hw_light_tag(light), .Light, "light") {
+        return
+    }
+    let idx = match ss_find_light(s, light.id) { .Some(i) => i, .None => 0u64 }
+    s.lights[idx].color = color
+    s.lights[idx].sync_props()
+}
+
+pub fn Scene.light_set_intensity(mut s: Scene, light: Light, intensity: f64) {
+    if sa_reject_handle(mut s, light.id, hw_light_tag(light), .Light, "light") {
+        return
+    }
+    let idx = match ss_find_light(s, light.id) { .Some(i) => i, .None => 0u64 }
+    s.lights[idx].intensity = intensity
+    s.lights[idx].sync_props()
+}
+
+pub fn Scene.light_set_decay(mut s: Scene, light: Light, decay: LightDecay) {
+    if sa_reject_handle(mut s, light.id, hw_light_tag(light), .Light, "light") {
+        return
+    }
+    let idx = match ss_find_light(s, light.id) { .Some(i) => i, .None => 0u64 }
+    s.lights[idx].decay_type = decay.to_i32()
+    s.lights[idx].sync_props()
+}
+
+pub fn Scene.light_set_type(mut s: Scene, light: Light, kind: LightType) {
+    if sa_reject_handle(mut s, light.id, hw_light_tag(light), .Light, "light") {
+        return
+    }
+    let idx = match ss_find_light(s, light.id) { .Some(i) => i, .None => 0u64 }
+    s.lights[idx].light_type = kind.to_i32()
+    s.lights[idx].sync_props()
+}
+
+pub fn Scene.light_set_inner_angle(mut s: Scene, light: Light, deg: f64) {
+    if sa_reject_handle(mut s, light.id, hw_light_tag(light), .Light, "light") {
+        return
+    }
+    let idx = match ss_find_light(s, light.id) { .Some(i) => i, .None => 0u64 }
+    s.lights[idx].inner_angle = deg
+    s.lights[idx].sync_props()
+}
+
+pub fn Scene.light_set_outer_angle(mut s: Scene, light: Light, deg: f64) {
+    if sa_reject_handle(mut s, light.id, hw_light_tag(light), .Light, "light") {
+        return
+    }
+    let idx = match ss_find_light(s, light.id) { .Some(i) => i, .None => 0u64 }
+    s.lights[idx].outer_angle = deg
+    s.lights[idx].sync_props()
+}
+
+pub fn Scene.create_camera(mut s: Scene, node: Node, name: str) -> Camera {
+    if sa_reject_handle(mut s, node.id, hw_node_tag(node), .Node, "node") {
+        return hw_camera(0u64, ss_scene_tag(s))
+    }
+    let idx = s.cameras.len()
+    let id = ss_alloc_id(.Camera, idx)
+    let cam = CameraData.new(id)
+    cam.name = name.clone()
+    s.cameras.push(cam)
+    ss_push_order(mut s, .Camera, idx)
+    let ni = match ss_find_node(s, node.id) { .Some(i) => i, .None => 0u64 }
+    if s.nodes[ni].attribute == 0u64 {
+        s.cameras[idx].instances.push(node.id)
+        s.nodes[ni].attribute = id
+    }
+    ss_register(mut s, id)
+    hw_camera(id, ss_scene_tag(s))
+}
+
+pub fn Scene.create_material(mut s: Scene, kind: MaterialType, name: str) -> Material {
+    let idx = s.materials.len()
+    let id = ss_alloc_id(.Material, idx)
+    let mat = MaterialData.new(id, kind)
+    mat.name = name.clone()
+    s.materials.push(mat)
+    ss_push_order(mut s, .Material, idx)
+    ss_register(mut s, id)
+    hw_material(id, ss_scene_tag(s))
+}
+
+priv fn sa_remove_tmat_ref(mut v: Vec<TexMatRef>, material_id: u64, prop: str) {
+    let i = 0u64
+    let n = v.len()
+    while i < n {
+        if v[i].material_id == material_id && v[i].prop_name == prop {
+            let _ = v.try_remove(i)
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn Scene.material_set_texture(mut s: Scene, mat: Material, prop: str, texture: Texture) {
+    if sa_reject_handle(mut s, mat.id, hw_material_tag(mat), .Material, "material") {
+        return
+    }
+    if sa_reject_handle(mut s, texture.id, hw_texture_tag(texture), .Texture, "texture") {
+        return
+    }
+    let _ = s.interned_props.insert(prop.clone())
+    let mi = match ss_find_material(s, mat.id) { .Some(i) => i, .None => 0u64 }
+    let i = 0u64
+    while i < s.materials[mi].textures.len() {
+        if s.materials[mi].textures[i].prop_name == prop {
+            let old_tex_id = s.materials[mi].textures[i].texture_id
+            match ss_find_texture(s, old_tex_id) {
+                .Some(ti) => {
+                    sa_remove_tmat_ref(mut s.textures[ti].conn_materials, mat.id, prop)
+                }
+                .None => {}
+            }
+            let _ = s.materials[mi].textures.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+    if texture.id != 0u64 {
+        let ti = match ss_find_texture(s, texture.id) { .Some(k) => k, .None => 0u64 }
+        s.textures[ti].conn_materials.push(TexMatRef.new(mat.id, prop))
+        s.materials[mi].textures.push(MatTexRef.new(texture.id, prop))
+    }
+}
+
+pub fn Scene.create_texture(mut s: Scene, name: str) -> Texture {
+    let idx = s.textures.len()
+    let id = ss_alloc_id(.Texture, idx)
+    let tex = TextureData.new(id)
+    tex.name = name.clone()
+    s.textures.push(tex)
+    ss_push_order(mut s, .Texture, idx)
+    ss_register(mut s, id)
+    hw_texture(id, ss_scene_tag(s))
+}
+
+priv fn sa_set_texture_video(mut s: Scene, texture_id: u64, video_id: u64) {
+    let ti = match ss_find_texture(s, texture_id) { .Some(i) => i, .None => return }
+    let prev = s.textures[ti].video
+    if prev != 0u64 {
+        let pvi_opt = ss_find_video(s, prev)
+        match pvi_opt {
+            .Some(pvi) => { sa_remove_one_u64(mut s.videos[pvi].textures, texture_id) }
+            .None => {}
+        }
+        s.textures[ti].video = 0u64
+    }
+    if video_id != 0u64 {
+        let nvi_opt = ss_find_video(s, video_id)
+        match nvi_opt {
+            .Some(nvi) => {
+                s.videos[nvi].textures.push(texture_id)
+                s.textures[ti].video = video_id
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn Scene.texture_set_video(mut s: Scene, tex: Texture, video: Video) {
+    if sa_reject_handle(mut s, tex.id, hw_texture_tag(tex), .Texture, "texture") {
+        return
+    }
+    if sa_reject_handle(mut s, video.id, hw_video_tag(video), .Video, "video") {
+        return
+    }
+    sa_set_texture_video(mut s, tex.id, video.id)
+}
+
+pub fn Scene.texture_set_filename(mut s: Scene, tex: Texture, path: str) {
+    if sa_reject_handle(mut s, tex.id, hw_texture_tag(tex), .Texture, "texture") {
+        return
+    }
+    let idx = match ss_find_texture(s, tex.id) { .Some(i) => i, .None => 0u64 }
+    s.textures[idx].filename = path.clone()
+    s.textures[idx].sync_props()
+}
+
+pub fn Scene.texture_set_relative_filename(mut s: Scene, tex: Texture, path: str) {
+    if sa_reject_handle(mut s, tex.id, hw_texture_tag(tex), .Texture, "texture") {
+        return
+    }
+    let idx = match ss_find_texture(s, tex.id) { .Some(i) => i, .None => 0u64 }
+    s.textures[idx].relative_filename = path.clone()
+    s.textures[idx].sync_props()
+}
+
+pub fn Scene.texture_set_content(mut s: Scene, tex: Texture, bytes: [u8]) {
+    if sa_reject_handle(mut s, tex.id, hw_texture_tag(tex), .Texture, "texture") {
+        return
+    }
+    let ti = match ss_find_texture(s, tex.id) { .Some(i) => i, .None => return }
+    if s.textures[ti].video == 0u64 {
+        let vi = s.videos.len()
+        let vid = ss_alloc_id(.Video, vi)
+        let v = VideoData.new(vid)
+        v.name = s.textures[ti].name.clone()
+        v.filename = s.textures[ti].filename.clone()
+        v.relative_filename = s.textures[ti].relative_filename.clone()
+        v.path_set = true
+        v.rel_path_set = true
+        v.sync_props()
+        s.videos.push(v)
+        ss_push_order(mut s, .Video, vi)
+        sa_set_texture_video(mut s, tex.id, vid)
+    }
+    let vid = s.textures[ti].video
+    if vid != 0u64 {
+        match ss_find_video(s, vid) {
+            .Some(vi2) => {
+                s.videos[vi2].content = std.slice.to_vec(bytes)
+                s.videos[vi2].has_content = true
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn Scene.create_video(mut s: Scene, name: str) -> Video {
+    let idx = s.videos.len()
+    let id = ss_alloc_id(.Video, idx)
+    let video = VideoData.new(id)
+    video.name = name.clone()
+    s.videos.push(video)
+    ss_push_order(mut s, .Video, idx)
+    ss_register(mut s, id)
+    hw_video(id, ss_scene_tag(s))
+}
+
+pub fn Scene.video_set_filename(mut s: Scene, video: Video, path: str) {
+    if sa_reject_handle(mut s, video.id, hw_video_tag(video), .Video, "video") {
+        return
+    }
+    let idx = match ss_find_video(s, video.id) { .Some(i) => i, .None => 0u64 }
+    s.videos[idx].filename = path.clone()
+    s.videos[idx].path_set = true
+    s.videos[idx].sync_props()
+}
+
+pub fn Scene.video_set_relative_filename(mut s: Scene, video: Video, path: str) {
+    if sa_reject_handle(mut s, video.id, hw_video_tag(video), .Video, "video") {
+        return
+    }
+    let idx = match ss_find_video(s, video.id) { .Some(i) => i, .None => 0u64 }
+    s.videos[idx].relative_filename = path.clone()
+    s.videos[idx].rel_path_set = true
+    s.videos[idx].sync_props()
+}
+
+pub fn Scene.video_set_content(mut s: Scene, video: Video, bytes: [u8]) {
+    if sa_reject_handle(mut s, video.id, hw_video_tag(video), .Video, "video") {
+        return
+    }
+    let idx = match ss_find_video(s, video.id) { .Some(i) => i, .None => 0u64 }
+    s.videos[idx].content = std.slice.to_vec(bytes)
+    s.videos[idx].has_content = true
+}
+
+pub fn Scene.create_anim_stack(mut s: Scene, name: str) -> AnimStack {
+    let idx = s.anim_stacks.len()
+    let id = ss_alloc_id(.AnimStack, idx)
+    let stack = AnimStackData.new(id)
+    stack.name = name.clone()
+    s.anim_stacks.push(stack)
+    ss_push_order(mut s, .AnimStack, idx)
+    ss_register(mut s, id)
+    hw_animstack(id, ss_scene_tag(s))
+}
+
+pub fn Scene.create_anim_layer(mut s: Scene, stack: AnimStack, name: str) -> AnimLayer {
+    if sa_reject_handle(mut s, stack.id, hw_animstack_tag(stack), .AnimStack, "animation stack") {
+        return hw_animlayer(0u64, ss_scene_tag(s))
+    }
+    let idx = s.anim_layers.len()
+    let id = ss_alloc_id(.AnimLayer, idx)
+    let layer = AnimLayerData.new(id)
+    layer.name = name.clone()
+    s.anim_layers.push(layer)
+    ss_push_order(mut s, .AnimLayer, idx)
+    let si = match ss_find_anim_stack(s, stack.id) { .Some(i) => i, .None => 0u64 }
+    s.anim_layers[idx].stack = stack.id
+    s.anim_stacks[si].layers.push(id)
+    ss_register(mut s, id)
+    hw_animlayer(id, ss_scene_tag(s))
+}
+
+pub fn Scene.anim_stack_set_time_range(mut s: Scene, stack: AnimStack, begin: i64, end: i64) {
+    if sa_reject_handle(mut s, stack.id, hw_animstack_tag(stack), .AnimStack, "animation stack") {
+        return
+    }
+    let idx = match ss_find_anim_stack(s, stack.id) { .Some(i) => i, .None => 0u64 }
+    s.anim_stacks[idx].local_start = begin
+    s.anim_stacks[idx].local_stop = end
+    s.anim_stacks[idx].reference_start = begin
+    s.anim_stacks[idx].reference_stop = end
+    s.anim_stacks[idx].sync_props()
+}
+
+pub fn Scene.set_active_anim_stack(mut s: Scene, stack: AnimStack) {
+    if sa_reject_handle(mut s, stack.id, hw_animstack_tag(stack), .AnimStack, "animation stack") {
+        return
+    }
+    s.active_anim_stack = stack.id
+}
+
+priv fn sa_prop_dtype_of_list(list: PropList, prop: str) -> Option<PropDataType> {
+    match list.find(prop) {
+        .Some(i) => .Some(prop_entry_data_type(list.entries[i].clone()))
+        .None => .None
+    }
+}
+
+priv fn sa_target_dtype(s: Scene, r: ElementRef, prop: str) -> Option<PropDataType> {
+    let idx = r.index
+    match r.kind {
+        .Node => sa_prop_dtype_of_list(s.nodes[idx].props, prop)
+        .Mesh => sa_prop_dtype_of_list(s.meshes[idx].props, prop)
+        .SkinDeformer => sa_prop_dtype_of_list(s.skin_deformers[idx].props, prop)
+        .SkinCluster => sa_prop_dtype_of_list(s.skin_clusters[idx].props, prop)
+        .BlendDeformer => sa_prop_dtype_of_list(s.blend_deformers[idx].props, prop)
+        .BlendChannel => sa_prop_dtype_of_list(s.blend_channels[idx].props, prop)
+        .BlendShape => sa_prop_dtype_of_list(s.blend_shapes[idx].props, prop)
+        .Light => sa_prop_dtype_of_list(s.lights[idx].props, prop)
+        .Camera => sa_prop_dtype_of_list(s.cameras[idx].props, prop)
+        .Bone => sa_prop_dtype_of_list(s.bones[idx].props, prop)
+        .BindPose => sa_prop_dtype_of_list(s.bind_poses[idx].props, prop)
+        .Material => sa_prop_dtype_of_list(s.materials[idx].props, prop)
+        .Texture => sa_prop_dtype_of_list(s.textures[idx].props, prop)
+        .Video => sa_prop_dtype_of_list(s.videos[idx].props, prop)
+        .AnimCurve => sa_prop_dtype_of_list(s.anim_curves[idx].props, prop)
+        .AnimProp => sa_prop_dtype_of_list(s.anim_props[idx].props, prop)
+        .AnimLayer => sa_prop_dtype_of_list(s.anim_layers[idx].props, prop)
+        .AnimStack => sa_prop_dtype_of_list(s.anim_stacks[idx].props, prop)
+        .SceneInfo => sa_prop_dtype_of_list(s.scene_infos[idx].props, prop)
+        .GlobalSettings => sa_prop_dtype_of_list(s.global_settings[idx].props, prop)
+        .Document => sa_prop_dtype_of_list(s.documents[idx].props, prop)
+    }
+}
+
+priv fn sa_target_add_anim_conn(mut s: Scene, r: ElementRef, conn: AnimConn) {
+    let idx = r.index
+    match r.kind {
+        .Node => { s.nodes[idx].anim_props.push(conn.clone()) }
+        .Mesh => { s.meshes[idx].anim_props.push(conn.clone()) }
+        .SkinDeformer => { s.skin_deformers[idx].anim_props.push(conn.clone()) }
+        .SkinCluster => { s.skin_clusters[idx].anim_props.push(conn.clone()) }
+        .BlendDeformer => { s.blend_deformers[idx].anim_props.push(conn.clone()) }
+        .BlendChannel => { s.blend_channels[idx].anim_props.push(conn.clone()) }
+        .BlendShape => { s.blend_shapes[idx].anim_props.push(conn.clone()) }
+        .Light => { s.lights[idx].anim_props.push(conn.clone()) }
+        .Camera => { s.cameras[idx].anim_props.push(conn.clone()) }
+        .Bone => { s.bones[idx].anim_props.push(conn.clone()) }
+        .BindPose => { s.bind_poses[idx].anim_props.push(conn.clone()) }
+        .Material => { s.materials[idx].anim_props.push(conn.clone()) }
+        .Texture => { s.textures[idx].anim_props.push(conn.clone()) }
+        .Video => { s.videos[idx].anim_props.push(conn.clone()) }
+        .AnimCurve => { s.anim_curves[idx].anim_props.push(conn.clone()) }
+        .AnimProp => { s.anim_props[idx].anim_props.push(conn.clone()) }
+        .AnimLayer => { s.anim_layers[idx].anim_props.push(conn.clone()) }
+        .AnimStack => { s.anim_stacks[idx].anim_props.push(conn.clone()) }
+        .SceneInfo => { s.scene_infos[idx].anim_props.push(conn.clone()) }
+        .GlobalSettings => { s.global_settings[idx].anim_props.push(conn.clone()) }
+        .Document => { s.documents[idx].anim_props.push(conn.clone()) }
+    }
+}
+
+priv fn sa_curve_prop_name(prop_name: str, curve_count: u64, index: u64) -> str {
+    if curve_count == 1u64 {
+        return "d|${prop_name}"
+    }
+    if index == 0u64 {
+        return "d|X"
+    }
+    if index == 1u64 {
+        return "d|Y"
+    }
+    if index == 2u64 {
+        return "d|Z"
+    }
+    "d|W"
+}
+
+priv fn sa_animate_prop_impl(
+    mut s: Scene,
+    target_id: u64,
+    prop_name: str,
+    layer_id: u64,
+) -> AnimProp {
+    let target_ref = match sa_lookup(s, target_id) {
+        .Some(r) => r
+        .None => { return hw_animprop(0u64, ss_scene_tag(s)) }
+    }
+    let dtype_opt = sa_target_dtype(s, target_ref, prop_name)
+    let curve_count = match dtype_opt {
+        .Some(.Bool) => 1u64
+        .Some(.Int32) => 1u64
+        .Some(.Int64) => 1u64
+        .Some(.Real) => 1u64
+        .Some(.RealString) => 1u64
+        .Some(.UserReal) => 1u64
+        .Some(.UserInt) => 1u64
+        .Some(.UserEnum) => 1u64
+        .Some(.Vec2) => 2u64
+        .Some(.Vec3) => 3u64
+        .Some(.Vec4) => 4u64
+        _ => 0u64
+    }
+    if curve_count == 0u64 {
+        return hw_animprop(0u64, ss_scene_tag(s))
+    }
+    let anim_name = if prop_name == "Lcl Translation" {
+        "T"
+    } else if prop_name == "Lcl Rotation" {
+        "R"
+    } else if prop_name == "Lcl Scaling" {
+        "S"
+    } else {
+        prop_name.clone()
+    }
+    let ai = s.anim_props.len()
+    let aid = ss_alloc_id(.AnimProp, ai)
+    let ap = AnimPropData.new(aid)
+    ap.name = anim_name
+    ap.target_id = target_id
+    ap.prop_name = prop_name.clone()
+    if layer_id != 0u64 {
+        ap.layer_id = layer_id
+    }
+    s.anim_props.push(ap)
+    ss_push_order(mut s, .AnimProp, ai)
+    sa_target_add_anim_conn(mut s, target_ref, AnimConn.new(aid, prop_name))
+    if layer_id != 0u64 {
+        match ss_find_anim_layer(s, layer_id) {
+            .Some(li) => { s.anim_layers[li].anim_prop_ids.push(aid) }
+            .None => {}
+        }
+    }
+    let i = 0u64
+    while i < curve_count {
+        let cp = sa_curve_prop_name(prop_name, curve_count, i)
+        let ci = s.anim_curves.len()
+        let cid = ss_alloc_id(.AnimCurve, ci)
+        let curve = AnimCurveData.new(cid)
+        curve.anim_prop_id = aid
+        curve.prop_name = cp.clone()
+        s.anim_curves.push(curve)
+        ss_push_order(mut s, .AnimCurve, ci)
+        s.anim_props[ai].curve_conns.push(CurveConn.new(cid, cp))
+        let _ = s.interned_props.insert(cp.clone())
+        let default_val = s.anim_props[ai].defaults[i]
+        prop_props_add_curve_prop(mut s.anim_props[ai].props, cp, default_val)
+        i += 1u64
+    }
+    hw_animprop(aid, ss_scene_tag(s))
+}
+
+pub fn Scene.node_animate_translation(
+    mut s: Scene,
+    node: Node,
+    layer: AnimLayer,
+) -> AnimProp fails { FbxError } {
+    sa_check_handle_fail(s, node.id, hw_node_tag(node), .Node, "node")?
+    sa_check_handle_fail(s, layer.id, hw_animlayer_tag(layer), .AnimLayer, "animation layer")?
+    let h = sa_animate_prop_impl(mut s, node.id, "Lcl Translation", layer.id)
+    ss_register(mut s, h.id)
+    h
+}
+
+pub fn Scene.node_animate_rotation(
+    mut s: Scene,
+    node: Node,
+    layer: AnimLayer,
+) -> AnimProp fails { FbxError } {
+    sa_check_handle_fail(s, node.id, hw_node_tag(node), .Node, "node")?
+    sa_check_handle_fail(s, layer.id, hw_animlayer_tag(layer), .AnimLayer, "animation layer")?
+    let h = sa_animate_prop_impl(mut s, node.id, "Lcl Rotation", layer.id)
+    ss_register(mut s, h.id)
+    h
+}
+
+pub fn Scene.node_animate_scaling(
+    mut s: Scene,
+    node: Node,
+    layer: AnimLayer,
+) -> AnimProp fails { FbxError } {
+    sa_check_handle_fail(s, node.id, hw_node_tag(node), .Node, "node")?
+    sa_check_handle_fail(s, layer.id, hw_animlayer_tag(layer), .AnimLayer, "animation layer")?
+    let h = sa_animate_prop_impl(mut s, node.id, "Lcl Scaling", layer.id)
+    ss_register(mut s, h.id)
+    h
+}
+
+pub fn Scene.animate_prop(
+    mut s: Scene,
+    id: u64,
+    prop: str,
+    layer: AnimLayer,
+) -> AnimProp fails { FbxError } {
+    sa_require_raw(s, id, "object")?
+    sa_check_handle_fail(s, layer.id, hw_animlayer_tag(layer), .AnimLayer, "animation layer")?
+    let _ = s.interned_props.insert(prop.clone())
+    let h = sa_animate_prop_impl(mut s, id, prop, layer.id)
+    ss_register(mut s, h.id)
+    h
+}
+
+pub fn Scene.anim_set_default_value(mut s: Scene, anim: AnimProp, index: u64, value: f64) {
+    if sa_reject_handle(mut s, anim.id, hw_animprop_tag(anim), .AnimProp, "animation property") {
+        return
+    }
+    if anim.id == 0u64 {
+        return
+    }
+    if index >= 4u64 {
+        ss_record_error(mut s, "index (${index}) out of bounds (4)")
+        return
+    }
+    let ai = match ss_find_anim_prop(s, anim.id) { .Some(i) => i, .None => 0u64 }
+    s.anim_props[ai].defaults[index] = value
+    if index < s.anim_props[ai].curve_conns.len() {
+        let cp = s.anim_props[ai].curve_conns[index].prop_name.clone()
+        prop_props_add_curve_prop(mut s.anim_props[ai].props, cp, value)
+    }
+}
+
+priv fn sa_add_curve_key(mut c: AnimCurveData, time: i64, value: f64, kind: u32) {
+    let n = c.keys.len()
+    if n > 0u64 && time < c.keys[n - 1u64].time {
+        c.keys_out_of_order = true
+    }
+    let v = value.to_f32()
+    let wl = if (kind & KEYFRAME_WEIGHTED_LEFT) != 0u32 { 0.0f32 } else { 0.33333334f32 }
+    let wr = if (kind & KEYFRAME_WEIGHTED_RIGHT) != 0u32 { 0.0f32 } else { 0.33333334f32 }
+    let k = KeyframeData.new(time, v, kind)
+    k.weight_left = wl
+    k.weight_right = wr
+    k.slope_left = 0.0f32
+    k.slope_right = 0.0f32
+    c.keys.push(k)
+}
+
+pub fn Scene.anim_add_keyframe_real(mut s: Scene, anim: AnimProp, time: i64, value: f64, kind: u32) {
+    if sa_reject_handle(mut s, anim.id, hw_animprop_tag(anim), .AnimProp, "animation property") {
+        return
+    }
+    if anim.id == 0u64 {
+        return
+    }
+    let ai = match ss_find_anim_prop(s, anim.id) { .Some(i) => i, .None => 0u64 }
+    if s.anim_props[ai].curve_conns.len() < 1u64 {
+        return
+    }
+    let cid = s.anim_props[ai].curve_conns[0u64].curve_id
+    match ss_find_anim_curve(s, cid) {
+        .Some(ci) => { sa_add_curve_key(mut s.anim_curves[ci], time, value, kind) }
+        .None => {}
+    }
+}
+
+pub fn Scene.anim_add_keyframe_vec3(
+    mut s: Scene,
+    anim: AnimProp,
+    time: i64,
+    value: Vec3,
+    kind: u32,
+) {
+    if sa_reject_handle(mut s, anim.id, hw_animprop_tag(anim), .AnimProp, "animation property") {
+        return
+    }
+    if anim.id == 0u64 {
+        return
+    }
+    let ai = match ss_find_anim_prop(s, anim.id) { .Some(i) => i, .None => 0u64 }
+    if s.anim_props[ai].curve_conns.len() < 3u64 {
+        return
+    }
+    let c0 = s.anim_props[ai].curve_conns[0u64].curve_id
+    let c1 = s.anim_props[ai].curve_conns[1u64].curve_id
+    let c2 = s.anim_props[ai].curve_conns[2u64].curve_id
+    match ss_find_anim_curve(s, c0) {
+        .Some(ci) => { sa_add_curve_key(mut s.anim_curves[ci], time, value.x, kind) }
+        .None => {}
+    }
+    match ss_find_anim_curve(s, c1) {
+        .Some(ci) => { sa_add_curve_key(mut s.anim_curves[ci], time, value.y, kind) }
+        .None => {}
+    }
+    match ss_find_anim_curve(s, c2) {
+        .Some(ci) => { sa_add_curve_key(mut s.anim_curves[ci], time, value.z, kind) }
+        .None => {}
+    }
+}
+
+priv fn sa_sort_keys_stable(keys: Vec<KeyframeData>) -> Vec<KeyframeData> {
+    let n = keys.len()
+    if n <= 1u64 {
+        return keys.clone()
+    }
+    let src0 = keys.clone()
+    let dst0 = Vec.filled<KeyframeData>(n, KeyframeData.new(0i64, 0.0f32, 0u32))
+    let src = src0
+    let dst = dst0
+    let width = 1u64
+    while width < n {
+        let i = 0u64
+        while i < n {
+            let mid = if width < n - i { i + width } else { n }
+            let end = if width < n - mid { mid + width } else { n }
+            let l = i
+            let r = mid
+            let oo = i
+            while l < mid && r < end {
+                if src[l].time <= src[r].time {
+                    dst[oo] = src[l]
+                    l += 1u64
+                } else {
+                    dst[oo] = src[r]
+                    r += 1u64
+                }
+                oo += 1u64
+            }
+            while l < mid {
+                dst[oo] = src[l]
+                l += 1u64
+                oo += 1u64
+            }
+            while r < end {
+                dst[oo] = src[r]
+                r += 1u64
+                oo += 1u64
+            }
+            i = end
+        }
+        let tmp = src
+        src = dst
+        dst = tmp
+        if width > n / 2u64 {
+            width = n
+        } else {
+            width = width * 2u64
+        }
+    }
+    src
+}
+
+priv fn sa_finish_curve(mut c: AnimCurveData) {
+    if !c.keys_out_of_order {
+        return
+    }
+    c.keys_out_of_order = false
+    if c.keys.len() <= 1u64 {
+        return
+    }
+    let sorted = sa_sort_keys_stable(c.keys)
+    let out = Vec.with_capacity<KeyframeData>(sorted.len())
+    let i = 0u64
+    while i < sorted.len() {
+        let k = sorted[i]
+        if out.len() > 0u64 && out[out.len() - 1u64].time == k.time {
+            out[out.len() - 1u64] = k
+        } else {
+            out.push(k)
+        }
+        i += 1u64
+    }
+    c.keys = out
+}
+
+pub fn Scene.anim_finish_keyframes(mut s: Scene, anim: AnimProp) {
+    if sa_reject_handle(mut s, anim.id, hw_animprop_tag(anim), .AnimProp, "animation property") {
+        return
+    }
+    if anim.id == 0u64 {
+        return
+    }
+    let ai = match ss_find_anim_prop(s, anim.id) { .Some(i) => i, .None => 0u64 }
+    let n = s.anim_props[ai].curve_conns.len()
+    let i = 0u64
+    while i < n {
+        let cid = s.anim_props[ai].curve_conns[i].curve_id
+        match ss_find_anim_curve(s, cid) {
+            .Some(ci) => { sa_finish_curve(mut s.anim_curves[ci]) }
+            .None => {}
+        }
+        i += 1u64
+    }
+}
+
+priv fn sa_is_zero_date(dt: FbxDateTime) -> bool {
+    dt.year == 0i32 && dt.month == 0i32 && dt.day == 0i32 &&
+        dt.hour == 0i32 && dt.minute == 0i32 && dt.second == 0i32 &&
+        dt.millisecond == 0i32
+}
+
+priv fn sa_is_valid_date(dt: FbxDateTime) -> bool {
+    if dt.month < 1i32 || dt.month > 12i32 {
+        return false
+    }
+    if dt.day < 1i32 || dt.day > 31i32 {
+        return false
+    }
+    if dt.hour < 0i32 || dt.hour > 23i32 {
+        return false
+    }
+    if dt.minute < 0i32 || dt.minute > 59i32 {
+        return false
+    }
+    if dt.second < 0i32 || dt.second > 60i32 {
+        return false
+    }
+    if dt.millisecond < 0i32 || dt.millisecond > 999i32 {
+        return false
+    }
+    true
+}
+
+priv fn sa_push_padded(mut out: str, value: i32, width: u64) {
+    let neg = value < 0i32
+    let mag_i = if neg {
+        (0i64 - value.to_i64())
+    } else {
+        value.to_i64()
+    }
+    let digits = "${mag_i}"
+    let total = digits.len() + if neg { 1u64 } else { 0u64 }
+    if neg {
+        out.push("-")
+    }
+    let pad = if width > total { width - total } else { 0u64 }
+    let p = 0u64
+    while p < pad {
+        out.push("0")
+        p += 1u64
+    }
+    out.push(digits)
+}
+
+priv fn sa_format_date(dt: FbxDateTime) -> str {
+    if dt.year == 0i32 {
+        return ""
+    }
+    if !sa_is_valid_date(dt) {
+        return ""
+    }
+    let out = ""
+    sa_push_padded(mut out, dt.day, 2u64)
+    out.push("/")
+    sa_push_padded(mut out, dt.month, 2u64)
+    out.push("/")
+    sa_push_padded(mut out, dt.year, 4u64)
+    out.push(" ")
+    sa_push_padded(mut out, dt.hour, 2u64)
+    out.push(":")
+    sa_push_padded(mut out, dt.minute, 2u64)
+    out.push(":")
+    sa_push_padded(mut out, dt.second, 2u64)
+    out.push(".")
+    sa_push_padded(mut out, dt.millisecond, 3u64)
+    out
+}
+
+priv fn sa_quat_mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w*b.x + a.x*b.w + a.y*b.z - a.z*b.y,
+        y: a.w*b.y - a.x*b.z + a.y*b.w + a.z*b.x,
+        z: a.w*b.z + a.x*b.y - a.y*b.x + a.z*b.w,
+        w: a.w*b.w - a.x*b.x - a.y*b.y - a.z*b.z,
+    }
+}
+
+priv fn sa_quat_rotate_vec3(q: Quat, v: Vec3) -> Vec3 {
+    let xy = q.x*v.y - q.y*v.x
+    let xz = q.x*v.z - q.z*v.x
+    let yz = q.y*v.z - q.z*v.y
+    Vec3 {
+        x: 2.0*(q.w*yz + q.y*xy + q.z*xz) + v.x,
+        y: 2.0*(-q.x*xy - q.w*xz + q.z*yz) + v.y,
+        z: 2.0*(-q.x*xz - q.y*yz + q.w*xy) + v.z,
+    }
+}
+
+priv fn sa_add_translate(mut t: SaTransform, v: Vec3) {
+    t.translation.x += v.x
+    t.translation.y += v.y
+    t.translation.z += v.z
+}
+
+priv fn sa_sub_translate(mut t: SaTransform, v: Vec3) {
+    t.translation.x -= v.x
+    t.translation.y -= v.y
+    t.translation.z -= v.z
+}
+
+priv fn sa_mul_scale(mut t: SaTransform, v: Vec3) {
+    t.translation.x *= v.x
+    t.translation.y *= v.y
+    t.translation.z *= v.z
+    t.scale.x *= v.x
+    t.scale.y *= v.y
+    t.scale.z *= v.z
+}
+
+priv fn sa_mul_rotate(mut t: SaTransform, v: Vec3, order: RotationOrder) {
+    if v.x == 0.0 && v.y == 0.0 && v.z == 0.0 {
+        return
+    }
+    let q = euler_deg_to_quat(v, order)
+    if t.rotation.w != 1.0 {
+        t.rotation = sa_quat_mul(q, t.rotation)
+    } else {
+        t.rotation = q
+    }
+    if !(t.translation.x == 0.0 && t.translation.y == 0.0 && t.translation.z == 0.0) {
+        t.translation = sa_quat_rotate_vec3(q, t.translation)
+    }
+}
+
+priv fn sa_mul_inv_rotate(mut t: SaTransform, v: Vec3, order: RotationOrder) {
+    if v.x == 0.0 && v.y == 0.0 && v.z == 0.0 {
+        return
+    }
+    let q0 = euler_deg_to_quat(v, order)
+    let q = Quat { x: -q0.x, y: -q0.y, z: -q0.z, w: q0.w }
+    if t.rotation.w != 1.0 {
+        t.rotation = sa_quat_mul(q, t.rotation)
+    } else {
+        t.rotation = q
+    }
+    if !(t.translation.x == 0.0 && t.translation.y == 0.0 && t.translation.z == 0.0) {
+        t.translation = sa_quat_rotate_vec3(q, t.translation)
+    }
+}
+
+priv fn sa_rotation_order_from_i32(v: i32) -> RotationOrder {
+    if v == 0i32 {
+        .Xyz
+    } else if v == 1i32 {
+        .Xzy
+    } else if v == 2i32 {
+        .Yzx
+    } else if v == 3i32 {
+        .Yxz
+    } else if v == 4i32 {
+        .Zxy
+    } else if v == 5i32 {
+        .Zyx
+    } else {
+        .Spheric
+    }
+}
+
+priv fn sa_transform_to_matrix(t: SaTransform) -> Matrix {
+    let q = t.rotation
+    let sx = 2.0 * t.scale.x
+    let sy = 2.0 * t.scale.y
+    let sz = 2.0 * t.scale.z
+    let xx = q.x*q.x
+    let xy = q.x*q.y
+    let xz = q.x*q.z
+    let xw = q.x*q.w
+    let yy = q.y*q.y
+    let yz = q.y*q.z
+    let yw = q.y*q.w
+    let zz = q.z*q.z
+    let zw = q.z*q.w
+    let m: [f64; 16] = [
+        sx * (-yy - zz + 0.5),
+        sx * (xy + zw),
+        sx * (-yw + xz),
+        0.0,
+        sy * (-zw + xy),
+        sy * (-xx - zz + 0.5),
+        sy * (xw + yz),
+        0.0,
+        sz * (xz + yw),
+        sz * (-xw + yz),
+        sz * (-xx - yy + 0.5),
+        0.0,
+        t.translation.x,
+        t.translation.y,
+        t.translation.z,
+        1.0,
+    ]
+    Matrix { m: m }
+}
+
+priv fn sa_matrix_mul_affine(a: Matrix, b: Matrix) -> Matrix {
+    let out: [f64; 16] = [0.0f64; 16]
+    let col = 0u64
+    while col < 4u64 {
+        let row = 0u64
+        while row < 3u64 {
+            let acc = 0.0f64
+            let k = 0u64
+            while k < 3u64 {
+                acc += a.m[k * 4u64 + row] * b.m[col * 4u64 + k]
+                k += 1u64
+            }
+            if col == 3u64 {
+                acc += a.m[12u64 + row]
+            }
+            out[col * 4u64 + row] = acc
+            row += 1u64
+        }
+        out[col * 4u64 + 3u64] = if col == 3u64 { 1.0f64 } else { 0.0f64 }
+        col += 1u64
+    }
+    Matrix { m: out }
+}
+
+priv fn sa_node_local_transform(n: NodeData) -> SaTransform {
+    let t = SaTransform {
+        translation: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        rotation: Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        scale: Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+    }
+    sa_sub_translate(mut t, n.scaling_pivot)
+    sa_mul_scale(mut t, n.lcl_scaling)
+    sa_add_translate(mut t, n.scaling_pivot)
+    sa_add_translate(mut t, n.scaling_offset)
+    sa_sub_translate(mut t, n.rotation_pivot)
+    sa_mul_inv_rotate(mut t, n.post_rotation, .Xyz)
+    sa_mul_rotate(mut t, n.lcl_rotation, sa_rotation_order_from_i32(n.rotation_order))
+    sa_mul_rotate(mut t, n.pre_rotation, .Xyz)
+    sa_add_translate(mut t, n.rotation_pivot)
+    sa_add_translate(mut t, n.rotation_offset)
+    sa_add_translate(mut t, n.lcl_translation)
+    t
+}
+
+priv fn sa_node_global_transform(mut s: Scene, node_index: u64) -> Matrix {
+    let max_depth = s.nodes.len() + 1u64
+    let result = sa_transform_to_matrix(sa_node_local_transform(s.nodes[node_index]))
+    let cur = node_index
+    let depth = 0u64
+    let done = false
+    while depth < max_depth && !done {
+        let parent_id = s.nodes[cur].parent
+        if parent_id == 0u64 {
+            return result
+        }
+        match ss_find_node(s, parent_id) {
+            .Some(pi) => {
+                let parent_matrix = sa_transform_to_matrix(sa_node_local_transform(s.nodes[pi]))
+                result = sa_matrix_mul_affine(parent_matrix, result)
+                cur = pi
+                depth += 1u64
+            }
+            .None => {
+                ss_record_error(mut s, "element not found")
+                return result
+            }
+        }
+    }
+    if depth == max_depth {
+        ss_record_error(mut s, "cyclical parent hierarchy")
+        return Matrix.identity()
+    }
+    result
+}
+
+pub fn Scene.prepare(mut s: Scene, add_missing_bind_poses: bool) {
+    let i = 0u64
+    while i < s.anim_curves.len() {
+        sa_finish_curve(mut s.anim_curves[i])
+        i += 1u64
+    }
+    let si = 0u64
+    while si < s.anim_stacks.len() {
+        let has_range = s.anim_stacks[si].local_start != 0i64 || s.anim_stacks[si].local_stop != 0i64
+        if !has_range {
+            let time_min = std.i64.MAX
+            let time_max = std.i64.MIN
+            let layer_i = 0u64
+            while layer_i < s.anim_stacks[si].layers.len() {
+                let layer_id = s.anim_stacks[si].layers[layer_i]
+                match ss_find_anim_layer(s, layer_id) {
+                    .Some(li) => {
+                        let prop_i = 0u64
+                        while prop_i < s.anim_layers[li].anim_prop_ids.len() {
+                            let prop_id = s.anim_layers[li].anim_prop_ids[prop_i]
+                            match ss_find_anim_prop(s, prop_id) {
+                                .Some(pi) => {
+                                    let curve_i = 0u64
+                                    while curve_i < s.anim_props[pi].curve_conns.len() {
+                                        let curve_id = s.anim_props[pi].curve_conns[curve_i].curve_id
+                                        match ss_find_anim_curve(s, curve_id) {
+                                            .Some(ci) => {
+                                                let nk = s.anim_curves[ci].keys.len()
+                                                if nk > 0u64 {
+                                                    let t0 = s.anim_curves[ci].keys[0u64].time
+                                                    let t1 = s.anim_curves[ci].keys[nk - 1u64].time
+                                                    if t0 < time_min {
+                                                        time_min = t0
+                                                    }
+                                                    if t1 > time_max {
+                                                        time_max = t1
+                                                    }
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                        curve_i += 1u64
+                                    }
+                                }
+                                .None => {}
+                            }
+                            prop_i += 1u64
+                        }
+                    }
+                    .None => {}
+                }
+                layer_i += 1u64
+            }
+            if time_min <= time_max {
+                s.anim_stacks[si].local_start = time_min
+                s.anim_stacks[si].local_stop = time_max
+            }
+        }
+        si += 1u64
+    }
+    si = 0u64
+    while si < s.anim_stacks.len() {
+        if s.anim_stacks[si].reference_start == 0i64 && s.anim_stacks[si].reference_stop == 0i64 {
+            s.anim_stacks[si].reference_start = s.anim_stacks[si].local_start
+            s.anim_stacks[si].reference_stop = s.anim_stacks[si].local_stop
+        }
+        s.anim_stacks[si].sync_props()
+        si += 1u64
+    }
+    let gid = s.global_settings_id
+    let gs_idx_opt = ss_find_global_settings(s, gid)
+    match gs_idx_opt {
+        .Some(gi) => {
+            if s.global_settings[gi].time_span_start == 0i64 && s.global_settings[gi].time_span_stop == 0i64 {
+                let time_min = std.i64.MAX
+                let time_max = std.i64.MIN
+                let sti = 0u64
+                while sti < s.anim_stacks.len() {
+                    if s.anim_stacks[sti].local_start < time_min {
+                        time_min = s.anim_stacks[sti].local_start
+                    }
+                    if s.anim_stacks[sti].local_stop > time_max {
+                        time_max = s.anim_stacks[sti].local_stop
+                    }
+                    sti += 1u64
+                }
+                if time_min <= time_max {
+                    s.global_settings[gi].time_span_start = time_min
+                    s.global_settings[gi].time_span_stop = time_max
+                }
+            }
+            if s.global_settings[gi].original_up_axis_sign == 0i32 {
+                s.global_settings[gi].original_up_axis = s.global_settings[gi].up_axis
+                s.global_settings[gi].original_up_axis_sign = s.global_settings[gi].up_axis_sign
+            }
+            if s.global_settings[gi].original_unit_scale_factor == 0.0f64 {
+                s.global_settings[gi].original_unit_scale_factor = s.global_settings[gi].unit_scale_factor
+            }
+            s.global_settings[gi].sync_props()
+        }
+        .None => {}
+    }
+    let ti = 0u64
+    while ti < s.textures.len() {
+        let vid = s.textures[ti].video
+        if vid != 0u64 {
+            match ss_find_video(s, vid) {
+                .Some(vi) => {
+                    if s.videos[vi].filename.len() == 0u64 {
+                        let fname = s.textures[ti].filename.clone()
+                        s.videos[vi].filename = fname
+                        s.videos[vi].path_set = true
+                    }
+                    if s.videos[vi].relative_filename.len() == 0u64 {
+                        let rname = s.textures[ti].relative_filename.clone()
+                        s.videos[vi].relative_filename = rname
+                        s.videos[vi].rel_path_set = true
+                    }
+                    s.videos[vi].sync_props()
+                }
+                .None => {}
+            }
+        }
+        ti += 1u64
+    }
+    ti = 0u64
+    while ti < s.textures.len() {
+        if s.textures[ti].video == 0u64 {
+            let vi = s.videos.len()
+            let vid = ss_alloc_id(.Video, vi)
+            let v = VideoData.new(vid)
+            v.name = s.textures[ti].name.clone()
+            v.filename = s.textures[ti].filename.clone()
+            v.relative_filename = s.textures[ti].relative_filename.clone()
+            v.path_set = true
+            v.rel_path_set = true
+            v.sync_props()
+            s.videos.push(v)
+            ss_push_order(mut s, .Video, vi)
+            let tid = s.textures[ti].id
+            sa_set_texture_video(mut s, tid, vid)
+        }
+        ti += 1u64
+    }
+    let ci = 0u64
+    while ci < s.skin_clusters.len() {
+        let node_id = s.skin_clusters[ci].node
+        if node_id != 0u64 {
+            match ss_find_node(s, node_id) {
+                .Some(ni) => {
+                    if s.nodes[ni].attribute == 0u64 {
+                        let bi = s.bones.len()
+                        let bid = ss_alloc_id(.Bone, bi)
+                        let bone = BoneData.new(bid, .LimbNode)
+                        s.bones.push(bone)
+                        ss_push_order(mut s, .Bone, bi)
+                        s.bones[bi].instances.push(node_id)
+                        s.nodes[ni].attribute = bid
+                    }
+                }
+                .None => {}
+            }
+        }
+        ci += 1u64
+    }
+    if add_missing_bind_poses {
+        let ski = 0u64
+        while ski < s.skin_deformers.len() {
+            if s.skin_deformers[ski].bind_pose != 0u64 {
+                ski += 1u64
+            } else {
+                let pi = s.bind_poses.len()
+                let pid = ss_alloc_id(.BindPose, pi)
+                let pose = BindPoseData.new(pid)
+                s.bind_poses.push(pose)
+                ss_push_order(mut s, .BindPose, pi)
+                s.skin_deformers[ski].bind_pose = pid
+                let mesh_node_id = 0u64
+                let gi = 0u64
+                while gi < s.skin_deformers[ski].geometries.len() {
+                    let geom_id = s.skin_deformers[ski].geometries[gi]
+                    match ss_find_mesh(s, geom_id) {
+                        .Some(mi) => {
+                            let inst_i = 0u64
+                            let found = false
+                            while inst_i < s.meshes[mi].instances.len() && !found {
+                                let nid = s.meshes[mi].instances[inst_i]
+                                match ss_find_node(s, nid) {
+                                    .Some(_) => {
+                                        mesh_node_id = nid
+                                        found = true
+                                    }
+                                    .None => {}
+                                }
+                                inst_i += 1u64
+                            }
+                        }
+                        .None => {}
+                    }
+                    gi += 1u64
+                }
+                if mesh_node_id != 0u64 {
+                    let bind_matrix = if s.skin_deformers[ski].has_mesh_bind_transform {
+                        s.skin_deformers[ski].mesh_bind_transform
+                    } else {
+                        match ss_find_node(s, mesh_node_id) {
+                            .Some(mni) => sa_node_global_transform(mut s, mni)
+                            .None => Matrix.identity()
+                        }
+                    }
+                    s.bind_poses[pi].pose_nodes.push(PoseNodeData.new(mesh_node_id, bind_matrix))
+                }
+                let cli = 0u64
+                while cli < s.skin_deformers[ski].clusters.len() {
+                    let cluster_id = s.skin_deformers[ski].clusters[cli]
+                    match ss_find_skin_cluster(s, cluster_id) {
+                        .Some(sci) => {
+                            let cnode = s.skin_clusters[sci].node
+                            match ss_find_node(s, cnode) {
+                                .Some(_) => {
+                                    let link = s.skin_clusters[sci].transform_link
+                                    s.bind_poses[pi].pose_nodes.push(PoseNodeData.new(cnode, link))
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                    cli += 1u64
+                }
+                ski += 1u64
+            }
+        }
+    }
+}

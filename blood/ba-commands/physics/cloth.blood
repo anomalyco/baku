@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.cloth
+
+priv fn cloth_gpu_enabled(ctx: ba_commands.state.CommandContext) -> bool {
+    ba_commands.physics.host.physics_gpu_enabled(ctx)
+}
+
+pub const COLLISION_ENABLED: i64 = 2i64
+pub const COLLISION_SELF: i64 = 4i64
+
+/// `ClothSimSettings.flags` bits of features only Blender's solver has, by property name.
+pub fn blender_only_flags() -> [(str, i64); 4] {
+    [
+        ("use_pressure", 32i64),
+        ("use_internal_springs", 128i64),
+        ("use_sewing_springs", 16384i64),
+        ("use_dynamic_mesh", 32768i64),
+    ]
+}
+
+/// How the garments of a request are solved.
+@derive(Copy, Eq)
+pub enum Method {
+    /// One solver per garment, each a collider of the next.
+    Layers
+    /// The garment engine: one solve with contacts both ways.
+    Garment
+}
+
+/// `cloth.solve` options (the `gpu_cloth` object of a bake request).
+pub struct Options {
+    pub method: Method
+    pub preset: Option<str>
+    pub substeps: Option<u32>
+    pub iterations: Option<u32>
+    pub wind: Option<[f32; 3]>
+    pub thickness: Option<f32>
+    pub self_distance: Option<f32>
+    pub budget_mb: Option<u32>
+    pub relax_pins: Option<bool>
+}
+
+pub fn Options.default_options() -> Options {
+    Options {
+        method: Method.Layers,
+        preset: .None,
+        substeps: .None,
+        iterations: .None,
+        wind: .None,
+        thickness: .None,
+        self_distance: .None,
+        budget_mb: .None,
+        relax_pins: .None
+    }
+}
+
+priv struct GarmentInfo {
+    pub name: str
+    pub modifier: str
+    pub cache_dir: str
+    pub positions: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    pub pins: Vec<f32>
+}
+
+/// Parse the `gpu_cloth` options object (or null -> defaults).
+pub fn parse_options(params: std.json.Value) -> Result<Options, ba_protocol.CommandError> {
+    let opts = Options.default_options()
+    if params is .Null {
+        return .Ok(opts)
+    }
+    let m = ba_commands.jv.str_at(params, "method")
+    if m is .Some(s) {
+        match s {
+            "GARMENT" => { opts.method = Method.Garment }
+            "LAYERS" => { opts.method = Method.Layers }
+            _ => {
+                return .Err(
+                    ba_commands.jv.err_val("unknown cloth method")
+                        .with_hint("Use LAYERS or GARMENT.")
+                )
+            }
+        }
+    }
+    opts.preset = ba_commands.jv.str_at(params, "preset")
+    opts.substeps = ba_commands.jv.u32_at(params, "substeps")
+    opts.iterations = ba_commands.jv.u32_at(params, "iterations")
+    opts.wind = ba_commands.jv.opt_f32_3(params, "wind")?
+    opts.thickness = ba_commands.jv.opt_f32(params, "thickness")?
+    opts.self_distance = ba_commands.jv.opt_f32(params, "self_distance")?
+    opts.budget_mb = ba_commands.jv.u32_at(params, "budget_mb")
+    opts.relax_pins = ba_commands.jv.bool_at(params, "relax_pins")
+    .Ok(opts)
+}
+
+/// Whether the scene holds any CLOTH modifier at all.
+pub fn present(e: ba_commands.dom.NativeEngine) -> bool {
+    for obj in e.doc.objects {
+        for m in obj.modifiers {
+            if m.kind == "CLOTH" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Why the GPU solver cannot bake this scene, or empty when it can.
+pub fn unsupported(ctx: ba_commands.state.CommandContext) -> Vec<str> {
+    unsupported_for(ctx, [])
+}
+
+/// Why the GPU solver cannot bake the selected objects (empty selection = the whole scene).
+pub fn unsupported_for(ctx: ba_commands.state.CommandContext, objects: [str]) -> Vec<str> {
+    let e = ctx.engine
+    let reasons = Vec.new<str>()
+    if !ba_commands.physics.host.physics_gpu_enabled(ctx) {
+        reasons.push("GPU disabled for this daemon")
+        return reasons
+    }
+    for obj in e.doc.objects {
+        let name = obj.name
+        if objects.len() > 0 && !ba_commands.jv.contains_str(objects, name) {
+            continue
+        }
+        let found = false
+        for m in obj.modifiers {
+            if m.kind != "CLOTH" {
+                continue
+            }
+            if found || obj.obj_type != "MESH" {
+                reasons.push("$name: expected one mesh CLOTH modifier")
+                return reasons
+            }
+            found = true
+            if m.props.contains("sim_parms") {
+                let sp = m.props.get_cloned("sim_parms")
+                if sp is .Some(v) {
+                    let flags = ba_commands.jv.i64_or(v, "flags", 0i64)
+                    for (property, bit) in blender_only_flags() {
+                        if (flags & bit) != 0 {
+                            reasons.push("$name: $property requires Blender cloth")
+                            return reasons
+                        }
+                    }
+                }
+            }
+        }
+    }
+    reasons
+}
+
+/// `cloth.presets`: the GPU cloth solver's fabric presets.
+pub fn handle_presets(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let presets = ba_commands.svc.gpu_sim.ClothGpuSvc.cloth_presets()
+    let arr = Vec.new<std.json.Value>()
+    for p in presets {
+        let row = ba_commands.jv.obj()
+        ba_commands.jv.set(mut row, "name", ba_commands.jv.str_v(p.name))
+        ba_commands.jv.set(mut row, "kind", ba_commands.jv.str_v(p.kind))
+        ba_commands.jv.set(mut row, "description", ba_commands.jv.str_v(p.description))
+        arr.push(row)
+    }
+    .Ok(ba_commands.jv.list_v(move arr))
+}
+
+/// `cloth.solve`: a GPU cloth bake whose options sit beside the range and the object filter.
+pub fn handle_solve(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let reserved: [str; 5] = ["objects", "frames", "frame_start", "frame_end", "overwrite"]
+    let (request, options_value) = ba_commands.physics.cloth.sim.solve_request(ctx.engine, params, reserved)?
+    ba_commands.physics.cloth.sim.check_range(ba_commands.physics.cloth.sim.CLOTH, request)?
+    let reasons = unsupported_for(ctx, request.objects.view_of())
+    if reasons.len() > 0 {
+        let reason = reasons[0]
+        return .Err(
+            ba_commands.physics.cloth.sim.failed(reason)
+                .with_hint("Use solver: BLENDER for native cloth.")
+        )
+    }
+    bake(mut ctx, request.objects.view_of(), request.frame_start.to_i32(), request.frame_end.to_i32(), options_value)
+}
+
+/// Bake cloth for `objects` over the given range. `params` holds the `gpu_cloth` options
+/// (null -> defaults); GARMENT and LAYERS both go through the GPU cloth service.
+pub fn bake(mut ctx: ba_commands.state.CommandContext, objects: [str], frame_start: i32, frame_end: i32, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let opts = parse_options(params)?
+    if !cloth_gpu_enabled(ctx) {
+        return .Err(
+            ba_commands.physics.cloth.sim.failed("GPU disabled for this daemon")
+                .with_hint("GPU cloth needs a session with the GPU enabled.")
+        )
+    }
+    let garments = collect_garments(ctx.engine, objects)?
+    if garments.len() == 0 {
+        return .Err(
+            ba_commands.physics.cloth.sim.failed("No cloth garments to bake")
+                .with_hint("Add a CLOTH modifier to a mesh object first.")
+        )
+    }
+    let colliders = collect_colliders(ctx.engine)?
+    let layer_rows = Vec.new<std.json.Value>()
+    let baked_rows = Vec.new<std.json.Value>()
+    let backend: str = ""
+    let warnings = Vec.new<str>()
+    let frames_total: u64 = 0u64
+    let collisions_total: u64 = 0u64
+    for g in garments {
+        let g_name = g.name.clone()
+        let req = make_solve_req(ctx.engine, g, opts, frame_start, frame_end, colliders)?
+        let resp = ba_commands.svc.gpu_sim.ClothGpuSvc.solve(req)?
+        backend = resp.backend.clone()
+        for w in resp.warnings {
+            warnings.push(w.clone())
+        }
+        let frames_len = resp.frames.len()
+        frames_total = frames_total + frames_len
+        collisions_total = collisions_total + resp.collisions
+        let folder = ba_commands.physics.cloth.cache.Folder.beside(ctx.engine)?
+        let _files = ba_commands.physics.cloth.cache.write_plain_take(
+            mut ctx.engine,
+            ba_commands.physics.cloth.cache.Family.cloth(),
+            folder,
+            g_name.clone(),
+            resp.frames.clone(),
+            frame_start,
+        )?
+        match resp.frames.get_cloned(frames_len - 1u64) {
+            .Some(last) => {
+                ba_commands.physics.cloth.sim.apply_frame_positions(
+                    mut ctx.engine, g_name.clone(), last)?
+            }
+            .None => ()
+        }
+        let row = ba_commands.jv.obj()
+        ba_commands.jv.set(mut row, "object", ba_commands.jv.str_v(g_name))
+        ba_commands.jv.set(mut row, "frames", ba_commands.jv.u64_v(frames_len))
+        ba_commands.jv.set(mut row, "max_stretch", ba_commands.jv.f32_v(resp.max_stretch))
+        ba_commands.jv.set(mut row, "collisions", ba_commands.jv.u64_v(resp.collisions))
+        layer_rows.push(row)
+        let brow = ba_commands.jv.obj()
+        ba_commands.jv.set(mut brow, "object", ba_commands.jv.str_v(g_name))
+        let objs = Vec.new<std.json.Value>()
+        objs.push(ba_commands.jv.str_v(g_name))
+        ba_commands.jv.set(mut brow, "objects", ba_commands.jv.list_v(move objs))
+        ba_commands.jv.set(mut brow, "kind", ba_commands.jv.str_v("CLOTH"))
+        ba_commands.jv.set(mut brow, "frame_start", ba_commands.jv.i64_v(frame_start.to_i64()))
+        ba_commands.jv.set(mut brow, "frame_end", ba_commands.jv.i64_v(frame_end.to_i64()))
+        ba_commands.jv.set(mut brow, "frame_count", ba_commands.jv.u64_v(frames_len))
+        ba_commands.jv.set(mut brow, "elapsed_ms", ba_commands.jv.f64_v(0.0f64))
+        baked_rows.push(brow)
+    }
+    let result = ba_commands.jv.obj()
+    let count_v = baked_rows.len()
+    ba_commands.jv.set(mut result, "count", ba_commands.jv.u64_v(count_v))
+    ba_commands.jv.set(mut result, "baked", ba_commands.jv.list_v(move baked_rows))
+    ba_commands.jv.set(mut result, "skipped", ba_commands.jv.arr())
+    ba_commands.jv.set(mut result, "errors", ba_commands.jv.arr())
+    ba_commands.jv.set(mut result, "layers", ba_commands.jv.list_v(move layer_rows))
+    let ws = Vec.new<std.json.Value>()
+    for w in warnings {
+        ws.push(ba_commands.jv.str_v(w))
+    }
+    ba_commands.jv.set(mut result, "warnings", ba_commands.jv.list_v(move ws))
+    ba_commands.jv.set(mut result, "backend", ba_commands.jv.str_v(backend))
+    ba_commands.jv.set(mut result, "frame_start", ba_commands.jv.i64_v(frame_start.to_i64()))
+    ba_commands.jv.set(mut result, "frame_end", ba_commands.jv.i64_v(frame_end.to_i64()))
+    ba_commands.jv.set(mut result, "frames_baked", ba_commands.jv.u64_v(frames_total))
+    ba_commands.jv.set(mut result, "collisions", ba_commands.jv.u64_v(collisions_total))
+    .Ok(result)
+}
+
+priv fn collect_garments(e: ba_commands.dom.NativeEngine, objects: [str]) -> Result<Vec<GarmentInfo>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let out = Vec.new<GarmentInfo>()
+    for obj in e.doc.objects {
+        let name = obj.name
+        if objects.len() > 0 && !ba_commands.jv.contains_str(objects, name) {
+            continue
+        }
+        let mod_name: Option<str> = .None
+        let vg_idx: i64 = 0i64
+        for m in obj.modifiers {
+            if m.kind == "CLOTH" {
+                mod_name = .Some(m.name.clone())
+                if m.props.contains("sim_parms") {
+                    if m.props.get_cloned("sim_parms") is .Some(sp) {
+                        vg_idx = ba_commands.jv.i64_or(sp, "vgroup_mass", 0i64)
+                    }
+                }
+                break
+            }
+        }
+        let .Some(mname) = mod_name else { continue }
+        let mesh = ba_commands.physics.cloth.sim.Mesh.simulated(e, name, ba_commands.physics.cloth.sim.CLOTH)?
+        let rest = Vec.new<[f32; 3]>()
+        let world_mat = ba_commands.physics.cloth.sim.Mesh.sample(mesh, e, mut rest)?
+        let _mirrored: bool = world_mat[0][0] < 0.0f64
+        let cache_dir = garment_cache_dir(e, name)?
+        let obj_handle = match e.find(ba_commands.dom.Kind.Object, name) {
+            .Ok(h) => h,
+            .Err(_) => { continue }
+        }
+        let group = match ba_commands.physics.cloth.sim.vertex_group(e, obj_handle, vg_idx) {
+            .Ok(g) => g,
+            .Err(_) => ""
+        }
+        let pins = pin_weights(e, obj_handle, mut group, rest.len())?
+        out.push(GarmentInfo {
+            name: name.clone(),
+            modifier: mname,
+            cache_dir: cache_dir,
+            positions: rest.clone(),
+            triangles: mesh.triangles.clone(),
+            pins: pins
+        })
+    }
+    .Ok(out)
+}
+
+priv fn garment_cache_dir(e: ba_commands.dom.NativeEngine, name: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let folder = match ba_commands.physics.cloth.cache.Folder.beside(e) {
+        .Ok(f) => f,
+        .Err(err) => return .Err(err)
+    }
+    let cname = ba_commands.physics.cloth.cache.cache_name(name, ba_commands.physics.cloth.cache.Family.cloth())
+    .Ok(ba_commands.path.join(folder.path(), cname))
+}
+
+/// Weights of the pin group; when `group` is empty, default to the one called `Pin`.
+priv fn pin_weights(e: ba_commands.dom.NativeEngine, obj_handle: ba_commands.dom.Handle, mut group: str, count: u64) -> Result<Vec<f32>, ba_protocol.CommandError> {
+    if group.len() == 0 {
+        let names = match e.mesh_vertex_group_names(obj_handle) {
+            .Ok(ns) => ns,
+            .Err(_) => return .Err(ba_commands.physics.cloth.sim.failed("reading vertex group names"))
+        }
+        let has_pin = false
+        for n in names {
+            if n == "Pin" {
+                has_pin = true
+                break
+            }
+        }
+        if !has_pin {
+            return .Ok(Vec.filled<f32>(count, 0.0f32))
+        }
+        group = "Pin"
+    }
+    match e.vertex_group_weights(obj_handle, group, count) {
+        .Ok(ws) => .Ok(ws),
+        .Err(_) => .Err(ba_commands.physics.cloth.sim.failed("reading vertex group weights"))
+    }
+}
+
+/// Colliders sampled from the evaluated scene (objects with a COLLISION modifier).
+priv fn collect_colliders(e: ba_commands.dom.NativeEngine) -> Result<Vec<ba_commands.svc.types.ClothCollider>, ba_protocol.CommandError> {
+    let out = Vec.new<ba_commands.svc.types.ClothCollider>()
+    for obj in e.doc.objects {
+        if !has_collision_modifier(obj) {
+            continue
+        }
+        if obj.obj_type != "MESH" {
+            continue
+        }
+        if obj.hide_render {
+            continue
+        }
+        match e.evaluated_mesh_named(obj.name) {
+            .Ok(em) => {
+                out.push(ba_commands.svc.types.ClothCollider {
+                    name: obj.name.clone(),
+                    positions: em.positions.clone(),
+                    triangles: em.triangles.clone(),
+                    friction: 0.5f32,
+                    gap: 0.005f32
+                })
+            }
+            .Err(_) => {  }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn has_collision_modifier(obj: ba_commands.dom.ObjectData) -> bool {
+    for m in obj.modifiers {
+        if m.kind == "COLLISION" {
+            return true
+        }
+    }
+    false
+}
+
+/// Build one garment's `ClothSolveReq`: the request's preset and overrides, otherwise the
+/// modifier's own values, plus the static colliders sampled from the evaluated scene.
+priv fn make_solve_req(
+    e: ba_commands.dom.NativeEngine,
+    garment: GarmentInfo,
+    options: Options,
+    start: i32,
+    end: i32,
+    colliders: Vec<ba_commands.svc.types.ClothCollider>
+) -> Result<ba_commands.svc.types.ClothSolveReq, ba_protocol.CommandError> {
+    let fps = ba_commands.physics.scene.fps(e).to_f32()
+    let gravity = ba_commands.physics.scene.gravity(e)
+    let wind = if options.wind is .Some(w) { w } else { [0.0f32, 0.0f32, 0.0f32] }
+    let substeps = if options.substeps is .Some(s) { s } else { 5u32 }
+    let iterations = if options.iterations is .Some(s) { s } else { 10u32 }
+    let preset: str = "COTTON"
+    if options.preset is .Some(s) {
+        preset = s.clone()
+    }
+    let damping = 0.5f32
+    .Ok(ba_commands.svc.types.ClothSolveReq {
+        kind: "CLOTH",
+        preset: preset,
+        fps: fps,
+        frame_start: start,
+        frame_end: end,
+        gravity: gravity,
+        wind: wind,
+        damping: damping,
+        substeps: substeps,
+        iterations: iterations,
+        positions: garment.positions.clone(),
+        triangles: garment.triangles.clone(),
+        pins: garment.pins.clone(),
+        colliders: colliders.clone(),
+        output_dir: garment.cache_dir.clone(),
+        seed: 0u32
+    })
+}

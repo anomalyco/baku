@@ -1,0 +1,2845 @@
+namespace ba_core.blend_bridge.eval
+
+// Part B of the cage modifier evaluator: stack driver, ordered replay and
+// final lowering. Part A defines Step, ExtraLayers, charge and polygon_mesh.
+
+pub enum StackResult {
+    Render(ba_scene_graph.Mesh)
+    Mesh(ba_blend.Mesh)
+}
+
+pub fn skip_in_stack(kind: str) -> bool {
+    return kind == "COLLISION" || kind == "PARTICLE_SYSTEM"
+}
+
+pub fn particle_instances(
+    file: ba_blend.Blend,
+    dir: str,
+    mut scene: ba_scene_graph.Scene,
+    key: ([u8], u64) -> [u8; 16],
+    objects: [ba_blend.Object],
+    frame: f32,
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+    mut dupli_order: Map<u64, Vec<[u8; 16]>>,
+    reused_nonempty: Set<ba_scene_graph.IdKey16>,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    return ba_core.blend_bridge.particle_geometry.instances(
+        file,
+        dir,
+        mut scene,
+        key,
+        objects,
+        frame,
+        mut remaining,
+        mut nodes,
+        mut dupli_order,
+        reused_nonempty,
+    )
+}
+
+/// Evaluate the emitter mesh at the particle system modifier's position.
+pub fn emitter_mesh(
+    file: ba_blend.Blend,
+    source: ba_blend.Mesh,
+    object: ba_blend.Object,
+    modifier_old: u64,
+    mut remaining: u64,
+) -> Result<ba_blend.Mesh, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let active = Vec.new<ba_blend.ModifierSummary>()
+    let mi = 0u64
+    while mi < object.modifiers.len() {
+        let m = object.modifiers[mi]
+        if m.show_render && m.kind != "COLLISION" && (m.old == modifier_old || m.kind != "PARTICLE_SYSTEM") {
+            active.push(m.clone())
+        }
+        mi += 1u64
+    }
+    if active.len() > 0u64 {
+        let first = active[0u64]
+        if first.kind == "ARMATURE"
+            || ba_core.blend_bridge.cache_geometry.is_cache_modifier(first.kind)
+        {
+            return ba_core.bail("unsupported particle emitter skin")
+        }
+    }
+    let objects: Vec<ba_blend.Object> = []
+    let skins = Map.new<u64, Vec<[f32; 3]>>()
+    let worlds = Map.new<u64, math.Mat4>()
+    let poses = Map.new<u64, ba_core.blend_bridge.rigs.Pose>()
+    let nodes = ba_core.blend_bridge.nodes_mesh.NodesContext.new(objects, skins, worlds, poses)
+    let warnings = Vec.new<str>()
+    let slots: Vec<[u8; 16]> = []
+    let active_slots: Vec<ba_blend.ModifierSummary> = active
+    let cage: Option<ba_blend.Mesh> = .None
+    let result = run_stack(
+        file,
+        object,
+        source,
+        active_slots,
+        slots,
+        mut remaining,
+        mut nodes,
+        .Some(modifier_old),
+        mut cage,
+        mut warnings,
+        false,
+    )?
+    match result {
+        .Mesh(mesh) => .Ok(mesh)
+        .Render(_) => ba_core.bail("particle modifier not in stack")
+    }
+}
+
+priv fn evb_is_deform_only(kind: str) -> bool {
+    if kind == "ARMATURE"
+        || kind == "MESH_DEFORM"
+        || kind == "LATTICE"
+        || kind == "WARP"
+        || kind == "CAST"
+        || kind == "SMOOTH"
+        || kind == "SIMPLE_DEFORM"
+        || kind == "WAVE"
+        || kind == "CURVE"
+        || kind == "CORRECTIVE_SMOOTH"
+        || kind == "SHRINKWRAP"
+        || kind == "DATA_TRANSFER"
+        || kind == "VERTEX_WEIGHT_MIX"
+        || kind == "WEIGHT_VG_MIX"
+    {
+        return true
+    }
+    return ba_core.blend_bridge.cache_geometry.is_cache_modifier(kind)
+}
+
+pub fn hair_emitter_pair(
+    file: ba_blend.Blend,
+    source: ba_blend.Mesh,
+    object: ba_blend.Object,
+    modifier_old: u64,
+    use_modifier_stack: bool,
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+) -> Result<(ba_blend.Mesh, bool), ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let prefix = Vec.new<ba_blend.ModifierSummary>()
+    let mi = 0u64
+    while mi < object.modifiers.len() {
+        let m = object.modifiers[mi]
+        if m.old == modifier_old {
+            break
+        }
+        if m.show_render
+            && !skip_in_stack(m.kind)
+            && (use_modifier_stack || evb_is_deform_only(m.kind))
+        {
+            prefix.push(m.clone())
+        }
+        mi += 1u64
+    }
+    if prefix.is_empty() {
+        return .Ok((source.clone(), true))
+    }
+    let skin = nodes.skins.get_cloned(object.old)
+    let working = source.clone()
+    let has_skin = skin.is_some()
+    let first_arm = has_skin && prefix.len() > 0u64 && prefix[0u64].kind == "ARMATURE"
+    let first_cache = has_skin
+        && prefix.len() > 0u64
+        && ba_core.blend_bridge.cache_geometry.is_cache_modifier(prefix[0u64].kind)
+    let start_idx = 0u64
+    if first_arm || first_cache {
+        let pts = match skin {
+            .Some(v) => v
+            .None => return ba_core.bail("missing emitter skin")
+        }
+        ba_core.ensure(pts.len() == working.positions.len(), "emitter skin count")?
+        working.positions = pts
+        working.normals.clear()
+        working.custom_normals = .None
+        start_idx = 1u64
+        if first_arm {
+            let skip_lat = ba_core.blend_bridge.lattice_geometry.following(file, object).len()
+            while start_idx < prefix.len()
+                && start_idx <= skip_lat
+                && prefix[start_idx].kind == "LATTICE"
+            {
+                start_idx += 1u64
+            }
+        }
+    }
+    if start_idx >= prefix.len() {
+        let deformed_only = working.positions.len() == source.positions.len()
+            && working.face_offsets == source.face_offsets
+        return .Ok((working, deformed_only))
+    }
+    let sentinel: Option<ba_blend.ModifierSummary> = .None
+    let si = 0u64
+    while si < object.modifiers.len() {
+        if object.modifiers[si].old == modifier_old {
+            sentinel = .Some(object.modifiers[si].clone())
+            break
+        }
+        si += 1u64
+    }
+    let sentinel_mod = match sentinel {
+        .Some(v) => v
+        .None => return ba_core.bail("missing hair modifier summary")
+    }
+    let chain = Vec.with_capacity<ba_blend.ModifierSummary>(prefix.len() - start_idx + 1u64)
+    let ci = start_idx
+    while ci < prefix.len() {
+        chain.push(prefix[ci].clone())
+        ci += 1u64
+    }
+    chain.push(move sentinel_mod)
+    let warnings = Vec.new<str>()
+    let slots: Vec<[u8; 16]> = []
+    let cage: Option<ba_blend.Mesh> = .None
+    match run_stack(
+        file,
+        object,
+        working,
+        chain,
+        slots,
+        mut remaining,
+        mut nodes,
+        .Some(modifier_old),
+        mut cage,
+        mut warnings,
+        false,
+    )? {
+        .Mesh(mesh) => {
+            let deformed_only = !use_modifier_stack
+                && mesh.positions.len() == source.positions.len()
+                && mesh.face_offsets == source.face_offsets
+            .Ok((mesh, deformed_only))
+        }
+        .Render(_) => ba_core.bail("hair emitter sentinel missed")
+    }
+}
+
+priv fn evb_target_mesh_run(
+    file: ba_blend.Blend,
+    object_old: u64,
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+) -> Result<ba_blend.Mesh, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let target_ok = match file.get(object_old) {
+        .Some(v) => v.ptr("id.lib") == 0u64
+        .None => false
+    }
+    ba_core.ensure(target_ok, "linked object info target")?
+    let found_idx: Option<u64> = .None
+    let oi = 0u64
+    while oi < nodes.objects.len() {
+        if nodes.objects[oi].old == object_old {
+            found_idx = .Some(oi)
+            break
+        }
+        oi += 1u64
+    }
+    let object = match found_idx {
+        .Some(idx) => nodes.objects[idx].clone()
+        .None => match file.object(object_old) {
+            .Some(v) => v
+            .None => return ba_core.bail("missing object info target")
+        }
+    }
+    ba_core.ensure(object.ty == ba_blend.ObjectType.Mesh, "unsupported object info target type")?
+    let mesh = ba_core.lift_blend(file.mesh(object.data))?
+    let skin = nodes.skins.get_cloned(object_old)
+    let mesh_keyed = match file.get(mesh.old) {
+        .Some(v) => v.ptr("key") != 0u64
+        .None => false
+    }
+    if skin.is_none() && mesh_keyed {
+        let frame = ba_core.blend_bridge.nodes_mesh.saved_frame(file)?
+        mesh.positions = ba_core.blend_bridge.shapes.positions_for_object(
+            file,
+            object_old,
+            mesh,
+            frame,
+        )?
+        mesh.normals.clear()
+        mesh.custom_normals = .None
+    }
+    let has_active = false
+    let ai = 0u64
+    while ai < object.modifiers.len() {
+        if object.modifiers[ai].show_render && !skip_in_stack(object.modifiers[ai].kind) {
+            has_active = true
+            break
+        }
+        ai += 1u64
+    }
+    if !has_active {
+        return .Ok(mesh)
+    }
+    let slot_count = if object.material_slots.len() > 0u64 { object.material_slots.len() } else { 1u64 }
+    let slots = Vec.filled<[u8; 16]>(slot_count, [0u8; 16])
+    let eval_cage: Option<ba_blend.Mesh> = .None
+    nodes.active.push(object_old)
+    let result = ba_core.blend_bridge.eval.lower_in_with_cage(
+        file,
+        mut mesh,
+        object,
+        slots,
+        skin,
+        mut remaining,
+        mut nodes,
+        mut eval_cage,
+    )
+    nodes.active.truncate(nodes.active.len() - 1u64)
+    result?
+    match eval_cage {
+        .Some(cage) => .Ok(cage)
+        .None => ba_core.bail("target modifier stack did not produce a polygon mesh")
+    }
+}
+
+pub fn target_mesh(
+    file: ba_blend.Blend,
+    object_old: u64,
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+) -> Result<ba_blend.Mesh, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    ba_core.ensure(!nodes.active.contains(object_old), "cyclic object info dependency")?
+    let cached = nodes.target_cache.get_cloned(object_old)
+    if cached is .Some(inner) {
+        match inner {
+            .Some(m) => return .Ok(m.clone())
+            .None => return ba_core.bail("cached unsupported target mesh")
+        }
+    }
+    let result = evb_target_mesh_run(file, object_old, mut remaining, mut nodes)
+    match result {
+        .Ok(mesh) => {
+            nodes.target_cache.insert(object_old, .Some(mesh.clone()))
+            .Ok(mesh)
+        }
+        .Err(err) => {
+            if !err.message.contains("cyclic object info dependency") {
+                nodes.target_cache.insert(object_old, .None)
+            }
+            .Err(err)
+        }
+    }
+}
+
+pub fn target_geometry(
+    file: ba_blend.Blend,
+    object_old: u64,
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+) -> Result<ba_scene_graph.Mesh, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    ba_core.ensure(!nodes.active.contains(object_old), "cyclic object info dependency")?
+    ba_core.ensure(file.libraries().len() == 0u64, "linked object info target")?
+    let found: Option<ba_blend.Object> = .None
+    let oi = 0u64
+    while oi < nodes.objects.len() {
+        if nodes.objects[oi].old == object_old {
+            found = .Some(nodes.objects[oi].clone())
+            break
+        }
+        oi += 1u64
+    }
+    let object = match found {
+        .Some(v) => v
+        .None => return ba_core.bail("missing object info target")
+    }
+    ba_core.ensure(object.ty == ba_blend.ObjectType.Mesh, "unsupported object info target type")?
+    let mesh = ba_core.lift_blend(file.mesh(object.data))?
+    let skin = nodes.skins.get_cloned(object_old)
+    let mesh_keyed = match file.get(mesh.old) {
+        .Some(v) => v.ptr("key") != 0u64
+        .None => false
+    }
+    if skin.is_none() && mesh_keyed {
+        let frame = ba_core.blend_bridge.nodes_mesh.saved_frame(file)?
+        mesh.positions = ba_core.blend_bridge.shapes.positions_for_object(
+            file,
+            object_old,
+            mesh,
+            frame,
+        )?
+        mesh.normals.clear()
+        mesh.custom_normals = .None
+    }
+    let slot_count = if object.material_slots.len() > 0u64 { object.material_slots.len() } else { 1u64 }
+    let slots = Vec.filled<[u8; 16]>(slot_count, [0u8; 16])
+    nodes.active.push(object_old)
+    let result = ba_core.blend_bridge.eval.lower_in(
+        file,
+        mut mesh,
+        object,
+        slots,
+        skin,
+        mut remaining,
+        mut nodes,
+    )
+    nodes.active.truncate(nodes.active.len() - 1u64)
+    return result
+}
+
+// Flush polygon operations only when the next stage needs a full Mesh
+// domain. The original cage stays borrowed; a failed stage discards the
+// whole replacement rather than publishing a partially evaluated stack.
+priv enum StepFlow {
+    Continue
+    Return(StackResult)
+}
+
+priv struct EvbState {
+    current: Option<ba_blend.Mesh> = .None
+    carry: Option<ba_core.blend_bridge.mesh_nodes.Geo> = .None
+    beveled: bool = false
+    masked_current: bool = false
+    ordered_current: bool = false
+    prev_deform_cos: Option<Vec<[f32; 3]>> = .None
+    face_strength: Option<Vec<i32>> = .None
+    stack: Vec<Step> = []
+    flushed_this_step: bool = false
+}
+
+priv fn evb_custom_zero_or_none(c: Option<ba_blend.CustomNormals>) -> bool {
+    match c {
+        .None => true
+        .Some(v) => match v {
+            .Encoded { domain: _, values } => {
+                let ok = true
+                let i = 0u64
+                while i < values.len() {
+                    let pair = values[i]
+                    if pair[0] != 0i16 || pair[1] != 0i16 {
+                        ok = false
+                        break
+                    }
+                    i += 1u64
+                }
+                ok
+            }
+            .Float { domain: _, values: _ } => false
+        }
+    }
+}
+
+priv fn evb_custom_not_float(c: Option<ba_blend.CustomNormals>) -> bool {
+    match c {
+        .Some(v) => match v {
+            .Float { domain: _, values: _ } => false
+            .Encoded { domain: _, values: _ } => true
+        }
+        .None => true
+    }
+}
+
+priv fn evb_custom_unsupported(c: Option<ba_blend.CustomNormals>) -> bool {
+    match c {
+        .None => false
+        .Some(v) => match v {
+            .Encoded { domain: _, values } => {
+                let zero = true
+                let i = 0u64
+                while i < values.len() {
+                    let pair = values[i]
+                    if pair[0] != 0i16 || pair[1] != 0i16 {
+                        zero = false
+                        break
+                    }
+                    i += 1u64
+                }
+                !zero
+            }
+            .Float { domain: _, values: _ } => true
+        }
+    }
+}
+
+priv fn evb_has_nonempty_weights(weights: Vec<Vec<(u32, f32)>>) -> bool {
+    let i = 0u64
+    while i < weights.len() {
+        if !weights[i].is_empty() {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn evb_range_vec(n: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(n)
+    let i = 0u64
+    while i < n {
+        out.push(i)
+        i += 1u64
+    }
+    return out
+}
+
+priv fn evb_vgroup_weight(
+    inp: ba_blend.Mesh,
+    grp: u64,
+    v: u64,
+    invert: bool,
+) -> f32 {
+    let raw = 0.0f32
+    if v < inp.weights.len() {
+        let list = inp.weights[v]
+        let i = 0u64
+        while i < list.len() {
+            let entry = list[i]
+            if entry.0.to_u64() == grp {
+                raw = entry.1
+                break
+            }
+            i += 1u64
+        }
+    }
+    if invert {
+        return 1.0f32 - raw
+    }
+    return raw
+}
+
+priv fn evb_is_deform_stage_kind(kind: str) -> bool {
+    return kind == "EDGE_SPLIT"
+        || kind == "SIMPLE_DEFORM"
+        || kind == "WAVE"
+        || kind == "CORRECTIVE_SMOOTH"
+        || kind == "CURVE"
+        || kind == "SMOOTH"
+        || kind == "LATTICE"
+        || kind == "MASK"
+        || kind == "WEIGHTED_NORMAL"
+        || kind == "SHRINKWRAP"
+        || kind == "DATA_TRANSFER"
+        || kind == "MESH_DEFORM"
+        || kind == "CAST"
+        || kind == "WARP"
+        || kind == "VERTEX_WEIGHT_MIX"
+        || kind == "WEIGHT_VG_MIX"
+}
+
+priv fn evb_exempt_custom(kind: str) -> bool {
+    return kind == "EDGE_SPLIT"
+        || kind == "WEIGHTED_NORMAL"
+        || kind == "DATA_TRANSFER"
+        || kind == "SUBSURF"
+        || kind == "MULTIRES"
+        || kind == "BOOLEAN"
+        || kind == "NODES"
+}
+
+priv fn evb_keep_loose_kind(kind: str) -> bool {
+    return kind == "NODES"
+        || kind == "MASK"
+        || kind == "ARMATURE"
+        || kind == "LATTICE"
+        || kind == "SMOOTH"
+        || kind == "CORRECTIVE_SMOOTH"
+        || kind == "MESH_DEFORM"
+        || kind == "SHRINKWRAP"
+        || kind == "DATA_TRANSFER"
+        || kind == "CAST"
+        || kind == "WARP"
+        || kind == "CURVE"
+        || kind == "VERTEX_WEIGHT_MIX"
+        || kind == "WEIGHT_VG_MIX"
+        || kind == "SIMPLE_DEFORM"
+}
+
+priv fn evb_any_single_subsurf(stack: [Step]) -> Option<ba_core.geonodes.Subsurf> {
+    if stack.len() != 1u64 {
+        return .None
+    }
+    match stack[0u64].clone() {
+        .Geometry(m, _) => match m {
+            .Subsurf(s) => .Some(s)
+            _ => .None
+        }
+        .Subdivision(m, _) => match m {
+            .Subsurf(s) => .Some(s)
+            _ => .None
+        }
+        .SubdivisionUv(m, _, _, _) => match m {
+            .Subsurf(s) => .Some(s)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn evb_stack_subsurf_step(step: Step) -> Option<ba_core.geonodes.Subsurf> {
+    match step {
+        .Subdivision(m, _) => match m {
+            .Subsurf(s) => .Some(s)
+            _ => .None
+        }
+        .SubdivisionUv(m, _, _, _) => match m {
+            .Subsurf(s) => .Some(s)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn evb_stack_single_subsurf(stack: [Step]) -> Option<ba_core.geonodes.Subsurf> {
+    if stack.len() != 1u64 {
+        return .None
+    }
+    return evb_stack_subsurf_step(stack[0u64])
+}
+
+priv fn evb_step_subsurf_like(step: Step) -> bool {
+    match step {
+        .Subdivision(_, _) => true
+        .SubdivisionUv(_, _, _, _) => true
+        .Geometry(m, _) => match m {
+            .Subsurf(_) => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn evb_stack_single_shell(stack: [Step]) -> bool {
+    if stack.len() != 1u64 {
+        return false
+    }
+    match stack[0u64].clone() {
+        .Shell { .. } => true
+        .QualityShell(_, _, _) => true
+        .Geometry(m, _) => match m {
+            .Solidify(_) => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn evb_stack_all_reflection(stack: [Step]) -> bool {
+    let i = 0u64
+    while i < stack.len() {
+        match stack[i] {
+            .Reflection(_, _, _) => {}
+            _ => return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn evb_generic_float_domain(
+    file: ba_blend.Blend,
+    mesh: ba_blend.Mesh,
+    name: str,
+    domain: ba_blend.MeshDomain,
+) -> Option<Vec<f32>> {
+    let result = ba_core.lift_blend(file.generic_attributes(mesh))
+    match result {
+        .Ok(pair) => {
+            let attrs = pair.0
+            let i = 0u64
+            while i < attrs.len() {
+                let a = attrs[i].clone()
+                if a.name == name && a.domain == domain {
+                    match a.values {
+                        .Float { values } => return .Some(values)
+                        _ => {}
+                    }
+                }
+                i += 1u64
+            }
+            .None
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn evb_generic_int_domain(
+    file: ba_blend.Blend,
+    mesh: ba_blend.Mesh,
+    name: str,
+    domain: ba_blend.MeshDomain,
+) -> Option<Vec<i32>> {
+    let result = ba_core.lift_blend(file.generic_attributes(mesh))
+    match result {
+        .Ok(pair) => {
+            let attrs = pair.0
+            let i = 0u64
+            while i < attrs.len() {
+                let a = attrs[i].clone()
+                if a.name == name && a.domain == domain {
+                    match a.values {
+                        .Int { values } => return .Some(values)
+                        _ => {}
+                    }
+                }
+                i += 1u64
+            }
+            .None
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn evb_edge_creases(file: ba_blend.Blend, mesh: ba_blend.Mesh) -> Vec<(u32, u32, f32)> {
+    let values: Vec<f32> = []
+    let attrs_res = ba_core.lift_blend(file.generic_attributes(mesh))
+    match attrs_res {
+        .Ok(pair) => {
+            let attrs = pair.0
+            let ai = 0u64
+            while ai < attrs.len() {
+                let attr = attrs[ai].clone()
+                if attr.name == "crease_edge" && attr.domain == ba_blend.MeshDomain.Edge {
+                    match attr.values {
+                        .Float { values: v } => {
+                            values = v
+                            break
+                        }
+                        _ => {}
+                    }
+                }
+                ai += 1u64
+            }
+        }
+        .Err(_) => return Vec.new<(u32, u32, f32)>()
+    }
+    let out = Vec.new<(u32, u32, f32)>()
+    let vertex_count = mesh.positions.len()
+    let n = std.num.min(mesh.edges.len(), values.len())
+    let i = 0u64
+    while i < n {
+        let edge = mesh.edges[i]
+        let crease = values[i]
+        let a = edge[0]
+        let b = edge[1]
+        if a < 0i32 || b < 0i32 || a == b
+            || !std.f32.is_finite(crease) || crease <= 0.0f32
+        {
+            i += 1u64
+            continue
+        }
+        let ua = a.to_u32()
+        let ub = b.to_u32()
+        if ua.to_u64() >= vertex_count || ub.to_u64() >= vertex_count {
+            i += 1u64
+            continue
+        }
+        let lo = if ua < ub { ua } else { ub }
+        let hi = if ua < ub { ub } else { ua }
+        out.push((lo, hi, std.f32.clamp(crease, 0.0f32, 1.0f32)))
+        i += 1u64
+    }
+    return out
+}
+
+// Solidify copies the edge attributes to both shells (edge_interp.copy in
+// MOD_solidify_extrude.cc); the rim edges are new. shell has the edges of
+// shell_order.restore: outer, inner, rim.
+priv fn evb_shell_sharp_edges(source: ba_blend.Mesh, mut shell: ba_blend.Mesh) {
+    let count = source.edges.len()
+    if source.sharp_edge.contains(true) {
+        let out = Vec.with_capacity<bool>(shell.edges.len())
+        let e = 0u64
+        while e < shell.edges.len() {
+            let keep = count > 0u64
+                && e < 2u64 * count
+                && source.sharp_edge.len() > 0u64
+                && (e % count) < source.sharp_edge.len()
+                && source.sharp_edge[e % count]
+            out.push(keep)
+            e += 1u64
+        }
+        shell.sharp_edge = out
+    }
+}
+
+// Solidify copies the face attributes to both shells and gives each rim face
+// those of the one face on its boundary edge; rim faces follow in edge order.
+priv fn evb_shell_selection(
+    source: ba_blend.Mesh,
+    shell: ba_blend.Mesh,
+    flags: [bool],
+) -> Option<Vec<bool>> {
+    let count = source.face_count()
+    if flags.len() != count {
+        return .None
+    }
+    let users = Vec.filled<(u32, u64)>(source.edges.len(), (0u32, 0u64))
+    let face = 0u64
+    while face < source.face_offsets.len() - 1u64 {
+        let start_raw = source.face_offsets[face]
+        let end_raw = source.face_offsets[face + 1u64]
+        if start_raw < 0i32 || end_raw < 0i32 || end_raw < start_raw {
+            return .None
+        }
+        let start = start_raw.to_u64()
+        let end = end_raw.to_u64()
+        if start > source.corner_edges.len() || end > source.corner_edges.len() {
+            return .None
+        }
+        let c = start
+        while c < end {
+            let edge = source.corner_edges[c]
+            if edge < 0i32 || edge.to_u64() >= users.len() {
+                return .None
+            }
+            let user = users[edge.to_u64()]
+            users[edge.to_u64()] = (std.u32.saturating_add(user.0, 1u32), face)
+            c += 1u64
+        }
+        face += 1u64
+    }
+    let out = Vec.with_capacity<bool>(2u64 * count + users.len())
+    let k = 0u64
+    while k < flags.len() {
+        out.push(flags[k])
+        k += 1u64
+    }
+    let k2 = 0u64
+    while k2 < flags.len() {
+        out.push(flags[k2])
+        k2 += 1u64
+    }
+    if shell.face_count() != 2u64 * count {
+        let ui = 0u64
+        while ui < users.len() {
+            let user = users[ui]
+            if user.0 == 1u32 {
+                if user.1 >= flags.len() {
+                    return .None
+                }
+                out.push(flags[user.1])
+            }
+            ui += 1u64
+        }
+    }
+    if out.len() == shell.face_count() {
+        return .Some(out)
+    }
+    return .None
+}
+
+// True when every corner's edge joins it to the next corner of its face and
+// no edge is loose: the cage evaluator can then replay the edge list.
+priv fn evb_edges_follow_faces(mesh: ba_blend.Mesh) -> bool {
+    if mesh.edges.len() > mesh.corner_verts.len() {
+        return false
+    }
+    if mesh.corner_edges.len() != mesh.corner_verts.len() {
+        return false
+    }
+    if mesh.face_offsets.len() == 0u64 {
+        return true
+    }
+    let fi = 0u64
+    while fi + 1u64 < mesh.face_offsets.len() {
+        let s_raw = mesh.face_offsets[fi]
+        let e_raw = mesh.face_offsets[fi + 1u64]
+        if s_raw < 0i32 || e_raw < 0i32 || e_raw < s_raw {
+            return false
+        }
+        let start = s_raw.to_u64()
+        let end = e_raw.to_u64()
+        if end > mesh.corner_verts.len() || end > mesh.corner_edges.len() {
+            return false
+        }
+        let n = end - start
+        let k = 0u64
+        while k < n {
+            let a = mesh.corner_verts[start + k]
+            let b = mesh.corner_verts[start + ((k + 1u64) % n)]
+            let edge = mesh.corner_edges[start + k]
+            if edge < 0i32 || edge.to_u64() >= mesh.edges.len() {
+                return false
+            }
+            let pair = mesh.edges[edge.to_u64()]
+            if !((pair[0] == a && pair[1] == b) || (pair[0] == b && pair[1] == a)) {
+                return false
+            }
+            k += 1u64
+        }
+        fi += 1u64
+    }
+    return true
+}
+
+// Evaluate pending steps one at a time, restoring after each the edge and
+// corner order that the cage evaluator does not carry, for a consumer that
+// depends on Blender's element order.
+priv fn evb_evaluate_ordered(
+    base: ba_blend.Mesh,
+    stack: [Step],
+    mut remaining: u64,
+    mut flags: Option<Vec<bool>>,
+) -> (Result<ba_blend.Mesh, ba_core.Error>, Option<Vec<bool>>) {
+    if stack.len() == 0u64 {
+        return (.Err(ba_core.err("empty modifier stack")), flags.clone())
+    }
+    let mesh: Option<ba_blend.Mesh> = .Some(base.clone())
+    let idx = 0u64
+    while idx < stack.len() {
+        let input_opt = std.mem.replace(mut mesh, Option<ba_blend.Mesh>.None)
+        let .Some(input) = input_opt else {
+            return (.Err(ba_core.err("empty modifier stack")), flags.clone())
+        }
+        let one = stack[idx..idx + 1u64]
+        let out_res = evaluate(input.clone(), one, mut remaining)
+        let output = match out_res {
+            .Ok(v) => v
+            .Err(e) => return (.Err(e), flags.clone())
+        }
+        let is_shell = false
+        let is_subsurf = false
+        let is_mirror_array = false
+        let sub_levels: u32 = 0u32
+        match stack[idx].clone() {
+            .Shell { .. } => { is_shell = true }
+            .QualityShell(_, _, _) => { is_shell = true }
+            .Geometry(m, _) => match m {
+                .Solidify(_) => { is_shell = true }
+                .Subsurf(s) => {
+                    is_subsurf = true
+                    sub_levels = s.levels
+                }
+                .Array(_) => { is_mirror_array = true }
+                _ => {}
+            }
+            .Subdivision(m, _) => match m {
+                .Subsurf(s) => {
+                    is_subsurf = true
+                    sub_levels = s.levels
+                }
+                _ => {}
+            }
+            .SubdivisionUv(m, _, _, _) => match m {
+                .Subsurf(s) => {
+                    is_subsurf = true
+                    sub_levels = s.levels
+                }
+                _ => {}
+            }
+            .Reflection(_, _, _) => { is_mirror_array = true }
+            _ => {}
+        }
+        if is_shell {
+            let restored = ba_core.blend_bridge.shell_order.restore(input, mut output)
+            if restored is .None {
+                return (.Err(ba_core.err("unordered solidify")), flags.clone())
+            }
+            evb_shell_sharp_edges(input, mut output)
+            if flags is .Some(old_flags) {
+                let sel = evb_shell_selection(input, output, old_flags)
+                if sel is .None {
+                    return (.Err(ba_core.err("unordered face selection")), flags.clone())
+                }
+                match sel {
+                    .Some(v) => { flags = .Some(v) }
+                    .None => {}
+                }
+            }
+        } else if is_subsurf {
+            let restored = ba_core.blend_bridge.subdiv_order.restore(input, sub_levels, mut output)
+            if restored is .None {
+                return (.Err(ba_core.err("unordered subsurf")), flags.clone())
+            }
+            if flags is .Some(old_flags) {
+                if sub_levels >= 64u32 {
+                    return (.Err(ba_core.err("subdivision too deep")), flags.clone())
+                }
+                let cells = 1u64 << sub_levels.to_u64()
+                let per_face = match ba_core.checked_mul_u64(cells, cells) {
+                    .Some(v) => v
+                    .None => return (.Err(ba_core.err("subdivision too deep")), flags.clone())
+                }
+                let total = match ba_core.checked_mul_u64(old_flags.len(), per_face) {
+                    .Some(v) => v
+                    .None => return (.Err(ba_core.err("unordered face selection")), flags.clone())
+                }
+                if total != output.face_count() {
+                    return (.Err(ba_core.err("unordered face selection")), flags.clone())
+                }
+                let expanded = Vec.with_capacity<bool>(output.face_count())
+                let fi = 0u64
+                while fi < old_flags.len() {
+                    let fv = old_flags[fi]
+                    let rp = 0u64
+                    while rp < per_face {
+                        expanded.push(fv)
+                        rp += 1u64
+                    }
+                    fi += 1u64
+                }
+                flags = .Some(expanded)
+            }
+        } else if is_mirror_array {
+            if flags is .Some(_) {
+                return (.Err(ba_core.err("unordered face selection")), flags.clone())
+            }
+            let sharp_ok = !input.sharp_edge.contains(true) || evb_edges_follow_faces(input)
+            if !sharp_ok {
+                return (.Err(ba_core.err("unordered sharp edges")), flags.clone())
+            }
+        } else {
+            if !(output.corner_verts == input.corner_verts && output.face_offsets == input.face_offsets) {
+                return (.Err(ba_core.err("unordered modifier step")), flags.clone())
+            }
+            output.edges = input.edges.clone()
+            output.corner_edges = input.corner_edges.clone()
+            output.sharp_edge = input.sharp_edge.clone()
+        }
+        if output.edges.is_empty() || output.corner_edges.len() != output.corner_verts.len() {
+            return (.Err(ba_core.err("unordered modifier step")), flags.clone())
+        }
+        mesh = .Some(output)
+        idx += 1u64
+    }
+    match mesh {
+        .Some(m) => (.Ok(m), flags.clone())
+        .None => (.Err(ba_core.err("empty modifier stack")), flags.clone())
+    }
+}
+
+pub fn lower_cage(
+    mesh: ba_blend.Mesh,
+    slots: [[u8; 16]],
+) -> Result<ba_scene_graph.Mesh, ba_core.Error> {
+    let output = ba_core.blend_bridge.geometry.lower(mesh, move slots.to_vec())?
+    ba_core.blend_bridge.cap_geometry.flat_caps(mesh, mut output)
+    .Ok(output)
+}
+
+priv fn evb_store_cage(mut evaluated: Option<ba_blend.Mesh>, mesh: ba_blend.Mesh) {
+    let cage = mesh.clone()
+    let _ = ba_core.blend_bridge.stack_geometry.edges(mut cage)
+    evaluated = .Some(cage)
+}
+
+priv fn evb_finish_with_cage(
+    mesh: ba_blend.Mesh,
+    stack: [Step],
+    slots: [[u8; 16]],
+    mut remaining: u64,
+    mut evaluated_cage: Option<ba_blend.Mesh>,
+) -> Result<ba_scene_graph.Mesh, ba_core.Error> {
+    if stack.is_empty() {
+        let cost = std.num.max(mesh.positions.len(), mesh.corner_verts.len())
+        charge(mut remaining, cost)?
+        evb_store_cage(mut evaluated_cage, mesh)
+        return lower_cage(mesh, slots)
+    }
+    let final_mesh = evaluate(mesh, stack, mut remaining)?
+    evb_store_cage(mut evaluated_cage, final_mesh)
+    let need_split = false
+    let last_idx = stack.len() - 1u64
+    match stack[last_idx] {
+        .Geometry(m, _) => match m {
+            .Bevel(_) => { need_split = true }
+            _ => {}
+        }
+        _ => {}
+    }
+    if need_split {
+        ba_core.blend_bridge.cap_geometry.split(mut final_mesh)
+    }
+    return ba_core.blend_bridge.geometry.lower_owned(mut final_mesh, move slots.to_vec())
+}
+
+priv fn evb_compact_polygon_domain(mut mesh: ba_blend.Mesh) -> Option<()> {
+    if mesh.corner_verts.is_empty() {
+        mesh.positions.clear()
+        mesh.weights.clear()
+        mesh.edges.clear()
+        mesh.sharp_edge.clear()
+        mesh.corner_edges.clear()
+        let fo = Vec.new<i32>()
+        fo.push(0i32)
+        mesh.face_offsets = fo
+        mesh.material_indices.clear()
+        mesh.sharp_face.clear()
+        mesh.uvs = Vec.new<[f32; 2]>()
+        mesh.uv_maps.clear()
+        mesh.float2_attributes.clear()
+        mesh.colors.clear()
+        mesh.normals.clear()
+        mesh.custom_normals = .None
+        return .Some(())
+    }
+    let used_v = Vec.filled<bool>(mesh.positions.len(), false)
+    let used_e = Vec.filled<bool>(mesh.edges.len(), false)
+    let ci = 0u64
+    while ci < mesh.corner_verts.len() {
+        let v = mesh.corner_verts[ci]
+        if v < 0i32 || v.to_u64() >= used_v.len() {
+            return .None
+        }
+        used_v[v.to_u64()] = true
+        ci += 1u64
+    }
+    let cei = 0u64
+    while cei < mesh.corner_edges.len() {
+        let e = mesh.corner_edges[cei]
+        if e < 0i32 || e.to_u64() >= used_e.len() {
+            return .None
+        }
+        used_e[e.to_u64()] = true
+        cei += 1u64
+    }
+    if !used_v.contains(false) && !used_e.contains(false) {
+        return .Some(())
+    }
+    let old_pos_count = mesh.positions.len()
+    let v_map = Vec.filled<i32>(mesh.positions.len(), -1i32)
+    let new_pos = Vec.new<[f32; 3]>()
+    let new_weights = Vec.new<Vec<(u32, f32)>>()
+    let kept_points = Vec.new<u64>()
+    let vi = 0u64
+    while vi < used_v.len() {
+        if used_v[vi] {
+            v_map[vi] = new_pos.len().to_i32()
+            new_pos.push(mesh.positions[vi])
+            if vi < mesh.weights.len() {
+                new_weights.push(mesh.weights[vi].clone())
+            }
+            kept_points.push(vi)
+        }
+        vi += 1u64
+    }
+    let e_map = Vec.filled<i32>(mesh.edges.len(), -1i32)
+    let new_edges = Vec.new<[i32; 2]>()
+    let new_sharp_edge = Vec.new<bool>()
+    let ei = 0u64
+    while ei < used_e.len() {
+        if used_e[ei] {
+            let pair = mesh.edges[ei]
+            let a = pair[0]
+            let b = pair[1]
+            if a < 0i32 || b < 0i32 {
+                return .None
+            }
+            if a.to_u64() >= v_map.len() || b.to_u64() >= v_map.len() {
+                return .None
+            }
+            let na = v_map[a.to_u64()]
+            let nb = v_map[b.to_u64()]
+            if na < 0i32 || nb < 0i32 {
+                return .None
+            }
+            e_map[ei] = new_edges.len().to_i32()
+            new_edges.push([na, nb])
+            let sharp = if ei < mesh.sharp_edge.len() { mesh.sharp_edge[ei] } else { false }
+            new_sharp_edge.push(sharp)
+        }
+        ei += 1u64
+    }
+    let cvi = 0u64
+    while cvi < mesh.corner_verts.len() {
+        let old = mesh.corner_verts[cvi]
+        if old < 0i32 || old.to_u64() >= v_map.len() {
+            return .None
+        }
+        let nv = v_map[old.to_u64()]
+        if nv < 0i32 {
+            return .None
+        }
+        mesh.corner_verts[cvi] = nv
+        cvi += 1u64
+    }
+    let cei2 = 0u64
+    while cei2 < mesh.corner_edges.len() {
+        let old = mesh.corner_edges[cei2]
+        if old < 0i32 || old.to_u64() >= e_map.len() {
+            return .None
+        }
+        let ne = e_map[old.to_u64()]
+        if ne < 0i32 {
+            return .None
+        }
+        mesh.corner_edges[cei2] = ne
+        cei2 += 1u64
+    }
+    let ai = 0u64
+    while ai < mesh.float2_attributes.len() {
+        let attr_domain = mesh.float2_attributes[ai].domain
+        let attr_len = mesh.float2_attributes[ai].values.len()
+        if attr_domain == ba_blend.MeshDomain.Point && attr_len == old_pos_count {
+            let nv = Vec.with_capacity<[f32; 2]>(kept_points.len())
+            let ki = 0u64
+            while ki < kept_points.len() {
+                nv.push(mesh.float2_attributes[ai].values[kept_points[ki]])
+                ki += 1u64
+            }
+            mesh.float2_attributes[ai].values = nv
+        }
+        ai += 1u64
+    }
+    let col = 0u64
+    while col < mesh.colors.len() {
+        let col_domain = mesh.colors[col].domain
+        let col_len = mesh.colors[col].values.len()
+        if col_domain == ba_blend.MeshDomain.Point && col_len == old_pos_count {
+            let nv = Vec.with_capacity<[f32; 4]>(kept_points.len())
+            let ki = 0u64
+            while ki < kept_points.len() {
+                nv.push(mesh.colors[col].values[kept_points[ki]])
+                ki += 1u64
+            }
+            mesh.colors[col].values = nv
+        }
+        col += 1u64
+    }
+    mesh.positions = new_pos
+    mesh.weights = new_weights
+    mesh.edges = new_edges
+    mesh.sharp_edge = new_sharp_edge
+    mesh.normals.clear()
+    mesh.custom_normals = .None
+    .Some(())
+}
+
+priv fn evb_all_steps_subsurf_like(stack: [Step]) -> bool {
+    let i = 0u64
+    while i < stack.len() {
+        if !evb_step_subsurf_like(stack[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+pub fn evaluate(
+    mesh: ba_blend.Mesh,
+    stack: [Step],
+    mut remaining: u64,
+) -> Result<ba_blend.Mesh, ba_core.Error> {
+    if mesh.corner_verts.is_empty()
+        && (mesh.positions.is_empty() || evb_all_steps_subsurf_like(stack))
+    {
+        let out = ba_blend.Mesh.empty()
+        out.old = mesh.old
+        let fo = Vec.new<i32>()
+        fo.push(0i32)
+        out.face_offsets = fo
+        return .Ok(out)
+    }
+    ba_core.ensure(!mesh.corner_verts.is_empty(), "empty modifier cage")?
+    if stack.len() == 1u64 {
+        match stack[0u64].clone() {
+            .Profile { op, options, angle, weights, outer_arc, material } => {
+                if angle is .Some(angle_val) && weights is .None
+                    && std.u64.saturating_mul(mesh.corner_verts.len(), 16u64) <= remaining
+                {
+                    let grid_opt = ba_core.blend_bridge.grid_bevel.apply_with_options(
+                        mesh,
+                        op.width,
+                        op.segments.to_u64(),
+                        angle_val,
+                        options,
+                    )
+                    if grid_opt is .Some(grid) {
+                        let cost = std.u64.saturating_mul(mesh.corner_verts.len(), 16u64)
+                        charge(mut remaining, cost)?
+                        if material is .Some(slot) {
+                            let gi = mesh.face_count()
+                            while gi < grid.material_indices.len() {
+                                grid.material_indices[gi] = slot
+                                gi += 1u64
+                            }
+                        }
+                        let outgoing = evb_range_vec(mesh.corner_verts.len())
+                        let sharp_res = ba_core.blend_bridge.arc_geometry.restore_sharp(
+                            mesh,
+                            mut grid,
+                            outgoing.view_of(),
+                        )
+                        if sharp_res is .None {
+                            return ba_core.bail("invalid bevel edges")
+                        }
+                        return .Ok(grid)
+                    }
+                    if outer_arc && op.segments == 3u32
+                        && std.u64.saturating_mul(mesh.corner_verts.len(), 24u64) <= remaining
+                    {
+                        let cost = std.u64.saturating_mul(mesh.corner_verts.len(), 24u64)
+                        charge(mut remaining, cost)?
+                        let arc_opt = ba_core.blend_bridge.arc_geometry.apply(
+                            mesh,
+                            op.width,
+                            angle_val,
+                            options,
+                            material,
+                        )
+                        match arc_opt {
+                            .Some(v) => return .Ok(v)
+                            .None => return ba_core.bail("unsupported outer arc fan")
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if stack.len() == 1u64 {
+        match stack[0u64].clone() {
+            .Geometry(m, angle) => match m {
+                .Bevel(bevel) => {
+                    if angle is .Some(angle_val)
+                        && bevel.mode == ba_core.geonodes.BevelMode.Edges
+                        && bevel.segments >= 2u32 && bevel.segments <= 3u32
+                        && std.u64.saturating_mul(mesh.corner_verts.len(), 16u64) <= remaining
+                    {
+                        let grid_opt = ba_core.blend_bridge.grid_bevel.apply(
+                            mesh,
+                            bevel.width,
+                            bevel.segments.to_u64(),
+                            angle_val,
+                        )
+                        if grid_opt is .Some(grid) {
+                            let cost = std.u64.saturating_mul(mesh.corner_verts.len(), 16u64)
+                            charge(mut remaining, cost)?
+                            let outgoing = evb_range_vec(mesh.corner_verts.len())
+                            let sharp_res = ba_core.blend_bridge.arc_geometry.restore_sharp(
+                                mesh,
+                                mut grid,
+                                outgoing.view_of(),
+                            )
+                            if sharp_res is .None {
+                                return ba_core.bail("invalid bevel edges")
+                            }
+                            return .Ok(grid)
+                        }
+                    }
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    let evaluated = eva_polygon_mesh(mesh, stack, mut remaining)?
+    let single_sub = evb_any_single_subsurf(stack)
+    if single_sub is .Some(s) && s.levels == 1u32 {
+        let scratch = ba_core.blend_bridge.subdivision.LimitTangentScratch.new()
+        ba_core.blend_bridge.subdivision.restore_order(mesh, mut evaluated, mut scratch)
+    }
+    .Ok(evaluated)
+}
+
+priv fn evb_has_color_name(colors: [ba_blend.ColorAttribute], name: str) -> bool {
+    let i = 0u64
+    while i < colors.len() {
+        if colors[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+pub fn run_stack(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    source: ba_blend.Mesh,
+    active: Vec<ba_blend.ModifierSummary>,
+    slots: [[u8; 16]],
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+    stop: Option<u64>,
+    mut evaluated_cage: Option<ba_blend.Mesh>,
+    mut warnings: Vec<str>,
+    partial_on_unsupported: bool,
+) -> Result<StackResult, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let has_nodes = false
+    let has_bevel = false
+    let ai = 0u64
+    while ai < active.len() {
+        if active[ai].kind == "NODES" {
+            has_nodes = true
+        }
+        if active[ai].kind == "BEVEL" {
+            has_bevel = true
+        }
+        ai += 1u64
+    }
+    let enriched_source: Option<ba_blend.Mesh> = .None
+    if has_nodes && !has_bevel && source.old != 0u64 && !evb_has_ba_point_color(source.colors) {
+        let attrs_res = ba_core.lift_blend(file.generic_attributes(source))
+        if attrs_res is .Ok(pair) {
+            let gattrs = pair.0
+            let extra_cols = Vec.new<ba_blend.ColorAttribute>()
+            let gi = 0u64
+            while gi < gattrs.len() {
+                let ga = gattrs[gi].clone()
+                gi += 1u64
+                if ga.name.starts_with(".") || ga.domain != ba_blend.MeshDomain.Point {
+                    continue
+                }
+                match ga.values {
+                    .Float { values: f } => {
+                        if f.len() == source.positions.len() {
+                            let vals = Vec.with_capacity<[f32; 4]>(f.len())
+                            let fi = 0u64
+                            while fi < f.len() {
+                                let v = f[fi]
+                                vals.push([v, 0.0f32, 0.0f32, 1.0f32])
+                                fi += 1u64
+                            }
+                            let pf_name = ".ba_pf.${ga.name}"
+                            extra_cols.push(ba_blend.ColorAttribute {
+                                name: pf_name
+                                domain: ba_blend.MeshDomain.Point
+                                values: vals
+                            })
+                            if !evb_has_color_name(source.colors, ga.name) {
+                                let vals2 = Vec.with_capacity<[f32; 4]>(f.len())
+                                let fi2 = 0u64
+                                while fi2 < f.len() {
+                                    let v = f[fi2]
+                                    vals2.push([v, v, v, 1.0f32])
+                                    fi2 += 1u64
+                                }
+                                extra_cols.push(ba_blend.ColorAttribute {
+                                    name: ga.name.clone()
+                                    domain: ba_blend.MeshDomain.Point
+                                    values: vals2
+                                })
+                            }
+                        }
+                    }
+                    .Vector { values: v } => {
+                        if v.len() == source.positions.len() {
+                            let vals = Vec.with_capacity<[f32; 4]>(v.len())
+                            let vi = 0u64
+                            while vi < v.len() {
+                                let p = v[vi]
+                                vals.push([p[0], p[1], p[2], 1.0f32])
+                                vi += 1u64
+                            }
+                            let pv_name = ".ba_pv.${ga.name}"
+                            extra_cols.push(ba_blend.ColorAttribute {
+                                name: pv_name
+                                domain: ba_blend.MeshDomain.Point
+                                values: vals
+                            })
+                            if !evb_has_color_name(source.colors, ga.name) {
+                                let vals2 = Vec.with_capacity<[f32; 4]>(v.len())
+                                let vi2 = 0u64
+                                while vi2 < v.len() {
+                                    let p = v[vi2]
+                                    vals2.push([p[0], p[1], p[2], 1.0f32])
+                                    vi2 += 1u64
+                                }
+                                extra_cols.push(ba_blend.ColorAttribute {
+                                    name: ga.name.clone()
+                                    domain: ba_blend.MeshDomain.Point
+                                    values: vals2
+                                })
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !extra_cols.is_empty() {
+                let cloned = source.clone()
+                let ei = 0u64
+                while ei < extra_cols.len() {
+                    cloned.colors.push(extra_cols[ei].clone())
+                    ei += 1u64
+                }
+                enriched_source = .Some(cloned)
+            }
+        }
+    }
+    let src = source.clone()
+    if enriched_source is .Some(m) {
+        src = m
+    }
+    let st = EvbState {}
+    let own_slots: Option<u64> = .None
+    match file.get(object.old) {
+        .Some(value) => {
+            let tc = value.int("totcol")
+            if tc >= 0i64 {
+                let count = tc.to_u64()
+                if count <= object.material_slots.len() {
+                    own_slots = .Some(count)
+                }
+            }
+        }
+        .None => {}
+    }
+    let last_bevel: Option<u64> = .None
+    let bi = 0u64
+    while bi < active.len() {
+        if active[bi].kind == "BEVEL" {
+            last_bevel = .Some(bi)
+        }
+        bi += 1u64
+    }
+    let idx = 0u64
+    while idx < active.len() {
+        let m = active[idx].clone()
+        if stop is .Some(stop_old) && stop_old == m.old {
+            let mesh = if st.stack.is_empty() {
+                let cur = std.Option.take(mut st.current)
+                match cur {
+                    .Some(v) => v
+                    .None => src.clone()
+                }
+            } else {
+                let base = match st.current {
+                    .Some(c) => c.clone()
+                    .None => src.clone()
+                }
+                evaluate(base, st.stack, mut remaining)?
+            }
+            return .Ok(StackResult.Mesh(mesh))
+        }
+        let saved_carry: Option<ba_core.blend_bridge.mesh_nodes.Geo> = if partial_on_unsupported { st.carry.clone() } else { .None }
+        let saved_beveled = st.beveled
+        let saved_masked = st.masked_current
+        let saved_ordered = st.ordered_current
+        let saved_prev_deform: Option<Vec<[f32; 3]>> = if partial_on_unsupported { st.prev_deform_cos.clone() } else { .None }
+        let saved_face_strength: Option<Vec<i32>> = if partial_on_unsupported { st.face_strength.clone() } else { .None }
+        let prior_stack_len = st.stack.len()
+        st.flushed_this_step = false
+        let step_result = evb_step(
+            file,
+            object,
+            src,
+            active,
+            idx,
+            m,
+            slots,
+            mut remaining,
+            mut nodes,
+            mut st,
+            last_bevel,
+            own_slots,
+            mut evaluated_cage,
+            partial_on_unsupported,
+            mut warnings,
+        )
+        match step_result {
+            .Ok(StepFlow.Continue) => {}
+            .Ok(StepFlow.Return(result)) => return .Ok(result)
+            .Err(err) => {
+                if !partial_on_unsupported {
+                    return .Err(err)
+                }
+                st.carry = saved_carry
+                st.beveled = saved_beveled
+                st.masked_current = saved_masked
+                st.ordered_current = saved_ordered
+                st.prev_deform_cos = saved_prev_deform
+                st.face_strength = saved_face_strength
+                if st.flushed_this_step {
+                    st.stack.clear()
+                } else {
+                    st.stack.truncate(prior_stack_len)
+                    if !st.stack.is_empty() {
+                        let base = match st.current {
+                            .Some(c) => c.clone()
+                            .None => src.clone()
+                        }
+                        let flushed = evaluate(base, st.stack, mut remaining)?
+                        st.current = .Some(flushed)
+                        st.stack.clear()
+                    }
+                }
+                warnings.push("Object '${object.name}': unsupported modifier '${m.name}' (${m.kind}): ${err.message}")
+            }
+        }
+        idx += 1u64
+    }
+    if st.stack.is_empty() {
+        let cur = std.Option.take(mut st.current)
+        if cur is .Some(mesh) {
+            evb_store_cage(mut evaluated_cage, mesh)
+            return .Ok(StackResult.Render(lower_cage(mesh, slots)?))
+        }
+    }
+    let base = match st.current {
+        .Some(c) => c
+        .None => src
+    }
+    return .Ok(StackResult.Render(evb_finish_with_cage(
+        base,
+        st.stack,
+        slots,
+        mut remaining,
+        mut evaluated_cage,
+    )?))
+}
+
+priv fn evb_has_ba_point_color(colors: Vec<ba_blend.ColorAttribute>) -> bool {
+    let i = 0u64
+    while i < colors.len() {
+        if colors[i].name.starts_with(".ba_p") {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn evb_step(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    src: ba_blend.Mesh,
+    active: Vec<ba_blend.ModifierSummary>,
+    index: u64,
+    m: ba_blend.ModifierSummary,
+    slots: [[u8; 16]],
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+    mut st: EvbState,
+    last_bevel: Option<u64>,
+    own_slots: Option<u64>,
+    mut evaluated_cage: Option<ba_blend.Mesh>,
+    partial_on_unsupported: bool,
+    mut warnings: Vec<str>,
+) -> Result<StepFlow, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let raw_opt = file.get(m.old)
+    let carried = std.mem.take(mut st.carry)
+    let after_bevel = st.beveled
+    st.beveled = false
+    let after_mask = st.masked_current
+    st.masked_current = false
+    let after_ordered = st.ordered_current
+    st.ordered_current = false
+    let prev_cos: Option<Vec<[f32; 3]>> = if m.kind == "ARMATURE" {
+        std.mem.take(mut st.prev_deform_cos)
+    } else {
+        st.prev_deform_cos = .None
+        .None
+    }
+    if m.kind == "BEVEL" {
+        if raw_opt is .Some(raw) {
+            if own_slots is .Some(own) {
+                let decoded = ba_core.blend_bridge.bm_bevel.Params.decode_with_extra(raw, own)
+                if decoded is .Some(dec) {
+                    let (params, extra) = dec
+                    let authored_shape_ok = match st.current {
+                        .Some(c) => c.edges.len() == src.edges.len() && c.positions.len() == src.positions.len()
+                        .None => true
+                    }
+                    if params.limit != ba_core.blend_bridge.bm_bevel.Limit.Weight
+                        || extra.use_vgroup
+                        || (st.stack.is_empty() && authored_shape_ok)
+                    {
+                        let from_authored = st.current is .None
+                        let select_present = true
+                        let select_flags: Option<Vec<bool>> = .None
+                        if from_authored {
+                            match ba_core.lift_blend(file.selected_faces(src)) {
+                                .Ok(opt) => match opt {
+                                    .Some(flags) => {
+                                        if flags.contains(false) {
+                                            select_flags = .Some(flags)
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                .Err(_) => {
+                                    select_present = false
+                                    select_flags = .None
+                                }
+                            }
+                        }
+                        let generated: Option<ba_blend.Mesh> = .None
+                        if from_authored && !st.stack.is_empty() {
+                            if src.uv_maps.len() <= 1u64
+                                && src.float2_attributes.len() == src.uv_maps.len()
+                                && src.colors.is_empty()
+                                && src.custom_normals is .None
+                                && select_present
+                            {
+                                let gen_res = evb_evaluate_ordered(
+                                    src,
+                                    st.stack,
+                                    mut remaining,
+                                    mut select_flags,
+                                )
+                                select_flags = gen_res.1
+                                match gen_res.0 {
+                                    .Ok(g) => { generated = .Some(g) }
+                                    .Err(_) => {}
+                                }
+                            }
+                            if generated is .None
+                                && (extra.harden_normals
+                                    || extra.affect_vertices
+                                    || extra.use_vgroup
+                                    || extra.face_str_mode != 0u8
+                                    || params.miter_outer != ba_core.blend_bridge.bm_bevel.Miter.Sharp
+                                    || params.miter_inner != ba_core.blend_bridge.bm_bevel.Miter.Sharp)
+                            {
+                                let ev_res = evaluate(src, st.stack, mut remaining)
+                                if ev_res is .Ok(flushed) {
+                                    let edge_res = ba_core.blend_bridge.stack_geometry.edges(mut flushed)
+                                    if edge_res is .Ok(_) {
+                                        select_present = true
+                                        select_flags = .None
+                                        generated = .Some(flushed)
+                                    }
+                                }
+                            }
+                        }
+                        if !from_authored {
+                            if !st.stack.is_empty() {
+                                if st.current is .Some(cur) {
+                                    let ev_res = evaluate(cur, st.stack, mut remaining)
+                                    if ev_res is .Ok(flushed) {
+                                        let edge_res = ba_core.blend_bridge.stack_geometry.edges(mut flushed)
+                                        if edge_res is .Ok(_) {
+                                            generated = .Some(flushed)
+                                        }
+                                    }
+                                }
+                            } else if st.current is .Some(_) {
+                                let cur_opt = std.Option.take(mut st.current)
+                                match cur_opt {
+                                    .Some(cur) => {
+                                        if cur.corner_edges.len() != cur.corner_verts.len() {
+                                            let _ = ba_core.blend_bridge.stack_geometry.edges(mut cur)
+                                        }
+                                        st.current = .Some(cur)
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        let input: Option<ba_blend.Mesh> = .None
+                        if !st.stack.is_empty() {
+                            if generated is .Some(g) {
+                                input = .Some(g.clone())
+                            }
+                        } else if st.current is .Some(cur) {
+                            input = .Some(cur.clone())
+                        } else {
+                            input = .Some(src.clone())
+                        }
+                        let weights_f: Option<Option<Vec<f32>>> = .None
+                        if extra.use_vgroup {
+                            if input is .Some(inp) {
+                                let grp: Option<u64> = .None
+                                if !(extra.vgroup_name.is_empty() || inp.weights.len() != inp.positions.len()) {
+                                    let gi = 0u64
+                                    while gi < inp.vertex_groups.len() {
+                                        if inp.vertex_groups[gi] == extra.vgroup_name {
+                                            grp = .Some(gi)
+                                            break
+                                        }
+                                        gi += 1u64
+                                    }
+                                }
+                                if grp is .Some(g) {
+                                    if extra.affect_vertices {
+                                        let vals = Vec.with_capacity<f32>(inp.positions.len())
+                                        let vi = 0u64
+                                        while vi < inp.positions.len() {
+                                            let w = evb_vgroup_weight(inp, g, vi, extra.invert_vgroup)
+                                            vals.push(if w >= 0.5f32 { w } else { 0.0f32 })
+                                            vi += 1u64
+                                        }
+                                        extra.vert_weights = .Some(vals)
+                                        weights_f = .Some(.None)
+                                    } else {
+                                        let vals = Vec.with_capacity<f32>(inp.edges.len())
+                                        let ei = 0u64
+                                        while ei < inp.edges.len() {
+                                            let pair = inp.edges[ei]
+                                            let wa = evb_vgroup_weight(inp, g, pair[0].to_u64(), extra.invert_vgroup)
+                                            let wb = evb_vgroup_weight(inp, g, pair[1].to_u64(), extra.invert_vgroup)
+                                            vals.push(if wa >= 0.5f32 && wb >= 0.5f32 { 1.0f32 } else { 0.0f32 })
+                                            ei += 1u64
+                                        }
+                                        weights_f = .Some(.Some(vals))
+                                    }
+                                } else {
+                                    params.limit = ba_core.blend_bridge.bm_bevel.Limit.None
+                                    weights_f = .Some(.None)
+                                }
+                            }
+                        } else if params.limit == ba_core.blend_bridge.bm_bevel.Limit.Weight {
+                            if extra.affect_vertices {
+                                let n = raw.string("vertex_weight_name")
+                                let attr_name = if n.is_empty() { "bevel_weight_vert" } else { n }
+                                let vw = evb_generic_float_domain(
+                                    file,
+                                    src,
+                                    attr_name,
+                                    ba_blend.MeshDomain.Point,
+                                )
+                                extra.vert_weights = vw
+                                weights_f = .Some(.None)
+                            } else {
+                                match ba_core.lift_blend(file.bevel_weights(src, raw.string("edge_weight_name"))) {
+                                    .Ok(v) => { weights_f = .Some(v) }
+                                    .Err(_) => { weights_f = .None }
+                                }
+                            }
+                        } else {
+                            weights_f = .Some(.None)
+                        }
+                        let replaced = extra.harden_normals
+                            || (index + 1u64 < active.len() && evb_next_replaces_normals(active[index + 1u64]))
+                        let allow_current = from_authored
+                            || extra.harden_normals
+                            || extra.affect_vertices
+                            || extra.use_vgroup
+                            || extra.face_str_mode != 0u8
+                            || params.miter_outer != ba_core.blend_bridge.bm_bevel.Miter.Sharp
+                            || params.miter_inner != ba_core.blend_bridge.bm_bevel.Miter.Sharp
+                            || params.limit == ba_core.blend_bridge.bm_bevel.Limit.Weight
+                        if allow_current && select_present {
+                            if weights_f is .Some(weights_inner) {
+                                if input is .Some(input_val) {
+                                    let cn_ok = replaced || evb_custom_zero_or_none(input_val.custom_normals)
+                                    let stack_cn_ok = st.stack.is_empty()
+                                        || extra.harden_normals
+                                        || evb_custom_not_float(input_val.custom_normals)
+                                    if cn_ok && stack_cn_ok
+                                        && input_val.corner_edges.len() == input_val.corner_verts.len()
+                                    {
+                                        let max_len = std.num.max(input_val.corner_verts.len(), input_val.positions.len())
+                                        let cost = std.u64.saturating_mul(max_len, 4u64 * (1u64 + params.seg))
+                                        let paid = match charge(mut remaining, cost) {
+                                            .Ok(_) => true
+                                            .Err(_) => false
+                                        }
+                                        if paid {
+                                            let weights_flat: Option<Vec<f32>> = match weights_inner {
+                                                .Some(wv) => .Some(wv)
+                                                .None => .None
+                                            }
+                                            let applied = evb_apply_bevel_slices(
+                                                input_val,
+                                                params,
+                                                extra,
+                                                weights_flat,
+                                                select_flags,
+                                                st.face_strength,
+                                                cost,
+                                                mut remaining,
+                                            )
+                                            if applied is .Some(pair) {
+                                                let (out_mesh, out_strength) = pair
+                                                st.face_strength = out_strength
+                                                st.current = .Some(out_mesh)
+                                                st.beveled = from_authored && st.stack.is_empty()
+                                                st.stack.clear()
+                                                st.flushed_this_step = true
+                                                return .Ok(StepFlow.Continue)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if st.stack.is_empty() && !evb_exempt_custom(m.kind) {
+        let base_cur = match st.current {
+            .Some(c) => c.clone()
+            .None => src.clone()
+        }
+        if evb_custom_unsupported(base_cur.custom_normals) {
+            if partial_on_unsupported {
+                warnings.push("Object '${object.name}': modifier '${m.name}' (${m.kind}) dropped custom split normals (unsupported custom-normal propagation)")
+                let cur_opt = std.Option.take(mut st.current)
+                match cur_opt {
+                    .Some(cur) => {
+                        cur.custom_normals = .None
+                        st.current = .Some(cur)
+                    }
+                    .None => {
+                        let dropped = src.clone()
+                        dropped.custom_normals = .None
+                        st.current = .Some(dropped)
+                    }
+                }
+            } else {
+                return ba_core.bail("unsupported custom-normal propagation")
+            }
+        }
+    }
+    if evb_is_deform_stage_kind(m.kind) {
+        if !st.stack.is_empty() {
+            let single_sub = evb_stack_single_subsurf(st.stack)
+            let subsurf_ord = (st.current is .None || after_ordered)
+                && st.stack.len() == 1u64
+                && evb_sub_ordered_ok(single_sub)
+            let base = match st.current {
+                .Some(c) => c.clone()
+                .None => src.clone()
+            }
+            st.current = .Some(evaluate(base, st.stack, mut remaining)?)
+            st.stack.clear()
+            st.flushed_this_step = true
+            after_ordered = subsurf_ord
+        }
+        if m.kind == "MASK" && st.current is .Some(_) {
+            let cur_opt = std.Option.take(mut st.current)
+            match cur_opt {
+                .Some(cur) => {
+                    let res = ba_core.blend_bridge.stack_geometry.edges(mut cur)
+                    st.current = .Some(cur)
+                    res?
+                }
+                .None => {}
+            }
+        }
+        if (m.kind == "EDGE_SPLIT" || m.kind == "WEIGHTED_NORMAL") && st.current is .Some(_) {
+            let raw = match file.get(m.old) {
+                .Some(v) => v
+                .None => return ba_core.bail("missing modifier settings")
+            }
+            let keep_sharp = if m.kind == "EDGE_SPLIT" {
+                raw.int("flags") & 4i64 != 0i64
+            } else {
+                raw.int("flag") & 1i64 != 0i64
+            }
+            let gen_opt = std.Option.take(mut st.current)
+            match gen_opt {
+                .Some(generated) => {
+                    let sharp_ok = !keep_sharp
+                        || !src.sharp_edge.contains(true)
+                        || !generated.sharp_edge.is_empty()
+                    if !sharp_ok {
+                        st.current = .Some(generated)
+                        return ba_core.bail("missing generated sharp edges")
+                    }
+                    let needs_edges = m.kind == "EDGE_SPLIT"
+                        || keep_sharp
+                        || !raw.string("defgrp_name").is_empty()
+                    if needs_edges {
+                        let edge_res = ba_core.blend_bridge.stack_geometry.edges(mut generated)
+                        if edge_res is .Err(e) {
+                            st.current = .Some(generated)
+                            return .Err(e)
+                        }
+                    }
+                    st.current = .Some(generated)
+                }
+                .None => {}
+            }
+        }
+        let mesh = match st.current {
+            .Some(c) => c.clone()
+            .None => src.clone()
+        }
+        let mesh_cost = std.num.max(mesh.corner_verts.len(), mesh.positions.len())
+        charge(mut remaining, mesh_cost)?
+        let deformed: Option<ba_blend.Mesh> = .None
+        if m.kind == "CORRECTIVE_SMOOTH" {
+            let output = if partial_on_unsupported {
+                match st.current { .Some(c) => c.clone(), .None => src.clone() }
+            } else {
+                let cur = std.Option.take(mut st.current)
+                match cur { .Some(c) => c, .None => src.clone() }
+            }
+            let raw = match file.get(m.old) {
+                .Some(v) => v
+                .None => return ba_core.bail("missing corrective smooth")
+            }
+            ba_core.blend_bridge.stack_geometry.corrective(
+                file,
+                object,
+                raw,
+                mut output,
+                mut remaining,
+            )?
+            deformed = .Some(output)
+        } else if m.kind == "MASK" {
+            let mask_ok = !(st.current is .Some(_)) || !mesh.weights.is_empty()
+            ba_core.ensure(mask_ok, "missing generated mask weights")?
+            let raw = match file.get(m.old) {
+                .Some(v) => v
+                .None => return ba_core.bail("missing mask")
+            }
+            let masked_opt = ba_core.blend_bridge.mask_geometry.apply(raw, mesh)
+            let masked = match masked_opt {
+                .Some(v) => v
+                .None => return ba_core.bail("unsupported mask")
+            }
+            let keep_loose = if index + 1u64 < active.len() {
+                evb_keep_loose_kind(active[index + 1u64].kind)
+            } else {
+                true
+            }
+            if !keep_loose {
+                let comp = evb_compact_polygon_domain(mut masked)
+                if comp is .None {
+                    return ba_core.bail("invalid mask polygon compaction")
+                }
+            }
+            st.masked_current = true
+            deformed = .Some(masked)
+        } else if m.kind == "CURVE" {
+            deformed = ba_core.blend_bridge.curve_geometry.apply(file, object, m.old, mesh)
+        } else if m.kind == "SMOOTH" {
+            let raw = match file.get(m.old) {
+                .Some(v) => v
+                .None => return ba_core.bail("missing smooth")
+            }
+            deformed = ba_core.blend_bridge.smooth_modifier.apply(raw, object, file, mesh)
+        } else if m.kind == "LATTICE" {
+            deformed = ba_core.blend_bridge.lattice_geometry.apply_in_stack(file, object, m.old, mesh, nodes)
+        } else if m.kind == "SHRINKWRAP" {
+            deformed = ba_core.blend_bridge.shrinkwrap_geometry.apply(file, object, m.old, mesh, mut remaining, mut nodes)
+        } else if m.kind == "DATA_TRANSFER" {
+            deformed = ba_core.blend_bridge.data_transfer.apply(file, object, m.old, mesh, mut remaining, mut nodes)
+        } else if m.kind == "MESH_DEFORM" {
+            let saved_prev = mesh.positions.clone()
+            let res = ba_core.blend_bridge.meshdeform_geometry.apply(file, object, m.old, mesh, mut remaining, mut nodes)
+            if res is .Some(_) {
+                st.prev_deform_cos = .Some(saved_prev)
+            }
+            deformed = res
+        } else if m.kind == "CAST" {
+            deformed = ba_core.blend_bridge.cast_geometry.apply(file, object, m.old, mesh, nodes)
+        } else if m.kind == "WARP" {
+            deformed = ba_core.blend_bridge.warp_geometry.apply(file, object, m.old, mesh, nodes)
+        } else if m.kind == "VERTEX_WEIGHT_MIX" || m.kind == "WEIGHT_VG_MIX" {
+            deformed = ba_core.blend_bridge.weight_mix_geometry.apply(file, m.old, mesh)
+        } else if m.kind == "WEIGHTED_NORMAL" {
+            let raw_wn = match file.get(m.old) {
+                .Some(v) => v
+                .None => return ba_core.bail("missing weighted normal")
+            }
+            let output = if partial_on_unsupported {
+                match st.current { .Some(c) => c.clone(), .None => src.clone() }
+            } else {
+                let cur = std.Option.take(mut st.current)
+                match cur { .Some(c) => c, .None => src.clone() }
+            }
+            let authored_strength: Option<Vec<i32>> = .None
+            if raw_wn.int("flag") & 4i64 != 0i64
+                && evb_strength_len_differs(st.face_strength, output.face_count())
+                && output.face_count() == src.face_count()
+            {
+                authored_strength = evb_generic_int_domain(
+                    file,
+                    src,
+                    ba_core.blend_bridge.weighted_geometry.FACE_STRENGTH_ATTR,
+                    ba_blend.MeshDomain.Face,
+                )
+            }
+            let fs_match: Option<Vec<i32>> = .None
+            if st.face_strength is .Some(fs) {
+                if fs.len() == output.face_count() {
+                    fs_match = .Some(fs.clone())
+                }
+            }
+            let wn_res = evb_apply_weighted_strength(
+                raw_wn,
+                mut output,
+                fs_match,
+                authored_strength,
+            )
+            if wn_res is .Some(_) {
+                deformed = .Some(output)
+            }
+        } else if m.kind == "WAVE" {
+            deformed = ba_core.blend_bridge.deform.apply_wave(file, m.old, mesh, object.old, nodes)
+        } else {
+            deformed = ba_core.blend_bridge.deform.apply(file, m.old, mesh)
+        }
+        let deformed_mesh = match deformed {
+            .Some(v) => v
+            .None => return ba_core.bail("unsupported deformation")
+        }
+        st.current = .Some(deformed_mesh)
+        if m.kind != "EDGE_SPLIT" {
+            st.ordered_current = after_ordered || st.masked_current || index == 0u64
+            if m.kind != "MASK" && m.kind != "DATA_TRANSFER" {
+                match carried {
+                    .Some(g) => {
+                        match st.current {
+                            .Some(cur) => {
+                                if g.positions.len() == cur.positions.len() {
+                                    g.positions = cur.positions.clone()
+                                    st.carry = .Some(g)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        return .Ok(StepFlow.Continue)
+    }
+    if m.kind == "MULTIRES" {
+        ba_core.ensure(st.stack.is_empty(), "multires requires original topology")?
+        let mesh = match st.current {
+            .Some(c) => c.clone()
+            .None => src.clone()
+        }
+        ba_core.ensure(
+            mesh.corner_verts == src.corner_verts
+                && mesh.face_offsets == src.face_offsets
+                && mesh.positions.len() == src.positions.len(),
+            "missing multires grid provenance",
+        )?
+        let decoded = ba_core.blend_bridge.multires_geometry.Multires.decode(file, src, m)?
+        let stage = match decoded {
+            .Some(v) => v
+            .None => return ba_core.bail("invalid multires modifier")
+        }
+        let cap_opt = ba_core.blend_bridge.simplify_subdiv_cap(file)
+        if cap_opt is .Some(cap) {
+            stage.settings.render_level = std.num.min(stage.settings.render_level, cap)
+            stage.settings.level = std.num.min(stage.settings.level, cap)
+        }
+        let render = file.evaluation is ba_blend.InstanceMode.Render
+        if stage.level(render) == 0u32 {
+            return .Ok(StepFlow.Continue)
+        }
+        let output = stage.evaluate(mesh, render, mut remaining)?
+        if index + 1u64 >= active.len() {
+            evb_store_cage(mut evaluated_cage, output)
+            let lowered = ba_core.blend_bridge.geometry.lower_owned(mut output, move slots.to_vec())?
+            return .Ok(StepFlow.Return(StackResult.Render(lowered)))
+        }
+        st.current = .Some(output)
+        return .Ok(StepFlow.Continue)
+    }
+    if m.kind == "SKIN" {
+        let levels: u32 = 0u32
+        let simple = true
+        if st.stack.is_empty() {
+            levels = 0u32
+            simple = true
+        } else {
+            let single_sub = evb_stack_single_subsurf(st.stack)
+            if single_sub is .Some(s) {
+                levels = s.levels
+                simple = s.simple
+            } else {
+                return ba_core.bail("unsupported pre-skin stack")
+            }
+        }
+        let raw = match file.get(m.old) {
+            .Some(v) => v
+            .None => return ba_core.bail("missing skin")
+        }
+        let base = match st.current {
+            .Some(c) => c.clone()
+            .None => src.clone()
+        }
+        let applied = ba_core.blend_bridge.skin_geometry.apply(
+            file,
+            raw,
+            base,
+            levels,
+            simple,
+            mut remaining,
+        )
+        let skinned = match applied {
+            .Some(v) => v
+            .None => return ba_core.bail("unsupported skin graph")
+        }
+        st.current = .Some(skinned)
+        st.stack.clear()
+        st.flushed_this_step = true
+        return .Ok(StepFlow.Continue)
+    }
+    if m.kind == "ARMATURE" {
+        let was_ordered = st.stack.is_empty() && (st.current is .None || after_ordered)
+        let mesh = if st.stack.is_empty() {
+            if partial_on_unsupported {
+                match st.current { .Some(c) => c.clone(), .None => src.clone() }
+            } else {
+                let cur = std.Option.take(mut st.current)
+                match cur { .Some(c) => c, .None => src.clone() }
+            }
+        } else {
+            let base = match st.current {
+                .Some(c) => c.clone()
+                .None => src.clone()
+            }
+            let evaluated = evaluate(base, st.stack, mut remaining)?
+            st.stack.clear()
+            st.flushed_this_step = true
+            if partial_on_unsupported {
+                st.current = .Some(evaluated.clone())
+                evaluated
+            } else {
+                evaluated
+            }
+        }
+        let arm_cost = std.num.max(mesh.corner_verts.len(), mesh.positions.len())
+        charge(mut remaining, arm_cost)?
+        ba_core.ensure(
+            mesh.weights.len() == mesh.positions.len(),
+            "missing generated armature weights",
+        )?
+        let skin_cost = ba_core.blend_bridge.rigs.generated_skin_cost(file, object)?
+        charge(mut remaining, skin_cost)?
+        let saved_prev = mesh.positions.clone()
+        let new_positions = match prev_cos {
+            .Some(pv) => ba_core.blend_bridge.rigs.skin_generated(
+                file, object, m, mesh, .Some(pv[..]), nodes,
+            )?
+            .None => ba_core.blend_bridge.rigs.skin_generated(
+                file, object, m, mesh, .None, nodes,
+            )?
+        }
+        mesh.positions = new_positions
+        st.prev_deform_cos = .Some(saved_prev)
+        mesh.normals.clear()
+        st.ordered_current = was_ordered
+        match carried {
+            .Some(g) => {
+                if g.positions.len() == mesh.positions.len() {
+                    g.positions = mesh.positions.clone()
+                    st.carry = .Some(g)
+                }
+            }
+            .None => {}
+        }
+        st.current = .Some(mesh)
+        return .Ok(StepFlow.Continue)
+    }
+    if m.kind == "NODES" {
+        let angle_opt = ba_core.blend_bridge.smooth_geometry.decode(file, m.old)
+        if angle_opt is .Some(angle) {
+            let mesh = if st.stack.is_empty() {
+                if partial_on_unsupported {
+                    match st.current { .Some(c) => c.clone(), .None => src.clone() }
+                } else {
+                    let cur = std.Option.take(mut st.current)
+                    match cur { .Some(c) => c, .None => src.clone() }
+                }
+            } else {
+                let base = match st.current {
+                    .Some(c) => c.clone()
+                    .None => src.clone()
+                }
+                let evaluated = evaluate(base, st.stack, mut remaining)?
+                st.stack.clear()
+                st.flushed_this_step = true
+                if partial_on_unsupported {
+                    st.current = .Some(evaluated.clone())
+                    evaluated
+                } else {
+                    evaluated
+                }
+            }
+            let smooth_cost = std.num.max(mesh.corner_verts.len(), mesh.positions.len())
+            charge(mut remaining, smooth_cost)?
+            ba_core.blend_bridge.smooth_geometry.apply(mut mesh, angle)?
+            st.current = .Some(mesh)
+            return .Ok(StepFlow.Continue)
+        }
+    }
+    if m.kind == "NODES" {
+        if !st.stack.is_empty() {
+            let single_sub = evb_stack_single_subsurf(st.stack)
+            let subsurf_ord = (st.current is .None || after_ordered)
+                && st.stack.len() == 1u64
+                && evb_sub_ordered_ok(single_sub)
+            let base = match st.current {
+                .Some(c) => c.clone()
+                .None => src.clone()
+            }
+            st.current = .Some(evaluate(base, st.stack, mut remaining)?)
+            st.stack.clear()
+            st.flushed_this_step = true
+            after_ordered = subsurf_ord
+        }
+        if st.current is .Some(_) {
+            let cur_opt = std.Option.take(mut st.current)
+            match cur_opt {
+                .Some(cur) => {
+                    let res = ba_core.blend_bridge.stack_geometry.edges(mut cur)
+                    st.current = .Some(cur)
+                    res?
+                }
+                .None => {}
+            }
+        }
+        let ordered = st.current is .None
+            || after_ordered
+            || (after_bevel && src.custom_normals is .None)
+            || after_mask
+        let mesh = match st.current {
+            .Some(c) => c.clone()
+            .None => src.clone()
+        }
+        let unweighted = carried is .None
+            && evb_has_nonempty_weights(src.weights)
+            && mesh.weights.len() != mesh.positions.len()
+        let last_bevel_ok = match last_bevel {
+            .Some(b) => b < index
+            .None => true
+        }
+        let trusted = (carried is .Some(_) || ordered) && last_bevel_ok
+        if !unweighted && trusted {
+            let stored: Option<ba_blend.Mesh> = if st.current is .Some(_) {
+                .Some(src.clone())
+            } else {
+                .None
+            }
+            let input = match carried {
+                .Some(geo) => ba_core.blend_bridge.nodes_mesh.Input.Geo(move geo)
+                .None => ba_core.blend_bridge.nodes_mesh.Input.Mesh(mesh.clone(), stored)
+            }
+            let ctx: Option<ba_core.blend_bridge.nodes_mesh.NodesContext> = .Some(nodes.clone())
+            let eval_opt = ba_core.blend_bridge.nodes_mesh.evaluate(
+                file,
+                m.old,
+                input,
+                mut remaining,
+                ctx,
+                object.old,
+            )
+            if eval_opt is .Some(res) {
+                match res {
+                    .Ok(geo) => {
+                        let lower_res = ba_core.blend_bridge.nodes_mesh.lower(file, geo, object, mesh)
+                        if lower_res is .Ok(generated) {
+                            st.current = .Some(generated)
+                            st.ordered_current = true
+                            st.carry = .Some(geo)
+                            return .Ok(StepFlow.Continue)
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+        let surf_opt = ba_core.blend_bridge.surface_geometry.evaluate(
+            file,
+            object,
+            m.old,
+            mesh,
+            mut remaining,
+        )
+        if surf_opt is .Some(generated) {
+            st.current = .Some(generated)
+            return .Ok(StepFlow.Continue)
+        }
+        let ng_opt = ba_core.blend_bridge.nodes_geometry.evaluate(
+            file,
+            object,
+            m.old,
+            mesh,
+            mut remaining,
+        )
+        if ng_opt is .Some(res) {
+            match res {
+                .Ok(generated) => {
+                    st.current = .Some(generated)
+                    return .Ok(StepFlow.Continue)
+                }
+                .Err(e) => return .Err(e)
+            }
+        }
+        ba_core.ensure(
+            index == 0u64 && index + 1u64 >= active.len(),
+            "unsupported geometry nodes stack",
+        )?
+        let curve_opt = ba_core.blend_bridge.node_curve.evaluate(file, m.old, mut remaining)
+        let pair = match curve_opt {
+            .Some(v) => v
+            .None => return ba_core.bail("unsupported geometry nodes")
+        }
+        let (generated, material) = pair
+        let slot: Option<u64> = .None
+        let si = 0u64
+        while si < object.material_slots.len() {
+            if object.material_slots[si].material == material {
+                slot = .Some(si)
+                break
+            }
+            si += 1u64
+        }
+        let slot_idx = match slot {
+            .Some(v) => v
+            .None => return ba_core.bail("missing generated material")
+        }
+        generated.material_indices = Vec.filled<i32>(generated.face_count(), slot_idx.to_i32())
+        st.current = .Some(generated)
+        return .Ok(StepFlow.Continue)
+    }
+    if (m.kind == "SUBSURF" || m.kind == "MIRROR") && evb_stack_single_shell(st.stack) {
+        let mesh = match st.current {
+            .Some(c) => c.clone()
+            .None => src.clone()
+        }
+        let shell = evaluate(mesh, st.stack, mut remaining)?
+        let restored = ba_core.blend_bridge.shell_order.restore(mesh, mut shell)
+        if restored is .Some(_) && m.kind == "MIRROR" {
+            evb_shell_sharp_edges(mesh, mut shell)
+        }
+        st.current = .Some(shell)
+        st.stack.clear()
+        st.flushed_this_step = true
+    }
+    if (m.kind == "SUBSURF" || m.kind == "SOLIDIFY")
+        && !st.stack.is_empty()
+        && evb_stack_all_reflection(st.stack)
+    {
+        let base = match st.current {
+            .Some(c) => c.clone()
+            .None => src.clone()
+        }
+        st.current = .Some(evaluate(base, st.stack, mut remaining)?)
+        st.stack.clear()
+        st.flushed_this_step = true
+    }
+    if m.kind == "ARRAY" && !st.stack.is_empty() {
+        let fit = match file.get(m.old) {
+            .Some(v) => v.ty == "ArrayModifierData" && v.int("fit_type") != 0i64
+            .None => false
+        }
+        if fit {
+            let base = match st.current {
+                .Some(c) => c.clone()
+                .None => src.clone()
+            }
+            st.current = .Some(evaluate(base, st.stack, mut remaining)?)
+            st.stack.clear()
+            st.flushed_this_step = true
+        }
+    }
+    let mesh = match st.current {
+        .Some(c) => c.clone()
+        .None => src.clone()
+    }
+    if m.kind == "TRIANGULATE" {
+        let v = match file.get(m.old) {
+            .Some(x) => x
+            .None => return ba_core.bail("missing triangulate")
+        }
+        ba_core.ensure(v.int("flag") & 2i64 == 0i64, "keep custom normals")?
+        let min_raw = v.int("min_vertices")
+        let min_vertices = if min_raw > 4i64 { min_raw.to_u64() } else { 4u64 }
+        st.stack.push(Step.Triangulate {
+            min: min_vertices
+            quad: v.int("quad_method")
+            ngon: v.int("ngon_method")
+        })
+        return .Ok(StepFlow.Continue)
+    }
+    if m.kind == "BOOLEAN" {
+        let pushed_self = !nodes.active.contains(object.old)
+        if pushed_self {
+            nodes.active.push(object.old)
+        }
+        let ctx: Option<ba_core.blend_bridge.nodes_mesh.NodesContext> = .Some(nodes.clone())
+        let decoded = ba_core.blend_bridge.boolean.decode_with_nodes(
+            file,
+            object,
+            m,
+            mut remaining,
+            ctx,
+        )
+        if pushed_self {
+            nodes.active.truncate(nodes.active.len() - 1u64)
+        }
+        let operand = match decoded {
+            .Ok(v) => v
+            .Err(e) => return .Err(ba_core.ctx(e, "boolean modifier decode failed"))
+        }
+        if st.current is .Some(_) {
+            let cur_opt = std.Option.take(mut st.current)
+            match cur_opt {
+                .Some(cur) => {
+                    cur.custom_normals = .None
+                    st.current = .Some(cur)
+                }
+                .None => {}
+            }
+        }
+        st.stack.push(Step.Boolean(operand))
+        return .Ok(StepFlow.Continue)
+    }
+    if m.kind == "DISPLACE" {
+        let settings_opt = ba_core.blend_bridge.noise_geometry.decode(file, object, m.old)
+        if settings_opt is .Some(settings) {
+            st.stack.push(Step.VectorNoise(settings))
+            return .Ok(StepFlow.Continue)
+        }
+    }
+    if m.kind == "DISPLACE" {
+        let c_opt = ba_core.blend_bridge.clouds.decode(file, m)
+        if c_opt is .Some(settings) {
+            st.stack.push(Step.Clouds(settings))
+            return .Ok(StepFlow.Continue)
+        }
+    }
+    if m.kind == "DISPLACE" {
+        let decoded = ba_core.blend_bridge.modifiers.decode_checked(file, object, mesh, m)
+        if decoded is .Err(reason) {
+            if !st.stack.is_empty() {
+                let base = match st.current {
+                    .Some(c) => c.clone()
+                    .None => src.clone()
+                }
+                st.current = .Some(evaluate(base, st.stack, mut remaining)?)
+                st.stack.clear()
+                st.flushed_this_step = true
+            }
+            let cur_mesh = match st.current {
+                .Some(c) => c.clone()
+                .None => src.clone()
+            }
+            let disp_cost = std.num.max(cur_mesh.corner_verts.len(), cur_mesh.positions.len())
+            charge(mut remaining, disp_cost)?
+            let displaced_opt = ba_core.blend_bridge.displace_image.apply(file, m.old, cur_mesh)
+            if displaced_opt is .Some(displaced) {
+                st.current = .Some(displaced)
+                return .Ok(StepFlow.Continue)
+            }
+            if partial_on_unsupported {
+                return .Err(ba_core.err(reason))
+            }
+            return ba_core.bail("unsupported image displace")
+        }
+    }
+    let op = match ba_core.blend_bridge.modifiers.decode_checked(file, object, mesh, m) {
+        .Ok(v) => v
+        .Err(reason) => {
+            let err = ba_core.err(reason)
+            if partial_on_unsupported {
+                return .Err(err)
+            }
+            return .Err(ba_core.ctx(err, "unsupported modifier"))
+        }
+    }
+    let raw = match file.get(m.old) {
+        .Some(v) => v
+        .None => return ba_core.bail("missing modifier")
+    }
+    let handled_op = false
+    match op.clone() {
+        .Mirror(mirror) => {
+            handled_op = true
+            let pair = if raw.ptr("mirror_ob") == 0u64 {
+                (math.Mat4.IDENTITY, math.Mat4.IDENTITY)
+            } else {
+                let owner_opt = file.object_world(object.old)
+                let owner_arr = match owner_opt {
+                    .Some(v) => v
+                    .None => return ba_core.bail("unsupported mirror owner")
+                }
+                let ref_opt = file.object_world(raw.ptr("mirror_ob"))
+                let ref_arr = match ref_opt {
+                    .Some(v) => v
+                    .None => return ba_core.bail("unsupported mirror parent")
+                }
+                (ba_core.mat4_from_cols_arr(owner_arr), ba_core.mat4_from_cols_arr(ref_arr))
+            }
+            let owner_mat = pair.0
+            let ref_mat = pair.1
+            let axis = 0u64
+            while axis < 3u64 {
+                if mirror.axes[axis] {
+                    let mopt = ba_core.blend_bridge.modifier_geometry.mirror_axis_matrix(owner_mat, ref_mat, axis)
+                    let matrix = match mopt {
+                        .Some(v) => v
+                        .None => return ba_core.bail("invalid reflection")
+                    }
+                    st.stack.push(Step.Reflection(
+                        matrix,
+                        mirror.merge,
+                        raw.int("use_correct_order_on_merge") != 0i64,
+                    ))
+                }
+                axis += 1u64
+            }
+        }
+        .Solidify(shell) => {
+            let fl = raw.int("flag")
+            if fl & 4i64 != 0i64 {
+                handled_op = true
+                st.stack.push(Step.QualityShell(
+                    shell,
+                    fl & 2i64 != 0i64,
+                    fl & 32i64 != 0i64,
+                ))
+            } else if fl & (2i64 | 32i64) != 0i64 {
+                handled_op = true
+                st.stack.push(Step.Shell {
+                    op: shell
+                    even: fl & 2i64 != 0i64
+                    flip: fl & 32i64 != 0i64
+                })
+            }
+        }
+        _ => {}
+    }
+    if !handled_op {
+        let angle: Option<f32> = if m.kind == "BEVEL" && raw.int("lim_flags") & 8i64 != 0i64 {
+            .Some(raw.float("bevel_angle"))
+        } else {
+            .None
+        }
+        match op.clone() {
+            .Bevel(bevel) => {
+                let profile_cond = raw.float("profile") != 0.5f32
+                    || raw.int("flags") & (1i64 << 13i64) != 0i64
+                    || raw.int("lim_flags") == 16i64
+                    || raw.int("mat") >= 0i64
+                    || raw.int("miter_outer") != 0i64
+                if profile_cond {
+                    ba_core.ensure(
+                        bevel.mode == ba_core.geonodes.BevelMode.Edges
+                            && raw.int("flags") & (1i64 << 15i64) == 0i64,
+                        "unsupported vertex or hardened bevel profile",
+                    )?
+                    if !st.stack.is_empty() {
+                        let base = match st.current {
+                            .Some(c) => c.clone()
+                            .None => src.clone()
+                        }
+                        st.current = .Some(evaluate(base, st.stack, mut remaining)?)
+                        st.stack.clear()
+                        st.flushed_this_step = true
+                    }
+                    let weights: Option<Vec<(u32, u32, f32)>> = .None
+                    if raw.int("lim_flags") == 16i64 {
+                        ba_core.ensure(st.current is .None, "missing authored weights")?
+                        let values_opt = ba_core.lift_blend(
+                            file.bevel_weights(src, raw.string("edge_weight_name")),
+                        )?
+                        let values = match values_opt {
+                            .Some(v) => v
+                            .None => return ba_core.bail("missing bevel weights")
+                        }
+                        let n = std.num.min(src.edges.len(), values.len())
+                        let vals = Vec.with_capacity<(u32, u32, f32)>(n)
+                        let wi = 0u64
+                        while wi < n {
+                            let pair = src.edges[wi]
+                            vals.push((pair[0].to_u32(), pair[1].to_u32(), values[wi]))
+                            wi += 1u64
+                        }
+                        weights = .Some(vals)
+                    }
+                    if st.current is .Some(_) {
+                        let cur_opt = std.Option.take(mut st.current)
+                        match cur_opt {
+                            .Some(cur) => {
+                                let res = ba_core.blend_bridge.stack_geometry.edges(mut cur)
+                                st.current = .Some(cur)
+                                res?
+                            }
+                            .None => {}
+                        }
+                    }
+                    let options = ba_core.blend_bridge.bevel_geometry.BevelGeometryOptions {
+                        profile: raw.float("profile")
+                        clamp_overlap: raw.int("flags") & (1i64 << 13i64) == 0i64
+                    }
+                    let material: Option<i32> = .None
+                    let mat_raw = raw.int("mat")
+                    if mat_raw >= 0i64 && !slots.is_empty() {
+                        let last = slots.len().to_i64() - 1i64
+                        material = .Some(std.num.min(mat_raw, last).to_i32())
+                    }
+                    st.stack.push(Step.Profile {
+                        op: bevel
+                        options: options
+                        angle: angle
+                        weights: weights
+                        outer_arc: raw.int("miter_outer") == 2i64
+                        material: material
+                    })
+                    if index + 1u64 < active.len() {
+                        let base = match st.current {
+                            .Some(c) => c.clone()
+                            .None => src.clone()
+                        }
+                        st.current = .Some(evaluate(base, st.stack, mut remaining)?)
+                        st.stack.clear()
+                        st.flushed_this_step = true
+                    }
+                    return .Ok(StepFlow.Continue)
+                }
+                if raw.int("flags") & (1i64 << 15i64) != 0i64 {
+                    if !st.stack.is_empty() {
+                        let base = match st.current {
+                            .Some(c) => c.clone()
+                            .None => src.clone()
+                        }
+                        st.current = .Some(evaluate(base, st.stack, mut remaining)?)
+                        st.stack.clear()
+                        st.flushed_this_step = true
+                    }
+                    let base = match st.current {
+                        .Some(c) => c.clone()
+                        .None => src.clone()
+                    }
+                    let one = Vec.new<Step>()
+                    one.push(Step.Geometry(op.clone(), angle))
+                    let output = evaluate(base.clone(), one, mut remaining)?
+                    ba_core.blend_bridge.stack_geometry.harden(base, mut output, bevel.segments.to_u64())?
+                    st.current = .Some(output)
+                    return .Ok(StepFlow.Continue)
+                }
+                st.stack.push(Step.Geometry(op, angle))
+            }
+            .Subsurf(s) => {
+                if s.levels == 0u32 {
+                    return .Ok(StepFlow.Continue)
+                }
+                let quality: i64 = match raw.field("quality") {
+                    .Some(v) => v.int("")
+                    .None => {
+                        let rl = raw.int("renderLevels")
+                        if rl < 3i64 { rl } else { 3i64 }
+                    }
+                }
+                let uv_smooth: u8 = match raw.field("uv_smooth") {
+                    .Some(v) => {
+                        let x = v.int("")
+                        std.num.clamp(x, 0i64, 5i64).to_u8()
+                    }
+                    .None => if raw.int("flags") & (1i64 << 3i64) != 0i64 { 1u8 } else { 0u8 }
+                }
+                let creases: Vec<(u32, u32, f32)> = []
+                if !s.simple && raw.int("flags") & (1i64 << 4i64) != 0i64 {
+                    let pos_match = match st.current {
+                        .Some(c) => c.positions.len() == src.positions.len()
+                        .None => true
+                    }
+                    if pos_match {
+                        creases = evb_edge_creases(file, src)
+                    }
+                }
+                let qclamped = std.num.clamp(quality, 1i64, 10i64).to_u32()
+                st.stack.push(Step.SubdivisionUv(op.clone(), qclamped, uv_smooth, creases))
+                st.ordered_current = after_ordered
+                if st.stack.len() == 1u64 && index + 1u64 < active.len() {
+                    let next_kind = active[index + 1u64].kind
+                    if next_kind == "MIRROR" || next_kind == "SOLIDIFY" || next_kind == "DISPLACE" {
+                        let base = match st.current {
+                            .Some(c) => c.clone()
+                            .None => src.clone()
+                        }
+                        st.current = .Some(evaluate(base, st.stack, mut remaining)?)
+                        st.stack.clear()
+                        st.flushed_this_step = true
+                    }
+                }
+            }
+            _ => {
+                st.stack.push(Step.Geometry(op, angle))
+            }
+        }
+    }
+    return .Ok(StepFlow.Continue)
+}
+
+priv fn evb_sub_ordered_ok(s: Option<ba_core.geonodes.Subsurf>) -> bool {
+    match s {
+        .Some(sub) => !sub.simple && sub.levels >= 1u32 && sub.levels <= 6u32
+        .None => false
+    }
+}
+
+priv fn evb_next_replaces_normals(next: ba_blend.ModifierSummary) -> bool {
+    if next.kind == "WEIGHTED_NORMAL" {
+        return true
+    }
+    if next.kind == "SUBSURF" {
+        match next.render_levels {
+            .Some(l) => return l > 0u32
+            .None => return false
+        }
+    }
+    return false
+}
+
+priv fn evb_strength_len_differs(opt: Option<Vec<i32>>, n: u64) -> bool {
+    match opt {
+        .Some(s) => s.len() != n
+        .None => true
+    }
+}
+
+priv fn evb_apply_bevel_slices(
+    input: ba_blend.Mesh,
+    params: ba_core.blend_bridge.bm_bevel.Params,
+    extra: ba_core.blend_bridge.bm_bevel.ExtraParams,
+    weights: Option<Vec<f32>>,
+    selected: Option<Vec<bool>>,
+    strength: Option<Vec<i32>>,
+    paid: u64,
+    mut remaining: u64,
+) -> Option<(ba_blend.Mesh, Option<Vec<i32>>)> {
+    match weights {
+        .Some(wv) => match selected {
+            .Some(sv) => match strength {
+                .Some(tv) => ba_core.blend_bridge.bevel_construct.apply_with_extra_and_strength(
+                    input, params, extra, .Some(wv[..]), .Some(sv[..]), .Some(tv[..]), paid, mut remaining,
+                ),
+                .None => ba_core.blend_bridge.bevel_construct.apply_with_extra_and_strength(
+                    input, params, extra, .Some(wv[..]), .Some(sv[..]), .None, paid, mut remaining,
+                ),
+            },
+            .None => match strength {
+                .Some(tv) => ba_core.blend_bridge.bevel_construct.apply_with_extra_and_strength(
+                    input, params, extra, .Some(wv[..]), .None, .Some(tv[..]), paid, mut remaining,
+                ),
+                .None => ba_core.blend_bridge.bevel_construct.apply_with_extra_and_strength(
+                    input, params, extra, .Some(wv[..]), .None, .None, paid, mut remaining,
+                ),
+            },
+        },
+        .None => match selected {
+            .Some(sv) => match strength {
+                .Some(tv) => ba_core.blend_bridge.bevel_construct.apply_with_extra_and_strength(
+                    input, params, extra, .None, .Some(sv[..]), .Some(tv[..]), paid, mut remaining,
+                ),
+                .None => ba_core.blend_bridge.bevel_construct.apply_with_extra_and_strength(
+                    input, params, extra, .None, .Some(sv[..]), .None, paid, mut remaining,
+                ),
+            },
+            .None => match strength {
+                .Some(tv) => ba_core.blend_bridge.bevel_construct.apply_with_extra_and_strength(
+                    input, params, extra, .None, .None, .Some(tv[..]), paid, mut remaining,
+                ),
+                .None => ba_core.blend_bridge.bevel_construct.apply_with_extra_and_strength(
+                    input, params, extra, .None, .None, .None, paid, mut remaining,
+                ),
+            },
+        },
+    }
+}
+
+priv fn evb_apply_weighted_strength(
+    raw: ba_blend.Value,
+    mut output: ba_blend.Mesh,
+    face_strength: Option<Vec<i32>>,
+    authored: Option<Vec<i32>>,
+) -> Option<()> {
+    match face_strength {
+        .Some(fs) => ba_core.blend_bridge.weighted_geometry.apply_with_strength(
+            raw, mut output, .Some(fs[..]),
+        ),
+        .None => match authored {
+            .Some(a) => ba_core.blend_bridge.weighted_geometry.apply_with_strength(
+                raw, mut output, .Some(a[..]),
+            ),
+            .None => ba_core.blend_bridge.weighted_geometry.apply_with_strength(
+                raw, mut output, .None,
+            ),
+        },
+    }
+}
+
+

@@ -1,0 +1,633 @@
+namespace ba_rigid_gpu
+
+// Shared shader-builder primitives for the rigid solver kernels. Values are
+// recorded into the active graphics.shaders ComputeRecord; the load/store
+// helpers mirror crates/ba-rigid-gpu/src/layout.wgsl word for word.
+
+@derive(Copy)
+priv struct S3 {
+    priv x: graphics.shaders.Scalar
+    priv y: graphics.shaders.Scalar
+    priv z: graphics.shaders.Scalar
+}
+
+@derive(Copy)
+priv struct S4 {
+    priv x: graphics.shaders.Scalar
+    priv y: graphics.shaders.Scalar
+    priv z: graphics.shaders.Scalar
+    priv w: graphics.shaders.Scalar
+}
+
+priv struct SBody {
+    priv p: S3
+    priv q: S4
+    priv idx: graphics.shaders.Uint
+}
+
+priv struct SContact {
+    priv n: S3
+    priv depth: graphics.shaders.Scalar
+    priv pt: S3
+}
+
+priv struct STri {
+    priv a: S3
+    priv b: S3
+    priv c: S3
+}
+
+priv struct SInfo {
+    priv dim: S4
+    priv mat: S4
+    priv i0: S4
+    priv i1: S4
+    priv i2: S4
+    priv gx: graphics.shaders.Uint
+    priv gy: graphics.shaders.Uint
+    priv gz: graphics.shaders.Uint
+    priv gw: graphics.shaders.Uint
+}
+
+priv struct SState {
+    priv p: S4
+    priv q: S4
+    priv v: S4
+    priv w: S4
+}
+
+@derive(Copy)
+priv struct L3 {
+    priv x: graphics.shaders.LocalF32
+    priv y: graphics.shaders.LocalF32
+    priv z: graphics.shaders.LocalF32
+}
+
+@derive(Copy)
+priv struct L4 {
+    priv x: graphics.shaders.LocalF32
+    priv y: graphics.shaders.LocalF32
+    priv z: graphics.shaders.LocalF32
+    priv w: graphics.shaders.LocalF32
+}
+
+priv struct LContact {
+    priv n: L3
+    priv depth: graphics.shaders.LocalF32
+    priv pt: L3
+}
+
+@derive(Copy)
+priv struct LA3 {
+    priv x: graphics.shaders.LocalArrayF32
+    priv y: graphics.shaders.LocalArrayF32
+    priv z: graphics.shaders.LocalArrayF32
+}
+
+// ---------------------------------------------------------------------------
+// Local variable wrappers
+// ---------------------------------------------------------------------------
+
+priv fn l3_new(v: S3) -> L3 needs { graphics.shaders.ComputeBuild } {
+    L3 {
+        x: graphics.shaders.local_f32(v.x),
+        y: graphics.shaders.local_f32(v.y),
+        z: graphics.shaders.local_f32(v.z),
+    }
+}
+
+priv fn l3_get(l: L3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 {
+        x: graphics.shaders.LocalF32.get(l.x),
+        y: graphics.shaders.LocalF32.get(l.y),
+        z: graphics.shaders.LocalF32.get(l.z),
+    }
+}
+
+priv fn l3_set(l: L3, v: S3) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.LocalF32.set(l.x, v.x)
+    graphics.shaders.LocalF32.set(l.y, v.y)
+    graphics.shaders.LocalF32.set(l.z, v.z)
+}
+
+priv fn l4_new(v: S4) -> L4 needs { graphics.shaders.ComputeBuild } {
+    L4 {
+        x: graphics.shaders.local_f32(v.x),
+        y: graphics.shaders.local_f32(v.y),
+        z: graphics.shaders.local_f32(v.z),
+        w: graphics.shaders.local_f32(v.w),
+    }
+}
+
+priv fn l4_get(l: L4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 {
+        x: graphics.shaders.LocalF32.get(l.x),
+        y: graphics.shaders.LocalF32.get(l.y),
+        z: graphics.shaders.LocalF32.get(l.z),
+        w: graphics.shaders.LocalF32.get(l.w),
+    }
+}
+
+priv fn l4_set(l: L4, v: S4) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.LocalF32.set(l.x, v.x)
+    graphics.shaders.LocalF32.set(l.y, v.y)
+    graphics.shaders.LocalF32.set(l.z, v.z)
+    graphics.shaders.LocalF32.set(l.w, v.w)
+}
+
+priv fn lc_new(c: SContact) -> LContact needs { graphics.shaders.ComputeBuild } {
+    LContact {
+        n: l3_new(c.n),
+        depth: graphics.shaders.local_f32(c.depth),
+        pt: l3_new(c.pt),
+    }
+}
+
+priv fn lc_get(l: LContact) -> SContact needs { graphics.shaders.ComputeBuild } {
+    SContact {
+        n: l3_get(l.n),
+        depth: graphics.shaders.LocalF32.get(l.depth),
+        pt: l3_get(l.pt),
+    }
+}
+
+priv fn lc_set(l: LContact, c: SContact) needs { graphics.shaders.ComputeBuild } {
+    l3_set(l.n, c.n)
+    graphics.shaders.LocalF32.set(l.depth, c.depth)
+    l3_set(l.pt, c.pt)
+}
+
+priv fn la3_new(len: u32) -> LA3 needs { graphics.shaders.ComputeBuild } {
+    LA3 {
+        x: graphics.shaders.local_array_f32(len),
+        y: graphics.shaders.local_array_f32(len),
+        z: graphics.shaders.local_array_f32(len),
+    }
+}
+
+priv fn la3_load(a: LA3, i: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 {
+        x: graphics.shaders.LocalArrayF32.load(a.x, i),
+        y: graphics.shaders.LocalArrayF32.load(a.y, i),
+        z: graphics.shaders.LocalArrayF32.load(a.z, i),
+    }
+}
+
+priv fn la3_store(a: LA3, i: graphics.shaders.Uint, v: S3) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.LocalArrayF32.store(a.x, i, v.x)
+    graphics.shaders.LocalArrayF32.store(a.y, i, v.y)
+    graphics.shaders.LocalArrayF32.store(a.z, i, v.z)
+}
+
+// ---------------------------------------------------------------------------
+// Scalar and integer wrappers
+// ---------------------------------------------------------------------------
+
+priv fn sf(v: f32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.f(v)
+}
+
+priv fn su(v: u32) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.u(v)
+}
+
+priv fn si(v: i32) -> graphics.shaders.Int needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.i(v)
+}
+
+priv fn sb(v: bool) -> graphics.shaders.Bool needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.b(v)
+}
+
+// ---------------------------------------------------------------------------
+// Vector helpers
+// ---------------------------------------------------------------------------
+
+priv fn s3(x: graphics.shaders.Scalar, y: graphics.shaders.Scalar, z: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: x, y: y, z: z }
+}
+
+priv fn s3_splat(v: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: v, y: v, z: v }
+}
+
+priv fn s3_zero() -> S3 needs { graphics.shaders.ComputeBuild } {
+    s3_splat(sf(0.0f32))
+}
+
+priv fn s3_add(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.add(b.x), y: a.y.add(b.y), z: a.z.add(b.z) }
+}
+
+priv fn s3_sub(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.sub(b.x), y: a.y.sub(b.y), z: a.z.sub(b.z) }
+}
+
+priv fn s3_mul(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.mul(b.x), y: a.y.mul(b.y), z: a.z.mul(b.z) }
+}
+
+priv fn s3_scale(a: S3, k: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.mul(k), y: a.y.mul(k), z: a.z.mul(k) }
+}
+
+priv fn s3_neg(a: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.neg(), y: a.y.neg(), z: a.z.neg() }
+}
+
+priv fn s3_dot(a: S3, b: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    a.x.mul(b.x).add(a.y.mul(b.y)).add(a.z.mul(b.z))
+}
+
+priv fn s3_cross(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 {
+        x: a.y.mul(b.z).sub(a.z.mul(b.y)),
+        y: a.z.mul(b.x).sub(a.x.mul(b.z)),
+        z: a.x.mul(b.y).sub(a.y.mul(b.x)),
+    }
+}
+
+priv fn s3_len_sq(a: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s3_dot(a, a)
+}
+
+priv fn s3_len(a: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s3_len_sq(a).sqrt()
+}
+
+priv fn s3_abs(a: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.abs(), y: a.y.abs(), z: a.z.abs() }
+}
+
+priv fn s3_min(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z) }
+}
+
+priv fn s3_max(a: S3, b: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z) }
+}
+
+priv fn s3_clamp(v: S3, lo: S3, hi: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 {
+        x: v.x.clamp(lo.x, hi.x),
+        y: v.y.clamp(lo.y, hi.y),
+        z: v.z.clamp(lo.z, hi.z),
+    }
+}
+
+priv fn s3_mix(a: S3, b: S3, t: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: a.x.mix(b.x, t), y: a.y.mix(b.y, t), z: a.z.mix(b.z, t) }
+}
+
+priv fn s3_select(c: graphics.shaders.Bool, t: S3, f: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 {
+        x: c.select(t.x, f.x),
+        y: c.select(t.y, f.y),
+        z: c.select(t.z, f.z),
+    }
+}
+
+priv fn s3_norm_safe(v: S3, fb: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let l2 = s3_len_sq(v)
+    let inv = l2.max(sf(1e-18f32)).rsqrt()
+    let unit = s3_scale(v, inv)
+    s3_select(l2.gt(sf(1e-18f32)), unit, fb)
+}
+
+priv fn s3_comp(v: S3, i: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let c0 = i.eq(su(0u32))
+    let c1 = i.eq(su(1u32))
+    c0.select(v.x, c1.select(v.y, v.z))
+}
+
+priv fn s3_set_comp(v: S3, i: graphics.shaders.Uint, x: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 {
+        x: i.eq(su(0u32)).select(x, v.x),
+        y: i.eq(su(1u32)).select(x, v.y),
+        z: i.eq(su(2u32)).select(x, v.z),
+    }
+}
+
+priv fn s4(x: graphics.shaders.Scalar, y: graphics.shaders.Scalar, z: graphics.shaders.Scalar, w: graphics.shaders.Scalar) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 { x: x, y: y, z: z, w: w }
+}
+
+priv fn s4_xyz(v: S4) -> S3 needs { graphics.shaders.ComputeBuild } {
+    S3 { x: v.x, y: v.y, z: v.z }
+}
+
+priv fn s4_select(c: graphics.shaders.Bool, t: S4, f: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 {
+        x: c.select(t.x, f.x),
+        y: c.select(t.y, f.y),
+        z: c.select(t.z, f.z),
+        w: c.select(t.w, f.w),
+    }
+}
+
+priv fn s4_norm_safe(q: S4) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let l2 = q.x.mul(q.x).add(q.y.mul(q.y)).add(q.z.mul(q.z)).add(q.w.mul(q.w))
+    let inv = l2.max(sf(1e-18f32)).rsqrt()
+    let unit = S4 { x: q.x.mul(inv), y: q.y.mul(inv), z: q.z.mul(inv), w: q.w.mul(inv) }
+    let identity = S4 { x: sf(0.0f32), y: sf(0.0f32), z: sf(0.0f32), w: sf(1.0f32) }
+    s4_select(l2.gt(sf(1e-18f32)), unit, identity)
+}
+
+priv fn s_rotate(q: S4, v: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let qv = S3 { x: q.x, y: q.y, z: q.z }
+    let inner = s3_add(s3_cross(qv, v), s3_scale(v, q.w))
+    let outer = s3_cross(qv, inner)
+    s3_add(v, s3_scale(outer, sf(2.0f32)))
+}
+
+priv fn s_inv_rotate(q: S4, v: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let n = s3_neg(S3 { x: q.x, y: q.y, z: q.z })
+    s_rotate(S4 { x: n.x, y: n.y, z: n.z, w: q.w }, v)
+}
+
+// ---------------------------------------------------------------------------
+// Contacts and selects
+// ---------------------------------------------------------------------------
+
+priv fn s_miss() -> SContact needs { graphics.shaders.ComputeBuild } {
+    SContact { n: s3_zero(), depth: sf(-1.0f32), pt: s3_zero() }
+}
+
+priv fn s_flip(c: SContact) -> SContact needs { graphics.shaders.ComputeBuild } {
+    let keep = c.depth.le(sf(0.0f32))
+    SContact {
+        n: s3_select(keep, c.n, s3_neg(c.n)),
+        depth: c.depth,
+        pt: c.pt,
+    }
+}
+
+priv fn s_contact_select(cond: graphics.shaders.Bool, t: SContact, f: SContact) -> SContact needs { graphics.shaders.ComputeBuild } {
+    SContact {
+        n: s3_select(cond, t.n, f.n),
+        depth: cond.select(t.depth, f.depth),
+        pt: s3_select(cond, t.pt, f.pt),
+    }
+}
+
+priv fn s_safe_div(a: graphics.shaders.Scalar, b: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    b.eq(sf(0.0f32)).select(sf(0.0f32), a.div(b))
+}
+
+priv fn s_sel_f(c: graphics.shaders.Bool, t: graphics.shaders.Scalar, f: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    c.select(t, f)
+}
+
+priv fn s_sel_u(c: graphics.shaders.Bool, t: graphics.shaders.Uint, f: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    c.select_uint(t, f)
+}
+
+priv fn s_sel_i(c: graphics.shaders.Bool, t: graphics.shaders.Int, f: graphics.shaders.Int) -> graphics.shaders.Int needs { graphics.shaders.ComputeBuild } {
+    c.select_int(t, f)
+}
+
+// ---------------------------------------------------------------------------
+// Packed buffer layout loads and stores
+// ---------------------------------------------------------------------------
+
+priv fn load_f(slot: u32, idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.load_raw_u32(slot, idx).as_f32()
+}
+
+priv fn load_u(slot: u32, idx: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.load_raw_u32(slot, idx)
+}
+
+priv fn load_s4_at(slot: u32, base: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    S4 {
+        x: load_f(slot, base),
+        y: load_f(slot, base.add(su(1u32))),
+        z: load_f(slot, base.add(su(2u32))),
+        w: load_f(slot, base.add(su(3u32))),
+    }
+}
+
+priv fn store_s4_rw(dst: graphics.shaders.RWBufferU32, base: graphics.shaders.Uint, v: S4) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.RWBufferU32.store(dst, base, v.x.as_uint())
+    graphics.shaders.RWBufferU32.store(dst, base.add(su(1u32)), v.y.as_uint())
+    graphics.shaders.RWBufferU32.store(dst, base.add(su(2u32)), v.z.as_uint())
+    graphics.shaders.RWBufferU32.store(dst, base.add(su(3u32)), v.w.as_uint())
+}
+
+// ro_u32(0): State, 16 words: p[4], q[4], v[4], w[4].
+priv fn load_state(i: graphics.shaders.Uint) -> SState needs { graphics.shaders.ComputeBuild } {
+    let base = i.mul(su(16u32))
+    SState {
+        p: load_s4_at(0u32, base),
+        q: load_s4_at(0u32, base.add(su(4u32))),
+        v: load_s4_at(0u32, base.add(su(8u32))),
+        w: load_s4_at(0u32, base.add(su(12u32))),
+    }
+}
+
+// rw_u32(0): State, 16 words: p[4], q[4], v[4], w[4].
+priv fn store_state(i: graphics.shaders.Uint, s: SState) needs { graphics.shaders.ComputeBuild } {
+    let dst = graphics.shaders.rw_buffer_u32(0u32)
+    let base = i.mul(su(16u32))
+    store_s4_rw(dst, base, s.p)
+    store_s4_rw(dst, base.add(su(4u32)), s.q)
+    store_s4_rw(dst, base.add(su(8u32)), s.v)
+    store_s4_rw(dst, base.add(su(12u32)), s.w)
+}
+
+// ro_u32(1): Info, 24 words: dim[4], mat[4], inertia0[4], inertia1[4],
+// inertia2[4], geo[4].
+priv fn load_info(i: graphics.shaders.Uint) -> SInfo needs { graphics.shaders.ComputeBuild } {
+    let base = i.mul(su(24u32))
+    let geo = base.add(su(20u32))
+    SInfo {
+        dim: load_s4_at(1u32, base),
+        mat: load_s4_at(1u32, base.add(su(4u32))),
+        i0: load_s4_at(1u32, base.add(su(8u32))),
+        i1: load_s4_at(1u32, base.add(su(12u32))),
+        i2: load_s4_at(1u32, base.add(su(16u32))),
+        gx: load_u(1u32, geo),
+        gy: load_u(1u32, geo.add(su(1u32))),
+        gz: load_u(1u32, geo.add(su(2u32))),
+        gw: load_u(1u32, geo.add(su(3u32))),
+    }
+}
+
+priv fn load_info_dim(i: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    load_s4_at(1u32, i.mul(su(24u32)))
+}
+
+priv fn load_info_geo(i: graphics.shaders.Uint) -> (graphics.shaders.Uint, graphics.shaders.Uint, graphics.shaders.Uint, graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    let geo = i.mul(su(24u32)).add(su(20u32))
+    (
+        load_u(1u32, geo),
+        load_u(1u32, geo.add(su(1u32))),
+        load_u(1u32, geo.add(su(2u32))),
+        load_u(1u32, geo.add(su(3u32))),
+    )
+}
+
+// ro_u32(2): Triangle, 12 words: a[4], b[4], c[4]; xyz are words 0..2,
+// 4..6, 8..10.
+priv fn load_tri(idx: graphics.shaders.Uint) -> STri needs { graphics.shaders.ComputeBuild } {
+    let base = idx.mul(su(12u32))
+    STri {
+        a: S3 { x: load_f(2u32, base), y: load_f(2u32, base.add(su(1u32))), z: load_f(2u32, base.add(su(2u32))) },
+        b: S3 { x: load_f(2u32, base.add(su(4u32))), y: load_f(2u32, base.add(su(5u32))), z: load_f(2u32, base.add(su(6u32))) },
+        c: S3 { x: load_f(2u32, base.add(su(8u32))), y: load_f(2u32, base.add(su(9u32))), z: load_f(2u32, base.add(su(10u32))) },
+    }
+}
+
+// ro_u32(3): vec4f keys, 4 words each.
+priv fn load_key(idx: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    load_s4_at(3u32, idx.mul(su(4u32)))
+}
+
+// ---------------------------------------------------------------------------
+// Collide helper function convention
+// ---------------------------------------------------------------------------
+// Inputs: ap.xyz, aq.xyzw, ai, bp.xyz, bq.xyzw, bi (16 values).
+// Outputs: n.xyz, depth, pt.xyz (7 values).
+
+priv fn collide_params() -> Vec<graphics.shaders.FnParam> {
+    let ps: Vec<graphics.shaders.FnParam> = []
+    let k: u32 = 0u32
+    while k < 3u32 {
+        ps.push(graphics.shaders.FnParam.in_f32())
+        k = k + 1u32
+    }
+    k = 0u32
+    while k < 4u32 {
+        ps.push(graphics.shaders.FnParam.in_f32())
+        k = k + 1u32
+    }
+    ps.push(graphics.shaders.FnParam.in_u32())
+    k = 0u32
+    while k < 3u32 {
+        ps.push(graphics.shaders.FnParam.in_f32())
+        k = k + 1u32
+    }
+    k = 0u32
+    while k < 4u32 {
+        ps.push(graphics.shaders.FnParam.in_f32())
+        k = k + 1u32
+    }
+    ps.push(graphics.shaders.FnParam.in_u32())
+    k = 0u32
+    while k < 3u32 {
+        ps.push(graphics.shaders.FnParam.out_f32())
+        k = k + 1u32
+    }
+    ps.push(graphics.shaders.FnParam.out_f32())
+    k = 0u32
+    while k < 3u32 {
+        ps.push(graphics.shaders.FnParam.out_f32())
+        k = k + 1u32
+    }
+    ps
+}
+
+priv fn unpack_collide_args(fb: graphics.shaders.FnBuilder) -> (SBody, SBody) needs { graphics.shaders.ComputeBuild } {
+    let ap = S3 {
+        x: graphics.shaders.FnBuilder.arg_f32(fb, 0u32),
+        y: graphics.shaders.FnBuilder.arg_f32(fb, 1u32),
+        z: graphics.shaders.FnBuilder.arg_f32(fb, 2u32),
+    }
+    let aq = S4 {
+        x: graphics.shaders.FnBuilder.arg_f32(fb, 3u32),
+        y: graphics.shaders.FnBuilder.arg_f32(fb, 4u32),
+        z: graphics.shaders.FnBuilder.arg_f32(fb, 5u32),
+        w: graphics.shaders.FnBuilder.arg_f32(fb, 6u32),
+    }
+    let ai = graphics.shaders.FnBuilder.arg_u32(fb, 7u32)
+    let bp = S3 {
+        x: graphics.shaders.FnBuilder.arg_f32(fb, 8u32),
+        y: graphics.shaders.FnBuilder.arg_f32(fb, 9u32),
+        z: graphics.shaders.FnBuilder.arg_f32(fb, 10u32),
+    }
+    let bq = S4 {
+        x: graphics.shaders.FnBuilder.arg_f32(fb, 11u32),
+        y: graphics.shaders.FnBuilder.arg_f32(fb, 12u32),
+        z: graphics.shaders.FnBuilder.arg_f32(fb, 13u32),
+        w: graphics.shaders.FnBuilder.arg_f32(fb, 14u32),
+    }
+    let bi = graphics.shaders.FnBuilder.arg_u32(fb, 15u32)
+    (
+        SBody { p: ap, q: aq, idx: ai },
+        SBody { p: bp, q: bq, idx: bi },
+    )
+}
+
+priv fn end_collide_fn(c: SContact) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(c.n.x),
+        graphics.shaders.arg_f32(c.n.y),
+        graphics.shaders.arg_f32(c.n.z),
+        graphics.shaders.arg_f32(c.depth),
+        graphics.shaders.arg_f32(c.pt.x),
+        graphics.shaders.arg_f32(c.pt.y),
+        graphics.shaders.arg_f32(c.pt.z),
+    ])
+}
+
+priv fn call_collide_fn(h: graphics.shaders.ComputeFn, a: SBody, b: SBody) -> SContact needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(a.p.x),
+        graphics.shaders.arg_f32(a.p.y),
+        graphics.shaders.arg_f32(a.p.z),
+        graphics.shaders.arg_f32(a.q.x),
+        graphics.shaders.arg_f32(a.q.y),
+        graphics.shaders.arg_f32(a.q.z),
+        graphics.shaders.arg_f32(a.q.w),
+        graphics.shaders.arg_u32(a.idx),
+        graphics.shaders.arg_f32(b.p.x),
+        graphics.shaders.arg_f32(b.p.y),
+        graphics.shaders.arg_f32(b.p.z),
+        graphics.shaders.arg_f32(b.q.x),
+        graphics.shaders.arg_f32(b.q.y),
+        graphics.shaders.arg_f32(b.q.z),
+        graphics.shaders.arg_f32(b.q.w),
+        graphics.shaders.arg_u32(b.idx),
+    ])
+    SContact {
+        n: S3 {
+            x: graphics.shaders.FnResult.f32(r, 0u32),
+            y: graphics.shaders.FnResult.f32(r, 1u32),
+            z: graphics.shaders.FnResult.f32(r, 2u32),
+        },
+        depth: graphics.shaders.FnResult.f32(r, 3u32),
+        pt: S3 {
+            x: graphics.shaders.FnResult.f32(r, 4u32),
+            y: graphics.shaders.FnResult.f32(r, 5u32),
+            z: graphics.shaders.FnResult.f32(r, 6u32),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slang UBO wrapper
+// ---------------------------------------------------------------------------
+
+pub fn wrap_slang_ubo(prog: graphics.shaders.ComputeProgram, param_words: u32) -> str fails { graphics.shaders.MissingInput } {
+    let uniform_args: Vec<str> = []
+    let k: u32 = 0u32
+    while k < param_words {
+        uniform_args.push("pr_params.p${k}")
+        k = k + 1u32
+    }
+    let cs = prog.slang("cs_main", uniform_args)?
+    if param_words == 0u32 {
+        return cs.source.clone()
+    }
+    let out = ""
+    out.push("struct PrParams {\n")
+    let j: u32 = 0u32
+    while j < param_words {
+        out.push("    uint p${j};\n")
+        j = j + 1u32
+    }
+    out.push("};\n")
+    out.push("[[vk::binding(0, 0)]] ConstantBuffer<PrParams> pr_params : register(b0, space0);\n")
+    out.push(cs.source)
+    out
+}

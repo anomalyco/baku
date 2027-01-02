@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Keep Blender's console chatter out of the machine-readable report.
+//
+// Blender writes render/open progress lines to standard output while it runs
+// in-process. The benchmark owns stdout for its table or JSON, so before
+// initializing Blender we duplicate the original stdout, point standard output
+// at the null device, and write the report through the duplicate. The C shim
+// (bench_os.c) handles both Unix fd 1 and the Windows stdout HANDLE.
+
+@derive(Copy)
+pub struct ReportWriter {
+    priv handle: i64
+}
+
+pub fn ReportWriter.capture() -> ReportWriter needs { BenchOs } fails { BenchError } {
+    let h = BenchOs.stdout_capture()
+    if h < 0 {
+        fail berr_io(BenchIoKind.Other, "cannot capture stdout")
+    }
+    ReportWriter { handle: h }
+}
+
+priv fn report_writer_dup_stdout() -> ReportWriter needs { BenchOs } fails { BenchError } {
+    let h = BenchOs.stdout_dup()
+    if h < 0 {
+        fail berr_io(BenchIoKind.Other, "cannot duplicate stdout")
+    }
+    ReportWriter { handle: h }
+}
+
+pub fn ReportWriter.write_bytes(mut w: ReportWriter, data: [u8]) needs { BenchOs } fails { BenchError } {
+    let rc = BenchOs.writer_write(w.handle, data)
+    if rc != 0 {
+        fail berr_io(BenchIoKind.Other, "stdout write failed")
+    }
+}
+
+pub fn ReportWriter.write_str(mut w: ReportWriter, s: str) needs { BenchOs } fails { BenchError } {
+    w.write_bytes(std.bytes.of_str(s))?
+}
+
+pub fn ReportWriter.flush(mut w: ReportWriter) needs { BenchOs } fails { BenchError } {
+    let rc = BenchOs.writer_flush(w.handle)
+    if rc != 0 {
+        fail berr_io(BenchIoKind.Other, "stdout flush failed")
+    }
+}
+
+pub fn ReportWriter.close(move w: ReportWriter) needs { BenchOs } {
+    BenchOs.writer_close(w.handle)
+}

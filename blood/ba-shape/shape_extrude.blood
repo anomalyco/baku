@@ -1,0 +1,630 @@
+// Validate and orient nested contours before ear clipping. Indices stay
+// tied to input points, so caps and walls share every boundary halfedge.
+namespace ba_shape.extrude
+
+@derive(Copy)
+priv struct ExSeg {
+    priv u: u64 = 0u64
+    priv v: u64 = 0u64
+    priv a: math.DVec2 = math.DVec2.ZERO
+    priv b: math.DVec2 = math.DVec2.ZERO
+}
+
+priv fn ex_dv2_perp_dot(a: math.DVec2, b: math.DVec2) -> f64 {
+    (a.x * b.y) - (a.y * b.x)
+}
+
+priv fn ex_dv2_perp(a: math.DVec2) -> math.DVec2 {
+    math.DVec2.new(-a.y, a.x)
+}
+
+priv fn ex_dv2_normalize(a: math.DVec2) -> math.DVec2 {
+    let len = std.f64.sqrt(a.x * a.x + a.y * a.y)
+    math.DVec2.scale(a, 1.0f64 / len)
+}
+
+priv fn ex_dv2_rotate(rot: math.DVec2, rhs: math.DVec2) -> math.DVec2 {
+    math.DVec2.new(
+        rot.x * rhs.x - rot.y * rhs.y,
+        rot.y * rhs.x + rot.x * rhs.y,
+    )
+}
+
+priv fn ex_f32_str(x: f32) -> str {
+    let out: str = ""
+    out.push_f32_shortest(x)
+    out
+}
+
+pub fn area(p: [[f32; 2]]) -> f64 {
+    let n = p.len()
+    if n == 0u64 {
+        return 0.0f64
+    }
+    let total = 0.0f64
+    let i = 0u64
+    while i < n {
+        let a = p[i]
+        let b = p[(i + 1u64) % n]
+        let ax = a[0].to_f64()
+        let ay = a[1].to_f64()
+        let bx = b[0].to_f64()
+        let by = b[1].to_f64()
+        total = total + ex_dv2_perp_dot(math.DVec2.new(ax, ay), math.DVec2.new(bx, by))
+        i += 1u64
+    }
+    total * 0.5f64
+}
+
+priv fn ex_contains(p: [[f32; 2]], q: [f32; 2]) -> bool {
+    let n = p.len()
+    if n == 0u64 {
+        return false
+    }
+    let x = q[0].to_f64()
+    let y = q[1].to_f64()
+    let inside = false
+    let i = 0u64
+    while i < n {
+        let a = p[i]
+        let b = p[(i + 1u64) % n]
+        let ax = a[0].to_f64()
+        let ay = a[1].to_f64()
+        let bx = b[0].to_f64()
+        let by = b[1].to_f64()
+        let crosses = (ay > y) != (by > y)
+        if crosses && x < (bx - ax) * (y - ay) / (by - ay) + ax {
+            inside = !inside
+        }
+        i += 1u64
+    }
+    inside
+}
+
+priv fn ex_straddles(a: math.DVec2, b: math.DVec2, c: math.DVec2, d: math.DVec2) -> bool {
+    let ba = math.DVec2.sub(b, a)
+    let ca = math.DVec2.sub(c, a)
+    let da = math.DVec2.sub(d, a)
+    ex_dv2_perp_dot(ba, ca) * ex_dv2_perp_dot(ba, da) <= 0.0f64
+}
+
+priv fn ex_intersects(a: math.DVec2, b: math.DVec2, c: math.DVec2, d: math.DVec2) -> bool {
+    let aminx = std.f64.min(a.x, b.x)
+    let aminy = std.f64.min(a.y, b.y)
+    let amaxx = std.f64.max(a.x, b.x)
+    let amaxy = std.f64.max(a.y, b.y)
+    let cminx = std.f64.min(c.x, d.x)
+    let cminy = std.f64.min(c.y, d.y)
+    let cmaxx = std.f64.max(c.x, d.x)
+    let cmaxy = std.f64.max(c.y, d.y)
+    if aminx > cmaxx || aminy > cmaxy || cminx > amaxx || cminy > amaxy {
+        return false
+    }
+    ex_straddles(a, b, c, d) && ex_straddles(c, d, a, b)
+}
+
+priv fn ex_check_segments(mut segments: Vec<ExSeg>) fails { ba_shape.ShapeError } {
+    segments.sort_by { s, t =>
+        ba_shape.f64_total_cmp(
+            std.f64.min(s.a.x, s.b.x),
+            std.f64.min(t.a.x, t.b.x),
+        )
+    }
+    let i = 0u64
+    while i < segments.len() {
+        let s = segments[i]
+        let j = i + 1u64
+        while j < segments.len() {
+            let t = segments[j]
+            if std.f64.min(t.a.x, t.b.x) > std.f64.max(s.a.x, s.b.x) {
+                break
+            }
+            if s.u != t.v && s.v != t.u {
+                if ex_intersects(s.a, s.b, t.a, t.b) {
+                    fail ba_shape.err("the profile outline touches or crosses itself | fix: list the points in order around the outline")
+                }
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+// Test every loop together. Disjoint cap triangulations alone cannot
+// detect a hole wall cutting into, or completely engulfing, another part.
+priv fn ex_nesting(rings: [Vec<[f32; 2]>]) -> Vec<Option<u64>> fails { ba_shape.ShapeError } {
+    let areas = Vec.with_capacity<f64>(rings.len())
+    for i in 0u64..rings.len() {
+        areas.push(area(rings[i].view_of()))
+    }
+    let segments = Vec.with_capacity<ExSeg>(rings.len())
+    for ri in 0u64..rings.len() {
+        let ring = rings[ri].view_of()
+        let n = ring.len()
+        if n < 3u64 {
+            fail ba_shape.err("the bevel is too wide for this outline | fix: use a smaller width")
+        }
+        let start = segments.len()
+        let i = 0u64
+        while i < n {
+            let a = ring[i]
+            let b = ring[(i + 1u64) % n]
+            segments.push(ExSeg {
+                u: start + i,
+                v: start + (i + 1u64) % n,
+                a: math.DVec2.new(a[0].to_f64(), a[1].to_f64()),
+                b: math.DVec2.new(b[0].to_f64(), b[1].to_f64()),
+            })
+            i += 1u64
+        }
+    }
+    ex_check_segments(mut segments) catch {
+        _ => fail ba_shape.err("reduce width to avoid intersecting contours")
+    }
+    let parents = Vec.with_capacity<Option<u64>>(rings.len())
+    for i in 0u64..rings.len() {
+        let parent: Option<u64> = .None
+        let have = false
+        let best_abs = 0.0f64
+        for j in 0u64..rings.len() {
+            if j == i {
+                continue
+            }
+            if ex_contains(rings[j].view_of(), rings[i][0]) {
+                let absj = std.f64.abs(areas[j])
+                if !have || ba_shape.f64_total_cmp(absj, best_abs) == std.Ordering.Less {
+                    have = true
+                    best_abs = absj
+                    parent = .Some(j)
+                }
+            }
+        }
+        let want_neg = match parent {
+            .None => true,
+            .Some(j) => areas[j] < 0.0f64,
+        }
+        if !(std.f64.is_finite(areas[i])
+            && areas[i] != 0.0f64
+            && ((areas[i] > 0.0f64) == want_neg))
+        {
+            fail ba_shape.err("the bevel is so wide that parts of the outline overlap | fix: use a smaller width")
+        }
+        parents.push(parent)
+    }
+    parents
+}
+
+priv fn ex_caps(rings: [Vec<[f32; 2]>]) -> Vec<[u32; 3]> fails { ba_shape.ShapeError } {
+    let contours = Vec.with_capacity<Vec<ba_shape.csg.PolyVert>>(rings.len())
+    let segments = Vec.with_capacity<ExSeg>(rings.len())
+    let base = 0u64
+    for i in 0u64..rings.len() {
+        let p = rings[i].view_of()
+        let n = p.len()
+        if n < 3u64 {
+            fail ba_shape.err("the profile has $n points | fix: pass 3 or more")
+        }
+        let total = base.checked_add(n) ?? fail ba_shape.err("contour point count overflow")
+        if total > std.u32.MAX.to_u64() {
+            fail ba_shape.err("contour point count overflow")
+        }
+        let signed = area(p)
+        if !(std.f64.is_finite(signed) && signed != 0.0f64) {
+            fail ba_shape.err("the profile encloses no area | fix: pass 3 or more distinct points that are not in one line")
+        }
+        let j = 0u64
+        while j < n {
+            let a = p[j]
+            let b = p[(j + 1u64) % n]
+            if a[0] == b[0] && a[1] == b[1] {
+                fail ba_shape.err("two neighbouring profile points are the same | fix: remove one of them")
+            }
+            segments.push(ExSeg {
+                u: base + j,
+                v: base + (j + 1u64) % n,
+                a: math.DVec2.new(a[0].to_f64(), a[1].to_f64()),
+                b: math.DVec2.new(b[0].to_f64(), b[1].to_f64()),
+            })
+            j += 1u64
+        }
+        if i > 0u64 {
+            if !ex_contains(rings[0].view_of(), p[0]) {
+                fail ba_shape.err("a hole reaches outside the outline | fix: keep every hole inside it")
+            }
+            for oi in 1u64..i {
+                let other = rings[oi].view_of()
+                if ex_contains(other, p[0]) || ex_contains(p, other[0]) {
+                    fail ba_shape.err("two holes overlap | fix: keep the holes apart")
+                }
+            }
+        }
+        let poly = Vec.with_capacity<ba_shape.csg.PolyVert>(n)
+        for jj in 0u64..n {
+            let pt = p[jj]
+            poly.push(ba_shape.csg.PolyVert {
+                x: pt[0].to_f64(),
+                y: pt[1].to_f64(),
+                idx: (base + jj).to_i32(),
+            })
+        }
+        if (signed > 0.0f64) != (i == 0u64) {
+            poly.reverse()
+        }
+        contours.push(poly)
+        base += n
+    }
+    ex_check_segments(mut segments)?
+    let tri_res = try ba_shape.csg.triangulate_contours(contours.view_of())
+    let tris_i32 = match tri_res {
+        .Ok(v) => v,
+        .Err(_) => fail ba_shape.err("the profile has points in one line or overlapping edges | fix: remove the extra points"),
+    }
+    let expected = base + 2u64 * rings.len() - 4u64
+    if tris_i32.len() != expected {
+        fail ba_shape.err("the profile has points in one line or overlapping edges | fix: remove the extra points")
+    }
+    let tris = Vec.with_capacity<[u32; 3]>(tris_i32.len())
+    for k in 0u64..tris_i32.len() {
+        let t = tris_i32[k]
+        tris.push([t[0].to_u32(), t[1].to_u32(), t[2].to_u32()])
+    }
+    tris
+}
+
+pub fn triangulate(points: [[f32; 2]]) -> Vec<[u32; 3]> fails { ba_shape.ShapeError } {
+    let rings = Vec.with_capacity<Vec<[f32; 2]>>(1u64)
+    let one = Vec.with_capacity<[f32; 2]>(points.len())
+    for i in 0u64..points.len() {
+        one.push(points[i])
+    }
+    rings.push(one)
+    let tris = ex_caps(rings.view_of())?
+    if area(points) < 0.0f64 {
+        for i in 0u64..tris.len() {
+            let face = tris[i]
+            tris[i] = [face[0], face[2], face[1]]
+        }
+    }
+    tris
+}
+
+pub fn ring(v: ba_shape.Value) -> Vec<[f32; 2]> fails { ba_shape.ShapeError } {
+    if !ba_shape.Value.is_array(v) {
+        fail ba_shape.err("use an array of [x,y] points")
+    }
+    let count = ba_shape.Value.len(v)
+    if count < 3u64 {
+        fail ba_shape.err("use at least 3 points per ring")
+    }
+    let out = Vec.with_capacity<[f32; 2]>(count)
+    for i in 0u64..count {
+        let p = ba_shape.Value.at_or_null(v, i)
+        if !ba_shape.Value.is_array(p) || ba_shape.Value.len(p) != 2u64 {
+            fail ba_shape.err("use [x,y] profile points")
+        }
+        let x = ba_shape.shape.num(ba_shape.Value.at_or_null(p, 0u64), "x")?
+        let y = ba_shape.shape.num(ba_shape.Value.at_or_null(p, 1u64), "y")?
+        out.push([x, y])
+    }
+    if out.len() > 0u64 {
+        let first = out[0]
+        let last = out[out.len() - 1u64]
+        if first[0] == last[0] && first[1] == last[1] {
+            let _ = out.pop() ?? [0.0f32, 0.0f32]
+        }
+    }
+    out
+}
+
+pub fn build(a: [ba_shape.Value], o: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    if a.len() < 3u64 {
+        fail ba_shape.err("extrusion: missing required positional arguments")
+    }
+    let lo = ba_shape.shape.num(a[1], "z0")?
+    let hi = ba_shape.shape.num(a[2], "z1")?
+    if !(lo < hi) {
+        fail ba_shape.err("use z0 < z1")
+    }
+    let rings = Vec.with_capacity<Vec<[f32; 2]>>(1u64)
+    rings.push(ring(a[0])?)
+    let n = rings[0].len()
+    let holes_opt = ba_shape.Value.get(o, "holes")
+    if holes_opt is .Some(holes) {
+        if !ba_shape.Value.is_array(holes) {
+            fail ba_shape.err("use holes:[ringXY,...]")
+        }
+        let count = ba_shape.Value.len(holes)
+        for k in 0u64..count {
+            let hole = ba_shape.Value.at_or_null(holes, k)
+            let pts = ring(hole)?
+            let total = n.checked_add(pts.len()) ?? fail ba_shape.err("profile point count overflow")
+            if total > std.u32.MAX.to_u64() {
+                fail ba_shape.err("profile point count overflow")
+            }
+            n = total
+            rings.push(pts)
+        }
+    }
+    let solid = ex_prism(mut rings, lo, hi)?
+    solid
+}
+
+priv fn ex_prism(mut rings: Vec<Vec<[f32; 2]>>, lo: f32, hi: f32) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let n = 0u64
+    for i in 0u64..rings.len() {
+        n += rings[i].len()
+    }
+    for i in 0u64..rings.len() {
+        let signed = area(rings[i].view_of())
+        if (signed > 0.0f64) != (i == 0u64) {
+            rings[i].reverse()
+        }
+    }
+    let tris = ex_caps(rings.view_of())?
+    let g = ba_shape.Geometry.new()
+    let zs = [lo, hi]
+    for zi in 0u64..2u64 {
+        let z = zs[zi]
+        for ri in 0u64..rings.len() {
+            for k in 0u64..rings[ri].len() {
+                let p = rings[ri][k]
+                g.positions.push([p[0], p[1], z])
+            }
+        }
+    }
+    let n32 = n.to_u32()
+    for ti in 0u64..tris.len() {
+        let t = tris[ti]
+        let a = t[0]
+        let b = t[1]
+        let c = t[2]
+        g.indices.push([a, c, b])
+        g.indices.push([a + n32, b + n32, c + n32])
+    }
+    let start: u32 = 0u32
+    for ri in 0u64..rings.len() {
+        let count = rings[ri].len().to_u32()
+        let i: u32 = 0u32
+        while i < count {
+            let a = start + i
+            let b = start + ((i + 1u32) % count)
+            g.indices.push([a, b, b + n32])
+            g.indices.push([a, b + n32, a + n32])
+            i += 1u32
+        }
+        start += count
+    }
+    let solid = ba_shape.shape.require_solid(g, "remove collinear profile points")?
+    solid
+}
+
+priv fn ex_opt_eq(a: [Option<u64>], b: [Option<u64>]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        match a[i] {
+            .None => {
+                if b[i] is .Some(_) {
+                    return false
+                }
+            }
+            .Some(x) => {
+                match b[i] {
+                    .Some(y) => {
+                        if x != y {
+                            return false
+                        }
+                    }
+                    .None => return false,
+                }
+            }
+        }
+    }
+    true
+}
+
+// A single selected edge ending on a flat cap cannot split its fan:
+// both adjacent walls are still connected through the cap. For a straight
+// prism, round the contour itself and re-triangulate the two caps.
+pub fn vertical(g: ba_shape.Geometry, width: f32, segs: u64) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let (lo, hi) = ba_shape.bounds(g)
+    let boundary: std.BTreeMap<u32, u32> = std.BTreeMap.new<u32, u32>()
+    let hint = "round vertical edges on a straight prism before rotating, stacking or cutting"
+    if !(hi.z > lo.z) {
+        fail ba_shape.err(hint)
+    }
+    let report = ba_shape.topology.inspect_geometry(g)?
+    if !report.watertight {
+        fail ba_shape.err("the mesh is open, so its edges cannot be rounded | fix: close it, or call .solidify(...) before .bevel(...)")
+    }
+    for fi in 0u64..g.indices.len() {
+        let face = g.indices[fi]
+        let p = [
+            g.positions[face[0].to_u64()],
+            g.positions[face[1].to_u64()],
+            g.positions[face[2].to_u64()],
+        ]
+        let same_z = p[0][2] == p[1][2] && p[0][2] == p[2][2]
+        if same_z {
+            if !(p[0][2] == hi.z || p[0][2] == lo.z) {
+                fail ba_shape.err(hint)
+            }
+            continue
+        }
+        let all_cap = (p[0][2] == hi.z || p[0][2] == lo.z)
+            && (p[1][2] == hi.z || p[1][2] == lo.z)
+            && (p[2][2] == hi.z || p[2][2] == lo.z)
+        if !all_cap {
+            fail ba_shape.err(hint)
+        }
+        let has_vertical = false
+        for i in 0u64..3u64 {
+            let j = (i + 1u64) % 3u64
+            let a = p[i]
+            let b = p[j]
+            if a[2] != b[2] && a[0] == b[0] && a[1] == b[1] {
+                has_vertical = true
+            }
+        }
+        if !has_vertical {
+            fail ba_shape.err(hint)
+        }
+        for i in 0u64..3u64 {
+            let j = (i + 1u64) % 3u64
+            if p[i][2] == hi.z && p[j][2] == hi.z {
+                let old = boundary.replace(face[j], face[i])
+                if old is .Some(_) {
+                    fail ba_shape.err(hint)
+                }
+            }
+        }
+    }
+    if boundary.is_empty() {
+        fail ba_shape.err("use a simple prism")
+    }
+    let seg_plus = segs.checked_add(1u64) ?? fail ba_shape.err("contour point count overflow")
+    let total = boundary.len().checked_mul(seg_plus) ?? fail ba_shape.err("contour point count overflow")
+    if total > std.u32.MAX.to_u64() {
+        fail ba_shape.err("contour point count overflow")
+    }
+    let rings = Vec.with_capacity<Vec<[f32; 2]>>(boundary.len())
+    let original = Vec.with_capacity<Vec<[f32; 2]>>(boundary.len())
+    let changed = false
+    while !boundary.is_empty() {
+        let first_opt = boundary.first_key_value_cloned()
+        let first = match first_opt {
+            .Some(pair) => pair.0,
+            .None => break,
+        }
+        let contour = Vec.with_capacity<math.DVec2>(boundary.len())
+        let v = first
+        let done = false
+        while !done {
+            let pos = g.positions[v.to_u64()]
+            contour.push(math.DVec2.new(pos[0].to_f64(), pos[1].to_f64()))
+            let next_v = match boundary.remove(v) {
+                .Some(nv) => nv,
+                .None => fail ba_shape.err(hint),
+            }
+            v = next_v
+            if v == first {
+                done = true
+            }
+        }
+        let ring = Vec.with_capacity<[f32; 2]>(contour.len())
+        let n = contour.len()
+        for i in 0u64..n {
+            let a = contour[(i + n - 1u64) % n]
+            let b = contour[i]
+            let c = contour[(i + 1u64) % n]
+            let du = match math.DVec2.try_normalize(math.DVec2.sub(b, a)) {
+                .Some(u) => u,
+                .None => fail ba_shape.err(hint),
+            }
+            let dv = match math.DVec2.try_normalize(math.DVec2.sub(c, b)) {
+                .Some(u) => u,
+                .None => fail ba_shape.err(hint),
+            }
+            let dot_uv = math.DVec2.dot(du, dv)
+            let angle = std.f64.atan2(ex_dv2_perp_dot(du, dv), dot_uv)
+            if std.f64.abs(angle) < 1e-5 {
+                continue
+            }
+            if dot_uv >= 0.8660254f64 {
+                ring.push([b.x.to_f32(), b.y.to_f32()])
+                continue
+            }
+            let w = width.to_f64()
+            let before = contour[(i + n - 2u64) % n]
+            let after = contour[(i + 2u64) % n]
+            let norm_in = ex_dv2_normalize(math.DVec2.sub(a, before))
+            let norm_out = ex_dv2_normalize(math.DVec2.sub(after, c))
+            let use_in = if math.DVec2.dot(norm_in, du) < 0.8660254f64 {
+                2.0f64
+            } else {
+                1.0f64
+            }
+            let use_out = if math.DVec2.dot(norm_out, dv) < 0.8660254f64 {
+                2.0f64
+            } else {
+                1.0f64
+            }
+            let limit = std.f64.min(
+                math.DVec2.distance(a, b) / use_in,
+                math.DVec2.distance(c, b) / use_out,
+            )
+            if w >= limit {
+                let safe = ba_shape.edges.format_strictly_below(limit)
+                let wstr = ex_f32_str(width)
+                fail ba_shape.err("the bevel width $wstr is wider than half a neighbouring edge (max safe width $safe) | fix: pass at most $safe")
+            }
+            changed = true
+            let start = math.DVec2.sub(b, math.DVec2.scale(du, w))
+            let radius = w / std.f64.tan(angle / 2.0f64)
+            let center = math.DVec2.add(start, math.DVec2.scale(ex_dv2_perp(du), radius))
+            let j = 0u64
+            while j <= segs {
+                let angle_j = angle * j.to_f64() / segs.to_f64()
+                let sc = std.f64.sin_cos(angle_j)
+                let rot = math.DVec2.new(sc.1, sc.0)
+                let rel = math.DVec2.sub(start, center)
+                let q = math.DVec2.add(center, ex_dv2_rotate(rot, rel))
+                ring.push([q.x.to_f32(), q.y.to_f32()])
+                j += 1u64
+            }
+        }
+        let orig = Vec.with_capacity<[f32; 2]>(contour.len())
+        for ci in 0u64..contour.len() {
+            let p = contour[ci]
+            orig.push([p.x.to_f32(), p.y.to_f32()])
+        }
+        original.push(orig)
+        rings.push(ring)
+    }
+    if !changed {
+        fail ba_shape.err("choose vertical edges with a real corner")
+    }
+    // Preserve the containment tree, including nested posts and holes.
+    let parents = ex_nesting(rings.view_of())?
+    let orig_parents = ex_nesting(original.view_of())?
+    if !ex_opt_eq(parents.view_of(), orig_parents.view_of()) {
+        fail ba_shape.err("the bevel closes the gap between parts of the outline | fix: use a smaller width")
+    }
+    let islands: std.BTreeMap<u64, Vec<Vec<[f32; 2]>>> = std.BTreeMap.new<u64, Vec<Vec<[f32; 2]>>>()
+    let holes = Vec.with_capacity<(u64, Vec<[f32; 2]>)>(rings.len())
+    for i in 0u64..rings.len() {
+        let ring_i = rings[i].clone()
+        if area(ring_i.view_of()) > 0.0f64 {
+            let list = Vec.with_capacity<Vec<[f32; 2]>>(1u64)
+            list.push(ring_i)
+            islands.insert(i, move list)
+        } else {
+            let parent = match parents[i] {
+                .Some(p) => p,
+                .None => fail ba_shape.err(hint),
+            }
+            holes.push((parent, move ring_i))
+        }
+    }
+    for hi in 0u64..holes.len() {
+        let parent = holes[hi].0
+        let ring_i = holes[hi].1.clone()
+        let list_opt = islands.get_cloned(parent)
+        let list = match list_opt {
+            .Some(l) => l,
+            .None => fail ba_shape.err(hint),
+        }
+        list.push(move ring_i)
+        islands.insert(parent, move list)
+    }
+    let entries = islands.entries_cloned()
+    let solids = Vec.with_capacity<ba_shape.Geometry>(entries.len())
+    for ei in 0u64..entries.len() {
+        let island = entries[ei].1.clone()
+        let solid = ex_prism(mut island, lo.z, hi.z)?
+        solids.push(move solid)
+    }
+    let joined = ba_shape.placement.join(solids.view_of())?
+    joined
+}

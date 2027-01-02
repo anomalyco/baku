@@ -1,0 +1,1165 @@
+// CONTRACT:
+// Module ba_fluid_gpu.k.whitewater - portable port of crates/ba-fluid-gpu/shaders/whitewater.wgsl.
+//
+// Entry points (7) and workgroup sizes (tx, ty, tz):
+//   clear_clusters    (128, 1, 1)  param_words = 104  flat_id(128)
+//   deposit_clusters  (64, 1, 1)   param_words = 104  flat_id(64)
+//   step_whitewater   (64, 1, 1)   param_words = 104  flat_id(64)
+//   spawn_whitewater  (64, 1, 1)   param_words = 104  flat_group_id() (1D groups; block = x + y*65535)
+//   clear_history     (128, 1, 1)  param_words = 104  flat_id(128)
+//   splat_history     (64, 1, 1)   param_words = 104  flat_id(64)
+//   gather_history    (64, 1, 1)   param_words = 104  flat_id(64)
+//
+// pr_params layout (104 words, multiple of 4):
+//   words   0..99  = GpuSimParams verbatim (25 x vec4; types.blood field order):
+//     0..3   grid_dims (u32 x4: x, y, z, particle_count)
+//     4..7   domain_min_dx (f32 x4; w = dx)
+//     8..11  domain_max_inv_dx (f32 x4; w = inv_dx)
+//     12..15 gravity_dt (f32 x4; xyz gravity, w dt)
+//     16..19 fluid_phys (f32 x4; x density, y bulk, z viscosity, w surface tension)
+//     20..23 rheology
+//     24..27 adhesion_a
+//     28..31 adhesion_b
+//     32..35 whitewater_cfg (xyz f32: vel_thr, crest_thr, air_drag; word 35 = exact u32 max_particles)
+//     36..39 force_field (f32 x4; xyz wind, w vortex)
+//     40..43 bounds_flags (u32 x4; x closed/flags, y substep/frame bits, z frame_index, w max_particles)
+//     44..47 extra (f32 x4; x time_s, y radius_min_m, z yield, w lifetime_s)
+//     48..51 witness_min
+//     52..55 witness_max (f32 x4; w radius_max_m)
+//     56..59 foam_a (f32 x4; x trapped_air_rate, y crest_threshold, z edge_affinity, w edge_shear_threshold)
+//     60..63 foam_b (f32 x4; x vorticity_threshold, y clumping, z dissolve_rate_s, w bubble_radius_mm)
+//     64..99 densities/viscosities/exponents/yields/tensions/mixing/zero_mu/inf_mu/seconds (unused here)
+//   word 100 = CARBONATED (u32: 0/1; override CARBONATED: bool)
+//   word 101 = AIR_SHEAR_EJECT (f32 bits; override AIR_SHEAR_EJECT: f32)
+//   word 102 = population_len (u32: arrayLength(&population) in u32 ELEMENTS, i.e. buffer bytes / 4)
+//   word 103 = _pad (u32, 0)
+//
+// Buffer binding slots (per entry point, ONLY the slots actually used):
+//   Slot kinds are independent: ro_f(s)=load_at, ro_u(s)=load_raw_u32, rw_u(s)=rw_buffer_u32.
+//   clear_clusters:   rw_u(SLOT_POPULATION = 2)
+//   deposit_clusters: rw_u(SLOT_WHITEWATER = 0), rw_u(SLOT_POPULATION = 2)
+//   step_whitewater:  rw_u(SLOT_WHITEWATER = 0), ro_f(SLOT_GRID_VEL = 0)
+//   spawn_whitewater: rw_u(SLOT_WHITEWATER = 0), rw_u(SLOT_COUNTERS = 1), ro_u(SLOT_PARTICLES = 0)
+//                     shared: vacancies = shared_u32(2), requests = shared_u32(2) (16 bytes)
+//   clear_history:    rw_u(SLOT_POPULATION = 2)
+//   splat_history:    rw_u(SLOT_WHITEWATER = 0), rw_u(SLOT_POPULATION = 2), ro_f(SLOT_GRID_VEL = 0)
+//   gather_history:   rw_u(SLOT_WHITEWATER = 0), rw_u(SLOT_POPULATION = 2)
+// Host binding map:
+//   whitewater -> rw_u(0) [array<PackedDrop>]
+//   counters   -> rw_u(1) [array<atomic<u32>>]
+//   population -> rw_u(2) [array<atomic<u32>>]
+//   particles  -> ro_u(0) [array<Primary> 20 words]
+//   grid_vel   -> ro_f(0) [array<vec4<f32>>] (.w is pure cell mass f32, never bitcast bits)
+
+namespace ba_fluid_gpu.k.whitewater
+
+pub const PARAM_WORDS: u32 = 104u32
+
+pub const SLOT_WHITEWATER: u32 = 0u32
+pub const SLOT_COUNTERS: u32 = 1u32
+pub const SLOT_POPULATION: u32 = 2u32
+pub const SLOT_PARTICLES: u32 = 0u32
+pub const SLOT_GRID_VEL: u32 = 0u32
+
+priv const WORD_CARBONATED: u32 = 100u32
+priv const WORD_AIR_SHEAR_EJECT: u32 = 101u32
+priv const WORD_POPULATION_LEN: u32 = 102u32
+
+priv const FOAM_ISO: f32 = 0.42f32
+priv const SHEET_ISO: f32 = 0.20f32
+priv const FOAM_BAND: f32 = 0.8f32
+priv const MIST_RADIUS: f32 = 0.00007f32
+priv const MIST_LIFETIME: f32 = 0.065f32
+priv const POS_KEEP: u32 = 0x1fffffffu32 // 29 bits; preserves kind (bits 27..28) and optical field
+priv const POS_HI_MASK: u32 = 4160749568u32 // 0xf8000000
+priv const FRAC20_CLEAR: u32 = 4161798143u32 // ~(127u << 20u) = 0xf80fffff
+priv const MAX_U32: u32 = 4294967295u32
+
+priv fn f(v: f32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    graphics.shaders.f(v)
+}
+
+priv fn u(v: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    graphics.shaders.u(v)
+}
+
+priv fn i(v: i32) -> graphics.shaders.Int needs { graphics.shaders.Build } {
+    graphics.shaders.i(v)
+}
+
+priv fn b(v: bool) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    graphics.shaders.b(v)
+}
+
+@derive(Copy)
+priv struct Stencil2 {
+    pub a: graphics.shaders.Uint
+    pub b: graphics.shaders.Uint
+}
+
+pub fn kernel_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("clear_clusters")
+    out.push("deposit_clusters")
+    out.push("step_whitewater")
+    out.push("spawn_whitewater")
+    out.push("clear_history")
+    out.push("splat_history")
+    out.push("gather_history")
+    move out
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "clear_clusters" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "whitewater", name: "clear_clusters", param_words: PARAM_WORDS, program: program_clear_clusters()? })
+    }
+    if name == "deposit_clusters" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "whitewater", name: "deposit_clusters", param_words: PARAM_WORDS, program: program_deposit_clusters()? })
+    }
+    if name == "step_whitewater" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "whitewater", name: "step_whitewater", param_words: PARAM_WORDS, program: program_step_whitewater()? })
+    }
+    if name == "spawn_whitewater" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "whitewater", name: "spawn_whitewater", param_words: PARAM_WORDS, program: program_spawn_whitewater()? })
+    }
+    if name == "clear_history" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "whitewater", name: "clear_history", param_words: PARAM_WORDS, program: program_clear_history()? })
+    }
+    if name == "splat_history" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "whitewater", name: "splat_history", param_words: PARAM_WORDS, program: program_splat_history()? })
+    }
+    if name == "gather_history" {
+        return .Some(ba_fluid_gpu.KernelSpec { group: "whitewater", name: "gather_history", param_words: PARAM_WORDS, program: program_gather_history()? })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn radius_limit() -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    f(1.0e-5f32).max(f(0.36f32).mul(ba_fluid_gpu.kc.pf(7u32)).min(ba_fluid_gpu.kc.pf(55u32)))
+}
+
+priv fn hash32(n: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let h1 = n.bit_xor(n.shr(u(16u32))).mul(u(2146121005u32))
+    let h2 = h1.bit_xor(h1.shr(u(15u32))).mul(u(2221713035u32))
+    h2.bit_xor(h2.shr(u(16u32)))
+}
+
+priv fn gv_word(elem: graphics.shaders.Uint, comp: u32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    graphics.shaders.load_at(SLOT_GRID_VEL, elem.mul(u(4u32)).add(u(comp)))
+}
+
+priv fn gv_xyz(elem: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    ba_fluid_gpu.kc.ro_f_v3(SLOT_GRID_VEL, elem.mul(u(4u32)))
+}
+
+priv fn cluster_index(c: graphics.shaders.UVec3) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let bx = c.x.shr(u(1u32))
+    let by = c.y.shr(u(1u32))
+    let bz = c.z.shr(u(1u32))
+    let dx = ba_fluid_gpu.kc.pu(0u32).add(u(1u32)).shr(u(1u32))
+    let dy = ba_fluid_gpu.kc.pu(1u32).add(u(1u32)).shr(u(1u32))
+    let morton = c.x.bit_and(u(1u32)).bit_or(c.y.bit_and(u(1u32)).shl(u(1u32))).bit_or(c.z.bit_and(u(1u32)).shl(u(2u32)))
+    let inner = bx.add(dx.mul(by.add(dy.mul(bz))))
+    u(8u32).mul(morton.add(u(8u32).mul(inner)))
+}
+
+priv fn unpack_site(bits: graphics.shaders.Uint) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let p0 = bits.bit_and(u(127u32))
+    let p1 = bits.shr(u(7u32)).bit_and(u(127u32))
+    let p2 = bits.shr(u(14u32)).bit_and(u(127u32))
+    let x = p0.to_f32().add(f(0.5f32)).div(f(128.0f32))
+    let y = p1.to_f32().add(f(0.5f32)).div(f(128.0f32))
+    let z = p2.to_f32().add(f(0.5f32)).div(f(128.0f32))
+    graphics.shaders.vec(x, y, z)
+}
+
+priv fn release_film(w: ba_fluid_gpu.kc.SDrop) -> ba_fluid_gpu.kc.SDrop needs { graphics.shaders.Build } {
+    let wx = w.x.bit_and(ba_fluid_gpu.kc.u(ba_fluid_gpu.kc.POS_MASK))
+    let wy = w.y.bit_and(u(POS_KEEP))
+    let wz = w.z
+    let wvxy = w.vxy
+    let wvzt = w.vz_time
+    let wb = w.birth
+    ba_fluid_gpu.kc.SDrop { x: wx, y: wy, z: wz, vxy: wvxy, vz_time: wvzt, birth: wb }
+}
+
+priv fn phase_at(depth: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let inner = ba_fluid_gpu.kc.wsel_f(f(0.0f32), f(2.0f32), depth.lt(f(0.0f32)))
+    ba_fluid_gpu.kc.wsel_f(inner, f(1.0f32), depth.abs().le(f(FOAM_BAND)))
+}
+
+priv fn film_weight(depth: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let fv = f(1.0f32).sub(depth.abs().div(f(FOAM_BAND))).clamp(f(0.0f32), f(1.0f32))
+    fv.mul(fv).mul(fv)
+}
+
+priv fn spectrum(uv: graphics.shaders.Scalar, lo: graphics.shaders.Scalar, hi: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let inv_lo = f(1.0f32).div(lo.min(hi))
+    let inv_hi = f(1.0f32).div(hi)
+    f(1.0f32).div(inv_lo.mix(inv_hi, uv))
+}
+
+priv fn bubble_spectrum(us: graphics.shaders.Scalar, high: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let lo_a = f(0.00015f32).min(f(0.22f32).mul(high))
+    let lo_b = f(0.00008f32).min(high)
+    let lo = ba_fluid_gpu.kc.wsel_f(lo_a, lo_b, high.le(f(0.000451f32)))
+    let knee = f(0.001f32).min(high)
+    let fine = f(2.0f32).mul(knee.div(lo).sqrt().sub(f(1.0f32)))
+    let coarse = f(3.0f32).div(f(7.0f32)).mul(f(1.0f32).sub(knee.div(high).pow(f(7.0f32).div(f(3.0f32)))))
+    let x = us.mul(fine.add(coarse))
+    let t = f(1.0f32).add(f(0.5f32).mul(fine.sub(x)))
+    let yes_v = knee.div(t.mul(t))
+    let pb = f(1.0e-6f32).max(f(1.0f32).sub(x.sub(fine).mul(f(7.0f32).div(f(3.0f32)))))
+    let no_v = knee.mul(pb.pow(f(-3.0f32).div(f(7.0f32))))
+    ba_fluid_gpu.kc.wsel_f(no_v, yes_v, x.le(fine))
+}
+
+priv fn interface_sample(g: graphics.shaders.Vec3) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let gsub = g.sub(graphics.shaders.splat(f(0.5f32)))
+    let og = gsub.floor()
+    let origin = graphics.shaders.ivec3(og.x.to_int(), og.y.to_int(), og.z.to_int())
+    let tf = gsub.fract()
+    let tfx = tf.x
+    let tfy = tf.y
+    let tfz = tf.z
+    let n = ba_fluid_gpu.kc.pu3(0u32)
+    let n_x = n.x
+    let n_y = n.y
+    let n_z = n.z
+    let upper = graphics.shaders.ivec3(n_x.to_int().sub(i(1i32)), n_y.to_int().sub(i(1i32)), n_z.to_int().sub(i(1i32)))
+    let zero_i = graphics.shaders.ivec3(i(0i32), i(0i32), i(0i32))
+    let res_l = ba_fluid_gpu.kc.lv4(graphics.shaders.vec4(f(0.0f32), f(0.0f32), f(0.0f32), f(0.0f32)))
+    let iter = graphics.shaders.begin_for(u(0u32), u(8u32), 8u32)
+    let ox_u = iter.bit_and(u(1u32))
+    let oy_u = iter.shr(u(1u32)).bit_and(u(1u32))
+    let oz_u = iter.shr(u(2u32))
+    let sum_i = origin.add(graphics.shaders.ivec3(ox_u.to_int(), oy_u.to_int(), oz_u.to_int()))
+    let qi = sum_i.max(zero_i).min(upper)
+    let q = qi.to_uvec3()
+    let qx = q.x
+    let qy = q.y
+    let qz = q.z
+    let idx = qx.add(n_x.add(u(1u32)).mul(qy.add(n_y.add(u(1u32)).mul(qz))))
+    let m = gv_word(idx, 3u32).clamp(f(0.0f32), f(1.0f32))
+    let cx = ox_u.eq(u(0u32)).not()
+    let cy = oy_u.eq(u(0u32)).not()
+    let cz = oz_u.eq(u(0u32)).not()
+    let wx = ba_fluid_gpu.kc.wsel_f(f(1.0f32).sub(tfx), tfx, cx)
+    let wy = ba_fluid_gpu.kc.wsel_f(f(1.0f32).sub(tfy), tfy, cy)
+    let wz = ba_fluid_gpu.kc.wsel_f(f(1.0f32).sub(tfz), tfz, cz)
+    let ox_f = ox_u.to_f32()
+    let oy_f = oy_u.to_f32()
+    let oz_f = oz_u.to_f32()
+    let gx = f(1.0f32).sub(f(2.0f32).mul(ox_f)).mul(wy).mul(wz)
+    let gy = f(1.0f32).sub(f(2.0f32).mul(oy_f)).mul(wz).mul(wx)
+    let gz = f(1.0f32).sub(f(2.0f32).mul(oz_f)).mul(wx).mul(wy)
+    let wprod = wx.mul(wy).mul(wz)
+    let delta = graphics.shaders.vec4(gx, gy, gz, wprod).times(m)
+    res_l.set(res_l.get().add(delta))
+    graphics.shaders.end_for()
+    res_l.get()
+}
+
+priv fn sheet_support(g: graphics.shaders.Vec3) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let n = ba_fluid_gpu.kc.pu3(0u32)
+    let g_sub2 = g.sub(graphics.shaders.splat(f(2.0f32)))
+    let g_m2x = g_sub2.x.ceil().max(f(0.0f32))
+    let g_m2y = g_sub2.y.ceil().max(f(0.0f32))
+    let g_m2z = g_sub2.z.ceil().max(f(0.0f32))
+    let lo = graphics.shaders.uvec3(g_m2x.to_uint(), g_m2y.to_uint(), g_m2z.to_uint())
+    let g_p1 = g.add(graphics.shaders.splat(f(1.0f32))).floor()
+    let hi_f = graphics.shaders.uvec3(g_p1.x.to_uint(), g_p1.y.to_uint(), g_p1.z.to_uint())
+    let one_i = graphics.shaders.uvec3(u(1u32), u(1u32), u(1u32))
+    let hi = hi_f.min(n.sub(one_i))
+    let span = hi.sub(lo).add(one_i)
+    let span_x = span.x
+    let span_y = span.y
+    let count = span_x.mul(span_y).mul(span.z)
+    let supported_l = graphics.shaders.local_bool(b(false))
+    let away_l = ba_fluid_gpu.kc.lv3(graphics.shaders.splat(f(0.0f32)))
+    let iter = graphics.shaders.begin_for(u(0u32), count, MAX_U32)
+    let qx_off = iter.rem(span_x)
+    let qy_off = iter.div(span_x).rem(span_y)
+    let qz_off = iter.div(span_x.mul(span_y))
+    let q = lo.add(graphics.shaders.uvec3(qx_off, qy_off, qz_off))
+    let qx = q.x
+    let qy = q.y
+    let qz = q.z
+    let d = g.sub(graphics.shaders.vec(qx.to_f32().add(f(0.5f32)), qy.to_f32().add(f(0.5f32)), qz.to_f32().add(f(0.5f32))))
+    let r2 = d.dot(d)
+    graphics.shaders.continue_if(r2.gt(f(2.25f32)))
+    let nx1 = n.x.add(u(1u32))
+    let ny1 = n.y.add(u(1u32))
+    let idx = qx.add(nx1.mul(qy.add(ny1.mul(qz))))
+    let occ = gv_word(idx, 3u32)
+    graphics.shaders.begin_if(occ.gt(f(0.125f32)))
+    supported_l.set(b(true))
+    let wfac = occ.div(r2.max(f(0.01f32)))
+    away_l.set(away_l.get().add(d.times(wfac)))
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    let sup = supported_l.get()
+    let av = away_l.get()
+    let av_norm = av.div(graphics.shaders.splat(av.length().max(f(1.0e-6f32))))
+    let avx = av_norm.x
+    let avy = av_norm.y
+    let avz = av_norm.z
+    let good = graphics.shaders.vec4(avx, avy, avz, f(FOAM_BAND))
+    let bad = graphics.shaders.vec4(f(0.0f32), f(0.0f32), f(0.0f32), f(1.0f32))
+    ba_fluid_gpu.kc.wsel_v4(bad, good, sup)
+}
+
+priv fn surface_depth(g: graphics.shaders.Vec3, s: graphics.shaders.Vec4, attached: graphics.shaders.Bool) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let s3 = s.xyz()
+    let sx = s3.x
+    let sy = s3.y
+    let sz = s3.z
+    let sw = s.w
+    let slope = s3.length()
+    let normal = s3.div(graphics.shaders.splat(slope.max(f(1.0e-6f32))))
+    let delta = f(FOAM_ISO).sub(sw)
+    let res_l = ba_fluid_gpu.kc.lv4(graphics.shaders.vec4(f(0.0f32), f(0.0f32), f(0.0f32), f(0.0f32)))
+    graphics.shaders.begin_if(delta.abs().lt(f(1.0e-5f32)))
+    res_l.set(graphics.shaders.vec4(sx, sy, sz, f(0.0f32)))
+    graphics.shaders.begin_else()
+    let handled_l = graphics.shaders.local_bool(b(false))
+    graphics.shaders.begin_if(slope.gt(f(1.0e-5f32)))
+    let sgn = delta.sign()
+    let probe = g.sub(normal.times(sgn.mul(f(FOAM_BAND))))
+    let probe_v = interface_sample(probe)
+    let other = probe_v.w
+    graphics.shaders.begin_if(delta.mul(f(FOAM_ISO).sub(other)).le(f(0.0f32)))
+    let depth_b = f(FOAM_BAND).mul(delta).div(other.sub(sw).abs().max(f(1.0e-6f32)))
+    res_l.set(graphics.shaders.vec4(sx, sy, sz, depth_b))
+    handled_l.set(b(true))
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(handled_l.get().not())
+    graphics.shaders.begin_if(sw.gt(f(FOAM_ISO)))
+    res_l.set(graphics.shaders.vec4(sx, sy, sz, f(-1.0f32)))
+    graphics.shaders.begin_else()
+    graphics.shaders.begin_if(sw.gt(f(0.125f32)))
+    let depth_s = f(SHEET_ISO).sub(sw).div(slope.max(f(0.30f32))).clamp(f(-FOAM_BAND), f(FOAM_BAND))
+    res_l.set(graphics.shaders.vec4(sx, sy, sz, depth_s))
+    graphics.shaders.begin_else()
+    graphics.shaders.begin_if(attached)
+    res_l.set(sheet_support(g))
+    graphics.shaders.begin_else()
+    res_l.set(graphics.shaders.vec4(sx, sy, sz, f(1.0f32)))
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    res_l.get()
+}
+
+priv fn nth_set(bits: graphics.shaders.Uint, n: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let mask_l = graphics.shaders.local_u32(bits)
+    let iter_l = graphics.shaders.local_u32(u(0u32))
+    graphics.shaders.begin_compute_loop(MAX_U32)
+    graphics.shaders.break_if(iter_l.get().ge(n))
+    let cur = mask_l.get()
+    mask_l.set(cur.bit_and(cur.sub(u(1u32))))
+    iter_l.set(iter_l.get().add(u(1u32)))
+    graphics.shaders.end_compute_loop()
+    mask_l.get().first_trailing_bit()
+}
+
+priv fn stencil(g: graphics.shaders.Vec3, k: graphics.shaders.Uint) -> Stencil2 needs { graphics.shaders.Build } {
+    let kx = k.bit_and(u(1u32))
+    let ky = k.shr(u(1u32)).bit_and(u(1u32))
+    let kz = k.shr(u(2u32))
+    let of = graphics.shaders.uvec3(kx, ky, kz).to_vec3()
+    let n = ba_fluid_gpu.kc.pu3(0u32)
+    let gfloor = g.floor().add(of)
+    let nf = n.to_vec3().sub(graphics.shaders.splat(f(1.0f32)))
+    let cf = gfloor.clamp(graphics.shaders.splat(f(0.0f32)), nf)
+    let c = graphics.shaders.uvec3(cf.x.to_uint(), cf.y.to_uint(), cf.z.to_uint())
+    let tg = g.fract()
+    let tgx = tg.x
+    let tgy = tg.y
+    let tgz = tg.z
+    let wx = ba_fluid_gpu.kc.wsel_f(f(1.0f32).sub(tgx), tgx, kx.eq(u(0u32)).not())
+    let wy = ba_fluid_gpu.kc.wsel_f(f(1.0f32).sub(tgy), tgy, ky.eq(u(0u32)).not())
+    let wz = ba_fluid_gpu.kc.wsel_f(f(1.0f32).sub(tgz), tgz, kz.eq(u(0u32)).not())
+    let bval = wx.mul(wy).mul(wz).mul(f(4096.0f32)).round().to_uint()
+    let cidx = cluster_index(c)
+    let a = u(3u32).mul(cidx.div(u(8u32)))
+    Stencil2 { a: a, b: bval }
+}
+
+priv fn raft(c: graphics.shaders.UVec3, g: graphics.shaders.Vec3, radius: graphics.shaders.Scalar, normal: graphics.shaders.Vec3) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let force_l = ba_fluid_gpu.kc.lv3(graphics.shaders.splat(f(0.0f32)))
+    let weight_l = graphics.shaders.local_f32(f(0.0f32))
+    let pop = graphics.shaders.rw_buffer_u32(SLOT_POPULATION)
+    let n = ba_fluid_gpu.kc.pu3(0u32)
+    let one_i = graphics.shaders.uvec3(u(1u32), u(1u32), u(1u32))
+    let iter = graphics.shaders.begin_for(u(0u32), u(27u32), 27u32)
+    let qoff = graphics.shaders.uvec3(iter.rem(u(3u32)), iter.div(u(3u32)).rem(u(3u32)), iter.div(u(9u32)))
+    let q = c.add(qoff).sub(one_i)
+    let q_bad = q.x.ge(n.x).or(q.y.ge(n.y)).or(q.z.ge(n.z))
+    graphics.shaders.continue_if(q_bad)
+    let base = cluster_index(q)
+    let delta = q.to_vec3().sub(g)
+    let half3 = graphics.shaders.splat(f(0.5f32))
+    let gap = delta.add(half3).abs().sub(half3).max(graphics.shaders.splat(f(0.0f32)))
+    graphics.shaders.continue_if(gap.dot(gap).gt(f(1.0f32)))
+    let occ_l = graphics.shaders.local_u32(pop.atomic_load(base.add(u(7u32))))
+    graphics.shaders.begin_compute_loop(MAX_U32)
+    graphics.shaders.break_if(occ_l.get().eq(u(0u32)))
+    let occ_cur = occ_l.get()
+    let j = occ_cur.first_trailing_bit()
+    occ_l.set(occ_cur.bit_and(occ_cur.sub(u(1u32))))
+    let site = pop.atomic_load(base.add(j))
+    let v = delta.add(unpack_site(site))
+    let d = v.length()
+    graphics.shaders.begin_if(site.shr(u(27u32)).eq(u(0u32)).and(d.gt(f(0.008f32))))
+    let sm = ba_fluid_gpu.kc.smoothstep(f(0.0f32), f(1.0f32), d)
+    let fcoef = f(1.8f32).mul(f(1.0f32).sub(sm))
+    let fterm = v.times(fcoef).div(graphics.shaders.splat(d))
+    force_l.set(force_l.get().sub(fterm))
+    graphics.shaders.end_if()
+    let skip_inner = d.le(f(0.008f32)).or(d.ge(f(0.70f32))).or(v.dot(normal).abs().gt(f(0.32f32)))
+    graphics.shaders.continue_if(skip_inner)
+    let contact = f(0.54f32).min(radius.add(site.shr(u(21u32)).bit_and(u(63u32)).to_f32().div(f(160.0f32))))
+    let reach = f(1.0f32).sub(ba_fluid_gpu.kc.smoothstep(contact, f(0.70f32), d))
+    let pressure = d.sub(contact).div(contact.max(f(0.06f32))).clamp(f(-1.0f32), f(0.32f32))
+    let pterm = v.times(reach.mul(pressure)).div(graphics.shaders.splat(d))
+    force_l.set(force_l.get().add(pterm))
+    weight_l.set(weight_l.get().add(reach))
+    graphics.shaders.end_compute_loop()
+    graphics.shaders.end_for()
+    let fvec = force_l.get()
+    let tangent = fvec.sub(normal.times(fvec.dot(normal)))
+    let denom = f(1.0f32).max(tangent.length().max(f(0.27f32).mul(weight_l.get())))
+    tangent.div(graphics.shaders.splat(denom))
+}
+
+// ---------------------------------------------------------------------------
+// clear_clusters
+// ---------------------------------------------------------------------------
+
+priv fn program_clear_clusters() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let idx = ba_fluid_gpu.kc.flat_id(128u32)
+        let pop = graphics.shaders.rw_buffer_u32(SLOT_POPULATION)
+        let limit = ba_fluid_gpu.kc.pu(WORD_POPULATION_LEN).div(u(8u32))
+        graphics.shaders.begin_if(idx.lt(limit))
+        let base = idx.mul(u(8u32))
+        pop.atomic_store(base, u(0u32))
+        pop.atomic_store(base.add(u(1u32)), u(0u32))
+        pop.atomic_store(base.add(u(2u32)), u(0u32))
+        pop.atomic_store(base.add(u(3u32)), u(0u32))
+        pop.atomic_store(base.add(u(4u32)), u(0u32))
+        pop.atomic_store(base.add(u(5u32)), u(0u32))
+        pop.atomic_store(base.add(u(6u32)), u(0u32))
+        pop.atomic_store(base.add(u(7u32)), u(0u32))
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "whitewater.clear_clusters")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// deposit_clusters
+// ---------------------------------------------------------------------------
+
+priv fn program_deposit_clusters() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let index = ba_fluid_gpu.kc.flat_id(64u32)
+        let ww = graphics.shaders.rw_buffer_u32(SLOT_WHITEWATER)
+        let pop = graphics.shaders.rw_buffer_u32(SLOT_POPULATION)
+        let cap = ba_fluid_gpu.kc.pu(35u32)
+        graphics.shaders.return_if(index.ge(cap))
+        let w = ba_fluid_gpu.kc.load_drop_rw(ww, index)
+        let live = ba_fluid_gpu.kc.drop_live(w)
+        let kind1 = ba_fluid_gpu.kc.drop_kind(w).eq(f(1.0f32))
+        graphics.shaders.return_if(live.not().or(kind1.not()))
+        let inv = ba_fluid_gpu.kc.pf(11u32)
+        let n = ba_fluid_gpu.kc.pu3(0u32)
+        let g = ba_fluid_gpu.kc.drop_cell(w, n)
+        let one_i = graphics.shaders.uvec3(u(1u32), u(1u32), u(1u32))
+        let nm1 = n.sub(one_i)
+        let g_u = graphics.shaders.uvec3(g.x.to_uint(), g.y.to_uint(), g.z.to_uint())
+        let c = g_u.min(nm1)
+        let cf = c.to_vec3()
+        let p_f = g.sub(cf).times(f(128.0f32)).clamp(graphics.shaders.splat(f(0.0f32)), graphics.shaders.splat(f(127.0f32)))
+        let p = graphics.shaders.uvec3(p_f.x.to_uint(), p_f.y.to_uint(), p_f.z.to_uint())
+        let h = hash32(index)
+        let r = ba_fluid_gpu.kc.drop_radius(w, radius_limit()).mul(inv).mul(f(160.0f32)).round().clamp(f(1.0f32), f(63.0f32)).to_uint()
+        let packed = p.x.bit_or(p.y.shl(u(7u32))).bit_or(p.z.shl(u(14u32))).bit_or(r.shl(u(21u32))).bit_or(h.bit_and(u(POS_HI_MASK)))
+        let base = cluster_index(c)
+        let hs = h.rem(u(7u32))
+        pop.atomic_max(base.add(hs), packed)
+        pop.atomic_or(base.add(u(7u32)), u(1u32).shl(hs))
+        ba_fluid_gpu.kc.finish_checked(64u32, 1u32, 1u32, "whitewater.deposit_clusters")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// step_whitewater
+// ---------------------------------------------------------------------------
+
+priv fn program_step_whitewater() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let slot = ba_fluid_gpu.kc.flat_id(64u32)
+        let ww = graphics.shaders.rw_buffer_u32(SLOT_WHITEWATER)
+        let cap = ba_fluid_gpu.kc.pu(35u32)
+        graphics.shaders.return_if(slot.ge(cap))
+        let dt = ba_fluid_gpu.kc.pf(15u32)
+        let w = ba_fluid_gpu.kc.load_drop_rw(ww, slot)
+        let live = ba_fluid_gpu.kc.drop_live(w)
+        graphics.shaders.return_if(live.not())
+        let foam_enabled = ba_fluid_gpu.kc.pf(63u32).gt(f(0.0f32))
+        let cellular = foam_enabled.and(ba_fluid_gpu.kc.pu(40u32).bit_and(u(1024u32)).eq(u(0u32)).not())
+        let clump = ba_fluid_gpu.kc.pf(61u32).clamp(f(0.0f32), f(1.0f32))
+        let old_kind = ba_fluid_gpu.kc.drop_kind(w)
+        let lifetime_l = graphics.shaders.local_f32(ba_fluid_gpu.kc.drop_lifetime(w, ba_fluid_gpu.kc.pf(47u32)))
+        let life_l = graphics.shaders.local_f32(lifetime_l.get().sub(ba_fluid_gpu.kc.pf(44u32).sub(w.birth).add(dt)))
+        let v_l = ba_fluid_gpu.kc.lv3(ba_fluid_gpu.kc.drop_velocity(w))
+        let kind_l = graphics.shaders.local_f32(old_kind)
+        let radius_l = graphics.shaders.local_f32(ba_fluid_gpu.kc.drop_radius(w, radius_limit()))
+        let n = ba_fluid_gpu.kc.pu3(0u32)
+        let g = ba_fluid_gpu.kc.drop_cell(w, n)
+        let gfloor = g.floor()
+        let gfmax = n.to_vec3().sub(graphics.shaders.splat(f(1.0f32)))
+        let cf = gfloor.clamp(graphics.shaders.splat(f(0.0f32)), gfmax)
+        let c = graphics.shaders.uvec3(cf.x.to_uint(), cf.y.to_uint(), cf.z.to_uint())
+        let fx = n.x.add(u(1u32))
+        let fxy = fx.mul(n.y.add(u(1u32)))
+        let fidx = c.x.add(c.y.mul(fx)).add(c.z.mul(fxy))
+        let flow_l = ba_fluid_gpu.kc.lv3(graphics.shaders.splat(f(0.0f32)))
+        let flow_cond = foam_enabled.or(kind_l.get().eq(f(0.0f32)).not())
+        graphics.shaders.begin_if(flow_cond)
+        let gv0 = gv_xyz(fidx)
+        let gv1 = gv_word(fidx.add(u(1u32)), 0u32)
+        let gv2 = gv_word(fidx.add(fx), 1u32)
+        let gv3 = gv_word(fidx.add(fxy), 2u32)
+        let othr = graphics.shaders.vec(gv1, gv2, gv3)
+        flow_l.set(gv0.add(othr).times(f(0.5f32)))
+        graphics.shaders.end_if()
+        let surface_l = ba_fluid_gpu.kc.lv4(interface_sample(g))
+        let sv_init = surface_l.get()
+        let sv_init_w = sv_init.w
+        let mass_l = graphics.shaders.local_f32(sv_init_w)
+        let gravity = ba_fluid_gpu.kc.pf3(12u32)
+        let vertical = gravity.neg().div(graphics.shaders.splat(gravity.length().max(f(1.0e-6f32))))
+        let carbon = ba_fluid_gpu.kc.pb(WORD_CARBONATED)
+        graphics.shaders.begin_if(carbon.and(kind_l.get().eq(f(0.0f32)).not()))
+        let over_v = interface_sample(g.add(vertical.times(f(1.6f32))))
+        let overburden = over_v.w
+        mass_l.set(mass_l.get().max(ba_fluid_gpu.kc.smoothstep(f(0.4f32), f(0.8f32), overburden)))
+        graphics.shaders.end_if()
+        let age = lifetime_l.get().sub(life_l.get())
+        let dx = ba_fluid_gpu.kc.pf(7u32)
+        let bubble_max = ba_fluid_gpu.kc.pf(63u32).mul(f(0.001f32)).clamp(f(1.0e-5f32), f(1.0e-5f32).max(f(0.36f32).mul(dx).min(ba_fluid_gpu.kc.pf(55u32))))
+        let foam_life = f(1.0f32).div(f(1.0e-5f32).max(ba_fluid_gpu.kc.pf(62u32))).clamp(f(0.05f32), f(30.0f32))
+        let wx0 = w.x
+        let wy0 = w.y
+        let rx_l = graphics.shaders.local_u32(wx0)
+        let ry_l = graphics.shaders.local_u32(wy0)
+        let phase_l = graphics.shaders.local_f32(kind_l.get())
+        let depth_l = graphics.shaders.local_f32(f(0.0f32))
+        graphics.shaders.begin_if(cellular)
+        let level = surface_depth(g, surface_l.get(), kind_l.get().eq(f(0.0f32)).not())
+        let lx = level.x
+        let ly = level.y
+        let lz = level.z
+        let lw = level.w
+        depth_l.set(lw)
+        let sv0 = surface_l.get()
+        let sv0_w = sv0.w
+        surface_l.set(graphics.shaders.vec4(lx, ly, lz, sv0_w))
+        phase_l.set(phase_at(depth_l.get()))
+        graphics.shaders.begin_if(phase_l.get().eq(f(0.0f32)))
+        rx_l.set(w.x.bit_and(ba_fluid_gpu.kc.u(ba_fluid_gpu.kc.POS_MASK)))
+        ry_l.set(w.y.bit_and(u(POS_KEEP)))
+        kind_l.set(f(0.0f32))
+        mass_l.set(f(0.0f32))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(phase_l.get().eq(f(2.0f32)))
+        kind_l.set(f(2.0f32))
+        graphics.shaders.end_if()
+        let sv_now = surface_l.get()
+        let surf_now = sv_now.xyz()
+        let dot_cond = depth_l.get().lt(f(0.0f32)).or(v_l.get().sub(flow_l.get()).dot(surf_now).lt(f(0.0f32)))
+        let cond_c_kind = phase_l.get().eq(f(1.0f32)).and(kind_l.get().eq(f(0.0f32))).and(depth_l.get().lt(f(FOAM_BAND))).and(dot_cond)
+        graphics.shaders.begin_if(cond_c_kind)
+        kind_l.set(f(1.0f32))
+        radius_l.set(radius_l.get().min(bubble_max))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(foam_enabled)
+        let cond_a = cellular.not().and(kind_l.get().eq(f(0.0f32))).and(mass_l.get().gt(f(0.68f32))).and(age.gt(f(0.04f32)))
+        graphics.shaders.begin_if(cond_a)
+        let hh = hash32(slot)
+        graphics.shaders.begin_if(hh.rem(u(5u32)).eq(u(0u32)))
+        kind_l.set(f(2.0f32))
+        let u_bs = hash32(slot.add(u(11u32))).bit_and(u(65535u32)).to_f32().div(f(65536.0f32))
+        radius_l.set(bubble_spectrum(u_bs, bubble_max))
+        graphics.shaders.begin_else()
+        life_l.set(f(0.0f32))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_else()
+        let phase_is1 = ba_fluid_gpu.kc.select_bool(cellular, phase_l.get().eq(f(1.0f32)), mass_l.get().lt(f(0.53f32)))
+        let cond_b = kind_l.get().eq(f(2.0f32)).and(phase_is1)
+        graphics.shaders.begin_if(cond_b)
+        kind_l.set(f(1.0f32))
+        graphics.shaders.begin_if(foam_life.lt(life_l.get()))
+        life_l.set(foam_life)
+        lifetime_l.set(age.add(foam_life))
+        graphics.shaders.end_if()
+        let surf_b = surface_l.get()
+        let s3_b = surf_b.xyz()
+        let cond_mist = cellular.and(depth_l.get().ge(f(0.0f32))).and(depth_l.get().lt(f(FOAM_BAND))).and(s3_b.dot(s3_b).gt(f(0.0025f32)))
+        graphics.shaders.begin_if(cond_mist)
+        let surf_m = surface_l.get()
+        let outward_s = surf_m.xyz()
+        let outward = ba_fluid_gpu.kc.norm3(outward_s)
+        let capillary = ba_fluid_gpu.kc.pf(19u32).max(f(0.0f32)).div(f(1.0e-6f32).max(ba_fluid_gpu.kc.pf(16u32).mul(radius_l.get()))).sqrt()
+        let slip_m = v_l.get().sub(flow_l.get()).dot(outward)
+        let burst = hash32(slot.bit_xor(w.birth.as_uint())).bit_and(u(15u32)).eq(u(0u32))
+        let cond_burst = slip_m.gt(f(0.35f32).max(capillary)).or(burst.and(capillary.gt(f(0.2f32))))
+        graphics.shaders.begin_if(cond_burst)
+        kind_l.set(f(0.0f32))
+        rx_l.set(w.x.bit_and(ba_fluid_gpu.kc.u(ba_fluid_gpu.kc.POS_MASK)))
+        ry_l.set(w.y.bit_and(u(POS_KEEP)))
+        radius_l.set(f(MIST_RADIUS).min(ba_fluid_gpu.kc.pf(45u32).max(f(0.18f32).mul(radius_l.get()))))
+        lifetime_l.set(lifetime_l.get().min(age.add(f(MIST_LIFETIME))))
+        v_l.set(v_l.get().add(outward.times(f(1.5f32).min(capillary))))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(kind_l.get().eq(f(1.0f32)))
+        radius_l.set(bubble_max.min(radius_l.get().mul(f(1.0f32).add(f(0.12f32).mul(clump)))))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_else()
+        let cond_c = cellular.not().and(kind_l.get().eq(f(1.0f32))).and(mass_l.get().lt(f(0.025f32)))
+        graphics.shaders.begin_if(cond_c)
+        let low_v = interface_sample(g.sub(vertical.times(f(1.3f32))))
+        let iface_low = low_v.w
+        let vcur_c = v_l.get()
+        let cond_c2 = iface_low.lt(f(0.08f32)).or(vcur_c.dot(vcur_c).gt(f(0.25f32)))
+        graphics.shaders.begin_if(cond_c2)
+        kind_l.set(f(0.0f32))
+        radius_l.set(radius_l.get().mul(f(0.68f32)))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(cellular.not().and(kind_l.get().eq(f(1.0f32))).and(mass_l.get().gt(f(0.99f32))))
+        kind_l.set(f(2.0f32))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_else()
+        graphics.shaders.begin_if(mass_l.get().gt(f(0.68f32)).and(age.gt(f(0.04f32))))
+        life_l.set(f(0.0f32))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let dead = life_l.get().le(f(0.0f32))
+        ww.store_if(dead, slot.mul(u(6u32)).add(u(4u32)), u(0u32))
+        graphics.shaders.return_if(dead)
+        graphics.shaders.begin_if(kind_l.get().eq(f(0.0f32)))
+        let wind = ba_fluid_gpu.kc.pf3(36u32)
+        graphics.shaders.begin_if(cellular)
+        let wet = depth_l.get().neg().div(f(FOAM_BAND)).clamp(f(0.0f32), f(1.0f32))
+        let carrier = wind.mix(flow_l.get(), wet)
+        let slip_v = v_l.get().sub(carrier).add(gravity.times(f(1.0f32).sub(wet).mul(dt)))
+        let slip_speed = slip_v.length()
+        let sigma_c = ba_fluid_gpu.kc.pf(19u32)
+        let rho_lc = ba_fluid_gpu.kc.pf(16u32)
+        let d_c = radius_l.get().mul(f(2.0f32)).max(f(1.0e-9f32))
+        let re_c = f(1.2f32).mul(slip_speed).mul(d_c).div(f(1.81e-5f32))
+        let air_rate_l = graphics.shaders.local_f32(f(0.0f32))
+        graphics.shaders.begin_if(re_c.lt(f(0.1f32)))
+        air_rate_l.set(f(18.0f32).mul(f(1.81e-5f32)).div(rho_lc.mul(d_c).mul(d_c)))
+        graphics.shaders.begin_else()
+        let cd_sn_l = graphics.shaders.local_f32(f(0.44f32))
+        graphics.shaders.begin_if(re_c.le(f(1000.0f32)))
+        cd_sn_l.set(f(24.0f32).div(re_c).mul(f(1.0f32).add(f(0.15f32).mul(re_c.pow(f(0.687f32))))))
+        graphics.shaders.end_if()
+        let we_l = graphics.shaders.local_f32(f(0.0f32))
+        graphics.shaders.begin_if(sigma_c.gt(f(0.0f32)))
+        we_l.set(f(1.2f32).mul(slip_speed).mul(slip_speed).mul(d_c).div(sigma_c.max(f(1.0e-9f32))))
+        graphics.shaders.end_if()
+        let we_c = we_l.get()
+        let e_eq_c = f(1.0f32).div(f(1.0f32).add(f(0.040f32).mul(we_c.max(f(0.0f32)).pow(f(1.23f32)))))
+        let y_c = f(1.0f32).sub(e_eq_c).div(f(1.0f32).add(e_eq_c)).clamp(f(0.0f32), f(0.70f32))
+        let cd_d_c = cd_sn_l.get().mul(f(1.0f32).add(f(2.632f32).mul(y_c)))
+        let k_c = f(0.75f32).mul(f(1.2f32)).mul(cd_d_c).div(rho_lc.mul(d_c))
+        air_rate_l.set(k_c.mul(slip_speed))
+        graphics.shaders.end_if()
+        let resistance = air_rate_l.get().mix(f(32.0f32).add(f(5.0f32).mul(slip_speed)), wet)
+        v_l.set(carrier.add(slip_v.div(graphics.shaders.splat(f(1.0f32).add(dt.mul(resistance))))))
+        graphics.shaders.begin_else()
+        let relative = v_l.get().add(gravity.times(dt)).sub(wind)
+        let speed_nc = relative.length()
+        let sigma_nc = ba_fluid_gpu.kc.pf(19u32)
+        let rho_lnc = ba_fluid_gpu.kc.pf(16u32)
+        let d_nc = radius_l.get().mul(f(2.0f32)).max(f(1.0e-9f32))
+        let re_nc = f(1.2f32).mul(speed_nc).mul(d_nc).div(f(1.81e-5f32))
+        let u_new_l = ba_fluid_gpu.kc.lv3(graphics.shaders.splat(f(0.0f32)))
+        graphics.shaders.begin_if(re_nc.lt(f(0.1f32)))
+        let damping = dt.mul(f(18.0f32)).mul(f(1.81e-5f32)).div(rho_lnc.mul(d_nc).mul(d_nc)).min(f(80.0f32)).neg().exp()
+        u_new_l.set(relative.times(damping))
+        graphics.shaders.begin_else()
+        let cd_sn_nc_l = graphics.shaders.local_f32(f(0.44f32))
+        graphics.shaders.begin_if(re_nc.le(f(1000.0f32)))
+        cd_sn_nc_l.set(f(24.0f32).div(re_nc).mul(f(1.0f32).add(f(0.15f32).mul(re_nc.pow(f(0.687f32))))))
+        graphics.shaders.end_if()
+        let we_nc_l = graphics.shaders.local_f32(f(0.0f32))
+        graphics.shaders.begin_if(sigma_nc.gt(f(0.0f32)))
+        we_nc_l.set(f(1.2f32).mul(speed_nc).mul(speed_nc).mul(d_nc).div(sigma_nc.max(f(1.0e-9f32))))
+        graphics.shaders.end_if()
+        let we_nc = we_nc_l.get()
+        let e_eq_nc = f(1.0f32).div(f(1.0f32).add(f(0.040f32).mul(we_nc.max(f(0.0f32)).pow(f(1.23f32)))))
+        let y_nc = f(1.0f32).sub(e_eq_nc).div(f(1.0f32).add(e_eq_nc)).clamp(f(0.0f32), f(0.70f32))
+        let cd_d_nc = cd_sn_nc_l.get().mul(f(1.0f32).add(f(2.632f32).mul(y_nc)))
+        let k_nc = f(0.75f32).mul(f(1.2f32)).mul(cd_d_nc).div(rho_lnc.mul(d_nc))
+        let drag_den = f(1.0f32).add(f(4.0f32).mul(dt).mul(k_nc).mul(speed_nc)).sqrt()
+        u_new_l.set(relative.times(f(2.0f32).div(f(1.0f32).add(drag_den))))
+        graphics.shaders.end_if()
+        v_l.set(wind.add(u_new_l.get()))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_else()
+        let gr = gravity
+        let rise_l = graphics.shaders.local_f32(f(0.0f32))
+        graphics.shaders.begin_if(foam_enabled.and(kind_l.get().eq(f(2.0f32))))
+        let gmag = gr.length().max(f(1.0e-6f32))
+        let rho = ba_fluid_gpu.kc.pf(16u32).max(f(1.0e-3f32))
+        let mu = ba_fluid_gpu.kc.pf(18u32).max(f(1.0e-6f32))
+        let rs = radius_l.get().max(f(1.0e-5f32))
+        let stokes = f(2.0f32).div(f(9.0f32)).mul(rho).mul(gmag).mul(rs).mul(rs).div(mu)
+        let buoyancy = f(0.0f32).max(f(1.0f32).sub(f(1.2f32).div(rho)))
+        let inertial = f(16.0f32).div(f(3.0f32)).mul(buoyancy).mul(gmag).mul(rs).sqrt()
+        let terminal = f(1.0f32).div(f(1.0f32).div(f(1.0e-4f32).max(stokes)).add(f(1.0f32).div(f(1.0e-4f32).max(inertial))))
+        rise_l.set(terminal.clamp(f(0.005f32), f(0.5f32)))
+        graphics.shaders.begin_if(cellular)
+        let rise_c = f(0.5f32).min(stokes.mul(inertial).div(f(1.0e-12f32).max(stokes.add(inertial))))
+        rise_l.set(rise_c)
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let up = gr.neg().div(graphics.shaders.splat(gr.length().max(f(1.0e-6f32))))
+        let drift_l = ba_fluid_gpu.kc.lv3(up.times(rise_l.get()))
+        graphics.shaders.begin_if(kind_l.get().eq(f(1.0f32)))
+        let surf1 = surface_l.get()
+        let s3_1 = surf1.xyz()
+        let slope = s3_1.length()
+        let fallback = ba_fluid_gpu.kc.wsel_v3(up, graphics.shaders.splat(f(0.0f32)), cellular)
+        let surf_norm = s3_1.div(graphics.shaders.splat(slope.max(f(1.0e-5f32))))
+        let normal = ba_fluid_gpu.kc.wsel_v3(fallback, surf_norm, slope.gt(f(0.05f32)))
+        let raw_lock = mass_l.get().sub(f(FOAM_ISO)).div(slope.max(f(0.25f32))).clamp(f(-0.5f32), f(0.5f32))
+        let lock_s = ba_fluid_gpu.kc.wsel_f(raw_lock, depth_l.get().neg(), cellular)
+        drift_l.set(normal.times(f(95.0f32).mul(dx).mul(lock_s)))
+        graphics.shaders.begin_if(ba_fluid_gpu.kc.pb(WORD_CARBONATED).and(normal.dot(up).gt(f(0.0f32))))
+        let packed = ba_fluid_gpu.kc.drop_density(w)
+        let sup_v = interface_sample(g.sub(up.times(f(1.0f32).add(packed))))
+        let support = sup_v.w
+        let lift_s = packed.mul(ba_fluid_gpu.kc.smoothstep(f(0.12f32), f(0.8f32), support))
+        let dadd = up.times(dx).times(f(62.0f32).mul(lift_s))
+        drift_l.set(drift_l.get().add(dadd))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(cellular)
+        let slip_c = v_l.get().sub(flow_l.get()).sub(drift_l.get())
+        let denom_c = f(1.0f32).add(dt.mul(f(105.0f32).add(f(5.0f32).mul(slip_c.length()))))
+        v_l.set(flow_l.get().add(drift_l.get()).add(slip_c.div(graphics.shaders.splat(denom_c))))
+        graphics.shaders.begin_else()
+        let fac = f(1.0f32).sub(f(105.0f32).neg().mul(dt).exp())
+        v_l.set(v_l.get().mix(flow_l.get().add(drift_l.get()), fac))
+        graphics.shaders.end_if()
+        let interval = ba_fluid_gpu.kc.pu(41u32).shr(u(17u32))
+        graphics.shaders.begin_if(cellular.and(slope.gt(f(0.05f32))))
+        let project = f(0.5f32).mul(dx).mul(lock_s).div(dt.max(f(1.0e-6f32)))
+        let lift_p = drift_l.get().dot(normal).sub(f(95.0f32).mul(dx).mul(lock_s))
+        let vf = v_l.get().sub(flow_l.get())
+        let corr = project.add(lift_p).sub(vf.dot(normal))
+        v_l.set(v_l.get().add(normal.times(corr)))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(cellular.not().and(interval.eq(u(0u32)).not()))
+        let a_int = f(105.0f32).neg().mul(dt).mul(interval.to_f32()).exp()
+        let fac2 = f(1.0f32).sub(a_int).mul(f(30.0f32)).mul(dx).mul(clump)
+        let rf = raft(c, g, radius_l.get().div(dx), normal)
+        v_l.set(v_l.get().add(rf.times(fac2)))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_else()
+        graphics.shaders.begin_if(cellular)
+        let buoyancy2 = gr.neg().div(graphics.shaders.splat(f(3.0f32)))
+        let impulse = v_l.get().sub(flow_l.get()).add(buoyancy2.times(dt))
+        let rise_s = rise_l.get()
+        let drag = f(5.0f32).max(buoyancy2.length().div(rise_s.mul(rise_s).max(f(1.0e-16f32))))
+        let inner_d = f(4.0f32).mul(dt).mul(drag).mul(impulse.length())
+        let dfac = f(2.0f32).div(f(1.0f32).add(f(1.0f32).add(inner_d).sqrt()))
+        v_l.set(flow_l.get().add(impulse.times(dfac)))
+        graphics.shaders.begin_else()
+        let fac3 = f(1.0f32).sub(f(32.0f32).neg().mul(dt).exp())
+        v_l.set(v_l.get().mix(flow_l.get().add(drift_l.get()), fac3))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let wz = w.z
+        let wvxy = w.vxy
+        let wvzt = w.vz_time
+        let wb = w.birth
+        let rec = ba_fluid_gpu.kc.SDrop { x: rx_l.get(), y: ry_l.get(), z: wz, vxy: wvxy, vz_time: wvzt, birth: wb }
+        let outd = ba_fluid_gpu.kc.drop_set_motion(rec, v_l.get(), kind_l.get(), radius_l.get(), radius_limit(), lifetime_l.get(), ba_fluid_gpu.kc.pf(47u32))
+        ba_fluid_gpu.kc.store_drop_rw(ww, slot, outd)
+        ba_fluid_gpu.kc.finish_checked(64u32, 1u32, 1u32, "whitewater.step_whitewater")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// spawn_whitewater
+// ---------------------------------------------------------------------------
+
+priv fn program_spawn_whitewater() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let ww = graphics.shaders.rw_buffer_u32(SLOT_WHITEWATER)
+        let counters = graphics.shaders.rw_buffer_u32(SLOT_COUNTERS)
+        let vac = graphics.shaders.shared_u32(2u32)
+        let req = graphics.shaders.shared_u32(2u32)
+        let lane = graphics.shaders.local_index()
+        let cap = ba_fluid_gpu.kc.pu(35u32)
+        let count = ba_fluid_gpu.kc.pu(3u32)
+        let block = ba_fluid_gpu.kc.flat_group_id()
+        let blocks = cap.add(u(63u32)).div(u(64u32))
+        graphics.shaders.uniform_return_if(block.ge(blocks).or(block.mul(u(64u32)).ge(count)))
+        let tick = hash32(ba_fluid_gpu.kc.pu(42u32).mul(u(2891336453u32)).add(ba_fluid_gpu.kc.pu(41u32).bit_and(u(65535u32)).mul(u(277803737u32))))
+        let base_l = graphics.shaders.local_u32(block.mul(u(64u32)))
+        let flags_x = ba_fluid_gpu.kc.pu(40u32)
+        graphics.shaders.begin_if(flags_x.bit_and(u(512u32)).eq(u(0u32)).not().and(count.lt(cap)))
+        let rot = block.add(tick.rem(blocks)).rem(blocks)
+        base_l.set(u(64u32).mul(rot))
+        graphics.shaders.end_if()
+        let base_v = base_l.get()
+        graphics.shaders.begin_if(lane.lt(u(2u32)))
+            vac.atomic_store(lane, u(0u32))
+        graphics.shaders.end_if()
+        graphics.shaders.workgroup_barrier()
+        let word = lane.div(u(32u32))
+        let bit = u(1u32).shl(lane.bit_and(u(31u32)))
+        graphics.shaders.begin_if(base_v.add(lane).lt(cap))
+        let w0 = ba_fluid_gpu.kc.load_drop_rw(ww, base_v.add(lane))
+        graphics.shaders.begin_if(ba_fluid_gpu.kc.drop_live(w0).not())
+        vac.atomic_or(word, bit)
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.workgroup_barrier()
+        let free0 = vac.atomic_load(u(0u32))
+        let free1 = vac.atomic_load(u(1u32))
+        let available = free0.count_bits().add(free1.count_bits())
+        let used_l = graphics.shaders.local_u32(u(0u32))
+        let step = blocks.mul(u(64u32))
+        let start_l = graphics.shaders.local_u32(u(0u32))
+        graphics.shaders.begin_uniform_while({ => start_l.get().lt(count) }, MAX_U32)
+        graphics.shaders.begin_if(lane.lt(u(2u32)))
+        req.atomic_store(lane, u(0u32))
+        graphics.shaders.end_if()
+        graphics.shaders.workgroup_barrier()
+        let i_idx = start_l.get().add(block.mul(u(64u32))).add(lane)
+        let pid = i_idx.add(tick.rem(count)).rem(count)
+        let pbase = pid.mul(u(20u32))
+        let pflags = graphics.shaders.load_raw_u32(SLOT_PARTICLES, pbase.add(u(19u32)))
+        let wants = i_idx.lt(count).and(pflags.bit_and(u(5u32)).eq(u(5u32)))
+        graphics.shaders.begin_if(wants)
+        req.atomic_or(word, bit)
+        graphics.shaders.end_if()
+        graphics.shaders.workgroup_barrier()
+        let lo = req.atomic_load(u(0u32))
+        let hi = req.atomic_load(u(1u32))
+        let bitm1 = bit.sub(u(1u32))
+        let rank_lo = lo.bit_and(bitm1).count_bits()
+        let rank_hi = lo.count_bits().add(hi.bit_and(bitm1).count_bits())
+        let rank = used_l.get().add(ba_fluid_gpu.kc.wsel_u(rank_lo, rank_hi, word.eq(u(1u32))))
+        let can_spawn = wants.and(rank.lt(available))
+        graphics.shaders.begin_if(can_spawn)
+        let c0 = free0.count_bits()
+        let slot_l = graphics.shaders.local_u32(base_v)
+        graphics.shaders.begin_if(rank.lt(c0))
+        slot_l.set(base_v.add(nth_set(free0, rank)))
+        graphics.shaders.begin_else()
+        slot_l.set(base_v.add(u(32u32)).add(nth_set(free1, rank.sub(c0))))
+        graphics.shaders.end_if()
+        let slot = slot_l.get()
+        let seed = hash32(pid.bit_xor(tick).bit_xor(u(426917u32)))
+        let s0 = seed.bit_and(u(255u32)).to_f32()
+        let s1 = seed.shr(u(8u32)).bit_and(u(255u32)).to_f32()
+        let s2 = seed.shr(u(16u32)).bit_and(u(255u32)).to_f32()
+        let rand = graphics.shaders.vec(s0, s1, s2).div(graphics.shaders.splat(f(255.0f32)))
+        let size = hash32(seed.add(u(789u32))).bit_and(u(65535u32)).to_f32().div(f(65536.0f32))
+        let dx_sp = ba_fluid_gpu.kc.pf(7u32)
+        let ppx = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase)
+        let ppy = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase.add(u(1u32)))
+        let ppz = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase.add(u(2u32)))
+        let p_pos = graphics.shaders.vec(ppx, ppy, ppz)
+        let pvx = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase.add(u(4u32)))
+        let pvy = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase.add(u(5u32)))
+        let pvz = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase.add(u(6u32)))
+        let p_vel = graphics.shaders.vec(pvx, pvy, pvz)
+        let pc0x = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase.add(u(8u32)))
+        let pc0y = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase.add(u(9u32)))
+        let pc0z = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase.add(u(10u32)))
+        let p_c0 = graphics.shaders.vec(pc0x, pc0y, pc0z)
+        let pc1x = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase.add(u(12u32)))
+        let pc1y = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase.add(u(13u32)))
+        let pc1z = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase.add(u(14u32)))
+        let p_c1 = graphics.shaders.vec(pc1x, pc1y, pc1z)
+        let pc2x = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase.add(u(16u32)))
+        let pc2y = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase.add(u(17u32)))
+        let pc2z = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES, pbase.add(u(18u32)))
+        let p_c2 = graphics.shaders.vec(pc2x, pc2y, pc2z)
+        let strain2 = p_c0.dot(p_c0).add(p_c1.dot(p_c1)).add(p_c2.dot(p_c2))
+        let we_den = f(16.0f32).mul(f(1.0e-6f32).max(ba_fluid_gpu.kc.pf(19u32)))
+        let we = ba_fluid_gpu.kc.pf(16u32).mul(dx_sp).mul(dx_sp).mul(dx_sp).mul(strain2).div(we_den)
+        let stripped = pflags.shr(u(19u32)).bit_and(u(3u32)).eq(u(3u32))
+        let ss = ba_fluid_gpu.kc.smoothstep(f(12.0f32), f(80.0f32), we)
+        let fine_t = ba_fluid_gpu.kc.wsel_f(ss, f(0.0f32), stripped)
+        let fine = size.mix(size.sqrt().mul(size), fine_t)
+        let speed = p_vel.length()
+        let max_r_base = f(1.0e-5f32).max(f(0.14f32).mul(dx_sp).min(ba_fluid_gpu.kc.pf(55u32)))
+        let max_r = ba_fluid_gpu.kc.wsel_f(max_r_base, radius_limit(), stripped)
+        let radius_l = graphics.shaders.local_f32(spectrum(fine, ba_fluid_gpu.kc.pf(45u32), max_r))
+        let lifetime_l = graphics.shaders.local_f32(ba_fluid_gpu.kc.pf(47u32))
+        let kind_l = graphics.shaders.local_f32(f(0.0f32))
+        graphics.shaders.begin_if(ba_fluid_gpu.kc.pf(63u32).gt(f(0.0f32)))
+        let kind_bits = pflags.shr(u(19u32)).bit_and(u(3u32))
+        let edge_spawn = pflags.bit_and(u(1u32).shl(u(21u32))).eq(u(0u32)).not()
+        let bubble_r = ba_fluid_gpu.kc.pf(63u32).mul(f(0.001f32)).clamp(f(1.0e-5f32), f(1.0e-5f32).max(f(0.36f32).mul(dx_sp).min(ba_fluid_gpu.kc.pf(55u32))))
+        kind_l.set(f(0.0f32))
+        graphics.shaders.begin_if(kind_bits.eq(u(1u32)))
+        kind_l.set(f(1.0f32))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(kind_bits.eq(u(2u32)))
+        kind_l.set(f(2.0f32))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(kind_l.get().eq(f(2.0f32)))
+        radius_l.set(bubble_spectrum(size, bubble_r))
+        lifetime_l.set(ba_fluid_gpu.kc.pf(47u32).max(ba_fluid_gpu.kc.pf(15u32)))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(kind_l.get().eq(f(1.0f32)))
+        let foam_life_s = f(1.0f32).div(f(1.0e-5f32).max(ba_fluid_gpu.kc.pf(62u32))).clamp(f(0.05f32), f(30.0f32))
+        let edge_gain = ba_fluid_gpu.kc.wsel_f(f(1.0f32), f(1.0f32).add(f(0.25f32).mul(ba_fluid_gpu.kc.pf(61u32))), edge_spawn)
+        let calm_cond = edge_spawn.and(speed.lt(ba_fluid_gpu.kc.pf(59u32).max(f(0.0f32))))
+        let calm_gain = ba_fluid_gpu.kc.wsel_f(f(1.0f32), f(1.25f32), calm_cond)
+        lifetime_l.set(ba_fluid_gpu.kc.pf(47u32).min(foam_life_s.mul(edge_gain).mul(calm_gain)))
+        radius_l.set(bubble_spectrum(size, bubble_r))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let rand_c = rand.sub(graphics.shaders.splat(f(0.5f32)))
+        let sel_vel = ba_fluid_gpu.kc.wsel_f(f(0.08f32), f(0.35f32), kind_l.get().eq(f(0.0f32)))
+        let vel_l = ba_fluid_gpu.kc.lv3(p_vel.add(rand_c.times(sel_vel.mul(speed))))
+        let g_sp = p_pos.sub(ba_fluid_gpu.kc.pf3(4u32)).times(ba_fluid_gpu.kc.pf(11u32))
+        graphics.shaders.begin_if(stripped)
+        let slip_sp = p_vel.sub(ba_fluid_gpu.kc.pf3(36u32)).length()
+        let grad_v = interface_sample(g_sp)
+        let grad_sp = grad_v.xyz()
+        let grad_sel = ba_fluid_gpu.kc.wsel_v3(rand_c, grad_sp, grad_sp.dot(grad_sp).gt(f(1.0e-6f32)))
+        let out_raw = grad_sel.add(rand_c.times(f(0.35f32)))
+        let out_dir = ba_fluid_gpu.kc.norm3(out_raw)
+        let eject_scalar = ba_fluid_gpu.kc.pf(WORD_AIR_SHEAR_EJECT).mul(slip_sp).mul(f(0.4f32).add(f(1.2f32).mul(size)))
+        vel_l.set(p_vel.add(out_dir.times(eject_scalar)).add(rand_c.times(f(0.06f32).mul(speed))))
+        graphics.shaders.end_if()
+        let rx_l = graphics.shaders.local_u32(u(0u32))
+        let ry_l = graphics.shaders.local_u32(u(0u32))
+        let birth_l = graphics.shaders.local_f32(ba_fluid_gpu.kc.pf(44u32))
+        let bc_l = ba_fluid_gpu.kc.lv3(g_sp)
+        graphics.shaders.begin_if(ba_fluid_gpu.kc.pu(40u32).bit_and(u(1024u32)).eq(u(0u32)).not())
+        graphics.shaders.begin_if(kind_l.get().eq(f(0.0f32)).not())
+        let iface_sp = interface_sample(g_sp)
+        let lvl_sp = surface_depth(g_sp, iface_sp, b(true))
+        let lvl_sp_w = lvl_sp.w
+        let phase_sp = phase_at(lvl_sp_w)
+        kind_l.set(phase_sp)
+        graphics.shaders.end_if()
+        let key = hash32(seed.bit_xor(hash32(slot.add(u(731u32)))))
+        let uu = key.bit_and(u(65535u32)).to_f32().add(f(0.5f32)).div(f(65536.0f32))
+        let dt_sp = ba_fluid_gpu.kc.pf(15u32)
+        let birth_new = birth_l.get().add(f(1.0f32).sub(uu).mul(dt_sp))
+        birth_l.set(birth_new)
+        let elapsed = birth_l.get().sub(ba_fluid_gpu.kc.pf(44u32)).clamp(f(0.0f32), dt_sp)
+        let j_idx = u(24u32).add(u(3u32).mul(pid))
+        let cj0 = counters.atomic_load(j_idx)
+        let cj1 = counters.atomic_load(j_idx.add(u(1u32)))
+        let cj2 = counters.atomic_load(j_idx.add(u(2u32)))
+        let cx = cj0.as_f32()
+        let cy = cj1.as_f32()
+        let cz = cj2.as_f32()
+        let chord = graphics.shaders.vec(cx, cy, cz)
+        bc_l.set(bc_l.get().add(chord.times(elapsed.mul(ba_fluid_gpu.kc.pf(11u32)))))
+        graphics.shaders.begin_if(kind_l.get().eq(f(0.0f32)))
+        let jx = key.shr(u(16u32)).bit_and(u(255u32)).to_f32()
+        let jy = key.shr(u(24u32)).bit_and(u(255u32)).to_f32()
+        let jz = hash32(key).bit_and(u(255u32)).to_f32()
+        let jitter = graphics.shaders.vec(jx, jy, jz).div(graphics.shaders.splat(f(127.5f32))).sub(graphics.shaders.splat(f(1.0f32)))
+        let vel_cur = vel_l.get()
+        let axis = vel_cur.div(graphics.shaders.splat(vel_cur.length().max(f(1.0e-6f32))))
+        let jdot = jitter.dot(axis)
+        let tang = jitter.sub(axis.times(jdot))
+        vel_l.set(vel_cur.add(tang.times(f(0.06f32).mul(speed))))
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(kind_l.get().eq(f(1.0f32)))
+        rx_l.set(u(7u32).shl(u(29u32)))
+        ry_l.set(u(7u32).shl(u(29u32)))
+        graphics.shaders.end_if()
+        let bc_out = bc_l.get()
+        let rec_pos = ba_fluid_gpu.kc.SDrop { x: rx_l.get(), y: ry_l.get(), z: u(0u32), vxy: u(0u32), vz_time: u(0u32), birth: birth_l.get() }
+        let rec_set = ba_fluid_gpu.kc.drop_set_position(rec_pos, bc_out, ba_fluid_gpu.kc.pu3(0u32))
+        graphics.shaders.begin_if(lifetime_l.get().gt(ba_fluid_gpu.kc.pf(15u32)))
+        let rec_out = ba_fluid_gpu.kc.drop_set_motion(rec_set, vel_l.get(), kind_l.get(), radius_l.get(), radius_limit(), lifetime_l.get(), ba_fluid_gpu.kc.pf(47u32))
+        ba_fluid_gpu.kc.store_drop_rw(ww, slot, rec_out)
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        used_l.set(used_l.get().add(lo.count_bits()).add(hi.count_bits()))
+        graphics.shaders.workgroup_barrier()
+        start_l.set(start_l.get().add(step))
+        graphics.shaders.end_while()
+        graphics.shaders.begin_if(lane.eq(u(0u32)).and(used_l.get().gt(available)))
+        counters.atomic_add(u(0u32), used_l.get().sub(available))
+        counters.atomic_or(u(5u32), u(2u32))
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(64u32, 1u32, 1u32, "whitewater.spawn_whitewater")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// clear_history
+// ---------------------------------------------------------------------------
+
+priv fn program_clear_history() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let idx = ba_fluid_gpu.kc.flat_id(128u32)
+        let one_i = graphics.shaders.uvec3(u(1u32), u(1u32), u(1u32))
+        let even_mask = graphics.shaders.uvec3(u(4294967294u32), u(4294967294u32), u(4294967294u32))
+        let n = ba_fluid_gpu.kc.pu3(0u32).add(one_i).bit_and(even_mask)
+        let volume = n.x.mul(n.y).mul(n.z)
+        graphics.shaders.return_if(idx.ge(volume))
+        let pop = graphics.shaders.rw_buffer_u32(SLOT_POPULATION)
+        let base = idx.mul(u(3u32))
+        pop.atomic_store(base, u(0u32))
+        pop.atomic_store(base.add(u(1u32)), u(0u32))
+        pop.atomic_store(base.add(u(2u32)), u(0u32))
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "whitewater.clear_history")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// splat_history
+// ---------------------------------------------------------------------------
+
+priv fn program_splat_history() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let idx = ba_fluid_gpu.kc.flat_id(64u32)
+        let ww = graphics.shaders.rw_buffer_u32(SLOT_WHITEWATER)
+        let pop = graphics.shaders.rw_buffer_u32(SLOT_POPULATION)
+        let cap = ba_fluid_gpu.kc.pu(35u32)
+        graphics.shaders.return_if(idx.ge(cap))
+        let w = ba_fluid_gpu.kc.load_drop_rw(ww, idx)
+        graphics.shaders.return_if(ba_fluid_gpu.kc.drop_live(w).not())
+        let frame_dt = ba_fluid_gpu.kc.pf(15u32).mul(ba_fluid_gpu.kc.pu(41u32).bit_and(u(65535u32)).add(u(1u32)).to_f32())
+        let age = ba_fluid_gpu.kc.pf(44u32).sub(w.birth).add(ba_fluid_gpu.kc.pf(15u32))
+        let optical_l = graphics.shaders.local_f32(ba_fluid_gpu.kc.wsel_f(f(0.0f32), f(1.0f32), ba_fluid_gpu.kc.drop_kind(w).eq(f(1.0f32))))
+        let cond_hist = ba_fluid_gpu.kc.pu(40u32).bit_and(u(1024u32)).eq(u(0u32)).not().and(ba_fluid_gpu.kc.drop_kind(w).eq(f(0.0f32)).not())
+        graphics.shaders.begin_if(cond_hist)
+        let pos = ba_fluid_gpu.kc.drop_cell(w, ba_fluid_gpu.kc.pu3(0u32))
+        let pos_s = interface_sample(pos)
+        let lvl_s = surface_depth(pos, pos_s, b(true))
+        let depth_s = lvl_s.w
+        let phase_s = phase_at(depth_s)
+        optical_l.set(film_weight(depth_s))
+        graphics.shaders.begin_if(phase_s.eq(f(0.0f32)))
+        let rel = release_film(w)
+        ba_fluid_gpu.kc.store_drop_rw(ww, idx, rel)
+        graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(phase_s.eq(f(2.0f32)))
+        let nx2 = w.x.bit_and(ba_fluid_gpu.kc.u(ba_fluid_gpu.kc.POS_MASK)).bit_or(u(2u32).shl(u(27u32)))
+        let ny2 = w.y.bit_and(u(POS_KEEP))
+        let wz2 = w.z
+        let wvxy2 = w.vxy
+        let wvzt2 = w.vz_time
+        let wb2 = w.birth
+        let d2 = ba_fluid_gpu.kc.SDrop { x: nx2, y: ny2, z: wz2, vxy: wvxy2, vz_time: wvzt2, birth: wb2 }
+        ba_fluid_gpu.kc.store_drop_rw(ww, idx, d2)
+        graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let fade = ba_fluid_gpu.kc.drop_fade(age, ba_fluid_gpu.kc.drop_lifetime(w, ba_fluid_gpu.kc.pf(47u32)), frame_dt)
+        let bits0 = f(63.0f32).mul(ba_fluid_gpu.kc.drop_fraction(w).mix(optical_l.get(), f(0.35f32))).round().to_uint()
+        let bits_l = graphics.shaders.local_u32(bits0)
+        let isnot1 = ba_fluid_gpu.kc.drop_kind(w).eq(f(1.0f32)).not()
+        graphics.shaders.begin_if(isnot1.and(bits_l.get().le(u(1u32))))
+        bits_l.set(u(0u32))
+        graphics.shaders.end_if()
+        let bits_v = bits_l.get()
+        let nx_s = w.x.bit_and(u(POS_KEEP)).bit_or(bits_v.shl(u(29u32)))
+        let ny_s = w.y.bit_and(u(POS_KEEP)).bit_or(bits_v.shr(u(3u32)).shl(u(29u32)))
+        let wzs = w.z
+        let wvs = w.vxy
+        let wvts = w.vz_time
+        let wbs = w.birth
+        let ds = ba_fluid_gpu.kc.SDrop { x: nx_s, y: ny_s, z: wzs, vxy: wvs, vz_time: wvts, birth: wbs }
+        ba_fluid_gpu.kc.store_drop_rw(ww, idx, ds)
+        graphics.shaders.return_if(bits_l.get().eq(u(0u32)))
+        let film = bits_l.get().to_f32().div(f(63.0f32))
+        let g_s = ba_fluid_gpu.kc.drop_cell(w, ba_fluid_gpu.kc.pu3(0u32)).sub(graphics.shaders.splat(f(0.5f32)))
+        let r_s = ba_fluid_gpu.kc.drop_radius(w, radius_limit()).mul(ba_fluid_gpu.kc.pf(11u32))
+        let wmin = f(1.0f32).min(f(20.0f32).mul(r_s).mul(r_s))
+        let dens = ba_fluid_gpu.kc.drop_density(w)
+        let iter = graphics.shaders.begin_for(u(0u32), u(8u32), 8u32)
+        let st = stencil(g_s, iter)
+        let sa = st.a
+        let sb = st.b
+        let weight = sb.to_f32().mul(film).mul(fade)
+        let add0 = weight.mul(wmin).round().to_uint()
+        let add1 = weight.mul(dens).round().to_uint()
+        let add2 = weight.round().to_uint()
+        pop.atomic_add(sa, add0)
+        pop.atomic_add(sa.add(u(1u32)), add1)
+        pop.atomic_add(sa.add(u(2u32)), add2)
+        graphics.shaders.end_for()
+        ba_fluid_gpu.kc.finish_checked(64u32, 1u32, 1u32, "whitewater.splat_history")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gather_history
+// ---------------------------------------------------------------------------
+
+priv fn program_gather_history() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let idx = ba_fluid_gpu.kc.flat_id(64u32)
+        let ww = graphics.shaders.rw_buffer_u32(SLOT_WHITEWATER)
+        let pop = graphics.shaders.rw_buffer_u32(SLOT_POPULATION)
+        let cap = ba_fluid_gpu.kc.pu(35u32)
+        graphics.shaders.return_if(idx.ge(cap))
+        let w = ba_fluid_gpu.kc.load_drop_rw(ww, idx)
+        graphics.shaders.return_if(ba_fluid_gpu.kc.drop_live(w).not().or(ba_fluid_gpu.kc.drop_fraction(w).eq(f(0.0f32))))
+        let g_g = ba_fluid_gpu.kc.drop_cell(w, ba_fluid_gpu.kc.pu3(0u32)).sub(graphics.shaders.splat(f(0.5f32)))
+        let density_l = graphics.shaders.local_f32(f(0.0f32))
+        let iter = graphics.shaders.begin_for(u(0u32), u(8u32), 8u32)
+        let st2 = stencil(g_g, iter)
+        let sa2 = st2.a
+        let sb2 = st2.b
+        let p0 = pop.atomic_load(sa2)
+        let p1 = pop.atomic_load(sa2.add(u(1u32)))
+        let p2 = pop.atomic_load(sa2.add(u(2u32)))
+        let now = f(1.0f32).sub(f(0.0f32).sub(p0.to_f32().div(f(4096.0f32))).exp())
+        let hist = p1.to_f32().div(f(1.0f32).max(p2.to_f32()))
+        let mixhv = hist.mix(now, f(0.32f32))
+        let term = sb2.to_f32().mul(mixhv).div(f(4096.0f32))
+        density_l.set(density_l.get().add(term))
+        graphics.shaders.end_for()
+        let val_x = f(127.0f32).mul(density_l.get().clamp(f(0.0f32), f(1.0f32))).round().to_uint()
+        let nx = w.x.bit_and(u(FRAC20_CLEAR)).bit_or(val_x.shl(u(20u32)))
+        let wy = w.y
+        let wz = w.z
+        let wvxy = w.vxy
+        let wvzt = w.vz_time
+        let wb = w.birth
+        let dout = ba_fluid_gpu.kc.SDrop { x: nx, y: wy, z: wz, vxy: wvxy, vz_time: wvzt, birth: wb }
+        ba_fluid_gpu.kc.store_drop_rw(ww, idx, dout)
+        ba_fluid_gpu.kc.finish_checked(64u32, 1u32, 1u32, "whitewater.gather_history")?
+    }
+}

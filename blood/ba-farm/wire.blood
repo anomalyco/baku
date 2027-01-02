@@ -484,6 +484,21 @@ priv fn wire_chash32(mut c: BinCur, data: [u8]) -> Hash32 fails { FarmError } {
     Hash32 { raw: wire_carr32(mut c, data)? }
 }
 
+priv fn wire_cexpected(mut c: BinCur, data: [u8]) -> ExtbExpectedDigest fails { FarmError } {
+    let flags = wire_cu8(mut c, data)?
+    if (flags & 252u8) != 0u8 {
+        fail wire_proto("extension digest flags contain unknown bits")
+    }
+    let sha256 = wire_carr32(mut c, data)?
+    let blake3 = wire_carr32(mut c, data)?
+    ExtbExpectedDigest {
+        has_sha256: (flags & 1u8) != 0u8,
+        sha256: sha256,
+        has_blake3: (flags & 2u8) != 0u8,
+        blake3: blake3,
+    }
+}
+
 priv fn wire_cbytes(mut c: BinCur, data: [u8], max_len: u64) -> Vec<u8> fails { FarmError } {
     let v = try { c.get_pc_bytes(data, max_len)? } catch {
         CodecError { message } => fail wire_codec_fail(CodecError { message: message }, "decoding a length-prefixed byte field"),
@@ -1310,7 +1325,7 @@ pub enum WireMessage {
     PeerBytes { offer: Id16, bytes: u64 },
     RevokeSwarm { run: Id16 },
     Seeded { offer: Id16, source: Hash32, index: u32, rtt_us: u32 },
-    Cache { offer: Id16, used: u64, budget: u64 },
+    Cache { offer: Id16, used: u64, budget: u64, evictions: u64 },
     FlushResult {
         run: Id16,
         offer: Id16,
@@ -1363,7 +1378,11 @@ pub enum WireMessage {
         req_id: Id16,
         offer: Id16,
         id: str,
+        version: str,
+        target: str,
         blake3: Hash32,
+        expected: ExtbExpectedDigest,
+        suffix: str,
         len: u64,
         manifest_descriptor: Vec<u8>,
     },
@@ -1553,9 +1572,15 @@ priv fn wire_validate_message(m: WireMessage) -> () fails { FarmError } {
                 fail wire_proto("ext ready with invalid manifest descriptor of ${manifest_descriptor.len()} bytes")
             }
         },
-        .ExtStage { id, len, manifest_descriptor, .. } => {
+        .ExtStage { id, expected, suffix, len, manifest_descriptor, .. } => {
             if id.len() == 0u64 {
                 fail wire_proto("ext stage with an empty extension id")
+            }
+            if !expected.has_sha256 && !expected.has_blake3 {
+                fail wire_proto("ext stage requires a caller-supplied integrity pin")
+            }
+            if !extb_valid_archive_suffix(suffix) {
+                fail wire_proto("ext stage with invalid archive suffix ${suffix}")
             }
             if len == 0u64 || len > MAX_SCENE_BYTES {
                 fail wire_proto("ext stage with invalid length ${len}")
@@ -1573,7 +1598,7 @@ priv fn wire_validate_message(m: WireMessage) -> () fails { FarmError } {
             if grant.len() == 0u64 || grant.len() > wire_MAX_GRANT {
                 fail wire_proto("seed chunks with invalid grant of ${grant.len()} bytes")
             }
-            if chunks.len() == 0u64 || chunks.len() > wire_MAX_BULK_NODE.to_u64() {
+            if chunks.len() == 0u64 || chunks.len() > swarm_MAX_SEED_CHUNKS_BYTES {
                 fail wire_proto("seed chunks with invalid chunks of ${chunks.len()} bytes")
             }
         },
@@ -1881,10 +1906,11 @@ pub fn wire_message_encode(m: WireMessage) -> WireMsg fails { FarmError } {
             bw.put_var_u32(index)
             bw.put_var_u32(rtt_us)
         },
-        .Cache { offer, used, budget } => {
+        .Cache { offer, used, budget, evictions } => {
             bw.put_raw(offer.raw)
             bw.put_var_u64(used)
             bw.put_var_u64(budget)
+            bw.put_var_u64(evictions)
         },
         .FlushResult {
             run,
@@ -2006,12 +2032,20 @@ pub fn wire_message_encode(m: WireMessage) -> WireMsg fails { FarmError } {
             bw.put_var_u64(len)
             wire_wbytes(mut bw, manifest_descriptor)
         },
-        .ExtStage { run, req_id, offer, id, blake3, len, manifest_descriptor } => {
+        .ExtStage { run, req_id, offer, id, version, target, blake3, expected, suffix, len, manifest_descriptor } => {
             bw.put_raw(run.raw)
             bw.put_raw(req_id.raw)
             bw.put_raw(offer.raw)
             wire_wstr(mut bw, id)
+            wire_wstr(mut bw, version)
+            wire_wstr(mut bw, target)
             bw.put_raw(blake3.raw)
+            let flags: u8 = (if expected.has_sha256 { 1u8 } else { 0u8 })
+                | (if expected.has_blake3 { 2u8 } else { 0u8 })
+            bw.put_u8(flags)
+            bw.put_raw(expected.sha256)
+            bw.put_raw(expected.blake3)
+            wire_wstr(mut bw, suffix)
             bw.put_var_u64(len)
             wire_wbytes(mut bw, manifest_descriptor)
         },
@@ -2236,7 +2270,11 @@ pub fn wire_decode_message(tag: u8, body: [u8]) -> WireMessage fails { FarmError
             req_id: wire_cid16(mut c, body)?,
             offer: wire_cid16(mut c, body)?,
             id: wire_cutf8(mut c, body, wire_MAX_CONTROL_FRAME, "extension id")?,
+            version: wire_cutf8(mut c, body, wire_MAX_CONTROL_FRAME, "extension version")?,
+            target: wire_cutf8(mut c, body, wire_MAX_CONTROL_FRAME, "extension target")?,
             blake3: wire_chash32(mut c, body)?,
+            expected: wire_cexpected(mut c, body)?,
+            suffix: wire_cutf8(mut c, body, 32u64, "extension archive suffix")?,
             len: wire_cvu64(mut c, body)?,
             manifest_descriptor: wire_cbytes(mut c, body, wire_MAX_BULK_NODE.to_u64())?,
         },
@@ -2248,7 +2286,7 @@ pub fn wire_decode_message(tag: u8, body: [u8]) -> WireMessage fails { FarmError
         53u8 => WireMessage.SeedChunks {
             run: wire_cid16(mut c, body)?,
             grant: wire_cbytes(mut c, body, wire_MAX_GRANT)?,
-            chunks: wire_cbytes(mut c, body, wire_MAX_BULK_NODE.to_u64())?,
+            chunks: wire_cbytes(mut c, body, swarm_MAX_SEED_CHUNKS_BYTES)?,
         },
         54u8 => WireMessage.Locality {
             cluster_id: wire_cutf8(mut c, body, MAX_CLUSTER_ID_LEN, "cluster locality")?,
@@ -2286,6 +2324,7 @@ pub fn wire_decode_message(tag: u8, body: [u8]) -> WireMessage fails { FarmError
             offer: wire_cid16(mut c, body)?,
             used: wire_cvu64(mut c, body)?,
             budget: wire_cvu64(mut c, body)?,
+            evictions: wire_cvu64(mut c, body)?,
         },
         35u8 => WireMessage.FlushResult {
             run: wire_cid16(mut c, body)?,

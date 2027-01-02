@@ -1,0 +1,471 @@
+namespace ba_cloth_gpu
+
+// Cloth mesh topology: validated rest positions, CSR neighbor lists, greedy
+// graph-colored edge/hinge constraint batches, unilateral tether anchors and
+// contact components. Constraint batches keep deterministic first-occurrence
+// face order and exact 48-byte little-endian rule words.
+
+priv const top_CLOSED: u64 = 18446744073709551615u64
+
+pub struct Topology {
+    priv rest: Vec<[f32; 3]>
+    priv inv: Vec<f32>
+    priv pins: Vec<f32>
+    priv rules_words: Vec<u32>
+    priv batches: Vec<Batch>
+    priv incident: Vec<u32>
+    priv fabric: Fabric
+    pub area: f32
+    pub edges: u64
+    pub hinges: u64
+}
+
+priv fn top_key(i: u32, j: u32) -> u64 {
+    let lo = if i < j { i } else { j }
+    let hi = if i < j { j } else { i }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+priv struct top_Heap {
+    priv items: Vec<(u32, u32)>
+}
+
+priv fn top_Heap.new() -> top_Heap {
+    top_Heap { items: Vec.new<(u32, u32)>() }
+}
+
+priv fn top_pair_lt(a: (u32, u32), b: (u32, u32)) -> bool {
+    if a.0 < b.0 {
+        return true
+    }
+    if a.0 > b.0 {
+        return false
+    }
+    a.1 < b.1
+}
+
+priv fn top_Heap.push(mut h: top_Heap, bits: u32, index: u32) {
+    h.items.push((bits, index))
+    let p = h.items.len() - 1u64
+    while p > 0u64 {
+        let parent = (p - 1u64) / 2u64
+        if !top_pair_lt(h.items[p], h.items[parent]) {
+            break
+        }
+        let tmp = h.items[p]
+        h.items[p] = h.items[parent]
+        h.items[parent] = tmp
+        p = parent
+    }
+}
+
+priv fn top_Heap.pop(mut h: top_Heap) -> Option<(u32, u32)> {
+    let count = h.items.len()
+    if count == 0u64 {
+        return .None
+    }
+    let top = h.items[0u64]
+    let last = h.items[count - 1u64]
+    h.items.truncate(count - 1u64)
+    if count > 1u64 {
+        h.items[0u64] = last
+        let remaining = count - 1u64
+        let p = 0u64
+        let running = true
+        while running {
+            let left = p * 2u64 + 1u64
+            if left >= remaining {
+                running = false
+            } else {
+                let right = left + 1u64
+                let smallest = if right < remaining && top_pair_lt(h.items[right], h.items[left]) {
+                    right
+                } else {
+                    left
+                }
+                if !top_pair_lt(h.items[smallest], h.items[p]) {
+                    running = false
+                } else {
+                    let tmp = h.items[p]
+                    h.items[p] = h.items[smallest]
+                    h.items[smallest] = tmp
+                    p = smallest
+                }
+            }
+        }
+    }
+    .Some(top)
+}
+
+priv fn top_constraint_words(
+    ids: [u32; 4],
+    rest: f32,
+    compliance: f32,
+    fit: [f32; 4],
+) -> [u32; 12] {
+    [
+        ids[0u64],
+        ids[1u64],
+        ids[2u64],
+        ids[3u64],
+        std.f32.to_bits(fit[0u64]),
+        std.f32.to_bits(fit[1u64]),
+        std.f32.to_bits(fit[2u64]),
+        std.f32.to_bits(fit[3u64]),
+        std.f32.to_bits(rest),
+        std.f32.to_bits(compliance),
+        0u32,
+        0u32,
+    ]
+}
+
+// Never iterate a hash table: first occurrence in face order determines
+// constraint order, even with randomized hashing.
+priv struct top_Colors {
+    priv masks: Vec<[u64; 2]>
+    priv groups: Vec<Vec<u32>>
+}
+
+priv fn top_Colors.new(n: u64) -> top_Colors {
+    top_Colors {
+        masks: Vec.filled(n, [0u64, 0u64]),
+        groups: Vec.new<Vec<u32>>(),
+    }
+}
+
+priv fn top_Colors.add(
+    mut c: top_Colors,
+    ids: [u32; 4],
+    rest: f32,
+    compliance: f32,
+    len: u64,
+    fit: [f32; 4],
+) -> () fails { Error } {
+    let used_lo = 0u64
+    let used_hi = 0u64
+    for k in 0u64..len {
+        let m = c.masks[ids[k].to_u64()]
+        used_lo = used_lo | m[0u64]
+        used_hi = used_hi | m[1u64]
+    }
+    let color: u64 = if used_lo != std.u64.MAX {
+        std.u64.trailing_zeros(~used_lo)
+    } else {
+        64u64 + std.u64.trailing_zeros(~used_hi)
+    }
+    if color >= 128u64 {
+        fail err("cloth valence exceeds 128 colors; simplify the mesh")
+    }
+    if color < 64u64 {
+        let bit = 1u64 << color.to_u32()
+        for k in 0u64..len {
+            let idx = ids[k].to_u64()
+            let m = c.masks[idx]
+            c.masks[idx] = [m[0u64] | bit, m[1u64]]
+        }
+    } else {
+        let bit = 1u64 << (color - 64u64).to_u32()
+        for k in 0u64..len {
+            let idx = ids[k].to_u64()
+            let m = c.masks[idx]
+            c.masks[idx] = [m[0u64], m[1u64] | bit]
+        }
+    }
+    if color == c.groups.len() {
+        c.groups.push(Vec.new<u32>())
+    }
+    let words = top_constraint_words(ids, rest, compliance, fit)
+    for wi in 0u64..12u64 {
+        c.groups[color].push(words[wi])
+    }
+}
+
+pub fn Topology.new(
+    rest: [[f32; 3]],
+    triangles: [[u32; 3]],
+    structural: [[u32; 2]],
+    pins: [f32],
+    fabric: Fabric,
+) -> Topology fails { Error } {
+    let n = rest.len()
+    let tri_count = triangles.len()
+    let incident_ok = false
+    let incident_words = 0u64
+    if n > 0u64 && tri_count > 0u64
+        && n <= std.u32.MAX.to_u64()
+        && tri_count <= std.u32.MAX.to_u64() {
+        if n <= std.u64.MAX - 1u64 {
+            let v = n + 1u64
+            if tri_count <= (std.u64.MAX - v) / 6u64 {
+                let t = tri_count * 6u64
+                if t <= std.u64.MAX - v {
+                    let total = v + t
+                    if total <= std.u32.MAX.to_u64() {
+                        incident_words = total
+                        incident_ok = true
+                    }
+                }
+            }
+        }
+    }
+    let pins_ok = true
+    for i in 0u64..pins.len() {
+        let v = pins[i]
+        if !(v >= 0.0f32 && v <= 1.0f32) {
+            pins_ok = false
+        }
+    }
+    let fabric_ok = fabric.kg_m2 >= 0.000001f32
+        && fabric.kg_m2 <= 100000.0f32
+        && fabric.stretch >= 0.0f32 && fabric.stretch <= 1000000000.0f32
+        && fabric.shear >= 0.0f32 && fabric.shear <= 1000000000.0f32
+        && fabric.bend >= 0.0f32 && fabric.bend <= 1000000000.0f32
+        && fabric.drag >= 0.0f32 && fabric.drag <= 1000000000.0f32
+        && fabric.lift >= 0.0f32 && fabric.lift <= 1000000000.0f32
+        && fabric.friction >= 0.0f32 && fabric.friction <= 1000000000.0f32
+    if n == 0u64
+        || tri_count == 0u64
+        || n > std.u32.MAX.to_u64()
+        || tri_count > std.u32.MAX.to_u64()
+        || !incident_ok
+        || pins.len() != n
+        || !pins_ok
+        || !fabric_ok {
+        fail err("invalid cloth dimensions, weights or fabric")
+    }
+    check_points(rest, n)?
+    check_faces(triangles, n)?
+
+    let sides: Map<u64, u64> = Map.new<u64, u64>()
+    for si in 0u64..structural.len() {
+        let a = structural[si][0u64]
+        let b = structural[si][1u64]
+        sides.insert(top_key(a, b), 0u64)
+    }
+    let edge = top_Colors.new(n)
+    let bend = top_Colors.new(n)
+    let mass: Vec<f32> = Vec.filled(n, 0.0f32)
+    let incident: Vec<u32> = Vec.filled(incident_words, 0u32)
+    let area = 0.0f32
+    for ti in 0u64..tri_count {
+        let tri = triangles[ti]
+        let i = tri[0u64]
+        let j = tri[1u64]
+        let k = tri[2u64]
+        let pi = rest[i.to_u64()]
+        let a = 0.5f32 * v3_len(v3_cross(v3_sub(rest[j.to_u64()], pi), v3_sub(rest[k.to_u64()], pi)))
+        if a < 1.0e-12f32 {
+            fail err("degenerate cloth triangle")
+        }
+        area = area + a
+        let corners = [[i, j, k], [j, k, i], [k, i, j]]
+        for ci in 0u64..3u64 {
+            let corner = corners[ci]
+            let u = corner[0u64]
+            let v = corner[1u64]
+            let w = corner[2u64]
+            mass[u.to_u64()] = mass[u.to_u64()] + a * fabric.kg_m2 / 3.0f32
+            incident[u.to_u64() + 1u64] = incident[u.to_u64() + 1u64] + 2u32
+            let pu = rest[u.to_u64()]
+            let pv = rest[v.to_u64()]
+            let e = v3_sub(pv, pu)
+            let side = top_key(u, v)
+            let shear = structural.len() > 0u64 && !sides.contains(side)
+            let state = sides.lookup(side) ?? 0u64
+            if state == 0u64 {
+                let compliance = if shear { fabric.shear } else { fabric.stretch }
+                edge.add([u, v, 0u32, 0u32], v3_len(e), compliance, 2u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])?
+                sides.insert(side, 4294967296u64 | w.to_u64())
+            } else if state == top_CLOSED {
+                fail err("non-manifold cloth edge")
+            } else {
+                let t = (state & 4294967295u64).to_u32()
+                if w == t {
+                    fail err("duplicate triangle")
+                }
+                let pw = rest[w.to_u64()]
+                let pt = rest[t.to_u64()]
+                let l = v3_cross(e, v3_sub(pw, pu))
+                let r = v3_cross(v3_sub(pt, pu), e)
+                let en = v3_norm(e)
+                let angle = std.f32.atan2(v3_dot(en, v3_cross(l, r)), v3_dot(l, r))
+                let x = v3_sub(pw, pu)
+                let y = v3_sub(pt, pu)
+                let elen = v3_len(e)
+                let h0 = v3_len(l) / elen
+                let h1 = v3_len(r) / elen
+                let cc = h1 / (h0 + h1)
+                let d = 1.0f32 - cc
+                let bv = (-v3_dot(v3_add(v3_scale(x, cc), v3_scale(y, d)), e)) / v3_len2(e)
+                let rest_curve = v3_len(v3_add(v3_add(v3_scale(e, bv), v3_scale(x, cc)), v3_scale(y, d)))
+                let h = h0 * cc
+                bend.add(
+                    [u, v, w, t],
+                    angle,
+                    fabric.bend,
+                    4u64,
+                    [bv, cc, fabric.bend * h * h, rest_curve],
+                )?
+                sides.insert(side, top_CLOSED)
+            }
+        }
+    }
+    // CSR offsets point into the same buffer as the ordered pairs.
+    incident[0u64] = (n + 1u64).to_u32()
+    for i in 1u64..=n {
+        incident[i] = incident[i] + incident[i - 1u64]
+    }
+    let cursor: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        cursor.push(incident[i])
+    }
+    for ti in 0u64..tri_count {
+        let tri = triangles[ti]
+        let i = tri[0u64]
+        let j = tri[1u64]
+        let k = tri[2u64]
+        let corners = [[i, j, k], [j, k, i], [k, i, j]]
+        for ci in 0u64..3u64 {
+            let corner = corners[ci]
+            let u = corner[0u64]
+            let v = corner[1u64]
+            let w = corner[2u64]
+            let p = cursor[u.to_u64()]
+            incident[p.to_u64()] = v
+            incident[p.to_u64() + 1u64] = w
+            cursor[u.to_u64()] = p + 2u32
+        }
+    }
+    // Multi-source shortest paths give unilateral long-range attachments.
+    // A free component has no tether. Positive floats sort by their bits.
+    let queue = top_Heap.new()
+    let paths: Vec<(f32, u32)> = Vec.filled(n, (std.f32.INFINITY, std.u32.MAX))
+    for i in 0u64..n {
+        let weight = pins[i]
+        if weight == 1.0f32 {
+            paths[i] = (0.0f32, i.to_u32())
+            queue.push(0u32, i.to_u32())
+        }
+    }
+    let poppable = true
+    while poppable {
+        let item = queue.pop()
+        if item is .Some(entry) {
+            let bits = entry.0
+            let idx = entry.1
+            let distance = paths[idx.to_u64()].0
+            let anchor = paths[idx.to_u64()].1
+            if std.f32.to_bits(distance) == bits {
+                let start = incident[idx.to_u64()].to_u64()
+                let end = incident[idx.to_u64() + 1u64].to_u64()
+                let k = start
+                while k < end {
+                    let other = incident[k]
+                    let j = other.to_u64()
+                    let candidate = distance + v3_dist(rest[idx.to_u64()], rest[j])
+                    if candidate < paths[j].0 {
+                        paths[j] = (candidate, anchor)
+                        queue.push(std.f32.to_bits(candidate), other)
+                    }
+                    k = k + 1u64
+                }
+            }
+        } else {
+            break
+        }
+    }
+    for i in 0u64..n {
+        incident.push(paths[i].1)
+        incident.push(std.f32.to_bits(paths[i].0))
+    }
+    // Material coordinates for self contact. Keep disconnected panels
+    // independent: they may start overlapped and need the full clearance.
+    let component: Vec<u32> = Vec.filled(n, std.u32.MAX)
+    let stack: Vec<u64> = Vec.new<u64>()
+    for root in 0u64..n {
+        if component[root] != std.u32.MAX {
+            continue
+        }
+        component[root] = root.to_u32()
+        stack.push(root)
+        while stack.len() > 0u64 {
+            let i = stack.pop() ?? 0u64
+            let start = incident[i].to_u64()
+            let end = incident[i + 1u64].to_u64()
+            let k = start
+            while k < end {
+                let j = incident[k].to_u64()
+                if component[j] == std.u32.MAX {
+                    component[j] = root.to_u32()
+                    stack.push(j)
+                }
+                k = k + 1u64
+            }
+        }
+    }
+    for i in 0u64..n {
+        let p = rest[i]
+        incident.push(std.f32.to_bits(p[0u64]))
+        incident.push(std.f32.to_bits(p[1u64]))
+        incident.push(std.f32.to_bits(p[2u64]))
+        incident.push(component[i])
+    }
+    let inv: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let m = mass[i]
+        if m <= 0.0f32 {
+            fail err("loose cloth vertex")
+        }
+        let p = pins[i]
+        if p == 1.0f32 {
+            inv.push(0.0f32)
+        } else {
+            inv.push(1.0f32 / m)
+        }
+    }
+    let rules_words: Vec<u32> = Vec.new<u32>()
+    let batches: Vec<Batch> = Vec.new<Batch>()
+    let edges = 0u64
+    let rule_count = 0u64
+    for gi in 0u64..edge.groups.len() {
+        let words_len = edge.groups[gi].len()
+        let count = words_len / 12u64
+        edges = edges + count
+        batches.push(Batch { start: rule_count.to_u32(), count: count.to_u32(), bend: false })
+        for wi in 0u64..words_len {
+            rules_words.push(edge.groups[gi][wi])
+        }
+        rule_count = rule_count + count
+    }
+    for gi in 0u64..bend.groups.len() {
+        let words_len = bend.groups[gi].len()
+        let count = words_len / 12u64
+        batches.push(Batch { start: rule_count.to_u32(), count: count.to_u32(), bend: true })
+        for wi in 0u64..words_len {
+            rules_words.push(bend.groups[gi][wi])
+        }
+        rule_count = rule_count + count
+    }
+    Topology {
+        rest: rest.to_vec(),
+        inv: inv,
+        pins: pins.to_vec(),
+        rules_words: rules_words,
+        batches: batches,
+        incident: incident,
+        fabric: fabric.clone(),
+        area: area,
+        edges: edges,
+        hinges: rule_count - edges,
+    }
+}
+
+pub fn Topology.colors(t: Topology) -> [u64; 2] {
+    let n = 0u64
+    for i in 0u64..t.batches.len() {
+        if !t.batches[i].bend {
+            n = n + 1u64
+        }
+    }
+    [n, t.batches.len() - n]
+}

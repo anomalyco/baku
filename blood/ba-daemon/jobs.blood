@@ -356,7 +356,7 @@ priv fn jq_encode_err_bsl(code: str, msg: str, hint: str) -> Vec<u8> {
     codec_encode_bsl_strs(items)
 }
 
-/// Extract opaque `raw_err_blob` from `ba_eng_exec_job` outcome=1 payload
+/// Extract opaque `raw_err_blob` from `ba_host.eng_exec_job` outcome=1 payload
 /// (`BSL1 [code, message, fix_hint] + lp(raw_err_blob)`), preserving full
 /// `ErrorBody` details when present; otherwise retain `payload` verbatim.
 priv fn jq_extract_failed_error(payload: [u8]) -> Vec<u8> {
@@ -673,7 +673,7 @@ priv fn jq_materialize_raw_event(
     total_frames: i32,
     progress_bits: u64,
     stage: str,
-) -> Vec<u8> needs { ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+) -> Vec<u8> needs { ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let w = BinWriter.with_capacity(40u64 + job_id.len() + stage.len())
     let empty = Vec.new<u8>()
     w.write_lp(empty)
@@ -684,10 +684,24 @@ priv fn jq_materialize_raw_event(
     w.write_u64(progress_bits)
     w.write_lp_str(stage)
     let fields = BinWriter.into_vec(move w)
-    match proto_encode_ctrl(ba_bridge.CTRL_JOB_WAIT_EVENT, fields) {
+    match proto_encode_ctrl(ba_host.CTRL_JOB_WAIT_EVENT, fields) {
         .Ok(out) => out,
         .Err(_) => Vec.new<u8>(),
     }
+}
+
+/// Encode a callback progress event as a `ProgressEvent` JSON blob carrying the job id.
+priv fn jq_cb_progress_json(job_id: str, frame: i32, frames_done: i32, total_frames: i32, progress_bits: u64, stage: str) -> Vec<u8> {
+    let o = std.json.object()
+    o.push("job_id", std.json.Value.Str { value: job_id.clone() })
+    o.push("frame", std.json.Value.from_i64(frame.to_i64()))
+    o.push("frames_done", std.json.Value.from_i64(frames_done.to_i64()))
+    o.push("total_frames", std.json.Value.from_i64(total_frames.to_i64()))
+    let prog: f64 = std.f64.from_bits(progress_bits)
+    let prog_v: std.json.Value = .Number { value: std.json.Number { text: std.json.encode(prog.to_f32()) } }
+    o.push("progress", prog_v)
+    o.push("stage", std.json.Value.Str { value: stage.clone() })
+    std.bytes.of_str(ba_protocol.json_encode_sorted(o.finish()))
 }
 
 /// Exact `JobViewBin` matching `crates/ba-daemon/src/engine_ops.rs::decode_job_view_bin`.
@@ -1006,7 +1020,7 @@ priv fn jq_list_filtered(
     BinWriter.into_vec(move out)
 }
 
-priv fn jq_cancel_inner(job_id: str, reason: str) -> JqCancelInner needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
+priv fn jq_cancel_inner(job_id: str, reason: str) -> JqCancelInner needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let .Some(h) = jq_load_handles() else {
         return JqCancelInner {
             ok: false,
@@ -1115,7 +1129,7 @@ priv fn jq_cancel_inner(job_id: str, reason: str) -> JqCancelInner needs { Os, b
     // `jobs_finish` + `jobs_take_next`. `eng_cancel_render(0)` only signals the
     // installed `RENDER_CANCEL` token and never acquires `h.mtx` or calls `job_cb`.
     if was_running {
-        ba_bridge.Bridge.eng_cancel_render(0u32)
+        ba_host.cancel_render(false)
     }
     Os.cond_broadcast(h.cond)
     Os.mutex_unlock(h.mtx)
@@ -1488,7 +1502,7 @@ pub fn jobs_take_next() -> Option<JobToRun> needs { Os, std.sys.Clock } {
     }
 }
 
-pub fn jobs_finish(ctx: DaemonCtx, job_id: str, outcome: u8, payload: [u8]) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
+pub fn jobs_finish(ctx: DaemonCtx, job_id: str, outcome: u8, payload: [u8]) needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let .Some(h) = jq_load_handles() else {
         return
     }
@@ -1573,7 +1587,7 @@ pub fn jobs_finish(ctx: DaemonCtx, job_id: str, outcome: u8, payload: [u8]) need
     jq_notify_tasks_ended(ctx, job_id, stage)
 }
 
-pub fn jobs_cancel(job_id: str, reason: str) -> JobCancelResult needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
+pub fn jobs_cancel(job_id: str, reason: str) -> JobCancelResult needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let r = jq_cancel_inner(job_id, reason)
     JobCancelResult {
         ok: r.ok,
@@ -1586,13 +1600,13 @@ pub fn jobs_cancel(job_id: str, reason: str) -> JobCancelResult needs { Os, ba_b
 }
 
 /// Request cancellation of the currently running job, if any.
-pub fn jobs_cancel_running(reason: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
+pub fn jobs_cancel_running(reason: str) needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if jobs_running_summary() is .Some((id, _)) {
         let _ = jq_cancel_inner(id, reason)
     }
 }
 
-pub fn jobs_cancel_all_queued(ctx: DaemonCtx, reason: str) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
+pub fn jobs_cancel_all_queued(ctx: DaemonCtx, reason: str) needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let .Some(h) = jq_load_handles() else {
         return
     }
@@ -1692,7 +1706,7 @@ pub fn jobs_status_bin(job_id: str) -> Option<Vec<u8>> needs { Os } {
 /// repeatable `"state"`, `"filter_cmd"` (or `"cmd"`), and `"limit"`.
 /// Returns exact `JobListBin` for `CTRL_JOB_LIST`.
 pub fn jobs_list_bin(filter_bsl: [u8]) -> Vec<u8> needs { Os } {
-    let items = ba_bridge.decode_bsl(filter_bsl)
+    let items = ba_host.decode_bsl(filter_bsl)
     let states = Vec.new<str>()
     let has_states = false
     let has_cmd = false
@@ -1829,7 +1843,7 @@ pub fn jobs_unsubscribe(job_id: str, sub_id: u64) needs { Os } {
 /// Serialize terminal job history as packed LE `BJHB` v2 (matching `engine_ops.rs`).
 /// Materializes any un-encoded `queued`/`running` events via `CTRL_JOB_WAIT_EVENT`.
 /// Returns `.None` if any job is queued or running.
-pub fn jobs_checkpoint_bin() -> Option<Vec<u8>> needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+pub fn jobs_checkpoint_bin() -> Option<Vec<u8>> needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let .Some(h) = jq_load_handles() else {
         return .None
     }
@@ -2098,7 +2112,7 @@ pub fn jobs_restore_history(data: [u8]) -> bool needs { Os } {
     true
 }
 
-/// Called from `@c_fn("ba_daemon_progress_cb")` during `ba_eng_exec_job`.
+/// Called from `@c_fn("ba_daemon_progress_cb")` during `ba_host.eng_exec_job`.
 pub fn jobs_on_progress_cb(ctx_id: u64) needs { Os } {
     let _ = ctx_id
     let .Some(h) = jq_load_handles() else {
@@ -2115,7 +2129,7 @@ pub fn jobs_on_progress_cb(ctx_id: u64) needs { Os } {
     let .Some(has_prog) = r.read_u8() else { return }
     let .Some(stage) = r.read_lp_str() else { return }
     let .Some(_message) = r.read_lp_str() else { return }
-    let .Some(raw_ev) = r.read_lp() else { return }
+    let .Some(_raw_ev) = r.read_lp() else { return }
     let has_frames = r.remaining() >= 12u64
     let frame: i32 = 0i32
     let frames_done: i32 = 0i32
@@ -2167,14 +2181,15 @@ pub fn jobs_on_progress_cb(ctx_id: u64) needs { Os } {
     let ev_done = rec.frames_done
     let ev_total = rec.total_frames
     let ev_prog = rec.progress_bits
-    jq_append_and_fanout_locked(h, mut rec, ev_frame, ev_done, ev_total, ev_prog, stage, move raw_ev)
+    let raw_ev_fixed = jq_cb_progress_json(target_id.clone(), ev_frame, ev_done, ev_total, ev_prog, stage.clone())
+    jq_append_and_fanout_locked(h, mut rec, ev_frame, ev_done, ev_total, ev_prog, stage, move raw_ev_fixed)
     jq_save_record(h, rec)
     Os.cond_broadcast(h.cond)
     Os.mutex_unlock(h.mtx)
 }
 
 /// Called from `@c_fn("ba_daemon_job_cb")` for in-engine `JobBackend` calls.
-pub fn jobs_on_backend_cb(ctx_id: u64, op: u32) -> i32 needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs } {
+pub fn jobs_on_backend_cb(ctx_id: u64, op: u32) -> i32 needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let _ = ctx_id
     if op == JQ_CB_NOOP {
         return 0
@@ -2206,7 +2221,7 @@ pub fn jobs_on_backend_cb(ctx_id: u64, op: u32) -> i32 needs { Os, ba_bridge.Bri
             let _ = Os.cb_set_out(jq_encode_err_bsl("INTERNAL_ERROR", "malformed job.list limit", ""))
             return -1
         }
-        let states = if has_states { ba_bridge.decode_bsl(states_raw) } else { Vec.new<str>() }
+        let states = if has_states { ba_host.decode_bsl(states_raw) } else { Vec.new<str>() }
         let out = jq_list_filtered(has_states, states, has_cmd, cmd, has_limit, limit)
         let _ = Os.cb_set_out(out)
         return 0

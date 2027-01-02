@@ -1,0 +1,1500 @@
+namespace ba_cloth_gpu
+
+// Legacy XPBD cloth and solid-tetrahedron solver host orchestration. Mirrors
+// gpu.rs, gpu/skin.rs and gpu/stream.rs: persistent GPU state, per-substep
+// Step uniform records in a persistent buffer, exact fabric/solid dispatch
+// order, the 16-frame capture window and the shared Runner/KernelCache model.
+
+priv struct slv_Build {
+    priv model: SolverModel
+    priv initial: Vec<[f32; 3]>
+    priv pins: Vec<f32>
+    priv rules: Vec<u32>
+    priv incident: Vec<u32>
+}
+
+priv struct slv_Step {
+    priv gravity: [f32; 4]
+    priv wind: [f32; 4]
+    priv air: [f32; 4]
+    priv distances: [f32; 4]
+    priv time: [f32; 4]
+    priv follow: [f32; 4]
+    priv counts: [u32; 4]
+    priv batch: [u32; 4]
+}
+
+pub struct Solver {
+    pub upload_ms: f64
+    pub readback_ms: f64
+    pub transfers: u64
+    pub bytes: u64
+    priv scope: str
+    priv steps_name: str
+    priv particles_name: str
+    priv rules_name: str
+    priv animation_name: str
+    priv incident_name: str
+    priv collider_name: str
+    priv grid_name: str
+    priv snap_name: str
+    priv planes_name: str
+    priv capture_name: str
+    priv model: SolverModel
+    priv settings: Settings
+    priv faces: Vec<[u32; 3]>
+    priv motion: Vec<[f32; 8]>
+    priv capacity: u64
+    priv queued: u64
+    priv particles_bytes: u64
+    priv rules_bytes: u64
+    priv animation_bytes: u64
+    priv incident_bytes: u64
+    priv collider_bytes: u64
+    priv capture_bytes: u64
+    priv grid_bytes: u64
+    priv snap_bytes: u64
+    priv planes_bytes: u64
+    priv uniform_bytes: u64
+    priv uniform_words: u64
+    priv stride: u64
+    priv stride_words: u32
+    priv records: u64
+    priv buckets: u32
+    priv uniform_scratch: Vec<u32>
+    priv first_frame: bool
+    priv launch_next: bool
+    priv has_skin: bool
+    priv skin_vertices: u64
+    priv skin: Option<SkinState>
+    priv sig_predict: graphics.dispatch.Kernel
+    priv sig_project: graphics.dispatch.Kernel
+    priv sig_scatter: graphics.dispatch.Kernel
+    priv sig_finish: graphics.dispatch.Kernel
+    priv sig_transfer: graphics.dispatch.Kernel
+    priv sig_resolve: graphics.dispatch.Kernel
+    priv sig_freeze: graphics.dispatch.Kernel
+    priv sig_hinge: graphics.dispatch.Kernel
+    priv sig_polish: graphics.dispatch.Kernel
+    priv sig_residual: graphics.dispatch.Kernel
+    priv sig_recover: graphics.dispatch.Kernel
+    priv sig_strain: graphics.dispatch.Kernel
+    priv sig_accelerate: graphics.dispatch.Kernel
+    priv sig_refresh: graphics.dispatch.Kernel
+    priv sig_curvature: graphics.dispatch.Kernel
+}
+
+priv fn slv_bytes_to_words(b: [u8]) -> Vec<u32> fails { Error } {
+    if b.len() % 4u64 != 0u64 {
+        fail err("invalid XPBD rule or incident buffer length")
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(b.len() / 4u64)
+    let i = 0u64
+    while i < b.len() {
+        out.push(std.bytes.load_u32_le(b, i))
+        i = i + 4u64
+    }
+    out
+}
+
+priv fn slv_validate_model_and_input(
+    inv: [f32],
+    batches: [Batch],
+    air: [f32; 3],
+    embedded: u64,
+    dup_inv_len: u64,
+    dup_batches_len: u64,
+    dup_embedded: u64,
+    initial: [[f32; 3]],
+    pins: [f32],
+    rules: [u32],
+    incident: [u32],
+) fails { Error } {
+    let n = inv.len()
+    if n == 0u64 || n > std.u32.MAX.to_u64() {
+        fail err("invalid XPBD solver model")
+    }
+    if initial.len() != n || pins.len() != n {
+        fail err("invalid XPBD solver input")
+    }
+    if dup_inv_len != n || dup_batches_len != batches.len() || dup_embedded != embedded {
+        fail err("inconsistent XPBD solver input model")
+    }
+    for i in 0u64..n {
+        if !std.f32.is_finite(inv[i]) {
+            fail err("invalid XPBD inverse mass")
+        }
+        let p = initial[i]
+        if !std.f32.is_finite(p[0u64])
+            || !std.f32.is_finite(p[1u64])
+            || !std.f32.is_finite(p[2u64]) {
+            fail err("invalid positions or changing topology")
+        }
+        if !std.f32.is_finite(pins[i]) {
+            fail err("invalid XPBD pin weights")
+        }
+    }
+    for k in 0u64..3u64 {
+        if !std.f32.is_finite(air[k]) {
+            fail err("invalid XPBD air parameters")
+        }
+    }
+    let solid = embedded != 0u64
+    if solid && embedded > std.u32.MAX.to_u64() {
+        fail err("collider too large")
+    }
+    let rule_words = if solid { 28u64 } else { 12u64 }
+    if rules.len() % rule_words != 0u64 {
+        fail err("invalid XPBD rule buffer length")
+    }
+    let rule_count = rules.len() / rule_words
+    for bi in 0u64..batches.len() {
+        let b = batches[bi]
+        if solid && b.bend {
+            fail err("invalid XPBD constraint batch kind")
+        }
+        let end = std.u64.checked_add(b.start.to_u64(), b.count.to_u64()) catch {
+            _ => fail err("invalid XPBD constraint batch range")
+        }
+        if end > rule_count {
+            fail err("XPBD constraint batch exceeds rule count")
+        }
+    }
+    if solid {
+        for ri in 0u64..rule_count {
+            let base = ri * rule_words
+            for k in 0u64..4u64 {
+                if rules[base + k].to_u64() >= n {
+                    fail err("XPBD rule vertex index out of range")
+                }
+            }
+        }
+        let expected = std.u64.checked_mul(embedded, 8u64) catch {
+            _ => fail err("invalid XPBD embedding buffer")
+        }
+        if incident.len() != expected {
+            fail err("invalid XPBD embedding buffer length")
+        }
+        for si in 0u64..embedded {
+            let base = si * 8u64
+            for k in 0u64..4u64 {
+                if incident[base + k].to_u64() >= n {
+                    fail err("XPBD embedding vertex index out of range")
+                }
+            }
+        }
+    } else {
+        for ri in 0u64..rule_count {
+            let base = ri * rule_words
+            if rules[base].to_u64() >= n || rules[base + 1u64].to_u64() >= n {
+                fail err("XPBD rule vertex index out of range")
+            }
+        }
+        for bi in 0u64..batches.len() {
+            let b = batches[bi]
+            if b.bend {
+                let start = b.start.to_u64()
+                let end = std.u64.checked_add(start, b.count.to_u64()) catch {
+                    _ => fail err("invalid XPBD constraint batch range")
+                }
+                let ri = start
+                while ri < end {
+                    let base = ri * rule_words
+                    for k in 0u64..4u64 {
+                        if rules[base + k].to_u64() >= n {
+                            fail err("XPBD rule vertex index out of range")
+                        }
+                    }
+                    ri = ri + 1u64
+                }
+            }
+        }
+        if incident.len() < n + 1u64 {
+            fail err("invalid XPBD incident buffer length")
+        }
+        let total = incident.len()
+        let last = incident[0u64].to_u64()
+        if last < n + 1u64 || last > total {
+            fail err("invalid XPBD incident CSR offset")
+        }
+        let oi = 0u64
+        while oi <= n {
+            let cur = incident[oi].to_u64()
+            if cur < n + 1u64 || cur > total {
+                fail err("invalid XPBD incident CSR offset")
+            }
+            if oi > 0u64 && cur < last {
+                fail err("invalid XPBD incident CSR ordering")
+            }
+            last = cur
+            oi = oi + 1u64
+        }
+        let tether_words = std.u64.checked_mul(n, 2u64) catch {
+            _ => fail err("invalid XPBD incident buffer")
+        }
+        let tether_end = std.u64.checked_add(last, tether_words) catch {
+            _ => fail err("invalid XPBD incident buffer")
+        }
+        if tether_end > total {
+            fail err("invalid XPBD incident buffer length")
+        }
+        let ti = 0u64
+        while ti < n {
+            let fixed = incident[last + ti * 2u64]
+            if fixed != std.u32.MAX && fixed.to_u64() >= n {
+                fail err("XPBD tether vertex index out of range")
+            }
+            ti = ti + 1u64
+        }
+    }
+}
+
+priv fn slv_find_root(mut parents: [u64], start_v: u64) -> u64 {
+    let v = start_v
+    while parents[v] != v {
+        parents[v] = parents[parents[v]]
+        v = parents[v]
+    }
+    v
+}
+
+priv fn slv_dvec(p: [f32; 3]) -> [f64; 3] {
+    [p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()]
+}
+
+priv fn slv_collider_indices(
+    triangles: [[u32; 3]],
+    body: [[f32; 3]],
+    solid: bool,
+) -> Vec<[u32; 4]> {
+    if triangles.len() == 0u64 {
+        let one: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(1u64)
+        one.push([0u32, 0u32, 0u32, 0u32])
+        return one
+    }
+    let out: Vec<[u32; 4]> = Vec.with_capacity<[u32; 4]>(triangles.len())
+    for i in 0u64..triangles.len() {
+        let t = triangles[i]
+        out.push([t[0u64], t[1u64], t[2u64], 0u32])
+    }
+    if solid {
+        return out
+    }
+    let n = body.len()
+    let parents: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        parents.push(i)
+    }
+    let edges: Map<u64, [i64; 2]> = Map.new<u64, [i64; 2]>()
+    for fi in 0u64..triangles.len() {
+        let t = triangles[fi]
+        let a = t[0u64]
+        let b = t[1u64]
+        let c = t[2u64]
+        let pairs = [[a, b], [b, c], [c, a]]
+        for ei in 0u64..3u64 {
+            let e = pairs[ei]
+            let x = e[0u64]
+            let y = e[1u64]
+            let rx = slv_find_root(mut parents, x.to_u64())
+            let ry = slv_find_root(mut parents, y.to_u64())
+            parents[rx] = ry
+            let lo = if x < y { x } else { y }
+            let hi = if x < y { y } else { x }
+            let key = (lo.to_u64() << 32u64) | hi.to_u64()
+            let prev = edges.lookup(key) ?? [0i64, 0i64]
+            prev[0u64] = prev[0u64] + 1i64
+            if x < y {
+                prev[1u64] = prev[1u64] + 1i64
+            } else {
+                prev[1u64] = prev[1u64] - 1i64
+            }
+            edges.insert(key, prev)
+        }
+    }
+    let closed: Vec<bool> = Vec.filled(n, true)
+    let entries = edges.into_entries()
+    for entry in entries {
+        let key = entry.0
+        let pair = entry.1
+        if pair[0u64] != 2i64 || pair[1u64] != 0i64 {
+            let a = (key >> 32u64).to_u32()
+            let r = slv_find_root(mut parents, a.to_u64())
+            closed[r] = false
+        }
+    }
+    let volume: Vec<f64> = Vec.filled(n, 0.0f64)
+    for fi in 0u64..triangles.len() {
+        let t = triangles[fi]
+        let a = t[0u64]
+        let b = t[1u64]
+        let c = t[2u64]
+        let id = slv_find_root(mut parents, a.to_u64())
+        let origin = slv_dvec(body[id])
+        let x = d3_sub(slv_dvec(body[a.to_u64()]), origin)
+        let y = d3_sub(slv_dvec(body[b.to_u64()]), origin)
+        let z = d3_sub(slv_dvec(body[c.to_u64()]), origin)
+        volume[id] = volume[id] + d3_dot(x, d3_cross(y, z))
+    }
+    for fi in 0u64..out.len() {
+        let id = slv_find_root(mut parents, out[fi][0u64].to_u64())
+        if closed[id] && volume[id] > 1e-12f64 {
+            let f = out[fi]
+            f[3u64] = 1u32
+            out[fi] = f
+        }
+    }
+    out
+}
+
+priv fn slv_required(
+    sizes: [u64; 8],
+    steps: u64,
+    stride: u64,
+    capture_bytes: u64,
+) -> (u64, u64) fails { Error } {
+    let base = 0u64
+    for i in 0u64..8u64 {
+        base = checked_add_u64(base, sizes[i])?
+    }
+    let uniform = checked_mul_u64(steps, stride)?
+    let capture = checked_mul_u64(capture_bytes, 2u64)?
+    let total = checked_add_u64(checked_add_u64(base, uniform)?, capture)?
+    (total, uniform)
+}
+
+priv fn slv_declare(
+    mut list: graphics.dispatch.List,
+    name: str,
+    bytes: u64,
+    gen: u64,
+    host_seeded: bool,
+) -> graphics.dispatch.ResourceId {
+    if list.find(name) is .Some(id) {
+        return id
+    }
+    push_persistent(mut list, name, bytes, gen, host_seeded)
+}
+
+priv fn slv_motion_words_range(motion: [[f32; 8]], from: u64, to: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>((to - from) * 8u64)
+    let i = from
+    while i < to {
+        let pair = motion[i]
+        for j in 0u64..4u64 {
+            out.push(std.f32.to_bits(pair[j]))
+        }
+        for j in 4u64..8u64 {
+            out.push(std.f32.to_bits(pair[j]))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn slv_write_step(mut out: Vec<u32>, at_word: u64, step: slv_Step) {
+    let base = at_word
+    for j in 0u64..4u64 {
+        out[base + j] = std.f32.to_bits(step.gravity[j])
+        out[base + 4u64 + j] = std.f32.to_bits(step.wind[j])
+        out[base + 8u64 + j] = std.f32.to_bits(step.air[j])
+        out[base + 12u64 + j] = std.f32.to_bits(step.distances[j])
+        out[base + 16u64 + j] = std.f32.to_bits(step.time[j])
+        out[base + 20u64 + j] = std.f32.to_bits(step.follow[j])
+    }
+    for j in 0u64..4u64 {
+        out[base + 24u64 + j] = step.counts[j]
+        out[base + 28u64 + j] = step.batch[j]
+    }
+}
+
+priv fn slv_dispatch_at(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    items: u64,
+    steps_id: graphics.dispatch.ResourceId,
+    offset: u64,
+    slots: [SlotBind],
+) fails { Error } {
+    if items == 0u64 {
+        return
+    }
+    let groups = div_ceil_u64(items, 128u64)
+    let ext = extent_groups(groups)?
+    push_dispatch_ubo_buf(mut list, sig, ext, steps_id, offset, 128u64, slots)?
+}
+
+priv fn slv_dispatch_state(
+    mut list: graphics.dispatch.List,
+    s: Solver,
+    state: u32,
+    items: u64,
+    steps_id: graphics.dispatch.ResourceId,
+    offset: u64,
+    slots: [SlotBind],
+) fails { Error } {
+    if state == 0u32 {
+        slv_dispatch_at(mut list, s.sig_strain.clone(), items, steps_id, offset, slots)?
+    } else if state == 1u32 {
+        slv_dispatch_at(mut list, s.sig_freeze.clone(), items, steps_id, offset, slots)?
+    } else if state == 2u32 {
+        slv_dispatch_at(mut list, s.sig_refresh.clone(), items, steps_id, offset, slots)?
+    } else if state == 3u32 {
+        slv_dispatch_at(mut list, s.sig_accelerate.clone(), items, steps_id, offset, slots)?
+    } else if state == 4u32 {
+        slv_dispatch_at(mut list, s.sig_polish.clone(), items, steps_id, offset, slots)?
+    } else {
+        slv_dispatch_at(mut list, s.sig_residual.clone(), items, steps_id, offset, slots)?
+    }
+}
+
+priv struct slv_Sigs {
+    priv predict: graphics.dispatch.Kernel
+    priv project: graphics.dispatch.Kernel
+    priv scatter: graphics.dispatch.Kernel
+    priv finish: graphics.dispatch.Kernel
+    priv transfer: graphics.dispatch.Kernel
+    priv resolve: graphics.dispatch.Kernel
+    priv freeze: graphics.dispatch.Kernel
+    priv hinge: graphics.dispatch.Kernel
+    priv polish: graphics.dispatch.Kernel
+    priv residual: graphics.dispatch.Kernel
+    priv recover: graphics.dispatch.Kernel
+    priv strain: graphics.dispatch.Kernel
+    priv accelerate: graphics.dispatch.Kernel
+    priv refresh: graphics.dispatch.Kernel
+    priv curvature: graphics.dispatch.Kernel
+}
+
+priv fn slv_register_kernels(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    solid: bool,
+) -> slv_Sigs needs { graphics.gpu.Gpu } fails { Error } {
+    let predict = cache.ensure_prog(
+        mut runner,
+        "cloth.predict",
+        prog_cloth_predict(),
+        PW_CLOTH_PREDICT,
+        MSL_CLOTH_PREDICT,
+        SPV_CLOTH_PREDICT_B64,
+    )?
+    let scatter = cache.ensure_prog(
+        mut runner,
+        "cloth.scatter",
+        prog_cloth_scatter(),
+        PW_CLOTH_SCATTER,
+        MSL_CLOTH_SCATTER,
+        SPV_CLOTH_SCATTER_B64,
+    )?
+    let finish = cache.ensure_prog(
+        mut runner,
+        "cloth.finish",
+        prog_cloth_finish(),
+        PW_CLOTH_FINISH,
+        MSL_CLOTH_FINISH,
+        SPV_CLOTH_FINISH_B64,
+    )?
+    let project = if solid {
+        cache.ensure_prog(
+            mut runner,
+            "cloth.tet.tetra",
+            prog_tet_tetra(),
+            PW_TET_TETRA,
+            MSL_TET_TETRA,
+            SPV_TET_TETRA_B64,
+        )?
+    } else {
+        cache.ensure_prog(
+            mut runner,
+            "cloth.fabric.distance_rule",
+            prog_fabric_distance_rule(),
+            PW_FABRIC_DISTANCE_RULE,
+            MSL_FABRIC_DISTANCE_RULE,
+            SPV_FABRIC_DISTANCE_RULE_B64,
+        )?
+    }
+    let transfer = if solid {
+        cache.ensure_prog(
+            mut runner,
+            "cloth.tet.embed",
+            prog_tet_embed(),
+            PW_TET_EMBED,
+            MSL_TET_EMBED,
+            SPV_TET_EMBED_B64,
+        )?
+    } else {
+        predict.clone()
+    }
+    let resolve = if solid {
+        predict.clone()
+    } else {
+        cache.ensure_prog(
+            mut runner,
+            "cloth.resolve",
+            prog_cloth_resolve(),
+            PW_CLOTH_RESOLVE,
+            MSL_CLOTH_RESOLVE,
+            SPV_CLOTH_RESOLVE_B64,
+        )?
+    }
+    let freeze = if solid {
+        predict.clone()
+    } else {
+        cache.ensure_prog(
+            mut runner,
+            "cloth.freeze",
+            prog_cloth_freeze(),
+            PW_CLOTH_FREEZE,
+            MSL_CLOTH_FREEZE,
+            SPV_CLOTH_FREEZE_B64,
+        )?
+    }
+    let hinge = if solid {
+        predict.clone()
+    } else {
+        cache.ensure_prog(
+            mut runner,
+            "cloth.fabric.hinge",
+            prog_fabric_hinge(),
+            PW_FABRIC_HINGE,
+            MSL_FABRIC_HINGE,
+            SPV_FABRIC_HINGE_B64,
+        )?
+    }
+    let polish = if solid {
+        predict.clone()
+    } else {
+        cache.ensure_prog(
+            mut runner,
+            "cloth.fabric.polish",
+            prog_fabric_polish(),
+            PW_FABRIC_POLISH,
+            MSL_FABRIC_POLISH,
+            SPV_FABRIC_POLISH_B64,
+        )?
+    }
+    let residual = if solid {
+        predict.clone()
+    } else {
+        cache.ensure_prog(
+            mut runner,
+            "cloth.fabric.residual",
+            prog_fabric_residual(),
+            PW_FABRIC_RESIDUAL,
+            MSL_FABRIC_RESIDUAL,
+            SPV_FABRIC_RESIDUAL_B64,
+        )?
+    }
+    let recover = if solid {
+        predict.clone()
+    } else {
+        cache.ensure_prog(
+            mut runner,
+            "cloth.fabric.recover",
+            prog_fabric_recover(),
+            PW_FABRIC_RECOVER,
+            MSL_FABRIC_RECOVER,
+            SPV_FABRIC_RECOVER_B64,
+        )?
+    }
+    let strain = if solid {
+        predict.clone()
+    } else {
+        cache.ensure_prog(
+            mut runner,
+            "cloth.fabric.strain",
+            prog_fabric_strain(),
+            PW_FABRIC_STRAIN,
+            MSL_FABRIC_STRAIN,
+            SPV_FABRIC_STRAIN_B64,
+        )?
+    }
+    let accelerate = if solid {
+        predict.clone()
+    } else {
+        cache.ensure_prog(
+            mut runner,
+            "cloth.accelerate",
+            prog_cloth_accelerate(),
+            PW_CLOTH_ACCELERATE,
+            MSL_CLOTH_ACCELERATE,
+            SPV_CLOTH_ACCELERATE_B64,
+        )?
+    }
+    let refresh = if solid {
+        predict.clone()
+    } else {
+        cache.ensure_prog(
+            mut runner,
+            "cloth.refresh",
+            prog_cloth_refresh(),
+            PW_CLOTH_REFRESH,
+            MSL_CLOTH_REFRESH,
+            SPV_CLOTH_REFRESH_B64,
+        )?
+    }
+    let curvature = if solid {
+        predict.clone()
+    } else {
+        cache.ensure_prog(
+            mut runner,
+            "cloth.fabric.curvature",
+            prog_fabric_curvature(),
+            PW_FABRIC_CURVATURE,
+            MSL_FABRIC_CURVATURE,
+            SPV_FABRIC_CURVATURE_B64,
+        )?
+    }
+    slv_Sigs {
+        predict: predict
+        project: project
+        scatter: scatter
+        finish: finish
+        transfer: transfer
+        resolve: resolve
+        freeze: freeze
+        hinge: hinge
+        polish: polish
+        residual: residual
+        recover: recover
+        strain: strain
+        accelerate: accelerate
+        refresh: refresh
+        curvature: curvature
+    }
+}
+
+priv fn slv_build(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    inp: slv_Build,
+    settings: Settings,
+    body: [[f32; 3]],
+    triangles: [[u32; 3]],
+) -> Solver needs { graphics.gpu.Gpu } fails { Error } {
+    let solid = inp.model.embedded != 0u64
+    Settings.validate(settings, solid)?
+    let n = inp.model.inv.len()
+    let m = triangles.len()
+    let body_len = body.len()
+    let output = if inp.model.embedded == 0u64 { n } else { inp.model.embedded }
+    check_points(body, body_len)?
+    check_faces(triangles, body_len)?
+    if inp.initial.len() != n {
+        fail err("invalid positions or changing topology")
+    }
+    if n > std.u32.MAX.to_u64()
+        || m > std.u32.MAX.to_u64()
+        || body_len > std.u32.MAX.to_u64()
+        || output > std.u32.MAX.to_u64() {
+        fail err("collider too large")
+    }
+    let rules_raw_bytes = inp.rules.len() * 4u64
+    let incident_raw_bytes = inp.incident.len() * 4u64
+    let (buckets, sizes, steps) = try {
+        let mx = std.num.max(n, m)
+        let doubled = checked_mul_u64(mx, 2u64)?
+        let b = checked_next_pow2_u64(doubled)?
+        if b > std.u32.MAX.to_u64() {
+            fail err("collider too large")
+        }
+        let gw0 = checked_mul_u64(b, 3u64)?
+        let gw1 = checked_add_u64(gw0, n)?
+        let gw2 = checked_mul_u64(m, 8u64)?
+        let grid_words = checked_add_u64(gw1, gw2)?
+        let it_min = std.num.min(settings.iterations.to_u64(), 2u64)
+        let batch_sweeps = checked_mul_u64(it_min, inp.model.batches.len())?
+        let per_sub = checked_add_u64(batch_sweeps, 1u64)?
+        let steps = checked_mul_u64(settings.substeps.to_u64(), per_sub)?
+        let sizes: [u64; 8] = [
+            checked_mul_u64(n, 48u64)?,
+            rules_raw_bytes,
+            checked_mul_u64(checked_add_u64(n, body_len)?, 32u64)?,
+            incident_raw_bytes,
+            checked_mul_u64(std.num.max(m, 1u64), 16u64)?,
+            checked_mul_u64(grid_words, 4u64)?,
+            checked_mul_u64(std.num.max(n, output), 16u64)?,
+            checked_mul_u64(n, if solid { 16u64 } else { 48u64 })?,
+        ]
+        (b, sizes, steps)
+    } catch {
+        _ => fail err("collider too large")
+    }
+    let budget = budget_bytes(settings.budget_mb)
+    let cap_raw = 16777216u64 / (16u64 * std.num.max(output, 1u64))
+    let capacity = std.num.clamp(cap_raw, 1u64, 16u64)
+    let capture_bytes = try {
+        checked_mul_u64(checked_mul_u64(capacity, 16u64)?, output)?
+    } catch {
+        _ => fail err("collider too large")
+    }
+    let pre = try {
+        slv_required(sizes, steps, 256u64, capture_bytes)?
+    } catch {
+        _ => fail err("collider too large")
+    }
+    let pre_total = pre.0
+    if pre_total > budget {
+        fail err("XPBD VRAM budget exceeded")
+    }
+    let caps = graphics.gpu.Gpu.capabilities()
+    let stride = uniform_align(caps)
+    let (total_bytes, uniform_bytes) = try {
+        slv_required(sizes, steps, stride, capture_bytes)?
+    } catch {
+        _ => fail err("collider too large")
+    }
+    let per_buf_max = storage_limit(caps)
+    let max_items = std.num.max(std.num.max(n, m), output)
+    let too_large = false
+    for i in 0u64..8u64 {
+        if sizes[i] > per_buf_max {
+            too_large = true
+        }
+    }
+    try {
+        check_dispatch_dim(caps, max_items, 128u32)?
+    } catch {
+        _ => fail err("XPBD allocation exceeds GPU limits")
+    }
+    if total_bytes > budget
+        || caps.max_storage_buffers_per_stage < 8u32
+        || too_large
+        || uniform_bytes > caps.max_buffer_size {
+        fail err("XPBD allocation exceeds GPU limits")
+    }
+    let stride_words = (stride / 4u64).to_u32()
+    let uniform_words = uniform_bytes / 4u64
+    let records = steps
+    let particles_bytes = sizes[0u64]
+    let rules_bytes = if sizes[1u64] == 0u64 { 4u64 } else { sizes[1u64] }
+    let animation_bytes = sizes[2u64]
+    let incident_bytes = if sizes[3u64] == 0u64 { 4u64 } else { sizes[3u64] }
+    let collider_bytes = sizes[4u64]
+    let grid_bytes = sizes[5u64]
+    let snap_bytes = sizes[6u64]
+    let planes_bytes = sizes[7u64]
+    check_u32_words(uniform_bytes, "solver uniform buffer")?
+    check_u32_words(particles_bytes, "solver particles buffer")?
+    check_u32_words(rules_bytes, "solver rules buffer")?
+    check_u32_words(animation_bytes, "solver animation buffer")?
+    check_u32_words(incident_bytes, "solver incident buffer")?
+    check_u32_words(collider_bytes, "solver collider buffer")?
+    check_u32_words(grid_bytes, "solver grid buffer")?
+    check_u32_words(snap_bytes, "solver snap buffer")?
+    check_u32_words(planes_bytes, "solver planes buffer")?
+    check_u32_words(capture_bytes, "solver capture buffer")?
+    let total_vertices = n + body_len
+    let motion: Vec<[f32; 8]> = Vec.with_capacity<[f32; 8]>(total_vertices)
+    for i in 0u64..total_vertices {
+        let p = if i < n { inp.initial[i] } else { body[i - n] }
+        let pin = if i < inp.pins.len() { inp.pins[i] } else { 0.0f32 }
+        motion.push([p[0u64], p[1u64], p[2u64], pin, p[0u64], p[1u64], p[2u64], pin])
+    }
+    let motion_words = slv_motion_words_range(motion.view_of(), 0u64, total_vertices)
+    let particles_words: Vec<u32> = Vec.with_capacity<u32>(n * 12u64)
+    for i in 0u64..n {
+        let p = inp.initial[i]
+        let inv = inp.model.inv[i]
+        particles_words.push(std.f32.to_bits(p[0u64]))
+        particles_words.push(std.f32.to_bits(p[1u64]))
+        particles_words.push(std.f32.to_bits(p[2u64]))
+        particles_words.push(std.f32.to_bits(inv))
+        particles_words.push(std.f32.to_bits(p[0u64]))
+        particles_words.push(std.f32.to_bits(p[1u64]))
+        particles_words.push(std.f32.to_bits(p[2u64]))
+        particles_words.push(0u32)
+        particles_words.push(0u32)
+        particles_words.push(0u32)
+        particles_words.push(0u32)
+        particles_words.push(0u32)
+    }
+    let indices = slv_collider_indices(triangles, body, solid)
+    let indices_words: Vec<u32> = Vec.with_capacity<u32>(indices.len() * 4u64)
+    for i in 0u64..indices.len() {
+        let f = indices[i]
+        indices_words.push(f[0u64])
+        indices_words.push(f[1u64])
+        indices_words.push(f[2u64])
+        indices_words.push(f[3u64])
+    }
+    let steps_words: Vec<u32> = Vec.filled(uniform_words, 0u32)
+    let sigs = slv_register_kernels(mut runner, mut cache, solid)?
+    let scope = cache.alloc_scope("cloth.solver")
+    let steps_name = "${scope}steps"
+    let particles_name = "${scope}particles"
+    let rules_name = "${scope}rules"
+    let animation_name = "${scope}animation"
+    let incident_name = "${scope}incident"
+    let collider_name = "${scope}collider"
+    let grid_name = "${scope}grid"
+    let snap_name = "${scope}snap"
+    let planes_name = "${scope}planes"
+    let capture_name = "${scope}capture"
+    runner_write(mut runner, steps_name, steps_words.view_of(), 0u64)
+    runner_write(mut runner, particles_name, particles_words.view_of(), 0u64)
+    if inp.rules.len() == 0u64 {
+        let zero: Vec<u32> = Vec.filled(1u64, 0u32)
+        runner_write(mut runner, rules_name, zero.view_of(), 0u64)
+    } else {
+        runner_write(mut runner, rules_name, inp.rules.view_of(), 0u64)
+    }
+    runner_write(mut runner, animation_name, motion_words.view_of(), 0u64)
+    if inp.incident.len() == 0u64 {
+        let zero: Vec<u32> = Vec.filled(1u64, 0u32)
+        runner_write(mut runner, incident_name, zero.view_of(), 0u64)
+    } else {
+        runner_write(mut runner, incident_name, inp.incident.view_of(), 0u64)
+    }
+    runner_write(mut runner, collider_name, indices_words.view_of(), 0u64)
+    Solver {
+        upload_ms: 0.0f64
+        readback_ms: 0.0f64
+        transfers: 0u64
+        bytes: total_bytes
+        scope: scope
+        steps_name: steps_name
+        particles_name: particles_name
+        rules_name: rules_name
+        animation_name: animation_name
+        incident_name: incident_name
+        collider_name: collider_name
+        grid_name: grid_name
+        snap_name: snap_name
+        planes_name: planes_name
+        capture_name: capture_name
+        model: SolverModel {
+            inv: inp.model.inv.clone()
+            batches: inp.model.batches.clone()
+            air: inp.model.air
+            embedded: inp.model.embedded
+            reinforced: inp.model.reinforced
+        }
+        settings: Settings.duplicate(settings)
+        faces: triangles.to_vec()
+        motion: motion
+        capacity: capacity
+        queued: 0u64
+        particles_bytes: particles_bytes
+        rules_bytes: rules_bytes
+        animation_bytes: animation_bytes
+        incident_bytes: incident_bytes
+        collider_bytes: collider_bytes
+        capture_bytes: capture_bytes
+        grid_bytes: grid_bytes
+        snap_bytes: snap_bytes
+        planes_bytes: planes_bytes
+        uniform_bytes: uniform_bytes
+        uniform_words: uniform_words
+        stride: stride
+        stride_words: stride_words
+        records: records
+        buckets: buckets.to_u32()
+        uniform_scratch: steps_words
+        first_frame: true
+        launch_next: false
+        has_skin: false
+        skin_vertices: 0u64
+        skin: .None
+        sig_predict: sigs.predict.clone()
+        sig_project: sigs.project.clone()
+        sig_scatter: sigs.scatter.clone()
+        sig_finish: sigs.finish.clone()
+        sig_transfer: sigs.transfer.clone()
+        sig_resolve: sigs.resolve.clone()
+        sig_freeze: sigs.freeze.clone()
+        sig_hinge: sigs.hinge.clone()
+        sig_polish: sigs.polish.clone()
+        sig_residual: sigs.residual.clone()
+        sig_recover: sigs.recover.clone()
+        sig_strain: sigs.strain.clone()
+        sig_accelerate: sigs.accelerate.clone()
+        sig_refresh: sigs.refresh.clone()
+        sig_curvature: sigs.curvature.clone()
+    }
+}
+
+pub fn Solver.new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    topology: Topology,
+    settings: Settings,
+    body: [[f32; 3]],
+    triangles: [[u32; 3]],
+) -> Solver needs { graphics.gpu.Gpu } fails { Error } {
+    let model = SolverModel {
+        inv: topology.inv.clone()
+        batches: topology.batches.clone()
+        air: [topology.fabric.drag, topology.fabric.lift, topology.fabric.friction]
+        embedded: 0u64
+        reinforced: false
+    }
+    let inp = slv_Build {
+        model: model
+        initial: topology.rest.clone()
+        pins: topology.pins.clone()
+        rules: topology.rules_words.clone()
+        incident: topology.incident.clone()
+    }
+    slv_build(mut runner, mut cache, inp, settings, body, triangles)?
+}
+
+pub fn Solver.from_model(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    model: SolverModel,
+    input: SolverInput,
+    settings: Settings,
+    body: [[f32; 3]],
+    triangles: [[u32; 3]],
+) -> Solver needs { graphics.gpu.Gpu } fails { Error } {
+    let rules_words = slv_bytes_to_words(input.rules.view_of())?
+    let incident_words = slv_bytes_to_words(input.incident.view_of())?
+    slv_validate_model_and_input(
+        model.inv.view_of(),
+        model.batches.view_of(),
+        model.air,
+        model.embedded,
+        input.model.inv.len(),
+        input.model.batches.len(),
+        input.model.embedded,
+        input.initial.view_of(),
+        input.pins.view_of(),
+        rules_words.view_of(),
+        incident_words.view_of(),
+    )?
+    let inp = slv_Build {
+        model: SolverModel {
+            inv: model.inv.clone()
+            batches: model.batches.clone()
+            air: model.air
+            embedded: model.embedded
+            reinforced: model.reinforced
+        }
+        initial: input.initial.clone()
+        pins: input.pins.clone()
+        rules: move rules_words
+        incident: move incident_words
+    }
+    slv_build(mut runner, mut cache, inp, settings, body, triangles)?
+}
+
+pub fn Solver.relax_pins(mut s: Solver) {
+    if !s.settings.relax_pins {
+        s.first_frame = true
+    }
+    s.settings.relax_pins = true
+}
+
+pub fn Solver.adapter(s: Solver) -> str needs { graphics.gpu.Gpu } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    let label = backend_label(caps.backend)
+    "GPU (${label})"
+}
+
+pub fn Solver.capacity(s: Solver) -> u64 {
+    s.capacity
+}
+
+pub fn Solver.pending(s: Solver) -> u64 {
+    s.queued
+}
+
+pub fn Solver.launch(mut s: Solver) {
+    s.launch_next = true
+}
+
+pub fn Solver.bind_colliders(
+    mut s: Solver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    vertices: [BindVertex],
+    initial: [[f32; 16]],
+) -> () needs { graphics.gpu.Gpu } fails { Error } {
+    if s.has_skin || s.transfers != 0u64 || s.queued != 0u64 {
+        fail err("bind colliders before stepping")
+    }
+    let n = s.model.inv.len()
+    let room = s.motion.len() - n
+    let count = vertices.len()
+    if count == 0u64
+        || count > room
+        || (vertices.len() == 0u64) != (initial.len() == 0u64) {
+        fail err("invalid cloth collider bindings")
+    }
+    let budget = budget_bytes(s.settings.budget_mb)
+    let skin = sks_new_skin(
+        mut runner,
+        mut cache,
+        s.scope.clone(),
+        n,
+        s.faces.len(),
+        s.settings.substeps,
+        s.stride_words,
+        s.records,
+        vertices,
+        initial,
+        s.bytes,
+        budget,
+    )?
+    let charged = skin.charged
+    let skin_vertices = skin.vertices
+    s.bytes = s.bytes + charged
+    s.skin = .Some(skin)
+    s.has_skin = true
+    s.skin_vertices = skin_vertices
+}
+
+pub fn Solver.bind_evaluated(
+    mut s: Solver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    colliders: [Collider],
+) -> () needs { graphics.gpu.Gpu } fails { Error } {
+    if s.has_skin || s.transfers != 0u64 || s.queued != 0u64 {
+        fail err("bind colliders before stepping")
+    }
+    let n = s.model.inv.len()
+    let room = s.motion.len() - n
+    let total = 0u64
+    for c in colliders {
+        let count = Collider.count(c)
+        total = total + count
+    }
+    if total == 0u64 || total > room {
+        fail err("invalid cloth collider bindings")
+    }
+    let budget = budget_bytes(s.settings.budget_mb)
+    let skin = sks_new_evaluated_skin(
+        mut runner,
+        mut cache,
+        s.scope.clone(),
+        n,
+        s.faces.len(),
+        s.settings.substeps,
+        s.stride_words,
+        s.records,
+        colliders,
+        s.bytes,
+        budget,
+    )?
+    let charged = skin.charged
+    let skin_vertices = skin.vertices
+    s.bytes = s.bytes + charged
+    s.skin = .Some(skin)
+    s.has_skin = true
+    s.skin_vertices = skin_vertices
+}
+
+pub fn Solver.enqueue(
+    mut s: Solver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    targets: [[f32; 3]],
+    body: [[f32; 3]],
+) -> () needs { graphics.gpu.Gpu } fails { Error } {
+    let empty: Vec<[f32; 16]> = Vec.new<[f32; 16]>()
+    s.enqueue_palette(mut runner, targets, body, empty.view_of())?
+}
+
+pub fn Solver.enqueue_palette(
+    mut s: Solver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    targets: [[f32; 3]],
+    body: [[f32; 3]],
+    palette: [[f32; 16]],
+) -> () needs { graphics.gpu.Gpu } fails { Error } {
+    if !s.has_skin && palette.len() > 0u64 {
+        fail err("unexpected collider palette")
+    }
+    if s.queued >= s.capacity {
+        fail err("Cloth capture window full")
+    }
+    let n = s.model.inv.len()
+    let launch = s.launch_next
+    s.launch_next = false
+    let solid = s.model.embedded != 0u64
+    let embedded = s.model.embedded.to_u32()
+    let drag = s.model.air[0u64]
+    let lift = s.model.air[1u64]
+    let friction = s.model.air[2u64]
+    check_points(targets, n)?
+    let skin_count = s.skin_vertices
+    let tail = n + skin_count
+    if tail > s.motion.len() {
+        fail err("invalid cloth collider bindings")
+    }
+    check_points(body, s.motion.len() - tail)?
+    let travel = 0.0f32
+    for i in 0u64..n {
+        let old = s.motion[i]
+        let p = targets[i]
+        s.motion[i] = [
+            old[4u64], old[5u64], old[6u64], old[7u64],
+            p[0u64], p[1u64], p[2u64], old[7u64],
+        ]
+    }
+    for j in 0u64..body.len() {
+        let idx = n + skin_count + j
+        let old = s.motion[idx]
+        let p = body[j]
+        if skin_count == 0u64 {
+            let old_b: [f32; 3] = [old[4u64], old[5u64], old[6u64]]
+            let d = v3_len(v3_sub(old_b, p))
+            travel = std.f32.max(travel, d)
+        }
+        s.motion[idx] = [
+            old[4u64], old[5u64], old[6u64], old[7u64],
+            p[0u64], p[1u64], p[2u64], old[7u64],
+        ]
+    }
+    let span = 0.0f32
+    if skin_count == 0u64 {
+        for fi in 0u64..s.faces.len() {
+            let face = s.faces[fi]
+            for k in 0u64..2u64 {
+                let base = k * 4u64
+                let pa = s.motion[n + face[0u64].to_u64()]
+                let pb = s.motion[n + face[1u64].to_u64()]
+                let pc = s.motion[n + face[2u64].to_u64()]
+                let a: [f32; 3] = [pa[base], pa[base + 1u64], pa[base + 2u64]]
+                let b: [f32; 3] = [pb[base], pb[base + 1u64], pb[base + 2u64]]
+                let c: [f32; 3] = [pc[base], pc[base + 1u64], pc[base + 2u64]]
+                let lo = v3_min(v3_min(a, b), c)
+                let hi = v3_max(v3_max(a, b), c)
+                span = std.f32.max(span, v3_max_elem(v3_sub(hi, lo)))
+            }
+        }
+    }
+    let settings = Settings.duplicate(s.settings)
+    let steps_f = settings.substeps.to_f32()
+    let dt = 1.0f32 / (settings.fps * steps_f)
+    let reach = if s.first_frame && settings.relax_pins {
+        4.0f32
+    } else {
+        2.0f32
+    }
+    let speed_term = if embedded != 0u32 { dt * settings.speed_limit } else { 0.0f32 }
+    let band = settings.thickness * reach + travel / steps_f + speed_term
+    let pitch = 1.001f32 * (span + 2.0f32 * band)
+    let wind_w = std.f32.exp(-dt * settings.damping)
+    let t0 = std.perf.now_ns()
+    if s.has_skin {
+        let sk_opt = s.skin.clone()
+        if sk_opt is .Some(sk) {
+            sks_upload_palette(mut runner, sk, palette)?
+        }
+    }
+    let list = graphics.dispatch.List {}
+    let steps_id = slv_declare(mut list, s.steps_name.clone(), s.uniform_bytes, 0u64, true)
+    let particles_id = slv_declare(mut list, s.particles_name.clone(), s.particles_bytes, 0u64, true)
+    let rules_id = slv_declare(mut list, s.rules_name.clone(), s.rules_bytes, 0u64, true)
+    let animation_id = slv_declare(mut list, s.animation_name.clone(), s.animation_bytes, 0u64, true)
+    let incident_id = slv_declare(mut list, s.incident_name.clone(), s.incident_bytes, 0u64, true)
+    let collider_id = slv_declare(mut list, s.collider_name.clone(), s.collider_bytes, 0u64, true)
+    let grid_id = slv_declare(mut list, s.grid_name.clone(), s.grid_bytes, 0u64, false)
+    let snap_id = slv_declare(mut list, s.snap_name.clone(), s.snap_bytes, 0u64, false)
+    let planes_id = slv_declare(mut list, s.planes_name.clone(), s.planes_bytes, 0u64, false)
+    let capture_id = slv_declare(mut list, s.capture_name.clone(), s.capture_bytes, 0u64, false)
+    if s.has_skin {
+        let sk_opt = s.skin.clone()
+        if sk_opt is .Some(sk) {
+            sks_record_deform_and_measure(
+                mut list,
+                sk,
+                animation_id,
+                collider_id,
+                steps_id,
+                palette.len() > 0u64,
+            )?
+        }
+    }
+    let slots: Vec<SlotBind> = [
+        sb_rw_f(0u32, particles_id),
+        sb_rw_f(1u32, rules_id),
+        sb_ro_f(0u32, animation_id),
+        sb_ro_u(0u32, incident_id),
+        sb_ro_u(1u32, collider_id),
+        sb_rw_u(0u32, grid_id),
+        sb_rw_f(2u32, snap_id),
+        sb_rw_f(3u32, planes_id),
+    ]
+    let count = n.to_u32()
+    let bodies = s.faces.len().to_u32()
+    let reinforced = if s.model.reinforced { 1u32 } else { 0u32 }
+    let batches = s.model.batches.clone()
+    let iterations = settings.iterations
+    let substeps = settings.substeps
+    let relax = settings.relax_pins
+    let buckets = s.buckets
+    let stride = s.stride
+    let stride_words = s.stride_words.to_u64()
+    let solid_no_colliders = solid && bodies == 0u32
+    if solid_no_colliders {
+        list.fill(graphics.dispatch.Fill {
+            resource: grid_id
+            offset: 0u64
+            size: .Some(4u64)
+            value: 0u32
+        })
+    }
+    let cursor_words = 0u64
+    let k = 0u32
+    while k < substeps {
+        if !solid_no_colliders {
+            list.fill(graphics.dispatch.Fill {
+                resource: grid_id
+                offset: 0u64
+                size: .Some(12u64 * buckets.to_u64())
+                value: 0u32
+            })
+        }
+        let base_step = slv_Step {
+            gravity: [settings.gravity[0u64], settings.gravity[1u64], settings.gravity[2u64], dt]
+            wind: [settings.wind[0u64], settings.wind[1u64], settings.wind[2u64], wind_w]
+            air: [drag, lift, friction, settings.speed_limit]
+            distances: [settings.thickness, settings.self_distance, settings.pin_compliance, pitch]
+            time: [
+                (k + 1u32).to_f32() / steps_f,
+                k.to_f32() / steps_f,
+                band,
+                if relax { 1.0f32 } else { 0.0f32 },
+            ]
+            follow: [
+                if s.first_frame && !launch { 0.0f32 } else { settings.follow },
+                if k == 0u32 && launch { 1.0f32 } else { 0.0f32 },
+                0.0f32,
+                0.0f32,
+            ]
+            counts: [count, bodies, buckets - 1u32, 0u32]
+            batch: [0u32, 0u32, embedded, reinforced]
+        }
+        let base_at = cursor_words
+        slv_write_step(mut s.uniform_scratch, base_at, base_step)
+        cursor_words = cursor_words + stride_words
+        let base_offset = base_at * 4u64
+        let cur_offset = base_offset
+        if !solid {
+            slv_dispatch_at(mut list, s.sig_freeze.clone(), n, steps_id, base_offset, slots.view_of())?
+        }
+        slv_dispatch_at(mut list, s.sig_predict.clone(), n, steps_id, base_offset, slots.view_of())?
+        let first_batch_offset = base_offset + stride
+        let sweep = 0u32
+        while sweep < iterations {
+            let index = 0u64
+            while index < batches.len() {
+                let b = batches[index]
+                let offset = if sweep < 2u32 {
+                    let at = cursor_words
+                    let pushed = slv_Step {
+                        gravity: base_step.gravity
+                        wind: base_step.wind
+                        air: base_step.air
+                        distances: base_step.distances
+                        time: base_step.time
+                        follow: base_step.follow
+                        counts: [count, bodies, buckets - 1u32, sweep]
+                        batch: [b.start, b.count, embedded, reinforced]
+                    }
+                    slv_write_step(mut s.uniform_scratch, at, pushed)
+                    cursor_words = cursor_words + stride_words
+                    at * 4u64
+                } else {
+                    first_batch_offset + (batches.len() + index) * stride
+                }
+                cur_offset = offset
+                if solid || !b.bend {
+                    slv_dispatch_at(mut list, s.sig_project.clone(), b.count.to_u64(), steps_id, offset, slots.view_of())?
+                } else if relax {
+                    slv_dispatch_at(mut list, s.sig_curvature.clone(), b.count.to_u64(), steps_id, offset, slots.view_of())?
+                } else {
+                    slv_dispatch_at(mut list, s.sig_hinge.clone(), b.count.to_u64(), steps_id, offset, slots.view_of())?
+                }
+                index = index + 1u64
+            }
+            sweep = sweep + 1u32
+        }
+        let grid_count = if embedded != 0u32 { bodies } else { std.num.max(count, bodies) }
+        if grid_count != 0u32 {
+            slv_dispatch_at(mut list, s.sig_scatter.clone(), grid_count.to_u64(), steps_id, cur_offset, slots.view_of())?
+        }
+        if !solid {
+            slv_dispatch_at(mut list, s.sig_resolve.clone(), n, steps_id, cur_offset, slots.view_of())?
+        }
+        if !solid && relax {
+            let rounds = if k + 1u32 == substeps { 368u32 } else { 112u32 }
+            let state = 0u32
+            let j = 0u32
+            while j < rounds {
+                if j == 112u32 {
+                    state = 5u32
+                } else if j == 36u32 {
+                    state = 4u32
+                } else if j < 32u32 {
+                    if j == 0u32 {
+                        state = 1u32
+                    } else if j % 12u32 == 0u32 && bodies > 0u32 {
+                        state = 2u32
+                    } else {
+                        state = 3u32
+                    }
+                    slv_dispatch_state(mut list, s, state, n, steps_id, cur_offset, slots.view_of())?
+                    state = 0u32
+                }
+                let idx = 0u64
+                while idx < batches.len() {
+                    let b = batches[idx]
+                    if b.bend {
+                        break
+                    }
+                    let off = first_batch_offset + idx * stride
+                    cur_offset = off
+                    slv_dispatch_state(mut list, s, state, b.count.to_u64(), steps_id, off, slots.view_of())?
+                    idx = idx + 1u64
+                }
+                j = j + 1u32
+            }
+            if bodies > 0u32 {
+                slv_dispatch_at(mut list, s.sig_freeze.clone(), n, steps_id, cur_offset, slots.view_of())?
+                slv_dispatch_at(mut list, s.sig_recover.clone(), n, steps_id, cur_offset, slots.view_of())?
+            }
+        }
+        slv_dispatch_at(mut list, s.sig_finish.clone(), n, steps_id, cur_offset, slots.view_of())?
+        if k + 1u32 == substeps && solid {
+            slv_dispatch_at(mut list, s.sig_transfer.clone(), embedded.to_u64(), steps_id, cur_offset, slots.view_of())?
+        }
+        k = k + 1u32
+    }
+    let output = if s.model.embedded == 0u64 { n } else { s.model.embedded }
+    let frame_bytes = output * 16u64
+    let capture_offset = s.queued * frame_bytes
+    list.copy_range(graphics.dispatch.BufferCopy {
+        source: snap_id
+        source_offset: 0u64
+        target: capture_id
+        target_offset: capture_offset
+        size: frame_bytes
+    })
+    if s.has_skin {
+        let prefix_words = slv_motion_words_range(s.motion.view_of(), 0u64, n)
+        runner_write_range(mut runner, s.animation_name.clone(), 0u64, prefix_words.view_of())?
+        if tail < s.motion.len() {
+            let tail_words = slv_motion_words_range(s.motion.view_of(), tail, s.motion.len())
+            runner_write_range(mut runner, s.animation_name.clone(), tail * 32u64, tail_words.view_of())?
+        }
+    } else {
+        let all_words = slv_motion_words_range(s.motion.view_of(), 0u64, s.motion.len())
+        runner_write_range(mut runner, s.animation_name.clone(), 0u64, all_words.view_of())?
+    }
+    runner_write_range(mut runner, s.steps_name.clone(), 0u64, s.uniform_scratch.view_of())?
+    s.upload_ms = s.upload_ms + (std.perf.now_ns() - t0).to_f64() / 1000000.0f64
+    runner_run(mut runner, list)?
+    s.first_frame = false
+    s.queued = s.queued + 1u64
+}
+
+pub fn Solver.advance(
+    mut s: Solver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    targets: [[f32; 3]],
+    body: [[f32; 3]],
+) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu } fails { Error } {
+    if s.queued != 0u64 {
+        fail err("Drain pending frames before synchronous advance")
+    }
+    s.enqueue(mut runner, targets, body)?
+    let frames = s.drain(mut runner)?
+    let frame = frames[0u64].clone()
+    if !s.settings.relax_pins {
+        for i in 0u64..s.model.inv.len() {
+            if s.model.inv[i] == 0.0f32 {
+                frame[i] = targets[i]
+            }
+        }
+    }
+    frame
+}
+
+pub fn Solver.drain(
+    mut s: Solver,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> Vec<Vec<[f32; 3]>> needs { graphics.gpu.Gpu } fails { Error } {
+    if s.queued == 0u64 {
+        let empty: Vec<Vec<[f32; 3]>> = Vec.new<Vec<[f32; 3]>>()
+        return empty
+    }
+    let now = std.perf.now_ns()
+    let n = if s.model.embedded == 0u64 { s.model.inv.len() } else { s.model.embedded }
+    let queued = s.queued
+    let read_bytes = queued * n * 16u64
+    let words = runner_read_range(runner, s.capture_name.clone(), 0u64, read_bytes)?
+    s.queued = 0u64
+    s.readback_ms = s.readback_ms + (std.perf.now_ns() - now).to_f64() / 1000000.0f64
+    s.transfers = s.transfers + 1u64
+    let total = queued * n
+    let i = 0u64
+    while i < total {
+        let w = std.f32.from_bits(words[i * 4u64 + 3u64])
+        if w == 2.0f32 {
+            fail err("XPBD contact grid overloaded; split dense or overlapping colliders")
+        }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < total {
+        let w = std.f32.from_bits(words[j * 4u64 + 3u64])
+        if w != 0.0f32 {
+            fail err("unstable XPBD state; refusing to bake")
+        }
+        j = j + 1u64
+    }
+    let out: Vec<Vec<[f32; 3]>> = Vec.with_capacity<Vec<[f32; 3]>>(queued)
+    for f in 0u64..queued {
+        let frame: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+        for p in 0u64..n {
+            let base = (f * n + p) * 4u64
+            frame.push([
+                std.f32.from_bits(words[base]),
+                std.f32.from_bits(words[base + 1u64]),
+                std.f32.from_bits(words[base + 2u64]),
+            ])
+        }
+        out.push(frame)
+    }
+    out
+}
+
+pub fn Solver.render_surface(
+    s: Solver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    triangles: [[u32; 3]],
+) -> Option<StreamSurface> needs { graphics.gpu.Gpu } fails { Error } {
+    if s.queued != 1u64 || s.model.embedded != 0u64 || triangles.len() == 0u64 {
+        fail err("expected one pending cloth frame")
+    }
+    let n = s.model.inv.len()
+    let budget = budget_bytes(s.settings.budget_mb)
+    sks_render_surface(
+        mut runner,
+        mut cache,
+        s.scope.clone(),
+        s.snap_name.clone(),
+        s.incident_name.clone(),
+        n,
+        triangles,
+        s.bytes,
+        budget,
+    )?
+}
+
+pub fn Solver.discard_rendered_frame(mut s: Solver) -> () fails { Error } {
+    if s.queued != 1u64 {
+        fail err("expected one pending cloth frame")
+    }
+    s.queued = 0u64
+}
+
+pub fn Solver.destroy(move s: Solver, mut runner: graphics.dispatch.gpu.Runner) needs { graphics.gpu.Gpu } {
+    let _ = runner.remove_prefix(s.scope.clone())
+}

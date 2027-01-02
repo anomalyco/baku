@@ -1,0 +1,437 @@
+/// Wire progress, keepalive cadence and session-watch constants.
+namespace ba_core.engine_abi
+
+/// The wire format's version, sent in every request as protocol.
+pub const PROTOCOL_VERSION: u32 = 6u32
+
+/// How often a daemon writes a keepalive on a connection whose request it is still working on.
+pub const KEEPALIVE_INTERVAL_MS: u64 = 200u64
+
+/// How long a client waits for any frame before it takes the daemon for stopped.
+pub const SILENCE_LIMIT_MS: u64 = 30000u64
+
+/// Duration aliases in milliseconds.
+pub const KEEPALIVE_INTERVAL: u64 = 200u64
+pub const SILENCE_LIMIT: u64 = 30000u64
+
+/// Only debug test children opt into a shorter wait.
+pub fn silence_limit_ms() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("BA_TEST_SHORT_SILENCE") is .Some(v) {
+        if v == "1" {
+            return 3000u64
+        }
+    }
+    SILENCE_LIMIT_MS
+}
+
+pub fn silence_limit() -> u64 needs { std.sys.Env } {
+    silence_limit_ms()
+}
+
+/// Live per-frame progress for a long-running job.
+@derive(Eq, Show)
+pub struct ProgressEvent {
+    pub job_id: str
+    pub frame: i32
+    pub frames_done: i32
+    pub total_frames: i32
+    pub progress: f32
+    pub stage: str
+}
+
+pub fn ProgressEvent.new(
+    job_id: str,
+    frame: i32,
+    frames_done: i32,
+    total_frames: i32,
+    stage: str,
+) -> ProgressEvent {
+    let progress: f32 = if total_frames > 0i32 {
+        let raw = frames_done.to_f32() / total_frames.to_f32()
+        if raw < 0.0f32 {
+            0.0f32
+        } else if raw > 1.0f32 {
+            1.0f32
+        } else {
+            raw
+        }
+    } else {
+        0.0f32
+    }
+    ProgressEvent {
+        job_id: job_id.clone(),
+        frame: frame,
+        frames_done: frames_done,
+        total_frames: total_frames,
+        progress: progress,
+        stage: stage.clone(),
+    }
+}
+
+/// Progress as a percentage in 0.0..=100.0.
+pub fn ProgressEvent.percent(ev: ProgressEvent) -> f32 {
+    let raw = ev.progress * 100.0f32
+    if raw < 0.0f32 {
+        return 0.0f32
+    }
+    if raw > 100.0f32 {
+        return 100.0f32
+    }
+    raw
+}
+
+/// True once every frame in the range has been processed.
+pub fn ProgressEvent.is_complete(ev: ProgressEvent) -> bool {
+    ev.total_frames > 0i32 && ev.frames_done >= ev.total_frames
+}
+
+pub fn ProgressEvent.to_json(ev: ProgressEvent) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("job_id", ba_core.j_str(ev.job_id)))
+    pairs.push(("frame", ba_core.j_i32(ev.frame)))
+    pairs.push(("frames_done", ba_core.j_i32(ev.frames_done)))
+    pairs.push(("total_frames", ba_core.j_i32(ev.total_frames)))
+    pairs.push(("progress", ba_core.j_f32(ev.progress)))
+    pairs.push(("stage", ba_core.j_str(ev.stage)))
+    ba_core.j_obj(move pairs)
+}
+
+pub fn ProgressEvent.from_json(v: std.json.Value) -> Result<ProgressEvent, ba_core.Error> {
+    if !v.is_object() {
+        return .Err(ba_core.err("expected a JSON object (progress event)"))
+    }
+    let job_id = match ba_core.j_get_str(v, "job_id") {
+        .Some(s) => s,
+        .None => return .Err(ba_core.err("missing or invalid field `job_id` in progress event")),
+    }
+    let frame = eag_req_i32(v, "frame")?
+    let frames_done = eag_req_i32(v, "frames_done")?
+    let total_frames = eag_req_i32(v, "total_frames")?
+    let progress_raw = match ba_core.j_get(v, "progress") {
+        .Some(x) => x,
+        .None => return .Err(ba_core.err("missing field `progress` in progress event")),
+    }
+    let progress_f64 = match progress_raw.as_f64() {
+        .Some(x) => x,
+        .None => return .Err(ba_core.err("invalid field `progress` in progress event")),
+    }
+    let progress: f32 = progress_f64.to_f32()
+    let stage = match ba_core.j_get_str(v, "stage") {
+        .Some(s) => s,
+        .None => return .Err(ba_core.err("missing or invalid field `stage` in progress event")),
+    }
+    .Ok(ProgressEvent {
+        job_id: move job_id,
+        frame: frame,
+        frames_done: frames_done,
+        total_frames: total_frames,
+        progress: progress,
+        stage: move stage,
+    })
+}
+
+/// Typed session protocol constants.
+pub const WATCH_PLAYBACK_SCHEMA: str = "baku.playback-pack/1"
+pub const WATCH_ALPN: str = "baku/session-watch/1"
+pub const WATCH_SCHEMA: str = "baku.scene-delta/1"
+pub const WATCH_HEADER: u64 = 4194304u64
+pub const WATCH_CHUNK: u64 = 67108864u64
+pub const WATCH_TOTAL: u64 = 134217728u64
+pub const WATCH_PNG: u64 = 134217728u64
+
+/// One contiguous, little-endian playback buffer. All offsets are byte offsets from its beginning.
+@derive(Copy, Eq, Show, Default)
+pub struct WatchPlaybackRange {
+    pub frame_start: Option<i32> = .None
+    pub frame_end: Option<i32> = .None
+    pub include_skin: Option<bool> = .None
+}
+
+pub fn WatchPlaybackRange.valid(r: WatchPlaybackRange) -> bool {
+    if r.frame_start is .Some(f) {
+        if f < -1048574i32 || f > 1048574i32 {
+            return false
+        }
+    }
+    if r.frame_end is .Some(f) {
+        if f < -1048574i32 || f > 1048574i32 {
+            return false
+        }
+    }
+    match r.frame_start {
+        .Some(a) => match r.frame_end {
+            .Some(b) => return eag_count(a, b) is .Some(_),
+            .None => {},
+        },
+        .None => {},
+    }
+    true
+}
+
+pub fn WatchPlaybackRange.resolve(r: WatchPlaybackRange, first: i32, last: i32) -> Option<(i32, i32, bool)> {
+    let a: i32 = if r.frame_start is .Some(v) { v } else { first }
+    let b: i32 = if r.frame_end is .Some(v) { v } else { last }
+    if !r.valid() || a < first || b > last {
+        return .None
+    }
+    if eag_count(a, b) is .None {
+        return .None
+    }
+    let include_skin: bool = if r.include_skin is .Some(v) { v } else { a == first }
+    .Some((a, b, include_skin))
+}
+
+/// Playback buffer layout offsets, in bytes.
+@derive(Eq, Show)
+pub struct WatchPlaybackLayout {
+    pub transforms: u64
+    pub visibility: u64
+    pub camera_lenses: u64
+    pub bone_palettes: u64
+    pub skin_joints: u64
+    pub skin_weights: u64
+    pub rest_positions: u64
+    pub rest_normals: u64
+    pub bytes: u64
+}
+
+pub fn WatchPlaybackLayout.new(
+    frames: u64,
+    objects: u64,
+    cameras: u64,
+    bones: u64,
+    vertices: u64,
+) -> Option<WatchPlaybackLayout> {
+    if frames == 0u64 || cameras > objects {
+        return .None
+    }
+    let rows = ba_core.checked_mul_u64(frames, objects)?
+    let visibility = ba_core.checked_mul_u64(rows, 64u64)?
+    let cam_base = ba_core.checked_add_u64(visibility, rows)?
+    let camera_lenses = eag_next_multiple_of_4(cam_base)?
+    let fcam = ba_core.checked_mul_u64(frames, cameras)?
+    let fcam8 = ba_core.checked_mul_u64(fcam, 8u64)?
+    let bone_palettes = ba_core.checked_add_u64(camera_lenses, fcam8)?
+    let fbones = ba_core.checked_mul_u64(frames, bones)?
+    let fbones64 = ba_core.checked_mul_u64(fbones, 64u64)?
+    let skin_joints = ba_core.checked_add_u64(bone_palettes, fbones64)?
+    let v8 = ba_core.checked_mul_u64(vertices, 8u64)?
+    let skin_weights = ba_core.checked_add_u64(skin_joints, v8)?
+    let v16 = ba_core.checked_mul_u64(vertices, 16u64)?
+    let rest_positions = ba_core.checked_add_u64(skin_weights, v16)?
+    let v12 = ba_core.checked_mul_u64(vertices, 12u64)?
+    let rest_normals = ba_core.checked_add_u64(rest_positions, v12)?
+    let bytes = ba_core.checked_add_u64(rest_normals, v12)?
+    if bytes > WATCH_TOTAL {
+        return .None
+    }
+    .Some(WatchPlaybackLayout {
+        transforms: 0u64,
+        visibility: visibility,
+        camera_lenses: camera_lenses,
+        bone_palettes: bone_palettes,
+        skin_joints: skin_joints,
+        skin_weights: skin_weights,
+        rest_positions: rest_positions,
+        rest_normals: rest_normals,
+        bytes: bytes,
+    })
+}
+
+/// The relay verifies section sizes and per-mesh offsets before it forwards a byte.
+pub fn WatchPlaybackLayout.from_header(h: std.json.Value) -> Option<WatchPlaybackLayout> {
+    let frame_start = eag_json_i32(h, "frame_start")?
+    let frame_end = eag_json_i32(h, "frame_end")?
+    let frames = eag_count(frame_start, frame_end)?
+    let objects = eag_json_array(h, "animated_objects")?
+    let cameras = eag_json_array(h, "animated_cameras")?
+    let armatures = eag_json_array(h, "armatures")?
+    let bones: u64 = 0u64
+    let ai: u64 = 0u64
+    while ai < armatures.len() {
+        let bone_names = eag_json_array(armatures[ai], "bone_names")?
+        let bone_count = eag_json_u64(armatures[ai], "bone_count")?
+        if bone_count != bone_names.len() {
+            return .None
+        }
+        bones = ba_core.checked_add_u64(bones, bone_names.len())?
+        ai = ai + 1u64
+    }
+    let meshes = eag_json_array(h, "skinned_meshes")?
+    let vertices: u64 = 0u64
+    let vi: u64 = 0u64
+    while vi < meshes.len() {
+        let vc = eag_json_u64(meshes[vi], "vertex_count")?
+        vertices = ba_core.checked_add_u64(vertices, vc)?
+        vi = vi + 1u64
+    }
+    let layout = WatchPlaybackLayout.new(frames, objects.len(), cameras.len(), bones, vertices)?
+    if !eag_json_str_eq(h, "schema", WATCH_PLAYBACK_SCHEMA) {
+        return .None
+    }
+    if eag_json_u64(h, "frame_count")? != frames {
+        return .None
+    }
+    if eag_json_u64(h, "binary_bytes")? != layout.bytes {
+        return .None
+    }
+    let offsets_raw = match ba_core.j_get(h, "offsets") {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let offsets = match WatchPlaybackLayout.from_json(offsets_raw) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if offsets != layout {
+        return .None
+    }
+    let arm_len = armatures.len()
+    let v: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < meshes.len() {
+        let armature_index = eag_json_u64(meshes[mi], "armature_index")?
+        if armature_index >= arm_len {
+            return .None
+        }
+        let joints_offset = eag_json_u64(meshes[mi], "joints_offset")?
+        let joints_expect = ba_core.checked_add_u64(
+            layout.skin_joints,
+            ba_core.checked_mul_u64(v, 8u64)?,
+        )?
+        if joints_offset != joints_expect {
+            return .None
+        }
+        let weights_offset = eag_json_u64(meshes[mi], "weights_offset")?
+        let weights_expect = ba_core.checked_add_u64(
+            layout.skin_weights,
+            ba_core.checked_mul_u64(v, 16u64)?,
+        )?
+        if weights_offset != weights_expect {
+            return .None
+        }
+        let positions_offset = eag_json_u64(meshes[mi], "positions_offset")?
+        let positions_expect = ba_core.checked_add_u64(
+            layout.rest_positions,
+            ba_core.checked_mul_u64(v, 12u64)?,
+        )?
+        if positions_offset != positions_expect {
+            return .None
+        }
+        let normals_offset = eag_json_u64(meshes[mi], "normals_offset")?
+        let normals_expect = ba_core.checked_add_u64(
+            layout.rest_normals,
+            ba_core.checked_mul_u64(v, 12u64)?,
+        )?
+        if normals_offset != normals_expect {
+            return .None
+        }
+        let vc = eag_json_u64(meshes[mi], "vertex_count")?
+        v = ba_core.checked_add_u64(v, vc)?
+        mi = mi + 1u64
+    }
+    .Some(layout)
+}
+
+pub fn WatchPlaybackLayout.to_json(l: WatchPlaybackLayout) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("transforms", ba_core.j_u64(l.transforms)))
+    pairs.push(("visibility", ba_core.j_u64(l.visibility)))
+    pairs.push(("camera_lenses", ba_core.j_u64(l.camera_lenses)))
+    pairs.push(("bone_palettes", ba_core.j_u64(l.bone_palettes)))
+    pairs.push(("skin_joints", ba_core.j_u64(l.skin_joints)))
+    pairs.push(("skin_weights", ba_core.j_u64(l.skin_weights)))
+    pairs.push(("rest_positions", ba_core.j_u64(l.rest_positions)))
+    pairs.push(("rest_normals", ba_core.j_u64(l.rest_normals)))
+    pairs.push(("bytes", ba_core.j_u64(l.bytes)))
+    ba_core.j_obj(move pairs)
+}
+
+pub fn WatchPlaybackLayout.from_json(v: std.json.Value) -> Option<WatchPlaybackLayout> {
+    if !v.is_object() {
+        return .None
+    }
+    .Some(WatchPlaybackLayout {
+        transforms: eag_json_u64(v, "transforms")?,
+        visibility: eag_json_u64(v, "visibility")?,
+        camera_lenses: eag_json_u64(v, "camera_lenses")?,
+        bone_palettes: eag_json_u64(v, "bone_palettes")?,
+        skin_joints: eag_json_u64(v, "skin_joints")?,
+        skin_weights: eag_json_u64(v, "skin_weights")?,
+        rest_positions: eag_json_u64(v, "rest_positions")?,
+        rest_normals: eag_json_u64(v, "rest_normals")?,
+        bytes: eag_json_u64(v, "bytes")?,
+    })
+}
+
+priv fn eag_count(a: i32, b: i32) -> Option<u64> {
+    let diff: i64 = b.to_i64() - a.to_i64() + 1i64
+    if diff < 1i64 {
+        return .None
+    }
+    .Some(diff.to_u64())
+}
+
+priv fn eag_next_multiple_of_4(v: u64) -> Option<u64> {
+    let rem = v % 4u64
+    if rem == 0u64 {
+        return .Some(v)
+    }
+    ba_core.checked_add_u64(v, 4u64 - rem)
+}
+
+priv fn eag_req_i32(v: std.json.Value, key: str) -> Result<i32, ba_core.Error> {
+    match ba_core.j_get(v, key) {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => {
+                if n < -2147483648i64 || n > 2147483647i64 {
+                    return .Err(ba_core.err("invalid field `${key}`: i32 out of range"))
+                }
+                .Ok(n.to_i32())
+            },
+            .None => .Err(ba_core.err("invalid field `${key}`: expected i32")),
+        },
+        .None => .Err(ba_core.err("missing field `${key}` in progress event")),
+    }
+}
+
+priv fn eag_json_i32(v: std.json.Value, key: str) -> Option<i32> {
+    match ba_core.j_get(v, key) {
+        .None => .None,
+        .Some(x) => match x.as_i64() {
+            .Some(n) => {
+                if n < -2147483648i64 || n > 2147483647i64 {
+                    return .None
+                }
+                .Some(n.to_i32())
+            },
+            .None => .None,
+        },
+    }
+}
+
+priv fn eag_json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    ba_core.j_get_u64(v, key)
+}
+
+priv fn eag_json_array(v: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    match ba_core.j_get(v, key) {
+        .None => .None,
+        .Some(x) => {
+            if !x.is_array() {
+                return .None
+            }
+            .Some(ba_core.j_as_vec(x))
+        },
+    }
+}
+
+priv fn eag_json_str_eq(v: std.json.Value, key: str, want: str) -> bool {
+    match ba_core.j_get(v, key) {
+        .None => false,
+        .Some(x) => match x.as_str() {
+            .Some(s) => s == want,
+            .None => false,
+        },
+    }
+}

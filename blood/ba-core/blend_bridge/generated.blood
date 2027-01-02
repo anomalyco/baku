@@ -1,0 +1,481 @@
+namespace ba_core.blend_bridge.generated
+
+// BSG1 has no Separate XYZ socket. A two-texel linear alpha gradient
+// implements the identity function between texel centers. For materials
+// whose only UV consumer is this gradient we can interpolate a Generated
+// component via the evaluated corner UVs. The sidecar keeps authored UVs.
+
+/// Cycles transforms Object coordinates by the referenced object's inverse
+/// world matrix. The compact texture_coordinate node only knows the shading
+/// object, so represent a referenced object's TRS as a Mapping node downstream
+/// of world Position.
+pub fn mapping_params(affine: [f32; 12]) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+    let cols: [f32; 16] = [
+        affine[0], affine[4], affine[8], 0.0f32,
+        affine[1], affine[5], affine[9], 0.0f32,
+        affine[2], affine[6], affine[10], 0.0f32,
+        affine[3], affine[7], affine[11], 1.0f32,
+    ]
+    let m = ba_core.mat4_from_cols16(cols)
+    let mcols = ba_core.mat4_to_cols16(m)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if !std.f32.is_finite(mcols[i]) {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let (scale_v, rotation, translation_v) = ba_core.mat4_to_scale_rotation_translation(m)
+    let scale: [f32; 3] = [scale_v.x, scale_v.y, scale_v.z]
+    let si: u64 = 0u64
+    while si < 3u64 {
+        let sv = scale[si]
+        if !std.f32.is_finite(sv) || std.f32.abs(sv) <= 1.0e-6f32 {
+            return .None
+        }
+        si = si + 1u64
+    }
+    if !math.Quat.is_finite(rotation) || !math.Vec3.is_finite(translation_v) {
+        return .None
+    }
+    let dq = math.DQuat.from_f32(rotation)
+    let e = math.DQuat.to_euler(dq, math.EulerRot.Zyx)
+    let rot: [f32; 3] = [e.z.to_f32(), e.y.to_f32(), e.x.to_f32()]
+    let trans: [f32; 3] = [translation_v.x, translation_v.y, translation_v.z]
+    let actual = ba_blend.mat4_from_trs(trans, rot, scale)
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let c: u64 = 0u64
+        while c < 4u64 {
+            let a = actual[r][c]
+            let b = mcols[r * 4u64 + c]
+            if !std.f32.is_finite(a) || std.f32.abs(a - b) > 2.0e-5f32 * std.f32.max(std.f32.abs(b), 1.0f32) {
+                return .None
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    return .Some((trans, rot, scale))
+}
+
+priv fn graph_put(mut graph: ba_scene_graph.MaterialGraph, id: u32, move node: ba_scene_graph.ShaderNode) {
+    let i = 0u64
+    while i < graph.nodes.len() {
+        if graph.nodes[i].0 == id {
+            graph.nodes[i].1 = move node
+            return
+        }
+        if graph.nodes[i].0 > id {
+            graph.nodes.push((id, move node))
+            let j = graph.nodes.len() - 1u64
+            while j > i {
+                graph.nodes.swap(j, j - 1u64)
+                j -= 1u64
+            }
+            return
+        }
+        i = i + 1u64
+    }
+    graph.nodes.push((id, move node))
+}
+
+priv fn rewrite_object_coordinates(
+    tree: ba_blend.NodeTree,
+    mut graph: ba_scene_graph.MaterialGraph,
+    objects: [ba_blend.Object],
+) {
+    let ni: u64 = 0u64
+    while ni < graph.nodes.len() {
+        if graph.nodes[ni].1.ty == "texture_coordinate" {
+            let found = graph.nodes[ni].1.params.lookup("use_transform")
+            match found {
+                .Some(v) => {
+                    match v {
+                        .Bool(b) => {
+                            if b {
+                                return
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        ni = ni + 1u64
+    }
+    let tex_coords = tree.nodes_of("ShaderNodeTexCoord")
+    if tex_coords.is_empty() {
+        return
+    }
+    if tex_coords.len() > 1u64 {
+        return
+    }
+    let coord = tex_coords[0].clone()
+    let tc_opt = coord.tex_coord.clone()
+    let tc = match tc_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    if tc.from_instancer {
+        return
+    }
+    let name_opt = tc.object_name.clone()
+    let object_name = match name_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    if object_name.is_empty() {
+        return
+    }
+    let coord_id: u32 = 0u32
+    let coord_count: u64 = 0u64
+    let gi: u64 = 0u64
+    while gi < graph.nodes.len() {
+        if graph.nodes[gi].1.ty == "texture_coordinate" {
+            if coord_count == 0u64 {
+                coord_id = graph.nodes[gi].0
+            }
+            coord_count = coord_count + 1u64
+        }
+        gi = gi + 1u64
+    }
+    if coord_count != 1u64 {
+        return
+    }
+    let object_links = Vec.new<u64>()
+    let li: u64 = 0u64
+    while li < graph.links.len() {
+        if graph.links[li].src == coord_id && graph.links[li].out == "object" {
+            object_links.push(li)
+        }
+        li = li + 1u64
+    }
+    if object_links.is_empty() {
+        return
+    }
+    let transform: Option<[f32; 12]> = .None
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        if objects[oi].name == object_name {
+            if transform is .Some(_) {
+                return
+            }
+            transform = .Some(ba_core.blend_bridge.world_transform(objects[oi]))
+        }
+        oi = oi + 1u64
+    }
+    let tf = match transform {
+        .Some(v) => v,
+        .None => return,
+    }
+    let mp_res = mapping_params(tf)
+    let mp = match mp_res {
+        .Some(v) => v,
+        .None => return,
+    }
+    let location = mp.0
+    let rotation = mp.1
+    let scale = mp.2
+    let previous = graph.clone()
+    let base: u32 = 0u32
+    let bi: u64 = 0u64
+    while bi < graph.nodes.len() {
+        if graph.nodes[bi].0 > base {
+            base = graph.nodes[bi].0
+        }
+        bi = bi + 1u64
+    }
+    let geometry_id = base + 1u32
+    let mapping_id = base + 2u32
+    let gparams: Map<str, ba_scene_graph.ShaderValue> = Map.new<str, ba_scene_graph.ShaderValue>()
+    let geom_node = ba_scene_graph.ShaderNode { ty: "geometry", params: gparams }
+    graph_put(mut graph, geometry_id, move geom_node)
+    let mparams: Map<str, ba_scene_graph.ShaderValue> = Map.new<str, ba_scene_graph.ShaderValue>()
+    mparams.insert("mapping_type", ba_scene_graph.ShaderValue.Enum("texture"))
+    mparams.insert("location", ba_scene_graph.ShaderValue.F3(location))
+    mparams.insert("rotation", ba_scene_graph.ShaderValue.F3(rotation))
+    mparams.insert("scale", ba_scene_graph.ShaderValue.F3(scale))
+    let map_node = ba_scene_graph.ShaderNode { ty: "mapping", params: mparams }
+    graph_put(mut graph, mapping_id, move map_node)
+    let ol: u64 = 0u64
+    while ol < object_links.len() {
+        let index = object_links[ol]
+        graph.links[index].src = mapping_id
+        graph.links[index].out = "vector"
+        ol = ol + 1u64
+    }
+    graph.links.push(ba_scene_graph.ShaderLink {
+        src: geometry_id,
+        out: "position",
+        dst: mapping_id,
+        inlet: "vector",
+    })
+    let any_src = false
+    let lk: u64 = 0u64
+    while lk < graph.links.len() {
+        if graph.links[lk].src == coord_id {
+            any_src = true
+            break
+        }
+        lk = lk + 1u64
+    }
+    if !any_src {
+        let rm_idx: Option<u64> = .None
+        let ri: u64 = 0u64
+        while ri < graph.nodes.len() {
+            if graph.nodes[ri].0 == coord_id {
+                rm_idx = .Some(ri)
+                break
+            }
+            ri = ri + 1u64
+        }
+        match rm_idx {
+            .Some(idx) => {
+                let _ = graph.nodes.try_remove(idx)
+            }
+            .None => {}
+        }
+    }
+    let enc = ba_scene_graph.MaterialGraph.encode(graph)
+    match enc {
+        .Ok(_) => {}
+        .Err(_) => {
+            graph.nodes = previous.nodes.clone()
+            graph.links = previous.links.clone()
+        }
+    }
+}
+
+priv fn connect(
+    mut graph: ba_scene_graph.MaterialGraph,
+    mut scene: ba_scene_graph.Scene,
+    ramp: u32,
+) -> Result<(), ba_core.Error> {
+    let pixels: [u8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8]
+    let bytes = ba_core.img_io.encode_png_rgba8(2u32, 1u32, pixels)?
+    let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, bytes.len(), bytes.view_of())
+    let id: [u8; 16] = [0u8; 16]
+    let hk: u64 = 0u64
+    while hk < 16u64 {
+        id[hk] = hash[hk]
+        hk = hk + 1u64
+    }
+    if !scene.assets.contains(id) {
+        scene.assets.insert(id, move bytes)
+    }
+    let base: u32 = 0u32
+    let bi: u64 = 0u64
+    while bi < graph.nodes.len() {
+        if graph.nodes[bi].0 > base {
+            base = graph.nodes[bi].0
+        }
+        bi = bi + 1u64
+    }
+    let node_id = base + 1u32
+    let params: Map<str, ba_scene_graph.ShaderValue> = Map.new<str, ba_scene_graph.ShaderValue>()
+    params.insert("filename", ba_scene_graph.ShaderValue.Asset(hash))
+    params.insert("colorspace", ba_scene_graph.ShaderValue.Str("Non-Color"))
+    params.insert("alpha_type", ba_scene_graph.ShaderValue.Enum("auto"))
+    let tex_node = ba_scene_graph.ShaderNode { ty: "image_texture", params: params }
+    graph_put(mut graph, node_id, move tex_node)
+    let ri: u64 = 0u64
+    while ri < graph.nodes.len() {
+        if graph.nodes[ri].0 == ramp {
+            let _ = graph.nodes[ri].1.params.remove("fac")
+            break
+        }
+        ri = ri + 1u64
+    }
+    graph.links.push(ba_scene_graph.ShaderLink {
+        src: node_id,
+        out: "alpha",
+        dst: ramp,
+        inlet: "fac",
+    })
+    .Ok(())
+}
+
+pub fn project(mut mesh: ba_scene_graph.Mesh, axes: Map<ba_scene_graph.IdKey16, u64>) {
+    if mesh.indices.is_empty() {
+        return
+    }
+    let has_slot = false
+    let si: u64 = 0u64
+    while si < mesh.slots.len() {
+        if axes.lookup(ba_core.id_key(mesh.slots[si])) is .Some(_) {
+            has_slot = true
+            break
+        }
+        si = si + 1u64
+    }
+    if !has_slot {
+        return
+    }
+    let lo: [f32; 3] = mesh.positions[0]
+    let hi: [f32; 3] = lo
+    let pi: u64 = 0u64
+    while pi < mesh.positions.len() {
+        let p = mesh.positions[pi]
+        let i: u64 = 0u64
+        while i < 3u64 {
+            lo[i] = std.f32.min(lo[i], p[i])
+            hi[i] = std.f32.max(hi[i], p[i])
+            i = i + 1u64
+        }
+        pi = pi + 1u64
+    }
+    let uv_chunks = mesh.uv.len() / 3u64
+    let nt = mesh.indices.len()
+    if mesh.tri_material.len() < nt {
+        nt = mesh.tri_material.len()
+    }
+    if uv_chunks < nt {
+        nt = uv_chunks
+    }
+    let t: u64 = 0u64
+    while t < nt {
+        let slot_index = mesh.tri_material[t].to_u64()
+        if slot_index < mesh.slots.len() {
+            let axis_opt = axes.lookup(ba_core.id_key(mesh.slots[slot_index]))
+            match axis_opt {
+                .Some(axis) => {
+                    let mid = (hi[axis] + lo[axis]) * 0.5f32
+                    let span = std.f32.max(hi[axis] - lo[axis], 2.0e-5f32)
+                    let tri_idx = mesh.indices[t]
+                    let base = t * 3u64
+                    let c: u64 = 0u64
+                    while c < 3u64 {
+                        let vertex_index = tri_idx[c].to_u64()
+                        if vertex_index < mesh.positions.len() {
+                            let x = (mesh.positions[vertex_index][axis] - mid) / span
+                            mesh.uv[base + c] = [0.5f32 + 0.5f32 * x, 0.5f32]
+                        }
+                        c = c + 1u64
+                    }
+                }
+                .None => {}
+            }
+        }
+        t = t + 1u64
+    }
+}
+
+priv fn find_input(
+    tree: ba_blend.NodeTree,
+    to: u64,
+    name: str,
+) -> Option<(ba_blend.Node, str)> {
+    let li: u64 = 0u64
+    while li < tree.links.len() {
+        if !tree.links[li].muted
+            && tree.links[li].to_node == to
+            && tree.links[li].to_socket_identifier == name
+        {
+            let from_node = tree.links[li].from_node
+            let from_sock = tree.links[li].from_socket_identifier.clone()
+            let ni: u64 = 0u64
+            while ni < tree.nodes.len() {
+                if tree.nodes[ni].old == from_node && (tree.nodes[ni].flag & 512i32) == 0i32 {
+                    return .Some((tree.nodes[ni].clone(), from_sock))
+                }
+                ni = ni + 1u64
+            }
+            return .None
+        }
+        li = li + 1u64
+    }
+    .None
+}
+
+pub fn lower(
+    material: ba_blend.Material,
+    mut graph: ba_scene_graph.MaterialGraph,
+    mut scene: ba_scene_graph.Scene,
+    objects: [ba_blend.Object],
+) -> Result<Option<u64>, ba_core.Error> {
+    let tree_opt = material.node_tree.clone()
+    let tree = match tree_opt {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    rewrite_object_coordinates(tree, mut graph, objects)
+    let bands = tree.nodes_of("ShaderNodeValToRGB")
+    if bands.is_empty() {
+        return .Ok(.None)
+    }
+    if bands.len() > 1u64 {
+        return .Ok(.None)
+    }
+    let has_tex = false
+    let ni: u64 = 0u64
+    while ni < graph.nodes.len() {
+        if graph.nodes[ni].1.ty == "image_texture" {
+            has_tex = true
+            break
+        }
+        ni = ni + 1u64
+    }
+    if has_tex {
+        return .Ok(.None)
+    }
+    let ramp_found = false
+    let ramp_id: u32 = 0u32
+    let ri: u64 = 0u64
+    while ri < graph.nodes.len() {
+        if graph.nodes[ri].1.ty == "rgb_ramp" && graph.nodes[ri].1.params.contains_str("fac") {
+            ramp_id = graph.nodes[ri].0
+            ramp_found = true
+            break
+        }
+        ri = ri + 1u64
+    }
+    if !ramp_found {
+        return .Ok(.None)
+    }
+    let band_old = bands[0].old
+    let first_opt = find_input(tree, band_old, "Fac")
+    let first = match first_opt {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    let (sep, component) = first
+    let second_opt = find_input(tree, sep.old, "Vector")
+    let second = match second_opt {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    let (coord, coord_socket) = second
+    if coord_socket != "Generated" {
+        return .Ok(.None)
+    }
+    if sep.idname != "ShaderNodeSeparateXYZ" {
+        return .Ok(.None)
+    }
+    let tc_opt = coord.tex_coord.clone()
+    let tc = match tc_opt {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if tc.from_instancer {
+        return .Ok(.None)
+    }
+    let axes: [str; 3] = ["X", "Y", "Z"]
+    let axis: u64 = 0u64
+    let axis_found = false
+    let ai: u64 = 0u64
+    while ai < 3u64 {
+        if axes[ai] == component {
+            axis = ai
+            axis_found = true
+            break
+        }
+        ai = ai + 1u64
+    }
+    if !axis_found {
+        return .Ok(.None)
+    }
+    connect(mut graph, mut scene, ramp_id)?
+    return .Ok(.Some(axis))
+}

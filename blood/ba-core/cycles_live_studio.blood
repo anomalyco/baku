@@ -1,0 +1,490 @@
+namespace ba_core.cycles_live
+
+// Private stream of authoring snapshots for a warm Cycles worker.
+// Each request advances the worker revision even for identical scenes.
+
+pub struct StudioRenderer {
+    current: Option<(ba_core.store.SceneStore, LiveRenderer)> = .None
+    animated: Option<(ba_core.dom.NativeEngine, LiveConfig)> = .None
+    warnings: Vec<str> = []
+    material_names: Map<ba_scene_graph.IdKey16, str> = Map.new<ba_scene_graph.IdKey16, str>()
+    shader_limits: ba_core.shader_limits.Ledger = ba_core.shader_limits.Ledger {}
+    shader_warnings: Vec<str> = []
+}
+
+pub fn StudioRenderer.default() -> StudioRenderer {
+    StudioRenderer {
+        current: .None,
+        animated: .None,
+        warnings: Vec.new<str>(),
+        material_names: Map.new<ba_scene_graph.IdKey16, str>(),
+        shader_limits: ba_core.shader_limits.Ledger {},
+        shader_warnings: Vec.new<str>(),
+    }
+}
+
+priv fn cls_shim_to_core(e: ba_core.dom.ShimError) -> ba_core.Error {
+    ba_core.err(ba_core.dom.ShimError.format(e))
+}
+
+priv fn cls_config_eq(a: LiveConfig, b: LiveConfig) -> bool {
+    if a.binary != b.binary || a.width != b.width || a.height != b.height {
+        return false
+    }
+    if a.device != b.device || a.denoise != b.denoise || a.need_linear != b.need_linear {
+        return false
+    }
+    if a.samples.len() != b.samples.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.samples.len() {
+        if a.samples[i] != b.samples[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn cls_blend_has_animation(blend: ba_blend.Blend) -> bool {
+    if blend.ids("AC").len() > 0u64 {
+        return true
+    }
+    let codes: [str; 11] = ["SC", "OB", "CA", "LA", "MA", "WO", "ME", "CU", "AR", "KE", "NT"]
+    for code in codes {
+        let ids = blend.ids(code)
+        let i: u64 = 0u64
+        while i < ids.len() {
+            if ba_core.blend_bridge.id_or_tree_has_adt(ids[i]) {
+                return true
+            }
+            i = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn cls_empty_scene() -> Result<ba_scene_graph.Snapshot, ba_core.Error> {
+    let scene = ba_core.scene.default_scene()
+    match ba_scene_graph.Scene.build(scene) {
+        .Ok(snap) => .Ok(snap),
+        .Err(e) => .Err(ba_core.from_bsg(e)),
+    }
+}
+
+pub fn StudioRenderer.warnings(s: StudioRenderer) -> [str] from { s } {
+    s.warnings.view_of()
+}
+
+pub fn StudioRenderer.load(
+    mut s: StudioRenderer,
+    blend: str,
+    config: LiveConfig,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Process, ba_core.CoreOs } {
+    s.load_at(blend, Option<i32>.None, config)
+}
+
+pub fn StudioRenderer.load_at(
+    mut s: StudioRenderer,
+    blend: str,
+    first_frame: Option<i32>,
+    config: LiveConfig,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Process, ba_core.CoreOs } {
+    s.animated = .None
+    s.shader_warnings.clear()
+    let cur_opt = std.Option.take(mut s.current)
+    match cur_opt {
+        .Some((store, renderer)) => {
+            let st = store
+            let rend = renderer
+            if rend.is_closed() || !cls_config_eq(rend.config(), config) {
+                let r = rend
+                r.destroy()
+                s.current = .None
+            } else {
+                s.current = .Some((st, rend))
+            }
+        }
+        .None => {}
+    }
+    let parsed_info: (i32, bool) = {
+        let bytes = ba_core.fs_read(blend)?
+        let parsed_owned = ba_core.lift_blend(ba_blend.BlendOwned.parse_with_limit(bytes.view_of(), std.u64.MAX))?
+        let parsed = ba_blend.BlendOwned.as_view(parsed_owned)
+        let globs = parsed.ids("GLOB")
+        let selected: Option<ba_blend.Value> = match globs.len() != 0u64 {
+            true => match globs[0u64].follow("curscene") {
+                .Some(cand) => if cand.ty == "Scene" { .Some(cand) } else { .None },
+                .None => .None,
+            },
+            false => .None,
+        }
+        let scene_opt: Option<ba_blend.Value> = match selected {
+            .Some(sc) => .Some(sc),
+            .None => {
+                let scs = parsed.ids("SC")
+                if scs.len() > 0u64 {
+                    .Some(scs[0u64])
+                } else {
+                    .None
+                }
+            }
+        }
+        let frame_value: i32 = match scene_opt {
+            .Some(sc) => sc.int("r.cfra").to_i32(),
+            .None => 1i32,
+        }
+        let has_anim_value = cls_blend_has_animation(parsed)
+        (frame_value, has_anim_value)
+    }
+    let saved_frame = parsed_info.0
+    let has_anim = parsed_info.1
+    let frame_differs = match first_frame {
+        .Some(f) => f != saved_frame,
+        .None => false,
+    }
+    if has_anim || frame_differs {
+        let engine = match ba_core.dom.NativeEngine.open_at(blend, first_frame) {
+            .Ok(engine) => engine,
+            .Err(e) => return .Err(cls_shim_to_core(e)),
+        }
+        let engine_warnings = engine.warnings()
+        let copied_warnings = Vec.with_capacity<str>(engine_warnings.len())
+        let wi: u64 = 0u64
+        while wi < engine_warnings.len() {
+            copied_warnings.push(engine_warnings[wi].clone())
+            wi = wi + 1u64
+        }
+        s.warnings = copied_warnings
+        s.material_names = engine.material_names()
+        let fresh = match engine.snapshot() {
+            .Ok(snap) => snap,
+            .Err(e) => return .Err(cls_shim_to_core(e)),
+        }
+        let cur_opt2 = std.Option.take(mut s.current)
+        let rotate = false
+        match cur_opt2 {
+            .Some((store, renderer)) => {
+                let st = store
+                let rend = renderer
+                let base = st.head().revision()
+                match st.publish(base, "blend.load", fresh) {
+                    .Ok(_) => {
+                        match rend.sync_store(st) {
+                            .Ok(_) => {
+                                s.current = .Some((st, rend))
+                            }
+                            .Err(e) => {
+                                let r = rend
+                                r.destroy()
+                                s.current = .None
+                                return .Err(e)
+                            }
+                        }
+                    }
+                    .Err(_) => {
+                        let r = rend
+                        r.destroy()
+                        s.current = .None
+                        rotate = true
+                    }
+                }
+            }
+            .None => {
+                rotate = true
+            }
+        }
+        if rotate {
+            let fresh2 = match engine.snapshot() {
+                .Ok(snap) => snap,
+                .Err(e) => return .Err(cls_shim_to_core(e)),
+            }
+            let built = cls_empty_scene()?
+            let store = ba_core.store.SceneStore.new(built)
+            match store.publish(0u64, "blend.load", fresh2) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e),
+            }
+            let renderer = match LiveRenderer.start(store, config.clone()) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            s.current = .Some((store, renderer))
+        }
+        if has_anim {
+            s.animated = .Some((engine, config.clone()))
+        } else {
+            s.animated = .None
+        }
+        return .Ok(())
+    }
+    let cur_opt3 = std.Option.take(mut s.current)
+    let loaded = match cur_opt3 {
+        .Some((store, renderer)) => {
+            // Import against this stream's revision, not a fresh revision
+            // zero: returning to a prior edit must not reuse tombstoned IDs.
+            let st = store
+            let rend = renderer
+            let got = match ba_core.blend_bridge.load_blend_to_store(blend, mut st) {
+                .Ok(loaded) => loaded,
+                .Err(e) => {
+                    s.current = .Some((st, rend))
+                    return .Err(e)
+                }
+            }
+            match rend.sync_store(st) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    let r = rend
+                    r.destroy()
+                    s.current = .None
+                    return .Err(e)
+                }
+            }
+            s.current = .Some((st, rend))
+            got
+        }
+        .None => {
+            let built = cls_empty_scene()?
+            let store = ba_core.store.SceneStore.new(built)
+            let got = match ba_core.blend_bridge.load_blend_to_store(blend, mut store) {
+                .Ok(loaded) => loaded,
+                .Err(e) => return .Err(e),
+            }
+            let renderer = match LiveRenderer.start(store, config) {
+                .Ok(r) => r,
+                .Err(e) => return .Err(e),
+            }
+            s.current = .Some((store, renderer))
+            got
+        }
+    }
+    s.warnings = loaded.sidecar.warnings()
+    let names = loaded.sidecar.material_names()
+    let names_map = Map.new<ba_scene_graph.IdKey16, str>()
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        let id = names[ni].0
+        let name = names[ni].1.clone()
+        let _ = names_map.insert(ba_scene_graph.id_to_key(id), move name)
+        ni = ni + 1u64
+    }
+    s.material_names = names_map
+    .Ok(())
+}
+
+pub fn StudioRenderer.next_frame(
+    mut s: StudioRenderer,
+    advance: bool,
+) -> Result<LiveFrame, ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ba_core.CoreOs } {
+    s.next_frame_at(Option<i32>.None, advance)
+}
+
+pub fn StudioRenderer.next_frame_at(
+    mut s: StudioRenderer,
+    frame: Option<i32>,
+    advance: bool,
+) -> Result<LiveFrame, ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ba_core.CoreOs } {
+    if advance {
+        let anim_opt = s.animated.clone()
+        s.animated = .None
+        let did_animated = false
+        match anim_opt {
+            .Some((engine, config)) => {
+                let eng = engine
+                let cfg = config
+                match frame {
+                    .Some(target_frame) => {
+                        match eng.frame_set(target_frame) {
+                            .Ok(_) => {}
+                            .Err(e) => {
+                                s.animated = .Some((eng, cfg))
+                                return .Err(cls_shim_to_core(e))
+                            }
+                        }
+                        let engine_warnings = eng.warnings()
+                        let copied_warnings = Vec.with_capacity<str>(engine_warnings.len())
+                        let wi: u64 = 0u64
+                        while wi < engine_warnings.len() {
+                            copied_warnings.push(engine_warnings[wi].clone())
+                            wi = wi + 1u64
+                        }
+                        s.warnings = copied_warnings
+                        let fresh = match eng.snapshot() {
+                            .Ok(snap) => snap,
+                            .Err(e) => {
+                                s.animated = .Some((eng, cfg))
+                                return .Err(cls_shim_to_core(e))
+                            }
+                        }
+                        let cur_opt = std.Option.take(mut s.current)
+                        let old_pending: Option<(ba_core.store.SceneStore, LiveRenderer)> = .None
+                        let rotate = false
+                        match cur_opt {
+                            .Some((store, renderer)) => {
+                                let st = store
+                                let rend = renderer
+                                let base = st.head().revision()
+                                match st.publish(base, "render.sequence", fresh) {
+                                    .Ok(_) => {
+                                        match rend.sync_store(st) {
+                                            .Ok(_) => {
+                                                s.current = .Some((st, rend))
+                                            }
+                                            .Err(e) => {
+                                                let r = rend
+                                                r.destroy()
+                                                s.current = .None
+                                                s.animated = .Some((eng, cfg))
+                                                return .Err(e)
+                                            }
+                                        }
+                                    }
+                                    .Err(_) => {
+                                        old_pending = .Some((st, rend))
+                                        rotate = true
+                                    }
+                                }
+                            }
+                            .None => {
+                                rotate = true
+                            }
+                        }
+                        if rotate {
+                            let fresh2 = match eng.snapshot() {
+                                .Ok(snap) => snap,
+                                .Err(e) => {
+                                    s.current = old_pending
+                                    s.animated = .Some((eng, cfg))
+                                    return .Err(cls_shim_to_core(e))
+                                }
+                            }
+                            let built = match cls_empty_scene() {
+                                .Ok(snap) => snap,
+                                .Err(e) => {
+                                    s.current = old_pending
+                                    s.animated = .Some((eng, cfg))
+                                    return .Err(e)
+                                }
+                            }
+                            let store = ba_core.store.SceneStore.new(built)
+                            match store.publish(0u64, "render.sequence", fresh2) {
+                                .Ok(_) => {}
+                                .Err(e) => {
+                                    s.current = old_pending
+                                    s.animated = .Some((eng, cfg))
+                                    return .Err(e)
+                                }
+                            }
+                            let renderer = match LiveRenderer.start(store, cfg.clone()) {
+                                .Ok(r) => r,
+                                .Err(e) => {
+                                    s.current = old_pending
+                                    s.animated = .Some((eng, cfg))
+                                    return .Err(e)
+                                }
+                            }
+                            match old_pending {
+                                .Some((_old_store, old_renderer)) => {
+                                    let old_r = old_renderer
+                                    old_r.destroy()
+                                }
+                                .None => {}
+                            }
+                            s.current = .Some((store, renderer))
+                        }
+                        s.animated = .Some((eng, cfg))
+                        did_animated = true
+                    }
+                    .None => {
+                        s.animated = .Some((eng, cfg))
+                    }
+                }
+            }
+            .None => {}
+        }
+        if !did_animated {
+            let cur_opt = std.Option.take(mut s.current)
+            match cur_opt {
+                .Some((store, renderer)) => {
+                    let st = store
+                    let rend = renderer
+                    // Static scene: pin the same resources for the next exposure
+                    // without another SDNA read or geometry copy.
+                    match st.touch("render.sequence") {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            s.current = .Some((st, rend))
+                            return .Err(ba_core.err(ba_scene_graph.ConflictError.format(e)))
+                        }
+                    }
+                    match rend.sync_store(st) {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            let r = rend
+                            r.destroy()
+                            s.current = .None
+                            s.animated = .None
+                            return .Err(e)
+                        }
+                    }
+                    s.current = .Some((st, rend))
+                }
+                .None => return .Err(ba_core.err("missing render session")),
+            }
+        }
+    }
+    let cur_opt2 = std.Option.take(mut s.current)
+    let (store, renderer) = match cur_opt2 {
+        .Some((store, renderer)) => (store, renderer),
+        .None => return .Err(ba_core.err("missing render session")),
+    }
+    let revision = store.head().revision()
+    let result = renderer.recv()
+    if result.is_err() {
+        let stopped = renderer
+        stopped.destroy()
+        s.current = .None
+        s.animated = .None
+    }
+    let output = match result {
+        .Ok(frame_out) => frame_out,
+        .Err(e) => return .Err(e),
+    }
+    if output.revision != revision {
+        s.current = .Some((store, renderer))
+        return .Err(ba_core.err("stale worker output"))
+    }
+    let head = store.head()
+    let notices = renderer.take_shader_limits()
+    let worker = renderer.binary()
+    s.shader_limits.observe(notices, worker, head)
+    let names_map = s.material_names.clone()
+    let limit_warnings = s.shader_limits.take_warnings({ => names_map.clone() })
+    let lwi: u64 = 0u64
+    while lwi < limit_warnings.len() {
+        let warning = limit_warnings[lwi].clone()
+        if !s.shader_warnings.contains(warning) {
+            s.shader_warnings.push(move warning)
+        }
+        lwi = lwi + 1u64
+    }
+    let si: u64 = 0u64
+    while si < s.shader_warnings.len() {
+        let warning = s.shader_warnings[si].clone()
+        if !s.warnings.contains(warning) {
+            s.warnings.push(move warning)
+        }
+        si = si + 1u64
+    }
+    s.current = .Some((store, renderer))
+    .Ok(output)
+}
+
+pub fn StudioRenderer.snapshot(s: StudioRenderer) -> Option<ba_scene_graph.Snapshot> {
+    match s.current {
+        .Some((store, _)) => .Some(store.head()),
+        .None => .None,
+    }
+}

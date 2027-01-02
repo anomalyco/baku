@@ -1,0 +1,1060 @@
+// Vector field expressions, CPU evaluation, bytecode compilation and GPU
+// dispatch for FieldSetPosition. Faithful port of
+// crates/ba-geonodes-gpu/src/geonodes/field.rs.
+
+namespace ba_geonodes_gpu
+
+@derive(Copy, Eq, Show)
+pub enum CompareOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+@derive(Copy, Eq, Show)
+pub enum Axis {
+    X
+    Y
+    Z
+}
+
+@derive(Eq, Show)
+pub enum FieldExpr {
+    Position
+    Normal
+    Index
+    Float(f32)
+    Vector(Vec3)
+    Bool(bool)
+    Add(Box<FieldExpr>, Box<FieldExpr>)
+    Subtract(Box<FieldExpr>, Box<FieldExpr>)
+    Multiply(Box<FieldExpr>, Box<FieldExpr>)
+    Divide(Box<FieldExpr>, Box<FieldExpr>)
+    Min(Box<FieldExpr>, Box<FieldExpr>)
+    Max(Box<FieldExpr>, Box<FieldExpr>)
+    Clamp(Box<FieldExpr>, Box<FieldExpr>, Box<FieldExpr>)
+    CombineXYZ(Box<FieldExpr>, Box<FieldExpr>, Box<FieldExpr>)
+    SeparateXYZ(Box<FieldExpr>, Axis)
+    Dot(Box<FieldExpr>, Box<FieldExpr>)
+    Cross(Box<FieldExpr>, Box<FieldExpr>)
+    Normalize(Box<FieldExpr>)
+    Length(Box<FieldExpr>)
+    Absolute(Box<FieldExpr>)
+    Sine(Box<FieldExpr>)
+    Cosine(Box<FieldExpr>)
+    MapRange {
+        value: Box<FieldExpr>
+        from_min: Box<FieldExpr>
+        from_max: Box<FieldExpr>
+        to_min: Box<FieldExpr>
+        to_max: Box<FieldExpr>
+        clamp: bool
+    }
+    MapRangeSmooth {
+        value: Box<FieldExpr>
+        from_min: Box<FieldExpr>
+        from_max: Box<FieldExpr>
+        to_min: Box<FieldExpr>
+        to_max: Box<FieldExpr>
+        smoother: bool
+    }
+    ColorRamp {
+        fac: Box<FieldExpr>
+        stops: Vec<(f32, Vec3)>
+    }
+    Noise3D {
+        position: Box<FieldExpr>
+        detail: u32
+        roughness: f32
+    }
+    Voronoi3D {
+        position: Box<FieldExpr>
+    }
+    Compare {
+        a: Box<FieldExpr>
+        b: Box<FieldExpr>
+        op: CompareOp
+    }
+    Select {
+        condition: Box<FieldExpr>
+        if_true: Box<FieldExpr>
+        if_false: Box<FieldExpr>
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+priv fn fld_validate_expr(expr: FieldExpr) fails { Error } {
+    match expr {
+        .Position => ()
+        .Normal => ()
+        .Index => ()
+        .Float(v) => {
+            if !std.f32.is_finite(v) {
+                fail err("field float must be finite")
+            }
+        }
+        .Vector(v) => {
+            if !(std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)) {
+                fail err("field vector must be finite")
+            }
+        }
+        .Bool(_) => ()
+        .Add(a, b) => {
+            fld_validate_expr(b.view())?
+            fld_validate_expr(a.view())?
+        }
+        .Subtract(a, b) => {
+            fld_validate_expr(b.view())?
+            fld_validate_expr(a.view())?
+        }
+        .Multiply(a, b) => {
+            fld_validate_expr(b.view())?
+            fld_validate_expr(a.view())?
+        }
+        .Divide(a, b) => {
+            fld_validate_expr(b.view())?
+            fld_validate_expr(a.view())?
+        }
+        .Min(a, b) => {
+            fld_validate_expr(b.view())?
+            fld_validate_expr(a.view())?
+        }
+        .Max(a, b) => {
+            fld_validate_expr(b.view())?
+            fld_validate_expr(a.view())?
+        }
+        .Dot(a, b) => {
+            fld_validate_expr(b.view())?
+            fld_validate_expr(a.view())?
+        }
+        .Cross(a, b) => {
+            fld_validate_expr(b.view())?
+            fld_validate_expr(a.view())?
+        }
+        .Compare { a, b, op: _ } => {
+            fld_validate_expr(b.view())?
+            fld_validate_expr(a.view())?
+        }
+        .Clamp(a, b, c) => {
+            fld_validate_expr(c.view())?
+            fld_validate_expr(b.view())?
+            fld_validate_expr(a.view())?
+        }
+        .CombineXYZ(a, b, c) => {
+            fld_validate_expr(c.view())?
+            fld_validate_expr(b.view())?
+            fld_validate_expr(a.view())?
+        }
+        .Normalize(v) => {
+            fld_validate_expr(v.view())?
+        }
+        .Length(v) => {
+            fld_validate_expr(v.view())?
+        }
+        .Absolute(v) => {
+            fld_validate_expr(v.view())?
+        }
+        .Sine(v) => {
+            fld_validate_expr(v.view())?
+        }
+        .Cosine(v) => {
+            fld_validate_expr(v.view())?
+        }
+        .SeparateXYZ(v, _) => {
+            fld_validate_expr(v.view())?
+        }
+        .Voronoi3D { position } => {
+            fld_validate_expr(position.view())?
+        }
+        .MapRange {
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            clamp: _,
+        } => {
+            fld_validate_expr(to_max.view())?
+            fld_validate_expr(to_min.view())?
+            fld_validate_expr(from_max.view())?
+            fld_validate_expr(from_min.view())?
+            fld_validate_expr(value.view())?
+        }
+        .MapRangeSmooth {
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            smoother: _,
+        } => {
+            fld_validate_expr(to_max.view())?
+            fld_validate_expr(to_min.view())?
+            fld_validate_expr(from_max.view())?
+            fld_validate_expr(from_min.view())?
+            fld_validate_expr(value.view())?
+        }
+        .ColorRamp { fac, stops } => {
+            if stops.is_empty() || stops.len() > 32u64 {
+                fail err("color ramp requires 1..=32 stops")
+            }
+            let i = 0u64
+            while i < stops.len() {
+                let s = stops[i]
+                if !(std.f32.is_finite(s.0) && std.f32.is_finite(s.1.x) && std.f32.is_finite(s.1.y) && std.f32.is_finite(s.1.z)) {
+                    fail err("color ramp stops must be finite")
+                }
+                i = i + 1u64
+            }
+            let w = 1u64
+            while w < stops.len() {
+                if !(stops[w - 1u64].0 <= stops[w].0) {
+                    fail err("color ramp stops must be ordered by position")
+                }
+                w = w + 1u64
+            }
+            fld_validate_expr(fac.view())?
+        }
+        .Noise3D {
+            position,
+            detail: _,
+            roughness,
+        } => {
+            if !(roughness >= 0.0f32 && roughness <= 1.0f32) {
+                fail err("roughness must be in 0..=1")
+            }
+            fld_validate_expr(position.view())?
+        }
+        .Select {
+            condition,
+            if_true,
+            if_false,
+        } => {
+            fld_validate_expr(if_false.view())?
+            fld_validate_expr(if_true.view())?
+            fld_validate_expr(condition.view())?
+        }
+    }
+}
+
+pub fn FieldExpr.validate(expr: FieldExpr) fails { Error } {
+    fld_validate_expr(expr)?
+}
+
+// ---------------------------------------------------------------------------
+// CPU evaluator
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct fld_CpuCtx {
+    position: Vec3
+    normal: Vec3
+    index: u32
+}
+
+priv fn fld_div_guard(a: f32, b: f32) -> f32 {
+    if std.f32.abs(b) > 1.0e-12f32 { a / b } else { 0.0f32 }
+}
+
+priv fn fld_clamp01(x: f32) -> f32 {
+    std.f32.min(std.f32.max(x, 0.0f32), 1.0f32)
+}
+
+priv fn fld_finite_vec3(v: Vec3) -> Vec3 {
+    Vec3.new(
+        if std.f32.is_finite(v.x) { v.x } else { 0.0f32 },
+        if std.f32.is_finite(v.y) { v.y } else { 0.0f32 },
+        if std.f32.is_finite(v.z) { v.z } else { 0.0f32 }
+    )
+}
+
+priv fn fld_eval_cpu(expr: FieldExpr, ctx: fld_CpuCtx) -> Vec3 {
+    fld_finite_vec3(match expr {
+        .Position => ctx.position
+        .Normal => ctx.normal
+        .Index => Vec3.splat(ctx.index.to_f32())
+        .Float(v) => Vec3.splat(v)
+        .Vector(v) => v
+        .Bool(b) => {
+            if b { Vec3.splat(1.0f32) } else { Vec3.splat(0.0f32) }
+        }
+        .Add(a, b) => fld_eval_cpu(a.view(), ctx).add(fld_eval_cpu(b.view(), ctx))
+        .Subtract(a, b) => fld_eval_cpu(a.view(), ctx).sub(fld_eval_cpu(b.view(), ctx))
+        .Multiply(a, b) => fld_eval_cpu(a.view(), ctx).mul(fld_eval_cpu(b.view(), ctx))
+        .Divide(a, b) => {
+            let av = fld_eval_cpu(a.view(), ctx)
+            let bv = fld_eval_cpu(b.view(), ctx)
+            Vec3.new(
+                fld_div_guard(av.x, bv.x),
+                fld_div_guard(av.y, bv.y),
+                fld_div_guard(av.z, bv.z)
+            )
+        }
+        .Min(a, b) => fld_eval_cpu(a.view(), ctx).min(fld_eval_cpu(b.view(), ctx))
+        .Max(a, b) => fld_eval_cpu(a.view(), ctx).max(fld_eval_cpu(b.view(), ctx))
+        .Clamp(a, b, c) => {
+            fld_eval_cpu(a.view(), ctx).max(fld_eval_cpu(b.view(), ctx)).min(fld_eval_cpu(c.view(), ctx))
+        }
+        .CombineXYZ(x, y, z) => {
+            Vec3.new(
+                fld_eval_cpu(x.view(), ctx).x,
+                fld_eval_cpu(y.view(), ctx).x,
+                fld_eval_cpu(z.view(), ctx).x
+            )
+        }
+        .SeparateXYZ(v, axis) => {
+            let ev = fld_eval_cpu(v.view(), ctx)
+            let comp = match axis {
+                .X => ev.x
+                .Y => ev.y
+                .Z => ev.z
+            }
+            Vec3.splat(comp)
+        }
+        .Dot(a, b) => Vec3.splat(fld_eval_cpu(a.view(), ctx).dot(fld_eval_cpu(b.view(), ctx)))
+        .Cross(a, b) => fld_eval_cpu(a.view(), ctx).cross(fld_eval_cpu(b.view(), ctx))
+        .Length(a) => Vec3.splat(fld_eval_cpu(a.view(), ctx).length())
+        .Normalize(a) => fld_eval_cpu(a.view(), ctx).normalize_or_zero()
+        .Absolute(a) => {
+            let v = fld_eval_cpu(a.view(), ctx)
+            Vec3.new(std.f32.abs(v.x), std.f32.abs(v.y), std.f32.abs(v.z))
+        }
+        .Sine(a) => {
+            let v = fld_eval_cpu(a.view(), ctx)
+            Vec3.new(std.f32.sin(v.x), std.f32.sin(v.y), std.f32.sin(v.z))
+        }
+        .Cosine(a) => {
+            let v = fld_eval_cpu(a.view(), ctx)
+            Vec3.new(std.f32.cos(v.x), std.f32.cos(v.y), std.f32.cos(v.z))
+        }
+        .MapRange {
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            clamp,
+        } => {
+            let v = fld_eval_cpu(value.view(), ctx).x
+            let fmin = fld_eval_cpu(from_min.view(), ctx).x
+            let fmax = fld_eval_cpu(from_max.view(), ctx).x
+            let tmin = fld_eval_cpu(to_min.view(), ctx).x
+            let tmax = fld_eval_cpu(to_max.view(), ctx).x
+            let denom = fmax - fmin
+            let t0 = if std.f32.abs(denom) > 1.0e-12f32 { (v - fmin) / denom } else { 0.0f32 }
+            let t = if clamp { fld_clamp01(t0) } else { t0 }
+            Vec3.splat(tmin + t * (tmax - tmin))
+        }
+        .MapRangeSmooth {
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            smoother,
+        } => {
+            let v = fld_eval_cpu(value.view(), ctx).x
+            let fmin = fld_eval_cpu(from_min.view(), ctx).x
+            let fmax = fld_eval_cpu(from_max.view(), ctx).x
+            let tmin = fld_eval_cpu(to_min.view(), ctx).x
+            let tmax = fld_eval_cpu(to_max.view(), ctx).x
+            let denom = fmax - fmin
+            let raw = if std.f32.abs(denom) > 1.0e-12f32 { (v - fmin) / denom } else { 0.0f32 }
+            let t = fld_clamp01(raw)
+            let factor = if smoother {
+                t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+            } else {
+                (3.0f32 - 2.0f32 * t) * (t * t)
+            }
+            Vec3.splat(tmin + factor * (tmax - tmin))
+        }
+        .ColorRamp { fac, stops } => {
+            let t0 = fld_eval_cpu(fac.view(), ctx).x
+            let t = fld_clamp01(t0)
+            let color = stops[0u64].1
+            let wi = 1u64
+            while wi < stops.len() {
+                let a = stops[wi - 1u64]
+                let b = stops[wi]
+                if t >= a.0 {
+                    let denom = b.0 - a.0
+                    let f = if std.f32.abs(denom) > 1.0e-12f32 {
+                        fld_clamp01((t - a.0) / denom)
+                    } else {
+                        0.0f32
+                    }
+                    color = a.1.lerp(b.1, f)
+                }
+                wi = wi + 1u64
+            }
+            color
+        }
+        .Noise3D {
+            position,
+            detail,
+            roughness,
+        } => {
+            let p = fld_eval_cpu(position.view(), ctx)
+            let d = if detail < 15u32 { detail } else { 15u32 }
+            Vec3.splat(noise3d(p, d, roughness))
+        }
+        .Voronoi3D { position } => {
+            Vec3.splat(voronoi3d(fld_eval_cpu(position.view(), ctx)))
+        }
+        .Compare { a, b, op } => {
+            let av = fld_eval_cpu(a.view(), ctx).x
+            let bv = fld_eval_cpu(b.view(), ctx).x
+            let cond = match op {
+                .Eq => av == bv
+                .Ne => av != bv
+                .Lt => av < bv
+                .Le => av <= bv
+                .Gt => av > bv
+                .Ge => av >= bv
+            }
+            if cond { Vec3.splat(1.0f32) } else { Vec3.splat(0.0f32) }
+        }
+        .Select {
+            condition,
+            if_true,
+            if_false,
+        } => {
+            if fld_eval_cpu(condition.view(), ctx).x != 0.0f32 {
+                fld_eval_cpu(if_true.view(), ctx)
+            } else {
+                fld_eval_cpu(if_false.view(), ctx)
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Bytecode compiler (8 u32 words per instruction: [op, dst, a, b, c, d, e, aux])
+// ---------------------------------------------------------------------------
+
+priv struct fld_Compiler {
+    code: Vec<u32>
+    ramps: Vec<f32>
+    free: Vec<u32>
+    next: u32
+    max_regs: u32
+}
+
+priv fn fld_Compiler.alloc(mut st: fld_Compiler) -> u32 {
+    if st.free.len() > 0u64 {
+        let idx = st.free.len() - 1u64
+        let r = st.free[idx]
+        st.free.truncate(idx)
+        return r
+    }
+    let r = st.next
+    st.next = st.next + 1u32
+    if st.next > st.max_regs {
+        st.max_regs = st.next
+    }
+    r
+}
+
+priv fn fld_Compiler.free_reg(mut st: fld_Compiler, r: u32) {
+    st.free.push(r)
+}
+
+priv fn fld_Compiler.emit(
+    mut st: fld_Compiler,
+    op: u32,
+    dst: u32,
+    a: u32,
+    b: u32,
+    w4: u32,
+    w5: u32,
+    w6: u32,
+    aux: u32,
+) {
+    st.code.push(op)
+    st.code.push(dst)
+    st.code.push(a)
+    st.code.push(b)
+    st.code.push(w4)
+    st.code.push(w5)
+    st.code.push(w6)
+    st.code.push(aux)
+}
+
+priv fn fld_compile_binary(mut st: fld_Compiler, op: u32, x: FieldExpr, y: FieldExpr, aux: u32) -> u32 {
+    let rx = fld_compile_expr(mut st, x)
+    let ry = fld_compile_expr(mut st, y)
+    st.free_reg(rx)
+    st.free_reg(ry)
+    let dst = st.alloc()
+    st.emit(op, dst, rx, ry, 0u32, 0u32, 0u32, aux)
+    dst
+}
+
+priv fn fld_compile_unary(mut st: fld_Compiler, op: u32, x: FieldExpr, aux: u32) -> u32 {
+    let rx = fld_compile_expr(mut st, x)
+    st.free_reg(rx)
+    let dst = st.alloc()
+    st.emit(op, dst, rx, 0u32, 0u32, 0u32, 0u32, aux)
+    dst
+}
+
+priv fn fld_compile_ternary(mut st: fld_Compiler, op: u32, x: FieldExpr, y: FieldExpr, z: FieldExpr, aux: u32) -> u32 {
+    let rx = fld_compile_expr(mut st, x)
+    let ry = fld_compile_expr(mut st, y)
+    let rz = fld_compile_expr(mut st, z)
+    st.free_reg(rx)
+    st.free_reg(ry)
+    st.free_reg(rz)
+    let dst = st.alloc()
+    st.emit(op, dst, rx, ry, rz, 0u32, 0u32, aux)
+    dst
+}
+
+priv fn fld_compile_map_range(
+    mut st: fld_Compiler,
+    op: u32,
+    value: FieldExpr,
+    from_min: FieldExpr,
+    from_max: FieldExpr,
+    to_min: FieldExpr,
+    to_max: FieldExpr,
+    aux: u32,
+) -> u32 {
+    let rv = fld_compile_expr(mut st, value)
+    let rfmin = fld_compile_expr(mut st, from_min)
+    let rfmax = fld_compile_expr(mut st, from_max)
+    let rtmin = fld_compile_expr(mut st, to_min)
+    let rtmax = fld_compile_expr(mut st, to_max)
+    st.free_reg(rv)
+    st.free_reg(rfmin)
+    st.free_reg(rfmax)
+    st.free_reg(rtmin)
+    st.free_reg(rtmax)
+    let dst = st.alloc()
+    st.emit(op, dst, rv, rfmin, rfmax, rtmin, rtmax, aux)
+    dst
+}
+
+priv fn fld_compile_expr(mut st: fld_Compiler, expr: FieldExpr) -> u32 {
+    match expr {
+        .Position => {
+            let dst = st.alloc()
+            st.emit(FOP_POSITION, dst, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+            dst
+        }
+        .Normal => {
+            let dst = st.alloc()
+            st.emit(FOP_NORMAL, dst, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+            dst
+        }
+        .Index => {
+            let dst = st.alloc()
+            st.emit(FOP_INDEX, dst, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+            dst
+        }
+        .Float(v) => {
+            let dst = st.alloc()
+            st.emit(FOP_FLOAT, dst, pack_f32(v), 0u32, 0u32, 0u32, 0u32, 0u32)
+            dst
+        }
+        .Vector(v) => {
+            let dst = st.alloc()
+            st.emit(FOP_VECTOR, dst, pack_f32(v.x), pack_f32(v.y), pack_f32(v.z), 0u32, 0u32, 0u32)
+            dst
+        }
+        .Bool(b) => {
+            let dst = st.alloc()
+            let bv = if b { 1u32 } else { 0u32 }
+            st.emit(FOP_BOOL, dst, bv, 0u32, 0u32, 0u32, 0u32, 0u32)
+            dst
+        }
+        .Add(a, b) => fld_compile_binary(mut st, FOP_ADD, a.view(), b.view(), 0u32)
+        .Subtract(a, b) => fld_compile_binary(mut st, FOP_SUB, a.view(), b.view(), 0u32)
+        .Multiply(a, b) => fld_compile_binary(mut st, FOP_MUL, a.view(), b.view(), 0u32)
+        .Divide(a, b) => fld_compile_binary(mut st, FOP_DIV, a.view(), b.view(), 0u32)
+        .Min(a, b) => fld_compile_binary(mut st, FOP_MIN, a.view(), b.view(), 0u32)
+        .Max(a, b) => fld_compile_binary(mut st, FOP_MAX, a.view(), b.view(), 0u32)
+        .Dot(a, b) => fld_compile_binary(mut st, FOP_DOT, a.view(), b.view(), 0u32)
+        .Cross(a, b) => fld_compile_binary(mut st, FOP_CROSS, a.view(), b.view(), 0u32)
+        .Clamp(a, b, c) => fld_compile_ternary(mut st, FOP_CLAMP, a.view(), b.view(), c.view(), 0u32)
+        .CombineXYZ(a, b, c) => fld_compile_ternary(mut st, FOP_COMBINE_XYZ, a.view(), b.view(), c.view(), 0u32)
+        .SeparateXYZ(v, axis) => {
+            let ax = match axis {
+                .X => 0u32
+                .Y => 1u32
+                .Z => 2u32
+            }
+            fld_compile_unary(mut st, FOP_SEPARATE_XYZ, v.view(), ax)
+        }
+        .Normalize(v) => fld_compile_unary(mut st, FOP_NORMALIZE, v.view(), 0u32)
+        .Length(v) => fld_compile_unary(mut st, FOP_LENGTH, v.view(), 0u32)
+        .Absolute(v) => fld_compile_unary(mut st, FOP_ABS, v.view(), 0u32)
+        .Sine(v) => fld_compile_unary(mut st, FOP_SIN, v.view(), 0u32)
+        .Cosine(v) => fld_compile_unary(mut st, FOP_COS, v.view(), 0u32)
+        .MapRange {
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            clamp,
+        } => {
+            let aux = if clamp { 1u32 } else { 0u32 }
+            fld_compile_map_range(
+                mut st,
+                FOP_MAP_RANGE,
+                value.view(),
+                from_min.view(),
+                from_max.view(),
+                to_min.view(),
+                to_max.view(),
+                aux,
+            )
+        }
+        .MapRangeSmooth {
+            value,
+            from_min,
+            from_max,
+            to_min,
+            to_max,
+            smoother,
+        } => {
+            let aux = if smoother { 1u32 } else { 0u32 }
+            fld_compile_map_range(
+                mut st,
+                FOP_MAP_RANGE_SMOOTH,
+                value.view(),
+                from_min.view(),
+                from_max.view(),
+                to_min.view(),
+                to_max.view(),
+                aux,
+            )
+        }
+        .ColorRamp { fac, stops } => {
+            let rfac = fld_compile_expr(mut st, fac.view())
+            let stop_offset = st.ramps.len() / 4u64
+            let stop_count = stops.len()
+            let si = 0u64
+            while si < stops.len() {
+                let s = stops[si]
+                st.ramps.push(s.0)
+                st.ramps.push(s.1.x)
+                st.ramps.push(s.1.y)
+                st.ramps.push(s.1.z)
+                si = si + 1u64
+            }
+            st.free_reg(rfac)
+            let dst = st.alloc()
+            st.emit(
+                FOP_COLOR_RAMP,
+                dst,
+                rfac,
+                stop_offset.to_u32(),
+                stop_count.to_u32(),
+                0u32,
+                0u32,
+                0u32
+            )
+            dst
+        }
+        .Noise3D {
+            position,
+            detail,
+            roughness,
+        } => {
+            let rp = fld_compile_expr(mut st, position.view())
+            let d = if detail < 15u32 { detail } else { 15u32 }
+            st.free_reg(rp)
+            let dst = st.alloc()
+            st.emit(FOP_NOISE3D, dst, rp, d, pack_f32(roughness), 0u32, 0u32, 0u32)
+            dst
+        }
+        .Voronoi3D { position } => {
+            let rp = fld_compile_expr(mut st, position.view())
+            st.free_reg(rp)
+            let dst = st.alloc()
+            st.emit(FOP_VORONOI3D, dst, rp, 0u32, 0u32, 0u32, 0u32, 0u32)
+            dst
+        }
+        .Compare { a, b, op } => {
+            let aux = match op {
+                .Eq => 0u32
+                .Ne => 1u32
+                .Lt => 2u32
+                .Le => 3u32
+                .Gt => 4u32
+                .Ge => 5u32
+            }
+            fld_compile_binary(mut st, FOP_COMPARE, a.view(), b.view(), aux)
+        }
+        .Select {
+            condition,
+            if_true,
+            if_false,
+        } => {
+            fld_compile_ternary(
+                mut st,
+                FOP_SELECT,
+                condition.view(),
+                if_true.view(),
+                if_false.view(),
+                0u32
+            )
+        }
+    }
+}
+
+pub fn field_compile_bytecode(
+    position: FieldExpr,
+    offset: FieldExpr,
+    selection: FieldExpr,
+) -> (Vec<u32>, Vec<f32>, u32, u32, u32, u32) fails { Error } {
+    fld_validate_expr(position)?
+    fld_validate_expr(offset)?
+    fld_validate_expr(selection)?
+    let st = fld_Compiler {
+        code: Vec.new<u32>(),
+        ramps: Vec.new<f32>(),
+        free: Vec.new<u32>(),
+        next: 0u32,
+        max_regs: 0u32,
+    }
+    let pos_reg = fld_compile_expr(mut st, position)
+    let off_reg = fld_compile_expr(mut st, offset)
+    let sel_reg = fld_compile_expr(mut st, selection)
+    let num_regs = st.max_regs
+    let code = st.code
+    let ramps = st.ramps
+    (move code, move ramps, pos_reg, off_reg, sel_reg, num_regs)
+}
+
+// ---------------------------------------------------------------------------
+// CPU mesh construction
+// ---------------------------------------------------------------------------
+
+priv fn fld_cpu_buf_vec4(values: [Vec4]) -> Buf {
+    let words: Vec<u32> = Vec.with_capacity(values.len() * 4u64)
+    let i = 0u64
+    while i < values.len() {
+        let packed = pack_vec4(values[i])
+        let j = 0u64
+        while j < 4u64 {
+            words.push(packed[j])
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    Buf {
+        len: values.len(),
+        elem_words: 4u32,
+        storage: .Cpu { words: move words },
+    }
+}
+
+priv fn fld_cpu_buf_vec2(values: [Vec2]) -> Buf {
+    let words: Vec<u32> = Vec.with_capacity(values.len() * 2u64)
+    let i = 0u64
+    while i < values.len() {
+        let packed = pack_vec2(values[i])
+        let j = 0u64
+        while j < 2u64 {
+            words.push(packed[j])
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    Buf {
+        len: values.len(),
+        elem_words: 2u32,
+        storage: .Cpu { words: move words },
+    }
+}
+
+priv fn fld_cpu_buf_u32(values: [u32]) -> Buf {
+    let words = values.to_vec()
+    Buf {
+        len: values.len(),
+        elem_words: 1u32,
+        storage: .Cpu { words: move words },
+    }
+}
+
+pub fn set_position_cpu(
+    m: Mesh,
+    position: FieldExpr,
+    offset: FieldExpr,
+    selection: FieldExpr,
+) -> Mesh fails { Error } {
+    m.validate()?
+    fld_validate_expr(position)?
+    fld_validate_expr(offset)?
+    fld_validate_expr(selection)?
+    let n = m.vertex_count()
+    if n == 0u64 {
+        return m.clone()
+    }
+    check_size(n)?
+    let positions = m.positions.cpu_vec4()?
+    if positions.len() != n {
+        fail err("position buffer length does not match vertex count")
+    }
+    let normals = m.normals.cpu_vec4()?
+    if normals.len() != n {
+        fail err("normal buffer length does not match vertex count")
+    }
+    let result: Vec<Vec4> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let p4 = positions[i]
+        let orig = Vec3.new(p4.x, p4.y, p4.z)
+        let n4 = normals[i]
+        let ctx = fld_CpuCtx {
+            position: orig,
+            normal: Vec3.new(n4.x, n4.y, n4.z),
+            index: i.to_u32(),
+        }
+        let pos = fld_eval_cpu(position, ctx)
+        let off = fld_eval_cpu(offset, ctx)
+        let sel = fld_eval_cpu(selection, ctx).x != 0.0f32
+        let p = if sel { fld_finite_vec3(pos.add(off)) } else { orig }
+        result.push(Vec4.new(p.x, p.y, p.z, 1.0f32))
+        i = i + 1u64
+    }
+
+    let topology = m.topology.clone()
+    topology.validate(n)?
+    let uvs = if n > 0u64 && m.uvs.len() == 0u64 {
+        let zeros: Vec<Vec2> = Vec.filled(n, Vec2.ZERO)
+        fld_cpu_buf_vec2(zeros.view_of())
+    } else {
+        if m.uvs.len() != n {
+            fail err("uv count ${m.uvs.len()} must match vertex count ${n}")
+        }
+        m.uvs.clone()
+    }
+    let face_count = topology.face_count()
+    if m.materials.len() != face_count {
+        fail err("material count ${m.materials.len()} must match face count ${face_count}")
+    }
+    if m.smooth.len() != face_count {
+        fail err("smooth count ${m.smooth.len()} must match face count ${face_count}")
+    }
+    let indices = fld_cpu_buf_u32(topology.indices.view_of())
+    let face_offsets = fld_cpu_buf_u32(topology.face_offsets.view_of())
+    let new_positions = fld_cpu_buf_vec4(result.view_of())
+    let new_normals_vec = compute_normals_cpu(result.view_of(), topology)?
+    let new_normals = fld_cpu_buf_vec4(new_normals_vec.view_of())
+    Mesh {
+        positions: move new_positions,
+        normals: move new_normals,
+        uvs: move uvs,
+        topology: move topology,
+        indices: move indices,
+        face_offsets: move face_offsets,
+        materials: m.materials.clone(),
+        smooth: m.smooth.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPU dispatch
+// ---------------------------------------------------------------------------
+
+priv fn fld_dispatch_chunks(
+    mut e: Engine,
+    m: Mesh,
+    out: Buf,
+    code: Buf,
+    ramps: Buf,
+    spill: Buf,
+    instr_count: u32,
+    pos_reg: u32,
+    off_reg: u32,
+    sel_reg: u32,
+    n: u64,
+    max_chunk: u64,
+) -> Result<(), Error> needs { graphics.gpu.Gpu } {
+    let outcome: Result<(), Error> = try {
+        let vert_offset = 0u64
+        let chunk_index = 0u64
+        while vert_offset < n {
+            let remaining = n - vert_offset
+            let chunk_n = if remaining < max_chunk { remaining } else { max_chunk }
+            let chunk_u32 = check_size(chunk_n)?
+            let offset_u32 = check_size(vert_offset)?
+            let binds: Vec<BufBind> = Vec.with_capacity(6u64)
+            binds.push(BufBind.ro_f32(0u32, m.positions.clone()))
+            binds.push(BufBind.ro_f32(1u32, m.normals.clone()))
+            binds.push(BufBind.ro_f32(2u32, ramps.clone()))
+            binds.push(BufBind.ro_u32(0u32, code.clone()))
+            if chunk_index == 0u64 {
+                binds.push(BufBind.rw_f32(0u32, out.clone()))
+            } else {
+                binds.push(BufBind.rw_f32_upd(0u32, out.clone()))
+            }
+            binds.push(BufBind.rw_f32(1u32, spill.clone()))
+            let params: Vec<u32> = Vec.with_capacity(8u64)
+            params.push(chunk_u32)
+            params.push(0u32)
+            params.push(instr_count)
+            params.push(pos_reg)
+            params.push(off_reg)
+            params.push(sel_reg)
+            params.push(offset_u32)
+            params.push(chunk_u32)
+            e.dispatch(
+                KernelId.FieldSetPosition,
+                chunk_n,
+                binds.view_of(),
+                params.view_of()
+            )?
+            vert_offset = vert_offset + chunk_n
+            chunk_index = chunk_index + 1u64
+        }
+        .Ok(())
+    } catch {
+        Error { message } => .Err(err(message)),
+    }
+    move outcome
+}
+
+pub fn set_position(
+    mut e: Engine,
+    m: Mesh,
+    position: FieldExpr,
+    offset: FieldExpr,
+    selection: FieldExpr,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    m.validate()?
+    fld_validate_expr(position)?
+    fld_validate_expr(offset)?
+    fld_validate_expr(selection)?
+    let n = m.vertex_count()
+    if n == 0u64 {
+        return m.clone()
+    }
+    check_size(n)?
+    if !e.is_gpu() {
+        return set_position_cpu(m, position, offset, selection)?
+    }
+
+    let (code, ramps, pos_reg, off_reg, sel_reg, num_regs) = field_compile_bytecode(position, offset, selection)?
+    let instr_count = check_size(code.len() / 8u64)?
+    let spill_slots = if num_regs > FIELD_LOCAL_REGS {
+        (num_regs - FIELD_LOCAL_REGS).to_u64()
+    } else {
+        0u64
+    }
+    let max_chunk = if spill_slots == 0u64 {
+        n
+    } else {
+        let bytes_per_vert = spill_slots * 12u64
+        let words_per_vert = spill_slots * 3u64
+        let by_limit = e.storage_limit() / bytes_per_vert
+        let by_u32 = std.u32.MAX.to_u64() / words_per_vert
+        let cap = if by_limit < by_u32 { by_limit } else { by_u32 }
+        if cap == 0u64 {
+            fail err("field spill buffer exceeds storage limit")
+        }
+        cap
+    }
+
+    let code_res: Result<Buf, Error> = try {
+        .Ok(e.upload_u32(code.view_of())?)
+    } catch {
+        Error { message } => .Err(err(message))
+    }
+    let code_buf = match code_res {
+        .Ok(b) => b,
+        .Err(e2) => fail e2,
+    }
+    let ramp_res: Result<Buf, Error> = try {
+        if ramps.is_empty() {
+            let dummy: Vec<f32> = [0.0f32]
+            .Ok(e.upload_f32(dummy.view_of())?)
+        } else {
+            .Ok(e.upload_f32(ramps.view_of())?)
+        }
+    } catch {
+        Error { message } => .Err(err(message))
+    }
+    let ramp_buf = match ramp_res {
+        .Ok(b) => b,
+        .Err(e2) => {
+            e.release(code_buf)
+            fail e2
+        },
+    }
+    let out_res: Result<Buf, Error> = try {
+        .Ok(e.alloc(n, 4u32)?)
+    } catch {
+        Error { message } => .Err(err(message))
+    }
+    let out = match out_res {
+        .Ok(b) => b,
+        .Err(e2) => {
+            e.release(ramp_buf)
+            e.release(code_buf)
+            fail e2
+        },
+    }
+    let spill_res: Result<Buf, Error> = try {
+        if spill_slots == 0u64 {
+            .Ok(e.alloc(1u64, 1u32)?)
+        } else {
+            let chunk_cap = if n < max_chunk { n } else { max_chunk }
+            let spill_len = spill_slots * chunk_cap * 3u64
+            .Ok(e.alloc(spill_len, 1u32)?)
+        }
+    } catch {
+        Error { message } => .Err(err(message))
+    }
+    let spill = match spill_res {
+        .Ok(b) => b,
+        .Err(e2) => {
+            e.release(out)
+            e.release(ramp_buf)
+            e.release(code_buf)
+            fail e2
+        },
+    }
+    let outcome = fld_dispatch_chunks(
+        mut e,
+        m,
+        out,
+        code_buf,
+        ramp_buf,
+        spill,
+        instr_count,
+        pos_reg,
+        off_reg,
+        sel_reg,
+        n,
+        max_chunk,
+    )
+    e.release(code_buf)
+    e.release(ramp_buf)
+    e.release(spill)
+    match outcome {
+        .Err(e2) => {
+            e.release(out)
+            fail e2
+        },
+        .Ok => ()
+    }
+    Mesh.from_parts(
+        mut e,
+        move out,
+        m.uvs.clone(),
+        m.topology.clone(),
+        m.materials.clone(),
+        m.smooth.clone()
+    )?
+}

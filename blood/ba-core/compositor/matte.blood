@@ -1,0 +1,701 @@
+/// Matte, keying, and mask compositor nodes: Cryptomatte V2 (real MurmurHash3
+/// 32-bit float-encoded IDs), ID Mask, Color Key, Chroma Key, Luminance Key,
+/// Keying, Box Mask, and Ellipse Mask.
+namespace ba_core.compositor
+
+// ---------------------------------------------------------------------------
+// Local helpers (private, prefixed cmt_)
+// ---------------------------------------------------------------------------
+
+priv fn cmt_luma(c: [f32; 4]) -> f32 {
+    c[0] * 0.2126f32 + c[1] * 0.7152f32 + c[2] * 0.0722f32
+}
+
+priv fn cmt_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a * (1.0f32 - t) + b * t
+}
+
+priv fn cmt_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if !std.text.starts_with(s, prefix) {
+        return .None
+    }
+    .Some(s[prefix.len()..].clone())
+}
+
+priv fn cmt_strip_suffix(s: str, suffix: str) -> Option<str> {
+    if !std.text.ends_with(s, suffix) {
+        return .None
+    }
+    let end: u64 = s.len() - suffix.len()
+    .Some(s[0u64..end].clone())
+}
+
+priv fn cmt_contains_u32(xs: [u32], v: u32) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == v {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn cmt_dims(v: CompValue) -> Option<(u64, u64)> {
+    match v {
+        .Image(img) => .Some((img.width, img.height)),
+        _ => .None,
+    }
+}
+
+priv fn cmt_map1(a: CompValue, f: ([f32; 4]) -> [f32; 4]) -> CompValue {
+    match a {
+        .Image(img) => {
+            let w = img.width
+            let h = img.height
+            let out = FloatImage.new(w, h)
+            let y: u64 = 0u64
+            while y < h {
+                let base = y * w
+                let x: u64 = 0u64
+                while x < w {
+                    out.pixels[base + x] = f(img.pixels[base + x])
+                    x = x + 1u64
+                }
+                y = y + 1u64
+            }
+            CompValue.image(move out)
+        }
+        _ => CompValue.color(f(a.as_single())),
+    }
+}
+
+priv fn cmt_map2(a: CompValue, b: CompValue, f: ([f32; 4], [f32; 4]) -> [f32; 4]) -> CompValue {
+    let dims: Option<(u64, u64)> = cmt_dims(a)
+    if dims is .None {
+        dims = cmt_dims(b)
+    }
+    let d = match dims {
+        .Some(v) => v,
+        .None => return CompValue.color(f(a.as_single(), b.as_single())),
+    }
+    let w = d.0
+    let h = d.1
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * w
+        let x: u64 = 0u64
+        while x < w {
+            out.pixels[base + x] = f(a.at(x, y, w, h), b.at(x, y, w, h))
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    CompValue.image(move out)
+}
+
+priv fn cmt_blur_comp(v: CompValue, radius: f32) -> CompValue {
+    match v {
+                .Image(src) => {
+            let b = blur_image(src, radius, radius, BlurType.Gauss, false, true)
+            CompValue.image(move b)
+        },
+        _ => CompValue.color(v.as_single()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cryptomatte (MurmurHash3_x86_32 + Blender CryptomatteHash::float_encoded)
+// ---------------------------------------------------------------------------
+
+/// Standard MurmurHash3_x86_32 (seed = 0) used by the Cryptomatte spec and Blender.
+@overflow(wrap)
+pub fn murmur_hash3_32(data: [u8], seed: u32) -> u32 {
+    let c1: u32 = 0xcc9e_2d51u32
+    let c2: u32 = 0x1b87_3593u32
+    let h1: u32 = seed
+    let nblocks: u64 = data.len() / 4u64
+    let i: u64 = 0u64
+    while i < nblocks {
+        let off: u64 = i * 4u64
+        let k0: u32 = ba_core.load_u32_le(data, off)
+        let k1: u32 = k0 * c1
+        let k2: u32 = std.u32.rotate_left(k1, 15u32)
+        let k3: u32 = k2 * c2
+        h1 = h1 ^ k3
+        h1 = std.u32.rotate_left(h1, 13u32)
+        h1 = h1 * 5u32 + 0xe654_6b64u32
+        i = i + 1u64
+    }
+    let base: u64 = nblocks * 4u64
+    let tail_len: u64 = data.len() - base
+    let kt: u32 = 0u32
+    if tail_len >= 3u64 {
+        kt = kt ^ (data[base + 2u64].to_u32() << 16u32)
+    }
+    if tail_len >= 2u64 {
+        kt = kt ^ (data[base + 1u64].to_u32() << 8u32)
+    }
+    if tail_len >= 1u64 {
+        kt = kt ^ data[base].to_u32()
+        kt = kt * c1
+        kt = std.u32.rotate_left(kt, 15u32)
+        kt = kt * c2
+        h1 = h1 ^ kt
+    }
+    h1 = h1 ^ data.len().to_u32()
+    h1 = h1 ^ (h1 >> 16u32)
+    h1 = h1 * 0x85eb_ca6bu32
+    h1 = h1 ^ (h1 >> 13u32)
+    h1 = h1 * 0xc2b2_ae35u32
+    h1 = h1 ^ (h1 >> 16u32)
+    h1
+}
+
+/// Convert a 32-bit Cryptomatte hash into its IEEE-754 float encoding,
+/// clamping the exponent to [1, 254] so NaN/Inf/subnormals never occur.
+@overflow(wrap)
+pub fn cryptomatte_hash_to_float(hash: u32) -> f32 {
+    let mantissa: u32 = hash & ((1u32 << 23u32) - 1u32)
+    let exp_raw: u32 = (hash >> 23u32) & 0xffu32
+    let exp_clamped: u32 = std.num.clamp(exp_raw, 1u32, 254u32)
+    let exponent: u32 = exp_clamped << 23u32
+    let sign: u32 = (hash >> 31u32) << 31u32
+    std.f32.from_bits(sign | exponent | mantissa)
+}
+
+/// Hash a Cryptomatte entity name (object, material, or asset) to its encoded float.
+pub fn cryptomatte_name_to_float(name: str) -> f32 {
+    let bytes = std.bytes.of_str(name)
+    cryptomatte_hash_to_float(murmur_hash3_32(bytes, 0u32))
+}
+
+/// Parse a Blender matte_id string (comma-separated names or <float> tokens)
+/// into encoded float bit patterns.
+pub fn parse_cryptomatte_matte_id(matte_id: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    let parts = std.text.split(matte_id, ",")
+    for raw in parts {
+        let tok: str = std.text.trim(raw)
+        if tok.len() == 0u64 {
+            continue
+        }
+        let tail: Option<str> = cmt_strip_prefix(tok, "<")
+        if tail is .Some(t1) {
+            let inner_opt: Option<str> = cmt_strip_suffix(t1, ">")
+            if inner_opt is .Some(inner) {
+                let trimmed: str = std.text.trim(inner)
+                let parsed: Option<f32> = try {
+                    .Some(std.num.parse_f32(trimmed)?)
+                } catch {
+                    std.Malformed { .. } => .None
+                }
+                if parsed is .Some(f) {
+                    out.push(std.f32.to_bits(f))
+                    continue
+                }
+            }
+        }
+        let q1: Option<str> = cmt_strip_prefix(tok, "\"")
+        let q2: Option<str> = match q1 {
+            .Some(s1) => cmt_strip_suffix(s1, "\""),
+            .None => .None,
+        }
+        let unquoted: str = match q2 {
+            .Some(s2) => s2,
+            .None => tok,
+        }
+        out.push(std.f32.to_bits(cryptomatte_name_to_float(unquoted)))
+    }
+    out
+}
+
+/// Generate a deterministic visualization color for a Cryptomatte Pick output.
+@overflow(wrap)
+priv fn cryptomatte_pick_color(id_float: f32) -> [f32; 4] {
+    let bits: u32 = std.f32.to_bits(id_float)
+    if bits == 0u32 {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let m32: f32 = 4294967296.0f32
+    let r: f32 = (bits << 8u32).to_f32() / m32
+    let g: f32 = (bits << 16u32).to_f32() / m32
+    [id_float, r, g, 1.0f32]
+}
+
+/// Evaluate Cryptomatte (V2 or legacy) across a list of rank-pair RGBA passes
+/// ([id0, cov0, id1, cov1]). Returns (Image, Matte, Pick).
+pub fn eval_cryptomatte(
+    img: CompValue,
+    layers: [FloatImage],
+    target_bits: [u32],
+    default_dims: (u64, u64),
+) -> (CompValue, CompValue, CompValue) {
+    let dims: Option<(u64, u64)> = cmt_dims(img)
+    if dims is .None && layers.len() > 0u64 {
+        dims = .Some((layers[0u64].width, layers[0u64].height))
+    }
+    let d = match dims {
+        .Some(v) => v,
+        .None => default_dims,
+    }
+    let w = d.0
+    let h = d.1
+    if w == 0u64 || h == 0u64 || layers.len() == 0u64 {
+        let empty = FloatImage.new(w, h)
+        return (
+            CompValue.image(move empty),
+            CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+            CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+        )
+    }
+    let out_img = FloatImage.new(w, h)
+    let out_matte = FloatImage.new(w, h)
+    let out_pick = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * w
+        let x: u64 = 0u64
+        while x < w {
+            let cov: f32 = 0.0f32
+            for layer in layers {
+                if x >= layer.width || y >= layer.height {
+                    continue
+                }
+                let p = layer.get(x, y)
+                let id0: u32 = std.f32.to_bits(p[0])
+                let id1: u32 = std.f32.to_bits(p[2])
+                if id0 != 0u32 && cmt_contains_u32(target_bits, id0) {
+                    cov = cov + p[1]
+                }
+                if id1 != 0u32 && cmt_contains_u32(target_bits, id1) {
+                    cov = cov + p[3]
+                }
+            }
+            let m: f32 = std.f32.clamp(cov, 0.0f32, 1.0f32)
+            let src = img.at(x, y, w, h)
+            out_img.pixels[base + x] = [src[0] * m, src[1] * m, src[2] * m, src[3] * m]
+            out_matte.pixels[base + x] = [m, m, m, 1.0f32]
+            let pick_id: f32 = if x < layers[0u64].width && y < layers[0u64].height {
+                layers[0u64].get(x, y)[0]
+            } else {
+                0.0f32
+            }
+            out_pick.pixels[base + x] = cryptomatte_pick_color(pick_id)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    (
+        CompValue.image(move out_img),
+        CompValue.image(move out_matte),
+        CompValue.image(move out_pick),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// ID Mask
+// ---------------------------------------------------------------------------
+
+pub fn eval_id_mask(id_val: CompValue, index: i32, anti_alias: bool) -> CompValue {
+    let target: f32 = index.to_f32()
+    let raw = cmt_map1(id_val, { p => {
+        let m: f32 = if std.f32.abs(std.f32.round(p[0]) - target) < 0.5f32 {
+            1.0f32
+        } else {
+            0.0f32
+        }
+        [m, m, m, 1.0f32]
+    } })
+    if !anti_alias {
+        return raw
+    }
+    match raw {
+        .Image(src) => {
+            let b = blur_image(src, 0.75f32, 0.75f32, BlurType.Gauss, false, true)
+            CompValue.image(move b)
+        },
+        _ => CompValue.color(raw.as_single()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Color Key, Chroma Key, Luminance Key, Keying
+// ---------------------------------------------------------------------------
+
+priv fn cmt_color_key_apply(c: [f32; 4], k: [f32; 4], ht: f32, st: f32, vt: f32) -> f32 {
+    let ch = rgb_to_hsv(c[0], c[1], c[2])
+    let kh = rgb_to_hsv(k[0], k[1], k[2])
+    let dh0: f32 = std.f32.abs(ch[0] - kh[0])
+    let dh: f32 = if dh0 > 0.5f32 { 1.0f32 - dh0 } else { dh0 }
+    let is_key: bool = dh < ht * 0.5f32
+        && std.f32.abs(ch[1] - kh[1]) < st
+        && std.f32.abs(ch[2] - kh[2]) < vt
+    if is_key {
+        0.0f32
+    } else {
+        c[3]
+    }
+}
+
+/// Returns (Image, Matte).
+pub fn eval_color_key(
+    img: CompValue,
+    key: CompValue,
+    hue_tol: CompValue,
+    sat_tol: CompValue,
+    val_tol: CompValue,
+) -> (CompValue, CompValue) {
+    let dims: Option<(u64, u64)> = cmt_dims(img)
+    if dims is .None { dims = cmt_dims(key) }
+    if dims is .None { dims = cmt_dims(hue_tol) }
+    if dims is .None { dims = cmt_dims(sat_tol) }
+    if dims is .None { dims = cmt_dims(val_tol) }
+    let d = match dims {
+        .Some(v) => v,
+        .None => {
+            let c = img.as_single()
+            let m: f32 = cmt_color_key_apply(
+                c,
+                key.as_single(),
+                hue_tol.as_f32(),
+                sat_tol.as_f32(),
+                val_tol.as_f32(),
+            )
+            return (
+                CompValue.color([c[0] * m, c[1] * m, c[2] * m, m]),
+                CompValue.color([m, m, m, 1.0f32]),
+            )
+        }
+    }
+    let w = d.0
+    let h = d.1
+    let out_i = FloatImage.new(w, h)
+    let out_m = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let base = y * w
+        let x: u64 = 0u64
+        while x < w {
+            let c = img.at(x, y, w, h)
+            let m: f32 = cmt_color_key_apply(
+                c,
+                key.at(x, y, w, h),
+                hue_tol.at(x, y, w, h)[0],
+                sat_tol.at(x, y, w, h)[0],
+                val_tol.at(x, y, w, h)[0],
+            )
+            out_i.pixels[base + x] = [c[0] * m, c[1] * m, c[2] * m, m]
+            out_m.pixels[base + x] = [m, m, m, 1.0f32]
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    (CompValue.image(move out_i), CompValue.image(move out_m))
+}
+
+/// Returns (Image, Matte).
+pub fn eval_chroma_key(
+    img: CompValue,
+    key: CompValue,
+    minimum: f32,
+    maximum: f32,
+    falloff: f32,
+) -> (CompValue, CompValue) {
+    let min_a: f32 = std.f32.max(minimum, 0.0f32)
+    let max_a: f32 = std.f32.max(maximum, min_a + 1e-6f32)
+    let matte = cmt_map2(img, key, { c, k => {
+        let cy = rgb_to_ycc(c[0], c[1], c[2], 2u8)
+        let ky = rgb_to_ycc(k[0], k[1], k[2], 2u8)
+        let cb: f32 = cy[1] - 0.5f32
+        let cr: f32 = cy[2] - 0.5f32
+        let kcb: f32 = ky[1] - 0.5f32
+        let kcr: f32 = ky[2] - 0.5f32
+        let klen: f32 = std.f32.max(std.f32.sqrt(kcb * kcb + kcr * kcr), 1e-6f32)
+        let ca: f32 = kcb / klen
+        let sa: f32 = kcr / klen
+        let x: f32 = cb * ca + cr * sa
+        let z: f32 = cr * ca - cb * sa
+        let ang: f32 = std.f32.abs(std.f32.atan(z / std.f32.max(x, 1e-6f32)))
+        let m: f32 = if x <= 0.0f32 || ang > max_a {
+            c[3]
+        } else if ang < min_a {
+            0.0f32
+        } else {
+            let t: f32 = std.f32.clamp((ang - min_a) / (max_a - min_a), 0.0f32, 1.0f32)
+            let f: f32 = if falloff > 0.0f32 { std.f32.pow(t, falloff) } else { t }
+            std.f32.min(c[3], f)
+        }
+        [m, m, m, 1.0f32]
+    } })
+    let out = cmt_map2(img, matte, { c, m => [c[0] * m[0], c[1] * m[0], c[2] * m[0], m[0]] })
+    (out, matte)
+}
+
+/// Returns (Image, Matte).
+pub fn eval_luma_key(img: CompValue, minimum: f32, maximum: f32) -> (CompValue, CompValue) {
+    let matte = cmt_map1(img, { c => {
+        let l: f32 = cmt_luma(c)
+        let m: f32 = if l > maximum {
+            c[3]
+        } else if l < minimum {
+            0.0f32
+        } else {
+            let t: f32 = if std.f32.abs(maximum - minimum) > 1e-6f32 {
+                (l - minimum) / (maximum - minimum)
+            } else {
+                0.0f32
+            }
+            std.f32.min(c[3], std.f32.clamp(t, 0.0f32, 1.0f32))
+        }
+        [m, m, m, 1.0f32]
+    } })
+    let out = cmt_map2(img, matte, { c, m => [c[0] * m[0], c[1] * m[0], c[2] * m[0], m[0]] })
+    (out, matte)
+}
+
+@derive(Copy, Show)
+pub struct KeyingParams {
+    pub pre_blur: i32
+    pub screen_balance: f32
+    pub black_level: f32
+    pub white_level: f32
+    pub edge_size: i32
+    pub edge_tolerance: f32
+    pub post_blur: i32
+    pub dilate_size: i32
+    pub feather_size: i32
+    pub feather_falloff: i32
+    pub despill_strength: f32
+    pub despill_balance: f32
+}
+
+/// Returns (Image, Matte, Edges).
+pub fn eval_keying(
+    img: CompValue,
+    key: CompValue,
+    garbage: CompValue,
+    core: CompValue,
+    p: KeyingParams,
+) -> (CompValue, CompValue, CompValue) {
+    let pre: CompValue = if p.pre_blur > 0i32 {
+        cmt_blur_comp(img, p.pre_blur.to_f32())
+    } else {
+        img.clone()
+    }
+    let bal: f32 = std.f32.clamp(p.screen_balance, 0.0f32, 1.0f32)
+    let matte = cmt_map2(pre, key, { c, k => {
+        let primary: u64 = if k[0] >= k[1] && k[0] >= k[2] {
+            0u64
+        } else if k[1] >= k[2] {
+            1u64
+        } else {
+            2u64
+        }
+        let o1: u64 = (primary + 1u64) % 3u64
+        let o2: u64 = (primary + 2u64) % 3u64
+        let max_o: f32 = std.f32.max(c[o1], c[o2])
+        let min_o: f32 = std.f32.min(c[o1], c[o2])
+        let c_diff: f32 = c[primary] - cmt_lerp(min_o, max_o, bal)
+        let k_max: f32 = std.f32.max(k[o1], k[o2])
+        let k_min: f32 = std.f32.min(k[o1], k[o2])
+        let k_diff: f32 = std.f32.max(k[primary] - cmt_lerp(k_min, k_max, bal), 1e-5f32)
+        let m0: f32 = std.f32.clamp(
+            1.0f32 - std.f32.clamp(c_diff / k_diff, 0.0f32, 1.0f32),
+            0.0f32,
+            1.0f32,
+        )
+        let m: f32 = if p.white_level > p.black_level {
+            std.f32.clamp(
+                (m0 - p.black_level) / (p.white_level - p.black_level),
+                0.0f32,
+                1.0f32,
+            )
+        } else {
+            m0
+        }
+        [m, m, m, 1.0f32]
+    } })
+    // Apply garbage & core mattes.
+    let matte1: CompValue = if !garbage.is_single() || garbage.as_f32() > 0.0f32 {
+        cmt_map2(matte, garbage, { m, g => {
+            let v: f32 = std.f32.min(m[0], 1.0f32 - std.f32.clamp(g[0], 0.0f32, 1.0f32))
+            [v, v, v, 1.0f32]
+        } })
+    } else {
+        matte.clone()
+    }
+    let matte2: CompValue = if !core.is_single() || core.as_f32() > 0.0f32 {
+        cmt_map2(matte1, core, { m, c => {
+            let v: f32 = std.f32.max(m[0], std.f32.clamp(c[0], 0.0f32, 1.0f32))
+            [v, v, v, 1.0f32]
+        } })
+    } else {
+        matte1.clone()
+    }
+    let matte3: CompValue = if p.dilate_size != 0i32 {
+        eval_dilate_erode(matte2, p.dilate_size, 0i32, 0.0f32, 0i32)
+    } else {
+        matte2.clone()
+    }
+    let matte4: CompValue = if p.feather_size != 0i32 {
+        eval_dilate_erode(matte3, p.feather_size, 3i32, 0.0f32, p.feather_falloff)
+    } else {
+        matte3.clone()
+    }
+    let matte5: CompValue = if p.post_blur > 0i32 {
+        cmt_blur_comp(matte4, p.post_blur.to_f32())
+    } else {
+        matte4.clone()
+    }
+    let edges: CompValue = if p.edge_size > 0i32 {
+        match matte5 {
+            .Image(ms) => {
+                let w = ms.width
+                let h = ms.height
+                let r: i64 = p.edge_size.to_i64()
+                let e = FloatImage.new(w, h)
+                let y: u64 = 0u64
+                while y < h {
+                    let yi: i64 = y.to_i64()
+                    let base = y * w
+                    let x: u64 = 0u64
+                    while x < w {
+                        let xi: i64 = x.to_i64()
+                        let mn: f32 = 1.0f32
+                        let mx: f32 = 0.0f32
+                        let dy: i64 = -r
+                        while dy <= r {
+                            let dx: i64 = -r
+                            while dx <= r {
+                                let v: f32 = ms.load_extended(xi + dx, yi + dy)[0]
+                                mn = std.f32.min(mn, v)
+                                mx = std.f32.max(mx, v)
+                                dx = dx + 1i64
+                            }
+                            dy = dy + 1i64
+                        }
+                        let ev: f32 = if (mx - mn) > p.edge_tolerance { 1.0f32 } else { 0.0f32 }
+                        e.pixels[base + x] = [ev, ev, ev, 1.0f32]
+                        x = x + 1u64
+                    }
+                    y = y + 1u64
+                }
+                CompValue.image(move e)
+            }
+            _ => CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+        }
+    } else {
+        CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    }
+    let ds: f32 = std.f32.clamp(p.despill_strength, 0.0f32, 1.0f32)
+    let db: f32 = std.f32.clamp(p.despill_balance, 0.0f32, 1.0f32)
+    let despilled = cmt_map2(img, key, { c, k => {
+        let out = c
+        if ds > 0.0f32 {
+            let primary: u64 = if k[0] >= k[1] && k[0] >= k[2] {
+                0u64
+            } else if k[1] >= k[2] {
+                1u64
+            } else {
+                2u64
+            }
+            let o1: u64 = (primary + 1u64) % 3u64
+            let o2: u64 = (primary + 2u64) % 3u64
+            let avg: f32 = cmt_lerp(out[o1], out[o2], db)
+            let amount: f32 = (out[primary] - avg) * ds
+            if amount > 0.0f32 {
+                out[primary] = out[primary] - amount
+            }
+        }
+        out
+    } })
+    let out = cmt_map2(despilled, matte5, { c, m => {
+        let a: f32 = std.f32.clamp(m[0], 0.0f32, 1.0f32)
+        [c[0] * a, c[1] * a, c[2] * a, a]
+    } })
+    (out, matte5, edges)
+}
+
+// ---------------------------------------------------------------------------
+// Box Mask & Ellipse Mask (Blender bottom-left normalized coordinates)
+// ---------------------------------------------------------------------------
+
+priv fn cmt_combine_mask_op(op: i32, base: f32, val: f32, inside: bool) -> f32 {
+    if op == 1i32 {
+        if inside { std.f32.clamp(base - val, 0.0f32, 1.0f32) } else { base }
+    } else if op == 2i32 {
+        if inside { base * val } else { 0.0f32 }
+    } else if op == 3i32 {
+        if inside {
+            if base > 0.0f32 { 0.0f32 } else { val }
+        } else {
+            base
+        }
+    } else {
+        if inside { std.f32.max(base, val) } else { base }
+    }
+}
+
+pub fn eval_shape_mask(
+    is_ellipse: bool,
+    op: i32,
+    base_mask: CompValue,
+    value: CompValue,
+    pos: [f32; 2],
+    size: [f32; 2],
+    rotation: f32,
+    default_dims: (u64, u64),
+) -> CompValue {
+    let d = match cmt_dims(base_mask) {
+        .Some(v) => v,
+        .None => default_dims,
+    }
+    let w = d.0
+    let h = d.1
+    if w == 0u64 || h == 0u64 {
+        return CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    }
+    let wf: f32 = w.to_f32()
+    let hf: f32 = h.to_f32()
+    let sc = std.f32.sin_cos(rotation)
+    let sa: f32 = sc.0
+    let ca: f32 = sc.1
+    let hx: f32 = size[0u64] * 0.5f32
+    let hy: f32 = size[1u64] * 0.5f32
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        // Blender uses bottom-left pixel coordinates normalized by (w - 1, h - 1).
+        let by: f32 = (h - 1u64 - y).to_f32()
+        let v: f32 = by / std.f32.max(hf - 1.0f32, 1.0f32) - pos[1u64]
+        let base = y * w
+        let x: u64 = 0u64
+        while x < w {
+            let u: f32 = x.to_f32() / std.f32.max(wf - 1.0f32, 1.0f32) - pos[0u64]
+            // Blender scales Y by (h / w) before rotating so rotation is aspect-correct.
+            let dy: f32 = v * (hf / wf)
+            let rx: f32 = u * ca + dy * sa
+            let ry: f32 = -u * sa + dy * ca
+            let inside: bool = if is_ellipse {
+                if hx <= 0.0f32 || hy <= 0.0f32 {
+                    false
+                } else {
+                    let ex: f32 = rx / hx
+                    let ey: f32 = ry / hy
+                    ex * ex + ey * ey < 1.0f32
+                }
+            } else {
+                std.f32.abs(rx) < hx && std.f32.abs(ry) < hy
+            }
+            let bm: f32 = base_mask.at(x, y, w, h)[0]
+            let vm: f32 = value.at(x, y, w, h)[0]
+            let res: f32 = cmt_combine_mask_op(op, bm, vm, inside)
+            out.pixels[base + x] = [res, res, res, 1.0f32]
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    CompValue.image(move out)
+}

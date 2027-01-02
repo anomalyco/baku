@@ -1,0 +1,94 @@
+namespace ba_farm
+
+// Pure-Blood host seam for the farm runtime.
+//
+// Operations that need the engine / host process live behind FarmHost; the
+// cloud-mock environment hook lives behind its own tiny CloudMock seam so a
+// mock build can override it without supplying the rest of the host layer.
+
+pub shareable service FarmHost default FarmHost.Off {
+    fn render_child_op(payload: [u8]) -> (i32, Vec<u8>, str);
+    fn remote_run_op(payload: [u8]) -> (i32, Vec<u8>, str);
+    fn gpu_probe(payload: [u8]) -> (i32, Vec<u8>, str);
+    fn remote_bundle_op(payload: [u8]) -> (i32, Vec<u8>, str);
+    fn perf_ring_config(root: str, session: str) -> ();
+    fn perf_ring_flush(trigger: u32) -> Result<str, str>;
+}
+
+pub layer FarmHost.Off: FarmHost {
+    fn render_child_op(payload: [u8]) -> (i32, Vec<u8>, str) {
+        let _ = payload
+        (-1i32, Vec.new<u8>(), "FarmHost is not installed".clone())
+    }
+
+    fn remote_run_op(payload: [u8]) -> (i32, Vec<u8>, str) {
+        let _ = payload
+        (-1i32, Vec.new<u8>(), "FarmHost is not installed".clone())
+    }
+
+    fn gpu_probe(payload: [u8]) -> (i32, Vec<u8>, str) {
+        let _ = payload
+        (-1i32, Vec.new<u8>(), "FarmHost is not installed".clone())
+    }
+
+    fn remote_bundle_op(payload: [u8]) -> (i32, Vec<u8>, str) {
+        let _ = payload
+        (-1i32, Vec.new<u8>(), "FarmHost is not installed".clone())
+    }
+
+    fn perf_ring_config(root: str, session: str) -> () {
+        let _ = root
+        let _ = session
+    }
+
+    fn perf_ring_flush(trigger: u32) -> Result<str, str> {
+        let _ = trigger
+        .Ok("".clone())
+    }
+}
+
+pub shareable service CloudMock default CloudMock.Off {
+    fn env() -> Option<(str, str)>;
+}
+
+pub layer CloudMock.Off: CloudMock {
+    fn env() -> Option<(str, str)> {
+        .None
+    }
+}
+
+// Packed little-endian BSL1 string-list helpers (length-prefixed u32 LE).
+pub fn encode_bsl(items: Vec<str>) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    b.push_u32_le(items.len().to_u32())
+    for s in items {
+        b.push_u32_le(s.len().to_u32())
+        b.push_str(s)
+    }
+    b
+}
+
+pub fn decode_bsl(data: [u8]) -> Vec<str> {
+    let out = Vec.new<str>()
+    if data.len() < 4u64 {
+        return out
+    }
+    let count = std.bytes.load_u32_le(data, 0u64).to_u64()
+    let pos: u64 = 4u64
+    let i: u64 = 0u64
+    while i < count {
+        if pos + 4u64 > data.len() {
+            break
+        }
+        let n = std.bytes.load_u32_le(data, pos).to_u64()
+        pos = pos + 4u64
+        if pos + n > data.len() {
+            break
+        }
+        let s = std.text.from_utf8_lossy(data[pos..pos + n])
+        out.push(move s)
+        pos = pos + n
+        i = i + 1u64
+    }
+    out
+}

@@ -1,0 +1,1949 @@
+namespace ba_edit
+
+// Ports of crates/ba-edit/tests/masters.rs, tests/overlays.rs, the embedded
+// sound.rs and picture.rs tests, and compositor.rs's linear master clock test.
+
+// ---- Shared helpers (priv prefix mt_) ----
+
+priv fn mt_write(path: str, data: [u8]) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    let v = data.to_vec()
+    std.sys.Fs.write(path, v) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("write failed: ${path}")
+    }
+}
+
+priv fn mt_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("read failed: ${path}")
+    }
+}
+
+priv fn mt_exists(path: str) -> bool needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("exists failed: ${path}")
+    }
+}
+
+priv fn mt_remove(path: str) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("remove failed: ${path}")
+    }
+}
+
+priv fn mt_mkdir_all(path: str) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("mkdir failed: ${path}")
+    }
+}
+
+priv fn mt_rename(from: str, to: str) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.rename(from, to) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("rename failed")
+    }
+}
+
+priv fn mt_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mt_strs_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mt_vec_u32_eq(a: Vec<u32>, b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mt_u8_abs_diff(a: u8, b: u8) -> u8 {
+    if a >= b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+priv fn mt_json(text: str) -> std.json.Value fails { ba_edit.Error } {
+    ba_edit.j_parse(text)?
+}
+
+priv fn mt_ops(text: str) -> Vec<ba_edit.Op> fails { ba_edit.Error } {
+    let v = mt_json(text)?
+    let items = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<ba_edit.Op>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(ba_edit.Op.from_json(items[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mt_req_value(action: str, move args: std.json.Value) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("action", ba_edit.j_str(action)))
+    pairs.push(("args", move args))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn mt_require_media() -> bool needs { std.sys.Env, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let require = match std.sys.Env.var("BAKU_REQUIRE_MEDIA") {
+        .Some(v) => v == "1",
+        .None => false
+    }
+    if ba_edit.codec.is_available() {
+        return true
+    }
+    if require {
+        fail ba_edit.err("BAKU_REQUIRE_MEDIA=1 but libba_media is unavailable")
+    }
+    false
+}
+
+priv fn mt_env_flag(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v == "1" || std.text.eq_ignore_ascii_case(v, "true"),
+        .None => false
+    }
+}
+
+priv fn mt_exit_ok(ex: std.sys.Exit) -> bool {
+    match ex {
+        .Code { code } => code == 0u8,
+        .Signal { .. } => false,
+        .Unknown => false
+    }
+}
+
+priv fn mt_run_cmd(program: str, args: [str], cwd_opt: Option<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    match cwd_opt {
+        .Some(cwd) => std.sys.in_dir(mut cmd, cwd),
+        .None => {}
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let out = try {
+        let o = std.sys.Process.run_status(cmd)?
+        .Some(o)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    out
+}
+
+priv fn mt_j_u64(v: std.json.Value) -> u64 fails { ba_edit.Error } {
+    if v.as_u64() is .Some(n) {
+        return n
+    }
+    if v.as_str() is .Some(s) {
+        std.num.parse_u64(s.clone()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail ba_edit.err("expected u64")
+        }
+    } else {
+        fail ba_edit.err("expected u64")
+    }
+}
+
+priv fn mt_opt_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false
+        },
+        .None => match b {
+            .None => true,
+            .Some(_) => false
+        }
+    }
+}
+
+priv fn mt_rgb_frame(w: u32, h: u32, rgb: [u8; 3]) -> Result<ba_imaging.RgbImage, ba_edit.Error> {
+    let r: Result<ba_imaging.RgbImage, ba_imaging.Error> = try ba_imaging.RgbImage.from_pixel(w, h, rgb)
+    match r {
+        .Ok(img) => .Ok(img),
+        .Err(e) => .Err(ba_edit.img_err(e))
+    }
+}
+
+priv fn mt_rgb_raw(w: u32, h: u32, move data: Vec<u8>) -> Result<ba_imaging.RgbImage, ba_edit.Error> {
+    let r: Result<ba_imaging.RgbImage, ba_imaging.Error> = try ba_imaging.RgbImage.from_raw(w, h, move data)
+    match r {
+        .Ok(img) => .Ok(img),
+        .Err(e) => .Err(ba_edit.img_err(e))
+    }
+}
+
+priv fn mt_write_png(path: str, img: ba_imaging.RgbImage) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    let bytes = ba_imaging.encode_png_rgb8(img) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("png encode failed")
+    }
+    mt_write(path, bytes.view_of())?
+}
+
+priv fn mt_write_png_solid(path: str, w: u32, h: u32, rgb: [u8; 3]) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    let img = mt_rgb_frame(w, h, rgb)?
+    mt_write_png(path, img)?
+}
+
+priv fn mt_pad4(i: u32) -> str {
+    let s = "${i}"
+    let z: u64 = 4u64 - s.len()
+    if z == 0u64 {
+        return s
+    }
+    if z == 1u64 {
+        return "0${s}"
+    }
+    if z == 2u64 {
+        return "00${s}"
+    }
+    if z == 3u64 {
+        return "000${s}"
+    }
+    "0000${s}"
+}
+
+priv fn mt_first_entry(root: str, dir: str) -> str needs { std.sys.Fs } fails { ba_edit.Error } {
+    let path = ba_edit.path_join(root, dir)
+    let entries = std.sys.Fs.list(path.clone()) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("list failed: ${path}")
+    }
+    assert entries.len() > 0u64
+    ba_edit.path_join(path, entries[0].name.clone())
+}
+
+priv fn mt_build_path(root: str, b: ba_edit.Build) -> str {
+    let base = ba_edit.path_join(root.clone(), "masters")
+    let gen = ba_edit.path_join(base, b.generation.clone())
+    ba_edit.path_join(gen, "sdr.mp4")
+}
+
+priv fn mt_proof_path(root: str, b: ba_edit.Build) -> str {
+    let base = ba_edit.path_join(root.clone(), "masters")
+    let gen = ba_edit.path_join(base, b.generation.clone())
+    ba_edit.path_join(gen, "proof.json")
+}
+
+priv fn mt_run_build_req(root: str, req: std.json.Value) -> ba_edit.Build needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let r = ba_edit.request(root, req)?
+    let proof_path = ba_edit.j_req_str(r, "proof")?
+    let bytes = mt_read(proof_path)?
+    ba_edit.Build.from_json(ba_edit.j_parse_bytes(bytes.view_of())?)?
+}
+
+priv fn mt_source_rep(b: ba_edit.Build, shot: str) -> ba_edit.frames.Report fails { ba_edit.Error } {
+    match b.sources.lookup_str(shot) {
+        .Some(r) => r,
+        .None => fail ba_edit.err("missing source report ${shot}")
+    }
+}
+
+// ---- masters.rs ----
+
+test "mt profiles and publication are a single verified generation" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let root = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-prof-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(root.clone())
+        }
+        let p = ba_edit.Project.open(root.clone())?
+        let doc = ba_edit.Timeline.from_json(mt_json(r#"{"schema":"baku.edit/1","rate":[24,1],"canvas":[160,90],"profiles":["sdr","hdr10","phone","web"],"shots":{"lead":{"pick":"warm","takes":{"warm":{"available":[0,12],"source":{"kind":"solid","rgb":[188,94,13]}}}},"tail":{"pick":"card","takes":{"card":{"available":[-2,18],"source":{"kind":"card","title":"TAKE","ink":[255,250,245],"background":[18,32,64],"blink":[1,6]}}}}},"beats":[{"id":"join","sample":20000}],"clips":[{"id":"a","shot":"lead","at":[0,10]},{"id":"b","shot":"tail","at":[10,25],"beat":"join","transition":{"kind":"dissolve","left":2,"right":2}}]}"#)?)?
+        p.init(doc)?
+        let b = p.build(.Some(0u64))?
+        let masters = ba_edit.path_join(root.clone(), "masters")
+        assert b.movies.len() == 4u64
+        let first_packets = ""
+        let mi: u64 = 0u64
+        while mi < b.movies.len() {
+            let m = b.movies[mi].clone()
+            assert mt_vec_u32_eq(m.qa.timing.keyframes.clone(), [0u32, 8u32, 12u32])
+            assert m.qa.timing.priming == 1024u32
+            let gen_dir = ba_edit.path_join(masters, b.generation)
+            let movie_path = ba_edit.path_join(gen_dir, m.file.clone())
+            let args: [str; 12] = [
+                "-v", "error", "-select_streams", "a:0", "-show_packets",
+                "-show_data_hash", "sha256", "-show_entries",
+                "stream=duration_ts,time_base,start_pts:packet=data_hash", "-of", "json", movie_path
+            ]
+            let probe_opt = mt_run_cmd("ffprobe", args, .None)
+            match probe_opt {
+                .Some(out) => {
+                    assert mt_exit_ok(out.status)
+                    let probe = ba_edit.j_parse(out.stdout)?
+                    let streams = ba_edit.j_as_arr(ba_edit.j_req(probe.clone(), "streams")?)?
+                    assert streams.len() >= 1u64
+                    let st = streams[0].clone()
+                    assert mt_j_u64(ba_edit.j_req(st.clone(), "duration_ts")?)? == 50000u64
+                    assert ba_edit.j_req_str(st.clone(), "time_base")? == "1/48000"
+                    assert mt_j_u64(ba_edit.j_req(st, "start_pts")?)? == 0u64
+                    let packets = ba_edit.j_req(probe, "packets")?
+                    let enc = ba_edit.j_encode(packets)
+                    if first_packets.len() == 0u64 {
+                        first_packets = enc
+                    } else {
+                        assert first_packets == enc
+                    }
+                },
+                .None => {}
+            }
+            mi += 1u64
+        }
+        let sheet = p.sheet(.Some(0u64))?
+        assert sheet.sheets.seams.len() > 0u64
+        assert mt_vec_u32_eq(sheet.sheets.seams[0].frames.clone(), [8u32, 9u32, 10u32, 11u32, 12u32])
+        assert sheet.sheets.contact.frames.len() == 16u64
+        assert mt_exists(ba_edit.path_join(sheet.directory.clone(), "contact.png"))?
+        let media = p.media_index(.Some(0u64), 2u32)?
+        assert mt_vec_u32_eq(media.timing.keyframes.clone(), [0u32, 8u32, 12u32])
+        assert media.peak_levels.len() > 1u64
+        assert media.thumbnail_pages[0].frames[1u64] == 2u32
+        let _ = p.verify(.Some(0u64))?
+        let broken = b.movies[0].segments[1].recipe.clone()
+        let obj = ba_edit.path_join(ba_edit.path_join(root.clone(), ".baku-edit/objects"), broken)
+        let empty = Vec.new<u8>()
+        mt_write(obj, empty.view_of())?
+        let warm = p.build(.None)?
+        assert !warm.aac_encoded
+        assert warm.remixed.is_empty()
+        let repairs = Vec.new<[u32; 2]>()
+        let wmi: u64 = 0u64
+        while wmi < warm.movies.len() {
+            let segs = warm.movies[wmi].segments.clone()
+            let si: u64 = 0u64
+            while si < segs.len() {
+                if segs[si].encoded {
+                    repairs.push(segs[si].at)
+                }
+                si += 1u64
+            }
+            wmi += 1u64
+        }
+        assert repairs.len() == 1u64
+        assert repairs[0] == [8u32, 12u32]
+        let current = ba_edit.path_join(masters, "current.json")
+        let old = mt_read(current.clone())?
+        let proof = ba_edit.frames.Frozen.new([160u32, 90u32], ba_edit.j_str("test"), ba_edit.j_str("CPU"))?
+        let source_pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+        source_pairs.push(("kind", ba_edit.j_str("scene")))
+        source_pairs.push(("frozen", ba_edit.frames.Frozen.to_json(proof)))
+        let media_pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+        media_pairs.push(("available", ba_edit.j_i32_pair([0i32, 12i32])))
+        media_pairs.push(("source", ba_edit.j_obj(move source_pairs)))
+        let add_pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+        add_pairs.push(("op", ba_edit.j_str("take.add")))
+        add_pairs.push(("shot", ba_edit.j_str("lead")))
+        add_pairs.push(("take", ba_edit.j_str("scene")))
+        add_pairs.push(("media", ba_edit.j_obj(move media_pairs)))
+        let pick_pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+        pick_pairs.push(("op", ba_edit.j_str("take.pick")))
+        pick_pairs.push(("shot", ba_edit.j_str("lead")))
+        pick_pairs.push(("take", ba_edit.j_str("scene")))
+        let ops = Vec.with_capacity<ba_edit.Op>(2u64)
+        ops.push(ba_edit.Op.from_json(ba_edit.j_obj(move add_pairs))?)
+        ops.push(ba_edit.Op.from_json(ba_edit.j_obj(move pick_pairs))?)
+        p.apply(0u64, "scene", ops)?
+        let built_res: Result<ba_edit.Build, ba_edit.Error> = try p.build(.Some(1u64))
+        assert built_res.is_err()
+        let now = mt_read(current.clone())?
+        assert mt_bytes_eq(now.view_of(), old.view_of())
+        let stale_res: Result<ba_edit.Build, ba_edit.Error> = try p.build_with(.Some(1u64), { _frozen, run, dir => {
+            let res: Result<(), ba_edit.Error> = try {
+                let pick_ops = Vec.with_capacity<ba_edit.Op>(1u64)
+                pick_ops.push(ba_edit.Op.Pick { shot: "lead", take: "warm" })
+                p.apply(1u64, "switch-back", pick_ops)?
+                for f in run {
+                    let frame_path = ba_edit.frames.path(dir, f)
+                    mt_write_png_solid(frame_path, 160u32, 90u32, [44u8, 62u8, 20u8])?
+                }
+                ()
+            }
+            res
+        } })
+        match stale_res {
+            .Err(e) => assert std.text.contains(e.message.clone(), "REV_CONFLICT"),
+            .Ok(_) => assert false
+        }
+        let now2 = mt_read(current)?
+        assert mt_bytes_eq(now2.view_of(), old.view_of())
+    }
+}
+
+test "mt relocated project recovers picture sound and grade by content" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let parent = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-reloc-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(parent.clone())
+        }
+        let root = ba_edit.path_join(parent.clone(), "original")
+        mt_mkdir_all(root.clone())?
+        let p = ba_edit.Project.open(root.clone())?
+        let tl = ba_edit.Timeline.default()
+        tl.canvas = [96u32, 64u32]
+        p.init(tl)?
+        let samples = Vec.filled<i32>(48000u64, 0i32)
+        samples[1307u64] = 1800000i32
+        let wav = ba_edit.wav_encode_pcm24_extensible(samples.view_of(), 1u16, 48000u32)?
+        mt_write(ba_edit.path_join(root.clone(), "sound.wav"), wav.view_of())?
+        mt_write_png_solid(ba_edit.path_join(root.clone(), "title.png"), 96u32, 64u32, [80u8, 142u8, 56u8])?
+        let ops = mt_ops(r#"[{"op":"media.set","id":"plate","kind":"title","path":"title.png"},{"op":"media.set","id":"voice","kind":"dialogue","path":"sound.wav"},{"op":"take.add","shot":"title","take":"a","media":{"source":{"kind":"image","media":"plate"},"available":[0,24]}},{"op":"clip.set","clip":{"id":"a","shot":"title","at":[0,24]}},{"op":"stem.set","stem":{"id":"line","media":"voice","role":"dialogue"}}]"#)?
+        p.apply(0u64, "setup", ops)?
+        let first = p.build(.Some(1u64))?
+        let movie = first.movies[0].clone()
+        let saved_path = "masters/${first.generation}/${movie.file}"
+        p.snapshot_save(1u64, "save", "reference")?
+        let look_ops = Vec.with_capacity<ba_edit.Op>(3u64)
+        look_ops.push(ba_edit.Op.from_json(mt_json(r#"{"op":"grade.set","grade":{"exposure_milli_ev":1000}}"#)?)?)
+        look_ops.push(ba_edit.Op.from_json(mt_json(r#"{"op":"mastering.set","mastering":{"gain_ratio":[1,2]}}"#)?)?)
+        let ref_pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+        ref_pairs.push(("op", ba_edit.j_str("media.set")))
+        ref_pairs.push(("id", ba_edit.j_str("reference")))
+        ref_pairs.push(("kind", ba_edit.j_str("video")))
+        ref_pairs.push(("path", ba_edit.j_str(saved_path)))
+        look_ops.push(ba_edit.Op.from_json(ba_edit.j_obj(move ref_pairs))?)
+        p.apply(2u64, "look", look_ops)?
+        let idx = p.asset_index("reference")?
+        assert mt_vec_u32_eq(idx.keyframes.clone(), [0u32])
+        match idx.duration_samples {
+            .Some(v) => assert v == 48000u64,
+            .None => assert false
+        }
+        assert idx.hash == movie.blake3
+        assert !idx.thumbnail_pages.is_empty() && !idx.peak_levels.is_empty()
+        let changed = p.build(.Some(3u64))?
+        assert changed.sound.meter.sample_peak == first.sound.meter.sample_peak * 0.5f32
+        assert changed.movies[0].segments[0].payload != movie.segments[0].payload
+        assert changed.sound.aac != first.sound.aac
+        assert changed.remixed.is_empty()
+        mt_remove(ba_edit.path_join(root.clone(), "title.png"))?
+        mt_remove(ba_edit.path_join(root.clone(), "sound.wav"))?
+        ba_edit.os_remove_dir_all(ba_edit.path_join(root.clone(), ".baku-edit"))?
+        let relocated = ba_edit.path_join(parent.clone(), "new")
+        mt_rename(root.clone(), relocated.clone())?
+        let reopened = ba_edit.Project.open(ba_edit.path_join(relocated, "project.json"))?
+        reopened.snapshot_restore(3u64, "restore", "reference")?
+        let restored = reopened.build(.Some(4u64))?
+        assert restored.root == first.root
+        assert restored.movies[0].blake3 == movie.blake3
+        assert restored.sound.aac == first.sound.aac
+    }
+}
+
+test "mt project file requests return the actual published paths" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-req-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let project = ba_edit.path_join(dir, "project.json")
+        let init = mt_json(r#"{"action":"init","args":{"timeline":{"schema":"baku.edit/1","rate":[24,1],"canvas":[96,64],"shots":{"s":{"pick":"a","takes":{"a":{"available":[0,4],"source":{"kind":"solid","rgb":[22,42,64]}}}}},"clips":[{"id":"c","shot":"s","at":[0,4]}]}}}"#)?
+        let _ = ba_edit.request(project.clone(), init)?
+        let actions: [str; 2] = ["build", "verify"]
+        let ai: u64 = 0u64
+        while ai < 2u64 {
+            let args = Vec.new<(str, std.json.Value)>()
+            let req = mt_req_value(actions[ai].clone(), ba_edit.j_obj(move args))
+            let result = ba_edit.request(project, req)?
+            let proof = ba_edit.j_req_str(result.clone(), "proof")?
+            let folder = ba_edit.j_req_str(result, "directory")?
+            assert mt_exists(proof.clone())?
+            assert mt_exists(ba_edit.path_join(folder.clone(), "sdr.mp4"))?
+            assert proof == ba_edit.path_join(folder, "proof.json")
+            ai += 1u64
+        }
+    }
+}
+
+test "mt end of edit crest survives aac true peak verification" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-crest-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let p = ba_edit.Project.open(dir.clone())?
+        let samples = Vec.filled<f32>(48000u64, 0.0f32)
+        samples[47996u64] = -0.8f32
+        samples[47997u64] = 0.8f32
+        samples[47998u64] = 0.8f32
+        samples[47999u64] = -0.8f32
+        let wav = ba_edit.wav_encode_f32(samples.view_of(), 1u16, 48000u32)?
+        mt_write(ba_edit.path_join(dir.clone(), "edge.wav"), wav.view_of())?
+        let t = ba_edit.Timeline.from_json(mt_json(r#"{"schema":"baku.edit/1","rate":[24,1],"canvas":[96,64],"shots":{"s":{"pick":"a","takes":{"a":{"available":[0,24],"source":{"kind":"solid","rgb":[22,42,64]}}}}},"clips":[{"id":"c","shot":"s","at":[0,24]}],"stems":[{"id":"edge","source":"edge.wav"}]}"#)?)?
+        p.init(t)?
+        let b = p.build(.None)?
+        let proof = p.verify(.Some(0u64))?
+        let movie = mt_build_path(dir.clone(), b.clone())
+        let parent = match ba_edit.path_parent(movie.clone()) {
+            .Some(par) => par,
+            .None => dir.clone()
+        }
+        let name = match ba_edit.path_file_name(movie.clone()) {
+            .Some(n) => n,
+            .None => "sdr.mp4"
+        }
+        let graph = "amovie=${name}:dec_threads=1,atrim=end_sample=48000,apad=pad_len=4800,ebur128=metadata=1:peak=true"
+        let args: [str; 9] = ["-v", "error", "-f", "lavfi", "-i", graph, "-show_frames", "-of", "json"]
+        let probe_opt = mt_run_cmd("ffprobe", args, .Some(parent))
+        let reported_opt = proof.movies[0].qa.decoded_sound.true_peak_dbtp
+        match probe_opt {
+            .Some(out) => {
+                assert mt_exit_ok(out.status)
+                let frames_val = ba_edit.j_parse(out.stdout)?
+                let frames = ba_edit.j_as_arr(ba_edit.j_req(frames_val, "frames")?)?
+                assert frames.len() > 0u64
+                let last = frames[frames.len() - 1u64].clone()
+                let tags = ba_edit.j_req(last, "tags")?
+                let peak_str = ba_edit.j_req_str(tags, "lavfi.r128.true_peak")?
+                let peak: f64 = std.num.parse_f64(peak_str) catch {
+                    std.Malformed { .. } => fail ba_edit.err("invalid ffprobe true peak")
+                }
+                let db = 20.0f64 * std.f64.log10(peak)
+                match reported_opt {
+                    .Some(reported) => {
+                        assert peak > 0.0f64
+                        assert db <= -1.0f64
+                        assert reported <= -1.0f64
+                        assert std.f64.abs(db - reported) < 0.3f64
+                    },
+                    .None => assert false
+                }
+            },
+            .None => {
+                match reported_opt {
+                    .Some(reported) => assert reported <= -1.0f64,
+                    .None => assert false
+                }
+            }
+        }
+        assert proof.movies[0].qa.timing.audio_samples == 48000u64
+    }
+}
+
+test "mt two sequences still and wav rebuild only the changed clip" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let root = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-seq2-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(root.clone())
+        }
+        mt_mkdir_all(ba_edit.path_join(root.clone(), "shot"))?
+        mt_write_png_solid(ba_edit.path_join(root.clone(), "shot/f10.png"), 96u32, 64u32, [180u8, 180u8, 180u8])?
+        mt_write_png_solid(ba_edit.path_join(root.clone(), "shot/f2.png"), 96u32, 64u32, [30u8, 30u8, 30u8])?
+        mt_write_png_solid(ba_edit.path_join(root.clone(), "x.png"), 96u32, 64u32, [110u8, 110u8, 110u8])?
+        mt_write_png_solid(ba_edit.path_join(root.clone(), "card.png"), 96u32, 64u32, [220u8, 220u8, 220u8])?
+        let track = Vec.with_capacity<i16>(48000u64)
+        let ti: u64 = 0u64
+        while ti < 48000u64 {
+            let v: f32 = std.f32.sin(ti.to_f32() * 0.1f32) * 2500.0f32
+            track.push(std.f32.trunc(v).to_i16())
+            ti += 1u64
+        }
+        let wav = ba_edit.wav_encode_pcm16(track.view_of(), 1u16, 48000u32)?
+        mt_write(ba_edit.path_join(root.clone(), "track.wav"), wav.view_of())?
+        let req = mt_json(r#"{"action":"build","args":{"conform":{"canvas":[96,64],"clips":[{"images":"shot","frames_per_image":2,"hold_frames":2},{"images":["x.png","shot/f2.png","x.png"]},{"still":"card.png","hold_frames":15}],"audio":{"path":"track.wav"}}}}"#)?
+        let first = mt_run_build_req(root.clone(), req.clone())?
+        let p = ba_edit.Project.open(root.clone())?
+        let timeline = p.snapshot()?
+        assert mt_vec_u32_eq(first.cuts.clone(), [6u32, 9u32])
+        let luma = Vec.with_capacity<u8>(24u64)
+        let sdr = ba_edit.Profile.Sdr
+        let video = sdr.video(timeline)
+        let master_path = mt_build_path(root.clone(), first.clone())
+        let _ = ba_edit.codec.decode(master_path, video, 24u32, 48000u64, { _i, planes => {
+            luma.push(planes.y[0u64])
+            .Ok(())
+        } } )?
+        assert luma.len() == 24u64
+        assert luma[0] < luma[6] && luma[6] < luma[2] && luma[2] < luma[9]
+        let expected: [u8; 24] = [
+            0u8, 0u8, 2u8, 2u8, 2u8, 2u8, 6u8, 0u8, 6u8,
+            9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+            9u8, 9u8, 9u8, 9u8, 9u8, 9u8
+        ]
+        let li: u64 = 0u64
+        while li < 24u64 {
+            assert mt_u8_abs_diff(luma[li], luma[expected[li]]) < 4u8
+            li += 1u64
+        }
+        let warm = mt_run_build_req(root.clone(), req.clone())?
+        assert warm.revision == 0u64
+        assert first.movies[0].sha256 == warm.movies[0].sha256
+        let ws: u64 = 0u64
+        while ws < warm.movies[0].segments.len() {
+            assert !warm.movies[0].segments[ws].encoded
+            ws += 1u64
+        }
+        assert !warm.aac_encoded && warm.remixed.is_empty()
+        mt_write_png_solid(ba_edit.path_join(root.clone(), "x.png"), 96u32, 64u32, [80u8, 80u8, 80u8])?
+        let bad_res: Result<ba_edit.Build, ba_edit.Error> = try mt_run_build_req(root.clone(), req.clone())
+        assert bad_res.is_err()
+        let _ = p.verify(.Some(0u64))?
+        ba_edit.j_set(mut req, "rev", ba_edit.j_u64(0u64))
+        let changed = mt_run_build_req(root.clone(), req.clone())?
+        assert changed.revision == 1u64
+        assert !changed.aac_encoded && changed.remixed.is_empty()
+        assert first.sound.aac == changed.sound.aac
+        let encoded_ats = Vec.new<[u32; 2]>()
+        let si: u64 = 0u64
+        while si < changed.movies[0].segments.len() {
+            if changed.movies[0].segments[si].encoded {
+                encoded_ats.push(changed.movies[0].segments[si].at)
+            }
+            si += 1u64
+        }
+        assert encoded_ats.len() == 1u64
+        assert encoded_ats[0] == [6u32, 9u32]
+        assert changed.movies[0].segments[0].payload == first.movies[0].segments[0].payload
+        assert changed.movies[0].segments[2].payload == first.movies[0].segments[2].payload
+        let bad_res2: Result<ba_edit.Build, ba_edit.Error> = try mt_run_build_req(root.clone(), req)
+        assert bad_res2.is_err()
+        let rev = p.undo(1u64, "restore")?
+        assert rev.root == first.root
+    }
+}
+
+test "mt dsp cache resume and master seeks are sample exact" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-dsp-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let p = ba_edit.Project.open(dir.clone())?
+        let samples = Vec.with_capacity<i16>(144000u64)
+        let i: u64 = 0u64
+        while i < 144000u64 {
+            let v: f64 = std.f64.sin(i.to_f64() * 0.057f64) * 3000.0f64
+                + std.f64.cos(i.to_f64() * 0.006f64) * 1500.0f64
+            samples.push(std.f64.trunc(v).to_i16())
+            i += 1u64
+        }
+        let wav = ba_edit.wav_encode_pcm16(samples.view_of(), 1u16, 48000u32)?
+        mt_write(ba_edit.path_join(dir.clone(), "voice.wav"), wav.view_of())?
+        let tl = ba_edit.Timeline.from_json(mt_json(r#"{"schema":"baku.edit/1","rate":[24,1],"canvas":[96,64],"shots":{"a":{"pick":"v","takes":{"v":{"available":[0,72],"source":{"kind":"solid","rgb":[80,90,100]}}}}},"clips":[{"id":"a","shot":"a","at":[0,72]}],"stems":[{"id":"vo","source":"voice.wav","fx":[{"kind":"highpass","hz":80},{"kind":"denoise","strength":0.4},{"kind":"compressor","ratio":3,"threshold_db":-30,"attack_ms":5,"release_ms":60}]}]}"#)?)?
+        p.init(tl)?
+        let cold = p.build(.None)?
+        let a0 = p.audio_source(.None)?
+        let dry = a0.read(0u64, 144000u64)?
+        let obj_dir = ba_edit.path_join(ba_edit.path_join(dir.clone(), ".baku-edit"), "objects")
+        let missing = ba_edit.path_join(obj_dir, cold.sound.pcm_keys[3u64].clone())
+        mt_remove(missing.clone())?
+        let warm = p.build(.None)?
+        assert warm.remixed.len() == 1u64
+        assert warm.remixed[0] == [72000u64, 96000u64]
+        assert mt_strs_eq(cold.sound.blocks.view_of(), warm.sound.blocks.view_of())
+        assert cold.sound.aac == warm.sound.aac
+        let a1 = p.audio_source(.None)?
+        let dry_again = a1.read(0u64, 144000u64)?
+        assert dry_again.view_of() == dry.view_of()
+        let ops = mt_ops(r#"[{"op":"mastering.set","mastering":{"fx":[{"kind":"soft_clip","drive_db":6}]}}]"#)?
+        p.apply(0u64, "master", ops)?
+        let mastered = p.build(.None)?
+        assert mastered.remixed.is_empty()
+        let a2 = p.audio_source(.None)?
+        let print = a2.read(23900u64, 96001u64)?
+        let k: u64 = 0u64
+        while k < print.len() {
+            let v: f64 = dry[47800u64 + k].to_f64()
+            let expected: f32 = std.f64.tanh(v * std.f64.pow(10.0f64, 0.3f64)).to_f32()
+            assert print[k] == expected
+            k += 1u64
+        }
+        mt_remove(missing.clone())?
+        let req_win = mt_json(r#"{"action":"get","args":{"mix":true,"windows":[[23900,119901]]}}"#)?
+        let windows = ba_edit.request(dir.clone(), req_win)?
+        let reference = ba_edit.meter.measure(print.view_of())?
+        let rows = ba_edit.j_as_arr(ba_edit.j_req(windows, "windows")?)?
+        assert rows.len() == 1u64
+        let row = rows[0].clone()
+        assert mt_j_u64(ba_edit.j_req(row.clone(), "peak_sample")?)? == reference.peak_sample
+        let row_rms = ba_edit.j_opt_f64(row.clone(), "rms_dbfs")?
+        assert mt_opt_f64_eq(row_rms, reference.rms_dbfs)
+        let row_dbtp = ba_edit.j_opt_f64(row, "dbtp")?
+        assert mt_opt_f64_eq(row_dbtp, reference.true_peak_dbtp)
+        let verified = ba_edit.request(dir.clone(), mt_json(r#"{"action":"verify","args":{"stems":true}}"#)?)?
+        let measured = ba_edit.request(dir.clone(), mt_json(r#"{"action":"get","args":{"mix":true,"meter":true}}"#)?)?
+        assert ba_edit.j_encode(ba_edit.j_req(verified, "stems")?) == ba_edit.j_encode(ba_edit.j_req(measured, "stems")?)
+        assert !mt_exists(missing)?
+        let _ = p.verify(.None)?
+    }
+}
+
+test "mt warm build rechecks master proof and sealed png bytes" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let root = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-warm-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(root.clone())
+        }
+        mt_write_png_solid(ba_edit.path_join(root.clone(), "still.png"), 96u32, 64u32, [16u8, 160u8, 56u8])?
+        let p = ba_edit.Project.open(root.clone())?
+        let tl = ba_edit.Timeline.from_json(mt_json(r#"{"schema":"baku.edit/1","rate":[24,1],"canvas":[96,64],"shots":{"s":{"pick":"a","takes":{"a":{"available":[0,1],"source":{"kind":"png","images":"still.png"}}}}},"clips":[{"id":"c","shot":"s","at":[0,24],"ramp":[[0,0],[24,0]]}]}"#)?)?
+        p.init(tl)?
+        let cold = p.build(.None)?
+        let warm = p.build(.None)?
+        let cold_path = mt_build_path(root.clone(), cold.clone())
+        let warm_path = mt_build_path(root.clone(), warm.clone())
+        let original = mt_read(cold_path.clone())?
+        let warm_bytes = mt_read(warm_path.clone())?
+        assert mt_bytes_eq(warm_bytes.view_of(), original.view_of())
+        let rep = mt_source_rep(warm.clone(), "s")?
+        assert rep.hit_verified == 1u64
+        let ws: u64 = 0u64
+        while ws < warm.movies[0].segments.len() {
+            assert !warm.movies[0].segments[ws].encoded
+            ws += 1u64
+        }
+        let changed = original.clone()
+        let middle = changed.len() / 2u64
+        if changed[middle] == 0u8 {
+            changed[middle] = 1u8
+        } else {
+            changed[middle] = changed[middle] - 1u8
+        }
+        mt_write(warm_path.clone(), changed.view_of())?
+        let vres: Result<ba_edit.Build, ba_edit.Error> = try p.verify(.None)
+        assert vres.is_err()
+        let repair = p.build(.None)?
+        let repair_bytes = mt_read(mt_build_path(root.clone(), repair.clone()))?
+        assert mt_bytes_eq(repair_bytes.view_of(), original.view_of())
+        assert mt_bytes_eq(mt_read(cold_path.clone())?.view_of(), original.view_of())
+        let repair_path = mt_build_path(root.clone(), repair.clone())
+        mt_write(repair_path.clone(), original[0u64..middle])?
+        let vres2: Result<ba_edit.Build, ba_edit.Error> = try p.verify(.None)
+        assert vres2.is_err()
+        let restored = p.build(.None)?
+        let restored_path = mt_build_path(root.clone(), restored.clone())
+        assert mt_bytes_eq(mt_read(restored_path)?.view_of(), original.view_of())
+        let proof_path = mt_proof_path(root.clone(), restored.clone())
+        let braces = std.bytes.of_str("{}")
+        mt_write(proof_path, braces.view_of())?
+        let vres3: Result<ba_edit.Build, ba_edit.Error> = try p.verify(.None)
+        assert vres3.is_err()
+        let mix_req = mt_json(r#"{"action":"get","args":{"mix":true,"step_ms":250}}"#)?
+        let mix_res: Result<std.json.Value, ba_edit.Error> = try ba_edit.request(root.clone(), mix_req)
+        assert mix_res.is_err()
+        let frame_like = mt_first_entry(root.clone(), ".baku-edit/source/blobs")?
+        let png = mt_read(frame_like.clone())?
+        let last = png.len() - 1u64
+        if png[last] == 0u8 {
+            png[last] = 1u8
+        } else {
+            png[last] = png[last] - 1u8
+        }
+        mt_write(frame_like.clone(), png.view_of())?
+        let recovered = p.build(.None)?
+        let rep2 = mt_source_rep(recovered.clone(), "s")?
+        assert rep2.rejected == 1u64
+        assert mt_bytes_eq(mt_read(frame_like)?.view_of(), mt_read(ba_edit.path_join(root.clone(), "still.png"))?.view_of())
+        assert mt_bytes_eq(mt_read(mt_build_path(root.clone(), recovered.clone()))?.view_of(), original.view_of())
+        let _ = p.verify(.None)?
+    }
+}
+
+priv fn mt_change(file: str) -> Vec<u8> needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let old = mt_read(file.clone())?
+    let st = ba_edit.os_stat(file.clone())?
+    let edited = old.clone()
+    let mid = edited.len() / 2u64
+    if edited[mid] == 0u8 {
+        edited[mid] = 1u8
+    } else {
+        edited[mid] = edited[mid] - 1u8
+    }
+    mt_write(file.clone(), edited.view_of())?
+    ba_edit.os_set_mtime_ns(file.clone(), st.mtime_sec, st.mtime_nsec)?
+    let st2 = ba_edit.os_stat(file)?
+    assert st2.mtime_sec == st.mtime_sec && st2.mtime_nsec == st.mtime_nsec
+    old
+}
+
+test "mt warm build rejects same length edits with restored mtime" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let root = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-mtime-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(root.clone())
+        }
+        mt_write_png_solid(ba_edit.path_join(root.clone(), "still.png"), 96u32, 64u32, [45u8, 153u8, 67u8])?
+        let p = ba_edit.Project.open(root.clone())?
+        let tl = ba_edit.Timeline.from_json(mt_json(r#"{"schema":"baku.edit/1","rate":[24,1],"canvas":[96,64],"shots":{"s":{"pick":"a","takes":{"a":{"available":[0,1],"source":{"kind":"png","images":"still.png"}}}}},"clips":[{"id":"c","shot":"s","at":[0,24],"ramp":[[0,0],[24,0]]}]}"#)?)?
+        p.init(tl)?
+        let _ = p.build(.None)?
+        let warm = p.build(.None)?
+        let warm_path = mt_build_path(root.clone(), warm.clone())
+        let old = mt_change(warm_path.clone())?
+        let rebuilt = p.build(.None)?
+        assert mt_bytes_eq(mt_read(mt_build_path(root.clone(), rebuilt))?.view_of(), old.view_of())
+        let obj = ba_edit.path_join(ba_edit.path_join(root.clone(), ".baku-edit/objects"), warm.movies[0].segments[0].recipe.clone())
+        let old_obj = mt_change(obj.clone())?
+        let b = p.build(.None)?
+        assert b.movies[0].segments[0].encoded
+        assert mt_bytes_eq(mt_read(obj)?.view_of(), old_obj.view_of())
+        let png = mt_first_entry(root.clone(), ".baku-edit/source/blobs")?
+        let old_png = mt_change(png.clone())?
+        let b2 = p.build(.None)?
+        let rep = mt_source_rep(b2, "s")?
+        assert rep.rejected == 1u64
+        assert mt_bytes_eq(mt_read(png)?.view_of(), old_png.view_of())
+        let source = mt_first_entry(root.clone(), "media/blobs")?
+        let _ = mt_change(source)?
+        let res: Result<ba_edit.Build, ba_edit.Error> = try p.build(.None)
+        assert res.is_err()
+    }
+}
+
+priv fn mt_light(c: u8) -> f64 {
+    let v: f64 = c.to_f64() / 255.0f64
+    if v <= 0.04045f64 {
+        v / 12.92f64
+    } else {
+        std.f64.pow((v + 0.055f64) / 1.055f64, 2.4f64)
+    }
+}
+
+priv fn mt_code(l: f64) -> u8 {
+    let c: f64 = if l <= 0.0031308f64 {
+        12.92f64 * l
+    } else {
+        1.055f64 * std.f64.pow(l, 1.0f64 / 2.4f64) - 0.055f64
+    }
+    std.f64.round(255.0f64 * c).to_u8()
+}
+
+test "mt pictures reach the master as they are and fade in light" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let root = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-light-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(root.clone())
+        }
+        let patches: [[u8; 3]; 8] = [
+            [0u8, 0u8, 0u8], [16u8, 16u8, 16u8], [64u8, 64u8, 64u8], [128u8, 128u8, 128u8],
+            [192u8, 192u8, 192u8], [235u8, 235u8, 235u8], [255u8, 255u8, 255u8],
+            [196u8, 140u8, 100u8]
+        ]
+        let next: [u8; 3] = [235u8, 60u8, 20u8]
+        let grades: [str; 2] = ["{}", "{\"filter\":\"lanczos3\"}"]
+        let gi: u64 = 0u64
+        while gi < 2u64 {
+            let dir = ba_edit.path_join(root, "grade_${gi}")
+            mt_mkdir_all(dir.clone())?
+            let fi: u64 = 0u64
+            while fi < 16u64 {
+                let data = Vec.with_capacity<u8>(256u64 * 64u64 * 3u64)
+                let y: u64 = 0u64
+                while y < 64u64 {
+                    let x: u64 = 0u64
+                    while x < 256u64 {
+                        let patch = patches[x / 32u64]
+                        data.push(patch[0])
+                        data.push(patch[1])
+                        data.push(patch[2])
+                        x += 1u64
+                    }
+                    y += 1u64
+                }
+                let img = ba_imaging.RgbImage.from_raw(256u32, 64u32, data)?
+                let name = "f_${mt_pad4(fi.to_u32())}.png"
+                mt_write_png(ba_edit.path_join(dir, name), img)?
+                fi += 1u64
+            }
+            let doc = mt_json(r#"{"schema":"baku.edit/1","rate":[24,1],"canvas":[256,64],"shots":{"a":{"pick":"a","takes":{"a":{"available":[0,16],"source":{"kind":"png","images":"f_*.png"}}}},"b":{"pick":"b","takes":{"b":{"available":[-4,16],"source":{"kind":"solid","rgb":[235,60,20]}}}}},"clips":[{"id":"a","shot":"a","at":[0,10]},{"id":"b","shot":"b","at":[10,20],"transition":{"kind":"dissolve","left":2,"right":3}}]}"#)?
+            let grade_val = mt_json(grades[gi].clone())?
+            ba_edit.j_set(mut doc, "grade", grade_val)
+            let pp = ba_edit.Project.open(dir.clone())?
+            let p = pp.with_gpu(false)
+            p.init(ba_edit.Timeline.from_json(doc)?)?
+            let b = p.build(.None)?
+            let path = mt_build_path(dir.clone(), b.clone())
+            let video = ba_edit.codec.Video {
+                rate: ba_edit.time.Rate.new(24, 1)?,
+                size: [256u32, 64u32],
+                hdr: false,
+                crf: 16u8
+            }
+            let samples: u64 = ba_edit.time.Rate.sample(video.rate, 20i64)?.to_u64()
+            let _ = ba_edit.codec.decode(path, video, 20u32, samples, { i, planes => {
+                let mix: [f64; 13] = [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.25f64, 0.5f64, 0.75f64, 1.0f64]
+                let t: f64 = if i < 13u32 { mix[i.to_u64()] } else { 1.0f64 }
+                let n: u64 = 0u64
+                while n < 8u64 {
+                    let patch = patches[n]
+                    let x: u64 = n * 32u64 + 16u64
+                    let y: f64 = (planes.y[32u64 * 256u64 + x].to_f64() - 16.0f64) / 219.0f64
+                    let cb: f64 = (planes.cb[16u64 * 128u64 + x / 2u64].to_f64() - 128.0f64) / 224.0f64
+                    let cr: f64 = (planes.cr[16u64 * 128u64 + x / 2u64].to_f64() - 128.0f64) / 224.0f64
+                    let got: [f64; 3] = [y + 1.5748f64 * cr, y - 0.187324f64 * cb - 0.468124f64 * cr, y + 1.8556f64 * cb]
+                    let ci: u64 = 0u64
+                    while ci < 3u64 {
+                        let rounded: f64 = std.f64.round(255.0f64 * got[ci])
+                        let clamped: f64 = std.f64.clamp(rounded, 0.0f64, 255.0f64)
+                        let got_u8: u8 = clamped.to_u8()
+                        let lit: f64 = (1.0f64 - t) * mt_light(patch[ci]) + t * mt_light(next[ci])
+                        let want: u8 = mt_code(lit)
+                        assert mt_u8_abs_diff(got_u8, want) <= 2u8
+                        ci += 1u64
+                    }
+                    n += 1u64
+                }
+                .Ok(())
+            } } )?
+            let _ = p.verify(.None)?
+            gi += 1u64
+        }
+    }
+}
+
+// ---- overlays.rs ----
+
+priv fn mt_overlay_set_op(path: str) -> ba_edit.Op fails { ba_edit.Error } {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push(("op", ba_edit.j_str("overlay.set")))
+    pairs.push(("id", ba_edit.j_str("o")))
+    pairs.push(("path", ba_edit.j_str(path)))
+    pairs.push(("at", ba_edit.j_u32_pair([2u32, 7u32])))
+    ba_edit.Op.from_json(ba_edit.j_obj(move pairs))?
+}
+
+test "mt overlay paths and op contract" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let d = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-ovl-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(d.clone())
+        }
+        let p = ba_edit.Project.open(d.clone())?
+        let tl = ba_edit.Timeline.from_json(mt_json(r#"{"schema":"baku.edit/1","canvas":[96,64],"rate":[24,1],"shots":{"base":{"pick":"a","takes":{"a":{"available":[0,102],"source":{"kind":"solid","rgb":[0,0,0]}}}}},"clips":[{"id":"clip","shot":"base","at":[0,102]}]}"#)?)?
+        p.init(tl)?
+        let bads: [str; 6] = ["../out.png", "/tmp/out.png", "C:/out.png", "./bad.png", "bad\\x.png", "missing.png"]
+        let bi: u64 = 0u64
+        while bi < 6u64 {
+            let ops = Vec.with_capacity<ba_edit.Op>(1u64)
+            ops.push(mt_overlay_set_op(bads[bi].clone())?)
+            let res: Result<ba_edit.Revision, ba_edit.Error> = try p.apply(0u64, "place", ops)
+            assert res.is_err()
+            bi += 1u64
+        }
+        if ba_edit.os_is_unix() {
+            let outside = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-ovl-out-")?
+            defer {
+                let _ = try ba_edit.os_remove_dir_all(outside.clone())
+            }
+            let file = ba_edit.path_join(outside.clone(), "x.png")
+            mt_write_png_solid(file.clone(), 4u32, 4u32, [0u8, 0u8, 0u8])?
+            ba_edit.os_symlink(file, ba_edit.path_join(d.clone(), "file.png"))?
+            ba_edit.os_symlink(outside, ba_edit.path_join(d.clone(), "dir"))?
+            let ops1 = Vec.with_capacity<ba_edit.Op>(1u64)
+            ops1.push(mt_overlay_set_op("file.png")?)
+            let r1: Result<ba_edit.Revision, ba_edit.Error> = try p.apply(0u64, "place", ops1)
+            assert r1.is_err()
+            let ops2 = Vec.with_capacity<ba_edit.Op>(1u64)
+            ops2.push(mt_overlay_set_op("dir/x.png")?)
+            let r2: Result<ba_edit.Revision, ba_edit.Error> = try p.apply(0u64, "place", ops2)
+            assert r2.is_err()
+            let sv = ba_edit.Timeline.to_json(p.snapshot()?)
+            assert !ba_edit.j_has(sv, "overlays")
+        }
+        mt_write_png_solid(ba_edit.path_join(d.clone(), "ok.png"), 4u32, 4u32, [0u8, 0u8, 0u8])?
+        let ok_ops = Vec.with_capacity<ba_edit.Op>(1u64)
+        ok_ops.push(mt_overlay_set_op("ok.png")?)
+        let _ = p.apply(0u64, "place", ok_ops)?
+        let snapshot = p.snapshot()?
+        let o = snapshot.overlays[0].clone()
+        assert o.x == 0i32 && o.y == 0i32
+        assert o.scale == 1.0f32 && o.opacity == 1.0f32 && o.z == 0i32
+        let ranges: [[u32; 2]; 3] = [[0u32, 2u32], [2u32, 7u32], [7u32, 8u32]]
+        let counts = Vec.with_capacity<u64>(3u64)
+        let ri: u64 = 0u64
+        while ri < 3u64 {
+            let w = snapshot.window(.Some(ranges[ri]), .None, .None, 16u64)?
+            let n: u64 = 0u64
+            for item in w.items {
+                match item {
+                    .Overlay { .. } => n += 1u64,
+                    _ => {}
+                }
+            }
+            counts.push(n)
+            ri += 1u64
+        }
+        assert counts[0] == 0u64 && counts[1] == 1u64 && counts[2] == 0u64
+        let rm_ops = mt_ops(r#"[{"op":"overlay.remove","id":"o"}]"#)?
+        p.apply(1u64, "remove", rm_ops)?
+        assert p.snapshot()?.overlays.is_empty()
+    }
+}
+
+test "mt live swap across a gop boundary" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let d = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-swap-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(d.clone())
+        }
+        let pp = ba_edit.Project.open(d.clone())?
+        let p = pp.with_gpu(false)
+        let tl = ba_edit.Timeline.from_json(mt_json(r#"{"schema":"baku.edit/1","canvas":[96,64],"rate":[24,1],"shots":{"base":{"pick":"a","takes":{"a":{"available":[0,102],"source":{"kind":"solid","rgb":[0,0,0]}}}}},"clips":[{"id":"clip","shot":"base","at":[0,102]}]}"#)?)?
+        p.init(tl)?
+        mt_write_png_solid(ba_edit.path_join(d.clone(), "card_01.png"), 96u32, 64u32, [255u8, 255u8, 255u8])?
+        mt_write_png_solid(ba_edit.path_join(d.clone(), "card_02.png"), 96u32, 64u32, [128u8, 128u8, 128u8])?
+        let ops = mt_ops(r#"[{"op":"overlay.set","id":"o","path":"card_##.png","first":1,"at":[47,49]}]"#)?
+        p.apply(0u64, "place", ops)?
+        let before = p.build(.None)?
+        mt_write_png_solid(ba_edit.path_join(d.clone(), "card_02.png"), 96u32, 64u32, [192u8, 192u8, 192u8])?
+        let vres: Result<ba_edit.Build, ba_edit.Error> = try p.verify(.None)
+        assert vres.is_err()
+        let dirty = p.build(.None)?
+        let _ = p.verify(.None)?
+        assert dirty.movies[0].segments.len() == 3u64
+        assert !dirty.movies[0].segments[0].encoded
+        assert dirty.movies[0].segments[1].encoded
+        assert !dirty.movies[0].segments[2].encoded
+        assert before.movies[0].segments[0].payload == dirty.movies[0].segments[0].payload
+        assert before.movies[0].segments[1].payload != dirty.movies[0].segments[1].payload
+        assert before.sound.aac == dirty.sound.aac
+        assert !dirty.aac_encoded
+    }
+}
+
+// ---- overlays.rs native_layers (GPU, Vulkan/Metal) ----
+
+priv fn mt_linear_srgb(v: u32) -> f32 {
+    let s: f32 = (v % 256u32).to_f32() / 255.0f32
+    if s <= 0.04045f32 {
+        s / 12.92f32
+    } else {
+        std.f32.pow((s + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+priv fn mt_native_layers_body(mut gpu: ba_edit.compositor.GpuCompositor) needs { std.sys.Fs, std.sys.Env, graphics.gpu.Gpu } fails { ba_edit.Error } {
+    let size: [u32; 2] = [1920u32, 1080u32]
+    let plan = ba_edit.compositor.Compositor.new(size, size, ba_edit.compositor.Grade.default())?
+    let a = Vec.with_capacity<f32>(1920u64 * 1080u64 * 4u64)
+    let yi: u64 = 0u64
+    while yi < 1080u64 {
+        let xi: u64 = 0u64
+        while xi < 1920u64 {
+            a.push(mt_linear_srgb(xi.to_u32()))
+            a.push(mt_linear_srgb(yi.to_u32()))
+            a.push(mt_linear_srgb((xi * 7u64).to_u32()))
+            a.push(1.0f32)
+            xi += 1u64
+        }
+        yi += 1u64
+    }
+    let pixels = Vec.with_capacity<f32>(721u64 * 521u64 * 4u64)
+    let pi: u64 = 0u64
+    while pi < 721u64 * 521u64 {
+        let alpha: f32 = (pi % 256u64).to_f32() / 255.0f32
+        pixels.push(alpha)
+        pixels.push(0.17f32 * alpha)
+        pixels.push(0.0f32)
+        pixels.push(alpha)
+        pi += 1u64
+    }
+    let layer = ba_edit.compositor.Layer {
+        pixels: pixels.clone(),
+        size: [721u32, 521u32],
+        x: -39i32,
+        y: 59i32,
+        scale: 1.25f32,
+        opacity: 0.73f32
+    }
+    let top = ba_edit.compositor.Layer {
+        pixels: pixels,
+        size: [721u32, 521u32],
+        x: 750i32,
+        y: 373i32,
+        scale: 1.0f32,
+        opacity: 1.0f32
+    }
+    let layers = Vec.with_capacity<ba_edit.compositor.Layer>(2u64)
+    layers.push(layer)
+    layers.push(top)
+    let frame_cpu = ba_edit.compositor.Frame {
+        a: a.clone(),
+        b: Vec.new<f32>(),
+        blend: ba_edit.compositor.Blend.Single
+    }
+    let cpu = plan.cpu_layers(frame_cpu, layers.view_of())?
+    let frame_gpu = ba_edit.compositor.Frame {
+        a: a,
+        b: Vec.new<f32>(),
+        blend: ba_edit.compositor.Blend.Single
+    }
+    let gout = ba_edit.compositor.GpuCompositor.compose(mut gpu, plan, frame_gpu, layers.view_of())?
+    let rgb = ba_edit.compositor.GpuComposeOutput.rgb_bytes(gout)
+    let actual = mt_rgb_raw(1920u32, 1080u32, rgb)?
+    let max_holder = Vec.filled<u32>(1u64, 0u32)
+    let sq_holder = Vec.filled<u64>(1u64, 0u64)
+    let diff_data = Vec.with_capacity<u8>(actual.data.len())
+    let di: u64 = 0u64
+    while di < actual.data.len() {
+        let d = mt_u8_abs_diff(actual.data[di], cpu.data[di])
+        let du = d.to_u32()
+        if du > max_holder[0] {
+            max_holder[0] = du
+        }
+        sq_holder[0] += du.to_u64() * du.to_u64()
+        if d == 0u8 {
+            diff_data.push(0u8)
+        } else {
+            diff_data.push(255u8)
+        }
+        di += 1u64
+    }
+    let psnr: f64 = if sq_holder[0] == 0u64 { std.f64.INFINITY } else { 10.0f64 * std.f64.log10(255.0f64 * 255.0f64 * actual.data.len().to_f64() / sq_holder[0].to_f64()) }
+    if !(max_holder[0] <= 1u32 && psnr >= 60.0f64) {
+        fail ba_edit.err("native_layers mismatch: max=${max_holder[0]} sq=${sq_holder[0]} psnr=${psnr}")
+    }
+    let px: u64 = 0u64
+    while px < 1920u64 {
+        let idx = px * 3u64
+        assert actual.data[idx] == (px % 256u64).to_u8()
+        assert actual.data[idx + 1u64] == 0u8
+        assert actual.data[idx + 2u64] == ((px * 7u64) % 256u64).to_u8()
+        px += 1u64
+    }
+    let li: u64 = 0u64
+    while li < 721u64 * 521u64 {
+        let lx = 750u64 + li % 721u64
+        let ly = 373u64 + li / 721u64
+        if lx >= 870u64 {
+            let idx = (ly * 1920u64 + lx) * 3u64
+            assert actual.data[idx] == (lx % 256u64).to_u8()
+            assert actual.data[idx + 1u64] == (ly % 256u64).to_u8()
+            assert actual.data[idx + 2u64] == ((lx * 7u64) % 256u64).to_u8()
+        }
+        li += 256u64
+    }
+    match std.sys.Env.var("BA_OVERLAY_PROOF") {
+        .Some(dir) => {
+            let diff_img = mt_rgb_raw(1920u32, 1080u32, diff_data)?
+            mt_write_png(ba_edit.path_join(dir.clone(), "cpu.png"), cpu)?
+            mt_write_png(ba_edit.path_join(dir.clone(), "gpu.png"), actual)?
+            mt_write_png(ba_edit.path_join(dir, "diff.png"), diff_img)?
+        },
+        .None => {}
+    }
+}
+
+priv fn mt_native_layers_suite_gpu(move gpu: ba_edit.compositor.GpuCompositor) needs { std.sys.Fs, std.sys.Env, graphics.gpu.Gpu } fails { ba_edit.Error } {
+    let res: Result<(), ba_edit.Error> = try {
+        if !gpu.hardware_only() {
+            fail ba_edit.err("compositor GPU is not hardware-only")
+        }
+        mt_native_layers_body(mut gpu)?
+        ()
+    }
+    ba_edit.compositor.GpuCompositor.destroy(move gpu)
+    res?
+}
+
+priv fn mt_native_layers_suite_vulkan() needs { std.sys.Fs, std.sys.Env, graphics.gpu.Gpu, graphics.gpu_runtime.VkSys, graphics.gpu_runtime.VkDispatch } fails { ba_edit.Error } {
+    let gpu = ba_edit.compositor.GpuCompositor.new_hardware_vulkan()?
+    mt_native_layers_suite_gpu(move gpu)?
+}
+
+priv fn mt_native_layers_suite() needs { std.sys.Fs, std.sys.Env, graphics.gpu.Gpu } fails { ba_edit.Error } {
+    let gpu = ba_edit.compositor.GpuCompositor.new_hardware_only()?
+    mt_native_layers_suite_gpu(move gpu)?
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "mt native layers linux" {
+    let require_gpu = provide { std.sys.Host } {
+        mt_env_flag("BAKU_REQUIRE_GPU")
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_edit.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu {
+            fail ba_edit.err("BAKU_REQUIRE_GPU=1 but no Vulkan hardware GPU is available")
+        }
+        return
+    }
+    provide { std.sys.Host } {
+        provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_edit.VulkanHost } {
+            provide { graphics.gpu_runtime.Vulkan } {
+                mt_native_layers_suite_vulkan()?
+            }
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "mt native layers windows" {
+    let require_gpu = provide { std.sys.Host } {
+        mt_env_flag("BAKU_REQUIRE_GPU")
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_edit.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu {
+            fail ba_edit.err("BAKU_REQUIRE_GPU=1 but no Vulkan hardware GPU is available")
+        }
+        return
+    }
+    provide { std.sys.Host } {
+        provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_edit.VulkanHost } {
+            provide { graphics.gpu_runtime.Vulkan } {
+                mt_native_layers_suite_vulkan()?
+            }
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "mt native layers macos" {
+    let require_gpu = provide { std.sys.Host } {
+        mt_env_flag("BAKU_REQUIRE_GPU")
+    }
+    let ok = provide { graphics.gpu_runtime.MetalSys } {
+        graphics.gpu_runtime.is_metal_device_available()
+    }
+    if !ok {
+        if require_gpu {
+            fail ba_edit.err("BAKU_REQUIRE_GPU=1 but no Metal hardware GPU is available")
+        }
+        return
+    }
+    provide { std.sys.Host } {
+        provide { graphics.gpu_runtime.Metal } {
+            mt_native_layers_suite()?
+        }
+    }
+}
+
+// ---- sound.rs tests ----
+
+priv fn mt_snd_make_project(root: str, samples: Vec<i16>) -> ba_edit.Project needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let wav = ba_edit.wav_encode_pcm16(samples.view_of(), 1u16, 48000u32)?
+    mt_write(ba_edit.path_join(root.clone(), "input.wav"), wav.view_of())?
+    let p = ba_edit.Project.open(root)?
+    let tl = ba_edit.Timeline.from_json(mt_json(r#"{"schema":"baku.edit/1","rate":[24,1],"canvas":[64,64],"shots":{"a":{"pick":"v","takes":{"v":{"available":[0,30],"source":{"kind":"solid","rgb":[80,90,100]}}}}},"clips":[{"id":"a","shot":"a","at":[0,12]}],"stems":[{"id":"vo","source":"input.wav"}],"mastering":{"gain_ratio":[1,2]}}"#)?)?
+    p.init(tl)?
+    p
+}
+
+test "mt snd review raw and mastered blocks cannot alias aac" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let base = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-aac-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(base.clone())
+        }
+        let warm = ba_edit.path_join(base.clone(), "warm")
+        let cold = ba_edit.path_join(base.clone(), "cold")
+        mt_mkdir_all(warm.clone())?
+        mt_mkdir_all(cold.clone())?
+        let sq = Vec.with_capacity<i16>(24000u64)
+        let si: u64 = 0u64
+        while si < 24000u64 {
+            let v: i16 = if (si / 24u64) % 2u64 == 0u64 { 4096i16 } else { -4096i16 }
+            sq.push(v)
+            si += 1u64
+        }
+        let a = mt_snd_make_project(warm, sq.clone())?
+        let b = mt_snd_make_project(cold, sq)?
+        let raw = a.build(.None)?
+        let ops_text = r#"[{"op":"mastering.set","mastering":{"gain_ratio":[1,2],"fx":[{"kind":"compressor","threshold_db":-20,"ratio":1,"attack_ms":1,"release_ms":1,"makeup_db":6.0206}]}}]"#
+        a.apply(0u64, "master", mt_ops(ops_text)?)?
+        b.apply(0u64, "master", mt_ops(ops_text)?)?
+        let edited = a.build(.None)?
+        let reference = b.build(.None)?
+        assert mt_strs_eq(raw.sound.blocks.view_of(), edited.sound.blocks.view_of())
+        assert raw.sound.aac != edited.sound.aac
+        assert edited.sound.aac == reference.sound.aac
+        assert mt_opt_f64_eq(edited.movies[0].qa.decoded_sound.rms_dbfs, reference.movies[0].qa.decoded_sound.rms_dbfs)
+        let a_src = a.audio_source(.None)?
+        let got = a_src.read(0u64, 1u64)?
+        assert got.len() == 2u64 && got[0u64] == 0.125f32 && got[1u64] == 0.125f32
+    }
+}
+
+test "mt snd review parameter only insert edit invalidates aac" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-ins-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let samples = Vec.filled<i16>(24000u64, 4096i16)
+        let p = mt_snd_make_project(dir, samples)?
+        let t = p.snapshot()?
+        let floors: [f32; 2] = [-24.0f32, -36.0f32]
+        let fi: u64 = 0u64
+        while fi < 2u64 {
+            let fpairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            fpairs.push(("kind", ba_edit.j_str("denoise")))
+            fpairs.push(("strength", ba_edit.j_f32(0.0f32)))
+            fpairs.push(("floor_db", ba_edit.j_f32(floors[fi])))
+            let fx_vec = Vec.with_capacity<ba_edit.dsp.Fx>(1u64)
+            fx_vec.push(ba_edit.dsp.Fx.from_json(ba_edit.j_obj(move fpairs))?)
+            t.stems[0].fx = fx_vec
+            let first = ba_edit.sound.render(p, t.clone(), ba_edit.master.Calibration.default())?
+            assert first.encoded
+            let second = ba_edit.sound.render(p, t.clone(), ba_edit.master.Calibration.default())?
+            assert !second.encoded
+            fi += 1u64
+        }
+    }
+}
+
+test "mt snd review master fx runs once across calibration retries" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-cal-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let samples = Vec.with_capacity<i16>(48000u64)
+        let si: u64 = 0u64
+        while si < 48000u64 {
+            samples.push(if si % 48u64 < 24u64 { 4096i16 } else { -4096i16 })
+            si += 1u64
+        }
+        let p = mt_snd_make_project(dir, samples)?
+        let t = p.snapshot()?
+        t.clips[0].at = [0u32, 24u32]
+        t.mastering = ba_edit.Mastering.from_json(mt_json(r#"{"true_peak_dbtp":-1.5,"fx":[{"kind":"denoise"}]}"#)?)?
+        let cal = ba_edit.master.Calibration.default()
+        let first = ba_edit.sound.render(p, t.clone(), cal)?
+        let meter = first.proof.meter.clone()
+        meter.true_peak_dbtp = .Some(0.0f64)
+        let need = ba_edit.master.Calibration.adjust(mut cal, meter, ba_edit.Mastering.to_master(t.mastering.clone()))?
+        assert need
+        let second = ba_edit.sound.render(p, t.clone(), cal)?
+        assert second.proof.samples == first.proof.samples
+        assert second.artifacts.len() == first.artifacts.len()
+    }
+}
+
+test "mt snd review picture end bounds lookahead and invalidates padding" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-end-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let samples = Vec.filled<i16>(24401u64, 0i16)
+        samples[24000u64] = 16384i16
+        samples[24400u64] = 16384i16
+        let p = mt_snd_make_project(dir.clone(), samples)?
+        let ops = mt_ops(r#"[{"op":"stem.set","stem":{"id":"vo","source":"input.wav","fx":[{"kind":"denoise","strength":1}]}}]"#)?
+        p.apply(0u64, "fx", ops)?
+        let t = p.snapshot()?
+        let short = ba_edit.sound.render(p, t.clone(), ba_edit.master.Calibration.default())?
+        let pi: u64 = 0u64
+        while pi < short.pcm.len() {
+            assert short.pcm[pi] == 0.0f32
+            pi += 1u64
+        }
+        let out = ba_edit.path_join(dir, "out")
+        let _ = p.export_take(out.clone(), .None)?
+        let wav_bytes = mt_read(ba_edit.path_join(out, "stem-0.wav"))?
+        let wav = ba_edit.wav_decode(wav_bytes.view_of())?
+        let wi: u64 = 0u64
+        while wi < wav.pcm.len() {
+            assert wav.pcm[wi] == 0.0f32
+            wi += 1u64
+        }
+        t.clips[0].at = [0u32, 13u32]
+        let extended = ba_edit.sound.render(p, t.clone(), ba_edit.master.Calibration.default())?
+        assert short.proof.pcm_keys[0] != extended.proof.pcm_keys[0]
+        assert extended.pcm[48000u64] > 0.1f32
+    }
+}
+
+priv fn mt_pcm_encoded(bits: u32, width: u32, channels: u16, float: bool) -> Vec<u8> fails { ba_edit.Error } {
+    let max_i64: i64 = (1i64 << (bits.to_i64() - 1i64)) - 1i64
+    let raw: [i64; 6] = [-max_i64 - 1i64, -1i64, 0i64, 1i64, max_i64, 0i64]
+    if float {
+        let vals = Vec.with_capacity<f32>(6u64)
+        for s in raw {
+            vals.push(s.to_f32() / max_i64.to_f32())
+        }
+        return ba_edit.wav_encode_f32(vals.view_of(), channels, 48000u32)?
+    }
+    if bits == 16u32 {
+        let vals = Vec.with_capacity<i16>(6u64)
+        for s in raw {
+            vals.push(s.to_i16())
+        }
+        return ba_edit.wav_encode_pcm16(vals.view_of(), channels, 48000u32)?
+    }
+    let vals = Vec.with_capacity<i32>(6u64)
+    for s in raw {
+        vals.push(s.to_i32())
+    }
+    if bits == 24u32 {
+        if width == 3u32 {
+            return ba_edit.wav_encode_pcm24_extensible(vals.view_of(), channels, 48000u32)?
+        }
+        return ba_edit.wav_encode_pcm24_4byte_extensible(vals.view_of(), channels, 48000u32)?
+    }
+    ba_edit.wav_encode_pcm32(vals.view_of(), channels, 48000u32)?
+}
+
+priv fn mt_set_u32_le(mut v: Vec<u8>, at: u64, val: u32) {
+    v[at] = (val & 255u32).to_u8()
+    v[at + 1u64] = ((val >> 8u32) & 255u32).to_u8()
+    v[at + 2u64] = ((val >> 16u32) & 255u32).to_u8()
+    v[at + 3u64] = ((val >> 24u32) & 255u32).to_u8()
+}
+
+test "mt snd bulk decode matches hound and stops at data end" {
+    let bits_list: [u32; 5] = [16u32, 24u32, 24u32, 32u32, 32u32]
+    let widths: [u32; 5] = [2u32, 3u32, 4u32, 4u32, 4u32]
+    let floats: [bool; 5] = [false, false, false, false, true]
+    let ci: u64 = 0u64
+    while ci < 5u64 {
+        let cj: u64 = 0u64
+        while cj < 2u64 {
+            let channels: u16 = if cj == 0u64 { 1u16 } else { 2u16 }
+            let bytes = mt_pcm_encoded(bits_list[ci], widths[ci], channels, floats[ci])?
+            let n = bytes.len()
+            let bad: Result<ba_edit.WavDecoded, ba_edit.Error> = try ba_edit.wav_decode(bytes[0u64..n - 1u64])
+            assert bad.is_err()
+            let extended = Vec.with_capacity<u8>(n + 12u64)
+            extended.push_bytes(bytes.view_of())
+            let junk: [u8; 12] = [74u8, 85u8, 78u8, 75u8, 4u8, 0u8, 0u8, 0u8, 116u8, 101u8, 115u8, 116u8]
+            for b in junk {
+                extended.push(b)
+            }
+            let max_i64: i64 = (1i64 << (bits_list[ci].to_i64() - 1i64)) - 1i64
+            let raw: [i64; 6] = [-max_i64 - 1i64, -1i64, 0i64, 1i64, max_i64, 0i64]
+            let expected = Vec.with_capacity<f32>(12u64)
+            for s in raw {
+                let v: f32 = if floats[ci] {
+                    s.to_f32() / max_i64.to_f32()
+                } else {
+                    s.to_f32() / (1i64 << (bits_list[ci].to_i64() - 1i64)).to_f32()
+                }
+                expected.push(v)
+                if channels == 1u16 {
+                    expected.push(v)
+                }
+            }
+            let dec = ba_edit.wav_decode(extended.view_of())?
+            assert dec.pcm.view_of() == expected.view_of()
+            cj += 1u64
+        }
+        ci += 1u64
+    }
+}
+
+test "mt snd bulk decode rejects partial frames and nonfinite samples" {
+    let wav = mt_pcm_encoded(32u32, 4u32, 2u16, true)?
+    let n = wav.len()
+    let nan_bytes = Vec.with_capacity<u8>(4u64)
+    ba_edit.push_f32_le(mut nan_bytes, std.f32.NAN)
+    let k: u64 = 0u64
+    while k < 4u64 {
+        wav[n - 4u64 + k] = nan_bytes[k]
+        k += 1u64
+    }
+    let bad: Result<ba_edit.WavDecoded, ba_edit.Error> = try ba_edit.wav_decode(wav.view_of())
+    assert bad.is_err()
+    let k2: u64 = 0u64
+    while k2 < 4u64 {
+        wav[n - 4u64 + k2] = 0u8
+        k2 += 1u64
+    }
+    let h = ba_edit.wav_probe_header(wav.view_of())?
+    let size_at = h.data_start - 4u64
+    let lens: [u32; 4] = [0u32, 20u32, 22u32, 28u32]
+    let li: u64 = 0u64
+    while li < 4u64 {
+        mt_set_u32_le(mut wav, size_at, lens[li])
+        let bad2: Result<ba_edit.WavDecoded, ba_edit.Error> = try ba_edit.wav_decode(wav.view_of())
+        assert bad2.is_err()
+        li += 1u64
+    }
+}
+
+priv fn mt_band_close(a: Option<f64>, b: Option<f64>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => std.f64.abs(x - y) < 1.0e-6f64,
+            .None => false
+        },
+        .None => match b {
+            .None => true,
+            .Some(_) => false
+        }
+    }
+}
+
+test "mt snd sparse analysis preserves meter and global timing" {
+    let pcm = Vec.filled<f32>(480000u64, 0.0f32)
+    let i: u64 = 130000u64
+    while i < 174000u64 {
+        pcm[i * 2u64] = std.f32.sin(i.to_f32() * 0.053f32) * 0.25f32
+        i += 1u64
+    }
+    let full = ba_edit.meter.measure(pcm.view_of())?
+    let sparse = ba_edit.meter.measure_supported(pcm.view_of(), 130000u64, 174000u64)?
+    assert sparse.peak_sample == full.peak_sample
+    assert mt_opt_f64_eq(sparse.rms_dbfs, full.rms_dbfs)
+    assert mt_opt_f64_eq(sparse.true_peak_dbtp, full.true_peak_dbtp)
+    match (sparse.lufs, full.lufs) {
+        (.Some(a), .Some(b)) => assert std.f64.abs(a - b) < 1.0e-9f64,
+        _ => assert false
+    }
+    let a = ba_edit.diagnostics.inspect(pcm.view_of(), 2u32)?
+    let b = ba_edit.diagnostics.inspect_supported(pcm.view_of(), 2u32, 130000u64, 174000u64)?
+    assert mt_strs_eq(a.warnings.view_of(), b.warnings.view_of())
+    assert mt_band_close(a.bands_dbfs.sub_lt_40hz, b.bands_dbfs.sub_lt_40hz)
+    assert mt_band_close(a.bands_dbfs.low_40_160hz, b.bands_dbfs.low_40_160hz)
+    assert mt_band_close(a.bands_dbfs.low_mid_160_300hz, b.bands_dbfs.low_mid_160_300hz)
+    assert mt_band_close(a.bands_dbfs.speech_300_3000hz, b.bands_dbfs.speech_300_3000hz)
+    assert mt_band_close(a.bands_dbfs.presence_3_8khz, b.bands_dbfs.presence_3_8khz)
+    assert mt_band_close(a.bands_dbfs.air_gt_8khz, b.bands_dbfs.air_gt_8khz)
+}
+
+// ---- picture.rs tests ----
+
+test "mt pic layer coordinates survive profile resize across cut" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-pic1-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let base_img = ba_imaging.RgbImage.new(12u32, 12u32)?
+        mt_write_png(ba_edit.path_join(dir.clone(), "base.png"), base_img)?
+        mt_write_png_solid(ba_edit.path_join(dir.clone(), "mark.png"), 5u32, 5u32, [255u8, 255u8, 255u8])?
+        let pp = ba_edit.Project.open(dir.clone())?
+        let p = pp.with_gpu(false)
+        let tl = ba_edit.Timeline.from_json(mt_json(r#"{"schema":"baku.edit/1","canvas":[12,12],"rate":[24,1],"shots":{"legacy":{"pick":"a","takes":{"a":{"available":[0,1],"source":{"kind":"solid","rgb":[0,0,0]}}}},"linear":{"pick":"a","takes":{"a":{"available":[0,1],"source":{"kind":"raster","path":"base.png"}}}}},"clips":[{"id":"a","shot":"legacy","at":[0,1]},{"id":"b","shot":"linear","at":[1,2]}],"overlays":[{"id":"mark","at":[0,2],"path":"mark.png","x":1,"y":2}]}"#)?)?
+        p.init(tl)?
+        let t = p.snapshot()?
+        let mt_versions = ba_edit.frames.Versions.default()
+        let cut = ba_edit.Cut.resolve(p.clone(), t.clone(), { _f, _r, _d => .Err(ba_edit.err("unexpected render")) }, false, mut mt_versions)?
+        defer ba_edit.Cut.release(mut cut)
+        let pv = ba_edit.Profile.Phone
+        let video = pv.video(t.clone())
+        video.size = [8u32, 6u32]
+        let spans = cut.spans()
+        let a = cut.image(spans[0], 0u32, video)?
+        let b = cut.image(spans[1], 1u32, video)?
+        assert a.width == b.width && a.height == b.height
+        assert a.data.view_of() == b.data.view_of()
+        assert a.data[24u64] > 0u8 && a.data[24u64] < 255u8
+    }
+}
+
+test "mt pic resized hdr preserves highlights and zero coverage" {
+    let pixels = Vec.with_capacity<[f32; 4]>(2u64)
+    pixels.push([4.0f32, 0.0f32, 0.0f32, 0.5f32])
+    pixels.push([0.0f32, 2.0f32, 0.0f32, 0.0f32])
+    let opts = ba_imaging.exr_io.ExrOptions {
+        depth: ba_imaging.exr_io.ExrDepth.Float,
+        channels: ba_imaging.exr_io.ExrChannels.Rgba,
+        codec: ba_imaging.exr_io.ExrCodec.Zip,
+        window: ba_imaging.exr_io.ExrWindow.full(2u32, 1u32)
+    }
+    let bytes = ba_imaging.exr_io.encode_exr_single(pixels.view_of(), opts) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("exr encode failed")
+    }
+    let got = ba_edit.decode_raster(bytes.view_of(), [3u32, 1u32])?
+    let expected: [f32; 12] = [4.0f32, 0.0f32, 0.0f32, 0.5f32, 2.0f32, 0.0f32, 0.0f32, 0.25f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        assert std.f32.abs(got[i] - expected[i]) < 1.0e-6f32
+        i += 1u64
+    }
+}
+
+priv fn mt_f32_pair(a: f32, b: f32) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(2u64)
+    v.push(a)
+    v.push(b)
+    v
+}
+
+test "mt pic beauty and multilayer exr match flat exr raster decoding" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-pic3-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let flat_pix = Vec.with_capacity<[f32; 4]>(2u64)
+        flat_pix.push([4.0f32, 0.0f32, 0.0f32, 0.5f32])
+        flat_pix.push([0.0f32, 2.0f32, 0.0f32, 0.0f32])
+        let opts = ba_imaging.exr_io.ExrOptions {
+            depth: ba_imaging.exr_io.ExrDepth.Float,
+            channels: ba_imaging.exr_io.ExrChannels.Rgba,
+            codec: ba_imaging.exr_io.ExrCodec.Zip,
+            window: ba_imaging.exr_io.ExrWindow.full(2u32, 1u32)
+        }
+        let flat = ba_imaging.exr_io.encode_exr_single(flat_pix.view_of(), opts) catch {
+            ba_imaging.Error { .. } => fail ba_edit.err("flat exr encode failed")
+        }
+        let bch = Vec.with_capacity<(str, Vec<f32>)>(8u64)
+        bch.push(("R", mt_f32_pair(4.0f32, 0.0f32)))
+        bch.push(("G", mt_f32_pair(0.0f32, 2.0f32)))
+        bch.push(("B", mt_f32_pair(0.0f32, 0.0f32)))
+        bch.push(("A", mt_f32_pair(0.5f32, 0.0f32)))
+        bch.push(("normal.R", mt_f32_pair(0.0f32, 1.0f32)))
+        bch.push(("normal.G", mt_f32_pair(0.0f32, 0.0f32)))
+        bch.push(("normal.B", mt_f32_pair(1.0f32, 0.0f32)))
+        bch.push(("depth", mt_f32_pair(3.0f32, 5.0f32)))
+        let bpasses = Vec.with_capacity<ba_imaging.exr_io.ExrPass>(1u64)
+        bpasses.push(ba_imaging.exr_io.ExrPass { name: "beauty", channels: bch })
+        let beauty = ba_imaging.exr_io.encode_exr_multilayer(bpasses.view_of(), ba_imaging.exr_io.ExrDepth.Float, ba_imaging.exr_io.ExrCodec.Zip, ba_imaging.exr_io.ExrWindow.full(2u32, 1u32)) catch {
+            ba_imaging.Error { .. } => fail ba_edit.err("beauty exr encode failed")
+        }
+        assert ba_edit.raster_size(beauty.view_of())? == [2u32, 1u32]
+        let beauty_lin = ba_edit.decode_raster(beauty.view_of(), [3u32, 1u32])?
+        let flat_lin = ba_edit.decode_raster(flat.view_of(), [3u32, 1u32])?
+        assert beauty_lin.view_of() == flat_lin.view_of()
+        let dch = Vec.with_capacity<(str, Vec<f32>)>(1u64)
+        dch.push(("depth", mt_f32_pair(3.0f32, 5.0f32)))
+        let dpasses = Vec.with_capacity<ba_imaging.exr_io.ExrPass>(1u64)
+        dpasses.push(ba_imaging.exr_io.ExrPass { name: "depth", channels: dch })
+        let depth_only = ba_imaging.exr_io.encode_exr_multilayer(dpasses.view_of(), ba_imaging.exr_io.ExrDepth.Float, ba_imaging.exr_io.ExrCodec.Zip, ba_imaging.exr_io.ExrWindow.full(2u32, 1u32)) catch {
+            ba_imaging.Error { .. } => fail ba_edit.err("depth exr encode failed")
+        }
+        let dres: Result<[u32; 2], ba_edit.Error> = try ba_edit.raster_size(depth_only.view_of())
+        match dres {
+            .Err(e) => assert std.text.contains(e.message.clone(), "depth"),
+            .Ok(_) => assert false
+        }
+        let flat_path = ba_edit.path_join(dir.clone(), "flat.exr")
+        let beauty_path = ba_edit.path_join(dir, "beauty.exr")
+        mt_write(flat_path.clone(), flat.view_of())?
+        mt_write(beauty_path.clone(), beauty.view_of())?
+        let flat_rgb = ba_edit.codec.load_frame_rgb8(flat_path)?
+        let beauty_rgb = ba_edit.codec.load_frame_rgb8(beauty_path)?
+        assert beauty_rgb.width == flat_rgb.width && beauty_rgb.height == flat_rgb.height
+        assert beauty_rgb.data.view_of() == flat_rgb.data.view_of()
+        assert beauty_rgb.data[0u64] > 100u8
+    }
+}
+
+// ---- compositor.rs linear master clock test ----
+
+priv struct mt_LinearSound {
+    aac: str,
+    lufs: f64,
+    tp: f64
+}
+
+@overflow(wrap)
+priv fn mt_lcg(state: u32) -> u32 {
+    state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+}
+
+priv fn mt_linear_master_setup(root: str, use_gpu: bool) -> ba_edit.Project needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    mt_mkdir_all(root.clone())?
+    let bed = Vec.with_capacity<i16>(48000u64)
+    let state = 41u32
+    let bi: u64 = 0u64
+    while bi < 48000u64 {
+        state = mt_lcg(state)
+        let raw: i64 = ((state >> 16u32) & 0xffffu32).to_i64()
+        let signed: i64 = if raw >= 32768i64 { raw - 65536i64 } else { raw }
+        bed.push((signed / 8i64).to_i16())
+        bi += 1u64
+    }
+    let wav = ba_edit.wav_encode_pcm16(bed.view_of(), 1u16, 48000u32)?
+    mt_write(ba_edit.path_join(root.clone(), "bed.wav"), wav.view_of())?
+    let pix = Vec.with_capacity<[f32; 4]>(96u64 * 64u64)
+    let y: u64 = 0u64
+    while y < 64u64 {
+        let x: u64 = 0u64
+        while x < 96u64 {
+            pix.push([x.to_f32() / 15.0f32, y.to_f32() / 90.0f32, 0.12f32, 1.0f32])
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let exr_opts = ba_imaging.exr_io.ExrOptions {
+        depth: ba_imaging.exr_io.ExrDepth.Float,
+        channels: ba_imaging.exr_io.ExrChannels.Rgba,
+        codec: ba_imaging.exr_io.ExrCodec.Zip,
+        window: ba_imaging.exr_io.ExrWindow.full(96u32, 64u32)
+    }
+    let exr = ba_imaging.exr_io.encode_exr_single(pix.view_of(), exr_opts) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("light exr encode failed")
+    }
+    mt_write(ba_edit.path_join(root.clone(), "light.exr"), exr.view_of())?
+    let pp = ba_edit.Project.open(root)?
+    let p = pp.with_gpu(use_gpu)
+    let tl = ba_edit.Timeline.from_json(mt_json(r#"{"schema":"baku.edit/1","canvas":[96,64],"rate":[24,1],"shots":{"out":{"pick":"v1","takes":{"v1":{"available":[0,24],"source":{"kind":"solid","rgb":[28,16,140]}}}}},"clips":[{"id":"out","shot":"out","at":[0,12]}],"stems":[{"id":"bed","source":"bed.wav"}],"grade":{"look":"agx","bloom":{"threshold":0.6,"strength":0.25,"radius":6},"correction":{"dither":1.0}}}"#)?)?
+    p.init(tl)?
+    let ops = mt_ops(r#"[{"op":"media.set","id":"light","kind":"image","path":"light.exr"},{"op":"take.add","shot":"in","take":"v1","media":{"available":[-6,18],"source":{"kind":"image","media":"light"}}},{"op":"clip.set","clip":{"id":"in","shot":"in","at":[12,24],"transition":{"kind":"dissolve","left":6,"right":6}}}]"#)?
+    p.apply(0u64, "light", ops)?
+    p
+}
+
+priv fn mt_linear_master_inspect(build: ba_edit.Build) -> mt_LinearSound needs { std.sys.Fs } fails { ba_edit.Error } {
+    let qa_frames = build.movies[0].qa.decoded_frames
+    let qa_audio = build.movies[0].qa.timing.audio_samples
+    assert qa_frames == 24u32
+    assert qa_audio == 48000u64
+    let lag = Vec.new<i32>()
+    let align = build.movies[0].qa.alignment.clone()
+    let ai: u64 = 0u64
+    while ai < align.len() {
+        match align[ai].lag_samples {
+            .Some(n) => lag.push(n),
+            .None => {}
+        }
+        ai += 1u64
+    }
+    assert lag.len() > 0u64
+    let li: u64 = 0u64
+    while li < lag.len() {
+        assert lag[li] == 0i32
+        li += 1u64
+    }
+    let lufs = match build.movies[0].qa.decoded_sound.lufs {
+        .Some(v) => v,
+        .None => fail ba_edit.err("missing decoded lufs")
+    }
+    let tp = match build.movies[0].qa.decoded_sound.true_peak_dbtp {
+        .Some(v) => v,
+        .None => fail ba_edit.err("missing decoded true peak")
+    }
+    mt_LinearSound { aac: build.sound.aac.clone(), lufs: lufs, tp: tp }
+}
+
+priv fn mt_linear_master_cpu(input_dir: str) -> mt_LinearSound needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let root = ba_edit.path_join(input_dir, "cpu")
+    let p = mt_linear_master_setup(root, false)?
+    let _ = p.build(.Some(1u64))?
+    let verified = p.verify(.Some(1u64))?
+    let sound = mt_linear_master_inspect(verified)?
+    let warm = p.build(.Some(1u64))?
+    assert !warm.aac_encoded
+    let wi: u64 = 0u64
+    while wi < warm.movies[0].segments.len() {
+        assert !warm.movies[0].segments[wi].encoded
+        wi += 1u64
+    }
+    sound
+}
+
+priv fn mt_linear_master_gpu_run(input_dir: str, mut gpu: ba_edit.compositor.GpuCompositor) -> mt_LinearSound needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { ba_edit.Error } {
+    let root = ba_edit.path_join(input_dir, "gpu")
+    let p = mt_linear_master_setup(root, true)?
+    let _ = p.build_with_gpu_compositor(.Some(1u64), mut gpu)?
+    let verified = p.verify(.Some(1u64))?
+    let sound = mt_linear_master_inspect(verified)?
+    let warm = p.build_with_gpu_compositor(.Some(1u64), mut gpu)?
+    assert !warm.aac_encoded
+    let wi: u64 = 0u64
+    while wi < warm.movies[0].segments.len() {
+        assert !warm.movies[0].segments[wi].encoded
+        wi += 1u64
+    }
+    sound
+}
+
+priv fn mt_linear_master_gpu_vulkan(input_dir: str) -> mt_LinearSound needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu, graphics.gpu_runtime.VkSys, graphics.gpu_runtime.VkDispatch } fails { ba_edit.Error } {
+    let gpu = ba_edit.compositor.GpuCompositor.new_hardware_vulkan()?
+    let res: Result<mt_LinearSound, ba_edit.Error> = try mt_linear_master_gpu_run(input_dir, mut gpu)
+    ba_edit.compositor.GpuCompositor.destroy(move gpu)
+    res?
+}
+
+priv fn mt_linear_master_gpu_metal(input_dir: str) -> mt_LinearSound needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { ba_edit.Error } {
+    let gpu = ba_edit.compositor.GpuCompositor.new_hardware_only()?
+    let res: Result<mt_LinearSound, ba_edit.Error> = try mt_linear_master_gpu_run(input_dir, mut gpu)
+    ba_edit.compositor.GpuCompositor.destroy(move gpu)
+    res?
+}
+
+test "mt linear master preserves sound and record clock" {
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        if !mt_require_media()? {
+            return
+        }
+        let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-lin-")?
+        defer {
+            let _ = try ba_edit.os_remove_dir_all(dir.clone())
+        }
+        let sound = mt_linear_master_cpu(dir)?
+        assert std.f64.is_finite(sound.lufs) && std.f64.is_finite(sound.tp)
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "mt linear master preserves sound and record clock linux" {
+    let require_gpu = provide { std.sys.Host } {
+        mt_env_flag("BAKU_REQUIRE_GPU")
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_edit.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu {
+            fail ba_edit.err("BAKU_REQUIRE_GPU=1 but no Vulkan hardware GPU is available")
+        }
+        return
+    }
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_edit.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan } {
+            if !mt_require_media()? {
+                return
+            }
+            let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-lingpu-")?
+            defer {
+                let _ = try ba_edit.os_remove_dir_all(dir.clone())
+            }
+            let cpu_sound = mt_linear_master_cpu(dir.clone())?
+            let gpu_sound = mt_linear_master_gpu_vulkan(dir.clone())?
+            assert cpu_sound.aac == gpu_sound.aac
+            assert cpu_sound.lufs == gpu_sound.lufs
+            assert cpu_sound.tp == gpu_sound.tp
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "mt linear master preserves sound and record clock windows" {
+    let require_gpu = provide { std.sys.Host } {
+        mt_env_flag("BAKU_REQUIRE_GPU")
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, ba_edit.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu {
+            fail ba_edit.err("BAKU_REQUIRE_GPU=1 but no Vulkan hardware GPU is available")
+        }
+        return
+    }
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_edit.VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan } {
+            if !mt_require_media()? {
+                return
+            }
+            let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-lingpu-")?
+            defer {
+                let _ = try ba_edit.os_remove_dir_all(dir.clone())
+            }
+            let cpu_sound = mt_linear_master_cpu(dir.clone())?
+            let gpu_sound = mt_linear_master_gpu_vulkan(dir.clone())?
+            assert cpu_sound.aac == gpu_sound.aac
+            assert cpu_sound.lufs == gpu_sound.lufs
+            assert cpu_sound.tp == gpu_sound.tp
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "mt linear master preserves sound and record clock macos" {
+    let require_gpu = provide { std.sys.Host } {
+        mt_env_flag("BAKU_REQUIRE_GPU")
+    }
+    let ok = provide { graphics.gpu_runtime.MetalSys } {
+        graphics.gpu_runtime.is_metal_device_available()
+    }
+    if !ok {
+        if require_gpu {
+            fail ba_edit.err("BAKU_REQUIRE_GPU=1 but no Metal hardware GPU is available")
+        }
+        return
+    }
+    provide { std.sys.Host, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+        provide { graphics.gpu_runtime.Metal } {
+            if !mt_require_media()? {
+                return
+            }
+            let dir = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "ba-ed-mt-lingpu-")?
+            defer {
+                let _ = try ba_edit.os_remove_dir_all(dir.clone())
+            }
+            let cpu_sound = mt_linear_master_cpu(dir.clone())?
+            let gpu_sound = mt_linear_master_gpu_metal(dir.clone())?
+            assert cpu_sound.aac == gpu_sound.aac
+            assert cpu_sound.lufs == gpu_sound.lufs
+            assert cpu_sound.tp == gpu_sound.tp
+        }
+    }
+}

@@ -744,7 +744,7 @@ priv fn scan_watch(mut s: Scan, hint: str, dirs: bool) -> Vec<str> needs { std.s
     (listed.names)
 }
 
-priv fn scan_page(mut s: Scan, path: str, pin: Option<str>, limit: u64) -> Option<std.json.Value> needs { ba_bridge.Bridge } fails { RemoteEditError } {
+priv fn scan_page(mut s: Scan, path: str, pin: Option<str>, limit: u64) -> Option<std.json.Value> needs { std.sys.Fs, ba_edit.EditOs } fails { RemoteEditError } {
     let has_pin = false
     let pin_text = "".clone()
     match pin {
@@ -824,7 +824,7 @@ priv fn scan_frame(mut s: Scan, shot: str, mut take: EditTake, n: i32, hint: str
     (())
 }
 
-priv fn scan_reel(mut s: Scan, shot: str, mut take: EditTake, hash: str) needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
+priv fn scan_reel(mut s: Scan, shot: str, mut take: EditTake, hash: str) needs { std.sys.Fs, ba_edit.EditOs } fails { RemoteEditError } {
     let path = "history/reels/${hash}.json"
     let page_opt = scan_page(mut s, path, Option<str>.Some(hash.clone()), 33554432u64)?
     let page = match page_opt {
@@ -867,7 +867,7 @@ priv fn scan_reel(mut s: Scan, shot: str, mut take: EditTake, hash: str) needs {
     ()
 }
 
-priv fn scan_still(mut s: Scan, shot: str, mut take: EditTake, hash: str) needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
+priv fn scan_still(mut s: Scan, shot: str, mut take: EditTake, hash: str) needs { std.sys.Fs, ba_edit.EditOs } fails { RemoteEditError } {
     // Charge the maximum asset page size before resolving this pin.
     s.pages = budget_take(s.pages, 1048576u64)?
     if !is_hex64(hash) {
@@ -1087,7 +1087,7 @@ priv fn scan_alternates(mut s: Scan, shot: str, registered: TimeShot, scene: std
     ()
 }
 
-pub fn build_index(project_dir: str, t: Timeline) -> Index needs { std.sys.Fs, ba_bridge.Bridge }  fails { RemoteEditError } {
+pub fn build_index(project_dir: str, t: Timeline) -> Index needs { std.sys.Fs, ba_edit.EditOs }  fails { RemoteEditError } {
     if t.shots.len() > INDEX_MAX_SHOTS {
         fail edit_error("too many edit shots")
     }

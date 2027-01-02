@@ -60,6 +60,9 @@ pub struct TrustPolicy {
     pub loopback: bool,
     pub relay: bool,
     pub mdns: bool,
+    pub relay_url: str,
+    pub relay_only: bool,
+    pub stun_addr: str,
     pub mixed: Option<bool>,
     pub device: Option<str>,
     pub max_scene_bytes: Option<u64>,
@@ -3222,6 +3225,9 @@ pub fn trust_policy_default() -> TrustPolicy {
         loopback: false,
         relay: false,
         mdns: false,
+        relay_url: "",
+        relay_only: false,
+        stun_addr: "",
         mixed: Option.None,
         device: Option.None,
         max_scene_bytes: Option.None,
@@ -3281,6 +3287,7 @@ priv fn trust_policy_unknown_key(doc: JsonDoc, root: u32) -> Option<str> {
                 || key == "mixed" || key == "loopback" || key == "device"
                 || key == "max_scene_bytes" || key == "cache_budget_gb"
                 || key == "cluster_id"
+                || key == "relay_url" || key == "relay_only" || key == "stun_addr"
             if !known {
                 return .Some(key.clone())
             }
@@ -3353,7 +3360,7 @@ pub fn trust_policy_load(dir: str) -> TrustPolicy needs { FarmOs } fails { FarmE
         let e = trust_policy_fail(path, "top-level value must be an object")
         fail e
     }
-    if !doc.obj_check_only_keys(root, ["control_peers", "farm_peers", "edit_projects", "read_only", "peer_names", "relay", "mdns", "mixed", "loopback", "device", "max_scene_bytes", "cache_budget_gb", "cluster_id"]) {
+    if !doc.obj_check_only_keys(root, ["control_peers", "farm_peers", "edit_projects", "read_only", "peer_names", "relay", "mdns", "relay_url", "relay_only", "stun_addr", "mixed", "loopback", "device", "max_scene_bytes", "cache_budget_gb", "cluster_id"]) {
         let reason = match trust_policy_unknown_key(doc, root) {
             .Some(key) => "unknown field '${key}'",
             .None => "unknown field",
@@ -3377,6 +3384,52 @@ pub fn trust_policy_load(dir: str) -> TrustPolicy needs { FarmOs } fails { FarmE
             fail e
         }
         p.mdns = v
+    }
+    let relay_only_opt = doc.obj_get(root, "relay_only")
+    if relay_only_opt is .Some(n) {
+        let .Some(v) = doc.as_bool(n) else {
+            let e = trust_policy_fail(path, "relay_only must be a boolean")
+            fail e
+        }
+        p.relay_only = v
+    }
+    let relay_url_opt = doc.obj_get(root, "relay_url")
+    if relay_url_opt is .Some(n) {
+        if !doc.is_null(n) {
+            let .Some(v) = doc.as_str(n) else {
+                let e = trust_policy_fail(path, "relay_url must be a string or null")
+                fail e
+            }
+            let t = std.text.trim(v)
+            if t.len() > 0u64 {
+                match p2pt_parse_relay_url(t) {
+                    .Ok(u) => { p.relay_url = u.canonical.clone() },
+                    .Err(_) => {
+                        let e = trust_policy_fail(path, "invalid route policy: relay_url must be a valid relay URL")
+                        fail e
+                    },
+                }
+            }
+        }
+    }
+    let stun_opt = doc.obj_get(root, "stun_addr")
+    if stun_opt is .Some(n) {
+        if !doc.is_null(n) {
+            let .Some(v) = doc.as_str(n) else {
+                let e = trust_policy_fail(path, "stun_addr must be a string or null")
+                fail e
+            }
+            let t = std.text.trim(v)
+            if t.len() > 0u64 {
+                match p2p_endpoint.me_parse_host_port(t) {
+                    .Ok(_) => { p.stun_addr = t.clone() },
+                    .Err(_) => {
+                        let e = trust_policy_fail(path, "invalid route policy: stun_addr must be a valid host:port")
+                        fail e
+                    },
+                }
+            }
+        }
     }
     let loop_opt = doc.obj_get(root, "loopback")
     if loop_opt is .Some(n) {
@@ -3556,6 +3609,14 @@ pub fn trust_policy_load(dir: str) -> TrustPolicy needs { FarmOs } fails { FarmE
             }
             p.farm_peers.push((k.clone(), vs.clone()))
         }
+    }
+    if p.loopback && (p.relay || p.mdns || p.relay_only) {
+        let e = trust_policy_fail(path, "invalid route policy: loopback cannot be combined with relay, mdns, or relay_only")
+        fail e
+    }
+    if p.relay_only && !p.relay {
+        let e = trust_policy_fail(path, "invalid route policy: relay_only requires relay")
+        fail e
     }
     p
 }

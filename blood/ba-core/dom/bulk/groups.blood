@@ -1,0 +1,311 @@
+//! Removing vertex groups from a mesh.
+
+namespace ba_core.dom
+
+/// A group number after the groups `removed` (ascending) are gone: None for one of them.
+priv fn dbgr_renumbered(removed: [u64], group: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = removed.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if removed[mid] == group {
+            return .None
+        } else if removed[mid] < group {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .Some(group - lo)
+}
+
+/// A one-based group reference (the active group, a particle system's group) after the groups
+/// `removed` are gone, one at a time from the last: a reference to a removed group steps to
+/// the one before it, or to none.
+priv fn dbgr_stepped(removed: [u64], reference_in: i64, to_none: bool) -> i64 {
+    let reference = reference_in
+    let i: u64 = removed.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let id = removed[i].to_i64() + 1i64
+        if reference == id && to_none {
+            reference = 0i64
+        } else if reference >= id && reference > 0i64 {
+            reference = reference - 1i64
+        }
+    }
+    reference
+}
+
+/// Removes the vertex groups `names` from a mesh (a Mesh, or an Object using one), or
+/// every group when `all`. Their weights go with them, and the groups after them are
+/// renumbered as Blender renumbers them: in the weights, in the active group and in the
+/// object's particle systems. A name the mesh has no group of is an error, and nothing is
+/// removed. Returns the names removed, in group order.
+pub fn NativeEngine.vertex_groups_remove(mut eng: NativeEngine, h: Handle, names: [str], all: bool) -> Result<Vec<str>, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let mesh_old: u64 = 0u64
+    let owner: u64 = 0u64
+    let list: str = ""
+    let object_old: Option<u64> = Option<u64>.None
+    let removed = Vec.new<u64>()
+    let removed_names = Vec.new<str>()
+    let items = Vec.new<u64>()
+    let remaining: u64 = 0u64
+    let weights = Vec.new<Vec<(u32, f32)>>()
+    let cleanup = Vec.new<u64>()
+    let layer_info: Option<BulkLayerInfo> = Option<BulkLayerInfo>.None
+    let active: Option<(u64, str, i64)> = Option<(u64, str, i64)>.None
+    let systems = Vec.new<u64>()
+    {
+        let value = eng.value(h)?
+        let mesh: ba_blend.Value = value
+        let object: Option<ba_blend.Value> = Option<ba_blend.Value>.None
+        if value.ty == "Object" {
+            match value.follow("data") {
+                .Some(m) => {
+                    if m.ty != "Mesh" {
+                        return .Err(ShimError.invalid("object has no mesh data"))
+                    }
+                    mesh = m
+                    object = .Some(value)
+                }
+                .None => {
+                    return .Err(ShimError.invalid("object has no mesh data"))
+                }
+            }
+        } else if value.ty != "Mesh" {
+            let ty = value.ty.clone()
+            return .Err(ShimError.invalid("expected a Mesh or Object handle, got ${ty}"))
+        }
+        mesh_old = mesh.old
+        match object {
+            .Some(obj) => {
+                object_old = .Some(obj.old)
+            }
+            .None => {}
+        }
+        let gn = bulk_group_names(mesh, object)
+        let existing = gn.0
+        let placement = gn.1
+        let placed = gn.2
+        let picked = Vec.new<u64>()
+        if all {
+            let i: u64 = 0u64
+            while i < existing.len() {
+                picked.push(i)
+                i = i + 1u64
+            }
+        } else {
+            let ni: u64 = 0u64
+            while ni < names.len() {
+                let name = names[ni]
+                let found: Option<u64> = .None
+                let ei: u64 = 0u64
+                while ei < existing.len() {
+                    if existing[ei] == name {
+                        found = .Some(ei)
+                        break
+                    }
+                    ei = ei + 1u64
+                }
+                match found {
+                    .Some(idx) => {
+                        picked.push(idx)
+                    }
+                    .None => {
+                        return .Err(ShimError.missing("vertex group \"${name}\""))
+                    }
+                }
+                ni = ni + 1u64
+            }
+        }
+        picked.sort_unstable()
+        picked.dedup()
+        if picked.is_empty() {
+            return .Ok(Vec.new<str>())
+        }
+        if placement == BulkPlacement.MeshNames {
+            owner = mesh_old
+            list = "vertex_group_names"
+        } else if placement == BulkPlacement.MeshDefbase {
+            owner = mesh_old
+            list = "defbase"
+        } else {
+            match placed {
+                .Some(p) => {
+                    owner = p
+                }
+                .None => {
+                    return .Err(ShimError.invalid("object vertex group list requires an object handle"))
+                }
+            }
+            list = "defbase"
+        }
+        let listed = Vec.new<u64>()
+        if placement == BulkPlacement.ObjectDefbase {
+            match object {
+                .Some(obj) => {
+                    let gl = obj.list(list)
+                    let gi: u64 = 0u64
+                    while gi < gl.len() {
+                        listed.push(gl[gi].old)
+                        gi = gi + 1u64
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            let gl = mesh.list(list)
+            let gi: u64 = 0u64
+            while gi < gl.len() {
+                listed.push(gl[gi].old)
+                gi = gi + 1u64
+            }
+        }
+        if listed.len() != existing.len() {
+            return .Err(ShimError.invalid("vertex group list changed while read"))
+        }
+        let pi: u64 = 0u64
+        while pi < picked.len() {
+            let g = picked[pi]
+            items.push(listed[g])
+            removed_names.push(existing[g].clone())
+            pi = pi + 1u64
+        }
+        remaining = existing.len() - picked.len()
+        let verts = bulk_mesh_counts(mesh)?.verts
+        let extracted = bulk_extracted_mesh(mesh)?
+        weights = extracted.weights
+        if weights.len() > verts {
+            std.Vec.truncate(mut weights, verts)
+        }
+        while weights.len() < verts {
+            let empty_row = Vec.new<(u32, f32)>()
+            weights.push(move empty_row)
+        }
+        let vi: u64 = 0u64
+        while vi < weights.len() {
+            let entries = weights[vi]
+            let kept_entries = Vec.with_capacity<(u32, f32)>(entries.len())
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                let entry = entries[ei]
+                let renum = dbgr_renumbered(picked.view_of(), entry.0.to_u64())
+                if renum is .Some(g) {
+                    kept_entries.push((g.to_u32(), entry.1))
+                }
+                ei = ei + 1u64
+            }
+            let _ = std.mem.replace(mut weights[vi], move kept_entries)
+            vi = vi + 1u64
+        }
+        let dl = bulk_dvert_cleanup_and_layer(mesh, verts)?
+        cleanup = dl.0
+        layer_info = dl.1
+        // The active group is one-based; it stays on a group while the mesh has one.
+        let active_raw: Option<(u64, str, i64)> = Option<(u64, str, i64)>.None
+        if placement == BulkPlacement.ObjectDefbase {
+            match object {
+                .Some(obj) => {
+                    if obj.field("actdef") is .Some(_) {
+                        active_raw = .Some((owner, "actdef", obj.int("actdef")))
+                    }
+                }
+                .None => {}
+            }
+        } else {
+            if mesh.field("vertex_group_active_index") is .Some(_) {
+                active_raw = .Some((mesh_old, "vertex_group_active_index", mesh.int("vertex_group_active_index")))
+            }
+        }
+        match active_raw {
+            .Some(act_tuple) => {
+                let (a_owner, a_field, a_index) = act_tuple
+                let stepped_idx = dbgr_stepped(picked.view_of(), a_index, false)
+                let idx_now: i64 = if remaining == 0u64 {
+                    0i64
+                } else if stepped_idx > 1i64 {
+                    stepped_idx
+                } else {
+                    1i64
+                }
+                active = .Some((a_owner, a_field, idx_now))
+            }
+            .None => {}
+        }
+        match object {
+            .Some(obj) => {
+                if obj.field("particlesystem") is .Some(_) {
+                    let pl = obj.list("particlesystem")
+                    let si: u64 = 0u64
+                    while si < pl.len() {
+                        systems.push(pl[si].old)
+                        si = si + 1u64
+                    }
+                }
+            }
+            .None => {}
+        }
+        removed = picked
+    }
+    eng.writable(h)?
+    let mesh_handle = eng.handle(Key.id(mesh_old))?
+    eng.writable(mesh_handle)?
+    eng.edit { mut e =>
+        let parent = Key.id(owner)
+        let ii: u64 = 0u64
+        while ii < items.len() {
+            let item = items[ii]
+            let key = Key.data(owner, item)
+            e.unlink(parent, list, key)?
+            e.delete(key)?
+            ii = ii + 1u64
+        }
+        let empty_kept = Vec.new<Vec<(u32, f32)>>()
+        let kept: [Vec<(u32, f32)>] = if remaining == 0u64 {
+            empty_kept.view_of()
+        } else {
+            weights.view_of()
+        }
+        bulk_rebuild_weights(mut e, mesh_old, kept, cleanup.view_of(), layer_info)?
+        match active {
+            .Some(act) => {
+                let (a_owner, a_field, a_index) = act
+                e.int(Key.id(a_owner), a_field, a_index)?
+            }
+            .None => {}
+        }
+        let endian = e.owned.header.endian
+        let sy: u64 = 0u64
+        while sy < systems.len() {
+            let system = systems[sy]
+            match object_old {
+                .Some(obj_old) => {
+                    let system_key = Key.data(obj_old, system)
+                    match e.field_range(system_key, "vgroup") {
+                        .Ok(range) => {
+                            let bytes = e.bytes_mut(system_key)?
+                            let slot_count = (range.1 - range.0) / 2u64
+                            let sl: u64 = 0u64
+                            while sl < slot_count {
+                                let base = range.0 + sl * 2u64
+                                let end = base + 2u64
+                                let reference = bulk_draw_i16(endian, bytes[base..end], 0u64).to_i64()
+                                let now = dbgr_stepped(removed.view_of(), reference, true)
+                                bulk_put_i16(endian, mut bytes[base..end], now.to_i16())
+                                sl = sl + 1u64
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                .None => {
+                    break
+                }
+            }
+            sy = sy + 1u64
+        }
+        .Ok(())
+    }?
+    .Ok(removed_names)
+}

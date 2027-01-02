@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT
+// Native GPU runtime helpers for ba_host. Metal is used on macOS and Vulkan
+// 1.3 on Linux and Windows through graphics.gpu_runtime.
+namespace ba_host
+
+pub fn gpu_backend_label(kind: graphics.gpu.BackendKind) -> str {
+    match kind {
+        .Sim => "Sim",
+        .Metal => "Metal",
+        .Vulkan => "Vulkan",
+        .D3d12 => "D3D12",
+        .WebGpu => "WebGPU",
+    }
+}
+
+pub fn gpu_disabled_by_env() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BAKU_GPU") {
+        .Some(raw) => match ba_protocol.GpuMode.parse(raw) {
+            .Some(mode) => mode == ba_protocol.GpuMode.Off,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// Probe whether a usable hardware GPU is present inside an active
+/// `graphics.gpu.Gpu` scope (Metal on macOS, Vulkan 1.3 on Linux/Windows).
+/// Safe on headless / CPU-only hosts: returns false for `.Sim`, zero-sized
+/// adapters, or when `BAKU_GPU=0|false|no|off`.
+pub fn gpu_available() -> bool needs { graphics.gpu.Gpu, std.sys.Env } {
+    if gpu_disabled_by_env() {
+        return false
+    }
+    let caps = graphics.gpu.Gpu.capabilities()
+    if caps.max_buffer_size == 0u64 {
+        return false
+    }
+    match caps.backend {
+        .Metal => true,
+        .Vulkan => true,
+        _ => false,
+    }
+}
+
+/// Strict hardware-only check for Vulkan hosts (rejects lavapipe/llvmpipe).
+pub fn vulkan_hw_available() -> bool needs {
+    std.sys.Env,
+    graphics.gpu_runtime.VkSys,
+    graphics.gpu_runtime.VkDispatch,
+} {
+    if gpu_disabled_by_env() {
+        return false
+    }
+    graphics.gpu_runtime.is_vulkan_hardware_available()
+}
+
+/// Backend label and adapter detail inside an active `graphics.gpu.Gpu` scope.
+pub fn gpu_adapter_info() -> Option<(str, str)> needs { graphics.gpu.Gpu, std.sys.Env } {
+    if !gpu_available() {
+        return .None
+    }
+    let caps = graphics.gpu.Gpu.capabilities()
+    let backend = gpu_backend_label(caps.backend)
+    if backend.is_empty() {
+        return .None
+    }
+    let detail = graphics.gpu.Gpu.last_error_detail() ?? ""
+    if !detail.is_empty() {
+        return .Some((move backend, move detail))
+    }
+    let out = ""
+    out.push("max_buffer_size=")
+    std.text.push_u64(mut out, caps.max_buffer_size)
+    out.push(";storage_buffers=")
+    std.text.push_u64(mut out, caps.max_storage_buffers_per_stage.to_u64())
+    out.push(";wg_storage=")
+    std.text.push_u64(mut out, caps.max_workgroup_storage_bytes.to_u64())
+    .Some((move backend, move out))
+}

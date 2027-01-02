@@ -1,0 +1,459 @@
+namespace ba_fluid_gpu.transform
+
+// Rigid local-to-world domain transform for sparse grids, VDB export and nested domains.
+//
+// The transform maps domain-local coordinates `p_local` to world coordinates
+// `p_world = origin + R * p_local`, where `R` is the rotation matrix of a
+// unit quaternion stored in XYZW order (`[x, y, z, w]`, identity
+// `[0, 0, 0, 1]`). The identity transform takes exact bitwise fast paths.
+
+/// Tolerance for unit-quaternion and orthonormal-basis validation.
+pub const TRANSFORM_TOLERANCE: f32 = 1.0e-3f32
+
+/// Serializable rigid domain transform with an exact identity fast path.
+@derive(Copy, Eq, Show)
+pub struct DomainTransform {
+    /// World-space position of the domain-local origin in metres.
+    pub origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Unit rotation quaternion in XYZW order (`[0, 0, 0, 1]` is identity).
+    pub rotation: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+}
+
+/// Identity transform: zero origin and identity rotation.
+pub fn DomainTransform.identity() -> DomainTransform {
+    DomainTransform {
+        origin: [0.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    }
+}
+
+/// Default value is the exact identity transform.
+pub fn DomainTransform.default() -> DomainTransform {
+    DomainTransform.identity()
+}
+
+/// Bitwise identity test used to take exact fast paths.
+pub fn DomainTransform.is_identity(t: DomainTransform) -> bool {
+    let origin_zero = t.origin[0] == 0.0f32 && t.origin[1] == 0.0f32 && t.origin[2] == 0.0f32
+    let rot_zero = t.rotation[0] == 0.0f32 && t.rotation[1] == 0.0f32 && t.rotation[2] == 0.0f32
+    origin_zero && rot_zero && t.rotation[3] == 1.0f32
+}
+
+/// Serialization helper: omit default fields from configuration payloads.
+pub fn DomainTransform.is_default(t: DomainTransform) -> bool {
+    t.is_identity()
+}
+
+/// Build from a finite origin and an XYZW quaternion, normalizing the quaternion.
+pub fn DomainTransform.from_origin_quat_xyzw(origin: [f32; 3], quat: [f32; 4]) -> DomainTransform fails { ba_fluid_gpu.FluidError } {
+    validate_vec3("origin", origin)?
+    let rotation = normalize_unit_quat(quat)?
+    DomainTransform { origin, rotation }
+}
+
+/// Build from a finite origin and a WXYZ quaternion, normalizing the quaternion.
+pub fn DomainTransform.from_origin_quat_wxyz(origin: [f32; 3], quat: [f32; 4]) -> DomainTransform fails { ba_fluid_gpu.FluidError } {
+    let w = quat[0]
+    let x = quat[1]
+    let y = quat[2]
+    let z = quat[3]
+    DomainTransform.from_origin_quat_xyzw(origin, [x, y, z, w])?
+}
+
+/// Build from Blender-style Euler XYZ radians (`R = Rz * Ry * Rx`).
+pub fn DomainTransform.from_euler_xyz(origin: [f32; 3], euler_rad: [f32; 3]) -> DomainTransform fails { ba_fluid_gpu.FluidError } {
+    validate_vec3("origin", origin)?
+    if !std.f32.is_finite(euler_rad[0]) || !std.f32.is_finite(euler_rad[1]) || !std.f32.is_finite(euler_rad[2]) {
+        fail ba_fluid_gpu.err_config("transform.euler_rad must be finite")
+    }
+    let ax = euler_rad[0]
+    let ay = euler_rad[1]
+    let az = euler_rad[2]
+    let qx = axis_angle_quat([1.0f32, 0.0f32, 0.0f32], ax)
+    let qy = axis_angle_quat([0.0f32, 1.0f32, 0.0f32], ay)
+    let qz = axis_angle_quat([0.0f32, 0.0f32, 1.0f32], az)
+    let rotation = normalize_unit_quat(quat_mul(qz, quat_mul(qy, qx)))?
+    DomainTransform { origin, rotation }
+}
+
+/// Build from the world-space images of the three local basis axes (columns of `R`).
+pub fn DomainTransform.from_basis(origin: [f32; 3], x: [f32; 3], y: [f32; 3], z: [f32; 3]) -> DomainTransform fails { ba_fluid_gpu.FluidError } {
+    validate_vec3("origin", origin)?
+    validate_vec3("transform.basis.x", x)?
+    let lx = vec_len(x)
+    if std.f32.abs(lx - 1.0f32) > TRANSFORM_TOLERANCE {
+        fail ba_fluid_gpu.err_config("transform.basis.x must be unit length (got $lx)")
+    }
+    validate_vec3("transform.basis.y", y)?
+    let ly = vec_len(y)
+    if std.f32.abs(ly - 1.0f32) > TRANSFORM_TOLERANCE {
+        fail ba_fluid_gpu.err_config("transform.basis.y must be unit length (got $ly)")
+    }
+    validate_vec3("transform.basis.z", z)?
+    let lz = vec_len(z)
+    if std.f32.abs(lz - 1.0f32) > TRANSFORM_TOLERANCE {
+        fail ba_fluid_gpu.err_config("transform.basis.z must be unit length (got $lz)")
+    }
+    let xy = vec_dot(x, y)
+    let xz = vec_dot(x, z)
+    let yz = vec_dot(y, z)
+    if std.f32.abs(xy) > TRANSFORM_TOLERANCE || std.f32.abs(xz) > TRANSFORM_TOLERANCE || std.f32.abs(yz) > TRANSFORM_TOLERANCE {
+        fail ba_fluid_gpu.err_config("transform.basis axes must be orthogonal (dots: xy=$xy, xz=$xz, yz=$yz)")
+    }
+    let det = vec_dot(x, vec_cross(y, z))
+    if det <= 0.0f32 || std.f32.abs(det - 1.0f32) > TRANSFORM_TOLERANCE {
+        fail ba_fluid_gpu.err_config("transform.basis must be right-handed with det > 0 and |det-1| <= ${TRANSFORM_TOLERANCE} (got det=$det)")
+    }
+    let rotation = normalize_unit_quat(quat_from_basis_columns(x, y, z))?
+    DomainTransform { origin, rotation }
+}
+
+/// Validate finiteness and unit quaternion length within `1e-3`.
+pub fn DomainTransform.validate(t: DomainTransform) fails { ba_fluid_gpu.FluidError } {
+    validate_vec3("transform.origin", t.origin)?
+    if !std.f32.is_finite(t.rotation[0]) || !std.f32.is_finite(t.rotation[1]) || !std.f32.is_finite(t.rotation[2]) || !std.f32.is_finite(t.rotation[3]) {
+        fail ba_fluid_gpu.err_config("transform.rotation must be finite")
+    }
+    let norm = quat_norm(t.rotation)
+    if std.f32.abs(norm - 1.0f32) > TRANSFORM_TOLERANCE {
+        fail ba_fluid_gpu.err_config("transform.rotation must be unit length (got norm=$norm)")
+    }
+}
+
+/// Row-major rotation matrix `R` such that `p_world = origin + R * p_local`.
+pub fn DomainTransform.rotation_matrix(t: DomainTransform) -> [[f32; 3]; 3] {
+    quat_to_matrix(unit_rotation(t))
+}
+
+/// Transform a local point to world space.
+pub fn DomainTransform.point_local_to_world(t: DomainTransform, p: [f32; 3]) -> [f32; 3] {
+    if t.is_identity() {
+        return p
+    }
+    let r = t.rotation_matrix()
+    [
+        t.origin[0] + r[0][0] * p[0] + r[0][1] * p[1] + r[0][2] * p[2],
+        t.origin[1] + r[1][0] * p[0] + r[1][1] * p[1] + r[1][2] * p[2],
+        t.origin[2] + r[2][0] * p[0] + r[2][1] * p[1] + r[2][2] * p[2],
+    ]
+}
+
+/// Transform a world point to local space.
+pub fn DomainTransform.point_world_to_local(t: DomainTransform, p: [f32; 3]) -> [f32; 3] {
+    if t.is_identity() {
+        return p
+    }
+    let d = [
+        p[0] - t.origin[0],
+        p[1] - t.origin[1],
+        p[2] - t.origin[2],
+    ]
+    let r = t.rotation_matrix()
+    [
+        r[0][0] * d[0] + r[1][0] * d[1] + r[2][0] * d[2],
+        r[0][1] * d[0] + r[1][1] * d[1] + r[2][1] * d[2],
+        r[0][2] * d[0] + r[1][2] * d[1] + r[2][2] * d[2],
+    ]
+}
+
+/// Rotate a local direction vector into world space (translation-free).
+pub fn DomainTransform.dir_local_to_world(t: DomainTransform, v: [f32; 3]) -> [f32; 3] {
+    if t.is_identity() {
+        return v
+    }
+    let r = t.rotation_matrix()
+    [
+        r[0][0] * v[0] + r[0][1] * v[1] + r[0][2] * v[2],
+        r[1][0] * v[0] + r[1][1] * v[1] + r[1][2] * v[2],
+        r[2][0] * v[0] + r[2][1] * v[1] + r[2][2] * v[2],
+    ]
+}
+
+/// Rotate a world direction vector into local space (translation-free).
+pub fn DomainTransform.dir_world_to_local(t: DomainTransform, v: [f32; 3]) -> [f32; 3] {
+    if t.is_identity() {
+        return v
+    }
+    let r = t.rotation_matrix()
+    [
+        r[0][0] * v[0] + r[1][0] * v[1] + r[2][0] * v[2],
+        r[0][1] * v[0] + r[1][1] * v[1] + r[2][1] * v[2],
+        r[0][2] * v[0] + r[1][2] * v[1] + r[2][2] * v[2],
+    ]
+}
+
+/// Re-express a world-space orientation quaternion (XYZW) in local space.
+pub fn DomainTransform.quat_world_to_local_xyzw(t: DomainTransform, q: [f32; 4]) -> [f32; 4] {
+    if t.is_identity() {
+        return q
+    }
+    normalize_lenient(quat_mul(quat_conj(unit_rotation(t)), q))
+}
+
+/// Re-express a local-space orientation quaternion (XYZW) in world space.
+pub fn DomainTransform.quat_local_to_world_xyzw(t: DomainTransform, q: [f32; 4]) -> [f32; 4] {
+    if t.is_identity() {
+        return q
+    }
+    normalize_lenient(quat_mul(unit_rotation(t), q))
+}
+
+/// World-space AABB of a local-space AABB under this rigid transform.
+pub fn DomainTransform.world_aabb(t: DomainTransform, local_min: [f32; 3], local_max: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    if t.is_identity() {
+        return (local_min, local_max)
+    }
+    let min = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let max = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let ix = 0u64
+    while ix < 2u64 {
+        let iy = 0u64
+        while iy < 2u64 {
+            let iz = 0u64
+            while iz < 2u64 {
+                let p = [local_min[0], local_min[1], local_min[2]]
+                if ix != 0u64 { p[0] = local_max[0] }
+                if iy != 0u64 { p[1] = local_max[1] }
+                if iz != 0u64 { p[2] = local_max[2] }
+                let w = t.point_local_to_world(p)
+                let axis = 0u64
+                while axis < 3u64 {
+                    min[axis] = std.f32.min(min[axis], w[axis])
+                    max[axis] = std.f32.max(max[axis], w[axis])
+                    axis += 1u64
+                }
+                iz += 1u64
+            }
+            iy += 1u64
+        }
+        ix += 1u64
+    }
+    (min, max)
+}
+
+/// OpenVDB `Mat4d` row-vector affine transform for a voxel grid.
+///
+/// `[i, j, k, 1] * M = [wx, wy, wz, 1]` where
+/// `w = origin + R * (local_min + (i + 0.5, j + 0.5, k + 0.5) * voxel_size)`.
+pub fn DomainTransform.to_vdb_affine_row_vector(t: DomainTransform, local_min: [f32; 3], voxel_size: f32) -> [[f64; 4]; 4] {
+    let r = t.rotation_matrix()
+    let dx = voxel_size.to_f64()
+    let r00 = r[0][0].to_f64()
+    let r01 = r[0][1].to_f64()
+    let r02 = r[0][2].to_f64()
+    let r10 = r[1][0].to_f64()
+    let r11 = r[1][1].to_f64()
+    let r12 = r[1][2].to_f64()
+    let r20 = r[2][0].to_f64()
+    let r21 = r[2][1].to_f64()
+    let r22 = r[2][2].to_f64()
+    let origin = [t.origin[0].to_f64(), t.origin[1].to_f64(), t.origin[2].to_f64()]
+    let local = [local_min[0].to_f64(), local_min[1].to_f64(), local_min[2].to_f64()]
+    let center = [
+        local[0] + 0.5f64 * dx,
+        local[1] + 0.5f64 * dx,
+        local[2] + 0.5f64 * dx,
+    ]
+    let tr = [
+        origin[0] + r00 * center[0] + r01 * center[1] + r02 * center[2],
+        origin[1] + r10 * center[0] + r11 * center[1] + r12 * center[2],
+        origin[2] + r20 * center[0] + r21 * center[1] + r22 * center[2],
+    ]
+    [
+        [dx * r00, dx * r10, dx * r20, 0.0f64],
+        [dx * r01, dx * r11, dx * r21, 0.0f64],
+        [dx * r02, dx * r12, dx * r22, 0.0f64],
+        [tr[0], tr[1], tr[2], 1.0f64],
+    ]
+}
+
+/// Pack origin and rotation as 7 little-endian `f32` values (28 bytes).
+pub fn DomainTransform.to_le_bytes(t: DomainTransform) -> [u8; 28] {
+    let vals: [f32; 7] = [
+        t.origin[0],
+        t.origin[1],
+        t.origin[2],
+        t.rotation[0],
+        t.rotation[1],
+        t.rotation[2],
+        t.rotation[3],
+    ]
+    let out = [0u8; 28]
+    let i = 0u64
+    while i < 7u64 {
+        let bits = std.f32.to_bits(vals[i])
+        let base = i * 4u64
+        out[base] = (bits & 255u32).to_u8()
+        out[base + 1u64] = ((bits >> 8u32) & 255u32).to_u8()
+        out[base + 2u64] = ((bits >> 16u32) & 255u32).to_u8()
+        out[base + 3u64] = ((bits >> 24u32) & 255u32).to_u8()
+        i += 1u64
+    }
+    out
+}
+
+/// Unpack a transform produced by `to_le_bytes`.
+pub fn DomainTransform.from_le_bytes(bytes: [u8]) -> DomainTransform {
+    DomainTransform {
+        origin: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, 0u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, 4u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, 8u64)),
+        ],
+        rotation: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, 12u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, 16u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, 20u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, 24u64)),
+        ],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+priv fn unit_rotation(t: DomainTransform) -> [f32; 4] {
+    normalize_lenient(t.rotation)
+}
+
+priv fn validate_vec3(name: str, v: [f32; 3]) fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2]) {
+        fail ba_fluid_gpu.err_config("$name must be finite")
+    }
+}
+
+priv fn normalize_unit_quat(q: [f32; 4]) -> [f32; 4] fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(q[0]) || !std.f32.is_finite(q[1]) || !std.f32.is_finite(q[2]) || !std.f32.is_finite(q[3]) {
+        fail ba_fluid_gpu.err_config("transform.rotation must be finite")
+    }
+    let norm = quat_norm(q)
+    if std.f32.abs(norm - 1.0f32) > TRANSFORM_TOLERANCE {
+        fail ba_fluid_gpu.err_config("transform.rotation must be unit length within ${TRANSFORM_TOLERANCE} (got norm=$norm)")
+    }
+    let inv = 1.0f32 / norm
+    [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+}
+
+priv fn normalize_lenient(q: [f32; 4]) -> [f32; 4] {
+    let norm = quat_norm(q)
+    if !std.f32.is_finite(norm) || norm <= 0.0f32 {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let inv = 1.0f32 / norm
+    [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+}
+
+priv fn quat_norm(q: [f32; 4]) -> f32 {
+    std.f32.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+}
+
+priv fn axis_angle_quat(axis: [f32; 3], angle: f32) -> [f32; 4] {
+    let half = 0.5f32 * angle
+    let s = std.f32.sin(half)
+    [axis[0] * s, axis[1] * s, axis[2] * s, std.f32.cos(half)]
+}
+
+priv fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let ax = a[0]
+    let ay = a[1]
+    let az = a[2]
+    let aw = a[3]
+    let bx = b[0]
+    let by = b[1]
+    let bz = b[2]
+    let bw = b[3]
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+priv fn quat_conj(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+priv fn quat_to_matrix(q: [f32; 4]) -> [[f32; 3]; 3] {
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    [
+        [
+            1.0f32 - 2.0f32 * (y * y + z * z),
+            2.0f32 * (x * y - w * z),
+            2.0f32 * (x * z + w * y),
+        ],
+        [
+            2.0f32 * (x * y + w * z),
+            1.0f32 - 2.0f32 * (x * x + z * z),
+            2.0f32 * (y * z - w * x),
+        ],
+        [
+            2.0f32 * (x * z - w * y),
+            2.0f32 * (y * z + w * x),
+            1.0f32 - 2.0f32 * (x * x + y * y),
+        ],
+    ]
+}
+
+priv fn quat_from_basis_columns(x: [f32; 3], y: [f32; 3], z: [f32; 3]) -> [f32; 4] {
+    let m00 = x[0].to_f64()
+    let m01 = y[0].to_f64()
+    let m02 = z[0].to_f64()
+    let m10 = x[1].to_f64()
+    let m11 = y[1].to_f64()
+    let m12 = z[1].to_f64()
+    let m20 = x[2].to_f64()
+    let m21 = y[2].to_f64()
+    let m22 = z[2].to_f64()
+    let trace = m00 + m11 + m22
+    let qx = 0.0f64
+    let qy = 0.0f64
+    let qz = 0.0f64
+    let qw = 0.0f64
+    if trace > 0.0f64 {
+        let s = std.f64.sqrt(trace + 1.0f64) * 2.0f64
+        qx = (m21 - m12) / s
+        qy = (m02 - m20) / s
+        qz = (m10 - m01) / s
+        qw = 0.25f64 * s
+    } else if m00 > m11 && m00 > m22 {
+        let s = std.f64.sqrt(1.0f64 + m00 - m11 - m22) * 2.0f64
+        qx = 0.25f64 * s
+        qy = (m01 + m10) / s
+        qz = (m02 + m20) / s
+        qw = (m21 - m12) / s
+    } else if m11 > m22 {
+        let s = std.f64.sqrt(1.0f64 + m11 - m00 - m22) * 2.0f64
+        qx = (m01 + m10) / s
+        qy = 0.25f64 * s
+        qz = (m12 + m21) / s
+        qw = (m02 - m20) / s
+    } else {
+        let s = std.f64.sqrt(1.0f64 + m22 - m00 - m11) * 2.0f64
+        qx = (m02 + m20) / s
+        qy = (m12 + m21) / s
+        qz = 0.25f64 * s
+        qw = (m10 - m01) / s
+    }
+    [qx.to_f32(), qy.to_f32(), qz.to_f32(), qw.to_f32()]
+}
+
+priv fn vec_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn vec_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn vec_len(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(vec_dot(a, a))
+}

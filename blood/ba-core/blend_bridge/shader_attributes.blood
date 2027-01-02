@@ -1,0 +1,2120 @@
+namespace ba_core.blend_bridge.shader_attributes
+
+// BSG1 has one default UV stream. Named layers and two-ring pointiness
+// use auxiliary vertex/corner attributes, matched by the canonical mesh
+// position and triangle digests. A topology edit cannot reuse old corners.
+
+priv const POINTINESS: str = ".cycles.pointiness"
+priv const UV: str = ".cycles.uv."
+priv const ATTR: str = ".cycles.attr."
+priv const STAGE_PREFIX: str = ".ba_stage."
+
+priv fn generic_label(name: str) -> str {
+    if std.text.starts_with(name, ATTR) {
+        return name.clone()
+    }
+    return "${ATTR}${name}"
+}
+
+priv fn raw_generic_name(name: str) -> str {
+    if std.text.starts_with(name, ATTR) {
+        return name[ATTR.len()..].clone()
+    }
+    return name.clone()
+}
+
+priv fn sa_values_finite(values: [[f32; 4]]) -> bool {
+    let i: u64 = 0u64
+    while i < values.len() {
+        let row = values[i]
+        if !std.f32.is_finite(row[0u64]) || !std.f32.is_finite(row[1u64]) || !std.f32.is_finite(row[2u64]) || !std.f32.is_finite(row[3u64]) {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+priv fn sa_generic_values_rgba(values: ba_blend.AttributeValues) -> Vec<[f32; 4]> {
+    let out = Vec.new<[f32; 4]>()
+    match values {
+        .Bool { values: vals } => {
+            let i: u64 = 0u64
+            while i < vals.len() {
+                let v = vals[i]
+                let f: f32 = if v { 1.0f32 } else { 0.0f32 }
+                out.push([f, f, f, 1.0f32])
+                i += 1u64
+            }
+        }
+        .Int { values: vals } => {
+            let i: u64 = 0u64
+            while i < vals.len() {
+                let f: f32 = vals[i].to_f32()
+                out.push([f, f, f, 1.0f32])
+                i += 1u64
+            }
+        }
+        .Float { values: vals } => {
+            let i: u64 = 0u64
+            while i < vals.len() {
+                let v = vals[i]
+                out.push([v, v, v, 1.0f32])
+                i += 1u64
+            }
+        }
+        .Vector { values: vals } => {
+            let i: u64 = 0u64
+            while i < vals.len() {
+                let v = vals[i]
+                out.push([v[0u64], v[1u64], v[2u64], 1.0f32])
+                i += 1u64
+            }
+        }
+    }
+    return out
+}
+
+priv fn generic_attribute_to_rgba(attribute: ba_blend.GenericAttribute) -> (ba_blend.MeshDomain, Vec<[f32; 4]>) {
+    let values = sa_generic_values_rgba(attribute.values)
+    return (attribute.domain, values)
+}
+
+pub fn encode_rgba_bytes(values: [[f32; 4]]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(values.len() * 16u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        let rgba = values[i]
+        let c: u64 = 0u64
+        while c < 4u64 {
+            let bytes = ba_core.blend_bridge.geometry.color_bytes(rgba[c])
+            out.push_bytes(bytes)
+            c += 1u64
+        }
+        i += 1u64
+    }
+    return out
+}
+
+pub fn encode_baattr02_hashed(
+    positions_hash: [u8; 32],
+    indices_hash: [u8; 32],
+    entity_id: [u8; 16],
+    emit_label: str,
+    corners: bool,
+    raw_values_bytes: [u8],
+) -> ([u8; 16], [u8; 32], Vec<u8>) {
+    let data = Vec.with_capacity<u8>(8u64 + 32u64 + 32u64 + 16u64 + 4u64 + emit_label.len() + 1u64 + raw_values_bytes.len())
+    data.push_bytes(b"BAATTR02")
+    data.push_bytes(positions_hash)
+    data.push_bytes(indices_hash)
+    data.push_bytes(entity_id)
+    data.push_u32_le(emit_label.len().to_u32())
+    data.push_str(emit_label)
+    data.push_byte(if corners { 1u8 } else { 0u8 })
+    data.push_bytes(raw_values_bytes)
+    let h = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, data.len(), data)
+    let id: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        id[i] = h[i]
+        i += 1u64
+    }
+    return (id, h, data)
+}
+
+pub fn encode_baattr02(
+    positions_hash: [u8; 32],
+    indices_hash: [u8; 32],
+    entity_id: [u8; 16],
+    emit_label: str,
+    corners: bool,
+    raw_values_bytes: [u8],
+) -> ([u8; 16], Vec<u8>) {
+    let result = encode_baattr02_hashed(
+        positions_hash,
+        indices_hash,
+        entity_id,
+        emit_label,
+        corners,
+        raw_values_bytes,
+    )
+    return (result.0, result.2)
+}
+
+pub fn compute_pointiness_bytes(
+    cage: ba_blend.Mesh,
+    normals: [[f32; 3]],
+) -> Option<Vec<u8>> {
+    let values_opt = pointiness(cage, normals)
+    let .Some(values) = values_opt else {
+        return .None
+    }
+    if values.len() == 0u64 || !sa_values_finite(values) {
+        return .None
+    }
+    return .Some(encode_rgba_bytes(values))
+}
+
+pub fn attribute_values_from_cached(
+    mesh: ba_blend.Mesh,
+    name: str,
+    extra_generic: Option<[ba_blend.GenericAttribute]>,
+    file_generic: Option<[ba_blend.GenericAttribute]>,
+) -> Option<(ba_blend.MeshDomain, Vec<[f32; 4]>)> {
+    if extra_generic is .Some(extra) {
+        let i: u64 = 0u64
+        while i < extra.len() {
+            if extra[i].name == name {
+                return .Some(generic_attribute_to_rgba(extra[i]))
+            }
+            i += 1u64
+        }
+    }
+    let ci: u64 = 0u64
+    while ci < mesh.colors.len() {
+        if mesh.colors[ci].name == name {
+            match mesh.colors.get_cloned(ci) {
+                .Some(color) => return .Some((color.domain, color.values))
+                .None => {}
+            }
+        }
+        ci += 1u64
+    }
+    if file_generic is .Some(attributes) {
+        let i: u64 = 0u64
+        while i < attributes.len() {
+            if attributes[i].name == name {
+                return .Some(generic_attribute_to_rgba(attributes[i]))
+            }
+            i += 1u64
+        }
+    }
+    let fi: u64 = 0u64
+    while fi < mesh.float2_attributes.len() {
+        if mesh.float2_attributes[fi].name == name {
+            let uv_layer = mesh.float2_attributes[fi]
+            let out = Vec.with_capacity<[f32; 4]>(uv_layer.values.len())
+            let vi: u64 = 0u64
+            while vi < uv_layer.values.len() {
+                let uv = uv_layer.values[vi]
+                out.push([uv[0u64], uv[1u64], 0.0f32, 1.0f32])
+                vi += 1u64
+            }
+            return .Some((uv_layer.domain, out))
+        }
+        fi += 1u64
+    }
+    return .None
+}
+
+priv fn attribute_values(
+    file: ba_blend.Blend,
+    mesh: ba_blend.Mesh,
+    name: str,
+    extra_generic: Option<[ba_blend.GenericAttribute]>,
+) -> Option<(ba_blend.MeshDomain, Vec<[f32; 4]>)> {
+    if extra_generic is .Some(extra) {
+        let i: u64 = 0u64
+        while i < extra.len() {
+            if extra[i].name == name {
+                return .Some(generic_attribute_to_rgba(extra[i]))
+            }
+            i += 1u64
+        }
+    }
+    let ci: u64 = 0u64
+    while ci < mesh.colors.len() {
+        if mesh.colors[ci].name == name {
+            match mesh.colors.get_cloned(ci) {
+                .Some(color) => return .Some((color.domain, color.values))
+                .None => {}
+            }
+        }
+        ci += 1u64
+    }
+    let parsed = file.generic_attributes(mesh)
+    if parsed is .Ok(pair) {
+        let attributes = pair.0
+        let i: u64 = 0u64
+        while i < attributes.len() {
+            if attributes[i].name == name {
+                let attr = attributes[i]
+                let values = sa_generic_values_rgba(attr.values)
+                return .Some((attr.domain, values))
+            }
+            i += 1u64
+        }
+    }
+    let fi: u64 = 0u64
+    while fi < mesh.float2_attributes.len() {
+        if mesh.float2_attributes[fi].name == name {
+            let uv_layer = mesh.float2_attributes[fi]
+            let out = Vec.with_capacity<[f32; 4]>(uv_layer.values.len())
+            let vi: u64 = 0u64
+            while vi < uv_layer.values.len() {
+                let uv = uv_layer.values[vi]
+                out.push([uv[0u64], uv[1u64], 0.0f32, 1.0f32])
+                vi += 1u64
+            }
+            return .Some((uv_layer.domain, out))
+        }
+        fi += 1u64
+    }
+    let ci2: u64 = 0u64
+    while ci2 < mesh.colors.len() {
+        if mesh.colors[ci2].name == name {
+            match mesh.colors.get_cloned(ci2) {
+                .Some(color) => return .Some((color.domain, color.values))
+                .None => {}
+            }
+        }
+        ci2 += 1u64
+    }
+    return .None
+}
+
+pub fn pointiness_socket(node: ba_blend.Node, socket: str) -> bool {
+    if socket != "Pointiness" {
+        return false
+    }
+    return node.idname == "ShaderNodeNewGeometry" || node.idname == "ShaderNodeGeometry"
+}
+
+pub fn curvature() -> ba_core.blend_bridge.surface.Definition {
+    return ba_core.blend_bridge.surface.Definition.new("attribute")
+        .param("attribute", ba_scene_graph.ShaderValue.Str(POINTINESS.clone()))
+        .out("Pointiness", "fac")
+}
+
+pub fn named_uv(file: ba_blend.Blend, node: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let .Some(node_val) = file.get(node.old) else {
+        return .None
+    }
+    let .Some(storage) = node_val.follow("storage") else {
+        return .None
+    }
+    let name = storage.string("uv_map")
+    if name.is_empty() || node.custom1 != 0i16 {
+        return .None
+    }
+    return .Some(
+        ba_core.blend_bridge.surface.Definition.new("attribute")
+            .param("attribute", ba_scene_graph.ShaderValue.Str("${UV}${name}"))
+            .out("UV", "vector"),
+    )
+}
+
+priv fn smooth_cage_normals(mesh: ba_blend.Mesh) -> Option<Vec<[f32; 3]>> {
+    let n = mesh.positions.len()
+    if n == 0u64 {
+        return .None
+    }
+    let sums = Vec.filled<math.Vec3>(n, math.Vec3.ZERO)
+    let pair_count: u64 = if mesh.face_offsets.len() >= 2u64 { mesh.face_offsets.len() - 1u64 } else { 0u64 }
+    let pi: u64 = 0u64
+    while pi < pair_count {
+        let start_i = mesh.face_offsets[pi]
+        let end_i = mesh.face_offsets[pi + 1u64]
+        if start_i < 0i32 || end_i < 0i32 {
+            return .None
+        }
+        let start = start_i.to_u64()
+        let end = end_i.to_u64()
+        if start > end || end > mesh.corner_verts.len() {
+            return .None
+        }
+        let face_len = end - start
+        if face_len < 3u64 {
+            pi += 1u64
+            continue
+        }
+        let v0_i = mesh.corner_verts[start]
+        if v0_i < 0i32 {
+            return .None
+        }
+        let v0 = v0_i.to_u64()
+        if v0 >= n {
+            return .None
+        }
+        let p0 = ba_core.v3_arr(mesh.positions[v0])
+        let fn_sum = math.Vec3.ZERO
+        let wi: u64 = 1u64
+        while wi + 1u64 < face_len {
+            let v1_i = mesh.corner_verts[start + wi]
+            let v2_i = mesh.corner_verts[start + wi + 1u64]
+            if v1_i < 0i32 || v2_i < 0i32 {
+                return .None
+            }
+            let v1 = v1_i.to_u64()
+            let v2 = v2_i.to_u64()
+            if v1 >= n || v2 >= n {
+                return .None
+            }
+            let p1 = ba_core.v3_arr(mesh.positions[v1])
+            let p2 = ba_core.v3_arr(mesh.positions[v2])
+            let cross = math.Vec3.cross(math.Vec3.sub(p1, p0), math.Vec3.sub(p2, p0))
+            fn_sum = math.Vec3.add(fn_sum, cross)
+            wi += 1u64
+        }
+        let face_normal = math.Vec3.normalize_or_zero(fn_sum)
+        if face_normal.x == 0.0f32 && face_normal.y == 0.0f32 && face_normal.z == 0.0f32 {
+            pi += 1u64
+            continue
+        }
+        let fi: u64 = 0u64
+        while fi < face_len {
+            let vi_i = mesh.corner_verts[start + fi]
+            let prev_i = mesh.corner_verts[start + ((fi + face_len - 1u64) % face_len)]
+            let next_i = mesh.corner_verts[start + ((fi + 1u64) % face_len)]
+            if vi_i < 0i32 || prev_i < 0i32 || next_i < 0i32 {
+                return .None
+            }
+            let idx = vi_i.to_u64()
+            let prev = prev_i.to_u64()
+            let next = next_i.to_u64()
+            if idx >= n || prev >= n || next >= n {
+                return .None
+            }
+            let p = ba_core.v3_arr(mesh.positions[idx])
+            let e1 = math.Vec3.normalize_or_zero(math.Vec3.sub(ba_core.v3_arr(mesh.positions[prev]), p))
+            let e2 = math.Vec3.normalize_or_zero(math.Vec3.sub(ba_core.v3_arr(mesh.positions[next]), p))
+            let dot = math.Vec3.dot(e1, e2)
+            let angle = std.f32.acos(std.f32.clamp(dot, -1.0f32, 1.0f32))
+            sums[idx] = math.Vec3.add(sums[idx], math.Vec3.scale(face_normal, angle))
+            fi += 1u64
+        }
+        pi += 1u64
+    }
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let s = sums[i]
+        let v = math.Vec3.normalize_or_zero(s)
+        if v.x != 0.0f32 || v.y != 0.0f32 || v.z != 0.0f32 {
+            out.push([v.x, v.y, v.z])
+        } else {
+            let base = ba_core.v3_arr(mesh.positions[i])
+            let tn = math.Vec3.try_normalize(base)
+            let fallback = match tn {
+                .Some(vv) => vv
+                .None => math.Vec3.Z
+            }
+            out.push([fallback.x, fallback.y, fallback.z])
+        }
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn sa_color_word(v: f32) -> u32 {
+    let bs = ba_core.blend_bridge.geometry.color_bytes(v)
+    return std.bytes.load_u32_le(bs, 0u64)
+}
+
+priv fn pointiness(mesh: ba_blend.Mesh, normals: [[f32; 3]]) -> Option<Vec<[f32; 4]>> {
+    let n = mesh.positions.len()
+    let normals_src = Vec.new<[f32; 3]>()
+    if n == normals.len() {
+        let i: u64 = 0u64
+        while i < n {
+            let nv = normals[i]
+            normals_src.push([nv[0], nv[1], nv[2]])
+            i += 1u64
+        }
+    } else {
+        let computed_opt = smooth_cage_normals(mesh)
+        let .Some(computed) = computed_opt else {
+            return .None
+        }
+        normals_src = computed
+    }
+    let raw_edges = Vec.new<[i32; 2]>()
+    if mesh.edges.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < mesh.edges.len() {
+            let ed = mesh.edges[i]
+            raw_edges.push([ed[0], ed[1]])
+            i += 1u64
+        }
+    } else {
+        let pair_count: u64 = if mesh.face_offsets.len() >= 2u64 { mesh.face_offsets.len() - 1u64 } else { 0u64 }
+        let pi: u64 = 0u64
+        while pi < pair_count {
+            let start_i = mesh.face_offsets[pi]
+            let end_i = mesh.face_offsets[pi + 1u64]
+            if start_i < 0i32 || end_i < 0i32 {
+                return .None
+            }
+            let start = start_i.to_u64()
+            let end = end_i.to_u64()
+            if start > end || end > mesh.corner_verts.len() {
+                return .None
+            }
+            let face_len = end - start
+            let fi: u64 = 0u64
+            while fi < face_len {
+                let a = mesh.corner_verts[start + fi]
+                let b = mesh.corner_verts[start + ((fi + 1u64) % face_len)]
+                if a != b {
+                    raw_edges.push([a, b])
+                }
+                fi += 1u64
+            }
+            pi += 1u64
+        }
+    }
+    if raw_edges.len() == 0u64 {
+        return .None
+    }
+    let ring = Vec.filled<math.Vec3>(n, math.Vec3.ZERO)
+    let degree = Vec.filled<u32>(n, 0u32)
+    let edges = Vec.with_capacity<(u64, u64)>(raw_edges.len())
+    let seen = Set.new<(u64, u64)>()
+    let weld = Map.new<(u32, u32, u32), u64>()
+    let normal = Vec.filled<math.Vec3>(n, math.Vec3.ZERO)
+    let index = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let p = mesh.positions[i]
+        let key = (sa_color_word(p[0u64]), sa_color_word(p[1u64]), sa_color_word(p[2u64]))
+        let root = match weld.lookup(key) {
+            .Some(r) => r
+            .None => {
+                weld.insert(key, i)
+                i
+            }
+        }
+        normal[root] = math.Vec3.add(normal[root], ba_core.v3_arr(normals_src[i]))
+        index.push(root)
+        i += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < raw_edges.len() {
+        let u = raw_edges[ri][0u64]
+        let v = raw_edges[ri][1u64]
+        if u < 0i32 || v < 0i32 {
+            return .None
+        }
+        let uu = u.to_u64()
+        let vv = v.to_u64()
+        if uu >= index.len() || vv >= index.len() {
+            return .None
+        }
+        let a = index[uu]
+        let b = index[vv]
+        if a == b {
+            ri += 1u64
+            continue
+        }
+        let pair = if a < b { (a, b) } else { (b, a) }
+        let inserted = seen.insert(pair)
+        if !inserted {
+            ri += 1u64
+            continue
+        }
+        let dir = math.Vec3.normalize_or_zero(math.Vec3.sub(ba_core.v3_arr(mesh.positions[b]), ba_core.v3_arr(mesh.positions[a])))
+        ring[a] = math.Vec3.add(ring[a], dir)
+        ring[b] = math.Vec3.sub(ring[b], dir)
+        degree[a] += 1u32
+        degree[b] += 1u32
+        edges.push((a, b))
+        ri += 1u64
+    }
+    let raw = Vec.with_capacity<f32>(n)
+    let qi: u64 = 0u64
+    while qi < n {
+        if degree[qi] == 0u32 {
+            raw.push(0.0f32)
+            qi += 1u64
+            continue
+        }
+        let nn = math.Vec3.normalize_or_zero(normal[qi])
+        let deg = degree[qi].to_f32()
+        let avg = math.Vec3.new(ring[qi].x / deg, ring[qi].y / deg, ring[qi].z / deg)
+        let cosine = math.Vec3.dot(nn, avg)
+        let val = std.f32.acos(std.f32.clamp(cosine, -1.0f32, 1.0f32)) * std.f32.INV_PI
+        raw.push(val)
+        qi += 1u64
+    }
+    let blurred = Vec.with_capacity<f32>(n)
+    let bi: u64 = 0u64
+    while bi < n {
+        blurred.push(raw[bi])
+        bi += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < edges.len() {
+        let edge = edges[ei]
+        blurred[edge.0] += raw[edge.1]
+        blurred[edge.1] += raw[edge.0]
+        ei += 1u64
+    }
+    let out = Vec.with_capacity<[f32; 4]>(index.len())
+    let oi: u64 = 0u64
+    while oi < index.len() {
+        let root = index[oi]
+        let v = blurred[root] / (degree[root] + 1u32).to_f32()
+        out.push([v, v, v, 1.0f32])
+        oi += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn sa_active(label: str, present: std.BTreeSet<str>, auxiliary: std.BTreeSet<str>) -> bool {
+    return present.contains(label) && !auxiliary.contains(label)
+}
+
+priv fn sa_scene_membership(file: ba_blend.Blend) -> Option<Set<u64>> {
+    let globals = file.ids("GLOB")
+    if globals.len() > 0u64 {
+        let g = globals[0u64]
+        if g.follow("curscene") is .Some(scene_val) {
+            return ba_core.blend_bridge.members(scene_val)
+        }
+    }
+    let scenes = file.ids("SC")
+    if scenes.len() > 0u64 {
+        return ba_core.blend_bridge.members(scenes[0u64])
+    }
+    return .None
+}
+
+pub fn stage(file: ba_blend.Blend, m: ba_blend.Material, mut graph: ba_scene_graph.MaterialGraph, mut scene: ba_scene_graph.Scene) needs { ba_core.CoreOs, std.sys.Fs } {
+    let wanted_set = std.BTreeSet.new<str>()
+    let ni0: u64 = 0u64
+    while ni0 < graph.nodes.len() {
+        let node = graph.nodes[ni0].1
+        if node.ty == "attribute" {
+            match node.params.lookup("attribute") {
+                .Some(v) => {
+                    match v {
+                        .Str(name) => {
+                            if !name.is_empty() {
+                                let _ = wanted_set.insert(name.clone())
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        ni0 += 1u64
+    }
+    if wanted_set.is_empty() {
+        return
+    }
+    let wanted_list = wanted_set.to_vec_cloned()
+    let membership = sa_scene_membership(file)
+    let all_objects = file.objects()
+    let objects = Vec.new<ba_blend.Object>()
+    let oi: u64 = 0u64
+    while oi < all_objects.len() {
+        let o = match all_objects.get_cloned(oi) {
+            .Some(v) => v
+            .None => {
+                oi += 1u64
+                continue
+            }
+        }
+        let member_ok = true
+        if membership is .Some(ids) {
+            member_ok = ids.contains(o.old)
+        }
+        let has_mat = false
+        let si: u64 = 0u64
+        while si < o.material_slots.len() {
+            if o.material_slots[si].material == m.old {
+                has_mat = true
+                break
+            }
+            si += 1u64
+        }
+        if o.ty == ba_blend.ObjectType.Mesh && member_ok && has_mat {
+            objects.push(o)
+        }
+        oi += 1u64
+    }
+    // A named socket may use the native UV stream only if the requested
+    // layer is active on every user with UVs. Classify the original meshes
+    // before splitting caps, applying modifiers or spending staging budget.
+    let present = std.BTreeSet.new<str>()
+    let auxiliary = std.BTreeSet.new<str>()
+    let wants_uv = false
+    for key_name in wanted_list {
+        if std.text.starts_with(key_name, UV) {
+            wants_uv = true
+        }
+    }
+    if wants_uv {
+        let seen = Set.new<u64>()
+        let oi2: u64 = 0u64
+        while oi2 < objects.len() {
+            let o = objects[oi2]
+            let fresh = seen.insert(o.data)
+            if fresh {
+                match file.mesh(o.data) {
+                    .Ok(mesh) => classify_uvs(mesh, wanted_set, mut present, mut auxiliary)
+                    .Err(_) => {}
+                }
+            }
+            oi2 += 1u64
+        }
+    }
+    let new_nodes = Vec.with_capacity<(u32, ba_scene_graph.ShaderNode)>(graph.nodes.len())
+    let uv_ids = Vec.new<u32>()
+    let ni1: u64 = 0u64
+    while ni1 < graph.nodes.len() {
+        let pair = match graph.nodes.get_cloned(ni1) {
+            .Some(p) => p
+            .None => {
+                ni1 += 1u64
+                continue
+            }
+        }
+        let id = pair.0
+        let node = pair.1
+        let replaced = false
+        if node.ty == "attribute" {
+            match node.params.lookup("attribute") {
+                .Some(v) => {
+                    match v {
+                        .Str(name) => {
+                            if std.text.starts_with(name, UV) && sa_active(name, present, auxiliary) {
+                                replaced = true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        if replaced {
+            let d = ba_core.blend_bridge.surface.Definition.new("texture_coordinate")
+            new_nodes.push((id, d.node))
+            uv_ids.push(id)
+        } else {
+            new_nodes.push((id, node))
+        }
+        ni1 += 1u64
+    }
+    graph.nodes = new_nodes
+    let li1: u64 = 0u64
+    while li1 < graph.links.len() {
+        let src = graph.links[li1].src
+        if uv_ids.contains(src) {
+            graph.links[li1].out = "UV"
+        }
+        li1 += 1u64
+    }
+    // A missing name stays an unbound attribute (zero). Never let a failed
+    // user switch the graph back to the active map for successful users.
+    let wanted = Vec.new<str>()
+    for name in wanted_list {
+        if name == POINTINESS {
+            wanted.push(name.clone())
+        } else if std.text.starts_with(name, UV) {
+            if present.contains(name) && !sa_active(name, present, auxiliary) {
+                wanted.push(name.clone())
+            }
+        } else {
+            wanted.push(name.clone())
+        }
+    }
+    if wanted.is_empty() {
+        return
+    }
+    let budget: u64 = std.u64.MAX
+    let staged_generic = std.BTreeSet.new<str>()
+    // Use the same convex-polygon loop order as the main mesh pipeline.
+    ba_core.blend_bridge.nonmesh.prepare(file, mut objects)
+    let evaluated = std.BTreeMap.new<u64, ba_blend.Mesh>()
+    ba_core.blend_bridge.nonmesh.collect(file, objects, mut evaluated)
+    let oi3: u64 = 0u64
+    while oi3 < objects.len() {
+        let o = match objects.get_cloned(oi3) {
+            .Some(v) => v
+            .None => {
+                oi3 += 1u64
+                continue
+            }
+        }
+        let base_found = false
+        let base_mesh = ba_blend.Mesh.empty()
+        match evaluated.get_cloned(o.data) {
+            .Some(mesh) => {
+                base_mesh = mesh
+                base_found = true
+            }
+            .None => {}
+        }
+        if !base_found {
+            match file.mesh(o.data) {
+                .Ok(mesh) => {
+                    base_mesh = mesh
+                    base_found = true
+                }
+                .Err(_) => {}
+            }
+        }
+        if !base_found {
+            oi3 += 1u64
+            continue
+        }
+        let has_key = false
+        match file.get(base_mesh.old) {
+            .Some(value) => {
+                if value.ptr("key") != 0u64 {
+                    has_key = true
+                }
+            }
+            .None => {}
+        }
+        if has_key {
+            let frame = scene.frame.to_f32() + scene.subframe
+            let pos_res = ba_core.blend_bridge.shapes.positions(file, base_mesh, frame)
+            match pos_res {
+                .Ok(positions) => {
+                    if positions.len() == base_mesh.positions.len() {
+                        base_mesh.positions = positions
+                        base_mesh.normals.clear()
+                        base_mesh.custom_normals = .None
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        let wi: u64 = 0u64
+        while wi < wanted.len() {
+            let label = wanted[wi]
+            let is_uv = std.text.starts_with(label, UV)
+            let is_pointiness = label == POINTINESS
+            let is_generic = !is_uv && !is_pointiness
+            let mesh = base_mesh.clone()
+            let generic_domain: Option<ba_blend.MeshDomain> = .None
+            let staged_name: Option<str> = .None
+            if is_generic {
+                let attr_opt = attribute_values(file, mesh, label, .None)
+                let got = match attr_opt {
+                    .Some(pair) => {
+                        let domain = pair.0
+                        let values = pair.1
+                        let expected_opt: Option<u64> = match domain {
+                            .Point => .Some(mesh.positions.len())
+                            .Corner => .Some(mesh.corner_verts.len())
+                            .Face => .Some(mesh.face_count())
+                            _ => .None
+                        }
+                        if expected_opt is .None {
+                            wi += 1u64
+                            continue
+                        }
+                        let expected = expected_opt ?? 0u64
+                        if values.len() != expected || values.len() == 0u64 || !sa_values_finite(values) {
+                            wi += 1u64
+                            continue
+                        }
+                        let internal = "${STAGE_PREFIX}${label}"
+                        let kept = Vec.new<ba_blend.ColorAttribute>()
+                        let ci: u64 = 0u64
+                        while ci < mesh.colors.len() {
+                            if mesh.colors[ci].name != internal {
+                                match mesh.colors.get_cloned(ci) {
+                                    .Some(attr) => kept.push(attr)
+                                    .None => {}
+                                }
+                            }
+                            ci += 1u64
+                        }
+                        mesh.colors = kept
+                        mesh.colors.push(ba_blend.ColorAttribute {
+                            name: internal.clone(),
+                            domain: domain,
+                            values: values,
+                        })
+                        generic_domain = .Some(domain)
+                        staged_name = .Some(internal)
+                        true
+                    }
+                    .None => false
+                }
+                if !got {
+                    wi += 1u64
+                    continue
+                }
+            }
+            if std.text.starts_with(label, UV) {
+                let name = label[UV.len()..].clone()
+                let uv_vals_opt: Option<Vec<[f32; 2]>> = match mesh.uv_map(name) {
+                    .Some(map) => {
+                        let vals = Vec.with_capacity<[f32; 2]>(map.values.len())
+                        let vi: u64 = 0u64
+                        while vi < map.values.len() {
+                            let mv = map.values[vi]
+                            vals.push([mv[0], mv[1]])
+                            vi += 1u64
+                        }
+                        .Some(vals)
+                    }
+                    .None => .None
+                }
+                let .Some(uv_vals) = uv_vals_opt else {
+                    wi += 1u64
+                    continue
+                }
+                mesh.uvs = uv_vals
+            } else if is_pointiness {
+                let k1: u64 = 0u64
+                while k1 < mesh.sharp_face.len() {
+                    mesh.sharp_face[k1] = false
+                    k1 += 1u64
+                }
+                let k2: u64 = 0u64
+                while k2 < mesh.sharp_edge.len() {
+                    mesh.sharp_edge[k2] = false
+                    k2 += 1u64
+                }
+                mesh.custom_normals = .None
+            }
+            let slot_count: u64 = if o.material_slots.len() > 0u64 { o.material_slots.len() } else { 1u64 }
+            let slots: Vec<[u8; 16]> = Vec.filled(slot_count, [1u8; 16])
+            let cage: Option<ba_blend.Mesh> = .None
+            let has_stack = false
+            let mi: u64 = 0u64
+            while mi < o.modifiers.len() {
+                if o.modifiers[mi].show_render {
+                    has_stack = true
+                    break
+                }
+                mi += 1u64
+            }
+            let lowered_res: Result<ba_scene_graph.Mesh, ba_core.Error> = if is_generic || (is_pointiness && has_stack) {
+                ba_core.blend_bridge.eval.lower_with_cage(
+                    file,
+                    mut mesh,
+                    o,
+                    slots,
+                    .None,
+                    mut budget,
+                    mut cage,
+                )
+            } else if !is_pointiness && has_stack {
+                ba_core.blend_bridge.eval.lower(
+                    file,
+                    mut mesh,
+                    o,
+                    slots,
+                    .None,
+                    mut budget,
+                )
+            } else {
+                ba_core.blend_bridge.geometry.lower(mesh, move slots)
+            }
+            let lowered = match lowered_res {
+                .Ok(v) => v
+                .Err(_) => {
+                    wi += 1u64
+                    continue
+                }
+            }
+            if lowered.indices.len() == 0u64 {
+                wi += 1u64
+                continue
+            }
+            let corners = false
+            let values = Vec.new<[f32; 4]>()
+            if is_uv {
+                corners = true
+                let ui: u64 = 0u64
+                while ui < lowered.uv.len() {
+                    let uv = lowered.uv[ui]
+                    values.push([uv[0u64], uv[1u64], 0.0f32, 1.0f32])
+                    ui += 1u64
+                }
+            } else if is_pointiness {
+                let pvals_opt = match cage {
+                    .Some(cm) => pointiness(cm, lowered.normals)
+                    .None => pointiness(mesh, lowered.normals)
+                }
+                let .Some(pvals) = pvals_opt else {
+                    wi += 1u64
+                    continue
+                }
+                corners = false
+                let pi: u64 = 0u64
+                while pi < pvals.len() {
+                    values.push([pvals[pi][0], pvals[pi][1], pvals[pi][2], pvals[pi][3]])
+                    pi += 1u64
+                }
+            } else {
+                let domain_opt = generic_domain
+                let internal_opt = staged_name
+                if domain_opt is .None || internal_opt is .None {
+                    wi += 1u64
+                    continue
+                }
+                let domain = domain_opt ?? ba_blend.MeshDomain.Other
+                let internal = internal_opt ?? ""
+                let evaluated_mesh = match cage {
+                    .Some(em) => em
+                    .None => {
+                        wi += 1u64
+                        continue
+                    }
+                }
+                let color_idx_opt = sa_color_index(evaluated_mesh, internal)
+                let color_idx = match color_idx_opt {
+                    .Some(v) => v
+                    .None => {
+                        wi += 1u64
+                        continue
+                    }
+                }
+                let .Some(staged) = evaluated_mesh.colors.get_view(color_idx) else {
+                    wi += 1u64
+                    continue
+                }
+                match domain {
+                    .Point => {
+                        if staged.values.len() != evaluated_mesh.positions.len() || staged.values.len() != lowered.positions.len() {
+                            wi += 1u64
+                            continue
+                        }
+                        corners = false
+                        let vi: u64 = 0u64
+                        while vi < staged.values.len() {
+                            values.push([staged.values[vi][0], staged.values[vi][1], staged.values[vi][2], staged.values[vi][3]])
+                            vi += 1u64
+                        }
+                    }
+                    .Corner => {
+                        if staged.values.len() != evaluated_mesh.corner_verts.len() {
+                            wi += 1u64
+                            continue
+                        }
+                        let expanded = ba_core.blend_bridge.geometry.expanded_faces(evaluated_mesh, evaluated_mesh.positions)
+                        let pair = match expanded {
+                            .Ok(p) => p
+                            .Err(_) => {
+                                wi += 1u64
+                                continue
+                            }
+                        }
+                        let loops = pair.0
+                        if loops.len() != lowered.indices.len() * 3u64 {
+                            wi += 1u64
+                            continue
+                        }
+                        let valid = true
+                        let li: u64 = 0u64
+                        while li < loops.len() {
+                            let corner = loops[li]
+                            if corner < staged.values.len() {
+                                values.push([staged.values[corner][0], staged.values[corner][1], staged.values[corner][2], staged.values[corner][3]])
+                            } else {
+                                valid = false
+                                break
+                            }
+                            li += 1u64
+                        }
+                        if !valid {
+                            wi += 1u64
+                            continue
+                        }
+                        corners = true
+                    }
+                    .Face => {
+                        if staged.values.len() != evaluated_mesh.face_count() {
+                            wi += 1u64
+                            continue
+                        }
+                        let expanded = ba_core.blend_bridge.geometry.expanded_faces(evaluated_mesh, evaluated_mesh.positions)
+                        let pair = match expanded {
+                            .Ok(p) => p
+                            .Err(_) => {
+                                wi += 1u64
+                                continue
+                            }
+                        }
+                        let face_ids = pair.1
+                        if face_ids.len() != lowered.indices.len() * 3u64 {
+                            wi += 1u64
+                            continue
+                        }
+                        let valid = true
+                        let fi2: u64 = 0u64
+                        while fi2 < face_ids.len() {
+                            let face = face_ids[fi2]
+                            if face < staged.values.len() {
+                                values.push([staged.values[face][0], staged.values[face][1], staged.values[face][2], staged.values[face][3]])
+                            } else {
+                                valid = false
+                                break
+                            }
+                            fi2 += 1u64
+                        }
+                        if !valid {
+                            wi += 1u64
+                            continue
+                        }
+                        corners = true
+                    }
+                    _ => {
+                        wi += 1u64
+                        continue
+                    }
+                }
+            }
+            if values.len() == 0u64 || !sa_values_finite(values) {
+                wi += 1u64
+                continue
+            }
+            let emit_label = if is_generic {
+                let _ = staged_generic.insert(label.clone())
+                generic_label(label)
+            } else {
+                label.clone()
+            }
+            let p = Vec.with_capacity<u8>(lowered.positions.len() * 12u64)
+            let pi2: u64 = 0u64
+            while pi2 < lowered.positions.len() {
+                let pos = lowered.positions[pi2]
+                let ci2: u64 = 0u64
+                while ci2 < 3u64 {
+                    let cb = ba_core.blend_bridge.geometry.color_bytes(pos[ci2])
+                    p.push_bytes(cb)
+                    ci2 += 1u64
+                }
+                pi2 += 1u64
+            }
+            let t = Vec.with_capacity<u8>(lowered.indices.len() * 12u64)
+            let ti: u64 = 0u64
+            while ti < lowered.indices.len() {
+                let idx = lowered.indices[ti]
+                t.push_u32_le(idx[0u64])
+                t.push_u32_le(idx[1u64])
+                t.push_u32_le(idx[2u64])
+                ti += 1u64
+            }
+            let data = Vec.with_capacity<u8>(80u64 + o.name.len() + emit_label.len() + values.len() * 16u64)
+            data.push_bytes(b"BAATTR01")
+            let positions_hash = ba_scene_graph.slab_hash(13u16, 7u16, 12u32, lowered.positions.len(), p)
+            data.push_bytes(positions_hash)
+            let indices_hash = ba_scene_graph.slab_hash(13u16, 9u16, 12u32, lowered.indices.len(), t)
+            data.push_bytes(indices_hash)
+            data.push_u32_le(o.name.len().to_u32())
+            data.push_str(o.name)
+            data.push_u32_le(emit_label.len().to_u32())
+            data.push_str(emit_label)
+            data.push_byte(if corners { 1u8 } else { 0u8 })
+            let vi2: u64 = 0u64
+            while vi2 < values.len() {
+                let rgba = values[vi2]
+                let c2: u64 = 0u64
+                while c2 < 4u64 {
+                    let cb = ba_core.blend_bridge.geometry.color_bytes(rgba[c2])
+                    data.push_bytes(cb)
+                    c2 += 1u64
+                }
+                vi2 += 1u64
+            }
+            let h = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, data.len(), data)
+            let id: [u8; 16] = [0u8; 16]
+            let hi: u64 = 0u64
+            while hi < 16u64 {
+                id[hi] = h[hi]
+                hi += 1u64
+            }
+            if !scene.assets.contains(id) {
+                scene.assets.insert(id, move data)
+            }
+            wi += 1u64
+        }
+        oi3 += 1u64
+    }
+    let rewritten = Vec.with_capacity<(u32, ba_scene_graph.ShaderNode)>(graph.nodes.len())
+    let ni2: u64 = 0u64
+    while ni2 < graph.nodes.len() {
+        let pair = match graph.nodes.get_cloned(ni2) {
+            .Some(p) => p
+            .None => {
+                ni2 += 1u64
+                continue
+            }
+        }
+        let id = pair.0
+        let node = pair.1
+        if node.ty == "attribute" {
+            let name_opt = match node.params.lookup("attribute") {
+                .Some(v) => {
+                    match v {
+                        .Str(name) => Option.Some(name)
+                        _ => Option<str>.None
+                    }
+                }
+                .None => Option<str>.None
+            }
+            if name_opt is .Some(name) {
+                if !name.is_empty() && name != POINTINESS && !std.text.starts_with(name, UV) && staged_generic.contains(name) {
+                    node.params.insert("attribute", ba_scene_graph.ShaderValue.Str(generic_label(name)))
+                }
+            }
+        }
+        rewritten.push((id, node))
+        ni2 += 1u64
+    }
+    graph.nodes = rewritten
+}
+
+priv fn sa_color_index(mesh: ba_blend.Mesh, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < mesh.colors.len() {
+        if mesh.colors[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv enum EvalVariant {
+    Base,
+    Uv(str)
+}
+
+priv struct EvaluatedMesh {
+    lowered: ba_scene_graph.Mesh
+    cage: Option<ba_blend.Mesh>
+    positions_hash: [u8; 32]
+    indices_hash: [u8; 32]
+    generic_domains: Map<str, ba_blend.MeshDomain>
+}
+
+priv fn valid_attribute_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    if std.text.starts_with(name, ".cycles.obj.") {
+        return false
+    }
+    if std.text.starts_with(name, ".cycles.inst.") {
+        return false
+    }
+    if std.text.starts_with(name, ".cycles.view_layer.") {
+        return false
+    }
+    if name == ".cycles.default_color" {
+        return false
+    }
+    return true
+}
+
+priv fn load_base_mesh(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    source_id: u64,
+    evaluated_meshes: std.BTreeMap<u64, ba_blend.Mesh>,
+) -> Option<ba_blend.Mesh> {
+    let found = false
+    let mesh = ba_blend.Mesh.empty()
+    match evaluated_meshes.get_cloned(object.data) {
+        .Some(m) => {
+            mesh = m
+            found = true
+        }
+        .None => {}
+    }
+    if !found {
+        match file.mesh(object.data) {
+            .Ok(m) => {
+                mesh = m
+                found = true
+            }
+            .Err(_) => {}
+        }
+    }
+    if !found && source_id != object.data {
+        match file.mesh(source_id) {
+            .Ok(m) => {
+                mesh = m
+                found = true
+            }
+            .Err(_) => {}
+        }
+    }
+    if !found {
+        return .None
+    }
+    if mesh.old != source_id {
+        let is_mesh = false
+        match file.get(source_id) {
+            .Some(v) => {
+                if v.ty_eq("Mesh") {
+                    is_mesh = true
+                }
+            }
+            .None => {}
+        }
+        if is_mesh {
+            mesh.old = source_id
+        }
+    }
+    return .Some(mesh)
+}
+
+priv fn apply_shape_keys(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    mut mesh: ba_blend.Mesh,
+    skins: Map<u64, Vec<[f32; 3]>>,
+    frame: f32,
+) -> bool needs { ba_core.CoreOs } {
+    let has_key = false
+    match file.get(mesh.old) {
+        .Some(v) => {
+            if v.ptr("key") != 0u64 {
+                has_key = true
+            }
+        }
+        .None => {}
+    }
+    if has_key && !skins.contains(object.old) {
+        match ba_core.blend_bridge.shapes.positions(file, mesh, frame) {
+            .Ok(positions) => {
+                if positions.len() == mesh.positions.len() {
+                    mesh.positions = positions
+                    mesh.normals.clear()
+                    mesh.custom_normals = .None
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    return true
+}
+
+priv fn evaluate_attribute_mesh(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    source_id: u64,
+    variant: EvalVariant,
+    generic_names: [str],
+    _clear_pointiness: bool,
+    evaluated_meshes: std.BTreeMap<u64, ba_blend.Mesh>,
+    skins: Map<u64, Vec<[f32; 3]>>,
+    mut nodes_context: ba_core.blend_bridge.nodes_mesh.NodesContext,
+    frame: f32,
+    mut remaining: u64,
+    mut warnings: Vec<str>,
+    mut generic_cache: Map<u64, Vec<ba_blend.GenericAttribute>>,
+) -> Option<EvaluatedMesh> needs { ba_core.CoreOs, std.sys.Fs } {
+    let has_cached = false
+    let cached_mesh = ba_blend.Mesh.empty()
+    let cached_generic = Vec.new<ba_blend.GenericAttribute>()
+    if nodes_context.cache_meshes is .Some(cache_map) {
+        if cache_map.get_cloned(object.old) is .Some(staged) {
+            has_cached = true
+            cached_mesh = staged.mesh
+            cached_generic = staged.generic_attributes
+        }
+    }
+    let mesh = ba_blend.Mesh.empty()
+    if has_cached {
+        mesh = cached_mesh
+        mesh.old = source_id
+    } else {
+        let .Some(base) = load_base_mesh(file, object, source_id, evaluated_meshes) else {
+            return .None
+        }
+        mesh = base
+    }
+    let is_base = match variant {
+        .Base => true
+        .Uv(uv_name) => {
+            let uv_vals_opt: Option<Vec<[f32; 2]>> = match mesh.uv_map(uv_name) {
+                .Some(map) => {
+                    let vals = Vec.with_capacity<[f32; 2]>(map.values.len())
+                    let vi: u64 = 0u64
+                    while vi < map.values.len() {
+                        let mv = map.values[vi]
+                        vals.push([mv[0], mv[1]])
+                        vi += 1u64
+                    }
+                    .Some(vals)
+                }
+                .None => .None
+            }
+            let .Some(uv_vals) = uv_vals_opt else {
+                return .None
+            }
+            mesh.uvs = uv_vals
+            false
+        }
+    }
+    if !has_cached {
+        if !apply_shape_keys(file, object, mut mesh, skins, frame) {
+            return .None
+        }
+    }
+    let generic_domains = Map.new<str, ba_blend.MeshDomain>()
+    if is_base && generic_names.len() > 0u64 {
+        let extra_generic: Option<[ba_blend.GenericAttribute]> = .None
+        if has_cached {
+            extra_generic = .Some(cached_generic.view_of())
+        }
+        if generic_cache.get_view(mesh.old) is .None {
+            let attrs = Vec.new<ba_blend.GenericAttribute>()
+            match file.generic_attributes(mesh) {
+                .Ok(pair) => {
+                    attrs = pair.0
+                }
+                .Err(_) => {}
+            }
+            generic_cache.insert(mesh.old, attrs)
+        }
+        let file_generic_vec = match generic_cache.lookup(mesh.old) {
+            .Some(v) => v
+            .None => Vec.new<ba_blend.GenericAttribute>()
+        }
+        let file_generic = file_generic_vec.view_of()
+        let gi: u64 = 0u64
+        while gi < generic_names.len() {
+            let raw_name = generic_names[gi]
+            let pair_opt = attribute_values_from_cached(mesh, raw_name, extra_generic, .Some(file_generic))
+            let pair = match pair_opt {
+                .Some(p) => p
+                .None => {
+                    gi += 1u64
+                    continue
+                }
+            }
+            let domain = pair.0
+            let values = pair.1
+            generic_domains.insert(raw_name.clone(), domain)
+            let expected_opt: Option<u64> = match domain {
+                .Point => .Some(mesh.positions.len())
+                .Corner => .Some(mesh.corner_verts.len())
+                .Face => .Some(mesh.face_count())
+                _ => .None
+            }
+            if expected_opt is .None {
+                gi += 1u64
+                continue
+            }
+            let expected = expected_opt ?? 0u64
+            if values.len() != expected || values.len() == 0u64 || !sa_values_finite(values) {
+                gi += 1u64
+                continue
+            }
+            let internal = "${STAGE_PREFIX}${raw_name}"
+            let kept = Vec.new<ba_blend.ColorAttribute>()
+            let ci: u64 = 0u64
+            while ci < mesh.colors.len() {
+                if mesh.colors[ci].name != internal {
+                    match mesh.colors.get_cloned(ci) {
+                        .Some(attr) => kept.push(attr)
+                        .None => {}
+                    }
+                }
+                ci += 1u64
+            }
+            mesh.colors = kept
+            mesh.colors.push(ba_blend.ColorAttribute {
+                name: internal
+                domain: domain
+                values: values
+            })
+            gi += 1u64
+        }
+    }
+    let slot_count: u64 = if object.material_slots.len() > 0u64 { object.material_slots.len() } else { 1u64 }
+    let slots: Vec<[u8; 16]> = Vec.filled(slot_count, [1u8; 16])
+    let cage: Option<ba_blend.Mesh> = .None
+    let has_stack = false
+    let mi: u64 = 0u64
+    while mi < object.modifiers.len() {
+        if object.modifiers[mi].show_render {
+            has_stack = true
+            break
+        }
+        mi += 1u64
+    }
+    let lowered_res: Result<ba_scene_graph.Mesh, ba_core.Error> = if has_stack {
+        let skin = skins.lookup(object.old)
+        ba_core.blend_bridge.eval.lower_in_with_cage_warnings(
+            file,
+            mut mesh,
+            object,
+            slots,
+            skin,
+            mut remaining,
+            mut nodes_context,
+            mut cage,
+            mut warnings,
+        )
+    } else {
+        ba_core.blend_bridge.geometry.lower(mesh, move slots)
+    }
+    let lowered = match lowered_res {
+        .Ok(v) => v
+        .Err(_) => {
+            return .None
+        }
+    }
+    if lowered.indices.len() == 0u64 {
+        return .None
+    }
+    let p_bytes = Vec.with_capacity<u8>(lowered.positions.len() * 12u64)
+    let pi: u64 = 0u64
+    while pi < lowered.positions.len() {
+        let pos = lowered.positions[pi]
+        let ci2: u64 = 0u64
+        while ci2 < 3u64 {
+            let cb = ba_core.blend_bridge.geometry.color_bytes(pos[ci2])
+            p_bytes.push_bytes(cb)
+            ci2 += 1u64
+        }
+        pi += 1u64
+    }
+    let t_bytes = Vec.with_capacity<u8>(lowered.indices.len() * 12u64)
+    let ti: u64 = 0u64
+    while ti < lowered.indices.len() {
+        let idx = lowered.indices[ti]
+        t_bytes.push_u32_le(idx[0u64])
+        t_bytes.push_u32_le(idx[1u64])
+        t_bytes.push_u32_le(idx[2u64])
+        ti += 1u64
+    }
+    let positions_hash = ba_scene_graph.slab_hash(13u16, 7u16, 12u32, lowered.positions.len(), p_bytes)
+    let indices_hash = ba_scene_graph.slab_hash(13u16, 9u16, 12u32, lowered.indices.len(), t_bytes)
+    let final_cage: Option<ba_blend.Mesh> = .None
+    if cage is .Some(c) {
+        final_cage = .Some(c)
+    } else {
+        final_cage = .Some(mesh)
+    }
+    return .Some(EvaluatedMesh {
+        lowered: lowered
+        cage: final_cage
+        positions_hash: positions_hash
+        indices_hash: indices_hash
+        generic_domains: generic_domains
+    })
+}
+
+priv struct MaterialPlan {
+    id: [u8; 16]
+    users: Vec<u64>
+    wanted: Vec<str>
+    staged_generic: std.BTreeSet<str>
+}
+
+pub fn stage_evaluated(
+    file: ba_blend.Blend,
+    mut materials: Map<ba_scene_graph.IdKey16, ba_scene_graph.MaterialGraph>,
+    blend_materials: [ba_blend.Material],
+    objects: [ba_blend.Object],
+    membership: Option<Set<u64>>,
+    skins: Map<u64, Vec<[f32; 3]>>,
+    nodes_context: ba_core.blend_bridge.nodes_mesh.NodesContext,
+    key: ([u8], u64) -> [u8; 16],
+    mut scene: ba_scene_graph.Scene,
+) needs { ba_core.CoreOs, std.sys.Fs } {
+    let sc_nodes_context = nodes_context.clone()
+    let has_membership = false
+    if membership is .Some(_) {
+        has_membership = true
+    }
+    let fallback_membership: Option<Set<u64>> = .None
+    if !has_membership {
+        fallback_membership = sa_scene_membership(file)
+    }
+    let stage_objects = Vec.new<ba_blend.Object>()
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let o = objects[oi].clone()
+        let allowed = true
+        if has_membership {
+            if membership is .Some(ids) {
+                allowed = ids.contains(o.old)
+            }
+        } else {
+            if fallback_membership is .Some(ids) {
+                allowed = ids.contains(o.old)
+            }
+        }
+        if !allowed {
+            oi += 1u64
+            continue
+        }
+        // Strands read named values from their own table, not from the proxy.
+        let is_curves = false
+        match file.get(o.data) {
+            .Some(data) => {
+                if data.ty_eq("Curves") {
+                    is_curves = true
+                }
+            }
+            .None => {}
+        }
+        if is_curves {
+            oi += 1u64
+            continue
+        }
+        stage_objects.push(o)
+        oi += 1u64
+    }
+    let original_data = Vec.with_capacity<u64>(stage_objects.len())
+    let odi: u64 = 0u64
+    while odi < stage_objects.len() {
+        original_data.push(stage_objects[odi].data)
+        odi += 1u64
+    }
+    let users_by_material = Map.new<u64, Vec<u64>>()
+    let ui0: u64 = 0u64
+    while ui0 < stage_objects.len() {
+        let o = stage_objects[ui0]
+        if o.ty == ba_blend.ObjectType.Mesh {
+            let si: u64 = 0u64
+            while si < o.material_slots.len() {
+                let mat_old = o.material_slots[si].material
+                let users = match users_by_material.lookup(mat_old) {
+                    .Some(v) => v
+                    .None => Vec.new<u64>()
+                }
+                if !users.contains(ui0) {
+                    users.push(ui0)
+                }
+                users_by_material.insert(mat_old, users)
+                si += 1u64
+            }
+        }
+        ui0 += 1u64
+    }
+    let plans = Vec.new<MaterialPlan>()
+    let mi: u64 = 0u64
+    while mi < blend_materials.len() {
+        let m = blend_materials[mi]
+        let id = key(b"MA", m.old)
+        let idk = ba_core.id_key(id)
+        let graph_opt = materials.get_cloned(idk)
+        let .Some(graph) = graph_opt else {
+            mi += 1u64
+            continue
+        }
+        let users = match users_by_material.lookup(m.old) {
+            .Some(v) => v
+            .None => Vec.new<u64>()
+        }
+        let wanted_scan = std.BTreeSet.new<str>()
+        let ni: u64 = 0u64
+        while ni < graph.nodes.len() {
+            let node = graph.nodes[ni].1
+            if node.ty == "attribute" || node.ty == "normal_map" {
+                match node.params.lookup("attribute") {
+                    .Some(v) => {
+                        match v {
+                            .Str(name) => {
+                                if valid_attribute_name(name) {
+                                    let _ = wanted_scan.insert(name.clone())
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            ni += 1u64
+        }
+        if wanted_scan.is_empty() {
+            mi += 1u64
+            continue
+        }
+        let scan_list = wanted_scan.to_vec_cloned()
+        let present = std.BTreeSet.new<str>()
+        let auxiliary = std.BTreeSet.new<str>()
+        let wants_uv = false
+        for key_name in scan_list {
+            if std.text.starts_with(key_name, UV) {
+                wants_uv = true
+            }
+        }
+        if wants_uv {
+            let seen = Set.new<u64>()
+            let ui: u64 = 0u64
+            while ui < users.len() {
+                let idx = users[ui]
+                let o = stage_objects[idx]
+                if seen.insert(o.data) {
+                    match file.mesh(o.data) {
+                        .Ok(mesh) => classify_uvs(mesh, wanted_scan, mut present, mut auxiliary)
+                        .Err(_) => {}
+                    }
+                }
+                ui += 1u64
+            }
+        }
+        let new_nodes = Vec.with_capacity<(u32, ba_scene_graph.ShaderNode)>(graph.nodes.len())
+        let uv_ids = Vec.new<u32>()
+        let ni2: u64 = 0u64
+        while ni2 < graph.nodes.len() {
+            let pair = match graph.nodes.get_cloned(ni2) {
+                .Some(p) => p
+                .None => {
+                    ni2 += 1u64
+                    continue
+                }
+            }
+            let node_id = pair.0
+            let node = pair.1
+            if node.ty != "attribute" && node.ty != "normal_map" {
+                new_nodes.push((node_id, node))
+                ni2 += 1u64
+                continue
+            }
+            let attr_name_opt = match node.params.lookup("attribute") {
+                .Some(v) => {
+                    match v {
+                        .Str(s) => Option.Some(s)
+                        _ => Option<str>.None
+                    }
+                }
+                .None => Option<str>.None
+            }
+            if attr_name_opt is .None {
+                new_nodes.push((node_id, node))
+                ni2 += 1u64
+                continue
+            }
+            let name = attr_name_opt ?? ""
+            if !std.text.starts_with(name, UV) || !sa_active(name, present, auxiliary) {
+                new_nodes.push((node_id, node))
+                ni2 += 1u64
+                continue
+            }
+            if node.ty == "attribute" {
+                let d = ba_core.blend_bridge.surface.Definition.new("texture_coordinate")
+                new_nodes.push((node_id, d.node))
+                uv_ids.push(node_id)
+            } else {
+                let _ = node.params.remove("attribute")
+                new_nodes.push((node_id, node))
+            }
+            ni2 += 1u64
+        }
+        graph.nodes = new_nodes
+        let li: u64 = 0u64
+        while li < graph.links.len() {
+            let src = graph.links[li].src
+            if uv_ids.contains(src) {
+                graph.links[li].out = "UV"
+            }
+            li += 1u64
+        }
+        materials.insert(idk, graph)
+        let wanted = Vec.new<str>()
+        for name in scan_list {
+            if name == POINTINESS {
+                wanted.push(name.clone())
+            } else if std.text.starts_with(name, UV) {
+                if present.contains(name) && !sa_active(name, present, auxiliary) {
+                    wanted.push(name.clone())
+                }
+            } else {
+                wanted.push(name.clone())
+            }
+        }
+        if wanted.is_empty() {
+            mi += 1u64
+            continue
+        }
+        plans.push(MaterialPlan {
+            id: id
+            users: users
+            wanted: wanted
+            staged_generic: std.BTreeSet.new<str>()
+        })
+        mi += 1u64
+    }
+    if plans.is_empty() {
+        return
+    }
+    let pointiness_objects = Set.new<u64>()
+    let generic_by_object = Map.new<u64, std.BTreeSet<str>>()
+    let p0: u64 = 0u64
+    while p0 < plans.len() {
+        let plan = plans[p0]
+        let wi: u64 = 0u64
+        while wi < plan.wanted.len() {
+            let name = plan.wanted[wi]
+            if name == POINTINESS {
+                let ui: u64 = 0u64
+                while ui < plan.users.len() {
+                    let idx = plan.users[ui]
+                    let _ = pointiness_objects.insert(stage_objects[idx].old)
+                    ui += 1u64
+                }
+            } else if !std.text.starts_with(name, UV) {
+                let raw = raw_generic_name(name)
+                let ui: u64 = 0u64
+                while ui < plan.users.len() {
+                    let idx = plan.users[ui]
+                    let oid = stage_objects[idx].old
+                    let set = match generic_by_object.lookup(oid) {
+                        .Some(s) => s
+                        .None => std.BTreeSet.new<str>()
+                    }
+                    let _ = set.insert(raw.clone())
+                    generic_by_object.insert(oid, set)
+                    ui += 1u64
+                }
+            }
+            wi += 1u64
+        }
+        p0 += 1u64
+    }
+    ba_core.blend_bridge.nonmesh.prepare(file, mut stage_objects)
+    let evaluated_meshes = std.BTreeMap.new<u64, ba_blend.Mesh>()
+    ba_core.blend_bridge.nonmesh.collect(file, stage_objects, mut evaluated_meshes)
+    let frame = scene.frame.to_f32() + scene.subframe
+    let budget: u64 = std.u64.MAX
+    let warnings = Vec.new<str>()
+    let eval_cache = Map.new<(u64, str), Option<EvaluatedMesh>>()
+    let generic_cache = Map.new<u64, Vec<ba_blend.GenericAttribute>>()
+    let staged = Set.new<(u64, str)>()
+    let attempted = Set.new<(u64, str)>()
+    let pi_plan: u64 = 0u64
+    while pi_plan < plans.len() {
+        let .Some(plan_snapshot) = plans.get_cloned(pi_plan) else {
+            pi_plan += 1u64
+            continue
+        }
+        let users = plan_snapshot.users
+        let wanted = plan_snapshot.wanted
+        let ui: u64 = 0u64
+        while ui < users.len() {
+            let idx = users[ui]
+            let o = match stage_objects.get_cloned(idx) {
+                .Some(v) => v
+                .None => {
+                    ui += 1u64
+                    continue
+                }
+            }
+            let source_id = original_data[idx]
+            let wi: u64 = 0u64
+            while wi < wanted.len() {
+                let name = wanted[wi]
+                let is_uv = std.text.starts_with(name, UV)
+                let is_pointiness = name == POINTINESS
+                let is_generic = !is_uv && !is_pointiness
+                let emit_label = if is_generic {
+                    generic_label(name)
+                } else {
+                    name.clone()
+                }
+                let stage_key = (o.old, emit_label.clone())
+                if staged.contains(stage_key) {
+                    if is_generic {
+                        let _ = plans[pi_plan].staged_generic.insert(name.clone())
+                    }
+                    wi += 1u64
+                    continue
+                }
+                let attempt_inserted = attempted.insert(stage_key.clone())
+                if !attempt_inserted {
+                    wi += 1u64
+                    continue
+                }
+                let clear_pointiness = pointiness_objects.contains(o.old)
+                let cache_tag = if is_uv {
+                    if !std.text.starts_with(name, UV) {
+                        wi += 1u64
+                        continue
+                    }
+                    "u${name[UV.len()..]}"
+                } else {
+                    "b"
+                }
+                let variant: EvalVariant = if is_uv {
+                    EvalVariant.Uv(name[UV.len()..].clone())
+                } else {
+                    EvalVariant.Base
+                }
+                let cache_key = (o.old, cache_tag)
+                if eval_cache.get_view(cache_key) is .None {
+                    let generic_names = match generic_by_object.lookup(o.old) {
+                        .Some(set) => set.to_vec_cloned()
+                        .None => Vec.new<str>()
+                    }
+                    let evaluated = evaluate_attribute_mesh(
+                        file,
+                        o,
+                        source_id,
+                        variant,
+                        generic_names,
+                        clear_pointiness,
+                        evaluated_meshes,
+                        skins,
+                        mut sc_nodes_context,
+                        frame,
+                        mut budget,
+                        mut warnings,
+                        mut generic_cache,
+                    )
+                    eval_cache.insert(cache_key.clone(), evaluated)
+                }
+                let entry_opt = match eval_cache.get_view(cache_key) {
+                    .Some(e) => e
+                    .None => {
+                        wi += 1u64
+                        continue
+                    }
+                }
+                let evaluated = match entry_opt {
+                    .Some(ev) => ev
+                    .None => {
+                        wi += 1u64
+                        continue
+                    }
+                }
+                let computed: Option<(bool, Vec<[f32; 4]>)> = .None
+                if is_uv {
+                    let uv_vals = Vec.with_capacity<[f32; 4]>(evaluated.lowered.uv.len())
+                    let uvi: u64 = 0u64
+                    while uvi < evaluated.lowered.uv.len() {
+                        let uv = evaluated.lowered.uv[uvi]
+                        uv_vals.push([uv[0u64], uv[1u64], 0.0f32, 1.0f32])
+                        uvi += 1u64
+                    }
+                    computed = .Some((true, uv_vals))
+                } else if is_pointiness {
+                    if evaluated.cage is .Some(cage) {
+                        let pvals_opt = pointiness(cage, evaluated.lowered.normals)
+                        let .Some(pvals) = pvals_opt else {
+                            wi += 1u64
+                            continue
+                        }
+                        computed = .Some((false, pvals))
+                    } else {
+                        wi += 1u64
+                        continue
+                    }
+                } else {
+                    let raw_name = raw_generic_name(name)
+                    let domain_opt = evaluated.generic_domains.lookup(raw_name)
+                    if domain_opt is .None {
+                        wi += 1u64
+                        continue
+                    }
+                    let domain = domain_opt ?? ba_blend.MeshDomain.Other
+                    if evaluated.cage is .Some(evaluated_mesh) {
+                        let internal = "${STAGE_PREFIX}${raw_name}"
+                        let color_idx_opt = sa_color_index(evaluated_mesh, internal)
+                        if color_idx_opt is .None {
+                            wi += 1u64
+                            continue
+                        }
+                        let color_idx = color_idx_opt ?? 0u64
+                        let staged_attr = evaluated_mesh.colors[color_idx]
+                        match domain {
+                            .Point => {
+                                if staged_attr.values.len() == evaluated_mesh.positions.len() && staged_attr.values.len() == evaluated.lowered.positions.len() {
+                                    let out = Vec.with_capacity<[f32; 4]>(staged_attr.values.len())
+                                    let vi: u64 = 0u64
+                                    while vi < staged_attr.values.len() {
+                                        out.push([staged_attr.values[vi][0], staged_attr.values[vi][1], staged_attr.values[vi][2], staged_attr.values[vi][3]])
+                                        vi += 1u64
+                                    }
+                                    computed = .Some((false, out))
+                                }
+                            }
+                            .Corner => {
+                                if staged_attr.values.len() == evaluated_mesh.corner_verts.len() {
+                                    let expanded = ba_core.blend_bridge.geometry.expanded_faces(evaluated_mesh, evaluated_mesh.positions)
+                                    match expanded {
+                                        .Ok(pair) => {
+                                            let loops = pair.0
+                                            if loops.len() == evaluated.lowered.indices.len() * 3u64 {
+                                                let out = Vec.with_capacity<[f32; 4]>(loops.len())
+                                                let valid = true
+                                                let li: u64 = 0u64
+                                                while li < loops.len() {
+                                                    let corner = loops[li]
+                                                    if corner < staged_attr.values.len() {
+                                                        out.push([staged_attr.values[corner][0], staged_attr.values[corner][1], staged_attr.values[corner][2], staged_attr.values[corner][3]])
+                                                    } else {
+                                                        valid = false
+                                                        break
+                                                    }
+                                                    li += 1u64
+                                                }
+                                                if valid {
+                                                    computed = .Some((true, out))
+                                                }
+                                            }
+                                        }
+                                        .Err(_) => {
+                                            wi += 1u64
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                            .Face => {
+                                if staged_attr.values.len() == ba_blend.Mesh.face_count(evaluated_mesh) {
+                                    let expanded = ba_core.blend_bridge.geometry.expanded_faces(evaluated_mesh, evaluated_mesh.positions)
+                                    match expanded {
+                                        .Ok(pair) => {
+                                            let face_ids = pair.1
+                                            if face_ids.len() == evaluated.lowered.indices.len() * 3u64 {
+                                                let out = Vec.with_capacity<[f32; 4]>(face_ids.len())
+                                                let valid = true
+                                                let fi: u64 = 0u64
+                                                while fi < face_ids.len() {
+                                                    let face = face_ids[fi]
+                                                    if face < staged_attr.values.len() {
+                                                        out.push([staged_attr.values[face][0], staged_attr.values[face][1], staged_attr.values[face][2], staged_attr.values[face][3]])
+                                                    } else {
+                                                        valid = false
+                                                        break
+                                                    }
+                                                    fi += 1u64
+                                                }
+                                                if valid {
+                                                    computed = .Some((true, out))
+                                                }
+                                            }
+                                        }
+                                        .Err(_) => {
+                                            wi += 1u64
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        wi += 1u64
+                        continue
+                    }
+                }
+                let .Some(computed_pair) = computed else {
+                    wi += 1u64
+                    continue
+                }
+                let corners = computed_pair.0
+                let values = computed_pair.1
+                if values.len() == 0u64 || !sa_values_finite(values) {
+                    wi += 1u64
+                    continue
+                }
+                let raw_vals = encode_rgba_bytes(values)
+                let encoded = encode_baattr02(
+                    evaluated.positions_hash,
+                    evaluated.indices_hash,
+                    key(b"OB", o.old),
+                    emit_label,
+                    corners,
+                    raw_vals,
+                )
+                let asset_id = encoded.0
+                let data = encoded.1
+                if !scene.assets.contains(asset_id) {
+                    scene.assets.insert(asset_id, move data)
+                }
+                let _ = staged.insert(stage_key)
+                if is_generic {
+                    let _ = plans[pi_plan].staged_generic.insert(name.clone())
+                }
+                wi += 1u64
+            }
+            ui += 1u64
+        }
+        pi_plan += 1u64
+    }
+    let fp: u64 = 0u64
+    while fp < plans.len() {
+        let plan = plans[fp]
+        let idk = ba_core.id_key(plan.id)
+        let graph_opt = materials.get_cloned(idk)
+        let .Some(graph) = graph_opt else {
+            fp += 1u64
+            continue
+        }
+        let new_nodes = Vec.with_capacity<(u32, ba_scene_graph.ShaderNode)>(graph.nodes.len())
+        let ni: u64 = 0u64
+        while ni < graph.nodes.len() {
+            let pair = match graph.nodes.get_cloned(ni) {
+                .Some(p) => p
+                .None => {
+                    ni += 1u64
+                    continue
+                }
+            }
+            let node_id = pair.0
+            let node = pair.1
+            if node.ty == "attribute" || node.ty == "normal_map" {
+                let attr_name_opt = match node.params.lookup("attribute") {
+                    .Some(v) => {
+                        match v {
+                            .Str(s) => Option.Some(s)
+                            _ => Option<str>.None
+                        }
+                    }
+                    .None => Option<str>.None
+                }
+                if attr_name_opt is .Some(name) {
+                    if !name.is_empty() && name != POINTINESS && !std.text.starts_with(name, UV) && plan.staged_generic.contains(name) {
+                        node.params.insert("attribute", ba_scene_graph.ShaderValue.Str(generic_label(name)))
+                    }
+                }
+            }
+            new_nodes.push((node_id, node))
+            ni += 1u64
+        }
+        graph.nodes = new_nodes
+        materials.insert(idk, graph)
+        fp += 1u64
+    }
+}
+
+priv fn classify_uvs(
+    mesh: ba_blend.Mesh,
+    wanted: std.BTreeSet<str>,
+    mut present: std.BTreeSet<str>,
+    mut auxiliary: std.BTreeSet<str>,
+) {
+    let items = wanted.to_vec_cloned()
+    for label in items {
+        if !std.text.starts_with(label, UV) {
+            continue
+        }
+        let name = label[UV.len()..].clone()
+        let found_idx: Option<u64> = .None
+        let mi: u64 = 0u64
+        while mi < mesh.uv_maps.len() {
+            if mesh.uv_maps[mi].name == name {
+                found_idx = .Some(mi)
+                break
+            }
+            mi += 1u64
+        }
+        if found_idx is .Some(idx) {
+            let _ = present.insert(label.clone())
+            let is_active = match mesh.active_uv_index {
+                .Some(ai) => ai == idx
+                .None => false
+            }
+            if !is_active {
+                let _ = auxiliary.insert(label.clone())
+            }
+        } else if !mesh.uvs.is_empty() {
+            let _ = auxiliary.insert(label.clone())
+        }
+    }
+}

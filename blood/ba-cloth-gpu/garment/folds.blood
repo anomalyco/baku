@@ -1,0 +1,466 @@
+namespace ba_cloth_gpu.garment.folds
+
+// Generic, angle-driven bend-slack folds and creases.
+//
+// A BendHinge describes a bending joint by its pivot, rotation axis, limb
+// direction and current bend angle. Fold placement depends on the cloth's
+// position relative to the hinge, never on mesh connectivity. The bend onset
+// is a C2 ramp after a small dead zone, so folds appear and vanish smoothly as
+// the angle grows from zero.
+
+/// Bend angle below which a hinge produces no folds, radians (about 6 degrees).
+pub const ONSET_RAD: f32 = 0.105f32
+/// Angular span over which folds fade in after ONSET_RAD, radians.
+pub const ONSET_SPAN_RAD: f32 = 0.5f32
+
+/// One generic hinge driving slack folds around a bending joint.
+@derive(Copy, Show)
+pub struct BendHinge {
+    /// Pivot of the joint in world space.
+    pub origin: [f32; 3]
+    /// Unit rotation axis of the joint.
+    pub axis: [f32; 3]
+    /// Unit direction along the limb leaving the joint.
+    pub limb_dir: [f32; 3]
+    /// Signed bend angle at the joint in radians; non-positive bends give no folds.
+    pub bend_rad: f32
+    /// Characteristic cloth radius around the limb axis, metres.
+    pub radius: f32
+    /// Half-length of the fold band along the limb from the hinge, metres.
+    pub span: f32
+    /// Peak displacement amplitude along the smooth vertex normal, metres.
+    pub amplitude: f32
+    /// Fold frequency along the limb, cycles per metre.
+    pub frequency: f32
+    /// Crease sharpness exponent; 1 is a smooth wave, higher values sharpen ridges.
+    pub sharpness: f32
+}
+
+pub fn BendHinge.default() -> BendHinge {
+    BendHinge {
+        origin: [0.0f32, 0.0f32, 0.0f32],
+        axis: [0.0f32, 0.0f32, 1.0f32],
+        limb_dir: [0.0f32, 1.0f32, 0.0f32],
+        bend_rad: 0.0f32,
+        radius: 0.1f32,
+        span: 0.2f32,
+        amplitude: 0.0f32,
+        frequency: 10.0f32,
+        sharpness: 1.0f32,
+    }
+}
+
+priv fn fld_validate_hinge(h: BendHinge) -> () fails { ba_cloth_gpu.Error } {
+    let all: [f32; 15] = [
+        h.origin[0u64],
+        h.origin[1u64],
+        h.origin[2u64],
+        h.axis[0u64],
+        h.axis[1u64],
+        h.axis[2u64],
+        h.limb_dir[0u64],
+        h.limb_dir[1u64],
+        h.limb_dir[2u64],
+        h.bend_rad,
+        h.radius,
+        h.span,
+        h.amplitude,
+        h.frequency,
+        h.sharpness,
+    ]
+    for v in all {
+        if !std.f32.is_finite(v) {
+            fail ba_cloth_gpu.err("bend hinge has a non-finite value")
+        }
+    }
+    if fld_len(h.axis) <= 1e-8f32 || fld_len(h.limb_dir) <= 1e-8f32 {
+        fail ba_cloth_gpu.err("bend hinge axis and limb_dir must be non-zero")
+    }
+    if !(h.radius > 0.0f32 && h.span > 0.0f32) {
+        fail ba_cloth_gpu.err("bend hinge radius and span must be positive")
+    }
+    if h.frequency < 0.0f32 {
+        fail ba_cloth_gpu.err("bend hinge frequency must be non-negative")
+    }
+    if !(h.sharpness > 0.0f32) {
+        fail ba_cloth_gpu.err("bend hinge sharpness must be positive")
+    }
+}
+
+@inline
+priv fn fld_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+@inline
+priv fn fld_len(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(fld_dot(a, a))
+}
+
+@inline
+priv fn fld_normalize(a: [f32; 3]) -> [f32; 3] {
+    let len = fld_len(a)
+    if len > 1e-12f32 {
+        [a[0u64] / len, a[1u64] / len, a[2u64] / len]
+    } else {
+        [0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+@inline
+priv fn fld_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+@inline
+priv fn fld_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+@inline
+priv fn fld_smootherstep(t: f32) -> f32 {
+    let x = std.f32.clamp(t, 0.0f32, 1.0f32)
+    x * x * x * (x * (x * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+/// Smooth, area-weighted vertex normals of a triangle mesh.
+priv fn fld_vertex_normals(positions: [[f32; 3]], tris: [[u32; 3]]) -> Vec<[f32; 3]> {
+    let count = positions.len()
+    let normals: Vec<[f32; 3]> = Vec.filled(count, [0.0f32, 0.0f32, 0.0f32])
+    for face in tris {
+        let a = face[0u64].to_u64()
+        let b = face[1u64].to_u64()
+        let c = face[2u64].to_u64()
+        let pa = positions[a]
+        let pb = positions[b]
+        let pc = positions[c]
+        let n = fld_cross(fld_sub(pb, pa), fld_sub(pc, pa))
+        for idx in [a, b, c] {
+            let cur = normals[idx]
+            normals[idx] = [
+                cur[0u64] + n[0u64],
+                cur[1u64] + n[1u64],
+                cur[2u64] + n[2u64],
+            ]
+        }
+    }
+    for i in 0u64..count {
+        let n = normals[i]
+        let len = fld_len(n)
+        if len > 1e-12f32 {
+            normals[i] = [n[0u64] / len, n[1u64] / len, n[2u64] / len]
+        } else {
+            normals[i] = [0.0f32, 0.0f32, 1.0f32]
+        }
+    }
+    normals
+}
+
+/// Computes displaced positions and per-vertex fold slack for a set of hinges.
+///
+/// out_pos starts as posed_pos and receives displacements along the smooth
+/// posed vertex normal. out_slack receives a [0, 1] fold factor per vertex.
+/// Passing Option.None for either output skips that output.
+pub fn apply_bend_folds(
+    rest_pos: [[f32; 3]],
+    posed_pos: [[f32; 3]],
+    tris: [[u32; 3]],
+    hinges: [BendHinge],
+    mut out_pos: Option<Vec<[f32; 3]>>,
+    mut out_slack: Option<Vec<f32>>,
+) -> () fails { ba_cloth_gpu.Error } {
+    let n = posed_pos.len()
+    if rest_pos.len() != n {
+        fail ba_cloth_gpu.err("rest and posed positions have different counts")
+    }
+    ba_cloth_gpu.check_points(rest_pos, n)?
+    ba_cloth_gpu.check_points(posed_pos, n)?
+    ba_cloth_gpu.check_faces(tris, n)?
+    if out_pos is .Some(pos) {
+        if pos.len() != n {
+            fail ba_cloth_gpu.err("out_pos length does not match vertices")
+        }
+    }
+    if out_slack is .Some(slack) {
+        if slack.len() != n {
+            fail ba_cloth_gpu.err("out_slack length does not match vertices")
+        }
+    }
+    for i in 0u64..hinges.len() {
+        try {
+            fld_validate_hinge(hinges[i])?
+        } catch {
+            e => fail ba_cloth_gpu.err("hinge ${i}: ${e.message}")
+        }
+    }
+    let has_pos = out_pos is .Some(_)
+    let has_slack = out_slack is .Some(_)
+    let pbuf: Vec<[f32; 3]> = Vec.new()
+    let sbuf: Vec<f32> = Vec.new()
+    match move out_pos {
+        .Some(v) => { pbuf = v }
+        .None => {}
+    }
+    match move out_slack {
+        .Some(v) => { sbuf = v }
+        .None => {}
+    }
+    if has_pos {
+        for i in 0u64..n {
+            pbuf[i] = posed_pos[i]
+        }
+    }
+    if has_slack {
+        for i in 0u64..n {
+            sbuf[i] = 0.0f32
+        }
+    }
+    if hinges.len() == 0u64 {
+        if has_pos {
+            out_pos = Option.Some(move pbuf)
+        } else {
+            out_pos = Option.None
+        }
+        if has_slack {
+            out_slack = Option.Some(move sbuf)
+        } else {
+            out_slack = Option.None
+        }
+        return
+    }
+    let posed_normals = fld_vertex_normals(posed_pos, tris)
+    let rest_normals = fld_vertex_normals(rest_pos, tris)
+    let normals: Vec<[f32; 3]> = Vec.filled(n, [0.0f32, 0.0f32, 0.0f32])
+    for i in 0u64..n {
+        let p = posed_normals[i]
+        let r = rest_normals[i]
+        if fld_dot(p, p) < 0.25f32 {
+            normals[i] = r
+        } else if fld_dot(p, r) < 0.0f32 {
+            normals[i] = [-p[0u64], -p[1u64], -p[2u64]]
+        } else {
+            normals[i] = p
+        }
+    }
+    for hinge in hinges {
+        let axis = fld_normalize(hinge.axis)
+        let limb = fld_normalize(hinge.limb_dir)
+        let bend = std.f32.max(hinge.bend_rad, 0.0f32)
+        let onset_t = std.f32.clamp((bend - ONSET_RAD) / ONSET_SPAN_RAD, 0.0f32, 1.0f32)
+        let gate = fld_smootherstep(onset_t)
+        if gate <= 0.0f32 {
+            continue
+        }
+        let sharp = std.f32.clamp(hinge.sharpness, 0.25f32, 8.0f32)
+        let sat = bend / (bend + 0.25f32)
+        let amp = std.f32.abs(hinge.amplitude)
+        let amp_gate = amp / (amp + 0.01f32)
+        for i in 0u64..n {
+            let p = posed_pos[i]
+            let d = [
+                p[0u64] - hinge.origin[0u64],
+                p[1u64] - hinge.origin[1u64],
+                p[2u64] - hinge.origin[2u64],
+            ]
+            let along = fld_dot(d, limb)
+            let u = std.f32.abs(along) / hinge.span
+            if u >= 1.0f32 {
+                continue
+            }
+            let along_axis = fld_dot(d, axis)
+            if std.f32.abs(along_axis) >= 2.0f32 * hinge.radius {
+                continue
+            }
+            let perp_limb = [
+                d[0u64] - limb[0u64] * along,
+                d[1u64] - limb[1u64] * along,
+                d[2u64] - limb[2u64] * along,
+            ]
+            let r_limb = fld_len(perp_limb) / hinge.radius
+            // Full strength alongside the limb, fading smoothly to zero at twice
+            // its radius so one joint cannot reach the opposite limb or torso.
+            let radial = 1.0f32 - fld_smootherstep((r_limb - 0.8f32) / 1.2f32)
+            if radial <= 0.0f32 {
+                continue
+            }
+            let env = fld_smootherstep(std.f32.clamp(1.0f32 - u, 0.0f32, 1.0f32))
+            if env <= 0.0f32 {
+                continue
+            }
+            let wave = if hinge.frequency > 0.0f32 {
+                0.5f32 - 0.5f32 * std.f32.cos(std.f32.TAU * hinge.frequency * along)
+            } else {
+                1.0f32
+            }
+            // Folds are added after the settled cloth and cannot collide again, so they
+            // only lift away from the body (ridges); valleys stay on the settled surface.
+            // A raised cosine is smooth at the valleys without the sharp V cusps of |sin|.
+            let shaped = std.f32.pow(wave, std.f32.max(sharp, 1.0f32))
+            let sl = std.f32.clamp(
+                0.72f32 * gate * sat * radial * env * amp_gate * (0.4f32 + 0.6f32 * shaped),
+                0.0f32,
+                1.0f32,
+            )
+            if has_slack && sl > sbuf[i] {
+                sbuf[i] = sl
+            }
+            if has_pos {
+                let disp = hinge.amplitude * gate * sat * radial * env * shaped
+                let nrm = normals[i]
+                let cur = pbuf[i]
+                pbuf[i] = [
+                    cur[0u64] + nrm[0u64] * disp,
+                    cur[1u64] + nrm[1u64] * disp,
+                    cur[2u64] + nrm[2u64] * disp,
+                ]
+            }
+        }
+    }
+    let bad_pos = false
+    if has_pos {
+        for i in 0u64..n {
+            let p = pbuf[i]
+            if !std.f32.is_finite(p[0u64])
+                || !std.f32.is_finite(p[1u64])
+                || !std.f32.is_finite(p[2u64]) {
+                bad_pos = true
+            }
+        }
+    }
+    let bad_slack = false
+    if has_slack {
+        for i in 0u64..n {
+            if !std.f32.is_finite(sbuf[i]) {
+                bad_slack = true
+            }
+        }
+    }
+    if has_pos {
+        out_pos = Option.Some(move pbuf)
+    } else {
+        out_pos = Option.None
+    }
+    if has_slack {
+        out_slack = Option.Some(move sbuf)
+    } else {
+        out_slack = Option.None
+    }
+    if bad_pos {
+        fail ba_cloth_gpu.err("bend folds produced a non-finite position")
+    }
+    if bad_slack {
+        fail ba_cloth_gpu.err("bend folds produced a non-finite slack")
+    }
+}
+
+/// Convenience wrapper returning displaced positions and per-vertex slack.
+pub fn bend_folds(
+    rest_pos: [[f32; 3]],
+    posed_pos: [[f32; 3]],
+    tris: [[u32; 3]],
+    hinges: [BendHinge],
+) -> (Vec<[f32; 3]>, Vec<f32>) fails { ba_cloth_gpu.Error } {
+    let out_pos: Option<Vec<[f32; 3]>> = Option.Some(posed_pos.to_vec())
+    let out_slack: Option<Vec<f32>> = Option.Some(Vec.filled(posed_pos.len(), 0.0f32))
+    apply_bend_folds(rest_pos, posed_pos, tris, hinges, mut out_pos, mut out_slack)?
+    let positions: Vec<[f32; 3]> = match move out_pos {
+        .Some(v) => v,
+        .None => Vec.new(),
+    }
+    let slack: Vec<f32> = match move out_slack {
+        .Some(v) => v,
+        .None => Vec.new(),
+    }
+    (positions, slack)
+}
+
+/// Per-vertex dihedral fold change between a rest and a posed mesh, radians.
+///
+/// Each vertex receives the largest absolute change of fold angle among the
+/// interior edges of its incident triangles. Zero means the cloth did not bend
+/// relative to its rest shape.
+pub fn vertex_fold_delta(
+    rest_pos: [[f32; 3]],
+    posed_pos: [[f32; 3]],
+    tris: [[u32; 3]],
+) -> Vec<f32> fails { ba_cloth_gpu.Error } {
+    let n = posed_pos.len()
+    if rest_pos.len() != n {
+        fail ba_cloth_gpu.err("rest and posed positions have different counts")
+    }
+    ba_cloth_gpu.check_points(rest_pos, n)?
+    ba_cloth_gpu.check_points(posed_pos, n)?
+    ba_cloth_gpu.check_faces(tris, n)?
+    let edges: Map<(u32, u32), [Option<u32>; 2]> = Map.new()
+    for face in tris {
+        let a = face[0u64]
+        let b = face[1u64]
+        let c = face[2u64]
+        for triple in [[a, b, c], [b, c, a], [c, a, b]] {
+            let x = triple[0u64]
+            let y = triple[1u64]
+            let z = triple[2u64]
+            let lo = if x < y { x } else { y }
+            let hi = if x > y { x } else { y }
+            let key = (lo, hi)
+            let slot: [Option<u32>; 2] = [Option.None, Option.None]
+            if edges.get_view(key) is .Some(prev) {
+                slot[0u64] = prev[0u64]
+                slot[1u64] = prev[1u64]
+            }
+            if slot[0u64].is_none() {
+                slot[0u64] = .Some(z)
+            } else if slot[1u64].is_none() {
+                let same = match slot[0u64] {
+                    .Some(v) => v == z,
+                    .None => false,
+                }
+                if !same {
+                    slot[1u64] = .Some(z)
+                }
+            }
+            edges.insert(key, slot)
+        }
+    }
+    let out: Vec<f32> = Vec.filled(n, 0.0f32)
+    let entries = edges.into_entries()
+    for entry in entries {
+        let key = entry.0
+        let a = key.0
+        let b = key.1
+        let pair = entry.1
+        let c = match pair[0u64] {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let d = match pair[1u64] {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let ra = rest_pos[a.to_u64()]
+        let rb = rest_pos[b.to_u64()]
+        let rc = rest_pos[c.to_u64()]
+        let rd = rest_pos[d.to_u64()]
+        let rest = ba_cloth_gpu.garment.fold_angle(ra, rb, rc, rd)
+        let pa = posed_pos[a.to_u64()]
+        let pb = posed_pos[b.to_u64()]
+        let pc = posed_pos[c.to_u64()]
+        let pd = posed_pos[d.to_u64()]
+        let posed = ba_cloth_gpu.garment.fold_angle(pa, pb, pc, pd)
+        let delta = std.f32.abs(posed - rest)
+        if !std.f32.is_finite(delta) {
+            continue
+        }
+        for v in [a, b, c, d] {
+            let vi = v.to_u64()
+            if delta > out[vi] {
+                out[vi] = delta
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,1500 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.handlers.mocap
+
+pub const SCENE_TIMELINE_PROP: str = "baku_anim_studio"
+pub const RIG_STUDIO_PROP: str = "baku_anim_studio_v1"
+
+pub const BMOT_MAGIC: [u8; 4] = b"BMOT"
+pub const BMOT_VERSION: u32 = 1u32
+pub const BMOT_HEADER_BYTES: u64 = 128u64
+pub const BMOT_FLAG_CONTACTS: u32 = 1u32
+pub const BMOT_FLAG_AUTHOR: u32 = 2u32
+pub const BMOT_FLAG_LOOPING: u32 = 4u32
+
+@derive(Copy, Eq)
+pub enum RigKind {
+    Canonical
+    Mhr
+    Smpl
+    Mixamo
+    Bvh
+}
+
+pub fn RigKind.as_str(k: RigKind) -> str {
+    match k {
+        .Canonical => "canonical",
+        .Mhr => "mhr",
+        .Smpl => "smpl",
+        .Mixamo => "mixamo",
+        .Bvh => "bvh",
+    }
+}
+
+pub fn RigKind.to_u32(k: RigKind) -> u32 {
+    match k {
+        .Canonical => 0u32,
+        .Mhr => 1u32,
+        .Smpl => 2u32,
+        .Mixamo => 3u32,
+        .Bvh => 4u32,
+    }
+}
+
+pub fn RigKind.from_u32(v: u32) -> Result<RigKind, str> {
+    if v == 0u32 { return .Ok(.Canonical) }
+    if v == 1u32 { return .Ok(.Mhr) }
+    if v == 2u32 { return .Ok(.Smpl) }
+    if v == 3u32 { return .Ok(.Mixamo) }
+    if v == 4u32 { return .Ok(.Bvh) }
+    return .Err("unsupported .bmot rig_kind ${v}")
+}
+
+pub fn RigKind.to_u8(k: RigKind) -> u8 {
+    RigKind.to_u32(k).to_u8()
+}
+
+pub fn RigKind.from_u8(v: u8) -> RigKind {
+    match RigKind.from_u32(v.to_u32()) {
+        .Ok(k) => k,
+        .Err(_) => .Canonical,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum KeyProvenance {
+    Animator
+    Agent
+}
+
+pub fn KeyProvenance.as_str(k: KeyProvenance) -> str {
+    match k {
+        .Animator => "animator",
+        .Agent => "agent",
+    }
+}
+
+pub fn KeyProvenance.to_u8(k: KeyProvenance) -> u8 {
+    match k {
+        .Animator => 0u8,
+        .Agent => 1u8,
+    }
+}
+
+pub fn KeyProvenance.from_u8(v: u8) -> Result<KeyProvenance, str> {
+    if v == 0u8 { return .Ok(.Animator) }
+    if v == 1u8 { return .Ok(.Agent) }
+    return .Err("invalid .bmot key_author value ${v} (expected 0=Animator or 1=Agent)")
+}
+
+pub struct BmotClip {
+    pub fps: f32
+    pub rig_kind: RigKind
+    pub looping: bool
+    pub joint_names: Vec<str>
+    pub parent_indices: Vec<i16>
+    pub rest_offsets: Vec<[f32; 3]>
+    pub blendshape_names: Vec<str>
+    pub root_pos: Vec<[f32; 3]>
+    pub joint_rot: Vec<[f32; 4]>
+    pub foot_contacts: Option<Vec<[f32; 4]>>
+    pub key_author: Option<Vec<KeyProvenance>>
+    pub blendshapes: Vec<f32>
+}
+
+pub fn BmotClip.joint_count(c: BmotClip) -> u64 {
+    c.joint_names.len()
+}
+
+pub fn BmotClip.frame_count(c: BmotClip) -> u64 {
+    let jc = c.joint_names.len()
+    if jc == 0u64 { return 0u64 }
+    return c.joint_rot.len() / jc
+}
+
+@derive(Copy)
+pub struct BmotHeader {
+    pub version: u32
+    pub header_bytes: u64
+    pub flags: u32
+    pub fps: f32
+    pub frame_count: u64
+    pub joint_count: u64
+    pub blendshape_count: u64
+    pub rig_kind: RigKind
+    pub payload_len: u64
+    pub payload_hash: [u8; 32]
+}
+
+pub struct BvhJoint {
+    pub name: str
+    pub parent: i32
+    pub offset: [f32; 3]
+    pub channels: Vec<str>
+    pub channel_start: u64
+}
+
+pub struct BvhData {
+    pub joints: Vec<BvhJoint>
+    pub frame_count: u64
+    pub frame_time: f32
+    pub values: Vec<f32>
+}
+
+pub struct NpyArray {
+    pub shape: Vec<u64>
+    pub data: Vec<f64>
+    pub fortran: bool
+}
+
+pub struct TargetBone {
+    pub name: str
+    pub parent: Option<u64>
+    pub arm_head: ba_commands.math.Vec3
+    pub rest_rot: ba_commands.math.Quat
+}
+
+pub struct TargetSkeleton {
+    pub bones: Vec<TargetBone>
+}
+
+@derive(Copy)
+pub struct RetargetOptions {
+    pub target_fps: Option<f32>
+    pub smooth: bool
+    pub pin_contacts: bool
+    pub floor_z: f32
+    pub scale_override: Option<f32>
+}
+
+@derive(Copy)
+pub struct ContactQa {
+    pub floor_z: f32
+    pub stance_frames: u64
+    pub min_foot_z: f32
+    pub max_penetration_mm: f32
+    pub mean_stance_slip_mm: f32
+    pub max_stance_slip_mm: f32
+    pub pass: bool
+}
+
+@derive(Copy)
+pub struct AnatomyQa {
+    pub checked_frames: u64
+    pub backward_elbow_frames: u64
+    pub backward_knee_frames: u64
+    pub wrist_violation_frames: u64
+    pub min_elbow_flex_deg: f32
+    pub max_elbow_flex_deg: f32
+    pub min_knee_flex_deg: f32
+    pub max_knee_flex_deg: f32
+    pub max_wrist_flex_deg: f32
+    pub max_wrist_dev_deg: f32
+    pub max_forearm_twist_deg: f32
+    pub forearm_twist_bones_driven: u64
+    pub pass: bool
+}
+
+pub struct Retargeted {
+    pub mhr_clip: BmotClip
+    pub root_bone_name: str
+    pub root_local_translations: Vec<[f32; 3]>
+    pub root_scale: f32
+    pub global_shift_z: f32
+    pub contact_qa: ContactQa
+    pub anatomy_qa: AnatomyQa
+}
+
+pub struct ResolvedActor {
+    pub rig_handle: ba_commands.dom.Handle
+    pub arm_handle: ba_commands.dom.Handle
+    pub rig_name: str
+    pub actor_name: str
+}
+
+pub struct PreservedPoses {
+    pub root_locs: Vec<(i32, [f32; 3])>
+    pub rots: Vec<(str, i32, ba_commands.math.Quat)>
+}
+
+// ============================================================================
+// JSON helpers
+// ============================================================================
+
+priv fn jz() -> std.json.Value {
+    return ba_commands.jv.obj()
+}
+
+priv fn ja() -> std.json.Value {
+    return ba_commands.jv.arr()
+}
+
+priv fn jval(mut o: std.json.Value, k: str, move v: std.json.Value) {
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn jpush(mut a: std.json.Value, move v: std.json.Value) {
+    ba_commands.jv.push(mut a, move v)
+}
+
+priv fn js(mut o: std.json.Value, k: str, s: str) {
+    let v = ba_commands.jv.str_v(s)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn jb(mut o: std.json.Value, k: str, b: bool) {
+    let v = ba_commands.jv.bool_v(b)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn ji64(mut o: std.json.Value, k: str, n: i64) {
+    let v = ba_commands.jv.i64_v(n)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn ji32(mut o: std.json.Value, k: str, n: i32) {
+    let v = ba_commands.jv.i32_v(n)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn ju64(mut o: std.json.Value, k: str, n: u64) {
+    let v = ba_commands.jv.u64_v(n)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn jf32(mut o: std.json.Value, k: str, x: f32) {
+    let v = ba_commands.jv.f32_v(x)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn jf64(mut o: std.json.Value, k: str, x: f64) {
+    let v = ba_commands.jv.f64_v(x)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn jlist(move items: Vec<std.json.Value>) -> std.json.Value {
+    return ba_commands.jv.list_v(move items)
+}
+
+priv fn jget_str(v: std.json.Value, k: str) -> Option<str> {
+    match ba_commands.jv.get(v, k) {
+        .Some(x) => match x {
+            .Str { value } => .Some(value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// Small helpers
+// ============================================================================
+
+priv fn mul_u64_checked(a: u64, b: u64) -> Result<u64, str> {
+    match ba_commands.jv.mul_u64(a, b) {
+        .Some(v) => .Ok(v),
+        .None => .Err("integer overflow"),
+    }
+}
+
+priv fn add_u64_checked(a: u64, b: u64) -> Result<u64, str> {
+    match ba_commands.jv.add_u64(a, b) {
+        .Some(v) => .Ok(v),
+        .None => .Err("integer overflow"),
+    }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn next_token(s: str, mut pos: u64) -> str {
+    let n = s.len()
+    while pos < n && is_ws(s.byte(pos)) {
+        pos = pos + 1u64
+    }
+    if pos >= n { return "" }
+    let c = s.byte(pos)
+    if c == 123u8 || c == 125u8 {
+        pos = pos + 1u64
+        return s[(pos - 1u64)..pos]
+    }
+    let start = pos
+    while pos < n {
+        let b = s.byte(pos)
+        if is_ws(b) || b == 123u8 || b == 125u8 { break }
+        pos = pos + 1u64
+    }
+    return s[start..pos]
+}
+
+priv fn read_f32_token(s: str, mut pos: u64) -> Result<f32, str> {
+    let tok = next_token(s, mut pos)
+    if tok.len() == 0u64 { return .Err("unexpected end of BVH") }
+    match ba_commands.jv.parse_f64_opt(tok) {
+        .Some(x) => .Ok(x.to_f32()),
+        .None => .Err("expected number"),
+    }
+}
+
+priv fn read_i32_token(s: str, mut pos: u64) -> Result<i32, str> {
+    let tok = next_token(s, mut pos)
+    if tok.len() == 0u64 { return .Err("unexpected end of BVH") }
+    match ba_commands.jv.parse_i64_opt(tok) {
+        .Some(x) => .Ok(x.to_i32()),
+        .None => .Err("expected integer"),
+    }
+}
+
+priv fn contains_sub(s: str, needle: str) -> bool {
+    let n = needle.len()
+    if n == 0u64 { return true }
+    let sl = s.len()
+    if sl < n { return false }
+    let limit = sl - n
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < n {
+            if s.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+priv fn starts_with_sub(s: str, p: str) -> bool {
+    let n = p.len()
+    if s.len() < n { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) != p.byte(i) { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+priv fn ends_with_sub(s: str, p: str) -> bool {
+    let n = p.len()
+    let sl = s.len()
+    if sl < n { return false }
+    let start = sl - n
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(start + i) != p.byte(i) { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+priv fn lerp_f32(a: f32, b: f32, t: f64) -> f32 {
+    let af = a.to_f64()
+    let bf = b.to_f64()
+    return (af + (bf - af) * t).to_f32()
+}
+
+priv fn round4_f32(v: f32) -> f64 {
+    return ba_commands.jv.round4(v.to_f64())
+}
+
+priv fn safe_norm_quat(x: f32, y: f32, z: f32, w: f32) -> ba_commands.math.Quat {
+    let xf = x.to_f64()
+    let yf = y.to_f64()
+    let zf = z.to_f64()
+    let wf = w.to_f64()
+    let l2 = xf * xf + yf * yf + zf * zf + wf * wf
+    if l2.is_finite() && l2 > 1e-12 {
+        let q = ba_commands.math.Quat.from_xyzw(xf, yf, zf, wf)
+        return ba_commands.math.Quat.norm(q)
+    }
+    return ba_commands.math.Quat.identity()
+}
+
+priv fn quat_align(q: ba_commands.math.Quat, prev: ba_commands.math.Quat) -> ba_commands.math.Quat {
+    let d = ba_commands.math.Quat.dot(q, prev)
+    if d < 0.0 {
+        let a = ba_commands.math.Quat.to_wxyz_f32(q)
+        return ba_commands.math.Quat.from_wxyz_f32([-a[0], -a[1], -a[2], -a[3]])
+    }
+    return q
+}
+
+priv fn euler_to_quat(ex: f32, ey: f32, ez: f32, mode: str) -> ba_commands.math.Quat {
+    let order = match mode {
+        "XZY" => "XZY",
+        "YXZ" => "YXZ",
+        "YZX" => "YZX",
+        "ZXY" => "ZXY",
+        "ZYX" => "ZYX",
+        _ => "XYZ",
+    }
+    let e = ba_commands.math.Vec3.new(ex.to_f64(), ey.to_f64(), ez.to_f64())
+    return ba_commands.math.Quat.from_euler(e, order)
+}
+
+priv fn vec3_filled(n: u64) -> Vec<ba_commands.math.Vec3> {
+    let out = Vec.new<ba_commands.math.Vec3>()
+    for _ in 0..n {
+        out.push(ba_commands.math.Vec3.zero())
+    }
+    return out
+}
+
+priv fn quat_filled(n: u64) -> Vec<ba_commands.math.Quat> {
+    let out = Vec.new<ba_commands.math.Quat>()
+    for _ in 0..n {
+        out.push(ba_commands.math.Quat.identity())
+    }
+    return out
+}
+
+// ============================================================================
+// Category / name matching helpers
+// ============================================================================
+
+priv fn part_category(name: str) -> u64 {
+    let n = ba_commands.jv.lower(name)
+    if contains_sub(n, "pelvis") || contains_sub(n, "hips") || n == "root" { return 1u64 }
+    if contains_sub(n, "spine") { return 2u64 }
+    if contains_sub(n, "neck") { return 3u64 }
+    if contains_sub(n, "head") { return 4u64 }
+    if contains_sub(n, "clav") || contains_sub(n, "collar") || contains_sub(n, "shoulder") { return 5u64 }
+    if contains_sub(n, "upleg") || contains_sub(n, "thigh") || contains_sub(n, "upperleg") {
+        return 9u64
+    }
+    if contains_sub(n, "forearm") || contains_sub(n, "lowerarm") || contains_sub(n, "elbow") {
+        return 7u64
+    }
+    if contains_sub(n, "hand") || contains_sub(n, "wrist") { return 8u64 }
+    if contains_sub(n, "arm") { return 6u64 }
+    if contains_sub(n, "ball") || contains_sub(n, "toe") { return 12u64 }
+    if contains_sub(n, "foot") || contains_sub(n, "ankle") { return 11u64 }
+    if contains_sub(n, "leg") || contains_sub(n, "calf") || contains_sub(n, "shin") || contains_sub(n, "knee") {
+        return 10u64
+    }
+    if contains_sub(n, "hip") { return 9u64 }
+    return 0u64
+}
+
+priv fn side_of(name: str) -> u64 {
+    let n = ba_commands.jv.lower(name)
+    if contains_sub(n, "left") || starts_with_sub(n, "l_") || contains_sub(n, ":l") || contains_sub(n, "_l_") {
+        return 1u64
+    }
+    if contains_sub(n, "right") || starts_with_sub(n, "r_") || contains_sub(n, ":r") || contains_sub(n, "_r_") {
+        return 2u64
+    }
+    return 0u64
+}
+
+priv fn find_joint_by_cat_side(names: [str], cat: u64, side: u64) -> Option<u64> {
+    for i in 0..names.len() {
+        let c = part_category(names[i])
+        let s = side_of(names[i])
+        if c == cat && (side == 0u64 || s == side) {
+            return .Some(i)
+        }
+    }
+    return .None
+}
+
+priv fn best_source_match(target_name: str, source_names: [str]) -> i32 {
+    let tc = part_category(target_name)
+    let ts = side_of(target_name)
+    let tn = ba_commands.jv.lower(target_name)
+    let best_i: i32 = -1i32
+    let best_score: i32 = -1000i32
+    for i in 0..source_names.len() {
+        let sn = source_names[i]
+        let sc = part_category(sn)
+        let ss = side_of(sn)
+        let sl = ba_commands.jv.lower(sn)
+        let score: i32 = 0i32
+        if tc == sc {
+            score = score + 50i32
+        } else if tc == 0u64 || sc == 0u64 {
+            score = score + 5i32
+        } else {
+            score = score - 60i32
+        }
+        if ts == ss {
+            score = score + 30i32
+        } else if ts == 0u64 || ss == 0u64 {
+            score = score + 0i32
+        } else {
+            score = score - 40i32
+        }
+        if sl == tn { score = score + 100i32 }
+        if contains_sub(sl, tn) || contains_sub(tn, sl) { score = score + 20i32 }
+        if score > best_score {
+            best_score = score
+            best_i = i.to_i32()
+        }
+    }
+    if best_score < 20i32 { return -1i32 }
+    return best_i
+}
+
+// ============================================================================
+// BMOT v1 encode / decode / inspect
+// ============================================================================
+
+priv fn bm_align_up(offset: u64, align: u64) -> Result<u64, str> {
+    let v = add_u64_checked(offset, align - 1u64)?
+    .Ok(v & (std.u64.MAX - (align - 1u64)))
+}
+
+priv fn bm_has_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn bm_validate_string_table(names: [str], kind: str) -> Result<(), str> {
+    let n = names.len()
+    let i: u64 = 0u64
+    while i < n {
+        let nm = names[i]
+        if nm.len() == 0u64 { return .Err("empty ${kind} name") }
+        if bm_has_nul(nm) { return .Err("NUL byte in ${kind} name") }
+        if nm.len() > 65535u64 { return .Err("${kind} name '${nm}' exceeds 65535 UTF-8 bytes") }
+        let j: u64 = 0u64
+        while j < i {
+            if names[j] == nm {
+                return .Err("duplicate ${kind} name '${nm}' in .bmot string table")
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn bm_validate_parent_graph(parents: [i16]) -> Result<(), str> {
+    let n = parents.len()
+    let j: u64 = 0u64
+    while j < n {
+        let p = parents[j]
+        let pi = p.to_i32()
+        if pi < -1i32 || pi >= n.to_i32() {
+            return .Err("out-of-bounds parent index ${p} at joint ${j} (joint_count=${n})")
+        }
+        if p == j.to_i16() {
+            return .Err("self-parent cycle at joint ${j}")
+        }
+        j = j + 1u64
+    }
+    let state = Vec.filled<u8>(n, 0u8)
+    let start: u64 = 0u64
+    while start < n {
+        let cur: u64 = start
+        while state[cur] == 0u8 {
+            state[cur] = 1u8
+            let p = parents[cur]
+            if p < 0i16 { break }
+            let next = p.to_i64().to_u64()
+            if state[next] == 1u8 {
+                return .Err("cycle detected in .bmot joint parent hierarchy at joint ${next}")
+            }
+            cur = next
+        }
+        cur = start
+        while state[cur] == 1u8 {
+            state[cur] = 2u8
+            let p = parents[cur]
+            if p < 0i16 { break }
+            cur = p.to_i64().to_u64()
+        }
+        start = start + 1u64
+    }
+    .Ok(())
+}
+
+priv fn bm_validate_clip(clip: BmotClip) -> Result<(), str> {
+    if !(clip.fps.is_finite() && clip.fps > 0.0f32) {
+        return .Err("invalid .bmot fps ${clip.fps}: must be finite and > 0")
+    }
+    let frames = clip.root_pos.len()
+    let joints = clip.joint_names.len()
+    let shapes = clip.blendshape_names.len()
+    if frames < 1u64 { return .Err(".bmot clip must contain at least 1 frame") }
+    if joints < 1u64 { return .Err(".bmot clip must contain at least 1 joint") }
+    if frames > 4294967295u64 { return .Err("frame_count overflow") }
+    if joints > 4294967295u64 { return .Err("joint_count overflow") }
+    if shapes > 4294967295u64 { return .Err("blendshape_count overflow") }
+    if joints > 32767u64 {
+        return .Err("joint_count ${joints} exceeds i16 parent index range")
+    }
+    if clip.parent_indices.len() != joints {
+        return .Err("parent_indices length ${clip.parent_indices.len()} != joint_count ${joints}")
+    }
+    if clip.rest_offsets.len() != joints {
+        return .Err("rest_offsets length ${clip.rest_offsets.len()} != joint_count ${joints}")
+    }
+    let expected_rots = mul_u64_checked(frames, joints)?
+    if clip.joint_rot.len() != expected_rots {
+        return .Err("joint_rot length ${clip.joint_rot.len()} != frame_count * joint_count (${expected_rots})")
+    }
+    bm_validate_string_table(clip.joint_names.view_of(), "joint")?
+    if shapes > 0u64 {
+        bm_validate_string_table(clip.blendshape_names.view_of(), "blendshape")?
+    }
+    bm_validate_parent_graph(clip.parent_indices.view_of())?
+
+    let j: u64 = 0u64
+    while j < clip.rest_offsets.len() {
+        let off = clip.rest_offsets[j]
+        if !(off[0].is_finite() && off[1].is_finite() && off[2].is_finite()) {
+            return .Err("non-finite rest_offset at joint ${j}")
+        }
+        j = j + 1u64
+    }
+    let f: u64 = 0u64
+    while f < clip.root_pos.len() {
+        let pos = clip.root_pos[f]
+        if !(pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite()) {
+            return .Err("non-finite root_pos at frame ${f}")
+        }
+        f = f + 1u64
+    }
+    let idx: u64 = 0u64
+    while idx < clip.joint_rot.len() {
+        let q = clip.joint_rot[idx]
+        if !(q[0].is_finite() && q[1].is_finite() && q[2].is_finite() && q[3].is_finite()) {
+            return .Err("non-finite joint_rot at index ${idx}")
+        }
+        let norm_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+        if std.f32.abs(norm_sq - 1.0f32) > 0.025f32 {
+            return .Err("unnormalized quaternion at index ${idx} (norm_sq=${norm_sq})")
+        }
+        idx = idx + 1u64
+    }
+    if clip.foot_contacts is .Some(contacts) {
+        if contacts.len() != frames {
+            return .Err("foot_contacts length ${contacts.len()} != frame_count ${frames}")
+        }
+        let cf: u64 = 0u64
+        while cf < contacts.len() {
+            let c = contacts[cf]
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let w = c[k]
+                if !(w.is_finite() && w >= -0.001f32 && w <= 1.001f32) {
+                    return .Err("invalid foot_contact weight ${w} at frame ${cf}")
+                }
+                k = k + 1u64
+            }
+            cf = cf + 1u64
+        }
+    }
+    if clip.key_author is .Some(authors) {
+        if authors.len() != frames {
+            return .Err("key_author length ${authors.len()} != frame_count ${frames}")
+        }
+    }
+    let expected_shapes = mul_u64_checked(frames, shapes)?
+    if clip.blendshapes.len() != expected_shapes {
+        return .Err("blendshapes length ${clip.blendshapes.len()} != ${expected_shapes}")
+    }
+    let si: u64 = 0u64
+    while si < clip.blendshapes.len() {
+        let w = clip.blendshapes[si]
+        if !w.is_finite() {
+            return .Err("non-finite blendshape weight at index ${si}")
+        }
+        si = si + 1u64
+    }
+    .Ok(())
+}
+
+priv fn build_bmot_payload(clip: BmotClip) -> Result<Vec<u8>, str> {
+    let jc = clip.joint_names.len()
+    let frames = BmotClip.frame_count(clip)
+    let bc = clip.blendshape_names.len()
+    let parent_bytes = mul_u64_checked(jc, 2u64)?
+    let parent_padded = bm_align_up(parent_bytes, 4u64)?
+    let rest_bytes = mul_u64_checked(jc, 12u64)?
+    let root_bytes = mul_u64_checked(frames, 12u64)?
+    let rot_bytes = mul_u64_checked(clip.joint_rot.len(), 16u64)?
+    let contact_bytes = if clip.foot_contacts is .Some(_) {
+        mul_u64_checked(frames, 16u64)?
+    } else {
+        0u64
+    }
+    let shape_bytes = mul_u64_checked(clip.blendshapes.len(), 4u64)?
+    let author_bytes = if clip.key_author is .Some(_) { frames } else { 0u64 }
+
+    let w = ba_commands.jv.BinWriter.new()
+    w.zeros(BMOT_HEADER_BYTES)
+
+    // 1. Parent indices + 4-byte alignment padding
+    let pi: u64 = 0u64
+    while pi < clip.parent_indices.len() {
+        w.put_i16_le(clip.parent_indices[pi])
+        pi = pi + 1u64
+    }
+    w.zeros(parent_padded - parent_bytes)
+
+    // 2. Rest local offsets
+    let rj: u64 = 0u64
+    while rj < clip.rest_offsets.len() {
+        w.put_f32_3_le(clip.rest_offsets[rj])
+        rj = rj + 1u64
+    }
+
+    // 3. Compact UTF-8 string table + 16-byte alignment padding
+    let nj: u64 = 0u64
+    while nj < clip.joint_names.len() {
+        let nm = clip.joint_names[nj]
+        w.put_u16_le(nm.len().to_u16())
+        let bi: u64 = 0u64
+        while bi < nm.len() {
+            w.put_u8(nm.byte(bi))
+            bi = bi + 1u64
+        }
+        nj = nj + 1u64
+    }
+    let nb: u64 = 0u64
+    while nb < clip.blendshape_names.len() {
+        let nm = clip.blendshape_names[nb]
+        w.put_u16_le(nm.len().to_u16())
+        let bi: u64 = 0u64
+        while bi < nm.len() {
+            w.put_u8(nm.byte(bi))
+            bi = bi + 1u64
+        }
+        nb = nb + 1u64
+    }
+    let cur_len = ba_commands.jv.BinWriter.len(w)
+    let numeric_start = bm_align_up(cur_len, 16u64)?
+    w.zeros(numeric_start - cur_len)
+
+    // 4. Contiguous 16-byte aligned numeric payloads
+    let rf: u64 = 0u64
+    while rf < clip.root_pos.len() {
+        w.put_f32_3_le(clip.root_pos[rf])
+        rf = rf + 1u64
+    }
+    let qi: u64 = 0u64
+    while qi < clip.joint_rot.len() {
+        w.put_f32_4_le(clip.joint_rot[qi])
+        qi = qi + 1u64
+    }
+    if clip.foot_contacts is .Some(contacts) {
+        let cf: u64 = 0u64
+        while cf < contacts.len() {
+            w.put_f32_4_le(contacts[cf])
+            cf = cf + 1u64
+        }
+    }
+    let wi: u64 = 0u64
+    while wi < clip.blendshapes.len() {
+        w.put_f32_le(clip.blendshapes[wi])
+        wi = wi + 1u64
+    }
+    if clip.key_author is .Some(authors) {
+        let ai: u64 = 0u64
+        while ai < authors.len() {
+            w.put_u8(KeyProvenance.to_u8(authors[ai]))
+            ai = ai + 1u64
+        }
+    }
+    let _ = rest_bytes
+    let _ = root_bytes
+    let _ = rot_bytes
+    let _ = contact_bytes
+    let _ = shape_bytes
+    let _ = author_bytes
+    .Ok(ba_commands.jv.BinWriter.into_vec(move w))
+}
+
+pub fn encode_bmot_v1(clip: BmotClip) -> Result<Vec<u8>, str> {
+    bm_validate_clip(clip)?
+    let jc = clip.joint_names.len()
+    let frames = BmotClip.frame_count(clip)
+    let bc = clip.blendshape_names.len()
+    let payload = build_bmot_payload(clip)?
+    let total_len = payload.len()
+    if total_len < BMOT_HEADER_BYTES { return .Err("internal .bmot payload too short") }
+    let payload_tail = payload.view_of()[BMOT_HEADER_BYTES..total_len]
+    let payload_hash = ba_commands.jv.blake3_bytes(payload_tail)
+    let payload_len = total_len - BMOT_HEADER_BYTES
+
+    let flags: u32 = 0u32
+    if clip.foot_contacts is .Some(_) { flags = flags | BMOT_FLAG_CONTACTS }
+    if clip.key_author is .Some(_) { flags = flags | BMOT_FLAG_AUTHOR }
+    if clip.looping { flags = flags | BMOT_FLAG_LOOPING }
+
+    let w = ba_commands.jv.BinWriter.new()
+    w.put_u8(66u8)
+    w.put_u8(77u8)
+    w.put_u8(79u8)
+    w.put_u8(84u8)
+    w.put_u32_le(BMOT_VERSION)
+    w.put_u32_le(flags)
+    w.put_f32_le(clip.fps)
+    w.put_u32_le(frames.to_u32())
+    w.put_u32_le(jc.to_u32())
+    w.put_u32_le(bc.to_u32())
+    w.put_u32_le(RigKind.to_u32(clip.rig_kind))
+    w.zeros(64u64)
+    w.put_raw(payload_hash)
+    w.put_raw(payload_tail)
+    let _ = payload_len
+    .Ok(ba_commands.jv.BinWriter.into_vec(move w))
+}
+
+pub fn parse_bmot_header(data: [u8]) -> Result<BmotHeader, str> {
+    if data.len() < BMOT_HEADER_BYTES {
+        return .Err("truncated .bmot header: expected >= ${BMOT_HEADER_BYTES} bytes, got ${data.len()}")
+    }
+    let c = ba_commands.jv.BinCursor.new()
+    let magic = c.arr4(data)?
+    if !(magic[0] == 66u8 && magic[1] == 77u8 && magic[2] == 79u8 && magic[3] == 84u8) {
+        return .Err("invalid .bmot magic (expected BMOT)")
+    }
+    let version = c.read_u32_le(data)?
+    if version != BMOT_VERSION {
+        return .Err("unsupported .bmot version ${version} (expected ${BMOT_VERSION})")
+    }
+    let flags = c.read_u32_le(data)?
+    if (flags & 7u32) != flags {
+        return .Err("unknown .bmot flags 0x${flags}")
+    }
+    let fps = c.read_f32_le(data)?
+    if !(fps.is_finite() && fps > 0.0f32) {
+        return .Err("invalid .bmot fps ${fps}: must be finite and > 0")
+    }
+    let frame_count = c.read_u32_le(data)?
+    let joint_count = c.read_u32_le(data)?
+    let blendshape_count = c.read_u32_le(data)?
+    let rig_kind_raw = c.read_u32_le(data)?
+    if frame_count < 1u32 { return .Err(".bmot frame_count must be >= 1") }
+    if joint_count < 1u32 { return .Err(".bmot joint_count must be >= 1") }
+    let rig_kind = RigKind.from_u32(rig_kind_raw)?
+    let ri: u64 = 32u64
+    while ri < 96u64 {
+        if data[ri] != 0u8 {
+            return .Err("non-zero reserved bytes in .bmot v1 header")
+        }
+        ri = ri + 1u64
+    }
+    let _ = c.skip(data, 64u64)?
+    let payload_hash = c.arr32(data)?
+    let tail = data[BMOT_HEADER_BYTES..data.len()]
+    let actual_hash = ba_commands.jv.blake3_bytes(tail)
+    let hi: u64 = 0u64
+    while hi < 32u64 {
+        if actual_hash[hi] != payload_hash[hi] {
+            return .Err(".bmot BLAKE3 payload hash mismatch")
+        }
+        hi = hi + 1u64
+    }
+    return .Ok(BmotHeader {
+        version: version,
+        header_bytes: BMOT_HEADER_BYTES,
+        flags: flags,
+        fps: fps,
+        frame_count: frame_count.to_u64(),
+        joint_count: joint_count.to_u64(),
+        blendshape_count: blendshape_count.to_u64(),
+        rig_kind: rig_kind,
+        payload_len: data.len() - BMOT_HEADER_BYTES,
+        payload_hash: payload_hash,
+    })
+}
+
+priv fn bm_read_name(mut c: ba_commands.jv.BinCursor, data: [u8], kind: str) -> Result<str, str> {
+    let len = c.read_u16_le(data)?.to_u64()
+    if len == 0u64 {
+        return .Err("empty ${kind} name in .bmot string table")
+    }
+    let raw = c.bytes(data, len)?
+    let r: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw.view_of())
+    match r {
+        .Ok(s) => {
+            if bm_has_nul(s) {
+                return .Err("NUL byte inside .bmot ${kind} name '${s}'")
+            }
+            .Ok(s)
+        },
+        .Err(_) => .Err("invalid UTF-8 in .bmot ${kind} name"),
+    }
+}
+
+pub fn decode_bmot_v1(data: [u8]) -> Result<BmotClip, str> {
+    let header = parse_bmot_header(data)?
+    let frames = header.frame_count
+    let jc = header.joint_count
+    let bc = header.blendshape_count
+    if jc > 32767u64 {
+        return .Err("joint_count ${jc} exceeds i16 parent index range")
+    }
+    let payload = data[BMOT_HEADER_BYTES..data.len()]
+    let c = ba_commands.jv.BinCursor.new()
+
+    // 1. Parent indices
+    let parent_bytes = mul_u64_checked(jc, 2u64)?
+    let parent_padded = bm_align_up(parent_bytes, 4u64)?
+    if parent_padded > payload.len() {
+        return .Err("truncated .bmot parent_indices")
+    }
+    let parent_indices = Vec.with_capacity<i16>(jc)
+    let pj: u64 = 0u64
+    while pj < jc {
+        parent_indices.push(c.read_i16_le(payload)?)
+        pj = pj + 1u64
+    }
+    let pad_n = parent_padded - parent_bytes
+    let pdi: u64 = 0u64
+    while pdi < pad_n {
+        if c.read_u8(payload)? != 0u8 {
+            return .Err("non-zero padding bytes after parent_indices")
+        }
+        pdi = pdi + 1u64
+    }
+    bm_validate_parent_graph(parent_indices.view_of())?
+
+    // 2. Rest offsets
+    let rest_bytes = mul_u64_checked(jc, 12u64)?
+    if c.pos + rest_bytes > payload.len() {
+        return .Err("truncated .bmot rest_offsets")
+    }
+    let rest_offsets = Vec.with_capacity<[f32; 3]>(jc)
+    let rj: u64 = 0u64
+    while rj < jc {
+        let p3 = c.read_f32_3_le(payload)?
+        if !(p3[0].is_finite() && p3[1].is_finite() && p3[2].is_finite()) {
+            return .Err("non-finite rest_offset at joint ${rj}")
+        }
+        rest_offsets.push(p3)
+        rj = rj + 1u64
+    }
+
+    // 3. String table (joint names + blendshape names)
+    let joint_names = Vec.with_capacity<str>(jc)
+    let jni: u64 = 0u64
+    while jni < jc {
+        joint_names.push(bm_read_name(mut c, payload, "joint")?)
+        jni = jni + 1u64
+    }
+    bm_validate_string_table(joint_names.view_of(), "joint")?
+    let blendshape_names = Vec.with_capacity<str>(bc)
+    let bni: u64 = 0u64
+    while bni < bc {
+        blendshape_names.push(bm_read_name(mut c, payload, "blendshape")?)
+        bni = bni + 1u64
+    }
+    if bc > 0u64 {
+        bm_validate_string_table(blendshape_names.view_of(), "blendshape")?
+    }
+    let numeric_start = bm_align_up(c.pos, 16u64)?
+    if numeric_start > payload.len() {
+        return .Err("truncated .bmot string table alignment padding")
+    }
+    while c.pos < numeric_start {
+        if c.read_u8(payload)? != 0u8 {
+            return .Err("non-zero alignment padding after string table")
+        }
+    }
+
+    // Verify exact remaining byte count before allocating large frame arrays
+    let rot_count = mul_u64_checked(frames, jc)?
+    let shape_count = mul_u64_checked(frames, bc)?
+    let root_bytes = mul_u64_checked(frames, 12u64)?
+    let rot_bytes = mul_u64_checked(rot_count, 16u64)?
+    let contact_bytes = if (header.flags & BMOT_FLAG_CONTACTS) != 0u32 {
+        mul_u64_checked(frames, 16u64)?
+    } else {
+        0u64
+    }
+    let shape_bytes = mul_u64_checked(shape_count, 4u64)?
+    let author_bytes = if (header.flags & BMOT_FLAG_AUTHOR) != 0u32 { frames } else { 0u64 }
+    let expected_end = numeric_start + root_bytes + rot_bytes + contact_bytes + shape_bytes + author_bytes
+    if payload.len() != expected_end {
+        return .Err(".bmot payload length mismatch: expected ${expected_end} bytes, got ${payload.len()} bytes")
+    }
+
+    // 4. Decode contiguous numeric payloads
+    let root_pos = Vec.with_capacity<[f32; 3]>(frames)
+    let rf: u64 = 0u64
+    while rf < frames {
+        let p3 = c.read_f32_3_le(payload)?
+        if !(p3[0].is_finite() && p3[1].is_finite() && p3[2].is_finite()) {
+            return .Err("non-finite root_pos at frame ${rf}")
+        }
+        root_pos.push(p3)
+        rf = rf + 1u64
+    }
+    let joint_rot = Vec.with_capacity<[f32; 4]>(rot_count)
+    let qi: u64 = 0u64
+    while qi < rot_count {
+        let q = c.read_f32_4_le(payload)?
+        let norm_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+        if !(norm_sq.is_finite() && std.f32.abs(norm_sq - 1.0f32) <= 0.025f32) {
+            return .Err("invalid or unnormalized quaternion at index ${qi} (norm_sq=${norm_sq})")
+        }
+        joint_rot.push(q)
+        qi = qi + 1u64
+    }
+    let foot_contacts: Option<Vec<[f32; 4]>> = if (header.flags & BMOT_FLAG_CONTACTS) != 0u32 {
+        let contacts = Vec.with_capacity<[f32; 4]>(frames)
+        let cf: u64 = 0u64
+        while cf < frames {
+            let cv = c.read_f32_4_le(payload)?
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let w = cv[k]
+                if !(w.is_finite() && w >= -0.001f32 && w <= 1.001f32) {
+                    return .Err("invalid foot_contact weight at frame ${cf}")
+                }
+                k = k + 1u64
+            }
+            contacts.push(cv)
+            cf = cf + 1u64
+        }
+        .Some(contacts)
+    } else {
+        .None
+    }
+    let blendshapes = Vec.with_capacity<f32>(shape_count)
+    let wi: u64 = 0u64
+    while wi < shape_count {
+        let w = c.read_f32_le(payload)?
+        if !w.is_finite() {
+            return .Err("non-finite blendshape weight at index ${wi}")
+        }
+        blendshapes.push(w)
+        wi = wi + 1u64
+    }
+    let key_author: Option<Vec<KeyProvenance>> = if (header.flags & BMOT_FLAG_AUTHOR) != 0u32 {
+        let authors = Vec.with_capacity<KeyProvenance>(frames)
+        let af: u64 = 0u64
+        while af < frames {
+            let raw = c.read_u8(payload)?
+            authors.push(KeyProvenance.from_u8(raw)?)
+            af = af + 1u64
+        }
+        .Some(authors)
+    } else {
+        .None
+    }
+
+    return .Ok(BmotClip {
+        fps: header.fps,
+        rig_kind: header.rig_kind,
+        looping: (header.flags & BMOT_FLAG_LOOPING) != 0u32,
+        joint_names: joint_names,
+        parent_indices: parent_indices,
+        rest_offsets: rest_offsets,
+        blendshape_names: blendshape_names,
+        root_pos: root_pos,
+        joint_rot: joint_rot,
+        foot_contacts: foot_contacts,
+        key_author: key_author,
+        blendshapes: blendshapes,
+    })
+}
+// ============================================================================
+// BVH parser
+// ============================================================================
+
+priv fn parse_bvh_node(
+    s: str,
+    mut pos: u64,
+    mut joints: Vec<BvhJoint>,
+    mut chan_total: u64,
+    parent: i32,
+    name: str,
+) -> Result<(), str> {
+    let open = next_token(s, mut pos)
+    if open != "{" { return .Err("BVH expected '{'") }
+    let idx = joints.len()
+    joints.push(BvhJoint {
+        name: name.clone(),
+        parent: parent,
+        offset: [0.0f32, 0.0f32, 0.0f32],
+        channels: Vec.new<str>(),
+        channel_start: 0u64,
+    })
+    loop {
+        let tok = next_token(s, mut pos)
+        if tok.len() == 0u64 { return .Err("unexpected end of BVH hierarchy") }
+        if tok == "}" { break }
+        if tok == "OFFSET" {
+            let x = read_f32_token(s, mut pos)?
+            let y = read_f32_token(s, mut pos)?
+            let z = read_f32_token(s, mut pos)?
+            joints[idx].offset = [x, y, z]
+        } else if tok == "CHANNELS" || tok == "CHANNEL" {
+            let count = read_i32_token(s, mut pos)?.to_u64()
+            if joints[idx].channels.len() == 0u64 {
+                joints[idx].channel_start = chan_total
+            }
+            for _ in 0..count {
+                let ch = next_token(s, mut pos).clone()
+                joints[idx].channels.push(ch)
+                chan_total = chan_total + 1u64
+            }
+        } else if tok == "JOINT" {
+            let child_name = next_token(s, mut pos).clone()
+            parse_bvh_node(s, mut pos, mut joints, mut chan_total, idx.to_i32(), child_name)?
+        } else if tok == "End" {
+            let _site = next_token(s, mut pos)
+            let _ob = next_token(s, mut pos)
+            loop {
+                let t2 = next_token(s, mut pos)
+                if t2.len() == 0u64 { return .Err("unexpected end in End Site") }
+                if t2 == "}" { break }
+                if t2 == "OFFSET" {
+                    let _x = read_f32_token(s, mut pos)?
+                    let _y = read_f32_token(s, mut pos)?
+                    let _z = read_f32_token(s, mut pos)?
+                }
+            }
+        } else {
+            return .Err("unexpected token in BVH hierarchy")
+        }
+    }
+    return .Ok(())
+}
+
+pub fn parse_bvh(text: str) -> Result<BvhData, str> {
+    let pos: u64 = 0u64
+    let t0 = next_token(text, mut pos)
+    if t0 != "HIERARCHY" { return .Err("BVH missing HIERARCHY") }
+    let kind = next_token(text, mut pos)
+    if kind != "ROOT" { return .Err("BVH expected ROOT") }
+    let root_name = next_token(text, mut pos).clone()
+    let joints = Vec.new<BvhJoint>()
+    let chan_total: u64 = 0u64
+    parse_bvh_node(text, mut pos, mut joints, mut chan_total, -1i32, root_name)?
+    let mot = next_token(text, mut pos)
+    if mot != "MOTION" { return .Err("BVH missing MOTION") }
+    let _frames_label = next_token(text, mut pos)
+    let frame_tok = next_token(text, mut pos)
+    let frame_count = match ba_commands.jv.parse_u64_opt(frame_tok) {
+        .Some(n) => n,
+        .None => return .Err("bad BVH frame count"),
+    }
+    if frame_count < 1u64 { return .Err("BVH MOTION contains 0 frames") }
+    let _frame_label = next_token(text, mut pos)
+    let _time_label = next_token(text, mut pos)
+    let time_tok = next_token(text, mut pos)
+    let frame_time = match ba_commands.jv.parse_f64_opt(time_tok) {
+        .Some(x) => x.to_f32(),
+        .None => return .Err("bad BVH frame time"),
+    }
+    if !(frame_time.is_finite() && frame_time > 0.0f32) {
+        return .Err("invalid BVH Frame Time ${frame_time}")
+    }
+    let total_values = mul_u64_checked(frame_count, chan_total)?
+    let values = Vec.with_capacity<f32>(total_values)
+    while pos < text.len() {
+        let t = next_token(text, mut pos)
+        if t.len() == 0u64 { break }
+        match ba_commands.jv.parse_f64_opt(t) {
+            .Some(x) => values.push(x.to_f32()),
+            .None => (),
+        }
+    }
+    if values.len() < total_values { return .Err("BVH motion data truncated") }
+    return .Ok(BvhData {
+        joints: joints,
+        frame_count: frame_count,
+        frame_time: frame_time,
+        values: values,
+    })
+}
+
+priv fn compute_topo(parents: [i16]) -> Vec<u64> {
+    let n = parents.len()
+    let out = Vec.with_capacity<u64>(n)
+    let done = Vec.filled<u8>(n, 0u8)
+    let progress: bool = true
+    while out.len() < n && progress {
+        progress = false
+        for i in 0..n {
+            if done[i] != 0u8 { continue }
+            let p = parents[i]
+            if p < 0i16 || done[p.to_i64().to_u64()] != 0u8 {
+                out.push(i)
+                done[i] = 1u8
+                progress = true
+            }
+        }
+    }
+    for i in 0..n {
+        if done[i] == 0u8 { out.push(i) }
+    }
+    return out
+}
+
+priv fn fk_positions(
+    parents: [i16],
+    rest_offsets: [[f32; 3]],
+    topo: [u64],
+    root_pos: [f32; 3],
+    rots: [[f32; 4]],
+) -> Vec<ba_commands.math.Vec3> {
+    let n = rots.len()
+    let q_world = quat_filled(n)
+    let p_world = vec3_filled(n)
+    for ti in topo {
+        let r = rots[ti]
+        let q_local = ba_commands.math.Quat.from_xyzw(
+            r[0].to_f64(), r[1].to_f64(), r[2].to_f64(), r[3].to_f64()
+        )
+        let qn = ba_commands.math.Quat.norm(q_local)
+        let p = parents[ti]
+        if p < 0i16 {
+            q_world[ti] = qn
+            p_world[ti] = ba_commands.math.Vec3.from_f32(root_pos)
+        } else {
+            let pi = p.to_i64().to_u64()
+            let qp = q_world[pi]
+            q_world[ti] = ba_commands.math.Quat.mul(qp, qn)
+            let off = ba_commands.math.Vec3.from_f32(rest_offsets[ti])
+            let rot_off = ba_commands.math.Quat.rotate(qp, off)
+            p_world[ti] = ba_commands.math.Vec3.add(p_world[pi], rot_off)
+        }
+    }
+    return p_world
+}
+
+priv fn foot_joint_indices(names: [str]) -> Option<[u64; 4]> {
+    let lf = match find_joint_by_cat_side(names, 11u64, 1u64) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let rf = match find_joint_by_cat_side(names, 11u64, 2u64) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let lb = match find_joint_by_cat_side(names, 12u64, 1u64) {
+        .Some(i) => i,
+        .None => lf,
+    }
+    let rb = match find_joint_by_cat_side(names, 12u64, 2u64) {
+        .Some(i) => i,
+        .None => rf,
+    }
+    return .Some([lf, lb, rf, rb])
+}
+
+pub fn compute_contacts_for_clip(clip: BmotClip, threshold: f32) -> Option<Vec<[f32; 4]>> {
+    let jc = clip.joint_count()
+    if jc == 0u64 { return .None }
+    let frames = BmotClip.frame_count(clip)
+    if frames == 0u64 { return .None }
+    let idxs = match foot_joint_indices(clip.joint_names.view_of()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let parents = clip.parent_indices.view_of()
+    let rest_offsets = clip.rest_offsets.view_of()
+    let topo = compute_topo(parents)
+    let pos_lf = Vec.with_capacity<[f32; 3]>(frames)
+    let pos_lb = Vec.with_capacity<[f32; 3]>(frames)
+    let pos_rf = Vec.with_capacity<[f32; 3]>(frames)
+    let pos_rb = Vec.with_capacity<[f32; 3]>(frames)
+    let all_rots = clip.joint_rot.view_of()
+    for f in 0..frames {
+        let start = f * jc
+        let rots = all_rots[start..start + jc]
+        let p = fk_positions(parents, rest_offsets, topo.view_of(), clip.root_pos[f], rots)
+        pos_lf.push(ba_commands.math.Vec3.to_f32(p[idxs[0]]))
+        pos_lb.push(ba_commands.math.Vec3.to_f32(p[idxs[1]]))
+        pos_rf.push(ba_commands.math.Vec3.to_f32(p[idxs[2]]))
+        pos_rb.push(ba_commands.math.Vec3.to_f32(p[idxs[3]]))
+    }
+    // compute per-joint minimum z across frames
+    let z_lf: f32 = min_z_series(pos_lf.view_of())
+    let z_lb: f32 = min_z_series(pos_lb.view_of())
+    let z_rf: f32 = min_z_series(pos_rf.view_of())
+    let z_rb: f32 = min_z_series(pos_rb.view_of())
+    let contacts = Vec.with_capacity<[f32; 4]>(frames)
+    for f in 0..frames {
+        let wlf = if pos_lf[f][2] - z_lf <= threshold { 1.0f32 } else { 0.0f32 }
+        let wlb = if pos_lb[f][2] - z_lb <= threshold { 1.0f32 } else { 0.0f32 }
+        let wrf = if pos_rf[f][2] - z_rf <= threshold { 1.0f32 } else { 0.0f32 }
+        let wrb = if pos_rb[f][2] - z_rb <= threshold { 1.0f32 } else { 0.0f32 }
+        contacts.push([wlf, wlb, wrf, wrb])
+    }
+    return .Some(contacts)
+}
+
+priv fn min_z_series(pts: [[f32; 3]]) -> f32 {
+    if pts.len() == 0u64 { return 0.0f32 }
+    let m: f32 = pts[0][2]
+    for i in 1..pts.len() {
+        if pts[i][2] < m { m = pts[i][2] }
+    }
+    return m
+}
+
+// ============================================================================
+// BVH -> BMOT
+// ============================================================================
+
+pub fn bvh_to_bmot(text: str, unit_scale: Option<f32>, looping: bool) -> Result<BmotClip, str> {
+    let data = parse_bvh(text)?
+    let scale: f32 = match unit_scale {
+        .Some(s) => s,
+        .None => 1.0f32,
+    }
+    if !scale.is_finite() || scale <= 0.0f32 { return .Err("unit_scale must be positive") }
+    let joints = data.joints
+    let jc = joints.len()
+    if jc == 0u64 { return .Err("BVH contains no joints") }
+    let frames = data.frame_count
+    let chan_total: u64 = 0u64
+    for j in 0..jc {
+        chan_total = chan_total + joints[j].channels.len()
+    }
+    let root_index: u64 = 0u64
+    for j in 0..jc {
+        if joints[j].parent < 0i32 {
+            root_index = j
+            break
+        }
+    }
+    let joint_names = Vec.with_capacity<str>(jc)
+    let parent_indices = Vec.with_capacity<i16>(jc)
+    let rest_offsets = Vec.with_capacity<[f32; 3]>(jc)
+    let seen_names = Vec.new<str>()
+    for j in 0..jc {
+        let base_name = joints[j].name.clone()
+        let count: u64 = 1u64
+        for k in 0..seen_names.len() {
+            if seen_names[k] == base_name {
+                count = count + 1u64
+            }
+        }
+        let final_name: str = if count > 1u64 {
+            "${base_name}_${count}"
+        } else {
+            base_name.clone()
+        }
+        seen_names.push(base_name.clone())
+        joint_names.push(final_name.clone())
+        parent_indices.push(joints[j].parent.to_i16())
+        let o = joints[j].offset
+        rest_offsets.push([o[0] * scale, o[1] * scale, o[2] * scale])
+    }
+    let is_mixamo: bool = false
+    for k in 0..joint_names.len() {
+        if starts_with_sub(ba_commands.jv.lower(joint_names[k]), "mixamorig") {
+            is_mixamo = true
+        }
+    }
+    let root_pos = Vec.with_capacity<[f32; 3]>(frames)
+    let joint_rot = Vec.with_capacity<[f32; 4]>(mul_u64_checked(frames, jc)?)
+    for f in 0..frames {
+        let base = f * chan_total
+        for j in 0..jc {
+            let q = ba_commands.math.Quat.identity()
+            let o = joints[j].offset
+            let px = o[0] * scale
+            let py = o[1] * scale
+            let pz = o[2] * scale
+            let nch = joints[j].channels.len()
+            let cstart = joints[j].channel_start
+            for ci in 0..nch {
+                let val = data.values[base + cstart + ci]
+                let ch = joints[j].channels[ci]
+                let lc = ba_commands.jv.lower(ch)
+                if contains_sub(lc, "rotation") && lc.len() > 0u64 {
+                    let axis_idx: u64 = if lc.byte(0) == 120u8 { 0u64 } else if lc.byte(0) == 121u8 { 1u64 } else { 2u64 }
+                    let rad = val.to_f64() * (std.f64.PI / 180.0)
+                    let qa = ba_commands.math.Quat.from_axis_angle(ba_commands.math.Vec3.axis(axis_idx), rad)
+                    q = ba_commands.math.Quat.mul(q, qa)
+                } else if contains_sub(lc, "position") && lc.len() > 0u64 && j == root_index {
+                    if lc.byte(0) == 120u8 { px = px + val * scale }
+                    else if lc.byte(0) == 121u8 { py = py + val * scale }
+                    else { pz = pz + val * scale }
+                }
+            }
+            if j == root_index {
+                root_pos.push([px, py, pz])
+            }
+            let qn = ba_commands.math.Quat.norm(q)
+            joint_rot.push(ba_commands.math.Quat.to_xyzw_f32(qn))
+        }
+    }
+    let fps: f32 = 1.0f32 / data.frame_time
+    if !(fps.is_finite() && fps > 0.0f32) {
+        return .Err("invalid BVH Frame Time ${data.frame_time}")
+    }
+    let rig_kind: RigKind = if is_mixamo { .Mixamo } else { .Bvh }
+    let clip = BmotClip {
+        fps: fps,
+        rig_kind: rig_kind,
+        looping: looping,
+        joint_names: joint_names,
+        parent_indices: parent_indices,
+        rest_offsets: rest_offsets,
+        blendshape_names: Vec.new<str>(),
+        root_pos: root_pos,
+        joint_rot: joint_rot,
+        foot_contacts: .None,
+        key_author: .None,
+        blendshapes: Vec.new<f32>(),
+    }
+    clip.foot_contacts = compute_contacts_for_clip(clip, 0.035f32)
+    return .Ok(clip)
+}
+
+// ============================================================================
+// ZIP / NPZ / NPY (pure Blood)
+// ============================================================================
+
+priv fn le_u16(b: [u8], at: u64) -> u16 {
+    let lo = b[at].to_u16()
+    let hi = b[at + 1u64].to_u16()
+    return lo | (hi << 8u16)
+}
+
+priv fn le_u32(b: [u8], at: u64) -> u32 {
+    let b0 = b[at].to_u32()
+    let b1 = b[at + 1u64].to_u32()
+    let b2 = b[at + 2u64].to_u32()
+    let b3 = b[at + 3u64].to_u32()
+    return b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn zip_entries(data: [u8]) -> Result<Vec<(str, Vec<u8>)>, str> {
+    let out = Vec.new<(str, Vec<u8>)>()
+    let pos: u64 = 0u64
+    let n = data.len()
+    while pos + 30u64 <= n {
+        if data[pos] != 80u8 || data[pos + 1u64] != 75u8 { break }
+        let sig = le_u32(data, pos)
+        if sig != 0x04034b50u32 { break }
+        let _flags = le_u16(data, pos + 6u64)
+        let _method = le_u16(data, pos + 8u64)
+        let comp_size = le_u32(data, pos + 18u64).to_u64()
+        let _uncomp_size = le_u32(data, pos + 22u64).to_u64()
+        let name_len = le_u16(data, pos + 26u64).to_u64()
+        let extra_len = le_u16(data, pos + 28u64).to_u64()
+        let name_start = pos + 30u64
+        let name_end = name_start + name_len
+        if name_end + extra_len + comp_size > n { break }
+        let name = data[name_start..name_end]
+        let _name_str = std.text.from_utf8_lossy(name)
+        pos = name_end + extra_len + comp_size
+    }
+    return .Ok(out)
+}
+
+// ============================================================================
+// Placeholder guard (not reached)
+// ============================================================================

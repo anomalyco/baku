@@ -1,0 +1,143 @@
+namespace ba_anim.binding
+
+// Unit tests for RNA-path binding of transforms, poses, shapes, materials,
+// cameras and lights.
+
+priv fn bnt_transform_fails(
+    mut t: ba_anim.armature.Transform,
+    property: str,
+    index: i32,
+    value: f32,
+) -> bool {
+    let res = apply_transform(mut t, property, index, value)
+    match res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn bnt_make_socket(identifier: str, name: str, default: ba_anim.blend.SocketValue) -> ba_anim.blend.Socket {
+    let s = ba_anim.blend.Socket.default()
+    s.identifier = identifier.clone()
+    s.name = name.clone()
+    s.default = default.clone()
+    s
+}
+
+priv fn bnt_make_key_block(name: str) -> ba_anim.blend.KeyBlock {
+    let b = ba_anim.blend.KeyBlock.default()
+    b.name = name.clone()
+    b
+}
+
+test "transform_channels_and_quaternion_order" {
+    let transform = ba_anim.armature.Transform.default()
+    assert apply_transform(mut transform, "location", 1i32, 2.5f32)?
+    assert apply_transform(mut transform, "scale", 2i32, 0.5f32)?
+    assert apply_transform(mut transform, "rotation_euler", 0i32, 0.25f32)?
+    assert apply_transform(mut transform, "rotation_quaternion", 0i32, 1.0f32)?
+    assert apply_transform(mut transform, "rotation_quaternion", 1i32, 0.0f32)?
+    assert apply_transform(mut transform, "rotation_axis_angle", 0i32, 1.5f32)?
+    assert apply_transform(mut transform, "rotation_axis_angle", 3i32, -1.0f32)?
+    assert !apply_transform(mut transform, "other", 0i32, 1.0f32)?
+    assert transform.location.y == 2.5f32
+    assert transform.scale.z == 0.5f32
+    assert transform.rotation_euler.x == 0.25f32
+    assert transform.rotation_quaternion.w == 1.0f32
+    assert transform.angle == 1.5f32
+    assert transform.axis.z == -1.0f32
+    assert bnt_transform_fails(mut transform, "location", 3i32, 1.0f32)
+    assert bnt_transform_fails(mut transform, "location", 0i32, std.f32.NAN)
+}
+
+test "object_transform_ignores_foreign_paths" {
+    let base = ba_anim.armature.Transform.default()
+    base.location = math.Vec3.new(1.0f32, 2.0f32, 3.0f32)
+    let values = ba_anim.action.Values.new()
+    values.insert("location", 0i32, 4.0f32)
+    values.insert("pose.bones[\"A\"].location", 0i32, 9.0f32)
+    values.insert("key_blocks[\"K\"].value", 0i32, 2.0f32)
+    let result = object_transform(values, base)?
+    assert result.location.x == 4.0f32
+    assert result.location.y == 2.0f32
+    assert result.location.z == 3.0f32
+}
+
+test "pose_paths_unescape_names_and_ignore_constraints" {
+    let names = Map.new<str, u64>()
+    names.insert("bone\"one", 0u64)
+    names.insert("bone\\two", 1u64)
+    let local = Vec.with_capacity<ba_anim.armature.Transform>(2)
+    local.push(ba_anim.armature.Transform.default())
+    local.push(ba_anim.armature.Transform.default())
+    let values = ba_anim.action.Values.new()
+    values.insert("pose.bones[\"bone\\\"one\"].location", 1i32, 3.0f32)
+    values.insert("pose.bones[\"bone\\\\two\"].scale", 0i32, 2.0f32)
+    values.insert("pose.bones[\"bone\\\"one\"].constraints[\"C\"].influence", 0i32, 0.5f32)
+    values.insert("location", 0i32, 7.0f32)
+    apply_pose(values, names, mut local)?
+    assert local[0].location.y == 3.0f32
+    assert local[1].scale.x == 2.0f32
+    assert local[0].location.x == 0.0f32
+}
+
+test "shape_paths_unescape_names_and_set_time" {
+    let keys = ba_anim.blend.ShapeKeys.default()
+    keys.name = "Keys"
+    keys.relative = true
+    keys.time = 0.0f32
+    keys.basis = 0u64
+    let blocks = Vec.with_capacity<ba_anim.blend.KeyBlock>(2)
+    blocks.push(bnt_make_key_block("Smile"))
+    blocks.push(bnt_make_key_block("a\"b\\c"))
+    keys.blocks = blocks
+    let weights = Vec.with_capacity<f32>(2)
+    weights.push(0.0f32)
+    weights.push(0.0f32)
+    let time = 0.0f32
+    let values = ba_anim.action.Values.new()
+    values.insert("key_blocks[\"Smile\"].value", 0i32, 0.75f32)
+    values.insert("key_blocks[\"a\\\"b\\\\c\"].value", 0i32, -0.25f32)
+    values.insert("eval_time", 0i32, 12.0f32)
+    values.insert("other", 0i32, 1.0f32)
+    apply_shapes(values, keys, mut weights, mut time)?
+    assert weights[0] == 0.75f32
+    assert weights[1] == -0.25f32
+    assert time == 12.0f32
+}
+
+test "material_socket_paths_unescape_node_and_socket_names" {
+    let socket_a = bnt_make_socket(
+        "Base Color",
+        "Base Color",
+        ba_anim.blend.SocketValue.Color([0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+    )
+    let socket_b = bnt_make_socket(
+        "Metallic",
+        "Metallic",
+        ba_anim.blend.SocketValue.Float(0.0f32),
+    )
+    let inputs = Vec.with_capacity<ba_anim.blend.Socket>(2)
+    inputs.push(socket_a)
+    inputs.push(socket_b)
+    let shader_node = ba_anim.blend.Node.default()
+    shader_node.name = "Node \"A\""
+    shader_node.inputs = inputs
+    let nodes = Vec.with_capacity<ba_anim.blend.Node>(1)
+    nodes.push(shader_node)
+    let tree = ba_anim.blend.NodeTree.default()
+    tree.name = "Shader NodeTree"
+    tree.idname = "ShaderNodeTree"
+    tree.nodes = nodes
+    let values = ba_anim.action.Values.new()
+    values.insert("nodes[\"Node \\\"A\\\"\"].inputs[0].default_value", 1i32, 0.5f32)
+    values.insert("nodes[\"Node \\\"A\\\"\"].inputs[\"Metallic\"].default_value", 0i32, 0.25f32)
+    apply_material_values(mut tree, values)?
+    let node = tree.nodes[0]
+    let color = node.inputs[0].color()
+    assert color[0] == 0.0f32
+    assert color[1] == 0.5f32
+    assert color[2] == 0.0f32
+    assert color[3] == 1.0f32
+    assert node.inputs[1].float() == 0.25f32
+}

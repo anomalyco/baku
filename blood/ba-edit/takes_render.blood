@@ -1,0 +1,531 @@
+namespace ba_edit
+
+// Render delivery locks and registration. A degraded delivery must not
+// re-enter the edit via a subsequent sync; missing or unrelated projects
+// never change the success of a render.
+
+priv struct tkr_Target {
+    project: Project
+    shot: str
+    name: str
+    dir: str
+}
+
+priv fn tkr_is_file(path: str) -> bool needs { ba_edit.EditOs } {
+    let r: Result<FileId, Error> = try ba_edit.os_stat(path)
+    match r {
+        .Ok(id) => id.is_file,
+        .Err(_) => false
+    }
+}
+
+priv fn tkr_exists(path: str) -> bool needs { std.sys.Fs } fails { ba_edit.Error } {
+    let r: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail ba_edit.io_err(e)
+    }
+}
+
+priv fn tkr_is_readonly(path: str) -> bool needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    let meta = match st {
+        .Ok(v) => v,
+        .Err(e) => fail ba_edit.io_err(e)
+    }
+    if !ba_edit.os_is_unix() && meta.mode == 0u16 {
+        return false
+    }
+    (meta.mode & 0o222u16) == 0u16
+}
+
+priv fn tkr_stored_head(p: Project) -> Summary needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let doc_path = ba_edit.path_join(p.root.clone(), "project.json")
+    let data = p.read_local(doc_path, std.u64.MAX)?
+    let doc = ba_edit.j_parse_bytes(data.view_of())?
+    if ba_edit.j_remove(mut doc, "canonical_lock") is .Some(policy) {
+        if policy.as_bool() is .None {
+            fail ba_edit.err("canonical_lock must be boolean")
+        }
+    }
+    Summary.from_json(doc)?
+}
+
+priv fn tkr_has_parent_component(dir: str) -> bool {
+    let n = dir.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end = i == n
+        let is_sep = if at_end { true } else { ba_edit.path_is_sep(dir.byte(i)) }
+        if is_sep {
+            if i > start {
+                let seg = dir[start..i]
+                if seg == ".." {
+                    return true
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn tkr_strip_prefix(base: str, path: str) -> Option<str> {
+    let nb = base.len()
+    if nb == 0u64 {
+        return .Some(path.clone())
+    }
+    if !path.starts_with(base) {
+        return .None
+    }
+    if path.len() == nb {
+        return .Some("")
+    }
+    if ba_edit.path_is_sep(base.byte(nb - 1u64)) {
+        return .Some(path[nb..].clone())
+    }
+    if !ba_edit.path_is_sep(path.byte(nb)) {
+        return .None
+    }
+    .Some(path[nb + 1u64..].clone())
+}
+
+priv fn tkr_parts(rel: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = rel.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end = i == n
+        let is_sep = if at_end { true } else { ba_edit.path_is_sep(rel.byte(i)) }
+        if is_sep {
+            if i > seg_start {
+                let seg = rel[seg_start..i]
+                if !(seg == "." || seg == "..") {
+                    out.push(seg.clone())
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn tkr_target(
+    dir: str,
+    still: Option<str>,
+) -> tkr_Target needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    if tkr_has_parent_component(dir) {
+        fail ba_edit.err("invalid output")
+    }
+    let root = dir.clone()
+    let steps: u64 = 0u64
+    while steps < 6u64 {
+        let parent_opt = ba_edit.path_parent(root.clone())
+        let next: str = match parent_opt {
+            .Some(v) => v,
+            .None => break
+        }
+        root = next
+        steps += 1u64
+        let doc = ba_edit.path_join(root.clone(), "project.json")
+        if tkr_is_file(doc.clone()) {
+            let project = Project.open(root.clone())?
+            if tkr_is_readonly(doc.clone())? {
+                fail ba_edit.err("read-only project")
+            }
+            let head = tkr_stored_head(project.clone())?
+            if head.schema != ba_edit.PROJECT_SCHEMA {
+                fail ba_edit.err("not an edit project")
+            }
+            let suffix_opt = tkr_strip_prefix(root.clone(), dir.clone())
+            let suffix: str = match suffix_opt {
+                .Some(v) => v,
+                .None => fail ba_edit.err("prefix not found")
+            }
+            let local_path: str = if suffix.is_empty() {
+                project.root.clone()
+            } else {
+                ba_edit.path_join(project.root.clone(), suffix.clone())
+            }
+            let _ = project.local(local_path)?
+            let dir_rel = takes_relative(suffix)
+            let parts = tkr_parts(dir_rel.clone())
+            let n = parts.len()
+            let still_present = still is .Some(_)
+            let shot = ""
+            let name = ""
+            let matched = false
+            if n == 3u64 && parts[0u64] == "shots" && parts[2u64] == "frames" && still_present {
+                shot = parts[1u64].clone()
+                let still_path: str = match still {
+                    .Some(v) => v.clone(),
+                    .None => ""
+                }
+                name = match ba_edit.path_file_stem(still_path) {
+                    .Some(v) => v,
+                    .None => fail ba_edit.err("invalid still")
+                }
+                matched = true
+            } else if n == 2u64 && parts[0u64] == "shots" && still_present {
+                shot = parts[1u64].clone()
+                let still_path: str = match still {
+                    .Some(v) => v.clone(),
+                    .None => ""
+                }
+                name = match ba_edit.path_file_stem(still_path) {
+                    .Some(v) => v,
+                    .None => fail ba_edit.err("invalid still")
+                }
+                matched = true
+            } else if n == 4u64 && parts[0u64] == "shots" && parts[2u64] == "frames" {
+                shot = parts[1u64].clone()
+                name = parts[3u64].clone()
+                matched = true
+            } else if n == 3u64 && parts[0u64] == "shots" {
+                shot = parts[1u64].clone()
+                name = parts[2u64].clone()
+                matched = true
+            } else if n >= 3u64 && parts[n - 2u64] == "frames" {
+                let candidate = parts[n - 3u64].clone()
+                if head.catalog.shots.contains_str(candidate.clone()) {
+                    shot = candidate
+                    name = parts[n - 1u64].clone()
+                    matched = true
+                }
+            } else if n >= 2u64 {
+                let candidate = parts[n - 2u64].clone()
+                if head.catalog.shots.contains_str(candidate.clone()) {
+                    shot = candidate
+                    name = parts[n - 1u64].clone()
+                    matched = true
+                }
+            }
+            if !matched {
+                fail ba_edit.err("not a take directory")
+            }
+            let hidden = false
+            let hi: u64 = 0u64
+            while hi < parts.len() {
+                let p = parts[hi]
+                if p.len() > 0u64 && p.byte(0u64) == 46u8 {
+                    hidden = true
+                }
+                hi += 1u64
+            }
+            if !(takes_component(shot.clone()) && takes_component(name.clone()) && name != "frames" && !hidden) {
+                fail ba_edit.err("invalid take directory")
+            }
+            return tkr_Target {
+                project: project,
+                shot: shot,
+                name: name,
+                dir: dir_rel
+            }
+        }
+        let git_marker = ba_edit.path_join(root.clone(), ".git")
+        if tkr_exists(git_marker)? {
+            break
+        }
+    }
+    fail ba_edit.err("not an edit project")
+}
+
+pub fn Project.degraded_marker(
+    p: Project,
+    path: str,
+) -> str needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let lower = std.text.lower(path)
+    let key = ba_edit.blake3_hex(std.bytes.of_str(lower).view_of())
+    let file = ba_edit.path_join(p.state.clone(), "delivery-${key}.stale")
+    p.local(file)?
+}
+
+pub fn Project.delivery_lock(
+    p: Project,
+    dir: str,
+) -> str needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let lower = std.text.lower(dir)
+    let key = ba_edit.blake3_hex(std.bytes.of_str(lower).view_of())
+    let file = ba_edit.path_join(p.state.clone(), "delivery-${key}.lock")
+    p.local(file)?
+}
+
+// Sync and explicit imports must not ingest a mix of the previous
+// delivery and a render currently publishing into the same directory.
+pub fn Project.read_delivery(
+    p: Project,
+    path: str,
+) -> OsLock needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let file = p.media(path)?
+    let meta = ba_edit.os_stat(file.clone())?
+    let dir: str = if meta.is_dir {
+        file.clone()
+    } else {
+        match ba_edit.path_parent(file.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("missing parent")
+        }
+    }
+    let suffix_opt = tkr_strip_prefix(p.root.clone(), dir.clone())
+    let suffix: str = match suffix_opt {
+        .Some(v) => v,
+        .None => fail ba_edit.err("prefix not found")
+    }
+    let key = takes_relative(suffix)
+    let lock_path = p.delivery_lock(key)?
+    let lock_opt = ba_edit.os_try_lock_shared(lock_path)?
+    match lock_opt {
+        .Some(lk) => lk,
+        .None => fail ba_edit.err("render in progress")
+    }
+}
+
+pub fn Project.auto_apply(
+    p: Project,
+    rev: u64,
+    ops: Vec<Op>,
+) -> bool needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let items = Vec.with_capacity<std.json.Value>(ops.len())
+    let i: u64 = 0u64
+    while i < ops.len() {
+        items.push(Op.to_json(ops[i].clone()))
+        i += 1u64
+    }
+    let arr = ba_edit.j_arr(move items)
+    let id = "auto:${rev}:${ba_edit.content_id(arr)}"
+    let outcome: Result<Revision, Error> = try p.apply(rev, id, ops)
+    match outcome {
+        .Ok(_) => true,
+        .Err(e) => {
+            if e.message.starts_with("REV_CONFLICT:") {
+                false
+            } else {
+                fail e
+            }
+        }
+    }
+}
+
+pub fn render_lock(dir: str) -> Option<OsLock> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } {
+    let none_still: Option<str> = .None
+    let t_res: Result<tkr_Target, Error> = try tkr_target(dir, none_still)
+    let t: tkr_Target = match t_res {
+        .Ok(v) => v,
+        .Err(_) => return .None
+    }
+    let lock_res: Result<str, Error> = try t.project.delivery_lock(t.dir.clone())
+    let lock_path: str = match lock_res {
+        .Ok(v) => v,
+        .Err(_) => return .None
+    }
+    let lk_res: Result<OsLock, Error> = try ba_edit.os_lock_exclusive(lock_path, false)
+    match lk_res {
+        .Ok(lk) => .Some(lk),
+        .Err(_) => .None
+    }
+}
+
+pub fn frame_lock(file: str) -> Option<OsLock> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } {
+    let parent = match ba_edit.path_parent(file.clone()) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let t_res: Result<tkr_Target, Error> = try tkr_target(parent, .Some(file.clone()))
+    let t: tkr_Target = match t_res {
+        .Ok(v) => v,
+        .Err(_) => return .None
+    }
+    let lock_res: Result<str, Error> = try t.project.delivery_lock(t.dir.clone())
+    let lock_path: str = match lock_res {
+        .Ok(v) => v,
+        .Err(_) => return .None
+    }
+    let lk_res: Result<OsLock, Error> = try ba_edit.os_lock_exclusive(lock_path, false)
+    match lk_res {
+        .Ok(lk) => .Some(lk),
+        .Err(_) => .None
+    }
+}
+
+pub fn mark_delivery(
+    output: str,
+    degraded: bool,
+) -> () needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env } fails { ba_edit.Error } {
+    let still = tkr_is_file(output.clone())
+    let dir: str = if still {
+        match ba_edit.path_parent(output.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("missing parent")
+        }
+    } else {
+        output.clone()
+    }
+    let still_opt: Option<str> = if still { .Some(output.clone()) } else { .None }
+    let t = tkr_target(dir, still_opt)?
+    let canonical = ba_edit.os_canonicalize(output.clone())?
+    let suffix_opt = tkr_strip_prefix(t.project.root.clone(), canonical)
+    let suffix: str = match suffix_opt {
+        .Some(v) => v,
+        .None => fail ba_edit.err("prefix not found")
+    }
+    let rel = takes_relative(suffix)
+    let marker = t.project.degraded_marker(rel)?
+    if degraded {
+        ba_edit.os_atomic_write(marker, b"source warnings", true)?
+    } else {
+        if tkr_exists(marker.clone())? {
+            let _ = ba_edit.os_remove_file_if_exists(marker)?
+        }
+    }
+}
+
+priv fn tkr_len_to_u32(v: u64) -> u32 fails { ba_edit.Error } {
+    if v > std.u32.MAX.to_u64() {
+        fail ba_edit.err("out of range integral value")
+    }
+    v.to_u32()
+}
+
+priv fn tkr_register(
+    output: str,
+    frames: [i32],
+) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let still = tkr_is_file(output.clone())
+    let parent: str = if still {
+        match ba_edit.path_parent(output.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("missing parent")
+        }
+    } else {
+        output.clone()
+    }
+    let still_opt: Option<str> = if still { .Some(output.clone()) } else { .None }
+    let t = tkr_target(parent.clone(), still_opt)?
+    let media_dir = t.project.media(t.dir.clone())?
+    let canonical_parent = ba_edit.os_canonicalize(parent.clone())?
+    if media_dir != canonical_parent {
+        fail ba_edit.err("wrong take directory")
+    }
+    let snap = t.project.snapshot()?
+    let disk: DiskTake = if still {
+        let file_name: str = match ba_edit.path_file_name(output.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("missing filename")
+        }
+        if file_name.len() == 0u64 || file_name.byte(0u64) == 46u8 || !takes_component(file_name.clone()) {
+            fail ba_edit.err("invalid still")
+        }
+        let path = "${t.dir}/${file_name}"
+        let local_path: str = if t.dir.is_empty() {
+            t.project.root.clone()
+        } else {
+            ba_edit.path_join(t.project.root.clone(), path.clone())
+        }
+        let _ = t.project.local(local_path)?
+        t.project.probe(snap.clone(), t.shot.clone(), .Some(t.name.clone()), path, false)?
+    } else {
+        let n = frames.len()
+        if n == 0u64 {
+            fail ba_edit.err("empty render")
+        }
+        let a = frames[0u64]
+        let last = frames[n - 1u64]
+        let b64: i64 = last.to_i64() + 1i64
+        if b64 > std.i32.MAX.to_i64() {
+            fail ba_edit.err("frame overflow")
+        }
+        let b = b64.to_i32()
+        let fi: u64 = 0u64
+        while fi < n {
+            let want: i64 = a.to_i64() + fi.to_i64()
+            if want < std.i32.MIN.to_i64() || want > std.i32.MAX.to_i64() || frames[fi].to_i64() != want {
+                fail ba_edit.err("sparse delivery")
+            }
+            fi += 1u64
+        }
+        let files = Vec.with_capacity<str>(n)
+        let fj: u64 = 0u64
+        while fj < n {
+            files.push("${t.dir}/${takes_frame_name(frames[fj])}")
+            fj += 1u64
+        }
+        let count = tkr_len_to_u32(n)?
+        DiskTake {
+            shot: t.shot.clone(),
+            take: t.name.clone(),
+            path: t.dir.clone(),
+            available: [a, b],
+            frames: count,
+            contiguous: true,
+            complete: true,
+            registered: false,
+            mtime_ms: 0u64,
+            files: files,
+            movie: false
+        }
+    }
+    let media = t.project.seal_disk(disk.clone(), snap.canvas)?
+    let lock_file = ba_edit.path_join(t.project.state.clone(), "auto-takes.lock")
+    let lock_path = t.project.local(lock_file)?
+    let guard = ba_edit.os_lock_exclusive(lock_path, false)?
+    defer ba_edit.os_lock_release(mut guard)
+    loop {
+        let cur = t.project.snapshot()?
+        let slot_opt = cur.shots.lookup_str(t.shot)
+        let (take, is_new) = takes_version(slot_opt.clone(), .Some(t.name.clone()), media)?
+        let takes = Vec.new<str>()
+        match slot_opt.clone() {
+            .Some(s) => {
+                let ks = s.takes.keys_view()
+                let ki: u64 = 0u64
+                while ki < ks.len() {
+                    takes.push(ks[ki].clone())
+                    ki += 1u64
+                }
+                takes.sort_by({ x, y => std.text.cmp(x.clone(), y.clone()) })
+            },
+            .None => {}
+        }
+        let active_pick: str = match slot_opt.clone() {
+            .Some(s) => s.pick.clone(),
+            .None => take.clone()
+        }
+        if is_new {
+            let ops = Vec.new<Op>()
+            ops.push(Op.Add { shot: t.shot.clone(), take: take.clone(), media: media.clone() })
+            if !t.project.auto_apply(cur.revision, ops)? {
+                continue
+            }
+            takes.push(take.clone())
+        }
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("project", ba_edit.j_str(t.project.root.clone())))
+        pairs.push(("shot", ba_edit.j_str(t.shot.clone())))
+        pairs.push(("take", ba_edit.j_str(take.clone())))
+        pairs.push(("frames", ba_edit.j_u32(disk.frames)))
+        pairs.push(("active_pick", ba_edit.j_str(active_pick)))
+        let takes_json = Vec.with_capacity<std.json.Value>(takes.len())
+        let ti: u64 = 0u64
+        while ti < takes.len() {
+            takes_json.push(ba_edit.j_str(takes[ti].clone()))
+            ti += 1u64
+        }
+        pairs.push(("takes", ba_edit.j_arr(move takes_json)))
+        return ba_edit.j_obj_sorted(move pairs)
+    }
+}
+
+pub fn register_render(
+    output: str,
+    frames: [i32],
+) -> Option<std.json.Value> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env, ba_edit.codec.EditMedia } {
+    let r: Result<std.json.Value, Error> = try tkr_register(output, frames)
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None
+    }
+}

@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.support
+
+/// Error constructors shared by the native core command handlers.
+pub fn validation(message: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val(message)
+}
+
+pub fn not_found(message: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_not_found(message)
+}
+
+pub fn invalid_state(message: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state(message)
+}
+
+/// An engine failure as the protocol reports it.
+pub fn shim(error: ba_commands.dom.ShimError) -> ba_protocol.CommandError {
+    ba_commands.dom.ShimError.to_command_error(error, "engine")
+}
+
+pub fn str_param(params: std.json.Value, key: str) -> Option<str> {
+    ba_commands.jv.str_at(params, key)
+}
+
+pub fn bool_param(params: std.json.Value, key: str, fallback: bool) -> bool {
+    ba_commands.jv.bool_or(params, key, fallback)
+}
+
+pub fn f64_param(params: std.json.Value, key: str) -> Option<f64> {
+    ba_commands.jv.f64_at(params, key)
+}
+
+/// An integer as the spec validator admits one: a JSON integer in `i64`, or a float with no
+/// fraction that fits (`48.0`). Anything else, a `u64` beyond `i64` included, is not one.
+pub fn i64_param(params: std.json.Value, key: str) -> Option<i64> {
+    if ba_commands.jv.i64_at(params, key) is .Some(n) {
+        return .Some(n)
+    }
+    let x = match ba_commands.jv.f64_at(params, key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let limit: f64 = 9223372036854775808.0
+    if !std.f64.is_finite(x) {
+        return .None
+    }
+    if std.f64.trunc(x) != x {
+        return .None
+    }
+    if x < -limit || x >= limit {
+        return .None
+    }
+    .Some(x.to_i64())
+}
+
+/// A list of names, from one string or an array of strings.
+pub fn str_list(params: std.json.Value, key: str) -> Option<Vec<str>> {
+    let pv = match ba_commands.jv.get(params, key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let text = ba_commands.jv.encode(pv)
+    if text.len() == 0u64 {
+        return .None
+    }
+    let first: u8 = text.byte(0u64)
+    if first == '"' {
+        match pv {
+            .Str { value } => {
+                let out: Vec<str> = Vec.new<str>()
+                out.push(value.clone())
+                return .Some(out)
+            }
+            _ => return .None,
+        }
+    }
+    if first == '[' {
+        let items = ba_commands.jv.items(pv)
+        let out: Vec<str> = Vec.new<str>()
+        for it in items {
+            let maybe: Option<str> = match it {
+                .Str { value } => .Some(value.clone()),
+                _ => .None,
+            }
+            if maybe is .Some(s) {
+                out.push(s)
+            }
+        }
+        return .Some(out)
+    }
+    return .None
+}
+
+priv fn value_f64(v: std.json.Value) -> Option<f64> {
+    let text = ba_commands.jv.encode(v)
+    match ba_commands.jv.parse_f64_opt(text) {
+        .Some(x) => {
+            if std.f64.is_finite(x) {
+                .Some(x)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Exactly three finite numbers, or why the parameter is not a vector.
+pub fn vec3_param(params: std.json.Value, key: str) -> Result<Option<[f64; 3]>, ba_protocol.CommandError> {
+    let pv = match ba_commands.jv.get(params, key) {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if pv is .Null {
+        return .Ok(.None)
+    }
+    let text = ba_commands.jv.encode(pv)
+    if text.len() == 0u64 || text.byte(0u64) != '[' {
+        return .Err(validation("'${key}' must be an array of three finite numbers"))
+    }
+    let items = ba_commands.jv.items(pv)
+    if items.len() != 3u64 {
+        return .Err(validation("'${key}' must be an array of three finite numbers"))
+    }
+    let out: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let i: u64 = 0u64
+    for it in items {
+        let x = match value_f64(it) {
+            .Some(v) => v,
+            .None => return .Err(validation("'${key}' must be an array of three finite numbers")),
+        }
+        out[i] = x
+        i = i + 1u64
+    }
+    .Ok(.Some(out))
+}
+
+/// Rounded to `digits` decimals; negative zero becomes zero. A value too large to scale is
+/// already a whole number at that precision and is returned as it is.
+pub fn round(value: f64, digits: i32) -> f64 {
+    let scale: f64 = std.f64.pow(10.0f64, digits.to_f64())
+    let rounded: f64 = std.f64.round(value * scale) / scale
+    if !std.f64.is_finite(rounded) {
+        return value
+    }
+    if rounded == 0.0 {
+        return 0.0
+    }
+    rounded
+}
+
+pub fn round3(v: [f64; 3], digits: i32) -> [f64; 3] {
+    [round(v[0], digits), round(v[1], digits), round(v[2], digits)]
+}
+
+/// Milliseconds since `started`, rounded to two decimals.
+pub fn elapsed_ms(started: u64) -> f64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let elapsed: u64 = std.u64.saturating_sub(now, started)
+    round(ba_commands.jv.ns_to_ms(elapsed), 2i32)
+}

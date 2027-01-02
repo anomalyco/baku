@@ -1,0 +1,209 @@
+//! A store refuses to resurrect tombstoned entities. An explicit undo or a
+//! return to a previously evaluated frame can legitimately do exactly that.
+//! Rotate the editor on that boundary and hand existing readers a delta from
+//! the last immutable head. Never publish a transaction's private revisions.
+
+namespace ba_core.dom.epochs
+
+priv struct ep_Reader {
+    subscriber_id: str
+    cursor: u64
+    epoch: u64
+}
+
+priv struct ep_QueueEntry {
+    subscriber_id: str
+    cursor: u64
+}
+
+/// Revision-ordered BSG1 deltas, including restores and document replacements.
+pub struct Subscription {
+    priv queue: Vec<ep_QueueEntry>
+    priv cursor: u64
+}
+
+pub fn Subscription.cursor(sub: Subscription) -> u64 {
+    sub.cursor
+}
+
+pub fn Subscription.new(reader: ba_core.store.Subscription) -> Subscription {
+    let entry = ep_QueueEntry {
+        subscriber_id: reader.subscriber_id.clone(),
+        cursor: reader.cursor,
+    }
+    let queue = Vec.with_capacity<ep_QueueEntry>(1u64)
+    queue.push(entry)
+    Subscription {
+        queue: queue,
+        cursor: reader.cursor,
+    }
+}
+
+/// Returns the next revision-ordered delta from the queue, rotating to the next reader
+/// when the current one has no more deltas. Never publishes a private transaction revision.
+pub fn Subscription.try_recv(mut sub: Subscription, mut store: ba_core.store.SceneStore) -> Option<ba_scene_graph.RevisionDelta> {
+    while true {
+        if sub.queue.is_empty() {
+            return .None
+        }
+        let cur = sub.queue[0u64].cursor
+        if cur != std.u64.MAX {
+            let next = cur + 1u64
+            store.advance_log(next)
+            let delta_opt = store.log_entries.get_cloned(next)
+            match delta_opt {
+                .Some(delta) => {
+                    sub.queue[0u64].cursor = next
+                    sub.cursor = delta.revision
+                    return .Some(delta)
+                }
+                .None => {}
+            }
+        }
+        if sub.queue.len() == 1u64 {
+            return .None
+        }
+        sub.queue = sub.queue[1u64..sub.queue.len()].to_vec()
+    }
+    .None
+}
+
+pub struct Epochs {
+    priv retired: Set<ba_scene_graph.IdKey16>
+    pub readers: Vec<ep_Reader>
+    pub epoch: u64
+}
+
+pub fn Epochs.new() -> Epochs {
+    Epochs {
+        retired: Set.new<ba_scene_graph.IdKey16>(),
+        readers: Vec.new<ep_Reader>(),
+        epoch: 0u64,
+    }
+}
+
+pub fn Epochs.retired_is_empty(e: Epochs) -> bool {
+    e.retired.is_empty()
+}
+
+pub fn Epochs.retired_contains(e: Epochs, id: [u8; 16]) -> bool {
+    e.retired.contains(ba_scene_graph.id_to_key(id))
+}
+
+pub fn Epochs.retire(mut e: Epochs, ids: [[u8; 16]]) {
+    for id in ids {
+        let key = ba_scene_graph.id_to_key(id)
+        let _ = e.retired.insert(key)
+    }
+}
+
+pub fn Epochs.clear_retired(mut e: Epochs) {
+    e.retired = Set.new<ba_scene_graph.IdKey16>()
+}
+
+pub fn Epochs.subscribe(mut e: Epochs, store: ba_core.store.SceneStore, name: str) -> Subscription {
+    let reader = store.subscribe(name)
+    let cursor = reader.cursor()
+    let sub = Subscription.new(reader)
+    e.readers.push(ep_Reader {
+        subscriber_id: name.clone(),
+        cursor: cursor,
+        epoch: e.epoch,
+    })
+    sub
+}
+
+priv fn ep_rebuild_if_needed(graph: ba_scene_graph.Snapshot, base: u64) -> Result<ba_scene_graph.Snapshot, ba_core.dom.ShimError> {
+    let out = graph.clone()
+    if out.revision() > ba_core.sat_add_u64(base, 1u64) {
+        let sc = match ba_core.scene.rebuild(out) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(ba_core.dom.ShimError.from_core(err)),
+        }
+        let built = match sc.build() {
+            .Ok(v) => v,
+            .Err(err) => return .Err(ba_core.dom.ShimError.value(ba_scene_graph.BsgError.format(err))),
+        }
+        out = built
+    }
+    .Ok(out)
+}
+
+/// Publish an evaluated graph observed through read-only methods such as snapshot. A
+/// tombstone resurrection needs a new editor and readers, so it returns false and leaves
+/// publication to the next mutable flush.
+pub fn Epochs.publish_deferred(mut e: Epochs, mut store: ba_core.store.SceneStore, graph: ba_scene_graph.Snapshot) -> Result<bool, ba_core.dom.ShimError> {
+    let before = store.head()
+    if graph.root() == before.root() {
+        return .Ok(true)
+    }
+    let base = before.revision()
+    let g = match ep_rebuild_if_needed(graph, base) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    if !e.retired_is_empty() {
+        for ent in ba_core.scene.entities(g) {
+            if e.retired_contains(ent.id) {
+                return .Ok(false)
+            }
+        }
+    }
+    let removed = Vec.new<[u8; 16]>()
+    for ent in ba_core.scene.entities(before) {
+        if g.entity(ent.id) is .None {
+            removed.push(ent.id)
+        }
+    }
+    match store.publish(base, "dom", g) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(ba_core.dom.ShimError.from_core(err)),
+    }
+    e.retire(removed)
+    .Ok(true)
+}
+
+pub fn Epochs.publish(mut e: Epochs, mut store: ba_core.store.SceneStore, graph: ba_scene_graph.Snapshot) -> Result<(), ba_core.dom.ShimError> {
+    let before = store.head()
+    let base = before.revision()
+    let g = match ep_rebuild_if_needed(graph, base) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let rotate = false
+    if !e.retired_is_empty() {
+        for ent in ba_core.scene.entities(g) {
+            if e.retired_contains(ent.id) {
+                rotate = true
+                break
+            }
+        }
+    }
+    let removed = Vec.new<[u8; 16]>()
+    for ent in ba_core.scene.entities(before) {
+        if g.entity(ent.id) is .None {
+            removed.push(ent.id)
+        }
+    }
+    if rotate {
+        let fresh = ba_core.store.SceneStore.new(before.clone())
+        match fresh.publish(base, "dom.restore", g) {
+            .Ok(_) => {}
+            .Err(err) => return .Err(ba_core.dom.ShimError.from_core(err)),
+        }
+        for i in 0..e.readers.len() {
+            e.readers[i].cursor = base
+            e.readers[i].epoch = e.epoch + 1u64
+        }
+        e.epoch = e.epoch + 1u64
+        store = fresh
+        e.clear_retired()
+    } else {
+        match store.publish(base, "dom", g) {
+            .Ok(_) => {}
+            .Err(err) => return .Err(ba_core.dom.ShimError.from_core(err)),
+        }
+    }
+    e.retire(removed)
+    .Ok(())
+}

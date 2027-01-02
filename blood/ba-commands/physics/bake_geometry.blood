@@ -1,0 +1,1049 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.bake_geometry
+
+priv struct RoleKind {
+    pub unused: u8
+}
+
+@derive(Copy, Eq)
+priv enum BakeRole {
+    Low,
+    High,
+    Cage,
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct TriKey {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+}
+
+@derive(Copy)
+priv struct CornerData {
+    pub position: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+    pub color: [f32; 3]
+}
+
+@derive(Copy)
+priv struct TriData {
+    pub corners: [CornerData; 3]
+    pub material: u32
+}
+
+priv struct Extracted {
+    pub triangles: Vec<TriData>
+    pub topology: Vec<[u32; 3]>
+}
+
+priv struct Authored {
+    pub corners: Option<Vec<[u64; 3]>>
+    pub loops: u64
+    pub uv: Option<UvLayer>
+    pub color: Option<ColorLayer>
+}
+
+priv struct UvLayer {
+    pub name: str
+    pub values: Vec<[f32; 2]>
+    pub carried: bool
+}
+
+priv struct ColorLayer {
+    pub point: bool
+    pub values: Vec<[f32; 4]>
+}
+
+priv fn auth_color_attr(a: ba_commands.dom.MeshAttribute) -> bool {
+    let dom_ok: bool = match a.domain {
+        .Point => true,
+        .Corner => true,
+        _ => false,
+    };
+    let ty_ok: bool = match a.data_type {
+        .FloatColor => true,
+        .ByteColor => true,
+        _ => false,
+    };
+    dom_ok && ty_ok
+}
+
+priv fn color_values(vals: ba_commands.dom.MeshAttributeValues, expected: u64) -> Option<Vec<[f32; 4]>> {
+    let need: u64 = match ba_commands.jv.mul_u64(expected, 4u64) {
+        .Some(n) => n,
+        .None => return .None,
+    };
+    match vals {
+        .Floats { data } => {
+            if data.len() != need {
+                return .None
+            }
+            let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(expected);
+            for i in 0..expected {
+                let b: u64 = i * 4u64;
+                out.push([data[b], data[b + 1u64], data[b + 2u64], data[b + 3u64]]);
+            }
+            .Some(out)
+        }
+        .Bytes { data } => {
+            if data.len() != need {
+                return .None
+            }
+            let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(expected);
+            for i in 0..expected {
+                let b: u64 = i * 4u64;
+                out.push([
+                    data[b].to_f32() / 255.0f32,
+                    data[b + 1u64].to_f32() / 255.0f32,
+                    data[b + 2u64].to_f32() / 255.0f32,
+                    data[b + 3u64].to_f32() / 255.0f32,
+                ]);
+            }
+            .Some(out)
+        }
+        .Ints { data } => {
+            if data.len() != need {
+                return .None
+            }
+            let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(expected);
+            for i in 0..expected {
+                let b: u64 = i * 4u64;
+                out.push([
+                    data[b].to_f32(),
+                    data[b + 1u64].to_f32(),
+                    data[b + 2u64].to_f32(),
+                    data[b + 3u64].to_f32(),
+                ]);
+            }
+            .Some(out)
+        }
+    }
+}
+
+priv fn Authored.empty() -> Authored {
+    Authored {
+        corners: .None,
+        loops: 0u64,
+        uv: .None,
+        color: .None,
+    }
+}
+
+priv fn CornerData.zero() -> CornerData {
+    CornerData {
+        position: [0.0f32; 3],
+        normal: [0.0f32; 3],
+        uv: [0.0f32; 2],
+        color: [0.0f32; 3],
+    }
+}
+
+priv fn role_title(role: BakeRole) -> str {
+    match role {
+        .Low => "Low",
+        .High => "High",
+        .Cage => "Cage",
+    }
+}
+
+priv fn role_lower(role: BakeRole) -> str {
+    match role {
+        .Low => "low",
+        .High => "high",
+        .Cage => "cage",
+    }
+}
+
+priv fn failed(role: BakeRole, name: str, error: str) -> ba_protocol.CommandError {
+    let lower: str = role_lower(role);
+    let msg: str = "Reading $lower mesh '$name': $error";
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.BlenderError, msg)
+}
+
+priv fn sorted_key(corners: [u32; 3]) -> TriKey {
+    let a: u32 = corners[0];
+    let b: u32 = corners[1];
+    let c: u32 = corners[2];
+    let aa: u32 = a;
+    let bb: u32 = b;
+    let cc: u32 = c;
+    if aa > bb {
+        let t: u32 = aa;
+        aa = bb;
+        bb = t;
+    }
+    if bb > cc {
+        let t: u32 = bb;
+        bb = cc;
+        cc = t;
+    }
+    if aa > bb {
+        let t: u32 = aa;
+        aa = bb;
+        bb = t;
+    }
+    TriKey { a: aa, b: bb, c: cc }
+}
+
+priv fn cyclic_rotation(low: [u32; 3], cage: [u32; 3]) -> Option<u64> {
+    for rot in 0..3u64 {
+        let r1: u64 = (rot + 1u64) % 3u64;
+        let r2: u64 = (rot + 2u64) % 3u64;
+        if cage[rot] == low[0] && cage[r1] == low[1] && cage[r2] == low[2] {
+            return .Some(rot)
+        }
+    }
+    .None
+}
+
+priv fn unit(value: ba_commands.math.Vec3) -> [f32; 3] {
+    let length: f64 = ba_commands.math.Vec3.len(value);
+    if std.f64.is_finite(length) && length > 1e-12 {
+        ba_commands.math.Vec3.to_f32(ba_commands.math.Vec3.div_s(value, length))
+    } else {
+        [0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+priv fn source(
+    engine: ba_commands.dom.NativeEngine,
+    role: BakeRole,
+    name: str,
+) -> Result<(ba_commands.dom.Handle, ba_commands.dom.EvaluatedMesh, ba_commands.math.Mat4), ba_protocol.CommandError> {
+    let objs = ba_commands.physics.scene.scene_objects(engine)?;
+    let found: Option<ba_commands.dom.Handle> = .None;
+    for pair in objs {
+        if pair.0 == name {
+            found = .Some(pair.1);
+            break;
+        }
+    }
+    let object: ba_commands.dom.Handle = match found {
+        .Some(h) => h,
+        .None => {
+            let title: str = role_title(role);
+            let msg: str = "${title} object '$name' not found";
+            return .Err(
+                ba_protocol.CommandError.new(ba_protocol.ErrorCode.NotFound, msg)
+                    .with_hint("Run scene.inspect to list object names.")
+            )
+        }
+    };
+    let kind: str = ba_commands.physics.scene.object_type(engine, object)?;
+    if kind != "MESH" {
+        let title: str = role_title(role);
+        let msg: str = "${title} object '$name' is a $kind object, not a mesh";
+        return .Err(
+            ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg)
+                .with_hint("Pass a mesh object name for low, high and cage.")
+        )
+    }
+    let mesh: ba_commands.dom.EvaluatedMesh = match engine.evaluated_mesh_named(name) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(failed(role, name, ba_commands.dom.ShimError.to_str(e))),
+    };
+    let hidden_mask: u32 = ba_commands.dom.AUTHORED_HIDDEN_VIEWPORT | ba_commands.dom.AUTHORED_HIDDEN_RENDER;
+    let singular: bool = mesh.visibility == 0u32 && (mesh.flags & hidden_mask) == 0u32;
+    let world: ba_commands.math.Mat4 = if singular {
+        ba_commands.math.Mat4.from_rows_arr([0.0f64; 16])
+    } else {
+        let wm = ba_commands.physics.scene.world_matrix(engine, object)?;
+        ba_commands.physics.xform.mat4_to_math(wm)
+    };
+    .Ok((object, mesh, world))
+}
+
+priv fn to_low_space(
+    low_world: ba_commands.math.Mat4,
+    source_world: ba_commands.math.Mat4,
+    role: str,
+    name: str,
+    low_name: str,
+) -> Result<(ba_commands.math.Mat4, ba_commands.math.Mat4), ba_protocol.CommandError> {
+    if !ba_commands.math.Mat4.is_finite(low_world) || ba_commands.math.Mat4.det(low_world) == 0.0 {
+        let msg: str = "Low object '$low_name' has a singular transform; cannot transform $role object '$name' into its object space";
+        return .Err(
+            ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, msg)
+                .with_hint("Give the low mesh a non-zero, invertible object transform.")
+        )
+    }
+    let low_inverse: ba_commands.math.Mat4 = match ba_commands.math.Mat4.inv(low_world) {
+        .Some(m) => m,
+        .None => {
+            let msg: str = "Low object '$low_name' has a singular transform; cannot transform $role object '$name' into its object space";
+            return .Err(
+                ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, msg)
+                    .with_hint("Give the low mesh a non-zero, invertible object transform.")
+            )
+        }
+    };
+    if !ba_commands.math.Mat4.is_finite(low_inverse) {
+        let msg: str = "Low object '$low_name' has a singular transform; cannot transform $role object '$name' into its object space";
+        return .Err(
+            ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, msg)
+                .with_hint("Give the low mesh a non-zero, invertible object transform.")
+        )
+    }
+    let transform: ba_commands.math.Mat4 = ba_commands.math.Mat4.mul(low_inverse, source_world);
+    let inverse: ba_commands.math.Mat4 = match ba_commands.math.Mat4.inv(transform) {
+        .Some(m) => m,
+        .None => {
+            let msg: str = "$role object '$name' has a singular transform relative to the low object; cannot transform its normals";
+            return .Err(
+                ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, msg)
+                    .with_hint("Give the high and cage meshes non-zero, invertible object transforms.")
+            )
+        }
+    };
+    if !ba_commands.math.Mat4.is_finite(transform)
+        || !ba_commands.math.Mat4.is_finite(inverse)
+        || ba_commands.math.Mat4.det(transform) == 0.0
+    {
+        let msg: str = "$role object '$name' has a singular transform relative to the low object; cannot transform its normals";
+        return .Err(
+            ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, msg)
+                .with_hint("Give the high and cage meshes non-zero, invertible object transforms.")
+        )
+    }
+    .Ok((transform, ba_commands.math.Mat4.transpose(inverse)))
+}
+
+priv fn face_range(md: ba_commands.dom.MeshData, face: u64) -> Option<(u64, u64)> {
+    let offsets_len: u64 = md.geom.face_offsets.len();
+    if face >= offsets_len {
+        return .None
+    }
+    let start_raw: i32 = md.geom.face_offsets[face];
+    if start_raw < 0i32 {
+        return .None
+    }
+    let start: u64 = start_raw.to_u64();
+    let end: u64 = if face + 1u64 < offsets_len {
+        let end_raw: i32 = md.geom.face_offsets[face + 1u64];
+        if end_raw < 0i32 {
+            return .None
+        }
+        end_raw.to_u64()
+    } else {
+        md.geom.corner_verts.len()
+    };
+    if end < start || end > md.geom.corner_verts.len() {
+        return .None
+    }
+    .Some((start, end))
+}
+
+priv fn authored_corners(
+    md: ba_commands.dom.MeshData,
+    evaluated: ba_commands.dom.EvaluatedMesh,
+) -> Option<Vec<[u64; 3]>> {
+    if md.geom.positions.len() != evaluated.positions.len() {
+        return .None
+    }
+    let face_count: u64 = ba_commands.dom.MeshGeometry.face_count(md.geom);
+    let corners: Vec<[u64; 3]> = Vec.with_capacity<[u64; 3]>(evaluated.triangles.len());
+    let tri_count: u64 = evaluated.triangles.len();
+    let tri_cursor: u64 = 0u64;
+    for face in 0..face_count {
+        let bounds: (u64, u64) = match face_range(md, face) {
+            .Some(b) => b,
+            .None => return .None,
+        };
+        let start: u64 = bounds.0;
+        let end: u64 = bounds.1;
+        let verts_len: u64 = end - start;
+        if verts_len < 2u64 {
+            return .None
+        }
+        let tri_in_face: u64 = verts_len - 2u64;
+        for _ in 0..tri_in_face {
+            if tri_cursor >= tri_count {
+                return .None
+            }
+            let tri = evaluated.triangles[tri_cursor];
+            let mapped: [u64; 3] = [0u64; 3];
+            for slot in 0..3u64 {
+                let vertex: u32 = tri[slot];
+                let v_i64: i64 = vertex.to_u64().to_i64();
+                let found_pos: Option<u64> = .None;
+                for k in 0..verts_len {
+                    let candidate: i32 = md.geom.corner_verts[start + k];
+                    if candidate.to_i64() == v_i64 {
+                        found_pos = .Some(start + k);
+                        break;
+                    }
+                }
+                match found_pos {
+                    .Some(pos) => {
+                        mapped[slot] = pos;
+                    }
+                    .None => return .None,
+                }
+            }
+            corners.push(mapped);
+            tri_cursor = tri_cursor + 1u64;
+        }
+    }
+    if tri_cursor == tri_count {
+        .Some(corners_unused_placeholder(move corners))
+    } else {
+        .None
+    }
+}
+
+priv fn corners_unused_placeholder(move corners: Vec<[u64; 3]>) -> Vec<[u64; 3]> {
+    corners
+}
+
+priv fn find_uv_named(md: ba_commands.dom.MeshData, name: str) -> Option<u64> {
+    if name.len() == 0u64 {
+        return .None
+    }
+    for i in 0..md.uv_layers.len() {
+        if md.uv_layers[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_active_uv(md: ba_commands.dom.MeshData) -> Option<u64> {
+    for i in 0..md.uv_layers.len() {
+        if md.uv_layers[i].active {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_render_uv(md: ba_commands.dom.MeshData) -> Option<u64> {
+    for i in 0..md.uv_layers.len() {
+        if md.uv_layers[i].active_render {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn attributes(
+    md: ba_commands.dom.MeshData,
+    evaluated: ba_commands.dom.EvaluatedMesh,
+) -> Authored {
+    let carried_idx: Option<u64> = match find_active_uv(md) {
+        .Some(i) => .Some(i),
+        .None => match find_uv_named(md, "UVMap") {
+            .Some(i) => .Some(i),
+            .None => if md.uv_layers.len() > 0u64 {
+                .Some(0u64)
+            } else {
+                .None
+            },
+        },
+    };
+    let uv_idx: Option<u64> = match find_render_uv(md) {
+        .Some(i) => .Some(i),
+        .None => carried_idx,
+    };
+    let uv_opt: Option<UvLayer> = match uv_idx {
+        .Some(i) => {
+            let layer = md.uv_layers[i];
+            let layer_name: str = layer.name.clone();
+            let carried: bool = match carried_idx {
+                .Some(ci) => md.uv_layers[ci].name == layer_name,
+                .None => false,
+            };
+            .Some(UvLayer {
+                name: layer_name,
+                values: layer.uvs.clone(),
+                carried: carried,
+            })
+        }
+        .None => .None,
+    };
+
+    let active_color: str = md.active_color.clone();
+    let color_idx: Option<u64> = .None;
+    for i in 0..md.attributes.len() {
+        let a = md.attributes[i];
+        if auth_color_attr(a) {
+            match color_idx {
+                .None => {
+                    color_idx = .Some(i);
+                }
+                .Some(_) => {}
+            }
+            if active_color.len() > 0u64 && a.name == active_color {
+                color_idx = .Some(i);
+                break;
+            }
+        }
+    }
+    let color_opt: Option<ColorLayer> = match color_idx {
+        .Some(idx) => {
+            let a = md.attributes[idx];
+            let point: bool = match a.domain {
+                .Point => true,
+                .Corner => false,
+                _ => false,
+            };
+            let expected: u64 = if point {
+                md.geom.positions.len()
+            } else {
+                md.geom.corner_verts.len()
+            };
+            let vals = a.values.clone();
+            match color_values(vals, expected) {
+                .Some(values) => .Some(ColorLayer { point: point, values: values }),
+                .None => .None,
+            }
+        }
+        .None => .None,
+    };
+
+    Authored {
+        corners: authored_corners(md, evaluated),
+        loops: md.geom.corner_verts.len(),
+        uv: uv_opt,
+        color: color_opt,
+    }
+}
+
+priv fn authored(
+    engine: ba_commands.dom.NativeEngine,
+    object: ba_commands.dom.Handle,
+    evaluated: ba_commands.dom.EvaluatedMesh,
+) -> Result<Authored, str> {
+    let md: ba_commands.dom.MeshData = match ba_commands.dom.mesh_data(engine, object) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(ba_commands.dom.ShimError.to_str(e)),
+    };
+    .Ok(attributes(md, evaluated))
+}
+
+priv fn replaced_uvs(mesh: ba_commands.dom.EvaluatedMesh) -> Option<u32> {
+    let tri_count: u64 = mesh.material_indices.len();
+    let slots: std.BTreeMap<u32, u32> = std.BTreeMap.new<u32, u32>();
+    for ti in 0..tri_count {
+        let slot: u32 = mesh.material_indices[ti];
+        let base: u64 = ti * 3u64;
+        let all_zero: bool = true;
+        let all_half: bool = true;
+        for off in 0..3u64 {
+            let uv = mesh.uvs[base + off];
+            if uv[0] != 0.0f32 || uv[1] != 0.0f32 {
+                all_zero = false;
+            }
+            if uv[1] != 0.5f32 {
+                all_half = false;
+            }
+        }
+        let mask: u32 = 0u32;
+        if all_zero {
+            mask = mask | 1u32;
+        }
+        if all_half {
+            mask = mask | 2u32;
+        }
+        let prev: u32 = match slots.get_cloned(slot) {
+            .Some(v) => v,
+            .None => 3u32,
+        };
+        let next: u32 = prev & mask;
+        slots.insert(move slot, move next);
+    }
+    for slot in slots.keys_cloned() {
+        match slots.get_cloned(slot) {
+            .Some(kept) => {
+                if (kept & 3u32) != 0u32 {
+                    return .Some(slot)
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn read_mesh(
+    mesh: ba_commands.dom.EvaluatedMesh,
+    authored_data: Authored,
+    transform: Option<(ba_commands.math.Mat4, ba_commands.math.Mat4)>,
+    want_uv: bool,
+) -> Result<Extracted, str> {
+    let vertex_count: u64 = mesh.positions.len();
+    let triangle_count: u64 = mesh.triangles.len();
+    let corner_count: u64 = triangle_count * 3u64;
+    for ti in 0..triangle_count {
+        let tri = mesh.triangles[ti];
+        for off in 0..3u64 {
+            if tri[off].to_u64() >= vertex_count {
+                return .Err("triangle corner is outside the vertex array")
+            }
+        }
+    }
+
+    let corner_normals: bool = if mesh.normals.len() == corner_count {
+        true
+    } else if mesh.normals.len() == vertex_count {
+        false
+    } else {
+        let expected: u64 = if vertex_count == corner_count || mesh.normals.len() > vertex_count {
+            corner_count
+        } else {
+            vertex_count
+        };
+        let what: str = if expected == corner_count {
+            "triangle corners"
+        } else {
+            "vertices"
+        };
+        let msg: str = "normals have ${mesh.normals.len()} values for $expected $what";
+        return .Err(msg)
+    };
+
+    let uv_mode: u8 = 0u8;
+    if want_uv {
+        match authored_data.uv {
+            .Some(layer) => {
+                match authored_data.corners {
+                    .Some(_corners) => {
+                        if layer.values.len() != authored_data.loops {
+                            let msg: str = "UV layer '${layer.name}' has ${layer.values.len()} values for ${authored_data.loops} loops";
+                            return .Err(msg)
+                        }
+                        uv_mode = 1u8;
+                    }
+                    .None => {
+                        if !layer.carried {
+                            let msg: str = "UV map '${layer.name}' is the one renders use, but the modifiers change the faces and only the active UV map follows them; make '${layer.name}' the active UV map or apply the modifiers";
+                            return .Err(msg)
+                        }
+                        if mesh.uvs.len() != corner_count {
+                            let msg: str = "UV layer '${layer.name}' has ${mesh.uvs.len()} values for $corner_count triangle corners after the modifiers";
+                            return .Err(msg)
+                        }
+                        match replaced_uvs(mesh) {
+                            .Some(slot) => {
+                                let msg: str = "UV layer '${layer.name}' does not reach the faces of material slot $slot through the modifiers; apply the modifiers";
+                                return .Err(msg)
+                            }
+                            .None => {}
+                        }
+                        uv_mode = 2u8;
+                    }
+                }
+            }
+            .None => return .Err("the mesh has no UV map"),
+        }
+    }
+
+    let use_color: bool = match authored_data.color {
+        .Some(_) => match authored_data.corners {
+            .Some(_) => true,
+            .None => false,
+        },
+        .None => false,
+    };
+
+    if mesh.material_indices.len() != triangle_count {
+        let msg: str = "triangles have ${mesh.material_indices.len()} material indices for $triangle_count triangles";
+        return .Err(msg)
+    }
+
+    let triangles: Vec<TriData> = Vec.with_capacity<TriData>(triangle_count);
+    for ti in 0..triangle_count {
+        let verts = mesh.triangles[ti];
+        let material: u32 = mesh.material_indices[ti];
+        let base: u64 = ti * 3u64;
+        let cs: [CornerData; 3] = [
+            CornerData.zero(),
+            CornerData.zero(),
+            CornerData.zero(),
+        ];
+        for off in 0..3u64 {
+            let vertex_index: u64 = verts[off].to_u64();
+            let pos_vec = ba_commands.math.Vec3.from_f32(mesh.positions[vertex_index]);
+            let nrm_arr: [f32; 3] = if corner_normals {
+                mesh.normals[base + off]
+            } else {
+                mesh.normals[vertex_index]
+            };
+            let nrm_vec = ba_commands.math.Vec3.from_f32(nrm_arr);
+            let position: [f32; 3] = match transform {
+                .Some(pair) => {
+                    let to_low: ba_commands.math.Mat4 = pair.0;
+                    let tp = ba_commands.math.Mat4.transform_point(to_low, pos_vec);
+                    ba_commands.math.Vec3.to_f32(tp)
+                }
+                .None => ba_commands.math.Vec3.to_f32(pos_vec),
+            };
+            let normal: [f32; 3] = match transform {
+                .Some(pair) => {
+                    let normals_mat: ba_commands.math.Mat4 = pair.1;
+                    let tn = ba_commands.math.Mat4.transform_vec(normals_mat, nrm_vec);
+                    unit(tn)
+                }
+                .None => unit(nrm_vec),
+            };
+
+            let uv: [f32; 2] = if uv_mode == 0u8 {
+                [0.0f32, 0.0f32]
+            } else if uv_mode == 1u8 {
+                match authored_data.uv {
+                    .Some(layer) => match authored_data.corners {
+                        .Some(corners) => {
+                            let cm = corners[ti];
+                            layer.values[cm[off]]
+                        }
+                        .None => [0.0f32, 0.0f32],
+                    },
+                    .None => [0.0f32, 0.0f32],
+                }
+            } else {
+                mesh.uvs[base + off]
+            };
+
+            let color: [f32; 3] = if use_color {
+                match authored_data.color {
+                    .Some(layer) => {
+                        let idx: u64 = if layer.point {
+                            vertex_index
+                        } else {
+                            match authored_data.corners {
+                                .Some(corners) => {
+                                    let cm = corners[ti];
+                                    cm[off]
+                                }
+                                .None => 0u64,
+                            }
+                        };
+                        let col = layer.values[idx];
+                        [col[0], col[1], col[2]]
+                    }
+                    .None => [1.0f32, 1.0f32, 1.0f32],
+                }
+            } else {
+                [1.0f32, 1.0f32, 1.0f32]
+            };
+
+            cs[off] = CornerData {
+                position: position,
+                normal: normal,
+                uv: uv,
+                color: color,
+            };
+        }
+        triangles.push(TriData { corners: cs, material: material });
+    }
+
+    .Ok(Extracted {
+        triangles: triangles,
+        topology: mesh.triangles.clone(),
+    })
+}
+
+priv fn cage_error(low_name: str, cage_name: str, detail: str) -> ba_protocol.CommandError {
+    let msg: str = "Cage object '$cage_name' does not match low object '$low_name': $detail";
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, msg)
+        .with_hint("Use an explicit cage object with the same vertices, faces and triangle corners as the low mesh.")
+}
+
+priv fn match_cage(
+    low: Extracted,
+    cage: Extracted,
+    low_name: str,
+    cage_name: str,
+) -> Result<Vec<TriData>, ba_protocol.CommandError> {
+    if cage.triangles.len() != low.triangles.len() {
+        let detail: str = "it has ${cage.triangles.len()} triangles but the low mesh has ${low.triangles.len()}";
+        return .Err(cage_error(low_name, cage_name, detail))
+    }
+    let bucket_index: std.BTreeMap<TriKey, u64> = std.BTreeMap.new<TriKey, u64>();
+    let buckets: Vec<Vec<u64>> = Vec.new<Vec<u64>>();
+    for index in 0..cage.topology.len() {
+        let corners = cage.topology[index];
+        let key: TriKey = sorted_key(corners);
+        match bucket_index.get_cloned(key) {
+            .Some(bi) => {
+                buckets[bi].push(index);
+            }
+            .None => {
+                let bi: u64 = buckets.len();
+                let bucket: Vec<u64> = Vec.new<u64>();
+                bucket.push(index);
+                buckets.push(bucket);
+                bucket_index.insert(move key, move bi);
+            }
+        }
+    }
+
+    let matched: Vec<TriData> = Vec.with_capacity<TriData>(low.triangles.len());
+    for low_index in 0..low.topology.len() {
+        let low_corners = low.topology[low_index];
+        let key: TriKey = sorted_key(low_corners);
+        let bi: u64 = match bucket_index.get_cloned(key) {
+            .Some(b) => b,
+            .None => {
+                let detail: str = "no cage triangle matches low triangle $low_index";
+                return .Err(cage_error(low_name, cage_name, detail))
+            }
+        };
+        let cand_count: u64 = buckets[bi].len();
+        let found_pos: Option<u64> = .None;
+        let found_rotation: u64 = 0u64;
+        for pos in 0..cand_count {
+            let cage_index: u64 = buckets[bi][pos];
+            let cage_corners = cage.topology[cage_index];
+            match cyclic_rotation(low_corners, cage_corners) {
+                .Some(r) => {
+                    found_pos = .Some(pos);
+                    found_rotation = r;
+                    break;
+                }
+                .None => {}
+            }
+        }
+        let pos: u64 = match found_pos {
+            .Some(p) => p,
+            .None => {
+                let detail: str = "low triangle $low_index has reversed or mismatched corner order in the cage";
+                return .Err(cage_error(low_name, cage_name, detail))
+            }
+        };
+        let cage_index: u64 = buckets[bi][pos];
+        let _removed: u64 = buckets[bi].remove(pos) ?? 0u64;
+        let tri: TriData = cage.triangles[cage_index];
+        if found_rotation != 0u64 {
+            let c = tri.corners;
+            let r: u64 = found_rotation;
+            tri.corners = [
+                c[r],
+                c[(r + 1u64) % 3u64],
+                c[(r + 2u64) % 3u64],
+            ];
+        }
+        matched.push(tri);
+    }
+    .Ok(matched)
+}
+
+priv fn to_bake_mesh(tris: Vec<TriData>) -> ba_commands.svc.types.BakeMesh {
+    let n: u64 = tris.len();
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n * 3u64);
+    let normals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n * 3u64);
+    let uvs: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(n * 3u64);
+    let colors: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(n * 3u64);
+    let triangles: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(n);
+    let tri_uvs: Vec<[[f32; 2]; 3]> = Vec.with_capacity<[[f32; 2]; 3]>(n);
+    let material_ids: Vec<u32> = Vec.with_capacity<u32>(n);
+    for ti in 0..n {
+        let tri = tris[ti];
+        let c0 = tri.corners[0];
+        let c1 = tri.corners[1];
+        let c2 = tri.corners[2];
+        let base: u32 = (ti * 3u64).to_u32();
+        positions.push(c0.position);
+        positions.push(c1.position);
+        positions.push(c2.position);
+        normals.push(c0.normal);
+        normals.push(c1.normal);
+        normals.push(c2.normal);
+        uvs.push(c0.uv);
+        uvs.push(c1.uv);
+        uvs.push(c2.uv);
+        colors.push([c0.color[0], c0.color[1], c0.color[2], 1.0f32]);
+        colors.push([c1.color[0], c1.color[1], c1.color[2], 1.0f32]);
+        colors.push([c2.color[0], c2.color[1], c2.color[2], 1.0f32]);
+        triangles.push([base, base + 1u32, base + 2u32]);
+        tri_uvs.push([c0.uv, c1.uv, c2.uv]);
+        material_ids.push(tri.material);
+    }
+    ba_commands.svc.types.BakeMesh {
+        positions: positions,
+        normals: normals,
+        uvs: uvs,
+        colors: colors,
+        triangles: triangles,
+        tri_uvs: tri_uvs,
+        material_ids: material_ids,
+    }
+}
+
+priv fn show(
+    mut engine: ba_commands.dom.NativeEngine,
+    names: Vec<(BakeRole, str)>,
+) -> Result<bool, ba_protocol.CommandError> {
+    let changed: bool = false;
+    for i in 0..names.len() {
+        let role: BakeRole = names[i].0;
+        let name: str = names[i].1.clone();
+        let found = engine.find(ba_commands.dom.Kind.Object, name);
+        let object: ba_commands.dom.Handle = match found {
+            .Ok(h) => h,
+            .Err(_) => {
+                continue;
+            }
+        };
+        let hidden: bool = match engine.get_json(object, "hide_viewport") {
+            .Ok(v) => match v {
+                .Bool { value } => value,
+                _ => false,
+            },
+            .Err(_) => false,
+        };
+        if hidden {
+            match engine.set_bool(object, "hide_viewport", false) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    let detail: str = ba_commands.dom.ShimError.to_str(e);
+                    let msg: str = "the hidden object cannot be shown to evaluate it: $detail";
+                    return .Err(failed(role, name, msg))
+                }
+            }
+            changed = true;
+        }
+    }
+    .Ok(changed)
+}
+
+priv fn read_evaluated(
+    engine: ba_commands.dom.NativeEngine,
+    low: str,
+    high: Option<str>,
+    cage: Option<str>,
+) -> Result<(ba_commands.svc.types.BakeMesh, Option<ba_commands.svc.types.BakeMesh>, Option<ba_commands.svc.types.BakeMesh>), ba_protocol.CommandError> {
+    let pair = source(engine, BakeRole.Low, low)?;
+    let low_object: ba_commands.dom.Handle = pair.0;
+    let low_mesh: ba_commands.dom.EvaluatedMesh = pair.1;
+    let low_world: ba_commands.math.Mat4 = pair.2;
+
+    let low_auth: Authored = match authored(engine, low_object, low_mesh) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(failed(BakeRole.Low, low, e)),
+    };
+    let low_geometry: Extracted = match read_mesh(low_mesh, low_auth, .None, true) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(failed(BakeRole.Low, low, e)),
+    };
+    if low_geometry.triangles.len() == 0u64 {
+        return .Err(
+            ba_protocol.CommandError.new(
+                ba_protocol.ErrorCode.ValidationError,
+                "Low object '$low' has no faces to bake",
+            )
+            .with_hint("Give the low mesh at least one face and a UV map.")
+        )
+    }
+
+    let high_geometry: Option<Vec<TriData>> = match high {
+        .Some(name) => {
+            let hp = source(engine, BakeRole.High, name)?;
+            let h_object: ba_commands.dom.Handle = hp.0;
+            let h_mesh: ba_commands.dom.EvaluatedMesh = hp.1;
+            let h_world: ba_commands.math.Mat4 = hp.2;
+            let role_str: str = role_lower(BakeRole.High);
+            let transform: (ba_commands.math.Mat4, ba_commands.math.Mat4) =
+                to_low_space(low_world, h_world, role_str, name, low)?;
+            let h_auth: Authored = match authored(engine, h_object, h_mesh) {
+                .Ok(a) => a,
+                .Err(_) => Authored.empty(),
+            };
+            let extracted: Extracted = match read_mesh(h_mesh, h_auth, .Some(transform), false) {
+                .Ok(g) => g,
+                .Err(e) => return .Err(failed(BakeRole.High, name, e)),
+            };
+            if extracted.triangles.len() == 0u64 {
+                return .Err(
+                    ba_protocol.CommandError.new(
+                        ba_protocol.ErrorCode.ValidationError,
+                        "High object '$name' has no faces to bake from",
+                    )
+                    .with_hint("Give the high mesh at least one face.")
+                )
+            }
+            let tris: Vec<TriData> = extracted.triangles;
+            .Some(tris)
+        }
+        .None => .None,
+    };
+
+    let cage_geometry: Option<Vec<TriData>> = match cage {
+        .Some(name) => {
+            let cp = source(engine, BakeRole.Cage, name)?;
+            let c_object: ba_commands.dom.Handle = cp.0;
+            let c_mesh: ba_commands.dom.EvaluatedMesh = cp.1;
+            let c_world: ba_commands.math.Mat4 = cp.2;
+            let role_str: str = role_lower(BakeRole.Cage);
+            let transform: (ba_commands.math.Mat4, ba_commands.math.Mat4) =
+                to_low_space(low_world, c_world, role_str, name, low)?;
+            let c_auth: Authored = match authored(engine, c_object, c_mesh) {
+                .Ok(a) => a,
+                .Err(_) => Authored.empty(),
+            };
+            let extracted: Extracted = match read_mesh(c_mesh, c_auth, .Some(transform), false) {
+                .Ok(g) => g,
+                .Err(e) => return .Err(failed(BakeRole.Cage, name, e)),
+            };
+            let matched: Vec<TriData> = match match_cage(low_geometry, extracted, low, name) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            };
+            .Some(matched)
+        }
+        .None => .None,
+    };
+
+    let low_out: ba_commands.svc.types.BakeMesh = to_bake_mesh(low_geometry.triangles);
+    let high_out: Option<ba_commands.svc.types.BakeMesh> = match high_geometry {
+        .Some(tris) => .Some(to_bake_mesh(tris)),
+        .None => .None,
+    };
+    let cage_out: Option<ba_commands.svc.types.BakeMesh> = match cage_geometry {
+        .Some(tris) => .Some(to_bake_mesh(tris)),
+        .None => .None,
+    };
+    .Ok((low_out, high_out, cage_out))
+}
+
+pub fn geometry(
+    mut engine: ba_commands.dom.NativeEngine,
+    low: str,
+    high: Option<str>,
+    cage: Option<str>,
+) -> Result<(ba_commands.svc.types.BakeMesh, Option<ba_commands.svc.types.BakeMesh>, Option<ba_commands.svc.types.BakeMesh>), ba_protocol.CommandError> {
+    let names: Vec<(BakeRole, str)> = Vec.new<(BakeRole, str)>();
+    names.push((BakeRole.Low, low.clone()));
+    match high {
+        .Some(h) => names.push((BakeRole.High, h.clone())),
+        .None => {}
+    }
+    match cage {
+        .Some(c) => names.push((BakeRole.Cage, c.clone())),
+        .None => {}
+    }
+    let checkpoint = engine.checkpoint();
+    let restore_needed: bool = false;
+    let result: Result<(ba_commands.svc.types.BakeMesh, Option<ba_commands.svc.types.BakeMesh>, Option<ba_commands.svc.types.BakeMesh>), ba_protocol.CommandError> = match show(mut engine, names) {
+        .Ok(changed) => {
+            if changed {
+                restore_needed = true;
+            }
+            read_evaluated(engine, low, high, cage)
+        }
+        .Err(e) => {
+            restore_needed = true;
+            .Err(e)
+        }
+    };
+    if restore_needed {
+        match engine.restore(checkpoint) {
+            .Ok(_) => {}
+            .Err(e) => {
+                return .Err(ba_commands.physics.scene.shim("hiding the bake meshes again", e))
+            }
+        }
+    }
+    result
+}

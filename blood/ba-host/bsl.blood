@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT
+// BSL1 / packed little-endian binary helpers and shared protocol constants
+// shared across the pure-Blood host and daemon.
+namespace ba_host
+
+// --- Result flags returned by engine command/job calls ---
+pub const FLAG_OK: u32 = 1
+pub const FLAG_DIRTY: u32 = 2
+pub const FLAG_SHUTDOWN_REQ: u32 = 4
+pub const FLAG_SCENE_CHANGED: u32 = 8
+pub const FLAG_CONFIG_CHANGED: u32 = 16
+pub const FLAG_HAS_STATUS: u32 = 32
+pub const FLAG_HAS_SNAPSHOTS: u32 = 64
+
+// --- eng_checkpoint opcodes ---
+pub const CKPT_RESTORE: u32 = 1
+pub const CKPT_SAVE_COMMIT: u32 = 2
+
+// --- eng_exec_bku2 kinds ---
+pub const BKU2_KIND_ACTOR_REQ: u32 = 1
+pub const BKU2_KIND_EXT_V2: u32 = 2
+pub const BKU2_KIND_GET_BLOB: u32 = 3
+
+// --- Local daemon proto / ctrl constants ---
+pub const CTRL_KEEPALIVE: u32 = 1
+pub const CTRL_PING: u32 = 2
+pub const CTRL_SHUTDOWN: u32 = 3
+pub const CTRL_CONFIG_GET: u32 = 4
+pub const CTRL_SESSION_STATUS: u32 = 5
+pub const CTRL_JOB_SUBMITTED: u32 = 6
+pub const CTRL_JOB_LIST: u32 = 7
+pub const CTRL_JOB_STATUS: u32 = 8
+pub const CTRL_JOB_CANCEL: u32 = 9
+pub const CTRL_JOB_WAIT_EVENT: u32 = 10
+pub const CTRL_JOB_WAIT_DONE: u32 = 11
+pub const CTRL_UPGRADE: u32 = 12
+pub const CTRL_SESSION_BUSY: u32 = 13
+pub const CTRL_PARKING_ERR: u32 = 14
+pub const CTRL_PROTOCOL_ERR: u32 = 15
+pub const CTRL_STOPPING_ERR: u32 = 16
+pub const CTRL_AUTH_ERR: u32 = 17
+pub const CTRL_WATCH_FRAME: u32 = 18
+
+// --- Boot stage constants ---
+pub const BOOT_SETUP: u32 = 0
+pub const BOOT_LOCK: u32 = 1
+pub const BOOT_BLENDER: u32 = 2
+pub const BOOT_DEVICES: u32 = 3
+pub const BOOT_SOCKET: u32 = 4
+pub const BOOT_READY: u32 = 5
+
+// --- Packed LE binary helpers (BSL1 + primitives) ---
+
+pub fn encode_bsl(items: Vec<str>) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    b.push_u32_le(items.len().to_u32())
+    for s in items {
+        b.push_u32_le(s.len().to_u32())
+        b.push_str(s)
+    }
+    b
+}
+
+pub fn encode_bsl_bytes(items: Vec<Vec<u8>>) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    b.push_u32_le(items.len().to_u32())
+    for s in items {
+        b.push_u32_le(s.len().to_u32())
+        b.push_bytes(s)
+    }
+    b
+}
+
+pub fn decode_bsl(data: [u8]) -> Vec<str> {
+    let out = Vec.new<str>()
+    if data.len() < 4 {
+        return out
+    }
+    let count = read_u32_le(data, 0).to_u64()
+    let pos: u64 = 4
+    let i: u64 = 0
+    while i < count {
+        if pos + 4 > data.len() {
+            break
+        }
+        let n = read_u32_le(data, pos).to_u64()
+        pos = pos + 4
+        if pos + n > data.len() {
+            break
+        }
+        let s = std.text.from_utf8_lossy(data[pos..pos + n])
+        out.push(move s)
+        pos = pos + n
+        i = i + 1
+    }
+    out
+}
+
+pub fn decode_bsl_bytes(data: [u8]) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    if data.len() < 4 {
+        return out
+    }
+    let count = read_u32_le(data, 0).to_u64()
+    let pos: u64 = 4
+    let i: u64 = 0
+    while i < count {
+        if pos + 4 > data.len() {
+            break
+        }
+        let n = read_u32_le(data, pos).to_u64()
+        pos = pos + 4
+        if pos + n > data.len() {
+            break
+        }
+        let item = data[pos..pos + n].to_vec()
+        out.push(move item)
+        pos = pos + n
+        i = i + 1
+    }
+    out
+}
+
+pub fn push_lp(mut out: Vec<u8>, data: [u8]) {
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+pub fn push_lp_str(mut out: Vec<u8>, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+pub fn read_u16_le(data: [u8], off: u64) -> u16 {
+    std.bytes.load_u16_le(data, off)
+}
+
+pub fn read_u32_le(data: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(data, off)
+}
+
+pub fn read_u64_le(data: [u8], off: u64) -> u64 {
+    std.bytes.load_u64_le(data, off)
+}
+
+pub fn u32_le_bytes(v: u32) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(4u64)
+    b.push_u32_le(v)
+    b
+}
+
+pub fn u64_le_bytes(v: u64) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(8u64)
+    b.push_u64_le(v)
+    b
+}
+
+pub fn push_kv(mut list: Vec<str>, key: str, val: str) {
+    list.push(key.clone())
+    list.push(val.clone())
+}

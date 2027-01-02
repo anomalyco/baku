@@ -1,0 +1,877 @@
+namespace ba_snow_gpu
+
+// Bit-for-bit port of crates/ba-snow-gpu/shaders/wind.wgsl.
+//
+// UBO C (WIND_UBO_WORDS = 48, dynamic):
+//   words  0..27  Frame (only voxelise reads frame.pages.w = u_param(3))
+//   words 28..43  WindGrid (loaded through kws_load_grid(28))
+//   words 44..47  step (f32x4: x = f_param(44), y = f_param(45),
+//                            z = f_param(46), w = f_param(47))
+//
+// Binding map (only the subset each kernel actually uses is opened):
+//   RO: 8=wind_field, 13=shapes, 14=poses, 15=lattice
+//   RW: 16=wind_out, 17=wind_solid, 18=wind_scratch,
+//       19=wind_pressure, 20=wind_div, 21=wind_mask
+//
+// wind_advect_forward never opens 18=wind_scratch (it writes 16=wind_out).
+// All 8 kernels use the 2D ROW=65535 dispatch mapping via k_flat_id(256).
+
+// ---------------------------------------------------------------------------
+// Grid / indexing helpers (recorded inline into the active ComputeRecord)
+// ---------------------------------------------------------------------------
+
+priv fn kw_cell_count(grid: KWindGrid) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    grid.dims.x.mul(grid.dims.y).mul(grid.dims.z)
+}
+
+priv fn kw_cell_of(grid: KWindGrid, i: graphics.shaders.Uint) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    let d = grid.dims
+    let x = i.rem(d.x)
+    let y = i.div(d.x).rem(d.y)
+    let z = i.div(d.x.mul(d.y))
+    ku3(x, y, z)
+}
+
+priv fn kw_index_of(grid: KWindGrid, c: graphics.shaders.UVec3) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let d = grid.dims
+    c.x.add(d.x.mul(c.y.add(d.y.mul(c.z))))
+}
+
+priv fn kw_field_idx(
+    x: graphics.shaders.Uint,
+    y: graphics.shaders.Uint,
+    z: graphics.shaders.Uint,
+    row: graphics.shaders.Uint,
+    sheet: graphics.shaders.Uint,
+) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    x.add(row.mul(y)).add(sheet.mul(z))
+}
+
+priv fn kw_cell_center(grid: KWindGrid, c: graphics.shaders.UVec3) -> graphics.shaders.Vec3 needs { graphics.shaders.Build } {
+    let org = grid.origin_cell.xyz()
+    let cf = k_u3_to_v3(c)
+    org.add(cf.add(kv3s(kf(0.5f32))).mul(kv3s(grid.origin_cell.w)))
+}
+
+priv fn kw_is_inflow(grid: KWindGrid, c: graphics.shaders.UVec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    let d = grid.dims
+    let m = grid.mean.xyz()
+    let eps = kf(1.0e-6f32)
+    let low_x = c.x.eq(ku(0u32)).and(m.x.gt(eps))
+    let high_x = c.x.add(ku(1u32)).eq(d.x).and(m.x.lt(eps.neg()))
+    let low_y = c.y.eq(ku(0u32)).and(m.y.gt(eps))
+    let high_y = c.y.add(ku(1u32)).eq(d.y).and(m.y.lt(eps.neg()))
+    let low_z = c.z.eq(ku(0u32)).and(m.z.gt(eps))
+    let high_z = c.z.add(ku(1u32)).eq(d.z).and(m.z.lt(eps.neg()))
+    low_x.or(high_x).or(low_y).or(high_y).or(low_z).or(high_z)
+}
+
+priv fn kw_is_fixed(
+    grid: KWindGrid,
+    n: graphics.shaders.IVec3,
+    w: graphics.shaders.Scalar,
+) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    let c = ku3(n.x.to_uint(), n.y.to_uint(), n.z.to_uint())
+    w.gt(kf(0.5f32)).or(kw_is_inflow(grid, c))
+}
+
+priv fn kw_draws_in(
+    grid: KWindGrid,
+    c: graphics.shaders.UVec3,
+    v: graphics.shaders.Vec3,
+) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    let d = grid.dims
+    let z0 = kf(0.0f32)
+    let low = c.x.eq(ku(0u32)).and(v.x.gt(z0))
+        .or(c.y.eq(ku(0u32)).and(v.y.gt(z0)))
+        .or(c.z.eq(ku(0u32)).and(v.z.gt(z0)))
+    let high = c.x.eq(d.x.sub(ku(1u32))).and(v.x.lt(z0))
+        .or(c.y.eq(d.y.sub(ku(1u32))).and(v.y.lt(z0)))
+        .or(c.z.eq(d.z.sub(ku(1u32))).and(v.z.lt(z0)))
+    low.or(high)
+}
+
+priv fn kw_neighbor_index(grid: KWindGrid, c: graphics.shaders.IVec3) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let d = grid.dims
+    let hi = ki3(
+        d.x.to_int().sub(ki(1i32)),
+        d.y.to_int().sub(ki(1i32)),
+        d.z.to_int().sub(ki(1i32)),
+    )
+    let k = k_i3_clamp(c, ki3(ki(0i32), ki(0i32), ki(0i32)), hi)
+    kw_index_of(grid, ku3(k.x.to_uint(), k.y.to_uint(), k.z.to_uint()))
+}
+
+priv fn kw_oob(grid: KWindGrid, n: graphics.shaders.IVec3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    let d = grid.dims
+    n.x.lt(ki(0i32)).or(n.y.lt(ki(0i32))).or(n.z.lt(ki(0i32)))
+        .or(n.x.ge(d.x.to_int())).or(n.y.ge(d.y.to_int())).or(n.z.ge(d.z.to_int()))
+}
+
+// ---------------------------------------------------------------------------
+// Base / expanded face velocity components
+// ---------------------------------------------------------------------------
+
+priv fn kw_base_x(
+    grid: KWindGrid,
+    wind_field: RoBuf,
+    n: graphics.shaders.IVec3,
+    self_x: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let d = grid.dims
+    let hi = ki3(d.x.to_int().sub(ki(1i32)), d.y.to_int().sub(ki(1i32)), d.z.to_int().sub(ki(1i32)))
+    let cc = k_i3_clamp(n, ki3(ki(0i32), ki(0i32), ki(0i32)), hi)
+    let i = kw_index_of(grid, ku3(cc.x.to_uint(), cc.y.to_uint(), cc.z.to_uint()))
+    let other = wind_field.f4_at(i)
+    let fixed = kw_is_fixed(grid, n, other.w)
+    let blended = kf(0.5f32).mul(self_x.add(other.x))
+    let val = k_sel_f(fixed, other.x, blended)
+    k_sel_f(kw_oob(grid, n).not(), val, self_x)
+}
+
+priv fn kw_base_y(
+    grid: KWindGrid,
+    wind_field: RoBuf,
+    n: graphics.shaders.IVec3,
+    self_y: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let d = grid.dims
+    let hi = ki3(d.x.to_int().sub(ki(1i32)), d.y.to_int().sub(ki(1i32)), d.z.to_int().sub(ki(1i32)))
+    let cc = k_i3_clamp(n, ki3(ki(0i32), ki(0i32), ki(0i32)), hi)
+    let i = kw_index_of(grid, ku3(cc.x.to_uint(), cc.y.to_uint(), cc.z.to_uint()))
+    let other = wind_field.f4_at(i)
+    let fixed = kw_is_fixed(grid, n, other.w)
+    let blended = kf(0.5f32).mul(self_y.add(other.y))
+    let val = k_sel_f(fixed, other.y, blended)
+    k_sel_f(kw_oob(grid, n).not(), val, self_y)
+}
+
+priv fn kw_base_z(
+    grid: KWindGrid,
+    wind_field: RoBuf,
+    n: graphics.shaders.IVec3,
+    self_z: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let d = grid.dims
+    let hi = ki3(d.x.to_int().sub(ki(1i32)), d.y.to_int().sub(ki(1i32)), d.z.to_int().sub(ki(1i32)))
+    let cc = k_i3_clamp(n, ki3(ki(0i32), ki(0i32), ki(0i32)), hi)
+    let i = kw_index_of(grid, ku3(cc.x.to_uint(), cc.y.to_uint(), cc.z.to_uint()))
+    let other = wind_field.f4_at(i)
+    let fixed = kw_is_fixed(grid, n, other.w)
+    let blended = kf(0.5f32).mul(self_z.add(other.z))
+    let val = k_sel_f(fixed, other.z, blended)
+    k_sel_f(kw_oob(grid, n).not(), val, self_z)
+}
+
+priv fn kw_divergence_at(
+    grid: KWindGrid,
+    wind_field: RoBuf,
+    c: graphics.shaders.UVec3,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let ci = k_u3_to_i3(c)
+    let v = wind_field.f4_at(kw_index_of(grid, c)).xyz()
+    let xp = kw_base_x(grid, wind_field, ci.add(ki3(ki(1i32), ki(0i32), ki(0i32))), v.x)
+    let xm = kw_base_x(grid, wind_field, ci.add(ki3(ki(-1i32), ki(0i32), ki(0i32))), v.x)
+    let yp = kw_base_y(grid, wind_field, ci.add(ki3(ki(0i32), ki(1i32), ki(0i32))), v.y)
+    let ym = kw_base_y(grid, wind_field, ci.add(ki3(ki(0i32), ki(-1i32), ki(0i32))), v.y)
+    let zp = kw_base_z(grid, wind_field, ci.add(ki3(ki(0i32), ki(0i32), ki(1i32))), v.z)
+    let zm = kw_base_z(grid, wind_field, ci.add(ki3(ki(0i32), ki(0i32), ki(-1i32))), v.z)
+    xp.sub(xm).add(yp).sub(ym).add(zp).sub(zm).div(grid.origin_cell.w)
+}
+
+priv fn kw_pressure_neighbor(
+    grid: KWindGrid,
+    wind_pressure: RwBuf,
+    wind_mask: RwBuf,
+    c: graphics.shaders.IVec3,
+    self_p: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let res = graphics.shaders.local_f32(kf(0.0f32))
+    graphics.shaders.begin_if(kw_oob(grid, c).not())
+        let i = kw_index_of(grid, ku3(c.x.to_uint(), c.y.to_uint(), c.z.to_uint()))
+        let m = wind_mask.u(i)
+        let p = wind_pressure.f(i)
+        res.set(k_sel_f(m.eq(ku(0u32)), p, self_p))
+    graphics.shaders.end_if()
+    res.get()
+}
+
+// ---------------------------------------------------------------------------
+// Reusable ComputeFns (each emitted once per compute program that uses it)
+// ---------------------------------------------------------------------------
+
+priv fn kw_rec_gust_wind() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("kw_gust_wind", [
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let px = b.arg_f32(0u32)
+    let py = b.arg_f32(1u32)
+    let pz = b.arg_f32(2u32)
+    let time = b.arg_f32(3u32)
+    let gust = b.arg_f32(4u32)
+    let grid = kws_load_grid(28u32)
+    let m = grid.mean.xyz()
+    let speed = m.length()
+    let res = LVec3.new(kv3s(kf(0.0f32)))
+    graphics.shaders.begin_if(speed.ge(kf(1.0e-6f32)))
+        let dir = m.div(kv3s(speed))
+        let up = k_sel_v3(
+            dir.z.abs().gt(kf(0.9f32)),
+            kv3(kf(1.0f32), kf(0.0f32), kf(0.0f32)),
+            kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)),
+        )
+        let cr = dir.cross(up)
+        let side = cr.div(kv3s(cr.length()))
+        let bin = dir.cross(side)
+        let seed = grid.eddy.z
+        let p = kv3(px, py, pz)
+        let phase = p.dot(dir).mul(kf(0.75f32)).sub(time.mul(kf(0.8f32))).add(seed.mul(kf(0.37f32)))
+        let s1 = phase.sin()
+        let s2 = phase.mul(kf(0.47f32)).add(kf(1.3f32)).add(time.mul(kf(0.13f32))).sin()
+        let strength = kf(1.0f32).add(gust.mul(kf(0.65f32).mul(s1).add(kf(0.35f32).mul(s2))))
+        let turn = gust.mul(kf(0.16f32))
+        let ph2 = phase.mul(kf(0.61f32)).add(kf(0.4f32))
+        let ph3 = phase.mul(kf(0.39f32)).add(time.mul(kf(0.09f32)))
+        let side_term = side.times(ph2.sin())
+        let bin_term = bin.times(kf(0.7f32).mul(ph3.cos()))
+        let dsum = dir.add(side_term.add(bin_term).times(turn))
+        let d = dsum.div(kv3s(dsum.length()))
+        res.set(d.times(speed).times(strength.max(kf(0.0f32))))
+    graphics.shaders.end_if()
+    let r = res.get()
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(r.x),
+        graphics.shaders.arg_f32(r.y),
+        graphics.shaders.arg_f32(r.z),
+    ])
+}
+
+priv fn kw_call_gust(
+    h: graphics.shaders.ComputeFn,
+    p: graphics.shaders.Vec3,
+    time: graphics.shaders.Scalar,
+    gust: graphics.shaders.Scalar,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(p.x),
+        graphics.shaders.arg_f32(p.y),
+        graphics.shaders.arg_f32(p.z),
+        graphics.shaders.arg_f32(time),
+        graphics.shaders.arg_f32(gust),
+    ])
+    kv3(r.f32(0u32), r.f32(1u32), r.f32(2u32))
+}
+
+priv fn kw_rec_trilinear_ro(wind_field: RoBuf) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("kw_trilinear_ro", [
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let px = b.arg_f32(0u32)
+    let py = b.arg_f32(1u32)
+    let pz = b.arg_f32(2u32)
+    let grid = kws_load_grid(28u32)
+    let d = grid.dims
+    let dims = k_u3_to_v3(ku3(d.x, d.y, d.z))
+    let f = kv3(px, py, pz).sub(grid.origin_cell.xyz())
+        .div(kv3s(grid.origin_cell.w))
+        .sub(kv3s(kf(0.5f32)))
+        .clamp(kv3s(kf(0.0f32)), dims.sub(kv3s(kf(1.0f32))))
+    let ii = k_v3_to_i3(f.floor())
+    let t = f.sub(k_i3_to_v3(ii))
+    let hi = ki3(d.x.to_int().sub(ki(1i32)), d.y.to_int().sub(ki(1i32)), d.z.to_int().sub(ki(1i32)))
+    let i0 = k_i3_clamp(ii, ki3(ki(0i32), ki(0i32), ki(0i32)), hi)
+    let i1 = i0.add(ki3(ki(1i32), ki(1i32), ki(1i32))).min(hi)
+    let row = d.x
+    let sheet = d.x.mul(d.y)
+    let x0 = i0.x.to_uint()
+    let y0 = i0.y.to_uint()
+    let z0 = i0.z.to_uint()
+    let x1 = i1.x.to_uint()
+    let y1 = i1.y.to_uint()
+    let z1 = i1.z.to_uint()
+    let v000 = wind_field.f4_at(kw_field_idx(x0, y0, z0, row, sheet))
+    let v100 = wind_field.f4_at(kw_field_idx(x1, y0, z0, row, sheet))
+    let v010 = wind_field.f4_at(kw_field_idx(x0, y1, z0, row, sheet))
+    let v110 = wind_field.f4_at(kw_field_idx(x1, y1, z0, row, sheet))
+    let v001 = wind_field.f4_at(kw_field_idx(x0, y0, z1, row, sheet))
+    let v101 = wind_field.f4_at(kw_field_idx(x1, y0, z1, row, sheet))
+    let v011 = wind_field.f4_at(kw_field_idx(x0, y1, z1, row, sheet))
+    let v111 = wind_field.f4_at(kw_field_idx(x1, y1, z1, row, sheet))
+    let va = v000.mix(v100, t.x)
+    let vb = v010.mix(v110, t.x)
+    let vc = v001.mix(v101, t.x)
+    let ve = v011.mix(v111, t.x)
+    let res = va.mix(vb, t.y).mix(vc.mix(ve, t.y), t.z)
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(res.x),
+        graphics.shaders.arg_f32(res.y),
+        graphics.shaders.arg_f32(res.z),
+        graphics.shaders.arg_f32(res.w),
+    ])
+}
+
+priv fn kw_rec_trilinear_rw(wind_scratch: RwBuf) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("kw_trilinear_rw", [
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let px = b.arg_f32(0u32)
+    let py = b.arg_f32(1u32)
+    let pz = b.arg_f32(2u32)
+    let grid = kws_load_grid(28u32)
+    let d = grid.dims
+    let dims = k_u3_to_v3(ku3(d.x, d.y, d.z))
+    let f = kv3(px, py, pz).sub(grid.origin_cell.xyz())
+        .div(kv3s(grid.origin_cell.w))
+        .sub(kv3s(kf(0.5f32)))
+        .clamp(kv3s(kf(0.0f32)), dims.sub(kv3s(kf(1.0f32))))
+    let ii = k_v3_to_i3(f.floor())
+    let t = f.sub(k_i3_to_v3(ii))
+    let hi = ki3(d.x.to_int().sub(ki(1i32)), d.y.to_int().sub(ki(1i32)), d.z.to_int().sub(ki(1i32)))
+    let i0 = k_i3_clamp(ii, ki3(ki(0i32), ki(0i32), ki(0i32)), hi)
+    let i1 = i0.add(ki3(ki(1i32), ki(1i32), ki(1i32))).min(hi)
+    let row = d.x
+    let sheet = d.x.mul(d.y)
+    let x0 = i0.x.to_uint()
+    let y0 = i0.y.to_uint()
+    let z0 = i0.z.to_uint()
+    let x1 = i1.x.to_uint()
+    let y1 = i1.y.to_uint()
+    let z1 = i1.z.to_uint()
+    let v000 = wind_scratch.f4_at(kw_field_idx(x0, y0, z0, row, sheet))
+    let v100 = wind_scratch.f4_at(kw_field_idx(x1, y0, z0, row, sheet))
+    let v010 = wind_scratch.f4_at(kw_field_idx(x0, y1, z0, row, sheet))
+    let v110 = wind_scratch.f4_at(kw_field_idx(x1, y1, z0, row, sheet))
+    let v001 = wind_scratch.f4_at(kw_field_idx(x0, y0, z1, row, sheet))
+    let v101 = wind_scratch.f4_at(kw_field_idx(x1, y0, z1, row, sheet))
+    let v011 = wind_scratch.f4_at(kw_field_idx(x0, y1, z1, row, sheet))
+    let v111 = wind_scratch.f4_at(kw_field_idx(x1, y1, z1, row, sheet))
+    let va = v000.mix(v100, t.x)
+    let vb = v010.mix(v110, t.x)
+    let vc = v001.mix(v101, t.x)
+    let ve = v011.mix(v111, t.x)
+    let res = va.mix(vb, t.y).mix(vc.mix(ve, t.y), t.z)
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(res.x),
+        graphics.shaders.arg_f32(res.y),
+        graphics.shaders.arg_f32(res.z),
+        graphics.shaders.arg_f32(res.w),
+    ])
+}
+
+priv fn kw_call_trilinear(
+    h: graphics.shaders.ComputeFn,
+    pos: graphics.shaders.Vec3,
+) -> graphics.shaders.Vec4 needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(pos.x),
+        graphics.shaders.arg_f32(pos.y),
+        graphics.shaders.arg_f32(pos.z),
+    ])
+    kv4(r.f32(0u32), r.f32(1u32), r.f32(2u32), r.f32(3u32))
+}
+
+priv fn kw_rec_stencil_bound(wind_field: RoBuf) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("kw_stencil_bound", [
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let px = b.arg_f32(0u32)
+    let py = b.arg_f32(1u32)
+    let pz = b.arg_f32(2u32)
+    let high_flag = b.arg_u32(3u32)
+    let grid = kws_load_grid(28u32)
+    let d = grid.dims
+    let dims = k_u3_to_v3(ku3(d.x, d.y, d.z))
+    let f = kv3(px, py, pz).sub(grid.origin_cell.xyz())
+        .div(kv3s(grid.origin_cell.w))
+        .sub(kv3s(kf(0.5f32)))
+        .clamp(kv3s(kf(0.0f32)), dims.sub(kv3s(kf(1.0f32))))
+    let ii = k_v3_to_i3(f.floor())
+    let hi = ki3(d.x.to_int().sub(ki(1i32)), d.y.to_int().sub(ki(1i32)), d.z.to_int().sub(ki(1i32)))
+    let i0 = k_i3_clamp(ii, ki3(ki(0i32), ki(0i32), ki(0i32)), hi)
+    let i1 = i0.add(ki3(ki(1i32), ki(1i32), ki(1i32))).min(hi)
+    let row = d.x
+    let sheet = d.x.mul(d.y)
+    let high = high_flag.eq(ku(1u32))
+    let acc = LVec3.new(k_sel_v3(high, kv3s(kf(-1.0e30f32)), kv3s(kf(1.0e30f32))))
+    let kk = graphics.shaders.begin_for(ku(0u32), ku(8u32), 8u32)
+    let bx = kk.bit_and(ku(1u32)).eq(ku(0u32)).not()
+    let by = kk.bit_and(ku(2u32)).eq(ku(0u32)).not()
+    let bz = kk.bit_and(ku(4u32)).eq(ku(0u32)).not()
+    let cx = k_sel_i(bx, i1.x, i0.x)
+    let cy = k_sel_i(by, i1.y, i0.y)
+    let cz = k_sel_i(bz, i1.z, i0.z)
+    let v = wind_field.f4_at(kw_field_idx(cx.to_uint(), cy.to_uint(), cz.to_uint(), row, sheet)).xyz()
+    acc.set(k_sel_v3(high, acc.get().max(v), acc.get().min(v)))
+    graphics.shaders.end_for()
+    let r = acc.get()
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(r.x),
+        graphics.shaders.arg_f32(r.y),
+        graphics.shaders.arg_f32(r.z),
+    ])
+}
+
+priv fn kw_call_stencil(
+    h: graphics.shaders.ComputeFn,
+    pos: graphics.shaders.Vec3,
+    high: graphics.shaders.Bool,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(pos.x),
+        graphics.shaders.arg_f32(pos.y),
+        graphics.shaders.arg_f32(pos.z),
+        graphics.shaders.arg_u32(k_sel_u(high, ku(1u32), ku(0u32))),
+    ])
+    kv3(r.f32(0u32), r.f32(1u32), r.f32(2u32))
+}
+
+priv fn kw_rec_curl_at(wind_scratch: RwBuf) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("kw_curl_at", [
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let cx = b.arg_u32(0u32)
+    let cy = b.arg_u32(1u32)
+    let cz = b.arg_u32(2u32)
+    let grid = kws_load_grid(28u32)
+    let ci = k_u3_to_i3(ku3(cx, cy, cz))
+    let ix = ki3(ki(1i32), ki(0i32), ki(0i32))
+    let iy = ki3(ki(0i32), ki(1i32), ki(0i32))
+    let iz = ki3(ki(0i32), ki(0i32), ki(1i32))
+    let px = kw_neighbor_index(grid, ci.add(ix))
+    let mx = kw_neighbor_index(grid, ci.sub(ix))
+    let py = kw_neighbor_index(grid, ci.add(iy))
+    let my = kw_neighbor_index(grid, ci.sub(iy))
+    let pz = kw_neighbor_index(grid, ci.add(iz))
+    let mz = kw_neighbor_index(grid, ci.sub(iz))
+    let ux1 = wind_scratch.f4_at(px).xyz()
+    let ux0 = wind_scratch.f4_at(mx).xyz()
+    let uy1 = wind_scratch.f4_at(py).xyz()
+    let uy0 = wind_scratch.f4_at(my).xyz()
+    let uz1 = wind_scratch.f4_at(pz).xyz()
+    let uz0 = wind_scratch.f4_at(mz).xyz()
+    let s = kf(0.5f32).div(grid.origin_cell.w)
+    let res = kv3(
+        uz1.y.sub(uz0.y).sub(uy1.z.sub(uy0.z)),
+        ux1.z.sub(ux0.z).sub(uz1.x.sub(uz0.x)),
+        uy1.x.sub(uy0.x).sub(ux1.y.sub(ux0.y)),
+    ).times(s)
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(res.x),
+        graphics.shaders.arg_f32(res.y),
+        graphics.shaders.arg_f32(res.z),
+    ])
+}
+
+priv fn kw_call_curl(
+    h: graphics.shaders.ComputeFn,
+    c: graphics.shaders.UVec3,
+) -> graphics.shaders.Vec3 needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_u32(c.x),
+        graphics.shaders.arg_u32(c.y),
+        graphics.shaders.arg_u32(c.z),
+    ])
+    kv3(r.f32(0u32), r.f32(1u32), r.f32(2u32))
+}
+
+priv fn kw_rec_face() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("kw_face", [
+        graphics.shaders.FnParam.in_i32(),
+        graphics.shaders.FnParam.in_i32(),
+        graphics.shaders.FnParam.in_i32(),
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let nx = b.arg_i32(0u32)
+    let ny = b.arg_i32(1u32)
+    let nz = b.arg_i32(2u32)
+    let comp = b.arg_u32(3u32)
+    let sign = b.arg_f32(4u32)
+    let self_v = b.arg_f32(5u32)
+    let p_self = b.arg_f32(6u32)
+    let h = b.arg_f32(7u32)
+    let grid = kws_load_grid(28u32)
+    let wind_field = ro_buf(8u32)
+    let wind_pressure = rw_buf(19u32)
+    let n = ki3(nx, ny, nz)
+    let d = grid.dims
+    let hi = ki3(d.x.to_int().sub(ki(1i32)), d.y.to_int().sub(ki(1i32)), d.z.to_int().sub(ki(1i32)))
+    let cc = k_i3_clamp(n, ki3(ki(0i32), ki(0i32), ki(0i32)), hi)
+    let i = kw_index_of(grid, ku3(cc.x.to_uint(), cc.y.to_uint(), cc.z.to_uint()))
+    let other = wind_field.f4_at(i)
+    let fixed = kw_is_fixed(grid, n, other.w)
+    let oc = k_sel_f(comp.eq(ku(0u32)), other.x, k_sel_f(comp.eq(ku(1u32)), other.y, other.z))
+    let base = k_sel_f(fixed, oc, kf(0.5f32).mul(self_v.add(oc)))
+    let po = k_sel_f(fixed, p_self, wind_pressure.f(i))
+    let val = base.sub(sign.mul(po.sub(p_self)).div(h))
+    let oob_val = self_v.add(sign.mul(p_self).div(h))
+    let res = k_sel_f(kw_oob(grid, n).not(), val, oob_val)
+    graphics.shaders.end_fn([graphics.shaders.arg_f32(res)])
+}
+
+priv fn kw_call_face(
+    h: graphics.shaders.ComputeFn,
+    n: graphics.shaders.IVec3,
+    comp: u32,
+    sign: graphics.shaders.Scalar,
+    self_v: graphics.shaders.Scalar,
+    p_self: graphics.shaders.Scalar,
+    hcell: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let r = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_i32(n.x),
+        graphics.shaders.arg_i32(n.y),
+        graphics.shaders.arg_i32(n.z),
+        graphics.shaders.arg_u32(ku(comp)),
+        graphics.shaders.arg_f32(sign),
+        graphics.shaders.arg_f32(self_v),
+        graphics.shaders.arg_f32(p_self),
+        graphics.shaders.arg_f32(hcell),
+    ])
+    r.f32(0u32)
+}
+
+priv fn kw_rec_relax(
+    wind_pressure: RwBuf,
+    wind_mask: RwBuf,
+    wind_div: RwBuf,
+) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let b = graphics.shaders.begin_fn("kw_relax", [
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.in_u32(),
+    ], .Default)
+    let id = b.arg_u32(0u32)
+    let color = b.arg_u32(1u32)
+    let grid = kws_load_grid(28u32)
+    let c = kw_cell_of(grid, id)
+    let parity = c.x.add(c.y).add(c.z).bit_and(ku(1u32))
+    graphics.shaders.begin_if(parity.eq(color))
+        let mid = wind_mask.u(id)
+        graphics.shaders.begin_if(mid.eq(ku(0u32)))
+            let p_self = wind_pressure.f(id)
+            let ci = k_u3_to_i3(c)
+            let n1 = kw_pressure_neighbor(grid, wind_pressure, wind_mask, ci.add(ki3(ki(1i32), ki(0i32), ki(0i32))), p_self)
+            let n2 = kw_pressure_neighbor(grid, wind_pressure, wind_mask, ci.add(ki3(ki(-1i32), ki(0i32), ki(0i32))), p_self)
+            let n3 = kw_pressure_neighbor(grid, wind_pressure, wind_mask, ci.add(ki3(ki(0i32), ki(1i32), ki(0i32))), p_self)
+            let n4 = kw_pressure_neighbor(grid, wind_pressure, wind_mask, ci.add(ki3(ki(0i32), ki(-1i32), ki(0i32))), p_self)
+            let n5 = kw_pressure_neighbor(grid, wind_pressure, wind_mask, ci.add(ki3(ki(0i32), ki(0i32), ki(1i32))), p_self)
+            let n6 = kw_pressure_neighbor(grid, wind_pressure, wind_mask, ci.add(ki3(ki(0i32), ki(0i32), ki(-1i32))), p_self)
+            let sum = n1.add(n2).add(n3).add(n4).add(n5).add(n6)
+            let h = grid.origin_cell.w
+            let gs = sum.sub(h.mul(h).mul(wind_div.f(id))).div(kf(6.0f32))
+            wind_pressure.set_f(id, p_self.mix(gs, kf(1.85f32)))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(mid.eq(ku(0u32)).not())
+            wind_pressure.set_f(id, kf(0.0f32))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_fn([])
+}
+
+// ---------------------------------------------------------------------------
+// Kernels (all workgroup_size 256, 1, 1)
+// ---------------------------------------------------------------------------
+
+pub fn prog_wind_init() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let wind_out = rw_buf(16u32)
+        let grid = kws_load_grid(28u32)
+        let i = k_flat_id(256u32)
+        graphics.shaders.return_if(i.ge(kw_cell_count(grid)))
+        let m = grid.mean.xyz()
+        wind_out.set_f4_at(i, kv4(m.x, m.y, m.z, kf(0.0f32)))
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_wind_voxelise() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let h_collide = kcol_define_collide()
+        let wind_solid = rw_buf(17u32)
+        let grid = kws_load_grid(28u32)
+        let cell = k_flat_id(256u32)
+        graphics.shaders.return_if(cell.ge(kw_cell_count(grid)))
+        let c = kw_cell_of(grid, cell)
+        let x = kw_cell_center(grid, c)
+        let sub = f_param(46u32).max(kf(0.0f32)).to_uint()
+        let count = u_param(3u32)
+        let best = graphics.shaders.local_f32(kf(1.0e30f32))
+        let vel = LVec3.new(kv3s(kf(0.0f32)))
+        let hit = graphics.shaders.local_bool(kb(false))
+        let ii = graphics.shaders.local_u32(ku(0u32))
+        graphics.shaders.begin_compute_loop(K_UNBOUNDED_ITERS)
+            graphics.shaders.break_if(ii.get().ge(count))
+            let h = kcol_call_collide(h_collide, ii.get(), sub, x)
+            let cond = h.phi.le(kf(0.0f32)).and(h.phi.lt(best.get()))
+            graphics.shaders.begin_if(cond)
+                best.set(h.phi)
+                vel.set(h.velocity)
+                hit.set(kb(true))
+            graphics.shaders.end_if()
+            ii.set(ii.get().add(ku(1u32)))
+        graphics.shaders.end_compute_loop()
+        let v = vel.get()
+        let store = k_sel_v4(
+            hit.get(),
+            kv4(v.x, v.y, v.z, kf(1.0f32)),
+            kv4s(kf(0.0f32)),
+        )
+        wind_solid.set_f4_at(cell, store)
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_wind_advect_forward() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let wind_field = ro_buf(8u32)
+        let wind_out = rw_buf(16u32)
+        let wind_solid = rw_buf(17u32)
+        let h_gust = kw_rec_gust_wind()
+        let h_tri = kw_rec_trilinear_ro(wind_field)
+        let grid = kws_load_grid(28u32)
+        let step_x = f_param(44u32)
+        let step_y = f_param(45u32)
+        let step_w = f_param(47u32)
+        let i = k_flat_id(256u32)
+        graphics.shaders.return_if(i.ge(kw_cell_count(grid)))
+        let c = kw_cell_of(grid, i)
+        let s = wind_solid.f4_at(i)
+        let out = LVec4.new(kv4s(kf(0.0f32)))
+        let done = graphics.shaders.local_bool(kb(false))
+        graphics.shaders.begin_if(s.w.gt(kf(0.5f32)))
+            out.set(s)
+            done.set(kb(true))
+        graphics.shaders.end_if()
+        let x = kw_cell_center(grid, c)
+        graphics.shaders.begin_if(done.get().not().and(kw_is_inflow(grid, c)))
+            let g = kw_call_gust(h_gust, x, step_x, step_w)
+            out.set(kv4(g.x, g.y, g.z, kf(0.0f32)))
+            done.set(kb(true))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(done.get().not())
+            let u = wind_field.f4_at(i).xyz()
+            let src = x.sub(u.times(step_y))
+            let tri = kw_call_trilinear(h_tri, src).xyz()
+            out.set(kv4(tri.x, tri.y, tri.z, kf(0.0f32)))
+        graphics.shaders.end_if()
+        wind_out.set_f4_at(i, out.get())
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_wind_advect_correct() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let wind_field = ro_buf(8u32)
+        let wind_out = rw_buf(16u32)
+        let wind_solid = rw_buf(17u32)
+        let wind_scratch = rw_buf(18u32)
+        let h_gust = kw_rec_gust_wind()
+        let h_tri = kw_rec_trilinear_rw(wind_scratch)
+        let h_stencil = kw_rec_stencil_bound(wind_field)
+        let h_curl = kw_rec_curl_at(wind_scratch)
+        let grid = kws_load_grid(28u32)
+        let step_x = f_param(44u32)
+        let step_y = f_param(45u32)
+        let step_w = f_param(47u32)
+        let i = k_flat_id(256u32)
+        graphics.shaders.return_if(i.ge(kw_cell_count(grid)))
+        let c = kw_cell_of(grid, i)
+        let s = wind_solid.f4_at(i)
+        let out = LVec4.new(kv4s(kf(0.0f32)))
+        let done = graphics.shaders.local_bool(kb(false))
+        graphics.shaders.begin_if(s.w.gt(kf(0.5f32)))
+            out.set(s)
+            done.set(kb(true))
+        graphics.shaders.end_if()
+        let x = kw_cell_center(grid, c)
+        graphics.shaders.begin_if(done.get().not().and(kw_is_inflow(grid, c)))
+            let g = kw_call_gust(h_gust, x, step_x, step_w)
+            out.set(kv4(g.x, g.y, g.z, kf(0.0f32)))
+            done.set(kb(true))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(done.get().not())
+            let u0 = wind_field.f4_at(i).xyz()
+            let xt = wind_scratch.f4_at(i).xyz()
+            let back_pos = x.add(xt.times(step_y))
+            let back = kw_call_trilinear(h_tri, back_pos).xyz()
+            let v0 = xt.add(u0.sub(back).times(kf(0.5f32)))
+            let src = x.sub(u0.times(step_y))
+            let bound_lo = kw_call_stencil(h_stencil, src, kb(false))
+            let bound_hi = kw_call_stencil(h_stencil, src, kb(true))
+            let v1 = v0.clamp(bound_lo, bound_hi)
+            let ci = k_u3_to_i3(c)
+            let hi3 = ki3(
+                grid.dims.x.to_int().sub(ki(1i32)),
+                grid.dims.y.to_int().sub(ki(1i32)),
+                grid.dims.z.to_int().sub(ki(1i32)),
+            )
+            let z3 = ki3(ki(0i32), ki(0i32), ki(0i32))
+            let dx = ki3(ki(1i32), ki(0i32), ki(0i32))
+            let dy = ki3(ki(0i32), ki(1i32), ki(0i32))
+            let dz = ki3(ki(0i32), ki(0i32), ki(1i32))
+            let omega = kw_call_curl(h_curl, c)
+            let cm = k_i3_clamp(ci.sub(dx), z3, hi3)
+            let cp = k_i3_clamp(ci.add(dx), z3, hi3)
+            let dm = k_i3_clamp(ci.sub(dy), z3, hi3)
+            let dp = k_i3_clamp(ci.add(dy), z3, hi3)
+            let em = k_i3_clamp(ci.sub(dz), z3, hi3)
+            let ep = k_i3_clamp(ci.add(dz), z3, hi3)
+            let mx = kw_call_curl(h_curl, ku3(cm.x.to_uint(), cm.y.to_uint(), cm.z.to_uint())).length()
+            let px = kw_call_curl(h_curl, ku3(cp.x.to_uint(), cp.y.to_uint(), cp.z.to_uint())).length()
+            let my = kw_call_curl(h_curl, ku3(dm.x.to_uint(), dm.y.to_uint(), dm.z.to_uint())).length()
+            let py = kw_call_curl(h_curl, ku3(dp.x.to_uint(), dp.y.to_uint(), dp.z.to_uint())).length()
+            let mz = kw_call_curl(h_curl, ku3(em.x.to_uint(), em.y.to_uint(), em.z.to_uint())).length()
+            let pz = kw_call_curl(h_curl, ku3(ep.x.to_uint(), ep.y.to_uint(), ep.z.to_uint())).length()
+            let h = grid.origin_cell.w
+            let grad = kv3(px.sub(mx), py.sub(my), pz.sub(mz)).div(kv3s(kf(2.0f32).mul(h)))
+            let nrm = grad.div(kv3s(grad.length().max(kf(1.0e-12f32))))
+            let swirl = nrm.cross(omega).times(step_y.mul(kf(0.5f32)).mul(h))
+            let v = v1.add(swirl)
+            out.set(kv4(v.x, v.y, v.z, kf(0.0f32)))
+        graphics.shaders.end_if()
+        wind_out.set_f4_at(i, out.get())
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_wind_diverge() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let wind_field = ro_buf(8u32)
+        let wind_div = rw_buf(20u32)
+        let wind_mask = rw_buf(21u32)
+        let grid = kws_load_grid(28u32)
+        let i = k_flat_id(256u32)
+        graphics.shaders.return_if(i.ge(kw_cell_count(grid)))
+        let c = kw_cell_of(grid, i)
+        let w = wind_field.f4_at(i).w
+        let solid = kw_is_fixed(grid, k_u3_to_i3(c), w)
+        wind_mask.set_u(i, k_sel_u(solid, ku(1u32), ku(0u32)))
+        let divv = kw_divergence_at(grid, wind_field, c)
+        wind_div.set_f(i, k_sel_f(solid, kf(0.0f32), divv))
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_wind_pressure_red() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let wind_pressure = rw_buf(19u32)
+        let wind_div = rw_buf(20u32)
+        let wind_mask = rw_buf(21u32)
+        let h_relax = kw_rec_relax(wind_pressure, wind_mask, wind_div)
+        let grid = kws_load_grid(28u32)
+        let i = k_flat_id(256u32)
+        graphics.shaders.return_if(i.ge(kw_cell_count(grid)))
+        let _ = graphics.shaders.call_fn(h_relax, [
+            graphics.shaders.arg_u32(i),
+            graphics.shaders.arg_u32(ku(0u32)),
+        ])
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_wind_pressure_black() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let wind_pressure = rw_buf(19u32)
+        let wind_div = rw_buf(20u32)
+        let wind_mask = rw_buf(21u32)
+        let h_relax = kw_rec_relax(wind_pressure, wind_mask, wind_div)
+        let grid = kws_load_grid(28u32)
+        let i = k_flat_id(256u32)
+        graphics.shaders.return_if(i.ge(kw_cell_count(grid)))
+        let _ = graphics.shaders.call_fn(h_relax, [
+            graphics.shaders.arg_u32(i),
+            graphics.shaders.arg_u32(ku(1u32)),
+        ])
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_wind_project() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let wind_field = ro_buf(8u32)
+        let wind_out = rw_buf(16u32)
+        let wind_solid = rw_buf(17u32)
+        let wind_pressure = rw_buf(19u32)
+        let h_gust = kw_rec_gust_wind()
+        let h_face = kw_rec_face()
+        let grid = kws_load_grid(28u32)
+        let step_x = f_param(44u32)
+        let step_w = f_param(47u32)
+        let i = k_flat_id(256u32)
+        graphics.shaders.return_if(i.ge(kw_cell_count(grid)))
+        let c = kw_cell_of(grid, i)
+        let x = kw_cell_center(grid, c)
+        let s = wind_solid.f4_at(i)
+        let out = LVec4.new(kv4s(kf(0.0f32)))
+        let done = graphics.shaders.local_bool(kb(false))
+        graphics.shaders.begin_if(s.w.gt(kf(0.5f32)))
+            out.set(s)
+            done.set(kb(true))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(done.get().not().and(kw_is_inflow(grid, c)))
+            let g = kw_call_gust(h_gust, x, step_x, step_w)
+            out.set(kv4(g.x, g.y, g.z, kf(0.0f32)))
+            done.set(kb(true))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(done.get().not())
+            let ci = k_u3_to_i3(c)
+            let p_self = wind_pressure.f(i)
+            let v = wind_field.f4_at(i).xyz()
+            let h = grid.origin_cell.w
+            let neg1 = kf(-1.0f32)
+            let pos1 = kf(1.0f32)
+            let dx = ki3(ki(1i32), ki(0i32), ki(0i32))
+            let dy = ki3(ki(0i32), ki(1i32), ki(0i32))
+            let dz = ki3(ki(0i32), ki(0i32), ki(1i32))
+            let xm = kw_call_face(h_face, ci.sub(dx), 0u32, neg1, v.x, p_self, h)
+            let xp = kw_call_face(h_face, ci.add(dx), 0u32, pos1, v.x, p_self, h)
+            let ym = kw_call_face(h_face, ci.sub(dy), 1u32, neg1, v.y, p_self, h)
+            let yp = kw_call_face(h_face, ci.add(dy), 1u32, pos1, v.y, p_self, h)
+            let zm = kw_call_face(h_face, ci.sub(dz), 2u32, neg1, v.z, p_self, h)
+            let zp = kw_call_face(h_face, ci.add(dz), 2u32, pos1, v.z, p_self, h)
+            let u = LVec3.new(kv3(xm.add(xp), ym.add(yp), zm.add(zp)).times(kf(0.5f32)))
+            graphics.shaders.begin_if(kw_draws_in(grid, c, u.get()))
+                let g = kw_call_gust(h_gust, x, step_x, step_w)
+                u.set(g)
+            graphics.shaders.end_if()
+            let uu = u.get()
+            out.set(kv4(uu.x, uu.y, uu.z, kf(0.0f32)))
+        graphics.shaders.end_if()
+        wind_out.set_f4_at(i, out.get())
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}

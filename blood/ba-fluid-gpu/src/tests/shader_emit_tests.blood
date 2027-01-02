@@ -1,0 +1,97 @@
+namespace ba_fluid_gpu.tests
+
+priv fn emit_write_text(path: str, text: str) needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    assert ok
+}
+
+priv fn run_shader_sources_check() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let ids = ba_fluid_gpu.k.all_kernel_ids()
+    let emit_dir = std.sys.Env.var("BAKU_EMIT_SLANG_DIR") ?? ""
+    let filter_group = std.sys.Env.var("BAKU_EMIT_SLANG_GROUP") ?? ""
+    if !emit_dir.is_empty() {
+        let made = try {
+            std.sys.Fs.make_dir_all(emit_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert made
+        let failed = 0u64
+        for id in ids {
+            let (group, name) = id
+            if !filter_group.is_empty() && group != filter_group { continue }
+            let built = try ba_fluid_gpu.k.build_kernel(group, name)
+            match built {
+                .Ok(opt) => match opt {
+                    .Some(spec) => {
+                        let wrapped = try ba_fluid_gpu.wrap_slang_ubo(spec.program, spec.param_words)
+                        match wrapped {
+                            .Ok(slang) => {
+                                let base = "${group}__${name}"
+                                emit_write_text(ba_fluid_gpu.path_join(emit_dir, "$base.slang"), slang)
+                                emit_write_text(ba_fluid_gpu.path_join(emit_dir, "$base.hash"), ba_fluid_gpu.blake3_hex(slang))
+                            }
+                            .Err(me) => {
+                                std.sys.Stdio.eprintln("EMIT_FAIL $group.$name: missing input lane ${me.index}")
+                                failed += 1u64
+                            }
+                        }
+                    }
+                    .None => {
+                        std.sys.Stdio.eprintln("EMIT_FAIL $group.$name: build_kernel returned None")
+                        failed += 1u64
+                    }
+                }
+                .Err(fe) => {
+                    std.sys.Stdio.eprintln("EMIT_FAIL $group.$name: ${fe.message()}")
+                    failed += 1u64
+                }
+            }
+        }
+        assert failed == 0u64
+        return
+    }
+    // Freshness check against checked-in src/gen/ blobs.
+    for id in ids {
+        let (group, name) = id
+        let spec_res = try ba_fluid_gpu.k.build_kernel(group, name)
+        let .Ok(spec_opt) = spec_res else {
+            std.sys.Stdio.eprintln("BUILD_FAIL $group.$name")
+            assert false
+            return
+        }
+        let .Some(spec) = spec_opt else {
+            assert false
+            return
+        }
+        let slang_res = try ba_fluid_gpu.wrap_slang_ubo(spec.program, spec.param_words)
+        let .Ok(slang) = slang_res else {
+            assert false
+            return
+        }
+        let .Some(blob) = ba_fluid_gpu.gen.compiled_blob(group, name) else {
+            std.sys.Stdio.eprintln("MISSING_BLOB $group.$name")
+            assert false
+            return
+        }
+        let actual = ba_fluid_gpu.blake3_hex(slang)
+        if actual != blob.hash {
+            std.sys.Stdio.eprintln("STALE_BLOB $group.$name: got $actual expected ${blob.hash}")
+            assert false
+        }
+        assert !blob.msl.is_empty()
+        assert !blob.spv_b64.is_empty()
+    }
+}
+
+test "shader_sources freshness and codegen emitter" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        run_shader_sources_check()
+    }
+}

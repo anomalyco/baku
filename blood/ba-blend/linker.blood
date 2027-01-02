@@ -1,0 +1,2709 @@
+namespace ba_blend
+
+// Pure-Blood SDNA library append/link/override and library ID inspection.
+// Mirrors crates/ba-blend/src/linker.rs.
+
+@derive(Copy, Eq, Show)
+pub enum LinkMode {
+    Append,
+    Link,
+    Override,
+}
+
+pub struct LinkMerge {
+    pub bytes: Vec<u8>,
+    pub roots: Vec<u64>,
+}
+
+pub struct LinkEntry {
+    pub old: u64,
+    pub name: str,
+    pub code: str,
+    pub plural: str,
+    pub library: u64,
+    pub lib: u64,
+    pub linked: bool,
+    pub asset: bool,
+    pub is_asset: bool,
+    pub description: str,
+    pub author: str,
+    pub license: str,
+    pub copyright: str,
+    pub catalog_id: str,
+    pub catalog: str,
+    pub catalog_simple_name: str,
+    pub tags: Vec<str>,
+}
+
+pub struct AssetCatalog {
+    pub id: str,
+    pub path: str,
+    pub simple_name: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LkrPointer {
+    pub offset: u64,
+    pub array: bool,
+    pub global: bool,
+    pub clear: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LkrRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub const LKR_OB_INLINE_FIELDS: [str; 24] = [
+    "loc",
+    "dloc",
+    "rot",
+    "drot",
+    "quat",
+    "dquat",
+    "rotAxis",
+    "rotAngle",
+    "drotAxis",
+    "drotAngle",
+    "rotmode",
+    "scale",
+    "size",
+    "dscale",
+    "obmat",
+    "parentinv",
+    "visibility_flag",
+    "restrictflag",
+    "partype",
+    "parsubstr",
+    "col",
+    "empty_drawsize",
+    "empty_drawtype",
+    "pass_index",
+]
+
+@derive(Copy, Eq, Hash, Show)
+priv struct lkr_data_key {
+    owner: u64,
+    old: u64,
+}
+
+@derive(Copy, Show)
+priv struct lkr_reloc {
+    offset: u64,
+    dest: Option<u64>,
+}
+
+@derive(Copy, Show)
+priv struct lkr_qitem {
+    owner: u64,
+    root: u64,
+}
+
+@derive(Eq, Hash, Show)
+priv struct lkr_ext_key {
+    a: str,
+    b: str,
+}
+
+@derive(Eq, Hash, Show)
+priv struct lkr_linked_key {
+    library: u64,
+    code: str,
+    name: str,
+}
+
+priv struct lkr_ext_req {
+    owner: u64,
+    name: str,
+}
+
+@derive(Copy)
+priv enum lkr_step {
+    Enter { id: u64, base: u64 },
+    Exit { id: u64 },
+    Emit { pointer: LkrPointer },
+}
+
+priv struct lkr_context {
+    visiting: Set<str>,
+    imported: Map<lkr_ext_key, u64>,
+}
+
+priv struct lkr_output {
+    used: Set<u64>,
+    names: Set<str>,
+    libraries: Map<str, u64>,
+    linked_ids: Map<lkr_linked_key, u64>,
+    next: u64,
+    bytes: Vec<u8>,
+    tail: Vec<u8>,
+    insertion: u64,
+}
+
+pub struct LkrPlan {
+    pub ids: Map<u64, u64>,
+    pub data: Map<lkr_data_key, u64>,
+    pub owners: Map<u64, u64>,
+    pub owners_order: Vec<u64>,
+    pub roots: Set<u64>,
+    pub reloc: Map<u64, Vec<lkr_reloc>>,
+    pub layouts: Map<u64, Vec<LkrPointer>>,
+}
+
+priv fn lkr_is_data(code: [u8; 4]) -> bool {
+    bl_code_eq(code, 68u8, 65u8, 84u8, 65u8)
+}
+
+priv fn lkr_is_dna1(code: [u8; 4]) -> bool {
+    bl_code_eq(code, 68u8, 78u8, 65u8, 49u8)
+}
+
+priv fn lkr_ascii2(s: str) -> bool {
+    s.len() >= 2u64 && s.byte(0u64) < 128u8 && s.byte(1u64) < 128u8
+}
+
+priv fn lkr_has_nul(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn lkr_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn lkr_bytes_eq_vec(a: Vec<u8>, b: Vec<u8>) -> bool {
+    lkr_bytes_eq(a.view_of(), b.view_of())
+}
+
+priv fn lkr_hex_fixed(value: u64, width: u64) -> str {
+    let digits = "0123456789abcdef"
+    let rev = Vec.with_capacity<u8>(width)
+    let i: u64 = 0u64
+    while i < width {
+        let shift = i * 4u64
+        let nib: u8 = if shift < 64u64 { ((value >> shift) & 15u64).to_u8() } else { 0u8 }
+        rev.push(digits.byte(nib.to_u64()))
+        i += 1u64
+    }
+    let out = Vec.with_capacity<u8>(width)
+    let j: u64 = width
+    while j > 0u64 {
+        let jj = j - 1u64
+        out.push(rev[jj])
+        j = jj
+    }
+    let parsed = try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            return ""
+        }
+    }
+    parsed
+}
+
+priv fn lkr_three_digits(i: u64) -> str {
+    if i < 10u64 {
+        return "00${i}"
+    }
+    if i < 100u64 {
+        return "0${i}"
+    }
+    "${i}"
+}
+
+priv fn lkr_plural_for_code(code: str) -> str {
+    if code == "AC" { return "actions" }
+    if code == "AR" { return "armatures" }
+    if code == "BR" { return "brushes" }
+    if code == "CA" { return "cameras" }
+    if code == "CF" { return "cache_files" }
+    if code == "CU" { return "curves" }
+    if code == "CV" { return "hair_curves" }
+    if code == "GP" { return "grease_pencils" }
+    if code == "GR" { return "collections" }
+    if code == "IM" { return "images" }
+    if code == "LA" { return "lights" }
+    if code == "LS" { return "linestyles" }
+    if code == "LT" { return "lattices" }
+    if code == "MA" { return "materials" }
+    if code == "MB" { return "metaballs" }
+    if code == "MC" { return "movieclips" }
+    if code == "ME" { return "meshes" }
+    if code == "MS" { return "masks" }
+    if code == "NT" { return "node_groups" }
+    if code == "OB" { return "objects" }
+    if code == "PA" { return "particles" }
+    if code == "PC" { return "particle_settings" }
+    if code == "PL" { return "palettes" }
+    if code == "PT" { return "pointclouds" }
+    if code == "SC" { return "scenes" }
+    if code == "SN" { return "screens" }
+    if code == "SR" { return "screens" }
+    if code == "SO" { return "sounds" }
+    if code == "SP" { return "speakers" }
+    if code == "TE" { return "textures" }
+    if code == "TX" { return "texts" }
+    if code == "VF" { return "fonts" }
+    if code == "VO" { return "volumes" }
+    if code == "WO" { return "worlds" }
+    if code == "WS" { return "workspaces" }
+    ""
+}
+
+pub fn lkr_id_value(file: Blend, block: Block) -> Option<Value> from { file } {
+    let .Some(value) = Value.from_raw(file, block, 0u64) else {
+        return .None
+    }
+    if Value.ty_eq(value, "ID") {
+        return .Some(value)
+    }
+    let .Some(sdna) = Dna.find(file.dna, value.ty) else {
+        return .None
+    }
+    let .Some(field) = Dna.field(file.dna, sdna, "id") else {
+        return .None
+    }
+    if field.pointer || Dna.type_name(file.dna, field.ty) != "ID" {
+        return .None
+    }
+    let .Some(off) = bl_checked_add(value.offset, field.offset) else {
+        return .None
+    }
+    let .Some(end) = bl_checked_add(off, field.size) else {
+        return .None
+    }
+    let payload = Blend.payload_raw(file, block)
+    if end > payload.len() {
+        return .None
+    }
+    .Some(Value {
+        file: file,
+        old: value.old,
+        start: value.start,
+        offset: off,
+        data: payload[off..end],
+        ty: "ID",
+        count: 1u64,
+        pointer: false,
+    })
+}
+
+priv fn lkr_read_ptr_at(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(bytes, at)
+}
+
+pub fn lkr_read_ptr(bytes: [u8], _width: u64, _e: Endian) -> u64 {
+    std.bytes.load_u64_le(bytes, 0u64)
+}
+
+pub fn lkr_write_ptr(mut dst: [u8], value: u64, width: u64, _e: Endian) {
+    let i: u64 = 0u64
+    while i < width {
+        dst[i] = ((value >> (i * 8u64)) & 255u64).to_u8()
+        i += 1u64
+    }
+}
+
+pub fn lkr_bare_ident(name: str) -> str {
+    let n = name.len()
+    let start_0: u64 = 0u64
+    let start: u64 = start_0
+    while start < n && name.byte(start) == 42u8 {
+        start += 1u64
+    }
+    let end0: u64 = start
+    let end: u64 = end0
+    while end < n && name.byte(end) != 91u8 {
+        end += 1u64
+    }
+    if start >= end {
+        return ""
+    }
+    name[start..end].clone()
+}
+
+pub fn lkr_stored_parent_dir(path: str) -> str {
+    let n = path.len()
+    let found: Option<u64> = .None
+    let i: u64 = n
+    while i > 0u64 {
+        let ii = i - 1u64
+        if path.byte(ii) == 47u8 {
+            found = .Some(ii)
+            break
+        }
+        i = ii
+    }
+    match found {
+        .None => "",
+        .Some(0u64) => "/",
+        .Some(idx) => path[0u64..idx].clone(),
+    }
+}
+
+priv fn lkr_is_abs_like(path: str) -> bool {
+    if path.starts_with("/") {
+        return true
+    }
+    path.len() >= 2u64 && path.byte(1u64) == 58u8
+}
+
+priv fn lkr_lexical_file_relative(from_file: str, to_file: str) -> Option<str> {
+    let from = normalize_library_path(from_file)
+    let to = normalize_library_path(to_file)
+    if from.starts_with("//") || to.starts_with("//") {
+        return .None
+    }
+    if !lkr_is_abs_like(from) || !lkr_is_abs_like(to) {
+        return .None
+    }
+    let from_dir = lkr_stored_parent_dir(from)
+    let from_parts_raw = from_dir.split("/")
+    let from_parts = Vec.new<str>()
+    let fi: u64 = 0u64
+    while fi < from_parts_raw.len() {
+        let seg = from_parts_raw[fi]
+        if !seg.is_empty() {
+            from_parts.push(seg.clone())
+        }
+        fi += 1u64
+    }
+    let to_parts_raw = to.split("/")
+    let to_parts = Vec.new<str>()
+    let ti: u64 = 0u64
+    while ti < to_parts_raw.len() {
+        let seg = to_parts_raw[ti]
+        if !seg.is_empty() {
+            to_parts.push(seg.clone())
+        }
+        ti += 1u64
+    }
+    let same_head = from_parts.len() > 0u64 && to_parts.len() > 0u64 && from_parts[0] == to_parts[0]
+    if !same_head {
+        return .None
+    }
+    let common: u64 = 0u64
+    while common < from_parts.len() && common < to_parts.len() && from_parts[common] == to_parts[common] {
+        common += 1u64
+    }
+    let parts = Vec.new<str>()
+    let up0: u64 = from_parts.len() - common
+    let up: u64 = up0
+    while up > 0u64 {
+        parts.push("..")
+        up -= 1u64
+    }
+    let k0: u64 = common
+    let k: u64 = k0
+    while k < to_parts.len() {
+        parts.push(to_parts[k].clone())
+        k += 1u64
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+pub fn lkr_nested_library_storage_path(
+    current_stored: str,
+    current_source: str,
+    raw_lib: str,
+    resolved: str,
+) -> str {
+    if !current_stored.starts_with("//") {
+        return resolved.clone()
+    }
+    let rel_v: str = if raw_lib.starts_with("//") {
+        raw_lib[2u64..raw_lib.len()].clone()
+    } else if raw_lib.is_empty()
+        || raw_lib.starts_with("/")
+        || raw_lib.starts_with("\\")
+        || (raw_lib.len() >= 2u64 && raw_lib.byte(1u64) == 58u8)
+    {
+        match lkr_lexical_file_relative(current_source, resolved) {
+            .Some(r) => r,
+            .None => return resolved.clone(),
+        }
+    } else {
+        raw_lib.clone()
+    }
+    let rel: str = rel_v
+    let base_raw = lkr_stored_parent_dir(current_stored)
+    let base0: str = if base_raw.starts_with("//") {
+        base_raw[2u64..base_raw.len()].clone()
+    } else {
+        base_raw
+    }
+    let base: str = if base0 == "/" || base0 == "." { "" } else { base0 }
+    let joined: str = if base.is_empty() {
+        rel
+    } else {
+        "${base}/${rel}"
+    }
+    let normalized = normalize_library_path("//${joined}")
+    if normalized == "//" {
+        "//"
+    } else {
+        normalized
+    }
+}
+
+pub fn lkr_field_range(
+    dna: Dna,
+    sdna_start: u64,
+    payload_len: u64,
+    path: str,
+) -> Result<LkrRange, BlendError> {
+    let segs = path.split(".")
+    if segs.len() == 0u64 {
+        return .Err(err_invalid("missing SDNA field"))
+    }
+    let sdna: u64 = sdna_start
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = payload_len
+    let si: u64 = 0u64
+    while si < segs.len() {
+        let .Some(field) = Dna.field(dna, sdna, segs[si]) else {
+            return .Err(err_invalid("missing SDNA field"))
+        }
+        if field.offset > cur_len {
+            return .Err(err_invalid("field outside block"))
+        }
+        if field.size > cur_len - field.offset {
+            return .Err(err_invalid("field outside block"))
+        }
+        let abs = match bl_checked_add(cur_start, field.offset) {
+            .Some(v) => v,
+            .None => return .Err(err_invalid("field outside block")),
+        }
+        if si + 1u64 < segs.len() {
+            if field.pointer {
+                return .Err(err_invalid("expected inline record"))
+            }
+            sdna = match Dna.find(dna, Dna.type_name(dna, field.ty)) {
+                .Some(sub) => sub,
+                .None => return .Err(err_invalid("missing inline type")),
+            }
+            cur_start = abs
+            cur_len = field.size
+        } else {
+            let end = match bl_checked_add(abs, field.size) {
+                .Some(v) => v,
+                .None => return .Err(err_invalid("field outside block")),
+            }
+            return .Ok(LkrRange { start: abs, end: end })
+        }
+        si += 1u64
+    }
+    .Err(err_invalid("missing SDNA field"))
+}
+
+pub fn lkr_field_slice(dna: Dna, sdna: u64, payload: [u8], path: str) -> Option<Vec<u8>> {
+    let rng = match lkr_field_range(dna, sdna, payload.len(), path) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    let out = Vec.with_capacity<u8>(rng.end - rng.start)
+    out.push_bytes(payload[rng.start..rng.end])
+    .Some(out)
+}
+
+pub fn lkr_write_int_field(
+    dna: Dna,
+    sdna: u64,
+    mut payload: Vec<u8>,
+    path: str,
+    value: u64,
+    _e: Endian,
+) -> Result<(), BlendError> {
+    let rng = lkr_field_range(dna, sdna, payload.len(), path)?
+    let width = rng.end - rng.start
+    if !(width == 1u64 || width == 2u64 || width == 4u64 || width == 8u64) {
+        return .Err(err_invalid("bad integer field"))
+    }
+    let i: u64 = 0u64
+    while i < width {
+        payload[rng.start + i] = ((value >> (i * 8u64)) & 255u64).to_u8()
+        i += 1u64
+    }
+    .Ok(())
+}
+
+pub fn lkr_write_ptr_field(
+    dna: Dna,
+    sdna: u64,
+    mut payload: Vec<u8>,
+    path: str,
+    value: u64,
+    h: Header,
+) -> Result<(), BlendError> {
+    let rng = lkr_field_range(dna, sdna, payload.len(), path)?
+    let width = rng.end - rng.start
+    if width != h.pointer_size {
+        return .Err(err_invalid("bad pointer field"))
+    }
+    let i: u64 = 0u64
+    while i < width {
+        payload[rng.start + i] = ((value >> (i * 8u64)) & 255u64).to_u8()
+        i += 1u64
+    }
+    .Ok(())
+}
+
+pub fn lkr_write_text_field(
+    dna: Dna,
+    sdna: u64,
+    mut payload: Vec<u8>,
+    path: str,
+    text: str,
+) -> Result<(), BlendError> {
+    let rng = lkr_field_range(dna, sdna, payload.len(), path)?
+    let flen = rng.end - rng.start
+    if text.len() >= flen || lkr_has_nul(text) {
+        return .Err(err_invalid("invalid or oversized ID name/path"))
+    }
+    let k: u64 = 0u64
+    while k < flen {
+        payload[rng.start + k] = 0u8
+        k += 1u64
+    }
+    let j: u64 = 0u64
+    while j < text.len() {
+        payload[rng.start + j] = text.byte(j)
+        j += 1u64
+    }
+    .Ok(())
+}
+
+pub fn lkr_make_override_payload(
+    dna: Dna,
+    h: Header,
+    reference: u64,
+    root: u64,
+) -> Result<Vec<u8>, BlendError> {
+    let .Some(sdna) = Dna.find(dna, "IDOverrideLibrary") else {
+        return .Err(err_invalid("missing IDOverrideLibrary"))
+    }
+    let .Some(st) = Dna.structure(dna, sdna) else {
+        return .Err(err_invalid("missing IDOverrideLibrary"))
+    }
+    let bytes = Vec.filled<u8>(st.size, 0u8)
+    lkr_write_ptr_field(dna, sdna, mut bytes, "reference", reference, h)?
+    lkr_write_ptr_field(dna, sdna, mut bytes, "hierarchy_root", root, h)?
+    .Ok(bytes)
+}
+
+pub fn lkr_block_group(file: Blend, owner: u64) -> LkrRange {
+    let blocks = Blend.blocks_vec(file)
+    lkr_group_range(blocks, owner)
+}
+
+priv fn lkr_group_range(blocks: [Block], owner: u64) -> LkrRange {
+    let n = blocks.len()
+    let count: u64 = 0u64
+    let i0: u64 = owner + 1u64
+    let i: u64 = i0
+    while i < n && lkr_is_data(blocks[i].code) {
+        count += 1u64
+        i += 1u64
+    }
+    LkrRange { start: owner, end: owner + 1u64 + count }
+}
+
+pub fn lkr_pointers(
+    dna: Dna,
+    sdna: u64,
+    base: u64,
+    mut output: Vec<LkrPointer>,
+) -> Result<(), BlendError> {
+    let stack = Vec.new<lkr_step>()
+    stack.push(lkr_step.Enter { id: sdna, base: base })
+    let active = Set.new<u64>()
+    while stack.len() > 0u64 {
+        let top = stack.len() - 1u64
+        let step = stack[top]
+        stack.truncate(top)
+        match step {
+            .Exit { id } => {
+                let _ = active.remove(id)
+            },
+            .Emit { pointer } => {
+                output.push(pointer)
+            },
+            .Enter { id, base: b0 } => {
+                if !active.insert(id) {
+                    return .Err(err_invalid("SDNA nesting cycle"))
+                }
+                stack.push(lkr_step.Exit { id: id })
+                let st_opt = Dna.structure(dna, id)
+                let .Some(st) = st_opt else {
+                    return .Err(err_invalid("bad SDNA index"))
+                }
+                let nf = st.fields.len()
+                let fi: u64 = nf
+                while fi > 0u64 {
+                    let fidx = fi - 1u64
+                    fi = fidx
+                    let field = st.fields[fidx]
+                    let ty = Dna.type_name(dna, field.ty)
+                    let member = Dna.field_name(dna, field)
+                    if field.pointer {
+                        let clear: bool = false
+                        if st.name == "ID" {
+                            let bare = lkr_bare_ident(member)
+                            if bare == "lib" || bare == "next" || bare == "prev" || bare == "newid" || bare == "orig_id" || bare == "override_library" {
+                                clear = true
+                            }
+                        }
+                        let array = member.starts_with("**")
+                        let global: bool = if ty == "ID" {
+                            true
+                        } else {
+                            let g = false
+                            if Dna.find(dna, ty) is .Some(sub_ty) {
+                                if Dna.field(dna, sub_ty, "id") is .Some(idf) {
+                                    if !idf.pointer && Dna.type_name(dna, idf.ty) == "ID" {
+                                        g = true
+                                    }
+                                }
+                            }
+                            g
+                        }
+                        let ptr_size = dna.pointer_size
+                        let cnt: u64 = field.count
+                        while cnt > 0u64 {
+                            let ci = cnt - 1u64
+                            cnt = ci
+                            let off = b0 + field.offset + ci * ptr_size
+                            stack.push(lkr_step.Emit { pointer: LkrPointer { offset: off, array: array, global: global, clear: clear } })
+                        }
+                    } else {
+                        let sub_opt = Dna.find(dna, ty)
+                        if sub_opt is .Some(sub) {
+                            let width = Dna.type_size(dna, field.ty)
+                            if width != 0u64 {
+                                let cnt2: u64 = field.count
+                                while cnt2 > 0u64 {
+                                    let ci2 = cnt2 - 1u64
+                                    cnt2 = ci2
+                                    let off = b0 + field.offset + ci2 * width
+                                    stack.push(lkr_step.Enter { id: sub, base: off })
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    .Ok(())
+}
+
+pub fn lkr_compatible_type(
+    src: Dna,
+    dst: Dna,
+    sdna: u64,
+    mut checked: Set<u64>,
+) -> Result<u64, BlendError> {
+    let .Some(st) = Dna.structure(src, sdna) else {
+        return .Err(err_invalid("bad source type"))
+    }
+    let .Some(target) = Dna.find(dst, st.name) else {
+        return .Err(err_invalid("missing destination type"))
+    }
+    if !checked.insert(sdna) {
+        return .Ok(target)
+    }
+    let other_opt = Dna.structure(dst, target)
+    let .Some(other) = other_opt else {
+        return .Err(err_invalid("missing destination type"))
+    }
+    if st.size != other.size || st.fields.len() != other.fields.len() {
+        return .Err(err_invalid("incompatible SDNA"))
+    }
+    let fi: u64 = 0u64
+    while fi < st.fields.len() {
+        let a = st.fields[fi]
+        let b = other.fields[fi]
+        if a.offset != b.offset
+            || a.size != b.size
+            || a.count != b.count
+            || a.pointer != b.pointer
+            || Dna.field_name(src, a) != Dna.field_name(dst, b)
+            || Dna.type_name(src, a.ty) != Dna.type_name(dst, b.ty)
+        {
+            return .Err(err_invalid("incompatible SDNA field"))
+        }
+        if !a.pointer {
+            if Dna.find(src, Dna.type_name(src, a.ty)) is .Some(sub) {
+                let _ = lkr_compatible_type(src, dst, sub, mut checked)?
+            }
+        }
+        fi += 1u64
+    }
+    .Ok(target)
+}
+
+priv fn lkr_layout_for(
+    mut layouts: Map<u64, Vec<LkrPointer>>,
+    dna: Dna,
+    sdna: u64,
+) -> Vec<LkrPointer> {
+    if layouts.lookup(sdna) is .Some(v) {
+        return v
+    }
+    let v = Vec.new<LkrPointer>()
+    let _ = lkr_pointers(dna, sdna, 0u64, mut v)
+    layouts.insert(sdna, move v)
+    layouts.lookup(sdna) ?? Vec.new<LkrPointer>()
+}
+
+pub fn lkr_normalize_block_for_diff(
+    dna: Dna,
+    block: Block,
+    payload: [u8],
+    mut layouts: Map<u64, Vec<LkrPointer>>,
+) -> Vec<u8> {
+    let out = payload.to_vec()
+    if block.sdna == 0u64 || block.count == 0u64 {
+        return out
+    }
+    let ptrs = lkr_layout_for(mut layouts, dna, block.sdna)
+    let width = block.len / block.count
+    let ptr_size = dna.pointer_size
+    let id_start: u64 = 0u64
+    let id_len: u64 = 0u64
+    let has_id: bool = false
+    if Dna.structure(dna, block.sdna) is .Some(st) {
+        if st.name == "ID" {
+            has_id = true
+            id_start = 0u64
+            id_len = st.size
+        } else if Dna.field(dna, block.sdna, "id") is .Some(f) {
+            if !f.pointer && Dna.type_name(dna, f.ty) == "ID" {
+                has_id = true
+                id_start = f.offset
+                id_len = f.size
+            }
+        }
+    }
+    let n: u64 = 0u64
+    while n < block.count {
+        let base = n * width
+        if has_id {
+            let s = match bl_checked_add(base, id_start) {
+                .Some(v) => v,
+                .None => out.len() + 1u64,
+            }
+            let e = match bl_checked_add(s, id_len) {
+                .Some(v) => v,
+                .None => out.len() + 1u64,
+            }
+            if s <= out.len() && e <= out.len() {
+                let k0: u64 = s
+                let k: u64 = k0
+                while k < e {
+                    out[k] = 0u8
+                    k += 1u64
+                }
+            }
+        }
+        let pi: u64 = 0u64
+        while pi < ptrs.len() {
+            let s = match bl_checked_add(base, ptrs[pi].offset) {
+                .Some(v) => v,
+                .None => out.len() + 1u64,
+            }
+            let e = match bl_checked_add(s, ptr_size) {
+                .Some(v) => v,
+                .None => out.len() + 1u64,
+            }
+            if s <= out.len() && e <= out.len() {
+                let k20: u64 = s
+                let k2: u64 = k20
+                while k2 < e {
+                    out[k2] = 0u8
+                    k2 += 1u64
+                }
+            }
+            pi += 1u64
+        }
+        n += 1u64
+    }
+    out
+}
+
+pub fn lkr_collect_data_subgraph(
+    file: Blend,
+    owner: u64,
+    root_addr: u64,
+    mut layouts: Map<u64, Vec<LkrPointer>>,
+) -> Vec<u64> {
+    let order = Vec.new<u64>()
+    if root_addr == 0u64 {
+        return order
+    }
+    let blocks = Blend.blocks_vec(file)
+    let group = lkr_group_range(blocks, owner)
+    let by_addr = Map.new<u64, u64>()
+    let i0: u64 = group.start + 1u64
+    let idx: u64 = i0
+    while idx < group.end {
+        let b = blocks[idx]
+        if b.old != 0u64 {
+            by_addr.insert(b.old, idx)
+        }
+        idx += 1u64
+    }
+    let .Some(start_idx) = by_addr.lookup(root_addr) else {
+        return order
+    }
+    let h = file.header
+    let dna = file.dna
+    let visited = Set.new<u64>()
+    let queue = Vec.new<u64>()
+    let _ = visited.insert(start_idx)
+    queue.push(start_idx)
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let bi = queue[head]
+        head += 1u64
+        order.push(bi)
+        let b = blocks[bi]
+        if b.sdna == 0u64 || b.count == 0u64 {
+            continue
+        }
+        let ptrs = lkr_layout_for(mut layouts, dna, b.sdna)
+        let width = b.len / b.count
+        let payload = Blend.payload_raw(file, b)
+        let n: u64 = 0u64
+        while n < b.count {
+            let pi: u64 = 0u64
+            while pi < ptrs.len() {
+                let at = match bl_checked_add(n * width, ptrs[pi].offset) {
+                    .Some(v) => v,
+                    .None => payload.len() + 1u64,
+                }
+                let end = match bl_checked_add(at, h.pointer_size) {
+                    .Some(v) => v,
+                    .None => payload.len() + 1u64,
+                }
+                if at <= payload.len() && end <= payload.len() {
+                    let addr = lkr_read_ptr_at(payload, at)
+                    if addr != 0u64 {
+                        if by_addr.lookup(addr) is .Some(next) {
+                            if visited.insert(next) {
+                                queue.push(next)
+                            }
+                        }
+                    }
+                }
+                pi += 1u64
+            }
+            n += 1u64
+        }
+    }
+    order
+}
+
+pub fn lkr_nested_override_reference(
+    source: Blend,
+    plan: LkrPlan,
+    src_owner: u64,
+    nested_addr_by_owner: Map<u64, u64>,
+) -> Option<(u64, u64)> {
+    let blocks = Blend.blocks_vec(source)
+    let .Some(block) = Value.from_raw(source, blocks[src_owner], 0u64) else {
+        return .None
+    }
+    let ov_addr = Value.ptr(block, "id.override_library")
+    if ov_addr == 0u64 {
+        return .None
+    }
+    let group = lkr_group_range(blocks, src_owner)
+    let data_idx: u64 = 0u64
+    let found: bool = false
+    let gi0: u64 = group.start + 1u64
+    let gi: u64 = gi0
+    while gi < group.end {
+        let b = blocks[gi]
+        if lkr_is_data(b.code) && b.old == ov_addr {
+            data_idx = gi
+            found = true
+            break
+        }
+        gi += 1u64
+    }
+    if !found {
+        return .None
+    }
+    let .Some(dv) = Value.from_raw(source, blocks[data_idx], 0u64) else {
+        return .None
+    }
+    let ref_old = Value.ptr(dv, "reference")
+    if ref_old == 0u64 {
+        return .None
+    }
+    let .Some(ref_idx) = plan.ids.lookup(ref_old) else {
+        return .None
+    }
+    let .Some(ref_id) = lkr_id_value(source, blocks[ref_idx]) else {
+        return .None
+    }
+    if Value.ptr(ref_id, "lib") == 0u64 {
+        return .None
+    }
+    let .Some(target_ref_old) = nested_addr_by_owner.lookup(ref_idx) else {
+        return .None
+    }
+    if target_ref_old == 0u64 {
+        return .None
+    }
+    .Some((ref_idx, target_ref_old))
+}
+
+pub fn lkr_inherit_nested_override_fields(
+    source: Blend,
+    source_owner_idx: u64,
+    source_ref_idx: u64,
+    target: Blend,
+    emitted_payloads: Map<u64, (u64, Vec<u8>)>,
+    target_by_old: Map<u64, u64>,
+    target_ref_old: u64,
+    mut owner_sdna: u64,
+    mut owner_payload: Vec<u8>,
+) -> Result<(), BlendError> {
+    let source_blocks = Blend.blocks_vec(source)
+    let owner_block = source_blocks[source_owner_idx]
+    let ref_block = source_blocks[source_ref_idx]
+    let owner_source = Blend.payload_raw(source, owner_block)
+    let ref_source = Blend.payload_raw(source, ref_block)
+    let ref_sdna: u64 = 0u64
+    let ref_payload = Vec.new<u8>()
+    let has_ref = false
+    if emitted_payloads.lookup(target_ref_old) is .Some(entry) {
+        ref_sdna = entry.0
+        ref_payload = entry.1
+        has_ref = true
+    }
+    if !has_ref {
+        if target_by_old.lookup(target_ref_old) is .Some(idx) {
+            let target_blocks = Blend.blocks_vec(target)
+            let block = target_blocks[idx]
+            ref_sdna = block.sdna
+            let p = Vec.with_capacity<u8>(block.len)
+            p.push_bytes(Blend.payload_raw(target, block))
+            ref_payload = p
+            has_ref = true
+        }
+    }
+    if !has_ref {
+        return .Ok(())
+    }
+    let fi: u64 = 0u64
+    while fi < 24u64 {
+        let field_path = LKR_OB_INLINE_FIELDS[fi]
+        fi += 1u64
+        let owner_bytes_opt = lkr_field_slice(source.dna, owner_block.sdna, owner_source, field_path)
+        let ref_bytes_opt = lkr_field_slice(source.dna, ref_block.sdna, ref_source, field_path)
+        if owner_bytes_opt is .None || ref_bytes_opt is .None {
+            continue
+        }
+        let .Some(owner_bytes) = owner_bytes_opt else { continue }
+        let .Some(ref_bytes) = ref_bytes_opt else { continue }
+        if !lkr_bytes_eq_vec(owner_bytes, ref_bytes) {
+            continue
+        }
+        let nb_opt = lkr_field_slice(target.dna, ref_sdna, ref_payload.view_of(), field_path)
+        let .Some(new_bytes) = nb_opt else {
+            continue
+        }
+        let rng_res = lkr_field_range(target.dna, owner_sdna, owner_payload.len(), field_path)
+        if rng_res is .Ok(rng) {
+            if rng.end - rng.start == new_bytes.len() {
+                let k: u64 = 0u64
+                while k < new_bytes.len() {
+                    owner_payload[rng.start + k] = new_bytes[k]
+                    k += 1u64
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn lkr_override_payload_subgraph(
+    file: Blend,
+    owner: u64,
+    mut layouts: Map<u64, Vec<LkrPointer>>,
+) -> Set<u64> {
+    let result = Set.new<u64>()
+    let blocks = Blend.blocks_vec(file)
+    if owner >= blocks.len() {
+        return result
+    }
+    let .Some(value) = Value.from_raw(file, blocks[owner], 0u64) else {
+        return result
+    }
+    let addr = Value.ptr(value, "id.override_library")
+    if addr == 0u64 {
+        return result
+    }
+    let order = lkr_collect_data_subgraph(file, owner, addr, mut layouts)
+    let i: u64 = 0u64
+    while i < order.len() {
+        let _ = result.insert(order[i])
+        i += 1u64
+    }
+    result
+}
+
+pub fn lkr_data_subgraphs_equal(
+    file: Blend,
+    owner_a: u64,
+    root_a: u64,
+    owner_b: u64,
+    root_b: u64,
+    mut layouts: Map<u64, Vec<LkrPointer>>,
+) -> bool {
+    if root_a == 0u64 && root_b == 0u64 {
+        return true
+    }
+    if root_a == 0u64 || root_b == 0u64 {
+        return false
+    }
+    let sub_a = lkr_collect_data_subgraph(file, owner_a, root_a, mut layouts)
+    let sub_b = lkr_collect_data_subgraph(file, owner_b, root_b, mut layouts)
+    if sub_a.len() != sub_b.len() {
+        return false
+    }
+    let dna = file.dna
+    let blocks = Blend.blocks_vec(file)
+    let i: u64 = 0u64
+    while i < sub_a.len() {
+        let ia = sub_a[i]
+        let ib = sub_b[i]
+        let ba = blocks[ia]
+        let bb = blocks[ib]
+        if ba.sdna != bb.sdna || ba.count != bb.count || ba.len != bb.len {
+            return false
+        }
+        let na = lkr_normalize_block_for_diff(dna, ba, Blend.payload_raw(file, ba), mut layouts)
+        let nb = lkr_normalize_block_for_diff(dna, bb, Blend.payload_raw(file, bb), mut layouts)
+        if !lkr_bytes_eq_vec(na, nb) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn lkr_clone_data_subgraph(
+    file: Blend,
+    old_owner: u64,
+    root_addr: u64,
+    alloc: () -> Result<u64, BlendError>,
+    id_remap: Map<u64, u64>,
+    mut layouts: Map<u64, Vec<LkrPointer>>,
+) -> Result<Option<(u64, Vec<(u64, u64, u64, Vec<u8>)>)>, BlendError> {
+    let nodes = lkr_collect_data_subgraph(file, old_owner, root_addr, mut layouts)
+    if nodes.is_empty() {
+        return .Ok(.None)
+    }
+    let h = file.header
+    let dna = file.dna
+    let blocks = Blend.blocks_vec(file)
+    let addr_map = Map.with_capacity<u64, u64>(nodes.len())
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        let idx = nodes[ni]
+        let old = blocks[idx].old
+        let fresh = alloc()?
+        addr_map.insert(old, fresh)
+        ni += 1u64
+    }
+    let emitted = Vec.with_capacity<(u64, u64, u64, Vec<u8>)>(nodes.len())
+    let ei: u64 = 0u64
+    while ei < nodes.len() {
+        let idx = nodes[ei]
+        let b = blocks[idx]
+        let payload = Vec.with_capacity<u8>(b.len)
+        payload.push_bytes(Blend.payload_raw(file, b))
+        if b.sdna != 0u64 && b.count != 0u64 {
+            let ptrs = lkr_layout_for(mut layouts, dna, b.sdna)
+            let width = b.len / b.count
+            let n: u64 = 0u64
+            while n < b.count {
+                let pi: u64 = 0u64
+                while pi < ptrs.len() {
+                    let at = match bl_checked_add(n * width, ptrs[pi].offset) {
+                        .Some(v) => v,
+                        .None => payload.len() + 1u64,
+                    }
+                    let end = match bl_checked_add(at, h.pointer_size) {
+                        .Some(v) => v,
+                        .None => payload.len() + 1u64,
+                    }
+                    if at <= payload.len() && end <= payload.len() {
+                        let addr = lkr_read_ptr_at(payload, at)
+                        if addr != 0u64 {
+                            let mapped: Option<u64> = addr_map.lookup(addr)
+                            if mapped is .None {
+                                mapped = id_remap.lookup(addr)
+                            }
+                            if mapped is .Some(new_addr) {
+                                lkr_write_ptr(mut payload[at..end], new_addr, h.pointer_size, h.endian)
+                            }
+                        }
+                    }
+                    pi += 1u64
+                }
+                n += 1u64
+            }
+        }
+        let new_old = addr_map.lookup(b.old) ?? 0u64
+        emitted.push((new_old, b.sdna, b.count, payload))
+        ei += 1u64
+    }
+    let root_new = addr_map.lookup(root_addr) ?? 0u64
+    .Ok(.Some((root_new, emitted)))
+}
+
+pub fn lkr_collect_pointer_array_blocks(
+    file: Blend,
+    owner: u64,
+    mut layouts: Map<u64, Vec<LkrPointer>>,
+) -> Set<u64> {
+    let arrays = Set.new<u64>()
+    let blocks = Blend.blocks_vec(file)
+    let group = lkr_group_range(blocks, owner)
+    let by_addr = Map.new<u64, u64>()
+    let i0: u64 = group.start + 1u64
+    let idx: u64 = i0
+    while idx < group.end {
+        let b = blocks[idx]
+        if b.old != 0u64 {
+            by_addr.insert(b.old, idx)
+        }
+        idx += 1u64
+    }
+    let h = file.header
+    let dna = file.dna
+    let bi: u64 = group.start
+    while bi < group.end {
+        let b = blocks[bi]
+        if b.sdna != 0u64 && b.count != 0u64 {
+            let ptrs = lkr_layout_for(mut layouts, dna, b.sdna)
+            let width = b.len / b.count
+            let payload = Blend.payload_raw(file, b)
+            let n: u64 = 0u64
+            while n < b.count {
+                let pi: u64 = 0u64
+                while pi < ptrs.len() {
+                    if ptrs[pi].array {
+                        let at = match bl_checked_add(n * width, ptrs[pi].offset) {
+                            .Some(v) => v,
+                            .None => payload.len() + 1u64,
+                        }
+                        let end = match bl_checked_add(at, h.pointer_size) {
+                            .Some(v) => v,
+                            .None => payload.len() + 1u64,
+                        }
+                        if at <= payload.len() && end <= payload.len() {
+                            let addr = lkr_read_ptr_at(payload, at)
+                            if addr != 0u64 {
+                                if by_addr.lookup(addr) is .Some(target_idx) {
+                                    if blocks[target_idx].sdna == 0u64 {
+                                        let _ = arrays.insert(target_idx)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pi += 1u64
+                }
+                n += 1u64
+            }
+        }
+        bi += 1u64
+    }
+    arrays
+}
+
+pub fn lkr_canonical_id_address(file: Blend, addr: u64) -> Option<u64> {
+    if addr == 0u64 {
+        return .None
+    }
+    let .Some(value) = Blend.get(file, addr) else {
+        return .None
+    }
+    let id: Value = if Value.ty_eq(value, "ID") {
+        value
+    } else {
+        let .Some(f) = Value.field(value, "id") else {
+            return .None
+        }
+        if !Value.ty_eq(f, "ID") {
+            return .None
+        }
+        f
+    }
+    let reference: u64 = 0u64
+    if Value.follow(id, "override_library") is .Some(over) {
+        reference = Value.ptr(over, "reference")
+    }
+    if reference != 0u64 {
+        .Some(reference)
+    } else {
+        .Some(addr)
+    }
+}
+
+pub fn lkr_pointer_arrays_match(file: Blend, ov_idx: u64, ref_idx: u64) -> bool {
+    let h = file.header
+    let blocks = Blend.blocks_vec(file)
+    if ov_idx >= blocks.len() || ref_idx >= blocks.len() {
+        return false
+    }
+    let ov_payload = Blend.payload_raw(file, blocks[ov_idx])
+    let ref_payload = Blend.payload_raw(file, blocks[ref_idx])
+    if ov_payload.len() != ref_payload.len() || !(ov_payload.len() % h.pointer_size == 0u64) {
+        return false
+    }
+    let words = ov_payload.len() / h.pointer_size
+    let k: u64 = 0u64
+    while k < words {
+        let off = k * h.pointer_size
+        let va = lkr_read_ptr_at(ov_payload, off)
+        let vb = lkr_read_ptr_at(ref_payload, off)
+        if va != vb {
+            if (va == 0u64) != (vb == 0u64) {
+                return false
+            }
+            let ca = lkr_canonical_id_address(file, va)
+            let cb = lkr_canonical_id_address(file, vb)
+            let ok: bool = false
+            if ca is .Some(ca_v) && cb is .Some(cb_v) {
+                if ca_v == cb_v {
+                    ok = true
+                }
+            } else if ca is .None && cb is .None {
+                ok = true
+            }
+            if !ok {
+                return false
+            }
+        }
+        k += 1u64
+    }
+    true
+}
+
+pub fn lkr_is_override_locally_modified(
+    file: Blend,
+    ov_owner: u64,
+    ref_owner: u64,
+    mut layouts: Map<u64, Vec<LkrPointer>>,
+) -> bool {
+    let blocks = Blend.blocks_vec(file)
+    if ov_owner >= blocks.len() || ref_owner >= blocks.len() {
+        return true
+    }
+    let ov_block = blocks[ov_owner]
+    let ref_block = blocks[ref_owner]
+    let .Some(ov_val) = Value.from_raw(file, ov_block, 0u64) else {
+        return true
+    }
+    if Value.follow(ov_val, "id.override_library") is .Some(over) {
+        if Value.ptr(over, "properties.first") != 0u64 {
+            return true
+        }
+    }
+    if ov_block.sdna != ref_block.sdna || ov_block.count != ref_block.count || ov_block.len != ref_block.len {
+        return true
+    }
+    let dna = file.dna
+    let na = lkr_normalize_block_for_diff(dna, ov_block, Blend.payload_raw(file, ov_block), mut layouts)
+    let nb = lkr_normalize_block_for_diff(dna, ref_block, Blend.payload_raw(file, ref_block), mut layouts)
+    if !lkr_bytes_eq_vec(na, nb) {
+        return true
+    }
+    let ov_ptr = Value.ptr(ov_val, "id.override_library")
+    let skipped = lkr_collect_data_subgraph(file, ov_owner, ov_ptr, mut layouts)
+    let skip = Set.new<u64>()
+    let ski: u64 = 0u64
+    while ski < skipped.len() {
+        let _ = skip.insert(skipped[ski])
+        ski += 1u64
+    }
+    let ov_ptr_arrays = lkr_collect_pointer_array_blocks(file, ov_owner, mut layouts)
+    let ref_ptr_arrays = lkr_collect_pointer_array_blocks(file, ref_owner, mut layouts)
+    let ov_group = lkr_group_range(blocks, ov_owner)
+    let ref_group = lkr_group_range(blocks, ref_owner)
+    let ov_data = Vec.new<u64>()
+    let idxa0: u64 = ov_group.start + 1u64
+    let idxa: u64 = idxa0
+    while idxa < ov_group.end {
+        if !skip.contains(idxa) {
+            ov_data.push(idxa)
+        }
+        idxa += 1u64
+    }
+    let ref_data = Vec.new<u64>()
+    let idxb0: u64 = ref_group.start + 1u64
+    let idxb: u64 = idxb0
+    while idxb < ref_group.end {
+        ref_data.push(idxb)
+        idxb += 1u64
+    }
+    if ov_data.len() != ref_data.len() {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < ov_data.len() {
+        let ia = ov_data[i]
+        let ib = ref_data[i]
+        let ba = blocks[ia]
+        let bb = blocks[ib]
+        if ba.sdna != bb.sdna || ba.count != bb.count || ba.len != bb.len {
+            return true
+        }
+        if ov_ptr_arrays.contains(ia) && ref_ptr_arrays.contains(ib) {
+            if !lkr_pointer_arrays_match(file, ia, ib) {
+                return true
+            }
+            i += 1u64
+            continue
+        }
+        let na2 = lkr_normalize_block_for_diff(dna, ba, Blend.payload_raw(file, ba), mut layouts)
+        let nb2 = lkr_normalize_block_for_diff(dna, bb, Blend.payload_raw(file, bb), mut layouts)
+        if !lkr_bytes_eq_vec(na2, nb2) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn lkr_is_override_owner(file: Blend, owner: u64) -> bool {
+    let blocks = Blend.blocks_vec(file)
+    if owner >= blocks.len() {
+        return false
+    }
+    let block = blocks[owner]
+    let c0 = block.code[0]
+    let c1 = block.code[1]
+    if (c0 == 79u8 && c1 == 66u8)
+        || (c0 == 71u8 && c1 == 82u8)
+        || (c0 == 75u8 && c1 == 69u8)
+        || (c0 == 65u8 && c1 == 67u8)
+        || (c0 == 67u8 && c1 == 65u8)
+        || (c0 == 76u8 && c1 == 65u8)
+    {
+        return true
+    }
+    if c0 == 77u8 && c1 == 69u8 {
+        if Value.from_raw(file, block, 0u64) is .Some(value) {
+            return Value.ptr(value, "key") != 0u64
+        }
+    }
+    false
+}
+
+pub fn linker_inspect(file: Blend, assets_only: bool) -> Vec<LinkEntry> {
+    if Blend.has_overlay(file) || Blend.is_structural(file) {
+        let .Ok(raw) = Blend.to_raw_bytes(file) else {
+            return Vec.new<LinkEntry>()
+        }
+        let .Ok(flat_owned) = BlendOwned.parse(raw.view_of()) else {
+            return Vec.new<LinkEntry>()
+        }
+        let flat = BlendOwned.as_view(flat_owned)
+        return linker_inspect(flat, assets_only)
+    }
+    let out = Vec.new<LinkEntry>()
+    let blocks = Blend.blocks_vec(file)
+    let bi: u64 = 0u64
+    while bi < blocks.len() {
+        let block = blocks[bi]
+        bi += 1u64
+        if lkr_is_data(block.code) {
+            continue
+        }
+        let id_opt = lkr_id_value(file, block)
+        let .Some(id) = id_opt else {
+            continue
+        }
+        let full = Value.string(id, "name")
+        if full.len() < 2u64 || !lkr_ascii2(full) {
+            continue
+        }
+        let code = full[0u64..2u64].clone()
+        if code == "LI" {
+            continue
+        }
+        let name = full[2u64..full.len()].clone()
+        if name.is_empty() {
+            continue
+        }
+        let library = Value.ptr(id, "lib")
+        let meta_ptr = Value.ptr(id, "asset_data")
+        let meta: Option<Value> = .None
+        if meta_ptr != 0u64 {
+            if Value.get(id, meta_ptr) is .Some(v) {
+                if Value.ty_eq(v, "AssetMetaData") {
+                    meta = .Some(v)
+                }
+            }
+            if meta is .None {
+                if Value.follow(id, "asset_data") is .Some(v2) {
+                    if Value.ty_eq(v2, "AssetMetaData") {
+                        meta = .Some(v2)
+                    }
+                }
+            }
+        }
+        let asset = meta.is_some()
+        if assets_only && !asset {
+            continue
+        }
+        let entry = LinkEntry {
+            old: block.old,
+            name: name,
+            code: code.clone(),
+            plural: lkr_plural_for_code(code),
+            library: library,
+            lib: library,
+            linked: library != 0u64,
+            asset: asset,
+            is_asset: asset,
+            description: "",
+            author: "",
+            license: "",
+            copyright: "",
+            catalog_id: "00000000-0000-0000-0000-000000000000",
+            catalog: "",
+            catalog_simple_name: "",
+            tags: Vec.new<str>(),
+        }
+        if meta is .Some(m) {
+            entry.description = Value.string(m, "description")
+            entry.author = Value.string(m, "author")
+            entry.license = Value.string(m, "license")
+            entry.copyright = Value.string(m, "copyright")
+            let simple = Value.string(m, "catalog_simple_name")
+            entry.catalog_id = lkr_uuid_string(m)
+            entry.catalog = simple.clone()
+            entry.catalog_simple_name = simple
+            let ptr: u64 = Value.ptr(m, "tags.first")
+            let seen = Set.new<u64>()
+            while ptr != 0u64 && seen.insert(ptr) {
+                let tag_opt = Value.get(m, ptr)
+                let .Some(tag) = tag_opt else {
+                    break
+                }
+                if !Value.ty_eq(tag, "AssetTag") {
+                    break
+                }
+                let tag_name = Value.string(tag, "name")
+                if !tag_name.is_empty() {
+                    entry.tags.push(tag_name)
+                }
+                ptr = Value.ptr(tag, "next")
+            }
+        }
+        out.push(entry)
+    }
+    out
+}
+
+priv fn lkr_uuid_string(meta: Value) -> str {
+    let low = Value.int(meta, "catalog_id.time_low").to_u32().to_u64()
+    let mid = Value.int(meta, "catalog_id.time_mid").to_u16().to_u64()
+    let hi = Value.int(meta, "catalog_id.time_hi_and_version").to_u16().to_u64()
+    let seq_hi = Value.int(meta, "catalog_id.clock_seq_hi_and_reserved").to_u8().to_u64()
+    let seq_lo = Value.int(meta, "catalog_id.clock_seq_low").to_u8().to_u64()
+    let node: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    if Value.field(meta, "catalog_id.node") is .Some(v) {
+        let d = v.data
+        let n = if d.len() < 6u64 { d.len() } else { 6u64 }
+        let i: u64 = 0u64
+        while i < n {
+            node[i] = d[i]
+            i += 1u64
+        }
+    }
+    let a = lkr_hex_fixed(low, 8u64)
+    let b = lkr_hex_fixed(mid, 4u64)
+    let c = lkr_hex_fixed(hi, 4u64)
+    let d1 = lkr_hex_fixed(seq_hi, 2u64)
+    let d2 = lkr_hex_fixed(seq_lo, 2u64)
+    let n0 = lkr_hex_fixed(node[0u8].to_u64(), 2u64)
+    let n1 = lkr_hex_fixed(node[1u8].to_u64(), 2u64)
+    let n2 = lkr_hex_fixed(node[2u8].to_u64(), 2u64)
+    let n3 = lkr_hex_fixed(node[3u8].to_u64(), 2u64)
+    let n4 = lkr_hex_fixed(node[4u8].to_u64(), 2u64)
+    let n5 = lkr_hex_fixed(node[5u8].to_u64(), 2u64)
+    "${a}-${b}-${c}-${d1}${d2}-${n0}${n1}${n2}${n3}${n4}${n5}"
+}
+
+priv fn lkr_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind is std.sys.FileKind.Dir
+}
+
+pub fn linker_catalogs(library: str) -> Result<Vec<AssetCatalog>, BlendError> needs { std.sys.Fs } {
+    let root: str = if lkr_is_dir(library) {
+        library.clone()
+    } else {
+        match std.path.parent_view_in(std.path.host_flavor(), library) {
+            .Some(p) => p.to_owned(),
+            .None => ".",
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let path = std.path.join_in(flavor, root, "blender_assets.cats.txt")
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                return .Ok(Vec.new<AssetCatalog>())
+            }
+            return .Err(err_io(std.sys.IoKind.message(kind)))
+        }
+        std.Malformed { .. } => {
+            return .Err(err_io("invalid UTF-8"))
+        }
+    }
+    let result = Vec.new<AssetCatalog>()
+    let lines = text.lines()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let line = lines[li].trim()
+        li += 1u64
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line == "VERSION 1" {
+            continue
+        }
+        if line.starts_with("VERSION") {
+            return .Err(err_invalid("unsupported catalog version"))
+        }
+        let n = line.len()
+        let c1: u64 = n
+        let c2: u64 = n
+        let found1: bool = false
+        let found2: bool = false
+        let ci: u64 = 0u64
+        while ci < n {
+            if line.byte(ci) == 58u8 {
+                if !found1 {
+                    c1 = ci
+                    found1 = true
+                } else if !found2 {
+                    c2 = ci
+                    found2 = true
+                    break
+                }
+            }
+            ci += 1u64
+        }
+        if !found1 {
+            continue
+        }
+        let id = line[0u64..c1].clone()
+        let path_part = if found2 {
+            line[c1 + 1u64..c2].clone()
+        } else {
+            line[c1 + 1u64..n].clone()
+        }
+        let has_simple = found2
+        let simple_part = if found2 {
+            line[c2 + 1u64..n].clone()
+        } else {
+            ""
+        }
+        if path_part.is_empty() {
+            continue
+        }
+        if id.len() != 36u64 {
+            continue
+        }
+        let valid_id: bool = true
+        let ii: u64 = 0u64
+        while ii < 36u64 {
+            let ch = id.byte(ii)
+            if ii == 8u64 || ii == 13u64 || ii == 18u64 || ii == 23u64 {
+                if ch != 45u8 {
+                    valid_id = false
+                }
+            } else if !((ch >= 48u8 && ch <= 57u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 102u8)) {
+                valid_id = false
+            }
+            ii += 1u64
+        }
+        if !valid_id {
+            continue
+        }
+        let simple = if has_simple {
+            simple_part
+        } else {
+            path_part.replace("/", "-")
+        }
+        result.push(AssetCatalog {
+            id: std.text.ascii_lower_str(id),
+            path: path_part,
+            simple_name: simple,
+        })
+    }
+    .Ok(result)
+}
+
+priv fn lkr_output_ty(out: lkr_output, target: Blend, ty: str) -> Result<u64, BlendError> {
+    match Dna.find(target.dna, ty) {
+        .Some(v) => .Ok(v),
+        .None => .Err(err_invalid("missing target SDNA structure")),
+    }
+}
+
+priv fn lkr_output_new(file: Blend) -> Result<lkr_output, BlendError> {
+    let blocks = Blend.blocks_vec(file)
+    let raw = Blend.to_raw_bytes(file)?
+    let h = file.header
+    let bs = h.block_size()
+    let insertion: u64 = 0u64
+    let found_dna: bool = false
+    let bi: u64 = 0u64
+    while bi < blocks.len() {
+        if lkr_is_dna1(blocks[bi].code) {
+            let st = blocks[bi].start
+            if st < bs {
+                return .Err(err_invalid("missing DNA1"))
+            }
+            insertion = st - bs
+            found_dna = true
+            break
+        }
+        bi += 1u64
+    }
+    if !found_dna {
+        return .Err(err_invalid("missing DNA1"))
+    }
+    let bytes = Vec.with_capacity<u8>(insertion)
+    bytes.push_bytes(raw[0u64..insertion])
+    let tail = Vec.with_capacity<u8>(raw.len() - insertion)
+    tail.push_bytes(raw[insertion..raw.len()])
+    let names = Set.new<str>()
+    let nbi: u64 = 0u64
+    while nbi < blocks.len() {
+        let b = blocks[nbi]
+        if !lkr_is_data(b.code) {
+            if lkr_id_value(file, b) is .Some(id) {
+                if Value.ptr(id, "lib") == 0u64 {
+                    let _ = names.insert(Value.string(id, "name"))
+                }
+            }
+        }
+        nbi += 1u64
+    }
+    let libraries = Map.new<str, u64>()
+    let libs = Blend.libraries(file)
+    let li: u64 = 0u64
+    while li < libs.len() {
+        let lp = libs[li].path.clone()
+        let lo = libs[li].old
+        if !libraries.contains(lp.clone()) {
+            libraries.insert(lp, lo)
+        }
+        li += 1u64
+    }
+    let linked_ids = Map.new<lkr_linked_key, u64>()
+    let lks = Blend.linked_ids(file)
+    let ki: u64 = 0u64
+    while ki < lks.len() {
+        let l_old = lks[ki].old
+        let l_lib = lks[ki].library
+        let l_code = lks[ki].code.clone()
+        let l_name = lks[ki].name.clone()
+        let skip: bool = false
+        if Blend.get(file, l_old) is .Some(value) {
+            if Value.ty_eq(value, "ID") {
+                skip = true
+            }
+        }
+        if !skip {
+            let key = lkr_linked_key { library: l_lib, code: l_code, name: l_name }
+            if !linked_ids.contains(key.clone()) {
+                linked_ids.insert(key, l_old)
+            }
+        }
+        ki += 1u64
+    }
+    let used = Set.new<u64>()
+    let ui: u64 = 0u64
+    while ui < blocks.len() {
+        let _ = used.insert(blocks[ui].old)
+        ui += 1u64
+    }
+    .Ok(lkr_output {
+        used: used,
+        names: names,
+        libraries: libraries,
+        linked_ids: linked_ids,
+        next: 0x10000u64,
+        bytes: bytes,
+        tail: tail,
+        insertion: insertion,
+    })
+}
+
+priv fn lkr_output_alloc(mut out: lkr_output) -> Result<u64, BlendError> {
+    while !out.used.insert(out.next) {
+        out.next = match bl_checked_add(out.next, 8u64) {
+            .Some(v) => v,
+            .None => return .Err(err_invalid("address space exhausted")),
+        }
+    }
+    .Ok(out.next)
+}
+
+priv fn lkr_output_unique(mut out: lkr_output, target: Blend, name: str) -> Result<str, BlendError> {
+    if out.names.insert(name.clone()) {
+        return .Ok(name.clone())
+    }
+    let n = name.len()
+    let dot: Option<u64> = .None
+    let di: u64 = 0u64
+    while di < n {
+        if name.byte(di) == 46u8 {
+            dot = .Some(di)
+        }
+        di += 1u64
+    }
+    let stem_v: str = name.clone()
+    let stem: str = stem_v
+    if dot is .Some(di2) {
+        let tail_len = n - (di2 + 1u64)
+        if tail_len > 0u64 {
+            let all_digits: bool = true
+            let ti0: u64 = di2 + 1u64
+            let ti: u64 = ti0
+            while ti < n {
+                let ch = name.byte(ti)
+                if ch < 48u8 || ch > 57u8 {
+                    all_digits = false
+                }
+                ti += 1u64
+            }
+            if all_digits {
+                stem = name[0u64..di2].clone()
+            }
+        }
+    }
+    let id_sdna = lkr_output_ty(out, target, "ID")?
+    let .Some(name_field) = Dna.field(target.dna, id_sdna, "name") else {
+        return .Err(err_invalid("missing ID name"))
+    }
+    let size = name_field.size
+    let max_i = out.names.len() + 1u64
+    let i: u64 = 1u64
+    while i <= max_i {
+        let suffix = ".${lkr_three_digits(i)}"
+        let limit = if size > suffix.len() + 1u64 { size - (suffix.len() + 1u64) } else { 0u64 }
+        let avail = if limit < stem.len() { limit } else { stem.len() }
+        let end = std.text.floor_char_boundary(stem, avail)
+        let head: view str = stem[0u64..end]
+        let candidate: str = "${head}${suffix}"
+        if out.names.insert(candidate.clone()) {
+            return .Ok(candidate)
+        }
+        i += 1u64
+    }
+    .Err(err_invalid("no free ID name"))
+}
+
+priv fn lkr_output_emit(
+    mut out: lkr_output,
+    h: Header,
+    code: [u8; 4],
+    old: u64,
+    sdna: u64,
+    count: u64,
+    payload: [u8],
+) -> Result<(), BlendError> {
+    let block = Block {
+        code: code,
+        old: old,
+        sdna: sdna,
+        count: count,
+        len: payload.len(),
+        start: 0u64,
+    }
+    Block.encode_into(block, h, mut out.bytes)?
+    out.bytes.push_bytes(payload)
+    .Ok(())
+}
+
+priv fn lkr_output_finish(move out: lkr_output) -> Result<Vec<u8>, BlendError> {
+    let tail = out.tail
+    let bytes = out.bytes
+    bytes.push_bytes(tail.view_of())
+    .Ok(bytes)
+}
+
+priv fn lkr_plan_new(file: Blend) -> LkrPlan {
+    let blocks = Blend.blocks_vec(file)
+    let ids = Map.new<u64, u64>()
+    let data = Map.new<lkr_data_key, u64>()
+    let owner: u64 = 0u64
+    let i: u64 = 0u64
+    while i < blocks.len() {
+        let b = blocks[i]
+        if lkr_is_data(b.code) {
+            if b.old != 0u64 {
+                data.insert(lkr_data_key { owner: owner, old: b.old }, i)
+            }
+        } else {
+            owner = i
+            if b.old != 0u64 {
+                if lkr_id_value(file, b) is .Some(_) {
+                    ids.insert(b.old, i)
+                }
+            }
+        }
+        i += 1u64
+    }
+    LkrPlan {
+        ids: ids,
+        data: data,
+        owners: Map.new<u64, u64>(),
+        owners_order: Vec.new<u64>(),
+        roots: Set.new<u64>(),
+        reloc: Map.new<u64, Vec<lkr_reloc>>(),
+        layouts: Map.new<u64, Vec<LkrPointer>>(),
+    }
+}
+
+priv fn lkr_plan_id(plan: LkrPlan, old: u64) -> Result<u64, BlendError> {
+    match plan.ids.lookup(old) {
+        .Some(i) => .Ok(i),
+        .None => .Err(err_invalid("unknown library ID")),
+    }
+}
+
+priv fn lkr_plan_name(plan: LkrPlan, file: Blend, i: u64) -> Result<str, BlendError> {
+    let blocks = Blend.blocks_vec(file)
+    if i >= blocks.len() {
+        return .Err(err_invalid("missing source ID"))
+    }
+    let b = blocks[i]
+    let .Some(id) = lkr_id_value(file, b) else {
+        return .Err(err_invalid("missing source ID"))
+    }
+    let name = Value.string(id, "name")
+    let bad: bool = name.len() <= 2u64 || !lkr_ascii2(name)
+    if !bad {
+        if Value.ptr(id, "lib") == 0u64 {
+            if name.byte(0u64) != b.code[0] || name.byte(1u64) != b.code[1] {
+                bad = true
+            }
+        }
+    }
+    if !bad && name.starts_with("LI") {
+        bad = true
+    }
+    if bad {
+        return .Err(err_invalid("invalid or unresolved library ID"))
+    }
+    .Ok(name)
+}
+
+priv fn lkr_plan_needs_local_override(plan: LkrPlan, file: Blend, owner: u64) -> bool {
+    if plan.roots.contains(owner) {
+        return true
+    }
+    lkr_is_override_owner(file, owner)
+}
+
+priv fn lkr_plan_resolve(plan: LkrPlan, owner: u64, addr: u64, global: bool) -> Option<u64> {
+    let local = plan.data.lookup(lkr_data_key { owner: owner, old: addr })
+    let global_id = plan.ids.lookup(addr)
+    if global {
+        match global_id {
+            .Some(v) => return .Some(v),
+            .None => return local,
+        }
+    }
+    match local {
+        .Some(v) => .Some(v),
+        .None => global_id,
+    }
+}
+
+priv fn lkr_push_reloc(mut reloc: Map<u64, Vec<lkr_reloc>>, idx: u64, item: lkr_reloc) {
+    let .Some(v) = reloc.remove(idx) else {
+        let nv = Vec.new<lkr_reloc>()
+        nv.push(item)
+        reloc.insert(idx, move nv)
+        return
+    }
+    v.push(item)
+    reloc.insert(idx, move v)
+}
+
+priv fn lkr_plan_collect(mut plan: LkrPlan, file: Blend, roots: [u64]) -> Result<(), BlendError> {
+    let blocks = Blend.blocks_vec(file)
+    let h = file.header
+    let root_set = Set.new<u64>()
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let _ = root_set.insert(roots[ri])
+        ri += 1u64
+    }
+    plan.roots = root_set.clone()
+    let queue = Vec.new<lkr_qitem>()
+    let j: u64 = 0u64
+    while j < roots.len() {
+        let r = roots[j]
+        let top0: u64 = r
+        let top: u64 = top0
+        let seen = Set.new<u64>()
+        while seen.insert(top) {
+            let b = blocks[top]
+            if !bl_code_eq(b.code, 79u8, 66u8, 0u8, 0u8) {
+                break
+            }
+            let parent_opt: Option<u64> = match Value.from_raw(file, b, 0u64) {
+                .Some(v) => .Some(Value.ptr(v, "parent")),
+                .None => .None,
+            }
+            let parent_addr: u64 = if parent_opt is .Some(pa) { pa } else { 0u64 }
+            if parent_addr == 0u64 {
+                break
+            }
+            let .Some(parent_idx) = plan.ids.lookup(parent_addr) else {
+                break
+            }
+            if !root_set.contains(parent_idx) {
+                break
+            }
+            top = parent_idx
+        }
+        queue.push(lkr_qitem { owner: r, root: top })
+        j += 1u64
+    }
+    let arrays = Set.new<u64>()
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let item = queue[head]
+        head += 1u64
+        let owner = item.owner
+        let root = item.root
+        if plan.owners.contains(owner) {
+            continue
+        }
+        let _ = lkr_plan_name(plan, file, owner)?
+        plan.owners.insert(owner, root)
+        plan.owners_order.push(owner)
+        let skip_owner: bool = false
+        if lkr_id_value(file, blocks[owner]) is .Some(ov) {
+            if Value.ptr(ov, "lib") != 0u64 {
+                skip_owner = true
+            }
+        }
+        if skip_owner {
+            continue
+        }
+        let group = lkr_group_range(blocks, owner)
+        let gi: u64 = group.start
+        while gi < group.end {
+            let block = blocks[gi]
+            if block.sdna == 0u64 || block.count == 0u64 {
+                gi += 1u64
+                continue
+            }
+            if !plan.layouts.contains(block.sdna) {
+                let layout = Vec.new<LkrPointer>()
+                lkr_pointers(file.dna, block.sdna, 0u64, mut layout)?
+                plan.layouts.insert(block.sdna, move layout)
+            }
+            let .Some(ptrs) = plan.layouts.lookup(block.sdna) else {
+                gi += 1u64
+                continue
+            }
+            let width = block.len / block.count
+            let payload = Blend.payload_raw(file, block)
+            let pi: u64 = 0u64
+            while pi < ptrs.len() {
+                let p = ptrs[pi]
+                pi += 1u64
+                let n: u64 = 0u64
+                while n < block.count {
+                    let at = match bl_checked_add(n * width, p.offset) {
+                        .Some(v) => v,
+                        .None => return .Err(err_invalid("pointer outside block")),
+                    }
+                    let end = match bl_checked_add(at, h.pointer_size) {
+                        .Some(v) => v,
+                        .None => return .Err(err_invalid("pointer outside block")),
+                    }
+                    if at > payload.len() || end > payload.len() {
+                        return .Err(err_invalid("pointer outside block"))
+                    }
+                    let addr = lkr_read_ptr_at(payload, at)
+                    if addr != 0u64 {
+                        let dest: Option<u64> = if p.clear {
+                            .None
+                        } else {
+                            lkr_plan_resolve(plan, owner, addr, p.global && !p.array)
+                        }
+                        lkr_push_reloc(mut plan.reloc, gi, lkr_reloc { offset: at, dest: dest })
+                        if dest is .Some(dest_idx) {
+                            let target = blocks[dest_idx]
+                            if !lkr_is_data(target.code) {
+                                queue.push(lkr_qitem { owner: dest_idx, root: root })
+                            } else if p.array && target.sdna == 0u64 && arrays.insert(dest_idx) {
+                                if !(target.len % h.pointer_size == 0u64) {
+                                    return .Err(err_invalid("truncated pointer array"))
+                                }
+                                let tpay = Blend.payload_raw(file, target)
+                                let words = target.len / h.pointer_size
+                                let k: u64 = 0u64
+                                while k < words {
+                                    let wa = k * h.pointer_size
+                                    let waddr = lkr_read_ptr_at(tpay, wa)
+                                    if waddr != 0u64 {
+                                        let .Some(to) = lkr_plan_resolve(plan, owner, waddr, p.global) else {
+                                            return .Err(err_invalid("dangling library pointer array"))
+                                        }
+                                        if !lkr_is_data(blocks[to].code) {
+                                            queue.push(lkr_qitem { owner: to, root: root })
+                                        }
+                                        lkr_push_reloc(mut plan.reloc, dest_idx, lkr_reloc { offset: wa, dest: .Some(to) })
+                                    }
+                                    k += 1u64
+                                }
+                            }
+                        }
+                    }
+                    n += 1u64
+                }
+            }
+            gi += 1u64
+        }
+    }
+    plan.owners_order.sort()
+    .Ok(())
+}
+
+priv fn lkr_plan_allocate(
+    plan: LkrPlan,
+    file: Blend,
+    mut out: lkr_output,
+    map: Map<u64, u64>,
+) -> Result<(Map<u64, u64>, Vec<(u64, u64)>), BlendError> {
+    let m = map.clone()
+    let copied = Vec.new<(u64, u64)>()
+    let oi: u64 = 0u64
+    while oi < plan.owners_order.len() {
+        let owner = plan.owners_order[oi]
+        oi += 1u64
+        if m.contains(owner) {
+            continue
+        }
+        let root = plan.owners.lookup(owner) ?? 0u64
+        copied.push((owner, root))
+        let group = lkr_block_group(file, owner)
+        let i: u64 = group.start
+        while i < group.end {
+            let addr = lkr_output_alloc(mut out)?
+            m.insert(i, addr)
+            i += 1u64
+        }
+    }
+    .Ok((m, copied))
+}
+
+priv fn lkr_plan_allocate_selected(
+    plan: LkrPlan,
+    file: Blend,
+    mut out: lkr_output,
+    base: Map<u64, u64>,
+    selected: Set<u64>,
+) -> Result<(Map<u64, u64>, Vec<(u64, u64)>), BlendError> {
+    let m = base.clone()
+    let copied = Vec.new<(u64, u64)>()
+    let oi: u64 = 0u64
+    while oi < plan.owners_order.len() {
+        let owner = plan.owners_order[oi]
+        oi += 1u64
+        if !selected.contains(owner) {
+            continue
+        }
+        let root = plan.owners.lookup(owner) ?? 0u64
+        copied.push((owner, root))
+        let group = lkr_block_group(file, owner)
+        let i: u64 = group.start
+        while i < group.end {
+            let addr = lkr_output_alloc(mut out)?
+            m.insert(i, addr)
+            i += 1u64
+        }
+    }
+    .Ok((m, copied))
+}
+
+priv fn lkr_plan_emit(
+    plan: LkrPlan,
+    file: Blend,
+    target: Blend,
+    mut out: lkr_output,
+    library: u64,
+    map: Map<u64, u64>,
+    copied: [(u64, u64)],
+    overrides: Option<Map<u64, u64>>,
+) -> Result<(), BlendError> {
+    let h = target.header
+    let dna = target.dna
+    let src_dna = file.dna
+    let checked = Set.new<u64>()
+    let override_addrs = Map.new<u64, u64>()
+    let skip_layouts = Map.new<u64, Vec<LkrPointer>>()
+    let has_ov = overrides.is_some()
+    let overrides_owned = overrides.clone()
+    let ov_map: Map<u64, u64> = match overrides_owned {
+        .Some(mv) => mv,
+        .None => Map.new<u64, u64>(),
+    }
+    if has_ov {
+        let ci: u64 = 0u64
+        while ci < copied.len() {
+            let owner = copied[ci].0
+            let addr = lkr_output_alloc(mut out)?
+            override_addrs.insert(owner, addr)
+            ci += 1u64
+        }
+    }
+    let src_blocks = Blend.blocks_vec(file)
+    let ci2: u64 = 0u64
+    while ci2 < copied.len() {
+        let owner = copied[ci2].0
+        let root = copied[ci2].1
+        ci2 += 1u64
+        let override_addr = override_addrs.lookup(owner) ?? 0u64
+        let skipped = lkr_override_payload_subgraph(file, owner, mut skip_layouts)
+        let group = lkr_block_group(file, owner)
+        let i: u64 = group.start
+        while i < group.end {
+            if skipped.contains(i) {
+                i += 1u64
+                continue
+            }
+            let b = src_blocks[i]
+            let payload = Vec.with_capacity<u8>(b.len)
+            payload.push_bytes(Blend.payload_raw(file, b))
+            let sdna = if b.sdna == 0u64 {
+                0u64
+            } else {
+                lkr_compatible_type(src_dna, dna, b.sdna, mut checked)?
+            }
+            if plan.reloc.lookup(i) is .Some(relocs) {
+                let ri: u64 = 0u64
+                while ri < relocs.len() {
+                    let rel = relocs[ri]
+                    let addr = match rel.dest {
+                        .Some(index) => match map.lookup(index) {
+                            .Some(a) => a,
+                            .None => return .Err(err_invalid("missing library dependency")),
+                        },
+                        .None => 0u64,
+                    }
+                    lkr_write_ptr(mut payload[rel.offset..rel.offset + h.pointer_size], addr, h.pointer_size, h.endian)
+                    ri += 1u64
+                }
+            }
+            if i == owner {
+                let source = lkr_plan_name(plan, file, owner)?
+                let name: str = if library == 0u64 {
+                    lkr_output_unique(mut out, target, source)?
+                } else {
+                    source.clone()
+                }
+                lkr_write_text_field(dna, sdna, mut payload, "id.name", name)?
+                lkr_write_ptr_field(dna, sdna, mut payload, "id.lib", library, h)?
+                if override_addr != 0u64 {
+                    lkr_write_ptr_field(dna, sdna, mut payload, "id.override_library", override_addr, h)?
+                }
+                if library != 0u64 {
+                    let key = lkr_linked_key {
+                        library: library,
+                        code: source[0u64..2u64].clone(),
+                        name: source[2u64..source.len()].clone(),
+                    }
+                    if !out.linked_ids.contains(key.clone()) {
+                        out.linked_ids.insert(key, map.lookup(i) ?? 0u64)
+                    }
+                }
+            }
+            let block_addr = map.lookup(i) ?? 0u64
+            lkr_output_emit(mut out, h, b.code, block_addr, sdna, b.count, payload.view_of())?
+            i += 1u64
+        }
+        if has_ov {
+            let linked_addr = ov_map.lookup(owner) ?? 0u64
+            let root_addr = map.lookup(root) ?? 0u64
+            let payload = lkr_make_override_payload(dna, h, linked_addr, root_addr)?
+            let ov_sdna = lkr_output_ty(out, target, "IDOverrideLibrary")?
+            lkr_output_emit(mut out, h, [68u8, 65u8, 84u8, 65u8], override_addr, ov_sdna, 1u64, payload.view_of())?
+        }
+    }
+    .Ok(())
+}
+
+priv fn lkr_plan_copy(
+    plan: LkrPlan,
+    file: Blend,
+    target: Blend,
+    mut out: lkr_output,
+    library: u64,
+    map: Map<u64, u64>,
+) -> Result<Map<u64, u64>, BlendError> {
+    let (mapped, copied) = lkr_plan_allocate(plan, file, mut out, map)?
+    lkr_plan_emit(plan, file, target, mut out, library, mapped, copied, .None)?
+    .Ok(mapped)
+}
+
+priv fn lkr_ctx_imported_get(ctx: lkr_context, a: str, b: str) -> Option<u64> {
+    ctx.imported.lookup(lkr_ext_key { a: a.clone(), b: b.clone() })
+}
+
+priv fn lkr_ctx_imported_put(mut ctx: lkr_context, a: str, b: str, addr: u64) {
+    let key = lkr_ext_key { a: a.clone(), b: b.clone() }
+    ctx.imported.insert(key, addr)
+}
+
+priv fn lkr_ext_push(mut external: Map<str, Vec<lkr_ext_req>>, move key: str, move item: lkr_ext_req) {
+    let .Some(v) = external.remove(key.clone()) else {
+        let nv = Vec.new<lkr_ext_req>()
+        nv.push(move item)
+        external.insert(move key, move nv)
+        return
+    }
+    v.push(move item)
+    external.insert(move key, move v)
+}
+
+priv fn lkr_cmp_str(a: str, b: str) -> std.Ordering {
+    if a < b {
+        return .Less
+    }
+    if a > b {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn lkr_path_file_stem(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let stripped = try {
+        std.path.with_extension_in(flavor, path, "")?
+    } catch {
+        std.NotFound { .. } => return "Library"
+    }
+    let name = try {
+        std.path.file_name_in(flavor, stripped)?
+    } catch {
+        std.NotFound { .. } => return "Library"
+    }
+    name
+}
+
+priv fn lkr_import(
+    mut ctx: lkr_context,
+    mut out: lkr_output,
+    target: Blend,
+    source: Blend,
+    source_path: str,
+    path: str,
+    roots: [u64],
+    mode: LinkMode,
+    read: (str) -> Result<Vec<u8>, BlendError>,
+) -> Result<Vec<u64>, BlendError> {
+    if roots.is_empty() {
+        return .Ok(Vec.new<u64>())
+    }
+    if !ctx.visiting.insert(source_path.clone()) {
+        return .Err(err_invalid("cyclic library references"))
+    }
+    if source.header.pointer_size != target.header.pointer_size
+        || source.header.endian != target.header.endian
+    {
+        return .Err(err_invalid("incompatible blend pointer layout"))
+    }
+    let plan = lkr_plan_new(source)
+    let root_idx = Vec.with_capacity<u64>(roots.len())
+    let rr: u64 = 0u64
+    while rr < roots.len() {
+        root_idx.push(lkr_plan_id(plan, roots[rr])?)
+        rr += 1u64
+    }
+    lkr_plan_collect(mut plan, source, root_idx)?
+    let blocks = Blend.blocks_vec(source)
+    let live_referenced = plan.roots.clone()
+    let reloc_keys = plan.reloc.keys_view().to_vec()
+    let rk: u64 = 0u64
+    while rk < reloc_keys.len() {
+        let idx_block = reloc_keys[rk]
+        rk += 1u64
+        let is_ov_data: bool = false
+        if idx_block < blocks.len() {
+            let blk = blocks[idx_block]
+            if lkr_is_data(blk.code) && blk.sdna != 0u64 {
+                if Dna.structure(source.dna, blk.sdna) is .Some(st) {
+                    if st.name == "IDOverrideLibrary" {
+                        is_ov_data = true
+                    }
+                }
+            }
+        }
+        if is_ov_data {
+            continue
+        }
+        if plan.reloc.lookup(idx_block) is .Some(relocs) {
+            let rli: u64 = 0u64
+            while rli < relocs.len() {
+                let dest_opt = relocs[rli].dest
+                rli += 1u64
+                if dest_opt is .Some(dep) {
+                    if plan.owners.contains(dep) {
+                        let _ = live_referenced.insert(dep)
+                    }
+                }
+            }
+        }
+    }
+    let linked = Map.new<u64, u64>()
+    let nested_raw = Map.new<str, str>()
+    let external = Map.new<str, Vec<lkr_ext_req>>()
+    let libraries = Map.new<u64, str>()
+    let libs = Blend.libraries(source)
+    let li: u64 = 0u64
+    while li < libs.len() {
+        let lo = libs[li].old
+        let lp = libs[li].path.clone()
+        libraries.insert(lo, lp)
+        li += 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < plan.owners_order.len() {
+        let owner = plan.owners_order[oi]
+        oi += 1u64
+        let .Some(id) = lkr_id_value(source, blocks[owner]) else {
+            return .Err(err_invalid("missing library ID"))
+        }
+        let lib_ptr = Value.ptr(id, "lib")
+        if lib_ptr != 0u64 {
+            let .Some(lib_path) = libraries.lookup(lib_ptr) else {
+                return .Err(err_invalid("missing library for linked ID"))
+            }
+            let resolved = resolve_library_path(.Some(source_path.clone()), lib_path.clone())
+            if !nested_raw.contains(resolved.clone()) {
+                nested_raw.insert(resolved.clone(), lib_path)
+            }
+            let owner_name = lkr_plan_name(plan, source, owner)?
+            lkr_ext_push(mut external, move resolved, move lkr_ext_req { owner: owner, name: owner_name })
+        }
+    }
+    let ext_keys = external.keys_view().to_vec()
+    ext_keys.sort_by { a, b => lkr_cmp_str(a, b) }
+    let ek: u64 = 0u64
+    while ek < ext_keys.len() {
+        let resolved = ext_keys[ek].clone()
+        ek += 1u64
+        let .Some(requests) = external.lookup(resolved.clone()) else {
+            continue
+        }
+        let missing = Vec.new<lkr_ext_req>()
+        let ri2: u64 = 0u64
+        while ri2 < requests.len() {
+            let req = requests[ri2].clone()
+            ri2 += 1u64
+            if lkr_ctx_imported_get(ctx, resolved, req.name) is .Some(dest) {
+                linked.insert(req.owner, dest)
+            } else {
+                missing.push(req)
+            }
+        }
+        if missing.is_empty() {
+            continue
+        }
+        let bytes = read(resolved.clone())?
+        let nested_owned = BlendOwned.parse(bytes.view_of())?
+        let nested = BlendOwned.as_view(nested_owned)
+        let targets = Vec.with_capacity<u64>(missing.len())
+        let mi: u64 = 0u64
+        while mi < missing.len() {
+            let req0 = missing[mi].clone()
+            mi += 1u64
+            let full_name = req0.name.clone()
+            let code = full_name[0u64..2u64].clone()
+            let rest_name = full_name[2u64..full_name.len()].clone()
+            let local: Option<u64> = .None
+            let nested_ids = Blend.ids(nested, code.clone())
+            let nii: u64 = 0u64
+            while nii < nested_ids.len() {
+                let v = nested_ids[nii]
+                nii += 1u64
+                if Value.id_name(v) == rest_name {
+                    if Value.ptr(v, "id.lib") == 0u64 {
+                        local = .Some(v.old)
+                        break
+                    }
+                }
+            }
+            let chosen: Option<u64> = .None
+            if local is .Some(lv) {
+                chosen = .Some(lv)
+            } else {
+                let nested_linked = Blend.linked_ids(nested)
+                let nl: u64 = 0u64
+                while nl < nested_linked.len() {
+                    if nested_linked[nl].code == code && nested_linked[nl].name == rest_name {
+                        if chosen is .None {
+                            chosen = .Some(nested_linked[nl].old)
+                        }
+                    }
+                    nl += 1u64
+                }
+            }
+            let .Some(target_old) = chosen else {
+                return .Err(err_invalid("missing nested library dependency"))
+            }
+            targets.push(target_old)
+        }
+        let raw_lib_v: str = resolved.clone()
+        let raw_lib: str = raw_lib_v
+        if nested_raw.lookup(resolved.clone()) is .Some(rl) {
+            raw_lib = rl
+        }
+        let nested_stored = lkr_nested_library_storage_path(path, source_path, raw_lib, resolved)
+        if mode is .Override {
+            let ov_missing = Vec.new<lkr_ext_req>()
+            let ov_targets = Vec.new<u64>()
+            let lk_missing = Vec.new<lkr_ext_req>()
+            let lk_targets = Vec.new<u64>()
+            let mi2: u64 = 0u64
+            while mi2 < missing.len() {
+                let req = missing[mi2].clone()
+                let tgt = targets[mi2]
+                mi2 += 1u64
+                let c0 = req.name.byte(0u64)
+                let c1 = req.name.byte(1u64)
+                let is_ob_gr = (c0 == 79u8 && c1 == 66u8) || (c0 == 71u8 && c1 == 82u8)
+                if is_ob_gr && live_referenced.contains(req.owner) {
+                    ov_missing.push(req)
+                    ov_targets.push(tgt)
+                } else {
+                    lk_missing.push(req)
+                    lk_targets.push(tgt)
+                }
+            }
+            if !ov_targets.is_empty() {
+                let assigned = lkr_import(mut ctx, mut out, target, nested, resolved, nested_stored, ov_targets, .Override, read)?
+                let ai: u64 = 0u64
+                while ai < ov_missing.len() {
+                    let req = ov_missing[ai].clone()
+                    let address = assigned[ai]
+                    ai += 1u64
+                    lkr_ctx_imported_put(mut ctx, resolved, req.name, address)
+                    linked.insert(req.owner, address)
+                }
+            }
+            if !lk_targets.is_empty() {
+                let assigned = lkr_import(mut ctx, mut out, target, nested, resolved, nested_stored, lk_targets, .Link, read)?
+                let ai2: u64 = 0u64
+                while ai2 < lk_missing.len() {
+                    let req = lk_missing[ai2].clone()
+                    let address = assigned[ai2]
+                    ai2 += 1u64
+                    lkr_ctx_imported_put(mut ctx, resolved, req.name, address)
+                    linked.insert(req.owner, address)
+                }
+            }
+        } else {
+            let nested_mode: LinkMode = if mode is .Append { .Append } else { .Link }
+            let assigned = lkr_import(mut ctx, mut out, target, nested, resolved, nested_stored, targets, nested_mode, read)?
+            let ai3: u64 = 0u64
+            while ai3 < missing.len() {
+                let req = missing[ai3].clone()
+                let address = assigned[ai3]
+                ai3 += 1u64
+                lkr_ctx_imported_put(mut ctx, resolved, req.name, address)
+                linked.insert(req.owner, address)
+            }
+        }
+    }
+    let external_ids = linked.clone()
+    let library: u64 = 0u64
+    if mode is .Append {
+        library = 0u64
+    } else {
+        if path.trim().is_empty() || lkr_has_nul(path) {
+            return .Err(err_invalid("invalid library path"))
+        }
+        if out.libraries.lookup(path.clone()) is .Some(lib_addr) {
+            library = lib_addr
+        } else {
+            let addr = lkr_output_alloc(mut out)?
+            let sdna = lkr_output_ty(out, target, "Library")?
+            let .Some(lib_st) = Dna.structure(target.dna, sdna) else {
+                return .Err(err_invalid("missing target SDNA structure"))
+            }
+            let payload = Vec.filled<u8>(lib_st.size, 0u8)
+            let stem = lkr_path_file_stem(path)
+            let name = lkr_output_unique(mut out, target, "LI${stem}")?
+            lkr_write_text_field(target.dna, sdna, mut payload, "id.name", name)?
+            let field = if Dna.field(target.dna, sdna, "filepath") is .Some(_) {
+                "filepath"
+            } else {
+                "name"
+            }
+            lkr_write_text_field(target.dna, sdna, mut payload, field, path)?
+            lkr_write_int_field(target.dna, sdna, mut payload, "id.us", 1u64, target.header.endian)?
+            lkr_output_emit(mut out, target.header, [76u8, 73u8, 0u8, 0u8], addr, sdna, 1u64, payload.view_of())?
+            out.libraries.insert(path.clone(), addr)
+            library = addr
+        }
+        let oi2: u64 = 0u64
+        while oi2 < plan.owners_order.len() {
+            let owner = plan.owners_order[oi2]
+            oi2 += 1u64
+            if linked.contains(owner) {
+                continue
+            }
+            let id = lkr_plan_name(plan, source, owner)?
+            let key = lkr_linked_key {
+                library: library,
+                code: id[0u64..2u64].clone(),
+                name: id[2u64..id.len()].clone(),
+            }
+            if out.linked_ids.lookup(key) is .Some(old_addr) {
+                linked.insert(owner, old_addr)
+            }
+        }
+    }
+    let mapped = if mode is .Override {
+        let (linked_map, linked_copied) = lkr_plan_allocate(plan, source, mut out, linked)?
+        let overrides = Set.new<u64>()
+        let local_seed = external_ids
+        let oi3: u64 = 0u64
+        while oi3 < plan.owners_order.len() {
+            let owner = plan.owners_order[oi3]
+            oi3 += 1u64
+            let source_local: bool = if lkr_id_value(source, blocks[owner]) is .Some(id) {
+                Value.ptr(id, "lib") == 0u64
+            } else {
+                false
+            }
+            if source_local && lkr_plan_needs_local_override(plan, source, owner) {
+                let _ = overrides.insert(owner)
+                continue
+            }
+            let group = lkr_block_group(source, owner)
+            let d: u64 = group.start
+            while d < group.end {
+                if linked_map.lookup(d) is .Some(addr) {
+                    local_seed.insert(d, addr)
+                }
+                d += 1u64
+            }
+        }
+        let (local_map, local_copied) = lkr_plan_allocate_selected(plan, source, mut out, linked_map, overrides)?
+        lkr_plan_emit(plan, source, target, mut out, 0u64, local_map, local_copied, .Some(linked_map.clone()))?
+        lkr_plan_emit(plan, source, target, mut out, library, linked_map, linked_copied, .None)?
+        local_map
+    } else {
+        lkr_plan_copy(plan, source, target, mut out, library, linked)?
+    }
+    let roots_out = Vec.with_capacity<u64>(roots.len())
+    let ro: u64 = 0u64
+    while ro < roots.len() {
+        let idx = root_idx[ro]
+        let .Some(addr) = mapped.lookup(idx) else {
+            return .Err(err_invalid("missing library dependency"))
+        }
+        roots_out.push(addr)
+        ro += 1u64
+    }
+    let _ = ctx.visiting.remove(source_path.clone())
+    .Ok(roots_out)
+}
+
+pub fn linker_merge(
+    target: Blend,
+    source: Blend,
+    path: str,
+    roots: [u64],
+    mode: LinkMode,
+) -> Result<LinkMerge, BlendError> {
+    linker_merge_with(target, source, path, path, roots, mode, { _p =>
+        .Err(err_invalid("external library needs a resolver"))
+    })
+}
+
+pub fn linker_merge_with(
+    target: Blend,
+    source: Blend,
+    source_path: str,
+    stored_path: str,
+    roots: [u64],
+    mode: LinkMode,
+    read: (str) -> Result<Vec<u8>, BlendError>,
+) -> Result<LinkMerge, BlendError> {
+    if Blend.has_overlay(target) || Blend.is_structural(target) {
+        let raw = Blend.to_raw_bytes(target)?
+        let flat_owned = BlendOwned.parse(raw.view_of())?
+        let flat = BlendOwned.as_view(flat_owned)
+        return linker_merge_with(flat, source, source_path, stored_path, roots, mode, read)
+    }
+    if Blend.has_overlay(source) || Blend.is_structural(source) {
+        let raw = Blend.to_raw_bytes(source)?
+        let flat_owned = BlendOwned.parse(raw.view_of())?
+        let flat = BlendOwned.as_view(flat_owned)
+        return linker_merge_with(target, flat, source_path, stored_path, roots, mode, read)
+    }
+    let out = lkr_output_new(target)?
+    let ctx = lkr_context {
+        visiting: Set.new<str>(),
+        imported: Map.new<lkr_ext_key, u64>(),
+    }
+    let mapped_roots = lkr_import(mut ctx, mut out, target, source, source_path, stored_path, roots, mode, read)?
+    let bytes = lkr_output_finish(move out)?
+    .Ok(LinkMerge { bytes: bytes, roots: mapped_roots })
+}

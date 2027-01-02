@@ -1,0 +1,1959 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render_export
+
+pub const MAX_EXPORT_BYTES: u64 = ba_farm.MAX_SCENE_BYTES
+
+pub const ASSET_OUTSIDE_ROOT: str = "asset_outside_root"
+pub const LOCAL_ONLY: str = "local_only"
+pub const UNSUPPORTED_DRIVER: str = "unsupported_driver"
+pub const EXTERNAL_OSL: str = "external_osl"
+pub const COMPOSITOR_OUTPUT: str = "compositor_output"
+pub const SIMULATION: str = "simulation"
+pub const CACHE: str = "cache"
+pub const EDIT_BUFFERS: str = "edit_buffers"
+pub const LIBRARY_OVERRIDE: str = "library_override"
+pub const MISSING_DATA: str = "missing_data"
+pub const DIRTY_IMAGE: str = "dirty_image"
+pub const LIVE_RESULT: str = "live_result"
+pub const MEDIA: str = "media"
+pub const VSE: str = "vse"
+pub const ENGINE: str = "engine"
+pub const NOT_CYCLES: str = "not_cycles"
+pub const PROCESS_STATE: str = "process_state"
+pub const RENDER_RUNNING: str = "render_running"
+pub const TOO_LARGE: str = "too_large"
+pub const EMPTY_EXPORT: str = "empty_export"
+pub const SCENE_CHANGED: str = "scene_changed"
+
+pub const REASONS: [str; 25] = [
+    "asset_outside_root",
+    "local_only",
+    "exact_save_failed",
+    "export_open_failed",
+    "export_map_failed",
+    "scene_action",
+    "unverified_digest",
+    "unsupported_driver",
+    "external_osl",
+    "compositor_output",
+    "simulation",
+    "cache",
+    "edit_buffers",
+    "library_override",
+    "missing_data",
+    "dirty_image",
+    "live_result",
+    "media",
+    "vse",
+    "not_cycles",
+    "process_state",
+    "render_running",
+    "too_large",
+    "empty_export",
+    "scene_changed",
+]
+
+@derive(Copy, Eq)
+pub enum ExportMode {
+    Sequence,
+    Still,
+    Sheet,
+    Remote,
+}
+
+pub fn ExportMode.as_str(mode: ExportMode) -> str {
+    match mode {
+        .Sequence => "sequence",
+        .Still => "still",
+        .Sheet => "sheet",
+        .Remote => "remote",
+    }
+}
+
+pub fn ExportMode.from_str(s: str) -> Option<ExportMode> {
+    let low = ba_commands.jv.lower(s)
+    match low {
+        "sequence" => .Some(.Sequence),
+        "still" => .Some(.Still),
+        "sheet" => .Some(.Sheet),
+        "remote" => .Some(.Remote),
+        _ => .None,
+    }
+}
+
+pub struct ExportedScene {
+    pub bytes: Vec<u8>,
+    pub digest: [u8; 32],
+    pub warnings: Vec<str>,
+    pub linked_files: u64,
+    pub sim_bytes: u64,
+    pub has_sim: bool,
+    pub has_linked: bool,
+    pub scene_label: str,
+}
+
+pub struct Eligibility {
+    pub ok: bool,
+    pub reason: Option<str>,
+    pub detail: Option<str>,
+    pub warnings: Vec<str>,
+}
+
+pub struct QualError {
+    pub reason: str,
+    pub detail: Option<str>,
+}
+
+pub fn QualError.new(reason: str) -> QualError {
+    QualError { reason: reason.clone(), detail: .None }
+}
+
+pub fn QualError.with_detail(e: QualError, detail: str) -> QualError {
+    QualError { reason: e.reason.clone(), detail: .Some(detail.clone()) }
+}
+
+priv const MAX_LIBRARY_DEPTH: u64 = 64u64
+priv const FRAME_INPUT_CHUNK: u64 = 2097152u64
+priv const ZSTD_BLOCK_MAX: u64 = 131072u64
+priv const ZSTD_MIN_RUN: u64 = 16u64
+priv const METAL_TEXTURE_LIMIT: u32 = 16384u32
+
+@derive(Copy, Eq)
+priv enum PackedState {
+    None,
+    Empty,
+    Present,
+}
+
+pub struct Collected {
+    pub assets: std.BTreeMap<str, bool>,
+    pub refs: Vec<ba_commands.render_export.linked.ExternalRef>,
+    pub root_aliases: std.BTreeMap<str, bool>,
+    pub absent_ies: std.BTreeMap<str, bool>,
+    pub warnings: Vec<str>,
+    pub live_images: std.BTreeMap<str, bool>,
+    pub active_compositor_trees: std.BTreeMap<str, bool>,
+    pub visited_libraries: std.BTreeMap<str, bool>,
+    pub seen_node_trees: std.BTreeMap<str, bool>,
+    pub unused_cache_paths: Vec<str>,
+    pub asset_count: u64,
+}
+
+pub fn Collected.new() -> Collected {
+    Collected {
+        assets: std.BTreeMap.new<str, bool>(),
+        refs: Vec.new<ba_commands.render_export.linked.ExternalRef>(),
+        root_aliases: std.BTreeMap.new<str, bool>(),
+        absent_ies: std.BTreeMap.new<str, bool>(),
+        warnings: Vec.new<str>(),
+        live_images: std.BTreeMap.new<str, bool>(),
+        active_compositor_trees: std.BTreeMap.new<str, bool>(),
+        visited_libraries: std.BTreeMap.new<str, bool>(),
+        seen_node_trees: std.BTreeMap.new<str, bool>(),
+        unused_cache_paths: Vec.new<str>(),
+        asset_count: 0u64,
+    }
+}
+
+pub fn Collected.insert_asset_raw(mut c: Collected, path: str) {
+    if !c.assets.contains(path) {
+        c.assets.insert(path.clone(), true)
+    }
+}
+
+priv struct InspectCtx {
+    pub root_blend: str,
+    pub doc_base: str,
+    pub doc_owner_lib: Option<str>,
+    pub root_opt: Option<str>,
+    pub is_home: bool,
+    pub allow_baku_state_root: bool,
+    pub volumes: Vec<str>,
+    pub is_root: bool,
+    pub depth: u64,
+}
+
+priv struct Fingerprint {
+    pub filepath: str,
+    pub snapshot_rev: u64,
+    pub doc_gen: u64,
+    pub authored_rev: u64,
+    pub scene: str,
+    pub frame: i32,
+    pub objects: u64,
+    pub camera: Option<str>,
+}
+
+pub fn check_eligibility(
+    e: ba_commands.dom.NativeEngine,
+    mode: ExportMode,
+    asset_root: Option<str>,
+) -> Eligibility needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    let (root_opt, is_home) = match resolve_export_mode(asset_root) {
+        .Ok(v) => v,
+        .Err(qe) => {
+            let mw = metal_texture_warnings(e)
+            return Eligibility {
+                ok: false,
+                reason: .Some(qe.reason),
+                detail: qe.detail,
+                warnings: mw,
+            }
+        }
+    }
+    let vols: Vec<str> = Vec.new<str>()
+    match inspect_engine(e, mode, root_opt, is_home, false, vols.view_of()) {
+        .Ok(collected) => {
+            let mw = metal_texture_warnings(e)
+            let warnings: Vec<str> = collected.warnings.clone()
+            warnings.append_move(mw)
+            Eligibility {
+                ok: true,
+                reason: .None,
+                detail: .None,
+                warnings: warnings,
+            }
+        }
+        .Err(qe) => {
+            let mw = metal_texture_warnings(e)
+            Eligibility {
+                ok: false,
+                reason: .Some(qe.reason),
+                detail: qe.detail,
+                warnings: mw,
+            }
+        }
+    }
+}
+
+pub fn export_scene(
+    e: ba_commands.dom.NativeEngine,
+    mode: ExportMode,
+    frames: [i32],
+    asset_root: Option<str>,
+    compress: bool,
+) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc, ba_farm.FarmOs } {
+    export_scene_impl(e, mode, frames, asset_root, .None, compress, true)
+}
+
+pub fn export_scene_with_sim(
+    e: ba_commands.dom.NativeEngine,
+    mode: ExportMode,
+    frames: [i32],
+    asset_root: Option<str>,
+    sim_bytes_opt: Option<Vec<u8>>,
+    compress: bool,
+) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc, ba_farm.FarmOs } {
+    export_scene_impl(e, mode, frames, asset_root, sim_bytes_opt, compress, false)
+}
+
+priv fn export_scene_impl(
+    e: ba_commands.dom.NativeEngine,
+    mode: ExportMode,
+    frames: [i32],
+    asset_root: Option<str>,
+    sim_bytes_opt: Option<Vec<u8>>,
+    compress: bool,
+    auto_sim: bool,
+) -> Result<ExportedScene, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc, ba_farm.FarmOs } {
+    let (root_opt, is_home) = match resolve_export_mode(asset_root) {
+        .Ok(v) => v,
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
+    let vols: Vec<str> = Vec.new<str>()
+    let collected: Collected = match inspect_engine(e, mode, root_opt, is_home, false, vols.view_of()) {
+        .Ok(c) => c,
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
+    let plan = match ba_commands.render_export.linked.Plan.capture_mode(
+        e, vols.view_of(), root_opt.clone(), is_home) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(err),
+    }
+    let plan_warnings: Vec<str> = plan.warnings()
+    let before = match fingerprint(e) {
+        .Ok(f) => f,
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
+    let strict_root_opt: Option<str> = if is_home { .None } else { root_opt.clone() }
+    let exact_bytes: Vec<u8> = match exact_export_bytes(e, strict_root_opt) {
+        .Ok(b) => b,
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
+    match check_export_size(exact_bytes.len()) {
+        .Ok(_) => (),
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
+    let after = match fingerprint(e) {
+        .Ok(f) => f,
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
+    if !same_fingerprint(before, after) {
+        return .Err(ba_commands.render_export.policy.ExportError.reason(SCENE_CHANGED))
+    }
+    match verify_exact_bytes(e, exact_bytes.view_of()) {
+        .Ok(_) => (),
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
+    let scratch: str = match resolve_scratch(e, asset_root) {
+        .Ok(s) => s,
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
+    let sealed: Vec<u8> = match plan.seal(exact_bytes, scratch) {
+        .Ok(b) => b,
+        .Err(err) => return .Err(err),
+    }
+    let sealed_len: u64 = sealed.len()
+    let sim_bytes: u64 = 0u64
+    let with_sim: Vec<u8> = match sim_bytes_opt.clone() {
+        .Some(sb) => {
+            sim_bytes = sb.len()
+            if !sb.is_empty() {
+                sealed.append_copy(sb)
+            }
+            sealed
+        },
+        .None => {
+            if auto_sim {
+                match ba_commands.render_export.fluids.discover_local(e, frames) {
+                    .Ok(.Some(local)) => {
+                        let sim_root: Option<str> = if is_home { .None } else { root_opt.clone() }
+                        match ba_commands.render_export.fluids.pack_sim_bundle_with_root(sealed.view_of(), local, frames, sim_root) {
+                            .Ok(packed) => {
+                                sim_bytes = if packed.len() > sealed_len { packed.len() - sealed_len } else { 0u64 }
+                                packed
+                            },
+                            .Err(ce) => return .Err(command_error_to_export(ce)),
+                        }
+                    },
+                    .Ok(.None) => sealed,
+                    .Err(ce) => return .Err(command_error_to_export(ce)),
+                }
+            } else {
+                sealed
+            }
+        },
+    }
+    let has_sim: bool = sim_bytes > 0u64
+    let digest: [u8; 32] = match ba_commands.blend_digest.sequence_digest(with_sim.view_of()) {
+        .Ok(d) => d,
+        .Err(_) => return .Err(ba_commands.render_export.policy.ExportError.reason("unverified_digest")),
+    }
+    let final_bytes: Vec<u8> = if compress {
+        match compress_blend_zstd(with_sim.view_of(), scratch) {
+            .Ok(c) => c,
+            .Err(err) => return .Err(err),
+        }
+    } else {
+        with_sim
+    }
+    let warnings: Vec<str> = collected.warnings.clone()
+    let mw = metal_texture_warnings(e)
+    warnings.append_move(mw)
+    warnings.append_move(plan_warnings)
+    let linked_files: u64 = collected.asset_count
+    let has_linked: bool = linked_files > 0u64
+    let scene_label: str = build_scene_label(e, mode, frames)
+    .Ok(ExportedScene {
+        bytes: final_bytes,
+        digest: digest,
+        warnings: warnings,
+        linked_files: linked_files,
+        sim_bytes: sim_bytes,
+        has_sim: has_sim,
+        has_linked: has_linked,
+        scene_label: scene_label,
+    })
+}
+
+pub fn eligible(engine: ba_commands.dom.NativeEngine) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    let vols: Vec<str> = Vec.new<str>()
+    match inspect_engine(engine, .Remote, .None, false, false, vols.view_of()) {
+        .Ok(_) => .Ok(()),
+        .Err(qe) => .Err(qe.reason),
+    }
+}
+
+pub fn eligible_in_root(engine: ba_commands.dom.NativeEngine, root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    if !narrow_root(root) {
+        return .Err(ASSET_OUTSIDE_ROOT)
+    }
+    let root_opt: Option<str> = .Some(root.clone())
+    let vols: Vec<str> = Vec.new<str>()
+    match inspect_engine(engine, .Remote, root_opt, false, false, vols.view_of()) {
+        .Ok(_) => .Ok(()),
+        .Err(qe) => .Err(qe.reason),
+    }
+}
+
+pub fn eligible_rooted(
+    engine: ba_commands.dom.NativeEngine,
+    root: Option<str>,
+    volumes: [str],
+) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    let root_opt: Option<str> = match root {
+        .Some(r) => {
+            if !narrow_root(r) {
+                return .Err(ASSET_OUTSIDE_ROOT)
+            }
+            .Some(r.clone())
+        }
+        .None => .None,
+    }
+    match inspect_engine(engine, .Remote, root_opt, false, true, volumes) {
+        .Ok(collected) => .Ok(collected.assets.keys_cloned()),
+        .Err(qe) => .Err(qe.reason),
+    }
+}
+
+pub fn preflight_home(
+    engine: ba_commands.dom.NativeEngine,
+    frames: [i32],
+) -> Result<Vec<str>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    let vols: Vec<str> = Vec.new<str>()
+    let collected: Collected = match inspect_engine(engine, .Remote, .None, true, false, vols.view_of()) {
+        .Ok(c) => c,
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
+    match ba_commands.render_export.fluids.preflight_local(engine, frames) {
+        .Ok(_) => (),
+        .Err(err) => return .Err(err),
+    }
+    let warnings: Vec<str> = collected.warnings.clone()
+    let mw = metal_texture_warnings(engine)
+    warnings.append_move(mw)
+    .Ok(warnings)
+}
+
+pub fn collect_mode(
+    engine: ba_commands.dom.NativeEngine,
+    volumes: [str],
+    root_opt: Option<str>,
+    is_home: bool,
+) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    match inspect_engine(engine, .Remote, root_opt, is_home, false, volumes) {
+        .Ok(c) => .Ok(c),
+        .Err(qe) => .Err(qual_to_export(qe)),
+    }
+}
+
+pub fn collect_home(
+    engine: ba_commands.dom.NativeEngine,
+    volumes: [str],
+) -> Result<Collected, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    collect_mode(engine, volumes, .None, true)
+}
+
+pub fn seal(
+    engine: ba_commands.dom.NativeEngine,
+    scratch: str,
+) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc, ba_farm.FarmOs } {
+    match seal_detailed(engine, scratch) {
+        .Ok(bytes) => .Ok(bytes),
+        .Err(err) => .Err(ba_commands.render_export.policy.ExportError.to_str(err)),
+    }
+}
+
+pub fn seal_detailed(
+    engine: ba_commands.dom.NativeEngine,
+    scratch: str,
+) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> needs { std.sys.Fs, std.sys.Env, ba_commands.svc.core.BlendSvc, ba_farm.FarmOs } {
+    if !ba_commands.path.is_abs(scratch) {
+        return .Err(ba_commands.render_export.policy.ExportError.reason(LOCAL_ONLY))
+    }
+    match ba_commands.path.file_name(scratch) {
+        .Some(_) => (),
+        .None => return .Err(ba_commands.render_export.policy.ExportError.reason(LOCAL_ONLY)),
+    }
+    let before = match fingerprint(engine) {
+        .Ok(f) => f,
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
+    let bytes: Vec<u8> = match exact_export_bytes(engine, .None) {
+        .Ok(b) => b,
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
+    match check_export_size(bytes.len()) {
+        .Ok(_) => (),
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
+    let after = match fingerprint(engine) {
+        .Ok(f) => f,
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
+    if !same_fingerprint(before, after) {
+        return .Err(ba_commands.render_export.policy.ExportError.reason(SCENE_CHANGED))
+    }
+    match verify_exact_bytes(engine, bytes.view_of()) {
+        .Ok(_) => (),
+        .Err(qe) => return .Err(qual_to_export(qe)),
+    }
+    let vols: Vec<str> = Vec.new<str>()
+    let plan = match ba_commands.render_export.linked.Plan.capture(engine, vols.view_of()) {
+        .Ok(p) => p,
+        .Err(err) => return .Err(err),
+    }
+    plan.seal(bytes, scratch)
+}
+
+pub fn metal_texture_warnings(engine: ba_commands.dom.NativeEngine) -> Vec<str> {
+    let warnings: Vec<str> = Vec.new<str>()
+    for img in engine.doc.images {
+        let w: u32 = img.width
+        let h: u32 = img.height
+        if w > METAL_TEXTURE_LIMIT || h > METAL_TEXTURE_LIMIT {
+            warnings.push("${img.name} (${w}x${h}) exceeds Metal ${METAL_TEXTURE_LIMIT} px texture limit; resize to <=${METAL_TEXTURE_LIMIT} px for Mac GPU workers")
+        }
+    }
+    warnings
+}
+
+pub fn resolve_checked(raw: str, base: str, root: Option<str>) -> Result<str, str> {
+    let path: str = match ba_commands.render_inputs.resolve_export_path(raw, base) {
+        .Some(p) => p,
+        .None => return .Err(MISSING_DATA),
+    }
+    if !ba_commands.path.is_abs(path) {
+        return .Err(ASSET_OUTSIDE_ROOT)
+    }
+    match root {
+        .Some(r) => {
+            if narrow_root(r) && ba_commands.path.is_under(path, r) {
+                .Ok(path)
+            } else {
+                .Err(ASSET_OUTSIDE_ROOT)
+            }
+        }
+        .None => .Err(ASSET_OUTSIDE_ROOT),
+    }
+}
+
+pub fn compress_blend_zstd(raw: [u8], _scratch: str) -> Result<Vec<u8>, ba_commands.render_export.policy.ExportError> {
+    if raw.is_empty() || !starts_with_blender(raw) {
+        return .Ok(copy_bytes(raw))
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let entries: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    let pos: u64 = 0u64
+    let total_written: u64 = 0u64
+    while pos < raw.len() {
+        let end0: u64 = std.u64.saturating_add(pos, FRAME_INPUT_CHUNK)
+        let end: u64 = if end0 > raw.len() { raw.len() } else { end0 }
+        let frame: Vec<u8> = zstd_raw_rle_frame(raw[pos..end])
+        let clen64: u64 = frame.len()
+        if clen64 > 4294967295u64 {
+            return .Err(ba_commands.render_export.policy.ExportError.reason(TOO_LARGE))
+        }
+        let slen64: u64 = end - pos
+        if slen64 > 4294967295u64 {
+            return .Err(ba_commands.render_export.policy.ExportError.reason(TOO_LARGE))
+        }
+        let clen: u32 = clen64.to_u32()
+        let slen: u32 = slen64.to_u32()
+        entries.push((clen, slen))
+        total_written = std.u64.saturating_add(total_written, clen64)
+        out.append_copy(frame)
+        pos = end
+    }
+    if entries.len() >= 4u64 {
+        match encode_seekable_footer(entries.view_of()) {
+            .Some(footer) => {
+                total_written = std.u64.saturating_add(total_written, footer.len())
+                out.append_copy(footer)
+            }
+            .None => (),
+        }
+    }
+    if total_written >= raw.len() {
+        return .Ok(copy_bytes(raw))
+    }
+    .Ok(out)
+}
+
+pub fn encode_seekable_footer(entries: [(u32, u32)]) -> Option<Vec<u8>> {
+    let count: u64 = entries.len()
+    if count == 0u64 || count > 4294967295u64 {
+        return .None
+    }
+    let table_len64: u64 = match (try std.u64.checked_mul(count, 8u64)) {
+        .Ok(v) => match (try std.u64.checked_add(v, 9u64)) {
+            .Ok(t) => t,
+            .Err(_) => return .None,
+        },
+        .Err(_) => return .None,
+    }
+    if table_len64 > 4294967295u64 {
+        return .None
+    }
+    let w = ba_commands.jv.BinWriter.new()
+    w.put_u8(0x5eu8)
+    w.put_u8(0x2au8)
+    w.put_u8(0x4du8)
+    w.put_u8(0x18u8)
+    w.put_u32_le(table_len64.to_u32())
+    let i: u64 = 0u64
+    while i < count {
+        let (cl, sl) = entries[i]
+        w.put_u32_le(cl)
+        w.put_u32_le(sl)
+        i = i + 1u64
+    }
+    w.put_u32_le(count.to_u32())
+    w.put_u8(0u8)
+    w.put_u8(0xb1u8)
+    w.put_u8(0xeau8)
+    w.put_u8(0x92u8)
+    w.put_u8(0x8fu8)
+    .Some(w.into_vec())
+}
+
+priv fn zstd_raw_rle_frame(slice: [u8]) -> Vec<u8> {
+    let w = ba_commands.jv.BinWriter.new()
+    w.put_u8(0x28u8)
+    w.put_u8(0xb5u8)
+    w.put_u8(0x2fu8)
+    w.put_u8(0xfdu8)
+    w.put_u8(0xe0u8)
+    let n: u64 = slice.len()
+    w.put_u64_le(n)
+    if n == 0u64 {
+        w.put_u8(1u8)
+        w.put_u8(0u8)
+        w.put_u8(0u8)
+        return w.into_vec()
+    }
+    let pos: u64 = 0u64
+    while pos < n {
+        let remaining: u64 = n - pos
+        let max_len: u64 = if remaining > ZSTD_BLOCK_MAX { ZSTD_BLOCK_MAX } else { remaining }
+        let first: u8 = slice[pos]
+        let cur_run: u64 = measure_run(slice, pos, max_len, first)
+        let block_len: u64 = if cur_run >= ZSTD_MIN_RUN {
+            cur_run
+        } else {
+            let next_rel: u64 = find_next_run(slice, pos, max_len, ZSTD_MIN_RUN)
+            if next_rel > 0u64 && next_rel < max_len {
+                next_rel
+            } else {
+                max_len
+            }
+        }
+        let is_rle: bool = block_len >= ZSTD_MIN_RUN && measure_run(slice, pos, block_len, first) == block_len
+        let end_pos: u64 = pos + block_len
+        let last: bool = end_pos >= n
+        let last_bit: u32 = if last { 1u32 } else { 0u32 }
+        let type_bits: u32 = if is_rle { 2u32 } else { 0u32 }
+        let hdr: u32 = last_bit | type_bits | ((block_len.to_u32()) << 3)
+        w.put_u8((hdr & 0xffu32).to_u8())
+        w.put_u8(((hdr >> 8) & 0xffu32).to_u8())
+        w.put_u8(((hdr >> 16) & 0xffu32).to_u8())
+        if is_rle {
+            w.put_u8(first)
+        } else {
+            w.put_raw(slice[pos..end_pos])
+        }
+        pos = end_pos
+    }
+    w.into_vec()
+}
+
+priv fn measure_run(slice: [u8], start: u64, max_len: u64, byte: u8) -> u64 {
+    let c: u64 = 0u64
+    while c < max_len && slice[start + c] == byte {
+        c = c + 1u64
+    }
+    c
+}
+
+priv fn find_next_run(slice: [u8], pos: u64, max_len: u64, min_run: u64) -> u64 {
+    let limit_abs: u64 = pos + max_len
+    let i: u64 = pos + 1u64
+    while i < limit_abs {
+        let b: u8 = slice[i]
+        let run_cap: u64 = limit_abs - i
+        let run_len: u64 = measure_run(slice, i, run_cap, b)
+        if run_len >= min_run {
+            return i - pos
+        }
+        i = i + run_len
+    }
+    max_len
+}
+
+priv fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let i: u64 = 0u64
+    while i < data.len() {
+        out.push(data[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn starts_with_blender(raw: [u8]) -> bool {
+    if raw.len() < 7u64 {
+        return false
+    }
+    if raw[0] != 0x42u8 {
+        return false
+    }
+    if raw[1] != 0x4cu8 {
+        return false
+    }
+    if raw[2] != 0x45u8 {
+        return false
+    }
+    if raw[3] != 0x4eu8 {
+        return false
+    }
+    if raw[4] != 0x44u8 {
+        return false
+    }
+    if raw[5] != 0x45u8 {
+        return false
+    }
+    raw[6] == 0x52u8
+}
+
+priv fn resolve_export_mode(
+    asset_root: Option<str>,
+) -> Result<(Option<str>, bool), QualError> needs { std.sys.Fs, std.sys.Env } {
+    match asset_root {
+        .Some(root) => {
+            if !narrow_root(root) {
+                return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("asset_root '${root}' is not a narrow absolute root"))
+            }
+            .Ok((.Some(root.clone()), false))
+        }
+        .None => match std.sys.Env.var(ba_commands.render_export.policy.BAKU_FARM_ASSET_ROOT) {
+            .Some(env_root) => {
+                if !narrow_root(env_root) {
+                    return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("BAKU_FARM_ASSET_ROOT '${env_root}' is not a narrow absolute root"))
+                }
+                .Ok((.Some(env_root.clone()), true))
+            }
+            .None => .Ok((.None, true)),
+        },
+    }
+}
+
+priv fn narrow_root(root: str) -> bool {
+    if !ba_commands.path.is_abs(root) {
+        return false
+    }
+    if ba_commands.path.has_parent_component(root) {
+        return false
+    }
+    match ba_commands.path.parent(root) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn qual_to_export(e: QualError) -> ba_commands.render_export.policy.ExportError {
+    let base = ba_commands.render_export.policy.ExportError.reason(e.reason)
+    match e.detail {
+        .Some(d) => base.with_detail(d),
+        .None => base,
+    }
+}
+
+priv fn command_error_to_export(ce: ba_protocol.CommandError) -> ba_commands.render_export.policy.ExportError {
+    let fallback: str = ba_commands.jv.lower(ce.code.as_str())
+    let reason: str = match ce.details.clone() {
+        .Some(d) => ba_commands.jv.str_or(d, "reason", fallback.clone()),
+        .None => fallback,
+    }
+    let detail_opt: Option<str> = match ce.details {
+        .Some(d) => ba_commands.jv.str_at(d, "detail"),
+        .None => .None,
+    }
+    let base = ba_commands.render_export.policy.ExportError.reason(reason)
+    match detail_opt {
+        .Some(d) => if d.len() > 0u64 { base.with_detail(d) } else { base.with_detail(ce.message.clone()) },
+        .None => base.with_detail(ce.message.clone()),
+    }
+}
+
+priv fn exact_export_bytes(e: ba_commands.dom.NativeEngine, strict_root: Option<str>) -> Result<Vec<u8>, QualError> needs { ba_commands.svc.core.BlendSvc } {
+    if e.has_raw_blend() && e.raw_blend_unmodified() {
+        return .Ok(e.exact_save())
+    }
+    if ba_commands.svc.core.BlendSvc.has_live_sdna() {
+        match ba_commands.svc.core.BlendSvc.encode_engine_blend_rooted(e, false, strict_root) {
+            .Ok(b) => return .Ok(b),
+            .Err(msg) => {
+                if msg == ASSET_OUTSIDE_ROOT {
+                    return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail(msg))
+                }
+                return .Err(QualError.new("exact_save_failed").with_detail(msg))
+            },
+        }
+    }
+    .Ok(e.exact_save())
+}
+
+priv fn check_export_size(len: u64) -> Result<(), QualError> {
+    if len == 0u64 {
+        return .Err(QualError.new(EMPTY_EXPORT))
+    }
+    if len > MAX_EXPORT_BYTES {
+        return .Err(QualError.new(TOO_LARGE))
+    }
+    .Ok(())
+}
+
+priv fn verify_exact_bytes(
+    _e: ba_commands.dom.NativeEngine,
+    bytes: [u8],
+) -> Result<(), QualError> {
+    match ba_commands.blend_digest.producer_digest(bytes) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err(QualError.new("unverified_digest")),
+    }
+}
+
+priv fn fingerprint(e: ba_commands.dom.NativeEngine) -> Result<Fingerprint, QualError> {
+    let sc = match e.active_scene_data() {
+        .Ok(s) => s,
+        .Err(_) => return .Err(QualError.new(LOCAL_ONLY)),
+    }
+    let objects: u64 = e.items(ba_commands.dom.Kind.Object).len()
+    .Ok(Fingerprint {
+        filepath: e.file_path(),
+        snapshot_rev: e.snapshot_rev(),
+        doc_gen: e.doc_generation(),
+        authored_rev: e.authored_rev(),
+        scene: sc.name.clone(),
+        frame: e.frame(),
+        objects: objects,
+        camera: sc.camera.clone(),
+    })
+}
+
+priv fn same_fingerprint(a: Fingerprint, b: Fingerprint) -> bool {
+    a.filepath == b.filepath
+        && a.snapshot_rev == b.snapshot_rev
+        && a.doc_gen == b.doc_gen
+        && a.authored_rev == b.authored_rev
+        && a.scene == b.scene
+        && a.frame == b.frame
+        && a.objects == b.objects
+        && a.camera == b.camera
+}
+
+priv fn resolve_scratch(
+    e: ba_commands.dom.NativeEngine,
+    asset_root: Option<str>,
+) -> Result<str, QualError> needs { std.sys.Fs } {
+    match asset_root {
+        .Some(r) => {
+            if narrow_root(r) {
+                return .Ok(r.clone())
+            }
+            return .Err(QualError.new("asset_outside_root").with_detail("asset_root '${r}' is not a narrow absolute root"))
+        }
+        .None => (),
+    }
+    let fp: str = e.file_path()
+    if !fp.is_empty() {
+        let p: str = ba_commands.path.parent_or_empty(fp)
+        if !p.is_empty() && narrow_root(p) {
+            return .Ok(p)
+        }
+    }
+    match ba_commands.path.cwd() {
+        .Ok(c) => {
+            if narrow_root(c) {
+                .Ok(c)
+            } else {
+                .Err(QualError.new(LOCAL_ONLY))
+            }
+        }
+        .Err(_) => .Err(QualError.new(LOCAL_ONLY)),
+    }
+}
+
+priv fn build_scene_label(e: ba_commands.dom.NativeEngine, mode: ExportMode, frames: [i32]) -> str {
+    let base: str = if !e.file_path().is_empty() {
+        match ba_commands.path.file_name(e.file_path()) {
+            .Some(n) => n,
+            .None => e.file_path(),
+        }
+    } else {
+        match e.active_scene_data() {
+            .Ok(sc) => sc.name,
+            .Err(_) => "scene",
+        }
+    }
+    match mode {
+        .Still => {
+            if frames.len() == 1u64 {
+                let f0: i32 = frames[0]
+                "${base} frame ${f0}"
+            } else {
+                "${base} still"
+            }
+        }
+        .Sequence => "${base} sequence",
+        .Sheet => "${base} contact sheet",
+        .Remote => "${base} remote",
+    }
+}
+
+priv fn inspect_engine(
+    e: ba_commands.dom.NativeEngine,
+    _mode: ExportMode,
+    root_opt: Option<str>,
+    is_home: bool,
+    allow_baku_state_root: bool,
+    volumes: [str],
+) -> Result<Collected, QualError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    match root_opt {
+        .Some(r) => {
+            if !narrow_root(r) {
+                return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("asset_root '${r}' is not a narrow absolute root"))
+            }
+        }
+        .None => (),
+    }
+    let active_scene = match e.active_scene_data() {
+        .Ok(s) => s,
+        .Err(_) => return .Err(QualError.new(LOCAL_ONLY)),
+    }
+    let active_name: Option<str> = .Some(active_scene.name.clone())
+    let blend_path: str = e.file_path()
+    let collected: Collected = Collected.new()
+    if !blend_path.is_empty() {
+        collected.visited_libraries.insert(ba_commands.path.normalize(blend_path), true)
+    }
+    let vol_list: Vec<str> = Vec.new<str>()
+    for v in volumes {
+        vol_list.push(v.clone())
+    }
+    let ctx = InspectCtx {
+        root_blend: blend_path.clone(),
+        doc_base: blend_path,
+        doc_owner_lib: .None,
+        root_opt: root_opt.clone(),
+        is_home: is_home,
+        allow_baku_state_root: allow_baku_state_root,
+        volumes: vol_list,
+        is_root: true,
+        depth: 0u64,
+    }
+    inspect_doc(e.doc, active_name, ctx, mut collected)?
+    check_external_paths(e, ctx, mut collected)?
+    .Ok(collected)
+}
+
+priv fn inspect_linked_library_images(
+    pending: Vec<(str, str)>,
+    ctx: InspectCtx,
+    mut collected: Collected,
+) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    for i in 0..pending.len() {
+        let pair = pending[i].clone()
+        let resolved: str = pair.0
+        let canon: str = pair.1
+        let key_src: str = if canon.len() > 0u64 { canon.clone() } else { resolved.clone() }
+        let key: str = ba_commands.path.normalize(key_src.clone())
+        if collected.visited_libraries.contains(key.clone()) {
+            continue
+        }
+        collected.visited_libraries.insert(key, true)
+        let checked_path: str = recheck_asset_for_read(
+            "library", resolved.clone(), key_src, ctx)?
+        let lib_strict_root: Option<str> = if ctx.is_home { .None } else { ctx.root_opt.clone() }
+        let bytes_res: Result<Vec<u8>, ba_commands.render_export.policy.ExportError> = if ctx.allow_baku_state_root {
+            match ctx.root_opt.clone() {
+                .Some(root) => ba_commands.render_export.policy.read_verified_sandbox_asset(checked_path.clone(), root, ba_farm.MAX_SCENE_BYTES),
+                .None => ba_commands.render_export.policy.read_verified_asset(checked_path.clone(), lib_strict_root, ba_farm.MAX_SCENE_BYTES),
+            }
+        } else {
+            ba_commands.render_export.policy.read_verified_asset(checked_path.clone(), lib_strict_root, ba_farm.MAX_SCENE_BYTES)
+        }
+        let bytes: Vec<u8> = match bytes_res {
+            .Ok(b) => b,
+            .Err(err) => {
+                if err.code == ba_commands.render_export.policy.ASSET_OUTSIDE_ROOT {
+                    return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("library '${resolved}': denied during verified read"))
+                }
+                return .Err(QualError.new(MISSING_DATA).with_detail("library '${resolved}': unreadable file"))
+            },
+        }
+        let refs: Vec<ba_commands.blend_digest.LocalImageRef> = match ba_commands.blend_digest.blend_local_image_refs(bytes.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(QualError.new(LOCAL_ONLY).with_detail("library '${resolved}': unsupported .blend")),
+        }
+        let owner_lib: Option<str> = if canon.len() > 0u64 { .Some(canon.clone()) } else { .None }
+        for pi in 0..refs.len() {
+            let raw: str = refs[pi].path.clone()
+            if raw.len() == 0u64 {
+                continue
+            }
+            if refs[pi].packed {
+                continue
+            }
+            let owner = "library image '${raw}'"
+            let _ = record_asset(owner, raw, resolved.clone(), owner_lib.clone(), ctx, false, mut collected)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn inspect_doc(
+    doc: ba_commands.dom.MemDoc,
+    _active_scene_name: Option<str>,
+    ctx: InspectCtx,
+    mut collected: Collected,
+) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env, ba_farm.FarmOs } {
+    check_animation_drivers(doc)?
+
+    let pending_libs: Vec<(str, str)> = Vec.new<(str, str)>()
+    for lib in doc.libraries {
+        if lib.packed {
+            return .Err(QualError.new(LOCAL_ONLY))
+        }
+        let raw: str = lib.filepath
+        if raw.is_empty() {
+            return .Err(QualError.new(MISSING_DATA).with_detail("library '${lib.name}': empty filepath"))
+        }
+        if ctx.is_root {
+            record_root_alias(raw, ctx.root_blend, mut collected)
+        }
+        let chain: Vec<str> = library_chain_paths(doc, lib.name)?
+        let owner: str = "library '${lib.name}'"
+        let base: str = ctx.doc_base.clone()
+        let owner_lib: Option<str> = ctx.doc_owner_lib.clone()
+        for raw_path in chain {
+            let (resolved, canon) = record_asset(owner, raw_path, base, owner_lib, ctx, true, mut collected)?
+            let canon_s: str = match canon.clone() {
+                .Some(c) => c.clone(),
+                .None => "".clone(),
+            }
+            pending_libs.push((resolved.clone(), canon_s))
+            base = resolved
+            owner_lib = canon
+        }
+    }
+    inspect_linked_library_images(pending_libs, ctx, mut collected)?
+
+    for img in doc.images {
+        check_image(doc, img, ctx, mut collected)?
+    }
+    for vol in doc.volumes {
+        check_volume(doc, vol, ctx, mut collected)?
+    }
+    for obj in doc.objects {
+        check_object(doc, obj, ctx, mut collected)?
+    }
+    for col in doc.collections {
+        if col.is_override && !allows_linked(ctx) {
+            return .Err(QualError.new(LIBRARY_OVERRIDE))
+        }
+    }
+
+    if ctx.is_root {
+        for scene in doc.scenes {
+            check_scene(doc, scene, ctx, mut collected)?
+        }
+    }
+
+    for group in doc.node_groups {
+        let is_comp: bool = group.tree_type == "CompositorNodeTree"
+        if is_comp && !collected.active_compositor_trees.contains(group.name) {
+            continue
+        }
+        let (base, owner_lib) = match id_base(doc, .None, ctx) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let owner: str = "node group '${group.name}'"
+        check_tree_data(group, base, owner_lib, false, ctx, mut collected, owner, doc)?
+    }
+    for mat in doc.materials {
+        if !mat.use_nodes {
+            continue
+        }
+        let (base, owner_lib) = match id_base(doc, mat.library, ctx) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let embedded: bool = match mat.library {
+            .Some(_) => true,
+            .None => false,
+        }
+        let owner: str = "material '${mat.name}'"
+        check_tree_data(mat.node_tree, base, owner_lib, embedded, ctx, mut collected, owner, doc)?
+    }
+    for world in doc.worlds {
+        if !world.use_nodes {
+            continue
+        }
+        let (base, owner_lib) = match id_base(doc, world.library, ctx) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let embedded: bool = match world.library {
+            .Some(_) => true,
+            .None => false,
+        }
+        let owner: str = "world '${world.name}'"
+        check_tree_data(world.node_tree, base, owner_lib, embedded, ctx, mut collected, owner, doc)?
+    }
+    for light in doc.lights {
+        if !light.use_nodes {
+            continue
+        }
+        match light.node_tree {
+            .Some(tree) => {
+                let (base, owner_lib) = match id_base(doc, light.library, ctx) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let embedded: bool = match light.library {
+                    .Some(_) => true,
+                    .None => false,
+                }
+                let owner: str = "light '${light.name}'"
+                check_tree_data(tree, base, owner_lib, embedded, ctx, mut collected, owner, doc)?
+            }
+            .None => (),
+        }
+    }
+    .Ok(())
+}
+
+priv fn allows_linked(ctx: InspectCtx) -> bool {
+    if ctx.is_home {
+        return true
+    }
+    match ctx.root_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn record_root_alias(raw: str, root_blend: str, mut collected: Collected) needs { std.sys.Fs } {
+    match ba_commands.render_inputs.resolve_export_path(raw, root_blend) {
+        .Some(p) => {
+            collected.root_aliases.insert(ba_commands.path.normalize(p), true)
+        }
+        .None => (),
+    }
+    if root_blend.is_empty() {
+        match ba_commands.jv.strip_prefix(raw, "//") {
+            .Some(rest) => {
+                match ba_commands.path.cwd() {
+                    .Ok(c) => {
+                        let joined = ba_commands.path.join(c, rest)
+                        collected.root_aliases.insert(ba_commands.path.normalize(joined), true)
+                    }
+                    .Err(_) => (),
+                }
+            }
+            .None => (),
+        }
+    }
+}
+
+priv fn home_check_asset(owner: str, raw: str, resolved: str) -> Result<str, QualError> needs { std.sys.Fs, std.sys.Env } {
+    match ba_commands.render_export.policy.check_home_asset(resolved, true) {
+        .Ok(canon) => .Ok(canon),
+        .Err(err) => {
+            let detail: str = ba_commands.render_export.policy.ExportError.to_str(err.clone())
+            if err.code == ba_commands.render_export.policy.MISSING_DATA {
+                return .Err(QualError.new(MISSING_DATA).with_detail("${owner}: missing asset '${raw}' ($detail)"))
+            }
+            if ba_commands.render_export.policy.is_protected_path(resolved) {
+                return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("${owner}: protected path '${raw}' ($detail)"))
+            }
+            .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("${owner}: denied asset '${raw}' ($detail)"))
+        }
+    }
+}
+
+priv fn rooted_check_asset(
+    owner: str,
+    raw: str,
+    resolved: str,
+    root: str,
+    allow_baku_state_root: bool,
+) -> Result<str, QualError> needs { std.sys.Fs, std.sys.Env } {
+    let checked = if allow_baku_state_root {
+        ba_commands.render_export.policy.check_sandbox_rooted_asset(resolved.clone(), root, true)
+    } else {
+        ba_commands.render_export.policy.check_rooted_asset(resolved.clone(), root, true)
+    }
+    match checked {
+        .Ok(canon) => .Ok(canon),
+        .Err(err) => {
+            let detail: str = ba_commands.render_export.policy.ExportError.to_str(err.clone())
+            if err.code == ba_commands.render_export.policy.MISSING_DATA {
+                return .Err(QualError.new(MISSING_DATA).with_detail("${owner}: missing asset '${raw}' (${detail})"))
+            }
+            .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("${owner}: denied asset '${raw}' (${detail})"))
+        }
+    }
+}
+
+priv fn recheck_asset_for_read(
+    owner: str,
+    raw: str,
+    path: str,
+    ctx: InspectCtx,
+) -> Result<str, QualError> needs { std.sys.Fs, std.sys.Env } {
+    if ctx.is_home {
+        return home_check_asset(owner, raw, path)
+    }
+    match ctx.root_opt {
+        .Some(root) => rooted_check_asset(owner, raw, path, root, ctx.allow_baku_state_root),
+        .None => .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("${owner}: asset '${raw}' resolved without an asset root")),
+    }
+}
+
+priv fn record_asset(
+    owner: str,
+    raw: str,
+    base: str,
+    owner_lib: Option<str>,
+    ctx: InspectCtx,
+    is_library: bool,
+    mut collected: Collected,
+) -> Result<(str, Option<str>), QualError> needs { std.sys.Fs, std.sys.Env } {
+    if raw.is_empty() {
+        return .Err(QualError.new(MISSING_DATA).with_detail("${owner}: empty filepath"))
+    }
+    if ctx.is_home {
+        let resolved: str = match ba_commands.render_inputs.resolve_export_path(raw, base) {
+            .Some(p) => p,
+            .None => return .Err(QualError.new(MISSING_DATA).with_detail("${owner}: empty or unresolved path '${raw}'")),
+        }
+        let canonical: str = home_check_asset(owner, raw, resolved)?
+        let resolved_n: str = ba_commands.path.normalize(resolved)
+        let canonical_n: str = ba_commands.path.normalize(canonical)
+        let first_new: bool = !collected.assets.contains(resolved_n)
+        collected.insert_asset_raw(resolved_n.clone())
+        collected.insert_asset_raw(canonical_n.clone())
+        if first_new {
+            collected.asset_count = std.u64.saturating_add(collected.asset_count, 1u64)
+        }
+        collected.refs.push(ba_commands.render_export.linked.ExternalRef {
+            raw: raw.clone(),
+            resolved: resolved_n.clone(),
+            canonical: canonical_n.clone(),
+            owner_base: base.clone(),
+            owner_library: owner_lib.clone(),
+            is_library: is_library,
+        })
+        return .Ok((resolved_n, .Some(canonical_n)))
+    }
+    match ctx.root_opt {
+        .Some(root) => {
+            let resolved: str = match ba_commands.render_export.linked.resolve(raw, base, .Some(root.clone())) {
+                .Ok(p) => p,
+                .Err(err) => return .Err(QualError.new(err).with_detail("${owner}: asset '${raw}' is outside asset root '${root}'")),
+            }
+            let canonical: str = rooted_check_asset(owner, raw, resolved.clone(), root, ctx.allow_baku_state_root)?
+            let resolved_n: str = ba_commands.path.normalize(resolved)
+            let canonical_n: str = ba_commands.path.normalize(canonical)
+            let first_new: bool = !collected.assets.contains(resolved_n)
+            collected.insert_asset_raw(resolved_n.clone())
+            collected.insert_asset_raw(canonical_n.clone())
+            if first_new {
+                collected.asset_count = std.u64.saturating_add(collected.asset_count, 1u64)
+            }
+            collected.refs.push(ba_commands.render_export.linked.ExternalRef {
+                raw: raw.clone(),
+                resolved: resolved_n.clone(),
+                canonical: canonical_n.clone(),
+                owner_base: base.clone(),
+                owner_library: owner_lib.clone(),
+                is_library: is_library,
+            })
+            .Ok((resolved_n, .Some(canonical_n)))
+        }
+        .None => .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("${owner}: asset '${raw}' resolved without an asset root")),
+    }
+}
+
+priv fn check_unsupported_path(
+    owner: str,
+    raw: str,
+    base: str,
+    ctx: InspectCtx,
+) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env } {
+    if ctx.is_home {
+        let resolved: str = match ba_commands.render_inputs.resolve_export_path(raw, base) {
+            .Some(p) => p,
+            .None => return .Err(QualError.new(MISSING_DATA).with_detail("${owner}: empty or unresolved path '${raw}'")),
+        }
+        let _ = home_check_asset(owner, raw, resolved)?
+        return .Ok(())
+    }
+    match ctx.root_opt {
+        .Some(root) => {
+            match ba_commands.render_export.linked.resolve(raw, base, .Some(root.clone())) {
+                .Ok(p) => {
+                    let _ = rooted_check_asset(owner, raw, p, root, ctx.allow_baku_state_root)?
+                    .Ok(())
+                },
+                .Err(err) => .Err(QualError.new(err).with_detail("${owner}: asset '${raw}' is outside asset root '${root}'")),
+            }
+        }
+        .None => {
+            match resolve_checked(raw, base, .None) {
+                .Ok(_) => .Ok(()),
+                .Err(err) => .Err(QualError.new(err).with_detail("${owner}: asset '${raw}' resolved without an asset root")),
+            }
+        }
+    }
+}
+
+priv fn resolve_one_path(
+    raw: str,
+    base: str,
+    owner_lib: Option<str>,
+    ctx: InspectCtx,
+) -> Result<(str, Option<str>), QualError> needs { std.sys.Fs, std.sys.Env } {
+    if ctx.is_home {
+        let resolved: str = match ba_commands.render_inputs.resolve_export_path(raw, base) {
+            .Some(p) => p,
+            .None => return .Err(QualError.new(MISSING_DATA).with_detail("library: unresolved path '${raw}'")),
+        }
+        let canonical: str = home_check_asset("library", raw, resolved)?
+        .Ok((resolved, .Some(canonical)))
+    } else {
+        match ctx.root_opt {
+            .Some(root) => {
+                match ba_commands.render_export.linked.resolve(raw, base, .Some(root.clone())) {
+                    .Ok(p) => {
+                        let canonical: str = rooted_check_asset("library", raw, p.clone(), root, ctx.allow_baku_state_root)?
+                        .Ok((p, .Some(canonical)))
+                    },
+                    .Err(err) => .Err(QualError.new(err).with_detail("library: asset '${raw}' is outside asset root '${root}'")),
+                }
+            }
+            .None => .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("library: asset '${raw}' resolved without an asset root")),
+        }
+    }
+}
+
+priv fn find_library_idx(doc: ba_commands.dom.MemDoc, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.libraries.len() {
+        if doc.libraries[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn library_chain_paths(doc: ba_commands.dom.MemDoc, lib_name: str) -> Result<Vec<str>, QualError> {
+    let names: Vec<str> = Vec.new<str>()
+    let cur: str = lib_name.clone()
+    let depth: u64 = 0u64
+    loop {
+        if depth > MAX_LIBRARY_DEPTH {
+            return .Err(QualError.new(LOCAL_ONLY))
+        }
+        names.push(cur.clone())
+        let idx: u64 = match find_library_idx(doc, cur) {
+            .Some(i) => i,
+            .None => return .Err(QualError.new(LOCAL_ONLY)),
+        }
+        let parent_opt: Option<str> = doc.libraries[idx].parent.clone()
+        match parent_opt {
+            .Some(p) => {
+                cur = p
+                depth = depth + 1u64
+            }
+            .None => break,
+        }
+    }
+    names.reverse()
+    let out: Vec<str> = Vec.new<str>()
+    for n in names {
+        match find_library_idx(doc, n) {
+            .Some(idx) => out.push(doc.libraries[idx].filepath.clone()),
+            .None => return .Err(QualError.new(LOCAL_ONLY)),
+        }
+    }
+    .Ok(out)
+}
+
+priv fn library_base(
+    doc: ba_commands.dom.MemDoc,
+    lib_name: str,
+    ctx: InspectCtx,
+) -> Result<(str, Option<str>), QualError> needs { std.sys.Fs, std.sys.Env } {
+    let chain: Vec<str> = library_chain_paths(doc, lib_name)?
+    let base: str = ctx.doc_base.clone()
+    let owner_lib: Option<str> = ctx.doc_owner_lib.clone()
+    for raw in chain {
+        match resolve_one_path(raw, base, owner_lib, ctx) {
+            .Ok((resolved, canon)) => {
+                base = resolved
+                owner_lib = canon
+            }
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok((base, owner_lib))
+}
+
+priv fn id_base(
+    doc: ba_commands.dom.MemDoc,
+    lib_name: Option<str>,
+    ctx: InspectCtx,
+) -> Result<(str, Option<str>), QualError> needs { std.sys.Fs, std.sys.Env } {
+    match lib_name {
+        .Some(name) => {
+            if name.is_empty() {
+                .Ok((ctx.doc_base.clone(), ctx.doc_owner_lib.clone()))
+            } else {
+                library_base(doc, name, ctx)
+            }
+        }
+        .None => .Ok((ctx.doc_base.clone(), ctx.doc_owner_lib.clone())),
+    }
+}
+
+priv fn image_packed(img: ba_commands.dom.ImageData) -> PackedState {
+    if !img.packed {
+        return .None
+    }
+    if img.packed_bytes.len() == 0u64 {
+        .Empty
+    } else {
+        .Present
+    }
+}
+
+priv fn check_image(
+    doc: ba_commands.dom.MemDoc,
+    img: ba_commands.dom.ImageData,
+    ctx: InspectCtx,
+    mut collected: Collected,
+) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env } {
+    let name: str = img.name.clone()
+    let src: str = ba_commands.jv.upper(img.source)
+    let fmt: str = ba_commands.jv.upper(img.file_format)
+    if src == "VIEWER" || src == "5" || fmt == "COMPOSITE" || fmt == "RESULT" {
+        collected.live_images.insert(name, true)
+        return .Ok(())
+    }
+    if src == "GENERATED" || src == "4" {
+        return .Ok(())
+    }
+    let owner: str = "image '${name}'"
+    let raw: str = img.filepath
+    if src == "SEQUENCE" || src == "2" || src == "MOVIE" || src == "3" || src == "6" {
+        if image_packed(img) == .None {
+            let (base, _owner_lib) = id_base(doc, img.library, ctx)?
+            check_unsupported_path(owner, raw, base, ctx)?
+        }
+        return .Err(QualError.new(MEDIA).with_detail("${owner} is a movie or sequence image"))
+    }
+    if src == "FILE" || src == "1" || src.is_empty() {
+        match image_packed(img) {
+            .Present => return .Ok(()),
+            .Empty => return .Err(QualError.new(MISSING_DATA).with_detail("${owner}: empty packed payload")),
+            .None => {
+                if raw.is_empty() {
+                    return .Err(QualError.new(MISSING_DATA).with_detail("${owner}: empty filepath"))
+                }
+                let (base, owner_lib) = id_base(doc, img.library, ctx)?
+                if ctx.is_root {
+                    match img.library {
+                        .Some(_) => record_root_alias(raw, ctx.root_blend, mut collected),
+                        .None => (),
+                    }
+                }
+                let _ = record_asset(owner, raw, base, owner_lib, ctx, false, mut collected)?
+                return .Ok(())
+            }
+        }
+    }
+    .Err(QualError.new(LOCAL_ONLY).with_detail("${owner}: unsupported image source '${img.source}'"))
+}
+
+priv fn ends_with_ci(s: str, upper_suffix: str) -> bool {
+    let up: str = ba_commands.jv.upper(s)
+    match ba_commands.jv.strip_suffix(up, upper_suffix) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn check_volume(
+    doc: ba_commands.dom.MemDoc,
+    vol: ba_commands.dom.VolumeData,
+    ctx: InspectCtx,
+    mut collected: Collected,
+) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env } {
+    let raw: str = vol.filepath
+    if raw.is_empty() {
+        return .Ok(())
+    }
+    if ends_with_ci(raw, ".VDB") {
+        if ctx.is_root {
+            record_root_alias(raw, ctx.root_blend, mut collected)
+        }
+        let allowed: bool = false
+        let vi: u64 = 0u64
+        while vi < ctx.volumes.len() {
+            if ctx.volumes[vi] == vol.name {
+                allowed = true
+            }
+            vi = vi + 1u64
+        }
+        let no_lib: bool = match vol.library {
+            .None => true,
+            .Some(_) => false,
+        }
+        if allowed && no_lib {
+            return .Ok(())
+        }
+        return .Err(QualError.new(CACHE).with_detail("external VDB volume '${vol.name}' cannot be bound on farm workers yet"))
+    }
+    let owner: str = "volume '${vol.name}'"
+    let (base, owner_lib) = id_base(doc, vol.library, ctx)?
+    if ctx.is_root {
+        match vol.library {
+            .Some(_) => record_root_alias(raw, ctx.root_blend, mut collected),
+            .None => (),
+        }
+    }
+    let _ = record_asset(owner, raw, base, owner_lib, ctx, false, mut collected)?
+    if vol.is_sequence {
+        return .Err(QualError.new(MEDIA).with_detail("${owner} is an image sequence"))
+    }
+    .Ok(())
+}
+
+priv fn find_image_name_by_id(doc: ba_commands.dom.MemDoc, id: u64) -> Option<str> {
+    let i: u64 = 0u64
+    while i < doc.images.len() {
+        if doc.images[i].id == id {
+            return .Some(doc.images[i].name.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn map_str(m: std.BTreeMap<str, std.json.Value>, key: str) -> Option<str> {
+    match m.get_cloned(key) {
+        .Some(v) => match v {
+            .Str { value } => .Some(value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn number_is_zero(value: std.json.Number) -> bool {
+    let txt: str = ba_commands.jv.encode(std.json.Value.Number { value: value.clone() })
+    txt == "0" || txt == "0.0" || txt == "-0" || txt == "-0.0"
+}
+
+priv fn json_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => !number_is_zero(value),
+        .Str { value } => {
+            let low: str = ba_commands.jv.lower(value)
+            !(low.is_empty() || low == "0" || low == "false" || low == "internal" || low == "none" || low == "off")
+        }
+        .List { items } => {
+            let txt: str = ba_commands.jv.encode(std.json.Value.List { items: items.clone() })
+            txt != "[]"
+        }
+        .Object { keys, values } => {
+            let txt: str = ba_commands.jv.encode(std.json.Value.Object { keys: keys.clone(), values: values.clone() })
+            txt != "{}"
+        }
+    }
+}
+
+priv fn map_truthy(m: std.BTreeMap<str, std.json.Value>, key: str) -> bool {
+    match m.get_cloned(key) {
+        .Some(v) => json_truthy(v),
+        .None => false,
+    }
+}
+
+priv fn is_sim_modifier(kind: str) -> bool {
+    kind == "SOFT_BODY"
+        || kind == "PARTICLE_SYSTEM"
+        || kind == "PARTICLE_INSTANCE"
+        || kind == "EXPLODE"
+        || kind == "CLOTH"
+        || kind == "FLUID_SIM"
+        || kind == "OCEAN"
+        || kind == "DYNAMIC_PAINT"
+        || kind == "MESH_CACHE"
+        || kind == "MESH_SEQUENCE_CACHE"
+        || kind == "FLUID"
+}
+
+priv fn check_object(
+    doc: ba_commands.dom.MemDoc,
+    obj: ba_commands.dom.ObjectData,
+    ctx: InspectCtx,
+    mut collected: Collected,
+) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env } {
+    let oty: str = ba_commands.jv.upper(obj.obj_type)
+    if oty == "EMPTY" && obj.data_kind == ba_commands.dom.Kind.Image {
+        match find_image_name_by_id(doc, obj.data_id) {
+            .Some(img_name) => {
+                if collected.live_images.contains(img_name) {
+                    return .Err(QualError.new(LIVE_RESULT).with_detail("object '${obj.name}' references transient image '${img_name}'"))
+                }
+            }
+            .None => (),
+        }
+    }
+    if obj.mode != 0u32 && obj.mode != 64u32 {
+        return .Err(QualError.new(EDIT_BUFFERS).with_detail("object '${obj.name}' is in edit mode"))
+    }
+    if obj.is_override && !allows_linked(ctx) {
+        return .Err(QualError.new(LIBRARY_OVERRIDE).with_detail("object '${obj.name}' is a library override"))
+    }
+    for md in obj.modifiers {
+        let kind: str = ba_commands.jv.upper(md.kind)
+        if kind == "OCEAN" && md.props.contains("cached") {
+            match md.props.get_cloned("cached") {
+                .Some(cv) => {
+                    if !json_truthy(cv) {
+                        match map_str(md.props, "cachepath") {
+                            .Some(raw_cp) => {
+                                match ba_commands.render_inputs.resolve_export_path(raw_cp, ctx.doc_base) {
+                                    .Some(p) => collected.unused_cache_paths.push(ba_commands.path.normalize(p)),
+                                    .None => (),
+                                }
+                            }
+                            .None => (),
+                        }
+                        continue
+                    }
+                }
+                .None => (),
+            }
+        }
+        if allows_linked(ctx) {
+            if kind == "MESH_CACHE" {
+                let raw: str = match map_str(md.props, "filepath") {
+                    .Some(s) => s,
+                    .None => "",
+                }
+                if raw.is_empty() {
+                    return .Err(QualError.new(MISSING_DATA).with_detail("object '${obj.name}' modifier '${md.name}' (mesh cache): empty filepath"))
+                }
+                let (base, owner_lib) = id_base(doc, obj.library, ctx)?
+                let owner: str = "object '${obj.name}' modifier '${md.name}' (mesh cache)"
+                let _ = record_asset(owner, raw, base, owner_lib, ctx, false, mut collected)?
+                continue
+            }
+            if kind == "MESH_SEQUENCE_CACHE" {
+                continue
+            }
+        }
+        if is_sim_modifier(kind) {
+            return .Err(QualError.new(SIMULATION).with_detail("object '${obj.name}' has simulation modifier '${md.kind}'"))
+        }
+        if kind == "NODES" && md.props.contains("bakes_num") {
+            match md.props.get_cloned("bakes_num") {
+                .Some(v) => {
+                    if json_truthy(v) {
+                        return .Err(QualError.new(CACHE).with_detail("object '${obj.name}' has geometry-node bakes"))
+                    }
+                }
+                .None => (),
+            }
+        }
+    }
+    if obj.props.contains("particlesystem") || obj.props.contains("particle_systems") {
+        if map_truthy(obj.props, "particlesystem") || map_truthy(obj.props, "particle_systems") {
+            return .Err(QualError.new(SIMULATION).with_detail("object '${obj.name}' has a particle system"))
+        }
+    }
+    .Ok(())
+}
+
+priv fn scene_seed_animation_ok(doc: ba_commands.dom.MemDoc, scene: ba_commands.dom.SceneData) -> bool {
+    for d in doc.drivers {
+        if ba_commands.jv.eq_ci(d.owner_kind, "scene") && d.owner_name == scene.name {
+            if d.data_path != "cycles.seed" {
+                return false
+            }
+        }
+    }
+    match scene.action {
+        .None => true,
+        .Some(ba) => {
+            if ba.action.is_null() {
+                return true
+            }
+            let found: bool = false
+            for a in doc.actions {
+                if a.id == ba.action.id {
+                    found = true
+                    for fc in a.fcurves {
+                        if fc.data_path != "cycles.seed" {
+                            return false
+                        }
+                    }
+                }
+            }
+            found
+        }
+    }
+}
+
+priv fn compositing_enabled(scene: ba_commands.dom.SceneData) -> bool {
+    scene.use_nodes && scene.render.use_compositing
+}
+
+priv fn check_scene(
+    doc: ba_commands.dom.MemDoc,
+    scene: ba_commands.dom.SceneData,
+    ctx: InspectCtx,
+    mut collected: Collected,
+) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env } {
+    if !scene_seed_animation_ok(doc, scene) {
+        return .Err(QualError.new("scene_action").with_detail("scene '${scene.name}' action only supports cycles.seed"))
+    }
+    if ba_commands.jv.upper(scene.render.engine) != "CYCLES" {
+        return .Err(QualError.new(NOT_CYCLES).with_detail("scene '${scene.name}' render engine is '${scene.render.engine}', not CYCLES"))
+    }
+    if map_truthy(scene.render.cycles_extra, "use_osl") || map_truthy(scene.render.cycles_extra, "shading_system") {
+        return .Err(QualError.new(EXTERNAL_OSL).with_detail("scene '${scene.name}' enables OSL"))
+    }
+    if scene.rigidbody_world_enabled {
+        return .Err(QualError.new(SIMULATION).with_detail("scene '${scene.name}' has rigid body world enabled"))
+    }
+    if map_truthy(scene.props, "sequence_editor") || map_truthy(scene.props, "seqbase") {
+        return .Err(QualError.new(VSE).with_detail("scene '${scene.name}' has a video sequence editor"))
+    }
+    if compositing_enabled(scene) {
+        match scene.compositor_tree {
+            .Some(tree) => {
+                if !tree.name.is_empty() {
+                    collected.active_compositor_trees.insert(tree.name.clone(), true)
+                }
+                let owner: str = "scene '${scene.name}'"
+                check_tree_data(tree, ctx.doc_base, ctx.doc_owner_lib, false, ctx, mut collected, owner, doc)?
+            }
+            .None => (),
+        }
+    }
+    .Ok(())
+}
+
+priv fn find_node_group_idx(doc: ba_commands.dom.MemDoc, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.node_groups.len() {
+        if doc.node_groups[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn check_tree_data(
+    tree: ba_commands.dom.NodeTreeData,
+    base: str,
+    owner_lib: Option<str>,
+    _embedded_linked: bool,
+    ctx: InspectCtx,
+    mut collected: Collected,
+    owner: str,
+    doc: ba_commands.dom.MemDoc,
+) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env } {
+    if !tree.name.is_empty() {
+        if collected.seen_node_trees.contains(tree.name) {
+            return .Ok(())
+        }
+        collected.seen_node_trees.insert(tree.name.clone(), true)
+    }
+    for node in tree.nodes {
+        let idname: str = node.bl_idname
+        if idname == "CompositorNodeOutputFile" {
+            return .Err(QualError.new(COMPOSITOR_OUTPUT).with_detail("${owner} node '${node.name}' is an enabled compositor File Output"))
+        }
+        match node.image {
+            .Some(img_name) => {
+                if collected.live_images.contains(img_name) {
+                    return .Err(QualError.new(LIVE_RESULT).with_detail("${owner} node '${node.name}' references transient image '${img_name}'"))
+                }
+            }
+            .None => (),
+        }
+        if idname == "ShaderNodeScript" {
+            return .Err(QualError.new(EXTERNAL_OSL).with_detail("${owner} node '${node.name}' uses an external OSL script"))
+        }
+        if idname == "GeometryNodeSimulationOutput" || idname == "GeometryNodeBake" {
+            return .Err(QualError.new(SIMULATION).with_detail("${owner} node '${node.name}' is a simulation/bake node"))
+        }
+        if idname == "ShaderNodeTexIES" {
+            let mode_on: bool = match node.props.get_cloned("mode") {
+                .Some(mv) => json_truthy(mv),
+                .None => false,
+            }
+            if mode_on {
+                match map_str(node.props, "filepath") {
+                    .Some(raw) => {
+                        if !raw.is_empty() {
+                            let ies_owner: str = "${owner} node '${node.name}' (IES profile)"
+                            let preserved: bool = false
+                            match record_asset(ies_owner, raw, base, owner_lib, ctx, false, mut collected) {
+                                .Ok(_) => (),
+                                .Err(qe) => {
+                                    let owner_lib_none: bool = match owner_lib {
+                                        .None => true,
+                                        .Some(_) => false,
+                                    }
+                                    let absent: bool = ctx.is_home && owner_lib_none && qe.reason == MISSING_DATA
+                                    if absent {
+                                        match ba_commands.render_inputs.resolve_export_path(raw, base) {
+                                            .Some(p) => {
+                                                if !ba_commands.path.exists(p) {
+                                                    let raw_key: str = raw.clone()
+                                                    let had: bool = collected.absent_ies.contains(raw_key)
+                                                    collected.absent_ies.insert(raw_key.clone(), true)
+                                                    collected.insert_asset_raw(ba_commands.path.normalize(p))
+                                                    if !had {
+                                                        let detail_copy: str = match qe.detail.clone() {
+                                                            .Some(d) => d,
+                                                            .None => ies_owner.clone(),
+                                                        }
+                                                        collected.warnings.push("${detail_copy}; preserving Cycles' empty IES profile")
+                                                    }
+                                                    preserved = true
+                                                }
+                                            }
+                                            .None => (),
+                                        }
+                                    }
+                                    if !preserved {
+                                        return .Err(qe)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+        match node.node_tree {
+            .Some(sub_name) => {
+                if !sub_name.is_empty() {
+                    match find_node_group_idx(doc, sub_name) {
+                        .Some(idx) => {
+                            let group = doc.node_groups[idx]
+                            check_tree_data(group, base, owner_lib, false, ctx, mut collected, owner, doc)?
+                        }
+                        .None => (),
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+    .Ok(())
+}
+
+priv fn check_animation_drivers(doc: ba_commands.dom.MemDoc) -> Result<(), QualError> {
+    for d in doc.drivers {
+        let valid: bool = d.is_valid && !d.mute
+        if !valid {
+            return .Err(QualError.new(UNSUPPORTED_DRIVER).with_detail("driver '${d.owner_name}:${d.data_path}' is invalid or disabled"))
+        }
+        let ty: str = ba_commands.jv.upper(d.driver_type)
+        match ty {
+            "AVERAGE" | "SUM" | "MIN" | "MAX" | "0" | "2" | "3" | "4" => continue,
+            "SCRIPTED" | "PYTHON" | "1" => {
+                let simple: bool = !d.use_self && ba_commands.dom.driver_expression_is_simple(d.expression)
+                if !simple {
+                    return .Err(QualError.new(UNSUPPORTED_DRIVER).with_detail("driver '${d.owner_name}:${d.data_path}' uses an unsupported expression"))
+                }
+            }
+            _ => return .Err(QualError.new(UNSUPPORTED_DRIVER).with_detail("driver '${d.owner_name}:${d.data_path}' has unsupported type '${d.driver_type}'")),
+        }
+    }
+    .Ok(())
+}
+
+priv fn check_external_paths(
+    e: ba_commands.dom.NativeEngine,
+    ctx: InspectCtx,
+    mut collected: Collected,
+) -> Result<(), QualError> needs { std.sys.Fs, std.sys.Env } {
+    let paths_json: str = match e.external_paths_json() {
+        .Ok(s) => s,
+        .Err(_) => return .Err(QualError.new(LOCAL_ONLY)),
+    }
+    let root: std.json.Value = match ba_commands.jv.parse(paths_json) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(QualError.new(LOCAL_ONLY)),
+    }
+    let items: Vec<std.json.Value> = ba_commands.jv.items(root)
+    for item in items {
+        let path: str = match item {
+            .Str { value } => value,
+            _ => return .Err(QualError.new(LOCAL_ONLY)),
+        }
+        let norm: str = ba_commands.path.normalize(path)
+        let unused_hit: bool = false
+        let ui: u64 = 0u64
+        while ui < collected.unused_cache_paths.len() {
+            if collected.unused_cache_paths[ui] == norm {
+                unused_hit = true
+            }
+            ui = ui + 1u64
+        }
+        if unused_hit {
+            continue
+        }
+        if collected.assets.contains(norm) || collected.root_aliases.contains(norm) {
+            continue
+        }
+        if ctx.is_home {
+            match ba_commands.path.physical(norm) {
+                .Ok(c) => {
+                    let cn: str = ba_commands.path.normalize(c)
+                    if collected.assets.contains(cn) || collected.root_aliases.contains(cn) {
+                        continue
+                    }
+                }
+                .Err(_) => (),
+            }
+        }
+        if ctx.volumes.len() > 0u64 && ends_with_ci(path, ".VDB") {
+            if ctx.is_home {
+                let _ = home_check_asset("external path", path, norm)?
+            }
+            continue
+        }
+        if ctx.is_home {
+            match home_check_asset("external path", path, norm) {
+                .Ok(_) => return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("unresolved external path '${path}'")),
+                .Err(qe) => {
+                    if qe.reason == ASSET_OUTSIDE_ROOT || qe.reason == MISSING_DATA {
+                        return .Err(qe)
+                    }
+                    return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("unresolved external path '${path}'"))
+                }
+            }
+        }
+        return .Err(QualError.new(ASSET_OUTSIDE_ROOT).with_detail("external path '${path}' is not in the export set"))
+    }
+    .Ok(())
+}

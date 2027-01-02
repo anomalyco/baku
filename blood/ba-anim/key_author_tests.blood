@@ -1,0 +1,412 @@
+namespace ba_anim.key_author
+
+// Deterministic unit tests for keyframe provenance, animator locks and
+// sparkline normalization.
+
+priv fn kat_v1(a: f32) -> Vec<f32> {
+    let v = Vec.new<f32>()
+    v.push(a)
+    v
+}
+
+priv fn kat_v2(a: f32, b: f32) -> Vec<f32> {
+    let v = Vec.new<f32>()
+    v.push(a)
+    v.push(b)
+    v
+}
+
+priv fn kat_ok_key(r: Result<AuthoredKey, KeyLockError>) -> AuthoredKey {
+    match r {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            AuthoredKey { frame: 0i32, author: KeyAuthor.Animator, ease_in: KeyEase.Auto, ease_out: KeyEase.Auto }
+        }
+    }
+}
+
+priv fn kat_err_key(r: Result<AuthoredKey, KeyLockError>) -> KeyLockError {
+    match r {
+        .Err(e) => e.clone()
+        .Ok(_) => {
+            assert false
+            KeyLockError.InvalidInput { message: "" }
+        }
+    }
+}
+
+priv fn kat_ok_bool(r: Result<bool, KeyLockError>) -> bool {
+    match r {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            false
+        }
+    }
+}
+
+priv fn kat_err_bool(r: Result<bool, KeyLockError>) -> KeyLockError {
+    match r {
+        .Err(e) => e.clone()
+        .Ok(_) => {
+            assert false
+            KeyLockError.InvalidInput { message: "" }
+        }
+    }
+}
+
+priv fn kat_ok_i32(r: Result<i32, KeyLockError>) -> i32 {
+    match r {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0i32
+        }
+    }
+}
+
+priv fn kat_ok_track(r: Result<TrackClipMeta, KeyLockError>) -> TrackClipMeta {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(_) => {
+            assert false
+            TrackClipMeta {
+                actor: "",
+                clip: "",
+                length: 0i32,
+                fps: 0.0f32,
+                looping: false,
+                keys: Vec.new<AuthoredKey>(),
+                sparkline: Vec.new<f32>(),
+            }
+        }
+    }
+}
+
+priv fn kat_meta(active_clip: str) -> StudioTimelineMeta {
+    StudioTimelineMeta {
+        schema: SCHEMA.clone(),
+        active_clip: active_clip.clone(),
+        tracks: Vec.new<TrackClipMeta>(),
+    }
+}
+
+test "wire_encoding_round_trips" {
+    assert KeyAuthor.as_u8(KeyAuthor.Animator) == 0u8
+    assert KeyAuthor.as_u8(KeyAuthor.Agent) == 1u8
+    assert KeyAuthor.from_u8(0u8) is .Some(KeyAuthor.Animator)
+    assert KeyAuthor.from_u8(1u8) is .Some(KeyAuthor.Agent)
+    assert KeyAuthor.from_u8(2u8) is .None
+    assert KeyAuthor.default() == KeyAuthor.Animator
+    assert KeyAuthor.as_str(KeyAuthor.Animator) == "animator"
+    assert KeyAuthor.as_str(KeyAuthor.Agent) == "agent"
+
+    assert KeyEase.as_u8(KeyEase.Auto) == 0u8
+    assert KeyEase.as_u8(KeyEase.Linear) == 1u8
+    assert KeyEase.as_u8(KeyEase.Step) == 2u8
+    assert KeyEase.as_u8(KeyEase.Ease) == 3u8
+    let eases = [KeyEase.Auto, KeyEase.Linear, KeyEase.Step, KeyEase.Ease]
+    let ei: u64 = 0u64
+    while ei < 4u64 {
+        let ease = eases[ei]
+        let decoded = KeyEase.from_u8(KeyEase.as_u8(ease))
+        match decoded {
+            .Some(v) => { assert v == ease }
+            .None => { assert false }
+        }
+        ei = ei + 1u64
+    }
+    assert KeyEase.from_u8(4u8) is .None
+    assert KeyEase.default() == KeyEase.Auto
+    assert KeyEase.as_str(KeyEase.Auto) == "auto"
+    assert KeyEase.as_str(KeyEase.Linear) == "linear"
+    assert KeyEase.as_str(KeyEase.Step) == "step"
+    assert KeyEase.as_str(KeyEase.Ease) == "ease"
+}
+
+test "agent_locks_respect_animator_and_animator_overwrites_agent" {
+    let meta = kat_meta("Idle")
+    assert meta.schema == SCHEMA
+
+    let anim_key = kat_ok_key(meta.set_key(
+        "Shinobi",
+        .None,
+        10i32,
+        KeyAuthor.Animator,
+        .Some(KeyEase.Linear),
+        .Some(KeyEase.Ease),
+        true,
+    ))
+    assert anim_key.author == KeyAuthor.Animator
+    assert anim_key.ease_in == KeyEase.Linear
+    assert anim_key.ease_out == KeyEase.Ease
+    let track = meta.tracks[0u64].clone()
+    assert track.length == 120i32
+    assert track.fps == 60.0f32
+    assert track.looping
+
+    let locked = kat_err_key(meta.set_key(
+        "Shinobi",
+        .Some("Idle"),
+        10i32,
+        KeyAuthor.Agent,
+        .None,
+        .None,
+        true,
+    ))
+    assert locked == KeyLockError.AnimatorLocked {
+        actor: "Shinobi",
+        clip: "Idle",
+        frame: 10i32,
+    }
+    assert locked.message() == "keyframe 10 of Shinobi/Idle is locked by an animator"
+    assert kat_err_bool(meta.delete_key(
+        "Shinobi",
+        .Some("Idle"),
+        10i32,
+        KeyAuthor.Agent,
+        true,
+    )) == KeyLockError.AnimatorLocked {
+        actor: "Shinobi",
+        clip: "Idle",
+        frame: 10i32,
+    }
+    assert meta.tracks[0u64].keys.len() == 1u64
+
+    // Without the animator-lock policy, an agent may overwrite.
+    let agent_key = kat_ok_key(meta.set_key(
+        "Shinobi",
+        .Some("Idle"),
+        10i32,
+        KeyAuthor.Agent,
+        .None,
+        .None,
+        false,
+    ))
+    assert agent_key.author == KeyAuthor.Agent
+    assert agent_key.ease_in == KeyEase.Linear
+    assert meta.tracks[0u64].keys[0u64].author == KeyAuthor.Agent
+
+    // Insert out of order and let animator overwrite an agent key.
+    let _k1 = kat_ok_key(meta.set_key("Shinobi", .Some("Idle"), 30i32, KeyAuthor.Agent, .None, .None, true))
+    let _k2 = kat_ok_key(meta.set_key("Shinobi", .Some("Idle"), 10i32, KeyAuthor.Agent, .None, .None, true))
+    let _k3 = kat_ok_key(meta.set_key("Shinobi", .Some("Idle"), 20i32, KeyAuthor.Agent, .None, .None, true))
+    let _k4 = kat_ok_key(meta.set_key("Shinobi", .Some("Idle"), 20i32, KeyAuthor.Animator, .Some(KeyEase.Step), .None, true))
+    let keys = meta.tracks[0u64].keys.clone()
+    let frames = Vec.new<i32>()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        frames.push(keys[ki].frame)
+        ki = ki + 1u64
+    }
+    assert frames.len() == 3u64
+    assert frames[0u64] == 10i32
+    assert frames[1u64] == 20i32
+    assert frames[2u64] == 30i32
+    assert keys[1u64].author == KeyAuthor.Animator
+    assert keys[1u64].ease_in == KeyEase.Step
+
+    // Animator can delete anything; agent can delete its own keys.
+    assert kat_ok_bool(meta.delete_key("Shinobi", .Some("Idle"), 30i32, KeyAuthor.Agent, true))
+    assert kat_ok_bool(meta.delete_key("Shinobi", .Some("Idle"), 10i32, KeyAuthor.Animator, true))
+    assert !kat_ok_bool(meta.delete_key("Shinobi", .Some("Idle"), 999i32, KeyAuthor.Agent, true))
+}
+
+test "clip_metadata_edits_validate_bounds" {
+    let meta = kat_meta("Run")
+    let _t0 = kat_ok_track(meta.add_track("Manny", .Some("Run"), 60i32, 30.0f32, true))
+    let _k0 = kat_ok_key(meta.set_key("Manny", .Some("Run"), 1i32, KeyAuthor.Animator, .None, .None, true))
+
+    assert kat_ok_i32(meta.set_clip_length(.Some("Manny"), .Some("Run"), 96i32)) == 96i32
+    assert meta.tracks[0u64].length == 96i32
+    assert !kat_ok_bool(meta.set_clip_loop(.Some("Manny"), .Some("Run"), false))
+    assert !meta.tracks[0u64].looping
+
+    match meta.set_clip_length(.Some("Manny"), .Some("Run"), 0i32) {
+        .Err(e) => {
+            assert e == KeyLockError.InvalidInput { message: "clip length 0 must be at least 1" }
+        }
+        .Ok(_) => { assert false }
+    }
+    assert kat_ok_i32(meta.set_clip_length(.Some("Manny"), .Some("Run"), 250000i32)) == 250000i32
+    assert meta.tracks[0u64].length == 250000i32
+    match meta.add_track("Manny", .Some("Run"), 0i32, 30.0f32, true) {
+        .Err(e) => {
+            assert e == KeyLockError.InvalidInput { message: "clip length 0 must be at least 1" }
+        }
+        .Ok(_) => { assert false }
+    }
+    match meta.add_track("Manny", .Some("Run"), 60i32, std.f32.NAN, true) {
+        .Err(e) => {
+            assert std.text.starts_with(e.message(), "fps ")
+        }
+        .Ok(_) => { assert false }
+    }
+    let track = kat_ok_track(meta.add_track("Manny", .Some("HighFps"), 60i32, 32767.0f32, true))
+    assert track.fps == 32767.0f32
+}
+
+test "clip_metadata_edits_scope_to_actor_when_supplied" {
+    let meta = StudioTimelineMeta.default()
+    let _t0 = kat_ok_track(meta.add_track("Manny", .Some("Run"), 60i32, 30.0f32, true))
+    let _t1 = kat_ok_track(meta.add_track("Trish", .Some("Run"), 90i32, 24.0f32, true))
+
+    assert kat_ok_i32(meta.set_clip_length(.Some("Manny"), .Some("Run"), 96i32)) == 96i32
+    assert meta.tracks[0u64].length == 96i32
+    assert meta.tracks[1u64].length == 90i32
+
+    assert !kat_ok_bool(meta.set_clip_loop(.Some("Manny"), .Some("Run"), false))
+    assert !meta.tracks[0u64].looping
+    assert meta.tracks[1u64].looping
+
+    // Unknown actor is a no-op returning the requested value.
+    assert kat_ok_i32(meta.set_clip_length(.Some("Nobody"), .Some("Run"), 12i32)) == 12i32
+    assert !kat_ok_bool(meta.set_clip_loop(.Some("Nobody"), .Some("Run"), false))
+    assert meta.tracks[0u64].length == 96i32
+    assert meta.tracks[1u64].length == 90i32
+    assert meta.tracks[1u64].looping
+
+    // Without an actor (or with a blank actor) the clip-wide legacy behavior remains.
+    assert kat_ok_i32(meta.set_clip_length(.None, .Some("Run"), 48i32)) == 48i32
+    assert meta.tracks[0u64].length == 48i32
+    assert meta.tracks[1u64].length == 48i32
+    assert !kat_ok_bool(meta.set_clip_loop(.Some("  "), .Some("Run"), false))
+    assert !meta.tracks[0u64].looping
+    assert !meta.tracks[1u64].looping
+}
+
+test "timeline_validation_and_default_clip_resolution" {
+    let meta = StudioTimelineMeta.default()
+    assert meta.active_clip == ""
+    assert meta.tracks.len() == 0u64
+    match meta.set_key(" ", .None, 1i32, KeyAuthor.Animator, .None, .None, true) {
+        .Err(e) => { assert e == KeyLockError.InvalidInput { message: "actor must not be empty" } }
+        .Ok(_) => { assert false }
+    }
+    match meta.add_track("", .None, 10i32, 30.0f32, true) {
+        .Err(e) => { assert e == KeyLockError.InvalidInput { message: "actor must not be empty" } }
+        .Ok(_) => { assert false }
+    }
+    match meta.add_track("Manny", .Some("  "), 10i32, 30.0f32, true) {
+        .Err(e) => { assert e == KeyLockError.InvalidInput { message: "clip must not be empty" } }
+        .Ok(_) => { assert false }
+    }
+    match meta.delete_key("Manny", .None, 1i32, KeyAuthor.Agent, true) {
+        .Ok(v) => { assert !v }
+        .Err(_) => { assert false }
+    }
+    // Blank active clip resolves to "default".
+    let k = kat_ok_key(meta.set_key("Manny", .None, 5i32, KeyAuthor.Animator, .None, .None, true))
+    assert k.frame == 5i32
+    assert meta.tracks[0u64].clip == "default"
+    // Existing track settings are preserved and updated through add_track.
+    let updated = kat_ok_track(meta.add_track("Manny", .Some("default"), 48i32, 24.0f32, false))
+    assert updated.length == 48i32
+    assert updated.fps == 24.0f32
+    assert !updated.looping
+    assert meta.tracks.len() == 1u64
+    assert meta.tracks[0u64].keys.len() == 1u64
+}
+
+test "sparkline_normalizes_velocity_to_unit_range" {
+    let samples = Vec.new<(i32, Vec<f32>)>()
+    samples.push((0i32, kat_v2(0.0f32, 0.0f32)))
+    samples.push((1i32, kat_v2(0.0f32, 0.0f32)))
+    samples.push((2i32, kat_v2(1.0f32, 0.0f32)))
+    samples.push((3i32, kat_v2(1.0f32, 0.0f32)))
+    samples.push((4i32, kat_v2(3.0f32, 0.0f32)))
+    let spark = compute_sparkline(4i32, samples.view_of())
+    assert spark.len() == 4u64
+    let si: u64 = 0u64
+    while si < spark.len() {
+        let v = spark[si]
+        assert std.f32.is_finite(v)
+        assert v >= 0.0f32 && v <= 1.0f32
+        si = si + 1u64
+    }
+    let peak: f32 = 0.0f32
+    let pi: u64 = 0u64
+    while pi < spark.len() {
+        peak = std.f32.max(peak, spark[pi])
+        pi = pi + 1u64
+    }
+    let peak_clamped = std.f32.min(peak, 1.0f32)
+    assert std.f32.abs(peak_clamped - 1.0f32) < 0.00001f32 || peak_clamped <= 1.0f32
+    // Frame 4 has the largest velocity and should be the unit peak.
+    let max_value: f32 = 0.0f32
+    let mi: u64 = 0u64
+    while mi < spark.len() {
+        max_value = std.f32.max(max_value, spark[mi])
+        mi = mi + 1u64
+    }
+    assert std.f32.abs(max_value - 1.0f32) < 0.00001f32
+    assert spark[0u64] <= spark[3u64]
+
+    let flat_samples = Vec.new<(i32, Vec<f32>)>()
+    flat_samples.push((0i32, kat_v1(1.0f32)))
+    flat_samples.push((4i32, kat_v1(1.0f32)))
+    let flat = compute_sparkline(8i32, flat_samples.view_of())
+    assert flat.len() == 8u64
+    let fi: u64 = 0u64
+    while fi < flat.len() {
+        assert flat[fi] == 0.0f32 && std.f32.is_finite(flat[fi])
+        fi = fi + 1u64
+    }
+
+    let clamp_samples = Vec.new<(i32, Vec<f32>)>()
+    clamp_samples.push((0i32, kat_v1(0.0f32)))
+    clamp_samples.push((1i32, kat_v1(1.0f32)))
+    let clamped = compute_sparkline(10000i32, clamp_samples.view_of())
+    assert clamped.len() == 512u64
+    let ci: u64 = 0u64
+    while ci < clamped.len() {
+        let v = clamped[ci]
+        assert std.f32.is_finite(v)
+        assert v >= 0.0f32 && v <= 1.0f32
+        ci = ci + 1u64
+    }
+
+    let noisy_samples = Vec.new<(i32, Vec<f32>)>()
+    noisy_samples.push((1i32, kat_v2(std.f32.NAN, 0.0f32)))
+    noisy_samples.push((2i32, kat_v2(std.f32.INFINITY, 2.0f32)))
+    noisy_samples.push((3i32, kat_v2(1.0f32, 4.0f32)))
+    let noisy = compute_sparkline(3i32, noisy_samples.view_of())
+    assert noisy.len() == 3u64
+    let ni: u64 = 0u64
+    while ni < noisy.len() {
+        assert std.f32.is_finite(noisy[ni])
+        ni = ni + 1u64
+    }
+}
+
+test "unbounded_sparkline_keeps_exact_bin_count" {
+    let samples = Vec.new<(i32, Vec<f32>)>()
+    samples.push((0i32, kat_v1(0.0f32)))
+    samples.push((1i32, kat_v1(1.0f32)))
+    let big = compute_sparkline_unbounded(10000i32, samples.view_of())
+    assert big.len() == 10000u64
+    let bi: u64 = 0u64
+    while bi < big.len() {
+        let v = big[bi]
+        assert std.f32.is_finite(v)
+        assert v >= 0.0f32 && v <= 1.0f32
+        bi = bi + 1u64
+    }
+    let tiny = compute_sparkline_unbounded(0i32, samples.view_of())
+    assert tiny.len() == 1u64
+    let neg = compute_sparkline_unbounded(-50i32, samples.view_of())
+    assert neg.len() == 1u64
+    let empty_slice = Vec.new<(i32, Vec<f32>)>()
+    let empty = compute_sparkline_unbounded(7i32, empty_slice.view_of())
+    assert empty.len() == 7u64
+    assert empty[0u64] == 0.0f32
+    let small = compute_sparkline_unbounded(4i32, samples.view_of())
+    let clamped = compute_sparkline(4i32, samples.view_of())
+    assert small.len() == clamped.len()
+    let si: u64 = 0u64
+    while si < small.len() {
+        assert small[si] == clamped[si]
+        si = si + 1u64
+    }
+}

@@ -1,0 +1,208 @@
+namespace ba_fluid_gpu.wake
+
+// GPU evaluator for the hull-locked shallow-water Kelvin wake (k_wake.blood:
+// wake_fields + wake_normals). Shares the caller-owned ba_fluid_gpu.GpuContext
+// and its Runner/KernelCache so fields/normals stay resident in VRAM for
+// zero-copy downstream consumers.
+
+priv const WORKGROUP: u32 = 8u32
+priv const PARAM_WORDS: u32 = 16u32
+priv const SLOT_PROPS: u32 = 0u32
+priv const SLOT_FIELDS_OUT: u32 = 0u32
+priv const SLOT_NORMALS_OUT: u32 = 1u32
+
+/// GPU-resident output handles of one wake grid. Fields and normals each hold
+/// width * height packed [f32; 4] cells (16 bytes per cell).
+@derive(Eq, Show)
+pub struct WakeVramOutputs {
+    pub fields: ba_fluid_gpu.GpuBuf
+    pub normals: ba_fluid_gpu.GpuBuf
+    pub width: u32
+    pub height: u32
+}
+
+/// GPU wake solver owning its scoped buffers. The grid and propeller storage
+/// follow the supplied configuration and grow as needed within the shared
+/// context storage limit.
+pub struct WakeGpu {
+    priv scope: str
+    priv width: u32
+    priv height: u32
+    priv fields: ba_fluid_gpu.GpuBuf
+    priv normals: ba_fluid_gpu.GpuBuf
+    priv props: ba_fluid_gpu.GpuBuf
+}
+
+/// Create a GPU wake solver for config, validating configuration and
+/// allocating the persistent fields/normals/props buffers.
+pub fn WakeGpu.new(mut ctx: ba_fluid_gpu.GpuContext, config: WakeConfig) -> WakeGpu fails { ba_fluid_gpu.FluidError } {
+    validate_gpu_config(config)?
+    let scope = ctx.alloc_scope("wake")
+    let cells = grid_cells(config)?
+    let cell_bytes = ba_fluid_gpu.checked_mul_u64(cells, 16u64, "wake field bytes")?
+    let props_bytes = props_byte_len(config)?
+    let fields = ctx.alloc_buf(scope, "wake_fields", cell_bytes)?
+    let normals = ctx.alloc_buf(scope, "wake_normals", cell_bytes)?
+    let props = ctx.alloc_buf(scope, "wake_props", props_bytes)?
+    WakeGpu {
+        scope,
+        width: config.width,
+        height: config.height,
+        fields: move fields,
+        normals: move normals,
+        props: move props,
+    }
+}
+
+/// Release every GPU buffer owned by this wake solver.
+pub fn WakeGpu.destroy(mut s: WakeGpu, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ctx.free_scope(s.scope)
+}
+
+/// Live VRAM handles for downstream zero-copy consumers (no readback, no disk).
+pub fn WakeGpu.vram_outputs(s: WakeGpu) -> WakeVramOutputs {
+    WakeVramOutputs {
+        fields: s.fields.clone(),
+        normals: s.normals.clone(),
+        width: s.width,
+        height: s.height,
+    }
+}
+
+/// Evaluate one deterministic wake frame at timestamp t_ns entirely on the GPU,
+/// leaving fields (coverage, bubble_opacity, spray, height) and normals
+/// (XYZ, 0) resident in s's buffers. Does not read back to the host.
+pub fn WakeGpu.evaluate(
+    mut s: WakeGpu,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    config: WakeConfig,
+    t_ns: u64,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    validate_gpu_config(config)?
+    let cells = grid_cells(config)?
+    let cell_bytes = ba_fluid_gpu.checked_mul_u64(cells, 16u64, "wake field bytes")?
+    if s.width != config.width || s.height != config.height {
+        ctx.free_buf(s.fields)
+        ctx.free_buf(s.normals)
+        let fields = ctx.alloc_buf(s.scope, "wake_fields", cell_bytes)?
+        let normals = ctx.alloc_buf(s.scope, "wake_normals", cell_bytes)?
+        s.width = config.width
+        s.height = config.height
+        s.fields = move fields
+        s.normals = move normals
+    }
+    let props_bytes = props_byte_len(config)?
+    if s.props.bytes != props_bytes {
+        ctx.free_buf(s.props)
+        let props = ctx.alloc_buf(s.scope, "wake_props", props_bytes)?
+        s.props = move props
+    }
+    let groups_x = ba_fluid_gpu.div_ceil_u32(config.width, WORKGROUP)
+    let groups_y = ba_fluid_gpu.div_ceil_u32(config.height, WORKGROUP)
+    let max_groups = ctx.caps.max_compute_workgroups_per_dim
+    if max_groups > 0u32 && (groups_x > max_groups || groups_y > max_groups) {
+        fail ba_fluid_gpu.err_gpu("wake dispatch ${groups_x}x${groups_y} exceeds ${max_groups} workgroups per axis")
+    }
+    let props_words = pack_props_words(config)
+    ctx.write_buf(s.props, props_words.view_of())?
+    let phase = phase_seconds(t_ns)
+    let params = build_params_words(config, phase)
+    let fields_kernel = ctx.ensure_kernel("wake", "wake_fields")?
+    let normals_kernel = ctx.ensure_kernel("wake", "wake_normals")?
+    let groups: (u32, u32, u32) = (groups_x, groups_y, 1u32)
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    let fields_binds: [ba_fluid_gpu.BufBind] = [
+        ba_fluid_gpu.bind_ro_f(SLOT_PROPS, s.props),
+        ba_fluid_gpu.bind_rw_f(SLOT_FIELDS_OUT, s.fields),
+    ]
+    batch.dispatch(mut ctx, fields_kernel, groups, fields_binds, params.clone())?
+    let normals_binds: [ba_fluid_gpu.BufBind] = [
+        ba_fluid_gpu.bind_rw_f(SLOT_FIELDS_OUT, s.fields),
+        ba_fluid_gpu.bind_rw_f(SLOT_NORMALS_OUT, s.normals),
+    ]
+    batch.dispatch(mut ctx, normals_kernel, groups, normals_binds, move params)?
+    batch.flush(mut ctx)?
+}
+
+/// Evaluate one deterministic wake frame and map the four field components plus
+/// surface normals into the CPU WakeFrame layout.
+pub fn WakeGpu.frame(
+    mut s: WakeGpu,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    config: WakeConfig,
+    t_ns: u64,
+) -> WakeFrame needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let cells = grid_cells(config)?
+    s.evaluate(mut ctx, config, t_ns)?
+    let field_words = ctx.read_buf(s.fields)?
+    let normal_words = ctx.read_buf(s.normals)?
+    let field_cells = words_to_cells(field_words, cells)
+    let normal_cells = words_to_cells(normal_words, cells)
+    unpack_frame(field_cells, normal_cells)
+}
+
+priv fn validate_gpu_config(config: WakeConfig) -> () fails { ba_fluid_gpu.FluidError } {
+    validate_config(config) catch {
+        e => fail ba_fluid_gpu.err_config(WakeError.message(e))
+    }
+}
+
+priv fn grid_cells(config: WakeConfig) -> u64 fails { ba_fluid_gpu.FluidError } {
+    ba_fluid_gpu.checked_mul_u64(config.width.to_u64(), config.height.to_u64(), "wake grid cells")?
+}
+
+priv fn props_byte_len(config: WakeConfig) -> u64 fails { ba_fluid_gpu.FluidError } {
+    let count = config.props.len()
+    let slots = if count == 0u64 { 1u64 } else { count }
+    ba_fluid_gpu.checked_mul_u64(slots, 16u64, "wake prop bytes")?
+}
+
+priv fn pack_props_words(config: WakeConfig) -> Vec<u32> {
+    let count = config.props.len()
+    let slots = if count == 0u64 { 1u64 } else { count }
+    let words = Vec.with_capacity<u32>(slots * 4u64)
+    for p in config.props {
+        words.push(std.f32.to_bits(p.x_offset_m))
+        words.push(std.f32.to_bits(p.aft_m))
+        words.push(std.f32.to_bits(p.radius_m))
+        words.push(std.f32.to_bits(p.immersion))
+    }
+    let i: u64 = count
+    while i < slots {
+        words.push(0u32)
+        words.push(0u32)
+        words.push(0u32)
+        words.push(0u32)
+        i += 1u64
+    }
+    move words
+}
+
+priv fn build_params_words(config: WakeConfig, phase: f32) -> Vec<u32> {
+    let prop_count = config.props.len().to_u32()
+    let words = Vec.with_capacity<u32>(PARAM_WORDS.to_u64())
+    ba_fluid_gpu.push_u32x4_words(mut words, [config.width, config.height, prop_count, 0u32])
+    ba_fluid_gpu.push_f32x4_words(
+        mut words,
+        [config.v_boat_m_s, config.beam_m, config.length_m, config.meters_per_px],
+    )
+    ba_fluid_gpu.push_f32x4_words(mut words, [config.transom_px[0], config.transom_px[1], phase, 0.0f32])
+    ba_fluid_gpu.push_f32x4_words(mut words, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    move words
+}
+
+priv fn words_to_cells(words: Vec<u32>, cells: u64) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(cells)
+    let i: u64 = 0u64
+    while i < cells {
+        let base = i * 4u64
+        out.push([
+            std.f32.from_bits(words[base]),
+            std.f32.from_bits(words[base + 1u64]),
+            std.f32.from_bits(words[base + 2u64]),
+            std.f32.from_bits(words[base + 3u64]),
+        ])
+        i += 1u64
+    }
+    move out
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "ba_links"
+    version: "0.7.5"
+    caps: [.Clock]
+    test_caps: [.Fs, .Env, .Clock, .Stdio]
+    deps: [
+        Dep { name: "math", source: .Blood }
+    ]
+}

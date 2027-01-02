@@ -1,0 +1,2707 @@
+namespace ba_edit
+
+// Core runtime tests for ba_edit: i128, json, fft, time, model, color, mp4,
+// paint, plate, wav, frames, evidence and os. Private helpers use ect_.
+
+priv fn ect_hypot32(a: f32, b: f32) -> f32 {
+    std.f32.sqrt(a * a + b * b)
+}
+
+@overflow(wrap)
+priv fn ect_prng_next(mut state: u32) -> u8 {
+    state = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    (state >> 24u8).to_u8()
+}
+
+priv fn ect_u64(label: str, got: u64, want: u64) fails { Error } {
+    if got != want {
+        fail ba_edit.err("${label}: got ${got} want ${want}")
+    }
+}
+
+priv fn ect_i64(label: str, got: i64, want: i64) fails { Error } {
+    if got != want {
+        fail ba_edit.err("${label}: got ${got} want ${want}")
+    }
+}
+
+priv fn ect_str(label: str, got: str, want: str) fails { Error } {
+    if got != want {
+        fail ba_edit.err("${label}: got ${got} want ${want}")
+    }
+}
+
+priv fn ect_f64_near(label: str, got: f64, want: f64, eps: f64) fails { Error } {
+    if !(std.f64.abs(got - want) <= eps) {
+        fail ba_edit.err("${label}: got ${got} want ${want} eps ${eps}")
+    }
+}
+
+priv fn ect_f32_near(label: str, got: f32, want: f32, eps: f32) fails { Error } {
+    if !(std.f32.abs(got - want) <= eps) {
+        fail ba_edit.err("${label}: got ${got} want ${want} eps ${eps}")
+    }
+}
+
+priv fn ect_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ect_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("read failed: ${path}")
+    }
+}
+
+priv fn ect_write(path: str, data: [u8]) -> () needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write(path, data.to_vec()) catch {
+        std.sys.IoError { .. } => fail ba_edit.err("write failed: ${path}")
+    }
+}
+
+priv fn ect_exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match r {
+        .Ok(v) => v,
+        .Err(std.sys.IoError { .. }) => false
+    }
+}
+
+// ---- i128 ----
+
+test "ect i128 multiplication division and rounding" {
+    assert ba_edit.I128.is_zero(ba_edit.I128.zero())
+    let a = ba_edit.I128.mul_i64(-7i64, 6i64)
+    ect_i64("mul neg", ba_edit.I128.to_i64_checked(a)?, -42i64)?
+
+    let zero = ba_edit.I128.mul_i64(0i64, -5i64)
+    assert ba_edit.I128.is_zero(zero)
+    assert !ba_edit.I128.is_neg(zero)
+
+    let big = ba_edit.I128.mul_u64(4294967296u64, 4294967297u64)
+    assert big.high_u64() == 1u64
+    assert big.low_u64() == 4294967296u64
+    let b2 = ba_edit.I128.mul_i64(4294967296i64, 4294967296i64)
+    assert b2.neg == false
+    assert b2.mag.high_u64() == 1u64
+    assert b2.mag.low_u64() == 0u64
+
+    let (q1, r1) = ba_edit.I128.div_rem(ba_edit.I128.from_i64(7i64), ba_edit.I128.from_i64(3i64))?
+    ect_i64("div_rem q pos", ba_edit.I128.to_i64_checked(q1)?, 2i64)?
+    ect_i64("div_rem r pos", ba_edit.I128.to_i64_checked(r1)?, 1i64)?
+    let (q2, r2) = ba_edit.I128.div_rem(ba_edit.I128.from_i64(-7i64), ba_edit.I128.from_i64(3i64))?
+    ect_i64("div_rem q neg", ba_edit.I128.to_i64_checked(q2)?, -2i64)?
+    ect_i64("div_rem r neg", ba_edit.I128.to_i64_checked(r2)?, -1i64)?
+    let (q3, r3) = ba_edit.I128.div_rem(ba_edit.I128.from_i64(-7i64), ba_edit.I128.from_i64(-3i64))?
+    ect_i64("div_rem q both", ba_edit.I128.to_i64_checked(q3)?, 2i64)?
+    ect_i64("div_rem r both", ba_edit.I128.to_i64_checked(r3)?, -1i64)?
+
+    let e1 = ba_edit.I128.div_euclid(ba_edit.I128.from_i64(-7i64), ba_edit.I128.from_i64(3i64))?
+    ect_i64("euclid -7/3", ba_edit.I128.to_i64_checked(e1)?, -3i64)?
+    let e2 = ba_edit.I128.div_euclid(ba_edit.I128.from_i64(7i64), ba_edit.I128.from_i64(-3i64))?
+    ect_i64("euclid 7/-3", ba_edit.I128.to_i64_checked(e2)?, -2i64)?
+    let e3 = ba_edit.I128.div_euclid(ba_edit.I128.from_i64(-7i64), ba_edit.I128.from_i64(-3i64))?
+    ect_i64("euclid -7/-3", ba_edit.I128.to_i64_checked(e3)?, 3i64)?
+    let e4 = ba_edit.I128.div_euclid(ba_edit.I128.from_i64(7i64), ba_edit.I128.from_i64(3i64))?
+    ect_i64("euclid 7/3", ba_edit.I128.to_i64_checked(e4)?, 2i64)?
+
+    let f1 = ba_edit.I128.div_floor(ba_edit.I128.from_i64(-7i64), ba_edit.I128.from_i64(3i64))?
+    ect_i64("floor -7/3", ba_edit.I128.to_i64_checked(f1)?, -3i64)?
+    let f2 = ba_edit.I128.div_floor(ba_edit.I128.from_i64(7i64), ba_edit.I128.from_i64(-3i64))?
+    ect_i64("floor 7/-3", ba_edit.I128.to_i64_checked(f2)?, -3i64)?
+    let f3 = ba_edit.I128.div_floor(ba_edit.I128.from_i64(-7i64), ba_edit.I128.from_i64(-3i64))?
+    ect_i64("floor -7/-3", ba_edit.I128.to_i64_checked(f3)?, 2i64)?
+    let f4 = ba_edit.I128.div_floor(ba_edit.I128.from_i64(7i64), ba_edit.I128.from_i64(3i64))?
+    ect_i64("floor 7/3", ba_edit.I128.to_i64_checked(f4)?, 2i64)?
+
+    ect_i64("round 5/2", ba_edit.I128.div_round_ties_away(ba_edit.I128.from_i64(5i64), ba_edit.I128.from_i64(2i64))?, 3i64)?
+    ect_i64("round -5/2", ba_edit.I128.div_round_ties_away(ba_edit.I128.from_i64(-5i64), ba_edit.I128.from_i64(2i64))?, -3i64)?
+    ect_i64("round 1/2", ba_edit.I128.div_round_ties_away(ba_edit.I128.from_i64(1i64), ba_edit.I128.from_i64(2i64))?, 1i64)?
+    ect_i64("round -1/2", ba_edit.I128.div_round_ties_away(ba_edit.I128.from_i64(-1i64), ba_edit.I128.from_i64(2i64))?, -1i64)?
+    ect_i64("round 4/3", ba_edit.I128.div_round_ties_away(ba_edit.I128.from_i64(4i64), ba_edit.I128.from_i64(3i64))?, 1i64)?
+    ect_i64("round 2/3", ba_edit.I128.div_round_ties_away(ba_edit.I128.from_i64(2i64), ba_edit.I128.from_i64(3i64))?, 1i64)?
+    ect_i64("round -2/3", ba_edit.I128.div_round_ties_away(ba_edit.I128.from_i64(-2i64), ba_edit.I128.from_i64(3i64))?, -1i64)?
+
+    let bad_div: Result<(ba_edit.I128, ba_edit.I128), Error> = try ba_edit.I128.div_rem(ba_edit.I128.from_i64(1i64), ba_edit.I128.zero())
+    assert bad_div.is_err()
+    let bad_round_neg: Result<i64, Error> = try ba_edit.I128.div_round_ties_away(ba_edit.I128.from_i64(1i64), ba_edit.I128.from_i64(-2i64))
+    assert bad_round_neg.is_err()
+    let bad_round_zero: Result<i64, Error> = try ba_edit.I128.div_round_ties_away(ba_edit.I128.from_i64(1i64), ba_edit.I128.zero())
+    assert bad_round_zero.is_err()
+
+    let maxpos = ba_edit.I128.from_i64(std.i64.MAX)
+    let minneg = ba_edit.I128.from_i64(std.i64.MIN)
+    ect_i64("i64 max", ba_edit.I128.to_i64_checked(maxpos)?, std.i64.MAX)?
+    ect_i64("i64 min", ba_edit.I128.to_i64_checked(minneg)?, std.i64.MIN)?
+    ect_i64("i64 max sat", ba_edit.I128.to_i64_sat(maxpos), std.i64.MAX)?
+    ect_i64("i64 min sat", ba_edit.I128.to_i64_sat(minneg), std.i64.MIN)?
+
+    let u128max = ba_edit.I128.from_u128(uint.U128.MAX)
+    assert u128max.neg == false
+    let negmax = ba_edit.I128.neg(u128max)
+    assert negmax.neg == true
+    assert ba_edit.I128.cmp(u128max, maxpos) is .Greater
+    assert ba_edit.I128.cmp(negmax, minneg) is .Less
+    let over_pos: Result<i64, Error> = try ba_edit.I128.to_i64_checked(u128max)
+    assert over_pos.is_err()
+    let over_neg: Result<i64, Error> = try ba_edit.I128.to_i64_checked(negmax)
+    assert over_neg.is_err()
+    ect_i64("sat pos", ba_edit.I128.to_i64_sat(u128max), std.i64.MAX)?
+    ect_i64("sat neg", ba_edit.I128.to_i64_sat(negmax), std.i64.MIN)?
+    let over_u: Result<u64, Error> = try ba_edit.I128.to_u64_checked(ba_edit.I128.from_i64(-1i64))
+    assert over_u.is_err()
+    let huge = ba_edit.I128.from_u128(uint.U128.from_halves(1u64, 0u64))
+    let over_mul: Result<ba_edit.I128, Error> = try ba_edit.I128.mul(huge, huge)
+    assert over_mul.is_err()
+    let over_mul2: Result<ba_edit.I128, Error> = try ba_edit.I128.mul(u128max, u128max)
+    assert over_mul2.is_err()
+    let ok_mul = ba_edit.I128.mul(ba_edit.I128.from_i64(-3i64), ba_edit.I128.from_i64(5i64))?
+    ect_i64("mul small", ba_edit.I128.to_i64_checked(ok_mul)?, -15i64)?
+    let sum = ba_edit.I128.add(ba_edit.I128.from_i64(-10i64), ba_edit.I128.from_i64(3i64))
+    ect_i64("add", ba_edit.I128.to_i64_checked(sum)?, -7i64)?
+    let diff = ba_edit.I128.sub(ba_edit.I128.from_i64(-10i64), ba_edit.I128.from_i64(3i64))
+    ect_i64("sub", ba_edit.I128.to_i64_checked(diff)?, -13i64)?
+    let neg_min = ba_edit.I128.neg(minneg)
+    let over_min: Result<i64, Error> = try ba_edit.I128.to_i64_checked(neg_min)
+    assert over_min.is_err()
+    assert ba_edit.I128.to_u64_checked(ba_edit.I128.from_u64(std.u64.MAX))? == std.u64.MAX
+
+    ect_u64("mul_div round", ba_edit.u128_mul_div_round_half_up(std.u64.MAX, 3u64, 5u64)?, 11068046444225730969u64)?
+    ect_u64("mul_div floor", ba_edit.u128_mul_div_floor(1000000000u64, 3000000000u64, 7u64)?, 428571428571428571u64)?
+    ect_u64("mul_div ceil", ba_edit.u128_mul_div_ceil(1000000000u64, 3000000000u64, 7u64)?, 428571428571428572u64)?
+    ect_u64("mul_div half", ba_edit.u128_mul_div_round_half_up(1000000000u64, 3000000000u64, 7u64)?, 428571428571428571u64)?
+    let mul_div_over: Result<u64, Error> = try ba_edit.u128_mul_div_floor(std.u64.MAX, 10u64, 1u64)
+    assert mul_div_over.is_err()
+    let mul_div_zero: Result<u64, Error> = try ba_edit.u128_mul_div_floor(1u64, 1u64, 0u64)
+    assert mul_div_zero.is_err()
+    ect_u64("gcd", ba_edit.gcd_u64(48u64, 18u64), 6u64)?
+    ect_u64("gcd zero", ba_edit.gcd_u64(0u64, 18u64), 18u64)?
+}
+
+// ---- json ----
+
+test "ect json numbers escapes pretty and hashing" {
+    assert ba_edit.j_encode(ba_edit.j_i64(-42i64)) == "-42"
+    assert ba_edit.j_encode(ba_edit.j_u64(std.u64.MAX)) == "18446744073709551615"
+    assert ba_edit.j_encode(ba_edit.j_i64(std.i64.MIN)) == "-9223372036854775808"
+    assert ba_edit.j_encode(ba_edit.j_i32(-7i32)) == "-7"
+    assert ba_edit.j_encode(ba_edit.j_u32(4294967295u32)) == "4294967295"
+    assert ba_edit.j_encode(ba_edit.j_f64(1.5f64)) == "1.5"
+    assert ba_edit.j_encode(ba_edit.j_f32(0.25f32)) == "0.25"
+    assert ba_edit.j_encode(ba_edit.j_bool(true)) == "true"
+    assert ba_edit.j_encode(ba_edit.j_bool(false)) == "false"
+    assert ba_edit.j_encode(ba_edit.j_null()) == "null"
+    assert ba_edit.j_is_null(ba_edit.j_f64(std.f64.NAN))
+    assert ba_edit.j_is_null(ba_edit.j_f64(std.f64.INFINITY))
+    assert ba_edit.j_is_null(ba_edit.j_f32(std.f32.NEG_INFINITY))
+
+    let s = "a\"b\\c\n\t\r\u{0008}\u{000c}\u{0001}é"
+    let enc = ba_edit.j_encode(ba_edit.j_str(s))
+    let want = "\"a\\\"b\\\\c\\n\\t\\r\\b\\f\\u0001é\""
+    ect_str("json escape", enc, want)?
+    let parsed_back = ba_edit.j_parse(enc)?
+    ect_str("json escape roundtrip", ba_edit.j_as_str(parsed_back)?, s)?
+
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("a", ba_edit.j_i64(1i64)))
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(ba_edit.j_bool(true))
+    items.push(ba_edit.j_str("x"))
+    pairs.push(("b", ba_edit.j_arr(move items)))
+    let obj = ba_edit.j_obj(move pairs)
+    assert ba_edit.j_encode(obj) == "{\"a\":1,\"b\":[true,\"x\"]}"
+    let pretty_want = "{\n  \"a\": 1,\n  \"b\": [\n    true,\n    \"x\"\n  ]\n}"
+    ect_str("json pretty", ba_edit.j_encode_pretty(obj), pretty_want)?
+    let ebytes = ba_edit.j_encode_bytes(obj)
+    assert ect_bytes_eq(ebytes.view_of(), std.bytes.of_str(ba_edit.j_encode(obj)).view_of())
+    let pbytes = ba_edit.j_encode_pretty_bytes(obj)
+    assert ect_bytes_eq(pbytes.view_of(), std.bytes.of_str(ba_edit.j_encode_pretty(obj)).view_of())
+
+    let parsed = ba_edit.j_parse_bytes(ebytes.view_of())?
+    assert ba_edit.j_req_i64(parsed, "a")? == 1i64
+    let arr = ba_edit.j_as_arr(ba_edit.j_req(parsed, "b")?)?
+    assert arr.len() == 2u64
+    assert ba_edit.j_as_bool(arr[0u64].clone())?
+    assert ba_edit.j_as_str(arr[1u64].clone())? == "x"
+    assert ba_edit.j_has(parsed, "a")
+    assert !ba_edit.j_has(parsed, "missing")
+    let missing: Result<std.json.Value, Error> = try ba_edit.j_req(parsed, "missing")
+    assert missing.is_err()
+    assert ba_edit.j_as_i64(ba_edit.j_parse("42")?)? == 42i64
+    let bad_int1: Result<i64, Error> = try ba_edit.j_as_i64(ba_edit.j_parse("1.5")?)
+    assert bad_int1.is_err()
+    let bad_int2: Result<u64, Error> = try ba_edit.j_as_u64(ba_edit.j_parse("-1")?)
+    assert bad_int2.is_err()
+    let bad_i32: Result<i32, Error> = try ba_edit.j_as_i32(ba_edit.j_parse("2147483648")?)
+    assert bad_i32.is_err()
+    let bad_u32: Result<u32, Error> = try ba_edit.j_as_u32(ba_edit.j_parse("-1")?)
+    assert bad_u32.is_err()
+    ect_f64_near("json f64", ba_edit.j_as_f64(ba_edit.j_parse("2.5")?)?, 2.5f64, 1e-9f64)?
+    ect_f32_near("json f32", ba_edit.j_as_f32(ba_edit.j_parse("0.5")?)?, 0.5f32, 1e-6f32)?
+    assert ba_edit.j_opt_i64(obj, "missing")? is .None
+    let nullpairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    nullpairs.push(("s", ba_edit.j_str("hi")))
+    nullpairs.push(("n", ba_edit.j_null()))
+    let nullobj = ba_edit.j_obj(move nullpairs)
+    match ba_edit.j_opt_str(nullobj, "s")? {
+        .Some(v) => assert v == "hi",
+        .None => assert false
+    }
+    assert ba_edit.j_opt_str(nullobj, "n")? is .None
+    assert ba_edit.j_opt_i64(nullobj, "n")? is .None
+    ba_edit.j_set(mut nullobj, "n", ba_edit.j_bool(true))
+    assert ba_edit.j_req_bool(nullobj, "n")?
+    let removed = ba_edit.j_remove(mut nullobj, "s")
+    match removed {
+        .Some(v) => assert ba_edit.j_as_str(v)? == "hi",
+        .None => assert false
+    }
+    assert !ba_edit.j_has(nullobj, "s")
+
+    // deny_unknown and duplicate keys
+    let allowed = ["a", "b"]
+    let obj2 = ba_edit.j_parse("{\"a\":1,\"b\":2}")?
+    ba_edit.j_deny_unknown(obj2, allowed, "test")?
+    let unknown = ba_edit.j_parse("{\"a\":1,\"c\":2}")?
+    let unk_res: Result<(), Error> = try ba_edit.j_deny_unknown(unknown, allowed, "test")
+    assert unk_res.is_err()
+    let nonobj = ba_edit.j_parse("[]")?
+    let nonobj_res: Result<(), Error> = try ba_edit.j_deny_unknown(nonobj, allowed, "test")
+    assert nonobj_res.is_err()
+    let dup_parse = ba_edit.j_parse("{\"a\":1,\"a\":2}")?
+    let dup_res: Result<(), Error> = try ba_edit.j_deny_unknown(dup_parse, allowed, "test")
+    assert dup_res.is_err()
+    let dup_pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    dup_pairs.push(("a", ba_edit.j_i64(1i64)))
+    dup_pairs.push(("a", ba_edit.j_i64(2i64)))
+    let dup_obj = ba_edit.j_obj(move dup_pairs)
+    let dup_res2: Result<(), Error> = try ba_edit.j_deny_unknown(dup_obj, allowed, "test")
+    assert dup_res2.is_err()
+
+    // pair / triple / array helpers
+    assert ba_edit.j_encode(ba_edit.j_u32_pair([3u32, 4u32])) == "[3,4]"
+    let p = ba_edit.j_as_u32_pair(ba_edit.j_parse("[3,4]")?)?
+    assert p[0] == 3u32 && p[1] == 4u32
+    let ip = ba_edit.j_as_i32_pair(ba_edit.j_parse("[-3,4]")?)?
+    assert ip[0] == -3i32 && ip[1] == 4i32
+    let ft = ba_edit.j_as_f32_triple(ba_edit.j_parse("[0.5,1.5,2.5]")?)?
+    ect_f32_near("f32 triple 0", ft[0], 0.5f32, 1e-6f32)?
+    ect_f32_near("f32 triple 2", ft[2], 2.5f32, 1e-6f32)?
+    let dt = ba_edit.j_as_f64_triple(ba_edit.j_parse("[0.25,0.5,0.75]")?)?
+    ect_f64_near("f64 triple 1", dt[1], 0.5f64, 1e-9f64)?
+    let sa = ba_edit.j_as_str_arr(ba_edit.j_parse("[\"a\",\"b\"]")?)?
+    assert sa.len() == 2u64 && sa[0] == "a" && sa[1] == "b"
+    let bad_pair: Result<[u32; 2], Error> = try ba_edit.j_as_u32_pair(ba_edit.j_parse("[1]")?)
+    assert bad_pair.is_err()
+
+    // j_key and j_content_id
+    let kpairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    kpairs.push(("a", ba_edit.j_i32(1i32)))
+    let ka = Vec.with_capacity<std.json.Value>(2u64)
+    ka.push(ba_edit.j_i32(2i32))
+    ka.push(ba_edit.j_i32(3i32))
+    kpairs.push(("b", ba_edit.j_arr(move ka)))
+    let kval = ba_edit.j_obj(move kpairs)
+    ect_str("j_key oracle", ba_edit.j_key("test:v1", kval), "7f67f8d9493f6de3406a4357ea415c297d1e64c434fc36364f1b7ee12096bf83")?
+    let manual = std.bytes.Bytes.with_capacity(64u64)
+    manual.push_str("test:v1")
+    manual.push_byte(0u8)
+    manual.push_bytes(ba_edit.j_encode_bytes(kval).view_of())
+    ect_str("j_key manual", ba_edit.j_key("test:v1", kval), ba_edit.sha256_hex(manual.view_of()))?
+    assert ba_edit.j_key("other:v1", kval) != ba_edit.j_key("test:v1", kval)
+    let cid = ba_edit.j_content_id(kval)
+    assert cid.len() == 64u64 && ba_edit.is_lower_hex64(cid)
+    ect_str("j_content_id hash", cid, ba_edit.blake3_hex(ba_edit.j_encode_bytes(kval).view_of()))?
+    assert ba_edit.j_content_id(ba_edit.j_i64(1i64)) != ba_edit.j_content_id(ba_edit.j_i64(2i64))
+    assert ba_edit.j_content_id(ba_edit.j_i64(1i64)) == ba_edit.j_content_id(ba_edit.j_i64(1i64))
+}
+
+// ---- fft ----
+
+priv fn ect_fft_f64_real_case(n: u64) fails { Error } {
+    let m = n / 2u64
+    let bins = m + 1u64
+    let plan = ba_edit.RealFftF64.new(n)?
+    let impulse = Vec.filled<f64>(n, 0.0f64)
+    impulse[0u64] = 1.0f64
+    let re = Vec.filled<f64>(bins, 0.0f64)
+    let im = Vec.filled<f64>(bins, 0.0f64)
+    plan.forward(impulse.view_of(), mut re.view_of_mut(), mut im.view_of_mut())?
+    let tol = 1.0e-9f64 * n.to_f64()
+    let k: u64 = 0u64
+    while k < bins {
+        ect_f64_near("fft64 impulse re", re[k], 1.0f64, tol)?
+        ect_f64_near("fft64 impulse im", im[k], 0.0f64, tol)?
+        k += 1u64
+    }
+    let back = Vec.filled<f64>(n, 0.0f64)
+    plan.inverse(re.view_of(), im.view_of(), mut back.view_of_mut())?
+    ect_f64_near("fft64 impulse inv0", back[0u64], n.to_f64(), tol)?
+    let i: u64 = 1u64
+    while i < n {
+        ect_f64_near("fft64 impulse inv", back[i], 0.0f64, tol)?
+        i += 1u64
+    }
+
+    let sine = Vec.with_capacity<f64>(n)
+    let j: u64 = 0u64
+    while j < n {
+        sine.push(std.f64.sin(std.f64.TAU * 7.0f64 * j.to_f64() / n.to_f64()))
+        j += 1u64
+    }
+    let sre = Vec.filled<f64>(bins, 0.0f64)
+    let sim = Vec.filled<f64>(bins, 0.0f64)
+    plan.forward(sine.view_of(), mut sre.view_of_mut(), mut sim.view_of_mut())?
+    let half = n.to_f64() / 2.0f64
+    ect_f64_near("fft64 sine mag", std.f64.hypot(sre[7u64], sim[7u64]), half, tol)?
+    ect_f64_near("fft64 sine re", sre[7u64], 0.0f64, tol)?
+    ect_f64_near("fft64 sine dc", std.f64.hypot(sre[0u64], sim[0u64]), 0.0f64, tol)?
+    ect_f64_near("fft64 sine quiet", std.f64.hypot(sre[2u64], sim[2u64]), 0.0f64, tol)?
+    let sback = Vec.filled<f64>(n, 0.0f64)
+    plan.inverse(sre.view_of(), sim.view_of(), mut sback.view_of_mut())?
+    let q: u64 = 0u64
+    while q < n {
+        ect_f64_near("fft64 sine inv", sback[q], n.to_f64() * sine[q], tol)?
+        q += 1u64
+    }
+}
+
+priv fn ect_fft_f32_real_case(n: u64) fails { Error } {
+    let m = n / 2u64
+    let bins = m + 1u64
+    let plan = ba_edit.RealFftF32.new(n)?
+    let impulse = Vec.filled<f32>(n, 0.0f32)
+    impulse[0u64] = 1.0f32
+    let re = Vec.filled<f32>(bins, 0.0f32)
+    let im = Vec.filled<f32>(bins, 0.0f32)
+    plan.forward(impulse.view_of(), mut re.view_of_mut(), mut im.view_of_mut())?
+    let tol = 0.05f32 * std.f32.sqrt(n.to_f32() / 2048.0f32)
+    let k: u64 = 0u64
+    while k < bins {
+        ect_f32_near("fft32 impulse re", re[k], 1.0f32, tol)?
+        ect_f32_near("fft32 impulse im", im[k], 0.0f32, tol)?
+        k += 1u64
+    }
+    let back = Vec.filled<f32>(n, 0.0f32)
+    plan.inverse(re.view_of(), im.view_of(), mut back.view_of_mut())?
+    ect_f32_near("fft32 impulse inv0", back[0u64], n.to_f32(), tol)?
+    let i: u64 = 1u64
+    while i < n {
+        ect_f32_near("fft32 impulse inv", back[i], 0.0f32, tol)?
+        i += 1u64
+    }
+
+    let sine = Vec.with_capacity<f32>(n)
+    let j: u64 = 0u64
+    while j < n {
+        sine.push(std.f64.sin(std.f64.TAU * 7.0f64 * j.to_f64() / n.to_f64()).to_f32())
+        j += 1u64
+    }
+    let sre = Vec.filled<f32>(bins, 0.0f32)
+    let sim = Vec.filled<f32>(bins, 0.0f32)
+    plan.forward(sine.view_of(), mut sre.view_of_mut(), mut sim.view_of_mut())?
+    let half = n.to_f32() / 2.0f32
+    ect_f32_near("fft32 sine mag", ect_hypot32(sre[7u64], sim[7u64]), half, tol)?
+    ect_f32_near("fft32 sine re", sre[7u64], 0.0f32, tol)?
+    ect_f32_near("fft32 sine dc", ect_hypot32(sre[0u64], sim[0u64]), 0.0f32, tol)?
+    ect_f32_near("fft32 sine quiet", ect_hypot32(sre[2u64], sim[2u64]), 0.0f32, tol)?
+    let sback = Vec.filled<f32>(n, 0.0f32)
+    plan.inverse(sre.view_of(), sim.view_of(), mut sback.view_of_mut())?
+    let q: u64 = 0u64
+    while q < n {
+        ect_f32_near("fft32 sine inv", sback[q], n.to_f32() * sine[q], tol)?
+        q += 1u64
+    }
+}
+
+test "ect fft real 2048 and 32768 impulse sine roundtrip" {
+    let probe: Result<ba_edit.RealFftF32, Error> = try ba_edit.RealFftF32.new(2048u64)
+    assert probe.is_ok()
+    ect_fft_f64_real_case(2048u64)?
+    ect_fft_f64_real_case(32768u64)?
+    ect_fft_f32_real_case(2048u64)?
+    ect_fft_f32_real_case(32768u64)?
+    let odd: Result<ba_edit.RealFftF32, Error> = try ba_edit.RealFftF32.new(37u64)
+    assert odd.is_err()
+    let tiny: Result<ba_edit.RealFftF64, Error> = try ba_edit.RealFftF64.new(0u64)
+    assert tiny.is_err()
+    let plan = ba_edit.RealFftF64.new(8u64)?
+    let bad_in = Vec.filled<f64>(7u64, 0.0f64)
+    let out_re = Vec.filled<f64>(5u64, 0.0f64)
+    let out_im = Vec.filled<f64>(5u64, 0.0f64)
+    let bad_forward: Result<(), Error> = try plan.forward(bad_in.view_of(), mut out_re.view_of_mut(), mut out_im.view_of_mut())
+    assert bad_forward.is_err()
+    let out_short = Vec.filled<f64>(4u64, 0.0f64)
+    let bad_out: Result<(), Error> = try plan.forward(bad_in.view_of(), mut out_short.view_of_mut(), mut out_im.view_of_mut())
+    assert bad_out.is_err()
+}
+
+priv fn ect_fft_f64_complex_case(n: u64) fails { Error } {
+    let tol = 1.0e-9f64 * n.to_f64()
+    let re = Vec.filled<f64>(n, 0.0f64)
+    let im = Vec.filled<f64>(n, 0.0f64)
+    re[0u64] = 1.0f64
+    ba_edit.fft_f64(mut re.view_of_mut(), mut im.view_of_mut(), false)?
+    let k: u64 = 0u64
+    while k < n {
+        ect_f64_near("bluestein64 impulse re", re[k], 1.0f64, tol)?
+        ect_f64_near("bluestein64 impulse im", im[k], 0.0f64, tol)?
+        k += 1u64
+    }
+    ba_edit.fft_f64(mut re.view_of_mut(), mut im.view_of_mut(), true)?
+    ect_f64_near("bluestein64 impulse inv0", re[0u64], n.to_f64(), tol)?
+    ect_f64_near("bluestein64 impulse invim", im[0u64], 0.0f64, tol)?
+    let i: u64 = 1u64
+    while i < n {
+        ect_f64_near("bluestein64 impulse inv", re[i], 0.0f64, tol)?
+        ect_f64_near("bluestein64 impulse invim", im[i], 0.0f64, tol)?
+        i += 1u64
+    }
+
+    let sine = Vec.with_capacity<f64>(n)
+    let j: u64 = 0u64
+    while j < n {
+        sine.push(std.f64.sin(std.f64.TAU * 3.0f64 * j.to_f64() / n.to_f64()))
+        j += 1u64
+    }
+    let sr = Vec.filled<f64>(n, 0.0f64)
+    let si = Vec.filled<f64>(n, 0.0f64)
+    let z: u64 = 0u64
+    while z < n {
+        sr[z] = sine[z]
+        z += 1u64
+    }
+    ba_edit.fft_f64(mut sr.view_of_mut(), mut si.view_of_mut(), false)?
+    let half = n.to_f64() / 2.0f64
+    ect_f64_near("bluestein64 sine re3", sr[3u64], 0.0f64, tol)?
+    ect_f64_near("bluestein64 sine mag3", std.f64.hypot(sr[3u64], si[3u64]), half, tol)?
+    let mirror = n - 3u64
+    ect_f64_near("bluestein64 sine re mirror", sr[mirror], 0.0f64, tol)?
+    ect_f64_near("bluestein64 sine mag mirror", std.f64.hypot(sr[mirror], si[mirror]), half, tol)?
+    ect_f64_near("bluestein64 sine dc", std.f64.hypot(sr[0u64], si[0u64]), 0.0f64, tol)?
+    ect_f64_near("bluestein64 sine quiet", std.f64.hypot(sr[1u64], si[1u64]), 0.0f64, tol)?
+    ba_edit.fft_f64(mut sr.view_of_mut(), mut si.view_of_mut(), true)?
+    let q: u64 = 0u64
+    while q < n {
+        ect_f64_near("bluestein64 sine inv", sr[q], n.to_f64() * sine[q], tol)?
+        ect_f64_near("bluestein64 sine invim", si[q], 0.0f64, tol)?
+        q += 1u64
+    }
+}
+
+priv fn ect_fft_f32_complex_case(n: u64) fails { Error } {
+    let tol = 0.05f32 * std.f32.sqrt(n.to_f32() / 37.0f32)
+    let re = Vec.filled<f32>(n, 0.0f32)
+    let im = Vec.filled<f32>(n, 0.0f32)
+    re[0u64] = 1.0f32
+    ba_edit.fft_f32(mut re.view_of_mut(), mut im.view_of_mut(), false)?
+    let k: u64 = 0u64
+    while k < n {
+        ect_f32_near("bluestein32 impulse re", re[k], 1.0f32, tol)?
+        ect_f32_near("bluestein32 impulse im", im[k], 0.0f32, tol)?
+        k += 1u64
+    }
+    ba_edit.fft_f32(mut re.view_of_mut(), mut im.view_of_mut(), true)?
+    ect_f32_near("bluestein32 impulse inv0", re[0u64], n.to_f32(), tol)?
+    let i: u64 = 1u64
+    while i < n {
+        ect_f32_near("bluestein32 impulse inv", re[i], 0.0f32, tol)?
+        i += 1u64
+    }
+
+    let sine = Vec.with_capacity<f32>(n)
+    let j: u64 = 0u64
+    while j < n {
+        sine.push(std.f64.sin(std.f64.TAU * 3.0f64 * j.to_f64() / n.to_f64()).to_f32())
+        j += 1u64
+    }
+    let sr = Vec.filled<f32>(n, 0.0f32)
+    let si = Vec.filled<f32>(n, 0.0f32)
+    let z: u64 = 0u64
+    while z < n {
+        sr[z] = sine[z]
+        z += 1u64
+    }
+    ba_edit.fft_f32(mut sr.view_of_mut(), mut si.view_of_mut(), false)?
+    let half = n.to_f32() / 2.0f32
+    ect_f32_near("bluestein32 sine mag3", ect_hypot32(sr[3u64], si[3u64]), half, tol)?
+    ect_f32_near("bluestein32 sine re3", sr[3u64], 0.0f32, tol)?
+    ect_f32_near("bluestein32 sine dc", ect_hypot32(sr[0u64], si[0u64]), 0.0f32, tol)?
+    ba_edit.fft_f32(mut sr.view_of_mut(), mut si.view_of_mut(), true)?
+    let q: u64 = 0u64
+    while q < n {
+        ect_f32_near("bluestein32 sine inv", sr[q], n.to_f32() * sine[q], tol)?
+        q += 1u64
+    }
+}
+
+test "ect fft bluestein odd sizes roundtrip impulse sine" {
+    let probe: Result<ba_edit.RealFftF32, Error> = try ba_edit.RealFftF32.new(37u64)
+    assert probe.is_err()
+    ect_fft_f64_complex_case(37u64)?
+    ect_fft_f64_complex_case(81u64)?
+    ect_fft_f32_complex_case(37u64)?
+    let a = Vec.filled<f64>(4u64, 0.0f64)
+    let b = Vec.filled<f64>(3u64, 0.0f64)
+    let mismatch: Result<(), Error> = try ba_edit.fft_f64(mut a.view_of_mut(), mut b.view_of_mut(), false)
+    assert mismatch.is_err()
+}
+
+
+// ---- time ----
+
+priv fn ect_rate(num: u32, den: u32) -> ba_edit.time.Rate fails { Error } {
+    ba_edit.time.Rate.new(num, den)?
+}
+
+test "ect time rates and conversions are exact" {
+    assert ba_edit.time.SAMPLE_RATE == 48000u32
+    assert ba_edit.time.TICKS_PER_SECOND == 254016000000i64
+    assert ba_edit.time.TICKS_PER_SAMPLE == 5292000i64
+    assert ba_edit.time.JS_SAFE == 9007199254740991i64
+    let d = ba_edit.time.Rate.default()
+    assert d.num == 24u32 && d.den == 1u32
+    let bad0: Result<ba_edit.time.Rate, Error> = try ba_edit.time.Rate.new(0u32, 1u32)
+    assert bad0.is_err()
+    let raw = ba_edit.time.Rate { num: 48u32, den: 2u32 }
+    let badv: Result<(), Error> = try raw.validate()
+    assert badv.is_err()
+    let r30000 = ect_rate(30000u32, 1001u32)?
+    let rjson = ba_edit.j_encode(ba_edit.time.Rate.to_json(r30000))
+    ect_str("rate json", rjson, "[30000,1001]")?
+    let parsed_rate = ba_edit.time.Rate.from_json(ba_edit.j_parse("[48,2]")?)?
+    assert parsed_rate.num == 24u32 && parsed_rate.den == 1u32
+    let bad_rate_json: Result<ba_edit.time.Rate, Error> = try ba_edit.time.Rate.from_json(ba_edit.j_parse("[0,1]")?)
+    assert bad_rate_json.is_err()
+    let wrong_rate_json: Result<ba_edit.time.Rate, Error> = try ba_edit.time.Rate.from_json(ba_edit.j_parse("[24]")?)
+    assert wrong_rate_json.is_err()
+
+    let r = ba_edit.time.Rate.default()
+    let frames: [i64; 5] = [0i64, 1i64, -1i64, 30i64, -30i64]
+    let samples: [i64; 5] = [0i64, 2000i64, -2000i64, 60000i64, -60000i64]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        ect_i64("rate sample", r.sample(frames[i])?, samples[i])?
+        ect_i64("rate nearest", r.nearest_frame(samples[i])?, frames[i])?
+        i += 1u64
+    }
+    ect_i64("nearest 1000", r.nearest_frame(1000i64)?, 1i64)?
+    ect_i64("residual", r.residual(60043i64)?, -43i64)?
+    let ntsc = ect_rate(30000u32, 1001u32)?
+    ect_i64("ntsc sample", ntsc.sample(1i64)?, 1602i64)?
+    let tempo = ba_edit.time.infer_tempo(24000i64, 1u32)?
+    assert tempo[0] == 120u32 && tempo[1] == 1u32
+    let bad_tempo0: Result<[u32; 2], Error> = try ba_edit.time.infer_tempo(0i64, 1u32)
+    assert bad_tempo0.is_err()
+    let bad_tempo1: Result<[u32; 2], Error> = try ba_edit.time.infer_tempo(24000i64, 0u32)
+    assert bad_tempo1.is_err()
+    ect_i64("tick 1", r.tick(1i64)?.value, 10584000000i64)?
+    ect_i64("tick -1", r.tick(-1i64)?.value, -10584000000i64)?
+    ect_i64("ntsc tick", ntsc.tick(1i64)?.value, 8475667200i64)?
+    ect_i64("from samples -1", ba_edit.time.Tick.from_samples(-1i64)?.value, -ba_edit.time.TICKS_PER_SAMPLE)?
+    let bad_tick: Result<ba_edit.time.Tick, Error> = try r.tick(std.i64.MAX)
+    assert bad_tick.is_err()
+    let bad_sample: Result<i64, Error> = try ect_rate(1u32, 1u32)?.sample(std.i64.MAX)
+    assert bad_sample.is_err()
+    let bad_from_samples: Result<ba_edit.time.Tick, Error> = try ba_edit.time.Tick.from_samples(std.i64.MAX)
+    assert bad_from_samples.is_err()
+    assert ba_edit.time.Tick.default().value == 0i64
+    assert ba_edit.time.Tick.new(5i64).value == 5i64
+    let rp = ba_edit.time.Rate.to_pair(r30000)
+    assert rp[0] == 30000u32 && rp[1] == 1001u32
+    let rfp = ba_edit.time.Rate.from_pair([60u32, 2u32])?
+    assert rfp.num == 30u32 && rfp.den == 1u32
+}
+
+test "ect time tick json is exact beyond the javascript range" {
+    let long = ba_edit.time.Tick.from_samples(1728000000i64)?
+    assert long.value > ba_edit.time.JS_SAFE
+    let ljson = ba_edit.j_encode(ba_edit.time.Tick.to_json(long))
+    ect_str("long tick json", ljson, "\"${long.value}\"")?
+    assert ba_edit.j_as_str(ba_edit.time.Tick.to_json(long))? == "${long.value}"
+    let values: [i64; 6] = [0i64, -1i64, ba_edit.time.JS_SAFE, -ba_edit.time.JS_SAFE, std.i64.MAX, std.i64.MIN]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let t = ba_edit.time.Tick.new(values[i])
+        let j = ba_edit.j_encode(ba_edit.time.Tick.to_json(t))
+        let back = ba_edit.time.Tick.from_json(ba_edit.j_parse(j)?)?
+        ect_i64("tick json roundtrip", back.value, values[i])?
+        i += 1u64
+    }
+    let num = ba_edit.time.Tick.to_json(ba_edit.time.Tick.new(42i64))
+    assert ba_edit.j_as_i64(num)? == 42i64
+    let bad: Result<ba_edit.time.Tick, Error> = try ba_edit.time.Tick.from_json(ba_edit.j_parse("1.5")?)
+    assert bad.is_err()
+    let bad_str: Result<ba_edit.time.Tick, Error> = try ba_edit.time.Tick.from_json(ba_edit.j_parse("\"abc\"")?)
+    assert bad_str.is_err()
+}
+
+test "ect time beats grids and playback follow their rules" {
+    let grid = ba_edit.time.beat_grid(60043i64, [120u32, 1u32], 4u32, 6u32)?
+    assert grid.len() == 6u64
+    let want: [i64; 6] = [60043i64, 84043i64, 108043i64, 132043i64, 156043i64, 180043i64]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        ect_i64("beat sample", grid[i].sample, want[i])?
+        i += 1u64
+    }
+    assert grid[0u64].id == "b1.1" && grid[0u64].down
+    assert grid[3u64].bar == 1u32 && grid[3u64].beat == 4u32 && !grid[3u64].down
+    let bad_bpb: Result<Vec<ba_edit.time.Beat>, Error> = try ba_edit.time.beat_grid(0i64, [120u32, 1u32], 0u32, 4u32)
+    assert bad_bpb.is_err()
+    let bad_bpm: Result<Vec<ba_edit.time.Beat>, Error> = try ba_edit.time.beat_grid(0i64, [0u32, 1u32], 4u32, 4u32)
+    assert bad_bpm.is_err()
+    let empty = ba_edit.time.beat_grid(0i64, [120u32, 1u32], 4u32, 0u32)?
+    assert empty.is_empty()
+    let grid2 = ba_edit.time.beat_grid(0i64, [181u32, 2u32], 4u32, 1001u32)?
+    assert grid2.len() == 1001u64
+    let check_i: [u64; 4] = [0u64, 1u64, 999u64, 1000u64]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let k = check_i[ci]
+        let want_s = (k.to_i64() * 5760000i64 + 90i64) / 181i64
+        ect_i64("beat rational", grid2[k].sample, want_s)?
+        ci += 1u64
+    }
+    ect_i64("beat 1000", grid2[1000u64].sample, 31823204i64)?
+    assert grid2[1000u64].sample != 1000i64 * grid2[1u64].sample
+
+    let parsed = ba_edit.time.Beat.from_json(ba_edit.j_parse("{\"sample\":60043}")?)?
+    assert parsed.sample == 60043i64
+    assert parsed.bpm[0] == 120u32 && parsed.bpm[1] == 1u32
+    assert parsed.id == "" && parsed.bar == 1u32 && parsed.beat == 1u32 && parsed.down
+    let beatchk = ba_edit.time.Beat.to_json(grid[0u64])
+    assert ba_edit.j_req_str(beatchk, "id")? == "b1.1"
+    assert ba_edit.j_req_i64(beatchk, "sample")? == 60043i64
+    let brt = ba_edit.time.Beat.from_json(ba_edit.j_parse(ba_edit.j_encode(beatchk))?)?
+    assert brt.id == "b1.1" && brt.sample == 60043i64 && brt.bar == 1u32 && brt.beat == 1u32 && brt.down
+    ba_edit.j_set(mut beatchk, "bogus", ba_edit.j_bool(true))
+    let bad_beat: Result<ba_edit.time.Beat, Error> = try ba_edit.time.Beat.from_json(beatchk)
+    assert bad_beat.is_err()
+
+    let default_pb = ba_edit.time.Playback.default()
+    assert default_pb.start == 0i64 && default_pb.consumed == 0i64 && default_pb.seeks == 0u32
+    assert default_pb.last is .None
+    let play = ba_edit.time.Playback {
+        start: 100000i64,
+        latency: 480i64,
+        ..ba_edit.time.Playback.default()
+    }
+    play.consume(100i64)?
+    ect_i64("play position before latency", play.position(), 100000i64)?
+    play.consume(480i64)?
+    ect_i64("play position after latency", play.position(), 100100i64)?
+    ect_i64("play frame", play.frame(ba_edit.time.Rate.default())?, 50i64)?
+    play.seek(60043i64)
+    assert play.position() == 60043i64 && play.consumed == 0i64 && play.seeks == 1u32
+    assert play.last is .None
+    play.consume(2480i64)?
+    ect_i64("play seek position", play.position(), 62043i64)?
+    ect_i64("play seek frame", play.frame(ba_edit.time.Rate.default())?, 31i64)?
+
+    let before = ba_edit.time.Playback.default()
+    before.seek(-60043i64)
+    before.consume(2000i64)?
+    ect_i64("before position", before.position(), -58043i64)?
+    ect_i64("before frame", before.frame(ba_edit.time.Rate.default())?, -30i64)?
+    before.seek(1999i64)
+    ect_i64("before frame 1999", before.frame(ba_edit.time.Rate.default())?, 0i64)?
+    before.consume(1i64)?
+    ect_i64("before frame 2000", before.frame(ba_edit.time.Rate.default())?, 1i64)?
+    let pic1 = before.next_picture(ba_edit.time.Rate.default())?
+    match pic1 {
+        .Some(v) => assert v == 1i64,
+        .None => assert false
+    }
+    let pic2 = before.next_picture(ba_edit.time.Rate.default())?
+    assert pic2 is .None
+    before.consume(6000i64)?
+    let pic3 = before.next_picture(ba_edit.time.Rate.default())?
+    match pic3 {
+        .Some(v) => assert v == 4i64,
+        .None => assert false
+    }
+    assert before.dropped == 2u64 && before.position() == 8000i64
+    assert before.presented == 2u64 && before.seeks == 2u32
+    match before.last {
+        .Some(v) => assert v == 4i64,
+        .None => assert false
+    }
+    let bad_consume: Result<(), Error> = try before.consume(-1i64)
+    assert bad_consume.is_err()
+
+    let jpb = ba_edit.time.Playback.to_json(before)
+    let pb_back = ba_edit.time.Playback.from_json(ba_edit.j_parse(ba_edit.j_encode(jpb))?)?
+    assert pb_back.start == before.start && pb_back.consumed == before.consumed
+    assert pb_back.latency == before.latency && pb_back.dropped == 2u64
+    match pb_back.last {
+        .Some(v) => assert v == 4i64,
+        .None => assert false
+    }
+    let jpb0 = ba_edit.time.Playback.to_json(ba_edit.time.Playback.default())
+    let pb0_back = ba_edit.time.Playback.from_json(ba_edit.j_parse(ba_edit.j_encode(jpb0))?)?
+    assert pb0_back.last is .None && pb0_back.presented == 0u64
+    let bad_jpb = ba_edit.time.Playback.to_json(before)
+    ba_edit.j_set(mut bad_jpb, "extra", ba_edit.j_bool(true))
+    let bad_pb: Result<ba_edit.time.Playback, Error> = try ba_edit.time.Playback.from_json(bad_jpb)
+    assert bad_pb.is_err()
+}
+
+// ---- model ----
+
+priv fn ect_default_take() -> Take {
+    Take {
+        available: [-1000000i32, 3000000i32],
+        source: Source.Solid { rgb: [0u8, 0u8, 0u8] },
+        scene: .None,
+        scene_hash: .None,
+        events: Vec.new<SourceEvent>()
+    }
+}
+
+priv fn ect_clip(move id: str, at: [u32; 2], transition: Option<Transition>) -> Clip {
+    Clip {
+        id: id,
+        shot: "s",
+        at: at,
+        source_in: 0i32,
+        ramp: Vec.new<[i32; 2]>(),
+        beat: .None,
+        transition: transition
+    }
+}
+
+priv fn ect_timeline_take(take: Take, rate: ba_edit.time.Rate, canvas: [u32; 2], move clips: Vec<Clip>) -> Timeline {
+    let takes = Map.new<str, Take>()
+    takes.insert("a", take.clone())
+    let shot = Shot { pick: "a", takes: takes }
+    let shots = Map.new<str, Shot>()
+    shots.insert("s", shot)
+    let tl = Timeline.default()
+    tl.rate = rate
+    tl.canvas = canvas
+    tl.shots = shots
+    tl.clips = clips
+    tl
+}
+
+priv fn ect_timeline(rate: ba_edit.time.Rate, canvas: [u32; 2], move clips: Vec<Clip>) -> Timeline {
+    ect_timeline_take(ect_default_take(), rate, canvas, clips)
+}
+
+priv fn ect_valid_timeline() -> Timeline fails { Error } {
+    let clips = Vec.new<Clip>()
+    clips.push(ect_clip("c", [0u32, 10u32], .None))
+    ect_timeline(ect_rate(24u32, 1u32)?, [64u32, 64u32], move clips)
+}
+
+priv fn ect_event(move id: str, f: i32) -> SourceEvent {
+    SourceEvent {
+        id: id,
+        kind: "hit",
+        source_frame: f,
+        sub_frame_ppm: 0u32,
+        sample_offset: 0i32,
+        tags: Vec.new<str>(),
+        world_pos_mm: .None,
+        uv_ppm: .None,
+        intensity_ppm: .None
+    }
+}
+
+test "ect model embedded validation accepts high rates long timelines and transitions" {
+    let fast_clips = Vec.new<Clip>()
+    fast_clips.push(ect_clip("c", [0u32, 60u32], .None))
+    let fast = ect_timeline(ect_rate(480u32, 1u32)?, [20000u32, 10000u32], move fast_clips)
+    fast.validate()?
+    ect_i64("fast samples", fast.samples()?, 6000i64)?
+
+    let long_clips = Vec.new<Clip>()
+    long_clips.push(ect_clip("c", [0u32, 1100000u32], .None))
+    let long = ect_timeline(ect_rate(24u32, 1u32)?, [4u32, 4u32], move long_clips)
+    long.validate()?
+    ect_i64("long samples", long.samples()?, 2200000000i64)?
+
+    let tr_clips = Vec.new<Clip>()
+    tr_clips.push(ect_clip("a", [0u32, 200u32], .None))
+    tr_clips.push(ect_clip("b", [200u32, 400u32], .Some(Transition {
+        kind: Effect.Dissolve,
+        left: 60u32,
+        right: 60u32
+    })))
+    let transition = ect_timeline(ect_rate(24u32, 1u32)?, [1920u32, 1080u32], move tr_clips)
+    transition.validate()?
+    let spans = transition.spans()?
+    let found: bool = false
+    let si: u64 = 0u64
+    while si < spans.len() {
+        let s = spans[si]
+        if s.join && s.at[0] == 140u32 && s.at[1] == 260u32 && s.clip == 1u64 {
+            found = true
+        }
+        si += 1u64
+    }
+    assert found
+    assert spans.len() > 1u64
+}
+
+test "ect model source_at retime ramp digest and validation" {
+    let img = ba_imaging.RgbImage.from_pixel(2u32, 2u32, [1u8, 2u8, 3u8]) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("model image failed")
+    }
+    assert img.width == 2u32
+    let plain = Clip {
+        id: "c",
+        shot: "s",
+        at: [10u32, 40u32],
+        source_in: 100i32,
+        ramp: Vec.new<[i32; 2]>(),
+        beat: .None,
+        transition: .None
+    }
+    assert Clip.source_at(plain, 10u32)? == 100i32
+    assert Clip.source_at(plain, 15u32)? == 105i32
+    assert Clip.source_at(plain, 39u32)? == 129i32
+
+    let ramp = Vec.new<[i32; 2]>()
+    ramp.push([0i32, 100i32])
+    ramp.push([4i32, 90i32])
+    ramp.push([10i32, 95i32])
+    let retimed = Clip {
+        id: "r",
+        shot: "s",
+        at: [10u32, 40u32],
+        source_in: 100i32,
+        ramp: ramp,
+        beat: .None,
+        transition: .None
+    }
+    assert Clip.source_at(retimed, 10u32)? == 100i32
+    assert Clip.source_at(retimed, 11u32)? == 97i32
+    assert Clip.source_at(retimed, 12u32)? == 95i32
+    assert Clip.source_at(retimed, 13u32)? == 92i32
+    assert Clip.source_at(retimed, 14u32)? == 90i32
+    assert Clip.source_at(retimed, 15u32)? == 90i32
+    assert Clip.source_at(retimed, 17u32)? == 92i32
+    assert Clip.source_at(retimed, 20u32)? == 95i32
+    assert Clip.source_at(retimed, 22u32)? == 96i32
+    let one_ramp = Vec.new<[i32; 2]>()
+    one_ramp.push([0i32, 100i32])
+    let bad_len = Clip {
+        id: "bad",
+        shot: "s",
+        at: [10u32, 40u32],
+        source_in: 100i32,
+        ramp: one_ramp,
+        beat: .None,
+        transition: .None
+    }
+    let bad_len_res: Result<i32, Error> = try Clip.source_at(bad_len, 10u32)
+    assert bad_len_res.is_err()
+    let flat_ramp = Vec.new<[i32; 2]>()
+    flat_ramp.push([0i32, 100i32])
+    flat_ramp.push([0i32, 110i32])
+    let bad_seg = Clip {
+        id: "badseg",
+        shot: "s",
+        at: [10u32, 40u32],
+        source_in: 100i32,
+        ramp: flat_ramp,
+        beat: .None,
+        transition: .None
+    }
+    let bad_seg_res: Result<i32, Error> = try Clip.source_at(bad_seg, 10u32)
+    assert bad_seg_res.is_err()
+
+    let take = Take {
+        available: [-2i32, 10i32],
+        source: Source.Solid { rgb: [1u8, 2u8, 3u8] },
+        scene: .None,
+        scene_hash: .None,
+        events: Vec.new<SourceEvent>()
+    }
+    let d1 = Take.digest(take)?
+    assert d1.len() == 64u64 && ba_edit.is_lower_hex64(d1)
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(ba_edit.j_str("take:v1"))
+    items.push(Take.to_json(take))
+    let want_d = ba_edit.j_content_id(ba_edit.j_arr(move items))
+    ect_str("take digest", d1, want_d)?
+    let take2 = Take.from_json(ba_edit.j_parse(ba_edit.j_encode(Take.to_json(take)))?)?
+    ect_str("take digest roundtrip", Take.digest(take2)?, d1)?
+    let changed_avail = take.clone()
+    changed_avail.available = [0i32, 10i32]
+    assert Take.digest(changed_avail)? != d1
+    let changed_source = take.clone()
+    changed_source.source = Source.Solid { rgb: [1u8, 2u8, 4u8] }
+    assert Take.digest(changed_source)? != d1
+
+    let base = ect_valid_timeline()?
+    let ok_res: Result<(), Error> = try Timeline.validate(base)
+    assert ok_res.is_ok()
+
+    let t_schema = ect_valid_timeline()?
+    t_schema.schema = "bad/1"
+    let r_schema: Result<(), Error> = try Timeline.validate(t_schema)
+    assert r_schema.is_err()
+
+    let t_rate = ect_valid_timeline()?
+    t_rate.rate = ba_edit.time.Rate { num: 48u32, den: 2u32 }
+    let r_rate: Result<(), Error> = try Timeline.validate(t_rate)
+    assert r_rate.is_err()
+
+    let t_canvas = ect_valid_timeline()?
+    t_canvas.canvas = [64u32, 63u32]
+    let r_canvas: Result<(), Error> = try Timeline.validate(t_canvas)
+    assert r_canvas.is_err()
+
+    let t_prof = ect_valid_timeline()?
+    t_prof.profiles = Vec.new<Profile>()
+    let r_prof: Result<(), Error> = try Timeline.validate(t_prof)
+    assert r_prof.is_err()
+    let t_dup = ect_valid_timeline()?
+    t_dup.profiles.push(Profile.Sdr)
+    let r_dup: Result<(), Error> = try Timeline.validate(t_dup)
+    assert r_dup.is_err()
+
+    let t_gap = ect_valid_timeline()?
+    t_gap.clips.push(ect_clip("d", [11u32, 20u32], .None))
+    let r_gap: Result<(), Error> = try Timeline.validate(t_gap)
+    assert r_gap.is_err()
+    let t_dupid = ect_valid_timeline()?
+    t_dupid.clips.push(ect_clip("c", [10u32, 20u32], .None))
+    let r_dupid: Result<(), Error> = try Timeline.validate(t_dupid)
+    assert r_dupid.is_err()
+
+    let first_tr_clips = Vec.new<Clip>()
+    first_tr_clips.push(ect_clip("c", [0u32, 10u32], .Some(Transition { kind: Effect.Wipe, left: 2u32, right: 2u32 })))
+    let t_first_tr = ect_timeline(ect_rate(24u32, 1u32)?, [64u32, 64u32], move first_tr_clips)
+    let r_first_tr: Result<(), Error> = try Timeline.validate(t_first_tr)
+    assert r_first_tr.is_err()
+
+    let short_take = ect_default_take()
+    short_take.available = [0i32, 5i32]
+    let clips = Vec.new<Clip>()
+    clips.push(ect_clip("c", [0u32, 10u32], .None))
+    let t_handles = ect_timeline_take(short_take, ect_rate(24u32, 1u32)?, [64u32, 64u32], clips)
+    let r_handles: Result<(), Error> = try Timeline.validate(t_handles)
+    assert r_handles.is_err()
+
+    let png_take = ect_default_take()
+    png_take.source = Source.Png { images: PngImages.Path("x.png"), range: .None }
+    let clips2 = Vec.new<Clip>()
+    clips2.push(ect_clip("c", [0u32, 10u32], .None))
+    let t_png = ect_timeline_take(png_take, ect_rate(24u32, 1u32)?, [64u32, 64u32], clips2)
+    let r_png: Result<(), Error> = try Timeline.validate(t_png)
+    assert r_png.is_err()
+
+    let card_take = ect_default_take()
+    card_take.source = Source.Card { title: "café", ink: [255u8, 255u8, 255u8], background: [0u8, 0u8, 0u8], blink: .None }
+    let clips3 = Vec.new<Clip>()
+    clips3.push(ect_clip("c", [0u32, 10u32], .None))
+    let t_card = ect_timeline_take(card_take, ect_rate(24u32, 1u32)?, [64u32, 64u32], clips3)
+    let r_card: Result<(), Error> = try Timeline.validate(t_card)
+    assert r_card.is_err()
+
+    let blink_take = ect_default_take()
+    blink_take.available = [0i32, 10i32]
+    blink_take.source = Source.Card { title: "A", ink: [255u8, 255u8, 255u8], background: [0u8, 0u8, 0u8], blink: .Some([5i32, 20i32]) }
+    let clips4 = Vec.new<Clip>()
+    clips4.push(ect_clip("c", [0u32, 10u32], .None))
+    let t_blink = ect_timeline_take(blink_take, ect_rate(24u32, 1u32)?, [64u32, 64u32], clips4)
+    let r_blink: Result<(), Error> = try Timeline.validate(t_blink)
+    assert r_blink.is_err()
+
+    let scene_take = ect_default_take()
+    scene_take.scene = .Some("x")
+    let clips5 = Vec.new<Clip>()
+    clips5.push(ect_clip("c", [0u32, 10u32], .None))
+    let t_scene = ect_timeline_take(scene_take, ect_rate(24u32, 1u32)?, [64u32, 64u32], clips5)
+    let r_scene: Result<(), Error> = try Timeline.validate(t_scene)
+    assert r_scene.is_err()
+
+    let event_take = ect_default_take()
+    event_take.events.push(ect_event("e1", 5i32))
+    event_take.events.push(ect_event("e2", 2i32))
+    let clips6 = Vec.new<Clip>()
+    clips6.push(ect_clip("c", [0u32, 10u32], .None))
+    let t_event = ect_timeline_take(event_take, ect_rate(24u32, 1u32)?, [64u32, 64u32], clips6)
+    let r_event: Result<(), Error> = try Timeline.validate(t_event)
+    assert r_event.is_err()
+
+    let t_master = ect_valid_timeline()?
+    t_master.mastering.ceiling_mdbtp = 0i32
+    let r_master: Result<(), Error> = try Timeline.validate(t_master)
+    assert r_master.is_err()
+
+    let t_chapter = ect_valid_timeline()?
+    t_chapter.chapters.push(Chapter { id: "ch", at: [0u32, 5u32], contract_frames: 6u32 })
+    let r_chapter: Result<(), Error> = try Timeline.validate(t_chapter)
+    assert r_chapter.is_err()
+
+    let t_beat = ect_valid_timeline()?
+    t_beat.beats.push(ba_edit.time.Beat { id: "b1", sample: 100i64, bar: 1u32, beat: 1u32, down: true, bpm: [120u32, 1u32] })
+    t_beat.beats.push(ba_edit.time.Beat { id: "b2", sample: 50i64, bar: 1u32, beat: 2u32, down: false, bpm: [120u32, 1u32] })
+    let r_beat: Result<(), Error> = try Timeline.validate(t_beat)
+    assert r_beat.is_err()
+}
+
+// ---- color ----
+
+priv fn ect_flat(w: u32, h: u32, c: [u8; 3]) -> ba_imaging.RgbImage fails { Error } {
+    ba_imaging.RgbImage.from_pixel(w, h, c) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("flat image failed")
+    }
+}
+
+priv fn ect_cells() -> ba_imaging.RgbImage fails { Error } {
+    let cells: [[u8; 3]; 12] = [
+        [0u8, 0u8, 0u8], [255u8, 255u8, 255u8], [128u8, 128u8, 128u8],
+        [255u8, 0u8, 0u8], [0u8, 255u8, 0u8], [0u8, 0u8, 255u8],
+        [255u8, 255u8, 0u8], [0u8, 255u8, 255u8], [255u8, 0u8, 255u8],
+        [203u8, 102u8, 51u8], [17u8, 34u8, 51u8], [240u8, 240u8, 240u8]
+    ]
+    let data = Vec.with_capacity<u8>(24u64 * 4u64 * 3u64)
+    let row: u64 = 0u64
+    while row < 4u64 {
+        let p: u64 = 0u64
+        while p < 12u64 {
+            let c = cells[p]
+            data.push(c[0])
+            data.push(c[1])
+            data.push(c[2])
+            data.push(c[0])
+            data.push(c[1])
+            data.push(c[2])
+            p += 1u64
+        }
+        row += 1u64
+    }
+    ba_imaging.RgbImage.from_raw(24u32, 4u32, move data) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("cells image failed")
+    }
+}
+
+priv fn ect_worst(a: ba_imaging.RgbImage, b: ba_imaging.RgbImage) -> i32 {
+    let m: i32 = 0i32
+    let i: u64 = 0u64
+    while i < a.data.len() && i < b.data.len() {
+        let d = a.data[i].to_i32() - b.data[i].to_i32()
+        let ad = if d < 0i32 { -d } else { d }
+        if ad > m {
+            m = ad
+        }
+        i += 1u64
+    }
+    m
+}
+
+priv fn ect_get10(p: [u8], i: u64) -> u16 {
+    ba_edit.read_u16_le(p, i * 2u64)
+}
+
+priv fn ect_pq_st2084(nits: f64) -> f64 {
+    let m1 = 0.1593017578125f64
+    let m2 = 78.84375f64
+    let c1 = 0.8359375f64
+    let c2 = 18.8515625f64
+    let c3 = 18.6875f64
+    let x = std.f64.pow(std.f64.max(nits / 10000.0f64, 0.0f64), m1)
+    std.f64.pow((c1 + c2 * x) / (1.0f64 + c3 * x), m2)
+}
+
+test "ect color sdr vector cells match scalar tail" {
+    let img = ba_imaging.RgbImage.new(34u32, 128u32) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("image create failed")
+    }
+    let state = 7u32
+    let i: u64 = 0u64
+    while i < img.data.len() {
+        img.data[i] = ect_prng_next(mut state)
+        i += 1u64
+    }
+    assert img.width == 34u32 && img.height == 128u32
+    let planes = ba_edit.color.to_yuv(img, false)?
+    let j: u64 = 0u64
+    while j < 64u64 {
+        let ii: u64 = 0u64
+        while ii < 17u64 {
+            let cell = ba_imaging.RgbImage.new(2u32, 2u32) catch {
+                ba_imaging.Error { .. } => fail ba_edit.err("cell create failed")
+            }
+            let z: u64 = 0u64
+            while z < 2u64 {
+                let x: u64 = 0u64
+                while x < 2u64 {
+                    let px = img.get_pixel((2u64 * ii + x).to_u32(), (2u64 * j + z).to_u32())
+                    let idx = (z * 2u64 + x) * 3u64
+                    cell.data[idx] = px[0]
+                    cell.data[idx + 1u64] = px[1]
+                    cell.data[idx + 2u64] = px[2]
+                    x += 1u64
+                }
+                z += 1u64
+            }
+            let cp = ba_edit.color.to_yuv(cell, false)?
+            let k = j * 17u64 + ii
+            let p = j * 68u64 + ii * 2u64
+            assert cp.y[0u64] == planes.y[p]
+            assert cp.y[1u64] == planes.y[p + 1u64]
+            assert cp.y[2u64] == planes.y[p + 34u64]
+            assert cp.y[3u64] == planes.y[p + 35u64]
+            assert cp.cb[0u64] == planes.cb[k]
+            assert cp.cr[0u64] == planes.cr[k]
+            ii += 1u64
+        }
+        j += 1u64
+    }
+}
+
+test "ect color levels are limited range" {
+    let p0 = ba_edit.color.to_yuv(ect_flat(2u32, 2u32, [0u8, 0u8, 0u8])?, false)?
+    assert p0.y[0u64] == 16u8 && p0.cb[0u64] == 128u8 && p0.cr[0u64] == 128u8
+    let pw = ba_edit.color.to_yuv(ect_flat(2u32, 2u32, [255u8, 255u8, 255u8])?, false)?
+    assert pw.y[0u64] == 235u8 && pw.cb[0u64] == 128u8
+    let pg = ba_edit.color.to_yuv(ect_flat(2u32, 2u32, [128u8, 128u8, 128u8])?, false)?
+    assert pg.y[0u64] == 126u8
+    let pr = ba_edit.color.to_yuv(ect_flat(2u32, 2u32, [255u8, 0u8, 0u8])?, false)?
+    assert pr.cr[0u64] == 240u8
+    assert pr.cb[0u64] >= 100u8 && pr.cb[0u64] <= 106u8
+    let pb = ba_edit.color.to_yuv(ect_flat(2u32, 2u32, [0u8, 0u8, 255u8])?, false)?
+    assert pb.cb[0u64] == 240u8
+
+    let nits: [f64; 4] = [0.0f64, 100.0f64, 1000.0f64, 10000.0f64]
+    let wants: [f64; 4] = [0.0f64, 0.5081f64, 0.7518f64, 1.0f64]
+    let pi: u64 = 0u64
+    while pi < 4u64 {
+        ect_f64_near("pq st2084", ect_pq_st2084(nits[pi]), wants[pi], 5e-4f64)?
+        pi += 1u64
+    }
+    let white_sig = ect_pq_st2084(ba_edit.color.SDR_WHITE_NITS.to_f64())
+    assert std.f64.abs(white_sig - 0.58f64) < 0.05f64
+
+    let ph0 = ba_edit.color.to_yuv(ect_flat(2u32, 2u32, [0u8, 0u8, 0u8])?, true)?
+    assert ect_get10(ph0.y.view_of(), 0u64) == 64u16
+    assert ect_get10(ph0.cb.view_of(), 0u64) == 512u16
+    assert ect_get10(ph0.cr.view_of(), 0u64) == 512u16
+    let phw = ba_edit.color.to_yuv(ect_flat(2u32, 2u32, [255u8, 255u8, 255u8])?, true)?
+    let yw = ect_get10(phw.y.view_of(), 0u64)
+    assert yw >= 570u16 && yw <= 576u16
+    assert ect_get10(phw.cb.view_of(), 0u64) == 512u16
+    assert ect_get10(phw.cr.view_of(), 0u64) == 512u16
+    let phg = ba_edit.color.to_yuv(ect_flat(4u32, 4u32, [128u8, 128u8, 128u8])?, true)?
+    assert ect_get10(phg.cb.view_of(), 0u64) == 512u16
+    assert ect_get10(phg.cr.view_of(), 0u64) == 512u16
+}
+
+test "ect color chroma is a two by two box filter" {
+    let data = Vec.with_capacity<u8>(12u64)
+    data.push(255u8)
+    data.push(0u8)
+    data.push(0u8)
+    data.push(255u8)
+    data.push(0u8)
+    data.push(0u8)
+    data.push(0u8)
+    data.push(0u8)
+    data.push(255u8)
+    data.push(0u8)
+    data.push(0u8)
+    data.push(255u8)
+    let img = ba_imaging.RgbImage.from_raw(2u32, 2u32, move data) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("chroma image failed")
+    }
+    let p = ba_edit.color.to_yuv(img, false)?
+    let cb = p.cb[0u64]
+    assert cb >= 160u8 && cb <= 182u8
+    assert p.y[0u64] != p.y[2u64]
+}
+
+test "ect color roundtrip of constant cells" {
+    let img = ect_cells()?
+    let size: [u32; 2] = [24u32, 4u32]
+    let ps = ba_edit.color.to_yuv(img, false)?
+    let back_s = ba_edit.color.to_rgb(size, ps, false)?
+    assert ect_worst(img, back_s) <= 4
+    let ph = ba_edit.color.to_yuv(img, true)?
+    let back_h = ba_edit.color.to_rgb(size, ph, true)?
+    assert ect_worst(img, back_h) <= 16
+    let lin: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < img.data.len() {
+        let d = std.f64.abs(ba_edit.color.srgb_eotf(img.data[i]) - ba_edit.color.srgb_eotf(back_h.data[i]))
+        if d > lin {
+            lin = d
+        }
+        i += 1u64
+    }
+    assert lin <= 0.01f64
+    let odd: Result<ba_edit.color.Planes, Error> = try ba_edit.color.to_yuv(ect_flat(3u32, 2u32, [0u8, 0u8, 0u8])?, false)
+    assert odd.is_err()
+    let empty: Result<ba_edit.color.Planes, Error> = try ba_edit.color.to_yuv(ect_flat(0u32, 0u32, [0u8, 0u8, 0u8])?, false)
+    assert empty.is_err()
+    let bad_planes = ba_edit.color.Planes.from_vecs(Vec.filled<u8>(4u64, 0u8), Vec.filled<u8>(4u64, 0u8), Vec.filled<u8>(4u64, 0u8))
+    let bad_rgb: Result<ba_imaging.RgbImage, Error> = try ba_edit.color.to_rgb([4u32, 4u32], bad_planes, false)
+    assert bad_rgb.is_err()
+}
+
+test "ect color players show the codes of the picture" {
+    let patches: [[u8; 3]; 8] = [
+        [0u8, 0u8, 0u8], [16u8, 16u8, 16u8], [64u8, 64u8, 64u8], [128u8, 128u8, 128u8],
+        [192u8, 192u8, 192u8], [235u8, 235u8, 235u8], [255u8, 255u8, 255u8], [196u8, 140u8, 100u8]
+    ]
+    let w: u32 = 16u32
+    let h: u32 = 2u32
+    let data = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let row: u32 = 0u32
+    while row < h {
+        let x: u32 = 0u32
+        while x < w {
+            let p = patches[x / 2u32]
+            data.push(p[0])
+            data.push(p[1])
+            data.push(p[2])
+            x += 1u32
+        }
+        row += 1u32
+    }
+    let img = ba_imaging.RgbImage.from_raw(w, h, move data) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("patches image failed")
+    }
+    let sdr = ba_edit.color.to_yuv(img, false)?
+    let sdr_out = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let r: u64 = 0u64
+    while r < h.to_u64() {
+        let c: u64 = 0u64
+        while c < w.to_u64() {
+            let i = r * w.to_u64() + c
+            let yy = (sdr.y[i].to_f32() - 16.0f32) / 219.0f32
+            let ci = c / 2u64
+            let cb = (sdr.cb[ci].to_f32() - 128.0f32) / 224.0f32
+            let cr = (sdr.cr[ci].to_f32() - 128.0f32) / 224.0f32
+            let rr = yy + 1.5748f32 * cr
+            let gg = yy - 0.187324f32 * cb - 0.468124f32 * cr
+            let bb = yy + 1.8556f32 * cb
+            sdr_out.push(std.f32.round(255.0f32 * std.f32.clamp(rr, 0.0f32, 255.0f32)).to_u8())
+            sdr_out.push(std.f32.round(255.0f32 * std.f32.clamp(gg, 0.0f32, 255.0f32)).to_u8())
+            sdr_out.push(std.f32.round(255.0f32 * std.f32.clamp(bb, 0.0f32, 255.0f32)).to_u8())
+            c += 1u64
+        }
+        r += 1u64
+    }
+    let sdr_pic = ba_imaging.RgbImage.from_raw(w, h, move sdr_out) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("sdr shown image failed")
+    }
+    assert ect_worst(img, sdr_pic) <= 2
+
+    let p10 = ba_edit.color.to_yuv422p10(img)?
+    let p10_out = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let r10: u64 = 0u64
+    while r10 < h.to_u64() {
+        let c10: u64 = 0u64
+        while c10 < w.to_u64() {
+            let i = r10 * w.to_u64() + c10
+            let yy = (ect_get10(p10.y.view_of(), i).to_f32() - 64.0f32) / 876.0f32
+            let cidx = i / 2u64
+            let cb = (ect_get10(p10.cb.view_of(), cidx).to_f32() - 512.0f32) / 896.0f32
+            let cr = (ect_get10(p10.cr.view_of(), cidx).to_f32() - 512.0f32) / 896.0f32
+            let rr = yy + 1.5748f32 * cr
+            let gg = yy - 0.187324f32 * cb - 0.468124f32 * cr
+            let bb = yy + 1.8556f32 * cb
+            p10_out.push(std.f32.round(255.0f32 * std.f32.clamp(rr, 0.0f32, 255.0f32)).to_u8())
+            p10_out.push(std.f32.round(255.0f32 * std.f32.clamp(gg, 0.0f32, 255.0f32)).to_u8())
+            p10_out.push(std.f32.round(255.0f32 * std.f32.clamp(bb, 0.0f32, 255.0f32)).to_u8())
+            c10 += 1u64
+        }
+        r10 += 1u64
+    }
+    let p10_pic = ba_imaging.RgbImage.from_raw(w, h, move p10_out) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("p10 shown image failed")
+    }
+    assert ect_worst(img, p10_pic) <= 1
+    let odd10: Result<ba_edit.color.Planes, Error> = try ba_edit.color.to_yuv422p10(ect_flat(3u32, 2u32, [0u8, 0u8, 0u8])?)
+    assert odd10.is_err()
+}
+
+test "ect color sdr grey ramp roundtrips tightly" {
+    let w: u32 = 512u32
+    let h: u32 = 2u32
+    let data = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let x: u32 = 0u32
+    while x < w {
+        let v = (x / 2u32).to_u8()
+        let y: u32 = 0u32
+        while y < h {
+            data.push(v)
+            data.push(v)
+            data.push(v)
+            y += 1u32
+        }
+        x += 1u32
+    }
+    let img = ba_imaging.RgbImage.from_raw(w, h, move data) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("grey ramp image failed")
+    }
+    let ps = ba_edit.color.to_yuv(img, false)?
+    let back_s = ba_edit.color.to_rgb([w, h], ps, false)?
+    let worst: i32 = 0i32
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < img.data.len() {
+        let d = img.data[i].to_i32() - back_s.data[i].to_i32()
+        let ad = if d < 0i32 { -d } else { d }
+        if ad > worst {
+            worst = ad
+        }
+        sum += ad.to_i64()
+        i += 1u64
+    }
+    assert worst <= 2
+    let mean = sum.to_f64() / img.data.len().to_f64()
+    assert mean < 0.5f64
+    let ph = ba_edit.color.to_yuv(img, true)?
+    let back_h = ba_edit.color.to_rgb([w, h], ph, true)?
+    assert ect_worst(img, back_h) <= 2
+}
+
+
+// ---- mp4 ----
+
+test "ect mp4 rejects a truncated file" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        let td = std.r#test.TempDir.with_prefix("ect-mp4")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = ba_edit.path_join(td.path(), "trunc.mp4")
+        let data: [u8; 8] = [0u8, 0u8, 0u8, 0x20u8, 0x66u8, 0x74u8, 0x79u8, 0x70u8]
+        ect_write(path, data)?
+        let res: Result<ba_edit.mp4.Timing, Error> = try ba_edit.mp4.inspect(path)
+        assert res.is_err()
+        let bytes_res: Result<ba_edit.mp4.Timing, Error> = try ba_edit.mp4.inspect_bytes(data)
+        assert bytes_res.is_err()
+        let missing = ba_edit.path_join(td.path(), "missing.mp4")
+        let miss_res: Result<ba_edit.mp4.Timing, Error> = try ba_edit.mp4.inspect(missing)
+        assert miss_res.is_err()
+    }
+}
+
+// ---- paint ----
+
+test "ect paint card and blink" {
+    let size: [u32; 2] = [160u32, 90u32]
+    let ink: [u8; 3] = [255u8, 0u8, 0u8]
+    let bg: [u8; 3] = [0u8, 0u8, 255u8]
+    let plain = ba_edit.paint.card(size, "HI", ink, bg, .None)?
+    assert plain.width == 160u32 && plain.height == 90u32
+    assert plain.data.len() == 160u64 * 90u64 * 3u64
+    let corner = plain.get_pixel(0u32, 0u32)
+    assert corner[0] == 0u8 && corner[1] == 0u8 && corner[2] == 255u8
+    let ink_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 2u64 < plain.data.len() {
+        if plain.data[i] == 255u8 && plain.data[i + 1u64] == 0u8 && plain.data[i + 2u64] == 0u8 {
+            ink_count += 1u64
+        }
+        i += 3u64
+    }
+    assert ink_count > 0u64
+    let open = ba_edit.paint.card(size, "HI", ink, bg, .Some(false))?
+    let shut = ba_edit.paint.card(size, "HI", ink, bg, .Some(true))?
+    assert open.width == 160u32 && shut.width == 160u32
+    assert !ect_bytes_eq(open.data.view_of(), plain.data.view_of())
+    assert !ect_bytes_eq(shut.data.view_of(), plain.data.view_of())
+    assert !ect_bytes_eq(open.data.view_of(), shut.data.view_of())
+    let empty_title: Result<ba_imaging.RgbImage, Error> = try ba_edit.paint.card(size, "", ink, bg, .None)
+    assert empty_title.is_err()
+    let nonascii: Result<ba_imaging.RgbImage, Error> = try ba_edit.paint.card(size, "café", ink, bg, .None)
+    assert nonascii.is_err()
+    let toosmall: Result<ba_imaging.RgbImage, Error> = try ba_edit.paint.card([8u32, 8u32], "LONG TITLE", ink, bg, .None)
+    assert toosmall.is_err()
+    let zero: Result<ba_imaging.RgbImage, Error> = try ba_edit.paint.card([0u32, 0u32], "X", ink, bg, .None)
+    assert zero.is_err()
+    let raw = ba_edit.paint.tables()
+    assert raw.0[0u64] == 0.0f32 && raw.0[255u64] == 1.0f32
+    assert raw.1[0u64] == 0u8 && raw.1[4095u64] == 255u8
+}
+
+test "ect paint transitions follow their rules" {
+    let a = ect_flat(32u32, 24u32, [0u8, 0u8, 0u8])?
+    let b = ect_flat(32u32, 24u32, [255u8, 255u8, 255u8])?
+    assert a.width == 32u32 && b.width == 32u32
+    let effects: [ba_edit.paint.Effect; 4] = [
+        ba_edit.paint.Effect.Dissolve,
+        ba_edit.paint.Effect.Wipe,
+        ba_edit.paint.Effect.Dip,
+        ba_edit.paint.Effect.Over
+    ]
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let kind = effects[k]
+        let f0 = ba_edit.paint.transition(a, b, kind, 0u32, 5u32)?
+        let flast = ba_edit.paint.transition(a, b, kind, 4u32, 5u32)?
+        let fmid = ba_edit.paint.transition(a, b, kind, 2u32, 5u32)?
+        if kind == .Over {
+            assert ect_bytes_eq(f0.data.view_of(), b.data.view_of())
+            assert ect_bytes_eq(flast.data.view_of(), b.data.view_of())
+            assert ect_bytes_eq(fmid.data.view_of(), b.data.view_of())
+        } else if kind == .Dip {
+            assert ect_bytes_eq(f0.data.view_of(), a.data.view_of())
+            assert ect_bytes_eq(flast.data.view_of(), b.data.view_of())
+            assert ect_bytes_eq(fmid.data.view_of(), a.data.view_of())
+            assert !ect_bytes_eq(fmid.data.view_of(), b.data.view_of())
+        } else {
+            assert ect_bytes_eq(f0.data.view_of(), a.data.view_of())
+            assert ect_bytes_eq(flast.data.view_of(), b.data.view_of())
+            assert !ect_bytes_eq(fmid.data.view_of(), a.data.view_of())
+            assert !ect_bytes_eq(fmid.data.view_of(), b.data.view_of())
+        }
+        k += 1u64
+    }
+    let (dec, enc) = ba_edit.paint.tables()
+    let mid_idx = std.f32.round(0.5f32 * 4095.0f32).to_u64()
+    let mid_code = enc[mid_idx]
+    let dissolve = ba_edit.paint.transition(a, b, .Dissolve, 2u32, 5u32)?
+    assert dissolve.get_pixel(0u32, 0u32)[0] == mid_code
+    let dip_mid = ba_edit.paint.transition(a, b, .Dip, 2u32, 5u32)?
+    let dip_px = dip_mid.get_pixel(0u32, 0u32)
+    assert dip_px[0] == 0u8 && dip_px[1] == 0u8 && dip_px[2] == 0u8
+    let dip3 = ba_edit.paint.transition(a, b, .Dip, 3u32, 5u32)?
+    assert dip3.get_pixel(0u32, 0u32)[0] == mid_code
+    let wipe = ba_edit.paint.transition(a, b, .Wipe, 2u32, 5u32)?
+    let left = wipe.get_pixel(15u32, 0u32)
+    let right = wipe.get_pixel(16u32, 0u32)
+    assert left[0] == 255u8 && left[1] == 255u8 && left[2] == 255u8
+    assert right[0] == 0u8 && right[1] == 0u8 && right[2] == 0u8
+    let bad_n: Result<ba_imaging.RgbImage, Error> = try ba_edit.paint.transition(a, b, .Dissolve, 0u32, 1u32)
+    assert bad_n.is_err()
+    let bad_i: Result<ba_imaging.RgbImage, Error> = try ba_edit.paint.transition(a, b, .Wipe, 5u32, 5u32)
+    assert bad_i.is_err()
+    let small = ect_flat(16u32, 24u32, [0u8, 0u8, 0u8])?
+    let bad_size: Result<ba_imaging.RgbImage, Error> = try ba_edit.paint.transition(a, small, .Dip, 1u32, 5u32)
+    assert bad_size.is_err()
+    assert dec[255u64] == 1.0f32
+}
+
+test "ect paint flatten composites in linear light" {
+    let data = Vec.with_capacity<u8>(16u64)
+    data.push(255u8)
+    data.push(0u8)
+    data.push(0u8)
+    data.push(255u8)
+    data.push(255u8)
+    data.push(0u8)
+    data.push(0u8)
+    data.push(0u8)
+    data.push(255u8)
+    data.push(255u8)
+    data.push(255u8)
+    data.push(128u8)
+    data.push(0u8)
+    data.push(255u8)
+    data.push(0u8)
+    data.push(255u8)
+    let rgba = ba_imaging.RgbaImage.from_raw(4u32, 1u32, move data) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("rgba failed")
+    }
+    let flat = ba_edit.paint.flatten(rgba)
+    assert flat.width == 4u32 && flat.height == 1u32
+    let p0 = flat.get_pixel(0u32, 0u32)
+    assert p0[0] == 255u8 && p0[1] == 0u8 && p0[2] == 0u8
+    let p1 = flat.get_pixel(1u32, 0u32)
+    assert p1[0] == 0u8 && p1[1] == 0u8 && p1[2] == 0u8
+    let (dec, enc) = ba_edit.paint.tables()
+    let idx = std.f32.round(dec[255u64] * (128.0f32 / 255.0f32) * 4095.0f32).to_u64()
+    let want_half = enc[idx]
+    let p2 = flat.get_pixel(2u32, 0u32)
+    assert p2[0] == want_half && p2[1] == want_half && p2[2] == want_half
+    let p3 = flat.get_pixel(3u32, 0u32)
+    assert p3[0] == 0u8 && p3[1] == 255u8 && p3[2] == 0u8
+}
+
+// ---- plate ----
+
+test "ect plate zip16 exr roundtrip through exr_io" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+    let w: u32 = 9u32
+    let h: u32 = 19u32
+    let data = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            data.push(((x * 23u32 + y * 7u32) % 256u32).to_u8())
+            data.push(((x * 5u32 + y * 31u32 + 128u32) % 256u32).to_u8())
+            data.push(((x * 11u32 + y * 13u32 + 64u32) % 256u32).to_u8())
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let img = ba_imaging.RgbImage.from_raw(w, h, move data) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("plate image failed")
+    }
+    let lut = ba_edit.plate.linear_table()
+    assert lut[0u64] == 0u16
+    assert lut[255u64] == 0x3c00u16
+    let td = std.r#test.TempDir.with_prefix("ect-plate")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let path1 = ba_edit.path_join(td.path(), "plate1.exr")
+    let path4 = ba_edit.path_join(td.path(), "plate4.exr")
+    ba_edit.plate.write_plate(path1, img, 1u64)?
+    ba_edit.plate.write_plate(path4, img, 4u64)?
+    let b1 = ect_read(path1)?
+    let b4 = ect_read(path4)?
+    assert b1.len() > 512u64
+    assert ect_bytes_eq(b1.view_of(), b4.view_of())
+    assert b1[0u64] == 0x76u8 && b1[1u64] == 0x2fu8 && b1[2u64] == 0x31u8 && b1[3u64] == 0x01u8
+    assert ba_imaging.exr_io.is_exr_bytes(b1.view_of())
+    let info = ba_imaging.exr_io.verify_exr(b1.view_of(), .Some([w, h]), { _ => {} }) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("plate verify failed")
+    }
+    assert info.display_size[0] == w && info.display_size[1] == h
+    assert info.depth == 16u8
+    assert info.alpha
+    assert info.channel_count == 4u64
+    let dec = ba_imaging.exr_io.read_exr_rgba_from_bytes(b1.view_of(), .None) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("plate decode failed")
+    }
+    assert dec.width == w && dec.height == h
+    assert dec.has_alpha
+    assert dec.pixels.len() == w.to_u64() * h.to_u64()
+    let px_i: u64 = 0u64
+    let total = w.to_u64() * h.to_u64()
+    while px_i < total {
+        let p = dec.pixels[px_i]
+        let base = px_i * 3u64
+        let r = ba_imaging.f16_to_f32(lut[img.data[base].to_u64()])
+        let g = ba_imaging.f16_to_f32(lut[img.data[base + 1u64].to_u64()])
+        let bl = ba_imaging.f16_to_f32(lut[img.data[base + 2u64].to_u64()])
+        ect_f32_near("plate r", p[0], r, 1e-6f32)?
+        ect_f32_near("plate g", p[1], g, 1e-6f32)?
+        ect_f32_near("plate b", p[2], bl, 1e-6f32)?
+        ect_f32_near("plate a", p[3], 1.0f32, 1e-6f32)?
+        px_i += 1u64
+    }
+    let srgb = dec.to_srgb_rgb8()
+    assert srgb.width == w && srgb.height == h
+    assert ect_worst(img, srgb) <= 1
+    }
+}
+
+// ---- wav ----
+
+priv fn ect_put_u32_le(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = (v & 255u32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+test "ect wav pcm16 pcm24 pcm32 float and extensible" {
+    let s16 = [0i16, 16384i16, -16384i16, 32767i16, -32768i16, 16384i16]
+    let w16 = ba_edit.wav_encode_pcm16(s16, 2u16, 48000u32)?
+    let h16 = ba_edit.wav_probe_header(w16.view_of())?
+    assert h16.sample_rate == 48000u32 && h16.channels == 2u32
+    assert h16.bits_per_sample == 16u16 && h16.bytes_per_sample == 2u16
+    assert !h16.is_float && h16.frames == 3u64
+    assert h16.data_start == 44u64 && h16.data_len == 12u64
+    assert ba_edit.read_u16_le(w16.view_of(), 20u64) == 1u16
+    let d16 = ba_edit.wav_decode(w16.view_of())?
+    assert d16.rate == 48000u32 && d16.channels == 2u32
+    ect_str("wav16 codec", d16.codec, "pcm_s16le")?
+    assert d16.pcm.len() == 6u64
+    ect_f32_near("wav16 l0", d16.pcm[0u64], 0.0f32, 1e-7f32)?
+    ect_f32_near("wav16 r0", d16.pcm[1u64], 0.5f32, 1e-7f32)?
+    ect_f32_near("wav16 l1", d16.pcm[2u64], -0.5f32, 1e-7f32)?
+    ect_f32_near("wav16 r1", d16.pcm[3u64], 32767.0f32 / 32768.0f32, 1e-7f32)?
+    ect_f32_near("wav16 l2", d16.pcm[4u64], -1.0f32, 1e-7f32)?
+    ect_f32_near("wav16 r2", d16.pcm[5u64], 0.5f32, 1e-7f32)?
+    let mono16 = ba_edit.wav_encode_pcm16([8192i16], 1u16, 44100u32)?
+    let dm16 = ba_edit.wav_decode(mono16.view_of())?
+    assert dm16.channels == 1u32 && dm16.pcm.len() == 2u64
+    ect_f32_near("wav16 mono l", dm16.pcm[0u64], 0.25f32, 1e-7f32)?
+    ect_f32_near("wav16 mono r", dm16.pcm[1u64], 0.25f32, 1e-7f32)?
+    let bad_channels: Result<Vec<u8>, Error> = try ba_edit.wav_encode_pcm16([1i16], 0u16, 48000u32)
+    assert bad_channels.is_err()
+    let bad_mult: Result<Vec<u8>, Error> = try ba_edit.wav_encode_pcm16([1i16, 2i16, 3i16], 2u16, 48000u32)
+    assert bad_mult.is_err()
+
+    let s24 = [-8388608i32, -1i32, 0i32, 1i32, 8388607i32]
+    let w24 = ba_edit.wav_encode_pcm24_extensible(s24, 1u16, 48000u32)?
+    let h24 = ba_edit.wav_probe_header(w24.view_of())?
+    assert h24.bits_per_sample == 24u16 && h24.bytes_per_sample == 3u16
+    assert !h24.is_float && h24.frames == 5u64 && h24.data_start == 68u64 && h24.data_len == 15u64
+    assert ba_edit.read_u16_le(w24.view_of(), 20u64) == 0xfffeu16
+    let d24 = ba_edit.wav_decode(w24.view_of())?
+    ect_str("wav24 codec", d24.codec, "pcm_s24le")?
+    ect_f32_near("wav24 min", d24.pcm[0u64], -1.0f32, 1e-7f32)?
+    ect_f32_near("wav24 -1", d24.pcm[2u64], -1.0f32 / 8388608.0f32, 1e-9f32)?
+    ect_f32_near("wav24 0", d24.pcm[4u64], 0.0f32, 1e-9f32)?
+    ect_f32_near("wav24 1", d24.pcm[6u64], 1.0f32 / 8388608.0f32, 1e-9f32)?
+    ect_f32_near("wav24 max", d24.pcm[8u64], 8388607.0f32 / 8388608.0f32, 1e-6f32)?
+    let bad24: Result<Vec<u8>, Error> = try ba_edit.wav_encode_pcm24_extensible([8388608i32], 1u16, 48000u32)
+    assert bad24.is_err()
+
+    let w24x = ba_edit.wav_encode_pcm24_4byte_extensible(s24, 1u16, 48000u32)?
+    let h24x = ba_edit.wav_probe_header(w24x.view_of())?
+    assert h24x.bits_per_sample == 24u16 && h24x.bytes_per_sample == 4u16
+    assert h24x.data_start == 68u64 && h24x.data_len == 20u64
+    assert ba_edit.read_u16_le(w24x.view_of(), 20u64) == 0xfffeu16
+    let d24x = ba_edit.wav_decode(w24x.view_of())?
+    ect_str("wav24x codec", d24x.codec, "pcm_s24le")?
+    ect_f32_near("wav24x min", d24x.pcm[0u64], -1.0f32, 1e-7f32)?
+    ect_f32_near("wav24x max", d24x.pcm[8u64], 8388607.0f32 / 8388608.0f32, 1e-6f32)?
+    let bad24x: Result<Vec<u8>, Error> = try ba_edit.wav_encode_pcm24_4byte_extensible([-8388609i32], 1u16, 48000u32)
+    assert bad24x.is_err()
+
+    let s32 = [0i32, 1073741824i32, -2147483648i32, 2147483647i32]
+    let w32 = ba_edit.wav_encode_pcm32(s32, 1u16, 48000u32)?
+    let h32 = ba_edit.wav_probe_header(w32.view_of())?
+    assert h32.bits_per_sample == 32u16 && h32.bytes_per_sample == 4u16 && !h32.is_float
+    assert h32.data_start == 68u64 && h32.data_len == 16u64
+    let d32 = ba_edit.wav_decode(w32.view_of())?
+    ect_str("wav32 codec", d32.codec, "pcm_s32le")?
+    ect_f32_near("wav32 0", d32.pcm[0u64], 0.0f32, 1e-7f32)?
+    ect_f32_near("wav32 half", d32.pcm[2u64], 0.5f32, 1e-7f32)?
+    ect_f32_near("wav32 min", d32.pcm[4u64], -1.0f32, 1e-7f32)?
+    ect_f32_near("wav32 max", d32.pcm[6u64], 1.0f32, 1e-6f32)?
+
+    let s32f = [0.0f32, 0.5f32, -1.25f32, 1.0f32]
+    let wf = ba_edit.wav_encode_f32(s32f, 1u16, 48000u32)?
+    let hf = ba_edit.wav_probe_header(wf.view_of())?
+    assert hf.is_float && hf.bits_per_sample == 32u16 && hf.bytes_per_sample == 4u16
+    assert hf.data_start == 68u64 && hf.data_len == 16u64
+    assert ba_edit.read_u16_le(wf.view_of(), 20u64) == 0xfffeu16
+    let df = ba_edit.wav_decode(wf.view_of())?
+    ect_str("wav32f codec", df.codec, "pcm_f32le")?
+    ect_f32_near("wav32f 0", df.pcm[0u64], 0.0f32, 1e-7f32)?
+    ect_f32_near("wavf half", df.pcm[2u64], 0.5f32, 1e-7f32)?
+    ect_f32_near("wavf -1.25", df.pcm[4u64], -1.25f32, 1e-7f32)?
+    ect_f32_near("wavf 1", df.pcm[6u64], 1.0f32, 1e-7f32)?
+
+    let w16f = ba_edit.wav_encode_pcm16_f32([0.5f32, -0.5f32], 1u16, 48000u32)?
+    let d16f = ba_edit.wav_decode(w16f.view_of())?
+    ect_f32_near("wav16f half", d16f.pcm[0u64], 0.5f32, 1e-4f32)?
+    let w24f = ba_edit.wav_encode_pcm24_extensible_f32([0.25f32, -0.25f32], 1u16, 48000u32)?
+    let d24f = ba_edit.wav_decode(w24f.view_of())?
+    ect_f32_near("wav24f quarter", d24f.pcm[0u64], 0.25f32, 1e-5f32)?
+    let bad_f16: Result<Vec<u8>, Error> = try ba_edit.wav_encode_pcm16_f32([std.f32.NAN], 1u16, 48000u32)
+    assert bad_f16.is_err()
+    let bad_f24: Result<Vec<u8>, Error> = try ba_edit.wav_encode_pcm24_extensible_f32([1.5f32], 1u16, 48000u32)
+    assert bad_f24.is_err()
+    let nan_wav = ba_edit.wav_encode_f32([std.f32.NAN, 0.0f32], 1u16, 48000u32)?
+    let nan_dec: Result<ba_edit.WavDecoded, Error> = try ba_edit.wav_decode(nan_wav.view_of())
+    assert nan_dec.is_err()
+}
+
+test "ect wav sparse support trailing chunks and rejects" {
+    assert ba_edit.wav_probe_header(ba_edit.wav_encode_pcm16([0i16], 1u16, 48000u32)?.view_of())?.frames == 1u64
+    let sparse = Vec.filled<i16>(20000u64, 0i16)
+    sparse[9000u64] = 1000i16
+    let w = ba_edit.wav_encode_pcm16(sparse.view_of(), 1u16, 48000u32)?
+    let h = ba_edit.wav_probe_header(w.view_of())?
+    assert h.frames == 20000u64
+    let d = ba_edit.wav_decode(w.view_of())?
+    assert d.support.start == 8192u64 && d.support.end == 16384u64
+    assert d.pcm.len() == 40000u64
+    ect_f32_near("sparse peak", d.pcm[18000u64], 1000.0f32 / 32768.0f32, 1e-6f32)?
+    ect_f32_near("sparse peak r", d.pcm[18001u64], 1000.0f32 / 32768.0f32, 1e-6f32)?
+    ect_f32_near("sparse zero", d.pcm[0u64], 0.0f32, 1e-7f32)?
+    ect_f32_near("sparse late zero", d.pcm[34000u64], 0.0f32, 1e-7f32)?
+
+    let zeros = Vec.filled<i16>(16384u64, 0i16)
+    let wz = ba_edit.wav_encode_pcm16(zeros.view_of(), 1u16, 48000u32)?
+    let dz = ba_edit.wav_decode(wz.view_of())?
+    assert dz.support.start == 0u64 && dz.support.end == 0u64
+    assert dz.pcm.len() == 32768u64
+    ect_f32_near("silent wav", dz.pcm[0u64], 0.0f32, 1e-7f32)?
+
+    let first = Vec.filled<i16>(9000u64, 0i16)
+    first[10u64] = 500i16
+    let wf = ba_edit.wav_encode_pcm16(first.view_of(), 1u16, 48000u32)?
+    let df = ba_edit.wav_decode(wf.view_of())?
+    assert df.support.start == 0u64 && df.support.end == 8192u64
+    ect_f32_near("sparse first", df.pcm[20u64], 500.0f32 / 32768.0f32, 1e-6f32)?
+
+    let src = ba_edit.wav_encode_pcm16([1000i16, -1000i16], 1u16, 48000u32)?
+    let chars: [u8; 4] = [0x4au8, 0x55u8, 0x4eu8, 0x4bu8]
+    let chars2: [u8; 4] = [0x4cu8, 0x49u8, 0x53u8, 0x54u8]
+    let chunked = Vec.with_capacity<u8>(src.len() + 24u64)
+    let i: u64 = 0u64
+    while i < 36u64 {
+        chunked.push(src[i])
+        i += 1u64
+    }
+    let ji: u64 = 0u64
+    while ji < 4u64 {
+        chunked.push(chars[ji])
+        ji += 1u64
+    }
+    ba_edit.push_u32_le(mut chunked, 4u32)
+    let pad: u64 = 0u64
+    while pad < 4u64 {
+        chunked.push(0x11u8)
+        pad += 1u64
+    }
+    let k: u64 = 36u64
+    while k < src.len() {
+        chunked.push(src[k])
+        k += 1u64
+    }
+    let li: u64 = 0u64
+    while li < 4u64 {
+        chunked.push(chars2[li])
+        li += 1u64
+    }
+    ba_edit.push_u32_le(mut chunked, 4u32)
+    let tail: u64 = 0u64
+    while tail < 4u64 {
+        chunked.push(0x22u8)
+        tail += 1u64
+    }
+    ect_put_u32_le(mut chunked, 4u64, (chunked.len() - 8u64).to_u32())
+    let hc = ba_edit.wav_probe_header(chunked.view_of())?
+    assert hc.frames == 2u64 && hc.data_start == 56u64
+    let dc = ba_edit.wav_decode(chunked.view_of())?
+    ect_f32_near("chunked first", dc.pcm[0u64], 1000.0f32 / 32768.0f32, 1e-6f32)?
+    ect_f32_near("chunked second", dc.pcm[2u64], -1000.0f32 / 32768.0f32, 1e-6f32)?
+
+    let hdr = ba_edit.wav_pcm24_header(10u64)?
+    assert hdr.len() == 68u64
+    let full = Vec.with_capacity<u8>(128u64)
+    full.push_bytes(hdr.view_of())
+    let z: u64 = 0u64
+    while z < 60u64 {
+        full.push(0u8)
+        z += 1u64
+    }
+    let hh = ba_edit.wav_probe_header(full.view_of())?
+    assert hh.frames == 10u64 && hh.data_len == 60u64 && hh.data_start == 68u64
+    assert hh.bits_per_sample == 24u16 && hh.bytes_per_sample == 3u16
+    assert hh.channels == 2u32 && hh.sample_rate == 48000u32
+    let hdr_over: Result<Vec<u8>, Error> = try ba_edit.wav_pcm24_header(1000000000u64)
+    assert hdr_over.is_err()
+
+    let junk: Result<ba_edit.WavHeader, Error> = try ba_edit.wav_probe_header([0u8, 1u8, 2u8, 3u8])
+    assert junk.is_err()
+    let riffonly: Result<ba_edit.WavHeader, Error> = try ba_edit.wav_probe_header([0x52u8, 0x49u8, 0x46u8, 0x46u8, 0u8, 0u8, 0u8, 0u8])
+    assert riffonly.is_err()
+    let trunc: Result<ba_edit.WavDecoded, Error> = try ba_edit.wav_decode(src.view_of()[0u64..src.len() - 1u64])
+    assert trunc.is_err()
+}
+
+
+// ---- frames ----
+
+priv fn ect_frame_image(frame: i32) -> ba_imaging.RgbImage fails { Error } {
+    let w = 8u32
+    let h = 6u32
+    let rgb = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 3u64)
+    let seed = (frame.to_i64() & 255i64).to_u8()
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            rgb.push(seed)
+            rgb.push((x * 16u32 + 4u32).to_u8())
+            rgb.push((y * 32u32 + 8u32).to_u8())
+            x += 1u32
+        }
+        y += 1u32
+    }
+    ba_imaging.RgbImage.from_raw(w, h, move rgb) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("frame image failed")
+    }
+}
+
+priv fn ect_png_frame(frame: i32) -> Vec<u8> fails { Error } {
+    let img = ect_frame_image(frame)?
+    let r: Result<Vec<u8>, ba_imaging.Error> = try ba_imaging.png_encode_raw(img.width, img.height, 8u8, .Rgb, img.data.view_of(), .Adaptive, .Default, false)
+    match r {
+        .Ok(v) => v,
+        .Err(ba_imaging.Error { .. }) => fail ba_edit.err("png frame encode failed")
+    }
+}
+
+priv fn ect_write_pngs(run: [i32], dir: str) -> () needs { std.sys.Fs } fails { Error } {
+    let i: u64 = 0u64
+    while i < run.len() {
+        let f = run[i]
+        let path = ba_edit.frames.path_for(dir, f, .Png)
+        let bytes = ect_png_frame(f)?
+        ect_write(path, bytes.view_of())?
+        i += 1u64
+    }
+}
+
+priv fn ect_write_pngs_result(run: [i32], dir: str) -> Result<(), Error> needs { std.sys.Fs } {
+    let r: Result<(), Error> = try ect_write_pngs(run, dir)
+    r
+}
+
+priv fn ect_exr_frame() -> Vec<u8> fails { Error } {
+    let w = 4u32
+    let h = 3u32
+    let px = Vec.with_capacity<[f32; 4]>(w.to_u64() * h.to_u64())
+    let i: u64 = 0u64
+    while i < w.to_u64() * h.to_u64() {
+        let fx = i.to_f32() / 12.0f32
+        px.push([fx, fx * 0.5f32, 0.25f32, 1.0f32])
+        i += 1u64
+    }
+    let opts: ba_imaging.exr_io.ExrOptions = ba_imaging.exr_io.ExrOptions {
+        depth: .Float,
+        channels: .Rgba,
+        codec: .Zip,
+        window: ba_imaging.exr_io.ExrWindow.full(w, h)
+    }
+    ba_imaging.exr_io.encode_exr_single(px.view_of(), opts) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("exr frame encode failed")
+    }
+}
+
+priv fn ect_exr_multilayer() -> Vec<u8> fails { Error } {
+    let w = 4u32
+    let h = 3u32
+    let n = w.to_u64() * h.to_u64()
+    let cr = Vec.with_capacity<f32>(n)
+    let cg = Vec.with_capacity<f32>(n)
+    let cb = Vec.with_capacity<f32>(n)
+    let ca = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let fx = i.to_f32() / n.to_f32()
+        cr.push(fx)
+        cg.push(fx * 0.5f32)
+        cb.push(0.25f32)
+        ca.push(1.0f32)
+        i += 1u64
+    }
+    let chans = Vec.with_capacity<(str, Vec<f32>)>(4u64)
+    chans.push(("R", cr))
+    chans.push(("G", cg))
+    chans.push(("B", cb))
+    chans.push(("A", ca))
+    let passes = Vec.with_capacity<ba_imaging.exr_io.ExrPass>(1u64)
+    passes.push(ba_imaging.exr_io.ExrPass { name: "beauty", channels: chans })
+    ba_imaging.exr_io.encode_exr_multilayer(
+        passes.view_of(),
+        .Half,
+        .Zip,
+        ba_imaging.exr_io.ExrWindow.full(w, h)
+    ) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("exr multilayer encode failed")
+    }
+}
+
+test "ect frames binary magic and v1 v2 keys" {
+    assert ba_edit.frames.RECEIPT_MAGIC[0u64] == 0x42u8
+    assert ba_edit.frames.MANIFEST_MAGIC[0u64] == 0x42u8
+    assert ba_edit.frames.REPORT_MAGIC[0u64] == 0x42u8
+    assert ba_edit.frames.RECEIPT_VERSION == 1u32
+    assert ba_edit.frames.MANIFEST_VERSION == 1u32
+    assert ba_edit.frames.REPORT_VERSION == 1u32
+    assert ba_edit.frames.RECEIPT_BYTES == 152u64
+    assert ba_edit.frames.RECEIPT_EXT == "bfr"
+    assert ba_edit.frames.MANIFEST_FILE == "frames.bfm"
+    assert ba_edit.frames.REPORT_FILE == "frame-report.bfrp"
+    assert ba_edit.frames.FrameFormat.parse("PNG")? == .Png
+    assert ba_edit.frames.FrameFormat.parse("OPEN_EXR")? == .OpenExr
+    assert ba_edit.frames.FrameFormat.parse("OPEN_EXR_MULTILAYER")? == .OpenExrMultilayer
+    let bad_fmt: Result<ba_edit.frames.FrameFormat, Error> = try ba_edit.frames.FrameFormat.parse("BMP")
+    assert bad_fmt.is_err()
+    assert ba_edit.frames.FrameFormat.tag(.OpenExr) == 1u8
+    let bad_tag: Result<ba_edit.frames.FrameFormat, Error> = try ba_edit.frames.FrameFormat.from_tag(9u8)
+    assert bad_tag.is_err()
+    assert ba_edit.frames.path("dir", -1i32) == ba_edit.path_join("dir", "frame_-001.png")
+    assert ba_edit.frames.path_for("dir", 12i32, .OpenExr) == ba_edit.path_join("dir", "frame_0012.exr")
+
+    let sp = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    sp.push(("scene", ba_edit.j_str("oracle")))
+    let rp = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    rp.push(("renderer", ba_edit.j_str("oracle-r")))
+    let f1 = ba_edit.frames.Frozen.new([64u32, 36u32], ba_edit.j_obj(move sp), ba_edit.j_obj(move rp))?
+    assert ba_edit.frames.Frozen.is_legacy_png(f1)
+    assert ba_edit.frames.Frozen.passes_digest(f1) is .None
+    ect_str("v1 key0", ba_edit.frames.Frozen.frame_key(f1, 0i32)?, "c47d8747df64c65ce300ec4e93dae7ab4232ed283696c6409660a9ce7abfa1fa")?
+    ect_str("v1 key12", ba_edit.frames.Frozen.frame_key(f1, 12i32)?, "34fd4481061c1cc151a3bec21e2667d00c0fe64d4418f6d287f7853708ccd94a")?
+    let j1 = ba_edit.frames.Frozen.to_json(f1)
+    assert ba_edit.j_get(j1, "file_format") is .None
+    assert ba_edit.j_get(j1, "camera") is .None
+    let f1_back = ba_edit.frames.Frozen.from_json(ba_edit.j_parse(ba_edit.j_encode(j1))?)?
+    assert ba_edit.frames.Frozen.eq(f1_back, f1)
+
+    let f2 = f1.clone().with_format(.OpenExr).with_camera(.Some("Cam")).with_passes(["beauty", "depth"])
+    assert !ba_edit.frames.Frozen.is_legacy_png(f2)
+    match ba_edit.frames.Frozen.passes_digest(f2) {
+        .Some(v) => ect_str("v2 passes digest", v, "ae7097c8ab2a723edb5e5659c2904256d216ad909f2728457c5b578c1ecadefc")?,
+        .None => assert false
+    }
+    ect_str("v2 exr key0", ba_edit.frames.Frozen.frame_key(f2, 0i32)?, "91a57d7ac39e5752a860ee6bca54b0825214f63226230acaff37c439c8b25766")?
+    ect_str("v2 exr key7", ba_edit.frames.Frozen.frame_key(f2, 7i32)?, "0b2a38bf7a4dd246a2cf4550b5f690c1d140b689688d1a42608a2d3c07f3b4ff")?
+    let f3 = f1.clone().with_format(.OpenExrMultilayer).with_passes(["beauty"])
+    ect_str("v2 ml key0", ba_edit.frames.Frozen.frame_key(f3, 0i32)?, "34179180f67c901a218f2fc2b9be8822cabd1fe4330d3ca9411fe0c44f8e2ca5")?
+    let fpass = f1.clone().with_passes(["z", "a", "z", "m"])
+    assert fpass.passes.len() == 3u64
+    assert fpass.passes[0u64] == "a" && fpass.passes[1u64] == "m" && fpass.passes[2u64] == "z"
+    let legacy_take = Vec.with_capacity<std.json.Value>(3u64)
+    legacy_take.push(ba_edit.j_str(f1.scene))
+    legacy_take.push(ba_edit.j_str(f1.renderer))
+    legacy_take.push(ba_edit.j_u32_pair(f1.size))
+    ect_str("v1 take_id", ba_edit.frames.Frozen.take_id(f1)?, ba_edit.frames.key("take:v1", ba_edit.j_arr(move legacy_take)))?
+    assert ba_edit.frames.Frozen.take_id(f2)? != ba_edit.frames.Frozen.take_id(f1)?
+    assert ba_edit.frames.Frozen.take_id(f2)? == ba_edit.frames.Frozen.take_id(f2)?
+    let mappairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    mappairs.push(("2", ba_edit.j_str("hash2")))
+    let mapped_frozen = ba_edit.frames.Frozen.from_json(ba_edit.j_parse("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[4,4],\"mapped\":{\"2\":\"hash2\"}}")?)?
+    assert ba_edit.frames.Frozen.frame_key(mapped_frozen, 2i32)? != ba_edit.frames.Frozen.frame_key(ba_edit.frames.Frozen.from_digests([4u32, 4u32], "s", "r"), 2i32)?
+    let bad_mapped: Result<ba_edit.frames.Frozen, Error> = try ba_edit.frames.Frozen.from_json(ba_edit.j_parse("{\"scene\":\"s\",\"renderer\":\"r\",\"size\":[4,4],\"mapped\":{\"01\":\"x\"}}")?)
+    assert bad_mapped.is_err()
+    assert mappairs.len() == 1u64
+
+    let bytes = ect_png_frame(7i32)?
+    let proof = ba_edit.frames.Frozen.from_digests([8u32, 6u32], "scene", "renderer")
+    let rcpt = ba_edit.frames.verify(proof, 7i32, bytes.view_of())?
+    assert rcpt.frame == 7i32
+    ect_str("png key", rcpt.key, ba_edit.frames.Frozen.frame_key(proof, 7i32)?)?
+    assert rcpt.blob == ba_edit.frames.sha256(bytes.view_of())
+    assert rcpt.bytes == bytes.len() && rcpt.depth == 8u8 && !rcpt.alpha && rcpt.format == .Png
+    let img = ect_frame_image(7i32)?
+    let hp = std.bytes.Bytes.with_capacity(128u64)
+    hp.push_str("pixels:v1")
+    hp.push_u32_be(8u32)
+    hp.push_u32_be(6u32)
+    hp.push_byte(8u8)
+    hp.push_byte(2u8)
+    hp.push_bytes(img.data.view_of())
+    assert rcpt.pixels == ba_edit.frames.sha256(hp.view_of())
+    let want_stats = ba_imaging.compute_image_stats_from_rgb8(img) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("stats failed")
+    }
+    assert ba_imaging.ImageStats.eq(rcpt.stats, want_stats)
+
+    let rb = ba_edit.frames.encode_receipt(rcpt)?
+    assert rb.len() == 152u64
+    assert rb[0u64] == 0x42u8 && rb[1u64] == 0x41u8 && rb[2u64] == 0x46u8 && rb[3u64] == 0x52u8
+    assert ba_edit.read_u32_le(rb.view_of(), 8u64) == 1u32
+    let rcpt_back = ba_edit.frames.decode_receipt(rb.view_of())?
+    assert ba_edit.frames.Receipt.eq(rcpt_back, rcpt)
+    assert ba_edit.frames.bin_encode_receipt(rcpt)? == rb
+    let bad_rb = Vec.with_capacity<u8>(rb.len())
+    bad_rb.push_bytes(rb.view_of())
+    bad_rb[0u64] = 0x00u8
+    let bad_dec: Result<ba_edit.frames.Receipt, Error> = try ba_edit.frames.decode_receipt(bad_rb.view_of())
+    assert bad_dec.is_err()
+    let changed_rcpt = rcpt.clone()
+    changed_rcpt.blob = "not-hex"
+    let bad_rcpt: Result<Vec<u8>, Error> = try ba_edit.frames.encode_receipt(changed_rcpt)
+    assert bad_rcpt.is_err()
+
+    let frames_vec = Vec.with_capacity<ba_edit.frames.Receipt>(1u64)
+    frames_vec.push(rcpt.clone())
+    let manifest = ba_edit.frames.Manifest { frozen: proof, frames: frames_vec }
+    let mb = ba_edit.frames.encode_manifest(manifest)?
+    assert mb[0u64] == 0x42u8 && mb[1u64] == 0x41u8 && mb[2u64] == 0x46u8 && mb[3u64] == 0x4du8
+    assert ba_edit.read_u32_le(mb.view_of(), 8u64) == 1u32
+    let mdec = ba_edit.frames.decode_manifest(mb.view_of())?
+    assert ba_edit.frames.Manifest.eq(mdec, manifest)
+    assert ba_edit.frames.bin_encode_manifest(manifest)? == mb
+    let bad_mb = Vec.with_capacity<u8>(mb.len())
+    bad_mb.push_bytes(mb.view_of())
+    bad_mb[0u64] = 0x00u8
+    let bad_mdec: Result<ba_edit.frames.Manifest, Error> = try ba_edit.frames.decode_manifest(bad_mb.view_of())
+    assert bad_mdec.is_err()
+
+    let runs_v = Vec.with_capacity<[i32; 3]>(1u64)
+    runs_v.push([1i32, 3i32, 1i32])
+    let report = ba_edit.frames.Report {
+        requested: 5u64,
+        hit_verified: 2u64,
+        rematerialized: 1u64,
+        rendered: 3u64,
+        rejected: 4u64,
+        runs: runs_v
+    }
+    let rpb = ba_edit.frames.encode_report(report)?
+    assert rpb.len() == 68u64
+    assert rpb[0u64] == 0x42u8 && rpb[1u64] == 0x41u8 && rpb[2u64] == 0x46u8 && rpb[3u64] == 0x50u8
+    assert ba_edit.read_u32_le(rpb.view_of(), 8u64) == 1u32
+    let rdec = ba_edit.frames.decode_report(rpb.view_of())?
+    assert ba_edit.frames.Report.eq(rdec, report)
+    assert ba_edit.frames.bin_encode_report(report)? == rpb
+    let bad_rpb = Vec.with_capacity<u8>(rpb.len())
+    bad_rpb.push_bytes(rpb.view_of())
+    bad_rpb[0u64] = 0x00u8
+    let bad_rdec: Result<ba_edit.frames.Report, Error> = try ba_edit.frames.decode_report(bad_rpb.view_of())
+    assert bad_rdec.is_err()
+}
+
+test "ect frames png and exr verify" {
+    let png = ect_png_frame(3i32)?
+    let proof = ba_edit.frames.Frozen.from_digests([8u32, 6u32], "scene", "renderer")
+    let r = ba_edit.frames.verify(proof, 3i32, png.view_of())?
+    assert r.frame == 3i32 && r.format == .Png
+    assert r.key == ba_edit.frames.Frozen.frame_key(proof, 3i32)?
+    assert r.blob == ba_edit.frames.sha256(png.view_of())
+    let wrong_size_proof = ba_edit.frames.Frozen.from_digests([8u32, 7u32], "scene", "renderer")
+    let bad_size: Result<ba_edit.frames.Receipt, Error> = try ba_edit.frames.verify(wrong_size_proof, 3i32, png.view_of())
+    assert bad_size.is_err()
+    let bad_trunc: Result<ba_edit.frames.Receipt, Error> = try ba_edit.frames.verify(proof, 3i32, png.view_of()[0u64..png.len() - 5u64])
+    assert bad_trunc.is_err()
+    let junk = std.bytes.of_str("not a png")
+    let bad_junk: Result<ba_edit.frames.Receipt, Error> = try ba_edit.frames.verify(proof, 3i32, junk.view_of())
+    assert bad_junk.is_err()
+
+    let exr = ect_exr_frame()?
+    let eproof = ba_edit.frames.Frozen.from_digests([4u32, 3u32], "scene", "renderer").with_format(.OpenExr)
+    let er = ba_edit.frames.verify(eproof, 5i32, exr.view_of())?
+    assert er.frame == 5i32 && er.format == .OpenExr
+    assert er.depth == 32u8 && er.alpha
+    assert er.blob == ba_edit.frames.sha256(exr.view_of())
+    assert er.bytes == exr.len()
+    assert er.key == ba_edit.frames.Frozen.frame_key(eproof, 5i32)?
+    let edom = std.bytes.of_str("pixels:exr:v1")
+    let evres = ba_imaging.exr_io.verify_exr_sha256(exr.view_of(), .Some([4u32, 3u32]), edom.view_of()) catch {
+        ba_imaging.Error { .. } => fail ba_edit.err("exr verify failed")
+    }
+    assert er.pixels == evres.1
+    assert ba_imaging.ImageStats.eq(er.stats, evres.0.stats)
+    let er_rt = ba_edit.frames.decode_receipt(ba_edit.frames.encode_receipt(er)?.view_of())?
+    assert ba_edit.frames.Receipt.eq(er_rt, er)
+    let bad_eproof = ba_edit.frames.Frozen.from_digests([5u32, 3u32], "scene", "renderer").with_format(.OpenExr)
+    let bad_esize: Result<ba_edit.frames.Receipt, Error> = try ba_edit.frames.verify(bad_eproof, 5i32, exr.view_of())
+    assert bad_esize.is_err()
+    let bad_etrunc: Result<ba_edit.frames.Receipt, Error> = try ba_edit.frames.verify(eproof, 5i32, exr.view_of()[0u64..exr.len() - 4u64])
+    assert bad_etrunc.is_err()
+
+    let exrml = ect_exr_multilayer()?
+    let mlproof = ba_edit.frames.Frozen.from_digests([4u32, 3u32], "scene", "renderer").with_format(.OpenExrMultilayer)
+    let mlr = ba_edit.frames.verify(mlproof, 5i32, exrml.view_of())?
+    assert mlr.frame == 5i32 && mlr.format == .OpenExrMultilayer
+    assert mlr.depth == 16u8 && mlr.alpha
+    assert mlr.blob == ba_edit.frames.sha256(exrml.view_of())
+    let ml_rt = ba_edit.frames.decode_receipt(ba_edit.frames.encode_receipt(mlr)?.view_of())?
+    assert ba_edit.frames.Receipt.eq(ml_rt, mlr)
+    let bad_ml: Result<ba_edit.frames.Receipt, Error> = try ba_edit.frames.verify(mlproof, 5i32, exr.view_of())
+    assert bad_ml.is_err()
+}
+
+test "ect frames versions" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        let td = std.r#test.TempDir.with_prefix("ect-vers")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+
+        let v0 = ba_edit.frames.Versions.new()
+        assert !ba_edit.frames.Versions.has_previous(v0)
+        assert ba_edit.frames.Versions.snapshot(v0).len() == 0u64
+        let r0 = ba_edit.frames.Versions.restore(ba_edit.frames.Versions.snapshot(v0).view_of())?
+        assert !ba_edit.frames.Versions.has_previous(r0)
+        let bad1 = Vec.filled<u8>(1u64, 0u8)
+        let br1: Result<ba_edit.frames.Versions, Error> = try ba_edit.frames.Versions.restore(bad1.view_of())
+        assert br1.is_err()
+        let bad33 = Vec.filled<u8>(33u64, 0u8)
+        let br33: Result<ba_edit.frames.Versions, Error> = try ba_edit.frames.Versions.restore(bad33.view_of())
+        assert br33.is_err()
+
+        let path = ba_edit.path_join(base, "frame.dat")
+        let orig = std.bytes.of_str("original")
+        ba_edit.frames.atomic(path, orig.view_of())?
+        let expected = ba_edit.frames.file_hash(path)?
+        let v1 = ba_edit.frames.Versions.new()
+        let res1: Result<(), Error> = try v1.verify(path, expected, { => Result.Err(ba_edit.err("bad bytes")) })
+        assert res1.is_err()
+        assert ba_edit.frames.Versions.snapshot(v1).len() == 0u64
+        v1.verify(path, expected, { => Result.Ok(()) })?
+        let snap = ba_edit.frames.Versions.snapshot(v1)
+        assert snap.len() == 32u64
+        let warm = ba_edit.frames.Versions.restore(snap.view_of())?
+        assert ba_edit.frames.Versions.has_previous(warm)
+        assert ba_edit.frames.Versions.unchanged(warm, path, expected)
+        assert !ba_edit.frames.Versions.unchanged(v1, path, expected)
+        assert !ba_edit.frames.Versions.unchanged(warm, path, "0000000000000000000000000000000000000000000000000000000000000000")
+        let modified = std.bytes.of_str("modified data")
+        ba_edit.frames.atomic(path, modified.view_of())?
+        assert !ba_edit.frames.Versions.unchanged(warm, path, expected)
+
+        let pub_path = ba_edit.path_join(base, "pub.bin")
+        let pub_data = std.bytes.of_str("published")
+        ba_edit.frames.atomic(pub_path, pub_data.view_of())?
+        let pub_hash = ba_edit.frames.file_hash(pub_path)?
+        let vp = ba_edit.frames.Versions.new()
+        vp.published(pub_path, pub_path, pub_hash)
+        let psnap = ba_edit.frames.Versions.snapshot(vp)
+        assert psnap.len() == 32u64
+        let pprev = ba_edit.frames.Versions.restore(psnap.view_of())?
+        assert ba_edit.frames.Versions.has_previous(pprev)
+        assert ba_edit.frames.Versions.unchanged(pprev, pub_path, pub_hash)
+
+        let src = ba_edit.path_join(base, "src.bin")
+        let hello = std.bytes.of_str("hello world")
+        ba_edit.frames.atomic(src, hello.view_of())?
+        let src_hash = ba_edit.frames.file_hash(src)?
+        let stage_a = ba_edit.path_join(base, "stage-a.bin")
+        let vc = ba_edit.frames.Versions.new()
+        let copied0 = vc.copy_checked(src, stage_a, src_hash)?
+        assert !copied0
+        assert ect_bytes_eq(ect_read(stage_a)?.view_of(), hello.view_of())
+        let vsrc = ba_edit.frames.Versions.new()
+        vsrc.verify(src, src_hash, { => Result.Ok(()) })?
+        let prev_src = ba_edit.frames.Versions.restore(ba_edit.frames.Versions.snapshot(vsrc).view_of())?
+        assert ba_edit.frames.Versions.has_previous(prev_src)
+        let stage_b = ba_edit.path_join(base, "stage-b.bin")
+        let copied1 = prev_src.copy_checked(src, stage_b, src_hash)?
+        assert copied1
+        assert ect_bytes_eq(ect_read(stage_b)?.view_of(), hello.view_of())
+        let newer = std.bytes.of_str("new content!")
+        ba_edit.frames.atomic(src, newer.view_of())?
+        let stage_c = ba_edit.path_join(base, "stage-c.bin")
+        let copied2 = prev_src.copy_checked(src, stage_c, src_hash)?
+        assert !copied2
+        assert ect_bytes_eq(ect_read(stage_c)?.view_of(), newer.view_of())
+        let missing = ba_edit.path_join(base, "missing.bin")
+        let stage_d = ba_edit.path_join(base, "stage-d.bin")
+        let copy_missing: Result<bool, Error> = try prev_src.copy_checked(missing, stage_d, src_hash)
+        assert copy_missing.is_err()
+    }
+}
+
+test "ect frames store resolve blob and pin" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        let td = std.r#test.TempDir.with_prefix("ect-store")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let store_root = ba_edit.path_join(base, "store")
+        let out = ba_edit.path_join(base, "delivery")
+        let store = ba_edit.frames.Store.new(store_root)
+        let proof = ba_edit.frames.Frozen.from_digests([8u32, 6u32], "toy", "CPU")
+        let frames_arr: [i32; 3] = [1i32, 2i32, 3i32]
+
+        let empty_fr = Vec.new<i32>()
+        let r_empty: Result<(ba_edit.frames.Manifest, ba_edit.frames.Report), Error> = try store.resolve(proof, empty_fr.view_of(), 1i32, 2u64, .None, { _r, _d => Result.Ok(()) })
+        assert r_empty.is_err()
+        let unordered_arr: [i32; 2] = [2i32, 1i32]
+        let r_unordered: Result<(ba_edit.frames.Manifest, ba_edit.frames.Report), Error> = try store.resolve(proof, unordered_arr, 1i32, 2u64, .None, { _r, _d => Result.Ok(()) })
+        assert r_unordered.is_err()
+        let r_step0: Result<(ba_edit.frames.Manifest, ba_edit.frames.Report), Error> = try store.resolve(proof, frames_arr, 0i32, 2u64, .None, { _r, _d => Result.Ok(()) })
+        assert r_step0.is_err()
+        let r_chunk0: Result<(ba_edit.frames.Manifest, ba_edit.frames.Report), Error> = try store.resolve(proof, frames_arr, 1i32, 0u64, .None, { _r, _d => Result.Ok(()) })
+        assert r_chunk0.is_err()
+
+        let (m0, r0) = store.resolve(
+            proof,
+            frames_arr,
+            1i32,
+            2u64,
+            .Some(out.clone()),
+            { run, dir => ect_write_pngs_result(run, dir) }
+        )?
+        assert r0.requested == 3u64 && r0.hit_verified == 0u64
+        assert r0.rematerialized == 0u64 && r0.rendered == 3u64 && r0.rejected == 0u64
+        assert r0.runs.len() == 2u64
+        assert r0.runs[0u64][0u64] == 1i32 && r0.runs[0u64][1u64] == 2i32 && r0.runs[0u64][2u64] == 1i32
+        assert r0.runs[1u64][0u64] == 3i32 && r0.runs[1u64][1u64] == 3i32 && r0.runs[1u64][2u64] == 1i32
+        assert m0.frames.len() == 3u64
+        assert m0.frames[0u64].frame == 1i32 && m0.frames[1u64].frame == 2i32 && m0.frames[2u64].frame == 3i32
+        assert ba_edit.frames.Frozen.eq(m0.frozen, proof)
+        assert ect_exists(ba_edit.path_join(out, "frames.json"))
+        assert ect_exists(ba_edit.path_join(out, "frame-report.json"))
+        assert !ect_exists(ba_edit.path_join(out, ba_edit.frames.MANIFEST_FILE))
+        assert !ect_exists(ba_edit.path_join(out, ba_edit.frames.REPORT_FILE))
+
+        let (m1, r1) = store.resolve(
+            proof,
+            frames_arr,
+            1i32,
+            2u64,
+            .None,
+            { _run, _dir => Result.Err(ba_edit.err("unexpected render")) }
+        )?
+        assert r1.hit_verified == 3u64 && r1.rendered == 0u64 && r1.rejected == 0u64
+        assert ba_edit.frames.Manifest.eq(m1, m0)
+
+        let first = m0.frames[0u64].clone()
+        let blob_path = store.blob(first)?
+        assert std.text.ends_with(blob_path, ".png")
+        let bad_receipt = ba_edit.frames.Receipt {
+            frame: first.frame,
+            key: first.key.clone(),
+            blob: "not-a-hex-blob",
+            pixels: first.pixels.clone(),
+            bytes: first.bytes,
+            depth: first.depth,
+            alpha: first.alpha,
+            format: first.format,
+            stats: first.stats
+        }
+        let bad_blob: Result<str, Error> = try store.blob(bad_receipt)
+        assert bad_blob.is_err()
+
+        let lk = store.pin()?
+        assert lk.handle != 0u64
+        let maint_path = ba_edit.path_join(ba_edit.path_join(base, "store"), ".ba-maintenance")
+        let other = ba_edit.os_try_lock_exclusive(maint_path, true)?
+        assert other is .None
+        ba_edit.os_lock_release(mut lk)
+    }
+}
+
+// ---- evidence ----
+
+priv fn ect_solid_img(frame: u32) -> Result<ba_imaging.RgbImage, Error> {
+    let r: Result<ba_imaging.RgbImage, ba_imaging.Error> = try ba_imaging.RgbImage.from_pixel(8u32, 8u32, [(frame % 256u32).to_u8(), 0u8, 0u8])
+    match r {
+        .Ok(img) => Result.Ok(img),
+        .Err(e) => Result.Err(ba_edit.img_err(e))
+    }
+}
+
+test "ect evidence sheets show frames at cuts" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        assert ba_edit.evidence.CONTACT_FRAMES == 16u64
+        let td = std.r#test.TempDir.with_prefix("ect-ev-sheets")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let ev = ba_edit.evidence.sheets(dir, 20u32, [0u32, 10u32, 19u32], [10u32], { frame => ect_solid_img(frame) })?
+        assert ev.frames == 20u32
+        assert ev.contact.frames.len() == 16u64
+        assert ev.seams.len() == 3u64
+        assert ev.beats.len() == 1u64
+        let s0 = ev.seams[0u64].frames
+        assert s0.len() == 3u64 && s0[0u64] == 0u32 && s0[1u64] == 1u32 && s0[2u64] == 2u32
+        let s1 = ev.seams[1u64].frames
+        assert s1.len() == 5u64 && s1[0u64] == 8u32 && s1[1u64] == 9u32 && s1[2u64] == 10u32 && s1[3u64] == 11u32 && s1[4u64] == 12u32
+        let s2 = ev.seams[2u64].frames
+        assert s2.len() == 3u64 && s2[0u64] == 17u32 && s2[1u64] == 18u32 && s2[2u64] == 19u32
+        let b0 = ev.beats[0u64].frames
+        assert b0.len() == 3u64 && b0[0u64] == 9u32 && b0[1u64] == 10u32 && b0[2u64] == 11u32
+        let png_path = ba_edit.path_join(dir, ev.seams[1u64].file)
+        let png_bytes = ect_read(png_path)?
+        let decoded = ba_imaging.png_decode_rgba8(png_bytes.view_of()) catch {
+            ba_imaging.Error { .. } => fail ba_edit.err("sheet png decode failed")
+        }
+        let x = 2u64 + 2u64 * (320u64 + 2u64) + 160u64
+        let y = 11u64 * 2u64 + 2u64 + 11u64 * 2u64 + 90u64
+        let idx = (y * decoded.header.width.to_u64() + x) * 4u64
+        assert decoded.rgba8[idx] == 10u8
+        assert decoded.rgba8[idx + 1u64] == 0u8
+        assert decoded.rgba8[idx + 2u64] == 0u8
+        let bad_frame: Result<ba_edit.evidence.Sheets, Error> = try ba_edit.evidence.sheets(dir, 10u32, [10u32], [], { frame => ect_solid_img(frame) })
+        assert bad_frame.is_err()
+        let zero_frames: Result<ba_edit.evidence.Sheets, Error> = try ba_edit.evidence.sheets(dir, 0u32, [], [], { frame => ect_solid_img(frame) })
+        assert zero_frames.is_err()
+        assert ba_edit.evidence.sampled(20u32).len() == 16u64
+        assert ba_edit.evidence.sampled(5u32).len() == 5u64
+        let sm = ba_edit.evidence.seam(0u32, 20u32)
+        assert sm.len() == 3u64 && sm[0u64] == 0u32 && sm[2u64] == 2u32
+        let bf = ba_edit.evidence.beat_frames(19u32, 20u32)
+        assert bf.len() == 2u64 && bf[0u64] == 18u32 && bf[1u64] == 19u32
+    }
+}
+
+test "ect evidence peaks keep channels and reduce" {
+    let pcm = Vec.with_capacity<f32>(2048u64)
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        pcm.push(0.5f32)
+        pcm.push(-0.25f32)
+        i += 1u64
+    }
+    let levels = ba_edit.evidence.peaks(pcm.view_of())?
+    assert levels.len() == 3u64
+    assert levels[0u64].samples_per_bin == 256u32 && levels[0u64].bins == 4u32
+    assert levels[1u64].samples_per_bin == 512u32 && levels[1u64].bins == 2u32
+    assert levels[2u64].samples_per_bin == 1024u32 && levels[2u64].bins == 1u32
+    let l2 = levels[2u64].channels[0u64][0u64]
+    ect_f32_near("peak l min", l2[0u64], 0.5f32, 1e-6f32)?
+    ect_f32_near("peak l max", l2[1u64], 0.5f32, 1e-6f32)?
+    ect_f32_near("peak l rms", l2[2u64], 0.5f32, 1e-6f32)?
+    let r2 = levels[2u64].channels[1u64][0u64]
+    ect_f32_near("peak r min", r2[0u64], -0.25f32, 1e-6f32)?
+    ect_f32_near("peak r max", r2[1u64], -0.25f32, 1e-6f32)?
+    ect_f32_near("peak r rms", r2[2u64], 0.25f32, 1e-6f32)?
+
+    let pcm2 = Vec.with_capacity<f32>(8192u64)
+    let f: u64 = 0u64
+    while f < 4096u64 {
+        let v = if f < 2048u64 { 1.0f32 } else { -1.0f32 }
+        pcm2.push(v)
+        pcm2.push(v)
+        f += 1u64
+    }
+    let levels2 = ba_edit.evidence.peaks(pcm2.view_of())?
+    let top = levels2[levels2.len() - 1u64].clone()
+    assert top.bins == 1u32
+    let t0 = top.channels[0u64][0u64]
+    ect_f32_near("peak top min", t0[0u64], -1.0f32, 1e-6f32)?
+    ect_f32_near("peak top max", t0[1u64], 1.0f32, 1e-6f32)?
+    ect_f32_near("peak top rms", t0[2u64], 1.0f32, 1e-6f32)?
+
+    let one = Vec.with_capacity<f32>(1u64)
+    one.push(0.0f32)
+    let odd: Result<Vec<ba_edit.evidence.PeakLevel>, Error> = try ba_edit.evidence.peaks(one.view_of())
+    assert odd.is_err()
+    let nan_pcm = Vec.with_capacity<f32>(2u64)
+    nan_pcm.push(std.f32.NAN)
+    nan_pcm.push(0.0f32)
+    let nan_res: Result<Vec<ba_edit.evidence.PeakLevel>, Error> = try ba_edit.evidence.peaks(nan_pcm.view_of())
+    assert nan_res.is_err()
+    let empty_pcm = Vec.new<f32>()
+    let empty_res = ba_edit.evidence.peaks(empty_pcm.view_of())?
+    assert empty_res.is_empty()
+}
+
+test "ect evidence atlas pages carry frames" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        assert ba_edit.evidence.ATLAS_TILE.0 == 160u32
+        let td = std.r#test.TempDir.with_prefix("ect-ev-atlas")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let pages = ba_edit.evidence.atlas(dir, 100u32, 7u32, { frame => ect_solid_img(frame) })?
+        assert pages.len() == 1u64
+        let page = pages[0u64].clone()
+        assert page.width == page.tile[0u64] * page.cols
+        assert page.height == page.tile[1u64] * page.rows
+        assert page.frames.len() == 15u64
+        assert page.frames[0u64] == 0u32 && page.frames[14u64] == 98u32
+        assert page.tile[0u64] == 160u32 && page.tile[1u64] == 90u32
+        assert page.cols == 6u32 && page.rows == 3u32 && page.step == 7u32
+        assert page.blake3.len() == 64u64 && ba_edit.is_lower_hex64(page.blake3)
+        let bytes = ect_read(ba_edit.path_join(dir, page.file))?
+        assert page.blake3 == ba_edit.blake3_hex(bytes.view_of())
+        let decoded = ba_imaging.png_decode_rgba8(bytes.view_of()) catch {
+            ba_imaging.Error { .. } => fail ba_edit.err("atlas png decode failed")
+        }
+        assert decoded.header.width == page.width && decoded.header.height == page.height
+        let single = ba_edit.evidence.atlas(dir, 5u32, 9u32, { frame => ect_solid_img(frame) })?
+        assert single.len() == 1u64
+        assert single[0u64].frames.len() == 1u64 && single[0u64].frames[0u64] == 0u32
+        let bad_step: Result<Vec<ba_edit.evidence.ThumbPage>, Error> = try ba_edit.evidence.atlas(dir, 10u32, 0u32, { frame => ect_solid_img(frame) })
+        assert bad_step.is_err()
+        let bad_frames: Result<Vec<ba_edit.evidence.ThumbPage>, Error> = try ba_edit.evidence.atlas(dir, 0u32, 2u32, { frame => ect_solid_img(frame) })
+        assert bad_frames.is_err()
+    }
+}
+
+// ---- os ----
+
+test "ect os files atomic noclobber hardlink locks" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        let td = std.r#test.TempDir.with_prefix("ect-os-files")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+
+        let atomic_path = ba_edit.path_join(base, "atomic.bin")
+        let d1 = std.bytes.of_str("hello")
+        let d2 = std.bytes.of_str("world!!")
+        ba_edit.os_atomic_write(atomic_path, d1.view_of(), true)?
+        assert ect_bytes_eq(ect_read(atomic_path)?.view_of(), d1.view_of())
+        ba_edit.os_atomic_write(atomic_path, d2.view_of(), true)?
+        assert ect_bytes_eq(ect_read(atomic_path)?.view_of(), d2.view_of())
+        ba_edit.os_fsync_file(atomic_path)?
+        ba_edit.os_sync_dir(base)?
+        let st = ba_edit.os_stat(atomic_path)?
+        assert st.is_file && st.len == d2.len()
+        ect_str("os sha", ba_edit.os_file_sha256(atomic_path)?, ba_edit.sha256_hex(d2.view_of()))?
+        let canon = ba_edit.os_canonicalize(atomic_path)?
+        ect_str("os canonicalize", ba_edit.os_canonicalize(canon)?, canon)?
+
+        let nc_path = ba_edit.path_join(base, "nc.bin")
+        assert ba_edit.os_persist_noclobber(nc_path, d1.view_of(), true)?
+        assert !ba_edit.os_persist_noclobber(nc_path, d2.view_of(), true)?
+        assert ect_bytes_eq(ect_read(nc_path)?.view_of(), d1.view_of())
+        let cn_path = ba_edit.path_join(base, "cn.bin")
+        assert ba_edit.os_create_new(cn_path, d1.view_of())?
+        assert !ba_edit.os_create_new(cn_path, d2.view_of())?
+        assert ect_bytes_eq(ect_read(cn_path)?.view_of(), d1.view_of())
+
+        let src = ba_edit.path_join(base, "src.bin")
+        let dst = ba_edit.path_join(base, "dst.bin")
+        ba_edit.os_atomic_write(src, d1.view_of(), false)?
+        assert ba_edit.os_hard_link(src, dst)?
+        assert !ba_edit.os_hard_link(src, dst)?
+        assert ect_bytes_eq(ect_read(dst)?.view_of(), d1.view_of())
+        let st_src = ba_edit.os_stat(src)?
+        let st_dst = ba_edit.os_stat(dst)?
+        assert st_src.dev == st_dst.dev && st_src.ino == st_dst.ino && st_src.ino_hi == st_dst.ino_hi
+        ba_edit.os_write_at(dst, 0u64, std.bytes.of_str("J").view_of())?
+        assert ect_read(src)?[0u64] == 0x4au8
+        assert ba_edit.os_remove_if_same_inode(dst, st_dst.dev, st_dst.ino, st_dst.ino_hi)?
+        assert !ect_exists(dst)
+
+        let rw = ba_edit.path_join(base, "rw.bin")
+        ba_edit.os_atomic_write(rw, std.bytes.of_str("abcdef").view_of(), false)?
+        ba_edit.os_write_at(rw, 2u64, std.bytes.of_str("ZZ").view_of())?
+        assert ect_bytes_eq(ect_read(rw)?.view_of(), std.bytes.of_str("abZZef").view_of())
+        ba_edit.os_set_file_len(rw, 4u64)?
+        assert ect_bytes_eq(ect_read(rw)?.view_of(), std.bytes.of_str("abZZ").view_of())
+        let ranged = ba_edit.os_file_read_range(rw, 1u64, 2u64)?
+        assert ect_bytes_eq(ranged.view_of(), std.bytes.of_str("bZ").view_of())
+        let cp = ba_edit.path_join(base, "cp.bin")
+        assert ba_edit.os_copy_file_noclobber(rw, cp)?
+        assert !ba_edit.os_copy_file_noclobber(rw, cp)?
+        assert ect_bytes_eq(ect_read(cp)?.view_of(), std.bytes.of_str("abZZ").view_of())
+        assert ba_edit.os_remove_file_if_exists(cp)?
+        assert !ba_edit.os_remove_file_if_exists(cp)?
+
+        let ra = ba_edit.path_join(base, "ra.bin")
+        let rb = ba_edit.path_join(base, "rb.bin")
+        let rc = ba_edit.path_join(base, "rc.bin")
+        ba_edit.os_atomic_write(ra, std.bytes.of_str("A").view_of(), false)?
+        ba_edit.os_atomic_write(rb, std.bytes.of_str("B").view_of(), false)?
+        assert !ba_edit.os_rename_noreplace(ra, rb)?
+        assert ba_edit.os_rename_noreplace(ra, rc)?
+        assert ect_bytes_eq(ect_read(rc)?.view_of(), std.bytes.of_str("A").view_of())
+        ba_edit.os_rename_replace(rc, rb)?
+        assert ect_bytes_eq(ect_read(rb)?.view_of(), std.bytes.of_str("A").view_of())
+
+        let lock_path = ba_edit.path_join(base, "lock.file")
+        let lk = ba_edit.os_lock_exclusive(lock_path, true)?
+        assert lk.handle != 0u64
+        let try2 = ba_edit.os_try_lock_exclusive(lock_path, true)?
+        assert try2 is .None
+        let try_sh = ba_edit.os_try_lock_shared(lock_path)?
+        assert try_sh is .None
+        let lock_id = ba_edit.os_lock_file_id(lk)?
+        assert lock_id.is_file && lock_id.len == 0u64
+        ba_edit.os_lock_release(mut lk)
+        let lk2 = ba_edit.os_try_lock_exclusive(lock_path, true)?
+        match lk2 {
+            .Some(v) => ba_edit.os_lock_release(mut v),
+            .None => assert false
+        }
+        let sh = ba_edit.os_lock_shared(lock_path)?
+        let sh2 = ba_edit.os_try_lock_shared(lock_path)?
+        match sh2 {
+            .Some(v) => ba_edit.os_lock_release(mut v),
+            .None => assert false
+        }
+        let ex_during_sh = ba_edit.os_try_lock_exclusive(lock_path, true)?
+        assert ex_during_sh is .None
+        ba_edit.os_lock_release(mut sh)
+        let ex_after = ba_edit.os_try_lock_exclusive(lock_path, true)?
+        match ex_after {
+            .Some(v) => ba_edit.os_lock_release(mut v),
+            .None => assert false
+        }
+    }
+}
+
+test "ect os scoped symlink pid hostname random mtime" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        let td = std.r#test.TempDir.with_prefix("ect-os-misc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let root_raw = ba_edit.path_join(base, "root")
+        ba_edit.os_create_dir_all(root_raw)?
+        let root = ba_edit.os_canonicalize(root_raw)?
+        let sub = ba_edit.path_join(root, "sub")
+        ba_edit.os_create_dir_all(sub)?
+        let ok_path = ba_edit.path_join(sub, "ok.txt")
+        let scoped_data = std.bytes.of_str("hello scoped")
+        ba_edit.os_atomic_write(ok_path, scoped_data.view_of(), true)?
+        let parts = Vec.with_capacity<str>(2u64)
+        parts.push("sub")
+        parts.push("ok.txt")
+        let got = ba_edit.os_read_scoped(root, parts.view_of(), 100u64)?
+        assert ect_bytes_eq(got.view_of(), scoped_data.view_of())
+        let too_big: Result<Vec<u8>, Error> = try ba_edit.os_read_scoped(root, parts.view_of(), 3u64)
+        assert too_big.is_err()
+        let trav = Vec.with_capacity<str>(2u64)
+        trav.push("..")
+        trav.push("escape.txt")
+        let trav_res: Result<Vec<u8>, Error> = try ba_edit.os_read_scoped(root, trav.view_of(), 100u64)
+        assert trav_res.is_err()
+        let missing = Vec.with_capacity<str>(1u64)
+        missing.push("missing.txt")
+        let miss_res: Result<Vec<u8>, Error> = try ba_edit.os_read_scoped(root, missing.view_of(), 100u64)
+        assert miss_res.is_err()
+
+        if ba_edit.os_is_unix() {
+            let outside = ba_edit.path_join(base, "outside")
+            ba_edit.os_create_dir_all(outside)?
+            let secret = ba_edit.path_join(outside, "secret.txt")
+            ba_edit.os_atomic_write(secret, std.bytes.of_str("secret").view_of(), true)?
+            let link_file = ba_edit.path_join(root, "link.txt")
+            ba_edit.os_symlink(secret, link_file)?
+            assert ba_edit.os_is_reparse_or_symlink(link_file)?
+            let link_parts = Vec.with_capacity<str>(1u64)
+            link_parts.push("link.txt")
+            let sym_res: Result<Vec<u8>, Error> = try ba_edit.os_read_scoped(root, link_parts.view_of(), 100u64)
+            assert sym_res.is_err()
+            let link_dir = ba_edit.path_join(root, "linkdir")
+            ba_edit.os_symlink(outside, link_dir)?
+            let dir_parts = Vec.with_capacity<str>(2u64)
+            dir_parts.push("linkdir")
+            dir_parts.push("secret.txt")
+            let dir_res: Result<Vec<u8>, Error> = try ba_edit.os_read_scoped(root, dir_parts.view_of(), 100u64)
+            assert dir_res.is_err()
+            let lst = ba_edit.os_lstat(link_file)?
+            assert lst.is_symlink && !lst.is_file
+            let st = ba_edit.os_stat(link_file)?
+            assert st.is_file
+        }
+
+        let pid = ba_edit.os_pid()
+        assert pid > 0u32 && ba_edit.os_pid_alive(pid)
+        let host = ba_edit.os_hostname()
+        assert host.len() > 0u64
+        assert ba_edit.os_name().len() > 0u64
+        assert ba_edit.os_arch().len() > 0u64
+        assert ba_edit.os_is_unix() == (ba_edit.os_name() != "windows")
+        let r0 = ba_edit.os_random_bytes(0u64)?
+        assert r0.is_empty()
+        let r1 = ba_edit.os_random_bytes(32u64)?
+        let r2 = ba_edit.os_random_bytes(32u64)?
+        assert r1.len() == 32u64 && r2.len() == 32u64
+        assert !ect_bytes_eq(r1.view_of(), r2.view_of())
+        let all_zero: bool = true
+        let ri: u64 = 0u64
+        while ri < r1.len() {
+            if r1[ri] != 0u8 {
+                all_zero = false
+            }
+            ri += 1u64
+        }
+        assert !all_zero
+
+        let mt = ba_edit.path_join(base, "mtime.bin")
+        ba_edit.os_atomic_write(mt, std.bytes.of_str("m").view_of(), false)?
+        ba_edit.os_set_mtime_ns(mt, 1234567890i64, 123456700u32)?
+        let mst = ba_edit.os_stat(mt)?
+        assert mst.mtime_sec == 1234567890i64
+        assert mst.mtime_nsec == 123456700u32
+        let bad_nsec: Result<(), Error> = try ba_edit.os_set_mtime_ns(mt, 0i64, 1000000000u32)
+        assert bad_nsec.is_err()
+        assert ba_edit.os_temp_dir().len() > 0u64
+    }
+}
+// ---- review regressions: short images, generation OsStr, Cut pin, meter value ----
+
+test "ect short rgb image buffers are rejected" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        let bad = ba_imaging.RgbImage { width: 2u32, height: 2u32, data: Vec.new<u8>() }
+        let yuv: Result<ba_edit.color.Planes, Error> = try ba_edit.color.to_yuv(bad, false)
+        assert yuv.is_err()
+        let yuv10: Result<ba_edit.color.Planes, Error> = try ba_edit.color.to_yuv422p10(bad)
+        assert yuv10.is_err()
+        let good = ect_flat(2u32, 2u32, [0u8, 0u8, 0u8])?
+        let tr_left: Result<ba_imaging.RgbImage, Error> = try ba_edit.paint.transition(bad, good, .Dissolve, 0u32, 2u32)
+        assert tr_left.is_err()
+        let tr_right: Result<ba_imaging.RgbImage, Error> = try ba_edit.paint.transition(good, bad, .Dissolve, 0u32, 2u32)
+        assert tr_right.is_err()
+        let td = std.r#test.TempDir.with_prefix("ect-short-rgb")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = ba_edit.path_join(td.path(), "bad.exr")
+        let plate_res: Result<(), Error> = try ba_edit.plate.write_plate(path, bad, 1u64)
+        assert plate_res.is_err()
+    }
+}
+
+test "ect generation key encodes stage basename as OsStr" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        let got = bld_generation_key("root", ".build-X")
+        let items = Vec.with_capacity<std.json.Value>(2u64)
+        items.push(ba_edit.j_str("root"))
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+        let bs = std.bytes.of_str(".build-X")
+        let raw = bs.view_of()
+        let units = Vec.with_capacity<std.json.Value>(raw.len())
+        let i: u64 = 0u64
+        while i < raw.len() {
+            units.push(ba_edit.j_u32(raw[i].to_u32()))
+            i += 1u64
+        }
+        if ba_edit.os_is_unix() {
+            pairs.push(("Unix", ba_edit.j_arr(move units)))
+        } else {
+            pairs.push(("Windows", ba_edit.j_arr(move units)))
+        }
+        items.push(ba_edit.j_obj(move pairs))
+        let want = ba_edit.j_key("generation:v1", ba_edit.j_arr(move items))
+        assert got == want
+        if ba_edit.os_is_unix() {
+            assert std.text.contains(ba_edit.j_encode(bld_osstr_json(".build-X")), "[46,98,117,105,108,100,45,88]")
+        }
+    }
+}
+
+test "ect cut holds shared store pin through lifetime" {
+    provide { std.sys.Host, ba_edit.EditOs } {
+        let td = std.r#test.TempDir.with_prefix("ect-cut-pin")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path()
+        let store_root = ba_edit.path_join(base, "store")
+        let store = ba_edit.frames.Store.new(store_root)
+        let p = Project {
+            root: base.clone(),
+            media_root: .None,
+            state: ba_edit.path_join(base, ".baku-edit"),
+            store: store,
+            read_limit: std.u64.MAX,
+            meter_budget: .None,
+            gpu: false,
+            root_dir: 0u64,
+            media_root_dir: 0u64,
+            meter_budget_id: 0u64
+        }
+        let scene_id = "0000000000000000000000000000000000000000000000000000000000000000"
+        let renderer_id = "1111111111111111111111111111111111111111111111111111111111111111"
+        let frozen = ba_edit.frames.Frozen.from_digests([8u32, 6u32], scene_id, renderer_id)
+        let take = Take {
+            available: [0i32, 2i32],
+            source: Source.Scene { frozen: frozen.clone() },
+            scene: .None,
+            scene_hash: .None,
+            events: Vec.new<SourceEvent>()
+        }
+        let clips = Vec.new<Clip>()
+        clips.push(ect_clip("c", [0u32, 2u32], .None))
+        let tl = ect_timeline_take(take, ect_rate(24u32, 1u32)?, [8u32, 6u32], move clips)
+        let mut_versions = ba_edit.frames.Versions.default()
+        let cut = ba_edit.Cut.resolve(
+            p,
+            tl,
+            { _f, run, stage => ect_write_pngs_result(run, stage) },
+            false,
+            mut mut_versions
+        )?
+        assert ba_edit.OsLock.is_valid(cut.store_pin)
+        let maint = ba_edit.path_join(store_root, ".ba-maintenance")
+        let held = ba_edit.os_try_lock_exclusive(maint, true)?
+        assert held is .None
+        ba_edit.Cut.release(mut cut)
+        assert !ba_edit.OsLock.is_valid(cut.store_pin)
+        let freed = ba_edit.os_try_lock_exclusive(maint, true)?
+        match freed {
+            .Some(lk) => ba_edit.os_lock_release(mut lk),
+            .None => fail ba_edit.err("store pin remained held after Cut.release"),
+        }
+        ba_edit.Cut.release(mut cut)
+        assert !ba_edit.OsLock.is_valid(cut.store_pin)
+    }
+}
+
+test "ect meter value json sorts keys and widens sample peak" {
+    let m = ba_edit.meter.Meter {
+        sample_rate: 48000u32,
+        frames: 10u64,
+        lufs: .None,
+        true_peak_dbtp: .None,
+        sample_peak: 0.1f32,
+        peak_sample: 3u64,
+        rms_dbfs: .None
+    }
+    let enc = ba_edit.j_encode(ba_edit.meter.Meter.to_value_json(m))
+    assert enc == "{\"frames\":10,\"lufs\":null,\"peak_sample\":3,\"rms_dbfs\":null,\"sample_peak\":0.10000000149011612,\"sample_rate\":48000,\"true_peak_dbtp\":null}"
+    let none_meter = ba_edit.meter.Meter.to_json(m)
+    assert std.text.starts_with(ba_edit.j_encode(none_meter), "{\"sample_rate\":48000,")
+}

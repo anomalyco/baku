@@ -1,0 +1,374 @@
+/// Platform-specific locations and probes, kept in one place so the rest of the code base stays
+/// portable.
+namespace ba_core.engine_abi
+
+/// Environment variable naming the runtime folder, used exactly as given.
+pub const ENV_RUNTIME_DIR: str = "BAKU_RUNTIME_DIR"
+
+/// Default runtime-folder hint (use runtime_dir_hint() for the host-specific text).
+pub const RUNTIME_DIR_HINT: str = "Set BAKU_RUNTIME_DIR to a short folder you can write, e.g. BAKU_RUNTIME_DIR=/tmp/baku."
+
+/// Host-specific recovery hint for an unusable runtime folder.
+pub fn runtime_dir_hint() -> str {
+    if std.os.windows() {
+        "Set BAKU_RUNTIME_DIR to a short folder you can write, e.g. BAKU_RUNTIME_DIR=C:\\baku."
+    } else {
+        RUNTIME_DIR_HINT
+    }
+}
+
+/// The message of a socket path over the limit of the transport that binds it.
+pub fn socket_path_too_long(path: str, limit: u64, runtime_root: str) -> str {
+    "the socket path ${path} is ${path.len()} bytes, over the ${limit}-byte local socket path limit: the runtime folder ${runtime_root} is too long"
+}
+
+/// Environment variable overriding the directory for persistent local state.
+pub const ENV_STATE_DIR: str = "BAKU_STATE_DIR"
+
+/// An embedded daemon may be given a root independently of the process environment.
+/// Scope it to its actor thread; on exit the caller's previous root is restored.
+pub fn with_runtime_dir<T>(root: str, run: () -> T) -> Result<T, ba_core.Error> needs { ba_core.CoreOs } {
+    let prev = ba_core.os_tls_runtime_dir_get()
+    ba_core.os_tls_runtime_dir_set(root)?
+    let out = run()
+    if prev is .Some(old) {
+        ba_core.os_tls_runtime_dir_set(old)?
+    } else {
+        ba_core.os_tls_runtime_dir_clear()
+    }
+    .Ok(out)
+}
+
+/// The runtime folder: BAKU_RUNTIME_DIR, then the runtime subdirectory of BAKU_STATE_DIR,
+/// else ~/.baku on every OS.
+pub fn runtime_dir() -> str needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let tls = ba_core.os_tls_runtime_dir_get()
+    if tls is .Some(root) {
+        return root.clone()
+    }
+    let env_runtime = std.sys.Env.var(ENV_RUNTIME_DIR)
+    if env_runtime is .Some(dir) {
+        if dir.len() > 0u64 {
+            return eap_absolute(dir)
+        }
+    }
+    let env_state = std.sys.Env.var(ENV_STATE_DIR)
+    if env_state is .Some(dir) {
+        if dir.len() > 0u64 {
+            return eap_absolute(ba_core.path_join(dir, "runtime"))
+        }
+    }
+    match home_dir() {
+        .Some(home) => ba_core.path_join(home, ".baku"),
+        .None => ba_core.path_join("/", ".baku"),
+    }
+}
+
+/// The scratch folder of a runtime folder.
+pub fn scratch_dir_in(runtime_dir: str) -> str {
+    ba_core.path_join(runtime_dir, "scratch")
+}
+
+/// scratch_dir_in of this process's runtime_dir.
+pub fn scratch_dir() -> str needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    scratch_dir_in(runtime_dir())
+}
+
+/// The per-user configuration directory for Baku (without the file name).
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let xdg = eap_env_path("XDG_CONFIG_HOME")
+    if xdg is .Some(dir) {
+        return ba_core.path_join(dir, "baku")
+    }
+    if std.os.windows() {
+        if std.sys.Env.var("APPDATA") is .Some(dir) {
+            if dir.len() > 0u64 {
+                return ba_core.path_join(dir, "baku")
+            }
+        }
+    }
+    match home_dir() {
+        .Some(home) => {
+            let config = ba_core.path_join(home, ".config")
+            ba_core.path_join(config, "baku")
+        },
+        .None => ba_core.path_join(ba_core.path_temp_dir(), "baku"),
+    }
+}
+
+/// The per-user directory for persistent local state, always ending in baku.
+pub fn state_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_state = std.sys.Env.var(ENV_STATE_DIR)
+    if env_state is .Some(dir) {
+        if dir.len() > 0u64 {
+            return eap_absolute(dir)
+        }
+    }
+    let xdg = eap_env_path("XDG_STATE_HOME")
+    if xdg is .Some(dir) {
+        return ba_core.path_join(dir, "baku")
+    }
+    if std.os.windows() {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(dir) {
+            if dir.len() > 0u64 {
+                return ba_core.path_join(dir, "baku")
+            }
+        }
+    }
+    match home_dir() {
+        .Some(home) => {
+            let p1 = ba_core.path_join(home, ".local")
+            let p2 = ba_core.path_join(p1, "state")
+            ba_core.path_join(p2, "baku")
+        },
+        .None => ba_core.path_join(ba_core.path_temp_dir(), "baku"),
+    }
+}
+
+/// The user's home directory: HOME (a Windows path on Windows), USERPROFILE on Windows,
+/// then HOMEDRIVE + HOMEPATH, else the std host fallback.
+pub fn home_dir() -> Option<str> needs { std.sys.Env } {
+    let home_env = eap_env_path("HOME")
+    if home_env is .Some(home) {
+        return .Some(home.clone())
+    }
+    if std.os.windows() {
+        let profile = std.sys.Env.var("USERPROFILE")
+        if profile is .Some(home) {
+            if home.len() > 0u64 {
+                return .Some(home.clone())
+            }
+        }
+        let drive_opt = std.sys.Env.var("HOMEDRIVE")
+        let path_opt = std.sys.Env.var("HOMEPATH")
+        if drive_opt is .Some(drive) && path_opt is .Some(hpath) {
+            if drive.len() > 0u64 && hpath.len() > 0u64 {
+                return .Some(ba_core.path_join(drive, hpath))
+            }
+        }
+    }
+    std.sys.home_dir_for(std.path.host_flavor())
+}
+
+/// Expand a leading ~ or ~/ against home_dir. Other paths are returned unchanged.
+pub fn expand_home(raw: str) -> str needs { std.sys.Env } {
+    let rest: Option<str> = if raw == "~" {
+        .Some("")
+    } else if ba_core.str_strip_prefix(raw, "~/") is .Some(r) {
+        .Some(r)
+    } else if std.os.windows() && ba_core.str_strip_prefix(raw, "~\\") is .Some(r) {
+        .Some(r)
+    } else {
+        .None
+    }
+    if rest is .Some(r) {
+        let home_opt = home_dir()
+        if home_opt is .Some(home) {
+            if r.len() == 0u64 {
+                return home.clone()
+            }
+            let rel: str = if std.os.windows() {
+                std.text.replace_ascii_byte(r, 47u8, 92u8)
+            } else {
+                r.clone()
+            }
+            return ba_core.path_join(home, rel)
+        }
+    }
+    raw.clone()
+}
+
+/// Replace to_path with from_path atomically, retrying transient Windows sharing violations.
+pub fn replace_file(from_path: str, to_path: str) -> Result<(), ba_core.Error> needs { ba_core.CoreOs } {
+    ba_core.os_replace_file(from_path, to_path)
+}
+
+/// GPU vendors whose drivers Baku tunes through environment variables.
+@derive(Copy, Eq, Show)
+pub enum GpuVendor {
+    Nvidia,
+}
+
+/// Whether the NVIDIA proprietary driver is installed on this machine.
+pub fn nvidia_driver_present() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.os.linux() {
+        return eap_exists("/proc/driver/nvidia/version")
+    }
+    if std.os.windows() {
+        let root: str = if std.sys.Env.var("SystemRoot") is .Some(v) {
+            if v.len() > 0u64 { v.clone() } else { "C:\\Windows" }
+        } else {
+            "C:\\Windows"
+        }
+        let sys32 = ba_core.path_join(root, "System32")
+        let dll = ba_core.path_join(sys32, "nvapi64.dll")
+        return eap_exists(dll)
+    }
+    false
+}
+
+/// Why a supervisor started a daemon with or without the GPU.
+pub const ENV_GPU_REASON: str = "BAKU_GPU_REASON"
+
+/// Environment override for usable_gpu_device: none or present.
+pub const ENV_GPU_DEVICE_PROBE: str = "BAKU_GPU_DEVICE_PROBE"
+
+/// A usable GPU device on this machine, described for gpu.reason, or None.
+pub fn usable_gpu_device() -> Option<str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let probe = std.sys.Env.var(ENV_GPU_DEVICE_PROBE)
+    if probe is .Some(raw) {
+        let trimmed = std.text.trim(raw)
+        if trimmed == "none" {
+            return .None
+        }
+        if trimmed == "present" {
+            return .Some("BAKU_GPU_DEVICE_PROBE=present")
+        }
+    }
+    if std.os.macos() {
+        return .Some("Metal")
+    }
+    if std.os.linux() {
+        return eap_linux_gpu_device("/")
+    }
+    if std.os.windows() {
+        let root: str = if std.sys.Env.var("SystemRoot") is .Some(v) {
+            if v.len() > 0u64 { v.clone() } else { "C:\\Windows" }
+        } else {
+            "C:\\Windows"
+        }
+        let sys32 = ba_core.path_join(root, "System32")
+        let vulkan = ba_core.path_join(sys32, "vulkan-1.dll")
+        if eap_exists(vulkan) {
+            return .Some("Vulkan loader (vulkan-1.dll)")
+        }
+    }
+    if nvidia_driver_present() {
+        return .Some("NVIDIA driver")
+    }
+    .None
+}
+
+/// Use the device namespace and cgroup permissions, not CUDA ordinals or the host-wide PCI listing.
+pub fn nvidia_cards(dev: str) -> Vec<u32> needs { ba_core.CoreOs, std.sys.Fs } {
+    let cards = Vec.new<u32>()
+    let entries = try {
+        std.sys.Fs.list(dev)?
+    } catch {
+        std.sys.IoError { .. } => return cards,
+    }
+    for entry in entries {
+        if ba_core.str_strip_prefix(entry.name, "nvidia") is .Some(suffix) {
+            if ba_core.parse_u32(suffix) is .Ok(minor) {
+                if minor <= 253u32 && suffix == std.text.show(minor) {
+                    let cand = ba_core.path_join(dev, entry.name)
+                    if ba_core.os_usable_device_node(cand, 195u32, minor) {
+                        cards.push(minor)
+                    }
+                }
+            }
+        }
+    }
+    cards.sort()
+    cards
+}
+
+/// Reject links and wrong device numbers before opening; recheck the opened descriptor.
+pub fn usable_device_node(path: str, major: u32, minor: u32) -> bool needs { ba_core.CoreOs } {
+    ba_core.os_usable_device_node(path, major, minor)
+}
+
+/// Whether driver tuning for vendor applies on this machine.
+pub fn gpu_vendor_present(vendor: GpuVendor) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match vendor {
+        .Nvidia => nvidia_driver_present(),
+    }
+}
+
+/// Environment variables that only one GPU vendor's driver reads.
+pub fn vendor_of_env(name: str) -> Option<GpuVendor> {
+    if std.text.starts_with(name, "__GL_") {
+        return .Some(.Nvidia)
+    }
+    .None
+}
+
+priv fn eap_absolute(dir: str) -> str needs { std.sys.Fs } {
+    if ba_core.path_is_abs(dir) {
+        return ba_core.path_normalize(dir)
+    }
+    match ba_core.fs_resolve(".") {
+        .Ok(cwd) => {
+            let joined = ba_core.path_join(cwd, dir)
+            ba_core.path_normalize(joined)
+        },
+        .Err(_) => dir.clone(),
+    }
+}
+
+priv fn eap_env_path(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(path) => {
+            if path.len() == 0u64 {
+                return .None
+            }
+            if std.os.windows() && !ba_core.path_is_abs(path) {
+                return .None
+            }
+            .Some(path)
+        },
+        .None => .None,
+    }
+}
+
+priv fn eap_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn eap_can_open(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+        let _ = try {
+            std.sys.Fs.close(move fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn eap_linux_gpu_device(root: str) -> Option<str> needs { ba_core.CoreOs, std.sys.Fs } {
+    let dev_dri = ba_core.path_join(ba_core.path_join(root, "dev"), "dri")
+    let entries = try {
+        std.sys.Fs.list(dev_dri)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+    let nodes = Vec.new<str>()
+    for entry in entries {
+        if std.text.starts_with(entry.name, "renderD") {
+            nodes.push(entry.name.clone())
+        }
+    }
+    nodes.sort()
+    for node in move nodes {
+        let node_path = ba_core.path_join(dev_dri, node)
+        if eap_can_open(node_path) {
+            return .Some("GPU render node /dev/dri/${node}")
+        }
+    }
+    let dev = ba_core.path_join(root, "dev")
+    let cards = nvidia_cards(dev)
+    if cards.len() > 0u64 {
+        let first: u32 = cards[0]
+        return .Some("NVIDIA device /dev/nvidia${first}")
+    }
+    .None
+}

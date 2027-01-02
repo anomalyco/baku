@@ -22,6 +22,7 @@ pub struct BCloudGrant {
     pub peer: Option<Hash32>,
     pub reject_reason: str,
     pub registered: bool,
+    pub draining: bool = false,
 }
 
 pub struct BCloudMembers {
@@ -125,6 +126,7 @@ pub fn bcloud_pool_register_invite(mut p: BCloudPool, id: Id16, name: str,
         peer: .None,
         reject_reason: "",
         registered: false,
+        draining: false,
     }
     let i: u64 = 0u64
     while i < p.grants.len() {
@@ -138,9 +140,17 @@ pub fn bcloud_pool_register_invite(mut p: BCloudPool, id: Id16, name: str,
     g
 }
 
+pub fn bcloud_grant_accepting_new(g: BCloudGrant, now_ms: u64) -> bool needs { std.sys.Clock } {
+    if g.draining { return false }
+    bcloud_grant_live(g, now_ms)
+}
+
 priv fn bcloud_grant_live(g: BCloudGrant, now_ms: u64) -> bool needs { std.sys.Clock } {
     let now_unix = bcloud_now_unix()
     if g.binding_kind == bcloud_BIND_REJECTED {
+        return false
+    }
+    if g.draining {
         return false
     }
     if g.binding_kind == bcloud_BIND_PAIRED {
@@ -481,18 +491,44 @@ pub fn bcloud_pool_touch_permit(mut p: BCloudPool, id: Hash32, now_ms: u64) -> b
 
 pub fn bcloud_pool_expire(mut p: BCloudPool, now_ms: u64, now_unix: u64) -> ()
   needs { std.sys.Clock } {
+    let none = Vec.new<Hash32>()
+    bcloud_pool_expire_keep_active(mut p, now_ms, now_unix, none)
+}
+
+pub fn bcloud_pool_expire_keep_active(mut p: BCloudPool, now_ms: u64, now_unix: u64,
+  active_peers: Vec<Hash32>) -> () needs { std.sys.Clock } {
     let kept_grants = Vec.new<BCloudGrant>()
     let j: u64 = 0u64
     while j < p.grants.len() {
         let g = p.grants[j].clone()
-        let keep = if g.binding_kind == bcloud_BIND_REJECTED {
+        let win_live = if g.binding_kind == bcloud_BIND_REJECTED {
             bcloud_window_live(g.window, bcloud_INVITE_TTL_SECS, now_unix, now_ms)
         } else if g.binding_kind == bcloud_BIND_PAIRED {
             bcloud_window_live(g.window, 0u64, now_unix, now_ms)
         } else {
             bcloud_window_live(g.window, bcloud_INVITE_TTL_SECS, now_unix, now_ms)
         }
-        if keep { kept_grants.push(g) }
+        if win_live {
+            let g2 = g.clone()
+            if g.binding_kind == bcloud_BIND_PAIRED && g2.draining {
+                // A draining grant whose window is still live remains draining.
+            } else {
+                g2.draining = false
+            }
+            kept_grants.push(g2)
+        } else {
+            let paired = g.binding_kind == bcloud_BIND_PAIRED
+            let active = false
+            match g.peer {
+                .Some(gp) => if paired && active_peers.contains(gp) { active = true },
+                .None => {},
+            }
+            if paired && active {
+                let g2 = g.clone()
+                g2.draining = true
+                kept_grants.push(g2)
+            }
+        }
         j = j + 1u64
     }
     p.grants = kept_grants

@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Entry point ported from crates/ba-chaos/src/main.rs.
+
+priv const MN_USAGE: str = "ba-chaos (--local-only | --config FILE) [--profile quick|standard|nightmare] [--only F2,F5,G1..G9,H1..H4,I1..I5] [--p2p-relay PATH] [--cloud-ba PATH] [--validate]\nRequires ba and its sibling ba-daemon. Use an isolated, capped cloud project for provider scenarios."
+
+priv fn mn_stdout(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    let _ = try {
+        std.sys.Stdio.write_out(bytes)?
+        0i32
+    } catch {
+        std.sys.IoError { .. } => -1i32
+    }
+}
+
+priv fn mn_read_config_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { ChaosError } {
+    if path == "-" {
+        let raw = try {
+            std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail cerr("read stdin: ${kind.message()}")
+        }
+        let text = try {
+            raw.into_str()?
+        } catch {
+            std.Malformed { .. } => fail cerr("stdin configuration is not valid UTF-8")
+        }
+        return text
+    }
+    fs_read_text(path)?
+}
+
+priv fn mn_run() needs { ChaosOs, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Tty, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } fails { ChaosError } {
+    let scenarios: Option<str> = .None
+    let args = std.os.args()
+    let config: Option<Config> = .None
+    let profile: Option<Profile> = .None
+    let validate = false
+    let local_only = false
+    let p2p_relay_override: Option<str> = .None
+    let cloud_ba_override: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        i = i + 1u64
+        if arg == "--help" || arg == "-h" {
+            mn_stdout("${MN_USAGE}\n")
+            return
+        } else if arg == "--local-only" && config is .None {
+            local_only = true
+            config = .Some(Config.local_only()?)
+        } else if arg == "--config" && config is .None {
+            if i >= args.len() {
+                fail cerr("${MN_USAGE}")
+            }
+            let path = args[i].clone()
+            i = i + 1u64
+            let text = mn_read_config_file(path)?
+            config = .Some(Config.parse(text)?)
+        } else if arg == "--profile" {
+            if i >= args.len() {
+                fail cerr("${MN_USAGE}")
+            }
+            let raw = args[i].clone()
+            i = i + 1u64
+            profile = .Some(Profile.parse(raw)?)
+        } else if arg == "--p2p-relay" {
+            if i >= args.len() {
+                fail cerr("${MN_USAGE}")
+            }
+            p2p_relay_override = .Some(args[i].clone())
+            i = i + 1u64
+        } else if arg == "--cloud-ba" {
+            if i >= args.len() {
+                fail cerr("${MN_USAGE}")
+            }
+            cloud_ba_override = .Some(args[i].clone())
+            i = i + 1u64
+        } else if arg == "--validate" {
+            validate = true
+        } else if arg == "--only" {
+            if i >= args.len() {
+                fail cerr("${MN_USAGE}")
+            }
+            scenarios = .Some(args[i].clone())
+            i = i + 1u64
+        } else {
+            fail cerr("${MN_USAGE}")
+        }
+    }
+    let cfg = match config {
+        .Some(c) => c
+        .None => { fail cerr("${MN_USAGE}") }
+    }
+    match p2p_relay_override {
+        .Some(v) => { cfg.p2p_relay_bin = v }
+        .None => {}
+    }
+    match cloud_ba_override {
+        .Some(v) => { cfg.cloud_ba_bin = v }
+        .None => {}
+    }
+    if cfg.p2p_relay_bin.len() == 0u64 {
+        if env_var("BAKU_CHAOS_P2P_RELAY") is .Some(v) {
+            if v.len() > 0u64 {
+                cfg.p2p_relay_bin = v
+            }
+        }
+    }
+    if cfg.p2p_relay_bin.len() == 0u64 {
+        if env_var("BAKU_P2P_RELAY_BIN") is .Some(v) {
+            if v.len() > 0u64 {
+                cfg.p2p_relay_bin = v
+            }
+        }
+    }
+    if cfg.p2p_relay_bin.len() == 0u64 {
+        cfg.p2p_relay_bin = "p2p-relay"
+    }
+    if cfg.cloud_ba_bin.len() == 0u64 {
+        if env_var("BAKU_CHAOS_CLOUD_BA") is .Some(v) {
+            if v.len() > 0u64 {
+                cfg.cloud_ba_bin = v
+            }
+        }
+    }
+    if cfg.cloud_ba_bin.len() == 0u64 {
+        cfg.cloud_ba_bin = cfg.home.ba_bin.clone()
+    }
+    match profile {
+        .Some(p) => {
+            cfg.run.profile = p
+            if local_only {
+                match p {
+                    .Quick => {}
+                    .Standard => {
+                        if cfg.run.timeout_s < 3600u64 {
+                            cfg.run.timeout_s = 3600u64
+                        }
+                    }
+                    .Nightmare => {
+                        if cfg.run.timeout_s < 7200u64 {
+                            cfg.run.timeout_s = 7200u64
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    match scenarios {
+        .Some(names) => {
+            let parts = std.text.split(names, ",")
+            let out = Vec.new<str>()
+            for part in parts {
+                out.push(part.clone())
+            }
+            cfg.run.scenarios = out
+        }
+        .None => {}
+    }
+    Config.validate(cfg)?
+    if validate {
+        mn_stdout("Configuration valid\n")
+        return
+    }
+    if cfg.home.host != "local" {
+        let host = cfg.home.host.clone()
+        cfg.home.host = "local"
+        let spec = CmdSpec.new("ssh")
+        spec.args.push("-T")
+        spec.args.push("-o")
+        spec.args.push("BatchMode=yes")
+        spec.args.push("--")
+        spec.args.push(host)
+        spec.args.push("ba-chaos")
+        spec.args.push("--config")
+        spec.args.push("-")
+        spec.stdin_mode = IO_PIPE
+        spec.stdout_mode = IO_INHERIT
+        spec.stderr_mode = IO_INHERIT
+        let child = os_spawn(spec)?
+        let body = std.bytes.of_str(j_encode(Config.to_json(cfg)))
+        let wr = try {
+            child.write_stdin(body)?
+            true
+        } catch {
+            e => {
+                child.close()
+                fail e
+            }
+        }
+        let _ = wr
+        child.close_stdin()
+        let code = try {
+            child.wait()?
+        } catch {
+            e => {
+                child.close()
+                fail e
+            }
+        }
+        child.close()
+        if code != 0i32 {
+            fail cerr("remote run failed")
+        }
+    } else {
+        os_install_ctrlc()?
+        let root = run_chaos(cfg)?
+        mn_stdout("PASS ${path_join(root, "report.json")}\n")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, ChaosOs } {
+        os_ignore_sigpipe()
+        let rc = try {
+            mn_run()?
+            0u8
+        } catch {
+            ChaosError { message, .. } => {
+                std.sys.Stdio.eprintln("Error: ${message}")
+                1u8
+            }
+        }
+        rc
+    }
+}

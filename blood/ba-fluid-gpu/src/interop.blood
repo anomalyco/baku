@@ -1,0 +1,256 @@
+namespace ba_fluid_gpu.interop
+
+// Fenced, one-render GPU exports. The caller-owned ba_fluid_gpu.GpuContext owns
+// every allocation until all producer commands and the consuming render have
+// completed. No handles travel in a scene, cache, command or user-supplied path.
+
+priv const ATLAS_WORKGROUP: u32 = 128u32
+priv const EXPORT_SCOPE_TAG: str = "interop"
+
+/// Kind of solver output held by an Export.
+@derive(Copy, Eq, Show)
+pub enum ExportKind {
+    Raw
+    Atlas
+    Mesh
+    Droplets
+}
+
+/// One GPU-resident export owned by a unique allocation scope in GpuContext.
+@derive(Eq, Show)
+pub struct Export {
+    pub scope: str
+    pub buf: ba_fluid_gpu.GpuBuf
+    pub bytes: u64
+    pub kind: ExportKind
+}
+
+/// Borrowed GPU buffer handle for a synchronous downstream consumer.
+pub fn Export.buffer(e: Export) -> ba_fluid_gpu.GpuBuf {
+    e.buf.clone()
+}
+
+/// Byte size of the exported allocation.
+pub fn Export.bytes(e: Export) -> u64 {
+    e.bytes
+}
+
+/// What kind of solver output this export holds.
+pub fn Export.kind(e: Export) -> ExportKind {
+    e.kind
+}
+
+/// Read back all packed 32-bit words of this export.
+pub fn Export.read_words(e: Export, ctx: ba_fluid_gpu.GpuContext) -> Vec<u32> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    ctx.read_buf(e.buf)?
+}
+
+/// Release the GPU-scoped allocation backing this export.
+pub fn Export.destroy(mut e: Export, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ctx.free_buf(e.buf)
+    ctx.free_scope(e.scope)
+}
+
+/// Build a zero-copy handoff descriptor for this export's live GPU buffer.
+pub fn Export.lease(e: Export, stride_bytes: u64, element_count: u64) -> ExternalBufferLease {
+    ExternalBufferLease.from_buf(e.buf, stride_bytes, element_count)
+}
+
+/// Descriptor of a live GPU buffer handed to an external consumer (such as
+/// blood-cycles) without host readback or an intermediate disk bake.
+@derive(Eq, Show)
+pub struct ExternalBufferLease {
+    pub name: str
+    pub bytes: u64
+    pub generation: u64
+    pub stride_bytes: u64
+    pub element_count: u64
+}
+
+/// Wrap a live GpuBuf as a zero-copy external buffer lease.
+pub fn ExternalBufferLease.from_buf(buf: ba_fluid_gpu.GpuBuf, stride: u64, count: u64) -> ExternalBufferLease {
+    ExternalBufferLease {
+        name: buf.name.clone(),
+        bytes: buf.bytes,
+        generation: buf.generation,
+        stride_bytes: stride,
+        element_count: count,
+    }
+}
+
+/// Scene-linear float4 mask. Created only from a solver's final, immutable GPU
+/// field. Width and height travel with the resource, never via a filename.
+@derive(Eq, Show)
+pub struct Atlas {
+    pub size: [u32; 2]
+    pub export: Export
+}
+
+/// Atlas dimensions [width, height] in texels.
+pub fn Atlas.size(a: Atlas) -> [u32; 2] {
+    a.size
+}
+
+/// Consume the atlas wrapper and take its underlying export.
+pub fn Atlas.into_export(move a: Atlas) -> Export {
+    let Atlas { size: _, export } = move a
+    move export
+}
+
+/// Pack the final width*height vec4s of a field. Condensation panels follow the
+/// lens vertices in the tessellator's output allocation.
+pub fn Atlas.mask(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    samples: ba_fluid_gpu.GpuBuf,
+    used_bytes: u64,
+    size: [u32; 2],
+) -> Option<Atlas> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let width = size[0]
+    let height = size[1]
+    if width < 2u32 || height < 2u32 {
+        return .None
+    }
+    let count64 = ba_fluid_gpu.checked_mul_u64(width.to_u64(), height.to_u64(), "atlas texel count")?
+    if count64 > 4294967295u64 {
+        return .None
+    }
+    let count = count64.to_u32()
+    let bytes = ba_fluid_gpu.checked_mul_u64(count64, 16u64, "atlas mask bytes")?
+    if bytes > used_bytes
+        || used_bytes > samples.bytes
+        || used_bytes % 16u64 != 0u64
+    {
+        return .None
+    }
+    let used_elems = used_bytes / 16u64
+    if used_elems > 4294967295u64 {
+        return .None
+    }
+    if bytes > ctx.storage_limit() {
+        return .None
+    }
+    let sig = ctx.ensure_kernel("atlas", "main")?
+    let groups = ba_fluid_gpu.dispatch_1d(count64, ATLAS_WORKGROUP)?
+    let scope = ctx.alloc_scope(EXPORT_SCOPE_TAG)
+    let out = ctx.alloc_buf(scope, "atlas_mask", bytes)?
+    let params = Vec.with_capacity<u32>(ba_fluid_gpu.k.atlas.PARAM_WORDS.to_u64())
+    params.push(used_elems.to_u32())
+    params.push(count)
+    params.push(0u32)
+    params.push(0u32)
+    let binds: [ba_fluid_gpu.BufBind] = [
+        ba_fluid_gpu.bind_ro_f_range(ba_fluid_gpu.k.atlas.SLOT_SAMPLES, samples, 0u64, used_bytes),
+        ba_fluid_gpu.bind_rw_f(ba_fluid_gpu.k.atlas.SLOT_RGBA, out),
+    ]
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    batch.dispatch(mut ctx, sig, groups, binds, move params) catch {
+        e => {
+            ctx.free_scope(scope)
+            fail e
+        }
+    }
+    batch.flush(mut ctx) catch {
+        e => {
+            ctx.free_scope(scope)
+            fail e
+        }
+    }
+    .Some(Atlas {
+        size: size,
+        export: Export {
+            scope: scope,
+            buf: move out,
+            bytes: bytes,
+            kind: .Atlas,
+        },
+    })
+}
+
+/// Disk caches already contain the final, corrected surface. Pack the three
+/// immutable columns into one export rather than constructing a Blender Mesh
+/// and deriving edges/loops for a render. This is a host upload, unlike a
+/// solver's final dispatch; it requires no GPU-to-host geometry transfer.
+pub fn cached_mesh(mut ctx: ba_fluid_gpu.GpuContext, mesh: ba_fluid_gpu.FluidMesh) -> Option<Export> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let validated = try ba_fluid_gpu.export.validate_mesh(mesh)
+    if validated is .Err(_) {
+        return .None
+    }
+    if mesh.is_empty() || mesh.vertex_count() < 3u64 {
+        return .None
+    }
+    let vertex_count = mesh.vertex_count()
+    let index_count = mesh.indices.len()
+    let xyz_bytes = ba_fluid_gpu.checked_mul_u64(vertex_count, 12u64, "cached mesh xyz bytes")?
+    let index_bytes = ba_fluid_gpu.checked_mul_u64(index_count, 4u64, "cached mesh index bytes")?
+    let normal_bytes = ba_fluid_gpu.checked_mul_u64(vertex_count, 4u64, "cached mesh normal bytes")?
+    let normal_offset = ba_fluid_gpu.checked_add_u64(xyz_bytes, index_bytes, "cached mesh normal offset")?
+    let bytes = ba_fluid_gpu.checked_add_u64(normal_offset, normal_bytes, "cached mesh bytes")?
+    if bytes > ctx.storage_limit() {
+        return .None
+    }
+    // Cycles' packed_normal uses a signed octahedral projection with a
+    // +0.5 rounding bias (intern/cycles/util/types_normal.h).
+    let packed_normals = Vec.with_capacity<u32>(vertex_count)
+    for normal in mesh.normals {
+        let packed = match pack_cycles_normal(normal) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        packed_normals.push(packed)
+    }
+    let words = Vec.with_capacity<u32>(bytes / 4u64)
+    for p in mesh.positions {
+        words.push(std.f32.to_bits(p[0]))
+        words.push(std.f32.to_bits(p[1]))
+        words.push(std.f32.to_bits(p[2]))
+    }
+    for index in mesh.indices {
+        words.push(index)
+    }
+    for packed in packed_normals {
+        words.push(packed)
+    }
+    let scope = ctx.alloc_scope(EXPORT_SCOPE_TAG)
+    let buf = ctx.alloc_buf_init(scope, "cycles_mesh", words.view_of(), false)?
+    .Some(Export {
+        scope: scope,
+        buf: move buf,
+        bytes: bytes,
+        kind: .Mesh,
+    })
+}
+
+/// Pack a unit normal into Cycles' 32-bit signed octahedral encoding with the
+/// +0.5 rounding bias (intern/cycles/util/types_normal.h). Returns None when
+/// the squared length is outside the accepted 0.999..=1.001 band.
+pub fn pack_cycles_normal(n: [f32; 3]) -> Option<u32> {
+    let x = n[0]
+    let y = n[1]
+    let z = n[2]
+    let length = x * x + y * y + z * z
+    if !(length >= 0.999f32 && length <= 1.001f32) {
+        return .None
+    }
+    let inverse = 1.0f32 / (std.f32.abs(x) + std.f32.abs(y) + std.f32.abs(z) + 1.0e-6f32)
+    let u0 = x * inverse
+    let v0 = y * inverse
+    let u = if z < 0.0f32 {
+        std.f32.copysign(1.0f32 - std.f32.abs(v0), u0)
+    } else {
+        u0
+    }
+    let v = if z < 0.0f32 {
+        std.f32.copysign(1.0f32 - std.f32.abs(u0), v0)
+    } else {
+        v0
+    }
+    let pu = pack_cycles_normal_component(u)
+    let pv = pack_cycles_normal_component(v)
+    .Some(pu | (pv << 16u32))
+}
+
+priv fn pack_cycles_normal_component(x: f32) -> u32 {
+    let scaled = x * 32767.5f32 + 32768.0f32
+    let clamped = ba_fluid_gpu.clamp_f32(scaled, 0.0f32, 65535.0f32)
+    clamped.to_u32()
+}

@@ -1,0 +1,635 @@
+namespace ba_shape.gn
+
+@derive(Copy, Eq, Hash)
+priv struct GnbCornerKey {
+    priv fi: u64 = 0
+    priv v: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv struct GnbPointKey {
+    priv a: u32 = 0
+    priv b: u32 = 0
+}
+
+@derive(Copy)
+priv struct GnbOcc {
+    priv fi: u64 = 0
+    priv a: u32 = 0
+    priv b: u32 = 0
+}
+
+@derive(Copy)
+priv struct GnbCorner {
+    priv prev: u32 = 0
+    priv cur: u32 = 0
+    priv next: u32 = 0
+}
+
+@derive(Copy)
+priv struct GnbNext {
+    priv a: u32 = 0
+    priv owner: u32 = 0
+}
+
+@derive(Copy)
+priv struct GnbInst {
+    priv a0: u32 = 0
+    priv a1: u32 = 0
+    priv a2: u32 = 0
+    priv b0: u32 = 0
+    priv b1: u32 = 0
+    priv b2: u32 = 0
+    priv t: f32 = 0.0
+    priv w: f32 = 0.0
+}
+
+priv fn gnb_ensure(cond: bool, message: str) -> () fails { GnError } {
+    if !cond {
+        fail GnError { message: message.clone() }
+    }
+}
+
+priv fn gnb_edge_key(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32u64) | b.to_u64()
+}
+
+priv fn gnb_inst_single(prev: u32, cur: u32, next: u32, width: f32) -> GnbInst {
+    GnbInst {
+        a0: prev
+        a1: cur
+        a2: next
+        b0: std.u32.MAX
+        b1: 0u32
+        b2: 0u32
+        t: 0.0f32
+        w: width
+    }
+}
+
+priv fn gnb_inst_row(ca: GnbCorner, cb: GnbCorner, t: f32, width: f32) -> GnbInst {
+    GnbInst {
+        a0: ca.prev
+        a1: ca.cur
+        a2: ca.next
+        b0: cb.prev
+        b1: cb.cur
+        b2: cb.next
+        t: t
+        w: width
+    }
+}
+
+priv fn gnb_inst_vertex_point(v: u32, neighbor: u32, width: f32) -> GnbInst {
+    GnbInst {
+        a0: v
+        a1: neighbor
+        a2: 0u32
+        b0: std.u32.MAX
+        b1: 0u32
+        b2: 0u32
+        t: 0.0f32
+        w: width
+    }
+}
+
+priv fn gnb_corner_get(m: Map<GnbCornerKey, u32>, fi: u64, v: u32) -> u32 fails { GnError } {
+    let key = GnbCornerKey { fi: fi, v: v }
+    let found = m.lookup(key)
+    let out: u32 = 0u32
+    if found is .Some(id) {
+        out = id
+    } else {
+        fail GnError { message: "bevel corner lookup failed" }
+    }
+    out
+}
+
+priv fn gnb_normalize3(v: math.Vec3) -> math.Vec3 {
+    let len = math.Vec3.length(v)
+    math.Vec3.scale(v, 1.0f32 / len)
+}
+
+priv fn gnb_lerp3(a: math.Vec3, b: math.Vec3, s: f32) -> math.Vec3 {
+    math.Vec3.add(math.Vec3.scale(a, 1.0f32 - s), math.Vec3.scale(b, s))
+}
+
+priv fn gnb_lerp2(a: math.Vec2, b: math.Vec2, s: f32) -> math.Vec2 {
+    math.Vec2.add(math.Vec2.scale(a, 1.0f32 - s), math.Vec2.scale(b, s))
+}
+
+priv fn gnb_inset_cpu(prev: math.Vec3, cur: math.Vec3, next: math.Vec3, width: f32) -> math.Vec3 {
+    let e_in = math.Vec3.sub(cur, prev)
+    let e_out = math.Vec3.sub(next, cur)
+    let face_n = math.Vec3.cross(e_in, e_out)
+    let fn_len = math.Vec3.length(face_n)
+    if fn_len < 1e-8f32 {
+        return cur
+    }
+    let unit_n = math.Vec3.div(face_n, math.Vec3.splat(fn_len))
+    let l1 = math.Vec3.length(e_in)
+    let l2 = math.Vec3.length(e_out)
+    if l1 < 1e-8f32 || l2 < 1e-8f32 {
+        return cur
+    }
+    let d1 = math.Vec3.div(e_in, math.Vec3.splat(l1))
+    let d2 = math.Vec3.div(e_out, math.Vec3.splat(l2))
+    let n1 = gnb_normalize3(math.Vec3.cross(unit_n, d1))
+    let n2 = gnb_normalize3(math.Vec3.cross(unit_n, d2))
+    let p1 = math.Vec3.add(cur, math.Vec3.scale(n1, width))
+    let p2 = math.Vec3.add(cur, math.Vec3.scale(n2, width))
+    let denom = math.Vec3.dot(math.Vec3.cross(d1, d2), unit_n)
+    let out: math.Vec3 = math.Vec3.ZERO
+    if std.f32.abs(denom) > 1e-6f32 {
+        let tval = math.Vec3.dot(math.Vec3.cross(math.Vec3.sub(p2, p1), d2), unit_n) / denom
+        out = math.Vec3.add(p1, math.Vec3.scale(d1, tval))
+    } else {
+        out = math.Vec3.add(cur, math.Vec3.scale(math.Vec3.add(n1, n2), width))
+    }
+    let delta = math.Vec3.sub(out, cur)
+    let max_len = std.f32.max(width * 4.0f32, 1e-6f32)
+    let dl = math.Vec3.length(delta)
+    if dl > max_len {
+        out = math.Vec3.add(cur, math.Vec3.scale(delta, max_len / dl))
+    }
+    out
+}
+
+priv fn gnb_eval_edge_pos(inst: GnbInst, src: [math.Vec4]) -> math.Vec4 {
+    let pa = gnb_inset_cpu(
+        math.Vec4.truncate(src[inst.a0.to_u64()]),
+        math.Vec4.truncate(src[inst.a1.to_u64()]),
+        math.Vec4.truncate(src[inst.a2.to_u64()]),
+        inst.w,
+    )
+    let p: math.Vec3 = pa
+    if inst.b0 != std.u32.MAX {
+        let pb = gnb_inset_cpu(
+            math.Vec4.truncate(src[inst.b0.to_u64()]),
+            math.Vec4.truncate(src[inst.b1.to_u64()]),
+            math.Vec4.truncate(src[inst.b2.to_u64()]),
+            inst.w,
+        )
+        let ctrl = math.Vec4.truncate(src[inst.a1.to_u64()])
+        let l1 = gnb_lerp3(pa, ctrl, inst.t)
+        let l2 = gnb_lerp3(ctrl, pb, inst.t)
+        p = gnb_lerp3(l1, l2, inst.t)
+    }
+    math.Vec4.new(p.x, p.y, p.z, 1.0f32)
+}
+
+priv fn gnb_eval_vertex_pos(inst: GnbInst, src: [math.Vec4]) -> math.Vec4 {
+    let a = math.Vec4.truncate(src[inst.a0.to_u64()])
+    let b = math.Vec4.truncate(src[inst.a1.to_u64()])
+    let d = math.Vec3.sub(b, a)
+    let len = math.Vec3.length(d)
+    let f: f32 = 0.0f32
+    if len > 1e-7f32 {
+        f = std.f32.clamp(inst.w / len, 0.0f32, 0.45f32)
+    }
+    let p: math.Vec3 = math.Vec3.add(a, math.Vec3.scale(d, f))
+    if inst.b0 != std.u32.MAX {
+        let delta = math.Vec3.sub(math.Vec4.truncate(src[inst.b0.to_u64()]), a)
+        let dl = math.Vec3.length(delta)
+        let step = std.f32.min(inst.w / std.f32.max(dl, 1e-7f32), 0.45f32)
+        let end = math.Vec3.add(a, math.Vec3.scale(delta, step))
+        let l1 = gnb_lerp3(p, a, inst.t)
+        let l2 = gnb_lerp3(a, end, inst.t)
+        p = gnb_lerp3(l1, l2, inst.t)
+    }
+    math.Vec4.new(p.x, p.y, p.z, 1.0f32)
+}
+
+priv fn gnb_eval_edge_uv(inst: GnbInst, uv: [math.Vec2]) -> math.Vec2 {
+    let base = uv[inst.a1.to_u64()]
+    if inst.b0 != std.u32.MAX {
+        let other = uv[inst.b1.to_u64()]
+        math.Vec2.add(base, math.Vec2.scale(math.Vec2.sub(other, base), inst.t))
+    } else {
+        base
+    }
+}
+
+priv fn gnb_eval_vertex_uv(inst: GnbInst, pos: [math.Vec4], uv: [math.Vec2]) -> math.Vec2 {
+    let a3 = math.Vec4.truncate(pos[inst.a0.to_u64()])
+    let b3 = math.Vec4.truncate(pos[inst.a1.to_u64()])
+    let len = math.Vec3.length(math.Vec3.sub(b3, a3))
+    let f: f32 = 0.0f32
+    if len > 1e-7f32 {
+        f = std.f32.clamp(inst.w / len, 0.0f32, 0.45f32)
+    }
+    let a = uv[inst.a0.to_u64()]
+    let b = uv[inst.a1.to_u64()]
+    let start = math.Vec2.add(a, math.Vec2.scale(math.Vec2.sub(b, a), f))
+    if inst.b0 == std.u32.MAX {
+        return start
+    }
+    let dl = math.Vec3.length(math.Vec3.sub(math.Vec4.truncate(pos[inst.b0.to_u64()]), a3))
+    let factor = std.f32.min(inst.w / std.f32.max(dl, 1e-7f32), 0.45f32)
+    let end = gnb_lerp2(a, uv[inst.b0.to_u64()], factor)
+    let l1 = gnb_lerp2(start, a, inst.t)
+    let l2 = gnb_lerp2(a, end, inst.t)
+    gnb_lerp2(l1, l2, inst.t)
+}
+
+priv fn gnb_cap(mut faces: Vec<Vec<u32>>, mut src: Vec<u32>) -> () fails { GnError } {
+    let edges: std.BTreeMap<u64, u32> = std.BTreeMap.new<u64, u32>()
+    let fi: u64 = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        let owner = src[fi]
+        let n = face.len()
+        let i: u64 = 0u64
+        while i < n {
+            let a = face[i]
+            let b = face[(i + 1u64) % n]
+            let key = gnb_edge_key(a, b)
+            let rev = gnb_edge_key(b, a)
+            let removed = edges.remove(rev)
+            if removed is .None {
+                let old = edges.replace(key, owner)
+                if old is .Some(_) {
+                    fail GnError { message: "inconsistent bevel winding" }
+                }
+            }
+            i += 1u64
+        }
+        fi += 1u64
+    }
+
+    let next_map: std.BTreeMap<u32, GnbNext> = std.BTreeMap.new<u32, GnbNext>()
+    let edge_keys = edges.keys_cloned()
+    let ei: u64 = 0u64
+    while ei < edge_keys.len() {
+        let key = edge_keys[ei]
+        let a = (key >> 32u64).to_u32()
+        let b = (key & 0xffffffffu64).to_u32()
+        let owner_opt = edges.get_cloned(key)
+        let owner: u32 = 0u32
+        if owner_opt is .Some(found) {
+            owner = found
+        } else {
+            fail GnError { message: "bevel edge lookup failed" }
+        }
+        let old = next_map.replace(b, GnbNext { a: a, owner: owner })
+        if old is .Some(_) {
+            fail GnError { message: "non-manifold bevel vertex" }
+        }
+        ei += 1u64
+    }
+
+    let running = true
+    while running {
+        let peek = next_map.first_key_value_cloned()
+        if peek is .Some(pair) {
+            let first = pair.0
+            let owner = pair.1.owner
+            let poly: Vec<u32> = Vec.new<u32>()
+            let v: u32 = first
+            let done = false
+            while !done {
+                poly.push(v)
+                let rem = next_map.remove(v)
+                if rem is .Some(item) {
+                    v = item.a
+                } else {
+                    fail GnError { message: "open bevel boundary" }
+                }
+                if v == first {
+                    done = true
+                }
+            }
+            gnb_ensure(poly.len() >= 3u64, "degenerate bevel cap")?
+            faces.push(poly)
+            src.push(owner)
+        } else {
+            running = false
+        }
+    }
+}
+
+priv fn gnb_build_edge_mode(
+    faces: [Vec<u32>],
+    vertex_count: u64,
+    width: f32,
+    segments: u32,
+    mut insts: Vec<GnbInst>,
+    mut faces_out: Vec<Vec<u32>>,
+    mut face_src: Vec<u32>,
+) -> () fails { GnError } {
+    let edge_occ: Map<u64, Vec<GnbOcc>> = Map.new<u64, Vec<GnbOcc>>()
+    let seen: Vec<u32> = Vec.filled<u32>(vertex_count, 0u32)
+    let generation: u32 = 0u32
+    let fi: u64 = 0u64
+    while fi < faces.len() {
+        generation = generation.wrapping_add(1u32)
+        let face = faces[fi]
+        let n = face.len()
+        let i: u64 = 0u64
+        while i < n {
+            let a = face[i]
+            if seen[a.to_u64()] == generation {
+                fail GnError { message: "bevel requires simple faces without repeated vertices" }
+            }
+            seen[a.to_u64()] = generation
+            let b = face[(i + 1u64) % n]
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            let key = gnb_edge_key(lo, hi)
+            edge_occ.push_entry(key, GnbOcc { fi: fi, a: a, b: b })
+            i += 1u64
+        }
+        fi += 1u64
+    }
+
+    let keys = edge_occ.keys()
+    keys.sort()
+
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let key = keys[ki]
+        let occ: Vec<GnbOcc> = match edge_occ.get_cloned(key) {
+            .Some(v) => v,
+            .None => fail GnError { message: "bevel edge lookup failed" },
+        }
+        gnb_ensure(occ.len() == 2u64, "bevel edge mode requires manifold edges")?
+        if occ[0].a != occ[1].b || occ[0].b != occ[1].a {
+            fail GnError { message: "bevel requires consistently oriented manifold edges" }
+        }
+        ki += 1u64
+    }
+
+    let corner_id: Map<GnbCornerKey, u32> = Map.new<GnbCornerKey, u32>()
+    let corner_triples: Vec<GnbCorner> = Vec.new<GnbCorner>()
+    let fi2: u64 = 0u64
+    while fi2 < faces.len() {
+        let face = faces[fi2]
+        let n = face.len()
+        let inset_face: Vec<u32> = Vec.with_capacity<u32>(n)
+        let i: u64 = 0u64
+        while i < n {
+            let prev = face[(i + n - 1u64) % n]
+            let cur = face[i]
+            let next = face[(i + 1u64) % n]
+            let id = insts.len().to_u32()
+            insts.push(gnb_inst_single(prev, cur, next, width))
+            let ckey = GnbCornerKey { fi: fi2, v: cur }
+            let old_id = corner_id.replace(ckey, id)
+            if old_id is .Some(_) {
+                fail GnError { message: "bevel requires simple faces" }
+            }
+            corner_triples.push(GnbCorner { prev: prev, cur: cur, next: next })
+            inset_face.push(id)
+            i += 1u64
+        }
+        faces_out.push(inset_face)
+        face_src.push(fi2.to_u32())
+        fi2 += 1u64
+    }
+
+    let seg_u64 = segments.to_u64()
+    let ki2: u64 = 0u64
+    while ki2 < keys.len() {
+        let key = keys[ki2]
+        let occ: Vec<GnbOcc> = match edge_occ.get_cloned(key) {
+            .Some(v) => v,
+            .None => fail GnError { message: "bevel edge lookup failed" },
+        }
+        let fa = occ[0].fi
+        let u = occ[0].a
+        let v = occ[0].b
+        let fb = occ[1].fi
+
+        let a_u = gnb_corner_get(corner_id, fa, u)?
+        let a_v = gnb_corner_get(corner_id, fa, v)?
+        let b_v = gnb_corner_get(corner_id, fb, v)?
+        let b_u = gnb_corner_get(corner_id, fb, u)?
+
+        let urow: Vec<u32> = Vec.with_capacity<u32>(seg_u64 + 1u64)
+        let vrow: Vec<u32> = Vec.with_capacity<u32>(seg_u64 + 1u64)
+        urow.push(a_u)
+        vrow.push(a_v)
+
+        let ca_u = corner_triples[a_u.to_u64()]
+        let cb_u = corner_triples[b_u.to_u64()]
+        let ca_v = corner_triples[a_v.to_u64()]
+        let cb_v = corner_triples[b_v.to_u64()]
+
+        let r: u64 = 1u64
+        while r < seg_u64 {
+            let t = r.to_f32() / segments.to_f32()
+            let iu = insts.len().to_u32()
+            insts.push(gnb_inst_row(ca_u, cb_u, t, width))
+            let iv = insts.len().to_u32()
+            insts.push(gnb_inst_row(ca_v, cb_v, t, width))
+            urow.push(iu)
+            vrow.push(iv)
+            r += 1u64
+        }
+
+        urow.push(b_u)
+        vrow.push(b_v)
+
+        let rr: u64 = 0u64
+        while rr < seg_u64 {
+            let strip: Vec<u32> = Vec.with_capacity<u32>(4u64)
+            strip.push(vrow[rr])
+            strip.push(urow[rr])
+            strip.push(urow[rr + 1u64])
+            strip.push(vrow[rr + 1u64])
+            faces_out.push(strip)
+            face_src.push(fa.to_u32())
+            rr += 1u64
+        }
+        ki2 += 1u64
+    }
+
+    gnb_cap(mut faces_out, mut face_src)?
+}
+
+priv fn gnb_build_vertex_mode(
+    faces: [Vec<u32>],
+    width: f32,
+    segments: u32,
+    mut insts: Vec<GnbInst>,
+    mut faces_out: Vec<Vec<u32>>,
+    mut face_src: Vec<u32>,
+) -> () fails { GnError } {
+    let point_id: Map<GnbPointKey, u32> = Map.new<GnbPointKey, u32>()
+    let seg_u64 = segments.to_u64()
+    let fi: u64 = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        let n = face.len()
+        let poly: Vec<u32> = Vec.new<u32>()
+        let i: u64 = 0u64
+        while i < n {
+            let a = face[i]
+            let prev = face[(i + n - 1u64) % n]
+            let next = face[(i + 1u64) % n]
+            let s: u64 = 0u64
+            while s <= seg_u64 {
+                let id: u32 = 0u32
+                if s == 0u64 || s == seg_u64 {
+                    let neighbor = if s == 0u64 { prev } else { next }
+                    let key = GnbPointKey { a: a, b: neighbor }
+                    let existing = point_id.lookup(key)
+                    if existing is .Some(found) {
+                        id = found
+                    } else {
+                        insts.push(gnb_inst_vertex_point(a, neighbor, width))
+                        let new_id = insts.len().to_u32() - 1u32
+                        point_id.insert(key, new_id)
+                        id = new_id
+                    }
+                } else {
+                    let inst = gnb_inst_vertex_point(a, prev, width)
+                    inst.b0 = next
+                    inst.t = s.to_f32() / segments.to_f32()
+                    insts.push(inst)
+                    id = insts.len().to_u32() - 1u32
+                }
+                poly.push(id)
+                s += 1u64
+            }
+            i += 1u64
+        }
+        faces_out.push(poly)
+        face_src.push(fi.to_u32())
+        fi += 1u64
+    }
+    gnb_cap(mut faces_out, mut face_src)?
+}
+
+pub fn apply_bevel(cfg: Bevel, mesh: Mesh) -> Mesh fails { GnError } {
+    gnb_ensure(
+        std.f32.is_finite(cfg.width) && cfg.width > 0.0f32,
+        "bevel width must be finite and positive",
+    )?
+    gnb_ensure(cfg.segments >= 1u32, "bevel segments must be at least 1")?
+
+    let orig_n = mesh.vertex_count()
+    let face_count = mesh.topology.face_count()
+    if orig_n == 0u64 || face_count == 0u64 {
+        return mesh.clone()
+    }
+
+    gnb_ensure(
+        mesh.uvs.len() == orig_n,
+        "bevel requires a full-length uv buffer",
+    )?
+    gnb_ensure(
+        mesh.materials.len() == face_count && mesh.smooth.len() == face_count,
+        "bevel requires per-face material and smooth buffers",
+    )?
+
+    let faces = mesh.topology.faces()
+    gnb_ensure(faces.len() == face_count, "inconsistent topology")?
+    let fi: u64 = 0u64
+    while fi < faces.len() {
+        let face = faces[fi]
+        gnb_ensure(
+            face.len() >= 3u64,
+            "bevel requires faces with at least three vertices",
+        )?
+        let k: u64 = 0u64
+        while k < face.len() {
+            let v = face[k]
+            gnb_ensure(
+                v.to_u64() < orig_n,
+                "bevel topology index out of range",
+            )?
+            k += 1u64
+        }
+        fi += 1u64
+    }
+
+    let seg_factor = cfg.segments.to_u64() + 1u64
+    let idx_len = mesh.topology.indices.len()
+    if idx_len > std.u64.MAX / seg_factor {
+        fail GnError { message: "bevel topology index count overflow" }
+    }
+    check_size(idx_len * seg_factor)?
+
+    let insts: Vec<GnbInst> = Vec.new<GnbInst>()
+    let faces_out: Vec<Vec<u32>> = Vec.new<Vec<u32>>()
+    let face_src: Vec<u32> = Vec.new<u32>()
+
+    match cfg.mode {
+        .Edges => gnb_build_edge_mode(
+            faces.view_of(),
+            orig_n,
+            cfg.width,
+            cfg.segments,
+            mut insts,
+            mut faces_out,
+            mut face_src,
+        )?,
+        .Vertices => gnb_build_vertex_mode(
+            faces.view_of(),
+            cfg.width,
+            cfg.segments,
+            mut insts,
+            mut faces_out,
+            mut face_src,
+        )?,
+    }
+
+    gnb_ensure(
+        insts.len() != 0u64 && faces_out.len() != 0u64,
+        "bevel produced no geometry",
+    )?
+    check_size(insts.len())?
+
+    let total_indices: u64 = 0u64
+    let fsum: u64 = 0u64
+    while fsum < faces_out.len() {
+        let flen = faces_out[fsum].len()
+        if total_indices > std.u64.MAX - flen {
+            fail GnError { message: "bevel topology index count overflow" }
+        }
+        total_indices = total_indices + flen
+        fsum += 1u64
+    }
+    check_size(total_indices)?
+
+    let n = insts.len()
+    let src_pos = mesh.positions.view_of()
+    let src_uv = mesh.uvs.view_of()
+    let pos: Vec<math.Vec4> = Vec.with_capacity<math.Vec4>(n)
+    let uvs_out: Vec<math.Vec2> = Vec.with_capacity<math.Vec2>(n)
+    match cfg.mode {
+        .Edges => {
+            let ii: u64 = 0u64
+            while ii < insts.len() {
+                let inst = insts[ii]
+                pos.push(gnb_eval_edge_pos(inst, src_pos))
+                uvs_out.push(gnb_eval_edge_uv(inst, src_uv))
+                ii += 1u64
+            }
+        },
+        .Vertices => {
+            let ii: u64 = 0u64
+            while ii < insts.len() {
+                let inst = insts[ii]
+                pos.push(gnb_eval_vertex_pos(inst, src_pos))
+                uvs_out.push(gnb_eval_vertex_uv(inst, src_pos, src_uv))
+                ii += 1u64
+            }
+        },
+    }
+
+    let topo = Topology.default()
+    let tf: u64 = 0u64
+    while tf < faces_out.len() {
+        topo.push_vec(faces_out[tf])
+        tf += 1u64
+    }
+    let materials = gather(mesh.materials.view_of(), face_src.view_of())?
+    let smooth = gather(mesh.smooth.view_of(), face_src.view_of())?
+    Mesh.from_parts(pos, uvs_out, topo, materials, smooth)?
+}
+
+pub fn Bevel.apply(cfg: Bevel, mesh: Mesh) -> Mesh fails { GnError } {
+    apply_bevel(cfg, mesh)?
+}

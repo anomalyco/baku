@@ -1,0 +1,173 @@
+namespace ba_frames
+
+// Short-lived proof of which exact file versions passed content validation.
+// Scope the serialized set to the previously verified build. Never apply it
+// to unpinned renderer output.
+
+pub struct Versions {
+    priv previous: Set<str>
+    priv checked: Set<str>
+}
+
+pub fn Versions.new() -> Versions {
+    Versions { previous: Set.new<str>(), checked: Set.new<str>() }
+}
+
+pub fn Versions.has_previous(v: Versions) -> bool {
+    v.previous.len() > 0u64
+}
+
+pub fn Versions.token(path: str, expected: str) -> Option<str> needs { FramesOs } {
+    ver_token(path.clone(), path.clone(), expected)
+}
+
+pub fn Versions.has_previous_token(v: Versions, tok: str) -> bool {
+    v.previous.contains(tok)
+}
+
+pub fn Versions.record_checked(mut v: Versions, tok: str) {
+    let _ = v.checked.insert(tok.clone())
+}
+
+pub fn Versions.unchanged(v: Versions, path: str, expected: str) -> bool needs { FramesOs } {
+    match ver_token(path.clone(), path.clone(), expected) {
+        .Some(tok) => v.previous.contains(tok)
+        .None => false
+    }
+}
+
+// Check that a previously verified input did not change during a
+// private copy. An unknown version requires hashing the copy.
+pub fn Versions.copy_checked(v: Versions, source: str, stage: str, expected: str) -> Result<bool, str> needs { FramesOs, std.sys.Fs } {
+    let before = ver_token(source.clone(), source.clone(), expected.clone())
+    let len = try {
+        std.sys.Fs.copy_file(source.clone(), stage.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    let st = try {
+        std.sys.Fs.stat(stage.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(std.sys.IoKind.message(kind)) }
+    }
+    if len != st.len {
+        return .Err("short private copy")
+    }
+    let before_tok = match before {
+        .Some(tok) => tok
+        .None => { return .Ok(false) }
+    }
+    if !v.previous.contains(before_tok.clone()) {
+        return .Ok(false)
+    }
+    match ver_token(source.clone(), source.clone(), expected) {
+        .Some(after) => .Ok(after == before_tok)
+        .None => .Ok(false)
+    }
+}
+
+// Record a private staging file under its eventual name. Only the
+// parent directory is renamed at publication, not the file itself.
+pub fn Versions.published(mut v: Versions, stage: str, dest: str, expected: str) needs { FramesOs } {
+    match ver_token(stage.clone(), dest.clone(), expected) {
+        .Some(tok) => { let _ = v.checked.insert(tok) }
+        .None => {}
+    }
+}
+
+pub fn Versions.restore(bytes: [u8]) -> Result<Versions, str> {
+    let n = bytes.len()
+    if (n % 32u64) != 0u64 {
+        return .Err("truncated validation set")
+    }
+    let previous = Set.new<str>()
+    let i: u64 = 0u64
+    while i < n {
+        let chunk = bytes[i..i + 32u64]
+        let _ = previous.insert(std.enc.hex_str(chunk))
+        i = i + 32u64
+    }
+    .Ok(Versions { previous: previous, checked: Set.new<str>() })
+}
+
+pub fn Versions.snapshot(v: Versions) -> Vec<u8> {
+    let values = Vec.new<str>()
+    for item in v.checked.items_view() {
+        values.push(item.clone())
+    }
+    values.sort()
+    let out = Vec.with_capacity<u8>(values.len() * 32u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        let raw = try {
+            std.enc.hex_decode_vec(values[i].clone())?
+        } catch {
+            _ => Vec.new<u8>()
+        }
+        out.push_bytes(raw.view_of())
+        i = i + 1u64
+    }
+    out
+}
+
+// The expected digest comes from the caller's independent proof. A
+// failed check or a change during I/O must never seed a later hit.
+pub fn Versions.verify(mut v: Versions, path: str, expected: str, check: () -> Result<(), str>) -> Result<(), str> needs { FramesOs, std.sys.Fs } {
+    let attempt: u64 = 0u64
+    while attempt < 4u64 {
+        attempt = attempt + 1u64
+        let before = match ver_token(path.clone(), path.clone(), expected.clone()) {
+            .Some(tok) => tok
+            .None => { return check() }
+        }
+        if !v.previous.contains(before.clone()) {
+            check()?
+            let same = match ver_token(path.clone(), path.clone(), expected.clone()) {
+                .Some(after) => after == before
+                .None => false
+            }
+            if !same {
+                continue
+            }
+        }
+        let _ = v.checked.insert(before)
+        return .Ok(())
+    }
+    .Err("changed during verification: ${path}")
+}
+
+priv fn ver_token(path: str, name: str, expected: str) -> Option<str> needs { FramesOs } {
+    let raw = match fos_lstat_token(path) {
+        .Some(v) => v
+        .None => { return .None }
+    }
+    if raw.len() < 56u64 {
+        return .None
+    }
+    let dev = std.bytes.load_u64_le(raw, 0u64)
+    let ino = std.bytes.load_u64_le(raw, 8u64)
+    let len = std.bytes.load_u64_le(raw, 16u64)
+    let mtime = std.bytes.load_u64_le(raw, 24u64)
+    let mtime_nsec = std.bytes.load_u64_le(raw, 32u64)
+    let ctime = std.bytes.load_u64_le(raw, 40u64)
+    let ctime_nsec = std.bytes.load_u64_le(raw, 48u64)
+    // ctime changes on an in-place edit even if mtime is restored. Do not
+    // use second-resolution metadata, symlinks or non-regular files.
+    if ctime_nsec == 0u64 || ino == 0u64 {
+        return .None
+    }
+    let payload = std.bytes.Bytes.with_capacity(128u64 + expected.len() + name.len())
+    payload.push_str("validated-file:v1")
+    payload.push_u64_le(dev)
+    payload.push_u64_le(ino)
+    payload.push_u64_le(len)
+    payload.push_u64_le(mtime)
+    payload.push_u64_le(mtime_nsec)
+    payload.push_u64_le(ctime)
+    payload.push_u64_le(ctime_nsec)
+    payload.push_bytes(std.bytes.of_str(expected).view_of())
+    payload.push_byte(0u8)
+    payload.push_bytes(std.bytes.of_str(name).view_of())
+    let digest = std.crypto.sha256(payload.view_of())
+    .Some(std.enc.hex_32(digest))
+}

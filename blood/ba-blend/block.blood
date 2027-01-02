@@ -1,0 +1,117 @@
+namespace ba_blend
+
+// Blend-file block (`LargeBHead8`) header parsing and encoding for Blender 5.0+.
+
+/// One 32-byte `LargeBHead8` block header and the location of its payload.
+@derive(Copy, Eq, Hash, Show)
+pub struct Block {
+    /// Four-byte block code, e.g. `b"OB\0\0"`, `b"DATA"`, or `b"DNA1"`.
+    pub code: [u8; 4],
+    /// Block address at save time, used to resolve pointers.
+    pub old: u64,
+    /// Index into the DNA struct table (`SDNAnr`).
+    pub sdna: u64,
+    /// Number of structs in the payload (`nr`).
+    pub count: u64,
+    /// Payload length in bytes.
+    pub len: u64,
+    /// Absolute offset of the payload in the raw file (immediately after this header).
+    pub start: u64,
+}
+
+/// Parse the 32-byte `LargeBHead8` block header at `offset` in `bytes`,
+/// validating that the payload lies within `bytes`.
+pub fn Block.parse(bytes: [u8], offset: u64, header: Header) -> Result<Block, BlendError> {
+    match Header.validate(header) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let header_end = match bl_checked_add(offset, header.block_size()) {
+        .Some(v) => v,
+        .None => return .Err(err_invalid("block header offset overflow")),
+    }
+    if header_end > bytes.len() {
+        return .Err(err_invalid("truncated block header"))
+    }
+    let code: [u8; 4] = [
+        bytes[offset],
+        bytes[offset + 1u64],
+        bytes[offset + 2u64],
+        bytes[offset + 3u64],
+    ]
+    let sdna_raw = std.bytes.load_u32_le(bytes, offset + 4u64)
+    if sdna_raw > 0x7fffffffu32 {
+        return .Err(err_invalid("negative 32-bit block field"))
+    }
+    let sdna = sdna_raw.to_u64()
+    let old = std.bytes.load_u64_le(bytes, offset + 8u64)
+    let len_raw = std.bytes.load_u64_le(bytes, offset + 16u64)
+    if len_raw > 0x7fffffffffffffffu64 {
+        return .Err(err_invalid("negative 64-bit block field"))
+    }
+    let count_raw = std.bytes.load_u64_le(bytes, offset + 24u64)
+    if count_raw > 0x7fffffffffffffffu64 {
+        return .Err(err_invalid("negative 64-bit block field"))
+    }
+    let start = header_end
+    let payload_end = match bl_checked_add(start, len_raw) {
+        .Some(v) => v,
+        .None => return .Err(err_invalid("block payload offset overflow")),
+    }
+    if payload_end > bytes.len() {
+        return .Err(err_invalid("truncated block payload"))
+    }
+    .Ok(Block {
+        code: code,
+        old: old,
+        sdna: sdna,
+        count: count_raw,
+        len: len_raw,
+        start: start,
+    })
+}
+
+/// Validate that this block's header fields fit in `LargeBHead8`.
+pub fn Block.validate_header(b: Block, header: Header) -> Result<(), BlendError> {
+    match Header.validate(header) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    if b.sdna > 0x7fffffffu64 {
+        return .Err(err_invalid("struct index too large for block header"))
+    }
+    if b.len > 0x7fffffffffffffffu64 {
+        return .Err(err_invalid("block length too large for 64-bit field"))
+    }
+    if b.count > 0x7fffffffffffffffu64 {
+        return .Err(err_invalid("struct count too large for 64-bit field"))
+    }
+    .Ok(())
+}
+
+/// Append this block's 32-byte `LargeBHead8` header bytes into `out`.
+pub fn Block.encode_into(b: Block, header: Header, mut out: Vec<u8>) -> Result<(), BlendError> {
+    match Block.validate_header(b, header) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    out.push(b.code[0])
+    out.push(b.code[1])
+    out.push(b.code[2])
+    out.push(b.code[3])
+    out.push_u32_le(b.sdna.to_u32())
+    out.push_u64_le(b.old)
+    out.push_u64_le(b.len)
+    out.push_u64_le(b.count)
+    .Ok(())
+}
+
+/// Encode just this block's 32-byte `LargeBHead8` header bytes.
+pub fn Block.encode(b: Block, header: Header) -> Result<Vec<u8>, BlendError> {
+    let out = Vec.with_capacity<u8>(header.block_size())
+    match Block.encode_into(b, header, mut out) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    .Ok(out)
+}

@@ -1,0 +1,679 @@
+namespace ba_anim.fullbody_ik
+
+// Full-body IK solver entry points, balance/CoM support queries, rig construction
+// from request joints, and top-level result assembly.
+
+priv fn fbs_role_mass(role: HumanoidRole) -> f32 {
+    match role {
+        .Pelvis => 0.16f32,
+        .Spine | .Spine1 => 0.11f32,
+        .Chest => 0.10f32,
+        .Neck | .Head => 0.04f32,
+        .LUpperArm | .RUpperArm => 0.03f32,
+        .LForearm | .RForearm => 0.025f32,
+        .LHand | .RHand => 0.025f32,
+        .LThigh | .RThigh => 0.10f32,
+        .LShin | .RShin => 0.065f32,
+        .LFoot | .RFoot => 0.065f32,
+        .LToe | .RToe => 0.02f32,
+        .LShoulder | .RShoulder => 0.02f32,
+    }
+}
+
+priv fn fbs_compute_com(rig: Rig) -> math.Vec3 {
+    let n = rig.world_pos.len()
+    if n == 0u64 {
+        return math.Vec3.ZERO
+    }
+    let weighted = math.Vec3.ZERO
+    let total_weight = 0.0f32
+    let recognized = 0u64
+    for i in 0u64..n {
+        let has_role = match rig.roles[i] {
+            .Some(_) => true,
+            .None => false,
+        }
+        if has_role {
+            let role = match rig.roles[i] {
+                .Some(r) => r,
+                .None => HumanoidRole.Pelvis,
+            }
+            let w = fbs_role_mass(role)
+            weighted = weighted.add(rig.world_pos[i].scale(w))
+            total_weight += w
+            recognized += 1u64
+        }
+    }
+    if recognized == 0u64 || total_weight <= 1.0e-6f32 {
+        let sum = math.Vec3.ZERO
+        for i in 0u64..n {
+            sum = sum.add(rig.world_pos[i])
+        }
+        return sum.scale(1.0f32 / n.to_f32())
+    }
+    weighted.scale(1.0f32 / total_weight)
+}
+
+priv fn fbs_pin_kind_is_leg(kind: PinKind) -> bool {
+    match kind {
+        .Leg { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn fbs_floor_support_points(plans: Vec<PinPlan>) -> Vec<math.Vec2> {
+    let points = Vec.new<math.Vec2>()
+    for pi in 0u64..plans.len() {
+        let plan = plans[pi]
+        if plan.mode != PinMode.Floor {
+            continue
+        }
+        if !fbs_pin_kind_is_leg(plan.kind) {
+            continue
+        }
+        let p = math.Vec2.new(plan.joint_target.x, plan.joint_target.y)
+        let duplicate = false
+        for qi in 0u64..points.len() {
+            if points[qi].distance_sq(p) < 1.0e-10f32 {
+                duplicate = true
+            }
+        }
+        if !duplicate {
+            points.push(p)
+        }
+    }
+    points
+}
+
+priv fn fbs_v2_total_cmp(a: math.Vec2, b: math.Vec2) -> std.Ordering {
+    let cx = ba_anim.f32_total_cmp(a.x, b.x)
+    if cx == std.Ordering.Equal {
+        ba_anim.f32_total_cmp(a.y, b.y)
+    } else {
+        cx
+    }
+}
+
+priv fn fbs_cross2(o: math.Vec2, a: math.Vec2, b: math.Vec2) -> f32 {
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+priv fn fbs_convex_hull_2d(points: Vec<math.Vec2>) -> Vec<math.Vec2> {
+    let pts = points.clone()
+    pts.sort_by { a, b => fbs_v2_total_cmp(a, b) }
+    let uniq = Vec.with_capacity<math.Vec2>(pts.len())
+    for pi in 0u64..pts.len() {
+        let p = pts[pi]
+        let duplicate = false
+        for qi in 0u64..uniq.len() {
+            if p.distance_sq(uniq[qi]) < 1.0e-12f32 {
+                duplicate = true
+            }
+        }
+        if !duplicate {
+            uniq.push(p)
+        }
+    }
+    if uniq.len() <= 1u64 {
+        return uniq
+    }
+    let lower = Vec.new<math.Vec2>()
+    for pi in 0u64..uniq.len() {
+        let p = uniq[pi]
+        while lower.len() >= 2u64 {
+            let n = lower.len()
+            if fbs_cross2(lower[n - 2u64], lower[n - 1u64], p) <= 0.0f32 {
+                lower.truncate(n - 1u64)
+            } else {
+                break
+            }
+        }
+        lower.push(p)
+    }
+    let upper = Vec.new<math.Vec2>()
+    for ri in 0u64..uniq.len() {
+        let p = uniq[uniq.len() - 1u64 - ri]
+        while upper.len() >= 2u64 {
+            let n = upper.len()
+            if fbs_cross2(upper[n - 2u64], upper[n - 1u64], p) <= 0.0f32 {
+                upper.truncate(n - 1u64)
+            } else {
+                break
+            }
+        }
+        upper.push(p)
+    }
+    if lower.len() > 0u64 {
+        lower.truncate(lower.len() - 1u64)
+    }
+    if upper.len() > 0u64 {
+        upper.truncate(upper.len() - 1u64)
+    }
+    for ui in 0u64..upper.len() {
+        lower.push(upper[ui])
+    }
+    if lower.is_empty() {
+        uniq
+    } else {
+        lower
+    }
+}
+
+priv fn fbs_closest_on_segment(p: math.Vec2, a: math.Vec2, b: math.Vec2) -> (math.Vec2, f32) {
+    let ab = b.sub(a)
+    let denom = ab.length_sq()
+    let t = if denom > 1.0e-12f32 {
+        std.f32.clamp(p.sub(a).dot(ab) / denom, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let closest = a.add(ab.scale(t))
+    (closest, p.distance(closest))
+}
+
+priv fn fbs_point_in_convex_polygon(p: math.Vec2, hull: Vec<math.Vec2>) -> bool {
+    let n = hull.len()
+    if n < 3u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let a = hull[i]
+        let b = hull[(i + 1u64) % n]
+        let edge = b.sub(a)
+        let rel = p.sub(a)
+        let cross = edge.x * rel.y - edge.y * rel.x
+        if cross < -1.0e-6f32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fbs_support_query(points: Vec<math.Vec2>, p: math.Vec2) -> (f32, math.Vec2) {
+    if points.is_empty() {
+        return (0.0f32, p)
+    }
+    if points.len() == 1u64 {
+        let c = points[0]
+        let radius = 0.05f32
+        let delta = p.sub(c)
+        let dist = delta.length()
+        if dist <= radius {
+            return (0.0f32, p)
+        }
+        let dir = delta.scale(1.0f32 / dist)
+        return (dist - radius, c.add(dir.scale(radius)))
+    }
+    let hull = fbs_convex_hull_2d(points)
+    if hull.len() <= 1u64 {
+        let c = if hull.len() > 0u64 { hull[0] } else { points[0] }
+        let delta = p.sub(c)
+        let dist = delta.length()
+        let radius = 0.05f32
+        if dist <= radius {
+            return (0.0f32, p)
+        }
+        return (dist - radius, c.add(delta.scale(1.0f32 / dist).scale(radius)))
+    }
+    let padding = 0.03f32
+    let hull_closest = hull[0]
+    let hull_dist = std.f32.INFINITY
+    if hull.len() == 2u64 {
+        let seg = fbs_closest_on_segment(p, hull[0], hull[1])
+        hull_closest = seg.0
+        hull_dist = seg.1
+    } else if fbs_point_in_convex_polygon(p, hull) {
+        hull_closest = p
+        hull_dist = 0.0f32
+    } else {
+        for i in 0u64..hull.len() {
+            let a = hull[i]
+            let b = hull[(i + 1u64) % hull.len()]
+            let seg = fbs_closest_on_segment(p, a, b)
+            if seg.1 < hull_dist {
+                hull_closest = seg.0
+                hull_dist = seg.1
+            }
+        }
+    }
+    if hull_dist <= padding {
+        return (0.0f32, p)
+    }
+    let dir = p.sub(hull_closest).scale(1.0f32 / hull_dist)
+    let closest = hull_closest.add(dir.scale(padding))
+    (hull_dist - padding, closest)
+}
+
+priv fn fbs_max_pin_error(rig: Rig, plans: Vec<PinPlan>) -> f32 {
+    let worst = 0.0f32
+    for pi in 0u64..plans.len() {
+        let plan = plans[pi]
+        let err = rig.world_pos[plan.joint_idx].distance(plan.joint_target)
+        if std.f32.is_finite(err) {
+            worst = std.f32.max(worst, err)
+        }
+    }
+    worst
+}
+
+priv fn fbs_mark_active(mut active: Vec<bool>, rig: Rig, start: u64) {
+    let idx = start
+    while !active[idx] {
+        active[idx] = true
+        match rig.parent[idx] {
+            .Some(p) => idx = p,
+            .None => return,
+        }
+    }
+}
+
+priv fn fbs_build_rig(joints: Vec<JointInput>) -> (Rig, Map<str, u64>) fails { ba_anim.AnimError } {
+    let n = joints.len()
+    let ids = Map.with_capacity<str, u64>(n)
+    let tokens = Vec.with_capacity<str>(n)
+    let parent: Vec<Option<u64>> = Vec.filled(n, Option.None)
+    let children = Vec.with_capacity<Vec<u64>>(n)
+    for _ in 0u64..n {
+        children.push(Vec.new<u64>())
+    }
+    let roles = Vec.with_capacity<Option<HumanoidRole>>(n)
+    let local_pos = Vec.with_capacity<math.Vec3>(n)
+    let local_rot = Vec.with_capacity<math.Quat>(n)
+    let rest_local_pos = Vec.with_capacity<math.Vec3>(n)
+    let rest_local_rot = Vec.with_capacity<math.Quat>(n)
+
+    for i in 0u64..n {
+        let joint = joints[i]
+        if joint.id.is_empty() {
+            fail ba_anim.err("joint id must not be empty")
+        }
+        if ids.contains_str(joint.id) {
+            fail ba_anim.err("duplicate joint id `${joint.id}`")
+        }
+        ids.insert(joint.id.clone(), i)
+        let token = normalize_bone_token(joint.id)
+        let lp = parse_vec3(joint.local_pos, "joint local_pos")?
+        let lr = parse_quat(joint.local_rot, "joint local_rot")?
+        let rlp = match joint.rest_local_pos {
+            .Some(v) => parse_vec3(v, "joint rest_local_pos")?,
+            .None => lp,
+        }
+        let rlr = match joint.rest_local_rot {
+            .Some(v) => parse_quat(v, "joint rest_local_rot")?,
+            .None => lr,
+        }
+        local_pos.push(lp)
+        local_rot.push(lr)
+        rest_local_pos.push(rlp)
+        rest_local_rot.push(rlr)
+        let role: Option<HumanoidRole> = match joint.role {
+            .Some(r) => .Some(r),
+            .None => HumanoidRole.from_bone_name(token),
+        }
+        roles.push(role)
+        tokens.push(token)
+    }
+
+    let has_primary_pelvis = false
+    for i in 0u64..n {
+        let explicit_role = match joints[i].role {
+            .Some(_) => true,
+            .None => false,
+        }
+        let is_pelvis = match roles[i] {
+            .Some(r) => r == HumanoidRole.Pelvis,
+            .None => false,
+        }
+        if is_pelvis && (explicit_role || tokens[i] != "body_world") {
+            has_primary_pelvis = true
+        }
+    }
+    if has_primary_pelvis {
+        for i in 0u64..n {
+            let no_role = match joints[i].role {
+                .Some(_) => false,
+                .None => true,
+            }
+            if no_role && tokens[i] == "body_world" {
+                roles[i] = Option.None
+            }
+        }
+    }
+
+    for i in 0u64..n {
+        match joints[i].parent {
+            .Some(parent_id) => {
+                let p = match ids.lookup(parent_id) {
+                    .Some(v) => v,
+                    .None => fail ba_anim.err("joint `${joints[i].id}` has unknown parent `${parent_id}`"),
+                }
+                if p == i {
+                    fail ba_anim.err("joint `${joints[i].id}` cannot parent itself")
+                }
+                parent[i] = .Some(p)
+                children[p].push(i)
+            }
+            .None => {}
+        }
+    }
+
+    let state = Vec.filled(n, 0u8)
+    let order = Vec.with_capacity<u64>(n)
+    let order_pos = Vec.filled(n, 0u64)
+    let subtree_end = Vec.filled(n, 0u64)
+    for i in 0u64..n {
+        match parent[i] {
+            .None => {
+                if state[i] == 0u8 {
+                    walk_order(i, children, mut state, mut order, mut order_pos, mut subtree_end)?
+                }
+            }
+            .Some(_) => {}
+        }
+    }
+    for i in 0u64..n {
+        if state[i] != 2u8 {
+            fail ba_anim.err("joint hierarchy contains a cycle")
+        }
+    }
+
+    let rig = Rig {
+        tokens: move tokens,
+        roles: move roles,
+        parent: move parent,
+        order: move order,
+        active_order: Vec.new<u64>(),
+        active_mask: Vec.new<bool>(),
+        order_pos: move order_pos,
+        subtree_end: move subtree_end,
+        local_pos: move local_pos,
+        local_rot: move local_rot,
+        rest_local_pos: move rest_local_pos,
+        rest_local_rot: move rest_local_rot,
+        world_pos: Vec.filled(n, math.Vec3.ZERO),
+        world_rot: Vec.filled(n, math.Quat.IDENTITY),
+        rest_world_pos: Vec.new<math.Vec3>(),
+        rest_world_rot: Vec.new<math.Quat>(),
+    }
+    rig_compute_rest_fk(mut rig)
+    rig_fk(mut rig)
+    fbs_validate_rig_transforms(rig)?
+    (rig, ids)
+}
+
+priv fn fbs_vec3_is_finite(v: math.Vec3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+priv fn fbs_quat_is_valid(q: math.Quat) -> bool {
+    let lsq = math.Quat.length_sq(q)
+    std.f32.is_finite(q.x)
+        && std.f32.is_finite(q.y)
+        && std.f32.is_finite(q.z)
+        && std.f32.is_finite(q.w)
+        && std.f32.is_finite(lsq)
+        && lsq > 0.0f32
+}
+
+priv fn fbs_validate_rig_transforms(rig: Rig) -> () fails { ba_anim.AnimError } {
+    let n = rig.local_pos.len()
+    for i in 0u64..n {
+        if !fbs_vec3_is_finite(rig.local_pos[i]) {
+            fail ba_anim.err("joint ${i} local_pos is not finite")
+        }
+        if !fbs_quat_is_valid(rig.local_rot[i]) {
+            fail ba_anim.err("joint ${i} local_rot is not finite")
+        }
+        if !fbs_vec3_is_finite(rig.world_pos[i]) {
+            fail ba_anim.err("joint ${i} world_pos is not finite")
+        }
+        if !fbs_quat_is_valid(rig.world_rot[i]) {
+            fail ba_anim.err("joint ${i} world_rot is not finite")
+        }
+    }
+    for i in 0u64..rig.rest_world_pos.len() {
+        if !fbs_vec3_is_finite(rig.rest_world_pos[i]) {
+            fail ba_anim.err("joint ${i} rest world_pos is not finite")
+        }
+        if !fbs_quat_is_valid(rig.rest_world_rot[i]) {
+            fail ba_anim.err("joint ${i} rest world_rot is not finite")
+        }
+    }
+}
+
+priv fn fbs_solve_impl(req: FullBodyIkRequest, solve_us: u64) -> FullBodyIkResult fails { ba_anim.AnimError } {
+    if !std.f32.is_finite(req.floor_z) {
+        fail ba_anim.err("floor_z must be finite")
+    }
+    let iterations = if req.iterations < 1u64 { 1u64 } else { req.iterations }
+    let n = req.joints.len()
+
+    let (rig, ids) = fbs_build_rig(req.joints)?
+    let pelvis_idx = match rig_role_idx(rig, HumanoidRole.Pelvis) {
+        .Some(v) => v,
+        .None => {
+            if rig.order.len() > 0u64 { rig.order[0] } else { 0u64 }
+        }
+    }
+    let forward = determine_forward(rig)
+    let model = build_biomechanical_model(rig, forward)
+    let plans = build_pin_plans(rig, req.pins, req.floor_z, ids)?
+
+    let drag: Option<DragSpec> = match req.drag {
+        .Some(d) => {
+            let idx = match ids.lookup(d.joint_id) {
+                .Some(v) => v,
+                .None => fail ba_anim.err("drag joint `${d.joint_id}` not found"),
+            }
+            match d.mode {
+                .Pull => {
+                    let pos = match d.target_pos {
+                        .Some(p) => p,
+                        .None => fail ba_anim.err("pull drag requires target_pos"),
+                    }
+                    .Some(DragSpec {
+                        idx: idx,
+                        mode: d.mode,
+                        target_pos: .Some(parse_vec3(pos, "drag target_pos")?),
+                        target_rot: .None,
+                    })
+                }
+                .Rotate => {
+                    let rot = match d.target_rot {
+                        .Some(r) => r,
+                        .None => fail ba_anim.err("rotate drag requires target_rot"),
+                    }
+                    .Some(DragSpec {
+                        idx: idx,
+                        mode: d.mode,
+                        target_pos: .None,
+                        target_rot: .Some(parse_quat(rot, "drag target_rot")?),
+                    })
+                }
+            }
+        }
+        .None => Option.None,
+    }
+
+    // Mark only IK-relevant joints (and their ancestors) active during iterative solving
+    // so large finger/face/prop leaf subtrees are updated once at the end.
+    if n > 0u64 {
+        let active = Vec.filled(n, false)
+        fbs_mark_active(mut active, rig, pelvis_idx)
+        for i in 0u64..rig.roles.len() {
+            let has_role = match rig.roles[i] {
+                .Some(_) => true,
+                .None => false,
+            }
+            if has_role {
+                fbs_mark_active(mut active, rig, i)
+            }
+        }
+        for ci in 0u64..model.forearms.len() {
+            let chain = model.forearms[ci]
+            fbs_mark_active(mut active, rig, chain.fore)
+            fbs_mark_active(mut active, rig, chain.hand)
+            for hi in 0u64..chain.helpers.len() {
+                let h = chain.helpers[hi].1
+                fbs_mark_active(mut active, rig, h.idx)
+            }
+        }
+        for pi in 0u64..plans.len() {
+            let p = plans[pi]
+            fbs_mark_active(mut active, rig, p.joint_idx)
+        }
+        match drag {
+            .Some(d) => fbs_mark_active(mut active, rig, d.idx),
+            .None => {}
+        }
+        let active_order = Vec.with_capacity<u64>(rig.order.len())
+        for k in 0u64..rig.order.len() {
+            let i = rig.order[k]
+            if active[i] {
+                active_order.push(i)
+            }
+        }
+        rig.active_order = active_order
+        rig.active_mask = active
+    }
+
+    let support_points = fbs_floor_support_points(plans)
+    let has_drag = match drag {
+        .Some(_) => true,
+        .None => false,
+    }
+    let needs_solver = has_drag || !plans.is_empty() || req.balance
+
+    if needs_solver {
+        match drag {
+            .Some(spec) => {
+                if spec.mode == DragMode.Pull {
+                    solve_drag_pull(mut rig, model, spec, plans, pelvis_idx, req.floor_z, forward, true)
+                } else {
+                    solve_drag_rotate(mut rig, model, spec)
+                }
+            }
+            .None => {}
+        }
+        enforce_biomechanical_limits(mut rig, model)
+
+        for _ in 0u64..iterations {
+            match drag {
+                .Some(spec) => {
+                    if spec.mode == DragMode.Pull {
+                        maintain_limb_drag(mut rig, model, spec, pelvis_idx, req.floor_z, forward, plans)
+                    } else {
+                        solve_drag_rotate(mut rig, model, spec)
+                    }
+                }
+                .None => {}
+            }
+            let dragged: Option<u64> = match drag {
+                .Some(d) => .Some(d.idx),
+                .None => Option.None,
+            }
+            enforce_pins(mut rig, model, plans, pelvis_idx, req.floor_z, forward, dragged)
+
+            if req.balance && !support_points.is_empty() {
+                let com = fbs_compute_com(rig)
+                let com_xy = math.Vec2.new(com.x, com.y)
+                let query = fbs_support_query(support_points, com_xy)
+                let support_distance = query.0
+                let closest = query.1
+                if support_distance > 1.0e-5f32 {
+                    let shift = closest.sub(com_xy).scale(0.85f32)
+                    rig_translate_world(mut rig, pelvis_idx, math.Vec3.new(shift.x, shift.y, 0.0f32))
+                    if !plans.is_empty() {
+                        project_pelvis_for_pins(
+                            mut rig,
+                            plans,
+                            pelvis_idx,
+                            req.floor_z,
+                            0.9995f32,
+                            req.floor_z + FLOOR_EPS,
+                        )
+                    }
+                    enforce_pins(mut rig, model, plans, pelvis_idx, req.floor_z, forward, dragged)
+                    match drag {
+                        .Some(spec) => {
+                            maintain_limb_drag(mut rig, model, spec, pelvis_idx, req.floor_z, forward, plans)
+                            enforce_pins(mut rig, model, plans, pelvis_idx, req.floor_z, forward, dragged)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            enforce_biomechanical_limits(mut rig, model)
+        }
+    }
+
+    // Final authoritative anatomical clamp + full FK pass across all leaf bones.
+    if n > 0u64 {
+        enforce_biomechanical_limits(mut rig, model)
+        rig_fk(mut rig)
+    }
+
+    let joints = Vec.with_capacity<SolvedJoint>(n)
+    for i in 0u64..n {
+        let lp = rig.local_pos[i]
+        let lr = rig.local_rot[i]
+        let wp = rig.world_pos[i]
+        let wr = rig.world_rot[i]
+        joints.push(SolvedJoint {
+            id: req.joints[i].id.clone(),
+            local_pos: [lp.x, lp.y, lp.z],
+            local_rot: [lr.x, lr.y, lr.z, lr.w],
+            world_pos: [wp.x, wp.y, wp.z],
+            world_rot: [wr.x, wr.y, wr.z, wr.w],
+        })
+    }
+    let com = fbs_compute_com(rig)
+    let support_distance = if support_points.is_empty() {
+        0.0f32
+    } else {
+        let query = fbs_support_query(support_points, math.Vec2.new(com.x, com.y))
+        query.0
+    }
+    let pin_error = fbs_max_pin_error(rig, plans)
+
+    fbs_validate_rig_transforms(rig)?
+    if !fbs_vec3_is_finite(com) {
+        fail ba_anim.err("solved center of mass is not finite")
+    }
+    if !std.f32.is_finite(support_distance) {
+        fail ba_anim.err("solved support distance is not finite")
+    }
+    if !std.f32.is_finite(pin_error) {
+        fail ba_anim.err("solved max pin error is not finite")
+    }
+
+    FullBodyIkResult {
+        joints: move joints,
+        com: [com.x, com.y, com.z],
+        support_distance: support_distance,
+        max_pin_error: pin_error,
+        solve_us: solve_us,
+    }
+}
+
+/// Solve a full-body IK request with pinned feet, optional drag, CoM balance and
+/// hard biomechanical joint constraints. Pure variant reports solve_us = 0;
+/// callers that need elapsed microseconds should use `solve_fullbody_ik_timed`.
+pub fn solve_fullbody_ik(req: FullBodyIkRequest) -> FullBodyIkResult fails { ba_anim.AnimError } {
+    fbs_solve_impl(req, 0u64)?
+}
+
+/// Timed full-body IK solve reporting elapsed microseconds via std.sys.Clock.
+pub fn solve_fullbody_ik_timed(req: FullBodyIkRequest) -> FullBodyIkResult needs { std.sys.Clock } fails { ba_anim.AnimError } {
+    let t0 = std.sys.Clock.now()
+    let out = fbs_solve_impl(req, 0u64)?
+    let t1 = std.sys.Clock.now()
+    let solve_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    FullBodyIkResult {
+        joints: out.joints,
+        com: out.com,
+        support_distance: out.support_distance,
+        max_pin_error: out.max_pin_error,
+        solve_us: solve_us,
+    }
+}

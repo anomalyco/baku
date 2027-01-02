@@ -1,0 +1,369 @@
+namespace ba_edit
+
+// Seal selected disk bytes into ordinary, immutable edit reels. PNG frames
+// keep exact bytes when their IHDR already matches the canvas; movies and
+// resized PNGs pass through Triangle resampling and PNG encoding.
+
+priv fn tki_is_png_hint(path: str) -> bool {
+    let n = path.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if path.byte(i) == 47u8 {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let name = path[start..n]
+    takes_extension(name) == "png"
+}
+
+priv fn tki_png_rgb(
+    image: ba_imaging.RgbImage,
+    size: [u32; 2],
+) -> Vec<u8> fails { ba_edit.Error } {
+    let iw = image.width
+    let ih = image.height
+    let out_img: ba_imaging.RgbImage = if iw == size[0] && ih == size[1] {
+        image.clone()
+    } else {
+        ba_imaging.resize_rgb8(image.clone(), size[0], size[1], ba_imaging.ResizeFilter.Triangle) catch {
+            e => fail ba_edit.img_err(e)
+        }
+    }
+    ba_imaging.encode_png_rgb8(out_img) catch {
+        e => fail ba_edit.img_err(e)
+    }
+}
+
+priv fn tki_rgba_to_rgb(width: u32, height: u32, rgba: Vec<u8>) -> ba_imaging.RgbImage {
+    let count = width.to_u64() * height.to_u64()
+    let data = Vec.with_capacity<u8>(count * 3u64)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 4u64
+        data.push(rgba[base])
+        data.push(rgba[base + 1u64])
+        data.push(rgba[base + 2u64])
+        i += 1u64
+    }
+    ba_imaging.RgbImage { width: width, height: height, data: data }
+}
+
+priv fn tki_png_for_size(bytes: [u8], size: [u32; 2]) -> Vec<u8> fails { ba_edit.Error } {
+    if !ba_imaging.is_png_bytes(bytes) {
+        fail ba_edit.err("invalid PNG signature")
+    }
+    let decoded = ba_imaging.png_decode_rgba8(bytes) catch {
+        e => fail ba_edit.img_err(e)
+    }
+    let hdr = decoded.header
+    let cr = hdr.color_type
+    let alpha: bool = cr is .Rgba || cr is .GreyAlpha || (cr is .Indexed && hdr.has_trns)
+    if alpha {
+        let img = ba_imaging.RgbaImage {
+            width: hdr.width,
+            height: hdr.height,
+            data: decoded.rgba8.clone()
+        }
+        let iw = img.width
+        let ih = img.height
+        let out_img: ba_imaging.RgbaImage = if iw == size[0] && ih == size[1] {
+            img.clone()
+        } else {
+            ba_imaging.resize_rgba8(img.clone(), size[0], size[1], ba_imaging.ResizeFilter.Triangle) catch {
+                e => fail ba_edit.img_err(e)
+            }
+        }
+        let out = ba_imaging.encode_png_rgba8(
+            size[0],
+            size[1],
+            out_img.data.view_of(),
+            ba_imaging.PngChannels.Rgba
+        ) catch {
+            e => fail ba_edit.img_err(e)
+        }
+        return out
+    }
+    let img = tki_rgba_to_rgb(hdr.width, hdr.height, decoded.rgba8)
+    let iw = img.width
+    let ih = img.height
+    let out_img: ba_imaging.RgbImage = if iw == size[0] && ih == size[1] {
+        img.clone()
+    } else {
+        ba_imaging.resize_rgb8(img.clone(), size[0], size[1], ba_imaging.ResizeFilter.Triangle) catch {
+            e => fail ba_edit.img_err(e)
+        }
+    }
+    ba_imaging.encode_png_rgb8(out_img) catch {
+        e => fail ba_edit.img_err(e)
+    }
+}
+
+priv fn tki_frozen_json(size: [u32; 2], mapped: std.BTreeMap<i32, str>) -> std.json.Value {
+    let entries = std.BTreeMap.entries_cloned(mapped)
+    let mpairs = Vec.with_capacity<(str, std.json.Value)>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let key: str = "${entries[i].0}"
+        mpairs.push((key, ba_edit.j_str(entries[i].1.clone())))
+        i += 1u64
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push((
+        "scene",
+        ba_edit.j_str(ba_edit.j_key("scene:v1", ba_edit.j_str("sealed-images")))
+    ))
+    pairs.push((
+        "renderer",
+        ba_edit.j_str(ba_edit.j_key("renderer:v1", ba_edit.j_str("png-srgb:v1")))
+    ))
+    pairs.push(("size", ba_edit.j_u32_pair(size)))
+    pairs.push(("mapped", ba_edit.j_obj(move mpairs)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn tki_frozen(
+    size: [u32; 2],
+    mapped: std.BTreeMap<i32, str>,
+) -> ba_edit.frames.Frozen fails { ba_edit.Error } {
+    let v = tki_frozen_json(size, mapped)
+    ba_edit.frames.Frozen.from_json(v)?
+}
+
+priv fn tki_push_frame(
+    p: Project,
+    mut mapped: std.BTreeMap<i32, str>,
+    mut frames: std.BTreeMap<i32, PinnedFrame>,
+    size: [u32; 2],
+    a: i32,
+    b: i32,
+    data: [u8],
+) -> () needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let n = std.BTreeMap.len(frames)
+    if n > std.i32.MAX.to_u64() {
+        fail ba_edit.err("out of range integral value")
+    }
+    let f64: i64 = a.to_i64() + n.to_i64()
+    if f64 < -2147483648i64 || f64 > 2147483647i64 {
+        fail ba_edit.err("frame overflow")
+    }
+    let f = f64.to_i32()
+    if !(f < b) {
+        fail ba_edit.err("unexpected extra frame")
+    }
+    let blob = p.ingest_bytes(data)?
+    std.BTreeMap.insert(mut mapped, f, blob.sha256.clone())
+    let frozen = tki_frozen(size, mapped)?
+    let receipt = ba_edit.frames.verify(frozen, f, data)?
+    std.BTreeMap.insert(mut frames, f, PinnedFrame { receipt: receipt, blob: blob })
+}
+
+pub fn Project.seal_disk(
+    p: Project,
+    d: DiskTake,
+    size: [u32; 2],
+) -> Take needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let a = d.available[0]
+    let b = d.available[1]
+    if !(d.contiguous && a < b) {
+        fail ba_edit.err("gapped or invalid take ${d.path}")
+    }
+    let any_non_png = false
+    let any_png = false
+    let fi: u64 = 0u64
+    while fi < d.files.len() {
+        if tki_is_png_hint(d.files[fi].clone()) {
+            any_png = true
+        } else {
+            any_non_png = true
+        }
+        fi += 1u64
+    }
+    if !d.movie && any_non_png {
+        if any_png {
+            fail ba_edit.err("mixed PNG and non-PNG frames")
+        }
+        let list = PngImages.List(d.files.clone())
+        let take = Take {
+            available: d.available,
+            source: Source.Raster { path: list, first: 0i32 },
+            scene: .None,
+            scene_hash: .None,
+            events: Vec.new<SourceEvent>()
+        }
+        p.seal_raster(mut take)?
+        return take
+    }
+    let mapped = std.BTreeMap.new<i32, str>()
+    let frames = std.BTreeMap.new<i32, PinnedFrame>()
+    if d.movie {
+        let movie_path = p.media(d.files[0].clone())?
+        ba_edit.codec.import_movie(
+            movie_path,
+            { image => tki_movie_frame(p, mut mapped, mut frames, size, a, b, image) }
+        )?
+    } else {
+        let i: u64 = 0u64
+        while i < d.files.len() {
+            let hint = d.files[i].clone()
+            let file = p.media(hint.clone())?
+            let meta = ba_edit.os_stat(file.clone())?
+            if !meta.is_file {
+                fail ba_edit.err("expected regular file")
+            }
+            let bytes = p.read_local(file, std.u64.MAX)?
+            let raw_ok: bool = tki_is_png_hint(hint) && bytes.len() >= 24u64
+                && ba_edit.read_u32_be(bytes.view_of(), 16u64) == size[0]
+                && ba_edit.read_u32_be(bytes.view_of(), 20u64) == size[1]
+            if raw_ok {
+                tki_push_frame(p, mut mapped, mut frames, size, a, b, bytes.view_of())?
+            } else {
+                let encoded = tki_png_for_size(bytes.view_of(), size)?
+                tki_push_frame(p, mut mapped, mut frames, size, a, b, encoded.view_of())?
+            }
+            i += 1u64
+        }
+    }
+    if std.BTreeMap.len(frames) != d.frames.to_u64() {
+        fail ba_edit.err("incomplete decode")
+    }
+    if d.frames == 1u32 {
+        let pin0_opt = std.BTreeMap.get_cloned(frames, a)
+        let pin0: PinnedFrame = match pin0_opt {
+            .Some(v) => v,
+            .None => fail ba_edit.err("missing pinned frame")
+        }
+        let f: i64 = a.to_i64() + 1i64
+        while f < b.to_i64() {
+            let fi32 = f.to_i32()
+            std.BTreeMap.insert(mut mapped, fi32, pin0.blob.sha256.clone())
+            let frozen_now = tki_frozen(size, mapped)?
+            let pin = pin0.clone()
+            pin.receipt.frame = fi32
+            pin.receipt.key = ba_edit.frames.Frozen.frame_key(frozen_now, fi32)?
+            std.BTreeMap.insert(mut frames, fi32, pin)
+            f += 1i64
+        }
+    }
+    let frozen_final = tki_frozen(size, mapped)?
+    let reel = Reel { frozen: frozen_final, frames: frames }
+    let index = p.put_page("reels", Reel.to_json(reel))?
+    Take {
+        available: d.available,
+        source: Source.Reel { index: index },
+        scene: .None,
+        scene_hash: .None,
+        events: Vec.new<SourceEvent>()
+    }
+}
+
+priv fn tki_movie_frame(
+    p: Project,
+    mut mapped: std.BTreeMap<i32, str>,
+    mut frames: std.BTreeMap<i32, PinnedFrame>,
+    size: [u32; 2],
+    a: i32,
+    b: i32,
+    image: ba_imaging.RgbImage,
+) -> Result<(), ba_edit.Error> needs { std.sys.Fs, ba_edit.EditOs } {
+    let png_res: Result<Vec<u8>, ba_edit.Error> = try tki_png_rgb(image, size)
+    let data = match png_res {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e)
+    }
+    let push_res: Result<(), ba_edit.Error> = try tki_push_frame(p, mut mapped, mut frames, size, a, b, data.view_of())
+    match push_res {
+        .Ok(_) => Result.Ok(()),
+        .Err(e) => Result.Err(e)
+    }
+}
+
+// Repeating a delivery, even after another version, reuses its exact seal.
+pub fn takes_version(
+    shot: Option<Shot>,
+    base: Option<str>,
+    media: Take,
+) -> (str, bool) fails { ba_edit.Error } {
+    let digest = media.digest()?
+    let n: u64 = 1u64
+    loop {
+        let name: str = match base {
+            .Some(s) => {
+                if n == 1u64 {
+                    s.clone()
+                } else {
+                    "${s}~${n}"
+                }
+            },
+            .None => "v${n}"
+        }
+        ba_edit.valid_id(name.clone())?
+        let found_opt: Option<Take> = match shot {
+            .Some(s) => s.takes.lookup_str(name.clone()),
+            .None => .None
+        }
+        match found_opt {
+            .None => return (name, true),
+            .Some(t) => {
+                let existing = t.digest()?
+                if existing == digest {
+                    return (name, false)
+                }
+            }
+        }
+        n += 1u64
+    }
+}
+
+// Alias matching the Rust module function name.
+pub fn version(
+    shot: Option<Shot>,
+    base: Option<str>,
+    media: Take,
+) -> (str, bool) fails { ba_edit.Error } {
+    takes_version(shot, base, media)?
+}
+
+pub fn Project.import_path(
+    p: Project,
+    op: PathOp,
+    mut t: Timeline,
+    mut shots: Map<str, Shot>,
+    mut delta: Vec<Op>,
+) -> () needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let (shot, name, path, is_add, is_set) = match op {
+        .Add { shot, take, path } => (shot.clone(), take.clone(), path.clone(), true, false),
+        .Pick { shot, take, path } => (shot.clone(), take.clone(), path.clone(), false, false),
+        .Set { shot, path } => (shot.clone(), Option<str>.None, path.clone(), false, true)
+    }
+    let delivery = p.read_delivery(path.clone())?
+    defer ba_edit.os_lock_release(mut delivery)
+    let d = p.probe(t.clone(), shot.clone(), name, path.clone(), false)?
+    let media = p.seal_disk(d.clone(), t.canvas)?
+    let base: Option<str> = if is_set {
+        .None
+    } else {
+        .Some(d.take.clone())
+    }
+    let (take, is_new) = takes_version(shots.lookup_str(shot.clone()), base, media.clone())?
+    if is_new {
+        let slot_opt0 = shots.lookup_str(shot.clone())
+        let slot: Shot = match slot_opt0 {
+            .Some(s) => s,
+            .None => Shot { pick: take.clone(), takes: Map.new<str, Take>() }
+        }
+        slot.takes.insert(take.clone(), media.clone())
+        delta.push(Op.Add { shot: shot.clone(), take: take.clone(), media: media })
+        shots.insert(shot.clone(), slot)
+    }
+    if !is_add {
+        let slot_opt = shots.lookup_str(shot.clone())
+        let slot: Shot = match slot_opt {
+            .Some(s) => s,
+            .None => fail ba_edit.err("unknown take")
+        }
+        takes_pick(mut t, shot.clone(), take.clone(), slot, mut delta)?
+        delta.push(Op.Pick { shot: shot.clone(), take: take.clone() })
+    }
+}

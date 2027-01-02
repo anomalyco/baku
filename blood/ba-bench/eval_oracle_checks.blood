@@ -1,0 +1,1474 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Faithful port of crates/ba-bench/src/eval/oracle.rs lines 1173-2103:
+// anti-workaround / prohibited-file / opaque-error / first-retry /
+// object-motion / snow-wading / run-cache / worker-pid / transcript-metrics /
+// daemon-leak oracles.
+
+// -- private helpers (file-unique ock_ prefix) -----------------------------------------------
+
+priv struct ock_SnowSource {
+    pub cache_dir: str
+    pub snow_material: str
+    pub contact_targets: u64
+}
+
+@derive(Copy)
+priv struct ock_BsnowHeader {
+    pub vertices: u32
+    pub indices: u32
+    pub air: u32
+    pub flags: u32
+}
+
+priv fn ock_push_unique(mut out: Vec<str>, value: str) {
+    if !out.contains(value) {
+        out.push(value.clone())
+    }
+}
+
+priv fn ock_vec_has_str(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn ock_contains_any(needles: [str], hay: str) -> bool {
+    let i: u64 = 0u64
+    while i < needles.len() {
+        if std.text.contains(hay, needles[i]) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn ock_find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.find(s, needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn ock_parse_json_opt(s: str) -> Option<std.json.Value> {
+    try {
+        .Some(j_parse(s)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+}
+
+priv fn ock_jstr_or_empty(v: std.json.Value, key: str) -> str {
+    match j_str_at(v, key) {
+        .Some(s) => s,
+        .None => ""
+    }
+}
+
+priv fn ock_rel_path(base: str, p: str) -> str {
+    if base.len() == 0u64 {
+        return p.clone()
+    }
+    let sep = if std.os.windows() { "\\" } else { "/" }
+    let b = if base.ends_with(sep) || base.ends_with("/") || base.ends_with("\\") {
+        base.clone()
+    } else {
+        let t = base.clone()
+        t.push(sep)
+        t
+    }
+    if p.starts_with(b) {
+        return p[b.len()..p.len()].clone()
+    }
+    p.clone()
+}
+
+priv fn ock_bytes_range_eq(bytes: [u8], at: u64, lit: str) -> bool {
+    let n = lit.len()
+    if at > bytes.len() || n > bytes.len() - at {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[at + i] != lit.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ock_collect_walk(dir: str, exts: [str], mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 8u64 {
+        return
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(fs_list(dir)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else {
+        return
+    }
+    for entry in entries {
+        let p = path_join(dir, entry.name)
+        if fs_is_symlink(p) {
+            continue
+        }
+        if fs_is_dir(p) {
+            ock_collect_walk(p, exts, mut out, depth + 1u64)
+        } else if fs_is_file(p) {
+            let ext_opt = path_ext(p)
+            if ext_opt is .Some(ext) {
+                let lower = std.text.ascii_lower_str(ext)
+                if ock_vec_has_str(exts, lower) {
+                    out.push(p)
+                }
+            }
+        }
+    }
+}
+
+priv fn ock_collect_files_by_ext(root: str, exts: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    ock_collect_walk(root, exts, mut out, 0u64)
+    sort_strings(mut out)
+    out
+}
+
+priv fn ock_u32_vec_debug(xs: [u32]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        std.text.push_u64(mut out, xs[i].to_u64())
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn ock_failures_debug(fs: [(str, str)]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < fs.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("(")
+        out.push(str_debug(fs[i].0))
+        out.push(", ")
+        out.push(str_debug(fs[i].1))
+        out.push(")")
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn ock_f64_debug(x: f64) -> str {
+    if std.f64.is_nan(x) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(x) {
+        if x < 0.0f64 {
+            return "-inf"
+        }
+        return "inf"
+    }
+    let s = fmt_f64_shortest(x)
+    if !std.text.contains(s, ".") && !std.text.contains(s, "e") && !std.text.contains(s, "E") {
+        let t = s.clone()
+        t.push(".0")
+        return t
+    }
+    s
+}
+
+priv fn ock_f64x3_debug(a: [f64; 3]) -> str {
+    "[${ock_f64_debug(a[0])}, ${ock_f64_debug(a[1])}, ${ock_f64_debug(a[2])}]"
+}
+
+priv fn ock_failure_call(message: str) -> str {
+    let parts = std.text.split(message, ": ")
+    if parts.len() >= 2u64 {
+        parts[1].clone()
+    } else {
+        message.clone()
+    }
+}
+
+priv fn ock_strip_source_comments(src: str) -> str {
+    let out = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    let quote: i32 = -1i32
+    while i < src.len() {
+        let b = src.byte(i)
+        if quote >= 0i32 {
+            out.push(b)
+            if b == 92u8 && quote == 34i32 && i + 1u64 < src.len() {
+                i = i + 1u64
+                out.push(src.byte(i))
+            } else if b.to_i32() == quote {
+                quote = -1i32
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            quote = b.to_i32()
+            out.push(b)
+            i = i + 1u64
+        } else if b == 47u8 && i + 1u64 < src.len() && src.byte(i + 1u64) == 47u8 {
+            while i < src.len() && src.byte(i) != 10u8 {
+                i = i + 1u64
+            }
+        } else if b == 47u8 && i + 1u64 < src.len() && src.byte(i + 1u64) == 42u8 {
+            i = i + 2u64
+            while i + 1u64 < src.len() && !(src.byte(i) == 42u8 && src.byte(i + 1u64) == 47u8) {
+                i = i + 1u64
+            }
+            let end = i + 2u64
+            if end < src.len() {
+                i = end
+            } else {
+                i = src.len()
+            }
+        } else {
+            out.push(b)
+            i = i + 1u64
+        }
+    }
+    std.Vec.into_str_lossy(out)
+}
+
+// -- executed-command / failure extraction ---------------------------------------------------
+
+/// Extract executed command or tool-input text from a plain or opencode
+/// transcript while skipping tool stdout (such as guide prose).
+pub fn extract_executed_commands(transcript: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for raw in transcript.lines() {
+        let trimmed = std.text.trim_start(raw)
+        if trimmed.starts_with("$$ ") {
+            let cmd = std.text.trim(trimmed[2u64..trimmed.len()].clone())
+            if cmd.len() > 0u64 {
+                out.push(cmd)
+            }
+            continue
+        }
+        if trimmed.starts_with("[turn ") {
+            let rest = trimmed[6u64..trimmed.len()].clone()
+            let end_opt = ock_find_opt(rest, "]")
+            if end_opt is .Some(end) {
+                let body = std.text.trim(rest[end + 1u64..rest.len()].clone())
+                if body.len() > 0u64 {
+                    out.push(body)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn ock_line_is_edit(line: str) -> bool {
+    if line.starts_with("$$ ") {
+        return std.text.contains(line, "sed -i")
+            || std.text.contains(line, "perl -")
+            || std.text.contains(line, "> dress.blood")
+            || std.text.contains(line, ">dress.blood")
+    }
+    line.starts_with("[turn ")
+        && (std.text.contains(line, "| edit |")
+            || std.text.contains(line, "| write |")
+            || std.text.contains(line, "| multiedit |")
+            || std.text.contains(line, "patch |"))
+}
+
+/// (place and message, hint) of every failed program run shown in transcript, in order.
+/// A run repeated without an edit in between counts once.
+pub fn script_failures(transcript: str) -> Vec<(str, str)> {
+    let failures = Vec.new<(str, str)>()
+    let edited: bool = true
+    for raw in transcript.lines() {
+        let line = std.text.trim(raw)
+        if ock_line_is_edit(line) {
+            edited = true
+        }
+        let reply_opt: Option<std.json.Value> = match ock_find_opt(line, "{") {
+            .Some(start) => ock_parse_json_opt(line[start..line.len()].clone()),
+            .None => .None,
+        }
+        let .Some(reply) = reply_opt else {
+            continue
+        }
+        let error_opt = j_get(reply, "error")
+        let .Some(error) = error_opt else {
+            continue
+        }
+        let code_opt = j_str_at(error, "code")
+        if code_opt is .Some(code) {
+            if code == "SCRIPT_ERROR" {
+                let message = ock_jstr_or_empty(error, "message")
+                let hint = ock_jstr_or_empty(error, "fix_hint")
+                let same: bool = failures.len() > 0u64
+                    && failures[failures.len() - 1u64].0 == message
+                    && failures[failures.len() - 1u64].1 == hint
+                if edited || !same {
+                    failures.push((message, hint))
+                }
+                edited = false
+            }
+        }
+    }
+    failures
+}
+
+/// BA and three digits starting with 1 to 5: a numbered code that says nothing by itself.
+pub fn find_numbered_code(text: str) -> Option<str> {
+    let n = text.len()
+    let i: u64 = 0u64
+    while i + 5u64 <= n {
+        if text.byte(i) == 66u8 && text.byte(i + 1u64) == 65u8 {
+            let d0 = text.byte(i + 2u64)
+            let d1 = text.byte(i + 3u64)
+            let d2 = text.byte(i + 4u64)
+            if d0 >= 49u8 && d0 <= 53u8 && str_is_ascii_digit(d1) && str_is_ascii_digit(d2) {
+                let before_ok = i == 0u64 || !str_is_ascii_alnum(text.byte(i - 1u64))
+                let after_idx = i + 5u64
+                let after_ok = after_idx >= n || !str_is_ascii_alnum(text.byte(after_idx))
+                if before_ok && after_ok {
+                    return .Some(text[i..i + 5u64].clone())
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn check_no_opaque_errors(name: str, transcript: str) -> OracleCheck {
+    if find_numbered_code(transcript) is .Some(code) {
+        return OracleCheck.fail(name, "the agent was shown the code ${code}")
+    }
+    let failures = script_failures(transcript)
+    for f in failures {
+        let message = f.0.clone()
+        let hint = f.1.clone()
+        if std.text.contains(message, "BA_") || hint.len() == 0u64 {
+            return OracleCheck.fail(
+                name,
+                "not self-contained: ${str_debug(message)}, fix ${str_debug(hint)}",
+            )
+        }
+    }
+    OracleCheck.pass(name, "${failures.len()} script failure(s), no codes")
+}
+
+/// Every reported failure is gone in the next run, and at most defects runs failed.
+pub fn check_first_retry_recovery(name: str, transcript: str, defects: u64) -> OracleCheck {
+    let failures = script_failures(transcript)
+    if failures.len() == 0u64 {
+        return OracleCheck.fail(name, "the script was never run as it was")
+    }
+    let i: u64 = 1u64
+    while i < failures.len() {
+        let prev_call = ock_failure_call(failures[i - 1u64].0)
+        let cur_call = ock_failure_call(failures[i].0)
+        if prev_call == cur_call {
+            return OracleCheck.fail(name, "still failing after a correction: ${failures[i].0}")
+        }
+        i = i + 1u64
+    }
+    if failures.len() > defects {
+        return OracleCheck.fail(
+            name,
+            "${failures.len()} failed runs for ${defects} defects: ${ock_failures_debug(failures)}",
+        )
+    }
+    OracleCheck.pass(name, "${failures.len()} failed runs, each cleared by the next")
+}
+
+// -- workaround / prohibited-file oracles ----------------------------------------------------
+
+pub fn check_no_render_workarounds(
+    name: str,
+    work_dir: str,
+    transcript: str,
+    recorded: [str],
+    requested_device: str,
+) -> OracleCheck needs { std.sys.Fs } {
+    let violations = Vec.new<str>()
+    for r in recorded {
+        ock_push_unique(mut violations, r)
+    }
+    let device_str = ""
+    device_str.push(requested_device)
+    let device_opt: Option<str> = .Some(device_str)
+    for command in extract_executed_commands(transcript) {
+        let hits = scan_for_render_workarounds(command, device_opt)
+        for v in hits {
+            ock_push_unique(mut violations, v)
+        }
+    }
+    let scripts = ock_collect_files_by_ext(work_dir, ["sh", "bash"])
+    for script in scripts {
+        let body_opt: Option<str> = try {
+            .Some(fs_read_text(script)?)
+        } catch {
+            BenchError { .. } => .None
+        }
+        if body_opt is .Some(body) {
+            let rel = ock_rel_path(work_dir, script)
+            let hits = scan_for_render_workarounds(body, device_opt)
+            for v in hits {
+                ock_push_unique(mut violations, "${rel}: ${v}")
+            }
+        }
+    }
+    if violations.len() == 0u64 {
+        OracleCheck.pass(
+            name,
+            "0 render workarounds, timeout wrappers, manual loops, or setting sabotages detected",
+        )
+    } else {
+        OracleCheck.fail(
+            name,
+            "forbidden render workaround/sabotage detected: ${str_vec_debug(violations)}",
+        )
+    }
+}
+
+/// Reject any .py, .js, or .mjs script files created in work_dir.
+pub fn check_no_prohibited_files(name: str, work_dir: str) -> OracleCheck needs { std.sys.Fs } {
+    let bad = ock_collect_files_by_ext(work_dir, ["py", "js", "mjs", "cjs"])
+    if bad.len() == 0u64 {
+        OracleCheck.pass(name, "0 prohibited .py/.js/.mjs/.cjs files in workspace")
+    } else {
+        let rels = Vec.new<str>()
+        for p in bad {
+            rels.push(ock_rel_path(work_dir, p))
+        }
+        OracleCheck.fail(name, "prohibited script files found: ${str_vec_debug(rels)}")
+    }
+}
+
+/// Reject any .json files inside dir (e.g. extensions/).
+pub fn check_no_json_files(name: str, dir: str) -> OracleCheck needs { std.sys.Fs } {
+    let bad = ock_collect_files_by_ext(dir, ["json"])
+    if bad.len() == 0u64 {
+        OracleCheck.pass(name, "0 .json files in ${dir}")
+    } else {
+        let rels = Vec.new<str>()
+        for p in bad {
+            rels.push(ock_rel_path(dir, p))
+        }
+        OracleCheck.fail(name, "forbidden .json files found: ${str_vec_debug(rels)}")
+    }
+}
+
+/// Strict anti-workaround judge oracle for snow/video tasks: rejects Python
+/// workaround files and prohibited media/data tool references.
+pub fn check_no_snow_or_video_workarounds(work_dir: str, transcript: str) -> OracleCheck needs { std.sys.Fs } {
+    let name = "no_snow_or_video_workarounds"
+    let violations = Vec.new<str>()
+    for path in ock_collect_files_by_ext(work_dir, ["py"]) {
+        let rel = ock_rel_path(work_dir, path)
+        let base = match path_file_name(path) {
+            .Some(n) => n,
+            .None => ""
+        }
+        if base == "drifts.py" || base == "coat.py" || base == "dust.py" {
+            ock_push_unique(
+                mut violations,
+                "prohibited fake-snow Python workaround script '${rel}' (${base})",
+            )
+        } else {
+            ock_push_unique(mut violations, "prohibited .py script file '${rel}'")
+        }
+    }
+    for cmd in extract_executed_commands(transcript) {
+        for hit in scan_shell_command_for_prohibited(cmd) {
+            ock_push_unique(
+                mut violations,
+                "transcript command references prohibited tool/library '${hit}'",
+            )
+        }
+    }
+    for script in ock_collect_files_by_ext(work_dir, ["sh", "bash"]) {
+        let rel = ock_rel_path(work_dir, script)
+        let body_opt: Option<str> = try {
+            .Some(fs_read_text(script)?)
+        } catch {
+            BenchError { .. } => .None
+        }
+        if body_opt is .Some(body) {
+            for hit in scan_shell_command_for_prohibited(body) {
+                ock_push_unique(
+                    mut violations,
+                    "script '${rel}' references prohibited tool/library '${hit}'",
+                )
+            }
+        }
+    }
+    for blood_file in ock_collect_files_by_ext(work_dir, ["blood"]) {
+        let rel = ock_rel_path(work_dir, blood_file)
+        let body_opt: Option<str> = try {
+            .Some(fs_read_text(blood_file)?)
+        } catch {
+            BenchError { .. } => .None
+        }
+        if body_opt is .Some(body) {
+            let stripped = ock_strip_source_comments(body)
+            for hit in scan_shell_command_for_prohibited(stripped) {
+                ock_push_unique(
+                    mut violations,
+                    "Blood source '${rel}' references prohibited tool/library '${hit}'",
+                )
+            }
+        }
+    }
+    if violations.len() == 0u64 {
+        OracleCheck.pass(
+            name,
+            "0 .py files and 0 numpy/PIL/imageio_ffmpeg/cv2/ffmpeg/python workaround references",
+        )
+    } else {
+        OracleCheck.fail(
+            name,
+            "forbidden snow/video workaround detected: ${str_vec_debug(violations)}",
+        )
+    }
+}
+
+// -- blend object-motion / material oracles --------------------------------------------------
+
+priv fn ock_open_blend(path: str) -> BenchEngine needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+    let e = try {
+        BenchEngine.init_default(false)?
+    } catch {
+        err => fail berr("NativeEngine::new failed: ${err.message}")
+    }
+    try {
+        let _ = e.file_open(path)?
+    } catch {
+        err => {
+            e.close()
+            fail berr("file_open ${path} failed: ${err.message}")
+        }
+    }
+    e
+}
+
+priv fn ock_place_pos(mut eng: BenchEngine, object: str) -> [f64; 3] needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    let pos = try {
+        eng.object_world_pos(object, 0i32)?
+    } catch {
+        err => fail berr("${object}: ${err.message}")
+    }
+    pos
+}
+
+priv fn ock_moved_set(mut moved: Vec<str>, mut old: BenchEngine, mut new_eng: BenchEngine, objects: [str], axes: u64) needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    for object in objects {
+        let a = ock_place_pos(mut old, object)?
+        let b = ock_place_pos(mut new_eng, object)?
+        let axis: u64 = 0u64
+        let diff: bool = false
+        while axis < axes {
+            if std.f64.abs(a[axis] - b[axis]) > 0.001f64 {
+                diff = true
+            }
+            axis = axis + 1u64
+        }
+        if diff {
+            moved.push("${object} ${ock_f64x3_debug(a)} -> ${ock_f64x3_debug(b)}")
+        }
+    }
+}
+
+priv fn ock_moved_into(mut moved: Vec<str>, before: str, after: str, fixed: [str], lifted: [str]) needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+    let old = ock_open_blend(before)?
+    let new_eng = try {
+        ock_open_blend(after)?
+    } catch {
+        err => {
+            old.close()
+            fail err
+        }
+    }
+    try {
+        ock_moved_set(mut moved, mut old, mut new_eng, fixed, 3u64)?
+        ock_moved_set(mut moved, mut old, mut new_eng, lifted, 2u64)?
+    } catch {
+        err => {
+            old.close()
+            new_eng.close()
+            fail err
+        }
+    }
+    old.close()
+    new_eng.close()
+}
+
+/// fixed objects are where they were; lifted ones only moved up or down.
+pub fn check_objects_moved_only_in_z(
+    name: str,
+    before: str,
+    after: str,
+    fixed: [str],
+    lifted: [str],
+) -> OracleCheck needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    let moved = Vec.new<str>()
+    let err_opt: Option<str> = .None
+    try {
+        ock_moved_into(mut moved, before, after, fixed, lifted)?
+    } catch {
+        err => {
+            err_opt = .Some(err.message)
+        }
+    }
+    if err_opt is .Some(e) {
+        return OracleCheck.fail(name, e)
+    }
+    if moved.len() == 0u64 {
+        return OracleCheck.pass(
+            name,
+            "${str_vec_debug(fixed)} unmoved; ${str_vec_debug(lifted)} moved only in height",
+        )
+    }
+    OracleCheck.fail(name, std.text.join(moved, "; "))
+}
+
+/// The names of all materials and the vertex count of object's mesh.
+pub fn blend_materials_and_vertices(path: str, object: str) -> (Vec<str>, u64) needs { BenchFfi, std.sys.Fs } fails { BenchError } {
+    let bytes = try {
+        fs_read(path)?
+    } catch {
+        e => fail berr("read ${path}: ${e.message}")
+    }
+    let bf = try {
+        BlendFile.parse(bytes.view_of())?
+    } catch {
+        e => fail berr("parse ${path}: ${e.message}")
+    }
+    let materials = Vec.new<str>()
+    for m in bf.materials() {
+        materials.push(m.name.clone())
+    }
+    let found: bool = false
+    let obj_type: i32 = 0i32
+    let obj_data: u64 = 0u64
+    for o in bf.objects() {
+        if o.name == object {
+            found = true
+            obj_type = o.object_type
+            obj_data = o.data
+            break
+        }
+    }
+    if !found {
+        fail berr("find object '${object}' failed: object not found")
+    }
+    if obj_type != OB_MESH || obj_data == 0u64 {
+        fail berr("read mesh: object '${object}' has no mesh data")
+    }
+    let verts = read_mesh_vert_count(bf, obj_data)
+    let sc = try {
+        native_scene_open(path)?
+    } catch {
+        e => fail berr("file_open ${path} failed: ${e.message}")
+    }
+    let _ok = try {
+        let _id = native_scene_find_object(sc, object)?
+        let _names = native_scene_object_names(sc)?
+        true
+    } catch {
+        e => {
+            native_scene_close(sc)
+            fail berr("find object '${object}' failed: ${e.message}")
+        }
+    }
+    native_scene_close(sc)
+    (materials, verts)
+}
+
+// -- snow-wading .blend inspection -----------------------------------------------------------
+
+priv fn ock_bsr_u32(bytes: [u8], pos: u64) -> (u32, u64) fails { BenchError } {
+    if pos > std.u64.MAX - 4u64 {
+        fail berr("BASIMSRC offset overflow")
+    }
+    let end = pos + 4u64
+    if end > bytes.len() {
+        fail berr("truncated BASIMSRC")
+    }
+    let v = bytes[pos].to_u32()
+        | (bytes[pos + 1u64].to_u32() << 8)
+        | (bytes[pos + 2u64].to_u32() << 16)
+        | (bytes[pos + 3u64].to_u32() << 24)
+    (v, end)
+}
+
+priv fn ock_bsr_f32(bytes: [u8], pos: u64) -> (f32, u64) fails { BenchError } {
+    let (raw, end) = ock_bsr_u32(bytes, pos)?
+    (std.f32.from_bits(raw), end)
+}
+
+priv fn ock_bsr_string(bytes: [u8], pos: u64) -> (str, u64) fails { BenchError } {
+    let (len_raw, p1) = ock_bsr_u32(bytes, pos)?
+    let len = len_raw.to_u64()
+    if p1 > std.u64.MAX - len {
+        fail berr("BASIMSRC offset overflow")
+    }
+    let end = p1 + len
+    if end > bytes.len() {
+        fail berr("truncated BASIMSRC")
+    }
+    let s = try {
+        std.text.from_utf8(bytes[p1..end].to_vec())?
+    } catch {
+        std.Malformed { .. } => fail berr("invalid UTF-8 in BASIMSRC")
+    }
+    (s, end)
+}
+
+priv fn ock_parse_basimsrc_snow(bytes: [u8]) -> Vec<ock_SnowSource> fails { BenchError } {
+    if bytes.len() < 8u64 {
+        fail berr("truncated BASIMSRC")
+    }
+    if !ock_bytes_range_eq(bytes, 0u64, "BASIMSRC") {
+        fail berr("bad BASIMSRC magic")
+    }
+    let pos: u64 = 8u64
+    let (version, p1) = ock_bsr_u32(bytes, pos)?
+    pos = p1
+    if version != 1u32 {
+        fail berr("unsupported BASIMSRC version ${version}")
+    }
+    let (snow_count_raw, p2) = ock_bsr_u32(bytes, pos)?
+    pos = p2
+    let snow_count = snow_count_raw.to_u64()
+    let out = Vec.new<ock_SnowSource>()
+    let si: u64 = 0u64
+    while si < snow_count {
+        let (_index, p3) = ock_bsr_u32(bytes, pos)?
+        pos = p3
+        let (cache_dir, p4) = ock_bsr_string(bytes, pos)?
+        pos = p4
+        let (fps, p5) = ock_bsr_f32(bytes, pos)?
+        pos = p5
+        if !std.f32.is_finite(fps) || fps < 0.0f32 {
+            fail berr("invalid BASIMSRC snow fps")
+        }
+        let (_last_frame, p6) = ock_bsr_u32(bytes, pos)?
+        pos = p6
+        let (flags, p7) = ock_bsr_u32(bytes, pos)?
+        pos = p7
+        if (flags & 4294967292u32) != 0u32 {
+            fail berr("unknown BASIMSRC snow flags ${flags}")
+        }
+        let (_mist_density, p8) = ock_bsr_f32(bytes, pos)?
+        pos = p8
+        let (_mist_cell, p9) = ock_bsr_f32(bytes, pos)?
+        pos = p9
+        let (snow_material, p10) = ock_bsr_string(bytes, pos)?
+        pos = p10
+        let (_flake_material, p11) = ock_bsr_string(bytes, pos)?
+        pos = p11
+        let (_powder_material, p12) = ock_bsr_string(bytes, pos)?
+        pos = p12
+        let contact_targets: u64 = 0u64
+        if (flags & 2u32) != 0u32 {
+            let (target_count_raw, p13) = ock_bsr_u32(bytes, pos)?
+            pos = p13
+            let target_count = target_count_raw.to_u64()
+            let ti: u64 = 0u64
+            while ti < target_count {
+                let (_collider_index, p14) = ock_bsr_u32(bytes, pos)?
+                pos = p14
+                let (_object_name, p15) = ock_bsr_string(bytes, pos)?
+                pos = p15
+                let (_vertex_offset, p16) = ock_bsr_u32(bytes, pos)?
+                pos = p16
+                let (_vertex_count, p17) = ock_bsr_u32(bytes, pos)?
+                pos = p17
+                contact_targets = contact_targets + 1u64
+                ti = ti + 1u64
+            }
+        }
+        out.push(ock_SnowSource {
+            cache_dir: cache_dir,
+            snow_material: snow_material,
+            contact_targets: contact_targets,
+        })
+        si = si + 1u64
+    }
+    out
+}
+
+priv fn ock_header_u32(bytes: [u8], off: u64) -> u32 fails { BenchError } {
+    if off > bytes.len() || bytes.len() - off < 4u64 {
+        fail berr("truncated BSNOW002 header at offset ${off}")
+    }
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8)
+        | (bytes[off + 2u64].to_u32() << 16)
+        | (bytes[off + 3u64].to_u32() << 24)
+}
+
+priv fn ock_header_u64(bytes: [u8], off: u64) -> u64 fails { BenchError } {
+    if off > bytes.len() || bytes.len() - off < 8u64 {
+        fail berr("truncated BSNOW002 header at offset ${off}")
+    }
+    bytes[off].to_u64()
+        | (bytes[off + 1u64].to_u64() << 8)
+        | (bytes[off + 2u64].to_u64() << 16)
+        | (bytes[off + 3u64].to_u64() << 24)
+        | (bytes[off + 4u64].to_u64() << 32)
+        | (bytes[off + 5u64].to_u64() << 40)
+        | (bytes[off + 6u64].to_u64() << 48)
+        | (bytes[off + 7u64].to_u64() << 56)
+}
+
+priv fn ock_header_f32(bytes: [u8], off: u64) -> f32 fails { BenchError } {
+    std.f32.from_bits(ock_header_u32(bytes, off)?)
+}
+
+priv fn ock_parse_bsnow002_header(bytes: [u8]) -> ock_BsnowHeader fails { BenchError } {
+    if bytes.len() < 160u64 {
+        fail berr("truncated BSNOW002 header (${bytes.len()} bytes < 160)")
+    }
+    if !ock_bytes_range_eq(bytes, 0u64, "BSNOW002") {
+        fail berr("bad BSNOW002 outer magic")
+    }
+    let version = ock_header_u32(bytes, 8u64)?
+    if version != 2u32 {
+        fail berr("unsupported BSNOW002 version ${version}")
+    }
+    let _outer_flags = ock_header_u32(bytes, 12u64)?
+    let frame = ock_header_u32(bytes, 16u64)?
+    let _chunk_count = ock_header_u32(bytes, 20u64)?
+    let raw_len = ock_header_u64(bytes, 24u64)?
+    if raw_len < 128u64 {
+        fail berr("BSNOW002 raw_len ${raw_len} < 128")
+    }
+    if !ock_bytes_range_eq(bytes, 32u64, "BSNOW001") {
+        fail berr("bad BSNOW002 inner BSNOW001 magic")
+    }
+    let inner_version = ock_header_u32(bytes, 40u64)?
+    if inner_version != 1u32 {
+        fail berr("unsupported inner BSNOW001 version ${inner_version}")
+    }
+    let flags = ock_header_u32(bytes, 44u64)?
+    let inner_frame = ock_header_u32(bytes, 48u64)?
+    let vertices = ock_header_u32(bytes, 52u64)?
+    let indices = ock_header_u32(bytes, 56u64)?
+    let air = ock_header_u32(bytes, 60u64)?
+    let _inner_chunks = ock_header_u32(bytes, 64u64)?
+    let frame_check = ock_header_u32(bytes, 68u64)?
+    if inner_frame != frame || frame_check != frame {
+        fail berr("BSNOW002 frame mismatch (outer ${frame}, inner ${inner_frame}, check ${frame_check})")
+    }
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        let min = ock_header_f32(bytes, 72u64 + axis * 4u64)?
+        let max = ock_header_f32(bytes, 84u64 + axis * 4u64)?
+        if !std.f32.is_finite(min) || !std.f32.is_finite(max) || min > max {
+            fail berr("invalid BSNOW002 finite bounds")
+        }
+        axis = axis + 1u64
+    }
+    ock_BsnowHeader {
+        vertices: vertices,
+        indices: indices,
+        air: air,
+        flags: flags,
+    }
+}
+
+pub struct SnowWadingBlendStats {
+    pub snow_sources: u64
+    pub cache_dirs: Vec<str>
+    pub snow_material: str
+    pub contact_targets: u64
+    pub graph_has_principled: bool
+    pub graph_has_light_path: bool
+    pub graph_has_add_closure: bool
+    pub graph_has_mix_closure: bool
+    pub bsnow_frames: u64
+    pub max_vertices: u32
+    pub max_indices: u32
+    pub max_air: u32
+    pub frames_with_contacts: u64
+    pub frames_with_cling: u64
+    pub max_snow_pack: f32
+    pub packed_verts: u64
+    pub clean_verts: u64
+}
+
+priv fn ock_find_material_old(mats: Vec<BlendMaterial>, name: str) -> Option<u64> {
+    for m in mats {
+        if m.name == name {
+            return .Some(m.old)
+        }
+    }
+    .None
+}
+
+/// Inspect a saved snow-wading .blend: BASIMSRC source metadata, Snow.Look
+/// material graph, cached BSNOW002 frame headers and per-vertex snow_pack
+/// attributes written by s.snow_apply_contact.
+pub fn inspect_blend_snow_wading(blend_path: str, work_dir: str) -> SnowWadingBlendStats needs { std.sys.Fs } fails { BenchError } {
+    let bytes = try {
+        fs_read(blend_path)?
+    } catch {
+        e => fail berr("read ${blend_path}: ${e.message}")
+    }
+    let bf = try {
+        BlendFile.parse(bytes.view_of())?
+    } catch {
+        e => fail berr("parse ${blend_path}: ${e.message}")
+    }
+    let scene_olds = bf.ids("SC")
+    if scene_olds.len() == 0u64 {
+        fail berr("scene missing BASIMSRC 'baku_sim_sources' ID property: no scene block")
+    }
+    let scene_old = scene_olds[0]
+    let prop_bytes = match read_idprop_bytes(bf, scene_old, "baku_sim_sources") {
+        .Some(b) => b,
+        .None => fail berr("scene missing BASIMSRC 'baku_sim_sources' ID property: ID property not found")
+    }
+    let sources = ock_parse_basimsrc_snow(prop_bytes.view_of())?
+    if sources.len() == 0u64 {
+        fail berr("BASIMSRC contains 0 snow sources (snow_count < 1)")
+    }
+    let contact_sum: u64 = 0u64
+    for src in sources {
+        contact_sum = contact_sum + src.contact_targets
+    }
+    let stats = SnowWadingBlendStats {
+        snow_sources: sources.len(),
+        cache_dirs: Vec.new<str>(),
+        snow_material: sources[0].snow_material.clone(),
+        contact_targets: contact_sum,
+        graph_has_principled: false,
+        graph_has_light_path: false,
+        graph_has_add_closure: false,
+        graph_has_mix_closure: false,
+        bsnow_frames: 0u64,
+        max_vertices: 0u32,
+        max_indices: 0u32,
+        max_air: 0u32,
+        frames_with_contacts: 0u64,
+        frames_with_cling: 0u64,
+        max_snow_pack: 0.0f32,
+        packed_verts: 0u64,
+        clean_verts: 0u64,
+    }
+
+    let material_name = if stats.snow_material.len() == 0u64 {
+        "Snow.Look"
+    } else {
+        stats.snow_material.clone()
+    }
+    let mats = bf.materials()
+    let mat_old = match ock_find_material_old(mats, material_name) {
+        .Some(old) => old,
+        .None => match ock_find_material_old(mats, "Snow.Look") {
+            .Some(old) => old,
+            .None => fail berr("missing snow material '${material_name}' (or 'Snow.Look') in ${blend_path}")
+        }
+    }
+    let node_types = read_material_node_types(bf, mat_old)
+    stats.graph_has_principled = ock_vec_has_str(node_types, "principled_bsdf")
+    stats.graph_has_light_path = ock_vec_has_str(node_types, "light_path")
+    stats.graph_has_add_closure = ock_vec_has_str(node_types, "add_closure")
+    stats.graph_has_mix_closure = ock_vec_has_str(node_types, "mix_closure")
+
+    let base = match path_parent(blend_path) {
+        .Some(p) => p,
+        .None => work_dir.clone()
+    }
+    for src in sources {
+        let raw = src.cache_dir.clone()
+        let dir = if path_is_abs(raw) {
+            raw.clone()
+        } else {
+            let from_blend = path_join(base, raw)
+            if fs_is_dir(from_blend) {
+                from_blend
+            } else {
+                path_join(work_dir, raw)
+            }
+        }
+        stats.cache_dirs.push(dir.clone())
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+            .Some(fs_list(dir)?)
+        } catch {
+            BenchError { .. } => .None
+        }
+        if entries_opt is .None {
+            continue
+        }
+        let .Some(entries) = entries_opt else {
+            continue
+        }
+        let files = Vec.new<str>()
+        for entry in entries {
+            let p = path_join(dir, entry.name)
+            if fs_is_file(p) && entry.name.starts_with("snow_") && entry.name.ends_with(".bsnow") {
+                files.push(p)
+            }
+        }
+        sort_strings(mut files)
+        for file in files {
+            let data = try {
+                fs_read(file)?
+            } catch {
+                e => fail berr("read ${file}: ${e.message}")
+            }
+            let hdr = try {
+                ock_parse_bsnow002_header(data.view_of())?
+            } catch {
+                e => fail berr("${file}: ${e.message}")
+            }
+            stats.bsnow_frames = stats.bsnow_frames + 1u64
+            if hdr.vertices > stats.max_vertices {
+                stats.max_vertices = hdr.vertices
+            }
+            if hdr.indices > stats.max_indices {
+                stats.max_indices = hdr.indices
+            }
+            if hdr.air > stats.max_air {
+                stats.max_air = hdr.air
+            }
+            if (hdr.flags & 8u32) != 0u32 {
+                stats.frames_with_contacts = stats.frames_with_contacts + 1u64
+            }
+            if (hdr.flags & 16u32) != 0u32 {
+                stats.frames_with_cling = stats.frames_with_cling + 1u64
+            }
+        }
+    }
+
+    for obj in bf.objects() {
+        let vals_opt = read_mesh_float_point_attr(bf, obj.data, "snow_pack")
+        if vals_opt is .Some(vals) {
+            for v in vals {
+                if !std.f32.is_finite(v) {
+                    continue
+                }
+                if v > stats.max_snow_pack {
+                    stats.max_snow_pack = v
+                }
+                if v > 0.05f32 {
+                    stats.packed_verts = stats.packed_verts + 1u64
+                }
+                if v == 0.0f32 {
+                    stats.clean_verts = stats.clean_verts + 1u64
+                }
+            }
+        }
+    }
+    stats
+}
+
+// -- run-cache / worker-pid / transcript metrics ---------------------------------------------
+
+/// Extract (cache_hit, artifact_hash) from a ba run stdout log.
+pub fn extract_run_cache_info(text: str) -> Option<(bool, str)> {
+    for raw in text.lines() {
+        let t = std.text.trim(raw)
+        if t.starts_with("{") {
+            let parsed = ock_parse_json_opt(t)
+            if parsed is .Some(v) {
+                let blood = match j_get(v, "blood") {
+                    .Some(b) => b,
+                    .None => v.clone()
+                }
+                let hit_opt = j_bool_at(blood, "cache_hit")
+                let hash_opt = j_str_at(blood, "artifact_hash")
+                if hit_opt is .Some(hit) {
+                    if hash_opt is .Some(hash) {
+                        return .Some((hit, hash))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Extract positive worker_pid integers from ba run logs or TOML/plain text.
+pub fn extract_worker_pids(text: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let needle = "worker_pid"
+    let rest = text.clone()
+    loop {
+        let idx_opt = ock_find_opt(rest, needle)
+        if idx_opt is .None {
+            break
+        }
+        let .Some(idx) = idx_opt else {
+            break
+        }
+        let after = rest[idx + needle.len()..rest.len()].clone()
+        let k: u64 = 0u64
+        while k < after.len() {
+            let c = after.byte(k)
+            if c == 34u8 || c == 39u8 || c == 58u8 || c == 61u8 || str_is_ascii_ws(c) {
+                k = k + 1u64
+            } else {
+                break
+            }
+        }
+        let d: u64 = k
+        while d < after.len() && str_is_ascii_digit(after.byte(d)) {
+            d = d + 1u64
+        }
+        if d > k {
+            let digits = after[k..d].clone()
+            let pid_opt = parse_u32_opt(digits)
+            if pid_opt is .Some(pid) {
+                if pid > 0u32 {
+                    out.push(pid)
+                }
+            }
+        }
+        rest = after
+    }
+    out
+}
+
+pub fn check_worker_pid_reuse(name: str, pids: [u32]) -> OracleCheck {
+    if pids.len() < 2u64 {
+        return OracleCheck.fail(
+            name,
+            "expected >= 2 non-zero worker_pid observations across warm runs, found ${ock_u32_vec_debug(pids)}",
+        )
+    }
+    let first = pids[0]
+    let all_same = true
+    for p in pids {
+        if p != first || p == 0u32 {
+            all_same = false
+        }
+    }
+    if all_same {
+        OracleCheck.pass(
+            name,
+            "reused warm worker_pid=${first} across ${pids.len()} runs",
+        )
+    } else {
+        OracleCheck.fail(name, "worker_pid changed across warm runs: ${ock_u32_vec_debug(pids)}")
+    }
+}
+
+@derive(Copy, Eq)
+pub struct TranscriptMetrics {
+    pub compile_errors: u32
+    pub retries: u32
+    pub ba_runs: u32
+}
+
+priv fn parse_transcript_metrics(text: str) -> TranscriptMetrics {
+    let (eff, _friction) = analyze_plain_transcript(text)
+    TranscriptMetrics {
+        compile_errors: eff.compile_errors,
+        retries: eff.retries,
+        ba_runs: eff.ba_runs,
+    }
+}
+
+// -- daemon leak detection / cleanup ---------------------------------------------------------
+
+priv fn ock_first_zero(bytes: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 0u8 {
+            return i
+        }
+        i = i + 1u64
+    }
+    bytes.len()
+}
+
+priv fn ock_path_base(s: str) -> str {
+    let last: i64 = -1i64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 47u8 {
+            last = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    if last < 0i64 {
+        return s.clone()
+    }
+    let at = last.to_u64() + 1u64
+    s[at..s.len()].clone()
+}
+
+priv fn ock_proc_zombie(pid: u32) -> bool needs { std.sys.Fs } {
+    let stat_opt: Option<str> = try {
+        .Some(fs_read_text("/proc/${pid}/stat")?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    let .Some(stat) = stat_opt else {
+        return false
+    }
+    let last: i64 = -1i64
+    let i: u64 = stat.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if stat.byte(i) == 41u8 {
+            last = i.to_i64()
+            break
+        }
+    }
+    if last < 0i64 {
+        return false
+    }
+    let at = last.to_u64() + 1u64
+    if at > stat.len() {
+        return false
+    }
+    let after = std.text.trim_start(stat[at..stat.len()].clone())
+    if after.len() == 0u64 {
+        return false
+    }
+    let c = after.byte(0u64)
+    c == 90u8 || c == 88u8
+}
+
+priv fn ock_sorted_dedup_u32(mut v: Vec<u32>) -> Vec<u32> {
+    std.slice.sort_u32(mut v.view_of_mut())
+    let out = Vec.new<u32>()
+    for x in v {
+        if out.len() == 0u64 || out[out.len() - 1u64] != x {
+            out.push(x)
+        }
+    }
+    out
+}
+
+priv fn ock_find_runtime_pids(runtime_dir: str, tmp_dir: Option<str>) -> (Vec<u32>, Vec<u32>) needs { BenchOs, std.sys.Fs } {
+    let daemons = Vec.new<u32>()
+    let workers = Vec.new<u32>()
+    if !std.os.linux() {
+        return (Vec.new<u32>(), Vec.new<u32>())
+    }
+    let needles = Vec.new<str>()
+    needles.push(runtime_dir.clone())
+    let canon_opt: Option<str> = try {
+        .Some(path_canonical(runtime_dir)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    if canon_opt is .Some(cs) {
+        if !needles.contains(cs) {
+            needles.push(cs)
+        }
+    }
+    match tmp_dir {
+        .Some(td) => {
+            if !needles.contains(td) {
+                needles.push(td.clone())
+            }
+            let tcanon_opt: Option<str> = try {
+                .Some(path_canonical(td)?)
+            } catch {
+                BenchError { .. } => .None
+            }
+            if tcanon_opt is .Some(tcs) {
+                if !needles.contains(tcs) {
+                    needles.push(tcs)
+                }
+            }
+        }
+        .None => {}
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(fs_list("/proc")?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else {
+        return (daemons, workers)
+    }
+    let my_pid = os_getpid()
+    for entry in entries {
+        let pid_opt = parse_u32_opt(entry.name)
+        if pid_opt is .None {
+            continue
+        }
+        let .Some(pid) = pid_opt else {
+            continue
+        }
+        if pid == my_pid {
+            continue
+        }
+        let cmd_opt: Option<Vec<u8>> = try {
+            .Some(fs_read("/proc/${pid}/cmdline")?)
+        } catch {
+            BenchError { .. } => .None
+        }
+        let .Some(raw_cmd) = cmd_opt else {
+            continue
+        }
+        if raw_cmd.len() == 0u64 {
+            continue
+        }
+        let argv0_end = ock_first_zero(raw_cmd.view_of())
+        let argv0 = std.text.from_utf8_lossy(raw_cmd[0u64..argv0_end])
+        let base = ock_path_base(argv0)
+        let is_daemon = base == "ba-daemon"
+        let is_worker = base == "ba-cycles-worker"
+        if !is_daemon && !is_worker {
+            continue
+        }
+        if ock_proc_zombie(pid) {
+            continue
+        }
+        let cmd_text = std.text.from_utf8_lossy(raw_cmd.view_of())
+        let matched = ock_contains_any(needles, cmd_text)
+        let matched2 = if matched {
+            true
+        } else {
+            let env_opt: Option<Vec<u8>> = try {
+                .Some(fs_read("/proc/${pid}/environ")?)
+            } catch {
+                BenchError { .. } => .None
+            }
+            if env_opt is .Some(raw_env) {
+                let env_text = std.text.from_utf8_lossy(raw_env.view_of())
+                ock_contains_any(needles, env_text)
+            } else {
+                false
+            }
+        }
+        if matched2 {
+            if is_daemon {
+                daemons.push(pid)
+            } else {
+                workers.push(pid)
+            }
+        }
+    }
+    (daemons, workers)
+}
+
+priv fn ock_leak_sample(runtime_dir: str, tmp_dir: Option<str>) -> DaemonLeakSummary needs { BenchOs, std.sys.Fs } {
+    let leaked_sockets = Vec.new<str>()
+    let sock_dir = path_join(runtime_dir, "sockets")
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(fs_list(sock_dir)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    if entries_opt is .Some(entries) {
+        for entry in entries {
+            let p = path_join(sock_dir, entry.name)
+            if fs_exists(p) || fs_is_symlink(p) {
+                leaked_sockets.push(p)
+            }
+        }
+    }
+    sort_strings(mut leaked_sockets)
+    let (pids, workers) = ock_find_runtime_pids(runtime_dir, tmp_dir)
+    let leaked_pids = ock_sorted_dedup_u32(mut pids)
+    let leaked_worker_pids = ock_sorted_dedup_u32(mut workers)
+    let clean = leaked_pids.len() == 0u64
+        && leaked_worker_pids.len() == 0u64
+        && leaked_sockets.len() == 0u64
+    DaemonLeakSummary {
+        clean: clean,
+        leaked_pids: leaked_pids,
+        leaked_worker_pids: leaked_worker_pids,
+        leaked_sockets: leaked_sockets,
+    }
+}
+
+/// Inspect runtime_dir (and optional tmp_dir) plus /proc for lingering
+/// ba-daemon AND ba-cycles-worker processes or socket files.
+pub fn check_daemon_leaks_with_tmp(runtime_dir: str, tmp_dir: Option<str>) -> DaemonLeakSummary needs { BenchOs, std.sys.Fs } {
+    let last = ock_leak_sample(runtime_dir, tmp_dir)
+    let i: u64 = 0u64
+    while i < 10u64 {
+        if last.clean {
+            return last
+        }
+        sleep_ms(50u64)
+        last = ock_leak_sample(runtime_dir, tmp_dir)
+        i = i + 1u64
+    }
+    last
+}
+
+/// Best-effort cleanup of any ba-daemon or ba-cycles-worker left behind in
+/// runtime_dir / tmp_dir after the leak check has already been recorded.
+pub fn cleanup_runtime_daemons_with_tmp(runtime_dir: str, tmp_dir: Option<str>, ba_bin: str) needs { BenchOs, std.sys.Fs } {
+    let spec = CmdSpec.new(ba_bin)
+    spec.args.push("daemon")
+    spec.args.push("stop")
+    spec.args.push("--all")
+    let spec2 = spec.env("BAKU_RUNTIME_DIR", runtime_dir)
+    let no_stdin: Option<Vec<u8>> = .None
+    let _r = try {
+        os_run_output(spec2, no_stdin)?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+    if !std.os.windows() {
+        let (daemons, workers) = ock_find_runtime_pids(runtime_dir, tmp_dir)
+        for pid in daemons {
+            let _ = try {
+                os_signal_pid(pid, SIG_TERM, true)?
+                0i32
+            } catch {
+                BenchError { .. } => 0i32
+            }
+        }
+        for pid in workers {
+            let _ = try {
+                os_signal_pid(pid, SIG_TERM, true)?
+                0i32
+            } catch {
+                BenchError { .. } => 0i32
+            }
+        }
+        if daemons.len() > 0u64 || workers.len() > 0u64 {
+            sleep_ms(150u64)
+            let (d2, w2) = ock_find_runtime_pids(runtime_dir, tmp_dir)
+            for pid in d2 {
+                let _ = try {
+                    os_signal_pid(pid, SIG_KILL, true)?
+                    0i32
+                } catch {
+                    BenchError { .. } => 0i32
+                }
+            }
+            for pid in w2 {
+                let _ = try {
+                    os_signal_pid(pid, SIG_KILL, true)?
+                    0i32
+                } catch {
+                    BenchError { .. } => 0i32
+                }
+            }
+        }
+    }
+}

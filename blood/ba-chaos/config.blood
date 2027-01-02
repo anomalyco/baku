@@ -1,0 +1,1326 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Chaos harness configuration (TOML/JSON) with strict field validation.
+
+pub const EXAMPLE_LOCAL_ONLY_TOML: str = r##"# SPDX-License-Identifier: MIT
+# Run with ba-chaos --local-only --profile quick, or pass this file to --config.
+# Leaving `scenarios` empty runs all applicable checks:
+#   F5, F7, F8, F9, F10, F11 (core farm, watch storm, cancel, repair, crash, endurance)
+#   G1..G6 (swarm P2P, cloud-only crosscheck, high-RTT BDP/TTL, status storm, ETA guard, placement)
+#   H1 (warm_exr_chaos), H2 (preview_bku1_chaos), H3 (physics_farm_chaos), H4 (dual_role_frame_chaos)
+[run]
+profile = "quick"
+output_dir = "ba-chaos-out"
+timeout_s = 900
+max_usd = 0
+strict_parity_db = 35
+
+[home]
+host = "local"
+ba_bin = "ba"
+device = "CPU"
+workdir = "."
+
+[[workers]]
+name = "cpu"
+transport = "local"
+host = "local"
+ba_bin = "ba"
+device = "CPU"
+faults = []
+
+[[watchers]]
+name = "local-streams"
+kind = "unix"
+host = "local"
+binary = "ba"
+count = 30
+
+[[workloads]]
+name = "synthetic-local"
+scene = "synthetic"
+width = 192
+height = 128
+samples = 2
+frames = 12
+chunk_size = 2
+calibration = "off"
+
+[[workloads]]
+name = "physics-local"
+scene = "physics"
+width = 192
+height = 128
+samples = 4
+frames = 12
+chunk_size = 2
+calibration = "off""##
+
+pub const EXAMPLE_HYBRID_TOML: str = r##"# SPDX-License-Identifier: MIT
+# Mixed LAN + Cloud profile. Use a dedicated capped project. Replace the SSH
+# alias, digest-pinned worker image, project and scene path; credentials are
+# read from the named environment.
+# Leaving `scenarios` empty runs all applicable checks:
+#   F1..F11 (LAN faults, cloud pod loss/reuse, watch storm, cancel, repair, crash, endurance, cleanup)
+#   G1..G9  (swarm P2P, cloud-only crosscheck, high-RTT BDP/TTL, status storm, ETA guard, placement, portable ext, reconcile, LAN-peer cloud-broker forwarding)
+#   H1      (warm_exr_chaos: pure-Blood ba run + warm s.render_exr + image stats/diff + edit conform)
+#   H2      (preview_bku1_chaos: BKU1 engine 0/2/3 PNG+EXR + --preset + Film.engine under chaos)
+#   H3      (physics_farm_chaos: ba-links + SoftSolver + ba-cloth-gpu across LAN + cloud with SIGKILL)
+#   H4      (dual_role_frame_chaos: dual-role Home+Worker peers + render.frame --worker/--farm + SIGKILL/resume)
+[run]
+profile = "nightmare"
+output_dir = "ba-chaos-out"
+timeout_s = 7200
+max_usd = 6.0
+strict_parity_db = 40.0
+
+[home]
+host = "local"
+ba_bin = "ba"
+device = "OPTIX"
+workdir = "."
+extra_env = { BAKU_FARM_ASSET_ROOT = "/assets" }
+
+[[workers]]
+name = "metal"
+transport = "ssh"
+host = "render-worker"
+ba_bin = "ba"
+device = "METAL"
+faults = ["flap", "stale_freeze", "sigkill", "child_kill"]
+
+[[watchers]]
+name = "local-streams"
+kind = "unix"
+host = "local"
+binary = "ba"
+count = 16
+
+[[watchers]]
+name = "routed-streams"
+kind = "p2p"
+host = "render-worker"
+binary = "ba"
+count = 16
+
+[[watchers]]
+name = "viewer"
+kind = "baku_ui"
+host = "render-worker"
+binary = "baku-ui"
+count = 1
+
+[[providers]]
+name = "burst"
+builtin = "runpod"
+api_key_env = "BAKU_CLOUD_API_KEY"
+image = "registry.example/render/worker@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+preset = "rtx5090"
+funding_project = "dedicated-render-project"
+count = 3
+max_usd = 6.0
+max_usd_per_hour = 7.5
+
+# Sized at 1280x720 @ 256 spp, 120 frames so GPU lanes stay active past
+# F1/F2 (66 s freeze)/F3 fault injection (Nightmare F10 still scales to >= 1080p).
+[[workloads]]
+name = "production"
+scene = "/assets/shot.blend"
+width = 1280
+height = 720
+samples = 256
+frames = 120
+chunk_size = 2
+calibration = "default"
+
+[[workloads]]
+name = "physics-mixed"
+scene = "physics"
+width = 640
+height = 360
+samples = 32
+frames = 36
+chunk_size = 2
+calibration = "default""##
+
+pub const EXAMPLE_CLOUD_ONLY_TOML: str = r##"# SPDX-License-Identifier: MIT
+# Cloud-only RunPod profile (no paired LAN workers). Use a dedicated capped
+# project and replace the digest-pinned worker image (e.g. private DockerHub),
+# funding project, region, and scene path. Credentials are read from the named
+# environment variable (never stored in TOML).
+[run]
+profile = "standard"
+output_dir = "ba-chaos-out"
+timeout_s = 3600
+max_usd = 6.0
+strict_parity_db = 35.0
+scenarios = [
+    "F4",
+    "F5",
+    "F6",
+    "F9",
+    "G1",
+    "G2",
+    "G3",
+    "G4",
+    "G5",
+    "G6",
+    "warm_exr_chaos",
+    "preview_bku1_chaos",
+    "physics_farm_chaos",
+]
+
+[home]
+host = "local"
+ba_bin = "ba"
+device = "CPU"
+workdir = "."
+
+[[watchers]]
+name = "local-streams"
+kind = "unix"
+host = "local"
+binary = "ba"
+count = 30
+
+[[providers]]
+name = "burst"
+builtin = "runpod"
+api_key_env = "BAKU_CLOUD_API_KEY"
+image = "docker.io/example/baku-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+preset = "rtx4090"
+funding_project = "dedicated-render-project"
+count = 3
+max_usd = 6.0
+max_usd_per_hour = 7.5
+cloud_region = "EU-RO-1,EU-NL-1"
+cloud_only = true
+
+[[workloads]]
+name = "synthetic-cloud"
+scene = "synthetic"
+width = 640
+height = 360
+samples = 32
+frames = 24
+chunk_size = 2
+calibration = "default"
+
+[[workloads]]
+name = "physics-cloud"
+scene = "physics"
+width = 640
+height = 360
+samples = 32
+frames = 24
+chunk_size = 2
+calibration = "default""##
+
+@derive(Copy, Eq)
+pub enum Profile {
+    Quick
+    Standard
+    Nightmare
+}
+
+pub fn Profile.parse(s: str) -> Profile fails { ChaosError } {
+    let low = std.text.ascii_lower_str(std.text.trim(s))
+    if low == "quick" { return .Quick }
+    if low == "standard" { return .Standard }
+    if low == "nightmare" { return .Nightmare }
+    fail cerr("unknown profile ${cfg_debug_str(s)}; expected quick, standard or nightmare")
+}
+
+pub fn Profile.as_str(p: Profile) -> str {
+    match p {
+        .Quick => "quick",
+        .Standard => "standard",
+        .Nightmare => "nightmare"
+    }
+}
+
+pub struct Config {
+    pub run: Run
+    pub home: Home
+    pub workers: Vec<Worker>
+    pub watchers: Vec<Watcher>
+    pub providers: Vec<Provider>
+    pub workloads: Vec<Workload>
+    pub p2p_relay_bin: str
+    pub cloud_ba_bin: str
+}
+
+pub struct Run {
+    pub scenarios: Vec<str>
+    pub profile: Profile
+    pub output_dir: str
+    pub timeout_s: u64
+    pub max_usd: f64
+    pub strict_parity_db: f64
+}
+
+pub struct Home {
+    pub host: str
+    pub ba_bin: str
+    pub device: str
+    pub workdir: str
+    pub extra_env: Vec<(str, str)>
+}
+
+pub struct Worker {
+    pub name: str
+    pub transport: str
+    pub host: str
+    pub ba_bin: str
+    pub device: str
+    pub faults: Vec<str>
+}
+
+pub struct Provider {
+    pub name: str
+    pub builtin: str
+    pub api_key_env: str
+    pub image: str
+    pub preset: str
+    pub count: u32
+    pub max_usd: f64
+    pub max_usd_per_hour: f64
+    pub delete_hook: Option<str>
+    pub list_cmd: Option<str>
+    pub delete_cmd: Option<str>
+    pub funding_project: str
+    // Custom adapter descriptor accepted by `ba farm provider add --file`.
+    pub provider_file: Option<str>
+    pub origin: Option<str>
+    pub cloud_region: Option<str>
+    pub cloud_volume: Option<str>
+    pub cloud_only: bool
+}
+
+pub struct Watcher {
+    pub name: str
+    pub kind: str
+    pub host: str
+    pub binary: str
+    pub count: u64
+}
+
+pub struct Workload {
+    pub name: str
+    pub scene: str
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub frames: u32
+    pub chunk_size: u32
+    pub calibration: str
+}
+
+pub fn Home.env_get(h: Home, k: str) -> Option<str> {
+    for pair in h.extra_env {
+        if pair.0 == k {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn Config.local_only() -> Config fails { ChaosError } {
+    let c = Config.parse(EXAMPLE_LOCAL_ONLY_TOML)?
+    c
+}
+
+pub fn Config.parse(text: str) -> Config fails { ChaosError } {
+    if std.text.starts_with(std.text.trim_start(text), "{") {
+        let c = Config.from_json(text)?
+        return c
+    }
+    let c = Config.from_toml(text)?
+    c
+}
+
+pub fn Config.from_json(text: str) -> Config fails { ChaosError } {
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => {
+        fail cerr("invalid JSON configuration")
+    } }
+    let c = cfg_from_json_value(v)?
+    c
+}
+
+pub fn Config.from_toml(text: str) -> Config fails { ChaosError } {
+    let tv = try { toml.parse(text)? } catch { toml.Error { line, col, msg, .. } => {
+        fail cerr("invalid TOML: ${msg} (line ${line}, column ${col})")
+    } }
+    let jv = cfg_toml_to_json(move tv)
+    let c = cfg_from_json_value(jv)?
+    c
+}
+
+priv fn cfg_from_json_value(v: std.json.Value) -> Config fails { ChaosError } {
+    let c = cfg_decode_config(v)?
+    Config.validate(c)?
+    c
+}
+
+pub fn Config.to_json(c: Config) -> std.json.Value {
+    let o = std.json.object()
+    let scenarios = std.buf.new<std.json.Value>()
+    for s in c.run.scenarios {
+        std.buf.push(mut scenarios, std.json.Value.Str { value: s.clone() })
+    }
+    let ro = std.json.object()
+    ro.push("scenarios", std.json.Value.List { items: scenarios })
+    ro.push("profile", std.json.Value.Str { value: Profile.as_str(c.run.profile) })
+    ro.push("output_dir", std.json.Value.Str { value: c.run.output_dir.clone() })
+    ro.push("timeout_s", std.json.Value.from_u64(c.run.timeout_s))
+    ro.push("max_usd", std.json.Value.from_f64(c.run.max_usd))
+    ro.push("strict_parity_db", std.json.Value.from_f64(c.run.strict_parity_db))
+    o.push("run", ro.finish())
+
+    o.push("p2p_relay_bin", std.json.Value.Str { value: c.p2p_relay_bin.clone() })
+    o.push("cloud_ba_bin", std.json.Value.Str { value: c.cloud_ba_bin.clone() })
+
+    let ho = std.json.object()
+    ho.push("host", std.json.Value.Str { value: c.home.host.clone() })
+    ho.push("ba_bin", std.json.Value.Str { value: c.home.ba_bin.clone() })
+    ho.push("device", std.json.Value.Str { value: c.home.device.clone() })
+    ho.push("workdir", std.json.Value.Str { value: c.home.workdir.clone() })
+    let env_pairs = Vec.new<(str, str)>()
+    for pair in c.home.extra_env {
+        env_pairs.push((pair.0.clone(), pair.1.clone()))
+    }
+    cfg_sort_env(mut env_pairs)
+    let env_obj = std.json.object()
+    for pair in env_pairs {
+        env_obj.push(pair.0, std.json.Value.Str { value: pair.1.clone() })
+    }
+    ho.push("extra_env", env_obj.finish())
+    o.push("home", ho.finish())
+
+    let workers = std.buf.new<std.json.Value>()
+    for w in c.workers {
+        let wo = std.json.object()
+        wo.push("name", std.json.Value.Str { value: w.name.clone() })
+        wo.push("transport", std.json.Value.Str { value: w.transport.clone() })
+        wo.push("host", std.json.Value.Str { value: w.host.clone() })
+        wo.push("ba_bin", std.json.Value.Str { value: w.ba_bin.clone() })
+        wo.push("device", std.json.Value.Str { value: w.device.clone() })
+        let faults = std.buf.new<std.json.Value>()
+        for f in w.faults {
+            std.buf.push(mut faults, std.json.Value.Str { value: f.clone() })
+        }
+        wo.push("faults", std.json.Value.List { items: faults })
+        std.buf.push(mut workers, wo.finish())
+    }
+    o.push("workers", std.json.Value.List { items: workers })
+
+    let watchers = std.buf.new<std.json.Value>()
+    for w in c.watchers {
+        let wo = std.json.object()
+        wo.push("name", std.json.Value.Str { value: w.name.clone() })
+        wo.push("kind", std.json.Value.Str { value: w.kind.clone() })
+        wo.push("host", std.json.Value.Str { value: w.host.clone() })
+        wo.push("binary", std.json.Value.Str { value: w.binary.clone() })
+        wo.push("count", std.json.Value.from_u64(w.count))
+        std.buf.push(mut watchers, wo.finish())
+    }
+    o.push("watchers", std.json.Value.List { items: watchers })
+
+    let providers = std.buf.new<std.json.Value>()
+    for p in c.providers {
+        let po = std.json.object()
+        po.push("name", std.json.Value.Str { value: p.name.clone() })
+        po.push("builtin", std.json.Value.Str { value: p.builtin.clone() })
+        po.push("api_key_env", std.json.Value.Str { value: p.api_key_env.clone() })
+        po.push("image", std.json.Value.Str { value: p.image.clone() })
+        po.push("preset", std.json.Value.Str { value: p.preset.clone() })
+        po.push("count", std.json.Value.from_u64(p.count.to_u64()))
+        po.push("max_usd", std.json.Value.from_f64(p.max_usd))
+        po.push("max_usd_per_hour", std.json.Value.from_f64(p.max_usd_per_hour))
+        cfg_push_opt_str(mut po, "delete_hook", p.delete_hook)
+        cfg_push_opt_str(mut po, "list_cmd", p.list_cmd)
+        cfg_push_opt_str(mut po, "delete_cmd", p.delete_cmd)
+        po.push("funding_project", std.json.Value.Str { value: p.funding_project.clone() })
+        cfg_push_opt_str(mut po, "provider_file", p.provider_file)
+        cfg_push_opt_str(mut po, "origin", p.origin)
+        cfg_push_opt_str(mut po, "cloud_region", p.cloud_region)
+        cfg_push_opt_str(mut po, "cloud_volume", p.cloud_volume)
+        po.push("cloud_only", std.json.Value.Bool { value: p.cloud_only })
+        std.buf.push(mut providers, po.finish())
+    }
+    o.push("providers", std.json.Value.List { items: providers })
+
+    let workloads = std.buf.new<std.json.Value>()
+    for w in c.workloads {
+        let wo = std.json.object()
+        wo.push("name", std.json.Value.Str { value: w.name.clone() })
+        wo.push("scene", std.json.Value.Str { value: w.scene.clone() })
+        wo.push("width", std.json.Value.from_u64(w.width.to_u64()))
+        wo.push("height", std.json.Value.from_u64(w.height.to_u64()))
+        wo.push("samples", std.json.Value.from_u64(w.samples.to_u64()))
+        wo.push("frames", std.json.Value.from_u64(w.frames.to_u64()))
+        wo.push("chunk_size", std.json.Value.from_u64(w.chunk_size.to_u64()))
+        wo.push("calibration", std.json.Value.Str { value: w.calibration.clone() })
+        std.buf.push(mut workloads, wo.finish())
+    }
+    o.push("workloads", std.json.Value.List { items: workloads })
+    o.finish()
+}
+
+pub fn Config.validate(c: Config) fails { ChaosError } {
+    for scenario in c.run.scenarios {
+        if canonical_scenario(scenario) is .None {
+            fail cerr("unknown or inapplicable scenario ${scenario}")
+        }
+        if !Config.eligible(c, scenario) {
+            fail cerr("unknown or inapplicable scenario ${scenario}")
+        }
+    }
+    let run = c.run
+    if !(run.timeout_s >= 1u64 && run.timeout_s <= 604800u64 && run.max_usd >= 0.0 && run.max_usd <= 1000000.0 && run.strict_parity_db >= 0.0 && run.strict_parity_db <= 200.0) {
+        fail cerr("invalid timeout, budget or parity threshold")
+    }
+    if run.output_dir.len() == 0u64 || c.home.workdir.len() == 0u64 {
+        fail cerr("missing work or output directory")
+    }
+    if !cfg_host(c.home.host) || !cfg_bin(c.home.ba_bin) || !cfg_device(c.home.device) {
+        fail cerr("invalid Home host, binary or device")
+    }
+    for pair in c.home.extra_env {
+        let key = pair.0
+        let value = pair.1
+        if !cfg_env_key(key) || cfg_contains_nul(value) || cfg_is_reserved_env(key) {
+            fail cerr("invalid or reserved environment name")
+        }
+    }
+    if c.workers.len() == 0u64 && c.providers.len() == 0u64 {
+        fail cerr("configure at least one paired worker or cloud provider; use a local CPU worker for loopback")
+    }
+    if c.workloads.len() == 0u64 {
+        fail cerr("missing workload")
+    }
+    let names = Vec.new<str>()
+    for w in c.workers { cfg_add_name(mut names, w.name)? }
+    for p in c.providers { cfg_add_name(mut names, p.name)? }
+    for w in c.watchers { cfg_add_name(mut names, w.name)? }
+    for w in c.workloads { cfg_add_name(mut names, w.name)? }
+    for l in c.workers {
+        let local_ok = l.transport == "local" && l.host == "local"
+        let ssh_ok = l.transport == "ssh" && l.host != "local" && cfg_host(l.host)
+        if !local_ok && !ssh_ok {
+            fail cerr("invalid transport for ${l.name}")
+        }
+        if !cfg_device(l.device) || !cfg_bin(l.ba_bin) {
+            fail cerr("invalid device or binary for ${l.name}")
+        }
+        let faults_seen = Vec.new<str>()
+        for f in l.faults {
+            let valid_kind = f == "flap" || f == "stale_freeze" || f == "sigkill" || f == "child_kill"
+            let repeated = false
+            let fi: u64 = 0u64
+            while fi < faults_seen.len() {
+                if faults_seen[fi] == f { repeated = true }
+                fi = fi + 1u64
+            }
+            if !valid_kind || repeated {
+                fail cerr("invalid or repeated fault for ${l.name}")
+            }
+            faults_seen.push(f.clone())
+        }
+    }
+    let count: u64 = 0u64
+    for w in c.watchers {
+        if !cfg_bin(w.binary) || w.count < 1u64 || w.count > 64u64 {
+            fail cerr("invalid watcher ${w.name}")
+        }
+        if w.kind == "unix" {
+            if w.host != "local" {
+                fail cerr("unix watcher must run on Home")
+            }
+        } else if w.kind == "p2p" || w.kind == "baku_ui" {
+            let paired = false
+            for l in c.workers {
+                if l.host == w.host { paired = true }
+            }
+            if !paired {
+                fail cerr("watcher needs a paired worker")
+            }
+        } else {
+            fail cerr("unknown watcher type")
+        }
+        if w.kind != "baku_ui" {
+            count = count + w.count
+        }
+    }
+    if count < 30u64 || count > 64u64 {
+        fail cerr("configure 30-64 watch streams")
+    }
+    let budget: f64 = 0.0
+    for p in c.providers {
+        if !std.f64.is_finite(p.max_usd_per_hour) || !(p.max_usd_per_hour > 0.0) || !(p.max_usd > 0.0) || p.count < 1u32 || p.count > 32u32 {
+            fail cerr("invalid provider limits")
+        }
+        budget = budget + p.max_usd
+        if !std.text.starts_with(p.api_key_env, "BAKU_") || !std.text.ends_with(p.api_key_env, "_API_KEY") || !cfg_env_key(p.api_key_env) || !cfg_safe(p.preset) || !cfg_safe(p.funding_project) {
+            fail cerr("invalid provider or funding project")
+        }
+        if p.cloud_region is .Some(reg) {
+            if !cfg_valid_cloud_region(reg) {
+                fail cerr("invalid provider cloud_region")
+            }
+        }
+        if p.cloud_volume is .Some(vol) {
+            if !cfg_valid_cloud_volume(vol) {
+                fail cerr("invalid provider cloud_volume")
+            }
+        }
+        if p.builtin == "runpod" {
+            match cfg_split_once(p.image, "@sha256:") {
+                .Some(parts) => {
+                    let name = parts.0
+                    let digest = parts.1
+                    if name.len() == 0u64 || digest.len() != 64u64 || !cfg_all_hex(digest) {
+                        fail cerr("pin the worker image by digest")
+                    }
+                }
+                .None => fail cerr("pin the worker image by digest")
+            }
+        } else if p.builtin == "custom" {
+            let pf_ok = match p.provider_file {
+                .Some(s) => s.len() > 0u64,
+                .None => false
+            }
+            let origin_ok = match p.origin {
+                .Some(s) => std.text.starts_with(s, "https://"),
+                .None => false
+            }
+            let list_ok = match p.list_cmd {
+                .Some(s) => std.text.trim(s).len() > 0u64,
+                .None => false
+            }
+            let del_ok = match p.delete_cmd {
+                .Some(s) => std.text.trim(s).len() > 0u64,
+                .None => match p.delete_hook {
+                    .Some(h) => std.text.trim(h).len() > 0u64,
+                    .None => false
+                }
+            }
+            if !(pf_ok && origin_ok && list_ok && del_ok) {
+                fail cerr("custom provider needs provider_file, HTTPS origin, list_cmd and delete_cmd or delete_hook")
+            }
+        } else {
+            fail cerr("unknown provider")
+        }
+    }
+    if !(budget <= run.max_usd) {
+        fail cerr("combined provider caps exceed run budget")
+    }
+    for w in c.workloads {
+        let scene_ok = w.scene == "synthetic" || w.scene == "physics" || std.text.ends_with(w.scene, ".blend") || std.text.ends_with(w.scene, ".blood")
+        if !scene_ok {
+            fail cerr("invalid scene")
+        }
+        if w.width < 4u32 || w.width > 65536u32 || w.height < 4u32 || w.height > 65536u32 {
+            fail cerr("scene dimensions outside distributed-render limits")
+        }
+        let area: u64 = w.width.to_u64() * w.height.to_u64()
+        if area < 16384u64 || area > 64000000u64 {
+            fail cerr("scene dimensions outside distributed-render limits")
+        }
+        if w.samples < 1u32 || w.samples > 16777216u32 || w.frames < 2u32 || w.frames > 100000u32 || w.chunk_size < 1u32 || w.chunk_size > 10000u32 || !(w.calibration == "default" || w.calibration == "strict" || w.calibration == "off") {
+            fail cerr("invalid render settings")
+        }
+    }
+}
+
+pub fn Config.wants(c: Config, id: str) -> bool {
+    if c.run.scenarios.len() == 0u64 {
+        return true
+    }
+    let want = canonical_scenario(id)
+    for s in c.run.scenarios {
+        match want {
+            .Some(cid) => {
+                if canonical_scenario(s) is .Some(sc) {
+                    if sc == cid { return true }
+                }
+            }
+            .None => {
+                if std.text.trim(s) == std.text.trim(id) { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn Config.eligible(c: Config, id: str) -> bool {
+    let canon = match canonical_scenario(id) {
+        .Some(x) => x,
+        .None => { return false }
+    }
+    if canon == "F1" || canon == "F2" || canon == "F3" {
+        for w in c.workers {
+            for f in w.faults {
+                if fault_id(f) is .Some(fid) {
+                    if fid == canon { return true }
+                }
+            }
+        }
+        return false
+    }
+    if canon == "F4" {
+        for p in c.providers {
+            if p.count >= 3u32 { return true }
+        }
+        return false
+    }
+    if canon == "F6" || canon == "G8" {
+        return c.providers.len() > 0u64
+    }
+    if canon == "F5" || canon == "F7" || canon == "F8" || canon == "F9" || canon == "F10" || canon == "F11" || canon == "G1" || canon == "G2" || canon == "G3" || canon == "G4" || canon == "G5" || canon == "G6" || canon == "G7" || canon == "G9" || canon == "G10" || canon == "G11" || canon == "G12" || canon == "G13" || canon == "H1" || canon == "H2" || canon == "H3" || canon == "H4" || canon == "I1" || canon == "I2" || canon == "I3" || canon == "I4" || canon == "I5" {
+        return true
+    }
+    false
+}
+
+pub fn canonical_scenario(raw: str) -> Option<str> {
+    let s = std.text.trim(raw)
+    match s {
+        "F1" => .Some("F1"),
+        "F2" => .Some("F2"),
+        "F3" => .Some("F3"),
+        "F4" => .Some("F4"),
+        "F5" => .Some("F5"),
+        "F6" => .Some("F6"),
+        "F7" => .Some("F7"),
+        "F8" => .Some("F8"),
+        "F9" => .Some("F9"),
+        "F10" => .Some("F10"),
+        "F11" => .Some("F11"),
+        "G1" | "async_late_join_p2p_swarm" => .Some("G1"),
+        "G2" | "cloud_only_and_crosscheck_fault" => .Some("G2"),
+        "G3" | "high_rtt_bdp_and_ttl_renewal" | "residential_uplink_high_rtt" => .Some("G3"),
+        "G4" | "nonblocking_status_storm" => .Some("G4"),
+        "G5" | "short_job_upload_eta_guard" => .Some("G5"),
+        "G6" | "runpod_region_and_volume_wiring" => .Some("G6"),
+        "G7" | "portable_ext_p2p_chaos" => .Some("G7"),
+        "G8" | "reconcile_null_id_wedge_chaos" => .Some("G8"),
+        "G9" | "lan_peer_cloud_broker" => .Some("G9"),
+        "G10" | "cloud_in_dc_remote_run" => .Some("G10"),
+        "G11" | "remote_run_p2p_kill_telemetry" => .Some("G11"),
+        "G12" | "url_ext_and_multi_cluster_p2p" => .Some("G12"),
+        "G13" | "udp_loss_jitter_and_cut_chaos" => .Some("G13"),
+        "H1" | "warm_exr_chaos" => .Some("H1"),
+        "H2" | "preview_bku1_chaos" => .Some("H2"),
+        "H3" | "physics_farm_chaos" => .Some("H3"),
+        "H4" | "dual_role_frame_chaos" => .Some("H4"),
+        "I1" | "relay_direct_upgrade_ice_restart" => .Some("I1"),
+        "I2" | "relay_backpressure_limit_negotiation" => .Some("I2"),
+        "I3" | "straggler_work_stealing_rebalance" => .Some("I3"),
+        "I4" | "cycles_exit89_sigkill_recovery" => .Some("I4"),
+        "I5" | "cloud_mock_outage_lease_rollover" => .Some("I5"),
+        _ => .None
+    }
+}
+
+pub fn fault_id(fault: str) -> Option<str> {
+    match fault {
+        "flap" => .Some("F1"),
+        "stale_freeze" => .Some("F2"),
+        "sigkill" | "child_kill" => .Some("F3"),
+        _ => .None
+    }
+}
+
+priv fn cfg_decode_config(v: std.json.Value) -> Config fails { ChaosError } {
+    cfg_deny(v, ["run", "home", "workers", "watchers", "providers", "workloads", "p2p_relay_bin", "cloud_ba_bin"], "config")?
+    let run = cfg_parse_run(cfg_require(v, "run", "config")?)?
+    let home = cfg_parse_home(cfg_require(v, "home", "config")?)?
+    let workers = Vec.new<Worker>()
+    if cfg_get_field(v, "workers") is .Some(x) {
+        let items = cfg_array_items(x, "config.workers")?
+        for it in move items {
+            workers.push(cfg_parse_worker(it)?)
+        }
+    }
+    let watchers = Vec.new<Watcher>()
+    let watcher_items = cfg_array_items(cfg_require(v, "watchers", "config")?, "config.watchers")?
+    for it in move watcher_items {
+        watchers.push(cfg_parse_watcher(it)?)
+    }
+    let providers = Vec.new<Provider>()
+    if cfg_get_field(v, "providers") is .Some(x) {
+        let items = cfg_array_items(x, "config.providers")?
+        for it in move items {
+            providers.push(cfg_parse_provider(it)?)
+        }
+    }
+    let workloads = Vec.new<Workload>()
+    let workload_items = cfg_array_items(cfg_require(v, "workloads", "config")?, "config.workloads")?
+    for it in move workload_items {
+        workloads.push(cfg_parse_workload(it)?)
+    }
+    let p2p_relay_bin = cfg_opt_str_field(v, "p2p_relay_bin", "config")? ?? ""
+    let cloud_ba_bin = cfg_opt_str_field(v, "cloud_ba_bin", "config")? ?? ""
+    Config {
+        run: run
+        home: home
+        workers: workers
+        watchers: watchers
+        providers: providers
+        workloads: workloads
+        p2p_relay_bin: p2p_relay_bin
+        cloud_ba_bin: cloud_ba_bin
+    }
+}
+
+priv fn cfg_parse_run(v: std.json.Value) -> Run fails { ChaosError } {
+    cfg_deny(v, ["scenarios", "profile", "output_dir", "timeout_s", "max_usd", "strict_parity_db"], "run")?
+    let scenarios = Vec.new<str>()
+    if cfg_get_field(v, "scenarios") is .Some(x) {
+        let parsed = cfg_str_array(x, "run.scenarios")?
+        for item in move parsed {
+            scenarios.push(item)
+        }
+    }
+    let profile = Profile.parse(cfg_str_value(cfg_require(v, "profile", "run")?, "run.profile")?)?
+    let output_dir = cfg_str_value(cfg_require(v, "output_dir", "run")?, "run.output_dir")?
+    let timeout_s = cfg_u64_value(cfg_require(v, "timeout_s", "run")?, "run.timeout_s")?
+    let max_usd = cfg_f64_value(cfg_require(v, "max_usd", "run")?, "run.max_usd")?
+    let strict_parity_db = cfg_f64_value(cfg_require(v, "strict_parity_db", "run")?, "run.strict_parity_db")?
+    Run {
+        scenarios: scenarios
+        profile: profile
+        output_dir: output_dir
+        timeout_s: timeout_s
+        max_usd: max_usd
+        strict_parity_db: strict_parity_db
+    }
+}
+
+priv fn cfg_parse_home(v: std.json.Value) -> Home fails { ChaosError } {
+    cfg_deny(v, ["host", "ba_bin", "device", "workdir", "extra_env"], "home")?
+    let host = cfg_str_value(cfg_require(v, "host", "home")?, "home.host")?
+    let ba_bin = cfg_str_value(cfg_require(v, "ba_bin", "home")?, "home.ba_bin")?
+    let device = cfg_str_value(cfg_require(v, "device", "home")?, "home.device")?
+    let workdir = cfg_str_value(cfg_require(v, "workdir", "home")?, "home.workdir")?
+    let extra_env: Vec<(str, str)> = if cfg_get_field(v, "extra_env") is .Some(x) {
+        cfg_parse_extra_env(x)?
+    } else {
+        Vec.new<(str, str)>()
+    }
+    Home {
+        host: host
+        ba_bin: ba_bin
+        device: device
+        workdir: workdir
+        extra_env: extra_env
+    }
+}
+
+priv fn cfg_parse_extra_env(v: std.json.Value) -> Vec<(str, str)> fails { ChaosError } {
+    if !v.is_object() {
+        fail cerr("invalid type: expected a map for `extra_env`")
+    }
+    let out = Vec.new<(str, str)>()
+    if v is .Object { keys, values } {
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let k = keys[i].clone()
+            let val = match values[i].as_str() {
+                .Some(s) => s,
+                .None => fail cerr("invalid type: expected a string for `extra_env.${k}`")
+            }
+            let found = false
+            let j: u64 = 0u64
+            while j < out.len() {
+                if out[j].0 == k {
+                    out[j] = (k.clone(), val.clone())
+                    found = true
+                }
+                j = j + 1u64
+            }
+            if !found {
+                out.push((k, val))
+            }
+            i = i + 1u64
+        }
+    }
+    cfg_sort_env(mut out)
+    out
+}
+
+priv fn cfg_parse_worker(v: std.json.Value) -> Worker fails { ChaosError } {
+    cfg_deny(v, ["name", "transport", "host", "ba_bin", "device", "faults"], "worker")?
+    let name = cfg_str_value(cfg_require(v, "name", "worker")?, "worker.name")?
+    let transport = cfg_str_value(cfg_require(v, "transport", "worker")?, "worker.transport")?
+    let host = cfg_str_value(cfg_require(v, "host", "worker")?, "worker.host")?
+    let ba_bin = cfg_str_value(cfg_require(v, "ba_bin", "worker")?, "worker.ba_bin")?
+    let device = cfg_str_value(cfg_require(v, "device", "worker")?, "worker.device")?
+    let faults = Vec.new<str>()
+    if cfg_get_field(v, "faults") is .Some(x) {
+        let parsed = cfg_str_array(x, "worker.faults")?
+        for item in move parsed {
+            faults.push(item)
+        }
+    }
+    Worker {
+        name: name
+        transport: transport
+        host: host
+        ba_bin: ba_bin
+        device: device
+        faults: faults
+    }
+}
+
+priv fn cfg_parse_provider(v: std.json.Value) -> Provider fails { ChaosError } {
+    cfg_deny(v, ["name", "builtin", "api_key_env", "image", "preset", "count", "max_usd", "max_usd_per_hour", "delete_hook", "list_cmd", "delete_cmd", "funding_project", "provider_file", "origin", "cloud_region", "cloud_volume", "cloud_only"], "provider")?
+    let name = cfg_str_value(cfg_require(v, "name", "provider")?, "provider.name")?
+    let builtin = cfg_str_value(cfg_require(v, "builtin", "provider")?, "provider.builtin")?
+    let api_key_env = cfg_str_value(cfg_require(v, "api_key_env", "provider")?, "provider.api_key_env")?
+    let image = cfg_str_value(cfg_require(v, "image", "provider")?, "provider.image")?
+    let preset = cfg_str_value(cfg_require(v, "preset", "provider")?, "provider.preset")?
+    let count = cfg_u32_value(cfg_require(v, "count", "provider")?, "provider.count")?
+    let max_usd = cfg_f64_value(cfg_require(v, "max_usd", "provider")?, "provider.max_usd")?
+    let max_usd_per_hour = cfg_f64_value(cfg_require(v, "max_usd_per_hour", "provider")?, "provider.max_usd_per_hour")?
+    let delete_hook = cfg_opt_str_field(v, "delete_hook", "provider")?
+    let list_cmd = cfg_opt_str_field(v, "list_cmd", "provider")?
+    let delete_cmd = cfg_opt_str_field(v, "delete_cmd", "provider")?
+    let funding_project = cfg_str_value(cfg_require(v, "funding_project", "provider")?, "provider.funding_project")?
+    let provider_file = cfg_opt_str_field(v, "provider_file", "provider")?
+    let origin = cfg_opt_str_field(v, "origin", "provider")?
+    let cloud_region = cfg_opt_str_field(v, "cloud_region", "provider")?
+    let cloud_volume = cfg_opt_str_field(v, "cloud_volume", "provider")?
+    let cloud_only = false
+    if cfg_get_field(v, "cloud_only") is .Some(x) {
+        cloud_only = cfg_bool_value(x, "provider.cloud_only")?
+    }
+    Provider {
+        name: name
+        builtin: builtin
+        api_key_env: api_key_env
+        image: image
+        preset: preset
+        count: count
+        max_usd: max_usd
+        max_usd_per_hour: max_usd_per_hour
+        delete_hook: delete_hook
+        list_cmd: list_cmd
+        delete_cmd: delete_cmd
+        funding_project: funding_project
+        provider_file: provider_file
+        origin: origin
+        cloud_region: cloud_region
+        cloud_volume: cloud_volume
+        cloud_only: cloud_only
+    }
+}
+
+priv fn cfg_parse_watcher(v: std.json.Value) -> Watcher fails { ChaosError } {
+    cfg_deny(v, ["name", "kind", "host", "binary", "count"], "watcher")?
+    let name = cfg_str_value(cfg_require(v, "name", "watcher")?, "watcher.name")?
+    let kind = cfg_str_value(cfg_require(v, "kind", "watcher")?, "watcher.kind")?
+    let host = cfg_str_value(cfg_require(v, "host", "watcher")?, "watcher.host")?
+    let binary = cfg_str_value(cfg_require(v, "binary", "watcher")?, "watcher.binary")?
+    let count = cfg_u64_value(cfg_require(v, "count", "watcher")?, "watcher.count")?
+    Watcher {
+        name: name
+        kind: kind
+        host: host
+        binary: binary
+        count: count
+    }
+}
+
+priv fn cfg_parse_workload(v: std.json.Value) -> Workload fails { ChaosError } {
+    cfg_deny(v, ["name", "scene", "width", "height", "samples", "frames", "chunk_size", "calibration"], "workload")?
+    let name = cfg_str_value(cfg_require(v, "name", "workload")?, "workload.name")?
+    let scene = cfg_str_value(cfg_require(v, "scene", "workload")?, "workload.scene")?
+    let width = cfg_u32_value(cfg_require(v, "width", "workload")?, "workload.width")?
+    let height = cfg_u32_value(cfg_require(v, "height", "workload")?, "workload.height")?
+    let samples = cfg_u32_value(cfg_require(v, "samples", "workload")?, "workload.samples")?
+    let frames = cfg_u32_value(cfg_require(v, "frames", "workload")?, "workload.frames")?
+    let chunk_size = cfg_u32_value(cfg_require(v, "chunk_size", "workload")?, "workload.chunk_size")?
+    let calibration = cfg_str_value(cfg_require(v, "calibration", "workload")?, "workload.calibration")?
+    Workload {
+        name: name
+        scene: scene
+        width: width
+        height: height
+        samples: samples
+        frames: frames
+        chunk_size: chunk_size
+        calibration: calibration
+    }
+}
+
+priv fn cfg_toml_to_json(move tv: toml.Value) -> std.json.Value {
+    match tv {
+        .Str { v } => std.json.Value.Str { value: v },
+        .Int { v } => if v >= 0i64 { std.json.Value.from_u64(v.to_u64()) } else { std.json.Value.from_i64(v) },
+        .Float { v } => std.json.Value.from_f64(v),
+        .Bool { v } => std.json.Value.Bool { value: v },
+        .DateTime { .. } => std.json.Value.Null,
+        .Array { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for item in move items {
+                std.buf.push(mut out, cfg_toml_to_json(move item))
+            }
+            std.json.Value.List { items: out }
+        }
+        .Table { entries } => {
+            let keys = std.buf.new<str>()
+            let vals = std.buf.new<std.json.Value>()
+            for e in move entries {
+                let k = e.key
+                let val = e.value
+                std.buf.push(mut keys, k)
+                std.buf.push(mut vals, cfg_toml_to_json(move val))
+            }
+            std.json.Value.Object { keys: keys, values: vals }
+        }
+    }
+}
+
+priv fn cfg_push_opt_str(mut o: std.json.ObjectBuilder, key: str, v: Option<str>) {
+    match v {
+        .Some(s) => o.push(key, std.json.Value.Str { value: s.clone() }),
+        .None => o.push(key, std.json.Value.Null)
+    }
+}
+
+priv fn cfg_deny(v: std.json.Value, allowed: [str], ctx: str) fails { ChaosError } {
+    if !v.is_object() {
+        fail cerr("invalid type: expected a table/object for ${ctx}")
+    }
+    if v is .Object { keys, .. } {
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let k = keys[i].clone()
+            let known = false
+            let a: u64 = 0u64
+            while a < allowed.len() {
+                if allowed[a] == k { known = true }
+                a = a + 1u64
+            }
+            if !known {
+                fail cerr("unknown field `${k}` in ${ctx}")
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn cfg_get_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+priv fn cfg_require(v: std.json.Value, key: str, ctx: str) -> std.json.Value fails { ChaosError } {
+    match cfg_get_field(v, key) {
+        .Some(x) => x,
+        .None => fail cerr("missing field `${key}` in ${ctx}")
+    }
+}
+
+priv fn cfg_array_items(v: std.json.Value, field: str) -> Vec<std.json.Value> fails { ChaosError } {
+    if v is .List { items } {
+        let out = Vec.new<std.json.Value>()
+        let i: u64 = 0u64
+        while i < items.len() {
+            out.push(items[i].clone())
+            i = i + 1u64
+        }
+        return out
+    }
+    fail cerr("invalid type: expected an array for `${field}`")
+}
+
+priv fn cfg_str_array(v: std.json.Value, field: str) -> Vec<str> fails { ChaosError } {
+    let items = cfg_array_items(v, field)?
+    let out = Vec.new<str>()
+    for it in move items {
+        match it.as_str() {
+            .Some(s) => out.push(s),
+            .None => fail cerr("invalid type: expected a string in `${field}`")
+        }
+    }
+    out
+}
+
+priv fn cfg_str_value(v: std.json.Value, field: str) -> str fails { ChaosError } {
+    match v.as_str() {
+        .Some(s) => s,
+        .None => fail cerr("invalid type: expected a string for `${field}`")
+    }
+}
+
+priv fn cfg_bool_value(v: std.json.Value, field: str) -> bool fails { ChaosError } {
+    match v.as_bool() {
+        .Some(b) => b,
+        .None => fail cerr("invalid type: expected a boolean for `${field}`")
+    }
+}
+
+priv fn cfg_num_text(v: std.json.Value) -> Option<str> {
+    if v is .Number { value } {
+        return .Some(value.text.clone())
+    }
+    .None
+}
+
+priv fn cfg_is_int_token(t: str) -> bool {
+    if t.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    if t.byte(0u64) == '-' { i = 1u64 }
+    if i >= t.len() { return false }
+    while i < t.len() {
+        if !std.text.is_ascii_digit(t.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn cfg_u64_value(v: std.json.Value, field: str) -> u64 fails { ChaosError } {
+    if cfg_num_text(v) is .Some(t) {
+        if cfg_is_int_token(t) {
+            match v.as_u64() {
+                .Some(n) => return n,
+                .None => {}
+            }
+        }
+    }
+    fail cerr("invalid type: expected an unsigned integer for `${field}`")
+}
+
+priv fn cfg_u32_value(v: std.json.Value, field: str) -> u32 fails { ChaosError } {
+    let n = cfg_u64_value(v, field)?
+    if n > std.u32.MAX_U64 {
+        fail cerr("invalid value: integer ${n} out of range for u32 (`${field}`)")
+    }
+    n.to_u32()
+}
+
+priv fn cfg_f64_value(v: std.json.Value, field: str) -> f64 fails { ChaosError } {
+    if cfg_num_text(v) is .Some(t) {
+        let x = try { std.num.parse_f64(t)? } catch { _ => {
+            fail cerr("invalid type: expected a number for `${field}`")
+        } }
+        return x
+    }
+    fail cerr("invalid type: expected a number for `${field}`")
+}
+
+priv fn cfg_opt_str_value(v: std.json.Value, field: str) -> Option<str> fails { ChaosError } {
+    if v.is_null() {
+        return .None
+    }
+    match v.as_str() {
+        .Some(s) => .Some(s),
+        .None => fail cerr("invalid type: expected a string or null for `${field}`")
+    }
+}
+
+priv fn cfg_opt_str_field(v: std.json.Value, key: str, ctx: str) -> Option<str> fails { ChaosError } {
+    match cfg_get_field(v, key) {
+        .Some(x) => {
+            let r = cfg_opt_str_value(x, key)?
+            r
+        }
+        .None => .None
+    }
+}
+
+priv fn cfg_debug_str(s: str) -> str {
+    std.json.Value.encode(std.json.Value.Str { value: s.clone() })
+}
+
+priv fn cfg_sort_env(mut xs: Vec<(str, str)>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur_k = xs[i].0.clone()
+        let cur_v = xs[i].1.clone()
+        let j = i
+        let go = true
+        while j > 0u64 && go {
+            if std.text.cmp(xs[j - 1u64].0, cur_k) == .Greater {
+                let pk = xs[j - 1u64].0.clone()
+                let pv = xs[j - 1u64].1.clone()
+                xs[j] = (pk, pv)
+                j = j - 1u64
+            } else {
+                go = false
+            }
+        }
+        xs[j] = (cur_k, cur_v)
+        i = i + 1u64
+    }
+}
+
+priv fn cfg_safe(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    if !std.text.is_ascii_alnum(s.byte(0u64)) { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn cfg_host(s: str) -> bool {
+    match cfg_split_once(s, "@") {
+        .Some(parts) => cfg_safe(parts.0) && cfg_safe(parts.1),
+        .None => cfg_safe(s)
+    }
+}
+
+priv fn cfg_bin(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    if s.byte(0u64) == '-' { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' && b != '/' && b != '+' { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn cfg_env_key(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    if std.text.is_ascii_digit(s.byte(0u64)) { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn cfg_device(s: str) -> bool {
+    s == "CPU" || s == "CUDA" || s == "METAL" || s == "OPTIX"
+}
+
+priv fn cfg_is_reserved_env(key: str) -> bool {
+    key == "PATH" || key == "HOME" || key == "BAKU_CONFIG" || key == "BAKU_RUNTIME_DIR" || key == "BAKU_STATE_DIR" || key == "BAKU_FRAME_STORE"
+}
+
+priv fn cfg_contains_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn cfg_all_hex(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn cfg_split_once(s: str, sep: str) -> Option<(str, str)> {
+    let idx = try { std.text.find(s, sep)? } catch { std.NotFound { .. } => {
+        return .None
+    } }
+    let before = s[0u64..idx].clone()
+    let after = s[idx + sep.len()..].clone()
+    .Some((before, after))
+}
+
+priv fn cfg_valid_cloud_region(s: str) -> bool {
+    let trimmed = std.text.trim(s)
+    if trimmed.len() == 0u64 || trimmed.len() > 256u64 { return false }
+    let part_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ',' {
+            if part_len == 0u64 || part_len > 64u64 { return false }
+            part_len = 0u64
+        } else {
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+            part_len = part_len + 1u64
+        }
+        i = i + 1u64
+    }
+    part_len > 0u64 && part_len <= 64u64
+}
+
+priv fn cfg_valid_cloud_volume(s: str) -> bool {
+    let id: str = ""
+    let mount: Option<str> = .None
+    match cfg_split_once(s, ":") {
+        .Some(parts) => {
+            id = parts.0
+            mount = .Some(parts.1)
+        }
+        .None => {
+            id = s.clone()
+            mount = .None
+        }
+    }
+    if id.len() < 1u64 || id.len() > 128u64 { return false }
+    let i: u64 = 0u64
+    while i < id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+        i = i + 1u64
+    }
+    match mount {
+        .Some(m) => cfg_valid_mount(m),
+        .None => true
+    }
+}
+
+priv fn cfg_valid_mount(m: str) -> bool {
+    if m.len() < 2u64 || m.len() > 128u64 { return false }
+    if m.byte(0u64) != '/' { return false }
+    if m.byte(m.len() - 1u64) == '/' { return false }
+    if std.text.contains(m, "//") { return false }
+    let i: u64 = 0u64
+    while i < m.len() {
+        let b = m.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '/' && b != '-' && b != '_' && b != '.' { return false }
+        i = i + 1u64
+    }
+    let seg_start: u64 = 0u64
+    let j: u64 = 0u64
+    while j <= m.len() {
+        let sep = j == m.len() || m.byte(j) == '/'
+        if sep {
+            let sl = j - seg_start
+            if sl == 1u64 && m.byte(seg_start) == '.' { return false }
+            if sl == 2u64 && m.byte(seg_start) == '.' && m.byte(seg_start + 1u64) == '.' { return false }
+            seg_start = j + 1u64
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn cfg_add_name(mut names: Vec<str>, name: str) fails { ChaosError } {
+    if !cfg_safe(name) || name.len() > 64u64 {
+        fail cerr("unsafe or duplicate topology name")
+    }
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name {
+            fail cerr("unsafe or duplicate topology name")
+        }
+        i = i + 1u64
+    }
+    names.push(name.clone())
+}

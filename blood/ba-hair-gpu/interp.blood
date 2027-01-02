@@ -1,0 +1,1487 @@
+namespace ba_hair_gpu
+
+// Multi-layer fur & hair child strand generator (CPU + GPU).
+// Turns simulated guide rods + a scalp/body SkinMesh into renderable Cycles
+// curves with: multi-layer profiles, deterministic area-weighted Halton
+// (bases 2, 3, 5) barycentric scattering, optional density/length/clump and
+// parting maps, part-partitioned 3D spatial-hash k-nearest guide interpolation,
+// procedural clumping, helical curl, kink/crimp, frizz, tapered radii and
+// per-strand root UV / layer / random attributes. Mirrors src/interp.rs.
+
+@derive(Copy, Eq, Show)
+pub enum FurLayerKind {
+    /// Dense, fine, crimped/kinked, shorter insulating coat.
+    Undercoat
+    /// Longer, coarser, glossy-tapered outer fur layer.
+    Guard
+    /// Very stiff, single-guide exact vibrissae/whiskers.
+    Whisker
+    /// General flowing human hair layer.
+    Hair
+}
+
+/// Configuration for one generated fur or hair child layer.
+pub struct FurLayer {
+    pub kind: FurLayerKind
+    /// Number of child strands to scatter. For Whisker, 0 emits 1 exact strand per guide.
+    pub count: u32
+    /// Output segments per child strand (points = segments + 1). 0 matches primary guide.
+    pub segments: u32
+    pub length_scale: f32
+    /// Fractional random length jitter in [0, 1).
+    pub length_jitter: f32
+    pub root_radius: f32
+    pub tip_radius: f32
+    pub taper_power: f32
+    /// Clump attraction toward the nearest guide in [0, 1].
+    pub clump: f32
+    pub clump_power: f32
+    /// Helical curl radius (metres).
+    pub curl_amplitude: f32
+    /// Helical curl turns per strand.
+    pub curl_frequency: f32
+    /// High-frequency crimp/kink amplitude (metres).
+    pub kink_amplitude: f32
+    /// Crimp/kink cycles per strand.
+    pub kink_frequency: f32
+    /// Per-point deterministic frizz amplitude at tip (metres).
+    pub frizz: f32
+    /// Number of nearest same-part guides to blend (1..=4).
+    pub max_guides: u32
+    pub seed: u64
+}
+
+pub fn FurLayer.undercoat(count: u32) -> FurLayer {
+    FurLayer {
+        kind: FurLayerKind.Undercoat
+        count: count
+        segments: 5u32
+        length_scale: 0.55f32
+        length_jitter: 0.2f32
+        root_radius: 18.0e-6f32
+        tip_radius: 3.0e-6f32
+        taper_power: 1.2f32
+        clump: 0.25f32
+        clump_power: 1.4f32
+        curl_amplitude: 0.0f32
+        curl_frequency: 0.0f32
+        kink_amplitude: 0.0018f32
+        kink_frequency: 4.5f32
+        frizz: 0.0008f32
+        max_guides: 3u32
+        seed: 0x51a70001u64
+    }
+}
+
+pub fn FurLayer.guard(count: u32) -> FurLayer {
+    FurLayer {
+        kind: FurLayerKind.Guard
+        count: count
+        segments: 8u32
+        length_scale: 1.0f32
+        length_jitter: 0.15f32
+        root_radius: 55.0e-6f32
+        tip_radius: 4.0e-6f32
+        taper_power: 1.8f32
+        clump: 0.45f32
+        clump_power: 1.6f32
+        curl_amplitude: 0.0f32
+        curl_frequency: 0.0f32
+        kink_amplitude: 0.0004f32
+        kink_frequency: 1.5f32
+        frizz: 0.0005f32
+        max_guides: 3u32
+        seed: 0x51a70002u64
+    }
+}
+
+pub fn FurLayer.whisker() -> FurLayer {
+    FurLayer {
+        kind: FurLayerKind.Whisker
+        count: 0u32
+        segments: 0u32
+        length_scale: 1.0f32
+        length_jitter: 0.0f32
+        root_radius: 180.0e-6f32
+        tip_radius: 10.0e-6f32
+        taper_power: 1.5f32
+        clump: 0.0f32
+        clump_power: 1.0f32
+        curl_amplitude: 0.0f32
+        curl_frequency: 0.0f32
+        kink_amplitude: 0.0f32
+        kink_frequency: 0.0f32
+        frizz: 0.0f32
+        max_guides: 1u32
+        seed: 0x51a70003u64
+    }
+}
+
+pub fn FurLayer.hair(count: u32) -> FurLayer {
+    FurLayer {
+        kind: FurLayerKind.Hair
+        count: count
+        segments: 16u32
+        length_scale: 1.0f32
+        length_jitter: 0.08f32
+        root_radius: 35.0e-6f32
+        tip_radius: 5.0e-6f32
+        taper_power: 1.4f32
+        clump: 0.35f32
+        clump_power: 1.5f32
+        curl_amplitude: 0.0f32
+        curl_frequency: 0.0f32
+        kink_amplitude: 0.0f32
+        kink_frequency: 0.0f32
+        frizz: 0.001f32
+        max_guides: 3u32
+        seed: 0x51a70004u64
+    }
+}
+
+pub fn FurLayer.validate(l: FurLayer) -> () fails { Error } {
+    if !std.f32.is_finite(l.length_scale)
+        || l.length_scale <= 0.0f32
+        || !std.f32.is_finite(l.length_jitter)
+        || !(l.length_jitter >= 0.0f32 && l.length_jitter < 1.0f32)
+        || !std.f32.is_finite(l.root_radius)
+        || l.root_radius <= 0.0f32
+        || !std.f32.is_finite(l.tip_radius)
+        || l.tip_radius <= 0.0f32
+        || !std.f32.is_finite(l.taper_power)
+        || l.taper_power <= 0.0f32
+        || !std.f32.is_finite(l.clump)
+        || !(l.clump >= 0.0f32 && l.clump <= 1.0f32)
+        || !std.f32.is_finite(l.clump_power)
+        || l.clump_power <= 0.0f32
+        || !std.f32.is_finite(l.curl_amplitude)
+        || l.curl_amplitude < 0.0f32
+        || !std.f32.is_finite(l.curl_frequency)
+        || l.curl_frequency < 0.0f32
+        || !std.f32.is_finite(l.kink_amplitude)
+        || l.kink_amplitude < 0.0f32
+        || !std.f32.is_finite(l.kink_frequency)
+        || l.kink_frequency < 0.0f32
+        || !std.f32.is_finite(l.frizz)
+        || l.frizz < 0.0f32
+        || !(l.max_guides >= 1u32 && l.max_guides <= 4u32)
+    {
+        fail err_invalid("invalid fur layer parameters")
+    }
+}
+
+/// Optional per-vertex / per-triangle weight maps controlling child scattering and parting.
+pub struct SurfaceMaps {
+    /// Per-vertex or per-triangle non-negative density weight (empty = uniform 1.0).
+    pub density: Vec<f32>
+    /// Per-vertex length multiplier (empty = uniform 1.0).
+    pub length: Vec<f32>
+    /// Per-triangle parting region ID. Children only blend guides with the same part_id.
+    pub part_ids: Vec<u32>
+    /// Per-vertex clump multiplier in [0, inf) (empty = uniform 1.0).
+    pub clump_mask: Vec<f32>
+}
+
+pub fn SurfaceMaps.default() -> SurfaceMaps {
+    SurfaceMaps {
+        density: Vec.new<f32>()
+        length: Vec.new<f32>()
+        part_ids: Vec.new<u32>()
+        clump_mask: Vec.new<f32>()
+    }
+}
+
+pub fn SurfaceMaps.validate(m: SurfaceMaps, skin: SkinMesh) -> () fails { Error } {
+    let nv = skin.positions.len()
+    let nt = skin.triangles.len()
+    if !m.density.is_empty() && m.density.len() != nv && m.density.len() != nt {
+        fail err_invalid("density map must be per-vertex or per-triangle")
+    }
+    if !m.density.is_empty() {
+        for v in m.density {
+            if !std.f32.is_finite(v) || v < 0.0f32 {
+                fail err_invalid("density map must be finite and non-negative")
+            }
+        }
+    }
+    if !m.length.is_empty() {
+        if m.length.len() != nv {
+            fail err_invalid("invalid length map")
+        }
+        for v in m.length {
+            if !std.f32.is_finite(v) || v < 0.0f32 {
+                fail err_invalid("invalid length map")
+            }
+        }
+    }
+    if !m.part_ids.is_empty() && m.part_ids.len() != nt {
+        fail err_invalid("part_ids map must be per-triangle")
+    }
+    if !m.clump_mask.is_empty() {
+        if m.clump_mask.len() != nv {
+            fail err_invalid("invalid clump_mask map")
+        }
+        for v in m.clump_mask {
+            if !std.f32.is_finite(v) || v < 0.0f32 {
+                fail err_invalid("invalid clump_mask map")
+            }
+        }
+    }
+}
+
+/// Generated renderable CSR curves + Cycles Principled Hair BSDF attributes.
+pub struct ChildCurves {
+    pub offsets: Vec<u32>
+    pub points: Vec<[f32; 3]>
+    pub radii: Vec<f32>
+    /// Per-strand interpolated root UV (surface_uv_coordinate).
+    pub surface_uv: Vec<[f32; 2]>
+    /// Per-strand index into the layers slice.
+    pub layer_ids: Vec<u32>
+    /// Per-strand parting region ID.
+    pub part_ids: Vec<u32>
+    /// Per-strand deterministic random value in [0, 1).
+    pub random: Vec<f32>
+    /// Per-strand attachment triangle index (u32::MAX for exact guide-root whiskers).
+    pub root_tris: Vec<u32>
+    /// Per-strand attachment barycentric (u, v).
+    pub root_bary: Vec<[f32; 2]>
+}
+
+pub fn ChildCurves.strand_count(c: ChildCurves) -> u64 {
+    if c.offsets.len() == 0u64 { 0u64 } else { c.offsets.len() - 1u64 }
+}
+
+pub fn ChildCurves.point_count(c: ChildCurves) -> u64 {
+    c.points.len()
+}
+
+/// Clamp all interpolated child strands cleanly outside skin (0 under-skin
+/// points), keeping roots anchored and restoring segment lengths. Returns the
+/// number of points lifted.
+pub fn ChildCurves.clamp_outside_skin(
+    mut c: ChildCurves,
+    skin: SkinMesh,
+    clearance: f32,
+    max_depth: f32,
+) -> u64 fails { Error } {
+    skin.validate()?
+    let positions = skin.positions.clone()
+    let triangles = skin.triangles.clone()
+    let mesh = MeshCollider.new(move positions, move triangles, false)?
+    clamp_strands_outside_mesh(
+        c.offsets,
+        mut c.points,
+        c.radii,
+        mesh,
+        clearance,
+        max_depth,
+        true,
+        true,
+    )
+}
+
+/// Clamp interpolated child strands outside a skin mesh (0 under-skin points).
+pub fn clamp_children_outside_skin(
+    mut curves: ChildCurves,
+    skin: SkinMesh,
+    clearance: f32,
+    max_depth: f32,
+) -> u64 fails { Error } {
+    curves.clamp_outside_skin(skin, clearance, max_depth)?
+}
+
+/// Precomputed deterministic child-strand scatter & guide-weight binding.
+/// Reuse across animated frames via eval_cpu or eval_gpu.
+pub struct ChildBinding {
+    priv guide_offsets: Vec<u32>
+    priv layer_words: Vec<u32>
+    priv child_words: Vec<u32>
+    pub offsets: Vec<u32>
+    pub surface_uv: Vec<[f32; 2]>
+    pub layer_ids: Vec<u32>
+    pub part_ids: Vec<u32>
+    pub random: Vec<f32>
+    pub root_tris: Vec<u32>
+    pub root_bary: Vec<[f32; 2]>
+    priv total_points: u64
+}
+
+priv const itp_tau: f32 = 6.283185307179586f32
+
+@derive(Copy, Eq, Hash)
+priv struct itp_CellKey {
+    priv x: i32
+    priv y: i32
+    priv z: i32
+}
+
+priv struct itp_Nearest {
+    priv d: [f32; 4]
+    priv g: [u32; 4]
+    priv found: u64
+}
+
+/// Fast 3D spatial-hash index over guide roots belonging to a single parting region.
+priv struct itp_PartGuideIndex {
+    priv ids: Vec<u32>
+    priv roots: Vec<[f32; 3]>
+    priv inv_cell: f32
+    priv cell_index: Map<itp_CellKey, u64>
+    priv buckets: Vec<Vec<u32>>
+}
+
+priv fn itp_halton(index_in: u64, base: u64) -> f64 {
+    let index = index_in
+    let f = 1.0f64
+    let r = 0.0f64
+    let inv = 1.0f64 / base.to_f64()
+    while index > 0u64 {
+        f = f * inv
+        r = r + f * (index % base).to_f64()
+        index = index / base
+    }
+    r
+}
+
+@overflow(wrap)
+priv fn itp_hash_u32(x_in: u32) -> u32 {
+    let a = x_in ^ (x_in >> 16u32)
+    let b = a * 0x7feb352du32
+    let c = b ^ (b >> 15u32)
+    let d = c * 0x846ca68bu32
+    d ^ (d >> 16u32)
+}
+
+@overflow(wrap)
+priv fn itp_hash_u64(x_in: u64) -> u64 {
+    let a = x_in + 0x9e3779b97f4a7c15u64
+    let b = (a ^ (a >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    let c = (b ^ (b >> 27u64)) * 0x94d049bb133111ebu64
+    c ^ (c >> 31u64)
+}
+
+priv fn itp_rand01(seed: u64) -> f32 {
+    let h = (itp_hash_u64(seed) >> 40u64).to_u32().to_f32()
+    h / 16777216.0f32
+}
+
+priv fn itp_rand_signed(seed: u32) -> f32 {
+    let bits = itp_hash_u32(seed) & 0x00ffffffu32
+    bits.to_f32() / 8388608.0f32 - 1.0f32
+}
+
+priv fn itp_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - e0) / (e1 - e0), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn itp_f_at(words: [u32], idx: u64) -> f32 {
+    std.f32.from_bits(words[idx])
+}
+
+priv fn itp_sample_guide(offsets: [u32], points: [[f32; 3]], gid: u32, u: f32) -> [f32; 3] {
+    let g = gid.to_u64()
+    let start = offsets[g].to_u64()
+    let end = offsets[g + 1u64].to_u64()
+    let segs = end - start - 1u64
+    let f = std.f32.clamp(u, 0.0f32, 1.0f32) * segs.to_f32()
+    let i = std.num.min(std.f32.floor(f).to_u64(), segs - 1u64)
+    let t = f - i.to_f32()
+    let a = points[start + i]
+    let b = points[start + i + 1u64]
+    v3_add(v3_scale(a, 1.0f32 - t), v3_scale(b, t))
+}
+
+priv fn itp_nearest_insert(mut nb: itp_Nearest, k: u64, d2: f32, gid: u32) {
+    if d2 < nb.d[k - 1u64] || (d2 == nb.d[k - 1u64] && gid < nb.g[k - 1u64]) {
+        let pos = k - 1u64
+        while pos > 0u64
+            && (d2 < nb.d[pos - 1u64] || (d2 == nb.d[pos - 1u64] && gid < nb.g[pos - 1u64]))
+        {
+            nb.d[pos] = nb.d[pos - 1u64]
+            nb.g[pos] = nb.g[pos - 1u64]
+            pos = pos - 1u64
+        }
+        nb.d[pos] = d2
+        nb.g[pos] = gid
+        let next = nb.found + 1u64
+        nb.found = std.num.min(next, k)
+    }
+}
+
+priv fn itp_part_build(mut parts: Vec<itp_PartGuideIndex>, idx: u64) {
+    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let nroots = parts[idx].roots.len()
+    let ri = 0u64
+    while ri < nroots {
+        let r = parts[idx].roots[ri]
+        lo = v3_min(lo, r)
+        hi = v3_max(hi, r)
+        ri = ri + 1u64
+    }
+    let diag = std.f32.max(v3_len(v3_sub(hi, lo)), 1.0e-3f32)
+    let n = if nroots > 0u64 { nroots.to_f32() } else { 1.0f32 }
+    let cell = std.f32.max(diag / std.f32.sqrt(n) * 1.5f32, 1.0e-4f32)
+    let inv_cell = 1.0f32 / cell
+    let cell_index: Map<itp_CellKey, u64> = Map.new<itp_CellKey, u64>()
+    let buckets: Vec<Vec<u32>> = Vec.new<Vec<u32>>()
+    if nroots > 32u64 {
+        let i = 0u64
+        while i < nroots {
+            let r = parts[idx].roots[i]
+            let key = itp_CellKey {
+                x: std.f32.floor(r[0] * inv_cell).to_i32()
+                y: std.f32.floor(r[1] * inv_cell).to_i32()
+                z: std.f32.floor(r[2] * inv_cell).to_i32()
+            }
+            match cell_index.lookup(key) {
+                .Some(bi) => {
+                    buckets[bi].push(i.to_u32())
+                }
+                .None => {
+                    let bi = buckets.len()
+                    let bucket: Vec<u32> = Vec.with_capacity<u32>(1u64)
+                    bucket.push(i.to_u32())
+                    buckets.push(bucket)
+                    cell_index.insert(key, bi)
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    parts[idx].inv_cell = inv_cell
+    parts[idx].cell_index = cell_index
+    parts[idx].buckets = buckets
+}
+
+priv fn itp_part_k_nearest(
+    parts: Vec<itp_PartGuideIndex>,
+    idx: u64,
+    p: [f32; 3],
+    k_in: u64,
+) -> ([u32; 4], [f32; 4]) {
+    let k = std.num.min(std.num.min(k_in, 4u64), parts[idx].ids.len())
+    let guides: [u32; 4] = [std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX]
+    let weights: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    if k == 0u64 {
+        return (guides, weights)
+    }
+    let nb = itp_Nearest {
+        d: [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+        g: [std.u32.MAX, std.u32.MAX, std.u32.MAX, std.u32.MAX]
+        found: 0u64
+    }
+    let nroots = parts[idx].roots.len()
+    if parts[idx].buckets.len() == 0u64 {
+        let i = 0u64
+        while i < nroots {
+            let d = v3_sub(p, parts[idx].roots[i])
+            itp_nearest_insert(mut nb, k, v3_len_sq(d), parts[idx].ids[i])
+            i = i + 1u64
+        }
+    } else {
+        let cx = std.f32.floor(p[0] * parts[idx].inv_cell).to_i32()
+        let cy = std.f32.floor(p[1] * parts[idx].inv_cell).to_i32()
+        let cz = std.f32.floor(p[2] * parts[idx].inv_cell).to_i32()
+        let cell = 1.0f32 / parts[idx].inv_cell
+        let done = false
+        let ring = 0i32
+        while ring <= 4i32 && !done {
+            let dz = -ring
+            while dz <= ring {
+                let dy = -ring
+                while dy <= ring {
+                    let dx = -ring
+                    while dx <= ring {
+                        let inner = ring > 0i32
+                            && std.i32.abs(dx) < ring
+                            && std.i32.abs(dy) < ring
+                            && std.i32.abs(dz) < ring
+                        if !inner {
+                            let key = itp_CellKey {
+                                x: cx + dx
+                                y: cy + dy
+                                z: cz + dz
+                            }
+                            match parts[idx].cell_index.lookup(key) {
+                                .Some(bi) => {
+                                    let bn = parts[idx].buckets[bi].len()
+                                    let bj = 0u64
+                                    while bj < bn {
+                                        let li = parts[idx].buckets[bi][bj].to_u64()
+                                        let d = v3_sub(p, parts[idx].roots[li])
+                                        itp_nearest_insert(
+                                            mut nb,
+                                            k,
+                                            v3_len_sq(d),
+                                            parts[idx].ids[li],
+                                        )
+                                        bj = bj + 1u64
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        dx = dx + 1i32
+                    }
+                    dy = dy + 1i32
+                }
+                dz = dz + 1i32
+            }
+            if nb.found >= k && ring >= 1i32 {
+                let min_outer = ring.to_f32() * cell
+                if nb.d[k - 1u64] <= min_outer * min_outer {
+                    done = true
+                }
+            }
+            if !done {
+                ring = ring + 1i32
+            }
+        }
+        if !done {
+            nb.d[0u64] = std.f32.INFINITY
+            nb.d[1u64] = std.f32.INFINITY
+            nb.d[2u64] = std.f32.INFINITY
+            nb.d[3u64] = std.f32.INFINITY
+            nb.g[0u64] = std.u32.MAX
+            nb.g[1u64] = std.u32.MAX
+            nb.g[2u64] = std.u32.MAX
+            nb.g[3u64] = std.u32.MAX
+            nb.found = 0u64
+            let i = 0u64
+            while i < nroots {
+                let d = v3_sub(p, parts[idx].roots[i])
+                itp_nearest_insert(mut nb, k, v3_len_sq(d), parts[idx].ids[i])
+                i = i + 1u64
+            }
+        }
+    }
+    if nb.d[0u64] <= 1.0e-12f32 {
+        guides[0u64] = nb.g[0u64]
+        weights[0u64] = 1.0f32
+        return (guides, weights)
+    }
+    let wsum = 0.0f32
+    let i = 0u64
+    while i < k {
+        if nb.g[i] != std.u32.MAX {
+            guides[i] = nb.g[i]
+            let w = 1.0f32 / (nb.d[i] + 1.0e-10f32)
+            weights[i] = w
+            wsum = wsum + w
+        }
+        i = i + 1u64
+    }
+    if wsum > 0.0f32 {
+        let j = 0u64
+        while j < k {
+            weights[j] = weights[j] / wsum
+            j = j + 1u64
+        }
+    } else {
+        guides[0u64] = parts[idx].ids[0u64]
+        weights[0u64] = 1.0f32
+    }
+    (guides, weights)
+}
+
+priv fn itp_partition_point(cdf: [f64], target: f64) -> u64 {
+    let lo = 0u64
+    let hi = cdf.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if cdf[mid] < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn itp_push_child(
+    mut words: Vec<u32>,
+    root: [f32; 3],
+    len_mult: f32,
+    guides: [u32; 4],
+    weights: [f32; 4],
+    out_off: u32,
+    out_len: u32,
+    layer_idx: u32,
+    seed32: u32,
+    clump_mult: f32,
+    r0: f32,
+    r1: f32,
+) {
+    words.push(std.f32.to_bits(root[0]))
+    words.push(std.f32.to_bits(root[1]))
+    words.push(std.f32.to_bits(root[2]))
+    words.push(std.f32.to_bits(len_mult))
+    words.push(guides[0])
+    words.push(guides[1])
+    words.push(guides[2])
+    words.push(guides[3])
+    words.push(std.f32.to_bits(weights[0]))
+    words.push(std.f32.to_bits(weights[1]))
+    words.push(std.f32.to_bits(weights[2]))
+    words.push(std.f32.to_bits(weights[3]))
+    words.push(out_off)
+    words.push(out_len)
+    words.push(layer_idx)
+    words.push(seed32)
+    words.push(std.f32.to_bits(clump_mult))
+    words.push(std.f32.to_bits(r0))
+    words.push(std.f32.to_bits(r1))
+    words.push(0u32)
+}
+
+pub fn ChildBinding.build(
+    groom: Groom,
+    guide_points: [[f32; 3]],
+    skin: SkinMesh,
+    maps: SurfaceMaps,
+    layers: [FurLayer],
+) -> ChildBinding fails { Error } {
+    groom.validate()?
+    skin.validate()?
+    maps.validate(skin)?
+    let bad_guide = false
+    let gi = 0u64
+    while gi < guide_points.len() {
+        if !v3_is_finite(guide_points[gi]) {
+            bad_guide = true
+        }
+        gi = gi + 1u64
+    }
+    if guide_points.len() != groom.point_count() || bad_guide {
+        fail err_invalid("invalid guide_points for child interpolation")
+    }
+    if layers.len() == 0u64 {
+        fail err_invalid("at least one fur layer is required")
+    }
+    for l in layers {
+        l.validate()?
+    }
+
+    let part_map: Map<u32, u64> = Map.new<u32, u64>()
+    let part_indices: Vec<itp_PartGuideIndex> = Vec.new<itp_PartGuideIndex>()
+    let s = 0u64
+    while s < groom.strand_count() {
+        let pid = if s < groom.part_ids.len() { groom.part_ids[s] } else { 0u32 }
+        let root = guide_points[groom.offsets[s].to_u64()]
+        match part_map.lookup(pid) {
+            .Some(pidx) => {
+                part_indices[pidx].ids.push(s.to_u32())
+                part_indices[pidx].roots.push(root)
+            }
+            .None => {
+                let idx = part_indices.len()
+                part_indices.push(itp_PartGuideIndex {
+                    ids: Vec.new<u32>()
+                    roots: Vec.new<[f32; 3]>()
+                    inv_cell: 0.0f32
+                    cell_index: Map.new<itp_CellKey, u64>()
+                    buckets: Vec.new<Vec<u32>>()
+                })
+                part_indices[idx].ids.push(s.to_u32())
+                part_indices[idx].roots.push(root)
+                part_map.insert(pid, idx)
+            }
+        }
+        s = s + 1u64
+    }
+    let pi_idx = 0u64
+    while pi_idx < part_indices.len() {
+        itp_part_build(mut part_indices, pi_idx)
+        pi_idx = pi_idx + 1u64
+    }
+
+    let nt = skin.triangles.len()
+    let nv = skin.positions.len()
+    let per_tri_density = maps.density.len() == nt && nt != nv
+    let cdf: Vec<f64> = Vec.with_capacity<f64>(nt)
+    let total_w = 0.0f64
+    let ti = 0u64
+    while ti < nt {
+        let tri = skin.triangles[ti]
+        let pid_tri = if ti < maps.part_ids.len() { maps.part_ids[ti] } else { 0u32 }
+        let has_guides = match part_map.lookup(pid_tri) {
+            .Some(_) => true
+            .None => false
+        }
+        let i0 = tri[0].to_u64()
+        let i1 = tri[1].to_u64()
+        let i2 = tri[2].to_u64()
+        let a = skin.positions[i0]
+        let b = skin.positions[i1]
+        let c = skin.positions[i2]
+        let area = 0.5f64 * v3_len(v3_cross(v3_sub(b, a), v3_sub(c, a))).to_f64()
+        let dw = if !has_guides {
+            0.0f64
+        } else if maps.density.is_empty() {
+            1.0f64
+        } else if per_tri_density {
+            maps.density[ti].to_f64()
+        } else {
+            (maps.density[i0] + maps.density[i1] + maps.density[i2]).to_f64() / 3.0f64
+        }
+        total_w = total_w + area * dw
+        cdf.push(total_w)
+        ti = ti + 1u64
+    }
+
+    let needs_scatter = false
+    for l in layers {
+        if l.count > 0u32 {
+            needs_scatter = true
+        }
+    }
+    if needs_scatter && total_w <= 0.0f64 {
+        fail err_invalid("skin mesh has zero weighted area matching guide parting regions")
+    }
+
+    let layer_words: Vec<u32> = Vec.new<u32>()
+    let child_words: Vec<u32> = Vec.new<u32>()
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(1u64)
+    offsets.push(0u32)
+    let surface_uv: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    let layer_ids: Vec<u32> = Vec.new<u32>()
+    let part_ids: Vec<u32> = Vec.new<u32>()
+    let random: Vec<f32> = Vec.new<f32>()
+    let root_tris: Vec<u32> = Vec.new<u32>()
+    let root_bary: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    let total_points = 0u64
+
+    let li = 0u64
+    while li < layers.len() {
+        let exact_whisker = match layers[li].kind {
+            .Whisker => true
+            _ => false
+        }
+        let ly_count = layers[li].count
+        let ly_segments = layers[li].segments
+        let length_scale = layers[li].length_scale
+        let length_jitter = layers[li].length_jitter
+        let root_radius = layers[li].root_radius
+        let tip_radius = layers[li].tip_radius
+        let taper_power = layers[li].taper_power
+        let clump = layers[li].clump
+        let clump_power = layers[li].clump_power
+        let curl_amplitude = layers[li].curl_amplitude
+        let curl_frequency = layers[li].curl_frequency
+        let kink_amplitude = layers[li].kink_amplitude
+        let kink_frequency = layers[li].kink_frequency
+        let frizz = layers[li].frizz
+        let max_guides = layers[li].max_guides
+        let seed = layers[li].seed
+
+        layer_words.push(std.f32.to_bits(root_radius))
+        layer_words.push(std.f32.to_bits(tip_radius))
+        layer_words.push(std.f32.to_bits(taper_power))
+        layer_words.push(std.f32.to_bits(clump))
+        layer_words.push(std.f32.to_bits(clump_power))
+        layer_words.push(std.f32.to_bits(curl_amplitude))
+        layer_words.push(std.f32.to_bits(curl_frequency))
+        layer_words.push(std.f32.to_bits(kink_amplitude))
+        layer_words.push(std.f32.to_bits(kink_frequency))
+        layer_words.push(std.f32.to_bits(frizz))
+        layer_words.push(std.f32.to_bits(if exact_whisker { 1.0f32 } else { 0.0f32 }))
+        layer_words.push(std.f32.to_bits(0.0f32))
+
+        if exact_whisker && ly_count == 0u32 {
+            let sw = 0u64
+            while sw < groom.strand_count() {
+                let gs = groom.offsets[sw].to_u64()
+                let ge = groom.offsets[sw + 1u64].to_u64()
+                let out_len = if ly_segments == 0u32 {
+                    ge - gs
+                } else {
+                    ly_segments.to_u64() + 1u64
+                }
+                let root = guide_points[gs]
+                let pid = if sw < groom.part_ids.len() { groom.part_ids[sw] } else { 0u32 }
+                let r0 = itp_rand01(seed ^ std.u64.wrapping_mul(sw, 0x9e3779b9u64))
+                if total_points > std.u32.MAX.to_u64() {
+                    fail err_invalid("child point count overflow")
+                }
+                let out_off = total_points.to_u32()
+                total_points = checked_add_u64(total_points, out_len)
+                    ?? fail err_invalid("child point count overflow")
+                if total_points > std.u32.MAX.to_u64() {
+                    fail err_invalid("child point count overflow")
+                }
+                offsets.push(total_points.to_u32())
+                let guides_w: [u32; 4] = [sw.to_u32(), std.u32.MAX, std.u32.MAX, std.u32.MAX]
+                let weights_w: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+                itp_push_child(
+                    mut child_words,
+                    root,
+                    length_scale,
+                    guides_w,
+                    weights_w,
+                    out_off,
+                    out_len.to_u32(),
+                    li.to_u32(),
+                    seed.to_u32() ^ sw.to_u32(),
+                    0.0f32,
+                    r0,
+                    0.0f32,
+                )
+                surface_uv.push([0.0f32, 0.0f32])
+                layer_ids.push(li.to_u32())
+                part_ids.push(pid)
+                random.push(r0)
+                root_tris.push(std.u32.MAX)
+                root_bary.push([0.0f32, 0.0f32])
+                sw = sw + 1u64
+            }
+            li = li + 1u64
+            continue
+        }
+
+        let shift0 = itp_rand01(seed ^ 0x1111u64).to_f64()
+        let shift1 = itp_rand01(seed ^ 0x2222u64).to_f64()
+        let shift2 = itp_rand01(seed ^ 0x3333u64).to_f64()
+        let k_guides = if exact_whisker { 1u64 } else { max_guides.to_u64() }
+        let ci = 0u32
+        while ci < ly_count {
+            let h_idx = ci.to_u64() + 1u64
+            let u0 = std.f64.fract(itp_halton(h_idx, 2u64) + shift0)
+            let u1 = std.f64.fract(itp_halton(h_idx, 3u64) + shift1).to_f32()
+            let u2 = std.f64.fract(itp_halton(h_idx, 5u64) + shift2).to_f32()
+            let target = u0 * total_w
+            let tp = itp_partition_point(cdf, target)
+            let ti2 = std.num.min(tp, nt - 1u64)
+            let tri = skin.triangles[ti2]
+            let i0 = tri[0].to_u64()
+            let i1 = tri[1].to_u64()
+            let i2 = tri[2].to_u64()
+            let su = std.f32.sqrt(u1)
+            let bu = 1.0f32 - su
+            let bv = u2 * su
+            let bw = 1.0f32 - bu - bv
+            let p0 = skin.positions[i0]
+            let p1 = skin.positions[i1]
+            let p2 = skin.positions[i2]
+            let root = v3_add(
+                v3_add(v3_scale(p0, bw), v3_scale(p1, bu)),
+                v3_scale(p2, bv),
+            )
+            let pid2 = if ti2 < maps.part_ids.len() { maps.part_ids[ti2] } else { 0u32 }
+            let pidx = match part_map.lookup(pid2) {
+                .Some(pi) => pi
+                .None => fail err_invalid("skin mesh has zero weighted area matching guide parting regions")
+            }
+            let (guides_w, weights_w) = itp_part_k_nearest(part_indices, pidx, root, k_guides)
+            let g0 = guides_w[0u64].to_u64()
+            let out_len = if ly_segments == 0u32 {
+                (groom.offsets[g0 + 1u64] - groom.offsets[g0]).to_u64()
+            } else {
+                ly_segments.to_u64() + 1u64
+            }
+            let cseed64 = itp_hash_u64(
+                seed ^ std.u64.wrapping_mul(ci.to_u64(), 0x9e3779b97f4a7c15u64),
+            )
+            let r0 = itp_rand01(cseed64)
+            let r1 = itp_rand01(cseed64 ^ 0xa5a55a5au64)
+            let r2 = itp_rand01(cseed64 ^ 0x5a5aa5a5u64)
+            let map_len = if maps.length.is_empty() {
+                1.0f32
+            } else {
+                bw * maps.length[i0] + bu * maps.length[i1] + bv * maps.length[i2]
+            }
+            let jitter = 1.0f32 + (r2 * 2.0f32 - 1.0f32) * length_jitter
+            let len_mult = std.f32.max(length_scale * map_len * jitter, 1.0e-3f32)
+            let clump_mult = if maps.clump_mask.is_empty() {
+                1.0f32
+            } else {
+                bw * maps.clump_mask[i0] + bu * maps.clump_mask[i1] + bv * maps.clump_mask[i2]
+            }
+            if total_points > std.u32.MAX.to_u64() {
+                fail err_invalid("child point count overflow")
+            }
+            let out_off = total_points.to_u32()
+            total_points = checked_add_u64(total_points, out_len)
+                ?? fail err_invalid("child point count overflow")
+            if total_points > std.u32.MAX.to_u64() {
+                fail err_invalid("child point count overflow")
+            }
+            offsets.push(total_points.to_u32())
+            itp_push_child(
+                mut child_words,
+                root,
+                len_mult,
+                guides_w,
+                weights_w,
+                out_off,
+                out_len.to_u32(),
+                li.to_u32(),
+                cseed64.to_u32(),
+                clump_mult,
+                r0,
+                r1,
+            )
+            surface_uv.push(skin.eval_uv(ti2, bu, bv))
+            layer_ids.push(li.to_u32())
+            part_ids.push(pid2)
+            random.push(r0)
+            root_tris.push(ti2.to_u32())
+            root_bary.push([bu, bv])
+            ci = ci + 1u32
+        }
+        li = li + 1u64
+    }
+
+    ChildBinding {
+        guide_offsets: groom.offsets.clone()
+        layer_words: layer_words
+        child_words: child_words
+        offsets: offsets
+        surface_uv: surface_uv
+        layer_ids: layer_ids
+        part_ids: part_ids
+        random: random
+        root_tris: root_tris
+        root_bary: root_bary
+        total_points: total_points
+    }
+}
+
+/// Update scattered child root positions from a deformed skin mesh (same topology).
+pub fn ChildBinding.update_roots(
+    mut b: ChildBinding,
+    skin: SkinMesh,
+    guide_points: [[f32; 3]],
+) -> () fails { Error } {
+    skin.validate()?
+    let child_count = b.child_words.len() / 20u64
+    let ci = 0u64
+    while ci < child_count {
+        let base = ci * 20u64
+        let ti = b.root_tris[ci]
+        if ti == std.u32.MAX {
+            let g0 = b.child_words[base + 4u64].to_u64()
+            let r = guide_points[b.guide_offsets[g0].to_u64()]
+            b.child_words[base] = std.f32.to_bits(r[0])
+            b.child_words[base + 1u64] = std.f32.to_bits(r[1])
+            b.child_words[base + 2u64] = std.f32.to_bits(r[2])
+        } else {
+            let tri = skin.triangles[ti.to_u64()]
+            let bary = b.root_bary[ci]
+            let bu = bary[0]
+            let bv = bary[1]
+            let bw = 1.0f32 - bu - bv
+            let p0 = skin.positions[tri[0].to_u64()]
+            let p1 = skin.positions[tri[1].to_u64()]
+            let p2 = skin.positions[tri[2].to_u64()]
+            let p = v3_add(
+                v3_add(v3_scale(p0, bw), v3_scale(p1, bu)),
+                v3_scale(p2, bv),
+            )
+            b.child_words[base] = std.f32.to_bits(p[0])
+            b.child_words[base + 1u64] = std.f32.to_bits(p[1])
+            b.child_words[base + 2u64] = std.f32.to_bits(p[2])
+        }
+        ci = ci + 1u64
+    }
+}
+
+pub fn ChildBinding.child_count(b: ChildBinding) -> u64 {
+    b.child_words.len() / 20u64
+}
+
+pub fn ChildBinding.total_points(b: ChildBinding) -> u64 {
+    b.total_points
+}
+
+/// Evaluate all child curves on the CPU.
+pub fn ChildBinding.eval_cpu(
+    b: ChildBinding,
+    guide_points: [[f32; 3]],
+) -> ChildCurves fails { Error } {
+    let need = if b.guide_offsets.len() == 0u64 {
+        0u64
+    } else {
+        b.guide_offsets[b.guide_offsets.len() - 1u64].to_u64()
+    }
+    let bad_guide = false
+    let gi = 0u64
+    while gi < guide_points.len() {
+        if !v3_is_finite(guide_points[gi]) {
+            bad_guide = true
+        }
+        gi = gi + 1u64
+    }
+    if guide_points.len() != need || bad_guide {
+        fail err_invalid("invalid guide_points length or NaN")
+    }
+    let points: Vec<[f32; 3]> = Vec.filled(b.total_points, [0.0f32, 0.0f32, 0.0f32])
+    let radii: Vec<f32> = Vec.filled(b.total_points, 0.0f32)
+    let child_count = b.child_words.len() / 20u64
+    let ci = 0u64
+    while ci < child_count {
+        let base = ci * 20u64
+        let root = [
+            itp_f_at(b.child_words, base),
+            itp_f_at(b.child_words, base + 1u64),
+            itp_f_at(b.child_words, base + 2u64),
+        ]
+        let len_mult = itp_f_at(b.child_words, base + 3u64)
+        let guides: [u32; 4] = [
+            b.child_words[base + 4u64],
+            b.child_words[base + 5u64],
+            b.child_words[base + 6u64],
+            b.child_words[base + 7u64],
+        ]
+        let weights: [f32; 4] = [
+            itp_f_at(b.child_words, base + 8u64),
+            itp_f_at(b.child_words, base + 9u64),
+            itp_f_at(b.child_words, base + 10u64),
+            itp_f_at(b.child_words, base + 11u64),
+        ]
+        let out_off = b.child_words[base + 12u64].to_u64()
+        let out_len = b.child_words[base + 13u64].to_u64()
+        let layer_idx = b.child_words[base + 14u64].to_u64()
+        let seed = b.child_words[base + 15u64]
+        let clump_mult = itp_f_at(b.child_words, base + 16u64)
+        let r0 = itp_f_at(b.child_words, base + 17u64)
+        let r1 = itp_f_at(b.child_words, base + 18u64)
+
+        let ly_base = layer_idx * 12u64
+        let root_radius = itp_f_at(b.layer_words, ly_base)
+        let tip_radius = itp_f_at(b.layer_words, ly_base + 1u64)
+        let taper_power = itp_f_at(b.layer_words, ly_base + 2u64)
+        let layer_clump = itp_f_at(b.layer_words, ly_base + 3u64)
+        let clump_pow = std.f32.max(itp_f_at(b.layer_words, ly_base + 4u64), 0.05f32)
+        let curl_amp = itp_f_at(b.layer_words, ly_base + 5u64)
+        let curl_freq = itp_f_at(b.layer_words, ly_base + 6u64)
+        let kink_amp = itp_f_at(b.layer_words, ly_base + 7u64)
+        let kink_freq = itp_f_at(b.layer_words, ly_base + 8u64)
+        let frizz = itp_f_at(b.layer_words, ly_base + 9u64)
+        let exact = itp_f_at(b.layer_words, ly_base + 10u64) > 0.5f32
+
+        let clump = std.f32.clamp(layer_clump * clump_mult, 0.0f32, 1.0f32)
+        let phase = r0 * itp_tau
+        let kink_phase = r1 * itp_tau
+        let g0 = guides[0]
+        let g0_root = guide_points[b.guide_offsets[g0.to_u64()].to_u64()]
+        let prev_base = root
+        let prev_n = [1.0f32, 0.0f32, 0.0f32]
+
+        let i = 0u64
+        while i < out_len {
+            let u = i.to_f32() / (out_len - 1u64).to_f32()
+            let gu = std.f32.clamp(u * len_mult, 0.0f32, 1.0f32)
+            let disp_scale = if len_mult > 1.0f32 { len_mult } else { 1.0f32 }
+            let disp = [0.0f32, 0.0f32, 0.0f32]
+            let k = 0u64
+            while k < 4u64 {
+                let w = weights[k]
+                let gid = guides[k]
+                if w > 0.0f32 && gid != std.u32.MAX {
+                    let gr = guide_points[b.guide_offsets[gid.to_u64()].to_u64()]
+                    let gp = itp_sample_guide(b.guide_offsets, guide_points, gid, gu)
+                    let term = v3_scale(v3_sub(gp, gr), w * disp_scale)
+                    disp = v3_add(disp, term)
+                }
+                k = k + 1u64
+            }
+            let p = v3_add(root, disp)
+            if !exact && i > 0u64 {
+                if clump > 0.0f32 {
+                    let gp0 = itp_sample_guide(b.guide_offsets, guide_points, g0, gu)
+                    let target = v3_add(g0_root, v3_scale(v3_sub(gp0, g0_root), disp_scale))
+                    let cf = clump * std.f32.pow(u, clump_pow)
+                    p = v3_add(v3_scale(p, 1.0f32 - cf), v3_scale(target, cf))
+                }
+                let base_p = p
+                let tang = safe_unit(v3_sub(base_p, prev_base), [0.0f32, 0.0f32, 1.0f32])
+                let n = v3_sub(prev_n, v3_scale(tang, v3_dot(prev_n, tang)))
+                if v3_len_sq(n) < 1.0e-10f32 {
+                    let alt = if std.f32.abs(tang[0]) < 0.9f32 {
+                        [1.0f32, 0.0f32, 0.0f32]
+                    } else {
+                        [0.0f32, 1.0f32, 0.0f32]
+                    }
+                    n = v3_cross(tang, alt)
+                }
+                n = safe_unit(n, [1.0f32, 0.0f32, 0.0f32])
+                let b_vec = safe_unit(v3_cross(tang, n), [0.0f32, 1.0f32, 0.0f32])
+                prev_n = n
+                prev_base = base_p
+                let env = itp_smoothstep(0.0f32, 0.15f32, u)
+                if curl_amp > 0.0f32 {
+                    let a = u * curl_freq * itp_tau + phase
+                    let curl_off = v3_add(
+                        v3_scale(n, std.f32.cos(a)),
+                        v3_scale(b_vec, std.f32.sin(a)),
+                    )
+                    p = v3_add(p, v3_scale(curl_off, curl_amp * env))
+                }
+                if kink_amp > 0.0f32 {
+                    let ka = u * kink_freq * itp_tau + kink_phase
+                    let kink_off = v3_add(
+                        v3_scale(n, std.f32.sin(ka)),
+                        v3_scale(v3_scale(b_vec, std.f32.sin(ka * 1.7f32 + 1.1f32)), 0.5f32),
+                    )
+                    p = v3_add(p, v3_scale(kink_off, kink_amp * env))
+                }
+                if frizz > 0.0f32 {
+                    let iu = std.u32.wrapping_mul(i.to_u32(), 0x9e3779b1u32)
+                    let fx = itp_rand_signed(seed ^ iu ^ 1u32)
+                    let fy = itp_rand_signed(seed ^ iu ^ 2u32)
+                    let fz = itp_rand_signed(seed ^ iu ^ 3u32)
+                    let fuzz = [fx, fy, fz]
+                    p = v3_add(p, v3_scale(fuzz, frizz * u))
+                }
+            } else {
+                prev_base = p
+            }
+            let t_rad = std.f32.pow(u, std.f32.max(taper_power, 0.05f32))
+            let r = std.f32.max(root_radius + (tip_radius - root_radius) * t_rad, 1.0e-7f32)
+            points[out_off + i] = p
+            radii[out_off + i] = r
+            i = i + 1u64
+        }
+        ci = ci + 1u64
+    }
+    ChildCurves {
+        offsets: b.offsets.clone()
+        points: points
+        radii: radii
+        surface_uv: b.surface_uv.clone()
+        layer_ids: b.layer_ids.clone()
+        part_ids: b.part_ids.clone()
+        random: b.random.clone()
+        root_tris: b.root_tris.clone()
+        root_bary: b.root_bary.clone()
+    }
+}
+
+priv fn itp_pack_gp4(points: [[f32; 3]]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(points.len() * 4u64)
+    let i = 0u64
+    while i < points.len() {
+        let p = points[i]
+        out.push(std.f32.to_bits(p[0]))
+        out.push(std.f32.to_bits(p[1]))
+        out.push(std.f32.to_bits(p[2]))
+        out.push(0u32)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn itp_decode_points(
+    words: [u32],
+    total_points: u64,
+) -> (Vec<[f32; 3]>, Vec<f32>) fails { Error } {
+    if words.len() < total_points * 4u64 {
+        fail err_gpu("GPU interpolated child output is truncated")
+    }
+    let points: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(total_points)
+    let radii: Vec<f32> = Vec.with_capacity<f32>(total_points)
+    let i = 0u64
+    while i < total_points {
+        let base = i * 4u64
+        let x = std.f32.from_bits(words[base])
+        let y = std.f32.from_bits(words[base + 1u64])
+        let z = std.f32.from_bits(words[base + 2u64])
+        let r = std.f32.from_bits(words[base + 3u64])
+        if !std.f32.is_finite(x)
+            || !std.f32.is_finite(y)
+            || !std.f32.is_finite(z)
+            || !std.f32.is_finite(r)
+        {
+            fail err_gpu("non-finite GPU interpolated child curve")
+        }
+        points.push([x, y, z])
+        radii.push(r)
+        i = i + 1u64
+    }
+    (points, radii)
+}
+
+priv fn itp_ensure_sig(
+    mut cache: KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { Error } {
+    let name = "hair.interp.eval"
+    if cache.get(name) is .Some(sig) {
+        return sig
+    }
+    let prog = prog_interp_eval()
+    let manifest = make_manifest(prog, PW_INTERP_EVAL)?
+    let backend = graphics.gpu.Gpu.capabilities().backend
+    let module = make_kernel_module(backend, MSL_INTERP_EVAL, SPV_INTERP_EVAL_B64)?
+    let sig = try {
+        runner.set_compiled_kernel(name, manifest, module)?
+    } catch {
+        e => fail err_gpu("failed to register gpu kernel ${name}: ${e}")
+    }
+    cache.sigs.insert(name.clone(), sig.clone())
+    sig
+}
+
+/// Evaluate all child curves on the GPU using shaders/interp.wgsl.
+pub fn ChildBinding.eval_gpu(
+    b: ChildBinding,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    guide_points: [[f32; 3]],
+) -> ChildCurves needs { graphics.gpu.Gpu } fails { Error } {
+    let need = if b.guide_offsets.len() == 0u64 {
+        0u64
+    } else {
+        b.guide_offsets[b.guide_offsets.len() - 1u64].to_u64()
+    }
+    let bad_guide = false
+    let gi = 0u64
+    while gi < guide_points.len() {
+        if !v3_is_finite(guide_points[gi]) {
+            bad_guide = true
+        }
+        gi = gi + 1u64
+    }
+    if guide_points.len() != need || bad_guide {
+        fail err_invalid("invalid guide_points length or NaN")
+    }
+    let child_count = b.child_words.len() / 20u64
+    if child_count == 0u64 {
+        return b.eval_cpu(guide_points)?
+    }
+    if child_count > std.u32.MAX.to_u64() {
+        fail err_invalid("child output buffer overflow")
+    }
+    let caps = graphics.gpu.Gpu.capabilities()
+    let max_bind = storage_limit(caps)
+    let out_bytes = checked_mul_u64(b.total_points, 16u64)
+        ?? fail err_invalid("child output buffer overflow")
+    let child_bytes = b.child_words.len() * 4u64
+    if out_bytes > max_bind || child_bytes > max_bind {
+        fail err_invalid("child curves exceed GPU adapter max storage buffer size")
+    }
+    let sig = itp_ensure_sig(mut cache, mut runner)?
+    let scope = cache.alloc_scope("hair.interp")
+    defer { let _ = runner.remove_prefix(scope.clone()) }
+    let off_bytes = b.guide_offsets.len() * 4u64
+    let layer_bytes = b.layer_words.len() * 4u64
+    let gpts_bytes = need * 16u64
+    check_u32_words(off_bytes, "guide_offsets")?
+    check_u32_words(layer_bytes, "layers")?
+    check_u32_words(child_bytes, "children")?
+    check_u32_words(gpts_bytes, "guide_points")?
+    check_u32_words(out_bytes, "out_points")?
+    let gpts_words = itp_pack_gp4(guide_points)
+    runner_write(mut runner, "${scope}offsets", b.guide_offsets.view_of(), .None)
+    runner_write(mut runner, "${scope}layers", b.layer_words.view_of(), .None)
+    runner_write(mut runner, "${scope}children", b.child_words.view_of(), .None)
+    runner_write(mut runner, "${scope}gpts", gpts_words.view_of(), .None)
+    let list = graphics.dispatch.List {}
+    let offsets_id = push_input(mut list, "${scope}offsets", off_bytes)
+    let layers_id = push_input(mut list, "${scope}layers", layer_bytes)
+    let children_id = push_input(mut list, "${scope}children", child_bytes)
+    let gpts_id = push_input(mut list, "${scope}gpts", gpts_bytes)
+    let out_id = push_output(mut list, "${scope}out", out_bytes)
+    let slots: Vec<SlotBind> = [
+        sb_ro_u(0u32, offsets_id)
+        sb_ro_u(1u32, children_id)
+        sb_ro_f(0u32, gpts_id)
+        sb_ro_f(1u32, layers_id)
+        sb_rw_f_out(0u32, out_id)
+    ]
+    let params: Vec<u32> = [child_count.to_u32(), 65535u32, 0u32, 0u32]
+    let extent = extent_1d(child_count, 64u32)?
+    push_dispatch(mut list, sig, extent, slots, params)?
+    runner_run(mut runner, list)?
+    let words = runner_read(runner, "${scope}out")?
+    let (points, radii) = itp_decode_points(words.view_of(), b.total_points)?
+    ChildCurves {
+        offsets: b.offsets.clone()
+        points: points
+        radii: radii
+        surface_uv: b.surface_uv.clone()
+        layer_ids: b.layer_ids.clone()
+        part_ids: b.part_ids.clone()
+        random: b.random.clone()
+        root_tris: b.root_tris.clone()
+        root_bary: b.root_bary.clone()
+    }
+}
+
+/// Resident GPU evaluator for a ChildBinding. Compiles the shader and uploads
+/// static binding buffers once so animated frames of 100k-1M+ fur/hair curves
+/// evaluate in single-digit milliseconds.
+pub struct GpuChildEvaluator {
+    priv scope: str
+    priv sig: graphics.dispatch.Kernel
+    priv offsets_bytes: u64
+    priv layers_bytes: u64
+    priv children_bytes: u64
+    priv gpts_bytes: u64
+    priv out_bytes: u64
+    priv guide_point_count: u64
+    priv child_count: u64
+    priv total_points: u64
+    priv offsets: Vec<u32>
+    priv surface_uv: Vec<[f32; 2]>
+    priv layer_ids: Vec<u32>
+    priv part_ids: Vec<u32>
+    priv random: Vec<f32>
+    priv root_tris: Vec<u32>
+    priv root_bary: Vec<[f32; 2]>
+}
+
+pub fn GpuChildEvaluator.new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    binding: ChildBinding,
+) -> GpuChildEvaluator needs { graphics.gpu.Gpu } fails { Error } {
+    let child_count = binding.child_words.len() / 20u64
+    if child_count == 0u64 {
+        fail err_invalid("child binding is empty")
+    }
+    if child_count > std.u32.MAX.to_u64() {
+        fail err_invalid("child output buffer overflow")
+    }
+    let caps = graphics.gpu.Gpu.capabilities()
+    let max_bind = storage_limit(caps)
+    let out_bytes = checked_mul_u64(binding.total_points, 16u64)
+        ?? fail err_invalid("child output buffer overflow")
+    let children_bytes = binding.child_words.len() * 4u64
+    let guide_point_count = if binding.guide_offsets.len() == 0u64 {
+        0u64
+    } else {
+        binding.guide_offsets[binding.guide_offsets.len() - 1u64].to_u64()
+    }
+    let gcount_safe = if guide_point_count > 0u64 { guide_point_count } else { 1u64 }
+    let gpts_bytes = gcount_safe * 16u64
+    if out_bytes > max_bind || children_bytes > max_bind || gpts_bytes > max_bind {
+        fail err_invalid("child curves exceed GPU adapter max storage buffer size")
+    }
+    let offsets_bytes = binding.guide_offsets.len() * 4u64
+    let layers_bytes = binding.layer_words.len() * 4u64
+    check_u32_words(offsets_bytes, "guide_offsets")?
+    check_u32_words(layers_bytes, "layers")?
+    check_u32_words(children_bytes, "children")?
+    check_u32_words(gpts_bytes, "guide_points")?
+    check_u32_words(out_bytes, "out_points")?
+    let sig = itp_ensure_sig(mut cache, mut runner)?
+    let scope = cache.alloc_scope("hair.interp")
+    let zero_gpts: Vec<u32> = Vec.filled<u32>(gcount_safe * 4u64, 0u32)
+    runner_write(mut runner, "${scope}offsets", binding.guide_offsets.view_of(), .None)
+    runner_write(mut runner, "${scope}layers", binding.layer_words.view_of(), .None)
+    runner_write(mut runner, "${scope}children", binding.child_words.view_of(), .None)
+    runner_write(mut runner, "${scope}gpts", zero_gpts.view_of(), .None)
+    GpuChildEvaluator {
+        scope: scope
+        sig: sig
+        offsets_bytes: offsets_bytes
+        layers_bytes: layers_bytes
+        children_bytes: children_bytes
+        gpts_bytes: gpts_bytes
+        out_bytes: out_bytes
+        guide_point_count: guide_point_count
+        child_count: child_count
+        total_points: binding.total_points
+        offsets: binding.offsets.clone()
+        surface_uv: binding.surface_uv.clone()
+        layer_ids: binding.layer_ids.clone()
+        part_ids: binding.part_ids.clone()
+        random: binding.random.clone()
+        root_tris: binding.root_tris.clone()
+        root_bary: binding.root_bary.clone()
+    }
+}
+
+/// Evaluate child curves for a new frame of guide_points and read them back.
+pub fn GpuChildEvaluator.eval(
+    e: GpuChildEvaluator,
+    mut runner: graphics.dispatch.gpu.Runner,
+    guide_points: [[f32; 3]],
+) -> ChildCurves needs { graphics.gpu.Gpu } fails { Error } {
+    let bad_guide = false
+    let gi = 0u64
+    while gi < guide_points.len() {
+        if !v3_is_finite(guide_points[gi]) {
+            bad_guide = true
+        }
+        gi = gi + 1u64
+    }
+    if guide_points.len() != e.guide_point_count || bad_guide {
+        fail err_invalid("invalid guide_points length or NaN")
+    }
+    check_u32_words(e.out_bytes, "out_points")?
+    let gp_bytes = checked_mul_u64(guide_points.len(), 16u64)
+        ?? fail err_invalid("guide_points buffer size overflow")
+    check_u32_words(gp_bytes, "guide_points")?
+    let gp_words = itp_pack_gp4(guide_points)
+    if gp_words.len() > 0u64 {
+        runner_write_range(mut runner, "${e.scope}gpts", 0u64, gp_words.view_of())?
+    }
+    let list = graphics.dispatch.List {}
+    let offsets_id = push_persistent(mut list, "${e.scope}offsets", e.offsets_bytes)
+    let layers_id = push_persistent(mut list, "${e.scope}layers", e.layers_bytes)
+    let children_id = push_persistent(mut list, "${e.scope}children", e.children_bytes)
+    let gpts_id = push_persistent(mut list, "${e.scope}gpts", e.gpts_bytes)
+    let out_id = push_output(mut list, "${e.scope}out", e.out_bytes)
+    let slots: Vec<SlotBind> = [
+        sb_ro_u(0u32, offsets_id)
+        sb_ro_u(1u32, children_id)
+        sb_ro_f(0u32, gpts_id)
+        sb_ro_f(1u32, layers_id)
+        sb_rw_f_out(0u32, out_id)
+    ]
+    let params: Vec<u32> = [e.child_count.to_u32(), 65535u32, 0u32, 0u32]
+    let extent = extent_1d(e.child_count, 64u32)?
+    push_dispatch(mut list, e.sig.clone(), extent, slots, params)?
+    runner_run(mut runner, list)?
+    let words = runner_read(runner, "${e.scope}out")?
+    let (points, radii) = itp_decode_points(words.view_of(), e.total_points)?
+    ChildCurves {
+        offsets: e.offsets.clone()
+        points: points
+        radii: radii
+        surface_uv: e.surface_uv.clone()
+        layer_ids: e.layer_ids.clone()
+        part_ids: e.part_ids.clone()
+        random: e.random.clone()
+        root_tris: e.root_tris.clone()
+        root_bary: e.root_bary.clone()
+    }
+}
+
+pub fn GpuChildEvaluator.destroy(
+    move e: GpuChildEvaluator,
+    mut runner: graphics.dispatch.gpu.Runner,
+) needs { graphics.gpu.Gpu } {
+    let _ = runner.remove_prefix(e.scope.clone())
+}
+
+/// One-shot CPU multi-layer fur & hair child strand generation.
+pub fn interpolate_children_cpu(
+    groom: Groom,
+    guide_points: [[f32; 3]],
+    skin: SkinMesh,
+    maps: SurfaceMaps,
+    layers: [FurLayer],
+) -> ChildCurves fails { Error } {
+    let binding = ChildBinding.build(groom, guide_points, skin, maps, layers)?
+    binding.eval_cpu(guide_points)?
+}
+
+/// One-shot GPU multi-layer fur & hair child strand generation.
+pub fn interpolate_children_gpu(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    groom: Groom,
+    guide_points: [[f32; 3]],
+    skin: SkinMesh,
+    maps: SurfaceMaps,
+    layers: [FurLayer],
+) -> ChildCurves needs { graphics.gpu.Gpu } fails { Error } {
+    let binding = ChildBinding.build(groom, guide_points, skin, maps, layers)?
+    binding.eval_gpu(mut runner, mut cache, guide_points)?
+}

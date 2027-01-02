@@ -1,0 +1,1820 @@
+// SPDX-License-Identifier: MIT
+// Asset import/export: pure-Blood OBJ/STL/PLY codecs, GLB header validation,
+// CoreBackend delegation for external formats, asset part/pose/motion controls.
+// Port of crates/ba-ffi/src/asset.rs + asset/formats.rs + asset/glb.rs.
+namespace ba_ffi
+
+// ---------------------------------------------------------------------------
+// Paths, files, strings and small binary helpers
+// ---------------------------------------------------------------------------
+
+priv fn asset_read_file(path: str) -> Vec<u8> needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    let rr: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match rr {
+        .Ok(b) => b,
+        .Err(e) => fail err_io_at(path, e),
+    }
+}
+
+priv fn asset_stat_file(path: str) needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    let sr: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match sr {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_at(path, e),
+    }
+}
+
+priv fn asset_write_file(path: str, data: [u8]) needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    match path_parent(path) {
+        .Some(parent) => {
+            if !parent.is_empty() {
+                let mr: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
+                match mr {
+                    .Ok(_) => {},
+                    .Err(e) => fail err_io_at(parent, e),
+                }
+            }
+        },
+        .None => {},
+    }
+    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, data.to_vec())
+    match wr {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_at(path, e),
+    }
+}
+
+priv fn asset_ext_lower(path: str) -> str {
+    match path_extension(path) {
+        .Some(e) => ascii_lower(e),
+        .None => "",
+    }
+}
+
+priv fn asset_stem(path: str, fallback: str) -> str {
+    match path_file_stem(path) {
+        .Some(s) => s,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn asset_split_ws(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = line.len()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    let in_tok = false
+    while i < n {
+        let b = line.byte(i)
+        let ws = b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+        if ws {
+            if in_tok {
+                out.push(line[start..i].clone())
+                in_tok = false
+            }
+        } else {
+            if !in_tok {
+                start = i
+                in_tok = true
+            }
+        }
+        i += 1u64
+    }
+    if in_tok {
+        out.push(line[start..n].clone())
+    }
+    out
+}
+
+priv fn asset_parse_i64_token(tok: str) -> Option<i64> {
+    if tok.is_empty() { return .None }
+    let n = tok.len()
+    let neg = tok.byte(0u64) == 45u8
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    if start >= n { return .None }
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let v: u64 = 0u64
+    let i: u64 = start
+    while i < n {
+        let b = tok.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        let digit = (b - 48u8).to_u64()
+        if v > (limit - digit) / 10u64 { return .None }
+        v = v * 10u64 + digit
+        i += 1u64
+    }
+    if neg {
+        if v == 9223372036854775808u64 {
+            return .Some(-9223372036854775807i64 - 1i64)
+        }
+        .Some(-v.to_i64())
+    } else {
+        .Some(v.to_i64())
+    }
+}
+
+priv fn asset_parse_f32_token(tok: str, what: str) -> f32 fails { FfiError } {
+    if tok.is_empty() { fail err_engine("invalid $what") }
+    let rr: Result<f32, std.Malformed> = try std.num.parse_f32(tok)
+    match rr {
+        .Ok(v) => {
+            if !std.f32.is_finite(v) { fail err_engine("nonfinite $what") }
+            v
+        },
+        .Err(_) => fail err_engine("invalid $what '$tok'"),
+    }
+}
+
+priv fn asset_push_f32_space(mut s: str, v: f32) {
+    s.push(" ")
+    std.text.push_f32_shortest(mut s, v)
+}
+
+priv fn asset_hash3(a: u32, b: u32, c: u32) -> u64 {
+    let h0 = std.hash.mix64(a.to_u64())
+    let h1 = std.hash.mix64(b.to_u64() + 0x9E3779B97F4A7C15u64)
+    let h2 = std.hash.mix64(c.to_u64() + 0xC2B2AE3D27D4EB4Fu64)
+    std.hash.mix64(h0 ^ (h1 << 1u64) ^ (h2 << 7u64))
+}
+
+// ---------------------------------------------------------------------------
+// Custom property binary payloads (zero JSON)
+// ---------------------------------------------------------------------------
+
+priv fn asset_encode_strings(items: Vec<str>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(items.len().to_u32())
+    for i in 0u64..items.len() {
+        let s = items[i]
+        b.push_u32_le(s.len().to_u32())
+        b.push_str(s)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn asset_decode_strings(data: [u8]) -> Vec<str> {
+    let out = Vec.new<str>()
+    if data.len() < 4u64 { return out }
+    let count = load_u32_le(data, 0u64).to_u64()
+    let pos: u64 = 4u64
+    let i: u64 = 0u64
+    while i < count {
+        if pos + 4u64 > data.len() { break }
+        let len = load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if pos + len > data.len() { break }
+        let raw = data[pos..(pos + len)].to_vec()
+        match (try std.text.from_utf8(raw)) {
+            .Ok(s) => out.push(s),
+            .Err(_) => break,
+        }
+        pos += len
+        i += 1u64
+    }
+    out
+}
+
+priv fn asset_key_parts(id: u32) -> str { "ba_asset_parts_$id" }
+priv fn asset_key_joints(id: u32) -> str { "ba_asset_joints_$id" }
+priv fn asset_key_place(id: u32) -> str { "ba_asset_place_$id" }
+priv fn asset_key_bmot(id: u32) -> str { "ba_asset_bmot_$id" }
+priv fn asset_key_jpose(id: u32, joint_idx: u64) -> str { "ba_asset_jpose_${id}_$joint_idx" }
+priv fn asset_key_rig(id: u32) -> str { "ba_asset_rig_$id" }
+
+priv fn asset_default_placement() -> Transform {
+    Transform {
+        location: [0.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }
+}
+
+priv fn asset_encode_placement(t: Transform) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    bin_push_f32(mut b, t.location[0u64])
+    bin_push_f32(mut b, t.location[1u64])
+    bin_push_f32(mut b, t.location[2u64])
+    bin_push_f32(mut b, t.rotation[0u64])
+    bin_push_f32(mut b, t.rotation[1u64])
+    bin_push_f32(mut b, t.rotation[2u64])
+    bin_push_f32(mut b, t.scale[0u64])
+    bin_push_f32(mut b, t.scale[1u64])
+    bin_push_f32(mut b, t.scale[2u64])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn asset_decode_placement(data: [u8]) -> Transform {
+    if data.len() < 36u64 { return asset_default_placement() }
+    Transform {
+        location: [
+            std.f32.from_bits(load_u32_le(data, 0u64)),
+            std.f32.from_bits(load_u32_le(data, 4u64)),
+            std.f32.from_bits(load_u32_le(data, 8u64)),
+        ],
+        rotation: [
+            std.f32.from_bits(load_u32_le(data, 12u64)),
+            std.f32.from_bits(load_u32_le(data, 16u64)),
+            std.f32.from_bits(load_u32_le(data, 20u64)),
+        ],
+        scale: [
+            std.f32.from_bits(load_u32_le(data, 24u64)),
+            std.f32.from_bits(load_u32_le(data, 28u64)),
+            std.f32.from_bits(load_u32_le(data, 32u64)),
+        ],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry assembly helpers
+// ---------------------------------------------------------------------------
+
+priv fn asset_make_mesh(
+    name: str,
+    move positions: Vec<[f32; 3]>,
+    move indices: Vec<u32>,
+    move uvs: Vec<[f32; 2]>,
+) -> MeshData {
+    let m = MeshData.new(0u32, name)
+    m.positions = move positions
+    m.indices = move indices
+    if !uvs.is_empty() {
+        m.uv_layers.push(UvLayer { name: "UVMap", uvs: move uvs })
+        m.active_uv = 0u32
+        m.render_uv = 0u32
+    }
+    m
+}
+
+priv fn asset_triangulate_corners(mut indices: Vec<u32>, corners: [u64]) {
+    if corners.len() < 3u64 { return }
+    let i: u64 = 1u64
+    while i + 1u64 < corners.len() {
+        indices.push(corners[0u64].to_u32())
+        indices.push(corners[i].to_u32())
+        indices.push(corners[i + 1u64].to_u32())
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OBJ import/export
+// ---------------------------------------------------------------------------
+
+priv struct asset_obj_state {
+    pub all_v: Vec<[f32; 3]>
+    pub all_vt: Vec<[f32; 2]>
+    pub faces: Vec<Vec<(u64, Option<u64>)>>
+    pub meshes: Vec<MeshData>
+}
+
+priv fn asset_obj_state.new() -> asset_obj_state {
+    asset_obj_state {
+        all_v: Vec.new<[f32; 3]>(),
+        all_vt: Vec.new<[f32; 2]>(),
+        faces: Vec.new<Vec<(u64, Option<u64>)>>(),
+        meshes: Vec.new<MeshData>(),
+    }
+}
+
+priv fn asset_obj_state.flush(mut s: asset_obj_state, name: str) {
+    if s.faces.is_empty() { return }
+    let any_uv = false
+    for fi in 0u64..s.faces.len() {
+        let face = s.faces[fi].clone()
+        for ci in 0u64..face.len() {
+            if face[ci].1 is .Some(_) { any_uv = true }
+        }
+    }
+    let positions = Vec.new<[f32; 3]>()
+    let indices = Vec.new<u32>()
+    let uvs = Vec.new<[f32; 2]>()
+    let remap = Map.new<u64, u64>()
+    let face_count: u64 = 0u64
+    for fi in 0u64..s.faces.len() {
+        let face = s.faces[fi].clone()
+        let n = face.len()
+        if n < 3u64 { continue }
+        let local_corners = Vec.new<u64>()
+        let local_uvs = Vec.new<[f32; 2]>()
+        for ci in 0u64..n {
+            let vi = face[ci].0
+            let local_vi = match remap.lookup(vi) {
+                .Some(x) => x,
+                .None => {
+                    let idx = positions.len()
+                    positions.push(s.all_v[vi])
+                    remap.insert(vi, idx)
+                    idx
+                },
+            }
+            local_corners.push(local_vi)
+            if any_uv {
+                match face[ci].1 {
+                    .Some(ti) => {
+                        if ti < s.all_vt.len() {
+                            local_uvs.push(s.all_vt[ti])
+                        } else {
+                            local_uvs.push([0.0f32, 0.0f32])
+                        }
+                    },
+                    .None => local_uvs.push([0.0f32, 0.0f32]),
+                }
+            }
+        }
+        let i: u64 = 1u64
+        while i + 1u64 < n {
+            indices.push(local_corners[0u64].to_u32())
+            indices.push(local_corners[i].to_u32())
+            indices.push(local_corners[i + 1u64].to_u32())
+            if any_uv {
+                uvs.push(local_uvs[0u64])
+                uvs.push(local_uvs[i])
+                uvs.push(local_uvs[i + 1u64])
+            }
+            i += 1u64
+        }
+        face_count += 1u64
+    }
+    s.faces = Vec.new<Vec<(u64, Option<u64>)>>()
+    if face_count == 0u64 || indices.is_empty() { return }
+    let mesh = asset_make_mesh(name, move positions, move indices, move uvs)
+    s.meshes.push(move mesh)
+}
+
+priv fn asset_import_obj(text: str, stem: str) -> Vec<MeshData> fails { FfiError } {
+    let st = asset_obj_state.new()
+    let cur_name = stem.clone()
+    for raw in text.split("\n") {
+        let line = std.text.trim(raw)
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts = asset_split_ws(line)
+        if parts.is_empty() { continue }
+        let tag = parts[0u64]
+        if tag == "v" {
+            if parts.len() < 4u64 { fail err_engine("obj v.x") }
+            let x = asset_parse_f32_token(parts[1u64], "obj v.x")?
+            let y = asset_parse_f32_token(parts[2u64], "obj v.y")?
+            let z = asset_parse_f32_token(parts[3u64], "obj v.z")?
+            st.all_v.push([x, y, z])
+        } else if tag == "vt" {
+            if parts.len() < 2u64 { fail err_engine("obj vt.u") }
+            let u = asset_parse_f32_token(parts[1u64], "obj vt.u")?
+            let v = if parts.len() >= 3u64 { asset_parse_f32_token(parts[2u64], "obj vt.v")? } else { 0.0f32 }
+            st.all_vt.push([u, v])
+        } else if tag == "o" || tag == "g" {
+            st.flush(cur_name)
+            if parts.len() >= 2u64 {
+                cur_name = parts[1u64].clone()
+            }
+        } else if tag == "f" {
+            let face = Vec.new<(u64, Option<u64>)>()
+            let pi: u64 = 1u64
+            while pi < parts.len() {
+                let segs = parts[pi].split("/")
+                if segs.is_empty() { fail err_engine("obj face index") }
+                let .Some(vi_raw) = asset_parse_i64_token(segs[0u64]) else {
+                    fail err_engine("obj face index")
+                }
+                let vi: u64 = if vi_raw > 0i64 {
+                    (vi_raw - 1i64).to_u64()
+                } else {
+                    let len_i = st.all_v.len().to_i64()
+                    let sum = len_i + vi_raw
+                    if sum < 0i64 { fail err_engine("obj negative v index out of range") }
+                    sum.to_u64()
+                }
+                if vi >= st.all_v.len() { fail err_engine("obj vertex index out of range") }
+                let vt_opt: Option<u64> = if segs.len() >= 2u64 && !segs[1u64].is_empty() {
+                    let .Some(ti_raw) = asset_parse_i64_token(segs[1u64]) else {
+                        fail err_engine("obj vt index")
+                    }
+                    if ti_raw > 0i64 {
+                        .Some((ti_raw - 1i64).to_u64())
+                    } else {
+                        let len_i = st.all_vt.len().to_i64()
+                        let sum = len_i + ti_raw
+                        if sum < 0i64 { fail err_engine("obj negative vt index") }
+                        .Some(sum.to_u64())
+                    }
+                } else { .None }
+                face.push((vi, vt_opt))
+                pi += 1u64
+            }
+            if face.len() >= 3u64 { st.faces.push(move face) }
+        }
+    }
+    st.flush(cur_name)
+    if st.meshes.is_empty() { fail err_engine("OBJ contained no faces") }
+    st.meshes
+}
+
+priv fn asset_push_name_line(mut out: str, prefix: str, name: str) {
+    out.push(prefix)
+    out.push(" ")
+    out.push(name)
+    out.push("\n")
+}
+
+priv fn asset_export_obj(st: SceneState, mut out: str) fails { FfiError } {
+    out.push("# Baku Wavefront OBJ export\n")
+    let v_base: u64 = 1u64
+    let vt_base: u64 = 1u64
+    for oi in 0u64..st.objects.len() {
+        let obj = st.objects[oi].clone()
+        if obj.kind != BA_OBJ_MESH { continue }
+        if obj.hidden_viewport || obj.hidden_render { continue }
+        let .Some(did) = obj.data_id else { continue }
+        let .Some(mi) = st.find_mesh_idx(did) else { continue }
+        let mesh = st.meshes[mi].clone()
+        if mesh.indices.len() < 3u64 || (mesh.indices.len() % 3u64) != 0u64 { continue }
+        let wm = st.world_matrix(obj.id)?
+        asset_push_name_line(mut out, "o", obj.name)
+        for vi in 0u64..mesh.positions.len() {
+            let wp = wm.transform_point(Vec3.from_arr(mesh.positions[vi]))
+            out.push("v ")
+            std.text.push_f32_shortest(mut out, wp.x)
+            asset_push_f32_space(mut out, wp.z)
+            asset_push_f32_space(mut out, -wp.y)
+            out.push("\n")
+        }
+        let uv_idx: u64 = if mesh.active_uv.to_u64() < mesh.uv_layers.len() { mesh.active_uv.to_u64() } else { 0u64 }
+        let has_uv = !mesh.uv_layers.is_empty() && uv_idx < mesh.uv_layers.len() && mesh.uv_layers[uv_idx].uvs.len() == mesh.indices.len() && !mesh.uv_layers[uv_idx].uvs.is_empty()
+        if has_uv {
+            let uvs = mesh.uv_layers[uv_idx].uvs.clone()
+            for ci in 0u64..uvs.len() {
+                out.push("vt ")
+                std.text.push_f32_shortest(mut out, uvs[ci][0u64])
+                asset_push_f32_space(mut out, uvs[ci][1u64])
+                out.push("\n")
+            }
+        }
+        let tris = mesh.indices.len() / 3u64
+        for t in 0u64..tris {
+            let b = t * 3u64
+            out.push("f")
+            for k in 0u64..3u64 {
+                let vi = mesh.indices[b + k].to_u64() + v_base
+                if has_uv {
+                    let ti = b + k + vt_base
+                    out.push(" ")
+                    std.text.push_u64(mut out, vi)
+                    out.push("/")
+                    std.text.push_u64(mut out, ti)
+                } else {
+                    out.push(" ")
+                    std.text.push_u64(mut out, vi)
+                }
+            }
+            out.push("\n")
+        }
+        v_base += mesh.positions.len()
+        if has_uv {
+            vt_base += mesh.uv_layers[uv_idx].uvs.len()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// STL import/export
+// ---------------------------------------------------------------------------
+
+priv struct asset_stl_builder {
+    pub positions: Vec<[f32; 3]>
+    pub keys: Vec<[u32; 3]>
+    pub buckets: Map<u64, Vec<u64>>
+    pub indices: Vec<u32>
+}
+
+priv fn asset_stl_builder.new() -> asset_stl_builder {
+    asset_stl_builder {
+        positions: Vec.new<[f32; 3]>(),
+        keys: Vec.new<[u32; 3]>(),
+        buckets: Map.new<u64, Vec<u64>>(),
+        indices: Vec.new<u32>(),
+    }
+}
+
+priv fn asset_canon_bits(v: f32) -> u32 {
+    if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+}
+
+priv fn asset_stl_builder.add_vert(mut b: asset_stl_builder, p: [f32; 3], what: str) fails { FfiError } {
+    if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+        fail err_engine("nonfinite $what vertex")
+    }
+    let key: [u32; 3] = [
+        asset_canon_bits(p[0u64]),
+        asset_canon_bits(p[1u64]),
+        asset_canon_bits(p[2u64]),
+    ]
+    let h = asset_hash3(key[0u64], key[1u64], key[2u64])
+    let bucket = match b.buckets.lookup(h) {
+        .Some(v) => v,
+        .None => Vec.new<u64>(),
+    }
+    for i in 0u64..bucket.len() {
+        let idx = bucket[i]
+        let k = b.keys[idx]
+        if k[0u64] == key[0u64] && k[1u64] == key[1u64] && k[2u64] == key[2u64] {
+            b.indices.push(idx.to_u32())
+            return
+        }
+    }
+    let idx = b.positions.len()
+    b.positions.push(p)
+    b.keys.push(key)
+    bucket.push(idx)
+    b.buckets.insert(h, move bucket)
+    b.indices.push(idx.to_u32())
+}
+
+priv fn asset_import_stl(bytes: [u8], stem: str) -> Vec<MeshData> fails { FfiError } {
+    let b = asset_stl_builder.new()
+    let tri_count_guess: u64 = 0u64
+    let is_binary = false
+    if bytes.len() >= 84u64 {
+        let tc = load_u32_le(bytes, 80u64).to_u64()
+        if bytes.len() == 84u64 + tc * 50u64 {
+            tri_count_guess = tc
+            is_binary = true
+        }
+    }
+    if is_binary {
+        let i: u64 = 0u64
+        while i < tri_count_guess {
+            let base = 84u64 + i * 50u64 + 12u64
+            for k in 0u64..3u64 {
+                let o = base + k * 12u64
+                let p: [f32; 3] = [
+                    std.f32.from_bits(load_u32_le(bytes, o)),
+                    std.f32.from_bits(load_u32_le(bytes, o + 4u64)),
+                    std.f32.from_bits(load_u32_le(bytes, o + 8u64)),
+                ]
+                b.add_vert(p, "STL")?
+            }
+            i += 1u64
+        }
+    } else {
+        let text = match (try std.text.from_utf8(bytes.to_vec())) {
+            .Ok(s) => s,
+            .Err(_) => fail err_engine("invalid ASCII STL"),
+        }
+        for raw in text.split("\n") {
+            let t = std.text.trim(raw)
+            if !t.starts_with("vertex") { continue }
+            if t.len() < 6u64 { fail err_engine("invalid ASCII STL vertex") }
+            let rest = std.text.trim(t[6u64..t.len()].clone())
+            let toks = asset_split_ws(rest)
+            if toks.len() != 3u64 { fail err_engine("invalid ASCII STL vertex") }
+            let p: [f32; 3] = [
+                asset_parse_f32_token(toks[0u64], "STL vertex")?,
+                asset_parse_f32_token(toks[1u64], "STL vertex")?,
+                asset_parse_f32_token(toks[2u64], "STL vertex")?,
+            ]
+            b.add_vert(p, "STL")?
+        }
+    }
+    if (b.indices.len() % 3u64) != 0u64 {
+        let keep = (b.indices.len() / 3u64) * 3u64
+        b.indices.truncate(keep)
+    }
+    if b.indices.len() < 3u64 { fail err_engine("STL contained no triangles") }
+    let meshes = Vec.new<MeshData>()
+    let mesh = asset_make_mesh(stem, move b.positions, move b.indices, Vec.new<[f32; 2]>())
+    meshes.push(move mesh)
+    meshes
+}
+
+priv fn asset_export_stl_bytes(st: SceneState) -> Vec<u8> fails { FfiError } {
+    let tris = Vec.new<([f32; 3], [f32; 3], [f32; 3])>()
+    for oi in 0u64..st.objects.len() {
+        let obj = st.objects[oi].clone()
+        if obj.kind != BA_OBJ_MESH { continue }
+        if obj.hidden_viewport || obj.hidden_render { continue }
+        let .Some(did) = obj.data_id else { continue }
+        let .Some(mi) = st.find_mesh_idx(did) else { continue }
+        let mesh = st.meshes[mi].clone()
+        if mesh.indices.len() < 3u64 || (mesh.indices.len() % 3u64) != 0u64 { continue }
+        let wm = st.world_matrix(obj.id)?
+        let t_count = mesh.indices.len() / 3u64
+        for t in 0u64..t_count {
+            let b = t * 3u64
+            let ia = mesh.indices[b].to_u64()
+            let ib = mesh.indices[b + 1u64].to_u64()
+            let ic = mesh.indices[b + 2u64].to_u64()
+            if ia >= mesh.positions.len() || ib >= mesh.positions.len() || ic >= mesh.positions.len() { continue }
+            let pa = wm.transform_point(Vec3.from_arr(mesh.positions[ia]))
+            let pb = wm.transform_point(Vec3.from_arr(mesh.positions[ib]))
+            let pc = wm.transform_point(Vec3.from_arr(mesh.positions[ic]))
+            tris.push((pa.to_arr(), pb.to_arr(), pc.to_arr()))
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(84u64 + tris.len() * 50u64)
+    out.push_str("Baku binary STL")
+    for _z in 0u64..65u64 { out.push_byte(0u8) }
+    out.push_u32_le(tris.len().to_u32())
+    for ti in 0u64..tris.len() {
+        let tr = tris[ti]
+        let a = Vec3.from_arr(tr.0)
+        let b = Vec3.from_arr(tr.1)
+        let c = Vec3.from_arr(tr.2)
+        let cross = Vec3.cross(Vec3.sub(b, a), Vec3.sub(c, a))
+        let n = match cross.try_normalize() {
+            .Some(v) => v.to_arr(),
+            .None => [0.0f32, 0.0f32, 0.0f32],
+        }
+        bin_push_f32(mut out, n[0u64])
+        bin_push_f32(mut out, n[1u64])
+        bin_push_f32(mut out, n[2u64])
+        bin_push_f32(mut out, tr.0[0u64])
+        bin_push_f32(mut out, tr.0[1u64])
+        bin_push_f32(mut out, tr.0[2u64])
+        bin_push_f32(mut out, tr.1[0u64])
+        bin_push_f32(mut out, tr.1[1u64])
+        bin_push_f32(mut out, tr.1[2u64])
+        bin_push_f32(mut out, tr.2[0u64])
+        bin_push_f32(mut out, tr.2[1u64])
+        bin_push_f32(mut out, tr.2[2u64])
+        out.push_u16_le(0u16)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// PLY import/export
+// ---------------------------------------------------------------------------
+
+priv fn asset_ply_type_bytes(ty: str) -> Option<u64> {
+    match ty {
+        "char" | "uchar" | "int8" | "uint8" => .Some(1u64),
+        "short" | "ushort" | "int16" | "uint16" => .Some(2u64),
+        "int" | "uint" | "float" | "int32" | "uint32" | "float32" => .Some(4u64),
+        "double" | "float64" => .Some(8u64),
+        _ => .None,
+    }
+}
+
+priv fn asset_ply_scalar_f32(bytes: [u8], off: u64, ty: str) -> (f32, u64) fails { FfiError } {
+    let .Some(sz) = asset_ply_type_bytes(ty) else {
+        fail err_engine("unknown PLY type $ty")
+    }
+    if off + sz > bytes.len() { fail err_engine("truncated binary PLY") }
+    let v: f32 = if ty == "float" || ty == "float32" {
+        std.f32.from_bits(load_u32_le(bytes, off))
+    } else if ty == "double" || ty == "float64" {
+        std.f64.from_bits(load_u64_le(bytes, off)).to_f32()
+    } else if ty == "uchar" || ty == "uint8" {
+        bytes[off].to_f32()
+    } else if ty == "char" || ty == "int8" {
+        let bv = bytes[off]
+        if bv >= 128u8 { (bv.to_i32() - 256i32).to_f32() } else { bv.to_f32() }
+    } else if ty == "short" || ty == "int16" {
+        load_u16_le(bytes, off).to_i16().to_f32()
+    } else if ty == "ushort" || ty == "uint16" {
+        load_u16_le(bytes, off).to_f32()
+    } else if ty == "int" || ty == "int32" {
+        load_u32_le(bytes, off).to_i32().to_f32()
+    } else {
+        load_u32_le(bytes, off).to_f32()
+    }
+    (v, off + sz)
+}
+
+priv fn asset_ply_scalar_int(bytes: [u8], off: u64, ty: str) -> (i64, u64) fails { FfiError } {
+    let .Some(sz) = asset_ply_type_bytes(ty) else {
+        fail err_engine("unknown PLY type $ty")
+    }
+    let end = checked_add_u64(off, sz)?
+    if end > bytes.len() { fail err_engine("truncated binary PLY") }
+    let v: i64 = if ty == "uchar" || ty == "uint8" {
+        bytes[off].to_i64()
+    } else if ty == "char" || ty == "int8" {
+        let bv = bytes[off]
+        if bv >= 128u8 {
+            (bv.to_i32() - 256i32).to_i64()
+        } else {
+            bv.to_i32().to_i64()
+        }
+    } else if ty == "short" || ty == "int16" {
+        load_u16_le(bytes, off).to_i16().to_i64()
+    } else if ty == "ushort" || ty == "uint16" {
+        load_u16_le(bytes, off).to_i64()
+    } else if ty == "int" || ty == "int32" {
+        load_u32_le(bytes, off).to_i32().to_i64()
+    } else if ty == "uint" || ty == "uint32" {
+        load_u32_le(bytes, off).to_i64()
+    } else {
+        fail err_engine("PLY face list uses non-integer type $ty")
+    }
+    (v, end)
+}
+
+priv fn asset_find_bytes(data: [u8], needle: str) -> Option<u64> {
+    let n = needle.len()
+    if n == 0u64 || data.len() < n { return .None }
+    let limit = data.len() - n
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok = true
+        let j: u64 = 0u64
+        while j < n {
+            if data[i + j] != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn asset_import_ply(bytes: [u8], stem: str) -> Vec<MeshData> fails { FfiError } {
+    let .Some(header_pos) = asset_find_bytes(bytes, "end_header") else {
+        fail err_engine("PLY missing end_header")
+    }
+    let mut_pos = header_pos + 10u64
+    if mut_pos < bytes.len() && bytes[mut_pos] == 13u8 { mut_pos += 1u64 }
+    if mut_pos < bytes.len() && bytes[mut_pos] == 10u8 { mut_pos += 1u64 }
+    let data_start = mut_pos
+    let header = match (try std.text.from_utf8(bytes[0u64..header_pos].to_vec())) {
+        .Ok(s) => s,
+        .Err(_) => fail err_engine("non-UTF8 PLY header"),
+    }
+    let is_binary = false
+    let v_count: u64 = 0u64
+    let f_count: u64 = 0u64
+    let section = ""
+    let v_props = Vec.new<(str, str)>()
+    let f_count_ty = "uchar"
+    let f_index_ty = "int"
+    for line in header.split("\n") {
+        let parts = asset_split_ws(std.text.trim(line))
+        if parts.is_empty() { continue }
+        if parts[0u64] == "format" && parts.len() >= 2u64 {
+            is_binary = parts[1u64] == "binary_little_endian"
+            if parts[1u64] != "ascii" && !is_binary {
+                fail err_engine("unsupported PLY format ${parts[1u64]}")
+            }
+        } else if parts[0u64] == "element" && parts.len() >= 3u64 {
+            section = parts[1u64].clone()
+            if section == "vertex" {
+                let .Some(n) = asset_parse_i64_token(parts[2u64]) else { fail err_engine("invalid PLY vertex count") }
+                if n <= 0i64 { fail err_engine("invalid PLY vertex count") }
+                v_count = n.to_u64()
+            } else if section == "face" {
+                let .Some(n) = asset_parse_i64_token(parts[2u64]) else { fail err_engine("invalid PLY face count") }
+                if n <= 0i64 { fail err_engine("invalid PLY face count") }
+                f_count = n.to_u64()
+            }
+        } else if parts[0u64] == "property" && section == "vertex" && parts.len() >= 3u64 {
+            v_props.push((parts[1u64].clone(), parts[2u64].clone()))
+        } else if parts[0u64] == "property" && section == "face" && parts.len() >= 5u64 && parts[1u64] == "list" {
+            f_count_ty = parts[2u64].clone()
+            f_index_ty = parts[3u64].clone()
+        }
+    }
+    if v_count == 0u64 || f_count == 0u64 {
+        fail err_engine("PLY must have vertices and faces")
+    }
+    let positions = Vec.new<[f32; 3]>()
+    let indices = Vec.new<u32>()
+    if is_binary {
+        let stride: u64 = 0u64
+        let has_x = false
+        let has_y = false
+        let has_z = false
+        for pi in 0u64..v_props.len() {
+            let ty = v_props[pi].0.clone()
+            let nm = v_props[pi].1.clone()
+            let .Some(sz) = asset_ply_type_bytes(ty) else {
+                fail err_engine("unknown PLY vertex type $ty")
+            }
+            stride = checked_add_u64(stride, sz)?
+            if nm == "x" { has_x = true }
+            else if nm == "y" { has_y = true }
+            else if nm == "z" { has_z = true }
+        }
+        if !has_x || !has_y || !has_z || stride == 0u64 {
+            fail err_engine("PLY vertices must have x, y and z properties")
+        }
+        let remaining = bytes.len() - data_start
+        if checked_mul_u64(v_count, stride)? > remaining {
+            fail err_engine("truncated binary PLY vertices")
+        }
+        let off = data_start
+        let vi: u64 = 0u64
+        while vi < v_count {
+            let x = 0.0f32
+            let y = 0.0f32
+            let z = 0.0f32
+            for pi in 0u64..v_props.len() {
+                let ty = v_props[pi].0.clone()
+                let nm = v_props[pi].1.clone()
+                let res = asset_ply_scalar_f32(bytes, off, ty)?
+                off = res.1
+                if nm == "x" { x = res.0 }
+                else if nm == "y" { y = res.0 }
+                else if nm == "z" { z = res.0 }
+            }
+            positions.push([x, y, z])
+            vi += 1u64
+        }
+        let fi: u64 = 0u64
+        let corners = Vec.new<u64>()
+        while fi < f_count {
+            let nres = asset_ply_scalar_int(bytes, off, f_count_ty)?
+            off = nres.1
+            if nres.0 < 3i64 { fail err_engine("degenerate PLY face") }
+            let n = nres.0.to_u64()
+            let .Some(idx_sz) = asset_ply_type_bytes(f_index_ty) else {
+                fail err_engine("unknown PLY type $f_index_ty")
+            }
+            if off > bytes.len() || checked_mul_u64(n, idx_sz)? > bytes.len() - off {
+                fail err_engine("truncated binary PLY faces")
+            }
+            corners.clear()
+            let k: u64 = 0u64
+            while k < n {
+                let ires = asset_ply_scalar_int(bytes, off, f_index_ty)?
+                off = ires.1
+                if ires.0 < 0i64 || ires.0.to_u64() >= v_count {
+                    fail err_engine("PLY face index out of range")
+                }
+                corners.push(ires.0.to_u64())
+                k += 1u64
+            }
+            asset_triangulate_corners(mut indices, corners.view_of())
+            fi += 1u64
+        }
+    } else {
+        let body = match (try std.text.from_utf8(bytes[data_start..bytes.len()].to_vec())) {
+            .Ok(s) => s,
+            .Err(_) => fail err_engine("invalid ASCII PLY body"),
+        }
+        let lines = body.split("\n")
+        let li: u64 = 0u64
+        let ix: u64 = 0u64
+        let iy: u64 = 1u64
+        let iz: u64 = 2u64
+        for pi in 0u64..v_props.len() {
+            let nm = v_props[pi].1
+            if nm == "x" { ix = pi }
+            else if nm == "y" { iy = pi }
+            else if nm == "z" { iz = pi }
+        }
+        while li < lines.len() && positions.len() < v_count {
+            let toks = asset_split_ws(std.text.trim(lines[li]))
+            li += 1u64
+            if toks.is_empty() { continue }
+            if ix >= toks.len() || iy >= toks.len() || iz >= toks.len() {
+                fail err_engine("truncated ASCII PLY vertices")
+            }
+            let x = asset_parse_f32_token(toks[ix], "PLY vertex")?
+            let y = asset_parse_f32_token(toks[iy], "PLY vertex")?
+            let z = asset_parse_f32_token(toks[iz], "PLY vertex")?
+            positions.push([x, y, z])
+        }
+        if positions.len() != v_count { fail err_engine("truncated ASCII PLY vertices") }
+        let faces_read: u64 = 0u64
+        let corners = Vec.new<u64>()
+        while li < lines.len() && faces_read < f_count {
+            let toks = asset_split_ws(std.text.trim(lines[li]))
+            li += 1u64
+            if toks.is_empty() { continue }
+            let .Some(n_raw) = asset_parse_i64_token(toks[0u64]) else {
+                fail err_engine("invalid ASCII PLY face")
+            }
+            if n_raw < 3i64 || (n_raw.to_u64() + 1u64) > toks.len() {
+                fail err_engine("invalid ASCII PLY face")
+            }
+            let n = n_raw.to_u64()
+            corners.clear()
+            let k: u64 = 0u64
+            while k < n {
+                let .Some(vi_raw) = asset_parse_i64_token(toks[1u64 + k]) else {
+                    fail err_engine("PLY face index out of range")
+                }
+                let idx = vi_raw.to_u64()
+                if vi_raw < 0i64 || idx >= v_count { fail err_engine("PLY face index out of range") }
+                corners.push(idx)
+                k += 1u64
+            }
+            asset_triangulate_corners(mut indices, corners.view_of())
+            faces_read += 1u64
+        }
+        if faces_read != f_count { fail err_engine("truncated ASCII PLY faces") }
+    }
+    let meshes = Vec.new<MeshData>()
+    let mesh = asset_make_mesh(stem, move positions, move indices, Vec.new<[f32; 2]>())
+    meshes.push(move mesh)
+    meshes
+}
+
+priv fn asset_export_ply_text(st: SceneState) -> str fails { FfiError } {
+    let verts = Vec.new<[f32; 3]>()
+    let faces = Vec.new<[u32; 3]>()
+    for oi in 0u64..st.objects.len() {
+        let obj = st.objects[oi].clone()
+        if obj.kind != BA_OBJ_MESH { continue }
+        if obj.hidden_viewport || obj.hidden_render { continue }
+        let .Some(did) = obj.data_id else { continue }
+        let .Some(mi) = st.find_mesh_idx(did) else { continue }
+        let mesh = st.meshes[mi].clone()
+        if mesh.indices.len() < 3u64 || (mesh.indices.len() % 3u64) != 0u64 { continue }
+        let wm = st.world_matrix(obj.id)?
+        let base = verts.len()
+        for vi in 0u64..mesh.positions.len() {
+            let wp = wm.transform_point(Vec3.from_arr(mesh.positions[vi]))
+            verts.push([wp.x, wp.y, wp.z])
+        }
+        let t_count = mesh.indices.len() / 3u64
+        for t in 0u64..t_count {
+            let b = t * 3u64
+            let ia = mesh.indices[b].to_u64()
+            let ib = mesh.indices[b + 1u64].to_u64()
+            let ic = mesh.indices[b + 2u64].to_u64()
+            if ia >= mesh.positions.len() || ib >= mesh.positions.len() || ic >= mesh.positions.len() { continue }
+            faces.push([(base + ia).to_u32(), (base + ib).to_u32(), (base + ic).to_u32()])
+        }
+    }
+    let out = "ply\nformat ascii 1.0\nelement vertex "
+    std.text.push_u64(mut out, verts.len())
+    out.push("\nproperty float x\nproperty float y\nproperty float z\nelement face ")
+    std.text.push_u64(mut out, faces.len())
+    out.push("\nproperty list uchar int vertex_indices\nend_header\n")
+    for i in 0u64..verts.len() {
+        let p = verts[i]
+        std.text.push_f32_shortest(mut out, p[0u64])
+        asset_push_f32_space(mut out, p[1u64])
+        asset_push_f32_space(mut out, p[2u64])
+        out.push("\n")
+    }
+    for i in 0u64..faces.len() {
+        let f = faces[i]
+        out.push("3 ")
+        std.text.push_u64(mut out, f[0u64].to_u64())
+        out.push(" ")
+        std.text.push_u64(mut out, f[1u64].to_u64())
+        out.push(" ")
+        std.text.push_u64(mut out, f[2u64].to_u64())
+        out.push("\n")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// GLB header validation and import installation
+// ---------------------------------------------------------------------------
+
+priv fn asset_validate_glb_bytes(bytes: [u8]) fails { FfiError } {
+    if bytes.len() < 12u64 { fail err_engine("invalid GLB header: truncated") }
+    if !has_magic(bytes, "glTF") { fail err_engine("invalid GLB header magic") }
+    let version = load_u32_le(bytes, 4u64)
+    if version != 2u32 { fail err_engine("unsupported GLB version $version") }
+    let total = load_u32_le(bytes, 8u64).to_u64()
+    if total != bytes.len() { fail err_engine("invalid GLB length") }
+}
+
+priv fn asset_install_armature(mut st: SceneState, asset_id: u32, joints: Vec<HostJoint>, rig_name: str) -> () fails { FfiError } {
+    if joints.is_empty() { return }
+    let arm_id = st.alloc_id()?
+    let bones = Vec.with_capacity<BoneData>(joints.len())
+    for i in 0u64..joints.len() {
+        let j = joints[i].clone()
+        let m = j.matrix
+        let head = [m[12u64], m[13u64], m[14u64]]
+        let ax = [m[4u64], m[5u64], m[6u64]]
+        let alen = std.f32.sqrt(ax[0u64] * ax[0u64] + ax[1u64] * ax[1u64] + ax[2u64] * ax[2u64])
+        let tail = if alen > 1e-8f32 {
+            [
+                head[0u64] + (ax[0u64] / alen) * 0.1f32,
+                head[1u64] + (ax[1u64] / alen) * 0.1f32,
+                head[2u64] + (ax[2u64] / alen) * 0.1f32,
+            ]
+        } else {
+            [head[0u64], head[1u64] + 0.1f32, head[2u64]]
+        }
+        let parent = if j.parent >= 0i32 && j.parent.to_u64() < joints.len() { j.parent } else { -1i32 }
+        bones.push(BoneData {
+            name: j.name.clone(),
+            parent: parent,
+            head: head,
+            tail: tail,
+            roll: 0.0f32,
+            flags: 0u32,
+            pose_quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            pose_loc: [0.0f32, 0.0f32, 0.0f32],
+            pose_scale: [1.0f32, 1.0f32, 1.0f32],
+            keys: Vec.new<(u32, [f32; 4], Option<[f32; 3]>)>(),
+            layer_keys: Vec.new<BoneLayerKey>(),
+        })
+    }
+    let base_name = if rig_name.is_empty() { "Rig" } else { rig_name.clone() }
+    let arm_name = st.unique_object_name(base_name)
+    let arm_obj_id = st.alloc_obj_id()?
+    st.armatures.push(ArmatureData { id: arm_id, name: arm_name.clone(), bones: bones, ik: Vec.new<IkConstraint>() })
+    let arm_obj = SceneObject.new(arm_obj_id, arm_name, BA_OBJ_ARMATURE, .Some(arm_id))
+    st.objects.push(move arm_obj)
+    let vb = std.bytes.Bytes.new()
+    vb.push_u32_le(arm_id)
+    st.custom_props.insert(asset_key_rig(asset_id), std.bytes.Bytes.into_vec(move vb))
+    st.edited = true
+}
+
+priv fn asset_install_import(
+    mut st: SceneState,
+    move imp: HostImport,
+    resolved: str,
+    kind: u32,
+    require_rig: bool,
+) -> u32 fails { FfiError } {
+    if imp.meshes.is_empty() {
+        fail err_engine("no visible mesh")
+    }
+    let rigged = !imp.joints.is_empty()
+    let rig_name = imp.rig_name.clone()
+    let mesh_names = imp.mesh_names.clone()
+    let any_groups = false
+    for mi in 0u64..imp.meshes.len() {
+        if !imp.meshes[mi].vertex_groups.is_empty() { any_groups = true }
+    }
+    if require_rig && !rigged && !any_groups {
+        fail err_engine("no bound skin")
+    }
+    let asset_count = st.assets.len()
+    if asset_count > std.u32.MAX.to_u64() {
+        fail err_engine("asset index overflow")
+    }
+    let id = asset_count.to_u32()
+    let asset_joints = imp.joints.clone()
+    let mat_ids = Vec.new<u32>()
+    for i in 0u64..imp.materials.len() {
+        let m = imp.materials[i].clone()
+        let mid = st.alloc_mat_id()?
+        m.id = mid
+        let mat_name = "Asset.$id.Mat.$i"
+        m.name = mat_name
+        m.users = 1u32
+        st.materials.push(move m)
+        mat_ids.push(mid)
+    }
+    let obj_ids = Vec.new<u32>()
+    let part_names = Vec.new<str>()
+    for i in 0u64..imp.meshes.len() {
+        let mesh = imp.meshes[i].clone()
+        let mesh_id = st.alloc_id()?
+        let obj_id = st.alloc_obj_id()?
+        let orig_name = if i < mesh_names.len() && !mesh_names[i].is_empty() {
+            mesh_names[i].clone()
+        } else if !mesh.name.is_empty() {
+            mesh.name.clone()
+        } else {
+            "Mesh".clone()
+        }
+        let final_name = st.unique_object_name(orig_name.clone())
+        part_names.push(orig_name)
+        mesh.id = mesh_id
+        mesh.name = final_name.clone()
+        if mat_ids.is_empty() {
+            mesh.material_indices = Vec.new<u32>()
+        } else {
+            let tris = mesh.indices.len() / 3u64
+            let face_count = if mesh.face_offsets.len() >= 2u64 { mesh.face_offsets.len() - 1u64 } else { tris }
+            let new_mi = Vec.new<u32>()
+            if mesh.material_indices.is_empty() {
+                let t: u64 = 0u64
+                while t < face_count {
+                    new_mi.push(0u32)
+                    t += 1u64
+                }
+            } else {
+                let keep = if mesh.material_indices.len() < face_count { mesh.material_indices.len() } else { face_count }
+                for f in 0u64..keep {
+                    let raw = mesh.material_indices[f].to_u64()
+                    if raw < mat_ids.len() {
+                        new_mi.push(raw.to_u32())
+                    } else {
+                        new_mi.push(0u32)
+                    }
+                }
+                if new_mi.len() < face_count {
+                    new_mi.reserve(face_count - new_mi.len())
+                    while new_mi.len() < face_count {
+                        new_mi.push(0u32)
+                    }
+                }
+            }
+            mesh.material_indices = new_mi
+        }
+        mesh.users = 1u32
+        st.meshes.push(move mesh)
+        let obj = SceneObject.new(obj_id, final_name, BA_OBJ_MESH, .Some(mesh_id))
+        if !mat_ids.is_empty() {
+            obj.materials = mat_ids.clone()
+        }
+        st.objects.push(move obj)
+        obj_ids.push(obj_id)
+    }
+    let joint_names = Vec.new<str>()
+    for ji in 0u64..asset_joints.len() {
+        joint_names.push(asset_joints[ji].name.clone())
+    }
+    st.custom_props.insert(asset_key_parts(id), asset_encode_strings(part_names))
+    st.custom_props.insert(asset_key_joints(id), asset_encode_strings(joint_names))
+    st.custom_props.insert(asset_key_place(id), asset_encode_placement(asset_default_placement()))
+    let display_name = if imp.name.is_empty() { "Asset.$id" } else { imp.name.clone() }
+    let bind_obj_ids = obj_ids.clone()
+    st.assets.push(ImportedAsset {
+        id: id,
+        name: display_name,
+        path: resolved.clone(),
+        kind: kind,
+        object_ids: move obj_ids,
+        motion_path: .None,
+        motion_start: 0u32,
+        joints: asset_joints.clone(),
+        bone_poses: Vec.new<(str, u32, [f32; 3])>(),
+        motion_bytes: Vec.new<u8>(),
+    })
+    asset_install_armature(mut st, id, asset_joints, rig_name)?
+    if rigged || any_groups {
+        let arm_data_id = match st.custom_props.lookup(asset_key_rig(id)) {
+            .Some(data) => if data.len() >= 4u64 { load_u32_le(data.view_of(), 0u64) } else { BA_INVALID_ID },
+            .None => BA_INVALID_ID,
+        }
+        let arm_obj_id = BA_INVALID_ID
+        let arm_obj_name = ""
+        if arm_data_id != BA_INVALID_ID {
+            for oi in 0u64..st.objects.len() {
+                if st.objects[oi].kind == BA_OBJ_ARMATURE {
+                    if st.objects[oi].data_id is .Some(did) {
+                        if did == arm_data_id {
+                            arm_obj_id = st.objects[oi].id
+                            arm_obj_name = st.objects[oi].name.clone()
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if arm_obj_id != BA_INVALID_ID {
+            for k in 0u64..bind_obj_ids.len() {
+                let .Some(oi) = st.find_object_idx(bind_obj_ids[k]) else { continue }
+                let params = Vec.with_capacity<f32>(4u64)
+                params.push(0.0f32)
+                params.push(0.0f32)
+                params.push(0.0f32)
+                params.push(0.0f32)
+                let entry = ModifierEntry {
+                    name: "Armature".clone(),
+                    kind: BA_MOD_ARMATURE,
+                    spec: BaModifierSpec {
+                        kind: BA_MOD_ARMATURE,
+                        param0: 0.0f32,
+                        param1: 0.0f32,
+                        param2: 0.0f32,
+                        param3: 0.0f32,
+                        count: 0u32,
+                        flags: 0u32,
+                        target_id: arm_obj_id,
+                        text: 0u64,
+                    },
+                    target_name: arm_obj_name.clone(),
+                    params: params,
+                    enabled: true,
+                    show_viewport: true,
+                    show_render: true,
+                }
+                st.objects[oi].modifiers.push(move entry)
+            }
+        }
+    }
+    st.edited = true
+    id
+}
+
+priv fn asset_import_auto(mut st: SceneState, resolved: str) -> u32 needs { std.sys.Fs, FfiOs, CoreBackend } fails { FfiError } {
+    let ext = asset_ext_lower(resolved)
+    if ext == "obj" {
+        let bytes = asset_read_file(resolved)?
+        let text = match (try std.text.from_utf8(bytes)) {
+            .Ok(s) => s,
+            .Err(_) => fail err_engine("invalid UTF-8 OBJ"),
+        }
+        let stem = asset_stem(resolved, "ObjMesh")
+        let meshes = asset_import_obj(text, stem.clone())?
+        let imp = HostImport {
+            name: stem,
+            meshes: move meshes,
+            materials: Vec.new<MaterialData>(),
+            joints: Vec.new<HostJoint>(),
+        }
+        return asset_install_import(mut st, move imp, resolved, 4u32, false)?
+    }
+    if ext == "stl" {
+        let bytes = asset_read_file(resolved)?
+        let stem = asset_stem(resolved, "StlMesh")
+        let meshes = asset_import_stl(bytes.view_of(), stem.clone())?
+        let imp = HostImport {
+            name: stem,
+            meshes: move meshes,
+            materials: Vec.new<MaterialData>(),
+            joints: Vec.new<HostJoint>(),
+        }
+        return asset_install_import(mut st, move imp, resolved, 4u32, false)?
+    }
+    if ext == "ply" {
+        let bytes = asset_read_file(resolved)?
+        let stem = asset_stem(resolved, "PlyMesh")
+        let meshes = asset_import_ply(bytes.view_of(), stem.clone())?
+        let imp = HostImport {
+            name: stem,
+            meshes: move meshes,
+            materials: Vec.new<MaterialData>(),
+            joints: Vec.new<HostJoint>(),
+        }
+        return asset_install_import(mut st, move imp, resolved, 4u32, false)?
+    }
+    if ext == "glb" {
+        let bytes = asset_read_file(resolved)?
+        asset_validate_glb_bytes(bytes.view_of())?
+    }
+    if ext == "blend" || ext == "glb" || ext == "gltf" || ext == "fbx" || ext == "usd" || ext == "usda" || ext == "bvh" {
+        let backend_kind: u32 = if ext == "glb" || ext == "gltf" { 1u32 } else { 0u32 }
+        let imp = CoreBackend.import_asset(resolved, backend_kind)?
+        return asset_install_import(mut st, move imp, resolved, 4u32, false)?
+    }
+    fail err_engine("unsupported asset format '.$ext' (supported: blend, glb, gltf, fbx, obj, stl, ply, usd, usda, bvh)")
+}
+
+// ---------------------------------------------------------------------------
+// Asset controls
+// ---------------------------------------------------------------------------
+
+priv fn asset_find_idx(st: SceneState, id: u32) -> Option<u64> {
+    for i in 0u64..st.assets.len() {
+        if st.assets[i].id == id { return .Some(i) }
+    }
+    if id.to_u64() < st.assets.len() {
+        return .Some(id.to_u64())
+    }
+    .None
+}
+
+priv fn asset_names_of(st: SceneState, id: u32) -> Vec<str> {
+    match st.custom_props.lookup(asset_key_parts(id)) {
+        .Some(data) => asset_decode_strings(data.view_of()),
+        .None => Vec.new<str>(),
+    }
+}
+
+priv fn asset_joints_of(st: SceneState, id: u32) -> Vec<str> {
+    let names = match st.custom_props.lookup(asset_key_joints(id)) {
+        .Some(data) => asset_decode_strings(data.view_of()),
+        .None => Vec.new<str>(),
+    }
+    if !names.is_empty() { return names }
+    let out = Vec.new<str>()
+    if asset_find_idx(st, id) is .Some(ai) {
+        for i in 0u64..st.assets[ai].joints.len() {
+            out.push(st.assets[ai].joints[i].name.clone())
+        }
+    }
+    out
+}
+
+priv fn asset_apply_placement(mut st: SceneState, id: u32, placement: Transform) {
+    let .Some(ai) = asset_find_idx(st, id) else { return }
+    let obj_ids = st.assets[ai].object_ids.clone()
+    st.custom_props.insert(asset_key_place(id), asset_encode_placement(placement))
+    for i in 0u64..obj_ids.len() {
+        let .Some(oi) = st.find_object_idx(obj_ids[i]) else { continue }
+        let o = st.objects[oi].clone()
+        o.transform = placement
+        st.objects[oi] = move o
+    }
+    st.edited = true
+}
+
+priv fn asset_inner_import(
+    mut st: SceneState,
+    resolved: str,
+    kind: u32,
+) -> u32 needs { std.sys.Fs, FfiOs, CoreBackend } fails { FfiError } {
+    if kind > 3u32 {
+        fail err_invalid("import format")
+    }
+    let require_rig = kind >= 2u32
+    let ext = asset_ext_lower(resolved)
+    if kind == 1u32 || kind == 3u32 {
+        if ext == "glb" {
+            let bytes = asset_read_file(resolved)?
+            asset_validate_glb_bytes(bytes.view_of())?
+        }
+        let imp = CoreBackend.import_asset(resolved, kind)?
+        return asset_install_import(mut st, move imp, resolved, kind, require_rig)?
+    }
+    let imp = CoreBackend.import_asset(resolved, kind)?
+    asset_install_import(mut st, move imp, resolved, kind, require_rig)?
+}
+
+priv fn asset_eval_key3(keys: [Keyframe3], frame: u32, mode: u32) -> [f32; 3] {
+    let has_lo = false
+    let has_hi = false
+    let lo_i: u64 = 0u64
+    let hi_i: u64 = 0u64
+    let lo_f: u32 = 0u32
+    let hi_f: u32 = 0u32
+    for i in 0u64..keys.len() {
+        let f = keys[i].frame
+        if f <= frame {
+            if !has_lo || f > lo_f {
+                has_lo = true
+                lo_i = i
+                lo_f = f
+            }
+        }
+        if f >= frame {
+            if !has_hi || f < hi_f {
+                has_hi = true
+                hi_i = i
+                hi_f = f
+            }
+        }
+    }
+    if !has_lo {
+        if !has_hi { return [0.0f32, 0.0f32, 0.0f32] }
+        return keys[hi_i].value
+    }
+    if !has_hi { return keys[lo_i].value }
+    if lo_f == hi_f { return keys[lo_i].value }
+    let lo = keys[lo_i].value
+    let hi = keys[hi_i].value
+    let raw = (frame - lo_f).to_f32() / (hi_f - lo_f).to_f32()
+    let u = match mode {
+        BA_INTERP_STEP => 0.0f32,
+        BA_INTERP_BEZIER => {
+            let t = std.f32.clamp(raw, 0.0f32, 1.0f32)
+            t * t * (3.0f32 - 2.0f32 * t)
+        },
+        _ => raw,
+    }
+    Vec3.lerp(Vec3.from_arr(lo), Vec3.from_arr(hi), u).to_arr()
+}
+
+priv fn asset_eval_weight(keys: [(u32, f32)], frame: u32, fallback: f32) -> f32 {
+    if keys.is_empty() { return fallback }
+    let has_lo = false
+    let has_hi = false
+    let lo_i: u64 = 0u64
+    let hi_i: u64 = 0u64
+    let lo_f: u32 = 0u32
+    let hi_f: u32 = 0u32
+    for i in 0u64..keys.len() {
+        let f = keys[i].0
+        if f <= frame {
+            if !has_lo || f > lo_f {
+                has_lo = true
+                lo_i = i
+                lo_f = f
+            }
+        }
+        if f >= frame {
+            if !has_hi || f < hi_f {
+                has_hi = true
+                hi_i = i
+                hi_f = f
+            }
+        }
+    }
+    if !has_lo {
+        if !has_hi { return fallback }
+        return keys[hi_i].1
+    }
+    if !has_hi { return keys[lo_i].1 }
+    if lo_f == hi_f { return keys[lo_i].1 }
+    let raw = (frame - lo_f).to_f32() / (hi_f - lo_f).to_f32()
+    let lo = keys[lo_i].1
+    let hi = keys[hi_i].1
+    lo + (hi - lo) * raw
+}
+
+priv fn asset_eval_snapshot_at(st: SceneState, frame: u32) -> SceneState {
+    let snap = st.clone()
+    for oi in 0u64..snap.objects.len() {
+        let d = snap.objects[oi].default_interp
+        let mode = if d <= BA_INTERP_STEP { d } else { 0u32 }
+        let kl = snap.objects[oi].keys_loc.clone()
+        if !kl.is_empty() {
+            snap.objects[oi].transform.location = asset_eval_key3(kl.view_of(), frame, mode)
+        }
+        let kr = snap.objects[oi].keys_rot.clone()
+        if !kr.is_empty() {
+            snap.objects[oi].transform.rotation = asset_eval_key3(kr.view_of(), frame, mode)
+        }
+        let ks = snap.objects[oi].keys_scale.clone()
+        if !ks.is_empty() {
+            snap.objects[oi].transform.scale = asset_eval_key3(ks.view_of(), frame, mode)
+        }
+    }
+    for mi in 0u64..snap.meshes.len() {
+        let nverts = snap.meshes[mi].positions.len()
+        let nkeys = snap.meshes[mi].shape_keys.len()
+        if nkeys == 0u64 { continue }
+        let base = snap.meshes[mi].positions.clone()
+        let deltas = Vec.with_capacity<[f32; 3]>(nverts)
+        for _v in 0u64..nverts {
+            deltas.push([0.0f32, 0.0f32, 0.0f32])
+        }
+        let have_delta = false
+        for ki in 0u64..nkeys {
+            let sk = snap.meshes[mi].shape_keys[ki].clone()
+            let w = asset_eval_weight(sk.keys.view_of(), frame, sk.weight)
+            snap.meshes[mi].shape_keys[ki].weight = w
+            if w != 0.0f32 && sk.positions.len() == nverts {
+                for v in 0u64..nverts {
+                    let p = sk.positions[v]
+                    let b0 = base[v]
+                    let d = deltas[v]
+                    d[0u64] += (p[0u64] - b0[0u64]) * w
+                    d[1u64] += (p[1u64] - b0[1u64]) * w
+                    d[2u64] += (p[2u64] - b0[2u64]) * w
+                    deltas[v] = d
+                }
+                have_delta = true
+            }
+        }
+        if have_delta {
+            let outpos = Vec.with_capacity<[f32; 3]>(nverts)
+            for v in 0u64..nverts {
+                let b = base[v]
+                let d = deltas[v]
+                outpos.push([b[0u64] + d[0u64], b[1u64] + d[1u64], b[2u64] + d[2u64]])
+            }
+            snap.meshes[mi].positions = outpos
+        }
+    }
+    snap
+}
+
+priv fn asset_export_inner(
+    st: SceneState,
+    frame: u32,
+    resolved: str,
+    ext: str,
+) needs { std.sys.Fs, FfiOs, CoreBackend } fails { FfiError } {
+    match path_parent(resolved) {
+        .Some(parent) => {
+            if !parent.is_empty() {
+                let mr: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
+                match mr {
+                    .Ok(_) => {},
+                    .Err(e) => fail err_io_at(parent, e),
+                }
+            }
+        },
+        .None => {},
+    }
+    if ext == "obj" || ext == "stl" || ext == "ply" {
+        let eval_st = asset_eval_snapshot_at(st, frame)
+        if ext == "obj" {
+            let text = ""
+            asset_export_obj(eval_st, mut text)?
+            asset_write_file(resolved, std.bytes.of_str(text))?
+            return
+        }
+        if ext == "stl" {
+            let bytes = asset_export_stl_bytes(eval_st)?
+            asset_write_file(resolved, bytes.view_of())?
+            return
+        }
+        let text = asset_export_ply_text(eval_st)?
+        asset_write_file(resolved, std.bytes.of_str(text))?
+        return
+    }
+    if ext == "blend" || ext == "glb" || ext == "fbx" || ext == "usd" || ext == "usda" || ext == "bvh" {
+        let snap = st.clone()
+        snap.frame_current = frame.to_i32()
+        CoreBackend.export_asset(snap, resolved, ext, 0u32)?
+        return
+    }
+    fail err_engine("unsupported export format '.$ext' (supported: blend, glb, fbx, obj, stl, ply, usd, usda, bvh)")
+}
+
+// ---------------------------------------------------------------------------
+// Motion clip validation (.bmot v1)
+// ---------------------------------------------------------------------------
+
+priv fn asset_bmot_names(bytes: [u8]) -> Vec<str> fails { FfiError } {
+    if bytes.len() < 128u64 {
+        fail err_engine("truncated .bmot header: expected >= 128 bytes, got ${bytes.len()}")
+    }
+    if !has_magic(bytes, "BMOT") {
+        fail err_engine("invalid .bmot magic")
+    }
+    let version = load_u32_le(bytes, 4u64)
+    if version != 1u32 {
+        fail err_engine("unsupported .bmot version $version (expected 1)")
+    }
+    let flags = load_u32_le(bytes, 8u64)
+    let known_flags: u32 = 7u32
+    if (flags & known_flags) != flags {
+        fail err_engine("unknown .bmot flags")
+    }
+    let fps = std.f32.from_bits(load_u32_le(bytes, 12u64))
+    if !std.f32.is_finite(fps) || fps <= 0.0f32 {
+        fail err_engine("invalid .bmot fps: must be finite and > 0")
+    }
+    let frame_count = load_u32_le(bytes, 16u64)
+    let joint_count = load_u32_le(bytes, 20u64)
+    let rig_kind = load_u32_le(bytes, 28u64)
+    if frame_count < 1u32 { fail err_engine(".bmot frame_count must be >= 1") }
+    if joint_count < 1u32 { fail err_engine(".bmot joint_count must be >= 1") }
+    if rig_kind > 4u32 { fail err_engine("unsupported .bmot rig_kind $rig_kind") }
+    let r: u64 = 32u64
+    while r < 96u64 {
+        if bytes[r] != 0u8 { fail err_engine("non-zero reserved bytes in .bmot v1 header") }
+        r += 1u64
+    }
+    let digest = std.hash.blake3(bytes[128u64..bytes.len()])
+    let d: u64 = 0u64
+    while d < 32u64 {
+        if bytes[96u64 + d] != digest[d] {
+            fail err_engine(".bmot BLAKE3 payload hash mismatch")
+        }
+        d += 1u64
+    }
+    let out = Vec.new<str>()
+    let payload = bytes[128u64..bytes.len()].to_vec()
+    let jc = joint_count.to_u64()
+    let parents_bytes = jc * 2u64
+    let pad = (4u64 - (parents_bytes % 4u64)) % 4u64
+    let mut_pos = parents_bytes + pad + jc * 12u64
+    let ji: u64 = 0u64
+    while ji < jc {
+        if mut_pos + 2u64 > payload.len() {
+            fail err_engine("truncated .bmot joint names")
+        }
+        let len = load_u16_le(payload.view_of(), mut_pos).to_u64()
+        mut_pos += 2u64
+        if len == 0u64 { fail err_engine("empty joint name in .bmot string table") }
+        if mut_pos + len > payload.len() {
+            fail err_engine("truncated .bmot joint names")
+        }
+        let raw = payload[mut_pos..(mut_pos + len)].to_vec()
+        let name = match (try std.text.from_utf8(raw)) {
+            .Ok(s) => s,
+            .Err(_) => fail err_engine("invalid UTF-8 joint name in .bmot"),
+        }
+        out.push(name)
+        mut_pos += len
+        ji += 1u64
+    }
+    out
+}
+
+priv fn asset_inner_part(st: SceneState, asset: u32, name: str) -> u32 fails { FfiError } {
+    let .Some(ai) = asset_find_idx(st, asset) else {
+        fail err_invalid("asset index")
+    }
+    let names = asset_names_of(st, asset)
+    let found: Option<u64> = .None
+    for i in 0u64..names.len() {
+        if names[i] == name {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(pi) = found else {
+        fail unknown_name("asset mesh", name, names.view_of())
+    }
+    let ids = st.assets[ai].object_ids.clone()
+    if pi >= ids.len() {
+        fail err_invalid("unknown asset mesh")
+    }
+    let obj_id = ids[pi]
+    let _ = st.resolve_mesh_obj(obj_id)?
+    obj_id
+}
+
+priv fn asset_inner_pose(
+    mut st: SceneState,
+    asset: u32,
+    channel: u32,
+    name: u64,
+    x: f32,
+    y: f32,
+    z: f32,
+) needs { FfiOs } fails { FfiError } {
+    let v: [f32; 3] = [x, y, z]
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+        fail err_invalid("nonfinite pose")
+    }
+    let .Some(ai) = asset_find_idx(st, asset) else {
+        fail err_invalid("asset index")
+    }
+    if channel == 3u32 {
+        let bone = read_text(name)?
+        let joints = asset_joints_of(st, asset)
+        let found: Option<u64> = .None
+        for i in 0u64..joints.len() {
+            if joints[i] == bone {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(ji) = found else {
+            fail err_invalid("unknown joint '$bone'")
+        }
+        let q = Quat.from_euler_xyz(x, y, z)
+        let b = std.bytes.Bytes.new()
+        bin_push_f32(mut b, q.x)
+        bin_push_f32(mut b, q.y)
+        bin_push_f32(mut b, q.z)
+        bin_push_f32(mut b, q.w)
+        st.custom_props.insert(asset_key_jpose(asset, ji), std.bytes.Bytes.into_vec(move b))
+        let poses = st.assets[ai].bone_poses.clone()
+        let pose_found = for pi in 0u64..poses.len() {
+            if poses[pi].0 == bone && poses[pi].1 == 0u32 {
+                poses[pi] = (bone.clone(), 0u32, v)
+                break true
+            }
+        } else { false }
+        if !pose_found {
+            poses.push((bone.clone(), 0u32, v))
+        }
+        st.assets[ai].bone_poses = poses
+        let arm_opt: Option<u64> = match st.custom_props.lookup(asset_key_rig(asset)) {
+            .Some(data) => if data.len() >= 4u64 {
+                st.find_armature_idx(load_u32_le(data.view_of(), 0u64))
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+        if arm_opt is .None {
+            if ai < st.assets.len() && !st.assets[ai].joints.is_empty() {
+                let js = st.assets[ai].joints.clone()
+                asset_install_armature(mut st, asset, js, "")?
+                arm_opt = match st.custom_props.lookup(asset_key_rig(asset)) {
+                    .Some(data) => if data.len() >= 4u64 {
+                        st.find_armature_idx(load_u32_le(data.view_of(), 0u64))
+                    } else {
+                        .None
+                    },
+                    .None => .None,
+                }
+            }
+        }
+        if arm_opt is .Some(armi) {
+            let arm = st.armatures[armi].clone()
+            let bones = arm.bones.clone()
+            for bi in 0u64..bones.len() {
+                if bones[bi].name == bone {
+                    let bd = bones[bi].clone()
+                    bd.pose_quat = [q.x, q.y, q.z, q.w]
+                    bones[bi] = bd
+                    break
+                }
+            }
+            let next_arm = ArmatureData { id: arm.id, name: arm.name.clone(), bones: bones, ik: arm.ik.clone() }
+            st.armatures[armi] = next_arm
+        }
+        st.edited = true
+        return
+    }
+    if channel > 2u32 {
+        fail err_invalid("invalid pose channel or scale")
+    }
+    if channel == 2u32 && (x == 0.0f32 || y == 0.0f32 || z == 0.0f32) {
+        fail err_invalid("invalid pose channel or scale")
+    }
+    let current = match st.custom_props.lookup(asset_key_place(asset)) {
+        .Some(data) => asset_decode_placement(data.view_of()),
+        .None => asset_default_placement(),
+    }
+    if channel == 0u32 {
+        current.location = v
+    } else if channel == 1u32 {
+        current.rotation = v
+    } else {
+        current.scale = v
+    }
+    asset_apply_placement(mut st, asset, current)
+}
+
+priv fn asset_inner_motion(
+    mut st: SceneState,
+    asset: u32,
+    path: str,
+    start: u32,
+    names: Vec<str>,
+) needs { CoreBackend } fails { FfiError } {
+    let .Some(ai) = asset_find_idx(st, asset) else {
+        fail err_invalid("asset index")
+    }
+    let joints = asset_joints_of(st, asset)
+    for i in 0u64..names.len() {
+        let ok = for j in 0u64..joints.len() {
+            if joints[j] == names[i] {
+                break true
+            }
+        } else { false }
+        if !ok {
+            fail err_invalid("motion must target this rig's joint names")
+        }
+    }
+    let payload = CoreBackend.apply_bmot(path, start)?
+    let a = st.assets[ai].clone()
+    a.motion_path = .Some(path.clone())
+    a.motion_start = start
+    a.motion_bytes = payload.clone()
+    st.assets[ai] = move a
+    st.custom_props.insert(asset_key_bmot(asset), payload)
+    st.edited = true
+}
+
+// ---------------------------------------------------------------------------
+// C ABI exports
+// ---------------------------------------------------------------------------
+
+pub fn impl_ba_scene_import(p0: u64, path: u64, kind: u32, asset: u64) needs { std.Unsafe, std.sys.Fs, FfiOs, CoreBackend } fails { FfiError } {
+    check_ptr(asset, 4u64)?
+    let resolved = read_path_text(path)?
+    if kind > 3u32 {
+        fail err_invalid("import format")
+    }
+    asset_stat_file(resolved)?
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try asset_inner_import(mut st, resolved, kind)
+    scene_put(s_idx, s_bid, move st)
+    let id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(asset, id)?
+}
+
+pub fn impl_ba_scene_part(p0: u64, asset: u32, name: u64, mesh: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(mesh, 4u64)?
+    let part_name = read_text(name)?
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try asset_inner_part(st, asset, part_name)
+    scene_put(s_idx, s_bid, move st)
+    let obj_id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(mesh, obj_id)?
+}
+
+pub fn impl_ba_scene_asset_pose(p0: u64, asset: u32, channel: u32, name: u64, x: f32, y: f32, z: f32) needs { FfiOs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try asset_inner_pose(mut st, asset, channel, name, x, y, z)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_motion(p0: u64, asset: u32, bmot: u64, start: u32) needs { std.sys.Fs, FfiOs, CoreBackend } fails { FfiError } {
+    let path = read_path_text(bmot)?
+    let bytes = asset_read_file(path)?
+    let names = asset_bmot_names(bytes.view_of())?
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try asset_inner_motion(mut st, asset, path, start, names)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_import_asset(scene: u64, path: u64, out_asset_id: u64) needs { std.Unsafe, std.sys.Fs, FfiOs, CoreBackend } fails { FfiError } {
+    check_ptr(out_asset_id, 4u64)?
+    let resolved = read_path_text(path)?
+    asset_stat_file(resolved)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try asset_import_auto(mut st, resolved)
+    scene_put(s_idx, s_bid, move st)
+    let id = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    write_out_u32(out_asset_id, id)?
+}
+
+pub fn impl_ba_scene_export_asset(scene: u64, frame: u32, path: u64) needs { std.sys.Fs, FfiOs, CoreBackend } fails { FfiError } {
+    let resolved = read_path_text(path)?
+    let ext = asset_ext_lower(resolved)
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try asset_export_inner(st, frame, resolved, ext)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}

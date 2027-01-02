@@ -1,0 +1,3774 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.math
+
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(Copy)
+pub struct Vec4 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+@derive(Copy)
+pub struct Quat {
+    pub w: f64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(Copy)
+pub struct Mat3 {
+    pub m: [f64; 9]
+}
+
+@derive(Copy)
+pub struct Mat4 {
+    pub m: [f64; 16]
+}
+
+@derive(Copy)
+pub struct Aabb {
+    pub min: Vec3
+    pub max: Vec3
+}
+
+// ---------------------------------------------------------------------------
+// Vec2
+// ---------------------------------------------------------------------------
+
+pub fn Vec2.new(x: f64, y: f64) -> Vec2 {
+    Vec2 { x: x, y: y }
+}
+
+pub fn Vec2.zero() -> Vec2 {
+    Vec2 { x: 0.0, y: 0.0 }
+}
+
+pub fn Vec2.one() -> Vec2 {
+    Vec2 { x: 1.0, y: 1.0 }
+}
+
+pub fn Vec2.from_f32(a: [f32; 2]) -> Vec2 {
+    Vec2 { x: a[0].to_f64(), y: a[1].to_f64() }
+}
+
+pub fn Vec2.to_f32(v: Vec2) -> [f32; 2] {
+    [v.x.to_f32(), v.y.to_f32()]
+}
+
+pub fn Vec2.from_arr(a: [f64; 2]) -> Vec2 {
+    Vec2 { x: a[0], y: a[1] }
+}
+
+pub fn Vec2.to_arr(v: Vec2) -> [f64; 2] {
+    [v.x, v.y]
+}
+
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+pub fn Vec2.mul(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x * b.x, y: a.y * b.y }
+}
+
+pub fn Vec2.scale(a: Vec2, s: f64) -> Vec2 {
+    Vec2 { x: a.x * s, y: a.y * s }
+}
+
+pub fn Vec2.div_s(a: Vec2, s: f64) -> Vec2 {
+    Vec2 { x: a.x / s, y: a.y / s }
+}
+
+pub fn Vec2.neg(a: Vec2) -> Vec2 {
+    Vec2 { x: -a.x, y: -a.y }
+}
+
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+pub fn Vec2.cross(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+pub fn Vec2.len_sq(a: Vec2) -> f64 {
+    a.x * a.x + a.y * a.y
+}
+
+pub fn Vec2.len(a: Vec2) -> f64 {
+    std.f64.hypot(a.x, a.y)
+}
+
+pub fn Vec2.norm(a: Vec2) -> Vec2 {
+    let l = a.len()
+    if l > 0.0 && std.f64.is_finite(l) {
+        a.scale(1.0 / l)
+    } else {
+        a
+    }
+}
+
+pub fn Vec2.norm_or(a: Vec2, fallback: Vec2) -> Vec2 {
+    let l = a.len()
+    if l > 0.0 && std.f64.is_finite(l) {
+        a.scale(1.0 / l)
+    } else {
+        fallback
+    }
+}
+
+pub fn Vec2.dist(a: Vec2, b: Vec2) -> f64 {
+    a.sub(b).len()
+}
+
+pub fn Vec2.dist_sq(a: Vec2, b: Vec2) -> f64 {
+    a.sub(b).len_sq()
+}
+
+pub fn Vec2.min(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: std.f64.min(a.x, b.x), y: std.f64.min(a.y, b.y) }
+}
+
+pub fn Vec2.max(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: std.f64.max(a.x, b.x), y: std.f64.max(a.y, b.y) }
+}
+
+pub fn Vec2.lerp(a: Vec2, b: Vec2, t: f64) -> Vec2 {
+    a.add(b.sub(a).scale(t))
+}
+
+pub fn Vec2.abs(a: Vec2) -> Vec2 {
+    Vec2 { x: std.f64.abs(a.x), y: std.f64.abs(a.y) }
+}
+
+pub fn Vec2.is_finite(a: Vec2) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y)
+}
+
+pub fn Vec2.any_nan(a: Vec2) -> bool {
+    std.f64.is_nan(a.x) || std.f64.is_nan(a.y)
+}
+
+pub fn Vec2.axis(i: u64) -> Vec2 {
+    if i == 0u64 { Vec2 { x: 1.0, y: 0.0 } } else if i == 1u64 { Vec2 { x: 0.0, y: 1.0 } } else { Vec2.zero() }
+}
+
+pub fn Vec2.clamp_len(a: Vec2, max_len: f64) -> Vec2 {
+    if max_len <= 0.0 {
+        return Vec2.zero()
+    }
+    let l = a.len()
+    if l > max_len && l > 0.0 && std.f64.is_finite(l) {
+        a.scale(max_len / l)
+    } else {
+        a
+    }
+}
+
+pub fn Vec2.project_onto(a: Vec2, b: Vec2) -> Vec2 {
+    let denom = b.len_sq()
+    if denom > 0.0 && std.f64.is_finite(denom) {
+        b.scale(a.dot(b) / denom)
+    } else {
+        Vec2.zero()
+    }
+}
+
+pub fn Vec2.reflect(a: Vec2, normal: Vec2) -> Vec2 {
+    let n = normal.norm_or(Vec2.zero())
+    if n.len_sq() == 0.0 {
+        return a
+    }
+    a.sub(n.scale(2.0 * a.dot(n)))
+}
+
+pub fn Vec2.orthonormal_basis(a: Vec2) -> (Vec2, Vec2) {
+    let n = a.norm_or(Vec2.new(1.0, 0.0))
+    let t = Vec2 { x: -n.y, y: n.x }
+    (n, t)
+}
+
+// ---------------------------------------------------------------------------
+// Vec3
+// ---------------------------------------------------------------------------
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+pub fn Vec3.zero() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn Vec3.one() -> Vec3 {
+    Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+pub fn Vec3.from_f32(a: [f32; 3]) -> Vec3 {
+    Vec3 { x: a[0].to_f64(), y: a[1].to_f64(), z: a[2].to_f64() }
+}
+
+pub fn Vec3.to_f32(v: Vec3) -> [f32; 3] {
+    [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()]
+}
+
+pub fn Vec3.from_arr(a: [f64; 3]) -> Vec3 {
+    Vec3 { x: a[0], y: a[1], z: a[2] }
+}
+
+pub fn Vec3.to_arr(v: Vec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.mul(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+pub fn Vec3.scale(a: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn Vec3.div_s(a: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: a.x / s, y: a.y / s, z: a.z / s }
+}
+
+pub fn Vec3.neg(a: Vec3) -> Vec3 {
+    Vec3 { x: -a.x, y: -a.y, z: -a.z }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn Vec3.len_sq(a: Vec3) -> f64 {
+    a.x * a.x + a.y * a.y + a.z * a.z
+}
+
+pub fn Vec3.len(a: Vec3) -> f64 {
+    std.f64.hypot(std.f64.hypot(a.x, a.y), a.z)
+}
+
+pub fn Vec3.norm(a: Vec3) -> Vec3 {
+    let l = a.len()
+    if l > 0.0 && std.f64.is_finite(l) {
+        a.scale(1.0 / l)
+    } else {
+        a
+    }
+}
+
+pub fn Vec3.norm_or(a: Vec3, fallback: Vec3) -> Vec3 {
+    let l = a.len()
+    if l > 0.0 && std.f64.is_finite(l) {
+        a.scale(1.0 / l)
+    } else {
+        fallback
+    }
+}
+
+pub fn Vec3.dist(a: Vec3, b: Vec3) -> f64 {
+    a.sub(b).len()
+}
+
+pub fn Vec3.dist_sq(a: Vec3, b: Vec3) -> f64 {
+    a.sub(b).len_sq()
+}
+
+pub fn Vec3.min(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f64.min(a.x, b.x),
+        y: std.f64.min(a.y, b.y),
+        z: std.f64.min(a.z, b.z),
+    }
+}
+
+pub fn Vec3.max(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f64.max(a.x, b.x),
+        y: std.f64.max(a.y, b.y),
+        z: std.f64.max(a.z, b.z),
+    }
+}
+
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    a.add(b.sub(a).scale(t))
+}
+
+pub fn Vec3.abs(a: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f64.abs(a.x),
+        y: std.f64.abs(a.y),
+        z: std.f64.abs(a.z),
+    }
+}
+
+pub fn Vec3.is_finite(a: Vec3) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
+}
+
+pub fn Vec3.any_nan(a: Vec3) -> bool {
+    std.f64.is_nan(a.x) || std.f64.is_nan(a.y) || std.f64.is_nan(a.z)
+}
+
+pub fn Vec3.axis(i: u64) -> Vec3 {
+    if i == 0u64 {
+        Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    } else if i == 1u64 {
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    } else if i == 2u64 {
+        Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    } else {
+        Vec3.zero()
+    }
+}
+
+pub fn Vec3.clamp_len(a: Vec3, max_len: f64) -> Vec3 {
+    if max_len <= 0.0 {
+        return Vec3.zero()
+    }
+    let l = a.len()
+    if l > max_len && l > 0.0 && std.f64.is_finite(l) {
+        a.scale(max_len / l)
+    } else {
+        a
+    }
+}
+
+pub fn Vec3.project_onto(a: Vec3, b: Vec3) -> Vec3 {
+    let denom = b.len_sq()
+    if denom > 0.0 && std.f64.is_finite(denom) {
+        b.scale(a.dot(b) / denom)
+    } else {
+        Vec3.zero()
+    }
+}
+
+pub fn Vec3.reflect(a: Vec3, normal: Vec3) -> Vec3 {
+    let n = normal.norm_or(Vec3.zero())
+    if n.len_sq() == 0.0 {
+        return a
+    }
+    a.sub(n.scale(2.0 * a.dot(n)))
+}
+
+pub fn Vec3.orthonormal_basis(a: Vec3) -> (Vec3, Vec3) {
+    let n = a.norm_or(Vec3.new(0.0, 0.0, 1.0))
+    let aux = if std.f64.abs(n.x) < 0.9 {
+        Vec3.new(1.0, 0.0, 0.0)
+    } else {
+        Vec3.new(0.0, 1.0, 0.0)
+    }
+    let t0 = aux.sub(n.scale(aux.dot(n)))
+    let t = t0.norm_or(Vec3.new(1.0, 0.0, 0.0))
+    let b = n.cross(t)
+    (t, b)
+}
+
+// ---------------------------------------------------------------------------
+// Vec4
+// ---------------------------------------------------------------------------
+
+pub fn Vec4.new(x: f64, y: f64, z: f64, w: f64) -> Vec4 {
+    Vec4 { x: x, y: y, z: z, w: w }
+}
+
+pub fn Vec4.zero() -> Vec4 {
+    Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+}
+
+pub fn Vec4.one() -> Vec4 {
+    Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+}
+
+pub fn Vec4.from_f32(a: [f32; 4]) -> Vec4 {
+    Vec4 { x: a[0].to_f64(), y: a[1].to_f64(), z: a[2].to_f64(), w: a[3].to_f64() }
+}
+
+pub fn Vec4.to_f32(v: Vec4) -> [f32; 4] {
+    [v.x.to_f32(), v.y.to_f32(), v.z.to_f32(), v.w.to_f32()]
+}
+
+pub fn Vec4.from_arr(a: [f64; 4]) -> Vec4 {
+    Vec4 { x: a[0], y: a[1], z: a[2], w: a[3] }
+}
+
+pub fn Vec4.to_arr(v: Vec4) -> [f64; 4] {
+    [v.x, v.y, v.z, v.w]
+}
+
+pub fn Vec4.add(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w }
+}
+
+pub fn Vec4.sub(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w }
+}
+
+pub fn Vec4.mul(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z, w: a.w * b.w }
+}
+
+pub fn Vec4.scale(a: Vec4, s: f64) -> Vec4 {
+    Vec4 { x: a.x * s, y: a.y * s, z: a.z * s, w: a.w * s }
+}
+
+pub fn Vec4.div_s(a: Vec4, s: f64) -> Vec4 {
+    Vec4 { x: a.x / s, y: a.y / s, z: a.z / s, w: a.w / s }
+}
+
+pub fn Vec4.neg(a: Vec4) -> Vec4 {
+    Vec4 { x: -a.x, y: -a.y, z: -a.z, w: -a.w }
+}
+
+pub fn Vec4.dot(a: Vec4, b: Vec4) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+
+pub fn Vec4.len_sq(a: Vec4) -> f64 {
+    a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w
+}
+
+pub fn Vec4.len(a: Vec4) -> f64 {
+    std.f64.hypot(std.f64.hypot(std.f64.hypot(a.x, a.y), a.z), a.w)
+}
+
+pub fn Vec4.norm(a: Vec4) -> Vec4 {
+    let l = a.len()
+    if l > 0.0 && std.f64.is_finite(l) {
+        a.scale(1.0 / l)
+    } else {
+        a
+    }
+}
+
+pub fn Vec4.norm_or(a: Vec4, fallback: Vec4) -> Vec4 {
+    let l = a.len()
+    if l > 0.0 && std.f64.is_finite(l) {
+        a.scale(1.0 / l)
+    } else {
+        fallback
+    }
+}
+
+pub fn Vec4.dist(a: Vec4, b: Vec4) -> f64 {
+    a.sub(b).len()
+}
+
+pub fn Vec4.dist_sq(a: Vec4, b: Vec4) -> f64 {
+    a.sub(b).len_sq()
+}
+
+pub fn Vec4.min(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 {
+        x: std.f64.min(a.x, b.x),
+        y: std.f64.min(a.y, b.y),
+        z: std.f64.min(a.z, b.z),
+        w: std.f64.min(a.w, b.w),
+    }
+}
+
+pub fn Vec4.max(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 {
+        x: std.f64.max(a.x, b.x),
+        y: std.f64.max(a.y, b.y),
+        z: std.f64.max(a.z, b.z),
+        w: std.f64.max(a.w, b.w),
+    }
+}
+
+pub fn Vec4.lerp(a: Vec4, b: Vec4, t: f64) -> Vec4 {
+    a.add(b.sub(a).scale(t))
+}
+
+pub fn Vec4.abs(a: Vec4) -> Vec4 {
+    Vec4 {
+        x: std.f64.abs(a.x),
+        y: std.f64.abs(a.y),
+        z: std.f64.abs(a.z),
+        w: std.f64.abs(a.w),
+    }
+}
+
+pub fn Vec4.is_finite(a: Vec4) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z) && std.f64.is_finite(a.w)
+}
+
+pub fn Vec4.any_nan(a: Vec4) -> bool {
+    std.f64.is_nan(a.x) || std.f64.is_nan(a.y) || std.f64.is_nan(a.z) || std.f64.is_nan(a.w)
+}
+
+pub fn Vec4.axis(i: u64) -> Vec4 {
+    if i == 0u64 {
+        Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 }
+    } else if i == 1u64 {
+        Vec4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 }
+    } else if i == 2u64 {
+        Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 }
+    } else if i == 3u64 {
+        Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    } else {
+        Vec4.zero()
+    }
+}
+
+pub fn Vec4.clamp_len(a: Vec4, max_len: f64) -> Vec4 {
+    if max_len <= 0.0 {
+        return Vec4.zero()
+    }
+    let l = a.len()
+    if l > max_len && l > 0.0 && std.f64.is_finite(l) {
+        a.scale(max_len / l)
+    } else {
+        a
+    }
+}
+
+pub fn Vec4.project_onto(a: Vec4, b: Vec4) -> Vec4 {
+    let denom = b.len_sq()
+    if denom > 0.0 && std.f64.is_finite(denom) {
+        b.scale(a.dot(b) / denom)
+    } else {
+        Vec4.zero()
+    }
+}
+
+pub fn Vec4.reflect(a: Vec4, normal: Vec4) -> Vec4 {
+    let n = normal.norm_or(Vec4.zero())
+    if n.len_sq() == 0.0 {
+        return a
+    }
+    a.sub(n.scale(2.0 * a.dot(n)))
+}
+
+pub fn Vec4.orthonormal_basis(a: Vec4) -> (Vec4, Vec4) {
+    let n = a.norm_or(Vec4.new(1.0, 0.0, 0.0, 0.0))
+    let e0 = Vec4.new(1.0, 0.0, 0.0, 0.0)
+    let c0 = e0.sub(n.scale(e0.dot(n)))
+    if c0.len_sq() < 1e-12 {
+        let e1 = Vec4.new(0.0, 1.0, 0.0, 0.0)
+        c0 = e1.sub(n.scale(e1.dot(n)))
+    }
+    let t = c0.norm_or(Vec4.new(0.0, 1.0, 0.0, 0.0))
+    let e2 = Vec4.new(0.0, 0.0, 1.0, 0.0)
+    let c1 = e2.sub(n.scale(e2.dot(n))).sub(t.scale(e2.dot(t)))
+    if c1.len_sq() < 1e-12 {
+        let e3 = Vec4.new(0.0, 0.0, 0.0, 1.0)
+        c1 = e3.sub(n.scale(e3.dot(n))).sub(t.scale(e3.dot(t)))
+    }
+    let b = c1.norm_or(Vec4.new(0.0, 0.0, 0.0, 1.0))
+    (t, b)
+}
+
+// ---------------------------------------------------------------------------
+// Quat (WXYZ Blender order)
+// ---------------------------------------------------------------------------
+
+pub fn Quat.identity() -> Quat {
+    Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn Quat.new(w: f64, x: f64, y: f64, z: f64) -> Quat {
+    Quat { w: w, x: x, y: y, z: z }
+}
+
+pub fn Quat.from_xyzw(x: f64, y: f64, z: f64, w: f64) -> Quat {
+    Quat { w: w, x: x, y: y, z: z }
+}
+
+pub fn Quat.to_xyzw_f32(q: Quat) -> [f32; 4] {
+    [q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()]
+}
+
+pub fn Quat.to_wxyz_f32(q: Quat) -> [f32; 4] {
+    [q.w.to_f32(), q.x.to_f32(), q.y.to_f32(), q.z.to_f32()]
+}
+
+pub fn Quat.from_wxyz_f32(a: [f32; 4]) -> Quat {
+    Quat { w: a[0].to_f64(), x: a[1].to_f64(), y: a[2].to_f64(), z: a[3].to_f64() }
+}
+
+pub fn Quat.dot(a: Quat, b: Quat) -> f64 {
+    a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Quat.len_sq(q: Quat) -> f64 {
+    q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z
+}
+
+pub fn Quat.norm(q: Quat) -> Quat {
+    let l = std.f64.sqrt(q.len_sq())
+    if l > 0.0 && std.f64.is_finite(l) {
+        Quat { w: q.w / l, x: q.x / l, y: q.y / l, z: q.z / l }
+    } else {
+        Quat.identity()
+    }
+}
+
+pub fn Quat.conj(q: Quat) -> Quat {
+    Quat { w: q.w, x: -q.x, y: -q.y, z: -q.z }
+}
+
+pub fn Quat.inv(q: Quat) -> Quat {
+    let l = q.len_sq()
+    if l > 0.0 && std.f64.is_finite(l) {
+        Quat { w: q.w / l, x: -q.x / l, y: -q.y / l, z: -q.z / l }
+    } else {
+        Quat.identity()
+    }
+}
+
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    }
+}
+
+pub fn Quat.rotate(q: Quat, v: Vec3) -> Vec3 {
+    let qn = q.norm()
+    let u = Vec3.new(qn.x, qn.y, qn.z)
+    let t = u.cross(v).scale(2.0)
+    v.add(t.scale(qn.w)).add(u.cross(t))
+}
+
+pub fn Quat.nlerp(a: Quat, b: Quat, t: f64) -> Quat {
+    let qa = a.norm()
+    let qb = b.norm()
+    if qa.dot(qb) < 0.0 {
+        qb = Quat { w: -qb.w, x: -qb.x, y: -qb.y, z: -qb.z }
+    }
+    Quat {
+        w: qa.w + (qb.w - qa.w) * t,
+        x: qa.x + (qb.x - qa.x) * t,
+        y: qa.y + (qb.y - qa.y) * t,
+        z: qa.z + (qb.z - qa.z) * t,
+    }.norm()
+}
+
+pub fn Quat.slerp(a: Quat, b: Quat, t: f64) -> Quat {
+    let qa = a.norm()
+    let qb = b.norm()
+    let d = qa.dot(qb)
+    if d < 0.0 {
+        qb = Quat { w: -qb.w, x: -qb.x, y: -qb.y, z: -qb.z }
+        d = -d
+    }
+    if d > 0.9995 {
+        return Quat.nlerp(qa, qb, t)
+    }
+    let theta = std.f64.acos(clamp_f64(d, -1.0, 1.0))
+    let sin_t = std.f64.sin(theta)
+    if !std.f64.is_finite(sin_t) || std.f64.abs(sin_t) < 1e-12 {
+        return Quat.nlerp(qa, qb, t)
+    }
+    let w1 = std.f64.sin((1.0 - t) * theta) / sin_t
+    let w2 = std.f64.sin(t * theta) / sin_t
+    Quat {
+        w: qa.w * w1 + qb.w * w2,
+        x: qa.x * w1 + qb.x * w2,
+        y: qa.y * w1 + qb.y * w2,
+        z: qa.z * w1 + qb.z * w2,
+    }.norm()
+}
+
+pub fn Quat.from_axis_angle(axis: Vec3, angle: f64) -> Quat {
+    let a = axis.norm_or(Vec3.zero())
+    if a.len_sq() == 0.0 {
+        return Quat.identity()
+    }
+    let half = angle * 0.5
+    let s = std.f64.sin(half)
+    let c = std.f64.cos(half)
+    Quat { w: c, x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn Quat.to_axis_angle(q: Quat) -> (Vec3, f64) {
+    let qn = q.norm()
+    if qn.w < 0.0 {
+        qn = Quat { w: -qn.w, x: -qn.x, y: -qn.y, z: -qn.z }
+    }
+    let s = std.f64.sqrt(qn.x * qn.x + qn.y * qn.y + qn.z * qn.z)
+    if s < 1e-12 {
+        return (Vec3.new(1.0, 0.0, 0.0), 0.0)
+    }
+    let angle = 2.0 * std.f64.atan2(s, qn.w)
+    let inv = 1.0 / s
+    (Vec3.new(qn.x * inv, qn.y * inv, qn.z * inv), angle)
+}
+
+pub fn Quat.to_mat3(q: Quat) -> Mat3 {
+    let qn = q.norm()
+    let w = qn.w
+    let x = qn.x
+    let y = qn.y
+    let z = qn.z
+    Mat3 {
+        m: [
+            1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y),
+            2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x),
+            2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y),
+        ],
+    }
+}
+
+pub fn Quat.from_mat3(mat: Mat3) -> Quat {
+    let m = mat.m
+    let trace = m[0] + m[4] + m[8]
+    let q = Quat.identity()
+    if trace > 0.0 {
+        let s = std.f64.sqrt(trace + 1.0) * 2.0
+        q = Quat {
+            w: 0.25 * s,
+            x: (m[7] - m[5]) / s,
+            y: (m[2] - m[6]) / s,
+            z: (m[3] - m[1]) / s,
+        }
+    } else if m[0] > m[4] && m[0] > m[8] {
+        let s = std.f64.sqrt(1.0 + m[0] - m[4] - m[8]) * 2.0
+        q = Quat {
+            w: (m[7] - m[5]) / s,
+            x: 0.25 * s,
+            y: (m[1] + m[3]) / s,
+            z: (m[2] + m[6]) / s,
+        }
+    } else if m[4] > m[8] {
+        let s = std.f64.sqrt(1.0 + m[4] - m[0] - m[8]) * 2.0
+        q = Quat {
+            w: (m[2] - m[6]) / s,
+            x: (m[1] + m[3]) / s,
+            y: 0.25 * s,
+            z: (m[5] + m[7]) / s,
+        }
+    } else {
+        let s = std.f64.sqrt(1.0 + m[8] - m[0] - m[4]) * 2.0
+        q = Quat {
+            w: (m[3] - m[1]) / s,
+            x: (m[2] + m[6]) / s,
+            y: (m[5] + m[7]) / s,
+            z: 0.25 * s,
+        }
+    }
+    q.norm()
+}
+
+pub fn Quat.from_euler(e: Vec3, order: str) -> Quat {
+    Quat.from_mat3(Mat3.from_euler(e, order))
+}
+
+pub fn Quat.to_euler(q: Quat, order: str) -> Vec3 {
+    q.to_mat3().to_euler(order)
+}
+
+pub fn Quat.from_rotation_arc(a: Vec3, b: Vec3) -> Quat {
+    let an = a.norm_or(Vec3.zero())
+    let bn = b.norm_or(Vec3.zero())
+    if an.len_sq() == 0.0 || bn.len_sq() == 0.0 {
+        return Quat.identity()
+    }
+    let d = clamp_f64(an.dot(bn), -1.0, 1.0)
+    if d > 1.0 - 1e-12 {
+        return Quat.identity()
+    }
+    if d < -1.0 + 1e-12 {
+        let aux = if std.f64.abs(an.x) < 0.9 {
+            Vec3.new(1.0, 0.0, 0.0)
+        } else {
+            Vec3.new(0.0, 1.0, 0.0)
+        }
+        let axis = an.cross(aux).norm_or(Vec3.new(1.0, 0.0, 0.0))
+        return Quat { w: 0.0, x: axis.x, y: axis.y, z: axis.z }
+    }
+    let c = an.cross(bn)
+    Quat { w: 1.0 + d, x: c.x, y: c.y, z: c.z }.norm()
+}
+
+// ---------------------------------------------------------------------------
+// Mat3 (row-major)
+// ---------------------------------------------------------------------------
+
+pub fn Mat3.identity() -> Mat3 {
+    Mat3 { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+}
+
+pub fn Mat3.from_rows(r0: Vec3, r1: Vec3, r2: Vec3) -> Mat3 {
+    Mat3 {
+        m: [
+            r0.x, r0.y, r0.z,
+            r1.x, r1.y, r1.z,
+            r2.x, r2.y, r2.z,
+        ],
+    }
+}
+
+pub fn Mat3.from_cols(c0: Vec3, c1: Vec3, c2: Vec3) -> Mat3 {
+    Mat3 {
+        m: [
+            c0.x, c1.x, c2.x,
+            c0.y, c1.y, c2.y,
+            c0.z, c1.z, c2.z,
+        ],
+    }
+}
+
+pub fn Mat3.from_rows_arr(a: [f64; 9]) -> Mat3 {
+    return Mat3 { m: a }
+}
+
+pub fn Mat3.from_cols_arr(a: [f64; 9]) -> Mat3 {
+    Mat3 {
+        m: [
+            a[0], a[3], a[6],
+            a[1], a[4], a[7],
+            a[2], a[5], a[8],
+        ],
+    }
+}
+
+pub fn Mat3.to_cols(m: Mat3) -> [f64; 9] {
+    [
+        m.m[0], m.m[3], m.m[6],
+        m.m[1], m.m[4], m.m[7],
+        m.m[2], m.m[5], m.m[8],
+    ]
+}
+
+pub fn Mat3.to_rows(m: Mat3) -> [f64; 9] {
+    m.m
+}
+
+pub fn Mat3.mul(a: Mat3, b: Mat3) -> Mat3 {
+    let out: [f64; 9] = [0.0f64; 9]
+    let r: u64 = 0
+    while r < 3u64 {
+        let c: u64 = 0
+        while c < 3u64 {
+            let v = a.m[r * 3u64] * b.m[c] +
+                a.m[r * 3u64 + 1u64] * b.m[3u64 + c] +
+                a.m[r * 3u64 + 2u64] * b.m[6u64 + c]
+            out[r * 3u64 + c] = v
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    Mat3 { m: out }
+}
+
+pub fn Mat3.mul_vec(m: Mat3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m[0] * v.x + m.m[1] * v.y + m.m[2] * v.z,
+        y: m.m[3] * v.x + m.m[4] * v.y + m.m[5] * v.z,
+        z: m.m[6] * v.x + m.m[7] * v.y + m.m[8] * v.z,
+    }
+}
+
+pub fn Mat3.transpose(m: Mat3) -> Mat3 {
+    Mat3 {
+        m: [
+            m.m[0], m.m[3], m.m[6],
+            m.m[1], m.m[4], m.m[7],
+            m.m[2], m.m[5], m.m[8],
+        ],
+    }
+}
+
+pub fn Mat3.det(m: Mat3) -> f64 {
+    let a = m.m
+    a[0] * (a[4] * a[8] - a[5] * a[7]) -
+        a[1] * (a[3] * a[8] - a[5] * a[6]) +
+        a[2] * (a[3] * a[7] - a[4] * a[6])
+}
+
+pub fn Mat3.inv(m: Mat3) -> Option<Mat3> {
+    let a = m.m
+    let d = m.det()
+    if !std.f64.is_finite(d) || std.f64.abs(d) < 1e-18 {
+        return .None
+    }
+    let inv_d = 1.0 / d
+    return .Some(Mat3 {
+        m: [
+            (a[4] * a[8] - a[5] * a[7]) * inv_d,
+            (a[1] * a[8] - a[2] * a[7]) * -inv_d,
+            (a[1] * a[5] - a[2] * a[4]) * inv_d,
+            (a[3] * a[8] - a[5] * a[6]) * -inv_d,
+            (a[0] * a[8] - a[2] * a[6]) * inv_d,
+            (a[0] * a[5] - a[2] * a[3]) * -inv_d,
+            (a[3] * a[7] - a[4] * a[6]) * inv_d,
+            (a[0] * a[7] - a[1] * a[6]) * -inv_d,
+            (a[0] * a[4] - a[1] * a[3]) * inv_d,
+        ],
+    })
+}
+
+pub fn Mat3.from_euler(e: Vec3, order: str) -> Mat3 {
+    let acc = Mat3.identity()
+    let pos: u64 = 0
+    while pos < 3u64 {
+        let axis = math_euler_axis_code(order, pos)
+        let angle = if axis == 0u64 { e.x } else if axis == 1u64 { e.y } else { e.z }
+        acc = math_rot_axis(axis, angle).mul(acc)
+        pos = pos + 1u64
+    }
+    acc
+}
+
+pub fn Mat3.to_euler(m: Mat3, order: str) -> Vec3 {
+    let a = m.m
+    let m11 = a[0]
+    let m12 = a[1]
+    let m13 = a[2]
+    let m21 = a[3]
+    let m22 = a[4]
+    let m23 = a[5]
+    let m31 = a[6]
+    let m32 = a[7]
+    let m33 = a[8]
+    if order == "YZX" {
+        let z = std.f64.asin(clamp_f64(-m12, -1.0, 1.0))
+        if std.f64.abs(m12) < 0.9999999 {
+            return Vec3.new(std.f64.atan2(m32, m22), std.f64.atan2(m13, m11), z)
+        }
+        return Vec3.new(0.0, std.f64.atan2(-m31, m33), z)
+    }
+    if order == "ZXY" {
+        let x = std.f64.asin(clamp_f64(-m23, -1.0, 1.0))
+        if std.f64.abs(m23) < 0.9999999 {
+            return Vec3.new(x, std.f64.atan2(m13, m33), std.f64.atan2(m21, m22))
+        }
+        return Vec3.new(x, std.f64.atan2(-m31, m11), 0.0)
+    }
+    if order == "XZY" {
+        let z = std.f64.asin(clamp_f64(m21, -1.0, 1.0))
+        if std.f64.abs(m21) < 0.9999999 {
+            return Vec3.new(std.f64.atan2(-m23, m22), std.f64.atan2(-m31, m11), z)
+        }
+        return Vec3.new(0.0, std.f64.atan2(m13, m33), z)
+    }
+    if order == "YXZ" {
+        let x = std.f64.asin(clamp_f64(m32, -1.0, 1.0))
+        if std.f64.abs(m32) < 0.9999999 {
+            return Vec3.new(x, std.f64.atan2(-m31, m33), std.f64.atan2(-m12, m22))
+        }
+        return Vec3.new(x, 0.0, std.f64.atan2(m21, m11))
+    }
+    if order == "ZYX" {
+        let y = std.f64.asin(clamp_f64(m13, -1.0, 1.0))
+        if std.f64.abs(m13) < 0.9999999 {
+            return Vec3.new(std.f64.atan2(-m23, m33), y, std.f64.atan2(-m12, m11))
+        }
+        return Vec3.new(std.f64.atan2(m32, m22), y, 0.0)
+    }
+    let y = std.f64.asin(clamp_f64(-m31, -1.0, 1.0))
+    if std.f64.abs(m31) < 0.9999999 {
+        return Vec3.new(std.f64.atan2(m32, m33), y, std.f64.atan2(m21, m11))
+    }
+    Vec3.new(std.f64.atan2(-m23, m22), y, 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Mat4 (row-major, column-vector convention)
+// ---------------------------------------------------------------------------
+
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+pub fn Mat4.from_rows(r0: Vec4, r1: Vec4, r2: Vec4, r3: Vec4) -> Mat4 {
+    Mat4 {
+        m: [
+            r0.x, r0.y, r0.z, r0.w,
+            r1.x, r1.y, r1.z, r1.w,
+            r2.x, r2.y, r2.z, r2.w,
+            r3.x, r3.y, r3.z, r3.w,
+        ],
+    }
+}
+
+pub fn Mat4.from_cols(c0: Vec4, c1: Vec4, c2: Vec4, c3: Vec4) -> Mat4 {
+    Mat4 {
+        m: [
+            c0.x, c1.x, c2.x, c3.x,
+            c0.y, c1.y, c2.y, c3.y,
+            c0.z, c1.z, c2.z, c3.z,
+            c0.w, c1.w, c2.w, c3.w,
+        ],
+    }
+}
+
+pub fn Mat4.from_rows_arr(a: [f64; 16]) -> Mat4 {
+    Mat4 { m: a }
+}
+
+pub fn Mat4.from_cols_arr(a: [f64; 16]) -> Mat4 {
+    Mat4 {
+        m: [
+            a[0], a[4], a[8], a[12],
+            a[1], a[5], a[9], a[13],
+            a[2], a[6], a[10], a[14],
+            a[3], a[7], a[11], a[15],
+        ],
+    }
+}
+
+pub fn Mat4.to_rows(m: Mat4) -> [f64; 16] {
+    m.m
+}
+
+pub fn Mat4.to_cols(m: Mat4) -> [f64; 16] {
+    [
+        m.m[0], m.m[4], m.m[8], m.m[12],
+        m.m[1], m.m[5], m.m[9], m.m[13],
+        m.m[2], m.m[6], m.m[10], m.m[14],
+        m.m[3], m.m[7], m.m[11], m.m[15],
+    ]
+}
+
+pub fn Mat4.from_rows_f32(a: [f32; 16]) -> Mat4 {
+    let out: [f64; 16] = [0.0f64; 16]
+    let i: u64 = 0
+    while i < 16u64 {
+        out[i] = a[i].to_f64()
+        i = i + 1u64
+    }
+    Mat4 { m: out }
+}
+
+pub fn Mat4.to_rows_f32(m: Mat4) -> [f32; 16] {
+    let out: [f32; 16] = [0.0f32; 16]
+    let i: u64 = 0
+    while i < 16u64 {
+        out[i] = m.m[i].to_f32()
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn Mat4.from_cols_f32(a: [f32; 16]) -> Mat4 {
+    let out: [f64; 16] = [0.0f64; 16]
+    let r: u64 = 0
+    while r < 4u64 {
+        let c: u64 = 0
+        while c < 4u64 {
+            out[r * 4u64 + c] = a[c * 4u64 + r].to_f64()
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    Mat4 { m: out }
+}
+
+pub fn Mat4.to_cols_f32(m: Mat4) -> [f32; 16] {
+    let out: [f32; 16] = [0.0f32; 16]
+    let r: u64 = 0
+    while r < 4u64 {
+        let c: u64 = 0
+        while c < 4u64 {
+            out[c * 4u64 + r] = m.m[r * 4u64 + c].to_f32()
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    out
+}
+
+pub fn Mat4.from_affine(a: [f32; 12]) -> Mat4 {
+    return Mat4 {
+        m: [
+            a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64(),
+            a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64(),
+            a[8].to_f64(), a[9].to_f64(), a[10].to_f64(), a[11].to_f64(),
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+pub fn Mat4.to_affine(m: Mat4) -> [f32; 12] {
+    [
+        m.m[0].to_f32(), m.m[1].to_f32(), m.m[2].to_f32(), m.m[3].to_f32(),
+        m.m[4].to_f32(), m.m[5].to_f32(), m.m[6].to_f32(), m.m[7].to_f32(),
+        m.m[8].to_f32(), m.m[9].to_f32(), m.m[10].to_f32(), m.m[11].to_f32(),
+    ]
+}
+
+pub fn Mat4.from_trs(t: Vec3, r: Quat, s: Vec3) -> Mat4 {
+    let rot = r.to_mat3()
+    let rm = rot.m
+    return Mat4 {
+        m: [
+            rm[0] * s.x, rm[1] * s.y, rm[2] * s.z, t.x,
+            rm[3] * s.x, rm[4] * s.y, rm[5] * s.z, t.y,
+            rm[6] * s.x, rm[7] * s.y, rm[8] * s.z, t.z,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+pub fn Mat4.from_translation(t: Vec3) -> Mat4 {
+    let m = Mat4.identity()
+    m.m[3] = t.x
+    m.m[7] = t.y
+    m.m[11] = t.z
+    m
+}
+
+pub fn Mat4.from_scale(s: Vec3) -> Mat4 {
+    let m = Mat4.identity()
+    m.m[0] = s.x
+    m.m[5] = s.y
+    m.m[10] = s.z
+    m
+}
+
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out: [f64; 16] = [0.0f64; 16]
+    let r: u64 = 0
+    while r < 4u64 {
+        let c: u64 = 0
+        while c < 4u64 {
+            let v = a.m[r * 4u64] * b.m[c] +
+                a.m[r * 4u64 + 1u64] * b.m[4u64 + c] +
+                a.m[r * 4u64 + 2u64] * b.m[8u64 + c] +
+                a.m[r * 4u64 + 3u64] * b.m[12u64 + c]
+            out[r * 4u64 + c] = v
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    Mat4 { m: out }
+}
+
+pub fn Mat4.transform_point(m: Mat4, p: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m[0] * p.x + m.m[1] * p.y + m.m[2] * p.z + m.m[3],
+        y: m.m[4] * p.x + m.m[5] * p.y + m.m[6] * p.z + m.m[7],
+        z: m.m[8] * p.x + m.m[9] * p.y + m.m[10] * p.z + m.m[11],
+    }
+}
+
+pub fn Mat4.transform_vec(m: Mat4, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m[0] * v.x + m.m[1] * v.y + m.m[2] * v.z,
+        y: m.m[4] * v.x + m.m[5] * v.y + m.m[6] * v.z,
+        z: m.m[8] * v.x + m.m[9] * v.y + m.m[10] * v.z,
+    }
+}
+
+pub fn Mat4.transform_normal(m: Mat4, n: Vec3) -> Vec3 {
+    let upper = m.upper3()
+    let inv_opt = upper.inv()
+    let out = match inv_opt {
+        .Some(ai) => ai.transpose().mul_vec(n),
+        .None => upper.transpose().mul_vec(n),
+    }
+    out.norm_or(Vec3.zero())
+}
+
+pub fn Mat4.mul_vec4(m: Mat4, v: Vec4) -> Vec4 {
+    Vec4 {
+        x: m.m[0] * v.x + m.m[1] * v.y + m.m[2] * v.z + m.m[3] * v.w,
+        y: m.m[4] * v.x + m.m[5] * v.y + m.m[6] * v.z + m.m[7] * v.w,
+        z: m.m[8] * v.x + m.m[9] * v.y + m.m[10] * v.z + m.m[11] * v.w,
+        w: m.m[12] * v.x + m.m[13] * v.y + m.m[14] * v.z + m.m[15] * v.w,
+    }
+}
+
+pub fn Mat4.transpose(m: Mat4) -> Mat4 {
+    let out: [f64; 16] = [0.0f64; 16]
+    let r: u64 = 0
+    while r < 4u64 {
+        let c: u64 = 0
+        while c < 4u64 {
+            out[r * 4u64 + c] = m.m[c * 4u64 + r]
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    Mat4 { m: out }
+}
+
+pub fn Mat4.det(m: Mat4) -> f64 {
+    let a = m.m
+    let c00 = a[5] * (a[10] * a[15] - a[11] * a[14]) -
+        a[6] * (a[9] * a[15] - a[11] * a[13]) +
+        a[7] * (a[9] * a[14] - a[10] * a[13])
+    let c01 = a[4] * (a[10] * a[15] - a[11] * a[14]) -
+        a[6] * (a[8] * a[15] - a[11] * a[12]) +
+        a[7] * (a[8] * a[14] - a[10] * a[12])
+    let c02 = a[4] * (a[9] * a[15] - a[11] * a[13]) -
+        a[5] * (a[8] * a[15] - a[11] * a[12]) +
+        a[7] * (a[8] * a[13] - a[9] * a[12])
+    let c03 = a[4] * (a[9] * a[14] - a[10] * a[13]) -
+        a[5] * (a[8] * a[14] - a[10] * a[12]) +
+        a[6] * (a[8] * a[13] - a[9] * a[12])
+    a[0] * c00 - a[1] * c01 + a[2] * c02 - a[3] * c03
+}
+
+pub fn Mat4.inv(m: Mat4) -> Option<Mat4> {
+    let d = m.det()
+    if !std.f64.is_finite(d) || std.f64.abs(d) < 1e-18 {
+        return .None
+    }
+    let a: [f64; 32] = [0.0f64; 32]
+    let r: u64 = 0
+    while r < 4u64 {
+        let c: u64 = 0
+        while c < 4u64 {
+            a[r * 8u64 + c] = m.m[r * 4u64 + c]
+            c = c + 1u64
+        }
+        a[r * 8u64 + 4u64 + r] = 1.0
+        r = r + 1u64
+    }
+    let col: u64 = 0
+    while col < 4u64 {
+        let pivot = col
+        let best = std.f64.abs(a[col * 8u64 + col])
+        let rr: u64 = col + 1u64
+        let r2 = rr
+        while r2 < 4u64 {
+            let av = std.f64.abs(a[r2 * 8u64 + col])
+            if av > best {
+                best = av
+                pivot = r2
+            }
+            r2 = r2 + 1u64
+        }
+        let dv = a[pivot * 8u64 + col]
+        if !std.f64.is_finite(dv) || std.f64.abs(dv) < 1e-18 {
+            return .None
+        }
+        if pivot != col {
+            let k: u64 = 0
+            while k < 8u64 {
+                let tmp = a[col * 8u64 + k]
+                a[col * 8u64 + k] = a[pivot * 8u64 + k]
+                a[pivot * 8u64 + k] = tmp
+                k = k + 1u64
+            }
+        }
+        let k: u64 = 0
+        while k < 8u64 {
+            a[col * 8u64 + k] = a[col * 8u64 + k] / dv
+            k = k + 1u64
+        }
+        let rr2: u64 = 0
+        while rr2 < 4u64 {
+            if rr2 != col {
+                let factor = a[rr2 * 8u64 + col]
+                if factor != 0.0 {
+                    let k2: u64 = 0
+                    while k2 < 8u64 {
+                        a[rr2 * 8u64 + k2] = a[rr2 * 8u64 + k2] - factor * a[col * 8u64 + k2]
+                        k2 = k2 + 1u64
+                    }
+                }
+            }
+            rr2 = rr2 + 1u64
+        }
+        col = col + 1u64
+    }
+    let out: [f64; 16] = [0.0f64; 16]
+    let r3: u64 = 0
+    while r3 < 4u64 {
+        let c3: u64 = 0
+        while c3 < 4u64 {
+            out[r3 * 4u64 + c3] = a[r3 * 8u64 + 4u64 + c3]
+            c3 = c3 + 1u64
+        }
+        r3 = r3 + 1u64
+    }
+    .Some(Mat4 { m: out })
+}
+
+pub fn Mat4.upper3(m: Mat4) -> Mat3 {
+    Mat3 {
+        m: [
+            m.m[0], m.m[1], m.m[2],
+            m.m[4], m.m[5], m.m[6],
+            m.m[8], m.m[9], m.m[10],
+        ],
+    }
+}
+
+pub fn Mat4.translation(m: Mat4) -> Vec3 {
+    Vec3.new(m.m[3], m.m[7], m.m[11])
+}
+
+pub fn Mat4.decompose(m: Mat4) -> (Vec3, Quat, Vec3) {
+    let t = m.translation()
+    let c0 = Vec3.new(m.m[0], m.m[4], m.m[8])
+    let c1 = Vec3.new(m.m[1], m.m[5], m.m[9])
+    let c2 = Vec3.new(m.m[2], m.m[6], m.m[10])
+    let s = Vec3.new(c0.len(), c1.len(), c2.len())
+    let det = c0.dot(c1.cross(c2))
+    let c0n = c0
+    let c1n = c1
+    if det < 0.0 {
+        s.x = -s.x
+        c0n = c0.scale(-1.0)
+    }
+    if s.x == 0.0 {
+        c0n = Vec3.new(1.0, 0.0, 0.0)
+    } else {
+        c0n = c0n.scale(1.0 / std.f64.abs(s.x))
+    }
+    if s.y == 0.0 {
+        c1n = Vec3.new(0.0, 1.0, 0.0)
+    } else {
+        c1n = c1n.scale(1.0 / s.y)
+    }
+    let c2n = if s.z == 0.0 {
+        c0n.cross(c1n)
+    } else {
+        c2.scale(1.0 / s.z)
+    }
+    let rot = Mat3.from_cols(c0n, c1n, c2n)
+    let q = Quat.from_mat3(rot)
+    (t, q, s)
+}
+
+pub fn Mat4.look_at_blender(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let fwd = target.sub(eye).norm_or(Vec3.new(0.0, 0.0, -1.0))
+    let upn = up.norm_or(Vec3.new(0.0, 1.0, 0.0))
+    let right = fwd.cross(upn)
+    if right.len_sq() < 1e-24 {
+        let alt = if std.f64.abs(fwd.y) > 0.9 {
+            Vec3.new(0.0, 0.0, 1.0)
+        } else {
+            Vec3.new(0.0, 1.0, 0.0)
+        }
+        right = fwd.cross(alt)
+    }
+    let rx = right.norm_or(Vec3.new(1.0, 0.0, 0.0))
+    let z = fwd.scale(-1.0)
+    let y = z.cross(rx).norm_or(Vec3.new(0.0, 1.0, 0.0))
+    Mat4 {
+        m: [
+            rx.x, y.x, z.x, eye.x,
+            rx.y, y.y, z.y, eye.y,
+            rx.z, y.z, z.z, eye.z,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+pub fn Mat4.is_finite(m: Mat4) -> bool {
+    let i: u64 = 0
+    while i < 16u64 {
+        if !std.f64.is_finite(m.m[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Affines ([f32; 12] row-major 3x4)
+// ---------------------------------------------------------------------------
+
+pub const IDENTITY_AFFINE: [f32; 12] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 1.0f32, 0.0f32,
+]
+
+pub fn affine_mul(a: [f32; 12], b: [f32; 12]) -> [f32; 12] {
+    let out: [f32; 12] = [0.0f32; 12]
+    let r: u64 = 0
+    while r < 3u64 {
+        let c: u64 = 0
+        while c < 4u64 {
+            let sum = a[r * 4u64].to_f64() * b[c].to_f64() +
+                a[r * 4u64 + 1u64].to_f64() * b[4u64 + c].to_f64() +
+                a[r * 4u64 + 2u64].to_f64() * b[8u64 + c].to_f64() +
+                if c == 3u64 { a[r * 4u64 + 3u64].to_f64() } else { 0.0 }
+            out[r * 4u64 + c] = sum.to_f32()
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    out
+}
+
+pub fn affine_transform_point_f32(a: [f32; 12], p: [f32; 3]) -> [f32; 3] {
+    let x = a[0].to_f64() * p[0].to_f64() + a[1].to_f64() * p[1].to_f64() + a[2].to_f64() * p[2].to_f64() + a[3].to_f64()
+    let y = a[4].to_f64() * p[0].to_f64() + a[5].to_f64() * p[1].to_f64() + a[6].to_f64() * p[2].to_f64() + a[7].to_f64()
+    let z = a[8].to_f64() * p[0].to_f64() + a[9].to_f64() * p[1].to_f64() + a[10].to_f64() * p[2].to_f64() + a[11].to_f64()
+    [x.to_f32(), y.to_f32(), z.to_f32()]
+}
+
+pub fn affine_transform_vec_f32(a: [f32; 12], v: [f32; 3]) -> [f32; 3] {
+    let x = a[0].to_f64() * v[0].to_f64() + a[1].to_f64() * v[1].to_f64() + a[2].to_f64() * v[2].to_f64()
+    let y = a[4].to_f64() * v[0].to_f64() + a[5].to_f64() * v[1].to_f64() + a[6].to_f64() * v[2].to_f64()
+    let z = a[8].to_f64() * v[0].to_f64() + a[9].to_f64() * v[1].to_f64() + a[10].to_f64() * v[2].to_f64()
+    [x.to_f32(), y.to_f32(), z.to_f32()]
+}
+
+pub fn affine_inv(a: [f32; 12]) -> Option<[f32; 12]> {
+    let m = Mat4.from_affine(a)
+    match m.inv() {
+        .Some(im) => .Some(im.to_affine()),
+        .None => .None,
+    }
+}
+
+pub fn affine_from_trs(t: Vec3, r: Quat, s: Vec3) -> [f32; 12] {
+    Mat4.from_trs(t, r, s).to_affine()
+}
+
+pub fn y_up_to_z_up() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, -1.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+pub fn z_up_to_y_up() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, -1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+pub fn axis_conversion(src_fwd: str, src_up: str, dst_fwd: str, dst_up: str) -> Result<Mat3, str> {
+    let sf = match math_axis_vec(src_fwd) {
+        .Some(v) => v,
+        .None => return .Err("axis_conversion: invalid source forward axis"),
+    }
+    let su = match math_axis_vec(src_up) {
+        .Some(v) => v,
+        .None => return .Err("axis_conversion: invalid source up axis"),
+    }
+    let df = match math_axis_vec(dst_fwd) {
+        .Some(v) => v,
+        .None => return .Err("axis_conversion: invalid destination forward axis"),
+    }
+    let du = match math_axis_vec(dst_up) {
+        .Some(v) => v,
+        .None => return .Err("axis_conversion: invalid destination up axis"),
+    }
+    let rs = sf.cross(su)
+    let rd = df.cross(du)
+    if rs.len_sq() < 0.5 || rd.len_sq() < 0.5 {
+        return .Err("axis_conversion: forward and up axes must be orthogonal")
+    }
+    let bs = Mat3.from_cols(rs, sf, su)
+    let bd = Mat3.from_cols(rd, df, du)
+    .Ok(bd.mul(bs.transpose()))
+}
+
+pub fn continuous_euler(prev: Vec3, cur: Vec3) -> Vec3 {
+    if !prev.is_finite() || !cur.is_finite() {
+        return cur
+    }
+    Vec3.new(
+        math_unwrap_angle(prev.x, cur.x),
+        math_unwrap_angle(prev.y, cur.y),
+        math_unwrap_angle(prev.z, cur.z),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Aabb
+// ---------------------------------------------------------------------------
+
+pub fn Aabb.empty() -> Aabb {
+    Aabb {
+        min: Vec3.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY),
+        max: Vec3.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY),
+    }
+}
+
+pub fn Aabb.from_point(p: Vec3) -> Aabb {
+    Aabb { min: p, max: p }
+}
+
+pub fn Aabb.from_points(pts: [Vec3]) -> Aabb {
+    let b = Aabb.empty()
+    let i: u64 = 0
+    while i < pts.len() {
+        b = b.expand(pts[i])
+        i = i + 1u64
+    }
+    b
+}
+
+pub fn Aabb.from_f32_points(pts: [[f32; 3]]) -> Aabb {
+    let b = Aabb.empty()
+    let i: u64 = 0
+    while i < pts.len() {
+        let p = pts[i]
+        b = b.expand(Vec3.from_f32(p))
+        i = i + 1u64
+    }
+    b
+}
+
+pub fn Aabb.expand(a: Aabb, p: Vec3) -> Aabb {
+    if a.is_empty() {
+        return Aabb.from_point(p)
+    }
+    Aabb { min: a.min.min(p), max: a.max.max(p) }
+}
+
+pub fn Aabb.merge(a: Aabb, b: Aabb) -> Aabb {
+    if a.is_empty() {
+        return b
+    }
+    if b.is_empty() {
+        return a
+    }
+    Aabb { min: a.min.min(b.min), max: a.max.max(b.max) }
+}
+
+pub fn Aabb.pad(a: Aabb, amount: f64) -> Aabb {
+    if a.is_empty() {
+        return a
+    }
+    let e = Vec3.new(amount, amount, amount)
+    Aabb { min: a.min.sub(e), max: a.max.add(e) }
+}
+
+pub fn Aabb.is_empty(a: Aabb) -> bool {
+    a.min.x > a.max.x || a.min.y > a.max.y || a.min.z > a.max.z
+}
+
+pub fn Aabb.center(a: Aabb) -> Vec3 {
+    if a.is_empty() {
+        return Vec3.zero()
+    }
+    a.min.add(a.max).scale(0.5)
+}
+
+pub fn Aabb.size(a: Aabb) -> Vec3 {
+    if a.is_empty() {
+        return Vec3.zero()
+    }
+    a.max.sub(a.min)
+}
+
+pub fn Aabb.extent(a: Aabb) -> f64 {
+    let s = a.size()
+    return std.f64.max(s.x, std.f64.max(s.y, s.z))
+}
+
+pub fn Aabb.diagonal(a: Aabb) -> f64 {
+    a.size().len()
+}
+
+pub fn Aabb.surface_area(a: Aabb) -> f64 {
+    if a.is_empty() {
+        return 0.0
+    }
+    let s = a.size()
+    2.0 * (s.x * s.y + s.y * s.z + s.z * s.x)
+}
+
+pub fn Aabb.volume(a: Aabb) -> f64 {
+    if a.is_empty() {
+        return 0.0
+    }
+    let s = a.size()
+    s.x * s.y * s.z
+}
+
+pub fn Aabb.longest_axis(a: Aabb) -> u64 {
+    let s = a.size()
+    if s.x >= s.y && s.x >= s.z {
+        return 0u64
+    }
+    if s.y >= s.z {
+        return 1u64
+    }
+    2u64
+}
+
+pub fn Aabb.contains(a: Aabb, p: Vec3) -> bool {
+    if a.is_empty() {
+        return false
+    }
+    p.x >= a.min.x && p.x <= a.max.x && p.y >= a.min.y && p.y <= a.max.y && p.z >= a.min.z && p.z <= a.max.z
+}
+
+pub fn Aabb.overlaps(a: Aabb, b: Aabb) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    a.min.x <= b.max.x && a.max.x >= b.min.x && a.min.y <= b.max.y && a.max.y >= b.min.y && a.min.z <= b.max.z && a.max.z >= b.min.z
+}
+
+pub fn Aabb.dist_sq_point(a: Aabb, p: Vec3) -> f64 {
+    if a.is_empty() {
+        return std.f64.INFINITY
+    }
+    let dx = std.f64.max(std.f64.max(a.min.x - p.x, p.x - a.max.x), 0.0)
+    let dy = std.f64.max(std.f64.max(a.min.y - p.y, p.y - a.max.y), 0.0)
+    let dz = std.f64.max(std.f64.max(a.min.z - p.z, p.z - a.max.z), 0.0)
+    dx * dx + dy * dy + dz * dz
+}
+
+pub fn Aabb.dist_sq_aabb(a: Aabb, b: Aabb) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return std.f64.INFINITY
+    }
+    let dx = std.f64.max(std.f64.max(b.min.x - a.max.x, a.min.x - b.max.x), 0.0)
+    let dy = std.f64.max(std.f64.max(b.min.y - a.max.y, a.min.y - b.max.y), 0.0)
+    let dz = std.f64.max(std.f64.max(b.min.z - a.max.z, a.min.z - b.max.z), 0.0)
+    dx * dx + dy * dy + dz * dz
+}
+
+pub fn Aabb.corners(a: Aabb) -> [Vec3; 8] {
+    let out: [Vec3; 8] = [
+        Vec3.zero(), Vec3.zero(), Vec3.zero(), Vec3.zero(),
+        Vec3.zero(), Vec3.zero(), Vec3.zero(), Vec3.zero(),
+    ]
+    let i: u64 = 0
+    while i < 8u64 {
+        let x = if (i & 4u64) != 0u64 { a.max.x } else { a.min.x }
+        let y = if (i & 2u64) != 0u64 { a.max.y } else { a.min.y }
+        let z = if (i & 1u64) != 0u64 { a.max.z } else { a.min.z }
+        out[i] = Vec3.new(x, y, z)
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn Aabb.transform(a: Aabb, m: Mat4) -> Aabb {
+    if a.is_empty() {
+        return Aabb.empty()
+    }
+    let cs = a.corners()
+    let out = Aabb.empty()
+    let i: u64 = 0
+    while i < 8u64 {
+        out = out.expand(m.transform_point(cs[i]))
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn Aabb.ray_intersect(a: Aabb, origin: Vec3, inv_dir: Vec3, t_min: f64, t_max: f64) -> Option<(f64, f64)> {
+    if a.is_empty() {
+        return .None
+    }
+    let t0 = t_min
+    let t1 = t_max
+    if inv_dir.x == 0.0 || !std.f64.is_finite(inv_dir.x) {
+        if origin.x < a.min.x || origin.x > a.max.x {
+            return .None
+        }
+    } else {
+        let p = (a.min.x - origin.x) * inv_dir.x
+        let q = (a.max.x - origin.x) * inv_dir.x
+        let lo = std.f64.min(p, q)
+        let hi = std.f64.max(p, q)
+        if lo > t0 { t0 = lo }
+        if hi < t1 { t1 = hi }
+        if t0 > t1 {
+            return .None
+        }
+    }
+    if inv_dir.y == 0.0 || !std.f64.is_finite(inv_dir.y) {
+        if origin.y < a.min.y || origin.y > a.max.y {
+            return .None
+        }
+    } else {
+        let p = (a.min.y - origin.y) * inv_dir.y
+        let q = (a.max.y - origin.y) * inv_dir.y
+        let lo = std.f64.min(p, q)
+        let hi = std.f64.max(p, q)
+        if lo > t0 { t0 = lo }
+        if hi < t1 { t1 = hi }
+        if t0 > t1 {
+            return .None
+        }
+    }
+    if inv_dir.z == 0.0 || !std.f64.is_finite(inv_dir.z) {
+        if origin.z < a.min.z || origin.z > a.max.z {
+            return .None
+        }
+    } else {
+        let p = (a.min.z - origin.z) * inv_dir.z
+        let q = (a.max.z - origin.z) * inv_dir.z
+        let lo = std.f64.min(p, q)
+        let hi = std.f64.max(p, q)
+        if lo > t0 { t0 = lo }
+        if hi < t1 { t1 = hi }
+        if t0 > t1 {
+            return .None
+        }
+    }
+    if t0 > t1 {
+        return .None
+    }
+    .Some((t0, t1))
+}
+
+// ---------------------------------------------------------------------------
+// Private math helpers
+// ---------------------------------------------------------------------------
+
+priv fn math_unwrap_angle(prev: f64, cur: f64) -> f64 {
+    let d = cur - prev
+    if d > std.f64.PI {
+        return cur - std.f64.TAU * std.f64.ceil((d - std.f64.PI) / std.f64.TAU)
+    }
+    if d < -std.f64.PI {
+        return cur + std.f64.TAU * std.f64.ceil((-d - std.f64.PI) / std.f64.TAU)
+    }
+    cur
+}
+
+priv fn math_euler_axis_code(order: str, pos: u64) -> u64 {
+    if order == "XZY" {
+        if pos == 0u64 { return 0u64 }
+        if pos == 1u64 { return 2u64 }
+        return 1u64
+    }
+    if order == "YXZ" {
+        if pos == 0u64 { return 1u64 }
+        if pos == 1u64 { return 0u64 }
+        return 2u64
+    }
+    if order == "YZX" {
+        if pos == 0u64 { return 1u64 }
+        if pos == 1u64 { return 2u64 }
+        return 0u64
+    }
+    if order == "ZXY" {
+        if pos == 0u64 { return 2u64 }
+        if pos == 1u64 { return 0u64 }
+        return 1u64
+    }
+    if order == "ZYX" {
+        if pos == 0u64 { return 2u64 }
+        if pos == 1u64 { return 1u64 }
+        return 0u64
+    }
+    if pos == 0u64 { return 0u64 }
+    if pos == 1u64 { return 1u64 }
+    2u64
+}
+
+priv fn math_rot_axis(axis: u64, angle: f64) -> Mat3 {
+    let s = std.f64.sin(angle)
+    let c = std.f64.cos(angle)
+    if axis == 0u64 {
+        return Mat3 { m: [1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c] }
+    }
+    if axis == 1u64 {
+        return Mat3 { m: [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c] }
+    }
+    Mat3 { m: [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0] }
+}
+
+priv fn math_axis_vec(name: str) -> Option<Vec3> {
+    if name == "X" { return .Some(Vec3.new(1.0, 0.0, 0.0)) }
+    if name == "Y" { return .Some(Vec3.new(0.0, 1.0, 0.0)) }
+    if name == "Z" { return .Some(Vec3.new(0.0, 0.0, 1.0)) }
+    if name == "-X" { return .Some(Vec3.new(-1.0, 0.0, 0.0)) }
+    if name == "-Y" { return .Some(Vec3.new(0.0, -1.0, 0.0)) }
+    if name == "-Z" { return .Some(Vec3.new(0.0, 0.0, -1.0)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Triangle and geometry primitives
+// ---------------------------------------------------------------------------
+
+pub fn tri_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let n = b.sub(a).cross(c.sub(a))
+    let l = n.len()
+    if l > 0.0 && std.f64.is_finite(l) {
+        n.scale(1.0 / l)
+    } else {
+        Vec3.zero()
+    }
+}
+
+pub fn tri_area(a: Vec3, b: Vec3, c: Vec3) -> f64 {
+    0.5 * b.sub(a).cross(c.sub(a)).len()
+}
+
+pub fn tri_signed_vol6(a: Vec3, b: Vec3, c: Vec3, origin: Vec3) -> f64 {
+    let ar = a.sub(origin)
+    let br = b.sub(origin)
+    let cr = c.sub(origin)
+    ar.dot(br.cross(cr))
+}
+
+pub fn ray_tri(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3, t_min: f64, t_max: f64) -> Option<(f64, f64, f64)> {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let pvec = dir.cross(e2)
+    let det = e1.dot(pvec)
+    let scale = e1.len() * e2.len() * dir.len()
+    if !std.f64.is_finite(det) || scale <= 0.0 || std.f64.abs(det) < 1e-12 * scale {
+        return .None
+    }
+    let inv_det = 1.0 / det
+    let tvec = origin.sub(a)
+    let u = tvec.dot(pvec) * inv_det
+    if u < -1e-12 || u > 1.0 + 1e-12 {
+        return .None
+    }
+    let qvec = tvec.cross(e1)
+    let v = dir.dot(qvec) * inv_det
+    if v < -1e-12 || u + v > 1.0 + 1e-12 {
+        return .None
+    }
+    let t = e2.dot(qvec) * inv_det
+    if t < t_min || t > t_max || !std.f64.is_finite(t) {
+        return .None
+    }
+    .Some((t, u, v))
+}
+
+pub fn closest_point_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f64, f64, f64) {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, 1.0, 0.0, 0.0)
+    }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, 0.0, 1.0, 0.0)
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let den = d1 - d3
+        if den <= 0.0 {
+            return (a, 1.0, 0.0, 0.0)
+        }
+        let v = d1 / den
+        return (a.add(ab.scale(v)), 1.0 - v, v, 0.0)
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, 0.0, 0.0, 1.0)
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let den = d2 - d6
+        if den <= 0.0 {
+            return (a, 1.0, 0.0, 0.0)
+        }
+        let w = d2 / den
+        return (a.add(ac.scale(w)), 1.0 - w, 0.0, w)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let den = (d4 - d3) + (d5 - d6)
+        if den <= 0.0 {
+            return (b, 0.0, 1.0, 0.0)
+        }
+        let w = (d4 - d3) / den
+        return (b.add(c.sub(b).scale(w)), 0.0, 1.0 - w, w)
+    }
+    let denom = va + vb + vc
+    if denom <= 0.0 || !std.f64.is_finite(denom) {
+        return (a, 1.0, 0.0, 0.0)
+    }
+    let inv = 1.0 / denom
+    let v = vb * inv
+    let w = vc * inv
+    let u = 1.0 - v - w
+    let q = a.add(ab.scale(v)).add(ac.scale(w))
+    (q, u, v, w)
+}
+
+pub fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> (Vec3, f64) {
+    let ab = b.sub(a)
+    let den = ab.len_sq()
+    if den <= 0.0 || !std.f64.is_finite(den) {
+        return (a, 0.0)
+    }
+    let t = clamp_f64(p.sub(a).dot(ab) / den, 0.0, 1.0)
+    (a.add(ab.scale(t)), t)
+}
+
+pub fn segment_segment_dist_sq(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (f64, Vec3, Vec3) {
+    let d1 = q1.sub(p1)
+    let d2 = q2.sub(p2)
+    let r = p1.sub(p2)
+    let a = d1.len_sq()
+    let e = d2.len_sq()
+    let f = d2.dot(r)
+    let s: f64 = 0.0
+    let t: f64 = 0.0
+    if a <= 1e-24 && e <= 1e-24 {
+        s = 0.0
+        t = 0.0
+    } else if a <= 1e-24 {
+        t = clamp_f64(f / e, 0.0, 1.0)
+    } else {
+        let c = d1.dot(r)
+        if e <= 1e-24 {
+            s = clamp_f64(-c / a, 0.0, 1.0)
+        } else {
+            let b = d1.dot(d2)
+            let denom = a * e - b * b
+            if std.f64.abs(denom) > 1e-30 {
+                s = clamp_f64((b * f - c * e) / denom, 0.0, 1.0)
+            } else {
+                s = 0.0
+            }
+            t = (b * s + f) / e
+            if t < 0.0 {
+                t = 0.0
+                s = clamp_f64(-c / a, 0.0, 1.0)
+            } else if t > 1.0 {
+                t = 1.0
+                s = clamp_f64((b - c) / a, 0.0, 1.0)
+            }
+        }
+    }
+    let c1 = p1.add(d1.scale(s))
+    let c2 = p2.add(d2.scale(t))
+    (c1.sub(c2).len_sq(), c1, c2)
+}
+
+priv fn math_tri_span(a: Vec3, b: Vec3, c: Vec3) -> f64 {
+    let m = std.f64.max(
+        std.f64.max(std.f64.max(std.f64.abs(a.x), std.f64.abs(a.y)), std.f64.abs(a.z)),
+        std.f64.max(
+            std.f64.max(std.f64.max(std.f64.abs(b.x), std.f64.abs(b.y)), std.f64.abs(b.z)),
+            std.f64.max(std.f64.max(std.f64.abs(c.x), std.f64.abs(c.y)), std.f64.abs(c.z)),
+        ),
+    )
+    std.f64.max(1.0, m)
+}
+
+priv fn math_point_in_tri_3d(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> bool {
+    let q = closest_point_on_tri(p, a, b, c).0
+    let tol = 1e-10 * math_tri_span(a, b, c)
+    p.dist_sq(q) <= tol * tol
+}
+
+priv fn math_drop_axis(p: Vec3, axis: u64) -> Vec2 {
+    if axis == 0u64 {
+        return Vec2.new(p.y, p.z)
+    }
+    if axis == 1u64 {
+        return Vec2.new(p.z, p.x)
+    }
+    Vec2.new(p.x, p.y)
+}
+
+priv fn math_point_in_tri_2d_eps(p: Vec2, a: Vec2, b: Vec2, c: Vec2, eps: f64) -> bool {
+    let c1 = b.sub(a).cross(p.sub(a))
+    let c2 = c.sub(b).cross(p.sub(b))
+    let c3 = a.sub(c).cross(p.sub(c))
+    return (c1 >= -eps && c2 >= -eps && c3 >= -eps) || (c1 <= eps && c2 <= eps && c3 <= eps)
+}
+
+pub fn point_in_poly_2d(p: Vec2, ring: [Vec2]) -> bool {
+    let n = ring.len()
+    if n < 3u64 {
+        return false
+    }
+    let eps = 1e-12
+    let i: u64 = 0
+    while i < n {
+        let j = (i + 1u64) % n
+        let a = ring[i]
+        let b = ring[j]
+        let ab = b.sub(a)
+        let ap = p.sub(a)
+        let l2 = ab.len_sq()
+        if l2 > 1e-24 {
+            let t = clamp_f64(ap.dot(ab) / l2, 0.0, 1.0)
+            let q = a.add(ab.scale(t))
+            if p.dist_sq(q) <= eps * eps {
+                return true
+            }
+        } else if p.dist_sq(a) <= eps * eps {
+            return true
+        }
+        i = i + 1u64
+    }
+    let inside = false
+    let k: u64 = 0
+    while k < n {
+        let j = (k + 1u64) % n
+        let a = ring[k]
+        let b = ring[j]
+        if (a.y > p.y) != (b.y > p.y) {
+            let xint = a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y)
+            if p.x < xint {
+                inside = !inside
+            }
+        }
+        k = k + 1u64
+    }
+    inside
+}
+
+priv fn math_seg_tri_2d_t(p: Vec2, q: Vec2, a: Vec2, b: Vec2, c: Vec2) -> Option<f64> {
+    let eps = 1e-12
+    if math_point_in_tri_2d_eps(p, a, b, c, eps) {
+        return .Some(0.0)
+    }
+    if math_point_in_tri_2d_eps(q, a, b, c, eps) {
+        return .Some(1.0)
+    }
+    let r = q.sub(p)
+    let rlen = r.len_sq()
+    let edges: [Vec2; 3] = [a, b, c]
+    let i: u64 = 0
+    while i < 3u64 {
+        let e1 = edges[i]
+        let e2 = edges[(i + 1u64) % 3u64]
+        let s = e2.sub(e1)
+        let qp = e1.sub(p)
+        let den = r.cross(s)
+        if std.f64.abs(den) > 1e-14 {
+            let t = qp.cross(s) / den
+            let u = qp.cross(r) / den
+            if t >= -eps && t <= 1.0 + eps && u >= -eps && u <= 1.0 + eps {
+                return .Some(clamp_f64(t, 0.0, 1.0))
+            }
+        } else if std.f64.abs(qp.cross(r)) <= eps && rlen > 1e-24 {
+            let t1 = e1.sub(p).dot(r) / rlen
+            let t2 = e2.sub(p).dot(r) / rlen
+            let lo = std.f64.min(t1, t2)
+            let hi = std.f64.max(t1, t2)
+            if hi >= 0.0 && lo <= 1.0 {
+                return .Some(clamp_f64(lo, 0.0, 1.0))
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn math_seg_tri_hit(p: Vec3, q: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<Vec3> {
+    let n = tri_normal(a, b, c)
+    if n.len_sq() == 0.0 {
+        return .None
+    }
+    let eps = 1e-12 * math_tri_span(a, b, c)
+    let dp = p.sub(a).dot(n)
+    let dq = q.sub(a).dot(n)
+    if std.f64.abs(dp) <= eps && std.f64.abs(dq) <= eps {
+        let da = math_dominant_axis(n)
+        let p2 = math_drop_axis(p, da)
+        let q2 = math_drop_axis(q, da)
+        let a2 = math_drop_axis(a, da)
+        let b2 = math_drop_axis(b, da)
+        let c2 = math_drop_axis(c, da)
+        match math_seg_tri_2d_t(p2, q2, a2, b2, c2) {
+            .Some(t) => return .Some(p.add(q.sub(p).scale(t))),
+            .None => return .None,
+        }
+    }
+    if dp > eps && dq > eps {
+        return .None
+    }
+    if dp < -eps && dq < -eps {
+        return .None
+    }
+    if std.f64.abs(dp) <= eps {
+        if math_point_in_tri_3d(p, a, b, c) {
+            return .Some(p)
+        }
+        return .None
+    }
+    if std.f64.abs(dq) <= eps {
+        if math_point_in_tri_3d(q, a, b, c) {
+            return .Some(q)
+        }
+        return .None
+    }
+    let t = dp / (dp - dq)
+    let x = p.add(q.sub(p).scale(t))
+    if math_point_in_tri_3d(x, a, b, c) {
+        return .Some(x)
+    }
+    .None
+}
+
+priv fn math_sat_2d_axis(axis: Vec2, ta: [Vec2; 3], tb: [Vec2; 3]) -> bool {
+    let p0 = ta[0].dot(axis)
+    let p1 = ta[1].dot(axis)
+    let p2 = ta[2].dot(axis)
+    let amin = std.f64.min(p0, std.f64.min(p1, p2))
+    let amax = std.f64.max(p0, std.f64.max(p1, p2))
+    let q0 = tb[0].dot(axis)
+    let q1 = tb[1].dot(axis)
+    let q2 = tb[2].dot(axis)
+    let bmin = std.f64.min(q0, std.f64.min(q1, q2))
+    let bmax = std.f64.max(q0, std.f64.max(q1, q2))
+    let eps = 1e-12
+    return amax < bmin - eps || bmax < amin - eps
+}
+
+priv fn math_coplanar_tri_overlap(a0: Vec3, a1: Vec3, a2: Vec3, b0: Vec3, b1: Vec3, b2: Vec3, n: Vec3) -> bool {
+    let ax = math_dominant_axis(n)
+    let ta: [Vec2; 3] = [math_drop_axis(a0, ax), math_drop_axis(a1, ax), math_drop_axis(a2, ax)]
+    let tb: [Vec2; 3] = [math_drop_axis(b0, ax), math_drop_axis(b1, ax), math_drop_axis(b2, ax)]
+    let i: u64 = 0
+    while i < 3u64 {
+        let ea = ta[(i + 1u64) % 3u64].sub(ta[i])
+        let axis_a = Vec2.new(-ea.y, ea.x)
+        if math_sat_2d_axis(axis_a, ta, tb) {
+            return false
+        }
+        let eb = tb[(i + 1u64) % 3u64].sub(tb[i])
+        let axis_b = Vec2.new(-eb.y, eb.x)
+        if math_sat_2d_axis(axis_b, ta, tb) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn tri_tri_intersect(a0: Vec3, a1: Vec3, a2: Vec3, b0: Vec3, b1: Vec3, b2: Vec3) -> bool {
+    let n1 = tri_normal(a0, a1, a2)
+    let n2 = tri_normal(b0, b1, b2)
+    if n1.len_sq() == 0.0 || n2.len_sq() == 0.0 {
+        if math_point_in_tri_3d(a0, b0, b1, b2) || math_point_in_tri_3d(a1, b0, b1, b2) || math_point_in_tri_3d(a2, b0, b1, b2) {
+            return true
+        }
+        if math_point_in_tri_3d(b0, a0, a1, a2) || math_point_in_tri_3d(b1, a0, a1, a2) || math_point_in_tri_3d(b2, a0, a1, a2) {
+            return true
+        }
+        return false
+    }
+    let parallel = std.f64.abs(n1.dot(n2)) > 1.0 - 1e-9
+    if parallel {
+        let d = b0.sub(a0).dot(n1)
+        let eps = 1e-10 * math_tri_span(b0, b1, b2)
+        if std.f64.abs(d) <= eps {
+            return math_coplanar_tri_overlap(a0, a1, a2, b0, b1, b2, n1)
+        }
+        return false
+    }
+    if math_seg_tri_hit(a0, a1, b0, b1, b2) is .Some(_) { return true }
+    if math_seg_tri_hit(a1, a2, b0, b1, b2) is .Some(_) { return true }
+    if math_seg_tri_hit(a2, a0, b0, b1, b2) is .Some(_) { return true }
+    if math_seg_tri_hit(b0, b1, a0, a1, a2) is .Some(_) { return true }
+    if math_seg_tri_hit(b1, b2, a0, a1, a2) is .Some(_) { return true }
+    if math_seg_tri_hit(b2, b0, a0, a1, a2) is .Some(_) { return true }
+    false
+}
+
+pub fn tri_tri_dist_sq(a0: Vec3, a1: Vec3, a2: Vec3, b0: Vec3, b1: Vec3, b2: Vec3) -> (f64, Vec3, Vec3) {
+    if tri_tri_intersect(a0, a1, a2, b0, b1, b2) {
+        let hit_a = math_seg_tri_hit(a0, a1, b0, b1, b2)
+        if hit_a is .Some(x) { return (0.0, x, x) }
+        let hit_a2 = math_seg_tri_hit(a1, a2, b0, b1, b2)
+        if hit_a2 is .Some(x) { return (0.0, x, x) }
+        let hit_a3 = math_seg_tri_hit(a2, a0, b0, b1, b2)
+        if hit_a3 is .Some(x) { return (0.0, x, x) }
+        let hit_b = math_seg_tri_hit(b0, b1, a0, a1, a2)
+        if hit_b is .Some(x) { return (0.0, x, x) }
+        let hit_b2 = math_seg_tri_hit(b1, b2, a0, a1, a2)
+        if hit_b2 is .Some(x) { return (0.0, x, x) }
+        let hit_b3 = math_seg_tri_hit(b2, b0, a0, a1, a2)
+        if hit_b3 is .Some(x) { return (0.0, x, x) }
+        let avs0: [Vec3; 3] = [a0, a1, a2]
+        let bvs0: [Vec3; 3] = [b0, b1, b2]
+        let wi: u64 = 0
+        while wi < 3u64 {
+            if math_point_in_tri_3d(avs0[wi], b0, b1, b2) {
+                return (0.0, avs0[wi], avs0[wi])
+            }
+            if math_point_in_tri_3d(bvs0[wi], a0, a1, a2) {
+                return (0.0, bvs0[wi], bvs0[wi])
+            }
+            wi = wi + 1u64
+        }
+        return (0.0, a0, a0)
+    }
+    let best_d = std.f64.INFINITY
+    let best_p = a0
+    let best_q = b0
+    let avs: [Vec3; 3] = [a0, a1, a2]
+    let bvs: [Vec3; 3] = [b0, b1, b2]
+    let i: u64 = 0
+    while i < 3u64 {
+        let q = closest_point_on_tri(avs[i], b0, b1, b2).0
+        let d = avs[i].dist_sq(q)
+        if d < best_d {
+            best_d = d
+            best_p = avs[i]
+            best_q = q
+        }
+        let q2 = closest_point_on_tri(bvs[i], a0, a1, a2).0
+        let d2 = bvs[i].dist_sq(q2)
+        if d2 < best_d {
+            best_d = d2
+            best_p = q2
+            best_q = bvs[i]
+        }
+        let j: u64 = 0
+        while j < 3u64 {
+            let pa = avs[i]
+            let qa = avs[(i + 1u64) % 3u64]
+            let pb = bvs[j]
+            let qb = bvs[(j + 1u64) % 3u64]
+            let res = segment_segment_dist_sq(pa, qa, pb, qb)
+            if res.0 < best_d {
+                best_d = res.0
+                best_p = res.1
+                best_q = res.2
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    (best_d, best_p, best_q)
+}
+
+pub fn tri_plane_clip(a: Vec3, b: Vec3, c: Vec3, plane_o: Vec3, plane_n: Vec3) -> Option<(Vec3, Vec3)> {
+    let n = plane_n.norm_or(Vec3.zero())
+    if n.len_sq() == 0.0 {
+        return .None
+    }
+    let d0 = a.sub(plane_o).dot(n)
+    let d1 = b.sub(plane_o).dot(n)
+    let d2 = c.sub(plane_o).dot(n)
+    let span = math_tri_span(a, b, c)
+    let eps = 1e-12 * span
+    if std.f64.abs(d0) <= eps && std.f64.abs(d1) <= eps && std.f64.abs(d2) <= eps {
+        return .None
+    }
+    let pts = Vec.new<Vec3>()
+    if std.f64.abs(d0) <= eps { pts.push(a) }
+    if std.f64.abs(d1) <= eps { pts.push(b) }
+    if std.f64.abs(d2) <= eps { pts.push(c) }
+    if d0 > eps && d1 < -eps || d0 < -eps && d1 > eps {
+        let t = d0 / (d0 - d1)
+        pts.push(a.add(b.sub(a).scale(t)))
+    }
+    if d1 > eps && d2 < -eps || d1 < -eps && d2 > eps {
+        let t = d1 / (d1 - d2)
+        pts.push(b.add(c.sub(b).scale(t)))
+    }
+    if d2 > eps && d0 < -eps || d2 < -eps && d0 > eps {
+        let t = d2 / (d2 - d0)
+        pts.push(c.add(a.sub(c).scale(t)))
+    }
+    let uniq = Vec.new<Vec3>()
+    let pi: u64 = 0
+    while pi < pts.len() {
+        let p = pts[pi]
+        let dup = false
+        let ui: u64 = 0
+        while ui < uniq.len() {
+            if p.dist_sq(uniq[ui]) <= eps * eps {
+                dup = true
+            }
+            ui = ui + 1u64
+        }
+        if !dup {
+            uniq.push(p)
+        }
+        pi = pi + 1u64
+    }
+    if uniq.len() < 2u64 {
+        return .None
+    }
+    .Some((uniq[0], uniq[1]))
+}
+
+pub fn triangulate_ring_2d(ring: [Vec2]) -> Vec<[u32; 3]> {
+    let out = Vec.new<[u32; 3]>()
+    let n = ring.len()
+    if n < 3u64 {
+        return out
+    }
+    if n == 3u64 {
+        out.push([0u32, 1u32, 2u32])
+        return out
+    }
+    let area2 = 0.0
+    let ai: u64 = 0
+    while ai < n {
+        let p = ring[ai]
+        let q = ring[(ai + 1u64) % n]
+        area2 = area2 + (p.x * q.y - p.y * q.x)
+        ai = ai + 1u64
+    }
+    if !std.f64.is_finite(area2) || area2 == 0.0 {
+        let fi: u64 = 1
+        while fi + 1u64 < n {
+            out.push([0u32, fi.to_u32(), (fi + 1u64).to_u32()])
+            fi = fi + 1u64
+        }
+        return out
+    }
+    let flip = area2 < 0.0
+    let active = Vec.with_capacity<u32>(n)
+    let k: u64 = 0
+    while k < n {
+        if flip {
+            active.push((n - 1u64 - k).to_u32())
+        } else {
+            active.push(k.to_u32())
+        }
+        k = k + 1u64
+    }
+    let fallback = false
+    let eps = 1e-12
+    while active.len() > 3u64 && !fallback {
+        let m = active.len()
+        let ear_pos = 0xffffffffffffffffu64
+        let pos: u64 = 0
+        while pos < m && ear_pos == 0xffffffffffffffffu64 {
+            let prev = (pos + m - 1u64) % m
+            let next = (pos + 1u64) % m
+            let a = ring[active[prev].to_u64()]
+            let b = ring[active[pos].to_u64()]
+            let c = ring[active[next].to_u64()]
+            let cr = b.sub(a).cross(c.sub(a))
+            if cr > 0.0 {
+                let blocked = false
+                let j: u64 = 0
+                while j < m && !blocked {
+                    if j != prev && j != pos && j != next {
+                        let p = ring[active[j].to_u64()]
+                        if math_point_in_tri_2d_eps(p, a, b, c, eps) {
+                            blocked = true
+                        }
+                    }
+                    j = j + 1u64
+                }
+                if !blocked {
+                    ear_pos = pos
+                }
+            }
+            pos = pos + 1u64
+        }
+        if ear_pos != 0xffffffffffffffffu64 {
+            let prev = (ear_pos + m - 1u64) % m
+            let next = (ear_pos + 1u64) % m
+            if flip {
+                out.push([active[prev], active[next], active[ear_pos]])
+            } else {
+                out.push([active[prev], active[ear_pos], active[next]])
+            }
+            let na = Vec.with_capacity<u32>(m - 1u64)
+            let q: u64 = 0
+            while q < m {
+                if q != ear_pos {
+                    na.push(active[q])
+                }
+                q = q + 1u64
+            }
+            active = na
+        } else {
+            let flat_pos = 0xffffffffffffffffu64
+            let p2: u64 = 0
+            while p2 < m && flat_pos == 0xffffffffffffffffu64 {
+                let prev = (p2 + m - 1u64) % m
+                let next = (p2 + 1u64) % m
+                let a = ring[active[prev].to_u64()]
+                let b = ring[active[p2].to_u64()]
+                let c = ring[active[next].to_u64()]
+                let cr = b.sub(a).cross(c.sub(a))
+                if std.f64.abs(cr) <= eps {
+                    flat_pos = p2
+                }
+                p2 = p2 + 1u64
+            }
+            if flat_pos != 0xffffffffffffffffu64 {
+                let na = Vec.with_capacity<u32>(m - 1u64)
+                let q: u64 = 0
+                while q < m {
+                    if q != flat_pos {
+                        na.push(active[q])
+                    }
+                    q = q + 1u64
+                }
+                active = na
+            } else {
+                fallback = true
+            }
+        }
+    }
+    let m = active.len()
+    if fallback {
+        let j: u64 = 1
+        while j + 1u64 < m {
+            if flip {
+                out.push([active[0], active[j + 1u64], active[j]])
+            } else {
+                out.push([active[0], active[j], active[j + 1u64]])
+            }
+            j = j + 1u64
+        }
+    } else if m == 3u64 {
+        if flip {
+            out.push([active[0], active[2], active[1]])
+        } else {
+            out.push([active[0], active[1], active[2]])
+        }
+    }
+    out
+}
+
+pub fn triangulate_polygon_3d(pts: [Vec3]) -> Vec<[u32; 3]> {
+    let out = Vec.new<[u32; 3]>()
+    let n = pts.len()
+    if n < 3u64 {
+        return out
+    }
+    let nx = 0.0
+    let ny = 0.0
+    let nz = 0.0
+    let i: u64 = 0
+    while i < n {
+        let p = pts[i]
+        let q = pts[(i + 1u64) % n]
+        nx = nx + (p.y - q.y) * (p.z + q.z)
+        ny = ny + (p.z - q.z) * (p.x + q.x)
+        nz = nz + (p.x - q.x) * (p.y + q.y)
+        i = i + 1u64
+    }
+    let ax = std.f64.abs(nx)
+    let ay = std.f64.abs(ny)
+    let az = std.f64.abs(nz)
+    let axis = if ax >= ay && ax >= az { 0u64 } else if ay >= az { 1u64 } else { 2u64 }
+    let flat = Vec.with_capacity<Vec2>(n)
+    let j: u64 = 0
+    while j < n {
+        flat.push(math_drop_axis(pts[j], axis))
+        j = j + 1u64
+    }
+    let flat_view = flat.view_of()
+    triangulate_ring_2d(flat_view)
+}
+
+// ---------------------------------------------------------------------------
+// Bvh
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct BvhNode {
+    pub bounds: Aabb
+    pub left: u32
+    pub right: u32
+    pub start: u32
+    pub count: u32
+}
+
+@derive(Copy)
+pub struct RayHit {
+    pub tri: u32
+    pub t: f64
+    pub u: f64
+    pub v: f64
+    pub point: Vec3
+    pub normal: Vec3
+    pub front: bool
+}
+
+@derive(Copy)
+pub struct ClosestHit {
+    pub tri: u32
+    pub dist_sq: f64
+    pub point: Vec3
+    pub bary: Vec3
+}
+
+pub struct Bvh {
+    pub nodes: Vec<BvhNode>
+    pub order: Vec<u32>
+    pub verts: Vec<Vec3>
+    pub tris: Vec<[u32; 3]>
+    pub tri_bounds: Vec<Aabb>
+}
+
+priv fn math_coord3(v: Vec3, axis: u64) -> f64 {
+    if axis == 0u64 { return v.x }
+    if axis == 1u64 { return v.y }
+    v.z
+}
+
+priv fn math_longest_axis3(v: Vec3) -> u64 {
+    if v.x >= v.y && v.x >= v.z {
+        return 0u64
+    }
+    if v.y >= v.z {
+        return 1u64
+    }
+    2u64
+}
+
+priv fn math_dominant_axis(v: Vec3) -> u64 {
+    math_longest_axis3(v.abs())
+}
+
+priv fn math_bvh_tri(b: Bvh, tri: u64) -> [Vec3; 3] {
+    let tr = b.tris[tri]
+    [
+        b.verts[tr[0].to_u64()],
+        b.verts[tr[1].to_u64()],
+        b.verts[tr[2].to_u64()],
+    ]
+}
+
+priv fn math_inv_dir(dir: Vec3) -> Vec3 {
+    Vec3.new(
+        if dir.x == 0.0 { 0.0 } else { 1.0 / dir.x },
+        if dir.y == 0.0 { 0.0 } else { 1.0 / dir.y },
+        if dir.z == 0.0 { 0.0 } else { 1.0 / dir.z },
+    )
+}
+
+pub fn Bvh.build(verts: [Vec3], tris: [[u32; 3]]) -> Bvh {
+    let v = Vec.with_capacity<Vec3>(verts.len())
+    let i: u64 = 0
+    while i < verts.len() {
+        v.push(verts[i])
+        i = i + 1u64
+    }
+    let t = Vec.with_capacity<[u32; 3]>(tris.len())
+    let j: u64 = 0
+    while j < tris.len() {
+        t.push(tris[j])
+        j = j + 1u64
+    }
+    let tb = Vec.with_capacity<Aabb>(t.len())
+    let order = Vec.new<u32>()
+    let k: u64 = 0
+    while k < t.len() {
+        let tr = t[k]
+        let a = tr[0].to_u64()
+        let b = tr[1].to_u64()
+        let c = tr[2].to_u64()
+        let bb = if a < v.len() && b < v.len() && c < v.len() {
+            Aabb.from_points([v[a], v[b], v[c]])
+        } else {
+            Aabb.empty()
+        }
+        tb.push(bb)
+        if !bb.is_empty() {
+            order.push(k.to_u32())
+        }
+        k = k + 1u64
+    }
+    let nodes = Vec.new<BvhNode>()
+    if order.len() > 0u64 {
+        nodes.push(BvhNode { bounds: Aabb.empty(), left: 0u32, right: 0u32, start: 0u32, count: 0u32 })
+        let tasks = Vec.new<(u32, u64, u64)>()
+        tasks.push((0u32, 0u64, order.len()))
+        while tasks.len() > 0u64 {
+            let tn = tasks.len()
+            let task = tasks[tn - 1u64]
+            tasks.truncate(tn - 1u64)
+            let node_i = task.0.to_u64()
+            let start = task.1
+            let count = task.2
+            let bounds = Aabb.empty()
+            let cmin = Vec3.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+            let cmax = Vec3.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+            let q: u64 = 0
+            while q < count {
+                let ti = order[start + q].to_u64()
+                let bb = tb[ti]
+                bounds = bounds.merge(bb)
+                let cc = bb.center()
+                cmin = cmin.min(cc)
+                cmax = cmax.max(cc)
+                q = q + 1u64
+            }
+            if count <= 4u64 {
+                nodes[node_i] = BvhNode {
+                    bounds: bounds,
+                    left: 0u32,
+                    right: 0u32,
+                    start: start.to_u32(),
+                    count: count.to_u32(),
+                }
+            } else {
+                let axis = math_longest_axis3(cmax.sub(cmin))
+                let cspan = math_coord3(cmax.sub(cmin), axis)
+                let split_pos = start + count / 2u64
+                let use_split = split_pos
+                if cspan > 0.0 && std.f64.is_finite(cspan) {
+                    let pivot = (math_coord3(cmin, axis) + math_coord3(cmax, axis)) * 0.5
+                    let li = start
+                    let ri = start + count
+                    while li < ri {
+                        let ll = true
+                        while li < ri && ll {
+                            let ti = order[li].to_u64()
+                            let cc = math_coord3(tb[ti].center(), axis)
+                            if cc <= pivot {
+                                li = li + 1u64
+                            } else {
+                                // stop left scan
+                                ll = false
+                            }
+                        }
+                        let rr = true
+                        while li < ri && rr {
+                            let ti = order[ri - 1u64].to_u64()
+                            let cc = math_coord3(tb[ti].center(), axis)
+                            if cc > pivot {
+                                ri = ri - 1u64
+                            } else {
+                                rr = false
+                            }
+                        }
+                        if li < ri {
+                            let tmp = order[li]
+                            order[li] = order[ri - 1u64]
+                            order[ri - 1u64] = tmp
+                            li = li + 1u64
+                            ri = ri - 1u64
+                        }
+                    }
+                    if li > start && li < start + count {
+                        use_split = li
+                    }
+                }
+                let left_count = use_split - start
+                let right_count = count - left_count
+                let left_idx = nodes.len().to_u32()
+                nodes.push(BvhNode { bounds: bounds, left: 0u32, right: 0u32, start: 0u32, count: 0u32 })
+                let right_idx = nodes.len().to_u32()
+                nodes.push(BvhNode { bounds: bounds, left: 0u32, right: 0u32, start: 0u32, count: 0u32 })
+                nodes[node_i] = BvhNode {
+                    bounds: bounds,
+                    left: left_idx,
+                    right: right_idx,
+                    start: start.to_u32(),
+                    count: 0u32,
+                }
+                tasks.push((right_idx, use_split, right_count))
+                tasks.push((left_idx, start, left_count))
+            }
+        }
+    }
+    Bvh { nodes: nodes, order: order, verts: v, tris: t, tri_bounds: tb }
+}
+
+pub fn Bvh.build_f32(verts: [[f32; 3]], tris: [[u32; 3]]) -> Bvh {
+    let v = Vec.with_capacity<Vec3>(verts.len())
+    let i: u64 = 0
+    while i < verts.len() {
+        let p = verts[i]
+        v.push(Vec3.from_f32(p))
+        i = i + 1u64
+    }
+    let vv = v.view_of()
+    Bvh.build(vv, tris)
+}
+
+pub fn Bvh.is_empty(b: Bvh) -> bool {
+    b.order.len() == 0u64 || b.nodes.len() == 0u64
+}
+
+pub fn Bvh.bounds(b: Bvh) -> Aabb {
+    if b.nodes.len() == 0u64 {
+        return Aabb.empty()
+    }
+    b.nodes[0].bounds
+}
+
+pub fn Bvh.ray_any(b: Bvh, origin: Vec3, dir: Vec3, t_min: f64, t_max: f64) -> bool {
+    if b.is_empty() {
+        return false
+    }
+    let inv = math_inv_dir(dir)
+    let stack = Vec.new<u32>()
+    stack.push(0u32)
+    while stack.len() > 0u64 {
+        let sn = stack.len()
+        let ni = stack[sn - 1u64]
+        stack.truncate(sn - 1u64)
+        let nd = b.nodes[ni.to_u64()]
+        let hit = nd.bounds.ray_intersect(origin, inv, t_min, t_max)
+        if hit is .Some(_) {
+            if nd.count > 0u32 {
+                let st = nd.start.to_u64()
+                let cnt = nd.count.to_u64()
+                let k: u64 = 0
+                while k < cnt {
+                    let ti = b.order[st + k].to_u64()
+                    let tv = math_bvh_tri(b, ti)
+                    if ray_tri(origin, dir, tv[0], tv[1], tv[2], t_min, t_max) is .Some(_) {
+                        return true
+                    }
+                    k = k + 1u64
+                }
+            } else {
+                stack.push(nd.left)
+                stack.push(nd.right)
+            }
+        }
+    }
+    false
+}
+
+pub fn Bvh.ray_closest(b: Bvh, origin: Vec3, dir: Vec3, t_min: f64, t_max: f64) -> Option<RayHit> {
+    if b.is_empty() {
+        return .None
+    }
+    let inv = math_inv_dir(dir)
+    let best_t = t_max
+    let best_hit: Option<RayHit> = .None
+    let stack = Vec.new<u32>()
+    stack.push(0u32)
+    while stack.len() > 0u64 {
+        let sn = stack.len()
+        let ni = stack[sn - 1u64]
+        stack.truncate(sn - 1u64)
+        let nd = b.nodes[ni.to_u64()]
+        let hit = nd.bounds.ray_intersect(origin, inv, t_min, best_t)
+        if hit is .Some(_) {
+            if nd.count > 0u32 {
+                let st = nd.start.to_u64()
+                let cnt = nd.count.to_u64()
+                let k: u64 = 0
+                while k < cnt {
+                    let ti = b.order[st + k].to_u64()
+                    let tv = math_bvh_tri(b, ti)
+                    let rh = ray_tri(origin, dir, tv[0], tv[1], tv[2], t_min, best_t)
+                    if rh is .Some(vals) {
+                        let t = vals.0
+                        let u = vals.1
+                        let v = vals.2
+                        if t <= best_t {
+                            let nrm = tri_normal(tv[0], tv[1], tv[2])
+                            let pt = origin.add(dir.scale(t))
+                            best_t = t
+                            best_hit = .Some(RayHit {
+                                tri: ti.to_u32(),
+                                t: t,
+                                u: u,
+                                v: v,
+                                point: pt,
+                                normal: nrm,
+                                front: dir.dot(nrm) < 0.0,
+                            })
+                        }
+                    }
+                    k = k + 1u64
+                }
+            } else {
+                stack.push(nd.left)
+                stack.push(nd.right)
+            }
+        }
+    }
+    best_hit
+}
+
+pub fn Bvh.ray_all(b: Bvh, origin: Vec3, dir: Vec3, t_min: f64, t_max: f64) -> Vec<RayHit> {
+    let hits = Vec.new<RayHit>()
+    if b.is_empty() {
+        return hits
+    }
+    let inv = math_inv_dir(dir)
+    let stack = Vec.new<u32>()
+    stack.push(0u32)
+    while stack.len() > 0u64 {
+        let sn = stack.len()
+        let ni = stack[sn - 1u64]
+        stack.truncate(sn - 1u64)
+        let nd = b.nodes[ni.to_u64()]
+        let hit = nd.bounds.ray_intersect(origin, inv, t_min, t_max)
+        if hit is .Some(_) {
+            if nd.count > 0u32 {
+                let st = nd.start.to_u64()
+                let cnt = nd.count.to_u64()
+                let k: u64 = 0
+                while k < cnt {
+                    let ti = b.order[st + k].to_u64()
+                    let tv = math_bvh_tri(b, ti)
+                    let rh = ray_tri(origin, dir, tv[0], tv[1], tv[2], t_min, t_max)
+                    if rh is .Some(vals) {
+                        let t = vals.0
+                        let nrm = tri_normal(tv[0], tv[1], tv[2])
+                        hits.push(RayHit {
+                            tri: ti.to_u32(),
+                            t: t,
+                            u: vals.1,
+                            v: vals.2,
+                            point: origin.add(dir.scale(t)),
+                            normal: nrm,
+                            front: dir.dot(nrm) < 0.0,
+                        })
+                    }
+                    k = k + 1u64
+                }
+            } else {
+                stack.push(nd.left)
+                stack.push(nd.right)
+            }
+        }
+    }
+    hits.sort_by { a, b2 => if a.t < b2.t { std.Ordering.Less } else if a.t > b2.t { std.Ordering.Greater } else { std.Ordering.Equal } }
+    hits
+}
+
+pub fn Bvh.closest_point(b: Bvh, p: Vec3, max_dist_sq: f64) -> Option<ClosestHit> {
+    if b.is_empty() || max_dist_sq < 0.0 || std.f64.is_nan(max_dist_sq) {
+        return .None
+    }
+    let best_sq = max_dist_sq
+    let best: Option<ClosestHit> = .None
+    let stack = Vec.new<u32>()
+    stack.push(0u32)
+    while stack.len() > 0u64 {
+        let sn = stack.len()
+        let ni = stack[sn - 1u64]
+        stack.truncate(sn - 1u64)
+        let nd = b.nodes[ni.to_u64()]
+        if nd.bounds.dist_sq_point(p) > best_sq {
+            continue
+        }
+        if nd.count > 0u32 {
+            let st = nd.start.to_u64()
+            let cnt = nd.count.to_u64()
+            let k: u64 = 0
+            while k < cnt {
+                let ti = b.order[st + k].to_u64()
+                let tv = math_bvh_tri(b, ti)
+                let res = closest_point_on_tri(p, tv[0], tv[1], tv[2])
+                let d2 = p.dist_sq(res.0)
+                if d2 <= best_sq {
+                    best_sq = d2
+                    best = .Some(ClosestHit {
+                        tri: ti.to_u32(),
+                        dist_sq: d2,
+                        point: res.0,
+                        bary: Vec3.new(res.1, res.2, res.3),
+                    })
+                }
+                k = k + 1u64
+            }
+        } else {
+            stack.push(nd.left)
+            stack.push(nd.right)
+        }
+    }
+    best
+}
+
+priv fn math_tri_aabb_axis(axis: Vec3, v0: Vec3, v1: Vec3, v2: Vec3, h: Vec3) -> bool {
+    let p0 = v0.dot(axis)
+    let p1 = v1.dot(axis)
+    let p2 = v2.dot(axis)
+    let mn = std.f64.min(p0, std.f64.min(p1, p2))
+    let mx = std.f64.max(p0, std.f64.max(p1, p2))
+    let r = std.f64.abs(axis.x) * h.x + std.f64.abs(axis.y) * h.y + std.f64.abs(axis.z) * h.z
+    !(mn > r || mx < -r)
+}
+
+priv fn math_tri_aabb_overlap(a: Vec3, b: Vec3, c: Vec3, box: Aabb) -> bool {
+    if box.is_empty() {
+        return false
+    }
+    let center = box.center()
+    let h = box.size().scale(0.5)
+    let v0 = a.sub(center)
+    let v1 = b.sub(center)
+    let v2 = c.sub(center)
+    if !math_tri_aabb_axis(Vec3.new(1.0, 0.0, 0.0), v0, v1, v2, h) { return false }
+    if !math_tri_aabb_axis(Vec3.new(0.0, 1.0, 0.0), v0, v1, v2, h) { return false }
+    if !math_tri_aabb_axis(Vec3.new(0.0, 0.0, 1.0), v0, v1, v2, h) { return false }
+    let e0 = v1.sub(v0)
+    let e1 = v2.sub(v1)
+    let e2 = v0.sub(v2)
+    let n = e0.cross(e1)
+    if !math_tri_aabb_axis(n, v0, v1, v2, h) { return false }
+    let edges: [Vec3; 3] = [e0, e1, e2]
+    let units: [Vec3; 3] = [Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0), Vec3.new(0.0, 0.0, 1.0)]
+    let i: u64 = 0
+    while i < 3u64 {
+        let j: u64 = 0
+        while j < 3u64 {
+            let ax = edges[i].cross(units[j])
+            if !math_tri_aabb_axis(ax, v0, v1, v2, h) {
+                return false
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn Bvh.query_aabb(b: Bvh, box_q: Aabb) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    if b.is_empty() || box_q.is_empty() {
+        return out
+    }
+    let stack = Vec.new<u32>()
+    stack.push(0u32)
+    while stack.len() > 0u64 {
+        let sn = stack.len()
+        let ni = stack[sn - 1u64]
+        stack.truncate(sn - 1u64)
+        let nd = b.nodes[ni.to_u64()]
+        if nd.bounds.overlaps(box_q) {
+            if nd.count > 0u32 {
+                let st = nd.start.to_u64()
+                let cnt = nd.count.to_u64()
+                let k: u64 = 0
+                while k < cnt {
+                    let ti = b.order[st + k].to_u64()
+                    if b.tri_bounds[ti].overlaps(box_q) {
+                        let tv = math_bvh_tri(b, ti)
+                        if math_tri_aabb_overlap(tv[0], tv[1], tv[2], box_q) {
+                            out.push(ti.to_u32())
+                        }
+                    }
+                    k = k + 1u64
+                }
+            } else {
+                stack.push(nd.left)
+                stack.push(nd.right)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn Bvh.query_sphere(b: Bvh, center: Vec3, radius: f64) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    if b.is_empty() || radius < 0.0 || std.f64.is_nan(radius) {
+        return out
+    }
+    let r2 = radius * radius
+    let stack = Vec.new<u32>()
+    stack.push(0u32)
+    while stack.len() > 0u64 {
+        let sn = stack.len()
+        let ni = stack[sn - 1u64]
+        stack.truncate(sn - 1u64)
+        let nd = b.nodes[ni.to_u64()]
+        if nd.bounds.dist_sq_point(center) <= r2 {
+            if nd.count > 0u32 {
+                let st = nd.start.to_u64()
+                let cnt = nd.count.to_u64()
+                let k: u64 = 0
+                while k < cnt {
+                    let ti = b.order[st + k].to_u64()
+                    let tv = math_bvh_tri(b, ti)
+                    let q = closest_point_on_tri(center, tv[0], tv[1], tv[2]).0
+                    if center.dist_sq(q) <= r2 {
+                        out.push(ti.to_u32())
+                    }
+                    k = k + 1u64
+                }
+            } else {
+                stack.push(nd.left)
+                stack.push(nd.right)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn Bvh.overlaps_bvh(a: Bvh, other: Bvh) -> Vec<(u32, u32)> {
+    let out = Vec.new<(u32, u32)>()
+    if a.is_empty() || other.is_empty() {
+        return out
+    }
+    let stack = Vec.new<(u32, u32)>()
+    stack.push((0u32, 0u32))
+    while stack.len() > 0u64 {
+        let sn = stack.len()
+        let pair = stack[sn - 1u64]
+        stack.truncate(sn - 1u64)
+        let na = a.nodes[pair.0.to_u64()]
+        let nb = other.nodes[pair.1.to_u64()]
+        if !na.bounds.overlaps(nb.bounds) {
+            continue
+        }
+        if na.count > 0u32 && nb.count > 0u32 {
+            let sa = na.start.to_u64()
+            let ca = na.count.to_u64()
+            let sb = nb.start.to_u64()
+            let cb = nb.count.to_u64()
+            let ia: u64 = 0
+            while ia < ca {
+                let ta = a.order[sa + ia].to_u64()
+                let ib: u64 = 0
+                while ib < cb {
+                    let tb = other.order[sb + ib].to_u64()
+                    if a.tri_bounds[ta].overlaps(other.tri_bounds[tb]) {
+                        let va = math_bvh_tri(a, ta)
+                        let vb = math_bvh_tri(other, tb)
+                        if tri_tri_intersect(va[0], va[1], va[2], vb[0], vb[1], vb[2]) {
+                            out.push((ta.to_u32(), tb.to_u32()))
+                        }
+                    }
+                    ib = ib + 1u64
+                }
+                ia = ia + 1u64
+            }
+        } else if na.count > 0u32 {
+            stack.push((pair.0, nb.left))
+            stack.push((pair.0, nb.right))
+        } else if nb.count > 0u32 {
+            stack.push((na.left, pair.1))
+            stack.push((na.right, pair.1))
+        } else {
+            stack.push((na.left, nb.left))
+            stack.push((na.left, nb.right))
+            stack.push((na.right, nb.left))
+            stack.push((na.right, nb.right))
+        }
+    }
+    out
+}
+
+pub fn Bvh.min_distance_bvh(a: Bvh, other: Bvh, max_dist: f64) -> Option<(f64, Vec3, Vec3, u32, u32)> {
+    if a.is_empty() || other.is_empty() || max_dist < 0.0 || std.f64.is_nan(max_dist) {
+        return .None
+    }
+    let best_sq = max_dist * max_dist
+    let found = false
+    let best_p = Vec3.zero()
+    let best_q = Vec3.zero()
+    let best_ta = 0u32
+    let best_tb = 0u32
+    let stack = Vec.new<(u32, u32)>()
+    stack.push((0u32, 0u32))
+    while stack.len() > 0u64 {
+        let sn = stack.len()
+        let pair = stack[sn - 1u64]
+        stack.truncate(sn - 1u64)
+        let na = a.nodes[pair.0.to_u64()]
+        let nb = other.nodes[pair.1.to_u64()]
+        if na.bounds.dist_sq_aabb(nb.bounds) > best_sq {
+            continue
+        }
+        if na.count > 0u32 && nb.count > 0u32 {
+            let sa = na.start.to_u64()
+            let ca = na.count.to_u64()
+            let sb = nb.start.to_u64()
+            let cb = nb.count.to_u64()
+            let ia: u64 = 0
+            while ia < ca {
+                let ta = a.order[sa + ia].to_u64()
+                let ib: u64 = 0
+                while ib < cb {
+                    let tb = other.order[sb + ib].to_u64()
+                    if a.tri_bounds[ta].dist_sq_aabb(other.tri_bounds[tb]) <= best_sq {
+                        let va = math_bvh_tri(a, ta)
+                        let vb = math_bvh_tri(other, tb)
+                        let res = tri_tri_dist_sq(va[0], va[1], va[2], vb[0], vb[1], vb[2])
+                        if res.0 <= best_sq {
+                            if !found || res.0 < best_sq {
+                                best_sq = res.0
+                                best_p = res.1
+                                best_q = res.2
+                                best_ta = ta.to_u32()
+                                best_tb = tb.to_u32()
+                                found = true
+                            }
+                        }
+                    }
+                    ib = ib + 1u64
+                }
+                ia = ia + 1u64
+            }
+        } else if na.count > 0u32 {
+            stack.push((pair.0, nb.left))
+            stack.push((pair.0, nb.right))
+        } else if nb.count > 0u32 {
+            stack.push((na.left, pair.1))
+            stack.push((na.right, pair.1))
+        } else {
+            stack.push((na.left, nb.left))
+            stack.push((na.left, nb.right))
+            stack.push((na.right, nb.left))
+            stack.push((na.right, nb.right))
+        }
+    }
+    if found {
+        .Some((std.f64.sqrt(best_sq), best_p, best_q, best_ta, best_tb))
+    } else {
+        .None
+    }
+}
+
+pub fn Bvh.winding_number(b: Bvh, p: Vec3) -> f64 {
+    let sum = 0.0
+    let i: u64 = 0
+    while i < b.tris.len() {
+        let tr = b.tris[i]
+        let ia = tr[0].to_u64()
+        let ib = tr[1].to_u64()
+        let ic = tr[2].to_u64()
+        if ia < b.verts.len() && ib < b.verts.len() && ic < b.verts.len() {
+            let av = b.verts[ia].sub(p)
+            let bv = b.verts[ib].sub(p)
+            let cv = b.verts[ic].sub(p)
+            let la = av.len()
+            let lb = bv.len()
+            let lc = cv.len()
+            let num = av.dot(bv.cross(cv))
+            let den = la * lb * lc + av.dot(bv) * lc + bv.dot(cv) * la + cv.dot(av) * lb
+            sum = sum + 2.0 * std.f64.atan2(num, den)
+        }
+        i = i + 1u64
+    }
+    sum / (4.0 * std.f64.PI)
+}
+
+pub fn Bvh.contains_point(b: Bvh, p: Vec3) -> bool {
+    if b.is_empty() {
+        return false
+    }
+    let dirs: [Vec3; 3] = [
+        Vec3.new(0.5377291, 0.2916137, 0.7910843),
+        Vec3.new(-0.6133529, 0.7412031, 0.2729117),
+        Vec3.new(0.3035471, -0.8672193, 0.3948729),
+    ]
+    let votes = 0u64
+    let i: u64 = 0
+    while i < 3u64 {
+        let hits = b.ray_all(p, dirs[i], 0.0, std.f64.INFINITY)
+        if hits.len() % 2u64 == 1u64 {
+            votes = votes + 1u64
+        }
+        i = i + 1u64
+    }
+    votes >= 2u64
+}
+
+pub fn Bvh.signed_distance(b: Bvh, p: Vec3) -> f64 {
+    if b.is_empty() {
+        return 0.0
+    }
+    match b.closest_point(p, std.f64.INFINITY) {
+        .Some(hit) => {
+            let d = std.f64.sqrt(hit.dist_sq)
+            if b.contains_point(p) {
+                return 0.0 - d
+            }
+            d
+        },
+        .None => 0.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// KdTree3
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct KdNode {
+    pub bounds: Aabb
+    pub point: Vec3
+    pub index: u32
+    pub left: u32
+    pub right: u32
+    pub axis: u32
+}
+
+pub struct KdTree3 {
+    pub pts: Vec<Vec3>
+    pub order: Vec<u32>
+    pub nodes: Vec<KdNode>
+}
+
+priv fn math_kd_sift_down(mut order: Vec<u32>, pts: [Vec3], start: u64, root_in: u64, end: u64, axis: u64) {
+    let root = root_in
+    let done = false
+    while !done {
+        let left = start + 2u64 * (root - start) + 1u64
+        if left >= end {
+            done = true
+        } else {
+            let right = left + 1u64
+            let swap_i = root
+            let best_v = math_kd_coord(pts[order[swap_i].to_u64()], axis)
+            if math_kd_coord(pts[order[left].to_u64()], axis) > best_v {
+                swap_i = left
+            }
+            let best2 = math_kd_coord(pts[order[swap_i].to_u64()], axis)
+            if right < end && math_kd_coord(pts[order[right].to_u64()], axis) > best2 {
+                swap_i = right
+            }
+            if swap_i == root {
+                done = true
+            } else {
+                let tmp = order[root]
+                order[root] = order[swap_i]
+                order[swap_i] = tmp
+                root = swap_i
+            }
+        }
+    }
+}
+
+priv fn math_kd_coord(p: Vec3, axis: u64) -> f64 {
+    math_coord3(p, axis)
+}
+
+priv fn math_kd_sort_range(mut order: Vec<u32>, pts: [Vec3], start: u64, end: u64, axis: u64) {
+    let n = end - start
+    if n <= 1u64 {
+        return
+    }
+    let i = n / 2u64
+    while i > 0u64 {
+        i = i - 1u64
+        math_kd_sift_down(mut order, pts, start, start + i, end, axis)
+    }
+    let e = end
+    while e > start + 1u64 {
+        e = e - 1u64
+        let tmp = order[start]
+        order[start] = order[e]
+        order[e] = tmp
+        math_kd_sift_down(mut order, pts, start, start, e, axis)
+    }
+}
+
+priv fn math_kd_insert_sorted(mut hits: Vec<(u32, f64)>, idx: u32, d2: f64) {
+    let n = hits.len()
+    let pos = 0u64
+    while pos < n && hits[pos].1 <= d2 {
+        pos = pos + 1u64
+    }
+    hits.push((0u32, 0.0))
+    let j = n
+    while j > pos {
+        hits[j] = hits[j - 1u64]
+        j = j - 1u64
+    }
+    hits[pos] = (idx, d2)
+}
+
+pub fn KdTree3.build(pts: [Vec3]) -> KdTree3 {
+    let own = Vec.with_capacity<Vec3>(pts.len())
+    let order = Vec.with_capacity<u32>(pts.len())
+    let i: u64 = 0
+    while i < pts.len() {
+        own.push(pts[i])
+        order.push(i.to_u32())
+        i = i + 1u64
+    }
+    let nodes = Vec.new<KdNode>()
+    if pts.len() == 0u64 {
+        return KdTree3 { pts: own, order: order, nodes: nodes }
+    }
+    nodes.push(KdNode {
+        bounds: Aabb.empty(),
+        point: Vec3.zero(),
+        index: 0u32,
+        left: 4294967295u32,
+        right: 4294967295u32,
+        axis: 0u32,
+    })
+    let tasks = Vec.new<(u32, u64, u64, u64)>()
+    tasks.push((0u32, 0u64, pts.len(), 0u64))
+    while tasks.len() > 0u64 {
+        let tn = tasks.len()
+        let task = tasks[tn - 1u64]
+        tasks.truncate(tn - 1u64)
+        let node_i = task.0.to_u64()
+        let start = task.1
+        let end = task.2
+        let axis = task.3
+        let bounds = Aabb.empty()
+        let k = start
+        while k < end {
+            bounds = bounds.expand(own[order[k].to_u64()])
+            k = k + 1u64
+        }
+        let own_view = own.view_of()
+        math_kd_sort_range(mut order, own_view, start, end, axis)
+        let mid = start + (end - start) / 2u64
+        let point_i = order[mid].to_u64()
+        let point = own[point_i]
+        let left_exists = start < mid
+        let right_exists = mid + 1u64 < end
+        let left_child = 4294967295u32
+        let right_child = 4294967295u32
+        if left_exists {
+            left_child = nodes.len().to_u32()
+            nodes.push(KdNode {
+                bounds: Aabb.empty(),
+                point: Vec3.zero(),
+                index: 0u32,
+                left: 4294967295u32,
+                right: 4294967295u32,
+                axis: 0u32,
+            })
+        }
+        if right_exists {
+            right_child = nodes.len().to_u32()
+            nodes.push(KdNode {
+                bounds: Aabb.empty(),
+                point: Vec3.zero(),
+                index: 0u32,
+                left: 4294967295u32,
+                right: 4294967295u32,
+                axis: 0u32,
+            })
+        }
+        nodes[node_i] = KdNode {
+            bounds: bounds,
+            point: point,
+            index: point_i.to_u32(),
+            left: left_child,
+            right: right_child,
+            axis: axis.to_u32(),
+        }
+        let next_axis = (axis + 1u64) % 3u64
+        if left_exists {
+            tasks.push((left_child, start, mid, next_axis))
+        }
+        if right_exists {
+            tasks.push((right_child, mid + 1u64, end, next_axis))
+        }
+    }
+    KdTree3 { pts: own, order: order, nodes: nodes }
+}
+
+pub fn KdTree3.nearest(t: KdTree3, p: Vec3) -> Option<(u32, f64)> {
+    if t.nodes.len() == 0u64 {
+        return .None
+    }
+    let found = false
+    let best_idx = 0u32
+    let best_d2 = std.f64.INFINITY
+    let stack = Vec.new<u32>()
+    stack.push(0u32)
+    while stack.len() > 0u64 {
+        let sn = stack.len()
+        let ni = stack[sn - 1u64]
+        stack.truncate(sn - 1u64)
+        let nd = t.nodes[ni.to_u64()]
+        let d2 = p.dist_sq(nd.point)
+        if !found || d2 < best_d2 {
+            best_d2 = d2
+            best_idx = nd.index
+            found = true
+        }
+        if nd.left != 4294967295u32 {
+            let ci = nd.left.to_u64()
+            if !found || t.nodes[ci].bounds.dist_sq_point(p) <= best_d2 {
+                stack.push(nd.left)
+            }
+        }
+        if nd.right != 4294967295u32 {
+            let ci = nd.right.to_u64()
+            if !found || t.nodes[ci].bounds.dist_sq_point(p) <= best_d2 {
+                stack.push(nd.right)
+            }
+        }
+    }
+    if found {
+        .Some((best_idx, std.f64.sqrt(best_d2)))
+    } else {
+        .None
+    }
+}
+
+pub fn KdTree3.k_nearest(t: KdTree3, p: Vec3, k: u64) -> Vec<(u32, f64)> {
+    let out = Vec.new<(u32, f64)>()
+    if k == 0u64 || t.nodes.len() == 0u64 {
+        return out
+    }
+    let stack = Vec.new<u32>()
+    stack.push(0u32)
+    while stack.len() > 0u64 {
+        let sn = stack.len()
+        let ni = stack[sn - 1u64]
+        stack.truncate(sn - 1u64)
+        let nd = t.nodes[ni.to_u64()]
+        let d2 = p.dist_sq(nd.point)
+        if out.len() < k {
+            math_kd_insert_sorted(mut out, nd.index, d2)
+        } else {
+            let worst = out[out.len() - 1u64].1
+            if d2 < worst {
+                out.truncate(out.len() - 1u64)
+                math_kd_insert_sorted(mut out, nd.index, d2)
+            }
+        }
+        let thresh = if out.len() < k {
+            std.f64.INFINITY
+        } else {
+            out[out.len() - 1u64].1
+        }
+        if nd.left != 4294967295u32 {
+            if t.nodes[nd.left.to_u64()].bounds.dist_sq_point(p) <= thresh {
+                stack.push(nd.left)
+            }
+        }
+        if nd.right != 4294967295u32 {
+            if t.nodes[nd.right.to_u64()].bounds.dist_sq_point(p) <= thresh {
+                stack.push(nd.right)
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        let cur = out[i]
+        out[i] = (cur.0, std.f64.sqrt(cur.1))
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn KdTree3.within_radius(t: KdTree3, p: Vec3, r: f64) -> Vec<(u32, f64)> {
+    let out = Vec.new<(u32, f64)>()
+    if r < 0.0 || std.f64.is_nan(r) || t.nodes.len() == 0u64 {
+        return out
+    }
+    let r2 = r * r
+    let stack = Vec.new<u32>()
+    stack.push(0u32)
+    while stack.len() > 0u64 {
+        let sn = stack.len()
+        let ni = stack[sn - 1u64]
+        stack.truncate(sn - 1u64)
+        let nd = t.nodes[ni.to_u64()]
+        let d2 = p.dist_sq(nd.point)
+        if d2 <= r2 {
+            math_kd_insert_sorted(mut out, nd.index, d2)
+        }
+        if nd.left != 4294967295u32 {
+            if t.nodes[nd.left.to_u64()].bounds.dist_sq_point(p) <= r2 {
+                stack.push(nd.left)
+            }
+        }
+        if nd.right != 4294967295u32 {
+            if t.nodes[nd.right.to_u64()].bounds.dist_sq_point(p) <= r2 {
+                stack.push(nd.right)
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        let cur = out[i]
+        out[i] = (cur.0, std.f64.sqrt(cur.1))
+        i = i + 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Welding / mesh checks
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn weld_positions(pts: [Vec3], eps: f64) -> (Vec<Vec3>, Vec<u32>) {
+    let out_pts = Vec.new<Vec3>()
+    let remap = Vec.with_capacity<u32>(pts.len())
+    let map = Map.new<(i64, i64, i64), u32>()
+    let use_quant = eps > 0.0 && std.f64.is_finite(eps)
+    let i: u64 = 0
+    while i < pts.len() {
+        let p = pts[i]
+        let key: (i64, i64, i64) = if use_quant {
+            let qx = std.f64.round(p.x / eps).to_i64()
+            let qy = std.f64.round(p.y / eps).to_i64()
+            let qz = std.f64.round(p.z / eps).to_i64()
+            (qx, qy, qz)
+        } else {
+            let nx = p.x + 0.0
+            let ny = p.y + 0.0
+            let nz = p.z + 0.0
+            (
+                std.f64.to_bits(nx).to_i64(),
+                std.f64.to_bits(ny).to_i64(),
+                std.f64.to_bits(nz).to_i64(),
+            )
+        }
+        let hit = map.lookup(key)
+        match hit {
+            .Some(existing) => {
+                remap.push(existing)
+            },
+            .None => {
+                let ni = out_pts.len().to_u32()
+                out_pts.push(p)
+                map.insert(key, ni)
+                remap.push(ni)
+            },
+        }
+        i = i + 1u64
+    }
+    (out_pts, remap)
+}
+
+pub fn mesh_is_closed_manifold(vert_count: u64, tris: [[u32; 3]]) -> bool {
+    if vert_count == 0u64 || tris.len() == 0u64 {
+        return false
+    }
+    let edges = Vec.with_capacity<(u32, u32)>(tris.len() * 3u64)
+    let i: u64 = 0
+    while i < tris.len() {
+        let tr = tris[i]
+        let a = tr[0]
+        let b = tr[1]
+        let c = tr[2]
+        if a == b || b == c || a == c {
+            return false
+        }
+        if a.to_u64() >= vert_count || b.to_u64() >= vert_count || c.to_u64() >= vert_count {
+            return false
+        }
+        if a < b { edges.push((a, b)) } else { edges.push((b, a)) }
+        if b < c { edges.push((b, c)) } else { edges.push((c, b)) }
+        if c < a { edges.push((c, a)) } else { edges.push((a, c)) }
+        i = i + 1u64
+    }
+    edges.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else if a.1 < b.1 { std.Ordering.Less } else if a.1 > b.1 { std.Ordering.Greater } else { std.Ordering.Equal } }
+    let k: u64 = 0
+    while k < edges.len() {
+        let e = edges[k]
+        let j = k + 1u64
+        while j < edges.len() && edges[j].0 == e.0 && edges[j].1 == e.1 {
+            j = j + 1u64
+        }
+        if j - k != 2u64 {
+            return false
+        }
+        k = j
+    }
+    true
+}
+
+pub fn mesh_signed_volume(pts: [Vec3], tris: [[u32; 3]]) -> f64 {
+    let sum = 0.0
+    let i: u64 = 0
+    while i < tris.len() {
+        let tr = tris[i]
+        let ia = tr[0].to_u64()
+        let ib = tr[1].to_u64()
+        let ic = tr[2].to_u64()
+        if ia < pts.len() && ib < pts.len() && ic < pts.len() {
+            sum = sum + pts[ia].dot(pts[ib].cross(pts[ic]))
+        }
+        i = i + 1u64
+    }
+    sum / 6.0
+}
+
+pub fn mesh_surface_area(pts: [Vec3], tris: [[u32; 3]]) -> f64 {
+    let sum = 0.0
+    let i: u64 = 0
+    while i < tris.len() {
+        let tr = tris[i]
+        let ia = tr[0].to_u64()
+        let ib = tr[1].to_u64()
+        let ic = tr[2].to_u64()
+        if ia < pts.len() && ib < pts.len() && ic < pts.len() {
+            sum = sum + tri_area(pts[ia], pts[ib], pts[ic])
+        }
+        i = i + 1u64
+    }
+    sum
+}
+
+// ---------------------------------------------------------------------------
+// Color, scalar, and octahedral helpers
+// ---------------------------------------------------------------------------
+
+pub fn srgb_to_linear(c: f64) -> f64 {
+    if c <= 0.04045 {
+        return c / 12.92
+    }
+    std.f64.pow((c + 0.055) / 1.055, 2.4)
+}
+
+pub fn linear_to_srgb(c: f64) -> f64 {
+    if c <= 0.0031308 {
+        return c * 12.92
+    }
+    1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055
+}
+
+pub fn srgb_u8_to_linear(c: u8) -> f32 {
+    srgb_to_linear(c.to_f64() / 255.0).to_f32()
+}
+
+pub fn linear_to_srgb_u8(c: f32) -> u8 {
+    let cf = c.to_f64()
+    if std.f64.is_nan(cf) {
+        return 0u8
+    }
+    let s = clamp_f64(linear_to_srgb(cf), 0.0, 1.0)
+    std.f64.round(s * 255.0).to_u8()
+}
+
+priv fn math_sign_not_zero_f32(v: f32) -> f32 {
+    if v >= 0.0 { 1.0f32 } else { -1.0f32 }
+}
+
+pub fn oct16_encode(n: [f32; 3]) -> [i16; 2] {
+    let l1 = std.f32.abs(n[0]) + std.f32.abs(n[1]) + std.f32.abs(n[2])
+    if !std.f32.is_finite(l1) || l1 <= 0.0 {
+        return [0i16, 0i16]
+    }
+    let x = n[0] / l1
+    let y = n[1] / l1
+    let ox = if n[2] < 0.0 {
+        (1.0f32 - std.f32.abs(y)) * math_sign_not_zero_f32(x)
+    } else {
+        x
+    }
+    let oy = if n[2] < 0.0 {
+        (1.0f32 - std.f32.abs(x)) * math_sign_not_zero_f32(y)
+    } else {
+        y
+    }
+    [
+        std.f32.round(clamp_f32(ox, -1.0, 1.0) * 32767.0f32).to_i16(),
+        std.f32.round(clamp_f32(oy, -1.0, 1.0) * 32767.0f32).to_i16(),
+    ]
+}
+
+pub fn oct16_decode(x: i16, y: i16) -> [f32; 3] {
+    let fx = clamp_f32(x.to_f32() / 32767.0f32, -1.0, 1.0)
+    let fy = clamp_f32(y.to_f32() / 32767.0f32, -1.0, 1.0)
+    let z = 1.0f32 - std.f32.abs(fx) - std.f32.abs(fy)
+    let ox = fx
+    let oy = fy
+    if z < 0.0 {
+        ox = (1.0f32 - std.f32.abs(fy)) * math_sign_not_zero_f32(fx)
+        oy = (1.0f32 - std.f32.abs(fx)) * math_sign_not_zero_f32(fy)
+    }
+    let len = std.f32.sqrt(ox * ox + oy * oy + z * z)
+    if len > 0.0 && std.f32.is_finite(len) {
+        [ox / len, oy / len, z / len]
+    } else {
+        [0.0f32, 0.0f32, 1.0f32]
+    }
+}
+
+pub fn cbrt(x: f64) -> f64 {
+    if std.f64.is_nan(x) || !std.f64.is_finite(x) || x == 0.0 {
+        return x
+    }
+    if x < 0.0 {
+        return -std.f64.pow(-x, 1.0 / 3.0)
+    }
+    std.f64.pow(x, 1.0 / 3.0)
+}
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    let l = lo
+    let h = hi
+    if l > h {
+        l = hi
+        h = lo
+    }
+    if x < l {
+        return l
+    }
+    if x > h {
+        return h
+    }
+    x
+}
+
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    let l = lo
+    let h = hi
+    if l > h {
+        l = hi
+        h = lo
+    }
+    if x < l {
+        return l
+    }
+    if x > h {
+        return h
+    }
+    x
+}
+
+pub fn safe_div(a: f64, b: f64, fallback: f64) -> f64 {
+    if b == 0.0 || !std.f64.is_finite(b) {
+        return fallback
+    }
+    let r = a / b
+    if std.f64.is_finite(r) {
+        r
+    } else {
+        fallback
+    }
+}
+
+pub fn deg_to_rad(d: f64) -> f64 {
+    d * std.f64.PI / 180.0
+}
+
+pub fn rad_to_deg(r: f64) -> f64 {
+    r * 180.0 / std.f64.PI
+}
+
+pub fn Quat.is_finite(q: Quat) -> bool {
+    std.f64.is_finite(q.w) && std.f64.is_finite(q.x) && std.f64.is_finite(q.y) && std.f64.is_finite(q.z)
+}

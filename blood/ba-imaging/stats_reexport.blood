@@ -1,0 +1,65 @@
+namespace ba_imaging
+
+// Root re-exports of the legacy image-statistics API (matches lib.rs pub use).
+
+pub fn compute_image_stats(path: str) -> ImageStats needs { std.sys.Fs } fails { Error } {
+    ba_imaging.stats.compute_image_stats(path)?
+}
+
+pub fn compute_image_stats_from_pixels(
+    width: u32,
+    height: u32,
+    pixels: [u8],
+    channels: PngChannels
+) -> ImageStats fails { Error } {
+    ba_imaging.stats.compute_image_stats_from_pixels(width, height, pixels, channels)?
+}
+
+pub fn compute_image_stats_from_rgb8(img: RgbImage) -> ImageStats fails { Error } {
+    ba_imaging.stats.compute_image_stats_from_rgb8(img)?
+}
+
+pub fn tile_luma(img: RgbImage) -> ba_imaging.stats.TileLuma {
+    ba_imaging.stats.tile_luma(img)
+}
+
+// ---- ImageStats JSON (serde field order) ----
+
+priv fn sr_json_f32(v: f32) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: serde_f32_str(v) } }
+}
+
+priv fn sr_json_u32(v: u32) -> std.json.Value {
+    std.json.Value.from_u64(v.to_u64())
+}
+
+pub fn ImageStats.to_json(s: ImageStats) -> std.json.Value {
+    let o = std.json.object()
+    o.push("width", sr_json_u32(s.width))
+    o.push("height", sr_json_u32(s.height))
+    o.push("mean_luma", sr_json_f32(s.mean_luma))
+    o.push("min_luma", sr_json_f32(s.min_luma))
+    o.push("max_luma", sr_json_f32(s.max_luma))
+    o.push("std_luma", sr_json_f32(s.std_luma))
+    o.push("clipped_pct", sr_json_f32(s.clipped_pct))
+    o.push("is_blank", std.json.Value.Bool { value: s.is_blank })
+    o.finish()
+}
+
+pub fn ImageStats.from_json(v: std.json.Value) -> ImageStats fails { Error } {
+    ImageStats {
+        width: bi_json_req_u32(v, "width")?,
+        height: bi_json_req_u32(v, "height")?,
+        mean_luma: bi_json_req_f32(v, "mean_luma")?,
+        min_luma: bi_json_req_f32(v, "min_luma")?,
+        max_luma: bi_json_req_f32(v, "max_luma")?,
+        std_luma: bi_json_req_f32(v, "std_luma")?,
+        clipped_pct: bi_json_req_f32(v, "clipped_pct")?,
+        is_blank: bi_json_req_bool(v, "is_blank")?
+    }
+}
+
+pub fn ImageStats.from_json_str(s: str) -> ImageStats fails { Error } {
+    let v = bi_json_parse(s)?
+    ImageStats.from_json(v)?
+}

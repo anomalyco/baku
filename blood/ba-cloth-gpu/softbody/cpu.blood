@@ -1,0 +1,1099 @@
+namespace ba_cloth_gpu.softbody
+
+// Deterministic CPU fallback for SoftSolver, mirroring tet.wgsl and
+// cloth.wgsl (Stable Neo-Hookean XPBD, Macklin & Müller 2021).
+
+@derive(Copy)
+priv struct sbcpu_TriBounds {
+    priv min: [f32; 3]
+    priv max: [f32; 3]
+    priv center: [f32; 3]
+    priv face: u32
+}
+
+@derive(Copy)
+priv struct sbcpu_BvhNode {
+    priv min: [f32; 3]
+    priv max: [f32; 3]
+    /// For internal nodes, index of the right child (left child is `self + 1`).
+    /// For leaves (`count > 0`), start index into `bvh_tris`.
+    priv left_or_first: u32
+    priv count: u32
+}
+
+@derive(Copy)
+priv struct sbcpu_BvhWork {
+    priv start: u64
+    priv end: u64
+    priv parent: u32
+    priv right: bool
+}
+
+priv struct CpuSoft {
+    priv pos: Vec<[f32; 3]>
+    priv prev: Vec<[f32; 3]>
+    priv vel: Vec<[f32; 3]>
+    priv inv_mass: Vec<f32>
+    priv pins: Vec<f32>
+    priv goal_a: Vec<[f32; 3]>
+    priv goal_b: Vec<[f32; 3]>
+    priv body_a: Vec<[f32; 3]>
+    priv body_b: Vec<[f32; 3]>
+    priv body_t1: Vec<[f32; 3]>
+    priv faces: Vec<[u32; 3]>
+    priv bvh_tris: Vec<sbcpu_TriBounds>
+    priv bvh_nodes: Vec<sbcpu_BvhNode>
+    priv bvh_stack: Vec<u32>
+    priv tets: Vec<Tet>
+    priv reinforced: bool
+    priv embedding: Vec<Embedding>
+    priv settings: ba_cloth_gpu.Settings
+    priv friction: f32
+    priv first_frame: bool
+    priv launch: bool
+    priv queued: Vec<Vec<[f32; 3]>>
+    priv bytes: u64
+}
+
+priv fn sbcpu_cap(v: [f32; 3], limit: f32) -> [f32; 3] {
+    let len = ba_cloth_gpu.v3_len(v)
+    if len > limit && len > 0.0f32 {
+        ba_cloth_gpu.v3_scale(v, limit / len)
+    } else {
+        v
+    }
+}
+
+priv fn sbcpu_cofactor(f: [f32; 9]) -> [f32; 9] {
+    let fx = [f[0u64], f[1u64], f[2u64]]
+    let fy = [f[3u64], f[4u64], f[5u64]]
+    let fz = [f[6u64], f[7u64], f[8u64]]
+    ba_cloth_gpu.m3_from_cols(
+        ba_cloth_gpu.v3_cross(fy, fz),
+        ba_cloth_gpu.v3_cross(fz, fx),
+        ba_cloth_gpu.v3_cross(fx, fy),
+    )
+}
+
+priv fn sbcpu_m3_scale(m: [f32; 9], s: f32) -> [f32; 9] {
+    [
+        m[0u64] * s,
+        m[1u64] * s,
+        m[2u64] * s,
+        m[3u64] * s,
+        m[4u64] * s,
+        m[5u64] * s,
+        m[6u64] * s,
+        m[7u64] * s,
+        m[8u64] * s,
+    ]
+}
+
+priv fn sbcpu_inner(a: [f32; 9], b: [f32; 9]) -> f32 {
+    let t0 = ba_cloth_gpu.v3_dot(
+        [a[0u64], a[1u64], a[2u64]],
+        [b[0u64], b[1u64], b[2u64]],
+    )
+    let t1 = ba_cloth_gpu.v3_dot(
+        [a[3u64], a[4u64], a[5u64]],
+        [b[3u64], b[4u64], b[5u64]],
+    )
+    let t2 = ba_cloth_gpu.v3_dot(
+        [a[6u64], a[7u64], a[8u64]],
+        [b[6u64], b[7u64], b[8u64]],
+    )
+    (t0 + t1) + t2
+}
+
+priv fn sbcpu_gradients(g: [f32; 9]) -> [[f32; 3]; 4] {
+    let gx = [g[0u64], g[1u64], g[2u64]]
+    let gy = [g[3u64], g[4u64], g[5u64]]
+    let gz = [g[6u64], g[7u64], g[8u64]]
+    let first = ba_cloth_gpu.v3_sub(
+        ba_cloth_gpu.v3_sub(ba_cloth_gpu.v3_neg(gx), gy),
+        gz,
+    )
+    [first, gx, gy, gz]
+}
+
+priv fn sbcpu_weighted(a: [[f32; 3]; 4], b: [[f32; 3]; 4], w: [f32; 4]) -> f32 {
+    let t0 = w[0u64] * ba_cloth_gpu.v3_dot(a[0u64], b[0u64])
+    let t1 = w[1u64] * ba_cloth_gpu.v3_dot(a[1u64], b[1u64])
+    let t2 = w[2u64] * ba_cloth_gpu.v3_dot(a[2u64], b[2u64])
+    let t3 = w[3u64] * ba_cloth_gpu.v3_dot(a[3u64], b[3u64])
+    ((t0 + t1) + t2) + t3
+}
+
+priv fn sbcpu_aabb_dist2(p: [f32; 3], min: [f32; 3], max: [f32; 3]) -> f32 {
+    let q = [
+        std.f32.min(std.f32.max(p[0u64], min[0u64]), max[0u64]),
+        std.f32.min(std.f32.max(p[1u64], min[1u64]), max[1u64]),
+        std.f32.min(std.f32.max(p[2u64], min[2u64]), max[2u64]),
+    ]
+    ba_cloth_gpu.v3_len2(ba_cloth_gpu.v3_sub(p, q))
+}
+
+priv fn sbcpu_tri_less(a: sbcpu_TriBounds, b: sbcpu_TriBounds, axis: u64) -> bool {
+    let o = ba_cloth_gpu.f32_cmp(a.center[axis], b.center[axis])
+    if o is .Less {
+        return true
+    }
+    if o is .Greater {
+        return false
+    }
+    a.face < b.face
+}
+
+priv fn sbcpu_tri_select(
+    mut tris: [sbcpu_TriBounds],
+    start: u64,
+    end: u64,
+    nth: u64,
+    axis: u64,
+) {
+    let lo = start
+    let hi = end
+    while (hi - lo) > 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        let last = hi - 1u64
+        let a = tris[lo]
+        let b = tris[mid]
+        let c = tris[last]
+        let p = if sbcpu_tri_less(a, b, axis) {
+            if sbcpu_tri_less(b, c, axis) {
+                mid
+            } else if sbcpu_tri_less(a, c, axis) {
+                last
+            } else {
+                lo
+            }
+        } else {
+            if sbcpu_tri_less(a, c, axis) {
+                lo
+            } else if sbcpu_tri_less(b, c, axis) {
+                last
+            } else {
+                mid
+            }
+        }
+        let tp = tris[p]
+        tris[p] = tris[last]
+        tris[last] = tp
+        let pivot = tris[last]
+        let i = lo
+        for j in lo..last {
+            if sbcpu_tri_less(tris[j], pivot, axis) {
+                let ti = tris[i]
+                let tj = tris[j]
+                tris[i] = tj
+                tris[j] = ti
+                i = i + 1u64
+            }
+        }
+        let ti = tris[i]
+        let tl = tris[last]
+        tris[i] = tl
+        tris[last] = ti
+        if nth == i {
+            return
+        } else if nth < i {
+            hi = i
+        } else {
+            lo = i + 1u64
+        }
+    }
+}
+
+priv fn sbcpu_build_bvh(mut s: CpuSoft) {
+    let total = s.bvh_tris.len()
+    if total == 0u64 {
+        return
+    }
+    let work: Vec<sbcpu_BvhWork> = Vec.new<sbcpu_BvhWork>()
+    work.push(sbcpu_BvhWork {
+        start: 0u64,
+        end: total,
+        parent: std.u32.MAX,
+        right: false,
+    })
+    while work.len() > 0u64 {
+        let task = work.pop() ?? sbcpu_BvhWork {
+            start: 0u64,
+            end: 0u64,
+            parent: std.u32.MAX,
+            right: false,
+        }
+        let start = task.start
+        let end = task.end
+        let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+        let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+        for ti in start..end {
+            let t = s.bvh_tris[ti]
+            lo = ba_cloth_gpu.v3_min(lo, t.min)
+            hi = ba_cloth_gpu.v3_max(hi, t.max)
+        }
+        let count = end - start
+        let idx = s.bvh_nodes.len().to_u32()
+        if task.right {
+            s.bvh_nodes[task.parent.to_u64()].left_or_first = idx
+        }
+        if count <= 4u64 {
+            s.bvh_nodes.push(sbcpu_BvhNode {
+                min: lo,
+                max: hi,
+                left_or_first: start.to_u32(),
+                count: count.to_u32(),
+            })
+            continue
+        }
+        let ext = ba_cloth_gpu.v3_sub(hi, lo)
+        let axis = if ext[0u64] >= ext[1u64] && ext[0u64] >= ext[2u64] {
+            0u64
+        } else if ext[1u64] >= ext[2u64] {
+            1u64
+        } else {
+            2u64
+        }
+        let mid = start + count / 2u64
+        sbcpu_tri_select(mut s.bvh_tris.view_of_mut(), start, end, mid, axis)
+        s.bvh_nodes.push(sbcpu_BvhNode {
+            min: lo,
+            max: hi,
+            left_or_first: 0u32,
+            count: 0u32,
+        })
+        work.push(sbcpu_BvhWork {
+            start: mid,
+            end: end,
+            parent: idx,
+            right: true,
+        })
+        work.push(sbcpu_BvhWork {
+            start: start,
+            end: mid,
+            parent: idx,
+            right: false,
+        })
+    }
+}
+
+priv fn sbcpu_closest_on_tri(
+    p: [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+) -> [f32; 3] {
+    let ab = ba_cloth_gpu.v3_sub(b, a)
+    let ac = ba_cloth_gpu.v3_sub(c, a)
+    let ap = ba_cloth_gpu.v3_sub(p, a)
+    let d1 = ba_cloth_gpu.v3_dot(ab, ap)
+    let d2 = ba_cloth_gpu.v3_dot(ac, ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 {
+        return a
+    }
+    let bp = ba_cloth_gpu.v3_sub(p, b)
+    let d3 = ba_cloth_gpu.v3_dot(ab, bp)
+    let d4 = ba_cloth_gpu.v3_dot(ac, bp)
+    if d3 >= 0.0f32 && d4 <= d3 {
+        return b
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        return ba_cloth_gpu.v3_add(
+            a,
+            ba_cloth_gpu.v3_scale(ab, d1 / (d1 - d3)),
+        )
+    }
+    let cp = ba_cloth_gpu.v3_sub(p, c)
+    let d5 = ba_cloth_gpu.v3_dot(ab, cp)
+    let d6 = ba_cloth_gpu.v3_dot(ac, cp)
+    if d6 >= 0.0f32 && d5 <= d6 {
+        return c
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        return ba_cloth_gpu.v3_add(
+            a,
+            ba_cloth_gpu.v3_scale(ac, d2 / (d2 - d6)),
+        )
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        let num = d4 - d3
+        let den = num + (d5 - d6)
+        return ba_cloth_gpu.v3_add(
+            b,
+            ba_cloth_gpu.v3_scale(ba_cloth_gpu.v3_sub(c, b), num / den),
+        )
+    }
+    let denom = 1.0f32 / ((va + vb) + vc)
+    let p1 = ba_cloth_gpu.v3_add(a, ba_cloth_gpu.v3_scale(ab, vb * denom))
+    ba_cloth_gpu.v3_add(p1, ba_cloth_gpu.v3_scale(ac, vc * denom))
+}
+
+priv fn sbcpu_new(
+    initial: [[f32; 3]],
+    move inv_mass: Vec<f32>,
+    pins: [f32],
+    move tets: Vec<Tet>,
+    reinforced: bool,
+    move embedding: Vec<Embedding>,
+    friction: f32,
+    settings: ba_cloth_gpu.Settings,
+    body: [[f32; 3]],
+    faces: [[u32; 3]],
+) -> CpuSoft fails { ba_cloth_gpu.Error } {
+    ba_cloth_gpu.check_points(body, body.len())?
+    ba_cloth_gpu.check_faces(faces, body.len())?
+    if faces.len() > std.u32.MAX.to_u64() {
+        fail ba_cloth_gpu.err("collider too large")
+    }
+    let collider_bytes = body
+        .len()
+        .saturating_mul(3u64)
+        .saturating_mul(12u64)
+        .saturating_add(faces.len().saturating_mul(12u64))
+        .saturating_add(
+            faces.len().saturating_mul(std.mem.size_of<sbcpu_TriBounds>()),
+        )
+        .saturating_add(
+            faces
+                .len()
+                .saturating_mul(2u64)
+                .saturating_mul(std.mem.size_of<sbcpu_BvhNode>()),
+        )
+    let bytes = initial
+        .len()
+        .saturating_mul(64u64)
+        .saturating_add(tets.len().saturating_mul(std.mem.size_of<Tet>()))
+        .saturating_add(embedding.len().saturating_mul(32u64))
+        .saturating_add(collider_bytes)
+    let budget = ba_cloth_gpu.budget_bytes(settings.budget_mb)
+    if bytes > budget {
+        fail ba_cloth_gpu.err("XPBD memory budget exceeded")
+    }
+    let pos: Vec<[f32; 3]> = initial.to_vec()
+    let b: Vec<[f32; 3]> = body.to_vec()
+    let body_t1: Vec<[f32; 3]> =
+        Vec.filled<[f32; 3]>(b.len(), [0.0f32, 0.0f32, 0.0f32])
+    let bvh_tris: Vec<sbcpu_TriBounds> =
+        Vec.with_capacity<sbcpu_TriBounds>(faces.len())
+    let bvh_nodes: Vec<sbcpu_BvhNode> = Vec.with_capacity<sbcpu_BvhNode>(
+        faces.len().saturating_mul(2u64),
+    )
+    let prev = pos.clone()
+    let goal_a = pos.clone()
+    let goal_b = pos.clone()
+    let vel: Vec<[f32; 3]> =
+        Vec.filled<[f32; 3]>(pos.len(), [0.0f32, 0.0f32, 0.0f32])
+    let pins_vec: Vec<f32> = pins.to_vec()
+    let body_a = b.clone()
+    let faces_vec: Vec<[u32; 3]> = faces.to_vec()
+    let bvh_stack: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    let queued: Vec<Vec<[f32; 3]>> = Vec.new<Vec<[f32; 3]>>()
+    let stored_settings = settings.clone()
+    CpuSoft {
+        pos: move pos,
+        prev: move prev,
+        vel: move vel,
+        inv_mass: move inv_mass,
+        pins: move pins_vec,
+        goal_a: move goal_a,
+        goal_b: move goal_b,
+        body_a: move body_a,
+        body_b: move b,
+        body_t1: move body_t1,
+        faces: move faces_vec,
+        bvh_tris: move bvh_tris,
+        bvh_nodes: move bvh_nodes,
+        bvh_stack: move bvh_stack,
+        tets: move tets,
+        reinforced: reinforced,
+        embedding: move embedding,
+        settings: move stored_settings,
+        friction: friction,
+        first_frame: true,
+        launch: false,
+        queued: move queued,
+        bytes: bytes,
+    }
+}
+
+priv fn sbcpu_launch(mut s: CpuSoft) {
+    s.launch = true
+}
+
+priv fn sbcpu_enqueue(
+    mut s: CpuSoft,
+    goals: [[f32; 3]],
+    body: [[f32; 3]],
+) -> () fails { ba_cloth_gpu.Error } {
+    let n = s.pos.len()
+    ba_cloth_gpu.check_points(goals, n)?
+    ba_cloth_gpu.check_points(body, s.body_b.len())?
+    for i in 0u64..n {
+        s.goal_a[i] = s.goal_b[i]
+        s.goal_b[i] = goals[i]
+    }
+    for i in 0u64..body.len() {
+        s.body_a[i] = s.body_b[i]
+        s.body_b[i] = body[i]
+    }
+
+    let fps = s.settings.fps
+    let substeps = s.settings.substeps
+    let iterations = s.settings.iterations
+    let damping = s.settings.damping
+    let gravity = s.settings.gravity
+    let follow = s.settings.follow
+    let pin_compliance = s.settings.pin_compliance
+    let speed_limit = s.settings.speed_limit
+    let thickness = s.settings.thickness
+
+    let steps = substeps.to_f32()
+    let dt = 1.0f32 / (fps * steps)
+    let decay = std.f32.exp((-dt) * damping)
+    let launch = s.launch
+    s.launch = false
+    let follow_x = if s.first_frame && !launch {
+        0.0f32
+    } else {
+        follow
+    }
+    let reinforced = s.reinforced
+    let tets_len = s.tets.len()
+
+    for k in 0u64..substeps.to_u64() {
+        let t0 = k.to_f32() / steps
+        let t1 = (k + 1u64).to_f32() / steps
+        let do_launch = k == 0u64 && launch
+        let rate = (t1 - t0) / dt
+
+        // Predict (mirrors cloth.wgsl).
+        for i in 0u64..n {
+            let p = s.pos[i]
+            s.prev[i] = p
+            let goal = ba_cloth_gpu.v3_lerp(s.goal_a[i], s.goal_b[i], t1)
+            let w = s.inv_mass[i]
+            if w == 0.0f32 {
+                s.pos[i] = goal
+                continue
+            }
+            let carried = ba_cloth_gpu.v3_scale(
+                ba_cloth_gpu.v3_sub(s.goal_b[i], s.goal_a[i]),
+                rate,
+            )
+            let vel = s.vel[i]
+            if do_launch {
+                vel = ba_cloth_gpu.v3_add(vel, carried)
+            }
+            let v = ba_cloth_gpu.v3_add(
+                ba_cloth_gpu.v3_scale(vel, decay),
+                ba_cloth_gpu.v3_scale(gravity, dt),
+            )
+            if follow_x > 0.0f32 {
+                v = ba_cloth_gpu.v3_add(
+                    v,
+                    ba_cloth_gpu.v3_scale(carried, follow_x * (1.0f32 - decay)),
+                )
+            }
+            let pin = s.pins[i]
+            let weight = ((w * dt) * dt) * pin
+            let denom = weight + pin_compliance * (1.0f32 - pin)
+            let blend = weight / std.f32.max(denom, 1.0e-20f32)
+            let inertial = ba_cloth_gpu.v3_add(
+                p,
+                ba_cloth_gpu.v3_scale(sbcpu_cap(v, speed_limit), dt),
+            )
+            s.pos[i] = ba_cloth_gpu.v3_add(
+                inertial,
+                ba_cloth_gpu.v3_scale(ba_cloth_gpu.v3_sub(goal, inertial), blend),
+            )
+        }
+
+        // Coupled Stable Neo-Hookean XPBD tet projection (mirrors tet.wgsl).
+        for sweep in 0u64..iterations.to_u64() {
+            for ti in 0u64..tets_len {
+                let tet_ids = s.tets[ti].ids
+                let tet_inverse = s.tets[ti].inverse
+                let tet_fibres = s.tets[ti].fibres
+                let tet_lambda = s.tets[ti].lambda
+                let i0 = tet_ids[0u64].to_u64()
+                let i1 = tet_ids[1u64].to_u64()
+                let i2 = tet_ids[2u64].to_u64()
+                let i3 = tet_ids[3u64].to_u64()
+                let w = [
+                    s.inv_mass[i0],
+                    s.inv_mass[i1],
+                    s.inv_mass[i2],
+                    s.inv_mass[i3],
+                ]
+                if w[0u64] == 0.0f32
+                    && w[1u64] == 0.0f32
+                    && w[2u64] == 0.0f32
+                    && w[3u64] == 0.0f32
+                {
+                    continue
+                }
+                let a = s.pos[i0]
+                let b = s.pos[i1]
+                let c = s.pos[i2]
+                let d = s.pos[i3]
+                let inv = ba_cloth_gpu.m3_from_cols(
+                    [
+                        tet_inverse[0u64][0u64],
+                        tet_inverse[0u64][1u64],
+                        tet_inverse[0u64][2u64],
+                    ],
+                    [
+                        tet_inverse[1u64][0u64],
+                        tet_inverse[1u64][1u64],
+                        tet_inverse[1u64][2u64],
+                    ],
+                    [
+                        tet_inverse[2u64][0u64],
+                        tet_inverse[2u64][1u64],
+                        tet_inverse[2u64][2u64],
+                    ],
+                )
+                let f = ba_cloth_gpu.m3_mul(
+                    ba_cloth_gpu.m3_from_cols(
+                        ba_cloth_gpu.v3_sub(b, a),
+                        ba_cloth_gpu.v3_sub(c, a),
+                        ba_cloth_gpu.v3_sub(d, a),
+                    ),
+                    inv,
+                )
+                let cof = sbcpu_cofactor(f)
+                let j = ba_cloth_gpu.v3_dot(
+                    [f[0u64], f[1u64], f[2u64]],
+                    [cof[0u64], cof[1u64], cof[2u64]],
+                )
+                let inv_t = ba_cloth_gpu.m3_transpose(inv)
+                let h = sbcpu_gradients(ba_cloth_gpu.m3_mul(cof, inv_t))
+
+                if sbcpu_inner(cof, cof) < 1.0e-10f32 {
+                    let inv_det = 1.0f32 / ba_cloth_gpu.m3_det(inv)
+                    let rest = sbcpu_m3_scale(
+                        ba_cloth_gpu.m3_transpose(sbcpu_cofactor(inv)),
+                        inv_det,
+                    )
+                    let rest_x = [rest[0u64], rest[1u64], rest[2u64]]
+                    let rest_y = [rest[3u64], rest[4u64], rest[5u64]]
+                    let rest_z = [rest[6u64], rest[7u64], rest[8u64]]
+                    let sum = ba_cloth_gpu.v3_add(
+                        ba_cloth_gpu.v3_add(ba_cloth_gpu.v3_add(a, b), c),
+                        d,
+                    )
+                    let sub1 = ba_cloth_gpu.v3_sub(sum, rest_x)
+                    let sub2 = ba_cloth_gpu.v3_sub(sub1, rest_y)
+                    let sub3 = ba_cloth_gpu.v3_sub(sub2, rest_z)
+                    let origin = ba_cloth_gpu.v3_scale(sub3, 0.25f32)
+                    let targets = [
+                        origin,
+                        ba_cloth_gpu.v3_add(origin, rest_x),
+                        ba_cloth_gpu.v3_add(origin, rest_y),
+                        ba_cloth_gpu.v3_add(origin, rest_z),
+                    ]
+                    let ids = [i0, i1, i2, i3]
+                    for m_idx in 0u64..4u64 {
+                        let idx = ids[m_idx]
+                        if s.inv_mass[idx] > 0.0f32 {
+                            let target = targets[m_idx]
+                            s.prev[idx] = ba_cloth_gpu.v3_add(
+                                s.prev[idx],
+                                ba_cloth_gpu.v3_sub(target, s.pos[idx]),
+                            )
+                            s.pos[idx] = target
+                        }
+                    }
+                    s.tets[ti].lambda = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    continue
+                }
+                if j < 0.0f32 {
+                    let scores = [
+                        w[0u64] * ba_cloth_gpu.v3_len2(h[0u64]),
+                        w[1u64] * ba_cloth_gpu.v3_len2(h[1u64]),
+                        w[2u64] * ba_cloth_gpu.v3_len2(h[2u64]),
+                        w[3u64] * ba_cloth_gpu.v3_len2(h[3u64]),
+                    ]
+                    let best_k = 0u64
+                    let best = scores[0u64]
+                    for kk in 1u64..4u64 {
+                        let ord = ba_cloth_gpu.f32_cmp(scores[kk], best)
+                        if ord is .Greater || ord is .Equal {
+                            best = scores[kk]
+                            best_k = kk
+                        }
+                    }
+                    if best > 0.0f32 {
+                        let wk = w[best_k]
+                        let scl = ((-2.0f32 * j) * wk) / best
+                        let delta = ba_cloth_gpu.v3_scale(h[best_k], scl)
+                        let shift = if w[0u64] > 0.0f32
+                            && w[1u64] > 0.0f32
+                            && w[2u64] > 0.0f32
+                            && w[3u64] > 0.0f32
+                        {
+                            let sum_m = (((1.0f32 / w[0u64]) + (1.0f32 / w[1u64]))
+                                + (1.0f32 / w[2u64]))
+                                + (1.0f32 / w[3u64])
+                            ba_cloth_gpu.v3_scale(delta, (1.0f32 / wk) / sum_m)
+                        } else {
+                            [0.0f32, 0.0f32, 0.0f32]
+                        }
+                        let pts = [a, b, c, d]
+                        let ids = [i0, i1, i2, i3]
+                        for m_idx in 0u64..4u64 {
+                            let idx = ids[m_idx]
+                            if s.inv_mass[idx] > 0.0f32 {
+                                let add_end = if m_idx == best_k {
+                                    delta
+                                } else {
+                                    [0.0f32, 0.0f32, 0.0f32]
+                                }
+                                let target = ba_cloth_gpu.v3_sub(
+                                    ba_cloth_gpu.v3_add(pts[m_idx], add_end),
+                                    shift,
+                                )
+                                s.prev[idx] = ba_cloth_gpu.v3_add(
+                                    s.prev[idx],
+                                    ba_cloth_gpu.v3_sub(target, s.pos[idx]),
+                                )
+                                s.pos[idx] = target
+                            }
+                        }
+                        s.tets[ti].lambda = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                        continue
+                    }
+                }
+
+                let norm = std.f32.sqrt(sbcpu_inner(f, f))
+                let g = sbcpu_gradients(sbcpu_m3_scale(
+                    ba_cloth_gpu.m3_mul(f, inv_t),
+                    1.0f32 / norm,
+                ))
+                let ax = tet_inverse[0u64][3u64]
+                let ay = tet_inverse[1u64][3u64]
+                let offset = tet_inverse[2u64][3u64]
+                let px = if sweep == 0u64 { 0.0f32 } else { tet_lambda[0u64] }
+                let py = if sweep == 0u64 { 0.0f32 } else { tet_lambda[1u64] }
+                let rhs_x = (-((j - 1.0f32) - offset)) - (ax * px)
+                let rhs_y = (-norm) - (ay * py)
+                let hh_raw = sbcpu_weighted(h, h, w)
+                let gh = sbcpu_weighted(g, h, w)
+                let hh = hh_raw + ax
+                let ratio = gh / hh
+                let r = [
+                    ba_cloth_gpu.v3_sub(
+                        g[0u64],
+                        ba_cloth_gpu.v3_scale(h[0u64], ratio),
+                    ),
+                    ba_cloth_gpu.v3_sub(
+                        g[1u64],
+                        ba_cloth_gpu.v3_scale(h[1u64], ratio),
+                    ),
+                    ba_cloth_gpu.v3_sub(
+                        g[2u64],
+                        ba_cloth_gpu.v3_scale(h[2u64], ratio),
+                    ),
+                    ba_cloth_gpu.v3_sub(
+                        g[3u64],
+                        ba_cloth_gpu.v3_scale(h[3u64], ratio),
+                    ),
+                ]
+                let dl = rhs_x / hh
+                let num_dd = rhs_y - (ratio * rhs_x)
+                let den_dd = (sbcpu_weighted(r, r, w) + ay)
+                    + ((ratio * ratio) * ax)
+                let dd = num_dd / den_dd
+                let gh_over_hh = gh / std.f32.max(hh_raw, 1.0e-16f32)
+                let grad = sbcpu_gradients(inv_t)
+                let beta = ay
+                    / (ay + (0.25f32 * sbcpu_weighted(grad, grad, w)))
+                let one_minus_beta = 1.0f32 - beta
+                tet_lambda[0u64] = (px + dl) - (ratio * dd)
+                tet_lambda[1u64] = py + dd
+                if w[0u64] > 0.0f32 {
+                    let tangent = ba_cloth_gpu.v3_sub(
+                        g[0u64],
+                        ba_cloth_gpu.v3_scale(h[0u64], gh_over_hh),
+                    )
+                    let tang_term = ba_cloth_gpu.v3_add(
+                        ba_cloth_gpu.v3_scale(h[0u64], dl),
+                        ba_cloth_gpu.v3_scale(
+                            ba_cloth_gpu.v3_sub(
+                                r[0u64],
+                                ba_cloth_gpu.v3_scale(tangent, one_minus_beta),
+                            ),
+                            dd,
+                        ),
+                    )
+                    a = ba_cloth_gpu.v3_add(
+                        a,
+                        ba_cloth_gpu.v3_scale(tang_term, w[0u64]),
+                    )
+                }
+                if w[1u64] > 0.0f32 {
+                    let tangent = ba_cloth_gpu.v3_sub(
+                        g[1u64],
+                        ba_cloth_gpu.v3_scale(h[1u64], gh_over_hh),
+                    )
+                    let tang_term = ba_cloth_gpu.v3_add(
+                        ba_cloth_gpu.v3_scale(h[1u64], dl),
+                        ba_cloth_gpu.v3_scale(
+                            ba_cloth_gpu.v3_sub(
+                                r[1u64],
+                                ba_cloth_gpu.v3_scale(tangent, one_minus_beta),
+                            ),
+                            dd,
+                        ),
+                    )
+                    b = ba_cloth_gpu.v3_add(
+                        b,
+                        ba_cloth_gpu.v3_scale(tang_term, w[1u64]),
+                    )
+                }
+                if w[2u64] > 0.0f32 {
+                    let tangent = ba_cloth_gpu.v3_sub(
+                        g[2u64],
+                        ba_cloth_gpu.v3_scale(h[2u64], gh_over_hh),
+                    )
+                    let tang_term = ba_cloth_gpu.v3_add(
+                        ba_cloth_gpu.v3_scale(h[2u64], dl),
+                        ba_cloth_gpu.v3_scale(
+                            ba_cloth_gpu.v3_sub(
+                                r[2u64],
+                                ba_cloth_gpu.v3_scale(tangent, one_minus_beta),
+                            ),
+                            dd,
+                        ),
+                    )
+                    c = ba_cloth_gpu.v3_add(
+                        c,
+                        ba_cloth_gpu.v3_scale(tang_term, w[2u64]),
+                    )
+                }
+                if w[3u64] > 0.0f32 {
+                    let tangent = ba_cloth_gpu.v3_sub(
+                        g[3u64],
+                        ba_cloth_gpu.v3_scale(h[3u64], gh_over_hh),
+                    )
+                    let tang_term = ba_cloth_gpu.v3_add(
+                        ba_cloth_gpu.v3_scale(h[3u64], dl),
+                        ba_cloth_gpu.v3_scale(
+                            ba_cloth_gpu.v3_sub(
+                                r[3u64],
+                                ba_cloth_gpu.v3_scale(tangent, one_minus_beta),
+                            ),
+                            dd,
+                        ),
+                    )
+                    d = ba_cloth_gpu.v3_add(
+                        d,
+                        ba_cloth_gpu.v3_scale(tang_term, w[3u64]),
+                    )
+                }
+                // Tension-only Green strain: E/2 * max(0,(|Fa|²-1)/2)².
+                // Use the updated positions for each family, as in tet.wgsl.
+                if reinforced {
+                    for fi in 0u64..2u64 {
+                        let fibre = tet_fibres[fi]
+                        let alpha = fibre[3u64]
+                        if alpha == 0.0f32 {
+                            continue
+                        }
+                        let ba = ba_cloth_gpu.v3_sub(b, a)
+                        let ca = ba_cloth_gpu.v3_sub(c, a)
+                        let da = ba_cloth_gpu.v3_sub(d, a)
+                        let vv = ba_cloth_gpu.v3_add(
+                            ba_cloth_gpu.v3_add(
+                                ba_cloth_gpu.v3_scale(ba, fibre[0u64]),
+                                ba_cloth_gpu.v3_scale(ca, fibre[1u64]),
+                            ),
+                            ba_cloth_gpu.v3_scale(da, fibre[2u64]),
+                        )
+                        let v2 = ba_cloth_gpu.v3_len2(vv)
+                        let strain = 0.5f32 * (v2 - 1.0f32)
+                        let last = if sweep == 0u64 {
+                            0.0f32
+                        } else {
+                            tet_lambda[fi + 2u64]
+                        }
+                        if strain <= 0.0f32 && last == 0.0f32 {
+                            tet_lambda[fi + 2u64] = 0.0f32
+                            continue
+                        }
+                        let fsum = (fibre[0u64] + fibre[1u64]) + fibre[2u64]
+                        let coeff = [-fsum, fibre[0u64], fibre[1u64], fibre[2u64]]
+                        let coeff_sq = ba_cloth_gpu.v4_mul(coeff, coeff)
+                        let denom = (v2 * ba_cloth_gpu.v4_dot(w, coeff_sq)) + alpha
+                        let delta = std.f32.min(
+                            ((-strain) - (alpha * last)) / denom,
+                            -last,
+                        )
+                        tet_lambda[fi + 2u64] = last + delta
+                        if delta != 0.0f32 {
+                            let step = ba_cloth_gpu.v3_scale(vv, delta)
+                            if w[0u64] > 0.0f32 {
+                                a = ba_cloth_gpu.v3_add(
+                                    a,
+                                    ba_cloth_gpu.v3_scale(
+                                        step,
+                                        w[0u64] * coeff[0u64],
+                                    ),
+                                )
+                            }
+                            if w[1u64] > 0.0f32 {
+                                b = ba_cloth_gpu.v3_add(
+                                    b,
+                                    ba_cloth_gpu.v3_scale(
+                                        step,
+                                        w[1u64] * coeff[1u64],
+                                    ),
+                                )
+                            }
+                            if w[2u64] > 0.0f32 {
+                                c = ba_cloth_gpu.v3_add(
+                                    c,
+                                    ba_cloth_gpu.v3_scale(
+                                        step,
+                                        w[2u64] * coeff[2u64],
+                                    ),
+                                )
+                            }
+                            if w[3u64] > 0.0f32 {
+                                d = ba_cloth_gpu.v3_add(
+                                    d,
+                                    ba_cloth_gpu.v3_scale(
+                                        step,
+                                        w[3u64] * coeff[3u64],
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+                s.tets[ti].lambda = tet_lambda
+                if w[0u64] > 0.0f32 {
+                    s.pos[i0] = a
+                }
+                if w[1u64] > 0.0f32 {
+                    s.pos[i1] = b
+                }
+                if w[2u64] > 0.0f32 {
+                    s.pos[i2] = c
+                }
+                if w[3u64] > 0.0f32 {
+                    s.pos[i3] = d
+                }
+            }
+        }
+
+        // Deterministic BVH-accelerated collider projection.
+        if !s.faces.is_empty() {
+            let thick = thickness
+            let thick4 = thick * 4.0f32
+            let max_d2 = thick4 * thick4
+            for bi in 0u64..s.body_t1.len() {
+                s.body_t1[bi] =
+                    ba_cloth_gpu.v3_lerp(s.body_a[bi], s.body_b[bi], t1)
+            }
+            s.bvh_tris.clear()
+            for fi in 0u64..s.faces.len() {
+                let face = s.faces[fi]
+                let a1 = s.body_t1[face[0u64].to_u64()]
+                let b1 = s.body_t1[face[1u64].to_u64()]
+                let c1 = s.body_t1[face[2u64].to_u64()]
+                let mn = ba_cloth_gpu.v3_min(ba_cloth_gpu.v3_min(a1, b1), c1)
+                let mx = ba_cloth_gpu.v3_max(ba_cloth_gpu.v3_max(a1, b1), c1)
+                let center =
+                    ba_cloth_gpu.v3_scale(ba_cloth_gpu.v3_add(mn, mx), 0.5f32)
+                s.bvh_tris.push(sbcpu_TriBounds {
+                    min: mn,
+                    max: mx,
+                    center: center,
+                    face: fi.to_u32(),
+                })
+            }
+            s.bvh_nodes.clear()
+            sbcpu_build_bvh(mut s)
+
+            for i in 0u64..n {
+                if s.inv_mass[i] == 0.0f32 {
+                    continue
+                }
+                let p = s.pos[i]
+                let best_d2 = max_d2
+                let best_face = std.u32.MAX
+                let has_best = false
+                let best_q = [0.0f32, 0.0f32, 0.0f32]
+                let best_nm = [0.0f32, 0.0f32, 0.0f32]
+                let best_disp = [0.0f32, 0.0f32, 0.0f32]
+                s.bvh_stack.clear()
+                s.bvh_stack.push(0u32)
+                while s.bvh_stack.len() > 0u64 {
+                    let ni = s.bvh_stack.pop() ?? 0u32
+                    let node = s.bvh_nodes[ni.to_u64()]
+                    if sbcpu_aabb_dist2(p, node.min, node.max) > best_d2 {
+                        continue
+                    }
+                    if node.count > 0u32 {
+                        let start = node.left_or_first.to_u64()
+                        let end = start + node.count.to_u64()
+                        for tj in start..end {
+                            let tb = s.bvh_tris[tj]
+                            if sbcpu_aabb_dist2(p, tb.min, tb.max) > best_d2 {
+                                continue
+                            }
+                            let face = s.faces[tb.face.to_u64()]
+                            let a1 = s.body_t1[face[0u64].to_u64()]
+                            let b1 = s.body_t1[face[1u64].to_u64()]
+                            let c1 = s.body_t1[face[2u64].to_u64()]
+                            let q = sbcpu_closest_on_tri(p, a1, b1, c1)
+                            let d2 = ba_cloth_gpu.v3_len2(
+                                ba_cloth_gpu.v3_sub(p, q),
+                            )
+                            if d2 < best_d2
+                                || (d2 == best_d2 && tb.face < best_face)
+                            {
+                                let n_raw = ba_cloth_gpu.v3_cross(
+                                    ba_cloth_gpu.v3_sub(b1, a1),
+                                    ba_cloth_gpu.v3_sub(c1, a1),
+                                )
+                                let n_len = ba_cloth_gpu.v3_len(n_raw)
+                                let rcp = 1.0f32 / n_len
+                                if std.f32.is_finite(rcp) && rcp > 0.0f32 {
+                                    let nm = ba_cloth_gpu.v3_scale(n_raw, rcp)
+                                    let a0 = ba_cloth_gpu.v3_lerp(
+                                        s.body_a[face[0u64].to_u64()],
+                                        s.body_b[face[0u64].to_u64()],
+                                        t0,
+                                    )
+                                    best_d2 = d2
+                                    best_face = tb.face
+                                    best_q = q
+                                    best_nm = nm
+                                    best_disp = ba_cloth_gpu.v3_sub(a1, a0)
+                                    has_best = true
+                                }
+                            }
+                        }
+                    } else {
+                        let left = ni + 1u32
+                        let right = node.left_or_first
+                        let dl = sbcpu_aabb_dist2(
+                            p,
+                            s.bvh_nodes[left.to_u64()].min,
+                            s.bvh_nodes[left.to_u64()].max,
+                        )
+                        let dr = sbcpu_aabb_dist2(
+                            p,
+                            s.bvh_nodes[right.to_u64()].min,
+                            s.bvh_nodes[right.to_u64()].max,
+                        )
+                        if dl <= dr {
+                            if dr <= best_d2 {
+                                s.bvh_stack.push(right)
+                            }
+                            if dl <= best_d2 {
+                                s.bvh_stack.push(left)
+                            }
+                        } else {
+                            if dl <= best_d2 {
+                                s.bvh_stack.push(left)
+                            }
+                            if dr <= best_d2 {
+                                s.bvh_stack.push(right)
+                            }
+                        }
+                    }
+                }
+                if has_best {
+                    let signed = ba_cloth_gpu.v3_dot(
+                        ba_cloth_gpu.v3_sub(p, best_q),
+                        best_nm,
+                    )
+                    if signed < thick && signed > ((-thick) * 4.0f32) {
+                        let pen = thick - signed
+                        p = ba_cloth_gpu.v3_add(
+                            p,
+                            ba_cloth_gpu.v3_scale(best_nm, pen),
+                        )
+                        if s.friction > 0.0f32 {
+                            let rel = ba_cloth_gpu.v3_sub(
+                                ba_cloth_gpu.v3_sub(p, s.prev[i]),
+                                best_disp,
+                            )
+                            let tang = ba_cloth_gpu.v3_sub(
+                                rel,
+                                ba_cloth_gpu.v3_scale(
+                                    best_nm,
+                                    ba_cloth_gpu.v3_dot(rel, best_nm),
+                                ),
+                            )
+                            let tl = ba_cloth_gpu.v3_len(tang)
+                            let max_f = s.friction * pen
+                            if tl > 1.0e-12f32 {
+                                let pull = std.f32.min(max_f / tl, 1.0f32)
+                                p = ba_cloth_gpu.v3_sub(
+                                    p,
+                                    ba_cloth_gpu.v3_scale(tang, pull),
+                                )
+                            }
+                        }
+                        s.pos[i] = p
+                    }
+                }
+            }
+        }
+
+        // Velocity update.
+        let inv_dt = 1.0f32 / dt
+        for i in 0u64..n {
+            if s.inv_mass[i] == 0.0f32 {
+                s.vel[i] = [0.0f32, 0.0f32, 0.0f32]
+            } else {
+                s.vel[i] = sbcpu_cap(
+                    ba_cloth_gpu.v3_scale(
+                        ba_cloth_gpu.v3_sub(s.pos[i], s.prev[i]),
+                        inv_dt,
+                    ),
+                    speed_limit,
+                )
+            }
+        }
+    }
+
+    s.first_frame = false
+
+    // Embed surface vertices from cage nodes.
+    let out: Vec<[f32; 3]> =
+        Vec.with_capacity<[f32; 3]>(s.embedding.len())
+    for ei in 0u64..s.embedding.len() {
+        let e = s.embedding[ei]
+        let p = [0.0f32, 0.0f32, 0.0f32]
+        for ek in 0u64..4u64 {
+            p = ba_cloth_gpu.v3_add(
+                p,
+                ba_cloth_gpu.v3_scale(
+                    s.pos[e.ids[ek].to_u64()],
+                    e.weights[ek],
+                ),
+            )
+        }
+        out.push(p)
+    }
+    s.queued.push(move out)
+}
+
+priv fn sbcpu_drain(mut s: CpuSoft) -> Vec<Vec<[f32; 3]>> {
+    std.mem.replace<Vec<Vec<[f32; 3]>>>(
+        mut s.queued,
+        Vec.new<Vec<[f32; 3]>>(),
+    )
+}
+
+priv fn sbcpu_bytes(s: CpuSoft) -> u64 {
+    s.bytes
+}

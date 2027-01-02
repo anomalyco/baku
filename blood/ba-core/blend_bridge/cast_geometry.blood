@@ -1,0 +1,313 @@
+namespace ba_core.blend_bridge.cast_geometry
+
+// Blender 5.3 MOD_cast.cc evaluator (sphere, cylinder, and cuboid modes).
+
+priv const INVERT_VGROUP: i64 = 1i64
+priv const CAST_X: i64 = 2i64
+priv const CAST_Y: i64 = 4i64
+priv const CAST_Z: i64 = 8i64
+priv const USE_OB_TRANSFORM: i64 = 16i64
+priv const SIZE_FROM_RADIUS: i64 = 32i64
+
+priv const TYPE_SPHERE: i64 = 0i64
+priv const TYPE_CYLINDER: i64 = 1i64
+priv const TYPE_CUBOID: i64 = 2i64
+
+priv fn invert(m: math.Mat4) -> Option<math.Mat4> {
+    let det = m.determinant()
+    if !std.f32.is_finite(det) || det == 0.0f32 {
+        return .None
+    }
+    let .Some(inv) = m.try_inverse() else {
+        return .None
+    }
+    if math.Mat4.is_finite(inv) {
+        return .Some(inv)
+    }
+    .None
+}
+
+priv fn cast_axis(v: math.Vec3, coord: u64) -> f32 {
+    if coord == 0u64 { return v.x }
+    if coord == 1u64 { return v.y }
+    v.z
+}
+
+priv fn cast_world(file: ba_blend.Blend, nodes: ba_core.blend_bridge.nodes_mesh.NodesContext, old: u64) -> Option<math.Mat4> {
+    if nodes.worlds.lookup(old) is .Some(m) {
+        return .Some(m)
+    }
+    let .Some(w) = file.object_world(old) else {
+        return .None
+    }
+    .Some(ba_core.mat4_from_cols_arr(w))
+}
+
+priv fn cast_group_weight(weights: Vec<Vec<(u32, f32)>>, i: u64, g: u32) -> f32 {
+    if i >= weights.len() {
+        return 0.0f32
+    }
+    let list = weights[i]
+    for k in 0u64..list.len() {
+        if list[k].0 == g {
+            return list[k].1
+        }
+    }
+    0.0f32
+}
+
+pub fn apply(
+    file: ba_blend.Blend,
+    owner: ba_blend.Object,
+    old: u64,
+    mesh: ba_blend.Mesh,
+    nodes: ba_core.blend_bridge.nodes_mesh.NodesContext
+) -> Option<ba_blend.Mesh> {
+    let .Some(raw) = file.get(old) else {
+        return .None
+    }
+    if raw.ty != "CastModifierData" {
+        return .None
+    }
+    let cast_type = raw.int("type")
+    if cast_type != TYPE_SPHERE && cast_type != TYPE_CYLINDER && cast_type != TYPE_CUBOID {
+        return .None
+    }
+    let flag0 = raw.int("flag")
+    let flag = if cast_type == TYPE_CYLINDER { flag0 & (~CAST_Z) } else { flag0 }
+    if (flag & (CAST_X | CAST_Y | CAST_Z)) == 0i64 || mesh.positions.is_empty() {
+        return .Some(mesh.clone())
+    }
+    let fac_orig = raw.float("fac")
+    let radius = raw.float("radius")
+    let size = raw.float("size")
+    if !std.f32.is_finite(fac_orig) || !std.f32.is_finite(radius) || !std.f32.is_finite(size) {
+        return .None
+    }
+    let has_radius = radius > std.f32.EPSILON
+    let invert_vg = (flag & INVERT_VGROUP) != 0i64
+    let defgrp_name = raw.string("defgrp_name")
+    let group_idx: Option<u32> = .None
+    if !defgrp_name.is_empty() {
+        for gi in 0u64..mesh.vertex_groups.len() {
+            if mesh.vertex_groups[gi] == defgrp_name {
+                if gi <= 4294967295u64 {
+                    group_idx = .Some(gi.to_u32())
+                }
+                break
+            }
+        }
+    }
+    let use_dvert = group_idx is .Some(_) && !mesh.weights.is_empty()
+
+    let ctrl_old = raw.ptr("object")
+    let center = math.Vec3.ZERO
+    let mat = math.Mat4.IDENTITY
+    let imat = math.Mat4.IDENTITY
+    let has_ctrl = ctrl_old != 0u64
+    if has_ctrl {
+        let .Some(owner_world) = cast_world(file, nodes, owner.old) else {
+            return .None
+        }
+        let .Some(ctrl_world) = cast_world(file, nodes, ctrl_old) else {
+            return .None
+        }
+        if (flag & USE_OB_TRANSFORM) != 0i64 {
+            let .Some(ctrl_inv) = invert(ctrl_world) else {
+                return .None
+            }
+            mat = math.Mat4.mul(ctrl_inv, owner_world)
+            let .Some(inv_mat) = invert(mat) else {
+                return .None
+            }
+            imat = inv_mat
+        }
+        let .Some(world_to_obj) = invert(owner_world) else {
+            return .None
+        }
+        let ctrl_center = ctrl_world.w_axis.truncate()
+        center = world_to_obj.transform_point3(ctrl_center)
+    }
+
+    let out = mesh.clone()
+    out.normals.clear()
+    out.custom_normals = .None
+
+    if cast_type == TYPE_CUBOID {
+        let min_b: math.Vec3 = math.Vec3.ZERO
+        let max_b: math.Vec3 = math.Vec3.ZERO
+        if ((flag & SIZE_FROM_RADIUS) != 0i64) && has_radius {
+            min_b = math.Vec3.splat(-radius)
+            max_b = math.Vec3.splat(radius)
+        } else if ((flag & SIZE_FROM_RADIUS) == 0i64) && size > 0.0f32 {
+            min_b = math.Vec3.splat(-size)
+            max_b = math.Vec3.splat(size)
+        } else {
+            let mn = math.Vec3.splat(std.f32.INFINITY)
+            let mx = math.Vec3.splat(std.f32.NEG_INFINITY)
+            if has_ctrl {
+                mn = math.Vec3.min(mn, center)
+                mx = math.Vec3.max(mx, center)
+                for pi in 0u64..out.positions.len() {
+                    let v = math.Vec3.sub(ba_core.v3_arr(out.positions[pi]), center)
+                    mn = math.Vec3.min(mn, v)
+                    mx = math.Vec3.max(mx, v)
+                }
+            } else {
+                for pi in 0u64..out.positions.len() {
+                    let v = ba_core.v3_arr(out.positions[pi])
+                    mn = math.Vec3.min(mn, v)
+                    mx = math.Vec3.max(mx, v)
+                }
+            }
+            let sym = math.Vec3.new(
+                std.f32.max(std.f32.abs(mn.x), std.f32.abs(mx.x)),
+                std.f32.max(std.f32.abs(mn.y), std.f32.abs(mx.y)),
+                std.f32.max(std.f32.abs(mn.z), std.f32.abs(mx.z))
+            )
+            min_b = sym.neg()
+            max_b = sym
+        }
+
+        for i in 0u64..out.positions.len() {
+            let tmp0 = ba_core.v3_arr(out.positions[i])
+            let tmp1 = if has_ctrl {
+                if (flag & USE_OB_TRANSFORM) != 0i64 {
+                    mat.transform_point3(tmp0)
+                } else {
+                    tmp0.sub(center)
+                }
+            } else {
+                tmp0
+            }
+            if has_radius && (std.f32.abs(tmp1.x) > radius || std.f32.abs(tmp1.y) > radius || std.f32.abs(tmp1.z) > radius) {
+                continue
+            }
+            let fac = fac_orig
+            let skip = false
+            if use_dvert && group_idx is .Some(g) {
+                let raw_w = cast_group_weight(out.weights, i, g)
+                let w = if invert_vg { 1.0f32 - raw_w } else { raw_w }
+                if w == 0.0f32 {
+                    skip = true
+                } else {
+                    fac = fac_orig * w
+                }
+            }
+            if skip {
+                continue
+            }
+            let facm = 1.0f32 - fac
+            let apex = math.Vec3.new(
+                if tmp1.x > 0.0f32 { max_b.x } else { min_b.x },
+                if tmp1.y > 0.0f32 { max_b.y } else { min_b.y },
+                if tmp1.z > 0.0f32 { max_b.z } else { min_b.z }
+            )
+            let d0 = tmp1.x / apex.x
+            let d1 = tmp1.y / apex.y
+            let d2 = tmp1.z / apex.z
+            let dmax = d0
+            let coord = 0u64
+            if d1 > dmax {
+                dmax = d1
+                coord = 1u64
+            }
+            if d2 > dmax {
+                coord = 2u64
+            }
+            let tc = cast_axis(tmp1, coord)
+            if std.f32.abs(tc) < std.f32.EPSILON {
+                continue
+            }
+            let fbb = cast_axis(apex, coord) / tc
+            let tmp2 = math.Vec3.new(
+                if (flag & CAST_X) != 0i64 { facm * tmp1.x + fac * tmp1.x * fbb } else { tmp1.x },
+                if (flag & CAST_Y) != 0i64 { facm * tmp1.y + fac * tmp1.y * fbb } else { tmp1.y },
+                if (flag & CAST_Z) != 0i64 { facm * tmp1.z + fac * tmp1.z * fbb } else { tmp1.z }
+            )
+            let tmp3 = if has_ctrl {
+                if (flag & USE_OB_TRANSFORM) != 0i64 {
+                    imat.transform_point3(tmp2)
+                } else {
+                    tmp2.add(center)
+                }
+            } else {
+                tmp2
+            }
+            if !math.Vec3.is_finite(tmp3) {
+                return .None
+            }
+            out.positions[i] = [tmp3.x, tmp3.y, tmp3.z]
+        }
+        return .Some(out)
+    }
+
+    let len0 = if (flag & SIZE_FROM_RADIUS) != 0i64 { radius } else { size }
+    let len = len0
+    if len <= 0.0f32 {
+        let sum = 0.0f32
+        for pi in 0u64..out.positions.len() {
+            sum += center.distance(ba_core.v3_arr(out.positions[pi]))
+        }
+        len = sum / out.positions.len().to_f32()
+        if len == 0.0f32 {
+            len = 10.0f32
+        }
+    }
+
+    for i in 0u64..out.positions.len() {
+        let tmp0 = ba_core.v3_arr(out.positions[i])
+        let tmp1 = if has_ctrl {
+            if (flag & USE_OB_TRANSFORM) != 0i64 {
+                mat.transform_point3(tmp0)
+            } else {
+                tmp0.sub(center)
+            }
+        } else {
+            tmp0
+        }
+        let vec0 = if cast_type == TYPE_CYLINDER {
+            math.Vec3.new(tmp1.x, tmp1.y, 0.0f32)
+        } else {
+            tmp1
+        }
+        if has_radius && vec0.length() > radius {
+            continue
+        }
+        let fac = fac_orig
+        let skip = false
+        if use_dvert && group_idx is .Some(g) {
+            let raw_w = cast_group_weight(out.weights, i, g)
+            let w = if invert_vg { 1.0f32 - raw_w } else { raw_w }
+            if w == 0.0f32 {
+                skip = true
+            } else {
+                fac = fac_orig * w
+            }
+        }
+        if skip {
+            continue
+        }
+        let facm = 1.0f32 - fac
+        let vec1 = vec0.normalize_or_zero()
+        let tmp2 = math.Vec3.new(
+            if (flag & CAST_X) != 0i64 { fac * vec1.x * len + facm * tmp1.x } else { tmp1.x },
+            if (flag & CAST_Y) != 0i64 { fac * vec1.y * len + facm * tmp1.y } else { tmp1.y },
+            if (flag & CAST_Z) != 0i64 { fac * vec1.z * len + facm * tmp1.z } else { tmp1.z }
+        )
+        let tmp3 = if has_ctrl {
+            if (flag & USE_OB_TRANSFORM) != 0i64 {
+                imat.transform_point3(tmp2)
+            } else {
+                tmp2.add(center)
+            }
+        } else {
+            tmp2
+        }
+        if !math.Vec3.is_finite(tmp3) {
+            return .None
+        }
+        out.positions[i] = [tmp3.x, tmp3.y, tmp3.z]
+    }
+    .Some(out)
+}

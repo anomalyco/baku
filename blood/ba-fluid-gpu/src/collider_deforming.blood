@@ -1,0 +1,2101 @@
+namespace ba_fluid_gpu.collider.deforming
+
+// Fixed-topology deforming triangle-mesh colliders, exact substep sampling,
+// angle-weighted pseudonormals, and zero-allocation BVH refitting.
+//
+// Between consecutive snapshots (f0, x0) and (f1, x1) at fractional frame
+// t = f0 + alpha * (f1 - f0) (alpha in [0, 1]):
+// - x_i(t) = (1 - alpha) * x0_i + alpha * x1_i
+// - v_i = (x1_i - x0_i) / ((f1 - f0) * frame_dt)
+// - v_surf = b0 * v_a + b1 * v_b + b2 * v_c on the closest triangle.
+//
+// Because linear vertex interpolation is convex, every triangle at every
+// alpha in [0, 1] stays strictly inside AABB(x0) U AABB(x1). A single
+// per-frame swept-AABB refit of the fixed-topology preorder BVH therefore
+// supports exact substep queries for the entire frame with zero per-substep
+// allocations.
+
+/// Float count of the header written by `DeformingBvh.pack_snow_slot`.
+pub const SNOW_DEFORM_HEADER_FLOATS: u64 = 16u64
+
+/// Float count per compact endpoint-AABB record in `DeformingBvh.pack_snow_slot`.
+priv const SNOW_DEFORM_BOUNDS_FLOATS: u64 = 16u64
+
+/// Float count per triangle payload record in `DeformingBvh.pack_snow_slot`.
+priv const SNOW_DEFORM_TRI_FLOATS: u64 = 32u64
+
+/// Total float count per BVH node written by `DeformingBvh.pack_snow_slot`
+/// (16-float SoA endpoint-AABB record + 32-float triangle payload record).
+pub const SNOW_DEFORM_NODE_FLOATS: u64 = SNOW_DEFORM_BOUNDS_FLOATS + SNOW_DEFORM_TRI_FLOATS
+
+/// Far-field signed distance written to every cell outside the narrow band.
+priv const DEFORM_SDF_FAR: f32 = 1.0e6f32
+
+/// Largest allowed coordinate magnitude in a collider mesh (metres).
+priv const MAX_WORLD_COORD: f32 = 1.0e7f32
+
+/// Relative area threshold below which a triangle counts as degenerate.
+priv const MIN_TRI_AREA2_REL: f32 = 1.0e-12f32
+
+/// Squared-length threshold below which a direction has no usable orientation.
+priv const NORMAL_EPS2: f32 = 1.0e-20f32
+
+// ---------------------------------------------------------------------------
+// Small vector helpers (allocation free, f32 only, mirroring the WGSL code)
+// ---------------------------------------------------------------------------
+
+priv fn cd_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn cd_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn cd_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn cd_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn cd_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0]
+    ]
+}
+
+priv fn cd_len_sq(a: [f32; 3]) -> f32 {
+    cd_dot(a, a)
+}
+
+priv fn cd_len(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(cd_len_sq(a))
+}
+
+priv fn cd_normalize_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = cd_len_sq(v)
+    if l2 > NORMAL_EPS2 && std.f32.is_finite(l2) {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        return cd_scale(v, inv)
+    }
+    fallback
+}
+
+priv fn cd_angle_between(u: [f32; 3], v: [f32; 3]) -> f32 {
+    let lu = cd_len(u)
+    let lv = cd_len(v)
+    let denom = lu * lv
+    if !std.f32.is_finite(denom) || denom <= NORMAL_EPS2 {
+        return 0.0f32
+    }
+    let c = ba_fluid_gpu.clamp_f32(cd_dot(u, v) / denom, -1.0f32, 1.0f32)
+    std.f32.acos(c)
+}
+
+priv fn cd_edge_key(i: u32, j: u32) -> u64 {
+    if i <= j {
+        (i.to_u64() << 32u64) | j.to_u64()
+    } else {
+        (j.to_u64() << 32u64) | i.to_u64()
+    }
+}
+
+priv fn cd_v3_min(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        std.f32.min(a[0], b[0]),
+        std.f32.min(a[1], b[1]),
+        std.f32.min(a[2], b[2])
+    ]
+}
+
+priv fn cd_v3_max(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        std.f32.max(a[0], b[0]),
+        std.f32.max(a[1], b[1]),
+        std.f32.max(a[2], b[2])
+    ]
+}
+
+priv fn cd_v3_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t
+    ]
+}
+
+// Mirrors glam Vec3.clamp (self.max(min).min(max)).
+priv fn cd_v3_clamp(p: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> [f32; 3] {
+    [
+        std.f32.min(std.f32.max(p[0], lo[0]), hi[0]),
+        std.f32.min(std.f32.max(p[1], lo[1]), hi[1]),
+        std.f32.min(std.f32.max(p[2], lo[2]), hi[2])
+    ]
+}
+
+priv fn cd_lerp3(a: [f32; 3], b: [f32; 3], w0: f32, w1: f32) -> [f32; 3] {
+    [
+        w0 * a[0] + w1 * b[0],
+        w0 * a[1] + w1 * b[1],
+        w0 * a[2] + w1 * b[2]
+    ]
+}
+
+priv fn cd_max3(a: f32, b: f32, c: f32) -> f32 {
+    std.f32.max(std.f32.max(a, b), c)
+}
+
+priv fn cd_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// Mirrors glam hi.cmplt(dlo).any() || lo.cmpgt(dhi).any().
+priv fn cd_box_disjoint(lo: [f32; 3], hi: [f32; 3], dlo: [f32; 3], dhi: [f32; 3]) -> bool {
+    hi[0] < dlo[0] || hi[1] < dlo[1] || hi[2] < dlo[2]
+        || lo[0] > dhi[0] || lo[1] > dhi[1] || lo[2] > dhi[2]
+}
+
+priv fn cd_node_area(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = std.f32.max(b[0] - a[0], 0.0f32)
+    let dy = std.f32.max(b[1] - a[1], 0.0f32)
+    let dz = std.f32.max(b[2] - a[2], 0.0f32)
+    dx * dy + dy * dz + dz * dx
+}
+
+/// One world-space vertex-position snapshot of a fixed-topology deforming mesh.
+///
+/// The pose at integer `frame` is the END of the step producing `frame`,
+/// matching `ColliderKeyframe`.
+pub struct DeformingMeshFrame {
+    /// Source frame index (must be strictly increasing across a mesh).
+    pub frame: i32 = 0i32
+    /// World-space vertex positions (metres).
+    pub vertices: Vec<[f32; 3]> = []
+}
+
+/// Fixed-topology triangle mesh whose vertex positions deform across frames.
+pub struct DeformingMeshData {
+    /// Fixed triangle index triples into every snapshot's `vertices`.
+    pub triangles: Vec<[u32; 3]> = []
+    /// Strictly increasing frame snapshots, all sharing the same vertex count.
+    pub frames: Vec<DeformingMeshFrame> = []
+}
+
+/// Creates a deforming mesh from fixed topology and per-frame snapshots.
+pub fn DeformingMeshData.new(move triangles: Vec<[u32; 3]>, move frames: Vec<DeformingMeshFrame>) -> DeformingMeshData {
+    DeformingMeshData { triangles: move triangles, frames: move frames }
+}
+
+/// Number of vertices per frame (0 when `frames` is empty).
+pub fn DeformingMeshData.vertex_count(mesh: DeformingMeshData) -> u64 {
+    if mesh.frames.is_empty() { return 0u64 }
+    mesh.frames[0].vertices.len()
+}
+
+/// True when more than one frame snapshot is present.
+pub fn DeformingMeshData.is_animated(mesh: DeformingMeshData) -> bool {
+    mesh.frames.len() > 1u64
+}
+
+/// Re-express every frame snapshot in a domain-local frame.
+pub fn DeformingMeshData.transformed_to_local(mesh: DeformingMeshData, xf: ba_fluid_gpu.transform.DomainTransform) -> DeformingMeshData {
+    if xf.is_identity() {
+        return mesh.clone()
+    }
+    let out_frames: Vec<DeformingMeshFrame> = Vec.with_capacity<DeformingMeshFrame>(mesh.frames.len())
+    for f in mesh.frames {
+        let verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(f.vertices.len())
+        for v in f.vertices {
+            verts.push(xf.point_world_to_local(v))
+        }
+        out_frames.push(DeformingMeshFrame { frame: f.frame, vertices: move verts })
+    }
+    DeformingMeshData { triangles: mesh.triangles.clone(), frames: move out_frames }
+}
+
+/// Strictly validates topology, vertex counts, finiteness, and frame order.
+pub fn DeformingMeshData.validate(mesh: DeformingMeshData) fails { ba_fluid_gpu.FluidError } {
+    if mesh.frames.is_empty() {
+        fail ba_fluid_gpu.err_geom("deforming mesh has no frame snapshots")
+    }
+    let vertex_count = mesh.frames[0].vertices.len()
+    if vertex_count == 0u64 {
+        fail ba_fluid_gpu.err_geom("deforming mesh has no vertices")
+    }
+    if mesh.triangles.is_empty() {
+        fail ba_fluid_gpu.err_geom("deforming mesh has no triangles")
+    }
+    if vertex_count > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_geom("deforming mesh vertex count exceeds 32-bit index range")
+    }
+    if mesh.triangles.len() > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_geom("deforming mesh triangle count exceeds 32-bit index range")
+    }
+
+    let prev_frame: Option<i32> = .None
+    let fi: u64 = 0u64
+    while fi < mesh.frames.len() {
+        let snap_frame = mesh.frames[fi].frame
+        if prev_frame is .Some(prev) {
+            if prev >= snap_frame {
+                fail ba_fluid_gpu.err_geom("deforming mesh frames must be strictly increasing (frame ${snap_frame} after $prev)")
+            }
+        }
+        prev_frame = .Some(snap_frame)
+        let snap_vcount = mesh.frames[fi].vertices.len()
+        if snap_vcount != vertex_count {
+            fail ba_fluid_gpu.err_geom("deforming mesh frame ${snap_frame} (index $fi) has ${snap_vcount} vertices, expected $vertex_count")
+        }
+        let vi: u64 = 0u64
+        while vi < snap_vcount {
+            let axis: u64 = 0u64
+            while axis < 3u64 {
+                let c = mesh.frames[fi].vertices[vi][axis]
+                if !std.f32.is_finite(c) {
+                    fail ba_fluid_gpu.err_geom("deforming mesh frame ${snap_frame} vertex[$vi][$axis] is not finite")
+                }
+                if std.f32.abs(c) > MAX_WORLD_COORD {
+                    fail ba_fluid_gpu.err_geom("deforming mesh frame ${snap_frame} vertex[$vi][$axis]=${c} exceeds +/-${MAX_WORLD_COORD} m")
+                }
+                axis += 1u64
+            }
+            vi += 1u64
+        }
+        fi += 1u64
+    }
+
+    let ti: u64 = 0u64
+    while ti < mesh.triangles.len() {
+        let tri = mesh.triangles[ti]
+        let corner: u64 = 0u64
+        while corner < 3u64 {
+            let idx = tri[corner]
+            if idx.to_u64() >= vertex_count {
+                fail ba_fluid_gpu.err_geom("deforming mesh triangle[$ti][$corner]=$idx is out of bounds (vertices: $vertex_count)")
+            }
+            corner += 1u64
+        }
+        ti += 1u64
+    }
+
+    let has_valid = false
+    let ti2: u64 = 0u64
+    while ti2 < mesh.triangles.len() && !has_valid {
+        let tri = mesh.triangles[ti2]
+        if !(tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2]) {
+            let a = mesh.frames[0].vertices[tri[0].to_u64()]
+            let b = mesh.frames[0].vertices[tri[1].to_u64()]
+            let c = mesh.frames[0].vertices[tri[2].to_u64()]
+            let ab = cd_sub(b, a)
+            let ac = cd_sub(c, a)
+            let area2 = cd_len(cd_cross(ab, ac))
+            let scale2 = cd_max3(cd_len_sq(ab), cd_len_sq(ac), cd_len_sq(cd_sub(c, b)))
+            if std.f32.is_finite(area2) && area2 > MIN_TRI_AREA2_REL * scale2 {
+                has_valid = true
+            }
+        }
+        ti2 += 1u64
+    }
+    if !has_valid {
+        fail ba_fluid_gpu.err_geom("deforming mesh has no non-degenerate triangles in its initial frame")
+    }
+}
+
+/// Returns `(i0, i1, alpha, span_frames)` for fractional `frame`.
+///
+/// Matches `Collider.pose`: holds outside the authored range, and at an
+/// interior keyframe the derivative belongs to the interval just completed
+/// (`i0 = k - 1, i1 = k, alpha = 1.0`).
+pub fn DeformingMeshData.interval(mesh: DeformingMeshData, frame: f64) -> (u64, u64, f32, f32) {
+    let n = mesh.frames.len()
+    if n <= 1u64 {
+        return (0u64, 0u64, 0.0f32, 0.0f32)
+    }
+    let end: u64 = 0u64
+    while end < n && mesh.frames[end].frame.to_f64() < frame {
+        end += 1u64
+    }
+    if end == 0u64 {
+        return (0u64, 0u64, 0.0f32, 0.0f32)
+    }
+    if end >= n {
+        let last = n - 1u64
+        return (last, last, 0.0f32, 0.0f32)
+    }
+    let i0 = end - 1u64
+    let i1 = end
+    let f0 = mesh.frames[i0].frame.to_f64()
+    let f1 = mesh.frames[i1].frame.to_f64()
+    let span = f1 - f0
+    let alpha = ba_fluid_gpu.clamp_f64((frame - f0) / span, 0.0f64, 1.0f64).to_f32()
+    (i0, i1, alpha, span.to_f32())
+}
+
+/// Writes exact linearly interpolated vertex positions at `frame` into `out`.
+pub fn DeformingMeshData.sample_positions_into(mesh: DeformingMeshData, frame: f64, mut out: Vec<[f32; 3]>) {
+    if mesh.frames.is_empty() {
+        out.clear()
+        return
+    }
+    let (i0, i1, alpha, _span) = mesh.interval(frame)
+    out.clear()
+    if i0 == i1 || alpha <= 0.0f32 {
+        for v in mesh.frames[i0].vertices {
+            out.push(v)
+        }
+        return
+    }
+    if alpha >= 1.0f32 {
+        for v in mesh.frames[i1].vertices {
+            out.push(v)
+        }
+        return
+    }
+    let w0 = 1.0f32 - alpha
+    let n = mesh.frames[i0].vertices.len()
+    let k: u64 = 0u64
+    while k < n {
+        let a = mesh.frames[i0].vertices[k]
+        let b = mesh.frames[i1].vertices[k]
+        out.push([w0 * a[0] + alpha * b[0], w0 * a[1] + alpha * b[1], w0 * a[2] + alpha * b[2]])
+        k += 1u64
+    }
+}
+
+/// Writes exact interpolated positions and per-vertex velocities (m/s) at
+/// `frame` into `positions` and `velocities`.
+pub fn DeformingMeshData.sample_into(mesh: DeformingMeshData, frame: f64, frame_dt: f32, mut positions: Vec<[f32; 3]>, mut velocities: Vec<[f32; 3]>) {
+    if mesh.frames.is_empty() {
+        positions.clear()
+        velocities.clear()
+        return
+    }
+    let (i0, i1, alpha, span) = mesh.interval(frame)
+    let n = mesh.frames[i0].vertices.len()
+    positions.clear()
+    velocities.clear()
+    if i0 == i1 || span <= 0.0f32 || !std.f32.is_finite(frame_dt) || frame_dt <= 0.0f32 {
+        for v in mesh.frames[i0].vertices {
+            positions.push(v)
+        }
+        let k0: u64 = 0u64
+        while k0 < n {
+            velocities.push([0.0f32, 0.0f32, 0.0f32])
+            k0 += 1u64
+        }
+        return
+    }
+    let w0 = 1.0f32 - alpha
+    let inv_dt = 1.0f32 / (span * frame_dt)
+    let k: u64 = 0u64
+    while k < n {
+        let a = mesh.frames[i0].vertices[k]
+        let b = mesh.frames[i1].vertices[k]
+        positions.push([w0 * a[0] + alpha * b[0], w0 * a[1] + alpha * b[1], w0 * a[2] + alpha * b[2]])
+        velocities.push([(b[0] - a[0]) * inv_dt, (b[1] - a[1]) * inv_dt, (b[2] - a[2]) * inv_dt])
+        k += 1u64
+    }
+}
+
+/// Samples the start (`end_frame - 1`) and end (`end_frame`) vertex
+/// positions of the frame step ending at `end_frame`.
+pub fn DeformingMeshData.step_endpoints(mesh: DeformingMeshData, end_frame: u32, mut x0: Vec<[f32; 3]>, mut x1: Vec<[f32; 3]>) {
+    let f1 = end_frame.to_f64()
+    let f0 = if end_frame == 0u32 { 0.0f64 } else { f1 - 1.0f64 }
+    mesh.sample_positions_into(f0, mut x0)
+    mesh.sample_positions_into(f1, mut x1)
+}
+
+/// Maximum vertex speed (m/s) in the interval containing `frame`.
+pub fn DeformingMeshData.max_speed(mesh: DeformingMeshData, frame: f64, frame_dt: f32) -> f32 {
+    if mesh.frames.len() < 2u64 || !std.f32.is_finite(frame_dt) || frame_dt <= 0.0f32 {
+        return 0.0f32
+    }
+    let (i0, i1, _alpha, span) = mesh.interval(frame)
+    if i0 == i1 || span <= 0.0f32 {
+        return 0.0f32
+    }
+    let max_d2 = 0.0f32
+    let k: u64 = 0u64
+    let n = mesh.frames[i0].vertices.len()
+    while k < n {
+        let a = mesh.frames[i0].vertices[k]
+        let b = mesh.frames[i1].vertices[k]
+        let d2 = cd_len_sq(cd_sub(b, a))
+        if d2 > max_d2 { max_d2 = d2 }
+        k += 1u64
+    }
+    std.f32.sqrt(max_d2) / (span * frame_dt)
+}
+
+/// Maximum vertex displacement (metres) across `[start_frame, start_frame + 1]`.
+pub fn DeformingMeshData.max_displacement_in_step(mesh: DeformingMeshData, start_frame: u32) -> f32 {
+    if mesh.frames.len() < 2u64 {
+        return 0.0f32
+    }
+    let f0 = start_frame.to_f64()
+    let f1 = f0 + 1.0f64
+    let (a0, a1, alpha0, _s0) = mesh.interval(f0)
+    let (b0, b1, alpha1, _s1) = mesh.interval(f1)
+    if a0 == b0 && a1 == b1 {
+        if a0 == a1 {
+            return 0.0f32
+        }
+        let dalpha = std.f32.abs(alpha1 - alpha0)
+        let max_d2 = 0.0f32
+        let k: u64 = 0u64
+        let n = mesh.frames[a0].vertices.len()
+        while k < n {
+            let p = mesh.frames[a0].vertices[k]
+            let q = mesh.frames[a1].vertices[k]
+            let d2 = cd_len_sq(cd_sub(q, p))
+            if d2 > max_d2 { max_d2 = d2 }
+            k += 1u64
+        }
+        return std.f32.sqrt(max_d2) * dalpha
+    }
+    let x0: Vec<[f32; 3]> = []
+    let x1: Vec<[f32; 3]> = []
+    mesh.sample_positions_into(f0, mut x0)
+    mesh.sample_positions_into(f1, mut x1)
+    let max_d2 = 0.0f32
+    let k: u64 = 0u64
+    let n = x0.len()
+    while k < n {
+        let d2 = cd_len_sq(cd_sub(x1[k], x0[k]))
+        if d2 > max_d2 { max_d2 = d2 }
+        k += 1u64
+    }
+    std.f32.sqrt(max_d2)
+}
+
+/// Maximum vertex displacement (metres) across `[start_frame, start_frame + 1]`
+/// restricted to triangles whose swept AABB intersects `[dom_min - pad, dom_max + pad]`.
+pub fn DeformingMeshData.max_displacement_in_domain(mesh: DeformingMeshData, start_frame: u32, dom_min: [f32; 3], dom_max: [f32; 3], pad: f32) -> f32 {
+    if mesh.frames.len() < 2u64 || mesh.triangles.is_empty() {
+        return 0.0f32
+    }
+    let ppad = std.f32.max(pad, 0.0f32)
+    let dlo = [dom_min[0] - ppad, dom_min[1] - ppad, dom_min[2] - ppad]
+    let dhi = [dom_max[0] + ppad, dom_max[1] + ppad, dom_max[2] + ppad]
+    let f0 = start_frame.to_f64()
+    let f1 = f0 + 1.0f64
+    let (a0, a1, alpha0, _s0) = mesh.interval(f0)
+    let (b0, b1, alpha1, _s1) = mesh.interval(f1)
+    let fast = a0 == b0 && a1 == b1
+    if fast && a0 == a1 {
+        return 0.0f32
+    }
+    let x0_buf: Vec<[f32; 3]> = []
+    let x1_buf: Vec<[f32; 3]> = []
+    let scale_alpha = if fast {
+        std.f32.abs(alpha1 - alpha0)
+    } else {
+        mesh.sample_positions_into(f0, mut x0_buf)
+        mesh.sample_positions_into(f1, mut x1_buf)
+        1.0f32
+    }
+    let max_d2 = 0.0f32
+    let ti: u64 = 0u64
+    let nt = mesh.triangles.len()
+    while ti < nt {
+        let tri = mesh.triangles[ti]
+        let ia = tri[0].to_u64()
+        let ib = tri[1].to_u64()
+        let ic = tri[2].to_u64()
+        let va0 = if fast { mesh.frames[a0].vertices[ia] } else { x0_buf[ia] }
+        let vb0 = if fast { mesh.frames[a0].vertices[ib] } else { x0_buf[ib] }
+        let vc0 = if fast { mesh.frames[a0].vertices[ic] } else { x0_buf[ic] }
+        let va1 = if fast { mesh.frames[a1].vertices[ia] } else { x1_buf[ia] }
+        let vb1 = if fast { mesh.frames[a1].vertices[ib] } else { x1_buf[ib] }
+        let vc1 = if fast { mesh.frames[a1].vertices[ic] } else { x1_buf[ic] }
+        let lo = cd_v3_min(cd_v3_min(cd_v3_min(va0, vb0), vc0), cd_v3_min(cd_v3_min(va1, vb1), vc1))
+        let hi = cd_v3_max(cd_v3_max(cd_v3_max(va0, vb0), vc0), cd_v3_max(cd_v3_max(va1, vb1), vc1))
+        if !cd_box_disjoint(lo, hi, dlo, dhi) {
+            let d1 = cd_len_sq(cd_sub(va1, va0))
+            let d2 = cd_len_sq(cd_sub(vb1, vb0))
+            let d3 = cd_len_sq(cd_sub(vc1, vc0))
+            max_d2 = cd_max3(max_d2, cd_max3(d1, d2, d3), 0.0f32)
+        }
+        ti += 1u64
+    }
+    std.f32.sqrt(max_d2) * scale_alpha
+}
+
+/// Axis-aligned bounding box at `frame`.
+pub fn DeformingMeshData.bounds_at(mesh: DeformingMeshData, frame: f64) -> ([f32; 3], [f32; 3]) {
+    if mesh.frames.is_empty() {
+        return ([0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+    }
+    let (i0, i1, alpha, _span) = mesh.interval(frame)
+    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    if i0 == i1 || alpha <= 0.0f32 {
+        for v in mesh.frames[i0].vertices {
+            lo = cd_v3_min(lo, v)
+            hi = cd_v3_max(hi, v)
+        }
+    } else if alpha >= 1.0f32 {
+        for v in mesh.frames[i1].vertices {
+            lo = cd_v3_min(lo, v)
+            hi = cd_v3_max(hi, v)
+        }
+    } else {
+        let k: u64 = 0u64
+        let n = mesh.frames[i0].vertices.len()
+        while k < n {
+            let a = mesh.frames[i0].vertices[k]
+            let b = mesh.frames[i1].vertices[k]
+            let p = cd_v3_lerp(a, b, alpha)
+            lo = cd_v3_min(lo, p)
+            hi = cd_v3_max(hi, p)
+            k += 1u64
+        }
+    }
+    (lo, hi)
+}
+
+/// Swept axis-aligned bounding box covering all authored snapshots.
+pub fn DeformingMeshData.total_bounds(mesh: DeformingMeshData) -> ([f32; 3], [f32; 3]) {
+    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for snap in mesh.frames {
+        for v in snap.vertices {
+            lo = cd_v3_min(lo, v)
+            hi = cd_v3_max(hi, v)
+        }
+    }
+    if !std.f32.is_finite(lo[0]) || !std.f32.is_finite(lo[1]) || !std.f32.is_finite(lo[2]) {
+        return ([0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+    }
+    (lo, hi)
+}
+
+/// True if any undirected edge does not have an even (2-manifold) count of
+/// incident triangles, i.e. the mesh has boundary edges and is an open sheet.
+pub fn DeformingMeshData.is_open(mesh: DeformingMeshData) -> bool {
+    mesh_is_open_fast(mesh.triangles.view_of())
+}
+
+/// Exact CPU reference query returning `(outward_normal, signed_distance, surface_velocity)`
+/// at fractional `frame`, using angle-weighted pseudonormals and barycentric
+/// velocity interpolation on the closest triangle.
+pub fn DeformingMeshData.evaluate_sdf_and_velocity(mesh: DeformingMeshData, p: [f32; 3], frame: f64, frame_dt: f32) -> ([f32; 3], f32, [f32; 3]) {
+    let pos: Vec<[f32; 3]> = []
+    let vel: Vec<[f32; 3]> = []
+    mesh.sample_into(frame, frame_dt, mut pos, mut vel)
+    if pos.is_empty() || mesh.triangles.is_empty() {
+        return ([0.0f32, 0.0f32, 1.0f32], DEFORM_SDF_FAR, [0.0f32, 0.0f32, 0.0f32])
+    }
+    let ntri = mesh.triangles.len()
+    let face_n: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(ntri, [0.0f32, 0.0f32, 0.0f32])
+    let vert_n: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(pos.len(), [0.0f32, 0.0f32, 0.0f32])
+    let edge_contribs: Vec<EdgeContrib> = Vec.with_capacity<EdgeContrib>(ntri * 3u64)
+    let ti: u64 = 0u64
+    while ti < ntri {
+        let tri = mesh.triangles[ti]
+        if !(tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2]) {
+            let ia = tri[0].to_u64()
+            let ib = tri[1].to_u64()
+            let ic = tri[2].to_u64()
+            let a = pos[ia]
+            let b = pos[ib]
+            let c = pos[ic]
+            let ab = cd_sub(b, a)
+            let ac = cd_sub(c, a)
+            let raw = cd_cross(ab, ac)
+            let area2 = cd_len(raw)
+            let scale2 = cd_max3(cd_len_sq(ab), cd_len_sq(ac), cd_len_sq(cd_sub(c, b)))
+            if std.f32.is_finite(area2) && area2 > MIN_TRI_AREA2_REL * scale2 {
+                let n = cd_scale(raw, 1.0f32 / area2)
+                face_n[ti] = n
+                let ang_a = cd_angle_between(ab, ac)
+                let ang_b = cd_angle_between(cd_sub(a, b), cd_sub(c, b))
+                let ang_c = cd_angle_between(cd_sub(a, c), cd_sub(b, c))
+                vert_n[ia] = cd_add(vert_n[ia], cd_scale(n, ang_a))
+                vert_n[ib] = cd_add(vert_n[ib], cd_scale(n, ang_b))
+                vert_n[ic] = cd_add(vert_n[ic], cd_scale(n, ang_c))
+                edge_contribs.push(EdgeContrib { key: cd_edge_key(tri[0], tri[1]), n: n })
+                edge_contribs.push(EdgeContrib { key: cd_edge_key(tri[1], tri[2]), n: n })
+                edge_contribs.push(EdgeContrib { key: cd_edge_key(tri[2], tri[0]), n: n })
+            }
+        }
+        ti += 1u64
+    }
+    cd_sort_edge_contribs(mut edge_contribs)
+    let ekeys: Vec<u64> = []
+    let enorms: Vec<[f32; 3]> = []
+    let ci: u64 = 0u64
+    while ci < edge_contribs.len() {
+        let k = edge_contribs[ci].key
+        let acc = [0.0f32, 0.0f32, 0.0f32]
+        while ci < edge_contribs.len() && edge_contribs[ci].key == k {
+            acc = cd_add(acc, edge_contribs[ci].n)
+            ci += 1u64
+        }
+        ekeys.push(k)
+        enorms.push(acc)
+    }
+    let best_d2 = std.f32.INFINITY
+    let best_delta = [0.0f32, 0.0f32, 0.0f32]
+    let best_bary = [1.0f32, 0.0f32, 0.0f32]
+    let best_feat = Feature.Face
+    let best_tri = std.u64.MAX
+    let qi: u64 = 0u64
+    while qi < ntri {
+        if cd_len_sq(face_n[qi]) > NORMAL_EPS2 {
+            let tri = mesh.triangles[qi]
+            let a = pos[tri[0].to_u64()]
+            let b = pos[tri[1].to_u64()]
+            let c = pos[tri[2].to_u64()]
+            let (q, bary, feat) = closest_point_barycentric(p, a, b, c)
+            let d = cd_sub(p, q)
+            let d2 = cd_len_sq(d)
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_delta = d
+                best_bary = bary
+                best_feat = feat
+                best_tri = qi
+            }
+        }
+        qi += 1u64
+    }
+    if best_tri == std.u64.MAX {
+        return ([0.0f32, 0.0f32, 1.0f32], DEFORM_SDF_FAR, [0.0f32, 0.0f32, 0.0f32])
+    }
+    let tri = mesh.triangles[best_tri]
+    let fn_best = face_n[best_tri]
+    let pseudo = match best_feat {
+        .Face => fn_best
+        .Vertex(k) => cd_normalize_or(vert_n[tri[cd_min_u64(k, 2u64)].to_u64()], fn_best)
+        .Edge(k) => {
+            let uv = if k == 0u64 {
+                (tri[0], tri[1])
+            } else if k == 1u64 {
+                (tri[1], tri[2])
+            } else {
+                (tri[2], tri[0])
+            }
+            let en = cd_edge_normal_lookup(ekeys.view_of(), enorms.view_of(), cd_edge_key(uv.0, uv.1), fn_best)
+            cd_normalize_or(en, fn_best)
+        }
+    }
+    let dist = std.f32.sqrt(best_d2)
+    let side = if cd_dot(best_delta, pseudo) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let normal = if dist > 1.0e-7f32 {
+        cd_normalize_or(cd_scale(best_delta, side), pseudo)
+    } else {
+        cd_normalize_or(pseudo, [0.0f32, 0.0f32, 1.0f32])
+    }
+    let va = vel[tri[0].to_u64()]
+    let vb = vel[tri[1].to_u64()]
+    let vc = vel[tri[2].to_u64()]
+    let v_surf = [
+        best_bary[0] * va[0] + best_bary[1] * vb[0] + best_bary[2] * vc[0],
+        best_bary[0] * va[1] + best_bary[1] * vb[1] + best_bary[2] * vc[1],
+        best_bary[0] * va[2] + best_bary[1] * vb[2] + best_bary[2] * vc[2]
+    ]
+    (normal, side * dist, v_surf)
+}
+
+/// Feeds the packed little-endian representation of this mesh into `hasher`.
+pub fn DeformingMeshData.hash_into(mesh: DeformingMeshData, mut hasher: std.hash.Blake3) {
+    cd_hash_u64_le(mut hasher, mesh.triangles.len())
+    cd_hash_u64_le(mut hasher, mesh.frames.len())
+    for t in mesh.triangles {
+        cd_hash_u32_le(mut hasher, t[0])
+        cd_hash_u32_le(mut hasher, t[1])
+        cd_hash_u32_le(mut hasher, t[2])
+    }
+    for snap in mesh.frames {
+        cd_hash_i32_le(mut hasher, snap.frame)
+        cd_hash_u64_le(mut hasher, snap.vertices.len())
+        for v in snap.vertices {
+            cd_hash_f32_le(mut hasher, v[0])
+            cd_hash_f32_le(mut hasher, v[1])
+            cd_hash_f32_le(mut hasher, v[2])
+        }
+    }
+}
+
+priv fn cd_hash_u64_le(mut h: std.hash.Blake3, v: u64) {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64_le(v)
+    h.update(b.view_of())
+}
+
+priv fn cd_hash_u32_le(mut h: std.hash.Blake3, v: u32) {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(v)
+    h.update(b.view_of())
+}
+
+priv fn cd_hash_i32_le(mut h: std.hash.Blake3, v: i32) {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(std.i32.cast_unsigned(v))
+    h.update(b.view_of())
+}
+
+priv fn cd_hash_f32_le(mut h: std.hash.Blake3, v: f32) {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(std.f32.to_bits(v))
+    h.update(b.view_of())
+}
+
+@derive(Copy)
+priv struct EdgeContrib {
+    pub key: u64 = 0u64
+    pub n: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
+@derive(Copy, Eq)
+priv enum Feature {
+    Vertex(u64)
+    Edge(u64)
+    Face
+}
+
+priv fn cd_edge_normal_lookup(keys: [u64], norms: [[f32; 3]], key: u64, fallback: [f32; 3]) -> [f32; 3] {
+    let lo: u64 = 0u64
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let k = keys[mid]
+        if k == key {
+            return norms[mid]
+        }
+        if k < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    fallback
+}
+
+/// Exact closest point on triangle `(a, b, c)` using Voronoi regions, returning
+/// `(closest_point, barycentric_weights, feature)`.
+priv fn closest_point_barycentric(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> ([f32; 3], [f32; 3], Feature) {
+    let ab = cd_sub(b, a)
+    let ac = cd_sub(c, a)
+    let ap = cd_sub(p, a)
+    let d1 = cd_dot(ab, ap)
+    let d2 = cd_dot(ac, ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 {
+        return (a, [1.0f32, 0.0f32, 0.0f32], Feature.Vertex(0u64))
+    }
+
+    let bp = cd_sub(p, b)
+    let d3 = cd_dot(ab, bp)
+    let d4 = cd_dot(ac, bp)
+    if d3 >= 0.0f32 && d4 <= d3 {
+        return (b, [0.0f32, 1.0f32, 0.0f32], Feature.Vertex(1u64))
+    }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let denom = d1 - d3
+        let v = if denom > 0.0f32 { d1 / denom } else { 0.0f32 }
+        return (cd_add(a, cd_scale(ab, v)), [1.0f32 - v, v, 0.0f32], Feature.Edge(0u64))
+    }
+
+    let cp = cd_sub(p, c)
+    let d5 = cd_dot(ab, cp)
+    let d6 = cd_dot(ac, cp)
+    if d6 >= 0.0f32 && d5 <= d6 {
+        return (c, [0.0f32, 0.0f32, 1.0f32], Feature.Vertex(2u64))
+    }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let denom = d2 - d6
+        let w = if denom > 0.0f32 { d2 / denom } else { 0.0f32 }
+        return (cd_add(a, cd_scale(ac, w)), [1.0f32 - w, 0.0f32, w], Feature.Edge(2u64))
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && (d4 - d3) >= 0.0f32 && (d5 - d6) >= 0.0f32 {
+        let denom = (d4 - d3) + (d5 - d6)
+        let w = if denom > 0.0f32 { (d4 - d3) / denom } else { 0.0f32 }
+        return (cd_add(b, cd_scale(cd_sub(c, b), w)), [0.0f32, 1.0f32 - w, w], Feature.Edge(1u64))
+    }
+
+    let sum = va + vb + vc
+    let inv = if sum > 0.0f32 { 1.0f32 / sum } else { 0.0f32 }
+    let v = vb * inv
+    let w = vc * inv
+    let u = 1.0f32 - v - w
+    let q = cd_add(a, cd_add(cd_scale(ab, v), cd_scale(ac, w)))
+    (q, [u, v, w], Feature.Face)
+}
+
+/// Packs a unit direction into signed 3 x 10-bit integer fields (matching
+/// `vertex_pseudo` in `collider_sdf.wgsl` and `collider.wgsl`).
+pub fn pack_normal_10(n: [f32; 3]) -> u32 {
+    let u = cd_normalize_or(n, [0.0f32, 0.0f32, 1.0f32])
+    let rx = std.f32.to_i32(std.f32.round(ba_fluid_gpu.clamp_f32(u[0], -1.0f32, 1.0f32) * 511.0f32))
+    let ry = std.f32.to_i32(std.f32.round(ba_fluid_gpu.clamp_f32(u[1], -1.0f32, 1.0f32) * 511.0f32))
+    let rz = std.f32.to_i32(std.f32.round(ba_fluid_gpu.clamp_f32(u[2], -1.0f32, 1.0f32) * 511.0f32))
+    let x = std.i32.cast_unsigned(rx) & 1023u32
+    let y = std.i32.cast_unsigned(ry) & 1023u32
+    let z = std.i32.cast_unsigned(rz) & 1023u32
+    x | (y << 10u32) | (z << 20u32)
+}
+
+// ---------------------------------------------------------------------------
+// Local preorder BVH builder over triangles
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct MeshNode {
+    pub tri: u32 = 0u32
+    pub lo: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub hi: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub end: u32 = 0u32
+}
+
+priv fn mesh_is_open_fast(triangles: [[u32; 3]]) -> bool {
+    let keys: Vec<u64> = Vec.with_capacity<u64>(triangles.len() * 3u64)
+    for tri in triangles {
+        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+            continue
+        }
+        keys.push(cd_edge_key(tri[0], tri[1]))
+        keys.push(cd_edge_key(tri[1], tri[2]))
+        keys.push(cd_edge_key(tri[2], tri[0]))
+    }
+    if keys.is_empty() {
+        return true
+    }
+    keys.sort()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        let j = i + 1u64
+        while j < keys.len() && keys[j] == k {
+            j += 1u64
+        }
+        if j - i != 2u64 {
+            return true
+        }
+        i = j
+    }
+    false
+}
+
+priv fn mesh_bvh_build(vertices: [[f32; 3]], triangles: [[u32; 3]]) -> Vec<MeshNode> {
+    let nodes: Vec<MeshNode> = Vec.with_capacity<MeshNode>(triangles.len())
+    let i: u64 = 0u64
+    while i < triangles.len() {
+        let t = triangles[i]
+        let a = vertices[t[0].to_u64()]
+        let b = vertices[t[1].to_u64()]
+        let c = vertices[t[2].to_u64()]
+        let lo = cd_v3_min(cd_v3_min(a, b), c)
+        let hi = cd_v3_max(cd_v3_max(a, b), c)
+        nodes.push(MeshNode { tri: i.to_u32(), lo: lo, hi: hi, end: 0u32 })
+        i += 1u64
+    }
+    if !nodes.is_empty() {
+        let n = nodes.len()
+        bvh_index(mut nodes, 0u64, n)
+    }
+    move nodes
+}
+
+priv fn cd_cmp_centroid(a: MeshNode, b: MeshNode, axis: u64) -> Ordering {
+    let ka = a.lo[axis] + a.hi[axis]
+    let kb = b.lo[axis] + b.hi[axis]
+    if ka < kb {
+        .Less
+    } else if ka > kb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cd_node_sift(mut v: Vec<MeshNode>, root_in: u64, heap_len: u64, axis: u64) {
+    let root = root_in
+    loop {
+        let left = root * 2u64 + 1u64
+        if left >= heap_len { break }
+        let child = left
+        let right = left + 1u64
+        if right < heap_len && cd_cmp_centroid(v[right], v[left], axis) is .Greater {
+            child = right
+        }
+        if cd_cmp_centroid(v[root], v[child], axis) is .Less {
+            v.swap(root, child)
+            root = child
+        } else {
+            break
+        }
+    }
+}
+
+priv fn cd_sort_nodes(mut v: Vec<MeshNode>, axis: u64) {
+    let n = v.len()
+    if n < 2u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        cd_node_sift(mut v, start, n, axis)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        v.swap(0u64, end)
+        cd_node_sift(mut v, 0u64, end, axis)
+    }
+}
+
+priv fn cd_edge_sift(mut v: Vec<EdgeContrib>, root_in: u64, heap_len: u64) {
+    let root = root_in
+    loop {
+        let left = root * 2u64 + 1u64
+        if left >= heap_len { break }
+        let child = left
+        let right = left + 1u64
+        if right < heap_len && v[right].key > v[left].key {
+            child = right
+        }
+        if v[root].key < v[child].key {
+            v.swap(root, child)
+            root = child
+        } else {
+            break
+        }
+    }
+}
+
+priv fn cd_sort_edge_contribs(mut v: Vec<EdgeContrib>) {
+    let n = v.len()
+    if n < 2u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        cd_edge_sift(mut v, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        v.swap(0u64, end)
+        cd_edge_sift(mut v, 0u64, end)
+    }
+}
+
+priv fn cd_raw_sift(mut v: Vec<RawEdge>, root_in: u64, heap_len: u64) {
+    let root = root_in
+    loop {
+        let left = root * 2u64 + 1u64
+        if left >= heap_len { break }
+        let child = left
+        let right = left + 1u64
+        if right < heap_len && v[right].key > v[left].key {
+            child = right
+        }
+        if v[root].key < v[child].key {
+            v.swap(root, child)
+            root = child
+        } else {
+            break
+        }
+    }
+}
+
+priv fn cd_sort_raw_edges(mut v: Vec<RawEdge>) {
+    let n = v.len()
+    if n < 2u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        cd_raw_sift(mut v, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        v.swap(0u64, end)
+        cd_raw_sift(mut v, 0u64, end)
+    }
+}
+
+priv fn bvh_index(mut nodes: Vec<MeshNode>, start: u64, end: u64) {
+    if start >= end {
+        return
+    }
+    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let clo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let chi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let total = end - start
+    let i: u64 = 0u64
+    while i < total {
+        let n = nodes[start + i]
+        lo = cd_v3_min(lo, n.lo)
+        hi = cd_v3_max(hi, n.hi)
+        let c = [n.lo[0] + n.hi[0], n.lo[1] + n.hi[1], n.lo[2] + n.hi[2]]
+        clo = cd_v3_min(clo, c)
+        chi = cd_v3_max(chi, c)
+        i += 1u64
+    }
+    let cext = [chi[0] - clo[0], chi[1] - clo[1], chi[2] - clo[2]]
+    let loext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]
+    let cext_max = cd_max3(cext[0], cext[1], cext[2])
+    let extent = if cext_max > 0.0f32 { cext } else { loext }
+    let axis0 = if extent[0] >= std.f32.max(extent[1], extent[2]) {
+        0u64
+    } else if extent[1] >= extent[2] {
+        1u64
+    } else {
+        2u64
+    }
+    let middle = total / 2u64
+    let axis = axis0
+    if total >= 16u64 && cext_max > 0.0f32 {
+        let best_cost = std.f32.INFINITY
+        let best_left = 0u64
+        let best_axis = axis0
+        let min_side = if total / 16u64 > 1u64 { total / 16u64 } else { 1u64 }
+        let ax: u64 = 0u64
+        while ax < 3u64 {
+            if cext[ax] > 0.0f32 {
+                let count: Vec<u32> = Vec.filled<u32>(8u64, 0u32)
+                let blo: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(8u64)
+                let bhi: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(8u64)
+                let bi: u64 = 0u64
+                while bi < 8u64 {
+                    blo.push([std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY])
+                    bhi.push([std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY])
+                    bi += 1u64
+                }
+                let bscale = 8.0f32 / cext[ax]
+                let cmin = clo[ax]
+                let ni: u64 = 0u64
+                while ni < total {
+                    let n = nodes[start + ni]
+                    let fv = (n.lo[ax] + n.hi[ax] - cmin) * bscale
+                    let iv = std.f32.to_i64(fv)
+                    let b = if iv < 0i64 { 0u64 } else if iv > 7i64 { 7u64 } else { iv.to_u64() }
+                    count[b] = count[b] + 1u32
+                    blo[b] = cd_v3_min(blo[b], n.lo)
+                    bhi[b] = cd_v3_max(bhi[b], n.hi)
+                    ni += 1u64
+                }
+                let r_lo: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(8u64)
+                let r_hi: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(8u64)
+                let r_cnt: Vec<u32> = Vec.filled<u32>(8u64, 0u32)
+                let rbi: u64 = 0u64
+                while rbi < 8u64 {
+                    r_lo.push([std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY])
+                    r_hi.push([std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY])
+                    rbi += 1u64
+                }
+                let acc_lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+                let acc_hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+                let acc_c = 0u32
+                let rb = 8u64
+                while rb > 1u64 {
+                    rb -= 1u64
+                    acc_lo = cd_v3_min(acc_lo, blo[rb])
+                    acc_hi = cd_v3_max(acc_hi, bhi[rb])
+                    acc_c = acc_c + count[rb]
+                    r_lo[rb] = acc_lo
+                    r_hi[rb] = acc_hi
+                    r_cnt[rb] = acc_c
+                }
+                let l_lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+                let l_hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+                let l_cnt = 0u32
+                let lb: u64 = 0u64
+                while lb < 7u64 {
+                    l_lo = cd_v3_min(l_lo, blo[lb])
+                    l_hi = cd_v3_max(l_hi, bhi[lb])
+                    l_cnt = l_cnt + count[lb]
+                    let lc = l_cnt.to_u64()
+                    let rc = r_cnt[lb + 1u64].to_u64()
+                    if lc >= min_side && rc >= min_side {
+                        let cost = l_cnt.to_f32() * cd_node_area(l_lo, l_hi)
+                            + r_cnt[lb + 1u64].to_f32() * cd_node_area(r_lo[lb + 1u64], r_hi[lb + 1u64])
+                        if cost < best_cost {
+                            best_cost = cost
+                            best_left = lc
+                            best_axis = ax
+                        }
+                    }
+                    lb += 1u64
+                }
+            }
+            ax += 1u64
+        }
+        if best_left > 0u64 && best_left < total {
+            middle = best_left
+            axis = best_axis
+        }
+    }
+    let sub = nodes.slice(start, end)
+    cd_sort_nodes(mut sub, axis)
+    let k: u64 = 0u64
+    while k < total {
+        nodes[start + k] = sub[k]
+        k += 1u64
+    }
+    nodes.swap(start, start + middle)
+    bvh_index(mut nodes, start + 1u64, start + 1u64 + middle)
+    bvh_index(mut nodes, start + 1u64 + middle, end)
+    nodes[start].lo = lo
+    nodes[start].hi = hi
+    nodes[start].end = end.to_u32()
+}
+
+/// Reusable fixed-topology preorder BVH and pseudonormal scratchpad for a
+/// `DeformingMeshData`.
+///
+/// Built once when a collider is registered; `DeformingBvh.refit_step` updates swept
+/// AABBs and exact angle-weighted vertex/edge pseudonormals in O(T) with zero
+/// heap allocations.
+pub struct DeformingBvh {
+    priv tri_verts: Vec<[u32; 3]>,
+    priv tri_orig: Vec<u32>,
+    priv node_end: Vec<u32>,
+    priv tri_edges: Vec<[u64; 3]>,
+    priv active_verts: Vec<u32>,
+    priv has_active_verts: bool,
+    priv edge_count: u64,
+    priv is_open_flag: bool,
+    priv x0: Vec<[f32; 3]>,
+    priv x1: Vec<[f32; 3]>,
+    priv lo0: Vec<[f32; 3]>,
+    priv hi0: Vec<[f32; 3]>,
+    priv lo1: Vec<[f32; 3]>,
+    priv hi1: Vec<[f32; 3]>,
+    priv face_n0: Vec<[f32; 3]>,
+    priv face_n1: Vec<[f32; 3]>,
+    priv vert_n0: Vec<[f32; 3]>,
+    priv vert_n1: Vec<[f32; 3]>,
+    priv edge_n0: Vec<[f32; 3]>,
+    priv edge_n1: Vec<[f32; 3]>,
+    priv degen: Vec<bool>,
+    priv ok0: Vec<bool>,
+    priv ok1: Vec<bool>,
+    priv last_end_frame: Option<u32>,
+    priv last_interval: Option<(u64, u64)>,
+    priv inv_frame_dt: f32,
+    priv max_disp: f32,
+    priv max_speed_val: f32,
+    priv swept_lo: [f32; 3],
+    priv swept_hi: [f32; 3]
+}
+
+@derive(Copy)
+priv struct RawEdge {
+    pub key: u64 = 0u64
+    pub node: u32 = 0u32
+    pub slot: u8 = 0u8
+}
+
+/// Builds the fixed-topology BVH skeleton and edge adjacency from `mesh`.
+pub fn DeformingBvh.new(mesh: DeformingMeshData) -> DeformingBvh fails { ba_fluid_gpu.FluidError } {
+    DeformingBvh.new_in_domain(mesh, .None)?
+}
+
+/// Builds a fixed-topology BVH skeleton from `mesh`, optionally culling
+/// triangles whose swept AABB across all snapshots never intersects
+/// `[domain_min - pad, domain_max + pad]`.
+pub fn DeformingBvh.new_in_domain(mesh: DeformingMeshData, domain: Option<([f32; 3], [f32; 3], f32)>) -> DeformingBvh fails { ba_fluid_gpu.FluidError } {
+    mesh.validate()?
+    let vcount = mesh.vertex_count()
+    let is_open = mesh_is_open_fast(mesh.triangles.view_of())
+
+    let kept_tris: Vec<[u32; 3]> = []
+    let kept_orig: Vec<u32> = []
+    let active_list: Vec<u32> = []
+    let has_active = false
+    let bvh_verts: Vec<[f32; 3]> = []
+
+    if domain is .Some(d) {
+        let (dmin, dmax, pad) = d
+        let ppad = std.f32.max(pad, 0.0f32)
+        let dlo = [dmin[0] - ppad, dmin[1] - ppad, dmin[2] - ppad]
+        let dhi = [dmax[0] + ppad, dmax[1] + ppad, dmax[2] + ppad]
+        let v_lo: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(vcount, [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY])
+        let v_hi: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(vcount, [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY])
+        for snap in mesh.frames {
+            let vi: u64 = 0u64
+            while vi < snap.vertices.len() {
+                let p = snap.vertices[vi]
+                v_lo[vi] = cd_v3_min(v_lo[vi], p)
+                v_hi[vi] = cd_v3_max(v_hi[vi], p)
+                vi += 1u64
+            }
+        }
+        let primary_vert: Vec<bool> = Vec.filled<bool>(vcount, false)
+        let tri_primary: Vec<bool> = Vec.filled<bool>(mesh.triangles.len(), false)
+        let any_primary = false
+        let ti: u64 = 0u64
+        while ti < mesh.triangles.len() {
+            let tri = mesh.triangles[ti]
+            if !(tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2]) {
+                let ia = tri[0].to_u64()
+                let ib = tri[1].to_u64()
+                let ic = tri[2].to_u64()
+                let tlo = cd_v3_min(cd_v3_min(v_lo[ia], v_lo[ib]), v_lo[ic])
+                let thi = cd_v3_max(cd_v3_max(v_hi[ia], v_hi[ib]), v_hi[ic])
+                if !cd_box_disjoint(tlo, thi, dlo, dhi) {
+                    tri_primary[ti] = true
+                    primary_vert[ia] = true
+                    primary_vert[ib] = true
+                    primary_vert[ic] = true
+                    any_primary = true
+                }
+            }
+            ti += 1u64
+        }
+        if !any_primary {
+            return DeformingBvh.empty(is_open)
+        }
+        let remap: Vec<u32> = Vec.filled<u32>(vcount, std.u32.MAX)
+        let ktris: Vec<[u32; 3]> = []
+        let korig: Vec<u32> = []
+        let ti2: u64 = 0u64
+        while ti2 < mesh.triangles.len() {
+            let tri = mesh.triangles[ti2]
+            let keep = false
+            if !(tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2]) {
+                let ia = tri[0].to_u64()
+                let ib = tri[1].to_u64()
+                let ic = tri[2].to_u64()
+                keep = tri_primary[ti2] || primary_vert[ia] || primary_vert[ib] || primary_vert[ic]
+            }
+            if keep {
+                let rtri = [0u32, 0u32, 0u32]
+                let kk: u64 = 0u64
+                while kk < 3u64 {
+                    let vi = tri[kk].to_u64()
+                    if remap[vi] == std.u32.MAX {
+                        remap[vi] = active_list.len().to_u32()
+                        active_list.push(tri[kk])
+                    }
+                    rtri[kk] = remap[vi]
+                    kk += 1u64
+                }
+                ktris.push(rtri)
+                korig.push(ti2.to_u32())
+            }
+            ti2 += 1u64
+        }
+        if active_list.len() == vcount && ktris.len() == mesh.triangles.len() {
+            let ki: u64 = 0u64
+            while ki < korig.len() {
+                kept_tris.push(mesh.triangles[korig[ki].to_u64()])
+                ki += 1u64
+            }
+            for oi in korig {
+                kept_orig.push(oi)
+            }
+            active_list.clear()
+        } else {
+            for tri in ktris {
+                kept_tris.push(tri)
+            }
+            for oi in korig {
+                kept_orig.push(oi)
+            }
+            has_active = true
+            for vi in active_list {
+                bvh_verts.push(mesh.frames[0].vertices[vi.to_u64()])
+            }
+        }
+    } else {
+        let ti3: u64 = 0u64
+        while ti3 < mesh.triangles.len() {
+            let tri = mesh.triangles[ti3]
+            if !(tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2]) {
+                kept_tris.push(tri)
+                kept_orig.push(ti3.to_u32())
+            }
+            ti3 += 1u64
+        }
+        if kept_tris.is_empty() {
+            fail ba_fluid_gpu.err_geom("deforming mesh has no valid triangles")
+        }
+    }
+
+    let active_vcount = if bvh_verts.is_empty() { mesh.frames[0].vertices.len() } else { bvh_verts.len() }
+    let nodes = if bvh_verts.is_empty() {
+        mesh_bvh_build(mesh.frames[0].vertices.view_of(), kept_tris.view_of())
+    } else {
+        mesh_bvh_build(bvh_verts.view_of(), kept_tris.view_of())
+    }
+    let n = nodes.len()
+    let tri_verts: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(n)
+    let tri_orig: Vec<u32> = Vec.with_capacity<u32>(n)
+    let node_end: Vec<u32> = Vec.with_capacity<u32>(n)
+    let raw_edges: Vec<RawEdge> = Vec.with_capacity<RawEdge>(n * 3u64)
+    let ni: u64 = 0u64
+    while ni < n {
+        let node = nodes[ni]
+        let k = node.tri.to_u64()
+        let tri = kept_tris[k]
+        tri_verts.push(tri)
+        tri_orig.push(kept_orig[k])
+        node_end.push(node.end)
+        raw_edges.push(RawEdge { key: cd_edge_key(tri[0], tri[1]), node: ni.to_u32(), slot: 0u8 })
+        raw_edges.push(RawEdge { key: cd_edge_key(tri[1], tri[2]), node: ni.to_u32(), slot: 1u8 })
+        raw_edges.push(RawEdge { key: cd_edge_key(tri[2], tri[0]), node: ni.to_u32(), slot: 2u8 })
+        ni += 1u64
+    }
+    cd_sort_raw_edges(mut raw_edges)
+    let tri_edges: Vec<[u64; 3]> = Vec.filled<[u64; 3]>(n, [0u64, 0u64, 0u64])
+    let next_edge = 0u64
+    let idx: u64 = 0u64
+    while idx < raw_edges.len() {
+        let key = raw_edges[idx].key
+        let eid = next_edge
+        next_edge += 1u64
+        while idx < raw_edges.len() && raw_edges[idx].key == key {
+            let re = raw_edges[idx]
+            tri_edges[re.node.to_u64()][re.slot.to_u64()] = eid
+            idx += 1u64
+        }
+    }
+    let edge_count = next_edge
+
+    DeformingBvh {
+        tri_verts: move tri_verts,
+        tri_orig: move tri_orig,
+        node_end: move node_end,
+        tri_edges: move tri_edges,
+        active_verts: move active_list,
+        has_active_verts: has_active,
+        edge_count: edge_count,
+        is_open_flag: is_open,
+        x0: Vec.with_capacity<[f32; 3]>(active_vcount),
+        x1: Vec.with_capacity<[f32; 3]>(active_vcount),
+        lo0: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32]),
+        hi0: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32]),
+        lo1: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32]),
+        hi1: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32]),
+        face_n0: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32]),
+        face_n1: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32]),
+        vert_n0: Vec.filled<[f32; 3]>(active_vcount, [0.0f32, 0.0f32, 0.0f32]),
+        vert_n1: Vec.filled<[f32; 3]>(active_vcount, [0.0f32, 0.0f32, 0.0f32]),
+        edge_n0: Vec.filled<[f32; 3]>(edge_count, [0.0f32, 0.0f32, 0.0f32]),
+        edge_n1: Vec.filled<[f32; 3]>(edge_count, [0.0f32, 0.0f32, 0.0f32]),
+        degen: Vec.filled<bool>(n, false),
+        ok0: Vec.filled<bool>(n, false),
+        ok1: Vec.filled<bool>(n, false),
+        last_end_frame: .None,
+        last_interval: .None,
+        inv_frame_dt: 0.0f32,
+        max_disp: 0.0f32,
+        max_speed_val: 0.0f32,
+        swept_lo: [0.0f32, 0.0f32, 0.0f32],
+        swept_hi: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn DeformingBvh.empty(is_open: bool) -> DeformingBvh {
+    DeformingBvh {
+        tri_verts: [],
+        tri_orig: [],
+        node_end: [],
+        tri_edges: [],
+        active_verts: [],
+        has_active_verts: true,
+        edge_count: 0u64,
+        is_open_flag: is_open,
+        x0: [],
+        x1: [],
+        lo0: [],
+        hi0: [],
+        lo1: [],
+        hi1: [],
+        face_n0: [],
+        face_n1: [],
+        vert_n0: [],
+        vert_n1: [],
+        edge_n0: [],
+        edge_n1: [],
+        degen: [],
+        ok0: [],
+        ok1: [],
+        last_end_frame: .None,
+        last_interval: .None,
+        inv_frame_dt: 0.0f32,
+        max_disp: 0.0f32,
+        max_speed_val: 0.0f32,
+        swept_lo: [0.0f32, 0.0f32, 0.0f32],
+        swept_hi: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+/// True when domain culling left no triangles inside the active region.
+pub fn DeformingBvh.is_empty(bv: DeformingBvh) -> bool {
+    bv.tri_verts.is_empty()
+}
+
+/// Number of BVH nodes (one per kept non-collapsed-index triangle).
+pub fn DeformingBvh.node_count(bv: DeformingBvh) -> u64 {
+    bv.tri_verts.len()
+}
+
+/// True when the mesh has boundary / non-2-manifold edges.
+pub fn DeformingBvh.is_open(bv: DeformingBvh) -> bool {
+    bv.is_open_flag
+}
+
+/// Swept world-space AABB for the most recently refitted frame step.
+pub fn DeformingBvh.swept_bounds(bv: DeformingBvh) -> ([f32; 3], [f32; 3]) {
+    (bv.swept_lo, bv.swept_hi)
+}
+
+/// Maximum vertex displacement (metres) across the refitted frame step.
+pub fn DeformingBvh.max_displacement(bv: DeformingBvh) -> f32 {
+    bv.max_disp
+}
+
+/// Maximum vertex speed (m/s) across the refitted frame step.
+pub fn DeformingBvh.max_speed(bv: DeformingBvh) -> f32 {
+    bv.max_speed_val
+}
+
+/// Sampled vertex positions at the start of the refitted step (`end_frame - 1`).
+pub fn DeformingBvh.x0(bv: DeformingBvh) -> [[f32; 3]] {
+    bv.x0.view_of()
+}
+
+/// Sampled vertex positions at the end of the refitted step (`end_frame`).
+pub fn DeformingBvh.x1(bv: DeformingBvh) -> [[f32; 3]] {
+    bv.x1.view_of()
+}
+
+priv fn cd_gather_positions_at(active: [u32], has_active: bool, mesh: DeformingMeshData, frame: f64, mut out: Vec<[f32; 3]>) {
+    if !has_active {
+        mesh.sample_positions_into(frame, mut out)
+        return
+    }
+    out.clear()
+    if mesh.frames.is_empty() || active.is_empty() {
+        return
+    }
+    let (i0, i1, alpha, _span) = mesh.interval(frame)
+    if i0 == i1 || alpha <= 0.0f32 {
+        for vi in active {
+            out.push(mesh.frames[i0].vertices[vi.to_u64()])
+        }
+        return
+    }
+    if alpha >= 1.0f32 {
+        for vi in active {
+            out.push(mesh.frames[i1].vertices[vi.to_u64()])
+        }
+        return
+    }
+    let w0 = 1.0f32 - alpha
+    for vi in active {
+        let a = mesh.frames[i0].vertices[vi.to_u64()]
+        let b = mesh.frames[i1].vertices[vi.to_u64()]
+        out.push([
+            w0 * a[0] + alpha * b[0],
+            w0 * a[1] + alpha * b[1],
+            w0 * a[2] + alpha * b[2]
+        ])
+    }
+}
+
+priv fn cd_gather_snapshot(active: [u32], has_active: bool, mesh: DeformingMeshData, snap_idx: u64, mut out: Vec<[f32; 3]>) {
+    out.clear()
+    if !has_active {
+        for v in mesh.frames[snap_idx].vertices {
+            out.push(v)
+        }
+        return
+    }
+    for vi in active {
+        out.push(mesh.frames[snap_idx].vertices[vi.to_u64()])
+    }
+}
+
+/// Refits swept AABBs and angle-weighted pseudonormals in-place for the
+/// exact snapshot interval `[i0, i1]` (matching `DeformingMeshData.interval`).
+pub fn DeformingBvh.refit_interval(mut bv: DeformingBvh, mesh: DeformingMeshData, i0: u64, i1: u64, interval_dt: f32) {
+    if bv.tri_verts.is_empty() {
+        bv.last_interval = .Some((i0, i1))
+        bv.last_end_frame = .None
+        return
+    }
+    let same = match bv.last_interval {
+        .Some(pair) => pair.0 == i0 && pair.1 == i1
+        .None => false
+    }
+    if same {
+        return
+    }
+    let sequential = match bv.last_interval {
+        .Some(pair) => pair.1 == i0
+        .None => false
+    }
+    if sequential {
+        std.mem.swap(mut bv.x0, mut bv.x1)
+        std.mem.swap(mut bv.lo0, mut bv.lo1)
+        std.mem.swap(mut bv.hi0, mut bv.hi1)
+        std.mem.swap(mut bv.face_n0, mut bv.face_n1)
+        std.mem.swap(mut bv.vert_n0, mut bv.vert_n1)
+        std.mem.swap(mut bv.edge_n0, mut bv.edge_n1)
+        std.mem.swap(mut bv.ok0, mut bv.ok1)
+        cd_gather_snapshot(bv.active_verts.view_of(), bv.has_active_verts, mesh, i1, mut bv.x1)
+    } else {
+        cd_gather_snapshot(bv.active_verts.view_of(), bv.has_active_verts, mesh, i0, mut bv.x0)
+        cd_gather_snapshot(bv.active_verts.view_of(), bv.has_active_verts, mesh, i1, mut bv.x1)
+    }
+    bv.last_interval = .Some((i0, i1))
+    bv.last_end_frame = .None
+    bv.refit_loaded(sequential, interval_dt)
+}
+
+/// Refits swept AABBs and angle-weighted pseudonormals in-place for the
+/// frame step `[end_frame - 1, end_frame]` with zero heap allocations.
+pub fn DeformingBvh.refit_step(mut bv: DeformingBvh, mesh: DeformingMeshData, end_frame: u32, frame_dt: f32) {
+    if bv.tri_verts.is_empty() {
+        bv.last_end_frame = .Some(end_frame)
+        bv.last_interval = .None
+        return
+    }
+    let sequential = if end_frame > 0u32 {
+        match bv.last_end_frame {
+            .Some(prev) => prev == end_frame - 1u32
+            .None => false
+        }
+    } else {
+        false
+    }
+    if sequential {
+        std.mem.swap(mut bv.x0, mut bv.x1)
+        std.mem.swap(mut bv.lo0, mut bv.lo1)
+        std.mem.swap(mut bv.hi0, mut bv.hi1)
+        std.mem.swap(mut bv.face_n0, mut bv.face_n1)
+        std.mem.swap(mut bv.vert_n0, mut bv.vert_n1)
+        std.mem.swap(mut bv.edge_n0, mut bv.edge_n1)
+        std.mem.swap(mut bv.ok0, mut bv.ok1)
+        cd_gather_positions_at(
+            bv.active_verts.view_of(),
+            bv.has_active_verts,
+            mesh,
+            end_frame.to_f64(),
+            mut bv.x1
+        )
+    } else {
+        let f1 = end_frame.to_f64()
+        let f0 = if end_frame == 0u32 { 0.0f64 } else { f1 - 1.0f64 }
+        cd_gather_positions_at(bv.active_verts.view_of(), bv.has_active_verts, mesh, f0, mut bv.x0)
+        cd_gather_positions_at(bv.active_verts.view_of(), bv.has_active_verts, mesh, f1, mut bv.x1)
+    }
+    bv.last_end_frame = .Some(end_frame)
+    bv.last_interval = .None
+    bv.refit_loaded(sequential, frame_dt)
+}
+
+priv fn DeformingBvh.refit_loaded(mut bv: DeformingBvh, sequential: bool, frame_dt: f32) {
+    let inv_dt = if std.f32.is_finite(frame_dt) && frame_dt > 0.0f32 {
+        1.0f32 / frame_dt
+    } else {
+        0.0f32
+    }
+    bv.inv_frame_dt = inv_dt
+
+    let max_d2 = 0.0f32
+    let k: u64 = 0u64
+    while k < bv.x0.len() && k < bv.x1.len() {
+        let d2 = cd_len_sq(cd_sub(bv.x1[k], bv.x0[k]))
+        if d2 > max_d2 { max_d2 = d2 }
+        k += 1u64
+    }
+    bv.max_disp = std.f32.sqrt(max_d2)
+    bv.max_speed_val = bv.max_disp * inv_dt
+
+    if !sequential {
+        let j0: u64 = 0u64
+        while j0 < bv.vert_n0.len() {
+            bv.vert_n0[j0] = [0.0f32, 0.0f32, 0.0f32]
+            j0 += 1u64
+        }
+        let j1: u64 = 0u64
+        while j1 < bv.edge_n0.len() {
+            bv.edge_n0[j1] = [0.0f32, 0.0f32, 0.0f32]
+            j1 += 1u64
+        }
+    }
+    let j2: u64 = 0u64
+    while j2 < bv.vert_n1.len() {
+        bv.vert_n1[j2] = [0.0f32, 0.0f32, 0.0f32]
+        j2 += 1u64
+    }
+    let j3: u64 = 0u64
+    while j3 < bv.edge_n1.len() {
+        bv.edge_n1[j3] = [0.0f32, 0.0f32, 0.0f32]
+        j3 += 1u64
+    }
+
+    let n = bv.tri_verts.len()
+    let i: u64 = 0u64
+    while i < n {
+        let tri = bv.tri_verts[i]
+        let eids = bv.tri_edges[i]
+        let ia = tri[0].to_u64()
+        let ib = tri[1].to_u64()
+        let ic = tri[2].to_u64()
+        let a0 = bv.x0[ia]
+        let b0 = bv.x0[ib]
+        let c0 = bv.x0[ic]
+        let a1 = bv.x1[ia]
+        let b1 = bv.x1[ib]
+        let c1 = bv.x1[ic]
+
+        bv.lo1[i] = cd_v3_min(cd_v3_min(a1, b1), c1)
+        bv.hi1[i] = cd_v3_max(cd_v3_max(a1, b1), c1)
+        if !sequential {
+            bv.lo0[i] = cd_v3_min(cd_v3_min(a0, b0), c0)
+            bv.hi0[i] = cd_v3_max(cd_v3_max(a0, b0), c0)
+        }
+
+        let ok0 = if sequential {
+            bv.ok0[i]
+        } else {
+            let ab = cd_sub(b0, a0)
+            let ac = cd_sub(c0, a0)
+            let raw = cd_cross(ab, ac)
+            let area2 = cd_len(raw)
+            let scale2 = cd_max3(cd_len_sq(ab), cd_len_sq(ac), cd_len_sq(cd_sub(c0, b0)))
+            if !std.f32.is_finite(area2) || area2 <= MIN_TRI_AREA2_REL * scale2 {
+                bv.face_n0[i] = [0.0f32, 0.0f32, 0.0f32]
+                bv.ok0[i] = false
+                false
+            } else {
+                let n0 = cd_scale(raw, 1.0f32 / area2)
+                bv.face_n0[i] = n0
+                let ang_a = cd_angle_between(ab, ac)
+                let ang_b = cd_angle_between(cd_sub(a0, b0), cd_sub(c0, b0))
+                let ang_c = cd_angle_between(cd_sub(a0, c0), cd_sub(b0, c0))
+                let t0 = bv.vert_n0[ia]
+                bv.vert_n0[ia] = cd_add(t0, cd_scale(n0, ang_a))
+                let t1 = bv.vert_n0[ib]
+                bv.vert_n0[ib] = cd_add(t1, cd_scale(n0, ang_b))
+                let t2 = bv.vert_n0[ic]
+                bv.vert_n0[ic] = cd_add(t2, cd_scale(n0, ang_c))
+                let e0 = bv.edge_n0[eids[0]]
+                bv.edge_n0[eids[0]] = cd_add(e0, n0)
+                let e1 = bv.edge_n0[eids[1]]
+                bv.edge_n0[eids[1]] = cd_add(e1, n0)
+                let e2 = bv.edge_n0[eids[2]]
+                bv.edge_n0[eids[2]] = cd_add(e2, n0)
+                bv.ok0[i] = true
+                true
+            }
+        }
+
+        let ab1 = cd_sub(b1, a1)
+        let ac1 = cd_sub(c1, a1)
+        let raw1 = cd_cross(ab1, ac1)
+        let area2_1 = cd_len(raw1)
+        let scale2_1 = cd_max3(cd_len_sq(ab1), cd_len_sq(ac1), cd_len_sq(cd_sub(c1, b1)))
+        let ok1 = if !std.f32.is_finite(area2_1) || area2_1 <= MIN_TRI_AREA2_REL * scale2_1 {
+            bv.face_n1[i] = [0.0f32, 0.0f32, 0.0f32]
+            bv.ok1[i] = false
+            false
+        } else {
+            let n1 = cd_scale(raw1, 1.0f32 / area2_1)
+            bv.face_n1[i] = n1
+            let ang_a1 = cd_angle_between(ab1, ac1)
+            let ang_b1 = cd_angle_between(cd_sub(a1, b1), cd_sub(c1, b1))
+            let ang_c1 = cd_angle_between(cd_sub(a1, c1), cd_sub(b1, c1))
+            let u0 = bv.vert_n1[ia]
+            bv.vert_n1[ia] = cd_add(u0, cd_scale(n1, ang_a1))
+            let u1 = bv.vert_n1[ib]
+            bv.vert_n1[ib] = cd_add(u1, cd_scale(n1, ang_b1))
+            let u2 = bv.vert_n1[ic]
+            bv.vert_n1[ic] = cd_add(u2, cd_scale(n1, ang_c1))
+            let f0 = bv.edge_n1[eids[0]]
+            bv.edge_n1[eids[0]] = cd_add(f0, n1)
+            let f1 = bv.edge_n1[eids[1]]
+            bv.edge_n1[eids[1]] = cd_add(f1, n1)
+            let f2 = bv.edge_n1[eids[2]]
+            bv.edge_n1[eids[2]] = cd_add(f2, n1)
+            bv.ok1[i] = true
+            true
+        }
+
+        if !ok0 && ok1 {
+            bv.face_n0[i] = bv.face_n1[i]
+        } else if ok0 && !ok1 {
+            bv.face_n1[i] = bv.face_n0[i]
+        }
+        bv.degen[i] = !ok0 && !ok1
+        i += 1u64
+    }
+
+    if !sequential {
+        let bi: u64 = n
+        while bi > 0u64 {
+            bi -= 1u64
+            let end = bv.node_end[bi].to_u64()
+            let left = bi + 1u64
+            if left < end {
+                let c0 = bv.lo0[bi]
+                bv.lo0[bi] = cd_v3_min(c0, bv.lo0[left])
+                let c1 = bv.hi0[bi]
+                bv.hi0[bi] = cd_v3_max(c1, bv.hi0[left])
+                let c2 = bv.lo1[bi]
+                bv.lo1[bi] = cd_v3_min(c2, bv.lo1[left])
+                let c3 = bv.hi1[bi]
+                bv.hi1[bi] = cd_v3_max(c3, bv.hi1[left])
+                let right = bv.node_end[left].to_u64()
+                if right < end {
+                    let d0 = bv.lo0[bi]
+                    bv.lo0[bi] = cd_v3_min(d0, bv.lo0[right])
+                    let d1 = bv.hi0[bi]
+                    bv.hi0[bi] = cd_v3_max(d1, bv.hi0[right])
+                    let d2 = bv.lo1[bi]
+                    bv.lo1[bi] = cd_v3_min(d2, bv.lo1[right])
+                    let d3 = bv.hi1[bi]
+                    bv.hi1[bi] = cd_v3_max(d3, bv.hi1[right])
+                }
+            }
+        }
+    } else {
+        let bi2: u64 = n
+        while bi2 > 0u64 {
+            bi2 -= 1u64
+            let end = bv.node_end[bi2].to_u64()
+            let left = bi2 + 1u64
+            if left < end {
+                let c2 = bv.lo1[bi2]
+                bv.lo1[bi2] = cd_v3_min(c2, bv.lo1[left])
+                let c3 = bv.hi1[bi2]
+                bv.hi1[bi2] = cd_v3_max(c3, bv.hi1[left])
+                let right = bv.node_end[left].to_u64()
+                if right < end {
+                    let d2 = bv.lo1[bi2]
+                    bv.lo1[bi2] = cd_v3_min(d2, bv.lo1[right])
+                    let d3 = bv.hi1[bi2]
+                    bv.hi1[bi2] = cd_v3_max(d3, bv.hi1[right])
+                }
+            }
+        }
+    }
+    bv.swept_lo = cd_v3_min(bv.lo0[0], bv.lo1[0])
+    bv.swept_hi = cd_v3_max(bv.hi0[0], bv.hi1[0])
+}
+
+/// Exact O(log T) BVH-accelerated signed distance and outward normal query
+/// at interpolated fraction `alpha in [0, 1]` of the currently refitted
+/// interval, with zero heap allocations.
+pub fn DeformingBvh.evaluate_sdf_at(bv: DeformingBvh, p: [f32; 3], alpha: f32) -> ([f32; 3], f32) {
+    let n = bv.tri_verts.len()
+    if n == 0u64 {
+        return ([0.0f32, 0.0f32, 1.0f32], DEFORM_SDF_FAR)
+    }
+    let a_clamped = ba_fluid_gpu.clamp_f32(alpha, 0.0f32, 1.0f32)
+    let w0 = 1.0f32 - a_clamped
+    let pv = p
+
+    let uk = 0u64
+    loop {
+        let uend = bv.node_end[uk].to_u64()
+        let left = uk + 1u64
+        if left >= uend {
+            break
+        }
+        uk = left
+        let right = bv.node_end[left].to_u64()
+        if right < uend {
+            let l_lo = cd_v3_lerp(bv.lo0[left], bv.lo1[left], a_clamped)
+            let l_hi = cd_v3_lerp(bv.hi0[left], bv.hi1[left], a_clamped)
+            let r_lo = cd_v3_lerp(bv.lo0[right], bv.lo1[right], a_clamped)
+            let r_hi = cd_v3_lerp(bv.hi0[right], bv.hi1[right], a_clamped)
+            let da = cd_sub(pv, cd_v3_clamp(pv, l_lo, l_hi))
+            let db = cd_sub(pv, cd_v3_clamp(pv, r_lo, r_hi))
+            if cd_len_sq(db) < cd_len_sq(da) {
+                uk = right
+            }
+        }
+    }
+    let best2 = std.f32.INFINITY
+    if !bv.degen[uk] {
+        let ia0 = bv.tri_verts[uk][0].to_u64()
+        let va0 = bv.x0[ia0]
+        let va1 = bv.x1[ia0]
+        let ua = [
+            w0 * va0[0] + a_clamped * va1[0],
+            w0 * va0[1] + a_clamped * va1[1],
+            w0 * va0[2] + a_clamped * va1[2]
+        ]
+        best2 = cd_len_sq(cd_sub(pv, ua)) * 1.0001f32 + 1.0e-12f32
+    }
+
+    let best_i = std.u64.MAX
+    let best_delta = [0.0f32, 0.0f32, 0.0f32]
+    let best_feat = Feature.Face
+    let k: u64 = 0u64
+    while k < n {
+        let lo = cd_v3_lerp(bv.lo0[k], bv.lo1[k], a_clamped)
+        let hi = cd_v3_lerp(bv.hi0[k], bv.hi1[k], a_clamped)
+        let eps = [
+            1.0e-6f32 * (1.0f32 + std.f32.max(std.f32.abs(lo[0]), std.f32.abs(hi[0]))),
+            1.0e-6f32 * (1.0f32 + std.f32.max(std.f32.abs(lo[1]), std.f32.abs(hi[1]))),
+            1.0e-6f32 * (1.0f32 + std.f32.max(std.f32.abs(lo[2]), std.f32.abs(hi[2])))
+        ]
+        let blo = [lo[0] - eps[0], lo[1] - eps[1], lo[2] - eps[2]]
+        let bhi = [hi[0] + eps[0], hi[1] + eps[1], hi[2] + eps[2]]
+        let dbox = cd_sub(pv, cd_v3_clamp(pv, blo, bhi))
+        if cd_len_sq(dbox) >= best2 {
+            k = bv.node_end[k].to_u64()
+            continue
+        }
+        let cur = k
+        k += 1u64
+        if bv.degen[cur] {
+            continue
+        }
+        let tri = bv.tri_verts[cur]
+        let ia = tri[0].to_u64()
+        let ib = tri[1].to_u64()
+        let ic = tri[2].to_u64()
+        let a = cd_lerp3(bv.x0[ia], bv.x1[ia], w0, a_clamped)
+        let b = cd_lerp3(bv.x0[ib], bv.x1[ib], w0, a_clamped)
+        let c = cd_lerp3(bv.x0[ic], bv.x1[ic], w0, a_clamped)
+        let (q, _bary, feat) = closest_point_barycentric(p, a, b, c)
+        let d = cd_sub(p, q)
+        let d2 = cd_len_sq(d)
+        if d2 < best2 {
+            best2 = d2
+            best_i = cur
+            best_delta = d
+            best_feat = feat
+        }
+    }
+    if best_i == std.u64.MAX {
+        return ([0.0f32, 0.0f32, 1.0f32], DEFORM_SDF_FAR)
+    }
+    let tri = bv.tri_verts[best_i]
+    let ia = tri[0].to_u64()
+    let ib = tri[1].to_u64()
+    let ic = tri[2].to_u64()
+    let a = cd_lerp3(bv.x0[ia], bv.x1[ia], w0, a_clamped)
+    let b = cd_lerp3(bv.x0[ib], bv.x1[ib], w0, a_clamped)
+    let c = cd_lerp3(bv.x0[ic], bv.x1[ic], w0, a_clamped)
+    let face_n = cd_normalize_or(cd_cross(cd_sub(b, a), cd_sub(c, a)), [0.0f32, 0.0f32, 1.0f32])
+    let fn0 = bv.face_n0[best_i]
+    let fn1 = bv.face_n1[best_i]
+    let pseudo = match best_feat {
+        .Face => face_n
+        .Vertex(slot) => {
+            let vi = tri[cd_min_u64(slot, 2u64)].to_u64()
+            let p0 = cd_normalize_or(bv.vert_n0[vi], fn0)
+            let p1 = cd_normalize_or(bv.vert_n1[vi], fn1)
+            cd_normalize_or(cd_lerp3(p0, p1, w0, a_clamped), face_n)
+        }
+        .Edge(slot) => {
+            let eid = bv.tri_edges[best_i][cd_min_u64(slot, 2u64)]
+            let e0 = cd_normalize_or(bv.edge_n0[eid], fn0)
+            let e1 = cd_normalize_or(bv.edge_n1[eid], fn1)
+            cd_normalize_or(cd_lerp3(e0, e1, w0, a_clamped), face_n)
+        }
+    }
+    let dist = std.f32.sqrt(best2)
+    let side = if cd_dot(best_delta, pseudo) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let normal = if dist > 1.0e-7f32 {
+        cd_normalize_or(cd_scale(best_delta, side), pseudo)
+    } else {
+        cd_normalize_or(pseudo, [0.0f32, 0.0f32, 1.0f32])
+    }
+    (normal, side * dist)
+}
+
+priv fn DeformingBvh.write_fluid_node(bv: DeformingBvh, i: u64, base: u32, mut out: Vec<ba_fluid_gpu.GpuColliderPrim>) {
+    let tri = bv.tri_verts[i]
+    let eids = bv.tri_edges[i]
+    let ia = tri[0].to_u64()
+    let ib = tri[1].to_u64()
+    let ic = tri[2].to_u64()
+    let fn0 = bv.face_n0[i]
+    let fn1 = bv.face_n1[i]
+
+    let vp0_0 = pack_normal_10(cd_normalize_or(bv.vert_n0[ia], fn0))
+    let vp1_0 = pack_normal_10(cd_normalize_or(bv.vert_n0[ib], fn0))
+    let vp2_0 = pack_normal_10(cd_normalize_or(bv.vert_n0[ic], fn0))
+    let vp0_1 = pack_normal_10(cd_normalize_or(bv.vert_n1[ia], fn1))
+    let vp1_1 = pack_normal_10(cd_normalize_or(bv.vert_n1[ib], fn1))
+    let vp2_1 = pack_normal_10(cd_normalize_or(bv.vert_n1[ic], fn1))
+
+    let e0_0 = cd_normalize_or(bv.edge_n0[eids[0]], fn0)
+    let e1_0 = cd_normalize_or(bv.edge_n0[eids[1]], fn0)
+    let e2_0 = cd_normalize_or(bv.edge_n0[eids[2]], fn0)
+    let e0_1 = cd_normalize_or(bv.edge_n1[eids[0]], fn1)
+    let e1_1 = cd_normalize_or(bv.edge_n1[eids[1]], fn1)
+    let e2_1 = cd_normalize_or(bv.edge_n1[eids[2]], fn1)
+
+    let a0 = bv.x0[ia]
+    let b0 = bv.x0[ib]
+    let c0 = bv.x0[ic]
+    let a1 = bv.x1[ia]
+    let b1 = bv.x1[ib]
+    let c1 = bv.x1[ic]
+    let end_slot = base + bv.node_end[i] * 2u32
+    let flags = if bv.degen[i] { 1u32 } else { 0u32 }
+    let idx0 = i * 2u64
+    out[idx0] = ba_fluid_gpu.GpuColliderPrim {
+        kind_flags: [end_slot, vp0_0, vp1_0, vp2_0],
+        p0: [bv.lo0[i][0], bv.lo0[i][1], bv.lo0[i][2], e2_0[0]],
+        p1: [bv.hi0[i][0], bv.hi0[i][1], bv.hi0[i][2], e2_0[1]],
+        vel_lin: [a0[0], a0[1], a0[2], 0.0f32],
+        vel_ang_adh: [b0[0], b0[1], b0[2], 0.0f32],
+        rotation: [c0[0], c0[1], c0[2], e2_0[2]],
+        pivot: [e0_0[0], e0_0[1], e0_0[2], 0.0f32],
+        translation: [e1_0[0], e1_0[1], e1_0[2], 0.0f32]
+    }
+    out[idx0 + 1u64] = ba_fluid_gpu.GpuColliderPrim {
+        kind_flags: [flags, vp0_1, vp1_1, vp2_1],
+        p0: [e0_1[0], e0_1[1], e0_1[2], e2_1[0]],
+        p1: [e1_1[0], e1_1[1], e1_1[2], e2_1[1]],
+        vel_lin: [a1[0], a1[1], a1[2], 0.0f32],
+        vel_ang_adh: [b1[0], b1[1], b1[2], 0.0f32],
+        rotation: [c1[0], c1[1], c1[2], e2_1[2]],
+        pivot: [bv.lo1[i][0], bv.lo1[i][1], bv.lo1[i][2], 0.0f32],
+        translation: [bv.hi1[i][0], bv.hi1[i][1], bv.hi1[i][2], 0.0f32]
+    }
+}
+
+/// Packs `2 * node_count` `GpuColliderPrim` records for `collider_sdf.wgsl`
+/// (`kind == 6u`) starting at primitive slot `base`.
+pub fn DeformingBvh.pack_fluid_nodes(bv: DeformingBvh, base: u32, mut out: Vec<ba_fluid_gpu.GpuColliderPrim>) {
+    let n = bv.tri_verts.len()
+    out.clear()
+    if n == 0u64 {
+        return
+    }
+    let k: u64 = 0u64
+    while k < n * 2u64 {
+        out.push(ba_fluid_gpu.GpuColliderPrim.default())
+        k += 1u64
+    }
+    let i: u64 = 0u64
+    while i < n {
+        bv.write_fluid_node(i, base, mut out)
+        i += 1u64
+    }
+}
+
+/// Number of `f32` words needed in `ba-snow-gpu`'s `lattice` buffer for one
+/// frame-interval header + BVH slot (excluding any optional narrow-band SDF).
+pub fn DeformingBvh.snow_slot_floats(bv: DeformingBvh) -> u64 {
+    SNOW_DEFORM_HEADER_FLOATS + bv.tri_verts.len() * SNOW_DEFORM_NODE_FLOATS
+}
+
+priv fn DeformingBvh.write_snow_node(bv: DeformingBvh, i: u64, mut out: Vec<f32>, bounds_at: u64, tri_at: u64) {
+    let tri = bv.tri_verts[i]
+    let eids = bv.tri_edges[i]
+    let ia = tri[0].to_u64()
+    let ib = tri[1].to_u64()
+    let ic = tri[2].to_u64()
+    let fn0 = bv.face_n0[i]
+    let fn1 = bv.face_n1[i]
+    let a0 = bv.x0[ia]
+    let b0 = bv.x0[ib]
+    let c0 = bv.x0[ic]
+    let a1 = bv.x1[ia]
+    let b1 = bv.x1[ib]
+    let c1 = bv.x1[ic]
+    let lo0 = bv.lo0[i]
+    let hi0 = bv.hi0[i]
+    let lo1 = bv.lo1[i]
+    let hi1 = bv.hi1[i]
+    let vp0_0 = pack_normal_10(cd_normalize_or(bv.vert_n0[ia], fn0))
+    let vp1_0 = pack_normal_10(cd_normalize_or(bv.vert_n0[ib], fn0))
+    let vp2_0 = pack_normal_10(cd_normalize_or(bv.vert_n0[ic], fn0))
+    let vp0_1 = pack_normal_10(cd_normalize_or(bv.vert_n1[ia], fn1))
+    let vp1_1 = pack_normal_10(cd_normalize_or(bv.vert_n1[ib], fn1))
+    let vp2_1 = pack_normal_10(cd_normalize_or(bv.vert_n1[ic], fn1))
+    let ep0_0 = pack_normal_10(cd_normalize_or(bv.edge_n0[eids[0]], fn0))
+    let ep1_0 = pack_normal_10(cd_normalize_or(bv.edge_n0[eids[1]], fn0))
+    let ep2_0 = pack_normal_10(cd_normalize_or(bv.edge_n0[eids[2]], fn0))
+    let ep0_1 = pack_normal_10(cd_normalize_or(bv.edge_n1[eids[0]], fn1))
+    let ep1_1 = pack_normal_10(cd_normalize_or(bv.edge_n1[eids[1]], fn1))
+    let ep2_1 = pack_normal_10(cd_normalize_or(bv.edge_n1[eids[2]], fn1))
+    let flags = if bv.degen[i] { 1u32 } else { 0u32 }
+    let bvals = [
+        lo0[0], lo0[1], lo0[2], std.f32.from_bits(bv.node_end[i]),
+        hi0[0], hi0[1], hi0[2], std.f32.from_bits(flags),
+        lo1[0], lo1[1], lo1[2], 0.0f32,
+        hi1[0], hi1[1], hi1[2], 0.0f32
+    ]
+    let k0: u64 = 0u64
+    while k0 < 16u64 {
+        out[bounds_at + k0] = bvals[k0]
+        k0 += 1u64
+    }
+    let tvals = [
+        a0[0], a0[1], a0[2], std.f32.from_bits(vp0_0),
+        b0[0], b0[1], b0[2], std.f32.from_bits(vp1_0),
+        c0[0], c0[1], c0[2], std.f32.from_bits(vp2_0),
+        a1[0], a1[1], a1[2], std.f32.from_bits(vp0_1),
+        b1[0], b1[1], b1[2], std.f32.from_bits(vp1_1),
+        c1[0], c1[1], c1[2], std.f32.from_bits(vp2_1),
+        std.f32.from_bits(ep0_0), std.f32.from_bits(ep1_0), std.f32.from_bits(ep2_0),
+        std.f32.from_bits(ep0_1), std.f32.from_bits(ep1_1), std.f32.from_bits(ep2_1),
+        std.f32.from_bits(bv.tri_orig[i]), bv.max_disp
+    ]
+    let k1: u64 = 0u64
+    while k1 < 32u64 {
+        out[tri_at + k1] = tvals[k1]
+        k1 += 1u64
+    }
+}
+
+/// Packs the 16-float header, `16 * node_count` compact endpoint-AABB
+/// floats, and `32 * node_count` triangle payload floats for
+/// `ba-snow-gpu/shaders/collider.wgsl` (`kind == 6u`).
+pub fn DeformingBvh.pack_snow_slot(bv: DeformingBvh, shell: f32, sdf_offset: u32, sdf_dims: [u32; 3], sdf_voxel: f32, mut out: Vec<f32>) {
+    let n = bv.tri_verts.len()
+    out.clear()
+    let total = bv.snow_slot_floats()
+    let z: u64 = 0u64
+    while z < total {
+        out.push(0.0f32)
+        z += 1u64
+    }
+    let flags = if bv.is_open_flag { 1u32 } else { 0u32 }
+    out[0] = bv.swept_lo[0]
+    out[1] = bv.swept_lo[1]
+    out[2] = bv.swept_lo[2]
+    out[3] = bv.inv_frame_dt
+    out[4] = bv.swept_hi[0]
+    out[5] = bv.swept_hi[1]
+    out[6] = bv.swept_hi[2]
+    out[7] = bv.max_speed_val
+    out[8] = std.f32.from_bits(n.to_u32())
+    out[9] = std.f32.from_bits(flags)
+    out[10] = shell
+    out[11] = std.f32.from_bits(sdf_offset)
+    out[12] = std.f32.from_bits(sdf_dims[0])
+    out[13] = std.f32.from_bits(sdf_dims[1])
+    out[14] = std.f32.from_bits(sdf_dims[2])
+    out[15] = sdf_voxel
+    let bounds_base = SNOW_DEFORM_HEADER_FLOATS
+    let tris_base = SNOW_DEFORM_HEADER_FLOATS + n * SNOW_DEFORM_BOUNDS_FLOATS
+    let i: u64 = 0u64
+    while i < n {
+        bv.write_snow_node(
+            i,
+            mut out,
+            bounds_base + i * SNOW_DEFORM_BOUNDS_FLOATS,
+            tris_base + i * SNOW_DEFORM_TRI_FLOATS
+        )
+        i += 1u64
+    }
+}

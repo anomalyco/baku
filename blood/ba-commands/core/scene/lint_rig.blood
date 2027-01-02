@@ -1,0 +1,2262 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.scene.lint.rig
+
+pub const MAX_INFLUENCES: u64 = 4
+pub const MAX_EDGE_STRAIN: f64 = 1.65
+pub const MAX_AREA_RATIO: f64 = 2.2
+pub const DEFORM_GROUPS: i64 = 1
+pub const DEFORM_ENVELOPES: i64 = 2
+pub const DEFORM_INVERT_GROUP: i64 = 16
+pub const CROSSING_PAIR_BUDGET: u64 = 4000000
+
+pub struct RigFinding {
+    pub rule: str
+    pub category: str
+    pub severity: str
+    pub message: str
+    pub object: str
+    pub other: str
+    pub frame: i32
+    pub location: [f32; 3]
+    pub value: f64
+    pub threshold: f64
+    pub details: std.json.Value
+}
+
+@derive(Copy)
+pub struct Peak {
+    pub count: u64
+    pub ratio: f64
+    pub triangle: [u64; 3]
+    pub edge: Option<[u64; 2]>
+}
+
+@derive(Copy)
+pub struct Reversal {
+    pub i: u64
+    pub j: u64
+    pub edge: [u64; 2]
+}
+
+pub struct FlipEntry {
+    pub joint: Option<(str, str)>
+    pub count: u64
+    pub i: u64
+    pub j: u64
+    pub edge: [u64; 2]
+    pub right: Option<(str, str)>
+}
+
+pub struct StatPeak {
+    pub k: u64
+    pub joint: Option<(str, str)>
+    pub peak: Peak
+}
+
+pub struct CrossingHits {
+    pub count: u64
+    pub examples: Vec<[u64; 2]>
+    pub incomplete: bool
+}
+
+pub struct Binding {
+    pub target: str
+    pub modifier: str
+    pub mask: str
+    pub inverted: bool
+    pub envelopes: bool
+}
+
+pub struct Weights {
+    pub names: Vec<str>
+    pub targets: Vec<str>
+    pub rows: Vec<Vec<(u64, f32)>>
+}
+
+pub struct BonePose {
+    pub name: str
+    pub parent: Option<u64>
+    pub deform: bool
+    pub length: f64
+    pub rest: ba_commands.math.Mat4
+    pub basis: ba_commands.math.Mat4
+    pub posed: ba_commands.math.Mat4
+    pub solved: bool
+}
+
+pub struct ArmatureState {
+    pub deform: Vec<str>
+    pub world: ba_commands.math.Mat4
+    pub twists: Vec<(str, f64)>
+    pub helpers: Vec<(str, str)>
+    pub weighted: Vec<str>
+    pub bound: bool
+    pub bones: Vec<BonePose>
+}
+
+pub struct ArmEntry {
+    pub name: str
+    pub state: ArmatureState
+}
+
+pub struct DrivenInfo {
+    pub animated: bool
+    pub constrained: Vec<str>
+}
+
+pub fn rule_category(rule: str) -> str {
+    match rule {
+        "rig_unweighted" | "rig_unnormalized" | "rig_influences" | "rig_weight_budget" | "rig_invalid_weight" | "rig_unused_groups" | "rig_attribution_budget" => "weights",
+        "rig_edge_stretch" | "rig_edge_compression" | "rig_area_expansion" | "rig_area_collapse" | "rig_local_inversion" | "rig_self_intersection" | "rig_crossing_budget" | "rig_topology_changed" | "rig_nonfinite_mesh" | "rig_invalid_index" => "deformation",
+        "rig_rest_mode" | "rig_pose_unsolved" | "rig_nonfinite_bone" | "rig_short_bone" | "rig_twist" => "pose",
+        _ => "rig",
+    }
+}
+
+pub fn rule_kind(k: u64) -> str {
+    match k {
+        0u64 => "rig_edge_stretch",
+        1u64 => "rig_edge_compression",
+        2u64 => "rig_area_expansion",
+        _ => "rig_area_collapse",
+    }
+}
+
+pub fn rule_hint(k: u64) -> str {
+    match k {
+        0u64 => "Inspect the joint pivot and smooth weight falloff across this edge.",
+        1u64 => "Redistribute weights around the pinched edge or add a flexion corrective.",
+        2u64 => "Reduce local area growth; review overlapping weights and corrective shapes.",
+        _ => "Check twist distribution and restore volume with weights or a corrective.",
+    }
+}
+
+pub fn weights_default() -> Weights {
+    Weights {
+        names: Vec.new<str>(),
+        targets: Vec.new<str>(),
+        rows: Vec.new<Vec<(u64, f32)>>(),
+    }
+}
+
+pub fn find_object_idx(doc: ba_commands.dom.MemDoc, name: str) -> Option<u64> {
+    for i in 0..doc.objects.len() {
+        if doc.objects[i].name == name {
+            return .Some(i);
+        }
+    }
+    .None
+}
+
+pub fn find_mesh_idx(doc: ba_commands.dom.MemDoc, id: u64) -> Option<u64> {
+    for i in 0..doc.meshes.len() {
+        if doc.meshes[i].id == id {
+            return .Some(i);
+        }
+    }
+    .None
+}
+
+pub fn find_armature_idx(doc: ba_commands.dom.MemDoc, id: u64) -> Option<u64> {
+    for i in 0..doc.armatures.len() {
+        if doc.armatures[i].id == id {
+            return .Some(i);
+        }
+    }
+    .None
+}
+
+pub fn find_scene_idx(doc: ba_commands.dom.MemDoc) -> Option<u64> {
+    for i in 0..doc.scenes.len() {
+        if doc.scenes[i].name == doc.active_scene_name {
+            return .Some(i);
+        }
+    }
+    if doc.scenes.len() > 0 {
+        return .Some(0u64);
+    }
+    .None
+}
+
+pub fn scene_metres(doc: ba_commands.dom.MemDoc) -> f64 {
+    match find_scene_idx(doc) {
+        .Some(si) => {
+            let scale = doc.scenes[si].unit_scale.to_f64();
+            if std.f64.is_finite(scale) && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            }
+        }
+        .None => 1.0,
+    }
+}
+
+pub fn arm_find(arms: [ArmEntry], name: str) -> Option<u64> {
+    for i in 0..arms.len() {
+        if arms[i].name == name {
+            return .Some(i);
+        }
+    }
+    .None
+}
+
+pub fn arm_insert(mut arms: Vec<ArmEntry>, name: str, move state: ArmatureState) {
+    match arm_find(arms.view_of(), name) {
+        .Some(_) => (),
+        .None => {
+            arms.push(ArmEntry { name: name.clone(), state: state });
+        }
+    }
+}
+
+pub fn arm_deform_contains(arm: ArmatureState, name: str) -> bool {
+    ba_commands.jv.contains_str(arm.deform.view_of(), name)
+}
+
+pub fn push_unique_str(mut xs: Vec<str>, s: str) {
+    if !ba_commands.jv.contains_str(xs.view_of(), s) {
+        xs.push(s.clone());
+    }
+}
+
+pub fn bone_find(bones: Vec<BonePose>, name: str) -> Option<u64> {
+    for i in 0..bones.len() {
+        if bones[i].name == name {
+            return .Some(i);
+        }
+    }
+    .None
+}
+
+pub fn opt_pair_eq(a: Option<(str, str)>, b: Option<(str, str)>) -> bool {
+    match a {
+        .Some(pa) => match b {
+            .Some(pb) => pa.0 == pb.0 && pa.1 == pb.1,
+            .None => false,
+        },
+        .None => match b {
+            .None => true,
+            .Some(_) => false,
+        },
+    }
+}
+
+pub fn finite3_f32(a: [f32; 3]) -> bool {
+    a[0].to_f64().is_finite() && a[1].to_f64().is_finite() && a[2].to_f64().is_finite()
+}
+
+pub fn finite4_f32(a: [f32; 4]) -> bool {
+    a[0].to_f64().is_finite() && a[1].to_f64().is_finite() && a[2].to_f64().is_finite() && a[3].to_f64().is_finite()
+}
+
+pub fn nan_mat() -> ba_commands.math.Mat4 {
+    let n: f64 = std.f64.NAN;
+    ba_commands.math.Mat4.from_cols_arr([
+        n, n, n, n,
+        n, n, n, n,
+        n, n, n, n,
+        n, n, n, n,
+    ])
+}
+
+pub fn mat_inv_or_nan(m: ba_commands.math.Mat4) -> ba_commands.math.Mat4 {
+    match m.inv() {
+        .Some(x) => x,
+        .None => nan_mat(),
+    }
+}
+
+pub fn col3(m: ba_commands.math.Mat4, col: u64) -> ba_commands.math.Vec3 {
+    let cols = m.to_cols();
+    let i = col * 4u64;
+    ba_commands.math.Vec3.new(cols[i], cols[i + 1u64], cols[i + 2u64])
+}
+
+pub fn axis_len(m: ba_commands.math.Mat4, col: u64) -> f64 {
+    col3(m, col).len()
+}
+
+pub fn mat_set_translation(m: ba_commands.math.Mat4, t: ba_commands.math.Vec3) -> ba_commands.math.Mat4 {
+    let cols = m.to_cols();
+    let ta = t.to_arr();
+    cols[12u64] = ta[0];
+    cols[13u64] = ta[1];
+    cols[14u64] = ta[2];
+    cols[15u64] = 1.0;
+    ba_commands.math.Mat4.from_cols_arr(cols)
+}
+
+pub fn mat_unrotated(m: ba_commands.math.Mat4, origin: ba_commands.math.Vec3) -> ba_commands.math.Mat4 {
+    let cols = m.to_cols();
+    let oa = origin.to_arr();
+    cols[12u64] = oa[0];
+    cols[13u64] = oa[1];
+    cols[14u64] = oa[2];
+    cols[15u64] = 1.0;
+    ba_commands.math.Mat4.from_cols_arr(cols)
+}
+
+pub fn mat_scale_col(m: ba_commands.math.Mat4, col: u64, s: f64) -> ba_commands.math.Mat4 {
+    let cols = m.to_cols();
+    let i = col * 4u64;
+    cols[i] = cols[i] * s;
+    cols[i + 1u64] = cols[i + 1u64] * s;
+    cols[i + 2u64] = cols[i + 2u64] * s;
+    ba_commands.math.Mat4.from_cols_arr(cols)
+}
+
+pub fn mat_is_identity(m: ba_commands.math.Mat4, eps: f64) -> bool {
+    let cols = m.to_cols();
+    for i in 0..16u64 {
+        let want = if i % 5u64 == 0u64 { 1.0 } else { 0.0 };
+        if std.f64.abs(cols[i] - want) > eps {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn mat_nonzero(m: ba_commands.math.Mat4) -> bool {
+    let cols = m.to_cols();
+    for i in 0..16u64 {
+        if std.f64.abs(cols[i]) > 0.0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn uneven3(v: [f64; 3]) -> bool {
+    let hi = std.f64.max(v[0], std.f64.max(v[1], v[2]));
+    for i in 0..3u64 {
+        let x = v[i];
+        if !std.f64.is_finite(x) || x <= 0.0 || hi - x > hi * 1e-5 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn local_scale(obj: ba_commands.dom.ObjectData) -> [f64; 3] {
+    [obj.scale[0].to_f64(), obj.scale[1].to_f64(), obj.scale[2].to_f64()]
+}
+
+pub fn object_local_matrix(obj: ba_commands.dom.ObjectData) -> ba_commands.math.Mat4 {
+    let loc = ba_commands.math.Vec3.from_f32(obj.location);
+    let scl = ba_commands.math.Vec3.from_f32(obj.scale);
+    let rot = if obj.rotation_mode == "QUATERNION" {
+        ba_commands.math.Quat.from_wxyz_f32(obj.rotation_quaternion)
+    } else if obj.rotation_mode == "AXIS_ANGLE" {
+        let aa = obj.rotation_axis_angle;
+        let angle = aa[0].to_f64();
+        let axis = ba_commands.math.Vec3.new(aa[1].to_f64(), aa[2].to_f64(), aa[3].to_f64());
+        if axis.len_sq() > 0.0 {
+            ba_commands.math.Quat.from_axis_angle(axis.norm(), angle)
+        } else {
+            ba_commands.math.Quat.identity()
+        }
+    } else {
+        ba_commands.math.Quat.from_euler(ba_commands.math.Vec3.from_f32(obj.rotation_euler), obj.rotation_mode)
+    };
+    ba_commands.math.Mat4.from_trs(loc, rot, scl)
+}
+
+pub fn object_world_matrix_with(doc: ba_commands.dom.MemDoc, obj: ba_commands.dom.ObjectData, seen: Vec<str>) -> ba_commands.math.Mat4 {
+    if ba_commands.jv.contains_str(seen.view_of(), obj.name) {
+        return ba_commands.math.Mat4.identity();
+    }
+    let next = seen.clone();
+    next.push(obj.name.clone());
+    match obj.matrix_world_override {
+        .Some(m) => return ba_commands.math.Mat4.from_cols_f32(m),
+        .None => (),
+    }
+    let local = object_local_matrix(obj);
+    let parent_opt = obj.parent.clone();
+    match parent_opt {
+        .Some(pn) => match find_object_idx(doc, pn) {
+            .Some(pidx) => {
+                let parent = doc.objects[pidx];
+                let parent_world = object_world_matrix_with(doc, parent, next);
+                let pinv = ba_commands.math.Mat4.from_cols_f32(obj.matrix_parent_inverse);
+                parent_world.mul(pinv).mul(local)
+            }
+            .None => local,
+        },
+        .None => local,
+    }
+}
+
+pub fn object_world_matrix(doc: ba_commands.dom.MemDoc, obj: ba_commands.dom.ObjectData) -> ba_commands.math.Mat4 {
+    object_world_matrix_with(doc, obj, Vec.new<str>())
+}
+
+pub fn set_str(mut d: std.json.Value, key: str, s: str) {
+    let v = ba_commands.jv.str_v(s);
+    ba_commands.jv.set(mut d, key, move v);
+}
+
+pub fn set_u64(mut d: std.json.Value, key: str, n: u64) {
+    let v = ba_commands.jv.u64_v(n);
+    ba_commands.jv.set(mut d, key, move v);
+}
+
+pub fn set_f64(mut d: std.json.Value, key: str, x: f64) {
+    let v = ba_commands.jv.f64_v(x);
+    ba_commands.jv.set(mut d, key, move v);
+}
+
+pub fn set_f32(mut d: std.json.Value, key: str, x: f32) {
+    let v = ba_commands.jv.f32_v(x);
+    ba_commands.jv.set(mut d, key, move v);
+}
+
+pub fn set_bool(mut d: std.json.Value, key: str, b: bool) {
+    let v = ba_commands.jv.bool_v(b);
+    ba_commands.jv.set(mut d, key, move v);
+}
+
+pub fn u64_pair_v(p: [u64; 2]) -> std.json.Value {
+    let items = Vec.new<std.json.Value>();
+    let a = ba_commands.jv.u64_v(p[0]);
+    items.push(a);
+    let b = ba_commands.jv.u64_v(p[1]);
+    items.push(b);
+    ba_commands.jv.list_v(move items)
+}
+
+pub fn u64_tri_v(t: [u64; 3]) -> std.json.Value {
+    let items = Vec.new<std.json.Value>();
+    for i in 0..3u64 {
+        let v = ba_commands.jv.u64_v(t[i]);
+        items.push(v);
+    }
+    ba_commands.jv.list_v(move items)
+}
+
+pub fn f64_3_v(a: [f64; 3]) -> std.json.Value {
+    let items = Vec.new<std.json.Value>();
+    for i in 0..3u64 {
+        let v = ba_commands.jv.f64_v(a[i]);
+        items.push(v);
+    }
+    ba_commands.jv.list_v(move items)
+}
+
+pub fn f64_16_v(a: [f64; 16]) -> std.json.Value {
+    let items = Vec.new<std.json.Value>();
+    for i in 0..16u64 {
+        let v = ba_commands.jv.f64_v(a[i]);
+        items.push(v);
+    }
+    ba_commands.jv.list_v(move items)
+}
+
+pub fn u64_list_v(xs: Vec<u64>) -> std.json.Value {
+    let items = Vec.new<std.json.Value>();
+    for i in 0..xs.len() {
+        let v = ba_commands.jv.u64_v(xs[i]);
+        items.push(v);
+    }
+    ba_commands.jv.list_v(move items)
+}
+
+pub fn str_list_v(xs: Vec<str>) -> std.json.Value {
+    let items = Vec.new<std.json.Value>();
+    for i in 0..xs.len() {
+        let v = ba_commands.jv.str_v(xs[i]);
+        items.push(v);
+    }
+    ba_commands.jv.list_v(move items)
+}
+
+pub fn str_list2(a: str, b: str) -> std.json.Value {
+    let items = Vec.new<std.json.Value>();
+    let va = ba_commands.jv.str_v(a);
+    items.push(va);
+    let vb = ba_commands.jv.str_v(b);
+    items.push(vb);
+    ba_commands.jv.list_v(move items)
+}
+
+pub fn tri_pair_v(a: [u64; 3], b: [u64; 3]) -> std.json.Value {
+    let items = Vec.new<std.json.Value>();
+    let va = u64_tri_v(a);
+    items.push(va);
+    let vb = u64_tri_v(b);
+    items.push(vb);
+    ba_commands.jv.list_v(move items)
+}
+
+pub fn set_joint(mut d: std.json.Value, joint: Option<(str, str)>) {
+    match joint {
+        .Some(p) => {
+            let b = ba_commands.jv.str_v(p.1);
+            ba_commands.jv.set(mut d, "bone", move b);
+            let a = ba_commands.jv.str_v(p.0);
+            ba_commands.jv.set(mut d, "armature", move a);
+        }
+        .None => {
+            let b = ba_commands.jv.null_v();
+            ba_commands.jv.set(mut d, "bone", move b);
+            let a = ba_commands.jv.null_v();
+            ba_commands.jv.set(mut d, "armature", move a);
+        }
+    }
+}
+
+pub fn set_u64_list(mut d: std.json.Value, key: str, xs: Vec<u64>) {
+    let v = u64_list_v(xs);
+    ba_commands.jv.set(mut d, key, move v);
+}
+
+pub fn set_str_list(mut d: std.json.Value, key: str, xs: Vec<str>) {
+    let v = str_list_v(xs);
+    ba_commands.jv.set(mut d, key, move v);
+}
+
+pub fn set_f64_3(mut d: std.json.Value, key: str, a: [f64; 3]) {
+    let v = f64_3_v(a);
+    ba_commands.jv.set(mut d, key, move v);
+}
+
+pub fn set_f64_16(mut d: std.json.Value, key: str, a: [f64; 16]) {
+    let v = f64_16_v(a);
+    ba_commands.jv.set(mut d, key, move v);
+}
+
+pub fn set_u64_pair(mut d: std.json.Value, key: str, p: [u64; 2]) {
+    let v = u64_pair_v(p);
+    ba_commands.jv.set(mut d, key, move v);
+}
+
+pub fn set_u64_tri(mut d: std.json.Value, key: str, t: [u64; 3]) {
+    let v = u64_tri_v(t);
+    ba_commands.jv.set(mut d, key, move v);
+}
+
+pub fn emit(mut findings: Vec<RigFinding>, frame: i32, object: str, kind: str, error: bool, value: f64, threshold: f64, hint: str, move details: std.json.Value) {
+    let d = details;
+    let hint_v = ba_commands.jv.str_v(hint);
+    ba_commands.jv.set(mut d, "fix_hint", move hint_v);
+    let other_bone = ba_commands.jv.str_at(d, "bone");
+    let other_mod = ba_commands.jv.str_at(d, "modifier");
+    let other = match other_bone {
+        .Some(s) => s.clone(),
+        .None => match other_mod {
+            .Some(s) => s.clone(),
+            .None => "",
+        },
+    };
+    let cat = rule_category(kind);
+    let f = RigFinding {
+        rule: kind.clone(),
+        category: cat.clone(),
+        severity: if error { "error" } else { "warning" },
+        message: hint.clone(),
+        object: object.clone(),
+        other: other,
+        frame: frame,
+        location: [0.0f32, 0.0f32, 0.0f32],
+        value: value,
+        threshold: threshold,
+        details: d,
+    };
+    findings.push(f);
+}
+
+pub fn prop_i64(map: std.BTreeMap<str, std.json.Value>, key: str) -> Option<i64> {
+    match map.get_cloned(key) {
+        .Some(v) => {
+            let s = ba_commands.jv.encode(v);
+            ba_commands.jv.parse_i64_opt(s)
+        }
+        .None => .None,
+    }
+}
+
+pub fn prop_bool_opt(map: std.BTreeMap<str, std.json.Value>, key: str) -> Option<bool> {
+    match map.get_cloned(key) {
+        .Some(v) => match v {
+            .Bool { value } => .Some(value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn prop_bool(map: std.BTreeMap<str, std.json.Value>, key: str, fallback: bool) -> bool {
+    match prop_bool_opt(map, key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+pub fn prop_str(map: std.BTreeMap<str, std.json.Value>, key: str) -> Option<str> {
+    match map.get_cloned(key) {
+        .Some(v) => match v {
+            .Str { value } => .Some(value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn param_u64(params: std.json.Value, key: str, fallback: u64) -> u64 {
+    match ba_commands.jv.u64_at(params, key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+pub fn param_f64(params: std.json.Value, key: str, fallback: f64) -> f64 {
+    match ba_commands.jv.f64_at(params, key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+pub fn report_scale(doc: ba_commands.dom.MemDoc, obj: ba_commands.dom.ObjectData, frame: i32, mut findings: Vec<RigFinding>) -> ba_commands.math.Mat4 {
+    let scale = local_scale(obj);
+    let world = object_world_matrix(doc, obj);
+    let axes = [axis_len(world, 0u64), axis_len(world, 1u64), axis_len(world, 2u64)];
+    if !world.is_finite() || world.det() <= 0.0 || uneven3(axes) || uneven3(scale) {
+        let d = ba_commands.jv.obj();
+        set_f64_3(mut d, "scale", scale);
+        set_f64_3(mut d, "world_axis_lengths", axes);
+        emit(mut findings, frame, obj.name, "rig_scale", false, 1.0, 0.0, "Check parent scale and apply scale consistently to the mesh and rig before binding.", move d);
+    }
+    world
+}
+
+pub fn channel_basis(pb: ba_commands.dom.PoseBoneData) -> ba_commands.math.Mat4 {
+    let mode = pb.rotation_mode.clone();
+    let turned = if mode == "QUATERNION" {
+        finite4_f32(pb.rotation_quaternion)
+    } else if mode == "AXIS_ANGLE" {
+        finite4_f32(pb.rotation_axis_angle)
+    } else {
+        finite3_f32(pb.rotation_euler)
+    };
+    if !turned || !finite3_f32(pb.location) || !finite3_f32(pb.scale) {
+        return nan_mat();
+    }
+    let rot = if mode == "QUATERNION" {
+        let q = ba_commands.math.Quat.from_wxyz_f32(pb.rotation_quaternion);
+        if q.len_sq() > 0.0 {
+            q.norm()
+        } else {
+            ba_commands.math.Quat.identity()
+        }
+    } else if mode == "AXIS_ANGLE" {
+        let aa = pb.rotation_axis_angle;
+        let angle = aa[0].to_f64();
+        let axis = ba_commands.math.Vec3.new(aa[1].to_f64(), aa[2].to_f64(), aa[3].to_f64());
+        if axis.len_sq() > 0.0 {
+            ba_commands.math.Quat.from_axis_angle(axis.norm(), angle)
+        } else {
+            ba_commands.math.Quat.identity()
+        }
+    } else {
+        ba_commands.math.Quat.from_euler(ba_commands.math.Vec3.from_f32(pb.rotation_euler), mode)
+    };
+    ba_commands.math.Mat4.from_trs(ba_commands.math.Vec3.from_f32(pb.location), rot, ba_commands.math.Vec3.from_f32(pb.scale))
+}
+
+pub fn pose_bone_basis(obj: ba_commands.dom.ObjectData, name: str) -> ba_commands.math.Mat4 {
+    let pbs = obj.pose_bones;
+    for i in 0..pbs.len() {
+        if pbs[i].name == name {
+            return channel_basis(pbs[i]);
+        }
+    }
+    ba_commands.math.Mat4.identity()
+}
+
+pub fn bone_inherit_full(b: ba_commands.dom.BoneData) -> bool {
+    match prop_str(b.props, "inherit_scale_mode") {
+        .Some(s) => s == "FULL" || s == "0",
+        .None => match prop_i64(b.props, "inherit_scale_mode") {
+            .Some(v) => v == 0,
+            .None => true,
+        },
+    }
+}
+
+pub fn compose_bone(connected: bool, hinge: bool, no_local: bool, rest: ba_commands.math.Mat4, basis: ba_commands.math.Mat4, bones: [BonePose], parent_opt: Option<u64>) -> ba_commands.math.Mat4 {
+    let channel = if connected {
+        mat_set_translation(basis, ba_commands.math.Vec3.zero())
+    } else {
+        basis
+    };
+    let location = channel.translation();
+    let oriented = rest;
+    let placed = rest;
+    match parent_opt {
+        .None => {
+            if no_local {
+                oriented = rest;
+                placed = mat_unrotated(ba_commands.math.Mat4.identity(), rest.translation());
+            } else {
+                oriented = rest;
+                placed = rest;
+            }
+        }
+        .Some(pidx) => {
+            let p = bones[pidx];
+            let offset = mat_inv_or_nan(p.rest).mul(rest);
+            let followed = p.posed.mul(offset);
+            if !hinge {
+                oriented = followed;
+            } else {
+                let kept0 = p.rest;
+                let kept1 = mat_scale_col(kept0, 0u64, axis_len(p.posed, 0u64));
+                let kept2 = mat_scale_col(kept1, 1u64, axis_len(p.posed, 1u64));
+                let kept3 = mat_scale_col(kept2, 2u64, axis_len(p.posed, 2u64));
+                oriented = kept3.mul(offset);
+            }
+            if no_local {
+                let origin = p.posed.transform_point(offset.translation());
+                placed = mat_unrotated(p.posed, origin);
+            } else {
+                placed = followed;
+            }
+        }
+    }
+    let posed0 = oriented.mul(channel);
+    let placed_origin = placed.transform_point(location);
+    mat_set_translation(posed0, placed_origin)
+}
+
+pub fn build_skeleton_bones(arm_data: ba_commands.dom.ArmatureData, obj: ba_commands.dom.ObjectData, rest_position: bool) -> Vec<BonePose> {
+    let names = Vec.new<str>();
+    for i in 0..arm_data.bones.len() {
+        names.push(arm_data.bones[i].name.clone());
+    }
+    let bones = Vec.new<BonePose>();
+    for i in 0..arm_data.bones.len() {
+        let b = arm_data.bones[i];
+        let rest = ba_commands.math.Mat4.from_cols_f32(b.matrix_local);
+        let basis = pose_bone_basis(obj, b.name);
+        let parent_opt: Option<u64> = match b.parent.clone() {
+            .Some(pn) => {
+                let found: Option<u64> = .None;
+                for pi in 0..i {
+                    if names[pi] == pn {
+                        found = .Some(pi);
+                    }
+                }
+                found
+            }
+            .None => .None,
+        };
+        let connected = b.use_connect;
+        let hinge0 = prop_bool(b.props, "use_hinge", false);
+        let hinge = match prop_bool_opt(b.props, "use_inherit_rotation") {
+            .Some(v) => if !v { true } else { hinge0 },
+            .None => hinge0,
+        };
+        let no_local0 = prop_bool(b.props, "no_local_location", false);
+        let no_local = match prop_bool_opt(b.props, "use_local_location") {
+            .Some(v) => if !v { true } else { no_local0 },
+            .None => no_local0,
+        };
+        let inherit_full = bone_inherit_full(b);
+        let posed = if rest_position {
+            rest
+        } else {
+            compose_bone(connected, hinge, no_local, rest, basis, bones.view_of(), parent_opt)
+        };
+        let solved = rest_position || match parent_opt {
+            .None => true,
+            .Some(pidx) => bones[pidx].solved && inherit_full,
+        };
+        bones.push(BonePose {
+            name: b.name.clone(),
+            parent: parent_opt,
+            deform: b.use_deform,
+            length: b.length.to_f64(),
+            rest: rest,
+            basis: basis,
+            posed: posed,
+            solved: solved,
+        });
+    }
+    bones
+}
+
+pub fn detect_driven(doc: ba_commands.dom.MemDoc, obj: ba_commands.dom.ObjectData) -> Option<DrivenInfo> {
+    let animated = false;
+    match obj.action {
+        .Some(_) => animated = true,
+        .None => (),
+    }
+    if obj.nla_tracks.len() > 0 {
+        animated = true;
+    }
+    for i in 0..doc.drivers.len() {
+        if doc.drivers[i].owner_id == obj.id {
+            animated = true;
+        }
+    }
+    let constrained = Vec.new<str>();
+    for i in 0..obj.pose_bones.len() {
+        if obj.pose_bones[i].constraints.len() > 0 {
+            constrained.push(obj.pose_bones[i].name.clone());
+        }
+    }
+    ba_commands.jv.sort_strs(mut constrained);
+    if animated || constrained.len() > 0 {
+        .Some(DrivenInfo { animated: animated, constrained: constrained })
+    } else {
+        .None
+    }
+}
+
+pub fn apply_evaluated(obj: ba_commands.dom.ObjectData, mut bones: Vec<BonePose>) -> Result<(), str> {
+    let pbs = obj.pose_bones;
+    for i in 0..bones.len() {
+        let bname = bones[i].name;
+        let found = false;
+        let mat = ba_commands.math.Mat4.identity();
+        for j in 0..pbs.len() {
+            if pbs[j].name == bname {
+                let m = ba_commands.math.Mat4.from_cols_f32(pbs[j].matrix);
+                if m.is_finite() && mat_nonzero(m) {
+                    mat = m;
+                    found = true;
+                }
+                break;
+            }
+        }
+        if !found {
+            let msg = "bone '${bname}' was not evaluated";
+            return .Err(msg);
+        }
+        bones[i].posed = mat;
+        bones[i].solved = true;
+    }
+    .Ok(())
+}
+
+pub fn axial(m: ba_commands.math.Mat4) -> Option<f64> {
+    if !m.is_finite() || std.f64.abs(m.det()) < 1e-15 {
+        return .None;
+    }
+    let parts = m.decompose();
+    let q = parts.1;
+    let arr = ba_commands.math.Quat.to_wxyz_f32(q);
+    let w0 = arr[0].to_f64();
+    let y0 = arr[2].to_f64();
+    let w = if w0 < 0.0 { 0.0 - w0 } else { w0 };
+    let y = if w0 < 0.0 { 0.0 - y0 } else { y0 };
+    if std.f64.hypot(w, y) > 1e-7 {
+        let rad = std.f64.atan2(y, w);
+        .Some(2.0 * ba_commands.math.rad_to_deg(rad))
+    } else {
+        .None
+    }
+}
+
+pub fn twist_bones(bones: [BonePose], index: u64) -> Option<f64> {
+    let b = bones[index];
+    let local0 = mat_inv_or_nan(b.rest);
+    let local = match b.parent {
+        .Some(pidx) => {
+            let p = bones[pidx];
+            let pr = p.rest.mul(mat_inv_or_nan(p.posed));
+            local0.mul(pr)
+        }
+        .None => local0,
+    };
+    axial(local.mul(b.posed))
+}
+
+pub fn build_armature(doc: ba_commands.dom.MemDoc, object_idx: u64, metres: f64, frame: i32, mut findings: Vec<RigFinding>) -> ArmatureState {
+    let obj = doc.objects[object_idx];
+    let world = report_scale(doc, obj, frame, mut findings);
+    let arm_deform = Vec.new<str>();
+    let arm_twists = Vec.new<(str, f64)>();
+    let arm_helpers = Vec.new<(str, str)>();
+    let arm_weighted = Vec.new<str>();
+    let arm_bones = Vec.new<BonePose>();
+    let arm_idx_opt = find_armature_idx(doc, obj.data_id);
+    match arm_idx_opt {
+        .None => {
+            return ArmatureState {
+                deform: arm_deform,
+                world: world,
+                twists: arm_twists,
+                helpers: arm_helpers,
+                weighted: arm_weighted,
+                bound: false,
+                bones: arm_bones,
+            };
+        }
+        .Some(aidx) => {
+            let arm_data = doc.armatures[aidx];
+            let rest_position = arm_data.pose_position == "REST";
+            if rest_position {
+                let d = ba_commands.jv.obj();
+                emit(mut findings, frame, obj.name, "rig_rest_mode", false, 1.0, 0.0, "Switch the armature to Pose Position before reviewing deformation.", move d);
+            }
+            let bone_list = build_skeleton_bones(arm_data, obj, rest_position);
+            let driven_opt: Option<DrivenInfo> = if rest_position {
+                .None
+            } else {
+                detect_driven(doc, obj)
+            };
+            let inherited = Vec.new<str>();
+            for bi in 0..bone_list.len() {
+                if bone_list[bi].deform && !bone_list[bi].solved {
+                    inherited.push(bone_list[bi].name.clone());
+                }
+            }
+            let driven_present = match driven_opt {
+                .Some(_) => true,
+                .None => false,
+            };
+            if driven_present || inherited.len() > 0 {
+                match apply_evaluated(obj, mut bone_list) {
+                    .Ok(()) => {
+                        driven_opt = .None;
+                    }
+                    .Err(reason) => {
+                        let animated = match driven_opt.clone() {
+                            .Some(d) => d.animated,
+                            .None => false,
+                        };
+                        let constrained_list = match driven_opt.clone() {
+                            .Some(d) => d.constrained.clone(),
+                            .None => Vec.new<str>(),
+                        };
+                        let d = ba_commands.jv.obj();
+                        set_bool(mut d, "animated", animated);
+                        set_str_list(mut d, "constrained_bones", constrained_list);
+                        set_str_list(mut d, "scale_inheritance_bones", inherited);
+                        set_str(mut d, "reason", reason);
+                        let skipped = Vec.new<str>();
+                        skipped.push("rig_twist");
+                        set_str_list(mut d, "skipped", skipped);
+                        emit(mut findings, frame, obj.name, "rig_pose_unsolved", false, 1.0, 0.0, "Bone twist was not checked: the pose that an action, a driver, a bone constraint or a scale inheritance mode gives this rig could not be evaluated. Review the twist of its bones at this frame, or bake the pose into the bones.", move d);
+                    }
+                }
+            }
+            for bi in 0..bone_list.len() {
+                let b = bone_list[bi];
+                let name = b.name.clone();
+                if b.deform {
+                    push_unique_str(mut arm_deform, name);
+                }
+                let rest = b.rest;
+                let posed = b.posed;
+                let rest_y = col3(rest, 1u64);
+                let length = b.length * world.transform_vec(rest_y).len() * metres;
+                if !rest.is_finite() || !posed.is_finite() || !b.basis.is_finite() || !std.f64.is_finite(length) {
+                    let d = ba_commands.jv.obj();
+                    set_str(mut d, "bone", name);
+                    emit(mut findings, frame, obj.name, "rig_nonfinite_bone", true, 1.0, 0.0, "Repair non-finite rest or pose transforms and inspect drivers.", move d);
+                    continue;
+                }
+                if length < 1e-4 {
+                    let d = ba_commands.jv.obj();
+                    set_str(mut d, "bone", name);
+                    set_f64(mut d, "length_m", length);
+                    emit(mut findings, frame, obj.name, "rig_short_bone", true, 1e-4 - length, 1e-4, "Move the bone tail at least 0.1 mm from the head.", move d);
+                }
+                if !b.deform || !b.solved {
+                    continue;
+                }
+                let driven_now = match driven_opt {
+                    .Some(_) => true,
+                    .None => false,
+                };
+                if driven_now {
+                    continue;
+                }
+                match twist_bones(bone_list.view_of(), bi) {
+                    .Some(angle) => {
+                        arm_twists.push((name.clone(), angle));
+                        match b.parent {
+                            .Some(pidx) => {
+                                let p = bone_list[pidx];
+                                let delta0 = mat_inv_or_nan(p.rest);
+                                let delta = delta0.mul(rest);
+                                let delta_cols = delta.to_cols();
+                                let y_axis_y = delta_cols[5u64];
+                                let w_axis_y = delta_cols[13u64];
+                                let w_axis_x = delta_cols[12u64];
+                                let w_axis_z = delta_cols[14u64];
+                                let span = p.length;
+                                if y_axis_y > 0.98 && w_axis_y >= (-0.01 * span) && w_axis_y < 0.99 * span && std.f64.hypot(w_axis_x, w_axis_z) < 0.1 * span {
+                                    arm_helpers.push((p.name.clone(), name.clone()));
+                                }
+                            }
+                            .None => (),
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            arm_bones = bone_list;
+            ArmatureState {
+                deform: arm_deform,
+                world: world,
+                twists: arm_twists,
+                helpers: arm_helpers,
+                weighted: arm_weighted,
+                bound: false,
+                bones: arm_bones,
+            }
+        }
+    }
+}
+
+pub fn check_twists(arm: ArmatureState, object_name: str, frame: i32, mut findings: Vec<RigFinding>) {
+    let split = Vec.new<str>();
+    for hi in 0..arm.helpers.len() {
+        let parent_name = arm.helpers[hi].0;
+        let child_name = arm.helpers[hi].1;
+        let a_opt: Option<f64> = .None;
+        let b_opt: Option<f64> = .None;
+        for ti in 0..arm.twists.len() {
+            if arm.twists[ti].0 == parent_name {
+                a_opt = .Some(arm.twists[ti].1);
+            }
+            if arm.twists[ti].0 == child_name {
+                b_opt = .Some(arm.twists[ti].1);
+            }
+        }
+        match a_opt {
+            .Some(a) => match b_opt {
+                .Some(b) => {
+                    if ba_commands.jv.contains_str(arm.weighted.view_of(), child_name) && std.f64.abs(a * 0.5 + b) <= 5.0 {
+                        push_unique_str(mut split, parent_name);
+                    }
+                }
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    for ti in 0..arm.twists.len() {
+        let name = arm.twists[ti].0;
+        let angle = arm.twists[ti].1;
+        let is_split = ba_commands.jv.contains_str(split.view_of(), name);
+        let weighted = ba_commands.jv.contains_str(arm.weighted.view_of(), name);
+        if std.f64.abs(angle) > 90.00001 && !is_split && (!arm.bound || weighted) {
+            let d = ba_commands.jv.obj();
+            set_str(mut d, "bone", name);
+            set_f64(mut d, "twist_deg", angle);
+            set_f64(mut d, "limit_deg", 90.0);
+            emit(mut findings, frame, object_name, "rig_twist", false, std.f64.abs(angle), 90.0, "Distribute local Y roll across weighted twist bones or reduce rotation to avoid a candy-wrapper pinch.", move d);
+        }
+    }
+}
+
+pub fn weights_groups(w: Weights) -> u64 {
+    std.u64.saturating_mul(w.names.len(), w.targets.len())
+}
+
+pub fn weights_attribution_budget(w: Weights, faces: [[u64; 3]]) -> bool {
+    let remaining = 16000000u64;
+    for fi in 0..faces.len() {
+        let face = faces[fi];
+        for k in 0..3u64 {
+            let v = face[k];
+            let n = if v < w.rows.len() { w.rows[v].len() } else { 0u64 };
+            if n > remaining {
+                return false;
+            }
+            remaining = remaining - n;
+        }
+    }
+    true
+}
+
+pub fn weights_dominant(w: Weights, face: [u64; 3], mut sums: Vec<f64>) -> Option<(str, str)> {
+    if sums.len() == 0 || w.names.len() == 0 {
+        return .None;
+    }
+    for k in 0..3u64 {
+        let v = face[k];
+        if v < w.rows.len() {
+            let row = w.rows[v];
+            for ri in 0..row.len() {
+                let (i, wt) = row[ri];
+                if i < sums.len() {
+                    sums[i] = sums[i] + wt.to_f64();
+                }
+            }
+        }
+    }
+    let best_count: f64 = 0.0;
+    let best_i: u64 = std.u64.MAX;
+    for k in 0..3u64 {
+        let v = face[k];
+        if v < w.rows.len() {
+            let row = w.rows[v];
+            for ri in 0..row.len() {
+                let (i, _) = row[ri];
+                if i < sums.len() {
+                    if sums[i] > best_count || (sums[i] == best_count && i < best_i) {
+                        best_count = sums[i];
+                        best_i = i;
+                    }
+                    sums[i] = 0.0;
+                }
+            }
+        }
+    }
+    if best_i == std.u64.MAX {
+        return .None;
+    }
+    let target_idx = best_i / w.names.len();
+    let name_idx = best_i % w.names.len();
+    if target_idx >= w.targets.len() || name_idx >= w.names.len() {
+        return .None;
+    }
+    .Some((w.targets[target_idx].clone(), w.names[name_idx].clone()))
+}
+
+pub fn binding_factor(bind: Binding, mask_idx: Option<u64>, masks: Vec<(u64, Vec<f32>)>, v: u64) -> f64 {
+    match mask_idx {
+        .None => 1.0,
+        .Some(idx) => {
+            for mi in 0..masks.len() {
+                if masks[mi].0 == idx {
+                    let weights = masks[mi].1;
+                    if v >= weights.len() {
+                        return 0.0;
+                    }
+                    let w = weights[v].to_f64();
+                    if !std.f64.is_finite(w) {
+                        return 0.0;
+                    }
+                    if bind.inverted {
+                        return 1.0 - w;
+                    } else {
+                        return w;
+                    }
+                }
+            }
+            0.0
+        }
+    }
+}
+
+pub fn mask_set(mut masks: Vec<(u64, Vec<f32>)>, idx: u64, v: u64, w: f32) {
+    for mi in 0..masks.len() {
+        if masks[mi].0 == idx {
+            if v < masks[mi].1.len() {
+                masks[mi].1[v] = w;
+            }
+            return;
+        }
+    }
+}
+
+pub fn mask_has(masks: Vec<(u64, Vec<f32>)>, idx: u64) -> bool {
+    for mi in 0..masks.len() {
+        if masks[mi].0 == idx {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn sort_pairs_by_u64(mut row: Vec<(u64, f32)>) {
+    let n = row.len();
+    for i in 0..n {
+        let j = i + 1u64;
+        while j < n {
+            if row[j].0 < row[i].0 {
+                let tmp = row[i];
+                row[i] = row[j];
+                row[j] = tmp;
+            }
+            j = j + 1u64;
+        }
+    }
+}
+
+pub fn take10_str(xs: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>();
+    let lim = if xs.len() < 10u64 { xs.len() } else { 10u64 };
+    for i in 0..lim {
+        out.push(xs[i].clone());
+    }
+    out
+}
+
+pub fn top_groups_value(row: Vec<(u64, f32)>, names: Vec<str>, deform: Vec<bool>) -> std.json.Value {
+    let items = Vec.new<std.json.Value>();
+    let used = Vec.filled<bool>(row.len(), false);
+    for _k in 0..8u64 {
+        let best_w: f64 = -1.0;
+        let best_ri: u64 = std.u64.MAX;
+        for ri in 0..row.len() {
+            let (gi, wt) = row[ri];
+            if gi < deform.len() && deform[gi] && !used[ri] {
+                let wf = wt.to_f64();
+                if wf > best_w {
+                    best_w = wf;
+                    best_ri = ri;
+                }
+            }
+        }
+        if best_ri == std.u64.MAX {
+            break;
+        }
+        used[best_ri] = true;
+        let (gi, wt) = row[best_ri];
+        if gi < names.len() {
+            let o = ba_commands.jv.obj();
+            set_str(mut o, "group", names[gi]);
+            set_f32(mut o, "weight", wt);
+            items.push(o);
+        }
+    }
+    ba_commands.jv.list_v(move items)
+}
+
+pub fn weight_budget_incomplete(mut findings: Vec<RigFinding>, frame: i32, object_name: str, n: u64, count: u64) -> Weights {
+    let d = ba_commands.jv.obj();
+    set_u64(mut d, "vertices", n);
+    set_u64(mut d, "groups", count);
+    emit(mut findings, frame, object_name, "rig_weight_budget", false, 1.0, 0.0, "Reduce unused groups or split this mesh; weight diagnostics and attribution were skipped.", move d);
+    weights_default()
+}
+
+pub fn weights_audit(data: Weights, limit: u64, deform: Vec<bool>, bind: Binding, mask_idx: Option<u64>, masks: Vec<(u64, Vec<f32>)>, mut findings: Vec<RigFinding>, frame: i32, object_name: str) {
+    let empty = 0u64;
+    let examples = Vec.new<u64>();
+    let drift = 0u64;
+    let worst_delta: f64 = 0.0;
+    let worst_v: u64 = 0u64;
+    let worst_sum: f64 = 0.0;
+    let excessive = 0u64;
+    let peak_count: u64 = limit;
+    let peak_v: u64 = 0u64;
+    for v in 0..data.rows.len() {
+        if binding_factor(bind, mask_idx, masks, v) <= 0.0 {
+            continue;
+        }
+        let row = data.rows[v];
+        let sum: f64 = 0.0;
+        let count: u64 = 0u64;
+        for ri in 0..row.len() {
+            let (gi, wt) = row[ri];
+            if gi < deform.len() && deform[gi] {
+                sum = sum + wt.to_f64();
+                count = count + 1u64;
+            }
+        }
+        if count == 0u64 {
+            if bind.envelopes {
+                continue;
+            }
+            empty = empty + 1u64;
+            if examples.len() < 10u64 {
+                examples.push(v);
+            }
+            continue;
+        }
+        let delta = std.f64.abs(sum - 1.0);
+        if delta > 0.02 {
+            drift = drift + 1u64;
+            if delta > worst_delta {
+                worst_delta = delta;
+                worst_v = v;
+                worst_sum = sum;
+            }
+        }
+        if count > limit {
+            excessive = excessive + 1u64;
+            if count > peak_count {
+                peak_count = count;
+                peak_v = v;
+            }
+        }
+    }
+    if empty > 0u64 {
+        let d = ba_commands.jv.obj();
+        set_u64(mut d, "count", empty);
+        set_u64_list(mut d, "vertices", examples);
+        set_str(mut d, "modifier", bind.modifier);
+        set_str(mut d, "armature", bind.target);
+        emit(mut findings, frame, object_name, "rig_unweighted", true, empty.to_f64(), 0.0, "Paint positive weights for deform bones on the listed vertices.", move d);
+    }
+    if drift > 0u64 {
+        let d = ba_commands.jv.obj();
+        set_u64(mut d, "count", drift);
+        set_u64(mut d, "worst_vertex", worst_v);
+        set_f64(mut d, "weight_sum", worst_sum);
+        set_f64(mut d, "tolerance", 0.02);
+        set_str(mut d, "modifier", bind.modifier);
+        set_str(mut d, "armature", bind.target);
+        emit(mut findings, frame, object_name, "rig_unnormalized", false, worst_delta, 0.02, "Normalize deform groups before export, even if viewport skinning normalizes them.", move d);
+    }
+    if excessive > 0u64 {
+        let row = data.rows[peak_v];
+        let top_groups = top_groups_value(row, data.names, deform);
+        let d = ba_commands.jv.obj();
+        set_u64(mut d, "count", excessive);
+        set_u64(mut d, "limit", limit);
+        set_u64(mut d, "worst_vertex", peak_v);
+        set_u64(mut d, "influences", peak_count);
+        ba_commands.jv.set(mut d, "top_groups", move top_groups);
+        set_str(mut d, "modifier", bind.modifier);
+        set_str(mut d, "armature", bind.target);
+        emit(mut findings, frame, object_name, "rig_influences", false, peak_count.to_f64(), limit.to_f64(), "Limit deform influences to the export budget, then normalize and recheck the pose.", move d);
+    }
+}
+
+pub fn weights_contribute(data: Weights, target_name: str, bind: Binding, mask_idx: Option<u64>, masks: Vec<(u64, Vec<f32>)>, mut out: Weights, mut arms: Vec<ArmEntry>, arm_idx: u64) {
+    let names_len = data.names.len();
+    if names_len == 0 {
+        return;
+    }
+    let target_idx: u64 = 0u64;
+    let target_found = false;
+    for ti in 0..out.targets.len() {
+        if out.targets[ti] == target_name {
+            target_idx = ti;
+            target_found = true;
+        }
+    }
+    if !target_found {
+        target_idx = out.targets.len();
+        out.targets.push(target_name.clone());
+    }
+    let deform = Vec.new<bool>();
+    for gi in 0..data.names.len() {
+        let name = data.names[gi];
+        deform.push(arm_deform_contains(arms[arm_idx].state, name));
+    }
+    let used = Vec.filled<bool>(data.names.len(), false);
+    for v in 0..data.rows.len() {
+        let factor = binding_factor(bind, mask_idx, masks, v);
+        if factor <= 0.0 {
+            continue;
+        }
+        let row = data.rows[v];
+        let sum: f64 = 0.0;
+        for ri in 0..row.len() {
+            let (gi, wt) = row[ri];
+            if gi < deform.len() && deform[gi] {
+                sum = sum + wt.to_f64();
+            }
+        }
+        if sum == 0.0 {
+            continue;
+        }
+        for ri in 0..row.len() {
+            let (gi, wt) = row[ri];
+            if gi < deform.len() && deform[gi] {
+                used[gi] = true;
+                let weight = (factor * wt.to_f64() / sum).to_f32();
+                let global = std.u64.saturating_add(std.u64.saturating_mul(target_idx, names_len), gi);
+                out.rows[v].push((global, weight));
+            }
+        }
+    }
+    for gi in 0..data.names.len() {
+        if used[gi] {
+            let name = data.names[gi].clone();
+            if !ba_commands.jv.contains_str(arms[arm_idx].state.weighted.view_of(), name) {
+                arms[arm_idx].state.weighted.push(name);
+            }
+        }
+    }
+}
+
+pub fn weights_gather(names: Vec<str>, stored: Vec<Vec<(u32, f32)>>, n: u64, skin: Vec<Binding>, mut arms: Vec<ArmEntry>, params: std.json.Value, mut findings: Vec<RigFinding>, frame: i32, object_name: str) -> Weights {
+    let count = names.len();
+    let max_count = if count > 0u64 { count } else { 1u64 };
+    let dense = std.u64.saturating_mul(std.u64.saturating_mul(n, max_count), skin.len());
+    if skin.len() > 64u64 || count > 1024u64 || dense > 64000000u64 || n > 4000000u64 {
+        return weight_budget_incomplete(mut findings, frame, object_name, n, count);
+    }
+    let deform = Vec.new<bool>();
+    let masking = Vec.new<bool>();
+    for gi in 0..count {
+        let name = names[gi];
+        let is_def = false;
+        for bi in 0..skin.len() {
+            match arm_find(arms.view_of(), skin[bi].target) {
+                .Some(arm_idx) => {
+                    if arm_deform_contains(arms[arm_idx].state, name) {
+                        is_def = true;
+                    }
+                }
+                .None => (),
+            }
+        }
+        deform.push(is_def);
+        let is_mask = false;
+        for bi in 0..skin.len() {
+            if skin[bi].mask == name {
+                is_mask = true;
+            }
+        }
+        masking.push(is_mask);
+    }
+    let masks = Vec.new<(u64, Vec<f32>)>();
+    for gi in 0..count {
+        if masking[gi] {
+            let v = Vec.filled<f32>(n, 0.0f32);
+            masks.push((gi, v));
+        }
+    }
+    let data_rows = Vec.new<Vec<(u64, f32)>>();
+    for _v in 0..n {
+        data_rows.push(Vec.new<(u64, f32)>());
+    }
+    let data = Weights {
+        names: names.clone(),
+        targets: Vec.new<str>(),
+        rows: data_rows,
+    };
+    let used = Vec.filled<bool>(count, false);
+    let seen = Vec.filled<u64>(count, std.u64.MAX);
+    let invalid = 0u64;
+    let kept = 0u64;
+    for v in 0..n {
+        let entries = stored[v];
+        for ei in 0..entries.len() {
+            let (group, w) = entries[ei];
+            let i = group.to_u64();
+            if i >= count || seen[i] == v {
+                continue;
+            }
+            seen[i] = v;
+            let wf = w.to_f64();
+            if std.f64.is_finite(wf) && wf > 0.0 {
+                used[i] = true;
+            }
+            if i < masking.len() && masking[i] {
+                mask_set(mut masks, i, v, w);
+            }
+            if i < deform.len() && !deform[i] {
+                continue;
+            }
+            if !std.f64.is_finite(wf) || wf < 0.0 {
+                invalid = invalid + 1u64;
+            } else if wf > 0.0 {
+                kept = kept + 1u64;
+                if std.u64.saturating_mul(kept, skin.len()) > 8000000u64 {
+                    return weight_budget_incomplete(mut findings, frame, object_name, n, count);
+                }
+                data.rows[v].push((i, w));
+            }
+        }
+        sort_pairs_by_u64(mut data.rows[v]);
+    }
+    let unused = Vec.new<str>();
+    let other = Vec.new<str>();
+    for gi in 0..count {
+        if !used[gi] {
+            unused.push(data.names[gi].clone());
+        }
+        if used[gi] && !deform[gi] && !masking[gi] {
+            other.push(data.names[gi].clone());
+        }
+    }
+    if invalid > 0u64 {
+        let d = ba_commands.jv.obj();
+        set_u64(mut d, "count", invalid);
+        emit(mut findings, frame, object_name, "rig_invalid_weight", true, invalid.to_f64(), 0.0, "Replace negative or non-finite deform weights and normalize.", move d);
+    }
+    if other.len() > 0u64 || unused.len() > 0u64 {
+        let total = other.len() + unused.len();
+        let d = ba_commands.jv.obj();
+        set_u64(mut d, "count", total);
+        let non_def = take10_str(other);
+        set_str_list(mut d, "non_deform", non_def);
+        let unused10 = take10_str(unused);
+        set_str_list(mut d, "empty", unused10);
+        emit(mut findings, frame, object_name, "rig_unused_groups", false, total.to_f64(), 0.0, "Review non-deform groups for masks or other users before removing unused groups.", move d);
+    }
+    let limit = param_u64(params, "rig_max_influences", MAX_INFLUENCES);
+    let out_rows = Vec.new<Vec<(u64, f32)>>();
+    for _v in 0..n {
+        out_rows.push(Vec.new<(u64, f32)>());
+    }
+    let out = Weights {
+        names: data.names.clone(),
+        targets: Vec.new<str>(),
+        rows: out_rows,
+    };
+    for bi in 0..skin.len() {
+        let bind = skin[bi];
+        match arm_find(arms.view_of(), bind.target) {
+            .Some(arm_idx) => {
+                let deform_arm = Vec.new<bool>();
+                for gi in 0..data.names.len() {
+                    deform_arm.push(arm_deform_contains(arms[arm_idx].state, data.names[gi]));
+                }
+                let mask_idx: Option<u64> = .None;
+                for gi in 0..data.names.len() {
+                    if data.names[gi] == bind.mask && mask_has(masks, gi) {
+                        mask_idx = .Some(gi);
+                    }
+                }
+                weights_contribute(data, bind.target, bind, mask_idx, masks, mut out, mut arms, arm_idx);
+                weights_audit(data, limit, deform_arm, bind, mask_idx, masks, mut findings, frame, object_name);
+            }
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn build_stored_groups(obj: ba_commands.dom.ObjectData, n: u64) -> Vec<Vec<(u32, f32)>> {
+    let rows = Vec.new<Vec<(u32, f32)>>();
+    for _v in 0..n {
+        rows.push(Vec.new<(u32, f32)>());
+    }
+    let groups = obj.vertex_groups;
+    for gi in 0..groups.len() {
+        let g = groups[gi];
+        let gi_u32 = gi.to_u32();
+        for wi in 0..g.weights.len() {
+            let (v, w) = g.weights[wi];
+            let vu = v.to_u64();
+            if vu < n {
+                rows[vu].push((gi_u32, w));
+            }
+        }
+    }
+    rows
+}
+
+pub fn weights_read(doc: ba_commands.dom.MemDoc, obj: ba_commands.dom.ObjectData, mesh: ba_commands.dom.MeshData, skin: Vec<Binding>, mut arms: Vec<ArmEntry>, params: std.json.Value, mut findings: Vec<RigFinding>, frame: i32, object_name: str) -> Weights {
+    let n = mesh.geom.positions.len();
+    if skin.len() == 0 || n == 0 {
+        return weights_default();
+    }
+    let names = Vec.new<str>();
+    for gi in 0..obj.vertex_groups.len() {
+        names.push(obj.vertex_groups[gi].name.clone());
+    }
+    let stored = build_stored_groups(obj, n);
+    weights_gather(names, stored, n, skin, mut arms, params, mut findings, frame, object_name)
+}
+
+pub fn rest_triangles(mesh: ba_commands.dom.MeshData) -> Result<Vec<[u64; 3]>, str> {
+    let geom = mesh.geom;
+    let n = geom.positions.len();
+    let offsets = geom.face_offsets;
+    let corners = geom.corner_verts;
+    let tris = Vec.new<[u64; 3]>();
+    if offsets.len() < 2u64 {
+        return .Ok(tris);
+    }
+    let face_count = offsets.len() - 1u64;
+    for f in 0..face_count {
+        let start_i = offsets[f];
+        let end_i = offsets[f + 1u64];
+        if start_i < 0i32 || end_i < 0i32 || end_i < start_i {
+            return .Err("negative or inverted face offset");
+        }
+        let start = start_i.to_u64();
+        let end = end_i.to_u64();
+        if end > corners.len() {
+            return .Err("face offset out of range");
+        }
+        for k in start..end {
+            let cv_i = corners[k];
+            if cv_i < 0i32 {
+                return .Err("negative corner index");
+            }
+            if cv_i.to_u64() >= n {
+                return .Err("corner index out of range");
+            }
+        }
+        if end - start >= 3u64 {
+            let c0 = corners[start].to_u64();
+            let k = start + 1u64;
+            while k + 1u64 < end {
+                let b = corners[k].to_u64();
+                let c = corners[k + 1u64].to_u64();
+                tris.push([c0, b, c]);
+                k = k + 1u64;
+            }
+        }
+    }
+    .Ok(tris)
+}
+
+pub fn tri_edges(pts: Vec<ba_commands.math.Vec3>, face: [u64; 3]) -> [ba_commands.math.Vec3; 3] {
+    let x = pts[face[0]];
+    let y = pts[face[1]];
+    let z = pts[face[2]];
+    [y.sub(x), z.sub(y), x.sub(z)]
+}
+
+pub fn tri_normal_vec(pts: Vec<ba_commands.math.Vec3>, face: [u64; 3]) -> ba_commands.math.Vec3 {
+    let u = pts[face[0]];
+    let v = pts[face[1]];
+    let w = pts[face[2]];
+    let n = v.sub(u).cross(w.sub(u));
+    n.norm_or(ba_commands.math.Vec3.zero())
+}
+
+pub fn reversals(a: Vec<ba_commands.math.Vec3>, b: Vec<ba_commands.math.Vec3>, faces: Vec<[u64; 3]>) -> Vec<Reversal> {
+    let END = std.u64.MAX;
+    let heads = Vec.filled<u64>(a.len(), END);
+    let next = Vec.with_capacity<u64>(std.u64.saturating_mul(faces.len(), 3u64));
+    let n_rest = Vec.with_capacity<ba_commands.math.Vec3>(faces.len());
+    let n_posed = Vec.with_capacity<ba_commands.math.Vec3>(faces.len());
+    for fi in 0..faces.len() {
+        let face = faces[fi];
+        n_rest.push(tri_normal_vec(a, face));
+        n_posed.push(tri_normal_vec(b, face));
+        for k in 0..3u64 {
+            let v0 = face[k];
+            let v1 = face[(k + 1u64) % 3u64];
+            let lo = if v0 < v1 { v0 } else { v1 };
+            let link = next.len();
+            let old = heads[lo];
+            heads[lo] = link;
+            next.push(old);
+        }
+    }
+    let seen = Vec.filled<(u64, u64)>(a.len(), (END, END));
+    let revs = Vec.new<Reversal>();
+    for lo in 0..a.len() {
+        let link0 = heads[lo];
+        let link = link0;
+        while link != END {
+            let i = link / 3u64;
+            let k = link % 3u64;
+            link = next[link];
+            let face = faces[i];
+            let v0 = face[k];
+            let v1 = face[(k + 1u64) % 3u64];
+            let hi = if v0 > v1 { v0 } else { v1 };
+            let old = seen[hi];
+            seen[hi] = (lo, i);
+            if old.0 != lo || i == old.1 {
+                continue;
+            }
+            let j = old.1;
+            let u = n_rest[i];
+            let v = n_posed[i];
+            let x = n_rest[j];
+            let y = n_posed[j];
+            let c = u.dot(x);
+            let d = v.dot(y);
+            if c + d > 1.0 {
+                continue;
+            }
+            let er = a[hi].sub(a[lo]);
+            let ep = b[hi].sub(b[lo]);
+            let er_dir = er.norm_or(ba_commands.math.Vec3.zero());
+            let ep_dir = ep.norm_or(ba_commands.math.Vec3.zero());
+            let sin_rest = u.cross(x).dot(er_dir);
+            let sin_pose = v.cross(y).dot(ep_dir);
+            if c * d + sin_rest * sin_pose < (-0.5) {
+                revs.push(Reversal { i: i, j: j, edge: [lo, hi] });
+            }
+        }
+    }
+    revs
+}
+
+pub fn tri_intersect(pts: Vec<ba_commands.math.Vec3>, fa: [u64; 3], fb: [u64; 3]) -> bool {
+    ba_commands.math.tri_tri_intersect(pts[fa[0]], pts[fa[1]], pts[fa[2]], pts[fb[0]], pts[fb[1]], pts[fb[2]])
+}
+
+pub fn tri_share_vertex(a: [u64; 3], b: [u64; 3]) -> bool {
+    for i in 0..3u64 {
+        for j in 0..3u64 {
+            if a[i] == b[j] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn new_crossings(a: Vec<ba_commands.math.Vec3>, b: Vec<ba_commands.math.Vec3>, faces: Vec<[u64; 3]>) -> CrossingHits {
+    let count = 0u64;
+    let examples = Vec.new<[u64; 2]>();
+    let incomplete = false;
+    let checked = 0u64;
+    let n = faces.len();
+    for i in 0..n {
+        let j0 = i + 1u64;
+        for j in j0..n {
+            checked = std.u64.saturating_add(checked, 1u64);
+            if checked > CROSSING_PAIR_BUDGET {
+                incomplete = true;
+                break;
+            }
+            let fa = faces[i];
+            let fb = faces[j];
+            if tri_share_vertex(fa, fb) {
+                continue;
+            }
+            if tri_intersect(b, fa, fb) && !tri_intersect(a, fa, fb) {
+                count = count + 1u64;
+                if examples.len() < 8u64 {
+                    examples.push([i, j]);
+                }
+            }
+        }
+        if incomplete {
+            break;
+        }
+    }
+    CrossingHits { count: count, examples: examples, incomplete: incomplete }
+}
+
+pub fn vec3_vec_eq(a: Vec<ba_commands.math.Vec3>, b: Vec<ba_commands.math.Vec3>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        let av = a[i].to_arr();
+        let bv = b[i].to_arr();
+        if av[0] != bv[0] || av[1] != bv[1] || av[2] != bv[2] {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn vec3_any_nonfinite(xs: Vec<ba_commands.math.Vec3>) -> bool {
+    for i in 0..xs.len() {
+        let v = xs[i].to_arr();
+        if !std.f64.is_finite(v[0]) || !std.f64.is_finite(v[1]) || !std.f64.is_finite(v[2]) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn sample_stat(mut stats: Vec<StatPeak>, weights: Weights, face: [u64; 3], k: u64, ratio: f64, edge: Option<[u64; 2]>, limits: [f64; 4], mut sums: Vec<f64>) {
+    let low = k % 2u64 == 1u64;
+    let threshold = limits[k];
+    if low {
+        if ratio >= threshold {
+            return;
+        }
+    } else {
+        if ratio <= threshold {
+            return;
+        }
+    }
+    let joint = weights_dominant(weights, face, mut sums);
+    let idx_opt: Option<u64> = .None;
+    for si in 0..stats.len() {
+        if stats[si].k == k && opt_pair_eq(stats[si].joint, joint) {
+            idx_opt = .Some(si);
+            break;
+        }
+    }
+    let use_idx = match idx_opt {
+        .Some(si) => si,
+        .None => {
+            stats.push(StatPeak {
+                k: k,
+                joint: joint.clone(),
+                peak: Peak { count: 0u64, ratio: 0.0, triangle: face, edge: .None },
+            });
+            stats.len() - 1u64
+        }
+    };
+    let peak = stats[use_idx].peak;
+    if peak.count == 0u64 || (low && ratio < peak.ratio) || (!low && ratio > peak.ratio) {
+        peak.ratio = ratio;
+        peak.triangle = face;
+        peak.edge = edge;
+    }
+    peak.count = peak.count + 1u64;
+    stats[use_idx].peak = peak;
+}
+
+pub fn analyze(a: Vec<ba_commands.math.Vec3>, b: Vec<ba_commands.math.Vec3>, faces: Vec<[u64; 3]>, weights: Weights, params: std.json.Value, mut findings: Vec<RigFinding>, frame: i32, object_name: str) {
+    let limit0 = param_f64(params, "rig_max_edge_strain", MAX_EDGE_STRAIN);
+    let limit1 = param_f64(params, "rig_min_edge_ratio", 0.45);
+    let limit2 = param_f64(params, "rig_max_area_ratio", MAX_AREA_RATIO);
+    let limit3 = param_f64(params, "rig_min_area_ratio", 0.25);
+    let limits: [f64; 4] = [limit0, limit1, limit2, limit3];
+    let sums = Vec.new<f64>();
+    if weights_attribution_budget(weights, faces.view_of()) {
+        sums = Vec.filled<f64>(weights_groups(weights), 0.0f64);
+    } else {
+        let d = ba_commands.jv.obj();
+        emit(mut findings, frame, object_name, "rig_attribution_budget", false, 1.0, 0.0, "Bone attribution skipped; reduce dense skin weights near high-valence vertices.", move d);
+    }
+    let flipped = Vec.new<FlipEntry>();
+    let revs = reversals(a, b, faces);
+    for ri in 0..revs.len() {
+        let r = revs[ri];
+        let left = weights_dominant(weights, faces[r.i], mut sums);
+        let right = weights_dominant(weights, faces[r.j], mut sums);
+        let joint: Option<(str, str)> = match left.clone() {
+            .Some(p) => .Some(p),
+            .None => right.clone(),
+        };
+        let idx_opt: Option<u64> = .None;
+        for fi in 0..flipped.len() {
+            if opt_pair_eq(flipped[fi].joint, joint) {
+                idx_opt = .Some(fi);
+                break;
+            }
+        }
+        match idx_opt {
+            .Some(fi) => {
+                flipped[fi].count = flipped[fi].count + 1u64;
+            }
+            .None => {
+                flipped.push(FlipEntry {
+                    joint: joint.clone(),
+                    count: 1u64,
+                    i: r.i,
+                    j: r.j,
+                    edge: r.edge,
+                    right: right.clone(),
+                });
+            }
+        }
+    }
+    let stats = Vec.new<StatPeak>();
+    for fi in 0..faces.len() {
+        let face = faces[fi];
+        let e = tri_edges(a, face);
+        let f = tri_edges(b, face);
+        let old = e[0].cross(e[2].neg());
+        let new = f[0].cross(f[2].neg());
+        let area = old.len();
+        if area < 1e-12 {
+            continue;
+        }
+        let ratio_area = new.len() / area;
+        sample_stat(mut stats, weights, face, 2u64, ratio_area, .None, limits, mut sums);
+        sample_stat(mut stats, weights, face, 3u64, ratio_area, .None, limits, mut sums);
+        for k in 0..3u64 {
+            let ratio_edge = f[k].len() / e[k].len();
+            let next = (k + 1u64) % 3u64;
+            let edge = [face[k], face[next]];
+            sample_stat(mut stats, weights, face, 0u64, ratio_edge, .Some(edge), limits, mut sums);
+            sample_stat(mut stats, weights, face, 1u64, ratio_edge, .Some(edge), limits, mut sums);
+        }
+    }
+    for fi in 0..flipped.len() {
+        let joint = flipped[fi].joint.clone();
+        let count = flipped[fi].count;
+        let i = flipped[fi].i;
+        let j = flipped[fi].j;
+        let edge = flipped[fi].edge;
+        let right_bone = match flipped[fi].right.clone() {
+            .Some(p) => p.1,
+            .None => "",
+        };
+        let d = ba_commands.jv.obj();
+        set_joint(mut d, joint);
+        set_u64(mut d, "count", count);
+        set_u64_pair(mut d, "edge", edge);
+        let tris = tri_pair_v(faces[i], faces[j]);
+        ba_commands.jv.set(mut d, "triangles", move tris);
+        set_str(mut d, "neighbor_bone", right_bone);
+        emit(mut findings, frame, object_name, "rig_local_inversion", false, count.to_f64(), 0.0, "Inspect both sides of this possible fold-over; check the hinge, weights and corrective shapes.", move d);
+    }
+    for si in 0..stats.len() {
+        let k = stats[si].k;
+        let joint = stats[si].joint.clone();
+        let peak = stats[si].peak;
+        let kind = rule_kind(k);
+        let limit = limits[k];
+        let hint = rule_hint(k);
+        let error = if k != 1u64 { true } else { peak.ratio < 0.25 };
+        let severity = if k % 2u64 == 1u64 { 1.0 - peak.ratio } else { peak.ratio };
+        let d = ba_commands.jv.obj();
+        set_joint(mut d, joint);
+        set_f64(mut d, "ratio", peak.ratio);
+        set_f64(mut d, "limit", limit);
+        set_u64(mut d, "count", peak.count);
+        set_u64_tri(mut d, "triangle", peak.triangle);
+        match peak.edge {
+            .Some(ed) => set_u64_pair(mut d, "edge", ed),
+            .None => (),
+        }
+        emit(mut findings, frame, object_name, kind, error, severity, limit, hint, move d);
+    }
+    let hits = new_crossings(a, b, faces);
+    if hits.count > 0u64 {
+        let ex_items = Vec.new<std.json.Value>();
+        for ei in 0..hits.examples.len() {
+            let pair = hits.examples[ei];
+            let i = pair[0];
+            let j = pair[1];
+            let left = weights_dominant(weights, faces[i], mut sums);
+            let right = weights_dominant(weights, faces[j], mut sums);
+            let o = ba_commands.jv.obj();
+            let pair_v = u64_pair_v(pair);
+            ba_commands.jv.set(mut o, "triangles", move pair_v);
+            let verts = tri_pair_v(faces[i], faces[j]);
+            ba_commands.jv.set(mut o, "vertices", move verts);
+            let (a0, b0) = match left {
+                .Some(p) => (p.0, p.1),
+                .None => ("", ""),
+            };
+            let (a1, b1) = match right {
+                .Some(p) => (p.0, p.1),
+                .None => ("", ""),
+            };
+            let bones = str_list2(b0, b1);
+            ba_commands.jv.set(mut o, "bones", move bones);
+            let arms_v = str_list2(a0, a1);
+            ba_commands.jv.set(mut o, "armatures", move arms_v);
+            ex_items.push(o);
+        }
+        let d = ba_commands.jv.obj();
+        set_u64(mut d, "new_pairs", hits.count);
+        let ex_v = ba_commands.jv.list_v(move ex_items);
+        ba_commands.jv.set(mut d, "examples", move ex_v);
+        set_bool(mut d, "incomplete", hits.incomplete);
+        emit(mut findings, frame, object_name, "rig_self_intersection", true, hits.count.to_f64(), 0.0, "Inspect these new crossing pairs; adjust the pose, weights or corrective shapes.", move d);
+    }
+    if hits.incomplete {
+        let d = ba_commands.jv.obj();
+        emit(mut findings, frame, object_name, "rig_crossing_budget", false, 1.0, 0.0, "Self-crossing scan incomplete: check for coincident faces or split dense overlapping geometry.", move d);
+    }
+}
+
+pub fn skin_positions(mesh: ba_commands.dom.MeshData, weights: Weights, arms: [ArmEntry], mesh_world: ba_commands.math.Mat4) -> Vec<ba_commands.math.Vec3> {
+    let rest = mesh.geom.positions;
+    let out = Vec.with_capacity<ba_commands.math.Vec3>(rest.len());
+    let mesh_world_inv = mat_inv_or_nan(mesh_world);
+    for v in 0..rest.len() {
+        let rp = ba_commands.math.Vec3.from_f32(rest[v]);
+        let row = weights.rows[v];
+        if row.len() == 0 || weights.names.len() == 0 {
+            out.push(rp);
+            continue;
+        }
+        let acc = ba_commands.math.Vec3.zero();
+        let wsum: f64 = 0.0;
+        for ri in 0..row.len() {
+            let (global, wt) = row[ri];
+            let wf = wt.to_f64();
+            if wf <= 0.0 {
+                continue;
+            }
+            let target_idx = global / weights.names.len();
+            let group_idx = global % weights.names.len();
+            if target_idx >= weights.targets.len() || group_idx >= weights.names.len() {
+                continue;
+            }
+            let arm_name = weights.targets[target_idx];
+            let bone_name = weights.names[group_idx];
+            match arm_find(arms, arm_name) {
+                .Some(arm_idx) => {
+                    let state = arms[arm_idx].state;
+                    match bone_find(state.bones, bone_name) {
+                        .Some(bi) => {
+                            let b = state.bones[bi];
+                            let p_world = mesh_world.transform_point(rp);
+                            let p_arm = mat_inv_or_nan(state.world).transform_point(p_world);
+                            let p_bone = mat_inv_or_nan(b.rest).transform_point(p_arm);
+                            let q_arm = b.posed.transform_point(p_bone);
+                            let q_world = state.world.transform_point(q_arm);
+                            let q_local = mesh_world_inv.transform_point(q_world);
+                            acc = acc.add(q_local.scale(wf));
+                            wsum = wsum + wf;
+                        }
+                        .None => (),
+                    }
+                }
+                .None => (),
+            }
+        }
+        if wsum > 0.0 {
+            out.push(acc.scale(1.0 / wsum));
+        } else {
+            out.push(rp);
+        }
+    }
+    out
+}
+
+pub fn deformation_check(doc: ba_commands.dom.MemDoc, obj: ba_commands.dom.ObjectData, mesh: ba_commands.dom.MeshData, weights: Weights, arms: [ArmEntry], params: std.json.Value, mut findings: Vec<RigFinding>, frame: i32, object_name: str) {
+    let rest_raw = mesh.geom.positions;
+    let n = rest_raw.len();
+    let mesh_world = object_world_matrix(doc, obj);
+    let posed_vec = skin_positions(mesh, weights, arms, mesh_world);
+    let m = posed_vec.len();
+    if n != m {
+        let d = ba_commands.jv.obj();
+        set_u64(mut d, "rest_vertices", n);
+        set_u64(mut d, "posed_vertices", m);
+        emit(mut findings, frame, object_name, "rig_topology_changed", false, 1.0, 0.0, "Inspect the stable skin cage without topology-changing modifiers; strain and self-crossings were skipped.", move d);
+        return;
+    }
+    let a = Vec.with_capacity<ba_commands.math.Vec3>(n);
+    for i in 0..n {
+        a.push(ba_commands.math.Vec3.from_f32(rest_raw[i]));
+    }
+    let b = posed_vec;
+    if vec3_any_nonfinite(a) || vec3_any_nonfinite(b) {
+        let d = ba_commands.jv.obj();
+        emit(mut findings, frame, object_name, "rig_nonfinite_mesh", true, 1.0, 0.0, "Repair non-finite coordinates or drivers; geometry checks were skipped.", move d);
+        return;
+    }
+    if vec3_vec_eq(a, b) {
+        return;
+    }
+    match rest_triangles(mesh) {
+        .Ok(faces) => {
+            analyze(a, b, faces, weights, params, mut findings, frame, object_name);
+        }
+        .Err(_reason) => {
+            let d = ba_commands.jv.obj();
+            emit(mut findings, frame, object_name, "rig_invalid_index", true, 1.0, 0.0, "Repair invalid face indices before evaluating deformation.", move d);
+        }
+    }
+}
+
+pub fn scope_names(params: std.json.Value, object_names: [str]) -> Vec<str> {
+    let list = Vec.new<str>();
+    if object_names.len() > 0 {
+        for i in 0..object_names.len() {
+            list.push(object_names[i].clone());
+        }
+        return list;
+    }
+    match ba_commands.jv.opt_str_list(params, "objects") {
+        .Ok(opt) => match opt {
+            .Some(v) => return v,
+            .None => (),
+        },
+        _ => (),
+    }
+    list
+}
+
+pub fn process_mesh(doc: ba_commands.dom.MemDoc, object_idx: u64, mesh_idx: u64, params: std.json.Value, mut arms: Vec<ArmEntry>, mut findings: Vec<RigFinding>, frame: i32, metres: f64) {
+    let obj = doc.objects[object_idx];
+    let object_name = obj.name.clone();
+    let targets = Vec.new<(str, str)>();
+    let skin = Vec.new<Binding>();
+    let rigged = false;
+    let mods = obj.modifiers;
+    for mi in 0..mods.len() {
+        let m = mods[mi];
+        if m.kind != "ARMATURE" {
+            continue;
+        }
+        rigged = true;
+        let modifier = m.name.clone();
+        let target_opt = m.object.clone();
+        let target_idx_opt: Option<u64> = match target_opt {
+            .Some(tn) => find_object_idx(doc, tn),
+            .None => .None,
+        };
+        match target_idx_opt {
+            .None => {
+                let d = ba_commands.jv.obj();
+                set_str(mut d, "modifier", modifier);
+                emit(mut findings, frame, object_name, "rig_missing_target", true, 1.0, 0.0, "Assign an armature object to this modifier or remove the unused modifier.", move d);
+                continue;
+            }
+            .Some(tidx) => {
+                let tobj = doc.objects[tidx];
+                let target_name = tobj.name.clone();
+                if tobj.obj_type != "ARMATURE" || find_armature_idx(doc, tobj.data_id).is_none() {
+                    let d = ba_commands.jv.obj();
+                    set_str(mut d, "modifier", modifier);
+                    set_str(mut d, "target", target_name);
+                    emit(mut findings, frame, object_name, "rig_missing_target", true, 1.0, 0.0, "Relink the modifier to an armature in this scene.", move d);
+                    continue;
+                }
+                match arm_find(arms.view_of(), target_name) {
+                    .Some(_) => (),
+                    .None => {
+                        let st = build_armature(doc, tidx, metres, frame, mut findings);
+                        arm_insert(mut arms, target_name, move st);
+                    }
+                }
+                if !m.show_viewport || !m.show_render {
+                    let d = ba_commands.jv.obj();
+                    set_str(mut d, "modifier", modifier);
+                    emit(mut findings, frame, object_name, "rig_disabled", false, 1.0, 0.0, "Enable the armature modifier for viewport and render.", move d);
+                }
+                if !m.show_viewport {
+                    continue;
+                }
+                let flags_opt = prop_i64(m.props, "deformflag");
+                let groups = match flags_opt {
+                    .Some(f) => (f & DEFORM_GROUPS) != 0,
+                    .None => prop_bool(m.props, "use_vertex_groups", true),
+                };
+                let envelopes = match flags_opt {
+                    .Some(f) => (f & DEFORM_ENVELOPES) != 0,
+                    .None => prop_bool(m.props, "use_bone_envelopes", false),
+                };
+                let inverted = match flags_opt {
+                    .Some(f) => (f & DEFORM_INVERT_GROUP) != 0,
+                    .None => prop_bool(m.props, "invert_vertex_group", false),
+                };
+                if !groups && !envelopes {
+                    let d = ba_commands.jv.obj();
+                    set_str(mut d, "modifier", modifier);
+                    emit(mut findings, frame, object_name, "rig_no_binding", true, 1.0, 0.0, "Enable vertex groups or bone envelopes on the armature modifier.", move d);
+                    continue;
+                }
+                match arm_find(arms.view_of(), target_name) {
+                    .None => (),
+                    .Some(arm_idx) => {
+                        arms[arm_idx].state.bound = true;
+                    }
+                }
+                if groups {
+                    let mask = if m.vertex_group.len() > 0 {
+                        m.vertex_group.clone()
+                    } else {
+                        match prop_str(m.props, "defgrp_name") {
+                            .Some(s) => s,
+                            .None => "",
+                        }
+                    };
+                    skin.push(Binding {
+                        target: target_name.clone(),
+                        modifier: modifier.clone(),
+                        mask: mask,
+                        inverted: inverted,
+                        envelopes: envelopes,
+                    });
+                }
+                targets.push((modifier, target_name));
+            }
+        }
+    }
+    if !rigged {
+        return;
+    }
+    let world = report_scale(doc, obj, frame, mut findings);
+    if targets.len() == 0u64 {
+        return;
+    }
+    for ti in 0..targets.len() {
+        let modifier = targets[ti].0;
+        let target = targets[ti].1;
+        match arm_find(arms.view_of(), target) {
+            .Some(arm_idx) => {
+                let arm_world = arms[arm_idx].state.world;
+                let offset = mat_inv_or_nan(arm_world).mul(world);
+                if !mat_is_identity(offset, 1e-5) {
+                    let d = ba_commands.jv.obj();
+                    set_str(mut d, "modifier", modifier);
+                    set_str(mut d, "armature", target);
+                    set_f64_16(mut d, "mesh_to_armature", offset.to_cols());
+                    emit(mut findings, frame, object_name, "rig_bind_offset", false, 1.0, 0.0, "Verify the relative bind transform before export; apply unintended offsets in rest pose.", move d);
+                }
+            }
+            .None => (),
+        }
+    }
+    let mesh = doc.meshes[mesh_idx];
+    let weights = weights_read(doc, obj, mesh, skin, mut arms, params, mut findings, frame, object_name);
+    deformation_check(doc, obj, mesh, weights, arms.view_of(), params, mut findings, frame, object_name);
+}
+
+pub fn check(engine: ba_commands.dom.NativeEngine, params: std.json.Value, object_names: [str], frame: i32) -> Vec<RigFinding> {
+    let doc = engine.doc;
+    let metres = scene_metres(doc);
+    let findings = Vec.new<RigFinding>();
+    let arms = Vec.new<ArmEntry>();
+    let scope = scope_names(params, object_names);
+    let arm_names = Vec.new<str>();
+    if scope.len() > 0u64 {
+        for si in 0..scope.len() {
+            let name = scope[si];
+            match find_object_idx(doc, name) {
+                .Some(oi) => {
+                    if doc.objects[oi].obj_type == "ARMATURE" {
+                        arm_names.push(name.clone());
+                    }
+                }
+                .None => (),
+            }
+        }
+    } else {
+        for oi in 0..doc.objects.len() {
+            if doc.objects[oi].obj_type == "ARMATURE" {
+                arm_names.push(doc.objects[oi].name.clone());
+            }
+        }
+    }
+    for ai in 0..arm_names.len() {
+        let an = arm_names[ai];
+        match arm_find(arms.view_of(), an) {
+            .Some(_) => (),
+            .None => match find_object_idx(doc, an) {
+                .Some(oi) => {
+                    let st = build_armature(doc, oi, metres, frame, mut findings);
+                    arm_insert(mut arms, an, move st);
+                }
+                .None => (),
+            },
+        }
+    }
+    let mesh_names = Vec.new<str>();
+    if scope.len() > 0u64 {
+        for si in 0..scope.len() {
+            let name = scope[si];
+            match find_object_idx(doc, name) {
+                .Some(oi) => {
+                    if doc.objects[oi].obj_type == "MESH" {
+                        mesh_names.push(name.clone());
+                    }
+                }
+                .None => (),
+            }
+        }
+    } else {
+        for oi in 0..doc.objects.len() {
+            if doc.objects[oi].obj_type == "MESH" {
+                mesh_names.push(doc.objects[oi].name.clone());
+            }
+        }
+    }
+    for mi in 0..mesh_names.len() {
+        let mname = mesh_names[mi];
+        match find_object_idx(doc, mname) {
+            .Some(oi) => {
+                let obj = doc.objects[oi];
+                match find_mesh_idx(doc, obj.data_id) {
+                    .Some(mesh_idx) => {
+                        process_mesh(doc, oi, mesh_idx, params, mut arms, mut findings, frame, metres);
+                    }
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+    }
+    for ai in 0..arms.len() {
+        let name = arms[ai].name.clone();
+        let state = arms[ai].state.clone();
+        check_twists(state, name, frame, mut findings);
+    }
+    findings
+}
+
+pub fn lint_rig(engine: ba_commands.dom.NativeEngine, params: std.json.Value, object_names: [str], frame: i32) -> Vec<RigFinding> {
+    check(engine, params, object_names, frame)
+}
+
+pub fn lint(engine: ba_commands.dom.NativeEngine, params: std.json.Value, frame: i32) -> Vec<RigFinding> {
+    let empty = Vec.new<str>();
+    check(engine, params, empty.view_of(), frame)
+}
+
+pub fn rig_findings(engine: ba_commands.dom.NativeEngine, params: std.json.Value, frame: i32) -> Vec<RigFinding> {
+    lint(engine, params, frame)
+}

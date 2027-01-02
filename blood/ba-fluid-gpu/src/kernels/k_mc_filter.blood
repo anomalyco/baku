@@ -1,0 +1,292 @@
+namespace ba_fluid_gpu.k.mc_filter
+
+// CONTRACT: mc_filter
+// WGSL source: crates/ba-fluid-gpu/shaders/mc_filter.wgsl
+//
+// Entry points (all workgroup_size (128, 1, 1), all param_words = 24):
+//   - clear_rings
+//   - gather_rings
+//   - shrink_rings
+//   - expand_rings
+//
+// pr_params word layout (24 words, multiple of 4):
+//   words 0..19 : the 80-byte GpuSurfaceParams uniform bound at @binding(0)
+//     word 0..3   : grid_dims      (nx, ny, nz, particle_count) u32
+//     word 4..7   : domain_min_dx  (min_x, min_y, min_z, dx) f32
+//                   (WGSL struct Surface contains only grid_dims + domain_min_dx;
+//                    only word 7 = domain_min_dx.w (dx) is read by mc_filter)
+//     word 8..11  : kernel          (f32 x4, unused by mc_filter)
+//     word 12..15 : caps            (u32 x4, unused by mc_filter)
+//     word 16..19 : band            (u32 x4, unused by mc_filter)
+//   word 20     : rings_len = arrayLength(&rings) in u32 Ring ELEMENTS
+//                 (NOT words and NOT bytes; replaces WGSL arrayLength(&rings))
+//   words 21..23: _pad (unused)
+//
+// Buffer binding slots (word-addressed):
+//   SLOT_COUNTS   = 0 : rw_u(0) -> counts  array<u32> (u32 words; counts[0], counts[1],
+//                       counts[2], counts[5] are read; declared read_write in WGSL)
+//   SLOT_RINGS    = 1 : rw_i(1) -> rings   array<Ring> (Ring = { x, y, z, degree } = 4
+//                       atomic<i32> words, stride 4 words per Ring element)
+//   SLOT_INDICES  = 2 : rw_u(2) -> indices array<u32> (3 words per triangle)
+//   SLOT_VERTICES = 3 : rw_f(3) -> vertices array<Vertex> (Vertex = { pos vec4f,
+//                       velocity vec4f } = 8 f32 words; pos at +0..3, velocity at +4..7)
+//   rw_i shares slot numbers with rw_u; slots 0, 1, 2 are distinct.
+//
+// Slots ACTUALLY referenced per entry point:
+//   clear_rings : rw_u(0) counts, rw_i(1) rings
+//   gather_rings: rw_u(0) counts, rw_u(2) indices, rw_i(1) rings, rw_f(3) vertices
+//   shrink_rings: rw_u(0) counts, rw_i(1) rings, rw_f(3) vertices
+//   expand_rings: rw_u(0) counts, rw_i(1) rings, rw_f(3) vertices
+//
+// Dispatch: indirect 1D/2D-row dispatch matching mc_dispatch; linear thread index is
+//   first(gid) = gid.x + gid.y * (65535 * 128), implemented as kc.flat_id(128u32)
+//   (fixed 65535-row pitch; gid.z == 0).
+// Loop trip counts are data-dependent (counts-driven): compute loops use
+//   0xffffffffu32 max_iters with explicit break_if(v >= end) and update v += stride.
+// No barriers, no shared memory, no overrides.
+
+pub const PARAM_WORDS: u32 = 24u32
+
+pub const SLOT_COUNTS: u32 = 0u32
+pub const SLOT_RINGS: u32 = 1u32
+pub const SLOT_INDICES: u32 = 2u32
+pub const SLOT_VERTICES: u32 = 3u32
+
+pub const W_DOMAIN_DX: u32 = 7u32
+pub const W_RINGS_LEN: u32 = 20u32
+pub const RING_STRIDE: u32 = 4u32
+pub const VERTEX_STRIDE: u32 = 8u32
+
+pub fn kernel_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("clear_rings")
+    out.push("gather_rings")
+    out.push("shrink_rings")
+    out.push("expand_rings")
+    move out
+}
+
+// skip(i) = i >= counts[2] || counts[5] != 0u || counts[0] > arrayLength(&rings)
+priv fn skip_loaded(
+    i: graphics.shaders.Uint,
+    c0: graphics.shaders.Uint,
+    c2: graphics.shaders.Uint,
+    c5: graphics.shaders.Uint,
+) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    let rings_len = ba_fluid_gpu.kc.pu(W_RINGS_LEN)
+    let a = i.ge(c2)
+    let b = c5.eq(ba_fluid_gpu.kc.u(0u32)).not()
+    let c = c0.gt(rings_len)
+    a.or(b).or(c)
+}
+
+// Exact port of WGSL edge(a, b).
+priv fn emit_edge(a: graphics.shaders.Uint, b: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    let vertices = graphics.shaders.rw_buffer_f32(SLOT_VERTICES)
+    let rings = graphics.shaders.rw_buffer_i32(SLOT_RINGS)
+    let u1 = ba_fluid_gpu.kc.u(1u32)
+    let u2 = ba_fluid_gpu.kc.u(2u32)
+    let u3 = ba_fluid_gpu.kc.u(3u32)
+    let u4 = ba_fluid_gpu.kc.u(4u32)
+    let u8 = ba_fluid_gpu.kc.u(VERTEX_STRIDE)
+
+    let ab = a.mul(u8)
+    let bb = b.mul(u8)
+    let apos = graphics.shaders.Vec3 {
+        x: vertices.load(ab),
+        y: vertices.load(ab.add(u1)),
+        z: vertices.load(ab.add(u2)),
+    }
+    let bpos = graphics.shaders.Vec3 {
+        x: vertices.load(bb),
+        y: vertices.load(bb.add(u1)),
+        z: vertices.load(bb.add(u2)),
+    }
+    let avb = ab.add(u4)
+    let bvb = bb.add(u4)
+    let avel = graphics.shaders.Vec3 {
+        x: vertices.load(avb),
+        y: vertices.load(avb.add(u1)),
+        z: vertices.load(avb.add(u2)),
+    }
+    let bvel = graphics.shaders.Vec3 {
+        x: vertices.load(bvb),
+        y: vertices.load(bvb.add(u1)),
+        z: vertices.load(bvb.add(u2)),
+    }
+
+    let delta = bpos.sub(apos)
+    let dv = bvel.sub(avel)
+    let dxw = ba_fluid_gpu.kc.pf(W_DOMAIN_DX)
+    let r2 = delta.dot(delta).div(dxw.mul(dxw))
+    let denom = ba_fluid_gpu.kc.f(1.0f32).add(ba_fluid_gpu.kc.f(0.25f32).mul(r2)).add(ba_fluid_gpu.kc.f(0.16f32).mul(dv.dot(dv)))
+    let w_f = ba_fluid_gpu.kc.f(16.0f32).div(denom).round()
+    let w = w_f.to_int()
+    let weight = w.max(ba_fluid_gpu.kc.i(1i32))
+
+    let units = ba_fluid_gpu.kc.f(262144.0f32)
+    let k = units.mul(weight.to_f32()).div(dxw)
+    let scaled = delta.times(k)
+    let di = graphics.shaders.ivec3(scaled.x.round().to_int(), scaled.y.round().to_int(), scaled.z.round().to_int())
+    let rb = a.mul(u4)
+    let _ = rings.atomic_add(rb, di.x)
+    let _ = rings.atomic_add(rb.add(u1), di.y)
+    let _ = rings.atomic_add(rb.add(u2), di.z)
+    let _ = rings.atomic_add(rb.add(u3), weight)
+}
+
+// Exact port of WGSL apply(i, factor) (including skip(i) early return).
+priv fn emit_apply(i: graphics.shaders.Uint, factor: graphics.shaders.Scalar) needs { graphics.shaders.ComputeBuild } {
+    let counts = graphics.shaders.rw_buffer_u32(SLOT_COUNTS)
+    let rings = graphics.shaders.rw_buffer_i32(SLOT_RINGS)
+    let vertices = graphics.shaders.rw_buffer_f32(SLOT_VERTICES)
+    let u0 = ba_fluid_gpu.kc.u(0u32)
+    let u1 = ba_fluid_gpu.kc.u(1u32)
+    let u2 = ba_fluid_gpu.kc.u(2u32)
+    let u3 = ba_fluid_gpu.kc.u(3u32)
+    let u4 = ba_fluid_gpu.kc.u(RING_STRIDE)
+    let u8 = ba_fluid_gpu.kc.u(VERTEX_STRIDE)
+    let i0 = ba_fluid_gpu.kc.i(0i32)
+    let i1 = ba_fluid_gpu.kc.i(1i32)
+
+    let c0 = counts.load(u0)
+    let c2 = counts.load(u2)
+    let c5 = counts.load(ba_fluid_gpu.kc.u(5u32))
+    graphics.shaders.return_if(skip_loaded(i, c0, c2, c5))
+
+    let v = graphics.shaders.local_u32(i)
+    graphics.shaders.begin_compute_loop(0xffffffffu32)
+    graphics.shaders.break_if(v.get().ge(c0))
+    let wb = v.get().mul(u4)
+    let n = rings.atomic_exchange(wb.add(u3), i0)
+    let ox = rings.atomic_exchange(wb, i0)
+    let oy = rings.atomic_exchange(wb.add(u1), i0)
+    let oz = rings.atomic_exchange(wb.add(u2), i0)
+    let nf = n.max(i1).to_f32()
+    let scale = factor.mul(ba_fluid_gpu.kc.pf(W_DOMAIN_DX)).div(ba_fluid_gpu.kc.f(262144.0f32).mul(nf))
+    let vb = v.get().mul(u8)
+    let px = vertices.load(vb)
+    let py = vertices.load(vb.add(u1))
+    let pz = vertices.load(vb.add(u2))
+    let pw = vertices.load(vb.add(u3))
+    let offset = graphics.shaders.Vec3 { x: ox.to_f32(), y: oy.to_f32(), z: oz.to_f32() }
+    let pos = graphics.shaders.Vec3 { x: px, y: py, z: pz }
+    let np = pos.add(offset.times(scale))
+    vertices.store(vb, np.x)
+    vertices.store(vb.add(u1), np.y)
+    vertices.store(vb.add(u2), np.z)
+    vertices.store(vb.add(u3), pw)
+    v.set(v.get().add(c2))
+    graphics.shaders.end_compute_loop()
+}
+
+pub fn clear_rings_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        let counts = graphics.shaders.rw_buffer_u32(SLOT_COUNTS)
+        let rings = graphics.shaders.rw_buffer_i32(SLOT_RINGS)
+        let u0 = ba_fluid_gpu.kc.u(0u32)
+        let u1 = ba_fluid_gpu.kc.u(1u32)
+        let u2 = ba_fluid_gpu.kc.u(2u32)
+        let u3 = ba_fluid_gpu.kc.u(3u32)
+        let u4 = ba_fluid_gpu.kc.u(RING_STRIDE)
+        let i0 = ba_fluid_gpu.kc.i(0i32)
+        let c0 = counts.load(u0)
+        let c2 = counts.load(u2)
+        let c5 = counts.load(ba_fluid_gpu.kc.u(5u32))
+        graphics.shaders.return_if(skip_loaded(i, c0, c2, c5))
+        let v = graphics.shaders.local_u32(i)
+        graphics.shaders.begin_compute_loop(0xffffffffu32)
+        graphics.shaders.break_if(v.get().ge(c0))
+        let base = v.get().mul(u4)
+        rings.atomic_store(base, i0)
+        rings.atomic_store(base.add(u1), i0)
+        rings.atomic_store(base.add(u2), i0)
+        rings.atomic_store(base.add(u3), i0)
+        v.set(v.get().add(c2))
+        graphics.shaders.end_compute_loop()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mc_filter.clear_rings")?
+    }
+}
+
+pub fn gather_rings_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        let counts = graphics.shaders.rw_buffer_u32(SLOT_COUNTS)
+        let indices = graphics.shaders.rw_buffer_u32(SLOT_INDICES)
+        let u0 = ba_fluid_gpu.kc.u(0u32)
+        let u1 = ba_fluid_gpu.kc.u(1u32)
+        let u2 = ba_fluid_gpu.kc.u(2u32)
+        let u3 = ba_fluid_gpu.kc.u(3u32)
+        let c0 = counts.load(u0)
+        let c1 = counts.load(u1)
+        let c2 = counts.load(u2)
+        let c5 = counts.load(ba_fluid_gpu.kc.u(5u32))
+        graphics.shaders.return_if(skip_loaded(i, c0, c2, c5))
+        let t = graphics.shaders.local_u32(i)
+        graphics.shaders.begin_compute_loop(0xffffffffu32)
+        graphics.shaders.break_if(t.get().ge(c1))
+        let base = t.get().mul(u3)
+        let a = indices.load(base)
+        let b = indices.load(base.add(u1))
+        let c = indices.load(base.add(u2))
+        emit_edge(a, b)
+        emit_edge(b, c)
+        emit_edge(c, a)
+        t.set(t.get().add(c2))
+        graphics.shaders.end_compute_loop()
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mc_filter.gather_rings")?
+    }
+}
+
+pub fn shrink_rings_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        emit_apply(i, ba_fluid_gpu.kc.f(0.5f32))
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mc_filter.shrink_rings")?
+    }
+}
+
+pub fn expand_rings_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = ba_fluid_gpu.kc.flat_id(128u32)
+        emit_apply(i, ba_fluid_gpu.kc.f(-0.47f32))
+        ba_fluid_gpu.kc.finish_checked(128u32, 1u32, 1u32, "mc_filter.expand_rings")?
+    }
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "clear_rings" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "mc_filter",
+            name: "clear_rings",
+            param_words: PARAM_WORDS,
+            program: clear_rings_program()?,
+        })
+    }
+    if name == "gather_rings" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "mc_filter",
+            name: "gather_rings",
+            param_words: PARAM_WORDS,
+            program: gather_rings_program()?,
+        })
+    }
+    if name == "shrink_rings" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "mc_filter",
+            name: "shrink_rings",
+            param_words: PARAM_WORDS,
+            program: shrink_rings_program()?,
+        })
+    }
+    if name == "expand_rings" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "mc_filter",
+            name: "expand_rings",
+            param_words: PARAM_WORDS,
+            program: expand_rings_program()?,
+        })
+    }
+    .None
+}

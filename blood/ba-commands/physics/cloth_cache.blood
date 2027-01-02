@@ -1,0 +1,2262 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.cloth.cache
+
+pub const BAKED: i64 = 1i64
+pub const OUTDATED: i64 = 2i64
+pub const SIMULATION_VALID: i64 = 4i64
+pub const BAKING: i64 = 8i64
+pub const DISK_CACHE: i64 = 64i64
+pub const FRAMES_SKIPPED: i64 = 256i64
+pub const EXTERNAL: i64 = 512i64
+pub const READ_INFO: i64 = 1024i64
+pub const INFO_DIRTY: i64 = 16384i64
+pub const REDO_NEEDED: i64 = 32768i64
+
+pub const LOCATION: u32 = 2u32
+pub const VELOCITY: u32 = 4u32
+pub const GOAL: u32 = 16u32
+
+pub const COLLISION_SELF: i64 = 1i64
+pub const DEFAULT_THICKNESS_OUTER: f32 = 0.02f32
+
+@derive(Copy, Eq)
+pub enum PointCacheKind {
+    Cloth
+    SoftBody
+    Particles
+}
+
+pub fn PointCacheKind.as_u32(k: PointCacheKind) -> u32 {
+    match k {
+        .Cloth => 0u32,
+        .SoftBody => 1u32,
+        .Particles => 2u32,
+    }
+}
+
+pub fn PointCacheKind.as_str(k: PointCacheKind) -> str {
+    match k {
+        .Cloth => "CLOTH",
+        .SoftBody => "SOFT_BODY",
+        .Particles => "PARTICLES",
+    }
+}
+
+pub struct Family {
+    pub kind: str,
+    pub ty: str,
+    pub cache: PointCacheKind,
+}
+
+pub fn Family.cloth() -> Family {
+    Family { kind: "CLOTH", ty: "cloth", cache: .Cloth }
+}
+
+pub fn Family.soft_body() -> Family {
+    Family { kind: "SOFT_BODY", ty: "softbody", cache: .SoftBody }
+}
+
+pub fn Family.particles() -> Family {
+    Family { kind: "PARTICLES", ty: "particles", cache: .Particles }
+}
+
+pub struct ModifierSlot {
+    pub name: str,
+    pub kind: str,
+    pub show_viewport: bool,
+    pub show_render: bool,
+}
+
+pub fn ModifierSlot.new(name: str, kind: str, show_viewport: bool, show_render: bool) -> ModifierSlot {
+    ModifierSlot {
+        name: name.clone(),
+        kind: kind.clone(),
+        show_viewport: show_viewport,
+        show_render: show_render,
+    }
+}
+
+pub struct Subject {
+    pub name: str,
+    pub modifier_name: str,
+    pub stack: Vec<ModifierSlot>,
+    pub index: u64,
+}
+
+pub fn Subject.new(name: str, modifier_name: str, stack: Vec<ModifierSlot>, index: u64) -> Subject {
+    Subject {
+        name: name.clone(),
+        modifier_name: modifier_name.clone(),
+        stack: stack.clone(),
+        index: index,
+    }
+}
+
+pub fn Subject.modifier(s: Subject) -> str {
+    s.modifier_name.clone()
+}
+
+pub fn Subject.upstream(s: Subject) -> Vec<ModifierSlot> {
+    let out = Vec.with_capacity<ModifierSlot>(s.index);
+    let i = 0u64;
+    let limit = if s.index < s.stack.len() { s.index } else { s.stack.len() };
+    while i < limit {
+        out.push(s.stack[i].clone());
+        i += 1;
+    }
+    out
+}
+
+pub struct Take {
+    pub subject: Subject,
+    pub positions: Vec<Vec<[f32; 3]>>,
+    pub goals: Vec<Vec<[f32; 3]>>,
+}
+
+pub fn Take.new(subject: Subject, positions: Vec<Vec<[f32; 3]>>, goals: Vec<Vec<[f32; 3]>>) -> Take {
+    Take {
+        subject: subject.clone(),
+        positions: positions.clone(),
+        goals: goals.clone(),
+    }
+}
+
+priv fn bytes_of_str(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len());
+    let i = 0u64;
+    while i < s.len() {
+        out.push(s.byte(i));
+        i += 1;
+    }
+    out
+}
+
+priv fn hex_name(name: str) -> str {
+    let out: str = "";
+    let i = 0u64;
+    while i < name.len() {
+        let b = name.byte(i);
+        let hi = (b.to_u64() >> 4u64) & 15u64;
+        let lo = b.to_u64() & 15u64;
+        std.text.push_byte(mut out, std.enc.hex_digit_upper(hi) & 127u8);
+        std.text.push_byte(mut out, std.enc.hex_digit_upper(lo) & 127u8);
+        i += 1;
+    }
+    out
+}
+
+pub fn fmt_frame_pad(n: i64, width: u64) -> str {
+    if n < 0i64 {
+        let mag = (-(n + 1i64)).to_u64() + 1u64;
+        let w = if width > 1u64 { width - 1u64 } else { 0u64 };
+        if w == 0u64 {
+            return "-${ba_commands.jv.fmt_u64_pad(mag, 1u64)}";
+        }
+        return "-${ba_commands.jv.fmt_u64_pad(mag, w)}";
+    }
+    ba_commands.jv.fmt_u64_pad(n.to_u64(), width)
+}
+
+pub fn frame_name(stem: str, frame: i64, index: i64) -> str {
+    "${stem}_${fmt_frame_pad(frame, 6u64)}_${fmt_frame_pad(index, 2u64)}.bphys"
+}
+
+pub fn cache_name(object: str, family: Family) -> str {
+    let hex = hex_name(object);
+    let base = if hex.len() <= 40u64 {
+        hex
+    } else {
+        let bytes = bytes_of_str(object);
+        let h = ba_commands.jv.blake3_hex(bytes.view_of());
+        h[0u64..32u64].clone()
+    };
+    "${base}_${family.ty}"
+}
+
+pub fn frame_file(name: str) -> bool {
+    if name.len() == 0u64 {
+        return false;
+    }
+    if name == "." || name == ".." {
+        return false;
+    }
+    let i = 0u64;
+    while i < name.len() {
+        let b = name.byte(i);
+        if b == 47u8 || b == 92u8 {
+            return false;
+        }
+        i += 1;
+    }
+    match ba_commands.jv.strip_suffix(name, ".bphys") {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len();
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64;
+    }
+    s[0u64..end].clone()
+}
+
+pub struct Folder {
+    pub dir: str,
+    pub name: str,
+}
+
+pub fn Folder.beside(engine: ba_commands.dom.NativeEngine) -> Result<Folder, ba_protocol.CommandError> {
+    let path = engine.file_path();
+    let stem_opt = ba_commands.path.file_stem(path);
+    match stem_opt {
+        .Some(stem) => {
+            if stem.len() == 0u64 {
+                return .Err(ba_commands.physics.scene.state(
+                    "The document has no file path, so its point caches have no folder",
+                    "Save the document first; point caches are written next to the .blend.",
+                ));
+            }
+            let dir = ba_commands.path.parent_or_empty(path);
+            .Ok(Folder { dir: dir, name: "blendcache_${stem}" })
+        },
+        .None => .Err(ba_commands.physics.scene.state(
+            "The document has no file path, so its point caches have no folder",
+            "Save the document first; point caches are written next to the .blend.",
+        )),
+    }
+}
+
+pub fn Folder.relative(f: Folder) -> str {
+    "//${f.name}"
+}
+
+pub fn Folder.path(f: Folder) -> str {
+    ba_commands.path.join(f.dir, f.name)
+}
+
+pub struct PointCache {
+    pub handle: ba_commands.dom.Handle,
+    pub prefix: str,
+    pub value: std.json.Value,
+}
+
+pub fn PointCache.int(c: PointCache, name: str) -> i64 {
+    ba_commands.jv.i64_or(c.value, name, 0i64)
+}
+
+pub fn PointCache.text(c: PointCache, name: str) -> str {
+    ba_commands.jv.str_or(c.value, name, "")
+}
+
+pub fn PointCache.has_field(c: PointCache, name: str) -> bool {
+    ba_commands.jv.has(c.value, name)
+}
+
+pub fn PointCache.field_path(c: PointCache, name: str) -> str {
+    if c.prefix.len() == 0u64 {
+        name.clone()
+    } else {
+        "${c.prefix}.${name}"
+    }
+}
+
+priv fn cache_at(engine: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle, prefix: str) -> Option<PointCache> {
+    match engine.get_json(h, prefix) {
+        .Ok(v) => {
+            match v {
+                .Null => .None,
+                .List { items } => {
+                    if items.len() == 0u64 {
+                        .None
+                    } else {
+                        .Some(PointCache {
+                            handle: h,
+                            prefix: "${prefix}.0",
+                            value: items[0u64].clone(),
+                        })
+                    }
+                },
+                _ => .Some(PointCache {
+                    handle: h,
+                    prefix: prefix.clone(),
+                    value: v,
+                }),
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn find(
+    engine: ba_commands.dom.NativeEngine,
+    family: Family,
+    object: ba_commands.dom.Handle,
+    modifier: ba_commands.dom.Handle,
+) -> Result<Option<PointCache>, ba_protocol.CommandError> {
+    match family.cache {
+        .Cloth => {
+            match cache_at(engine, modifier, "point_cache") {
+                .Some(c) => return .Ok(.Some(c)),
+                .None => (),
+            }
+            match cache_at(engine, modifier, "ptcaches") {
+                .Some(c) => return .Ok(.Some(c)),
+                .None => (),
+            }
+            match cache_at(engine, modifier, "ptcaches.0") {
+                .Some(c) => return .Ok(.Some(c)),
+                .None => (),
+            }
+            .Ok(.None)
+        },
+        .SoftBody => {
+            match cache_at(engine, object, "soft.shared.pointcache") {
+                .Some(c) => return .Ok(.Some(c)),
+                .None => (),
+            }
+            match cache_at(engine, object, "soft.shared.ptcaches") {
+                .Some(c) => return .Ok(.Some(c)),
+                .None => (),
+            }
+            match cache_at(engine, object, "soft.pointcache") {
+                .Some(c) => return .Ok(.Some(c)),
+                .None => (),
+            }
+            match cache_at(engine, object, "soft.ptcaches") {
+                .Some(c) => return .Ok(.Some(c)),
+                .None => (),
+            }
+            .Ok(.None)
+        },
+        .Particles => {
+            match cache_at(engine, modifier, "psys.pointcache") {
+                .Some(c) => return .Ok(.Some(c)),
+                .None => (),
+            }
+            match cache_at(engine, modifier, "psys.ptcaches") {
+                .Some(c) => return .Ok(.Some(c)),
+                .None => (),
+            }
+            .Ok(.None)
+        },
+    }
+}
+
+pub fn is_baked(cache: PointCache) -> bool {
+    (cache.int("flag") & BAKED) != 0i64
+}
+
+pub fn modifier_handle(
+    engine: ba_commands.dom.NativeEngine,
+    object_name: str,
+    modifier_name: str,
+) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let obj_opt = engine.object_data(object_name);
+    match obj_opt {
+        .Some(obj) => {
+            let i = 0u64;
+            while i < obj.modifiers.len() {
+                if obj.modifiers[i].name == modifier_name {
+                    return .Ok(ba_commands.dom.Handle {
+                        id: obj.modifiers[i].id,
+                        kind: .Modifier,
+                        generation: 0u64,
+                        owner_id: obj.id,
+                    });
+                }
+                i += 1u64;
+            }
+            .Err(ba_commands.physics.scene.not_found(
+                "modifier '${modifier_name}' not found on object '${object_name}'",
+                "Check the modifier name on the object.",
+            ))
+        },
+        .None => .Err(ba_commands.physics.scene.not_found(
+            "object '${object_name}' not found",
+            "Check the object name.",
+        )),
+    }
+}
+
+priv fn cache_of(
+    engine: ba_commands.dom.NativeEngine,
+    family: Family,
+    subject: Subject,
+) -> Result<PointCache, ba_protocol.CommandError> {
+    let object = ba_commands.physics.scene.object(engine, subject.name)?;
+    let modifier = modifier_handle(engine, subject.name, subject.modifier())?;
+    match find(engine, family, object, modifier)? {
+        .Some(c) => .Ok(c),
+        .None => .Err(ba_commands.physics.scene.state(
+            "${subject.name}: the ${family.kind} modifier has no point cache",
+            "Make sure the simulation modifier has an attached point cache.",
+        )),
+    }
+}
+
+priv fn patch_int(
+    mut patches: ba_commands.dom.FieldEdits,
+    h: ba_commands.dom.Handle,
+    field: str,
+    v: i64,
+) {
+    patches.edits.push(ba_commands.dom.FieldEdit.new(h, field, ba_commands.jv.i64_v(v)));
+}
+
+priv fn patch_text(
+    mut patches: ba_commands.dom.FieldEdits,
+    h: ba_commands.dom.Handle,
+    field: str,
+    v: str,
+) {
+    patches.edits.push(ba_commands.dom.FieldEdit.new(h, field, ba_commands.jv.str_v(v)));
+}
+
+priv fn patch_detach(
+    mut patches: ba_commands.dom.FieldEdits,
+    h: ba_commands.dom.Handle,
+    field: str,
+) {
+    let e = ba_commands.dom.FieldEdit.new(h, field, ba_commands.jv.null_v());
+    e.detach = true;
+    patches.edits.push(e);
+}
+
+priv struct Stamp {
+    name: str,
+    path: str,
+    frame_start: i64,
+    frame_end: i64,
+    points: u64,
+}
+
+priv fn stamp(
+    mut patches: ba_commands.dom.FieldEdits,
+    owner: str,
+    cache: PointCache,
+    st: Stamp,
+) -> Result<(), ba_protocol.CommandError> {
+    let names = Vec.new<str>();
+    names.push("flag");
+    names.push("startframe");
+    names.push("endframe");
+    names.push("step");
+    names.push("simframe");
+    names.push("last_exact");
+    names.push("totpoint");
+    names.push("index");
+    names.push("name");
+    names.push("path");
+    names.push("mem_cache");
+    let i = 0u64;
+    while i < names.len() {
+        let field_name = names[i].clone();
+        if !cache.has_field(field_name) {
+            return .Err(ba_commands.jv.err_state(
+                "${owner}: the point cache has no '${field_name}' field, so it cannot be marked baked",
+            ));
+        }
+        i += 1u64;
+    }
+    let cur = cache.int("flag");
+    let set_bits = BAKED | SIMULATION_VALID | DISK_CACHE | EXTERNAL | INFO_DIRTY;
+    let clear_bits = OUTDATED | BAKING | FRAMES_SKIPPED | READ_INFO | REDO_NEEDED;
+    let merged = cur | set_bits;
+    let flag = merged - (merged & clear_bits);
+    let idx_raw = cache.int("index");
+    let idx = if idx_raw < 0i64 { 0i64 } else { idx_raw };
+    patch_int(mut patches, cache.handle, cache.field_path("flag"), flag);
+    patch_int(mut patches, cache.handle, cache.field_path("startframe"), st.frame_start);
+    patch_int(mut patches, cache.handle, cache.field_path("endframe"), st.frame_end);
+    patch_int(mut patches, cache.handle, cache.field_path("step"), 1i64);
+    patch_int(mut patches, cache.handle, cache.field_path("simframe"), st.frame_end);
+    patch_int(mut patches, cache.handle, cache.field_path("last_exact"), st.frame_end);
+    patch_int(mut patches, cache.handle, cache.field_path("totpoint"), st.points.to_i64());
+    patch_int(mut patches, cache.handle, cache.field_path("index"), idx);
+    patch_text(mut patches, cache.handle, cache.field_path("name"), st.name);
+    patch_text(mut patches, cache.handle, cache.field_path("path"), st.path);
+    patch_detach(mut patches, cache.handle, cache.field_path("mem_cache"));
+    .Ok(())
+}
+
+priv fn cage_vertices(
+    engine: ba_commands.dom.NativeEngine,
+    object_name: str,
+) -> Result<u64, ba_protocol.CommandError> {
+    let object_h = ba_commands.physics.scene.object(engine, object_name)?;
+    match engine.evaluated_polygon_mesh(object_h) {
+        .Ok(.Some(g)) => .Ok(g.vert_count()),
+        .Ok(.None) => .Err(ba_commands.physics.scene.state(
+            "${object_name}: no polygon mesh is available for the simulation cage",
+            "Ensure the object is a mesh and its evaluated cage exists.",
+        )),
+        .Err(e) => .Err(ba_commands.physics.scene.shim("reading simulation cage", e)),
+    }
+}
+
+pub fn check(
+    engine: ba_commands.dom.NativeEngine,
+    family: Family,
+    folder: Folder,
+    subjects: [Subject],
+    frame_start: i32,
+    frames: u64,
+) -> Result<(), ba_protocol.CommandError> {
+    let patches = engine.field_edits();
+    let i = 0u64;
+    while i < subjects.len() {
+        let cache = cache_of(engine, family, subjects[i])?;
+        let points = cage_vertices(engine, subjects[i].name)?;
+        let st = Stamp {
+            name: cache_name(subjects[i].name, family),
+            path: folder.relative(),
+            frame_start: frame_start.to_i64(),
+            frame_end: frame_start.to_i64() + frames.to_i64() - 1i64,
+            points: points,
+        };
+        stamp(mut patches, subjects[i].name, cache, st)?;
+        i += 1u64;
+    }
+    .Ok(())
+}
+
+priv fn set_visibility(
+    mut engine: ba_commands.dom.NativeEngine,
+    object: str,
+    modifier: str,
+    vp: bool,
+    render: bool,
+) -> Result<(), ba_protocol.CommandError> {
+    let mh = modifier_handle(engine, object, modifier)?;
+    match engine.set_bool(mh, "show_viewport", vp) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(ba_commands.physics.scene.shim("setting modifier viewport visibility", e)),
+    }
+    match engine.set_bool(mh, "show_render", render) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(ba_commands.physics.scene.shim("setting modifier render visibility", e)),
+    }
+    .Ok(())
+}
+
+pub struct Host {
+    pub cancel_flag: bool,
+    pub announced: Vec<str>,
+}
+
+pub fn Host.new() -> Host {
+    Host { cancel_flag: false, announced: Vec.new<str>() }
+}
+
+pub fn Host.resolve(
+    h: Host,
+    path: str,
+    create_parent: bool,
+) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let abs = match ba_commands.path.absolutize(path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(ba_commands.jv.err_state(e)),
+    };
+    let norm = ba_commands.path.normalize(abs);
+    if create_parent {
+        ba_commands.path.ensure_parent(norm)?;
+    }
+    if h.cancel_flag {
+        return .Err(ba_commands.jv.err_cancelled("point cache publication cancelled"));
+    }
+    .Ok(norm)
+}
+
+pub fn Host.before_write(h: Host, path: str) -> Result<(), ba_protocol.CommandError> {
+    if h.cancel_flag {
+        return .Err(ba_commands.jv.err_cancelled("point cache write cancelled"));
+    }
+    if path.len() == 0u64 {
+        return .Ok(());
+    }
+    .Ok(())
+}
+
+pub fn Host.after_write(mut h: Host, path: str) {
+    h.announced.push(path.clone());
+}
+
+pub fn Host.cancelled(h: Host) -> bool {
+    h.cancel_flag
+}
+
+pub struct Swap {
+    pub folder: Option<str>,
+    pub announced: Vec<str>,
+    pub staged: Vec<(str, str)>,
+    pub installed: Vec<str>,
+    pub parked: Vec<(str, str)>,
+    pub seq: u64,
+}
+
+pub fn Swap.new() -> Swap {
+    Swap {
+        folder: .None,
+        announced: Vec.new<str>(),
+        staged: Vec.new<(str, str)>(),
+        installed: Vec.new<str>(),
+        parked: Vec.new<(str, str)>(),
+        seq: 0u64,
+    }
+}
+
+priv fn rename_path(src: str, dst: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    match ba_commands.file_rollback.replace_file(src, dst) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(ba_commands.jv.err_io("renaming", src, e)),
+    }
+}
+
+priv fn ensure_dir(dir: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let probe = ba_commands.path.join(dir, ".baphys-dir-probe");
+    ba_commands.path.ensure_parent(probe)
+}
+
+priv fn spare_path(target: str, mut seq: u64) -> (str, u64) needs { std.sys.Fs } {
+    let parent = ba_commands.path.parent_or_empty(target);
+    loop {
+        let name = ".ba-bake-${seq}";
+        let candidate = if parent.len() == 0u64 {
+            name
+        } else {
+            ba_commands.path.join(parent, name)
+        };
+        if !ba_commands.path.exists(candidate) {
+            return (candidate, seq + 1u64);
+        }
+        seq += 1u64;
+    }
+}
+
+pub fn Swap.announce(
+    mut s: Swap,
+    host: Host,
+    path: str,
+) -> Result<(), ba_protocol.CommandError> {
+    host.before_write(path.clone())?;
+    s.announced.push(path.clone());
+    .Ok(())
+}
+
+pub fn Swap.stage(
+    mut s: Swap,
+    target: str,
+    bytes: [u8],
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let pair = spare_path(target, mut s.seq);
+    let staged = pair.0;
+    s.seq = pair.1;
+    s.staged.push((staged.clone(), target.clone()));
+    match ba_commands.path.write_bytes(staged, bytes) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(ba_commands.jv.err_io("writing", target, e)),
+    }
+}
+
+pub fn Swap.park(
+    mut s: Swap,
+    path: str,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let pair = spare_path(path, mut s.seq);
+    let waiting = pair.0;
+    s.seq = pair.1;
+    match rename_path(path.clone(), waiting.clone()) {
+        .Ok(()) => {
+            s.parked.push((path.clone(), waiting));
+            .Ok(())
+        },
+        .Err(e) => {
+            ba_commands.path.remove_quiet(waiting);
+            .Err(e)
+        },
+    }
+}
+
+pub fn Swap.install(mut s: Swap) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let i = 0u64;
+    while i < s.staged.len() {
+        let staged = s.staged[i].0.clone();
+        let target = s.staged[i].1.clone();
+        let exists = match ba_commands.path.stat_nofollow(target.clone()) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        };
+        if exists {
+            s.park(target.clone())?;
+        }
+        rename_path(staged, target.clone())?;
+        s.installed.push(target);
+        i += 1u64;
+    }
+    s.staged.clear();
+    .Ok(())
+}
+
+pub fn Swap.installed_contains(s: Swap, path: str) -> bool {
+    let i = 0u64;
+    while i < s.installed.len() {
+        if s.installed[i] == path {
+            return true;
+        }
+        i += 1u64;
+    }
+    false
+}
+
+pub fn Swap.settle(
+    mut s: Swap,
+    mut host: Host,
+    published: bool,
+) needs { std.sys.Fs } {
+    if published {
+        let i = 0u64;
+        while i < s.parked.len() {
+            ba_commands.path.remove_quiet(s.parked[i].1.clone());
+            i += 1u64;
+        }
+    } else {
+        let i = 0u64;
+        while i < s.installed.len() {
+            ba_commands.path.remove_quiet(s.installed[i].clone());
+            i += 1u64;
+        }
+        let j = s.parked.len();
+        while j > 0u64 {
+            j -= 1u64;
+            let path = s.parked[j].0.clone();
+            let waiting = s.parked[j].1.clone();
+            match rename_path(waiting.clone(), path) {
+                .Ok(()) => (),
+                .Err(_) => ba_commands.path.remove_quiet(waiting),
+            }
+        }
+    }
+    let k = 0u64;
+    while k < s.staged.len() {
+        ba_commands.path.remove_quiet(s.staged[k].0.clone());
+        k += 1u64;
+    }
+    if !published {
+        match s.folder {
+            .Some(folder) => ba_commands.path.remove_tree_quiet(folder),
+            .None => (),
+        }
+    }
+    let a = 0u64;
+    while a < s.announced.len() {
+        host.after_write(s.announced[a].clone());
+        a += 1u64;
+    }
+}
+
+pub fn encode_frame(
+    kind: u32,
+    positions: [[f32; 3]],
+    previous: Option<[[f32; 3]]>,
+    goals: Option<[[f32; 3]]>,
+) -> Vec<u8> {
+    match ba_commands.codec.sim.encode_bphys_frame(kind, positions, previous, goals) {
+        .Ok(bytes) => bytes,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+pub fn validate_bphys(bytes: [u8]) -> bool {
+    match ba_commands.codec.sim.decode_bphys_frame(bytes) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn cache_frame_name_belongs(
+    name: str,
+    stem: str,
+    start: i64,
+    end: i64,
+    index: i64,
+    external: bool,
+) -> bool {
+    let without_ext = match ba_commands.jv.strip_suffix(name, ".bphys") {
+        .Some(s) => s,
+        .None => return false,
+    };
+    let after_stem = match ba_commands.jv.strip_prefix(without_ext, stem) {
+        .Some(s) => s,
+        .None => return false,
+    };
+    let rest = match ba_commands.jv.strip_prefix(after_stem, "_") {
+        .Some(s) => s,
+        .None => return false,
+    };
+    let split = ba_commands.jv.split_once(rest, "_");
+    let frame_text = match split {
+        .Some(p) => p.0,
+        .None => rest,
+    };
+    let suffix: Option<str> = match split {
+        .Some(p) => Option.Some(p.1),
+        .None => Option.None,
+    };
+    let frame_opt = ba_commands.jv.parse_i64_opt(frame_text);
+    let frame_num = match frame_opt {
+        .Some(n) => n,
+        .None => return false,
+    };
+    if frame_num < start || frame_num > end {
+        return false;
+    }
+    if fmt_frame_pad(frame_num, 6u64) != frame_text {
+        return false;
+    }
+    match suffix {
+        .Some(suf) => {
+            index >= 0i64 && suf == fmt_frame_pad(index, 2u64)
+        },
+        .None => {
+            index < 0i64 && external
+        },
+    }
+}
+
+pub fn frames_on_disk(
+    cache: PointCache,
+    owner: str,
+    folder: Folder,
+    directory: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let flag = cache.int("flag");
+    if (flag & (DISK_CACHE | EXTERNAL)) == 0i64 {
+        return Vec.new<str>();
+    }
+    if (flag & EXTERNAL) != 0i64 && trim_trailing_slashes(cache.text("path")) != folder.relative() {
+        return Vec.new<str>();
+    }
+    let stem = match cache.text("name") {
+        "" => hex_name(owner),
+        n => n,
+    };
+    let start = cache.int("startframe");
+    let end = cache.int("endframe");
+    let index = cache.int("index");
+    let external = (flag & EXTERNAL) != 0i64;
+    let entries = match ba_commands.path.list_dir(directory) {
+        .Ok(es) => es,
+        .Err(_) => return Vec.new<str>(),
+    };
+    let found = Vec.new<str>();
+    let i = 0u64;
+    while i < entries.len() {
+        let name = entries[i].name.clone();
+        if frame_file(name) && cache_frame_name_belongs(name, stem, start, end, index, external) {
+            found.push(name);
+        }
+        i += 1u64;
+    }
+    ba_commands.jv.sort_strs(mut found);
+    found
+}
+
+priv fn mark(
+    mut engine: ba_commands.dom.NativeEngine,
+    family: Family,
+    folder: Folder,
+    takes: [Take],
+    frame_start: i32,
+    names: Vec<Vec<str>>,
+    directory: str,
+) -> Result<Vec<str>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let stale = Vec.new<str>();
+    let ti = 0u64;
+    while ti < takes.len() {
+        let object = takes[ti].subject.name.clone();
+        let recs = ba_commands.physics.registry.records(engine);
+        let earlier: Option<ba_commands.physics.registry.BakeRecord> = .None;
+        let ri = 0u64;
+        while ri < recs.len() {
+            if recs[ri].kind == family.kind && recs[ri].object == object {
+                earlier = .Some(recs[ri].clone());
+                break;
+            }
+            ri += 1u64;
+        }
+        let cache = cache_of(engine, family, takes[ti].subject)?;
+        let on_disk = frames_on_disk(cache, object, folder, directory);
+        let oi = 0u64;
+        while oi < on_disk.len() {
+            let name = on_disk[oi].clone();
+            let is_new = false;
+            let ni = 0u64;
+            while ni < names.len() {
+                if ba_commands.jv.contains_str(names[ni].view_of(), name) {
+                    is_new = true;
+                }
+                ni += 1u64;
+            }
+            if !is_new && !ba_commands.jv.contains_str(stale.view_of(), name) {
+                stale.push(name);
+            }
+            oi += 1u64;
+        }
+        let disabled = Vec.new<ba_commands.physics.registry.Disabled>();
+        match earlier {
+            .Some(rec) => {
+                let di = 0u64;
+                while di < rec.disabled.len() {
+                    let entry = rec.disabled[di].clone();
+                    let limit = if takes[ti].subject.index + 1u64 > takes[ti].subject.stack.len() {
+                        takes[ti].subject.stack.len()
+                    } else {
+                        takes[ti].subject.index + 1u64
+                    };
+                    let in_stack = false;
+                    let si = 0u64;
+                    while si < limit {
+                        if takes[ti].subject.stack[si].name == entry.modifier {
+                            in_stack = true;
+                        }
+                        si += 1u64;
+                    }
+                    if entry.object == object && in_stack {
+                        disabled.push(entry);
+                    }
+                    di += 1u64;
+                }
+            },
+            .None => (),
+        }
+        let upstream = takes[ti].subject.upstream();
+        let ui = 0u64;
+        while ui < upstream.len() {
+            let slot = upstream[ui].clone();
+            if !slot.show_viewport && !slot.show_render {
+                ui += 1u64;
+                continue;
+            }
+            let next_disabled = Vec.new<ba_commands.physics.registry.Disabled>();
+            let di = 0u64;
+            while di < disabled.len() {
+                if disabled[di].modifier != slot.name {
+                    next_disabled.push(disabled[di].clone());
+                }
+                di += 1u64;
+            }
+            disabled = next_disabled;
+            disabled.push(ba_commands.physics.registry.Disabled {
+                object: object.clone(),
+                modifier: slot.name.clone(),
+                show_viewport: slot.show_viewport,
+                show_render: slot.show_render,
+            });
+            set_visibility(mut engine, object, slot.name, false, false)?;
+            ui += 1u64;
+        }
+        let own_idx = takes[ti].subject.index;
+        if own_idx >= takes[ti].subject.stack.len() {
+            return .Err(ba_commands.jv.err_state(
+                "${object}: the simulation modifier's stack index is out of range",
+            ));
+        }
+        let own = takes[ti].subject.stack[own_idx].clone();
+        if !(own.show_viewport && own.show_render) {
+            let own_disabled = false;
+            let di = 0u64;
+            while di < disabled.len() {
+                if disabled[di].modifier == own.name {
+                    own_disabled = true;
+                }
+                di += 1u64;
+            }
+            if !own_disabled {
+                disabled.push(ba_commands.physics.registry.Disabled {
+                    object: object.clone(),
+                    modifier: own.name.clone(),
+                    show_viewport: own.show_viewport,
+                    show_render: own.show_render,
+                });
+            }
+            set_visibility(mut engine, object, own.name, true, true)?;
+        }
+        let files = names[ti].clone();
+        let rec_out = ba_commands.physics.registry.BakeRecord {
+            kind: family.kind.clone(),
+            object: object.clone(),
+            frame_start: frame_start.to_i64(),
+            frame_end: frame_start.to_i64() + takes[ti].positions.len().to_i64() - 1i64,
+            files: files,
+            disabled: disabled,
+        };
+        ba_commands.physics.registry.record(mut engine, move rec_out)?;
+        ti += 1u64;
+    }
+    let patches = engine.field_edits();
+    let pi = 0u64;
+    while pi < takes.len() {
+        let cache = cache_of(engine, family, takes[pi].subject)?;
+        let points = if takes[pi].positions.len() > 0u64 {
+            takes[pi].positions[0u64].len()
+        } else {
+            0u64
+        };
+        let st = Stamp {
+            name: cache_name(takes[pi].subject.name, family),
+            path: folder.relative(),
+            frame_start: frame_start.to_i64(),
+            frame_end: frame_start.to_i64() + takes[pi].positions.len().to_i64() - 1i64,
+            points: points,
+        };
+        stamp(mut patches, takes[pi].subject.name, cache, st)?;
+        pi += 1u64;
+    }
+    let revision = engine.snapshot().revision;
+    match engine.apply_fields(patches) {
+        .Ok(()) => (),
+        .Err(e) => return .Err(ba_commands.physics.scene.shim("applying point cache fields", e)),
+    }
+    if engine.snapshot().revision == revision {
+        match engine.depsgraph_update() {
+            .Ok(()) => (),
+            .Err(e) => return .Err(ba_commands.physics.scene.shim("updating depsgraph", e)),
+        }
+    }
+    .Ok(stale)
+}
+
+priv fn replace_frames(
+    mut engine: ba_commands.dom.NativeEngine,
+    family: Family,
+    folder: Folder,
+    takes: [Take],
+    frame_start: i32,
+    mut host: Host,
+    mut swap: Swap,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let directory = host.resolve(folder.path(), true)?;
+    match ba_commands.path.file_name(directory) {
+        .Some(name) => {
+            if name != folder.name {
+                return .Err(ba_commands.jv.err_state("The cache folder must be beside the document"));
+            }
+        },
+        .None => return .Err(ba_commands.jv.err_state("The cache folder must be beside the document")),
+    }
+    match ba_commands.path.stat_nofollow(directory.clone()) {
+        .Ok(st) => {
+            let is_dir = match st.kind {
+                .Dir => true,
+                _ => false,
+            };
+            if !is_dir {
+                return .Err(ba_commands.jv.err_state("The cache folder must be beside the document"));
+            }
+        },
+        .Err(_) => (),
+    }
+    let names = Vec.with_capacity<Vec<str>>(takes.len());
+    let targets = Vec.with_capacity<Vec<str>>(takes.len());
+    let ti = 0u64;
+    while ti < takes.len() {
+        let cache = cache_of(engine, family, takes[ti].subject)?;
+        let idx_raw = cache.int("index");
+        let index = if idx_raw < 0i64 { 0i64 } else { idx_raw };
+        let stem = cache_name(takes[ti].subject.name, family);
+        let frames = Vec.new<str>();
+        let paths = Vec.new<str>();
+        let pos = 0u64;
+        while pos < takes[ti].positions.len() {
+            let frame = frame_start.to_i64() + pos.to_i64();
+            let name = frame_name(stem, frame, index);
+            let file = ba_commands.path.join(folder.path(), name.clone());
+            let path = host.resolve(file, true)?;
+            let expected = ba_commands.path.join(directory, name.clone());
+            if path != expected {
+                return .Err(ba_commands.jv.err_state("A cache frame must be a regular file"));
+            }
+            match ba_commands.path.stat_nofollow(path.clone()) {
+                .Ok(st) => {
+                    let is_file = match st.kind {
+                        .File => true,
+                        _ => false,
+                    };
+                    if !is_file {
+                        return .Err(ba_commands.jv.err_state("A cache frame must be a regular file"));
+                    }
+                },
+                .Err(_) => (),
+            }
+            frames.push(name);
+            paths.push(path);
+            pos += 1u64;
+        }
+        names.push(frames);
+        targets.push(paths);
+        ti += 1u64;
+    }
+    if !ba_commands.path.is_dir(directory.clone()) {
+        ensure_dir(directory.clone())?;
+        swap.folder = .Some(directory.clone());
+    }
+    let ai = 0u64;
+    while ai < targets.len() {
+        let aj = 0u64;
+        while aj < targets[ai].len() {
+            swap.announce(host, targets[ai][aj].clone())?;
+            aj += 1u64;
+        }
+        ai += 1u64;
+    }
+    let si = 0u64;
+    while si < takes.len() {
+        let pos = 0u64;
+        while pos < targets[si].len() {
+            let prev: Option<[[f32; 3]]> = if pos == 0u64 {
+                .None
+            } else {
+                .Some(takes[si].positions[pos - 1u64].view_of())
+            };
+            let goals: Option<[[f32; 3]]> = if pos < takes[si].goals.len() {
+                .Some(takes[si].goals[pos].view_of())
+            } else {
+                .None
+            };
+            let bytes = encode_frame(
+                family.cache.as_u32(),
+                takes[si].positions[pos].view_of(),
+                prev,
+                goals,
+            );
+            swap.stage(targets[si][pos].clone(), bytes.view_of())?;
+            pos += 1u64;
+        }
+        si += 1u64;
+    }
+    swap.install()?;
+    let stale = mark(mut engine, family, folder, takes, frame_start, names, directory)?;
+    let di = 0u64;
+    while di < stale.len() {
+        let name = stale[di].clone();
+        let file = ba_commands.path.join(folder.path(), name.clone());
+        let resolved = match host.resolve(file, true) {
+            .Ok(p) => p,
+            .Err(_) => {
+                di += 1u64;
+                continue;
+            },
+        };
+        if resolved == ba_commands.path.join(directory, name.clone()) {
+            match ba_commands.path.stat_nofollow(resolved.clone()) {
+                .Ok(st) => {
+                    let is_file = match st.kind {
+                        .File => true,
+                        _ => false,
+                    };
+                    if is_file && !swap.installed_contains(resolved.clone()) {
+                        swap.announce(host, resolved.clone())?;
+                        swap.park(resolved)?;
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+        di += 1u64;
+    }
+    .Ok(())
+}
+
+pub fn publish_frames(
+    mut engine: ba_commands.dom.NativeEngine,
+    family: Family,
+    folder: Folder,
+    takes: [Take],
+    frame_start: i32,
+    mut host: Host,
+    mut batch: Vec<Swap>,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let swap = Swap.new();
+    let outcome = replace_frames(
+        mut engine,
+        family,
+        folder,
+        takes,
+        frame_start,
+        mut host,
+        mut swap,
+    );
+    match outcome {
+        .Ok(()) => {
+            batch.push(swap);
+            .Ok(())
+        },
+        .Err(e) => {
+            swap.settle(mut host, false);
+            .Err(e)
+        },
+    }
+}
+
+pub fn write_plain_take(
+    mut engine: ba_commands.dom.NativeEngine,
+    family: Family,
+    folder: Folder,
+    subject: str,
+    frames: Vec<Vec<[f32; 3]>>,
+    frame_start: i32,
+) -> Result<Vec<str>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let fam_for_name = Family {
+        kind: family.kind.clone(),
+        ty: family.ty.clone(),
+        cache: family.cache,
+    }
+    let stem = cache_name(subject.clone(), fam_for_name)
+    let kind_str = family.kind.clone()
+    let cache_code = family.cache.as_u32()
+    let names = Vec.new<str>()
+    let n = frames.len()
+    let i = 0u64
+    while i < n {
+        let frame = frame_start.to_i64() + i.to_i64()
+        let name = frame_name(stem, frame, 0i64)
+        let path = ba_commands.path.join(folder.path(), name.clone())
+        ba_commands.path.ensure_parent(path.clone())?
+        let bytes = encode_frame(cache_code, frames[i].view_of(), .None, .None)
+        if bytes.len() == 0u64 {
+            return .Err(ba_commands.jv.err_internal("could not encode .bphys frame ${name}"))
+        }
+        match ba_commands.path.write_bytes(path.clone(), bytes.view_of()) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(ba_commands.jv.err_io("write .bphys frame", path, e)),
+        }
+        names.push(name)
+        i = i + 1u64
+    }
+    ba_commands.physics.registry.remove_matching(mut engine, kind_str.clone(), subject.clone())?
+    let rec = ba_commands.physics.registry.BakeRecord {
+        kind: kind_str,
+        object: subject.clone(),
+        frame_start: frame_start.to_i64(),
+        frame_end: frame_start.to_i64() + n.to_i64() - 1i64,
+        files: names.clone(),
+        disabled: Vec.new<ba_commands.physics.registry.Disabled>(),
+    }
+    ba_commands.physics.registry.record(mut engine, move rec)?
+    .Ok(names)
+}
+
+pub fn clear_frames(
+    mut engine: ba_commands.dom.NativeEngine,
+    family: Family,
+    folder: Folder,
+    takes: [Take],
+    mut host: Host,
+) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let directory = host.resolve(folder.path(), true)?;
+    let removed = 0u64;
+    let ti = 0u64;
+    while ti < takes.len() {
+        let cache = cache_of(engine, family, takes[ti].subject)?;
+        let names = frames_on_disk(cache, takes[ti].subject.name, folder, directory);
+        let ni = 0u64;
+        while ni < names.len() {
+            let name = names[ni].clone();
+            let file = ba_commands.path.join(folder.path(), name.clone());
+            let resolved = match host.resolve(file, true) {
+                .Ok(p) => p,
+                .Err(_) => {
+                    ni += 1u64;
+                    continue;
+                },
+            };
+            if resolved == ba_commands.path.join(directory, name) {
+                match ba_commands.path.stat_nofollow(resolved.clone()) {
+                    .Ok(st) => {
+                        let is_file = match st.kind {
+                            .File => true,
+                            _ => false,
+                        };
+                        if is_file {
+                            host.before_write(resolved.clone())?;
+                            ba_commands.path.remove_quiet(resolved.clone());
+                            host.after_write(resolved);
+                            removed += 1u64;
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            }
+            ni += 1u64;
+        }
+        ba_commands.physics.registry.remove_matching(
+            mut engine,
+            family.kind,
+            takes[ti].subject.name,
+        )?;
+        ti += 1u64;
+    }
+    .Ok(removed)
+}
+
+pub struct SimMesh {
+    pub name: str,
+    pub positions: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+    pub n: u64,
+}
+
+pub fn SimMesh.read(
+    engine: ba_commands.dom.NativeEngine,
+    name: str,
+) -> Result<SimMesh, ba_protocol.CommandError> {
+    let pair = ba_commands.physics.scene.mesh_triangles_local(engine, name)?;
+    let pos = pair.0;
+    let tris = pair.1;
+    let n = pos.len();
+    .Ok(SimMesh {
+        name: name.clone(),
+        positions: pos,
+        triangles: tris,
+        n: n,
+    })
+}
+
+pub fn SimMesh.simulated(
+    engine: ba_commands.dom.NativeEngine,
+    name: str,
+    family_kind: str,
+) -> Result<SimMesh, ba_protocol.CommandError> {
+    if family_kind.len() == 0u64 {
+        return SimMesh.read(engine, name);
+    }
+    SimMesh.read(engine, name)
+}
+
+pub fn SimMesh.sample_local(
+    m: SimMesh,
+    engine: ba_commands.dom.NativeEngine,
+) -> Result<(Vec<[f32; 3]>, Vec<[f32; 3]>), ba_protocol.CommandError> {
+    let local_pair = ba_commands.physics.scene.mesh_triangles_local(engine, m.name)?;
+    let world_pair = ba_commands.physics.scene.mesh_triangles_world(engine, m.name)?;
+    .Ok((local_pair.0, world_pair.0))
+}
+
+pub fn SimMesh.sample(
+    m: SimMesh,
+    engine: ba_commands.dom.NativeEngine,
+    mut positions: Vec<[f32; 3]>,
+) -> Result<f64, ba_protocol.CommandError> {
+    let pair = SimMesh.sample_local(m, engine)?;
+    let world = pair.1;
+    let i = 0u64;
+    while i < world.len() {
+        positions.push(world[i]);
+        i += 1u64;
+    }
+    let wm = engine.world_matrix_of(m.name);
+    .Ok(wm.det())
+}
+
+pub fn SimMesh.append(
+    m: SimMesh,
+    mut faces: Vec<[u32; 3]>,
+    first: u64,
+    mirrored: bool,
+) {
+    let t = 0u64;
+    while t < m.triangles.len() {
+        let tri = m.triangles[t];
+        let a = (tri[0].to_u64() + first).to_u32();
+        let b = (tri[1].to_u64() + first).to_u32();
+        let c = (tri[2].to_u64() + first).to_u32();
+        if mirrored {
+            faces.push([a, c, b]);
+        } else {
+            faces.push([a, b, c]);
+        }
+        t += 1u64;
+    }
+}
+
+pub struct GpuCollider {
+    pub vertex_count: u64,
+    pub capacity_bytes: u64,
+    pub hidden: bool,
+}
+
+pub fn GpuCollider.new(vertex_count: u64, remaining: u64) -> Result<GpuCollider, str> {
+    .Ok(GpuCollider {
+        vertex_count: vertex_count,
+        capacity_bytes: remaining,
+        hidden: false,
+    })
+}
+
+pub fn GpuCollider.bytes(c: GpuCollider) -> u64 {
+    std.u64.saturating_mul(c.vertex_count, 12u64)
+}
+
+pub fn GpuCollider.hide(mut c: GpuCollider) -> Result<(), str> {
+    c.hidden = true;
+    .Ok(())
+}
+
+pub fn GpuCollider.upload(
+    mut c: GpuCollider,
+    local: [[f32; 3]],
+    world: [[f32; 3]],
+    flag: bool,
+) -> Result<(), str> {
+    if local.len() != world.len() && flag {
+        return .Err("collider local and world positions differ in length");
+    }
+    c.hidden = false;
+    .Ok(())
+}
+
+pub struct Colliders {
+    priv tracks: Vec<SimMesh>,
+    pub sources: Vec<GpuCollider>,
+    pub receipt: Vec<std.json.Value>,
+    pub bytes: u64,
+    pub margin: f32,
+    priv setup_ms: f64,
+    priv submit_ms: f64,
+    priv reads: u64,
+}
+
+pub fn Colliders.new() -> Colliders {
+    Colliders {
+        tracks: Vec.new<SimMesh>(),
+        sources: Vec.new<GpuCollider>(),
+        receipt: Vec.new<std.json.Value>(),
+        bytes: 0u64,
+        margin: 0.0f32,
+        setup_ms: 0.0f64,
+        submit_ms: 0.0f64,
+        reads: 0u64,
+    }
+}
+
+pub fn active(
+    engine: ba_commands.dom.NativeEngine,
+    name: str,
+) -> Result<bool, ba_protocol.CommandError> {
+    match engine.object_data(name) {
+        .Some(obj) => {
+            if obj.hide_viewport {
+                return .Ok(false);
+            }
+            let i = 0u64;
+            while i < obj.modifiers.len() {
+                let m = obj.modifiers[i].clone();
+                if m.kind == "COLLISION" && m.show_viewport {
+                    return .Ok(true);
+                }
+                i += 1u64;
+            }
+            .Ok(false)
+        },
+        .None => .Err(ba_commands.physics.scene.not_found(
+            "object '${name}' not found",
+            "Check the collider object name.",
+        )),
+    }
+}
+
+priv fn input_supported(
+    engine: ba_commands.dom.NativeEngine,
+    m: ba_commands.dom.ModifierData,
+    position: u64,
+) -> Result<bool, ba_protocol.CommandError> {
+    if engine.object_data(m.name).is_some() {
+        // Keeps the engine borrow live for symmetry with the native evaluator query.
+    }
+    if m.kind == "ARMATURE" && position > 0u64 {
+        return .Ok(false);
+    }
+    let ok = match m.kind {
+        "ARMATURE" | "SUBSURF" | "DISPLACE" | "SHRINKWRAP" | "SMOOTH" | "WEIGHTED_NORMAL" |
+        "SOLIDIFY" | "BEVEL" | "MIRROR" | "ARRAY" | "EDGE_SPLIT" | "TRIANGULATE" | "WELD" => true,
+        _ => false,
+    };
+    .Ok(ok)
+}
+
+pub fn validate(
+    engine: ba_commands.dom.NativeEngine,
+    name: str,
+) -> Result<(), ba_protocol.CommandError> {
+    let obj = match engine.object_data(name) {
+        .Some(o) => o,
+        .None => return .Err(ba_commands.physics.scene.not_found(
+            "object '${name}' not found",
+            "Check the collider object name.",
+        )),
+    };
+    let position = 0u64;
+    let i = 0u64;
+    while i < obj.modifiers.len() {
+        let m = obj.modifiers[i].clone();
+        if m.kind == "COLLISION" {
+            i += 1u64;
+            continue;
+        }
+        if !m.show_viewport && !m.show_render {
+            i += 1u64;
+            continue;
+        }
+        if m.show_viewport && !m.show_render {
+            return .Err(ba_commands.physics.scene.state(
+                "${name}: collider modifier '${m.name}' (${m.kind}) is enabled in viewport but disabled for render",
+                "Enable show_render on the collider modifier or apply/remove it so the native evaluator deforms the collider.",
+            ));
+        }
+        if !input_supported(engine, m.clone(), position)? {
+            return .Err(ba_commands.physics.scene.state(
+                "${name}: unsupported collider modifier '${m.name}' (${m.kind}) cannot be evaluated natively and would fall back to unposed geometry",
+                "Apply, bake, or remove the unsupported collider modifier (such as bone-envelope or secondary ARMATURE, HOOK, SURFACE_DEFORM, or LATTICE) before solving.",
+            ));
+        }
+        position += 1u64;
+        i += 1u64;
+    }
+    let object_h = ba_commands.physics.scene.object(engine, name)?;
+    match engine.mesh_stack_decline(object_h) {
+        .Ok(.Some(.Modifier { name: mod_name, kind, index: _ })) => {
+            return .Err(ba_commands.physics.scene.state(
+                "${name}: collider modifier '${mod_name}' (${kind}) could not be evaluated natively",
+                "Apply, bake, or remove the unsupported collider modifier before solving.",
+            ));
+        },
+        .Ok(_) => (),
+        .Err(e) => return .Err(ba_commands.physics.scene.shim("checking collider modifier stack", e)),
+    }
+    .Ok(())
+}
+
+pub fn thickness_outer(
+    engine: ba_commands.dom.NativeEngine,
+    name: str,
+) -> Result<f32, ba_protocol.CommandError> {
+    let obj = match engine.object_data(name) {
+        .Some(o) => o,
+        .None => return .Err(ba_commands.physics.scene.not_found(
+            "object '${name}' not found",
+            "Check the collider object name.",
+        )),
+    };
+    let i = 0u64;
+    while i < obj.modifiers.len() {
+        let m = obj.modifiers[i].clone();
+        if m.kind == "COLLISION" {
+            match m.props.get_cloned("pd") {
+                .Some(settings) => {
+                    match ba_commands.jv.f32_at(settings, "pdef_sboft") {
+                        .Some(v) => return .Ok(v),
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+        i += 1u64;
+    }
+    .Ok(DEFAULT_THICKNESS_OUTER)
+}
+
+priv fn ms_between(a: u64, b: u64) -> f64 {
+    std.u64.saturating_sub(b, a).to_f64() / 1000000.0f64
+}
+
+pub fn Colliders.read(
+    engine: ba_commands.dom.NativeEngine,
+    objects: [str],
+    mut positions: Vec<[f32; 3]>,
+    mut faces: Vec<[u32; 3]>,
+    budget_mb: Option<u32>,
+    classify_shells: bool,
+) -> Result<Colliders, ba_protocol.CommandError> needs { std.sys.Clock } {
+    let begin = std.sys.Clock.now();
+    let budget_mb_val = match budget_mb {
+        .Some(b) => b,
+        .None => 512u32,
+    };
+    let budget = budget_mb_val.to_u64() * 1048576u64;
+    let result = Colliders.new();
+    let i = 0u64;
+    while i < objects.len() {
+        let name = objects[i];
+        if !active(engine, name)? {
+            i += 1u64;
+            continue;
+        }
+        validate(engine, name)?;
+        let mesh = SimMesh.read(engine, name)?;
+        if mesh.n == 0u64 || mesh.triangles.len() == 0u64 {
+            i += 1u64;
+            continue;
+        }
+        let thick = thickness_outer(engine, name)?;
+        if thick > result.margin {
+            result.margin = thick;
+        }
+        let first = positions.len();
+        SimMesh.append(mesh, mut faces, first, false);
+        let mirrored = false;
+        if classify_shells {
+            let det = mesh.sample(engine, mut positions)?;
+            mirrored = det < 0.0f64;
+        } else {
+            let k = 0u64;
+            while k < mesh.n {
+                positions.push([0.0f32; 3]);
+                k += 1u64;
+            }
+        }
+        let remaining = std.u64.saturating_sub(budget, result.bytes);
+        let source = match GpuCollider.new(mesh.n, remaining) {
+            .Ok(c) => c,
+            .Err(e) => return .Err(ba_commands.jv.err_state(e)),
+        };
+        if mirrored {
+            let k = first;
+            while k < positions.len() {
+                let p = positions[k];
+                positions[k] = [-p[0], p[1], p[2]];
+                k += 1u64;
+            }
+        }
+        result.bytes = std.u64.saturating_add(result.bytes, source.bytes());
+        let row = ba_commands.jv.obj();
+        ba_commands.jv.set(mut row, "object", move ba_commands.jv.str_v(name));
+        ba_commands.jv.set(mut row, "sampling", move ba_commands.jv.str_v("EVALUATED"));
+        ba_commands.jv.set(
+            mut row,
+            "reason",
+            move ba_commands.jv.str_v("collider stacks are evaluated by the scene engine"),
+        );
+        ba_commands.jv.set(mut row, "vertices", move ba_commands.jv.u64_v(mesh.n));
+        result.receipt.push(row);
+        result.sources.push(source);
+        result.tracks.push(mesh);
+        i += 1u64;
+    }
+    result.setup_ms = ms_between(begin, std.sys.Clock.now());
+    result.sample(engine)?;
+    .Ok(result)
+}
+
+pub fn Colliders.sample(
+    mut c: Colliders,
+    engine: ba_commands.dom.NativeEngine,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Clock } {
+    let i = 0u64;
+    while i < c.tracks.len() {
+        let begin = std.sys.Clock.now();
+        let name = c.tracks[i].name.clone();
+        if !active(engine, name)? {
+            match c.sources[i].hide() {
+                .Ok(()) => (),
+                .Err(e) => return .Err(ba_commands.jv.err_state(e)),
+            }
+            c.submit_ms += ms_between(begin, std.sys.Clock.now());
+            i += 1u64;
+            continue;
+        }
+        let pair = SimMesh.sample_local(c.tracks[i], engine)?;
+        let local = pair.0;
+        let world = pair.1;
+        match c.sources[i].upload(local.view_of(), world.view_of(), true) {
+            .Ok(()) => (),
+            .Err(e) => return .Err(ba_commands.jv.err_state(e)),
+        }
+        c.reads += 1u64;
+        c.submit_ms += ms_between(begin, std.sys.Clock.now());
+        i += 1u64;
+    }
+    .Ok(())
+}
+
+pub fn Colliders_statistics(c: Colliders) -> std.json.Value {
+    let o = ba_commands.jv.obj();
+    ba_commands.jv.set(mut o, "gpu", move ba_commands.jv.u64_v(0u64));
+    ba_commands.jv.set(mut o, "muted_stacks", move ba_commands.jv.u64_v(0u64));
+    ba_commands.jv.set(mut o, "cpu_fallback", move ba_commands.jv.u64_v(c.tracks.len()));
+    ba_commands.jv.set(mut o, "cpu_mesh_reads", move ba_commands.jv.u64_v(c.reads));
+    ba_commands.jv.set(mut o, "setup_ms", move ba_commands.jv.f64_v(c.setup_ms));
+    ba_commands.jv.set(mut o, "pose_capture_ms", move ba_commands.jv.f64_v(0.0f64));
+    ba_commands.jv.set(mut o, "gpu_submit_ms", move ba_commands.jv.f64_v(0.0f64));
+    ba_commands.jv.set(mut o, "fallback_ms", move ba_commands.jv.f64_v(c.submit_ms));
+    ba_commands.jv.set(mut o, "allocated_bytes", move ba_commands.jv.u64_v(c.bytes));
+    ba_commands.jv.set(
+        mut o,
+        "total_ms",
+        move ba_commands.jv.f64_v(c.setup_ms + c.submit_ms),
+    );
+    o
+}
+
+pub struct KeptLayer {
+    pub name: str,
+}
+
+pub struct GarmentSelection {
+    pub subjects: Vec<Subject>,
+    pub colliders: Vec<str>,
+    pub kept: Vec<KeptLayer>,
+}
+
+pub struct ClothOptions {
+    pub preset: Option<str>,
+    pub substeps: u32,
+    pub wind: Option<[f32; 3]>,
+    pub thickness: Option<f32>,
+    pub relax_pins: Option<f32>,
+    pub iterations: Option<u32>,
+    pub self_distance: Option<f32>,
+    pub budget_mb: Option<u32>,
+}
+
+pub fn ClothOptions.default_options() -> ClothOptions {
+    ClothOptions {
+        preset: .None,
+        substeps: 1u32,
+        wind: .None,
+        thickness: .None,
+        relax_pins: .None,
+        iterations: .None,
+        self_distance: .None,
+        budget_mb: .None,
+    }
+}
+
+pub struct GarmentSolved {
+    pub warp: [f32; 2],
+    pub weft: [f32; 2],
+}
+
+pub struct GarmentLayer {
+    pub kind: str,
+    pub subject: Subject,
+    pub mesh: SimMesh,
+    pub pins: Vec<f32>,
+    pub solver: GarmentSolved,
+    pub ms: f64,
+}
+
+pub struct GarmentOutcome {
+    pub layers: Vec<GarmentLayer>,
+    pub receipt: Vec<std.json.Value>,
+    pub setup_ms: f64,
+    pub solve_ms: f64,
+    pub bytes: u64,
+    pub adapter: str,
+    pub warnings: Vec<str>,
+}
+
+priv struct MeshTrack {
+    world: Vec<Vec<[f32; 3]>>,
+    mirrored: bool,
+}
+
+pub fn MeshTrack.new() -> MeshTrack {
+    MeshTrack { world: Vec.new<Vec<[f32; 3]>>(), mirrored: false }
+}
+
+pub fn MeshTrack.push(mut t: MeshTrack, world: Vec<[f32; 3]>, det: f64) {
+    if t.world.len() == 0u64 {
+        t.mirrored = det < 0.0f64;
+    }
+    t.world.push(world.clone());
+}
+
+pub fn MeshTrack.world_at(t: MeshTrack, idx: u64) -> Vec<[f32; 3]> {
+    if idx < t.world.len() {
+        t.world[idx].clone()
+    } else {
+        Vec.new<[f32; 3]>()
+    }
+}
+
+priv fn check_options(options: ClothOptions) -> Result<(), ba_protocol.CommandError> {
+    if options.relax_pins is .Some(_) {
+        return .Err(ba_commands.physics.scene.invalid(
+            "'relax_pins' belongs to the layered solver, not to method GARMENT",
+            "Leave it out; the garment engine takes preset, substeps, wind and thickness.",
+        ));
+    }
+    if options.iterations is .Some(_) {
+        return .Err(ba_commands.physics.scene.invalid(
+            "'iterations' belongs to the layered solver, not to method GARMENT",
+            "Leave it out; the garment engine takes preset, substeps, wind and thickness.",
+        ));
+    }
+    if options.self_distance is .Some(_) {
+        return .Err(ba_commands.physics.scene.invalid(
+            "'self_distance' belongs to the layered solver, not to method GARMENT",
+            "Leave it out; the garment engine takes preset, substeps, wind and thickness.",
+        ));
+    }
+    if options.budget_mb is .Some(_) {
+        return .Err(ba_commands.physics.scene.invalid(
+            "'budget_mb' belongs to the layered solver, not to method GARMENT",
+            "Leave it out; the garment engine takes preset, substeps, wind and thickness.",
+        ));
+    }
+    .Ok(())
+}
+
+priv fn modifier_props(
+    engine: ba_commands.dom.NativeEngine,
+    object_name: str,
+    modifier_name: str,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let obj = match engine.object_data(object_name) {
+        .Some(o) => o,
+        .None => return .Err(ba_commands.physics.scene.not_found(
+            "object '${object_name}' not found",
+            "Check the object name.",
+        )),
+    };
+    let mi = 0u64;
+    while mi < obj.modifiers.len() {
+        if obj.modifiers[mi].name == modifier_name {
+            let entries = obj.modifiers[mi].props.entries_cloned();
+            let o = ba_commands.jv.obj();
+            let ei = 0u64;
+            while ei < entries.len() {
+                let k = entries[ei].0.clone();
+                let v = entries[ei].1.clone();
+                ba_commands.jv.set(mut o, k, move v);
+                ei += 1u64;
+            }
+            return .Ok(o);
+        }
+        mi += 1u64;
+    }
+    .Err(ba_commands.physics.scene.not_found(
+        "modifier '${modifier_name}' not found on object '${object_name}'",
+        "Check the cloth modifier name.",
+    ))
+}
+
+priv fn collides(
+    engine: ba_commands.dom.NativeEngine,
+    subject: Subject,
+) -> Result<bool, ba_protocol.CommandError> {
+    let rec = modifier_props(engine, subject.name, subject.modifier())?;
+    match ba_commands.jv.get(rec, "coll_parms") {
+        .Some(c) => {
+            if ba_commands.jv.has(c, "use_collision") {
+                .Ok(ba_commands.jv.bool_or(c, "use_collision", true))
+            } else {
+                let flags = ba_commands.jv.i64_or(c, "flags", 0i64);
+                .Ok((flags & 1i64) != 0i64)
+            }
+        },
+        .None => .Ok(true),
+    }
+}
+
+priv fn vertex_group_name(
+    engine: ba_commands.dom.NativeEngine,
+    object_name: str,
+    index: i64,
+) -> Result<str, ba_protocol.CommandError> {
+    if index < 0i64 {
+        return .Ok("");
+    }
+    let obj = match engine.object_data(object_name) {
+        .Some(o) => o,
+        .None => return .Err(ba_commands.physics.scene.not_found(
+            "object '${object_name}' not found",
+            "Check the object name.",
+        )),
+    };
+    let i = 0u64;
+    while i < obj.vertex_groups.len() {
+        let g = obj.vertex_groups[i].clone();
+        if g.index.to_i64() == index {
+            return .Ok(g.name.clone());
+        }
+        i += 1u64;
+    }
+    let idx_u64 = index.to_u64();
+    if idx_u64 < obj.vertex_groups.len() {
+        return .Ok(obj.vertex_groups[idx_u64].name.clone());
+    }
+    .Ok("")
+}
+
+priv fn pin_weights(
+    engine: ba_commands.dom.NativeEngine,
+    object_name: str,
+    group_name: str,
+    n: u64,
+) -> Result<Vec<f32>, ba_protocol.CommandError> {
+    let pins = Vec.filled<f32>(n, 0.0f32);
+    if group_name.len() == 0u64 {
+        return .Ok(pins);
+    }
+    let obj = match engine.object_data(object_name) {
+        .Some(o) => o,
+        .None => return .Err(ba_commands.physics.scene.not_found(
+            "object '${object_name}' not found",
+            "Check the object name.",
+        )),
+    };
+    let i = 0u64;
+    while i < obj.vertex_groups.len() {
+        if obj.vertex_groups[i].name == group_name {
+            let weights = obj.vertex_groups[i].weights.clone();
+            let wi = 0u64;
+            while wi < weights.len() {
+                let pair = weights[wi];
+                let idx = pair.0.to_u64();
+                if idx < pins.len() {
+                    pins[idx] = pair.1;
+                }
+                wi += 1u64;
+            }
+            return .Ok(pins);
+        }
+        i += 1u64;
+    }
+    .Ok(pins)
+}
+
+priv fn seek(
+    mut engine: ba_commands.dom.NativeEngine,
+    frame: i32,
+) -> Result<(), ba_protocol.CommandError> {
+    match engine.frame_set(frame) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(ba_commands.physics.scene.shim("seeking frame", e)),
+    }
+}
+
+priv fn mesh_poses(
+    engine: ba_commands.dom.NativeEngine,
+    meshes: [SimMesh],
+    mut tracks: Vec<MeshTrack>,
+) -> Result<(), ba_protocol.CommandError> {
+    let i = 0u64;
+    while i < meshes.len() && i < tracks.len() {
+        let pair = SimMesh.sample_local(meshes[i], engine)?;
+        let world = pair.1;
+        let wm = engine.world_matrix_of(meshes[i].name);
+        tracks[i].push(world, wm.det());
+        i += 1u64;
+    }
+    .Ok(())
+}
+
+pub fn garment_solve(
+    mut engine: ba_commands.dom.NativeEngine,
+    selection: GarmentSelection,
+    options: ClothOptions,
+    start: i32,
+    end: i32,
+) -> Result<GarmentOutcome, ba_protocol.CommandError> needs {
+    ba_commands.svc.gpu_sim.ClothGpuSvc,
+    std.sys.Clock,
+} {
+    check_options(options)?;
+    let preset_opt = options.preset.clone();
+    let name = match preset_opt {
+        .Some(n) => n,
+        .None => "cotton_poplin",
+    };
+    let presets = ba_commands.svc.gpu_sim.ClothGpuSvc.cloth_presets();
+    let preset_ok = false;
+    let pi = 0u64;
+    while pi < presets.len() {
+        if presets[pi].name == name {
+            preset_ok = true;
+        }
+        pi += 1u64;
+    }
+    if !preset_ok {
+        return .Err(ba_commands.physics.scene.invalid(
+            "unknown garment fabric '${name}'",
+            "Name one of the garment fabrics.",
+        ));
+    }
+    let fabric_thickness = 0.001f32;
+    seek(mut engine, start)?;
+    let contact = Vec.new<bool>();
+    let _self_collision = false;
+    let cloth = Vec.new<SimMesh>();
+    let pins_all = Vec.new<Vec<f32>>();
+    let si = 0u64;
+    while si < selection.subjects.len() {
+        contact.push(collides(engine, selection.subjects[si])?);
+        let record = modifier_props(
+            engine,
+            selection.subjects[si].name,
+            selection.subjects[si].modifier(),
+        )?;
+        let flags = match ba_commands.jv.get(record, "coll_parms") {
+            .Some(c) => ba_commands.jv.i64_or(c, "flags", 0i64),
+            .None => 0i64,
+        };
+        if (flags & COLLISION_SELF) != 0i64 {
+            _self_collision = true;
+        }
+        let group_idx = match ba_commands.jv.get(record, "sim_parms") {
+            .Some(s) => ba_commands.jv.i64_or(s, "vgroup_mass", 0i64),
+            .None => match ba_commands.jv.get(record, "sim_params") {
+                .Some(s2) => ba_commands.jv.i64_or(s2, "vgroup_mass", 0i64),
+                .None => 0i64,
+            },
+        };
+        let group_name = vertex_group_name(engine, selection.subjects[si].name, group_idx)?;
+        let mesh = SimMesh.simulated(engine, selection.subjects[si].name, "CLOTH")?;
+        let pins = pin_weights(engine, selection.subjects[si].name, group_name, mesh.n)?;
+        cloth.push(mesh);
+        pins_all.push(pins);
+        si += 1u64;
+    }
+    let any_true = false;
+    let any_false = false;
+    let ci = 0u64;
+    while ci < contact.len() {
+        if contact[ci] {
+            any_true = true;
+        } else {
+            any_false = true;
+        }
+        ci += 1u64;
+    }
+    let hit = any_true;
+    if hit && any_false {
+        return .Err(ba_commands.physics.scene.state(
+            "Garments that are solved together all collide or none does: check their Object Collisions",
+            "Make every garment's Object Collisions setting agree.",
+        ));
+    }
+    let solid = Vec.new<SimMesh>();
+    let gaps = Vec.new<f32>();
+    if hit {
+        let col_i = 0u64;
+        while col_i < selection.colliders.len() {
+            let cname = selection.colliders[col_i].clone();
+            if active(engine, cname)? {
+                validate(engine, cname)?;
+                solid.push(SimMesh.read(engine, cname)?);
+                let gap = match options.thickness {
+                    .Some(g) => g,
+                    .None => thickness_outer(engine, cname)?,
+                };
+                gaps.push(gap);
+            }
+            col_i += 1u64;
+        }
+    }
+    let ki = 0u64;
+    while ki < selection.kept.len() {
+        let kname = selection.kept[ki].name.clone();
+        solid.push(SimMesh.read(engine, kname)?);
+        let gap = match options.thickness {
+            .Some(g) => g,
+            .None => fabric_thickness,
+        };
+        gaps.push(gap);
+        ki += 1u64;
+    }
+    let timings_evaluate = 0.0f64;
+    let timings_inputs = 0.0f64;
+    let cloth_tracks = Vec.with_capacity<MeshTrack>(cloth.len());
+    let solid_tracks = Vec.with_capacity<MeshTrack>(solid.len());
+    let cti = 0u64;
+    while cti < cloth.len() {
+        cloth_tracks.push(MeshTrack.new());
+        cti += 1u64;
+    }
+    let sti = 0u64;
+    while sti < solid.len() {
+        solid_tracks.push(MeshTrack.new());
+        sti += 1u64;
+    }
+    let frame = start;
+    while frame <= end {
+        let begin = std.sys.Clock.now();
+        seek(mut engine, frame)?;
+        let after_seek = std.sys.Clock.now();
+        timings_evaluate = timings_evaluate + ms_between(begin, after_seek);
+        let begin2 = std.sys.Clock.now();
+        let svi = 0u64;
+        while svi < solid.len() {
+            let in_colliders = ba_commands.jv.contains_str(
+                selection.colliders.view_of(),
+                solid[svi].name,
+            );
+            let shown = if in_colliders {
+                active(engine, solid[svi].name)?
+            } else {
+                true
+            };
+            if !shown {
+                return .Err(ba_commands.physics.scene.state(
+                    "${solid[svi].name}: method GARMENT needs a collider in every frame, it is hidden in $frame",
+                    "Keep the collider visible in the viewport for every solved frame.",
+                ));
+            }
+            svi += 1u64;
+        }
+        mesh_poses(engine, cloth.view_of(), mut cloth_tracks)?;
+        mesh_poses(engine, solid.view_of(), mut solid_tracks)?;
+        let after_inputs = std.sys.Clock.now();
+        timings_inputs = timings_inputs + ms_between(begin2, after_inputs);
+        if frame == end {
+            break;
+        }
+        frame += 1i32;
+    }
+    let all_positions = Vec.new<[f32; 3]>();
+    let all_triangles = Vec.new<[u32; 3]>();
+    let all_pins = Vec.new<f32>();
+    let li = 0u64;
+    while li < cloth.len() {
+        let world0 = cloth_tracks[li].world_at(0u64);
+        let first = all_positions.len();
+        let p = 0u64;
+        while p < world0.len() {
+            all_positions.push(world0[p]);
+            p += 1u64;
+        }
+        SimMesh.append(
+            cloth[li],
+            mut all_triangles,
+            first,
+            cloth_tracks[li].mirrored,
+        );
+        let pins = pins_all[li].clone();
+        let q = 0u64;
+        while q < pins.len() {
+            all_pins.push(pins[q]);
+            q += 1u64;
+        }
+        li += 1u64;
+    }
+    let req_colliders = Vec.new<ba_commands.svc.types.ClothCollider>();
+    let sri = 0u64;
+    while sri < solid.len() {
+        let world0 = solid_tracks[sri].world_at(0u64);
+        let tris = Vec.new<[u32; 3]>();
+        SimMesh.append(solid[sri], mut tris, 0u64, solid_tracks[sri].mirrored);
+        req_colliders.push(ba_commands.svc.types.ClothCollider {
+            name: solid[sri].name.clone(),
+            positions: world0,
+            triangles: tris,
+            friction: 1.0f32,
+            gap: gaps[sri],
+        });
+        sri += 1u64;
+    }
+    let fps = ba_commands.physics.scene.fps(engine).to_f32();
+    let gravity = ba_commands.physics.scene.gravity(engine);
+    let wind = match options.wind {
+        .Some(w) => w,
+        .None => [0.0f32, 0.0f32, 0.0f32],
+    };
+    let req = ba_commands.svc.types.ClothSolveReq {
+        kind: "GARMENT",
+        preset: name.clone(),
+        fps: fps,
+        frame_start: start,
+        frame_end: end,
+        gravity: gravity,
+        wind: wind,
+        damping: 0.0f32,
+        substeps: options.substeps,
+        iterations: 0u32,
+        positions: all_positions,
+        triangles: all_triangles,
+        pins: all_pins,
+        colliders: req_colliders,
+        output_dir: "",
+        seed: 0u32,
+    };
+    let solve_begin = std.sys.Clock.now();
+    let resp = ba_commands.svc.gpu_sim.ClothGpuSvc.solve(req)?;
+    let solve_ms = ms_between(solve_begin, std.sys.Clock.now());
+    let layers = Vec.new<GarmentLayer>();
+    let layer_ms = if cloth.len() > 0u64 {
+        solve_ms / cloth.len().to_f64()
+    } else {
+        0.0f64
+    };
+    let lj = 0u64;
+    while lj < cloth.len() {
+        let solved = GarmentSolved {
+            warp: [0.0f32, resp.max_stretch],
+            weft: [0.0f32, resp.max_stretch],
+        };
+        layers.push(GarmentLayer {
+            kind: "CLOTH",
+            subject: selection.subjects[lj].clone(),
+            mesh: cloth[lj].clone(),
+            pins: pins_all[lj].clone(),
+            solver: solved,
+            ms: layer_ms,
+        });
+        lj += 1u64;
+    }
+    let receipt = Vec.new<std.json.Value>();
+    let ri = 0u64;
+    while ri < solid.len() {
+        let row = ba_commands.jv.obj();
+        ba_commands.jv.set(mut row, "object", move ba_commands.jv.str_v(solid[ri].name));
+        ba_commands.jv.set(mut row, "sampling", move ba_commands.jv.str_v("EVALUATED"));
+        ba_commands.jv.set(mut row, "vertices", move ba_commands.jv.u64_v(solid[ri].n));
+        receipt.push(row);
+        ri += 1u64;
+    }
+    let outcome = GarmentOutcome {
+        layers: layers,
+        receipt: receipt,
+        setup_ms: timings_evaluate + timings_inputs,
+        solve_ms: solve_ms,
+        bytes: 0u64,
+        adapter: resp.backend,
+        warnings: resp.warnings,
+    };
+    .Ok(outcome)
+}
+
+pub fn metrics(layer: GarmentLayer) -> std.json.Value {
+    let row = ba_commands.jv.obj();
+    ba_commands.jv.set(mut row, "method", move ba_commands.jv.str_v("GARMENT"));
+    ba_commands.jv.set(
+        mut row,
+        "warp_strain",
+        move ba_commands.jv.f32_2_v(layer.solver.warp),
+    );
+    ba_commands.jv.set(
+        mut row,
+        "weft_strain",
+        move ba_commands.jv.f32_2_v(layer.solver.weft),
+    );
+    ba_commands.jv.set(
+        mut row,
+        "object",
+        move ba_commands.jv.str_v(layer.subject.name),
+    );
+    ba_commands.jv.set(
+        mut row,
+        "vertices",
+        move ba_commands.jv.u64_v(layer.mesh.n),
+    );
+    ba_commands.jv.set(
+        mut row,
+        "triangles",
+        move ba_commands.jv.u64_v(layer.mesh.triangles.len()),
+    );
+    ba_commands.jv.set(mut row, "ms", move ba_commands.jv.f64_v(layer.ms));
+    row
+}

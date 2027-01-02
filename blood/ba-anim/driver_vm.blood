@@ -1,0 +1,4025 @@
+// Zero-Python Blender 5.3 driver expression compiler and flat bytecode VM.
+//
+// Expressions compile once into a flat Op stream. Scalar-only expressions run
+// on an f64 stack; expressions using tuples, lists, slicing, membership tests,
+// sum, len, or noise.* run on the value-stack interpreter over the same bytecode.
+namespace ba_anim.driver_vm
+
+/// ChannelDriver.expression is char[256] in Blender DNA (255 bytes + NUL).
+pub const MAX_EXPRESSION_BYTES: u64 = 255u64
+
+priv const DV_NO_NODE: u32 = 0xffffffffu32
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EvalError {
+    Math
+    Type
+    Index
+    Limit
+}
+
+@derive(Eq, Show)
+pub enum CompileError {
+    Syntax(str)
+    RequiresPython(str)
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum DvBinOp {
+    Add
+    Sub
+    Mul
+    Div
+    FloorDiv
+    Mod
+    Pow
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum DvCmpOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum DvChainCmp {
+    Ord(DvCmpOp)
+    In
+    NotIn
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum DvFunc1 {
+    Radians
+    Degrees
+    Abs
+    Floor
+    Ceil
+    Trunc
+    Round
+    Float
+    Bool
+    Sin
+    Cos
+    Tan
+    Asin
+    Acos
+    Atan
+    Sinh
+    Cosh
+    Tanh
+    Asinh
+    Acosh
+    Atanh
+    Exp
+    Exp2
+    Expm1
+    Log
+    Log2
+    Log10
+    Log1p
+    Sqrt
+    Cbrt
+    Clamp01
+    IsFinite
+    IsInf
+    IsNan
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum DvFunc2 {
+    Atan2
+    LogBase
+    Pow
+    Fmod
+    Remainder
+    Copysign
+    RoundN
+    ClampMin
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum DvFunc3 {
+    Lerp
+    Clamp
+    Smoothstep
+}
+
+@derive(Copy, Eq, Show)
+priv enum DvOp {
+    Const(u32)
+    ConstZero
+    ConstOne
+    LoadFrame
+    LoadVar(u32)
+    LoadSelf(u32)
+    Tuck
+    Pop
+    Neg
+    BitNot
+    Not
+    Bin(DvBinOp)
+    Cmp(DvCmpOp)
+    Jump(u32)
+    JumpIfFalsePop(u32)
+    JumpIfFalseKeep(u32)
+    JumpIfTrueKeep(u32)
+    Func1(DvFunc1)
+    Func2(DvFunc2)
+    Func3(DvFunc3)
+    Min(u32)
+    Max(u32)
+    Hypot(u32)
+    BuildSeq(u32)
+    Index
+    Slice(u8)
+    Attr(u8)
+    In(bool)
+    Sum(bool)
+    Len
+    NoiseRandom
+    Noise1(ba_anim.driver_noise.NoiseBasis)
+    NoiseTurb(ba_anim.driver_noise.NoiseBasis)
+    NoiseFractal(ba_anim.driver_noise.NoiseBasis)
+}
+
+// ---------------------------------------------------------------------------
+// Numeric helpers
+
+priv fn dv_finish1(result: f64, a: f64) -> f64 fails { EvalError } {
+    if std.f64.is_nan(result) && !std.f64.is_nan(a) {
+        fail EvalError.Math
+    }
+    result
+}
+
+priv fn dv_finish2(result: f64, a: f64, b: f64) -> f64 fails { EvalError } {
+    if std.f64.is_nan(result) && !std.f64.is_nan(a) && !std.f64.is_nan(b) {
+        fail EvalError.Math
+    }
+    result
+}
+
+priv fn dv_eval_cmp_num(op: DvCmpOp, a: f64, b: f64) -> bool {
+    match op {
+        .Eq => a == b
+        .Ne => a != b
+        .Lt => a < b
+        .Le => a <= b
+        .Gt => a > b
+        .Ge => a >= b
+    }
+}
+
+priv fn dv_bit_not(v: f64) -> f64 fails { EvalError } {
+    if !std.f64.is_finite(v) {
+        fail EvalError.Math
+    }
+    let iv = std.f64.trunc(v).to_i64()
+    (iv ^ -1i64).to_f64()
+}
+
+priv fn dv_eval_bin(op: DvBinOp, a: f64, b: f64) -> f64 fails { EvalError } {
+    match op {
+        .Add => dv_finish2(a + b, a, b)?
+        .Sub => dv_finish2(a - b, a, b)?
+        .Mul => dv_finish2(a * b, a, b)?
+        .Div => {
+            if b == 0.0f64 && !std.f64.is_nan(a) {
+                fail EvalError.Math
+            }
+            dv_finish2(a / b, a, b)?
+        }
+        .FloorDiv => {
+            if b == 0.0f64 && !std.f64.is_nan(a) {
+                fail EvalError.Math
+            }
+            if std.f64.is_nan(a) || std.f64.is_nan(b) {
+                return std.f64.NAN
+            }
+            let r = a % b
+            let q0 = (a - r) / b
+            let q1 = if r != 0.0f64 && ((r < 0.0f64) != (b < 0.0f64)) { q0 - 1.0f64 } else { q0 }
+            let out = if q1 == 0.0f64 {
+                std.f64.copysign(0.0f64, a / b)
+            } else {
+                let f = std.f64.floor(q1)
+                if q1 - f > 0.5f64 { f + 1.0f64 } else { f }
+            }
+            dv_finish2(out, a, b)?
+        }
+        .Mod => {
+            if b == 0.0f64 && !std.f64.is_nan(a) {
+                fail EvalError.Math
+            }
+            if std.f64.is_nan(a) || std.f64.is_nan(b) {
+                return std.f64.NAN
+            }
+            let r0 = a % b
+            let out = if r0 != 0.0f64 && ((r0 < 0.0f64) != (b < 0.0f64)) {
+                r0 + b
+            } else if r0 == 0.0f64 {
+                std.f64.copysign(0.0f64, b)
+            } else {
+                r0
+            }
+            dv_finish2(out, a, b)?
+        }
+        .Pow => {
+            if a == 0.0f64 && b < 0.0f64 {
+                fail EvalError.Math
+            }
+            dv_finish2(std.f64.pow(a, b), a, b)?
+        }
+        .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+            if !std.f64.is_finite(a) || !std.f64.is_finite(b) {
+                fail EvalError.Math
+            }
+            let ia = std.f64.trunc(a).to_i64()
+            let ib = std.f64.trunc(b).to_i64()
+            let out: i64 = match op {
+                .BitAnd => ia & ib
+                .BitOr => ia | ib
+                .BitXor => ia ^ ib
+                .Shl => {
+                    if ib < 0i64 {
+                        fail EvalError.Math
+                    }
+                    // Consistent checked policy: any nonnegative shift >= 64 yields 0 (no u32 truncation).
+                    if ib >= 64i64 { 0i64 } else { ia << ib }
+                }
+                .Shr => {
+                    if ib < 0i64 {
+                        fail EvalError.Math
+                    }
+                    // Consistent checked policy: any nonnegative shift >= 64 sign-fills with no u32 truncation.
+                    if ib >= 64i64 {
+                        if ia < 0i64 { -1i64 } else { 0i64 }
+                    } else {
+                        ia >> ib
+                    }
+                }
+                _ => 0i64
+            }
+            out.to_f64()
+        }
+    }
+}
+
+priv fn dv_clamp_value(value: f64, lo: f64, hi: f64) -> f64 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+priv fn dv_powi(x: f64, n: i32) -> f64 {
+    if n == 0i32 {
+        return 1.0f64
+    }
+    let e: u32 = if n < 0i32 { std.i32.unsigned_abs(n) } else { n.to_u32() }
+    let acc: f64 = 1.0f64
+    let base: f64 = x
+    let k: u32 = e
+    while k > 0u32 {
+        if (k & 1u32) != 0u32 {
+            acc = acc * base
+        }
+        let next = k >> 1u32
+        if next > 0u32 {
+            base = base * base
+        }
+        k = next
+    }
+    if n < 0i32 {
+        1.0f64 / acc
+    } else {
+        acc
+    }
+}
+
+priv fn dv_acosh(x: f64) -> f64 {
+    if std.f64.is_nan(x) {
+        return x
+    }
+    if x < 1.0f64 {
+        return std.f64.NAN
+    }
+    if std.f64.is_infinite(x) {
+        return x
+    }
+    if x > 1.0e150f64 {
+        return std.f64.ln(x) + 0.6931471805599453f64
+    }
+    std.f64.ln(x + std.f64.sqrt((x - 1.0f64) * (x + 1.0f64)))
+}
+
+priv fn dv_atanh(x: f64) -> f64 {
+    if std.f64.is_nan(x) {
+        return x
+    }
+    if x > 1.0f64 || x < -1.0f64 {
+        return std.f64.NAN
+    }
+    if x == 1.0f64 {
+        return std.f64.INFINITY
+    }
+    if x == -1.0f64 {
+        return std.f64.NEG_INFINITY
+    }
+    if x == 0.0f64 {
+        return x
+    }
+    0.5f64 * (std.f64.log1p(x) - std.f64.log1p(-x))
+}
+
+priv fn dv_eval_func1(f: DvFunc1, a: f64) -> f64 fails { EvalError } {
+    match f {
+        .Radians => dv_finish1(a * std.f64.PI / 180.0f64, a)?
+        .Degrees => dv_finish1(a * 180.0f64 / std.f64.PI, a)?
+        .Abs => dv_finish1(std.f64.abs(a), a)?
+        .Floor => dv_finish1(std.f64.floor(a), a)?
+        .Ceil => dv_finish1(std.f64.ceil(a), a)?
+        .Trunc => dv_finish1(std.f64.trunc(a), a)?
+        .Round => dv_finish1(std.f64.round(a), a)?
+        .Float => a
+        .Bool => if a != 0.0f64 { 1.0f64 } else { 0.0f64 }
+        .Sin => dv_finish1(std.f64.sin(a), a)?
+        .Cos => dv_finish1(std.f64.cos(a), a)?
+        .Tan => dv_finish1(std.f64.tan(a), a)?
+        .Asin => dv_finish1(std.f64.asin(a), a)?
+        .Acos => dv_finish1(std.f64.acos(a), a)?
+        .Atan => dv_finish1(std.f64.atan(a), a)?
+        .Sinh => dv_finish1(std.f64.sinh(a), a)?
+        .Cosh => dv_finish1(std.f64.cosh(a), a)?
+        .Tanh => dv_finish1(std.f64.tanh(a), a)?
+        .Asinh => dv_finish1(ba_anim.f64_asinh(a), a)?
+        .Acosh => {
+            if a < 1.0f64 {
+                fail EvalError.Math
+            }
+            dv_finish1(dv_acosh(a), a)?
+        }
+        .Atanh => {
+            if !(-1.0f64 < a && a < 1.0f64) && !std.f64.is_nan(a) {
+                fail EvalError.Math
+            }
+            dv_finish1(dv_atanh(a), a)?
+        }
+        .Exp => dv_finish1(std.f64.exp(a), a)?
+        .Exp2 => dv_finish1(std.f64.exp2(a), a)?
+        .Expm1 => dv_finish1(std.f64.expm1(a), a)?
+        .Log => {
+            if a <= 0.0f64 {
+                fail EvalError.Math
+            }
+            dv_finish1(std.f64.ln(a), a)?
+        }
+        .Log2 => {
+            if a <= 0.0f64 {
+                fail EvalError.Math
+            }
+            dv_finish1(std.f64.log2(a), a)?
+        }
+        .Log10 => {
+            if a <= 0.0f64 {
+                fail EvalError.Math
+            }
+            dv_finish1(std.f64.log10(a), a)?
+        }
+        .Log1p => {
+            if a <= -1.0f64 {
+                fail EvalError.Math
+            }
+            dv_finish1(std.f64.log1p(a), a)?
+        }
+        .Sqrt => {
+            if a < 0.0f64 {
+                fail EvalError.Math
+            }
+            dv_finish1(std.f64.sqrt(a), a)?
+        }
+        .Cbrt => dv_finish1(std.f64.cbrt(a), a)?
+        .Clamp01 => dv_clamp_value(a, 0.0f64, 1.0f64)
+        .IsFinite => if std.f64.is_finite(a) { 1.0f64 } else { 0.0f64 }
+        .IsInf => if std.f64.is_infinite(a) { 1.0f64 } else { 0.0f64 }
+        .IsNan => if std.f64.is_nan(a) { 1.0f64 } else { 0.0f64 }
+    }
+}
+
+priv fn dv_eval_func2(f: DvFunc2, a: f64, b: f64) -> f64 fails { EvalError } {
+    match f {
+        .Atan2 => dv_finish2(std.f64.atan2(a, b), a, b)?
+        .LogBase => {
+            if a <= 0.0f64 || b <= 0.0f64 {
+                fail EvalError.Math
+            }
+            let la = std.f64.ln(a)
+            let lb = std.f64.ln(b)
+            if lb == 0.0f64 {
+                fail EvalError.Math
+            }
+            dv_finish2(la / lb, a, b)?
+        }
+        .Pow => {
+            if a == 0.0f64 && b < 0.0f64 {
+                fail EvalError.Math
+            }
+            dv_finish2(std.f64.pow(a, b), a, b)?
+        }
+        .Fmod => {
+            if !std.f64.is_nan(a) && !std.f64.is_nan(b) {
+                if b == 0.0f64 || std.f64.is_infinite(a) {
+                    fail EvalError.Math
+                }
+                if std.f64.is_infinite(b) {
+                    return a
+                }
+            }
+            dv_finish2(a % b, a, b)?
+        }
+        .Remainder => {
+            if !std.f64.is_nan(a) && !std.f64.is_nan(b) && (b == 0.0f64 || std.f64.is_infinite(a)) {
+                fail EvalError.Math
+            }
+            if std.f64.is_nan(a) || std.f64.is_nan(b) {
+                return std.f64.NAN
+            }
+            if std.f64.is_infinite(b) {
+                return a
+            }
+            let ax = std.f64.abs(a)
+            let ay = std.f64.abs(b)
+            let out = if ax == 0.0f64 {
+                std.f64.copysign(0.0f64, a)
+            } else {
+                let twice = ay * 2.0f64
+                let r_abs: f64 = if std.f64.is_finite(twice) {
+                    let r2 = ax % twice
+                    if r2 < ay {
+                        let d = ay - r2
+                        if r2 < d { r2 } else if r2 > d { r2 - ay } else { r2 }
+                    } else {
+                        let d = r2 - ay
+                        let d2 = twice - r2
+                        if d < d2 { d } else if d > d2 { r2 - twice } else { r2 - twice }
+                    }
+                } else {
+                    let r = ax % ay
+                    let d = ay - r
+                    let q0: u64 = if ax >= ay { 1u64 } else { 0u64 }
+                    if r < d {
+                        r
+                    } else if r > d {
+                        r - ay
+                    } else if (q0 & 1u64) == 0u64 {
+                        r
+                    } else {
+                        r - ay
+                    }
+                }
+                if r_abs == 0.0f64 {
+                    std.f64.copysign(0.0f64, a)
+                } else if a < 0.0f64 {
+                    -r_abs
+                } else {
+                    r_abs
+                }
+            }
+            dv_finish2(out, a, b)?
+        }
+        .Copysign => std.f64.copysign(a, b)
+        .RoundN => {
+            if !std.f64.is_finite(b) {
+                fail EvalError.Math
+            }
+            let digits = std.f64.trunc(b).to_i32()
+            let factor = dv_powi(10.0f64, digits)
+            if !std.f64.is_finite(factor) || factor == 0.0f64 {
+                return if digits > 0i32 { a } else { 0.0f64 }
+            }
+            dv_finish2(std.f64.round_ties_even(a * factor) / factor, a, b)?
+        }
+        .ClampMin => dv_clamp_value(a, b, 1.0f64)
+    }
+}
+
+priv fn dv_eval_func3(f: DvFunc3, a: f64, b: f64, c: f64) -> f64 fails { EvalError } {
+    match f {
+        .Lerp => {
+            let r = a * (1.0f64 - c) + b * c
+            if std.f64.is_nan(r) && !std.f64.is_nan(a) && !std.f64.is_nan(b) && !std.f64.is_nan(c) {
+                fail EvalError.Math
+            }
+            r
+        }
+        .Clamp => dv_clamp_value(a, b, c)
+        .Smoothstep => {
+            let denom = b - a
+            if denom == 0.0f64 && !std.f64.is_nan(c - a) {
+                fail EvalError.Math
+            }
+            let t = dv_clamp_value((c - a) / denom, 0.0f64, 1.0f64)
+            let r = t * t * (3.0f64 - 2.0f64 * t)
+            if std.f64.is_nan(r) && !std.f64.is_nan(a) && !std.f64.is_nan(b) && !std.f64.is_nan(c) {
+                fail EvalError.Math
+            }
+            r
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AST & constant folding
+
+@derive(Copy)
+priv enum DvAstNode {
+    Const(f64)
+    Frame
+    Var(u32)
+    SelfSlot(u32)
+    Neg(u32)
+    BitNot(u32)
+    Not(u32)
+    Bin(DvBinOp, u32, u32)
+    Compare {
+        ops_start: u32
+        ops_len: u32
+        vals_start: u32
+        vals_len: u32
+    }
+    And(u32, u32)
+    Or(u32, u32)
+    Cond(u32, u32, u32)
+    Func1(DvFunc1, u32)
+    Func2(DvFunc2, u32, u32)
+    Func3(DvFunc3, u32, u32, u32)
+    Min {
+        start: u32
+        len: u32
+    }
+    Max {
+        start: u32
+        len: u32
+    }
+    Hypot {
+        start: u32
+        len: u32
+    }
+    Seq {
+        start: u32
+        len: u32
+    }
+    Index(u32, u32)
+    Slice {
+        target: u32
+        start: u32
+        stop: u32
+        step: u32
+    }
+    Attr(u32, u8)
+    Sum(u32, u32)
+    Len(u32)
+    NoiseRandom
+    Noise1(ba_anim.driver_noise.NoiseBasis, u32)
+    NoiseTurb {
+        basis: ba_anim.driver_noise.NoiseBasis
+        pos: u32
+        oct: u32
+        hard: u32
+        amp: u32
+        freq: u32
+    }
+    NoiseFractal {
+        basis: ba_anim.driver_noise.NoiseBasis
+        pos: u32
+        h: u32
+        lac: u32
+        oct: u32
+    }
+}
+
+priv struct DvAstArena {
+    nodes: Vec<DvAstNode>
+    children: Vec<u32>
+    cmps: Vec<DvChainCmp>
+}
+
+priv fn DvAstArena.dv_new() -> DvAstArena {
+    DvAstArena {
+        nodes: Vec.new<DvAstNode>()
+        children: Vec.new<u32>()
+        cmps: Vec.new<DvChainCmp>()
+    }
+}
+
+priv fn DvAstArena.dv_push_node(mut a: DvAstArena, node: DvAstNode) -> u32 {
+    let idx = a.nodes.len().to_u32()
+    a.nodes.push(node)
+    idx
+}
+
+priv fn DvAstArena.dv_push_range(mut a: DvAstArena, items: [u32]) -> (u32, u32) {
+    let start = a.children.len().to_u32()
+    let i: u64 = 0u64
+    while i < items.len() {
+        a.children.push(items[i])
+        i += 1u64
+    }
+    (start, items.len().to_u32())
+}
+
+@derive(Copy)
+priv enum DvFoldWork {
+    Visit(u32)
+    Combine(u32)
+}
+
+priv fn dv_fold_node(mut arena: DvAstArena, root: u32) -> u32 {
+    let original = arena.nodes.len()
+    let mapped: Vec<u32> = Vec.filled<u32>(original, 0u32)
+    let work: Vec<DvFoldWork> = Vec.with_capacity<DvFoldWork>(64u64)
+    work.push(DvFoldWork.Visit(root))
+    while work.len() > 0u64 {
+        let task = work.pop() ?? DvFoldWork.Visit(root)
+        match task {
+            .Visit(idx) => {
+                let node = arena.nodes[idx.to_u64()]
+                match node {
+                    .Const(_) => { mapped[idx.to_u64()] = idx }
+                    .Frame => { mapped[idx.to_u64()] = idx }
+                    .Var(_) => { mapped[idx.to_u64()] = idx }
+                    .SelfSlot(_) => { mapped[idx.to_u64()] = idx }
+                    .NoiseRandom => { mapped[idx.to_u64()] = idx }
+                    .Noise1(_, _) => { mapped[idx.to_u64()] = idx }
+                    .NoiseTurb { .. } => { mapped[idx.to_u64()] = idx }
+                    .NoiseFractal { .. } => { mapped[idx.to_u64()] = idx }
+                    .Neg(a) => {
+                        work.push(DvFoldWork.Combine(idx))
+                        work.push(DvFoldWork.Visit(a))
+                    }
+                    .BitNot(a) => {
+                        work.push(DvFoldWork.Combine(idx))
+                        work.push(DvFoldWork.Visit(a))
+                    }
+                    .Not(a) => {
+                        work.push(DvFoldWork.Combine(idx))
+                        work.push(DvFoldWork.Visit(a))
+                    }
+                    .Bin(_, a, b) => {
+                        work.push(DvFoldWork.Combine(idx))
+                        work.push(DvFoldWork.Visit(b))
+                        work.push(DvFoldWork.Visit(a))
+                    }
+                    .Compare { ops_start: _, ops_len: _, vals_start, vals_len } => {
+                        work.push(DvFoldWork.Combine(idx))
+                        let k: u64 = vals_len.to_u64()
+                        while k > 0u64 {
+                            k -= 1u64
+                            let child = arena.children[vals_start.to_u64() + k]
+                            work.push(DvFoldWork.Visit(child))
+                        }
+                    }
+                    .And(a, b) => {
+                        work.push(DvFoldWork.Combine(idx))
+                        work.push(DvFoldWork.Visit(b))
+                        work.push(DvFoldWork.Visit(a))
+                    }
+                    .Or(a, b) => {
+                        work.push(DvFoldWork.Combine(idx))
+                        work.push(DvFoldWork.Visit(b))
+                        work.push(DvFoldWork.Visit(a))
+                    }
+                    .Cond(c, t, e) => {
+                        work.push(DvFoldWork.Combine(idx))
+                        work.push(DvFoldWork.Visit(e))
+                        work.push(DvFoldWork.Visit(t))
+                        work.push(DvFoldWork.Visit(c))
+                    }
+                    .Func1(_, a) => {
+                        work.push(DvFoldWork.Combine(idx))
+                        work.push(DvFoldWork.Visit(a))
+                    }
+                    .Func2(_, a, b) => {
+                        work.push(DvFoldWork.Combine(idx))
+                        work.push(DvFoldWork.Visit(b))
+                        work.push(DvFoldWork.Visit(a))
+                    }
+                    .Func3(_, a, b, c) => {
+                        work.push(DvFoldWork.Combine(idx))
+                        work.push(DvFoldWork.Visit(c))
+                        work.push(DvFoldWork.Visit(b))
+                        work.push(DvFoldWork.Visit(a))
+                    }
+                    .Min { start, len } => {
+                        work.push(DvFoldWork.Combine(idx))
+                        let kk: u64 = len.to_u64()
+                        while kk > 0u64 {
+                            kk -= 1u64
+                            work.push(DvFoldWork.Visit(arena.children[start.to_u64() + kk]))
+                        }
+                    }
+                    .Max { start, len } => {
+                        work.push(DvFoldWork.Combine(idx))
+                        let kk: u64 = len.to_u64()
+                        while kk > 0u64 {
+                            kk -= 1u64
+                            work.push(DvFoldWork.Visit(arena.children[start.to_u64() + kk]))
+                        }
+                    }
+                    .Hypot { start, len } => {
+                        work.push(DvFoldWork.Combine(idx))
+                        let kk: u64 = len.to_u64()
+                        while kk > 0u64 {
+                            kk -= 1u64
+                            work.push(DvFoldWork.Visit(arena.children[start.to_u64() + kk]))
+                        }
+                    }
+                    .Seq { start, len } => {
+                        work.push(DvFoldWork.Combine(idx))
+                        let kk: u64 = len.to_u64()
+                        while kk > 0u64 {
+                            kk -= 1u64
+                            work.push(DvFoldWork.Visit(arena.children[start.to_u64() + kk]))
+                        }
+                    }
+                    .Index(a, b) => {
+                        work.push(DvFoldWork.Combine(idx))
+                        work.push(DvFoldWork.Visit(b))
+                        work.push(DvFoldWork.Visit(a))
+                    }
+                    .Slice { target, start, stop, step } => {
+                        work.push(DvFoldWork.Combine(idx))
+                        if step != DV_NO_NODE { work.push(DvFoldWork.Visit(step)) }
+                        if stop != DV_NO_NODE { work.push(DvFoldWork.Visit(stop)) }
+                        if start != DV_NO_NODE { work.push(DvFoldWork.Visit(start)) }
+                        work.push(DvFoldWork.Visit(target))
+                    }
+                    .Attr(a, _) => {
+                        work.push(DvFoldWork.Combine(idx))
+                        work.push(DvFoldWork.Visit(a))
+                    }
+                    .Sum(a, s) => {
+                        work.push(DvFoldWork.Combine(idx))
+                        if s != DV_NO_NODE { work.push(DvFoldWork.Visit(s)) }
+                        work.push(DvFoldWork.Visit(a))
+                    }
+                    .Len(a) => {
+                        work.push(DvFoldWork.Combine(idx))
+                        work.push(DvFoldWork.Visit(a))
+                    }
+                }
+            }
+            .Combine(idx) => {
+                let node = arena.nodes[idx.to_u64()]
+                match node {
+                    .Const(_) | .Frame | .Var(_) | .SelfSlot(_) | .NoiseRandom => {}
+                    .Noise1(_, _) | .NoiseTurb { .. } | .NoiseFractal { .. } => {}
+                    .Neg(a) => {
+                        let a2 = mapped[a.to_u64()]
+                        let folded: Option<f64> = match arena.nodes[a2.to_u64()] {
+                            .Const(v) => match try dv_finish1(-v, v) {
+                                .Ok(r) => .Some(r)
+                                .Err(_) => .None
+                            }
+                            _ => .None
+                        }
+                        match folded {
+                            .Some(r) => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Const(r)) }
+                            .None => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Neg(a2)) }
+                        }
+                    }
+                    .BitNot(a) => {
+                        let a2 = mapped[a.to_u64()]
+                        let folded: Option<f64> = match arena.nodes[a2.to_u64()] {
+                            .Const(v) => match try dv_bit_not(v) {
+                                .Ok(r) => .Some(r)
+                                .Err(_) => .None
+                            }
+                            _ => .None
+                        }
+                        match folded {
+                            .Some(r) => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Const(r)) }
+                            .None => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.BitNot(a2)) }
+                        }
+                    }
+                    .Not(a) => {
+                        let a2 = mapped[a.to_u64()]
+                        let folded: Option<f64> = match arena.nodes[a2.to_u64()] {
+                            .Const(v) => .Some(if v == 0.0f64 { 1.0f64 } else { 0.0f64 })
+                            _ => .None
+                        }
+                        match folded {
+                            .Some(r) => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Const(r)) }
+                            .None => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Not(a2)) }
+                        }
+                    }
+                    .Bin(op, a, b) => {
+                        let a2 = mapped[a.to_u64()]
+                        let b2 = mapped[b.to_u64()]
+                        let ca: Option<f64> = match arena.nodes[a2.to_u64()] {
+                            .Const(v) => .Some(v)
+                            _ => .None
+                        }
+                        let cb: Option<f64> = match arena.nodes[b2.to_u64()] {
+                            .Const(v) => .Some(v)
+                            _ => .None
+                        }
+                        let folded: Option<f64> = match ca {
+                            .Some(x) => match cb {
+                                .Some(y) => match try dv_eval_bin(op, x, y) {
+                                    .Ok(r) => .Some(r)
+                                    .Err(_) => .None
+                                }
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                        match folded {
+                            .Some(r) => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Const(r)) }
+                            .None => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Bin(op, a2, b2)) }
+                        }
+                    }
+                    .Compare { ops_start, ops_len, vals_start, vals_len } => {
+                        let op_copy: Vec<DvChainCmp> = Vec.with_capacity<DvChainCmp>(ops_len.to_u64())
+                        let oi: u64 = 0u64
+                        while oi < ops_len.to_u64() {
+                            op_copy.push(arena.cmps[ops_start.to_u64() + oi])
+                            oi += 1u64
+                        }
+                        let val_copy: Vec<u32> = Vec.with_capacity<u32>(vals_len.to_u64())
+                        let vi: u64 = 0u64
+                        while vi < vals_len.to_u64() {
+                            let child = arena.children[vals_start.to_u64() + vi]
+                            val_copy.push(mapped[child.to_u64()])
+                            vi += 1u64
+                        }
+                        let new_ops_start = arena.cmps.len().to_u32()
+                        for o in op_copy {
+                            arena.cmps.push(o)
+                        }
+                        let new_ops_len = arena.cmps.len().to_u32() - new_ops_start
+                        let new_vals_start = arena.children.len().to_u32()
+                        for v in val_copy {
+                            arena.children.push(v)
+                        }
+                        let new_vals_len = arena.children.len().to_u32() - new_vals_start
+                        mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Compare {
+                            ops_start: new_ops_start
+                            ops_len: new_ops_len
+                            vals_start: new_vals_start
+                            vals_len: new_vals_len
+                        })
+                    }
+                    .And(a, b) => {
+                        let a2 = mapped[a.to_u64()]
+                        let b2 = mapped[b.to_u64()]
+                        mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.And(a2, b2))
+                    }
+                    .Or(a, b) => {
+                        let a2 = mapped[a.to_u64()]
+                        let b2 = mapped[b.to_u64()]
+                        mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Or(a2, b2))
+                    }
+                    .Cond(c, t, e) => {
+                        let c2 = mapped[c.to_u64()]
+                        let t2 = mapped[t.to_u64()]
+                        let e2 = mapped[e.to_u64()]
+                        match arena.nodes[c2.to_u64()] {
+                            .Const(cv) => { mapped[idx.to_u64()] = if cv != 0.0f64 { t2 } else { e2 } }
+                            _ => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Cond(c2, t2, e2)) }
+                        }
+                    }
+                    .Func1(f, a) => {
+                        let a2 = mapped[a.to_u64()]
+                        let folded: Option<f64> = match arena.nodes[a2.to_u64()] {
+                            .Const(x) => match try dv_eval_func1(f, x) {
+                                .Ok(r) => .Some(r)
+                                .Err(_) => .None
+                            }
+                            _ => .None
+                        }
+                        match folded {
+                            .Some(r) => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Const(r)) }
+                            .None => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Func1(f, a2)) }
+                        }
+                    }
+                    .Func2(f, a, b) => {
+                        let a2 = mapped[a.to_u64()]
+                        let b2 = mapped[b.to_u64()]
+                        let ca: Option<f64> = match arena.nodes[a2.to_u64()] {
+                            .Const(v) => .Some(v)
+                            _ => .None
+                        }
+                        let cb: Option<f64> = match arena.nodes[b2.to_u64()] {
+                            .Const(v) => .Some(v)
+                            _ => .None
+                        }
+                        let folded: Option<f64> = match ca {
+                            .Some(x) => match cb {
+                                .Some(y) => match try dv_eval_func2(f, x, y) {
+                                    .Ok(r) => .Some(r)
+                                    .Err(_) => .None
+                                }
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                        match folded {
+                            .Some(r) => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Const(r)) }
+                            .None => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Func2(f, a2, b2)) }
+                        }
+                    }
+                    .Func3(f, a, b, c) => {
+                        let a2 = mapped[a.to_u64()]
+                        let b2 = mapped[b.to_u64()]
+                        let c2 = mapped[c.to_u64()]
+                        let ca: Option<f64> = match arena.nodes[a2.to_u64()] {
+                            .Const(v) => .Some(v)
+                            _ => .None
+                        }
+                        let cb: Option<f64> = match arena.nodes[b2.to_u64()] {
+                            .Const(v) => .Some(v)
+                            _ => .None
+                        }
+                        let cc: Option<f64> = match arena.nodes[c2.to_u64()] {
+                            .Const(v) => .Some(v)
+                            _ => .None
+                        }
+                        let folded: Option<f64> = match ca {
+                            .Some(x) => match cb {
+                                .Some(y) => match cc {
+                                    .Some(z) => match try dv_eval_func3(f, x, y, z) {
+                                        .Ok(r) => .Some(r)
+                                        .Err(_) => .None
+                                    }
+                                    .None => .None
+                                }
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                        match folded {
+                            .Some(r) => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Const(r)) }
+                            .None => { mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Func3(f, a2, b2, c2)) }
+                        }
+                    }
+                    .Min { start, len } => {
+                        let (s, l) = dv_fold_range_iter(mut arena, start, len, mapped.view_of())
+                        mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Min { start: s, len: l })
+                    }
+                    .Max { start, len } => {
+                        let (s, l) = dv_fold_range_iter(mut arena, start, len, mapped.view_of())
+                        mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Max { start: s, len: l })
+                    }
+                    .Hypot { start, len } => {
+                        let (s, l) = dv_fold_range_iter(mut arena, start, len, mapped.view_of())
+                        mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Hypot { start: s, len: l })
+                    }
+                    .Seq { start, len } => {
+                        let (s, l) = dv_fold_range_iter(mut arena, start, len, mapped.view_of())
+                        mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Seq { start: s, len: l })
+                    }
+                    .Index(a, b) => {
+                        let a2 = mapped[a.to_u64()]
+                        let b2 = mapped[b.to_u64()]
+                        mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Index(a2, b2))
+                    }
+                    .Slice { target, start, stop, step } => {
+                        let t2 = mapped[target.to_u64()]
+                        let s2 = if start != DV_NO_NODE { mapped[start.to_u64()] } else { DV_NO_NODE }
+                        let p2 = if stop != DV_NO_NODE { mapped[stop.to_u64()] } else { DV_NO_NODE }
+                        let st2 = if step != DV_NO_NODE { mapped[step.to_u64()] } else { DV_NO_NODE }
+                        mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Slice { target: t2, start: s2, stop: p2, step: st2 })
+                    }
+                    .Attr(a, i) => {
+                        let a2 = mapped[a.to_u64()]
+                        mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Attr(a2, i))
+                    }
+                    .Sum(a, s) => {
+                        let a2 = mapped[a.to_u64()]
+                        let s2 = if s != DV_NO_NODE { mapped[s.to_u64()] } else { DV_NO_NODE }
+                        mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Sum(a2, s2))
+                    }
+                    .Len(a) => {
+                        let a2 = mapped[a.to_u64()]
+                        mapped[idx.to_u64()] = arena.dv_push_node(DvAstNode.Len(a2))
+                    }
+                }
+            }
+        }
+    }
+    mapped[root.to_u64()]
+}
+
+priv fn dv_fold_range_iter(
+    mut arena: DvAstArena,
+    start: u32,
+    len: u32,
+    mapped: [u32],
+) -> (u32, u32) {
+    let folded_items: Vec<u32> = Vec.with_capacity<u32>(len.to_u64())
+    let i: u64 = 0u64
+    while i < len.to_u64() {
+        let child = arena.children[start.to_u64() + i]
+        folded_items.push(mapped[child.to_u64()])
+        i += 1u64
+    }
+    let new_start = arena.children.len().to_u32()
+    for item in folded_items {
+        arena.children.push(item)
+    }
+    (new_start, len)
+}
+// ---------------------------------------------------------------------------
+// Bytecode emitter
+
+priv struct DvCmpFrame {
+    ops_start: u64
+    ops_len: u64
+    vals_start: u64
+    base_depth: u64
+    next_i: u64
+    fail_jumps: Vec<u64>
+}
+
+priv struct DvCompiler {
+    ops: Vec<DvOp>
+    consts: Vec<f64>
+    scalar_only: bool
+    depth: u64
+    max_depth: u64
+    cmp_frames: Vec<DvCmpFrame>
+}
+
+priv fn DvCompiler.dv_push_depth(mut c: DvCompiler, n: u64) {
+    c.depth = c.depth + n
+    if c.depth > c.max_depth {
+        c.max_depth = c.depth
+    }
+}
+
+priv fn DvCompiler.dv_emit(mut c: DvCompiler, op: DvOp) -> u64 {
+    let idx = c.ops.len()
+    c.ops.push(op)
+    idx
+}
+
+priv fn DvCompiler.dv_patch_jump(mut c: DvCompiler, at: u64, target: u64) {
+    let t = target.to_u32()
+    let old = c.ops[at]
+    let patched = match old {
+        .Jump(_) => DvOp.Jump(t)
+        .JumpIfFalsePop(_) => DvOp.JumpIfFalsePop(t)
+        .JumpIfFalseKeep(_) => DvOp.JumpIfFalseKeep(t)
+        .JumpIfTrueKeep(_) => DvOp.JumpIfTrueKeep(t)
+        _ => old
+    }
+    c.ops[at] = patched
+}
+
+priv fn DvCompiler.dv_emit_const(mut c: DvCompiler, v: f64) {
+    let bits = std.f64.to_bits(v)
+    if bits == std.f64.to_bits(0.0f64) {
+        let _ = c.dv_emit(DvOp.ConstZero)
+    } else if bits == std.f64.to_bits(1.0f64) {
+        let _ = c.dv_emit(DvOp.ConstOne)
+    } else {
+        let found: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < c.consts.len() {
+            if std.f64.to_bits(c.consts[i]) == bits {
+                found = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        let idx = match found {
+            .Some(j) => j
+            .None => {
+                let j = c.consts.len()
+                c.consts.push(v)
+                j
+            }
+        }
+        let _ = c.dv_emit(DvOp.Const(idx.to_u32()))
+    }
+    c.dv_push_depth(1u64)
+}
+
+priv fn DvCompiler.dv_emit_cmp_op(mut c: DvCompiler, op: DvChainCmp) {
+    match op {
+        .Ord(cop) => {
+            let _ = c.dv_emit(DvOp.Cmp(cop))
+        }
+        .In => {
+            c.scalar_only = false
+            let _ = c.dv_emit(DvOp.In(false))
+        }
+        .NotIn => {
+            c.scalar_only = false
+            let _ = c.dv_emit(DvOp.In(true))
+        }
+    }
+    c.depth = c.depth - 1u64
+}
+
+@derive(Copy)
+priv enum DvEmitTask {
+    Node(u32)
+    EmitUnary(DvOp)
+    EmitBin(DvBinOp)
+    EmitFunc2(DvFunc2)
+    EmitFunc3(DvFunc3)
+    EmitMin(u32)
+    EmitMax(u32)
+    EmitHypot(u32)
+    EmitSeq(u32)
+    EmitCmpChain(DvChainCmp)
+    EmitIndex
+    EmitSlice(u8, u64)
+    EmitAttr(u8)
+    EmitSum(bool)
+    EmitLen
+    EmitNoise1(ba_anim.driver_noise.NoiseBasis)
+    EmitNoiseTurb(ba_anim.driver_noise.NoiseBasis)
+    EmitNoiseFractal(ba_anim.driver_noise.NoiseBasis)
+    AndStep(u32)
+    OrStep(u32)
+    CondCondStep(u32, u32)
+    CondElseStep(u64, u32)
+    PatchJump(u64)
+    CmpAdvance(u32)
+    CmpAfter(u32, u32)
+}
+
+priv fn DvCompiler.dv_emit_expr(mut c: DvCompiler, arena: DvAstArena, idx: u32) {
+    let work: Vec<DvEmitTask> = Vec.with_capacity<DvEmitTask>(64u64)
+    work.push(DvEmitTask.Node(idx))
+    while work.len() > 0u64 {
+        let task = work.pop() ?? DvEmitTask.Node(idx)
+        match task {
+            .Node(nidx) => {
+                let node = arena.nodes[nidx.to_u64()]
+                match node {
+                    .Const(v) => c.dv_emit_const(v)
+                    .Frame => {
+                        let _ = c.dv_emit(DvOp.LoadFrame)
+                        c.dv_push_depth(1u64)
+                    }
+                    .Var(i) => {
+                        let _ = c.dv_emit(DvOp.LoadVar(i))
+                        c.dv_push_depth(1u64)
+                    }
+                    .SelfSlot(i) => {
+                        let _ = c.dv_emit(DvOp.LoadSelf(i))
+                        c.dv_push_depth(1u64)
+                    }
+                    .Neg(a) => {
+                        work.push(DvEmitTask.EmitUnary(DvOp.Neg))
+                        work.push(DvEmitTask.Node(a))
+                    }
+                    .BitNot(a) => {
+                        work.push(DvEmitTask.EmitUnary(DvOp.BitNot))
+                        work.push(DvEmitTask.Node(a))
+                    }
+                    .Not(a) => {
+                        work.push(DvEmitTask.EmitUnary(DvOp.Not))
+                        work.push(DvEmitTask.Node(a))
+                    }
+                    .Bin(op, a, b) => {
+                        work.push(DvEmitTask.EmitBin(op))
+                        work.push(DvEmitTask.Node(b))
+                        work.push(DvEmitTask.Node(a))
+                    }
+                    .Compare { ops_start, ops_len, vals_start, vals_len } => {
+                        let os = ops_start.to_u64()
+                        let ol = ops_len.to_u64()
+                        let vs = vals_start.to_u64()
+                        if ol == 1u64 {
+                            work.push(DvEmitTask.EmitCmpChain(arena.cmps[os]))
+                            work.push(DvEmitTask.Node(arena.children[vs + 1u64]))
+                            work.push(DvEmitTask.Node(arena.children[vs]))
+                        } else {
+                            let fidx = c.cmp_frames.len().to_u32()
+                            c.cmp_frames.push(DvCmpFrame {
+                                ops_start: os
+                                ops_len: ol
+                                vals_start: vs
+                                base_depth: c.depth
+                                next_i: 0u64
+                                fail_jumps: Vec.with_capacity<u64>(ol - 1u64)
+                            })
+                            work.push(DvEmitTask.CmpAdvance(fidx))
+                            work.push(DvEmitTask.Node(arena.children[vs]))
+                        }
+                    }
+                    .And(a, b) => {
+                        work.push(DvEmitTask.AndStep(b))
+                        work.push(DvEmitTask.Node(a))
+                    }
+                    .Or(a, b) => {
+                        work.push(DvEmitTask.OrStep(b))
+                        work.push(DvEmitTask.Node(a))
+                    }
+                    .Cond(cond, then_e, else_e) => {
+                        work.push(DvEmitTask.CondCondStep(then_e, else_e))
+                        work.push(DvEmitTask.Node(cond))
+                    }
+                    .Func1(f, a) => {
+                        work.push(DvEmitTask.EmitUnary(DvOp.Func1(f)))
+                        work.push(DvEmitTask.Node(a))
+                    }
+                    .Func2(f, a, b) => {
+                        work.push(DvEmitTask.EmitFunc2(f))
+                        work.push(DvEmitTask.Node(b))
+                        work.push(DvEmitTask.Node(a))
+                    }
+                    .Func3(f, a, b, d) => {
+                        work.push(DvEmitTask.EmitFunc3(f))
+                        work.push(DvEmitTask.Node(d))
+                        work.push(DvEmitTask.Node(b))
+                        work.push(DvEmitTask.Node(a))
+                    }
+                    .Min { start, len } => {
+                        work.push(DvEmitTask.EmitMin(len))
+                        let s = start.to_u64()
+                        let n = len.to_u64()
+                        let i = n
+                        while i > 0u64 {
+                            i -= 1u64
+                            work.push(DvEmitTask.Node(arena.children[s + i]))
+                        }
+                    }
+                    .Max { start, len } => {
+                        work.push(DvEmitTask.EmitMax(len))
+                        let s = start.to_u64()
+                        let n = len.to_u64()
+                        let i = n
+                        while i > 0u64 {
+                            i -= 1u64
+                            work.push(DvEmitTask.Node(arena.children[s + i]))
+                        }
+                    }
+                    .Hypot { start, len } => {
+                        work.push(DvEmitTask.EmitHypot(len))
+                        let s = start.to_u64()
+                        let n = len.to_u64()
+                        let i = n
+                        while i > 0u64 {
+                            i -= 1u64
+                            work.push(DvEmitTask.Node(arena.children[s + i]))
+                        }
+                    }
+                    .Seq { start, len } => {
+                        c.scalar_only = false
+                        work.push(DvEmitTask.EmitSeq(len))
+                        let s = start.to_u64()
+                        let n = len.to_u64()
+                        let i = n
+                        while i > 0u64 {
+                            i -= 1u64
+                            work.push(DvEmitTask.Node(arena.children[s + i]))
+                        }
+                    }
+                    .Index(target, sub) => {
+                        c.scalar_only = false
+                        work.push(DvEmitTask.EmitIndex)
+                        work.push(DvEmitTask.Node(sub))
+                        work.push(DvEmitTask.Node(target))
+                    }
+                    .Slice { target, start, stop, step } => {
+                        c.scalar_only = false
+                        let mask: u8 = 0u8
+                        let extra: u64 = 0u64
+                        if start != DV_NO_NODE {
+                            mask = mask | 1u8
+                            extra += 1u64
+                        }
+                        if stop != DV_NO_NODE {
+                            mask = mask | 2u8
+                            extra += 1u64
+                        }
+                        if step != DV_NO_NODE {
+                            mask = mask | 4u8
+                            extra += 1u64
+                        }
+                        work.push(DvEmitTask.EmitSlice(mask, extra))
+                        if step != DV_NO_NODE { work.push(DvEmitTask.Node(step)) }
+                        if stop != DV_NO_NODE { work.push(DvEmitTask.Node(stop)) }
+                        if start != DV_NO_NODE { work.push(DvEmitTask.Node(start)) }
+                        work.push(DvEmitTask.Node(target))
+                    }
+                    .Attr(target, a) => {
+                        c.scalar_only = false
+                        work.push(DvEmitTask.EmitAttr(a))
+                        work.push(DvEmitTask.Node(target))
+                    }
+                    .Sum(seq, start) => {
+                        c.scalar_only = false
+                        let has_start = start != DV_NO_NODE
+                        work.push(DvEmitTask.EmitSum(has_start))
+                        if has_start { work.push(DvEmitTask.Node(start)) }
+                        work.push(DvEmitTask.Node(seq))
+                    }
+                    .Len(seq) => {
+                        c.scalar_only = false
+                        work.push(DvEmitTask.EmitLen)
+                        work.push(DvEmitTask.Node(seq))
+                    }
+                    .NoiseRandom => {
+                        let _ = c.dv_emit(DvOp.NoiseRandom)
+                        c.dv_push_depth(1u64)
+                    }
+                    .Noise1(basis, pos) => {
+                        c.scalar_only = false
+                        work.push(DvEmitTask.EmitNoise1(basis))
+                        work.push(DvEmitTask.Node(pos))
+                    }
+                    .NoiseTurb { basis, pos, oct, hard, amp, freq } => {
+                        c.scalar_only = false
+                        work.push(DvEmitTask.EmitNoiseTurb(basis))
+                        work.push(DvEmitTask.Node(freq))
+                        work.push(DvEmitTask.Node(amp))
+                        work.push(DvEmitTask.Node(hard))
+                        work.push(DvEmitTask.Node(oct))
+                        work.push(DvEmitTask.Node(pos))
+                    }
+                    .NoiseFractal { basis, pos, h, lac, oct } => {
+                        c.scalar_only = false
+                        work.push(DvEmitTask.EmitNoiseFractal(basis))
+                        work.push(DvEmitTask.Node(oct))
+                        work.push(DvEmitTask.Node(lac))
+                        work.push(DvEmitTask.Node(h))
+                        work.push(DvEmitTask.Node(pos))
+                    }
+                }
+            }
+            .EmitUnary(op) => {
+                let _ = c.dv_emit(op)
+            }
+            .EmitBin(op) => {
+                let _ = c.dv_emit(DvOp.Bin(op))
+                c.depth = c.depth - 1u64
+            }
+            .EmitFunc2(f) => {
+                let _ = c.dv_emit(DvOp.Func2(f))
+                c.depth = c.depth - 1u64
+            }
+            .EmitFunc3(f) => {
+                let _ = c.dv_emit(DvOp.Func3(f))
+                c.depth = c.depth - 2u64
+            }
+            .EmitMin(len) => {
+                let _ = c.dv_emit(DvOp.Min(len))
+                let n = len.to_u64()
+                if n > 1u64 {
+                    c.depth = c.depth - (n - 1u64)
+                }
+            }
+            .EmitMax(len) => {
+                let _ = c.dv_emit(DvOp.Max(len))
+                let n = len.to_u64()
+                if n > 1u64 {
+                    c.depth = c.depth - (n - 1u64)
+                }
+            }
+            .EmitHypot(len) => {
+                let _ = c.dv_emit(DvOp.Hypot(len))
+                let n = len.to_u64()
+                if n > 1u64 {
+                    c.depth = c.depth - (n - 1u64)
+                }
+            }
+            .EmitSeq(len) => {
+                let _ = c.dv_emit(DvOp.BuildSeq(len))
+                let n = len.to_u64()
+                if n == 0u64 {
+                    c.dv_push_depth(1u64)
+                } else if n > 1u64 {
+                    c.depth = c.depth - (n - 1u64)
+                }
+            }
+            .EmitCmpChain(op) => {
+                c.dv_emit_cmp_op(op)
+            }
+            .EmitIndex => {
+                let _ = c.dv_emit(DvOp.Index)
+                c.depth = c.depth - 1u64
+            }
+            .EmitSlice(mask, extra) => {
+                let _ = c.dv_emit(DvOp.Slice(mask))
+                c.depth = c.depth - extra
+            }
+            .EmitAttr(a) => {
+                let _ = c.dv_emit(DvOp.Attr(a))
+            }
+            .EmitSum(has_start) => {
+                let _ = c.dv_emit(DvOp.Sum(has_start))
+                if has_start {
+                    c.depth = c.depth - 1u64
+                }
+            }
+            .EmitLen => {
+                let _ = c.dv_emit(DvOp.Len)
+            }
+            .EmitNoise1(basis) => {
+                let _ = c.dv_emit(DvOp.Noise1(basis))
+            }
+            .EmitNoiseTurb(basis) => {
+                let _ = c.dv_emit(DvOp.NoiseTurb(basis))
+                c.depth = c.depth - 4u64
+            }
+            .EmitNoiseFractal(basis) => {
+                let _ = c.dv_emit(DvOp.NoiseFractal(basis))
+                c.depth = c.depth - 3u64
+            }
+            .AndStep(b) => {
+                let j = c.dv_emit(DvOp.JumpIfFalseKeep(0u32))
+                c.depth = c.depth - 1u64
+                work.push(DvEmitTask.PatchJump(j))
+                work.push(DvEmitTask.Node(b))
+            }
+            .OrStep(b) => {
+                let j = c.dv_emit(DvOp.JumpIfTrueKeep(0u32))
+                c.depth = c.depth - 1u64
+                work.push(DvEmitTask.PatchJump(j))
+                work.push(DvEmitTask.Node(b))
+            }
+            .CondCondStep(then_e, else_e) => {
+                let j_else = c.dv_emit(DvOp.JumpIfFalsePop(0u32))
+                c.depth = c.depth - 1u64
+                work.push(DvEmitTask.CondElseStep(j_else, else_e))
+                work.push(DvEmitTask.Node(then_e))
+            }
+            .CondElseStep(j_else, else_e) => {
+                let j_end = c.dv_emit(DvOp.Jump(0u32))
+                c.depth = c.depth - 1u64
+                let else_pc = c.ops.len()
+                c.dv_patch_jump(j_else, else_pc)
+                work.push(DvEmitTask.PatchJump(j_end))
+                work.push(DvEmitTask.Node(else_e))
+            }
+            .PatchJump(j) => {
+                let end = c.ops.len()
+                c.dv_patch_jump(j, end)
+            }
+            .CmpAdvance(fidx) => {
+                let fi = fidx.to_u64()
+                let i = c.cmp_frames[fi].next_i
+                let ol = c.cmp_frames[fi].ops_len
+                if i >= ol {
+                    let base_depth = c.cmp_frames[fi].base_depth
+                    let j_end = c.dv_emit(DvOp.Jump(0u32))
+                    let fail_pc = c.ops.len()
+                    let nf = c.cmp_frames[fi].fail_jumps.len()
+                    let k: u64 = 0u64
+                    while k < nf {
+                        let j = c.cmp_frames[fi].fail_jumps[k]
+                        c.dv_patch_jump(j, fail_pc)
+                        k += 1u64
+                    }
+                    let _ = c.dv_emit(DvOp.Pop)
+                    let _ = c.dv_emit(DvOp.ConstZero)
+                    let end_pc = c.ops.len()
+                    c.dv_patch_jump(j_end, end_pc)
+                    c.depth = base_depth + 1u64
+                    c.cmp_frames.truncate(fi)
+                } else {
+                    let vs = c.cmp_frames[fi].vals_start
+                    c.cmp_frames[fi].next_i = i + 1u64
+                    let child = arena.children[vs + i + 1u64]
+                    work.push(DvEmitTask.CmpAfter(fidx, i.to_u32()))
+                    work.push(DvEmitTask.Node(child))
+                }
+            }
+            .CmpAfter(fidx, i) => {
+                let fi = fidx.to_u64()
+                let os = c.cmp_frames[fi].ops_start
+                let ol = c.cmp_frames[fi].ops_len
+                let iu = i.to_u64()
+                let op = arena.cmps[os + iu]
+                if iu + 1u64 == ol {
+                    c.dv_emit_cmp_op(op)
+                } else {
+                    let _ = c.dv_emit(DvOp.Tuck)
+                    c.dv_push_depth(1u64)
+                    c.dv_emit_cmp_op(op)
+                    let j = c.dv_emit(DvOp.JumpIfFalsePop(0u32))
+                    c.depth = c.depth - 1u64
+                    c.cmp_frames[fi].fail_jumps.push(j)
+                }
+                work.push(DvEmitTask.CmpAdvance(fidx))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+
+priv enum DvToken {
+    Eof
+    Number(f64)
+    Str(str)
+    Ident(str)
+    Plus
+    Minus
+    Star
+    StarStar
+    Slash
+    SlashSlash
+    Percent
+    Tilde
+    Amp
+    Pipe
+    Caret
+    Shl
+    Shr
+    Comma
+    Dot
+    Colon
+    Semi
+    Assign
+    LParen
+    RParen
+    LBracket
+    RBracket
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+    Not
+    In
+    If
+    Else
+}
+
+priv fn dv_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+priv fn dv_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn dv_is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn dv_is_alnum(b: u8) -> bool {
+    dv_is_alpha(b) || dv_is_digit(b)
+}
+
+priv fn dv_digit_value(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_u32()
+    } else if b >= 97u8 && b <= 122u8 {
+        (b - 97u8).to_u32() + 10u32
+    } else if b >= 65u8 && b <= 90u8 {
+        (b - 65u8).to_u32() + 10u32
+    } else {
+        0u32
+    }
+}
+
+priv fn dv_is_digit_radix(b: u8, radix: u32) -> bool {
+    if !(dv_is_digit(b) || dv_is_alpha(b)) {
+        return false
+    }
+    dv_digit_value(b) < radix
+}
+
+priv struct DvLexer {
+    src: str
+    pos: u64
+}
+
+priv fn DvLexer.dv_peek(l: DvLexer, offset: u64) -> Option<u8> {
+    let idx = l.pos + offset
+    if idx < l.src.len() {
+        .Some(l.src.byte(idx))
+    } else {
+        .None
+    }
+}
+
+priv fn DvLexer.dv_next_token(mut l: DvLexer) -> DvToken fails { CompileError } {
+    let scanning = true
+    while scanning {
+        let skipping = true
+        while skipping {
+            match l.dv_peek(0u64) {
+                .Some(b) => {
+                    if dv_is_space(b) {
+                        l.pos += 1u64
+                    } else {
+                        skipping = false
+                    }
+                }
+                .None => {
+                    skipping = false
+                }
+            }
+        }
+        match l.dv_peek(0u64) {
+            .Some(h) => {
+                if h == 35u8 {
+                    let in_comment = true
+                    while in_comment {
+                        match l.dv_peek(0u64) {
+                            .Some(c) => {
+                                if c != 10u8 {
+                                    l.pos += 1u64
+                                } else {
+                                    in_comment = false
+                                }
+                            }
+                            .None => {
+                                in_comment = false
+                            }
+                        }
+                    }
+                } else {
+                    scanning = false
+                }
+            }
+            .None => {
+                scanning = false
+            }
+        }
+    }
+    let byte: u8 = match l.dv_peek(0u64) {
+        .Some(b) => b
+        .None => return DvToken.Eof
+    }
+    if dv_is_digit(byte) {
+        return l.dv_lex_number()?
+    }
+    if byte == 46u8 {
+        match l.dv_peek(1u64) {
+            .Some(b) => {
+                if dv_is_digit(b) {
+                    return l.dv_lex_number()?
+                }
+            }
+            .None => {}
+        }
+    }
+    if byte == 34u8 || byte == 39u8 {
+        return l.dv_lex_string(byte)?
+    }
+    match l.dv_peek(1u64) {
+        .Some(next) => {
+            let two: Option<DvToken> = .None
+            if byte == 42u8 && next == 42u8 {
+                two = .Some(DvToken.StarStar)
+            } else if byte == 47u8 && next == 47u8 {
+                two = .Some(DvToken.SlashSlash)
+            } else if byte == 60u8 && next == 60u8 {
+                two = .Some(DvToken.Shl)
+            } else if byte == 62u8 && next == 62u8 {
+                two = .Some(DvToken.Shr)
+            } else if byte == 61u8 && next == 61u8 {
+                two = .Some(DvToken.Eq)
+            } else if byte == 33u8 && next == 61u8 {
+                two = .Some(DvToken.Ne)
+            } else if byte == 60u8 && next == 61u8 {
+                two = .Some(DvToken.Le)
+            } else if byte == 62u8 && next == 61u8 {
+                two = .Some(DvToken.Ge)
+            }
+            match two {
+                .Some(tok) => {
+                    l.pos += 2u64
+                    return tok
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if byte == 43u8 { l.pos += 1u64; return DvToken.Plus }
+    if byte == 45u8 { l.pos += 1u64; return DvToken.Minus }
+    if byte == 42u8 { l.pos += 1u64; return DvToken.Star }
+    if byte == 47u8 { l.pos += 1u64; return DvToken.Slash }
+    if byte == 37u8 { l.pos += 1u64; return DvToken.Percent }
+    if byte == 126u8 { l.pos += 1u64; return DvToken.Tilde }
+    if byte == 38u8 { l.pos += 1u64; return DvToken.Amp }
+    if byte == 124u8 { l.pos += 1u64; return DvToken.Pipe }
+    if byte == 94u8 { l.pos += 1u64; return DvToken.Caret }
+    if byte == 44u8 { l.pos += 1u64; return DvToken.Comma }
+    if byte == 46u8 { l.pos += 1u64; return DvToken.Dot }
+    if byte == 58u8 { l.pos += 1u64; return DvToken.Colon }
+    if byte == 59u8 { l.pos += 1u64; return DvToken.Semi }
+    if byte == 61u8 { l.pos += 1u64; return DvToken.Assign }
+    if byte == 40u8 { l.pos += 1u64; return DvToken.LParen }
+    if byte == 41u8 { l.pos += 1u64; return DvToken.RParen }
+    if byte == 91u8 { l.pos += 1u64; return DvToken.LBracket }
+    if byte == 93u8 { l.pos += 1u64; return DvToken.RBracket }
+    if byte == 60u8 { l.pos += 1u64; return DvToken.Lt }
+    if byte == 62u8 { l.pos += 1u64; return DvToken.Gt }
+    if dv_is_alpha(byte) || byte == 95u8 {
+        let start = l.pos
+        let in_ident = true
+        while in_ident {
+            match l.dv_peek(0u64) {
+                .Some(b) => {
+                    if dv_is_alnum(b) || b == 95u8 {
+                        l.pos += 1u64
+                    } else {
+                        in_ident = false
+                    }
+                }
+                .None => {
+                    in_ident = false
+                }
+            }
+        }
+        let text = l.src[start..l.pos].clone()
+        if text == "and" { return DvToken.And }
+        if text == "or" { return DvToken.Or }
+        if text == "not" { return DvToken.Not }
+        if text == "in" { return DvToken.In }
+        if text == "if" { return DvToken.If }
+        if text == "else" { return DvToken.Else }
+        return DvToken.Ident(text)
+    }
+    fail CompileError.Syntax("invalid character")
+}
+
+priv fn DvLexer.dv_lex_number(mut l: DvLexer) -> DvToken fails { CompileError } {
+    match l.dv_peek(0u64) {
+        .Some(b0) => {
+            if b0 == 48u8 {
+                match l.dv_peek(1u64) {
+                    .Some(prefix) => {
+                        let radix: Option<u32> = if prefix == 120u8 || prefix == 88u8 {
+                            .Some(16u32)
+                        } else if prefix == 111u8 || prefix == 79u8 {
+                            .Some(8u32)
+                        } else if prefix == 98u8 || prefix == 66u8 {
+                            .Some(2u32)
+                        } else {
+                            .None
+                        }
+                        match radix {
+                            .Some(r) => {
+                                l.pos += 2u64
+                                let digits: str = ""
+                                let collecting = true
+                                while collecting {
+                                    match l.dv_peek(0u64) {
+                                        .Some(d) => {
+                                            if d == 95u8 {
+                                                l.pos += 1u64
+                                            } else if dv_is_digit_radix(d, r) {
+                                                digits.push_scalar(d.to_u32())
+                                                l.pos += 1u64
+                                            } else {
+                                                collecting = false
+                                            }
+                                        }
+                                        .None => {
+                                            collecting = false
+                                        }
+                                    }
+                                }
+                                if digits.len() == 0u64 {
+                                    fail CompileError.Syntax("invalid integer literal")
+                                }
+                                let acc: u64 = 0u64
+                                let overflow = false
+                                let i: u64 = 0u64
+                                while i < digits.len() {
+                                    let d = dv_digit_value(digits.byte(i)).to_u64()
+                                    let mul = try std.u64.checked_mul(acc, r.to_u64())
+                                    match mul {
+                                        .Ok(m) => {
+                                            let add = try std.u64.checked_add(m, d)
+                                            match add {
+                                                .Ok(v) => { acc = v }
+                                                .Err(_) => { overflow = true }
+                                            }
+                                        }
+                                        .Err(_) => { overflow = true }
+                                    }
+                                    i += 1u64
+                                }
+                                let val = if overflow { std.f64.INFINITY } else { acc.to_f64() }
+                                return DvToken.Number(val)
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let start = l.pos
+    let is_float = false
+    let in_digits = true
+    while in_digits {
+        match l.dv_peek(0u64) {
+            .Some(b) => {
+                if dv_is_digit(b) || b == 95u8 {
+                    l.pos += 1u64
+                } else {
+                    in_digits = false
+                }
+            }
+            .None => {
+                in_digits = false
+            }
+        }
+    }
+    match l.dv_peek(0u64) {
+        .Some(b) => {
+            if b == 46u8 {
+                is_float = true
+                l.pos += 1u64
+                let in_frac = true
+                while in_frac {
+                    match l.dv_peek(0u64) {
+                        .Some(fb) => {
+                            if dv_is_digit(fb) || fb == 95u8 {
+                                l.pos += 1u64
+                            } else {
+                                in_frac = false
+                            }
+                        }
+                        .None => {
+                            in_frac = false
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    match l.dv_peek(0u64) {
+        .Some(eb) => {
+            if eb == 101u8 || eb == 69u8 {
+                is_float = true
+                l.pos += 1u64
+                match l.dv_peek(0u64) {
+                    .Some(sb) => {
+                        if sb == 43u8 || sb == 45u8 {
+                            l.pos += 1u64
+                        }
+                    }
+                    .None => {}
+                }
+                let mut_ok = false
+                match l.dv_peek(0u64) {
+                    .Some(db) => {
+                        if dv_is_digit(db) {
+                            mut_ok = true
+                        }
+                    }
+                    .None => {}
+                }
+                if !mut_ok {
+                    fail CompileError.Syntax("invalid number exponent")
+                }
+                let in_exp = true
+                while in_exp {
+                    match l.dv_peek(0u64) {
+                        .Some(eb2) => {
+                            if dv_is_digit(eb2) || eb2 == 95u8 {
+                                l.pos += 1u64
+                            } else {
+                                in_exp = false
+                            }
+                        }
+                        .None => {
+                            in_exp = false
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let raw: str = l.src[start..l.pos].clone()
+    let cleaned = std.text.replace(raw, "_", "")
+    if !is_float && cleaned.len() > 0u64 && cleaned.byte(0u64) == 48u8 {
+        let j: u64 = 0u64
+        while j < cleaned.len() {
+            if cleaned.byte(j) != 48u8 {
+                fail CompileError.Syntax("octal literals are not supported")
+            }
+            j += 1u64
+        }
+    }
+    let value = std.num.parse_f64(cleaned) ?? std.f64.INFINITY
+    DvToken.Number(value)
+}
+
+priv fn DvLexer.dv_lex_string(mut l: DvLexer, quote: u8) -> DvToken fails { CompileError } {
+    l.pos += 1u64
+    let out: Vec<u8> = Vec.new<u8>()
+    while l.pos < l.src.len() {
+        let b = l.src.byte(l.pos)
+        l.pos += 1u64
+        if b == quote {
+            let s: str = try { std.text.from_utf8_slice(out.view_of())? } catch {
+                std.Malformed { .. } => fail CompileError.Syntax("invalid UTF-8 in string literal")
+            }
+            return DvToken.Str(s)
+        }
+        if b == 92u8 {
+            if l.pos >= l.src.len() {
+                fail CompileError.Syntax("unterminated string")
+            }
+            let esc = l.src.byte(l.pos)
+            l.pos += 1u64
+            if esc == 110u8 {
+                out.push_byte(10u8)
+            } else if esc == 114u8 {
+                out.push_byte(13u8)
+            } else if esc == 116u8 {
+                out.push_byte(9u8)
+            } else if esc == 92u8 {
+                out.push_byte(92u8)
+            } else if esc == 39u8 {
+                out.push_byte(39u8)
+            } else if esc == 34u8 {
+                out.push_byte(34u8)
+            } else {
+                out.push_byte(92u8)
+                out.push_byte(esc)
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail CompileError.Syntax("unterminated string")
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+
+priv enum DvCallArg {
+    Pos(u32)
+    PosStr
+    Kw(str, u32)
+    KwStr(str, str)
+}
+
+priv struct DvParser {
+    lexer: DvLexer
+    token: DvToken
+    names: Vec<str>
+    allow_self: bool
+    self_paths: Vec<str>
+}
+
+priv fn DvParser.dv_new(expression: str, names: [str], allow_self: bool) -> DvParser fails { CompileError } {
+    let lex = DvLexer { src: expression.clone(), pos: 0u64 }
+    let token = lex.dv_next_token()?
+    let names_vec: Vec<str> = Vec.with_capacity<str>(names.len())
+    for name in names {
+        names_vec.push(name.clone())
+    }
+    DvParser {
+        lexer: lex
+        token: token
+        names: names_vec
+        allow_self: allow_self
+        self_paths: Vec.new<str>()
+    }
+}
+
+priv fn DvParser.dv_advance(mut p: DvParser) -> () fails { CompileError } {
+    let next = p.lexer.dv_next_token()?
+    p.token = next
+}
+
+priv fn DvParser.dv_intern_self_path(mut p: DvParser, path: str) -> u32 {
+    let i: u64 = 0u64
+    while i < p.self_paths.len() {
+        if p.self_paths[i] == path {
+            return i.to_u32()
+        }
+        i += 1u64
+    }
+    let idx = p.self_paths.len().to_u32()
+    p.self_paths.push(path.clone())
+    idx
+}
+
+priv fn DvParser.dv_self_vec_ast(mut p: DvParser, mut arena: DvAstArena, path: str, len: u64) -> u32 {
+    let items: Vec<u32> = Vec.with_capacity<u32>(len)
+    let i: u64 = 0u64
+    while i < len {
+        let pth = path.clone()
+        pth.push("[")
+        pth.push_u64(i)
+        pth.push("]")
+        let slot = p.dv_intern_self_path(pth)
+        items.push(arena.dv_push_node(DvAstNode.SelfSlot(slot)))
+        i += 1u64
+    }
+    let (start, count) = arena.dv_push_range(items.view_of())
+    arena.dv_push_node(DvAstNode.Seq { start: start, len: count })
+}
+
+priv fn DvParser.dv_parse_expr(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let body = p.dv_parse_or(mut arena)?
+    if p.token is .If {
+        p.dv_advance()?
+        let cond = p.dv_parse_or(mut arena)?
+        if !(p.token is .Else) {
+            fail CompileError.Syntax("expected else")
+        }
+        p.dv_advance()?
+        let else_e = p.dv_parse_expr(mut arena)?
+        return arena.dv_push_node(DvAstNode.Cond(cond, body, else_e))
+    }
+    body
+}
+
+priv fn DvParser.dv_parse_or(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let result = p.dv_parse_and(mut arena)?
+    while p.token is .Or {
+        p.dv_advance()?
+        let right = p.dv_parse_and(mut arena)?
+        result = arena.dv_push_node(DvAstNode.Or(result, right))
+    }
+    result
+}
+
+priv fn DvParser.dv_parse_and(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let result = p.dv_parse_not(mut arena)?
+    while p.token is .And {
+        p.dv_advance()?
+        let right = p.dv_parse_not(mut arena)?
+        result = arena.dv_push_node(DvAstNode.And(result, right))
+    }
+    result
+}
+
+priv fn DvParser.dv_parse_not(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    if p.token is .Not {
+        p.dv_advance()?
+        let inner = p.dv_parse_not(mut arena)?
+        return arena.dv_push_node(DvAstNode.Not(inner))
+    }
+    p.dv_parse_cmp(mut arena)?
+}
+
+priv fn DvParser.dv_next_cmp_op(mut p: DvParser) -> Option<DvChainCmp> fails { CompileError } {
+    let tok = p.token.clone()
+    let op: Option<DvChainCmp> = match tok {
+        .Eq => .Some(DvChainCmp.Ord(DvCmpOp.Eq))
+        .Ne => .Some(DvChainCmp.Ord(DvCmpOp.Ne))
+        .Lt => .Some(DvChainCmp.Ord(DvCmpOp.Lt))
+        .Le => .Some(DvChainCmp.Ord(DvCmpOp.Le))
+        .Gt => .Some(DvChainCmp.Ord(DvCmpOp.Gt))
+        .Ge => .Some(DvChainCmp.Ord(DvCmpOp.Ge))
+        .In => .Some(DvChainCmp.In)
+        .Not => {
+            p.dv_advance()?
+            if p.token is .In {
+                p.dv_advance()?
+                return .Some(DvChainCmp.NotIn)
+            }
+            fail CompileError.Syntax("expected 'in' after 'not'")
+        }
+        _ => .None
+    }
+    match op {
+        .Some(_) => {
+            p.dv_advance()?
+        }
+        .None => {}
+    }
+    op
+}
+
+priv fn DvParser.dv_parse_cmp(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let first = p.dv_parse_bitor(mut arena)?
+    let op0 = match p.dv_next_cmp_op()? {
+        .Some(o) => o
+        .None => return first
+    }
+    let ops_local: Vec<DvChainCmp> = Vec.with_capacity<DvChainCmp>(2u64)
+    ops_local.push(op0)
+    let right0 = p.dv_parse_bitor(mut arena)?
+    let vals_local: Vec<u32> = Vec.with_capacity<u32>(2u64)
+    vals_local.push(first)
+    vals_local.push(right0)
+    let gathering = true
+    while gathering {
+        match p.dv_next_cmp_op()? {
+            .Some(o) => {
+                ops_local.push(o)
+                let right = p.dv_parse_bitor(mut arena)?
+                vals_local.push(right)
+            }
+            .None => {
+                gathering = false
+            }
+        }
+    }
+    let ops_start = arena.cmps.len().to_u32()
+    for o in ops_local {
+        arena.cmps.push(o)
+    }
+    let vals_start = arena.children.len().to_u32()
+    for v in vals_local {
+        arena.children.push(v)
+    }
+    let ops_len = arena.cmps.len().to_u32() - ops_start
+    let vals_len = arena.children.len().to_u32() - vals_start
+    arena.dv_push_node(DvAstNode.Compare {
+        ops_start: ops_start
+        ops_len: ops_len
+        vals_start: vals_start
+        vals_len: vals_len
+    })
+}
+
+priv fn DvParser.dv_parse_bitor(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let result = p.dv_parse_bitxor(mut arena)?
+    while p.token is .Pipe {
+        p.dv_advance()?
+        let right = p.dv_parse_bitxor(mut arena)?
+        result = arena.dv_push_node(DvAstNode.Bin(DvBinOp.BitOr, result, right))
+    }
+    result
+}
+
+priv fn DvParser.dv_parse_bitxor(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let result = p.dv_parse_bitand(mut arena)?
+    while p.token is .Caret {
+        p.dv_advance()?
+        let right = p.dv_parse_bitand(mut arena)?
+        result = arena.dv_push_node(DvAstNode.Bin(DvBinOp.BitXor, result, right))
+    }
+    result
+}
+
+priv fn DvParser.dv_parse_bitand(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let result = p.dv_parse_shift(mut arena)?
+    while p.token is .Amp {
+        p.dv_advance()?
+        let right = p.dv_parse_shift(mut arena)?
+        result = arena.dv_push_node(DvAstNode.Bin(DvBinOp.BitAnd, result, right))
+    }
+    result
+}
+
+priv fn DvParser.dv_parse_shift(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let result = p.dv_parse_add(mut arena)?
+    let looping = true
+    while looping {
+        let op: Option<DvBinOp> = if p.token is .Shl {
+            .Some(DvBinOp.Shl)
+        } else if p.token is .Shr {
+            .Some(DvBinOp.Shr)
+        } else {
+            .None
+        }
+        match op {
+            .Some(bo) => {
+                p.dv_advance()?
+                let right = p.dv_parse_add(mut arena)?
+                result = arena.dv_push_node(DvAstNode.Bin(bo, result, right))
+            }
+            .None => {
+                looping = false
+            }
+        }
+    }
+    result
+}
+
+priv fn DvParser.dv_parse_add(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let result = p.dv_parse_mul(mut arena)?
+    let looping = true
+    while looping {
+        let op: Option<DvBinOp> = if p.token is .Plus {
+            .Some(DvBinOp.Add)
+        } else if p.token is .Minus {
+            .Some(DvBinOp.Sub)
+        } else {
+            .None
+        }
+        match op {
+            .Some(bo) => {
+                p.dv_advance()?
+                let right = p.dv_parse_mul(mut arena)?
+                result = arena.dv_push_node(DvAstNode.Bin(bo, result, right))
+            }
+            .None => {
+                looping = false
+            }
+        }
+    }
+    result
+}
+
+priv fn DvParser.dv_parse_mul(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let result = p.dv_parse_unary(mut arena)?
+    let looping = true
+    while looping {
+        let op: Option<DvBinOp> = if p.token is .Star {
+            .Some(DvBinOp.Mul)
+        } else if p.token is .Slash {
+            .Some(DvBinOp.Div)
+        } else if p.token is .SlashSlash {
+            .Some(DvBinOp.FloorDiv)
+        } else if p.token is .Percent {
+            .Some(DvBinOp.Mod)
+        } else {
+            .None
+        }
+        match op {
+            .Some(bo) => {
+                p.dv_advance()?
+                let right = p.dv_parse_unary(mut arena)?
+                result = arena.dv_push_node(DvAstNode.Bin(bo, result, right))
+            }
+            .None => {
+                looping = false
+            }
+        }
+    }
+    result
+}
+
+priv fn DvParser.dv_parse_unary(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    if p.token is .Plus {
+        p.dv_advance()?
+        return p.dv_parse_unary(mut arena)?
+    }
+    if p.token is .Minus {
+        p.dv_advance()?
+        let inner = p.dv_parse_unary(mut arena)?
+        return arena.dv_push_node(DvAstNode.Neg(inner))
+    }
+    if p.token is .Tilde {
+        p.dv_advance()?
+        let inner = p.dv_parse_unary(mut arena)?
+        return arena.dv_push_node(DvAstNode.BitNot(inner))
+    }
+    p.dv_parse_power(mut arena)?
+}
+
+priv fn DvParser.dv_parse_power(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let base = p.dv_parse_postfix(mut arena)?
+    if p.token is .StarStar {
+        p.dv_advance()?
+        let exp = p.dv_parse_unary(mut arena)?
+        return arena.dv_push_node(DvAstNode.Bin(DvBinOp.Pow, base, exp))
+    }
+    base
+}
+
+priv fn DvParser.dv_parse_postfix(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let current = p.dv_parse_atom(mut arena)?
+    let looping = true
+    while looping {
+        if p.token is .LBracket {
+            p.dv_advance()?
+            current = p.dv_parse_subscript(mut arena, current)?
+        } else if p.token is .Dot {
+            p.dv_advance()?
+            let tok = p.token.clone()
+            match tok {
+                .Ident(attr) => {
+                    p.dv_advance()?
+                    match dv_swizzle_index(attr) {
+                        .Some(idx) => {
+                            current = arena.dv_push_node(DvAstNode.Attr(current, idx))
+                        }
+                        .None => {
+                            fail CompileError.RequiresPython("unsupported attribute '.${attr}'")
+                        }
+                    }
+                }
+                _ => {
+                    fail CompileError.Syntax("expected attribute name")
+                }
+            }
+        } else {
+            looping = false
+        }
+    }
+    current
+}
+
+priv fn DvParser.dv_parse_subscript(mut p: DvParser, mut arena: DvAstArena, target: u32) -> u32 fails { CompileError } {
+    let start: u32 = DV_NO_NODE
+    let is_slice = false
+    if p.token is .Colon {
+        is_slice = true
+    } else {
+        start = p.dv_parse_expr(mut arena)?
+        if p.token is .Colon {
+            is_slice = true
+        }
+    }
+    if !is_slice {
+        if !(p.token is .RBracket) {
+            fail CompileError.Syntax("expected ']'")
+        }
+        p.dv_advance()?
+        return arena.dv_push_node(DvAstNode.Index(target, start))
+    }
+    p.dv_advance()?
+    let stop: u32 = DV_NO_NODE
+    if !(p.token is .Colon) {
+        if !(p.token is .RBracket) {
+            stop = p.dv_parse_expr(mut arena)?
+        }
+    }
+    let step: u32 = DV_NO_NODE
+    if p.token is .Colon {
+        p.dv_advance()?
+        if !(p.token is .RBracket) {
+            step = p.dv_parse_expr(mut arena)?
+        }
+    }
+    if !(p.token is .RBracket) {
+        fail CompileError.Syntax("expected ']'")
+    }
+    p.dv_advance()?
+    arena.dv_push_node(DvAstNode.Slice { target: target, start: start, stop: stop, step: step })
+}
+
+priv fn DvParser.dv_parse_self_access(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let path: str = ""
+    let looping = true
+    while looping {
+        if p.token is .Dot {
+            p.dv_advance()?
+            let tok = p.token.clone()
+            match tok {
+                .Ident(member) => {
+                    p.dv_advance()?
+                    if p.token is .LParen {
+                        fail CompileError.RequiresPython("method call 'self.${member}()' requires Python")
+                    }
+                    if path.len() > 0u64 {
+                        path.push(".")
+                    }
+                    path.push(member)
+                }
+                _ => {
+                    fail CompileError.Syntax("expected attribute after 'self.'")
+                }
+            }
+        } else if p.token is .LBracket {
+            p.dv_advance()?
+            let tok = p.token.clone()
+            match tok {
+                .Str(key) => {
+                    p.dv_advance()?
+                    if !(p.token is .RBracket) {
+                        fail CompileError.Syntax("expected ']'")
+                    }
+                    p.dv_advance()?
+                    let escaped = key.replace("\\", "\\\\").replace("\"", "\\\"")
+                    path.push("[\"")
+                    path.push(escaped)
+                    path.push("\"]")
+                }
+                .Number(n) => {
+                    if std.f64.fract(n) == 0.0f64 && n >= 0.0f64 {
+                        let saved_pos = p.lexer.pos
+                        let saved_tok = p.token.clone()
+                        p.dv_advance()?
+                        if p.token is .RBracket {
+                            p.dv_advance()?
+                            path.push("[")
+                            path.push_i64(n.to_i64())
+                            path.push("]")
+                        } else {
+                            p.lexer.pos = saved_pos
+                            p.token = saved_tok
+                            match dv_known_vec_len(path) {
+                                .Some(len) => {
+                                    let seq = p.dv_self_vec_ast(mut arena, path, len)
+                                    return p.dv_parse_subscript(mut arena, seq)?
+                                }
+                                .None => {
+                                    fail CompileError.Syntax("dynamic subscript on non-vector self property")
+                                }
+                            }
+                        }
+                    } else {
+                        match dv_known_vec_len(path) {
+                            .Some(len) => {
+                                let seq = p.dv_self_vec_ast(mut arena, path, len)
+                                return p.dv_parse_subscript(mut arena, seq)?
+                            }
+                            .None => {
+                                fail CompileError.Syntax("dynamic subscript on non-vector self property")
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    match dv_known_vec_len(path) {
+                        .Some(len) => {
+                            let seq = p.dv_self_vec_ast(mut arena, path, len)
+                            return p.dv_parse_subscript(mut arena, seq)?
+                        }
+                        .None => {
+                            fail CompileError.Syntax("dynamic subscript on non-vector self property")
+                        }
+                    }
+                }
+            }
+        } else {
+            looping = false
+        }
+    }
+    if path.len() == 0u64 {
+        fail CompileError.RequiresPython("bare 'self' reference requires Python")
+    }
+    match dv_known_vec_len(path) {
+        .Some(len) => p.dv_self_vec_ast(mut arena, path, len)
+        .None => {
+            let slot = p.dv_intern_self_path(path)
+            arena.dv_push_node(DvAstNode.SelfSlot(slot))
+        }
+    }
+}
+
+priv fn DvParser.dv_parse_atom(mut p: DvParser, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let tok = p.token.clone()
+    match tok {
+        .Number(v) => {
+            p.dv_advance()?
+            arena.dv_push_node(DvAstNode.Const(v))
+        }
+        .LParen => {
+            p.dv_advance()?
+            if p.token is .RParen {
+                p.dv_advance()?
+                return arena.dv_push_node(DvAstNode.Seq { start: arena.children.len().to_u32(), len: 0u32 })
+            }
+            let first = p.dv_parse_expr(mut arena)?
+            if p.token is .Comma {
+                let items: Vec<u32> = Vec.new<u32>()
+                items.push(first)
+                let more = true
+                while more {
+                    if p.token is .Comma {
+                        p.dv_advance()?
+                        if p.token is .RParen {
+                            more = false
+                        } else {
+                            items.push(p.dv_parse_expr(mut arena)?)
+                        }
+                    } else {
+                        more = false
+                    }
+                }
+                if !(p.token is .RParen) {
+                    fail CompileError.Syntax("expected closing parenthesis")
+                }
+                p.dv_advance()?
+                let (start, len) = arena.dv_push_range(items.view_of())
+                return arena.dv_push_node(DvAstNode.Seq { start: start, len: len })
+            }
+            if !(p.token is .RParen) {
+                fail CompileError.Syntax("expected closing parenthesis")
+            }
+            p.dv_advance()?
+            first
+        }
+        .LBracket => {
+            p.dv_advance()?
+            let items: Vec<u32> = Vec.new<u32>()
+            if !(p.token is .RBracket) {
+                let more = true
+                while more {
+                    items.push(p.dv_parse_expr(mut arena)?)
+                    if p.token is .Comma {
+                        p.dv_advance()?
+                        if p.token is .RBracket {
+                            more = false
+                        }
+                    } else {
+                        more = false
+                    }
+                }
+            }
+            if !(p.token is .RBracket) {
+                fail CompileError.Syntax("expected ']'")
+            }
+            p.dv_advance()?
+            let (start, len) = arena.dv_push_range(items.view_of())
+            arena.dv_push_node(DvAstNode.Seq { start: start, len: len })
+        }
+        .Ident(name) => {
+            let found: Option<u64> = .None
+            let ni: u64 = p.names.len()
+            let scan: u64 = ni
+            while scan > 0u64 {
+                scan -= 1u64
+                if p.names[scan] == name {
+                    found = .Some(scan)
+                    break
+                }
+            }
+            match found {
+                .Some(index) => {
+                    p.dv_advance()?
+                    if index == 0u64 {
+                        return arena.dv_push_node(DvAstNode.Frame)
+                    }
+                    return arena.dv_push_node(DvAstNode.Var((index - 1u64).to_u32()))
+                }
+                .None => {}
+            }
+            if name == "self" && p.allow_self {
+                p.dv_advance()?
+                return p.dv_parse_self_access(mut arena)?
+            }
+            if dv_is_python_only_ident(name) {
+                fail CompileError.RequiresPython("'${name}' requires the Python runtime")
+            }
+            if name == "math" {
+                p.dv_advance()?
+                if !(p.token is .Dot) {
+                    fail CompileError.RequiresPython("bare 'math' module reference")
+                }
+                p.dv_advance()?
+                let mtok = p.token.clone()
+                match mtok {
+                    .Ident(member) => {
+                        match dv_math_const(member) {
+                            .Some(c) => {
+                                p.dv_advance()?
+                                return arena.dv_push_node(DvAstNode.Const(c))
+                            }
+                            .None => {}
+                        }
+                        let args = p.dv_parse_call_args(mut arena)?
+                        return dv_make_builtin(member, args, mut arena)?
+                    }
+                    _ => {
+                        fail CompileError.Syntax("expected member after 'math.'")
+                    }
+                }
+            }
+            if name == "noise" {
+                p.dv_advance()?
+                if !(p.token is .Dot) {
+                    fail CompileError.RequiresPython("bare 'noise' module reference")
+                }
+                p.dv_advance()?
+                let ntok = p.token.clone()
+                match ntok {
+                    .Ident(member) => {
+                        let args = p.dv_parse_call_args(mut arena)?
+                        return dv_make_noise_call(member, args, mut arena)?
+                    }
+                    _ => {
+                        fail CompileError.Syntax("expected member after 'noise.'")
+                    }
+                }
+            }
+            match dv_builtin_const(name) {
+                .Some(c) => {
+                    p.dv_advance()?
+                    return arena.dv_push_node(DvAstNode.Const(c))
+                }
+                .None => {}
+            }
+            let args = p.dv_parse_call_args(mut arena)?
+            dv_make_builtin(name, args, mut arena)?
+        }
+        .Semi => {
+            fail CompileError.RequiresPython("multi-statement Python expressions are not supported")
+        }
+        _ => {
+            fail CompileError.Syntax("expected expression")
+        }
+    }
+}
+
+priv fn DvParser.dv_parse_call_args(mut p: DvParser, mut arena: DvAstArena) -> Vec<DvCallArg> fails { CompileError } {
+    p.dv_advance()?
+    if !(p.token is .LParen) {
+        fail CompileError.Syntax("expected function arguments")
+    }
+    p.dv_advance()?
+    let args: Vec<DvCallArg> = Vec.new<DvCallArg>()
+    if p.token is .RParen {
+        p.dv_advance()?
+        return args
+    }
+    let done = false
+    while !done {
+        let tok = p.token.clone()
+        match tok {
+            .Ident(kw) => {
+                let saved_pos = p.lexer.pos
+                let saved_tok = p.token.clone()
+                p.dv_advance()?
+                if p.token is .Assign {
+                    p.dv_advance()?
+                    let after_kw = p.token.clone()
+                    match after_kw {
+                        .Str(s) => {
+                            p.dv_advance()?
+                            args.push(DvCallArg.KwStr(kw, s))
+                        }
+                        _ => {
+                            let e = p.dv_parse_expr(mut arena)?
+                            args.push(DvCallArg.Kw(kw, e))
+                        }
+                    }
+                } else {
+                    p.lexer.pos = saved_pos
+                    p.token = saved_tok
+                    let e = p.dv_parse_expr(mut arena)?
+                    args.push(DvCallArg.Pos(e))
+                }
+            }
+            .Str(_) => {
+                p.dv_advance()?
+                args.push(DvCallArg.PosStr)
+            }
+            _ => {
+                let e = p.dv_parse_expr(mut arena)?
+                args.push(DvCallArg.Pos(e))
+            }
+        }
+        let sep = p.token.clone()
+        match sep {
+            .Comma => {
+                p.dv_advance()?
+                if p.token is .RParen {
+                    p.dv_advance()?
+                    done = true
+                }
+            }
+            .RParen => {
+                p.dv_advance()?
+                done = true
+            }
+            _ => {
+                fail CompileError.Syntax("invalid function argument list")
+            }
+        }
+    }
+    args
+}
+
+priv fn dv_is_python_only_ident(name: str) -> bool {
+    if name == "bpy" || name == "import" || name == "from" || name == "__import__" || name == "lambda" {
+        return true
+    }
+    if name == "eval" || name == "exec" || name == "compile" || name == "open" || name == "getattr" {
+        return true
+    }
+    if name == "setattr" || name == "delattr" || name == "hasattr" || name == "globals" || name == "locals" {
+        return true
+    }
+    if name == "vars" || name == "def" || name == "class" || name == "depsgraph" {
+        return true
+    }
+    if name == "os" || name == "sys" || name == "mathutils" {
+        return true
+    }
+    false
+}
+
+priv fn dv_swizzle_index(name: str) -> Option<u8> {
+    if name == "x" || name == "r" {
+        return .Some(0u8)
+    }
+    if name == "y" || name == "g" {
+        return .Some(1u8)
+    }
+    if name == "z" || name == "b" {
+        return .Some(2u8)
+    }
+    if name == "w" || name == "a" {
+        return .Some(3u8)
+    }
+    .None
+}
+
+priv fn dv_known_vec_len(path: str) -> Option<u64> {
+    let n = path.len()
+    let start: u64 = 0u64
+    let scan: u64 = n
+    while scan > 0u64 {
+        scan -= 1u64
+        if path.byte(scan) == 46u8 {
+            start = scan + 1u64
+            break
+        }
+    }
+    let tail = path[start..n]
+    if tail == "location" || tail == "rotation_euler" || tail == "scale" || tail == "delta_location" {
+        return .Some(3u64)
+    }
+    if tail == "delta_rotation_euler" || tail == "delta_scale" || tail == "gravity" {
+        return .Some(3u64)
+    }
+    if tail == "rotation_quaternion" || tail == "rotation_axis_angle" || tail == "delta_rotation_quaternion" {
+        return .Some(4u64)
+    }
+    if tail == "color" || tail == "diffuse_color" {
+        return .Some(4u64)
+    }
+    .None
+}
+
+priv fn dv_math_const(name: str) -> Option<f64> {
+    match name {
+        "pi" => .Some(std.f64.PI)
+        "e" => .Some(std.f64.E)
+        "tau" => .Some(std.f64.TAU)
+        "inf" => .Some(std.f64.INFINITY)
+        "nan" => .Some(std.f64.NAN)
+        _ => .None
+    }
+}
+
+priv fn dv_builtin_const(name: str) -> Option<f64> {
+    if name == "True" {
+        return .Some(1.0f64)
+    }
+    if name == "False" {
+        return .Some(0.0f64)
+    }
+    dv_math_const(name)
+}
+
+priv fn dv_make_noise_call(name: str, args: Vec<DvCallArg>, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let pos_args: Vec<u32> = Vec.new<u32>()
+    let basis: ba_anim.driver_noise.NoiseBasis = ba_anim.driver_noise.NoiseBasis.default()
+    let amp: Option<u32> = .None
+    let freq: Option<u32> = .None
+    for arg in args {
+        match arg {
+            .Pos(e) => pos_args.push(e)
+            .KwStr(k, v) => {
+                if k == "noise_basis" {
+                    match ba_anim.driver_noise.NoiseBasis.parse(v) {
+                        .Some(b) => {
+                            basis = b
+                        }
+                        .None => {
+                            fail CompileError.Syntax("unsupported noise_basis '${v}'")
+                        }
+                    }
+                } else {
+                    fail CompileError.Syntax("invalid argument to noise.${name}")
+                }
+            }
+            .Kw(k, e) => {
+                if k == "amplitude_scale" {
+                    amp = .Some(e)
+                } else if k == "frequency_scale" {
+                    freq = .Some(e)
+                } else {
+                    fail CompileError.Syntax("invalid argument to noise.${name}")
+                }
+            }
+            .PosStr => {
+                fail CompileError.Syntax("invalid argument to noise.${name}")
+            }
+        }
+    }
+    let count = pos_args.len()
+    if name == "random" && count == 0u64 {
+        return arena.dv_push_node(DvAstNode.NoiseRandom)
+    }
+    if name == "noise" && count == 1u64 {
+        return arena.dv_push_node(DvAstNode.Noise1(basis, pos_args[0]))
+    }
+    if name == "turbulence" && count == 3u64 {
+        let amp_node = match amp {
+            .Some(a) => a
+            .None => arena.dv_push_node(DvAstNode.Const(0.5f64))
+        }
+        let freq_node = match freq {
+            .Some(f) => f
+            .None => arena.dv_push_node(DvAstNode.Const(2.0f64))
+        }
+        return arena.dv_push_node(DvAstNode.NoiseTurb {
+            basis: basis
+            pos: pos_args[0]
+            oct: pos_args[1]
+            hard: pos_args[2]
+            amp: amp_node
+            freq: freq_node
+        })
+    }
+    if name == "fractal" && count == 4u64 {
+        return arena.dv_push_node(DvAstNode.NoiseFractal {
+            basis: basis
+            pos: pos_args[0]
+            h: pos_args[1]
+            lac: pos_args[2]
+            oct: pos_args[3]
+        })
+    }
+    fail CompileError.Syntax("unknown noise function or wrong argument count: noise.${name}")
+}
+
+priv fn dv_make_builtin(name: str, raw_args: Vec<DvCallArg>, mut arena: DvAstArena) -> u32 fails { CompileError } {
+    let args: Vec<u32> = Vec.with_capacity<u32>(raw_args.len())
+    for arg in raw_args {
+        match arg {
+            .Pos(e) => args.push(e)
+            _ => {
+                fail CompileError.Syntax("unexpected keyword or string argument to '${name}'")
+            }
+        }
+    }
+    let count = args.len()
+    if count > std.u32.MAX_U64 {
+        fail CompileError.Syntax("too many function arguments")
+    }
+    if name == "min" && count > 0u64 {
+        let (start, len) = arena.dv_push_range(args.view_of())
+        return arena.dv_push_node(DvAstNode.Min { start: start, len: len })
+    }
+    if name == "max" && count > 0u64 {
+        let (start, len) = arena.dv_push_range(args.view_of())
+        return arena.dv_push_node(DvAstNode.Max { start: start, len: len })
+    }
+    if name == "hypot" && count > 0u64 {
+        let (start, len) = arena.dv_push_range(args.view_of())
+        return arena.dv_push_node(DvAstNode.Hypot { start: start, len: len })
+    }
+    if (name == "sum" || name == "fsum") && count == 1u64 {
+        return arena.dv_push_node(DvAstNode.Sum(args[0], DV_NO_NODE))
+    }
+    if name == "sum" && count == 2u64 {
+        return arena.dv_push_node(DvAstNode.Sum(args[0], args[1]))
+    }
+    if name == "len" && count == 1u64 {
+        return arena.dv_push_node(DvAstNode.Len(args[0]))
+    }
+    if count == 1u64 {
+        let f: Option<DvFunc1> = match name {
+            "radians" => .Some(DvFunc1.Radians)
+            "degrees" => .Some(DvFunc1.Degrees)
+            "abs" => .Some(DvFunc1.Abs)
+            "fabs" => .Some(DvFunc1.Abs)
+            "floor" => .Some(DvFunc1.Floor)
+            "ceil" => .Some(DvFunc1.Ceil)
+            "trunc" => .Some(DvFunc1.Trunc)
+            "int" => .Some(DvFunc1.Trunc)
+            "round" => .Some(DvFunc1.Round)
+            "float" => .Some(DvFunc1.Float)
+            "bool" => .Some(DvFunc1.Bool)
+            "sin" => .Some(DvFunc1.Sin)
+            "cos" => .Some(DvFunc1.Cos)
+            "tan" => .Some(DvFunc1.Tan)
+            "asin" => .Some(DvFunc1.Asin)
+            "acos" => .Some(DvFunc1.Acos)
+            "atan" => .Some(DvFunc1.Atan)
+            "sinh" => .Some(DvFunc1.Sinh)
+            "cosh" => .Some(DvFunc1.Cosh)
+            "tanh" => .Some(DvFunc1.Tanh)
+            "asinh" => .Some(DvFunc1.Asinh)
+            "acosh" => .Some(DvFunc1.Acosh)
+            "atanh" => .Some(DvFunc1.Atanh)
+            "exp" => .Some(DvFunc1.Exp)
+            "exp2" => .Some(DvFunc1.Exp2)
+            "expm1" => .Some(DvFunc1.Expm1)
+            "log" => .Some(DvFunc1.Log)
+            "log2" => .Some(DvFunc1.Log2)
+            "log10" => .Some(DvFunc1.Log10)
+            "log1p" => .Some(DvFunc1.Log1p)
+            "sqrt" => .Some(DvFunc1.Sqrt)
+            "cbrt" => .Some(DvFunc1.Cbrt)
+            "clamp" => .Some(DvFunc1.Clamp01)
+            "isfinite" => .Some(DvFunc1.IsFinite)
+            "isinf" => .Some(DvFunc1.IsInf)
+            "isnan" => .Some(DvFunc1.IsNan)
+            _ => .None
+        }
+        match f {
+            .Some(func) => {
+                return arena.dv_push_node(DvAstNode.Func1(func, args[0]))
+            }
+            .None => {}
+        }
+    } else if count == 2u64 {
+        let f: Option<DvFunc2> = match name {
+            "atan2" => .Some(DvFunc2.Atan2)
+            "log" => .Some(DvFunc2.LogBase)
+            "pow" => .Some(DvFunc2.Pow)
+            "fmod" => .Some(DvFunc2.Fmod)
+            "remainder" => .Some(DvFunc2.Remainder)
+            "copysign" => .Some(DvFunc2.Copysign)
+            "round" => .Some(DvFunc2.RoundN)
+            "clamp" => .Some(DvFunc2.ClampMin)
+            _ => .None
+        }
+        match f {
+            .Some(func) => {
+                return arena.dv_push_node(DvAstNode.Func2(func, args[0], args[1]))
+            }
+            .None => {}
+        }
+    } else if count == 3u64 {
+        let f: Option<DvFunc3> = match name {
+            "lerp" => .Some(DvFunc3.Lerp)
+            "clamp" => .Some(DvFunc3.Clamp)
+            "smoothstep" => .Some(DvFunc3.Smoothstep)
+            _ => .None
+        }
+        match f {
+            .Some(func) => {
+                return arena.dv_push_node(DvAstNode.Func3(func, args[0], args[1], args[2]))
+            }
+            .None => {}
+        }
+    }
+    fail CompileError.Syntax("unknown function or wrong argument count")
+}
+
+// ---------------------------------------------------------------------------
+// Evaluator
+
+priv enum DvVal {
+    Num(f64)
+    Seq(Vec<f64>)
+}
+
+priv fn dv_f64_partial_cmp(a: f64, b: f64) -> Option<Ordering> {
+    if a < b {
+        .Some(.Less)
+    } else if a > b {
+        .Some(.Greater)
+    } else if a == b {
+        .Some(.Equal)
+    } else {
+        .None
+    }
+}
+
+priv fn dv_seq_cmp(cop: DvCmpOp, xs: Vec<f64>, ys: Vec<f64>) -> bool {
+    let result: Option<Ordering> = .None
+    let decided = false
+    let n = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+    let i: u64 = 0u64
+    while i < n && !decided {
+        let a = xs[i]
+        let b = ys[i]
+        match dv_f64_partial_cmp(a, b) {
+            .Some(ord) => match ord {
+                .Equal => {
+                }
+                _ => {
+                    result = .Some(ord)
+                    decided = true
+                }
+            }
+            .None => {
+                decided = true
+            }
+        }
+        i += 1u64
+    }
+    if !decided {
+        if xs.len() < ys.len() {
+            result = .Some(.Less)
+        } else if xs.len() > ys.len() {
+            result = .Some(.Greater)
+        } else {
+            result = .Some(.Equal)
+        }
+    }
+    let is_eq = match result {
+        .Some(.Equal) => true
+        _ => false
+    }
+    let is_lt = match result {
+        .Some(.Less) => true
+        _ => false
+    }
+    let is_gt = match result {
+        .Some(.Greater) => true
+        _ => false
+    }
+    match cop {
+        .Eq => is_eq
+        .Ne => !is_eq
+        .Lt => is_lt
+        .Le => is_lt || is_eq
+        .Gt => is_gt
+        .Ge => is_gt || is_eq
+    }
+}
+
+priv fn dv_spop(mut stack: Vec<f64>) -> f64 fails { EvalError } {
+    let v: f64 = try { stack.pop()? } catch { _ => fail EvalError.Limit }
+    v
+}
+
+priv fn dv_vpop(mut stack: Vec<DvVal>) -> DvVal fails { EvalError } {
+    let v: DvVal = try { stack.pop()? } catch { _ => fail EvalError.Limit }
+    v
+}
+
+priv fn dv_vnum(v: DvVal) -> f64 fails { EvalError } {
+    match v {
+        .Num(x) => x
+        .Seq(_) => fail EvalError.Type
+    }
+}
+
+priv fn dv_vseq(move v: DvVal) -> Vec<f64> fails { EvalError } {
+    match move v {
+        .Seq(s) => s
+        .Num(_) => fail EvalError.Type
+    }
+}
+
+priv fn dv_vpop_num(mut stack: Vec<DvVal>) -> f64 fails { EvalError } {
+    let item = dv_vpop(mut stack)?
+    dv_vnum(item)?
+}
+
+priv fn dv_vpop_seq(mut stack: Vec<DvVal>) -> Vec<f64> fails { EvalError } {
+    let item = dv_vpop(mut stack)?
+    dv_vseq(move item)?
+}
+
+priv fn dv_vpop_vec3(mut stack: Vec<DvVal>) -> [f32; 3] fails { EvalError } {
+    let s = dv_vpop_seq(mut stack)?
+    if s.len() != 3u64 {
+        fail EvalError.Type
+    }
+    [s[0].to_f32(), s[1].to_f32(), s[2].to_f32()]
+}
+
+priv fn dv_vtruthy(v: DvVal) -> bool {
+    match v {
+        .Num(x) => x != 0.0f64
+        .Seq(s) => s.len() != 0u64
+    }
+}
+
+priv fn dv_vis_seq(v: DvVal) -> bool {
+    match v {
+        .Seq(_) => true
+        .Num(_) => false
+    }
+}
+
+priv fn dv_eval_scalar(
+    e: CompiledExpr,
+    frame: f64,
+    vars: [f64],
+    self_vals: [f64],
+    mut rng: u64,
+) -> f64 fails { EvalError } {
+    let stack: Vec<f64> = Vec.with_capacity<f64>(e.max_stack)
+    let ops = e.ops.view_of()
+    let consts = e.consts.view_of()
+    let pc = 0u64
+    while pc < ops.len() {
+        let op = ops[pc]
+        pc += 1u64
+        match op {
+            .Const(i) => {
+                stack.push(consts[i.to_u64()])
+            }
+            .ConstZero => {
+                stack.push(0.0f64)
+            }
+            .ConstOne => {
+                stack.push(1.0f64)
+            }
+            .LoadFrame => {
+                stack.push(frame)
+            }
+            .LoadVar(i) => {
+                let idx = i.to_u64()
+                let v = if idx < vars.len() { vars[idx] } else { 0.0f64 }
+                stack.push(v)
+            }
+            .LoadSelf(i) => {
+                let idx = i.to_u64()
+                let v = if idx < self_vals.len() { self_vals[idx] } else { 0.0f64 }
+                stack.push(v)
+            }
+            .Tuck => {
+                let b = dv_spop(mut stack)?
+                let a = dv_spop(mut stack)?
+                stack.push(b)
+                stack.push(a)
+                stack.push(b)
+            }
+            .Pop => {
+                let _gone = dv_spop(mut stack)?
+            }
+            .Neg => {
+                let v = dv_spop(mut stack)?
+                stack.push(dv_finish1(-v, v)?)
+            }
+            .BitNot => {
+                let v = dv_spop(mut stack)?
+                stack.push(dv_bit_not(v)?)
+            }
+            .Not => {
+                let v = dv_spop(mut stack)?
+                stack.push(if v == 0.0f64 { 1.0f64 } else { 0.0f64 })
+            }
+            .Bin(bop) => {
+                let b = dv_spop(mut stack)?
+                let a = dv_spop(mut stack)?
+                stack.push(dv_eval_bin(bop, a, b)?)
+            }
+            .Cmp(cop) => {
+                let b = dv_spop(mut stack)?
+                let a = dv_spop(mut stack)?
+                stack.push(if dv_eval_cmp_num(cop, a, b) { 1.0f64 } else { 0.0f64 })
+            }
+            .Jump(target) => {
+                pc = target.to_u64()
+            }
+            .JumpIfFalsePop(target) => {
+                let v = dv_spop(mut stack)?
+                if v == 0.0f64 {
+                    pc = target.to_u64()
+                }
+            }
+            .JumpIfFalseKeep(target) => {
+                if stack.len() == 0u64 {
+                    fail EvalError.Limit
+                }
+                let top = stack[stack.len() - 1u64]
+                if top == 0.0f64 {
+                    pc = target.to_u64()
+                } else {
+                    let _gone = dv_spop(mut stack)?
+                }
+            }
+            .JumpIfTrueKeep(target) => {
+                if stack.len() == 0u64 {
+                    fail EvalError.Limit
+                }
+                let top = stack[stack.len() - 1u64]
+                if top != 0.0f64 {
+                    pc = target.to_u64()
+                } else {
+                    let _gone = dv_spop(mut stack)?
+                }
+            }
+            .Func1(f) => {
+                let a = dv_spop(mut stack)?
+                stack.push(dv_eval_func1(f, a)?)
+            }
+            .Func2(f) => {
+                let b = dv_spop(mut stack)?
+                let a = dv_spop(mut stack)?
+                stack.push(dv_eval_func2(f, a, b)?)
+            }
+            .Func3(f) => {
+                let c = dv_spop(mut stack)?
+                let b = dv_spop(mut stack)?
+                let a = dv_spop(mut stack)?
+                stack.push(dv_eval_func3(f, a, b, c)?)
+            }
+            .Min(n) => {
+                let count = n.to_u64()
+                if count == 0u64 {
+                    fail EvalError.Math
+                }
+                if stack.len() < count {
+                    fail EvalError.Limit
+                }
+                let base = stack.len() - count
+                let best = stack[base]
+                let i: u64 = base + 1u64
+                while i < stack.len() {
+                    let v = stack[i]
+                    if best > v {
+                        best = v
+                    }
+                    i += 1u64
+                }
+                stack.truncate(base)
+                stack.push(best)
+            }
+            .Max(n) => {
+                let count = n.to_u64()
+                if count == 0u64 {
+                    fail EvalError.Math
+                }
+                if stack.len() < count {
+                    fail EvalError.Limit
+                }
+                let base = stack.len() - count
+                let best = stack[base]
+                let i: u64 = base + 1u64
+                while i < stack.len() {
+                    let v = stack[i]
+                    if best < v {
+                        best = v
+                    }
+                    i += 1u64
+                }
+                stack.truncate(base)
+                stack.push(best)
+            }
+            .Hypot(n) => {
+                let count = n.to_u64()
+                if stack.len() < count {
+                    fail EvalError.Limit
+                }
+                let base = stack.len() - count
+                let sum: f64 = 0.0f64
+                let has_inf = false
+                let has_nan = false
+                let i: u64 = base
+                while i < stack.len() {
+                    let v = stack[i]
+                    if std.f64.is_infinite(v) {
+                        has_inf = true
+                    } else if std.f64.is_nan(v) {
+                        has_nan = true
+                    } else {
+                        sum += v * v
+                    }
+                    i += 1u64
+                }
+                let out = if has_inf {
+                    std.f64.INFINITY
+                } else if has_nan {
+                    std.f64.NAN
+                } else {
+                    std.f64.sqrt(sum)
+                }
+                stack.truncate(base)
+                stack.push(out)
+            }
+            .NoiseRandom => {
+                let r = ba_anim.driver_noise.random_next(mut rng)
+                stack.push(r)
+            }
+            .BuildSeq(_) => fail EvalError.Type
+            .Index => fail EvalError.Type
+            .Slice(_) => fail EvalError.Type
+            .Attr(_) => fail EvalError.Type
+            .In(_) => fail EvalError.Type
+            .Sum(_) => fail EvalError.Type
+            .Len => fail EvalError.Type
+            .Noise1(_) => fail EvalError.Type
+            .NoiseTurb(_) => fail EvalError.Type
+            .NoiseFractal(_) => fail EvalError.Type
+        }
+    }
+    if stack.len() == 1u64 {
+        stack[0]
+    } else {
+        fail EvalError.Limit
+    }
+}
+
+priv fn dv_charge_octaves(mut budget: Option<u64>, requested: u64) -> () fails { EvalError } {
+    match budget {
+        .Some(remaining) => {
+            if requested > remaining {
+                fail EvalError.Limit
+            }
+            budget = .Some(remaining - requested)
+        }
+        .None => {}
+    }
+}
+
+priv fn dv_eval_value(
+    e: CompiledExpr,
+    frame: f64,
+    vars: [f64],
+    self_vals: [f64],
+    mut rng: u64,
+    mut budget: Option<u64>,
+) -> f64 fails { EvalError } {
+    let stack: Vec<DvVal> = Vec.with_capacity<DvVal>(e.max_stack)
+    let ops = e.ops.view_of()
+    let consts = e.consts.view_of()
+    let pc = 0u64
+    while pc < ops.len() {
+        let op = ops[pc]
+        pc += 1u64
+        match op {
+            .Const(i) => {
+                stack.push(DvVal.Num(consts[i.to_u64()]))
+            }
+            .ConstZero => {
+                stack.push(DvVal.Num(0.0f64))
+            }
+            .ConstOne => {
+                stack.push(DvVal.Num(1.0f64))
+            }
+            .LoadFrame => {
+                stack.push(DvVal.Num(frame))
+            }
+            .LoadVar(i) => {
+                let idx = i.to_u64()
+                let v = if idx < vars.len() { vars[idx] } else { 0.0f64 }
+                stack.push(DvVal.Num(v))
+            }
+            .LoadSelf(i) => {
+                let idx = i.to_u64()
+                let v = if idx < self_vals.len() { self_vals[idx] } else { 0.0f64 }
+                stack.push(DvVal.Num(v))
+            }
+            .Tuck => {
+                let b = dv_vpop(mut stack)?
+                let a = dv_vpop(mut stack)?
+                stack.push(b.clone())
+                stack.push(a)
+                stack.push(b)
+            }
+            .Pop => {
+                let _gone = dv_vpop(mut stack)?
+            }
+            .Neg => {
+                let v = dv_vpop_num(mut stack)?
+                stack.push(DvVal.Num(dv_finish1(-v, v)?))
+            }
+            .BitNot => {
+                let v = dv_vpop_num(mut stack)?
+                stack.push(DvVal.Num(dv_bit_not(v)?))
+            }
+            .Not => {
+                let v = dv_vpop(mut stack)?
+                stack.push(DvVal.Num(if dv_vtruthy(v) { 0.0f64 } else { 1.0f64 }))
+            }
+            .Bin(bop) => {
+                let b = dv_vpop(mut stack)?
+                let a = dv_vpop(mut stack)?
+                if bop == DvBinOp.Add && dv_vis_seq(a) && dv_vis_seq(b) {
+                    let xs = dv_vseq(move a)?
+                    let ys = dv_vseq(move b)?
+                    let out = xs
+                    for item in ys {
+                        out.push(item)
+                    }
+                    stack.push(DvVal.Seq(out))
+                } else {
+                    let x = dv_vnum(a)?
+                    let y = dv_vnum(b)?
+                    stack.push(DvVal.Num(dv_eval_bin(bop, x, y)?))
+                }
+            }
+            .Cmp(cop) => {
+                let b = dv_vpop(mut stack)?
+                let a = dv_vpop(mut stack)?
+                let ok = false
+                if !dv_vis_seq(a) {
+                    if !dv_vis_seq(b) {
+                        let x = dv_vnum(a)?
+                        let y = dv_vnum(b)?
+                        ok = dv_eval_cmp_num(cop, x, y)
+                    } else {
+                        match cop {
+                            .Eq => { ok = false }
+                            .Ne => { ok = true }
+                            _ => { fail EvalError.Type }
+                        }
+                    }
+                } else {
+                    if !dv_vis_seq(b) {
+                        match cop {
+                            .Eq => { ok = false }
+                            .Ne => { ok = true }
+                            _ => { fail EvalError.Type }
+                        }
+                    } else {
+                        let xs = dv_vseq(move a)?
+                        let ys = dv_vseq(move b)?
+                        ok = dv_seq_cmp(cop, xs, ys)
+                    }
+                }
+                stack.push(DvVal.Num(if ok { 1.0f64 } else { 0.0f64 }))
+            }
+            .Jump(target) => {
+                pc = target.to_u64()
+            }
+            .JumpIfFalsePop(target) => {
+                let v = dv_vpop(mut stack)?
+                if !dv_vtruthy(v) {
+                    pc = target.to_u64()
+                }
+            }
+            .JumpIfFalseKeep(target) => {
+                if stack.len() == 0u64 {
+                    fail EvalError.Limit
+                }
+                let top = stack[stack.len() - 1u64]
+                if !dv_vtruthy(top) {
+                    pc = target.to_u64()
+                } else {
+                    let _gone = dv_vpop(mut stack)?
+                }
+            }
+            .JumpIfTrueKeep(target) => {
+                if stack.len() == 0u64 {
+                    fail EvalError.Limit
+                }
+                let top = stack[stack.len() - 1u64]
+                if dv_vtruthy(top) {
+                    pc = target.to_u64()
+                } else {
+                    let _gone = dv_vpop(mut stack)?
+                }
+            }
+            .Func1(f) => {
+                if f == DvFunc1.Bool {
+                    let v = dv_vpop(mut stack)?
+                    stack.push(DvVal.Num(if dv_vtruthy(v) { 1.0f64 } else { 0.0f64 }))
+                } else {
+                    let a = dv_vpop_num(mut stack)?
+                    stack.push(DvVal.Num(dv_eval_func1(f, a)?))
+                }
+            }
+            .Func2(f) => {
+                let b = dv_vpop_num(mut stack)?
+                let a = dv_vpop_num(mut stack)?
+                stack.push(DvVal.Num(dv_eval_func2(f, a, b)?))
+            }
+            .Func3(f) => {
+                let c = dv_vpop_num(mut stack)?
+                let b = dv_vpop_num(mut stack)?
+                let a = dv_vpop_num(mut stack)?
+                stack.push(DvVal.Num(dv_eval_func3(f, a, b, c)?))
+            }
+            .Min(n) => {
+                dv_eval_minmax(mut stack, n, false)?
+            }
+            .Max(n) => {
+                dv_eval_minmax(mut stack, n, true)?
+            }
+            .Hypot(n) => {
+                let count = n.to_u64()
+                if stack.len() < count {
+                    fail EvalError.Limit
+                }
+                let base = stack.len() - count
+                let sum: f64 = 0.0f64
+                let has_inf = false
+                let has_nan = false
+                let i: u64 = base
+                while i < stack.len() {
+                    let v = dv_vnum(stack[i])?
+                    if std.f64.is_infinite(v) {
+                        has_inf = true
+                    } else if std.f64.is_nan(v) {
+                        has_nan = true
+                    } else {
+                        sum += v * v
+                    }
+                    i += 1u64
+                }
+                let out = if has_inf {
+                    std.f64.INFINITY
+                } else if has_nan {
+                    std.f64.NAN
+                } else {
+                    std.f64.sqrt(sum)
+                }
+                stack.truncate(base)
+                stack.push(DvVal.Num(out))
+            }
+            .BuildSeq(n) => {
+                let count = n.to_u64()
+                if stack.len() < count {
+                    fail EvalError.Limit
+                }
+                let base = stack.len() - count
+                let items: Vec<f64> = Vec.with_capacity<f64>(count)
+                let i: u64 = base
+                while i < stack.len() {
+                    items.push(dv_vnum(stack[i])?)
+                    i += 1u64
+                }
+                stack.truncate(base)
+                stack.push(DvVal.Seq(items))
+            }
+            .Index => {
+                let idx_f = dv_vpop_num(mut stack)?
+                let seq = dv_vpop_seq(mut stack)?
+                if !std.f64.is_finite(idx_f) {
+                    fail EvalError.Index
+                }
+                let len = seq.len().to_i64()
+                let mut_idx = std.f64.trunc(idx_f).to_i64()
+                if mut_idx < 0i64 {
+                    mut_idx = mut_idx.wrapping_add(len)
+                }
+                if mut_idx < 0i64 || mut_idx >= len {
+                    fail EvalError.Index
+                }
+                stack.push(DvVal.Num(seq[mut_idx.to_u64()]))
+            }
+            .Slice(mask) => {
+                let has_step = (mask & 4u8) != 0u8
+                let has_stop = (mask & 2u8) != 0u8
+                let has_start = (mask & 1u8) != 0u8
+                let step_v: i64 = 1i64
+                if has_step {
+                    let x = dv_vpop_num(mut stack)?
+                    step_v = std.f64.trunc(x).to_i64()
+                }
+                let stop_v: i64 = 0i64
+                if has_stop {
+                    let x = dv_vpop_num(mut stack)?
+                    stop_v = std.f64.trunc(x).to_i64()
+                }
+                let start_v: i64 = 0i64
+                if has_start {
+                    let x = dv_vpop_num(mut stack)?
+                    start_v = std.f64.trunc(x).to_i64()
+                }
+                let seq = dv_vpop_seq(mut stack)?
+                let step = if has_step { step_v } else { 1i64 }
+                if step == 0i64 {
+                    fail EvalError.Math
+                }
+                let len = seq.len().to_i64()
+                let out: Vec<f64> = Vec.new<f64>()
+                if step > 0i64 {
+                    let begin = if has_start {
+                        if start_v < 0i64 {
+                            let sum = start_v.wrapping_add(len)
+                            if sum < 0i64 { 0i64 } else { sum }
+                        } else if start_v < len { start_v } else { len }
+                    } else {
+                        0i64
+                    }
+                    let end = if has_stop {
+                        if stop_v < 0i64 {
+                            let sum = stop_v.wrapping_add(len)
+                            if sum < 0i64 { 0i64 } else { sum }
+                        } else if stop_v < len { stop_v } else { len }
+                    } else {
+                        len
+                    }
+                    let i = begin
+                    while i < end {
+                        out.push(seq[i.to_u64()])
+                        if step >= end - i {
+                            break
+                        }
+                        i = i + step
+                    }
+                } else {
+                    let last = len.wrapping_sub(1i64)
+                    let begin = if has_start {
+                        if start_v < 0i64 {
+                            let sum = start_v.wrapping_add(len)
+                            if sum < -1i64 { -1i64 } else { sum }
+                        } else if start_v < last { start_v } else { last }
+                    } else {
+                        last
+                    }
+                    let end = if has_stop {
+                        if stop_v < 0i64 {
+                            let sum = stop_v.wrapping_add(len)
+                            if sum < -1i64 { -1i64 } else { sum }
+                        } else if stop_v < last { stop_v } else { last }
+                    } else {
+                        -1i64
+                    }
+                    let i = begin
+                    while i > end {
+                        out.push(seq[i.to_u64()])
+                        if step <= end - i {
+                            break
+                        }
+                        i = i + step
+                    }
+                }
+                stack.push(DvVal.Seq(out))
+            }
+            .Attr(idx) => {
+                let seq = dv_vpop_seq(mut stack)?
+                let pos = idx.to_u64()
+                if pos >= seq.len() {
+                    fail EvalError.Index
+                }
+                stack.push(DvVal.Num(seq[pos]))
+            }
+            .In(negated) => {
+                let seq = dv_vpop_seq(mut stack)?
+                let needle = dv_vpop_num(mut stack)?
+                let found = false
+                let i: u64 = 0u64
+                while i < seq.len() {
+                    if seq[i] == needle {
+                        found = true
+                        break
+                    }
+                    i += 1u64
+                }
+                let ok = if negated { !found } else { found }
+                stack.push(DvVal.Num(if ok { 1.0f64 } else { 0.0f64 }))
+            }
+            .Sum(has_start) => {
+                let start = if has_start { dv_vpop_num(mut stack)? } else { 0.0f64 }
+                let seq = dv_vpop_seq(mut stack)?
+                let acc = start
+                for v in seq {
+                    acc = dv_finish2(acc + v, acc, v)?
+                }
+                stack.push(DvVal.Num(acc))
+            }
+            .Len => {
+                let seq = dv_vpop_seq(mut stack)?
+                stack.push(DvVal.Num(seq.len().to_f64()))
+            }
+            .NoiseRandom => {
+                let r = ba_anim.driver_noise.random_next(mut rng)
+                stack.push(DvVal.Num(r))
+            }
+            .Noise1(basis) => {
+                let v = dv_vpop_vec3(mut stack)?
+                stack.push(DvVal.Num(ba_anim.driver_noise.noise(v, basis)))
+            }
+            .NoiseTurb(basis) => {
+                let freq_f = dv_vpop_num(mut stack)?
+                let amp_f = dv_vpop_num(mut stack)?
+                let hard = dv_vpop_num(mut stack)? != 0.0f64
+                let oct_f = dv_vpop_num(mut stack)?
+                let v = dv_vpop_vec3(mut stack)?
+                let oct_i = std.f64.trunc(oct_f).to_i32()
+                let req = if oct_i > 1i32 { oct_i.to_u64() } else { 1u64 }
+                dv_charge_octaves(mut budget, req)?
+                stack.push(DvVal.Num(ba_anim.driver_noise.turbulence(
+                    v,
+                    oct_i,
+                    hard,
+                    basis,
+                    amp_f.to_f32(),
+                    freq_f.to_f32(),
+                )))
+            }
+            .NoiseFractal(basis) => {
+                let oct_f = dv_vpop_num(mut stack)?
+                let lac_f = dv_vpop_num(mut stack)?
+                let h_f = dv_vpop_num(mut stack)?
+                let v = dv_vpop_vec3(mut stack)?
+                let o32 = oct_f.to_f32()
+                let whole = std.f32.to_i32_sat(o32)
+                let rmd = o32 - std.f32.floor(o32)
+                let mut_req = if whole > 0i32 { whole.to_u64() } else { 0u64 }
+                if rmd != 0.0f32 {
+                    mut_req = mut_req + 1u64
+                }
+                dv_charge_octaves(mut budget, mut_req)?
+                stack.push(DvVal.Num(ba_anim.driver_noise.fractal(
+                    v,
+                    h_f.to_f32(),
+                    lac_f.to_f32(),
+                    o32,
+                    basis,
+                )))
+            }
+        }
+    }
+    if stack.len() == 1u64 {
+        dv_vnum(stack[0])?
+    } else {
+        fail EvalError.Limit
+    }
+}
+
+priv fn dv_eval_minmax(mut stack: Vec<DvVal>, n: u32, is_max: bool) -> () fails { EvalError } {
+    let count = n.to_u64()
+    if count == 0u64 {
+        fail EvalError.Math
+    }
+    if count == 1u64 {
+        let item = dv_vpop(mut stack)?
+        if dv_vis_seq(item) {
+            let items = dv_vseq(move item)?
+            if items.len() == 0u64 {
+                fail EvalError.Math
+            }
+            let best = items[0]
+            let i: u64 = 1u64
+            while i < items.len() {
+                let v = items[i]
+                if (is_max && best < v) || (!is_max && best > v) {
+                    best = v
+                }
+                i += 1u64
+            }
+            stack.push(DvVal.Num(best))
+        } else {
+            let v = dv_vnum(item)?
+            stack.push(DvVal.Num(v))
+        }
+    } else {
+        if stack.len() < count {
+            fail EvalError.Limit
+        }
+        let base = stack.len() - count
+        let best = dv_vnum(stack[base])?
+        let i: u64 = base + 1u64
+        while i < stack.len() {
+            let v = dv_vnum(stack[i])?
+            if (is_max && best < v) || (!is_max && best > v) {
+                best = v
+            }
+            i += 1u64
+        }
+        stack.truncate(base)
+        stack.push(DvVal.Num(best))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public compiled expression
+
+/// Persistent evaluation context. `eval_ctx` and `eval_frame_ctx` advance
+/// `rng` (and so `noise.random()` draws) across successive calls; the pure
+/// `eval`/`eval_with_self`/`eval_frame*` entry points restart from the default
+/// seed each call, while `eval_with_rng` and `Drivers.evaluate` advance their
+/// caller-supplied or stored RNG state across calls.
+@derive(Copy)
+pub struct EvalContext {
+    pub rng: u64 = 0x9e3779b97f4a7c15u64
+    pub max_noise_octaves: Option<u64> = .None
+}
+
+pub fn EvalContext.new() -> EvalContext {
+    EvalContext {
+        rng: 0x9e3779b97f4a7c15u64
+        max_noise_octaves: .None
+    }
+}
+
+pub fn EvalContext.with_seed(seed: u64) -> EvalContext {
+    EvalContext {
+        rng: seed
+        max_noise_octaves: .None
+    }
+}
+
+pub fn EvalContext.with_noise_budget(max_octaves: u64) -> EvalContext {
+    EvalContext {
+        rng: 0x9e3779b97f4a7c15u64
+        max_noise_octaves: .Some(max_octaves)
+    }
+}
+
+pub struct CompiledExpr {
+    priv ops: Vec<DvOp>
+    priv consts: Vec<f64>
+    priv self_paths: Vec<str>
+    priv scalar_only: bool
+    priv max_stack: u64
+}
+
+pub fn CompiledExpr.compile(expression: str, names: [str]) -> CompiledExpr fails { CompileError } {
+    CompiledExpr.compile_with_options(expression, names, false, true)?
+}
+
+pub fn CompiledExpr.compile_with_self(expression: str, names: [str], allow_self: bool) -> CompiledExpr fails { CompileError } {
+    CompiledExpr.compile_with_options(expression, names, allow_self, true)?
+}
+
+pub fn CompiledExpr.compile_with_options(
+    expression: str,
+    names: [str],
+    allow_self: bool,
+    enforce_dna_len: bool,
+) -> CompiledExpr fails { CompileError } {
+    if enforce_dna_len && expression.len() > MAX_EXPRESSION_BYTES {
+        fail CompileError.Syntax("expression exceeds length limit")
+    }
+    let arena = DvAstArena.dv_new()
+    let parser = DvParser.dv_new(expression, names, allow_self)?
+    let root = parser.dv_parse_expr(mut arena)?
+    match parser.token {
+        .Eof => {}
+        .Semi => {
+            fail CompileError.RequiresPython("multi-statement Python expressions are not supported")
+        }
+        _ => {
+            fail CompileError.Syntax("unexpected trailing tokens")
+        }
+    }
+    let self_paths = parser.self_paths
+    let folded = dv_fold_node(mut arena, root)
+    let compiler = DvCompiler {
+        ops: Vec.with_capacity<DvOp>(16u64)
+        consts: Vec.new<f64>()
+        scalar_only: true
+        depth: 0u64
+        max_depth: 0u64
+        cmp_frames: Vec.new<DvCmpFrame>()
+    }
+    compiler.dv_emit_expr(arena, folded)
+    let max_stack = if compiler.max_depth < 1u64 { 1u64 } else { compiler.max_depth }
+    CompiledExpr {
+        ops: compiler.ops
+        consts: compiler.consts
+        self_paths: self_paths
+        scalar_only: compiler.scalar_only
+        max_stack: max_stack
+    }
+}
+
+pub fn CompiledExpr.self_paths(e: CompiledExpr) -> [str] from { e } {
+    return e.self_paths.view_of()
+}
+
+pub fn CompiledExpr.is_scalar_only(e: CompiledExpr) -> bool {
+    e.scalar_only
+}
+
+pub fn CompiledExpr.op_count(e: CompiledExpr) -> u64 {
+    e.ops.len()
+}
+
+pub fn CompiledExpr.eval(e: CompiledExpr, vars: [f64]) -> f64 fails { EvalError } {
+    let empty: Vec<f64> = Vec.new<f64>()
+    let rng: u64 = ba_anim.driver_noise.DEFAULT_RNG_SEED
+    e.eval_with_rng(vars, empty.view_of(), mut rng)?
+}
+
+pub fn CompiledExpr.eval_with_self(e: CompiledExpr, vars: [f64], self_vals: [f64]) -> f64 fails { EvalError } {
+    let rng: u64 = ba_anim.driver_noise.DEFAULT_RNG_SEED
+    e.eval_with_rng(vars, self_vals, mut rng)?
+}
+
+pub fn CompiledExpr.eval_with_rng(
+    e: CompiledExpr,
+    vars: [f64],
+    self_vals: [f64],
+    mut rng: u64,
+) -> f64 fails { EvalError } {
+    let frame: f64 = if vars.len() > 0u64 { vars[0] } else { 0.0f64 }
+    let rest: [f64] = if vars.len() > 0u64 {
+        vars[1u64..vars.len()]
+    } else {
+        vars[0u64..0u64]
+    }
+    if e.scalar_only {
+        dv_eval_scalar(e, frame, rest, self_vals, mut rng)?
+    } else {
+        let mut_budget: Option<u64> = .None
+        dv_eval_value(e, frame, rest, self_vals, mut rng, mut mut_budget)?
+    }
+}
+
+pub fn CompiledExpr.eval_f32(e: CompiledExpr, vars: [f64]) -> f32 fails { EvalError } {
+    let v = e.eval(vars)?
+    if std.f64.is_finite(v) {
+        v.to_f32()
+    } else {
+        0.0f32
+    }
+}
+
+pub fn CompiledExpr.eval_frame(e: CompiledExpr, frame: f64, vars: [f64]) -> f64 fails { EvalError } {
+    let empty: Vec<f64> = Vec.new<f64>()
+    let rng: u64 = ba_anim.driver_noise.DEFAULT_RNG_SEED
+    if e.scalar_only {
+        dv_eval_scalar(e, frame, vars, empty.view_of(), mut rng)?
+    } else {
+        let mut_budget: Option<u64> = .None
+        dv_eval_value(e, frame, vars, empty.view_of(), mut rng, mut mut_budget)?
+    }
+}
+
+pub fn CompiledExpr.eval_frame_with_self(
+    e: CompiledExpr,
+    frame: f64,
+    vars: [f64],
+    self_vals: [f64],
+) -> f64 fails { EvalError } {
+    let rng: u64 = ba_anim.driver_noise.DEFAULT_RNG_SEED
+    e.eval_frame_with_rng(frame, vars, self_vals, mut rng)?
+}
+
+pub fn CompiledExpr.eval_frame_with_rng(
+    e: CompiledExpr,
+    frame: f64,
+    vars: [f64],
+    self_vals: [f64],
+    mut rng: u64,
+) -> f64 fails { EvalError } {
+    if e.scalar_only {
+        dv_eval_scalar(e, frame, vars, self_vals, mut rng)?
+    } else {
+        let mut_budget: Option<u64> = .None
+        dv_eval_value(e, frame, vars, self_vals, mut rng, mut mut_budget)?
+    }
+}
+
+pub fn CompiledExpr.eval_ctx(
+    e: CompiledExpr,
+    vars: [f64],
+    self_vals: [f64],
+    mut ctx: EvalContext,
+) -> f64 fails { EvalError } {
+    let frame: f64 = if vars.len() > 0u64 { vars[0] } else { 0.0f64 }
+    let rest: [f64] = if vars.len() > 0u64 {
+        vars[1u64..vars.len()]
+    } else {
+        vars[0u64..0u64]
+    }
+    e.eval_frame_ctx(frame, rest, self_vals, mut ctx)?
+}
+
+pub fn CompiledExpr.eval_frame_ctx(
+    e: CompiledExpr,
+    frame: f64,
+    vars: [f64],
+    self_vals: [f64],
+    mut ctx: EvalContext,
+) -> f64 fails { EvalError } {
+    let rng = ctx.rng
+    let mut_budget = ctx.max_noise_octaves
+    let out = if e.scalar_only {
+        dv_eval_scalar(e, frame, vars, self_vals, mut rng)?
+    } else {
+        dv_eval_value(e, frame, vars, self_vals, mut rng, mut mut_budget)?
+    }
+    ctx.rng = rng
+    out
+}
+
+pub fn CompiledExpr.eval_f32_frame(
+    e: CompiledExpr,
+    frame: f64,
+    vars: [f64],
+    self_vals: [f64],
+) -> f32 {
+    let rng: u64 = ba_anim.driver_noise.DEFAULT_RNG_SEED
+    let v = e.eval_frame_with_rng(frame, vars, self_vals, mut rng) ?? 0.0f64
+    if std.f64.is_finite(v) {
+        v.to_f32()
+    } else {
+        0.0f32
+    }
+}
+
+pub fn CompiledExpr.eval_f32_frame_rng(
+    e: CompiledExpr,
+    frame: f64,
+    vars: [f64],
+    self_vals: [f64],
+    mut rng: u64,
+) -> f32 {
+    let v = e.eval_frame_with_rng(frame, vars, self_vals, mut rng) ?? 0.0f64
+    if std.f64.is_finite(v) {
+        v.to_f32()
+    } else {
+        0.0f32
+    }
+}
+
+pub fn CompiledExpr.eval_f32_with_self(e: CompiledExpr, vars: [f64], self_vals: [f64]) -> f32 {
+    let rng: u64 = ba_anim.driver_noise.DEFAULT_RNG_SEED
+    let v = e.eval_with_rng(vars, self_vals, mut rng) ?? 0.0f64
+    if std.f64.is_finite(v) {
+        v.to_f32()
+    } else {
+        0.0f32
+    }
+}
+
+pub fn CompiledExpr.eval_f32_full(
+    e: CompiledExpr,
+    frame: f64,
+    vars: [f64],
+    self_vals: [f64],
+) -> f32 {
+    e.eval_f32_frame(frame, vars, self_vals)
+}

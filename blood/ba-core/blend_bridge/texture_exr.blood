@@ -1,0 +1,256 @@
+namespace ba_core.blend_bridge.texture_exr
+
+// Inspect a flat OpenEXR v2 header before admitting the compressed payload.
+// The image crate's RGB decoder reports the display window, whereas OIIO
+// allocates the data window and decodes every stored channel.
+
+priv fn exr_at_word(data: [u8], pos: u64) -> Option<(u32, u64)> {
+    if pos > data.len() || data.len() - pos < 4u64 {
+        return .None
+    }
+    let v = std.bytes.load_u32_le(data, pos)
+    .Some((v, pos + 4u64))
+}
+
+priv fn exr_at_i32_word(data: [u8], pos: u64) -> Option<(i64, u64)> {
+    let res = exr_at_word(data, pos)
+    let pair = match res {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some((pair.0.to_i32().to_i64(), pair.1))
+}
+
+priv fn exr_at_name(data: [u8], pos: u64) -> Option<(Vec<u8>, u64)> {
+    if pos > data.len() {
+        return .None
+    }
+    let rem = data.len() - pos
+    let limit = if rem < 256u64 { rem } else { 256u64 }
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < limit {
+        if data[pos + i] == 0u8 {
+            found = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let n = match found {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let out = Vec.with_capacity<u8>(n)
+    let k: u64 = 0u64
+    while k < n {
+        out.push(data[pos + k])
+        k = k + 1u64
+    }
+    .Some((out, pos + n + 1u64))
+}
+
+priv fn exr_channels(data: [u8]) -> Option<u64> {
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let widest: u64 = 0u64
+    loop {
+        let name_res = exr_at_name(data, pos)
+        let name_pair = match name_res {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let nm = name_pair.0
+        pos = name_pair.1
+        if nm.is_empty() {
+            break
+        }
+        count = count + 1u64
+        let ty_res = exr_at_word(data, pos)
+        let ty_pair = match ty_res {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let ty = ty_pair.0
+        pos = ty_pair.1
+        let size: u64 = if ty == 1u32 {
+            2u64
+        } else if ty == 2u32 {
+            4u64
+        } else {
+            return .None
+        }
+        if size > widest {
+            widest = size
+        }
+        // pLinear and padding
+        if pos > data.len() || data.len() - pos < 4u64 {
+            return .None
+        }
+        pos = pos + 4u64
+        let w1_res = exr_at_word(data, pos)
+        let w1_pair = match w1_res {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        pos = w1_pair.1
+        let w2_res = exr_at_word(data, pos)
+        let w2_pair = match w2_res {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        pos = w2_pair.1
+        if w1_pair.0 != 1u32 || w2_pair.0 != 1u32 {
+            return .None
+        }
+    }
+    // OIIO promotes mixed formats to a common type for read_image.
+    if pos != data.len() || count == 0u64 {
+        return .None
+    }
+    return ba_core.checked_mul_u64(count, widest)
+}
+
+priv fn exr_pixels(data: [u8]) -> Option<u64> {
+    let pos: u64 = 0u64
+    let x_res = exr_at_i32_word(data, pos)
+    let x_pair = match x_res {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let x = x_pair.0
+    pos = x_pair.1
+    let y_res = exr_at_i32_word(data, pos)
+    let y_pair = match y_res {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let y = y_pair.0
+    pos = y_pair.1
+    let x2_res = exr_at_i32_word(data, pos)
+    let x2_pair = match x2_res {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let x2 = x2_pair.0
+    pos = x2_pair.1
+    let y2_res = exr_at_i32_word(data, pos)
+    let y2_pair = match y2_res {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let y2 = y2_pair.0
+    pos = y2_pair.1
+    let w = x2 - x + 1i64
+    let h = y2 - y + 1i64
+    if pos != data.len() {
+        return .None
+    }
+    if w < 1i64 || w > 2147483647i64 || h < 1i64 || h > 2147483647i64 {
+        return .None
+    }
+    return ba_core.checked_mul_u64(w.to_u64(), h.to_u64())
+}
+
+pub fn layout(bytes: [u8]) -> Option<u64> {
+    let pos: u64 = 0u64
+    let magic_res = exr_at_word(bytes, pos)
+    let magic_pair = match magic_res {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if magic_pair.0 != 0x01312f76u32 {
+        return .None
+    }
+    pos = magic_pair.1
+    let ver_res = exr_at_word(bytes, pos)
+    let ver_pair = match ver_res {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if (ver_pair.0 & 0xfffff9ffu32) != 2u32 {
+        return .None
+    }
+    pos = ver_pair.1
+    let stride: Option<u64> = .None
+    let data_win: Option<u64> = .None
+    let display: Option<u64> = .None
+    loop {
+        let key_res = exr_at_name(bytes, pos)
+        let key_pair = match key_res {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let key = key_pair.0
+        pos = key_pair.1
+        if key.is_empty() {
+            match display {
+                .Some(_) => {}
+                .None => return .None,
+            }
+            let dv = match data_win {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let sv = match stride {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let size = match ba_core.checked_mul_u64(dv, sv) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if size > 9223372036854775807u64 {
+                return .None
+            }
+            if pos >= bytes.len() {
+                return .None
+            }
+            return .Some(size)
+        }
+        let ty_res = exr_at_name(bytes, pos)
+        let ty_pair = match ty_res {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let ty = ty_pair.0
+        pos = ty_pair.1
+        let len_res = exr_at_word(bytes, pos)
+        let len_pair = match len_res {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let len = len_pair.0.to_u64()
+        pos = len_pair.1
+        if pos > bytes.len() || bytes.len() - pos < len {
+            return .None
+        }
+        let value: [u8] = bytes[pos..pos + len]
+        pos = pos + len
+        let kv = key.view_of()
+        let tv = ty.view_of()
+        let is_channels = std.bytes.eq(kv, b"channels")
+        let is_data = std.bytes.eq(kv, b"dataWindow")
+        let is_display = std.bytes.eq(kv, b"displayWindow")
+        if is_channels && std.bytes.eq(tv, b"chlist") && stride is .None {
+            let ch = match exr_channels(value) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            stride = .Some(ch)
+        } else if is_data && std.bytes.eq(tv, b"box2i") && data_win is .None {
+            let px = match exr_pixels(value) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            data_win = .Some(px)
+        } else if is_display && std.bytes.eq(tv, b"box2i") && display is .None {
+            let px = match exr_pixels(value) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            display = .Some(px)
+        } else if is_channels || is_data || is_display {
+            return .None
+        }
+    }
+}

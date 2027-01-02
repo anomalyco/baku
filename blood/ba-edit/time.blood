@@ -1,0 +1,403 @@
+namespace ba_edit.time
+
+// Pure-Blood port of crates/ba-edit/src/time.rs: exact integer timeline time.
+// Tick is a count of 1/254,016,000,000 s; Rate is a reduced p/q frames per
+// second; record positions are signed 48 kHz samples. Conversions are exact
+// 128-bit rationals rounded nearest with ties away from zero and checked into
+// i64. Tick JSON is a number while JavaScript-safe and a decimal string beyond.
+
+pub const SAMPLE_RATE: u32 = 48000u32
+pub const TICKS_PER_SECOND: i64 = 254016000000i64
+pub const TICKS_PER_SAMPLE: i64 = 5292000i64
+pub const JS_SAFE: i64 = 9007199254740991i64
+
+priv const TM_SAMPLES_PER_MINUTE: i64 = 2880000i64
+priv const TM_U32_MAX_U64: u64 = 4294967295u64
+
+@derive(Copy, Eq, Show)
+pub struct Tick {
+    pub value: i64
+}
+
+pub fn Tick.new(value: i64) -> Tick {
+    Tick { value: value }
+}
+
+pub fn Tick.default() -> Tick {
+    Tick { value: 0i64 }
+}
+
+pub fn Tick.from_samples(samples: i64) -> Tick fails { ba_edit.Error } {
+    let product = ba_edit.I128.mul_i64(samples, TICKS_PER_SAMPLE)
+    let v = ba_edit.I128.to_i64_checked(product) catch {
+        _ => fail ba_edit.err("${samples} samples overflow a tick count")
+    }
+    Tick { value: v }
+}
+
+pub fn Tick.to_json(t: Tick) -> std.json.Value {
+    if t.value >= -JS_SAFE && t.value <= JS_SAFE {
+        ba_edit.j_i64(t.value)
+    } else {
+        ba_edit.j_str("${t.value}")
+    }
+}
+
+pub fn Tick.from_json(v: std.json.Value) -> Tick fails { ba_edit.Error } {
+    if v.as_str() is .Some(s) {
+        let parsed = std.num.parse_i64(s) catch {
+            _ => fail ba_edit.err("invalid tick string")
+        }
+        return Tick { value: parsed }
+    }
+    let n = ba_edit.j_as_i64(v)?
+    Tick { value: n }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rate {
+    pub num: u32
+    pub den: u32
+}
+
+pub fn Rate.default() -> Rate {
+    Rate { num: 24u32, den: 1u32 }
+}
+
+pub fn Rate.new(num: u32, den: u32) -> Rate fails { ba_edit.Error } {
+    if !(num > 0u32 && den > 0u32) {
+        fail ba_edit.err("rate ${num}/${den} must be positive")
+    }
+    let g: u32 = ba_edit.gcd_u64(num.to_u64(), den.to_u64()).to_u32()
+    Rate { num: num / g, den: den / g }
+}
+
+pub fn Rate.validate(r: Rate) fails { ba_edit.Error } {
+    if !(r.num > 0u32 && r.den > 0u32) {
+        fail ba_edit.err("rate ${r.num}/${r.den} must be positive")
+    }
+    let g: u64 = ba_edit.gcd_u64(r.num.to_u64(), r.den.to_u64())
+    if g != 1u64 {
+        fail ba_edit.err("rate ${r.num}/${r.den} is not reduced")
+    }
+}
+
+pub fn Rate.to_pair(r: Rate) -> [u32; 2] {
+    [r.num, r.den]
+}
+
+pub fn Rate.from_pair(p: [u32; 2]) -> Rate fails { ba_edit.Error } {
+    Rate.new(p[0], p[1])?
+}
+
+pub fn Rate.sample(r: Rate, frame: i64) -> i64 fails { ba_edit.Error } {
+    r.validate()?
+    let first = ba_edit.I128.mul_i64(frame, SAMPLE_RATE.to_i64())
+    let n = ba_edit.I128.mul(first, ba_edit.I128.from_u64(r.den.to_u64()))?
+    tm_div_round(n, ba_edit.I128.from_u64(r.num.to_u64()), "sample")?
+}
+
+pub fn Rate.nearest_frame(r: Rate, sample: i64) -> i64 fails { ba_edit.Error } {
+    r.validate()?
+    let n = ba_edit.I128.mul_i64(sample, r.num.to_i64())
+    let d: u64 = SAMPLE_RATE.to_u64() * r.den.to_u64()
+    tm_div_round(n, ba_edit.I128.from_u64(d), "frame")?
+}
+
+pub fn Rate.residual(r: Rate, sample: i64) -> i64 fails { ba_edit.Error } {
+    let frame = Rate.nearest_frame(r, sample)?
+    let at = Rate.sample(r, frame)?
+    ba_edit.checked_sub_i64(at, sample)?
+}
+
+pub fn Rate.tick(r: Rate, frame: i64) -> Tick fails { ba_edit.Error } {
+    r.validate()?
+    let first = ba_edit.I128.mul_i64(frame, TICKS_PER_SECOND)
+    let n = ba_edit.I128.mul(first, ba_edit.I128.from_u64(r.den.to_u64())) catch {
+        _ => fail ba_edit.err("tick for frame ${frame} at ${r.num}/${r.den} overflows")
+    }
+    let v = tm_div_round(n, ba_edit.I128.from_u64(r.num.to_u64()), "tick")?
+    Tick { value: v }
+}
+
+pub fn Rate.to_json(r: Rate) -> std.json.Value {
+    ba_edit.j_u32_pair([r.num, r.den])
+}
+
+pub fn Rate.from_json(v: std.json.Value) -> Rate fails { ba_edit.Error } {
+    let p = ba_edit.j_as_u32_pair(v)?
+    Rate.new(p[0], p[1])?
+}
+
+@derive(Eq, Show)
+pub struct Beat {
+    pub id: str
+    pub sample: i64
+    pub bar: u32
+    pub beat: u32
+    pub down: bool
+    pub bpm: [u32; 2]
+}
+
+pub fn Beat.default() -> Beat {
+    Beat {
+        id: "",
+        sample: 0i64,
+        bar: 1u32,
+        beat: 1u32,
+        down: true,
+        bpm: [120u32, 1u32]
+    }
+}
+
+pub fn Beat.to_json(b: Beat) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(6u64)
+    pairs.push(("id", ba_edit.j_str(b.id)))
+    pairs.push(("sample", ba_edit.j_i64(b.sample)))
+    pairs.push(("bar", ba_edit.j_u32(b.bar)))
+    pairs.push(("beat", ba_edit.j_u32(b.beat)))
+    pairs.push(("down", ba_edit.j_bool(b.down)))
+    pairs.push(("bpm", ba_edit.j_u32_pair(b.bpm)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Beat.from_json(v: std.json.Value) -> Beat fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(v, ["id", "sample", "bar", "beat", "down", "bpm"], "beat")?
+    let id = if ba_edit.j_get(v, "id") is .Some(x) { ba_edit.j_as_str(x)? } else { "" }
+    let sample = if ba_edit.j_get(v, "sample") is .Some(x) { ba_edit.j_as_i64(x)? } else { 0i64 }
+    let bar = if ba_edit.j_get(v, "bar") is .Some(x) { ba_edit.j_as_u32(x)? } else { 1u32 }
+    let beat = if ba_edit.j_get(v, "beat") is .Some(x) { ba_edit.j_as_u32(x)? } else { 1u32 }
+    let down = if ba_edit.j_get(v, "down") is .Some(x) { ba_edit.j_as_bool(x)? } else { true }
+    let bpm = if ba_edit.j_get(v, "bpm") is .Some(x) { ba_edit.j_as_u32_pair(x)? } else { [120u32, 1u32] }
+    Beat {
+        id: id,
+        sample: sample,
+        bar: bar,
+        beat: beat,
+        down: down,
+        bpm: bpm
+    }
+}
+
+pub fn div_round(n: ba_edit.I128, d: ba_edit.I128, what: str) -> i64 fails { ba_edit.Error } {
+    tm_div_round(n, d, what)?
+}
+
+pub fn infer_tempo(samples: i64, beats: u32) -> [u32; 2] fails { ba_edit.Error } {
+    if !(samples > 0i64 && beats > 0u32) {
+        fail ba_edit.err("tempo needs samples and beats")
+    }
+    let num: u64 = beats.to_u64() * TM_SAMPLES_PER_MINUTE.to_u64()
+    let den: u64 = samples.to_u64()
+    let g: u64 = ba_edit.gcd_u64(num, den)
+    let a: u64 = num / g
+    let b: u64 = den / g
+    if a > TM_U32_MAX_U64 {
+        fail ba_edit.err("tempo ${a} exceeds u32")
+    }
+    if b > TM_U32_MAX_U64 {
+        fail ba_edit.err("tempo ${b} exceeds u32")
+    }
+    [a.to_u32(), b.to_u32()]
+}
+
+pub fn beat_grid(start: i64, bpm: [u32; 2], beats_per_bar: u32, count: u32) -> Vec<Beat> fails { ba_edit.Error } {
+    if beats_per_bar == 0u32 {
+        fail ba_edit.err("beats_per_bar must be positive")
+    }
+    if !(bpm[0] > 0u32 && bpm[1] > 0u32) {
+        fail ba_edit.err("tempo must be positive")
+    }
+    let g: u32 = ba_edit.gcd_u64(bpm[0].to_u64(), bpm[1].to_u64()).to_u32()
+    let num: u32 = bpm[0] / g
+    let den: u32 = bpm[1] / g
+    let out = Vec.with_capacity<Beat>(count.to_u64())
+    let bpb: u64 = beats_per_bar.to_u64()
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let first = ba_edit.I128.mul_i64(i.to_i64(), TM_SAMPLES_PER_MINUTE)
+        let n = ba_edit.I128.mul(first, ba_edit.I128.from_u64(den.to_u64()))?
+        let offset = tm_div_round(n, ba_edit.I128.from_u64(num.to_u64()), "beat")?
+        let sample = ba_edit.checked_add_i64(start, offset) catch {
+            _ => fail ba_edit.err("beat ${i} from ${start} overflows a sample position")
+        }
+        let bar: u64 = 1u64 + i / bpb
+        let beat: u64 = 1u64 + i % bpb
+        out.push(Beat {
+            id: "b${bar}.${beat}",
+            sample: sample,
+            bar: bar.to_u32(),
+            beat: beat.to_u32(),
+            down: beat == 1u64,
+            bpm: [num, den]
+        })
+        i += 1u64
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct Playback {
+    pub start: i64
+    pub consumed: i64
+    pub latency: i64
+    pub presented: u64
+    pub dropped: u64
+    pub seeks: u32
+    pub last: Option<i64>
+}
+
+pub fn Playback.default() -> Playback {
+    Playback {
+        start: 0i64,
+        consumed: 0i64,
+        latency: 0i64,
+        presented: 0u64,
+        dropped: 0u64,
+        seeks: 0u32,
+        last: .None
+    }
+}
+
+pub fn Playback.position(p: Playback) -> i64 {
+    let lat: i64 = if p.latency > 0i64 { p.latency } else { 0i64 }
+    let behind: i64 = ba_edit.sat_sub_i64(p.consumed, lat)
+    let due: i64 = if behind > 0i64 { behind } else { 0i64 }
+    ba_edit.sat_add_i64(p.start, due)
+}
+
+pub fn Playback.frame(p: Playback, rate: Rate) -> i64 fails { ba_edit.Error } {
+    let sample = Playback.position(p)
+    let frame = Rate.nearest_frame(rate, sample)?
+    let boundary = Rate.sample(rate, frame)?
+    if boundary <= sample {
+        frame
+    } else {
+        ba_edit.checked_sub_i64(frame, 1i64) catch {
+            _ => fail ba_edit.err("frame underflow")
+        }
+    }
+}
+
+pub fn Playback.consume(mut p: Playback, samples: i64) fails { ba_edit.Error } {
+    if samples < 0i64 {
+        fail ba_edit.err("negative sample count ${samples}")
+    }
+    p.consumed = ba_edit.checked_add_i64(p.consumed, samples) catch {
+        _ => fail ba_edit.err("consumed cursor overflows i64")
+    }
+}
+
+/// Return a picture only when due. If presentation fell behind, count
+/// skipped pictures; the monotonic audio cursor is never corrected.
+pub fn Playback.next_picture(mut p: Playback, rate: Rate) -> Option<i64> fails { ba_edit.Error } {
+    let frame = Playback.frame(p, rate)?
+    if p.last is .Some(last) {
+        if frame == last {
+            return .None
+        }
+        let gap: i64 = ba_edit.sat_sub_i64(frame, last)
+        let skipped: i64 = ba_edit.sat_sub_i64(gap, 1i64)
+        let dropped_now: u64 = if skipped > 0i64 { skipped.to_u64() } else { 0u64 }
+        p.dropped = tm_sat_add_u64(p.dropped, dropped_now)
+    }
+    p.last = .Some(frame)
+    p.presented = tm_sat_add_u64(p.presented, 1u64)
+    .Some(frame)
+}
+
+pub fn Playback.seek(mut p: Playback, to: i64) {
+    p.start = to
+    p.consumed = 0i64
+    p.last = .None
+    if p.seeks == 4294967295u32 {
+        p.seeks = 4294967295u32
+    } else {
+        p.seeks = p.seeks + 1u32
+    }
+}
+
+pub fn Playback.to_json(p: Playback) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+    pairs.push(("start", ba_edit.j_i64(p.start)))
+    pairs.push(("consumed", ba_edit.j_i64(p.consumed)))
+    pairs.push(("latency", ba_edit.j_i64(p.latency)))
+    pairs.push(("presented", ba_edit.j_u64(p.presented)))
+    pairs.push(("dropped", ba_edit.j_u64(p.dropped)))
+    pairs.push(("seeks", ba_edit.j_u32(p.seeks)))
+    if p.last is .Some(v) {
+        pairs.push(("last", ba_edit.j_i64(v)))
+    } else {
+        pairs.push(("last", ba_edit.j_null()))
+    }
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Playback.from_json(v: std.json.Value) -> Playback fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        ["start", "consumed", "latency", "presented", "dropped", "seeks", "last"],
+        "playback"
+    )?
+    let start = if ba_edit.j_get(v, "start") is .Some(x) { ba_edit.j_as_i64(x)? } else { 0i64 }
+    let consumed = if ba_edit.j_get(v, "consumed") is .Some(x) { ba_edit.j_as_i64(x)? } else { 0i64 }
+    let latency = if ba_edit.j_get(v, "latency") is .Some(x) { ba_edit.j_as_i64(x)? } else { 0i64 }
+    let presented = if ba_edit.j_get(v, "presented") is .Some(x) { ba_edit.j_as_u64(x)? } else { 0u64 }
+    let dropped = if ba_edit.j_get(v, "dropped") is .Some(x) { ba_edit.j_as_u64(x)? } else { 0u64 }
+    let seeks = if ba_edit.j_get(v, "seeks") is .Some(x) { ba_edit.j_as_u32(x)? } else { 0u32 }
+    let last: Option<i64> = if ba_edit.j_get(v, "last") is .Some(x) {
+        if ba_edit.j_is_null(x) {
+            .None
+        } else {
+            .Some(ba_edit.j_as_i64(x)?)
+        }
+    } else {
+        .None
+    }
+    Playback {
+        start: start,
+        consumed: consumed,
+        latency: latency,
+        presented: presented,
+        dropped: dropped,
+        seeks: seeks,
+        last: last
+    }
+}
+
+priv fn tm_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn tm_signum(n: ba_edit.I128) -> ba_edit.I128 {
+    if ba_edit.I128.is_neg(n) {
+        ba_edit.I128.neg(ba_edit.I128.from_u64(1u64))
+    } else if ba_edit.I128.is_zero(n) {
+        ba_edit.I128.zero()
+    } else {
+        ba_edit.I128.from_u64(1u64)
+    }
+}
+
+priv fn tm_r_twice_ge(r: ba_edit.I128, d: ba_edit.I128) -> bool {
+    let a = if ba_edit.I128.is_neg(r) { ba_edit.I128.neg(r) } else { r }
+    let twice = ba_edit.I128.add(a, a)
+    let c = ba_edit.I128.cmp(twice, d)
+    c == std.Ordering.Greater || c == std.Ordering.Equal
+}
+
+priv fn tm_div_round(n: ba_edit.I128, d: ba_edit.I128, what: str) -> i64 fails { ba_edit.Error } {
+    let (q, r) = ba_edit.I128.div_rem(n, d)?
+    let rounded = if tm_r_twice_ge(r, d) {
+        ba_edit.I128.add(q, tm_signum(n))
+    } else {
+        q
+    }
+    ba_edit.I128.to_i64_checked(rounded) catch {
+        _ => fail ba_edit.err("${what} overflows i64")
+    }
+}

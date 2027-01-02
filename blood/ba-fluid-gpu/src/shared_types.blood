@@ -1,0 +1,147 @@
+namespace ba_fluid_gpu
+
+// Shared domain constants and cross-module data types (breaks circular deps cleanly).
+
+pub const MIN_GRID_RES: u32 = 8u32
+pub const MAX_GRID_RES: u32 = 512u32
+pub const BRICK_DIM: u32 = 8u32
+pub const BRICK_VOXELS: u32 = 512u32
+pub const LIQUID_GRID_BYTES_PER_CELL: u64 = 132u64
+pub const GAS_GRID_BYTES_PER_CELL: u64 = 108u64
+pub const INITIAL_LIQUID_COLLIDERS: u64 = 16384u64
+pub const INITIAL_GAS_COLLIDERS: u64 = 4096u64
+pub const COLLIDER_SLAB_BYTES: u64 = 16384u64 * 128u64
+pub const WHITEWATER_STRIDE: u64 = 24u64
+pub const DROPLET_VERTICES: u64 = 42u64
+pub const DROPLET_TRIANGLES: u64 = 80u64
+pub const BALLISTIC_SPHERE_BYTES: u64 = 28u64
+pub const VERSION: str = "0.7.5"
+
+@derive(Eq, Show)
+pub struct SceneValidationIssue {
+    pub code: str
+    pub message: str
+    pub fix_hint: str
+}
+
+@derive(Eq, Show)
+pub struct SceneValidationReport {
+    pub issues: Vec<SceneValidationIssue> = []
+}
+
+pub fn SceneValidationReport.is_clean(r: SceneValidationReport) -> bool {
+    r.issues.is_empty()
+}
+
+/// One 8x8x8 sparse gas brick (512 voxels, x-fastest: x + y*8 + z*64).
+@derive(Eq)
+pub struct GasBrickData {
+    pub brick_coord: [u32; 3]
+    pub density: Vec<f32>
+    pub temperature: Vec<f32>
+    pub flame: Vec<f32>
+    pub velocity: Vec<[f32; 3]>
+}
+
+pub fn GasBrickData.new(brick_coord: [u32; 3], ambient_temp_k: f32) -> GasBrickData {
+    let n = BRICK_VOXELS.to_u64()
+    GasBrickData {
+        brick_coord,
+        density: Vec.filled<f32>(n, 0.0f32),
+        temperature: Vec.filled<f32>(n, ambient_temp_k),
+        flame: Vec.filled<f32>(n, 0.0f32),
+        velocity: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32]),
+    }
+}
+
+pub fn GasBrickData.voxel_index(x: u32, y: u32, z: u32) -> u64 {
+    (x + y * BRICK_DIM + z * BRICK_DIM * BRICK_DIM).to_u64()
+}
+
+pub fn GasBrickData.max_density(b: GasBrickData) -> f32 {
+    let m = 0.0f32
+    for v in b.density {
+        if v > m { m = v }
+    }
+    m
+}
+
+pub fn GasBrickData.max_temperature(b: GasBrickData) -> f32 {
+    let m = 0.0f32
+    for v in b.temperature {
+        if v > m { m = v }
+    }
+    m
+}
+
+/// Sparse-brick snapshot of a gas/smoke/fire frame (input to OpenVDB 224 writer).
+@derive(Eq)
+pub struct GasVolumeFrame {
+    pub frame: u32 = 0u32
+    pub resolution: [u32; 3] = [8u32, 8u32, 8u32]
+    pub domain_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub voxel_size: f32 = 0.05f32
+    pub active_bricks: Vec<GasBrickData> = []
+    pub total_density: f64 = 0.0f64
+    pub max_temp_k: f32 = 0.0f32
+    pub step_ms: f64 = 0.0f64
+}
+
+pub fn GasVolumeFrame.brick_count(f: GasVolumeFrame) -> u64 { f.active_bricks.len() }
+pub fn GasVolumeFrame.is_empty(f: GasVolumeFrame) -> bool { f.active_bricks.is_empty() }
+
+/// 28-byte parametric ballistic primary-liquid droplet stored in BFLD v2.
+/// Always expanded as a closed watertight smooth sphere mesh (42v/80t or shared
+/// instanced smooth sphere mesh) — never a single-sided PointCloud — so water
+/// double-refraction and blood Beer-Lambert absorption remain physically exact.
+@derive(Copy, Eq, Show)
+pub struct BallisticSphere {
+    pub centre: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub radius: f32 = 0.0f32
+    pub velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
+/// Extracted fluid triangle mesh with smooth normals and motion-blur velocities.
+@derive(Eq)
+pub struct FluidMesh {
+    pub positions: Vec<[f32; 3]> = []
+    pub normals: Vec<[f32; 3]> = []
+    pub velocities: Vec<[f32; 3]> = []
+    pub indices: Vec<u32> = []
+    pub active_cells: u32 = 0u32
+    pub vertex_overflow: bool = false
+    pub triangle_overflow: bool = false
+    pub extract_ms: f64 = 0.0f64
+}
+
+pub fn FluidMesh.empty() -> FluidMesh { FluidMesh {} }
+pub fn FluidMesh.vertex_count(m: FluidMesh) -> u64 { m.positions.len() }
+pub fn FluidMesh.triangle_count(m: FluidMesh) -> u64 { m.indices.len() / 3u64 }
+pub fn FluidMesh.is_empty(m: FluidMesh) -> bool { m.positions.is_empty() || m.indices.len() < 3u64 }
+
+/// Extracted Marching Cubes surface paired with unexpanded 28B parametric ballistic spheres.
+@derive(Eq)
+pub struct ExtractedFluidMesh {
+    pub mesh: FluidMesh = FluidMesh {}
+    pub spheres: Vec<BallisticSphere> = []
+    pub droplets: Vec<ba_fluid_gpu.droplet_physics.BallisticDroplet> = []
+    pub mist_volume_m3: f64 = 0.0f64
+    pub mist_mass_kg: f64 = 0.0f64
+    pub squeezed_volume_m3: f64 = 0.0f64
+}
+
+/// Named per-vertex (or per-drop, 1x for spray) scalar attribute column.
+@derive(Eq, Show)
+pub struct PointField {
+    pub name: str
+    pub values: Vec<f32>
+}
+
+/// Playable surface mesh with its scalar POINT attribute columns.
+@derive(Eq)
+pub struct Surface {
+    pub mesh: FluidMesh = FluidMesh {}
+    pub scalars: Vec<PointField> = []
+}
+
+pub fn Surface.empty() -> Surface { Surface {} }

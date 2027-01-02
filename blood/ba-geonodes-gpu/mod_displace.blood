@@ -1,0 +1,217 @@
+// Displace modifier: procedural noise/voronoi/wave/height texture displacement.
+// Faithful port of crates/ba-geonodes-gpu/src/modifiers/displace.rs and displace.wgsl.
+
+namespace ba_geonodes_gpu
+
+@derive(Eq, Show)
+pub enum Texture {
+    Noise {
+        scale: f32
+        detail: u32
+        roughness: f32
+    }
+    Voronoi {
+        scale: f32
+    }
+    Wave {
+        scale: f32
+        distortion: f32
+        phase: f32
+    }
+    /// Row-major grayscale samples, bilinear filtering with clamped UVs.
+    Height {
+        size: [u32; 2]
+        pixels: Vec<f32>
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Normal
+    X
+    Y
+    Z
+}
+
+@derive(Eq, Show)
+pub struct Displace {
+    pub texture: Texture
+    pub direction: Direction
+    pub strength: f32
+    pub midlevel: f32
+}
+
+pub fn Texture.sample(t: Texture, p: Vec3, uv: Vec2) -> f32 {
+    match t {
+        .Noise { scale, detail, roughness } => {
+            let sp = Vec3.new(p.x * scale, p.y * scale, p.z * scale)
+            noise3d(sp, detail, roughness)
+        }
+        .Voronoi { scale } => {
+            let sp = Vec3.new(p.x * scale, p.y * scale, p.z * scale)
+            voronoi3d(sp)
+        }
+        .Wave { scale, distortion, phase } => {
+            let wave = p.x * scale + distortion * std.f32.sin(p.y * scale) + phase
+            0.5f32 + 0.5f32 * std.f32.sin(wave)
+        }
+        .Height { size, pixels } => {
+            let w = size[0u64]
+            let h = size[1u64]
+            let clamped = Vec2.min(Vec2.max(uv, Vec2.ZERO), Vec2.ONE)
+            let wf = (w - 1u32).to_f32()
+            let hf = (h - 1u32).to_f32()
+            let xy_x = clamped.x * wf
+            let xy_y = clamped.y * hf
+            let x = std.f32.to_u32_sat(xy_x)
+            let y = std.f32.to_u32_sat(xy_y)
+            let ax = if x > w - 1u32 { w - 1u32 } else { x }
+            let ay = if y > h - 1u32 { h - 1u32 } else { y }
+            let bx = if ax < w - 1u32 { ax + 1u32 } else { ax }
+            let by = if ay < h - 1u32 { ay + 1u32 } else { ay }
+            let tx = xy_x - std.f32.floor(xy_x)
+            let ty = xy_y - std.f32.floor(xy_y)
+            let row_y = ay.to_u64() * w.to_u64()
+            let row_y1 = by.to_u64() * w.to_u64()
+            let pa = pixels[row_y + ax.to_u64()]
+            let pb = pixels[row_y + bx.to_u64()]
+            let a = pa + (pb - pa) * tx
+            let qa = pixels[row_y1 + ax.to_u64()]
+            let qb = pixels[row_y1 + bx.to_u64()]
+            let b = qa + (qb - qa) * tx
+            a + (b - a) * ty
+        }
+    }
+}
+
+pub fn Displace.validate(op: Displace) fails { Error } {
+    if !(std.f32.is_finite(op.strength) && std.f32.is_finite(op.midlevel)) {
+        fail err("invalid displacement")
+    }
+    let valid = match op.texture {
+        .Noise { scale, detail, roughness } => {
+            std.f32.is_finite(scale) && detail <= 30u32 && roughness >= 0.0f32 && roughness <= 1.0f32
+        }
+        .Voronoi { scale } => std.f32.is_finite(scale),
+        .Wave { scale, distortion, phase } => {
+            std.f32.is_finite(scale) && std.f32.is_finite(distortion) && std.f32.is_finite(phase)
+        }
+        .Height { size, pixels } => {
+            let w = size[0u64]
+            let h = size[1u64]
+            let dims_ok = w > 0u32 && h > 0u32
+            let count_ok = w.to_u64() * h.to_u64() == pixels.len()
+            let all_finite = true
+            let pi = 0u64
+            while pi < pixels.len() {
+                if !std.f32.is_finite(pixels[pi]) {
+                    all_finite = false
+                }
+                pi = pi + 1u64
+            }
+            dims_ok && count_ok && all_finite
+        }
+    }
+    if !valid {
+        fail err("invalid texture parameters")
+    }
+}
+
+pub fn Displace.apply(op: Displace, mut e: Engine, m: Mesh) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    op.validate()?
+    m.validate()?
+    if m.vertex_count() == 0u64 || op.strength == 0.0f32 {
+        return m.clone()
+    }
+    if !e.is_gpu() {
+        return op.apply_cpu(mut e, m)?
+    }
+    let (kind, p_a, p_b, p_c) = match op.texture {
+        .Noise { scale, detail, roughness } => (
+            0u32,
+            std.f32.to_bits(scale),
+            detail,
+            std.f32.to_bits(roughness)
+        ),
+        .Voronoi { scale } => (1u32, std.f32.to_bits(scale), 0u32, 0u32),
+        .Wave { scale, distortion, phase } => (
+            2u32,
+            std.f32.to_bits(scale),
+            std.f32.to_bits(distortion),
+            std.f32.to_bits(phase)
+        ),
+        .Height { size, .. } => (3u32, size[0u64], size[1u64], 0u32),
+    }
+    let dummy: Vec<f32> = Vec.filled(1u64, 0.0f32)
+    let pixels_buf: Buf = match op.texture {
+        .Height { pixels, .. } => e.upload_f32(pixels.view_of())?,
+        .Noise { .. } => e.upload_f32(dummy.view_of())?,
+        .Voronoi { .. } => e.upload_f32(dummy.view_of())?,
+        .Wave { .. } => e.upload_f32(dummy.view_of())?,
+    }
+    defer { e.release(pixels_buf) }
+    let vcount = m.vertex_count()
+    let dst = e.alloc(vcount, 4u32)?
+    let vc = check_size(vcount)?
+    let dir_code = match op.direction {
+        .Normal => 0u32
+        .X => 1u32
+        .Y => 2u32
+        .Z => 3u32
+    }
+    let bindings: Vec<BufBind> = Vec.with_capacity(5u64)
+    bindings.push(BufBind.ro_f32(0u32, m.positions.clone()))
+    bindings.push(BufBind.ro_f32(1u32, m.normals.clone()))
+    bindings.push(BufBind.ro_f32(2u32, m.uvs.clone()))
+    bindings.push(BufBind.ro_f32(3u32, pixels_buf.clone()))
+    bindings.push(BufBind.rw_f32(0u32, dst.clone()))
+    e.dispatch(
+        KernelId.Displace,
+        vcount,
+        bindings.view_of(),
+        [
+            vc,
+            0u32,
+            kind,
+            p_a,
+            p_b,
+            p_c,
+            std.f32.to_bits(op.strength),
+            std.f32.to_bits(op.midlevel),
+            dir_code,
+            0u32,
+            0u32,
+            0u32,
+        ],
+    )?
+    m.with_positions(mut e, move dst)?
+}
+
+pub fn Displace.apply_cpu(op: Displace, mut e: Engine, m: Mesh) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    op.validate()?
+    m.validate()?
+    if m.vertex_count() == 0u64 || op.strength == 0.0f32 {
+        return m.clone()
+    }
+    let normals = m.normals.cpu_vec4()?
+    let uvs = m.uvs.cpu_vec2()?
+    let src = m.positions.cpu_vec4()?
+    let positions: Vec<Vec4> = Vec.with_capacity(m.vertex_count())
+    let i = 0u64
+    while i < src.len() {
+        let p = src[i]
+        let pc = p.truncate()
+        let dir = match op.direction {
+            .Normal => normals[i].truncate()
+            .X => Vec3.X
+            .Y => Vec3.Y
+            .Z => Vec3.Z
+        }
+        let offset = op.strength * (op.texture.sample(pc, uvs[i]) - op.midlevel)
+        let moved = pc.add(dir.scale(offset))
+        positions.push(Vec4.new(moved.x, moved.y, moved.z, 1.0f32))
+        i = i + 1u64
+    }
+    let out = e.upload_vec4(positions.view_of())?
+    m.with_positions(mut e, move out)?
+}

@@ -1,0 +1,719 @@
+namespace ba_snow_gpu
+
+// Bit-for-bit port of crates/ba-snow-gpu/shaders/full.wgsl (18 kernels).
+//
+// UBO (binding 0): SOLVER_UBO_WORDS = 40 words (k_load_frame plus capacity
+// words CAP_FULL_KEYS 32, CAP_CELLS 33, CAP_CELL_CHUNKS 34).
+// arrayLength replacements:
+//   capacity()       = u_param(CAP_FULL_KEYS) - 1
+//   arrayLength(cells) = u_param(CAP_CELLS)
+//   top_base()       = u_param(CAP_CELL_CHUNKS) - 65536
+//
+// Storage bindings (only the subset each entry point uses is opened):
+//   RO: 8=place_in, 9=strain_a_in, 10=strain_b_in, 11=motion_in,
+//       13=shapes, 14=poses, 15=lattice
+//   RW: 16=place_out, 17=strain_a_out, 18=strain_b_out, 19=motion_out,
+//       20=keys, 21=found, 22=spot, 23=chunks
+//   AT: 24=counters(U), 25=pages(U), 26=cells(U), 27=stir(U), 28=busy(U),
+//       29=tile_wake(U), 30=args(U, plain load/store via rw_buf(30))
+//
+// place_in and strain_b_in are never written in full.wgsl (verified against
+// all 311 lines), so they are opened read-only at slots 8 and 10.
+// Every entry point uses the 2D ROW=65535 dispatch (k_flat_id / k_group_idx).
+
+priv const KFU_CLAIM: u32 = 0x80000000u32
+priv const KFU_HALO_BIT: u32 = 0x80000000u32
+
+// ---------------------------------------------------------------------------
+// Helpers (kfu_ prefix)
+// ---------------------------------------------------------------------------
+
+priv fn kfu_u3s(v: graphics.shaders.Uint) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    ku3(v, v, v)
+}
+
+priv fn kfu_capacity() -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    u_param(CAP_FULL_KEYS).sub(ku(1u32))
+}
+
+priv fn kfu_top_base() -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    u_param(CAP_CELL_CHUNKS).sub(ku(65536u32))
+}
+
+priv fn kfu_stamp(frame: KFrame, level: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    frame.control.x.mul(ku(4u32)).add(level)
+}
+
+priv fn kfu_level_of(
+    stir: graphics.shaders.RWBufferU32,
+    key: graphics.shaders.Uint,
+    frame: KFrame,
+) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let s = stir.atomic_load(key)
+    let st0 = frame.control.x.mul(ku(4u32))
+    k_sel_u(s.ge(st0), s.bit_and(ku(3u32)), ku(0u32))
+}
+
+priv fn kfu_mark_tile_wake(
+    tile_wake: graphics.shaders.RWBufferU32,
+    frame: KFrame,
+    b: graphics.shaders.UVec3,
+    r: graphics.shaders.Uint,
+) needs { graphics.shaders.ComputeBuild } {
+    let pages3 = k_u4_xyz(frame.pages)
+    let td = k_u3_shr(pages3.add(kfu_u3s(ku(3u32))), 2u32)
+    let rr = kfu_u3s(r)
+    let lo = k_u3_shr(b.sub(b.min(rr)), 2u32)
+    let hi = k_u3_shr(b.add(rr), 2u32).min(td.sub(kfu_u3s(ku(1u32))))
+    let z = graphics.shaders.begin_for(lo.z, hi.z.add(ku(1u32)), K_UNBOUNDED_ITERS)
+        let y = graphics.shaders.begin_for(lo.y, hi.y.add(ku(1u32)), K_UNBOUNDED_ITERS)
+            let x = graphics.shaders.begin_for(lo.x, hi.x.add(ku(1u32)), K_UNBOUNDED_ITERS)
+                let ti = x.add(td.x.mul(y.add(td.y.mul(z))))
+                graphics.shaders.begin_if(tile_wake.atomic_load(ti).eq(ku(0u32)))
+                    tile_wake.atomic_store(ti, ku(1u32))
+                graphics.shaders.end_if()
+            graphics.shaders.end_for()
+        graphics.shaders.end_for()
+    graphics.shaders.end_for()
+}
+
+priv fn kfu_spread(
+    stir: graphics.shaders.RWBufferU32,
+    frame: KFrame,
+    key: graphics.shaders.Uint,
+    level: graphics.shaders.Uint,
+) needs { graphics.shaders.ComputeBuild } {
+    let pages3 = k_u4_xyz(frame.pages)
+    let b = k_unpage(key, pages3)
+    let st = kfu_stamp(frame, level)
+    let kk = graphics.shaders.begin_for(ku(0u32), ku(27u32), 27u32)
+        let kx = kk.rem(ku(3u32))
+        let ky = kk.div(ku(3u32)).rem(ku(3u32))
+        let kz = kk.div(ku(9u32))
+        let nb = ku3(
+            b.x.add(kx).sub(ku(1u32)),
+            b.y.add(ky).sub(ku(1u32)),
+            b.z.add(kz).sub(ku(1u32)),
+        )
+        let n = k_page_of(nb, pages3)
+        graphics.shaders.begin_if(stir.atomic_load(n).lt(st))
+            let _ = stir.atomic_max(n, st)
+        graphics.shaders.end_if()
+    graphics.shaders.end_for()
+}
+
+priv fn kfu_scan_lane_step(
+    lane: graphics.shaders.SharedU32,
+    li: graphics.shaders.Uint,
+    s: u32,
+    mask: u32,
+) needs { graphics.shaders.ComputeBuild } {
+    let bit = ku(s)
+    let src_mask = ku(mask).bit_not()
+    let src_add = ku(s - 1u32)
+    graphics.shaders.begin_if(li.bit_and(bit).eq(ku(0u32)).not())
+        let src = li.bit_and(src_mask).add(src_add)
+        let acc = lane.load(li).add(lane.load(src))
+        lane.store(li, acc)
+    graphics.shaders.end_if()
+    graphics.shaders.workgroup_barrier()
+}
+
+priv fn kfu_shared_scan(
+    lane: graphics.shaders.SharedU32,
+    li: graphics.shaders.Uint,
+) needs { graphics.shaders.ComputeBuild } {
+    graphics.shaders.workgroup_barrier()
+    kfu_scan_lane_step(lane, li, 1u32, 1u32)
+    kfu_scan_lane_step(lane, li, 2u32, 3u32)
+    kfu_scan_lane_step(lane, li, 4u32, 7u32)
+    kfu_scan_lane_step(lane, li, 8u32, 15u32)
+    kfu_scan_lane_step(lane, li, 16u32, 31u32)
+    kfu_scan_lane_step(lane, li, 32u32, 63u32)
+    kfu_scan_lane_step(lane, li, 64u32, 127u32)
+    kfu_scan_lane_step(lane, li, 128u32, 255u32)
+}
+
+// ---------------------------------------------------------------------------
+// full_begin
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_begin() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let counters = rw_atom_u(24u32)
+        let args = rw_buf(30u32)
+        counters.atomic_store(ku(4u32), ku(0u32))
+        counters.atomic_store(ku(5u32), ku(0u32))
+        counters.atomic_store(ku(6u32), ku(0u32))
+        counters.atomic_store(ku(10u32), ku(0u32))
+        counters.atomic_store(ku(11u32), ku(0u32))
+        counters.atomic_store(ku(15u32), ku(0u32))
+        let c0 = counters.atomic_load(ku(0u32))
+        args.set_u4_at(ku(0u32), k_groups_u4(c0, 256u32))
+        kc_finish(1u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_forget
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_forget() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let keys = rw_buf(20u32)
+        let pages = rw_atom_u(25u32)
+        let cap = kfu_capacity()
+        let i = k_flat_id(64u32)
+        let live = keys.u(cap)
+        graphics.shaders.begin_if(i.lt(live))
+            let key = keys.u(i)
+            pages.atomic_store(key, ku(0u32))
+        graphics.shaders.end_if()
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_claim
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_claim() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let frame = k_load_frame()
+        let place_in = ro_buf(8u32)
+        let strain_b_in = ro_buf(10u32)
+        let found = rw_buf(21u32)
+        let spot = rw_buf(22u32)
+        let counters = rw_atom_u(24u32)
+        let pages = rw_atom_u(25u32)
+        let cap = kfu_capacity()
+        let i = k_flat_id(256u32)
+        graphics.shaders.return_if(i.ge(counters.atomic_load(ku(0u32))))
+        let pi = place_in.u4_at(i)
+        let b = k_block_of(ku3(pi.x, pi.y, pi.z))
+        let attr = strain_b_in.u(i.mul(ku(4u32)).add(ku(3u32)))
+        let pages3 = k_u4_xyz(frame.pages)
+        let dead = attr.eq(ku(K_DEAD))
+        let oob = k_u3_any_lt(b, kfu_u3s(ku(2u32))).or(
+            k_u3_any_ge(b, pages3.sub(kfu_u3s(ku(2u32))))
+        )
+        graphics.shaders.begin_if(dead.or(oob))
+            graphics.shaders.begin_if(dead.not())
+                let _ = counters.atomic_add(ku(8u32), ku(1u32))
+            graphics.shaders.end_if()
+            spot.set_u(i.mul(ku(2u32)), ku(K_NONE))
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let key = k_page_of(b, pages3)
+        spot.set_u(i.mul(ku(2u32)), key)
+        graphics.shaders.return_if(k_ne_u(pages.atomic_load(key), ku(0u32)))
+        graphics.shaders.begin_if(pages.atomic_or(key, ku(KFU_CLAIM)).eq(ku(0u32)))
+            let n = counters.atomic_add(ku(4u32), ku(1u32))
+            graphics.shaders.begin_if(n.lt(cap))
+                found.set_u(n, key)
+            graphics.shaders.begin_else()
+                let _ = counters.atomic_or(ku(7u32), ku(2u32))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_plan
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_plan() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let counters = rw_atom_u(24u32)
+        let args = rw_buf(30u32)
+        let cap = kfu_capacity()
+        let n = counters.atomic_load(ku(4u32)).min(cap)
+        args.set_u4_at(ku(7u32), k_groups_u4(n.max(ku(1u32)), 64u32))
+        let chunks = n.add(ku(4u32)).div(ku(4u32))
+        args.set_u4_at(ku(8u32), k_rows_u4(chunks))
+        args.set_u4_at(ku(9u32), k_groups_u4(chunks, 256u32))
+        kc_finish(1u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_measure
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_measure() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let frame = k_load_frame()
+        let place_in = ro_buf(8u32)
+        let strain_a_in = ro_buf(9u32)
+        let strain_b_in = ro_buf(10u32)
+        let motion_in = ro_buf(11u32)
+        let spot = rw_buf(22u32)
+        let counters = rw_atom_u(24u32)
+        let stir = rw_atom_u(27u32)
+        let tile_wake = rw_atom_u(29u32)
+        let i = k_flat_id(256u32)
+        graphics.shaders.return_if(i.ge(counters.atomic_load(ku(0u32))))
+        let spx = spot.u(i.mul(ku(2u32)))
+        graphics.shaders.return_if(spx.eq(ku(K_NONE)))
+        let pi = place_in.u4_at(i)
+        let attr = strain_b_in.u(i.mul(ku(4u32)).add(ku(3u32)))
+        let fresh = k_ne_u(attr.bit_and(ku(K_FRESH)), ku(0u32))
+        let s_xyz = strain_a_in.f3(i.mul(ku(4u32)))
+        let m_xyz = motion_in.f3(i.mul(ku(4u32)))
+        let v = k_sel_v3(fresh, s_xyz, m_xyz)
+        let speed = v.length()
+        let dense = pi.w.as_f32().max(kf(0.0f32))
+        graphics.shaders.begin_if(counters.atomic_load(ku(15u32)).as_f32().lt(dense))
+            let _ = counters.atomic_max(ku(15u32), dense.as_uint())
+        graphics.shaders.end_if()
+        graphics.shaders.return_if(fresh.not().and(speed.le(frame.wake.x)))
+        let key = spx
+        graphics.shaders.begin_if(counters.atomic_load(ku(10u32)).as_f32().lt(speed))
+            let _ = counters.atomic_max(ku(10u32), speed.as_uint())
+        graphics.shaders.end_if()
+        let s2 = kfu_stamp(frame, ku(2u32))
+        graphics.shaders.begin_if(fresh.not().and(speed.le(frame.carry.y)))
+            graphics.shaders.begin_if(stir.atomic_load(key).lt(s2))
+                let _ = stir.atomic_max(key, s2)
+            graphics.shaders.end_if()
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let s3 = kfu_stamp(frame, ku(3u32))
+        let pages3 = k_u4_xyz(frame.pages)
+        let wakeb = k_unpage(key, pages3)
+        graphics.shaders.begin_if(stir.atomic_load(key).lt(s3))
+            graphics.shaders.begin_if(stir.atomic_max(key, s3).lt(s3))
+                kfu_mark_tile_wake(tile_wake, frame, wakeb, ku(2u32))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let vterm = frame.gravity.xyz().times(kf(0.5f32)).times(frame.wake.w).times(frame.wake.w)
+        let path = v.times(frame.wake.y).div(kv3s(frame.origin_dx.w)).add(vterm)
+        let steps = path.length().div(kf(3.0f32)).ceil().to_uint()
+        let at = k_u3_to_v3(ku3(pi.x, pi.y, pi.z)).div(kv3s(kf(K_FX)))
+        let lim = k_u3_to_v3(pages3.mul(ku3(ku(4u32), ku(4u32), ku(4u32)))).sub(kv3s(kf(8.0f32)))
+        let ss = graphics.shaders.begin_for(ku(1u32), steps.add(ku(1u32)), K_UNBOUNDED_ITERS)
+            let frac = ss.to_f32().div(steps.to_f32())
+            let q = at.add(path.times(frac)).sub(kv3s(kf(0.5f32)))
+            let oobq = k_v3_any_lt(q, kv3s(kf(8.0f32))).or(k_v3_any_ge(q, lim))
+            graphics.shaders.break_if(oobq)
+            let kb = k_u3_shr(k_v3_to_u3(q), 2u32)
+            let kk = k_page_of(kb, pages3)
+            graphics.shaders.begin_if(stir.atomic_load(kk).lt(s3))
+                graphics.shaders.begin_if(stir.atomic_max(kk, s3).lt(s3))
+                    kfu_mark_tile_wake(tile_wake, frame, kb, ku(2u32))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_classify
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_classify() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let col_fn = kcol_define_collide()
+        let frame = k_load_frame()
+        let found = rw_buf(21u32)
+        let counters = rw_atom_u(24u32)
+        let stir = rw_atom_u(27u32)
+        let busy = rw_atom_u(28u32)
+        let tile_wake = rw_atom_u(29u32)
+        let cap = kfu_capacity()
+        let i = k_flat_id(64u32)
+        let limit = counters.atomic_load(ku(4u32)).min(cap)
+        graphics.shaders.return_if(i.ge(limit))
+        let key = found.u(i)
+        let dx = frame.origin_dx.w
+        let flags = frame.carry.w.as_uint()
+        let moving = graphics.shaders.local_bool(
+            kfu_level_of(stir, key, frame).eq(ku(3u32)).or(
+                k_ne_u(flags.bit_and(ku(1u32)), ku(0u32))
+            )
+        )
+        let pages3 = k_u4_xyz(frame.pages)
+        graphics.shaders.begin_if(moving.get().not())
+            let x = frame.origin_dx.xyz().add(
+                k_u3_to_v3(k_unpage(key, pages3))
+                    .times(kf(4.0f32))
+                    .add(kv3s(kf(2.5f32)))
+                    .times(dx)
+            )
+            let last = frame.wake.w.to_uint().sub(ku(1u32))
+            let samples = k_clamp_u(
+                frame.carry.z.mul(kf(0.25f32)).ceil().to_uint(),
+                ku(4u32),
+                last.add(ku(4u32))
+            )
+            let c = graphics.shaders.begin_for(ku(0u32), frame.pages.w, K_UNBOUNDED_ITERS)
+                graphics.shaders.break_if(moving.get())
+                let s = graphics.shaders.begin_for(ku(0u32), samples.add(ku(1u32)), K_UNBOUNDED_ITERS)
+                    let step = last.mul(s).div(samples)
+                    let hit = kcol_call_collide(col_fn, c, step, x)
+                    let speed = hit.velocity.length()
+                    let reach = frame.wake.z.add(kf(4.4f32)).mul(dx).add(
+                        speed.mul(frame.wake.y).mul(kf(0.52f32)).div(samples.to_f32())
+                    )
+                    graphics.shaders.begin_if(speed.gt(kf(1.0e-6f32)).and(hit.phi.lt(reach)))
+                        moving.set(kb(true))
+                        graphics.shaders.break_loop()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_for()
+            graphics.shaders.end_for()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(moving.get())
+            busy.atomic_store(key, frame.control.x)
+            let _ = stir.atomic_max(key, kfu_stamp(frame, ku(3u32)))
+            kfu_mark_tile_wake(tile_wake, frame, k_unpage(key, pages3), ku(2u32))
+        graphics.shaders.begin_else()
+            graphics.shaders.begin_if(kfu_level_of(stir, key, frame).eq(ku(2u32)))
+                busy.atomic_store(key, frame.control.x)
+                kfu_mark_tile_wake(tile_wake, frame, k_unpage(key, pages3), ku(1u32))
+            graphics.shaders.begin_else()
+                let seen = busy.atomic_load(key)
+                let quiet = k_ne_u(seen, ku(0u32)).and(
+                    frame.control.x.sub(seen).lt(frame.control.y)
+                )
+                graphics.shaders.begin_if(quiet)
+                    let _ = stir.atomic_max(key, kfu_stamp(frame, ku(2u32)))
+                    kfu_mark_tile_wake(tile_wake, frame, k_unpage(key, pages3), ku(1u32))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_wake_near
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_wake_near() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let frame = k_load_frame()
+        let found = rw_buf(21u32)
+        let counters = rw_atom_u(24u32)
+        let stir = rw_atom_u(27u32)
+        let cap = kfu_capacity()
+        let i = k_flat_id(64u32)
+        let limit = counters.atomic_load(ku(4u32)).min(cap)
+        graphics.shaders.return_if(i.ge(limit))
+        let key = found.u(i)
+        graphics.shaders.begin_if(kfu_level_of(stir, key, frame).eq(ku(3u32)))
+            kfu_spread(stir, frame, key, ku(2u32))
+        graphics.shaders.end_if()
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_hold_ring
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_hold_ring() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let frame = k_load_frame()
+        let found = rw_buf(21u32)
+        let counters = rw_atom_u(24u32)
+        let stir = rw_atom_u(27u32)
+        let cap = kfu_capacity()
+        let i = k_flat_id(64u32)
+        let limit = counters.atomic_load(ku(4u32)).min(cap)
+        graphics.shaders.return_if(i.ge(limit))
+        let key = found.u(i)
+        graphics.shaders.begin_if(kfu_level_of(stir, key, frame).ge(ku(2u32)))
+            kfu_spread(stir, frame, key, ku(1u32))
+        graphics.shaders.end_if()
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_order
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_order() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let frame = k_load_frame()
+        let keys = rw_buf(20u32)
+        let found = rw_buf(21u32)
+        let counters = rw_atom_u(24u32)
+        let pages = rw_atom_u(25u32)
+        let stir = rw_atom_u(27u32)
+        let cap = kfu_capacity()
+        let i = k_flat_id(64u32)
+        let n = counters.atomic_load(ku(4u32)).min(cap)
+        graphics.shaders.begin_if(i.eq(ku(0u32)))
+            keys.set_u(cap, n)
+        graphics.shaders.end_if()
+        graphics.shaders.return_if(i.ge(n))
+        let key = found.u(i)
+        let slot = graphics.shaders.local_u32(ku(0u32))
+        graphics.shaders.begin_if(kfu_level_of(stir, key, frame).ge(ku(1u32)))
+            slot.set(counters.atomic_add(ku(5u32), ku(1u32)))
+        graphics.shaders.begin_else()
+            let tail = counters.atomic_add(ku(6u32), ku(1u32))
+            slot.set(n.sub(ku(1u32)).sub(tail))
+        graphics.shaders.end_if()
+        keys.set_u(slot.get(), key)
+        pages.atomic_store(key, slot.get().add(ku(1u32)))
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_zero_cells
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_zero_cells() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let cells = rw_atom_u(26u32)
+        let li = graphics.shaders.local_index()
+        let g = k_group_idx()
+        let limit = u_param(CAP_CELLS).div(ku(256u32))
+        graphics.shaders.return_if(g.ge(limit))
+        let idx = g.mul(ku(256u32)).add(li)
+        cells.atomic_store(idx, ku(0u32))
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_count
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_count() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let place_in = ro_buf(8u32)
+        let spot = rw_buf(22u32)
+        let counters = rw_atom_u(24u32)
+        let pages = rw_atom_u(25u32)
+        let cells = rw_atom_u(26u32)
+        let cap = kfu_capacity()
+        let i = k_flat_id(256u32)
+        graphics.shaders.return_if(i.ge(counters.atomic_load(ku(0u32))))
+        let spx = spot.u(i.mul(ku(2u32)))
+        graphics.shaders.return_if(spx.eq(ku(K_NONE)))
+        let slot = pages.atomic_load(spx).sub(ku(1u32))
+        graphics.shaders.begin_if(slot.ge(cap))
+            spot.set_u(i.mul(ku(2u32)), ku(K_NONE))
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let pi = place_in.u4_at(i)
+        let pp = ku3(pi.x, pi.y, pi.z)
+        let c = k_u3_shr(pp.sub(kfu_u3s(ku(K_HALF_CELL))), 18u32).bit_and(kfu_u3s(ku(3u32)))
+        let bin = slot.mul(ku(64u32)).add(c.x).add(ku(4u32).mul(c.y)).add(ku(16u32).mul(c.z))
+        let old = cells.atomic_add(bin, ku(1u32))
+        spot.set_u2_at(i, ku2(bin, old))
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_scan_cells
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_scan_cells() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let scan_lane = graphics.shaders.shared_u32(256u32)
+        let chunks = rw_buf(23u32)
+        let cells = rw_atom_u(26u32)
+        let li = graphics.shaders.local_index()
+        let g = k_group_idx()
+        let limit = u_param(CAP_CELLS).div(ku(256u32))
+        graphics.shaders.uniform_return_if(g.ge(limit))
+        let i = g.mul(ku(256u32)).add(li)
+        let own = cells.atomic_load(i)
+        scan_lane.store(li, own)
+        kfu_shared_scan(scan_lane, li)
+        cells.atomic_store(i, scan_lane.load(li).sub(own))
+        graphics.shaders.begin_if(li.eq(ku(255u32)))
+            chunks.set_u(g, scan_lane.load(ku(255u32)))
+        graphics.shaders.end_if()
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_scan_chunks
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_scan_chunks() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let scan_lane = graphics.shaders.shared_u32(256u32)
+        let chunks = rw_buf(23u32)
+        let counters = rw_atom_u(24u32)
+        let cap = kfu_capacity()
+        let li = graphics.shaders.local_index()
+        let g = k_group_idx()
+        let n = counters.atomic_load(ku(4u32)).min(cap).add(ku(4u32)).div(ku(4u32))
+        let groups = k_ceil_div_u(n, ku(256u32))
+        graphics.shaders.uniform_return_if(g.ge(groups))
+        let i = g.mul(ku(256u32)).add(li)
+        let own = graphics.shaders.local_u32(ku(0u32))
+        graphics.shaders.begin_if(i.lt(n))
+            own.set(chunks.u(i))
+        graphics.shaders.end_if()
+        scan_lane.store(li, own.get())
+        kfu_shared_scan(scan_lane, li)
+        graphics.shaders.begin_if(i.lt(n))
+            chunks.set_u(i, scan_lane.load(li).sub(own.get()))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(li.eq(ku(255u32)))
+            chunks.set_u(kfu_top_base().add(g), scan_lane.load(ku(255u32)))
+        graphics.shaders.end_if()
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_scan_top
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_scan_top() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let chunks = rw_buf(23u32)
+        let counters = rw_atom_u(24u32)
+        let cap = kfu_capacity()
+        let n = counters.atomic_load(ku(4u32)).min(cap).add(ku(4u32)).div(ku(4u32))
+        let base = kfu_top_base()
+        let sum = graphics.shaders.local_u32(ku(0u32))
+        let count = k_ceil_div_u(n, ku(256u32))
+        let c = graphics.shaders.begin_for(ku(0u32), count, K_UNBOUNDED_ITERS)
+            let own = graphics.shaders.local_u32(chunks.u(base.add(c)))
+            chunks.set_u(base.add(c), sum.get())
+            sum.set(sum.get().add(own.get()))
+        graphics.shaders.end_for()
+        counters.atomic_store(ku(14u32), sum.get())
+        kc_finish(1u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_scan_finish
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_scan_finish() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let chunks = rw_buf(23u32)
+        let cells = rw_atom_u(26u32)
+        let li = graphics.shaders.local_index()
+        let g = k_group_idx()
+        let limit = u_param(CAP_CELLS).div(ku(256u32))
+        graphics.shaders.return_if(g.ge(limit))
+        let i = g.mul(ku(256u32)).add(li)
+        let addend = chunks.u(g).add(chunks.u(kfu_top_base().add(g.div(ku(256u32)))))
+        let _ = cells.atomic_add(i, addend)
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_move_particles
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_move_particles() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let frame = k_load_frame()
+        let place_in = ro_buf(8u32)
+        let strain_a_in = ro_buf(9u32)
+        let strain_b_in = ro_buf(10u32)
+        let motion_in = ro_buf(11u32)
+        let place_out = rw_buf(16u32)
+        let strain_a_out = rw_buf(17u32)
+        let strain_b_out = rw_buf(18u32)
+        let motion_out = rw_buf(19u32)
+        let keys = rw_buf(20u32)
+        let spot = rw_buf(22u32)
+        let counters = rw_atom_u(24u32)
+        let cells = rw_atom_u(26u32)
+        let stir = rw_atom_u(27u32)
+        let i = k_flat_id(256u32)
+        graphics.shaders.return_if(i.ge(counters.atomic_load(ku(0u32))))
+        let s = spot.u2_at(i)
+        graphics.shaders.return_if(s.x.eq(ku(K_NONE)))
+        let to = cells.atomic_load(s.x).add(s.y)
+        let kx = keys.u(s.x.div(ku(64u32)))
+        let level = kfu_level_of(stir, kx, frame)
+        let sb = strain_b_in.u4_at(i)
+        let attr = sb.w.bit_and(ku(K_FROZEN).bit_not()).bit_or(
+            k_sel_u(level.eq(ku(1u32)), ku(K_FROZEN), ku(0u32))
+        )
+        let p4 = place_in.u4_at(i)
+        place_out.set_u4_at(to, p4)
+        let sa4 = strain_a_in.u4_at(i)
+        strain_a_out.set_u4_at(to, sa4)
+        strain_b_out.set_u4_at(to, ku4(sb.x, sb.y, sb.z, attr))
+        let mi = motion_in.u4_at(i)
+        let keep_motion = k_ne_u(frame.carry.w.as_uint().bit_and(ku(2u32)), ku(0u32))
+        let cond = level.ge(ku(2u32)).or(keep_motion)
+        let mo = k_sel_u4(cond, mi, ku4(ku(0u32), ku(0u32), ku(0u32), mi.w))
+        motion_out.set_u4_at(to, mo)
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_count_halo
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_count_halo() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let frame = k_load_frame()
+        let keys = rw_buf(20u32)
+        let counters = rw_atom_u(24u32)
+        let stir = rw_atom_u(27u32)
+        let cap = kfu_capacity()
+        let i = k_flat_id(64u32)
+        let live = counters.atomic_load(ku(5u32)).min(cap)
+        graphics.shaders.return_if(i.ge(live))
+        let pages3 = k_u4_xyz(frame.pages)
+        let b = k_unpage(keys.u(i), pages3)
+        let kk = graphics.shaders.begin_for(ku(0u32), ku(27u32), 27u32)
+            let kx = kk.rem(ku(3u32))
+            let ky = kk.div(ku(3u32)).rem(ku(3u32))
+            let kz = kk.div(ku(9u32))
+            let nb = ku3(
+                b.x.add(kx).sub(ku(1u32)),
+                b.y.add(ky).sub(ku(1u32)),
+                b.z.add(kz).sub(ku(1u32)),
+            )
+            let n = k_page_of(nb, pages3)
+            graphics.shaders.begin_if(stir.atomic_load(n).bit_and(ku(KFU_HALO_BIT)).eq(ku(0u32)))
+                let old = stir.atomic_or(n, ku(KFU_HALO_BIT))
+                graphics.shaders.begin_if(old.bit_and(ku(KFU_HALO_BIT)).eq(ku(0u32)))
+                    let _ = counters.atomic_add(ku(11u32), ku(1u32))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// full_finish
+// ---------------------------------------------------------------------------
+
+pub fn prog_full_finish() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let counters = rw_atom_u(24u32)
+        let cells = rw_atom_u(26u32)
+        let args = rw_buf(30u32)
+        let cap = kfu_capacity()
+        let n = counters.atomic_load(ku(4u32)).min(cap)
+        graphics.shaders.return_if(
+            k_ne_u(counters.atomic_load(ku(7u32)).bit_and(ku(2u32)), ku(0u32))
+        )
+        let c0 = counters.atomic_load(ku(14u32))
+        counters.atomic_store(ku(0u32), c0)
+        let idx = counters.atomic_load(ku(5u32)).min(n).mul(ku(64u32))
+        let c1 = cells.atomic_load(idx)
+        counters.atomic_store(ku(1u32), c1)
+        args.set_u4_at(ku(0u32), k_groups_u4(c0, 256u32))
+        args.set_u4_at(ku(1u32), k_groups_u4(c1, 256u32))
+        kc_finish(1u32, 1u32, 1u32)?
+    }
+}

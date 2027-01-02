@@ -1,0 +1,442 @@
+namespace ba_cloth_gpu
+
+// Softbody layer constitutive solve and Newmark history (softbody/layer.wgsl +
+// layer.rs). One invocation solves one cell along all three strain axes.
+// Dims (uniform words 0..3): count, stride, width, pad. Dispatch is true 2D:
+// the host launches ceil(count/64) workgroups split into gx x gy, so the index
+// is id.y * width + id.x exactly like global_invocation_id in the shader.
+// Word layouts: Layer (params slot 0) { material[4], envelope[4], reference[4],
+// support[4] } (16 words); loads slot 1 is one vec4 per sample (stride samples
+// per cell); Response (output slot 0) { motion[4], unload[4], velocity[4] }
+// (12 words). Workgroup 64.
+
+priv const kl_F32_MAX: f32 = 3.402823466e38f32
+priv const kl_TWO_EPS: f32 = 2.38418579e-7f32
+// Guarded Newton/bisection is strictly bounded so a shader can never spin on
+// degenerate coefficients or an extreme impulse.
+priv const kl_MAX_ROOT_ITERS: u32 = 64u32
+// Smallest binary32 normal stretch strictly above the compression pole at -1.
+priv const kl_MIN_STRAIN_POS: f32 = 0.99999994f32
+
+priv fn kl_normal_done(x: graphics.shaders.Scalar) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    s_select(x.le(sf(-1.0f32)), sf(kl_MIN_STRAIN_POS).neg(), x)
+}
+
+// Separate tangential and normal solvers so tangential strain x == -1 never
+// evaluates shear / (1 + x)^2; shear axes avoid two divisions per step.
+priv fn kl_root_shear(
+    rhs: graphics.shaders.Scalar,
+    linear: graphics.shaders.Scalar,
+    cubic: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let zero = sf(0.0f32)
+    let half = sf(0.5f32)
+    let fmax = sf(kl_F32_MAX)
+    let bound = rhs.div(linear)
+    let special = bound.abs().le(fmax).not().or(cubic.eq(zero))
+    let lo = graphics.shaders.local_f32(bound.min(zero))
+    let hi = graphics.shaders.local_f32(bound.max(zero))
+    let x = graphics.shaders.local_f32(lo.get().add(hi.get().sub(lo.get()).mul(half)))
+    let result = graphics.shaders.local_f32(bound)
+    let done = graphics.shaders.local_bool(sb(false))
+    graphics.shaders.begin_if(special)
+        done.set(sb(true))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(done.get().not())
+        let x_ok = x.get().gt(lo.get()).and(x.get().lt(hi.get()))
+        graphics.shaders.begin_if(x_ok.not())
+            result.set(x.get())
+            done.set(sb(true))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(done.get().not())
+        let _ = graphics.shaders.begin_for(su(0u32), su(kl_MAX_ROOT_ITERS), kl_MAX_ROOT_ITERS)
+            let xv = x.get()
+            let k = cubic.mul(xv).mul(xv)
+            let error = linear.add(k).mul(xv).sub(rhs)
+            let abs_error = error.abs()
+            let bad = abs_error.le(fmax).not()
+            graphics.shaders.begin_if(bad)
+                let mid = lo.get().add(hi.get().sub(lo.get()).mul(half))
+                let mid_ok = mid.gt(lo.get()).and(mid.lt(hi.get()))
+                graphics.shaders.begin_if(mid_ok)
+                    x.set(mid)
+                graphics.shaders.end_if()
+                graphics.shaders.begin_if(mid_ok.not())
+                    result.set(xv)
+                    done.set(sb(true))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(bad.not())
+                let two_eps_rhs = sf(kl_TWO_EPS).mul(rhs.abs())
+                graphics.shaders.begin_if(abs_error.le(two_eps_rhs))
+                    result.set(xv)
+                    done.set(sb(true))
+                graphics.shaders.end_if()
+                graphics.shaders.begin_if(done.get().not())
+                    let xv2 = x.get()
+                    graphics.shaders.begin_if(error.lt(zero))
+                        lo.set(xv2)
+                    graphics.shaders.end_if()
+                    graphics.shaders.begin_if(error.lt(zero).not())
+                        hi.set(xv2)
+                    graphics.shaders.end_if()
+                    let denom = linear.add(sf(3.0f32).mul(k))
+                    let candidate = xv2.sub(error.div(denom))
+                    let mid = lo.get().add(hi.get().sub(lo.get()).mul(half))
+                    let cand_ok = candidate.gt(lo.get()).and(candidate.lt(hi.get()))
+                    x.set(s_select(cand_ok, candidate, mid))
+                    let x_now = x.get()
+                    graphics.shaders.begin_if(x_now.gt(lo.get()).and(x_now.lt(hi.get())).not())
+                        result.set(x_now)
+                        done.set(sb(true))
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            graphics.shaders.break_if(done.get())
+        graphics.shaders.end_for()
+        graphics.shaders.begin_if(done.get().not())
+            let mid = lo.get().add(hi.get().sub(lo.get()).mul(half))
+            let x_now = x.get()
+            let x_ok = x_now.gt(lo.get()).and(x_now.lt(hi.get()))
+            result.set(s_select(x_ok, x_now, mid))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    result.get()
+}
+
+priv fn kl_root_normal(
+    rhs: graphics.shaders.Scalar,
+    linear: graphics.shaders.Scalar,
+    shear: graphics.shaders.Scalar,
+    cubic: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let zero = sf(0.0f32)
+    let half = sf(0.5f32)
+    let one = sf(1.0f32)
+    let fmax = sf(kl_F32_MAX)
+    let neg_fmax = fmax.neg()
+    let min_strain = sf(kl_MIN_STRAIN_POS).neg()
+    let bound = rhs.div(linear)
+    let special = bound.abs().le(fmax).not()
+    let lo = graphics.shaders.local_f32(bound.min(zero).max(sf(-1.0f32)))
+    let hi = graphics.shaders.local_f32(bound.max(zero))
+    let x = graphics.shaders.local_f32(rhs.div(linear.add(sf(2.0f32).mul(shear))))
+    let result = graphics.shaders.local_f32(zero)
+    let done = graphics.shaders.local_bool(rhs.eq(zero))
+    graphics.shaders.begin_if(done.get().not())
+        graphics.shaders.begin_if(special)
+            let below = bound.lt(neg_fmax)
+            result.set(s_select(below, min_strain, kl_normal_done(bound)))
+            done.set(sb(true))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(done.get().not())
+            let x_ok = x.get().gt(lo.get()).and(x.get().lt(hi.get()))
+            graphics.shaders.begin_if(x_ok.not())
+                x.set(lo.get().add(hi.get().sub(lo.get()).mul(half)))
+                let x_now = x.get()
+                let x_ok2 = x_now.gt(lo.get()).and(x_now.lt(hi.get()))
+                graphics.shaders.begin_if(x_ok2.not())
+                    result.set(kl_normal_done(x_now))
+                    done.set(sb(true))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(done.get().not())
+        let _ = graphics.shaders.begin_for(su(0u32), su(kl_MAX_ROOT_ITERS), kl_MAX_ROOT_ITERS)
+            let xv = x.get()
+            let l = one.add(xv)
+            let n = shear.div(l.mul(l))
+            let k = cubic.mul(xv).mul(xv)
+            let error = linear.add(k).add(n.mul(l.add(one))).mul(xv).sub(rhs)
+            let abs_error = error.abs()
+            let bad = abs_error.le(fmax).not()
+            graphics.shaders.begin_if(bad)
+                let mid = lo.get().add(hi.get().sub(lo.get()).mul(half))
+                let mid_ok = mid.gt(lo.get()).and(mid.lt(hi.get()))
+                graphics.shaders.begin_if(mid_ok)
+                    x.set(mid)
+                graphics.shaders.end_if()
+                graphics.shaders.begin_if(mid_ok.not())
+                    result.set(kl_normal_done(xv))
+                    done.set(sb(true))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(bad.not())
+                let two_eps_rhs = sf(kl_TWO_EPS).mul(rhs.abs())
+                graphics.shaders.begin_if(abs_error.le(two_eps_rhs))
+                    result.set(kl_normal_done(xv))
+                    done.set(sb(true))
+                graphics.shaders.end_if()
+                graphics.shaders.begin_if(done.get().not())
+                    graphics.shaders.begin_if(error.lt(zero))
+                        lo.set(xv)
+                    graphics.shaders.end_if()
+                    graphics.shaders.begin_if(error.lt(zero).not())
+                        hi.set(xv)
+                    graphics.shaders.end_if()
+                    let denom = linear.add(sf(3.0f32).mul(k)).add(sf(2.0f32).mul(n).div(l))
+                    let candidate = xv.sub(error.div(denom))
+                    let mid = lo.get().add(hi.get().sub(lo.get()).mul(half))
+                    let cand_ok = candidate.gt(lo.get()).and(candidate.lt(hi.get()))
+                    x.set(s_select(cand_ok, candidate, mid))
+                    let x_now = x.get()
+                    graphics.shaders.begin_if(x_now.gt(lo.get()).and(x_now.lt(hi.get())).not())
+                        result.set(kl_normal_done(x_now))
+                        done.set(sb(true))
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            graphics.shaders.break_if(done.get())
+        graphics.shaders.end_for()
+        graphics.shaders.begin_if(done.get().not())
+            let mid = lo.get().add(hi.get().sub(lo.get()).mul(half))
+            let x_now = x.get()
+            let x_ok = x_now.gt(lo.get()).and(x_now.lt(hi.get()))
+            result.set(kl_normal_done(s_select(x_ok, x_now, mid)))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    result.get()
+}
+
+// Far outside the physical operating regime the nonlinear stiffness can make
+// average acceleration unstable at a coarse dt. Switch that step to L-stable
+// backward Euler; normal/published loads keep the exact average-acceleration path.
+priv fn kl_stiffness_shear(
+    x: graphics.shaders.Scalar,
+    eff: graphics.shaders.Scalar,
+    cubic: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let out = graphics.shaders.local_f32(sf(0.0f32))
+    let abs_x = x.abs()
+    let bad = abs_x.le(sf(kl_F32_MAX)).not().or(abs_x.gt(sf(8.0f32)))
+    graphics.shaders.begin_if(bad)
+        out.set(sf(kl_F32_MAX))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(bad.not())
+        let k = sf(3.0f32).mul(cubic).mul(x).mul(x)
+        out.set(eff.add(k).div(eff))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+priv fn kl_stiffness_normal(
+    x: graphics.shaders.Scalar,
+    eff: graphics.shaders.Scalar,
+    shear: graphics.shaders.Scalar,
+    cubic: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let out = graphics.shaders.local_f32(sf(0.0f32))
+    let abs_x = x.abs()
+    let l = sf(1.0f32).add(x)
+    let bad = abs_x.le(sf(kl_F32_MAX)).not()
+        .or(abs_x.gt(sf(8.0f32)))
+        .or(l.gt(sf(0.05f32)).not())
+    graphics.shaders.begin_if(bad)
+        out.set(sf(kl_F32_MAX))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(bad.not())
+        let k = sf(3.0f32).mul(cubic).mul(x).mul(x)
+        let n = sf(2.0f32).mul(shear).div(l.mul(l).mul(l))
+        let small = eff.add(sf(2.0f32).mul(shear))
+        out.set(eff.add(k).add(n).div(small))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+pub const PW_LAYER_SOLVE: u32 = 4u32
+
+pub fn prog_layer_solve() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let id = graphics.shaders.dispatch_id()
+        let count = p_u(0u32)
+        let stride = p_u(1u32)
+        let width = p_u(2u32)
+        let idx = id.y.mul(width).add(id.x)
+        graphics.shaders.return_if(idx.ge(count))
+
+        let zero = sf(0.0f32)
+        let one = sf(1.0f32)
+        let two = sf(2.0f32)
+        let three = sf(3.0f32)
+        let quarter = sf(0.25f32)
+        let half = sf(0.5f32)
+        let min_strain = sf(kl_MIN_STRAIN_POS).neg()
+        let be_high = sf(4096.0f32)
+        let be_low = sf(16.0f32)
+
+        let pbase = idx.mul(su(16u32))
+        let material = ro_s4(0u32, pbase)
+        let envelope = ro_s4(0u32, pbase.add(su(4u32)))
+        let reference = ro_s4(0u32, pbase.add(su(8u32)))
+        let support = ro_s4(0u32, pbase.add(su(12u32)))
+
+        let h = material.x
+        let g = material.y.div(material.z.mul(h).mul(h))
+
+        let lin_x = g.mul(one.add(envelope.x))
+        let lin_y = g.mul(one.add(envelope.y))
+        let lin_z = g
+        let tan_z = three.mul(g)
+        let cub_sym = g.mul(envelope.z)
+        let cub_neg_y = g.mul(envelope.z.add(envelope.w))
+
+        let ref_x = reference.x.div(h)
+        let ref_y = reference.y.div(h)
+        let ref_z = reference.z.div(h)
+        let meas_x = kl_root_shear(ref_x, lin_x, cub_sym)
+        let meas_y = kl_root_shear(ref_y, lin_y, s_select(ref_y.lt(zero), cub_neg_y, cub_sym))
+        let meas_z = kl_root_normal(ref_z, lin_z, g, cub_sym)
+
+        let sup_x = lin_x.mul(reference.w)
+        let sup_y = lin_y.mul(reference.w)
+        let sup_z = tan_z.mul(reference.w)
+        let bias_x = sup_x.mul(meas_x.add(support.x.div(h)))
+        let bias_y = sup_y.mul(meas_y.add(support.y.div(h)))
+        let bias_z = sup_z.mul(meas_z.add(support.z.div(h)))
+        let damp_x = two.mul(material.w).mul(lin_x.add(sup_x).sqrt())
+        let damp_y = two.mul(material.w).mul(lin_y.add(sup_y).sqrt())
+        let damp_z = two.mul(material.w).mul(tan_z.add(sup_z).sqrt())
+        let eff_x = lin_x.add(sup_x)
+        let eff_y = lin_y.add(sup_y)
+        let eff_z = lin_z.add(sup_z)
+        let limit_m = support.w
+        // A contact limit may only stop outward motion; never let it push the
+        // normal strain through the incompressibility pole at -1.
+        let limit = meas_z.add(limit_m.div(h)).max(min_strain)
+
+        // First sample has dt == 0 (settled equilibrium); handle outside the loop
+        // so 2 / dt is never evaluated at zero. Scalar word offset: each sample
+        // is a vec4 (4 floats), so sample s starts at idx*stride*4 + s*4.
+        let base = idx.mul(stride).mul(su(4u32))
+        let first = ro_s4(1u32, base)
+        let sx = graphics.shaders.local_f32(kl_root_shear(first.x.div(h).add(bias_x), eff_x, cub_sym))
+        let rhs0_y = first.y.div(h).add(bias_y)
+        let sy = graphics.shaders.local_f32(kl_root_shear(rhs0_y, eff_y, s_select(rhs0_y.lt(zero), cub_neg_y, cub_sym)))
+        let sz = graphics.shaders.local_f32(kl_root_normal(first.z.div(h).add(bias_z), eff_z, g, cub_sym))
+        // Compare in displacement units before dividing so FLT_MAX never overflows.
+        let first_clamp = sz.get().sub(meas_z).mul(h).gt(limit_m).or(sz.get().gt(limit))
+        graphics.shaders.begin_if(first_clamp)
+            sz.set(sz.get().min(limit))
+        graphics.shaders.end_if()
+        let vx = graphics.shaders.local_f32(zero)
+        let vy = graphics.shaders.local_f32(zero)
+        let vz = graphics.shaders.local_f32(zero)
+        let ax = graphics.shaders.local_f32(zero)
+        let ay = graphics.shaders.local_f32(zero)
+        let az = graphics.shaders.local_f32(zero)
+        let settled_x = graphics.shaders.local_bool(sb(true))
+        let settled_y = graphics.shaders.local_bool(sb(true))
+        let settled_z = graphics.shaders.local_bool(sb(true))
+        let first_x = first.x
+        let first_y = first.y
+        let first_z = first.z
+
+        // Stream each load sample once for all three axes.
+        let i = graphics.shaders.begin_for_hint(su(1u32), stride, std.u32.MAX, .Loop)
+            let load = ro_s4(1u32, base.add(i.mul(su(4u32))))
+            settled_x.set(settled_x.get().and(load.x.eq(first_x)))
+            settled_y.set(settled_y.get().and(load.y.eq(first_y)))
+            settled_z.set(settled_z.get().and(load.z.eq(first_z)))
+            graphics.shaders.continue_if(settled_x.get().and(settled_y.get()).and(settled_z.get()))
+            let dt = load.w
+            graphics.shaders.begin_if(settled_x.get().not())
+                let pred_normal = sx.get().add(dt.mul(vx.get().add(quarter.mul(dt).mul(ax.get()))))
+                let v_normal = vx.get().add(half.mul(dt).mul(ax.get()))
+                let stiff_strain = kl_stiffness_shear(sx.get(), eff_x, cub_sym)
+                let stiff_pred = kl_stiffness_shear(pred_normal, eff_x, cub_sym)
+                let pred_delta = pred_normal.sub(sx.get()).abs()
+                let use_be = stiff_strain.gt(be_high)
+                    .or(stiff_pred.gt(be_high))
+                    .or(pred_delta.gt(one).and(stiff_strain.gt(be_low).or(stiff_pred.gt(be_low))))
+                let rate = s_select(use_be, one.div(dt), two.div(dt))
+                let rate2 = rate.mul(rate)
+                let pred = s_select(use_be, sx.get().add(dt.mul(vx.get())), pred_normal)
+                let v = s_select(use_be, vx.get(), v_normal)
+                let k = rate.mul(rate.add(damp_x))
+                let rhs = load.x.div(h).add(bias_x).add(k.mul(pred)).sub(damp_x.mul(v))
+                let next = kl_root_shear(rhs, eff_x.add(k), cub_sym)
+                let d = next.sub(pred)
+                ax.set(rate2.mul(d))
+                vx.set(v.add(rate.mul(d)))
+                sx.set(next)
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(settled_y.get().not())
+                let pred_normal = sy.get().add(dt.mul(vy.get().add(quarter.mul(dt).mul(ay.get()))))
+                let v_normal = vy.get().add(half.mul(dt).mul(ay.get()))
+                let stiff_strain = kl_stiffness_shear(sy.get(), eff_y, s_select(sy.get().lt(zero), cub_neg_y, cub_sym))
+                let stiff_pred = kl_stiffness_shear(pred_normal, eff_y, s_select(pred_normal.lt(zero), cub_neg_y, cub_sym))
+                let pred_delta = pred_normal.sub(sy.get()).abs()
+                let use_be = stiff_strain.gt(be_high)
+                    .or(stiff_pred.gt(be_high))
+                    .or(pred_delta.gt(one).and(stiff_strain.gt(be_low).or(stiff_pred.gt(be_low))))
+                let rate = s_select(use_be, one.div(dt), two.div(dt))
+                let rate2 = rate.mul(rate)
+                let pred = s_select(use_be, sy.get().add(dt.mul(vy.get())), pred_normal)
+                let v = s_select(use_be, vy.get(), v_normal)
+                let k = rate.mul(rate.add(damp_y))
+                let rhs = load.y.div(h).add(bias_y).add(k.mul(pred)).sub(damp_y.mul(v))
+                let next = kl_root_shear(rhs, eff_y.add(k), s_select(rhs.lt(zero), cub_neg_y, cub_sym))
+                let d = next.sub(pred)
+                ay.set(rate2.mul(d))
+                vy.set(v.add(rate.mul(d)))
+                sy.set(next)
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(settled_z.get().not())
+                let pred_normal = sz.get().add(dt.mul(vz.get().add(quarter.mul(dt).mul(az.get()))))
+                let v_normal = vz.get().add(half.mul(dt).mul(az.get()))
+                let stiff_strain = kl_stiffness_normal(sz.get(), eff_z, g, cub_sym)
+                let stiff_pred = kl_stiffness_normal(pred_normal, eff_z, g, cub_sym)
+                let pred_delta = pred_normal.sub(sz.get()).abs()
+                let use_be = stiff_strain.gt(be_high)
+                    .or(stiff_pred.gt(be_high))
+                    .or(pred_delta.gt(one).and(stiff_strain.gt(be_low).or(stiff_pred.gt(be_low))))
+                let rate = s_select(use_be, one.div(dt), two.div(dt))
+                let rate2 = rate.mul(rate)
+                let pred = s_select(use_be, sz.get().add(dt.mul(vz.get())), pred_normal)
+                let v = s_select(use_be, vz.get(), v_normal)
+                let k = rate.mul(rate.add(damp_z))
+                let rhs = load.z.div(h).add(bias_z).add(k.mul(pred)).sub(damp_z.mul(v))
+                let next_raw = kl_root_normal(rhs, eff_z.add(k), g, cub_sym)
+                let hit = next_raw.sub(meas_z).mul(h).ge(limit_m).or(next_raw.ge(limit))
+                let next = graphics.shaders.local_f32(next_raw)
+                graphics.shaders.begin_if(hit)
+                    next.set(next.get().min(limit))
+                graphics.shaders.end_if()
+                let d = next.get().sub(pred)
+                az.set(rate2.mul(d))
+                vz.set(v.add(rate.mul(d)))
+                graphics.shaders.begin_if(hit.and(vz.get().gt(zero)))
+                    vz.set(zero)
+                    az.set(zero)
+                graphics.shaders.end_if()
+                sz.set(next.get())
+            graphics.shaders.end_if()
+        graphics.shaders.end_for()
+
+        let obase = idx.mul(su(12u32))
+        let motion = s4(
+            h.mul(sx.get().sub(meas_x)),
+            h.mul(sy.get().sub(meas_y)),
+            h.mul(sz.get().sub(meas_z)),
+            one.add(meas_z).div(one.add(sz.get())).sqrt(),
+        )
+        let unload = s4(
+            h.neg().mul(meas_x),
+            h.neg().mul(meas_y),
+            h.neg().mul(meas_z),
+            one.add(meas_z).sqrt(),
+        )
+        let velocity = s4(
+            h.mul(vx.get()),
+            h.mul(vy.get()),
+            h.mul(vz.get()),
+            one.add(sz.get()),
+        )
+        rw_f_set_s4(0u32, obase, motion)
+        rw_f_set_s4(0u32, obase.add(su(4u32)), unload)
+        rw_f_set_s4(0u32, obase.add(su(8u32)), velocity)
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}

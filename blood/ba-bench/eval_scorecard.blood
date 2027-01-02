@@ -1,0 +1,2926 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Pure-Blood port of crates/ba-bench/src/eval/scorecard.rs:
+// TOML scorecards (baku.eval-scorecard/2), configurable multi-model matrix
+// loading, exact unbiased pass@k / pass^k, Judge-Ready Markdown summaries
+// (summary.md + judge_brief.md), and side-by-side run comparison.
+
+pub const SCORECARD_SCHEMA: str = "baku.eval-scorecard/2"
+pub const MATRIX_SCHEMA: str = "baku.eval-matrix/1"
+
+pub const SHIPPED_EVAL_MATRIX_TOML: str = r##"# SPDX-License-Identifier: MIT
+# Baku Agent Eval Suite — configurable multi-model matrix template.
+#
+# Copy this file outside the repo (or edit a local untracked copy), replace the
+# placeholder `provider/model-*` entries with your configured OpenCode
+# `provider/model#variant` IDs, and run on demand (never in CI):
+#   ba-bench eval --all --matrix /path/to/my-matrix.toml --trials 3 --out-dir /tmp/ba-eval-run
+#
+# You can also override or extend entries on the CLI with repeatable
+# `--model <provider/model#variant>`. Zero model IDs are hardcoded in `ba-bench`;
+# keep this tracked template free of real vendor model names or codenames.
+
+schema = "baku.eval-matrix/1"
+label = "baku-eval-matrix"
+trials = 3
+device = "CPU"
+timeout_secs = 600
+n_concurrent = 1
+
+[[models]]
+id = "provider/model-a#high"
+label = "Model A (High)"
+
+[[models]]
+id = "provider/model-b#high"
+label = "Model B (High)"
+"##
+
+@derive(Eq)
+pub struct ModelSpec {
+    pub id: str
+    pub label: Option<str>
+    pub agent: Option<str>
+    pub timeout_secs: Option<u64>
+    pub extra_args: Vec<str>
+}
+
+pub fn ModelSpec.from_id(id: str) -> ModelSpec {
+    ModelSpec {
+        id: id.clone(),
+        label: .None,
+        agent: .None,
+        timeout_secs: .None,
+        extra_args: Vec.new<str>(),
+    }
+}
+
+pub fn ModelSpec.display_label(m: ModelSpec) -> str {
+    let id = m.id.clone()
+    match m.label {
+        .Some(l) => {
+            let t = std.text.trim(l)
+            if t.len() == 0u64 {
+                id
+            } else {
+                t.clone()
+            }
+        }
+        .None => id,
+    }
+}
+
+@derive(Eq)
+pub struct MatrixConfig {
+    pub schema: Option<str>
+    pub label: Option<str>
+    pub trials: Option<u64>
+    pub device: Option<str>
+    pub timeout_secs: Option<u64>
+    pub n_concurrent: Option<u64>
+    pub models: Vec<ModelSpec>
+}
+
+pub fn MatrixConfig.default() -> MatrixConfig {
+    MatrixConfig {
+        schema: .None,
+        label: .None,
+        trials: .None,
+        device: .None,
+        timeout_secs: .None,
+        n_concurrent: .None,
+        models: Vec.new<ModelSpec>(),
+    }
+}
+
+pub fn MatrixConfig.from_toml(raw: str) -> MatrixConfig fails { BenchError } {
+    let root = try { toml.parse(raw)? } catch {
+        e => fail berr("parse matrix TOML: ${toml_err_msg(e)}")
+    }
+    let schema = sc_get_str(root, "schema")
+    if schema is .Some(s) {
+        if s != MATRIX_SCHEMA {
+            fail berr("unsupported matrix schema ${str_debug(s)} (expected ${str_debug(MATRIX_SCHEMA)})")
+        }
+    }
+    let models = Vec.new<ModelSpec>()
+    let model_items = sc_table_items(root, "models")
+    for mi in model_items {
+        let id = match sc_get_str(mi, "id") {
+            .Some(s) => s,
+            .None => fail berr("parse matrix TOML: missing field `id`"),
+        }
+        let label: Option<str> = sc_get_str(mi, "label")
+        let agent: Option<str> = sc_get_str(mi, "agent")
+        let timeout_secs: Option<u64> = sc_get_u64(mi, "timeout_secs")
+        let extra_args = sc_get_str_array(mi, "extra_args")
+        models.push(ModelSpec {
+            id: id,
+            label: label,
+            agent: agent,
+            timeout_secs: timeout_secs,
+            extra_args: extra_args,
+        })
+    }
+    if models.len() == 0u64 {
+        fail berr("matrix TOML must contain at least one [[models]] entry")
+    }
+    let i: u64 = 0u64
+    while i < models.len() {
+        let id_t = std.text.trim(models[i].id)
+        if id_t.len() == 0u64 {
+            fail berr("matrix [[models]][${i}].id must not be empty")
+        }
+        i += 1u64
+    }
+    let trials: Option<u64> = sc_get_u64(root, "trials")
+    if trials is .Some(tv) {
+        if tv == 0u64 {
+            fail berr("matrix `trials` must be >= 1")
+        }
+    }
+    let n_concurrent: Option<u64> = sc_get_u64(root, "n_concurrent")
+    if n_concurrent is .Some(nc) {
+        if nc == 0u64 {
+            fail berr("matrix `n_concurrent` must be >= 1")
+        }
+    }
+    MatrixConfig {
+        schema: schema,
+        label: sc_get_str(root, "label"),
+        trials: trials,
+        device: sc_get_str(root, "device"),
+        timeout_secs: sc_get_u64(root, "timeout_secs"),
+        n_concurrent: n_concurrent,
+        models: models,
+    }
+}
+
+pub fn MatrixConfig.load(path: str) -> MatrixConfig needs { std.sys.Fs } fails { BenchError } {
+    let raw = try { fs_read_text(path)? } catch {
+        e => fail berr("read matrix ${path}: ${e.message}")
+    }
+    MatrixConfig.from_toml(raw)?
+}
+
+pub fn pass_at_k(n: u64, c: u64, k: u64) -> f64 {
+    if n == 0u64 || k == 0u64 {
+        return 0.0f64
+    }
+    let kk = if k < n { k } else { n }
+    let cc = if c < n { c } else { n }
+    if cc == 0u64 {
+        return 0.0f64
+    }
+    if n - cc < kk {
+        return 1.0f64
+    }
+    let prod: f64 = 1.0f64
+    let i: u64 = 0u64
+    while i < kk {
+        prod = prod * ((n - cc - i).to_f64() / (n - i).to_f64())
+        i += 1u64
+    }
+    std.f64.clamp(1.0f64 - prod, 0.0f64, 1.0f64)
+}
+
+pub fn pass_pow_k(n: u64, c: u64, k: u64) -> f64 {
+    if n == 0u64 || k == 0u64 {
+        return 0.0f64
+    }
+    let kk = if k < n { k } else { n }
+    let cc = if c < n { c } else { n }
+    if cc < kk {
+        return 0.0f64
+    }
+    if cc == n {
+        return 1.0f64
+    }
+    let prod: f64 = 1.0f64
+    let i: u64 = 0u64
+    while i < kk {
+        prod = prod * ((cc - i).to_f64() / (n - i).to_f64())
+        i += 1u64
+    }
+    std.f64.clamp(prod, 0.0f64, 1.0f64)
+}
+
+@derive(Eq)
+pub struct OracleCheck {
+    pub name: str
+    pub passed: bool
+    pub detail: str
+}
+
+pub fn OracleCheck.pass(name: str, detail: str) -> OracleCheck {
+    OracleCheck {
+        name: name.clone(),
+        passed: true,
+        detail: detail.clone(),
+    }
+}
+
+pub fn OracleCheck.fail(name: str, detail: str) -> OracleCheck {
+    OracleCheck {
+        name: name.clone(),
+        passed: false,
+        detail: detail.clone(),
+    }
+}
+
+@derive(Eq)
+pub struct DaemonLeakSummary {
+    pub clean: bool
+    pub leaked_pids: Vec<u32>
+    pub leaked_worker_pids: Vec<u32>
+    pub leaked_sockets: Vec<str>
+}
+
+pub fn DaemonLeakSummary.default() -> DaemonLeakSummary {
+    DaemonLeakSummary {
+        clean: false,
+        leaked_pids: Vec.new<u32>(),
+        leaked_worker_pids: Vec.new<u32>(),
+        leaked_sockets: Vec.new<str>(),
+    }
+}
+
+@derive(Eq)
+pub struct VisualRubricItem {
+    pub criterion: str
+    pub artifact: str
+}
+
+pub struct TaskResult {
+    pub id: str
+    pub title: str
+    pub model: str
+    pub model_label: str
+    pub trial: u64
+    pub passed: bool
+    pub exit_code: Option<i32>
+    pub timed_out: bool
+    pub wall_ms: u64
+    pub compile_errors: u32
+    pub retries: u32
+    pub ba_runs: u32
+    pub workspace: str
+    pub transcript: str
+    pub opencode_jsonl: Option<str>
+    pub rel_workspace: str
+    pub rel_transcript: str
+    pub rel_opencode_jsonl: Option<str>
+    pub blood_sources: Vec<str>
+    pub rendered_pngs: Vec<str>
+    pub telemetry: Option<AgentTelemetry>
+    pub efficiency: EfficiencyMetrics
+    pub friction: Vec<FrictionEvent>
+    pub daemon_leak: DaemonLeakSummary
+    pub artifacts: Vec<str>
+    pub oracles: Vec<OracleCheck>
+    pub visual_rubric: Vec<VisualRubricItem>
+}
+
+pub fn TaskResult.display_model(t: TaskResult) -> str {
+    if std.text.trim(t.model_label).len() == 0u64 {
+        t.model.clone()
+    } else {
+        t.model_label.clone()
+    }
+}
+
+pub fn TaskResult.transcript_display(t: TaskResult) -> str {
+    if t.rel_transcript.len() == 0u64 {
+        t.transcript.clone()
+    } else {
+        t.rel_transcript.clone()
+    }
+}
+
+pub fn TaskResult.workspace_display(t: TaskResult) -> str {
+    if t.rel_workspace.len() == 0u64 {
+        t.workspace.clone()
+    } else {
+        t.rel_workspace.clone()
+    }
+}
+
+pub fn TaskResult.failing_oracles(t: TaskResult) -> Vec<OracleCheck> {
+    let out = Vec.new<OracleCheck>()
+    for o in t.oracles {
+        if !o.passed {
+            out.push(o.clone())
+        }
+    }
+    out
+}
+
+@derive(Eq)
+pub struct ModelSummary {
+    pub model: str
+    pub label: str
+    pub tasks_count: u64
+    pub trials_total: u64
+    pub trials_passed: u64
+    pub k: u64
+    pub pass_at_1: f64
+    pub pass_at_k: f64
+    pub pass_pow_k: f64
+    pub first_try_compile_pct: Option<f64>
+    pub pre_render_qa_pct: f64
+    pub mean_wasted_render_ratio: f64
+    pub mean_turns: f64
+    pub mean_tool_calls: f64
+    pub mean_wall_s: f64
+    pub mean_usd: f64
+    pub total_usd: f64
+    pub total_tokens_input: u64
+    pub total_tokens_output: u64
+    pub total_tokens_reasoning: u64
+    pub total_compile_errors: u32
+    pub prohibited_violations: u64
+    pub daemon_leaks: u64
+    pub worker_leaks: u64
+}
+
+@derive(Eq)
+pub struct TaskModelCell {
+    pub task_id: str
+    pub model: str
+    pub n: u64
+    pub c: u64
+    pub k: u64
+    pub pass_at_1: f64
+    pub pass_at_k: f64
+    pub pass_pow_k: f64
+    pub mean_wall_s: f64
+    pub mean_usd: f64
+    pub mean_turns: f64
+    pub compile_errors: u32
+}
+
+@derive(Eq)
+pub struct RunSummary {
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+    pub models_count: u64
+    pub unique_tasks: u64
+    pub trials_per_task: u64
+    pub total_wall_ms: u64
+    pub total_usd: f64
+    pub total_compile_errors: u32
+    pub total_retries: u32
+    pub total_prohibited_violations: u64
+    pub total_leaked_daemons: u64
+    pub total_leaked_workers: u64
+    pub total_leaked_sockets: u64
+}
+
+pub struct Scorecard {
+    pub schema: str
+    pub label: str
+    pub mode: str
+    pub device: str
+    pub ba_bin: str
+    pub ba_version: str
+    pub agent_cmd: Option<str>
+    pub trials_requested: u64
+    pub summary: RunSummary
+    pub leaderboard: Vec<ModelSummary>
+    pub matrix: Vec<TaskModelCell>
+    pub tasks: Vec<TaskResult>
+}
+
+priv fn sc_f64_sign_neg(x: f64) -> bool {
+    (std.f64.to_bits(x) >> 63u64) != 0u64
+}
+
+priv fn sc_f64_total_cmp(a: f64, b: f64) -> std.Ordering {
+    if std.f64.is_nan(a) {
+        if std.f64.is_nan(b) {
+            return .Equal
+        }
+        return if sc_f64_sign_neg(a) { .Less } else { .Greater }
+    }
+    if std.f64.is_nan(b) {
+        return if sc_f64_sign_neg(b) { .Greater } else { .Less }
+    }
+    if a < b {
+        return .Less
+    }
+    if a > b {
+        return .Greater
+    }
+    if a == 0.0f64 && b == 0.0f64 {
+        let sa = sc_f64_sign_neg(a)
+        let sb = sc_f64_sign_neg(b)
+        if sa != sb {
+            return if sa { .Less } else { .Greater }
+        }
+    }
+    .Equal
+}
+
+priv fn sc_leader_cmp(a: ModelSummary, b: ModelSummary) -> std.Ordering {
+    let c = sc_f64_total_cmp(b.pass_at_1, a.pass_at_1)
+    if c != .Equal {
+        return c
+    }
+    c = sc_f64_total_cmp(b.pass_pow_k, a.pass_pow_k)
+    if c != .Equal {
+        return c
+    }
+    c = sc_f64_total_cmp(a.mean_usd, b.mean_usd)
+    if c != .Equal {
+        return c
+    }
+    sc_f64_total_cmp(a.mean_wall_s, b.mean_wall_s)
+}
+
+pub fn Scorecard.new(
+    label: str,
+    mode: str,
+    device: str,
+    ba_bin: str,
+    ba_version: str,
+    agent_cmd: Option<str>,
+    tasks: Vec<TaskResult>,
+) -> Scorecard {
+    Scorecard.with_trials(label, mode, device, ba_bin, ba_version, agent_cmd, 1u64, tasks)
+}
+
+pub fn Scorecard.with_trials(
+    label: str,
+    mode: str,
+    device: str,
+    ba_bin: str,
+    ba_version: str,
+    agent_cmd: Option<str>,
+    trials_requested: u64,
+    tasks: Vec<TaskResult>,
+) -> Scorecard {
+    let total = tasks.len()
+    let passed: u64 = 0u64
+    let total_wall_ms: u64 = 0u64
+    let total_usd: f64 = 0.0f64
+    let total_compile_errors: u32 = 0u32
+    let total_retries: u32 = 0u32
+    let total_prohibited_violations: u64 = 0u64
+    let total_leaked_daemons: u64 = 0u64
+    let total_leaked_workers: u64 = 0u64
+    let total_leaked_sockets: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < tasks.len() {
+        let t = tasks[ti]
+        if t.passed {
+            passed += 1u64
+        }
+        total_wall_ms += t.wall_ms
+        if t.telemetry is .Some(tel) {
+            total_usd += tel.usd_cost
+        }
+        total_compile_errors += t.compile_errors
+        total_retries += t.retries
+        total_prohibited_violations += t.efficiency.prohibited_tools.len()
+        total_leaked_daemons += t.daemon_leak.leaked_pids.len()
+        total_leaked_workers += t.daemon_leak.leaked_worker_pids.len()
+        total_leaked_sockets += t.daemon_leak.leaked_sockets.len()
+        ti += 1u64
+    }
+    let failed = total - passed
+
+    let model_ids = Vec.new<str>()
+    let model_labels = Vec.new<str>()
+    let task_order = Vec.new<str>()
+    let a: u64 = 0u64
+    while a < tasks.len() {
+        let t = tasks[a]
+        let found_m = false
+        let mi: u64 = 0u64
+        while mi < model_ids.len() {
+            if model_ids[mi] == t.model {
+                found_m = true
+            }
+            mi += 1u64
+        }
+        if !found_m {
+            model_ids.push(t.model.clone())
+            model_labels.push(t.display_model())
+        }
+        let found_t = false
+        let tj: u64 = 0u64
+        while tj < task_order.len() {
+            if task_order[tj] == t.id {
+                found_t = true
+            }
+            tj += 1u64
+        }
+        if !found_t {
+            task_order.push(t.id.clone())
+        }
+        a += 1u64
+    }
+
+    let matrix = Vec.new<TaskModelCell>()
+    let leaderboard = Vec.new<ModelSummary>()
+
+    let mdl_i: u64 = 0u64
+    while mdl_i < model_ids.len() {
+        let model_id = model_ids[mdl_i].clone()
+        let model_label = model_labels[mdl_i].clone()
+        let m_trials = Vec.new<u64>()
+        let q: u64 = 0u64
+        while q < tasks.len() {
+            if tasks[q].model == model_id {
+                m_trials.push(q)
+            }
+            q += 1u64
+        }
+        let m_cells = Vec.new<TaskModelCell>()
+        let tsk_i: u64 = 0u64
+        while tsk_i < task_order.len() {
+            let tid = task_order[tsk_i].clone()
+            let cell_trials = Vec.new<u64>()
+            let r: u64 = 0u64
+            while r < m_trials.len() {
+                if tasks[m_trials[r]].id == tid {
+                    cell_trials.push(m_trials[r])
+                }
+                r += 1u64
+            }
+            if cell_trials.len() != 0u64 {
+                let n = cell_trials.len()
+                let c: u64 = 0u64
+                let sum_wall: f64 = 0.0f64
+                let sum_usd: f64 = 0.0f64
+                let sum_turns: f64 = 0.0f64
+                let compile_errors: u32 = 0u32
+                let s: u64 = 0u64
+                while s < cell_trials.len() {
+                    let ct = tasks[cell_trials[s]]
+                    if ct.passed {
+                        c += 1u64
+                    }
+                    sum_wall += ct.wall_ms.to_f64() / 1000.0f64
+                    if ct.telemetry is .Some(tel) {
+                        sum_usd += tel.usd_cost
+                        sum_turns += tel.turns.to_f64()
+                    }
+                    compile_errors += ct.compile_errors
+                    s += 1u64
+                }
+                let nf = n.to_f64()
+                let k = n
+                let cell = TaskModelCell {
+                    task_id: tid.clone(),
+                    model: model_id.clone(),
+                    n: n,
+                    c: c,
+                    k: k,
+                    pass_at_1: pass_at_k(n, c, 1u64),
+                    pass_at_k: pass_at_k(n, c, k),
+                    pass_pow_k: pass_pow_k(n, c, k),
+                    mean_wall_s: sum_wall / nf,
+                    mean_usd: sum_usd / nf,
+                    mean_turns: sum_turns / nf,
+                    compile_errors: compile_errors,
+                }
+                matrix.push(cell.clone())
+                m_cells.push(cell)
+            }
+            tsk_i += 1u64
+        }
+
+        let tc = m_cells.len()
+        let tt = m_trials.len()
+        let tp: u64 = 0u64
+        let j: u64 = 0u64
+        while j < m_trials.len() {
+            if tasks[m_trials[j]].passed {
+                tp += 1u64
+            }
+            j += 1u64
+        }
+        let k: u64 = if m_cells.len() > 0u64 {
+            let mn = m_cells[0].n
+            let x: u64 = 1u64
+            while x < m_cells.len() {
+                if m_cells[x].n < mn {
+                    mn = m_cells[x].n
+                }
+                x += 1u64
+            }
+            if mn < 1u64 { 1u64 } else { mn }
+        } else {
+            1u64
+        }
+        let p1: f64 = 0.0f64
+        let pk: f64 = 0.0f64
+        let ppk: f64 = 0.0f64
+        if tc > 0u64 {
+            let x: u64 = 0u64
+            while x < m_cells.len() {
+                p1 += m_cells[x].pass_at_1
+                pk += pass_at_k(m_cells[x].n, m_cells[x].c, k)
+                ppk += pass_pow_k(m_cells[x].n, m_cells[x].c, k)
+                x += 1u64
+            }
+            p1 = p1 / tc.to_f64()
+            pk = pk / tc.to_f64()
+            ppk = ppk / tc.to_f64()
+        }
+
+        let ftc_n: u64 = 0u64
+        let ftc_yes: u64 = 0u64
+        j = 0u64
+        while j < m_trials.len() {
+            match tasks[m_trials[j]].efficiency.first_try_compile {
+                .Some(b) => {
+                    ftc_n += 1u64
+                    if b {
+                        ftc_yes += 1u64
+                    }
+                }
+                .None => {}
+            }
+            j += 1u64
+        }
+        let first_try_compile_pct: Option<f64> = if ftc_n == 0u64 {
+            .None
+        } else {
+            .Some(100.0f64 * ftc_yes.to_f64() / ftc_n.to_f64())
+        }
+        let pre_qa: u64 = 0u64
+        let sum_wasted: f64 = 0.0f64
+        let sum_turns: f64 = 0.0f64
+        let sum_tools: f64 = 0.0f64
+        let sum_wall: f64 = 0.0f64
+        let m_total_usd: f64 = 0.0f64
+        let tok_in: u64 = 0u64
+        let tok_out: u64 = 0u64
+        let tok_reason: u64 = 0u64
+        let ce: u32 = 0u32
+        let viol: u64 = 0u64
+        let dleak: u64 = 0u64
+        let wleak: u64 = 0u64
+        j = 0u64
+        while j < m_trials.len() {
+            let t = tasks[m_trials[j]]
+            if t.efficiency.pre_render_qa {
+                pre_qa += 1u64
+            }
+            sum_wasted += t.efficiency.wasted_render_ratio
+            sum_wall += t.wall_ms.to_f64() / 1000.0f64
+            if t.telemetry is .Some(tel) {
+                sum_turns += tel.turns.to_f64()
+                sum_tools += tel.tool_calls.to_f64()
+                m_total_usd += tel.usd_cost
+                tok_in += tel.tokens.input
+                tok_out += tel.tokens.output
+                tok_reason += tel.tokens.reasoning
+            }
+            ce += t.compile_errors
+            viol += t.efficiency.prohibited_tools.len()
+            dleak += t.daemon_leak.leaked_pids.len()
+            wleak += t.daemon_leak.leaked_worker_pids.len()
+            j += 1u64
+        }
+        let ttf = if tt > 0u64 { tt.to_f64() } else { 1.0f64 }
+        let pre_render_qa_pct = if tt > 0u64 { 100.0f64 * pre_qa.to_f64() / ttf } else { 0.0f64 }
+        let mean_wasted = if tt > 0u64 { sum_wasted / ttf } else { 0.0f64 }
+        let mean_turns = if tt > 0u64 { sum_turns / ttf } else { 0.0f64 }
+        let mean_tools = if tt > 0u64 { sum_tools / ttf } else { 0.0f64 }
+        let mean_wall = if tt > 0u64 { sum_wall / ttf } else { 0.0f64 }
+        let mean_usd = if tt > 0u64 { m_total_usd / ttf } else { 0.0f64 }
+
+        leaderboard.push(ModelSummary {
+            model: model_id,
+            label: model_label,
+            tasks_count: tc,
+            trials_total: tt,
+            trials_passed: tp,
+            k: k,
+            pass_at_1: p1,
+            pass_at_k: pk,
+            pass_pow_k: ppk,
+            first_try_compile_pct: first_try_compile_pct,
+            pre_render_qa_pct: pre_render_qa_pct,
+            mean_wasted_render_ratio: mean_wasted,
+            mean_turns: mean_turns,
+            mean_tool_calls: mean_tools,
+            mean_wall_s: mean_wall,
+            mean_usd: mean_usd,
+            total_usd: m_total_usd,
+            total_tokens_input: tok_in,
+            total_tokens_output: tok_out,
+            total_tokens_reasoning: tok_reason,
+            total_compile_errors: ce,
+            prohibited_violations: viol,
+            daemon_leaks: dleak,
+            worker_leaks: wleak,
+        })
+        mdl_i += 1u64
+    }
+
+    // Stable sort leaderboard by Pass@1 desc, Pass^k desc, Mean USD asc, Mean Wall asc.
+    let si: u64 = 1u64
+    while si < leaderboard.len() {
+        let key = leaderboard[si].clone()
+        let sj: u64 = si
+        let go: bool = true
+        while sj > 0u64 && go {
+            if sc_leader_cmp(leaderboard[sj - 1u64], key) == .Greater {
+                leaderboard[sj] = leaderboard[sj - 1u64].clone()
+                sj -= 1u64
+            } else {
+                go = false
+            }
+        }
+        leaderboard[sj] = key
+        si += 1u64
+    }
+
+    let max_matrix_n: u64 = if matrix.len() > 0u64 {
+        let mn = matrix[0].n
+        let x: u64 = 1u64
+        while x < matrix.len() {
+            if matrix[x].n > mn {
+                mn = matrix[x].n
+            }
+            x += 1u64
+        }
+        mn
+    } else {
+        1u64
+    }
+    let trials_per_task = if trials_requested > max_matrix_n { trials_requested } else { max_matrix_n }
+    let trials_requested_stored = if trials_requested < 1u64 { 1u64 } else { trials_requested }
+
+    Scorecard {
+        schema: SCORECARD_SCHEMA.clone(),
+        label: label.clone(),
+        mode: mode.clone(),
+        device: device.clone(),
+        ba_bin: ba_bin.clone(),
+        ba_version: ba_version.clone(),
+        agent_cmd: agent_cmd.clone(),
+        trials_requested: trials_requested_stored,
+        summary: RunSummary {
+            total: total,
+            passed: passed,
+            failed: failed,
+            models_count: model_ids.len(),
+            unique_tasks: task_order.len(),
+            trials_per_task: trials_per_task,
+            total_wall_ms: total_wall_ms,
+            total_usd: total_usd,
+            total_compile_errors: total_compile_errors,
+            total_retries: total_retries,
+            total_prohibited_violations: total_prohibited_violations,
+            total_leaked_daemons: total_leaked_daemons,
+            total_leaked_workers: total_leaked_workers,
+            total_leaked_sockets: total_leaked_sockets,
+        },
+        leaderboard: leaderboard,
+        matrix: matrix,
+        tasks: tasks.clone(),
+    }
+}
+// -- TOML serialization ----------------------------------------------------------------------
+
+priv fn sc_toml_float(x: f64) -> str {
+    if std.f64.is_nan(x) {
+        return "nan"
+    }
+    if std.f64.is_infinite(x) {
+        return if sc_f64_sign_neg(x) { "-inf" } else { "inf" }
+    }
+    let s = fmt_f64_shortest(x)
+    if s.contains(".") || s.contains("e") || s.contains("E") {
+        s
+    } else {
+        "${s}.0"
+    }
+}
+
+priv fn sc_kv_str(mut out: str, key: str, val: str) {
+    out.push("${key} = ${toml.format_toml_string(val)}\n")
+}
+
+priv fn sc_kv_u64(mut out: str, key: str, val: u64) {
+    out.push("${key} = ${val}\n")
+}
+
+priv fn sc_kv_u32(mut out: str, key: str, val: u32) {
+    out.push("${key} = ${val}\n")
+}
+
+priv fn sc_kv_i64(mut out: str, key: str, val: i64) {
+    out.push("${key} = ${val}\n")
+}
+
+priv fn sc_bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn sc_kv_bool(mut out: str, key: str, val: bool) {
+    out.push("${key} = ${sc_bool_str(val)}\n")
+}
+
+priv fn sc_kv_f64(mut out: str, key: str, val: f64) {
+    out.push("${key} = ${sc_toml_float(val)}\n")
+}
+
+priv fn sc_kv_opt_str(mut out: str, key: str, val: Option<str>) {
+    match val {
+        .Some(s) => sc_kv_str(mut out, key, s),
+        .None => {}
+    }
+}
+
+priv fn sc_kv_opt_u64(mut out: str, key: str, val: Option<u64>) {
+    match val {
+        .Some(v) => sc_kv_u64(mut out, key, v),
+        .None => {}
+    }
+}
+
+priv fn sc_kv_opt_i32(mut out: str, key: str, val: Option<i32>) {
+    match val {
+        .Some(v) => sc_kv_i64(mut out, key, v.to_i64()),
+        .None => {}
+    }
+}
+
+priv fn sc_kv_opt_f64(mut out: str, key: str, val: Option<f64>) {
+    match val {
+        .Some(v) => sc_kv_f64(mut out, key, v),
+        .None => {}
+    }
+}
+
+priv fn sc_kv_str_array(mut out: str, key: str, xs: Vec<str>) {
+    out.push("${key} = [")
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(toml.format_toml_string(xs[i]))
+        i += 1u64
+    }
+    out.push("]\n")
+}
+
+priv fn sc_kv_u32_array(mut out: str, key: str, xs: Vec<u32>) {
+    out.push("${key} = [")
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("${xs[i]}")
+        i += 1u64
+    }
+    out.push("]\n")
+}
+
+priv fn sc_emit_summary_body(mut out: str, s: RunSummary) {
+    sc_kv_u64(mut out, "total", s.total)
+    sc_kv_u64(mut out, "passed", s.passed)
+    sc_kv_u64(mut out, "failed", s.failed)
+    sc_kv_u64(mut out, "models_count", s.models_count)
+    sc_kv_u64(mut out, "unique_tasks", s.unique_tasks)
+    sc_kv_u64(mut out, "trials_per_task", s.trials_per_task)
+    sc_kv_u64(mut out, "total_wall_ms", s.total_wall_ms)
+    sc_kv_f64(mut out, "total_usd", s.total_usd)
+    sc_kv_u32(mut out, "total_compile_errors", s.total_compile_errors)
+    sc_kv_u32(mut out, "total_retries", s.total_retries)
+    sc_kv_u64(mut out, "total_prohibited_violations", s.total_prohibited_violations)
+    sc_kv_u64(mut out, "total_leaked_daemons", s.total_leaked_daemons)
+    sc_kv_u64(mut out, "total_leaked_workers", s.total_leaked_workers)
+    sc_kv_u64(mut out, "total_leaked_sockets", s.total_leaked_sockets)
+}
+
+priv fn sc_emit_model_summary(mut out: str, m: ModelSummary) {
+    sc_kv_str(mut out, "model", m.model)
+    sc_kv_str(mut out, "label", m.label)
+    sc_kv_u64(mut out, "tasks_count", m.tasks_count)
+    sc_kv_u64(mut out, "trials_total", m.trials_total)
+    sc_kv_u64(mut out, "trials_passed", m.trials_passed)
+    sc_kv_u64(mut out, "k", m.k)
+    sc_kv_f64(mut out, "pass_at_1", m.pass_at_1)
+    sc_kv_f64(mut out, "pass_at_k", m.pass_at_k)
+    sc_kv_f64(mut out, "pass_pow_k", m.pass_pow_k)
+    sc_kv_opt_f64(mut out, "first_try_compile_pct", m.first_try_compile_pct)
+    sc_kv_f64(mut out, "pre_render_qa_pct", m.pre_render_qa_pct)
+    sc_kv_f64(mut out, "mean_wasted_render_ratio", m.mean_wasted_render_ratio)
+    sc_kv_f64(mut out, "mean_turns", m.mean_turns)
+    sc_kv_f64(mut out, "mean_tool_calls", m.mean_tool_calls)
+    sc_kv_f64(mut out, "mean_wall_s", m.mean_wall_s)
+    sc_kv_f64(mut out, "mean_usd", m.mean_usd)
+    sc_kv_f64(mut out, "total_usd", m.total_usd)
+    sc_kv_u64(mut out, "total_tokens_input", m.total_tokens_input)
+    sc_kv_u64(mut out, "total_tokens_output", m.total_tokens_output)
+    sc_kv_u64(mut out, "total_tokens_reasoning", m.total_tokens_reasoning)
+    sc_kv_u32(mut out, "total_compile_errors", m.total_compile_errors)
+    sc_kv_u64(mut out, "prohibited_violations", m.prohibited_violations)
+    sc_kv_u64(mut out, "daemon_leaks", m.daemon_leaks)
+    sc_kv_u64(mut out, "worker_leaks", m.worker_leaks)
+}
+
+priv fn sc_emit_model_cell(mut out: str, c: TaskModelCell) {
+    sc_kv_str(mut out, "task_id", c.task_id)
+    sc_kv_str(mut out, "model", c.model)
+    sc_kv_u64(mut out, "n", c.n)
+    sc_kv_u64(mut out, "c", c.c)
+    sc_kv_u64(mut out, "k", c.k)
+    sc_kv_f64(mut out, "pass_at_1", c.pass_at_1)
+    sc_kv_f64(mut out, "pass_at_k", c.pass_at_k)
+    sc_kv_f64(mut out, "pass_pow_k", c.pass_pow_k)
+    sc_kv_f64(mut out, "mean_wall_s", c.mean_wall_s)
+    sc_kv_f64(mut out, "mean_usd", c.mean_usd)
+    sc_kv_f64(mut out, "mean_turns", c.mean_turns)
+    sc_kv_u32(mut out, "compile_errors", c.compile_errors)
+}
+
+priv fn sc_emit_telemetry_toml(mut out: str, tel: AgentTelemetry) {
+    sc_kv_opt_str(mut out, "session_id", tel.session_id)
+    sc_kv_u32(mut out, "turns", tel.turns)
+    sc_kv_u32(mut out, "tool_calls", tel.tool_calls)
+    sc_kv_u32(mut out, "tool_errors", tel.tool_errors)
+    sc_kv_f64(mut out, "usd_cost", tel.usd_cost)
+    sc_kv_opt_str(mut out, "finish_reason", tel.finish_reason)
+    sc_kv_u32(mut out, "parse_errors", tel.parse_errors)
+    sc_kv_str(mut out, "final_text", tel.final_text)
+    out.push("\n[tasks.telemetry.tokens]\n")
+    sc_kv_u64(mut out, "input", tel.tokens.input)
+    sc_kv_u64(mut out, "output", tel.tokens.output)
+    sc_kv_u64(mut out, "reasoning", tel.tokens.reasoning)
+    sc_kv_u64(mut out, "cache_read", tel.tokens.cache_read)
+    sc_kv_u64(mut out, "cache_write", tel.tokens.cache_write)
+    if tel.tool_events.len() > 0u64 {
+        for ev in tel.tool_events {
+            out.push("\n[[tasks.telemetry.tool_events]]\n")
+            sc_kv_u32(mut out, "turn", ev.turn)
+            sc_kv_str(mut out, "tool", ev.tool)
+            sc_kv_str(mut out, "status", ev.status)
+            sc_kv_str(mut out, "command", ev.command)
+            sc_kv_opt_i32(mut out, "exit_code", ev.exit_code)
+            sc_kv_opt_u64(mut out, "duration_ms", ev.duration_ms)
+            sc_kv_str(mut out, "output", ev.output)
+        }
+    }
+}
+
+priv fn sc_emit_efficiency_toml(mut out: str, ef: EfficiencyMetrics) {
+    match ef.first_try_compile {
+        .Some(b) => sc_kv_bool(mut out, "first_try_compile", b),
+        .None => {}
+    }
+    sc_kv_u32(mut out, "compile_errors", ef.compile_errors)
+    sc_kv_u32(mut out, "retries", ef.retries)
+    sc_kv_u32(mut out, "ba_runs", ef.ba_runs)
+    sc_kv_u32(mut out, "discovery_calls", ef.discovery_calls)
+    sc_kv_bool(mut out, "pre_render_qa", ef.pre_render_qa)
+    sc_kv_str_array(mut out, "pre_render_qa_signals", ef.pre_render_qa_signals)
+    sc_kv_u32(mut out, "render_calls", ef.render_calls)
+    sc_kv_u32(mut out, "wasted_renders", ef.wasted_renders)
+    sc_kv_f64(mut out, "wasted_render_ratio", ef.wasted_render_ratio)
+    sc_kv_bool(mut out, "self_correction_loop", ef.self_correction_loop)
+    sc_kv_str_array(mut out, "prohibited_tools", ef.prohibited_tools)
+    if ef.render_workarounds.len() > 0u64 {
+        sc_kv_str_array(mut out, "render_workarounds", ef.render_workarounds)
+    }
+}
+
+priv fn sc_emit_friction(mut out: str, f: FrictionEvent) {
+    sc_kv_u32(mut out, "turn", f.turn)
+    sc_kv_str(mut out, "kind", f.kind)
+    sc_kv_str(mut out, "command", f.command)
+    sc_kv_opt_str(mut out, "error_code", f.error_code)
+    sc_kv_str(mut out, "message", f.message)
+    sc_kv_bool(mut out, "fix_hint_shown", f.fix_hint_shown)
+    sc_kv_opt_str(mut out, "fix_hint", f.fix_hint)
+    match f.recovery_turns {
+        .Some(n) => sc_kv_u32(mut out, "recovery_turns", n),
+        .None => {}
+    }
+}
+
+priv fn sc_emit_daemon_leak(mut out: str, d: DaemonLeakSummary) {
+    sc_kv_bool(mut out, "clean", d.clean)
+    sc_kv_u32_array(mut out, "leaked_pids", d.leaked_pids)
+    sc_kv_u32_array(mut out, "leaked_worker_pids", d.leaked_worker_pids)
+    sc_kv_str_array(mut out, "leaked_sockets", d.leaked_sockets)
+}
+
+priv fn sc_emit_task_toml(mut out: str, t: TaskResult) {
+    sc_kv_str(mut out, "id", t.id)
+    sc_kv_str(mut out, "title", t.title)
+    sc_kv_str(mut out, "model", t.model)
+    sc_kv_str(mut out, "model_label", t.model_label)
+    sc_kv_u64(mut out, "trial", t.trial)
+    sc_kv_bool(mut out, "passed", t.passed)
+    sc_kv_opt_i32(mut out, "exit_code", t.exit_code)
+    sc_kv_bool(mut out, "timed_out", t.timed_out)
+    sc_kv_u64(mut out, "wall_ms", t.wall_ms)
+    sc_kv_u32(mut out, "compile_errors", t.compile_errors)
+    sc_kv_u32(mut out, "retries", t.retries)
+    sc_kv_u32(mut out, "ba_runs", t.ba_runs)
+    sc_kv_str(mut out, "workspace", t.workspace)
+    sc_kv_str(mut out, "transcript", t.transcript)
+    sc_kv_opt_str(mut out, "opencode_jsonl", t.opencode_jsonl)
+    sc_kv_str(mut out, "rel_workspace", t.rel_workspace)
+    sc_kv_str(mut out, "rel_transcript", t.rel_transcript)
+    sc_kv_opt_str(mut out, "rel_opencode_jsonl", t.rel_opencode_jsonl)
+    sc_kv_str_array(mut out, "blood_sources", t.blood_sources)
+    sc_kv_str_array(mut out, "rendered_pngs", t.rendered_pngs)
+    sc_kv_str_array(mut out, "artifacts", t.artifacts)
+    if t.friction.len() == 0u64 {
+        out.push("friction = []\n")
+    }
+    if t.oracles.len() == 0u64 {
+        out.push("oracles = []\n")
+    }
+    if t.visual_rubric.len() == 0u64 {
+        out.push("visual_rubric = []\n")
+    }
+    match t.telemetry {
+        .Some(tel) => {
+            out.push("\n[tasks.telemetry]\n")
+            sc_emit_telemetry_toml(mut out, tel)
+        }
+        .None => {}
+    }
+    out.push("\n[tasks.efficiency]\n")
+    sc_emit_efficiency_toml(mut out, t.efficiency)
+    if t.friction.len() > 0u64 {
+        for f in t.friction {
+            out.push("\n[[tasks.friction]]\n")
+            sc_emit_friction(mut out, f)
+        }
+    }
+    out.push("\n[tasks.daemon_leak]\n")
+    sc_emit_daemon_leak(mut out, t.daemon_leak)
+    if t.oracles.len() > 0u64 {
+        for o in t.oracles {
+            out.push("\n[[tasks.oracles]]\n")
+            sc_kv_str(mut out, "name", o.name)
+            sc_kv_bool(mut out, "passed", o.passed)
+            sc_kv_str(mut out, "detail", o.detail)
+        }
+    }
+    if t.visual_rubric.len() > 0u64 {
+        for it in t.visual_rubric {
+            out.push("\n[[tasks.visual_rubric]]\n")
+            sc_kv_str(mut out, "criterion", it.criterion)
+            sc_kv_str(mut out, "artifact", it.artifact)
+        }
+    }
+}
+
+pub fn Scorecard.to_toml(card: Scorecard) -> str fails { BenchError } {
+    let out = std.text.with_capacity(8192u64)
+    sc_kv_str(mut out, "schema", card.schema)
+    sc_kv_str(mut out, "label", card.label)
+    sc_kv_str(mut out, "mode", card.mode)
+    sc_kv_str(mut out, "device", card.device)
+    sc_kv_str(mut out, "ba_bin", card.ba_bin)
+    sc_kv_str(mut out, "ba_version", card.ba_version)
+    sc_kv_opt_str(mut out, "agent_cmd", card.agent_cmd)
+    sc_kv_u64(mut out, "trials_requested", card.trials_requested)
+    if card.leaderboard.len() == 0u64 {
+        out.push("leaderboard = []\n")
+    }
+    if card.matrix.len() == 0u64 {
+        out.push("matrix = []\n")
+    }
+    if card.tasks.len() == 0u64 {
+        out.push("tasks = []\n")
+    }
+    out.push("\n[summary]\n")
+    sc_emit_summary_body(mut out, card.summary)
+    if card.leaderboard.len() > 0u64 {
+        for m in card.leaderboard {
+            out.push("\n[[leaderboard]]\n")
+            sc_emit_model_summary(mut out, m)
+        }
+    }
+    if card.matrix.len() > 0u64 {
+        for c in card.matrix {
+            out.push("\n[[matrix]]\n")
+            sc_emit_model_cell(mut out, c)
+        }
+    }
+    if card.tasks.len() > 0u64 {
+        for t in card.tasks {
+            out.push("\n[[tasks]]\n")
+            sc_emit_task_toml(mut out, t)
+        }
+    }
+    out
+}
+
+// -- TOML parsing ----------------------------------------------------------------------------
+
+priv fn sc_get(v: toml.Value, key: str) -> Option<toml.Value> {
+    match v {
+        .Table { entries } => {
+            for e in entries {
+                if e.key == key {
+                    return .Some(e.value.clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn sc_table_items(v: toml.Value, key: str) -> Vec<toml.Value> {
+    let out = Vec.new<toml.Value>()
+    match sc_get(v, key) {
+        .Some(tv) => match tv {
+            .Array { items } => {
+                for it in items {
+                    out.push(it.clone())
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn sc_get_str(v: toml.Value, key: str) -> Option<str> {
+    match sc_get(v, key) {
+        .Some(tv) => match tv {
+            .Str { v } => .Some(v),
+            _ => .None,
+        }
+        .None => .None,
+    }
+}
+
+priv fn sc_get_bool(v: toml.Value, key: str) -> Option<bool> {
+    match sc_get(v, key) {
+        .Some(tv) => match tv {
+            .Bool { v } => .Some(v),
+            _ => .None,
+        }
+        .None => .None,
+    }
+}
+
+priv fn sc_get_i64(v: toml.Value, key: str) -> Option<i64> {
+    match sc_get(v, key) {
+        .Some(tv) => match tv {
+            .Int { v } => .Some(v),
+            _ => .None,
+        }
+        .None => .None,
+    }
+}
+
+priv fn sc_get_u64(v: toml.Value, key: str) -> Option<u64> {
+    match sc_get(v, key) {
+        .Some(tv) => match tv {
+            .Int { v } => {
+                if v < 0i64 {
+                    .None
+                } else {
+                    .Some(v.to_u64())
+                }
+            }
+            _ => .None,
+        }
+        .None => .None,
+    }
+}
+
+priv fn sc_get_u32(v: toml.Value, key: str) -> Option<u32> {
+    match sc_get(v, key) {
+        .Some(tv) => match tv {
+            .Int { v } => {
+                if v < 0i64 || v > 4294967295i64 {
+                    .None
+                } else {
+                    .Some(v.to_u32())
+                }
+            }
+            _ => .None,
+        }
+        .None => .None,
+    }
+}
+
+priv fn sc_get_f64(v: toml.Value, key: str) -> Option<f64> {
+    match sc_get(v, key) {
+        .Some(tv) => match tv {
+            .Int { v } => .Some(v.to_f64()),
+            .Float { v } => .Some(v),
+            _ => .None,
+        }
+        .None => .None,
+    }
+}
+
+priv fn sc_get_str_array(v: toml.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match sc_get(v, key) {
+        .Some(tv) => match tv {
+            .Array { items } => {
+                for it in items {
+                    match it {
+                        .Str { v } => out.push(v.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn sc_get_u32_array(v: toml.Value, key: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    match sc_get(v, key) {
+        .Some(tv) => match tv {
+            .Array { items } => {
+                for it in items {
+                    match it {
+                        .Int { v } => {
+                            if v >= 0i64 && v <= 4294967295i64 {
+                                out.push(v.to_u32())
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn sc_parse_tokens(v: toml.Value) -> TokenUsage {
+    let is_tbl = false
+    if v is .Table { .. } {
+        is_tbl = true
+    }
+    if is_tbl {
+        TokenUsage {
+            input: sc_get_u64(v, "input") ?? 0u64,
+            output: sc_get_u64(v, "output") ?? 0u64,
+            reasoning: sc_get_u64(v, "reasoning") ?? 0u64,
+            cache_read: sc_get_u64(v, "cache_read") ?? 0u64,
+            cache_write: sc_get_u64(v, "cache_write") ?? 0u64,
+        }
+    } else {
+        TokenUsage {
+            input: 0u64,
+            output: 0u64,
+            reasoning: 0u64,
+            cache_read: 0u64,
+            cache_write: 0u64,
+        }
+    }
+}
+
+priv fn sc_parse_tool_event(v: toml.Value) -> ToolEvent {
+    let exit_code: Option<i32> = match sc_get_i64(v, "exit_code") {
+        .Some(x) => .Some(x.to_i32()),
+        .None => .None,
+    }
+    ToolEvent {
+        turn: sc_get_u32(v, "turn") ?? 0u32,
+        tool: sc_get_str(v, "tool") ?? "",
+        status: sc_get_str(v, "status") ?? "",
+        command: sc_get_str(v, "command") ?? "",
+        exit_code: exit_code,
+        duration_ms: sc_get_u64(v, "duration_ms"),
+        output: sc_get_str(v, "output") ?? "",
+    }
+}
+
+priv fn sc_parse_telemetry(v: toml.Value) -> AgentTelemetry {
+    let tokens = match sc_get(v, "tokens") {
+        .Some(tv) => sc_parse_tokens(tv),
+        .None => sc_parse_tokens(v),
+    }
+    let tool_events = Vec.new<ToolEvent>()
+    let ev_items = sc_table_items(v, "tool_events")
+    for ev in ev_items {
+        tool_events.push(sc_parse_tool_event(ev))
+    }
+    AgentTelemetry {
+        session_id: sc_get_str(v, "session_id"),
+        turns: sc_get_u32(v, "turns") ?? 0u32,
+        tool_calls: sc_get_u32(v, "tool_calls") ?? 0u32,
+        tool_errors: sc_get_u32(v, "tool_errors") ?? 0u32,
+        tokens: tokens,
+        usd_cost: sc_get_f64(v, "usd_cost") ?? 0.0f64,
+        finish_reason: sc_get_str(v, "finish_reason"),
+        parse_errors: sc_get_u32(v, "parse_errors") ?? 0u32,
+        final_text: sc_get_str(v, "final_text") ?? "",
+        tool_events: tool_events,
+    }
+}
+
+priv fn sc_parse_efficiency(v: toml.Value) -> EfficiencyMetrics {
+    let first_try_compile: Option<bool> = sc_get_bool(v, "first_try_compile")
+    EfficiencyMetrics {
+        first_try_compile: first_try_compile,
+        compile_errors: sc_get_u32(v, "compile_errors") ?? 0u32,
+        retries: sc_get_u32(v, "retries") ?? 0u32,
+        ba_runs: sc_get_u32(v, "ba_runs") ?? 0u32,
+        discovery_calls: sc_get_u32(v, "discovery_calls") ?? 0u32,
+        pre_render_qa: sc_get_bool(v, "pre_render_qa") ?? false,
+        pre_render_qa_signals: sc_get_str_array(v, "pre_render_qa_signals"),
+        render_calls: sc_get_u32(v, "render_calls") ?? 0u32,
+        wasted_renders: sc_get_u32(v, "wasted_renders") ?? 0u32,
+        wasted_render_ratio: sc_get_f64(v, "wasted_render_ratio") ?? 0.0f64,
+        self_correction_loop: sc_get_bool(v, "self_correction_loop") ?? false,
+        prohibited_tools: sc_get_str_array(v, "prohibited_tools"),
+        render_workarounds: sc_get_str_array(v, "render_workarounds"),
+    }
+}
+
+priv fn sc_parse_friction(v: toml.Value) -> FrictionEvent {
+    FrictionEvent {
+        turn: sc_get_u32(v, "turn") ?? 0u32,
+        kind: sc_get_str(v, "kind") ?? "",
+        command: sc_get_str(v, "command") ?? "",
+        error_code: sc_get_str(v, "error_code"),
+        message: sc_get_str(v, "message") ?? "",
+        fix_hint_shown: sc_get_bool(v, "fix_hint_shown") ?? false,
+        fix_hint: sc_get_str(v, "fix_hint"),
+        recovery_turns: sc_get_u32(v, "recovery_turns"),
+    }
+}
+
+priv fn sc_type_name(tv: toml.Value) -> str {
+    match tv {
+        .Str { .. } => "string",
+        .Int { .. } => "integer",
+        .Float { .. } => "float",
+        .Bool { .. } => "boolean",
+        .DateTime { .. } => "datetime",
+        .Array { .. } => "array",
+        .Table { .. } => "table",
+    }
+}
+
+priv fn sc_req_value(obj: toml.Value, key: str, ctx: str) -> toml.Value fails { BenchError } {
+    match sc_get(obj, key) {
+        .Some(tv) => tv,
+        .None => fail berr("parse scorecard TOML: ${ctx} missing required field `${key}`"),
+    }
+}
+
+priv fn sc_req_str(obj: toml.Value, key: str, ctx: str) -> str fails { BenchError } {
+    let tv = sc_req_value(obj, key, ctx)?
+    match tv {
+        .Str { v } => v,
+        other => fail berr("parse scorecard TOML: ${ctx} field `${key}` expected string, got ${sc_type_name(other)}"),
+    }
+}
+
+priv fn sc_req_bool(obj: toml.Value, key: str, ctx: str) -> bool fails { BenchError } {
+    let tv = sc_req_value(obj, key, ctx)?
+    match tv {
+        .Bool { v } => v,
+        other => fail berr("parse scorecard TOML: ${ctx} field `${key}` expected boolean, got ${sc_type_name(other)}"),
+    }
+}
+
+priv fn sc_req_u64(obj: toml.Value, key: str, ctx: str) -> u64 fails { BenchError } {
+    let tv = sc_req_value(obj, key, ctx)?
+    match tv {
+        .Int { v } => {
+            if v < 0i64 {
+                fail berr("parse scorecard TOML: ${ctx} field `${key}` expected non-negative integer, got ${v}")
+            }
+            v.to_u64()
+        }
+        other => fail berr("parse scorecard TOML: ${ctx} field `${key}` expected integer, got ${sc_type_name(other)}"),
+    }
+}
+
+priv fn sc_req_u32(obj: toml.Value, key: str, ctx: str) -> u32 fails { BenchError } {
+    let tv = sc_req_value(obj, key, ctx)?
+    match tv {
+        .Int { v } => {
+            if v < 0i64 || v > 4294967295i64 {
+                fail berr("parse scorecard TOML: ${ctx} field `${key}` expected u32 integer, got ${v}")
+            }
+            v.to_u32()
+        }
+        other => fail berr("parse scorecard TOML: ${ctx} field `${key}` expected integer, got ${sc_type_name(other)}"),
+    }
+}
+
+priv fn sc_req_f64(obj: toml.Value, key: str, ctx: str) -> f64 fails { BenchError } {
+    let tv = sc_req_value(obj, key, ctx)?
+    match tv {
+        .Float { v } => v,
+        other => fail berr("parse scorecard TOML: ${ctx} field `${key}` expected float, got ${sc_type_name(other)}"),
+    }
+}
+
+priv fn sc_req_table(obj: toml.Value, key: str, ctx: str) -> toml.Value fails { BenchError } {
+    let tv = sc_req_value(obj, key, ctx)?
+    let is_tbl = false
+    if tv is .Table { .. } {
+        is_tbl = true
+    }
+    if !is_tbl {
+        fail berr("parse scorecard TOML: ${ctx} field `${key}` expected table, got ${sc_type_name(tv)}")
+    }
+    tv
+}
+
+priv fn sc_req_array(obj: toml.Value, key: str, ctx: str) -> Vec<toml.Value> fails { BenchError } {
+    let tv = sc_req_value(obj, key, ctx)?
+    match tv {
+        .Array { items } => items,
+        other => fail berr("parse scorecard TOML: ${ctx} field `${key}` expected array, got ${sc_type_name(other)}"),
+    }
+}
+
+priv fn sc_req_str_array(obj: toml.Value, key: str, ctx: str) -> Vec<str> fails { BenchError } {
+    let items = sc_req_array(obj, key, ctx)?
+    let out = Vec.with_capacity<str>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item = items[i].clone()
+        match item {
+            .Str { v } => out.push(v),
+            other => fail berr("parse scorecard TOML: ${ctx} field `${key}` expected array of strings, got ${sc_type_name(other)} element"),
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sc_req_u32_array(obj: toml.Value, key: str, ctx: str) -> Vec<u32> fails { BenchError } {
+    let items = sc_req_array(obj, key, ctx)?
+    let out = Vec.with_capacity<u32>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item = items[i].clone()
+        match item {
+            .Int { v } => {
+                if v < 0i64 || v > 4294967295i64 {
+                    fail berr("parse scorecard TOML: ${ctx} field `${key}` expected u32 array element, got ${v}")
+                }
+                out.push(v.to_u32())
+            }
+            other => fail berr("parse scorecard TOML: ${ctx} field `${key}` expected array of integers, got ${sc_type_name(other)} element"),
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sc_req_table_array(obj: toml.Value, key: str, ctx: str) -> Vec<toml.Value> fails { BenchError } {
+    let items = sc_req_array(obj, key, ctx)?
+    let out = Vec.with_capacity<toml.Value>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item = items[i].clone()
+        match item {
+            .Table { .. } => out.push(item),
+            other => fail berr("parse scorecard TOML: ${ctx} field `${key}` expected array of tables, got ${sc_type_name(other)} element"),
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sc_opt_table_array(obj: toml.Value, key: str, ctx: str) -> Vec<toml.Value> fails { BenchError } {
+    match sc_get(obj, key) {
+        .Some(_) => sc_req_table_array(obj, key, ctx)?,
+        .None => Vec.new<toml.Value>(),
+    }
+}
+
+priv fn sc_opt_u32_array(obj: toml.Value, key: str, ctx: str) -> Vec<u32> fails { BenchError } {
+    match sc_get(obj, key) {
+        .Some(_) => sc_req_u32_array(obj, key, ctx)?,
+        .None => Vec.new<u32>(),
+    }
+}
+
+priv fn sc_parse_daemon_leak(obj: toml.Value, ctx: str) -> DaemonLeakSummary fails { BenchError } {
+    let clean = sc_req_bool(obj, "clean", ctx)?
+    let leaked_pids = sc_req_u32_array(obj, "leaked_pids", ctx)?
+    let leaked_worker_pids = sc_opt_u32_array(obj, "leaked_worker_pids", ctx)?
+    let leaked_sockets = sc_req_str_array(obj, "leaked_sockets", ctx)?
+    DaemonLeakSummary {
+        clean: clean,
+        leaked_pids: leaked_pids,
+        leaked_worker_pids: leaked_worker_pids,
+        leaked_sockets: leaked_sockets,
+    }
+}
+
+priv fn sc_parse_task(obj: toml.Value, ctx: str) -> TaskResult fails { BenchError } {
+    let id = sc_req_str(obj, "id", ctx)?
+    let title = sc_req_str(obj, "title", ctx)?
+    let passed = sc_req_bool(obj, "passed", ctx)?
+    let timed_out = sc_req_bool(obj, "timed_out", ctx)?
+    let wall_ms = sc_req_u64(obj, "wall_ms", ctx)?
+    let compile_errors = sc_req_u32(obj, "compile_errors", ctx)?
+    let retries = sc_req_u32(obj, "retries", ctx)?
+    let ba_runs = sc_req_u32(obj, "ba_runs", ctx)?
+    let workspace = sc_req_str(obj, "workspace", ctx)?
+    let transcript = sc_req_str(obj, "transcript", ctx)?
+    let daemon_leak_v = sc_req_table(obj, "daemon_leak", ctx)?
+    let daemon_leak = sc_parse_daemon_leak(daemon_leak_v, "${ctx}.daemon_leak")?
+    let artifacts = sc_req_str_array(obj, "artifacts", ctx)?
+
+    let oracle_items = sc_req_table_array(obj, "oracles", ctx)?
+    let oracles = Vec.with_capacity<OracleCheck>(oracle_items.len())
+    let oi: u64 = 0u64
+    while oi < oracle_items.len() {
+        let octx = "${ctx}.oracles[${oi}]"
+        let ov = oracle_items[oi].clone()
+        let name = sc_req_str(ov, "name", octx)?
+        let opassed = sc_req_bool(ov, "passed", octx)?
+        let detail = sc_req_str(ov, "detail", octx)?
+        oracles.push(OracleCheck {
+            name: name,
+            passed: opassed,
+            detail: detail,
+        })
+        oi = oi + 1u64
+    }
+
+    let rubric_items = sc_req_table_array(obj, "visual_rubric", ctx)?
+    let visual_rubric = Vec.with_capacity<VisualRubricItem>(rubric_items.len())
+    let vi: u64 = 0u64
+    while vi < rubric_items.len() {
+        let rctx = "${ctx}.visual_rubric[${vi}]"
+        let rv = rubric_items[vi].clone()
+        let criterion = sc_req_str(rv, "criterion", rctx)?
+        let artifact = sc_req_str(rv, "artifact", rctx)?
+        visual_rubric.push(VisualRubricItem {
+            criterion: criterion,
+            artifact: artifact,
+        })
+        vi = vi + 1u64
+    }
+
+    let exit_code: Option<i32> = match sc_get_i64(obj, "exit_code") {
+        .Some(x) => .Some(x.to_i32()),
+        .None => .None,
+    }
+    let telemetry: Option<AgentTelemetry> = match sc_get(obj, "telemetry") {
+        .Some(tv) => .Some(sc_parse_telemetry(tv)),
+        .None => .None,
+    }
+    let efficiency = match sc_get(obj, "efficiency") {
+        .Some(ev) => sc_parse_efficiency(ev),
+        .None => EfficiencyMetrics {
+            first_try_compile: .None,
+            compile_errors: 0u32,
+            retries: 0u32,
+            ba_runs: 0u32,
+            discovery_calls: 0u32,
+            pre_render_qa: false,
+            pre_render_qa_signals: Vec.new<str>(),
+            render_calls: 0u32,
+            wasted_renders: 0u32,
+            wasted_render_ratio: 0.0f64,
+            self_correction_loop: false,
+            prohibited_tools: Vec.new<str>(),
+            render_workarounds: Vec.new<str>(),
+        },
+    }
+    let friction = Vec.new<FrictionEvent>()
+    for fv in sc_table_items(obj, "friction") {
+        friction.push(sc_parse_friction(fv))
+    }
+    TaskResult {
+        id: id,
+        title: title,
+        model: sc_get_str(obj, "model") ?? "default",
+        model_label: sc_get_str(obj, "model_label") ?? "",
+        trial: sc_get_u64(obj, "trial") ?? 1u64,
+        passed: passed,
+        exit_code: exit_code,
+        timed_out: timed_out,
+        wall_ms: wall_ms,
+        compile_errors: compile_errors,
+        retries: retries,
+        ba_runs: ba_runs,
+        workspace: workspace,
+        transcript: transcript,
+        opencode_jsonl: sc_get_str(obj, "opencode_jsonl"),
+        rel_workspace: sc_get_str(obj, "rel_workspace") ?? "",
+        rel_transcript: sc_get_str(obj, "rel_transcript") ?? "",
+        rel_opencode_jsonl: sc_get_str(obj, "rel_opencode_jsonl"),
+        blood_sources: sc_get_str_array(obj, "blood_sources"),
+        rendered_pngs: sc_get_str_array(obj, "rendered_pngs"),
+        telemetry: telemetry,
+        efficiency: efficiency,
+        friction: friction,
+        daemon_leak: daemon_leak,
+        artifacts: artifacts,
+        oracles: oracles,
+        visual_rubric: visual_rubric,
+    }
+}
+
+priv fn sc_parse_model_summary(obj: toml.Value, ctx: str) -> ModelSummary fails { BenchError } {
+    let model = sc_req_str(obj, "model", ctx)?
+    let label = sc_req_str(obj, "label", ctx)?
+    let tasks_count = sc_req_u64(obj, "tasks_count", ctx)?
+    let trials_total = sc_req_u64(obj, "trials_total", ctx)?
+    let trials_passed = sc_req_u64(obj, "trials_passed", ctx)?
+    let k = sc_req_u64(obj, "k", ctx)?
+    let pass_at_1 = sc_req_f64(obj, "pass_at_1", ctx)?
+    let pass_at_k = sc_req_f64(obj, "pass_at_k", ctx)?
+    let pass_pow_k = sc_req_f64(obj, "pass_pow_k", ctx)?
+    let pre_render_qa_pct = sc_req_f64(obj, "pre_render_qa_pct", ctx)?
+    let mean_wasted_render_ratio = sc_req_f64(obj, "mean_wasted_render_ratio", ctx)?
+    let mean_turns = sc_req_f64(obj, "mean_turns", ctx)?
+    let mean_tool_calls = sc_req_f64(obj, "mean_tool_calls", ctx)?
+    let mean_wall_s = sc_req_f64(obj, "mean_wall_s", ctx)?
+    let mean_usd = sc_req_f64(obj, "mean_usd", ctx)?
+    let total_usd = sc_req_f64(obj, "total_usd", ctx)?
+    let total_tokens_input = sc_req_u64(obj, "total_tokens_input", ctx)?
+    let total_tokens_output = sc_req_u64(obj, "total_tokens_output", ctx)?
+    let total_tokens_reasoning = sc_req_u64(obj, "total_tokens_reasoning", ctx)?
+    let total_compile_errors = sc_req_u32(obj, "total_compile_errors", ctx)?
+    let prohibited_violations = sc_req_u64(obj, "prohibited_violations", ctx)?
+    let daemon_leaks = sc_req_u64(obj, "daemon_leaks", ctx)?
+    let worker_leaks = sc_req_u64(obj, "worker_leaks", ctx)?
+    ModelSummary {
+        model: model,
+        label: label,
+        tasks_count: tasks_count,
+        trials_total: trials_total,
+        trials_passed: trials_passed,
+        k: k,
+        pass_at_1: pass_at_1,
+        pass_at_k: pass_at_k,
+        pass_pow_k: pass_pow_k,
+        first_try_compile_pct: sc_get_f64(obj, "first_try_compile_pct"),
+        pre_render_qa_pct: pre_render_qa_pct,
+        mean_wasted_render_ratio: mean_wasted_render_ratio,
+        mean_turns: mean_turns,
+        mean_tool_calls: mean_tool_calls,
+        mean_wall_s: mean_wall_s,
+        mean_usd: mean_usd,
+        total_usd: total_usd,
+        total_tokens_input: total_tokens_input,
+        total_tokens_output: total_tokens_output,
+        total_tokens_reasoning: total_tokens_reasoning,
+        total_compile_errors: total_compile_errors,
+        prohibited_violations: prohibited_violations,
+        daemon_leaks: daemon_leaks,
+        worker_leaks: worker_leaks,
+    }
+}
+
+priv fn sc_parse_model_cell(obj: toml.Value, ctx: str) -> TaskModelCell fails { BenchError } {
+    let task_id = sc_req_str(obj, "task_id", ctx)?
+    let model = sc_req_str(obj, "model", ctx)?
+    let n = sc_req_u64(obj, "n", ctx)?
+    let c = sc_req_u64(obj, "c", ctx)?
+    let k = sc_req_u64(obj, "k", ctx)?
+    let pass_at_1 = sc_req_f64(obj, "pass_at_1", ctx)?
+    let pass_at_k = sc_req_f64(obj, "pass_at_k", ctx)?
+    let pass_pow_k = sc_req_f64(obj, "pass_pow_k", ctx)?
+    let mean_wall_s = sc_req_f64(obj, "mean_wall_s", ctx)?
+    let mean_usd = sc_req_f64(obj, "mean_usd", ctx)?
+    let mean_turns = sc_req_f64(obj, "mean_turns", ctx)?
+    let compile_errors = sc_req_u32(obj, "compile_errors", ctx)?
+    TaskModelCell {
+        task_id: task_id,
+        model: model,
+        n: n,
+        c: c,
+        k: k,
+        pass_at_1: pass_at_1,
+        pass_at_k: pass_at_k,
+        pass_pow_k: pass_pow_k,
+        mean_wall_s: mean_wall_s,
+        mean_usd: mean_usd,
+        mean_turns: mean_turns,
+        compile_errors: compile_errors,
+    }
+}
+
+priv fn sc_parse_summary(obj: toml.Value, ctx: str) -> RunSummary fails { BenchError } {
+    let total = sc_req_u64(obj, "total", ctx)?
+    let passed = sc_req_u64(obj, "passed", ctx)?
+    let failed = sc_req_u64(obj, "failed", ctx)?
+    let models_count = sc_req_u64(obj, "models_count", ctx)?
+    let unique_tasks = sc_req_u64(obj, "unique_tasks", ctx)?
+    let trials_per_task = sc_req_u64(obj, "trials_per_task", ctx)?
+    let total_wall_ms = sc_req_u64(obj, "total_wall_ms", ctx)?
+    let total_usd = sc_req_f64(obj, "total_usd", ctx)?
+    let total_compile_errors = sc_req_u32(obj, "total_compile_errors", ctx)?
+    let total_retries = sc_req_u32(obj, "total_retries", ctx)?
+    let total_prohibited_violations = sc_req_u64(obj, "total_prohibited_violations", ctx)?
+    let total_leaked_daemons = sc_req_u64(obj, "total_leaked_daemons", ctx)?
+    let total_leaked_workers = sc_req_u64(obj, "total_leaked_workers", ctx)?
+    let total_leaked_sockets = sc_req_u64(obj, "total_leaked_sockets", ctx)?
+    RunSummary {
+        total: total,
+        passed: passed,
+        failed: failed,
+        models_count: models_count,
+        unique_tasks: unique_tasks,
+        trials_per_task: trials_per_task,
+        total_wall_ms: total_wall_ms,
+        total_usd: total_usd,
+        total_compile_errors: total_compile_errors,
+        total_retries: total_retries,
+        total_prohibited_violations: total_prohibited_violations,
+        total_leaked_daemons: total_leaked_daemons,
+        total_leaked_workers: total_leaked_workers,
+        total_leaked_sockets: total_leaked_sockets,
+    }
+}
+
+pub fn Scorecard.from_toml(raw: str) -> Scorecard fails { BenchError } {
+    let root = try { toml.parse(raw)? } catch {
+        e => fail berr("parse scorecard TOML: ${toml_err_msg(e)}")
+    }
+    let schema = sc_req_str(root, "schema", "scorecard")?
+    if schema != SCORECARD_SCHEMA {
+        fail berr("unsupported scorecard schema ${str_debug(schema)} (expected ${str_debug(SCORECARD_SCHEMA)})")
+    }
+    let label = sc_req_str(root, "label", "scorecard")?
+    let mode = sc_req_str(root, "mode", "scorecard")?
+    let device = sc_req_str(root, "device", "scorecard")?
+    let ba_bin = sc_req_str(root, "ba_bin", "scorecard")?
+    let ba_version = sc_req_str(root, "ba_version", "scorecard")?
+    let summary_v = sc_req_table(root, "summary", "scorecard")?
+    let summary = sc_parse_summary(summary_v, "summary")?
+
+    let leaderboard_items = sc_opt_table_array(root, "leaderboard", "scorecard")?
+    let leaderboard = Vec.with_capacity<ModelSummary>(leaderboard_items.len())
+    let li: u64 = 0u64
+    while li < leaderboard_items.len() {
+        leaderboard.push(sc_parse_model_summary(leaderboard_items[li].clone(), "leaderboard[${li}]")?)
+        li = li + 1u64
+    }
+    let matrix_items = sc_opt_table_array(root, "matrix", "scorecard")?
+    let matrix = Vec.with_capacity<TaskModelCell>(matrix_items.len())
+    let mi: u64 = 0u64
+    while mi < matrix_items.len() {
+        matrix.push(sc_parse_model_cell(matrix_items[mi].clone(), "matrix[${mi}]")?)
+        mi = mi + 1u64
+    }
+    let task_items = sc_req_table_array(root, "tasks", "scorecard")?
+    let tasks = Vec.with_capacity<TaskResult>(task_items.len())
+    let ti: u64 = 0u64
+    while ti < task_items.len() {
+        tasks.push(sc_parse_task(task_items[ti].clone(), "tasks[${ti}]")?)
+        ti = ti + 1u64
+    }
+    Scorecard {
+        schema: schema,
+        label: label,
+        mode: mode,
+        device: device,
+        ba_bin: ba_bin,
+        ba_version: ba_version,
+        agent_cmd: sc_get_str(root, "agent_cmd"),
+        trials_requested: sc_get_u64(root, "trials_requested") ?? 0u64,
+        summary: summary,
+        leaderboard: leaderboard,
+        matrix: matrix,
+        tasks: tasks,
+    }
+}
+// -- Markdown summaries ----------------------------------------------------------------------
+
+priv fn sc_vec_contains_str(xs: Vec<str>, s: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == s {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn Scorecard.ordered_task_ids(card: Scorecard) -> Vec<str> {
+    let ids = Vec.new<str>()
+    for t in card.tasks {
+        if !sc_vec_contains_str(ids, t.id) {
+            ids.push(t.id.clone())
+        }
+    }
+    ids
+}
+
+pub fn Scorecard.ordered_models(card: Scorecard) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for m in card.leaderboard {
+        out.push((m.model.clone(), m.label.clone()))
+    }
+    out
+}
+
+priv fn sc_status_label(t: TaskResult) -> str {
+    if t.passed {
+        "PASS"
+    } else if t.timed_out {
+        "TIMEOUT"
+    } else {
+        "FAIL"
+    }
+}
+
+pub fn Scorecard.to_markdown(card: Scorecard) -> str {
+    let out = std.text.with_capacity(16384u64)
+    let ver = std.text.trim(card.ba_version).clone()
+    out.push("# Baku Eval Scorecard — ${card.label}\n")
+    out.push("\n")
+    out.push("- **Schema:** `${card.schema}` | **Mode:** `${card.mode}` | **Device:** `${card.device}` | **Models:** ${card.summary.models_count} | **Tasks:** ${card.summary.unique_tasks} | **Trials/task:** ${card.summary.trials_per_task}\n")
+    out.push("- **Binary:** `${card.ba_bin}` (`${ver}`)\n")
+    match card.agent_cmd {
+        .Some(cmd) => {
+            out.push("- **Agent command:** `${cmd}`\n")
+        }
+        .None => {}
+    }
+    out.push("- **Result:** **${card.summary.passed}/${card.summary.total} PASS** | **Wall:** ${fmt_f64(card.summary.total_wall_ms.to_f64() / 1000.0f64, 2u8)}s | **Total USD:** $$${fmt_f64(card.summary.total_usd, 4u8)} | **Compile errors:** ${card.summary.total_compile_errors} | **Retries:** ${card.summary.total_retries} | **Prohibited tools:** ${card.summary.total_prohibited_violations} | **Leaks (daemon/worker/sock):** ${card.summary.total_leaked_daemons}/${card.summary.total_leaked_workers}/${card.summary.total_leaked_sockets}\n")
+
+    // 1. Leaderboard
+    if card.leaderboard.len() > 0u64 {
+        out.push("\n")
+        out.push("## Model Leaderboard\n")
+        out.push("\n")
+        out.push("| Model | Passed | Pass@1 | Pass@k | Pass^k | 1st-Try Compile | Pre-Render QA | Wasted Render | Mean Turns | Mean Tools | Mean Wall (s) | Mean USD | Leaks (D/W) |\n")
+        out.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+        for m in card.leaderboard {
+            let ftc = match m.first_try_compile_pct {
+                .Some(p) => "${fmt_f64(p, 0u8)}%",
+                .None => "-",
+            }
+            out.push("| ${m.label} (`${m.model}`) | ${m.trials_passed}/${m.trials_total} | ${fmt_f64(m.pass_at_1 * 100.0f64, 1u8)}% | ${fmt_f64(m.pass_at_k * 100.0f64, 1u8)}% (k=${m.k}) | ${fmt_f64(m.pass_pow_k * 100.0f64, 1u8)}% | ${ftc} | ${fmt_f64(m.pre_render_qa_pct, 0u8)}% | ${fmt_f64(m.mean_wasted_render_ratio * 100.0f64, 0u8)}% | ${fmt_f64(m.mean_turns, 1u8)} | ${fmt_f64(m.mean_tool_calls, 1u8)} | ${fmt_f64(m.mean_wall_s, 2u8)} | $$${fmt_f64(m.mean_usd, 4u8)} | ${m.daemon_leaks}/${m.worker_leaks} |\n")
+        }
+    }
+
+    // 2. Per-Task × Model Matrix
+    let models = card.ordered_models()
+    let task_ids = card.ordered_task_ids()
+    if models.len() > 0u64 && task_ids.len() > 0u64 {
+        out.push("\n")
+        out.push("## Task × Model Matrix\n")
+        out.push("\n")
+        out.push("| Task |")
+        for mdl in models {
+            out.push(" ${mdl.1} |")
+        }
+        out.push("\n")
+        out.push("| --- |")
+        for _mdl in models {
+            out.push(" --- |")
+        }
+        out.push("\n")
+        for tid in task_ids {
+            out.push("| `${tid}` |")
+            let mi: u64 = 0u64
+            while mi < models.len() {
+                let mid = models[mi].0
+                let found = false
+                let ci: u64 = 0u64
+                while ci < card.matrix.len() && !found {
+                    let cell = card.matrix[ci]
+                    if cell.task_id == tid && cell.model == mid {
+                        let badge = if cell.c == cell.n {
+                            "PASS"
+                        } else if cell.c == 0u64 {
+                            "FAIL"
+                        } else {
+                            "MIXED"
+                        }
+                        out.push(" **${badge}** ${cell.c}/${cell.n} (p@1 ${fmt_f64(cell.pass_at_1 * 100.0f64, 0u8)}%, ${fmt_f64(cell.mean_wall_s, 1u8)}s, $$${fmt_f64(cell.mean_usd, 3u8)}) |")
+                        found = true
+                    }
+                    ci += 1u64
+                }
+                if !found {
+                    out.push(" - |")
+                }
+                mi += 1u64
+            }
+            out.push("\n")
+        }
+    }
+
+    // 3. Per-Trial Table
+    out.push("\n")
+    out.push("## Per-Trial Results\n")
+    out.push("\n")
+    out.push("| Task | Model | Trial | Status | Oracles | Wall (s) | Turns | Tools | USD | Compile Errs | QA | Leaks |\n")
+    out.push("| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |\n")
+    for t in card.tasks {
+        let status = sc_status_label(t)
+        let ok_cnt: u64 = 0u64
+        for o in t.oracles {
+            if o.passed {
+                ok_cnt += 1u64
+            }
+        }
+        let turns_s = match t.telemetry {
+            .Some(tel) => "${tel.turns}",
+            .None => "-",
+        }
+        let tools_s = match t.telemetry {
+            .Some(tel) => "${tel.tool_calls}",
+            .None => "-",
+        }
+        let usd_s = match t.telemetry {
+            .Some(tel) => "$$${fmt_f64(tel.usd_cost, 4u8)}",
+            .None => "-",
+        }
+        let qa_s = if t.efficiency.pre_render_qa { "yes" } else { "no" }
+        let leak_s = if t.daemon_leak.clean {
+            "clean"
+        } else {
+            "${t.daemon_leak.leaked_pids.len()}d/${t.daemon_leak.leaked_worker_pids.len()}w/${t.daemon_leak.leaked_sockets.len()}s"
+        }
+        out.push("| `${t.id}` | ${t.display_model()} | ${t.trial} | **${status}** | ${ok_cnt}/${t.oracles.len()} | ${fmt_f64(t.wall_ms.to_f64() / 1000.0f64, 2u8)} | ${turns_s} | ${tools_s} | ${usd_s} | ${t.compile_errors} | ${qa_s} | ${leak_s} |\n")
+    }
+
+    // 4. Per-Trial Friction & Error Dossier
+    out.push("\n")
+    out.push("## Per-Trial Friction & Error Dossier\n")
+    out.push("\n")
+    out.push("Automatically extracted failed commands, `BLOOD_COMPILE_ERROR` / CLI errors, `fix_hint` presence, recovery turns, prohibited-tool attempts, wasted renders, failing oracles, and exact relative artifact paths for judge inspection.\n")
+    for t in card.tasks {
+        let failing = t.failing_oracles()
+        out.push("\n")
+        out.push("### `${t.id}` — ${t.display_model()} (trial ${t.trial}, ${sc_status_label(t)})\n")
+        let jsonl = ""
+        if t.rel_opencode_jsonl is .Some(rj) {
+            jsonl = rj.clone()
+        } else if t.opencode_jsonl is .Some(j) {
+            jsonl = j.clone()
+        }
+        let jsonl_part = if jsonl.len() > 0u64 { " | jsonl=`${jsonl}`" } else { "" }
+        if t.rel_opencode_jsonl is .Some(rj2) {
+            jsonl_part = " | jsonl=`${rj2}`"
+        } else if t.opencode_jsonl is .Some(j2) {
+            jsonl_part = " | jsonl=`${j2}`"
+        }
+        out.push("- **Paths:** transcript=`${t.transcript_display()}`${jsonl_part} | work=`${t.workspace_display()}`\n")
+        if t.blood_sources.len() > 0u64 {
+            let parts = std.text.with_capacity(64u64)
+            let bi: u64 = 0u64
+            while bi < t.blood_sources.len() {
+                if bi > 0u64 {
+                    parts.push(", ")
+                }
+                parts.push("`${t.blood_sources[bi]}`")
+                bi += 1u64
+            }
+            out.push("- **Blood sources:** ${parts}\n")
+        }
+        if t.rendered_pngs.len() > 0u64 {
+            let parts = std.text.with_capacity(64u64)
+            let pi: u64 = 0u64
+            while pi < t.rendered_pngs.len() {
+                if pi > 0u64 {
+                    parts.push(", ")
+                }
+                parts.push("`${t.rendered_pngs[pi]}`")
+                pi += 1u64
+            }
+            out.push("- **Rendered PNGs:** ${parts}\n")
+        }
+        let ftc_s = match t.efficiency.first_try_compile {
+            .Some(true) => "yes",
+            .Some(false) => "no",
+            .None => "n/a",
+        }
+        let qa_signals_s = str_vec_debug(t.efficiency.pre_render_qa_signals)
+        let prohibited_s = str_vec_debug(t.efficiency.prohibited_tools)
+        out.push("- **Efficiency:** first_try_compile=${ftc_s} | compile_errors=${t.efficiency.compile_errors} | ba_runs=${t.efficiency.ba_runs} | discovery_calls=${t.efficiency.discovery_calls} | pre_render_qa=${sc_bool_str(t.efficiency.pre_render_qa)} (${qa_signals_s}) | wasted_renders=${t.efficiency.wasted_renders}/${t.efficiency.render_calls} (${fmt_f64(t.efficiency.wasted_render_ratio * 100.0f64, 0u8)}%) | self_correction_loop=${sc_bool_str(t.efficiency.self_correction_loop)} | prohibited=${prohibited_s}\n")
+        if failing.len() > 0u64 {
+            out.push("- **Failing oracles (${failing.len()}):**\n")
+            for o in failing {
+                out.push("  - `${o.name}`: ${o.detail}\n")
+            }
+        }
+        if t.friction.len() == 0u64 {
+            out.push("- **Friction events:** none (clean run)\n")
+        } else {
+            out.push("- **Friction events (${t.friction.len()}):**\n")
+            for f in t.friction {
+                let code_s = match f.error_code {
+                    .Some(c) => " [${c}]",
+                    .None => "",
+                }
+                let rec_s = match f.recovery_turns {
+                    .Some(n) => "recovered in ${n} turn(s)",
+                    .None => {
+                        if f.kind == "wasted_render" || f.kind == "prohibited_tool" {
+                            "n/a"
+                        } else {
+                            "unrecovered"
+                        }
+                    }
+                }
+                let hint_s = match f.fix_hint {
+                    .Some(h) => "yes (`${std.text.replace(h, "\n", " ")}`)",
+                    .None => {
+                        if f.fix_hint_shown {
+                            "yes"
+                        } else {
+                            "NO"
+                        }
+                    }
+                }
+                out.push("  - turn ${f.turn} `${f.kind}`${code_s} | ${rec_s} | fix_hint: ${hint_s}\n")
+                if f.command.len() > 0u64 {
+                    out.push("    - cmd: `${std.text.replace(f.command, "\n", " ")}`\n")
+                }
+                out.push("    - msg: ${std.text.replace(f.message, "\n", " | ")}\n")
+            }
+        }
+    }
+
+    // 5. Oracle Breakdown
+    out.push("\n")
+    out.push("## Oracle Breakdown\n")
+    for t in card.tasks {
+        out.push("\n")
+        let st = if t.passed { "PASS" } else { "FAIL" }
+        out.push("### `${t.id}` — ${t.title} [${t.display_model()} t${t.trial}] (${st})\n")
+        for o in t.oracles {
+            let mark = if o.passed { "PASS" } else { "FAIL" }
+            out.push("- [${mark}] `${o.name}`: ${o.detail}\n")
+        }
+    }
+
+    // 6. Visual Rubric Checklist
+    out.push("\n")
+    out.push("## Visual Rubric Checklist (Multimodal Judge Review)\n")
+    for t in card.tasks {
+        if t.visual_rubric.len() == 0u64 {
+            continue
+        }
+        out.push("\n")
+        out.push("### `${t.id}` — ${t.display_model()} (trial ${t.trial})\n")
+        for item in t.visual_rubric {
+            out.push("- [ ] ${item.criterion} — `${item.artifact}`\n")
+        }
+    }
+    out
+}
+
+priv fn sc_friction_pass_cmp(a_idx: u64, b_idx: u64, tasks: Vec<TaskResult>) -> std.Ordering {
+    let a = tasks[a_idx]
+    let b = tasks[b_idx]
+    if a.compile_errors > b.compile_errors {
+        return .Less
+    }
+    if a.compile_errors < b.compile_errors {
+        return .Greater
+    }
+    if a.friction.len() > b.friction.len() {
+        return .Less
+    }
+    if a.friction.len() < b.friction.len() {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn sc_emit_queue(mut out: str, heading: str, items: Vec<u64>, tasks: Vec<TaskResult>) {
+    out.push("\n")
+    out.push("### ${heading} (${items.len()})\n")
+    if items.len() == 0u64 {
+        out.push("- _None._\n")
+        return
+    }
+    for idx in items {
+        let t = tasks[idx]
+        let fail_names = Vec.new<str>()
+        for o in t.oracles {
+            if !o.passed {
+                fail_names.push(o.name.clone())
+            }
+        }
+        out.push("- [ ] `${t.id}` | ${t.display_model()} | t${t.trial} | compile_errs=${t.compile_errors} | friction=${t.friction.len()} | wasted_renders=${t.efficiency.wasted_renders}/${t.efficiency.render_calls} | failing_oracles=${str_vec_debug(fail_names)} | `${t.transcript_display()}`\n")
+    }
+}
+
+priv fn sc_join_backtick_items(xs: Vec<str>) -> str {
+    let parts = std.text.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            parts.push(", ")
+        }
+        parts.push("`${xs[i]}`")
+        i += 1u64
+    }
+    parts
+}
+
+pub fn Scorecard.to_judge_brief(card: Scorecard) -> str {
+    let out = std.text.with_capacity(16384u64)
+    out.push("# Baku Eval Judge Brief — ${card.label}\n")
+    out.push("\n")
+    out.push("You are auditing an on-demand **Baku Agent Eval Suite** run (`${card.schema}`). All deterministic checks (oracles, file/container parsing, leak sweeps, prohibited-tool scans, and telemetry extraction) have already run. Your job is to **visually and qualitatively judge** the results and bring concrete errors and actionable fixes to a human.\n")
+    out.push("\n")
+    out.push("## Bundle Contents (relative to this directory)\n")
+    out.push("- `scorecard.toml` — full structured metrics, leaderboard, matrix, telemetry, friction, and oracle results.\n")
+    out.push("- `summary.md` — leaderboard, task × model matrix, per-trial **Friction & Error Dossier**, and oracle breakdown.\n")
+    out.push("- `judge_brief.md` — this file (triage queue, artifact manifest, visual rubric).\n")
+    out.push("- `proof/index.html` — Stage-publishable side-by-side visual comparison sheet (`stage publish proof ...`) with persistent `data-stage-field` voting/comment controls.\n")
+    out.push("\n")
+    out.push("## Audit Protocol\n")
+    out.push("1. Read `summary.md` (Leaderboard, Task × Model Matrix, and Friction & Error Dossier).\n")
+    out.push("2. Work through the **Priority Triage Queue** below: inspect every **FAILED** trial first, then **PASSED-WITH-FRICTION** trials, then spot-check **CLEAN PASS** renders.\n")
+    out.push("3. **Open every rendered PNG** listed in the Visual Rubric Checklist with an image-capable read tool. Automated oracles catch blank/corrupt files, not ugly framing, clipped highlights, floating props, or bad shaders.\n")
+    out.push("4. For each failure or friction event, read the trial's `.blood` source, `transcript.log`, and (if present) `opencode.jsonl`. Classify its root cause as one of:\n")
+    out.push("   - `SKILL_GAP` (`SKILL.md` missing/unclear workflow or API)\n")
+    out.push("   - `GUIDE_GAP` (`ba guide` / `ba describe` missing/stale example or flag)\n")
+    out.push("   - `FIX_HINT_GAP` (error lacked a `fix_hint` or gave a misleading one)\n")
+    out.push("   - `CLI_ERGONOMICS` (surprising flag/default/exit behavior, e.g. `session.close` vs `session.shutdown`)\n")
+    out.push("   - `ENGINE_BUG` (real Baku/Blood/Cycles/daemon defect)\n")
+    out.push("   - `EVAL_AMBIGUITY` (prompt or oracle defect — fix the eval, not Baku)\n")
+    out.push("   - `MODEL_MISTAKE` (docs & hints were clear; model ignored them)\n")
+    out.push("5. Note: `warm-session-recovery` intentionally triggers one failing turn (`turn2_fail.blood`) to test atomic rollback; do not flag that expected failure as a Baku bug.\n")
+
+    let failed = Vec.new<u64>()
+    let friction_pass = Vec.new<u64>()
+    let clean_pass = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < card.tasks.len() {
+        let t = card.tasks[i]
+        if !t.passed {
+            failed.push(i)
+        } else if t.friction.len() > 0u64 || t.compile_errors > 0u32 {
+            friction_pass.push(i)
+        } else {
+            clean_pass.push(i)
+        }
+        i += 1u64
+    }
+    // failed: stable sort by friction.len() descending.
+    let si: u64 = 1u64
+    while si < failed.len() {
+        let key = failed[si]
+        let sj: u64 = si
+        let go = true
+        while sj > 0u64 && go {
+            if card.tasks[failed[sj - 1u64]].friction.len() < card.tasks[key].friction.len() {
+                failed[sj] = failed[sj - 1u64]
+                sj -= 1u64
+            } else {
+                go = false
+            }
+        }
+        failed[sj] = key
+        si += 1u64
+    }
+    // friction_pass: stable sort by compile_errors desc, friction.len() desc.
+    let fi: u64 = 1u64
+    while fi < friction_pass.len() {
+        let key = friction_pass[fi]
+        let fj: u64 = fi
+        let go2 = true
+        while fj > 0u64 && go2 {
+            if sc_friction_pass_cmp(friction_pass[fj - 1u64], key, card.tasks) == .Greater {
+                friction_pass[fj] = friction_pass[fj - 1u64]
+                fj -= 1u64
+            } else {
+                go2 = false
+            }
+        }
+        friction_pass[fj] = key
+        fi += 1u64
+    }
+
+    out.push("\n")
+    out.push("## Priority Triage Queue (${failed.len()} failed, ${friction_pass.len()} passed-with-friction, ${clean_pass.len()} clean)\n")
+    sc_emit_queue(mut out, "P0 — Failed / Timed Out", failed, card.tasks)
+    sc_emit_queue(mut out, "P1 — Passed With Friction", friction_pass, card.tasks)
+    sc_emit_queue(mut out, "P2 — Clean Passes (Visual Check)", clean_pass, card.tasks)
+
+    // Artifact Manifest & Visual Rubric
+    out.push("\n")
+    out.push("## Artifact Manifest & Visual Rubric Checklist\n")
+    for t in card.tasks {
+        out.push("\n")
+        let st = if t.passed { "PASS" } else { "FAIL" }
+        out.push("### `${t.id}` — ${t.display_model()} (trial ${t.trial}, ${st})\n")
+        out.push("- Transcript: `${t.transcript_display()}`\n")
+        if t.rel_opencode_jsonl is .Some(rj) {
+            out.push("- OpenCode JSONL: `${rj}`\n")
+        } else if t.opencode_jsonl is .Some(j) {
+            out.push("- OpenCode JSONL: `${j}`\n")
+        }
+        if t.blood_sources.len() > 0u64 {
+            out.push("- `.blood` files: ${sc_join_backtick_items(t.blood_sources)}\n")
+        }
+        if t.rendered_pngs.len() > 0u64 {
+            out.push("- PNGs: ${sc_join_backtick_items(t.rendered_pngs)}\n")
+        }
+        for item in t.visual_rubric {
+            out.push("- [ ] ${item.criterion} (`${item.artifact}`)\n")
+        }
+    }
+
+    out.push("\n")
+    out.push("## Recommended Report Format for the Human\n")
+    out.push("1. **Executive Verdict:** overall pass@1 / pass^k, visual quality verdict, and top 3 takeaways.\n")
+    out.push("2. **Ranked Actionable Findings:** for each finding, state `[Category]`, affected `(task, model, trial)`, exact evidence (quote error or cite PNG), and the **exact proposed edit** (file/section in `SKILL.md`, `ba guide`, `fix_hint`, or engine).\n")
+    out.push("3. **Visual Review Flags:** any trial that passed automated oracles but failed the visual rubric.\n")
+    out.push("4. **Stage Link:** if published, share both Open and Review URLs for `proof/index.html`.\n")
+    out
+}
+
+// -- Side-by-side comparison ----------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum TaskDeltaKind {
+    UnchangedPass
+    UnchangedFail
+    Fixed
+    Regressed
+    Added
+    Removed
+}
+
+pub fn TaskDeltaKind.label(k: TaskDeltaKind) -> str {
+    match k {
+        .UnchangedPass => "PASS -> PASS",
+        .UnchangedFail => "FAIL -> FAIL",
+        .Fixed => "FIXED (FAIL -> PASS)",
+        .Regressed => "REGRESSED (PASS -> FAIL)",
+        .Added => "ADDED",
+        .Removed => "REMOVED",
+    }
+}
+
+@derive(Eq)
+pub struct ModelComparison {
+    pub model: str
+    pub base_pass_at_1: Option<f64>
+    pub cand_pass_at_1: Option<f64>
+    pub base_pass_pow_k: Option<f64>
+    pub cand_pass_pow_k: Option<f64>
+    pub base_mean_usd: Option<f64>
+    pub cand_mean_usd: Option<f64>
+    pub base_mean_turns: Option<f64>
+    pub cand_mean_turns: Option<f64>
+    pub base_mean_wall_s: Option<f64>
+    pub cand_mean_wall_s: Option<f64>
+}
+
+@derive(Eq)
+pub struct TaskComparison {
+    pub id: str
+    pub model: str
+    pub kind: TaskDeltaKind
+    pub base_pass_rate: Option<f64>
+    pub cand_pass_rate: Option<f64>
+    pub base_wall_ms: Option<u64>
+    pub cand_wall_ms: Option<u64>
+    pub base_compile_errors: Option<u32>
+    pub cand_compile_errors: Option<u32>
+    pub base_retries: Option<u32>
+    pub cand_retries: Option<u32>
+    pub gained_oracles: Vec<str>
+    pub lost_oracles: Vec<str>
+}
+
+@derive(Eq)
+pub struct ComparisonReport {
+    pub baseline_label: str
+    pub candidate_label: str
+    pub baseline_passed: u64
+    pub baseline_total: u64
+    pub candidate_passed: u64
+    pub candidate_total: u64
+    pub baseline_wall_ms: u64
+    pub candidate_wall_ms: u64
+    pub baseline_usd: f64
+    pub candidate_usd: f64
+    pub baseline_compile_errors: u32
+    pub candidate_compile_errors: u32
+    pub baseline_retries: u32
+    pub candidate_retries: u32
+    pub baseline_leaks: u64
+    pub candidate_leaks: u64
+    pub regressions: u64
+    pub fixes: u64
+    pub models: Vec<ModelComparison>
+    pub tasks: Vec<TaskComparison>
+}
+
+priv struct sc_OracleAgg {
+    name: str
+    ok: bool
+}
+
+priv fn sc_key_index(keys: Vec<(str, str)>, k0: str, k1: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i].0 == k0 && keys[i].1 == k1 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sc_oracle_find(xs: Vec<sc_OracleAgg>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sc_agg_cmp(a: sc_OracleAgg, b: sc_OracleAgg) -> std.Ordering {
+    std.text.cmp(a.name, b.name)
+}
+
+priv fn sc_sort_oracles(mut xs: Vec<sc_OracleAgg>) {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let key = xs[i].clone()
+        let j: u64 = i
+        let go = true
+        while j > 0u64 && go {
+            if sc_agg_cmp(xs[j - 1u64], key) == .Greater {
+                xs[j] = xs[j - 1u64].clone()
+                j -= 1u64
+            } else {
+                go = false
+            }
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn sc_group_stats(tasks: Vec<TaskResult>, idxs: Vec<u64>) -> (bool, f64, u64, u32, u32, Vec<sc_OracleAgg>) {
+    let glen = idxs.len()
+    let n: u64 = if glen > 0u64 { glen } else { 1u64 }
+    let c: u64 = 0u64
+    let wall_sum: u64 = 0u64
+    let ce: u32 = 0u32
+    let rt: u32 = 0u32
+    let oracles = Vec.new<sc_OracleAgg>()
+    let i: u64 = 0u64
+    while i < idxs.len() {
+        let t = tasks[idxs[i]]
+        if t.passed {
+            c += 1u64
+        }
+        wall_sum += t.wall_ms
+        ce += t.compile_errors
+        rt += t.retries
+        for o in t.oracles {
+            let pos_opt = sc_oracle_find(oracles, o.name)
+            match pos_opt {
+                .Some(pos) => {
+                    oracles[pos].ok = oracles[pos].ok && o.passed
+                }
+                .None => {
+                    oracles.push(sc_OracleAgg { name: o.name.clone(), ok: o.passed })
+                }
+            }
+        }
+        i += 1u64
+    }
+    sc_sort_oracles(mut oracles)
+    let rate = c.to_f64() / n.to_f64()
+    let wall = wall_sum / n
+    let all_ok = c == glen && glen > 0u64
+    (all_ok, rate, wall, ce, rt, oracles)
+}
+
+priv fn sc_find_leader(xs: Vec<ModelSummary>, mid: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i].model == mid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn compare_scorecards(baseline: Scorecard, candidate: Scorecard) -> ComparisonReport {
+    let single_model = baseline.summary.models_count <= 1u64 && candidate.summary.models_count <= 1u64
+
+    let keys = Vec.new<(str, str)>()
+    let base_groups = Vec.new<Vec<u64>>()
+    let cand_groups = Vec.new<Vec<u64>>()
+
+    let bi: u64 = 0u64
+    while bi < baseline.tasks.len() {
+        let t = baseline.tasks[bi]
+        let k0 = if single_model { "" } else { t.model.clone() }
+        let k1 = t.id.clone()
+        let pos = sc_key_index(keys, k0, k1)
+        let idx: u64 = match pos {
+            .Some(p) => p,
+            .None => {
+                keys.push((k0, k1))
+                base_groups.push(Vec.new<u64>())
+                cand_groups.push(Vec.new<u64>())
+                keys.len() - 1u64
+            }
+        }
+        base_groups[idx].push(bi)
+        bi += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < candidate.tasks.len() {
+        let t = candidate.tasks[ci]
+        let k0 = if single_model { "" } else { t.model.clone() }
+        let k1 = t.id.clone()
+        let pos = sc_key_index(keys, k0, k1)
+        let idx: u64 = match pos {
+            .Some(p) => p,
+            .None => {
+                keys.push((k0, k1))
+                base_groups.push(Vec.new<u64>())
+                cand_groups.push(Vec.new<u64>())
+                keys.len() - 1u64
+            }
+        }
+        cand_groups[idx].push(ci)
+        ci += 1u64
+    }
+
+    let regressions: u64 = 0u64
+    let fixes: u64 = 0u64
+    let tasks_out = Vec.with_capacity<TaskComparison>(keys.len())
+
+    let gi: u64 = 0u64
+    while gi < keys.len() {
+        let model_k = keys[gi].0.clone()
+        let id = keys[gi].1.clone()
+        let has_b = base_groups[gi].len() > 0u64
+        let has_c = cand_groups[gi].len() > 0u64
+        if has_b && has_c {
+            let bs = sc_group_stats(baseline.tasks, base_groups[gi].clone())
+            let cs = sc_group_stats(candidate.tasks, cand_groups[gi].clone())
+            let b_all = bs.0
+            let b_rate = bs.1
+            let b_wall = bs.2
+            let b_ce = bs.3
+            let b_rt = bs.4
+            let b_or = bs.5
+            let c_all = cs.0
+            let c_rate = cs.1
+            let c_wall = cs.2
+            let c_ce = cs.3
+            let c_rt = cs.4
+            let c_or = cs.5
+            let kind: TaskDeltaKind = if b_all && c_all {
+                .UnchangedPass
+            } else if !b_all && !c_all && c_rate > b_rate + 1e-9f64 {
+                fixes += 1u64
+                .Fixed
+            } else if !b_all && !c_all && c_rate + 1e-9f64 < b_rate {
+                regressions += 1u64
+                .Regressed
+            } else if !b_all && !c_all {
+                .UnchangedFail
+            } else if !b_all && c_all {
+                fixes += 1u64
+                .Fixed
+            } else {
+                regressions += 1u64
+                .Regressed
+            }
+            let gained = Vec.new<str>()
+            let lost = Vec.new<str>()
+            for co in c_or {
+                let b_ok = match sc_oracle_find(b_or, co.name) {
+                    .Some(bp) => b_or[bp].ok,
+                    .None => false,
+                }
+                if co.ok && !b_ok {
+                    gained.push(co.name.clone())
+                } else if !co.ok && b_ok {
+                    lost.push(co.name.clone())
+                }
+            }
+            tasks_out.push(TaskComparison {
+                id: id,
+                model: model_k,
+                kind: kind,
+                base_pass_rate: .Some(b_rate),
+                cand_pass_rate: .Some(c_rate),
+                base_wall_ms: .Some(b_wall),
+                cand_wall_ms: .Some(c_wall),
+                base_compile_errors: .Some(b_ce),
+                cand_compile_errors: .Some(c_ce),
+                base_retries: .Some(b_rt),
+                cand_retries: .Some(c_rt),
+                gained_oracles: gained,
+                lost_oracles: lost,
+            })
+        } else if !has_b && has_c {
+            let cs = sc_group_stats(candidate.tasks, cand_groups[gi].clone())
+            tasks_out.push(TaskComparison {
+                id: id,
+                model: model_k,
+                kind: .Added,
+                base_pass_rate: .None,
+                cand_pass_rate: .Some(cs.1),
+                base_wall_ms: .None,
+                cand_wall_ms: .Some(cs.2),
+                base_compile_errors: .None,
+                cand_compile_errors: .Some(cs.3),
+                base_retries: .None,
+                cand_retries: .Some(cs.4),
+                gained_oracles: Vec.new<str>(),
+                lost_oracles: Vec.new<str>(),
+            })
+        } else if has_b && !has_c {
+            let bs = sc_group_stats(baseline.tasks, base_groups[gi].clone())
+            tasks_out.push(TaskComparison {
+                id: id,
+                model: model_k,
+                kind: .Removed,
+                base_pass_rate: .Some(bs.1),
+                cand_pass_rate: .None,
+                base_wall_ms: .Some(bs.2),
+                cand_wall_ms: .None,
+                base_compile_errors: .Some(bs.3),
+                cand_compile_errors: .None,
+                base_retries: .Some(bs.4),
+                cand_retries: .None,
+                gained_oracles: Vec.new<str>(),
+                lost_oracles: Vec.new<str>(),
+            })
+        }
+        gi += 1u64
+    }
+
+    let model_ids = Vec.new<str>()
+    for m in baseline.leaderboard {
+        if !sc_vec_contains_str(model_ids, m.model) {
+            model_ids.push(m.model.clone())
+        }
+    }
+    for m in candidate.leaderboard {
+        if !sc_vec_contains_str(model_ids, m.model) {
+            model_ids.push(m.model.clone())
+        }
+    }
+    let models = Vec.new<ModelComparison>()
+    for mid0 in model_ids {
+        let mid = mid0.clone()
+        let b_opt = sc_find_leader(baseline.leaderboard, mid)
+        let c_opt = sc_find_leader(candidate.leaderboard, mid)
+        let b_p1: Option<f64> = .None
+        let b_ppk: Option<f64> = .None
+        let b_usd: Option<f64> = .None
+        let b_turns: Option<f64> = .None
+        let b_wall: Option<f64> = .None
+        let c_p1: Option<f64> = .None
+        let c_ppk: Option<f64> = .None
+        let c_usd: Option<f64> = .None
+        let c_turns: Option<f64> = .None
+        let c_wall: Option<f64> = .None
+        match b_opt {
+            .Some(bi2) => {
+                let bm = baseline.leaderboard[bi2]
+                b_p1 = .Some(bm.pass_at_1)
+                b_ppk = .Some(bm.pass_pow_k)
+                b_usd = .Some(bm.mean_usd)
+                b_turns = .Some(bm.mean_turns)
+                b_wall = .Some(bm.mean_wall_s)
+            }
+            .None => {}
+        }
+        match c_opt {
+            .Some(ci2) => {
+                let cm = candidate.leaderboard[ci2]
+                c_p1 = .Some(cm.pass_at_1)
+                c_ppk = .Some(cm.pass_pow_k)
+                c_usd = .Some(cm.mean_usd)
+                c_turns = .Some(cm.mean_turns)
+                c_wall = .Some(cm.mean_wall_s)
+            }
+            .None => {}
+        }
+        models.push(ModelComparison {
+            model: mid,
+            base_pass_at_1: b_p1,
+            cand_pass_at_1: c_p1,
+            base_pass_pow_k: b_ppk,
+            cand_pass_pow_k: c_ppk,
+            base_mean_usd: b_usd,
+            cand_mean_usd: c_usd,
+            base_mean_turns: b_turns,
+            cand_mean_turns: c_turns,
+            base_mean_wall_s: b_wall,
+            cand_mean_wall_s: c_wall,
+        })
+    }
+
+    let baseline_leaks = baseline.summary.total_leaked_daemons + baseline.summary.total_leaked_workers + baseline.summary.total_leaked_sockets
+    let candidate_leaks = candidate.summary.total_leaked_daemons + candidate.summary.total_leaked_workers + candidate.summary.total_leaked_sockets
+    ComparisonReport {
+        baseline_label: baseline.label.clone(),
+        candidate_label: candidate.label.clone(),
+        baseline_passed: baseline.summary.passed,
+        baseline_total: baseline.summary.total,
+        candidate_passed: candidate.summary.passed,
+        candidate_total: candidate.summary.total,
+        baseline_wall_ms: baseline.summary.total_wall_ms,
+        candidate_wall_ms: candidate.summary.total_wall_ms,
+        baseline_usd: baseline.summary.total_usd,
+        candidate_usd: candidate.summary.total_usd,
+        baseline_compile_errors: baseline.summary.total_compile_errors,
+        candidate_compile_errors: candidate.summary.total_compile_errors,
+        baseline_retries: baseline.summary.total_retries,
+        candidate_retries: candidate.summary.total_retries,
+        baseline_leaks: baseline_leaks,
+        candidate_leaks: candidate_leaks,
+        regressions: regressions,
+        fixes: fixes,
+        models: models,
+        tasks: tasks_out,
+    }
+}
+
+priv fn sc_plus_i64(x: i64) -> str {
+    if x >= 0i64 {
+        "+${x}"
+    } else {
+        "${x}"
+    }
+}
+
+priv fn sc_plus_f64(x: f64, dec: u8) -> str {
+    let s = fmt_f64(x, dec)
+    if sc_f64_sign_neg(x) {
+        s
+    } else {
+        "+${s}"
+    }
+}
+
+priv fn sc_fp_val(v: f64, pct: bool) -> str {
+    if pct {
+        "${fmt_f64(v * 100.0f64, 1u8)}%"
+    } else {
+        fmt_f64(v, 2u8)
+    }
+}
+
+priv fn sc_fp_pair(a: Option<f64>, b: Option<f64>, pct: bool) -> str {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => "${sc_fp_val(x, pct)} -> ${sc_fp_val(y, pct)}",
+            .None => "${sc_fp_val(x, pct)} -> -",
+        },
+        .None => match b {
+            .Some(y) => "- -> ${sc_fp_val(y, pct)}",
+            .None => "-",
+        },
+    }
+}
+
+priv fn sc_fmt_pair_u32(a: Option<u32>, b: Option<u32>) -> str {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => "${x} -> ${y}",
+            .None => "${x} -> -",
+        },
+        .None => match b {
+            .Some(y) => "- -> ${y}",
+            .None => "-",
+        },
+    }
+}
+
+pub fn ComparisonReport.to_markdown(report: ComparisonReport) -> str {
+    let out = std.text.with_capacity(4096u64)
+    out.push("# Baku Eval Comparison: `${report.baseline_label}` vs `${report.candidate_label}`\n")
+    out.push("\n")
+    let wall_delta_s = (report.candidate_wall_ms.to_f64() - report.baseline_wall_ms.to_f64()) / 1000.0f64
+    let wall_ratio = if report.baseline_wall_ms > 0u64 {
+        report.candidate_wall_ms.to_f64() / report.baseline_wall_ms.to_f64()
+    } else {
+        0.0f64
+    }
+    out.push("- **Pass count:** ${report.baseline_passed}/${report.baseline_total} -> ${report.candidate_passed}/${report.candidate_total} (**+${report.fixes} fixed, -${report.regressions} regressed**)\n")
+    out.push("- **Total wall:** ${fmt_f64(report.baseline_wall_ms.to_f64() / 1000.0f64, 2u8)}s -> ${fmt_f64(report.candidate_wall_ms.to_f64() / 1000.0f64, 2u8)}s (${sc_plus_f64(wall_delta_s, 2u8)}s, ${fmt_f64(wall_ratio, 2u8)}x) | **Total USD:** $$${fmt_f64(report.baseline_usd, 4u8)} -> $$${fmt_f64(report.candidate_usd, 4u8)} (${sc_plus_f64(report.candidate_usd - report.baseline_usd, 4u8)})\n")
+    let ce_delta = report.candidate_compile_errors.to_i64() - report.baseline_compile_errors.to_i64()
+    let rt_delta = report.candidate_retries.to_i64() - report.baseline_retries.to_i64()
+    out.push("- **Compile errors:** ${report.baseline_compile_errors} -> ${report.candidate_compile_errors} (${sc_plus_i64(ce_delta)}) | **Retries:** ${report.baseline_retries} -> ${report.candidate_retries} (${sc_plus_i64(rt_delta)}) | **Leaks:** ${report.baseline_leaks} -> ${report.candidate_leaks}\n")
+
+    if report.models.len() > 0u64 {
+        out.push("\n")
+        out.push("## Model Deltas\n")
+        out.push("\n")
+        out.push("| Model | Pass@1 | Pass^k | Mean Turns | Mean Wall (s) | Mean USD |\n")
+        out.push("| --- | --- | --- | --- | --- | --- |\n")
+        for m in report.models {
+            let usd = match m.base_mean_usd {
+                .Some(x) => match m.cand_mean_usd {
+                    .Some(y) => "$$${fmt_f64(x, 4u8)} -> $$${fmt_f64(y, 4u8)}",
+                    .None => "$$${fmt_f64(x, 4u8)} -> -",
+                },
+                .None => match m.cand_mean_usd {
+                    .Some(y) => "- -> $$${fmt_f64(y, 4u8)}",
+                    .None => "-",
+                },
+            }
+            out.push("| `${m.model}` | ${sc_fp_pair(m.base_pass_at_1, m.cand_pass_at_1, true)} | ${sc_fp_pair(m.base_pass_pow_k, m.cand_pass_pow_k, true)} | ${sc_fp_pair(m.base_mean_turns, m.cand_mean_turns, false)} | ${sc_fp_pair(m.base_mean_wall_s, m.cand_mean_wall_s, false)} | ${usd} |\n")
+        }
+    }
+
+    out.push("\n")
+    out.push("## Task Deltas\n")
+    out.push("\n")
+    out.push("| Task | Outcome | Base (s) | Cand (s) | Delta (s) | Compile Errs | Retries | Oracle Diff |\n")
+    out.push("| --- | --- | ---: | ---: | ---: | --- | --- | --- |\n")
+    for t in report.tasks {
+        let label = if t.model.len() == 0u64 {
+            "`${t.id}`"
+        } else {
+            "`${t.id}` (${t.model})"
+        }
+        let bs = match t.base_wall_ms {
+            .Some(m) => fmt_f64(m.to_f64() / 1000.0f64, 2u8),
+            .None => "-",
+        }
+        let cs = match t.cand_wall_ms {
+            .Some(m) => fmt_f64(m.to_f64() / 1000.0f64, 2u8),
+            .None => "-",
+        }
+        let ds = match t.base_wall_ms {
+            .Some(b) => match t.cand_wall_ms {
+                .Some(c) => sc_plus_f64((c.to_f64() - b.to_f64()) / 1000.0f64, 2u8),
+                .None => "-",
+            },
+            .None => "-",
+        }
+        let ce = sc_fmt_pair_u32(t.base_compile_errors, t.cand_compile_errors)
+        let rt = sc_fmt_pair_u32(t.base_retries, t.cand_retries)
+        let diff = std.text.with_capacity(64u64)
+        for g in t.gained_oracles {
+            if diff.len() > 0u64 {
+                diff.push(", ")
+            }
+            diff.push("+`${g}`")
+        }
+        for l in t.lost_oracles {
+            if diff.len() > 0u64 {
+                diff.push(", ")
+            }
+            diff.push("-`${l}`")
+        }
+        let diff_s = if diff.len() == 0u64 { "-" } else { diff }
+        out.push("| ${label} | ${t.kind.label()} | ${bs} | ${cs} | ${ds} | ${ce} | ${rt} | ${diff_s} |\n")
+    }
+    out
+}
+
+// -- Structural equality ---------------------------------------------------------------------
+
+priv fn sc_tokens_eq(a: TokenUsage, b: TokenUsage) -> bool {
+    a.input == b.input && a.output == b.output && a.reasoning == b.reasoning && a.cache_read == b.cache_read && a.cache_write == b.cache_write
+}
+
+priv fn sc_tool_event_eq(a: ToolEvent, b: ToolEvent) -> bool {
+    a.turn == b.turn && a.tool == b.tool && a.status == b.status && a.command == b.command && a.exit_code == b.exit_code && a.duration_ms == b.duration_ms && a.output == b.output
+}
+
+priv fn sc_tel_eq(a: AgentTelemetry, b: AgentTelemetry) -> bool {
+    if a.session_id != b.session_id {
+        return false
+    }
+    if a.turns != b.turns || a.tool_calls != b.tool_calls || a.tool_errors != b.tool_errors {
+        return false
+    }
+    if !sc_tokens_eq(a.tokens, b.tokens) {
+        return false
+    }
+    if a.usd_cost != b.usd_cost || a.finish_reason != b.finish_reason || a.parse_errors != b.parse_errors || a.final_text != b.final_text {
+        return false
+    }
+    if a.tool_events.len() != b.tool_events.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.tool_events.len() {
+        if !sc_tool_event_eq(a.tool_events[i], b.tool_events[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sc_eff_eq(a: EfficiencyMetrics, b: EfficiencyMetrics) -> bool {
+    let ftc_ok = false
+    match a.first_try_compile {
+        .Some(x) => match b.first_try_compile {
+            .Some(y) => {
+                if x == y {
+                    ftc_ok = true
+                }
+            }
+            .None => {}
+        },
+        .None => {
+            if b.first_try_compile is .None {
+                ftc_ok = true
+            }
+        }
+    }
+    if !ftc_ok {
+        return false
+    }
+    a.compile_errors == b.compile_errors && a.retries == b.retries && a.ba_runs == b.ba_runs && a.discovery_calls == b.discovery_calls && a.pre_render_qa == b.pre_render_qa && a.pre_render_qa_signals == b.pre_render_qa_signals && a.render_calls == b.render_calls && a.wasted_renders == b.wasted_renders && a.wasted_render_ratio == b.wasted_render_ratio && a.self_correction_loop == b.self_correction_loop && a.prohibited_tools == b.prohibited_tools && a.render_workarounds == b.render_workarounds
+}
+
+priv fn sc_friction_eq(a: FrictionEvent, b: FrictionEvent) -> bool {
+    a.turn == b.turn && a.kind == b.kind && a.command == b.command && a.error_code == b.error_code && a.message == b.message && a.fix_hint_shown == b.fix_hint_shown && a.fix_hint == b.fix_hint && a.recovery_turns == b.recovery_turns
+}
+
+priv fn sc_task_eq(a: TaskResult, b: TaskResult) -> bool {
+    if a.id != b.id || a.title != b.title || a.model != b.model || a.model_label != b.model_label || a.trial != b.trial || a.passed != b.passed || a.exit_code != b.exit_code || a.timed_out != b.timed_out || a.wall_ms != b.wall_ms || a.compile_errors != b.compile_errors || a.retries != b.retries || a.ba_runs != b.ba_runs || a.workspace != b.workspace || a.transcript != b.transcript || a.opencode_jsonl != b.opencode_jsonl || a.rel_workspace != b.rel_workspace || a.rel_transcript != b.rel_transcript || a.rel_opencode_jsonl != b.rel_opencode_jsonl || a.blood_sources != b.blood_sources || a.rendered_pngs != b.rendered_pngs || a.daemon_leak != b.daemon_leak || a.artifacts != b.artifacts || a.oracles != b.oracles || a.visual_rubric != b.visual_rubric {
+        return false
+    }
+    let tel_ok = match a.telemetry {
+        .Some(x) => match b.telemetry {
+            .Some(y) => sc_tel_eq(x, y),
+            .None => false,
+        },
+        .None => b.telemetry is .None,
+    }
+    if !tel_ok {
+        return false
+    }
+    if !sc_eff_eq(a.efficiency, b.efficiency) {
+        return false
+    }
+    if a.friction.len() != b.friction.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.friction.len() {
+        if !sc_friction_eq(a.friction[i], b.friction[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+impl Eq for TaskResult {
+    fn eq(a: TaskResult, b: TaskResult) -> bool {
+        sc_task_eq(a, b)
+    }
+}
+
+impl Eq for Scorecard {
+    fn eq(a: Scorecard, b: Scorecard) -> bool {
+        if a.schema != b.schema || a.label != b.label || a.mode != b.mode || a.device != b.device || a.ba_bin != b.ba_bin || a.ba_version != b.ba_version || a.agent_cmd != b.agent_cmd || a.trials_requested != b.trials_requested || a.summary != b.summary || a.leaderboard != b.leaderboard || a.matrix != b.matrix {
+            return false
+        }
+        if a.tasks.len() != b.tasks.len() {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < a.tasks.len() {
+            if !sc_task_eq(a.tasks[i], b.tasks[i]) {
+                return false
+            }
+            i += 1u64
+        }
+        true
+    }
+}

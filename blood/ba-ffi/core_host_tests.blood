@@ -1,0 +1,2202 @@
+// SPDX-License-Identifier: MIT
+// Runtime behavior tests for host.blood, worker.blood, scene_core.blood and
+// foundation modules (os, errors, handles, reply, failure_site, bin, math, host_slots).
+namespace ba_ffi
+
+priv const core_host_tests_PI: f32 = 3.14159265358979323846f32
+
+priv fn core_host_tests_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn core_host_tests_approx3(a: Vec3, b: Vec3, eps: f32) -> bool {
+    core_host_tests_approx(a.x, b.x, eps)
+        && core_host_tests_approx(a.y, b.y, eps)
+        && core_host_tests_approx(a.z, b.z, eps)
+}
+
+priv fn core_host_tests_approx4(a: [f32; 4], b: [f32; 4], eps: f32) -> bool {
+    core_host_tests_approx(a[0u64], b[0u64], eps)
+        && core_host_tests_approx(a[1u64], b[1u64], eps)
+        && core_host_tests_approx(a[2u64], b[2u64], eps)
+        && core_host_tests_approx(a[3u64], b[3u64], eps)
+}
+
+priv fn core_host_tests_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    Vec3.dot(Vec3.from_arr(a), Vec3.from_arr(b))
+}
+
+priv fn core_host_tests_repeat(byte: u8, n: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(byte)
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+priv fn core_host_tests_alloc_cstr(s: str) -> u64 needs { FfiOs, std.Unsafe } {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let p = FfiOs.alloc(n + 1u64)
+    if n > 0u64 {
+        FfiOs.copy_to_raw(p, bytes)
+    }
+    raw_write_u8(p + n, 0u8)
+    p
+}
+
+priv fn core_host_tests_alloc_buf(data: [u8]) -> u64 needs { FfiOs } {
+    let n = data.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let p = FfiOs.alloc(n)
+    FfiOs.copy_to_raw(p, data)
+    p
+}
+
+priv fn core_host_tests_set_last_error_bytes(data: [u8]) needs { FfiOs } {
+    if data.len() == 0u64 {
+        return
+    }
+    let p = FfiOs.alloc(data.len())
+    FfiOs.copy_to_raw(p, data)
+    impl_ba_set_last_error(p, data.len())
+    FfiOs.free(p)
+}
+
+priv fn core_host_tests_probe_count(out: u64) -> u32 needs { std.Unsafe, FfiOs } {
+    let r = try impl_ba_host_arg_count(out)
+    match r {
+        .Ok(_) => raw_read_u32(out),
+        .Err(_) => 999999u32,
+    }
+}
+
+priv fn core_host_tests_probe_fail() -> () fails { FfiError } {
+    fail err_invalid("probe failure")
+}
+
+priv layer core_host_tests_MockRender: RenderBackend needs { FfiOs } {
+    fn warm_spawn(binary: str, device: str) -> u64 fails { FfiError } {
+        if binary.is_empty() {
+            fail err_invalid("empty worker binary")
+        }
+        if device != "CPU" {
+            fail err_invalid("unexpected device")
+        }
+        let prev = FfiOs.tls_slot_get(6u32)
+        let _ = FfiOs.tls_slot_swap(6u32, prev + 1u64)
+        77u64
+    }
+    fn warm_submit(
+        worker_id: u64,
+        desc: [u8],
+        arena: [u8],
+        width: u32,
+        height: u32,
+        samples: u32,
+        denoise: bool,
+    ) -> u64 fails { FfiError } {
+        let _ = desc
+        let _ = arena
+        let _ = width
+        let _ = height
+        let _ = denoise
+        if worker_id != 77u64 {
+            fail err_invalid("unexpected worker id")
+        }
+        let _ = FfiOs.tls_slot_swap(7u32, 0u64)
+        let spawns = FfiOs.tls_slot_get(6u32)
+        samples.to_u64() + spawns * 1000u64
+    }
+    fn warm_recv_request(worker_id: u64, request_id: u64) -> RenderedFrame fails { FfiError } {
+        if worker_id != 77u64 {
+            fail err_invalid("unexpected worker id")
+        }
+        let prev = FfiOs.tls_slot_get(7u32)
+        let n = prev + 1u64
+        let _ = FfiOs.tls_slot_swap(7u32, n)
+        let s: u32 = if n == 1u64 {
+            1u32
+        } else if n == 2u64 {
+            2u32
+        } else if n == 3u64 {
+            4u32
+        } else {
+            8u32
+        }
+        RenderedFrame {
+            width: request_id.to_u32(),
+            height: n.to_u32(),
+            samples_done: s,
+            rgba8: [n.to_u8()].to_vec(),
+            linear_rgba: Vec.new<[f32; 4]>(),
+            depth: Vec.filled<f32>(n, 1.0f32),
+        }
+    }
+    fn warm_close(worker_id: u64) -> () {
+        let prev = FfiOs.tls_slot_get(5u32)
+        let _ = FfiOs.tls_slot_swap(5u32, prev + 1u64)
+        let _ = FfiOs.tls_slot_swap(7u32, worker_id)
+    }
+    fn render_preview(
+        scene: SceneState,
+        preset: PreviewPreset,
+        width: u32,
+        height: u32,
+        device: PreviewDevice,
+        flags: PreviewFlags,
+    ) -> RenderedFrame fails { FfiError } {
+        let _ = scene
+        let _ = preset
+        let _ = width
+        let _ = height
+        let _ = device
+        let _ = flags
+        fail err_backend_unwired("core_host_tests", "render_preview")
+    }
+    fn bake_map(
+        scene: SceneState,
+        target_id: u32,
+        sources: [u32],
+        config: BaBakeConfig,
+        out_path: str,
+    ) -> () fails { FfiError } {
+        let _ = scene
+        let _ = target_id
+        let _ = sources
+        let _ = config
+        let _ = out_path
+        fail err_backend_unwired("core_host_tests", "bake_map")
+    }
+    fn bake_cycles(scene: SceneState, req: CyclesBakeRequest) -> Option<ImageData> fails { FfiError } {
+        let _ = scene
+        let _ = req
+        fail err_backend_unwired("mock", "bake_cycles")
+    }
+    fn bake_selected(scene: SceneState, req: SelectedBakeRequest) -> () fails { FfiError } {
+        let _ = scene
+        let _ = req
+        fail err_backend_unwired("mock", "bake_selected")
+    }
+}
+
+priv layer core_host_tests_MockRenderFail: RenderBackend {
+    fn warm_spawn(binary: str, device: str) -> u64 fails { FfiError } {
+        let _ = binary
+        let _ = device
+        99u64
+    }
+    fn warm_submit(
+        worker_id: u64,
+        desc: [u8],
+        arena: [u8],
+        width: u32,
+        height: u32,
+        samples: u32,
+        denoise: bool,
+    ) -> u64 fails { FfiError } {
+        let _ = worker_id
+        let _ = desc
+        let _ = arena
+        let _ = width
+        let _ = height
+        let _ = samples
+        let _ = denoise
+        1u64
+    }
+    fn warm_recv_request(worker_id: u64, request_id: u64) -> RenderedFrame fails { FfiError } {
+        let _ = worker_id
+        let _ = request_id
+        fail err_engine("mock recv failed")
+    }
+    fn warm_close(worker_id: u64) -> () {
+        let _ = worker_id
+    }
+    fn render_preview(
+        scene: SceneState,
+        preset: PreviewPreset,
+        width: u32,
+        height: u32,
+        device: PreviewDevice,
+        flags: PreviewFlags,
+    ) -> RenderedFrame fails { FfiError } {
+        let _ = scene
+        let _ = preset
+        let _ = width
+        let _ = height
+        let _ = device
+        let _ = flags
+        fail err_backend_unwired("core_host_tests", "render_preview")
+    }
+    fn bake_map(
+        scene: SceneState,
+        target_id: u32,
+        sources: [u32],
+        config: BaBakeConfig,
+        out_path: str,
+    ) -> () fails { FfiError } {
+        let _ = scene
+        let _ = target_id
+        let _ = sources
+        let _ = config
+        let _ = out_path
+        fail err_backend_unwired("core_host_tests", "bake_map")
+    }
+    fn bake_cycles(scene: SceneState, req: CyclesBakeRequest) -> Option<ImageData> fails { FfiError } {
+        let _ = scene
+        let _ = req
+        fail err_backend_unwired("mock", "bake_cycles")
+    }
+    fn bake_selected(scene: SceneState, req: SelectedBakeRequest) -> () fails { FfiError } {
+        let _ = scene
+        let _ = req
+        fail err_backend_unwired("mock", "bake_selected")
+    }
+}
+
+priv fn core_host_tests_make_wake_sim() -> WakeSim {
+    WakeSim {
+        config: BaWakeConfig {
+            width: 4u32,
+            height: 4u32,
+            v_boat_m_s: 1.0f32,
+            beam_m: 1.0f32,
+            length_m: 2.0f32,
+            meters_per_px: 0.1f32,
+            transom_px: [0.0f32, 0.0f32],
+            prop_count: 0u32,
+            props: [BaProp.zero(), BaProp.zero()],
+        },
+        props: Vec.new<BaProp>(),
+        frame: .None,
+        backend_id: 0u64,
+    }
+}
+
+priv fn core_host_tests_make_links_sim() -> LinksSim {
+    LinksSim {
+        rods: Vec.new<BaLinksRod>(),
+        bodies: Vec.new<BaLinksBody>(),
+        joints: Vec.new<BaLinksJoint>(),
+        pairs: Vec.new<BaLinksPair>(),
+        colliders: Vec.new<BaLinksCollider>(),
+        rod_points: Vec.new<[f32; 3]>(),
+        rod_vels: Vec.new<[f32; 3]>(),
+        body_pos: Vec.new<[f32; 3]>(),
+        body_quat: Vec.new<[f32; 4]>(),
+        body_vel: Vec.new<[f32; 3]>(),
+        body_ang_vel: Vec.new<[f32; 3]>(),
+        backend_id: 0u64,
+        body_points: Vec.new<f32>(),
+        collider_tris: Vec.new<u32>(),
+        collider_groups: Vec.new<u32>(),
+        collider_verts: Vec.new<f32>(),
+        rod_quats: Vec.new<[f32; 4]>(),
+        last_targets: Vec.new<f32>(),
+    }
+}
+
+priv layer core_host_tests_MockCore: CoreBackend needs { FfiOs } {
+    fn open_blend_bytes(bytes: [u8], is_engine: bool) -> SceneState fails { FfiError } {
+        let _ = bytes
+        let _ = is_engine
+        fail err_backend_unwired("core_host_tests", "open_blend_bytes")
+    }
+    fn save_blend_bytes(scene: SceneState, compress: bool) -> Vec<u8> fails { FfiError } {
+        let _ = scene
+        let _ = compress
+        fail err_backend_unwired("core_host_tests", "save_blend_bytes")
+    }
+    fn export_bsg1(scene: SceneState, width: u32, height: u32, samples: u32) -> (Vec<u8>, Vec<u8>) fails { FfiError } {
+        let _ = scene
+        let _ = width
+        let _ = height
+        let _ = samples
+        fail err_backend_unwired("core_host_tests", "export_bsg1")
+    }
+    fn eval_mesh(scene: SceneState, obj_id: u32) -> MeshData fails { FfiError } {
+        let _ = scene
+        let _ = obj_id
+        fail err_backend_unwired("core_host_tests", "eval_mesh")
+    }
+    fn boolean_mesh(target: MeshData, cutter: MeshData, op: str) -> MeshData fails { FfiError } {
+        let _ = target
+        let _ = cutter
+        let _ = op
+        fail err_backend_unwired("core_host_tests", "boolean_mesh")
+    }
+    fn remesh_voxel(mesh: MeshData, voxel_size: f32, adaptivity: f32) -> MeshData fails { FfiError } {
+        let _ = mesh
+        let _ = voxel_size
+        let _ = adaptivity
+        fail err_backend_unwired("core_host_tests", "remesh_voxel")
+    }
+    fn remesh_quadri(mesh: MeshData, target_faces: u32) -> MeshData fails { FfiError } {
+        let _ = mesh
+        let _ = target_faces
+        fail err_backend_unwired("core_host_tests", "remesh_quadri")
+    }
+    fn decimate_mesh(mesh: MeshData, ratio: f32) -> MeshData fails { FfiError } {
+        let _ = mesh
+        let _ = ratio
+        fail err_backend_unwired("core_host_tests", "decimate_mesh")
+    }
+    fn uv_unwrap(mesh: MeshData, method: str, margin: f32) -> Vec<[f32; 2]> fails { FfiError } {
+        let _ = mesh
+        let _ = method
+        let _ = margin
+        fail err_backend_unwired("core_host_tests", "uv_unwrap")
+    }
+    fn eval_armature_frame(scene: SceneState, armature: str, frame: f32) -> Vec<(str, [f32; 16])> fails { FfiError } {
+        let _ = scene
+        let _ = armature
+        let _ = frame
+        fail err_backend_unwired("core_host_tests", "eval_armature_frame")
+    }
+    fn import_asset(path: str, kind: u32) -> HostImport fails { FfiError } {
+        let _ = path
+        let _ = kind
+        fail err_backend_unwired("core_host_tests", "import_asset")
+    }
+    fn export_asset(scene: SceneState, path: str, format: str, flags: u32) -> () fails { FfiError } {
+        let _ = scene
+        let _ = path
+        let _ = format
+        let _ = flags
+        fail err_backend_unwired("core_host_tests", "export_asset")
+    }
+    fn export_asset_ex(scene: SceneState, path: str, opts: ExportAssetOptions) -> () fails { FfiError } {
+        let _ = scene
+        let _ = path
+        let _ = opts
+        fail err_backend_unwired("core_host_tests", "export_asset_ex")
+    }
+    fn link_asset(scene_id: u64, path: str, kind: str, name: str) -> Vec<u8> fails { FfiError } {
+        let _ = scene_id
+        let _ = path
+        let _ = kind
+        let _ = name
+        fail err_backend_unwired("core_host_tests", "link_asset")
+    }
+    fn apply_bmot(path: str, start_frame: u32) -> Vec<u8> fails { FfiError } {
+        let _ = path
+        let _ = start_frame
+        fail err_backend_unwired("core_host_tests", "apply_bmot")
+    }
+    fn symbolize_frames(addrs: [u64]) -> Vec<RawStackFrame> {
+        let _ = addrs
+        let prev = FfiOs.tls_slot_get(6u32)
+        let _ = FfiOs.tls_slot_swap(6u32, prev + 1u64)
+        let frames = Vec.new<RawStackFrame>()
+        frames.push(RawStackFrame {
+            function: "baku.demo_call",
+            path: "/opt/engine/runtime.blood",
+            line: 7u32,
+            column: 2u32,
+        })
+        frames.push(RawStackFrame {
+            function: "baku.main",
+            path: "/work/ba_script/props/chair.blood",
+            line: 11u32,
+            column: 4u32,
+        })
+        frames.push(RawStackFrame {
+            function: "baku.entry",
+            path: "/work/ba_script/__ba_entry.blood",
+            line: 1u32,
+            column: 1u32,
+        })
+        frames
+    }
+}
+
+test "core host handle dir generation checks" {
+    assert handle_unpack(0u64) is .None
+    assert handle_unpack(1u64) is .None
+    assert handle_unpack(0x0000000100000000u64) is .None
+    match handle_unpack(handle_pack(0u32, 1u32)) {
+        .Some(p) => {
+            assert p.0 == 0u32
+            assert p.1 == 1u32
+        },
+        .None => assert false,
+    }
+    match handle_unpack(handle_pack(4u32, 7u32)) {
+        .Some(p) => {
+            assert p.0 == 4u32
+            assert p.1 == 7u32
+        },
+        .None => assert false,
+    }
+    let d = HandleDir.new()
+    assert d.live_count == 0u64
+    assert d.slots.len() == 0u64
+    assert !d.contains(0u64)
+    assert d.tag_of(0u64) is .None
+    match d.acquire(0u64) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let zero_rem = try d.remove(0u64)
+    assert zero_rem.is_err()
+    match move zero_rem {
+        .Err(e) => assert e.status == .InvalidHandle,
+        .Ok(_) => assert false,
+    }
+    let oob_rem = try d.remove(handle_pack(99u32, 1u32))
+    assert oob_rem.is_err()
+    match move oob_rem {
+        .Err(e) => assert e.status == .InvalidHandle,
+        .Ok(_) => assert false,
+    }
+    let h1 = d.alloc(100u64, 7u32)?
+    assert h1 == handle_pack(0u32, 1u32)
+    assert d.live_count == 1u64
+    assert d.contains(h1)
+    assert d.tag_of(h1) is .Some(7u32)
+    match d.acquire(h1) {
+        .Some(t) => {
+            assert t.0 == 0u32
+            assert t.1 == 100u64
+            assert t.2 == 7u32
+        },
+        .None => assert false,
+    }
+    assert d.slots[0u64].refs == 1u64
+    assert d.release_ref(0u32).is_none()
+    assert d.slots[0u64].refs == 0u64
+    let rem1 = d.remove(h1)?
+    match rem1 {
+        .Some(bid) => assert bid == 100u64,
+        .None => assert false,
+    }
+    assert d.live_count == 0u64
+    assert !d.contains(h1)
+    assert d.slots[0u64].generation == 2u32
+    assert d.free_list.len() == 1u64
+    let rem_again = try d.remove(h1)
+    assert rem_again.is_err()
+    match move rem_again {
+        .Err(e) => assert e.status == .InvalidHandle,
+        .Ok(_) => assert false,
+    }
+    match d.acquire(h1) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let h2 = d.alloc(200u64, 9u32)?
+    assert h2 == handle_pack(0u32, 2u32)
+    assert h2 != h1
+    assert d.live_count == 1u64
+    assert d.contains(h2)
+    assert !d.contains(h1)
+    assert d.tag_of(h2) is .Some(9u32)
+    match d.acquire(h2) {
+        .Some(t) => {
+            assert t.0 == 0u32
+            assert t.1 == 200u64
+            assert t.2 == 9u32
+        },
+        .None => assert false,
+    }
+    assert d.slots[0u64].refs == 1u64
+    let deferred = d.remove(h2)?
+    assert deferred.is_none()
+    assert d.live_count == 0u64
+    assert d.slots[0u64].retired
+    assert !d.slots[0u64].live
+    assert d.slots[0u64].refs == 1u64
+    assert !d.contains(h2)
+    assert d.tag_of(h2) is .None
+    match d.acquire(h2) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let double = try d.remove(h2)
+    assert double.is_err()
+    match move double {
+        .Err(e) => assert e.status == .InvalidHandle,
+        .Ok(_) => assert false,
+    }
+    let drop_bid = d.release_ref(0u32)
+    match drop_bid {
+        .Some(bid) => assert bid == 200u64,
+        .None => assert false,
+    }
+    assert d.slots[0u64].generation == 3u32
+    assert !d.slots[0u64].retired
+    assert d.slots[0u64].live == false
+    assert d.free_list.len() == 1u64
+    let h3 = d.alloc(300u64, 1u32)?
+    assert h3 == handle_pack(0u32, 3u32)
+    assert !d.contains(h1)
+    assert !d.contains(h2)
+    assert d.contains(h3)
+    let h4 = d.alloc(400u64, 2u32)?
+    assert h4 == handle_pack(1u32, 1u32)
+    assert d.live_count == 2u64
+    let r3 = d.remove(h3)?
+    match r3 {
+        .Some(bid) => assert bid == 300u64,
+        .None => assert false,
+    }
+    assert d.live_count == 1u64
+    let h5 = d.alloc(500u64, 5u32)?
+    assert h5 == handle_pack(0u32, 4u32)
+    assert d.live_count == 2u64
+    let r4 = d.remove(h4)?
+    match r4 {
+        .Some(bid) => assert bid == 400u64,
+        .None => assert false,
+    }
+    let r5 = d.remove(h5)?
+    match r5 {
+        .Some(bid) => assert bid == 500u64,
+        .None => assert false,
+    }
+    assert d.live_count == 0u64
+}
+
+test "core host handle table operations" {
+    provide { FfiOs, std.Unsafe } {
+        let slot = SLOT_TEMP_COUNTER
+        assert table_live_count(slot) == 0u64
+        assert !table_contains(slot, 1u64)
+        let h = table_insert_tagged<u64>(slot, 41u64, 7u32)?
+        assert h != 0u64
+        assert table_contains(slot, h)
+        assert table_tag(slot, h) is .Some(7u32)
+        assert table_live_count(slot) == 1u64
+        let (idx, bid, tag) = table_acquire(slot, h)?
+        assert bid != 0u64
+        assert tag == 7u32
+        assert table_live_count(slot) == 1u64
+        let deferred = try table_remove<u64>(slot, h)
+        if deferred is .Ok(_) {
+            assert table_live_count(slot) == 0u64
+        }
+        assert table_live_count(slot) == 0u64
+        assert !table_contains(slot, h)
+        assert table_tag(slot, h) is .None
+        let acq_after = try table_acquire(slot, h)
+        assert acq_after.is_err()
+        match move acq_after {
+            .Err(e) => assert e.status == .InvalidHandle,
+            .Ok(_) => assert false,
+        }
+        table_release_ref<u64>(slot, idx)
+        let rem_again = try table_remove<u64>(slot, h)
+        assert rem_again.is_err()
+        match move rem_again {
+            .Err(e) => assert e.status == .InvalidHandle,
+            .Ok(_) => assert false,
+        }
+        let h2 = table_insert<u64>(slot, 55u64)?
+        assert table_tag(slot, h2) is .Some(0u32)
+        let got = table_with<u64, u64>(slot, h2, { v => .Ok(v) })?
+        assert got == 55u64
+        let _ = table_with<u64, ()>(slot, h2, { v => {
+            v = 77u64
+            .Ok(())
+        } })?
+        let updated = table_with<u64, u64>(slot, h2, { v => .Ok(v) })?
+        assert updated == 77u64
+        table_remove<u64>(slot, h2)?
+        assert !table_contains(slot, h2)
+        assert table_live_count(slot) == 0u64
+    }
+}
+
+test "core host live scene lifecycle and borrowed free" {
+    provide { FfiOs, std.sys.SystemFs, DefaultBackends } {
+        let before = table_live_count(SLOT_SCENES)
+        let live = LiveScene.new()?
+        let h = live.handle()
+        assert h != 0u64
+        assert table_live_count(SLOT_SCENES) == before + 1u64
+        assert table_contains(SLOT_SCENES, h)
+        match table_tag(SLOT_SCENES, h) {
+            .Some(t) => assert t == SCENE_TAG_ENGINE_BORROWED,
+            .None => assert false,
+        }
+        assert is_borrowed_scene(h)
+        let refused = try impl_ba_scene_free(h)
+        assert refused.is_err()
+        match move refused {
+            .Err(e) => assert e.status == .InvalidHandle,
+            .Ok(_) => assert false,
+        }
+        assert table_contains(SLOT_SCENES, h)
+        assert table_live_count(SLOT_SCENES) == before + 1u64
+        assert live.current_frame()? == 1u32
+        live.set_frame(37u32)?
+        assert live.current_frame()? == 37u32
+        live.clear_edited()?
+        assert live.take_edited()? == false
+        live.close()?
+        assert !table_contains(SLOT_SCENES, h)
+        assert table_live_count(SLOT_SCENES) == before
+        let reopen = try live.close()
+        assert reopen.is_err()
+        match move reopen {
+            .Err(e) => assert e.status == .InvalidHandle,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "core host live scene checkpoint rollback" {
+    provide { FfiOs, std.Unsafe, std.sys.SystemFs, DefaultBackends } {
+        let live = LiveScene.new()?
+        let h = live.handle()
+        live.set_frame(12u32)?
+        let cp = live.checkpoint()?
+        live.set_frame(99u32)?
+        let name = core_host_tests_alloc_cstr("Tri")
+        defer FfiOs.free(name)
+        let xyz = FfiOs.alloc(36u64)
+        defer FfiOs.free(xyz)
+        let vals: [f32; 9] = [
+            0.0f32, 0.0f32, 0.0f32,
+            1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32,
+        ]
+        for i in 0u64..9u64 {
+            raw_write_f32(xyz + i * 4u64, vals[i])
+        }
+        let idx = FfiOs.alloc(12u64)
+        defer FfiOs.free(idx)
+        raw_write_u32(idx, 0u32)
+        raw_write_u32(idx + 4u64, 1u32)
+        raw_write_u32(idx + 8u64, 2u32)
+        let mesh_id_p = FfiOs.alloc(4u64)
+        defer FfiOs.free(mesh_id_p)
+        impl_ba_scene_add_mesh(h, name, xyz, 3u64, idx, 1u64, mesh_id_p)?
+        let mesh_id = raw_read_u32(mesh_id_p)
+        assert mesh_id != 0u32
+        let (s_idx, s_bid, st) = scene_take(h)?
+        let n_meshes_before = st.meshes.len()
+        let frame_before = st.frame_current
+        let edited_before = st.edited
+        scene_put(s_idx, s_bid, move st)
+        assert n_meshes_before == 1u64
+        assert frame_before == 99i32
+        assert edited_before
+        assert live.current_frame()? == 99u32
+        live.restore(move cp)?
+        assert live.current_frame()? == 12u32
+        let (s2_idx, s2_bid, st2) = scene_take(h)?
+        let n_meshes_after = st2.meshes.len()
+        let frame_after = st2.frame_current
+        let edited_after = st2.edited
+        let borrowed_after = st2.live_borrowed
+        let engine_after = st2.is_engine
+        scene_put(s2_idx, s2_bid, move st2)
+        assert n_meshes_after == 0u64
+        assert frame_after == 12i32
+        assert !edited_after
+        assert borrowed_after
+        assert engine_after
+        live.close()?
+    }
+}
+
+test "core host tls errors set and interior nul escape" {
+    provide { FfiOs } {
+        clear_last_error()
+        assert last_error_string() == ""
+        set_thread_error("plain error")
+        assert last_error_string() == "plain error"
+        let raw = std.bytes.Bytes.new()
+        raw.push_byte(97u8)
+        raw.push_byte(0u8)
+        raw.push_byte(98u8)
+        let nul_msg = raw.to_str() ?? ""
+        set_thread_error(nul_msg)
+        assert last_error_string() == "a\\0b"
+        clear_last_error()
+        assert last_error_string() == ""
+        set_thread_error("")
+        assert last_error_string() == ""
+    }
+}
+
+test "core host set last error sanitization and large payload" {
+    provide { FfiOs } {
+        clear_last_error()
+        set_thread_error("keep me")
+        impl_ba_set_last_error(0u64, 4u64)
+        assert last_error_string() == "keep me"
+        impl_ba_set_last_error(0u64, 0u64)
+        assert last_error_string() == "keep me"
+        let b1 = std.bytes.Bytes.new()
+        b1.push_byte(97u8)
+        b1.push_byte(98u8)
+        b1.push_byte(99u8)
+        b1.push_byte(0u8)
+        core_host_tests_set_last_error_bytes(b1.view_of())
+        assert last_error_string() == "abc"
+        let b2 = std.bytes.Bytes.new()
+        b2.push_byte(97u8)
+        b2.push_byte(1u8)
+        b2.push_byte(98u8)
+        b2.push_byte(9u8)
+        b2.push_byte(99u8)
+        b2.push_byte(13u8)
+        b2.push_byte(100u8)
+        b2.push_byte(10u8)
+        b2.push_byte(101u8)
+        b2.push_byte(127u8)
+        core_host_tests_set_last_error_bytes(b2.view_of())
+        let exp2 = std.bytes.Bytes.new()
+        exp2.push_byte(97u8)
+        exp2.push_byte(98u8)
+        exp2.push_byte(9u8)
+        exp2.push_byte(99u8)
+        exp2.push_byte(13u8)
+        exp2.push_byte(100u8)
+        exp2.push_byte(10u8)
+        exp2.push_byte(101u8)
+        assert last_error_string() == (exp2.to_str() ?? "")
+        let b3 = std.bytes.Bytes.new()
+        b3.push_byte(65u8)
+        b3.push_byte(0xFFu8)
+        b3.push_byte(66u8)
+        core_host_tests_set_last_error_bytes(b3.view_of())
+        let exp3 = std.bytes.Bytes.new()
+        exp3.push_byte(65u8)
+        exp3.push_byte(0xEFu8)
+        exp3.push_byte(0xBFu8)
+        exp3.push_byte(0xBDu8)
+        exp3.push_byte(66u8)
+        assert last_error_string() == (exp3.to_str() ?? "")
+        set_thread_error("previous error")
+        let b4 = std.bytes.Bytes.new()
+        b4.push_byte(32u8)
+        b4.push_byte(32u8)
+        b4.push_byte(9u8)
+        b4.push_byte(10u8)
+        core_host_tests_set_last_error_bytes(b4.view_of())
+        assert last_error_string() == "previous error"
+        let big = std.bytes.Bytes.with_capacity(16384u64)
+        for _ in 0u64..16384u64 {
+            big.push_byte(120u8)
+        }
+        let big_str = big.to_str() ?? ""
+        core_host_tests_set_last_error_bytes(std.bytes.of_str(big_str))
+        let got = last_error_string()
+        assert got.len() == 16384u64
+        assert got.byte(0u64) == 120u8
+        assert got.byte(8192u64) == 120u8
+        assert got.byte(16383u64) == 120u8
+    }
+}
+
+test "core host ba bytes free validation and zeroing" {
+    provide { FfiOs, std.Unsafe } {
+        let null_res = try impl_ba_bytes_free(0u64)
+        assert null_res.is_err()
+        match move null_res {
+            .Err(e) => assert e.status == .InvalidArgument,
+            .Ok(_) => assert false,
+        }
+        let buf = FfiOs.alloc(24u64)
+        defer FfiOs.free(buf)
+        write_BaBytes(buf, BaBytes { data: 0u64, len: 0u64, capacity: 0u64 })?
+        impl_ba_bytes_free(buf)?
+        let z = read_BaBytes(buf)?
+        assert z.data == 0u64
+        assert z.len == 0u64
+        assert z.capacity == 0u64
+        write_BaBytes(buf, BaBytes { data: 0u64, len: 4u64, capacity: 4u64 })?
+        let r_len = try impl_ba_bytes_free(buf)
+        assert r_len.is_err()
+        match move r_len {
+            .Err(e) => assert e.status == .InvalidArgument,
+            .Ok(_) => assert false,
+        }
+        write_BaBytes(buf, BaBytes { data: 0u64, len: 0u64, capacity: 4u64 })?
+        let r_cap = try impl_ba_bytes_free(buf)
+        assert r_cap.is_err()
+        match move r_cap {
+            .Err(e) => assert e.status == .InvalidArgument,
+            .Ok(_) => assert false,
+        }
+        let raw = FfiOs.alloc(8u64)
+        defer FfiOs.free(raw)
+        raw_write_u8(raw, 7u8)
+        write_BaBytes(buf, BaBytes { data: raw, len: 9u64, capacity: 8u64 })?
+        let r_bad = try impl_ba_bytes_free(buf)
+        assert r_bad.is_err()
+        match move r_bad {
+            .Err(e) => assert e.status == .InvalidArgument,
+            .Ok(_) => assert false,
+        }
+        write_BaBytes(buf, BaBytes { data: raw, len: 1u64, capacity: 0u64 })?
+        let r_cap0 = try impl_ba_bytes_free(buf)
+        assert r_cap0.is_err()
+        match move r_cap0 {
+            .Err(e) => assert e.status == .InvalidArgument,
+            .Ok(_) => assert false,
+        }
+        let empty_bytes = Vec.new<u8>()
+        let empty = alloc_ba_bytes(empty_bytes.view_of())?
+        assert empty.data == 0u64
+        assert empty.len == 0u64
+        assert empty.capacity == 0u64
+        write_BaBytes(buf, empty)?
+        impl_ba_bytes_free(buf)?
+        let payload = std.bytes.of_str("hello-bytes")
+        let bb = alloc_ba_bytes(payload)?
+        assert bb.data != 0u64
+        assert bb.len == payload.len()
+        assert bb.capacity == payload.len()
+        let copied = read_u8_slice(bb.data, bb.len)?
+        assert bytes_eq(copied.view_of(), payload.view_of())
+        write_BaBytes(buf, bb)?
+        impl_ba_bytes_free(buf)?
+        let cleared = read_BaBytes(buf)?
+        assert cleared.data == 0u64
+        assert cleared.len == 0u64
+        assert cleared.capacity == 0u64
+    }
+}
+
+test "core host reply cache retry and mismatch" {
+    provide { FfiOs, std.Unsafe } {
+        reply_clear()
+        let parts = Vec.new<Vec<u8>>()
+        parts.push(std.bytes.of_str("p1"))
+        parts.push(std.bytes.of_str("p2"))
+        let key_a = reply_key("op", 9u64, parts.view_of())
+        let key_b = reply_key("op", 9u64, parts.view_of())
+        let key_scene = reply_key("op", 10u64, parts.view_of())
+        assert bytes_eq(key_a.view_of(), key_b.view_of())
+        assert !bytes_eq(key_a.view_of(), key_scene.view_of())
+        let key_wrong = reply_key("other", 9u64, parts.view_of())
+        let payload = std.bytes.of_str("hello")
+        let out_len = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_len)
+        let out_buf = FfiOs.alloc(4u64)
+        defer FfiOs.free(out_buf)
+        let r1 = try reply_deliver_bytes(5u32, key_a.clone(), payload.clone(), out_buf, 4u64, out_len)
+        assert r1.is_err()
+        match move r1 {
+            .Err(e) => assert e.status == .BufferTooSmall,
+            .Ok(_) => assert false,
+        }
+        assert raw_read_u64(out_len) == 5u64
+        match reply_take_matching(5u32, key_a.view_of()) {
+            .Some(data) => assert bytes_eq(data.view_of(), payload.view_of()),
+            .None => assert false,
+        }
+        assert reply_take_matching(5u32, key_a.view_of()).is_none()
+        let r2 = try reply_deliver_bytes(5u32, key_a.clone(), payload.clone(), out_buf, 4u64, out_len)
+        assert r2.is_err()
+        match move r2 {
+            .Err(e) => assert e.status == .BufferTooSmall,
+            .Ok(_) => assert false,
+        }
+        assert reply_take_matching(5u32, key_wrong.view_of()).is_none()
+        assert reply_take_matching(5u32, key_a.view_of()).is_none()
+        let r3 = try reply_deliver_bytes(5u32, key_a.clone(), payload.clone(), out_buf, 4u64, out_len)
+        assert r3.is_err()
+        match move r3 {
+            .Err(e) => assert e.status == .BufferTooSmall,
+            .Ok(_) => assert false,
+        }
+        assert reply_take_matching(6u32, key_a.view_of()).is_none()
+        match reply_take_matching(5u32, key_a.view_of()) {
+            .Some(data) => assert bytes_eq(data.view_of(), payload.view_of()),
+            .None => assert false,
+        }
+        assert reply_take_matching(5u32, key_a.view_of()).is_none()
+        let big_buf = FfiOs.alloc(8u64)
+        defer FfiOs.free(big_buf)
+        reply_deliver_bytes(5u32, key_a.clone(), payload.clone(), big_buf, 8u64, out_len)?
+        assert raw_read_u64(out_len) == 5u64
+        assert raw_read_u8(big_buf) == 104u8
+        assert raw_read_u8(big_buf + 4u64) == 111u8
+        assert reply_take_matching(5u32, key_a.view_of()).is_none()
+    }
+}
+
+test "core host failure site script stack" {
+    let stack = Vec.new<RawStackFrame>()
+    stack.push(RawStackFrame {
+        function: "Scene.object",
+        path: "/opt/engine/eval.blood",
+        line: 10u32,
+        column: 1u32,
+    })
+    stack.push(RawStackFrame {
+        function: "baku.props.chair",
+        path: "/work/ba_script/props/chair.blood",
+        line: 4u32,
+        column: 5u32,
+    })
+    stack.push(RawStackFrame {
+        function: "baku.main",
+        path: "/work/ba_script/user_script.blood",
+        line: 9u32,
+        column: 17u32,
+    })
+    stack.push(RawStackFrame {
+        function: "baku.entry",
+        path: "/work/ba_script/__ba_entry.blood",
+        line: 1u32,
+        column: 1u32,
+    })
+    stack.push(RawStackFrame {
+        function: "baku.later",
+        path: "/work/ba_script/later.blood",
+        line: 2u32,
+        column: 2u32,
+    })
+    match script_site(stack.view_of()) {
+        .Some(site) => {
+            assert site.call == "s.object"
+            assert site.frames.len() == 2u64
+            assert site.frames[0u64].file == .Some("props/chair.blood")
+            assert site.frames[0u64].line == 4u32
+            assert site.frames[0u64].column == 5u32
+            assert site.frames[1u64].file == .None
+            assert site.frames[1u64].line == 9u32
+            assert site.frames[1u64].column == 17u32
+        },
+        .None => assert false,
+    }
+    let stack2 = Vec.new<RawStackFrame>()
+    stack2.push(RawStackFrame {
+        function: "baku.do_thing",
+        path: "/opt/runner/main.blood",
+        line: 2u32,
+        column: 3u32,
+    })
+    stack2.push(RawStackFrame {
+        function: "ba_fn",
+        path: "/app/ba_script/lib.blood",
+        line: 3u32,
+        column: 0u32,
+    })
+    match script_site(stack2.view_of()) {
+        .Some(site) => {
+            assert site.call == "do_thing"
+            assert site.frames.len() == 1u64
+            assert site.frames[0u64].file == .Some("lib.blood")
+            assert site.frames[0u64].line == 3u32
+            assert site.frames[0u64].column == 1u32
+        },
+        .None => assert false,
+    }
+    let non_script = Vec.new<RawStackFrame>()
+    non_script.push(RawStackFrame {
+        function: "Scene.object",
+        path: "/usr/lib/app.blood",
+        line: 1u32,
+        column: 1u32,
+    })
+    non_script.push(RawStackFrame {
+        function: "call",
+        path: "/usr/lib/libba.dylib",
+        line: 2u32,
+        column: 2u32,
+    })
+    assert script_site(non_script.view_of()).is_none()
+    let empty_stack = Vec.new<RawStackFrame>()
+    assert script_site(empty_stack.view_of()).is_none()
+    let entry_only = Vec.new<RawStackFrame>()
+    entry_only.push(RawStackFrame {
+        function: "entry",
+        path: "/app/ba_script/__ba_entry.blood",
+        line: 1u32,
+        column: 1u32,
+    })
+    assert script_site(entry_only.view_of()).is_none()
+}
+
+test "core host host args count get at" {
+    provide { FfiOs, std.Unsafe } {
+        let initial = Vec.new<(str, str)>()
+        set_host_args(move initial)
+        let count_p = FfiOs.alloc(4u64)
+        defer FfiOs.free(count_p)
+        impl_ba_host_arg_count(count_p)?
+        assert raw_read_u32(count_p) == 0u32
+        let args = Vec.new<(str, str)>()
+        args.push(("a", "1"))
+        args.push(("b", "2"))
+        args.push(("a", "3"))
+        args.push(("long", "value with spaces"))
+        set_host_args(move args)
+        impl_ba_host_arg_count(count_p)?
+        assert raw_read_u32(count_p) == 4u32
+        let key_a = core_host_tests_alloc_cstr("a")
+        defer FfiOs.free(key_a)
+        let key_missing = core_host_tests_alloc_cstr("missing")
+        defer FfiOs.free(key_missing)
+        let key_long = core_host_tests_alloc_cstr("long")
+        defer FfiOs.free(key_long)
+        let key_empty = core_host_tests_alloc_cstr("")
+        defer FfiOs.free(key_empty)
+        let out_buf = FfiOs.alloc(32u64)
+        defer FfiOs.free(out_buf)
+        let out_len = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_len)
+        let out_found = FfiOs.alloc(4u64)
+        defer FfiOs.free(out_found)
+        raw_write_u64(out_len, 999u64)
+        raw_write_u32(out_found, 9u32)
+        impl_ba_host_arg_get(key_a, out_buf, 32u64, out_len, out_found)?
+        assert raw_read_u64(out_len) == 1u64
+        assert raw_read_u32(out_found) == 1u32
+        assert raw_read_u8(out_buf) == 51u8
+        raw_write_u64(out_len, 999u64)
+        raw_write_u32(out_found, 9u32)
+        impl_ba_host_arg_get(key_missing, out_buf, 32u64, out_len, out_found)?
+        assert raw_read_u64(out_len) == 0u64
+        assert raw_read_u32(out_found) == 0u32
+        raw_write_u64(out_len, 0u64)
+        raw_write_u32(out_found, 0u32)
+        let small_res = try impl_ba_host_arg_get(key_long, out_buf, 4u64, out_len, out_found)
+        assert small_res.is_err()
+        match move small_res {
+            .Err(e) => assert e.status == .BufferTooSmall,
+            .Ok(_) => assert false,
+        }
+        assert raw_read_u64(out_len) == 17u64
+        assert raw_read_u32(out_found) == 1u32
+        let null_res = try impl_ba_host_arg_get(0u64, out_buf, 32u64, out_len, out_found)
+        assert null_res.is_err()
+        match move null_res {
+            .Err(e) => assert e.status == .InvalidArgument,
+            .Ok(_) => assert false,
+        }
+        let empty_res = try impl_ba_host_arg_get(key_empty, out_buf, 32u64, out_len, out_found)
+        assert empty_res.is_err()
+        match move empty_res {
+            .Err(e) => assert e.status == .InvalidArgument,
+            .Ok(_) => assert false,
+        }
+        let out_key = FfiOs.alloc(32u64)
+        defer FfiOs.free(out_key)
+        let out_val = FfiOs.alloc(32u64)
+        defer FfiOs.free(out_val)
+        let out_key_len = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_key_len)
+        let out_val_len = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_val_len)
+        impl_ba_host_arg_at(0u32, out_key, 32u64, out_key_len, out_val, 32u64, out_val_len)?
+        assert raw_read_u64(out_key_len) == 1u64
+        assert raw_read_u64(out_val_len) == 1u64
+        assert raw_read_u8(out_key) == 97u8
+        assert raw_read_u8(out_val) == 49u8
+        impl_ba_host_arg_at(2u32, out_key, 32u64, out_key_len, out_val, 32u64, out_val_len)?
+        assert raw_read_u8(out_key) == 97u8
+        assert raw_read_u8(out_val) == 51u8
+        let at_small = try impl_ba_host_arg_at(3u32, out_key, 32u64, out_key_len, out_val, 4u64, out_val_len)
+        assert at_small.is_err()
+        match move at_small {
+            .Err(e) => assert e.status == .BufferTooSmall,
+            .Ok(_) => assert false,
+        }
+        assert raw_read_u64(out_key_len) == 4u64
+        assert raw_read_u64(out_val_len) == 17u64
+        let at_range = try impl_ba_host_arg_at(4u32, out_key, 32u64, out_key_len, out_val, 32u64, out_val_len)
+        assert at_range.is_err()
+        match move at_range {
+            .Err(e) => assert e.status == .InvalidArgument,
+            .Ok(_) => assert false,
+        }
+        let at_null = try impl_ba_host_arg_at(0u32, out_key, 32u64, 0u64, out_val, 32u64, out_val_len)
+        assert at_null.is_err()
+        match move at_null {
+            .Err(e) => assert e.status == .InvalidArgument,
+            .Ok(_) => assert false,
+        }
+        let empty_args = Vec.new<(str, str)>()
+        set_host_args(move empty_args)
+    }
+}
+
+test "core host host args with_host_args restore" {
+    provide { FfiOs, std.Unsafe } {
+        let base = Vec.new<(str, str)>()
+        base.push(("outer", "keep"))
+        set_host_args(move base)
+        let count_p = FfiOs.alloc(4u64)
+        defer FfiOs.free(count_p)
+        let inner = Vec.new<(str, str)>()
+        inner.push(("x", "1"))
+        inner.push(("y", "2"))
+        let inner_count = with_host_args(move inner, { => core_host_tests_probe_count(count_p) })
+        assert inner_count == 2u32
+        impl_ba_host_arg_count(count_p)?
+        assert raw_read_u32(count_p) == 1u32
+        let outer_key = core_host_tests_alloc_cstr("outer")
+        defer FfiOs.free(outer_key)
+        let out_buf = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_buf)
+        let out_len = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_len)
+        let out_found = FfiOs.alloc(4u64)
+        defer FfiOs.free(out_found)
+        impl_ba_host_arg_get(outer_key, out_buf, 8u64, out_len, out_found)?
+        assert raw_read_u64(out_len) == 4u64
+        assert raw_read_u32(out_found) == 1u32
+        assert raw_read_u8(out_buf) == 107u8
+        let inner2 = Vec.new<(str, str)>()
+        inner2.push(("fail", "1"))
+        let fail_res = with_host_args(move inner2, { => try core_host_tests_probe_fail() })
+        assert fail_res.is_err()
+        match move fail_res {
+            .Err(e) => assert e.status == .InvalidArgument,
+            .Ok(_) => assert false,
+        }
+        impl_ba_host_arg_count(count_p)?
+        assert raw_read_u32(count_p) == 1u32
+        impl_ba_host_arg_get(outer_key, out_buf, 8u64, out_len, out_found)?
+        assert raw_read_u8(out_buf) == 107u8
+        let empty_args = Vec.new<(str, str)>()
+        set_host_args(move empty_args)
+    }
+}
+
+test "core host with_host_context restores base dir" {
+    provide { FfiOs } {
+        let prev = get_base_dir()
+        set_base_dir(.Some("/base/outer"))
+        let inside = with_host_context(.Some("/base/inner"), { => get_base_dir() })
+        match inside {
+            .Some(d) => assert d == "/base/inner",
+            .None => assert false,
+        }
+        match get_base_dir() {
+            .Some(d) => assert d == "/base/outer",
+            .None => assert false,
+        }
+        let failed = with_host_context(.Some("/base/fail"), { => try core_host_tests_probe_fail() })
+        assert failed.is_err()
+        match move failed {
+            .Err(e) => assert e.status == .InvalidArgument,
+            .Ok(_) => assert false,
+        }
+        match get_base_dir() {
+            .Some(d) => assert d == "/base/outer",
+            .None => assert false,
+        }
+        set_base_dir(prev)
+    }
+}
+
+test "core host host lookup names and slots" {
+    provide { FfiOs } {
+        let names = host_lookup_names()
+        assert names.len() == 346u64
+        assert names[0u64] == "last_error"
+        assert names[1u64] == "scene_new"
+        let i: u64 = 0u64
+        while i < names.len() {
+            let name = names[i].clone()
+            let addr = FfiOs.slot_addr(i.to_u32())
+            assert addr != 0u64
+            assert host_lookup_by_name(name) == addr
+            let ba_name = "ba_$name"
+            assert host_lookup_by_name(ba_name) == addr
+            i += 1u64
+        }
+        let api_fn = FfiOs.host_api_fn_addr()
+        let lookup_fn = FfiOs.host_lookup_fn_addr()
+        assert api_fn != 0u64
+        assert lookup_fn != 0u64
+        assert host_lookup_by_name("host_api") == api_fn
+        assert host_lookup_by_name("ba_host_api") == api_fn
+        assert host_lookup_by_name("host_lookup") == lookup_fn
+        assert host_lookup_by_name("ba_host_lookup") == lookup_fn
+        assert FfiOs.lookup_slot(std.bytes.of_str("host_api")) == api_fn
+        assert FfiOs.lookup_slot(std.bytes.of_str("host_lookup")) == lookup_fn
+        assert host_lookup_by_name("") == 0u64
+        assert host_lookup_by_name("ba_") == 0u64
+        assert host_lookup_by_name("not_a_host_function") == 0u64
+        assert host_lookup_by_name("ba_not_a_host_function") == 0u64
+        assert host_lookup_raw(0u64, 5u64) == 0u64
+        let raw_name = core_host_tests_alloc_buf(std.bytes.of_str("scene_new"))
+        defer FfiOs.free(raw_name)
+        assert host_lookup_raw(raw_name, 9u64) == FfiOs.slot_addr(1u32)
+        assert host_lookup_raw(raw_name, 0u64) == 0u64
+    }
+}
+
+test "core host ext state idprop key hashing" {
+    let direct = ext_state_idprop_key("chair.main")
+    assert direct == "ba_ext:chair.main"
+    let slot56 = core_host_tests_repeat(97u8, 56u64)
+    let key56 = ext_state_idprop_key(slot56)
+    assert key56.len() == 63u64
+    assert key56 == "ba_ext:$slot56"
+    let slot57 = core_host_tests_repeat(97u8, 57u64)
+    let key57 = ext_state_idprop_key(slot57)
+    assert key57.len() == 49u64
+    assert key57.starts_with("ba_ext_h:")
+    let digest = std.hash.blake3(std.bytes.of_str(slot57))
+    let hex = std.enc.hex_str(digest)
+    let prefix = hex[0u64..40u64].clone()
+    assert key57 == "ba_ext_h:$prefix"
+    let j: u64 = 0u64
+    while j < 40u64 {
+        let b = key57.byte(9u64 + j)
+        let is_hex = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        assert is_hex
+        j += 1u64
+    }
+    assert ext_state_idprop_key(slot57) == key57
+    let slot57_b = core_host_tests_repeat(98u8, 57u64)
+    let key57_b = ext_state_idprop_key(slot57_b)
+    assert key57_b.len() == 49u64
+    assert key57_b.starts_with("ba_ext_h:")
+    assert key57_b != key57
+}
+
+test "core host bin reader writer roundtrip and varints" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0xABu8)
+    bin_push_i16(mut b, -12345i16)
+    bin_push_i32(mut b, -123456789i32)
+    b.push_u16_le(0xBEEFu16)
+    b.push_u32_le(0xDEADBEEFu32)
+    b.push_u64_le(0x0123456789ABCDEFu64)
+    bin_push_f32(mut b, -12.5f32)
+    bin_push_f64(mut b, 3.25f64)
+    bin_push_lp_str(mut b, "hello")?
+    bin_push_lp_bytes(mut b, [1u8, 2u8, 3u8, 0u8, 255u8])?
+    bin_push_var_u64(mut b, 300u64)
+    let data = std.bytes.Bytes.into_vec(move b)
+    let r = BinReader.new()
+    assert r.remaining(data.view_of()) == data.len()
+    assert r.read_u8(data.view_of(), "u8")? == 0xABu8
+    assert r.read_i16(data.view_of(), "i16")? == -12345i16
+    assert r.read_i32(data.view_of(), "i32")? == -123456789i32
+    assert r.read_u16(data.view_of(), "u16")? == 0xBEEFu16
+    assert r.read_u32(data.view_of(), "u32")? == 0xDEADBEEFu32
+    assert r.read_u64(data.view_of(), "u64")? == 0x0123456789ABCDEFu64
+    assert r.read_f32(data.view_of(), "f32")? == -12.5f32
+    assert r.read_f64(data.view_of(), "f64")? == 3.25f64
+    assert r.read_lp_str(data.view_of(), "str")? == "hello"
+    let bytes_got = r.read_lp_bytes(data.view_of(), "bytes")?
+    let expect_bytes: [u8; 5] = [1u8, 2u8, 3u8, 0u8, 255u8]
+    assert bytes_eq(bytes_got.view_of(), expect_bytes)
+    assert r.read_var_u64(data.view_of(), "var")? == 300u64
+    assert r.remaining(data.view_of()) == 0u64
+    let trunc = try r.read_u8(data.view_of(), "u8")
+    assert trunc.is_err()
+    match move trunc {
+        .Err(e) => assert e.status == .InvalidArgument,
+        .Ok(_) => assert false,
+    }
+    let vb = std.bytes.Bytes.new()
+    let vals: [u64; 6] = [0u64, 1u64, 127u64, 128u64, 300u64, std.u64.MAX]
+    for v in vals {
+        bin_push_var_u64(mut vb, v)
+    }
+    let vdata = std.bytes.Bytes.into_vec(move vb)
+    let vr = BinReader.new()
+    let idx: u64 = 0u64
+    while idx < 6u64 {
+        let got = vr.read_var_u64(vdata.view_of(), "var")?
+        assert got == vals[idx]
+        idx += 1u64
+    }
+    assert vr.remaining(vdata.view_of()) == 0u64
+    let ov = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < 9u64 {
+        ov.push_byte(0xFFu8)
+        k += 1u64
+    }
+    ov.push_byte(0x02u8)
+    let ov_data = std.bytes.Bytes.into_vec(move ov)
+    let orr = BinReader.new()
+    let ov_res = try orr.read_var_u64(ov_data.view_of(), "var")
+    assert ov_res.is_err()
+    match move ov_res {
+        .Err(e) => assert e.status == .InvalidArgument,
+        .Ok(_) => assert false,
+    }
+    let tv_data: [u8; 1] = [0x80u8]
+    let tvr = BinReader.new()
+    let tv_res = try tvr.read_var_u64(tv_data, "var")
+    assert tv_res.is_err()
+    match move tv_res {
+        .Err(e) => assert e.status == .InvalidArgument,
+        .Ok(_) => assert false,
+    }
+    let le_bytes: [u8; 8] = [0x34u8, 0x12u8, 0x78u8, 0x56u8, 0xBCu8, 0x9Au8, 0xF0u8, 0xDEu8]
+    assert load_u16_le(le_bytes, 0u64) == 0x1234u16
+    assert load_u32_le(le_bytes, 0u64) == 0x56781234u32
+    assert load_u64_le(le_bytes, 0u64) == 0xDEF09ABC56781234u64
+    let magic_bytes: [u8; 4] = [66u8, 65u8, 83u8, 67u8]
+    assert has_magic(magic_bytes, "BASC")
+    assert !has_magic(magic_bytes, "BASC1")
+    assert !has_magic(magic_bytes, "BBSD")
+    let short: [u8; 3] = [1u8, 2u8, 3u8]
+    let sr = BinReader.new()
+    let sr_res = try sr.read_u32(short, "u32")
+    assert sr_res.is_err()
+    match move sr_res {
+        .Err(e) => assert e.status == .InvalidArgument,
+        .Ok(_) => assert false,
+    }
+    let bad_str = std.bytes.Bytes.new()
+    bad_str.push_u32_le(1u32)
+    bad_str.push_byte(0xFFu8)
+    let bad_data = std.bytes.Bytes.into_vec(move bad_str)
+    let br = BinReader.new()
+    let br_res = try br.read_lp_str(bad_data.view_of(), "str")
+    assert br_res.is_err()
+    match move br_res {
+        .Err(e) => assert e.status == .InvalidArgument,
+        .Ok(_) => assert false,
+    }
+}
+
+test "core host bin f16 conversions" {
+    assert std.f32.to_bits(f16_to_f32(0u16)) == 0u32
+    assert std.f32.to_bits(f16_to_f32(0x8000u16)) == 0x80000000u32
+    assert f16_to_f32(0x3C00u16) == 1.0f32
+    assert f16_to_f32(0x3800u16) == 0.5f32
+    assert std.f32.to_bits(f16_to_f32(0x0001u16)) == 0x33800000u32
+    assert f32_to_f16(std.f32.from_bits(0x33800000u32)) == 0x0001u16
+    assert std.f32.to_bits(f16_to_f32(0x7C00u16)) == 0x7F800000u32
+    assert std.f32.to_bits(f16_to_f32(0xFC00u16)) == 0xFF800000u32
+    assert f32_to_f16(std.f32.from_bits(0x7F800000u32)) == 0x7C00u16
+    assert f32_to_f16(std.f32.from_bits(0xFF800000u32)) == 0xFC00u16
+    assert f32_to_f16(0.0f32) == 0u16
+    assert f32_to_f16(-0.0f32) == 0x8000u16
+    assert f32_to_f16(1.0f32) == 0x3C00u16
+    assert f32_to_f16(0.5f32) == 0x3800u16
+    let nan16 = f16_to_f32(0x7E00u16)
+    assert std.f32.is_nan(nan16)
+    assert !std.f32.is_finite(nan16)
+    assert f32_to_f16(nan16) == 0x7E00u16
+    assert f32_to_f16(std.f32.from_bits(0x7FC00000u32)) == 0x7E00u16
+    assert f32_to_f16(70000.0f32) == 0x7C00u16
+    assert f32_to_f16(-70000.0f32) == 0xFC00u16
+    let patterns: [u16; 8] = [
+        0x0001u16, 0x03FFu16, 0x0400u16, 0x3555u16,
+        0x3C00u16, 0xBC00u16, 0x7BFFu16, 0xFBFFu16,
+    ]
+    for bits in patterns {
+        assert f32_to_f16(f16_to_f32(bits)) == bits
+    }
+    let vals: [f32; 6] = [0.1f32, 0.333f32, 2.5f32, -7.0f32, 65504.0f32, -0.25f32]
+    for v in vals {
+        let rt = f16_to_f32(f32_to_f16(v))
+        let tol = if std.f32.abs(v) > 1.0f32 {
+            std.f32.abs(v) * 0.001f32
+        } else {
+            0.001f32
+        }
+        assert core_host_tests_approx(rt, v, tol)
+    }
+}
+
+test "core host bin oct16 and zigzag" {
+    let dirs = Vec.new<[f32; 3]>()
+    dirs.push([0.0f32, 0.0f32, 1.0f32])
+    dirs.push([0.0f32, 0.0f32, -1.0f32])
+    dirs.push([1.0f32, 0.0f32, 0.0f32])
+    dirs.push([-1.0f32, 0.0f32, 0.0f32])
+    dirs.push([0.0f32, 1.0f32, 0.0f32])
+    dirs.push([0.0f32, -1.0f32, 0.0f32])
+    dirs.push(Vec3.to_arr(Vec3.try_normalize(Vec3.new(1.0f32, 2.0f32, 3.0f32)) ?? Vec3.unit_z()))
+    dirs.push(Vec3.to_arr(Vec3.try_normalize(Vec3.new(-1.0f32, 2.0f32, -3.0f32)) ?? Vec3.unit_z()))
+    dirs.push(Vec3.to_arr(Vec3.try_normalize(Vec3.new(0.3f32, -0.4f32, -0.8660254f32)) ?? Vec3.unit_z()))
+    for d in dirs.view_of() {
+        let (qx, qy) = oct16_encode(d)
+        let dec = oct16_decode(qx, qy)
+        let dot = core_host_tests_dot3(dec, d)
+        assert dot > 0.9999f32
+        let len2 = dec[0u64] * dec[0u64] + dec[1u64] * dec[1u64] + dec[2u64] * dec[2u64]
+        assert core_host_tests_approx(std.f32.sqrt(len2), 1.0f32, 0.001f32)
+    }
+    let neg_z = oct16_encode([0.0f32, 0.0f32, -1.0f32])
+    assert neg_z.0 == 32767i16
+    assert neg_z.1 == 32767i16
+    let dec_neg_z = oct16_decode(neg_z.0, neg_z.1)
+    assert dec_neg_z[0u64] == 0.0f32
+    assert dec_neg_z[1u64] == 0.0f32
+    assert dec_neg_z[2u64] == -1.0f32
+    let zero_enc = oct16_encode([0.0f32, 0.0f32, 0.0f32])
+    assert zero_enc.0 == 0i16
+    assert zero_enc.1 == 0i16
+    let dec_zero = oct16_decode(0i16, 0i16)
+    assert dec_zero[0u64] == 0.0f32
+    assert dec_zero[1u64] == 0.0f32
+    assert dec_zero[2u64] == 1.0f32
+    assert zigzag_encode_i32(0i32) == 0u32
+    assert zigzag_encode_i32(-1i32) == 1u32
+    assert zigzag_encode_i32(1i32) == 2u32
+    assert zigzag_encode_i32(-2i32) == 3u32
+    assert zigzag_encode_i32(2i32) == 4u32
+    assert zigzag_encode_i32(12345i32) == 24690u32
+    assert zigzag_encode_i32(-12345i32) == 24689u32
+    assert zigzag_encode_i32(std.i32.MAX) == 0xFFFFFFFEu32
+    assert zigzag_encode_i32(std.i32.MIN) == 0xFFFFFFFFu32
+    assert zigzag_decode_u32(0u32) == 0i32
+    assert zigzag_decode_u32(1u32) == -1i32
+    assert zigzag_decode_u32(2u32) == 1i32
+    assert zigzag_decode_u32(0xFFFFFFFEu32) == std.i32.MAX
+    assert zigzag_decode_u32(0xFFFFFFFFu32) == std.i32.MIN
+    let zvals: [i32; 9] = [
+        0i32, 1i32, -1i32, 42i32, -42i32,
+        123456i32, -123456i32, std.i32.MAX, std.i32.MIN,
+    ]
+    for v in zvals {
+        assert zigzag_decode_u32(zigzag_encode_i32(v)) == v
+    }
+    let uvals: [u32; 6] = [0u32, 1u32, 2u32, 0x7FFFFFFFu32, 0xFFFFFFFEu32, 0xFFFFFFFFu32]
+    for u in uvals {
+        assert zigzag_encode_i32(zigzag_decode_u32(u)) == u
+    }
+}
+
+test "core host math vec3 and quat" {
+    let v1 = Vec3.new(1.0f32, 2.0f32, 3.0f32)
+    let v2 = Vec3.new(4.0f32, -5.0f32, 6.0f32)
+    assert core_host_tests_approx3(Vec3.add(v1, v2), Vec3.new(5.0f32, -3.0f32, 9.0f32), 1e-6f32)
+    assert core_host_tests_approx3(Vec3.sub(v1, v2), Vec3.new(-3.0f32, 7.0f32, -3.0f32), 1e-6f32)
+    assert core_host_tests_approx3(Vec3.mul(v1, v2), Vec3.new(4.0f32, -10.0f32, 18.0f32), 1e-6f32)
+    assert core_host_tests_approx3(Vec3.scale(v1, 2.0f32), Vec3.new(2.0f32, 4.0f32, 6.0f32), 1e-6f32)
+    assert core_host_tests_approx3(Vec3.neg(v1), Vec3.new(-1.0f32, -2.0f32, -3.0f32), 0.0f32)
+    assert core_host_tests_approx(Vec3.dot(v1, v2), 12.0f32, 1e-6f32)
+    assert core_host_tests_approx3(Vec3.cross(v1, v2), Vec3.new(27.0f32, 6.0f32, -13.0f32), 1e-6f32)
+    assert core_host_tests_approx(Vec3.length(Vec3.new(3.0f32, 4.0f32, 0.0f32)), 5.0f32, 1e-6f32)
+    assert core_host_tests_approx(Vec3.len_sq(Vec3.new(3.0f32, 4.0f32, 0.0f32)), 25.0f32, 1e-6f32)
+    assert Vec3.try_normalize(Vec3.zero()).is_none()
+    match Vec3.try_normalize(Vec3.new(3.0f32, 4.0f32, 0.0f32)) {
+        .Some(n) => assert core_host_tests_approx3(n, Vec3.new(0.6f32, 0.8f32, 0.0f32), 1e-6f32),
+        .None => assert false,
+    }
+    assert core_host_tests_approx3(Vec3.normalize_or(Vec3.zero(), Vec3.unit_y()), Vec3.unit_y(), 1e-6f32)
+    assert core_host_tests_approx3(Vec3.lerp(Vec3.new(1.0f32, 1.0f32, 1.0f32), Vec3.new(3.0f32, 5.0f32, 9.0f32), 0.5f32), Vec3.new(2.0f32, 3.0f32, 5.0f32), 1e-6f32)
+    assert core_host_tests_approx3(Vec3.min(v1, v2), Vec3.new(1.0f32, -5.0f32, 3.0f32), 1e-6f32)
+    assert core_host_tests_approx3(Vec3.max(v1, v2), Vec3.new(4.0f32, 2.0f32, 6.0f32), 1e-6f32)
+    assert Vec3.is_finite(v1)
+    let inf_v = Vec3.new(std.f32.from_bits(0x7F800000u32), 0.0f32, 0.0f32)
+    assert !Vec3.is_finite(inf_v)
+    let qz90 = Quat.from_axis_angle(Vec3.unit_z(), core_host_tests_PI * 0.5f32)
+    assert core_host_tests_approx3(Quat.rotate(qz90, Vec3.unit_x()), Vec3.unit_y(), 1e-5f32)
+    assert core_host_tests_approx3(Quat.rotate(qz90, Vec3.unit_y()), Vec3.new(-1.0f32, 0.0f32, 0.0f32), 1e-5f32)
+    assert core_host_tests_approx3(Quat.rotate(Quat.identity(), v1), v1, 1e-6f32)
+    let qe = Quat.from_euler_xyz(0.3f32, -0.7f32, 1.1f32)
+    let euler = Quat.to_euler_xyz(qe)
+    assert core_host_tests_approx(euler[0u64], 0.3f32, 1e-4f32)
+    assert core_host_tests_approx(euler[1u64], -0.7f32, 1e-4f32)
+    assert core_host_tests_approx(euler[2u64], 1.1f32, 1e-4f32)
+    let vi = Vec3.new(1.5f32, -2.25f32, 0.75f32)
+    let rot = Quat.rotate(qe, vi)
+    let back = Quat.rotate(Quat.conjugate(qe), rot)
+    assert core_host_tests_approx3(back, vi, 1e-4f32)
+    let q180 = Quat { x: 0.0f32, y: 0.0f32, z: 1.0f32, w: 0.0f32 }
+    let qmid = Quat.slerp(Quat.identity(), q180, 0.5f32)
+    assert core_host_tests_approx3(Quat.rotate(qmid, Vec3.unit_x()), Vec3.unit_y(), 1e-4f32)
+    let qa = Quat.from_euler_xyz(0.2f32, 0.4f32, 0.6f32)
+    let qb = Quat.from_euler_xyz(-0.5f32, 0.3f32, -1.0f32)
+    let q0 = Quat.slerp(qa, qb, 0.0f32)
+    let q1 = Quat.slerp(qa, qb, 1.0f32)
+    assert core_host_tests_approx3(Quat.rotate(q0, vi), Quat.rotate(qa, vi), 1e-4f32)
+    assert core_host_tests_approx3(Quat.rotate(q1, vi), Quat.rotate(qb, vi), 1e-4f32)
+    let qneg = Quat { x: -qb.x, y: -qb.y, z: -qb.z, w: -qb.w }
+    let qm1 = Quat.slerp(qa, qb, 0.5f32)
+    let qm2 = Quat.slerp(qa, qneg, 0.5f32)
+    assert core_host_tests_approx3(Quat.rotate(qm1, vi), Quat.rotate(qm2, vi), 1e-4f32)
+    let r_xy = Quat.from_rotation_arc(Vec3.unit_x(), Vec3.unit_y())
+    assert core_host_tests_approx3(Quat.rotate(r_xy, Vec3.unit_x()), Vec3.unit_y(), 1e-5f32)
+    let r_same = Quat.from_rotation_arc(Vec3.new(0.0f32, 0.0f32, 2.0f32), Vec3.new(0.0f32, 0.0f32, 5.0f32))
+    assert core_host_tests_approx3(Quat.rotate(r_same, Vec3.unit_z()), Vec3.unit_z(), 1e-6f32)
+    let r_180 = Quat.from_rotation_arc(Vec3.unit_x(), Vec3.new(-1.0f32, 0.0f32, 0.0f32))
+    assert core_host_tests_approx(r_180.w, 0.0f32, 1e-5f32)
+    let qlen2 = r_180.x * r_180.x + r_180.y * r_180.y + r_180.z * r_180.z + r_180.w * r_180.w
+    assert core_host_tests_approx(std.f32.sqrt(qlen2), 1.0f32, 1e-5f32)
+    assert core_host_tests_approx3(Quat.rotate(r_180, Vec3.unit_x()), Vec3.new(-1.0f32, 0.0f32, 0.0f32), 1e-4f32)
+    let r_180y = Quat.from_rotation_arc(Vec3.unit_y(), Vec3.new(0.0f32, -1.0f32, 0.0f32))
+    assert core_host_tests_approx3(Quat.rotate(r_180y, Vec3.unit_y()), Vec3.new(0.0f32, -1.0f32, 0.0f32), 1e-4f32)
+}
+
+test "core host math mat4 transforms and inverse" {
+    let id = Mat4.identity()
+    let p = Vec3.new(1.5f32, -2.0f32, 3.25f32)
+    assert core_host_tests_approx3(Mat4.transform_point(id, p), p, 1e-6f32)
+    assert core_host_tests_approx3(Mat4.transform_vec(id, p), p, 1e-6f32)
+    let rot = Mat4.from_trs([1.0f32, 2.0f32, 3.0f32], [0.0f32, 0.0f32, core_host_tests_PI * 0.5f32], [2.0f32, 2.0f32, 2.0f32])
+    assert core_host_tests_approx3(Mat4.transform_point(rot, Vec3.unit_x()), Vec3.new(1.0f32, 4.0f32, 3.0f32), 1e-4f32)
+    assert core_host_tests_approx3(Mat4.transform_vec(rot, Vec3.unit_x()), Vec3.new(0.0f32, 2.0f32, 0.0f32), 1e-4f32)
+    let aff = Mat4.to_affine_3x4(rot)
+    assert core_host_tests_approx(aff[3u64], 1.0f32, 1e-5f32)
+    assert core_host_tests_approx(aff[7u64], 2.0f32, 1e-5f32)
+    assert core_host_tests_approx(aff[11u64], 3.0f32, 1e-5f32)
+    assert core_host_tests_approx(aff[1u64], -2.0f32, 1e-4f32)
+    assert core_host_tests_approx(aff[4u64], 2.0f32, 1e-4f32)
+    assert core_host_tests_approx(aff[10u64], 2.0f32, 1e-4f32)
+    let ma = Mat4.from_trs([1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [1.0f32, 1.0f32, 1.0f32])
+    let mb = Mat4.from_trs([0.0f32, 2.0f32, 0.0f32], [0.0f32, 0.0f32, core_host_tests_PI * 0.5f32], [1.0f32, 1.0f32, 1.0f32])
+    let mc = Mat4.mul(ma, mb)
+    let q = Vec3.new(1.0f32, 0.0f32, 0.0f32)
+    let direct = Mat4.transform_point(mc, q)
+    let seq = Mat4.transform_point(ma, Mat4.transform_point(mb, q))
+    assert core_host_tests_approx3(direct, seq, 1e-4f32)
+    assert core_host_tests_approx3(direct, Vec3.new(1.0f32, 3.0f32, 0.0f32), 1e-4f32)
+    let ida = Mat4.mul(id, ma)
+    assert core_host_tests_approx3(Mat4.transform_point(ida, p), Mat4.transform_point(ma, p), 1e-6f32)
+    let aid = Mat4.mul(ma, id)
+    assert core_host_tests_approx3(Mat4.transform_point(aid, p), Mat4.transform_point(ma, p), 1e-6f32)
+    let m = Mat4.from_trs([1.0f32, 2.0f32, 3.0f32], [0.2f32, -0.4f32, 0.7f32], [2.0f32, 3.0f32, 4.0f32])
+    if Mat4.inverse_affine(m) is .Some(inv) {
+        let prod = Mat4.mul(m, inv)
+        assert core_host_tests_approx3(Mat4.transform_point(prod, p), p, 1e-4f32)
+        assert core_host_tests_approx3(Mat4.transform_vec(prod, p), p, 1e-4f32)
+        let rev = Mat4.mul(inv, m)
+        assert core_host_tests_approx3(Mat4.transform_point(rev, p), p, 1e-4f32)
+    } else {
+        assert false
+    }
+    let singular = Mat4.from_trs([0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 1.0f32])
+    assert Mat4.inverse_affine(singular).is_none()
+    let zeros: [f32; 16] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let zero = Mat4 { m: zeros }
+    assert Mat4.inverse_affine(zero).is_none()
+    let q_orig = Quat.from_euler_xyz(0.3f32, 0.5f32, 0.7f32)
+    let mq = Mat4.from_tqs([0.0f32, 0.0f32, 0.0f32], q_orig, [1.0f32, 1.0f32, 1.0f32])
+    let q_from = Mat4.to_quat(mq)
+    let probe = Vec3.new(1.25f32, -0.5f32, 2.0f32)
+    assert core_host_tests_approx3(Quat.rotate(q_from, probe), Quat.rotate(q_orig, probe), 1e-4f32)
+    let mq_scaled = Mat4.from_tqs([5.0f32, 6.0f32, 7.0f32], q_orig, [2.0f32, 3.0f32, 4.0f32])
+    let q_scaled = Mat4.to_quat(mq_scaled)
+    assert core_host_tests_approx3(Quat.rotate(q_scaled, probe), Quat.rotate(q_orig, probe), 1e-4f32)
+    let q_zero = Mat4.to_quat(singular)
+    assert q_zero.x == 0.0f32
+    assert q_zero.y == 0.0f32
+    assert q_zero.z == 0.0f32
+    assert q_zero.w == 1.0f32
+    let tim = Transform.to_mat4(Transform.identity())
+    assert core_host_tests_approx3(Mat4.transform_point(tim, p), p, 1e-6f32)
+    assert tim.m[0u64] == 1.0f32
+    assert tim.m[5u64] == 1.0f32
+    assert tim.m[10u64] == 1.0f32
+    assert tim.m[15u64] == 1.0f32
+}
+
+test "core host math aabb gap and srgb roundtrip" {
+    let empty = Aabb.empty()
+    assert !empty.valid
+    let a = Aabb.empty()
+    a.include(Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    a.include(Vec3.new(1.0f32, 1.0f32, 1.0f32))
+    assert a.valid
+    assert core_host_tests_approx3(a.min, Vec3.new(0.0f32, 0.0f32, 0.0f32), 1e-6f32)
+    assert core_host_tests_approx3(a.max, Vec3.new(1.0f32, 1.0f32, 1.0f32), 1e-6f32)
+    let merged = Aabb.empty()
+    merged.merge(a)
+    assert merged.valid
+    let b_sep = Aabb.empty()
+    b_sep.include(Vec3.new(3.0f32, 0.0f32, 0.0f32))
+    b_sep.include(Vec3.new(4.0f32, 1.0f32, 1.0f32))
+    assert core_host_tests_approx(Aabb.signed_gap(a, b_sep), 2.0f32, 1e-6f32)
+    let b_diag = Aabb.empty()
+    b_diag.include(Vec3.new(4.0f32, 5.0f32, 1.0f32))
+    b_diag.include(Vec3.new(5.0f32, 6.0f32, 2.0f32))
+    assert core_host_tests_approx(Aabb.signed_gap(a, b_diag), 5.0f32, 1e-5f32)
+    let b_touch = Aabb.empty()
+    b_touch.include(Vec3.new(1.0f32, 0.0f32, 0.0f32))
+    b_touch.include(Vec3.new(2.0f32, 1.0f32, 1.0f32))
+    assert Aabb.signed_gap(a, b_touch) == 0.0f32
+    let a2 = Aabb.empty()
+    a2.include(Vec3.new(0.0f32, 0.0f32, 0.0f32))
+    a2.include(Vec3.new(2.0f32, 2.0f32, 2.0f32))
+    let b_ov = Aabb.empty()
+    b_ov.include(Vec3.new(1.0f32, 1.0f32, 1.0f32))
+    b_ov.include(Vec3.new(3.0f32, 3.0f32, 3.0f32))
+    assert core_host_tests_approx(Aabb.signed_gap(a2, b_ov), -1.0f32, 1e-6f32)
+    let b_part = Aabb.empty()
+    b_part.include(Vec3.new(1.5f32, 0.0f32, 0.0f32))
+    b_part.include(Vec3.new(3.0f32, 1.0f32, 3.0f32))
+    assert core_host_tests_approx(Aabb.signed_gap(a2, b_part), -0.5f32, 1e-6f32)
+    assert Aabb.signed_gap(Aabb.empty(), a2) == 0.0f32
+    let bb = Aabb.to_ba(a)
+    assert bb.min[0u64] == 0.0f32
+    assert bb.max[2u64] == 1.0f32
+    let bb_empty = Aabb.to_ba(Aabb.empty())
+    assert bb_empty.min[0u64] == 0.0f32
+    assert bb_empty.max[0u64] == 0.0f32
+    let c: u64 = 0u64
+    while c < 256u64 {
+        let lin = srgb_to_linear_u8(c.to_u8())
+        let back = linear_to_srgb_u8(lin)
+        assert back == c.to_u8()
+        c += 1u64
+    }
+    assert srgb_to_linear_u8(0u8) == 0.0f32
+    assert core_host_tests_approx(srgb_to_linear_u8(255u8), 1.0f32, 1e-6f32)
+    assert linear_to_srgb_u8(0.0f32) == 0u8
+    assert linear_to_srgb_u8(1.0f32) == 255u8
+    assert linear_to_srgb_u8(-1.0f32) == 0u8
+    assert linear_to_srgb_u8(4.0f32) == 255u8
+}
+
+test "core host worker normalize device" {
+    let env0 = std.sys.EnvMap.empty()
+    let env1 = std.sys.EnvMap.set(move env0, "BAKU_GPU", "0")?
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env1), std.sys.SystemProcess, FfiOs } {
+        assert normalize_device(" cpu ")? == "CPU"
+        assert normalize_device("metal")? == "METAL"
+        assert normalize_device("OPTIX")? == "OPTIX"
+        assert normalize_device("cuda")? == "CUDA"
+        assert normalize_device("hip")? == "HIP"
+        assert normalize_device("oneAPI")? == "ONEAPI"
+        assert normalize_device("GPU")? == "CPU"
+        assert normalize_device("AUTO")? == "CPU"
+        let bad = try normalize_device("vulkan")
+        assert bad.is_err()
+        match move bad {
+            .Err(e) => assert e.status == .InvalidArgument,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "core host worker preview rgba linear" {
+    let rgba: [u8; 8] = [255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 255u8]
+    let out = preview_rgba_to_linear(rgba)
+    assert out.len() == 2u64
+    assert core_host_tests_approx4(out[0u64], [1.0f32, 1.0f32, 1.0f32, 1.0f32], 1e-5f32)
+    assert core_host_tests_approx4(out[1u64], [0.0f32, 0.0f32, 0.0f32, 1.0f32], 1e-6f32)
+    let a128 = 128.0f32 / 255.0f32
+    let semi: [u8; 4] = [255u8, 255u8, 255u8, 128u8]
+    let out_semi = preview_rgba_to_linear(semi)
+    assert out_semi.len() == 1u64
+    assert core_host_tests_approx4(out_semi[0u64], [a128, a128, a128, a128], 1e-5f32)
+    let red_zero: [u8; 4] = [255u8, 0u8, 0u8, 0u8]
+    let out_zero = preview_rgba_to_linear(red_zero)
+    assert out_zero[0u64][0u64] == 0.0f32
+    assert out_zero[0u64][1u64] == 0.0f32
+    assert out_zero[0u64][2u64] == 0.0f32
+    assert out_zero[0u64][3u64] == 0.0f32
+    let gray: [u8; 4] = [128u8, 128u8, 128u8, 255u8]
+    let out_gray = preview_rgba_to_linear(gray)
+    let g = srgb_to_linear_u8(128u8)
+    assert core_host_tests_approx4(out_gray[0u64], [g, g, g, 1.0f32], 1e-6f32)
+    let odd: [u8; 7] = [255u8, 255u8, 255u8, 255u8, 1u8, 2u8, 3u8]
+    let out_odd = preview_rgba_to_linear(odd)
+    assert out_odd.len() == 1u64
+    let no_rgba = Vec.new<u8>()
+    let out_empty = preview_rgba_to_linear(no_rgba.view_of())
+    assert out_empty.len() == 0u64
+}
+
+test "core host worker warm cycles progressive frames" {
+    let env0 = std.sys.EnvMap.empty()
+    let env1 = std.sys.EnvMap.set(move env0, "BAKU_CYCLES_WORKER", "/bin/sh")?
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env1), FfiOs, core_host_tests_MockRender } {
+        let _ = FfiOs.tls_slot_swap(5u32, 0u64)
+        let _ = FfiOs.tls_slot_swap(6u32, 0u64)
+        let _ = FfiOs.tls_slot_swap(7u32, 0u64)
+        let no_bytes = Vec.new<u8>()
+        let w = WarmCycles.new()
+        assert w.worker_id == 0u64
+        assert w.binary == ""
+        assert w.device == ""
+        assert w.width == 0u32
+        assert w.height == 0u32
+        let f1 = w.render(no_bytes.view_of(), no_bytes.view_of(), 64u32, 48u32, 8u32, "CPU", false)?
+        assert f1.samples_done == 8u32
+        assert f1.width == 1008u32
+        assert f1.height == 4u32
+        assert f1.depth.len() == 4u64
+        assert f1.rgba8.len() == 1u64
+        assert f1.rgba8[0u64] == 4u8
+        assert w.worker_id == 77u64
+        assert w.device == "CPU"
+        assert w.width == 64u32
+        assert w.height == 48u32
+        assert !w.binary.is_empty()
+        let f2 = w.render(no_bytes.view_of(), no_bytes.view_of(), 64u32, 48u32, 8u32, "CPU", false)?
+        assert f2.samples_done == 8u32
+        assert f2.width == 1008u32
+        assert f2.height == 4u32
+        assert FfiOs.tls_slot_get(6u32) == 1u64
+        w.close()
+        assert w.worker_id == 0u64
+        assert w.binary == ""
+        assert w.device == ""
+        assert w.width == 0u32
+        assert w.height == 0u32
+        assert FfiOs.tls_slot_get(5u32) == 1u64
+        let f3 = w.render(no_bytes.view_of(), no_bytes.view_of(), 64u32, 48u32, 8u32, "CPU", false)?
+        assert f3.width == 2008u32
+        assert f3.height == 4u32
+        w.close()
+        assert FfiOs.tls_slot_get(5u32) == 2u64
+    }
+}
+test "core host handle kind and generation packing" {
+    assert HANDLE_MAX_GEN == 0x0FFFFFFFu32
+    assert HANDLE_KIND_MASK == 0xFu32
+    let h = handle_pack_kind(5u32, 2u32, 3u32)
+    match handle_unpack_kind(h) {
+        .Some(t) => {
+            assert t.0 == 5u32
+            assert t.1 == 2u32
+            assert t.2 == 3u32
+        },
+        .None => assert false,
+    }
+    let masked = handle_pack_kind(0x1Fu32, 7u32, 0xFFFFFFFFu32)
+    match handle_unpack_kind(masked) {
+        .Some(t) => {
+            assert t.0 == HANDLE_KIND_MASK
+            assert t.1 == 7u32
+            assert t.2 == HANDLE_MAX_GEN
+        },
+        .None => assert false,
+    }
+    let d = HandleDir.with_kind(4u32)
+    let hd = d.alloc(11u64, 0u32)?
+    match handle_unpack_kind(hd) {
+        .Some(t) => assert t.0 == 4u32,
+        .None => assert false,
+    }
+    assert d.contains(hd)
+    let other = HandleDir.with_kind(3u32)
+    assert !other.contains(hd)
+    match other.acquire_checked(hd) {
+        .Invalid => {},
+        _ => assert false,
+    }
+    let bad_rem = try other.remove(hd)
+    assert bad_rem.is_err()
+    match move bad_rem {
+        .Err(e) => assert e.status == .InvalidHandle,
+        .Ok(_) => assert false,
+    }
+    assert d.contains(hd)
+    let rem = d.remove(hd)?
+    match rem {
+        .Some(bid) => assert bid == 11u64,
+        .None => assert false,
+    }
+    assert d.live_count == 0u64
+}
+
+test "core host cross table handle kind separation" {
+    provide { FfiOs, std.sys.SystemFs, DefaultBackends } {
+        let live = LiveScene.new()?
+        let h_scene = live.handle()
+        let h_fluid = table_insert<WakeSim>(SLOT_FLUIDS, core_host_tests_make_wake_sim())?
+        let h_links = table_insert<LinksSim>(SLOT_LINKS, core_host_tests_make_links_sim())?
+        assert h_scene != 0u64
+        assert h_fluid != 0u64
+        assert h_links != 0u64
+        assert h_scene != h_fluid
+        assert h_scene != h_links
+        assert h_fluid != h_links
+        match handle_unpack_kind(h_scene) {
+            .Some(t) => assert t.0 == ((SLOT_SCENES + 1u32) & HANDLE_KIND_MASK),
+            .None => assert false,
+        }
+        match handle_unpack_kind(h_fluid) {
+            .Some(t) => assert t.0 == ((SLOT_FLUIDS + 1u32) & HANDLE_KIND_MASK),
+            .None => assert false,
+        }
+        match handle_unpack_kind(h_links) {
+            .Some(t) => assert t.0 == ((SLOT_LINKS + 1u32) & HANDLE_KIND_MASK),
+            .None => assert false,
+        }
+        assert table_contains(SLOT_SCENES, h_scene)
+        assert !table_contains(SLOT_SCENES, h_fluid)
+        assert !table_contains(SLOT_SCENES, h_links)
+        assert table_contains(SLOT_FLUIDS, h_fluid)
+        assert !table_contains(SLOT_FLUIDS, h_scene)
+        assert !table_contains(SLOT_FLUIDS, h_links)
+        assert table_contains(SLOT_LINKS, h_links)
+        assert !table_contains(SLOT_LINKS, h_scene)
+        assert !table_contains(SLOT_LINKS, h_fluid)
+        assert table_tag(SLOT_FLUIDS, h_scene) is .None
+        assert table_tag(SLOT_LINKS, h_fluid) is .None
+        assert table_tag(SLOT_SCENES, h_links) is .None
+        let a1 = try table_acquire(SLOT_SCENES, h_fluid)
+        assert a1.is_err()
+        match move a1 {
+            .Err(e) => assert e.status == .InvalidHandle,
+            .Ok(_) => assert false,
+        }
+        let a2 = try table_acquire(SLOT_FLUIDS, h_links)
+        assert a2.is_err()
+        match move a2 {
+            .Err(e) => assert e.status == .InvalidHandle,
+            .Ok(_) => assert false,
+        }
+        let a3 = try table_acquire(SLOT_LINKS, h_scene)
+        assert a3.is_err()
+        match move a3 {
+            .Err(e) => assert e.status == .InvalidHandle,
+            .Ok(_) => assert false,
+        }
+        let w1 = try table_with<WakeSim, u64>(SLOT_FLUIDS, h_scene, { v => .Ok(v.backend_id) })
+        assert w1.is_err()
+        match move w1 {
+            .Err(e) => assert e.status == .InvalidHandle,
+            .Ok(_) => assert false,
+        }
+        let f1 = try impl_ba_scene_free(h_fluid)
+        assert f1.is_err()
+        match move f1 {
+            .Err(e) => assert e.status == .InvalidHandle,
+            .Ok(_) => assert false,
+        }
+        let f2 = try impl_ba_fluid_free(h_scene)
+        assert f2.is_err()
+        match move f2 {
+            .Err(e) => assert e.status == .InvalidHandle,
+            .Ok(_) => assert false,
+        }
+        let f3 = try impl_ba_links_free(h_scene)
+        assert f3.is_err()
+        match move f3 {
+            .Err(e) => assert e.status == .InvalidHandle,
+            .Ok(_) => assert false,
+        }
+        let f4 = try impl_ba_fluid_free(h_links)
+        assert f4.is_err()
+        match move f4 {
+            .Err(e) => assert e.status == .InvalidHandle,
+            .Ok(_) => assert false,
+        }
+        let f5 = try impl_ba_links_free(h_fluid)
+        assert f5.is_err()
+        match move f5 {
+            .Err(e) => assert e.status == .InvalidHandle,
+            .Ok(_) => assert false,
+        }
+        assert table_contains(SLOT_SCENES, h_scene)
+        assert table_contains(SLOT_FLUIDS, h_fluid)
+        assert table_contains(SLOT_LINKS, h_links)
+        table_remove<LinksSim>(SLOT_LINKS, h_links)?
+        table_remove<WakeSim>(SLOT_FLUIDS, h_fluid)?
+        assert !table_contains(SLOT_LINKS, h_links)
+        assert !table_contains(SLOT_FLUIDS, h_fluid)
+        live.close()?
+        assert !table_contains(SLOT_SCENES, h_scene)
+    }
+}
+
+test "core host handle poisoning and reentrant claim rejection" {
+    provide { FfiOs } {
+        let d = HandleDir.new()
+        let h = d.alloc(1000u64, 3u32)?
+        assert d.live_count == 1u64
+        match d.acquire_checked(h) {
+            .Ok { idx, box_id, tag } => {
+                assert idx == 0u32
+                assert box_id == 1000u64
+                assert tag == 3u32
+            },
+            _ => assert false,
+        }
+        assert d.slots[0u64].refs == 1u64
+        d.poison(0u32, 1000u64)
+        assert d.slots[0u64].poisoned
+        assert d.slots[0u64].refs == 0u64
+        assert d.slots[0u64].live
+        match d.acquire_checked(h) {
+            .Poisoned => {},
+            _ => assert false,
+        }
+        match d.acquire(h) {
+            .Some(_) => assert false,
+            .None => {},
+        }
+        let removed = d.remove(h)?
+        match removed {
+            .Some(_) => assert false,
+            .None => {},
+        }
+        assert !d.contains(h)
+        assert d.live_count == 0u64
+        assert d.slots[0u64].generation == 2u32
+        let slot = SLOT_TEMP_COUNTER
+        assert table_live_count(slot) == 0u64
+        let th = table_insert_tagged<u64>(slot, 42u64, 9u32)?
+        let (tidx, tbid, ttag) = table_acquire(slot, th)?
+        assert ttag == 9u32
+        table_poison_held(slot, tidx, tbid)
+        let poisoned_acq = try table_acquire(slot, th)
+        assert poisoned_acq.is_err()
+        match move poisoned_acq {
+            .Err(e) => assert e.status == .Engine,
+            .Ok(_) => assert false,
+        }
+        assert table_live_count(slot) == 1u64
+        table_remove<u64>(slot, th)?
+        assert !table_contains(slot, th)
+        assert table_live_count(slot) == 0u64
+        let rh = table_insert<u64>(slot, 123u64)?
+        let nested = try table_with<u64, u64>(slot, rh, { v =>
+            let _ = v
+            try table_with<u64, u64>(slot, rh, { inner => .Ok(inner) })
+        })
+        assert nested.is_err()
+        match move nested {
+            .Err(e) => assert e.status == .Engine,
+            .Ok(_) => assert false,
+        }
+        assert table_contains(slot, rh)
+        assert table_live_count(slot) == 1u64
+        let still_ok = table_with<u64, u64>(slot, rh, { v => .Ok(v) })?
+        assert still_ok == 123u64
+        table_remove<u64>(slot, rh)?
+        assert !table_contains(slot, rh)
+        assert table_live_count(slot) == 0u64
+    }
+}
+
+test "core host reply cache per tag isolation" {
+    provide { FfiOs, std.Unsafe } {
+        reply_clear()
+        let parts = Vec.new<Vec<u8>>()
+        let key1 = reply_key("op1", 1u64, parts.view_of())
+        let key2 = reply_key("op2", 2u64, parts.view_of())
+        let payload1 = std.bytes.of_str("alpha")
+        let payload2 = std.bytes.of_str("bravo")
+        let payload1b = std.bytes.of_str("delta")
+        let out_len = FfiOs.alloc(8u64)
+        defer FfiOs.free(out_len)
+        let small = FfiOs.alloc(2u64)
+        defer FfiOs.free(small)
+        let r1 = try reply_deliver_bytes(1u32, key1.clone(), payload1.clone(), small, 2u64, out_len)
+        assert r1.is_err()
+        match move r1 {
+            .Err(e) => assert e.status == .BufferTooSmall,
+            .Ok(_) => assert false,
+        }
+        assert reply_take_matching(2u32, key2.view_of()).is_none()
+        let r2 = try reply_deliver_bytes(2u32, key2.clone(), payload2.clone(), small, 2u64, out_len)
+        assert r2.is_err()
+        match move r2 {
+            .Err(e) => assert e.status == .BufferTooSmall,
+            .Ok(_) => assert false,
+        }
+        match reply_take_matching(2u32, key2.view_of()) {
+            .Some(data) => assert bytes_eq(data.view_of(), payload2.view_of()),
+            .None => assert false,
+        }
+        match reply_take_matching(1u32, key1.view_of()) {
+            .Some(data) => assert bytes_eq(data.view_of(), payload1.view_of()),
+            .None => assert false,
+        }
+        assert reply_take_matching(1u32, key1.view_of()).is_none()
+        assert reply_take_matching(2u32, key2.view_of()).is_none()
+        let r3 = try reply_deliver_bytes(1u32, key1.clone(), payload1.clone(), small, 2u64, out_len)
+        assert r3.is_err()
+        let r4 = try reply_deliver_bytes(1u32, key1.clone(), payload1b.clone(), small, 2u64, out_len)
+        assert r4.is_err()
+        let r5 = try reply_deliver_bytes(2u32, key2.clone(), payload2.clone(), small, 2u64, out_len)
+        assert r5.is_err()
+        match reply_take_matching(1u32, key1.view_of()) {
+            .Some(data) => assert bytes_eq(data.view_of(), payload1b.view_of()),
+            .None => assert false,
+        }
+        match reply_take_matching(2u32, key2.view_of()) {
+            .Some(data) => assert bytes_eq(data.view_of(), payload2.view_of()),
+            .None => assert false,
+        }
+        reply_put(KeptReply { key: key1.clone(), tag: 1u32, payload: payload1.clone() })
+        reply_put(KeptReply { key: key2.clone(), tag: 2u32, payload: payload2.clone() })
+        match reply_take_matching(1u32, key1.view_of()) {
+            .Some(data) => assert bytes_eq(data.view_of(), payload1.view_of()),
+            .None => assert false,
+        }
+        match reply_take_matching(2u32, key2.view_of()) {
+            .Some(data) => assert bytes_eq(data.view_of(), payload2.view_of()),
+            .None => assert false,
+        }
+        reply_clear()
+        assert reply_take_matching(1u32, key1.view_of()).is_none()
+        assert reply_take_matching(2u32, key2.view_of()).is_none()
+    }
+}
+
+test "core host failure site lazy resolution caching" {
+    provide { FfiOs, core_host_tests_MockCore } {
+        clear_last_error()
+        let base = FfiOs.tls_slot_get(6u32)
+        assert resolve_last_failure_site().is_none()
+        assert FfiOs.tls_slot_get(6u32) == base
+        set_thread_error("lazy failure cache probe")
+        assert last_error_string() == "lazy failure cache probe"
+        assert last_failure_site().is_none()
+        assert FfiOs.tls_slot_get(6u32) == base
+        let first = resolve_last_failure_site()
+        assert FfiOs.tls_slot_get(6u32) == base + 1u64
+        match first {
+            .Some(site) => {
+                assert site.call == "demo_call"
+                assert site.frames.len() == 1u64
+                assert site.frames[0u64].file == .Some("props/chair.blood")
+                assert site.frames[0u64].line == 11u32
+                assert site.frames[0u64].column == 4u32
+            },
+            .None => assert false,
+        }
+        match last_failure_site() {
+            .Some(site) => {
+                assert site.call == "demo_call"
+                assert site.frames.len() == 1u64
+                assert site.frames[0u64].file == .Some("props/chair.blood")
+                assert site.frames[0u64].line == 11u32
+            },
+            .None => assert false,
+        }
+        assert FfiOs.tls_slot_get(6u32) == base + 1u64
+        let second = resolve_last_failure_site()
+        assert FfiOs.tls_slot_get(6u32) == base + 1u64
+        match second {
+            .Some(site) => {
+                assert site.call == "demo_call"
+                assert site.frames.len() == 1u64
+            },
+            .None => assert false,
+        }
+        set_thread_error("different failure message")
+        assert last_failure_site().is_none()
+        let third = resolve_last_failure_site()
+        assert FfiOs.tls_slot_get(6u32) == base + 2u64
+        match third {
+            .Some(site) => {
+                assert site.call == "demo_call"
+                assert site.frames.len() == 1u64
+                assert site.frames[0u64].file == .Some("props/chair.blood")
+            },
+            .None => assert false,
+        }
+        clear_last_error()
+        assert last_failure_site().is_none()
+        assert resolve_last_failure_site().is_none()
+        assert FfiOs.tls_slot_get(6u32) == base + 2u64
+    }
+}
+
+test "core host live scene warm worker checkpoint and close" {
+    provide { FfiOs, core_host_tests_MockRender } {
+        let live = LiveScene.new()?
+        let h = live.handle()
+        let (i0, b0, st0) = scene_take(h)?
+        st0.warm_worker_id = 77u64
+        scene_put(i0, b0, move st0)
+        let cp = live.checkpoint()?
+        let (i1, b1, st1) = scene_take(h)?
+        assert st1.warm_worker_id == 77u64
+        scene_put(i1, b1, move st1)
+        live.restore(move cp)?
+        let (i2, b2, st2) = scene_take(h)?
+        assert st2.warm_worker_id == 77u64
+        st2.warm_worker_id = 88u64
+        scene_put(i2, b2, move st2)
+        let cp2 = live.checkpoint()?
+        let (i3, b3, st3) = scene_take(h)?
+        assert st3.warm_worker_id == 88u64
+        scene_put(i3, b3, move st3)
+        live.restore(move cp2)?
+        let (i4, b4, st4) = scene_take(h)?
+        assert st4.warm_worker_id == 88u64
+        assert st4.live_borrowed
+        scene_put(i4, b4, move st4)
+        let prev = warm_worker_replace(h, WarmWorkerEntry {
+            worker_id: 91u64,
+            binary: "",
+            device: "CPU",
+        })
+        assert prev == 0u64
+        let before = FfiOs.tls_slot_get(5u32)
+        live.close()?
+        assert FfiOs.tls_slot_get(5u32) == before + 2u64
+        assert FfiOs.tls_slot_get(7u32) == 88u64
+        assert warm_worker_get(h) is .None
+        assert !table_contains(SLOT_SCENES, h)
+        let live2 = LiveScene.new()?
+        let h2 = live2.handle()
+        let (j0, jb0, stj) = scene_take(h2)?
+        stj.warm_worker_id = 93u64
+        scene_put(j0, jb0, move stj)
+        let before2 = FfiOs.tls_slot_get(5u32)
+        live2.close()?
+        assert FfiOs.tls_slot_get(5u32) == before2 + 1u64
+        assert FfiOs.tls_slot_get(7u32) == 93u64
+        let live3 = LiveScene.new()?
+        let h3 = live3.handle()
+        let (k0, kb0, stk) = scene_take(h3)?
+        stk.warm_worker_id = 94u64
+        scene_put(k0, kb0, move stk)
+        let prev3 = warm_worker_replace(h3, WarmWorkerEntry {
+            worker_id: 94u64,
+            binary: "",
+            device: "CPU",
+        })
+        assert prev3 == 0u64
+        let before3 = FfiOs.tls_slot_get(5u32)
+        live3.close()?
+        assert FfiOs.tls_slot_get(5u32) == before3 + 1u64
+        assert FfiOs.tls_slot_get(7u32) == 94u64
+    }
+}
+
+test "core host os current dir and temp dir" {
+    provide { FfiOs, std.sys.SystemEnv } {
+        match current_dir() {
+            .Some(d) => {
+                assert !d.is_empty()
+                assert path_is_abs(d)
+            },
+            .None => assert false,
+        }
+        let tmp = host_temp_dir()
+        assert !tmp.is_empty()
+    }
+    let env0 = std.sys.EnvMap.empty()
+    let env1 = std.sys.EnvMap.set(move env0, "TMPDIR", "/custom/tmp/dir")?
+    provide { std.sys.Env.Fixed(move env1) } {
+        let tmp2 = host_temp_dir()
+        assert !tmp2.is_empty()
+    }
+}
+
+test "core host worker warm cycles recv error resets worker" {
+    let env0 = std.sys.EnvMap.empty()
+    let env1 = std.sys.EnvMap.set(move env0, "BAKU_CYCLES_WORKER", "/bin/sh")?
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env1), FfiOs, core_host_tests_MockRenderFail } {
+        let no_bytes = Vec.new<u8>()
+        let w = WarmCycles.new()
+        let r = try w.render(no_bytes.view_of(), no_bytes.view_of(), 32u32, 32u32, 4u32, "CPU", false)
+        assert r.is_err()
+        match move r {
+            .Err(e) => {
+                assert e.status == .Engine
+                assert e.message == "mock recv failed"
+            },
+            .Ok(_) => assert false,
+        }
+        assert w.worker_id == 0u64
+        assert w.binary == ""
+        assert w.device == ""
+        assert w.width == 0u32
+        assert w.height == 0u32
+    }
+}

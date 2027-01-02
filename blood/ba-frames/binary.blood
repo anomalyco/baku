@@ -1,0 +1,585 @@
+namespace ba_frames
+
+// Packed, versioned, little-endian binary formats for ba-frames keys,
+// receipts (BAFR0001), manifests (BAFM0001), and run reports (BAFP0001).
+
+pub const RECEIPT_MAGIC: [u8; 8] = b"BAFR0001"
+pub const MANIFEST_MAGIC: [u8; 8] = b"BAFM0001"
+pub const REPORT_MAGIC: [u8; 8] = b"BAFP0001"
+pub const RECEIPT_VERSION: u32 = 1u32
+pub const MANIFEST_VERSION: u32 = 1u32
+pub const REPORT_VERSION: u32 = 1u32
+pub const RECEIPT_BYTES: u64 = 152u64
+
+pub const RECEIPT_EXT: str = "bfr"
+pub const MANIFEST_FILE: str = "frames.bfm"
+pub const REPORT_FILE: str = "frame-report.bfrp"
+
+pub struct KeyHasher {
+    h: std.crypto.Sha256
+}
+
+pub fn KeyHasher.new(domain: str) -> KeyHasher needs { FramesOs } {
+    fos_hash_inc()
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(domain.clone()).view_of())
+    let z = Vec.filled(1u64, 0u8)
+    h.update(z.view_of())
+    KeyHasher { h: h }
+}
+
+pub fn KeyHasher.u8(mut h: KeyHasher, v: u8) {
+    let b = std.bytes.Bytes.with_capacity(1u64)
+    b.push_byte(v)
+    h.h.update(b.view_of())
+}
+
+pub fn KeyHasher.bool(mut h: KeyHasher, v: bool) {
+    if v {
+        h.u8(1u8)
+    } else {
+        h.u8(0u8)
+    }
+}
+
+pub fn KeyHasher.i32(mut h: KeyHasher, v: i32) {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(v.to_u32())
+    h.h.update(b.view_of())
+}
+
+pub fn KeyHasher.u32(mut h: KeyHasher, v: u32) {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(v)
+    h.h.update(b.view_of())
+}
+
+pub fn KeyHasher.u64(mut h: KeyHasher, v: u64) {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64_le(v)
+    h.h.update(b.view_of())
+}
+
+pub fn KeyHasher.bytes(mut h: KeyHasher, v: [u8]) {
+    h.u64(v.len())
+    h.h.update(v)
+}
+
+pub fn KeyHasher.str(mut h: KeyHasher, v: str) {
+    let b = std.bytes.of_str(v.clone())
+    h.u64(b.len())
+    h.h.update(b.view_of())
+}
+
+pub fn KeyHasher.opt_str(mut h: KeyHasher, v: Option<str>) {
+    match v {
+        .Some(s) => {
+            h.u8(1u8)
+            h.str(s)
+        }
+        .None => {
+            h.u8(0u8)
+        }
+    }
+}
+
+pub fn KeyHasher.opt_i32(mut h: KeyHasher, v: Option<i32>) {
+    match v {
+        .Some(n) => {
+            h.u8(1u8)
+            h.i32(n)
+        }
+        .None => {
+            h.u8(0u8)
+        }
+    }
+}
+
+pub fn KeyHasher.opt_bool(mut h: KeyHasher, v: Option<bool>) {
+    match v {
+        .Some(b) => {
+            h.u8(1u8)
+            if b {
+                h.u8(1u8)
+            } else {
+                h.u8(0u8)
+            }
+        }
+        .None => {
+            h.u8(0u8)
+        }
+    }
+}
+
+pub fn KeyHasher.finish_hex(move h: KeyHasher) -> str {
+    std.enc.hex_32(h.h.finish())
+}
+
+pub fn bin_hex_to_32(s: str) -> Result<[u8; 32], str> {
+    if s.len() != 64u64 {
+        return .Err("expected 64-char hex digest, got ${s.len()}")
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let hi = bin_hex_nibble(s.byte(i * 2u64))?
+        let lo = bin_hex_nibble(s.byte(i * 2u64 + 1u64))?
+        out[i] = (hi << 4u8) | lo
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn bin_hex_from_32(bytes: [u8; 32]) -> str {
+    std.enc.hex_32(bytes)
+}
+
+priv fn bin_hex_nibble(c: u8) -> Result<u8, str> {
+    if c >= 48u8 && c <= 57u8 {
+        return .Ok(c - 48u8)
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return .Ok(c - 97u8 + 10u8)
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return .Ok(c - 65u8 + 10u8)
+    }
+    .Err("invalid hex digit in digest")
+}
+
+priv struct bin_Reader {
+    buf: [u8]
+    pos: u64
+}
+
+priv fn bin_reader_new(buf: [u8]) -> bin_Reader from { buf } {
+    bin_Reader { buf: buf, pos: 0u64 }
+}
+
+priv fn bin_remaining(r: bin_Reader) -> u64 {
+    if r.pos >= r.buf.len() {
+        return 0u64
+    }
+    r.buf.len() - r.pos
+}
+
+priv fn bin_r_end(r: bin_Reader, n: u64) -> Result<u64, str> {
+    if n > std.u64.MAX - r.pos {
+        return .Err("binary offset overflow")
+    }
+    let end = r.pos + n
+    if end > r.buf.len() {
+        return .Err("truncated binary record")
+    }
+    .Ok(end)
+}
+
+priv fn bin_r_u8(mut r: bin_Reader) -> Result<u8, str> {
+    let end = bin_r_end(r, 1u64)?
+    let v = r.buf[r.pos]
+    r.pos = end
+    .Ok(v)
+}
+
+priv fn bin_r_bool(mut r: bin_Reader) -> Result<bool, str> {
+    let v = bin_r_u8(mut r)?
+    if v == 0u8 {
+        return .Ok(false)
+    }
+    if v == 1u8 {
+        return .Ok(true)
+    }
+    .Err("invalid binary bool ${v}")
+}
+
+priv fn bin_r_i32(mut r: bin_Reader) -> Result<i32, str> {
+    let end = bin_r_end(r, 4u64)?
+    let v = std.bytes.load_i32_le(r.buf, r.pos)
+    r.pos = end
+    .Ok(v)
+}
+
+priv fn bin_r_u32(mut r: bin_Reader) -> Result<u32, str> {
+    let end = bin_r_end(r, 4u64)?
+    let v = std.bytes.load_u32_le(r.buf, r.pos)
+    r.pos = end
+    .Ok(v)
+}
+
+priv fn bin_r_u64(mut r: bin_Reader) -> Result<u64, str> {
+    let end = bin_r_end(r, 8u64)?
+    let v = std.bytes.load_u64_le(r.buf, r.pos)
+    r.pos = end
+    .Ok(v)
+}
+
+priv fn bin_r_f32(mut r: bin_Reader) -> Result<f32, str> {
+    let bits = bin_r_u32(mut r)?
+    let v = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) {
+        return .Err("non-finite float in binary record")
+    }
+    .Ok(v)
+}
+
+priv fn bin_r_arr8(mut r: bin_Reader) -> Result<[u8; 8], str> {
+    let out: [u8; 8] = [0u8; 8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out[i] = bin_r_u8(mut r)?
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn bin_r_arr32(mut r: bin_Reader) -> Result<[u8; 32], str> {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = bin_r_u8(mut r)?
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn bin_r_str(mut r: bin_Reader) -> Result<str, str> {
+    let n = bin_r_u32(mut r)?.to_u64()
+    let end = bin_r_end(r, n)?
+    let start = r.pos
+    r.pos = end
+    let bs = r.buf[start..end]
+    let parsed = try {
+        std.text.from_utf8_slice(bs)?
+    } catch {
+        std.Malformed { .. } => { return .Err("invalid UTF-8 in binary record") }
+    }
+    .Ok(parsed)
+}
+
+priv fn bin_r_opt_str(mut r: bin_Reader) -> Result<Option<str>, str> {
+    let has = bin_r_bool(mut r)?
+    if has {
+        return .Ok(.Some(bin_r_str(mut r)?))
+    }
+    .Ok(.None)
+}
+
+priv fn bin_r_finish(r: bin_Reader) -> Result<(), str> {
+    if r.pos == r.buf.len() {
+        return .Ok(())
+    }
+    .Err("trailing bytes in binary record (${r.buf.len()} > ${r.pos})")
+}
+
+priv fn bin_push_arr8(mut out: std.bytes.Bytes, a: [u8; 8]) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out.push_byte(a[i])
+        i = i + 1u64
+    }
+}
+
+priv fn bin_push_arr32(mut out: std.bytes.Bytes, a: [u8; 32]) {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out.push_byte(a[i])
+        i = i + 1u64
+    }
+}
+
+priv fn bin_push_str(mut out: std.bytes.Bytes, s: str) -> Result<(), str> {
+    if s.len() > 4294967295u64 {
+        return .Err("string exceeds u32 length")
+    }
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s.clone())
+    .Ok(())
+}
+
+priv fn bin_push_opt_str(mut out: std.bytes.Bytes, s: Option<str>) -> Result<(), str> {
+    match s {
+        .Some(v) => {
+            out.push_byte(1u8)
+            bin_push_str(mut out, v)?
+        }
+        .None => {
+            out.push_byte(0u8)
+        }
+    }
+    .Ok(())
+}
+
+priv fn bin_write_receipt_into(mut out: std.bytes.Bytes, r: Receipt) -> Result<(), str> {
+    let key = bin_hex_to_32(r.key.clone())?
+    let blob = bin_hex_to_32(r.blob.clone())?
+    let pixels = bin_hex_to_32(r.pixels.clone())?
+    bin_push_arr8(mut out, RECEIPT_MAGIC)
+    out.push_u32_le(RECEIPT_VERSION)
+    out.push_byte(FrameFormat.tag(r.format))
+    out.push_byte(r.depth)
+    out.push_byte(if r.alpha { 1u8 } else { 0u8 })
+    out.push_byte(if r.stats.is_blank { 1u8 } else { 0u8 })
+    out.push_u32_le(r.frame.to_u32())
+    out.push_u64_le(r.bytes)
+    bin_push_arr32(mut out, key)
+    bin_push_arr32(mut out, blob)
+    bin_push_arr32(mut out, pixels)
+    out.push_u32_le(r.stats.width)
+    out.push_u32_le(r.stats.height)
+    let vals: [f32; 5] = [
+        r.stats.mean_luma,
+        r.stats.min_luma,
+        r.stats.max_luma,
+        r.stats.std_luma,
+        r.stats.clipped_pct,
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let v = vals[i]
+        if !std.f32.is_finite(v) {
+            return .Err("non-finite stat in receipt")
+        }
+        out.push_u32_le(std.f32.to_bits(v))
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn bin_read_receipt_from(mut rd: bin_Reader) -> Result<Receipt, str> {
+    let magic = bin_r_arr8(mut rd)?
+    if magic != RECEIPT_MAGIC {
+        return .Err("bad receipt magic")
+    }
+    let ver = bin_r_u32(mut rd)?
+    if ver != RECEIPT_VERSION {
+        return .Err("unsupported receipt version ${ver}")
+    }
+    let format = FrameFormat.from_tag(bin_r_u8(mut rd)?)?
+    let depth = bin_r_u8(mut rd)?
+    let alpha = bin_r_bool(mut rd)?
+    let is_blank = bin_r_bool(mut rd)?
+    let frame = bin_r_i32(mut rd)?
+    let bytes = bin_r_u64(mut rd)?
+    let key = bin_hex_from_32(bin_r_arr32(mut rd)?)
+    let blob = bin_hex_from_32(bin_r_arr32(mut rd)?)
+    let pixels = bin_hex_from_32(bin_r_arr32(mut rd)?)
+    let width = bin_r_u32(mut rd)?
+    let height = bin_r_u32(mut rd)?
+    let mean_luma = bin_r_f32(mut rd)?
+    let min_luma = bin_r_f32(mut rd)?
+    let max_luma = bin_r_f32(mut rd)?
+    let std_luma = bin_r_f32(mut rd)?
+    let clipped_pct = bin_r_f32(mut rd)?
+    .Ok(Receipt {
+        frame: frame,
+        key: key,
+        blob: blob,
+        pixels: pixels,
+        bytes: bytes,
+        depth: depth,
+        alpha: alpha,
+        format: format,
+        stats: ImageStats {
+            width: width,
+            height: height,
+            mean_luma: mean_luma,
+            min_luma: min_luma,
+            max_luma: max_luma,
+            std_luma: std_luma,
+            clipped_pct: clipped_pct,
+            is_blank: is_blank,
+        },
+    })
+}
+
+pub fn bin_encode_receipt(r: Receipt) -> Result<Vec<u8>, str> {
+    let out = std.bytes.Bytes.with_capacity(RECEIPT_BYTES)
+    bin_write_receipt_into(mut out, r)?
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn bin_decode_receipt(bytes: [u8]) -> Result<Receipt, str> {
+    if bytes.len() != RECEIPT_BYTES {
+        return .Err("invalid receipt length")
+    }
+    let rd = bin_reader_new(bytes)
+    let r = bin_read_receipt_from(mut rd)?
+    bin_r_finish(rd)?
+    .Ok(r)
+}
+
+pub fn bin_encode_manifest(m: Manifest) -> Result<Vec<u8>, str> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    bin_push_arr8(mut out, MANIFEST_MAGIC)
+    out.push_u32_le(MANIFEST_VERSION)
+    bin_push_str(mut out, m.frozen.scene.clone())?
+    bin_push_str(mut out, m.frozen.renderer.clone())?
+    out.push_u32_le(m.frozen.size[0])
+    out.push_u32_le(m.frozen.size[1])
+    out.push_byte(FrameFormat.tag(m.frozen.file_format))
+    bin_push_opt_str(mut out, m.frozen.camera.clone())?
+    if m.frozen.passes.len() > 4294967295u64 {
+        return .Err("pass count overflow")
+    }
+    out.push_u32_le(m.frozen.passes.len().to_u32())
+    let i: u64 = 0u64
+    while i < m.frozen.passes.len() {
+        bin_push_str(mut out, m.frozen.passes[i].clone())?
+        i = i + 1u64
+    }
+    if m.frozen.mapped.len() > 4294967295u64 {
+        return .Err("mapped count overflow")
+    }
+    out.push_u32_le(m.frozen.mapped.len().to_u32())
+    let sorted = Vec.new<i32>()
+    for k in m.frozen.mapped.keys_view() {
+        sorted.push(k)
+    }
+    sorted.sort()
+    let j: u64 = 0u64
+    while j < sorted.len() {
+        let frame: i32 = sorted[j]
+        out.push_u32_le(frame.to_u32())
+        let hash = m.frozen.mapped.lookup(frame) ?? ""
+        bin_push_str(mut out, hash)?
+        j = j + 1u64
+    }
+    if m.frames.len() > 4294967295u64 {
+        return .Err("frame count overflow")
+    }
+    out.push_u32_le(m.frames.len().to_u32())
+    let k: u64 = 0u64
+    while k < m.frames.len() {
+        bin_write_receipt_into(mut out, m.frames[k].clone())?
+        k = k + 1u64
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn bin_decode_manifest(bytes: [u8]) -> Result<Manifest, str> {
+    let rd = bin_reader_new(bytes)
+    let magic = bin_r_arr8(mut rd)?
+    if magic != MANIFEST_MAGIC {
+        return .Err("bad manifest magic")
+    }
+    let ver = bin_r_u32(mut rd)?
+    if ver != MANIFEST_VERSION {
+        return .Err("unsupported manifest version ${ver}")
+    }
+    let scene = bin_r_str(mut rd)?
+    let renderer = bin_r_str(mut rd)?
+    let size = [bin_r_u32(mut rd)?, bin_r_u32(mut rd)?]
+    let file_format = FrameFormat.from_tag(bin_r_u8(mut rd)?)?
+    let camera = bin_r_opt_str(mut rd)?
+    let pass_count = bin_r_u32(mut rd)?.to_u64()
+    if pass_count > bin_remaining(rd) {
+        return .Err("truncated pass list")
+    }
+    let passes = Vec.with_capacity<str>(pass_count)
+    let i: u64 = 0u64
+    while i < pass_count {
+        passes.push(bin_r_str(mut rd)?)
+        i = i + 1u64
+    }
+    let map_count = bin_r_u32(mut rd)?.to_u64()
+    if map_count > bin_remaining(rd) / 8u64 {
+        return .Err("truncated mapped list")
+    }
+    let mapped = Map.new<i32, str>()
+    let j: u64 = 0u64
+    while j < map_count {
+        let f = bin_r_i32(mut rd)?
+        let h = bin_r_str(mut rd)?
+        if mapped.contains(f) {
+            return .Err("duplicate mapped frame ${f}")
+        }
+        mapped.insert(f, h)
+        j = j + 1u64
+    }
+    let frame_count = bin_r_u32(mut rd)?.to_u64()
+    if frame_count > bin_remaining(rd) / RECEIPT_BYTES {
+        return .Err("truncated manifest frames")
+    }
+    let frames = Vec.with_capacity<Receipt>(frame_count)
+    let k: u64 = 0u64
+    while k < frame_count {
+        frames.push(bin_read_receipt_from(mut rd)?)
+        k = k + 1u64
+    }
+    bin_r_finish(rd)?
+    .Ok(Manifest {
+        frozen: Frozen {
+            scene: scene,
+            renderer: renderer,
+            size: size,
+            file_format: file_format,
+            camera: camera,
+            passes: passes,
+            mapped: mapped,
+        },
+        frames: frames,
+    })
+}
+
+pub fn bin_encode_report(r: Report) -> Result<Vec<u8>, str> {
+    let out = std.bytes.Bytes.with_capacity(52u64)
+    bin_push_arr8(mut out, REPORT_MAGIC)
+    out.push_u32_le(REPORT_VERSION)
+    out.push_u64_le(r.requested)
+    out.push_u64_le(r.hit_verified)
+    out.push_u64_le(r.rematerialized)
+    out.push_u64_le(r.rendered)
+    out.push_u64_le(r.rejected)
+    if r.runs.len() > 4294967295u64 {
+        return .Err("run count overflow")
+    }
+    out.push_u32_le(r.runs.len().to_u32())
+    let i: u64 = 0u64
+    while i < r.runs.len() {
+        let tri = r.runs[i]
+        out.push_u32_le(tri[0].to_u32())
+        out.push_u32_le(tri[1].to_u32())
+        out.push_u32_le(tri[2].to_u32())
+        i = i + 1u64
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn bin_decode_report(bytes: [u8]) -> Result<Report, str> {
+    let rd = bin_reader_new(bytes)
+    let magic = bin_r_arr8(mut rd)?
+    if magic != REPORT_MAGIC {
+        return .Err("bad report magic")
+    }
+    let ver = bin_r_u32(mut rd)?
+    if ver != REPORT_VERSION {
+        return .Err("unsupported report version ${ver}")
+    }
+    let requested = bin_r_u64(mut rd)?
+    let hit_verified = bin_r_u64(mut rd)?
+    let rematerialized = bin_r_u64(mut rd)?
+    let rendered = bin_r_u64(mut rd)?
+    let rejected = bin_r_u64(mut rd)?
+    let count = bin_r_u32(mut rd)?.to_u64()
+    if count > bin_remaining(rd) / 12u64 {
+        return .Err("truncated report runs")
+    }
+    let runs = Vec.with_capacity<[i32; 3]>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let a = bin_r_i32(mut rd)?
+        let b = bin_r_i32(mut rd)?
+        let s = bin_r_i32(mut rd)?
+        runs.push([a, b, s])
+        i = i + 1u64
+    }
+    bin_r_finish(rd)?
+    .Ok(Report {
+        requested: requested,
+        hit_verified: hit_verified,
+        rematerialized: rematerialized,
+        rendered: rendered,
+        rejected: rejected,
+        runs: runs,
+    })
+}

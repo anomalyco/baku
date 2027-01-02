@@ -1,0 +1,1532 @@
+namespace ba_core.blend_bridge.cache_geometry
+
+//! Saved-frame simulation and mesh cache application to authored geometry.
+//!
+//! Supports fixed-topology point/mesh caches (`.bphys`, MDD, PC2) as well as
+//! fixed- and varying-topology `MESH_SEQUENCE_CACHE` archives in Alembic Ogawa
+//! (`.abc`) and OpenUSD (`.usd`, `.usda`, `.usdc`). Archive handles are
+//! read and cached across frame evaluations, invalidated automatically when a
+//! file's metadata changes.
+
+priv const PTCACHE_EXTERNAL: i64 = 1i64 << 9i64
+
+// Blender `MeshSeqCacheModifierData.read_flag` bits (DNA_modifier_types.h).
+priv const MOD_MESHSEQ_READ_VERT: i64 = 1i64 << 0i64
+priv const MOD_MESHSEQ_READ_POLY: i64 = 1i64 << 1i64
+priv const MOD_MESHSEQ_READ_UV: i64 = 1i64 << 2i64
+priv const MOD_MESHSEQ_READ_COLOR: i64 = 1i64 << 3i64
+priv const MOD_MESHSEQ_INTERPOLATE_VERTICES: i64 = 1i64 << 4i64
+priv const MOD_MESHSEQ_READ_ATTRIBUTES: i64 = 1i64 << 5i64
+
+// Blender `CacheFile.velocity_unit` enum values (DNA_cachefile_types.h).
+priv const CACHEFILE_VELOCITY_UNIT_FRAME: i64 = 0i64
+
+/// Number of recently used archive handles kept open in the process-wide LRU
+/// pool (bounds open mappings during long `is_sequence` scrubs without ever
+/// rejecting a file of any size).
+priv const ARCHIVE_CACHE_SLOTS: u64 = 64u64
+
+@derive(Copy)
+priv struct FileStamp {
+    len: u64,
+    modified: Option<i64>,
+    dev: u64,
+    ino: u64,
+}
+
+priv fn FileStamp.from_meta(meta: std.sys.Stat) -> FileStamp {
+    return FileStamp {
+        len: meta.len,
+        modified: .Some(meta.modified.ns),
+        dev: meta.dev,
+        ino: meta.inode,
+    }
+}
+
+priv fn FileStamp.same(a: FileStamp, b: FileStamp) -> bool {
+    if a.len != b.len || a.dev != b.dev || a.ino != b.ino {
+        return false
+    }
+    return match a.modified {
+        .Some(x) => match b.modified {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => match b.modified {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+priv struct MappedBytes {
+    bytes: Vec<u8>,
+}
+
+priv fn MappedBytes.open(path: str, len: u64) -> Option<MappedBytes> needs { std.sys.Fs } {
+    if len == 0u64 {
+        return .Some(MappedBytes { bytes: Vec.new<u8>() })
+    }
+    return match ba_core.fs_read(path) {
+        .Ok(bytes) => .Some(MappedBytes { bytes: move bytes }),
+        .Err(_e) => match ba_blend.read_file_bounded(path) {
+            .Some(bytes) => .Some(MappedBytes { bytes: move bytes }),
+            .None => .None,
+        },
+    }
+}
+
+priv fn MappedBytes.as_slice(m: MappedBytes) -> [u8] from { m } {
+    return m.bytes.view_of()
+}
+
+priv enum CachedArchive {
+    Alembic { bytes: Vec<u8>, index: ba_blend.AlembicArchive },
+    Usd { stage: ba_blend.UsdStage },
+}
+
+priv struct ArchiveEntry {
+    path: str,
+    stamp: FileStamp,
+    last_used: u64,
+    archive: CachedArchive,
+}
+
+priv struct ArchivePool {
+    tick: u64,
+    entries: Vec<ArchiveEntry>,
+}
+
+priv fn ArchivePool.new() -> ArchivePool {
+    return ArchivePool {
+        tick: 0u64,
+        entries: Vec.new<ArchiveEntry>(),
+    }
+}
+
+priv fn ArchivePool.get(mut p: ArchivePool, path: str, stamp: FileStamp) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < p.entries.len() {
+        if p.entries[i].path == path {
+            found = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let .Some(idx) = found else {
+        return .None
+    }
+    if !FileStamp.same(p.entries[idx].stamp, stamp) {
+        let _ = p.entries.try_remove(idx)
+        return .None
+    }
+    p.tick = ba_core.wrap_add_u64(p.tick, 1u64)
+    p.entries[idx].last_used = p.tick
+    return .Some(idx)
+}
+
+priv fn ArchivePool.insert(
+    mut p: ArchivePool,
+    path: str,
+    stamp: FileStamp,
+    move archive: CachedArchive,
+) -> u64 {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < p.entries.len() {
+        if p.entries[i].path == path {
+            found = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    if found is .None && p.entries.len() >= ARCHIVE_CACHE_SLOTS {
+        let old_i: u64 = 0u64
+        let old_last = p.entries[0u64].last_used
+        let j: u64 = 1u64
+        while j < p.entries.len() {
+            if p.entries[j].last_used < old_last {
+                old_i = j
+                old_last = p.entries[j].last_used
+            }
+            j = j + 1u64
+        }
+        let _ = p.entries.try_remove(old_i)
+    }
+    p.tick = ba_core.wrap_add_u64(p.tick, 1u64)
+    let entry = ArchiveEntry {
+        path: path.clone(),
+        stamp: stamp,
+        last_used: p.tick,
+        archive: move archive,
+    }
+    if found is .Some(idx) {
+        let _ = std.mem.replace(mut p.entries[idx], move entry)
+        return idx
+    }
+    p.entries.push(move entry)
+    return p.entries.len() - 1u64
+}
+
+priv fn open_alembic_cached(mut pool: ArchivePool, path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let meta: std.sys.Stat = match ba_core.fs_stat(path) {
+        .Ok(st) => st,
+        .Err(_e) => return .Err("could not stat cache file"),
+    }
+    if !(meta.kind is std.sys.FileKind.File) {
+        return .Err("could not stat cache file")
+    }
+    let len = meta.len
+    let stamp = FileStamp.from_meta(meta)
+    if pool.get(path, stamp) is .Some(idx) {
+        match pool.entries[idx].archive {
+            .Alembic { .. } => return .Ok(idx),
+            .Usd { .. } => {}
+        }
+    }
+    let .Some(mbytes) = MappedBytes.open(path, len) else {
+        return .Err("could not read cache file")
+    }
+    let parsed = ba_blend.AlembicArchive.parse(mbytes.as_slice())
+    return match parsed {
+        .Err(err) => .Err(err),
+        .Ok(index) => {
+            let archive = CachedArchive.Alembic {
+                bytes: move mbytes.bytes,
+                index: move index,
+            }
+            .Ok(pool.insert(path, stamp, move archive))
+        }
+    }
+}
+
+priv fn open_usd_cached(mut pool: ArchivePool, path: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let meta: std.sys.Stat = match ba_core.fs_stat(path) {
+        .Ok(st) => st,
+        .Err(_e) => return .Err("could not stat cache file"),
+    }
+    if !(meta.kind is std.sys.FileKind.File) {
+        return .Err("could not stat cache file")
+    }
+    let len = meta.len
+    let stamp = FileStamp.from_meta(meta)
+    if pool.get(path, stamp) is .Some(idx) {
+        match pool.entries[idx].archive {
+            .Usd { .. } => return .Ok(idx),
+            .Alembic { .. } => {}
+        }
+    }
+    let .Some(mbytes) = MappedBytes.open(path, len) else {
+        return .Err("could not read cache file")
+    }
+    let parsed = ba_blend.parse_usd_stage(mbytes.as_slice())
+    return match parsed {
+        .Err(err) => .Err(err),
+        .Ok(stage) => {
+            let archive = CachedArchive.Usd { stage: move stage }
+            .Ok(pool.insert(path, stamp, move archive))
+        }
+    }
+}
+
+/// Full per-frame evaluated mesh from a `MESH_SEQUENCE_CACHE` modifier
+/// (Alembic Ogawa or USD), together with generic attributes and optional
+/// per-vertex velocities in Z-up object-local units/second.
+pub struct StagedCache {
+    pub mesh: ba_blend.Mesh,
+    pub generic_attributes: Vec<ba_blend.GenericAttribute>,
+    pub velocities: Option<Vec<[f32; 3]>>,
+    pub topology_varying: bool,
+}
+
+pub fn is_cache_modifier(kind: str) -> bool {
+    return match kind {
+        "CLOTH" | "SOFT_BODY" | "MESH_CACHE" | "MESH_SEQUENCE_CACHE" => true,
+        _ => false,
+    }
+}
+
+/// Saved scene FPS (frs_sec / frs_sec_base), fallback 24.
+priv fn saved_fps(file: ba_blend.Blend) -> f64 {
+    let .Some(scene_v) = scene(file) else {
+        return 24.0f64
+    }
+    let .Some(r) = scene_v.field("r") else {
+        return 24.0f64
+    }
+    let sec = r.int("frs_sec")
+    let base = r.float("frs_sec_base").to_f64()
+    if sec > 0i64 && std.f64.is_finite(base) && base > 0.0f64 {
+        return sec.to_f64() / base
+    }
+    return 24.0f64
+}
+
+priv fn cg_deref(file: ba_blend.Blend, from_raw: u64, old: u64) -> Option<ba_blend.Value> from { file } {
+    if old == 0u64 {
+        return .None
+    }
+    let .Some(b) = ba_blend.Blend.resolve_raw(file, from_raw, old) else {
+        return .None
+    }
+    return ba_blend.Value.from_raw(file, b, 0u64)
+}
+
+priv fn scene(file: ba_blend.Blend) -> Option<ba_blend.Value> from { file } {
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        let cur_old = globs[0u64].ptr("curscene")
+        if cg_deref(file, globs[0u64].start, cur_old) is .Some(v) {
+            if v.ty_eq("Scene") {
+                return .Some(v)
+            }
+        }
+    }
+    let scenes = file.ids("SC")
+    if scenes.len() > 0u64 {
+        return .Some(scenes[0u64])
+    }
+    return .None
+}
+
+priv fn c_string(v: ba_blend.Value, name: str) -> str {
+    let .Some(field) = v.field(name) else {
+        return ""
+    }
+    let bytes = field.data
+    let end = bytes.len()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 0u8 {
+            end = i
+            break
+        }
+        i = i + 1u64
+    }
+    return std.text.from_utf8_lossy(bytes[0u64..end])
+}
+
+priv fn cg_rel_components_safe(p: str) -> bool {
+    let flavor = std.path.host_flavor()
+    let n = p.len()
+    let rel_i: u64 = 0u64
+    let start: u64 = 0u64
+    while rel_i <= n {
+        let is_sep = if rel_i == n {
+            true
+        } else {
+            std.path.is_sep_in(flavor, p.byte(rel_i))
+        }
+        if is_sep {
+            let seg_len = rel_i - start
+            if seg_len > 0u64 {
+                if seg_len == 2u64 && p.byte(start) == 46u8 && p.byte(start + 1u64) == 46u8 {
+                    return false
+                }
+                if flavor is std.path.PathFlavor.Windows {
+                    let j: u64 = start
+                    while j < rel_i {
+                        if p.byte(j) == 58u8 {
+                            return false
+                        }
+                        j = j + 1u64
+                    }
+                }
+            }
+            start = rel_i + 1u64
+        }
+        rel_i = rel_i + 1u64
+    }
+    return true
+}
+
+priv fn resolve_path(raw: str, dir: str) -> Option<str> needs { std.sys.Fs } {
+    if raw.is_empty() {
+        return .None
+    }
+    let relative: str = if std.text.starts_with(raw, "//") {
+        raw[2u64..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    if ba_core.path_is_abs(relative) {
+        return .None
+    }
+    if !cg_rel_components_safe(relative) {
+        return .None
+    }
+    let root = match ba_core.fs_resolve(dir) {
+        .Ok(r) => r,
+        .Err(_e) => return .None,
+    }
+    let joined = ba_core.path_join(root, relative)
+    let resolved = match ba_core.fs_resolve(joined) {
+        .Ok(r) => r,
+        .Err(_e) => return .None,
+    }
+    if resolved == root || ba_core.path_is_under(resolved, root) {
+        return .Some(move resolved)
+    }
+    return .None
+}
+
+priv fn hex_name(name: str) -> str {
+    let out = std.text.with_capacity(name.len() * 2u64)
+    let i: u64 = 0u64
+    while i < name.len() {
+        std.text.push_hex_u64_upper(mut out, name.byte(i).to_u64(), 2u64)
+        i = i + 1u64
+    }
+    return out
+}
+
+priv fn cg_is_file(path: str) -> bool needs { std.sys.Fs } {
+    return match ba_core.fs_is_file(path) {
+        .Ok(v) => v,
+        .Err(_e) => false,
+    }
+}
+
+/// Resolve a `CacheFile.filepath` against the document directory (for `//...`
+/// Blender-relative paths) or as an absolute path on disk.
+priv fn resolve_cache_file_path(raw: str, dir: str) -> Option<str> needs { std.sys.Fs } {
+    if raw.is_empty() {
+        return .None
+    }
+    if std.text.starts_with(raw, "//") {
+        let candidate = ba_core.path_join(dir, raw[2u64..raw.len()].clone())
+        if cg_is_file(candidate) {
+            return .Some(move candidate)
+        }
+        return .None
+    }
+    if ba_core.path_is_abs(raw) {
+        if cg_is_file(raw) {
+            return .Some(raw.clone())
+        }
+        return .None
+    }
+    let candidate = ba_core.path_join(dir, raw)
+    if cg_is_file(candidate) {
+        return .Some(move candidate)
+    }
+    return .None
+}
+
+priv fn cg_pad_int(v: i64, width: u64) -> str {
+    let out: str = ""
+    if v < 0i64 {
+        out.push("-")
+        let mag = std.u64.wrapping_neg(v.to_u64())
+        let ww = if width > 0u64 { width - 1u64 } else { 0u64 }
+        std.text.push_u64_pad_start(mut out, mag, ww, std.text.Char(48u32))
+    } else {
+        std.text.push_u64_pad_start(mut out, v.to_u64(), width, std.text.Char(48u32))
+    }
+    return out
+}
+
+/// Substitute an integer frame number into a file-sequence path such as
+/// `sim_####.usd` or `sim_0001.usd`.
+priv fn substitute_sequence_frame(raw: str, frame: i32) -> str {
+    let slash: u64 = 0u64
+    let found_sep = false
+    let bs_i = raw.len()
+    while bs_i > 0u64 {
+        bs_i = bs_i - 1u64
+        let b = raw.byte(bs_i)
+        if b == 47u8 || b == 92u8 {
+            slash = bs_i + 1u64
+            found_sep = true
+            break
+        }
+    }
+    if !found_sep {
+        slash = 0u64
+    }
+    let prefix: str = raw[0u64..slash].clone()
+    let filename: str = raw[slash..raw.len()].clone()
+    let dot_opt: Option<u64> = .None
+    let ds_i = filename.len()
+    while ds_i > 0u64 {
+        ds_i = ds_i - 1u64
+        if filename.byte(ds_i) == 46u8 {
+            dot_opt = .Some(ds_i)
+            break
+        }
+    }
+    let stem: str = ""
+    let ext: str = ""
+    if dot_opt is .Some(dot) {
+        stem = filename[0u64..dot].clone()
+        ext = filename[dot..filename.len()].clone()
+    } else {
+        stem = filename.clone()
+        ext = ""
+    }
+    let hash_opt: Option<u64> = .None
+    let hs_i = stem.len()
+    while hs_i > 0u64 {
+        hs_i = hs_i - 1u64
+        if stem.byte(hs_i) == 35u8 {
+            hash_opt = .Some(hs_i)
+            break
+        }
+    }
+    if hash_opt is .Some(hash_end) {
+        let hash_start: u64 = 0u64
+        let r_i = hash_end + 1u64
+        while r_i > 0u64 {
+            r_i = r_i - 1u64
+            if stem.byte(r_i) != 35u8 {
+                hash_start = r_i + 1u64
+                break
+            }
+        }
+        let width = hash_end - hash_start + 1u64
+        let pad = cg_pad_int(frame.to_i64(), width)
+        let out = std.text.with_capacity(prefix.len() + hash_start + pad.len() + (stem.len() - hash_end - 1u64) + ext.len())
+        out.push(prefix)
+        out.push(stem[0u64..hash_start])
+        out.push(pad)
+        out.push(stem[hash_end + 1u64..stem.len()])
+        out.push(ext)
+        return out
+    }
+    let digit_opt: Option<u64> = .None
+    let de_i = stem.len()
+    while de_i > 0u64 {
+        de_i = de_i - 1u64
+        let b = stem.byte(de_i)
+        if b >= 48u8 && b <= 57u8 {
+            digit_opt = .Some(de_i)
+            break
+        }
+    }
+    if digit_opt is .Some(digit_end) {
+        let digit_start: u64 = 0u64
+        let r_i = digit_end + 1u64
+        while r_i > 0u64 {
+            r_i = r_i - 1u64
+            let b = stem.byte(r_i)
+            if b < 48u8 || b > 57u8 {
+                digit_start = r_i + 1u64
+                break
+            }
+        }
+        let width = digit_end - digit_start + 1u64
+        let pad = cg_pad_int(frame.to_i64(), width)
+        let out = std.text.with_capacity(prefix.len() + digit_start + pad.len() + (stem.len() - digit_end - 1u64) + ext.len())
+        out.push(prefix)
+        out.push(stem[0u64..digit_start])
+        out.push(pad)
+        out.push(stem[digit_end + 1u64..stem.len()])
+        out.push(ext)
+        return out
+    }
+    return raw.clone()
+}
+
+priv fn cg_members(scene_v: ba_blend.Value) -> Option<Set<u64>> {
+    let out = Set.new<u64>()
+    if scene_v.field("master_collection") is .None {
+        if scene_v.field("base") is .None {
+            return .None
+        }
+        for base in scene_v.list("base") {
+            out.insert(base.ptr("object"))
+        }
+    } else {
+        let .Some(master) = scene_v.follow("master_collection") else {
+            return .None
+        }
+        let pending = Vec.new<ba_blend.Value>()
+        pending.push(master)
+        let visited = Set.new<u64>()
+        while pending.len() > 0u64 {
+            let last = pending.len() - 1u64
+            let collection = pending[last]
+            pending.truncate(last)
+            if !visited.insert(collection.old) {
+                continue
+            }
+            if !collection.ty_eq("Collection") {
+                return .None
+            }
+            for link in collection.list("gobject") {
+                out.insert(link.ptr("ob"))
+            }
+            for child in collection.list("children") {
+                let child_old = child.ptr("collection")
+                let .Some(next_collection) = cg_deref(scene_v.file, child.start, child_old) else {
+                    return .None
+                }
+                pending.push(next_collection)
+            }
+        }
+    }
+    if out.contains(0u64) {
+        return .None
+    }
+    return .Some(move out)
+}
+
+priv fn cg_skip_in_stack(kind: str) -> bool {
+    return match kind {
+        "COLLISION" | "PARTICLE_SYSTEM" => true,
+        _ => false,
+    }
+}
+
+/// Stage leading cache deformations alongside saved-frame armature
+/// samples. The document directory is available here, before mesh users
+/// share cages. Never resolve paths relative to the process working directory.
+pub fn stage(
+    file: ba_blend.Blend,
+    dir: str,
+    objects: [ba_blend.Object],
+    frame: f32,
+    mut positions: Map<u64, Vec<[f32; 3]>>,
+    mut cache_meshes: Map<u64, StagedCache>,
+    mut warnings: Vec<str>,
+) needs { std.sys.Fs } {
+    let needed = false
+    for o in objects {
+        for m in o.modifiers {
+            if m.show_render && is_cache_modifier(m.kind) {
+                needed = true
+                break
+            }
+        }
+        if needed {
+            break
+        }
+    }
+    if !needed {
+        return
+    }
+    let has_members = false
+    let member_set = Set.new<u64>()
+    if scene(file) is .Some(sc) {
+        match cg_members(sc) {
+            .Some(ms) => {
+                has_members = true
+                member_set = ms
+            }
+            .None => {}
+        }
+    }
+    let fps = saved_fps(file)
+    let frame_f64 = frame.to_f64()
+    let pool = ArchivePool.new()
+    for object in objects {
+        if has_members && !member_set.contains(object.old) {
+            continue
+        }
+        let mi_opt: Option<u64> = .None
+        let mi_i: u64 = 0u64
+        while mi_i < object.modifiers.len() {
+            let cand = object.modifiers[mi_i]
+            if cand.show_render && cand.kind != "COLLISION" {
+                mi_opt = .Some(mi_i)
+                break
+            }
+            mi_i = mi_i + 1u64
+        }
+        let .Some(mi) = mi_opt else {
+            continue
+        }
+        let mod_kind = object.modifiers[mi].kind.clone()
+        let mod_name = object.modifiers[mi].name.clone()
+        if !is_cache_modifier(mod_kind) {
+            continue
+        }
+        let raw_opt = file.get(object.data)
+        let .Some(raw_any) = raw_opt else {
+            continue
+        }
+        if !raw_any.ty_eq("Mesh") {
+            continue
+        }
+        let raw = raw_any
+        let value_opt = file.get(object.modifiers[mi].old)
+        let .Some(value) = value_opt else {
+            continue
+        }
+        if mod_kind == "MESH_SEQUENCE_CACHE" {
+            match stage_sequence_cache(object, mod_name, value, file, dir, frame_f64, fps, mut pool) {
+                .FullMesh(staged) => {
+                    cache_meshes.insert(object.old, move staged)
+                }
+                .Positions(pts) => {
+                    if cg_points_finite(pts.view_of()) {
+                        positions.insert(object.old, move pts)
+                    }
+                }
+                .Warn(msg) => {
+                    warnings.push(move msg)
+                }
+                .Disabled => {}
+            }
+            continue
+        }
+        let cost = std.num.max(std.num.max(raw.int("verts_num"), raw.int("totvert")), std.num.max(raw.int("corners_num"), raw.int("totloop")))
+        if cost <= 0i64 {
+            continue
+        }
+        let mesh = match file.mesh(object.data) {
+            .Ok(m) => m,
+            .Err(_e) => continue,
+        }
+        let sample: Option<Vec<[f32; 3]>> = if mod_kind == "CLOTH" || mod_kind == "SOFT_BODY" {
+            match point_cache_positions(file, object, mod_kind, value, mesh, dir, frame_f64) {
+                .Some(points) => {
+                    let m4 = ba_core.mat4_from_cols_arr(object.matrix_world)
+                    match ba_core.mat4_try_inverse(m4) {
+                        .Some(inverse) => {
+                            if !ba_core.mat4_is_finite(inverse) {
+                                .None
+                            } else {
+                                let pi: u64 = 0u64
+                                while pi < points.len() {
+                                    let p = points[pi]
+                                    let v = math.Vec3.new(p[0], p[1], p[2])
+                                    let q = math.Mat4.transform_point3(inverse, v)
+                                    points[pi] = [q.x, q.y, q.z]
+                                    pi = pi + 1u64
+                                }
+                                .Some(move points)
+                            }
+                        }
+                        .None => .None,
+                    }
+                }
+                .None => .None,
+            }
+        } else if mod_kind == "MESH_CACHE" {
+            mesh_cache_positions(value, mesh, dir, frame_f64, fps)
+        } else {
+            .None
+        }
+        match sample {
+            .Some(s) => {
+                if s.len() == mesh.positions.len() && cg_points_finite(s.view_of()) {
+                    positions.insert(object.old, move s)
+                } else if mod_kind == "MESH_CACHE" {
+                    let raw_path = c_string(value, "filepath")
+                    warnings.push("Object '${object.name}': MESH_CACHE '${mod_name}' could not load cache file '${raw_path}' — geometry will hold authored mesh")
+                }
+            }
+            .None => {
+                if mod_kind == "MESH_CACHE" {
+                    let raw_path = c_string(value, "filepath")
+                    warnings.push("Object '${object.name}': MESH_CACHE '${mod_name}' could not load cache file '${raw_path}' — geometry will hold authored mesh")
+                }
+            }
+        }
+    }
+}
+
+priv fn point_cache_value(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    kind: str,
+    value: ba_blend.Value,
+) -> Option<ba_blend.Value> from { file, value } {
+    if kind == "CLOTH" {
+        if value.follow("point_cache") is .Some(v) {
+            return .Some(v)
+        }
+        let list = value.list("ptcaches")
+        if list.len() > 0u64 {
+            return .Some(list[0u64])
+        }
+        return .None
+    }
+    if kind == "SOFT_BODY" {
+        let .Some(object_value) = file.get(object.old) else {
+            return .None
+        }
+        let soft_old = object_value.ptr("soft")
+        let .Some(soft) = cg_deref(file, object_value.start, soft_old) else {
+            return .None
+        }
+        let shared_old = soft.ptr("shared")
+        if shared_old != 0u64 {
+            if cg_deref(file, soft.start, shared_old) is .Some(shared) {
+                let pc_old = shared.ptr("pointcache")
+                if pc_old != 0u64 {
+                    if cg_deref(file, shared.start, pc_old) is .Some(cache) {
+                        return .Some(cache)
+                    }
+                }
+                let first_old = shared.ptr("ptcaches.first")
+                if first_old != 0u64 {
+                    return cg_deref(file, shared.start, first_old)
+                }
+            }
+        }
+        let spc_old = soft.ptr("pointcache")
+        if spc_old != 0u64 {
+            if cg_deref(file, soft.start, spc_old) is .Some(cache) {
+                return .Some(cache)
+            }
+        }
+        let sfirst_old = soft.ptr("ptcaches.first")
+        if sfirst_old != 0u64 {
+            return cg_deref(file, soft.start, sfirst_old)
+        }
+        return .None
+    }
+    return .None
+}
+
+priv fn cg_has_slash(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 47u8 || b == 92u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+priv fn cg_bphys_suffix(base: str, frame: i32, index: i64, with_index: bool) -> str {
+    let out = std.text.with_capacity(base.len() + 24u64)
+    out.push(base)
+    out.push("_")
+    out.push(cg_pad_int(frame.to_i64(), 6u64))
+    if with_index {
+        out.push("_")
+        out.push(cg_pad_int(index, 2u64))
+    }
+    out.push(".bphys")
+    return out
+}
+
+pub fn candidate_point_cache_paths(
+    cache_value: ba_blend.Value,
+    object: ba_blend.Object,
+    dir: str,
+    frame: i32,
+) -> Vec<str> needs { std.sys.Fs } {
+    let flag = cache_value.int("flag")
+    let index = cache_value.int("index")
+    let name = c_string(cache_value, "name")
+    let base: str = if name.is_empty() {
+        hex_name(object.name)
+    } else {
+        name.clone()
+    }
+    let external = (flag & PTCACHE_EXTERNAL) != 0i64
+    if cg_has_slash(base) {
+        return Vec.new<str>()
+    }
+    let relative: str = if external {
+        c_string(cache_value, "path")
+    } else {
+        let globs = cache_value.file.ids("GLOB")
+        if globs.len() == 0u64 {
+            return Vec.new<str>()
+        }
+        let glob = globs[0u64]
+        let path_name = glob.string("filepath")
+        let doc_name = if path_name.is_empty() {
+            glob.string("filename")
+        } else {
+            path_name
+        }
+        let base_name: str = doc_name.clone()
+        let k: u64 = doc_name.len()
+        while k > 0u64 {
+            k = k - 1u64
+            let b = doc_name.byte(k)
+            if b == 47u8 || b == 92u8 {
+                base_name = doc_name[k + 1u64..doc_name.len()].clone()
+                break
+            }
+        }
+        if !std.text.ends_with(base_name, ".blend") {
+            return Vec.new<str>()
+        }
+        if base_name.len() < 6u64 {
+            return Vec.new<str>()
+        }
+        let stem = base_name[0u64..base_name.len() - 6u64].clone()
+        if stem.is_empty() {
+            return Vec.new<str>()
+        }
+        let rel = std.text.with_capacity(11u64 + stem.len())
+        rel.push("blendcache_")
+        rel.push(stem)
+        rel
+    }
+    let folder = match resolve_path(relative, dir) {
+        .Some(f) => f,
+        .None => return Vec.new<str>(),
+    }
+    let suffixes = Vec.new<str>()
+    if external && index < 0i64 {
+        suffixes.push(cg_bphys_suffix(base, frame, 0i64, false))
+    } else if index >= 0i64 {
+        suffixes.push(cg_bphys_suffix(base, frame, index, true))
+    } else {
+        suffixes.push(cg_bphys_suffix(base, frame, 0i64, true))
+        suffixes.push(cg_bphys_suffix(base, frame, 0i64, false))
+    }
+    let out = Vec.new<str>()
+    for suffix in suffixes {
+        match resolve_path(suffix, folder) {
+            .Some(p) => out.push(move p),
+            .None => {}
+        }
+    }
+    return out
+}
+
+// BKE_ptcache_blend_write serializes one independently owned float
+// array per field. Dense cloth/soft-body caches use channel 1 (location);
+// sparse particle caches need an index buffer and are not interchangeable.
+priv fn embedded_positions(cache: ba_blend.Value, frame: i32) -> Option<Vec<[f32; 3]>> {
+    let entry_opt: Option<ba_blend.Value> = .None
+    for p in cache.list("mem_cache") {
+        if p.ty_eq("PTCacheMem") && p.int("frame") == frame.to_i64() {
+            entry_opt = .Some(p)
+            break
+        }
+    }
+    let .Some(entry) = entry_opt else {
+        return .None
+    }
+    let totpoint = entry.int("totpoint")
+    if totpoint < 0i64 {
+        return .None
+    }
+    let count = totpoint.to_u64()
+    if count == 0u64 || (entry.int("data_types") & 3i64) != 2i64 {
+        return .None
+    }
+    let .Some(data_field) = entry.field("data") else {
+        return .None
+    }
+    let .Some(second) = data_field.at(1u64) else {
+        return .None
+    }
+    let .Some(bytes) = second.data_bytes("") else {
+        return .None
+    }
+    let expected = match ba_core.checked_mul_u64(count, 12u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if bytes.len() != expected {
+        return .None
+    }
+    let endian = entry.file.header.endian
+    let points = Vec.with_capacity<[f32; 3]>(count)
+    let pi: u64 = 0u64
+    while pi < count {
+        let base = pi * 12u64
+        let x = cg_read_f32_endian(bytes, base, endian)
+        let y = cg_read_f32_endian(bytes, base + 4u64, endian)
+        let z = cg_read_f32_endian(bytes, base + 8u64, endian)
+        if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+            return .None
+        }
+        points.push([x, y, z])
+        pi = pi + 1u64
+    }
+    return .Some(move points)
+}
+
+priv fn cg_read_f32_endian(bytes: [u8], at: u64, endian: ba_blend.Endian) -> f32 {
+    let b0 = bytes[at]
+    let b1 = bytes[at + 1u64]
+    let b2 = bytes[at + 2u64]
+    let b3 = bytes[at + 3u64]
+    return ba_blend.Endian.f32(endian, [b0, b1, b2, b3])
+}
+
+priv fn read_point_cache_frame(
+    cache_value: ba_blend.Value,
+    kind: str,
+    object: ba_blend.Object,
+    dir: str,
+    frame: i32,
+) -> Option<Vec<[f32; 3]>> needs { std.sys.Fs } {
+    let flag = cache_value.int("flag")
+    if (flag & (64i64 | PTCACHE_EXTERNAL)) == 0i64 {
+        return embedded_positions(cache_value, frame)
+    }
+    let cache_kind: ba_blend.PointCacheKind = if kind == "CLOTH" {
+        ba_blend.PointCacheKind.Cloth
+    } else if kind == "SOFT_BODY" {
+        ba_blend.PointCacheKind.SoftBody
+    } else {
+        return .None
+    }
+    for path in candidate_point_cache_paths(cache_value, object, dir, frame) {
+        let .Some(data) = ba_blend.read_file_bounded(path) else {
+            continue
+        }
+        match ba_blend.parse_bphys(data.view_of(), cache_kind) {
+            .Some(positions) => return .Some(move positions),
+            .None => {}
+        }
+    }
+    return .None
+}
+
+priv fn cg_point_cache_at(
+    cache_value: ba_blend.Value,
+    kind: str,
+    object: ba_blend.Object,
+    dir: str,
+    number: i32,
+    verts: u64,
+) -> Option<Vec<[f32; 3]>> needs { std.sys.Fs } {
+    let .Some(positions) = read_point_cache_frame(cache_value, kind, object, dir, number) else {
+        return .None
+    }
+    if positions.len() == verts {
+        return .Some(move positions)
+    }
+    return .None
+}
+
+priv fn cg_i64_to_i32(v: i64) -> Option<i32> {
+    if v < -2147483648i64 || v > 2147483647i64 {
+        return .None
+    }
+    return .Some(v.to_i32())
+}
+
+priv fn point_cache_positions(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    kind: str,
+    value: ba_blend.Value,
+    mesh: ba_blend.Mesh,
+    dir: str,
+    frame: f64,
+) -> Option<Vec<[f32; 3]>> needs { std.sys.Fs } {
+    if !std.f64.is_finite(frame) {
+        return .None
+    }
+    let .Some(cache_value) = point_cache_value(file, object, kind, value) else {
+        return .None
+    }
+    let verts = mesh.positions.len()
+    let start = cache_value.int("startframe")
+    let end = cache_value.int("endframe")
+    let step = std.num.max(cache_value.int("step"), 1i64)
+    if start > end {
+        return .None
+    }
+    let frame = std.f64.clamp(frame, start.to_f64(), end.to_f64())
+    let floored = std.f64.floor(frame).to_i64()
+    let floor = start + ((floored - start) / step) * step
+    let ceil = std.num.min(floor + step, end)
+    let frac = if ceil == floor {
+        0.0f64
+    } else {
+        (frame - floor.to_f64()) / (ceil - floor).to_f64()
+    }
+    let floor_i = match cg_i64_to_i32(floor) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let ceil_i = match cg_i64_to_i32(ceil) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if frac > 0.0001f64 && frac < 1.0f64 - 0.0001f64 {
+        let floor_res = cg_point_cache_at(cache_value, kind, object, dir, floor_i, verts)
+        let ceil_res = cg_point_cache_at(cache_value, kind, object, dir, ceil_i, verts)
+        return match floor_res {
+            .Some(a) => match ceil_res {
+                .Some(b) => {
+                    if a.len() == b.len() {
+                        let w = frac.to_f32()
+                        let inv = 1.0f32 - w
+                        let out = Vec.with_capacity<[f32; 3]>(a.len())
+                        let i: u64 = 0u64
+                        while i < a.len() {
+                            let p = a[i]
+                            let q = b[i]
+                            out.push([
+                                p[0] * inv + q[0] * w,
+                                p[1] * inv + q[1] * w,
+                                p[2] * inv + q[2] * w
+                            ])
+                            i = i + 1u64
+                        }
+                        .Some(move out)
+                    } else {
+                        .Some(move a)
+                    }
+                }
+                .None => .Some(move a),
+            },
+            .None => match ceil_res {
+                .Some(b) => .Some(move b),
+                .None => .None,
+            },
+        }
+    }
+    let chosen = if frac < 0.5f64 { floor_i } else { ceil_i }
+    return cg_point_cache_at(cache_value, kind, object, dir, chosen, verts)
+}
+
+priv fn mesh_cache_positions(
+    value: ba_blend.Value,
+    mesh: ba_blend.Mesh,
+    dir: str,
+    frame: f64,
+    fps: f64,
+) -> Option<Vec<[f32; 3]>> needs { std.sys.Fs } {
+    if !value.ty_eq("MeshCacheModifierData") {
+        return .None
+    }
+    let factor = value.float("factor")
+    if !std.f32.is_finite(factor) || factor <= 0.0f32 {
+        return .None
+    }
+    let raw_path = c_string(value, "filepath")
+    let path = match resolve_path(raw_path, dir) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let format: ba_blend.MeshCacheFormat = match value.int("type") {
+        1i64 => ba_blend.MeshCacheFormat.Mdd,
+        2i64 => ba_blend.MeshCacheFormat.Pc2,
+        _ => return .None,
+    }
+    // Relative deformation integration depends on the authored shape-key mesh
+    // and is not a position overwrite; leave it as pass-through.
+    if value.int("deform_mode") == 1i64 {
+        return .None
+    }
+    let time_mode = value.int("time_mode").to_i32()
+    let play_mode = value.int("play_mode").to_i32()
+    let time: f32 = if play_mode == 0i32 {
+        let base: f64 = if time_mode == 0i32 {
+            frame
+        } else if time_mode == 1i32 {
+            frame / fps
+        } else {
+            frame / fps
+        }
+        (value.float("frame_scale").to_f64() * base - value.float("frame_start").to_f64()).to_f32()
+    } else {
+        if time_mode == 0i32 {
+            value.float("eval_frame")
+        } else if time_mode == 1i32 {
+            value.float("eval_time")
+        } else {
+            value.float("eval_factor")
+        }
+    }
+    let .Some(data) = ba_blend.read_file_bounded(path) else {
+        return .None
+    }
+    let positions_opt = ba_blend.mesh_cache_type_positions(
+        data.view_of(),
+        format,
+        mesh.positions.len(),
+        value.int("interp").to_i32(),
+        time,
+        fps.to_f32(),
+        time_mode,
+    )
+    let .Some(positions) = positions_opt else {
+        return .None
+    }
+    let forward = value.int("forward_axis")
+    let up = value.int("up_axis")
+    let flip = value.int("flip_axis").to_u32()
+    let matrix = if forward == 1i64 && up == 2i64 {
+        Option<[[f32; 3]; 3]>.None
+    } else {
+        ba_blend.axis_conversion(forward, up)
+    }
+    if matrix is .Some(m) {
+        let i: u64 = 0u64
+        while i < positions.len() {
+            let p = positions[i]
+            let x = p[0]
+            let y = p[1]
+            let z = p[2]
+            positions[i] = [
+                m[0u64][0u64] * x + m[0u64][1u64] * y + m[0u64][2u64] * z,
+                m[1u64][0u64] * x + m[1u64][1u64] * y + m[1u64][2u64] * z,
+                m[2u64][0u64] * x + m[2u64][1u64] * y + m[2u64][2u64] * z
+            ]
+            i = i + 1u64
+        }
+    }
+    if flip != 0u32 {
+        let i: u64 = 0u64
+        while i < positions.len() {
+            let p = positions[i]
+            if (flip & 1u32) != 0u32 {
+                p[0] = -p[0]
+            }
+            if (flip & 2u32) != 0u32 {
+                p[1] = -p[1]
+            }
+            if (flip & 4u32) != 0u32 {
+                p[2] = -p[2]
+            }
+            positions[i] = p
+            i = i + 1u64
+        }
+    }
+    let original = mesh.positions
+    let invert = (value.int("flag") & 1i64) != 0i64
+    let defgrp = c_string(value, "defgrp_name")
+    let group_opt: Option<u64> = if defgrp.is_empty() {
+        .None
+    } else {
+        let found: Option<u64> = .None
+        let gi: u64 = 0u64
+        while gi < mesh.vertex_groups.len() {
+            if mesh.vertex_groups[gi] == defgrp {
+                found = .Some(gi)
+                break
+            }
+            gi = gi + 1u64
+        }
+        found
+    }
+    if group_opt is .Some(group) {
+        let global_factor = if invert { -factor } else { factor }
+        let global_offset = if invert { factor } else { 0.0f32 }
+        let i: u64 = 0u64
+        while i < positions.len() {
+            let weight = 0.0f32
+            if i < mesh.weights.len() {
+                let list = mesh.weights[i]
+                let j: u64 = 0u64
+                while j < list.len() {
+                    let pair = list[j]
+                    if pair.0 == group.to_u32() {
+                        weight = pair.1
+                        break
+                    }
+                    j = j + 1u64
+                }
+            }
+            let local = global_offset + weight * global_factor
+            let source = original[i]
+            let target = positions[i]
+            let k: u64 = 0u64
+            while k < 3u64 {
+                target[k] = source[k] + (target[k] - source[k]) * local
+                k = k + 1u64
+            }
+            positions[i] = target
+            i = i + 1u64
+        }
+    } else if factor < 1.0f32 {
+        let i: u64 = 0u64
+        while i < original.len() && i < positions.len() {
+            let source = original[i]
+            let target = positions[i]
+            let k: u64 = 0u64
+            while k < 3u64 {
+                target[k] = source[k] + (target[k] - source[k]) * factor
+                k = k + 1u64
+            }
+            positions[i] = target
+            i = i + 1u64
+        }
+    }
+    return .Some(move positions)
+}
+
+pub enum SeqCacheOutcome {
+    FullMesh(StagedCache),
+    Positions(Vec<[f32; 3]>),
+    Warn(str),
+    Disabled,
+}
+
+priv fn is_usd_extension(path: str) -> bool {
+    let .Some(ext) = ba_core.path_ext(path) else {
+        return false
+    }
+    return std.text.eq_ignore_ascii_case(ext, "usd")
+        || std.text.eq_ignore_ascii_case(ext, "usda")
+        || std.text.eq_ignore_ascii_case(ext, "usdc")
+}
+
+priv fn is_abc_extension(path: str) -> bool {
+    let .Some(ext) = ba_core.path_ext(path) else {
+        return false
+    }
+    return std.text.eq_ignore_ascii_case(ext, "abc")
+}
+
+priv fn cg_points_finite(points: [[f32; 3]]) -> bool {
+    let i: u64 = 0u64
+    while i < points.len() {
+        let p = points[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+priv fn base_mesh_counts(file: ba_blend.Blend, data_old: u64) -> Option<(u64, u64, u64)> {
+    let .Some(raw) = file.get(data_old) else {
+        return .None
+    }
+    if !raw.ty_eq("Mesh") {
+        return .None
+    }
+    let verts = std.num.max(raw.int("verts_num"), raw.int("totvert"))
+    let faces = std.num.max(raw.int("faces_num"), raw.int("totpoly"))
+    let corners = std.num.max(raw.int("corners_num"), raw.int("totloop"))
+    if verts < 0i64 || faces < 0i64 || corners < 0i64 {
+        return .None
+    }
+    return .Some((verts.to_u64(), faces.to_u64(), corners.to_u64()))
+}
+
+/// Evaluate a single object's leading `MESH_SEQUENCE_CACHE` modifier at `frame`
+/// (used by `motion_samples` for shutter sampling and velocity motion blur).
+pub fn stage_sequence_cache_for_object(
+    file: ba_blend.Blend,
+    dir: str,
+    object: ba_blend.Object,
+    frame: f64,
+) -> Option<SeqCacheOutcome> needs { std.sys.Fs } {
+    let mi_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < object.modifiers.len() {
+        let cand = object.modifiers[i]
+        if cand.show_render && !cg_skip_in_stack(cand.kind) {
+            mi_opt = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let .Some(mi) = mi_opt else {
+        return .None
+    }
+    if object.modifiers[mi].kind != "MESH_SEQUENCE_CACHE" {
+        return .None
+    }
+    let .Some(value) = file.get(object.modifiers[mi].old) else {
+        return .None
+    }
+    let fps = saved_fps(file)
+    let pool = ArchivePool.new()
+    return .Some(stage_sequence_cache(object, object.modifiers[mi].name, value, file, dir, frame, fps, mut pool))
+}
+
+priv fn stage_sequence_cache(
+    object: ba_blend.Object,
+    mod_name: str,
+    value: ba_blend.Value,
+    file: ba_blend.Blend,
+    dir: str,
+    frame: f64,
+    fps: f64,
+    mut pool: ArchivePool,
+) -> SeqCacheOutcome needs { std.sys.Fs } {
+    if !value.ty_eq("MeshSeqCacheModifierData") {
+        return .Disabled
+    }
+    let read_flag = value.int("read_flag")
+    let read_vert = (read_flag & MOD_MESHSEQ_READ_VERT) != 0i64
+    if !read_vert {
+        return .Disabled
+    }
+    let read_poly = (read_flag & MOD_MESHSEQ_READ_POLY) != 0i64
+    let read_uv = (read_flag & MOD_MESHSEQ_READ_UV) != 0i64
+    let read_color = (read_flag & MOD_MESHSEQ_READ_COLOR) != 0i64
+    let interpolate = (read_flag & MOD_MESHSEQ_INTERPOLATE_VERTICES) != 0i64
+    let read_attributes = (read_flag & MOD_MESHSEQ_READ_ATTRIBUTES) != 0i64
+
+    let .Some(cache_file) = value.follow("cache_file") else {
+        return .Warn("Object '${object.name}': MESH_SEQUENCE_CACHE '${mod_name}' has no CacheFile assigned — geometry will hold authored mesh")
+    }
+    let raw_filepath = c_string(cache_file, "filepath")
+    if raw_filepath.is_empty() {
+        return .Warn("Object '${object.name}': MESH_SEQUENCE_CACHE '${mod_name}' has an empty CacheFile filepath — geometry will hold authored mesh")
+    }
+    let sequence = cache_file.int("is_sequence") != 0i64
+    let cache_frame = if cache_file.int("override_frame") != 0i64 {
+        cache_file.float("frame").to_f64()
+    } else {
+        frame - cache_file.float("frame_offset").to_f64()
+    }
+    let effective_filepath = if sequence {
+        substitute_sequence_frame(raw_filepath, std.f64.round(cache_frame).to_i32())
+    } else {
+        raw_filepath.clone()
+    }
+    let path_opt: Option<str> = match resolve_cache_file_path(effective_filepath, dir) {
+        .Some(p) => .Some(move p),
+        .None => resolve_cache_file_path(raw_filepath, dir),
+    }
+    let .Some(path) = path_opt else {
+        return .Warn("Object '${object.name}': MESH_SEQUENCE_CACHE '${mod_name}' references missing cache file '${effective_filepath}' — geometry will hold authored mesh")
+    }
+
+    let cf_type = cache_file.int("type")
+    let object_path = c_string(value, "object_path")
+    let velocity_name = c_string(cache_file, "velocity_name")
+    let velocity_unit = if cache_file.field("velocity_unit").is_some() {
+        cache_file.int("velocity_unit")
+    } else {
+        1i64 // SECOND
+    }
+    let velocity_scale = if value.field("velocity_scale").is_some() {
+        value.float("velocity_scale")
+    } else {
+        1.0f32
+    }
+    let velocity_factor = if std.f32.is_finite(velocity_scale) {
+        if velocity_unit == CACHEFILE_VELOCITY_UNIT_FRAME {
+            velocity_scale * fps.to_f32()
+        } else {
+            velocity_scale
+        }
+    } else {
+        0.0f32
+    }
+    let material_names = Vec.with_capacity<str>(object.material_slots.len())
+    let msi: u64 = 0u64
+    while msi < object.material_slots.len() {
+        material_names.push(object.material_slots[msi].name.clone())
+        msi = msi + 1u64
+    }
+
+    // Blender 5.3 applies `CacheFile.scale` to object transforms at import /
+    // TransformCache time, never to `MESH_SEQUENCE_CACHE` local vertex coordinates.
+    let opts = ba_blend.MeshSeqReadOptions {
+        read_vert: read_vert,
+        read_poly: read_poly,
+        read_uv: read_uv,
+        read_color: read_color,
+        read_attributes: read_attributes,
+        interpolate: interpolate,
+        scale: 1.0f32,
+        velocity_name: move velocity_name,
+        velocity_factor: velocity_factor,
+        material_names: move material_names,
+    }
+
+    // USD cache (CACHEFILE_TYPE_USD == 2, or inferred from .usd/.usda/.usdc extension).
+    if cf_type == 2i64 || (cf_type == 0i64 && is_usd_extension(path)) {
+        let idx_res = open_usd_cached(mut pool, path)
+        let idx = match idx_res {
+            .Ok(v) => v,
+            .Err(err) => return .Warn("Object '${object.name}': MESH_SEQUENCE_CACHE '${mod_name}' could not read USD cache '${path}': ${err} — geometry will hold authored mesh"),
+        }
+        let entry = pool.entries[idx]
+        return match entry.archive {
+            .Usd { stage: stage } => {
+                if !read_poly {
+                    if base_mesh_counts(file, object.data) is .Some(counts) {
+                        let base_verts = counts.0
+                        match stage.positions_at(object_path, cache_frame, interpolate, 1.0f32) {
+                            .Some(pts) => {
+                                if pts.len() == base_verts {
+                                    return .Positions(move pts)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                match stage.read_mesh(object_path, cache_frame, opts) {
+                    .Ok(usd_frame) => .FullMesh(StagedCache {
+                        mesh: move usd_frame.mesh,
+                        generic_attributes: move usd_frame.generic_attributes,
+                        velocities: move usd_frame.velocities,
+                        topology_varying: usd_frame.topology_varying,
+                    }),
+                    .Err(err) => .Warn("Object '${object.name}': MESH_SEQUENCE_CACHE '${mod_name}' failed to evaluate USD '${path}': ${err} — geometry will hold authored mesh"),
+                }
+            }
+            .Alembic { .. } => .Warn("Object '${object.name}': MESH_SEQUENCE_CACHE '${mod_name}' failed to evaluate USD '${path}': missing cache entry — geometry will hold authored mesh"),
+        }
+    }
+
+    // Alembic cache (CACHEFILE_TYPE_ALEMBIC == 1, or inferred from .abc extension).
+    if cf_type == 1i64 || (cf_type == 0i64 && is_abc_extension(path)) {
+        if object_path.is_empty() {
+            return .Warn("Object '${object.name}': MESH_SEQUENCE_CACHE '${mod_name}' (Alembic '${path}') has empty object_path — geometry will hold authored mesh")
+        }
+        let time: f64 = if sequence {
+            cache_frame
+        } else if fps > 0.0f64 {
+            cache_frame / fps
+        } else {
+            return .Warn("Object '${object.name}': MESH_SEQUENCE_CACHE '${mod_name}' has invalid scene FPS")
+        }
+        let idx_res = open_alembic_cached(mut pool, path)
+        let idx = match idx_res {
+            .Ok(v) => v,
+            .Err(err) => return .Warn("Object '${object.name}': MESH_SEQUENCE_CACHE '${mod_name}' could not read Alembic '${path}': ${err} — geometry will hold authored mesh"),
+        }
+        let entry = pool.entries[idx]
+        return match entry.archive {
+            .Alembic { bytes: bytes, index: index } => {
+                let data = bytes.view_of()
+                // Fixed-topology fast path: skip rebuilding edges, faces, and attributes
+                // when only vertex positions are requested, or when the archive has
+                // constant topology matching the authored mesh and no extra/varying layers.
+                if base_mesh_counts(file, object.data) is .Some(counts) {
+                    let base_verts = counts.0
+                    let base_faces = counts.1
+                    let base_corners = counts.2
+                    let can_fast_path = false
+                    if !read_poly {
+                        can_fast_path = true
+                    } else if index.fixed_topology_info(data, object_path) is .Some(info) {
+                        if !info.has_varying_extra_layers
+                            && !info.has_velocities
+                            && !info.has_extra_layers
+                            && info.face_count == base_faces
+                            && info.corner_count == base_corners
+                        {
+                            can_fast_path = true
+                        }
+                    }
+                    if can_fast_path {
+                        match index.positions_at(data, object_path, time, interpolate) {
+                            .Some(positions) => {
+                                if positions.len() == base_verts {
+                                    return .Positions(move positions)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                match index.read_mesh(data, object_path, time, opts) {
+                    .Ok(abc_frame) => .FullMesh(StagedCache {
+                        mesh: move abc_frame.mesh,
+                        generic_attributes: move abc_frame.generic_attributes,
+                        velocities: move abc_frame.velocities,
+                        topology_varying: abc_frame.topology_varying,
+                    }),
+                    .Err(err) => .Warn("Object '${object.name}': MESH_SEQUENCE_CACHE '${mod_name}' failed to evaluate Alembic '${path}': ${err} — geometry will hold authored mesh"),
+                }
+            }
+            .Usd { .. } => .Warn("Object '${object.name}': MESH_SEQUENCE_CACHE '${mod_name}' failed to evaluate Alembic '${path}': missing cache entry — geometry will hold authored mesh"),
+        }
+    }
+
+    return .Warn("Object '${object.name}': MESH_SEQUENCE_CACHE '${mod_name}' uses unsupported cache format '${path}' — geometry will hold authored mesh")
+}

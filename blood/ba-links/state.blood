@@ -1,0 +1,2080 @@
+namespace ba_links
+
+// Internal solver state, validation, deterministic island partitioning, and
+// frame/pose bookkeeping for the pure-Blood ba_links solver.
+
+@derive(Copy)
+pub struct Edge {
+    pub a: u64
+    pub b: u64
+    pub rest: f64
+    pub k: f64
+}
+
+@derive(Copy)
+pub struct BendStencil {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub l0: f64
+    pub l1: f64
+    pub bend: f64
+    pub bend_flat: f64
+}
+
+@derive(Copy)
+pub struct JointData {
+    pub desc: LinksJoint
+    pub ref_a: math.DVec3
+    pub ref_b: math.DVec3
+    pub q_rel0: math.DQuat
+    pub axis_a: math.DVec3
+    pub axis_b: math.DVec3
+    pub node_tangent_nb: Option<(u64, f64)>
+}
+
+pub struct BodyState {
+    pub com_pos: math.DVec3
+    pub rot: math.DQuat
+    pub vel: math.DVec3
+    pub omega: math.DVec3
+    pub local_com: math.DVec3
+    pub mass: f64
+    pub inertia_local: math.DMat3
+    pub kinematic: bool
+    pub desc: LinksBody
+}
+
+pub fn BodyState.origin(b: BodyState) -> math.DVec3 {
+    math.DVec3.sub(b.com_pos, math.DQuat.mul_vec3(b.rot, b.local_com))
+}
+
+pub fn BodyState.set_pose(mut b: BodyState, origin: math.DVec3, rot: math.DQuat) {
+    b.rot = rot
+    b.com_pos = math.DVec3.add(origin, math.DQuat.mul_vec3(rot, b.local_com))
+    b.vel = math.DVec3.ZERO
+    b.omega = math.DVec3.ZERO
+}
+
+pub fn BodyState.world_inertia(b: BodyState, q: math.DQuat) -> math.DMat3 {
+    let r = math.DMat3.from_quat(q)
+    math.DMat3.mul(math.DMat3.mul(r, b.inertia_local), math.DMat3.transpose(r))
+}
+
+@derive(Copy)
+pub struct NodeMeta {
+    pub rod: u64
+    pub mass: f64
+    pub length: f64
+}
+
+@derive(Copy)
+pub struct ActiveNodeContact {
+    pub local_node: u64
+    pub contact: Contact
+}
+
+@derive(Copy)
+pub struct ActiveBodyContact {
+    pub local_body: u64
+    pub pt_slot: u64
+    pub local_r: math.DVec3
+    pub contact: Contact
+}
+
+@derive(Copy)
+pub struct ActivePairContact {
+    pub slot: u64
+    pub local_a: u64
+    pub local_b: u64
+    pub global_a: u64
+    pub global_b: u64
+    pub ra: math.DVec3
+    pub rb: math.DVec3
+    pub normal: math.DVec3
+    pub clearance: f64
+    pub mu_s: f64
+    pub mu_k: f64
+    pub lambda_n: f64
+    pub stiffness: f64
+    pub hess_a: f64
+    pub hess_b: f64
+}
+
+pub struct Island {
+    pub nodes: Vec<u64>
+    pub bodies: Vec<u64>
+    pub rods: Vec<u64>
+    pub edges: Vec<(u64, u64, f64, f64)>
+    pub bends: Vec<(u64, u64, u64, f64, f64, f64, f64)>
+    pub joints: Vec<u64>
+    pub node_dof: Vec<u64>
+    pub body_dof: Vec<u64>
+    pub total_dofs: u64
+    pub bw: u64
+    pub max_stretch_k: f64
+    pub total_mass: f64
+    pub min_mass: f64
+    pub mat: BandMatrix
+    pub rhs: Vec<f64>
+    pub grad: Vec<f64>
+    pub x: Vec<math.DVec3>
+    pub x_prev: Vec<math.DVec3>
+    pub x_try: Vec<math.DVec3>
+    pub v: Vec<math.DVec3>
+    pub q_node: Vec<math.DQuat>
+    pub bx: Vec<math.DVec3>
+    pub bx_prev: Vec<math.DVec3>
+    pub bx_try: Vec<math.DVec3>
+    pub bq: Vec<math.DQuat>
+    pub bq_prev: Vec<math.DQuat>
+    pub bq_try: Vec<math.DQuat>
+    pub bdtheta: Vec<math.DVec3>
+    pub bdtheta_try: Vec<math.DVec3>
+    pub bv: Vec<math.DVec3>
+    pub bw_ang: Vec<math.DVec3>
+    pub node_contacts: Vec<ActiveNodeContact>
+    pub body_contacts: Vec<ActiveBodyContact>
+    pub pairs: Vec<u64>
+    pub pair_contacts: Vec<ActivePairContact>
+    pub pair_lambda: Vec<f64>
+    pub scratch_hits: Vec<ClosestHit>
+    pub scratch_contacts: Vec<Contact>
+    pub node_hints: Vec<u32>
+    pub node_out: Vec<math.DVec3>
+    pub node_safe: Vec<f64>
+    pub node_lambda: Vec<f64>
+    pub body_pt_offsets: Vec<u64>
+    pub body_hints: Vec<u32>
+    pub body_out: Vec<math.DVec3>
+    pub body_safe: Vec<f64>
+    pub body_lambda: Vec<f64>
+    pub joint_prev_c: Vec<math.DVec3>
+}
+
+@derive(Copy)
+pub struct IslandStats {
+    pub solves: u32
+    pub contacts: u32
+    pub max_stretch: f64
+    pub max_pen: f64
+    pub max_speed: f64
+    pub max_disp: f64
+}
+
+pub fn IslandStats.default() -> IslandStats {
+    IslandStats {
+        solves: 0u32,
+        contacts: 0u32,
+        max_stretch: 0.0,
+        max_pen: 0.0,
+        max_speed: 0.0,
+        max_disp: 0.0,
+    }
+}
+
+pub struct Links {
+    pub node_count: u64
+    pub rods: Vec<LinksRod>
+    pub node_meta: Vec<NodeMeta>
+    pub node_pos: Vec<math.DVec3>
+    pub node_vel: Vec<math.DVec3>
+    pub node_quat: Vec<math.DQuat>
+    pub bodies: Vec<BodyState>
+    pub body_points: Vec<[f32; 3]>
+    pub joints: Vec<JointData>
+    pub pairs: Vec<LinksPair>
+    pub node_owner: Vec<u64>
+    pub all_edges: Vec<Edge>
+    pub rod_edge_ranges: Vec<(u64, u64)>
+    pub all_bends: Vec<BendStencil>
+    pub rod_bend_ranges: Vec<(u64, u64)>
+    pub colliders: Vec<LinksCollider>
+    pub bvhs: Vec<ColliderBvh>
+    pub triangles: Vec<[u32; 3]>
+    pub required_verts: u64
+    pub prev_verts: Vec<[f32; 3]>
+    pub prev_targets: Vec<[f32; 12]>
+    pub has_prev_frame: bool
+    pub islands: Vec<Island>
+    pub node_to_local: Vec<u64>
+    pub body_to_local: Vec<u64>
+}
+
+priv fn ls_f32x2_finite(v: [f32; 2]) -> bool {
+    std.f32.is_finite(v[0]) && std.f32.is_finite(v[1])
+}
+
+priv fn ls_f32x2_nonneg(v: [f32; 2]) -> bool {
+    ls_f32x2_finite(v) && v[0] >= 0.0f32 && v[1] >= 0.0f32
+}
+
+priv fn ls_f32x3_finite(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2])
+}
+
+priv fn ls_f32x6_finite(v: [f32; 6]) -> bool {
+    std.f32.is_finite(v[0])
+        && std.f32.is_finite(v[1])
+        && std.f32.is_finite(v[2])
+        && std.f32.is_finite(v[3])
+        && std.f32.is_finite(v[4])
+        && std.f32.is_finite(v[5])
+}
+
+priv fn ls_inertia_all_zero(v: [f32; 6]) -> bool {
+    v[0] == 0.0f32
+        && v[1] == 0.0f32
+        && v[2] == 0.0f32
+        && v[3] == 0.0f32
+        && v[4] == 0.0f32
+        && v[5] == 0.0f32
+}
+
+priv fn ls_normalize_or(v: math.DVec3, fallback: math.DVec3) -> math.DVec3 {
+    match math.DVec3.try_normalize(v) {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+priv fn ls_find_node_tangent_nb(
+    ni: u64,
+    rods: [LinksRod],
+    node_owner: [u64],
+    node_pos: [math.DVec3],
+) -> Option<(u64, f64)> {
+    let oi = node_owner[ni]
+    let r = rods[oi]
+    let first = r.first.to_u64()
+    let count = r.count.to_u64()
+    let nb = if ni == first {
+        first + 1u64
+    } else if ni + 1u64 == first + count {
+        ni - 1u64
+    } else {
+        return .None
+    }
+    let dist = math.DVec3.length(math.DVec3.sub(node_pos[nb], node_pos[ni]))
+    .Some((nb, dist))
+}
+
+priv fn compute_initial_frames(pos: [math.DVec3], rods: [LinksRod]) -> Vec<math.DQuat> {
+    let out = Vec.filled<math.DQuat>(pos.len(), math.DQuat.IDENTITY)
+    let ri = 0u64
+    while ri < rods.len() {
+        let r = rods[ri]
+        let first = r.first.to_u64()
+        let count = r.count.to_u64()
+        let closed = r.closed != 0u32
+        if count == 0u64
+            || first >= pos.len()
+            || count > pos.len() - first
+            || (!closed && count < 2u64)
+        {
+            ri += 1u64
+            continue
+        }
+        let mut_prev_t = ls_rod_tangent(pos, first, count, closed, 0u64)
+        let mut_prev_n = lt_any_perp(mut_prev_t)
+        let k = 0u64
+        while k < count {
+            let t = ls_rod_tangent(pos, first, count, closed, k)
+            let rot = lt_q_from_rotation_arc(mut_prev_t, t)
+            let raw_n = math.DQuat.mul_vec3(rot, mut_prev_n)
+            let rej = math.DVec3.sub(raw_n, math.DVec3.scale(t, math.DVec3.dot(raw_n, t)))
+            let n = match math.DVec3.try_normalize(rej) {
+                .Some(u) => u,
+                .None => lt_any_perp(t),
+            }
+            let x = math.DVec3.normalize_or_zero(math.DVec3.cross(n, t))
+            let mat = math.DMat3.from_cols(x, n, t)
+            out[first + k] = math.DQuat.normalize_or_identity(math.DQuat.from_mat3(mat))
+            mut_prev_t = t
+            mut_prev_n = n
+            k += 1u64
+        }
+        ri += 1u64
+    }
+    out
+}
+
+priv fn ls_rod_tangent(
+    pos: [math.DVec3],
+    first: u64,
+    count: u64,
+    closed: bool,
+    k: u64,
+) -> math.DVec3 {
+    if count == 0u64 {
+        return math.DVec3.Z
+    }
+    let ia = 0u64
+    let ib = 0u64
+    if closed {
+        ia = (k + count - 1u64) % count
+        ib = (k + 1u64) % count
+    } else if k == 0u64 {
+        ia = 0u64
+        ib = 1u64
+    } else if k + 1u64 == count {
+        ia = count - 2u64
+        ib = count - 1u64
+    } else {
+        ia = k - 1u64
+        ib = k + 1u64
+    }
+    let d = math.DVec3.sub(pos[first + ib], pos[first + ia])
+    match math.DVec3.try_normalize(d) {
+        .Some(u) => u,
+        .None => math.DVec3.Z,
+    }
+}
+
+priv fn ls_island_tangent(
+    x: [math.DVec3],
+    node_to_local: [u64],
+    first: u64,
+    count: u64,
+    closed: bool,
+    k: u64,
+) -> math.DVec3 {
+    let ia = 0u64
+    let ib = 0u64
+    if closed {
+        ia = (k + count - 1u64) % count
+        ib = (k + 1u64) % count
+    } else if k == 0u64 {
+        ia = 0u64
+        ib = 1u64
+    } else if k + 1u64 == count {
+        ia = count - 2u64
+        ib = count - 1u64
+    } else {
+        ia = k - 1u64
+        ib = k + 1u64
+    }
+    let la = node_to_local[first + ia]
+    let lb = node_to_local[first + ib]
+    let d = math.DVec3.sub(x[lb], x[la])
+    match math.DVec3.try_normalize(d) {
+        .Some(u) => u,
+        .None => math.DVec3.Z,
+    }
+}
+
+priv fn ls_uf_find(mut p: [u64], x_in: u64) -> u64 {
+    let x = x_in
+    loop {
+        let px = p[x]
+        if px == x {
+            return x
+        }
+        let ppx = p[px]
+        p[x] = ppx
+        x = ppx
+    }
+}
+
+priv fn ls_uf_union(mut p: [u64], a: u64, b: u64) {
+    let ra = ls_uf_find(mut p, a)
+    let rb = ls_uf_find(mut p, b)
+    if ra != rb {
+        if ra < rb {
+            p[rb] = ra
+        } else {
+            p[ra] = rb
+        }
+    }
+}
+
+priv fn ls_rcm_link(mut adj: Vec<Vec<u64>>, a: u64, b: u64) {
+    if a != b {
+        adj[a].push(b)
+        adj[b].push(a)
+    }
+}
+
+priv fn ls_rcm_deg_cmp(deg: Vec<u64>, a: u64, b: u64) -> std.Ordering {
+    let da = deg[a]
+    let db = deg[b]
+    if da < db {
+        .Less
+    } else if da > db {
+        .Greater
+    } else if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn ls_joint_local_entity(
+    kind: u32,
+    idx: u32,
+    node_to_local: [u64],
+    body_to_local: [u64],
+    bodies: [BodyState],
+    nn: u64,
+) -> Option<u64> {
+    if kind == LINK_NODE {
+        .Some(node_to_local[idx.to_u64()])
+    } else if kind == LINK_BODY && !bodies[idx.to_u64()].kinematic {
+        .Some(nn + body_to_local[idx.to_u64()])
+    } else {
+        .None
+    }
+}
+
+priv fn ls_rcm_order(
+    nn: u64,
+    nbd: u64,
+    edges: [(u64, u64, f64, f64)],
+    bends: [(u64, u64, u64, f64, f64, f64, f64)],
+    i_joints: [u64],
+    joints: [JointData],
+    node_to_local: [u64],
+    body_to_local: [u64],
+    bodies: [BodyState],
+) -> Vec<u64> {
+    let n = nn + nbd
+    let adj = Vec.with_capacity<Vec<u64>>(n)
+    let ai = 0u64
+    while ai < n {
+        adj.push(Vec.new<u64>())
+        ai += 1u64
+    }
+    let ei = 0u64
+    while ei < edges.len() {
+        let e = edges[ei]
+        ls_rcm_link(mut adj, e.0, e.1)
+        ei += 1u64
+    }
+    let bi = 0u64
+    while bi < bends.len() {
+        let b = bends[bi]
+        ls_rcm_link(mut adj, b.0, b.1)
+        ls_rcm_link(mut adj, b.1, b.2)
+        ls_rcm_link(mut adj, b.0, b.2)
+        bi += 1u64
+    }
+    let ji = 0u64
+    while ji < i_joints.len() {
+        let j = joints[i_joints[ji]].desc
+        let ea = ls_joint_local_entity(j.a_kind, j.a, node_to_local, body_to_local, bodies, nn)
+        let eb = ls_joint_local_entity(j.b_kind, j.b, node_to_local, body_to_local, bodies, nn)
+        match ea {
+            .Some(a) => match eb {
+                .Some(b) => ls_rcm_link(mut adj, a, b),
+                .None => {}
+            },
+            .None => {}
+        }
+        ji += 1u64
+    }
+    let si = 0u64
+    while si < n {
+        adj[si].sort_unstable()
+        adj[si].dedup()
+        si += 1u64
+    }
+    let deg = Vec.with_capacity<u64>(n)
+    let di = 0u64
+    while di < n {
+        deg.push(adj[di].len())
+        di += 1u64
+    }
+    let oi = 0u64
+    while oi < n {
+        adj[oi].sort_unstable_by { a, b => ls_rcm_deg_cmp(deg, a, b) }
+        oi += 1u64
+    }
+    let visited = Vec.filled<bool>(n, false)
+    let order = Vec.with_capacity<u64>(n)
+    let queue = std.VecDeque.new<u64>()
+    while order.len() < n {
+        let start = 0u64
+        let have = false
+        let pi = 0u64
+        while pi < n {
+            if !visited[pi] {
+                if !have || deg[pi] < deg[start] || (deg[pi] == deg[start] && pi < start) {
+                    start = pi
+                    have = true
+                }
+            }
+            pi += 1u64
+        }
+        if !have {
+            break
+        }
+        visited[start] = true
+        queue.push_back(start)
+        while queue.pop_front() is .Some(u) {
+            order.push(u)
+            let vi = 0u64
+            while vi < adj[u].len() {
+                let v = adj[u][vi]
+                if !visited[v] {
+                    visited[v] = true
+                    queue.push_back(v)
+                }
+                vi += 1u64
+            }
+        }
+    }
+    order.reverse()
+    order
+}
+
+priv fn ls_ep_entity(
+    kind: u32,
+    idx: u32,
+    node_owner: [u64],
+    bodies: [BodyState],
+    nr: u64,
+) -> Option<u64> {
+    if kind == LINK_NODE {
+        .Some(node_owner[idx.to_u64()])
+    } else if kind == LINK_BODY && !bodies[idx.to_u64()].kinematic {
+        .Some(nr + idx.to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn ls_body_entity(bi: u32, bodies: [BodyState], nr: u64) -> Option<u64> {
+    let i = bi.to_u64()
+    if bodies[i].kinematic {
+        .None
+    } else {
+        .Some(nr + i)
+    }
+}
+
+priv fn ls_dof_span(a: u64, sa: u64, b: u64, sb: u64) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hai = a + sa - 1u64
+    let hbi = b + sb - 1u64
+    let hi = if hai > hbi { hai } else { hbi }
+    hi - lo
+}
+
+priv fn ls_joint_dof_ep(
+    kind: u32,
+    idx: u32,
+    node_dof: [u64],
+    body_dof: [u64],
+    node_to_local: [u64],
+    body_to_local: [u64],
+    bodies: [BodyState],
+) -> Option<(u64, u64)> {
+    if kind == LINK_NODE {
+        .Some((node_dof[node_to_local[idx.to_u64()]], 3u64))
+    } else if kind == LINK_BODY && !bodies[idx.to_u64()].kinematic {
+        .Some((body_dof[body_to_local[idx.to_u64()]], 6u64))
+    } else {
+        .None
+    }
+}
+
+priv fn ls_slice_rods(src: [LinksRod]) -> Vec<LinksRod> {
+    let out = Vec.with_capacity<LinksRod>(src.len())
+    let i = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn ls_slice_colliders(src: [LinksCollider]) -> Vec<LinksCollider> {
+    let out = Vec.with_capacity<LinksCollider>(src.len())
+    let i = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn ls_copy_f32x3_slice(src: [[f32; 3]]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(src.len())
+    let i = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn ls_copy_tri_slice(src: [[u32; 3]]) -> Vec<[u32; 3]> {
+    let out = Vec.with_capacity<[u32; 3]>(src.len())
+    let i = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn ls_check_slot_alloc(count: u64, bytes_each: u64) -> () fails { LinksError } {
+    let bytes = count.checked_mul(bytes_each) ?? fail LinksError.Invalid("contact cache allocation overflow")
+    if bytes > std.i64.MAX.to_u64() {
+        fail LinksError.Invalid("contact cache allocation size is not representable")
+    }
+}
+
+priv fn ls_build_islands(
+    rods: [LinksRod],
+    node_owner: [u64],
+    node_meta: [NodeMeta],
+    node_pos: [math.DVec3],
+    node_quat: [math.DQuat],
+    all_edges: [Edge],
+    rod_edge_ranges: [(u64, u64)],
+    all_bends: [BendStencil],
+    rod_bend_ranges: [(u64, u64)],
+    bodies: [BodyState],
+    joints: [JointData],
+    pairs: [LinksPair],
+    num_colliders: u64,
+) -> (Vec<Island>, Vec<u64>, Vec<u64>) fails { LinksError } {
+    let nr = rods.len()
+    let nb = bodies.len()
+    let total = nr + nb
+    let parent = Vec.with_capacity<u64>(total)
+    let pi0 = 0u64
+    while pi0 < total {
+        parent.push(pi0)
+        pi0 += 1u64
+    }
+    let ji = 0u64
+    while ji < joints.len() {
+        let jd = joints[ji]
+        let ea = ls_ep_entity(jd.desc.a_kind, jd.desc.a, node_owner, bodies, nr)
+        let eb = ls_ep_entity(jd.desc.b_kind, jd.desc.b, node_owner, bodies, nr)
+        match ea {
+            .Some(a) => match eb {
+                .Some(b) => ls_uf_union(mut parent, a, b),
+                .None => {}
+            },
+            .None => {}
+        }
+        ji += 1u64
+    }
+    let pi = 0u64
+    while pi < pairs.len() {
+        let p = pairs[pi]
+        let ea = ls_body_entity(p.a, bodies, nr)
+        let eb = ls_body_entity(p.b, bodies, nr)
+        match ea {
+            .Some(a) => match eb {
+                .Some(b) => ls_uf_union(mut parent, a, b),
+                .None => {}
+            },
+            .None => {}
+        }
+        pi += 1u64
+    }
+
+    let comp_id = Vec.filled<u64>(total, std.u64.MAX)
+    let comp_rods = Vec.new<Vec<u64>>()
+    let comp_bodies = Vec.new<Vec<u64>>()
+    let comp_joints = Vec.new<Vec<u64>>()
+    let comp_pairs = Vec.new<Vec<u64>>()
+    let ri = 0u64
+    while ri < nr {
+        let r = ls_uf_find(mut parent, ri)
+        if comp_id[r] == std.u64.MAX {
+            comp_id[r] = comp_rods.len()
+            comp_rods.push(Vec.new<u64>())
+            comp_bodies.push(Vec.new<u64>())
+            comp_joints.push(Vec.new<u64>())
+            comp_pairs.push(Vec.new<u64>())
+        }
+        let ci = comp_id[r]
+        comp_rods[ci].push(ri)
+        ri += 1u64
+    }
+    let bi = 0u64
+    while bi < nb {
+        if !bodies[bi].kinematic {
+            let r = ls_uf_find(mut parent, nr + bi)
+            if comp_id[r] == std.u64.MAX {
+                comp_id[r] = comp_rods.len()
+                comp_rods.push(Vec.new<u64>())
+                comp_bodies.push(Vec.new<u64>())
+                comp_joints.push(Vec.new<u64>())
+                comp_pairs.push(Vec.new<u64>())
+            }
+            let ci = comp_id[r]
+            comp_bodies[ci].push(bi)
+        }
+        bi += 1u64
+    }
+    let jj = 0u64
+    while jj < joints.len() {
+        let jd = joints[jj]
+        let ea = ls_ep_entity(jd.desc.a_kind, jd.desc.a, node_owner, bodies, nr)
+        let eb = ls_ep_entity(jd.desc.b_kind, jd.desc.b, node_owner, bodies, nr)
+        let ent_opt = match ea {
+            .Some(_) => ea,
+            .None => eb,
+        }
+        match ent_opt {
+            .Some(ent) => {
+                let r = ls_uf_find(mut parent, ent)
+                let ci = comp_id[r]
+                if ci != std.u64.MAX {
+                    comp_joints[ci].push(jj)
+                }
+            }
+            .None => {}
+        }
+        jj += 1u64
+    }
+    let pp = 0u64
+    while pp < pairs.len() {
+        let p = pairs[pp]
+        let ea = ls_body_entity(p.a, bodies, nr)
+        let eb = ls_body_entity(p.b, bodies, nr)
+        let ent_opt = match ea {
+            .Some(_) => ea,
+            .None => eb,
+        }
+        match ent_opt {
+            .Some(ent) => {
+                let r = ls_uf_find(mut parent, ent)
+                let ci = comp_id[r]
+                if ci != std.u64.MAX {
+                    comp_pairs[ci].push(pp)
+                }
+            }
+            .None => {}
+        }
+        pp += 1u64
+    }
+
+    let node_to_local = Vec.filled<u64>(node_pos.len(), std.u64.MAX)
+    let body_to_local = Vec.filled<u64>(nb, std.u64.MAX)
+    let islands = Vec.with_capacity<Island>(comp_rods.len())
+    let ci = 0u64
+    while ci < comp_rods.len() {
+        let i_rods = comp_rods[ci].slice(0u64, comp_rods[ci].len())
+        let i_bodies = comp_bodies[ci].slice(0u64, comp_bodies[ci].len())
+        let i_joints = comp_joints[ci].slice(0u64, comp_joints[ci].len())
+        let i_pairs = comp_pairs[ci].slice(0u64, comp_pairs[ci].len())
+        let npairs = i_pairs.len()
+
+        let i_nodes = Vec.new<u64>()
+        let any_node_collide = false
+        let rix = 0u64
+        while rix < i_rods.len() {
+            let rii = i_rods[rix]
+            if rods[rii].collide != 0u32 {
+                any_node_collide = true
+            }
+            let first = rods[rii].first.to_u64()
+            let count = rods[rii].count.to_u64()
+            let kk = 0u64
+            while kk < count {
+                let gi = first + kk
+                node_to_local[gi] = i_nodes.len()
+                i_nodes.push(gi)
+                kk += 1u64
+            }
+            rix += 1u64
+        }
+        let bl = 0u64
+        while bl < i_bodies.len() {
+            body_to_local[i_bodies[bl]] = bl
+            bl += 1u64
+        }
+
+        let edges = Vec.new<(u64, u64, f64, f64)>()
+        let bends = Vec.new<(u64, u64, u64, f64, f64, f64, f64)>()
+        let max_stretch_k = 0.0f64
+        let re = 0u64
+        while re < i_rods.len() {
+            let rii = i_rods[re]
+            let er = rod_edge_ranges[rii]
+            let ei = er.0
+            while ei < er.1 {
+                let e = all_edges[ei]
+                edges.push((node_to_local[e.a], node_to_local[e.b], e.rest, e.k))
+                if e.k > max_stretch_k {
+                    max_stretch_k = e.k
+                }
+                ei += 1u64
+            }
+            let br = rod_bend_ranges[rii]
+            let bi2 = br.0
+            while bi2 < br.1 {
+                let b = all_bends[bi2]
+                bends.push((
+                    node_to_local[b.a],
+                    node_to_local[b.b],
+                    node_to_local[b.c],
+                    b.l0,
+                    b.l1,
+                    b.bend,
+                    b.bend_flat,
+                ))
+                bi2 += 1u64
+            }
+            re += 1u64
+        }
+
+        let nn = i_nodes.len()
+        let nbd = i_bodies.len()
+        let node_dof = Vec.filled<u64>(nn, 0u64)
+        let body_dof = Vec.filled<u64>(nbd, 0u64)
+
+        let block_order = if i_rods.len() == 1u64 && nbd <= 1u64 {
+            let r = rods[i_rods[0u64]]
+            let closed = r.closed != 0u32
+            let attached = Vec.new<u64>()
+            if nbd == 1u64 {
+                let gb = i_bodies[0u64]
+                let aj = 0u64
+                while aj < i_joints.len() {
+                    let j = joints[i_joints[aj]].desc
+                    if j.a_kind == LINK_BODY
+                        && j.a.to_u64() == gb
+                        && j.b_kind == LINK_NODE
+                    {
+                        attached.push(node_to_local[j.b.to_u64()])
+                    } else if j.b_kind == LINK_BODY
+                        && j.b.to_u64() == gb
+                        && j.a_kind == LINK_NODE
+                    {
+                        attached.push(node_to_local[j.a.to_u64()])
+                    }
+                    aj += 1u64
+                }
+                attached.sort_unstable()
+                attached.dedup()
+            }
+            let two_ends_on_body = !closed
+                && attached.len() >= 2u64
+                && attached.contains(0u64)
+                && attached.contains(nn - 1u64)
+            let order = Vec.with_capacity<u64>(nn + nbd)
+            if closed {
+                let shift = if attached.len() > 0u64 { attached[0u64] } else { 0u64 }
+                if nbd == 1u64 {
+                    order.push(nn)
+                }
+                let lo = 0u64
+                let hi = nn - 1u64
+                while lo <= hi {
+                    order.push((lo + shift) % nn)
+                    if lo < hi {
+                        order.push((hi + shift) % nn)
+                    }
+                    lo += 1u64
+                    if hi == 0u64 {
+                        break
+                    }
+                    hi -= 1u64
+                }
+            } else if two_ends_on_body {
+                order.push(nn)
+                let lo = 0u64
+                let hi = nn - 1u64
+                while lo <= hi {
+                    order.push(lo)
+                    if lo < hi {
+                        order.push(hi)
+                    }
+                    lo += 1u64
+                    if hi == 0u64 {
+                        break
+                    }
+                    hi -= 1u64
+                }
+            } else {
+                let has_ins = attached.len() > 0u64
+                let insert_at = if has_ins { attached[0u64] } else { 0u64 }
+                if nbd == 1u64 && has_ins && insert_at == 0u64 {
+                    order.push(nn)
+                }
+                let k = 0u64
+                while k < nn {
+                    order.push(k)
+                    if nbd == 1u64 && has_ins && insert_at == k && k != 0u64 {
+                        order.push(nn)
+                    }
+                    k += 1u64
+                }
+                if nbd == 1u64 && !has_ins {
+                    order.push(nn)
+                }
+            }
+            order
+        } else {
+            ls_rcm_order(
+                nn,
+                nbd,
+                edges,
+                bends,
+                i_joints,
+                joints,
+                node_to_local,
+                body_to_local,
+                bodies,
+            )
+        }
+
+        let cursor = 0u64
+        let boi = 0u64
+        while boi < block_order.len() {
+            let blk = block_order[boi]
+            if blk < nn {
+                node_dof[blk] = cursor
+                cursor += 3u64
+            } else {
+                body_dof[blk - nn] = cursor
+                cursor += 6u64
+            }
+            boi += 1u64
+        }
+        let total_dofs = cursor
+
+        let bw = if nbd > 0u64 { 5u64 } else { 2u64 }
+        let ei2 = 0u64
+        while ei2 < edges.len() {
+            let e = edges[ei2]
+            let sp = ls_dof_span(node_dof[e.0], 3u64, node_dof[e.1], 3u64)
+            if sp > bw {
+                bw = sp
+            }
+            ei2 += 1u64
+        }
+        let bi3 = 0u64
+        while bi3 < bends.len() {
+            let b = bends[bi3]
+            let s1 = ls_dof_span(node_dof[b.0], 3u64, node_dof[b.1], 3u64)
+            let s2 = ls_dof_span(node_dof[b.1], 3u64, node_dof[b.2], 3u64)
+            let s3 = ls_dof_span(node_dof[b.0], 3u64, node_dof[b.2], 3u64)
+            if s1 > bw {
+                bw = s1
+            }
+            if s2 > bw {
+                bw = s2
+            }
+            if s3 > bw {
+                bw = s3
+            }
+            bi3 += 1u64
+        }
+        let jj2 = 0u64
+        while jj2 < i_joints.len() {
+            let j = joints[i_joints[jj2]].desc
+            let ea = ls_joint_dof_ep(
+                j.a_kind,
+                j.a,
+                node_dof,
+                body_dof,
+                node_to_local,
+                body_to_local,
+                bodies,
+            )
+            let eb = ls_joint_dof_ep(
+                j.b_kind,
+                j.b,
+                node_dof,
+                body_dof,
+                node_to_local,
+                body_to_local,
+                bodies,
+            )
+            match ea {
+                .Some(a) => match eb {
+                    .Some(b) => {
+                        let sp = ls_dof_span(a.0, a.1, b.0, b.1)
+                        if sp > bw {
+                            bw = sp
+                        }
+                    }
+                    .None => {}
+                },
+                .None => {}
+            }
+            jj2 += 1u64
+        }
+        let bw_max = total_dofs.saturating_sub(1u64)
+        let bw_final = if bw > bw_max { bw_max } else { bw }
+
+        let total_mass = 0.0f64
+        let min_mass = std.f64.INFINITY
+        let x = Vec.with_capacity<math.DVec3>(nn)
+        let q_node = Vec.with_capacity<math.DQuat>(nn)
+        let ni = 0u64
+        while ni < nn {
+            let gi = i_nodes[ni]
+            total_mass += node_meta[gi].mass
+            if node_meta[gi].mass < min_mass {
+                min_mass = node_meta[gi].mass
+            }
+            x.push(node_pos[gi])
+            q_node.push(node_quat[gi])
+            ni += 1u64
+        }
+        let bx = Vec.with_capacity<math.DVec3>(nbd)
+        let bq = Vec.with_capacity<math.DQuat>(nbd)
+        let body_pt_offsets = Vec.with_capacity<u64>(nbd)
+        let total_bpts = 0u64
+        let bix = 0u64
+        while bix < nbd {
+            let bii = i_bodies[bix]
+            total_mass += bodies[bii].mass
+            if bodies[bii].mass < min_mass {
+                min_mass = bodies[bii].mass
+            }
+            bx.push(bodies[bii].com_pos)
+            bq.push(bodies[bii].rot)
+            body_pt_offsets.push(total_bpts)
+            if bodies[bii].desc.collide != 0u32 {
+                let pc = bodies[bii].desc.point_count.to_u64()
+                let bslots = if pc > 1u64 { pc } else { 1u64 }
+                total_bpts = total_bpts.checked_add(bslots)
+                    ?? fail LinksError.Invalid("body contact slot count overflow")
+            }
+            bix += 1u64
+        }
+        let min_mass_final = if std.f64.is_finite(min_mass) { min_mass } else { 1e-3 }
+
+        let x_prev = x.slice(0u64, x.len())
+        let x_try = x.slice(0u64, x.len())
+        let bx_prev = bx.slice(0u64, bx.len())
+        let bx_try = bx.slice(0u64, bx.len())
+        let bq_prev = bq.slice(0u64, bq.len())
+        let bq_try = bq.slice(0u64, bq.len())
+        let nc_node = if any_node_collide {
+            nn.checked_mul(num_colliders) ?? fail LinksError.Invalid("node contact slot count overflow")
+        } else {
+            0u64
+        }
+        let nc_body = total_bpts.checked_mul(num_colliders)
+            ?? fail LinksError.Invalid("body contact slot count overflow")
+        ls_check_slot_alloc(nc_node, 44u64)?
+        ls_check_slot_alloc(nc_body, 44u64)?
+
+        islands.push(Island {
+            nodes: i_nodes,
+            bodies: i_bodies,
+            rods: i_rods,
+            edges: edges,
+            bends: bends,
+            joint_prev_c: Vec.filled<math.DVec3>(i_joints.len(), math.DVec3.ZERO),
+            joints: i_joints,
+            node_dof: node_dof,
+            body_dof: body_dof,
+            total_dofs: total_dofs,
+            bw: bw_final,
+            max_stretch_k: max_stretch_k,
+            total_mass: total_mass,
+            min_mass: min_mass_final,
+            mat: BandMatrix.new(),
+            rhs: Vec.with_capacity<f64>(total_dofs),
+            grad: Vec.with_capacity<f64>(total_dofs),
+            x_prev: x_prev,
+            x_try: x_try,
+            x: x,
+            v: Vec.filled<math.DVec3>(nn, math.DVec3.ZERO),
+            q_node: q_node,
+            bx_prev: bx_prev,
+            bx_try: bx_try,
+            bx: bx,
+            bq_prev: bq_prev,
+            bq_try: bq_try,
+            bq: bq,
+            bdtheta: Vec.filled<math.DVec3>(nbd, math.DVec3.ZERO),
+            bdtheta_try: Vec.filled<math.DVec3>(nbd, math.DVec3.ZERO),
+            bv: Vec.filled<math.DVec3>(nbd, math.DVec3.ZERO),
+            bw_ang: Vec.filled<math.DVec3>(nbd, math.DVec3.ZERO),
+            node_contacts: Vec.new<ActiveNodeContact>(),
+            body_contacts: Vec.new<ActiveBodyContact>(),
+            pairs: i_pairs,
+            pair_contacts: Vec.new<ActivePairContact>(),
+            pair_lambda: Vec.filled<f64>(npairs, 0.0),
+            scratch_hits: Vec.new<ClosestHit>(),
+            scratch_contacts: Vec.new<Contact>(),
+            node_hints: Vec.filled<u32>(nc_node, std.u32.MAX),
+            node_out: Vec.filled<math.DVec3>(nc_node, math.DVec3.ZERO),
+            node_safe: Vec.filled<f64>(nc_node, 0.0),
+            node_lambda: Vec.filled<f64>(nc_node, 0.0),
+            body_pt_offsets: body_pt_offsets,
+            body_hints: Vec.filled<u32>(nc_body, std.u32.MAX),
+            body_out: Vec.filled<math.DVec3>(nc_body, math.DVec3.ZERO),
+            body_safe: Vec.filled<f64>(nc_body, 0.0),
+            body_lambda: Vec.filled<f64>(nc_body, 0.0),
+        })
+        ci += 1u64
+    }
+    (islands, node_to_local, body_to_local)
+}
+
+pub fn Links.new(
+    nodes: [[f32; 3]],
+    rods: [LinksRod],
+    bodies: [LinksBody],
+    body_points: [[f32; 3]],
+    joints: [LinksJoint],
+    colliders: [LinksCollider],
+    triangles: [[u32; 3]],
+    face_groups: [u32],
+) -> Links fails { LinksError } {
+    let i = 0u64
+    while i < nodes.len() {
+        let p = nodes[i]
+        if !ls_f32x3_finite(p) {
+            fail LinksError.Invalid("node ${i} is not finite")
+        }
+        i += 1u64
+    }
+    let bi0 = 0u64
+    while bi0 < body_points.len() {
+        let p = body_points[bi0]
+        if !ls_f32x3_finite(p) {
+            fail LinksError.Invalid("body_point ${bi0} is not finite")
+        }
+        bi0 += 1u64
+    }
+
+    let node_count = nodes.len()
+    let node_pos = Vec.with_capacity<math.DVec3>(node_count)
+    let ni = 0u64
+    while ni < node_count {
+        let p = nodes[ni]
+        node_pos.push(math.DVec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64()))
+        ni += 1u64
+    }
+
+    let node_owner = Vec.filled<u64>(node_count, std.u64.MAX)
+    let node_meta = Vec.filled<NodeMeta>(
+        node_count,
+        NodeMeta {
+            rod: std.u64.MAX,
+            mass: 0.0,
+            length: 0.0,
+        },
+    )
+    let all_edges = Vec.new<Edge>()
+    let all_bends = Vec.new<BendStencil>()
+    let rod_edge_ranges = Vec.with_capacity<(u64, u64)>(rods.len())
+    let rod_bend_ranges = Vec.with_capacity<(u64, u64)>(rods.len())
+
+    let ri = 0u64
+    while ri < rods.len() {
+        let r = rods[ri]
+        let first = r.first.to_u64()
+        let count = r.count.to_u64()
+        let end = first.checked_add(count) ?? fail LinksError.Invalid("rod ${ri} range overflow")
+        if end > node_count {
+            fail LinksError.Invalid("rod ${ri} node range ${first}..${end} out of bounds")
+        }
+        let closed = r.closed != 0u32
+        let min_count = if closed { 3u64 } else { 2u64 }
+        if count < min_count {
+            fail LinksError.Invalid("rod ${ri} needs at least ${min_count} nodes")
+        }
+        let bad = !std.f32.is_finite(r.radius)
+            || r.radius < 0.0f32
+            || !std.f32.is_finite(r.half_width)
+            || r.half_width < 0.0f32
+            || !std.f32.is_finite(r.bridge)
+            || r.bridge < 0.0f32
+            || !std.f32.is_finite(r.kg_m)
+            || r.kg_m <= 0.0f32
+            || !std.f32.is_finite(r.stretch_n)
+            || r.stretch_n <= 0.0f32
+            || !std.f32.is_finite(r.bend)
+            || r.bend < 0.0f32
+            || !std.f32.is_finite(r.bend_flat)
+            || r.bend_flat < 0.0f32
+            || !std.f32.is_finite(r.twist)
+            || r.twist < 0.0f32
+            || !std.f32.is_finite(r.damping)
+            || r.damping < 0.0f32
+            || !ls_f32x2_nonneg(r.friction)
+        if bad {
+            fail LinksError.Invalid("rod ${ri} has invalid physical parameters")
+        }
+        let oi = 0u64
+        while oi < count {
+            let idx = first + oi
+            if node_owner[idx] != std.u64.MAX {
+                fail LinksError.Invalid("node ${idx} belongs to two rods")
+            }
+            node_owner[idx] = ri
+            let nm = node_meta[idx]
+            nm.rod = ri
+            node_meta[idx] = nm
+            oi += 1u64
+        }
+        let e_start = all_edges.len()
+        let edge_count = if closed { count } else { count - 1u64 }
+        let seg_lens = Vec.with_capacity<f64>(edge_count)
+        let k = 0u64
+        while k < edge_count {
+            let a = first + k
+            let b = first + ((k + 1u64) % count)
+            let rest = math.DVec3.length(math.DVec3.sub(node_pos[b], node_pos[a]))
+            if !std.f64.is_finite(rest) || rest <= 1e-12 {
+                fail LinksError.Invalid("rod ${ri} segment ${k} has zero length")
+            }
+            let half_m = 0.5 * r.kg_m.to_f64() * rest
+            let mna = node_meta[a]
+            mna.mass += half_m
+            mna.length += 0.5 * rest
+            node_meta[a] = mna
+            let mnb = node_meta[b]
+            mnb.mass += half_m
+            mnb.length += 0.5 * rest
+            node_meta[b] = mnb
+            all_edges.push(Edge {
+                a: a,
+                b: b,
+                rest: rest,
+                k: r.stretch_n.to_f64() / rest,
+            })
+            seg_lens.push(rest)
+            k += 1u64
+        }
+        rod_edge_ranges.push((e_start, all_edges.len()))
+
+        let b_start = all_bends.len()
+        let bend = r.bend.to_f64()
+        let bend_flat = if r.bend_flat > 0.0f32 {
+            r.bend_flat.to_f64()
+        } else {
+            bend
+        }
+        if (bend > 0.0 || bend_flat > 0.0) && count >= 3u64 {
+            if closed {
+                let bk = 0u64
+                while bk < count {
+                    let prev = (bk + count - 1u64) % count
+                    let next = (bk + 1u64) % count
+                    all_bends.push(BendStencil {
+                        a: first + prev,
+                        b: first + bk,
+                        c: first + next,
+                        l0: seg_lens[prev],
+                        l1: seg_lens[bk],
+                        bend: bend,
+                        bend_flat: bend_flat,
+                    })
+                    bk += 1u64
+                }
+            } else {
+                let bk = 1u64
+                while bk < count - 1u64 {
+                    all_bends.push(BendStencil {
+                        a: first + bk - 1u64,
+                        b: first + bk,
+                        c: first + bk + 1u64,
+                        l0: seg_lens[bk - 1u64],
+                        l1: seg_lens[bk],
+                        bend: bend,
+                        bend_flat: bend_flat,
+                    })
+                    bk += 1u64
+                }
+            }
+        }
+        rod_bend_ranges.push((b_start, all_bends.len()))
+        ri += 1u64
+    }
+
+    let oi2 = 0u64
+    while oi2 < node_owner.len() {
+        if node_owner[oi2] == std.u64.MAX {
+            fail LinksError.Invalid("node ${oi2} does not belong to any rod")
+        }
+        oi2 += 1u64
+    }
+
+    let body_states = Vec.with_capacity<BodyState>(bodies.len())
+    let bi = 0u64
+    while bi < bodies.len() {
+        let b = bodies[bi]
+        let fp = b.first_point.to_u64()
+        let pc = b.point_count.to_u64()
+        let fe = fp.checked_add(pc) ?? fail LinksError.Invalid("body ${bi} point range out of bounds")
+        if fe > body_points.len() {
+            fail LinksError.Invalid("body ${bi} point range out of bounds")
+        }
+        let bad = !ls_f32x3_finite(b.com)
+            || !ls_f32x6_finite(b.inertia)
+            || !std.f32.is_finite(b.mass)
+            || b.mass < 0.0f32
+            || !std.f32.is_finite(b.radius)
+            || b.radius < 0.0f32
+            || !ls_f32x2_nonneg(b.friction)
+            || !ls_f32x2_nonneg(b.damping)
+        if bad {
+            fail LinksError.Invalid("body ${bi} has invalid parameters")
+        }
+        let kinematic = b.kinematic != 0u32 || b.mass == 0.0f32
+        let inertia_local = if kinematic {
+            math.DMat3.IDENTITY
+        } else {
+            let m = math.DMat3.from_cols(
+                math.DVec3.new(
+                    b.inertia[0].to_f64(),
+                    b.inertia[3].to_f64(),
+                    b.inertia[4].to_f64(),
+                ),
+                math.DVec3.new(
+                    b.inertia[3].to_f64(),
+                    b.inertia[1].to_f64(),
+                    b.inertia[5].to_f64(),
+                ),
+                math.DVec3.new(
+                    b.inertia[4].to_f64(),
+                    b.inertia[5].to_f64(),
+                    b.inertia[2].to_f64(),
+                ),
+            )
+            if !lt_dmat3_is_spd(m) {
+                if ls_inertia_all_zero(b.inertia) {
+                    let r = std.f64.max(b.radius.to_f64(), 1e-3)
+                    let i_val = 0.4 * b.mass.to_f64() * r * r
+                    math.DMat3.from_diagonal(math.DVec3.splat(i_val))
+                } else {
+                    fail LinksError.Invalid("body ${bi} inertia tensor must be positive-definite")
+                }
+            } else {
+                m
+            }
+        }
+        let local_com = math.DVec3.new(b.com[0].to_f64(), b.com[1].to_f64(), b.com[2].to_f64())
+        body_states.push(BodyState {
+            com_pos: local_com,
+            rot: math.DQuat.IDENTITY,
+            vel: math.DVec3.ZERO,
+            omega: math.DVec3.ZERO,
+            local_com: local_com,
+            mass: b.mass.to_f64(),
+            inertia_local: inertia_local,
+            kinematic: kinematic,
+            desc: b,
+        })
+        bi += 1u64
+    }
+
+    let required_verts = 0u64
+    let bvhs = Vec.with_capacity<ColliderBvh>(colliders.len())
+    let ci = 0u64
+    while ci < colliders.len() {
+        let c = colliders[ci]
+        let fv = c.first_vertex.to_u64()
+        let vc = c.vertex_count.to_u64()
+        let ve = fv.checked_add(vc) ?? fail LinksError.Invalid("collider ${ci} vertex range overflow")
+        let ft = c.first_triangle.to_u64()
+        let tc = c.triangle_count.to_u64()
+        let te = ft.checked_add(tc) ?? fail LinksError.Invalid("collider ${ci} triangle range overflow")
+        if te > triangles.len() {
+            fail LinksError.Invalid("collider ${ci} triangle range out of bounds")
+        }
+        let bad = !std.f32.is_finite(c.thickness)
+            || c.thickness < 0.0f32
+            || !std.f32.is_finite(c.friction)
+            || c.friction < 0.0f32
+            || !std.f32.is_finite(c.depth)
+            || c.depth < 0.0f32
+        if bad {
+            fail LinksError.Invalid("collider ${ci} has invalid parameters")
+        }
+        let have_fg = c.face_groups != std.u32.MAX
+        let fs = if have_fg { c.face_groups.to_u64() } else { 0u64 }
+        if have_fg {
+            let fge = fs.checked_add(tc) ?? fail LinksError.Invalid("collider ${ci} face_groups overflow")
+            if fge > face_groups.len() {
+                fail LinksError.Invalid("collider ${ci} face_groups out of bounds")
+            }
+        }
+        let ti = 0u64
+        while ti < tc {
+            let tri = triangles[ft + ti]
+            let vi = 0u64
+            while vi < 3u64 {
+                let vv = tri[vi].to_u64()
+                if vv < fv || vv >= ve {
+                    fail LinksError.Invalid("collider ${ci} triangle ${ti} vertex ${vv} outside ${fv}..${ve}")
+                }
+                vi += 1u64
+            }
+            ti += 1u64
+        }
+        if ve > required_verts {
+            required_verts = ve
+        }
+        let tri_slice = Vec.with_capacity<[u32; 3]>(tc)
+        let tk = 0u64
+        while tk < tc {
+            tri_slice.push(triangles[ft + tk])
+            tk += 1u64
+        }
+        let bvh = ColliderBvh.new(fv, vc, tri_slice, c.group, .None)
+        if have_fg {
+            let fk = 0u64
+            while fk < tc {
+                bvh.groups[fk] = face_groups[fs + fk]
+                fk += 1u64
+            }
+        }
+        bvhs.push(bvh)
+        ci += 1u64
+    }
+
+    let joint_data = Vec.with_capacity<JointData>(joints.len())
+    let ji = 0u64
+    while ji < joints.len() {
+        let j = joints[ji]
+        if j.kind > JOINT_CONE {
+            fail LinksError.Invalid("joint ${ji} has unknown kind ${j.kind}")
+        }
+        if j.kind == JOINT_CONE && (j.limit[0] < 0.0f32 || j.limit[1] < 0.0f32) {
+            fail LinksError.Invalid("joint ${ji} cone limits must be non-negative")
+        }
+        let bad = !std.f32.is_finite(j.compliance)
+            || j.compliance < 0.0f32
+            || !std.f32.is_finite(j.damping)
+            || j.damping < 0.0f32
+            || !ls_f32x3_finite(j.a_at)
+            || !ls_f32x3_finite(j.b_at)
+            || !ls_f32x3_finite(j.a_axis)
+            || !ls_f32x3_finite(j.b_axis)
+            || !ls_f32x2_finite(j.limit)
+        if bad {
+            fail LinksError.Invalid("joint ${ji} has invalid parameters")
+        }
+        let ep = 0u64
+        while ep < 2u64 {
+            let kind = if ep == 0u64 { j.a_kind } else { j.b_kind }
+            let idx = if ep == 0u64 { j.a } else { j.b }
+            if kind == LINK_WORLD {
+                {}
+            } else if kind == LINK_NODE {
+                if idx.to_u64() >= node_count {
+                    fail LinksError.Invalid("joint ${ji} node ${idx} out of bounds")
+                }
+            } else if kind == LINK_BODY {
+                if idx.to_u64() >= bodies.len() {
+                    fail LinksError.Invalid("joint ${ji} body ${idx} out of bounds")
+                }
+            } else if kind == LINK_SURFACE {
+                if idx.to_u64() >= triangles.len() {
+                    fail LinksError.Invalid("joint ${ji} triangle ${idx} out of bounds")
+                }
+                let tri = triangles[idx.to_u64()]
+                let vi = 0u64
+                while vi < 3u64 {
+                    let need = tri[vi].to_u64() + 1u64
+                    if need > required_verts {
+                        required_verts = need
+                    }
+                    vi += 1u64
+                }
+            } else {
+                fail LinksError.Invalid("joint ${ji} has unknown endpoint kind ${kind}")
+            }
+            ep += 1u64
+        }
+        let raw_a = math.DVec3.new(j.a_axis[0].to_f64(), j.a_axis[1].to_f64(), j.a_axis[2].to_f64())
+        let raw_b = math.DVec3.new(j.b_axis[0].to_f64(), j.b_axis[1].to_f64(), j.b_axis[2].to_f64())
+        let axis_a = match math.DVec3.try_normalize(raw_a) {
+            .Some(v) => v,
+            .None => math.DVec3.Z,
+        }
+        let axis_b = match math.DVec3.try_normalize(raw_b) {
+            .Some(v) => v,
+            .None => axis_a,
+        }
+        let ref_a = lt_any_perp(axis_a)
+        let proj_rb = math.DVec3.sub(
+            ref_a,
+            math.DVec3.scale(axis_b, math.DVec3.dot(ref_a, axis_b)),
+        )
+        let ref_b = match math.DVec3.try_normalize(proj_rb) {
+            .Some(v) => v,
+            .None => lt_any_perp(axis_b),
+        }
+        let node_tangent_nb: Option<(u64, f64)> = if j.kind == JOINT_WELD {
+            if j.b_kind == LINK_NODE
+                && j.a_kind != LINK_NODE
+                && math.DVec3.length_sq(raw_a) > 1e-12
+            {
+                ls_find_node_tangent_nb(j.b.to_u64(), rods, node_owner, node_pos)
+            } else if j.a_kind == LINK_NODE
+                && j.b_kind != LINK_NODE
+                && math.DVec3.length_sq(raw_b) > 1e-12
+            {
+                ls_find_node_tangent_nb(j.a.to_u64(), rods, node_owner, node_pos)
+            } else {
+                Option.None
+            }
+        } else {
+            Option.None
+        }
+        joint_data.push(JointData {
+            desc: j,
+            ref_a: ref_a,
+            ref_b: ref_b,
+            q_rel0: math.DQuat.IDENTITY,
+            axis_a: axis_a,
+            axis_b: axis_b,
+            node_tangent_nb: node_tangent_nb,
+        })
+        ji += 1u64
+    }
+
+    let node_quat = compute_initial_frames(node_pos, rods)
+    let empty_pairs = Vec.new<LinksPair>()
+    let (islands, node_to_local, body_to_local) = ls_build_islands(
+        rods,
+        node_owner,
+        node_meta,
+        node_pos,
+        node_quat,
+        all_edges,
+        rod_edge_ranges,
+        all_bends,
+        rod_bend_ranges,
+        body_states,
+        joint_data,
+        empty_pairs,
+        colliders.len(),
+    )?
+
+    Links {
+        node_count: node_count,
+        rods: ls_slice_rods(rods),
+        node_meta: node_meta,
+        node_pos: node_pos,
+        node_vel: Vec.filled<math.DVec3>(node_count, math.DVec3.ZERO),
+        node_quat: node_quat,
+        bodies: body_states,
+        body_points: ls_copy_f32x3_slice(body_points),
+        joints: joint_data,
+        pairs: Vec.new<LinksPair>(),
+        node_owner: node_owner,
+        all_edges: all_edges,
+        rod_edge_ranges: rod_edge_ranges,
+        all_bends: all_bends,
+        rod_bend_ranges: rod_bend_ranges,
+        colliders: ls_slice_colliders(colliders),
+        bvhs: bvhs,
+        triangles: ls_copy_tri_slice(triangles),
+        required_verts: required_verts,
+        prev_verts: Vec.new<[f32; 3]>(),
+        prev_targets: Vec.new<[f32; 12]>(),
+        has_prev_frame: false,
+        islands: islands,
+        node_to_local: node_to_local,
+        body_to_local: body_to_local,
+    }
+}
+
+pub fn Links.node_count(l: Links) -> u64 {
+    l.node_count
+}
+
+pub fn Links.body_count(l: Links) -> u64 {
+    l.bodies.len()
+}
+
+pub fn Links.speed(mut l: Links, speeds: [[f32; 6]]) fails { LinksError } {
+    let nb = l.bodies.len()
+    if speeds.len() != nb {
+        fail LinksError.Invalid("expected ${nb} body speeds, got ${speeds.len()}")
+    }
+    let i = 0u64
+    while i < speeds.len() {
+        let s = speeds[i]
+        let finite = std.f32.is_finite(s[0])
+            && std.f32.is_finite(s[1])
+            && std.f32.is_finite(s[2])
+            && std.f32.is_finite(s[3])
+            && std.f32.is_finite(s[4])
+            && std.f32.is_finite(s[5])
+        if !finite {
+            fail LinksError.Invalid("speed body ${i} is not finite")
+        }
+        i += 1u64
+    }
+    let bi = 0u64
+    while bi < nb {
+        let s = speeds[bi]
+        if !l.bodies[bi].kinematic {
+            l.bodies[bi].vel = math.DVec3.new(s[0].to_f64(), s[1].to_f64(), s[2].to_f64())
+            l.bodies[bi].omega = math.DVec3.new(s[3].to_f64(), s[4].to_f64(), s[5].to_f64())
+        }
+        bi += 1u64
+    }
+    let ii = 0u64
+    while ii < l.islands.len() {
+        let li = 0u64
+        while li < l.islands[ii].bodies.len() {
+            let gi = l.islands[ii].bodies[li]
+            let s = speeds[gi]
+            l.islands[ii].bv[li] = math.DVec3.new(s[0].to_f64(), s[1].to_f64(), s[2].to_f64())
+            l.islands[ii].bw_ang[li] = math.DVec3.new(s[3].to_f64(), s[4].to_f64(), s[5].to_f64())
+            li += 1u64
+        }
+        ii += 1u64
+    }
+}
+
+pub fn Links.set_pairs(mut l: Links, pairs: [LinksPair]) fails { LinksError } {
+    let nb = l.bodies.len()
+    let seen = Set.with_capacity<u64>(pairs.len())
+    let i = 0u64
+    while i < pairs.len() {
+        let p = pairs[i]
+        if p.a.to_u64() >= nb || p.b.to_u64() >= nb {
+            fail LinksError.Invalid("pair ${i} body index out of bounds")
+        }
+        if p.a == p.b {
+            fail LinksError.Invalid("pair ${i} references body ${p.a} twice")
+        }
+        if !ls_f32x2_nonneg(p.friction) {
+            fail LinksError.Invalid("pair ${i} has invalid friction")
+        }
+        let lo = if p.a < p.b { p.a } else { p.b }
+        let hi = if p.a < p.b { p.b } else { p.a }
+        let key = (lo.to_u64() << 32u64) | hi.to_u64()
+        if seen.contains(key) {
+            fail LinksError.Invalid("pair ${i} duplicates bodies ${lo}-${hi}")
+        }
+        seen.insert(key)
+        i += 1u64
+    }
+    let same = pairs.len() == l.pairs.len()
+    if same {
+        let k = 0u64
+        while k < pairs.len() {
+            if !(pairs[k] == l.pairs[k]) {
+                same = false
+                break
+            }
+            k += 1u64
+        }
+    }
+    if same {
+        return
+    }
+    let copied = Vec.with_capacity<LinksPair>(pairs.len())
+    let k2 = 0u64
+    while k2 < pairs.len() {
+        copied.push(pairs[k2])
+        k2 += 1u64
+    }
+    l.pairs = copied
+    l.rebuild_islands()?
+}
+
+pub fn Links.rebuild_islands(mut l: Links) fails { LinksError } {
+    let (islands, node_to_local, body_to_local) = ls_build_islands(
+        l.rods,
+        l.node_owner,
+        l.node_meta,
+        l.node_pos,
+        l.node_quat,
+        l.all_edges,
+        l.rod_edge_ranges,
+        l.all_bends,
+        l.rod_bend_ranges,
+        l.bodies,
+        l.joints,
+        l.pairs,
+        l.colliders.len(),
+    )?
+    l.islands = islands
+    l.node_to_local = node_to_local
+    l.body_to_local = body_to_local
+    let ii = 0u64
+    while ii < l.islands.len() {
+        let li = 0u64
+        while li < l.islands[ii].nodes.len() {
+            let gi = l.islands[ii].nodes[li]
+            l.islands[ii].v[li] = l.node_vel[gi]
+            li += 1u64
+        }
+        let bl = 0u64
+        while bl < l.islands[ii].bodies.len() {
+            let gi = l.islands[ii].bodies[bl]
+            l.islands[ii].bv[bl] = l.bodies[gi].vel
+            l.islands[ii].bw_ang[bl] = l.bodies[gi].omega
+            bl += 1u64
+        }
+        ii += 1u64
+    }
+}
+
+pub fn Links.pose(mut l: Links, nodes: [[f32; 3]], poses: [[f32; 7]]) fails { LinksError } {
+    if nodes.len() != l.node_count {
+        fail LinksError.Invalid("expected ${l.node_count} nodes, got ${nodes.len()}")
+    }
+    if poses.len() != l.bodies.len() {
+        fail LinksError.Invalid("expected ${l.bodies.len()} body poses, got ${poses.len()}")
+    }
+    let i = 0u64
+    while i < nodes.len() {
+        let p = nodes[i]
+        if !ls_f32x3_finite(p) {
+            fail LinksError.Invalid("pose node ${i} is not finite")
+        }
+        i += 1u64
+    }
+    let bi = 0u64
+    while bi < poses.len() {
+        let p = poses[bi]
+        let finite = std.f32.is_finite(p[0])
+            && std.f32.is_finite(p[1])
+            && std.f32.is_finite(p[2])
+            && std.f32.is_finite(p[3])
+            && std.f32.is_finite(p[4])
+            && std.f32.is_finite(p[5])
+            && std.f32.is_finite(p[6])
+        if !finite {
+            fail LinksError.Invalid("pose body ${bi} is not finite")
+        }
+        let q = math.DQuat.from_xyzw(
+            p[3].to_f64(),
+            p[4].to_f64(),
+            p[5].to_f64(),
+            p[6].to_f64(),
+        )
+        if math.DQuat.length_sq(q) < 1e-20 {
+            fail LinksError.Invalid("pose body ${bi} has zero quaternion")
+        }
+        bi += 1u64
+    }
+    let ni = 0u64
+    while ni < l.node_count {
+        let src = nodes[ni]
+        l.node_pos[ni] = math.DVec3.new(src[0].to_f64(), src[1].to_f64(), src[2].to_f64())
+        ni += 1u64
+    }
+    l.node_vel = Vec.filled<math.DVec3>(l.node_count, math.DVec3.ZERO)
+    l.node_quat = compute_initial_frames(l.node_pos, l.rods)
+    let bj = 0u64
+    while bj < l.bodies.len() {
+        let p = poses[bj]
+        let origin = math.DVec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64())
+        let qraw = math.DQuat.from_xyzw(
+            p[3].to_f64(),
+            p[4].to_f64(),
+            p[5].to_f64(),
+            p[6].to_f64(),
+        )
+        let q = math.DQuat.normalize_or_identity(qraw)
+        let lc = l.bodies[bj].local_com
+        l.bodies[bj].rot = q
+        l.bodies[bj].com_pos = math.DVec3.add(origin, math.DQuat.mul_vec3(q, lc))
+        l.bodies[bj].vel = math.DVec3.ZERO
+        l.bodies[bj].omega = math.DVec3.ZERO
+        bj += 1u64
+    }
+    l.has_prev_frame = false
+    l.prev_verts.clear()
+    l.prev_targets.clear()
+    let ii = 0u64
+    while ii < l.islands.len() {
+        let li = 0u64
+        while li < l.islands[ii].nodes.len() {
+            let gi = l.islands[ii].nodes[li]
+            l.islands[ii].x[li] = l.node_pos[gi]
+            l.islands[ii].x_prev[li] = l.node_pos[gi]
+            l.islands[ii].v[li] = math.DVec3.ZERO
+            l.islands[ii].q_node[li] = l.node_quat[gi]
+            li += 1u64
+        }
+        let bl = 0u64
+        while bl < l.islands[ii].bodies.len() {
+            let gi = l.islands[ii].bodies[bl]
+            let bc = l.bodies[gi].com_pos
+            let br = l.bodies[gi].rot
+            l.islands[ii].bx[bl] = bc
+            l.islands[ii].bx_prev[bl] = bc
+            l.islands[ii].bq[bl] = br
+            l.islands[ii].bq_prev[bl] = br
+            l.islands[ii].bdtheta[bl] = math.DVec3.ZERO
+            l.islands[ii].bv[bl] = math.DVec3.ZERO
+            l.islands[ii].bw_ang[bl] = math.DVec3.ZERO
+            bl += 1u64
+        }
+        let nh = l.islands[ii].node_hints.len()
+        let k = 0u64
+        while k < nh {
+            l.islands[ii].node_hints[k] = std.u32.MAX
+            l.islands[ii].node_out[k] = math.DVec3.ZERO
+            l.islands[ii].node_safe[k] = 0.0
+            l.islands[ii].node_lambda[k] = 0.0
+            k += 1u64
+        }
+        let bh = l.islands[ii].body_hints.len()
+        let k2 = 0u64
+        while k2 < bh {
+            l.islands[ii].body_hints[k2] = std.u32.MAX
+            l.islands[ii].body_out[k2] = math.DVec3.ZERO
+            l.islands[ii].body_safe[k2] = 0.0
+            l.islands[ii].body_lambda[k2] = 0.0
+            k2 += 1u64
+        }
+        let pl = l.islands[ii].pair_lambda.len()
+        let k3 = 0u64
+        while k3 < pl {
+            l.islands[ii].pair_lambda[k3] = 0.0
+            k3 += 1u64
+        }
+        l.islands[ii].pair_contacts.clear()
+        let jc = l.islands[ii].joint_prev_c.len()
+        let k4 = 0u64
+        while k4 < jc {
+            l.islands[ii].joint_prev_c[k4] = math.DVec3.ZERO
+            k4 += 1u64
+        }
+        ii += 1u64
+    }
+}
+
+pub fn Links.update_node_frames(mut l: Links) {
+    let ii = 0u64
+    while ii < l.islands.len() {
+        let rix = 0u64
+        while rix < l.islands[ii].rods.len() {
+            let ri = l.islands[ii].rods[rix]
+            let rod = l.rods[ri]
+            let first = rod.first.to_u64()
+            let count = rod.count.to_u64()
+            let closed = rod.closed != 0u32
+            let l0 = l.node_to_local[first]
+            let q0 = l.islands[ii].q_node[l0]
+            let mut_prev_t = ls_normalize_or(
+                math.DQuat.mul_vec3(q0, math.DVec3.Z),
+                math.DVec3.Z,
+            )
+            let mut_prev_n = ls_normalize_or(
+                math.DQuat.mul_vec3(q0, math.DVec3.Y),
+                math.DVec3.Y,
+            )
+            let align_rate = if rod.half_width > 0.0f32 {
+                1.0 / (1.0 + rod.twist.to_f64() * 100.0)
+            } else {
+                0.0
+            }
+            let k = 0u64
+            while k < count {
+                let lk = l.node_to_local[first + k]
+                let t = ls_island_tangent(
+                    l.islands[ii].x,
+                    l.node_to_local,
+                    first,
+                    count,
+                    closed,
+                    k,
+                )
+                let rot = lt_q_from_rotation_arc(mut_prev_t, t)
+                let mut_n = math.DQuat.mul_vec3(rot, mut_prev_n)
+                if align_rate > 0.0 {
+                    let cn = math.DVec3.ZERO
+                    let ci = 0u64
+                    while ci < l.islands[ii].node_contacts.len() {
+                        let ac = l.islands[ii].node_contacts[ci]
+                        if ac.local_node == lk {
+                            cn = math.DVec3.add(cn, ac.contact.normal)
+                        }
+                        ci += 1u64
+                    }
+                    let cn_perp = math.DVec3.sub(
+                        cn,
+                        math.DVec3.scale(t, math.DVec3.dot(cn, t)),
+                    )
+                    match math.DVec3.try_normalize(cn_perp) {
+                        .Some(u) => {
+                            let blended = math.DVec3.add(
+                                math.DVec3.scale(mut_n, 1.0 - align_rate),
+                                math.DVec3.scale(u, align_rate),
+                            )
+                            mut_n = ls_normalize_or(blended, mut_n)
+                        }
+                        .None => {}
+                    }
+                }
+                let projected = math.DVec3.sub(
+                    mut_n,
+                    math.DVec3.scale(t, math.DVec3.dot(mut_n, t)),
+                )
+                let n = match math.DVec3.try_normalize(projected) {
+                    .Some(u) => u,
+                    .None => lt_any_perp(t),
+                }
+                let x_axis = math.DVec3.normalize_or_zero(math.DVec3.cross(n, t))
+                let mat = math.DMat3.from_cols(x_axis, n, t)
+                let q = math.DQuat.normalize_or_identity(math.DQuat.from_mat3(mat))
+                l.islands[ii].q_node[lk] = q
+                l.node_quat[first + k] = q
+                mut_prev_t = t
+                mut_prev_n = n
+                k += 1u64
+            }
+            rix += 1u64
+        }
+        ii += 1u64
+    }
+}
+
+pub fn Links.read(
+    l: Links,
+    mut nodes: [[f32; 3]],
+    want_nodes: bool,
+    mut node_quats: [[f32; 4]],
+    want_quats: bool,
+    mut poses: [[f32; 7]],
+    want_poses: bool,
+) fails { LinksError } {
+    if want_nodes {
+        if nodes.len() != l.node_count {
+            fail LinksError.Invalid("expected ${l.node_count} nodes, got ${nodes.len()}")
+        }
+        let i = 0u64
+        while i < l.node_count {
+            let p = l.node_pos[i]
+            nodes[i] = [p.x.to_f32(), p.y.to_f32(), p.z.to_f32()]
+            i += 1u64
+        }
+    }
+    if want_quats {
+        if node_quats.len() != l.node_count {
+            fail LinksError.Invalid("expected ${l.node_count} node_quats, got ${node_quats.len()}")
+        }
+        let i = 0u64
+        while i < l.node_count {
+            let q = l.node_quat[i]
+            node_quats[i] = [q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()]
+            i += 1u64
+        }
+    }
+    if want_poses {
+        if poses.len() != l.bodies.len() {
+            fail LinksError.Invalid("expected ${l.bodies.len()} poses, got ${poses.len()}")
+        }
+        let i = 0u64
+        while i < l.bodies.len() {
+            let com = l.bodies[i].com_pos
+            let q = l.bodies[i].rot
+            let lc = l.bodies[i].local_com
+            let o = math.DVec3.sub(com, math.DQuat.mul_vec3(q, lc))
+            poses[i] = [
+                o.x.to_f32(),
+                o.y.to_f32(),
+                o.z.to_f32(),
+                q.x.to_f32(),
+                q.y.to_f32(),
+                q.z.to_f32(),
+                q.w.to_f32(),
+            ]
+            i += 1u64
+        }
+    }
+}
+
+pub fn Links.read_nodes(l: Links, mut out: [[f32; 3]]) fails { LinksError } {
+    if out.len() != l.node_count {
+        fail LinksError.Invalid("expected ${l.node_count} nodes, got ${out.len()}")
+    }
+    let i = 0u64
+    while i < l.node_count {
+        let p = l.node_pos[i]
+        out[i] = [p.x.to_f32(), p.y.to_f32(), p.z.to_f32()]
+        i += 1u64
+    }
+}
+
+pub fn Links.read_node_quats(l: Links, mut out: [[f32; 4]]) fails { LinksError } {
+    if out.len() != l.node_count {
+        fail LinksError.Invalid("expected ${l.node_count} node_quats, got ${out.len()}")
+    }
+    let i = 0u64
+    while i < l.node_count {
+        let q = l.node_quat[i]
+        out[i] = [q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()]
+        i += 1u64
+    }
+}
+
+pub fn Links.read_poses(l: Links, mut out: [[f32; 7]]) fails { LinksError } {
+    if out.len() != l.bodies.len() {
+        fail LinksError.Invalid("expected ${l.bodies.len()} poses, got ${out.len()}")
+    }
+    let i = 0u64
+    while i < l.bodies.len() {
+        let com = l.bodies[i].com_pos
+        let q = l.bodies[i].rot
+        let lc = l.bodies[i].local_com
+        let o = math.DVec3.sub(com, math.DQuat.mul_vec3(q, lc))
+        out[i] = [
+            o.x.to_f32(),
+            o.y.to_f32(),
+            o.z.to_f32(),
+            q.x.to_f32(),
+            q.y.to_f32(),
+            q.z.to_f32(),
+            q.w.to_f32(),
+        ]
+        i += 1u64
+    }
+}
+
+pub fn Links.nodes(l: Links) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(l.node_count)
+    let i = 0u64
+    while i < l.node_count {
+        let p = l.node_pos[i]
+        out.push([p.x.to_f32(), p.y.to_f32(), p.z.to_f32()])
+        i += 1u64
+    }
+    out
+}
+
+pub fn Links.node_quats(l: Links) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(l.node_count)
+    let i = 0u64
+    while i < l.node_count {
+        let q = l.node_quat[i]
+        out.push([q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32()])
+        i += 1u64
+    }
+    out
+}
+
+pub fn Links.poses(l: Links) -> Vec<[f32; 7]> {
+    let out = Vec.with_capacity<[f32; 7]>(l.bodies.len())
+    let i = 0u64
+    while i < l.bodies.len() {
+        let com = l.bodies[i].com_pos
+        let q = l.bodies[i].rot
+        let lc = l.bodies[i].local_com
+        let o = math.DVec3.sub(com, math.DQuat.mul_vec3(q, lc))
+        out.push([
+            o.x.to_f32(),
+            o.y.to_f32(),
+            o.z.to_f32(),
+            q.x.to_f32(),
+            q.y.to_f32(),
+            q.z.to_f32(),
+            q.w.to_f32(),
+        ])
+        i += 1u64
+    }
+    out
+}

@@ -1,0 +1,1026 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Cross-OS child process capture, supervision and process-tree audit helpers
+// ported from crates/ba-chaos/src/process.rs. Uses the portable ChaosOs C11
+// shim instead of external kill and removes the 64 MiB stdout cap.
+
+@derive(Copy)
+pub struct Process {
+    pub child: ChildProc,
+    pub out_pipe: bool,
+    pub err_pipe: bool,
+}
+
+pub fn Process.spawn(spec: CmdSpec) -> Process needs { ChaosOs } fails { ChaosError } {
+    let s = spec.clone()
+    let out_pipe = s.stdout_mode == IO_PIPE
+    let err_pipe = s.stderr_mode == IO_PIPE
+    s.stdout_path = ""
+    s.stderr_path = ""
+    let child = os_spawn(s)?
+    Process { child: child, out_pipe: out_pipe, err_pipe: err_pipe }
+}
+
+priv fn proc_drain_stream(handle: i64, which: i32, eof: bool, mut buf: Vec<u8>, deadline_ns: u64) -> (bool, bool) needs { ChaosOs } {
+    // Returns (eof, deadline_expired). Drains at most 4 x 64 KiB per call so
+    // both streams make progress and the deadline is checked between chunks.
+    if eof {
+        return (true, false)
+    }
+    let chunk = Vec.filled(65536u64, 0u8)
+    let done = false
+    let expired = false
+    let reads: u64 = 0u64
+    while reads < 4u64 {
+        let n = ChaosOs.child_read_pipe(handle, which, mut chunk, 0i32)
+        if n > 0i64 {
+            buf.push_bytes(chunk.view_of()[0u64..n.to_u64()])
+            reads = reads + 1u64
+            if now_mono_ns() >= deadline_ns {
+                expired = true
+                break
+            }
+            continue
+        }
+        if n == 0i64 {
+            done = true
+            break
+        }
+        let ec = ChaosOs.last_errno()
+        if ec == 9i32 {
+            continue
+        }
+        if ec == 7i32 {
+            break
+        }
+        done = true
+        break
+    }
+    (done, expired)
+}
+
+priv fn proc_wait_drain(mut p: Process, deadline_ns: u64, cleanup: bool) -> (i32, Vec<u8>, Vec<u8>) needs { ChaosOs } fails { ChaosError } {
+    let out = Vec.new<u8>()
+    let err = Vec.new<u8>()
+    let out_eof = false
+    let err_eof = false
+    let code: i32 = 0i32
+    loop {
+        let deadline_hit = false
+        if p.out_pipe && !out_eof {
+            let d = proc_drain_stream(p.child.handle, 1i32, out_eof, mut out, deadline_ns)
+            out_eof = d.0
+            if d.1 {
+                deadline_hit = true
+            }
+        }
+        if !deadline_hit && p.err_pipe && !err_eof {
+            let d = proc_drain_stream(p.child.handle, 2i32, err_eof, mut err, deadline_ns)
+            err_eof = d.0
+            if d.1 {
+                deadline_hit = true
+            }
+        }
+        if cleanup {
+            if now_mono_ns() >= deadline_ns {
+                p.kill()
+                p.close()
+                fail cerr("run deadline reached")
+            }
+        } else {
+            try {
+                check_until(deadline_ns)?
+            } catch {
+                e => {
+                    p.kill()
+                    p.close()
+                    fail e
+                }
+            }
+        }
+        let tw = try {
+            p.try_wait()?
+        } catch {
+            e => {
+                p.kill()
+                p.close()
+                fail e
+            }
+        }
+        match tw {
+            .Some(c) => {
+                code = c
+                break
+            }
+            .None => {}
+        }
+        sleep_ms(5u64)
+    }
+    if p.out_pipe && !out_eof {
+        let more = true
+        while more && !out_eof {
+            let before = out.len()
+            let d = proc_drain_stream(p.child.handle, 1i32, out_eof, mut out, deadline_ns)
+            out_eof = d.0
+            if d.1 {
+                break
+            }
+            more = out.len() > before
+        }
+    }
+    if p.err_pipe && !err_eof {
+        let more = true
+        while more && !err_eof {
+            let before = err.len()
+            let d = proc_drain_stream(p.child.handle, 2i32, err_eof, mut err, deadline_ns)
+            err_eof = d.0
+            if d.1 {
+                break
+            }
+            more = err.len() > before
+        }
+    }
+    (code, out, err)
+}
+
+pub fn Process.try_wait(mut p: Process) -> Option<i32> needs { ChaosOs } fails { ChaosError } {
+    let r = p.child.try_wait()?
+    r
+}
+
+pub fn Process.kill(mut p: Process) needs { ChaosOs } {
+    p.child.kill()
+}
+
+pub fn Process.close(mut p: Process) needs { ChaosOs } {
+    p.child.close()
+}
+
+pub fn Process.pid(p: Process) -> u32 {
+    p.child.pid
+}
+
+pub fn Process.wait_output(mut p: Process, deadline_ns: u64) -> (i32, Vec<u8>, Vec<u8>) needs { ChaosOs } fails { ChaosError } {
+    let r = proc_wait_drain(mut p, deadline_ns, false)?
+    let code = r.0
+    let drained_out = r.1
+    let drained_err = r.2
+    let out = if p.out_pipe {
+        drained_out
+    } else {
+        try {
+            p.child.read_stdout_all()?
+        } catch {
+            e => {
+                p.close()
+                fail e
+            }
+        }
+    }
+    let err = if p.err_pipe {
+        drained_err
+    } else {
+        try {
+            p.child.read_stderr_all()?
+        } catch {
+            e => {
+                p.close()
+                fail e
+            }
+        }
+    }
+    p.close()
+    (code, out, err)
+}
+
+pub fn Process.wait_output_cleanup(mut p: Process, deadline_ns: u64) -> (i32, Vec<u8>, Vec<u8>) needs { ChaosOs } fails { ChaosError } {
+    let r = proc_wait_drain(mut p, deadline_ns, true)?
+    let code = r.0
+    let drained_out = r.1
+    let drained_err = r.2
+    let out = if p.out_pipe {
+        drained_out
+    } else {
+        try {
+            p.child.read_stdout_all()?
+        } catch {
+            e => {
+                p.close()
+                fail e
+            }
+        }
+    }
+    let err = if p.err_pipe {
+        drained_err
+    } else {
+        try {
+            p.child.read_stderr_all()?
+        } catch {
+            e => {
+                p.close()
+                fail e
+            }
+        }
+    }
+    p.close()
+    (code, out, err)
+}
+
+pub fn Process.wait(mut p: Process, deadline_ns: u64) -> str needs { ChaosOs } fails { ChaosError } {
+    let r = proc_wait_drain(mut p, deadline_ns, false)?
+    let code = r.0
+    let drained_out = r.1
+    let drained_err = r.2
+    if code != 0i32 {
+        let head = if p.err_pipe {
+            let n = if drained_err.len() > 4096u64 { 4096u64 } else { drained_err.len() }
+            drained_err[0u64..n].to_vec()
+        } else {
+            try {
+                p.child.read_stderr_head(4096u64)?
+            } catch {
+                e => {
+                    p.close()
+                    fail e
+                }
+            }
+        }
+        p.close()
+        let data = proc_utf8(head)?
+        let doc_opt = proc_parse_json_opt(data)
+        let code_opt: Option<str> = .None
+        let msg_opt: Option<str> = .None
+        match doc_opt {
+            .Some(doc) => {
+                code_opt = proc_err_code(doc)
+                msg_opt = proc_err_msg(doc)
+            }
+            .None => {}
+        }
+        let st = proc_status_str(code)
+        let message = if code_opt is .Some(c) {
+            if msg_opt is .Some(m) {
+                "ba failed (${st}, ${c}: ${m})"
+            } else {
+                "ba failed (${st}, ${c})"
+            }
+        } else {
+            "ba failed (${st}, command error)"
+        }
+        fail cerr(message)
+    }
+    let out = if p.out_pipe {
+        drained_out
+    } else {
+        try {
+            p.child.read_stdout_all()?
+        } catch {
+            e => {
+                p.close()
+                fail e
+            }
+        }
+    }
+    p.close()
+    let text = proc_utf8(out)?
+    text
+}
+
+pub fn proc_capture(spec: CmdSpec, deadline_ns: u64) -> str needs { ChaosOs } fails { ChaosError } {
+    let p = Process.spawn(spec)?
+    let out = p.wait(deadline_ns)?
+    out
+}
+
+pub fn proc_capture_diag(spec: CmdSpec, deadline_ns: u64) -> str needs { ChaosOs } fails { ChaosError } {
+    let p = Process.spawn(spec)?
+    let r = proc_wait_drain(mut p, deadline_ns, false)?
+    let code = r.0
+    let drained_out = r.1
+    let drained_err = r.2
+    let out_bytes = if p.out_pipe {
+        drained_out
+    } else {
+        try {
+            p.child.read_stdout_all()?
+        } catch {
+            e => {
+                p.close()
+                fail e
+            }
+        }
+    }
+    if code != 0i32 {
+        let err_head = if p.err_pipe {
+            let n = if drained_err.len() > 16384u64 { 16384u64 } else { drained_err.len() }
+            drained_err[0u64..n].to_vec()
+        } else {
+            try {
+                p.child.read_stderr_head(16384u64)?
+            } catch {
+                e => {
+                    p.close()
+                    fail e
+                }
+            }
+        }
+        p.close()
+        let stdout = proc_utf8(out_bytes)?
+        let stderr = proc_utf8(err_head)?
+        let diag = redact_output(stdout, stderr)
+        fail cerr("ba failed (${proc_status_str(code)}): ${diag}")
+    }
+    p.close()
+    let stdout = proc_utf8(out_bytes)?
+    stdout
+}
+
+priv fn proc_env_reserved(k: str) -> bool {
+    if k == "BAKU_TOKEN" || k == "BAKU_JOIN_TOKEN" || k == "BAKU_DAEMON_BIN" {
+        return true
+    }
+    if k == "HOME" || k == "XDG_CONFIG_HOME" || k == "XDG_CACHE_HOME" || k == "XDG_DATA_HOME" {
+        return true
+    }
+    if k == "XDG_RUNTIME_DIR" || k == "TMPDIR" || k == "BAKU_CONFIG" {
+        return true
+    }
+    if k == "BAKU_RUNTIME_DIR" || k == "BAKU_STATE_DIR" || k == "BAKU_FRAME_STORE" {
+        return true
+    }
+    false
+}
+
+pub fn proc_isolated(h: Harness, program: str) -> CmdSpec {
+    let base = h.private_dir.clone()
+    let c = CmdSpec.new(program)
+    for kv in h.cfg.home.extra_env {
+        if !proc_env_reserved(kv.0) {
+            c = c.env(kv.0, kv.1)
+        }
+    }
+    c = c.env_remove("BAKU_TOKEN")
+    c = c.env_remove("BAKU_JOIN_TOKEN")
+    c = c.env_remove("BAKU_DAEMON_BIN")
+    c = c.env("HOME", base)
+    c = c.env("XDG_CONFIG_HOME", base)
+    c = c.env("XDG_CACHE_HOME", path_join(base, "cache"))
+    c = c.env("XDG_DATA_HOME", path_join(base, "data"))
+    c = c.env("XDG_RUNTIME_DIR", h.rt)
+    c = c.env("TMPDIR", path_join(base, "tmp"))
+    c = c.env("BAKU_CONFIG", path_join2(base, "baku", "config.json"))
+    c = c.env("BAKU_RUNTIME_DIR", h.rt)
+    c = c.env("BAKU_STATE_DIR", path_join(base, "state"))
+    if h.store {
+        c = c.env("BAKU_FRAME_STORE", path_join(base, "frames"))
+    } else {
+        c = c.env_remove("BAKU_FRAME_STORE")
+    }
+    c.stdin_mode = IO_NULL
+    c
+}
+
+priv fn proc_utf8(bytes: Vec<u8>) -> str fails { ChaosError } {
+    let s = try {
+        let parsed = std.text.from_utf8(bytes)?
+        parsed
+    } catch {
+        std.Malformed { .. } => fail cerr("stream did not contain valid UTF-8")
+    }
+    s
+}
+
+priv fn proc_parse_json_opt(s: str) -> Option<std.json.Value> {
+    let r: Result<std.json.Value, ChaosError> = try j_parse(s)
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None
+    }
+}
+
+priv fn proc_code_valid(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if !((b >= 65u8 && b <= 90u8) || b == 95u8) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn proc_clean_msg(s: str) -> str {
+    let cut = str_truncate_chars(s, 240u64)
+    let out = ""
+    for c in std.text.chars(cut) {
+        if c == 13u32 || c == 10u32 {
+            out.push(" ")
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+priv fn proc_err_code(doc: std.json.Value) -> Option<str> {
+    let picked: Option<std.json.Value> = match j_ptr(doc, "/error/code") {
+        .Some(v) => .Some(v),
+        .None => j_get(doc, "code")
+    }
+    if picked is .Some(v) {
+        if v.as_str() is .Some(s) {
+            if s.len() < 64u64 && proc_code_valid(s) {
+                return .Some(s.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn proc_err_msg(doc: std.json.Value) -> Option<str> {
+    let picked: Option<std.json.Value> = j_ptr(doc, "/error/message")
+    if picked is .Some(v) {
+        if v.as_str() is .Some(s) {
+            if !std.text.contains(s, "bkt1_") && !std.text.contains(s, "bakuwrk") {
+                return .Some(proc_clean_msg(s))
+            }
+        }
+    }
+    .None
+}
+
+priv fn proc_signal_name(sig: i64) -> Option<str> needs { ChaosOs } {
+    if sig <= 0i64 || sig > 2147483647i64 {
+        return .None
+    }
+    os_signal_name(sig.to_i32())
+}
+
+priv fn proc_status_str(code: i32) -> str needs { ChaosOs } {
+    if code >= 0i32 {
+        return "exit status: ${code}"
+    }
+    let sig = 0i64 - code.to_i64()
+    let name_opt = proc_signal_name(sig)
+    if name_opt is .Some(n) {
+        return "signal: ${sig} (${n})"
+    }
+    "signal: ${sig}"
+}
+
+priv fn proc_sig_kind(signal: str) -> i32 fails { ChaosError } {
+    if signal == "TERM" { return SIG_TERM }
+    if signal == "KILL" { return SIG_KILL }
+    if signal == "STOP" { return SIG_STOP }
+    if signal == "CONT" { return SIG_CONT }
+    fail cerr("unknown signal ${signal}")
+}
+
+pub fn proc_is_locked(path: str) -> bool needs { ChaosOs } fails { ChaosError } {
+    os_try_flock_check(path)?
+}
+
+priv fn proc_run_tool(prog: str, args: [str]) -> (i32, Vec<u8>, Vec<u8>) needs { ChaosOs } fails { ChaosError } {
+    let spec = CmdSpec.new(prog)
+    for a in args {
+        spec.args.push(a.clone())
+    }
+    let no_stdin: Option<Vec<u8>> = .None
+    let r = os_run_output(spec, no_stdin)?
+    r
+}
+
+priv fn proc_lsof_pids(path: str) -> Vec<u32> needs { ChaosOs } fails { ChaosError } {
+    let res = try {
+        proc_run_tool("lsof", ["-nP", "-t", path.clone()])?
+    } catch {
+        e => {
+            if std.os.windows() {
+                return Vec.new<u32>()
+            }
+            fail e
+        }
+    }
+    let stdout = res.1
+    let text = std.text.from_utf8_lossy(stdout.view_of())
+    let out = Vec.new<u32>()
+    for line in std.text.lines(text) {
+        let t = std.text.trim(line)
+        if parse_u32_opt(t) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn proc_lsof_single(path: str) -> Option<u32> needs { ChaosOs } fails { ChaosError } {
+    let res = try {
+        proc_run_tool("lsof", ["-nP", "-t", path.clone()])?
+    } catch {
+        e => {
+            if std.os.windows() {
+                return .None
+            }
+            fail e
+        }
+    }
+    let stdout = res.1
+    let text = std.text.from_utf8_lossy(stdout.view_of())
+    let trimmed = std.text.trim(text)
+    parse_u32_opt(trimmed)
+}
+
+priv fn proc_cmdline(pid: u32) -> str needs { ChaosOs } fails { ChaosError } {
+    let listed = os_proc_list()
+    match listed {
+        .Some(list) => {
+            for p in list {
+                if p.pid == pid {
+                    return p.cmdline.clone()
+                }
+            }
+            return ""
+        }
+        .None => {}
+    }
+    if std.os.windows() {
+        return ""
+    }
+    let pid_s = "${pid}"
+    let res = proc_run_tool("ps", ["-ww", "-p", pid_s, "-o", "command="])?
+    let stdout = res.1
+    std.text.from_utf8_lossy(stdout.view_of())
+}
+
+priv fn proc_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn proc_skip_ws(line: str, from: u64) -> u64 {
+    let i = from
+    let n = line.len()
+    while i < n && proc_is_ws(line.byte(i)) {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn proc_push_ps_proc(mut out: Vec<ProcInfo>, line: str) {
+    let n = line.len()
+    let i = proc_skip_ws(line, 0u64)
+    let p0 = i
+    while i < n && !proc_is_ws(line.byte(i)) {
+        i = i + 1u64
+    }
+    if i == p0 {
+        return
+    }
+    let pid_s = line[p0..i].clone()
+    let pid_opt = parse_u32_opt(pid_s)
+    let pid = match pid_opt {
+        .Some(v) => v,
+        .None => { return }
+    }
+    i = proc_skip_ws(line, i)
+    let p1 = i
+    while i < n && !proc_is_ws(line.byte(i)) {
+        i = i + 1u64
+    }
+    if i == p1 {
+        return
+    }
+    let ppid_s = line[p1..i].clone()
+    let ppid_opt = parse_u32_opt(ppid_s)
+    let ppid = match ppid_opt {
+        .Some(v) => v,
+        .None => { return }
+    }
+    i = proc_skip_ws(line, i)
+    let cmd = line[i..n].clone()
+    out.push(ProcInfo { pid: pid, ppid: ppid, state: "", cmdline: cmd })
+}
+
+priv fn proc_list_all() -> Vec<ProcInfo> needs { ChaosOs } fails { ChaosError } {
+    let listed = os_proc_list()
+    match listed {
+        .Some(list) => { return list }
+        .None => {}
+    }
+    if std.os.windows() {
+        fail cerr("process audit unavailable")
+    }
+    let res = proc_run_tool("ps", ["-axww", "-o", "pid=,ppid=,command="])?
+    if res.0 != 0i32 {
+        fail cerr("process audit unavailable")
+    }
+    let stdout = res.1
+    let text = std.text.from_utf8_lossy(stdout.view_of())
+    let out = Vec.new<ProcInfo>()
+    for line in std.text.lines(text) {
+        proc_push_ps_proc(mut out, line)
+    }
+    out
+}
+
+priv fn proc_sort_pids(mut pids: Vec<u32>) {
+    let n = pids.len()
+    let k: u64 = 1u64
+    while k < n {
+        let key: u32 = pids[k]
+        let j = k
+        let go = true
+        while j > 0u64 && go {
+            if pids[j - 1u64] > key {
+                pids[j] = pids[j - 1u64]
+                j = j - 1u64
+            } else {
+                go = false
+            }
+        }
+        pids[j] = key
+        k = k + 1u64
+    }
+}
+
+priv fn proc_fmt_pids_debug(pids: [u32]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < pids.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("${pids[i]}")
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+pub fn proc_broker_for(rt: str, lock_name: str, role_flag: str) -> Option<u32> needs { ChaosOs } fails { ChaosError } {
+    let lock = path_join2(rt, "farm", lock_name)
+    let attempt: u64 = 0u64
+    while attempt < 4u64 {
+        if !proc_is_locked(lock)? {
+            return .None
+        }
+        let pids = proc_lsof_pids(lock)?
+        let owner: Option<u32> = .None
+        for pid in pids {
+            if pid <= 1u32 {
+                continue
+            }
+            let text = proc_cmdline(pid)?
+            if std.text.contains(text, "ba-daemon") && std.text.contains(text, role_flag) {
+                if owner is .Some(_) {
+                    fail cerr("ambiguous ${lock_name} owner")
+                }
+                owner = .Some(pid)
+            }
+        }
+        if owner is .Some(p) {
+            if proc_is_locked(lock)? {
+                return .Some(p)
+            }
+        }
+        sleep_ms(40u64)
+        attempt = attempt + 1u64
+    }
+    fail cerr("${lock_name} owner not identifiable")
+}
+
+pub fn proc_stop_role_broker(rt: str, lock_name: str, role_flag: str, signal: str) needs { ChaosOs } fails { ChaosError } {
+    let first_opt = proc_broker_for(rt, lock_name, role_flag)?
+    let first_pid = match first_opt {
+        .Some(p) => p,
+        .None => {
+            ensure_ok(signal == "TERM", "${role_flag} was not running")?
+            return
+        }
+    }
+    let lock = path_join2(rt, "farm", lock_name)
+    let sigs = Vec.new<str>()
+    sigs.push(signal.clone())
+    sigs.push("KILL")
+    for sig in sigs {
+        let cur_opt = proc_broker_for(rt, lock_name, role_flag)?
+        let current = match cur_opt {
+            .Some(p) => p,
+            .None => { return }
+        }
+        ensure_ok(current == first_pid, "${lock_name} changed owner")?
+        let kind = proc_sig_kind(sig)?
+        let signaled = try {
+            os_signal_pid(first_pid, kind, false)?
+            true
+        } catch {
+            ChaosError { .. } => false
+        }
+        let is_locked = proc_is_locked(lock)?
+        ensure_ok(signaled || !is_locked, "${role_flag} signal failed")?
+        let end = now_mono_ns() + 4000000000u64
+        while now_mono_ns() < end {
+            if !proc_is_locked(lock)? {
+                return
+            }
+            sleep_ms(50u64)
+        }
+        if signal == "KILL" {
+            break
+        }
+    }
+    fail cerr("${lock_name} was not released")
+}
+
+pub fn proc_stop_broker(rt: str, signal: str) needs { ChaosOs } fails { ChaosError } {
+    proc_stop_role_broker(rt, "broker.lock", "--farm-home", signal)?
+}
+
+pub fn proc_session_locked(rt: str, session: str) -> bool needs { ChaosOs } fails { ChaosError } {
+    let lock = path_join2(rt, "sessions", "${session}.lock")
+    let r = proc_is_locked(lock)?
+    r
+}
+
+pub fn proc_session_pid(rt: str, session: str) -> Option<u32> needs { ChaosOs } fails { ChaosError } {
+    let lock = path_join2(rt, "sessions", "${session}.lock")
+    if !proc_is_locked(lock)? {
+        return .None
+    }
+    let pids = proc_lsof_pids(lock)?
+    for pid in pids {
+        if pid <= 1u32 {
+            continue
+        }
+        let desc = proc_cmdline(pid)?
+        if std.text.contains(desc, "ba-daemon") {
+            return .Some(pid)
+        }
+    }
+    .None
+}
+
+pub fn proc_child_cycles_workers(parent_pid: u32) -> Vec<u32> needs { ChaosOs } fails { ChaosError } {
+    let list = proc_list_all()?
+    let pids = Vec.new<u32>()
+    for p in list {
+        if p.ppid == parent_pid && p.pid > 1u32
+            && (std.text.contains(p.cmdline, "ba-cycles-worker")
+                || std.text.contains(p.cmdline, "ba-blood-cycles-worker")) {
+            pids.push(p.pid)
+        }
+    }
+    proc_sort_pids(mut pids)
+    pids
+}
+
+priv fn proc_canon_or(raw: str) -> str needs { std.sys.Fs } {
+    let r: Result<str, ChaosError> = try path_canonical(raw)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => raw.clone()
+    }
+}
+
+priv fn proc_bytes_has_env_kv(data: [u8], needle: str) -> bool {
+    let nb = std.bytes.of_str(needle)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n = data.len()
+    while i <= n {
+        if i == n || data[i] == 0u8 {
+            let seg_len = i - start
+            if seg_len == nb.len() {
+                let eq = true
+                let j: u64 = 0u64
+                while j < seg_len && eq {
+                    if data[start + j] != nb[j] {
+                        eq = false
+                    }
+                    j = j + 1u64
+                }
+                if eq {
+                    return true
+                }
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn proc_runtime_cycles_workers(rt: str) -> Vec<u32> needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let list = proc_list_all()?
+    let marker = proc_canon_or(rt)
+    let needle = "BAKU_RUNTIME_DIR=${marker}"
+    let pids = Vec.new<u32>()
+    for p in list {
+        if !(std.text.contains(p.cmdline, "ba-cycles-worker")
+            || std.text.contains(p.cmdline, "ba-blood-cycles-worker")) {
+            continue
+        }
+        if p.pid <= 1u32 {
+            continue
+        }
+        let matched = std.text.contains(p.cmdline, marker)
+        let final_match = if matched {
+            true
+        } else if std.os.linux() {
+            let env_path = "/proc/${p.pid}/environ"
+            let env_bytes = try {
+                fs_read(env_path)?
+            } catch {
+                ChaosError { .. } => Vec.new<u8>()
+            }
+            env_bytes.len() > 0u64 && proc_bytes_has_env_kv(env_bytes.view_of(), needle)
+        } else {
+            false
+        }
+        if final_match {
+            pids.push(p.pid)
+        }
+    }
+    proc_sort_pids(mut pids)
+    pids
+}
+
+pub fn proc_renderer_pids(rt: str, private_dir: str) -> Vec<u32> needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let list = proc_list_all()?
+    let marker = private_dir.clone()
+    let session = path_join2(rt, "sessions", "chaos.lock")
+    let owner: Option<u32> = if fs_is_file(session) {
+        proc_lsof_single(session)?
+    } else {
+        .None
+    }
+    let pids = Vec.new<u32>()
+    for p in list {
+        let match_owner = false
+        match owner {
+            .Some(op) => {
+                if p.ppid == op {
+                    match_owner = true
+                }
+            }
+            .None => {}
+        }
+        let has_marker = std.text.contains(p.cmdline, marker)
+        let has_role = std.text.contains(p.cmdline, "--render-child")
+            || std.text.contains(p.cmdline, "--render-worker")
+        if (has_marker || match_owner) && has_role {
+            pids.push(p.pid)
+        }
+    }
+    proc_sort_pids(mut pids)
+    pids
+}
+
+pub fn proc_kill_pids(pids: [u32]) -> u64 needs { ChaosOs } fails { ChaosError } {
+    let killed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pids.len() {
+        let pid: u32 = pids[i]
+        ensure_ok(pid > 1u32, "refusing to signal pid ${pid}")?
+        ensure_ok(pid <= 2147483647u32, "pid out of range")?
+        let inc = try {
+            os_signal_pid(pid, SIG_KILL, false)?
+            1u64
+        } catch {
+            e => {
+                if e.io_kind == .NotFound {
+                    0u64
+                } else {
+                    fail cerr_ctx("SIGKILL pid ${pid}", e)
+                }
+            }
+        }
+        killed = killed + inc
+        i = i + 1u64
+    }
+    let until = now_mono_ns() + 5000000000u64
+    while now_mono_ns() < until {
+        let any_alive = false
+        let j: u64 = 0u64
+        while j < pids.len() {
+            if os_proc_alive(pids[j]) {
+                any_alive = true
+                break
+            }
+            j = j + 1u64
+        }
+        if !any_alive {
+            return killed
+        }
+        sleep_ms(25u64)
+    }
+    fail cerr("killed worker process did not exit within 5s: ${proc_fmt_pids_debug(pids)}")
+}
+
+pub fn proc_stop_session(h: Harness, session: str) needs { ChaosOs } fails { ChaosError } {
+    let lock = path_join2(h.rt, "sessions", "${session}.lock")
+    if proc_is_locked(lock)? {
+        let cmd = proc_isolated(h, h.cfg.home.ba_bin)
+        cmd.args.push("daemon")
+        cmd.args.push("stop")
+        cmd.args.push("--session")
+        cmd.args.push(session.clone())
+        cmd.args.push("--kill")
+        cmd.stdout_mode = IO_NULL
+        cmd.stderr_mode = IO_NULL
+        let child = os_spawn(cmd)?
+        let end = now_mono_ns() + 45000000000u64
+        loop {
+            let tw = try {
+                child.try_wait()?
+            } catch {
+                e => {
+                    child.close()
+                    fail e
+                }
+            }
+            match tw {
+                .Some(code) => {
+                    child.close()
+                    ensure_ok(code == 0i32, "session ${session} supervisor failed: ${proc_status_str(code)}")?
+                    break
+                }
+                .None => {}
+            }
+            if now_mono_ns() >= end {
+                child.kill()
+                let _ = try { child.wait()? } catch { ChaosError { .. } => 0i32 }
+                child.close()
+                fail cerr("session ${session} supervisor timeout")
+            }
+            sleep_ms(50u64)
+        }
+    }
+    ensure_ok(!proc_is_locked(lock)?, "session ${session} still running")?
+}
+
+pub fn proc_shutdown(h: Harness) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    proc_stop_session(h, "chaos")?
+    let sessions_dir = path_join(h.rt, "sessions")
+    let listed: Result<Vec<std.sys.DirEntry>, ChaosError> = try fs_list(sessions_dir)
+    match listed {
+        .Ok(entries) => {
+            for e in entries {
+                if std.text.ends_with(e.name, ".lock") && e.name.len() > 5u64 {
+                    let stem = e.name[0u64..e.name.len() - 5u64].clone()
+                    if stem != "chaos" {
+                        proc_stop_session(h, stem)?
+                    }
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    let rp = proc_renderer_pids(h.rt, h.private_dir)?
+    ensure_ok(rp.len() == 0u64, "orphan renderer")?
+    let end = now_mono_ns() + 3000000000u64
+    loop {
+        let orphans = proc_runtime_cycles_workers(h.rt)?
+        if orphans.len() == 0u64 {
+            break
+        }
+        if now_mono_ns() >= end {
+            fail cerr("orphan ba-cycles-worker processes: ${proc_fmt_pids_debug(orphans.view_of())}")
+        }
+        sleep_ms(50u64)
+    }
+}
+
+pub fn proc_home_fds(rt: str) -> u64 needs { ChaosOs } fails { ChaosError } {
+    let bopt = proc_broker_for(rt, "broker.lock", "--farm-home")?
+    let pid = match bopt {
+        .Some(p) => p,
+        .None => { fail cerr("no live Home broker") }
+    }
+    let counted = os_proc_fd_count(pid)
+    if counted is .Some(n) {
+        return n
+    }
+    if !std.os.windows() && !std.os.linux() {
+        let pid_s = "${pid}"
+        let res = proc_run_tool("lsof", ["-nP", "-a", "-p", pid_s, "-Ff"])?
+        if res.0 != 0i32 {
+            fail cerr("cannot count broker descriptors")
+        }
+        let stdout = res.1
+        let text = std.text.from_utf8_lossy(stdout.view_of())
+        let count: u64 = 0u64
+        for line in std.text.lines(text) {
+            if std.text.starts_with(line, "f") && line.len() > 1u64 {
+                let tail = line[1u64..line.len()].clone()
+                let rest = std.text.trim(tail)
+                if parse_u32_opt(rest) is .Some(_) {
+                    count = count + 1u64
+                }
+            }
+        }
+        return count
+    }
+    fail cerr("cannot count broker descriptors")
+}

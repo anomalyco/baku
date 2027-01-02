@@ -1,0 +1,248 @@
+namespace ba_core
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+pub fn err(msg: str) -> Error {
+    Error { message: msg.clone() }
+}
+
+pub fn Error.format(e: Error) -> str {
+    e.message.clone()
+}
+
+pub fn ctx(e: Error, msg: str) -> Error {
+    err("${msg}: ${e.message}")
+}
+
+pub fn from_blend(e: ba_blend.BlendError) -> Error {
+    err(ba_blend.BlendError.format(e))
+}
+
+pub fn from_bsg(e: ba_scene_graph.BsgError) -> Error {
+    err(ba_scene_graph.BsgError.format(e))
+}
+
+pub fn from_io(e: std.sys.IoError) -> Error {
+    err(std.text.show(e))
+}
+
+pub fn from_json(e: std.json.Bad) -> Error {
+    err(std.json.Bad.format(e))
+}
+
+pub fn from_malformed(e: std.Malformed) -> Error {
+    err("malformed input at byte ${e.at}")
+}
+
+pub fn from_img(e: image.Error) -> Error {
+    let m: str = match e {
+        .Malformed => "image: malformed input"
+        .Unsupported => "image: unsupported format"
+        .PixelLimit { w, h } => "image: pixel limit ${w}x${h}"
+    }
+    err(m)
+}
+
+pub fn from_exr(e: ba_core.exr.Error) -> Error {
+    err(std.text.show(e))
+}
+
+pub fn from_csg(e: ba_core.csg.Error) -> Error {
+    err(std.text.show(e))
+}
+
+pub fn from_zstd(e: std.compress.zstd.Error) -> Error {
+    let m: str = match e {
+        .BadMagic => "zstd: bad magic"
+        .Corrupt => "zstd: corrupt stream"
+        .OutputTooLarge => "zstd: output too large"
+        .UnsupportedDict => "zstd: unsupported dictionary"
+        .DictMismatch => "zstd: dictionary mismatch"
+        .WindowTooLarge => "zstd: window too large"
+        .ChecksumMismatch => "zstd: checksum mismatch"
+        .Truncated => "zstd: truncated stream"
+    }
+    err(m)
+}
+
+pub fn from_deflate(e: std.compress.deflate.Error) -> Error {
+    let m: str = match e {
+        .Malformed => "deflate: malformed stream"
+        .Truncated => "deflate: truncated stream"
+        .OutputTooLarge => "deflate: output too large"
+        .ChecksumMismatch => "deflate: checksum mismatch"
+        .BlockLimit => "deflate: block limit"
+        .UnsupportedDictionary => "deflate: unsupported dictionary"
+    }
+    err(m)
+}
+
+pub fn from_gpu(e: graphics.gpu.Error) -> Error {
+    err(std.text.show(e))
+}
+
+pub fn lift_blend<T>(move r: Result<T, ba_blend.BlendError>) -> Result<T, Error> {
+    match r {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(from_blend(e))
+    }
+}
+
+pub fn lift_bsg<T>(move r: Result<T, ba_scene_graph.BsgError>) -> Result<T, Error> {
+    match r {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(from_bsg(e))
+    }
+}
+
+pub fn lift_str<T>(move r: Result<T, str>) -> Result<T, Error> {
+    match r {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(err(e))
+    }
+}
+
+pub fn ensure(cond: bool, msg: str) -> Result<(), Error> {
+    if cond {
+        return .Ok(())
+    }
+    .Err(err(msg))
+}
+
+pub fn bail<T>(msg: str) -> Result<T, Error> {
+    .Err(err(msg))
+}
+
+pub fn fs_read(path: str) -> Result<Vec<u8>, Error> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read(path)?)
+    } catch {
+        e => .Err(from_io(e))
+    }
+}
+
+pub fn fs_read_text(path: str) -> Result<str, Error> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, path: p } => .Err(err("${std.sys.IoKind.message(kind)}: ${p}"))
+        std.Malformed { at } => .Err(err("invalid UTF-8 at byte ${at}"))
+    }
+}
+
+pub fn fs_write(path: str, bytes: [u8]) -> Result<(), Error> needs { std.sys.Fs } {
+    let v: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    v.push_bytes(bytes)
+    try {
+        .Ok(std.sys.Fs.write(path, v)?)
+    } catch {
+        e => .Err(from_io(e))
+    }
+}
+
+pub fn fs_write_text(path: str, text: str) -> Result<(), Error> needs { std.sys.Fs } {
+    let v: Vec<u8> = Vec.with_capacity<u8>(text.len())
+    v.push_str(text)
+    try {
+        .Ok(std.sys.Fs.write(path, v)?)
+    } catch {
+        e => .Err(from_io(e))
+    }
+}
+
+pub fn fs_exists(path: str) -> Result<bool, Error> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.exists(path)?)
+    } catch {
+        e => .Err(from_io(e))
+    }
+}
+
+pub fn fs_is_file(path: str) -> Result<bool, Error> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        .Ok(st.kind is std.sys.FileKind.File)
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is std.sys.IoKind.NotFound {
+                .Ok(false)
+            } else {
+                .Err(err("${std.sys.IoKind.message(kind)}: ${p}"))
+            }
+        }
+    }
+}
+
+pub fn fs_is_dir(path: str) -> Result<bool, Error> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        .Ok(st.kind is std.sys.FileKind.Dir)
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is std.sys.IoKind.NotFound {
+                .Ok(false)
+            } else {
+                .Err(err("${std.sys.IoKind.message(kind)}: ${p}"))
+            }
+        }
+    }
+}
+
+pub fn fs_mkdir_all(path: str) -> Result<(), Error> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.make_dir_all(path)?)
+    } catch {
+        e => .Err(from_io(e))
+    }
+}
+
+pub fn fs_remove(path: str) -> Result<(), Error> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.remove(path)?)
+    } catch {
+        e => .Err(from_io(e))
+    }
+}
+
+pub fn fs_remove_tree(path: str) -> Result<(), Error> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.remove_tree(path)?)
+    } catch {
+        e => .Err(from_io(e))
+    }
+}
+
+pub fn fs_rename(from: str, to: str) -> Result<(), Error> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.rename(from, to)?)
+    } catch {
+        e => .Err(from_io(e))
+    }
+}
+
+pub fn fs_list(dir: str) -> Result<Vec<std.sys.DirEntry>, Error> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.list(dir)?)
+    } catch {
+        e => .Err(from_io(e))
+    }
+}
+
+pub fn fs_resolve(path: str) -> Result<str, Error> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.resolve(path)?)
+    } catch {
+        e => .Err(from_io(e))
+    }
+}
+
+pub fn fs_stat(path: str) -> Result<std.sys.Stat, Error> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.stat(path)?)
+    } catch {
+        e => .Err(from_io(e))
+    }
+}

@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.mesh.decimate
+
+/// Command name handled by this module.
+pub const CMD: str = "mesh.decimate"
+
+/// `mesh.decimate`: quadric edge collapse of a mesh object down to a triangle
+/// budget. A `ratio` keeps the last legal mesh when constraints stop the
+/// reduction early; an explicit `target_tris` is exact or an error.
+pub fn handle_decimate(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    match ba_commands.core.mesh.remesh_shared.params_map(params, CMD) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let name = ba_commands.core.mesh.remesh_shared.required_object_name(params, "object", CMD)?
+    let ratio = ba_commands.core.mesh.remesh_shared.optional_number(params, "ratio", .None, CMD)?
+
+    let target_tris: Option<u64> = .None
+    let tt_opt = ba_commands.jv.get(params, "target_tris")
+    if tt_opt is .Some(tv) {
+        if !(tv is .Null) {
+            let parsed = ba_commands.core.support.i64_param(params, "target_tris")
+            if parsed is .Some(iv) {
+                if iv < 0i64 {
+                    return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, "'target_tris' must be a positive integer"))
+                }
+                let uv = iv.to_u64()
+                if uv == 0u64 {
+                    return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, "'target_tris' must be at least 1"))
+                }
+                target_tris = .Some(uv)
+            } else {
+                return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, "'target_tris' must be a positive integer"))
+            }
+        }
+    }
+    let has_ratio = ratio is .Some(_)
+    let has_target = target_tris is .Some(_)
+    if has_ratio && has_target {
+        return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, "Provide either ratio or target_tris, not both"))
+    }
+    if !has_ratio && !has_target {
+        return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, "Provide either ratio or target_tris"))
+    }
+    if ratio is .Some(r) {
+        if !std.f64.is_finite(r) || r <= 0.0f64 || r > 1.0f64 {
+            return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, "'ratio' must be in (0, 1]"))
+        }
+    }
+    let preserve_uv_seams = ba_commands.core.mesh.remesh_shared.optional_bool(params, "preserve_uv_seams", true, CMD)?
+    let preserve_boundaries = ba_commands.core.mesh.remesh_shared.optional_bool(params, "preserve_boundaries", true, CMD)?
+    let preserve_sharp = ba_commands.core.mesh.remesh_shared.optional_bool(params, "preserve_sharp", true, CMD)?
+
+    let mm_per_bu = ba_commands.core.mesh.remesh_shared.scene_mm_per_bu(ctx.engine, CMD)?
+    let (object, mesh_handle) = ba_commands.core.mesh.remesh_shared.editable_target(ctx.engine, name, CMD)?
+    let input = ba_commands.core.mesh.remesh_shared.read_operand(ctx.engine, object, mesh_handle, name, mm_per_bu, false, CMD)?
+
+    let input_check = ba_commands.core.mesh.remesh_shared.validate_result(input.mesh, input.slots.len(), CMD)
+    if input_check is .Err(_) {
+        return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, "input mesh '${name}' failed validation"))
+    }
+    let input_tris: u64 = input.mesh.triangles.len()
+    let target: u64 = 0u64
+    if ratio is .Some(r) {
+        let scaled = std.f64.round(input_tris.to_f64() * r)
+        let requested_raw = scaled.to_u64()
+        let requested = if requested_raw < 1u64 { 1u64 } else { requested_raw }
+        // Interior collapses remove triangles in pairs, so a ratio is rounded to
+        // the nearest count a closed or border-preserving mesh can reach.
+        if preserve_boundaries || closed_mesh(input.mesh) {
+            let remove = std.u64.saturating_sub(input_tris, requested)
+            target = std.u64.saturating_sub(input_tris, remove - (remove % 2u64))
+        } else {
+            target = requested
+        }
+    } else {
+        if target_tris is .Some(t) {
+            target = t
+        } else {
+            return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, "Provide either ratio or target_tris"))
+        }
+    }
+    let ratio_f32: f32 = if ratio is .Some(r) {
+        r.to_f32()
+    } else {
+        if input_tris == 0u64 {
+            1.0f32
+        } else {
+            (target.to_f64() / input_tris.to_f64()).to_f32()
+        }
+    }
+    let req = ba_commands.svc.types.DecimateReq {
+        mesh: input.mesh.clone(),
+        ratio: ratio_f32,
+        target_tris: .Some(target),
+        max_error: 0.0f32,
+        preserve_boundary: preserve_boundaries,
+        mode: "collapse",
+        angle_limit: 0.0f32,
+        iterations: 0u32,
+        best_effort: has_ratio,
+        preserve_sharp: preserve_sharp,
+        preserve_uv: preserve_uv_seams,
+        preserve_seams: preserve_uv_seams,
+        sharp_angle_deg: 0.0f32,
+    }
+    let resp = match ba_commands.svc.gpu_geom.RemeshGpuSvc.decimate(req) {
+        .Ok(r) => r
+        .Err(e) => return .Err(ba_commands.core.mesh.remesh_shared.state_error(CMD, "mesh decimation failed: ${e.message}"))
+    }
+    let result = resp.mesh
+    if result.triangles.is_empty() {
+        return .Err(ba_commands.core.mesh.remesh_shared.state_error(CMD, "decimation produced an empty mesh for '${name}'"))
+    }
+    if result.triangles.len() == input_tris {
+        return .Ok(ba_commands.core.mesh.remesh_shared.response(name, input.mesh.positions.len(), input_tris))
+    }
+    match ba_commands.core.mesh.remesh_shared.validate_result(result, input.slots.len(), CMD) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let uv_name: str = match input.uv_name {
+        .Some(u) => u.clone()
+        .None => "UVMap"
+    }
+    let no_slots: Vec<Option<ba_commands.dom.Handle>> = Vec.new<Option<ba_commands.dom.Handle>>()
+    let (vertices, triangles) = ba_commands.core.mesh.remesh_shared.commit_result(mut ctx.engine, name, input, result, no_slots.view_of(), uv_name, CMD)?
+    return .Ok(ba_commands.core.mesh.remesh_shared.response(name, vertices, triangles))
+}
+
+/// Dispatch alias used by the command table.
+pub fn handle(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    handle_decimate(mut ctx, params)
+}
+
+/// True when every edge of the triangle mesh is shared by exactly two faces.
+priv fn closed_mesh(mesh: ba_commands.svc.types.TriMesh) -> bool {
+    let verts = mesh.positions.len()
+    if verts == 0u64 {
+        return false
+    }
+    let tris = mesh.triangles.view_of()
+    ba_commands.math.mesh_is_closed_manifold(verts, tris)
+}

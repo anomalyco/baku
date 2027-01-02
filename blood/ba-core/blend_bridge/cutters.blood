@@ -1,0 +1,304 @@
+namespace ba_core.blend_bridge.cutters
+
+//! Resolve a Boolean modifier's Collection operand into typed mesh cutters.
+//!
+//! Blender stores direct members as CollectionObject links and nested
+//! collections as CollectionChild links. The same object or collection can
+//! appear more than once, and malformed files can contain cycles or dangling
+//! links, so traversal is bounded and deduplicates by (file, block) address.
+//! Linked collections/objects are resolved through LinkedFiles when a base
+//! directory is available, and collection-instancing empties expand their
+//! referenced collection with the instance transform and instance_offset.
+
+const OB_DUPLICOLLECTION: i16 = 256i16
+
+/// A resolved mesh cutter object, possibly residing in a linked library file
+/// or expanded through a collection-instancing Empty.
+pub struct ResolvedCutter {
+    /// 0 for the root .blend, otherwise an index into LinkedFiles.
+    pub file_idx: u64
+    pub object: ba_blend.Object
+    /// Optional prefix transform (empty_world * translate(-instance_offset))
+    /// accumulated from enclosing collection instances.
+    pub instance_xform: Option<math.Mat4>
+}
+
+/// Resolve a local Collection pointer to distinct mesh cutter objects.
+///
+/// Direct objects are returned before nested child collections, each in
+/// Blender list order; repeated objects and collections are visited once,
+/// and skip (the modifier target) is omitted as in Blender's collection
+/// cache. Transforms come from the typed Object records, including
+/// evaluated parent matrices.
+pub fn collection(file: ba_blend.Blend, old: u64, skip: u64) -> Result<Vec<ba_blend.Object>, ba_core.Error> {
+    let resolved = collection_resolved(
+        file,
+        Option.None,
+        old,
+        skip,
+        { _file_idx, obj => ba_core.mat4_from_cols_arr(obj.matrix_world) },
+    )?
+    let out = Vec.with_capacity<ba_blend.Object>(resolved.len())
+    for cutter in resolved {
+        out.push(cutter.object.clone())
+    }
+    .Ok(out)
+}
+
+priv fn doc_for(
+    root: ba_blend.Blend,
+    linked: ba_blend.LinkedFiles,
+    file_idx: u64,
+) -> Result<ba_blend.Blend, ba_core.Error> from { root, linked } {
+    if file_idx == 0u64 {
+        return .Ok(root)
+    }
+    if ba_blend.LinkedFiles.blend(linked, root, file_idx) is .Some(b) {
+        return .Ok(b)
+    }
+    .Err(ba_core.err("missing linked boolean library file #${file_idx}"))
+}
+
+priv fn resolve_id(
+    root: ba_blend.Blend,
+    linked: ba_blend.LinkedFiles,
+    has_linked: bool,
+    file_idx: u64,
+    old: u64,
+    kind: str,
+) -> Result<(u64, u64), ba_core.Error> {
+    let doc = doc_for(root, linked, file_idx)?
+    let value = match doc.get(old) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing boolean ${kind} ${old}"))
+    }
+    if value.ptr("id.lib") != 0u64 || value.ty_eq("ID") {
+        if !has_linked {
+            return .Err(ba_core.err("linked boolean ${kind} '${value.id_name()}' requires a library base directory"))
+        }
+        let (def_file, def_old) = match linked.resolve(root, file_idx, old) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("unresolved linked boolean ${kind} '${value.id_name()}'"))
+        }
+        let def_doc = doc_for(root, linked, def_file)?
+        let def_val = match def_doc.get(def_old) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("missing linked boolean ${kind} ${def_old}"))
+        }
+        let _ = def_val
+        return .Ok((def_file, def_old))
+    }
+    .Ok((file_idx, old))
+}
+
+/// Resolve a Collection pointer (local or linked) to mesh cutter objects,
+/// recursively traversing nested child collections and expanding
+/// collection-instancing empties (OB_DUPLICOLLECTION).
+pub fn collection_resolved(
+    root: ba_blend.Blend,
+    linked: Option<ba_blend.LinkedFiles>,
+    old: u64,
+    skip: u64,
+    world_of: (u64, ba_blend.Object) -> math.Mat4,
+) -> Result<Vec<ResolvedCutter>, ba_core.Error> {
+    ba_core.ensure(old != 0u64, "missing boolean collection")?
+    let cutters = Vec.new<ResolvedCutter>()
+    let seen_direct_objects = Set.new<ba_core.U64Pair>()
+    let seen_direct_collections = Set.new<ba_core.U64Pair>()
+    let instance_stack = Vec.new<ba_core.U64Pair>()
+    let has_linked: bool = linked is .Some(_)
+    let lf: ba_blend.LinkedFiles = if linked is .Some(v) {
+        v
+    } else {
+        ba_blend.LinkedFiles { graph: .None, files: Vec.new<ba_blend.BlendOwned>() }
+    }
+    collect_recursive(
+        root,
+        lf,
+        has_linked,
+        0u64,
+        old,
+        skip,
+        Option.None,
+        world_of,
+        mut seen_direct_collections,
+        mut seen_direct_objects,
+        mut instance_stack,
+        mut cutters,
+    )?
+    .Ok(cutters)
+}
+
+priv fn collect_recursive(
+    root: ba_blend.Blend,
+    linked: ba_blend.LinkedFiles,
+    has_linked: bool,
+    start_file: u64,
+    start_old: u64,
+    skip: u64,
+    instance_xform: Option<math.Mat4>,
+    world_of: (u64, ba_blend.Object) -> math.Mat4,
+    mut seen_collections: Set<ba_core.U64Pair>,
+    mut seen_objects: Set<ba_core.U64Pair>,
+    mut instance_stack: Vec<ba_core.U64Pair>,
+    mut cutters: Vec<ResolvedCutter>,
+) -> Result<(), ba_core.Error> {
+    let pending = Vec.new<ba_core.U64Pair>()
+    pending.push(ba_core.U64Pair { a: start_file, b: start_old })
+    while pending.len() > 0u64 {
+        let item = pending.pop() ?? ba_core.U64Pair { a: 0u64, b: 0u64 }
+        let cur_file = item.a
+        let cur_old = item.b
+        let (col_file, col_old) = resolve_id(root, linked, has_linked, cur_file, cur_old, "collection")?
+        let col_doc = doc_for(root, linked, col_file)?
+        let collection = match col_doc.get(col_old) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("missing boolean collection ${col_old}"))
+        }
+        let key = ba_core.U64Pair { a: col_file, b: col_old }
+        if !seen_collections.insert(key) {
+            continue
+        }
+        ba_core.ensure(
+            collection.ty_eq("Collection"),
+            "boolean collection ${col_old} is a ${collection.ty_str()} placeholder, not a Collection",
+        )?
+        let gobject_ok = if collection.field("gobject") is .Some(v) {
+            v.ty_eq("ListBase")
+        } else {
+            false
+        }
+        let children_ok = if collection.field("children") is .Some(v) {
+            v.ty_eq("ListBase")
+        } else {
+            false
+        }
+        ba_core.ensure(
+            gobject_ok && children_ok,
+            "boolean collection '${collection.id_name()}' has an invalid layout",
+        )?
+
+        for link in collection.list("gobject") {
+            ba_core.ensure(
+                link.ty_eq("CollectionObject"),
+                "boolean collection '${collection.id_name()}' has an invalid object link",
+            )?
+            let object_old = link.ptr("ob")
+            ba_core.ensure(
+                object_old != 0u64,
+                "boolean collection '${collection.id_name()}' has a null object link",
+            )?
+            let (obj_file, obj_old) = resolve_id(root, linked, has_linked, col_file, object_old, "object")?
+            let obj_doc = doc_for(root, linked, obj_file)?
+            let value = match obj_doc.get(obj_old) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("missing boolean object ${obj_old}"))
+            }
+            if instance_xform is .None {
+                if obj_file == 0u64 && obj_old == skip {
+                    continue
+                }
+            }
+            let okey = ba_core.U64Pair { a: obj_file, b: obj_old }
+            if !seen_objects.insert(okey) {
+                continue
+            }
+            ba_core.ensure(
+                value.ty_eq("Object"),
+                "boolean collection '${collection.id_name()}' references non-object type ${value.ty_str()}",
+            )?
+            let object = match obj_doc.object(obj_old) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("boolean collection '${collection.id_name()}' references unreadable object ${obj_old}"))
+            }
+            if object.ty is ba_blend.ObjectType.Empty {
+                if (object.transflag & OB_DUPLICOLLECTION) != 0i16 {
+                    if object.instance_collection != 0u64 {
+                        let (inst_file, inst_old) = resolve_id(
+                            root,
+                            linked,
+                            has_linked,
+                            obj_file,
+                            object.instance_collection,
+                            "collection",
+                        )?
+                        let inst_doc = doc_for(root, linked, inst_file)?
+                        let inst_col = match inst_doc.get(inst_old) {
+                            .Some(v) => v,
+                            .None => return .Err(ba_core.err("missing boolean collection ${inst_old}"))
+                        }
+                        let inst_key = ba_core.U64Pair { a: inst_file, b: inst_old }
+                        ba_core.ensure(
+                            !instance_stack.contains(inst_key),
+                            "cyclic boolean collection instance '${object.name}'",
+                        )?
+                        let offset: math.Vec3 = if inst_col.field("instance_offset") is .Some(_) {
+                            let arr = inst_col.floats3("instance_offset")
+                            math.Vec3.new(arr[0u64], arr[1u64], arr[2u64])
+                        } else {
+                            math.Vec3.ZERO
+                        }
+                        ba_core.ensure(offset.is_finite(), "non-finite collection instance offset")?
+                        let empty_world = world_of(obj_file, object)
+                        let local_xform = empty_world.mul(math.Mat4.from_translation(offset.neg()))
+                        let next_xform = if instance_xform is .Some(prefix) {
+                            prefix.mul(local_xform)
+                        } else {
+                            local_xform
+                        }
+                        instance_stack.push(inst_key)
+                        let inst_seen_cols = Set.new<ba_core.U64Pair>()
+                        let inst_seen_objs = Set.new<ba_core.U64Pair>()
+                        let res = collect_recursive(
+                            root,
+                            linked,
+                            has_linked,
+                            inst_file,
+                            inst_old,
+                            skip,
+                            .Some(next_xform),
+                            world_of,
+                            mut inst_seen_cols,
+                            mut inst_seen_objs,
+                            mut instance_stack,
+                            mut cutters,
+                        )
+                        let _ = instance_stack.pop() ?? ba_core.U64Pair { a: 0u64, b: 0u64 }
+                        res?
+                        continue
+                    }
+                }
+            }
+            ba_core.ensure(
+                object.ty is ba_blend.ObjectType.Mesh,
+                "non-mesh boolean cutter '${object.name}' (${object.kind})",
+            )?
+            cutters.push(ResolvedCutter {
+                file_idx: obj_file
+                object: object
+                instance_xform: instance_xform
+            })
+        }
+
+        let children = Vec.new<ba_core.U64Pair>()
+        for link in collection.list("children") {
+            ba_core.ensure(
+                link.ty_eq("CollectionChild"),
+                "boolean collection '${collection.id_name()}' has an invalid child link",
+            )?
+            let child_old = link.ptr("collection")
+            ba_core.ensure(
+                child_old != 0u64,
+                "boolean collection '${collection.id_name()}' has a missing child collection",
+            )?
+            children.push(ba_core.U64Pair { a: col_file, b: child_old })
+        }
+        // LIFO pending preserves pre-order traversal of Blender's child list.
+        let ci = children.len()
+        while ci > 0u64 {
+            ci -= 1u64
+            pending.push(children[ci])
+        }
+    }
+    .Ok(())
+}

@@ -11,7 +11,7 @@ namespace ba_daemon
 /// `arg` is `listen_fd` encoded as `u64`.
 /// Exits cleanly when `ctx_is_shutdown(ctx)` or when the watcher rebinds and
 /// replaces `ctx.listen_fd_atomic`.
-pub fn server_accept_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock } {
+pub fn server_accept_thread(arg: u64) needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let ctx = ctx_load()
     let listen_fd = arg.to_i32()
     if listen_fd < 0 {
@@ -99,7 +99,7 @@ pub fn server_accept_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdi
 /// `arg` is a `box` handle storing `(fd: i32 LE, conn_id: u64 LE)`.
 /// Releases `arg`, routes by 4-byte preface (BKU1 / BKU2 / BAKU+ver / legacy v6),
 /// and always unregisters/closes `fd` and decrements `connections` & `active_threads`.
-pub fn server_conn_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, ba_supervisor.SupOs, std.sys.Fs } {
+pub fn server_conn_thread(arg: u64) needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env } {
     let ctx = ctx_load()
     let raw = os_box_get(arg)
     Os.box_release(arg)
@@ -131,7 +131,7 @@ pub fn server_conn_thread(arg: u64) needs { Os, ba_bridge.Bridge, std.sys.Stdio,
     ctx_thread_leave(ctx)
 }
 
-priv fn server_dispatch_conn(ctx: DaemonCtx, fd: i32) needs { Os, ba_bridge.Bridge, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, ba_supervisor.SupOs, std.sys.Fs } {
+priv fn server_dispatch_conn(ctx: DaemonCtx, fd: i32) needs { Os, ba_host.HostOs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, ba_supervisor.SupOs, std.sys.Fs, std.sys.Env } {
     let meta = ctx_get_meta(ctx)
     let pre = match proto_read_exact(ctx, fd, BKU1_PREFACE_LEN) {
         .Ok { data } => move data,

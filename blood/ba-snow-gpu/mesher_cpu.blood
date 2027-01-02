@@ -1,0 +1,1785 @@
+namespace ba_snow_gpu
+
+// CPU-side brick cache, macro-tile cache, vertex packers, mesh unpackers and
+// boundary skirt conformance for the snow Surface Nets mesher. Exact pure-Blood
+// port of the CPU halves of crates/ba-snow-gpu/src/mesher.rs,
+// mesh_refine.rs, and cover.rs.
+
+pub const COMMIT_RADIUS: u32 = 3u32
+pub const REFINE_HALO_RADIUS: u32 = 3u32
+pub const FIELD_HALO_RADIUS: u32 = 1u32
+pub const MESH_HALO_BLOCKS: u32 = 3u32
+pub const SLAB_PARTICLE_TARGET: u64 = 4_000_000u64
+
+priv const mc_FLAG_FULL: u8 = 1u8
+priv const mc_FLAG_INSIDE: u8 = 2u8
+priv const mc_FLAG_CAND: u8 = 4u8
+priv const mc_FLAG_VISITED: u8 = 8u8
+priv const mc_TILE_BLOCKS: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// Packed GPU vertex and refined vertex ABIs
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct PackedVertex {
+    pub position: [f32; 3]
+    pub normal: u32
+    pub surface: u32
+    pub velocity: [u32; 2]
+    pub spare: u32
+}
+
+pub fn PackedVertex.default() -> PackedVertex {
+    PackedVertex {
+        position: [0.0f32, 0.0f32, 0.0f32],
+        normal: 0u32,
+        surface: 0u32,
+        velocity: [0u32, 0u32],
+        spare: 0u32,
+    }
+}
+
+/// Writes the 32-byte little-endian packed vertex ABI into b.
+pub fn PackedVertex.pack_into(p: PackedVertex, mut b: std.bytes.Bytes) {
+    push_f32_le(mut b, p.position[0])
+    push_f32_le(mut b, p.position[1])
+    push_f32_le(mut b, p.position[2])
+    b.push_u32_le(p.normal)
+    b.push_u32_le(p.surface)
+    b.push_u32_le(p.velocity[0])
+    b.push_u32_le(p.velocity[1])
+    b.push_u32_le(p.spare)
+}
+
+/// Reads one 32-byte little-endian packed vertex at byte offset at.
+pub fn PackedVertex.unpack_at(bs: [u8], at: u64) -> PackedVertex {
+    PackedVertex {
+        position: [
+            load_f32_le(bs, at),
+            load_f32_le(bs, at + 4u64),
+            load_f32_le(bs, at + 8u64),
+        ],
+        normal: std.bytes.load_u32_le(bs, at + 12u64),
+        surface: std.bytes.load_u32_le(bs, at + 16u64),
+        velocity: [
+            std.bytes.load_u32_le(bs, at + 20u64),
+            std.bytes.load_u32_le(bs, at + 24u64),
+        ],
+        spare: std.bytes.load_u32_le(bs, at + 28u64),
+    }
+}
+
+@derive(Copy)
+pub struct RefinedVertex {
+    pub pos: [f32; 3]
+    pub vel_xy: u32
+    pub nrm: [f32; 3]
+    pub vel_z_glaze: u32
+    pub surf: [u32; 2]
+    pub stain: [u32; 2]
+}
+
+pub fn RefinedVertex.default() -> RefinedVertex {
+    RefinedVertex {
+        pos: [0.0f32, 0.0f32, 0.0f32],
+        vel_xy: 0u32,
+        nrm: [0.0f32, 0.0f32, 0.0f32],
+        vel_z_glaze: 0u32,
+        surf: [0u32, 0u32],
+        stain: [0u32, 0u32],
+    }
+}
+
+/// Writes the 48-byte little-endian refined vertex ABI into b.
+pub fn RefinedVertex.pack_into(v: RefinedVertex, mut b: std.bytes.Bytes) {
+    push_f32_le(mut b, v.pos[0])
+    push_f32_le(mut b, v.pos[1])
+    push_f32_le(mut b, v.pos[2])
+    b.push_u32_le(v.vel_xy)
+    push_f32_le(mut b, v.nrm[0])
+    push_f32_le(mut b, v.nrm[1])
+    push_f32_le(mut b, v.nrm[2])
+    b.push_u32_le(v.vel_z_glaze)
+    b.push_u32_le(v.surf[0])
+    b.push_u32_le(v.surf[1])
+    b.push_u32_le(v.stain[0])
+    b.push_u32_le(v.stain[1])
+}
+
+/// Reads one 48-byte little-endian refined vertex at byte offset at.
+pub fn RefinedVertex.unpack_at(bs: [u8], at: u64) -> RefinedVertex {
+    RefinedVertex {
+        pos: [
+            load_f32_le(bs, at),
+            load_f32_le(bs, at + 4u64),
+            load_f32_le(bs, at + 8u64),
+        ],
+        vel_xy: std.bytes.load_u32_le(bs, at + 12u64),
+        nrm: [
+            load_f32_le(bs, at + 16u64),
+            load_f32_le(bs, at + 20u64),
+            load_f32_le(bs, at + 24u64),
+        ],
+        vel_z_glaze: std.bytes.load_u32_le(bs, at + 28u64),
+        surf: [
+            std.bytes.load_u32_le(bs, at + 32u64),
+            std.bytes.load_u32_le(bs, at + 36u64),
+        ],
+        stain: [
+            std.bytes.load_u32_le(bs, at + 40u64),
+            std.bytes.load_u32_le(bs, at + 44u64),
+        ],
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BlockHash {
+    pub key: u32
+    pub flags: u32
+    pub h0: u32
+    pub h1: u32
+    pub h2: u32
+    pub h3: u32
+}
+
+pub fn BlockHash.default() -> BlockHash {
+    BlockHash {
+        key: 0u32,
+        flags: 0u32,
+        h0: 0u32,
+        h1: 0u32,
+        h2: 0u32,
+        h3: 0u32,
+    }
+}
+
+/// Reads one 24-byte little-endian block hash record at byte offset at.
+pub fn BlockHash.unpack_at(bs: [u8], at: u64) -> BlockHash {
+    BlockHash {
+        key: std.bytes.load_u32_le(bs, at),
+        flags: std.bytes.load_u32_le(bs, at + 4u64),
+        h0: std.bytes.load_u32_le(bs, at + 8u64),
+        h1: std.bytes.load_u32_le(bs, at + 12u64),
+        h2: std.bytes.load_u32_le(bs, at + 16u64),
+        h3: std.bytes.load_u32_le(bs, at + 20u64),
+    }
+}
+
+pub struct GpuBrickInfo {
+    pub mask: [u32; 16]
+    pub vertex: u32
+    pub quad: u32
+}
+
+pub fn GpuBrickInfo.default() -> GpuBrickInfo {
+    GpuBrickInfo {
+        mask: [0u32; 16],
+        vertex: 0u32,
+        quad: 0u32,
+    }
+}
+
+/// Reads one 72-byte little-endian brick info record at byte offset at.
+pub fn GpuBrickInfo.unpack_at(bs: [u8], at: u64) -> GpuBrickInfo {
+    let mask: [u32; 16] = [0u32; 16]
+    let i = 0u64
+    while i < 16u64 {
+        mask[i] = std.bytes.load_u32_le(bs, at + i * 4u64)
+        i += 1u64
+    }
+    GpuBrickInfo {
+        mask: mask,
+        vertex: std.bytes.load_u32_le(bs, at + 64u64),
+        quad: std.bytes.load_u32_le(bs, at + 68u64),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+priv fn mc_pages_eq(a: [u32; 3], b: [u32; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn mc_mask_eq(a: [u32; 16], b: [u32; 16]) -> bool {
+    let i = 0u64
+    while i < 16u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mc_hash4_eq(a: [u32; 4], b: [u32; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+priv fn mc_unpack_u16x4(words: [u32; 2]) -> [f32; 4] {
+    let inv: f32 = 1.0f32 / 65535.0f32
+    [
+        (words[0] & 0xffffu32).to_u16().to_f32() * inv,
+        (words[0] >> 16u32).to_u16().to_f32() * inv,
+        (words[1] & 0xffffu32).to_u16().to_f32() * inv,
+        (words[1] >> 16u32).to_u16().to_f32() * inv,
+    ]
+}
+
+priv fn mc_unpack_vel_fields(vel_xy: u32, vel_z_glaze: u32) -> [f32; 3] {
+    [
+        f16_to_f32((vel_xy & 0xffffu32).to_u16()),
+        f16_to_f32((vel_xy >> 16u32).to_u16()),
+        f16_to_f32((vel_z_glaze & 0xffffu32).to_u16()),
+    ]
+}
+
+priv fn mc_unpack_glaze_word(vel_z_glaze: u32) -> f32 {
+    (vel_z_glaze >> 16u32).to_u16().to_f32() * (1.0f32 / 65535.0f32)
+}
+
+priv fn mc_unpack_u8x4_word(word: u32) -> [f32; 4] {
+    [
+        (word & 0xffu32).to_f32() / 255.0f32,
+        ((word >> 8u32) & 0xffu32).to_f32() / 255.0f32,
+        ((word >> 16u32) & 0xffu32).to_f32() / 255.0f32,
+        (word >> 24u32).to_f32() / 255.0f32,
+    ]
+}
+
+priv fn mc_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn mc_norm3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2: f32 = mc_dot3(v, v)
+    if std.f32.is_finite(l2) && l2 > 1.0e-18f32 {
+        let inv: f32 = 1.0f32 / std.f32.sqrt(l2)
+        return [v[0] * inv, v[1] * inv, v[2] * inv]
+    }
+    fallback
+}
+
+priv fn mc_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t: f32 = std.f32.clamp((x - edge0) / (edge1 - edge0), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn mc_smootherstep_deriv(t: f32) -> f32 {
+    if t <= 0.0f32 || t >= 1.0f32 {
+        return 0.0f32
+    }
+    30.0f32 * t * t * (t - 1.0f32) * (t - 1.0f32)
+}
+
+priv fn mc_octahedral(bits: u32) -> [f32; 3] {
+    let lo: u32 = bits & 0xffffu32
+    let hi: u32 = (bits >> 16u32) & 0xffffu32
+    let xv: i32 = lo.to_i16().to_i32()
+    let yv: i32 = hi.to_i16().to_i32()
+    let x0: f32 = std.f32.max(xv.to_f32(), -32767.0f32) / 32767.0f32
+    let y0: f32 = std.f32.max(yv.to_f32(), -32767.0f32) / 32767.0f32
+    let x = x0
+    let y = y0
+    let z: f32 = 1.0f32 - std.f32.abs(x0) - std.f32.abs(y0)
+    if z < 0.0f32 {
+        let nx: f32 = std.f32.copysign(1.0f32 - std.f32.abs(y0), x0)
+        let ny: f32 = std.f32.copysign(1.0f32 - std.f32.abs(x0), y0)
+        x = nx
+        y = ny
+    }
+    let l: f32 = std.f32.sqrt(x * x + y * y + z * z)
+    [x / l, y / l, z / l]
+}
+
+priv fn mc_tri_area_sq(positions: [[f32; 3]], i0: u32, i1: u32, i2: u32) -> f64 {
+    if i0 == i1 || i1 == i2 || i2 == i0 {
+        return 0.0f64
+    }
+    let n: u64 = positions.len()
+    let a0: u64 = i0.to_u64()
+    let a1: u64 = i1.to_u64()
+    let a2: u64 = i2.to_u64()
+    if a0 >= n || a1 >= n || a2 >= n {
+        return 0.0f64
+    }
+    let a: [f32; 3] = positions[a0]
+    let b: [f32; 3] = positions[a1]
+    let c: [f32; 3] = positions[a2]
+    let ab0: f64 = b[0].to_f64() - a[0].to_f64()
+    let ab1: f64 = b[1].to_f64() - a[1].to_f64()
+    let ab2: f64 = b[2].to_f64() - a[2].to_f64()
+    let ac0: f64 = c[0].to_f64() - a[0].to_f64()
+    let ac1: f64 = c[1].to_f64() - a[1].to_f64()
+    let ac2: f64 = c[2].to_f64() - a[2].to_f64()
+    let cx: f64 = ab1 * ac2 - ab2 * ac1
+    let cy: f64 = ab2 * ac0 - ab0 * ac2
+    let cz: f64 = ab0 * ac1 - ab1 * ac0
+    let len_sq: f64 = cx * cx + cy * cy + cz * cz
+    if std.f64.is_finite(len_sq) {
+        return len_sq
+    }
+    0.0f64
+}
+
+priv fn mc_flip_degenerate_quad_diagonals(positions: [[f32; 3]], mut indices: [u32]) {
+    let nquads: u64 = indices.len() / 6u64
+    let qi = 0u64
+    while qi < nquads {
+        let base: u64 = qi * 6u64
+        let q0: u32 = indices[base]
+        let q1: u32 = indices[base + 1u64]
+        let q2: u32 = indices[base + 2u64]
+        let r0: u32 = indices[base + 3u64]
+        let r2: u32 = indices[base + 4u64]
+        let q3: u32 = indices[base + 5u64]
+        if r0 == q0 && r2 == q2 {
+            let ac1: f64 = mc_tri_area_sq(positions, q0, q1, q2)
+            let ac2: f64 = mc_tri_area_sq(positions, q0, q2, q3)
+            let min_ac: f64 = std.f64.min(ac1, ac2)
+            if min_ac <= 0.0f64 {
+                let bd1: f64 = mc_tri_area_sq(positions, q1, q2, q3)
+                let bd2: f64 = mc_tri_area_sq(positions, q1, q3, q0)
+                let min_bd: f64 = std.f64.min(bd1, bd2)
+                if min_bd > 0.0f64 {
+                    indices[base] = q1
+                    indices[base + 1u64] = q2
+                    indices[base + 2u64] = q3
+                    indices[base + 3u64] = q1
+                    indices[base + 4u64] = q3
+                    indices[base + 5u64] = q0
+                }
+            }
+        }
+        qi += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mesh unpackers
+// ---------------------------------------------------------------------------
+
+/// Unpacks GPU-refined vertices and index bytes into a SnowMesh, mirroring
+/// mesh_refine.unpack_refined (f32 position/normal, unorm16 surface/stain/
+/// glaze, f16 velocity).
+pub fn mc_unpack_refined(
+    refined_bytes: [u8],
+    vert_count: u64,
+    index_bytes: [u8],
+    with_stain: bool,
+) -> SnowMesh {
+    let n: u64 = vert_count
+    let n_idx: u64 = index_bytes.len() / 4u64
+    let positions: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let normals: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let surface: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let velocities: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let indices: Vec<u32> = Vec.filled<u32>(n_idx, 0u32)
+    let stain: Vec<[f32; 4]> = if with_stain {
+        Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    } else {
+        Vec.new<[f32; 4]>()
+    }
+    let glaze: Vec<f32> = if with_stain {
+        Vec.filled<f32>(n, 0.0f32)
+    } else {
+        Vec.new<f32>()
+    }
+    let i = 0u64
+    while i < n {
+        let v: RefinedVertex = RefinedVertex.unpack_at(refined_bytes, i * 48u64)
+        positions[i] = v.pos
+        normals[i] = v.nrm
+        surface[i] = mc_unpack_u16x4(v.surf)
+        velocities[i] = mc_unpack_vel_fields(v.vel_xy, v.vel_z_glaze)
+        if with_stain {
+            stain[i] = mc_unpack_u16x4(v.stain)
+            glaze[i] = mc_unpack_glaze_word(v.vel_z_glaze)
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < n_idx {
+        indices[j] = std.bytes.load_u32_le(index_bytes, j * 4u64)
+        j += 1u64
+    }
+    SnowMesh {
+        positions: move positions,
+        normals: move normals,
+        indices: move indices,
+        surface: move surface,
+        velocities: move velocities,
+        stain: move stain,
+        glaze: move glaze,
+    }
+}
+
+/// Unpacks raw Surface Nets PackedVertex bytes into a SnowMesh with the exact
+/// test-oracle decoding (octahedral normal, u8x4 surface/stain, f16 velocity,
+/// clamped glaze) and the collinear-quad diagonal flip.
+pub fn mc_unpack_raw_for_test(
+    packed_bytes: [u8],
+    vert_count: u64,
+    index_bytes: [u8],
+    with_stain: bool,
+) -> SnowMesh {
+    let n: u64 = vert_count
+    let n_idx: u64 = index_bytes.len() / 4u64
+    let positions: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let normals: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let surface: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let velocities: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let indices: Vec<u32> = Vec.filled<u32>(n_idx, 0u32)
+    let stain: Vec<[f32; 4]> = if with_stain {
+        Vec.filled<[f32; 4]>(n, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    } else {
+        Vec.new<[f32; 4]>()
+    }
+    let glaze: Vec<f32> = if with_stain {
+        Vec.filled<f32>(n, 0.0f32)
+    } else {
+        Vec.new<f32>()
+    }
+    let i = 0u64
+    while i < n {
+        let v: PackedVertex = PackedVertex.unpack_at(packed_bytes, i * 32u64)
+        positions[i] = v.position
+        normals[i] = mc_octahedral(v.normal)
+        surface[i] = mc_unpack_u8x4_word(v.surface)
+        velocities[i] = [
+            f16_to_f32((v.velocity[0] & 0xffffu32).to_u16()),
+            f16_to_f32((v.velocity[0] >> 16u32).to_u16()),
+            f16_to_f32((v.velocity[1] & 0xffffu32).to_u16()),
+        ]
+        if with_stain {
+            stain[i] = mc_unpack_u8x4_word(v.spare)
+            let g: f32 = f16_to_f32((v.velocity[1] >> 16u32).to_u16())
+            if std.f32.is_finite(g) {
+                glaze[i] = std.f32.clamp(g, 0.0f32, 1.0f32)
+            } else {
+                glaze[i] = 0.0f32
+            }
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < n_idx {
+        indices[j] = std.bytes.load_u32_le(index_bytes, j * 4u64)
+        j += 1u64
+    }
+    mc_flip_degenerate_quad_diagonals(positions.view_of(), mut indices.view_of_mut())
+    SnowMesh {
+        positions: move positions,
+        normals: move normals,
+        indices: move indices,
+        surface: move surface,
+        velocities: move velocities,
+        stain: move stain,
+        glaze: move glaze,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Boundary skirt conformance
+// ---------------------------------------------------------------------------
+
+/// Smoothly tapers and conforms a solved snow mesh's outer perimeter band onto
+/// the underlying receiver ground described by skirt, matching ground height
+/// and normal (C2 continuous, including corners) with no vertical cliff and a
+/// tucked underside. Exact port of mesher.apply_boundary_skirt.
+pub fn apply_boundary_skirt(mut mesh: SnowMesh, skirt: CoverSkirt, cell: f32) {
+    if mesh.positions.is_empty()
+        || !std.f32.is_finite(skirt.feather_m)
+        || skirt.feather_m <= 0.0f32
+        || !std.f32.is_finite(cell)
+        || cell <= 0.0f32
+    {
+        return
+    }
+    let rim_pad: f32 = std.f32.min(1.25f32 * cell, 0.45f32 * skirt.feather_m)
+    let span: f32 = std.f32.max(skirt.feather_m - rim_pad, 1.0e-6f32)
+    let outer_reach: f32 = 2.5f32 * cell
+    let max_above: f32 = skirt.depth_m * 2.5f32 + 4.0f32 * cell
+    let max_below: f32 = 3.0f32 * cell
+    let n: u64 = mesh.positions.len()
+    let has_stain: bool = mesh.stain.len() == n
+    let has_glaze: bool = mesh.glaze.len() == n
+    let has_surface: bool = mesh.surface.len() == n
+
+    let i = 0u64
+    while i < n {
+        let p: [f32; 3] = mesh.positions[i]
+        let x: f32 = p[0]
+        let y: f32 = p[1]
+        let z: f32 = p[2]
+        let dx_lo: f32 = x - skirt.min[0]
+        let dx_hi: f32 = skirt.max[0] - x
+        let dy_lo: f32 = y - skirt.min[1]
+        let dy_hi: f32 = skirt.max[1] - y
+        let dx: f32 = std.f32.min(dx_lo, dx_hi)
+        let dy: f32 = std.f32.min(dy_lo, dy_hi)
+        if dx < -outer_reach || dy < -outer_reach {
+            i += 1u64
+            continue
+        }
+        if dx >= skirt.feather_m && dy >= skirt.feather_m {
+            i += 1u64
+            continue
+        }
+        let smp: Option<(f32, [f32; 3])> = skirt.sample(x, y)
+        if smp is .Some(pair) {
+            let zg: f32 = pair.0
+            let ng: [f32; 3] = pair.1
+            let h: f32 = z - zg
+            if !(h > max_above || h < -max_below) {
+                let tx: f32 = std.f32.clamp((dx - rim_pad) / span, 0.0f32, 1.0f32)
+                let ty: f32 = std.f32.clamp((dy - rim_pad) / span, 0.0f32, 1.0f32)
+                let wx: f32 = smootherstep(tx)
+                let wy: f32 = smootherstep(ty)
+                let w: f32 = wx * wy
+
+                let sx: f32 = if dx_lo <= dx_hi { 1.0f32 } else { -1.0f32 }
+                let sy: f32 = if dy_lo <= dy_hi { 1.0f32 } else { -1.0f32 }
+                let dwdx: f32 = if dx > rim_pad && dx < skirt.feather_m {
+                    mc_smootherstep_deriv(tx) * (sx / span) * wy
+                } else {
+                    0.0f32
+                }
+                let dwdy: f32 = if dy > rim_pad && dy < skirt.feather_m {
+                    wx * mc_smootherstep_deriv(ty) * (sy / span)
+                } else {
+                    0.0f32
+                }
+
+                let ni: [f32; 3] = mesh.normals[i]
+                let ndot: f32 = mc_dot3(ni, ng)
+                if ndot >= 0.15f32 {
+                    let pp: [f32; 3] = mesh.positions[i]
+                    pp[2] = zg + w * h
+                    mesh.positions[i] = pp
+                    let n_new: [f32; 3] = if ni[2] > 0.35f32 && ng[2] > 0.1f32 {
+                        let ggx: f32 = -ng[0] / ng[2]
+                        let ggy: f32 = -ng[1] / ng[2]
+                        let gix: f32 = -ni[0] / ni[2]
+                        let giy: f32 = -ni[1] / ni[2]
+                        let gx: f32 = ggx + w * (gix - ggx) + h * dwdx
+                        let gy: f32 = ggy + w * (giy - ggy) + h * dwdy
+                        mc_norm3([-gx, -gy, 1.0f32], ng)
+                    } else {
+                        mc_norm3(
+                            [
+                                ng[0] + w * (ni[0] - ng[0]),
+                                ng[1] + w * (ni[1] - ng[1]),
+                                ng[2] + w * (ni[2] - ng[2]),
+                            ],
+                            ng,
+                        )
+                    }
+                    mesh.normals[i] = n_new
+                } else {
+                    let up_fac: f32 = mc_smoothstep(-0.25f32, 0.15f32, ndot)
+                    let h_ord: f32 = std.f32.clamp(h / cell, -1.0f32, 1.0f32)
+                    let sink: f32 = (1.0f32 - up_fac) * 0.6f32 * cell
+                        + 0.08f32 * cell * (1.0f32 - h_ord)
+                        + 1.0e-4f32
+                    let z_tucked: f32 = std.f32.min(zg - sink, z)
+                    let pp: [f32; 3] = mesh.positions[i]
+                    pp[2] = z_tucked + w * (z - z_tucked)
+                    mesh.positions[i] = pp
+                }
+
+                let t_min: f32 = std.f32.min(tx, ty)
+                if t_min < 0.5f32 {
+                    let aw: f32 = smootherstep(t_min * 2.0f32)
+                    if has_surface {
+                        let s: [f32; 4] = mesh.surface[i]
+                        mesh.surface[i] = [s[0] * aw, s[1] * aw, s[2] * aw, s[3]]
+                    }
+                    if has_stain {
+                        let st: [f32; 4] = mesh.stain[i]
+                        mesh.stain[i] = [st[0], st[1], st[2], st[3] * aw]
+                    }
+                    if has_glaze {
+                        mesh.glaze[i] = mesh.glaze[i] * aw
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    mc_flip_degenerate_quad_diagonals(mesh.positions.view_of(), mut mesh.indices.view_of_mut())
+}
+
+// ---------------------------------------------------------------------------
+// Incremental brick cache types
+// ---------------------------------------------------------------------------
+
+pub struct CachedBrick {
+    pub mask: [u32; 16]
+    pub verts: Vec<RefinedVertex>
+    pub quads: Vec<[u16; 4]>
+}
+
+pub fn CachedBrick.default() -> CachedBrick {
+    CachedBrick {
+        mask: [0u32; 16],
+        verts: Vec.new<RefinedVertex>(),
+        quads: Vec.new<[u16; 4]>(),
+    }
+}
+
+pub struct BrickPlan {
+    pub keys: Vec<u32>
+    pub n_commit: u64
+    pub n_refine: u64
+    pub total_candidates: u64
+    pub incremental: bool
+    pub removed: Vec<u32>
+}
+
+pub fn BrickPlan.default() -> BrickPlan {
+    BrickPlan {
+        keys: Vec.new<u32>(),
+        n_commit: 0u64,
+        n_refine: 0u64,
+        total_candidates: 0u64,
+        incremental: false,
+        removed: Vec.new<u32>(),
+    }
+}
+
+pub struct ResidentBrickCache {
+    pub valid: bool
+    pub with_stain: bool
+    pub pages: [u32; 3]
+    pub block_hashes: Map<u32, [u32; 4]>
+    pub bricks: Map<u32, CachedBrick>
+    pub static_order: Vec<u32>
+    pub dynamic_keys: Set<u32>
+    pub page_flags: Vec<u8>
+    pub page_slot: Vec<u32>
+    pub last_committed: u32
+    pub last_total: u32
+    pub last_incremental: bool
+}
+
+pub fn ResidentBrickCache.new() -> ResidentBrickCache {
+    ResidentBrickCache {
+        valid: false,
+        with_stain: false,
+        pages: [0u32, 0u32, 0u32],
+        block_hashes: Map.new<u32, [u32; 4]>(),
+        bricks: Map.new<u32, CachedBrick>(),
+        static_order: Vec.new<u32>(),
+        dynamic_keys: Set.new<u32>(),
+        page_flags: Vec.new<u8>(),
+        page_slot: Vec.new<u32>(),
+        last_committed: 0u32,
+        last_total: 0u32,
+        last_incremental: false,
+    }
+}
+
+pub fn ResidentBrickCache.default() -> ResidentBrickCache {
+    ResidentBrickCache.new()
+}
+
+priv fn mc_clear_page_slots(mut cache: ResidentBrickCache, keys: [u32]) {
+    let i = 0u64
+    while i < keys.len() {
+        cache.page_slot[keys[i].to_u64()] = std.u32.MAX
+        i += 1u64
+    }
+}
+
+priv fn mc_brick_v_end(
+    infos: [GpuBrickInfo],
+    s: u64,
+    n_keys: u64,
+    total_verts: u32,
+) -> u32 {
+    if s + 1u64 < n_keys {
+        return infos[s + 1u64].vertex
+    }
+    total_verts
+}
+
+priv fn mc_brick_q_end(
+    infos: [GpuBrickInfo],
+    s: u64,
+    n_keys: u64,
+    total_quads: u32,
+) -> u32 {
+    if s + 1u64 < n_keys {
+        return infos[s + 1u64].quad
+    }
+    total_quads
+}
+
+pub fn ResidentBrickCache.clear(mut cache: ResidentBrickCache) {
+    cache.valid = false
+    cache.block_hashes.clear()
+    cache.bricks.clear()
+    cache.static_order.clear()
+    cache.dynamic_keys.clear()
+}
+
+pub fn ResidentBrickCache.last_counts(cache: ResidentBrickCache) -> (u32, u32) {
+    (cache.last_committed, cache.last_total)
+}
+
+pub fn ResidentBrickCache.plan(
+    mut cache: ResidentBrickCache,
+    pages: [u32; 3],
+    hashes: [BlockHash],
+    with_stain: bool,
+    force_full: bool,
+) -> (BrickPlan, Map<u32, [u32; 4]>) {
+    let px: u64 = pages[0].to_u64()
+    let py: u64 = pages[1].to_u64()
+    let pz: u64 = pages[2].to_u64()
+    let pxy: u64 = px * py
+    let total_pages: u64 = pxy * pz
+
+    if cache.page_flags.len() != total_pages {
+        cache.page_flags.resize_u8(total_pages, 0u8)
+    }
+    let fi = 0u64
+    while fi < total_pages {
+        cache.page_flags[fi] = 0u8
+        fi += 1u64
+    }
+
+    let can_inc: bool = !force_full
+        && cache.valid
+        && cache.with_stain == with_stain
+        && mc_pages_eq(cache.pages, pages)
+    let new_hashes: Map<u32, [u32; 4]> = Map.with_capacity<u32, [u32; 4]>(hashes.len())
+    let dirty: Vec<u32> = Vec.with_capacity<u32>(hashes.len() + cache.block_hashes.len())
+
+    let hi = 0u64
+    while hi < hashes.len() {
+        let hkey: u32 = hashes[hi].key
+        let hflags: u32 = hashes[hi].flags
+        let cur: [u32; 4] = [
+            hashes[hi].h0,
+            hashes[hi].h1,
+            hashes[hi].h2,
+            hashes[hi].h3,
+        ]
+        let k: u64 = hkey.to_u64()
+        if (hflags & 1u32) != 0u32 {
+            let f: u8 = cache.page_flags[k]
+            cache.page_flags[k] = f | mc_FLAG_FULL
+        }
+        if can_inc {
+            let prev_opt: Option<[u32; 4]> = cache.block_hashes.lookup(hkey)
+            if prev_opt is .Some(prev) {
+                if !mc_hash4_eq(prev, cur) {
+                    dirty.push(hkey)
+                }
+            } else {
+                dirty.push(hkey)
+            }
+        }
+        new_hashes.insert(hkey, cur)
+        hi += 1u64
+    }
+    if can_inc {
+        let old_keys: Vec<u32> = cache.block_hashes.keys_view().to_vec()
+        let oi = 0u64
+        while oi < old_keys.len() {
+            let old_k: u32 = old_keys[oi]
+            if !new_hashes.contains(old_k) {
+                dirty.push(old_k)
+            }
+            oi += 1u64
+        }
+    }
+
+    // Fast path: strictly zero blocks changed since the last meshed frame.
+    if can_inc && dirty.is_empty() {
+        let fast_plan = BrickPlan {
+            keys: Vec.new<u32>(),
+            n_commit: 0u64,
+            n_refine: 0u64,
+            total_candidates: cache.last_total.to_u64(),
+            incremental: true,
+            removed: Vec.new<u32>(),
+        }
+        return (fast_plan, new_hashes)
+    }
+
+    // Mark strictly buried FULL blocks.
+    let pxy_i: i64 = pxy.to_i64()
+    let px_i: i64 = px.to_i64()
+    let bi = 0u64
+    while bi < hashes.len() {
+        let hkey: u32 = hashes[bi].key
+        let hflags: u32 = hashes[bi].flags
+        if (hflags & 1u32) != 0u32 {
+            let k_i: i64 = hkey.to_i64()
+            let all_full = true
+            let dz = 0u64
+            while dz < 3u64 && all_full {
+                let z_base: i64 = k_i + dz.to_i64() * pxy_i - pxy_i
+                let dy = 0u64
+                while dy < 3u64 && all_full {
+                    let y_base: i64 = z_base + dy.to_i64() * px_i - px_i
+                    let dx = 0u64
+                    while dx < 3u64 && all_full {
+                        let idx: u64 = (y_base + dx.to_i64() - 1i64).to_u64()
+                        if (cache.page_flags[idx] & mc_FLAG_FULL) == 0u8 {
+                            all_full = false
+                        }
+                        dx += 1u64
+                    }
+                    dy += 1u64
+                }
+                dz += 1u64
+            }
+            if all_full {
+                let k: u64 = hkey.to_u64()
+                let f: u8 = cache.page_flags[k]
+                cache.page_flags[k] = f | mc_FLAG_INSIDE
+            }
+        }
+        bi += 1u64
+    }
+
+    // Collect all non-INSIDE candidate bricks within +/-1 of any occupied block.
+    let candidates: Vec<u32> = Vec.with_capacity<u32>(hashes.len() * 3u64)
+    let ci = 0u64
+    while ci < hashes.len() {
+        let k_i: i64 = hashes[ci].key.to_i64()
+        let dz = 0u64
+        while dz < 3u64 {
+            let z_base: i64 = k_i + dz.to_i64() * pxy_i - pxy_i
+            let dy = 0u64
+            while dy < 3u64 {
+                let y_base: i64 = z_base + dy.to_i64() * px_i - px_i
+                let dx = 0u64
+                while dx < 3u64 {
+                    let nk_i: i64 = y_base + dx.to_i64() - 1i64
+                    let nk: u64 = nk_i.to_u64()
+                    let f: u8 = cache.page_flags[nk]
+                    if (f & (mc_FLAG_CAND | mc_FLAG_INSIDE)) == 0u8 {
+                        cache.page_flags[nk] = f | mc_FLAG_CAND
+                        candidates.push(nk.to_u32())
+                    }
+                    dx += 1u64
+                }
+                dy += 1u64
+            }
+            dz += 1u64
+        }
+        ci += 1u64
+    }
+    let total_candidates: u64 = candidates.len()
+
+    if !can_inc {
+        candidates.sort()
+        let full_plan = BrickPlan {
+            keys: move candidates,
+            n_commit: total_candidates,
+            n_refine: total_candidates,
+            total_candidates: total_candidates,
+            incremental: false,
+            removed: Vec.new<u32>(),
+        }
+        return (full_plan, new_hashes)
+    }
+
+    // Expand dirty via exact Chebyshev BFS to build commit, refine-halo,
+    // and field-halo sets.
+    let commit: Vec<u32> = Vec.with_capacity<u32>(total_candidates)
+    let refine_halo: Vec<u32> = Vec.with_capacity<u32>(total_candidates)
+    let field_halo: Vec<u32> = Vec.with_capacity<u32>(total_candidates)
+    let frontier: Vec<u32> = Vec.with_capacity<u32>(dirty.len())
+    let di = 0u64
+    while di < dirty.len() {
+        let dk: u32 = dirty[di]
+        let idx: u64 = dk.to_u64()
+        let f: u8 = cache.page_flags[idx]
+        if (f & mc_FLAG_VISITED) == 0u8 {
+            cache.page_flags[idx] = f | mc_FLAG_VISITED
+            frontier.push(dk)
+            if (f & mc_FLAG_CAND) != 0u8 {
+                commit.push(dk)
+            }
+        }
+        di += 1u64
+    }
+
+    let max_r: u32 = COMMIT_RADIUS + REFINE_HALO_RADIUS + FIELD_HALO_RADIUS
+    let next_frontier: Vec<u32> = Vec.with_capacity<u32>(dirty.len())
+    let px_u: u32 = pages[0]
+    let py_u: u32 = pages[1]
+    let pz_u: u32 = pages[2]
+    let pxy_u: u32 = px_u * py_u
+    let full_threshold: u64 = (total_candidates * 3u64) / 4u64
+    let r = 1u32
+    while r <= max_r {
+        next_frontier.clear()
+        let fr_i = 0u64
+        while fr_i < frontier.len() {
+            let k: u32 = frontier[fr_i]
+            let x: u32 = k % px_u
+            let y: u32 = (k / px_u) % py_u
+            let z: u32 = k / pxy_u
+            let x0: u32 = std.num.max(std.u32.saturating_sub(x, 1u32), 1u32)
+            let x1: u32 = std.num.min(
+                std.u32.saturating_add(x, 1u32),
+                std.u32.saturating_sub(px_u, 2u32),
+            )
+            let y0: u32 = std.num.max(std.u32.saturating_sub(y, 1u32), 1u32)
+            let y1: u32 = std.num.min(
+                std.u32.saturating_add(y, 1u32),
+                std.u32.saturating_sub(py_u, 2u32),
+            )
+            let z0: u32 = std.num.max(std.u32.saturating_sub(z, 1u32), 1u32)
+            let z1: u32 = std.num.min(
+                std.u32.saturating_add(z, 1u32),
+                std.u32.saturating_sub(pz_u, 2u32),
+            )
+            let nz = z0
+            while nz <= z1 {
+                let zb: u32 = nz * pxy_u
+                let ny = y0
+                while ny <= y1 {
+                    let yb: u32 = zb + ny * px_u
+                    let nx = x0
+                    while nx <= x1 {
+                        let nk: u32 = yb + nx
+                        let nk_i: u64 = nk.to_u64()
+                        let f: u8 = cache.page_flags[nk_i]
+                        if (f & mc_FLAG_VISITED) == 0u8 {
+                            cache.page_flags[nk_i] = f | mc_FLAG_VISITED
+                            next_frontier.push(nk)
+                            if (f & mc_FLAG_CAND) != 0u8 {
+                                if r <= COMMIT_RADIUS {
+                                    commit.push(nk)
+                                } else if r <= COMMIT_RADIUS + REFINE_HALO_RADIUS {
+                                    refine_halo.push(nk)
+                                } else {
+                                    field_halo.push(nk)
+                                }
+                            }
+                        }
+                        nx += 1u32
+                    }
+                    ny += 1u32
+                }
+                nz += 1u32
+            }
+            fr_i += 1u64
+        }
+        frontier.clear()
+        frontier.reserve(next_frontier.len())
+        let nfi = 0u64
+        while nfi < next_frontier.len() {
+            frontier.push(next_frontier[nfi])
+            nfi += 1u64
+        }
+        if commit.len() + refine_halo.len() + field_halo.len() >= full_threshold {
+            candidates.sort()
+            let full_plan = BrickPlan {
+                keys: move candidates,
+                n_commit: total_candidates,
+                n_refine: total_candidates,
+                total_candidates: total_candidates,
+                incremental: false,
+                removed: Vec.new<u32>(),
+            }
+            return (full_plan, new_hashes)
+        }
+        if frontier.is_empty() {
+            break
+        }
+        r += 1u32
+    }
+
+    let removed: Vec<u32> = Vec.with_capacity<u32>(cache.bricks.len())
+    let old_bricks: Vec<u32> = cache.bricks.keys_view().to_vec()
+    let bi2 = 0u64
+    while bi2 < old_bricks.len() {
+        let old_k: u32 = old_bricks[bi2]
+        if (cache.page_flags[old_k.to_u64()] & mc_FLAG_CAND) == 0u8 {
+            removed.push(old_k)
+        }
+        bi2 += 1u64
+    }
+
+    commit.sort()
+    refine_halo.sort()
+    field_halo.sort()
+    let n_commit: u64 = commit.len()
+    let n_refine: u64 = n_commit + refine_halo.len()
+    let keys: Vec<u32> = Vec.with_capacity<u32>(n_refine + field_halo.len())
+    let ki = 0u64
+    while ki < commit.len() {
+        keys.push(commit[ki])
+        ki += 1u64
+    }
+    let ri = 0u64
+    while ri < refine_halo.len() {
+        keys.push(refine_halo[ri])
+        ri += 1u64
+    }
+    let fhi = 0u64
+    while fhi < field_halo.len() {
+        keys.push(field_halo[fhi])
+        fhi += 1u64
+    }
+    let plan = BrickPlan {
+        keys: move keys,
+        n_commit: n_commit,
+        n_refine: n_refine,
+        total_candidates: total_candidates,
+        incremental: true,
+        removed: move removed,
+    }
+    (plan, new_hashes)
+}
+
+pub fn ResidentBrickCache.commit(
+    mut cache: ResidentBrickCache,
+    pages: [u32; 3],
+    with_stain: bool,
+    plan: BrickPlan,
+    move new_hashes: Map<u32, [u32; 4]>,
+    infos: [GpuBrickInfo],
+    total_verts: u32,
+    total_quads: u32,
+    refined_verts: [RefinedVertex],
+    commit_indices: [u32],
+) -> bool {
+    let px: u32 = pages[0]
+    let pxy: u32 = pages[0] * pages[1]
+    let total_pages: u64 = pxy.to_u64() * pages[2].to_u64()
+    if cache.page_slot.len() != total_pages {
+        cache.page_slot.truncate(total_pages)
+        let have_slots: u64 = cache.page_slot.len()
+        if have_slots < total_pages {
+            cache.page_slot.reserve(total_pages - have_slots)
+            while cache.page_slot.len() < total_pages {
+                cache.page_slot.push(std.u32.MAX)
+            }
+        }
+    }
+    let n_keys: u64 = plan.keys.len()
+    let si = 0u64
+    while si < n_keys {
+        let k: u32 = plan.keys[si]
+        cache.page_slot[k.to_u64()] = si.to_u32()
+        si += 1u64
+    }
+
+    // On incremental updates, verify every clean halo neighbor's cube mask
+    // adjacent to a committed brick matches the cached topology verbatim.
+    if plan.incremental {
+        let vslot = 0u64
+        while vslot < plan.n_commit {
+            let key: u32 = plan.keys[vslot]
+            let oct = 1u64
+            while oct < 8u64 {
+                let ou: u32 = oct.to_u32()
+                let dx: u32 = ou & 1u32
+                let dy: u32 = (ou >> 1u32) & 1u32
+                let dz: u32 = (ou >> 2u32) & 1u32
+                let sub64: u64 = dx.to_u64()
+                    + dy.to_u64() * px.to_u64()
+                    + dz.to_u64() * pxy.to_u64()
+                if key.to_u64() >= sub64 {
+                    let nk: u32 = (key.to_u64() - sub64).to_u32()
+                    let ns: u32 = cache.page_slot[nk.to_u64()]
+                    if ns != std.u32.MAX && ns.to_u64() >= plan.n_commit {
+                        let got_mask: [u32; 16] = infos[ns.to_u64()].mask
+                        let cached_mask: [u32; 16] = [0u32; 16]
+                        if cache.bricks.get_view(nk) is .Some(b) {
+                            cached_mask = b.mask
+                        }
+                        if !mc_mask_eq(got_mask, cached_mask) {
+                            mc_clear_page_slots(mut cache, plan.keys.view_of())
+                            return false
+                        }
+                    }
+                }
+                oct += 1u64
+            }
+            let touches_clean_pos = false
+            oct = 1u64
+            while oct < 8u64 && !touches_clean_pos {
+                let ou: u32 = oct.to_u32()
+                let dx: u32 = ou & 1u32
+                let dy: u32 = (ou >> 1u32) & 1u32
+                let dz: u32 = (ou >> 2u32) & 1u32
+                let add64: u64 = dx.to_u64()
+                    + dy.to_u64() * px.to_u64()
+                    + dz.to_u64() * pxy.to_u64()
+                let nk64: u64 = key.to_u64() + add64
+                if nk64 < total_pages {
+                    let nk: u32 = nk64.to_u32()
+                    let ns: u32 = cache.page_slot[nk64]
+                    if (ns == std.u32.MAX || ns.to_u64() >= plan.n_commit)
+                        && cache.bricks.contains(nk)
+                    {
+                        touches_clean_pos = true
+                    }
+                }
+                oct += 1u64
+            }
+            if touches_clean_pos {
+                let got_mask: [u32; 16] = infos[vslot].mask
+                let cached_mask: [u32; 16] = [0u32; 16]
+                if cache.bricks.get_view(key) is .Some(b) {
+                    cached_mask = b.mask
+                }
+                if !mc_mask_eq(got_mask, cached_mask) {
+                    mc_clear_page_slots(mut cache, plan.keys.view_of())
+                    return false
+                }
+            }
+            vslot += 1u64
+        }
+    }
+
+    let built_ok = true
+    let built: Vec<CachedBrick> = Vec.with_capacity<CachedBrick>(plan.n_commit)
+    let slot = 0u64
+    while slot < plan.n_commit && built_ok {
+        let key: u32 = plan.keys[slot]
+        let v0: u64 = infos[slot].vertex.to_u64()
+        let v1: u64 = mc_brick_v_end(infos, slot, n_keys, total_verts).to_u64()
+        let q0: u64 = infos[slot].quad.to_u64()
+        let q1: u64 = mc_brick_q_end(infos, slot, n_keys, total_quads).to_u64()
+        if v0 == v1 && q0 == q1 {
+            built.push(CachedBrick.default())
+        } else {
+            let nb_ranges: [(u32, u32); 8] = [(std.u32.MAX, 0u32); 8]
+            let oct = 0u64
+            while oct < 8u64 {
+                let ou: u32 = oct.to_u32()
+                let dx: u32 = ou & 1u32
+                let dy: u32 = (ou >> 1u32) & 1u32
+                let dz: u32 = (ou >> 2u32) & 1u32
+                let sub: u32 = dx + dy * px + dz * pxy
+                if key >= sub {
+                    let nk: u32 = key - sub
+                    let ns: u32 = cache.page_slot[nk.to_u64()]
+                    if ns != std.u32.MAX {
+                        let nsi: u64 = ns.to_u64()
+                        let nv0: u32 = infos[nsi].vertex
+                        let nv1: u32 = mc_brick_v_end(infos, nsi, n_keys, total_verts)
+                        nb_ranges[oct] = (nv0, nv1)
+                    }
+                }
+                oct += 1u64
+            }
+            let quads: Vec<[u16; 4]> = Vec.with_capacity<[u16; 4]>(q1 - q0)
+            let encode_ok = true
+            let qi = q0
+            while qi < q1 && encode_ok {
+                let base: u64 = qi * 6u64
+                let corners: [u32; 4] = [
+                    commit_indices[base],
+                    commit_indices[base + 1u64],
+                    commit_indices[base + 2u64],
+                    commit_indices[base + 5u64],
+                ]
+                let packed: [u16; 4] = [0u16; 4]
+                let cidx = 0u64
+                while cidx < 4u64 && encode_ok {
+                    let vi: u32 = corners[cidx]
+                    let found = false
+                    let val: u16 = 0u16
+                    let oi = 0u64
+                    while oi < 8u64 {
+                        let lo: u32 = nb_ranges[oi].0
+                        let hi: u32 = nb_ranges[oi].1
+                        if vi >= lo && vi < hi {
+                            let lv: u32 = vi - lo
+                            if lv < 512u32 {
+                                val = (oi.to_u16() << 9u16) | lv.to_u16()
+                                found = true
+                            }
+                            oi = 8u64
+                        } else {
+                            oi += 1u64
+                        }
+                    }
+                    if !found {
+                        encode_ok = false
+                    } else {
+                        packed[cidx] = val
+                    }
+                    cidx += 1u64
+                }
+                if encode_ok {
+                    quads.push(packed)
+                }
+                qi += 1u64
+            }
+            if !encode_ok {
+                built_ok = false
+            } else {
+                let verts: Vec<RefinedVertex> = refined_verts[v0..v1].to_vec()
+                let brick = CachedBrick {
+                    mask: infos[slot].mask,
+                    verts: move verts,
+                    quads: move quads,
+                }
+                built.push(move brick)
+            }
+        }
+        slot += 1u64
+    }
+    mc_clear_page_slots(mut cache, plan.keys.view_of())
+    if !built_ok {
+        return false
+    }
+
+    if !plan.incremental {
+        cache.bricks.clear()
+        cache.static_order.clear()
+        cache.dynamic_keys.clear()
+        cache.bricks.reserve(plan.n_commit)
+        let bi = built.len()
+        while bi > 0u64 {
+            let slot_idx: u64 = bi - 1u64
+            let brick: CachedBrick = built.pop() ?? CachedBrick.default()
+            let not_empty: bool = !brick.verts.is_empty() || !brick.quads.is_empty()
+            if not_empty {
+                let key: u32 = plan.keys[slot_idx]
+                cache.static_order.push(key)
+                cache.bricks.insert(key, move brick)
+            }
+            bi -= 1u64
+        }
+        cache.static_order.reverse()
+    } else {
+        let drop_from_static: Set<u32> = Set.new<u32>()
+        let ri = 0u64
+        while ri < plan.removed.len() {
+            let rk: u32 = plan.removed[ri]
+            let removed_brick = cache.bricks.remove(rk)
+            if removed_brick.is_some() {
+                let was_dyn: bool = cache.dynamic_keys.remove(rk)
+                if !was_dyn {
+                    drop_from_static.insert(rk)
+                }
+            }
+            ri += 1u64
+        }
+        let bi = built.len()
+        while bi > 0u64 {
+            let slot_idx: u64 = bi - 1u64
+            let key: u32 = plan.keys[slot_idx]
+            let brick: CachedBrick = built.pop() ?? CachedBrick.default()
+            let empty: bool = brick.verts.is_empty() && brick.quads.is_empty()
+            if empty {
+                let removed_old = cache.bricks.remove(key)
+                if removed_old.is_some() {
+                    let was_dyn: bool = cache.dynamic_keys.remove(key)
+                    if !was_dyn {
+                        drop_from_static.insert(key)
+                    }
+                }
+            } else {
+                let new_v: u64 = brick.verts.len()
+                let new_q: u64 = brick.quads.len()
+                let existed = false
+                let prev_v: u64 = 0u64
+                let prev_q: u64 = 0u64
+                if cache.bricks.get_view(key) is .Some(prev) {
+                    existed = true
+                    prev_v = prev.verts.len()
+                    prev_q = prev.quads.len()
+                }
+                if existed {
+                    let same_shape: bool = prev_v == new_v && prev_q == new_q
+                    let _ = cache.bricks.replace(key, move brick)
+                    if !same_shape {
+                        if cache.dynamic_keys.insert(key) {
+                            drop_from_static.insert(key)
+                        }
+                    }
+                } else {
+                    cache.bricks.insert(key, move brick)
+                    let _ = cache.dynamic_keys.insert(key)
+                }
+            }
+            bi -= 1u64
+        }
+        if !drop_from_static.is_empty() {
+            let kept: Vec<u32> = Vec.with_capacity<u32>(cache.static_order.len())
+            let oi = 0u64
+            while oi < cache.static_order.len() {
+                let k: u32 = cache.static_order[oi]
+                if !drop_from_static.contains(k) {
+                    kept.push(k)
+                }
+                oi += 1u64
+            }
+            cache.static_order = move kept
+        }
+    }
+
+    cache.valid = true
+    cache.with_stain = with_stain
+    cache.pages = pages
+    cache.block_hashes = move new_hashes
+    cache.last_committed = plan.n_commit.to_u32()
+    cache.last_total = plan.total_candidates.to_u32()
+    cache.last_incremental = plan.incremental
+    true
+}
+
+/// Assembles all cached refined bricks into one watertight SnowMesh in
+/// deterministic order with no per-vertex or per-quad hash lookups.
+pub fn ResidentBrickCache.stitch(
+    mut cache: ResidentBrickCache,
+    pages: [u32; 3],
+    with_stain: bool,
+) -> SnowMesh {
+    if cache.bricks.is_empty() {
+        return SnowMesh.default()
+    }
+    let px: u32 = pages[0]
+    let pxy: u32 = pages[0] * pages[1]
+    let total_pages: u64 = pxy.to_u64() * pages[2].to_u64()
+    if cache.page_slot.len() != total_pages {
+        cache.page_slot.truncate(total_pages)
+        let have_slots: u64 = cache.page_slot.len()
+        if have_slots < total_pages {
+            cache.page_slot.reserve(total_pages - have_slots)
+            while cache.page_slot.len() < total_pages {
+                cache.page_slot.push(std.u32.MAX)
+            }
+        }
+    }
+
+    let dyn_order: Vec<u32> = cache.dynamic_keys.items_view().to_vec()
+    dyn_order.sort()
+    let order: Vec<u32> = Vec.with_capacity<u32>(cache.static_order.len() + dyn_order.len())
+    let oi = 0u64
+    while oi < cache.static_order.len() {
+        order.push(cache.static_order[oi])
+        oi += 1u64
+    }
+    let oi2 = 0u64
+    while oi2 < dyn_order.len() {
+        order.push(dyn_order[oi2])
+        oi2 += 1u64
+    }
+
+    let total_v = 0u64
+    let total_q = 0u64
+    let oi3 = 0u64
+    while oi3 < order.len() {
+        let k: u32 = order[oi3]
+        let vlen = 0u64
+        let qlen = 0u64
+        if cache.bricks.get_view(k) is .Some(b) {
+            vlen = b.verts.len()
+            qlen = b.quads.len()
+        }
+        cache.page_slot[k.to_u64()] = total_v.to_u32()
+        total_v += vlen
+        total_q += qlen
+        oi3 += 1u64
+    }
+    if total_v == 0u64 || total_q == 0u64 {
+        let ri = 0u64
+        while ri < order.len() {
+            cache.page_slot[order[ri].to_u64()] = std.u32.MAX
+            ri += 1u64
+        }
+        return SnowMesh.default()
+    }
+
+    let positions: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(total_v, [0.0f32, 0.0f32, 0.0f32])
+    let normals: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(total_v, [0.0f32, 0.0f32, 0.0f32])
+    let surface: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(total_v, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let velocities: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(total_v, [0.0f32, 0.0f32, 0.0f32])
+    let indices: Vec<u32> = Vec.filled<u32>(total_q * 6u64, 0u32)
+    let stain: Vec<[f32; 4]> = if with_stain {
+        Vec.filled<[f32; 4]>(total_v, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    } else {
+        Vec.new<[f32; 4]>()
+    }
+    let glaze: Vec<f32> = if with_stain {
+        Vec.filled<f32>(total_v, 0.0f32)
+    } else {
+        Vec.new<f32>()
+    }
+
+    let vo = 0u64
+    let io = 0u64
+    let oi4 = 0u64
+    while oi4 < order.len() {
+        let key: u32 = order[oi4]
+        if cache.bricks.get_view(key) is .Some(b) {
+            let nv: u64 = b.verts.len()
+            let vi = 0u64
+            while vi < nv {
+                let v: RefinedVertex = b.verts[vi]
+                positions[vo] = v.pos
+                normals[vo] = v.nrm
+                surface[vo] = mc_unpack_u16x4(v.surf)
+                velocities[vo] = mc_unpack_vel_fields(v.vel_xy, v.vel_z_glaze)
+                if with_stain {
+                    stain[vo] = mc_unpack_u16x4(v.stain)
+                    glaze[vo] = mc_unpack_glaze_word(v.vel_z_glaze)
+                }
+                vo += 1u64
+                vi += 1u64
+            }
+            if !b.quads.is_empty() {
+                let nb_base: [u32; 8] = [0u32; 8]
+                let oct = 0u64
+                while oct < 8u64 {
+                    let ou: u32 = oct.to_u32()
+                    let dx: u32 = ou & 1u32
+                    let dy: u32 = (ou >> 1u32) & 1u32
+                    let dz: u32 = (ou >> 2u32) & 1u32
+                    let sub: u32 = dx + dy * px + dz * pxy
+                    if key >= sub {
+                        nb_base[oct] = cache.page_slot[(key - sub).to_u64()]
+                    }
+                    oct += 1u64
+                }
+                let qi = 0u64
+                while qi < b.quads.len() {
+                    let q: [u16; 4] = b.quads[qi]
+                    let r0: u32 = q[0].to_u32()
+                    let r1: u32 = q[1].to_u32()
+                    let r2: u32 = q[2].to_u32()
+                    let r3: u32 = q[3].to_u32()
+                    let g0: u32 = nb_base[(r0 >> 9u32).to_u64()] + (r0 & 511u32)
+                    let g1: u32 = nb_base[(r1 >> 9u32).to_u64()] + (r1 & 511u32)
+                    let g2: u32 = nb_base[(r2 >> 9u32).to_u64()] + (r2 & 511u32)
+                    let g3: u32 = nb_base[(r3 >> 9u32).to_u64()] + (r3 & 511u32)
+                    indices[io] = g0
+                    indices[io + 1u64] = g1
+                    indices[io + 2u64] = g2
+                    indices[io + 3u64] = g0
+                    indices[io + 4u64] = g2
+                    indices[io + 5u64] = g3
+                    io += 6u64
+                    qi += 1u64
+                }
+            }
+        }
+        oi4 += 1u64
+    }
+
+    let rsi = 0u64
+    while rsi < order.len() {
+        cache.page_slot[order[rsi].to_u64()] = std.u32.MAX
+        rsi += 1u64
+    }
+    SnowMesh {
+        positions: move positions,
+        normals: move normals,
+        indices: move indices,
+        surface: move surface,
+        velocities: move velocities,
+        stain: move stain,
+        glaze: move glaze,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Macro-tile mesh cache and 45-bit cube-key shared-face dedup
+// ---------------------------------------------------------------------------
+
+pub struct CachedTileMesh {
+    pub vertices: Vec<(u64, PackedVertex)>
+    pub quads: Vec<[u32; 4]>
+}
+
+pub fn CachedTileMesh.default() -> CachedTileMesh {
+    CachedTileMesh {
+        vertices: Vec.new<(u64, PackedVertex)>(),
+        quads: Vec.new<[u32; 4]>(),
+    }
+}
+
+@derive(Copy, Eq, std.Hash)
+pub struct TileKey {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+pub fn TileKey.default() -> TileKey {
+    TileKey { x: 0u32, y: 0u32, z: 0u32 }
+}
+
+pub fn mc_tile_key(tile: [u32; 3]) -> TileKey {
+    TileKey { x: tile[0], y: tile[1], z: tile[2] }
+}
+
+pub fn mc_tile_key_array(k: TileKey) -> [u32; 3] {
+    [k.x, k.y, k.z]
+}
+
+priv fn mc_tile_cmp(a: TileKey, b: TileKey) -> std.Ordering {
+    if a.x < b.x {
+        return std.Ordering.Less
+    }
+    if a.x > b.x {
+        return std.Ordering.Greater
+    }
+    if a.y < b.y {
+        return std.Ordering.Less
+    }
+    if a.y > b.y {
+        return std.Ordering.Greater
+    }
+    if a.z < b.z {
+        return std.Ordering.Less
+    }
+    if a.z > b.z {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+pub struct TileMeshCache {
+    pub tiles: Map<TileKey, CachedTileMesh>
+}
+
+pub fn TileMeshCache.new() -> TileMeshCache {
+    TileMeshCache {
+        tiles: Map.new<TileKey, CachedTileMesh>(),
+    }
+}
+
+pub fn TileMeshCache.default() -> TileMeshCache {
+    TileMeshCache.new()
+}
+
+pub fn TileMeshCache.clear(mut c: TileMeshCache) {
+    c.tiles.clear()
+}
+
+pub fn TileMeshCache.len(c: TileMeshCache) -> u64 {
+    c.tiles.len()
+}
+
+pub fn TileMeshCache.is_empty(c: TileMeshCache) -> bool {
+    c.tiles.is_empty()
+}
+
+pub fn TileMeshCache.contains(c: TileMeshCache, tile: [u32; 3]) -> bool {
+    c.tiles.contains(mc_tile_key(tile))
+}
+
+pub fn TileMeshCache.ensure_tile(mut c: TileMeshCache, tile: [u32; 3]) {
+    let k: TileKey = mc_tile_key(tile)
+    if !c.tiles.contains(k) {
+        c.tiles.insert(k, CachedTileMesh.default())
+    }
+}
+
+pub fn TileMeshCache.insert(
+    mut c: TileMeshCache,
+    tile: [u32; 3],
+    move value: CachedTileMesh,
+) {
+    c.tiles.insert(mc_tile_key(tile), move value)
+}
+
+pub fn TileMeshCache.remove(
+    mut c: TileMeshCache,
+    tile: [u32; 3],
+) -> Option<CachedTileMesh> {
+    c.tiles.remove(mc_tile_key(tile))
+}
+
+pub fn TileMeshCache.vertex_count(c: TileMeshCache, tile: [u32; 3]) -> u64 {
+    if c.tiles.get_view(mc_tile_key(tile)) is .Some(cm) {
+        return cm.vertices.len()
+    }
+    0u64
+}
+
+pub fn TileMeshCache.quad_count(c: TileMeshCache, tile: [u32; 3]) -> u64 {
+    if c.tiles.get_view(mc_tile_key(tile)) is .Some(cm) {
+        return cm.quads.len()
+    }
+    0u64
+}
+
+pub fn TileMeshCache.append_vertex(
+    mut c: TileMeshCache,
+    tile: [u32; 3],
+    cube_key: u64,
+    v: PackedVertex,
+) -> u32 {
+    let k: TileKey = mc_tile_key(tile)
+    let entry: CachedTileMesh = c.tiles.remove(k) ?? CachedTileMesh.default()
+    let id: u32 = entry.vertices.len().to_u32()
+    entry.vertices.push((cube_key, v))
+    c.tiles.insert(k, move entry)
+    id
+}
+
+pub fn TileMeshCache.push_quad(
+    mut c: TileMeshCache,
+    tile: [u32; 3],
+    quad: [u32; 4],
+) {
+    let k: TileKey = mc_tile_key(tile)
+    let entry: CachedTileMesh = c.tiles.remove(k) ?? CachedTileMesh.default()
+    entry.quads.push(quad)
+    c.tiles.insert(k, move entry)
+}
+
+pub fn TileMeshCache.retain_in(mut c: TileMeshCache, candidates: Set<TileKey>) {
+    let keys: Vec<TileKey> = c.tiles.keys_view().to_vec()
+    let i = 0u64
+    while i < keys.len() {
+        let k: TileKey = keys[i]
+        if !candidates.contains(k) {
+            let _ = c.tiles.remove(k)
+        }
+        i += 1u64
+    }
+}
+
+/// Builds the 45-bit global half-cell cube key from block coordinate and cube.
+pub fn mc_cube_key(block: [u32; 3], cube: u32) -> u64 {
+    (block[0].to_u64() << 33u64)
+        | (block[1].to_u64() << 21u64)
+        | (block[2].to_u64() << 9u64)
+        | cube.to_u64()
+}
+
+/// Recovers the exact owning block coordinate and 45-bit global half-cell cube
+/// key from PackedVertex.position and the low-bit tag stored in spare.
+pub fn mc_decode_cube_key(
+    v: PackedVertex,
+    origin: [f32; 3],
+    dx: f32,
+) -> ([u32; 3], u64) {
+    let cube: u32 = v.spare & 511u32
+    let b_low: [u32; 3] = [
+        (v.spare >> 9u32) & 127u32,
+        (v.spare >> 16u32) & 127u32,
+        (v.spare >> 23u32) & 127u32,
+    ]
+    let inv: f64 = 0.25f64 / dx.to_f64()
+    let b: [u32; 3] = [0u32, 0u32, 0u32]
+    let k = 0u64
+    while k < 3u64 {
+        let approx: i64 = std.f64.floor(
+            (v.position[k].to_f64() - origin[k].to_f64()) * inv,
+        ).to_i64()
+        let raw: i64 = b_low[k].to_i64() - approx
+        let diff_e: i64 = raw % 128i64
+        if diff_e < 0i64 {
+            diff_e += 128i64
+        }
+        let adj: i64 = if diff_e > 64i64 { diff_e - 128i64 } else { diff_e }
+        let sum: i64 = approx + adj
+        if sum > 0i64 {
+            b[k] = sum.to_u32()
+        } else {
+            b[k] = 0u32
+        }
+        k += 1u64
+    }
+    let key: u64 = mc_cube_key(b, cube)
+    (b, key)
+}
+
+/// True when a global cube can be referenced across a macro-tile boundary
+/// (emit_triangles only reaches into b - 1, so only the +7 face of a
+/// macro-tile is ever shared with a neighbouring tile).
+pub fn mc_is_shared_tile_cube(key: u64) -> bool {
+    let mask: u64 = (mc_TILE_BLOCKS - 1u32).to_u64()
+    let bz: u64 = (key >> 9u64) & mask
+    let by: u64 = (key >> 21u64) & mask
+    let bx: u64 = (key >> 33u64) & mask
+    bx == mask || by == mask || bz == mask
+}
+
+/// Stitches all cached macro-tile meshes in deterministic tile order, deduping
+/// shared +7-face vertices by 45-bit cube key. Returns (packed_vertices,
+/// triangle_indices); both are empty when the cache has no quads.
+pub fn mc_stitch_tile_meshes(cache: TileMeshCache) -> (Vec<PackedVertex>, Vec<u32>) {
+    let tile_keys: Vec<TileKey> = cache.tiles.keys_view().to_vec()
+    tile_keys.sort_by { a, b => mc_tile_cmp(a, b) }
+    let est_verts = 0u64
+    let est_quads = 0u64
+    let ki = 0u64
+    while ki < tile_keys.len() {
+        let tk: TileKey = tile_keys[ki]
+        if cache.tiles.get_view(tk) is .Some(cm) {
+            est_verts += cm.vertices.len()
+            est_quads += cm.quads.len()
+        }
+        ki += 1u64
+    }
+    if est_quads == 0u64 {
+        return (Vec.new<PackedVertex>(), Vec.new<u32>())
+    }
+    let all_verts: Vec<PackedVertex> = Vec.with_capacity<PackedVertex>(est_verts)
+    let all_indices: Vec<u32> = Vec.with_capacity<u32>(est_quads * 6u64)
+    let shared: Map<u64, u32> = Map.new<u64, u32>()
+    let remap: Vec<u32> = Vec.new<u32>()
+
+    let ti = 0u64
+    while ti < tile_keys.len() {
+        let tk: TileKey = tile_keys[ti]
+        if cache.tiles.get_view(tk) is .Some(cm) {
+            if !cm.quads.is_empty() {
+                remap.clear()
+                remap.reserve(cm.vertices.len())
+                let vi = 0u64
+                while vi < cm.vertices.len() {
+                    let cube_key: u64 = cm.vertices[vi].0
+                    let pv: PackedVertex = cm.vertices[vi].1
+                    let gi: u32 = 0u32
+                    if mc_is_shared_tile_cube(cube_key) {
+                        let existing: Option<u32> = shared.lookup(cube_key)
+                        if existing is .Some(id) {
+                            gi = id
+                        } else {
+                            gi = all_verts.len().to_u32()
+                            all_verts.push(pv)
+                            shared.insert(cube_key, gi)
+                        }
+                    } else {
+                        gi = all_verts.len().to_u32()
+                        all_verts.push(pv)
+                    }
+                    remap.push(gi)
+                    vi += 1u64
+                }
+                let qi = 0u64
+                while qi < cm.quads.len() {
+                    let q: [u32; 4] = cm.quads[qi]
+                    let a: u32 = remap[q[0].to_u64()]
+                    let b: u32 = remap[q[1].to_u64()]
+                    let c: u32 = remap[q[2].to_u64()]
+                    let d: u32 = remap[q[3].to_u64()]
+                    all_indices.push(a)
+                    all_indices.push(b)
+                    all_indices.push(c)
+                    all_indices.push(a)
+                    all_indices.push(c)
+                    all_indices.push(d)
+                    qi += 1u64
+                }
+            }
+        }
+        ti += 1u64
+    }
+    (all_verts, all_indices)
+}

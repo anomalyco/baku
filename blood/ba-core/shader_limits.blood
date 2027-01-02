@@ -1,0 +1,1353 @@
+namespace ba_core.shader_limits
+
+// Cycles' fixed shader limits, explained per material.
+//
+// Upstream Cycles compiles two limits into its kernels: MAX_CLOSURE closures per shading
+// point and SVM_STACK_SIZE stack slots per shader. Past either it only writes one line to
+// its log, without naming the material, and renders on. Ledger turns those lines into
+// warnings that name the material, what happened to the image and the fix. Nothing here caps
+// or refuses a render.
+
+priv const MAX_CLOSURE: u32 = 64u32
+priv const SVM_STACK_SIZE: u64 = 255u64
+priv const NODE_TEMPORARIES: u64 = 48u64
+priv const SUSPECTS: u64 = 3u64
+
+priv const CLOSURE_FIX: str = "Fix: mix base color, roughness, and normal inputs before a single Principled BSDF instead of chaining Mix Shader / Add Shader across multiple Principled BSDF nodes."
+priv const STACK_FIX: str = "Fix: simplify or share intermediate texture/math nodes so fewer values stay live at once (keep per-material live values under 255)."
+
+/// Limit messages found in a worker's stderr.
+@derive(Copy, Eq, Default)
+pub struct Notices {
+    /// `(used, limit)` of the largest shader.
+    closures: Option<(u32, u32)> = .None
+    stack: bool = false
+}
+
+/// Read whole lines of worker stderr (`scene/scene.cpp` and `scene/svm.cpp` print these).
+pub fn Notices.read(mut n: Notices, text: str) {
+    for line in std.text.lines(text) {
+        let matched = false
+        match ba_core.str_split_once(line, "Maximum number of closures exceeded: ") {
+            .Some(pair) => {
+                match ba_core.str_split_once(pair.1, ">") {
+                    .Some(counts) => {
+                        let used_text = std.text.trim(counts.0)
+                        let limit_text = std.text.trim(counts.1)
+                        match (ba_core.parse_u32(used_text), ba_core.parse_u32(limit_text)) {
+                            (.Ok(used), .Ok(limit)) => {
+                                n.merge(Notices {
+                                    closures: .Some((used, limit)),
+                                    stack: false,
+                                })
+                                matched = true
+                            }
+                            _ => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        if !matched && std.text.contains(line, "out of SVM stack space") {
+            n.stack = true
+        }
+    }
+}
+
+pub fn Notices.merge(mut n: Notices, other: Notices) {
+    let take_other = match n.closures {
+        .None => match other.closures {
+            .Some(_) => true
+            .None => false
+        }
+        .Some(a) => match other.closures {
+            .None => false
+            .Some(b) => b.0 > a.0 || (b.0 == a.0 && b.1 > a.1)
+        }
+    }
+    if take_other {
+        n.closures = other.closures
+    }
+    if other.stack {
+        n.stack = true
+    }
+}
+
+pub fn Notices.is_empty(n: Notices) -> bool {
+    match n.closures {
+        .None => !n.stack
+        .Some(_) => false
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Owner {
+    Material([u8; 16])
+    World
+    Light
+}
+
+/// One shader the worker compiles for a snapshot.
+priv struct Shader {
+    owner: Owner
+    /// The object or light using it, for a shader without a name of its own.
+    user: Option<str>
+    hash: [u8; 32]
+    graph: ba_scene_graph.MaterialGraph
+    closures: u32
+    slots: u64
+}
+
+priv fn Shader.new(s: ba_scene_graph.Snapshot, owner: Owner, user: Option<str>, hash: [u8; 32]) -> Option<Shader> {
+    let bytes = match s.bytes(hash) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if bytes.len() < 64u64 {
+        return .None
+    }
+    let strings = ba_core.hash_from_slice(bytes.view_of(), 32u64)
+    let strings_bytes = match s.bytes(strings) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let graph = match ba_scene_graph.MaterialGraph.decode(bytes.view_of(), strings_bytes.view_of()) {
+        .Ok(g) => g
+        .Err(_e) => return .None
+    }
+    let cl = closures(s, graph)
+    let sl = stack_slots(graph)
+    .Some(Shader {
+        owner: owner,
+        user: user.clone(),
+        hash: hash,
+        graph: move graph,
+        closures: cl,
+        slots: sl,
+    })
+}
+
+priv fn Shader.may_overflow_stack(sh: Shader) -> bool {
+    std.u64.saturating_add(sh.slots, NODE_TEMPORARIES) > SVM_STACK_SIZE
+}
+
+priv fn Shader.displaced(sh: Shader) -> bool {
+    let i: u64 = 0u64
+    while i < sh.graph.links.len() {
+        let l = sh.graph.links[i]
+        if l.dst == 0u32 && l.inlet == "displacement" {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Node types and wiring without values, so an animated value keeps its verdict.
+priv fn Shader.shape(sh: Shader) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    let i: u64 = 0u64
+    while i < sh.graph.nodes.len() {
+        let id = sh.graph.nodes[i].0
+        let node = sh.graph.nodes[i].1
+        let id_bytes = Vec.with_capacity<u8>(4u64)
+        id_bytes.push_u32_le(id)
+        h.update(id_bytes.view_of())
+        let ty_bytes = std.bytes.of_str(node.ty)
+        h.update(ty_bytes.view_of())
+        i = i + 1u64
+    }
+    let li: u64 = 0u64
+    while li < sh.graph.links.len() {
+        let l = sh.graph.links[li]
+        let src_bytes = Vec.with_capacity<u8>(4u64)
+        src_bytes.push_u32_le(l.src)
+        h.update(src_bytes.view_of())
+        let out_bytes = std.bytes.of_str(l.out)
+        h.update(out_bytes.view_of())
+        let dst_bytes = Vec.with_capacity<u8>(4u64)
+        dst_bytes.push_u32_le(l.dst)
+        h.update(dst_bytes.view_of())
+        let inlet_bytes = std.bytes.of_str(l.inlet)
+        h.update(inlet_bytes.view_of())
+        li = li + 1u64
+    }
+    h.finish()
+}
+
+priv fn Shader.label(sh: Shader, names: Map<ba_scene_graph.IdKey16, str>) -> str {
+    let out: str = ""
+    match sh.owner {
+        .Material(id) => {
+            let key = ba_scene_graph.id_to_key(id)
+            match names.get_view(key) {
+                .Some(name) => { out = "material '${name}'" }
+                .None => {
+                    match sh.user {
+                        .Some(user) => { out = "the material on object '${user}'" }
+                        .None => { out = "an unnamed material" }
+                    }
+                }
+            }
+        }
+        .World => { out = "the world shader" }
+        .Light => {
+            match sh.user {
+                .Some(user) => { out = "the shader of light '${user}'" }
+                .None => { out = "a light shader" }
+            }
+        }
+    }
+    out
+}
+
+priv fn sl_graph_node_index(graph: ba_scene_graph.MaterialGraph, id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < graph.nodes.len() {
+        if graph.nodes[i].0 == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn sl_graph_node_is_bump(graph: ba_scene_graph.MaterialGraph, id: u32) -> bool {
+    match sl_graph_node_index(graph, id) {
+        .Some(i) => graph.nodes[i].1.ty == "bump"
+        .None => false
+    }
+}
+
+/// The nodes that reach the output, each with how many copies of it Cycles keeps: bump evaluates
+/// its height three times, and displacement also drives a three-tap bump.
+priv fn reachable(graph: ba_scene_graph.MaterialGraph) -> std.BTreeMap<u32, u64> {
+    let incoming = Map.new<u32, Vec<u64>>()
+    let li: u64 = 0u64
+    while li < graph.links.len() {
+        let link = graph.links[li]
+        incoming.push_entry(link.dst, li)
+        li = li + 1u64
+    }
+    let copies = std.BTreeMap.new<u32, u64>()
+    let stack = Vec.with_capacity<(u32, u64)>(16u64)
+    stack.push((0u32, 1u64))
+    let done = false
+    while !done {
+        match stack.try_pop() {
+            .None => { break }
+            .Some(pair) => {
+                let id = pair.0
+                let n = pair.1
+                let skip = false
+                match copies.get_view(id) {
+                    .Some(seen) => {
+                        if seen >= n {
+                            skip = true
+                        }
+                    }
+                    .None => {}
+                }
+                if skip {
+                    continue
+                }
+                copies.insert(id, n)
+                match incoming.get_view(id) {
+                    .Some(links) => {
+                        let k: u64 = 0u64
+                        while k < links.len() {
+                            let link_index = links[k]
+                            let link = graph.links[link_index]
+                            let factor: u64 = if id == 0u32 && link.inlet == "displacement" {
+                                4u64
+                            } else if link.inlet == "height" && sl_graph_node_is_bump(graph, id) {
+                                3u64
+                            } else {
+                                1u64
+                            }
+                            stack.push((link.src, std.u64.saturating_mul(n, factor)))
+                            k = k + 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    let _ = copies.remove(0u32)
+    copies
+}
+
+/// Separate surface and volume closure totals of one material graph.
+@derive(Copy, Eq, Default)
+pub struct ClosureCounts {
+    /// Surface closures (BSDFs, BSSRDFs, surface emission, transparent/translucent).
+    pub surface: u32 = 0u32
+    /// Volume closures (absorption, scatter, Principled Volume, coefficients, carried media).
+    pub volume: u32 = 0u32
+    /// Conservative Cycles 5.3 sum of every closure in the graph.
+    pub total: u32 = 0u32
+    /// Cycles main separate-volume count: `max(surface, min(volume, MAX_CLOSURE))`.
+    pub cycles_main: u32 = 0u32
+}
+
+/// Closure counts for `graph`, splitting surface and volume closures.
+pub fn closure_counts(s: ba_scene_graph.Snapshot, graph: ba_scene_graph.MaterialGraph) -> ClosureCounts {
+    let surface: u32 = 0u32
+    let volume: u32 = 0u32
+    let reach = reachable(graph)
+    let keys = reach.keys_cloned()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let id = keys[ki]
+        match sl_graph_node_index(graph, id) {
+            .Some(ni) => {
+                let node = graph.nodes[ni].1
+                let weight = closure_weight(s, graph, id, node)
+                if weight.1 {
+                    volume = std.u32.saturating_add(volume, weight.0)
+                } else {
+                    surface = std.u32.saturating_add(surface, weight.0)
+                }
+            }
+            .None => {}
+        }
+        ki = ki + 1u64
+    }
+    let clipped = std.num.min(volume, MAX_CLOSURE)
+    ClosureCounts {
+        surface: surface,
+        volume: volume,
+        total: std.u32.saturating_add(surface, volume),
+        cycles_main: std.num.max(surface, clipped),
+    }
+}
+
+/// Total conservative closure count of `graph` (Cycles 5.3 sum).
+pub fn graph_closure_count(s: ba_scene_graph.Snapshot, graph: ba_scene_graph.MaterialGraph) -> u32 {
+    closure_counts(s, graph).total
+}
+
+/// The count `ShaderGraph::get_num_closures` makes in Cycles.
+priv fn closures(s: ba_scene_graph.Snapshot, graph: ba_scene_graph.MaterialGraph) -> u32 {
+    let total: u32 = 0u32
+    let reach = reachable(graph)
+    let keys = reach.keys_cloned()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let id = keys[ki]
+        match sl_graph_node_index(graph, id) {
+            .Some(ni) => {
+                let node = graph.nodes[ni].1
+                let weight = closure_weight(s, graph, id, node)
+                total = std.u32.saturating_add(total, weight.0)
+            }
+            .None => {}
+        }
+        ki = ki + 1u64
+    }
+    total
+}
+
+/// Closures a single node contributes, and whether they are volume closures.
+priv fn closure_weight(
+    s: ba_scene_graph.Snapshot,
+    graph: ba_scene_graph.MaterialGraph,
+    id: u32,
+    node: ba_scene_graph.ShaderNode,
+) -> (u32, bool) {
+    let ty = node.ty
+    if ty == "mix_closure" || ty == "add_closure" {
+        return (0u32, false)
+    }
+    if ty == "principled_bsdf" {
+        return (12u32, false)
+    }
+    if ty == "absorption_volume" || ty == "scatter_volume" || ty == "principled_volume" || ty == "volume_coefficients" {
+        return (32u32, true)
+    }
+    if ty == "subsurface_scattering" {
+        return (3u32, false)
+    }
+    if ty == "glass_bsdf" || ty == "metallic_bsdf" || ty == "principled_hair_bsdf" {
+        return (2u32, false)
+    }
+    if ty == "glossy_bsdf" {
+        let multi_ggx = false
+        match node.params.get_view("distribution") {
+            .Some(value) => {
+                match value {
+                    .Enum(d) => {
+                        if d == "multi_ggx" {
+                            multi_ggx = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .None => {}
+        }
+        if multi_ggx {
+            return (2u32, false)
+        }
+    }
+    if ty == "emission" {
+        match carried_closure_kind(s, graph, id) {
+            .Some(kind) => {
+                if kind >= 1u32 && kind <= 3u32 {
+                    return (32u32, true)
+                }
+                if kind == 4u32 {
+                    return (2u32, false)
+                }
+                return (1u32, false)
+            }
+            .None => return (1u32, false)
+        }
+    }
+    let has_closure = false
+    let names = node.output_names()
+    let oi: u64 = 0u64
+    while oi < names.len() {
+        match node.output_kind(names[oi]) {
+            .Some(kind) => {
+                if kind == ba_scene_graph.LinkKind.Closure {
+                    has_closure = true
+                    break
+                }
+            }
+            .None => {}
+        }
+        oi = oi + 1u64
+    }
+    if has_closure {
+        return (1u32, false)
+    }
+    (0u32, false)
+}
+
+/// An emission node can stand in for a closure the graph carries as an asset
+/// (`blend_bridge/shader_closure.rs`); the worker restores it before Cycles counts.
+priv fn carried_closure_kind(s: ba_scene_graph.Snapshot, graph: ba_scene_graph.MaterialGraph, emission: u32) -> Option<u32> {
+    let source: Option<u32> = .None
+    let li: u64 = 0u64
+    while li < graph.links.len() {
+        let l = graph.links[li]
+        if l.dst == emission && l.inlet == "color" {
+            source = .Some(l.src)
+            break
+        }
+        li = li + 1u64
+    }
+    let src_id = match source {
+        .Some(id) => id
+        .None => return .None
+    }
+    let node_index = match sl_graph_node_index(graph, src_id) {
+        .Some(i) => i
+        .None => return .None
+    }
+    let marker = graph.nodes[node_index].1
+    let values = marker.params.values()
+    for value in move values {
+        match value {
+            .Asset(hash) => {
+                match s.bytes(hash) {
+                    .Some(bytes) => {
+                        if bytes.len() >= 12u64 && std.bytes.starts_with(bytes.view_of(), b"BACL000") {
+                            return .Some(ba_core.load_u32_le(bytes.view_of(), 8u64))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Stack slots of every linked value together: what the graph would need with all of them live
+/// at once. Cycles frees values it no longer needs, so its own peak is lower.
+pub fn graph_stack_slots(graph: ba_scene_graph.MaterialGraph) -> u64 {
+    stack_slots(graph)
+}
+
+priv fn sl_link_size(kind: Option<ba_scene_graph.LinkKind>) -> u64 {
+    match kind {
+        .Some(k) => match k {
+            .Color => 3u64
+            .Vector => 3u64
+            .Float => 1u64
+            .Integer => 1u64
+            .Closure => 0u64
+        }
+        .None => 0u64
+    }
+}
+
+/// Stack slots of every linked value together: what the graph would need with all of them live
+/// at once. Cycles frees values it no longer needs, so its own peak is lower.
+priv fn stack_slots(graph: ba_scene_graph.MaterialGraph) -> u64 {
+    let copies = reachable(graph)
+    let seen = std.Set.new<(u32, str)>()
+    let slots: u64 = 0u64
+    let li: u64 = 0u64
+    while li < graph.links.len() {
+        let link = graph.links[li]
+        let n = match copies.get_view(link.src) {
+            .Some(v) => v
+            .None => {
+                li = li + 1u64
+                continue
+            }
+        }
+        let src_i = match sl_graph_node_index(graph, link.src) {
+            .Some(i) => i
+            .None => {
+                li = li + 1u64
+                continue
+            }
+        }
+        let src = graph.nodes[src_i].1
+        let out = src.output_kind(link.out)
+        let need: u64 = 0u64
+        if seen.insert((link.src, link.out.clone())) {
+            need = need + sl_link_size(out)
+        }
+        match sl_graph_node_index(graph, link.dst) {
+            .Some(dst_i) => {
+                let dst = graph.nodes[dst_i].1
+                let closure_linked = false
+                match out {
+                    .Some(k) => {
+                        if k == ba_scene_graph.LinkKind.Closure {
+                            closure_linked = true
+                        }
+                    }
+                    .None => {}
+                }
+                if closure_linked {
+                    need = need + 1u64
+                } else {
+                    let in_kind = dst.input_kind(link.inlet)
+                    if sl_link_size(in_kind) != sl_link_size(out) {
+                        need = need + sl_link_size(in_kind)
+                    }
+                }
+            }
+            .None => {}
+        }
+        slots = std.u64.saturating_add(slots, std.u64.saturating_mul(n, need))
+        li = li + 1u64
+    }
+    slots
+}
+
+priv fn entity_name(s: ba_scene_graph.Snapshot, entity: ba_scene_graph.Entity) -> Option<str> {
+    match s.bytes(entity.name) {
+        .Some(bytes) => {
+            match ba_core.scene.decode_string(bytes.view_of(), "entity name") {
+                .Ok(name) => .Some(name)
+                .Err(_e) => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn sl_render_view_actors(s: ba_scene_graph.Snapshot) -> std.Set<ba_scene_graph.IdKey16> {
+    let root = s.root_record()
+    let camera = s.render_settings().camera
+    let active: Option<[u8; 16]> = if s.camera(camera) is .Some(_) {
+        .Some(camera)
+    } else {
+        let cams = ba_core.scene.ids(s, root.cameras)
+        if cams.len() > 0u64 {
+            .Some(cams[0])
+        } else {
+            .None
+        }
+    }
+    let actors = std.Set.new<ba_scene_graph.IdKey16>()
+    let light_ids = ba_core.scene.ids(s, root.lights)
+    let li: u64 = 0u64
+    while li < light_ids.len() {
+        match s.light(light_ids[li]) {
+            .Some(light) => {
+                let _ = actors.insert(ba_scene_graph.id_to_key(light.entity))
+            }
+            .None => {}
+        }
+        li = li + 1u64
+    }
+    match active {
+        .Some(id) => {
+            match s.camera(id) {
+                .Some(cam) => {
+                    let _ = actors.insert(ba_scene_graph.id_to_key(cam.entity))
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let asset_ids = ba_core.scene.ids(s, root.assets)
+    let ai: u64 = 0u64
+    while ai < asset_ids.len() {
+        let id = asset_ids[ai]
+        match s.asset(id) {
+            .Some(data) => {
+                let bytes = data.view_of()
+                let is_cloud = (std.bytes.starts_with(bytes, b"BAPCLD01") || std.bytes.starts_with(bytes, b"BAPCLD02")) && data.len() >= 24u64
+                if is_cloud || (std.bytes.starts_with(bytes, b"BAINST01") && data.len() >= 40u64) {
+                    let entity = ba_core.id_from_slice(bytes, 8u64)
+                    let _ = actors.insert(ba_scene_graph.id_to_key(entity))
+                } else if std.bytes.starts_with(bytes, b"BAPHAR01") && data.len() >= 24u64 {
+                    let entity = ba_core.id_from_slice(bytes, 8u64)
+                    let keep = false
+                    match s.entity(entity) {
+                        .Some(e) => {
+                            if !ba_scene_graph.id_is_zero(e.geometry) {
+                                match s.mesh(e.geometry) {
+                                    .Some(mesh) => {
+                                        if mesh.triangles != 0u32 {
+                                            keep = true
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                    if keep {
+                        let _ = actors.insert(ba_scene_graph.id_to_key(entity))
+                    }
+                }
+            }
+            .None => {}
+        }
+        ai = ai + 1u64
+    }
+    actors
+}
+
+priv fn sl_header_has_id(h: [u8], id: [u8; 16]) -> bool {
+    if h.len() < 16u64 {
+        return false
+    }
+    let limit = h.len() - 16u64
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok = true
+        let j: u64 = 0u64
+        while j < 16u64 {
+            if h[i + j] != id[j] {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn sl_headers_have(headers: Vec<Vec<u8>>, id: [u8; 16]) -> bool {
+    let i: u64 = 0u64
+    while i < headers.len() {
+        if sl_header_has_id(headers[i].view_of(), id) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn sl_cmp_id(a: [u8; 16], b: [u8; 16]) -> std.Ordering {
+    let c = ba_scene_graph.id_cmp(a, b)
+    if c < 0i32 {
+        return .Less
+    }
+    if c > 0i32 {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Every shader in use: one entry per material, world, or light, even when two owners
+/// share an identical graph hash.
+priv fn shaders(s: ba_scene_graph.Snapshot) -> Vec<Shader> {
+    let root = s.root_record()
+    let actors = sl_render_view_actors(s)
+    let users = Map.new<ba_scene_graph.IdKey16, Option<str>>()
+    let ents = ba_core.scene.entities(s)
+    for entity in move ents {
+        let is_actor = actors.contains(ba_scene_graph.id_to_key(entity.id))
+        if !is_actor && (entity.visibility == 0u32 || ba_scene_graph.id_is_zero(entity.geometry)) {
+            continue
+        }
+        let slots_opt: Option<[u8; 32]> = if ba_scene_graph.h_is_null(entity.override_slots) {
+            match s.mesh(entity.geometry) {
+                .Some(mesh) => .Some(mesh.slots)
+                .None => .None
+            }
+        } else {
+            .Some(entity.override_slots)
+        }
+        match slots_opt {
+            .Some(slots) => {
+                match s.bytes(slots) {
+                    .Some(rows) => {
+                        let count = rows.len() / 16u64
+                        let j: u64 = 0u64
+                        while j < count {
+                            let id = ba_core.id_from_slice(rows.view_of(), j * 16u64)
+                            let key = ba_scene_graph.id_to_key(id)
+                            if !users.contains(key) {
+                                users.insert(key, entity_name(s, entity))
+                            }
+                            j = j + 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    // Point clouds and particle strands name their material in the asset header.
+    let headers = Vec.new<Vec<u8>>()
+    let asset_ids = ba_core.scene.ids(s, root.assets)
+    let ai: u64 = 0u64
+    while ai < asset_ids.len() {
+        match s.asset(asset_ids[ai]) {
+            .Some(data) => {
+                let bytes = data.view_of()
+                if std.bytes.starts_with(bytes, b"BAPCLD") || std.bytes.starts_with(bytes, b"BAPHAR") {
+                    let keep = if data.len() < 24u64 {
+                        true
+                    } else {
+                        let id = ba_core.id_from_slice(bytes, 8u64)
+                        match s.entity(id) {
+                            .Some(entity) => entity.visibility != 0u32 || actors.contains(ba_scene_graph.id_to_key(id))
+                            .None => true
+                        }
+                    }
+                    if keep {
+                        let n = std.num.min(data.len(), 128u64)
+                        headers.push(data.slice(0u64, n))
+                    }
+                }
+            }
+            .None => {}
+        }
+        ai = ai + 1u64
+    }
+    let found = Vec.new<(Owner, Option<str>, [u8; 32])>()
+    match s.directory_hashes(root.materials) {
+        .Ok(dir) => {
+            let rows = dir.entries()
+            rows.sort_by { a, b =>
+                sl_cmp_id(ba_scene_graph.key_to_id(a.0), ba_scene_graph.key_to_id(b.0))
+            }
+            let ri: u64 = 0u64
+            while ri < rows.len() {
+                let id = ba_scene_graph.key_to_id(rows[ri].0)
+                let hash = rows[ri].1
+                let key = ba_scene_graph.id_to_key(id)
+                let use_it = true
+                let user: Option<str> = .None
+                match users.remove(key) {
+                    .Some(u) => { user = u }
+                    .None => {
+                        if sl_headers_have(headers, id) {
+                            user = .None
+                        } else {
+                            use_it = false
+                        }
+                    }
+                }
+                if use_it {
+                    found.push((Owner.Material(id), move user, hash))
+                }
+                ri = ri + 1u64
+            }
+        }
+        .Err(_e) => {}
+    }
+    let world = s.world()
+    found.push((Owner.World, .None, world.shader))
+    let light_ids = ba_core.scene.ids(s, root.lights)
+    let li: u64 = 0u64
+    while li < light_ids.len() {
+        match s.light(light_ids[li]) {
+            .Some(light) => {
+                let user: Option<str> = match s.entity(light.entity) {
+                    .Some(e) => entity_name(s, e)
+                    .None => .None
+                }
+                found.push((Owner.Light, move user, light.shader))
+            }
+            .None => {}
+        }
+        li = li + 1u64
+    }
+    let out = Vec.new<Shader>()
+    for item in move found {
+        if ba_scene_graph.h_is_null(item.2) {
+            continue
+        }
+        match Shader.new(s, item.0, item.1, item.2) {
+            .Some(sh) => out.push(move sh)
+            .None => {}
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Limit {
+    Closures { used: u32, limit: u32 }
+    Stack
+}
+
+/// A limit the worker reported and the shaders behind it.
+priv struct Finding {
+    limit: Limit
+    shaders: Vec<Shader>
+    /// Whether `shaders` are known to be over the limit, or only the likeliest.
+    certain: bool
+}
+
+@derive(Copy, Eq)
+priv enum Weight {
+    Closures
+    Slots
+}
+
+priv fn sl_shader_weight(s: Shader, weight: Weight) -> u64 {
+    match weight {
+        .Closures => s.closures.to_u64()
+        .Slots => s.slots
+    }
+}
+
+priv fn sl_sort_shaders_desc(mut shaders: Vec<Shader>, weight: Weight) {
+    shaders.sort_by { a, b =>
+        let wa = sl_shader_weight(a, weight)
+        let wb = sl_shader_weight(b, weight)
+        if wa > wb {
+            .Less
+        } else if wa < wb {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+priv fn finding_suspects(limit: Limit, all: Vec<Shader>, weight: Weight) -> Finding {
+    let shaders = Vec.new<Shader>()
+    let i: u64 = 0u64
+    while i < all.len() {
+        shaders.push(all[i].clone())
+        i = i + 1u64
+    }
+    sl_sort_shaders_desc(mut shaders, weight)
+    shaders.truncate(SUSPECTS)
+    Finding {
+        limit: limit,
+        shaders: move shaders,
+        certain: false,
+    }
+}
+
+/// The part of this finding that still holds for the shaders now in use. The worker only
+/// reports a shader when it compiles it, so a warm render of the same material is silent.
+priv fn Finding.still_in_use(f: Finding, all: Vec<Shader>) -> Option<Finding> {
+    let kept = Vec.new<Shader>()
+    let i: u64 = 0u64
+    while i < f.shaders.len() {
+        let sh = f.shaders[i]
+        let used_now = false
+        let j: u64 = 0u64
+        while j < all.len() {
+            let now = all[j]
+            if now.hash == sh.hash
+                && now.owner == sh.owner
+                && (now.owner != Owner.Light || now.user == sh.user)
+            {
+                used_now = true
+                break
+            }
+            j = j + 1u64
+        }
+        if used_now {
+            kept.push(sh.clone())
+        }
+        i = i + 1u64
+    }
+    if kept.is_empty() {
+        return .None
+    }
+    let limit = match f.limit {
+        .Closures { used: _u, limit: lim } => {
+            if f.certain {
+                let max_used: u32 = 0u32
+                let have = false
+                let k: u64 = 0u64
+                while k < kept.len() {
+                    let c = kept[k].closures
+                    if !have || c > max_used {
+                        max_used = c
+                        have = true
+                    }
+                    k = k + 1u64
+                }
+                if !have {
+                    return .None
+                }
+                Limit.Closures { used: max_used, limit: lim }
+            } else {
+                f.limit
+            }
+        }
+        .Stack => f.limit
+    }
+    .Some(Finding {
+        limit: limit,
+        shaders: move kept,
+        certain: f.certain,
+    })
+}
+
+priv fn Finding.text(f: Finding, names: Map<ba_scene_graph.IdKey16, str>) -> str {
+    let labels = Vec.with_capacity<str>(f.shaders.len())
+    let i: u64 = 0u64
+    while i < f.shaders.len() {
+        labels.push(f.shaders[i].label(names))
+        i = i + 1u64
+    }
+    let who: str = ""
+    let exceeds: str = "exceeds"
+    if labels.is_empty() {
+        who = "a shader in this scene"
+    } else if !f.certain {
+        let joined = std.text.join(labels, ", then ")
+        who = "a shader in this scene (most likely ${joined})"
+    } else if labels.len() == 1u64 {
+        who = labels[0].clone()
+    } else {
+        let rest = labels.slice(0u64, labels.len() - 1u64)
+        let joined = std.text.join(rest, ", ")
+        let last = labels[labels.len() - 1u64].clone()
+        who = "${joined} and ${last}"
+        exceeds = "exceed"
+    }
+    let first = std.text.upper(who[0u64..1u64].clone())
+    let tail = who[1u64..].clone()
+    let who_cap = "${first}${tail}"
+    match f.limit {
+        .Closures { used, limit } => "${who_cap} ${exceeds} Cycles' shader closure limit (${used} > ${limit} closures): Cycles keeps at most ${limit} closures at each shading point and drops the rest, so shading layers can be missing from the image. The limit is compiled into upstream Cycles' render kernels; no scene or Baku setting raises it. ${CLOSURE_FIX}"
+        .Stack => {
+            let any_displaced = false
+            let di: u64 = 0u64
+            while di < f.shaders.len() {
+                if f.shaders[di].displaced() {
+                    any_displaced = true
+                    break
+                }
+                di = di + 1u64
+            }
+            let part: str = if any_displaced {
+                " (when only its displacement or bump overflows, Cycles skips that part instead)"
+            } else {
+                ""
+            }
+            "${who_cap} ${exceeds} Cycles' shader stack (SVM stack > ${SVM_STACK_SIZE} slots): Cycles skips shading and renders the surface black${part}. The limit is compiled into upstream Cycles' render kernels; no scene or Baku setting raises it. ${STACK_FIX}"
+        }
+    }
+}
+
+/// What the worker has reported about the shaders of one engine or renderer.
+@derive(Default)
+pub struct Ledger {
+    closures: Option<Finding> = .None
+    stack: Option<Finding> = .None
+    /// Whether a graph shape overflows the stack.
+    shapes: Map<ba_scene_graph.HashKey32, bool> = Map.new<ba_scene_graph.HashKey32, bool>()
+    /// Graphs `check` has compiled.
+    checked: std.Set<ba_scene_graph.HashKey32> = std.Set.new<ba_scene_graph.HashKey32>()
+    pending: Vec<Finding> = Vec.new<Finding>()
+}
+
+/// Collect what the worker reported while it rendered `snapshot`.
+pub fn Ledger.observe(
+    mut l: Ledger,
+    notices: Notices,
+    worker: str,
+    snapshot: ba_scene_graph.Snapshot,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ba_core.CoreOs } {
+    l.record(notices, snapshot, worker)
+}
+
+/// The same for a one-shot worker's stderr.
+pub fn Ledger.observe_stderr(
+    mut l: Ledger,
+    stderr: [u8],
+    snapshot: ba_scene_graph.Snapshot,
+    worker: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ba_core.CoreOs } {
+    let fresh = Notices {}
+    fresh.read(ba_core.str_from_utf8_lossy(stderr))
+    l.record(fresh, snapshot, worker)
+}
+
+/// For frames another machine rendered: its worker's log stays there, so compile the shaders
+/// large enough to be over a limit with the local worker, once per graph.
+pub fn Ledger.check(
+    mut l: Ledger,
+    snapshot: ba_scene_graph.Snapshot,
+    worker: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ba_core.CoreOs } {
+    let all = shaders(snapshot)
+    let large = Vec.new<Shader>()
+    let i: u64 = 0u64
+    while i < all.len() {
+        let sh = all[i]
+        if sh.closures > MAX_CLOSURE || sh.may_overflow_stack() {
+            large.push(sh.clone())
+        }
+        i = i + 1u64
+    }
+    let fresh = Notices {}
+    let need = false
+    let ci: u64 = 0u64
+    while ci < large.len() {
+        if !l.checked.contains(ba_core.hash_key(large[ci].hash)) {
+            need = true
+            break
+        }
+        ci = ci + 1u64
+    }
+    if need {
+        match compile(worker, snapshot, large) {
+            .Ok(notices) => {
+                fresh = notices
+                let ei: u64 = 0u64
+                while ei < large.len() {
+                    let _ = l.checked.insert(ba_core.hash_key(large[ei].hash))
+                    ei = ei + 1u64
+                }
+            }
+            .Err(e) => std.sys.Stdio.eprintln("[baku] shader limit check: ${ba_core.Error.format(e)}")
+        }
+    }
+    l.record(fresh, snapshot, worker)
+}
+
+priv fn Ledger.record(
+    mut l: Ledger,
+    fresh: Notices,
+    snapshot: ba_scene_graph.Snapshot,
+    worker: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ba_core.CoreOs } {
+    if fresh.is_empty() && l.closures is .None && l.stack is .None {
+        return
+    }
+    let all = shaders(snapshot)
+    let new_closures: Option<Finding> = match fresh.closures {
+        .Some(pair) => {
+            let used = pair.0
+            let limit = pair.1
+            let lim = Limit.Closures { used: used, limit: limit }
+            .Some(over_closures(lim, used, all))
+        }
+        .None => {
+            match l.closures.clone() {
+                .Some(f) => f.still_in_use(all)
+                .None => .None
+            }
+        }
+    }
+    l.closures = new_closures
+    if fresh.stack {
+        let st = l.over_stack(all, snapshot, worker)
+        l.stack = .Some(st)
+    } else {
+        l.stack = match l.stack.clone() {
+            .Some(f) => f.still_in_use(all)
+            .None => .None
+        }
+    }
+    match l.closures.clone() {
+        .Some(f) => l.pending.push(move f)
+        .None => {}
+    }
+    match l.stack.clone() {
+        .Some(f) => l.pending.push(move f)
+        .None => {}
+    }
+}
+
+priv fn Ledger.over_stack(
+    mut l: Ledger,
+    all: Vec<Shader>,
+    snapshot: ba_scene_graph.Snapshot,
+    worker: str,
+) -> Finding needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ba_core.CoreOs } {
+    let large = Vec.new<Shader>()
+    let i: u64 = 0u64
+    while i < all.len() {
+        let sh = all[i]
+        if sh.may_overflow_stack() {
+            large.push(sh.clone())
+        }
+        i = i + 1u64
+    }
+    if large.len() == 1u64 {
+        let shape = large[0].shape()
+        l.shapes.insert(ba_core.hash_key(shape), true)
+    }
+    let groups = Vec.new<Vec<Shader>>()
+    let initial = Vec.new<Shader>()
+    let pi: u64 = 0u64
+    while pi < large.len() {
+        let sh = large[pi]
+        let shape = sh.shape()
+        if !l.shapes.contains(ba_core.hash_key(shape)) {
+            initial.push(sh.clone())
+        }
+        pi = pi + 1u64
+    }
+    groups.push(move initial)
+    let done = false
+    while !done {
+        match groups.try_pop() {
+            .None => { break }
+            .Some(group) => {
+                if group.is_empty() {
+                    continue
+                }
+                match compile(worker, snapshot, group) {
+                    .Ok(notices) => {
+                        if notices.stack && group.len() > 1u64 {
+                            let mid = group.len() / 2u64
+                            let left = group.slice(0u64, mid)
+                            let right = group.slice(mid, group.len())
+                            groups.push(move left)
+                            groups.push(move right)
+                        } else {
+                            for sh in move group {
+                                l.shapes.insert(ba_core.hash_key(sh.shape()), notices.stack)
+                            }
+                        }
+                    }
+                    .Err(e) => std.sys.Stdio.eprintln("[baku] shader limit check: ${ba_core.Error.format(e)}")
+                }
+            }
+        }
+    }
+    let over = Vec.new<Shader>()
+    let oi: u64 = 0u64
+    while oi < large.len() {
+        let sh = large[oi]
+        match l.shapes.get_cloned(ba_core.hash_key(sh.shape())) {
+            .Some(flag) => {
+                if flag {
+                    over.push(sh.clone())
+                }
+            }
+            .None => {}
+        }
+        oi = oi + 1u64
+    }
+    if over.is_empty() {
+        return finding_suspects(Limit.Stack, all, Weight.Slots)
+    }
+    Finding {
+        limit: Limit.Stack,
+        shaders: move over,
+        certain: true,
+    }
+}
+
+/// Warnings since the last call. `names` maps material IDs to names and is only read when
+/// there are any.
+pub fn Ledger.take_warnings(mut l: Ledger, names: () -> Map<ba_scene_graph.IdKey16, str>) -> Vec<str> {
+    if l.pending.is_empty() {
+        return Vec.new<str>()
+    }
+    let mapped = names()
+    let out = Vec.new<str>()
+    let pending: Vec<Finding> = std.mem.take(mut l.pending)
+    for finding in move pending {
+        let text = finding.text(mapped)
+        if !out.contains(text) {
+            out.push(move text)
+        }
+    }
+    out
+}
+
+/// Cycles logs only the largest count. Our count of that shader must match it before the
+/// materials over the limit are named as certain.
+priv fn over_closures(limit: Limit, used: u32, all: Vec<Shader>) -> Finding {
+    let shaders = Vec.new<Shader>()
+    let i: u64 = 0u64
+    while i < all.len() {
+        let sh = all[i]
+        if sh.closures >= MAX_CLOSURE + 1u32 && sh.closures <= used {
+            shaders.push(sh.clone())
+        }
+        i = i + 1u64
+    }
+    sl_sort_shaders_desc(mut shaders, Weight.Closures)
+    let first_ok = false
+    if shaders.len() > 0u64 && shaders[0].closures == used {
+        first_ok = true
+    }
+    if !first_ok {
+        return finding_suspects(limit, all, Weight.Closures)
+    }
+    Finding {
+        limit: limit,
+        shaders: move shaders,
+        certain: true,
+    }
+}
+
+priv fn sl_id_u64(v: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let j: u64 = 0u64
+    while j < 8u64 {
+        let sh = j * 8u64
+        out[j] = ((v >> sh) & 0xffu64).to_u8()
+        j = j + 1u64
+    }
+    out
+}
+
+priv fn sl_id_from_index(i: u64) -> [u8; 16] {
+    let out = sl_id_u64(ba_core.wrap_add_u64(i, 2u64))
+    if i > std.u64.MAX - 2u64 {
+        out[8u64] = 1u8
+    }
+    out
+}
+
+/// Compile `shaders` alone, on one small triangle each, with a one-sample 8x8 CPU render, and
+/// return what Cycles reports about them.
+priv fn compile(
+    worker: str,
+    snapshot: ba_scene_graph.Snapshot,
+    shaders: Vec<Shader>,
+) -> Result<Notices, ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let resources = ba_scene_graph.Resources.reusing(snapshot)
+    let vw = ba_core.scene.default_scene()
+    let i: u64 = 0u64
+    while i < shaders.len() {
+        let shader = shaders[i]
+        let graph = shader.graph.clone()
+        ba_core.scene.copy_graph_resources(snapshot, mut resources, graph)?
+        let id = sl_id_from_index(i)
+        let x = i.to_f32()
+        vw.materials.insert(ba_scene_graph.id_to_key(id), move graph)
+        let positions = Vec.with_capacity<[f32; 3]>(3u64)
+        positions.push([x, 0.0f32, 0.0f32])
+        positions.push([x + 1.0f32, 0.0f32, 0.0f32])
+        positions.push([x, 1.0f32, 0.0f32])
+        let indices = Vec.with_capacity<[u32; 3]>(1u64)
+        indices.push([0u32, 1u32, 2u32])
+        let uv = Vec.with_capacity<[f32; 2]>(3u64)
+        uv.push([0.0f32, 0.0f32])
+        uv.push([1.0f32, 0.0f32])
+        uv.push([0.0f32, 1.0f32])
+        let tri_material = Vec.with_capacity<u32>(1u64)
+        tri_material.push(0u32)
+        let tri_flags = Vec.with_capacity<u8>(1u64)
+        tri_flags.push(0u8)
+        let slots = Vec.with_capacity<[u8; 16]>(1u64)
+        slots.push(id)
+        let mesh = ba_scene_graph.Mesh {
+            positions: move positions,
+            indices: move indices,
+            uv: move uv,
+            tri_material: move tri_material,
+            tri_flags: move tri_flags,
+            slots: move slots,
+        }
+        vw.meshes.insert(ba_scene_graph.id_to_key(id), move mesh)
+        let entity = ba_scene_graph.Entity.new(id)
+        entity.geometry = id
+        vw.entities.insert(ba_scene_graph.id_to_key(id), move entity)
+        i = i + 1u64
+    }
+    let cam_id = sl_id_u64(1u64)
+    let eye = ba_scene_graph.Entity.new(cam_id)
+    eye.transform[11] = 10.0f32
+    vw.entities.insert(ba_scene_graph.id_to_key(cam_id), move eye)
+    let camera = ba_scene_graph.Camera {
+        entity: cam_id,
+        projection: 1u32,
+        fit: 0u32,
+        lens_mm: 50.0f32,
+        sensor_x_mm: 36.0f32,
+        sensor_y_mm: 24.0f32,
+        shift_x: 0.0f32,
+        shift_y: 0.0f32,
+        ortho_scale: 1.0f32,
+        near: 0.1f32,
+        far: 100.0f32,
+        focus_m: 10.0f32,
+        fstop: 0.0f32,
+        aperture_ratio: 1.0f32,
+        blade_rotation: 0.0f32,
+        blades: 0u32,
+        options: [0u8; 32],
+    }
+    vw.cameras.insert(ba_scene_graph.id_to_key(cam_id), move camera)
+    vw.render.camera = cam_id
+    vw.render.width = 8u32
+    vw.render.height = 8u32
+    vw.render.samples = 1u32
+    resources.extend_from(vw.resources.clone())
+    vw.resources = move resources
+    let built = ba_core.lift_bsg(vw.build())?
+    let staged = ba_core.cycles_live.StagedInput.create(built)?
+    let argv = Vec.with_capacity<str>(8u64)
+    argv.push("--scene")
+    argv.push(staged.bsg.clone())
+    argv.push("--arena")
+    argv.push(staged.arena.clone())
+    argv.push("--device")
+    argv.push("CPU")
+    argv.push("--out-exr")
+    argv.push(ba_core.path_join(staged.dir, "out.exr"))
+    let env = Vec.with_capacity<str>(2u64)
+    env.push("LD_LIBRARY_PATH")
+    env.push("DYLD_LIBRARY_PATH")
+    let keep_fds = Vec.new<i32>()
+    let cap = match ba_core.os_proc_run_capture(worker, argv, env, "", keep_fds) {
+        .Ok(c) => c
+        .Err(e) => {
+            ba_core.cycles_live.StagedInput.cleanup(staged)
+            return .Err(e)
+        }
+    }
+    ba_core.cycles_live.StagedInput.cleanup(staged)
+    let text = ba_core.str_from_utf8_lossy(cap.stderr.view_of())
+    let notices = Notices {}
+    notices.read(text)
+    if notices.is_empty() && cap.code != 0i32 {
+        return .Err(ba_core.err("Cycles worker exit status: ${cap.code}: ${std.text.trim(text)}"))
+    }
+    .Ok(notices)
+}

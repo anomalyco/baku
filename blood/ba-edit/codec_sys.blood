@@ -1,0 +1,873 @@
+namespace ba_edit.codec
+
+// Safe Blood wrappers around edit_media.c (the bundled FFmpeg 8 ABI bridge).
+// All handles are opaque u64 slots owned by the C layer; no raw pointers or
+// Unsafe are exposed. Codec options and MP4/MOV parameters mirror
+// crates/ba-edit/src/codec/{sys,mod,movie,sequence}.rs.
+
+pub const MEDIA_KIND_H264: u32 = 0u32
+pub const MEDIA_KIND_H265: u32 = 1u32
+pub const MEDIA_KIND_PRORES: u32 = 2u32
+pub const MEDIA_KIND_AAC: u32 = 3u32
+
+pub const MEDIA_CONTAINER_MP4: u32 = 0u32
+pub const MEDIA_CONTAINER_MOV: u32 = 1u32
+
+pub const MEDIA_MODE_STRICT: u32 = 0u32
+pub const MEDIA_MODE_MOVIE: u32 = 1u32
+pub const MEDIA_MODE_AUDIO: u32 = 2u32
+
+pub const MEDIA_STREAM_FIELD_INDEX: u32 = 0u32
+pub const MEDIA_STREAM_FIELD_KIND: u32 = 1u32
+pub const MEDIA_STREAM_FIELD_CODEC_ID: u32 = 2u32
+pub const MEDIA_STREAM_FIELD_TAG: u32 = 3u32
+pub const MEDIA_STREAM_FIELD_FORMAT: u32 = 4u32
+pub const MEDIA_STREAM_FIELD_W: u32 = 5u32
+pub const MEDIA_STREAM_FIELD_H: u32 = 6u32
+pub const MEDIA_STREAM_FIELD_SAR_NUM: u32 = 7u32
+pub const MEDIA_STREAM_FIELD_SAR_DEN: u32 = 8u32
+pub const MEDIA_STREAM_FIELD_RATE_NUM: u32 = 9u32
+pub const MEDIA_STREAM_FIELD_RATE_DEN: u32 = 10u32
+pub const MEDIA_STREAM_FIELD_FPS_NUM: u32 = 11u32
+pub const MEDIA_STREAM_FIELD_FPS_DEN: u32 = 12u32
+pub const MEDIA_STREAM_FIELD_CLOCK_NUM: u32 = 13u32
+pub const MEDIA_STREAM_FIELD_CLOCK_DEN: u32 = 14u32
+pub const MEDIA_STREAM_FIELD_FRAMES: u32 = 15u32
+pub const MEDIA_STREAM_FIELD_DURATION: u32 = 16u32
+pub const MEDIA_STREAM_FIELD_RANGE: u32 = 17u32
+pub const MEDIA_STREAM_FIELD_PRIMARIES: u32 = 18u32
+pub const MEDIA_STREAM_FIELD_TRANSFER: u32 = 19u32
+pub const MEDIA_STREAM_FIELD_SPACE: u32 = 20u32
+pub const MEDIA_STREAM_FIELD_SAMPLE_RATE: u32 = 21u32
+pub const MEDIA_STREAM_FIELD_CHANNELS: u32 = 22u32
+pub const MEDIA_STREAM_FIELD_FRAME_SIZE: u32 = 23u32
+pub const MEDIA_STREAM_FIELD_PRIMING: u32 = 24u32
+pub const MEDIA_STREAM_FIELD_DISPOSITION: u32 = 25u32
+pub const MEDIA_STREAM_FIELD_BITRATE: u32 = 26u32
+pub const MEDIA_STREAM_FIELD_START: u32 = 27u32
+
+pub const MEDIA_STREAM_KIND_VIDEO: i64 = 0i64
+pub const MEDIA_STREAM_KIND_AUDIO: i64 = 1i64
+
+pub const MEDIA_CODEC_ID_H264: i32 = 27i32
+pub const MEDIA_CODEC_ID_HEVC: i32 = 173i32
+pub const MEDIA_CODEC_ID_MP3: i32 = 86017i32
+pub const MEDIA_CODEC_ID_AAC: i32 = 86018i32
+pub const MEDIA_CODEC_ID_VORBIS: i32 = 86021i32
+pub const MEDIA_CODEC_ID_FLAC: i32 = 86028i32
+
+pub shareable extern service EditMedia {
+    fn load(path: [u8]) -> i32 = "ba_ed_av_load"
+    fn load_auto() -> i32 = "ba_ed_av_load_auto"
+    fn is_loaded() -> i32 = "ba_ed_av_is_loaded"
+    fn register_dir(dir: [u8]) -> i32 = "ba_ed_av_register_dir"
+    fn extra_dir_count() -> u64 = "ba_ed_av_extra_dir_count"
+    fn extra_dir_len(idx: u64) -> u64 = "ba_ed_av_extra_dir_len"
+    fn extra_dir_copy(idx: u64, mut dst: [u8]) -> u64 = "ba_ed_av_extra_dir_copy"
+    fn identity_len() -> u64 = "ba_ed_av_identity_len"
+    fn identity_copy(mut dst: [u8]) -> u64 = "ba_ed_av_identity_copy"
+    fn loaded_path_len() -> u64 = "ba_ed_av_loaded_path_len"
+    fn loaded_path_copy(mut dst: [u8]) -> u64 = "ba_ed_av_loaded_path_copy"
+    fn fill_bundle_error(path: [u8]) -> i32 = "ba_ed_av_fill_bundle_error"
+    fn err_len() -> u64 = "ba_ed_av_err_len"
+    fn err_copy(mut dst: [u8]) -> u64 = "ba_ed_av_err_copy"
+    fn get_pix_fmt(name: [u8]) -> i32 = "ba_ed_av_get_pix_fmt"
+    fn is_idr(data: [u8], hdr: i32) -> i32 = "ba_ed_av_is_idr"
+
+    fn venc_open(kind: u32, w: u32, h: u32, rate_num: u32, rate_den: u32, crf: u32) -> u64 = "ba_ed_av_venc_open"
+    fn venc_send_frame(h: u64, pts: i64, hold: i32, y: [u8], cb: [u8], cr: [u8]) -> i32 = "ba_ed_av_venc_send_frame"
+    fn venc_flush(h: u64) -> i32 = "ba_ed_av_venc_flush"
+    fn venc_drain_packet(h: u64, mut pts: i64, mut dts: i64, mut flags: i32) -> i32 = "ba_ed_av_venc_drain_packet"
+    fn venc_pkt_len(h: u64) -> u64 = "ba_ed_av_venc_pkt_len"
+    fn venc_pkt_copy(h: u64, mut dst: [u8]) -> u64 = "ba_ed_av_venc_pkt_copy"
+    fn venc_priming(h: u64) -> i32 = "ba_ed_av_venc_priming"
+    fn venc_extradata_len(h: u64) -> u64 = "ba_ed_av_venc_extradata_len"
+    fn venc_extradata_copy(h: u64, mut dst: [u8]) -> u64 = "ba_ed_av_venc_extradata_copy"
+    fn venc_close(h: u64) = "ba_ed_av_venc_close"
+
+    fn aenc_open() -> u64 = "ba_ed_av_aenc_open"
+    fn aenc_send_pcm(h: u64, block_index: i64, pcm: [f32]) -> i32 = "ba_ed_av_aenc_send_pcm"
+    fn aenc_flush(h: u64) -> i32 = "ba_ed_av_aenc_flush"
+    fn aenc_drain_packet(h: u64, mut pts: i64, mut dts: i64, mut flags: i32) -> i32 = "ba_ed_av_aenc_drain_packet"
+    fn aenc_pkt_len(h: u64) -> u64 = "ba_ed_av_aenc_pkt_len"
+    fn aenc_pkt_copy(h: u64, mut dst: [u8]) -> u64 = "ba_ed_av_aenc_pkt_copy"
+    fn aenc_priming(h: u64) -> i32 = "ba_ed_av_aenc_priming"
+    fn aenc_extradata_len(h: u64) -> u64 = "ba_ed_av_aenc_extradata_len"
+    fn aenc_extradata_copy(h: u64, mut dst: [u8]) -> u64 = "ba_ed_av_aenc_extradata_copy"
+    fn aenc_close(h: u64) = "ba_ed_av_aenc_close"
+
+    fn mux_open(path: [u8], container: u32, rate_num: u32) -> u64 = "ba_ed_av_mux_open"
+    fn mux_add_video(h: u64, kind: u32, w: u32, h_px: u32, rate_num: u32, rate_den: u32, priming: i32, header: [u8]) -> i32 = "ba_ed_av_mux_add_video"
+    fn mux_add_audio(h: u64, priming: i32, header: [u8]) -> i32 = "ba_ed_av_mux_add_audio"
+    fn mux_add_video_prores(h: u64, venc: u64) -> i32 = "ba_ed_av_mux_add_video_prores"
+    fn mux_write_header(h: u64) -> i32 = "ba_ed_av_mux_write_header"
+    fn mux_write_packet(h: u64, stream: i32, pts: i64, dts: i64, dur: i64, key: i32, data: [u8]) -> i32 = "ba_ed_av_mux_write_packet"
+    fn mux_write_trailer(h: u64) -> i32 = "ba_ed_av_mux_write_trailer"
+    fn mux_close(h: u64) = "ba_ed_av_mux_close"
+
+    fn session_open(path: [u8], mode: u32) -> u64 = "ba_ed_av_session_open"
+    fn session_stream_count(h: u64) -> i64 = "ba_ed_av_session_stream_count"
+    fn session_stream_field(h: u64, idx: u64, field: u32, mut out: i64) -> i32 = "ba_ed_av_session_stream_field"
+    fn session_add_decoder(h: u64, stream_index: i64, threads: i32) -> i32 = "ba_ed_av_session_add_decoder"
+    fn session_set_pack(h: u64, enabled: i32) -> i32 = "ba_ed_av_session_set_pack"
+    fn session_next(h: u64) -> i32 = "ba_ed_av_session_next"
+    fn session_event_stream(h: u64) -> i64 = "ba_ed_av_session_event_stream"
+    fn session_event_kind(h: u64) -> i32 = "ba_ed_av_session_event_kind"
+    fn session_event_pts(h: u64) -> i64 = "ba_ed_av_session_event_pts"
+    fn session_event_dts(h: u64) -> i64 = "ba_ed_av_session_event_dts"
+    fn session_event_w(h: u64) -> i32 = "ba_ed_av_session_event_w"
+    fn session_event_h(h: u64) -> i32 = "ba_ed_av_session_event_h"
+    fn session_event_samples(h: u64) -> i32 = "ba_ed_av_session_event_samples"
+    fn session_event_format(h: u64) -> i32 = "ba_ed_av_session_event_format"
+    fn session_event_sample_rate(h: u64) -> i32 = "ba_ed_av_session_event_sample_rate"
+    fn session_event_channels(h: u64) -> i32 = "ba_ed_av_session_event_channels"
+    fn session_event_flags(h: u64) -> i32 = "ba_ed_av_session_event_flags"
+    fn session_event_range(h: u64) -> i32 = "ba_ed_av_session_event_range"
+    fn session_event_primaries(h: u64) -> i32 = "ba_ed_av_session_event_primaries"
+    fn session_event_transfer(h: u64) -> i32 = "ba_ed_av_session_event_transfer"
+    fn session_event_space(h: u64) -> i32 = "ba_ed_av_session_event_space"
+    fn session_event_decode_errors(h: u64) -> i32 = "ba_ed_av_session_event_decode_errors"
+    fn session_event_len(h: u64) -> u64 = "ba_ed_av_session_event_len"
+    fn session_event_copy(h: u64, mut dst: [u8]) -> u64 = "ba_ed_av_session_event_copy"
+    fn session_event_plane_len(h: u64, idx: u32) -> u64 = "ba_ed_av_session_event_plane_len"
+    fn session_event_plane_offset(h: u64, idx: u32) -> u64 = "ba_ed_av_session_event_plane_offset"
+    fn session_last_pkt_len(h: u64) -> u64 = "ba_ed_av_session_last_pkt_len"
+    fn session_last_pkt_copy(h: u64, mut dst: [u8]) -> u64 = "ba_ed_av_session_last_pkt_copy"
+    fn session_close(h: u64) = "ba_ed_av_session_close"
+}
+
+priv fn csys_err_len_bytes() -> Vec<u8> needs { EditMedia } {
+    let n = EditMedia.err_len()
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = EditMedia.err_copy(mut buf)
+    buf
+}
+
+priv fn csys_tls_str() -> str needs { EditMedia } {
+    std.Vec.into_str_lossy(csys_err_len_bytes())
+}
+
+priv fn csys_err() -> ba_edit.Error needs { EditMedia } {
+    ba_edit.err(csys_tls_str())
+}
+
+priv fn csys_identity_text() -> str needs { EditMedia } {
+    let n = EditMedia.identity_len()
+    if n == 0u64 {
+        return ""
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = EditMedia.identity_copy(mut buf)
+    std.Vec.into_str_lossy(buf)
+}
+
+priv fn csys_loaded_path_text() -> str needs { EditMedia } {
+    let n = EditMedia.loaded_path_len()
+    if n == 0u64 {
+        return ""
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = EditMedia.loaded_path_copy(mut buf)
+    std.Vec.into_str_lossy(buf)
+}
+
+priv fn csys_extra_dir_text(idx: u64) -> str needs { EditMedia } {
+    let n = EditMedia.extra_dir_len(idx)
+    if n == 0u64 {
+        return ""
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = EditMedia.extra_dir_copy(idx, mut buf)
+    std.Vec.into_str_lossy(buf)
+}
+
+priv fn csys_f32_vec(raw: [u8]) -> Vec<f32> {
+    let count = raw.len() / 4u64
+    let out = Vec.with_capacity<f32>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(ba_edit.read_f32_le(raw, i * 4u64))
+        i += 1u64
+    }
+    out
+}
+
+priv fn csys_last_pkt(h: u64) -> Vec<u8> needs { EditMedia } {
+    let n = EditMedia.session_last_pkt_len(h)
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = EditMedia.session_last_pkt_copy(h, mut buf)
+    buf
+}
+
+priv fn csys_ev_bytes(h: u64) -> Vec<u8> needs { EditMedia } {
+    let n = EditMedia.session_event_len(h)
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = EditMedia.session_event_copy(h, mut buf)
+    buf
+}
+
+priv fn csys_field(h: u64, idx: u64, field: u32) -> i64 needs { EditMedia } fails { ba_edit.Error } {
+    let v: i64 = 0i64
+    let rc = EditMedia.session_stream_field(h, idx, field, mut v)
+    if rc < 0i32 {
+        fail csys_err()
+    }
+    v
+}
+
+/// Register an additional absolute directory to search for libba_media.
+pub fn register_lib_dir(dir: str) needs { EditMedia } {
+    if !ba_edit.path_is_abs(dir) {
+        return
+    }
+    let pb = std.bytes.of_str(dir)
+    let _ = EditMedia.register_dir(pb)
+}
+
+/// Load the bundled codec library and return its SHA-256 identity.
+pub fn ensure_loaded() -> str needs { EditMedia } fails { ba_edit.Error } {
+    if EditMedia.is_loaded() != 0i32 {
+        return csys_identity_text()
+    }
+    if EditMedia.load_auto() != 0i32 {
+        fail csys_err()
+    }
+    csys_identity_text()
+}
+
+/// Load an explicit absolute libba_media path and return its identity.
+pub fn load_from(path: str) -> str needs { EditMedia } fails { ba_edit.Error } {
+    if !ba_edit.path_is_abs(path) {
+        fail ba_edit.err("BAKU_EDIT_LIB_DIR must be absolute")
+    }
+    let pb = std.bytes.of_str(path)
+    if EditMedia.load(pb) != 0i32 {
+        fail csys_err()
+    }
+    csys_identity_text()
+}
+
+pub fn identity() -> str needs { EditMedia } fails { ba_edit.Error } {
+    ensure_loaded()?
+}
+
+pub fn is_available() -> bool needs { EditMedia } {
+    let r = try ensure_loaded()
+    r.is_ok()
+}
+
+pub fn bundle_error(path: str) -> str needs { EditMedia } {
+    let pb = std.bytes.of_str(path)
+    let _ = EditMedia.fill_bundle_error(pb)
+    csys_tls_str()
+}
+
+pub fn loaded_path() -> str needs { EditMedia } {
+    csys_loaded_path_text()
+}
+
+pub fn extra_dir_count() -> u64 needs { EditMedia } {
+    EditMedia.extra_dir_count()
+}
+
+pub fn extra_dir_get(idx: u64) -> str needs { EditMedia } {
+    csys_extra_dir_text(idx)
+}
+
+pub fn last_error() -> str needs { EditMedia } {
+    csys_tls_str()
+}
+
+pub fn media_is_idr(data: [u8], hdr: bool) -> bool needs { EditMedia } {
+    let flag: i32 = if hdr { 1i32 } else { 0i32 }
+    EditMedia.is_idr(data, flag) != 0i32
+}
+
+pub fn media_pix_fmt(name: str) -> i32 needs { EditMedia } {
+    let pb = std.bytes.of_str(name)
+    EditMedia.get_pix_fmt(pb)
+}
+
+pub struct EncodedPacket {
+    pub pts: i64
+    pub dts: i64
+    pub flags: i32
+    pub data: Vec<u8>
+}
+
+pub struct VideoEncoder {
+    priv handle: u64
+}
+
+pub fn VideoEncoder.open(kind: u32, w: u32, h: u32, rate_num: u32, rate_den: u32, crf: u8) -> VideoEncoder needs { EditMedia } fails { ba_edit.Error } {
+    let hnd = EditMedia.venc_open(kind, w, h, rate_num, rate_den, crf.to_u32())
+    if hnd == 0u64 {
+        fail csys_err()
+    }
+    VideoEncoder { handle: hnd }
+}
+
+pub fn VideoEncoder.send_frame(e: VideoEncoder, pts: i64, y: [u8], cb: [u8], cr: [u8]) -> () needs { EditMedia } fails { ba_edit.Error } {
+    if EditMedia.venc_send_frame(e.handle, pts, 0i32, y, cb, cr) != 0i32 {
+        fail csys_err()
+    }
+}
+
+pub fn VideoEncoder.send_hold(e: VideoEncoder, pts: i64) -> () needs { EditMedia } fails { ba_edit.Error } {
+    let y = Vec.new<u8>()
+    let cb = Vec.new<u8>()
+    let cr = Vec.new<u8>()
+    if EditMedia.venc_send_frame(e.handle, pts, 1i32, y, cb, cr) != 0i32 {
+        fail csys_err()
+    }
+}
+
+pub fn VideoEncoder.flush(e: VideoEncoder) -> () needs { EditMedia } fails { ba_edit.Error } {
+    if EditMedia.venc_flush(e.handle) != 0i32 {
+        fail csys_err()
+    }
+}
+
+pub fn VideoEncoder.drain_packet(e: VideoEncoder) -> Option<EncodedPacket> needs { EditMedia } fails { ba_edit.Error } {
+    let pts: i64 = 0i64
+    let dts: i64 = 0i64
+    let flags: i32 = 0i32
+    let rc = EditMedia.venc_drain_packet(e.handle, mut pts, mut dts, mut flags)
+    if rc < 0i32 {
+        fail csys_err()
+    }
+    if rc == 0i32 {
+        return .None
+    }
+    let n = EditMedia.venc_pkt_len(e.handle)
+    let data = Vec.filled(n, 0u8)
+    let _ = EditMedia.venc_pkt_copy(e.handle, mut data)
+    .Some(EncodedPacket { pts: pts, dts: dts, flags: flags, data: data })
+}
+
+pub fn VideoEncoder.extradata(e: VideoEncoder) -> Vec<u8> needs { EditMedia } {
+    let n = EditMedia.venc_extradata_len(e.handle)
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = EditMedia.venc_extradata_copy(e.handle, mut buf)
+    buf
+}
+
+pub fn VideoEncoder.header(e: VideoEncoder) -> Vec<u8> needs { EditMedia } {
+    e.extradata()
+}
+
+pub fn VideoEncoder.priming(e: VideoEncoder) -> i32 needs { EditMedia } {
+    EditMedia.venc_priming(e.handle)
+}
+
+pub fn VideoEncoder.close(mut e: VideoEncoder) -> () needs { EditMedia } {
+    if e.handle != 0u64 {
+        EditMedia.venc_close(e.handle)
+        e.handle = 0u64
+    }
+}
+
+pub struct AacEncoder {
+    priv handle: u64
+}
+
+pub fn AacEncoder.open() -> AacEncoder needs { EditMedia } fails { ba_edit.Error } {
+    let hnd = EditMedia.aenc_open()
+    if hnd == 0u64 {
+        fail csys_err()
+    }
+    AacEncoder { handle: hnd }
+}
+
+pub fn AacEncoder.send_pcm(e: AacEncoder, block_index: i64, pcm: [f32]) -> () needs { EditMedia } fails { ba_edit.Error } {
+    if EditMedia.aenc_send_pcm(e.handle, block_index, pcm) != 0i32 {
+        fail csys_err()
+    }
+}
+
+pub fn AacEncoder.flush(e: AacEncoder) -> () needs { EditMedia } fails { ba_edit.Error } {
+    if EditMedia.aenc_flush(e.handle) != 0i32 {
+        fail csys_err()
+    }
+}
+
+pub fn AacEncoder.drain_packet(e: AacEncoder) -> Option<EncodedPacket> needs { EditMedia } fails { ba_edit.Error } {
+    let pts: i64 = 0i64
+    let dts: i64 = 0i64
+    let flags: i32 = 0i32
+    let rc = EditMedia.aenc_drain_packet(e.handle, mut pts, mut dts, mut flags)
+    if rc < 0i32 {
+        fail csys_err()
+    }
+    if rc == 0i32 {
+        return .None
+    }
+    let n = EditMedia.aenc_pkt_len(e.handle)
+    let data = Vec.filled(n, 0u8)
+    let _ = EditMedia.aenc_pkt_copy(e.handle, mut data)
+    .Some(EncodedPacket { pts: pts, dts: dts, flags: flags, data: data })
+}
+
+pub fn AacEncoder.priming(e: AacEncoder) -> i32 needs { EditMedia } {
+    EditMedia.aenc_priming(e.handle)
+}
+
+pub fn AacEncoder.extradata(e: AacEncoder) -> Vec<u8> needs { EditMedia } {
+    let n = EditMedia.aenc_extradata_len(e.handle)
+    if n == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled(n, 0u8)
+    let _ = EditMedia.aenc_extradata_copy(e.handle, mut buf)
+    buf
+}
+
+pub fn AacEncoder.header(e: AacEncoder) -> Vec<u8> needs { EditMedia } {
+    e.extradata()
+}
+
+pub fn AacEncoder.close(mut e: AacEncoder) -> () needs { EditMedia } {
+    if e.handle != 0u64 {
+        EditMedia.aenc_close(e.handle)
+        e.handle = 0u64
+    }
+}
+
+pub struct Muxer {
+    priv handle: u64
+}
+
+pub fn Muxer.open(path: str, container: u32, rate_num: u32) -> Muxer needs { EditMedia } fails { ba_edit.Error } {
+    let pb = std.bytes.of_str(path)
+    let hnd = EditMedia.mux_open(pb, container, rate_num)
+    if hnd == 0u64 {
+        fail csys_err()
+    }
+    Muxer { handle: hnd }
+}
+
+pub fn Muxer.add_video(e: Muxer, kind: u32, w: u32, h: u32, rate_num: u32, rate_den: u32, priming: i32, header: [u8]) -> () needs { EditMedia } fails { ba_edit.Error } {
+    if EditMedia.mux_add_video(e.handle, kind, w, h, rate_num, rate_den, priming, header) != 0i32 {
+        fail csys_err()
+    }
+}
+
+pub fn Muxer.add_audio(e: Muxer, priming: i32, header: [u8]) -> () needs { EditMedia } fails { ba_edit.Error } {
+    if EditMedia.mux_add_audio(e.handle, priming, header) != 0i32 {
+        fail csys_err()
+    }
+}
+
+pub fn Muxer.add_video_prores(e: Muxer, venc: VideoEncoder) -> () needs { EditMedia } fails { ba_edit.Error } {
+    if EditMedia.mux_add_video_prores(e.handle, venc.handle) != 0i32 {
+        fail csys_err()
+    }
+}
+
+pub fn Muxer.write_header(e: Muxer) -> () needs { EditMedia } fails { ba_edit.Error } {
+    if EditMedia.mux_write_header(e.handle) != 0i32 {
+        fail csys_err()
+    }
+}
+
+pub fn Muxer.write_packet(e: Muxer, stream: i32, pts: i64, dts: i64, dur: i64, key: bool, data: [u8]) -> () needs { EditMedia } fails { ba_edit.Error } {
+    let k: i32 = if key { 1i32 } else { 0i32 }
+    if EditMedia.mux_write_packet(e.handle, stream, pts, dts, dur, k, data) != 0i32 {
+        fail csys_err()
+    }
+}
+
+pub fn Muxer.write_trailer(e: Muxer) -> () needs { EditMedia } fails { ba_edit.Error } {
+    if EditMedia.mux_write_trailer(e.handle) != 0i32 {
+        fail csys_err()
+    }
+}
+
+pub fn Muxer.close(mut e: Muxer) -> () needs { EditMedia } {
+    if e.handle != 0u64 {
+        EditMedia.mux_close(e.handle)
+        e.handle = 0u64
+    }
+}
+
+pub struct StreamInfo {
+    pub index: i64
+    pub kind: i64
+    pub codec_id: i64
+    pub tag: i64
+    pub format: i64
+    pub w: i64
+    pub h: i64
+    pub sar_num: i64
+    pub sar_den: i64
+    pub rate_num: i64
+    pub rate_den: i64
+    pub fps_num: i64
+    pub fps_den: i64
+    pub clock_num: i64
+    pub clock_den: i64
+    pub frames: i64
+    pub duration: i64
+    pub range: i64
+    pub primaries: i64
+    pub transfer: i64
+    pub space: i64
+    pub sample_rate: i64
+    pub channels: i64
+    pub frame_size: i64
+    pub priming: i64
+    pub disposition: i64
+    pub bitrate: i64
+    pub start: i64
+}
+
+pub struct FrameData {
+    pub stream: i64
+    pub pts: i64
+    pub dts: i64
+    pub w: i32
+    pub h: i32
+    pub format: i32
+    pub range: i32
+    pub primaries: i32
+    pub transfer: i32
+    pub space: i32
+    pub flags: i32
+    pub decode_errors: i32
+    pub planes: Vec<u8>
+    pub plane0_len: u64
+    pub plane1_len: u64
+    pub plane2_len: u64
+    pub plane0_off: u64
+    pub plane1_off: u64
+    pub plane2_off: u64
+    pub last_pkt: Vec<u8>
+}
+
+pub struct AudioData {
+    pub stream: i64
+    pub pts: i64
+    pub dts: i64
+    pub samples: i32
+    pub channels: i32
+    pub sample_rate: i32
+    pub format: i32
+    pub flags: i32
+    pub decode_errors: i32
+    pub pcm: Vec<f32>
+    pub last_pkt: Vec<u8>
+}
+
+pub enum MediaEvent {
+    Video { frame: FrameData }
+    Audio { audio: AudioData }
+}
+
+pub struct MediaSession {
+    priv handle: u64
+}
+
+pub fn MediaSession.open(path: str, mode: u32) -> MediaSession needs { EditMedia } fails { ba_edit.Error } {
+    let pb = std.bytes.of_str(path)
+    let hnd = EditMedia.session_open(pb, mode)
+    if hnd == 0u64 {
+        fail csys_err()
+    }
+    MediaSession { handle: hnd }
+}
+
+pub fn MediaSession.stream_count(s: MediaSession) -> u64 needs { EditMedia } {
+    let n = EditMedia.session_stream_count(s.handle)
+    if n <= 0i64 {
+        return 0u64
+    }
+    n.to_u64()
+}
+
+pub fn MediaSession.stream_field(s: MediaSession, idx: u64, field: u32) -> i64 needs { EditMedia } fails { ba_edit.Error } {
+    csys_field(s.handle, idx, field)?
+}
+
+pub fn MediaSession.stream(s: MediaSession, idx: u64) -> StreamInfo needs { EditMedia } fails { ba_edit.Error } {
+    StreamInfo {
+        index: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_INDEX)?
+        kind: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_KIND)?
+        codec_id: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_CODEC_ID)?
+        tag: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_TAG)?
+        format: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_FORMAT)?
+        w: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_W)?
+        h: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_H)?
+        sar_num: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_SAR_NUM)?
+        sar_den: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_SAR_DEN)?
+        rate_num: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_RATE_NUM)?
+        rate_den: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_RATE_DEN)?
+        fps_num: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_FPS_NUM)?
+        fps_den: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_FPS_DEN)?
+        clock_num: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_CLOCK_NUM)?
+        clock_den: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_CLOCK_DEN)?
+        frames: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_FRAMES)?
+        duration: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_DURATION)?
+        range: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_RANGE)?
+        primaries: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_PRIMARIES)?
+        transfer: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_TRANSFER)?
+        space: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_SPACE)?
+        sample_rate: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_SAMPLE_RATE)?
+        channels: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_CHANNELS)?
+        frame_size: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_FRAME_SIZE)?
+        priming: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_PRIMING)?
+        disposition: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_DISPOSITION)?
+        bitrate: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_BITRATE)?
+        start: csys_field(s.handle, idx, MEDIA_STREAM_FIELD_START)?
+    }
+}
+
+pub fn MediaSession.add_decoder(s: MediaSession, stream_index: i64, threads: i32) -> () needs { EditMedia } fails { ba_edit.Error } {
+    if EditMedia.session_add_decoder(s.handle, stream_index, threads) != 0i32 {
+        fail csys_err()
+    }
+}
+
+pub fn MediaSession.set_pack(s: MediaSession, enabled: bool) -> () needs { EditMedia } fails { ba_edit.Error } {
+    let flag: i32 = if enabled { 1i32 } else { 0i32 }
+    if EditMedia.session_set_pack(s.handle, flag) != 0i32 {
+        fail csys_err()
+    }
+}
+
+priv fn csys_event(h: u64) -> MediaEvent needs { EditMedia } fails { ba_edit.Error } {
+    let kind = EditMedia.session_event_kind(h)
+    let stream = EditMedia.session_event_stream(h)
+    let pts = EditMedia.session_event_pts(h)
+    let dts = EditMedia.session_event_dts(h)
+    let flags = EditMedia.session_event_flags(h)
+    let decode_errors = EditMedia.session_event_decode_errors(h)
+    if kind == 0i32 {
+        let raw = csys_ev_bytes(h)
+        let last = csys_last_pkt(h)
+        let f = FrameData {
+            stream: stream,
+            pts: pts,
+            dts: dts,
+            w: EditMedia.session_event_w(h),
+            h: EditMedia.session_event_h(h),
+            format: EditMedia.session_event_format(h),
+            range: EditMedia.session_event_range(h),
+            primaries: EditMedia.session_event_primaries(h),
+            transfer: EditMedia.session_event_transfer(h),
+            space: EditMedia.session_event_space(h),
+            flags: flags,
+            decode_errors: decode_errors,
+            planes: raw,
+            plane0_len: EditMedia.session_event_plane_len(h, 0u32),
+            plane1_len: EditMedia.session_event_plane_len(h, 1u32),
+            plane2_len: EditMedia.session_event_plane_len(h, 2u32),
+            plane0_off: EditMedia.session_event_plane_offset(h, 0u32),
+            plane1_off: EditMedia.session_event_plane_offset(h, 1u32),
+            plane2_off: EditMedia.session_event_plane_offset(h, 2u32),
+            last_pkt: last,
+        }
+        return MediaEvent.Video(f)
+    }
+    let raw = csys_ev_bytes(h)
+    let pcm = csys_f32_vec(raw)
+    let last = csys_last_pkt(h)
+    MediaEvent.Audio(AudioData {
+        stream: stream,
+        pts: pts,
+        dts: dts,
+        samples: EditMedia.session_event_samples(h),
+        channels: EditMedia.session_event_channels(h),
+        sample_rate: EditMedia.session_event_sample_rate(h),
+        format: EditMedia.session_event_format(h),
+        flags: flags,
+        decode_errors: decode_errors,
+        pcm: pcm,
+        last_pkt: last,
+    })
+}
+
+pub fn MediaSession.next(s: MediaSession) -> Option<MediaEvent> needs { EditMedia } fails { ba_edit.Error } {
+    let rc = EditMedia.session_next(s.handle)
+    if rc < 0i32 {
+        fail csys_err()
+    }
+    if rc == 0i32 {
+        return .None
+    }
+    let ev = csys_event(s.handle)?
+    match ev {
+        .Video(f) => {
+            if (f.flags & 1i32) != 0i32 || f.decode_errors != 0i32 {
+                fail ba_edit.err("corrupt decoded frame at ${f.pts}")
+            }
+            .Some(MediaEvent.Video(f))
+        }
+        .Audio(a) => {
+            if (a.flags & 1i32) != 0i32 || a.decode_errors != 0i32 {
+                fail ba_edit.err("corrupt decoded frame at ${a.pts}")
+            }
+            .Some(MediaEvent.Audio(a))
+        }
+    }
+}
+
+pub fn MediaSession.close(mut s: MediaSession) -> () needs { EditMedia } {
+    if s.handle != 0u64 {
+        EditMedia.session_close(s.handle)
+        s.handle = 0u64
+    }
+}
+
+pub struct AudioDecoded {
+    pub stream: i64
+    pub pts: i64
+    pub dts: i64
+    pub samples: i32
+    pub channels: i32
+    pub sample_rate: i32
+    pub format: i32
+    pub flags: i32
+    pub decode_errors: i32
+    pub pcm: Vec<f32>
+    pub last_pkt: Vec<u8>
+}
+
+pub struct AudioDecoder {
+    priv handle: u64
+    pub codec_id: i32
+    pub sample_rate: i32
+    pub channels: i32
+    pub priming: i32
+    pub sample_fmt: i32
+    pub stream_index: i64
+    pub have_spec: bool
+    pub decoded_rate: i32
+    pub decoded_channels: i32
+}
+
+priv fn csys_audio_open_finish(h: u64) -> AudioDecoder needs { EditMedia } fails { ba_edit.Error } {
+    let count = EditMedia.session_stream_count(h)
+    if count <= 0i64 {
+        fail ba_edit.err("no audio track")
+    }
+    let found: i64 = -1i64
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let kind = csys_field(h, i, MEDIA_STREAM_FIELD_KIND)?
+        if kind == MEDIA_STREAM_KIND_AUDIO {
+            found = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if found < 0i64 {
+        fail ba_edit.err("no audio track")
+    }
+    let fi = found.to_u64()
+    let stream_index = csys_field(h, fi, MEDIA_STREAM_FIELD_INDEX)?
+    let codec = csys_field(h, fi, MEDIA_STREAM_FIELD_CODEC_ID)?
+    let known = codec == MEDIA_CODEC_ID_MP3.to_i64()
+        || codec == MEDIA_CODEC_ID_AAC.to_i64()
+        || codec == MEDIA_CODEC_ID_FLAC.to_i64()
+        || codec == MEDIA_CODEC_ID_VORBIS.to_i64()
+    if !known {
+        fail ba_edit.err("unsupported audio codec")
+    }
+    let sample_rate = csys_field(h, fi, MEDIA_STREAM_FIELD_SAMPLE_RATE)?
+    let channels = csys_field(h, fi, MEDIA_STREAM_FIELD_CHANNELS)?
+    let priming = csys_field(h, fi, MEDIA_STREAM_FIELD_PRIMING)?
+    let sample_fmt = csys_field(h, fi, MEDIA_STREAM_FIELD_FORMAT)?
+    if EditMedia.session_add_decoder(h, stream_index, 1i32) != 0i32 {
+        fail csys_err()
+    }
+    AudioDecoder {
+        handle: h,
+        codec_id: codec.to_i32(),
+        sample_rate: sample_rate.to_i32(),
+        channels: channels.to_i32(),
+        priming: priming.to_i32(),
+        sample_fmt: sample_fmt.to_i32(),
+        stream_index: stream_index,
+        have_spec: false,
+        decoded_rate: 0i32,
+        decoded_channels: 0i32,
+    }
+}
+
+pub fn AudioDecoder.open(path: str) -> AudioDecoder needs { EditMedia } fails { ba_edit.Error } {
+    let pb = std.bytes.of_str(path)
+    let h = EditMedia.session_open(pb, MEDIA_MODE_AUDIO)
+    if h == 0u64 {
+        fail csys_err()
+    }
+    match try csys_audio_open_finish(h) {
+        .Ok(d) => d,
+        .Err(e) => {
+            EditMedia.session_close(h)
+            fail e
+        }
+    }
+}
+
+pub fn AudioDecoder.next(mut d: AudioDecoder) -> Option<AudioDecoded> needs { EditMedia } fails { ba_edit.Error } {
+    let rc = EditMedia.session_next(d.handle)
+    if rc < 0i32 {
+        fail csys_err()
+    }
+    if rc == 0i32 {
+        return .None
+    }
+    if EditMedia.session_event_kind(d.handle) != 1i32 {
+        fail ba_edit.err("expected audio frame")
+    }
+    let rate = EditMedia.session_event_sample_rate(d.handle)
+    if rate < 8000i32 || rate > 192000i32 {
+        fail ba_edit.err("unsupported audio rate ${rate} Hz (expected 8000..192000)")
+    }
+    let channels = EditMedia.session_event_channels(d.handle)
+    if channels < 1i32 || channels > 2i32 {
+        fail ba_edit.err("expected mono or stereo audio, got ${channels} channels")
+    }
+    if !d.have_spec {
+        d.have_spec = true
+        d.decoded_rate = rate
+        d.decoded_channels = channels
+    } else if d.decoded_rate != rate || d.decoded_channels != channels {
+        fail ba_edit.err("audio format changed mid-stream")
+    }
+    let raw = csys_ev_bytes(d.handle)
+    let pcm = csys_f32_vec(raw)
+    let last = csys_last_pkt(d.handle)
+    .Some(AudioDecoded {
+        stream: EditMedia.session_event_stream(d.handle),
+        pts: EditMedia.session_event_pts(d.handle),
+        dts: EditMedia.session_event_dts(d.handle),
+        samples: EditMedia.session_event_samples(d.handle),
+        channels: channels,
+        sample_rate: rate,
+        format: EditMedia.session_event_format(d.handle),
+        flags: EditMedia.session_event_flags(d.handle),
+        decode_errors: EditMedia.session_event_decode_errors(d.handle),
+        pcm: pcm,
+        last_pkt: last,
+    })
+}
+
+pub fn AudioDecoder.close(mut d: AudioDecoder) -> () needs { EditMedia } {
+    if d.handle != 0u64 {
+        EditMedia.session_close(d.handle)
+        d.handle = 0u64
+    }
+}

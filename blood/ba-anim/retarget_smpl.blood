@@ -1,0 +1,1162 @@
+namespace ba_anim.retarget
+
+// Binary SMPL-24 / SMPL-H / SMPL-X motion importer: raw SMPL header, headerless
+// packed little-endian f32 frames, NumPy .npy arrays (v1/v2/v3, <f4/<f8/<i4/<i8)
+// and .npz ZIP archives (STORED and DEFLATE entries) directly into .bmot v1.
+
+pub const SMPL_RAW_MAGIC: [u8; 4] = [83u8, 77u8, 80u8, 76u8]
+
+@derive(Copy, Show)
+pub struct SmplImportOptions {
+    pub fps: f32 = 30.0f32
+    pub has_trans: bool = true
+    pub z_up: bool = false
+    pub looping: bool = false
+}
+
+pub fn SmplImportOptions.default() -> SmplImportOptions {
+    SmplImportOptions {
+        fps: 30.0f32,
+        has_trans: true,
+        z_up: false,
+        looping: false,
+    }
+}
+
+priv const RTS_SMPL_24_NAMES: [str; 24] = [
+    "pelvis",
+    "left_hip",
+    "right_hip",
+    "spine1",
+    "left_knee",
+    "right_knee",
+    "spine2",
+    "left_ankle",
+    "right_ankle",
+    "spine3",
+    "left_foot",
+    "right_foot",
+    "neck",
+    "left_collar",
+    "right_collar",
+    "head",
+    "left_shoulder",
+    "right_shoulder",
+    "left_elbow",
+    "right_elbow",
+    "left_wrist",
+    "right_wrist",
+    "left_hand",
+    "right_hand",
+]
+
+priv const RTS_SMPL_24_PARENTS: [i16; 24] = [
+    -1i16, 0i16, 0i16, 0i16, 1i16, 2i16, 3i16, 4i16, 5i16, 6i16, 7i16, 8i16,
+    9i16, 9i16, 9i16, 12i16, 13i16, 14i16, 16i16, 17i16, 18i16, 19i16, 20i16, 21i16,
+]
+
+// Standard SMPL-24 rest local offsets in Y-up meters (+X left, +Y up, +Z forward).
+priv const RTS_SMPL_24_REST_YUP: [[f32; 3]; 24] = [
+    [0.0f32, 0.94f32, 0.0f32],
+    [0.09f32, -0.04f32, 0.0f32],
+    [-0.09f32, -0.04f32, 0.0f32],
+    [0.0f32, 0.11f32, 0.0f32],
+    [0.01f32, -0.39f32, 0.0f32],
+    [-0.01f32, -0.39f32, 0.0f32],
+    [0.0f32, 0.13f32, 0.0f32],
+    [-0.01f32, -0.41f32, 0.0f32],
+    [0.01f32, -0.41f32, 0.0f32],
+    [0.0f32, 0.13f32, 0.0f32],
+    [0.02f32, -0.06f32, 0.13f32],
+    [-0.02f32, -0.06f32, 0.13f32],
+    [0.0f32, 0.21f32, 0.0f32],
+    [0.08f32, 0.14f32, 0.0f32],
+    [-0.08f32, 0.14f32, 0.0f32],
+    [0.0f32, 0.11f32, 0.0f32],
+    [0.10f32, -0.02f32, 0.0f32],
+    [-0.10f32, -0.02f32, 0.0f32],
+    [0.26f32, 0.0f32, 0.0f32],
+    [-0.26f32, 0.0f32, 0.0f32],
+    [0.25f32, 0.0f32, 0.0f32],
+    [-0.25f32, 0.0f32, 0.0f32],
+    [0.09f32, 0.0f32, 0.0f32],
+    [-0.09f32, 0.0f32, 0.0f32],
+]
+
+priv const RTS_SMPLX_55_EXTRA_NAMES: [str; 33] = [
+    "jaw",
+    "left_eye",
+    "right_eye",
+    "left_index1",
+    "left_index2",
+    "left_index3",
+    "left_middle1",
+    "left_middle2",
+    "left_middle3",
+    "left_pinky1",
+    "left_pinky2",
+    "left_pinky3",
+    "left_ring1",
+    "left_ring2",
+    "left_ring3",
+    "left_thumb1",
+    "left_thumb2",
+    "left_thumb3",
+    "right_index1",
+    "right_index2",
+    "right_index3",
+    "right_middle1",
+    "right_middle2",
+    "right_middle3",
+    "right_pinky1",
+    "right_pinky2",
+    "right_pinky3",
+    "right_ring1",
+    "right_ring2",
+    "right_ring3",
+    "right_thumb1",
+    "right_thumb2",
+    "right_thumb3",
+]
+
+priv const RTS_SMPLX_55_EXTRA_PARENTS: [i16; 33] = [
+    15i16, 15i16, 15i16,
+    20i16, 25i16, 26i16,
+    20i16, 28i16, 29i16,
+    20i16, 31i16, 32i16,
+    20i16, 34i16, 35i16,
+    20i16, 37i16, 38i16,
+    21i16, 40i16, 41i16,
+    21i16, 43i16, 44i16,
+    21i16, 46i16, 47i16,
+    21i16, 49i16, 50i16,
+    21i16, 52i16, 53i16,
+]
+
+priv struct rts_NpyArray {
+    priv shape: Vec<u64>,
+    priv data: Vec<f32>,
+}
+
+priv struct rts_ZipEntry {
+    priv name: str
+    priv method: u16
+    priv comp_size: u64
+    priv uncomp_size: u64
+    priv local_off: u64
+    priv data_off: u64
+    priv data_end: u64
+    priv needed: bool
+}
+
+priv fn rts_recognized_npy_stem(stem: str) -> bool {
+    match stem {
+        "poses"
+        | "pose"
+        | "global_orient"
+        | "root_orient"
+        | "body_pose"
+        | "pose_body"
+        | "left_hand_pose"
+        | "lhand_pose"
+        | "pose_hand_left"
+        | "right_hand_pose"
+        | "rhand_pose"
+        | "pose_hand_right"
+        | "jaw_pose"
+        | "pose_jaw"
+        | "trans"
+        | "transl"
+        | "trans_world"
+        | "root_trans"
+        | "foot_contacts"
+        | "contacts"
+        | "contact"
+        | "fps"
+        | "mocap_framerate"
+        | "mocap_frame_rate"
+        | "frame_rate" => true,
+        _ => false,
+    }
+}
+
+priv fn rts_npy_stem(name: str) -> Option<str> {
+    if !std.text.ends_with(name, ".npy") {
+        return .None
+    }
+    let base: str = try { name[std.text.rfind(name, "/")? + 1u64..].clone() } catch {
+        std.NotFound { .. } => name.clone()
+    }
+    if base.len() < 4u64 {
+        return .None
+    }
+    .Some(base[0u64..base.len() - 4u64].clone())
+}
+
+priv fn rts_add(a: u64, b: u64, what: str) -> u64 fails { ba_anim.AnimError } {
+    let r = try std.u64.checked_add(a, b)
+    match r {
+        .Ok(v) => v
+        .Err(_) => fail ba_anim.err("${what} overflow")
+    }
+}
+
+priv fn rts_mul(a: u64, b: u64, what: str) -> u64 fails { ba_anim.AnimError } {
+    let r = try std.u64.checked_mul(a, b)
+    match r {
+        .Ok(v) => v
+        .Err(_) => fail ba_anim.err("${what} overflow")
+    }
+}
+
+priv fn rts_build_smpl_skeleton(joint_count: u64) -> (Vec<str>, Vec<i16>, Vec<math.Vec3>) fails { ba_anim.AnimError } {
+    if joint_count == 22u64 || joint_count == 24u64 {
+        let names = Vec.with_capacity<str>(joint_count)
+        let parents = Vec.with_capacity<i16>(joint_count)
+        let offsets = Vec.with_capacity<math.Vec3>(joint_count)
+        for i in 0u64..joint_count {
+            names.push(RTS_SMPL_24_NAMES[i].clone())
+            parents.push(RTS_SMPL_24_PARENTS[i])
+            let o = RTS_SMPL_24_REST_YUP[i]
+            offsets.push(math.Vec3.new(o[0], o[1], o[2]))
+        }
+        return (names, parents, offsets)
+    }
+    if joint_count == 52u64 {
+        // SMPL-H: 22 body + 15 left hand + 15 right hand
+        let names = Vec.with_capacity<str>(52u64)
+        let parents = Vec.with_capacity<i16>(52u64)
+        let offsets = Vec.with_capacity<math.Vec3>(52u64)
+        for i in 0u64..22u64 {
+            names.push(RTS_SMPL_24_NAMES[i].clone())
+            parents.push(RTS_SMPL_24_PARENTS[i])
+            let o = RTS_SMPL_24_REST_YUP[i]
+            offsets.push(math.Vec3.new(o[0], o[1], o[2]))
+        }
+        for idx in 0u64..30u64 {
+            let ename = RTS_SMPLX_55_EXTRA_NAMES[3u64 + idx]
+            names.push(ename.clone())
+            let orig_p = RTS_SMPLX_55_EXTRA_PARENTS[3u64 + idx]
+            let p: i16 = if orig_p >= 25i16 { orig_p - 3i16 } else { orig_p }
+            parents.push(p)
+            let s: f32 = if idx < 15u64 { 1.0f32 } else { -1.0f32 }
+            offsets.push(math.Vec3.new(0.03f32 * s, 0.0f32, 0.0f32))
+        }
+        return (names, parents, offsets)
+    }
+    if joint_count == 55u64 {
+        // SMPL-X: 22 body + jaw/leye/reye + 15 left hand + 15 right hand
+        let names = Vec.with_capacity<str>(55u64)
+        let parents = Vec.with_capacity<i16>(55u64)
+        let offsets = Vec.with_capacity<math.Vec3>(55u64)
+        for i in 0u64..22u64 {
+            names.push(RTS_SMPL_24_NAMES[i].clone())
+            parents.push(RTS_SMPL_24_PARENTS[i])
+            let o = RTS_SMPL_24_REST_YUP[i]
+            offsets.push(math.Vec3.new(o[0], o[1], o[2]))
+        }
+        for idx in 0u64..33u64 {
+            let ename = RTS_SMPLX_55_EXTRA_NAMES[idx]
+            names.push(ename.clone())
+            parents.push(RTS_SMPLX_55_EXTRA_PARENTS[idx])
+            let off = if idx == 0u64 {
+                math.Vec3.new(0.0f32, -0.04f32, 0.05f32)
+            } else if idx == 1u64 {
+                math.Vec3.new(0.032f32, 0.04f32, 0.07f32)
+            } else if idx == 2u64 {
+                math.Vec3.new(-0.032f32, 0.04f32, 0.07f32)
+            } else if idx >= 3u64 && idx <= 17u64 {
+                math.Vec3.new(0.03f32, 0.0f32, 0.0f32)
+            } else {
+                math.Vec3.new(-0.03f32, 0.0f32, 0.0f32)
+            }
+            offsets.push(off)
+        }
+        return (names, parents, offsets)
+    }
+    fail ba_anim.err("unsupported SMPL joint count ${joint_count} (expected 22, 24, 52, or 55)")
+}
+
+pub fn smpl_bytes_to_bmot(bytes: [u8], opts: SmplImportOptions) -> ba_anim.bmot.BmotClip fails { ba_anim.AnimError } {
+    if bytes.len() == 0u64 {
+        fail ba_anim.err("empty SMPL binary buffer")
+    }
+    if !(std.f32.is_finite(opts.fps) && opts.fps > 0.0f32) {
+        fail ba_anim.err("invalid SMPL fps ${opts.fps}")
+    }
+
+    if bytes.len() >= 4u64 && bytes[0] == 80u8 && bytes[1] == 75u8 && bytes[2] == 3u8 && bytes[3] == 4u8 {
+        let clip = rts_decode_smpl_npz(bytes, opts)?
+        return clip
+    }
+    if bytes.len() >= 6u64 && bytes[0] == 147u8 && bytes[1] == 78u8 && bytes[2] == 85u8 && bytes[3] == 77u8 && bytes[4] == 80u8 && bytes[5] == 89u8 {
+        let arr = rts_parse_npy_f32(bytes)?
+        let clip = rts_flat_array_to_bmot(arr.data.view_of(), arr.shape.view_of(), .None, .None, opts)?
+        return clip
+    }
+    if bytes.len() >= 24u64 && bytes[0] == SMPL_RAW_MAGIC[0] && bytes[1] == SMPL_RAW_MAGIC[1] && bytes[2] == SMPL_RAW_MAGIC[2] && bytes[3] == SMPL_RAW_MAGIC[3] {
+        let ver = ba_anim.read_u32_le_at(bytes, 4u64)?
+        if ver != 1u32 {
+            fail ba_anim.err("unsupported raw SMPL header version ${ver}")
+        }
+        let fps = ba_anim.read_f32_le_at(bytes, 8u64)?
+        let frames = ba_anim.read_u32_le_at(bytes, 12u64)?.to_u64()
+        let joints = ba_anim.read_u32_le_at(bytes, 16u64)?.to_u64()
+        let flags = ba_anim.read_u32_le_at(bytes, 20u64)?
+        if !(std.f32.is_finite(fps) && fps > 0.0f32) {
+            fail ba_anim.err("invalid raw SMPL fps ${fps}")
+        }
+        if frames < 1u64 {
+            fail ba_anim.err("raw SMPL frame_count must be >= 1")
+        }
+        let has_trans = (flags & 1u32) != 0u32
+        let z_up = (flags & 2u32) != 0u32
+        let joints3 = rts_mul(joints, 3u64, "raw SMPL byte")?
+        let trans_extra: u64 = if has_trans { 3u64 } else { 0u64 }
+        let floats_per_frame = rts_add(joints3, trans_extra, "raw SMPL byte")?
+        let frames_floats = rts_mul(frames, floats_per_frame, "raw SMPL byte")?
+        let payload_bytes = rts_mul(frames_floats, 4u64, "raw SMPL byte")?
+        let expected_bytes = rts_add(24u64, payload_bytes, "raw SMPL byte")?
+        if bytes.len() != expected_bytes {
+            fail ba_anim.err("raw SMPL payload size mismatch: expected ${expected_bytes}, got ${bytes.len()}")
+        }
+        let floats = rts_read_le_f32_slice(bytes[24u64..])?
+        let local_opts = opts
+        local_opts.fps = fps
+        local_opts.has_trans = has_trans
+        local_opts.z_up = z_up
+        let clip = rts_packed_frames_to_bmot(floats.view_of(), frames, joints, has_trans, .None, local_opts)?
+        return clip
+    }
+
+    // Headerless raw packed f32 buffer: infer stride from standard WHAM / Kimodo layouts.
+    if bytes.len() % 4u64 != 0u64 {
+        fail ba_anim.err("raw SMPL f32 buffer length ${bytes.len()} is not a multiple of 4 bytes")
+    }
+    let floats = rts_read_le_f32_slice(bytes)?
+    let total_floats = floats.len()
+    let joints: u64 = 0u64
+    let has_trans = false
+    if opts.has_trans && total_floats % 75u64 == 0u64 {
+        joints = 24u64
+        has_trans = true
+    } else if opts.has_trans && total_floats % 69u64 == 0u64 {
+        joints = 22u64
+        has_trans = true
+    } else if opts.has_trans && total_floats % 168u64 == 0u64 {
+        joints = 55u64
+        has_trans = true
+    } else if opts.has_trans && total_floats % 159u64 == 0u64 {
+        joints = 52u64
+        has_trans = true
+    } else if !opts.has_trans && total_floats % 72u64 == 0u64 {
+        joints = 24u64
+    } else if !opts.has_trans && total_floats % 66u64 == 0u64 {
+        joints = 22u64
+    } else if !opts.has_trans && total_floats % 165u64 == 0u64 {
+        joints = 55u64
+    } else {
+        fail ba_anim.err("cannot infer SMPL frame stride from ${total_floats} floats (expected multiple of 75, 69, 168, or 159 with trans, or 72/66/165 without trans)")
+    }
+    let joints3 = rts_mul(joints, 3u64, "SMPL stride")?
+    let stride = if has_trans { joints3 + 3u64 } else { joints3 }
+    let frames = total_floats / stride
+    let clip = rts_packed_frames_to_bmot(floats.view_of(), frames, joints, has_trans, .None, opts)?
+    clip
+}
+
+priv fn rts_read_le_f32_slice(bytes: [u8]) -> Vec<f32> fails { ba_anim.AnimError } {
+    if bytes.len() % 4u64 != 0u64 {
+        fail ba_anim.err("unaligned f32 slice")
+    }
+    let count = bytes.len() / 4u64
+    let out = Vec.with_capacity<f32>(count)
+    for idx in 0u64..count {
+        let v = ba_anim.read_f32_le_at(bytes, idx * 4u64)?
+        if !std.f32.is_finite(v) {
+            fail ba_anim.err("non-finite f32 in SMPL stream at float ${idx}")
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn rts_parse_npy_shape(header_str: str) -> Vec<u64> fails { ba_anim.AnimError } {
+    let pos: u64 = try { std.text.find(header_str, "shape")? } catch {
+        std.NotFound { .. } => fail ba_anim.err("missing 'shape' in .npy header")
+    }
+    let after = header_str[pos..].clone()
+    let open: u64 = try { std.text.find(after, "(")? } catch {
+        std.NotFound { .. } => fail ba_anim.err("missing '(' in .npy shape")
+    }
+    let close: u64 = try { std.text.find(after[open..], ")")? } catch {
+        std.NotFound { .. } => fail ba_anim.err("missing ')' in .npy shape")
+    }
+    let inside = std.text.trim(after[open + 1u64..open + close].clone())
+    if inside.len() == 0u64 {
+        return Vec.new<u64>()
+    }
+    let dims = Vec.new<u64>()
+    for part in std.text.split(inside, ",") {
+        let trimmed = std.text.trim(part)
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        let dim: u64 = try { std.text.parse_u64(trimmed)? } catch {
+            std.Malformed { .. } => fail ba_anim.err("invalid .npy shape dimension '${trimmed}'")
+            std.Overflow { .. } => fail ba_anim.err(".npy shape element overflow")
+        }
+        dims.push(dim)
+    }
+    dims
+}
+
+priv fn rts_parse_npy_fortran_false(header_str: str) -> () fails { ba_anim.AnimError } {
+    let pos: u64 = try { std.text.find(header_str, "fortran_order")? } catch {
+        std.NotFound { .. } => fail ba_anim.err("missing 'fortran_order' in .npy header")
+    }
+    let colon_rel: u64 = try { std.text.find(header_str[pos..], ":")? } catch {
+        std.NotFound { .. } => fail ba_anim.err("missing ':' after 'fortran_order' in .npy header")
+    }
+    let after = std.text.trim(header_str[pos + colon_rel + 1u64..].clone())
+    let comma: Option<u64> = match try std.text.find(after, ",") {
+        .Ok(i) => .Some(i)
+        .Err(_) => .None,
+    }
+    let brace: Option<u64> = match try std.text.find(after, "}") {
+        .Ok(i) => .Some(i)
+        .Err(_) => .None,
+    }
+    let end_at = match (comma, brace) {
+        (.Some(a), .Some(b)) => if a < b { a } else { b },
+        (.Some(a), .None) => a,
+        (.None, .Some(b)) => b,
+        (.None, .None) => after.len(),
+    }
+    let raw_token = std.text.trim(after[0u64..end_at].clone())
+    if raw_token.len() >= 2u64 {
+        let first = raw_token.byte(0u64)
+        let last = raw_token.byte(raw_token.len() - 1u64)
+        if (first == 39u8 || first == 34u8) && last == first {
+            raw_token = raw_token[1u64..raw_token.len() - 1u64].clone()
+        }
+    }
+    if raw_token == "False" {
+        return
+    }
+    if raw_token == "True" {
+        fail ba_anim.err("Fortran-ordered .npy arrays are not supported; save C-contiguous arrays")
+    }
+    fail ba_anim.err("invalid 'fortran_order' value '${raw_token}' in .npy header (expected False)")
+}
+
+priv fn rts_parse_npy_f32(bytes: [u8]) -> rts_NpyArray fails { ba_anim.AnimError } {
+    if !(bytes.len() >= 10u64
+        && bytes[0] == 147u8
+        && bytes[1] == 78u8
+        && bytes[2] == 85u8
+        && bytes[3] == 77u8
+        && bytes[4] == 80u8
+        && bytes[5] == 89u8) {
+        fail ba_anim.err("invalid .npy magic")
+    }
+    let major = bytes[6]
+    let hdr_len: u64 = 0u64
+    let hdr_start: u64 = 0u64
+    if major == 1u8 {
+        hdr_len = ba_anim.read_u16_le_at(bytes, 8u64)?.to_u64()
+        hdr_start = 10u64
+    } else if major == 2u8 || major == 3u8 {
+        if bytes.len() < 12u64 {
+            fail ba_anim.err("truncated .npy v2 header")
+        }
+        hdr_len = ba_anim.read_u32_le_at(bytes, 8u64)?.to_u64()
+        hdr_start = 12u64
+    } else {
+        fail ba_anim.err("unsupported .npy version ${major}")
+    }
+    let data_start = rts_add(hdr_start, hdr_len, ".npy header")?
+    if bytes.len() < data_start {
+        fail ba_anim.err("truncated .npy header dictionary")
+    }
+    let header_str: str = try { std.text.from_utf8_slice(bytes[hdr_start..data_start])? } catch {
+        std.Malformed { .. } => fail ba_anim.err("invalid UTF-8 in .npy header")
+    }
+    rts_parse_npy_fortran_false(header_str)?
+
+    let is_f32 = std.text.contains(header_str, "'<f4'") || std.text.contains(header_str, "\"<f4\"") || std.text.contains(header_str, "'f4'")
+    let is_f64 = std.text.contains(header_str, "'<f8'") || std.text.contains(header_str, "\"<f8\"") || std.text.contains(header_str, "'f8'")
+    let is_i64 = std.text.contains(header_str, "'<i8'") || std.text.contains(header_str, "\"<i8\"")
+    let is_i32 = std.text.contains(header_str, "'<i4'") || std.text.contains(header_str, "\"<i4\"") || is_i64
+    if !(is_f32 || is_f64 || is_i32) {
+        fail ba_anim.err("unsupported .npy dtype in header: ${header_str}")
+    }
+    let width: u64 = if is_f32 {
+        4u64
+    } else if is_f64 {
+        8u64
+    } else if is_i64 {
+        8u64
+    } else {
+        4u64
+    }
+
+    let shape = rts_parse_npy_shape(header_str)?
+    let elem_count: u64 = 1u64
+    for d in shape {
+        elem_count = rts_mul(elem_count, d, ".npy shape element")?
+    }
+    let payload = bytes[data_start..]
+    let needed = rts_mul(elem_count, width, ".npy byte")?
+    if payload.len() < needed {
+        fail ba_anim.err("truncated .npy payload: expected ${needed} bytes for ${elem_count} elements, got ${payload.len()}")
+    }
+    let data = Vec.with_capacity<f32>(elem_count)
+    if is_f32 {
+        for i in 0u64..elem_count {
+            let v = ba_anim.read_f32_le_at(payload, i * 4u64)?
+            if !std.f32.is_finite(v) {
+                fail ba_anim.err("non-finite f32 in .npy array")
+            }
+            data.push(v)
+        }
+    } else if is_f64 {
+        for i in 0u64..elem_count {
+            let v = ba_anim.read_f64_le_at(payload, i * 8u64)?.to_f32()
+            if !std.f32.is_finite(v) {
+                fail ba_anim.err("non-finite f64 in .npy array")
+            }
+            data.push(v)
+        }
+    } else if width == 4u64 {
+        for i in 0u64..elem_count {
+            let v = ba_anim.read_i32_le_at(payload, i * 4u64)?.to_f32()
+            data.push(v)
+        }
+    } else {
+        for i in 0u64..elem_count {
+            let v = ba_anim.read_i64_le_at(payload, i * 8u64)?.to_f32()
+            data.push(v)
+        }
+    }
+    rts_NpyArray { shape: shape, data: data }
+}
+
+priv fn rts_lookup2(arrays: Map<str, rts_NpyArray>, a: str, b: str) -> Option<rts_NpyArray> {
+    if arrays.lookup(a) is .Some(v) {
+        return .Some(v)
+    }
+    arrays.lookup(b)
+}
+
+priv fn rts_lookup3(arrays: Map<str, rts_NpyArray>, a: str, b: str, c: str) -> Option<rts_NpyArray> {
+    if arrays.lookup(a) is .Some(v) {
+        return .Some(v)
+    }
+    if arrays.lookup(b) is .Some(v) {
+        return .Some(v)
+    }
+    arrays.lookup(c)
+}
+
+priv fn rts_format_keys(arrays: Map<str, rts_NpyArray>) -> str {
+    let found = Vec.new<str>()
+    for k in arrays.keys_view() {
+        found.push(k.clone())
+    }
+    let s = "["
+    for i in 0u64..found.len() {
+        if i > 0u64 {
+            s.push(", ")
+        }
+        s.push(found[i].clone())
+    }
+    s.push("]")
+    s
+}
+
+priv fn rts_decode_smpl_npz(bytes: [u8], opts: SmplImportOptions) -> ba_anim.bmot.BmotClip fails { ba_anim.AnimError } {
+    let o = opts
+    let entries = rts_read_zip_entries(bytes)?
+    let arrays = Map.new<str, rts_NpyArray>()
+    for ei in 0u64..entries.len() {
+        let name = entries[ei].0.clone()
+        let raw = entries[ei].1.view_of()
+        let stem_opt = rts_npy_stem(name)
+        let stem = match stem_opt {
+            .Some(s) => s
+            .None => continue,
+        }
+        let parsed: Result<rts_NpyArray, ba_anim.AnimError> = try rts_parse_npy_f32(raw)
+        match parsed {
+            .Ok(arr) => arrays.insert(stem, arr),
+            .Err(err) => {
+                if rts_recognized_npy_stem(stem) {
+                    fail err
+                }
+            }
+        }
+    }
+    if arrays.len() == 0u64 {
+        fail ba_anim.err(".npz archive contains no readable floating-point .npy arrays")
+    }
+
+    // Optional embedded fps
+    let fps_keys = ["fps", "mocap_framerate", "mocap_frame_rate", "frame_rate"]
+    for key in fps_keys {
+        if arrays.lookup(key) is .Some(fps_arr) {
+            if fps_arr.data.len() > 0u64 {
+                let fps = fps_arr.data[0]
+                if std.f32.is_finite(fps) && fps > 0.0f32 {
+                    o.fps = fps
+                    break
+                }
+            }
+        }
+    }
+
+    // Optional root translation (T, 3)
+    let trans_arr: Option<rts_NpyArray> = if rts_lookup3(arrays, "trans", "transl", "trans_world") is .Some(v) {
+        .Some(v)
+    } else {
+        arrays.lookup("root_trans")
+    }
+    // Optional contacts (T, 4) or (T, 2)
+    let contacts_arr = rts_lookup3(arrays, "foot_contacts", "contacts", "contact")
+
+    // Case A: unified `poses` / `pose` array
+    let poses_opt = rts_lookup2(arrays, "poses", "pose")
+    if poses_opt is .Some(poses) {
+        let clip = rts_flat_array_to_bmot(poses.data.view_of(), poses.shape.view_of(), trans_arr, contacts_arr, o)?
+        return clip
+    }
+
+    // Case B: WHAM / Kimodo / SMPL-X split `global_orient` + `body_pose` (+ optional hands/jaw)
+    let orient_opt = rts_lookup2(arrays, "global_orient", "root_orient")
+    let orient: rts_NpyArray = match orient_opt {
+        .Some(a) => a
+        .None => fail ba_anim.err(".npz archive missing 'poses' or 'global_orient'/'root_orient' (found keys: ${rts_format_keys(arrays)})")
+    }
+    let body_opt = rts_lookup2(arrays, "body_pose", "pose_body")
+    let body: rts_NpyArray = match body_opt {
+        .Some(a) => a
+        .None => fail ba_anim.err(".npz archive missing 'body_pose'/'pose_body'")
+    }
+
+    if orient.shape.len() == 0u64 {
+        fail ba_anim.err("empty global_orient shape")
+    }
+    let frames = orient.shape[0]
+    if frames < 1u64 {
+        fail ba_anim.err("SMPL .npz has 0 frames")
+    }
+    let frames3 = rts_mul(frames, 3u64, "SMPL .npz frame length")?
+    if orient.data.len() != frames3 {
+        fail ba_anim.err("global_orient length ${orient.data.len()} != ${frames} * 3")
+    }
+    if body.shape.len() == 0u64 || body.shape[0] != frames {
+        fail ba_anim.err("body_pose frame count differs from global_orient frame count ${frames}")
+    }
+    let body_width = body.data.len() / frames
+    if !(body_width == 63u64 || body_width == 69u64) {
+        fail ba_anim.err("unsupported body_pose width ${body_width} (expected 63 for 21 joints or 69 for 23 joints)")
+    }
+
+    let lhand = rts_lookup3(arrays, "left_hand_pose", "lhand_pose", "pose_hand_left")
+    let rhand = rts_lookup3(arrays, "right_hand_pose", "rhand_pose", "pose_hand_right")
+    let jaw = rts_lookup2(arrays, "jaw_pose", "pose_jaw")
+
+    let frames45 = rts_mul(frames, 45u64, "SMPL .npz hand length")?
+    let lh_len_ok = if lhand is .Some(a) { a.data.len() == frames45 } else { false }
+    let rh_len_ok = if rhand is .Some(a) { a.data.len() == frames45 } else { false }
+    let has_hands = lh_len_ok && rh_len_ok
+    let joint_count: u64 = if has_hands {
+        55u64
+    } else if body_width == 69u64 {
+        24u64
+    } else {
+        22u64
+    }
+
+    let has_trans = trans_arr is .Some(_)
+    let joints3 = rts_mul(joint_count, 3u64, "SMPL .npz stride")?
+    let stride = if has_trans { joints3 + 3u64 } else { joints3 }
+    let packed = Vec.with_capacity<f32>(rts_mul(frames, stride, "SMPL .npz packed length")?)
+    if trans_arr is .Some(tr) {
+        if tr.data.len() != frames3 {
+            fail ba_anim.err("trans length ${tr.data.len()} != ${frames} * 3")
+        }
+    }
+    let jaw_ok = if jaw is .Some(jw) { jw.data.len() == frames3 } else { false }
+
+    for f in 0u64..frames {
+        if trans_arr is .Some(tr) {
+            let tb = f * 3u64
+            packed.push(tr.data[tb])
+            packed.push(tr.data[tb + 1u64])
+            packed.push(tr.data[tb + 2u64])
+        }
+        let ob = f * 3u64
+        packed.push(orient.data[ob])
+        packed.push(orient.data[ob + 1u64])
+        packed.push(orient.data[ob + 2u64])
+        if has_hands {
+            // first 21 body joints (63 floats)
+            let bb = f * body_width
+            for j in 0u64..63u64 {
+                packed.push(body.data[bb + j])
+            }
+            // jaw, leye, reye (9 floats)
+            if jaw_ok {
+                if jaw is .Some(jw) {
+                    let jb = f * 3u64
+                    packed.push(jw.data[jb])
+                    packed.push(jw.data[jb + 1u64])
+                    packed.push(jw.data[jb + 2u64])
+                }
+            } else {
+                packed.push(0.0f32)
+                packed.push(0.0f32)
+                packed.push(0.0f32)
+            }
+            for _z in 0u64..6u64 {
+                packed.push(0.0f32)
+            }
+            if lhand is .Some(lh) {
+                let lb = f * 45u64
+                for j in 0u64..45u64 {
+                    packed.push(lh.data[lb + j])
+                }
+            }
+            if rhand is .Some(rh) {
+                let rb = f * 45u64
+                for j in 0u64..45u64 {
+                    packed.push(rh.data[rb + j])
+                }
+            }
+        } else {
+            let bb = f * body_width
+            for j in 0u64..body_width {
+                packed.push(body.data[bb + j])
+            }
+        }
+    }
+
+    let explicit_contacts = rts_extract_explicit_contacts(contacts_arr, frames)?
+    let clip = rts_packed_frames_to_bmot(packed.view_of(), frames, joint_count, has_trans, explicit_contacts, o)?
+    clip
+}
+
+priv fn rts_extract_explicit_contacts(
+    contacts_arr: Option<rts_NpyArray>,
+    frames: u64,
+) -> Option<Vec<[f32; 4]>> fails { ba_anim.AnimError } {
+    let .Some(arr) = contacts_arr else {
+        return .None
+    }
+    let frames4 = rts_mul(frames, 4u64, "SMPL contacts")?
+    let frames2 = rts_mul(frames, 2u64, "SMPL contacts")?
+    if arr.data.len() == frames4 {
+        let out = Vec.with_capacity<[f32; 4]>(frames)
+        for f in 0u64..frames {
+            let b = f * 4u64
+            let c0 = std.f32.clamp(arr.data[b], 0.0f32, 1.0f32)
+            let c1 = std.f32.clamp(arr.data[b + 1u64], 0.0f32, 1.0f32)
+            let c2 = std.f32.clamp(arr.data[b + 2u64], 0.0f32, 1.0f32)
+            let c3 = std.f32.clamp(arr.data[b + 3u64], 0.0f32, 1.0f32)
+            out.push([c0, c1, c2, c3])
+        }
+        return .Some(out)
+    }
+    if arr.data.len() == frames2 {
+        let out = Vec.with_capacity<[f32; 4]>(frames)
+        for f in 0u64..frames {
+            let b = f * 2u64
+            let l = std.f32.clamp(arr.data[b], 0.0f32, 1.0f32)
+            let r = std.f32.clamp(arr.data[b + 1u64], 0.0f32, 1.0f32)
+            out.push([l, l, r, r])
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn rts_format_shape(shape: [u64]) -> str {
+    let s = "["
+    for i in 0u64..shape.len() {
+        if i > 0u64 {
+            s.push(", ")
+        }
+        s.push("${shape[i]}")
+    }
+    s.push("]")
+    s
+}
+
+priv fn rts_flat_array_to_bmot(
+    data: [f32],
+    shape: [u64],
+    trans_arr: Option<rts_NpyArray>,
+    contacts_arr: Option<rts_NpyArray>,
+    opts: SmplImportOptions,
+) -> ba_anim.bmot.BmotClip fails { ba_anim.AnimError } {
+    if shape.len() == 0u64 {
+        fail ba_anim.err("SMPL array must have >= 1 dimension")
+    }
+    let frames = shape[0]
+    if frames < 1u64 {
+        fail ba_anim.err("SMPL array has 0 frames")
+    }
+    let width = data.len() / frames
+    if rts_mul(frames, width, "SMPL array shape")? != data.len() {
+        fail ba_anim.err("SMPL array shape ${rts_format_shape(shape)} inconsistent with length ${data.len()}")
+    }
+
+    // If external `trans` array is given and `data` is pose-only:
+    if trans_arr is .Some(tr) {
+        let frames3 = rts_mul(frames, 3u64, "SMPL trans array length")?
+        if tr.data.len() != frames3 {
+            fail ba_anim.err("SMPL trans array length ${tr.data.len()} != ${frames} * 3")
+        }
+        let joints: u64 = if width == 66u64 {
+            22u64
+        } else if width == 72u64 {
+            24u64
+        } else if width == 156u64 {
+            52u64
+        } else if width == 165u64 {
+            55u64
+        } else if width >= 66u64 && width % 3u64 == 0u64 {
+            if width > 165u64 { 55u64 } else { 24u64 }
+        } else {
+            fail ba_anim.err("unsupported SMPL pose width ${width}")
+        }
+        let keep_floats = rts_mul(joints, 3u64, "SMPL pose width")?
+        if keep_floats > width {
+            fail ba_anim.err("SMPL pose width ${width} is smaller than ${joints} joints (${keep_floats} floats)")
+        }
+        let total_stride = 3u64 + keep_floats
+        let packed = Vec.with_capacity<f32>(rts_mul(frames, total_stride, "SMPL packed length")?)
+        for f in 0u64..frames {
+            let tb = f * 3u64
+            packed.push(tr.data[tb])
+            packed.push(tr.data[tb + 1u64])
+            packed.push(tr.data[tb + 2u64])
+            let db = f * width
+            for j in 0u64..keep_floats {
+                packed.push(data[db + j])
+            }
+        }
+        let explicit_contacts = rts_extract_explicit_contacts(contacts_arr, frames)?
+        let clip = rts_packed_frames_to_bmot(packed.view_of(), frames, joints, true, explicit_contacts, opts)?
+        return clip
+    }
+
+    let joints: u64 = 0u64
+    let has_trans = false
+    if width == 75u64 {
+        joints = 24u64
+        has_trans = true
+    } else if width == 69u64 {
+        joints = 22u64
+        has_trans = true
+    } else if width == 168u64 {
+        joints = 55u64
+        has_trans = true
+    } else if width == 159u64 {
+        joints = 52u64
+        has_trans = true
+    } else if width == 72u64 {
+        joints = 24u64
+    } else if width == 66u64 {
+        joints = 22u64
+    } else if width == 165u64 {
+        joints = 55u64
+    } else if width == 156u64 {
+        joints = 52u64
+    } else {
+        fail ba_anim.err("unsupported SMPL .npy frame width ${width} (expected 75, 72, 69, 66, 168, 165, 159, or 156)")
+    }
+    let explicit_contacts = rts_extract_explicit_contacts(contacts_arr, frames)?
+    let clip = rts_packed_frames_to_bmot(data, frames, joints, has_trans, explicit_contacts, opts)?
+    clip
+}
+
+priv fn rts_packed_frames_to_bmot(
+    packed: [f32],
+    frames: u64,
+    joints: u64,
+    has_trans: bool,
+    explicit_contacts: Option<Vec<[f32; 4]>>,
+    opts: SmplImportOptions,
+) -> ba_anim.bmot.BmotClip fails { ba_anim.AnimError } {
+    let skel = rts_build_smpl_skeleton(joints)?
+    let joint_names = skel.0
+    let parent_indices = skel.1
+    let offsets_yup = skel.2
+    let joints3 = rts_mul(joints, 3u64, "SMPL stride")?
+    let stride = if has_trans { joints3 + 3u64 } else { joints3 }
+    let expected_len = rts_mul(frames, stride, "SMPL buffer length")?
+    if packed.len() != expected_len {
+        fail ba_anim.err("SMPL buffer length ${packed.len()} != ${frames} * ${stride}")
+    }
+
+    // Basis mapping SMPL Y-up (+X left, +Y up, +Z forward) -> Blender Z-up (+X left, -Y forward, +Z up)
+    let basis: math.Mat3 = if opts.z_up {
+        math.Mat3.IDENTITY
+    } else {
+        math.Mat3.from_cols(
+            math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+            math.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+            math.Vec3.new(0.0f32, -1.0f32, 0.0f32),
+        )
+    }
+    let basis_t = math.Mat3.transpose(basis)
+
+    let rest_offsets = Vec.with_capacity<[f32; 3]>(offsets_yup.len())
+    for i in 0u64..offsets_yup.len() {
+        rest_offsets.push(ba_anim.v3_to_arr(math.Mat3.mul_vec3(basis, offsets_yup[i])))
+    }
+
+    let root_pos = Vec.with_capacity<[f32; 3]>(frames)
+    let joint_rot = Vec.with_capacity<[f32; 4]>(frames * joints)
+    let world_src = Vec.filled<math.Mat3>(joints, math.Mat3.IDENTITY)
+    let world_zup = Vec.filled<math.Mat3>(joints, math.Mat3.IDENTITY)
+
+    for f in 0u64..frames {
+        let base = f * stride
+        let pose_start = if has_trans { base + 3u64 } else { base }
+        let root_world: math.Vec3 = if has_trans {
+            math.Vec3.new(packed[base], packed[base + 1u64], packed[base + 2u64])
+        } else {
+            offsets_yup[0]
+        }
+        root_pos.push(ba_anim.v3_to_arr(math.Mat3.mul_vec3(basis, root_world)))
+
+        for j in 0u64..joints {
+            let pb = pose_start + j * 3u64
+            let aa = math.Vec3.new(packed[pb], packed[pb + 1u64], packed[pb + 2u64])
+            let local_m = axis_angle_to_mat3(aa)
+            let p = parent_indices[j]
+            if p >= 0i16 {
+                world_src[j] = math.Mat3.mul(world_src[p.to_u64()], local_m)
+            } else {
+                world_src[j] = local_m
+            }
+            world_zup[j] = math.Mat3.mul(math.Mat3.mul(basis, world_src[j]), basis_t)
+        }
+        for j in 0u64..joints {
+            let p = parent_indices[j]
+            let rel: math.Mat3 = if p >= 0i16 {
+                math.Mat3.mul(math.Mat3.transpose(world_zup[p.to_u64()]), world_zup[j])
+            } else {
+                world_zup[j]
+            }
+            joint_rot.push(ba_anim.q_to_xyzw_arr(quat_from_mat3_clean(rel)))
+        }
+    }
+
+    let foot_contacts: Vec<[f32; 4]> = match explicit_contacts {
+        .Some(c) => c.clone()
+        .None => estimate_foot_contacts(
+            parent_indices.view_of(),
+            rest_offsets.view_of(),
+            joint_names.view_of(),
+            root_pos.view_of(),
+            joint_rot.view_of(),
+            opts.fps,
+        )
+    }
+    let key_author = Vec.filled<ba_anim.bmot.KeyProvenance>(frames, ba_anim.bmot.KeyProvenance.Agent)
+
+    let clip = ba_anim.bmot.BmotClip {
+        fps: opts.fps,
+        rig_kind: ba_anim.bmot.RigKind.Smpl,
+        looping: opts.looping,
+        joint_names: joint_names,
+        parent_indices: parent_indices,
+        rest_offsets: rest_offsets,
+        blendshape_names: Vec.new<str>(),
+        root_pos: root_pos,
+        joint_rot: joint_rot,
+        foot_contacts: .Some(foot_contacts),
+        key_author: .Some(key_author),
+        blendshapes: Vec.new<f32>(),
+    }
+    clip.validate()?
+    clip
+}
+
+priv fn rts_read_zip_entries(bytes: [u8]) -> Vec<(str, Vec<u8>)> fails { ba_anim.AnimError } {
+    // Locate End of Central Directory (EOCD) signature 0x06054b50 within last 65557 bytes.
+    if bytes.len() < 22u64 {
+        fail ba_anim.err("truncated ZIP/.npz archive")
+    }
+    let search_start = bytes.len().saturating_sub(65557u64)
+    let last_pos = bytes.len() - 22u64
+    let eocd_pos: Option<u64> = .None
+    let span = last_pos - search_start + 1u64
+    for off in 0u64..span {
+        let i = search_start + off
+        if bytes[i] == 80u8 && bytes[i + 1u64] == 75u8 && bytes[i + 2u64] == 5u8 && bytes[i + 3u64] == 6u8 {
+            eocd_pos = .Some(i)
+        }
+    }
+    let eocd: u64 = match eocd_pos {
+        .Some(v) => v
+        .None => fail ba_anim.err("missing ZIP EOCD record in .npz")
+    }
+    let disk_no = ba_anim.read_u16_le_at(bytes, eocd + 4u64)?
+    let cd_disk = ba_anim.read_u16_le_at(bytes, eocd + 6u64)?
+    let disk_entries = ba_anim.read_u16_le_at(bytes, eocd + 8u64)?
+    let entry_count_raw = ba_anim.read_u16_le_at(bytes, eocd + 10u64)?
+    let cd_size_raw = ba_anim.read_u32_le_at(bytes, eocd + 12u64)?
+    let cd_offset_raw = ba_anim.read_u32_le_at(bytes, eocd + 16u64)?
+    if disk_no == 0xffffu16
+        || cd_disk == 0xffffu16
+        || disk_entries == 0xffffu16
+        || entry_count_raw == 0xffffu16
+        || cd_size_raw == 0xffffffffu32
+        || cd_offset_raw == 0xffffffffu32
+    {
+        fail ba_anim.err("ZIP64 archives are not supported in .npz")
+    }
+    let entry_count = entry_count_raw.to_u64()
+    let cd_size = cd_size_raw.to_u64()
+    let cd_offset = cd_offset_raw.to_u64()
+    if cd_offset > eocd {
+        fail ba_anim.err("invalid ZIP central directory offset")
+    }
+    let cd_end = rts_add(cd_offset, cd_size, "ZIP central directory")?
+    if cd_end > eocd {
+        fail ba_anim.err("ZIP central directory extends past EOCD record")
+    }
+
+    let cur: u64 = cd_offset
+    let entries = Vec.with_capacity<rts_ZipEntry>(entry_count)
+    for _ in 0u64..entry_count {
+        if cur > cd_end || cd_end - cur < 46u64 {
+            fail ba_anim.err("truncated ZIP central directory header")
+        }
+        if !(bytes[cur] == 80u8 && bytes[cur + 1u64] == 75u8 && bytes[cur + 2u64] == 1u8 && bytes[cur + 3u64] == 2u8) {
+            fail ba_anim.err("invalid ZIP central directory entry magic")
+        }
+        let method = ba_anim.read_u16_le_at(bytes, cur + 10u64)?
+        let comp_raw = ba_anim.read_u32_le_at(bytes, cur + 20u64)?
+        let uncomp_raw = ba_anim.read_u32_le_at(bytes, cur + 24u64)?
+        let name_len = ba_anim.read_u16_le_at(bytes, cur + 28u64)?.to_u64()
+        let extra_len = ba_anim.read_u16_le_at(bytes, cur + 30u64)?.to_u64()
+        let comment_len = ba_anim.read_u16_le_at(bytes, cur + 32u64)?.to_u64()
+        let disk_start = ba_anim.read_u16_le_at(bytes, cur + 34u64)?
+        let local_raw = ba_anim.read_u32_le_at(bytes, cur + 42u64)?
+        if comp_raw == 0xffffffffu32
+            || uncomp_raw == 0xffffffffu32
+            || local_raw == 0xffffffffu32
+            || disk_start == 0xffffu16
+        {
+            fail ba_anim.err("ZIP64 entry fields are not supported in .npz")
+        }
+        let comp_size = comp_raw.to_u64()
+        let uncomp_size = uncomp_raw.to_u64()
+        let local_off = local_raw.to_u64()
+
+        let name_start = rts_add(cur, 46u64, "ZIP central directory")?
+        let name_end = rts_add(name_start, name_len, "ZIP central directory")?
+        let extra_end = rts_add(name_end, extra_len, "ZIP central directory")?
+        let next_cur = rts_add(extra_end, comment_len, "ZIP central directory")?
+        if name_end > cd_end || extra_end > cd_end || next_cur > cd_end {
+            fail ba_anim.err("ZIP central directory entry overruns declared directory span")
+        }
+        let name: str = try { std.text.from_utf8_slice(bytes[name_start..name_end])? } catch {
+            std.Malformed { .. } => fail ba_anim.err("invalid UTF-8 filename in .npz")
+        }
+        cur = next_cur
+
+        if local_off >= cd_offset || cd_offset - local_off < 30u64 {
+            fail ba_anim.err("truncated ZIP local header")
+        }
+        if !(bytes[local_off] == 80u8 && bytes[local_off + 1u64] == 75u8 && bytes[local_off + 2u64] == 3u8 && bytes[local_off + 3u64] == 4u8) {
+            fail ba_anim.err("invalid ZIP local file header magic")
+        }
+        let l_name = ba_anim.read_u16_le_at(bytes, local_off + 26u64)?.to_u64()
+        let l_extra = ba_anim.read_u16_le_at(bytes, local_off + 28u64)?.to_u64()
+        let data_off = rts_add(local_off, 30u64, "ZIP entry data")?
+        let data_off2 = rts_add(data_off, l_name, "ZIP entry data")?
+        let data_off3 = rts_add(data_off2, l_extra, "ZIP entry data")?
+        let data_end = rts_add(data_off3, comp_size, "ZIP entry data")?
+        if data_end > cd_offset {
+            fail ba_anim.err("ZIP entry payload overlaps central directory")
+        }
+        let needed = match rts_npy_stem(name) {
+            .Some(stem) => rts_recognized_npy_stem(stem)
+            .None => false,
+        }
+        entries.push(rts_ZipEntry {
+            name: name,
+            method: method,
+            comp_size: comp_size,
+            uncomp_size: uncomp_size,
+            local_off: local_off,
+            data_off: data_off3,
+            data_end: data_end,
+            needed: needed,
+        })
+    }
+    if cur != cd_end {
+        fail ba_anim.err("ZIP central directory cursor does not match declared span")
+    }
+
+    let intervals = Vec.with_capacity<(u64, u64)>(entries.len())
+    for ei in 0u64..entries.len() {
+        intervals.push((entries[ei].local_off, entries[ei].data_end))
+    }
+    intervals.sort_by { a, b =>
+        if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    for ii in 1u64..intervals.len() {
+        if intervals[ii].0 < intervals[ii - 1u64].1 {
+            fail ba_anim.err("ZIP/.npz archive contains duplicate or overlapping member payloads")
+        }
+    }
+
+    let out = Vec.with_capacity<(str, Vec<u8>)>(entries.len())
+    for ei in 0u64..entries.len() {
+        let entry = entries[ei]
+        if !entry.needed {
+            continue
+        }
+        let comp_data = bytes[entry.data_off..entry.data_end]
+        let decoded: Vec<u8> = if entry.method == 0u16 {
+            if entry.comp_size != entry.uncomp_size {
+                fail ba_anim.err("stored ZIP entry '${entry.name}' size mismatch: compressed ${entry.comp_size}, declared ${entry.uncomp_size}")
+            }
+            comp_data.to_vec()
+        } else if entry.method == 8u16 {
+            let dopts: std.compress.deflate.Options = std.compress.deflate.Options {
+                max_out: entry.uncomp_size,
+                max_blocks: std.u64.MAX,
+            }
+            std.compress.deflate.inflate(comp_data, dopts) catch {
+                std.compress.deflate.Error.Malformed => fail ba_anim.err("malformed deflate stream in .npz entry '${entry.name}'"),
+                std.compress.deflate.Error.Truncated => fail ba_anim.err("truncated deflate stream in .npz entry '${entry.name}'"),
+                std.compress.deflate.Error.OutputTooLarge => fail ba_anim.err("decompressed .npz entry '${entry.name}' exceeds declared size"),
+                std.compress.deflate.Error.ChecksumMismatch => fail ba_anim.err("deflate checksum mismatch in .npz entry '${entry.name}'"),
+                std.compress.deflate.Error.BlockLimit => fail ba_anim.err("deflate block limit reached in .npz entry '${entry.name}'"),
+                std.compress.deflate.Error.UnsupportedDictionary => fail ba_anim.err("unsupported deflate dictionary in .npz entry '${entry.name}'"),
+            }
+        } else {
+            fail ba_anim.err("unsupported ZIP compression method ${entry.method} in .npz entry '${entry.name}'")
+        }
+        if decoded.len() != entry.uncomp_size {
+            fail ba_anim.err("decoded ZIP entry '${entry.name}' length ${decoded.len()} != declared ${entry.uncomp_size}")
+        }
+        out.push((entry.name.clone(), decoded))
+    }
+    out
+}

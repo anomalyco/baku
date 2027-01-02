@@ -16,3 +16,5 @@ mod p03;
 mod p04;
 #[path = "t26_farm_chaos_monkey/p05.rs"]
 mod p05;
+#[path = "t26_farm_chaos_monkey/p06.rs"]
+mod p06;

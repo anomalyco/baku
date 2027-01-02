@@ -1,0 +1,784 @@
+namespace ba_core.anim
+
+// Blender 5.3 pose-bone transforms and armature-space hierarchy evaluation.
+//
+// The local matrix of a pose channel is T(location) * R * S, where R
+// follows the channel's rotation mode (quaternion, Euler XYZ/XZY/YXZ/YZX/ZXY/
+// ZYX, or axis-angle). Hierarchy evaluation reproduces
+// BKE_bone_parent_transform_calc_from_matrices() and
+// BKE_armature_mat_bone_to_pose(): connected bones ignore their stored
+// translation, hinge bones discard parent rotation, and every scale
+// inheritance mode (full, fix shear, average, none, none-legacy, aligned) is
+// supported. Constraints are intentionally evaluated elsewhere.
+
+/// ArmatureModifierData.deformflag bits used by native skinning.
+pub const ARM_DEF_INVERT_VGROUP: i32 = 16i32
+
+/// Blender Armature modifier vertex-group mask.
+///
+/// weights[i] is the raw weight of vertex i in the selected vertex group
+/// (0.0 when absent). invert selects 1 - weight for
+/// ARM_DEF_INVERT_VGROUP. Blender scales the deformation delta by this
+/// influence, so masked-out vertices keep their shape-key-evaluated position.
+pub struct ArmatureMask {
+    pub weights: Vec<f32>,
+    pub invert: bool,
+}
+
+/// Effective per-vertex armature influence (Blender's mask_weight).
+pub fn ArmatureMask.influence(mask: ArmatureMask, vertex: u64) -> f32 {
+    let raw = mask.weights[vertex]
+    if mask.invert {
+        return 1.0f32 - raw
+    }
+    return raw
+}
+
+/// Resolve ArmatureModifierData.defgrp_name against a saved mesh.
+///
+/// Missing or empty names are ignored by Blender (BKE_defgroup_name_index
+/// returns -1) and yield Ok(None). Non-finite weights are rejected instead
+/// of silently falling back to unmasked deformation.
+pub fn modifier_mask(mesh: ba_blend.Mesh, defgrp_name: str, invert: bool) -> Result<Option<ArmatureMask>, ba_core.Error> {
+    if defgrp_name.is_empty() {
+        return .Ok(.None)
+    }
+    let group: Option<u64> = .None
+    let gi: u64 = 0u64
+    while gi < mesh.vertex_groups.len() {
+        if mesh.vertex_groups[gi] == defgrp_name {
+            group = .Some(gi)
+            break
+        }
+        gi += 1u64
+    }
+    if group is .None {
+        return .Ok(.None)
+    }
+    let group_index = match group {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if group_index > 4294967295u64 {
+        return .Err(ba_core.err("vertex group index overflow"))
+    }
+    let target: u32 = group_index.to_u32()
+    let weights: Vec<f32> = Vec.with_capacity<f32>(mesh.positions.len())
+    let vertex: u64 = 0u64
+    while vertex < mesh.positions.len() {
+        let raw: f32 = 0.0f32
+        let entries_opt = mesh.weights.get_view(vertex)
+        if entries_opt is .Some(entries) {
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                if entries[ei].0 == target {
+                    raw = entries[ei].1
+                    break
+                }
+                ei += 1u64
+            }
+        }
+        ba_core.ensure(std.f32.is_finite(raw), "vertex group mask weight at vertex $vertex is not finite")?
+        weights.push(raw)
+        vertex += 1u64
+    }
+    return .Ok(.Some(ArmatureMask { weights: weights, invert: invert }))
+}
+
+/// Read an Object's pose snapshot; delegates to ba_blend.pose_read.
+pub fn pose(object: ba_blend.Value) -> Result<Option<ba_blend.Pose>, ba_core.Error> {
+    return ba_core.lift_blend(ba_blend.pose_read(object))
+}
+
+/// Read constraints from an Object or pose channel; delegates to
+/// ba_blend.pose_constraints.
+pub fn constraints(owner: ba_blend.Value) -> Result<Vec<ba_blend.Constraint>, ba_core.Error> {
+    return ba_core.lift_blend(ba_blend.pose_constraints(owner))
+}
+
+/// BONE_CONNECTED: head is locked to the parent's tail.
+priv const aar_BONE_CONNECTED: i32 = 16i32
+/// BONE_HINGE: ignore parent rotation and scale (except scale copied when
+/// requested by the inheritance mode).
+priv const aar_BONE_HINGE: i32 = 512i32
+/// BONE_NO_LOCAL_LOCATION: bone location is in armature space.
+priv const aar_BONE_NO_LOCAL_LOCATION: i32 = 4194304i32
+
+priv const aar_INHERIT_FULL: i32 = 0i32
+priv const aar_INHERIT_FIX_SHEAR: i32 = 1i32
+priv const aar_INHERIT_AVERAGE: i32 = 2i32
+priv const aar_INHERIT_NONE: i32 = 3i32
+priv const aar_INHERIT_NONE_LEGACY: i32 = 4i32
+priv const aar_INHERIT_ALIGNED: i32 = 5i32
+
+/// Local pose-channel transform, matching Blender's bPoseChannel channels.
+pub struct Transform {
+    pub location: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 },
+    pub rotation_euler: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 },
+    /// Rotation quaternion (identity by default; glam layout xyzw).
+    pub rotation_quaternion: math.Quat = math.Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 },
+    /// Axis for rotation_mode -1 (axis-angle).
+    pub axis: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 },
+    /// Angle in radians for rotation_mode -1.
+    pub angle: f32 = 0.0f32,
+    /// Blender eRotationModes: 0 = quaternion, -1 = axis-angle,
+    /// 1..=6 = XYZ, XZY, YXZ, YZX, ZXY, ZYX Euler.
+    pub rotation_mode: i32 = 0i32,
+    pub scale: math.Vec3 = math.Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 },
+}
+
+pub fn Transform.default() -> Transform {
+    return Transform {}
+}
+
+/// Copy the channel fields of a serialized pose channel.
+///
+/// PoseChannel.rotation_quaternion is stored as [w, x, y, z] like
+/// Blender DNA; Transform.rotation_quaternion uses glam's quaternion.
+pub fn Transform.from_channel(channel: ba_blend.PoseChannel) -> Transform {
+    let w = channel.rotation_quaternion[0u64]
+    let x = channel.rotation_quaternion[1u64]
+    let y = channel.rotation_quaternion[2u64]
+    let z = channel.rotation_quaternion[3u64]
+    return Transform {
+        location: math.Vec3.new(channel.location[0u64], channel.location[1u64], channel.location[2u64]),
+        rotation_euler: math.Vec3.new(channel.rotation_euler[0u64], channel.rotation_euler[1u64], channel.rotation_euler[2u64]),
+        rotation_quaternion: math.Quat.from_xyzw(x, y, z, w),
+        axis: math.Vec3.new(channel.axis[0u64], channel.axis[1u64], channel.axis[2u64]),
+        angle: channel.angle,
+        rotation_mode: channel.rotation_mode,
+        scale: math.Vec3.new(channel.scale[0u64], channel.scale[1u64], channel.scale[2u64]),
+    }
+}
+
+/// Local affine matrix T(location) * R * S (translation column last).
+///
+/// Non-finite inputs and unknown rotation modes return an error. A zero
+/// quaternion uses Blender's normalize_qt() fallback (180 degrees about
+/// X); an axis with zero length leaves an axis-angle rotation unchanged.
+pub fn Transform.matrix(transform: Transform) -> Result<math.Mat4, ba_core.Error> {
+    ba_core.ensure(transform.location.is_finite() && transform.scale.is_finite(), "non-finite location or scale")?
+    let rotation: math.Mat3 = if transform.rotation_mode == 0i32 {
+        ba_core.ensure(transform.rotation_quaternion.is_finite(), "non-finite rotation quaternion")?
+        aar_quat_to_mat3(transform.rotation_quaternion)
+    } else if transform.rotation_mode == -1i32 {
+        ba_core.ensure(transform.axis.is_finite() && std.f32.is_finite(transform.angle), "non-finite axis-angle rotation")?
+        aar_axis_angle_to_mat3(transform.axis, transform.angle)
+    } else if transform.rotation_mode >= 1i32 && transform.rotation_mode <= 6i32 {
+        ba_core.ensure(transform.rotation_euler.is_finite(), "non-finite Euler rotation")?
+        aar_euler_to_mat3(transform.rotation_euler, transform.rotation_mode)?
+    } else {
+        return .Err(ba_core.err("unsupported rotation mode ${transform.rotation_mode}"))
+    }
+    let rotation_scale = rotation.mul(math.Mat3.from_diagonal(transform.scale))
+    return .Ok(math.Mat4.from_cols(
+        math.Vec4.new(rotation_scale.x_axis.x, rotation_scale.x_axis.y, rotation_scale.x_axis.z, 0.0f32),
+        math.Vec4.new(rotation_scale.y_axis.x, rotation_scale.y_axis.y, rotation_scale.y_axis.z, 0.0f32),
+        math.Vec4.new(rotation_scale.z_axis.x, rotation_scale.z_axis.y, rotation_scale.z_axis.z, 0.0f32),
+        math.Vec4.new(transform.location.x, transform.location.y, transform.location.z, 1.0f32)
+    ))
+}
+
+/// Build a 3x3 rotation matrix from Blender DNA Euler order mode (1..=6).
+///
+/// This ports eulO_to_mat3() directly, including its double-precision
+/// intermediates, so the axis permutation and parity signs match Blender.
+priv fn aar_euler_to_mat3(euler: math.Vec3, mode: i32) -> Result<math.Mat3, ba_core.Error> {
+    let axes: [u64; 3] = [0u64, 1u64, 2u64]
+    let parity: bool = false
+    if mode == 1i32 {
+        axes = [0u64, 1u64, 2u64]
+        parity = false
+    } else if mode == 2i32 {
+        axes = [0u64, 2u64, 1u64]
+        parity = true
+    } else if mode == 3i32 {
+        axes = [1u64, 0u64, 2u64]
+        parity = true
+    } else if mode == 4i32 {
+        axes = [1u64, 2u64, 0u64]
+        parity = false
+    } else if mode == 5i32 {
+        axes = [2u64, 0u64, 1u64]
+        parity = false
+    } else if mode == 6i32 {
+        axes = [2u64, 1u64, 0u64]
+        parity = true
+    } else {
+        return .Err(ba_core.err("unsupported Euler rotation order $mode"))
+    }
+    let i = axes[0]
+    let j = axes[1]
+    let k = axes[2]
+    let e: [f64; 3] = [euler.x.to_f64(), euler.y.to_f64(), euler.z.to_f64()]
+    let ti: f64 = if parity { 0.0f64 - e[i] } else { e[i] }
+    let tj: f64 = if parity { 0.0f64 - e[j] } else { e[j] }
+    let th: f64 = if parity { 0.0f64 - e[k] } else { e[k] }
+    let sc_i = std.f64.sin_cos(ti)
+    let si = sc_i.0
+    let ci = sc_i.1
+    let sc_j = std.f64.sin_cos(tj)
+    let sj = sc_j.0
+    let cj = sc_j.1
+    let sc_h = std.f64.sin_cos(th)
+    let sh = sc_h.0
+    let ch = sc_h.1
+    let cc = ci * ch
+    let cs = ci * sh
+    let sc = si * ch
+    let ss = si * sh
+    let m: [[f64; 3]; 3] = [[0.0f64; 3]; 3]
+    m[i][i] = cj * ch
+    m[j][i] = sj * sc - cs
+    m[k][i] = sj * cc + ss
+    m[i][j] = cj * sh
+    m[j][j] = sj * ss + cc
+    m[k][j] = sj * cs - sc
+    m[i][k] = 0.0f64 - sj
+    m[j][k] = cj * si
+    m[k][k] = cj * ci
+    return .Ok(math.Mat3.from_cols(
+        math.Vec3.new(m[0u64][0u64].to_f32(), m[0u64][1u64].to_f32(), m[0u64][2u64].to_f32()),
+        math.Vec3.new(m[1u64][0u64].to_f32(), m[1u64][1u64].to_f32(), m[1u64][2u64].to_f32()),
+        math.Vec3.new(m[2u64][0u64].to_f32(), m[2u64][1u64].to_f32(), m[2u64][2u64].to_f32())
+    ))
+}
+
+/// Normalize a quaternion like normalize_qt_qt() and convert it to a
+/// rotation matrix like quat_to_mat3_no_error().
+priv fn aar_quat_to_mat3(quat: math.Quat) -> math.Mat3 {
+    let x = quat.x
+    let y = quat.y
+    let z = quat.z
+    let w = quat.w
+    let len = std.f32.sqrt(w * w + x * x + y * y + z * z)
+    let q: math.Quat = if len != 0.0f32 {
+        let scale = 1.0f32 / len
+        math.Quat.from_xyzw(x * scale, y * scale, z * scale, w * scale)
+    } else {
+        math.Quat.from_xyzw(1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let sqrt2: f64 = 1.4142135623730951f64
+    let q0 = sqrt2 * q.w.to_f64()
+    let q1 = sqrt2 * q.x.to_f64()
+    let q2 = sqrt2 * q.y.to_f64()
+    let q3 = sqrt2 * q.z.to_f64()
+    let qda = q0 * q1
+    let qdb = q0 * q2
+    let qdc = q0 * q3
+    let qaa = q1 * q1
+    let qab = q1 * q2
+    let qac = q1 * q3
+    let qbb = q2 * q2
+    let qbc = q2 * q3
+    let qcc = q3 * q3
+    let m: [[f32; 3]; 3] = [
+        [
+            (1.0f64 - qbb - qcc).to_f32(),
+            (qdc + qab).to_f32(),
+            (0.0f64 - qdb + qac).to_f32()
+        ],
+        [
+            (0.0f64 - qdc + qab).to_f32(),
+            (1.0f64 - qaa - qcc).to_f32(),
+            (qda + qbc).to_f32()
+        ],
+        [
+            (qdb + qac).to_f32(),
+            (0.0f64 - qda + qbc).to_f32(),
+            (1.0f64 - qaa - qbb).to_f32()
+        ]
+    ]
+    return math.Mat3.from_cols(
+        math.Vec3.new(m[0u64][0u64], m[0u64][1u64], m[0u64][2u64]),
+        math.Vec3.new(m[1u64][0u64], m[1u64][1u64], m[1u64][2u64]),
+        math.Vec3.new(m[2u64][0u64], m[2u64][1u64], m[2u64][2u64])
+    )
+}
+
+/// Convert an axis-angle rotation like axis_angle_to_mat3().
+priv fn aar_axis_angle_to_mat3(axis: math.Vec3, angle: f32) -> math.Mat3 {
+    let normalized = aar_normalize_vec3(axis)
+    if normalized.1 == 0.0f32 {
+        return math.Mat3.IDENTITY
+    }
+    let nor = normalized.0
+    let sincos = std.f32.sin_cos(angle)
+    let sin = sincos.0
+    let cos = sincos.1
+    let ico = 1.0f32 - cos
+    let n00 = nor.x * nor.x * ico
+    let n01 = nor.x * nor.y * ico
+    let n11 = nor.y * nor.y * ico
+    let n02 = nor.x * nor.z * ico
+    let n12 = nor.y * nor.z * ico
+    let n22 = nor.z * nor.z * ico
+    let nsi = nor.scale(sin)
+    return math.Mat3.from_cols(
+        math.Vec3.new(n00 + cos, n01 + nsi.z, n02 - nsi.y),
+        math.Vec3.new(n01 - nsi.z, n11 + cos, n12 + nsi.x),
+        math.Vec3.new(n02 + nsi.y, n12 - nsi.x, n22 + cos)
+    )
+}
+
+/// normalize_v3() with Blender's 1e-35 squared-length cutoff.
+priv fn aar_normalize_vec3(v: math.Vec3) -> (math.Vec3, f32) {
+    let d = v.length_sq()
+    if d > 1.0e-35f32 {
+        let len = std.f32.sqrt(d)
+        return (v.scale(1.0f32 / len), len)
+    }
+    return (math.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.0f32)
+}
+
+/// Normalize the first three components of a column, preserving w like
+/// Blender's normalize_m4_ex(). Returns the original length.
+priv fn aar_normalize_axis(axis: math.Vec4) -> (math.Vec4, f32) {
+    let v = math.Vec3.new(axis.x, axis.y, axis.z)
+    let normalized = aar_normalize_vec3(v)
+    let len = normalized.1
+    let w: f32 = if len != 0.0f32 { axis.w / len } else { axis.w }
+    let out = math.Vec4.new(normalized.0.x, normalized.0.y, normalized.0.z, w)
+    return (out, len)
+}
+
+priv fn aar_normalize_m4_ex(m: math.Mat4) -> (math.Mat4, math.Vec3) {
+    let xp = aar_normalize_axis(m.x_axis)
+    let yp = aar_normalize_axis(m.y_axis)
+    let zp = aar_normalize_axis(m.z_axis)
+    let lens = math.Vec3.new(xp.1, yp.1, zp.1)
+    let out = math.Mat4.from_cols(xp.0, yp.0, zp.0, m.w_axis)
+    return (out, lens)
+}
+
+priv fn aar_normalize_m4(m: math.Mat4) -> math.Mat4 {
+    let xp = aar_normalize_axis(m.x_axis)
+    let yp = aar_normalize_axis(m.y_axis)
+    let zp = aar_normalize_axis(m.z_axis)
+    return math.Mat4.from_cols(xp.0, yp.0, zp.0, m.w_axis)
+}
+
+priv fn aar_scale_axis_xyz(axis: math.Vec4, factor: f32) -> math.Vec4 {
+    return math.Vec4.new(axis.x * factor, axis.y * factor, axis.z * factor, axis.w)
+}
+
+priv fn aar_rescale_m4(m: math.Mat4, scale: math.Vec3) -> math.Mat4 {
+    return math.Mat4.from_cols(
+        aar_scale_axis_xyz(m.x_axis, scale.x),
+        aar_scale_axis_xyz(m.y_axis, scale.y),
+        aar_scale_axis_xyz(m.z_axis, scale.z),
+        m.w_axis
+    )
+}
+
+/// mul_mat3_m4_fl(): scale only the upper-left 3x3 block.
+priv fn aar_multiply_mat3_fl(m: math.Mat4, factor: f32) -> math.Mat4 {
+    return math.Mat4.from_cols(
+        aar_scale_axis_xyz(m.x_axis, factor),
+        aar_scale_axis_xyz(m.y_axis, factor),
+        aar_scale_axis_xyz(m.z_axis, factor),
+        m.w_axis
+    )
+}
+
+priv fn aar_mat3_of(m: math.Mat4) -> math.Mat3 {
+    return math.Mat3.from_cols(
+        math.Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z),
+        math.Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z),
+        math.Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+    )
+}
+
+priv fn aar_axis_len(axis: math.Vec4) -> f32 {
+    return math.Vec3.new(axis.x, axis.y, axis.z).length()
+}
+
+priv fn aar_mat4_to_size(m: math.Mat4) -> math.Vec3 {
+    return math.Vec3.new(
+        aar_axis_len(m.x_axis),
+        aar_axis_len(m.y_axis),
+        aar_axis_len(m.z_axis)
+    )
+}
+
+priv fn aar_mat4_volume_scale(m: math.Mat4) -> f32 {
+    return aar_mat3_of(m).determinant()
+}
+
+priv fn aar_mat4_to_size_fix_shear(m: math.Mat4) -> math.Vec3 {
+    let size = aar_mat4_to_size(m)
+    let volume = size.x * size.y * size.z
+    if volume != 0.0f32 {
+        let factor = std.f32.cbrt(std.f32.abs(aar_mat4_volume_scale(m)) / volume)
+        return size.scale(factor)
+    }
+    return size
+}
+
+/// Port of orthogonalize_stable(v1, v2, v3, normalize).
+priv fn aar_orthogonalize_stable(v1_in: math.Vec3, v2_in: math.Vec3, v3_in: math.Vec3, normalize: bool) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let v1 = v1_in
+    let v2 = v2_in
+    let v3 = v3_in
+    let len_sq_v1 = v1.length_sq()
+    if len_sq_v1 > 0.0f32 {
+        v2 = v2.add(v1.scale((0.0f32 - v2.dot(v1)) / len_sq_v1))
+        v3 = v3.add(v1.scale((0.0f32 - v3.dot(v1)) / len_sq_v1))
+        if normalize {
+            v1 = v1.scale(1.0f32 / std.f32.sqrt(len_sq_v1))
+        }
+    }
+    let n2 = aar_normalize_vec3(v2)
+    let n3 = aar_normalize_vec3(v3)
+    let norm_v2 = n2.0
+    let norm_v3 = n3.0
+    let length_v2 = n2.1
+    let length_v3 = n3.1
+    let cos_angle = norm_v2.dot(norm_v3)
+    let abs_cos_angle = std.f32.abs(cos_angle)
+    if abs_cos_angle > 1.0e-4f32 && abs_cos_angle < 1.0f32 - std.f32.EPSILON {
+        let angle = std.f32.acos(cos_angle)
+        let target_angle = angle + (ba_core.FRAC_PI_2_F32 - angle) / 2.0f32
+        norm_v2 = norm_v2.add(norm_v3.scale(0.0f32 - cos_angle))
+        let len = norm_v2.length()
+        if len > 0.0f32 {
+            norm_v2 = norm_v2.scale(std.f32.sin(target_angle) / len)
+            norm_v2 = norm_v2.add(norm_v3.scale(std.f32.cos(target_angle)))
+            let tmp = norm_v2.cross(norm_v3)
+            norm_v3 = tmp.cross(norm_v2)
+            let nrm = aar_normalize_vec3(norm_v3)
+            norm_v3 = nrm.0
+        }
+        if !normalize {
+            let scale_fac = std.f32.sqrt(std.f32.sin(angle))
+            v2 = norm_v2.scale(length_v2 * scale_fac)
+            v3 = norm_v3.scale(length_v3 * scale_fac)
+        }
+    }
+    if normalize {
+        v2 = norm_v2
+        v3 = norm_v3
+    }
+    return (v1, v2, v3)
+}
+
+/// orthogonalize_m4_stable(R, 1, normalize): columns y, x, z form
+/// (primary, secondary, tertiary).
+priv fn aar_orthogonalize_axis_y(m: math.Mat4, normalize: bool) -> math.Mat4 {
+    let v1 = math.Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+    let v2 = math.Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+    let v3 = math.Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+    let out = aar_orthogonalize_stable(v1, v2, v3, normalize)
+    return math.Mat4.from_cols(
+        math.Vec4.new(out.1.x, out.1.y, out.1.z, m.x_axis.w),
+        math.Vec4.new(out.0.x, out.0.y, out.0.z, m.y_axis.w),
+        math.Vec4.new(out.2.x, out.2.y, out.2.z, m.z_axis.w),
+        m.w_axis
+    )
+}
+
+priv fn aar_mul_m4_m4m4(a: math.Mat4, b: math.Mat4) -> math.Mat4 {
+    return math.Mat4.from_cols(
+        aar_mul_col(a, b.x_axis),
+        aar_mul_col(a, b.y_axis),
+        aar_mul_col(a, b.z_axis),
+        aar_mul_col(a, b.w_axis)
+    )
+}
+
+priv fn aar_mul_col(a: math.Mat4, v: math.Vec4) -> math.Vec4 {
+    let lhs = a.x_axis.scale(v.x).add(a.y_axis.scale(v.y))
+    let rhs = a.z_axis.scale(v.z).add(a.w_axis.scale(v.w))
+    return lhs.add(rhs)
+}
+
+priv fn aar_bone_rest(bone: ba_blend.Bone) -> math.Mat4 {
+    return ba_core.mat4_from_cols_arr(bone.rest)
+}
+
+/// BKE_bone_offset_matrix_get(): parent tail offset + child head + child
+/// bone orientation.
+priv fn aar_bone_offset(bone: ba_blend.Bone, parent: ba_blend.Bone) -> math.Mat4 {
+    let bm = bone.bone_mat
+    let orientation = math.Mat3.from_cols(
+        math.Vec3.new(bm[0u64][0u64], bm[0u64][1u64], bm[0u64][2u64]),
+        math.Vec3.new(bm[1u64][0u64], bm[1u64][1u64], bm[1u64][2u64]),
+        math.Vec3.new(bm[2u64][0u64], bm[2u64][1u64], bm[2u64][2u64])
+    )
+    let head = math.Vec3.new(bone.head[0u64], bone.head[1u64], bone.head[2u64])
+    head.y = head.y + parent.length
+    return math.Mat4.from_cols(
+        math.Vec4.new(orientation.x_axis.x, orientation.x_axis.y, orientation.x_axis.z, 0.0f32),
+        math.Vec4.new(orientation.y_axis.x, orientation.y_axis.y, orientation.y_axis.z, 0.0f32),
+        math.Vec4.new(orientation.z_axis.x, orientation.z_axis.y, orientation.z_axis.z, 0.0f32),
+        math.Vec4.new(head.x, head.y, head.z, 1.0f32)
+    )
+}
+
+/// Compute (rotscale_mat, loc_mat, post_scale) like
+/// BKE_bone_parent_transform_calc_from_matrices().
+priv fn aar_parent_transform(bone: ba_blend.Bone, parent_arm_mat: math.Mat4, offs_bone: math.Mat4, parent_pose_mat: math.Mat4) -> Result<(math.Mat4, math.Mat4, math.Vec3), ba_core.Error> {
+    let mode = bone.inherit_scale_mode
+    ba_core.ensure(mode >= aar_INHERIT_FULL && mode <= aar_INHERIT_ALIGNED, "bone ${bone.name} has unsupported scale inheritance mode $mode")?
+    let use_rotation = (bone.flag & aar_BONE_HINGE) == 0i32
+    let full_transform = use_rotation && mode == aar_INHERIT_FULL
+    let post_scale = math.Vec3.new(1.0f32, 1.0f32, 1.0f32)
+    let rotscale_mat: math.Mat4 = if full_transform {
+        aar_mul_m4_m4m4(parent_pose_mat, offs_bone)
+    } else {
+        let tmat0: math.Mat4 = if use_rotation {
+            let tm = parent_pose_mat
+            if mode == aar_INHERIT_FULL || mode == aar_INHERIT_FIX_SHEAR {
+                tm
+            } else if mode == aar_INHERIT_NONE || mode == aar_INHERIT_AVERAGE {
+                aar_orthogonalize_axis_y(tm, true)
+            } else if mode == aar_INHERIT_ALIGNED {
+                let ortho = aar_orthogonalize_axis_y(tm, false)
+                let norm = aar_normalize_m4_ex(ortho)
+                post_scale = norm.1
+                norm.0
+            } else if mode == aar_INHERIT_NONE_LEGACY {
+                aar_normalize_m4(tm)
+            } else {
+                tm
+            }
+        } else {
+            let tm = parent_arm_mat
+            if mode == aar_INHERIT_FULL {
+                let tscale = aar_mat4_to_size(parent_pose_mat)
+                aar_rescale_m4(tm, tscale)
+            } else if mode == aar_INHERIT_FIX_SHEAR {
+                let tscale = aar_mat4_to_size_fix_shear(parent_pose_mat)
+                aar_rescale_m4(tm, tscale)
+            } else if mode == aar_INHERIT_ALIGNED {
+                post_scale = aar_mat4_to_size_fix_shear(parent_pose_mat)
+                tm
+            } else if mode == aar_INHERIT_NONE || mode == aar_INHERIT_AVERAGE || mode == aar_INHERIT_NONE_LEGACY {
+                tm
+            } else {
+                tm
+            }
+        }
+        let tmat1: math.Mat4 = if mode == aar_INHERIT_AVERAGE {
+            let factor = std.f32.cbrt(std.f32.abs(aar_mat4_volume_scale(parent_pose_mat)))
+            aar_multiply_mat3_fl(tmat0, factor)
+        } else {
+            tmat0
+        }
+        let rotscale0 = aar_mul_m4_m4m4(tmat1, offs_bone)
+        if mode == aar_INHERIT_FIX_SHEAR {
+            aar_orthogonalize_axis_y(rotscale0, false)
+        } else {
+            rotscale0
+        }
+    }
+    let loc_mat: math.Mat4 = if (bone.flag & aar_BONE_NO_LOCAL_LOCATION) != 0i32 {
+        let translation = parent_pose_mat.transform_point3(math.Vec3.new(offs_bone.w_axis.x, offs_bone.w_axis.y, offs_bone.w_axis.z))
+        let rotation = aar_mat3_of(parent_pose_mat)
+        math.Mat4.from_cols(
+            math.Vec4.new(rotation.x_axis.x, rotation.x_axis.y, rotation.x_axis.z, 0.0f32),
+            math.Vec4.new(rotation.y_axis.x, rotation.y_axis.y, rotation.y_axis.z, 0.0f32),
+            math.Vec4.new(rotation.z_axis.x, rotation.z_axis.y, rotation.z_axis.z, 0.0f32),
+            math.Vec4.new(translation.x, translation.y, translation.z, 1.0f32)
+        )
+    } else if !full_transform {
+        aar_mul_m4_m4m4(parent_pose_mat, offs_bone)
+    } else {
+        rotscale_mat
+    }
+    return .Ok((rotscale_mat, loc_mat, post_scale))
+}
+
+/// BKE_bone_parent_transform_apply().
+priv fn aar_apply_parent_transform(inmat: math.Mat4, rotscale_mat: math.Mat4, loc_mat: math.Mat4, post_scale: math.Vec3) -> math.Mat4 {
+    let translation = math.Vec3.new(inmat.w_axis.x, inmat.w_axis.y, inmat.w_axis.z)
+    let out0 = rotscale_mat.mul(inmat)
+    let loc = loc_mat.transform_point3(translation)
+    let out1 = math.Mat4.from_cols(
+        out0.x_axis,
+        out0.y_axis,
+        out0.z_axis,
+        math.Vec4.new(loc.x, loc.y, loc.z, out0.w_axis.w)
+    )
+    return aar_rescale_m4(out1, post_scale)
+}
+
+/// Transform of a root bone (BKE_bone_parent_transform_calc_from_matrices
+/// with no parent).
+priv fn aar_root_transform(bone: ba_blend.Bone, rest: math.Mat4) -> (math.Mat4, math.Mat4, math.Vec3) {
+    let loc_mat: math.Mat4 = if (bone.flag & aar_BONE_NO_LOCAL_LOCATION) != 0i32 {
+        math.Mat4.from_cols(
+            math.Vec4.new(1.0f32, 0.0f32, 0.0f32, 0.0f32),
+            math.Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32),
+            math.Vec4.new(0.0f32, 0.0f32, 1.0f32, 0.0f32),
+            math.Vec4.new(rest.w_axis.x, rest.w_axis.y, rest.w_axis.z, 1.0f32)
+        )
+    } else {
+        rest
+    }
+    return (rest, loc_mat, math.Vec3.new(1.0f32, 1.0f32, 1.0f32))
+}
+
+/// Solve one bone's pose matrix in armature space.
+///
+/// local supplies the pose-channel transform. For a bone with a parent,
+/// parent_pose must be the already-evaluated armature-space matrix of the
+/// parent bone; it is ignored for root bones. Connected bones ignore
+/// local.location, matching Blender's pose-channel matrix construction.
+/// Constraints are not applied here.
+pub fn solve_bone(armature: ba_blend.Armature, index: u64, local: Transform, parent_pose: Option<math.Mat4>) -> Result<math.Mat4, ba_core.Error> {
+    let bone_opt = armature.bones.get_view(index)
+    let bone = match bone_opt {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("bone index $index out of range (${armature.bones.len()} bones)")),
+    }
+    let chan_mat0 = local.matrix()?
+    let chan_mat: math.Mat4 = if (bone.flag & aar_BONE_CONNECTED) != 0i32 {
+        math.Mat4.from_cols(chan_mat0.x_axis, chan_mat0.y_axis, chan_mat0.z_axis, math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    } else {
+        chan_mat0
+    }
+    let parts = aar_channel_basis(armature, index, parent_pose)?
+    let rotscale_mat = parts.0
+    let loc_mat = parts.1
+    let post_scale = parts.2
+    let pose_mat = aar_apply_parent_transform(chan_mat, rotscale_mat, loc_mat, post_scale)
+    ba_core.ensure(pose_mat.is_finite(), "bone ${bone.name} pose matrix is not finite")?
+    return .Ok(pose_mat)
+}
+
+priv fn aar_channel_basis(armature: ba_blend.Armature, index: u64, parent_pose: Option<math.Mat4>) -> Result<(math.Mat4, math.Mat4, math.Vec3), ba_core.Error> {
+    let bone_opt = armature.bones.get_view(index)
+    let bone = match bone_opt {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("bone index $index out of range (${armature.bones.len()} bones)")),
+    }
+    if bone.parent is .Some(parent_index) {
+        let parent_opt = armature.bones.get_view(parent_index)
+        let parent = match parent_opt {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("bone ${bone.name} has invalid parent index $parent_index")),
+        }
+        let parent_pose_mat = match parent_pose {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("bone ${bone.name} requires a parent pose matrix")),
+        }
+        ba_core.ensure(parent_pose_mat.is_finite(), "bone ${bone.name} parent pose matrix is not finite")?
+        let offs_bone = aar_bone_offset(bone, parent)
+        let parent_arm_mat = aar_bone_rest(parent)
+        return aar_parent_transform(bone, parent_arm_mat, offs_bone, parent_pose_mat)
+    }
+    let rest = aar_bone_rest(bone)
+    return .Ok(aar_root_transform(bone, rest))
+}
+
+/// Local location and orientation have distinct parent spaces. Aligned
+/// inheritance also applies a diagonal scale on the right of the rotation.
+pub fn convert_local(armature: ba_blend.Armature, index: u64, pose: [math.Mat4], m: math.Mat4, to_local: bool) -> Result<math.Mat4, ba_core.Error> {
+    let bone_opt = armature.bones.get_view(index)
+    let bone = match bone_opt {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("bone index $index out of range (${armature.bones.len()} bones)")),
+    }
+    let parent_pose_opt: Option<math.Mat4> = .None
+    if bone.parent is .Some(p) {
+        if p >= pose.len() {
+            return .Err(ba_core.err("bone ${bone.name} has invalid parent index $p"))
+        }
+        parent_pose_opt = .Some(pose[p])
+    }
+    let parts = aar_channel_basis(armature, index, parent_pose_opt)?
+    let rot = parts.0
+    let loc = parts.1
+    let scale = parts.2
+    if to_local {
+        let abs_scale = scale.abs()
+        let min_scale = std.f32.min(std.f32.min(abs_scale.x, abs_scale.y), abs_scale.z)
+        ba_core.ensure(std.f32.abs(rot.determinant()) > 1.0e-20f32 && std.f32.abs(loc.determinant()) > 1.0e-20f32 && min_scale > 1.0e-20f32, "singular local bone space")?
+        let rot_inv = match rot.try_inverse() {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("singular local bone space")),
+        }
+        let loc_inv = match loc.try_inverse() {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("singular local bone space")),
+        }
+        let scale_recip = math.Vec3.new(1.0f32 / scale.x, 1.0f32 / scale.y, 1.0f32 / scale.z)
+        return .Ok(aar_apply_parent_transform(m, rot_inv, loc_inv, scale_recip))
+    }
+    return .Ok(aar_apply_parent_transform(m, rot, loc, scale))
+}
+
+/// Evaluate the pose hierarchy without constraints.
+///
+/// local must contain one transform per entry of armature.bones. Bones are
+/// evaluated in hierarchy order (arbitrary ordering is accepted; cycles and
+/// invalid parent links are rejected). The result is returned in world space,
+/// i.e. each armature-space pose matrix premultiplied by world (the
+/// armature object's object-to-world matrix). Pass Mat4.IDENTITY to get
+/// armature-space matrices as in PosePlan.
+pub fn solve(armature: ba_blend.Armature, local: [Transform], world: math.Mat4) -> Result<Vec<math.Mat4>, ba_core.Error> {
+    let count = armature.bones.len()
+    ba_core.ensure(local.len() == count, "pose channel count ${local.len()} does not match bone count $count")?
+    ba_core.ensure(world.is_finite(), "non-finite world matrix")?
+    let state: Vec<u8> = Vec.filled<u8>(count, 0u8)
+    let pose: Vec<math.Mat4> = Vec.filled<math.Mat4>(count, math.Mat4.IDENTITY)
+    let start: u64 = 0u64
+    while start < count {
+        if state[start] == 2u8 {
+            start += 1u64
+            continue
+        }
+        let stack: Vec<u64> = Vec.new<u64>()
+        stack.push(start)
+        while stack.len() > 0u64 {
+            let top = stack.len() - 1u64
+            let i: u64 = stack[top]
+            if state[i] == 2u8 {
+                let _popped = try {
+                    stack.pop()?
+                } catch {
+                    std.NotFound { .. } => break
+                }
+                continue
+            }
+            if state[i] == 0u8 {
+                state[i] = 1u8
+                if armature.bones[i].parent is .Some(parent) {
+                    if parent >= count {
+                        return .Err(ba_core.err("bone ${armature.bones[i].name} has invalid parent index $parent"))
+                    }
+                    let ps = state[parent]
+                    if ps == 0u8 {
+                        stack.push(parent)
+                        continue
+                    } else if ps == 1u8 {
+                        return .Err(ba_core.err("cyclic bone hierarchy involving ${armature.bones[i].name}"))
+                    }
+                }
+            }
+            let parent_pose_opt: Option<math.Mat4> = .None
+            if armature.bones[i].parent is .Some(parent) {
+                parent_pose_opt = .Some(pose[parent])
+            }
+            let local_t: Transform = local[i].clone()
+            pose[i] = solve_bone(armature, i, local_t, parent_pose_opt)?
+            state[i] = 2u8
+            let _popped = try {
+                stack.pop()?
+            } catch {
+                std.NotFound { .. } => break
+            }
+        }
+        start += 1u64
+    }
+    let i: u64 = 0u64
+    while i < pose.len() {
+        let m: math.Mat4 = pose[i]
+        let world_mat = world.mul(m)
+        pose[i] = world_mat
+        ba_core.ensure(world_mat.is_finite(), "bone ${armature.bones[i].name} world pose matrix is not finite")?
+        i += 1u64
+    }
+    return .Ok(pose)
+}

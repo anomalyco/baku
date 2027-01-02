@@ -1,0 +1,134 @@
+namespace ba_anim.action
+
+/// Key identifying one animated RNA property channel `(rna_path, array_index)`.
+@derive(Eq, Hash, Show)
+pub struct ChannelKey {
+    pub path: str
+    pub index: i32
+}
+
+pub fn ChannelKey.new(path: str, index: i32) -> ChannelKey {
+    ChannelKey { path: path.clone(), index: index }
+}
+
+pub fn ChannelKey.cmp(a: ChannelKey, b: ChannelKey) -> Ordering {
+    let c = ba_anim.str_cmp(a.path, b.path)
+    match c {
+        .Equal => {
+            if a.index < b.index {
+                .Less
+            } else if a.index > b.index {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        _ => c
+    }
+}
+
+/// One `(path, index, value)` entry yielded in deterministic sorted order.
+@derive(Eq, Show)
+pub struct ChannelEntry {
+    pub path: str
+    pub index: i32
+    pub value: f32
+}
+
+/// Evaluated channel map keyed by `(rna_path, array_index)`, matching
+/// deterministic sorted-map semantics with O(1) lookup and insertion.
+pub struct Values {
+    pub map: Map<ChannelKey, f32>
+}
+
+pub fn Values.new() -> Values {
+    Values { map: Map.new<ChannelKey, f32>() }
+}
+
+pub fn Values.len(v: Values) -> u64 {
+    v.map.len()
+}
+
+pub fn Values.is_empty(v: Values) -> bool {
+    v.map.len() == 0u64
+}
+
+pub fn Values.insert(mut v: Values, path: str, index: i32, value: f32) {
+    v.map.insert(ChannelKey { path: path.clone(), index: index }, value)
+}
+
+pub fn Values.insert_key(mut v: Values, move key: ChannelKey, value: f32) {
+    v.map.insert(move key, value)
+}
+
+pub fn Values.get(v: Values, path: str, index: i32) -> Option<f32> {
+    let k = ChannelKey { path: path.clone(), index: index }
+    v.map.lookup(k)
+}
+
+pub fn Values.get_key(v: Values, key: ChannelKey) -> Option<f32> {
+    v.map.lookup(key)
+}
+
+pub fn Values.contains(v: Values, path: str, index: i32) -> bool {
+    let k = ChannelKey { path: path.clone(), index: index }
+    v.map.contains(k)
+}
+
+pub fn Values.remove(mut v: Values, path: str, index: i32) -> Option<f32> {
+    let k = ChannelKey { path: path.clone(), index: index }
+    v.map.remove(k)
+}
+
+pub fn Values.clear(mut v: Values) {
+    v.map = Map.new<ChannelKey, f32>()
+}
+
+pub fn Values.sorted_entries(v: Values) -> Vec<ChannelEntry> {
+    let out: Vec<ChannelEntry> = Vec.with_capacity<ChannelEntry>(v.map.len())
+    v.map.for_each { k, val =>
+        out.push(ChannelEntry { path: k.path.clone(), index: k.index, value: val })
+    }
+    out.sort_by { a, b =>
+        let c = ba_anim.str_cmp(a.path, b.path)
+        match c {
+            .Equal => {
+                if a.index < b.index {
+                    .Less
+                } else if a.index > b.index {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            }
+            _ => c
+        }
+    }
+    out
+}
+
+pub fn Values.extend_from(mut v: Values, other: Values) {
+    other.map.for_each { k, val =>
+        v.map.insert(k.clone(), val)
+    }
+}
+
+pub fn Values.eq(a: Values, b: Values) -> bool {
+    if a.map.len() != b.map.len() {
+        return false
+    }
+    let ok: bool = true
+    a.map.for_each { k, val =>
+        match b.map.lookup(k) {
+            .Some(bv) => {
+                if bv != val {
+                    ok = false
+                }
+            }
+            .None => {
+                ok = false
+            }
+        }
+    }
+    ok
+}

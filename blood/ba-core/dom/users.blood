@@ -1,0 +1,426 @@
+//! Blender 5.3 compatible datablock user-count (`ID.users`) computation.
+//!
+//! Stock Blender 5.3 writes `ID.us = 0` into `.blend` files on disk and
+//! recomputes real reference counts on load (`BKE_main_id_refcount_recompute`).
+//! Computing live user counts directly from the document's references matches
+//! Blender 5.3 for both loaded `.blend` files and in-memory edits without
+//! mutating loaded file bytes.
+
+namespace ba_core.dom
+
+priv const du_ID_FLAG_FAKEUSER: i64 = 512i64
+priv const du_IDP_GROUP: i64 = 6i64
+priv const du_IDP_ID: i64 = 7i64
+priv const du_IDP_IDPARRAY: i64 = 9i64
+
+priv fn du_bump(mut counts: Map<u64, i64>, known: Set<u64>, target: u64) {
+    if target != 0u64 && known.contains(target) {
+        let cur = match counts.lookup(target) {
+            .Some(v) => v,
+            .None => 0i64,
+        }
+        counts.insert(target, cur + 1i64)
+    }
+}
+
+priv fn du_set_if_zero(mut counts: Map<u64, i64>, old: u64, value: i64) {
+    let cur = match counts.lookup(old) {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    if cur == 0i64 {
+        counts.insert(old, value)
+    }
+}
+
+priv fn du_count_material_slots(
+    file: ba_blend.Blend,
+    value: ba_blend.Value,
+    known: Set<u64>,
+    mut counts: Map<u64, i64>,
+) {
+    let count = value.int("totcol")
+    if count <= 0i64 {
+        return
+    }
+    let bytes = match value.data_bytes("mat") {
+        .Some(b) => b,
+        .None => return,
+    }
+    let header = file.header
+    let ptr_size = header.pointer_size
+    let available = bytes.len() / ptr_size
+    let count_u = count.to_u64()
+    let slots = if count_u < available { count_u } else { available }
+    let index = 0u64
+    while index < slots {
+        let at = index * ptr_size
+        if ptr_size == 4u64 {
+            if at + 4u64 > bytes.len() {
+                break
+            }
+            let ptr = match header.endian {
+                ba_blend.Endian.Little => std.bytes.load_u32_le(bytes, at).to_u64(),
+                ba_blend.Endian.Big => std.bytes.load_u32_be(bytes, at).to_u64(),
+            }
+            du_bump(mut counts, known, ptr)
+        } else {
+            if at + 8u64 > bytes.len() {
+                break
+            }
+            let ptr = match header.endian {
+                ba_blend.Endian.Little => std.bytes.load_u64_le(bytes, at),
+                ba_blend.Endian.Big => std.bytes.load_u64_be(bytes, at),
+            }
+            du_bump(mut counts, known, ptr)
+        }
+        index += 1u64
+    }
+}
+
+priv fn du_count_anim_data(
+    value: ba_blend.Value,
+    known: Set<u64>,
+    mut counts: Map<u64, i64>,
+) {
+    let adt_opt = value.follow("adt")
+    if adt_opt is .None {
+        return
+    }
+    let .Some(adt) = adt_opt else {
+        return
+    }
+    du_bump(mut counts, known, adt.ptr("action"))
+    du_bump(mut counts, known, adt.ptr("tmpact"))
+    for track in adt.list("nla_tracks") {
+        for strip in track.list("strips") {
+            du_bump(mut counts, known, strip.ptr("act"))
+        }
+    }
+}
+
+priv fn du_count_node_tree(
+    tree: ba_blend.Value,
+    known: Set<u64>,
+    mut counts: Map<u64, i64>,
+) {
+    du_count_anim_data(tree, known, mut counts)
+    for node in tree.list("nodes") {
+        du_bump(mut counts, known, node.ptr("id"))
+    }
+}
+
+priv fn du_count_collection_links(
+    collection: ba_blend.Value,
+    known: Set<u64>,
+    mut counts: Map<u64, i64>,
+) {
+    for link in collection.list("gobject") {
+        du_bump(mut counts, known, link.ptr("ob"))
+    }
+    for child in collection.list("children") {
+        du_bump(mut counts, known, child.ptr("collection"))
+    }
+}
+
+priv fn du_count_modifiers(
+    object: ba_blend.Value,
+    known: Set<u64>,
+    mut counts: Map<u64, i64>,
+) {
+    for modifier in object.list("modifiers") {
+        if modifier.field("cache_file") is .Some(_) {
+            du_bump(mut counts, known, modifier.ptr("cache_file"))
+        }
+        if modifier.field("node_group") is .Some(_) {
+            du_bump(mut counts, known, modifier.ptr("node_group"))
+        }
+        if modifier.field("texture") is .Some(_) {
+            du_bump(mut counts, known, modifier.ptr("texture"))
+        }
+        if modifier.field("mask_texture") is .Some(_) {
+            du_bump(mut counts, known, modifier.ptr("mask_texture"))
+        }
+    }
+}
+
+priv fn du_count_constraints(
+    owner: ba_blend.Value,
+    known: Set<u64>,
+    mut counts: Map<u64, i64>,
+) {
+    if owner.field("constraints") is .None {
+        return
+    }
+    for con in owner.list("constraints") {
+        let data_opt = con.follow("data")
+        if data_opt is .Some(data) {
+            if data.ty == "bActionConstraint" && data.field("act") is .Some(_) {
+                du_bump(mut counts, known, data.ptr("act"))
+            }
+        }
+    }
+}
+
+priv fn du_count_id_properties(
+    prop: ba_blend.Value,
+    known: Set<u64>,
+    mut counts: Map<u64, i64>,
+) {
+    let prop_ty = prop.int("type")
+    if prop_ty == du_IDP_ID {
+        du_bump(mut counts, known, prop.ptr("data.pointer"))
+    } else if prop_ty == du_IDP_GROUP {
+        for child in prop.list("data.group") {
+            if child.ty == "IDProperty" {
+                du_count_id_properties(child, known, mut counts)
+            }
+        }
+    } else if prop_ty == du_IDP_IDPARRAY {
+        let len_raw = prop.int("len")
+        let len = if len_raw > 0i64 { len_raw.to_u64() } else { 0u64 }
+        let arr_opt = prop.follow("data.pointer")
+        if arr_opt is .Some(arr) {
+            let i = 0u64
+            while i < len {
+                let elem_opt = arr.at(i)
+                if elem_opt is .Some(elem) {
+                    du_count_id_properties(elem, known, mut counts)
+                }
+                i += 1u64
+            }
+        }
+    }
+}
+
+/// Compute exact Blender 5.3 `ID.users` counts for every top-level datablock in `file`.
+pub fn compute_id_users(file: ba_blend.Blend) -> Map<u64, i64> {
+    let known = Set.new<u64>()
+    let id_codes = Map.new<u64, [u8; 2]>()
+    for block in file.blocks_vec() {
+        if ba_blend.bl_code_eq(block.code, 68u8, 65u8, 84u8, 65u8)
+            || block.code[2u64] != 0u8
+            || block.code[3u64] != 0u8
+            || block.old == 0u64
+        {
+            continue
+        }
+        known.insert(block.old)
+        id_codes.insert(block.old, [block.code[0u64], block.code[1u64]])
+    }
+
+    let counts = Map.with_capacity<u64, i64>(known.len())
+
+    // Objects: Object.data, object-linked material slots, modifiers, animation data.
+    // Note: in Blender 5.3, Object.parent, Scene.camera, Base.object, and
+    // modifier/constraint Object targets are non-refcounting pointers (IDWALK_CB_NOP).
+    for ob in file.ids("OB") {
+        du_bump(mut counts, known, ob.ptr("data"))
+        du_count_material_slots(file, ob, known, mut counts)
+        du_count_modifiers(ob, known, mut counts)
+        du_count_constraints(ob, known, mut counts)
+        let pose_opt = ob.follow("pose")
+        if pose_opt is .Some(pose) {
+            for pchan in pose.list("chanbase") {
+                du_count_constraints(pchan, known, mut counts)
+                let prop_opt = pchan.follow("prop")
+                if prop_opt is .Some(prop) {
+                    if prop.ty == "IDProperty" {
+                        du_count_id_properties(prop, known, mut counts)
+                    }
+                }
+            }
+        }
+        du_count_anim_data(ob, known, mut counts)
+        if ob.field("instance_collection") is .Some(_) {
+            du_bump(mut counts, known, ob.ptr("instance_collection"))
+        }
+        if ob.field("light_linking") is .Some(_) {
+            let ll_opt = ob.follow("light_linking")
+            if ll_opt is .Some(ll) {
+                du_bump(mut counts, known, ll.ptr("receiver_collection"))
+                du_bump(mut counts, known, ll.ptr("blocker_collection"))
+            }
+        }
+        for psys in ob.list("particlesystem") {
+            du_bump(mut counts, known, psys.ptr("part"))
+        }
+    }
+
+    // Data datablocks with material slots and/or animation data.
+    let data_codes = ["ME", "CU", "CV", "VO", "MB"]
+    for code in data_codes {
+        for v in file.ids(code) {
+            du_count_material_slots(file, v, known, mut counts)
+            du_count_anim_data(v, known, mut counts)
+            if v.field("key") is .Some(_) {
+                du_bump(mut counts, known, v.ptr("key"))
+            }
+            if v.field("texcomesh") is .Some(_) {
+                du_bump(mut counts, known, v.ptr("texcomesh"))
+            }
+        }
+    }
+
+    // Collections (top-level GR blocks).
+    for col in file.ids("GR") {
+        du_count_collection_links(col, known, mut counts)
+        du_count_anim_data(col, known, mut counts)
+    }
+
+    // Scenes: embedded master_collection, world, compositing node group, animation data.
+    for sc in file.ids("SC") {
+        let master_opt = sc.follow("master_collection")
+        if master_opt is .Some(master) {
+            du_count_collection_links(master, known, mut counts)
+        }
+        du_bump(mut counts, known, sc.ptr("world"))
+        if sc.field("compositing_node_group") is .Some(_) {
+            du_bump(mut counts, known, sc.ptr("compositing_node_group"))
+        }
+        let tree_opt = sc.follow("nodetree")
+        if tree_opt is .Some(tree) {
+            if tree.ty == "bNodeTree" {
+                du_count_node_tree(tree, known, mut counts)
+            }
+        }
+        for vl in sc.list("view_layers") {
+            if vl.field("mat_override") is .Some(_) {
+                du_bump(mut counts, known, vl.ptr("mat_override"))
+            }
+            if vl.field("world_override") is .Some(_) {
+                du_bump(mut counts, known, vl.ptr("world_override"))
+            }
+        }
+        du_count_anim_data(sc, known, mut counts)
+    }
+
+    // Materials, Worlds, Lights: embedded node trees and animation data.
+    let node_codes = ["MA", "WO", "LA"]
+    for code in node_codes {
+        for v in file.ids(code) {
+            let tree_opt = v.follow("nodetree")
+            if tree_opt is .Some(tree) {
+                if tree.ty == "bNodeTree" {
+                    du_count_node_tree(tree, known, mut counts)
+                }
+            }
+            du_count_anim_data(v, known, mut counts)
+        }
+    }
+
+    // Top-level NodeTrees.
+    for nt in file.ids("NT") {
+        du_count_node_tree(nt, known, mut counts)
+    }
+
+    // Cameras, Armatures, ShapeKeys, CacheFiles, Speakers, LightProbes, Lattices.
+    let other_codes = ["CA", "AR", "KE", "CF", "SP", "LP", "LT", "PA"]
+    for code in other_codes {
+        for v in file.ids(code) {
+            du_count_anim_data(v, known, mut counts)
+            if code == "CA" && v.field("bgpic") is .Some(_) {
+                for bg in v.list("bgpic") {
+                    if bg.field("ima") is .Some(_) {
+                        du_bump(mut counts, known, bg.ptr("ima"))
+                    }
+                    if bg.field("clip") is .Some(_) {
+                        du_bump(mut counts, known, bg.ptr("clip"))
+                    }
+                }
+            }
+            if code == "LT" && v.field("key") is .Some(_) {
+                du_bump(mut counts, known, v.ptr("key"))
+            }
+        }
+    }
+
+    // Textures -> Image.
+    for tex in file.ids("TE") {
+        if tex.field("ima") is .Some(_) {
+            du_bump(mut counts, known, tex.ptr("ima"))
+        }
+        du_count_anim_data(tex, known, mut counts)
+    }
+
+    // Curves / Text objects referencing Fonts.
+    for cu in file.ids("CU") {
+        let font_fields = ["vfont", "vfontb", "vfonti", "vfontbi"]
+        for field in font_fields {
+            if cu.field(field) is .Some(_) {
+                du_bump(mut counts, known, cu.ptr(field))
+            }
+        }
+    }
+
+    // Fake-user flags and Library reference counts across all ID blocks.
+    let entries = std.Map.into_entries(move id_codes)
+    for entry in entries {
+        let old = entry.0
+        let code = entry.1
+        let v_opt = file.get(old)
+        if v_opt is .None {
+            continue
+        }
+        let .Some(v) = v_opt else {
+            continue
+        }
+        let flag: i64 = 0i64
+        let lib: u64 = 0u64
+        let stored_us: i64 = 0i64
+        let is_stub: bool = false
+        let handled: bool = false
+        if v.ty == "ID" {
+            flag = v.int("flag")
+            lib = v.ptr("lib")
+            stored_us = v.int("us")
+            is_stub = true
+            handled = true
+        } else {
+            let id_opt = v.field("id")
+            if id_opt is .Some(id) {
+                if id.ty == "ID" {
+                    flag = id.int("flag")
+                    lib = id.ptr("lib")
+                    stored_us = id.int("us")
+                    is_stub = false
+                    handled = true
+                }
+            }
+        }
+        if !handled {
+            continue
+        }
+        if !is_stub {
+            let prop_fields = ["id.properties", "id.system_properties"]
+            for field in prop_fields {
+                let prop_opt = v.follow(field)
+                if prop_opt is .Some(prop) {
+                    if prop.ty == "IDProperty" {
+                        du_count_id_properties(prop, known, mut counts)
+                    }
+                }
+            }
+        }
+        if (flag & du_ID_FLAG_FAKEUSER) != 0i64 {
+            let cur = match counts.lookup(old) {
+                .Some(x) => x,
+                .None => 0i64,
+            }
+            counts.insert(old, cur + 1i64)
+        }
+        if code[0u64] == 83u8 && code[1u64] == 67u8 {
+            du_set_if_zero(mut counts, old, 1i64)
+        }
+        let is_library_code = code[0u64] == 76u8 && code[1u64] == 73u8
+        if lib != 0u64 && !is_library_code {
+            du_bump(mut counts, known, lib)
+        }
+        // Linked ID stubs (ty == "ID") may only carry their stored count.
+        if is_stub && stored_us > 0i64 {
+            du_set_if_zero(mut counts, old, stored_us)
+        }
+    }
+
+    return counts
+}

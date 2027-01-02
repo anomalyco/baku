@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// `ba-bench`: reproducible benchmarks for the pure-Blood, in-process Baku.
+//
+// By default the harness is GPU-free: it measures init without a GPU context, scene
+// build, custom properties, depsgraph, scene inspect, state digest and diff
+// walking, snapshots, and the CLI/daemon round trip. Render
+// benchmarks (Workbench, EEVEE previews/sequences, contact sheets, Cycles) are
+// behind `--gpu` because the GPU may be busy with training or another job.
+//
+// It measures a synthetic toy scene built natively on `BenchEngine` and, when one is given with
+// `--scene PATH` (or `BA_BENCH_SCENE`), any .blend of your own.
+
+pub shareable extern service BenchRootSyms {
+    fn root_run() -> u8 = "ba_bench_root_run";
+}
+
+pub fn main() -> u8 {
+    provide { BenchRootSyms } {
+        BenchRootSyms.root_run()
+    }
+}
+
+@target(os: "macos")
+@c_fn("ba_bench_root_run")
+pub fn bench_root_run_macos() -> u8 {
+    let has_gpu = provide { std.sys.SystemEnv, graphics.gpu_runtime.MetalSys } {
+        !ba_host.gpu_disabled_by_env() && graphics.gpu_runtime.is_metal_device_available()
+    }
+    if has_gpu {
+        provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_ffi.LiveAllOs, graphics.gpu_runtime.Metal, ba_ffi.LiveCmdServices, ba_supervisor.SupSyms } {
+            os_ignore_sigpipe()
+            engine_init_hooks()
+            mn_main()
+        }
+    } else {
+        provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_ffi.LiveAllOs, graphics.gpu.Gpu.Sim, ba_ffi.LiveCmdServices, ba_supervisor.SupSyms } {
+            os_ignore_sigpipe()
+            engine_init_hooks()
+            mn_main()
+        }
+    }
+}
+
+@target(os: "linux")
+@c_fn("ba_bench_root_run")
+pub fn bench_root_run_linux() -> u8 {
+    let has_gpu = provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            ba_host.vulkan_hw_available()
+        }
+    }
+    if has_gpu {
+        provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, BenchOs, BenchFfi, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, ba_ffi.LiveAllOs, ba_supervisor.SupSyms } {
+            provide { graphics.gpu_runtime.Vulkan, ba_ffi.LiveCmdServices } {
+                os_ignore_sigpipe()
+                engine_init_hooks()
+                mn_main()
+            }
+        }
+    } else {
+        provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_ffi.LiveAllOs, graphics.gpu.Gpu.Sim, ba_ffi.LiveCmdServices, ba_supervisor.SupSyms } {
+            os_ignore_sigpipe()
+            engine_init_hooks()
+            mn_main()
+        }
+    }
+}
+
+@target(os: "windows")
+@c_fn("ba_bench_root_run")
+pub fn bench_root_run_windows() -> u8 {
+    let has_gpu = provide { std.sys.SystemEnv, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            ba_host.vulkan_hw_available()
+        }
+    }
+    if has_gpu {
+        provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, BenchOs, BenchFfi, std.Unsafe, graphics.gpu_runtime.VkCalls, ba_host.VulkanHost, ba_ffi.LiveAllOs, ba_supervisor.SupSyms } {
+            provide { graphics.gpu_runtime.Vulkan, ba_ffi.LiveCmdServices } {
+                os_ignore_sigpipe()
+                engine_init_hooks()
+                mn_main()
+            }
+        }
+    } else {
+        provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, BenchOs, BenchFfi, ba_ffi.LiveAllOs, graphics.gpu.Gpu.Sim, ba_ffi.LiveCmdServices, ba_supervisor.SupSyms } {
+            os_ignore_sigpipe()
+            engine_init_hooks()
+            mn_main()
+        }
+    }
+}
+
+priv fn mn_main() -> u8 needs { std.sys.Host, std.tasks.Tasks, BenchOs, BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    let raw = std.os.args()
+    if raw.len() > 0u64 && raw[0u64] == "eval" {
+        return eval_run(raw.view_of()[1u64..])
+    }
+    let args = try { cli_parse(raw.view_of())? } catch { BenchError { message, .. } => {
+        std.sys.Stdio.eprintln("error: ${message}")
+        return 1u8
+    } }
+    if args.help {
+        let usage = cli_usage()
+        let bytes = std.bytes.of_str(usage)
+        let _ = try { std.sys.Stdio.write_out(bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        return 0u8
+    }
+
+    let capture = try { ReportWriter.capture()? } catch { BenchError { message, .. } => {
+        std.sys.Stdio.eprintln("error: cannot capture stdout: ${message}")
+        return 1u8
+    } }
+
+    if args.init_probe is .Some(gpu) {
+        let value_res: Result<std.json.Value, str> = try { .Ok(probe_init(gpu)?) } catch { BenchError { message, .. } => .Err(message) }
+        match value_res {
+            .Ok(value) => {
+                let line = j_encode(value)
+                let _ = try { capture.write_str("${line}\n")?; true } catch { BenchError { .. } => false }
+                capture.close()
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("init probe failed: ${e}")
+                capture.close()
+                return 1u8
+            }
+        }
+    }
+
+    let code = mn_run(args, mut capture)
+    capture.close()
+    code.to_u8()
+}
+
+priv fn mn_run(args: Args, mut capture: ReportWriter) -> i32 needs { std.sys.Host, std.tasks.Tasks, BenchOs, BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    let out_dir: str = match args.out_dir {
+        .Some(d) => d,
+        .None => path_join(fs_temp_dir(), "ba-bench-${os_getpid()}"),
+    }
+    let mkd = try { fs_mkdir_all(out_dir)?; true } catch { BenchError { message, .. } => {
+        std.sys.Stdio.eprintln("error: cannot create ${out_dir}: ${message}")
+        return 1i32
+    } }
+    let _ = mkd
+    let keep_outputs = args.keep || args.out_dir.is_some()
+
+    let config = std.json.object()
+    config.push("build", j_str("release"))
+    config.push("cycles", j_bool(args.cycles))
+    config.push("gpu", j_bool(args.gpu))
+    config.push("heavy", j_bool(args.heavy))
+    config.push("out_dir", j_str(out_dir))
+    config.push("probe", j_bool(!args.no_probe))
+    config.push("repeat", j_u64(args.repeat))
+    match args.scene {
+        .Some(sc) => config.push("scene", j_str(sc)),
+        .None => config.push("scene", .Null),
+    }
+
+    let report = Report.default()
+    report.blender_version = ""
+    report.gpu = .Null
+    report.config = config.finish()
+
+    report.note("The targets assume an idle host; shared CI/GPU machines may miss them. Re-run when the machine is quiet before treating a miss as a regression.")
+    report.note(load_note())
+    if args.heavy && !args.gpu {
+        report.note("--heavy only affects GPU sequences; pass --gpu to use it.")
+    }
+
+    // CPU-only transport cost: a CLI<->daemon round trip over a local socket,
+    // plus full end-to-end fresh connection + CLI process invocation against a warm daemon.
+    measure_ipc(args.repeat, mut report)
+    if !args.no_probe {
+        measure_cli_e2e(args.repeat, mut report)
+    }
+
+    if !args.no_probe {
+        probe("init", "init_no_gpu", false, 250.0f64, mut report)
+        if args.gpu {
+            probe("init", "init_gpu", true, 700.0f64, mut report)
+        } else {
+            report.add(Metric.skipped("init", "init_gpu", "GPU benchmarks disabled (default); pass --gpu when the GPU is free"))
+        }
+    }
+
+    let eng_opt: Option<BenchEngine> = try { .Some(BenchEngine.init_default(args.gpu)?) } catch { BenchError { message, .. } => {
+        if args.gpu {
+            report.note("GPU init failed (${message}); falling back to a no-GPU session. Render metrics are skipped.")
+            try { .Some(BenchEngine.init_default(false)?) } catch { BenchError { .. } => .None }
+        } else {
+            report.note("Engine init failed: ${message}")
+            .None
+        }
+    } }
+    let .Some(eng) = eng_opt else {
+        mn_emit(report, args, mut capture)
+        return 1i32
+    }
+
+    report.blender_version = eng.version()
+    let gpu_raw = eng.gpu_info()
+    report.gpu = mn_sort_gpu(gpu_raw)
+    let backend = j_str_at(report.gpu, "backend") ?? ""
+    let backend_l = std.text.ascii_lower_str(backend)
+    let gpu_ok = !backend_l.is_empty() && backend_l != "none"
+    report.add(Metric.boolean("init", "gpu_benchmarks", args.gpu))
+    if args.gpu {
+        report.add(Metric.boolean("init", "gpu_backend_active", gpu_ok))
+    } else {
+        report.note("GPU-free mode: no GPU context is created and no render benchmarks run. Pass --gpu when the GPU is free.")
+    }
+
+    if !args.scene_only {
+        measure_toy(mut eng, out_dir, args.repeat, args.gpu, mut report)
+    }
+
+    if !args.toy_only {
+        let scene = resolve_scene(args)
+        match scene {
+            .Some(sc) => {
+                if fs_is_file(sc) {
+                    measure_scene(mut eng, sc, out_dir, args.repeat, args.gpu, args.heavy, mut report)
+                } else {
+                    report.note("scene not found: ${sc}")
+                    mn_emit(report, args, mut capture)
+                    eng.close()
+                    return 1i32
+                }
+            }
+            .None => {
+                report.add(Metric.skipped("scene", "open_scene", "no scene given; pass --scene PATH or set BA_BENCH_SCENE"))
+                report.note("The external-scene section was skipped. Pass --scene PATH (any .blend) to measure open, inspect, digest, snapshots and renders on a scene of your own.")
+            }
+        }
+    }
+
+    if args.cycles && args.gpu {
+        measure_cycles(mut eng, out_dir, mut report)
+    } else if args.cycles {
+        report.add(Metric.skipped("cycles", "optix_render", "--cycles also needs --gpu (default is GPU-free)"))
+    }
+
+    report.note("Full CLI process startup and pool/job numbers are covered by the RS-14/15/16 test suites.")
+
+    mn_emit(report, args, mut capture)
+
+    eng.close()
+    if keep_outputs {
+        std.sys.Stdio.eprintln("renders kept in ${out_dir}")
+    } else {
+        let removed = try { std.sys.Fs.remove_tree(out_dir)?; true } catch { std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("note: could not remove ${out_dir}: ${kind.message()}")
+            false
+        } }
+        let _ = removed
+    }
+
+    if args.strict && report.failures() > 0u64 {
+        2i32
+    } else {
+        0i32
+    }
+}
+
+priv fn mn_out(mut capture: ReportWriter, s: str) -> () needs { BenchOs } {
+    let _ = try { capture.write_str(s)?; true } catch { BenchError { .. } => false }
+}
+
+priv fn mn_emit(report: Report, args: Args, mut capture: ReportWriter) -> () needs { BenchOs } {
+    if args.json {
+        let line = j_encode_pretty(report.to_json())
+        mn_out(mut capture, "${line}\n")
+        return
+    }
+    if args.markdown {
+        mn_out(mut capture, report.markdown_table())
+        return
+    }
+
+    let gpu = gpu_summary(report.gpu)
+    let mode = if args.gpu { "gpu" } else { "gpu-free" }
+    mn_out(mut capture, "Baku benchmark (ba-bench, ${mode})\n")
+    if gpu.is_empty() {
+        mn_out(mut capture, "Blender ${report.blender_version}\n")
+    } else {
+        mn_out(mut capture, "Blender ${report.blender_version} | ${gpu}\n")
+    }
+    mn_out(mut capture, "method: medians, previews warmed\n")
+    mn_out(mut capture, "\n")
+    mn_out(mut capture, report.ascii_table())
+    let failures = report.failures()
+    let skipped = report.skipped()
+    mn_out(mut capture, "\n")
+    if failures == 0u64 {
+        mn_out(mut capture, "all measured metrics within target (${skipped} skipped)\n")
+    } else if args.strict {
+        mn_out(mut capture, "${failures} metric(s) missed target (${skipped} skipped)\n")
+    } else {
+        mn_out(mut capture, "${failures} metric(s) missed target (${skipped} skipped); pass --strict to exit non-zero\n")
+    }
+    let _ = try { capture.flush()?; true } catch { BenchError { .. } => false }
+}
+
+priv fn mn_fmt2(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 2u64)
+}
+
+priv fn load_note() -> str needs { BenchOs, std.sys.Fs } {
+    // Linux reports a load average in /proc; other platforms have no portable equivalent.
+    let load: f64 = 0.0f64
+    if std.os.linux() {
+        let raw_res: Result<str, str> = try { .Ok(fs_read_text("/proc/loadavg")?) } catch { BenchError { message, .. } => .Err(message) }
+        match raw_res {
+            .Ok(raw) => {
+                let parts = str_split_whitespace(raw)
+                if parts.len() > 0u64 {
+                    if parse_f64_opt(parts[0u64]) is .Some(v) {
+                        load = v
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let cpus_raw = os_cpu_count()
+    let cpus: u64 = if cpus_raw == 0u32 { 1u64 } else { cpus_raw.to_u64() }
+    "host load average 1m: ${mn_fmt2(load)} on ${cpus} CPUs"
+}
+
+pub fn gpu_summary(gpu: std.json.Value) -> str {
+    if gpu.is_null() {
+        return ""
+    }
+    let backend: str = j_str_at(gpu, "backend") ?? ""
+    let device: str = if gpu.get_view("device") is .Some(dv) {
+        match dv.as_str() {
+            .Some(s) => s,
+            .None => "",
+        }
+    } else if gpu.get_view("renderer") is .Some(rv) {
+        match rv.as_str() {
+            .Some(s) => s,
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    if !backend.is_empty() && !device.is_empty() {
+        let out = "GPU: "
+        out.push(backend)
+        out.push(" | ")
+        out.push(device)
+        return out
+    }
+    if !backend.is_empty() {
+        let out = "GPU: "
+        out.push(backend)
+        return out
+    }
+    if !device.is_empty() {
+        let out = "GPU: "
+        out.push(device)
+        return out
+    }
+    let s = j_encode(gpu)
+    if s.len() > 120u64 {
+        let out = s[0u64..120u64].clone()
+        out.push("...")
+        return out
+    }
+    s
+}
+
+priv fn mn_sort_gpu(v: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let backend: str = j_str_at(v, "backend") ?? ""
+    o.push("backend", j_str(backend))
+    let dev: std.json.Value = match j_get(v, "device") {
+        .Some(d) => d,
+        .None => .Null,
+    }
+    o.push("device", dev)
+    let enabled: bool = j_bool_at(v, "enabled") ?? false
+    o.push("enabled", j_bool(enabled))
+    o.finish()
+}
+
+priv fn probe(scene: str, metric: str, gpu: bool, target: f64, mut report: Report) -> () needs { BenchOs } {
+    match spawn_probe(gpu) {
+        .Ok(value) => {
+            let init_ms: f64 = j_f64_at(value, "init_ms") ?? 0.0f64
+            let note = "child process, NativeEngine::init_default only"
+            if j_get(value, "gpu") is .Some(g) {
+                if j_str_at(g, "backend") is .Some(backend) {
+                    note.push("; backend=${backend}")
+                }
+            }
+            report.add(Metric.ms(scene, metric, round3(init_ms)).at_most(target).with_note(note))
+            if report.blender_version.is_empty() {
+                if j_str_at(value, "blender_version") is .Some(v) {
+                    report.blender_version = v.clone()
+                }
+            }
+            if report.gpu.is_null() {
+                if j_get(value, "gpu") is .Some(g) {
+                    report.gpu = g
+                }
+            }
+        }
+        .Err(e) => report.add(Metric.skipped(scene, metric, "init probe failed: ${e}")),
+    }
+}
+
+priv fn spawn_probe(gpu: bool) -> Result<std.json.Value, str> needs { BenchOs } {
+    let exe: str = try { os_self_exe()? } catch { BenchError { message, .. } => {
+        return .Err(message)
+    } }
+    let arg = if gpu { "gpu" } else { "nogpu" }
+    let spec = CmdSpec.new(exe).arg("--init-probe").arg(arg)
+    let out_res: Result<(i32, Vec<u8>, Vec<u8>), str> = try { .Ok(os_run_output(spec, .None)?) } catch { BenchError { message, .. } => .Err(message) }
+    let (code, out_b, err_b) = match out_res {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if code != 0i32 {
+        let err_s = std.text.from_utf8_lossy(err_b.view_of())
+        let tr = std.text.trim(err_s)
+        return .Err("probe exited with exit status: ${code}: ${tr}")
+    }
+    let stdout = std.text.from_utf8_lossy(out_b.view_of())
+    let lines = stdout.lines()
+    let found: Option<str> = .None
+    let i = lines.len()
+    while i > 0u64 {
+        let i2 = i - 1u64
+        let line = lines[i2]
+        let t = std.text.trim(line)
+        if t.starts_with("{") {
+            found = .Some(t.clone())
+            break
+        }
+        i = i2
+    }
+    match found {
+        .None => .Err("probe produced no JSON"),
+        .Some(t) => try { .Ok(j_parse(t)?) } catch { BenchError { message, .. } => .Err(message) },
+    }
+}
+
+/// The external scene: --scene, then BA_BENCH_SCENE.
+pub fn resolve_scene(args: Args) -> Option<str> needs { std.sys.Env } {
+    if args.scene is .Some(path) {
+        return .Some(path.clone())
+    }
+    match env_var("BA_BENCH_SCENE") {
+        .Some(path) => {
+            if !path.is_empty() {
+                .Some(path)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}

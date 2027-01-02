@@ -1,0 +1,340 @@
+// Merge-by-distance vertex welding: spatial-hash representative search on GPU
+// (WeldInsert + WeldNeighbor kernels) and CPU, then canonical remap and
+// topology rebuild. Faithful port of
+// crates/ba-geonodes-gpu/src/geonodes/weld.rs.
+
+namespace ba_geonodes_gpu
+
+priv fn wld_next_power_of_two(v: u64) -> u64 {
+    let p = 1u64
+    while p < v {
+        p = p << 1u64
+    }
+    p
+}
+
+priv fn wld_cell_i32(v: f32, distance: f32) -> i32 {
+    std.f32.to_i32_sat(std.f32.floor(v / distance))
+}
+
+priv fn wld_cpu_weld_representatives(positions: [Vec4], distance: f32) -> Vec<u32> {
+    let n = positions.len()
+    let cells: Map<DetKey3i64, Vec<u32>> = Map.new<DetKey3i64, Vec<u32>>()
+    let bi = 0u64
+    while bi < n {
+        let p = positions[bi]
+        let key = DetKey3i64.new(
+            wld_cell_i32(p.x, distance).to_i64(),
+            wld_cell_i32(p.y, distance).to_i64(),
+            wld_cell_i32(p.z, distance).to_i64()
+        )
+        cells.push_entry(key, bi.to_u32())
+        bi = bi + 1u64
+    }
+
+    let dist2 = distance * distance
+    let reps = Vec.filled(n, 0u32)
+    let i = 0u64
+    while i < n {
+        let p = positions[i]
+        let cx = wld_cell_i32(p.x, distance)
+        let cy = wld_cell_i32(p.y, distance)
+        let cz = wld_cell_i32(p.z, distance)
+        let best = i.to_u32()
+        let stop = false
+        let dz = -1i32
+        while dz <= 1i32 && !stop {
+            let dy = -1i32
+            while dy <= 1i32 && !stop {
+                let dx = -1i32
+                while dx <= 1i32 && !stop {
+                    let key = DetKey3i64.new(
+                        std.i32.wrapping_add(cx, dx).to_i64(),
+                        std.i32.wrapping_add(cy, dy).to_i64(),
+                        std.i32.wrapping_add(cz, dz).to_i64()
+                    )
+                    if cells.lookup(key) is .Some(list) {
+                        let k = 0u64
+                        while k < list.len() && !stop {
+                            let j = list[k]
+                            if j >= best {
+                                break
+                            }
+                            let q = positions[j.to_u64()]
+                            let ox = q.x - p.x
+                            let oy = q.y - p.y
+                            let oz = q.z - p.z
+                            let within_box = std.f32.abs(ox) <= distance
+                                && std.f32.abs(oy) <= distance
+                                && std.f32.abs(oz) <= distance
+                            let close = if distance > 1.0e18f32 || distance < 1.0e-18f32 {
+                                let rx = ox / distance
+                                let ry = oy / distance
+                                let rz = oz / distance
+                                rx * rx + ry * ry + rz * rz <= 1.0f32
+                            } else {
+                                ox * ox + oy * oy + oz * oz <= dist2
+                            }
+                            if within_box && close {
+                                best = j
+                                if best == 0u32 {
+                                    stop = true
+                                }
+                            }
+                            k = k + 1u64
+                        }
+                    }
+                    dx = dx + 1i32
+                }
+                dy = dy + 1i32
+            }
+            dz = dz + 1i32
+        }
+        reps[i] = best
+        i = i + 1u64
+    }
+    move reps
+}
+
+priv fn wld_merge_impl(mut e: Engine, m: Mesh, distance: f32, allow_gpu: bool) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    if !(std.f32.is_finite(distance) && distance >= 0.0f32) {
+        fail err("merge_by_distance requires a finite non-negative distance")
+    }
+    if distance == 0.0f32 {
+        return m.clone()
+    }
+
+    let n = m.positions.len()
+    if n == 0u64 {
+        return m.clone()
+    }
+    if n > std.u32.MAX.to_u64() {
+        fail err("too many vertices to weld")
+    }
+    let _ = check_size(n)?
+    if m.uvs.len() != n {
+        fail err("uv buffer length does not match vertex count")
+    }
+
+    let raw_representatives = if allow_gpu && e.is_gpu() {
+        let base_len = if n < 16u64 { 16u64 } else { n }
+        let hash_len = wld_next_power_of_two(base_len)
+        let _ = check_size(hash_len)?
+        let hash_mask = (hash_len - 1u64).to_u32()
+        let n_u32 = n.to_u32()
+        let dist_bits = std.f32.to_bits(distance)
+
+        let head = e.filled(hash_len, 0xffffffffu32)?
+        let next_buf = e.alloc(n, 1u32)?
+        let rep_buf = e.alloc(n, 1u32)?
+
+        let insert_bindings: Vec<BufBind> = Vec.with_capacity(3u64)
+        insert_bindings.push(BufBind.ro_f32(0u32, m.positions.clone()))
+        insert_bindings.push(BufBind.rw_u32_upd(0u32, head.clone()))
+        insert_bindings.push(BufBind.rw_u32(1u32, next_buf.clone()))
+        let insert_outcome: Result<(), Error> = try {
+            e.dispatch(
+                KernelId.WeldInsert,
+                n,
+                insert_bindings.view_of(),
+                [n_u32, 0u32, hash_mask, dist_bits]
+            )?
+            .Ok(())
+        } catch {
+            Error { message } => .Err(err(message))
+        }
+        match insert_outcome {
+            .Err(e2) => {
+                e.release(head)
+                e.release(next_buf)
+                e.release(rep_buf)
+                fail e2
+            },
+            .Ok => ()
+        }
+
+        let neighbor_bindings: Vec<BufBind> = Vec.with_capacity(4u64)
+        neighbor_bindings.push(BufBind.ro_f32(0u32, m.positions.clone()))
+        neighbor_bindings.push(BufBind.ro_u32(0u32, head.clone()))
+        neighbor_bindings.push(BufBind.ro_u32(1u32, next_buf.clone()))
+        neighbor_bindings.push(BufBind.rw_u32(0u32, rep_buf.clone()))
+        let neighbor_outcome: Result<(), Error> = try {
+            e.dispatch(
+                KernelId.WeldNeighbor,
+                n,
+                neighbor_bindings.view_of(),
+                [n_u32, 0u32, hash_mask, dist_bits]
+            )?
+            .Ok(())
+        } catch {
+            Error { message } => .Err(err(message))
+        }
+        match neighbor_outcome {
+            .Err(e2) => {
+                e.release(head)
+                e.release(next_buf)
+                e.release(rep_buf)
+                fail e2
+            },
+            .Ok => ()
+        }
+
+        let reps_res: Result<Vec<u32>, Error> = try {
+            .Ok(e.download_u32(rep_buf)?)
+        } catch {
+            Error { message } => .Err(err(message))
+        }
+        e.release(head)
+        e.release(next_buf)
+        e.release(rep_buf)
+        let reps = match reps_res {
+            .Ok(r) => r,
+            .Err(e2) => fail e2,
+        }
+        move reps
+    } else {
+        let positions = m.positions.cpu_vec4()?
+        wld_cpu_weld_representatives(positions.view_of(), distance)
+    }
+
+    if raw_representatives.len() != n {
+        fail err("weld representative map length mismatch")
+    }
+
+    let canonical = raw_representatives
+    let ci = 0u64
+    while ci < n {
+        let r = canonical[ci].to_u64()
+        if r >= n {
+            fail err("weld representative out of range")
+        }
+        if r < ci {
+            canonical[ci] = canonical[r]
+        } else {
+            if r != ci {
+                fail err("weld representative must not exceed vertex index")
+            }
+            canonical[ci] = ci.to_u32()
+        }
+        ci = ci + 1u64
+    }
+
+    let representative_ids: Vec<u32> = Vec.new<u32>()
+    let ri = 0u64
+    while ri < n {
+        let root = canonical[ri].to_u64()
+        if root == ri {
+            representative_ids.push(ri.to_u32())
+        }
+        ri = ri + 1u64
+    }
+    let _ = check_size(representative_ids.len())?
+
+    let new_index = Vec.filled(n, 0xffffffffu32)
+    let ni = 0u64
+    while ni < representative_ids.len() {
+        if ni >= std.u32.MAX.to_u64() {
+            fail err("welded vertex count exceeds u32")
+        }
+        let old = representative_ids[ni].to_u64()
+        new_index[old] = ni.to_u32()
+        ni = ni + 1u64
+    }
+
+    let new_positions = gather(mut e, m.positions, representative_ids.view_of())?
+    let new_uvs = gather(mut e, m.uvs, representative_ids.view_of())?
+
+    let face_count = m.topology.face_count()
+    if m.materials.len() != face_count {
+        fail err("materials buffer length does not match face count")
+    }
+    if m.smooth.len() != face_count {
+        fail err("smooth buffer length does not match face count")
+    }
+
+    let indices: Vec<u32> = Vec.new<u32>()
+    let face_offsets: Vec<u32> = Vec.with_capacity(face_count + 1u64)
+    face_offsets.push(0u32)
+    let faces: Vec<u32> = Vec.with_capacity(face_count)
+    let fi = 0u64
+    while fi < face_count {
+        let face = m.topology.face(fi)
+        let mapped: Vec<u32> = Vec.with_capacity(face.len())
+        let k = 0u64
+        while k < face.len() {
+            let vi = face[k].to_u64()
+            if vi >= n {
+                fail err("face index out of range")
+            }
+            let root = canonical[vi].to_u64()
+            if root >= n {
+                fail err("welded root out of range")
+            }
+            let nidx = new_index[root]
+            if nidx == 0xffffffffu32 {
+                fail err("missing welded vertex mapping")
+            }
+            if !mapped.contains(nidx) {
+                mapped.push(nidx)
+            }
+            k = k + 1u64
+        }
+        if mapped.len() < 3u64 {
+            fi = fi + 1u64
+            continue
+        }
+        let end = chk_add_u64(indices.len(), mapped.len(), "welded topology length overflow")?
+        if end > std.u32.MAX.to_u64() {
+            fail err("welded topology exceeds u32 index range")
+        }
+        let mi = 0u64
+        while mi < mapped.len() {
+            indices.push(mapped[mi])
+            mi = mi + 1u64
+        }
+        face_offsets.push(end.to_u32())
+        faces.push(fi.to_u32())
+        fi = fi + 1u64
+    }
+
+    let new_materials = gather(mut e, m.materials, faces.view_of())?
+    let new_smooth = gather(mut e, m.smooth, faces.view_of())?
+
+    let topology = Topology {
+        indices: move indices
+        face_offsets: move face_offsets
+    }
+    let output = Mesh.from_parts(
+        mut e,
+        move new_positions,
+        move new_uvs,
+        move topology,
+        move new_materials,
+        move new_smooth
+    )?
+    if face_count == 0u64 {
+        output.normals = gather(mut e, m.normals, representative_ids.view_of())?
+    }
+    move output
+}
+
+pub fn merge_by_distance(mut e: Engine, m: Mesh, distance: f32) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    wld_merge_impl(mut e, m, distance, true)?
+}
+
+pub fn merge_by_distance_cpu(m: Mesh, distance: f32) -> Mesh fails { Error } {
+    let outcome: Result<Mesh, Error> = provide { graphics.gpu.Gpu.Sim } {
+        let e = Engine.cpu()
+        defer { e.destroy() }
+        try {
+            let out = wld_merge_impl(mut e, m, distance, false)?
+            Result.Ok(out)
+        } catch {
+            Error { message } => .Err(err(message))
+        }
+    }
+    match outcome {
+        .Ok(out) => out
+        .Err(e2) => fail e2
+    }
+}

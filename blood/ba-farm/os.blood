@@ -111,6 +111,10 @@ pub shareable extern service FarmOs {
     fn is_pipe_fd(fd: i32) -> i32 = "ba_fos_is_pipe_fd";
     fn is_tty_fd(fd: i32) -> i32 = "ba_fos_is_tty_fd";
     fn hostname(mut out: [u8], mut out_len: u64) -> i32 = "ba_fos_hostname";
+    fn current_exe(mut out: [u8], mut out_len: u64) -> i32 = "ba_fos_current_exe";
+    fn current_dir(mut out: [u8], mut out_len: u64) -> i32 = "ba_fos_current_dir";
+    fn canonicalize(path: [u8], mut out: [u8], mut out_len: u64) -> i32 = "ba_fos_canonicalize";
+    fn fd_path(fd: i32, mut out: [u8], mut out_len: u64) -> i32 = "ba_fos_fd_path";
 
     fn unix_listen(path: [u8], mode: u32, backlog: i32, unlink_first: i32) -> i32 = "ba_fos_unix_listen";
     fn unix_accept(listen_fd: i32, timeout_ms: i32) -> i32 = "ba_fos_unix_accept";
@@ -324,6 +328,165 @@ pub fn fos_hostname() -> str needs { FarmOs } fails { FosError } {
         return std.text.from_utf8_lossy(buf[0u64..n])
     }
     ""
+}
+
+pub fn fos_current_exe() -> str needs { FarmOs } fails { FosError } {
+    let cap: u64 = 256u64
+    loop {
+        let buf = Vec.filled(cap, 0u8)
+        let n: u64 = 0u64
+        let rc = FarmOs.current_exe(mut buf, mut n)
+        if rc == -4i32 {
+            if n <= cap {
+                cap = cap * 2u64
+            } else {
+                cap = n
+            }
+            continue
+        }
+        if rc != 0i32 {
+            let err = FosError.from_rc("read current executable path", rc)
+            fail err
+        }
+        return std.text.from_utf8_lossy(buf[0u64..n])
+    }
+    ""
+}
+
+pub fn fos_current_dir() -> str needs { FarmOs } fails { FosError } {
+    let cap: u64 = 256u64
+    loop {
+        let buf = Vec.filled(cap, 0u8)
+        let n: u64 = 0u64
+        let rc = FarmOs.current_dir(mut buf, mut n)
+        if rc == -4i32 {
+            if n <= cap {
+                cap = cap * 2u64
+            } else {
+                cap = n
+            }
+            continue
+        }
+        if rc != 0i32 {
+            let err = FosError.from_rc("read current directory", rc)
+            fail err
+        }
+        return std.text.from_utf8_lossy(buf[0u64..n])
+    }
+    ""
+}
+
+pub fn fos_canonicalize(path: str) -> str needs { FarmOs } fails { FosError } {
+    let raw = std.bytes.of_str(path)
+    let cap: u64 = 256u64
+    loop {
+        let buf = Vec.filled(cap, 0u8)
+        let n: u64 = 0u64
+        let rc = FarmOs.canonicalize(raw, mut buf, mut n)
+        if rc == -4i32 {
+            if n <= cap {
+                cap = cap * 2u64
+            } else {
+                cap = n
+            }
+            continue
+        }
+        if rc != 0i32 {
+            let err = FosError.from_rc("canonicalize path", rc)
+            fail err
+        }
+        return std.text.from_utf8_lossy(buf[0u64..n])
+    }
+    ""
+}
+
+pub fn fos_fd_path(fd: i32) -> str needs { FarmOs } fails { FosError } {
+    let cap: u64 = 256u64
+    loop {
+        let buf = Vec.filled(cap, 0u8)
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_path(fd, mut buf, mut n)
+        if rc == -4i32 {
+            if n <= cap {
+                cap = cap * 2u64
+            } else {
+                cap = n
+            }
+            continue
+        }
+        if rc != 0i32 {
+            let err = FosError.from_rc("resolve descriptor path", rc)
+            fail err
+        }
+        return std.text.from_utf8_lossy(buf[0u64..n])
+    }
+    ""
+}
+
+pub struct FosVerifiedFile {
+    pub path: str,
+    pub bytes: Vec<u8>,
+}
+
+/// Open a regular file without following a leaf symlink/reparse point, stat it,
+/// and return `(fd, actual_kernel_path, size)`. Caller must close `fd` with `FarmOs.fd_close`.
+pub fn fos_open_verified_fd(path: str, max_bytes: u64) -> (i32, str, u64) needs { FarmOs } fails { FosError } {
+    let pb = std.bytes.of_str(path)
+    let fd = FarmOs.open_nofollow(pb, FOS_OPEN_RDONLY | FOS_OPEN_NONBLOCK, 0u32)
+    if fd < 0i32 {
+        fail FosError.from_rc("open file without following symlinks", fd)
+    }
+    let raw = Vec.filled(48u64, 0u8)
+    let src = FarmOs.fstat(fd, mut raw)
+    if src != 0i32 {
+        let _ = FarmOs.fd_close(fd)
+        fail FosError.from_rc("stat opened file", src)
+    }
+    let st = FosStat.from_bytes(raw)
+    if st.kind != 1u32 {
+        let _ = FarmOs.fd_close(fd)
+        fail FosError { code: -6i32, errno: 0i32, msg: "${path}: expected a regular file, found kind ${st.kind}" }
+    }
+    if st.size > max_bytes {
+        let _ = FarmOs.fd_close(fd)
+        fail FosError { code: -8i32, errno: 0i32, msg: "${path}: file size ${st.size} exceeds the ${max_bytes} byte limit" }
+    }
+    let actual_res: Result<str, FosError> = try fos_fd_path(fd)
+    match actual_res {
+        .Ok(actual_path) => (fd, actual_path, st.size),
+        .Err(e) => {
+            let _ = FarmOs.fd_close(fd)
+            fail e
+        },
+    }
+}
+
+/// Read up to `max_bytes` from an already-opened regular-file descriptor. Does not close `fd`.
+pub fn fos_read_opened_fd(fd: i32, path: str, size_hint: u64, max_bytes: u64) -> Vec<u8> needs { FarmOs } fails { FosError } {
+    let out = Vec.with_capacity<u8>(if size_hint > 0u64 && size_hint < 1048576u64 { size_hint } else { 4096u64 })
+    let chunk = Vec.filled(65536u64, 0u8)
+    loop {
+        let n: u64 = 0u64
+        let rc = FarmOs.fd_read(fd, mut chunk, -1i32, mut n)
+        if rc != 0i32 {
+            fail FosError.from_rc("read file", rc)
+        }
+        if n == 0u64 {
+            break
+        }
+        if n > max_bytes || out.len() > max_bytes - n {
+            fail FosError { code: -8i32, errno: 0i32, msg: "${path}: file grew beyond the ${max_bytes} byte limit" }
+        }
+        out.push_bytes(chunk[0u64..n])
+    }
+    out
+}
+
+pub fn fos_read_verified(path: str, max_bytes: u64) -> FosVerifiedFile needs { FarmOs } fails { FosError } {
+    let (fd, actual_path, size_hint) = fos_open_verified_fd(path, max_bytes)?
+    defer { let _ = FarmOs.fd_close(fd) }
+    let out = fos_read_opened_fd(fd, path, size_hint, max_bytes)?
+    FosVerifiedFile { path: actual_path, bytes: out }
 }
 
 pub fn fos_read_exact(fd: i32, mut buf: [u8], timeout_ms: i32) -> u64 needs { FarmOs } fails { FosError } {

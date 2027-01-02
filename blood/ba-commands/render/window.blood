@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.window
+
+// OpenEXR boxes are inclusive, in file coordinates. Blender saves a cropped
+// border as a *local* image. The separate gate rect uses top-left [x, y, width, height].
+
+/// Inclusive integer box [x_min, y_min, x_max, y_max].
+@derive(Copy, Eq)
+pub struct IntBox {
+    pub x_min: i32
+    pub y_min: i32
+    pub x_max: i32
+    pub y_max: i32
+}
+
+pub fn IntBox.width(bx: IntBox) -> i64 {
+    bx.x_max.to_i64() - bx.x_min.to_i64() + 1i64
+}
+
+pub fn IntBox.height(bx: IntBox) -> i64 {
+    bx.y_max.to_i64() - bx.y_min.to_i64() + 1i64
+}
+
+/// Quantize both edges independently in `f64` so `u32` dimensions above 2^24
+/// stay exact, clamping to `[0, dim]` before subtracting. Flip *after*
+/// truncation: truncating `(1-y)*height` can move a crop by one pixel.
+pub fn render_window(canvas: [u32; 2], border: [f32; 4]) -> Result<[u32; 4], ba_protocol.CommandError> {
+    let left: f32 = border[0]
+    let bottom: f32 = border[1]
+    let right: f32 = border[2]
+    let top: f32 = border[3]
+    if !(left >= 0.0f32 && left <= 1.0f32) {
+        return .Err(ba_commands.jv.err_val("invalid render border"))
+    }
+    if !(bottom >= 0.0f32 && bottom <= 1.0f32) {
+        return .Err(ba_commands.jv.err_val("invalid render border"))
+    }
+    if !(right >= 0.0f32 && right <= 1.0f32) {
+        return .Err(ba_commands.jv.err_val("invalid render border"))
+    }
+    if !(top >= 0.0f32 && top <= 1.0f32) {
+        return .Err(ba_commands.jv.err_val("invalid render border"))
+    }
+    let w: u32 = canvas[0]
+    let h: u32 = canvas[1]
+    let x0: u32 = quantize_edge(left, w)
+    let y0: u32 = quantize_edge(bottom, h)
+    let x1: u32 = quantize_edge(right, w)
+    let y1: u32 = quantize_edge(top, h)
+    if !(x0 < x1 && y0 < y1) {
+        return .Err(ba_commands.jv.err_val("empty render window"))
+    }
+    let out_x: u32 = x0
+    let out_y: u32 = h - y1
+    let out_w: u32 = x1 - x0
+    let out_h: u32 = y1 - y0
+    .Ok([out_x, out_y, out_w, out_h])
+}
+
+priv fn quantize_edge(u: f32, dim: u32) -> u32 {
+    let uf: f64 = u.to_f64()
+    let df: f64 = dim.to_f64()
+    let scaled: f64 = uf * df
+    let floored: f64 = std.f64.floor(scaled)
+    if floored <= 0.0f64 {
+        return 0u32
+    }
+    if floored >= df {
+        return dim
+    }
+    floored.to_u32()
+}
+
+/// Render border of the active scene, if `scene.render.use_border` is on.
+pub fn border(eng: ba_commands.dom.NativeEngine) -> Option<[f32; 4]> {
+    let n: u64 = eng.doc.scenes.len()
+    if n == 0u64 {
+        return .None
+    }
+    let idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if eng.doc.scenes[i].name == eng.doc.active_scene_name {
+            idx = i
+            break
+        }
+        i = i + 1u64
+    }
+    if !eng.doc.scenes[idx].render.use_border {
+        return .None
+    }
+    let min_x: f32 = eng.doc.scenes[idx].render.border_min_x
+    let min_y: f32 = eng.doc.scenes[idx].render.border_min_y
+    let max_x: f32 = eng.doc.scenes[idx].render.border_max_x
+    let max_y: f32 = eng.doc.scenes[idx].render.border_max_y
+    .Some([min_x, min_y, max_x, max_y])
+}
+
+priv fn le_u32_at(b: [u8], pos: u64) -> Option<u32> {
+    if b.len() < 4u64 {
+        return .None
+    }
+    if pos > b.len() - 4u64 {
+        return .None
+    }
+    let b0: u32 = b[pos].to_u32()
+    let b1: u32 = b[pos + 1u64].to_u32()
+    let b2: u32 = b[pos + 2u64].to_u32()
+    let b3: u32 = b[pos + 3u64].to_u32()
+    let v: u32 = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+    .Some(v)
+}
+
+priv fn u32_to_i32(v: u32) -> i32 {
+    if v <= 2147483647u32 {
+        return v.to_i32()
+    }
+    let w: i64 = v.to_i64() - 4294967296i64
+    w.to_i32()
+}
+
+priv fn le_i32_at(b: [u8], pos: u64) -> Option<i32> {
+    match le_u32_at(b, pos) {
+        .Some(v) => .Some(u32_to_i32(v)),
+        .None => .None,
+    }
+}
+
+priv fn cstr_end(b: [u8], start: u64) -> Option<u64> {
+    let i: u64 = start
+    let n: u64 = b.len()
+    while i < n {
+        if b[i] == 0u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn bytes_eq_ascii(b: [u8], start: u64, end: u64, lit: str) -> bool {
+    if end < start {
+        return false
+    }
+    let n: u64 = lit.len()
+    if end - start != n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if b[start + i] != lit.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Parse the first header of an OpenEXR file and return its `dataWindow` and
+/// `displayWindow` boxes (inclusive, in file coordinates).
+pub fn parse_exr_boxes(bytes: [u8]) -> Result<(IntBox, IntBox), str> {
+    if bytes.len() < 8u64 {
+        return .Err("truncated EXR header")
+    }
+    let magic: u32 = match le_u32_at(bytes, 0u64) {
+        .Some(v) => v,
+        .None => return .Err("truncated EXR header"),
+    }
+    if magic != 20000630u32 {
+        return .Err("not an OpenEXR file")
+    }
+    let pos: u64 = 8u64
+    let data_box: Option<IntBox> = .None
+    let disp_box: Option<IntBox> = .None
+    loop {
+        if pos >= bytes.len() {
+            return .Err("truncated EXR header")
+        }
+        let name_end: u64 = match cstr_end(bytes, pos) {
+            .Some(e) => e,
+            .None => return .Err("truncated EXR header"),
+        }
+        if name_end == pos {
+            break
+        }
+        let is_data: bool = bytes_eq_ascii(bytes, pos, name_end, "dataWindow")
+        let is_disp: bool = bytes_eq_ascii(bytes, pos, name_end, "displayWindow")
+        let t_start: u64 = name_end + 1u64
+        let type_end: u64 = match cstr_end(bytes, t_start) {
+            .Some(e) => e,
+            .None => return .Err("truncated EXR header"),
+        }
+        let type_is_box: bool = bytes_eq_ascii(bytes, t_start, type_end, "box2i")
+        let vpos: u64 = type_end + 1u64
+        let size_u: u32 = match le_u32_at(bytes, vpos) {
+            .Some(v) => v,
+            .None => return .Err("truncated EXR header"),
+        }
+        let val_pos: u64 = vpos + 4u64
+        let size: u64 = size_u.to_u64()
+        if val_pos > bytes.len() || size > bytes.len() - val_pos {
+            return .Err("truncated EXR header")
+        }
+        if (is_data || is_disp) && type_is_box && size >= 16u64 {
+            let xmin: i32 = match le_i32_at(bytes, val_pos) {
+                .Some(v) => v,
+                .None => return .Err("truncated EXR header"),
+            }
+            let ymin: i32 = match le_i32_at(bytes, val_pos + 4u64) {
+                .Some(v) => v,
+                .None => return .Err("truncated EXR header"),
+            }
+            let xmax: i32 = match le_i32_at(bytes, val_pos + 8u64) {
+                .Some(v) => v,
+                .None => return .Err("truncated EXR header"),
+            }
+            let ymax: i32 = match le_i32_at(bytes, val_pos + 12u64) {
+                .Some(v) => v,
+                .None => return .Err("truncated EXR header"),
+            }
+            let bx: IntBox = IntBox { x_min: xmin, y_min: ymin, x_max: xmax, y_max: ymax }
+            if is_data {
+                data_box = .Some(bx)
+            } else {
+                disp_box = .Some(bx)
+            }
+        }
+        pos = val_pos + size
+    }
+    match data_box {
+        .Some(d) => match disp_box {
+            .Some(dd) => .Ok((d, dd)),
+            .None => .Err("EXR header missing displayWindow"),
+        },
+        .None => .Err("EXR header missing dataWindow"),
+    }
+}
+
+pub fn receipt(
+    path: str,
+    canvas: [u32; 2],
+    border_opt: Option<[f32; 4]>,
+    crop: bool,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let raw: Vec<u8> = match ba_commands.path.read_bytes(path) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(ba_commands.jv.err_io("read EXR", path, e)),
+    }
+    let bytes = raw.view_of()
+    let boxes: (IntBox, IntBox) = match parse_exr_boxes(bytes) {
+        .Ok(pair) => pair,
+        .Err(msg) => return .Err(ba_commands.jv.err_blender(msg)),
+    }
+    let data: IntBox = boxes.0
+    let display: IntBox = boxes.1
+    let dw: i64 = data.width()
+    let dh: i64 = data.height()
+    let rect: [u32; 4] = match border_opt {
+        .Some(b) => {
+            let r: [u32; 4] = match render_window(canvas, b) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            if r[2].to_i64() != dw || r[3].to_i64() != dh {
+                return .Err(ba_commands.jv.err_blender("EXR size disagrees with the render border"))
+            }
+            if !crop {
+                if data.x_min.to_i64() != r[0].to_i64() || data.y_min.to_i64() != r[1].to_i64() {
+                    return .Err(ba_commands.jv.err_blender("EXR dataWindow origin disagrees with the uncropped render border"))
+                }
+            }
+            r
+        }
+        .None => {
+            let rx: u32 = if data.x_min < 0i32 { 0u32 } else { data.x_min.to_u32() }
+            let ry: u32 = if data.y_min < 0i32 { 0u32 } else { data.y_min.to_u32() }
+            let rw: u32 = if dw <= 0i64 {
+                0u32
+            } else if dw > 4294967295i64 {
+                4294967295u32
+            } else {
+                dw.to_u32()
+            }
+            let rh: u32 = if dh <= 0i64 {
+                0u32
+            } else if dh > 4294967295i64 {
+                4294967295u32
+            } else {
+                dh.to_u32()
+            }
+            [rx, ry, rw, rh]
+        }
+    }
+    let border_out: [f32; 4] = match border_opt {
+        .Some(b) => b,
+        .None => [0.0f32, 0.0f32, 1.0f32, 1.0f32],
+    }
+    let out: std.json.Value = ba_commands.jv.obj()
+    let dw_val: std.json.Value = ba_commands.jv.i32_list_v([data.x_min, data.y_min, data.x_max, data.y_max])
+    ba_commands.jv.set(mut out, "dataWindow", move dw_val)
+    let disp_val: std.json.Value = ba_commands.jv.i32_list_v([display.x_min, display.y_min, display.x_max, display.y_max])
+    ba_commands.jv.set(mut out, "displayWindow", move disp_val)
+    let canvas_val: std.json.Value = ba_commands.jv.u32_list_v(canvas)
+    ba_commands.jv.set(mut out, "canvas", move canvas_val)
+    let border_val: std.json.Value = ba_commands.jv.f32_list_v(border_out)
+    ba_commands.jv.set(mut out, "border", move border_val)
+    let rect_val: std.json.Value = ba_commands.jv.u32_list_v(rect)
+    ba_commands.jv.set(mut out, "render_window", move rect_val)
+    let sha_val: std.json.Value = ba_commands.jv.str_v(ba_commands.jv.sha256_hex(bytes))
+    ba_commands.jv.set(mut out, "sha256", move sha_val)
+    .Ok(out)
+}

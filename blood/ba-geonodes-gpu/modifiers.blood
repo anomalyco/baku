@@ -1,0 +1,107 @@
+// Modifier stack. Coordinate-dependent connectivity is planned before
+// uploading; the remainder executes against resident buffers.
+// Faithful port of crates/ba-geonodes-gpu/src/modifiers/mod.rs.
+
+namespace ba_geonodes_gpu
+
+pub enum Modifier {
+    Subsurf(Subsurf)
+    Mirror(Mirror)
+    Array(Array)
+    Solidify(Solidify)
+    Bevel(Bevel)
+    Displace(Displace)
+    Armature(Armature)
+}
+
+pub fn Modifier.needs_host(op: Modifier) -> bool {
+    match op {
+        .Mirror(mirror_op) => mirror_op.requires_coordinates(),
+        .Array(array_op) => array_op.requires_coordinates(),
+        _ => false,
+    }
+}
+
+pub fn Modifier.apply(op: Modifier, mut e: Engine, m: Mesh) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    match op {
+        .Subsurf(subsurf_op) => subsurf_op.apply(mut e, m)?,
+        .Mirror(mirror_op) => mirror_op.apply(mut e, m)?,
+        .Array(array_op) => array_op.apply(mut e, m)?,
+        .Solidify(solidify_op) => solidify_op.apply(mut e, m)?,
+        .Bevel(bevel_op) => bevel_op.apply(mut e, m)?,
+        .Displace(displace_op) => displace_op.apply(mut e, m)?,
+        .Armature(armature_op) => armature_op.apply(mut e, m)?,
+    }
+}
+
+pub fn Modifier.apply_cpu(op: Modifier, m: Mesh) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu = Engine.cpu()
+    let outcome: Result<Mesh, Error> = try {
+        let out = op.apply(mut cpu, m)?
+        Result.Ok(out)
+    } catch {
+        Error { message } => .Err(err(message.clone())),
+    }
+    cpu.destroy()
+    match outcome {
+        .Ok(out) => out
+        .Err(e2) => fail e2,
+    }
+}
+
+priv fn mod_split(stack: [Modifier]) -> u64 {
+    let i = stack.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if stack[i].needs_host() {
+            return i + 1u64
+        }
+    }
+    0u64
+}
+
+pub fn evaluate_stack(mut e: Engine, input: Mesh, stack: [Modifier]) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let split = mod_split(stack)
+    let mesh = input.clone()
+    if split > 0u64 {
+        let cpu = Engine.cpu()
+        let outcome: Result<Mesh, Error> = try {
+            let inner = mesh.resident(mut cpu)?
+            let i = 0u64
+            while i < split {
+                inner = stack[i].apply(mut cpu, inner)?
+                i = i + 1u64
+            }
+            Result.Ok(inner)
+        } catch {
+            Error { message } => .Err(err(message.clone())),
+        }
+        cpu.destroy()
+        mesh = match outcome {
+            .Ok(m) => m
+            .Err(e2) => fail e2,
+        }
+    }
+    mesh = mesh.resident(mut e)?
+    let j = split
+    while j < stack.len() {
+        mesh = stack[j].apply(mut e, mesh)?
+        j = j + 1u64
+    }
+    mesh
+}
+
+pub fn evaluate_stack_cpu(input: Mesh, stack: [Modifier]) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let cpu = Engine.cpu()
+    let outcome: Result<Mesh, Error> = try {
+        let out = evaluate_stack(mut cpu, input, stack)?
+        Result.Ok(out)
+    } catch {
+        Error { message } => .Err(err(message.clone())),
+    }
+    cpu.destroy()
+    match outcome {
+        .Ok(out) => out
+        .Err(e2) => fail e2,
+    }
+}

@@ -8,6 +8,7 @@
 #   tear/run-blackbox.sh --bin-dir /path/to/bin
 #   BA_TEAR_BIN_DIR=/path/to/bin tear/run-blackbox.sh
 #   tear/run-blackbox.sh --bin-dir /path/to/bin --cloud-bin-dir /path/to/cloud-bin
+#   tear/run-blackbox.sh --p2p-relay-bin /path/to/p2p-relay [--require-p2p-relay]
 #   tear/run-blackbox.sh --track t04_snapshots_mvcc
 #   tear/run-blackbox.sh --pbt-only | --mbt-only
 #   tear/run-blackbox.sh --plant-bug-check
@@ -27,12 +28,14 @@ export CARGO_NET_GIT_FETCH_WITH_CLI=true
 manifest="$repo_root/tear/blackbox/Cargo.toml"
 bin_dir="${BA_TEAR_BIN_DIR:-}"
 cloud_bin_dir="${BA_TEAR_CLOUD_BIN_DIR:-}"
+p2p_relay_bin="${BA_TEAR_P2P_RELAY:-${BAKU_P2P_RELAY_BIN:-}}"
 gpu=0
 run_pbt=1
 run_mbt=1
 plant_bug_check=0
 require_cloud_mock=0
 build_cloud_mock=0
+require_p2p_relay=0
 threads="${BA_TEAR_THREADS:-4}"
 mbt_runs="${BA_TEAR_MBT_RUNS:-6}"
 mbt_time="${BA_TEAR_MBT_TIME:-15m}"
@@ -42,7 +45,7 @@ tear_args=()
 pbt_filter=()
 
 usage() {
-  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
   exit 0
 }
 
@@ -52,6 +55,9 @@ while [[ $# -gt 0 ]]; do
     --bin-dir=*) bin_dir="${1#*=}"; shift ;;
     --cloud-bin-dir) cloud_bin_dir="$2"; shift 2 ;;
     --cloud-bin-dir=*) cloud_bin_dir="${1#*=}"; shift ;;
+    --p2p-relay-bin) p2p_relay_bin="$2"; shift 2 ;;
+    --p2p-relay-bin=*) p2p_relay_bin="${1#*=}"; shift ;;
+    --require-p2p-relay) require_p2p_relay=1; shift ;;
     --gpu) gpu=1; shift ;;
     --pbt-only) run_pbt=1; run_mbt=0; shift ;;
     --mbt-only) run_pbt=0; run_mbt=1; shift ;;
@@ -106,10 +112,38 @@ if [[ -f "$repo_root/tear/blackbox/Cargo.lock" ]]; then
   fi
 fi
 
+# Resolve the optional real `p2p-relay` binary used by the relay/backpressure tests
+# before any host build so validation failures exit immediately.
+p2p_relay_configured=0
+if [[ -n "$p2p_relay_bin" ]]; then
+  p2p_relay_configured=1
+elif command -v p2p-relay >/dev/null 2>&1; then
+  p2p_relay_bin="$(command -v p2p-relay)"
+fi
+if [[ -n "$p2p_relay_bin" ]]; then
+  if [[ ! -x "$p2p_relay_bin" ]]; then
+    echo "run-blackbox.sh: p2p-relay binary is not executable: $p2p_relay_bin" >&2
+    if [[ "$require_p2p_relay" -eq 1 || "$p2p_relay_configured" -eq 1 ]]; then
+      exit 2
+    fi
+    p2p_relay_bin=""
+  else
+    p2p_relay_bin="$(cd "$(dirname "$p2p_relay_bin")" && pwd)/$(basename "$p2p_relay_bin")"
+    export BA_TEAR_P2P_RELAY="$p2p_relay_bin"
+  fi
+fi
+if [[ "$require_p2p_relay" -eq 1 ]]; then
+  if [[ -z "$p2p_relay_bin" || ! -x "$p2p_relay_bin" ]]; then
+    echo "run-blackbox.sh: --require-p2p-relay set, but no executable p2p-relay found (pass --p2p-relay-bin or set BA_TEAR_P2P_RELAY)" >&2
+    exit 2
+  fi
+  export BA_TEAR_REQUIRE_P2P_RELAY=1
+fi
+
 # Resolve the pinned Blood compiler before building so the pure-Blood host build
 # and the black-box tests share the exact same compiler.
 pinned_blood_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo_root/tools/blood-toolchain.toml" 2>/dev/null | head -n 1)"
-pinned_blood_ver="${pinned_blood_ver:-0.0.28}"
+pinned_blood_ver="${pinned_blood_ver:-0.0.30}"
 if [[ -z "${BA_TEAR_BLOOD_BIN:-}" ]]; then
   if [[ -n "${BLOOD:-}" ]]; then
     export BA_TEAR_BLOOD_BIN="$BLOOD"
@@ -128,13 +162,13 @@ if [[ -z "$bin_dir" ]]; then
   [[ -n "${BA_TEAR_BLOOD_BIN:-}" ]] && blood_flag=(--blood "$BA_TEAR_BLOOD_BIN")
   host_out="$engine_target_dir/blood-host"
   echo "[blackbox] no --bin-dir given; building pure-Blood ba and ba-daemon into $host_out..." >&2
-  CARGO_TARGET_DIR="$engine_target_dir" CARGO_LOCKED=true \
+  CARGO_TARGET_DIR="$engine_target_dir" BLOOD_FROZEN=1 \
     "$repo_root/tools/build-blood-host.sh" --out "$host_out" ${blood_flag[@]+"${blood_flag[@]}"}
   bin_dir="$host_out/bin"
   if [[ "$build_cloud_mock" -eq 1 && -z "$cloud_bin_dir" ]]; then
     cloud_out="$engine_target_dir/blood-host-cloud"
     echo "[blackbox] --with-cloud-mock: building pure-Blood cloud-mock host into $cloud_out..." >&2
-    CARGO_TARGET_DIR="$engine_target_dir" CARGO_LOCKED=true \
+    CARGO_TARGET_DIR="$engine_target_dir" BLOOD_FROZEN=1 \
       "$repo_root/tools/build-blood-host.sh" --out "$cloud_out" --cloud-mock ${blood_flag[@]+"${blood_flag[@]}"}
     cloud_bin_dir="$cloud_out/bin"
   fi
@@ -253,7 +287,7 @@ if [[ "$require_cloud_mock" -eq 1 && "$cloud_mock" -eq 0 ]]; then
 fi
 export BA_TEAR_CLOUD_MOCK="$cloud_mock"
 
-echo "[blackbox] bin_dir=$BA_TEAR_BIN_DIR gpu=$gpu cloud_mock=$cloud_mock blood=${BA_TEAR_BLOOD_BIN:-auto} sdk=${BA_TEAR_BLOOD_SDK:-auto} cycles=${BA_TEAR_CYCLES_WORKER:-none} edit=${BA_TEAR_EDIT_LIB_DIR:-none}" >&2
+echo "[blackbox] bin_dir=$BA_TEAR_BIN_DIR gpu=$gpu cloud_mock=$cloud_mock p2p_relay=${BA_TEAR_P2P_RELAY:-none} blood=${BA_TEAR_BLOOD_BIN:-auto} sdk=${BA_TEAR_BLOOD_SDK:-auto} cycles=${BA_TEAR_CYCLES_WORKER:-none} edit=${BA_TEAR_EDIT_LIB_DIR:-none}" >&2
 
 # 3. Ensure pinned tear-cli is installed when running MBT.
 rev=$(sed -n 's/^tear-host = .*rev = "\([0-9a-f]*\)".*/\1/p' "$manifest")
@@ -420,6 +454,8 @@ if [[ "$gpu" -eq 1 && "${BA_TEAR_HOLDING_GPU_SLOT:-0}" != "1" ]]; then
   export BA_TEAR_HOLDING_GPU_SLOT=1
   reexec=("$0" --bin-dir "$bin_dir" --gpu --threads 1 --mbt-runs "$mbt_runs" --mbt-time "$mbt_time")
   [[ -n "$cloud_bin_dir" ]] && reexec+=(--cloud-bin-dir "$cloud_bin_dir")
+  [[ -n "$p2p_relay_bin" ]] && reexec+=(--p2p-relay-bin "$p2p_relay_bin")
+  [[ "$require_p2p_relay" -eq 1 ]] && reexec+=(--require-p2p-relay)
   [[ "$run_pbt" -eq 1 && "$run_mbt" -eq 0 ]] && reexec+=(--pbt-only)
   [[ "$run_pbt" -eq 0 && "$run_mbt" -eq 1 && "$plant_bug_check" -eq 0 ]] && reexec+=(--mbt-only)
   [[ "$plant_bug_check" -eq 1 ]] && reexec+=(--plant-bug-check)

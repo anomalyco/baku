@@ -1,0 +1,1150 @@
+// SPDX-License-Identifier: MIT
+// Layer-specific dielectrics for closed liquid bodies, airborne spray, and
+// persistent surface-wetting stains. Pure-Blood port of crates/ba-ffi/src/optics
+// semantics (crates/ba-ffi/src/optics.rs + ba-fluid-gpu materials/optics).
+namespace ba_ffi
+
+// ---- Liquid presets ----
+
+@derive(Copy, Eq, Show)
+pub enum LiquidPreset {
+    Water,
+    ArterialBlood,
+    ThickBlood,
+    Slime,
+    Ooze,
+    Honey,
+    Oil,
+    Milk,
+    Mercury,
+    Custom,
+}
+
+pub fn parse_liquid_preset(name: str) -> LiquidPreset fails { FfiError } {
+    let trimmed = std.text.trim(name)
+    let no_space = std.text.replace(trimmed, " ", "")
+    let no_under = std.text.replace(no_space, "_", "")
+    let no_dash = std.text.replace(no_under, "-", "")
+    let key = ascii_lower(no_dash)
+    match key {
+        "blood" | "arterialblood" => .ArterialBlood,
+        "thickblood" => .ThickBlood,
+        "water" => .Water,
+        "goo" | "ooze" => .Ooze,
+        "slime" => .Slime,
+        "honey" => .Honey,
+        "oil" => .Oil,
+        "milk" => .Milk,
+        "mercury" => .Mercury,
+        "custom" => .Custom,
+        _ => fail err_invalid("liquid preset"),
+    }
+}
+
+// ---- Beer-Lambert liquid optics preset ----
+
+pub struct BeerLambertLook {
+    pub name: str
+    pub base_color: [f32; 4]
+    pub metallic: f32
+    pub ior: f32
+    pub roughness: f32
+    pub transmission_weight: f32
+    pub coat_weight: f32
+    pub coat_roughness: f32
+    pub volume_absorption_color: [f32; 3]
+    pub volume_absorption_density: f32
+    pub volume_scatter_color: [f32; 3]
+    pub volume_scatter_density: f32
+    pub volume_anisotropy: f32
+    pub specular: f32
+    pub subsurface: f32
+    pub micro_ripple_scale: f32
+    pub micro_ripple_strength: f32
+    pub foam_strength: f32
+    pub clear_fraction: f32
+    pub clear_tint: [f32; 3]
+    pub clear_ior: Option<f32>
+    pub subsurface_radius: [f32; 3]
+    pub subsurface_scale_m: f32
+    pub subsurface_anisotropy: f32
+    pub coat_ior: f32
+    pub coat_tint: [f32; 3]
+    pub coat_ripple_scale: f32
+    pub coat_ripple_strength: f32
+    pub heterogeneity_strength: f32
+    pub heterogeneity_scale_m: f32
+    pub color_deep: [f32; 3]
+    pub color_thin: [f32; 3]
+}
+
+priv fn optics_water_look() -> BeerLambertLook {
+    BeerLambertLook {
+        name: "water",
+        base_color: [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+        metallic: 0.0f32,
+        ior: 1.333f32,
+        roughness: 0.02f32,
+        transmission_weight: 1.0f32,
+        coat_weight: 0.0f32,
+        coat_roughness: 0.02f32,
+        volume_absorption_color: [0.84f32, 0.96f32, 1.0f32],
+        volume_absorption_density: 0.35f32,
+        volume_scatter_color: [0.70f32, 0.86f32, 1.0f32],
+        volume_scatter_density: 0.02f32,
+        volume_anisotropy: 0.30f32,
+        specular: 0.50f32,
+        subsurface: 0.0f32,
+        micro_ripple_scale: 0.009f32,
+        micro_ripple_strength: 0.10f32,
+        foam_strength: 0.25f32,
+        clear_fraction: 1.0f32,
+        clear_tint: [1.0f32, 1.0f32, 1.0f32],
+        clear_ior: .None,
+        subsurface_radius: [1.0f32, 0.76f32, 0.49f32],
+        subsurface_scale_m: 0.001f32,
+        subsurface_anisotropy: 0.0f32,
+        coat_ior: 1.45f32,
+        coat_tint: [1.0f32, 1.0f32, 1.0f32],
+        coat_ripple_scale: 0.012f32,
+        coat_ripple_strength: 0.0f32,
+        heterogeneity_strength: 0.0f32,
+        heterogeneity_scale_m: 0.05f32,
+        color_deep: [0.0f32, 0.0f32, 0.0f32],
+        color_thin: [1.0f32, 1.0f32, 1.0f32],
+    }
+}
+
+priv fn optics_ooze_look() -> BeerLambertLook {
+    let l = optics_water_look()
+    l.name = "ooze"
+    l.base_color = [0.10f32, 0.20f32, 0.045f32, 1.0f32]
+    l.metallic = 0.0f32
+    l.ior = 1.420f32
+    l.roughness = 0.32f32
+    l.transmission_weight = 0.95f32
+    l.coat_weight = 0.90f32
+    l.coat_roughness = 0.22f32
+    l.volume_absorption_color = [0.30f32, 0.80f32, 0.10f32]
+    l.volume_absorption_density = 10.0f32
+    l.volume_scatter_color = [0.42f32, 0.92f32, 0.18f32]
+    l.volume_scatter_density = 2.60f32
+    l.volume_anisotropy = 0.55f32
+    l.specular = 0.58f32
+    l.clear_fraction = 0.20f32
+    l.subsurface = 0.76f32
+    l.subsurface_radius = [0.18f32, 1.0f32, 0.35f32]
+    l.subsurface_scale_m = 0.012f32
+    l.coat_ripple_strength = 0.03f32
+    l.micro_ripple_scale = 0.014f32
+    l.micro_ripple_strength = 0.018f32
+    l.foam_strength = 0.04f32
+    l
+}
+
+pub fn liquid_material_preset(preset: LiquidPreset) -> BeerLambertLook {
+    match preset {
+        .Water => optics_water_look(),
+        .ArterialBlood | .ThickBlood => {
+            let thick = preset is .ThickBlood
+            let a0 = if thick { 28.0f32 } else { 22.0f32 }
+            let a1 = if thick { 210.0f32 } else { 180.0f32 }
+            let a2 = if thick { 210.0f32 } else { 180.0f32 }
+            let density = a2
+            let l = optics_water_look()
+            l.name = if thick { "thick_blood" } else { "arterial_blood" }
+            l.base_color = [0.062f32, 0.0018f32, 0.0022f32, 1.0f32]
+            l.color_deep = [0.014f32, 0.0006f32, 0.0009f32]
+            l.color_thin = [0.230f32, 0.0070f32, 0.0060f32]
+            l.heterogeneity_strength = if thick { 0.75f32 } else { 0.55f32 }
+            l.ior = 1.38f32
+            l.roughness = if thick { 0.038f32 } else { 0.025f32 }
+            l.clear_fraction = if thick { 0.42f32 } else { 0.55f32 }
+            l.clear_tint = [1.0f32, 0.955f32, 0.94f32]
+            l.coat_weight = if thick { 0.60f32 } else { 0.55f32 }
+            l.coat_roughness = if thick { 0.018f32 } else { 0.014f32 }
+            l.coat_tint = [1.0f32, 0.94f32, 0.92f32]
+            l.coat_ripple_strength = 0.035f32
+            l.volume_absorption_color = [1.0f32 - a0 / density, 1.0f32 - a1 / density, 1.0f32 - a2 / density]
+            l.volume_absorption_density = density
+            l.volume_scatter_color = [0.94f32, 0.014f32, 0.03f32]
+            l.volume_scatter_density = 14.0f32
+            l.volume_anisotropy = 0.65f32
+            l.subsurface = if thick { 0.55f32 } else { 0.45f32 }
+            l.subsurface_radius = [1.0f32, 0.13f32, 0.07f32]
+            l.subsurface_scale_m = if thick { 0.007f32 } else { 0.009f32 }
+            l.subsurface_anisotropy = 0.75f32
+            l.micro_ripple_scale = if thick { 0.009f32 } else { 0.0065f32 }
+            l.micro_ripple_strength = if thick { 0.04f32 } else { 0.075f32 }
+            l.foam_strength = if thick { 0.04f32 } else { 0.12f32 }
+            l
+        },
+        .Ooze => optics_ooze_look(),
+        .Honey => {
+            let l = optics_water_look()
+            l.name = "honey"
+            l.base_color = [0.86f32, 0.42f32, 0.06f32, 1.0f32]
+            l.metallic = 0.0f32
+            l.ior = 1.490f32
+            l.roughness = 0.06f32
+            l.transmission_weight = 1.0f32
+            l.coat_weight = 0.35f32
+            l.coat_roughness = 0.10f32
+            l.volume_absorption_color = [1.0f32, 0.58f32, 0.10f32]
+            l.volume_absorption_density = 2.40f32
+            l.volume_scatter_color = [1.0f32, 0.72f32, 0.22f32]
+            l.volume_scatter_density = 0.30f32
+            l.volume_anisotropy = 0.22f32
+            l.specular = 0.54f32
+            l.subsurface = 0.0f32
+            l.micro_ripple_scale = 0.012f32
+            l.micro_ripple_strength = 0.015f32
+            l.foam_strength = 0.0f32
+            l
+        },
+        .Slime => {
+            let l = optics_ooze_look()
+            l.name = "slime"
+            l.ior = 1.395f32
+            l.roughness = 0.045f32
+            l.base_color = [0.028f32, 0.48f32, 0.085f32, 1.0f32]
+            l.transmission_weight = 1.0f32
+            l.volume_absorption_color = [0.34f32, 0.93f32, 0.19f32]
+            l.volume_absorption_density = 28.0f32
+            l.volume_scatter_density = 1.9f32
+            l.coat_roughness = 0.022f32
+            l.micro_ripple_strength = 0.034f32
+            l.subsurface = 0.95f32
+            l.subsurface_scale_m = 0.022f32
+            l
+        },
+        .Oil => {
+            let l = optics_water_look()
+            l.name = "oil"
+            l.ior = 1.465f32
+            l.roughness = 0.016f32
+            l.coat_weight = 0.36f32
+            l.coat_roughness = 0.014f32
+            l.volume_absorption_color = [0.97f32, 0.71f32, 0.14f32]
+            l.volume_absorption_density = 8.6f32
+            l.volume_scatter_density = 0.01f32
+            l.micro_ripple_strength = 0.042f32
+            l.foam_strength = 0.0f32
+            l
+        },
+        .Milk => {
+            let l = optics_water_look()
+            l.name = "milk"
+            l.ior = 1.345f32
+            l.roughness = 0.085f32
+            l.base_color = [1.0f32, 0.97f32, 0.90f32, 1.0f32]
+            l.transmission_weight = 0.71f32
+            l.volume_absorption_color = [0.99f32, 0.94f32, 0.72f32]
+            l.volume_absorption_density = 20.0f32
+            l.volume_scatter_color = [0.96f32, 0.98f32, 1.0f32]
+            l.volume_scatter_density = 340.0f32
+            l.volume_anisotropy = 0.52f32
+            l.clear_fraction = 0.06f32
+            l.subsurface = 1.0f32
+            l.subsurface_radius = [1.0f32, 0.88f32, 0.72f32]
+            l.subsurface_scale_m = 0.015f32
+            l.coat_weight = 0.25f32
+            l.micro_ripple_strength = 0.055f32
+            l.foam_strength = 0.32f32
+            l
+        },
+        .Mercury => {
+            let l = optics_water_look()
+            l.name = "mercury"
+            l.base_color = [0.78f32, 0.79f32, 0.81f32, 1.0f32]
+            l.metallic = 1.0f32
+            l.roughness = 0.036f32
+            l.transmission_weight = 0.0f32
+            l.volume_absorption_density = 0.0f32
+            l.volume_scatter_density = 0.0f32
+            l.foam_strength = 0.0f32
+            l
+        },
+        .Custom => {
+            let l = optics_water_look()
+            l.name = "custom"
+            l
+        },
+    }
+}
+
+priv fn optics_check_color(what: str, color: [f32; 3]) fails { FfiError } {
+    check_within("$what[0]", color[0], 0.0f32, 1.0f32)?
+    check_within("$what[1]", color[1], 0.0f32, 1.0f32)?
+    check_within("$what[2]", color[2], 0.0f32, 1.0f32)?
+}
+
+pub fn BeerLambertLook.validate(l: BeerLambertLook) fails { FfiError } {
+    if std.text.trim(l.name).is_empty() {
+        fail err_invalid("material.name must not be empty")
+    }
+    if l.name.len() > 128u64 {
+        fail err_invalid("material.name must be <= 128 bytes (got ${l.name.len()})")
+    }
+    match l.clear_ior {
+        .Some(ior) => check_within("optics.clear_ior", ior, 1.0f32, 2.5f32)?,
+        .None => {},
+    }
+    check_within("optics.coat_ior", l.coat_ior, 1.0f32, 2.5f32)?
+    check_within("optics.subsurface_anisotropy", l.subsurface_anisotropy, -1.0f32, 1.0f32)?
+    check_within("optics.clear_fraction", l.clear_fraction, 0.0f32, 1.0f32)?
+    check_within("optics.coat_ripple_strength", l.coat_ripple_strength, 0.0f32, 1.0f32)?
+    check_within("optics.heterogeneity_strength", l.heterogeneity_strength, 0.0f32, 1.0f32)?
+    check_within("optics.coat_ripple_scale", l.coat_ripple_scale, 1e-6f32, 100.0f32)?
+    check_within("optics.subsurface_scale_m", l.subsurface_scale_m, 1e-6f32, 100.0f32)?
+    check_within("optics.heterogeneity_scale_m", l.heterogeneity_scale_m, 1e-6f32, 100.0f32)?
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        check_within("optics.subsurface_radius", l.subsurface_radius[axis], 0.0f32, 100.0f32)?
+        axis += 1u64
+    }
+    optics_check_color("optics.clear_tint", l.clear_tint)?
+    optics_check_color("optics.coat_tint", l.coat_tint)?
+    optics_check_color("optics.color_deep", l.color_deep)?
+    optics_check_color("optics.color_thin", l.color_thin)?
+    check_within("optics.specular", l.specular, 0.0f32, 1.0f32)?
+    check_within("optics.subsurface", l.subsurface, 0.0f32, 1.0f32)?
+    check_within("optics.micro_ripple_scale", l.micro_ripple_scale, 0.00001f32, 10.0f32)?
+    check_within("optics.micro_ripple_strength", l.micro_ripple_strength, 0.0f32, 1.0f32)?
+    check_within("optics.foam_strength", l.foam_strength, 0.0f32, 1.0f32)?
+    check_within("liquid.base_color[0]", l.base_color[0], 0.0f32, 1.0f32)?
+    check_within("liquid.base_color[1]", l.base_color[1], 0.0f32, 1.0f32)?
+    check_within("liquid.base_color[2]", l.base_color[2], 0.0f32, 1.0f32)?
+    check_within("liquid.base_color[3]", l.base_color[3], 0.0f32, 1.0f32)?
+    check_within("liquid.metallic", l.metallic, 0.0f32, 1.0f32)?
+    check_within("liquid.ior", l.ior, 1.0f32, 2.5f32)?
+    check_within("liquid.roughness", l.roughness, 0.0f32, 1.0f32)?
+    check_within("liquid.transmission_weight", l.transmission_weight, 0.0f32, 1.0f32)?
+    check_within("liquid.coat_weight", l.coat_weight, 0.0f32, 1.0f32)?
+    check_within("liquid.coat_roughness", l.coat_roughness, 0.0f32, 1.0f32)?
+    optics_check_color("liquid.volume_absorption_color", l.volume_absorption_color)?
+    optics_check_color("liquid.volume_scatter_color", l.volume_scatter_color)?
+    check_within("liquid.volume_absorption_density", l.volume_absorption_density, 0.0f32, 100000.0f32)?
+    check_within("liquid.volume_scatter_density", l.volume_scatter_density, 0.0f32, 100000.0f32)?
+    check_within("liquid.volume_anisotropy", l.volume_anisotropy, -1.0f32, 1.0f32)?
+}
+
+pub fn BeerLambertLook.f0(l: BeerLambertLook) -> f32 {
+    let n = std.f32.max(l.ior, 0.0f32)
+    let r = (n - 1.0f32) / (n + 1.0f32)
+    r * r
+}
+
+pub fn BeerLambertLook.scattering_coefficient(l: BeerLambertLook) -> [f32; 3] {
+    let density = std.f32.max(l.volume_scatter_density, 0.0f32)
+    let out = [0.0f32, 0.0f32, 0.0f32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        out[i] = density * std.f32.clamp(l.volume_scatter_color[i], 0.0f32, 1.0f32)
+        i += 1u64
+    }
+    out
+}
+
+pub fn BeerLambertLook.extinction_coefficient(l: BeerLambertLook) -> [f32; 3] {
+    let density = std.f32.max(l.volume_absorption_density, 0.0f32)
+    let out = l.scattering_coefficient()
+    let i: u64 = 0u64
+    while i < 3u64 {
+        out[i] = out[i] + density * (1.0f32 - std.f32.clamp(l.volume_absorption_color[i], 0.0f32, 1.0f32))
+        i += 1u64
+    }
+    out
+}
+
+pub fn BeerLambertLook.transmittance(l: BeerLambertLook, distance_m: f32) -> [f32; 3] {
+    let distance = std.f32.max(distance_m, 0.0f32)
+    let extinction = l.extinction_coefficient()
+    let out = [1.0f32, 1.0f32, 1.0f32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        out[i] = std.f32.clamp(std.f32.exp(-extinction[i] * distance), 0.0f32, 1.0f32)
+        i += 1u64
+    }
+    out
+}
+
+pub fn resolve_liquid_look(look: BaLiquidLook, preset: LiquidPreset) -> BeerLambertLook fails { FfiError } {
+    let l = liquid_material_preset(preset)
+    if look.custom != 0u32 {
+        l.base_color = [look.base_color[0], look.base_color[1], look.base_color[2], l.base_color[3]]
+        l.color_thin = [look.base_color[0], look.base_color[1], look.base_color[2]]
+        l.ior = look.ior
+        l.roughness = look.roughness
+        l.transmission_weight = look.transmission
+        l.clear_fraction = look.transmission
+        l.subsurface = look.sss
+        l.volume_absorption_color = [look.absorption_color[0], look.absorption_color[1], look.absorption_color[2]]
+        l.volume_absorption_density = look.absorption_density
+        l.volume_scatter_color = [look.scatter_color[0], look.scatter_color[1], look.scatter_color[2]]
+        l.volume_scatter_density = look.scatter_density
+        l.volume_anisotropy = look.anisotropy
+        l.coat_weight = look.coat
+        l.coat_roughness = look.coat_roughness
+        l.validate()?
+    }
+    l
+}
+
+// ---- Hemoglobin body optics ----
+
+pub struct BodyOptics {
+    pub base_rgb: [f32; 3]
+    pub color_deep: [f32; 3]
+    pub color_thin: [f32; 3]
+    pub ior: f32
+    pub clear_fraction: f32
+    pub coat_weight: f32
+    pub coat_roughness: f32
+    pub coat_ior: f32
+    pub sss_weight: f32
+    pub sss_radius: [f32; 3]
+    pub sss_scale_m: f32
+    pub sss_anisotropy: f32
+    pub absorption: [f32; 3]
+    pub scatter: [f32; 3]
+    pub anisotropy: f32
+}
+
+priv fn optics_is_blood_look(l: BeerLambertLook) -> bool {
+    l.name == "arterial_blood" || l.name == "thick_blood"
+}
+
+priv fn optics_body_is_default_blood(l: BeerLambertLook, preset: BeerLambertLook) -> bool {
+    l.base_color[0] == preset.base_color[0]
+        && l.base_color[1] == preset.base_color[1]
+        && l.base_color[2] == preset.base_color[2]
+        && l.base_color[3] == preset.base_color[3]
+        && l.clear_fraction == preset.clear_fraction
+        && l.subsurface == preset.subsurface
+}
+
+pub fn resolve_body_optics(l: BeerLambertLook) -> BodyOptics {
+    let blood = optics_is_blood_look(l)
+    let thick = l.name == "thick_blood"
+    let default_blood = if blood {
+        let preset = liquid_material_preset(if thick { LiquidPreset.ThickBlood } else { LiquidPreset.ArterialBlood })
+        optics_body_is_default_blood(l, preset)
+    } else {
+        false
+    }
+    let absorption = [0.0f32, 0.0f32, 0.0f32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        absorption[i] = (1.0f32 - l.volume_absorption_color[i]) * l.volume_absorption_density
+        i += 1u64
+    }
+    if default_blood {
+        if thick {
+            BodyOptics {
+                base_rgb: [0.072f32, 0.0015f32, 0.0014f32],
+                color_deep: [0.028f32, 0.0007f32, 0.0008f32],
+                color_thin: [0.185f32, 0.0042f32, 0.0036f32],
+                ior: 1.39f32,
+                clear_fraction: 0.26f32,
+                coat_weight: l.coat_weight,
+                coat_roughness: std.f32.clamp(l.coat_roughness, 0.012f32, 0.022f32),
+                coat_ior: 1.39f32,
+                sss_weight: 0.52f32,
+                sss_radius: [1.0f32, 0.05f32, 0.025f32],
+                sss_scale_m: 0.006f32,
+                sss_anisotropy: 0.58f32,
+                absorption: absorption,
+                scatter: [0.90f32 * 32.0f32, 0.009f32 * 32.0f32, 0.010f32 * 32.0f32],
+                anisotropy: 0.50f32,
+            }
+        } else {
+            BodyOptics {
+                base_rgb: [0.105f32, 0.0020f32, 0.0018f32],
+                color_deep: [0.042f32, 0.0009f32, 0.0009f32],
+                color_thin: [0.240f32, 0.0055f32, 0.0045f32],
+                ior: 1.38f32,
+                clear_fraction: 0.34f32,
+                coat_weight: l.coat_weight,
+                coat_roughness: std.f32.clamp(l.coat_roughness, 0.012f32, 0.022f32),
+                coat_ior: 1.38f32,
+                sss_weight: 0.48f32,
+                sss_radius: [1.0f32, 0.06f32, 0.03f32],
+                sss_scale_m: 0.007f32,
+                sss_anisotropy: 0.58f32,
+                absorption: absorption,
+                scatter: [0.94f32 * 28.0f32, 0.010f32 * 28.0f32, 0.012f32 * 28.0f32],
+                anisotropy: 0.50f32,
+            }
+        }
+    } else {
+        let scatter = [0.0f32, 0.0f32, 0.0f32]
+        let j: u64 = 0u64
+        while j < 3u64 {
+            scatter[j] = l.volume_scatter_color[j] * l.volume_scatter_density
+            j += 1u64
+        }
+        BodyOptics {
+            base_rgb: [l.base_color[0], l.base_color[1], l.base_color[2]],
+            color_deep: l.color_deep,
+            color_thin: l.color_thin,
+            ior: l.ior,
+            clear_fraction: l.clear_fraction,
+            coat_weight: l.coat_weight,
+            coat_roughness: if blood {
+                std.f32.clamp(l.coat_roughness, 0.012f32, 0.022f32)
+            } else {
+                l.coat_roughness
+            },
+            coat_ior: l.coat_ior,
+            sss_weight: if blood {
+                std.f32.max(l.subsurface, 0.18f32)
+            } else {
+                l.subsurface
+            },
+            sss_radius: l.subsurface_radius,
+            sss_scale_m: l.subsurface_scale_m,
+            sss_anisotropy: l.subsurface_anisotropy,
+            absorption: absorption,
+            scatter: scatter,
+            anisotropy: l.volume_anisotropy,
+        }
+    }
+}
+
+// ---- Shader graph helpers ----
+
+priv fn optics_str(s: str) -> ShaderVal {
+    ShaderVal.Str { v: s.clone() }
+}
+
+priv fn optics_f32(v: f32) -> ShaderVal {
+    ShaderVal.F32 { v: v }
+}
+
+priv fn optics_i32(v: i32) -> ShaderVal {
+    ShaderVal.I32 { v: v }
+}
+
+priv fn optics_bool(v: bool) -> ShaderVal {
+    ShaderVal.Bool { v: v }
+}
+
+priv fn optics_vec3(v: [f32; 3]) -> ShaderVal {
+    ShaderVal.Vec3 { v: v }
+}
+
+priv fn optics_default_params(ty: str) -> Map<str, ShaderVal> {
+    let p = Map.new<str, ShaderVal>()
+    match ty {
+        "principled_bsdf" => {
+            p.insert("base_color", optics_vec3([0.8f32, 0.8f32, 0.8f32]))
+            p.insert("metallic", optics_f32(0.0f32))
+            p.insert("roughness", optics_f32(0.5f32))
+            p.insert("ior", optics_f32(1.5f32))
+            p.insert("alpha", optics_f32(1.0f32))
+            p.insert("emission_color", optics_vec3([1.0f32, 1.0f32, 1.0f32]))
+            p.insert("emission_strength", optics_f32(0.0f32))
+            p.insert("transmission", optics_f32(0.0f32))
+            p.insert("coat", optics_f32(0.0f32))
+        },
+        "principled_volume" => {
+            p.insert("color", optics_vec3([0.5f32, 0.5f32, 0.5f32]))
+            p.insert("density", optics_f32(1.0f32))
+            p.insert("anisotropy", optics_f32(0.0f32))
+            p.insert("absorption_color", optics_vec3([0.0f32, 0.0f32, 0.0f32]))
+            p.insert("emission_strength", optics_f32(0.0f32))
+            p.insert("emission_color", optics_vec3([1.0f32, 1.0f32, 1.0f32]))
+            p.insert("blackbody_intensity", optics_f32(0.0f32))
+            p.insert("blackbody_tint", optics_vec3([1.0f32, 1.0f32, 1.0f32]))
+            p.insert("temperature", optics_f32(1000.0f32))
+        },
+        "noise_texture" => {
+            p.insert("detail", optics_f32(2.0f32))
+            p.insert("scale", optics_f32(5.0f32))
+            p.insert("roughness", optics_f32(0.5f32))
+            p.insert("dimensions", optics_str("3D"))
+        },
+        "bump" => {
+            p.insert("height", optics_f32(0.0f32))
+            p.insert("strength", optics_f32(1.0f32))
+            p.insert("distance", optics_f32(0.1f32))
+        },
+        "map_range" => {
+            p.insert("from_min", optics_f32(0.0f32))
+            p.insert("from_max", optics_f32(1.0f32))
+            p.insert("to_min", optics_f32(0.0f32))
+            p.insert("to_max", optics_f32(1.0f32))
+            p.insert("clamp", optics_bool(true))
+        },
+        "rgb_ramp" => {
+            p.insert("fac", optics_f32(0.5f32))
+            p.insert("interpolate", optics_bool(true))
+        },
+        "math" => {
+            p.insert("math_type", optics_str("add"))
+        },
+        _ => {},
+    }
+    p
+}
+
+priv fn optics_add_node(mut g: MaterialGraph, ty: str) -> u32 {
+    let id = g.next_node_id
+    g.next_node_id += 1u32
+    g.nodes.push(ShaderNode {
+        id: id,
+        node_type: ty.clone(),
+        label: "",
+        params: optics_default_params(ty),
+    })
+    id
+}
+
+priv fn optics_node_index(g: MaterialGraph, id: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < g.nodes.len() {
+        if g.nodes[i].id == id {
+            return i
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn optics_drop_link(mut g: MaterialGraph, dst: u32, inlet: str) {
+    let next = Vec.with_capacity<ShaderLink>(g.links.len())
+    let i: u64 = 0u64
+    while i < g.links.len() {
+        let keep = !(g.links[i].dst_node == dst && g.links[i].dst_input == inlet)
+        if keep {
+            next.push(g.links[i].clone())
+        }
+        i += 1u64
+    }
+    g.links = next
+}
+
+priv fn optics_set(mut g: MaterialGraph, id: u32, key: str, value: ShaderVal) {
+    let idx = optics_node_index(g, id)
+    optics_drop_link(mut g, id, key)
+    g.nodes[idx].params.insert(key.clone(), value.clone())
+}
+
+priv fn optics_link(mut g: MaterialGraph, src: u32, output: str, dst: u32, input: str) {
+    if dst == 0u32 {
+        match input {
+            "surface" => g.surface_out = Option<(u32, str)>.Some((src, output.clone())),
+            "volume" => g.volume_out = Option<(u32, str)>.Some((src, output.clone())),
+            "displacement" => g.displacement_out = Option<(u32, str)>.Some((src, output.clone())),
+            _ => {},
+        }
+        return
+    }
+    let idx = optics_node_index(g, dst)
+    let _ = g.nodes[idx].params.remove(input.clone())
+    optics_drop_link(mut g, dst, input)
+    g.links.push(ShaderLink {
+        src_node: src,
+        src_output: output.clone(),
+        dst_node: dst,
+        dst_input: input.clone(),
+    })
+}
+
+priv fn optics_principled_graph(color: [f32; 3]) -> MaterialGraph {
+    let params = optics_default_params("principled_bsdf")
+    params.insert("base_color", optics_vec3(color))
+    let nodes = Vec.with_capacity<ShaderNode>(1u64)
+    nodes.push(ShaderNode {
+        id: 1u32,
+        node_type: "principled_bsdf",
+        label: "",
+        params: params,
+    })
+    MaterialGraph {
+        next_node_id: 2u32,
+        nodes: nodes,
+        links: Vec.new<ShaderLink>(),
+        surface_out: Option<(u32, str)>.Some((1u32, "BSDF")),
+        volume_out: Option<(u32, str)>.None,
+        displacement_out: Option<(u32, str)>.None,
+    }
+}
+
+priv fn optics_gate_sss(mut g: MaterialGraph, weight: f32) {
+    if weight <= 0.0f32 {
+        optics_set(mut g, 1u32, "subsurface_weight", optics_f32(0.0f32))
+        return
+    }
+    let lp = optics_add_node(mut g, "light_path")
+    let mul = optics_add_node(mut g, "math")
+    optics_set(mut g, mul, "math_type", optics_str("multiply"))
+    optics_set(mut g, mul, "value2", optics_f32(weight))
+    optics_link(mut g, lp, "is_camera_ray", mul, "value1")
+    optics_link(mut g, mul, "value", 1u32, "subsurface_weight")
+}
+
+priv fn optics_add_medium(mut g: MaterialGraph, absorption: [f32; 3], scatter: [f32; 3], anisotropy: f32) {
+    let density = std.f32.max(
+        scatter[0] + absorption[0],
+        std.f32.max(scatter[1] + absorption[1], scatter[2] + absorption[2]),
+    )
+    if density == 0.0f32 {
+        return
+    }
+    let color = [scatter[0] / density, scatter[1] / density, scatter[2] / density]
+    let tint = [1.0f32, 1.0f32, 1.0f32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let rest = density - scatter[i]
+        if rest > 0.0f32 {
+            let a = std.f32.min(absorption[i] / rest, 1.0f32)
+            tint[i] = (1.0f32 - a) * (1.0f32 - a)
+        } else {
+            tint[i] = 1.0f32
+        }
+        i += 1u64
+    }
+    let vol = optics_add_node(mut g, "principled_volume")
+    optics_set(mut g, vol, "color", optics_vec3(color))
+    optics_set(mut g, vol, "density", optics_f32(density))
+    optics_set(mut g, vol, "anisotropy", optics_f32(anisotropy))
+    optics_set(mut g, vol, "absorption_color", optics_vec3(tint))
+    let root = g.next_node_id
+    g.next_node_id += 1u32
+    g.nodes.push(ShaderNode {
+        id: root,
+        node_type: "add_closure",
+        label: "",
+        params: Map.new<str, ShaderVal>(),
+    })
+    let prev = g.surface_out.clone()
+    match prev {
+        .Some(slot) => {
+            let src = slot.0
+            let out = slot.1
+            g.links.push(ShaderLink {
+                src_node: src,
+                src_output: out,
+                dst_node: root,
+                dst_input: "closure1",
+            })
+        },
+        .None => {},
+    }
+    g.links.push(ShaderLink {
+        src_node: vol,
+        src_output: "volume",
+        dst_node: root,
+        dst_input: "closure2",
+    })
+    g.surface_out = Option<(u32, str)>.Some((root, "closure"))
+}
+
+// ---- Closed liquid body graph ----
+
+pub fn build_liquid_body_graph(l: BeerLambertLook) -> (MaterialGraph, OpticsMatMeta) {
+    let bo = resolve_body_optics(l)
+    let turbid = bo.clear_fraction < 1.0f32
+    let g = optics_principled_graph(bo.base_rgb)
+    optics_set(mut g, 1u32, "metallic", optics_f32(l.metallic))
+    optics_set(mut g, 1u32, "roughness", optics_f32(l.roughness))
+    optics_set(mut g, 1u32, "ior", optics_f32(bo.ior))
+    optics_set(mut g, 1u32, "specular_ior_level", optics_f32(l.specular))
+    optics_set(mut g, 1u32, "coat", optics_f32(bo.coat_weight))
+    optics_set(mut g, 1u32, "coat_roughness", optics_f32(bo.coat_roughness))
+    optics_set(mut g, 1u32, "coat_ior", optics_f32(bo.coat_ior))
+    optics_set(mut g, 1u32, "coat_tint", optics_vec3(l.coat_tint))
+    optics_set(mut g, 1u32, "thin_wall", optics_i32(0i32))
+
+    if turbid {
+        optics_set(mut g, 1u32, "transmission", optics_f32(bo.clear_fraction))
+        optics_set(mut g, 1u32, "subsurface_method", optics_str("random_walk"))
+        optics_gate_sss(mut g, bo.sss_weight * (1.0f32 - bo.clear_fraction))
+        optics_set(mut g, 1u32, "subsurface_radius", optics_vec3(bo.sss_radius))
+        optics_set(mut g, 1u32, "subsurface_scale", optics_f32(bo.sss_scale_m))
+        optics_set(mut g, 1u32, "subsurface_anisotropy", optics_f32(bo.sss_anisotropy))
+    } else {
+        optics_set(mut g, 1u32, "transmission", optics_f32(l.transmission_weight))
+        optics_gate_sss(mut g, l.subsurface)
+        if l.subsurface > 0.0f32 {
+            optics_set(mut g, 1u32, "subsurface_method", optics_str("random_walk"))
+            optics_set(mut g, 1u32, "subsurface_radius", optics_vec3(l.subsurface_radius))
+            optics_set(mut g, 1u32, "subsurface_scale", optics_f32(l.subsurface_scale_m))
+            optics_set(mut g, 1u32, "subsurface_anisotropy", optics_f32(l.subsurface_anisotropy))
+        }
+    }
+
+    let need_coords = l.micro_ripple_strength > 0.0f32
+        || (l.coat_ripple_strength > 0.0f32 && bo.coat_weight > 0.0f32)
+        || (l.heterogeneity_strength > 0.0f32 && turbid)
+    let tc = if need_coords {
+        optics_add_node(mut g, "texture_coordinate")
+    } else {
+        0u32
+    }
+
+    if l.micro_ripple_strength > 0.0f32 && tc != 0u32 {
+        let inv_scale = 1.0f32 / std.f32.max(l.micro_ripple_scale, 0.00001f32)
+        let n1 = optics_add_node(mut g, "noise_texture")
+        optics_set(mut g, n1, "scale", optics_f32(inv_scale))
+        optics_set(mut g, n1, "detail", optics_f32(2.0f32))
+        optics_set(mut g, n1, "dimensions", optics_str("3D"))
+        optics_link(mut g, tc, "object", n1, "vector")
+        let n2 = optics_add_node(mut g, "noise_texture")
+        optics_set(mut g, n2, "scale", optics_f32(inv_scale * 2.17f32))
+        optics_set(mut g, n2, "detail", optics_f32(2.0f32))
+        optics_set(mut g, n2, "dimensions", optics_str("3D"))
+        optics_link(mut g, tc, "object", n2, "vector")
+        let sum = optics_add_node(mut g, "math")
+        optics_set(mut g, sum, "math_type", optics_str("multiply_add"))
+        optics_set(mut g, sum, "value2", optics_f32(0.32f32))
+        optics_link(mut g, n2, "fac", sum, "value1")
+        optics_link(mut g, n1, "fac", sum, "value3")
+        let bump = optics_add_node(mut g, "bump")
+        optics_set(mut g, bump, "distance", optics_f32(0.23f32 * l.micro_ripple_scale))
+        optics_set(mut g, bump, "strength", optics_f32(l.micro_ripple_strength))
+        optics_link(mut g, sum, "value", bump, "height")
+        optics_link(mut g, bump, "normal", 1u32, "normal")
+        if !turbid && l.coat_ripple_strength == 0.0f32 && bo.coat_weight > 0.0f32 {
+            optics_link(mut g, bump, "normal", 1u32, "coat_normal")
+        }
+    }
+
+    if l.coat_ripple_strength > 0.0f32 && bo.coat_weight > 0.0f32 && tc != 0u32 {
+        let cn = optics_add_node(mut g, "noise_texture")
+        optics_set(mut g, cn, "scale", optics_f32(1.0f32 / std.f32.max(l.coat_ripple_scale, 0.00001f32)))
+        optics_set(mut g, cn, "detail", optics_f32(1.0f32))
+        optics_set(mut g, cn, "dimensions", optics_str("3D"))
+        optics_link(mut g, tc, "object", cn, "vector")
+        let cbump = optics_add_node(mut g, "bump")
+        optics_set(mut g, cbump, "distance", optics_f32(0.08f32 * l.coat_ripple_scale))
+        optics_set(mut g, cbump, "strength", optics_f32(l.coat_ripple_strength))
+        optics_link(mut g, cn, "fac", cbump, "height")
+        optics_link(mut g, cbump, "normal", 1u32, "coat_normal")
+    }
+
+    let meta_stops = Vec.new<(f32, [f32; 4])>()
+    if l.heterogeneity_strength > 0.0f32 && turbid && tc != 0u32 {
+        let s = std.f32.clamp(l.heterogeneity_strength, 0.0f32, 1.0f32)
+        let base_freq = std.f32.max(0.22f32 / std.f32.max(l.heterogeneity_scale_m, 0.0001f32), 0.25f32)
+        let coarse = optics_add_node(mut g, "noise_texture")
+        optics_set(mut g, coarse, "scale", optics_f32(base_freq))
+        optics_set(mut g, coarse, "detail", optics_f32(1.6f32))
+        optics_set(mut g, coarse, "distortion", optics_f32(0.65f32))
+        optics_set(mut g, coarse, "dimensions", optics_str("3D"))
+        optics_link(mut g, tc, "object", coarse, "vector")
+        let fine = optics_add_node(mut g, "noise_texture")
+        optics_set(mut g, fine, "scale", optics_f32(base_freq * 2.15f32))
+        optics_set(mut g, fine, "detail", optics_f32(1.2f32))
+        optics_set(mut g, fine, "distortion", optics_f32(0.42f32))
+        optics_set(mut g, fine, "dimensions", optics_str("3D"))
+        optics_link(mut g, tc, "object", fine, "vector")
+        let coarse_w = optics_add_node(mut g, "math")
+        optics_set(mut g, coarse_w, "math_type", optics_str("multiply"))
+        optics_set(mut g, coarse_w, "value2", optics_f32(0.74f32))
+        optics_link(mut g, coarse, "fac", coarse_w, "value1")
+        let swirl = optics_add_node(mut g, "math")
+        optics_set(mut g, swirl, "math_type", optics_str("multiply_add"))
+        optics_set(mut g, swirl, "value2", optics_f32(0.26f32))
+        optics_link(mut g, fine, "fac", swirl, "value1")
+        optics_link(mut g, coarse_w, "value", swirl, "value3")
+        let pigment = optics_add_node(mut g, "map_range")
+        optics_set(mut g, pigment, "range_type", optics_str("smootherstep"))
+        optics_set(mut g, pigment, "clamp", optics_bool(true))
+        optics_set(mut g, pigment, "from_min", optics_f32(0.26f32))
+        optics_set(mut g, pigment, "from_max", optics_f32(0.74f32))
+        optics_set(mut g, pigment, "to_min", optics_f32(0.5f32 - 0.5f32 * s))
+        optics_set(mut g, pigment, "to_max", optics_f32(0.5f32 + 0.5f32 * s))
+        optics_link(mut g, swirl, "value", pigment, "value")
+        let ramp_id = optics_add_node(mut g, "rgb_ramp")
+        let deep = [bo.color_deep[0], bo.color_deep[1], bo.color_deep[2], 1.0f32]
+        let base = [bo.base_rgb[0], bo.base_rgb[1], bo.base_rgb[2], 1.0f32]
+        let thin = [bo.color_thin[0], bo.color_thin[1], bo.color_thin[2], 1.0f32]
+        meta_stops.push((0.0f32, deep))
+        meta_stops.push((0.5f32, base))
+        meta_stops.push((1.0f32, thin))
+        optics_set(mut g, ramp_id, "color_ramp", ShaderVal.Ramp { stops: meta_stops.clone() })
+        optics_link(mut g, pigment, "result", ramp_id, "fac")
+        optics_link(mut g, ramp_id, "color", 1u32, "base_color")
+        let lo_floor = if optics_is_blood_look(l) { 0.08f32 } else { 0.16f32 }
+        let lo_frac = std.f32.clamp(bo.clear_fraction * (1.0f32 - 0.68f32 * s), lo_floor, 1.0f32)
+        let hi_frac = std.f32.min(bo.clear_fraction + 0.08f32 * s, 0.99f32)
+        let frac_map = optics_add_node(mut g, "map_range")
+        optics_set(mut g, frac_map, "range_type", optics_str("linear"))
+        optics_set(mut g, frac_map, "clamp", optics_bool(true))
+        optics_set(mut g, frac_map, "from_min", optics_f32(0.0f32))
+        optics_set(mut g, frac_map, "from_max", optics_f32(1.0f32))
+        optics_set(mut g, frac_map, "to_min", optics_f32(lo_frac))
+        optics_set(mut g, frac_map, "to_max", optics_f32(hi_frac))
+        optics_link(mut g, pigment, "result", frac_map, "value")
+        optics_link(mut g, frac_map, "result", 1u32, "transmission")
+        let rough_map = optics_add_node(mut g, "map_range")
+        optics_set(mut g, rough_map, "range_type", optics_str("linear"))
+        optics_set(mut g, rough_map, "clamp", optics_bool(true))
+        optics_set(mut g, rough_map, "from_min", optics_f32(0.0f32))
+        optics_set(mut g, rough_map, "from_max", optics_f32(1.0f32))
+        optics_set(mut g, rough_map, "to_min", optics_f32(l.roughness * 0.84f32))
+        optics_set(mut g, rough_map, "to_max", optics_f32(std.f32.min(l.roughness * 1.16f32, 1.0f32)))
+        optics_link(mut g, pigment, "result", rough_map, "value")
+        optics_link(mut g, rough_map, "result", 1u32, "roughness")
+        let sss_map = optics_add_node(mut g, "map_range")
+        optics_set(mut g, sss_map, "range_type", optics_str("linear"))
+        optics_set(mut g, sss_map, "clamp", optics_bool(true))
+        optics_set(mut g, sss_map, "from_min", optics_f32(0.0f32))
+        optics_set(mut g, sss_map, "from_max", optics_f32(1.0f32))
+        optics_set(mut g, sss_map, "to_min", optics_f32(bo.sss_scale_m * 0.68f32))
+        optics_set(mut g, sss_map, "to_max", optics_f32(bo.sss_scale_m * 1.22f32))
+        optics_link(mut g, pigment, "result", sss_map, "value")
+        optics_link(mut g, sss_map, "result", 1u32, "subsurface_scale")
+    }
+
+    optics_add_medium(mut g, bo.absorption, bo.scatter, bo.anisotropy)
+    let meta = OpticsMatMeta {
+        absorption: bo.absorption,
+        scatter: bo.scatter,
+        anisotropy: bo.anisotropy,
+        ramp_stops: meta_stops,
+    }
+    (g, meta)
+}
+
+// ---- Spray / wetting layer graphs ----
+
+priv fn optics_chord(l: BeerLambertLook, distance_m: f32, mix: f32) -> [f32; 3] {
+    let beam = l.transmittance(distance_m)
+    let out = [0.0f32, 0.0f32, 0.0f32]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        out[i] = beam[i] * (1.0f32 - mix + mix * l.color_thin[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn optics_pbr_layer_graph(
+    base_color: [f32; 3],
+    metallic: f32,
+    roughness: f32,
+    ior: f32,
+    specular: f32,
+    coat: f32,
+    coat_roughness: f32,
+    transmission: f32,
+    subsurface: f32,
+    thin_wall: u32,
+    l: BeerLambertLook,
+) -> MaterialGraph {
+    let g = optics_principled_graph(base_color)
+    optics_set(mut g, 1u32, "metallic", optics_f32(metallic))
+    optics_set(mut g, 1u32, "roughness", optics_f32(roughness))
+    optics_set(mut g, 1u32, "emission_color", optics_vec3([0.0f32, 0.0f32, 0.0f32]))
+    optics_set(mut g, 1u32, "emission_strength", optics_f32(0.0f32))
+    optics_set(mut g, 1u32, "transmission", optics_f32(transmission))
+    optics_set(mut g, 1u32, "ior", optics_f32(ior))
+    optics_set(mut g, 1u32, "specular_ior_level", optics_f32(specular))
+    optics_set(mut g, 1u32, "coat", optics_f32(coat))
+    optics_set(mut g, 1u32, "coat_roughness", optics_f32(coat_roughness))
+    optics_set(mut g, 1u32, "subsurface_weight", optics_f32(subsurface))
+    optics_set(mut g, 1u32, "anisotropic", optics_f32(0.0f32))
+    optics_set(mut g, 1u32, "thin_wall", optics_i32(thin_wall.to_i32()))
+    optics_set(mut g, 1u32, "coat_ior", optics_f32(l.coat_ior))
+    optics_set(mut g, 1u32, "coat_tint", optics_vec3(l.coat_tint))
+    if subsurface > 0.0f32 {
+        optics_set(mut g, 1u32, "subsurface_method", optics_str("random_walk"))
+        optics_set(mut g, 1u32, "subsurface_radius", optics_vec3(l.subsurface_radius))
+        optics_set(mut g, 1u32, "subsurface_scale", optics_f32(l.subsurface_scale_m))
+        optics_set(mut g, 1u32, "subsurface_anisotropy", optics_f32(l.subsurface_anisotropy))
+    }
+    g
+}
+
+pub fn build_liquid_spray_graph(l: BeerLambertLook) -> MaterialGraph {
+    if optics_is_blood_look(l) {
+        let ruby = if l.name == "thick_blood" {
+            [0.46f32, 0.011f32, 0.009f32]
+        } else {
+            [0.64f32, 0.016f32, 0.012f32]
+        }
+        optics_pbr_layer_graph(ruby, 0.0f32, 0.02f32, l.ior, l.specular, 1.0f32, 0.015f32, 0.92f32, 0.0f32, 1u32, l)
+    } else {
+        let base = if l.clear_fraction < 1.0f32 {
+            optics_chord(l, 0.004f32, 0.35f32)
+        } else {
+            let c = [0.0f32, 0.0f32, 0.0f32]
+            let i: u64 = 0u64
+            while i < 3u64 {
+                c[i] = 0.84f32 + 0.16f32 * l.base_color[i]
+                i += 1u64
+            }
+            c
+        }
+        let thin_wall = if l.clear_fraction < 1.0f32 { 1u32 } else { 0u32 }
+        optics_pbr_layer_graph(base, l.metallic, 0.032f32, l.ior, l.specular, 0.32f32, 0.026f32, 0.995f32, 0.0f32, thin_wall, l)
+    }
+}
+
+pub fn build_liquid_wetting_graph(l: BeerLambertLook) -> MaterialGraph {
+    let g = if optics_is_blood_look(l) {
+        let stain = if l.name == "thick_blood" {
+            [0.065f32, 0.0018f32, 0.0022f32]
+        } else {
+            [0.10f32, 0.0028f32, 0.003f32]
+        }
+        optics_pbr_layer_graph(stain, 0.0f32, 0.22f32, l.ior, l.specular, 0.30f32, 0.15f32, 0.18f32, 0.0f32, 1u32, l)
+    } else {
+        let base = optics_chord(l, 0.004f32, 0.35f32)
+        optics_pbr_layer_graph(
+            base,
+            l.metallic,
+            std.f32.clamp(l.roughness, 0.04f32, 0.14f32),
+            l.ior,
+            l.specular,
+            0.35f32,
+            0.08f32,
+            0.85f32,
+            0.0f32,
+            1u32,
+            l,
+        )
+    }
+    let attr = optics_add_node(mut g, "attribute")
+    optics_set(mut g, attr, "attribute", optics_str(".cycles.attr.wet_mask"))
+    optics_link(mut g, attr, "fac", 1u32, "alpha")
+    g
+}
+
+// ---- Scene material installation ----
+
+pub fn install_liquid_materials(mut s: SceneState, preset: LiquidPreset, look: Option<BaLiquidLook>, explicit_mat: u32) -> (u32, u32) fails { FfiError } {
+    let resolved = match look {
+        .Some(raw) => resolve_liquid_look(raw, preset)?,
+        .None => liquid_material_preset(preset),
+    }
+    if explicit_mat != BA_NATIVE_OPTICS {
+        let found = s.find_material_idx(explicit_mat)
+        match found {
+            .Some(_) => {},
+            .None => fail err_invalid("material index"),
+        }
+        return (explicit_mat, explicit_mat)
+    }
+    let bo = resolve_body_optics(resolved)
+    let body_build = build_liquid_body_graph(resolved)
+    let body_graph = body_build.0
+    let body_meta = body_build.1
+    let spray_graph = build_liquid_spray_graph(resolved)
+    let wetting_graph = build_liquid_wetting_graph(resolved)
+    let turbid = bo.clear_fraction < 1.0f32
+
+    let body_id = s.alloc_mat_id()?
+    let body_index = s.materials.len().to_u32()
+    let body = MaterialData.new(body_id, "Liquid.$body_index.Body")
+    body.base_color = [bo.base_rgb[0], bo.base_rgb[1], bo.base_rgb[2], 1.0f32]
+    body.metallic = resolved.metallic
+    body.roughness = resolved.roughness
+    body.ior = bo.ior
+    body.specular = resolved.specular
+    body.coat = bo.coat_weight
+    body.coat_roughness = bo.coat_roughness
+    body.transmission = if turbid { bo.clear_fraction } else { resolved.transmission_weight }
+    body.sss = bo.sss_weight
+    body.sss_scale = bo.sss_scale_m
+    body.sss_radius = bo.sss_radius
+    body.volume_absorption_color = resolved.volume_absorption_color
+    body.volume_absorption_density = resolved.volume_absorption_density
+    body.volume_scatter_color = resolved.volume_scatter_color
+    body.volume_scatter_density = resolved.volume_scatter_density
+    body.volume_anisotropy = resolved.volume_anisotropy
+    body.graph = body_graph
+    body.optics_meta = Option<OpticsMatMeta>.Some(body_meta)
+    s.materials.push(body)
+
+    let spray_id = s.alloc_mat_id()?
+    let spray_index = s.materials.len().to_u32()
+    let spray = MaterialData.new(spray_id, "Liquid.$spray_index.Spray")
+    if optics_is_blood_look(resolved) {
+        let ruby = if resolved.name == "thick_blood" {
+            [0.46f32, 0.011f32, 0.009f32]
+        } else {
+            [0.64f32, 0.016f32, 0.012f32]
+        }
+        spray.base_color = [ruby[0], ruby[1], ruby[2], 1.0f32]
+        spray.metallic = 0.0f32
+        spray.roughness = 0.02f32
+        spray.ior = resolved.ior
+        spray.specular = resolved.specular
+        spray.coat = 1.0f32
+        spray.coat_roughness = 0.015f32
+        spray.transmission = 0.92f32
+        spray.sss = 0.0f32
+        spray.thin_wall = 1u32
+    } else if resolved.clear_fraction < 1.0f32 {
+        let base = optics_chord(resolved, 0.004f32, 0.35f32)
+        spray.base_color = [base[0], base[1], base[2], 1.0f32]
+        spray.metallic = resolved.metallic
+        spray.roughness = 0.032f32
+        spray.ior = resolved.ior
+        spray.specular = resolved.specular
+        spray.coat = 0.32f32
+        spray.coat_roughness = 0.026f32
+        spray.transmission = 0.995f32
+        spray.sss = 0.0f32
+        spray.thin_wall = 1u32
+    } else {
+        spray.base_color = [
+            0.84f32 + 0.16f32 * resolved.base_color[0],
+            0.84f32 + 0.16f32 * resolved.base_color[1],
+            0.84f32 + 0.16f32 * resolved.base_color[2],
+            1.0f32,
+        ]
+        spray.metallic = resolved.metallic
+        spray.roughness = 0.032f32
+        spray.ior = resolved.ior
+        spray.specular = resolved.specular
+        spray.coat = 0.32f32
+        spray.coat_roughness = 0.026f32
+        spray.transmission = 0.995f32
+        spray.sss = 0.0f32
+        spray.thin_wall = 0u32
+    }
+    spray.graph = spray_graph
+    s.materials.push(spray)
+
+    let wet_id = s.alloc_mat_id()?
+    let wet_index = s.materials.len().to_u32()
+    let wet = MaterialData.new(wet_id, "Liquid.$wet_index.Receiver")
+    if optics_is_blood_look(resolved) {
+        let stain = if resolved.name == "thick_blood" {
+            [0.065f32, 0.0018f32, 0.0022f32]
+        } else {
+            [0.10f32, 0.0028f32, 0.003f32]
+        }
+        wet.base_color = [stain[0], stain[1], stain[2], 1.0f32]
+        wet.metallic = 0.0f32
+        wet.roughness = 0.22f32
+        wet.ior = resolved.ior
+        wet.specular = resolved.specular
+        wet.coat = 0.30f32
+        wet.coat_roughness = 0.15f32
+        wet.transmission = 0.18f32
+        wet.sss = 0.0f32
+        wet.thin_wall = 1u32
+    } else {
+        let base = optics_chord(resolved, 0.004f32, 0.35f32)
+        wet.base_color = [base[0], base[1], base[2], 1.0f32]
+        wet.metallic = resolved.metallic
+        wet.roughness = std.f32.clamp(resolved.roughness, 0.04f32, 0.14f32)
+        wet.ior = resolved.ior
+        wet.specular = resolved.specular
+        wet.coat = 0.35f32
+        wet.coat_roughness = 0.08f32
+        wet.transmission = 0.85f32
+        wet.sss = 0.0f32
+        wet.thin_wall = 1u32
+    }
+    wet.graph = wetting_graph
+    s.materials.push(wet)
+    (body_id, spray_id)
+}

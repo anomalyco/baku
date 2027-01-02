@@ -1,0 +1,1189 @@
+namespace ba_snow_gpu
+
+// Port of crates/ba-snow-gpu/shaders/mesh.wgsl and couple_mesh.wgsl.
+// UBO A (SOLVER_UBO_WORDS = 40): frame.pages.xyz at 0..2, origin_dx at 4..7,
+// carry flags at 27, capacities at 32 (full_keys), 35 (brick_keys),
+// 36 (vertices), 37 (triangles).
+//
+// Fixed bindings (see SLOT_CONTRACT.txt section 6):
+//   RO: 1=materials, 2=strain_a, 3=motion, 8=place, 9=strain_b,
+//       10=full_pages, 11=cells, 12=full_keys, 13=wet_stain (couple_mesh only)
+//   RW: 16=keys, 17=field, 18=info, 19=vertices, 20=triangles, 21=chunks,
+//       22=args, 23=rough
+//   AT: 24=bricks(U), 25=totals(U)
+//
+// Every kernel uses the 2D ROW=65535 dispatch grid.
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+priv const KM_CLAIM: u32 = 0x80000000u32
+priv const KM_FULL_BIT: u32 = 0x40000000u32
+priv const KM_INSIDE_BIT: u32 = 0x20000000u32
+priv const KM_RADIUS: f32 = 0.3f32
+priv const KM_SUPPORT: f32 = 1.05f32
+priv const KM_STATE_REACH: f32 = 1.2f32
+priv const KM_AIR: f32 = 1.0f32
+priv const KM_SPLAT: f32 = 65536.0f32
+priv const KM_BAND: f32 = 0.5f32
+priv const KM_SETTLE: f32 = 0.065f32
+
+// ---------------------------------------------------------------------------
+// Shared inline builder helpers
+// ---------------------------------------------------------------------------
+
+priv fn km_u3s(v: u32) -> graphics.shaders.UVec3 needs { graphics.shaders.Build } {
+    let x = ku(v)
+    ku3(x, x, x)
+}
+
+priv fn km_brick_capacity() -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    u_param(CAP_BRICK_KEYS).sub(ku(1u32))
+}
+
+priv fn km_brick_count(
+    cap: graphics.shaders.Uint,
+    totals: graphics.shaders.RWBufferU32,
+) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    totals.atomic_load(ku(0u32)).min(cap)
+}
+
+priv fn km_commit_count(
+    cap: graphics.shaders.Uint,
+    totals: graphics.shaders.RWBufferU32,
+) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    totals.atomic_load(ku(5u32)).min(km_brick_count(cap, totals))
+}
+
+priv fn km_bool_ne(
+    a: graphics.shaders.Bool,
+    b: graphics.shaders.Bool,
+) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    a.and(b.not()).or(a.not().and(b))
+}
+
+priv fn km_cell_range(
+    b: graphics.shaders.UVec3,
+    c: graphics.shaders.IVec3,
+    pages_xyz: graphics.shaders.UVec3,
+    pages: RoBuf,
+    cells: RoBuf,
+) -> graphics.shaders.UVec2 needs { graphics.shaders.ComputeBuild } {
+    let n = c.add(ki3(ki(4i32), ki(4i32), ki(4i32))).to_uvec3()
+    let page = k_page_of(b.add(k_u3_shr(n, 2u32)).sub(km_u3s(1u32)), pages_xyz)
+    let slot = pages.u(page)
+    let out_x = graphics.shaders.local_u32(ku(0u32))
+    let out_y = graphics.shaders.local_u32(ku(0u32))
+    graphics.shaders.begin_if(slot.eq(ku(0u32)).not())
+        let l = n.bit_and(km_u3s(3u32))
+        let bin = slot.sub(ku(1u32)).mul(ku(64u32)).add(l.x).add(ku(4u32).mul(l.y)).add(ku(16u32).mul(l.z))
+        out_x.set(cells.u(bin))
+        out_y.set(cells.u(bin.add(ku(1u32))))
+    graphics.shaders.end_if()
+    ku2(out_x.get(), out_y.get())
+}
+
+priv fn km_sample_at(
+    b: graphics.shaders.UVec3,
+    s: graphics.shaders.IVec3,
+    pages_xyz: graphics.shaders.UVec3,
+    pages: RoBuf,
+    field: RwBuf,
+    bricks: graphics.shaders.RWBufferU32,
+    cap: graphics.shaders.Uint,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let n = s.add(ki3(ki(8i32), ki(8i32), ki(8i32))).to_uvec3()
+    let page = k_page_of(b.add(k_u3_shr(n, 3u32)).sub(km_u3s(1u32)), pages_xyz)
+    let slot = bricks.atomic_load(page)
+    let phi = graphics.shaders.local_f32(kf(KM_AIR))
+    let inside = slot.bit_and(ku(KM_INSIDE_BIT)).eq(ku(0u32)).not()
+    graphics.shaders.begin_if(inside)
+        phi.set(kf(-KM_RADIUS))
+    graphics.shaders.begin_else()
+        graphics.shaders.begin_if(slot.eq(ku(0u32)).not().and(slot.le(cap)))
+            let l = n.bit_and(km_u3s(7u32))
+            let idx = slot.sub(ku(1u32)).mul(ku(512u32)).add(l.x).add(ku(8u32).mul(l.y.add(ku(8u32).mul(l.z))))
+            phi.set(field.f(idx))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    phi.get()
+}
+
+priv fn km_load_corners(
+    b: graphics.shaders.UVec3,
+    li: graphics.shaders.Uint,
+    corner: graphics.shaders.SharedF32,
+    pages_xyz: graphics.shaders.UVec3,
+    pages: RoBuf,
+    field: RwBuf,
+    bricks: graphics.shaders.RWBufferU32,
+    cap: graphics.shaders.Uint,
+) needs { graphics.shaders.ComputeBuild } {
+    let k = graphics.shaders.begin_for(ku(0u32), ku(6u32), 6u32)
+    let i = li.add(k.mul(ku(128u32)))
+    graphics.shaders.begin_if(i.lt(ku(729u32)))
+        let ix = i.rem(ku(9u32)).to_int()
+        let iy = i.div(ku(9u32)).rem(ku(9u32)).to_int()
+        let iz = i.div(ku(81u32)).to_int()
+        corner.store(i, km_sample_at(b, ki3(ix, iy, iz), pages_xyz, pages, field, bricks, cap))
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+}
+
+priv fn km_cross_mask(
+    at: graphics.shaders.Uint,
+    corner: graphics.shaders.SharedF32,
+) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let own = corner.load(at).lt(kf(0.0f32))
+    let cx = km_bool_ne(own, corner.load(at.add(ku(1u32))).lt(kf(0.0f32)))
+    let cy = km_bool_ne(own, corner.load(at.add(ku(9u32))).lt(kf(0.0f32)))
+    let cz = km_bool_ne(own, corner.load(at.add(ku(81u32))).lt(kf(0.0f32)))
+    k_sel_u(cx, ku(1u32), ku(0u32))
+        .bit_or(k_sel_u(cy, ku(2u32), ku(0u32)))
+        .bit_or(k_sel_u(cz, ku(4u32), ku(0u32)))
+}
+
+priv fn km_vertex_of(
+    b: graphics.shaders.UVec3,
+    c: graphics.shaders.IVec3,
+    pages_xyz: graphics.shaders.UVec3,
+    bricks: graphics.shaders.RWBufferU32,
+    info: RwBuf,
+) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    let n = c.add(ki3(ki(8i32), ki(8i32), ki(8i32))).to_uvec3()
+    let slot = bricks.atomic_load(k_page_of(b.add(k_u3_shr(n, 3u32)).sub(km_u3s(1u32)), pages_xyz)).sub(ku(1u32))
+    let l = n.bit_and(km_u3s(7u32))
+    let i = l.x.add(ku(8u32).mul(l.y.add(ku(8u32).mul(l.z))))
+    let base = slot.mul(ku(18u32))
+    let v = graphics.shaders.local_u32(info.u(base.add(ku(16u32))))
+    let w = graphics.shaders.begin_for(ku(0u32), i.shr(ku(5u32)), K_UNBOUNDED_ITERS)
+    v.set(v.get().add(info.u(base.add(w)).count_bits()))
+    graphics.shaders.end_for()
+    let mask = info.u(base.add(i.shr(ku(5u32)))).bit_and(ku(1u32).shl(i.bit_and(ku(31u32))).sub(ku(1u32)))
+    v.get().add(mask.count_bits())
+}
+
+priv fn km_cubic_bspline(
+    r: graphics.shaders.Scalar,
+    inv_h: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let q = r.mul(inv_h)
+    let res = graphics.shaders.local_f32(kf(0.0f32))
+    graphics.shaders.begin_if(q.lt(kf(2.0f32)))
+        graphics.shaders.begin_if(q.lt(kf(1.0f32)))
+            res.set(kf(2.0f32).div(kf(3.0f32)).sub(q.mul(q)).add(kf(0.5f32).mul(q).mul(q).mul(q)))
+        graphics.shaders.begin_else()
+            let t = kf(2.0f32).sub(q)
+            res.set(t.mul(t).mul(t).div(kf(6.0f32)))
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    res.get()
+}
+
+// ---------------------------------------------------------------------------
+// Kernels
+// ---------------------------------------------------------------------------
+
+pub fn prog_mesh_forget() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = k_flat_id(64u32)
+        let keys = rw_buf(16u32)
+        let bricks = rw_atom_u(24u32)
+        let cap = km_brick_capacity()
+        let live = keys.u(cap)
+        graphics.shaders.begin_if(i.lt(live))
+            let key = keys.u(i)
+            bricks.atomic_store(key, ku(0u32))
+        graphics.shaders.end_if()
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_mesh_begin() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let totals = rw_atom_u(25u32)
+        let k = graphics.shaders.begin_for(ku(0u32), ku(4u32), 4u32)
+        totals.atomic_store(k, ku(0u32))
+        graphics.shaders.end_for()
+        totals.atomic_store(ku(4u32), ku(0xffffffffu32))
+        totals.atomic_store(ku(5u32), ku(0xffffffffu32))
+        totals.atomic_store(ku(6u32), ku(0u32))
+        totals.atomic_store(ku(7u32), ku(0u32))
+        kc_finish(1u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_mesh_mark_full() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = k_flat_id(64u32)
+        let full_keys = ro_buf(12u32)
+        let pages = ro_buf(10u32)
+        let cells = ro_buf(11u32)
+        let bricks = rw_atom_u(24u32)
+        let count = full_keys.u(u_param(CAP_FULL_KEYS).sub(ku(1u32)))
+        graphics.shaders.return_if(i.ge(count))
+        let key = full_keys.u(i)
+        let slot = pages.u(key)
+        graphics.shaders.return_if(slot.eq(ku(0u32)))
+        let base = slot.sub(ku(1u32)).mul(ku(64u32))
+        graphics.shaders.return_if(cells.u(base.add(ku(64u32))).sub(cells.u(base)).lt(ku(512u32)))
+        let c = graphics.shaders.begin_for(ku(0u32), ku(64u32), 64u32)
+        graphics.shaders.return_if(
+            cells.u(base.add(c).add(ku(1u32))).sub(cells.u(base.add(c))).lt(ku(8u32)),
+        )
+        graphics.shaders.end_for()
+        bricks.atomic_store(key, ku(KM_FULL_BIT))
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_mesh_mark_interior() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = k_flat_id(64u32)
+        let full_keys = ro_buf(12u32)
+        let bricks = rw_atom_u(24u32)
+        let pages_xyz = u3_param(0u32)
+        let count = full_keys.u(u_param(CAP_FULL_KEYS).sub(ku(1u32)))
+        graphics.shaders.return_if(i.ge(count))
+        let key = full_keys.u(i)
+        graphics.shaders.return_if(bricks.atomic_load(key).bit_and(ku(KM_FULL_BIT)).eq(ku(0u32)))
+        let b = k_unpage(key, pages_xyz)
+        let k = graphics.shaders.begin_for(ku(0u32), ku(27u32), 27u32)
+        graphics.shaders.begin_if(k.eq(ku(13u32)).not())
+            let off = ku3(k.rem(ku(3u32)), k.div(ku(3u32)).rem(ku(3u32)), k.div(ku(9u32)))
+            let n = k_page_of(b.add(off).sub(km_u3s(1u32)), pages_xyz)
+            graphics.shaders.return_if(bricks.atomic_load(n).bit_and(ku(KM_FULL_BIT)).eq(ku(0u32)))
+        graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        bricks.atomic_or(key, ku(KM_INSIDE_BIT))
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_mesh_claim() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = k_flat_id(64u32)
+        let full_keys = ro_buf(12u32)
+        let keys = rw_buf(16u32)
+        let bricks = rw_atom_u(24u32)
+        let totals = rw_atom_u(25u32)
+        let pages_xyz = u3_param(0u32)
+        let count = full_keys.u(u_param(CAP_FULL_KEYS).sub(ku(1u32)))
+        graphics.shaders.return_if(i.ge(count))
+        let b = k_unpage(full_keys.u(i), pages_xyz)
+        let cap = km_brick_capacity()
+        let mask = ku(KM_CLAIM).bit_or(ku(KM_INSIDE_BIT))
+        let k = graphics.shaders.begin_for(ku(0u32), ku(27u32), 27u32)
+        let off = ku3(k.rem(ku(3u32)), k.div(ku(3u32)).rem(ku(3u32)), k.div(ku(9u32)))
+        let key = k_page_of(b.add(off).sub(km_u3s(1u32)), pages_xyz)
+        let cur = bricks.atomic_load(key)
+        graphics.shaders.begin_if(cur.bit_and(mask).eq(ku(0u32)))
+            let old = bricks.atomic_or(key, ku(KM_CLAIM))
+            graphics.shaders.begin_if(old.bit_and(mask).eq(ku(0u32)))
+                let n = totals.atomic_add(ku(0u32), ku(1u32))
+                graphics.shaders.begin_if(n.lt(cap))
+                    keys.set_u(n, key)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_mesh_number() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = k_flat_id(64u32)
+        let keys = rw_buf(16u32)
+        let bricks = rw_atom_u(24u32)
+        let totals = rw_atom_u(25u32)
+        let cap = km_brick_capacity()
+        let bc = km_brick_count(cap, totals)
+        graphics.shaders.begin_if(i.eq(ku(0u32)))
+            keys.set_u(cap, bc)
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(i.lt(bc))
+            let key = keys.u(i)
+            bricks.atomic_store(key, i.add(ku(1u32)))
+        graphics.shaders.end_if()
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_mesh_plan() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let args = rw_buf(22u32)
+        let totals = rw_atom_u(25u32)
+        let cap = km_brick_capacity()
+        let bc = km_brick_count(cap, totals)
+        let rc = totals.atomic_load(ku(4u32)).min(bc)
+        let n = bc.max(ku(1u32))
+        let nr = rc.max(ku(1u32))
+        args.set_u4_at(ku(0u32), k_rows_u4(n))
+        args.set_u4_at(ku(1u32), k_rows_u4(k_ceil_div_u(n, ku(64u32))))
+        args.set_u4_at(ku(2u32), k_rows_u4(k_ceil_div_u(n, ku(256u32))))
+        args.set_u4_at(ku(3u32), k_rows_u4(nr))
+        kc_finish(1u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_mesh_splat() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let slot = k_group_idx()
+        let li = graphics.shaders.local_index()
+        let pages_xyz = u3_param(0u32)
+        let keys = rw_buf(16u32)
+        let place = ro_buf(8u32)
+        let strain_a = ro_buf(2u32)
+        let strain_b = ro_buf(9u32)
+        let pages = ro_buf(10u32)
+        let cells = ro_buf(11u32)
+        let rough = rw_buf(23u32)
+        let totals = rw_atom_u(25u32)
+        let cap = km_brick_capacity()
+        let blend = graphics.shaders.shared_i32(3072u32)
+        let bc_l = graphics.shaders.local_u32(km_brick_count(cap, totals))
+        let bc = bc_l.get()
+        graphics.shaders.uniform_return_if(slot.ge(bc))
+        // Vulkan/Metal do not zero-initialize groupshared memory (unlike WGSL).
+        let bz = graphics.shaders.begin_for(ku(0u32), ku(24u32), 24u32)
+            blend.atomic_store(li.add(bz.mul(ku(128u32))), ki(0i32))
+        graphics.shaders.end_for()
+        graphics.shaders.workgroup_barrier()
+        let coupled = k_coupled()
+        let b = k_unpage(keys.u(slot), pages_xyz)
+        let iblk = graphics.shaders.begin_for(ku(0u32), ku(2u32), 2u32)
+        let i = li.add(iblk.mul(ku(128u32)))
+        graphics.shaders.begin_if(i.lt(ku(216u32)))
+            let c = ki3(
+                i.rem(ku(6u32)).to_int().sub(ki(1i32)),
+                i.div(ku(6u32)).rem(ku(6u32)).to_int().sub(ki(1i32)),
+                i.div(ku(36u32)).to_int().sub(ki(1i32)),
+            )
+            let range = km_cell_range(b, c, pages_xyz, pages, cells)
+            let n = graphics.shaders.begin_for(range.x, range.y, K_UNBOUNDED_ITERS)
+            let attr = strain_b.u(n.mul(ku(4u32)).add(ku(3u32)))
+            graphics.shaders.begin_if(attr.eq(ku(K_DEAD)).not())
+                let p = k_local_of(k_u4_xyz(place.u4_at(n)), b).sub(kv3s(kf(0.5f32))).times(kf(2.0f32))
+                let sa_w = strain_a.f(n.mul(ku(4u32)).add(ku(3u32)))
+                let size = kf(1.0f32).mix(k_crumb_of(attr), k_smoothstep(kf(0.3f32), kf(0.9f32), sa_w))
+                let fraction = k_fill_of(attr)
+                let weight = k_sel_f(coupled, kf(1.0f32), kf(5.0f32).mul(fraction).min(kf(1.0f32)))
+                let fill0 = k_sel_f(coupled, fraction.max(kf(0.05f32)), fraction)
+                let fill = fill0.mul(size).mul(size).mul(size)
+                let fracture = k_smoothstep(kf(0.65f32), kf(0.98f32), sa_w)
+                let inner_reach = kf(0.125f32).add(
+                    kf(KM_RADIUS).add(kf(0.125f32)).mul(fraction.pow(kf(0.333333f32))),
+                )
+                let reach = kf(KM_SUPPORT).mix(inner_reach, fracture)
+                let p_lo = k_v3_ceil(p.sub(kv3s(kf(2.0f32).mul(kf(KM_SUPPORT)))))
+                let lo = k_v3_to_i3(p_lo).max(ki3(ki(0i32), ki(0i32), ki(0i32)))
+                let p_hi = p.add(kv3s(kf(2.0f32).mul(kf(KM_SUPPORT)))).floor()
+                let hi = k_v3_to_i3(p_hi).min(ki3(ki(7i32), ki(7i32), ki(7i32)))
+                let z = graphics.shaders.begin_for(lo.z.to_uint(), hi.z.to_uint().add(ku(1u32)), K_UNBOUNDED_ITERS)
+                let y = graphics.shaders.begin_for(lo.y.to_uint(), hi.y.to_uint().add(ku(1u32)), K_UNBOUNDED_ITERS)
+                let x = graphics.shaders.begin_for(lo.x.to_uint(), hi.x.to_uint().add(ku(1u32)), K_UNBOUNDED_ITERS)
+                let d = p.sub(kv3(x.to_f32(), y.to_f32(), z.to_f32())).times(kf(0.5f32))
+                let d2 = d.dot(d)
+                let sup2 = kf(KM_SUPPORT).mul(kf(KM_SUPPORT))
+                let s = kf(1.0f32).sub(d2.div(sup2))
+                graphics.shaders.begin_if(s.le(kf(0.0f32)).not())
+                    let w = s.mul(s).mul(s)
+                    let wm = w.mul(fill)
+                    let q4 = kv4(d.x, d.y, d.z, kf(1.0f32)).times(wm).times(kf(KM_SPLAT))
+                    let qx = q4.x.round().to_int()
+                    let qy = q4.y.round().to_int()
+                    let qz = q4.z.round().to_int()
+                    let qw = q4.w.round().to_int()
+                    let at = x.add(ku(8u32).mul(y.add(ku(8u32).mul(z)))).mul(ku(6u32))
+                    blend.atomic_add(at, qx)
+                    blend.atomic_add(at.add(ku(1u32)), qy)
+                    blend.atomic_add(at.add(ku(2u32)), qz)
+                    blend.atomic_add(at.add(ku(3u32)), qw)
+                    blend.atomic_add(at.add(ku(4u32)), w.mul(weight).mul(kf(KM_SPLAT)).round().to_int())
+                    blend.atomic_max(
+                        at.add(ku(5u32)),
+                        kf(KM_SUPPORT).add(reach).sub(d2.sqrt()).mul(kf(KM_SPLAT)).round().to_int(),
+                    )
+                graphics.shaders.end_if()
+                graphics.shaders.end_for()
+                graphics.shaders.end_for()
+                graphics.shaders.end_for()
+            graphics.shaders.end_if()
+            graphics.shaders.end_for()
+        graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        graphics.shaders.workgroup_barrier()
+        let j = graphics.shaders.begin_for(ku(0u32), ku(4u32), 4u32)
+        let i2 = li.add(j.mul(ku(128u32)))
+        let b6 = i2.mul(ku(6u32))
+        let w_raw = blend.atomic_load(b6.add(ku(3u32))).to_f32()
+        let w_mass = w_raw.div(kf(KM_SPLAT))
+        let cover = blend.atomic_load(b6.add(ku(4u32))).to_f32().div(kf(KM_SPLAT))
+        let phi = graphics.shaders.local_f32(kf(KM_AIR))
+        graphics.shaders.begin_if(w_mass.gt(kf(1.0e-3f32)).and(cover.gt(kf(1.0e-3f32))))
+            let cx = blend.atomic_load(b6).to_f32()
+            let cy = blend.atomic_load(b6.add(ku(1u32))).to_f32()
+            let cz = blend.atomic_load(b6.add(ku(2u32))).to_f32()
+            let cc = kv3(cx, cy, cz).div(kv3s(w_raw))
+            let crumb = w_mass.div(cover).clamp(kf(0.02f32), kf(1.7f32)).pow(kf(0.3333f32))
+            let rr = kf(KM_RADIUS).mul(crumb.mix(kf(1.0f32), k_smoothstep(kf(1.0f32), kf(2.6f32), cover)))
+            phi.set(cc.length().sub(rr))
+        graphics.shaders.end_if()
+        let idx = slot.mul(ku(512u32)).add(i2)
+        let gap = kf(KM_SUPPORT).sub(blend.atomic_load(b6.add(ku(5u32))).to_f32().div(kf(KM_SPLAT)))
+        let separated = coupled.not().and(gap.gt(kf(0.0f32))).and(phi.get().lt(kf(KM_SETTLE)))
+        rough.set_f2_at(
+            idx,
+            k_sel_v2(separated, kv2(phi.get().max(gap), kf(0.0f32)), kv2(phi.get(), cover)),
+        )
+        graphics.shaders.end_for()
+        kc_finish(128u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_mesh_relax() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let slot = k_group_idx()
+        let li = graphics.shaders.local_index()
+        let pages_xyz = u3_param(0u32)
+        let keys = rw_buf(16u32)
+        let field = rw_buf(17u32)
+        let rough = rw_buf(23u32)
+        let bricks = rw_atom_u(24u32)
+        let totals = rw_atom_u(25u32)
+        let cap = km_brick_capacity()
+        let padded = graphics.shaders.shared_f32(2000u32)
+        let bc_l = graphics.shaders.local_u32(km_brick_count(cap, totals))
+        let bc = bc_l.get()
+        graphics.shaders.uniform_return_if(slot.ge(bc))
+        let b = k_unpage(keys.u(slot), pages_xyz)
+        let k = graphics.shaders.begin_for(ku(0u32), ku(8u32), 8u32)
+        let i = li.add(k.mul(ku(128u32)))
+        graphics.shaders.begin_if(i.lt(ku(1000u32)))
+            let n = ku3(
+                i.rem(ku(10u32)),
+                i.div(ku(10u32)).rem(ku(10u32)),
+                i.div(ku(100u32)),
+            ).add(km_u3s(7u32))
+            let near = bricks.atomic_load(k_page_of(b.add(k_u3_shr(n, 3u32)).sub(km_u3s(1u32)), pages_xyz))
+            let vx = graphics.shaders.local_f32(kf(KM_AIR))
+            let vy = graphics.shaders.local_f32(kf(0.0f32))
+            let near_inside = near.bit_and(ku(KM_INSIDE_BIT)).eq(ku(0u32)).not()
+            graphics.shaders.begin_if(near_inside)
+                vx.set(kf(-KM_RADIUS))
+                vy.set(kf(8.0f32))
+            graphics.shaders.begin_else()
+                graphics.shaders.begin_if(near.eq(ku(0u32)).not().and(near.le(cap)))
+                    let l = n.bit_and(km_u3s(7u32))
+                    let idx = near.sub(ku(1u32)).mul(ku(512u32)).add(l.x).add(
+                        ku(8u32).mul(l.y.add(ku(8u32).mul(l.z))),
+                    )
+                    let rv = rough.f2_at(idx)
+                    vx.set(rv.x)
+                    vy.set(rv.y)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            padded.store(i.mul(ku(2u32)), vx.get())
+            padded.store(i.mul(ku(2u32)).add(ku(1u32)), vy.get())
+        graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        graphics.shaders.workgroup_barrier()
+        let k2 = graphics.shaders.begin_for(ku(0u32), ku(4u32), 4u32)
+        let i2 = li.add(k2.mul(ku(128u32)))
+        let at = i2.bit_and(ku(7u32)).add(ku(1u32)).add(
+            ku(10u32).mul(i2.shr(ku(3u32)).bit_and(ku(7u32)).add(ku(1u32))),
+        ).add(ku(100u32).mul(i2.shr(ku(6u32)).add(ku(1u32))))
+        let own_x = padded.load(at.mul(ku(2u32)))
+        let own_y = padded.load(at.mul(ku(2u32)).add(ku(1u32)))
+        let phi = graphics.shaders.local_f32(own_x)
+        graphics.shaders.begin_if(phi.get().abs().lt(kf(KM_BAND)))
+            let sum = graphics.shaders.local_f32(kf(0.0f32))
+            let kk = graphics.shaders.begin_for(ku(0u32), ku(27u32), 27u32)
+            let ox = kk.rem(ku(3u32))
+            let oy = kk.div(ku(3u32)).rem(ku(3u32))
+            let oz = kk.div(ku(9u32))
+            let fx = k_sel_u(ox.eq(ku(1u32)), ku(2u32), ku(1u32))
+            let fy = k_sel_u(oy.eq(ku(1u32)), ku(2u32), ku(1u32))
+            let fz = k_sel_u(oz.eq(ku(1u32)), ku(2u32), ku(1u32))
+            let w = fx.mul(fy).mul(fz).to_f32().div(kf(64.0f32))
+            let pidx = at.add(ox).add(ku(10u32).mul(oy)).add(ku(100u32).mul(oz)).sub(ku(111u32))
+            let pv = padded.load(pidx.mul(ku(2u32))).clamp(kf(-KM_BAND), kf(KM_BAND))
+            sum.set(sum.get().add(w.mul(pv)))
+            graphics.shaders.end_for()
+            let band_w = kf(1.0f32).sub(k_smoothstep(kf(0.38f32), kf(KM_BAND), phi.get().abs()))
+            let tt = kf(0.9f32).mul(band_w).mul(k_smoothstep(kf(0.7f32), kf(2.2f32), own_y))
+            phi.set(phi.get().mix(sum.get().sub(kf(KM_SETTLE)), tt))
+        graphics.shaders.end_if()
+        field.set_f(slot.mul(ku(512u32)).add(i2), phi.get())
+        graphics.shaders.end_for()
+        kc_finish(128u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_mesh_classify() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let slot = k_group_idx()
+        let li = graphics.shaders.local_index()
+        let pages_xyz = u3_param(0u32)
+        let keys = rw_buf(16u32)
+        let field = rw_buf(17u32)
+        let info = rw_buf(18u32)
+        let pages = ro_buf(10u32)
+        let bricks = rw_atom_u(24u32)
+        let totals = rw_atom_u(25u32)
+        let cap = km_brick_capacity()
+        let corner = graphics.shaders.shared_f32(729u32)
+        let bits = graphics.shaders.shared_u32(16u32)
+        let sums = graphics.shaders.shared_u32(2u32)
+        let bc_l = graphics.shaders.local_u32(km_brick_count(cap, totals))
+        let bc = bc_l.get()
+        graphics.shaders.uniform_return_if(slot.ge(bc))
+        let b = k_unpage(keys.u(slot), pages_xyz)
+        // Vulkan/Metal do not zero-initialize groupshared memory (unlike WGSL).
+        bits.atomic_store_if(li.lt(ku(16u32)), li, ku(0u32))
+        sums.atomic_store_if(li.lt(ku(2u32)), li, ku(0u32))
+        km_load_corners(b, li, corner, pages_xyz, pages, field, bricks, cap)
+        graphics.shaders.workgroup_barrier()
+        let rc = totals.atomic_load(ku(4u32)).min(bc)
+        let k = graphics.shaders.begin_for(ku(0u32), ku(4u32), 4u32)
+        let i = li.add(k.mul(ku(128u32)))
+        let c = ku3(i.bit_and(ku(7u32)), i.shr(ku(3u32)).bit_and(ku(7u32)), i.shr(ku(6u32)))
+        let at = c.x.add(ku(9u32).mul(c.y.add(ku(9u32).mul(c.z))))
+        let inside = graphics.shaders.local_u32(ku(0u32))
+        let kk = graphics.shaders.begin_for(ku(0u32), ku(8u32), 8u32)
+        let idx = at.add(kk.bit_and(ku(1u32))).add(
+            ku(9u32).mul(kk.shr(ku(1u32)).bit_and(ku(1u32))),
+        ).add(ku(81u32).mul(kk.shr(ku(2u32))))
+        inside.set(inside.get().add(k_sel_u(corner.load(idx).lt(kf(0.0f32)), ku(1u32), ku(0u32))))
+        graphics.shaders.end_for()
+        graphics.shaders.begin_if(inside.get().eq(ku(0u32)).not().and(inside.get().eq(ku(8u32)).not()))
+            bits.atomic_or(i.shr(ku(5u32)), ku(1u32).shl(i.bit_and(ku(31u32))))
+            sums.atomic_add(ku(0u32), ku(1u32))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(slot.lt(rc))
+            let cmask = km_cross_mask(at, corner)
+            sums.atomic_add(ku(1u32), cmask.count_bits())
+        graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        graphics.shaders.workgroup_barrier()
+        graphics.shaders.begin_if(li.lt(ku(16u32)))
+            info.set_u(slot.mul(ku(18u32)).add(li), bits.atomic_load(li))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(li.eq(ku(0u32)))
+            let ib = slot.mul(ku(18u32))
+            info.set_u(ib.add(ku(16u32)), sums.atomic_load(ku(0u32)))
+            info.set_u(ib.add(ku(17u32)), sums.atomic_load(ku(1u32)))
+        graphics.shaders.end_if()
+        kc_finish(128u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_mesh_scan_chunk() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let row = k_group_idx()
+        let li = graphics.shaders.local_index()
+        let info = rw_buf(18u32)
+        let chunks = rw_buf(21u32)
+        let totals = rw_atom_u(25u32)
+        let cap = km_brick_capacity()
+        let lane = graphics.shaders.shared_u32(512u32)
+        let bc_l = graphics.shaders.local_u32(km_brick_count(cap, totals))
+        let bc = bc_l.get()
+        let i = row.mul(ku(256u32)).add(li)
+        let live = i.lt(bc)
+        let own_x = graphics.shaders.local_u32(ku(0u32))
+        let own_y = graphics.shaders.local_u32(ku(0u32))
+        graphics.shaders.begin_if(live)
+            let ib = i.mul(ku(18u32))
+            own_x.set(info.u(ib.add(ku(16u32))))
+            own_y.set(info.u(ib.add(ku(17u32))))
+        graphics.shaders.end_if()
+        lane.store(li.mul(ku(2u32)), own_x.get())
+        lane.store(li.mul(ku(2u32)).add(ku(1u32)), own_y.get())
+        graphics.shaders.workgroup_barrier()
+        let step = graphics.shaders.begin_for(ku(0u32), ku(8u32), 8u32)
+        let s = ku(1u32).shl(step)
+        let smask = ku(2u32).mul(s).sub(ku(1u32)).bit_not()
+        let src = li.bit_and(smask).add(s).sub(ku(1u32))
+        graphics.shaders.begin_if(li.bit_and(s).eq(ku(0u32)).not())
+            let lx = lane.load(li.mul(ku(2u32)))
+            let ly = lane.load(li.mul(ku(2u32)).add(ku(1u32)))
+            let sx = lane.load(src.mul(ku(2u32)))
+            let sy = lane.load(src.mul(ku(2u32)).add(ku(1u32)))
+            lane.store(li.mul(ku(2u32)), lx.add(sx))
+            lane.store(li.mul(ku(2u32)).add(ku(1u32)), ly.add(sy))
+        graphics.shaders.end_if()
+        graphics.shaders.workgroup_barrier()
+        graphics.shaders.end_for()
+        graphics.shaders.begin_if(live)
+            let ob = i.mul(ku(18u32))
+            info.set_u(
+                ob.add(ku(16u32)),
+                lane.load(li.mul(ku(2u32))).sub(own_x.get()),
+            )
+            info.set_u(
+                ob.add(ku(17u32)),
+                lane.load(li.mul(ku(2u32)).add(ku(1u32))).sub(own_y.get()),
+            )
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(li.eq(ku(255u32)))
+            graphics.shaders.begin_if(row.lt(k_ceil_div_u(bc, ku(256u32))))
+                chunks.set_u2_at(row, ku2(lane.load(ku(510u32)), lane.load(ku(511u32))))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        kc_finish(256u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_mesh_scan_top() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let chunks = rw_buf(21u32)
+        let totals = rw_atom_u(25u32)
+        let cap = km_brick_capacity()
+        let n_l = graphics.shaders.local_u32(km_brick_count(cap, totals))
+        let n = n_l.get()
+        let sx = graphics.shaders.local_u32(ku(0u32))
+        let sy = graphics.shaders.local_u32(ku(0u32))
+        let c = graphics.shaders.local_u32(ku(0u32))
+        graphics.shaders.begin_while(|| { c.get().mul(ku(256u32)).lt(n) }, K_UNBOUNDED_ITERS)
+            let own = chunks.u2_at(c.get())
+            chunks.set_u2_at(c.get(), ku2(sx.get(), sy.get()))
+            sx.set(sx.get().add(own.x))
+            sy.set(sy.get().add(own.y))
+            c.set(c.get().add(ku(1u32)))
+        graphics.shaders.end_while()
+        totals.atomic_store(ku(1u32), sx.get())
+        totals.atomic_store(ku(2u32), sy.get())
+        let cc = km_commit_count(cap, totals)
+        graphics.shaders.begin_if(cc.ge(n))
+            totals.atomic_store(ku(6u32), sx.get())
+            totals.atomic_store(ku(7u32), sy.get())
+        graphics.shaders.end_if()
+        kc_finish(1u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_mesh_scan_finish() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = k_flat_id(64u32)
+        let info = rw_buf(18u32)
+        let chunks = rw_buf(21u32)
+        let totals = rw_atom_u(25u32)
+        let cap = km_brick_capacity()
+        let bc = km_brick_count(cap, totals)
+        graphics.shaders.return_if(i.ge(bc))
+        let base = chunks.u2_at(i.div(ku(256u32)))
+        let ib = i.mul(ku(18u32))
+        let v = graphics.shaders.local_u32(info.u(ib.add(ku(16u32))).add(base.x))
+        let q = graphics.shaders.local_u32(info.u(ib.add(ku(17u32))).add(base.y))
+        info.set_u(ib.add(ku(16u32)), v.get())
+        info.set_u(ib.add(ku(17u32)), q.get())
+        let cc = km_commit_count(cap, totals)
+        graphics.shaders.begin_if(i.eq(cc))
+            totals.atomic_store(ku(6u32), v.get())
+            totals.atomic_store(ku(7u32), q.get())
+        graphics.shaders.end_if()
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_mesh_emit_vertices() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let slot = k_group_idx()
+        let li = graphics.shaders.local_index()
+        let pages_xyz = u3_param(0u32)
+        let origin = f3_param(4u32)
+        let dx = f_param(7u32)
+        let keys = rw_buf(16u32)
+        let field = rw_buf(17u32)
+        let info = rw_buf(18u32)
+        let vertices = rw_buf(19u32)
+        let materials = ro_buf(1u32)
+        let strain_a = ro_buf(2u32)
+        let motion = ro_buf(3u32)
+        let place = ro_buf(8u32)
+        let strain_b = ro_buf(9u32)
+        let pages = ro_buf(10u32)
+        let cells = ro_buf(11u32)
+        let bricks = rw_atom_u(24u32)
+        let totals = rw_atom_u(25u32)
+        let cap = km_brick_capacity()
+        let cap_v = u_param(CAP_VERTICES)
+        let corner = graphics.shaders.shared_f32(729u32)
+        let bc_l = graphics.shaders.local_u32(km_brick_count(cap, totals))
+        let bc = bc_l.get()
+        graphics.shaders.uniform_return_if(slot.ge(bc))
+        let coupled = k_coupled()
+        let b = k_unpage(keys.u(slot), pages_xyz)
+        km_load_corners(b, li, corner, pages_xyz, pages, field, bricks, cap)
+        graphics.shaders.workgroup_barrier()
+        let iblk = graphics.shaders.begin_for(ku(0u32), ku(4u32), 4u32)
+        let i = li.add(iblk.mul(ku(128u32)))
+        let ib = slot.mul(ku(18u32))
+        let mword = info.u(ib.add(i.shr(ku(5u32))))
+        let mbit = ku(1u32).shl(i.bit_and(ku(31u32)))
+        graphics.shaders.begin_if(mword.bit_and(mbit).eq(ku(0u32)).not())
+            let c = ku3(i.bit_and(ku(7u32)), i.shr(ku(3u32)).bit_and(ku(7u32)), i.shr(ku(6u32)))
+            let at = c.x.add(ku(9u32).mul(c.y.add(ku(9u32).mul(c.z))))
+            let v = graphics.shaders.local_array_f32(8u32)
+            let kk = graphics.shaders.begin_for(ku(0u32), ku(8u32), 8u32)
+            let cidx = at.add(kk.bit_and(ku(1u32))).add(
+                ku(9u32).mul(kk.shr(ku(1u32)).bit_and(ku(1u32))),
+            ).add(ku(81u32).mul(kk.shr(ku(2u32))))
+            v.store(kk, corner.load(cidx))
+            graphics.shaders.end_for()
+            let sum = LVec3.new(kv3s(kf(0.0f32)))
+            let count = graphics.shaders.local_f32(kf(0.0f32))
+            let axis = graphics.shaders.begin_for(ku(0u32), ku(3u32), 3u32)
+            let step = ku(1u32).shl(axis)
+            let k2 = graphics.shaders.begin_for(ku(0u32), ku(8u32), 8u32)
+            graphics.shaders.begin_if(k2.bit_and(step).eq(ku(0u32)))
+                let p = v.load(k2)
+                let q = v.load(k2.add(step))
+                let pneg = p.lt(kf(0.0f32))
+                let qneg = q.lt(kf(0.0f32))
+                graphics.shaders.begin_if(km_bool_ne(pneg, qneg))
+                    let t = p.div(p.sub(q)).clamp(kf(0.002f32), kf(0.998f32))
+                    let xc = k_sel_f(axis.eq(ku(0u32)), t, k2.bit_and(ku(1u32)).to_f32())
+                    let yc = k_sel_f(axis.eq(ku(1u32)), t, k2.shr(ku(1u32)).bit_and(ku(1u32)).to_f32())
+                    let zc = k_sel_f(axis.eq(ku(2u32)), t, k2.shr(ku(2u32)).to_f32())
+                    sum.add_assign(kv3(xc, yc, zc))
+                    count.set(count.get().add(kf(1.0f32)))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            graphics.shaders.end_for()
+            graphics.shaders.end_for()
+            let v0 = v.load(ku(0u32))
+            let v1 = v.load(ku(1u32))
+            let v2 = v.load(ku(2u32))
+            let v3 = v.load(ku(3u32))
+            let v4 = v.load(ku(4u32))
+            let v5 = v.load(ku(5u32))
+            let v6 = v.load(ku(6u32))
+            let v7 = v.load(ku(7u32))
+            let fc = sum.get().div(kv3s(count.get().max(kf(1.0f32)))).clamp(
+                kv3s(kf(0.002f32)),
+                kv3s(kf(0.998f32)),
+            )
+            let gx = v1.sub(v0).mix(v3.sub(v2), fc.y).mix(v5.sub(v4).mix(v7.sub(v6), fc.y), fc.z)
+            let gy = v2.sub(v0).mix(v3.sub(v1), fc.x).mix(v6.sub(v4).mix(v7.sub(v5), fc.x), fc.z)
+            let gz = v4.sub(v0).mix(v5.sub(v1), fc.x).mix(v6.sub(v2).mix(v7.sub(v3), fc.x), fc.y)
+            let g = kv3(gx, gy, gz)
+            let gl = g.length()
+            let normal = k_sel_v3(
+                gl.gt(kf(1.0e-9f32)),
+                g.div(kv3s(gl.max(kf(1.0e-12f32)))),
+                kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)),
+            )
+            let local = k_u3_to_v3(c).add(fc).times(kf(0.5f32)).add(kv3s(kf(0.5f32)))
+            let lo = k_v3_to_i3(
+                local.sub(kv3s(kf(0.5f32))).sub(kv3s(kf(KM_STATE_REACH))).floor(),
+            ).max(ki3(ki(-4i32), ki(-4i32), ki(-4i32)))
+            let hi = k_v3_to_i3(
+                local.add(kv3s(kf(0.5f32))).add(kv3s(kf(KM_STATE_REACH))).floor(),
+            ).min(ki3(ki(7i32), ki(7i32), ki(7i32)))
+            let state = LVec3.new(kv3s(kf(0.0f32)))
+            let speed = LVec3.new(kv3s(kf(0.0f32)))
+            let weight = graphics.shaders.local_f32(kf(0.0f32))
+            let near = graphics.shaders.local_f32(kf(0.0f32))
+            let span_z = hi.z.sub(lo.z).to_uint().add(ku(1u32))
+            let tz = graphics.shaders.begin_for(ku(0u32), span_z, K_UNBOUNDED_ITERS)
+            let cz = lo.z.add(tz.to_int())
+            let span_y = hi.y.sub(lo.y).to_uint().add(ku(1u32))
+            let ty = graphics.shaders.begin_for(ku(0u32), span_y, K_UNBOUNDED_ITERS)
+            let cy = lo.y.add(ty.to_int())
+            let span_x = hi.x.sub(lo.x).to_uint().add(ku(1u32))
+            let tx = graphics.shaders.begin_for(ku(0u32), span_x, K_UNBOUNDED_ITERS)
+            let cx = lo.x.add(tx.to_int())
+            let range = km_cell_range(b, ki3(cx, cy, cz), pages_xyz, pages, cells)
+            let n = graphics.shaders.begin_for(range.x, range.y, K_UNBOUNDED_ITERS)
+            let attr = strain_b.u(n.mul(ku(4u32)).add(ku(3u32)))
+            graphics.shaders.begin_if(attr.eq(ku(K_DEAD)).not())
+                let d = k_local_of(k_u4_xyz(place.u4_at(n)), b).sub(local)
+                let d2 = d.dot(d)
+                let s = kf(1.0f32).sub(
+                    d2.div(kf(KM_STATE_REACH).mul(kf(KM_STATE_REACH))),
+                )
+                graphics.shaders.begin_if(s.le(kf(0.0f32)).not())
+                    let frac = k_sel_f(
+                        coupled,
+                        kf(1.0f32),
+                        kf(5.0f32).mul(k_fill_of(attr)).min(kf(1.0f32)),
+                    )
+                    let w = s.mul(s).mul(frac)
+                    let place_w = place.f(n.mul(ku(4u32)).add(ku(3u32)))
+                    let strain_w = strain_a.f(n.mul(ku(4u32)).add(ku(3u32)))
+                    let mat_w = materials.f(
+                        attr.bit_and(ku(255u32)).mul(ku(24u32)).add(ku(21u32)),
+                    )
+                    state.add_assign(kv3(place_w, strain_w, mat_w).times(w))
+                    let mv = kv3(
+                        motion.f(n.mul(ku(4u32))),
+                        motion.f(n.mul(ku(4u32)).add(ku(1u32))),
+                        motion.f(n.mul(ku(4u32)).add(ku(2u32))),
+                    )
+                    speed.add_assign(mv.times(w))
+                    weight.set(weight.get().add(w))
+                    near.set(near.get().add(frac))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            graphics.shaders.end_for()
+            graphics.shaders.end_for()
+            graphics.shaders.end_for()
+            graphics.shaders.end_for()
+            let inv = kf(1.0f32).div(weight.get().max(kf(1.0e-6f32)))
+            let at_v = km_vertex_of(b, k_u3_to_i3(c), pages_xyz, bricks, info)
+            graphics.shaders.begin_if(at_v.ge(cap_v))
+                totals.atomic_or(ku(3u32), ku(1u32))
+            graphics.shaders.begin_else()
+                let world = k_u3_to_v3(b).times(kf(4.0f32)).add(local).times(dx).add(origin)
+                let vb = at_v.mul(ku(8u32))
+                vertices.set_f(vb, world.x)
+                vertices.set_f(vb.add(ku(1u32)), world.y)
+                vertices.set_f(vb.add(ku(2u32)), world.z)
+                vertices.set_u(vb.add(ku(3u32)), k_octahedral(normal))
+                let st = state.get().times(inv)
+                let sf0 = st.x.clamp(kf(0.0f32), kf(1.0f32))
+                let sf1 = st.y.clamp(kf(0.0f32), kf(1.0f32))
+                let sf2 = st.z.clamp(kf(0.0f32), kf(1.0f32))
+                let sf3 = kf(1.0f32).sub(near.get().div(kf(24.0f32))).clamp(kf(0.0f32), kf(1.0f32))
+                vertices.set_u(vb.add(ku(4u32)), graphics.shaders.pack4x8unorm(kv4(sf0, sf1, sf2, sf3)))
+                let vel = speed.get().times(inv)
+                vertices.set_u(vb.add(ku(5u32)), graphics.shaders.pack2x16float(vel.xy()))
+                vertices.set_u(
+                    vb.add(ku(6u32)),
+                    graphics.shaders.pack2x16float(kv2(vel.z, kf(0.0f32))),
+                )
+                let spare = c.x
+                    .bit_or(c.y.shl(ku(3u32)))
+                    .bit_or(c.z.shl(ku(6u32)))
+                    .bit_or(b.x.bit_and(ku(127u32)).shl(ku(9u32)))
+                    .bit_or(b.y.bit_and(ku(127u32)).shl(ku(16u32)))
+                    .bit_or(b.z.bit_and(ku(127u32)).shl(ku(23u32)))
+                vertices.set_u(vb.add(ku(7u32)), spare)
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        kc_finish(128u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_mesh_emit_triangles() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let slot = k_group_idx()
+        let li = graphics.shaders.local_index()
+        let pages_xyz = u3_param(0u32)
+        let keys = rw_buf(16u32)
+        let field = rw_buf(17u32)
+        let info = rw_buf(18u32)
+        let triangles = rw_buf(20u32)
+        let pages = ro_buf(10u32)
+        let bricks = rw_atom_u(24u32)
+        let totals = rw_atom_u(25u32)
+        let cap = km_brick_capacity()
+        let cap_t = u_param(CAP_TRIANGLES)
+        let corner = graphics.shaders.shared_f32(729u32)
+        let qscan = graphics.shaders.shared_u32(128u32)
+        let rc = totals.atomic_load(ku(4u32)).min(km_brick_count(cap, totals))
+        graphics.shaders.uniform_return_if(slot.ge(rc))
+        let b = k_unpage(keys.u(slot), pages_xyz)
+        km_load_corners(b, li, corner, pages_xyz, pages, field, bricks, cap)
+        graphics.shaders.workgroup_barrier()
+        let base_c = li.mul(ku(4u32))
+        let own_q = graphics.shaders.local_u32(ku(0u32))
+        let cnt = graphics.shaders.begin_for(ku(0u32), ku(4u32), 4u32)
+        let ci = base_c.add(cnt)
+        let cc = ku3(ci.bit_and(ku(7u32)), ci.shr(ku(3u32)).bit_and(ku(7u32)), ci.shr(ku(6u32)))
+        let cat = cc.x.add(ku(9u32).mul(cc.y.add(ku(9u32).mul(cc.z))))
+        let cmask = km_cross_mask(cat, corner)
+        own_q.set(own_q.get().add(cmask.count_bits()))
+        graphics.shaders.end_for()
+        qscan.store(li, own_q.get())
+        graphics.shaders.workgroup_barrier()
+        let step = graphics.shaders.begin_for(ku(0u32), ku(7u32), 7u32)
+        let s = ku(1u32).shl(step)
+        let smask = ku(2u32).mul(s).sub(ku(1u32)).bit_not()
+        let src = li.bit_and(smask).add(s).sub(ku(1u32))
+        graphics.shaders.begin_if(li.bit_and(s).eq(ku(0u32)).not())
+            qscan.store(li, qscan.load(li).add(qscan.load(src)))
+        graphics.shaders.end_if()
+        graphics.shaders.workgroup_barrier()
+        graphics.shaders.end_for()
+        let out_q = graphics.shaders.local_u32(
+            info.u(slot.mul(ku(18u32)).add(ku(17u32))).add(qscan.load(li)).sub(own_q.get()),
+        )
+        let cnt2 = graphics.shaders.begin_for(ku(0u32), ku(4u32), 4u32)
+        let ci2 = base_c.add(cnt2)
+        let c2 = ku3(ci2.bit_and(ku(7u32)), ci2.shr(ku(3u32)).bit_and(ku(7u32)), ci2.shr(ku(6u32)))
+        let cat2 = c2.x.add(ku(9u32).mul(c2.y.add(ku(9u32).mul(c2.z))))
+        let mask2 = km_cross_mask(cat2, corner)
+        graphics.shaders.begin_if(mask2.eq(ku(0u32)).not())
+            let own_neg = corner.load(cat2).lt(kf(0.0f32))
+            let p = k_u3_to_i3(c2)
+            let axis = graphics.shaders.begin_for(ku(0u32), ku(3u32), 3u32)
+            let abit = ku(1u32).shl(axis)
+            graphics.shaders.begin_if(mask2.bit_and(abit).eq(ku(0u32)).not())
+                let u = ki3(
+                    k_sel_i(axis.eq(ku(2u32)), ki(1i32), ki(0i32)),
+                    k_sel_i(axis.eq(ku(0u32)), ki(1i32), ki(0i32)),
+                    k_sel_i(axis.eq(ku(1u32)), ki(1i32), ki(0i32)),
+                )
+                let w = ki3(
+                    k_sel_i(axis.eq(ku(1u32)), ki(1i32), ki(0i32)),
+                    k_sel_i(axis.eq(ku(2u32)), ki(1i32), ki(0i32)),
+                    k_sel_i(axis.eq(ku(0u32)), ki(1i32), ki(0i32)),
+                )
+                let q0 = km_vertex_of(b, p, pages_xyz, bricks, info)
+                let q1r = km_vertex_of(b, p.sub(u), pages_xyz, bricks, info)
+                let q2 = km_vertex_of(b, p.sub(u).sub(w), pages_xyz, bricks, info)
+                let q3r = km_vertex_of(b, p.sub(w), pages_xyz, bricks, info)
+                let q1 = k_sel_u(own_neg, q1r, q3r)
+                let q3 = k_sel_u(own_neg, q3r, q1r)
+                let tw_at = out_q.get().mul(ku(6u32))
+                out_q.set(out_q.get().add(ku(1u32)))
+                graphics.shaders.begin_if(tw_at.add(ku(6u32)).gt(cap_t))
+                    totals.atomic_or(ku(3u32), ku(1u32))
+                graphics.shaders.begin_else()
+                    triangles.set_u(tw_at, q0)
+                    triangles.set_u(tw_at.add(ku(1u32)), q1)
+                    triangles.set_u(tw_at.add(ku(2u32)), q2)
+                    triangles.set_u(tw_at.add(ku(3u32)), q0)
+                    triangles.set_u(tw_at.add(ku(4u32)), q2)
+                    triangles.set_u(tw_at.add(ku(5u32)), q3)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            graphics.shaders.end_for()
+        graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        kc_finish(128u32, 1u32, 1u32)?
+    }
+}
+
+pub fn prog_couple_mesh_emit_vertices() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let slot = k_group_idx()
+        let li = graphics.shaders.local_index()
+        let pages_xyz = u3_param(0u32)
+        let origin = f3_param(4u32)
+        let dx = f_param(7u32)
+        let keys = rw_buf(16u32)
+        let field = rw_buf(17u32)
+        let info = rw_buf(18u32)
+        let vertices = rw_buf(19u32)
+        let materials = ro_buf(1u32)
+        let strain_a = ro_buf(2u32)
+        let motion = ro_buf(3u32)
+        let place = ro_buf(8u32)
+        let strain_b = ro_buf(9u32)
+        let pages = ro_buf(10u32)
+        let cells = ro_buf(11u32)
+        let wet_stain = ro_buf(13u32)
+        let bricks = rw_atom_u(24u32)
+        let totals = rw_atom_u(25u32)
+        let cap = km_brick_capacity()
+        let cap_v = u_param(CAP_VERTICES)
+        let corner = graphics.shaders.shared_f32(729u32)
+        let r_state2 = kf(1.5f32).mul(kf(1.5f32))
+        let r_stain = kf(1.9f32)
+        let r_stain2 = r_stain.mul(r_stain)
+        let inv_h_state = kf(2.0f32).div(kf(1.5f32))
+        let inv_h_stain = kf(2.0f32).div(r_stain)
+        let bc_l = graphics.shaders.local_u32(km_brick_count(cap, totals))
+        let bc = bc_l.get()
+        graphics.shaders.uniform_return_if(slot.ge(bc))
+        let b = k_unpage(keys.u(slot), pages_xyz)
+        km_load_corners(b, li, corner, pages_xyz, pages, field, bricks, cap)
+        graphics.shaders.workgroup_barrier()
+        let iblk = graphics.shaders.begin_for(ku(0u32), ku(4u32), 4u32)
+        let i = li.add(iblk.mul(ku(128u32)))
+        let ib = slot.mul(ku(18u32))
+        let mword = info.u(ib.add(i.shr(ku(5u32))))
+        let mbit = ku(1u32).shl(i.bit_and(ku(31u32)))
+        graphics.shaders.begin_if(mword.bit_and(mbit).eq(ku(0u32)).not())
+            let c = ku3(i.bit_and(ku(7u32)), i.shr(ku(3u32)).bit_and(ku(7u32)), i.shr(ku(6u32)))
+            let at = c.x.add(ku(9u32).mul(c.y.add(ku(9u32).mul(c.z))))
+            let v = graphics.shaders.local_array_f32(8u32)
+            let kk = graphics.shaders.begin_for(ku(0u32), ku(8u32), 8u32)
+            let cidx = at.add(kk.bit_and(ku(1u32))).add(
+                ku(9u32).mul(kk.shr(ku(1u32)).bit_and(ku(1u32))),
+            ).add(ku(81u32).mul(kk.shr(ku(2u32))))
+            v.store(kk, corner.load(cidx))
+            graphics.shaders.end_for()
+            let sum = LVec3.new(kv3s(kf(0.0f32)))
+            let count = graphics.shaders.local_f32(kf(0.0f32))
+            let axis = graphics.shaders.begin_for(ku(0u32), ku(3u32), 3u32)
+            let step = ku(1u32).shl(axis)
+            let k2 = graphics.shaders.begin_for(ku(0u32), ku(8u32), 8u32)
+            graphics.shaders.begin_if(k2.bit_and(step).eq(ku(0u32)))
+                let p = v.load(k2)
+                let q = v.load(k2.add(step))
+                let pneg = p.lt(kf(0.0f32))
+                let qneg = q.lt(kf(0.0f32))
+                graphics.shaders.begin_if(km_bool_ne(pneg, qneg))
+                    let t = p.div(p.sub(q)).clamp(kf(0.002f32), kf(0.998f32))
+                    let xc = k_sel_f(axis.eq(ku(0u32)), t, k2.bit_and(ku(1u32)).to_f32())
+                    let yc = k_sel_f(axis.eq(ku(1u32)), t, k2.shr(ku(1u32)).bit_and(ku(1u32)).to_f32())
+                    let zc = k_sel_f(axis.eq(ku(2u32)), t, k2.shr(ku(2u32)).to_f32())
+                    sum.add_assign(kv3(xc, yc, zc))
+                    count.set(count.get().add(kf(1.0f32)))
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            graphics.shaders.end_for()
+            graphics.shaders.end_for()
+            let v0 = v.load(ku(0u32))
+            let v1 = v.load(ku(1u32))
+            let v2 = v.load(ku(2u32))
+            let v3 = v.load(ku(3u32))
+            let v4 = v.load(ku(4u32))
+            let v5 = v.load(ku(5u32))
+            let v6 = v.load(ku(6u32))
+            let v7 = v.load(ku(7u32))
+            let fc = sum.get().div(kv3s(count.get().max(kf(1.0f32)))).clamp(
+                kv3s(kf(0.002f32)),
+                kv3s(kf(0.998f32)),
+            )
+            let gx = v1.sub(v0).mix(v3.sub(v2), fc.y).mix(v5.sub(v4).mix(v7.sub(v6), fc.y), fc.z)
+            let gy = v2.sub(v0).mix(v3.sub(v1), fc.x).mix(v6.sub(v4).mix(v7.sub(v5), fc.x), fc.z)
+            let gz = v4.sub(v0).mix(v5.sub(v1), fc.x).mix(v6.sub(v2).mix(v7.sub(v3), fc.x), fc.y)
+            let g = kv3(gx, gy, gz)
+            let gl = g.length()
+            let normal = k_sel_v3(
+                gl.gt(kf(1.0e-9f32)),
+                g.div(kv3s(gl.max(kf(1.0e-12f32)))),
+                kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)),
+            )
+            let local = k_u3_to_v3(c).add(fc).times(kf(0.5f32)).add(kv3s(kf(0.5f32)))
+            let lo = k_v3_to_i3(
+                local.sub(kv3s(kf(0.5f32))).sub(kv3s(r_stain)).floor(),
+            ).max(ki3(ki(-4i32), ki(-4i32), ki(-4i32)))
+            let hi = k_v3_to_i3(
+                local.sub(kv3s(kf(0.5f32))).add(kv3s(r_stain)).floor(),
+            ).min(ki3(ki(7i32), ki(7i32), ki(7i32)))
+            let state_cd_x = graphics.shaders.local_f32(kf(0.0f32))
+            let state_cd_y = graphics.shaders.local_f32(kf(0.0f32))
+            let state_weight = graphics.shaders.local_f32(kf(0.0f32))
+            let speed = LVec3.new(kv3s(kf(0.0f32)))
+            let weight = graphics.shaders.local_f32(kf(0.0f32))
+            let wet_sum = graphics.shaders.local_f32(kf(0.0f32))
+            let stain_amt_sum = graphics.shaders.local_f32(kf(0.0f32))
+            let stain_rgb_sum = LVec3.new(kv3s(kf(0.0f32)))
+            let glaze_sum = graphics.shaders.local_f32(kf(0.0f32))
+            let stain_w_sum = graphics.shaders.local_f32(kf(0.0f32))
+            let near = graphics.shaders.local_f32(kf(0.0f32))
+            let span_z = hi.z.sub(lo.z).to_uint().add(ku(1u32))
+            let tz = graphics.shaders.begin_for(ku(0u32), span_z, K_UNBOUNDED_ITERS)
+            let cz = lo.z.add(tz.to_int())
+            let span_y = hi.y.sub(lo.y).to_uint().add(ku(1u32))
+            let ty = graphics.shaders.begin_for(ku(0u32), span_y, K_UNBOUNDED_ITERS)
+            let cy = lo.y.add(ty.to_int())
+            let span_x = hi.x.sub(lo.x).to_uint().add(ku(1u32))
+            let tx = graphics.shaders.begin_for(ku(0u32), span_x, K_UNBOUNDED_ITERS)
+            let cx = lo.x.add(tx.to_int())
+            let range = km_cell_range(b, ki3(cx, cy, cz), pages_xyz, pages, cells)
+            let n = graphics.shaders.begin_for(range.x, range.y, K_UNBOUNDED_ITERS)
+            let attr = strain_b.u(n.mul(ku(4u32)).add(ku(3u32)))
+            graphics.shaders.begin_if(attr.eq(ku(K_DEAD)).not())
+                let d = k_local_of(k_u4_xyz(place.u4_at(n)), b).sub(local)
+                let d2 = d.dot(d)
+                graphics.shaders.begin_if(d2.ge(r_stain2).not())
+                    graphics.shaders.begin_if(d2.lt(kf(1.44f32)))
+                        near.set(near.get().add(kf(1.0f32)))
+                    graphics.shaders.end_if()
+                    let fill = k_fill_of(attr).max(kf(0.05f32))
+                    let wbits = wet_stain.u4_at(n)
+                    let wg_uv = graphics.shaders.unpack2x16unorm(wbits.x)
+                    let sc_uv = graphics.shaders.unpack2x16unorm(wbits.y)
+                    let rg_uv = graphics.shaders.unpack2x16unorm(wbits.z)
+                    let bm_uv = graphics.shaders.unpack2x16unorm(wbits.w)
+                    let melt_v = bm_uv.y
+                    graphics.shaders.begin_if(d2.lt(r_state2))
+                        let w = km_cubic_bspline(d2.sqrt(), inv_h_state).mul(fill)
+                        graphics.shaders.begin_if(w.gt(kf(0.0f32)))
+                            let w2 = w.mul(w)
+                            let place_w = place.f(n.mul(ku(4u32)).add(ku(3u32)))
+                            let strain_w = strain_a.f(n.mul(ku(4u32)).add(ku(3u32))).max(melt_v)
+                            state_cd_x.set(state_cd_x.get().add(w2.mul(place_w)))
+                            state_cd_y.set(state_cd_y.get().add(w2.mul(strain_w)))
+                            state_weight.set(state_weight.get().add(w2))
+                            let mv = kv3(
+                                motion.f(n.mul(ku(4u32))),
+                                motion.f(n.mul(ku(4u32)).add(ku(1u32))),
+                                motion.f(n.mul(ku(4u32)).add(ku(2u32))),
+                            )
+                            speed.add_assign(mv.times(w))
+                            weight.set(weight.get().add(w))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                    let dn = d.dot(normal)
+                    let dt2 = d2.sub(dn.mul(dn)).max(kf(0.0f32))
+                    let dn145 = dn.mul(kf(1.45f32))
+                    let rs2 = dt2.add(dn145.mul(dn145))
+                    graphics.shaders.begin_if(rs2.lt(r_stain2))
+                        let w_s = km_cubic_bspline(rs2.sqrt(), inv_h_stain).mul(fill)
+                        graphics.shaders.begin_if(w_s.gt(kf(0.0f32)))
+                            let wet = materials.f(
+                                attr.bit_and(ku(255u32)).mul(ku(24u32)).add(ku(21u32)),
+                            ).max(wg_uv.x)
+                            wet_sum.set(wet_sum.get().add(w_s.mul(wet)))
+                            let amt_w = w_s.mul(sc_uv.x)
+                            stain_amt_sum.set(stain_amt_sum.get().add(amt_w))
+                            let rgb3 = kv3(rg_uv.x, rg_uv.y, bm_uv.x)
+                            stain_rgb_sum.add_assign(rgb3.times(amt_w))
+                            glaze_sum.set(glaze_sum.get().add(w_s.mul(wg_uv.y)))
+                            stain_w_sum.set(stain_w_sum.get().add(w_s))
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            graphics.shaders.end_for()
+            graphics.shaders.end_for()
+            graphics.shaders.end_for()
+            graphics.shaders.end_for()
+            let inv = kf(1.0f32).div(weight.get().max(kf(1.0e-6f32)))
+            let inv_state = kf(1.0f32).div(state_weight.get().max(kf(1.0e-6f32)))
+            let inv_s = kf(1.0f32).div(stain_w_sum.get().max(kf(1.0e-6f32)))
+            let at_v = km_vertex_of(b, k_u3_to_i3(c), pages_xyz, bricks, info)
+            graphics.shaders.begin_if(at_v.ge(cap_v))
+                totals.atomic_or(ku(3u32), ku(1u32))
+            graphics.shaders.begin_else()
+                let world = k_u3_to_v3(b).times(kf(4.0f32)).add(local).times(dx).add(origin)
+                let vb = at_v.mul(ku(8u32))
+                vertices.set_f(vb, world.x)
+                vertices.set_f(vb.add(ku(1u32)), world.y)
+                vertices.set_f(vb.add(ku(2u32)), world.z)
+                vertices.set_u(vb.add(ku(3u32)), k_octahedral(normal))
+                let sf0 = state_cd_x.get().mul(inv_state).clamp(kf(0.0f32), kf(1.0f32))
+                let sf1 = state_cd_y.get().mul(inv_state).clamp(kf(0.0f32), kf(1.0f32))
+                let sf2 = wet_sum.get().mul(inv_s).clamp(kf(0.0f32), kf(1.0f32))
+                let sf3 = kf(1.0f32).sub(near.get().div(kf(24.0f32))).clamp(kf(0.0f32), kf(1.0f32))
+                vertices.set_u(vb.add(ku(4u32)), graphics.shaders.pack4x8unorm(kv4(sf0, sf1, sf2, sf3)))
+                let vel = speed.get().times(inv)
+                let glaze_v = glaze_sum.get().mul(inv_s).clamp(kf(0.0f32), kf(1.0f32))
+                vertices.set_u(vb.add(ku(5u32)), graphics.shaders.pack2x16float(vel.xy()))
+                vertices.set_u(
+                    vb.add(ku(6u32)),
+                    graphics.shaders.pack2x16float(kv2(vel.z, glaze_v)),
+                )
+                let amt = stain_amt_sum.get().mul(inv_s).clamp(kf(0.0f32), kf(1.0f32))
+                let denom = stain_amt_sum.get().max(kf(1.0e-8f32))
+                let rgb_cl = stain_rgb_sum.get().div(kv3s(denom)).clamp(
+                    kv3s(kf(0.0f32)),
+                    kv3s(kf(1.0f32)),
+                )
+                let rgb = k_sel_v3(
+                    stain_amt_sum.get().gt(kf(1.0e-8f32)),
+                    rgb_cl,
+                    kv3s(kf(0.0f32)),
+                )
+                vertices.set_u(
+                    vb.add(ku(7u32)),
+                    graphics.shaders.pack4x8unorm(kv4(rgb.x, rgb.y, rgb.z, amt)),
+                )
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.end_for()
+        kc_finish(128u32, 1u32, 1u32)?
+    }
+}

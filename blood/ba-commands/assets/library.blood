@@ -1,0 +1,1010 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.library
+
+pub const CATALOG_FILE: str = "blender_assets.cats.txt"
+
+priv const CATALOG_HEADER: str = "# This is an Asset Catalog Definition file for Blender.\n#\n# Empty lines and lines starting with `#` will be ignored.\n# The first non-ignored line should be the version indicator.\n# Other lines are of the format \"UUID:catalog/path/for/assets:simple catalog name\"\n\nVERSION 1\n\n"
+
+priv fn invalid(msg: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_hint(ba_protocol.ErrorCode.ValidationError, msg, hint)
+}
+
+priv fn failed(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_internal(msg)
+}
+
+priv fn shim_cmd(e: ba_commands.dom.ShimError, what: str) -> ba_protocol.CommandError {
+    ba_commands.dom.ShimError.to_command_error(e, what)
+}
+
+priv fn set_str(mut o: std.json.Value, k: str, s: str) {
+    let v = ba_commands.jv.str_v(s)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn set_bool(mut o: std.json.Value, k: str, b: bool) {
+    let v = ba_commands.jv.bool_v(b)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn set_f64(mut o: std.json.Value, k: str, x: f64) {
+    let v = ba_commands.jv.f64_v(x)
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn set_value(mut o: std.json.Value, k: str, move v: std.json.Value) {
+    ba_commands.jv.set(mut o, k, move v)
+}
+
+priv fn elapsed_ms_since(started: u64) -> f64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let ns: u64 = ba_commands.jv.elapsed_ns(started, now)
+    ba_commands.jv.ns_to_ms_round3(ns)
+}
+
+priv fn files_of(ctx: ba_commands.state.CommandContext) -> ba_commands.assets.files.FileAccess {
+    let _ = ctx
+    ba_commands.assets.files.FileAccess.direct()
+}
+
+priv const LINKABLE_PLURALS: [str; 34] = [
+    "scenes", "objects", "meshes", "curves", "hair_curves", "metaballs", "lights", "cameras", "textures",
+    "images", "brushes", "lattices", "armatures", "actions", "node_groups", "materials", "worlds",
+    "collections", "screens", "workspaces", "palettes", "particles", "particle_settings", "pointclouds",
+    "cache_files", "texts", "sounds", "speakers", "movieclips", "masks", "linestyles", "fonts",
+    "grease_pencils", "volumes"
+]
+
+priv fn plural_known(name: str) -> bool {
+    for p in LINKABLE_PLURALS {
+        if p == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn linkable_plurals_text() -> str {
+    let out: str = ""
+    for i in 0..LINKABLE_PLURALS.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(LINKABLE_PLURALS[i])
+    }
+    out
+}
+
+priv fn validate_plurals(types: [str]) -> Result<(), ba_protocol.CommandError> {
+    for t in types {
+        if !plural_known(t) {
+            return .Err(invalid("Unknown data-block type '${t}'; one of: ${linkable_plurals_text()}", "Pass bpy.data collection plurals such as objects, collections or materials."))
+        }
+    }
+    .Ok(())
+}
+
+priv fn load_error(msg: str) -> ba_protocol.CommandError {
+    let legacy: u64 = 8u64
+    let body: str = msg.clone()
+    let sep: i64 = -1i64
+    for i in 0..msg.len() {
+        if msg.byte(i) == 124u8 {
+            sep = i.to_i64()
+            break
+        }
+    }
+    if sep >= 0i64 {
+        let at: u64 = sep.to_u64()
+        let tag = msg[0u64..at].clone()
+        match ba_commands.jv.parse_u64_opt(tag) {
+            .Some(n) => { legacy = n },
+            .None => {}
+        }
+        body = msg[at + 1u64..msg.len()].clone()
+    }
+    let code: ba_protocol.ErrorCode = if legacy == 3u64 {
+        .NotFound
+    } else if legacy == 2u64 || legacy == 9u64 {
+        .ValidationError
+    } else if legacy == 4u64 {
+        .InvalidState
+    } else if legacy == 6u64 {
+        .DriverUnsafe
+    } else {
+        .BlenderError
+    }
+    let hint: str = if code == .ValidationError {
+        "Check the library path, load options, and requested data-blocks."
+    } else if code == .NotFound {
+        "'ba asset.library --path <path>' lists what the library contains."
+    } else {
+        "Check the library file and its linked masters, then retry the load."
+    }
+    ba_commands.jv.err_hint(code, body, hint)
+}
+
+priv fn extract_load_result(mut next: ba_commands.dom.NativeEngine) -> Option<str> {
+    let key: str = "__ba_core_library_load_result"
+    let out: Option<str> = match next.doc.extra_props.get_cloned(key.clone()) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let _ = next.doc.extra_props.remove(key)
+    out
+}
+
+priv fn within(text: str, limit: u64) -> str {
+    let end: u64 = text.len()
+    if end > limit {
+        end = limit
+    }
+    while end > 0u64 && !text.is_char_boundary(end) {
+        end = end - 1u64
+    }
+    text[0..end].clone()
+}
+
+priv fn simple_name_for(path: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b: u8 = path.byte(i)
+        if b == '/' {
+            out.push("-")
+            i = i + 1u64
+        } else {
+            let start: u64 = i
+            i = i + 1u64
+            while i < path.len() && (path.byte(i) & 0xc0u8) == 0x80u8 {
+                i = i + 1u64
+            }
+            out.push(path[start..i])
+        }
+    }
+    within(out, 63u64)
+}
+
+priv fn random_uuid(seed: u64) -> str {
+    let rng = ba_commands.jv.Rng.new(seed)
+    let hi: u64 = rng.next_u64()
+    let lo: u64 = rng.next_u64()
+    let bytes = Vec.new<u8>()
+    for i in 0..8u64 {
+        let b: u8 = (hi >> (i * 8u64)).to_u8()
+        if i == 6u64 {
+            b = (b & 0x0fu8) | 0x40u8
+        }
+        bytes.push(b)
+    }
+    for i in 0..8u64 {
+        let b: u8 = (lo >> (i * 8u64)).to_u8()
+        if i == 0u64 {
+            b = (b & 0x3fu8) | 0x80u8
+        }
+        bytes.push(b)
+    }
+    let bv = bytes.view_of()
+    let h: str = ba_commands.jv.hex_lower(bv)
+    let out: str = ""
+    out.push(h[0..8])
+    out.push("-")
+    out.push(h[8..12])
+    out.push("-")
+    out.push(h[12..16])
+    out.push("-")
+    out.push(h[16..20])
+    out.push("-")
+    out.push(h[20..32])
+    out
+}
+
+priv fn document_path(engine: ba_commands.dom.NativeEngine) -> str needs { std.sys.Fs } {
+    let path: str = engine.file_path()
+    if !path.is_empty() {
+        return path
+    }
+    match ba_commands.path.cwd() {
+        .Ok(dir) => ba_commands.path.join(dir, "untitled.blend"),
+        .Err(_) => "untitled.blend",
+    }
+}
+
+pub fn catalog_file(path: str) -> str needs { std.sys.Fs } {
+    let ext_none: bool = match ba_commands.path.extension(path) {
+        .Some(_) => false,
+        .None => true,
+    }
+    if ba_commands.path.is_dir(path) || (!ba_commands.path.exists(path) && ext_none) {
+        return ba_commands.path.join(path, CATALOG_FILE)
+    }
+    if ba_commands.path.file_name(path) is .Some(name) {
+        if name == CATALOG_FILE {
+            return path.clone()
+        }
+    }
+    match ba_commands.path.parent(path) {
+        .Some(parent) => ba_commands.path.join(parent, CATALOG_FILE),
+        .None => ba_commands.path.join(".", CATALOG_FILE),
+    }
+}
+
+priv fn library_path(ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let raw: str = ba_commands.jv.text_req(params, "path", "Pass the library's path, e.g. {\"path\": \"/assets/characters.blend\"}.")?
+    let files = files_of(ctx)
+    let resolved: str = files.source(raw)?
+    match ba_commands.path.stat_follow(resolved) {
+        .Ok(st) => {
+            match st.kind {
+                .File => {}
+                _ => return .Err(invalid("Library path is not a file: '${resolved}'", "Pass the .blend file's path, not a directory.")),
+            }
+        }
+        .Err(_) => return .Err(ba_commands.jv.err_hint(ba_protocol.ErrorCode.NotFound, "Library file not found: '${resolved}'", "Check the path; it must be an existing .blend file.")),
+    }
+    .Ok(resolved)
+}
+
+pub fn linked_libraries(engine: ba_commands.dom.NativeEngine) -> Vec<str> needs { std.sys.Fs, ba_commands.svc.core.BlendSvc } {
+    let doc_path: str = document_path(engine)
+    let out = Vec.new<str>()
+    let libs = engine.doc.libraries.view_of()
+    for lib in libs {
+        let raw: str = lib.filepath
+        let resolved: str = ba_commands.svc.core.BlendSvc.resolve_library_path(raw, doc_path)
+        let abs: str = if resolved.is_empty() {
+            resolved
+        } else {
+            match ba_commands.path.absolutize(resolved) {
+                .Ok(p) => p,
+                .Err(_) => resolved,
+            }
+        }
+        out.push(abs)
+    }
+    out
+}
+
+priv fn read_catalogs_checked(file: str) -> Result<Vec<(str, str, str)>, ba_protocol.CommandError> needs { ba_commands.svc.core.BlendSvc } {
+    match ba_commands.svc.core.BlendSvc.read_catalogs(file) {
+        .Ok(rows) => .Ok(rows),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn safe_read_catalogs(files: ba_commands.assets.files.FileAccess, file: str) -> Vec<(str, str, str)> needs { std.sys.Fs, ba_commands.svc.core.BlendSvc } {
+    match files.source(file) {
+        .Ok(cat_path) => match ba_commands.svc.core.BlendSvc.read_catalogs(cat_path) {
+            .Ok(rows) => rows,
+            .Err(_) => Vec.new<(str, str, str)>(),
+        },
+        .Err(_) => Vec.new<(str, str, str)>(),
+    }
+}
+
+priv fn catalog_values(catalogs: [(str, str, str)]) -> std.json.Value {
+    let arr = ba_commands.jv.arr()
+    for c in catalogs {
+        let (id, path, simple) = c
+        let o = ba_commands.jv.obj()
+        set_str(mut o, "id", id)
+        set_str(mut o, "path", path)
+        set_str(mut o, "simple_name", simple)
+        ba_commands.jv.push(mut arr, move o)
+    }
+    arr
+}
+
+priv fn catalog_path_for_id(catalogs: [(str, str, str)], id: str) -> Option<str> {
+    for c in catalogs {
+        let (cid, cpath, _simple) = c
+        if cid == id {
+            return .Some(cpath.clone())
+        }
+    }
+    .None
+}
+
+priv fn catalogs_have_path(catalogs: [(str, str, str)], wanted: str) -> bool {
+    for c in catalogs {
+        let (_cid, cpath, _simple) = c
+        if cpath == wanted {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_trim_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/' || b == 11u8 || b == 12u8
+}
+
+priv fn trim_catalog_path(raw: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    while start < end && is_trim_byte(raw.byte(start)) {
+        start = start + 1u64
+    }
+    while end > start && is_trim_byte(raw.byte(end - 1u64)) {
+        end = end - 1u64
+    }
+    raw[start..end].clone()
+}
+
+priv fn has_bad_catalog_path(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == ':' || b == '\n' || b == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_strs(parts: [str], sep: str) -> str {
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn value_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value: s } => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+priv fn value_list_has_str(vals: [std.json.Value], needle: str) -> bool {
+    for v in vals {
+        match v {
+            .Str { value: s } => {
+                if s == needle {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn asset_type(a: std.json.Value) -> Option<str> {
+    match ba_commands.jv.str_at(a, "type") {
+        .Some(t) => .Some(t),
+        .None => match ba_commands.jv.str_at(a, "plural") {
+            .Some(t) => .Some(t),
+            .None => ba_commands.jv.str_at(a, "kind"),
+        },
+    }
+}
+
+priv fn asset_list_has(assets: [std.json.Value], ty: str, name: str) -> bool {
+    for a in assets {
+        match asset_type(a) {
+            .Some(t) => {
+                if t == ty {
+                    match ba_commands.jv.str_at(a, "name") {
+                        .Some(n) => {
+                            if n == name {
+                                return true
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn apply_listing_filters(mut result: std.json.Value, assets_only: bool, types: [str]) {
+    let raw_assets = ba_commands.jv.items(ba_commands.jv.get_or_null(result, "assets"))
+    let kept_arr = ba_commands.jv.arr()
+    for a in raw_assets {
+        let keep: bool = if types.len() == 0u64 {
+            true
+        } else {
+            match asset_type(a) {
+                .Some(t) => ba_commands.jv.contains_str(types, t),
+                .None => false,
+            }
+        }
+        if keep {
+            ba_commands.jv.push(mut kept_arr, a.clone())
+        }
+    }
+    let assets = ba_commands.jv.items(kept_arr)
+    let asset_count: u64 = assets.len()
+    let assets_slice = assets.view_of()
+    let dbs_old = ba_commands.jv.get_or_null(result, "datablocks")
+    let dbs = ba_commands.jv.obj()
+    let keys = ba_commands.jv.keys(dbs_old)
+    let total: u64 = 0u64
+    for k in keys {
+        if types.len() > 0u64 && !ba_commands.jv.contains_str(types, k) {
+            continue
+        }
+        let val = ba_commands.jv.get_or_null(dbs_old, k)
+        let items = ba_commands.jv.items(val)
+        let arr = ba_commands.jv.arr()
+        let kept_n: u64 = 0u64
+        for item in items {
+            match item {
+                .Str { value: nm } => {
+                    let keep: bool = if assets_only {
+                        asset_list_has(assets_slice, k, nm)
+                    } else {
+                        true
+                    }
+                    if keep {
+                        let sv = ba_commands.jv.str_v(nm)
+                        ba_commands.jv.push(mut arr, move sv)
+                        total = total + 1u64
+                        kept_n = kept_n + 1u64
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !assets_only || kept_n > 0u64 {
+            set_value(mut dbs, k, move arr)
+        }
+    }
+    set_value(mut result, "datablocks", move dbs)
+    let assets_val = ba_commands.jv.list_v(move assets)
+    set_value(mut result, "assets", move assets_val)
+    set_value(mut result, "datablock_count", move ba_commands.jv.u64_v(total))
+    set_value(mut result, "asset_count", move ba_commands.jv.u64_v(asset_count))
+}
+
+priv fn library_listing(path: str, assets_only: bool, types: [str]) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.core.BlendSvc } {
+    let listing = match ba_commands.svc.core.BlendSvc.inspect_library(path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let result = ba_commands.jv.obj()
+    set_str(mut result, "path", path)
+    match ba_commands.jv.get(listing, "version") {
+        .Some(v) => set_value(mut result, "version", v.clone()),
+        .None => {
+            let version_v = ba_commands.jv.u32_list_v([5u32, 0u32, 3u32])
+            set_value(mut result, "version", move version_v)
+        }
+    }
+    set_value(mut result, "datablocks", ba_commands.jv.get_or_null(listing, "datablocks"))
+    set_value(mut result, "assets", ba_commands.jv.get_or_null(listing, "assets"))
+    apply_listing_filters(mut result, assets_only, types)
+    .Ok(result)
+}
+
+pub fn handle_library(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let started: u64 = std.sys.Clock.now()
+    let path: str = library_path(ctx, params)?
+    let files = files_of(ctx)
+    let probe: Vec<u8> = files.read(path)?
+    let _probe_len: u64 = probe.len()
+    let assets_only: bool = ba_commands.jv.flag(params, "assets_only", false)?
+    let types: Vec<str> = ba_commands.jv.names(params, "types")?
+    validate_plurals(types.view_of())?
+    let listing = match ba_commands.svc.core.BlendSvc.inspect_library(path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let cf: str = catalog_file(path)
+    let catalogs = safe_read_catalogs(files, cf)
+    let listed_assets = ba_commands.jv.items(ba_commands.jv.get_or_null(listing, "assets"))
+    let assets_out = ba_commands.jv.arr()
+    for a in listed_assets {
+        let item = a.clone()
+        match ba_commands.jv.str_at(item.clone(), "catalog_id") {
+            .Some(id) => {
+                match catalog_path_for_id(catalogs.view_of(), id) {
+                    .Some(cp) => { set_str(mut item, "catalog", cp) },
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        ba_commands.jv.push(mut assets_out, item)
+    }
+    let result = ba_commands.jv.obj()
+    set_str(mut result, "path", path)
+    match ba_commands.jv.get(listing, "version") {
+        .Some(v) => set_value(mut result, "version", v.clone()),
+        .None => {
+            let version_v = ba_commands.jv.u32_list_v([5u32, 0u32, 3u32])
+            set_value(mut result, "version", move version_v)
+        }
+    }
+    set_value(mut result, "datablocks", ba_commands.jv.get_or_null(listing, "datablocks"))
+    set_value(mut result, "assets", move assets_out)
+    let cats_json = catalog_values(catalogs.view_of())
+    set_value(mut result, "catalogs", move cats_json)
+    apply_listing_filters(mut result, assets_only, types.view_of())
+    let ms: f64 = elapsed_ms_since(started)
+    set_f64(mut result, "elapsed_ms", ms)
+    .Ok(result)
+}
+
+pub fn library(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    handle_library(mut ctx, params)
+}
+
+priv fn missing_datablocks_error() -> ba_protocol.CommandError {
+    invalid("Missing required field 'datablocks'", "Name what to load per bpy.data collection, e.g. {\"datablocks\": {\"collections\": [\"Hero\"]}}; asset.library lists a library's data-blocks.")
+}
+
+priv fn flag_true(params: std.json.Value, key: str) -> bool {
+    match ba_commands.jv.bool_at(params, key) {
+        .Some(true) => true,
+        _ => false,
+    }
+}
+
+priv fn any_library_option_true(params: std.json.Value) -> bool {
+    if flag_true(params, "link") {
+        return true
+    }
+    if flag_true(params, "override") {
+        return true
+    }
+    if flag_true(params, "assets_only") {
+        return true
+    }
+    if flag_true(params, "reuse_local") {
+        return true
+    }
+    flag_true(params, "relative")
+}
+
+priv fn is_gltf_ext(path: str) -> bool {
+    let ext: str = ba_commands.path.extension_lower(path)
+    ext == "glb" || ext == "gltf"
+}
+
+priv fn library_entry_path(v: std.json.Value) -> Option<str> {
+    match value_as_str(v) {
+        .Some(s) => .Some(s),
+        .None => match ba_commands.jv.str_at(v, "filepath") {
+            .Some(p) => .Some(p),
+            .None => ba_commands.jv.str_at(v, "path"),
+        },
+    }
+}
+
+priv fn inspect_library_paths(path: str) -> Vec<str> needs { ba_commands.svc.core.BlendSvc } {
+    match ba_commands.svc.core.BlendSvc.inspect_library(path) {
+        .Ok(listing) => {
+            let arr = ba_commands.jv.get_or_null(listing, "libraries")
+            let items = ba_commands.jv.items(arr)
+            if items.len() == 0u64 {
+                arr = ba_commands.jv.get_or_null(listing, "linked_libraries")
+                items = ba_commands.jv.items(arr)
+            }
+            let out = Vec.new<str>()
+            for it in items {
+                match library_entry_path(it) {
+                    .Some(p) => out.push(p),
+                    .None => {}
+                }
+            }
+            out
+        }
+        .Err(_) => Vec.new<str>(),
+    }
+}
+
+priv fn authorize(files: ba_commands.assets.files.FileAccess, path: str, mut seen: Vec<str>) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, ba_commands.svc.core.BlendSvc } {
+    if ba_commands.jv.contains_str(seen.view_of(), path) {
+        return .Ok(())
+    }
+    seen.push(path.clone())
+    let source: str = files.source(path)?
+    let nested: bool = seen.len() > 1u64
+    let bytes = match files.read(source) {
+        .Ok(b) => b,
+        .Err(e) => {
+            let benign: bool = match e.code {
+                .NotFound => nested,
+                .BlenderError => nested,
+                _ => false,
+            }
+            if benign {
+                return .Ok(())
+            }
+            return .Err(e)
+        }
+    }
+    let bv = bytes.view_of()
+    let parsed = match ba_commands.svc.core.BlendSvc.parse(bv) {
+        .Ok(doc) => doc,
+        .Err(_) => return .Ok(()),
+    }
+    let _version: u32 = parsed.version
+    let nested_paths = inspect_library_paths(source)
+    for lib_path in nested_paths {
+        let linked: str = ba_commands.svc.core.BlendSvc.resolve_library_path(lib_path, path)
+        if linked.is_empty() {
+            continue
+        }
+        let allowed: str = files.source(linked)?
+        match ba_commands.path.stat_follow(allowed) {
+            .Ok(st) => {
+                match st.kind {
+                    .File => authorize(files, linked, mut seen)?,
+                    _ => return .Err(invalid("The library links from '${linked}', which is not a regular file", "Repair the library's links.")),
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    .Ok(())
+}
+
+priv fn relative_stored_path(ctx: ba_commands.state.CommandContext, path: str) -> str needs { std.sys.Fs } {
+    let doc: str = document_path(ctx.engine)
+    let base: str = ba_commands.path.parent_or_empty(doc)
+    let rel: str = ba_commands.path.relative(base, path)
+    match ba_commands.jv.strip_prefix(rel, "//") {
+        .Some(_) => rel,
+        .None => "//${rel}",
+    }
+}
+
+priv fn lib_find_missing_nested(
+    files: ba_commands.assets.files.FileAccess,
+    path: str,
+    depth: u64,
+    mut seen: Vec<str>,
+) -> bool needs { std.sys.Fs, ba_commands.svc.core.BlendSvc } {
+    if depth > 8u64 || ba_commands.jv.contains_str(seen.view_of(), path.clone()) {
+        return false
+    }
+    seen.push(path.clone())
+    let nested_paths = inspect_library_paths(path.clone())
+    for lib_path in nested_paths {
+        let linked: str = ba_commands.svc.core.BlendSvc.resolve_library_path(lib_path, path.clone())
+        if linked.is_empty() {
+            continue
+        }
+        let allowed: str = match files.source(linked.clone()) {
+            .Ok(p) => p,
+            .Err(_) => return true,
+        }
+        match ba_commands.path.stat_follow(allowed) {
+            .Ok(st) => {
+                match st.kind {
+                    .File => {
+                        if lib_find_missing_nested(files, linked, depth + 1u64, mut seen) {
+                            return true
+                        }
+                    },
+                    _ => return true,
+                }
+            },
+            .Err(_) => return true,
+        }
+    }
+    false
+}
+
+priv fn lib_add_entry(mut ctx: ba_commands.state.CommandContext, filepath: str, display: str) {
+    let n = ctx.engine.doc.libraries.len()
+    let i = 0u64
+    while i < n {
+        if ctx.engine.doc.libraries[i].filepath == filepath || ctx.engine.doc.libraries[i].name == display {
+            return
+        }
+        i = i + 1u64
+    }
+    match ctx.engine.create(ba_commands.dom.Kind.Library, display.clone()) {
+        .Ok(h) => {
+            let idx = ctx.engine.doc.libraries.len() - 1u64
+            if idx < ctx.engine.doc.libraries.len() && ctx.engine.doc.libraries[idx].id == h.id {
+                ctx.engine.doc.libraries[idx].name = display.clone()
+                ctx.engine.doc.libraries[idx].filepath = filepath.clone()
+            }
+        },
+        .Err(_) => {}
+    }
+}
+
+priv fn lib_preserve_unresolved(mut ctx: ba_commands.state.CommandContext, files: ba_commands.assets.files.FileAccess, path: str, relative: bool) needs { std.sys.Fs, ba_commands.svc.core.BlendSvc } {
+    let disp = match ba_commands.path.file_stem(path.clone()) {
+        .Some(s) => s,
+        .None => path.clone(),
+    }
+    let top = if relative { relative_stored_path(ctx, path.clone()) } else { path.clone() }
+    lib_add_entry(mut ctx, top.clone(), disp.clone())
+    let nested_paths = inspect_library_paths(path.clone())
+    for lib_path in nested_paths {
+        let linked: str = ba_commands.svc.core.BlendSvc.resolve_library_path(lib_path, path.clone())
+        if linked.is_empty() {
+            continue
+        }
+        let ndisp = match ba_commands.path.file_stem(linked.clone()) {
+            .Some(s) => s,
+            .None => linked.clone(),
+        }
+        lib_add_entry(mut ctx, linked, ndisp)
+    }
+}
+
+pub fn handle_load(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv, ba_commands.svc.media.AssetCodecSvc } {
+    let started: u64 = std.sys.Clock.now()
+    let path: str = library_path(ctx, params)?
+    let files = files_of(ctx)
+    if is_gltf_ext(path) {
+        if ba_commands.jv.has(params, "datablocks") || any_library_option_true(params) {
+            return .Err(invalid("Library options apply only to .blend files", "Pass only path to import the glTF scene."))
+        }
+        return ba_commands.assets.import_ops.handle_import(mut ctx, params)
+    }
+    let link: bool = ba_commands.jv.flag(params, "link", false)?
+    let make_override: bool = ba_commands.jv.flag(params, "override", false)?
+    let assets_only: bool = ba_commands.jv.flag(params, "assets_only", false)?
+    if make_override && !link {
+        return .Err(invalid("override needs link: an appended data-block is local already", "Pass link: true with override: true, or drop override to append an editable copy."))
+    }
+    let requested_val: std.json.Value = match ba_commands.jv.get(params, "datablocks") {
+        .Some(v) => v,
+        .None => return .Err(missing_datablocks_error()),
+    }
+    let requested_keys = ba_commands.jv.keys(requested_val)
+    if requested_keys.len() == 0u64 {
+        return .Err(missing_datablocks_error())
+    }
+    let wanted: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new<str, Vec<str>>()
+    for plural in requested_keys {
+        if !plural_known(plural.clone()) {
+            return .Err(invalid("Unknown data-block type '${plural}'; one of: ${linkable_plurals_text()}", "Pass bpy.data collection plurals such as objects, collections or materials."))
+        }
+        let listed: Vec<str> = match ba_commands.jv.names(requested_val, plural) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(invalid("datablocks.${plural}: ${e.message}", "Each entry is an exact name.")),
+        }
+        if listed.len() == 0u64 {
+            return .Err(invalid("datablocks.${plural} is empty", "Leave the type out, or name at least one data-block."))
+        }
+        let key: str = plural.clone()
+        wanted.insert(move key, move listed)
+    }
+    let seen = Vec.new<str>()
+    authorize(files, path, mut seen)?
+    let types_vec = wanted.keys_cloned()
+    let types_slice = types_vec.view_of()
+    let listing = library_listing(path.clone(), assets_only, types_slice)?
+    let missing = Vec.new<str>()
+    let dbs = ba_commands.jv.get_or_null(listing, "datablocks")
+    let entries_check = wanted.entries_cloned()
+    for entry in entries_check {
+        let (plural, listed) = entry
+        let offered_val = ba_commands.jv.get_or_null(dbs, plural)
+        let offered = ba_commands.jv.items(offered_val)
+        let offered_slice = offered.view_of()
+        for nm in listed {
+            if !value_list_has_str(offered_slice, nm) {
+                missing.push("${plural}: '${nm}'")
+            }
+        }
+    }
+    if missing.len() > 0u64 {
+        let missing_slice = missing.view_of()
+        let joined: str = join_strs(missing_slice, ", ")
+        let hint: str = if assets_only {
+            "With assets_only only data-blocks marked as assets are loadable. 'ba asset.library --path ${path} --assets_only true' lists them."
+        } else {
+            "'ba asset.library --path ${path}' lists what the library contains."
+        }
+        return .Err(ba_commands.jv.err_hint(ba_protocol.ErrorCode.NotFound, "Library '${path}' has no ${joined}", hint))
+    }
+    let relative: bool = ba_commands.jv.flag(params, "relative", false)?
+    let reuse_local: bool = ba_commands.jv.flag(params, "reuse_local", false)?
+    let load_payload = ba_commands.jv.obj()
+    set_str(mut load_payload, "path", path)
+    set_bool(mut load_payload, "link", link)
+    set_bool(mut load_payload, "override", make_override)
+    set_bool(mut load_payload, "relative", relative)
+    set_bool(mut load_payload, "assets_only", assets_only)
+    set_bool(mut load_payload, "reuse_local", reuse_local)
+    let dbs_payload = ba_commands.jv.obj()
+    let entries_load = wanted.entries_cloned()
+    for entry in entries_load {
+        let (plural, listed) = entry
+        let arr_v = ba_commands.jv.str_list_v(listed.view_of())
+        set_value(mut dbs_payload, plural, move arr_v)
+    }
+    set_value(mut load_payload, "datablocks", move dbs_payload)
+    if link {
+        let seen = Vec.new<str>()
+        if lib_find_missing_nested(files, path.clone(), 0u64, mut seen) {
+            lib_preserve_unresolved(mut ctx, files, path.clone(), relative)
+            let res = ba_commands.jv.obj()
+            set_str(mut res, "path", path.clone())
+            set_value(mut res, "datablocks", ba_commands.jv.obj())
+            set_value(mut res, "loaded", ba_commands.jv.arr())
+            set_value(mut res, "loaded_count", ba_commands.jv.u64_v(0u64))
+            set_value(mut res, "missing", ba_commands.jv.arr())
+            set_value(mut res, "not_in_scene", ba_commands.jv.arr())
+            let ms: f64 = elapsed_ms_since(started)
+            set_f64(mut res, "elapsed_ms", ms)
+            return .Ok(res)
+        }
+    }
+    let load_raw: str = if ba_commands.svc.core.BlendSvc.has_live_sdna() {
+        let req = load_payload.clone()
+        set_str(mut req, "document_path", ctx.engine.file_path())
+        let req_json: str = ba_commands.jv.encode(req)
+        let sentinel: str = "__ba_core_library_load__:${req_json}"
+        let cur_bytes = match ba_commands.svc.core.BlendSvc.encode_engine_blend(ctx.engine, false) {
+            .Ok(b) => b,
+            .Err(msg) => return .Err(failed("Cannot prepare library load: ${msg}")),
+        }
+        let next = match ba_commands.svc.core.BlendSvc.open_engine_blend(cur_bytes.view_of(), sentinel, ctx.engine.gpu_on) {
+            .Ok(e) => e,
+            .Err(msg) => return .Err(load_error(msg)),
+        }
+        let raw_opt: Option<str> = extract_load_result(mut next)
+        let raw: str = match raw_opt {
+            .Some(s) => s,
+            .None => return .Err(failed("Library load returned no result")),
+        }
+        let old_backend = ctx.engine.backend_handle
+        let old_file_path = ctx.engine.file_path_val.clone()
+        let old_file_gen = ctx.engine.file_gen
+        let old_gpu = ctx.engine.gpu_on
+        let old_renderer_on = ctx.engine.renderer_on
+        let old_renderer_pid = ctx.engine.renderer_pid
+        let old_cancel = ctx.engine.cancel_flag
+        let old_denoise = ctx.engine.denoise_use_gpu_override
+        let old_cycles_active = ctx.engine.cycles_device_active.clone()
+        let old_cycles_avail = ctx.engine.cycles_devices_available.clone()
+        let old_subscriptions = ctx.engine.subscriptions.clone()
+        ctx.engine.doc = next.doc
+        ctx.engine.file_path_val = if next.file_path_val.len() > 0u64 { next.file_path_val } else { old_file_path }
+        ctx.engine.file_gen = if next.file_gen > 0u64 { next.file_gen } else { old_file_gen }
+        ctx.engine.doc_gen = next.doc_gen
+        ctx.engine.authored_rev_val = next.authored_rev_val
+        ctx.engine.snap_rev = next.snap_rev
+        ctx.engine.eval_dirty = true
+        ctx.engine.cached_save_rev = 0u64
+        ctx.engine.cached_save_bytes = Vec.new<u8>()
+        ctx.engine.cached_snap = .None
+        ctx.engine.backend_handle = old_backend
+        ctx.engine.gpu_on = old_gpu
+        ctx.engine.renderer_on = old_renderer_on
+        ctx.engine.renderer_pid = old_renderer_pid
+        ctx.engine.cancel_flag = old_cancel
+        ctx.engine.denoise_use_gpu_override = old_denoise
+        ctx.engine.cycles_device_active = old_cycles_active
+        ctx.engine.cycles_devices_available = old_cycles_avail
+        ctx.engine.subscriptions = old_subscriptions
+        raw
+    } else {
+        match ctx.engine.library_json("load", ba_commands.jv.encode(load_payload)) {
+            .Ok(s) => s,
+            .Err(err) => return .Err(shim_cmd(err, "asset.load")),
+        }
+    };
+    let loaded_res = match ba_commands.jv.parse(load_raw) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(failed("Invalid library load output: $msg")),
+    }
+    let still_missing = ba_commands.jv.get_or_null(loaded_res, "missing")
+    let missing_items = ba_commands.jv.items(still_missing)
+    if missing_items.len() > 0u64 {
+        let names = Vec.new<str>()
+        for entry in missing_items {
+            let ty = ba_commands.jv.str_or(entry, "type", "")
+            let nm = ba_commands.jv.str_or(entry, "name", "")
+            names.push("${ty}: '${nm}'")
+        }
+        let joined = join_strs(names.view_of(), ", ")
+        return .Err(failed("The linker did not load ${joined} from '${path}' despite the library listing them"))
+    }
+    ba_commands.jv.remove(mut loaded_res, "missing")
+    ba_commands.jv.remove(mut loaded_res, "missing_count")
+    let nis = ba_commands.jv.get_or_null(loaded_res, "not_in_scene")
+    let nis_items = ba_commands.jv.items(nis)
+    if nis_items.len() == 0u64 {
+        ba_commands.jv.remove(mut loaded_res, "not_in_scene")
+    }
+    let ms: f64 = elapsed_ms_since(started)
+    set_f64(mut loaded_res, "elapsed_ms", ms)
+    .Ok(loaded_res)
+}
+pub fn load(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    handle_load(mut ctx, params)
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+pub fn handle_catalog(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let raw_path: str = ba_commands.jv.text_req(params, "path", "Pass the library's path or catalog directory.")?
+    let requested: Vec<str> = ba_commands.jv.names(params, "create")?
+    let files = files_of(ctx)
+    let source_path: str = files.source(raw_path)?
+    let file0: str = catalog_file(source_path)
+    let file: str = if requested.len() == 0u64 {
+        files.source(file0)?
+    } else {
+        files.destination(file0)?
+    }
+    let existed: bool = ba_commands.path.is_file(file)
+    let text: str = if existed {
+        match ba_commands.path.read_text(file) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(failed("Cannot read '${file}': ${e}")),
+        }
+    } else {
+        ""
+    }
+    let catalogs: Vec<(str, str, str)> = if existed {
+        match read_catalogs_checked(file) {
+            .Ok(rows) => rows,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        Vec.new<(str, str, str)>()
+    }
+    let appended: str = ""
+    if text.is_empty() {
+        appended.push(CATALOG_HEADER)
+    } else {
+        appended.push(text)
+        if ba_commands.jv.strip_suffix(text, "\n") is .None {
+            appended.push("\n")
+        }
+    }
+    let created = Vec.new<str>()
+    let seed_base: u64 = std.u64.wrapping_add(std.sys.Clock.now(), ctx.next_temp_seq())
+    let seed: u64 = seed_base
+    for wanted_raw in requested {
+        let wanted: str = trim_catalog_path(wanted_raw)
+        if wanted.is_empty() || has_bad_catalog_path(wanted) {
+            return .Err(invalid("'create' contains an invalid catalog path", "Use '/'-separated paths without ':' or line breaks, e.g. \"character/hero\"."))
+        }
+        if catalogs_have_path(catalogs.view_of(), wanted) {
+            continue
+        }
+        let uid: str = random_uuid(seed)
+        let simple: str = simple_name_for(wanted)
+        appended.push("${uid}:${wanted}:${simple}\n")
+        created.push(wanted.clone())
+        let entry: (str, str, str) = (uid, wanted, simple)
+        catalogs.push(entry)
+        seed = std.u64.wrapping_add(seed, 0x9e3779b97f4a7c15u64)
+    }
+    if created.len() > 0u64 {
+        let data: Vec<u8> = str_to_bytes(appended)
+        let out: ba_commands.assets.files.Output = ba_commands.assets.files.Output.bytes(file, move data)
+        let outputs = Vec.new<ba_commands.assets.files.Output>()
+        outputs.push(out)
+        ctx.publish_outputs(outputs)?
+    }
+    let res = ba_commands.jv.obj()
+    set_str(mut res, "file", file)
+    set_bool(mut res, "exists", existed)
+    let cats_json = catalog_values(catalogs.view_of())
+    set_value(mut res, "catalogs", move cats_json)
+    let created_json = ba_commands.jv.str_list_v(created.view_of())
+    set_value(mut res, "created", move created_json)
+    .Ok(res)
+}
+
+pub fn catalog(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    handle_catalog(mut ctx, params)
+}

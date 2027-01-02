@@ -1,0 +1,1018 @@
+// SPDX-License-Identifier: MIT
+// Live RenderBackend layer for ba_ffi: persistent Cycles LiveRenderer workers
+// (stored behind ba_host.SLOT_MISC_20), live preview rasterization through the
+// core DOM, GPU/CPU texture baking through ba_bake_gpu/ba_imaging, and Cycles
+// worker baking through ba_core.cycles_live.
+namespace ba_ffi
+
+priv struct lr_WarmEntry {
+    priv worker_id: u64
+    priv binary: str
+    priv device: str
+    priv renderer: ba_core.cycles_live.LiveRenderer
+}
+
+priv struct lr_WarmTable {
+    priv next_id: u64
+    priv entries: Vec<lr_WarmEntry>
+}
+
+priv fn lr_ensure_table() -> () needs { ba_host.HostOs } fails { FfiError } {
+    if ba_host.slot_is_occupied(ba_host.SLOT_MISC_20) {
+        return
+    }
+    let table = lr_WarmTable {
+        next_id: 1u64,
+        entries: Vec.new<lr_WarmEntry>(),
+    }
+    let put_res = ba_host.slot_put<lr_WarmTable>(ba_host.SLOT_MISC_20, move table)
+    match put_res {
+        .Ok(_) => {
+            if ba_host.slot_is_occupied(ba_host.SLOT_MISC_20) {
+                return
+            }
+            fail err_engine("failed to initialize warm renderer table")
+        }
+        .Err(msg) => {
+            if ba_host.slot_is_occupied(ba_host.SLOT_MISC_20) {
+                return
+            }
+            fail err_engine(msg)
+        }
+    }
+}
+
+priv fn lr_table_add(
+    binary: str,
+    device: str,
+    renderer: ba_core.cycles_live.LiveRenderer,
+) -> u64 needs { ba_host.HostOs } fails { FfiError } {
+    lr_ensure_table()?
+    match ba_host.slot_with<lr_WarmTable, u64>(ba_host.SLOT_MISC_20, { mut t => {
+        let id = if t.next_id == 0u64 { 1u64 } else { t.next_id }
+        t.next_id = std.u64.wrapping_add(id, 1u64)
+        t.entries.push(lr_WarmEntry {
+            worker_id: id,
+            binary: binary.clone(),
+            device: device.clone(),
+            renderer: renderer,
+        })
+        id
+    }}) {
+        .Ok(id) => id,
+        .Err(msg) => fail err_engine(msg),
+    }
+}
+
+priv fn lr_table_get(worker_id: u64) -> Option<ba_core.cycles_live.LiveRenderer> needs { ba_host.HostOs } {
+    if worker_id == 0u64 || !ba_host.slot_is_occupied(ba_host.SLOT_MISC_20) {
+        return .None
+    }
+    match ba_host.slot_with<lr_WarmTable, Option<ba_core.cycles_live.LiveRenderer>>(ba_host.SLOT_MISC_20, { t => {
+        for e in t.entries.view_of() {
+            if e.worker_id == worker_id {
+                return .Some(e.renderer)
+            }
+        }
+        .None
+    }}) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+priv fn lr_table_take(worker_id: u64) -> Option<lr_WarmEntry> needs { ba_host.HostOs } {
+    if worker_id == 0u64 || !ba_host.slot_is_occupied(ba_host.SLOT_MISC_20) {
+        return .None
+    }
+    match ba_host.slot_with<lr_WarmTable, Option<lr_WarmEntry>>(ba_host.SLOT_MISC_20, { mut t => {
+        let idx = Option<u64>.None
+        let i: u64 = 0u64
+        while i < t.entries.len() {
+            if t.entries[i].worker_id == worker_id {
+                idx = .Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        match idx {
+            .Some(at) => t.entries.try_remove(at),
+            .None => .None,
+        }
+    }}) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+priv fn lr_snapshot_from_bsg1(desc: [u8], arena: [u8]) -> ba_scene_graph.Snapshot fails { FfiError } {
+    let parsed_res = ba_scene_graph.wire_parse(desc)
+    let parsed = match parsed_res {
+        .Ok(v) => v,
+        .Err(e) => fail err_invalid("invalid BSG1 descriptor: ${ba_scene_graph.BsgError.format(e)}"),
+    }
+    let entries = parsed.2
+    let packed = Vec.new<u8>()
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let size = e.byte_len
+        if size > 0u64 {
+            if cursor > arena.len() || size > arena.len() - cursor {
+                fail err_invalid("BSG1 arena is truncated")
+            }
+            packed.push_bytes(arena[cursor..cursor + size])
+        }
+        let padded: u64 = if size == 0u64 { 64u64 } else { ((size + 63u64) / 64u64) * 64u64 }
+        if padded > std.u64.MAX - cursor {
+            fail err_invalid("BSG1 arena offset overflow")
+        }
+        cursor = cursor + padded
+        i = i + 1u64
+    }
+    let snap_res = ba_scene_graph.Snapshot.read_payloads(desc, packed.view_of(), packed.len())
+    match snap_res {
+        .Ok(s) => s,
+        .Err(e) => fail err_invalid("invalid BSG1 payloads: ${ba_scene_graph.BsgError.format(e)}"),
+    }
+}
+
+priv fn lr_warm_spawn(binary: str, device: str) -> u64 needs {
+    ba_host.HostOs,
+    ba_core.CoreOs,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+} fails { FfiError } {
+    let samples = Vec.with_capacity<u32>(1u64)
+    samples.push(1u32)
+    let cfg = ba_core.cycles_live.LiveConfig.new(binary.clone(), 1u32, 1u32, samples).with_device(device.clone())
+    let snap_res = ba_core.dom.empty_snapshot()
+    let snap = match snap_res {
+        .Ok(s) => s,
+        .Err(e) => fail err_engine(ba_core.dom.ShimError.format(e)),
+    }
+    let store = ba_core.store.SceneStore.new(snap)
+    let start_res: Result<ba_core.cycles_live.LiveRenderer, ba_core.Error> = ba_core.cycles_live.LiveRenderer.start_idle(store, cfg)
+    let renderer = match start_res {
+        .Ok(r) => r,
+        .Err(e) => fail err_engine(ba_core.Error.format(e)),
+    }
+    let add_res: Result<u64, FfiError> = try lr_table_add(binary, device, renderer)
+    match add_res {
+        .Ok(id) => id,
+        .Err(e) => {
+            renderer.destroy()
+            fail e.clone()
+        },
+    }
+}
+
+priv fn lr_warm_submit(
+    worker_id: u64,
+    desc: [u8],
+    arena: [u8],
+    width: u32,
+    height: u32,
+    samples: u32,
+    denoise: bool,
+) -> u64 needs {
+    ba_host.HostOs,
+    ba_core.CoreOs,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+} fails { FfiError } {
+    let renderer = match lr_table_get(worker_id) {
+        .Some(r) => r,
+        .None => fail err_invalid("unknown warm Cycles worker id ${worker_id}"),
+    }
+    let snapshot = lr_snapshot_from_bsg1(desc, arena)?
+    let target = if samples < 1u32 { 1u32 } else { samples }
+    let marks = Vec.with_capacity<u32>(1u64)
+    marks.push(target)
+    let submit_res: Result<u64, ba_core.Error> = ba_core.cycles_live.LiveRenderer.submit_render_with_linear(
+        mut renderer,
+        snapshot,
+        width,
+        height,
+        marks,
+        denoise,
+        true,
+    )
+    match submit_res {
+        .Ok(id) => id,
+        .Err(e) => fail err_engine(ba_core.Error.format(e)),
+    }
+}
+
+priv fn lr_warm_recv_request(worker_id: u64, request_id: u64) -> RenderedFrame needs {
+    ba_host.HostOs,
+    ba_core.CoreOs,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+} fails { FfiError } {
+    let renderer = match lr_table_get(worker_id) {
+        .Some(r) => r,
+        .None => fail err_invalid("unknown warm Cycles worker id ${worker_id}"),
+    }
+    let recv_res: Result<ba_core.cycles_live.LiveFrame, ba_core.Error> = ba_core.cycles_live.LiveRenderer.recv_request(renderer, request_id)
+    let frame = match recv_res {
+        .Ok(f) => f,
+        .Err(e) => fail err_engine(ba_core.Error.format(e)),
+    }
+    let depth = Vec.new<f32>()
+    RenderedFrame {
+        width: frame.width,
+        height: frame.height,
+        samples_done: frame.samples_done,
+        rgba8: frame.rgba8,
+        linear_rgba: frame.linear,
+        depth: depth,
+    }
+}
+
+priv fn lr_warm_close(worker_id: u64) needs {
+    ba_host.HostOs,
+    ba_core.CoreOs,
+    std.sys.Fs,
+} {
+    match lr_table_take(worker_id) {
+        .Some(entry) => {
+            entry.renderer.destroy()
+        }
+        .None => {}
+    }
+}
+
+priv fn lr_cmd_from_scene(scene: SceneState) -> ba_commands.dom.NativeEngine needs {
+    ba_core.CoreOs,
+    std.sys.Fs,
+    std.sys.Env,
+} fails { FfiError } {
+    match cmd_engine_from_scene(scene) {
+        .Ok(e) => e,
+        .Err(err) => fail err_engine("converting scene to command engine: ${err}"),
+    }
+}
+
+priv fn lr_core_from_scene(scene: SceneState) -> ba_core.dom.NativeEngine needs {
+    ba_core.CoreOs,
+    std.sys.Fs,
+    std.sys.Env,
+    ba_farm.FarmOs,
+} fails { FfiError } {
+    let cmd = lr_cmd_from_scene(scene)?
+    match ba_host.core_engine_from_cmd(cmd) {
+        .Ok(core) => core,
+        .Err(msg) => fail err_engine("converting command engine to core engine: ${msg}"),
+    }
+}
+
+priv fn lr_render_preview(
+    scene: SceneState,
+    preset: PreviewPreset,
+    width: u32,
+    height: u32,
+    device: PreviewDevice,
+    flags: PreviewFlags,
+) -> RenderedFrame needs {
+    ba_core.CoreOs,
+    std.sys.Fs,
+    std.sys.Env,
+    graphics.gpu.Gpu,
+    ba_farm.FarmOs,
+} fails { FfiError } {
+    let core = lr_core_from_scene(scene)?
+    defer core.close()
+    let settings = ba_core.preview_raster.Settings.default()
+    settings.width = width.to_u64()
+    settings.height = height.to_u64()
+    settings.preset = match preset {
+        .Workbench => ba_core.preview_raster.Preset.Workbench,
+        .Wireframe => ba_core.preview_raster.Preset.Wireframe,
+    }
+    if flags.transparent {
+        settings.background = [0u8, 0u8, 0u8, 0u8]
+    }
+    let want_gpu = match device {
+        .Cpu => false,
+        .Gpu => true,
+        .Auto => true,
+    }
+    let use_gpu = want_gpu && ba_host.gpu_available()
+    core.set_gpu_enabled(use_gpu)
+    let dev = if use_gpu {
+        ba_core.preview_raster.Device.Gpu
+    } else {
+        ba_core.preview_raster.Device.Cpu
+    }
+    let out_res: Result<ba_core.dom.render.RenderOutput, ba_core.dom.ShimError> = core.render_preview_output_opts(settings, dev, flags.need_depth)
+    let out = match out_res {
+        .Ok(v) => v,
+        .Err(e) => fail err_engine(ba_core.dom.ShimError.format(e)),
+    }
+    let linear = preview_rgba_to_linear(out.rgba.view_of())
+    RenderedFrame {
+        width: out.width,
+        height: out.height,
+        samples_done: 0u32,
+        rgba8: out.rgba,
+        linear_rgba: linear,
+        depth: out.depth,
+    }
+}
+
+priv fn lr_find_uv_layer(mesh: MeshData, want: Option<str>) -> Option<Vec<[f32; 2]>> {
+    let corner_count = mesh.corner_count()
+    match want {
+        .Some(name) => {
+            for layer in mesh.uv_layers.view_of() {
+                if layer.name == name {
+                    if layer.uvs.len() != corner_count {
+                        return Option<Vec<[f32; 2]>>.Some(Vec.new<[f32; 2]>())
+                    }
+                    return .Some(layer.uvs.clone())
+                }
+            }
+            .None
+        }
+        .None => {
+            if mesh.uv_layers.len() == 0u64 {
+                return .None
+            }
+            let uv_idx = mesh.active_uv.to_u64()
+            if uv_idx >= mesh.uv_layers.len() {
+                uv_idx = 0u64
+            }
+            let layer = mesh.uv_layers[uv_idx].clone()
+            if layer.uvs.len() != corner_count {
+                return Option<Vec<[f32; 2]>>.Some(Vec.new<[f32; 2]>())
+            }
+            .Some(layer.uvs)
+        }
+    }
+}
+
+priv fn lr_mesh_has_uv_layer(mesh: MeshData, want: Option<str>) -> bool {
+    match want {
+        .Some(name) => {
+            for layer in mesh.uv_layers.view_of() {
+                if layer.name == name {
+                    return !layer.uvs.is_empty()
+                }
+            }
+            false
+        }
+        .None => {
+            if mesh.uv_layers.len() == 0u64 {
+                return false
+            }
+            let idx = mesh.active_uv.to_u64()
+            let use_idx = if idx >= mesh.uv_layers.len() { 0u64 } else { idx }
+            !mesh.uv_layers[use_idx].uvs.is_empty()
+        },
+    }
+}
+
+priv fn lr_normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len = std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if len > 1e-20f32 && std.f32.is_finite(len) {
+        return [v[0] / len, v[1] / len, v[2] / len]
+    }
+    [0.0f32, 0.0f32, 1.0f32]
+}
+
+priv fn lr_triangles_from_mesh(
+    scene: SceneState,
+    obj_id: u32,
+    want: Option<str>,
+    require_uv: bool,
+) -> Vec<ba_bake_gpu.Triangle> needs { ba_core.CoreOs } fails { FfiError } {
+    let pair = scene.resolve_mesh_obj(obj_id)?
+    let mi = pair.1
+    let obj = scene.objects[pair.0].clone()
+    let mesh = scene.meshes[mi].clone()
+    let has_uv = lr_mesh_has_uv_layer(mesh.clone(), want.clone())
+    if require_uv && !has_uv {
+        match want {
+            .Some(name) => fail err_invalid("UV map '${name}' not found on object '${obj.name}'"),
+            .None => fail err_invalid("object '${obj.name}' has no UV map"),
+        }
+    }
+    let uv_opt = lr_find_uv_layer(mesh.clone(), want)
+    let corner_count = mesh.corner_count()
+    let uvs: Vec<[f32; 2]> = match uv_opt {
+        .Some(v) => {
+            if v.len() != corner_count && !v.is_empty() {
+                fail err_invalid("the UV map of object '${obj.name}' does not match its face corners")
+            }
+            v
+        }
+        .None => Vec.new<[f32; 2]>(),
+    }
+    let corner_verts: Vec<u32> = if mesh.face_offsets.len() >= 2u64 {
+        mesh.corner_verts.clone()
+    } else {
+        if mesh.indices.len() % 3u64 != 0u64 {
+            fail err_invalid("mesh '${mesh.name}' has an invalid triangle index count")
+        }
+        mesh.indices.clone()
+    }
+    let face_offsets: Vec<u32> = if mesh.face_offsets.len() >= 2u64 {
+        mesh.face_offsets.clone()
+    } else {
+        let n = corner_verts.len() / 3u64
+        let offs = Vec.with_capacity<u32>(n + 1u64)
+        let i: u64 = 0u64
+        while i <= n {
+            offs.push((i * 3u64).to_u32())
+            i = i + 1u64
+        }
+        offs
+    }
+    let wm = scene.world_matrix(obj_id)?
+    let has_vertex_normals = mesh.normals.len() == mesh.positions.len() && mesh.positions.len() > 0u64
+    let tri_out = Vec.new<ba_bake_gpu.Triangle>()
+    let face_count = face_offsets.len() - 1u64
+    let f: u64 = 0u64
+    while f < face_count {
+        let start = face_offsets[f].to_u64()
+        let end = face_offsets[f + 1u64].to_u64()
+        if end > corner_verts.len() || start > end {
+            fail err_invalid("mesh '${mesh.name}' has malformed face offsets")
+        }
+        if end - start >= 3u64 {
+            let mat: u32 = if f < mesh.material_indices.len() {
+                mesh.material_indices[f]
+            } else {
+                0u32
+            }
+            let c0 = start
+            let k: u64 = 1u64
+            while k + 1u64 < end - start {
+                let c1 = start + k
+                let c2 = start + k + 1u64
+                let v0 = corner_verts[c0].to_u64()
+                let v1 = corner_verts[c1].to_u64()
+                let v2 = corner_verts[c2].to_u64()
+                if v0 >= mesh.positions.len() || v1 >= mesh.positions.len() || v2 >= mesh.positions.len() {
+                    fail err_invalid("mesh '${mesh.name}' has an out-of-range vertex index")
+                }
+                let p0v = wm.transform_point(Vec3.from_arr(mesh.positions[v0]))
+                let p1v = wm.transform_point(Vec3.from_arr(mesh.positions[v1]))
+                let p2v = wm.transform_point(Vec3.from_arr(mesh.positions[v2]))
+                let p0 = [p0v.x, p0v.y, p0v.z]
+                let p1 = [p1v.x, p1v.y, p1v.z]
+                let p2 = [p2v.x, p2v.y, p2v.z]
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]]
+                let fn_raw = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ]
+                let fn_norm = lr_normalize3(fn_raw)
+                let corners = Vec.with_capacity<ba_bake_gpu.Corner>(3u64)
+                let corners_v = Vec.with_capacity<u32>(3u64)
+                corners_v.push(v0.to_u32())
+                corners_v.push(v1.to_u32())
+                corners_v.push(v2.to_u32())
+                let corner_ids = Vec.with_capacity<u64>(3u64)
+                corner_ids.push(c0)
+                corner_ids.push(c1)
+                corner_ids.push(c2)
+                let pos_arr = [p0, p1, p2]
+                let ci: u64 = 0u64
+                while ci < 3u64 {
+                    let vid = corners_v[ci]
+                    let cid = corner_ids[ci]
+                    let n_oriented = if has_vertex_normals {
+                        let nv = Mat4.transform_vec(wm, Vec3.from_arr(mesh.normals[vid.to_u64()])).normalize_or(Vec3.unit_z())
+                        [nv.x, nv.y, nv.z]
+                    } else {
+                        fn_norm
+                    }
+                    let uv: [f32; 2] = if cid < uvs.len() {
+                        uvs[cid]
+                    } else {
+                        [0.0f32, 0.0f32]
+                    }
+                    corners.push(ba_bake_gpu.Corner {
+                        position: pos_arr[ci],
+                        normal: n_oriented,
+                        uv: uv,
+                        color: [1.0f32, 1.0f32, 1.0f32],
+                    })
+                    ci = ci + 1u64
+                }
+                let c_arr: [ba_bake_gpu.Corner; 3] = [corners[0u64], corners[1u64], corners[2u64]]
+                tri_out.push(ba_bake_gpu.Triangle {
+                    corners: c_arr,
+                    material: mat,
+                })
+                k = k + 1u64
+            }
+        }
+        f = f + 1u64
+    }
+    tri_out
+}
+
+priv fn lr_exec_bake(
+    low: Vec<ba_bake_gpu.Triangle>,
+    high_opt: Option<Vec<ba_bake_gpu.Triangle>>,
+    cage_opt: Option<Vec<ba_bake_gpu.Triangle>>,
+    settings: ba_bake_gpu.Settings,
+) -> ba_bake_gpu.Bake needs { graphics.gpu.Gpu, std.sys.Env } fails { ba_bake_gpu.Error } {
+    let use_gpu = ba_host.gpu_available()
+    match high_opt {
+        .Some(hv) => {
+            match cage_opt {
+                .Some(cv) => {
+                    let b = if use_gpu {
+                        ba_bake_gpu.bake(low.view_of(), .Some(hv.view_of()), .Some(cv.view_of()), settings)?
+                    } else {
+                        ba_bake_gpu.bake_cpu(low.view_of(), .Some(hv.view_of()), .Some(cv.view_of()), settings)?
+                    }
+                    b
+                }
+                .None => {
+                    let b = if use_gpu {
+                        ba_bake_gpu.bake(low.view_of(), .Some(hv.view_of()), Option<[ba_bake_gpu.Triangle]>.None, settings)?
+                    } else {
+                        ba_bake_gpu.bake_cpu(low.view_of(), .Some(hv.view_of()), Option<[ba_bake_gpu.Triangle]>.None, settings)?
+                    }
+                    b
+                }
+            }
+        }
+        .None => {
+            match cage_opt {
+                .Some(cv) => {
+                    let b = if use_gpu {
+                        ba_bake_gpu.bake(low.view_of(), Option<[ba_bake_gpu.Triangle]>.None, .Some(cv.view_of()), settings)?
+                    } else {
+                        ba_bake_gpu.bake_cpu(low.view_of(), Option<[ba_bake_gpu.Triangle]>.None, .Some(cv.view_of()), settings)?
+                    }
+                    b
+                }
+                .None => {
+                    let b = if use_gpu {
+                        ba_bake_gpu.bake(low.view_of(), Option<[ba_bake_gpu.Triangle]>.None, Option<[ba_bake_gpu.Triangle]>.None, settings)?
+                    } else {
+                        ba_bake_gpu.bake_cpu(low.view_of(), Option<[ba_bake_gpu.Triangle]>.None, Option<[ba_bake_gpu.Triangle]>.None, settings)?
+                    }
+                    b
+                }
+            }
+        }
+    }
+}
+
+priv fn lr_bake_to_file(
+    scene: SceneState,
+    target_id: u32,
+    sources: [u32],
+    config: BaBakeConfig,
+    out_path: str,
+) -> () needs {
+    ba_core.CoreOs,
+    std.sys.Fs,
+    std.sys.Env,
+    graphics.gpu.Gpu,
+} fails { FfiError } {
+    let map_kind = match ba_bake_gpu.MapKind.from_u32(config.map_kind) {
+        .Some(m) => m,
+        .None => fail err_invalid("unknown bake map_kind (0..=8)"),
+    }
+    let format = match ba_bake_gpu.Format.from_u32(config.format) {
+        .Some(f) => f,
+        .None => fail err_invalid("unknown bake format (0=Png8, 1=Png16, 2=Exr32)"),
+    }
+    let maps = Vec.with_capacity<ba_bake_gpu.MapKind>(1u64)
+    maps.push(map_kind)
+    let settings = ba_bake_gpu.Settings {
+        resolution: config.resolution,
+        maps: maps,
+        format: format,
+        directx: config.directx != 0u32,
+        aa: config.aa,
+        ao_samples: config.ao_samples,
+        ao_distance: config.ao_distance,
+        cage_extrusion: config.cage_extrusion,
+        max_ray_distance: config.max_ray_distance,
+        margin_px: config.margin_px,
+    }
+    let val_res: Result<(), ba_bake_gpu.Error> = try ba_bake_gpu.Settings.validate(settings)
+    match val_res {
+        .Ok(_) => {},
+        .Err(e) => fail err_invalid(e.message),
+    }
+    let low = lr_triangles_from_mesh(scene.clone(), target_id, .None, true)?
+    let high_obj: Option<u32> = if config.high_id != BA_INVALID_ID && config.high_id != target_id {
+        .Some(config.high_id)
+    } else {
+        let pick = Option<u32>.None
+        for sid in sources {
+            if sid != target_id && sid != config.cage_id {
+                pick = .Some(sid)
+                break
+            }
+        }
+        pick
+    }
+    let high_opt: Option<Vec<ba_bake_gpu.Triangle>> = match high_obj {
+        .Some(hid) => .Some(lr_triangles_from_mesh(scene.clone(), hid, .None, false)?),
+        .None => .None,
+    }
+    let cage_opt: Option<Vec<ba_bake_gpu.Triangle>> = if config.cage_id != BA_INVALID_ID && config.cage_id != target_id {
+        .Some(lr_triangles_from_mesh(scene.clone(), config.cage_id, .None, false)?)
+    } else {
+        .None
+    }
+    let bake_res: Result<ba_bake_gpu.Bake, ba_bake_gpu.Error> = try lr_exec_bake(low, high_opt, cage_opt, settings)
+    let bake = match bake_res {
+        .Ok(b) => b,
+        .Err(e) => fail err_engine(e.message),
+    }
+    ba_imaging.ensure_parent_dir(out_path.clone()) catch {
+        e => fail err_invalid(e.message),
+    }
+    let paths = Vec.with_capacity<str>(1u64)
+    paths.push(out_path.clone())
+    let write_res: Result<(), ba_bake_gpu.Error> = try bake.write(paths.view_of())
+    match write_res {
+        .Ok(_) => (),
+        .Err(e) => fail err_io("writing bake output '${out_path}': ${e.message}"),
+    }
+}
+
+priv fn lr_image_from_bake_output(
+    path: str,
+    is_exr: bool,
+    name: str,
+    source_path: Option<str>,
+) -> ImageData needs { std.sys.Fs } fails { FfiError } {
+    if is_exr {
+        let read_res: Result<ba_imaging.exr_io.DecodedExrRgba, ba_imaging.Error> = try ba_imaging.exr_io.read_exr_rgba_from_file(path.clone(), .None)
+        let dec = match read_res {
+            .Ok(d) => d,
+            .Err(e) => fail err_invalid(e.message),
+        }
+        let flat = Vec.with_capacity<f32>(dec.pixels.len() * 4u64)
+        for px in dec.pixels {
+            flat.push(px[0])
+            flat.push(px[1])
+            flat.push(px[2])
+            flat.push(px[3])
+        }
+        return ImageData {
+            id: 0u32,
+            name: name.clone(),
+            width: dec.width,
+            height: dec.height,
+            color_space: "Linear Rec.709",
+            alpha_mode: "straight",
+            source_path: source_path.clone(),
+            packed: true,
+            pixels: ImagePixels.Rgba32f { data: flat },
+        }
+    }
+    let bytes_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone())
+    let bytes = match bytes_res {
+        .Ok(b) => b,
+        .Err(e) => fail err_io_sys(e),
+    }
+    let dec_res: Result<ba_imaging.PngDecoded, ba_imaging.Error> = try ba_imaging.png_decode_rgba8(bytes.view_of())
+    let dec = match dec_res {
+        .Ok(d) => d,
+        .Err(e) => fail err_invalid(e.message),
+    }
+    ImageData {
+        id: 0u32,
+        name: name.clone(),
+        width: dec.header.width,
+        height: dec.header.height,
+        color_space: "sRGB",
+        alpha_mode: "straight",
+        source_path: source_path.clone(),
+        packed: true,
+        pixels: ImagePixels.Rgba8 { data: dec.rgba8 },
+    }
+}
+
+priv fn lr_bake_cam_transform(eye: [f32; 3], target: [f32; 3]) -> Transform {
+    let e = Vec3.from_arr(eye)
+    let t = Vec3.from_arr(target)
+    let d = match t.sub(e).try_normalize() {
+        .Some(v) => v,
+        .None => Vec3.unit_z(),
+    }
+    let up = if std.f32.abs(d.z) > 0.99999f32 { Vec3.unit_y() } else { Vec3.unit_z() }
+    let right = d.cross(up).normalize_or(Vec3.unit_x())
+    let up_cam = right.cross(d)
+    let rot_mat = Mat4.from_cols(
+        [right.x, right.y, right.z, 0.0f32],
+        [up_cam.x, up_cam.y, up_cam.z, 0.0f32],
+        [-d.x, -d.y, -d.z, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    )
+    Transform {
+        location: eye,
+        rotation: rot_mat.to_quat().to_euler_xyz(),
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }
+}
+
+priv fn lr_bake_ensure_camera(mut snap: SceneState) -> () fails { FfiError } {
+    let active_ok = false
+    if snap.active_camera is .Some(raw) {
+        if snap.find_camera_idx(raw) is .Some(_) {
+            for i in 0u64..snap.objects.len() {
+                if snap.objects[i].kind == BA_OBJ_CAMERA {
+                    if snap.objects[i].data_id is .Some(did) {
+                        if did == raw {
+                            active_ok = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if active_ok { return }
+    for i in 0u64..snap.objects.len() {
+        if snap.objects[i].kind == BA_OBJ_CAMERA {
+            if snap.objects[i].data_id is .Some(did) {
+                if snap.find_camera_idx(did) is .Some(_) {
+                    snap.active_camera = .Some(did)
+                    return
+                }
+            }
+        }
+    }
+    if !snap.cameras.is_empty() {
+        let cid = snap.cameras[0u64].id
+        let cname = snap.unique_object_name(snap.cameras[0u64].name.clone())
+        let oid = snap.alloc_obj_id()?
+        let eye = snap.cameras[0u64].cam.eye
+        let target = snap.cameras[0u64].cam.target
+        let obj = SceneObject.new(oid, cname, BA_OBJ_CAMERA, .Some(cid))
+        obj.transform = lr_bake_cam_transform(eye, target)
+        snap.objects.push(move obj)
+        snap.active_camera = .Some(cid)
+        snap.edited = true
+        return
+    }
+    let cid = snap.alloc_id()?
+    let oid = snap.alloc_obj_id()?
+    let cname = snap.unique_object_name("Camera")
+    let eye = [0.0f32, -4.0f32, 1.0f32]
+    let target = [0.0f32, 0.0f32, 0.0f32]
+    let spec = BaCamera {
+        eye: eye,
+        target: target,
+        lens_mm: 35.0f32,
+        focus_m: 0.0f32,
+        fstop: 0.0f32,
+        shutter: 0.0f32,
+        shutter_open: 0.0f32,
+        shutter_close: 0.0f32,
+        continuous: 0u32,
+    }
+    let data = CameraData {
+        id: cid,
+        name: cname.clone(),
+        cam: spec,
+        ex: .None,
+        clip_start: 0.1f32,
+        clip_end: 1000.0f32,
+        sensor_width: 36.0f32,
+        shift_x: 0.0f32,
+        shift_y: 0.0f32,
+        ortho: false,
+        ortho_scale: 6.0f32,
+        dof_enabled: false,
+        dof_distance: 0.0f32,
+        dof_fstop: 0.0f32,
+        dof_blades: 0u32,
+        dof_ratio: 1.0f32,
+        dof_rotation: 0.0f32,
+        dof_target: .None,
+        shutter: 0.0f32,
+        keys_loc: Vec.new<(u32, [f32; 3])>(),
+        keys_target: Vec.new<(u32, [f32; 3])>(),
+        keys_lens: Vec.new<(u32, f32)>(),
+        keys_focus: Vec.new<(u32, f32)>(),
+        keys_fstop: Vec.new<(u32, f32)>(),
+    }
+    snap.cameras.push(move data)
+    let obj = SceneObject.new(oid, cname, BA_OBJ_CAMERA, .Some(cid))
+    obj.transform = lr_bake_cam_transform(eye, target)
+    snap.objects.push(move obj)
+    snap.active_camera = .Some(cid)
+    snap.edited = true
+}
+
+priv fn lr_bake_cycles(
+    scene: SceneState,
+    req: CyclesBakeRequest,
+) -> Option<ImageData> needs {
+    FfiOs,
+    ba_core.CoreOs,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    ba_farm.FarmOs,
+} fails { FfiError } {
+    if req.width == 0u32 || req.height == 0u32 || req.samples == 0u32 {
+        fail err_invalid("bake dimensions and samples must be positive")
+    }
+    if req.margin > std.i32.MAX.to_u64() {
+        fail err_invalid("bake margin is out of range")
+    }
+    let snap = scene.clone()
+    if req.frame is .Some(f) {
+        if f > 2147483647u32 {
+            fail err_invalid("frame outside scene range")
+        }
+        snap.frame_current = f.to_i32()
+    }
+    lr_bake_ensure_camera(mut snap)?
+    let out_path_opt: Option<str> = match req.out_path {
+        .Some(p) => if p.is_empty() { .None } else { .Some(p.clone()) },
+        .None => .None,
+    }
+    let want_image = req.image_name is .Some(_)
+    let is_exr = true
+    let actual_path = ""
+    let cleanup_temp = false
+    match out_path_opt {
+        .Some(p) => {
+            let low = ascii_lower(p.clone())
+            if low.ends_with(".exr") {
+                is_exr = true
+            } else if low.ends_with(".png") {
+                is_exr = false
+            } else {
+                fail err_invalid("bake output '${p}' must end in .png or .exr")
+            }
+            actual_path = p.clone()
+        }
+        .None => {
+            let id = FfiOs.next_id()
+            actual_path = path_join(host_temp_dir(), "ba-cycles-bake-${id}.exr")
+            is_exr = true
+            cleanup_temp = true
+        }
+    }
+    if !want_image && out_path_opt is .None {
+        return .None
+    }
+    actual_path = resolve_host_path(actual_path.clone())
+    ba_imaging.ensure_parent_dir(actual_path.clone()) catch {
+        e => fail err_invalid(e.message),
+    }
+    let cmd = lr_cmd_from_scene(snap)?
+    let core = match ba_host.core_engine_from_cmd(cmd) {
+        .Ok(c) => c,
+        .Err(msg) => fail err_engine("converting command engine to core engine: ${msg}"),
+    }
+    defer core.close()
+    let snap_res: Result<ba_scene_graph.Snapshot, ba_core.dom.ShimError> = core.snapshot()
+    let snapshot = match snap_res {
+        .Ok(s) => s,
+        .Err(e) => fail err_engine(ba_core.dom.ShimError.format(e)),
+    }
+    let target_pair = scene.resolve_mesh_obj(req.target_id)?
+    let target_name = scene.objects[target_pair.0].name.clone()
+    let target_entity = match core.object_entity_id(target_name.clone()) {
+        .Some(id) => ba_core.id_to_hex(id),
+        .None => fail err_engine("bake target object '${target_name}' is missing from the evaluated scene"),
+    }
+    let source_ids = Vec.new<str>()
+    for sid in req.sources.view_of() {
+        if sid == req.target_id {
+            continue
+        }
+        let sp = scene.resolve_mesh_obj(sid)?
+        let sname = scene.objects[sp.0].name.clone()
+        match core.object_entity_id(sname.clone()) {
+            .Some(id) => source_ids.push(ba_core.id_to_hex(id)),
+            .None => fail err_engine("bake source object '${sname}' is missing from the evaluated scene"),
+        }
+    }
+    let slots_i32 = Vec.with_capacity<i32>(req.material_slots.len())
+    for slot in req.material_slots.view_of() {
+        if slot > std.i32.MAX.to_u64() {
+            fail err_invalid("bake material slot out of range")
+        }
+        slots_i32.push(slot.to_i32())
+    }
+    let nr = "POS_X"
+    let ng = "POS_Y"
+    let nb = "POS_Z"
+    match req.normal_swizzle {
+        .Some(sw) => {
+            nr = sw.0.clone()
+            ng = sw.1.clone()
+            nb = sw.2.clone()
+        }
+        .None => {}
+    }
+    let device = if req.device.is_empty() { "CPU" } else { req.device.clone() }
+    let out_exr = if is_exr { actual_path.clone() } else { "" }
+    let out_png = if is_exr { "" } else { actual_path.clone() }
+    let bake_req = ba_core.cycles_live.BakeRequest {
+        object: target_entity,
+        bake_type: req.pass_type.clone(),
+        pass_filter: req.pass_filter.clone(),
+        margin: req.margin.to_i32(),
+        margin_type: "EXTEND",
+        material_slots: slots_i32,
+        normal_space: "TANGENT",
+        normal_r: nr,
+        normal_g: ng,
+        normal_b: nb,
+        sources: source_ids,
+        use_cage: false,
+        cage_object: "",
+        cage_extrusion: req.cage_extrusion,
+        max_ray_distance: req.max_ray_distance,
+        out_exr: out_exr,
+        out_png: out_png,
+    }
+    let samples = Vec.with_capacity<u32>(1u64)
+    samples.push(req.samples)
+    let cfg = ba_core.cycles_live.LiveConfig.new("", req.width, req.height, samples).with_device(device)
+    let store = ba_core.store.SceneStore.new(snapshot.clone())
+    let start_res: Result<ba_core.cycles_live.LiveRenderer, ba_core.Error> = ba_core.cycles_live.LiveRenderer.start_idle(store, cfg)
+    let renderer = match start_res {
+        .Ok(r) => r,
+        .Err(e) => fail err_engine(ba_core.Error.format(e)),
+    }
+    defer renderer.destroy()
+    let bake_res: Result<ba_core.cycles_live.BakeResult, ba_core.Error> = ba_core.cycles_live.LiveRenderer.bake(mut renderer, snapshot, bake_req)
+    match bake_res {
+        .Ok(_) => {},
+        .Err(e) => fail err_engine(ba_core.Error.format(e)),
+    }
+    if !want_image {
+        return .None
+    }
+    let img_name = match req.image_name {
+        .Some(n) => n.clone(),
+        .None => "",
+    }
+    let src_path: Option<str> = if cleanup_temp { .None } else { .Some(actual_path.clone()) }
+    let img_res: Result<ImageData, FfiError> = try lr_image_from_bake_output(actual_path.clone(), is_exr, img_name, src_path)
+    if cleanup_temp {
+        let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(actual_path.clone())
+        let _ = rm
+    }
+    match img_res {
+        .Ok(img) => .Some(img),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub layer RenderBackendLive: RenderBackend needs {
+    ba_host.HostOs,
+    FfiOs,
+    ba_core.CoreOs,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    graphics.gpu.Gpu,
+    ba_farm.FarmOs,
+} {
+    fn warm_spawn(binary: str, device: str) -> u64 fails { FfiError } {
+        lr_warm_spawn(binary, device)?
+    }
+    fn warm_submit(worker_id: u64, desc: [u8], arena: [u8], width: u32, height: u32, samples: u32, denoise: bool) -> u64 fails { FfiError } {
+        lr_warm_submit(worker_id, desc, arena, width, height, samples, denoise)?
+    }
+    fn warm_recv_request(worker_id: u64, request_id: u64) -> RenderedFrame fails { FfiError } {
+        lr_warm_recv_request(worker_id, request_id)?
+    }
+    fn warm_close(worker_id: u64) -> () {
+        lr_warm_close(worker_id)
+    }
+    fn render_preview(scene: SceneState, preset: PreviewPreset, width: u32, height: u32, device: PreviewDevice, flags: PreviewFlags) -> RenderedFrame fails { FfiError } {
+        lr_render_preview(scene, preset, width, height, device, flags)?
+    }
+    fn bake_map(scene: SceneState, target_id: u32, sources: [u32], config: BaBakeConfig, out_path: str) -> () fails { FfiError } {
+        lr_bake_to_file(scene, target_id, sources, config, out_path)?
+    }
+    fn bake_cycles(scene: SceneState, req: CyclesBakeRequest) -> Option<ImageData> fails { FfiError } {
+        lr_bake_cycles(scene, req)?
+    }
+    fn bake_selected(scene: SceneState, req: SelectedBakeRequest) -> () fails { FfiError } {
+        let snap = scene.clone()
+        snap.frame_current = req.frame.to_i32()
+        lr_bake_to_file(snap, req.target_id, req.sources.view_of(), req.config, req.out_path.clone())?
+    }
+}

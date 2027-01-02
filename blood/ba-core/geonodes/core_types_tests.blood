@@ -1,0 +1,161 @@
+/// Hermetic runtime tests for the geonodes core engine, mesh topology, gather kernels and noise.
+namespace ba_core.geonodes.tests_core
+
+test "topology push and faces preserve face offsets and unique identity" {
+    let t = ba_core.geonodes.Topology.default()
+    assert t.face_count() == 0u64
+    assert t.faces().len() == 0u64
+    t.push([0u32, 1u32, 2u32])
+    t.push([2u32, 1u32, 3u32])
+    assert t.face_count() == 2u64
+    assert t.corner_count() == 6u64
+    assert t.face_offsets[0u64] == 0u32
+    assert t.face_offsets[1u64] == 3u32
+    assert t.face_offsets[2u64] == 6u32
+    let faces = t.faces()
+    assert faces.len() == 2u64
+    assert faces[0u64][0u64] == 0u32 && faces[0u64][1u64] == 1u32 && faces[0u64][2u64] == 2u32
+    assert faces[1u64][0u64] == 2u32 && faces[1u64][1u64] == 1u32 && faces[1u64][2u64] == 3u32
+    let other = ba_core.geonodes.Topology.default()
+    assert t.id != other.id
+    let copy = t.clone()
+    assert copy.id == t.id
+}
+
+test "check_size accepts the u32 boundary and rejects larger counts" {
+    assert ba_core.geonodes.check_size(4294967295u64).is_ok()
+    assert ba_core.geonodes.check_size(4294967296u64).is_err()
+}
+
+test "engine tags, uploads, filled buffers, concatenation and in-place update" {
+    let e = ba_core.geonodes.Engine.cpu()
+    assert !e.is_gpu()
+    assert e.adapter_name() == "CPU"
+    assert e.wait().is_ok()
+    let g = ba_core.geonodes.Engine.with_backend(.Gpu, "test-gpu")
+    assert g.is_gpu()
+    assert g.adapter_name() == "test-gpu"
+    assert ba_core.geonodes.Engine.gpu().is_err()
+    assert !ba_core.geonodes.Engine.auto().is_gpu()
+    let filled = e.filled(4u64, 7u32)?
+    assert filled.len() == 4u64 && filled[3u64] == 7u32
+    let up = e.upload(filled)?
+    assert up == filled
+    let owned = e.upload_owned([1u32, 2u32, 3u32].to_vec())?
+    assert e.download(owned)?.len() == 3u64
+    let parts: Vec<Vec<u32>> = [[1u32, 2u32].to_vec(), [3u32].to_vec(), Vec.new<u32>()]
+    let joined = e.concatenate(parts)?
+    assert joined.len() == 3u64 && joined[0u64] == 1u32 && joined[2u64] == 3u32
+    let buf = [1u32, 2u32, 3u32].to_vec()
+    assert e.update(mut buf, [9u32, 8u32, 7u32]).is_ok()
+    assert buf[0u64] == 9u32 && buf[2u64] == 7u32
+    assert e.update(mut buf, [1u32]).is_err()
+}
+
+test "gather kernels validate indices, order and typed convenience wrappers" {
+    let e = ba_core.geonodes.Engine.cpu()
+    let ids: [u32] = [2u32, 0u32, 2u32]
+    assert ba_core.geonodes.gather_u32(e, [10u32, 20u32, 30u32], ids)? == [30u32, 10u32, 30u32]
+    assert ba_core.geonodes.gather_f32(e, [1.5f32, 2.5f32], [1u32, 0u32])? == [2.5f32, 1.5f32]
+    let v3s: [math.Vec3] = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+    let gv = ba_core.geonodes.gather_v3(e, v3s, [2u32, 1u32])?
+    assert gv.len() == 2u64 && gv[0u64].z == 1.0f32 && gv[1u64].y == 1.0f32
+    let v2s: [math.Vec2] = [math.Vec2.X, math.Vec2.Y]
+    let g2 = ba_core.geonodes.gather_v2(e, v2s, [1u32])?
+    assert g2[0u64].y == 1.0f32
+    let v4s: [math.Vec4] = [math.Vec4.W, math.Vec4.X]
+    let g4 = ba_core.geonodes.gather_v4(e, v4s, [0u32])?
+    assert g4[0u64].w == 1.0f32
+    assert ba_core.geonodes.gather_u32(e, [1u32], [])?.len() == 0u64
+    assert ba_core.geonodes.gather_u32(e, [1u32, 2u32], [2u32]).is_err()
+}
+
+test "det hasher spreads axis-aligned coordinate keys and matches byte hashing" {
+    let axes: [u32; 3] = [0u32, 1u32, 2u32]
+    for axis in axes {
+        let used: [bool; 8192] = [false; 8192]
+        let i = 0u32
+        while i < 4096u32 {
+            let key: [u32; 3] = [0u32, 0u32, 0u32]
+            let bits = std.f32.to_bits(i.to_f32())
+            if axis == 0u32 { key[0u64] = bits } else if axis == 1u32 { key[1u64] = bits } else { key[2u64] = bits }
+            let bucket = ba_core.geonodes.det_hash_key3(key) & 8191u64
+            used[bucket] = true
+            i += 1u32
+        }
+        let count = used.count { v => v }
+        assert count > 2500u64
+    }
+    let h = ba_core.geonodes.DetHasher.new()
+    h.write_u32(0x12345678u32)
+    let bytes: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8]
+    h.write_bytes(bytes)
+    assert h.finish() != ba_core.geonodes.DetHasher.new().finish()
+}
+
+test "blender noise grid value, zero detail midpoint and voronoi finiteness" {
+    let p = math.Vec3.new(-1.0f32, -0.9354838f32, 0.0f32).scale(2.0f32)
+    let value = ba_core.geonodes.noise3d(p, 2u32, 0.5f32)
+    assert (value - 0.486474f32).abs() < 1.0e-6f32
+    assert ba_core.geonodes.noise3d(math.Vec3.ZERO, 0u32, 0.5f32) == 0.5f32
+    let v = ba_core.geonodes.voronoi3d(math.Vec3.new(0.25f32, 0.5f32, 0.75f32))
+    assert std.f32.is_finite(v) && v >= 0.0f32
+}
+
+test "mesh construction validates topology, builds normals and keeps topology identity" {
+    let e = ba_core.geonodes.Engine.cpu()
+    let topo = ba_core.geonodes.Topology.default()
+    topo.push([0u32, 1u32, 2u32])
+    let positions: [math.Vec3] = [
+        math.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+    ]
+    let m = ba_core.geonodes.Mesh.new(e, positions, topo, [])?
+    assert m.validate().is_ok()
+    assert m.vertex_count() == 3u64
+    assert m.face_count() == 1u64
+    assert m.corner_count() == 3u64
+    assert m.topology.id == topo.id
+    assert m.materials[0u64] == 0u32 && m.smooth[0u64] == 1u32
+    assert m.normals[0u64].z > 0.99f32 && m.normals[1u64].z > 0.99f32 && m.normals[2u64].z > 0.99f32
+    assert m.normals[0u64].w == 0.0f32
+    let res = m.resident(e)?
+    assert res.topology.id == m.topology.id
+    assert m.same_topology(res)
+    let bumped = Vec.with_capacity<math.Vec4>(3u64)
+    bumped.push(math.Vec4.new(0.0f32, 0.0f32, 2.0f32, 1.0f32))
+    bumped.push(math.Vec4.new(1.0f32, 0.0f32, 2.0f32, 1.0f32))
+    bumped.push(math.Vec4.new(0.0f32, 1.0f32, 2.0f32, 1.0f32))
+    let moved = m.with_positions(e, bumped)?
+    assert moved.positions[0u64].z == 2.0f32 && moved.normals[0u64].z > 0.99f32
+    assert moved.topology.id == m.topology.id
+    let dl = m.download_positions(e)?
+    assert dl.len() == 3u64 && dl[2u64].y == 1.0f32
+}
+
+test "mesh validation rejects non-finite data, bad uvs, invalid topology and mismatched buffers" {
+    let e = ba_core.geonodes.Engine.cpu()
+    let topo = ba_core.geonodes.Topology.default()
+    topo.push([0u32, 1u32, 2u32])
+    let bad: [math.Vec3] = [math.Vec3.new(std.f32.NAN, 0.0f32, 0.0f32), math.Vec3.Y, math.Vec3.Z]
+    assert ba_core.geonodes.Mesh.new(e, bad, topo, []).is_err()
+    let ok: [math.Vec3] = [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y]
+    assert ba_core.geonodes.Mesh.new(e, ok, topo, [math.Vec2.X]).is_err()
+    let bad_topo = ba_core.geonodes.Topology.from_parts([0u32, 1u32, 9u32], [0u32, 3u32])
+    assert ba_core.geonodes.Mesh.new(e, ok, bad_topo, []).is_err()
+    let short_topo = ba_core.geonodes.Topology.from_parts([0u32, 1u32], [0u32, 2u32])
+    assert ba_core.geonodes.Mesh.new(e, ok, short_topo, []).is_err()
+    let m = ba_core.geonodes.Mesh.new(e, ok, topo, [])?
+    let badnorm = ba_core.geonodes.Mesh {
+        positions: m.positions
+        normals: Vec.new<math.Vec4>()
+        uvs: m.uvs
+        topology: m.topology
+        indices: m.indices
+        face_offsets: m.face_offsets
+        materials: m.materials
+        smooth: m.smooth
+    }
+    assert badnorm.validate().is_err()
+}

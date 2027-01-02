@@ -1,0 +1,628 @@
+// SPDX-License-Identifier: MIT
+// Hull-locked shallow-water Kelvin wake with draining surfactant coverage,
+// depth-stratified bubbles, breaking spray, and CPU-side normal generation.
+// Pure-Blood port of ba-ffi fluid.rs and ba-fluid-gpu wake.rs.
+namespace ba_ffi
+
+priv fn fluid_phase_seconds(t_ns: u64) -> f32 {
+    let rem = t_ns % 2000000000u64
+    (rem.to_f64() / 1000000000.0f64).to_f32()
+}
+
+priv fn fluid_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - edge0) / (edge1 - edge0), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn fluid_wake_wedge(x: f32, y: f32) -> (f32, f32) {
+    if y <= 0.0f32 {
+        return (0.0f32, 0.0f32)
+    }
+    let disc = y * y - 8.0f32 * x * x
+    if disc <= 0.0f32 {
+        return (0.0f32, 0.0f32)
+    }
+    let rel = disc / std.f32.max(y * y, 1e-4f32)
+    (fluid_smoothstep(0.0f32, 0.22f32, rel), rel)
+}
+
+priv fn fluid_wave_amplitude(v: f32, beam: f32, length_m: f32) -> f32 {
+    let fr = v / std.f32.sqrt(9.81f32 * length_m)
+    std.f32.clamp(0.16f32 * fr * std.f32.pow(beam / 2.4f32, 0.35f32), 0.0f32, 0.45f32)
+}
+
+priv fn fluid_wave_base(x: f32, y: f32, v: f32, beam: f32, length_m: f32) -> f32 {
+    if y <= 0.0f32 {
+        return 0.0f32
+    }
+    let disc = y * y - 8.0f32 * x * x
+    if disc <= 0.0f32 {
+        return 0.0f32
+    }
+    let rel = disc / std.f32.max(y * y, 1e-4f32)
+    let wedge = fluid_smoothstep(0.0f32, 0.22f32, rel)
+    if wedge <= 0.0f32 {
+        return 0.0f32
+    }
+    let theta = 9.81f32 / std.f32.max(v * v, 0.0625f32)
+    let ax = std.f32.max(std.f32.abs(x), 1e-4f32)
+    let s = std.f32.sqrt(std.f32.max(disc, 0.0f32))
+    let q1 = (-y + s) / (4.0f32 * ax)
+    let q2 = (-y - s) / (4.0f32 * ax)
+    let r1 = std.f32.sqrt(1.0f32 + q1 * q1)
+    let r2 = std.f32.sqrt(1.0f32 + q2 * q2)
+    let phi1 = theta * (y + q1 * ax) * r1
+    let phi2 = theta * (y + q2 * ax) * r2
+    let a1 = 1.0f32 / (1.0f32 + q1 * q1)
+    let a2 = 1.0f32 / (1.0f32 + q2 * q2)
+    let wave = (a1 * std.f32.sin(phi1) + a2 * std.f32.sin(phi2)) / 1.6f32
+    let amp = fluid_wave_amplitude(v, beam, length_m)
+    let l0 = 0.75f32 * length_m
+    let rdecay = std.f32.sqrt(l0 / (l0 + y))
+    let onset = fluid_smoothstep(0.0f32, 0.35f32 * length_m, y)
+    amp * wave * rdecay * wedge * onset
+}
+
+priv fn fluid_shallow(x: f32, y: f32, v: f32, beam: f32, length_m: f32, depth: f32) -> f32 {
+    let c2 = 9.81f32 * depth
+    let excess = v * v - c2
+    if excess <= 0.0f32 || y <= 0.0f32 {
+        return 0.0f32
+    }
+    let slope = std.f32.sqrt(c2 / excess)
+    let width = 0.18f32 * beam + 0.035f32 * y
+    let r = (std.f32.abs(x) - 0.4f32 * beam - y * slope) / width
+    if std.f32.abs(r) >= 6.0f32 {
+        return 0.0f32
+    }
+    let pulse = (1.0f32 - 2.0f32 * r * r) * std.f32.exp(-r * r)
+    0.035f32
+        * beam
+        * pulse
+        * (excess / (v * v))
+        * (1.0f32 - std.f32.exp(-y / beam))
+        * std.f32.exp(-y / (3.0f32 * length_m))
+}
+
+priv fn fluid_rem_euclid(a: i32, m: i32) -> i32 {
+    if m <= 0i32 {
+        return 0i32
+    }
+    let r = a % m
+    if r < 0i32 { r + m } else { r }
+}
+
+priv fn fluid_film_edge(x: f32, y: f32, t: f32, v: f32, beam: f32) -> f32 {
+    let travel = 2.0f32 * std.f32.max(v, 0.1f32)
+    let rows = std.f32.clamp(
+        std.f32.floor(travel / std.f32.max(0.23f32 * beam, 0.2f32) + 0.5f32),
+        2.0f32,
+        2048.0f32,
+    )
+    let a = y / travel - t / 2.0f32
+    let phase = std.f32.TAU * a
+    let u = x / std.f32.max(0.13f32 * beam, 0.12f32)
+        + 0.36f32 * std.f32.sin(3.0f32 * phase + 1.2f32 * x)
+        + 0.14f32 * std.f32.sin(7.0f32 * phase - 2.5f32 * x)
+    let w = a * rows + 0.26f32 * std.f32.sin(4.2f32 * x + 2.0f32 * phase)
+    let u_floor = std.f32.to_i32_sat(std.f32.floor(u))
+    let w_floor = std.f32.to_i32_sat(std.f32.floor(w))
+    let rows_i = rows.to_i32()
+    let first: f32 = 10.0f32
+    let second: f32 = 10.0f32
+    let jj: u64 = 0u64
+    while jj < 3u64 {
+        let j = jj.to_i32() - 1i32
+        let ii: u64 = 0u64
+        while ii < 3u64 {
+            let i = ii.to_i32() - 1i32
+            let ix = u_floor + i
+            let iy = w_floor + j
+            let line = fluid_rem_euclid(iy, rows_i)
+            let h0 = ix.to_u32().wrapping_mul(0x9e3779b9u32)
+                ^ line.to_u32().wrapping_mul(0x85ebca6bu32)
+            let h1 = (h0 ^ (h0 >> 16u32)).wrapping_mul(0x7feb352du32)
+            let h = h1 ^ (h1 >> 15u32)
+            let dx = (ix.to_f32() - u) + 0.16f32
+                + (h & 255u32).to_f32() * (0.68f32 / 255.0f32)
+            let dy = (iy.to_f32() - w) + 0.16f32
+                + ((h >> 8u32) & 255u32).to_f32() * (0.68f32 / 255.0f32)
+            let d = dx * dx + dy * dy
+            let dmax = std.f32.max(d, first)
+            second = std.f32.min(second, dmax)
+            first = std.f32.min(first, d)
+            ii += 1u64
+        }
+        jj += 1u64
+    }
+    std.f32.sqrt(second) - std.f32.sqrt(first)
+}
+
+priv fn fluid_validate_grid(width: u32, height: u32) fails { FfiError } {
+    if width == 0u32 || height == 0u32 {
+        fail err_invalid("width and height must be nonzero")
+    }
+    let cells = width.to_u64() * height.to_u64()
+    if cells > std.u32.MAX.to_u64() {
+        fail err_invalid(
+            "resolution ${width}x${height} ($cells cells) exceeds u32 cell addressing",
+        )
+    }
+}
+
+priv fn fluid_validate_boat(
+    v: f32,
+    beam: f32,
+    length_m: f32,
+    meters_per_px: f32,
+) fails { FfiError } {
+    if !std.f32.is_finite(v) || v < 0.0f32 || v > 120.0f32 {
+        fail err_invalid("v_boat_m_s must be finite in 0..=120, got $v")
+    }
+    if !std.f32.is_finite(beam) || beam < 0.05f32 || beam > 100.0f32 {
+        fail err_invalid("beam_m must be finite in 0.05..=100, got $beam")
+    }
+    if !std.f32.is_finite(length_m) || length_m < 0.05f32 || length_m > 200.0f32 {
+        fail err_invalid("length_m must be finite in 0.05..=200, got $length_m")
+    }
+    if !std.f32.is_finite(meters_per_px) || meters_per_px < 0.0005f32 || meters_per_px > 5.0f32 {
+        fail err_invalid("meters_per_px must be finite in 0.0005..=5, got $meters_per_px")
+    }
+}
+
+priv fn fluid_validate_transom(tx: f32, ty: f32) fails { FfiError } {
+    if !std.f32.is_finite(tx) || std.f32.abs(tx) > 65536.0f32 {
+        fail err_invalid("transom_px must be finite and within ±65536 px")
+    }
+    if !std.f32.is_finite(ty) || std.f32.abs(ty) > 65536.0f32 {
+        fail err_invalid("transom_px must be finite and within ±65536 px")
+    }
+}
+
+priv fn fluid_validate_props(props: [BaProp]) fails { FfiError } {
+    let i: u64 = 0u64
+    while i < props.len() {
+        let p = props[i]
+        if !std.f32.is_finite(p.x_offset_m)
+            || !std.f32.is_finite(p.aft_m)
+            || !std.f32.is_finite(p.radius_m)
+            || !std.f32.is_finite(p.immersion)
+        {
+            fail err_invalid("prop $i has a non-finite field")
+        }
+        if p.x_offset_m < -100.0f32 || p.x_offset_m > 100.0f32 {
+            fail err_invalid("prop $i x_offset_m is outside -100..=100 m")
+        }
+        if p.aft_m < -10.0f32 || p.aft_m > 100.0f32 {
+            fail err_invalid("prop $i aft_m is outside -10..=100 m")
+        }
+        if p.radius_m < 0.01f32 || p.radius_m > 10.0f32 {
+            fail err_invalid("prop $i radius_m is outside 0.01..=10 m")
+        }
+        if p.immersion < 0.0f32 || p.immersion > 1.0f32 {
+            fail err_invalid("prop $i immersion is outside 0..=1")
+        }
+        i += 1u64
+    }
+}
+
+priv fn fluid_deliver_mask(
+    vals: [f32],
+    out_buf: u64,
+    capacity: u64,
+    required: u64,
+) needs { std.Unsafe } fails { FfiError } {
+    write_out_u64(required, vals.len())?
+    if capacity < vals.len() {
+        fail err_too_small("short mask buffer")
+    }
+    write_f32_slice(out_buf, vals)?
+}
+
+pub fn eval_wake_cpu(
+    config: BaWakeConfig,
+    props: [BaProp],
+    t_ns: u64,
+) -> WakeFrame fails { FfiError } {
+    fluid_validate_grid(config.width, config.height)?
+    fluid_validate_boat(config.v_boat_m_s, config.beam_m, config.length_m, config.meters_per_px)?
+    fluid_validate_transom(config.transom_px[0u64], config.transom_px[1u64])?
+    fluid_validate_props(props)?
+
+    let width_u64 = config.width.to_u64()
+    let height_u64 = config.height.to_u64()
+    let cells = checked_mul_u64(width_u64, height_u64)?
+    let normal_len = checked_mul_u64(cells, 3u64)?
+    if normal_len > ISIZE_MAX {
+        fail err_invalid("normal buffer size overflow")
+    }
+    let v = config.v_boat_m_s
+    let beam = config.beam_m
+    let length_m = config.length_m
+    let mpp = config.meters_per_px
+    let tx = config.transom_px[0u64]
+    let ty = config.transom_px[1u64]
+    let t = fluid_phase_seconds(t_ns)
+    let omega = std.f32.PI
+    let prop_omega = std.f32.PI * 18.0f32
+    let break_omega = std.f32.PI * 3.0f32
+
+    let coverage = Vec.filled<f32>(cells, 0.0f32)
+    let bubble_opacity = Vec.filled<f32>(cells, 0.0f32)
+    let spray = Vec.filled<f32>(cells, 0.0f32)
+    let height_map = Vec.filled<f32>(cells, 0.0f32)
+
+    let row: u64 = 0u64
+    while row < height_u64 {
+        let col: u64 = 0u64
+        while col < width_u64 {
+            let x = (col.to_f32() + 0.5f32 - tx) * mpp
+            let y = (row.to_f32() + 0.5f32 - ty) * mpp
+
+            let speed_gate = fluid_smoothstep(0.0f32, 1.0f32, v)
+            let speed_spray = std.f32.clamp(v / 4.0f32, 0.0f32, 1.0f32)
+            let ypos = std.f32.max(y, 0.0f32)
+            let (wedge, rel) = fluid_wake_wedge(x, y)
+            let onset = fluid_smoothstep(0.0f32, 0.35f32 * length_m, ypos)
+            let wake_region = if y > 0.0f32 { wedge * onset } else { 0.0f32 }
+
+            let amp = fluid_wave_amplitude(v, beam, length_m)
+            let h_wave = fluid_wave_base(x, y, v, beam, length_m)
+                + fluid_shallow(x, y, v, beam, length_m, 0.5f32 * beam)
+            let strain = std.f32.clamp(
+                std.f32.abs(h_wave) / (amp + 1e-4f32),
+                0.0f32,
+                1.0f32,
+            )
+
+            let h_prop: f32 = 0.0f32
+            let prop_env: f32 = 0.0f32
+            let bn_prop: f32 = 0.0f32
+            let bm_prop: f32 = 0.0f32
+            let bd_prop: f32 = 0.0f32
+            let prop_spray: f32 = 0.0f32
+
+            let pi: u64 = 0u64
+            while pi < props.len() {
+                let p = props[pi]
+                let px = p.x_offset_m
+                let py = p.aft_m
+                let rad = p.radius_m
+                let imm = std.f32.clamp(p.immersion, 0.0f32, 1.0f32)
+                let dxp = x - px
+                let dyp = y - py
+                let s = std.f32.max(dyp, 0.0f32)
+                let onset_p = fluid_smoothstep(-0.8f32 * rad, 0.7f32 * rad, dyp)
+                let dir = if px >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+                let seed = pi.to_f32() * 1.7f32 + 0.9f32 * dir
+                let pulse = 0.5f32
+                    + 0.5f32 * std.f32.sin(prop_omega * t * dir - 18.0f32 * s + seed)
+                let pulse2 = 0.5f32
+                    + 0.5f32 * std.f32.sin(
+                        prop_omega * t * dir - 24.0f32 * s + seed * 1.3f32 + 0.7f32,
+                    )
+
+                let spread = rad * (1.05f32 + 0.14f32 * s)
+                let cxn = dxp / spread
+                let core = std.f32.exp(-cxn * cxn)
+                let decay = std.f32.exp(-s / (1.6f32 * length_m))
+                let wash = imm * core * onset_p * decay
+
+                let kp = 17.5f32
+                let ph = kp * s - prop_omega * t * dir + seed
+                    + 0.8f32 * std.f32.sin(2.2f32 * dxp / rad + 1.1f32 * s)
+                let vfac = std.f32.clamp(v / 8.0f32, 0.0f32, 1.0f32)
+                h_prop += wash * 0.025f32 * vfac * std.f32.sin(ph)
+                    * (0.55f32 + 0.45f32 * pulse)
+
+                let env = imm * core * onset_p
+                    * std.f32.exp(-s / (2.4f32 * length_m))
+                prop_env = std.f32.max(prop_env, env)
+
+                let spread_n = rad * (0.85f32 + 0.10f32 * s)
+                let cxn_n = dxp / spread_n
+                bn_prop += imm
+                    * std.f32.exp(-cxn_n * cxn_n)
+                    * onset_p
+                    * std.f32.exp(-s / (0.45f32 * length_m))
+                    * (0.35f32 + 0.65f32 * pulse)
+
+                let spread_m = rad * (1.25f32 + 0.15f32 * s)
+                let cxm = dxp / spread_m
+                bm_prop += imm
+                    * std.f32.exp(-cxm * cxm)
+                    * onset_p
+                    * std.f32.exp(-s / (1.3f32 * length_m))
+                    * (0.75f32 + 0.25f32 * pulse2)
+
+                let spread_d = rad * (1.6f32 + 0.18f32 * s)
+                let cxd = dxp / spread_d
+                bd_prop += imm
+                    * std.f32.exp(-cxd * cxd)
+                    * fluid_smoothstep(-rad, 1.5f32 * rad, dyp)
+                    * std.f32.exp(-s / (3.2f32 * length_m))
+
+                let spread_s = rad * (0.75f32 + 0.30f32 * s)
+                let cxs = dxp / spread_s
+                let rooster = imm
+                    * std.f32.exp(-cxs * cxs)
+                    * fluid_smoothstep(0.0f32, 0.5f32 * rad, dyp)
+                    * std.f32.exp(-s / (0.45f32 * length_m))
+                    * (0.2f32 + 0.8f32 * pulse * pulse)
+                prop_spray += rooster
+                pi += 1u64
+            }
+
+            let edge_prox = fluid_film_edge(x, y, t, v, beam)
+            let drain = 0.5f32
+                + 0.5f32 * std.f32.sin(
+                    2.0f32 * omega * t - 0.9f32 * y
+                        + 1.7f32 * std.f32.sin(0.8f32 * x + omega * t)
+                        + 2.0f32 * strain,
+                )
+            let web_width = 0.025f32 + 0.055f32 * drain
+            let web_cells = 1.0f32
+                - fluid_smoothstep(web_width, 0.16f32 + 0.06f32 * drain, edge_prox)
+
+            let absx = std.f32.abs(x)
+            let centre_window = (1.0f32
+                    - fluid_smoothstep(0.08f32 * beam, 0.20f32 * beam, absx))
+                * fluid_smoothstep(0.0f32, 0.05f32 * length_m, ypos)
+                * (1.0f32 - fluid_smoothstep(1.0f32 * length_m, 2.2f32 * length_m, ypos))
+            let surf_env = std.f32.max(
+                wake_region * std.f32.exp(-ypos / (2.0f32 * length_m))
+                    * (0.45f32 + 0.55f32 * speed_spray),
+                0.75f32 * prop_env,
+            )
+            let drain_keep = (0.72f32 + 0.28f32 * drain) * (1.0f32 - 0.35f32 * strain)
+            let coverage_val = std.f32.clamp(
+                surf_env * web_cells * drain_keep * (1.0f32 - centre_window) * speed_gate,
+                0.0f32,
+                1.0f32,
+            )
+
+            let bp = 0.5f32
+                + 0.5f32 * std.f32.sin(
+                    break_omega * t - 2.0f32 * ypos / std.f32.max(0.25f32 * length_m, 0.1f32)
+                        + 1.3f32 * x / std.f32.max(beam, 0.1f32),
+                )
+            let wn = std.f32.clamp(
+                h_wave / (amp + 1e-4f32),
+                -1.5f32,
+                1.5f32,
+            )
+            let crest = std.f32.max(wn, 0.0f32)
+            let crest4 = crest * crest * crest * crest
+            let rdec_spray = 0.75f32 / (1.0f32 + ypos / (1.1f32 * length_m))
+            let edge_break = 1.0f32 - 0.55f32 * rel
+            let break_spray = crest4
+                * wake_region
+                * rdec_spray
+                * (0.35f32 + 0.65f32 * bp)
+                * edge_break
+                * 0.80f32
+                * speed_spray
+
+            let transom_pulse = 0.5f32 + 0.5f32 * std.f32.sin(2.0f32 * omega * t + 0.6f32)
+            let transom_w = std.f32.max(0.22f32 * beam, 0.05f32)
+            let tb = (absx - 0.35f32 * beam) / transom_w
+            let transom_band = std.f32.exp(-tb * tb)
+            let transom_spray = if y > 0.0f32 {
+                transom_band
+                    * std.f32.exp(-ypos / (0.22f32 * length_m))
+                    * fluid_smoothstep(0.0f32, 0.08f32 * length_m, ypos)
+                    * (0.35f32 + 0.65f32 * transom_pulse)
+                    * 0.45f32
+                    * speed_spray
+            } else {
+                0.0f32
+            }
+            let spray_val = std.f32.clamp(
+                (prop_spray * std.f32.clamp(v / 3.0f32, 0.0f32, 1.0f32) * 0.9f32
+                    + break_spray
+                    + transom_spray)
+                    * speed_gate,
+                0.0f32,
+                1.0f32,
+            )
+
+            let hw = std.f32.max(0.55f32 * beam + 0.12f32 * ypos, 0.1f32)
+            let hx = x / hw
+            let hull_y = if y > 0.0f32 { 1.0f32 } else { 0.0f32 }
+            let hull_deep = std.f32.exp(-hx * hx)
+                * std.f32.exp(-ypos / (3.5f32 * length_m))
+                * fluid_smoothstep(0.0f32, 0.25f32 * length_m, ypos)
+                * std.f32.clamp(v / 5.0f32, 0.0f32, 1.0f32)
+                * hull_y
+            let transom_aerate = if y > 0.0f32 {
+                transom_band
+                    * std.f32.exp(-ypos / (0.30f32 * length_m))
+                    * fluid_smoothstep(0.0f32, 0.06f32 * length_m, ypos)
+                    * (0.45f32 + 0.55f32 * transom_pulse)
+                    * 0.35f32
+            } else {
+                0.0f32
+            }
+            let wake_mid = wake_region * std.f32.exp(-ypos / (1.2f32 * length_m))
+                * 0.22f32
+                * speed_spray
+
+            let b_near = std.f32.clamp(
+                (bn_prop + 0.55f32 * break_spray + transom_aerate) * speed_gate,
+                0.0f32,
+                1.0f32,
+            )
+            let b_mid = std.f32.clamp((bm_prop + wake_mid) * speed_gate, 0.0f32, 1.0f32)
+            let b_deep = std.f32.clamp(
+                (0.75f32 * bd_prop + 0.55f32 * hull_deep) * speed_gate,
+                0.0f32,
+                1.0f32,
+            )
+            let bubble0 = std.f32.clamp(
+                1.0f32
+                    - (1.0f32 - 0.60f32 * b_near)
+                        * (1.0f32 - 0.45f32 * b_mid)
+                        * (1.0f32 - 0.35f32 * b_deep),
+                0.0f32,
+                1.0f32,
+            )
+            let bubble_val = std.f32.max(bubble0, 0.02f32 * coverage_val)
+            let height_m = h_wave * (1.0f32 - 0.30f32 * coverage_val) + h_prop
+
+            let idx = row * width_u64 + col
+            coverage[idx] = coverage_val
+            bubble_opacity[idx] = bubble_val
+            spray[idx] = spray_val
+            height_map[idx] = height_m
+            col += 1u64
+        }
+        row += 1u64
+    }
+
+    let normal = Vec.filled<f32>(normal_len, 0.0f32)
+    let nrow: u64 = 0u64
+    while nrow < height_u64 {
+        let ncol: u64 = 0u64
+        while ncol < width_u64 {
+            let xm = if ncol > 0u64 { ncol - 1u64 } else { ncol }
+            let xp = if ncol + 1u64 < width_u64 { ncol + 1u64 } else { ncol }
+            let ym = if nrow > 0u64 { nrow - 1u64 } else { nrow }
+            let yp = if nrow + 1u64 < height_u64 { nrow + 1u64 } else { nrow }
+            let hm = height_map[nrow * width_u64 + xm]
+            let hp = height_map[nrow * width_u64 + xp]
+            let hu = height_map[ym * width_u64 + ncol]
+            let hd = height_map[yp * width_u64 + ncol]
+            let dhdx = if xp != xm {
+                (hp - hm) / ((xp - xm).to_f32() * mpp)
+            } else {
+                0.0f32
+            }
+            let dhdy = if yp != ym {
+                (hd - hu) / ((yp - ym).to_f32() * mpp)
+            } else {
+                0.0f32
+            }
+            let nx = -dhdx
+            let ny = -dhdy
+            let inv = 1.0f32 / std.f32.sqrt(nx * nx + ny * ny + 1.0f32)
+            let nidx = (nrow * width_u64 + ncol) * 3u64
+            normal[nidx] = nx * inv
+            normal[nidx + 1u64] = ny * inv
+            normal[nidx + 2u64] = inv
+            ncol += 1u64
+        }
+        nrow += 1u64
+    }
+
+    WakeFrame {
+        width: config.width,
+        height: config.height,
+        coverage: move coverage,
+        bubble_opacity: move bubble_opacity,
+        spray: move spray,
+        height_map: move height_map,
+        normal: move normal,
+    }
+}
+
+pub fn impl_ba_fluid_create(config: u64, out: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out, 8u64)?
+    check_ptr(config, 4u64)?
+    let count = raw_read_u32(config + 32u64)
+    if count == 0u32 || count > 2u32 {
+        fail err_invalid("expected one or two props")
+    }
+    let props = Vec.with_capacity<BaProp>(count.to_u64())
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let base = config + 36u64 + i * 16u64
+        props.push(BaProp {
+            x_offset_m: raw_read_f32(base),
+            aft_m: raw_read_f32(base + 4u64),
+            radius_m: raw_read_f32(base + 8u64),
+            immersion: raw_read_f32(base + 12u64),
+        })
+        i += 1u64
+    }
+    let first = props[0u64]
+    let second = if count == 2u32 { props[1u64] } else { BaProp.zero() }
+    let cfg = BaWakeConfig {
+        width: raw_read_u32(config),
+        height: raw_read_u32(config + 4u64),
+        v_boat_m_s: raw_read_f32(config + 8u64),
+        beam_m: raw_read_f32(config + 12u64),
+        length_m: raw_read_f32(config + 16u64),
+        meters_per_px: raw_read_f32(config + 20u64),
+        transom_px: [
+            raw_read_f32(config + 24u64),
+            raw_read_f32(config + 28u64),
+        ],
+        prop_count: count,
+        props: [first, second],
+    }
+    fluid_validate_grid(cfg.width, cfg.height)?
+    fluid_validate_boat(cfg.v_boat_m_s, cfg.beam_m, cfg.length_m, cfg.meters_per_px)?
+    fluid_validate_transom(cfg.transom_px[0u64], cfg.transom_px[1u64])?
+    fluid_validate_props(props.view_of())?
+    let id = table_insert<WakeSim>(
+        SLOT_FLUIDS,
+        WakeSim {
+            config: move cfg,
+            props: move props,
+            frame: .None,
+            backend_id: 0u64,
+        },
+    )?
+    write_out_u64(out, id)?
+}
+
+pub fn impl_ba_fluid_step_ns(sim: u64, t_ns: u64) needs { FfiOs, SimBackend } fails { FfiError } {
+    table_with<WakeSim, ()>(SLOT_FLUIDS, sim, |mut fluid| {
+        let frame_res = try SimBackend.wake_step(fluid.config, fluid.props.view_of(), t_ns)
+        match frame_res {
+            .Ok(frame) => {
+                fluid.frame = .Some(frame)
+                .Ok(())
+            },
+            .Err(e) => .Err(e.clone()),
+        }
+    })?
+}
+
+pub fn impl_ba_fluid_read_mask(
+    sim: u64,
+    pass_kind: u32,
+    out_buf: u64,
+    capacity: u64,
+    required: u64,
+) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(required, 8u64)?
+    table_with<WakeSim, ()>(SLOT_FLUIDS, sim, |mut fluid| {
+        if fluid.frame is .Some(frame) {
+            let outcome: Result<(), FfiError> = if pass_kind == 0u32 {
+                try fluid_deliver_mask(frame.coverage.view_of(), out_buf, capacity, required)
+            } else if pass_kind == 1u32 {
+                try fluid_deliver_mask(frame.bubble_opacity.view_of(), out_buf, capacity, required)
+            } else if pass_kind == 2u32 {
+                try fluid_deliver_mask(frame.spray.view_of(), out_buf, capacity, required)
+            } else if pass_kind == 3u32 {
+                try fluid_deliver_mask(frame.height_map.view_of(), out_buf, capacity, required)
+            } else if pass_kind == 4u32 {
+                try fluid_deliver_mask(frame.normal.view_of(), out_buf, capacity, required)
+            } else {
+                .Err(err_invalid("unknown mask pass"))
+            }
+            match outcome {
+                .Ok(_) => .Ok(()),
+                .Err(e) => .Err(e.clone()),
+            }
+        } else {
+            .Err(err_invalid("step before reading masks"))
+        }
+    })?
+}
+
+
+pub fn impl_ba_fluid_free(sim: u64) needs { FfiOs } fails { FfiError } {
+    table_remove<WakeSim>(SLOT_FLUIDS, sim)?
+}

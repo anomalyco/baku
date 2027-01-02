@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// User-space bidirectional UDP latency, loss, jitter, link-cut and uplink
+// bandwidth shaper wrapping the ChaosOs proxy thread.
+
+pub struct UdpDelayProxy {
+    pub handle: i64,
+    pub port: u16,
+    pub up_ports: Vec<u16>,
+}
+
+priv fn up_parse_dec_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        v = v * 10u64 + d
+        i = i + 1u64
+    }
+    .Some(v)
+}
+
+priv fn up_parse_ipv4_be(host: str) -> Option<u32> {
+    let parts = std.text.split(host, ".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let result: u32 = 0u32
+    for part in parts {
+        if part.len() == 0u64 || part.len() > 3u64 {
+            return .None
+        }
+        let v: u64 = 0u64
+        let i: u64 = 0u64
+        while i < part.len() {
+            let b = part.byte(i)
+            if b < '0' || b > '9' {
+                return .None
+            }
+            v = v * 10u64 + (b - '0').to_u64()
+            i = i + 1u64
+        }
+        if v > 255u64 {
+            return .None
+        }
+        result = (result << 8u32) | v.to_u32()
+    }
+    .Some(result)
+}
+
+priv fn up_find_last_colon(s: str) -> i64 {
+    let i: u64 = 0u64
+    let found: i64 = -1i64
+    while i < s.len() {
+        if s.byte(i) == ':' {
+            found = i.to_i64()
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+priv fn up_parse_target_addr(target_addr: str) -> (u32, u16) fails { ChaosError } {
+    if target_addr.len() == 0u64 {
+        fail cerr("empty UDP proxy target address")
+    }
+    let host = "127.0.0.1"
+    let port_text = target_addr.clone()
+    let colon_i = up_find_last_colon(target_addr)
+    if colon_i >= 0i64 {
+        let colon = colon_i.to_u64()
+        host = target_addr[0u64..colon].clone()
+        port_text = target_addr[colon + 1u64..target_addr.len()].clone()
+    }
+    let port_opt = up_parse_dec_u64(port_text)
+    if port_opt is .None {
+        fail cerr("invalid port in UDP proxy target address")
+    }
+    let pv = port_opt ?? 0u64
+    if pv < 1u64 || pv > 65535u64 {
+        fail cerr("port in UDP proxy target address is out of range")
+    }
+    let host_use = if host == "localhost" || host.len() == 0u64 {
+        "127.0.0.1"
+    } else {
+        host.clone()
+    }
+    let ip_opt = up_parse_ipv4_be(host_use)
+    if ip_opt is .None {
+        fail cerr("UDP proxy target must be an IPv4 address")
+    }
+    let ip = ip_opt ?? 0u32
+    (ip, pv.to_u16())
+}
+
+priv fn up_start_ip(ip_be: u32, target_port: u16, one_way_us: u64, uplink_bps: u64) -> UdpDelayProxy
+    needs { ChaosOs } fails { ChaosError } {
+    if target_port == 0u16 {
+        fail cerr("UDP proxy target port must be non-zero")
+    }
+    let out_port: u16 = 0u16
+    let out_ports = Vec.filled(4u64, 0u16)
+    let h = ChaosOs.udp_proxy_start(ip_be, target_port, one_way_us, uplink_bps, mut out_port, mut out_ports)
+    if h < 0i64 {
+        fail cerr("cannot start UDP delay proxy")
+    }
+    let ports = Vec.new<u16>()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        ports.push(out_ports[i])
+        i = i + 1u64
+    }
+    UdpDelayProxy { handle: h, port: out_port, up_ports: ports }
+}
+
+pub fn UdpDelayProxy.start(target_port: u16, one_way_ms: u64, uplink_bytes_per_sec: Option<u64>) -> UdpDelayProxy
+    needs { ChaosOs } fails { ChaosError } {
+    let us = if one_way_ms > std.u64.MAX / 1000u64 {
+        std.u64.MAX
+    } else {
+        one_way_ms * 1000u64
+    }
+    let bps = match uplink_bytes_per_sec {
+        .Some(v) => v
+        .None => 0u64
+    }
+    up_start_ip(0x7f000001u32, target_port, us, bps)?
+}
+
+pub fn UdpDelayProxy.start_us(target_port: u16, one_way_us: u64, uplink_bps: u64) -> UdpDelayProxy
+    needs { ChaosOs } fails { ChaosError } {
+    up_start_ip(0x7f000001u32, target_port, one_way_us, uplink_bps)?
+}
+
+pub fn UdpDelayProxy.start_addr(target_addr: str, one_way_us: u64, uplink_bps: u64) -> UdpDelayProxy
+    needs { ChaosOs } fails { ChaosError } {
+    let target = up_parse_target_addr(target_addr)?
+    up_start_ip(target.0, target.1, one_way_us, uplink_bps)?
+}
+
+pub fn UdpDelayProxy.set_loss_permille(p: UdpDelayProxy, permille: u32) needs { ChaosOs } {
+    if p.handle >= 0i64 {
+        ChaosOs.udp_proxy_set_loss(p.handle, permille.to_u64())
+    }
+}
+
+pub fn UdpDelayProxy.set_jitter_ms(p: UdpDelayProxy, ms: u64) needs { ChaosOs } {
+    let us = if ms > std.u64.MAX / 1000u64 {
+        std.u64.MAX
+    } else {
+        ms * 1000u64
+    }
+    if p.handle >= 0i64 {
+        ChaosOs.udp_proxy_set_jitter(p.handle, us)
+    }
+}
+
+pub fn UdpDelayProxy.set_jitter_us(p: UdpDelayProxy, us: u64) needs { ChaosOs } {
+    if p.handle >= 0i64 {
+        ChaosOs.udp_proxy_set_jitter(p.handle, us)
+    }
+}
+
+pub fn UdpDelayProxy.set_cut(p: UdpDelayProxy, cut: bool) needs { ChaosOs } {
+    if p.handle >= 0i64 {
+        let v: i32 = if cut { 1i32 } else { 0i32 }
+        ChaosOs.udp_proxy_set_cut(p.handle, v)
+    }
+}
+
+pub fn UdpDelayProxy.local_port(p: UdpDelayProxy) -> u16 {
+    p.port
+}
+
+pub fn UdpDelayProxy.local_addr(p: UdpDelayProxy) -> str {
+    "127.0.0.1:${p.port.to_u64()}"
+}
+
+pub fn UdpDelayProxy.upstream_ports(p: UdpDelayProxy) -> Vec<u16> {
+    p.up_ports.clone()
+}
+
+priv fn up_stats(p: UdpDelayProxy) -> (u64, u64, u64, u64, u64) needs { ChaosOs } {
+    let out = Vec.filled(5u64, 0u64)
+    if p.handle >= 0i64 {
+        ChaosOs.udp_proxy_stats(p.handle, mut out)
+    }
+    (out[0], out[1], out[2], out[3], out[4])
+}
+
+pub fn UdpDelayProxy.packets_up(p: UdpDelayProxy) -> u64 needs { ChaosOs } {
+    let s = up_stats(p)
+    s.0
+}
+
+pub fn UdpDelayProxy.packets_down(p: UdpDelayProxy) -> u64 needs { ChaosOs } {
+    let s = up_stats(p)
+    s.1
+}
+
+pub fn UdpDelayProxy.bytes_up(p: UdpDelayProxy) -> u64 needs { ChaosOs } {
+    let s = up_stats(p)
+    s.2
+}
+
+pub fn UdpDelayProxy.bytes_down(p: UdpDelayProxy) -> u64 needs { ChaosOs } {
+    let s = up_stats(p)
+    s.3
+}
+
+pub fn UdpDelayProxy.packets_dropped(p: UdpDelayProxy) -> u64 needs { ChaosOs } {
+    let s = up_stats(p)
+    s.4
+}
+
+pub fn UdpDelayProxy.stop(mut p: UdpDelayProxy) needs { ChaosOs } {
+    if p.handle >= 0i64 {
+        ChaosOs.udp_proxy_stop(p.handle)
+        p.handle = -1i64
+    }
+}

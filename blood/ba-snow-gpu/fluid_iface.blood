@@ -1,0 +1,482 @@
+namespace ba_snow_gpu
+
+// Self-contained interface contract between the snow solver and the liquid
+// solver. Mirrors the Rust ba-fluid-gpu configuration, optics, coupling view
+// and particle ABI types without depending on the liquid solver implementation.
+
+pub const MIN_GRID_RES: u32 = 8u32
+
+pub const AUTO_VRAM_BYTES: u64 = std.u64.MAX
+
+/// Physical liquid rheology presets (same variants and order as LiquidPreset).
+@derive(Copy, Eq, Show)
+pub enum LiquidPreset {
+    Water,
+    ArterialBlood,
+    ThickBlood,
+    Slime,
+    Ooze,
+    Honey,
+    Oil,
+    Milk,
+    Mercury,
+    Custom,
+}
+
+pub fn LiquidPreset.default() -> LiquidPreset {
+    .ArterialBlood
+}
+
+/// Calibrated Beer-Lambert liquid optics (numeric fields; the identifier name is
+/// omitted so the value stays Copy).
+@derive(Copy, Eq, Show)
+pub struct BeerLambertLiquidShader {
+    pub base_color: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+    pub metallic: f32 = 0.0f32,
+    pub ior: f32 = 1.333f32,
+    pub roughness: f32 = 0.02f32,
+    pub transmission_weight: f32 = 1.0f32,
+    pub coat_weight: f32 = 0.0f32,
+    pub coat_roughness: f32 = 0.02f32,
+    pub volume_absorption_color: [f32; 3] = [0.84f32, 0.96f32, 1.0f32],
+    pub volume_absorption_density: f32 = 0.35f32,
+    pub volume_scatter_color: [f32; 3] = [0.70f32, 0.86f32, 1.0f32],
+    pub volume_scatter_density: f32 = 0.02f32,
+    pub volume_anisotropy: f32 = 0.30f32,
+    pub specular: f32 = 0.50f32,
+    pub subsurface: f32 = 0.0f32,
+    pub micro_ripple_scale: f32 = 0.009f32,
+    pub micro_ripple_strength: f32 = 0.10f32,
+    pub foam_strength: f32 = 0.25f32,
+    pub clear_fraction: f32 = 1.0f32,
+    pub clear_tint: [f32; 3] = [1.0f32, 1.0f32, 1.0f32],
+    pub clear_ior: Option<f32> = .None,
+    pub subsurface_radius: [f32; 3] = [1.0f32, 0.76f32, 0.49f32],
+    pub subsurface_scale_m: f32 = 0.001f32,
+    pub subsurface_anisotropy: f32 = 0.0f32,
+    pub coat_ior: f32 = 1.45f32,
+    pub coat_tint: [f32; 3] = [1.0f32, 1.0f32, 1.0f32],
+    pub coat_ripple_scale: f32 = 0.012f32,
+    pub coat_ripple_strength: f32 = 0.0f32,
+    pub heterogeneity_strength: f32 = 0.0f32,
+    pub heterogeneity_scale_m: f32 = 0.05f32,
+    pub color_deep: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub color_thin: [f32; 3] = [1.0f32, 1.0f32, 1.0f32],
+}
+
+pub fn BeerLambertLiquidShader.default() -> BeerLambertLiquidShader {
+    BeerLambertLiquidShader {}
+}
+
+/// Fresnel reflectance at normal incidence, F0 = ((n - 1) / (n + 1))^2.
+pub fn BeerLambertLiquidShader.f0(s: BeerLambertLiquidShader) -> f32 {
+    let n = std.f32.max(s.ior, 0.0f32)
+    let r = (n - 1.0f32) / (n + 1.0f32)
+    return r * r
+}
+
+/// Per-channel scattering coefficient sigma_s = density * color in inverse metres.
+pub fn BeerLambertLiquidShader.scattering_coefficient(s: BeerLambertLiquidShader) -> [f32; 3] {
+    let density = std.f32.max(s.volume_scatter_density, 0.0f32)
+    let r = density * std.f32.clamp(s.volume_scatter_color[0], 0.0f32, 1.0f32)
+    let g = density * std.f32.clamp(s.volume_scatter_color[1], 0.0f32, 1.0f32)
+    let b = density * std.f32.clamp(s.volume_scatter_color[2], 0.0f32, 1.0f32)
+    return [r, g, b]
+}
+
+/// Direct-beam extinction sigma_t = sigma_s + sigma_a in inverse metres.
+pub fn BeerLambertLiquidShader.extinction_coefficient(s: BeerLambertLiquidShader) -> [f32; 3] {
+    let density = std.f32.max(s.volume_absorption_density, 0.0f32)
+    let sc = s.scattering_coefficient()
+    let r = sc[0] + density * (1.0f32 - std.f32.clamp(s.volume_absorption_color[0], 0.0f32, 1.0f32))
+    let g = sc[1] + density * (1.0f32 - std.f32.clamp(s.volume_absorption_color[1], 0.0f32, 1.0f32))
+    let b = sc[2] + density * (1.0f32 - std.f32.clamp(s.volume_absorption_color[2], 0.0f32, 1.0f32))
+    return [r, g, b]
+}
+
+/// Beer-Lambert transmittance exp(-sigma_t * d) for a path of depth_m metres.
+pub fn BeerLambertLiquidShader.transmittance(s: BeerLambertLiquidShader, depth_m: f32) -> [f32; 3] {
+    let distance = std.f32.max(depth_m, 0.0f32)
+    let extinction = s.extinction_coefficient()
+    let r = std.f32.clamp(std.f32.exp(0.0f32 - extinction[0] * distance), 0.0f32, 1.0f32)
+    let g = std.f32.clamp(std.f32.exp(0.0f32 - extinction[1] * distance), 0.0f32, 1.0f32)
+    let b = std.f32.clamp(std.f32.exp(0.0f32 - extinction[2] * distance), 0.0f32, 1.0f32)
+    return [r, g, b]
+}
+
+/// VRAM budget and sparse brick pool guardrails.
+@derive(Copy, Eq, Show)
+pub struct MemoryBudgetConfig {
+    pub max_vram_bytes: u64 = AUTO_VRAM_BYTES,
+    pub max_sparse_bricks: u32 = 0u32,
+}
+
+pub fn MemoryBudgetConfig.default() -> MemoryBudgetConfig {
+    MemoryBudgetConfig {
+        max_vram_bytes: AUTO_VRAM_BYTES,
+        max_sparse_bricks: 0u32,
+    }
+}
+
+pub fn MemoryBudgetConfig.is_auto(b: MemoryBudgetConfig) -> bool {
+    return b.max_vram_bytes == 0u64 || b.max_vram_bytes == AUTO_VRAM_BYTES
+}
+
+priv fn fi_grid_fits(
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    dx: f64,
+    max_cells: u64,
+    staggered: bool,
+) -> bool {
+    if !std.f64.is_finite(dx) || dx <= 0.0f64 {
+        return false
+    }
+    let fx = std.f64.max(std.f64.ceil(lx / dx), 1.0f64)
+    let fy = std.f64.max(std.f64.ceil(ly / dx), 1.0f64)
+    let fz = std.f64.max(std.f64.ceil(lz / dx), 1.0f64)
+    let too_big = 18446744073709551616.0f64
+    if fx >= too_big || fy >= too_big || fz >= too_big {
+        return false
+    }
+    let nx0 = fx.to_u64()
+    let ny0 = fy.to_u64()
+    let nz0 = fz.to_u64()
+    let nx = if staggered { nx0.saturating_add(1u64) } else { nx0 }
+    let ny = if staggered { ny0.saturating_add(1u64) } else { ny0 }
+    let nz = if staggered { nz0.saturating_add(1u64) } else { nz0 }
+    if nx > max_cells {
+        return false
+    }
+    let rem1 = max_cells / nx
+    if ny > rem1 {
+        return false
+    }
+    let xy = nx * ny
+    let rem2 = max_cells / xy
+    return nz <= rem2
+}
+
+priv fn fi_grid_fits_f32(
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    dx: f32,
+    max_cells: u64,
+    staggered: bool,
+) -> bool {
+    if !std.f32.is_finite(dx) || dx <= 0.0f32 {
+        return false
+    }
+    let lx = std.f32.max(domain_max[0] - domain_min[0], 1.0e-4f32)
+    let ly = std.f32.max(domain_max[1] - domain_min[1], 1.0e-4f32)
+    let lz = std.f32.max(domain_max[2] - domain_min[2], 1.0e-4f32)
+    let fits_f64 = fi_grid_fits(
+        std.f32.to_f64(lx),
+        std.f32.to_f64(ly),
+        std.f32.to_f64(lz),
+        std.f32.to_f64(dx),
+        max_cells,
+        staggered,
+    )
+    if !fits_f64 {
+        return false
+    }
+    let fx = std.f32.max(std.f32.ceil(lx / dx), 1.0f32)
+    let fy = std.f32.max(std.f32.ceil(ly / dx), 1.0f32)
+    let fz = std.f32.max(std.f32.ceil(lz / dx), 1.0f32)
+    if !std.f32.is_finite(fx) || !std.f32.is_finite(fy) || !std.f32.is_finite(fz) {
+        return false
+    }
+    let too_big = 18446744073709551616.0f64
+    let fx64 = std.f32.to_f64(fx)
+    let fy64 = std.f32.to_f64(fy)
+    let fz64 = std.f32.to_f64(fz)
+    if fx64 >= too_big || fy64 >= too_big || fz64 >= too_big {
+        return false
+    }
+    let nx0 = fx64.to_u64()
+    let ny0 = fy64.to_u64()
+    let nz0 = fz64.to_u64()
+    let nx = if staggered { nx0.saturating_add(1u64) } else { nx0 }
+    let ny = if staggered { ny0.saturating_add(1u64) } else { ny0 }
+    let nz = if staggered { nz0.saturating_add(1u64) } else { nz0 }
+    if nx > max_cells {
+        return false
+    }
+    let rem1 = max_cells / nx
+    if ny > rem1 {
+        return false
+    }
+    let xy = nx * ny
+    let rem2 = max_cells / xy
+    return nz <= rem2
+}
+
+priv fn fi_min_cell_size_f64(
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    bytes_per_cell: u64,
+    limit_bytes: u64,
+    staggered: bool,
+) -> Option<f64> {
+    if !std.f32.is_finite(domain_min[0]) || !std.f32.is_finite(domain_min[1]) || !std.f32.is_finite(domain_min[2]) {
+        return .None
+    }
+    if !std.f32.is_finite(domain_max[0]) || !std.f32.is_finite(domain_max[1]) || !std.f32.is_finite(domain_max[2]) {
+        return .None
+    }
+    if bytes_per_cell == 0u64 || limit_bytes < bytes_per_cell {
+        return .None
+    }
+    let lx = std.f32.to_f64(std.f32.max(domain_max[0] - domain_min[0], 1.0e-4f32))
+    let ly = std.f32.to_f64(std.f32.max(domain_max[1] - domain_min[1], 1.0e-4f32))
+    let lz = std.f32.to_f64(std.f32.max(domain_max[2] - domain_min[2], 1.0e-4f32))
+    let max_cells = limit_bytes / bytes_per_cell
+    let max_extent = std.f64.max(lx, std.f64.max(ly, lz))
+    let max_dx = max_extent * 2.0f64
+    if !fi_grid_fits(lx, ly, lz, max_dx, max_cells, staggered) {
+        return .None
+    }
+    let lo = std.f64.cbrt((lx * ly * lz) / max_cells.to_f64()) * 0.9f64
+    let init = std.f64.max(lo, 1.0e-4f64) * 1.25f64
+    let hi = if init > max_dx { max_dx } else { init }
+    while !fi_grid_fits(lx, ly, lz, hi, max_cells, staggered) && std.f64.is_finite(hi) && hi < max_extent * 4.0f64 {
+        lo = hi
+        hi = hi * 1.5f64
+        if hi > max_dx {
+            hi = max_dx
+        }
+    }
+    if !fi_grid_fits(lx, ly, lz, hi, max_cells, staggered) {
+        return .None
+    }
+    let step: u32 = 0u32
+    while step < 64u32 {
+        let mid = 0.5f64 * (lo + hi)
+        if fi_grid_fits(lx, ly, lz, mid, max_cells, staggered) {
+            hi = mid
+        } else {
+            lo = mid
+        }
+        step += 1u32
+    }
+    return .Some(hi)
+}
+
+/// Smallest uniform cell size (metres) whose dense grid fits inside limit_bytes.
+pub fn min_cell_size_for_binding(
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    bytes_per_cell: u64,
+    limit: u64,
+    staggered: bool,
+) -> Option<f32> {
+    let .Some(dx) = fi_min_cell_size_f64(domain_min, domain_max, bytes_per_cell, limit, staggered) else {
+        return .None
+    }
+    if bytes_per_cell == 0u64 || limit < bytes_per_cell {
+        return .None
+    }
+    let max_cells = limit / bytes_per_cell
+    let dx32_0 = dx.to_f32()
+    if !std.f32.is_finite(dx32_0) || dx32_0 <= 0.0f32 {
+        return .None
+    }
+    let dx32 = dx32_0
+    while !fi_grid_fits_f32(domain_min, domain_max, dx32, max_cells, staggered) {
+        let bits = std.f32.to_bits(dx32) + 1u32
+        if bits >= 0x7f800000u32 {
+            return .None
+        }
+        dx32 = std.f32.from_bits(bits)
+    }
+    return .Some(dx32)
+}
+
+/// Actionable smallest-cell-size hint for a grid buffer limit error.
+pub fn format_min_cell_hint(
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    bytes_per_cell: u64,
+    limit: u64,
+    staggered: bool,
+) -> str {
+    let .Some(dx32) = min_cell_size_for_binding(domain_min, domain_max, bytes_per_cell, limit, staggered) else {
+        return "no uniform cell size fits these bounds"
+    }
+    let dx = std.f32.to_f64(dx32)
+    let len0 = std.f32.to_f64(std.f32.max(domain_max[0] - domain_min[0], 1.0e-4f32))
+    let len1 = std.f32.to_f64(std.f32.max(domain_max[1] - domain_min[1], 1.0e-4f32))
+    let len2 = std.f32.to_f64(std.f32.max(domain_max[2] - domain_min[2], 1.0e-4f32))
+    let min_res = std.u32.to_f64(MIN_GRID_RES)
+    let g0 = std.f64.max(std.f64.floor(len0 / dx), min_res).to_u32()
+    let g1 = std.f64.max(std.f64.floor(len1 / dx), min_res).to_u32()
+    let g2 = std.f64.max(std.f64.floor(len2 / dx), min_res).to_u32()
+    let dx_text = std.text.fmt_f64_fixed(dx, 4u64)
+    let cm_text = std.text.fmt_f64_fixed(dx * 100.0f64, 2u64)
+    return "smallest uniform cell size that fits these bounds is ${dx_text} m (${cm_text} cm, ~grid [${g0}, ${g1}, ${g2}])"
+}
+
+/// Non-buffer metadata of a liquid solver coupling view.
+@derive(Copy, Eq, Show)
+pub struct LiquidCouplingMeta {
+    pub dims: [u32; 3] = [0u32, 0u32, 0u32],
+    pub face_dims: [u32; 3] = [0u32, 0u32, 0u32],
+    pub overlap_min: [u32; 3] = [0u32, 0u32, 0u32],
+    pub overlap_size: [u32; 3] = [0u32, 0u32, 0u32],
+    pub domain_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub domain_max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub dx: f32 = 0.0f32,
+    pub rest_density: f32 = 1000.0f32,
+    pub viscosity: f32 = 0.001f32,
+    pub preset: LiquidPreset = .ArterialBlood,
+    pub frame_dt: f32 = 0.0f32,
+    pub particle_count: u32 = 0u32,
+    pub has_impact_accum: bool = false,
+    pub has_infil_mass: bool = false,
+    pub has_infil_heat: bool = false,
+}
+
+pub fn LiquidCouplingMeta.default() -> LiquidCouplingMeta {
+    LiquidCouplingMeta {}
+}
+
+/// Non-buffer metadata of the liquid solver's dynamic-solid overlap buffers.
+@derive(Copy, Eq, Show)
+pub struct DynamicSolidMeta {
+    pub dims: [u32; 3] = [0u32, 0u32, 0u32],
+    pub domain_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub domain_max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub dx: f32 = 0.0f32,
+    pub rest_density: f32 = 1000.0f32,
+    pub viscosity: f32 = 0.001f32,
+    pub preset: LiquidPreset = .ArterialBlood,
+    pub overlap_min: [u32; 3] = [0u32, 0u32, 0u32],
+    pub overlap_size: [u32; 3] = [0u32, 0u32, 0u32],
+}
+
+pub fn DynamicSolidMeta.default() -> DynamicSolidMeta {
+    DynamicSolidMeta {}
+}
+
+/// External graphics.gpu.Buffer slice slots for rasterize_to_liquid.
+pub const DYN_BUF_OBS_SDF: u32 = 0u32
+pub const DYN_BUF_OBS_VEL: u32 = 1u32
+pub const DYN_BUF_POROSITY: u32 = 2u32
+pub const DYN_BUF_INFIL_CAP: u32 = 3u32
+pub const DYN_BUF_COUNT: u64 = 4u64
+
+/// External graphics.gpu.Buffer slice slots for step_frame_coupled.
+pub const LIQ_BUF_GRID_VEL: u32 = 0u32
+pub const LIQ_BUF_GRID_VEL_PREV: u32 = 1u32
+pub const LIQ_BUF_OBS_SDF: u32 = 2u32
+pub const LIQ_BUF_PARTICLES: u32 = 3u32
+pub const LIQ_BUF_IMPACT_ACCUM: u32 = 4u32
+pub const LIQ_BUF_INFIL_MASS: u32 = 5u32
+pub const LIQ_BUF_INFIL_HEAT: u32 = 6u32
+pub const LIQ_BUF_COUNT: u64 = 7u64
+
+priv const fi_TEMP_SHIFT: u32 = 23u32
+priv const fi_TEMP_MASK: u32 = 0x1ffu32
+
+/// Liquid particle ABI (80 bytes): pos_mass, vel_vol, c0_wet, c1_age, c2_flags.
+@derive(Copy, Eq, Show)
+pub struct GpuLiquidParticle {
+    pub pos_mass: [f32; 4] = [0.0f32; 4],
+    pub vel_vol: [f32; 4] = [0.0f32; 4],
+    pub c0_wet: [f32; 4] = [0.0f32; 4],
+    pub c1_age: [f32; 4] = [0.0f32; 4],
+    pub c2_flags: [f32; 4] = [0.0f32; 4],
+}
+
+pub fn GpuLiquidParticle.default() -> GpuLiquidParticle {
+    GpuLiquidParticle {}
+}
+
+priv fn fi_push_vec4(mut b: std.bytes.Bytes, v: [f32; 4]) {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        b.push_u32_le(std.f32.to_bits(v[i]))
+        i += 1u64
+    }
+}
+
+/// Writes the 80-byte little-endian particle ABI into b.
+pub fn GpuLiquidParticle.pack_into(p: GpuLiquidParticle, mut b: std.bytes.Bytes) {
+    fi_push_vec4(mut b, p.pos_mass)
+    fi_push_vec4(mut b, p.vel_vol)
+    fi_push_vec4(mut b, p.c0_wet)
+    fi_push_vec4(mut b, p.c1_age)
+    fi_push_vec4(mut b, p.c2_flags)
+}
+
+/// Reads one 80-byte little-endian particle ABI record at byte offset at.
+pub fn GpuLiquidParticle.unpack_at(bs: [u8], at: u64) -> GpuLiquidParticle {
+    let pos_mass: [f32; 4] = [
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 0u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 4u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 8u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 12u64)),
+    ]
+    let vel_vol: [f32; 4] = [
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 16u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 20u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 24u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 28u64)),
+    ]
+    let c0_wet: [f32; 4] = [
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 32u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 36u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 40u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 44u64)),
+    ]
+    let c1_age: [f32; 4] = [
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 48u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 52u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 56u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 60u64)),
+    ]
+    let c2_flags: [f32; 4] = [
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 64u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 68u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 72u64)),
+        std.f32.from_bits(std.bytes.load_u32_le(bs, at + 76u64)),
+    ]
+    return GpuLiquidParticle {
+        pos_mass: pos_mass,
+        vel_vol: vel_vol,
+        c0_wet: c0_wet,
+        c1_age: c1_age,
+        c2_flags: c2_flags,
+    }
+}
+
+/// Packs a 9-bit per-particle temperature (bits 23..31) into particle flags.
+pub fn GpuLiquidParticle.encode_temp_flags(flags: u32, temp_c: f32) -> u32 {
+    let scaled = std.f32.round_ties_even((temp_c + 60.0f32) * (510.0f32 / 180.0f32))
+    let clamped = std.f32.clamp(scaled, 0.0f32, 510.0f32)
+    let q = 1u32 + clamped.to_u32()
+    let clear = ~(fi_TEMP_MASK << fi_TEMP_SHIFT)
+    return (flags & clear) | ((q & fi_TEMP_MASK) << fi_TEMP_SHIFT)
+}
+
+/// Decodes a 9-bit per-particle temperature from flags; 0 means src_temp_c.
+pub fn GpuLiquidParticle.decode_temp_flags(flags: u32, src_temp_c: f32) -> f32 {
+    let q = (flags >> fi_TEMP_SHIFT) & fi_TEMP_MASK
+    if q == 0u32 {
+        return src_temp_c
+    }
+    return -60.0f32 + ((q - 1u32).to_f32() / 510.0f32) * 180.0f32
+}
+
+/// World-space liquid domain bounds in metres.
+@derive(Copy, Eq, Show)
+pub struct LiquidDomainBounds {
+    pub min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+}
+
+pub fn LiquidDomainBounds.default() -> LiquidDomainBounds {
+    LiquidDomainBounds {}
+}

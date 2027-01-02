@@ -1,0 +1,797 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Gated live-cloud F6 (warm reuse) and F4 (targeted pod loss) scenarios.
+
+priv fn cr_str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn cr_i32_contains(xs: [i32], v: i32) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == v {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn cr_json_display(v: std.json.Value, key: str) -> str {
+    match j_get(v, key) {
+        .Some(found) => j_encode(found),
+        .None => "null"
+    }
+}
+
+priv fn cr_run_watched(
+    mut h: Harness,
+    w: Workload,
+    out: str,
+    extra: [str],
+    provider: str,
+) -> (std.json.Value, Observed, Vec<str>) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let sub = watch_subscribe_poll(h.rt, 5000u64)?
+    defer { sub.close() }
+    let initial_opt: Option<FarmSnapshot> = .None
+    while initial_opt is .None {
+        h.check()?
+        let polled = sub.next_snapshot()?
+        if polled is .Some(snap) {
+            initial_opt = .Some(snap)
+        }
+    }
+    let initial = match initial_opt {
+        .Some(v) => v,
+        .None => FarmSnapshot.new()
+    }
+    let obs = Observed.new()
+    obs.update(initial, w, provider)
+    let render = h.render(w, out, extra)?
+    defer { render.close() }
+    loop {
+        h.check()?
+        let polled = sub.next_snapshot()?
+        if polled is .Some(snapshot) {
+            obs.update(snapshot, w, provider)
+        }
+        if render.finished()? {
+            break
+        }
+    }
+    let receipt = render.wait(h.deadline_ns)?
+    let hashes = h.audit(w, out)?
+    (receipt, obs, hashes)
+}
+
+priv fn cr_check_receipt(receipt: std.json.Value, w: Workload, mut failures: Vec<str>) {
+    let frames_ok = match cp_receipt_u64(receipt, "frames_rendered") {
+        .Some(n) => n == w.frames.to_u64(),
+        .None => false
+    }
+    if !frames_ok {
+        failures.push("render receipt frames_rendered != ${w.frames}")
+    }
+    if j_bool_at(receipt, "ok") is .Some(false) {
+        failures.push("render reported ok=false")
+    }
+}
+
+priv fn cr_check_hashes(hashes: [str], w: Workload, mut failures: Vec<str>) {
+    if hashes.len() != w.frames.to_u64() {
+        failures.push("audit produced ${hashes.len()} hashes for ${w.frames} frames")
+    }
+    let i = 0u64
+    while i < hashes.len() {
+        let h = hashes[i]
+        let ok = h.len() == 64u64
+        if ok {
+            let j = 0u64
+            while j < h.len() {
+                if !std.text.is_ascii_hexdigit(h.byte(j)) {
+                    ok = false
+                    break
+                }
+                j = j + 1u64
+            }
+        }
+        if !ok {
+            failures.push("audit produced invalid SHA256 hex")
+            break
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn scen_cloud_reuse(
+    mut h: Harness,
+    w: Workload,
+    p: Provider,
+    mut cloud: Cloud,
+) -> std.json.Value
+    needs { ChaosOs, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { ChaosError } {
+    ensure_ok(p.cloud_only || w.calibration != "off", "cloud render requires farm calibration unless cloud_only is enabled")?
+    ensure_ok(p.count >= 1u32, "reuse requires at least one cloud worker")?
+    let out1 = path_join(h.root, "f6-reuse-1-${p.name}")
+    let out2 = path_join(h.root, "f6-reuse-2-${p.name}")
+    let dirs = Vec.new<str>()
+    dirs.push(out1.clone())
+    dirs.push(out2.clone())
+    for dir in dirs {
+        if fs_exists(dir.clone()) {
+            fail cerr("output directory must be fresh: ${dir}")
+        }
+        fs_mkdir_all(dir.clone())?
+    }
+    let failures = Vec.new<str>()
+    let extra = cloud.render_flags()
+    let (r1, o1, h1) = cr_run_watched(mut h, w, out1, extra, p.name)?
+    cr_check_receipt(r1.clone(), w, mut failures)
+    cr_check_hashes(h1, w, mut failures)
+    let _ = cloud.status_rows(h)?
+    let live1 = cloud.owned_live(h)?
+    if live1.len() != p.count.to_u64() {
+        failures.push("first run left ${live1.len()} live owned pods, expected ${p.count}")
+    }
+    let ids1 = Vec.new<str>()
+    let tags1 = Vec.new<str>()
+    for pod in live1 {
+        ids1.push(pod.id.clone())
+        tags1.push(pod.name.clone())
+    }
+    let dry2 = cloud.dry_run(h, p.count)?
+    let new2 = j_u64_at(dry2, "new") ?? std.u64.MAX
+    let reusable2 = j_u64_at(dry2, "reusable_if_ready") ?? 0u64
+    let can_reuse = new2 == 0u64 && reusable2 >= p.count.to_u64()
+    if !can_reuse {
+        failures.push("warm reuse dry-run requested new=${new2} reusable=${reusable2}")
+    }
+    let run2: Option<std.json.Value> = .None
+    let identical_live_ids = false
+    if can_reuse {
+        let (r2, o2, h2) = cr_run_watched(mut h, w, out2, extra, p.name)?
+        cr_check_receipt(r2.clone(), w, mut failures)
+        cr_check_hashes(h2.clone(), w, mut failures)
+        let _ = cloud.status_rows(h)?
+        let live2 = cloud.owned_live(h)?
+        if live2.len() != p.count.to_u64() {
+            failures.push("second run left ${live2.len()} live owned pods, expected ${p.count}")
+        }
+        let ids2 = Vec.new<str>()
+        let tags2 = Vec.new<str>()
+        for pod in live2 {
+            ids2.push(pod.id.clone())
+            tags2.push(pod.name.clone())
+        }
+        identical_live_ids = ids1.len() > 0u64
+            && cr_str_vec_eq(ids1, ids2)
+            && cr_str_vec_eq(tags1, tags2)
+        if !identical_live_ids {
+            failures.push("live pod identities changed across warm reuse")
+        }
+        let receipt_hits = cp_receipt_u64(r2.clone(), "cache_hit_bytes") ?? 0u64
+        let watch_hits = o2.max_job_cache_hit_bytes
+        let hits = std.num.max(receipt_hits, watch_hits)
+        if o2.max_active_cloud == 0u64 {
+            failures.push("warm cloud worker never received a lease")
+        }
+        if hits == 0u64 {
+            failures.push("warm reuse produced zero cache hits")
+        }
+        let row = j_obj()
+        j_set(mut row, "receipt", cp_receipt_summary(r2))
+        j_set(mut row, "watch", o2.json())
+        j_set(mut row, "sha256", j_str_vec(h2))
+        j_set(mut row, "live_ids", j_str_vec(ids2))
+        j_set(mut row, "live_tags", j_str_vec(tags2))
+        j_set(mut row, "cache_hit_bytes", j_u64(hits))
+        j_set(mut row, "receipt_cache_hit_bytes", j_u64(receipt_hits))
+        j_set(mut row, "watch_cache_hit_bytes", j_u64(watch_hits))
+        run2 = .Some(row)
+    }
+    ensure_ok(failures.len() == 0u64, "F6 reuse failed: ${cp_join_str(failures, "; ")}")?
+    let run1 = j_obj()
+    j_set(mut run1, "receipt", cp_receipt_summary(r1))
+    j_set(mut run1, "watch", o1.json())
+    j_set(mut run1, "sha256", j_str_vec(h1))
+    j_set(mut run1, "live_ids", j_str_vec(ids1))
+    j_set(mut run1, "live_tags", j_str_vec(tags1))
+    let report = j_obj()
+    j_set(mut report, "success", j_bool(true))
+    j_set(mut report, "provider", j_str(p.name))
+    j_set(mut report, "workload", j_str(w.name))
+    j_set(mut report, "dry_run_second", dry2)
+    j_set(mut report, "run1", run1)
+    j_set(mut report, "run2", cp_j_opt_val(run2))
+    j_set(mut report, "identical_live_ids", j_bool(identical_live_ids))
+    report
+}
+
+priv fn cr_select_active_target(
+    snapshot: FarmSnapshot,
+    w: Workload,
+    provider: str,
+    nodes: Map<str, MappedPod>,
+    tried: std.BTreeSet<str>,
+) -> Option<Target> {
+    let job_opt: Option<FarmJob> = .None
+    for j in snapshot.jobs {
+        if j.session != "chaos" || j.stage != "render" || j.total != w.frames || !(j.verified < j.total) {
+            continue
+        }
+        let has_leased = false
+        for f in j.frames {
+            if f.state == 1u8 {
+                has_leased = true
+                break
+            }
+        }
+        if has_leased {
+            job_opt = .Some(j.clone())
+            break
+        }
+    }
+    let job = match job_opt {
+        .Some(j) => j,
+        .None => return .None
+    }
+    let candidates = Vec.new<Target>()
+    let index = 0u64
+    while index < snapshot.nodes.len() {
+        let node = snapshot.nodes[index].clone()
+        let skip = node.role != "cloud"
+            || node.provider != provider
+            || node.state != "rendering"
+            || node.leased_frames.is_empty()
+            || std.BTreeSet.contains(tried, node.id.clone())
+            || !nodes.contains_str(node.id.clone())
+        if skip {
+            index = index + 1u64
+            continue
+        }
+        let frame_opt: Option<i32> = .None
+        for f in job.frames {
+            if f.state == 1u8 && f.owner.to_u64() == index && cr_i32_contains(node.leased_frames.view_of(), f.number) {
+                frame_opt = .Some(f.number)
+                break
+            }
+        }
+        if frame_opt is .Some(number) {
+            candidates.push(Target {
+                node_id: node.id.clone(),
+                frame: number,
+                job_total: job.total,
+                job_verified: job.verified,
+            })
+        }
+        index = index + 1u64
+    }
+    if candidates.len() == 0u64 {
+        return .None
+    }
+    candidates.sort_by { a, b => std.text.cmp(a.node_id.clone(), b.node_id.clone()) }
+    .Some(candidates[0u64].clone())
+}
+
+pub fn scen_cloud_loss(
+    mut h: Harness,
+    w: Workload,
+    p: Provider,
+    mut cloud: Cloud,
+) -> std.json.Value
+    needs { ChaosOs, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { ChaosError } {
+    ensure_ok(p.cloud_only || w.calibration != "off", "cloud render requires farm calibration unless cloud_only is enabled")?
+    ensure_ok(p.count >= 2u32, "loss requires at least two cloud workers")?
+    let out = path_join(h.root, "f4-loss-${p.name}")
+    if fs_exists(out.clone()) {
+        fail cerr("output directory must be fresh: ${out}")
+    }
+    fs_mkdir_all(out.clone())?
+    let failures = Vec.new<str>()
+    let prewarm = cloud.prewarm_mapped(mut h)?
+    let dry = cloud.dry_run(h, p.count)?
+    let dry_new = j_u64_at(dry, "new") ?? std.u64.MAX
+    let dry_reusable = j_u64_at(dry, "reusable_if_ready") ?? 0u64
+    ensure_ok(dry_new == 0u64 && dry_reusable >= p.count.to_u64(), "provisioned pool is not reusable (new=${dry_new}, reusable=${dry_reusable})")?
+    let extra = cloud.render_flags()
+    let sub = watch_subscribe_poll(h.rt, 5000u64)?
+    defer { sub.close() }
+    let initial_opt: Option<FarmSnapshot> = .None
+    while initial_opt is .None {
+        h.check()?
+        let polled = sub.next_snapshot()?
+        if polled is .Some(snap) {
+            initial_opt = .Some(snap)
+        }
+    }
+    let initial = match initial_opt {
+        .Some(v) => v,
+        .None => FarmSnapshot.new()
+    }
+    let obs = Observed.new()
+    obs.update(initial, w, p.name)
+    let render = h.render(w, out, extra)?
+    defer { render.close() }
+    let pending: Option<PendingDrop> = .None
+    let deletes = Vec.new<std.json.Value>()
+    let tried_nodes = std.BTreeSet.new<str>()
+    let deleted_pods = std.BTreeSet.new<str>()
+    let next_delete_at_ms = now_mono_ms()
+    let exited_ms: Option<u64> = .None
+    let watch_open = true
+    loop {
+        h.check()?
+        let snapshot_opt = sub.next_snapshot()?
+        if snapshot_opt is .None {
+            if render.finished()? {
+                let now = now_mono_ms()
+                let start_ms = match exited_ms {
+                    .Some(t) => t,
+                    .None => {
+                        exited_ms = .Some(now)
+                        now
+                    }
+                }
+                let pending_done = match pending {
+                    .Some(pd) => cp_elapsed_s(now, pd.confirmed_at_ms) >= CLOUD_TERMINATE_DROP_SLA_S,
+                    .None => true
+                }
+                if now.saturating_sub(start_ms) >= 3000u64 && pending_done {
+                    break
+                }
+            } else {
+                exited_ms = .None
+            }
+            continue
+        }
+        let snapshot = match snapshot_opt {
+            .Some(v) => v,
+            .None => FarmSnapshot.new()
+        }
+        obs.update(snapshot, w, p.name)
+        let pd_take = pending
+        pending = .None
+        match pd_take {
+            .Some(pd) => {
+                let now = now_mono_ms()
+                let pod_drop = snapshot.active_pods < pd.active_pods_before
+                let rate_drop = snapshot.hourly_micro < pd.hourly_micro_before
+                let node_opt: Option<FarmNode> = .None
+                for n in snapshot.nodes {
+                    if n.id == pd.node_id {
+                        node_opt = .Some(n.clone())
+                        break
+                    }
+                }
+                let node_inactive = true
+                let node_gone = true
+                match node_opt {
+                    .Some(n) => {
+                        node_inactive = n.state != "rendering"
+                        node_gone = node_is_gone_or_dead(n.state, n.health_status)
+                    }
+                    .None => {
+                        node_inactive = true
+                        node_gone = true
+                    }
+                }
+                if node_gone && pd.disconnected_at_ms is .None {
+                    pd.disconnected_at_ms = .Some(now)
+                }
+                if pod_drop && rate_drop && node_inactive {
+                    let drop_s = cp_elapsed_s(now, pd.confirmed_at_ms)
+                    let total_drop_s = cp_elapsed_s(now, pd.started_ms)
+                    let broker_reaction_s = match pd.disconnected_at_ms {
+                        .Some(t) => cp_elapsed_s(now, t),
+                        .None => 0.0f64
+                    }
+                    let observed_p2p = std.num.max(
+                        std.num.max(obs.max_job_peer_bytes, obs.max_job_p2p_saved_bytes),
+                        obs.max_link_p2p_bytes,
+                    )
+                    if pd.delete_index < deletes.len() {
+                        let row = deletes[pd.delete_index].clone()
+                        j_set(mut row, "drop_observed", j_bool(true))
+                        j_set(mut row, "drop_s", j_f64(drop_s))
+                        j_set(mut row, "total_drop_s", j_f64(total_drop_s))
+                        j_set(mut row, "broker_reaction_s", j_f64(broker_reaction_s))
+                        j_set(mut row, "pod_drop", j_bool(pod_drop))
+                        j_set(mut row, "rate_drop", j_bool(rate_drop))
+                        j_set(mut row, "after_active_pods", j_u64(snapshot.active_pods.to_u64()))
+                        j_set(mut row, "after_hourly_micro", j_u64(snapshot.hourly_micro))
+                        j_set(mut row, "within_2s", j_bool(drop_s < 2.0))
+                        j_set(mut row, "within_sla", j_bool(drop_s < CLOUD_TERMINATE_DROP_SLA_S))
+                        j_set(mut row, "broker_within_2s", j_bool(broker_reaction_s < BROKER_DROP_REACTION_SLA_S))
+                        deletes[pd.delete_index] = row
+                    }
+                    match evaluate_drop_latency(pd.delete_index + 1u64, drop_s, broker_reaction_s, observed_p2p) {
+                        .Some(msg) => failures.push(msg),
+                        .None => {}
+                    }
+                    next_delete_at_ms = now_mono_ms() + 1000u64
+                } else {
+                    pending = .Some(pd)
+                }
+            }
+            .None => {}
+        }
+        let finished = render.finished()?
+        if finished {
+            let now = now_mono_ms()
+            let start_ms = match exited_ms {
+                .Some(t) => t,
+                .None => {
+                    exited_ms = .Some(now)
+                    now
+                }
+            }
+            let pending_done = match pending {
+                .Some(pd) => cp_elapsed_s(now, pd.confirmed_at_ms) >= CLOUD_TERMINATE_DROP_SLA_S,
+                .None => true
+            }
+            if now.saturating_sub(start_ms) >= 3000u64 && pending_done {
+                break
+            }
+        } else {
+            exited_ms = .None
+        }
+        if pending is .None
+            && deletes.len() < 2u64
+            && tried_nodes.len() < 4u64
+            && now_mono_ms() >= next_delete_at_ms
+        {
+            let siblings_staging = false
+            for n in snapshot.nodes {
+                if n.role == "cloud" && n.provider == p.name && n.state == "staging" {
+                    siblings_staging = true
+                    break
+                }
+            }
+            let observed_p2p = std.num.max(
+                std.num.max(obs.max_job_peer_bytes, obs.max_job_p2p_saved_bytes),
+                obs.max_link_p2p_bytes,
+            )
+            if should_defer_first_delete(
+                deletes.len(),
+                siblings_staging,
+                observed_p2p,
+                obs.max_job_verified,
+                w.frames,
+            ) {
+                continue
+            }
+            let target_opt = cr_select_active_target(snapshot, w, p.name, cloud.node_map, tried_nodes)
+            if target_opt is .None {
+                continue
+            }
+            let target = match target_opt {
+                .Some(t) => t,
+                .None => continue
+            }
+            let mapped_opt = cloud.node_map.get_cloned_str(target.node_id.clone())
+            if mapped_opt is .None {
+                failures.push("active cloud node has no owned pod mapping")
+                let _ = std.BTreeSet.insert(mut tried_nodes, target.node_id.clone())
+                continue
+            }
+            let mapped = match mapped_opt {
+                .Some(v) => v,
+                .None => continue
+            }
+            let rows_opt: Option<Vec<OwnedRow>> = try {
+                .Some(cloud.status_rows(h)?)
+            } catch {
+                e => {
+                    failures.push("status before targeted delete: ${e.message}")
+                    let _ = std.BTreeSet.insert(mut tried_nodes, target.node_id.clone())
+                    .None
+                }
+            }
+            if rows_opt is .None {
+                continue
+            }
+            let rows = match rows_opt {
+                .Some(v) => v,
+                .None => Vec.new<OwnedRow>()
+            }
+            let owns = false
+            for row in rows {
+                let id_matches = match row.id.clone() {
+                    .Some(idv) => idv == mapped.id,
+                    .None => false
+                }
+                if row.invite == mapped.invite && id_matches && row.tag == mapped.tag {
+                    owns = true
+                    break
+                }
+            }
+            if !owns {
+                failures.push("targeted pod is no longer in the owned ledger row")
+                let _ = std.BTreeSet.insert(mut tried_nodes, target.node_id.clone())
+                continue
+            }
+            let live_opt: Option<Vec<Pod>> = try {
+                .Some(cp_live_pods(h, p)?)
+            } catch {
+                e => {
+                    failures.push("live audit before targeted delete: ${e.message}")
+                    let _ = std.BTreeSet.insert(mut tried_nodes, target.node_id.clone())
+                    .None
+                }
+            }
+            if live_opt is .None {
+                continue
+            }
+            let live = match live_opt {
+                .Some(v) => v,
+                .None => Vec.new<Pod>()
+            }
+            let found_live = false
+            for pod in live {
+                if pod.id == mapped.id && (pod.name.len() == 0u64 || pod.name == mapped.tag) {
+                    found_live = true
+                    break
+                }
+            }
+            if !found_live {
+                failures.push("targeted pod is missing from the live provider list")
+                let _ = std.BTreeSet.insert(mut tried_nodes, target.node_id.clone())
+                continue
+            }
+            if std.BTreeSet.contains(cloud.baseline, mapped.id.clone())
+                || std.BTreeSet.contains(deleted_pods, mapped.id.clone())
+            {
+                failures.push("refusing to delete a baseline or duplicate pod")
+                let _ = std.BTreeSet.insert(mut tried_nodes, target.node_id.clone())
+                continue
+            }
+            let active_pods_before = snapshot.active_pods
+            let hourly_micro_before = snapshot.hourly_micro
+            let started_ms = now_mono_ms()
+            let term_res: Result<std.json.Value, ChaosError> = try {
+                .Ok(cp_terminate_pod(h, p, mapped.id.clone(), mapped.tag.clone())?)
+            } catch {
+                e => .Err(e)
+            }
+            match term_res {
+                .Ok(_) => {
+                    let confirmed_at_ms = now_mono_ms()
+                    let response_s = cp_elapsed_s(confirmed_at_ms, started_ms)
+                    let _ = std.BTreeSet.insert(mut tried_nodes, target.node_id.clone())
+                    let _ = std.BTreeSet.insert(mut deleted_pods, mapped.id.clone())
+                    let index = deletes.len()
+                    let row = j_obj()
+                    j_set(mut row, "node_id", j_str(target.node_id))
+                    j_set(mut row, "pod_id", j_str(mapped.id))
+                    j_set(mut row, "tag", j_str(mapped.tag))
+                    j_set(mut row, "active_frame", j_i64(target.frame.to_i64()))
+                    j_set(mut row, "job_total", j_u64(target.job_total.to_u64()))
+                    j_set(mut row, "job_verified_before", j_u64(target.job_verified.to_u64()))
+                    j_set(mut row, "before_active_pods", j_u64(active_pods_before.to_u64()))
+                    j_set(mut row, "before_hourly_micro", j_u64(hourly_micro_before))
+                    j_set(mut row, "delete_response_s", j_f64(response_s))
+                    j_set(mut row, "drop_observed", j_bool(false))
+                    j_set(mut row, "drop_s", j_null())
+                    j_set(mut row, "total_drop_s", j_null())
+                    j_set(mut row, "broker_reaction_s", j_null())
+                    j_set(mut row, "pod_drop", j_bool(false))
+                    j_set(mut row, "rate_drop", j_bool(false))
+                    j_set(mut row, "within_2s", j_bool(false))
+                    j_set(mut row, "within_sla", j_bool(false))
+                    j_set(mut row, "broker_within_2s", j_bool(false))
+                    deletes.push(row)
+                    pending = .Some(PendingDrop {
+                        node_id: target.node_id,
+                        active_pods_before: active_pods_before,
+                        hourly_micro_before: hourly_micro_before,
+                        started_ms: started_ms,
+                        confirmed_at_ms: confirmed_at_ms,
+                        disconnected_at_ms: .None,
+                        delete_index: index,
+                    })
+                }
+                .Err(e) => {
+                    let _ = std.BTreeSet.insert(mut tried_nodes, target.node_id)
+                    failures.push("targeted delete failed: ${e.message}")
+                    next_delete_at_ms = now_mono_ms() + 1000u64
+                }
+            }
+        }
+    }
+    if !watch_open {
+        failures.push("farm watch closed before render completed")
+    }
+    match pending {
+        .Some(pd) => failures.push("pod drop was not observed for targeted delete ${pd.delete_index + 1u64}"),
+        .None => {}
+    }
+    let receipt_opt: Option<std.json.Value> = try {
+        .Some(render.wait(h.deadline_ns)?)
+    } catch {
+        e => {
+            failures.push("render failed: ${e.message}")
+            .None
+        }
+    }
+    if receipt_opt is .Some(r) {
+        cr_check_receipt(r.clone(), w, mut failures)
+    }
+    let hashes_opt: Option<Vec<str>> = try {
+        .Some(h.audit(w, out)?)
+    } catch {
+        e => {
+            failures.push("output audit: ${e.message}")
+            .None
+        }
+    }
+    if hashes_opt is .Some(hashes) {
+        cr_check_hashes(hashes.clone(), w, mut failures)
+    }
+    if deletes.len() != 2u64 {
+        failures.push("expected 2 targeted deletes, completed ${deletes.len()}")
+    }
+    let distinct = std.BTreeSet.new<str>()
+    for d in deletes {
+        if j_str_at(d, "pod_id") is .Some(idv) {
+            let _ = std.BTreeSet.insert(mut distinct, idv.clone())
+        }
+    }
+    if distinct.len() != 2u64 {
+        failures.push("targeted deletes did not address two distinct owned pods")
+    }
+    let delete_absent = false
+    if deleted_pods.len() > 0u64 {
+        let deadline_ms = now_mono_ms() + 5000u64
+        loop {
+            let live_opt: Option<Vec<Pod>> = try {
+                .Some(cp_live_pods(h, p)?)
+            } catch {
+                e => {
+                    failures.push("post-delete pod audit: ${e.message}")
+                    .None
+                }
+            }
+            if live_opt is .Some(live) {
+                let all_absent = true
+                for pod in live {
+                    if std.BTreeSet.contains(deleted_pods, pod.id.clone()) {
+                        all_absent = false
+                        break
+                    }
+                }
+                if all_absent {
+                    delete_absent = true
+                    break
+                }
+            }
+            if now_mono_ms() >= deadline_ms {
+                break
+            }
+            h.pause(200u64)?
+        }
+        if !delete_absent {
+            failures.push("deleted pod IDs remained in the live provider list")
+        }
+    }
+    let receipt_peer = 0u64
+    let receipt_p2p = 0u64
+    if receipt_opt is .Some(r) {
+        receipt_peer = cp_receipt_u64(r.clone(), "peer_bytes_transferred") ?? 0u64
+        receipt_p2p = cp_receipt_u64(r.clone(), "p2p_saved_bytes") ?? 0u64
+    }
+    let status_p2p = 0u64
+    let status_diag: Option<str> = .None
+    let snap_opt: Option<std.json.Value> = try {
+        .Some(h.status()?)
+    } catch {
+        ChaosError { .. } => .None
+    }
+    if snap_opt is .Some(snap) {
+        if j_get(snap, "jobs") is .Some(jobs_val) {
+            if jobs_val.is_array() {
+                for job in j_arr_items(jobs_val) {
+                    let session_ok = match j_str_at(job, "session") {
+                        .Some(s) => s == "chaos",
+                        .None => false
+                    }
+                    let total_ok = match j_u64_at(job, "total") {
+                        .Some(n) => n == w.frames.to_u64(),
+                        .None => false
+                    }
+                    if session_ok && total_ok {
+                        let a = j_u64_at(job, "peer_bytes_transferred") ?? 0u64
+                        let b = j_u64_at(job, "p2p_saved_bytes") ?? 0u64
+                        status_p2p = std.num.max(a, b)
+                        status_diag = .Some("attempted=${cr_json_display(job, "p2p_attempted")}, succeeded=${cr_json_display(job, "p2p_succeeded")}, fallback_reasons=${cr_json_display(job, "p2p_fallback_reasons")}")
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let p2p_bytes = std.num.max(
+        std.num.max(
+            std.num.max(receipt_peer, receipt_p2p),
+            std.num.max(obs.max_job_peer_bytes, obs.max_job_p2p_saved_bytes),
+        ),
+        std.num.max(obs.max_link_p2p_bytes, status_p2p),
+    )
+    if p2p_bytes == 0u64 {
+        match status_diag {
+            .Some(diag) => failures.push("no peer-to-peer bytes were observed (${diag})"),
+            .None => failures.push("no peer-to-peer bytes were observed")
+        }
+    }
+    let drop_summary = Vec.new<str>()
+    let di = 0u64
+    while di < deletes.len() {
+        let d = deletes[di].clone()
+        match j_f64_at(d, "drop_s") {
+            .Some(s) => drop_summary.push("d${di + 1u64}=${fmt_f64(s, 3u8)}s"),
+            .None => drop_summary.push("d${di + 1u64}=unobserved")
+        }
+        di = di + 1u64
+    }
+    let drop_join = cp_join_str(drop_summary, ", ")
+    let fail_join = cp_join_str(failures, "; ")
+    ensure_ok(failures.len() == 0u64, "F4 loss failed (p2p_bytes=${p2p_bytes}, drops=[${drop_join}]): ${fail_join}")?
+    let report = j_obj()
+    j_set(mut report, "success", j_bool(true))
+    j_set(mut report, "provider", j_str(p.name))
+    j_set(mut report, "workload", j_str(w.name))
+    j_set(mut report, "prewarm", prewarm)
+    j_set(mut report, "prewarm_dry_run", dry)
+    j_set(mut report, "deletes", cp_j_arr(deletes))
+    j_set(mut report, "deletes_absent_from_provider", j_bool(delete_absent))
+    j_set(mut report, "p2p_bytes", j_u64(p2p_bytes))
+    j_set(mut report, "receipt_peer_bytes", j_u64(receipt_peer))
+    j_set(mut report, "receipt_p2p_saved_bytes", j_u64(receipt_p2p))
+    j_set(mut report, "watch", obs.json())
+    j_set(mut report, "receipt", match receipt_opt.clone() {
+        .Some(r) => cp_receipt_summary(r),
+        .None => j_null()
+    })
+    j_set(mut report, "frames_audited", match hashes_opt.clone() {
+        .Some(hs) => j_u64(hs.len()),
+        .None => j_null()
+    })
+    j_set(mut report, "sha256", match hashes_opt.clone() {
+        .Some(hs) => j_str_vec(hs),
+        .None => j_null()
+    })
+    report
+}
+
+/// F11 succeeds as soon as no owned pods and no local ledger liability remain.
+/// Concurrent pods spawned by unrelated sessions are reported in unrelated_live
+/// instead of aborting cleanup.
+pub fn cleanup_is_clean(owned_live: u64, ledger_remaining: u64) -> bool {
+    owned_live == 0u64 && ledger_remaining == 0u64
+}
+
+pub fn unrelated_live_ids(
+    live: [Pod],
+    baseline: std.BTreeSet<str>,
+    is_owned: Pod -> bool,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    for pod in live {
+        if !is_owned(pod.clone()) && !std.BTreeSet.contains(baseline, pod.id.clone()) {
+            out.push(pod.id.clone())
+        }
+    }
+    out
+}

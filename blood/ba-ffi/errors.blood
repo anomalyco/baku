@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: MIT
+// Structured FFI error type, TLS error management, raw C pointer/slice/string
+// validation, BaBytes allocation, and shared diagnostic helpers.
+namespace ba_ffi
+
+@derive(Eq, Show)
+pub struct FfiError {
+    pub status: BaStatus
+    pub message: str
+}
+
+pub fn err_invalid(msg: str) -> FfiError {
+    FfiError { status: .InvalidArgument, message: msg.clone() }
+}
+
+pub fn err_handle() -> FfiError {
+    FfiError { status: .InvalidHandle, message: "unknown or freed handle" }
+}
+
+pub fn err_handle_msg(msg: str) -> FfiError {
+    FfiError { status: .InvalidHandle, message: msg.clone() }
+}
+
+pub fn err_too_small(msg: str) -> FfiError {
+    FfiError { status: .BufferTooSmall, message: msg.clone() }
+}
+
+pub fn err_io(msg: str) -> FfiError {
+    FfiError { status: .Io, message: msg.clone() }
+}
+
+pub fn err_engine(msg: str) -> FfiError {
+    FfiError { status: .Engine, message: msg.clone() }
+}
+
+pub fn err_panic(msg: str) -> FfiError {
+    FfiError { status: .Panic, message: msg.clone() }
+}
+
+pub fn err_io_sys(e: std.sys.IoError) -> FfiError {
+    err_io("$e")
+}
+
+pub fn err_io_at(path: str, e: std.sys.IoError) -> FfiError needs { FfiOs } {
+    if e.kind is .NotFound {
+        let start = match get_base_dir() {
+            .Some(d) => "'$d'",
+            .None => "the working directory",
+        }
+        return err_io("'$path' does not exist | fix: pass an existing file; relative paths start at $start")
+    }
+    err_io("cannot use '$path': $e")
+}
+
+pub fn err_backend_unwired(subsystem: str, op: str) -> FfiError {
+    err_engine("$subsystem backend operation '$op' is not wired in standalone ba_ffi | fix: provide the Wave 3 $subsystem layer")
+}
+
+pub fn store_error_text(msg: str) needs { FfiOs } {
+    if msg.is_empty() {
+        FfiOs.err_clear()
+        return
+    }
+    let has_nul = for i in 0u64..msg.len() {
+        if msg.byte(i) == 0u8 { break true }
+    } else { false }
+    if !has_nul {
+        FfiOs.err_set(std.bytes.of_str(msg))
+        return
+    }
+    let out = std.bytes.Bytes.with_capacity(msg.len() + 4u64)
+    for i in 0u64..msg.len() {
+        let b = msg.byte(i)
+        if b == 0u8 {
+            out.push_byte(92u8)
+            out.push_byte(48u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    FfiOs.err_set(out.view_of())
+}
+
+pub fn set_thread_error(msg: str) needs { FfiOs } {
+    if !msg.is_empty() {
+        failure_site_record(msg)
+    }
+    store_error_text(msg)
+}
+
+pub fn clear_thread_error() needs { FfiOs } {
+    FfiOs.err_clear()
+}
+
+pub fn clear_last_error() needs { FfiOs } {
+    FfiOs.err_clear()
+    failure_site_clear()
+}
+
+pub fn last_error_string() -> str needs { FfiOs } {
+    let n = FfiOs.err_len()
+    if n == 0u64 { return "" }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let got = FfiOs.err_copy(mut buf.slice_mut(0u64, n))
+    buf.truncate(got)
+    utf8_lossy(buf.view_of())
+}
+
+pub fn utf8_lossy(bytes: [u8]) -> str {
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(s) {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1u64
+            continue
+        }
+        let width: u64 = if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            4u64
+        } else {
+            0u64
+        }
+        if width > 0u64 && i + width <= n {
+            let sub = bytes[i..(i + width)]
+            if (try std.text.from_utf8_slice(sub)) is .Ok(_) {
+                out.push_bytes(sub)
+                i += width
+                continue
+            }
+        }
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBFu8)
+        out.push_byte(0xBDu8)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_dropped_control(cp: u32) -> bool {
+    if cp == 9u32 || cp == 10u32 || cp == 13u32 { return false }
+    cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32)
+}
+
+pub fn impl_ba_set_last_error(msg_addr: u64, len: u64) needs { FfiOs } {
+    if msg_addr == 0u64 || len == 0u64 || len > ISIZE_MAX { return }
+    let buf = Vec.filled<u8>(len, 0u8)
+    FfiOs.copy_from_raw(msg_addr, mut buf.slice_mut(0u64, len))
+    let end = if buf[len - 1u64] == 0u8 { len - 1u64 } else { len }
+    let text = utf8_lossy(buf.view_of()[0u64..end])
+    let cleaned = std.bytes.Bytes.with_capacity(text.len())
+    let pos: u64 = 0u64
+    while pos < text.len() {
+        let dec = std.text.decode_char(text, pos)
+        let cp: u32 = dec.c
+        let next_pos = pos + dec.len
+        if !is_dropped_control(cp) {
+            cleaned.push_str(text[pos..next_pos])
+        }
+        pos = next_pos
+    }
+    let .Ok(s) = (try cleaned.to_str()) else { return }
+    let trimmed = s.trim()
+    if !trimmed.is_empty() {
+        failure_site_record_raised(trimmed)
+        store_error_text(trimmed)
+    }
+}
+
+pub fn get_base_dir() -> Option<str> needs { FfiOs } {
+    if FfiOs.base_dir_has() == 0u32 { return .None }
+    let n = FfiOs.base_dir_len()
+    if n == 0u64 { return .Some("") }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let got = FfiOs.base_dir_copy(mut buf.slice_mut(0u64, n))
+    buf.truncate(got)
+    match (try std.text.from_utf8(buf)) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+pub fn set_base_dir(dir: Option<str>) needs { FfiOs } {
+    match dir {
+        .Some(d) => FfiOs.base_dir_set(std.bytes.of_str(d), 1u32),
+        .None => FfiOs.base_dir_set([], 0u32),
+    }
+}
+
+pub fn resolve_host_path(raw: str) -> str needs { FfiOs } {
+    if path_is_abs(raw) { return raw.clone() }
+    match get_base_dir() {
+        .Some(base) => path_join(base, raw),
+        .None => raw.clone(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewPreset {
+    Workbench,
+    Wireframe,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewDevice {
+    Cpu,
+    Gpu,
+    Auto,
+}
+
+pub fn preview_preset_tag(p: Option<PreviewPreset>) -> u32 {
+    match p {
+        .None => 0u32,
+        .Some(.Workbench) => 1u32,
+        .Some(.Wireframe) => 2u32,
+    }
+}
+
+pub fn preview_preset_from_tag(tag: u32) -> Option<PreviewPreset> {
+    match tag {
+        1u32 => .Some(.Workbench),
+        2u32 => .Some(.Wireframe),
+        _ => .None,
+    }
+}
+
+pub fn active_preview_preset() -> Option<PreviewPreset> needs { FfiOs } {
+    preview_preset_from_tag(FfiOs.preview_get())
+}
+
+pub fn with_preview_preset<R>(preset: Option<PreviewPreset>, f: () -> R from { f } fails E) -> R needs { FfiOs } fails E {
+    let prev = FfiOs.preview_swap(preview_preset_tag(preset))
+    defer { let _ = FfiOs.preview_swap(prev) }
+    f()?
+}
+
+pub fn parse_preview_device(raw: str) -> PreviewDevice needs { std.sys.Env } fails { FfiError } {
+    let up = ascii_upper(raw.trim())
+    match up {
+        "CPU" => .Cpu,
+        "AUTO" | "" => {
+            if std.sys.Env.var("BAKU_GPU") is .Some(v) {
+                if v == "0" { return .Cpu }
+            }
+            .Auto
+        },
+        "GPU" | "OPTIX" | "METAL" | "CUDA" | "HIP" | "ONEAPI" => .Gpu,
+        _ => fail err_invalid("device \"$raw\" does not exist | fix: pass \"CPU\", \"GPU\", \"AUTO\", \"OPTIX\", \"CUDA\", \"HIP\", \"METAL\" or \"ONEAPI\""),
+    }
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn check_within(what: str, value: f32, low: f32, high: f32) fails { FfiError } {
+    if std.f32.is_finite(value) && value >= low && value <= high { return }
+    if high == std.f32.MAX {
+        fail err_invalid("$what is $value | fix: pass $low or more")
+    }
+    fail err_invalid("$what is $value | fix: pass $low to $high")
+}
+
+pub fn check_above_zero(what: str, value: f32) fails { FfiError } {
+    if std.f32.is_finite(value) && value > 0.0f32 { return }
+    fail err_invalid("$what is $value | fix: pass a number above 0")
+}
+
+pub fn check_finite_f32(what: str, value: f32) fails { FfiError } {
+    if !std.f32.is_finite(value) { fail err_invalid("$what must be finite") }
+}
+
+pub fn check_finite_f32_slice(what: str, vals: [f32]) fails { FfiError } {
+    for v in vals {
+        if !std.f32.is_finite(v) { fail err_invalid("$what contains a non-finite float") }
+    }
+}
+
+pub fn check_finite_f64_slice(what: str, vals: [f64]) fails { FfiError } {
+    for v in vals {
+        if !std.f64.is_finite(v) { fail err_invalid("$what contains a non-finite number") }
+    }
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { FfiError } {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { fail err_invalid("integer overflow") }
+    a * b
+}
+
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { FfiError } {
+    if a > std.u64.MAX - b { fail err_invalid("integer overflow") }
+    a + b
+}
+
+priv fn edit_distance_ci(a: str, b: str) -> u64 {
+    let la = a.len()
+    let lb = b.len()
+    if la == 0u64 { return lb }
+    if lb == 0u64 { return la }
+    let prev = Vec.with_capacity<u64>(lb + 1u64)
+    for j in 0u64..=lb { prev.push(j) }
+    let curr = Vec.filled<u64>(lb + 1u64, 0u64)
+    for i in 0u64..la {
+        curr[0u64] = i + 1u64
+        let ca = a.byte(i)
+        let ca_l = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        for j in 0u64..lb {
+            let cb = b.byte(j)
+            let cb_l = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+            let cost: u64 = if ca_l == cb_l { 0u64 } else { 1u64 }
+            let del = prev[j + 1u64] + 1u64
+            let ins = curr[j] + 1u64
+            let sub = prev[j] + cost
+            let best = if del < ins { del } else { ins }
+            curr[j + 1u64] = if sub < best { sub } else { best }
+        }
+        for j in 0u64..=lb { prev[j] = curr[j] }
+    }
+    prev[lb]
+}
+
+pub fn nearest_names(target: str, candidates: [str], limit: u64) -> Vec<str> {
+    let max_d = if target.len() <= 3u64 { 1u64 } else if target.len() <= 6u64 { 2u64 } else { 3u64 }
+    let scored = Vec.new<(u64, str)>()
+    for c in candidates {
+        let diff = if c.len() > target.len() { c.len() - target.len() } else { target.len() - c.len() }
+        if diff <= max_d {
+            let d = edit_distance_ci(target, c)
+            if d <= max_d { scored.push((d, c.clone())) }
+        }
+    }
+    scored.sort_by { x, y =>
+        if x.0 < y.0 { .Less }
+        else if x.0 > y.0 { .Greater }
+        else if x.1 < y.1 { .Less }
+        else if x.1 > y.1 { .Greater }
+        else { .Equal }
+    }
+    let out = Vec.new<str>()
+    let take_n = if scored.len() < limit { scored.len() } else { limit }
+    for i in 0u64..take_n { out.push(scored[i].1.clone()) }
+    out
+}
+
+priv fn quote_list(names: [str], count: u64) -> str {
+    let out = ""
+    for i in 0u64..count {
+        if i > 0u64 { out.push(", ") }
+        out.push("\"")
+        out.push(names[i])
+        out.push("\"")
+    }
+    out
+}
+
+pub fn unknown_name(kind: str, name: str, names: [str]) -> FfiError {
+    if names.is_empty() {
+        return err_invalid("no $kind is named \"$name\"; the scene has no $kind yet | fix: create it before this call, or load the file that has it first (`ba run --in FILE` or `session.open`)")
+    }
+    let close = nearest_names(name, names, 3u64)
+    if !close.is_empty() {
+        let q = quote_list(close.view_of(), close.len())
+        return err_invalid("no $kind is named \"$name\"; similar names: $q | fix: use the exact name, or create \"$name\" before this call")
+    }
+    let show_n = if names.len() < 12u64 { names.len() } else { 12u64 }
+    let q = quote_list(names, show_n)
+    let rest = if names.len() > 12u64 { " and ${names.len() - 12u64} more" } else { "" }
+    err_invalid("no $kind is named \"$name\"; the scene has $q$rest | fix: use one of these names, or create \"$name\" before this call")
+}
+
+pub fn check_ptr(addr: u64, align: u64) fails { FfiError } {
+    if addr == 0u64 { fail err_invalid("null pointer") }
+    if align > 1u64 && (addr % align) != 0u64 { fail err_invalid("misaligned pointer") }
+}
+
+pub fn check_slice(addr: u64, count: u64, elem_size: u64, align: u64) fails { FfiError } {
+    if count == 0u64 { return }
+    if elem_size > 0u64 && count > ISIZE_MAX / elem_size { fail err_invalid("slice size overflow") }
+    check_ptr(addr, align)?
+}
+
+pub fn raw_read_u8(addr: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(addr).read() }
+pub fn raw_read_u16(addr: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(addr).read() }
+pub fn raw_read_u32(addr: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(addr).read() }
+pub fn raw_read_i32(addr: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(addr).read() }
+pub fn raw_read_u64(addr: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(addr).read() }
+pub fn raw_read_i64(addr: u64) -> i64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i64>(addr).read() }
+pub fn raw_read_f32(addr: u64) -> f32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<f32>(addr).read() }
+pub fn raw_read_f64(addr: u64) -> f64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<f64>(addr).read() }
+
+pub fn raw_write_u8(addr: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(addr).write(v) }
+pub fn raw_write_u16(addr: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(addr).write(v) }
+pub fn raw_write_u32(addr: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(addr).write(v) }
+pub fn raw_write_i32(addr: u64, v: i32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i32>(addr).write(v) }
+pub fn raw_write_u64(addr: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(addr).write(v) }
+pub fn raw_write_i64(addr: u64, v: i64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i64>(addr).write(v) }
+pub fn raw_write_f32(addr: u64, v: f32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f32>(addr).write(v) }
+pub fn raw_write_f64(addr: u64, v: f64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<f64>(addr).write(v) }
+
+pub fn write_out_u32(addr: u64, v: u32) needs { std.Unsafe } fails { FfiError } { check_ptr(addr, 4u64)?; raw_write_u32(addr, v) }
+pub fn write_out_i32(addr: u64, v: i32) needs { std.Unsafe } fails { FfiError } { check_ptr(addr, 4u64)?; raw_write_i32(addr, v) }
+pub fn write_out_u64(addr: u64, v: u64) needs { std.Unsafe } fails { FfiError } { check_ptr(addr, 8u64)?; raw_write_u64(addr, v) }
+pub fn write_out_f32(addr: u64, v: f32) needs { std.Unsafe } fails { FfiError } { check_ptr(addr, 4u64)?; raw_write_f32(addr, v) }
+pub fn write_out_f64(addr: u64, v: f64) needs { std.Unsafe } fails { FfiError } { check_ptr(addr, 8u64)?; raw_write_f64(addr, v) }
+
+pub fn write_out_f32_3(addr: u64, v: [f32; 3]) needs { std.Unsafe } fails { FfiError } {
+    check_ptr(addr, 4u64)?
+    raw_write_f32(addr, v[0u64])
+    raw_write_f32(addr + 4u64, v[1u64])
+    raw_write_f32(addr + 8u64, v[2u64])
+}
+
+pub fn write_out_f32_4(addr: u64, v: [f32; 4]) needs { std.Unsafe } fails { FfiError } {
+    check_ptr(addr, 4u64)?
+    raw_write_f32(addr, v[0u64])
+    raw_write_f32(addr + 4u64, v[1u64])
+    raw_write_f32(addr + 8u64, v[2u64])
+    raw_write_f32(addr + 12u64, v[3u64])
+}
+
+pub fn read_f32_3(addr: u64) -> [f32; 3] needs { std.Unsafe } fails { FfiError } {
+    check_ptr(addr, 4u64)?
+    [raw_read_f32(addr), raw_read_f32(addr + 4u64), raw_read_f32(addr + 8u64)]
+}
+
+pub fn read_f32_4(addr: u64) -> [f32; 4] needs { std.Unsafe } fails { FfiError } {
+    check_ptr(addr, 4u64)?
+    [raw_read_f32(addr), raw_read_f32(addr + 4u64), raw_read_f32(addr + 8u64), raw_read_f32(addr + 12u64)]
+}
+
+pub fn read_f64_3(addr: u64) -> [f64; 3] needs { std.Unsafe } fails { FfiError } {
+    check_ptr(addr, 8u64)?
+    [raw_read_f64(addr), raw_read_f64(addr + 8u64), raw_read_f64(addr + 16u64)]
+}
+
+pub fn read_u8_slice(addr: u64, count: u64) -> Vec<u8> needs { FfiOs } fails { FfiError } {
+    check_slice(addr, count, 1u64, 1u64)?
+    if count == 0u64 { return Vec.new<u8>() }
+    let out = Vec.filled<u8>(count, 0u8)
+    FfiOs.copy_from_raw(addr, mut out.slice_mut(0u64, count))
+    out
+}
+
+pub fn read_u32_slice(addr: u64, count: u64) -> Vec<u32> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 4u64, 4u64)?
+    let out = Vec.with_capacity<u32>(count)
+    for i in 0u64..count { out.push(raw_read_u32(addr + i * 4u64)) }
+    out
+}
+
+pub fn read_i32_slice(addr: u64, count: u64) -> Vec<i32> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 4u64, 4u64)?
+    let out = Vec.with_capacity<i32>(count)
+    for i in 0u64..count { out.push(raw_read_i32(addr + i * 4u64)) }
+    out
+}
+
+pub fn read_u64_slice(addr: u64, count: u64) -> Vec<u64> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 8u64, 8u64)?
+    let out = Vec.with_capacity<u64>(count)
+    for i in 0u64..count { out.push(raw_read_u64(addr + i * 8u64)) }
+    out
+}
+
+pub fn read_f32_slice(addr: u64, count: u64) -> Vec<f32> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 4u64, 4u64)?
+    let out = Vec.with_capacity<f32>(count)
+    for i in 0u64..count { out.push(raw_read_f32(addr + i * 4u64)) }
+    out
+}
+
+pub fn read_f64_slice(addr: u64, count: u64) -> Vec<f64> needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, count, 8u64, 8u64)?
+    let out = Vec.with_capacity<f64>(count)
+    for i in 0u64..count { out.push(raw_read_f64(addr + i * 8u64)) }
+    out
+}
+
+pub fn write_f32_slice(addr: u64, vals: [f32]) needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, vals.len(), 4u64, 4u64)?
+    for i in 0u64..vals.len() { raw_write_f32(addr + i * 4u64, vals[i]) }
+}
+
+pub fn write_u32_slice(addr: u64, vals: [u32]) needs { std.Unsafe } fails { FfiError } {
+    check_slice(addr, vals.len(), 4u64, 4u64)?
+    for i in 0u64..vals.len() { raw_write_u32(addr + i * 4u64, vals[i]) }
+}
+
+pub fn read_cstr(addr: u64) -> str needs { FfiOs } fails { FfiError } {
+    check_ptr(addr, 1u64)?
+    let n = FfiOs.cstr_len(addr)
+    if n == 0u64 { return "" }
+    if n > ISIZE_MAX { fail err_invalid("string length overflow") }
+    let buf = Vec.filled<u8>(n, 0u8)
+    FfiOs.copy_from_raw(addr, mut buf.slice_mut(0u64, n))
+    match (try std.text.from_utf8(buf)) {
+        .Ok(s) => s,
+        .Err(_) => fail err_invalid("invalid UTF-8"),
+    }
+}
+
+pub fn read_cstr_opt(addr: u64) -> Option<str> needs { FfiOs } fails { FfiError } {
+    if addr == 0u64 { return .None }
+    .Some(read_cstr(addr)?)
+}
+
+pub fn read_text(addr: u64) -> str needs { FfiOs } fails { FfiError } {
+    let s = read_cstr(addr)?
+    if s.is_empty() {
+        fail err_invalid("a required text argument is empty | fix: pass a non-empty name or path")
+    }
+    s
+}
+
+pub fn read_text_opt(addr: u64) -> Option<str> needs { FfiOs } fails { FfiError } {
+    if addr == 0u64 { return .None }
+    let s = read_cstr(addr)?
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+pub fn read_path_text(addr: u64) -> str needs { FfiOs } fails { FfiError } {
+    resolve_host_path(read_text(addr)?)
+}
+
+pub fn read_path_opt(addr: u64) -> Option<str> needs { FfiOs } fails { FfiError } {
+    match read_text_opt(addr)? {
+        .Some(s) => .Some(resolve_host_path(s)),
+        .None => .None,
+    }
+}
+
+pub fn write_bytes_buf(data: [u8], out_buf: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    check_ptr(out_len, 8u64)?
+    raw_write_u64(out_len, data.len())
+    if data.is_empty() { return }
+    if out_buf == 0u64 || cap < data.len() {
+        fail err_too_small("buffer too small: need ${data.len()} bytes, got $cap")
+    }
+    FfiOs.copy_to_raw(out_buf, data)
+}
+
+pub fn write_str_buf(s: str, out_buf: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    write_bytes_buf(std.bytes.of_str(s), out_buf, cap, out_len)?
+}
+
+pub fn write_nul_list_buf(items: [str], out_buf: u64, cap: u64, out_len: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let b = std.bytes.Bytes.new()
+    for item in items {
+        b.push_str(item)
+        b.push_byte(0u8)
+    }
+    write_bytes_buf(b.view_of(), out_buf, cap, out_len)?
+}
+
+pub fn write_u32_buf(items: [u32], out_buf: u64, cap: u64, out_len: u64) needs { std.Unsafe } fails { FfiError } {
+    check_ptr(out_len, 8u64)?
+    raw_write_u64(out_len, items.len())
+    if items.is_empty() { return }
+    if out_buf == 0u64 || cap < items.len() {
+        fail err_too_small("buffer too small: need ${items.len()} entries, got $cap")
+    }
+    check_ptr(out_buf, 4u64)?
+    for i in 0u64..items.len() { raw_write_u32(out_buf + i * 4u64, items[i]) }
+}
+
+pub fn write_f32_buf(items: [f32], out_buf: u64, cap: u64, out_len: u64) needs { std.Unsafe } fails { FfiError } {
+    check_ptr(out_len, 8u64)?
+    raw_write_u64(out_len, items.len())
+    if items.is_empty() { return }
+    if out_buf == 0u64 || cap < items.len() {
+        fail err_too_small("buffer too small: need ${items.len()} floats, got $cap")
+    }
+    check_ptr(out_buf, 4u64)?
+    for i in 0u64..items.len() { raw_write_f32(out_buf + i * 4u64, items[i]) }
+}
+
+pub fn alloc_ba_bytes(data: [u8]) -> BaBytes needs { FfiOs } fails { FfiError } {
+    if data.is_empty() { return BaBytes.empty() }
+    if data.len() > ISIZE_MAX { fail err_invalid("BaBytes size overflow") }
+    let ptr = FfiOs.alloc(data.len())
+    if ptr == 0u64 { fail err_engine("out of memory allocating BaBytes (${data.len()} bytes)") }
+    FfiOs.copy_to_raw(ptr, data)
+    BaBytes { data: ptr, len: data.len(), capacity: data.len() }
+}
+
+pub fn impl_ba_bytes_free(bytes_addr: u64) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let current = read_BaBytes(bytes_addr)?
+    if current.data == 0u64 {
+        if current.len != 0u64 || current.capacity != 0u64 {
+            fail err_invalid("corrupt null BaBytes length or capacity")
+        }
+        return
+    }
+    if current.capacity == 0u64 || current.len > current.capacity || current.capacity > ISIZE_MAX {
+        fail err_invalid("invalid BaBytes capacity")
+    }
+    write_BaBytes_unchecked(bytes_addr, BaBytes.empty())
+    FfiOs.free(current.data)
+}
+
+pub fn ext_state_idprop_key(slot_id: str) -> str {
+    let direct = "ba_ext:$slot_id"
+    if direct.len() <= 63u64 { return direct }
+    let digest = std.hash.blake3(std.bytes.of_str(slot_id))
+    let hex = std.enc.hex_str(digest)
+    let prefix = hex[0u64..40u64]
+    "ba_ext_h:$prefix"
+}
+
+pub fn canonical_render_engine(raw: str) -> str fails { FfiError } {
+    match raw {
+        "CYCLES" => "CYCLES",
+        "BLENDER_EEVEE" | "EEVEE" => "BLENDER_EEVEE",
+        "BLENDER_WORKBENCH" | "WORKBENCH" => "BLENDER_WORKBENCH",
+        _ => fail err_invalid("unsupported render engine '$raw'; expected CYCLES, BLENDER_EEVEE or BLENDER_WORKBENCH"),
+    }
+}
+
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0u64
+    let pn = pattern.len()
+    let tn = text.len()
+    while ti < tn {
+        if pi < pn && (pattern.byte(pi) == 63u8 || pattern.byte(pi) == text.byte(ti)) {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < pn && pattern.byte(pi) == 42u8 {
+            star_p = .Some(pi)
+            star_t = ti
+            pi += 1u64
+        } else if star_p is .Some(sp) {
+            pi = sp + 1u64
+            star_t += 1u64
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pattern.byte(pi) == 42u8 {
+        pi += 1u64
+    }
+    pi == pn
+}
+
+pub fn host_lookup_raw(name_addr: u64, name_len: u64) -> u64 needs { FfiOs } {
+    if name_addr == 0u64 || name_len == 0u64 || name_len > ISIZE_MAX { return 0u64 }
+    let buf = Vec.filled<u8>(name_len, 0u8)
+    FfiOs.copy_from_raw(name_addr, mut buf.slice_mut(0u64, name_len))
+    let .Ok(name) = (try std.text.from_utf8(buf)) else { return 0u64 }
+    host_lookup_by_name(name)
+}
+
+pub fn host_lookup_by_name(name: str) -> u64 needs { FfiOs } {
+    if name.is_empty() { return 0u64 }
+    let key = if name.starts_with("ba_") {
+        name[3u64..name.len()].clone()
+    } else {
+        name.clone()
+    }
+    if key.is_empty() { return 0u64 }
+    FfiOs.lookup_slot(std.bytes.of_str(key))
+}

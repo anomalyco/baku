@@ -1,0 +1,1229 @@
+namespace ufbx_write
+
+// Object, connection, definitions, and takes emission for the pure-Blood FBX
+// writer. Mirrors the Objects/Connections/Definitions/Takes sections of
+// crates/ufbx-write/vendor/ufbx_write.c.
+
+priv const EO_ONE_THIRD: f32 = 0.33333334f32
+
+priv struct EoTemplate {
+    pub object_type: str = ""
+    pub count: u64 = 0u64
+    pub has: bool = false
+    pub key: str = ""
+    pub class_name: str = ""
+    pub kind: ElementKind = .Node
+}
+
+priv fn eo_class_name(scene: Scene, kind: ElementKind, idx: u64) -> str {
+    match kind {
+        .Material => scene.materials[idx].class_name.clone()
+        .Bone => match scene.bones[idx].bone_type {
+            .Root => "Root"
+            .LimbNode => "LimbNode"
+        }
+        _ => ""
+    }
+}
+
+priv fn eo_build_templates(scene: Scene) -> Vec<EoTemplate> {
+    let tpls = Vec.with_capacity<EoTemplate>(13u64)
+    tpls.push(EoTemplate { object_type: "GlobalSettings" })
+    tpls.push(EoTemplate { object_type: "AnimationStack" })
+    tpls.push(EoTemplate { object_type: "AnimationLayer" })
+    tpls.push(EoTemplate { object_type: "NodeAttribute" })
+    tpls.push(EoTemplate { object_type: "Geometry" })
+    tpls.push(EoTemplate { object_type: "Material" })
+    tpls.push(EoTemplate { object_type: "Texture" })
+    tpls.push(EoTemplate { object_type: "Video" })
+    tpls.push(EoTemplate { object_type: "Model" })
+    tpls.push(EoTemplate { object_type: "AnimationCurveNode" })
+    tpls.push(EoTemplate { object_type: "AnimationCurve" })
+    tpls.push(EoTemplate { object_type: "Deformer" })
+    tpls.push(EoTemplate { object_type: "Pose" })
+
+    let i: u64 = 0u64
+    while i < scene.order.len() {
+        let er = scene.order[i]
+        let kind = er.kind
+        let token = kind.object_type()
+        if token != "" {
+            let j: u64 = 0u64
+            while j < tpls.len() {
+                if tpls[j].object_type == token {
+                    tpls[j].count = tpls[j].count + 1u64
+                    if !tpls[j].has {
+                        let cls = eo_class_name(scene, kind, er.index)
+                        let tn = prop_template_name(kind, cls)
+                        if tn != "" {
+                            tpls[j].has = true
+                            tpls[j].key = prop_template_key(kind, cls)
+                            tpls[j].class_name = cls
+                            tpls[j].kind = kind
+                        }
+                    }
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    tpls
+}
+
+priv fn eo_anim_names(conns: Vec<AnimConn>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(conns.len())
+    let i: u64 = 0u64
+    while i < conns.len() {
+        out.push(conns[i].dst_prop.clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn eo_props70(
+    mut node: FbxNode,
+    props: PropList,
+    conns: Vec<AnimConn>,
+    tpls: Vec<EoTemplate>,
+    object_type: str,
+    kind: ElementKind,
+    class_name: str,
+) {
+    let template_props: Vec<PropEntry> = []
+    if prop_template_name(kind, class_name) != "" {
+        let tkey = prop_template_key(kind, class_name)
+        let i: u64 = 0u64
+        while i < tpls.len() {
+            if tpls[i].object_type == object_type && tpls[i].has && tpls[i].key == tkey {
+                template_props = prop_template_props(kind, class_name)
+            }
+            i += 1u64
+        }
+    }
+    let animated = eo_anim_names(conns)
+    if prop_props70_node(props, template_props, animated) is .Some(p70) {
+        node.push_child(move p70)
+    }
+}
+
+priv fn eo_open_element(name: str, kind: ElementKind, id: u64, subtype: str) -> FbxNode {
+    let n = FbxNode.new(kind.object_type())
+    n.p_i64(id.to_i64())
+    n.p_obj_name(name, kind.fbx_type())
+    n.p_str(subtype)
+    n.force_block = true
+    n
+}
+
+priv fn eo_add_i32_child(mut node: FbxNode, name: str, value: i32) {
+    let c = FbxNode.new(name)
+    c.p_i32(value)
+    node.push_child(move c)
+}
+
+priv fn eo_add_char_child(mut node: FbxNode, name: str, value: u8) {
+    let c = FbxNode.new(name)
+    c.p_char(value)
+    node.push_child(move c)
+}
+
+priv fn eo_add_i64_child(mut node: FbxNode, name: str, value: i64) {
+    let c = FbxNode.new(name)
+    c.p_i64(value)
+    node.push_child(move c)
+}
+
+priv fn eo_add_f64_child(mut node: FbxNode, name: str, value: f64) {
+    let c = FbxNode.new(name)
+    c.p_f64(value)
+    node.push_child(move c)
+}
+
+priv fn eo_add_str_child(mut node: FbxNode, name: str, value: str) {
+    let c = FbxNode.new(name)
+    c.p_str(value)
+    node.push_child(move c)
+}
+
+priv fn eo_add_i32_arr(mut node: FbxNode, name: str, values: Vec<i32>) {
+    let c = FbxNode.new(name)
+    let vals: Vec<i32> = values.clone()
+    c.p_i32_arr(move vals)
+    node.push_child(move c)
+}
+
+priv fn eo_add_i64_arr(mut node: FbxNode, name: str, values: Vec<i64>) {
+    let c = FbxNode.new(name)
+    let vals: Vec<i64> = values.clone()
+    c.p_i64_arr(move vals)
+    node.push_child(move c)
+}
+
+priv fn eo_add_f32_arr(mut node: FbxNode, name: str, values: Vec<f32>) {
+    let c = FbxNode.new(name)
+    let vals: Vec<f32> = values.clone()
+    c.p_f32_arr(move vals)
+    node.push_child(move c)
+}
+
+priv fn eo_add_f64_arr(mut node: FbxNode, name: str, values: Vec<f64>) {
+    let c = FbxNode.new(name)
+    let vals: Vec<f64> = values.clone()
+    c.p_f64_arr(move vals)
+    node.push_child(move c)
+}
+
+priv fn eo_add_vec2_arr(mut node: FbxNode, name: str, values: Vec<Vec2>) {
+    let flat = Vec.with_capacity<f64>(values.len() * 2u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        flat.push(values[i].x)
+        flat.push(values[i].y)
+        i += 1u64
+    }
+    eo_add_f64_arr(mut node, name, flat)
+}
+
+priv fn eo_add_vec3_arr(mut node: FbxNode, name: str, values: Vec<Vec3>) {
+    let flat = Vec.with_capacity<f64>(values.len() * 3u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        flat.push(values[i].x)
+        flat.push(values[i].y)
+        flat.push(values[i].z)
+        i += 1u64
+    }
+    eo_add_f64_arr(mut node, name, flat)
+}
+
+priv fn eo_add_vec4_arr(mut node: FbxNode, name: str, values: Vec<Vec4>) {
+    let flat = Vec.with_capacity<f64>(values.len() * 4u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        flat.push(values[i].x)
+        flat.push(values[i].y)
+        flat.push(values[i].z)
+        flat.push(values[i].w)
+        i += 1u64
+    }
+    eo_add_f64_arr(mut node, name, flat)
+}
+
+priv fn eo_matrix_vec(m: Matrix) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out.push(m.m[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn eo_bone_subtype(bt: BoneType) -> str {
+    match bt {
+        .Root => "Root"
+        .LimbNode => "LimbNode"
+    }
+}
+
+priv fn eo_node_attr_subtype(scene: Scene, attr_id: u64) -> str {
+    if attr_id == 0u64 {
+        return "Null"
+    }
+    let code = attr_id >> 48u64
+    match ElementKind.from_code(code) {
+        .Some(kind) => {
+            if kind == .Node {
+                return "Null"
+            }
+            match ss_find_in_kind(scene, attr_id, kind) {
+                .Some(ai) => eo_kind_subtype(scene, kind, ai)
+                .None => "Null"
+            }
+        }
+        .None => "Null"
+    }
+}
+
+priv fn eo_kind_subtype(scene: Scene, kind: ElementKind, idx: u64) -> str {
+    match kind {
+        .Node => eo_node_attr_subtype(scene, scene.nodes[idx].attribute)
+        .Mesh => "Mesh"
+        .SkinDeformer => "Skin"
+        .SkinCluster => "Cluster"
+        .BlendDeformer => "BlendShape"
+        .BlendChannel => "BlendShapeChannel"
+        .BlendShape => "Shape"
+        .Light => "Light"
+        .Camera => "Camera"
+        .Bone => eo_bone_subtype(scene.bones[idx].bone_type)
+        .BindPose => "BindPose"
+        .Material => ""
+        .Texture => ""
+        .Video => ""
+        .AnimCurve => ""
+        .AnimProp => ""
+        .AnimLayer => ""
+        .AnimStack => ""
+        .SceneInfo => "UserData"
+        .GlobalSettings => ""
+        .Document => "Document"
+    }
+}
+
+priv fn eo_attr_order(a: MeshAttribute) -> i32 {
+    match a {
+        .Normal => 1i32
+        .Uv => 5i32
+        .Tangent => 3i32
+        .Binormal => 2i32
+        .Color => 4i32
+        .Smoothing => 6i32
+        .Material => 7i32
+        .EdgeCrease => 8i32
+        .VertexCrease => 9i32
+    }
+}
+
+priv fn eo_attr_layer_name(a: MeshAttribute) -> str {
+    match a {
+        .Normal => "LayerElementNormal"
+        .Uv => "LayerElementUV"
+        .Tangent => "LayerElementTangent"
+        .Binormal => "LayerElementBinormal"
+        .Color => "LayerElementColor"
+        .Smoothing => "LayerElementSmoothing"
+        .Material => "LayerElementMaterial"
+        .EdgeCrease => "LayerElementEdgeCrease"
+        .VertexCrease => "LayerElementVertexCrease"
+    }
+}
+
+priv fn eo_attr_values_name(a: MeshAttribute) -> str {
+    match a {
+        .Normal => "Normals"
+        .Uv => "UV"
+        .Tangent => "Tangents"
+        .Binormal => "Binormals"
+        .Color => "Colors"
+        .Smoothing => "Smoothing"
+        .Material => ""
+        .EdgeCrease => "EdgeCrease"
+        .VertexCrease => "VertexCrease"
+    }
+}
+
+priv fn eo_attr_indices_name(a: MeshAttribute) -> str {
+    match a {
+        .Normal => "NormalsIndex"
+        .Uv => "UVIndex"
+        .Tangent => "TangentsIndex"
+        .Binormal => "BinormalsIndex"
+        .Color => "ColorIndex"
+        .Smoothing => ""
+        .Material => "Materials"
+        .EdgeCrease => ""
+        .VertexCrease => ""
+    }
+}
+
+priv fn eo_attr_version(a: MeshAttribute) -> i32 {
+    match a {
+        .Normal => 102i32
+        .Uv => 101i32
+        .Tangent => 102i32
+        .Binormal => 102i32
+        .Color => 101i32
+        .Smoothing => 102i32
+        .Material => 101i32
+        .EdgeCrease => 101i32
+        .VertexCrease => 101i32
+    }
+}
+
+priv fn eo_mapping_name(m: AttributeMapping) -> str {
+    match m {
+        .None => ""
+        .PolygonVertex => "ByPolygonVertex"
+        .Vertex => "ByVertice"
+        .Edge => "ByEdge"
+        .Polygon => "ByPolygon"
+        .AllSame => "AllSame"
+    }
+}
+
+priv fn eo_skin_type_name(s: SkinningType) -> str {
+    match s {
+        .Rigid => "Rigid"
+        .Linear => "Linear"
+        .DualQuaternion => "DualQuaternion"
+        .Blend => "Blend"
+    }
+}
+
+priv fn eo_cmp_key4(a: (i32, i32, i32, u64), b: (i32, i32, i32, u64)) -> std.Ordering {
+    if a.0 != b.0 {
+        if a.0 < b.0 {
+            return std.Ordering.Less
+        }
+        return std.Ordering.Greater
+    }
+    if a.1 != b.1 {
+        if a.1 < b.1 {
+            return std.Ordering.Less
+        }
+        return std.Ordering.Greater
+    }
+    if a.2 != b.2 {
+        if a.2 < b.2 {
+            return std.Ordering.Less
+        }
+        return std.Ordering.Greater
+    }
+    if a.3 != b.3 {
+        if a.3 < b.3 {
+            return std.Ordering.Less
+        }
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn eo_emit_mesh_values(mut node: FbxNode, name: str, values: MeshAttrValues) {
+    match values {
+        .None => {}
+        .Int(v) => eo_add_i32_arr(mut node, name, v)
+        .Real(v) => eo_add_f64_arr(mut node, name, v)
+        .Vec2(v) => eo_add_vec2_arr(mut node, name, v)
+        .Vec3(v) => eo_add_vec3_arr(mut node, name, v)
+        .Vec4(v) => eo_add_vec4_arr(mut node, name, v)
+    }
+}
+
+priv fn eo_emit_mesh_layer(mut out: FbxNode, attr: MeshAttrLayer) {
+    let le = FbxNode.new(eo_attr_layer_name(attr.attribute))
+    le.force_block = true
+    le.p_i32(attr.set_index)
+    eo_add_i32_child(mut le, "Version", eo_attr_version(attr.attribute))
+    eo_add_str_child(mut le, "Name", attr.name)
+    eo_add_str_child(mut le, "MappingInformationType", eo_mapping_name(attr.mapping))
+    if attr.has_indices {
+        eo_add_str_child(mut le, "ReferenceInformationType", "IndexToDirect")
+    } else {
+        eo_add_str_child(mut le, "ReferenceInformationType", "Direct")
+    }
+    if attr.has_values {
+        eo_emit_mesh_values(mut le, eo_attr_values_name(attr.attribute), attr.values)
+    }
+    if attr.has_values_w {
+        let wname: str = ""
+        wname.push(eo_attr_values_name(attr.attribute))
+        wname.push("W")
+        eo_add_f64_arr(mut le, wname, attr.values_w)
+    }
+    if attr.has_indices {
+        eo_add_i32_arr(mut le, eo_attr_indices_name(attr.attribute), attr.indices)
+    }
+    out.push_child(move le)
+}
+
+priv fn eo_polygon_vertex_index(vertex_indices: Vec<i32>, face_offsets: Vec<i32>) -> Vec<i32> {
+    let out: Vec<i32> = vertex_indices.clone()
+    let i: u64 = 0u64
+    while i < face_offsets.len() {
+        let off = face_offsets[i]
+        if off > 0i32 {
+            let at_i: i64 = off.to_i64() - 1i64
+            if at_i >= 0i64 {
+                let at = at_i.to_u64()
+                if at < out.len() {
+                    out[at] = ~out[at]
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn eo_emit_mesh_geometry(mut out: FbxNode, scene: Scene, idx: u64) {
+    eo_add_i32_child(mut out, "GeometryVersion", 124i32)
+
+    let nattr = scene.meshes[idx].attributes.len()
+    let meta = Vec.with_capacity<(i32, i32, i32, u64)>(nattr)
+    let i: u64 = 0u64
+    while i < nattr {
+        let a = scene.meshes[idx].attributes[i].attribute
+        let setv = scene.meshes[idx].attributes[i].set_index
+        meta.push((eo_attr_order(a), a.to_i32(), setv, i))
+        i += 1u64
+    }
+    meta.sort_by { a, b => eo_cmp_key4(a, b) }
+
+    let mi: u64 = 0u64
+    while mi < meta.len() {
+        let ai = meta[mi].3
+        eo_emit_mesh_layer(mut out, scene.meshes[idx].attributes[ai])
+        mi += 1u64
+    }
+
+    let meta2 = Vec.with_capacity<(i32, i32, i32, u64)>(nattr)
+    i = 0u64
+    while i < nattr {
+        let a = scene.meshes[idx].attributes[i].attribute
+        let setv = scene.meshes[idx].attributes[i].set_index
+        meta2.push((setv, eo_attr_order(a), a.to_i32(), i))
+        i += 1u64
+    }
+    meta2.sort_by { a, b => eo_cmp_key4(a, b) }
+
+    let has_layer = false
+    let prev_set = 0i32
+    let mj: u64 = 0u64
+    while mj < meta2.len() {
+        let setv = meta2[mj].0
+        if !has_layer || setv != prev_set {
+            let lay = FbxNode.new("Layer")
+            lay.force_block = true
+            lay.p_i32(setv)
+            eo_add_i32_child(mut lay, "Version", 100i32)
+            out.push_child(move lay)
+            prev_set = setv
+            has_layer = true
+        }
+        let ai = meta2[mj].3
+        let le = FbxNode.new("LayerElement")
+        eo_add_str_child(mut le, "Type", eo_attr_layer_name(scene.meshes[idx].attributes[ai].attribute))
+        eo_add_i32_child(mut le, "TypedIndex", setv)
+        let last = out.children.len() - 1u64
+        out.children[last].push_child(move le)
+        mj += 1u64
+    }
+}
+
+priv fn eo_emit_node(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let subtype = eo_node_attr_subtype(scene, scene.nodes[idx].attribute)
+    let out = eo_open_element(scene.nodes[idx].name, .Node, scene.nodes[idx].id, subtype)
+    eo_add_i32_child(mut out, "Version", 232i32)
+    eo_props70(mut out, scene.nodes[idx].props, scene.nodes[idx].anim_props, tpls, "Model", .Node, "")
+    eo_add_char_child(mut out, "Shading", 0x54u8)
+    eo_add_str_child(mut out, "Culling", "CullingOff")
+    out
+}
+
+priv fn eo_emit_mesh(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.meshes[idx].name, .Mesh, scene.meshes[idx].id, "Mesh")
+    eo_props70(mut out, scene.meshes[idx].props, scene.meshes[idx].anim_props, tpls, "Geometry", .Mesh, "")
+    if scene.meshes[idx].has_vertices {
+        eo_add_vec3_arr(mut out, "Vertices", scene.meshes[idx].vertices)
+    }
+    if scene.meshes[idx].has_polygon_vertex_index {
+        eo_add_i32_arr(mut out, "PolygonVertexIndex", scene.meshes[idx].polygon_vertex_index)
+    } else {
+        let pvi = eo_polygon_vertex_index(scene.meshes[idx].vertex_indices, scene.meshes[idx].face_offsets)
+        eo_add_i32_arr(mut out, "PolygonVertexIndex", pvi)
+    }
+    if scene.meshes[idx].has_edges {
+        eo_add_i32_arr(mut out, "Edges", scene.meshes[idx].edges)
+    }
+    eo_emit_mesh_geometry(mut out, scene, idx)
+    out
+}
+
+priv fn eo_emit_skin_deformer(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.skin_deformers[idx].name, .SkinDeformer, scene.skin_deformers[idx].id, "Skin")
+    eo_props70(mut out, scene.skin_deformers[idx].props, scene.skin_deformers[idx].anim_props, tpls, "Deformer", .SkinDeformer, "")
+    eo_add_i32_child(mut out, "Version", 101i32)
+    eo_add_f64_child(mut out, "Link_DeformAcuracy", 50.0)
+    eo_add_str_child(mut out, "SkinningType", eo_skin_type_name(scene.skin_deformers[idx].skinning_type))
+    if scene.skin_deformers[idx].dual_quaternion_indices.len() > 0u64 {
+        eo_add_i32_arr(mut out, "Indexes", scene.skin_deformers[idx].dual_quaternion_indices)
+    }
+    if scene.skin_deformers[idx].dual_quaternion_weights.len() > 0u64 {
+        eo_add_f64_arr(mut out, "BlendWeights", scene.skin_deformers[idx].dual_quaternion_weights)
+    }
+    out
+}
+
+priv fn eo_emit_skin_cluster(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.skin_clusters[idx].name, .SkinCluster, scene.skin_clusters[idx].id, "Cluster")
+    eo_props70(mut out, scene.skin_clusters[idx].props, scene.skin_clusters[idx].anim_props, tpls, "Deformer", .SkinCluster, "")
+    eo_add_i32_child(mut out, "Version", 100i32)
+    let ud = FbxNode.new("UserData")
+    ud.p_str("")
+    ud.p_str("")
+    out.push_child(move ud)
+    if scene.skin_clusters[idx].indices.len() > 0u64 {
+        eo_add_i32_arr(mut out, "Indexes", scene.skin_clusters[idx].indices)
+    }
+    if scene.skin_clusters[idx].weights.len() > 0u64 {
+        eo_add_f64_arr(mut out, "Weights", scene.skin_clusters[idx].weights)
+    }
+    let tr = eo_matrix_vec(scene.skin_clusters[idx].transform)
+    eo_add_f64_arr(mut out, "Transform", tr)
+    let tl = eo_matrix_vec(scene.skin_clusters[idx].transform_link)
+    eo_add_f64_arr(mut out, "TransformLink", tl)
+    out
+}
+
+priv fn eo_emit_blend_deformer(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.blend_deformers[idx].name, .BlendDeformer, scene.blend_deformers[idx].id, "BlendShape")
+    eo_add_i32_child(mut out, "Version", 100i32)
+    eo_props70(mut out, scene.blend_deformers[idx].props, scene.blend_deformers[idx].anim_props, tpls, "Deformer", .BlendDeformer, "")
+    out
+}
+
+priv fn eo_emit_blend_channel(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.blend_channels[idx].name, .BlendChannel, scene.blend_channels[idx].id, "BlendShapeChannel")
+    eo_add_i32_child(mut out, "Version", 100i32)
+    eo_props70(mut out, scene.blend_channels[idx].props, scene.blend_channels[idx].anim_props, tpls, "Deformer", .BlendChannel, "")
+    eo_add_f64_child(mut out, "DeformPercent", scene.blend_channels[idx].deform_percent)
+    if scene.blend_channels[idx].has_custom_full_weights {
+        eo_add_f64_arr(mut out, "FullWeights", scene.blend_channels[idx].custom_full_weights)
+    } else {
+        let weights = Vec.with_capacity<f64>(scene.blend_channels[idx].blend_shapes.len())
+        let i: u64 = 0u64
+        while i < scene.blend_channels[idx].blend_shapes.len() {
+            weights.push(scene.blend_channels[idx].blend_shapes[i].target_weight)
+            i += 1u64
+        }
+        eo_add_f64_arr(mut out, "FullWeights", weights)
+    }
+    out
+}
+
+priv fn eo_emit_blend_shape(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.blend_shapes[idx].name, .BlendShape, scene.blend_shapes[idx].id, "Shape")
+    eo_props70(mut out, scene.blend_shapes[idx].props, scene.blend_shapes[idx].anim_props, tpls, "Geometry", .BlendShape, "")
+    eo_add_i32_child(mut out, "Version", 100i32)
+    if scene.blend_shapes[idx].indices.len() > 0u64 || scene.blend_shapes[idx].vertices.len() > 0u64 {
+        eo_add_i32_arr(mut out, "Indexes", scene.blend_shapes[idx].indices)
+        eo_add_vec3_arr(mut out, "Vertices", scene.blend_shapes[idx].vertices)
+    }
+    if scene.blend_shapes[idx].normals.len() > 0u64 {
+        eo_add_vec3_arr(mut out, "Normals", scene.blend_shapes[idx].normals)
+    }
+    out
+}
+
+priv fn eo_emit_bone(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let subtype = eo_bone_subtype(scene.bones[idx].bone_type)
+    let out = eo_open_element(scene.bones[idx].name, .Bone, scene.bones[idx].id, subtype)
+    let cls = eo_class_name(scene, .Bone, idx)
+    eo_props70(mut out, scene.bones[idx].props, scene.bones[idx].anim_props, tpls, "NodeAttribute", .Bone, cls)
+    let tf = FbxNode.new("TypeFlags")
+    match scene.bones[idx].bone_type {
+        .LimbNode => {
+            tf.p_str("Skeleton")
+        }
+        .Root => {
+            tf.p_str("Null")
+            tf.p_str("Skeleton")
+            tf.p_str("Root")
+        }
+    }
+    out.push_child(move tf)
+    out
+}
+
+priv fn eo_emit_light(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.lights[idx].name, .Light, scene.lights[idx].id, "Light")
+    eo_props70(mut out, scene.lights[idx].props, scene.lights[idx].anim_props, tpls, "NodeAttribute", .Light, "")
+    eo_add_str_child(mut out, "TypeFlags", "Light")
+    eo_add_i32_child(mut out, "GeometryVersion", 124i32)
+    out
+}
+
+priv fn eo_emit_camera(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.cameras[idx].name, .Camera, scene.cameras[idx].id, "Camera")
+    eo_props70(mut out, scene.cameras[idx].props, scene.cameras[idx].anim_props, tpls, "NodeAttribute", .Camera, "")
+    out
+}
+
+priv fn eo_emit_bind_pose(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.bind_poses[idx].name, .BindPose, scene.bind_poses[idx].id, "BindPose")
+    eo_props70(mut out, scene.bind_poses[idx].props, scene.bind_poses[idx].anim_props, tpls, "Pose", .BindPose, "")
+    eo_add_str_child(mut out, "Type", "BindPose")
+    eo_add_i32_child(mut out, "Version", 100i32)
+    let valid = 0u64
+    let i: u64 = 0u64
+    while i < scene.bind_poses[idx].pose_nodes.len() {
+        let nid = scene.bind_poses[idx].pose_nodes[i].node_id
+        let exists = if nid == 0u64 {
+            false
+        } else {
+            match ss_find_node(scene, nid) {
+                .Some(_) => true
+                .None => false
+            }
+        }
+        if exists {
+            valid += 1u64
+        }
+        i += 1u64
+    }
+    eo_add_i32_child(mut out, "NbPoseNodes", valid.to_i32())
+    i = 0u64
+    while i < scene.bind_poses[idx].pose_nodes.len() {
+        let nid = scene.bind_poses[idx].pose_nodes[i].node_id
+        let exists = if nid == 0u64 {
+            false
+        } else {
+            match ss_find_node(scene, nid) {
+                .Some(_) => true
+                .None => false
+            }
+        }
+        if exists {
+            let pn = FbxNode.new("PoseNode")
+            pn.force_block = true
+            eo_add_i64_child(mut pn, "Node", nid.to_i64())
+            let m = eo_matrix_vec(scene.bind_poses[idx].pose_nodes[i].matrix)
+            eo_add_f64_arr(mut pn, "Matrix", m)
+            out.push_child(move pn)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn eo_emit_material(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.materials[idx].name, .Material, scene.materials[idx].id, "")
+    eo_add_i32_child(mut out, "Version", 120i32)
+    eo_add_str_child(mut out, "ShadingModel", scene.materials[idx].shading_model)
+    if scene.materials[idx].multi_layer {
+        eo_add_i32_child(mut out, "MultiLayer", 1i32)
+    } else {
+        eo_add_i32_child(mut out, "MultiLayer", 0i32)
+    }
+    let cls = scene.materials[idx].class_name.clone()
+    eo_props70(mut out, scene.materials[idx].props, scene.materials[idx].anim_props, tpls, "Material", .Material, cls)
+    out
+}
+
+priv fn eo_emit_texture(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.textures[idx].name, .Texture, scene.textures[idx].id, "")
+    eo_add_str_child(mut out, "Type", scene.textures[idx].texture_type_name)
+    eo_add_i32_child(mut out, "Version", 202i32)
+    eo_props70(mut out, scene.textures[idx].props, scene.textures[idx].anim_props, tpls, "Texture", .Texture, "")
+    eo_add_str_child(mut out, "FileName", scene.textures[idx].filename)
+    eo_add_str_child(mut out, "RelativeFilename", scene.textures[idx].relative_filename)
+    out
+}
+
+priv fn eo_emit_video(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.videos[idx].name, .Video, scene.videos[idx].id, "")
+    eo_add_str_child(mut out, "Type", "Clip")
+    eo_props70(mut out, scene.videos[idx].props, scene.videos[idx].anim_props, tpls, "Video", .Video, "")
+    eo_add_i32_child(mut out, "UseMipMap", 0i32)
+    eo_add_str_child(mut out, "Filename", scene.videos[idx].filename)
+    eo_add_str_child(mut out, "RelativeFilename", scene.videos[idx].relative_filename)
+    if scene.videos[idx].has_content {
+        let c = FbxNode.new("Content")
+        let bytes: Vec<u8> = scene.videos[idx].content.clone()
+        c.p_raw(move bytes)
+        out.push_child(move c)
+    }
+    out
+}
+
+priv fn eo_emit_anim_stack(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.anim_stacks[idx].name, .AnimStack, scene.anim_stacks[idx].id, "")
+    eo_props70(mut out, scene.anim_stacks[idx].props, scene.anim_stacks[idx].anim_props, tpls, "AnimationStack", .AnimStack, "")
+    out
+}
+
+priv fn eo_emit_anim_layer(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.anim_layers[idx].name, .AnimLayer, scene.anim_layers[idx].id, "")
+    eo_props70(mut out, scene.anim_layers[idx].props, scene.anim_layers[idx].anim_props, tpls, "AnimationLayer", .AnimLayer, "")
+    out
+}
+
+priv fn eo_emit_anim_prop(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode {
+    let out = eo_open_element(scene.anim_props[idx].name, .AnimProp, scene.anim_props[idx].id, "")
+    eo_props70(mut out, scene.anim_props[idx].props, scene.anim_props[idx].anim_props, tpls, "AnimationCurveNode", .AnimProp, "")
+    out
+}
+
+priv fn eo_pack_weight(weight: f32) -> u32 {
+    let w: f32 = weight
+    if !(w >= 0.0f32) {
+        w = 0.0f32
+    }
+    if w > 1.0f32 {
+        w = 1.0f32
+    }
+    std.f32.to_u32(w * 10000.0f32 + 0.5f32)
+}
+
+priv fn eo_key_flags(prev_flags: u32, next_flags: u32) -> u32 {
+    let flags: u32 = 0u32
+    if (prev_flags & KEYFRAME_CONSTANT) != 0u32 {
+        flags = flags | 0x2u32
+    } else if (prev_flags & KEYFRAME_CONSTANT_NEXT) != 0u32 {
+        flags = flags | 0x2u32 | 0x100u32
+    } else if (prev_flags & KEYFRAME_LINEAR) != 0u32 {
+        flags = flags | 0x4u32
+    } else if (prev_flags & KEYFRAME_CUBIC) != 0u32 {
+        flags = flags | 0x8u32
+    }
+    if (prev_flags & KEYFRAME_TANGENT_AUTO) != 0u32 {
+        flags = flags | 0x100u32 | 0x2000u32 | 0x4000u32
+    } else if (prev_flags & KEYFRAME_TANGENT_AUTO_UNCLAMPED) != 0u32 {
+        flags = flags | 0x100u32 | 0x2000u32
+    } else if (prev_flags & KEYFRAME_TANGENT_AUTO_LEGACY) != 0u32 {
+        flags = flags | 0x100u32
+    } else if (prev_flags & KEYFRAME_TANGENT_AUTO_LEGACY_CLAMPED) != 0u32 {
+        flags = flags | 0x100u32 | 0x1000u32
+    } else if (prev_flags & KEYFRAME_TANGENT_USER) != 0u32 {
+        flags = flags | 0x400u32
+    } else if (prev_flags & KEYFRAME_TANGENT_TCB) != 0u32 {
+        flags = flags | 0x200u32
+    }
+    if (prev_flags & KEYFRAME_TANGENT_BROKEN) != 0u32 {
+        flags = flags | 0x800u32
+    }
+    if (prev_flags & KEYFRAME_WEIGHTED_RIGHT) != 0u32 {
+        flags = flags | 0x1000000u32
+    }
+    if (next_flags & KEYFRAME_WEIGHTED_LEFT) != 0u32 {
+        flags = flags | 0x2000000u32
+    }
+    flags
+}
+
+priv fn eo_attr_matches(attrs: Vec<f32>, at: u64, sr: f32, snl: f32, pw: u32, pv: u32) -> bool {
+    if attrs[at].to_bits() != sr.to_bits() {
+        return false
+    }
+    if attrs[at + 1u64].to_bits() != snl.to_bits() {
+        return false
+    }
+    if attrs[at + 2u64].to_bits() != pw {
+        return false
+    }
+    attrs[at + 3u64].to_bits() == pv
+}
+
+priv fn eo_add_extrapolation(mut out: FbxNode, tag: str, extrapolation: i32, repeat_count: i32) {
+    if extrapolation == 0i32 {
+        return
+    }
+    let n = FbxNode.new(tag)
+    n.force_block = true
+    let code: u8 = 67u8
+    if extrapolation == 1i32 {
+        code = 82u8
+    } else if extrapolation == 2i32 {
+        code = 77u8
+    } else if extrapolation == 3i32 {
+        code = 75u8
+    } else if extrapolation == 4i32 {
+        code = 65u8
+    }
+    eo_add_char_child(mut n, "Type", code)
+    eo_add_i32_child(mut n, "Repetition", repeat_count)
+    out.push_child(move n)
+}
+
+priv fn eo_emit_anim_curve(scene: Scene, idx: u64, tpls: Vec<EoTemplate>) -> FbxNode fails { FbxError } {
+    let out = eo_open_element(scene.anim_curves[idx].name, .AnimCurve, scene.anim_curves[idx].id, "")
+    eo_props70(mut out, scene.anim_curves[idx].props, scene.anim_curves[idx].anim_props, tpls, "AnimationCurve", .AnimCurve, "")
+    eo_add_f64_child(mut out, "Default", 0.0)
+    eo_add_i32_child(mut out, "KeyVer", 4009i32)
+
+    let keys = scene.anim_curves[idx].keys.clone()
+    let nkeys = keys.len()
+    let times = Vec.with_capacity<i64>(nkeys)
+    let values = Vec.with_capacity<f32>(nkeys)
+    let key_flags = Vec.with_capacity<i32>(nkeys)
+    let key_attrs = Vec.with_capacity<f32>(nkeys * 4u64)
+    let key_refs = Vec.with_capacity<i32>(nkeys)
+
+    let i: u64 = 0u64
+    while i < nkeys {
+        let k: KeyframeData = keys[i]
+        times.push(k.time)
+        values.push(k.value)
+
+        let prev_flags = k.flags
+        let prev_wr = if (prev_flags & KEYFRAME_WEIGHTED_RIGHT) != 0u32 { k.weight_right } else { EO_ONE_THIRD }
+        let prev_sr = if (prev_flags & KEYFRAME_TANGENT_USER) != 0u32 { k.slope_right } else { 0.0f32 }
+
+        let ni = if i + 1u64 < nkeys { i + 1u64 } else { nkeys - 1u64 }
+        let nk: KeyframeData = keys[ni]
+        let next_flags = nk.flags
+        let next_wl = if (next_flags & KEYFRAME_WEIGHTED_LEFT) != 0u32 { nk.weight_left } else { EO_ONE_THIRD }
+        let next_sl = if (next_flags & KEYFRAME_TANGENT_USER) != 0u32 { nk.slope_left } else { 0.0f32 }
+
+        let out_flags = eo_key_flags(prev_flags, next_flags)
+        let attr_sr = prev_sr
+        let attr_snl = next_sl
+        let packed = eo_pack_weight(prev_wr) | (eo_pack_weight(next_wl) << 16u32)
+        let packed_velocity = 0u32
+
+        let same = false
+        if key_flags.len() > 0u64 {
+            let last = key_flags.len() - 1u64
+            if key_flags[last] == std.u32.cast_signed(out_flags)
+                && eo_attr_matches(key_attrs, last * 4u64, attr_sr, attr_snl, packed, packed_velocity) {
+                same = true
+            }
+        }
+        if same {
+            let last = key_refs.len() - 1u64
+            let cur = key_refs[last]
+            if cur == std.i32.MAX {
+                fail FbxError.new("animation curve attribute reference count overflow")
+            }
+            key_refs[last] = cur + 1i32
+        } else {
+            key_flags.push(std.u32.cast_signed(out_flags))
+            key_attrs.push(attr_sr)
+            key_attrs.push(attr_snl)
+            key_attrs.push(std.f32.from_bits(packed))
+            key_attrs.push(std.f32.from_bits(packed_velocity))
+            key_refs.push(1i32)
+        }
+        i += 1u64
+    }
+
+    eo_add_i64_arr(mut out, "KeyTime", times)
+    eo_add_f32_arr(mut out, "KeyValueFloat", values)
+    eo_add_i32_arr(mut out, "KeyAttrFlags", key_flags)
+    eo_add_f32_arr(mut out, "KeyAttrDataFloat", key_attrs)
+    eo_add_i32_arr(mut out, "KeyAttrRefCount", key_refs)
+    eo_add_extrapolation(mut out, "Pre-Extrapolation", scene.anim_curves[idx].pre_extrapolation, scene.anim_curves[idx].pre_repeat)
+    eo_add_extrapolation(mut out, "Post-Extrapolation", scene.anim_curves[idx].post_extrapolation, scene.anim_curves[idx].post_repeat)
+    out
+}
+
+priv fn eo_emit_element(scene: Scene, er: ElementRef, tpls: Vec<EoTemplate>) -> FbxNode fails { FbxError } {
+    let idx = er.index
+    match er.kind {
+        .Node => eo_emit_node(scene, idx, tpls)
+        .Mesh => eo_emit_mesh(scene, idx, tpls)
+        .SkinDeformer => eo_emit_skin_deformer(scene, idx, tpls)
+        .SkinCluster => eo_emit_skin_cluster(scene, idx, tpls)
+        .BlendDeformer => eo_emit_blend_deformer(scene, idx, tpls)
+        .BlendChannel => eo_emit_blend_channel(scene, idx, tpls)
+        .BlendShape => eo_emit_blend_shape(scene, idx, tpls)
+        .Light => eo_emit_light(scene, idx, tpls)
+        .Camera => eo_emit_camera(scene, idx, tpls)
+        .Bone => eo_emit_bone(scene, idx, tpls)
+        .BindPose => eo_emit_bind_pose(scene, idx, tpls)
+        .Material => eo_emit_material(scene, idx, tpls)
+        .Texture => eo_emit_texture(scene, idx, tpls)
+        .Video => eo_emit_video(scene, idx, tpls)
+        .AnimCurve => eo_emit_anim_curve(scene, idx, tpls)?
+        .AnimProp => eo_emit_anim_prop(scene, idx, tpls)
+        .AnimLayer => eo_emit_anim_layer(scene, idx, tpls)
+        .AnimStack => eo_emit_anim_stack(scene, idx, tpls)
+        .SceneInfo => FbxNode.new("")
+        .GlobalSettings => FbxNode.new("")
+        .Document => FbxNode.new("")
+    }
+}
+
+priv fn eo_emit_objects(scene: Scene, version: u32) -> FbxNode fails { FbxError } {
+    let _ = version
+    let tpls = eo_build_templates(scene)
+    let root = FbxNode.new("Objects")
+    root.force_block = true
+    let i: u64 = 0u64
+    while i < scene.order.len() {
+        let er = scene.order[i]
+        if er.kind != .SceneInfo && er.kind != .GlobalSettings && er.kind != .Document {
+            let child = eo_emit_element(scene, er, tpls)?
+            root.push_child(move child)
+        }
+        i += 1u64
+    }
+    root
+}
+
+priv fn eo_conn_oo(mut root: FbxNode, src: u64, dst: u64) {
+    let c = FbxNode.new("C")
+    c.p_str("OO")
+    c.p_i64(src.to_i64())
+    c.p_i64(dst.to_i64())
+    root.push_child(move c)
+}
+
+priv fn eo_conn_op(mut root: FbxNode, src: u64, dst: u64, dst_prop: str) {
+    let c = FbxNode.new("C")
+    c.p_str("OP")
+    c.p_i64(src.to_i64())
+    c.p_i64(dst.to_i64())
+    c.p_str(dst_prop)
+    root.push_child(move c)
+}
+
+priv fn eo_conns_anim(mut root: FbxNode, scene: Scene, dst_id: u64, conns: Vec<AnimConn>) {
+    let i: u64 = 0u64
+    while i < conns.len() {
+        let ap = conns[i].anim_prop_id
+        if ap != 0u64 && ss_contains(scene, ap) {
+            eo_conn_op(mut root, ap, dst_id, conns[i].dst_prop)
+        }
+        i += 1u64
+    }
+}
+
+priv fn eo_conns_node(mut root: FbxNode, scene: Scene, idx: u64) {
+    let dst_id = scene.nodes[idx].id
+    let i: u64 = 0u64
+    while i < scene.nodes[idx].children.len() {
+        let cid = scene.nodes[idx].children[i]
+        if cid != 0u64 && ss_contains(scene, cid) {
+            eo_conn_oo(mut root, cid, dst_id)
+        }
+        i += 1u64
+    }
+    let attr = scene.nodes[idx].attribute
+    if attr != 0u64 && ss_contains(scene, attr) {
+        eo_conn_oo(mut root, attr, dst_id)
+    }
+    i = 0u64
+    while i < scene.nodes[idx].materials.len() {
+        let mid = scene.nodes[idx].materials[i]
+        if mid != 0u64 && ss_contains(scene, mid) {
+            eo_conn_oo(mut root, mid, dst_id)
+        }
+        i += 1u64
+    }
+    eo_conns_anim(mut root, scene, dst_id, scene.nodes[idx].anim_props)
+}
+
+priv fn eo_conns_mesh(mut root: FbxNode, scene: Scene, idx: u64) {
+    let dst_id = scene.meshes[idx].id
+    let i: u64 = 0u64
+    while i < scene.meshes[idx].deformers.len() {
+        let did = scene.meshes[idx].deformers[i]
+        if did != 0u64 && ss_contains(scene, did) {
+            eo_conn_oo(mut root, did, dst_id)
+        }
+        i += 1u64
+    }
+    eo_conns_anim(mut root, scene, dst_id, scene.meshes[idx].anim_props)
+}
+
+priv fn eo_conns_skin_deformer(mut root: FbxNode, scene: Scene, idx: u64) {
+    let dst_id = scene.skin_deformers[idx].id
+    let i: u64 = 0u64
+    while i < scene.skin_deformers[idx].clusters.len() {
+        let cid = scene.skin_deformers[idx].clusters[i]
+        if cid != 0u64 && ss_contains(scene, cid) {
+            eo_conn_oo(mut root, cid, dst_id)
+        }
+        i += 1u64
+    }
+    eo_conns_anim(mut root, scene, dst_id, scene.skin_deformers[idx].anim_props)
+}
+
+priv fn eo_conns_skin_cluster(mut root: FbxNode, scene: Scene, idx: u64) {
+    let dst_id = scene.skin_clusters[idx].id
+    let nid = scene.skin_clusters[idx].node
+    if nid != 0u64 && ss_contains(scene, nid) {
+        eo_conn_oo(mut root, nid, dst_id)
+    }
+    eo_conns_anim(mut root, scene, dst_id, scene.skin_clusters[idx].anim_props)
+}
+
+priv fn eo_conns_blend_deformer(mut root: FbxNode, scene: Scene, idx: u64) {
+    let dst_id = scene.blend_deformers[idx].id
+    let i: u64 = 0u64
+    while i < scene.blend_deformers[idx].channels.len() {
+        let cid = scene.blend_deformers[idx].channels[i]
+        if cid != 0u64 && ss_contains(scene, cid) {
+            eo_conn_oo(mut root, cid, dst_id)
+        }
+        i += 1u64
+    }
+    eo_conns_anim(mut root, scene, dst_id, scene.blend_deformers[idx].anim_props)
+}
+
+priv fn eo_conns_blend_channel(mut root: FbxNode, scene: Scene, idx: u64) {
+    let dst_id = scene.blend_channels[idx].id
+    let i: u64 = 0u64
+    while i < scene.blend_channels[idx].blend_shapes.len() {
+        let sid = scene.blend_channels[idx].blend_shapes[i].shape_id
+        if sid != 0u64 && ss_contains(scene, sid) {
+            eo_conn_oo(mut root, sid, dst_id)
+        }
+        i += 1u64
+    }
+    eo_conns_anim(mut root, scene, dst_id, scene.blend_channels[idx].anim_props)
+}
+
+priv fn eo_conns_material(mut root: FbxNode, scene: Scene, idx: u64) {
+    let dst_id = scene.materials[idx].id
+    let i: u64 = 0u64
+    while i < scene.materials[idx].textures.len() {
+        let tid = scene.materials[idx].textures[i].texture_id
+        if tid != 0u64 && ss_contains(scene, tid) {
+            eo_conn_op(mut root, tid, dst_id, scene.materials[idx].textures[i].prop_name)
+        }
+        i += 1u64
+    }
+    eo_conns_anim(mut root, scene, dst_id, scene.materials[idx].anim_props)
+}
+
+priv fn eo_conns_texture(mut root: FbxNode, scene: Scene, idx: u64) {
+    let dst_id = scene.textures[idx].id
+    let vid = scene.textures[idx].video
+    if vid != 0u64 && ss_contains(scene, vid) {
+        eo_conn_oo(mut root, vid, dst_id)
+    }
+    eo_conns_anim(mut root, scene, dst_id, scene.textures[idx].anim_props)
+}
+
+priv fn eo_conns_anim_prop(mut root: FbxNode, scene: Scene, idx: u64) {
+    let dst_id = scene.anim_props[idx].id
+    eo_conns_anim(mut root, scene, dst_id, scene.anim_props[idx].anim_props)
+    let i: u64 = 0u64
+    while i < scene.anim_props[idx].curve_conns.len() {
+        let cid = scene.anim_props[idx].curve_conns[i].curve_id
+        if cid != 0u64 && ss_contains(scene, cid) {
+            eo_conn_op(mut root, cid, dst_id, scene.anim_props[idx].curve_conns[i].prop_name)
+        }
+        i += 1u64
+    }
+}
+
+priv fn eo_conns_anim_layer(mut root: FbxNode, scene: Scene, idx: u64) {
+    let dst_id = scene.anim_layers[idx].id
+    eo_conns_anim(mut root, scene, dst_id, scene.anim_layers[idx].anim_props)
+    let i: u64 = 0u64
+    while i < scene.anim_layers[idx].anim_prop_ids.len() {
+        let apid = scene.anim_layers[idx].anim_prop_ids[i]
+        if apid != 0u64 && ss_contains(scene, apid) {
+            eo_conn_oo(mut root, apid, dst_id)
+        }
+        i += 1u64
+    }
+}
+
+priv fn eo_conns_anim_stack(mut root: FbxNode, scene: Scene, idx: u64) {
+    let dst_id = scene.anim_stacks[idx].id
+    eo_conns_anim(mut root, scene, dst_id, scene.anim_stacks[idx].anim_props)
+    let i: u64 = 0u64
+    while i < scene.anim_stacks[idx].layers.len() {
+        let lid = scene.anim_stacks[idx].layers[i]
+        if lid != 0u64 && ss_contains(scene, lid) {
+            eo_conn_oo(mut root, lid, dst_id)
+        }
+        i += 1u64
+    }
+}
+
+priv fn eo_emit_connections(scene: Scene) -> FbxNode {
+    let root = FbxNode.new("Connections")
+    root.force_block = true
+
+    let i: u64 = 0u64
+    while i < scene.order.len() {
+        let er = scene.order[i]
+        if er.kind == .Node && scene.nodes[er.index].parent == 0u64 {
+            let nid = scene.nodes[er.index].id
+            eo_conn_oo(mut root, nid, 0u64)
+        }
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < scene.order.len() {
+        let er = scene.order[i]
+        let idx = er.index
+        match er.kind {
+            .Node => eo_conns_node(mut root, scene, idx)
+            .Mesh => eo_conns_mesh(mut root, scene, idx)
+            .SkinDeformer => eo_conns_skin_deformer(mut root, scene, idx)
+            .SkinCluster => eo_conns_skin_cluster(mut root, scene, idx)
+            .BlendDeformer => eo_conns_blend_deformer(mut root, scene, idx)
+            .BlendChannel => eo_conns_blend_channel(mut root, scene, idx)
+            .BlendShape => eo_conns_anim(mut root, scene, scene.blend_shapes[idx].id, scene.blend_shapes[idx].anim_props)
+            .Light => eo_conns_anim(mut root, scene, scene.lights[idx].id, scene.lights[idx].anim_props)
+            .Camera => eo_conns_anim(mut root, scene, scene.cameras[idx].id, scene.cameras[idx].anim_props)
+            .Bone => eo_conns_anim(mut root, scene, scene.bones[idx].id, scene.bones[idx].anim_props)
+            .BindPose => eo_conns_anim(mut root, scene, scene.bind_poses[idx].id, scene.bind_poses[idx].anim_props)
+            .Material => eo_conns_material(mut root, scene, idx)
+            .Texture => eo_conns_texture(mut root, scene, idx)
+            .Video => eo_conns_anim(mut root, scene, scene.videos[idx].id, scene.videos[idx].anim_props)
+            .AnimCurve => eo_conns_anim(mut root, scene, scene.anim_curves[idx].id, scene.anim_curves[idx].anim_props)
+            .AnimProp => eo_conns_anim_prop(mut root, scene, idx)
+            .AnimLayer => eo_conns_anim_layer(mut root, scene, idx)
+            .AnimStack => eo_conns_anim_stack(mut root, scene, idx)
+            .SceneInfo => eo_conns_anim(mut root, scene, scene.scene_infos[idx].id, scene.scene_infos[idx].anim_props)
+            .GlobalSettings => eo_conns_anim(mut root, scene, scene.global_settings[idx].id, scene.global_settings[idx].anim_props)
+            .Document => eo_conns_anim(mut root, scene, scene.documents[idx].id, scene.documents[idx].anim_props)
+        }
+        i += 1u64
+    }
+    root
+}
+
+priv fn eo_emit_definitions(scene: Scene, version: u32) -> FbxNode {
+    let _ = version
+    let tpls = eo_build_templates(scene)
+    let total = 0u64
+    let i: u64 = 0u64
+    while i < tpls.len() {
+        total += tpls[i].count
+        i += 1u64
+    }
+    let root = FbxNode.new("Definitions")
+    root.force_block = true
+    eo_add_i32_child(mut root, "Version", 100i32)
+    eo_add_i32_child(mut root, "Count", total.to_i32())
+    i = 0u64
+    while i < tpls.len() {
+        if tpls[i].count > 0u64 {
+            let ot = FbxNode.new("ObjectType")
+            ot.force_block = true
+            ot.p_str(tpls[i].object_type)
+            eo_add_i32_child(mut ot, "Count", tpls[i].count.to_i32())
+            if tpls[i].has {
+                let pt = prop_template_node(
+                    prop_template_name(tpls[i].kind, tpls[i].class_name),
+                    prop_template_props(tpls[i].kind, tpls[i].class_name),
+                )
+                ot.push_child(move pt)
+            }
+            root.push_child(move ot)
+        }
+        i += 1u64
+    }
+    root
+}
+
+priv fn eo_emit_takes(scene: Scene) -> FbxNode {
+    let root = FbxNode.new("Takes")
+    root.force_block = true
+    eo_add_str_child(mut root, "Current", "Take 001")
+    let i: u64 = 0u64
+    while i < scene.order.len() {
+        let er = scene.order[i]
+        if er.kind == .AnimStack {
+            let idx = er.index
+            let take = FbxNode.new("Take")
+            take.force_block = true
+            take.p_str(scene.anim_stacks[idx].name)
+            let fname = scene.anim_stacks[idx].name.clone()
+            fname.push(".tak")
+            eo_add_str_child(mut take, "FileName", fname)
+            let lt = FbxNode.new("LocalTime")
+            lt.p_i64(scene.anim_stacks[idx].local_start)
+            lt.p_i64(scene.anim_stacks[idx].local_stop)
+            take.push_child(move lt)
+            let rt = FbxNode.new("ReferenceTime")
+            rt.p_i64(scene.anim_stacks[idx].reference_start)
+            rt.p_i64(scene.anim_stacks[idx].reference_stop)
+            take.push_child(move rt)
+            root.push_child(move take)
+        }
+        i += 1u64
+    }
+    root
+}

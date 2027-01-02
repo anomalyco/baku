@@ -15,14 +15,14 @@ function Get-EditForwarders([string] $Bin) {
             }
         }
     }
-    $api = Join-Path $PSScriptRoot '..\crates\ba-edit\src\codec\sys.rs'
+    $media = Join-Path $PSScriptRoot '..\blood\ba-edit\edit_media.c'
     $symbols = [ordered]@{}
     $inside = $false
-    foreach ($line in Get-Content -LiteralPath $api) {
-        if ($line -eq 'api! {') { $inside = $true; continue }
+    foreach ($line in Get-Content -LiteralPath $media) {
+        if ($line -match '^static int ed_load_symbols\(') { $inside = $true; continue }
         if (!$inside) { continue }
-        if ($line -eq '}') { break }
-        if ($line -notmatch '^\s+(av[a-z_0-9]+)\(') { throw "Unexpected edit codec declaration: $line" }
+        if ($line -match '^#undef ED_SYM') { break }
+        if ($line -notmatch '^\s*ED_SYM\([a-z_0-9]+,\s*"(av[a-z_0-9]+)"\);') { continue }
         $name = $Matches[1]
         if (!$providers[$name]) { throw "Missing FFmpeg edit export: $name" }
         $symbols[$name] = "$($providers[$name]).$name"

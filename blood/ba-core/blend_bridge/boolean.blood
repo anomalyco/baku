@@ -1,0 +1,2219 @@
+namespace ba_core.blend_bridge.boolean
+
+//! Saved Blender Boolean modifiers evaluated on closed manifold solids.
+//! Only closed, consistently wound solid inputs on the exact/manifold solvers
+//! are accepted; everything else rejects the modifier stack before allocating
+//! the CSG work buffers. UVs are interpolated from the source face recorded in
+//! the boolean face provenance, and materials follow Blender's index-based
+//! slot remap.
+
+@derive(Copy, Eq, Show)
+pub enum Operation {
+    Intersect
+    Union
+    Difference
+}
+
+pub struct Operand {
+    operation: Operation
+    meshes: Vec<OperandMesh>
+}
+
+struct OperandMesh {
+    mesh: ba_blend.Mesh
+    matrix: math.Mat4
+    reflected: bool
+    material_remap: Vec<u32>
+}
+
+@derive(Copy)
+struct FaceInfo {
+    corner_start: u32
+    corner_count: u32
+    tri_start: u32
+    tri_count: u32
+    material: u32
+    smooth: u32
+}
+
+@derive(Copy)
+struct TriInfo {
+    face: u32
+    corners: [u32; 3]
+}
+
+struct PreparedMesh {
+    positions: Vec<[f32; 3]>
+    faces: Vec<FaceInfo>
+    corner_vertex: Vec<u32>
+    corner_uv: Vec<[f32; 2]>
+    triangles: Vec<TriInfo>
+    reflected: bool
+}
+
+struct Solid {
+    mesh: ba_core.csg.Mesh
+    face_ids: Vec<u64>
+}
+
+@derive(Copy)
+struct MergeEdge {
+    len_squared: f64
+    v1: u32
+    left: u64
+    right: u64
+    dissolvable: bool
+}
+
+struct MergeFace {
+    verts: Vec<u32>
+    edges: Vec<u64>
+    dead: bool
+}
+
+priv fn bm_u32_try(v: u64, msg: str) -> Result<u32, ba_core.Error> {
+    if v > std.u32.MAX.to_u64() {
+        return ba_core.bail(msg)
+    }
+    .Ok(v.to_u32())
+}
+
+priv fn bm_add_u32(a: u32, b: u32, msg: str) -> Result<u32, ba_core.Error> {
+    if a > std.u32.MAX - b {
+        return ba_core.bail(msg)
+    }
+    .Ok(a + b)
+}
+
+priv fn bm_add_u64(a: u64, b: u64, msg: str) -> Result<u64, ba_core.Error> {
+    if a > std.u64.MAX - b {
+        return ba_core.bail(msg)
+    }
+    .Ok(a + b)
+}
+
+priv fn bm_mul_u64(a: u64, b: u64, msg: str) -> Result<u64, ba_core.Error> {
+    if a != 0u64 && b > std.u64.MAX / a {
+        return ba_core.bail(msg)
+    }
+    .Ok(a * b)
+}
+
+priv fn bm_nonneg_u64(v: i64, msg: str) -> Result<u64, ba_core.Error> {
+    if v < 0i64 {
+        return ba_core.bail(msg)
+    }
+    .Ok(v.to_u64())
+}
+
+priv fn bm_dvec3(p: [f32; 3]) -> math.DVec3 {
+    math.DVec3.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64())
+}
+
+priv fn bm_sorted_triple(tri: [u32; 3]) -> ba_core.U32Triple {
+    let x = tri[0u64]
+    let y = tri[1u64]
+    let z = tri[2u64]
+    let t1 = if x <= y { x } else { y }
+    let sy = if x <= y { y } else { x }
+    let t2 = if sy <= z { sy } else { z }
+    let t3 = if sy <= z { z } else { sy }
+    return ba_core.U32Triple { a: t1, b: t2, c: t3 }
+}
+
+priv fn bm_position_key(p: [f32; 3]) -> ba_core.U32Triple {
+    ba_core.U32Triple {
+        a: if p[0u64] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[0u64]) }
+        b: if p[1u64] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[1u64]) }
+        c: if p[2u64] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[2u64]) }
+    }
+}
+
+priv fn bm_total_cmp(a: f64, b: f64) -> Ordering {
+    let ka = 0u64
+    let kb = 0u64
+    let ba = std.f64.to_bits(a)
+    if (ba & 0x8000000000000000u64) != 0u64 {
+        ka = ~ba
+    } else {
+        ka = ba ^ 0x8000000000000000u64
+    }
+    let bb = std.f64.to_bits(b)
+    if (bb & 0x8000000000000000u64) != 0u64 {
+        kb = ~bb
+    } else {
+        kb = bb ^ 0x8000000000000000u64
+    }
+    if ka < kb {
+        return .Less
+    }
+    if ka > kb {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn bm_rank_less(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    if a.0 != b.0 {
+        return a.0 < b.0
+    }
+    if a.1 != b.1 {
+        return a.1 < b.1
+    }
+    a.2 < b.2
+}
+
+priv fn bm_source_face(base: PreparedMesh, ops: [PreparedMesh], source_index: u64, face_index: u64) -> FaceInfo {
+    if source_index == 0u64 {
+        return base.faces[face_index]
+    }
+    ops[source_index - 1u64].faces[face_index]
+}
+
+priv fn bm_source_reflected(base: PreparedMesh, ops: [PreparedMesh], source_index: u64) -> bool {
+    if source_index == 0u64 {
+        return base.reflected
+    }
+    ops[source_index - 1u64].reflected
+}
+
+priv fn bm_source_corner_vertex(base: PreparedMesh, ops: [PreparedMesh], source_index: u64, corner: u64) -> u32 {
+    if source_index == 0u64 {
+        return base.corner_vertex[corner]
+    }
+    ops[source_index - 1u64].corner_vertex[corner]
+}
+
+priv fn bm_source_position(base: PreparedMesh, ops: [PreparedMesh], source_index: u64, vertex: u64) -> [f32; 3] {
+    if source_index == 0u64 {
+        return base.positions[vertex]
+    }
+    ops[source_index - 1u64].positions[vertex]
+}
+
+priv fn bm_source_tri(base: PreparedMesh, ops: [PreparedMesh], source_index: u64, tri: u64) -> TriInfo {
+    if source_index == 0u64 {
+        return base.triangles[tri]
+    }
+    ops[source_index - 1u64].triangles[tri]
+}
+
+priv fn bm_source_uv_at(
+    base: PreparedMesh,
+    ops: [PreparedMesh],
+    source_index: u64,
+    face_index: u64,
+    point: [f32; 3],
+) -> Result<[f32; 2], ba_core.Error> {
+    if source_index == 0u64 {
+        return base.uv_at(face_index, point)
+    }
+    ops[source_index - 1u64].uv_at(face_index, point)
+}
+
+priv fn PreparedMesh.to_mesh_gl(m: PreparedMesh, face_base: u32, run_id: u32) -> Result<Solid, ba_core.Error> {
+    let _ = run_id
+    let tri_verts = Vec.with_capacity<[u32; 3]>(m.triangles.len())
+    let face_ids = Vec.with_capacity<u64>(m.triangles.len())
+    let ti = 0u64
+    while ti < m.triangles.len() {
+        let tri = m.triangles[ti]
+        let a = m.corner_vertex[tri.corners[0u64].to_u64()]
+        let b = m.corner_vertex[tri.corners[1u64].to_u64()]
+        let c = m.corner_vertex[tri.corners[2u64].to_u64()]
+        if m.reflected {
+            tri_verts.push([a, c, b])
+        } else {
+            tri_verts.push([a, b, c])
+        }
+        let id = bm_add_u32(face_base, tri.face, "boolean face count overflow")?
+        face_ids.push(id.to_u64())
+        ti += 1u64
+    }
+    let mesh = ba_core.csg.Mesh.from_f32(m.positions, tri_verts)
+    .Ok(Solid { mesh: mesh, face_ids: face_ids })
+}
+
+priv fn PreparedMesh.uv_at(m: PreparedMesh, face_index: u64, point: [f32; 3]) -> Result<[f32; 2], ba_core.Error> {
+    if m.corner_uv.is_empty() {
+        return .Ok([0.0f32, 0.0f32])
+    }
+    if face_index >= m.faces.len() {
+        return ba_core.bail("missing boolean source face")
+    }
+    let face = m.faces[face_index]
+    let start = face.corner_start.to_u64()
+    let end = bm_add_u64(start, face.corner_count.to_u64(), "boolean face range overflow")?
+    let c = start
+    while c < end {
+        let v = m.corner_vertex[c].to_u64()
+        if m.positions[v] == point {
+            return .Ok(m.corner_uv[c])
+        }
+        c += 1u64
+    }
+    let p = bm_dvec3(point)
+    let tri_start = face.tri_start.to_u64()
+    let tri_end = bm_add_u64(tri_start, face.tri_count.to_u64(), "boolean face range overflow")?
+    if tri_start > tri_end || tri_end > m.triangles.len() {
+        return ba_core.bail("invalid boolean face triangles")
+    }
+    let best_score: f64 = 0.0f64
+    let best_uv: [f32; 2] = [0.0f32, 0.0f32]
+    let has_best = false
+    let t = tri_start
+    while t < tri_end {
+        let tri = m.triangles[t]
+        let c0 = tri.corners[0u64].to_u64()
+        let c1 = tri.corners[1u64].to_u64()
+        let c2 = tri.corners[2u64].to_u64()
+        let a = bm_dvec3(m.positions[m.corner_vertex[c0].to_u64()])
+        let b = bm_dvec3(m.positions[m.corner_vertex[c1].to_u64()])
+        let d = bm_dvec3(m.positions[m.corner_vertex[c2].to_u64()])
+        let weights = barycentric(p, a, b, d)
+        let min = std.f64.min(std.f64.min(weights.0, weights.1), weights.2)
+        let uv = weighted_uv(weights, [m.corner_uv[c0], m.corner_uv[c1], m.corner_uv[c2]])
+        if std.f64.is_finite(min) && min >= -1.0e-5f64 {
+            return .Ok(uv)
+        }
+        if !has_best || min > best_score {
+            best_score = min
+            best_uv = uv
+            has_best = true
+        }
+        t += 1u64
+    }
+    if has_best {
+        return .Ok(best_uv)
+    }
+    let nearest = start
+    let nearest_distance = std.f64.INFINITY
+    let c = start
+    while c < end {
+        let v = m.corner_vertex[c].to_u64()
+        let q = bm_dvec3(m.positions[v])
+        let distance = q.sub(p).length_sq()
+        if distance < nearest_distance {
+            nearest_distance = distance
+            nearest = c
+        }
+        c += 1u64
+    }
+    .Ok(m.corner_uv[nearest])
+}
+
+priv fn barycentric(p: math.DVec3, a: math.DVec3, b: math.DVec3, c: math.DVec3) -> (f64, f64, f64) {
+    let v0 = b.sub(a)
+    let v1 = c.sub(a)
+    let v2 = p.sub(a)
+    let d00 = v0.dot(v0)
+    let d01 = v0.dot(v1)
+    let d11 = v1.dot(v1)
+    let denom = d00 * d11 - d01 * d01
+    if denom <= 0.0f64 || !std.f64.is_finite(denom) {
+        return (std.f64.NAN, std.f64.NAN, std.f64.NAN)
+    }
+    let d20 = v2.dot(v0)
+    let d21 = v2.dot(v1)
+    let v = (d11 * d20 - d01 * d21) / denom
+    let w = (d00 * d21 - d01 * d20) / denom
+    if !std.f64.is_finite(v) || !std.f64.is_finite(w) {
+        return (std.f64.NAN, std.f64.NAN, std.f64.NAN)
+    }
+    (1.0f64 - v - w, v, w)
+}
+
+priv fn weighted_uv(weights: (f64, f64, f64), uvs: [[f32; 2]; 3]) -> [f32; 2] {
+    let w = [weights.0, weights.1, weights.2]
+    let i = 0u64
+    while i < 3u64 {
+        if !std.f64.is_finite(w[i]) || w[i] < 0.0f64 {
+            w[i] = 0.0f64
+        }
+        i += 1u64
+    }
+    let sum = w[0u64] + w[1u64] + w[2u64]
+    if sum <= 0.0f64 || !std.f64.is_finite(sum) {
+        w[0u64] = 1.0f64
+        w[1u64] = 0.0f64
+        w[2u64] = 0.0f64
+    } else {
+        let j = 0u64
+        while j < 3u64 {
+            w[j] = w[j] / sum
+            j += 1u64
+        }
+    }
+    let x = (uvs[0u64][0u64].to_f64() * w[0u64] + uvs[1u64][0u64].to_f64() * w[1u64] + uvs[2u64][0u64].to_f64() * w[2u64]).to_f32()
+    let y = (uvs[0u64][1u64].to_f64() * w[0u64] + uvs[1u64][1u64].to_f64() * w[1u64] + uvs[2u64][1u64].to_f64() * w[2u64]).to_f32()
+    [x, y]
+}
+
+priv fn material_remap(target: [ba_blend.MaterialSlot], source: [ba_blend.MaterialSlot], same_file: bool) -> Vec<u32> {
+    if source.is_empty() {
+        return [0u32].to_vec()
+    }
+    let remap = Vec.with_capacity<u32>(source.len())
+    let i = 0u64
+    while i < source.len() {
+        if i < target.len() {
+            remap.push(i.to_u32())
+        } else {
+            remap.push(0u32)
+        }
+        i += 1u64
+    }
+    let by_material = Map.new<u64, u32>()
+    let ti = 0u64
+    while ti < target.len() {
+        let slot = target[ti]
+        if same_file && slot.material != 0u64 {
+            if by_material.lookup(slot.material) is .None {
+                by_material.insert(slot.material, ti.to_u32())
+            }
+        }
+        ti += 1u64
+    }
+    let si = 0u64
+    while si < source.len() {
+        let slot = source[si]
+        if same_file && si < target.len() && target[si].material == slot.material {
+            si += 1u64
+            continue
+        }
+        if same_file && slot.material != 0u64 {
+            if by_material.lookup(slot.material) is .Some(mapped) {
+                remap[si] = mapped
+            }
+        }
+        si += 1u64
+    }
+    remap
+}
+
+priv fn validate_operand_mesh(mesh: ba_blend.Mesh) -> Result<(), ba_core.Error> {
+    ba_core.ensure(
+        mesh.positions.len() <= std.u32.MAX.to_u64() && mesh.corner_verts.len() <= std.u32.MAX.to_u64(),
+        "boolean operand too large",
+    )?
+    ba_core.ensure(
+        mesh.uvs.is_empty() || mesh.uvs.len() == mesh.corner_verts.len(),
+        "invalid boolean operand UV domain",
+    )?
+    let pi = 0u64
+    while pi < mesh.positions.len() {
+        let p = mesh.positions[pi]
+        ba_core.ensure(
+            std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64]),
+            "non-finite boolean operand position",
+        )?
+        pi += 1u64
+    }
+    let ui = 0u64
+    while ui < mesh.uvs.len() {
+        let uv = mesh.uvs[ui]
+        ba_core.ensure(
+            std.f32.is_finite(uv[0u64]) && std.f32.is_finite(uv[1u64]),
+            "non-finite boolean operand UV",
+        )?
+        ui += 1u64
+    }
+    .Ok(())
+}
+
+priv fn linked_base_dir(
+    root_dir: str,
+    linked: ba_blend.LinkedFiles,
+    file_idx: u64,
+) -> str {
+    if file_idx == 0u64 {
+        return root_dir.clone()
+    }
+    let path_opt = linked.path(file_idx)
+    if path_opt is .None {
+        return root_dir.clone()
+    }
+    let .Some(path) = path_opt else {
+        return root_dir.clone()
+    }
+    let joined = ba_core.path_join(root_dir, path)
+    if ba_core.path_parent(joined) is .Some(parent) {
+        if parent.len() > 0u64 {
+            return parent
+        }
+    }
+    root_dir.clone()
+}
+
+priv fn decode_operand_resolved(
+    file: ba_blend.Blend,
+    linked: Option<ba_blend.LinkedFiles>,
+    target: ba_blend.Object,
+    cutter: ba_core.blend_bridge.cutters.ResolvedCutter,
+    mut remaining: u64,
+    nodes: Option<ba_core.blend_bridge.nodes_mesh.NodesContext>,
+) -> Result<OperandMesh, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let nodes_state: Option<ba_core.blend_bridge.nodes_mesh.NodesContext> = if nodes is .Some(n) { .Some(n.clone()) } else { .None }
+    let operand: ba_blend.Object = cutter.object.clone()
+    ba_core.ensure(
+        operand.ty is ba_blend.ObjectType.Mesh,
+        "boolean operand '${operand.name}' is not a mesh",
+    )?
+    let same_file = cutter.file_idx == 0u64
+    let doc: ba_blend.Blend = if same_file {
+        file
+    } else {
+        if linked is .Some(l) {
+            match l.blend(file, cutter.file_idx) {
+                .Some(b) => b,
+                .None => return .Err(ba_core.err("missing linked library for cutter '${operand.name}'")),
+            }
+        } else {
+            return .Err(ba_core.err("missing linked library for cutter '${operand.name}'"))
+        }
+    }
+
+    let is_linked_mesh = if doc.get(operand.data) is .Some(v) {
+        v.ptr("id.lib") != 0u64 || v.ty_eq("ID")
+    } else {
+        false
+    }
+    let mesh_doc: ba_blend.Blend = doc
+    let mesh_old: u64 = operand.data
+    if is_linked_mesh {
+        if linked is .Some(l) {
+            let pair = match l.resolve(file, cutter.file_idx, operand.data) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("unresolved linked mesh for cutter '${operand.name}'")),
+            }
+            let mf = pair.0
+            let mo = pair.1
+            let md: ba_blend.Blend = if mf == 0u64 {
+                file
+            } else {
+                match l.blend(file, mf) {
+                    .Some(b) => b,
+                    .None => return .Err(ba_core.err("missing linked mesh file for '${operand.name}'")),
+                }
+            }
+            mesh_doc = md
+            mesh_old = mo
+        }
+    }
+
+    let data = match mesh_doc.get(mesh_old) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing boolean operand mesh")),
+    }
+    if !data.ty_eq("Mesh") {
+        return .Err(ba_core.err("missing boolean operand mesh"))
+    }
+    let has_mods = false
+    let mi = 0u64
+    while mi < operand.modifiers.len() {
+        if operand.modifiers[mi].show_render && !ba_core.blend_bridge.eval.skip_in_stack(operand.modifiers[mi].kind) {
+            has_mods = true
+            break
+        }
+        mi += 1u64
+    }
+    let has_keys = data.ptr("key") != 0u64
+
+    let mesh: ba_blend.Mesh = if same_file && (has_mods || has_keys) {
+        if nodes_state is .Some(nodes_val) {
+            let local_nodes = nodes_val.clone()
+            let evaluated = match ba_core.blend_bridge.eval.target_mesh(file, operand.old, mut remaining, mut local_nodes) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(ba_core.ctx(e, "boolean operand '${operand.name}' modifier stack")),
+            }
+            nodes_state = .Some(local_nodes)
+            ba_core.blend_bridge.eval.charge(
+                mut remaining,
+                std.u64.saturating_add(evaluated.positions.len(), evaluated.corner_verts.len()),
+            )?
+            evaluated
+        } else {
+            bm_plain_operand_mesh(
+                doc,
+                operand,
+                data,
+                mesh_doc,
+                mesh_old,
+                has_mods,
+                has_keys,
+                true,
+                mut remaining,
+            )?
+        }
+    } else if !same_file && (has_mods || has_keys) {
+        let verts_num = data.int("verts_num")
+        let totvert = data.int("totvert")
+        let points = bm_nonneg_u64(if verts_num > totvert { verts_num } else { totvert }, "boolean operand size out of range")?
+        let corners_num = data.int("corners_num")
+        let totloop = data.int("totloop")
+        let corners = bm_nonneg_u64(if corners_num > totloop { corners_num } else { totloop }, "boolean operand size out of range")?
+        ba_core.blend_bridge.eval.charge(mut remaining, std.u64.saturating_add(points, corners))?
+        let base_res = ba_core.lift_blend(mesh_doc.mesh(mesh_old))
+        let base: ba_blend.Mesh = match base_res {
+            .Ok(v) => v,
+            .Err(e) => return .Err(ba_core.ctx(e, "boolean operand mesh '${operand.name}'")),
+        }
+        if has_keys {
+            let frame: f32 = match ba_core.blend_bridge.nodes_mesh.saved_frame(doc) {
+                .Ok(v) => v,
+                .Err(_) => 1.0f32,
+            }
+            let keyed_positions = ba_core.blend_bridge.shapes.positions(mesh_doc, base, frame)?
+            base.positions = keyed_positions
+            base.normals.clear()
+            base.custom_normals = .None
+        }
+        if has_mods {
+            let lib_objects: Vec<ba_blend.Object> = doc.objects()
+            let skins = Map.new<u64, Vec<[f32; 3]>>()
+            let poses = Map.new<u64, ba_core.blend_bridge.rigs.Pose>()
+            let worlds = Map.new<u64, math.Mat4>()
+            let oi = 0u64
+            while oi < lib_objects.len() {
+                let old = lib_objects[oi].old
+                if doc.object_world(old) is .Some(w) {
+                    worlds.insert(old, ba_core.mat4_from_cols_arr(w))
+                } else {
+                    worlds.insert(old, ba_core.mat4_from_cols_arr(lib_objects[oi].matrix_world))
+                }
+                oi += 1u64
+            }
+            let lib_dir: Option<str> = if nodes_state is .Some(n) {
+                if n.base_dir is .Some(dir) {
+                    if linked is .Some(l) {
+                        .Some(linked_base_dir(dir, l, cutter.file_idx))
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let lib_nodes = ba_core.blend_bridge.nodes_mesh.NodesContext.new(lib_objects, skins, worlds, poses)
+            if lib_dir is .Some(d) {
+                lib_nodes = lib_nodes.with_base_dir(d)
+            }
+            lib_nodes.active.push(operand.old)
+            let slot_count: u64 = if operand.material_slots.len() > 1u64 {
+                operand.material_slots.len()
+            } else {
+                1u64
+            }
+            let slots: Vec<[u8; 16]> = Vec.filled<[u8; 16]>(slot_count, [0u8; 16])
+            let eval_cage: Option<ba_blend.Mesh> = .None
+            let lower_res = ba_core.blend_bridge.eval.lower_in_with_cage(
+                doc,
+                mut base,
+                operand,
+                slots,
+                .None,
+                mut remaining,
+                mut lib_nodes,
+                mut eval_cage,
+            )
+            match lower_res {
+                .Ok(_) => {}
+                .Err(e) => return .Err(ba_core.ctx(e, "linked boolean operand '${operand.name}' modifier stack")),
+            }
+            match eval_cage {
+                .Some(cage) => cage,
+                .None => return .Err(ba_core.err("linked boolean operand did not produce a polygon mesh")),
+            }
+        } else {
+            base
+        }
+    } else {
+        bm_plain_operand_mesh(
+            doc,
+            operand,
+            data,
+            mesh_doc,
+            mesh_old,
+            has_mods,
+            has_keys,
+            nodes_state is .None,
+            mut remaining,
+        )?
+    }
+    validate_operand_mesh(mesh)?
+
+    let target_world: [[f32; 4]; 4] = target_world_of(nodes_state, file, target)
+    let operand_world: math.Mat4 = if same_file {
+        if nodes_state is .Some(n) {
+            if n.worlds.lookup(operand.old) is .Some(w) {
+                w
+            } else {
+                ba_core.mat4_from_cols_arr(operand.matrix_world)
+            }
+        } else {
+            ba_core.mat4_from_cols_arr(operand.matrix_world)
+        }
+    } else {
+        if doc.object_world(operand.old) is .Some(w) {
+            ba_core.mat4_from_cols_arr(w)
+        } else {
+            ba_core.mat4_from_cols_arr(operand.matrix_world)
+        }
+    }
+    if cutter.instance_xform is .Some(prefix) {
+        operand_world = prefix.mul(operand_world)
+    }
+    let relative = relative_transform(target_world, ba_core.mat4_to_cols_arr(operand_world))?
+    let matrix = relative.0
+    let reflected = relative.1
+    let remap = material_remap(target.material_slots, operand.material_slots, same_file)
+    .Ok(OperandMesh {
+        mesh: mesh,
+        matrix: matrix,
+        reflected: reflected,
+        material_remap: remap,
+    })
+}
+
+priv fn target_world_of(
+    nodes: Option<ba_core.blend_bridge.nodes_mesh.NodesContext>,
+    file: ba_blend.Blend,
+    target: ba_blend.Object,
+) -> [[f32; 4]; 4] {
+    if nodes is .Some(n) {
+        if n.worlds.lookup(target.old) is .Some(w) {
+            return ba_core.mat4_to_cols_arr(w)
+        }
+    }
+    if file.object_world(target.old) is .Some(w) {
+        return w
+    }
+    target.matrix_world
+}
+
+priv fn bm_plain_operand_mesh(
+    doc: ba_blend.Blend,
+    operand: ba_blend.Object,
+    data: ba_blend.Value,
+    mesh_doc: ba_blend.Blend,
+    mesh_old: u64,
+    has_mods: bool,
+    has_keys: bool,
+    nodes_is_none: bool,
+    mut remaining: u64,
+) -> Result<ba_blend.Mesh, ba_core.Error> {
+    if nodes_is_none {
+        let raw = match doc.get(operand.old) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("missing boolean operand object")),
+        }
+        ba_core.ensure(
+            raw.ptr("constraints.first") == 0u64,
+            "boolean operand '${operand.name}' has constraints",
+        )?
+        ba_core.ensure(
+            raw.ptr("adt") == 0u64,
+            "boolean operand '${operand.name}' is animated",
+        )?
+        let parent = raw.ptr("parent")
+        let seen = Set.new<u64>()
+        while parent != 0u64 {
+            if !seen.insert(parent) {
+                return ba_core.bail("invalid boolean operand parent chain")
+            }
+            let value = match doc.get(parent) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("missing boolean operand parent")),
+            }
+            ba_core.ensure(
+                value.ty_eq("Object"),
+                "boolean operand '${operand.name}' has a non-object parent",
+            )?
+            ba_core.ensure(
+                value.ptr("id.lib") == 0u64,
+                "boolean operand '${operand.name}' has a linked parent",
+            )?
+            ba_core.ensure(
+                value.ptr("adt") == 0u64 && value.ptr("constraints.first") == 0u64,
+                "boolean operand '${operand.name}' has an animated or constrained parent",
+            )?
+            ba_core.ensure(
+                (value.int("partype") & 15i64) == 0i64,
+                "boolean operand '${operand.name}' has an invalid parent space",
+            )?
+            parent = value.ptr("parent")
+        }
+        ba_core.ensure(
+            (raw.int("partype") & 15i64) == 0i64,
+            "boolean operand '${operand.name}' has an invalid parent space",
+        )?
+        ba_core.ensure(!has_mods, "boolean operand '${operand.name}' has modifiers")?
+        ba_core.ensure(!has_keys, "boolean operand '${operand.name}' has shape keys")?
+    }
+    let verts_num = data.int("verts_num")
+    let totvert = data.int("totvert")
+    let points = bm_nonneg_u64(if verts_num > totvert { verts_num } else { totvert }, "boolean operand size out of range")?
+    let corners_num = data.int("corners_num")
+    let totloop = data.int("totloop")
+    let corners = bm_nonneg_u64(if corners_num > totloop { corners_num } else { totloop }, "boolean operand size out of range")?
+    ba_core.blend_bridge.eval.charge(mut remaining, std.u64.saturating_add(points, corners))?
+    let res = ba_core.lift_blend(mesh_doc.mesh(mesh_old))
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ba_core.ctx(e, "boolean operand mesh '${operand.name}'")),
+    }
+}
+
+/// Convert Blender's row-vector object matrices to the operand-to-target
+/// transform in math's column-vector layout. The determinant sign is taken
+/// from the relative transform so reflected operands keep outward winding.
+priv fn relative_transform(
+    target: [[f32; 4]; 4],
+    operand: [[f32; 4]; 4],
+) -> Result<(math.Mat4, bool), ba_core.Error> {
+    let target_world = ba_core.mat4_from_cols_arr(target)
+    let operand_world = ba_core.mat4_from_cols_arr(operand)
+    ba_core.ensure(target_world.is_finite(), "invalid boolean target transform")?
+    let target_det = target_world.determinant()
+    ba_core.ensure(
+        std.f32.is_finite(target_det) && target_det != 0.0f32,
+        "singular boolean target transform",
+    )?
+    let inverse = match target_world.try_inverse() {
+        .Some(m) => m,
+        .None => return ba_core.bail("singular boolean target transform"),
+    }
+    ba_core.ensure(inverse.is_finite(), "singular boolean target transform")?
+    ba_core.ensure(operand_world.is_finite(), "invalid boolean operand transform")?
+    let operand_det = operand_world.determinant()
+    ba_core.ensure(
+        std.f32.is_finite(operand_det) && operand_det != 0.0f32,
+        "singular boolean operand transform",
+    )?
+    let matrix = inverse.mul(operand_world)
+    ba_core.ensure(matrix.is_finite(), "invalid boolean operand transform")?
+    let relative_det = matrix.determinant()
+    ba_core.ensure(
+        std.f32.is_finite(relative_det) && relative_det != 0.0f32,
+        "singular boolean operand transform",
+    )?
+    .Ok((matrix, relative_det < 0.0f32))
+}
+
+pub fn decode(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    m: ba_blend.ModifierSummary,
+    mut remaining: u64,
+) -> Result<Operand, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    decode_with_nodes(file, object, m, mut remaining, .None)
+}
+
+pub fn decode_with_nodes(
+    file: ba_blend.Blend,
+    object: ba_blend.Object,
+    m: ba_blend.ModifierSummary,
+    mut remaining: u64,
+    nodes: Option<ba_core.blend_bridge.nodes_mesh.NodesContext>,
+) -> Result<Operand, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let value = match file.get(m.old) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing boolean modifier")),
+    }
+    ba_core.ensure(value.ty_eq("BooleanModifierData"), "invalid boolean modifier")?
+    let operation_raw: i64 = if value.field("operation") is .Some(_) {
+        value.int("operation")
+    } else {
+        2i64
+    }
+    let operation = match operation_raw {
+        0i64 => Operation.Intersect,
+        1i64 => Operation.Union,
+        2i64 => Operation.Difference,
+        _ => return ba_core.bail("invalid boolean operation"),
+    }
+    let solver: i64 = if value.field("solver") is .Some(_) {
+        value.int("solver")
+    } else {
+        1i64
+    }
+    ba_core.ensure(solver >= 0i64 && solver <= 2i64, "invalid boolean solver")?
+    let material_mode: i64 = if value.field("material_mode") is .Some(_) {
+        value.int("material_mode")
+    } else {
+        0i64
+    }
+    ba_core.ensure(material_mode == 0i64 || material_mode == 1i64, "invalid boolean material mode")?
+    let flag: i64 = if value.field("flag") is .Some(_) {
+        value.int("flag")
+    } else {
+        2i64
+    }
+    ba_core.ensure(
+        (flag & ~(1i64 | 2i64 | 4i64 | 8i64)) == 0i64,
+        "invalid boolean flag",
+    )?
+
+    let has_libraries = file.libraries().len() > 0u64
+    let linked_files: Option<ba_blend.LinkedFiles> = .None
+    if has_libraries {
+        if nodes is .Some(n) {
+            if n.base_dir is .Some(dir) {
+                linked_files = .Some(file.open_linked_files(dir))
+            }
+        }
+    }
+
+    let operands = Vec.new<ba_core.blend_bridge.cutters.ResolvedCutter>()
+    if (flag & 2i64) != 0i64 {
+        let ptr = value.ptr("object")
+        ba_core.ensure(ptr != 0u64, "boolean modifier has no object operand")?
+        ba_core.ensure(ptr != object.old, "boolean operand references target object")?
+        let raw = match file.get(ptr) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("missing boolean operand object")),
+        }
+        if raw.ptr("id.lib") != 0u64 || raw.ty_eq("ID") {
+            let .Some(l) = linked_files else {
+                return .Err(ba_core.err("linked boolean operand requires a library base directory"))
+            }
+            let pair = match l.resolve(file, 0u64, ptr) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("unresolved linked boolean operand object")),
+            }
+            let def_file = pair.0
+            let def_old = pair.1
+            let def_doc: ba_blend.Blend = if def_file == 0u64 {
+                file
+            } else {
+                match l.blend(file, def_file) {
+                    .Some(b) => b,
+                    .None => return .Err(ba_core.err("missing linked boolean operand library")),
+                }
+            }
+            let obj = match def_doc.object(def_old) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("missing linked boolean operand object")),
+            }
+            operands.push(ba_core.blend_bridge.cutters.ResolvedCutter {
+                file_idx: def_file
+                object: obj
+                instance_xform: .None
+            })
+        } else {
+            let obj = match file.object(ptr) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("missing boolean operand object")),
+            }
+            operands.push(ba_core.blend_bridge.cutters.ResolvedCutter {
+                file_idx: 0u64
+                object: obj
+                instance_xform: .None
+            })
+        }
+    } else if (flag & 4i64) != 0i64 {
+        let ptr = value.ptr("collection")
+        let resolved = ba_core.blend_bridge.cutters.collection_resolved(
+            file,
+            linked_files,
+            ptr,
+            object.old,
+            { file_idx, obj =>
+                let out: math.Mat4 = ba_core.mat4_from_cols_arr(obj.matrix_world)
+                if file_idx == 0u64 {
+                    if nodes is .Some(n) {
+                        if n.worlds.lookup(obj.old) is .Some(w) {
+                            out = w
+                        }
+                    }
+                } else if file_idx > 0u64 {
+                    if linked_files is .Some(l) {
+                        if l.blend(file, file_idx) is .Some(doc) {
+                            if doc.object_world(obj.old) is .Some(w) {
+                                out = ba_core.mat4_from_cols_arr(w)
+                            }
+                        }
+                    }
+                }
+                out
+            },
+        )?
+        for cutter in resolved {
+            operands.push(ba_core.blend_bridge.cutters.ResolvedCutter {
+                file_idx: cutter.file_idx
+                object: cutter.object.clone()
+                instance_xform: cutter.instance_xform
+            })
+        }
+    } else {
+        return ba_core.bail("invalid boolean operand type")
+    }
+    let meshes = Vec.with_capacity<OperandMesh>(operands.len())
+    for cutter in operands {
+        meshes.push(decode_operand_resolved(
+            file,
+            linked_files,
+            object,
+            cutter,
+            mut remaining,
+            nodes,
+        )?)
+    }
+    .Ok(Operand { operation: operation, meshes: meshes })
+}
+
+/// The exact solver's input triangulation (polyfill_triangulate_poly):
+/// quads by the first-third flip test, larger faces by polyfill on the
+/// projection along the negated face normal. A face whose ear clipping
+/// runs out of work keeps the bounded triangulator.
+pub fn solver_triangles(points: [[f32; 3]], mut output: Vec<[u64; 3]>) -> Result<(), ba_core.Error> {
+    output.clear()
+    let n = points.len()
+    if n == 3u64 {
+        output.push([0u64, 1u64, 2u64])
+        return .Ok(())
+    }
+    if n == 4u64 {
+        let d12 = bm_dvec3(points[1u64]).sub(bm_dvec3(points[0u64]))
+        let d13 = bm_dvec3(points[2u64]).sub(bm_dvec3(points[0u64]))
+        let d14 = bm_dvec3(points[3u64]).sub(bm_dvec3(points[0u64]))
+        if d12.cross(d13).dot(d14.cross(d13)) > 0.0f64 {
+            output.push([0u64, 1u64, 3u64])
+            output.push([1u64, 2u64, 3u64])
+        } else {
+            output.push([0u64, 1u64, 2u64])
+            output.push([0u64, 2u64, 3u64])
+        }
+        return .Ok(())
+    }
+    let newell = math.DVec3.ZERO
+    let previous = bm_dvec3(points[n - 1u64])
+    let i = 0u64
+    while i < n {
+        let current = bm_dvec3(points[i])
+        let tx = (previous.y - current.y) * (previous.z + current.z)
+        let ty = (previous.z - current.z) * (previous.x + current.x)
+        let tz = (previous.x - current.x) * (previous.y + current.y)
+        newell = newell.add(math.DVec3.new(tx, ty, tz))
+        previous = current
+        i += 1u64
+    }
+    let no = newell.to_f32().normalize_or_zero().neg()
+    let planar = no.x * no.x + no.y * no.y
+    let n1: math.Vec3 = math.Vec3.ZERO
+    let n2: math.Vec3 = math.Vec3.ZERO
+    if planar > std.f32.EPSILON {
+        let d = 1.0f32 / std.f32.sqrt(planar)
+        n1 = math.Vec3.new(no.y * d, -no.x * d, 0.0f32)
+        n2 = math.Vec3.new(-no.z * n1.y, no.z * n1.x, no.x * n1.y - no.y * n1.x)
+    } else {
+        n1 = math.Vec3.new(if no.z < 0.0f32 { -1.0f32 } else { 1.0f32 }, 0.0f32, 0.0f32)
+        n2 = math.Vec3.Y
+    }
+    let coords = Vec.with_capacity<[f32; 2]>(points.len())
+    let pi = 0u64
+    while pi < points.len() {
+        let p = points[pi]
+        let v = math.Vec3.new(p[0u64], p[1u64], p[2u64])
+        coords.push([n1.dot(v), n2.dot(v)])
+        pi += 1u64
+    }
+    if !ba_core.blend_bridge.corner_tris.polyfill(coords, mut output) {
+        ba_core.triangulate.triangles(n, { idx => points[idx] }, mut output)?
+    }
+    .Ok(())
+}
+
+priv fn build_prepared(
+    move positions: Vec<[f32; 3]>,
+    face_offsets: [u32],
+    move corner_vertex: Vec<u32>,
+    move corner_uv: Vec<[f32; 2]>,
+    face_materials: Vec<u32>,
+    face_smooth: Vec<u32>,
+    reflected: bool,
+) -> Result<PreparedMesh, ba_core.Error> {
+    if face_offsets.is_empty() {
+        return ba_core.bail("invalid boolean topology")
+    }
+    ba_core.ensure(face_offsets[0u64] == 0u32, "invalid boolean topology")?
+    let face_count = face_offsets.len() - 1u64
+    ba_core.ensure(
+        face_offsets[face_offsets.len() - 1u64].to_u64() == corner_vertex.len(),
+        "invalid boolean topology",
+    )?
+    ba_core.ensure(
+        face_materials.len() == face_count && face_smooth.len() == face_count,
+        "invalid boolean face attributes",
+    )?
+    ba_core.ensure(
+        corner_uv.is_empty() || corner_uv.len() == corner_vertex.len(),
+        "invalid boolean UV domain",
+    )?
+    let vi = 0u64
+    while vi < corner_vertex.len() {
+        ba_core.ensure(
+            corner_vertex[vi].to_u64() < positions.len(),
+            "boolean vertex out of range",
+        )?
+        vi += 1u64
+    }
+    let faces = Vec.with_capacity<FaceInfo>(face_count)
+    let triangles = Vec.new<TriInfo>()
+    let local = Vec.new<[u64; 3]>()
+    let points = Vec.new<[f32; 3]>()
+    let face_index = 0u64
+    while face_index < face_count {
+        let start = face_offsets[face_index].to_u64()
+        let end = face_offsets[face_index + 1u64].to_u64()
+        ba_core.ensure(end >= start && end - start >= 3u64, "invalid boolean face")?
+        let len = end - start
+        points.clear()
+        let c = start
+        while c < end {
+            points.push(positions[corner_vertex[c].to_u64()])
+            c += 1u64
+        }
+        solver_triangles(points, mut local)?
+        let tri_start = bm_u32_try(triangles.len(), "too many boolean triangles")?
+        let lti = 0u64
+        while lti < local.len() {
+            let triangle = local[lti]
+            ba_core.ensure(
+                triangle[0u64] < len && triangle[1u64] < len && triangle[2u64] < len,
+                "invalid boolean triangulation",
+            )?
+            let corners = [
+                bm_u32_try(start + triangle[0u64], "boolean topology too large")?,
+                bm_u32_try(start + triangle[1u64], "boolean topology too large")?,
+                bm_u32_try(start + triangle[2u64], "boolean topology too large")?,
+            ]
+            let v0 = corner_vertex[corners[0u64].to_u64()]
+            let v1 = corner_vertex[corners[1u64].to_u64()]
+            let v2 = corner_vertex[corners[2u64].to_u64()]
+            ba_core.ensure(
+                v0 != v1 && v1 != v2 && v0 != v2,
+                "degenerate boolean face",
+            )?
+            ba_core.ensure(
+                triangles.len() < std.u32.MAX.to_u64(),
+                "too many boolean triangles",
+            )?
+            let face_index_u32 = bm_u32_try(face_index, "boolean topology too large")?
+            triangles.push(TriInfo {
+                face: face_index_u32
+                corners: corners
+            })
+            lti += 1u64
+        }
+        let tri_end = bm_u32_try(triangles.len(), "too many boolean triangles")?
+        if tri_end < tri_start {
+            return ba_core.bail("boolean triangulation overflow")
+        }
+        let tri_count = tri_end - tri_start
+        faces.push(FaceInfo {
+            corner_start: bm_u32_try(start, "boolean topology too large")?
+            corner_count: bm_u32_try(len, "boolean topology too large")?
+            tri_start: tri_start
+            tri_count: tri_count
+            material: face_materials[face_index]
+            smooth: face_smooth[face_index]
+        })
+        face_index += 1u64
+    }
+    .Ok(PreparedMesh {
+        positions: positions
+        faces: faces
+        corner_vertex: corner_vertex
+        corner_uv: corner_uv
+        triangles: triangles
+        reflected: reflected
+    })
+}
+
+priv fn prepare_target(
+    cage: ba_core.geonodes.Mesh,
+    uv: [[f32; 2]],
+) -> Result<PreparedMesh, ba_core.Error> {
+    let positions = Vec.with_capacity<[f32; 3]>(cage.positions.len())
+    let pi = 0u64
+    while pi < cage.positions.len() {
+        let p = cage.positions[pi].truncate()
+        let position = [p.x, p.y, p.z]
+        ba_core.ensure(
+            std.f32.is_finite(position[0u64]) && std.f32.is_finite(position[1u64]) && std.f32.is_finite(position[2u64]),
+            "non-finite cage position",
+        )?
+        positions.push(position)
+        pi += 1u64
+    }
+    let face_count = cage.topology.face_count()
+    ba_core.ensure(
+        cage.materials.len() == face_count && cage.smooth.len() == face_count,
+        "invalid cage attribute domain",
+    )?
+    let corner_vertex = cage.topology.indices.clone()
+    ba_core.ensure(
+        corner_vertex.len() <= std.u32.MAX.to_u64(),
+        "boolean cage too large",
+    )?
+    let corner_uv: Vec<[f32; 2]> = if uv.is_empty() {
+        Vec.new<[f32; 2]>()
+    } else {
+        ba_core.ensure(uv.len() == corner_vertex.len(), "invalid UV domain")?
+        let ui = 0u64
+        while ui < uv.len() {
+            let u = uv[ui]
+            ba_core.ensure(
+                std.f32.is_finite(u[0u64]) && std.f32.is_finite(u[1u64]),
+                "non-finite UV",
+            )?
+            ui += 1u64
+        }
+        uv.to_vec()
+    }
+    let face_offsets = cage.topology.face_offsets.clone()
+    if face_offsets.is_empty() {
+        return ba_core.bail("invalid cage topology")
+    }
+    ba_core.ensure(face_offsets[0u64] == 0u32, "invalid cage topology")?
+    ba_core.ensure(
+        face_offsets[face_offsets.len() - 1u64].to_u64() == corner_vertex.len(),
+        "invalid cage topology",
+    )?
+    build_prepared(
+        move positions,
+        face_offsets,
+        move corner_vertex,
+        move corner_uv,
+        cage.materials.clone(),
+        cage.smooth.clone(),
+        false,
+    )
+}
+
+priv fn prepare_operand(operand: OperandMesh) -> Result<PreparedMesh, ba_core.Error> {
+    ba_core.ensure(
+        operand.mesh.positions.len() <= std.u32.MAX.to_u64()
+            && operand.mesh.corner_verts.len() <= std.u32.MAX.to_u64(),
+        "boolean operand too large",
+    )?
+    let positions = Vec.with_capacity<[f32; 3]>(operand.mesh.positions.len())
+    let pi = 0u64
+    while pi < operand.mesh.positions.len() {
+        let p = operand.mesh.positions[pi]
+        let transformed = operand.matrix.transform_point3(math.Vec3.new(p[0u64], p[1u64], p[2u64]))
+        let position = [transformed.x, transformed.y, transformed.z]
+        ba_core.ensure(
+            std.f32.is_finite(position[0u64]) && std.f32.is_finite(position[1u64]) && std.f32.is_finite(position[2u64]),
+            "boolean operand transform produced a non-finite position",
+        )?
+        positions.push(position)
+        pi += 1u64
+    }
+    let face_offsets = Vec.with_capacity<u32>(if operand.mesh.face_offsets.len() > 1u64 {
+        operand.mesh.face_offsets.len()
+    } else {
+        1u64
+    })
+    if operand.mesh.face_offsets.is_empty() {
+        ba_core.ensure(
+            operand.mesh.corner_verts.is_empty(),
+            "missing boolean operand face offsets",
+        )?
+        face_offsets.push(0u32)
+    } else {
+        ba_core.ensure(
+            operand.mesh.face_offsets[0u64] == 0i32,
+            "invalid boolean operand face offsets",
+        )?
+        let last = operand.mesh.face_offsets[operand.mesh.face_offsets.len() - 1u64]
+        ba_core.ensure(
+            last >= 0i32 && last.to_u64() == operand.mesh.corner_verts.len(),
+            "invalid boolean operand face offsets",
+        )?
+        let previous = 0i32
+        let oi = 0u64
+        while oi < operand.mesh.face_offsets.len() {
+            let offset = operand.mesh.face_offsets[oi]
+            ba_core.ensure(offset >= previous, "invalid boolean operand face offsets")?
+            previous = offset
+            face_offsets.push(bm_u32_try(offset.to_u64(), "boolean operand topology too large")?)
+            oi += 1u64
+        }
+    }
+    let face_count = face_offsets.len() - 1u64
+    let corner_vertex = Vec.with_capacity<u32>(operand.mesh.corner_verts.len())
+    let ci = 0u64
+    while ci < operand.mesh.corner_verts.len() {
+        let vertex = operand.mesh.corner_verts[ci]
+        ba_core.ensure(vertex >= 0i32, "boolean operand vertex out of range")?
+        let vi = bm_u32_try(vertex.to_u64(), "boolean operand topology too large")?
+        ba_core.ensure(
+            vi.to_u64() < positions.len(),
+            "boolean operand vertex out of range",
+        )?
+        corner_vertex.push(vi)
+        ci += 1u64
+    }
+    ba_core.ensure(
+        face_offsets[face_offsets.len() - 1u64].to_u64() == corner_vertex.len(),
+        "invalid boolean operand face offsets",
+    )?
+    let corner_uv: Vec<[f32; 2]> = if operand.mesh.uvs.is_empty() {
+        Vec.new<[f32; 2]>()
+    } else {
+        ba_core.ensure(
+            operand.mesh.uvs.len() == corner_vertex.len(),
+            "invalid boolean operand UV domain",
+        )?
+        let ui = 0u64
+        while ui < operand.mesh.uvs.len() {
+            let uv = operand.mesh.uvs[ui]
+            ba_core.ensure(
+                std.f32.is_finite(uv[0u64]) && std.f32.is_finite(uv[1u64]),
+                "non-finite boolean operand UV",
+            )?
+            ui += 1u64
+        }
+        operand.mesh.uvs.clone()
+    }
+    let face_materials = Vec.with_capacity<u32>(face_count)
+    let fi = 0u64
+    while fi < face_count {
+        let raw: i32 = if fi < operand.mesh.material_indices.len() {
+            operand.mesh.material_indices[fi]
+        } else {
+            0i32
+        }
+        let mapped: u32 = if raw < 0i32 {
+            0u32
+        } else if raw.to_u64() < operand.material_remap.len() {
+            operand.material_remap[raw.to_u64()]
+        } else {
+            0u32
+        }
+        face_materials.push(mapped)
+        fi += 1u64
+    }
+    let face_smooth = Vec.with_capacity<u32>(face_count)
+    let si = 0u64
+    while si < face_count {
+        let sharp: bool = if si < operand.mesh.sharp_face.len() {
+            operand.mesh.sharp_face[si]
+        } else {
+            false
+        }
+        if !sharp {
+            face_smooth.push(1u32)
+        } else {
+            face_smooth.push(0u32)
+        }
+        si += 1u64
+    }
+    build_prepared(
+        move positions,
+        face_offsets,
+        move corner_vertex,
+        move corner_uv,
+        face_materials,
+        face_smooth,
+        operand.reflected,
+    )
+}
+
+priv fn build_solid(
+    mesh: PreparedMesh,
+    face_base: u32,
+    run_id: u32,
+) -> Result<Option<Solid>, ba_core.Error> {
+    if mesh.triangles.is_empty() {
+        return .Ok(.None)
+    }
+    let solid = mesh.to_mesh_gl(face_base, run_id)?
+    let valid: Result<(), ba_core.csg.Error> = try {
+        ba_core.csg.Mesh.validate(solid.mesh)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match valid {
+        .Ok(_) => {}
+        .Err(e) => return .Err(ba_core.err("boolean requires closed manifold geometry: ${std.text.show(e)}")),
+    }
+    ba_core.ensure(
+        solid.mesh.triangles.len() > 0u64,
+        "boolean input has no solid volume",
+    )?
+    let volume = ba_core.csg.Mesh.signed_volume(solid.mesh)
+    ba_core.ensure(
+        std.f64.is_finite(volume) && volume > 0.0f64,
+        "boolean requires closed outward-facing solids",
+    )?
+    .Ok(.Some(solid))
+}
+
+priv fn combine(a: Solid, b: Solid, op: ba_core.csg.BooleanOp) -> Result<Solid, ba_core.Error> {
+    match ba_core.csg.try_boolean_with_face_ids(
+        a.mesh,
+        a.face_ids,
+        b.mesh,
+        b.face_ids,
+        op,
+    ) {
+        .Ok(pair) => {
+            let (mesh, face_ids) = pair
+            .Ok(Solid { mesh: mesh, face_ids: face_ids })
+        }
+        .Err(e) => .Err(ba_core.err("boolean operation failed: ${std.text.show(e)}")),
+    }
+}
+
+pub fn merge_tris_for_face(
+    tris: [[u32; 3]],
+    quad: Option<Vec<u32>>,
+    positions: [[f32; 3]],
+    rank: (u32) -> (u64, u64, u64),
+    mut faces_out: Vec<Vec<u32>>,
+) {
+    if tris.len() <= 1u64 {
+        let ti = 0u64
+        while ti < tris.len() {
+            faces_out.push(tris[ti].to_vec())
+            ti += 1u64
+        }
+        return
+    }
+    let first_normal = math.DVec3.ZERO
+    let has_normal = false
+    let ti = 0u64
+    while ti < tris.len() {
+        let normal = bm_tri_normal(tris[ti], positions)
+        if normal.length_sq() > 0.0f64 {
+            first_normal = normal
+            has_normal = true
+            break
+        }
+        ti += 1u64
+    }
+    if !has_normal {
+        let tj = 0u64
+        while tj < tris.len() {
+            faces_out.push(tris[tj].to_vec())
+            tj += 1u64
+        }
+        return
+    }
+    if tris.len() == 2u64 {
+        let n0 = bm_tri_normal(tris[0u64], positions)
+        let n1 = bm_tri_normal(tris[1u64], positions)
+        if n0.dot(n1) > 0.0f64 {
+            if quad is .Some(q) {
+                if q.len() == 4u64 {
+                    let a = tris[0u64]
+                    let b = tris[1u64]
+                    let i = 0u64
+                    while i < 3u64 {
+                        let j = 0u64
+                        while j < 3u64 {
+                            if a[(i + 1u64) % 3u64] == b[j] && a[i] == b[(j + 1u64) % 3u64] {
+                                let face = [
+                                    a[(i + 1u64) % 3u64],
+                                    a[(i + 2u64) % 3u64],
+                                    a[i],
+                                    b[(j + 2u64) % 3u64],
+                                ]
+                                let shift = 0u64
+                                while shift < 4u64 {
+                                    let all = true
+                                    let k = 0u64
+                                    while k < 4u64 {
+                                        if face[(k + shift) % 4u64] != q[k] {
+                                            all = false
+                                            break
+                                        }
+                                        k += 1u64
+                                    }
+                                    if all {
+                                        faces_out.push(q.clone())
+                                        return
+                                    }
+                                    shift += 1u64
+                                }
+                            }
+                            j += 1u64
+                        }
+                        i += 1u64
+                    }
+                }
+            }
+        }
+    }
+    let merged = Vec.filled<bool>(tris.len(), false)
+    let norms = [first_normal, first_normal.neg()]
+    for norm in norms {
+        let faces = Vec.new<MergeFace>()
+        let edges = Vec.new<MergeEdge>()
+        let edge_map = Map.new<ba_core.U32Pair, u64>()
+        let t = 0u64
+        while t < tris.len() {
+            let tri = tris[t]
+            if norm.dot(bm_tri_normal(tri, positions)) <= 0.0f64 {
+                t += 1u64
+                continue
+            }
+            merged[t] = true
+            let f = faces.len()
+            let face_edges = Vec.with_capacity<u64>(3u64)
+            let ei = 0u64
+            while ei < 3u64 {
+                let va = tri[ei]
+                let vb = tri[(ei + 1u64) % 3u64]
+                let v1: u32 = 0u32
+                let v2: u32 = 0u32
+                if bm_rank_less(rank(va), rank(vb)) {
+                    v1 = va
+                    v2 = vb
+                } else {
+                    v1 = vb
+                    v2 = va
+                }
+                let key = ba_core.U32Pair { a: v1, b: v2 }
+                let index: u64 = 0u64
+                if edge_map.lookup(key) is .Some(idx) {
+                    index = idx
+                } else {
+                    let dist = bm_dvec3(positions[v2.to_u64()]).sub(bm_dvec3(positions[v1.to_u64()])).length_sq()
+                    edges.push(MergeEdge {
+                        len_squared: dist
+                        v1: v1
+                        left: std.u64.MAX
+                        right: std.u64.MAX
+                        dissolvable: true
+                    })
+                    index = edges.len() - 1u64
+                    edge_map.insert(key, index)
+                }
+                if edges[index].v1 == va {
+                    if edges[index].left != std.u64.MAX {
+                        edges[index].dissolvable = false
+                    } else {
+                        edges[index].left = f
+                    }
+                } else {
+                    if edges[index].right != std.u64.MAX {
+                        edges[index].dissolvable = false
+                    } else {
+                        edges[index].right = f
+                    }
+                }
+                face_edges.push(index)
+                ei += 1u64
+            }
+            let verts = Vec.with_capacity<u32>(3u64)
+            verts.push(tri[0u64])
+            verts.push(tri[1u64])
+            verts.push(tri[2u64])
+            faces.push(MergeFace { verts: verts, edges: face_edges, dead: false })
+            t += 1u64
+        }
+        let order = Vec.new<u64>()
+        let e = 0u64
+        while e < edges.len() {
+            if edges[e].dissolvable && edges[e].left != std.u64.MAX && edges[e].right != std.u64.MAX {
+                order.push(e)
+            }
+            e += 1u64
+        }
+        order.sort_by { a, b => bm_total_cmp(edges[b].len_squared, edges[a].len_squared) }
+        for me in order {
+            let left = edges[me].left
+            let right = edges[me].right
+            if left == std.u64.MAX || right == std.u64.MAX {
+                continue
+            }
+            let a_start = 0u64
+            let b_start = 0u64
+            let ak = 0u64
+            while ak < faces[left].edges.len() {
+                if faces[left].edges[ak] == me {
+                    a_start = ak
+                    break
+                }
+                ak += 1u64
+            }
+            let bk = 0u64
+            while bk < faces[right].edges.len() {
+                if faces[right].edges[bk] == me {
+                    b_start = bk
+                    break
+                }
+                bk += 1u64
+            }
+            let alen = faces[left].verts.len()
+            let blen = faces[right].verts.len()
+            let shared_again = false
+            let k = 1u64
+            while k < alen {
+                let edge_index = faces[left].edges[(a_start + k) % alen]
+                if edges[edge_index].right == right {
+                    shared_again = true
+                    break
+                }
+                k += 1u64
+            }
+            let end_a = faces[left].verts[a_start]
+            let end_b = faces[left].verts[(a_start + 1u64) % alen]
+            let touching = false
+            let vi = 0u64
+            while vi < faces[left].verts.len() {
+                let v = faces[left].verts[vi]
+                if v != end_a && v != end_b && faces[right].verts.contains(v) {
+                    touching = true
+                    break
+                }
+                vi += 1u64
+            }
+            if shared_again || touching {
+                continue
+            }
+            let verts = faces[left].verts.slice(0u64, a_start)
+            let face_edges = faces[left].edges.slice(0u64, a_start)
+            let rk = 1u64
+            while rk < blen {
+                let bi = (b_start + rk) % blen
+                let v = faces[right].verts[bi]
+                let edge_index = faces[right].edges[bi]
+                verts.push(v)
+                face_edges.push(edge_index)
+                if edges[edge_index].v1 == v {
+                    edges[edge_index].left = left
+                } else {
+                    edges[edge_index].right = left
+                }
+                rk += 1u64
+            }
+            let sk = a_start + 1u64
+            while sk < alen {
+                verts.push(faces[left].verts[sk])
+                face_edges.push(faces[left].edges[sk])
+                sk += 1u64
+            }
+            faces[right].dead = true
+            faces[left].verts = verts
+            faces[left].edges = face_edges
+            edges[me].left = std.u64.MAX
+            edges[me].right = std.u64.MAX
+        }
+        let fi = 0u64
+        while fi < faces.len() {
+            if !faces[fi].dead {
+                faces_out.push(faces[fi].verts.clone())
+            }
+            fi += 1u64
+        }
+    }
+    let left_over = 0u64
+    while left_over < tris.len() {
+        if !merged[left_over] {
+            faces_out.push(tris[left_over].to_vec())
+        }
+        left_over += 1u64
+    }
+}
+
+priv fn bm_tri_normal(tri: [u32; 3], positions: [[f32; 3]]) -> math.DVec3 {
+    let a = bm_dvec3(positions[tri[0u64].to_u64()])
+    let b = bm_dvec3(positions[tri[1u64].to_u64()])
+    let c = bm_dvec3(positions[tri[2u64].to_u64()])
+    return b.sub(a).cross(c.sub(a))
+}
+
+priv fn resolve_source(
+    face_id: u64,
+    base: PreparedMesh,
+    ops: [PreparedMesh],
+    op_bases: [u32],
+) -> Result<(u64, u64), ba_core.Error> {
+    if face_id < base.faces.len() {
+        return .Ok((0u64, face_id))
+    }
+    let oi = 0u64
+    while oi < ops.len() {
+        let start = op_bases[oi].to_u64()
+        let end = bm_add_u64(start, ops[oi].faces.len(), "boolean face range overflow")?
+        if face_id >= start && face_id < end {
+            return .Ok((oi + 1u64, face_id - start))
+        }
+        oi += 1u64
+    }
+    .Err(ba_core.err("boolean result face provenance out of range"))
+}
+
+priv fn empty_cage(engine: ba_core.geonodes.Engine) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    let no_v4 = Vec.new<math.Vec4>()
+    let no_v2 = Vec.new<math.Vec2>()
+    let no_u32_a = Vec.new<u32>()
+    let no_u32_b = Vec.new<u32>()
+    let positions = ba_core.geonodes.Engine.upload(engine, no_v4)?
+    let uvs = ba_core.geonodes.Engine.upload(engine, no_v2)?
+    let topology = ba_core.geonodes.Topology.default()
+    let materials = ba_core.geonodes.Engine.upload(engine, no_u32_a)?
+    let smooth = ba_core.geonodes.Engine.upload(engine, no_u32_b)?
+    ba_core.geonodes.Mesh.from_parts(engine, positions, uvs, topology, materials, smooth)
+}
+
+pub fn apply(
+    engine: ba_core.geonodes.Engine,
+    cage: ba_core.geonodes.Mesh,
+    mut uv: Vec<[f32; 2]>,
+    operand: Operand,
+    mut remaining: u64,
+) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    ba_core.geonodes.Mesh.validate(cage)?
+    ba_core.ensure(
+        uv.is_empty() || uv.len() == cage.topology.indices.len(),
+        "invalid UV domain",
+    )?
+    let base_vertices = cage.vertex_count()
+    let base_corners = cage.topology.indices.len()
+    let operand_vertices = 0u64
+    let operand_corners = 0u64
+    let mi = 0u64
+    while mi < operand.meshes.len() {
+        operand_vertices = std.u64.saturating_add(operand_vertices, operand.meshes[mi].mesh.positions.len())
+        operand_corners = std.u64.saturating_add(operand_corners, operand.meshes[mi].mesh.corner_verts.len())
+        mi += 1u64
+    }
+    let input_work = std.u64.saturating_add(
+        std.u64.saturating_add(
+            std.u64.saturating_add(base_vertices, base_corners),
+            operand_vertices,
+        ),
+        operand_corners,
+    )
+    ba_core.blend_bridge.eval.charge(mut remaining, input_work)?
+
+    let base = prepare_target(cage, uv)?
+    let prepared_ops = Vec.with_capacity<PreparedMesh>(operand.meshes.len())
+    let oi = 0u64
+    while oi < operand.meshes.len() {
+        prepared_ops.push(prepare_operand(operand.meshes[oi])?)
+        oi += 1u64
+    }
+
+    let next_face = bm_u32_try(base.faces.len(), "too many boolean faces")?
+    ba_core.ensure(next_face <= std.i32.MAX.to_u32(), "too many boolean faces")?
+    let op_bases = Vec.with_capacity<u32>(prepared_ops.len())
+    let pi = 0u64
+    while pi < prepared_ops.len() {
+        let faces = bm_u32_try(prepared_ops[pi].faces.len(), "too many boolean faces")?
+        let end = bm_add_u32(next_face, faces, "too many boolean faces")?
+        ba_core.ensure(end <= std.i32.MAX.to_u32(), "too many boolean faces")?
+        op_bases.push(next_face)
+        next_face = end
+        pi += 1u64
+    }
+
+    let base_solid = build_solid(base, 0u32, 0u32)?
+    let op_solids = Vec.with_capacity<Option<Solid>>(prepared_ops.len())
+    let osi = 0u64
+    while osi < prepared_ops.len() {
+        let run_id = bm_u32_try(osi + 1u64, "too many boolean operands")?
+        op_solids.push(build_solid(prepared_ops[osi], op_bases[osi], run_id)?)
+        osi += 1u64
+    }
+
+    let result: Option<Solid> = .None
+    if operand.operation is Operation.Union {
+        let accumulated = base_solid
+        for solid_opt in op_solids {
+            let .Some(solid) = solid_opt else {
+                continue
+            }
+            match accumulated {
+                .Some(current) => accumulated = .Some(combine(current, solid, ba_core.csg.BooleanOp.Union)?),
+                .None => accumulated = .Some(solid.clone()),
+            }
+        }
+        result = accumulated
+    } else if operand.operation is Operation.Difference {
+        let accumulated = base_solid
+        for solid_opt in op_solids {
+            let .Some(solid) = solid_opt else {
+                continue
+            }
+            match accumulated {
+                .Some(current) => accumulated = .Some(combine(current, solid, ba_core.csg.BooleanOp.Difference)?),
+                .None => break,
+            }
+        }
+        result = accumulated
+    } else {
+        if operand.meshes.is_empty() {
+            result = base_solid
+        } else {
+            let accumulated = base_solid
+            for solid_opt in op_solids {
+                let next: Option<Solid> = match solid_opt {
+                    .Some(cutter) => match accumulated {
+                        .Some(current) => .Some(combine(current, cutter, ba_core.csg.BooleanOp.Intersection)?),
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                accumulated = next
+                if accumulated is .None {
+                    break
+                }
+            }
+            result = accumulated
+        }
+    }
+
+    let output_mesh: ba_core.csg.Mesh = ba_core.csg.Mesh.new()
+    let output_face_ids: Vec<u64> = Vec.new<u64>()
+    match result {
+        .Some(solid) => {
+            let valid: Result<(), ba_core.csg.Error> = try {
+                ba_core.csg.Mesh.validate(solid.mesh)?
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+            match valid {
+                .Ok(_) => {}
+                .Err(e) => return .Err(ba_core.err("boolean result invalid: ${std.text.show(e)}")),
+            }
+            output_mesh = solid.mesh
+            output_face_ids = solid.face_ids
+        }
+        .None => {
+            output_mesh = ba_core.csg.Mesh.new()
+            output_face_ids = Vec.new<u64>()
+        }
+    }
+    let output_vertices = output_mesh.positions.len()
+    let output_tris = output_mesh.triangles.len()
+    ba_core.ensure(
+        output_face_ids.len() == output_tris,
+        "unexpected boolean result mesh layout",
+    )?
+    let output_corners = bm_mul_u64(output_tris, 3u64, "boolean result too large")?
+    ba_core.blend_bridge.eval.charge(
+        mut remaining,
+        std.u64.saturating_add(output_vertices, output_corners),
+    )?
+
+    if output_tris == 0u64 {
+        uv.clear()
+        return empty_cage(engine)
+    }
+    ba_core.ensure(
+        output_vertices <= std.u32.MAX.to_u64(),
+        "boolean result too large",
+    )?
+    let raw_positions = ba_core.csg.Mesh.to_f32_positions(output_mesh)
+    let rpi = 0u64
+    while rpi < raw_positions.len() {
+        let p = raw_positions[rpi]
+        ba_core.ensure(
+            std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64]),
+            "non-finite boolean result position",
+        )?
+        rpi += 1u64
+    }
+    // Blender's exact MeshArr solver dissolves new vertices that became
+    // valence-two collinear points when triangles from one input face were
+    // merged back into a polygon. Boolean output is triangles, so rebuild each
+    // source face's pieces and remove the same redundant points.
+    let original_positions = Map.new<ba_core.U32Triple, ba_core.U64Pair>()
+    let bvi = 0u64
+    while bvi < base.positions.len() {
+        let key = bm_position_key(base.positions[bvi])
+        if original_positions.lookup(key) is .None {
+            original_positions.insert(key, ba_core.U64Pair { a: bvi, b: 0u64 })
+        }
+        bvi += 1u64
+    }
+    let pmi = 0u64
+    while pmi < prepared_ops.len() {
+        let pvi = 0u64
+        while pvi < prepared_ops[pmi].positions.len() {
+            let key = bm_position_key(prepared_ops[pmi].positions[pvi])
+            if original_positions.lookup(key) is .None {
+                original_positions.insert(key, ba_core.U64Pair { a: pvi, b: pmi + 1u64 })
+            }
+            pvi += 1u64
+        }
+        pmi += 1u64
+    }
+    let trii = 0u64
+    while trii < output_tris {
+        let tri = output_mesh.triangles[trii]
+        ba_core.ensure(
+            tri[0u64].to_u64() < output_vertices
+                && tri[1u64].to_u64() < output_vertices
+                && tri[2u64].to_u64() < output_vertices,
+            "boolean result vertex out of range",
+        )?
+        trii += 1u64
+    }
+    let group_pairs = Vec.with_capacity<(u64, u64)>(output_face_ids.len())
+    let gti = 0u64
+    while gti < output_face_ids.len() {
+        ba_core.ensure(
+            gti < output_tris,
+            "boolean result face provenance mismatch",
+        )?
+        group_pairs.push((output_face_ids[gti], gti))
+        gti += 1u64
+    }
+    group_pairs.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+    let polygons = Vec.new<(Vec<u32>, u64)>()
+    let by_position = Map.new<ba_core.U32Triple, Option<u32>>()
+    let bpi = 0u64
+    while bpi < raw_positions.len() {
+        let key = bm_position_key(raw_positions[bpi])
+        if by_position.lookup(key) is .Some(_) {
+            by_position.insert(key, Option.None)
+        } else {
+            by_position.insert(key, .Some(bpi.to_u32()))
+        }
+        bpi += 1u64
+    }
+    let merged = Vec.new<Vec<u32>>()
+    let gi = 0u64
+    while gi < group_pairs.len() {
+        let face_id = group_pairs[gi].0
+        let group_end = gi
+        while group_end < group_pairs.len() && group_pairs[group_end].0 == face_id {
+            group_end += 1u64
+        }
+        let relative = resolve_source(face_id, base, prepared_ops, op_bases)?
+        let source_index = relative.0
+        let source_face = relative.1
+        let info = bm_source_face(base, prepared_ops, source_index, source_face)
+        let list = Vec.with_capacity<[u32; 3]>(group_end - gi)
+        let lk = gi
+        while lk < group_end {
+            let t = group_pairs[lk].1
+            list.push(output_mesh.triangles[t])
+            lk += 1u64
+        }
+        // A difference keeps the cutters' faces reversed.
+        let flipped = operand.operation is Operation.Difference && source_index != 0u64
+        let corners = Vec.with_capacity<u32>(info.corner_count.to_u64())
+        let corners_ok = true
+        let cc = info.corner_start.to_u64()
+        let c_end = info.corner_start.to_u64() + info.corner_count.to_u64()
+        while cc < c_end {
+            let cv = bm_source_corner_vertex(base, prepared_ops, source_index, cc)
+            let p = bm_source_position(base, prepared_ops, source_index, cv.to_u64())
+            let key = bm_position_key(p)
+            match by_position.lookup(key) {
+                .Some(mapped) => match mapped {
+                    .Some(v) => corners.push(v),
+                    .None => {
+                        corners_ok = false
+                        break
+                    }
+                },
+                .None => {
+                    corners_ok = false
+                    break
+                }
+            }
+            cc += 1u64
+        }
+        let quad_opt: Option<Vec<u32>> = .None
+        // An untouched face still has the triangles the solver was given,
+        // in their order and with their first corners.
+        if !bm_source_reflected(base, prepared_ops, source_index) && corners_ok {
+            if info.tri_count.to_u64() == list.len() {
+                let own = Vec.with_capacity<[u32; 3]>(info.tri_count.to_u64())
+                let tk = 0u64
+                let tri_start = info.tri_start.to_u64()
+                while tk < info.tri_count.to_u64() {
+                    let tri = bm_source_tri(base, prepared_ops, source_index, tri_start + tk)
+                    let a = corners[(tri.corners[0u64] - info.corner_start).to_u64()]
+                    let b = corners[(tri.corners[1u64] - info.corner_start).to_u64()]
+                    let c = corners[(tri.corners[2u64] - info.corner_start).to_u64()]
+                    if flipped {
+                        own.push([a, c, b])
+                    } else {
+                        own.push([a, b, c])
+                    }
+                    tk += 1u64
+                }
+                let produced = Set.new<ba_core.U32Triple>()
+                let pk = 0u64
+                while pk < list.len() {
+                    let tri = list[pk]
+                    produced.insert(bm_sorted_triple(tri))
+                    pk += 1u64
+                }
+                let all_contained = true
+                let ok = 0u64
+                while ok < own.len() {
+                    let tri = own[ok]
+                    let key = bm_sorted_triple(tri)
+                    if !produced.contains(key) {
+                        all_contained = false
+                        break
+                    }
+                    ok += 1u64
+                }
+                if all_contained {
+                    list = own
+                    if !flipped {
+                        quad_opt = .Some(corners.clone())
+                    }
+                }
+            }
+        }
+        merged.clear()
+        merge_tris_for_face(
+            list,
+            quad_opt,
+            raw_positions,
+            { v =>
+                let key = bm_position_key(raw_positions[v.to_u64()])
+                match original_positions.lookup(key) {
+                    .Some(pair) => (0u64, pair.b, pair.a),
+                    .None => (1u64, 0u64, v.to_u64()),
+                }
+            },
+            mut merged,
+        )
+        let mj = 0u64
+        while mj < merged.len() {
+            polygons.push((merged[mj].clone(), face_id))
+            mj += 1u64
+        }
+        gi = group_end
+    }
+    let dissolve = Vec.filled<bool>(output_vertices, false)
+    let dv = 0u64
+    while dv < output_vertices {
+        dissolve[dv] = original_positions.lookup(bm_position_key(raw_positions[dv])) is .None
+        dv += 1u64
+    }
+    let none_pair: Option<(u32, u32)> = .None
+    let neighbors = Vec.filled<Option<(u32, u32)>>(output_vertices, none_pair)
+    let pidx = 0u64
+    while pidx < polygons.len() {
+        let len = polygons[pidx].0.len()
+        let i = 0u64
+        while i < len {
+            let v = polygons[pidx].0[i]
+            let vi = v.to_u64()
+            if dissolve[vi] {
+                let prev = polygons[pidx].0[(i + len - 1u64) % len]
+                let next = polygons[pidx].0[(i + 1u64) % len]
+                match neighbors[vi] {
+                    .None => neighbors[vi] = .Some((prev, next)),
+                    .Some(pair) => {
+                        let p = pair.0
+                        let q = pair.1
+                        if !((prev == p && next == q) || (prev == q && next == p)) {
+                            dissolve[vi] = false
+                        }
+                    }
+                }
+            }
+            i += 1u64
+        }
+        pidx += 1u64
+    }
+    let v = 0u64
+    while v < output_vertices {
+        if dissolve[v] {
+            let neighbor_opt = neighbors[v]
+            if neighbor_opt is .None {
+                dissolve[v] = false
+                v += 1u64
+                continue
+            }
+            let .Some(pair) = neighbor_opt else {
+                dissolve[v] = false
+                v += 1u64
+                continue
+            }
+            let prev = pair.0
+            let next = pair.1
+            let pa = raw_positions[prev.to_u64()]
+            let pb = raw_positions[v]
+            let pc = raw_positions[next.to_u64()]
+            let a = [pa[0u64].to_f64(), pa[1u64].to_f64(), pa[2u64].to_f64()]
+            let b = [pb[0u64].to_f64(), pb[1u64].to_f64(), pb[2u64].to_f64()]
+            let c = [pc[0u64].to_f64(), pc[1u64].to_f64(), pc[2u64].to_f64()]
+            let v1 = [b[0u64] - a[0u64], b[1u64] - a[1u64], b[2u64] - a[2u64]]
+            let v2 = [c[0u64] - b[0u64], c[1u64] - b[1u64], c[2u64] - b[2u64]]
+            let l1 = std.f64.sqrt(v1[0u64] * v1[0u64] + v1[1u64] * v1[1u64] + v1[2u64] * v1[2u64])
+            let l2 = std.f64.sqrt(v2[0u64] * v2[0u64] + v2[1u64] * v2[1u64] + v2[2u64] * v2[2u64])
+            if l1 == 0.0f64 || l2 == 0.0f64 {
+                dissolve[v] = false
+                v += 1u64
+                continue
+            }
+            let cos = std.f64.clamp(
+                (v1[0u64] * v2[0u64] + v1[1u64] * v2[1u64] + v1[2u64] * v2[2u64]) / (l1 * l2),
+                -1.0f64,
+                1.0f64,
+            )
+            if std.f64.abs(cos - 1.0f64) >= 1.0e-4f64 {
+                dissolve[v] = false
+            }
+        }
+        v += 1u64
+    }
+    let cp = 0u64
+    while cp < polygons.len() {
+        let kept = Vec.with_capacity<u32>(polygons[cp].0.len())
+        let pk = 0u64
+        while pk < polygons[cp].0.len() {
+            let v = polygons[cp].0[pk]
+            if !dissolve[v.to_u64()] {
+                kept.push(v)
+            }
+            pk += 1u64
+        }
+        polygons[cp].0 = kept
+        cp += 1u64
+    }
+    let kept_polys = Vec.with_capacity<(Vec<u32>, u64)>(polygons.len())
+    for poly_entry in polygons {
+        if poly_entry.0.len() >= 3u64 {
+            kept_polys.push(poly_entry.clone())
+        }
+    }
+    let polygons: Vec<(Vec<u32>, u64)> = kept_polys
+    let used = Vec.filled<bool>(output_vertices, false)
+    let up = 0u64
+    while up < polygons.len() {
+        let pk = 0u64
+        while pk < polygons[up].0.len() {
+            used[polygons[up].0[pk].to_u64()] = true
+            pk += 1u64
+        }
+        up += 1u64
+    }
+    let originals = Vec.new<(u32, u64, u64)>()
+    let created = Vec.new<u32>()
+    let old = 0u64
+    while old < output_vertices {
+        if used[old] {
+            match original_positions.lookup(bm_position_key(raw_positions[old])) {
+                .Some(pair) => originals.push((old.to_u32(), pair.a, pair.b)),
+                .None => created.push(old.to_u32()),
+            }
+        }
+        old += 1u64
+    }
+    originals.sort_by { a, b => a.1.cmp(b.1).then(b.2.cmp(a.2)).then(a.0.cmp(b.0)) }
+    created.sort_by { a, b =>
+        let pa = raw_positions[a.to_u64()]
+        let pb = raw_positions[b.to_u64()]
+        bm_total_cmp(pa[0u64].to_f64(), pb[0u64].to_f64())
+            .then(bm_total_cmp(pa[1u64].to_f64(), pb[1u64].to_f64()))
+            .then(bm_total_cmp(pa[2u64].to_f64(), pb[2u64].to_f64()))
+    }
+    let order = Vec.with_capacity<u32>(originals.len() + created.len())
+    for entry in originals {
+        order.push(entry.0)
+    }
+    for item in created {
+        order.push(item)
+    }
+    let old_to_new = Vec.filled<u32>(output_vertices, std.u32.MAX)
+    let out_positions = Vec.with_capacity<math.Vec4>(order.len())
+    let new_index = 0u64
+    while new_index < order.len() {
+        let old_index = order[new_index]
+        old_to_new[old_index.to_u64()] = new_index.to_u32()
+        let p = raw_positions[old_index.to_u64()]
+        out_positions.push(math.Vec4.new(p[0u64], p[1u64], p[2u64], 1.0f32))
+        new_index += 1u64
+    }
+    let rp = 0u64
+    while rp < polygons.len() {
+        let pk = 0u64
+        while pk < polygons[rp].0.len() {
+            let mapped = old_to_new[polygons[rp].0[pk].to_u64()]
+            ba_core.ensure(mapped != std.u32.MAX, "boolean compacted vertex missing")?
+            polygons[rp].0[pk] = mapped
+            pk += 1u64
+        }
+        rp += 1u64
+    }
+    let output_has_uv = !base.corner_uv.is_empty()
+    let oi = 0u64
+    while oi < prepared_ops.len() {
+        if !prepared_ops[oi].corner_uv.is_empty() {
+            output_has_uv = true
+            break
+        }
+        oi += 1u64
+    }
+    let corners_total = 0u64
+    if output_has_uv {
+        let cpi = 0u64
+        while cpi < polygons.len() {
+            corners_total = std.u64.saturating_add(corners_total, polygons[cpi].0.len())
+            cpi += 1u64
+        }
+    }
+    let out_uv = Vec.with_capacity<[f32; 2]>(corners_total)
+    let topology = ba_core.geonodes.Topology.default()
+    let materials = Vec.with_capacity<u32>(polygons.len())
+    let smooth = Vec.with_capacity<u32>(polygons.len())
+    let pi = 0u64
+    while pi < polygons.len() {
+        let face_id = polygons[pi].1
+        let relative = resolve_source(face_id, base, prepared_ops, op_bases)?
+        let source_index = relative.0
+        let source_face = relative.1
+        let face = bm_source_face(base, prepared_ops, source_index, source_face)
+        topology.push(polygons[pi].0.view_of())
+        materials.push(face.material)
+        smooth.push(face.smooth)
+        if output_has_uv {
+            let pk = 0u64
+            while pk < polygons[pi].0.len() {
+                let index = polygons[pi].0[pk]
+                let out_p = out_positions[index.to_u64()].truncate()
+                let position = [out_p.x, out_p.y, out_p.z]
+                let value = bm_source_uv_at(base, prepared_ops, source_index, source_face, position)?
+                ba_core.ensure(
+                    std.f32.is_finite(value[0u64]) && std.f32.is_finite(value[1u64]),
+                    "invalid boolean result UV",
+                )?
+                out_uv.push(value)
+                pk += 1u64
+            }
+        }
+        pi += 1u64
+    }
+    let positions_buf = ba_core.geonodes.Engine.upload(engine, out_positions)?
+    let empty_uv = Vec.new<math.Vec2>()
+    let uvs_buf = ba_core.geonodes.Engine.upload(engine, empty_uv)?
+    let materials_buf = ba_core.geonodes.Engine.upload(engine, materials)?
+    let smooth_buf = ba_core.geonodes.Engine.upload(engine, smooth)?
+    let result_cage = ba_core.geonodes.Mesh.from_parts(
+        engine,
+        positions_buf,
+        uvs_buf,
+        topology,
+        materials_buf,
+        smooth_buf,
+    )?
+    ba_core.geonodes.Mesh.validate(result_cage)?
+    uv.clear()
+    for item in out_uv {
+        uv.push(item)
+    }
+    .Ok(result_cage)
+}

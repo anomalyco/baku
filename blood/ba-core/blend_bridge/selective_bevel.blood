@@ -1,0 +1,1389 @@
+/// Selective edge bevel for authored manifold cages.
+///
+/// Only edges whose adjacent face normals exceed Blender's angle limit are
+/// beveled. Face boundaries are offset by the requested width, selected
+/// edges receive circular profile strips, and the remaining vertex holes are
+/// capped. Anything outside this closed-manifold edge-mode domain is rejected
+/// before producing a partial mesh.
+namespace ba_core.blend_bridge.selective_bevel
+
+priv const CLAMP_MARGIN: f32 = 1.0e-5f32
+
+@derive(Copy)
+priv struct EdgeOcc {
+    face: u64
+    corner: u64
+    from: u32
+    to: u32
+}
+
+priv struct Edge {
+    a: u32
+    b: u32
+    occ: [Option<EdgeOcc>; 2]
+    selected: bool
+}
+
+priv fn Edge.other(e: Edge, v: u32) -> u32 {
+    if e.a == v {
+        return e.b
+    }
+    e.a
+}
+
+@derive(Copy)
+priv struct QPoint {
+    id: u32
+    t: f32
+}
+
+@derive(Copy)
+priv struct Motion {
+    p: math.Vec3
+    d: math.Vec3
+}
+
+@derive(Copy)
+priv struct CapEdge {
+    to: u32
+    material: u32
+    smooth: u32
+}
+
+priv struct OutFace {
+    verts: Vec<u32>
+    uvs: Vec<[f32; 2]>
+    material: u32
+    smooth: u32
+}
+
+priv fn face_normal(pos: [math.Vec3], face: [u32]) -> Result<math.Vec3, ba_core.Error> {
+    let n: math.DVec3 = math.DVec3.ZERO
+    let prev: math.DVec3 = math.DVec3.from_f32(pos[face[face.len() - 1u64].to_u64()])
+    for v in face {
+        let cur: math.DVec3 = math.DVec3.from_f32(pos[v.to_u64()])
+        n.x = n.x + (prev.y - cur.y) * (prev.z + cur.z)
+        n.y = n.y + (prev.z - cur.z) * (prev.x + cur.x)
+        n.z = n.z + (prev.x - cur.x) * (prev.y + cur.y)
+        prev = cur
+    }
+    let n3: math.Vec3 = n.normalize_or_zero().to_f32()
+    ba_core.ensure(
+        n3.is_finite() && n3.length_sq() > 0.5f32,
+        "degenerate bevel face"
+    )?
+    .Ok(n3)
+}
+
+/// Intersect the inward-offset lines of the two face edges at one corner.
+priv fn corner_point(
+    pos: [math.Vec3],
+    face: [u32],
+    k: u64,
+    normal: math.Vec3,
+    off_in: f32,
+    off_out: f32,
+) -> Result<math.Vec3, ba_core.Error> {
+    let n = face.len()
+    let prev = pos[face[(k + n - 1u64) % n].to_u64()]
+    let cur = pos[face[k].to_u64()]
+    let next = pos[face[(k + 1u64) % n].to_u64()]
+    let d_in = cur.sub(prev).normalize_or_zero()
+    let d_out = next.sub(cur).normalize_or_zero()
+    ba_core.ensure(
+        d_in.length_sq() > 0.5f32 && d_out.length_sq() > 0.5f32,
+        "degenerate bevel edge"
+    )?
+    if off_in == 0.0f32 && off_out == 0.0f32 {
+        return .Ok(cur)
+    }
+    let n_in = normal.cross(d_in).normalize_or_zero()
+    let n_out = normal.cross(d_out).normalize_or_zero()
+    ba_core.ensure(
+        n_in.length_sq() > 0.5f32 && n_out.length_sq() > 0.5f32,
+        "degenerate bevel face normal"
+    )?
+    let a = cur.add(n_in.scale(off_in))
+    let b = cur.add(n_out.scale(off_out))
+    let denom = d_in.cross(d_out).dot(normal)
+    let out = if std.f32.abs(denom) > 1.0e-6f32 {
+        let t = b.sub(a).cross(d_out).dot(normal) / denom
+        a.add(d_in.scale(t))
+    } else if n_in.dot(n_out) > 0.0f32 {
+        // Straight collinear edges share one offset line; do not double the
+        // width on a duplicated normal.
+        cur.add(n_in.scale(std.f32.max(off_in, off_out)))
+    } else {
+        cur.add(n_in.scale(off_in)).add(n_out.scale(off_out))
+    }
+    ba_core.ensure(out.is_finite(), "non-finite bevel offset")?
+    .Ok(out)
+}
+
+priv fn project_to_edge_line(
+    a: math.Vec3,
+    b: math.Vec3,
+    p0: math.Vec3,
+    p1: math.Vec3,
+) -> math.Vec3 {
+    let d1 = b.sub(a)
+    let d2 = p1.sub(p0)
+    let w0 = a.sub(p0)
+    let aa = d1.dot(d1)
+    if aa <= 1.0e-16f32 {
+        return a
+    }
+    let bb = d1.dot(d2)
+    let cc = d2.dot(d2)
+    let dd = d1.dot(w0)
+    let ee = d2.dot(w0)
+    let denom = aa * cc - bb * bb
+    let t = if cc > 1.0e-16f32 && std.f32.abs(denom) > 1.0e-12f32 {
+        (bb * ee - cc * dd) / denom
+    } else {
+        let mid = p0.add(p1).scale(0.5f32)
+        mid.sub(a).dot(d1) / aa
+    }
+    a.add(d1.scale(t))
+}
+
+priv fn lerp_uv(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+// A corner travels linearly with width. Its signed projected area is
+// quadratic. Limit at the *first* positive root, since a face can invert
+// and invert again before the requested width.
+priv fn turn_limit(triple: [Motion; 3], normal: math.Vec3) -> f32 {
+    let p = math.DVec3.from_f32(triple[0].p)
+    let dp = math.DVec3.from_f32(triple[0].d)
+    let q = math.DVec3.from_f32(triple[1].p)
+    let dq = math.DVec3.from_f32(triple[1].d)
+    let r = math.DVec3.from_f32(triple[2].p)
+    let dr = math.DVec3.from_f32(triple[2].d)
+    let u = q.sub(p)
+    let v = r.sub(q)
+    let du = dq.sub(dp)
+    let dv = dr.sub(dq)
+    let n = math.DVec3.from_f32(normal)
+    let a = du.cross(dv).dot(n)
+    let b = du.cross(v).add(u.cross(dv)).dot(n)
+    let c = u.cross(v).dot(n)
+    let disc = b * b - 4.0f64 * a * c
+    if disc < 0.0f64 {
+        return std.f32.INFINITY
+    }
+    // Stable quadratic roots; zero denominators yield a non-finite
+    // candidate and the other expression handles a linear polynomial.
+    let h = -0.5f64 * (b + std.f64.copysign(std.f64.sqrt(disc), b))
+    let w1 = h / a
+    let w2 = c / h
+    let best = std.f64.INFINITY
+    if w1 > 0.0f64 && std.f64.is_finite(w1) {
+        best = std.f64.min(best, w1)
+    }
+    if w2 > 0.0f64 && std.f64.is_finite(w2) {
+        best = std.f64.min(best, w2)
+    }
+    best.to_f32()
+}
+
+priv fn total_cmp_f32(a: f32, b: f32) -> Ordering {
+    let ab = std.f32.to_bits(a)
+    let bb = std.f32.to_bits(b)
+    let amask: u32 = if ab >= 2147483648u32 { 2147483647u32 } else { 0u32 }
+    let bmask: u32 = if bb >= 2147483648u32 { 2147483647u32 } else { 0u32 }
+    let ax = (ab ^ amask).to_i32()
+    let bx = (bb ^ bmask).to_i32()
+    if ax < bx {
+        return Ordering.Less
+    }
+    if ax > bx {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+priv fn se_pick_better(best_match: bool, best_dot: f32, cand_match: bool, cand_dot: f32) -> bool {
+    if best_match != cand_match {
+        return cand_match
+    }
+    let ord = total_cmp_f32(best_dot, cand_dot)
+    if ord is Ordering.Greater {
+        return false
+    }
+    true
+}
+
+priv fn need_edge_occ(o: Option<EdgeOcc>, msg: str) -> Result<EdgeOcc, ba_core.Error> {
+    match o {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_core.err(msg))
+    }
+}
+
+priv fn need_uvc(o: Option<(u32, [f32; 2])>, msg: str) -> Result<(u32, [f32; 2]), ba_core.Error> {
+    match o {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_core.err(msg))
+    }
+}
+
+priv fn need_qp(o: Option<QPoint>, msg: str) -> Result<QPoint, ba_core.Error> {
+    match o {
+        .Some(v) => .Ok(v)
+        .None => .Err(ba_core.err(msg))
+    }
+}
+
+priv fn lookup_edge(edge_lookup: Map<ba_core.U32Pair, u64>, a: u32, b: u32) -> Result<u64, ba_core.Error> {
+    let key = ba_core.U32Pair.ordered(a, b)
+    match edge_lookup.get_cloned(key) {
+        .Some(id) => .Ok(id)
+        .None => .Err(ba_core.err("missing bevel edge"))
+    }
+}
+
+priv fn corner_uv_at(
+    has_uv: bool,
+    uv: [[f32; 2]],
+    offsets: [u32],
+    f: u64,
+    k: u64,
+) -> [f32; 2] {
+    if has_uv {
+        return uv[offsets[f].to_u64() + k]
+    }
+    [0.0f32, 0.0f32]
+}
+
+priv fn se_profile_vertex(
+    profile: ba_core.blend_bridge.bevel_geometry.BevelProfile,
+    positions: [math.Vec3],
+    u: u32,
+    v: u32,
+    a_id: u32,
+    a_uv: [f32; 2],
+    b_id: u32,
+    b_uv: [f32; 2],
+    r: u64,
+    seg: u64,
+) -> Result<(math.Vec3, [f32; 2]), ba_core.Error> {
+    let mid = project_to_edge_line(
+        positions[u.to_u64()],
+        positions[v.to_u64()],
+        positions[a_id.to_u64()],
+        positions[b_id.to_u64()],
+    )
+    let p = profile.point(positions[a_id.to_u64()], mid, positions[b_id.to_u64()], r)
+    ba_core.ensure(p.is_finite(), "non-finite bevel profile")?
+    let uv = lerp_uv(a_uv, b_uv, r.to_f32() / seg.to_f32())
+    .Ok((p, uv))
+}
+
+priv fn emit_cap(
+    mut out_faces: Vec<OutFace>,
+    uv_sum: [math.Vec2],
+    uv_count: [u32],
+    move poly: Vec<u32>,
+    mat: u32,
+    sm: u32,
+) -> Result<(), ba_core.Error> {
+    ba_core.ensure(poly.len() >= 3u64, "degenerate bevel cap")?
+    let uvs = Vec.with_capacity<[f32; 2]>(poly.len())
+    for vid in poly {
+        let idx = vid.to_u64()
+        let count = uv_count[idx]
+        let uv: [f32; 2] = if count > 0u32 {
+            let cf = count.to_f32()
+            [uv_sum[idx].x / cf, uv_sum[idx].y / cf]
+        } else {
+            [0.0f32, 0.0f32]
+        }
+        ba_core.ensure(
+            std.f32.is_finite(uv[0]) && std.f32.is_finite(uv[1]),
+            "non-finite bevel UV"
+        )?
+        uvs.push(uv)
+    }
+    out_faces.push(OutFace {
+        verts: poly
+        uvs: uvs
+        material: mat
+        smooth: sm
+    })
+    .Ok(())
+}
+
+pub enum BevelLimit {
+    Angle(f32)
+    Weight { weights: Vec<(u32, u32, f32)> }
+    None
+}
+
+pub fn apply(
+    engine: ba_core.geonodes.Engine,
+    cage: ba_core.geonodes.Mesh,
+    mut uv: Vec<[f32; 2]>,
+    bevel: ba_core.geonodes.Bevel,
+    angle: f32,
+    mut remaining: u64,
+) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    let options = ba_core.blend_bridge.bevel_geometry.BevelGeometryOptions {
+        profile: 0.5f32
+        clamp_overlap: true
+    }
+    return apply_with_options(
+        engine,
+        cage,
+        mut uv,
+        bevel,
+        options,
+        BevelLimit.Angle(angle),
+        mut remaining,
+    )
+}
+
+pub fn apply_with_options(
+    engine: ba_core.geonodes.Engine,
+    cage: ba_core.geonodes.Mesh,
+    mut uv: Vec<[f32; 2]>,
+    bevel: ba_core.geonodes.Bevel,
+    options: ba_core.blend_bridge.bevel_geometry.BevelGeometryOptions,
+    limit: BevelLimit,
+    mut remaining: u64,
+) -> Result<ba_core.geonodes.Mesh, ba_core.Error> {
+    ba_core.ensure(
+        bevel.mode == ba_core.geonodes.BevelMode.Edges,
+        "selective bevel requires edge mode"
+    )?
+    ba_core.ensure(
+        std.f32.is_finite(bevel.width) && bevel.width > 0.0f32,
+        "bevel width must be finite and positive"
+    )?
+    ba_core.ensure(
+        bevel.segments >= 1u32 && bevel.segments <= 1000u32,
+        "bevel segments must be between 1 and 1000"
+    )?
+    options.validate()?
+    let (weight_map, threshold_angle, limit_is_none): (Map<ba_core.U32Pair, f32>, Option<f32>, bool) = match limit.clone() {
+        BevelLimit.Angle(a) => {
+            ba_core.ensure(
+                std.f32.is_finite(a) && a >= 0.0f32 && a <= std.f32.PI,
+                "bevel angle out of range"
+            )?
+            (Map.new<ba_core.U32Pair, f32>(), .Some(a), false)
+        }
+        BevelLimit.Weight { weights } => {
+            (ba_core.blend_bridge.bevel_geometry.edge_weight_map(weights.view_of())?, .None, false)
+        }
+        BevelLimit.None => (Map.new<ba_core.U32Pair, f32>(), .None, true)
+    }
+    let profile = ba_core.blend_bridge.bevel_geometry.BevelProfile.new(options.profile, bevel.segments.to_u64())?
+    cage.validate()?
+    let has_uv = !uv.is_empty()
+    ba_core.ensure(
+        !has_uv || uv.len() == cage.topology.indices.len(),
+        "invalid UV domain"
+    )?
+
+    let vertex_count = cage.vertex_count()
+    let face_count = cage.topology.face_count()
+    if vertex_count == 0u64 || face_count == 0u64 {
+        return .Ok(cage.clone())
+    }
+
+    // Charge before building adjacency, output buffers, or profile tables.
+    let idx_len = cage.topology.indices.len()
+    let size0 = if vertex_count > idx_len { vertex_count } else { idx_len }
+    let size = if size0 > face_count { size0 } else { face_count }
+    let segs = bevel.segments.to_u64()
+    let factor = 4u64 * (1u64 + segs)
+    let cost = std.u64.saturating_mul(size, factor)
+    ba_core.blend_bridge.eval.charge(mut remaining, cost)?
+
+    let all_finite = true
+    for p in cage.positions {
+        if !p.is_finite() {
+            all_finite = false
+        }
+    }
+    ba_core.ensure(all_finite, "non-finite bevel position")?
+    let positions = Vec.with_capacity<math.Vec3>(cage.positions.len())
+    for p in cage.positions {
+        positions.push(p.truncate())
+    }
+    let materials = cage.materials.clone()
+    let smooth = cage.smooth.clone()
+    let faces: Vec<Vec<u32>> = cage.topology.faces()
+    if has_uv {
+        for u in uv {
+            ba_core.ensure(
+                std.f32.is_finite(u[0]) && std.f32.is_finite(u[1]),
+                "non-finite bevel UV"
+            )?
+        }
+    }
+
+    // Build oriented manifold edge adjacency.
+    let edge_lookup = Map.new<ba_core.U32Pair, u64>()
+    let edges = Vec.new<Edge>()
+    let seen = Vec.filled<bool>(vertex_count, false)
+    let touched = Vec.new<u64>()
+    let adj_f = 0u64
+    while adj_f < faces.len() {
+        touched.clear()
+        for adj_v in faces[adj_f] {
+            let idx = adj_v.to_u64()
+            ba_core.ensure(idx < vertex_count, "bevel topology index out of range")?
+            ba_core.ensure(!seen[idx], "bevel requires simple faces")?
+            seen[idx] = true
+            touched.push(idx)
+        }
+        for adj_t in touched {
+            seen[adj_t] = false
+        }
+        let adj_n = faces[adj_f].len()
+        let adj_k = 0u64
+        while adj_k < adj_n {
+            let adj_from = faces[adj_f][adj_k]
+            let adj_to = faces[adj_f][(adj_k + 1u64) % adj_n]
+            ba_core.ensure(adj_from != adj_to, "bevel edge has zero length")?
+            let adj_key = ba_core.U32Pair.ordered(adj_from, adj_to)
+            let adj_eid: u64 = match edge_lookup.get_cloned(adj_key) {
+                .Some(id) => id
+                .None => {
+                    let id = edges.len()
+                    edges.push(Edge {
+                        a: adj_key.a
+                        b: adj_key.b
+                        occ: [.None, .None]
+                        selected: false
+                    })
+                    edge_lookup.insert(adj_key, id)
+                    id
+                }
+            }
+            let adj_occ = EdgeOcc {
+                face: adj_f
+                corner: adj_k
+                from: adj_from
+                to: adj_to
+            }
+            if edges[adj_eid].occ[0] is .None {
+                edges[adj_eid].occ[0] = .Some(adj_occ)
+            } else if edges[adj_eid].occ[1] is .None {
+                let first_occ = need_edge_occ(edges[adj_eid].occ[0], "missing bevel edge occurrence")?
+                ba_core.ensure(
+                    first_occ.from == adj_to && first_occ.to == adj_from,
+                    "bevel requires consistently oriented manifold edges"
+                )?
+                edges[adj_eid].occ[1] = .Some(adj_occ)
+            } else {
+                return .Err(ba_core.err("bevel requires manifold edges"))
+            }
+            adj_k += 1u64
+        }
+        adj_f += 1u64
+    }
+    let closed_ei = 0u64
+    while closed_ei < edges.len() {
+        ba_core.ensure(
+            edges[closed_ei].occ[0] is .Some(_) && edges[closed_ei].occ[1] is .Some(_),
+            "selective bevel requires closed manifold edges"
+        )?
+        closed_ei += 1u64
+    }
+
+    // Verify each vertex link is one fan/cycle, not pinched islands.
+    let vert_edges = Vec.with_capacity<Vec<u64>>(vertex_count)
+    let vert_faces = Vec.with_capacity<Vec<u64>>(vertex_count)
+    let init_v = 0u64
+    while init_v < vertex_count {
+        vert_edges.push(Vec.new<u64>())
+        vert_faces.push(Vec.new<u64>())
+        init_v += 1u64
+    }
+    let init_e = 0u64
+    while init_e < edges.len() {
+        vert_edges[edges[init_e].a.to_u64()].push(init_e)
+        vert_edges[edges[init_e].b.to_u64()].push(init_e)
+        init_e += 1u64
+    }
+    let init_f = 0u64
+    while init_f < faces.len() {
+        for init_fv in faces[init_f] {
+            vert_faces[init_fv.to_u64()].push(init_f)
+        }
+        init_f += 1u64
+    }
+    let link_v = 0u64
+    while link_v < vertex_count {
+        if !vert_faces[link_v].is_empty() {
+            let link_first = vert_faces[link_v][0]
+            let visited = Vec.new<u64>()
+            visited.push(link_first)
+            let link_cursor = 0u64
+            while link_cursor < visited.len() {
+                let link_current = visited[link_cursor]
+                link_cursor += 1u64
+                for link_eid in vert_edges[link_v] {
+                    let link_fa = need_edge_occ(edges[link_eid].occ[0], "missing bevel edge occurrence")?.face
+                    let link_fb = need_edge_occ(edges[link_eid].occ[1], "missing bevel edge occurrence")?.face
+                    if link_fa != link_current && link_fb != link_current {
+                        continue
+                    }
+                    let link_other = if link_fa == link_current { link_fb } else { link_fa }
+                    if !visited.contains(link_other) {
+                        visited.push(link_other)
+                    }
+                }
+            }
+            ba_core.ensure(
+                visited.len() == vert_faces[link_v].len(),
+                "selective bevel requires manifold vertices"
+            )?
+        }
+        link_v += 1u64
+    }
+
+    let normals = Vec.with_capacity<math.Vec3>(face_count)
+    let norm_f = 0u64
+    while norm_f < faces.len() {
+        normals.push(face_normal(positions.view_of(), faces[norm_f].view_of())?)
+        norm_f += 1u64
+    }
+    let unit_width = Vec.filled<f32>(edges.len(), 0.0f32)
+    let selected_count = 0u64
+    let sel_eid = 0u64
+    while sel_eid < edges.len() {
+        let sel_fa = need_edge_occ(edges[sel_eid].occ[0], "missing bevel edge occurrence")?.face
+        let sel_fb = need_edge_occ(edges[sel_eid].occ[1], "missing bevel edge occurrence")?.face
+        let edge_width = if threshold_angle is .Some(angle) {
+            let threshold = std.f32.cos(angle + 0.000000175f32)
+            if normals[sel_fa].dot(normals[sel_fb]) < threshold { 1.0f32 } else { 0.0f32 }
+        } else if limit_is_none {
+            1.0f32
+        } else {
+            match weight_map.get_cloned(ba_core.U32Pair.ordered(edges[sel_eid].a, edges[sel_eid].b)) {
+                .Some(w) => w
+                .None => 0.0f32
+            }
+        }
+        edges[sel_eid].selected = edge_width > 0.0f32
+        if edge_width > 0.0f32 {
+            unit_width[sel_eid] = edge_width
+            selected_count += 1u64
+        }
+        sel_eid += 1u64
+    }
+    if selected_count == 0u64 {
+        return .Ok(cage.clone())
+    }
+
+    let has_selected = Vec.filled<bool>(vertex_count, false)
+    let hs_eid = 0u64
+    while hs_eid < edges.len() {
+        if edges[hs_eid].selected {
+            has_selected[edges[hs_eid].a.to_u64()] = true
+            has_selected[edges[hs_eid].b.to_u64()] = true
+        }
+        hs_eid += 1u64
+    }
+
+    // Unselected incident edges at beveled vertices need one shared boundary
+    // point, either where an adjacent face's offset meets the edge or slid
+    // along the edge by the width when no selected edge is adjacent. Compute
+    // each slide per unit width first so Blender's default overlap clamp can
+    // reduce the offset globally before any vertices are emitted. Without the
+    // paired endpoint constraint, two points on one unselected edge could
+    // cross even though each looks valid individually.
+    let q_specs = Vec.new<(u32, u64, f32)>()
+    let edge_slide = Vec.filled<[f32; 2]>(edges.len(), [0.0f32, 0.0f32])
+    let qv = 0u64
+    while qv < vertex_count {
+        if has_selected[qv] {
+            let qv32 = qv.to_u32()
+            for q_eid in vert_edges[qv] {
+                if edges[q_eid].selected {
+                    continue
+                }
+                let q_w = edges[q_eid].other(qv32)
+                let qv_pos = positions[qv]
+                let qw_pos = positions[q_w.to_u64()]
+                let q_len2 = qw_pos.sub(qv_pos).length_sq()
+                ba_core.ensure(q_len2 > 1.0e-16f32, "bevel edge has zero length")?
+                let q_len = std.f32.sqrt(q_len2)
+                let ts: [f32; 2] = [0.0f32, 0.0f32]
+                let tc = 0u64
+                let q_occ0 = need_edge_occ(edges[q_eid].occ[0], "missing bevel edge occurrence")?
+                let q_occ1 = need_edge_occ(edges[q_eid].occ[1], "missing bevel edge occurrence")?
+                let q_occs = [q_occ0, q_occ1]
+                for q_occ in q_occs {
+                    let q_f = q_occ.face
+                    let q_n = faces[q_f].len()
+                    let q_k = if q_occ.from == qv32 {
+                        q_occ.corner
+                    } else {
+                        (q_occ.corner + 1u64) % q_n
+                    }
+                    let q_prev = faces[q_f][(q_k + q_n - 1u64) % q_n]
+                    let q_next = faces[q_f][(q_k + 1u64) % q_n]
+                    let q_prev_eid = lookup_edge(edge_lookup, q_prev, qv32)?
+                    let q_next_eid = lookup_edge(edge_lookup, q_next, qv32)?
+                    let q_other_eid = if q_prev_eid == q_eid { q_next_eid } else { q_prev_eid }
+                    ba_core.ensure(q_other_eid != q_eid, "degenerate bevel vertex")?
+                    if !edges[q_other_eid].selected {
+                        continue
+                    }
+                    let q_p = corner_point(
+                        positions.view_of(),
+                        faces[q_f].view_of(),
+                        q_k,
+                        normals[q_f],
+                        unit_width[q_prev_eid],
+                        unit_width[q_next_eid],
+                    )?
+                    let q_t = q_p.sub(qv_pos).dot(qw_pos.sub(qv_pos)) / q_len2
+                    ba_core.ensure(std.f32.is_finite(q_t), "bevel width overlaps an edge")?
+                    ts[tc] = q_t
+                    tc += 1u64
+                }
+                let q_unit_t = if tc == 0u64 {
+                    1.0f32 / q_len
+                } else {
+                    let q_sum = 0.0f32
+                    let q_ti = 0u64
+                    while q_ti < tc {
+                        q_sum = q_sum + ts[q_ti]
+                        q_ti += 1u64
+                    }
+                    q_sum / tc.to_f32()
+                }
+                ba_core.ensure(
+                    std.f32.is_finite(q_unit_t) && q_unit_t > 0.0f32,
+                    "bevel width overlaps an edge"
+                )?
+                q_specs.push((qv32, q_eid, q_unit_t))
+                let q_end = if edges[q_eid].b == qv32 { 1u64 } else { 0u64 }
+                edge_slide[q_eid][q_end] = q_unit_t
+            }
+        }
+        qv += 1u64
+    }
+    let max_width = bevel.width
+    for es_pair in edge_slide {
+        let es_sum = es_pair[0] + es_pair[1]
+        if es_sum != 0.0f32 {
+            let es_limit = (1.0f32 - CLAMP_MARGIN) / es_sum
+            ba_core.ensure(
+                std.f32.is_finite(es_limit) && es_limit > 0.0f32,
+                "bevel width overlaps an edge"
+            )?
+            max_width = std.f32.min(max_width, es_limit)
+        }
+    }
+    // Selected edges shorten from both ends. At acute corners the
+    // projected slide can be greater than the bevel width itself.
+    let se_ei = 0u64
+    while se_ei < edges.len() {
+        if edges[se_ei].selected {
+            let se_occ0 = need_edge_occ(edges[se_ei].occ[0], "missing bevel edge occurrence")?
+            let se_occ1 = need_edge_occ(edges[se_ei].occ[1], "missing bevel edge occurrence")?
+            let se_sides = [se_occ0, se_occ1]
+            for se_side in se_sides {
+                let se_f = se_side.face
+                let se_n = faces[se_f].len()
+                let se_slide = 0.0f32
+                let se_ia: [u64; 2] = [se_side.corner, (se_side.corner + 1u64) % se_n]
+                let se_ib: [u64; 2] = [(se_side.corner + 1u64) % se_n, se_side.corner]
+                let se_io: [u64; 2] = [
+                    (se_side.corner + se_n - 1u64) % se_n,
+                    (se_side.corner + 2u64) % se_n,
+                ]
+                let se_pi = 0u64
+                while se_pi < 2u64 {
+                    let se_i = se_ia[se_pi]
+                    let se_j = se_ib[se_pi]
+                    let se_other = se_io[se_pi]
+                    let se_v = faces[se_f][se_i]
+                    let se_w = faces[se_f][se_other]
+                    let se_adjacent = lookup_edge(edge_lookup, se_v, se_w)?
+                    let se_p = positions[se_v.to_u64()]
+                    let se_prev_i = (se_i + se_n - 1u64) % se_n
+                    let se_next_i = (se_i + 1u64) % se_n
+                    let se_prev_eid = lookup_edge(edge_lookup, faces[se_f][se_prev_i], se_v)?
+                    let se_next_eid = lookup_edge(edge_lookup, faces[se_f][se_next_i], se_v)?
+                    let se_shift = if edges[se_adjacent].selected {
+                        corner_point(
+                            positions.view_of(),
+                            faces[se_f].view_of(),
+                            se_i,
+                            normals[se_f],
+                            unit_width[se_prev_eid],
+                            unit_width[se_next_eid],
+                        )?.sub(se_p)
+                    } else {
+                        // The mixed corner will use the shared point on
+                        // its unselected neighbor. Its *averaged* travel
+                        // must also fit along the selected edge.
+                        let se_end = if edges[se_adjacent].b == se_v { 1u64 } else { 0u64 }
+                        positions[se_w.to_u64()].sub(se_p).scale(edge_slide[se_adjacent][se_end])
+                    }
+                    let se_axis = positions[faces[se_f][se_j].to_u64()].sub(se_p)
+                    se_slide = se_slide + std.f32.max(se_shift.dot(se_axis) / se_axis.length_sq(), 0.0f32)
+                    se_pi += 1u64
+                }
+                if se_slide > 0.0f32 {
+                    max_width = std.f32.min(max_width, (1.0f32 - CLAMP_MARGIN) / se_slide)
+                }
+            }
+            let se_len = positions[edges[se_ei].b.to_u64()].sub(positions[edges[se_ei].a.to_u64()]).length()
+            ba_core.ensure(se_len > 1.0e-16f32, "bevel edge has zero length")?
+            let se_limit = se_len * 0.5f32 * (1.0f32 - CLAMP_MARGIN)
+            ba_core.ensure(
+                std.f32.is_finite(se_limit) && se_limit > 0.0f32,
+                "bevel width overlaps an edge"
+            )?
+            max_width = std.f32.min(max_width, se_limit)
+        }
+        se_ei += 1u64
+    }
+    // A mixed corner slides along an unselected edge by an averaged
+    // distance. This can rotate the shortened edge across its neighbor
+    // without reversing its projection. Reconstruct the same boundary
+    // paths used below, including the two-point splits at untouched fans.
+    let motion = Vec.new<Motion>()
+    let mf = 0u64
+    while mf < faces.len() {
+        let mf_n = faces[mf].len()
+        let m_any = false
+        let mf_ai = 0u64
+        while mf_ai < mf_n {
+            let mf_e = lookup_edge(edge_lookup, faces[mf][mf_ai], faces[mf][(mf_ai + 1u64) % mf_n])?
+            if edges[mf_e].selected {
+                m_any = true
+            }
+            mf_ai += 1u64
+        }
+        if m_any {
+            motion.clear()
+            let mf_i = 0u64
+            while mf_i < mf_n {
+                let m_v = faces[mf][mf_i]
+                let m_p = positions[m_v.to_u64()]
+                let m_prev = faces[mf][(mf_i + mf_n - 1u64) % mf_n]
+                let m_next = faces[mf][(mf_i + 1u64) % mf_n]
+                let m_ep = lookup_edge(edge_lookup, m_v, m_prev)?
+                let m_en = lookup_edge(edge_lookup, m_v, m_next)?
+                let m_sp = edges[m_ep].selected
+                let m_sn = edges[m_en].selected
+                if m_sp && m_sn {
+                    let m_cp = corner_point(
+                        positions.view_of(),
+                        faces[mf].view_of(),
+                        mf_i,
+                        normals[mf],
+                        unit_width[m_ep],
+                        unit_width[m_en],
+                    )?
+                    motion.push(Motion { p: m_p, d: m_cp.sub(m_p) })
+                } else if has_selected[m_v.to_u64()] {
+                    let m_edges: [u64; 2] = [m_ep, m_en]
+                    let m_nextv: [u32; 2] = [m_prev, m_next]
+                    let mpi = 0u64
+                    while mpi < 2u64 {
+                        let m_edge = m_edges[mpi]
+                        if !edges[m_edge].selected {
+                            let m_end = if edges[m_edge].b == m_v { 1u64 } else { 0u64 }
+                            let m_t = edge_slide[m_edge][m_end]
+                            motion.push(Motion {
+                                p: m_p
+                                d: positions[m_nextv[mpi].to_u64()].sub(m_p).scale(m_t)
+                            })
+                        }
+                        mpi += 1u64
+                    }
+                } else {
+                    motion.push(Motion { p: m_p, d: math.Vec3.ZERO })
+                }
+                mf_i += 1u64
+            }
+            let m_mlen = motion.len()
+            let m_idx = 0u64
+            while m_idx < m_mlen {
+                let m_t0 = motion[m_idx]
+                let m_t1 = motion[(m_idx + 1u64) % m_mlen]
+                let m_t2 = motion[(m_idx + 2u64) % m_mlen]
+                let m_triple: [Motion; 3] = [m_t0, m_t1, m_t2]
+                max_width = std.f32.min(
+                    max_width,
+                    (1.0f32 - CLAMP_MARGIN) * turn_limit(m_triple, normals[mf])
+                )
+                m_idx += 1u64
+            }
+        }
+        mf += 1u64
+    }
+    let width = if options.clamp_overlap {
+        std.f32.min(bevel.width, max_width)
+    } else {
+        bevel.width
+    }
+    ba_core.ensure(
+        std.f32.is_finite(width) && width > 0.0f32,
+        "bevel width overlaps an edge"
+    )?
+    let q_points = Map.new<ba_core.U64Pair, QPoint>()
+    let qpi = 0u64
+    while qpi < q_specs.len() {
+        let qp_v32 = q_specs[qpi].0
+        let qp_eid = q_specs[qpi].1
+        let qp_unit_t = q_specs[qpi].2
+        let qp_t = qp_unit_t * width
+        ba_core.ensure(
+            std.f32.is_finite(qp_t) && qp_t > 0.0f32 && (!options.clamp_overlap || qp_t < 1.0f32),
+            "bevel width overlaps an edge"
+        )?
+        let qp_other = edges[qp_eid].other(qp_v32)
+        let qp_pv = positions[qp_v32.to_u64()]
+        let qp_pw = positions[qp_other.to_u64()]
+        let qp_point = qp_pv.lerp(qp_pw, qp_t)
+        ba_core.ensure(qp_point.is_finite(), "non-finite bevel point")?
+        let qp_id = positions.len().to_u32()
+        positions.push(qp_point)
+        let qp_key = ba_core.U64Pair { a: qp_v32.to_u64(), b: qp_eid }
+        let qp_prev = q_points.replace(qp_key, QPoint { id: qp_id, t: qp_t })
+        match qp_prev {
+            .None => {}
+            .Some(_) => return .Err(ba_core.err("duplicate bevel edge point"))
+        }
+        qpi += 1u64
+    }
+
+    let cap_order = Vec.filled<Option<u32>>(vertex_count, .None)
+    let selected_corner = Vec.with_capacity<Vec<Option<(u32, [f32; 2])>>>(faces.len())
+    let sf_i = 0u64
+    while sf_i < faces.len() {
+        selected_corner.push(Vec.filled<Option<(u32, [f32; 2])>>(faces[sf_i].len(), .None))
+        sf_i += 1u64
+    }
+    let out_faces = Vec.new<OutFace>()
+
+    // Rebuild every original face with offset corner chains.
+    let rb_f = 0u64
+    while rb_f < faces.len() {
+        let rb_n = faces[rb_f].len()
+        let rb_verts = Vec.new<u32>()
+        let rb_uvs = Vec.new<[f32; 2]>()
+        let rb_k = 0u64
+        while rb_k < rb_n {
+            let rb_v = faces[rb_f][rb_k]
+            let rb_prev = faces[rb_f][(rb_k + rb_n - 1u64) % rb_n]
+            let rb_next = faces[rb_f][(rb_k + 1u64) % rb_n]
+            let rb_ep = lookup_edge(edge_lookup, rb_prev, rb_v)?
+            let rb_en = lookup_edge(edge_lookup, rb_v, rb_next)?
+            let rb_sp = edges[rb_ep].selected
+            let rb_sn = edges[rb_en].selected
+            if rb_sp && rb_sn {
+                let rb_p = corner_point(
+                    positions.view_of(),
+                    faces[rb_f].view_of(),
+                    rb_k,
+                    normals[rb_f],
+                    width * unit_width[rb_ep],
+                    width * unit_width[rb_en],
+                )?
+                let rb_id = positions.len().to_u32()
+                positions.push(rb_p)
+                cap_order[rb_v.to_u64()] = .Some(rb_id)
+                let rb_uvk = corner_uv_at(has_uv, uv.view_of(), cage.topology.face_offsets.view_of(), rb_f, rb_k)
+                let rb_c = (rb_id, rb_uvk)
+                selected_corner[rb_f][rb_k] = .Some(rb_c)
+                rb_verts.push(rb_id)
+                rb_uvs.push(rb_uvk)
+            } else if rb_sp != rb_sn {
+                let rb_qkey = if rb_sp {
+                    ba_core.U64Pair { a: rb_v.to_u64(), b: rb_en }
+                } else {
+                    ba_core.U64Pair { a: rb_v.to_u64(), b: rb_ep }
+                }
+                let rb_qe = need_qp(q_points.get_cloned(rb_qkey), "missing bevel point on edge")?
+                let rb_neighbor = if rb_sp {
+                    corner_uv_at(has_uv, uv.view_of(), cage.topology.face_offsets.view_of(), rb_f, (rb_k + 1u64) % rb_n)
+                } else {
+                    corner_uv_at(has_uv, uv.view_of(), cage.topology.face_offsets.view_of(), rb_f, (rb_k + rb_n - 1u64) % rb_n)
+                }
+                let rb_uvk = corner_uv_at(has_uv, uv.view_of(), cage.topology.face_offsets.view_of(), rb_f, rb_k)
+                let rb_uvm = lerp_uv(rb_uvk, rb_neighbor, rb_qe.t)
+                let rb_c = (rb_qe.id, rb_uvm)
+                selected_corner[rb_f][rb_k] = .Some(rb_c)
+                rb_verts.push(rb_qe.id)
+                rb_uvs.push(rb_uvm)
+            } else if !has_selected[rb_v.to_u64()] {
+                let rb_uvk = corner_uv_at(has_uv, uv.view_of(), cage.topology.face_offsets.view_of(), rb_f, rb_k)
+                rb_verts.push(rb_v)
+                rb_uvs.push(rb_uvk)
+            } else {
+                let rb_qp = need_qp(
+                    q_points.get_cloned(ba_core.U64Pair { a: rb_v.to_u64(), b: rb_ep }),
+                    "missing bevel point on incoming edge"
+                )?
+                let rb_qn = need_qp(
+                    q_points.get_cloned(ba_core.U64Pair { a: rb_v.to_u64(), b: rb_en }),
+                    "missing bevel point on outgoing edge"
+                )?
+                let rb_uvk = corner_uv_at(has_uv, uv.view_of(), cage.topology.face_offsets.view_of(), rb_f, rb_k)
+                let rb_up = lerp_uv(
+                    rb_uvk,
+                    corner_uv_at(has_uv, uv.view_of(), cage.topology.face_offsets.view_of(), rb_f, (rb_k + rb_n - 1u64) % rb_n),
+                    rb_qp.t
+                )
+                let rb_un = lerp_uv(
+                    rb_uvk,
+                    corner_uv_at(has_uv, uv.view_of(), cage.topology.face_offsets.view_of(), rb_f, (rb_k + 1u64) % rb_n),
+                    rb_qn.t
+                )
+                rb_verts.push(rb_qp.id)
+                rb_uvs.push(rb_up)
+                rb_verts.push(rb_qn.id)
+                rb_uvs.push(rb_un)
+            }
+            rb_k += 1u64
+        }
+        ba_core.ensure(rb_verts.len() >= 3u64, "degenerate bevel face")?
+        out_faces.push(OutFace {
+            verts: rb_verts
+            uvs: rb_uvs
+            material: materials[rb_f]
+            smooth: smooth[rb_f]
+        })
+        rb_f += 1u64
+    }
+
+    // Selected edges become circular-profile strips connecting the two faces.
+    let st_eid = 0u64
+    while st_eid < edges.len() {
+        if edges[st_eid].selected {
+            let st_occ0 = need_edge_occ(edges[st_eid].occ[0], "missing bevel edge occurrence")?
+            let st_occ1 = need_edge_occ(edges[st_eid].occ[1], "missing bevel edge occurrence")?
+            let st_fa = st_occ0.face
+            let st_fb = st_occ1.face
+            let st_fa_len = faces[st_fa].len()
+            let st_fb_len = faces[st_fb].len()
+            let st_u = st_occ0.from
+            let st_v = st_occ0.to
+            let st_fa_u_idx = st_occ0.corner
+            let st_fa_v_idx = (st_fa_u_idx + 1u64) % st_fa_len
+            let st_fb_v_idx = st_occ1.corner
+            let st_fb_u_idx = (st_fb_v_idx + 1u64) % st_fb_len
+            let st_a_u = need_uvc(selected_corner[st_fa][st_fa_u_idx], "missing bevel face start")?
+            let st_a_v = need_uvc(selected_corner[st_fa][st_fa_v_idx], "missing bevel face end")?
+            let st_b_u = need_uvc(selected_corner[st_fb][st_fb_u_idx], "missing bevel face start")?
+            let st_b_v = need_uvc(selected_corner[st_fb][st_fb_v_idx], "missing bevel face end")?
+            let st_seg = bevel.segments.to_u64()
+            let row_u = Vec.with_capacity<(u32, [f32; 2])>(st_seg + 1u64)
+            let row_v = Vec.with_capacity<(u32, [f32; 2])>(st_seg + 1u64)
+            let st_r = 0u64
+            while st_r <= st_seg {
+                if st_r == 0u64 {
+                    row_u.push(st_a_u)
+                } else if st_r == st_seg {
+                    row_u.push(st_b_u)
+                } else {
+                    let st_pt = se_profile_vertex(
+                        profile,
+                        positions.view_of(),
+                        st_u,
+                        st_v,
+                        st_a_u.0,
+                        st_a_u.1,
+                        st_b_u.0,
+                        st_b_u.1,
+                        st_r,
+                        st_seg,
+                    )?
+                    let st_id = positions.len().to_u32()
+                    positions.push(st_pt.0)
+                    row_u.push((st_id, st_pt.1))
+                }
+                if st_r == 0u64 {
+                    row_v.push(st_a_v)
+                } else if st_r == st_seg {
+                    row_v.push(st_b_v)
+                } else {
+                    let st_pt2 = se_profile_vertex(
+                        profile,
+                        positions.view_of(),
+                        st_u,
+                        st_v,
+                        st_a_v.0,
+                        st_a_v.1,
+                        st_b_v.0,
+                        st_b_v.1,
+                        st_r,
+                        st_seg,
+                    )?
+                    let st_id2 = positions.len().to_u32()
+                    positions.push(st_pt2.0)
+                    row_v.push((st_id2, st_pt2.1))
+                }
+                st_r += 1u64
+            }
+            let st_r2 = 0u64
+            while st_r2 < st_seg {
+                let st_k = st_r2 + 1u64
+                let st_source = if 2u64 * st_k <= st_seg + 1u64 { st_fa } else { st_fb }
+                let st_verts_arr: [u32; 4] = [
+                    row_v[st_r2].0,
+                    row_u[st_r2].0,
+                    row_u[st_r2 + 1u64].0,
+                    row_v[st_r2 + 1u64].0,
+                ]
+                let st_uvs_arr: [[f32; 2]; 4] = [
+                    row_v[st_r2].1,
+                    row_u[st_r2].1,
+                    row_u[st_r2 + 1u64].1,
+                    row_v[st_r2 + 1u64].1,
+                ]
+                let st_verts = Vec.with_capacity<u32>(4u64)
+                let st_ui = 0u64
+                while st_ui < 4u64 {
+                    st_verts.push(st_verts_arr[st_ui])
+                    st_ui += 1u64
+                }
+                let st_uvs = Vec.with_capacity<[f32; 2]>(4u64)
+                let st_ui2 = 0u64
+                while st_ui2 < 4u64 {
+                    st_uvs.push(st_uvs_arr[st_ui2])
+                    st_ui2 += 1u64
+                }
+                out_faces.push(OutFace {
+                    verts: st_verts
+                    uvs: st_uvs
+                    material: materials[st_source]
+                    smooth: smooth[st_source]
+                })
+                st_r2 += 1u64
+            }
+        }
+        st_eid += 1u64
+    }
+
+    // Accumulate vertex UV hints for caps and the resident cage buffer.
+    let uv_sum = Vec.filled<math.Vec2>(positions.len(), math.Vec2.ZERO)
+    let uv_count = Vec.filled<u32>(positions.len(), 0u32)
+    for uv_face in out_faces {
+        let uvi = 0u64
+        while uvi < uv_face.verts.len() {
+            let uv_vid = uv_face.verts[uvi]
+            let uv_pt = uv_face.uvs[uvi]
+            let uv_cur = uv_sum[uv_vid.to_u64()]
+            uv_sum[uv_vid.to_u64()] = uv_cur.add(math.Vec2.new(uv_pt[0], uv_pt[1]))
+            let uv_c = uv_count[uv_vid.to_u64()]
+            uv_count[uv_vid.to_u64()] = uv_c + 1u32
+            uvi += 1u64
+        }
+    }
+
+    // Close every remaining vertex hole with a reversed boundary polygon.
+    let open = std.BTreeMap.new<(u32, u32), (u32, u32)>()
+    for ob_face in out_faces {
+        let ob_n = ob_face.verts.len()
+        let ob_k = 0u64
+        while ob_k < ob_n {
+            let ob_a = ob_face.verts[ob_k]
+            let ob_b = ob_face.verts[(ob_k + 1u64) % ob_n]
+            ba_core.ensure(ob_a != ob_b, "degenerate bevel edge")?
+            match open.remove((ob_b, ob_a)) {
+                .None => {
+                    match open.replace((ob_a, ob_b), (ob_face.material, ob_face.smooth)) {
+                        .None => {}
+                        .Some(_) => return .Err(ba_core.err("non-manifold bevel boundary"))
+                    }
+                }
+                .Some(_) => {}
+            }
+            ob_k += 1u64
+        }
+    }
+    // Group reversed boundary half-edges per start vertex so pinch vertices
+    // (multi-edge poles where two or more cap loops meet at one vertex) are
+    // decomposed cleanly into simple cycles.
+    let next = std.BTreeMap.new<u32, Vec<CapEdge>>()
+    for ng_entry in open.entries_cloned() {
+        let ng_a = ng_entry.0.0
+        let ng_b = ng_entry.0.1
+        let ng_mat = ng_entry.1.0
+        let ng_sm = ng_entry.1.1
+        match next.get_cloned(ng_b) {
+            .Some(ng_list) => {
+                ng_list.push(CapEdge { to: ng_a, material: ng_mat, smooth: ng_sm })
+                next.insert(ng_b, ng_list)
+            }
+            .None => {
+                let ng_new = Vec.new<CapEdge>()
+                ng_new.push(CapEdge { to: ng_a, material: ng_mat, smooth: ng_sm })
+                next.insert(ng_b, ng_new)
+            }
+        }
+    }
+    while !next.is_empty() {
+        let first_entry = match next.first_key_value_cloned() {
+            .Some(e) => e
+            .None => break
+        }
+        let first = first_entry.0
+        let first_list = first_entry.1
+        let cap_mat = first_list[0].material
+        let cap_sm = first_list[0].smooth
+        let walk = Vec.new<u32>()
+        walk.push(first)
+        let cursor = first
+        let prev_pos: Option<math.Vec3> = .None
+        let done = false
+        while !done {
+            let cw_list = match next.get_cloned(cursor) {
+                .Some(l) => l
+                .None => return .Err(ba_core.err("open bevel boundary"))
+            }
+            let pick = 0u64
+            if cw_list.len() == 1u64 {
+                pick = 0u64
+            } else if prev_pos is .Some(pp) {
+                // Prefer the outgoing edge closest to continuing the current
+                // cap loop (smallest turn away from the incoming chord) and
+                // matching material when a pinch vertex splits two loops.
+                let cw_cp = positions[cursor.to_u64()]
+                let cw_incoming = cw_cp.sub(pp).normalize_or_zero()
+                let best_idx = 0u64
+                let best_match = cw_list[0].material == cap_mat
+                let best_dot = cw_incoming.dot(positions[cw_list[0].to.to_u64()].sub(cw_cp).normalize_or_zero())
+                let cw_li = 1u64
+                while cw_li < cw_list.len() {
+                    let cand_match = cw_list[cw_li].material == cap_mat
+                    let cand_dot = cw_incoming.dot(positions[cw_list[cw_li].to.to_u64()].sub(cw_cp).normalize_or_zero())
+                    if se_pick_better(best_match, best_dot, cand_match, cand_dot) {
+                        best_idx = cw_li
+                        best_match = cand_match
+                        best_dot = cand_dot
+                    }
+                    cw_li += 1u64
+                }
+                pick = best_idx
+            } else {
+                pick = 0u64
+            }
+            let removed_to = cw_list[pick].to
+            let last_idx = cw_list.len() - 1u64
+            if pick != last_idx {
+                cw_list[pick] = cw_list[last_idx]
+            }
+            cw_list.truncate(last_idx)
+            let remove_key = cw_list.is_empty()
+            if remove_key {
+                let _ = next.remove(cursor)
+            } else {
+                next.insert(cursor, cw_list)
+            }
+            prev_pos = .Some(positions[cursor.to_u64()])
+            let pos_opt: Option<u64> = .None
+            let wi = 0u64
+            while wi < walk.len() {
+                if walk[wi] == removed_to {
+                    pos_opt = .Some(wi)
+                    break
+                }
+                wi += 1u64
+            }
+            if pos_opt is .Some(pos_idx) {
+                let cycle = Vec.with_capacity<u32>(walk.len() - pos_idx)
+                let ci = pos_idx
+                while ci < walk.len() {
+                    cycle.push(walk[ci])
+                    ci += 1u64
+                }
+                walk.truncate(pos_idx)
+                emit_cap(mut out_faces, uv_sum.view_of(), uv_count.view_of(), move cycle, cap_mat, cap_sm)?
+                if walk.is_empty() {
+                    done = true
+                } else {
+                    walk.push(removed_to)
+                }
+            } else {
+                walk.push(removed_to)
+            }
+            cursor = removed_to
+        }
+    }
+
+    // Validate the generated closed oriented mesh before uploading.
+    let closed = Map.new<ba_core.U32Pair, ((u32, u32), u64)>()
+    for cv_face in out_faces {
+        ba_core.ensure(cv_face.verts.len() >= 3u64, "degenerate bevel face")?
+        ba_core.ensure(cv_face.verts.len() == cv_face.uvs.len(), "invalid bevel UV domain")?
+        for cv_uv in cv_face.uvs {
+            ba_core.ensure(
+                std.f32.is_finite(cv_uv[0]) && std.f32.is_finite(cv_uv[1]),
+                "invalid bevel UV domain"
+            )?
+        }
+        let cv_i = 0u64
+        while cv_i < cv_face.verts.len() {
+            let cv_a = cv_face.verts[cv_i]
+            ba_core.ensure(cv_a.to_u64() < positions.len(), "bevel vertex out of range")?
+            let cv_b = cv_face.verts[(cv_i + 1u64) % cv_face.verts.len()]
+            ba_core.ensure(cv_a != cv_b, "degenerate bevel edge")?
+            let cv_key = ba_core.U32Pair.ordered(cv_a, cv_b)
+            let cv_entry = match closed.get_cloned(cv_key) {
+                .Some(e) => e
+                .None => ((cv_a, cv_b), 0u64)
+            }
+            if cv_entry.1 == 0u64 {
+                closed.insert(cv_key, ((cv_a, cv_b), 1u64))
+            } else {
+                ba_core.ensure(
+                    cv_entry.1 == 1u64 && cv_entry.0 == (cv_b, cv_a),
+                    "non-manifold bevel edge"
+                )?
+                closed.insert(cv_key, (cv_entry.0, cv_entry.1 + 1u64))
+            }
+            cv_i += 1u64
+        }
+    }
+    for cv_value in closed.values() {
+        ba_core.ensure(cv_value.1 == 2u64, "open bevel boundary")?
+    }
+
+    // Compact away original vertices replaced completely by the bevel.
+    let remap = Vec.filled<u32>(positions.len(), std.u32.MAX)
+    let out_positions = Vec.new<math.Vec3>()
+    let out_uvs_vertex = Vec.new<math.Vec2>()
+    // Where precisely two selected edges meet, Blender emits the
+    // cap inset and the point on the unselected edge in source order.
+    let special = bevel.segments == 1u32
+    if special {
+        let sp_vi = 0u64
+        while sp_vi < vert_edges.len() {
+            if vert_edges[sp_vi].len() != 3u64 {
+                special = false
+            }
+            let sp_sel = 0u64
+            for sp_e2 in vert_edges[sp_vi] {
+                if edges[sp_e2].selected {
+                    sp_sel += 1u64
+                }
+            }
+            if sp_sel != 2u64 {
+                special = false
+            }
+            sp_vi += 1u64
+        }
+    }
+    if special {
+        let sp_v = 0u64
+        while sp_v < vert_edges.len() {
+            let sp_edge: Option<u64> = .None
+            for sp_e in vert_edges[sp_v] {
+                if !edges[sp_e].selected {
+                    sp_edge = .Some(sp_e)
+                    break
+                }
+            }
+            if sp_edge is .Some(sp_edge_id) {
+                match cap_order[sp_v] {
+                    .Some(sp_cap) => {
+                        let sp_v32 = sp_v.to_u32()
+                        let sp_qp = need_qp(
+                            q_points.get_cloned(ba_core.U64Pair { a: sp_v32.to_u64(), b: sp_edge_id }),
+                            "missing bevel point on edge"
+                        )?
+                        let sp_ids: [u32; 2] = [sp_cap, sp_qp.id]
+                        let sp_ii = 0u64
+                        while sp_ii < 2u64 {
+                            let sp_vid = sp_ids[sp_ii]
+                            let sp_idx = sp_vid.to_u64()
+                            remap[sp_idx] = out_positions.len().to_u32()
+                            out_positions.push(positions[sp_idx])
+                            let sp_cnt = uv_count[sp_idx]
+                            let sp_n32 = if sp_cnt > 0u32 { sp_cnt } else { 1u32 }
+                            let sp_fcount = sp_n32.to_f32()
+                            out_uvs_vertex.push(
+                                math.Vec2.new(uv_sum[sp_idx].x / sp_fcount, uv_sum[sp_idx].y / sp_fcount)
+                            )
+                            sp_ii += 1u64
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            sp_v += 1u64
+        }
+    }
+    for cmp_face in out_faces {
+        for cmp_vid in cmp_face.verts {
+            let cmp_idx = cmp_vid.to_u64()
+            if remap[cmp_idx] == std.u32.MAX {
+                remap[cmp_idx] = out_positions.len().to_u32()
+                out_positions.push(positions[cmp_idx])
+                let cmp_count = uv_count[cmp_idx]
+                let cmp_uv = if cmp_count > 0u32 {
+                    let cmp_cf = cmp_count.to_f32()
+                    math.Vec2.new(uv_sum[cmp_idx].x / cmp_cf, uv_sum[cmp_idx].y / cmp_cf)
+                } else {
+                    math.Vec2.ZERO
+                }
+                out_uvs_vertex.push(cmp_uv)
+            }
+        }
+    }
+    let topology = ba_core.geonodes.Topology.default()
+    let out_materials = Vec.with_capacity<u32>(out_faces.len())
+    let out_smooth = Vec.with_capacity<u32>(out_faces.len())
+    let out_uv_corner: Vec<[f32; 2]> = if has_uv {
+        Vec.with_capacity<[f32; 2]>(cage.topology.indices.len())
+    } else {
+        Vec.new<[f32; 2]>()
+    }
+    for tb_face in out_faces {
+        let tb_verts = Vec.with_capacity<u32>(tb_face.verts.len())
+        for tb_vid in tb_face.verts {
+            tb_verts.push(remap[tb_vid.to_u64()])
+        }
+        topology.push(tb_verts)
+        out_materials.push(tb_face.material)
+        out_smooth.push(tb_face.smooth)
+        if has_uv {
+            for tb_uv in tb_face.uvs {
+                out_uv_corner.push(tb_uv)
+            }
+        }
+    }
+    ba_core.ensure(
+        !has_uv || out_uv_corner.len() == topology.indices.len(),
+        "UV topology mismatch"
+    )?
+
+    let position_data = Vec.with_capacity<math.Vec4>(out_positions.len())
+    for out_p in out_positions {
+        position_data.push(out_p.extend(1.0f32))
+    }
+    let positions_buf = engine.upload(position_data)?
+    let uvs_buf = engine.upload(out_uvs_vertex)?
+    let materials_buf = engine.upload(out_materials)?
+    let smooth_buf = engine.upload(out_smooth)?
+    let mesh = ba_core.geonodes.Mesh.from_parts(
+        engine,
+        positions_buf,
+        uvs_buf,
+        topology,
+        materials_buf,
+        smooth_buf,
+    )?
+    mesh.validate()?
+    uv.clear()
+    for out_uv in out_uv_corner {
+        uv.push(out_uv)
+    }
+    .Ok(mesh)
+}

@@ -1,0 +1,1992 @@
+/// Demand-driven, memoized DAG evaluator for CompositorGraph.
+namespace ba_core.compositor
+
+priv struct CeRun {
+    tree_idx: u64
+    cache: Map<u64, Vec<CompValue>>
+    visiting: Set<u64>
+}
+
+priv struct CeOut {
+    warnings: Vec<str>
+    file_outputs: Vec<FileOutputRequest>
+    active_trees: Set<u64>
+}
+
+priv fn ce_pad_int(v: i64, width: u64) -> str {
+    let out: str = ""
+    if v < 0i64 {
+        out.push("-")
+        let mag = std.u64.wrapping_neg(v.to_u64())
+        let ww = if width > 0u64 { width - 1u64 } else { 0u64 }
+        std.text.push_u64_pad_start(mut out, mag, ww, std.text.Char(48u32))
+    } else {
+        std.text.push_u64_pad_start(mut out, v.to_u64(), width, std.text.Char(48u32))
+    }
+    out
+}
+
+priv fn ce_blend_dir(ctx: EvalContext, graph: CompositorGraph) -> Option<str> {
+    if ctx.blend_dir is .Some(d) {
+        return .Some(d.clone())
+    }
+    if graph.blend_dir is .Some(d) {
+        return .Some(d.clone())
+    }
+    .None
+}
+
+priv fn ce_warn(mut out: CeOut, msg: str) {
+    if !out.warnings.contains(msg) {
+        out.warnings.push(msg.clone())
+    }
+}
+
+priv fn ce_pick_output(nodes: [CompNode], idname: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let n = nodes[i]
+        if !n.muted && n.idname == idname && n.is_active_output {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < nodes.len() {
+        let n = nodes[j]
+        if !n.muted && n.idname == idname {
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn ce_fill_outputs(
+    node: CompNode,
+    pairs: [(str, CompValue)],
+    default_first: Option<CompValue>,
+) -> Vec<CompValue> {
+    let outs: Vec<CompValue> = Vec.with_capacity<CompValue>(node.outputs.len())
+    let i: u64 = 0u64
+    while i < node.outputs.len() {
+        outs.push(CompValue.Single(node.outputs[i].default))
+        i += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < pairs.len() {
+        let k = pairs[pi].0
+        let v = pairs[pi].1
+        if node.find_output(k) is .Some(oi) {
+            outs[oi] = v.clone()
+        }
+        pi += 1u64
+    }
+    if default_first is .Some(df) {
+        if outs.len() > 0u64 && pairs.len() == 0u64 {
+            outs[0] = df.clone()
+        }
+    }
+    outs
+}
+
+priv fn ce_output_linked(tree: NodeTreeIr, node_idx: u64, out_idx: u64) -> bool {
+    let ni: u64 = 0u64
+    while ni < tree.nodes.len() {
+        let n = tree.nodes[ni]
+        let ii: u64 = 0u64
+        while ii < n.inputs.len() {
+            let inp = n.inputs[ii]
+            if inp.link is .Some(l) {
+                if l.node == node_idx && l.output == out_idx {
+                    return true
+                }
+            }
+            ii += 1u64
+        }
+        ni += 1u64
+    }
+    false
+}
+
+pub fn evaluate_graph(graph: CompositorGraph, ctx: EvalContext) -> EvalResult needs { std.sys.Fs } {
+    let composite: Option<FloatImage> = .None
+    let viewer: Option<FloatImage> = .None
+    let active_passes: RenderPasses = ctx.passes.clone()
+    let prev_image: Option<CompValue> = .None
+    let out = CeOut {
+        warnings: Vec.new<str>(),
+        file_outputs: Vec.new<FileOutputRequest>(),
+        active_trees: Set.new<u64>(),
+    }
+    let ri: u64 = 0u64
+    while ri < graph.roots.len() {
+        let root_idx = graph.roots[ri]
+        let group_inputs: Map<str, CompValue> = Map.new<str, CompValue>()
+        if prev_image is .Some(img) {
+            group_inputs.insert("Image", img.clone())
+        } else if active_passes.combined is .Some(comb) {
+            group_inputs.insert("Image", CompValue.Image(comb.clone()))
+        }
+        out.active_trees.clear()
+        out.active_trees.insert(root_idx)
+        let run = CeRun {
+            tree_idx: root_idx,
+            cache: Map.new<u64, Vec<CompValue>>(),
+            visiting: Set.new<u64>(),
+        }
+        let pair = ce_eval_root(mut run, mut out, graph, ctx, active_passes, group_inputs)
+        let comp = pair.0
+        let vis = pair.1
+        if vis is .Some(v) {
+            viewer = .Some(v)
+        }
+        if comp is .Some(c) {
+            let arc_val = CompValue.Image(c.clone())
+            prev_image = .Some(arc_val)
+            if graph.roots.len() > 1u64 {
+                active_passes.combined = .Some(c.clone())
+            }
+            composite = .Some(c)
+        }
+        ri += 1u64
+    }
+    EvalResult {
+        composite: composite,
+        viewer: viewer,
+        file_outputs: out.file_outputs,
+        warnings: out.warnings,
+    }
+}
+
+priv fn ce_eval_root(
+    mut run: CeRun,
+    mut out: CeOut,
+    graph: CompositorGraph,
+    ctx: EvalContext,
+    passes: RenderPasses,
+    group_inputs: Map<str, CompValue>,
+) -> (Option<FloatImage>, Option<FloatImage>) needs { std.sys.Fs } {
+    let tree = graph.trees[run.tree_idx]
+    let nodes = tree.nodes
+    let out_idx_opt: Option<u64> = match ce_pick_output(nodes, "NodeGroupOutput") {
+        .Some(i) => .Some(i),
+        .None => ce_pick_output(nodes, "CompositorNodeComposite"),
+    }
+    let viewer_idx = ce_pick_output(nodes, "CompositorNodeViewer")
+    let file_out_indices: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let n = nodes[i]
+        if !n.muted && n.idname == "CompositorNodeOutputFile" {
+            file_out_indices.push(i)
+        }
+        i += 1u64
+    }
+
+    let dw = ctx.width
+    let dh = ctx.height
+    let composite: Option<FloatImage> = match out_idx_opt {
+        .Some(oi) => {
+            let node = tree.nodes[oi]
+            let inp_idx_opt: Option<u64> = match node.find_input("Image") {
+                .Some(v) => .Some(v),
+                .None => {
+                    let found: Option<u64> = .None
+                    let ii: u64 = 0u64
+                    while ii < node.inputs.len() {
+                        if node.inputs[ii].identifier != "__extend__" {
+                            found = .Some(ii)
+                            break
+                        }
+                        ii += 1u64
+                    }
+                    found
+                }
+            }
+            match inp_idx_opt {
+                .Some(inp_idx) => {
+                    let val = ce_eval_input(mut run, mut out, graph, ctx, passes, group_inputs, oi, inp_idx)
+                    let final_val = val
+                    if node.idname == "CompositorNodeComposite" && (node.custom2 & 1i32) == 0i32 {
+                        if node.find_input("Alpha") is .Some(ai) {
+                            if node.inputs[ai].link is .Some(_) {
+                                let a = ce_eval_input(mut run, mut out, graph, ctx, passes, group_inputs, oi, ai)
+                                let updated = eval_set_alpha(final_val, a, 1i32)
+                                final_val = updated
+                            }
+                        }
+                    }
+                    .Some(final_val.to_image(dw, dh))
+                }
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+
+    let viewer_v: Option<FloatImage> = match viewer_idx {
+        .Some(vi) => {
+            let node = tree.nodes[vi]
+            match node.find_input("Image") {
+                .Some(inp_idx) => {
+                    if node.inputs[inp_idx].link is .Some(_) {
+                        let val = ce_eval_input(mut run, mut out, graph, ctx, passes, group_inputs, vi, inp_idx)
+                        .Some(val.to_image(dw, dh))
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+
+    let fi: u64 = 0u64
+    while fi < file_out_indices.len() {
+        ce_eval_file_output(mut run, mut out, graph, ctx, passes, group_inputs, file_out_indices[fi])
+        fi += 1u64
+    }
+
+    (composite, viewer_v)
+}
+
+priv fn ce_eval_file_output(
+    mut run: CeRun,
+    mut out: CeOut,
+    graph: CompositorGraph,
+    ctx: EvalContext,
+    passes: RenderPasses,
+    group_inputs: Map<str, CompValue>,
+    node_idx: u64,
+) needs { std.sys.Fs } {
+    let tree = graph.trees[run.tree_idx]
+    let node = tree.nodes[node_idx]
+    let spec_opt: Option<FileOutputSpec> = match node.data {
+        .FileOutput(spec) => .Some(spec.clone()),
+        _ => .None,
+    }
+    let .Some(spec) = spec_opt else {
+        return
+    }
+    let slots: Vec<FileOutputSlot> = Vec.new<FileOutputSlot>()
+    let ii: u64 = 0u64
+    while ii < spec.items.len() {
+        let item = spec.items[ii]
+        let pick_opt: Option<u64> = match node.find_input(item.socket_identifier) {
+            .Some(v) => .Some(v),
+            .None => node.find_input(item.name),
+        }
+        if pick_opt is .Some(idx) {
+            if node.inputs[idx].link is .Some(_) {
+                let val = ce_eval_input(mut run, mut out, graph, ctx, passes, group_inputs, node_idx, idx)
+                let img_opt: Option<FloatImage> = match val {
+                    .Image(img) => .Some(img),
+                    _ => .None,
+                }
+                if img_opt is .Some(img) {
+                    slots.push(FileOutputSlot {
+                        name: item.name.clone(),
+                        socket_kind: item.socket_kind,
+                        format: item.format,
+                        color_depth: item.color_depth,
+                        color_mode: item.color_mode,
+                        save_as_render: item.save_as_render,
+                        image: img,
+                    })
+                }
+            }
+        }
+        ii += 1u64
+    }
+    if slots.len() == 0u64 {
+        return
+    }
+    let dir = resolve_blender_path(spec.directory, ce_blend_dir(ctx, graph))
+    let replaced_name = std.text.replace(spec.file_name, "{blend_name}", graph.blend_name)
+    let frame_text = ce_pad_int(ctx.frame.to_i64(), 4u64)
+    let file_name = std.text.replace(replaced_name, "{frame}", frame_text)
+    out.file_outputs.push(FileOutputRequest {
+        directory: dir,
+        file_name: file_name,
+        format: spec.format,
+        color_depth: spec.color_depth,
+        color_mode: spec.color_mode,
+        save_as_render: spec.save_as_render,
+        use_file_extension: spec.use_file_extension,
+        frame: ctx.frame,
+        slots: slots,
+    })
+}
+
+priv fn ce_eval_input(
+    mut run: CeRun,
+    mut out: CeOut,
+    graph: CompositorGraph,
+    ctx: EvalContext,
+    passes: RenderPasses,
+    group_inputs: Map<str, CompValue>,
+    node_idx: u64,
+    inp_idx: u64,
+) -> CompValue needs { std.sys.Fs } {
+    let tree = graph.trees[run.tree_idx]
+    let node = tree.nodes[node_idx]
+    let inp = node.inputs[inp_idx]
+    let src_opt = inp.link
+    let .Some(src) = src_opt else {
+        return CompValue.Single(inp.default)
+    }
+    let to_kind = inp.kind
+    let from_kind: SocketKind = if src.node < tree.nodes.len() {
+        let sn = tree.nodes[src.node]
+        if src.output < sn.outputs.len() {
+            sn.outputs[src.output].kind
+        } else {
+            to_kind
+        }
+    } else {
+        to_kind
+    }
+    let outs = ce_eval_node(mut run, mut out, graph, ctx, passes, group_inputs, src.node)
+    let raw: CompValue = if src.output < outs.len() {
+        outs[src.output].clone()
+    } else {
+        CompValue.Single(inp.default)
+    }
+    raw.convert(from_kind, to_kind)
+}
+
+priv fn ce_inp(
+    mut run: CeRun,
+    mut out: CeOut,
+    graph: CompositorGraph,
+    ctx: EvalContext,
+    passes: RenderPasses,
+    group_inputs: Map<str, CompValue>,
+    node_idx: u64,
+    key: str,
+    fallback: CompValue,
+) -> CompValue needs { std.sys.Fs } {
+    let tree = graph.trees[run.tree_idx]
+    let node = tree.nodes[node_idx]
+    if node.find_input(key) is .Some(ii) {
+        ce_eval_input(mut run, mut out, graph, ctx, passes, group_inputs, node_idx, ii)
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn ce_inp_idx(
+    mut run: CeRun,
+    mut out: CeOut,
+    graph: CompositorGraph,
+    ctx: EvalContext,
+    passes: RenderPasses,
+    group_inputs: Map<str, CompValue>,
+    node_idx: u64,
+    idx: u64,
+    fallback: CompValue,
+) -> CompValue needs { std.sys.Fs } {
+    let tree = graph.trees[run.tree_idx]
+    let node = tree.nodes[node_idx]
+    if idx < node.inputs.len() {
+        ce_eval_input(mut run, mut out, graph, ctx, passes, group_inputs, node_idx, idx)
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn ce_has_inp(graph: CompositorGraph, tree_idx: u64, node_idx: u64, key: str) -> bool {
+    let tree = graph.trees[tree_idx]
+    let node = tree.nodes[node_idx]
+    node.find_input(key) is .Some(_)
+}
+
+priv fn ce_find_muted_input(node: CompNode, out_kind: SocketKind) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < node.inputs.len() {
+        let inp = node.inputs[i]
+        if inp.kind == out_kind && inp.link is .Some(_) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < node.inputs.len() {
+        let inp = node.inputs[j]
+        if inp.link is .Some(_) {
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < node.inputs.len() {
+        let inp = node.inputs[k]
+        if inp.kind == out_kind {
+            return .Some(k)
+        }
+        k += 1u64
+    }
+    .None
+}
+
+priv fn ce_eval_muted(
+    mut run: CeRun,
+    mut out: CeOut,
+    graph: CompositorGraph,
+    ctx: EvalContext,
+    passes: RenderPasses,
+    group_inputs: Map<str, CompValue>,
+    node_idx: u64,
+) -> Vec<CompValue> needs { std.sys.Fs } {
+    let tree = graph.trees[run.tree_idx]
+    let node = tree.nodes[node_idx]
+    let outs: Vec<CompValue> = Vec.with_capacity<CompValue>(node.outputs.len())
+    let oi: u64 = 0u64
+    while oi < node.outputs.len() {
+        let out_sock = node.outputs[oi]
+        let match_in = ce_find_muted_input(node, out_sock.kind)
+        if match_in is .Some(ii) {
+            let v = ce_eval_input(mut run, mut out, graph, ctx, passes, group_inputs, node_idx, ii)
+            let fk = graph.trees[run.tree_idx].nodes[node_idx].inputs[ii].kind
+            outs.push(v.convert(fk, out_sock.kind))
+        } else {
+            outs.push(CompValue.Single(out_sock.default))
+        }
+        oi += 1u64
+    }
+    outs
+}
+
+priv fn ce_eval_node(
+    mut run: CeRun,
+    mut out: CeOut,
+    graph: CompositorGraph,
+    ctx: EvalContext,
+    passes: RenderPasses,
+    group_inputs: Map<str, CompValue>,
+    node_idx: u64,
+) -> Vec<CompValue> needs { std.sys.Fs } {
+    if run.cache.get_view(node_idx) is .Some(cached) {
+        return cached.to_owned()
+    }
+    let tree = graph.trees[run.tree_idx]
+    let node = tree.nodes[node_idx]
+    if !run.visiting.insert(node_idx) {
+        ce_warn(mut out, "Compositor cycle detected at node '${node.name}' (${node.idname}); breaking link")
+        let outs: Vec<CompValue> = Vec.with_capacity<CompValue>(node.outputs.len())
+        let oi: u64 = 0u64
+        while oi < node.outputs.len() {
+            outs.push(CompValue.Single(node.outputs[oi].default))
+            oi += 1u64
+        }
+        return outs
+    }
+    let outs: Vec<CompValue> = if node.muted {
+        ce_eval_muted(mut run, mut out, graph, ctx, passes, group_inputs, node_idx)
+    } else {
+        ce_eval_node_inner(mut run, mut out, graph, ctx, passes, group_inputs, node_idx)
+    }
+    run.visiting.remove(node_idx)
+    run.cache.insert(node_idx, outs.clone())
+    outs
+}
+
+priv fn ce_eval_render_layers(
+    run: CeRun,
+    mut out: CeOut,
+    graph: CompositorGraph,
+    passes: RenderPasses,
+    ni: u64,
+) -> Vec<CompValue> {
+    let tree = graph.trees[run.tree_idx]
+    let node = tree.nodes[ni]
+    let outs: Vec<CompValue> = Vec.with_capacity<CompValue>(node.outputs.len())
+    let oi: u64 = 0u64
+    while oi < node.outputs.len() {
+        let o = node.outputs[oi]
+        let name = o.name
+        let val: CompValue = CompValue.color([0.0f32; 4])
+        if name == "Image" || name == "Combined" {
+            val = match passes.combined {
+                .Some(c) => CompValue.Image(c.clone()),
+                .None => CompValue.color([0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+            }
+        } else if name == "Alpha" {
+            let alpha_opt = passes.get("Alpha")
+            if alpha_opt is .Some(a) {
+                val = CompValue.Image(a.to_owned())
+            } else if passes.combined is .Some(c) {
+                val = map1(CompValue.Image(c.clone()), { p => [p[3], p[3], p[3], 1.0f32] })
+            } else {
+                val = CompValue.scalar(0.0f32)
+            }
+        } else {
+            let pass_opt = passes.get(name)
+            if pass_opt is .Some(p) {
+                val = CompValue.Image(p.to_owned())
+            } else {
+                let linked = ce_output_linked(tree, ni, oi)
+                if linked {
+                    ce_warn(mut out, "Compositor Render Layers pass '${name}' is not available; defaulting to zero")
+                }
+                if o.kind == SocketKind.Float {
+                    val = CompValue.scalar(0.0f32)
+                } else {
+                    val = CompValue.color([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+                }
+            }
+        }
+        outs.push(val)
+        oi += 1u64
+    }
+    outs
+}
+
+priv fn ce_eval_image_node(
+    run: CeRun,
+    mut out: CeOut,
+    graph: CompositorGraph,
+    ctx: EvalContext,
+    node_idx: u64,
+) -> Vec<CompValue> needs { std.sys.Fs } {
+    let tree = graph.trees[run.tree_idx]
+    let node = tree.nodes[node_idx]
+    let spec_opt: Option<ImageNodeSpec> = match node.data {
+        .Image(spec) => .Some(spec.clone()),
+        _ => .None,
+    }
+    let .Some(spec) = spec_opt else {
+        let outs: Vec<CompValue> = Vec.with_capacity<CompValue>(node.outputs.len())
+        let oi: u64 = 0u64
+        while oi < node.outputs.len() {
+            outs.push(CompValue.Single(node.outputs[oi].default))
+            oi += 1u64
+        }
+        return outs
+    }
+    let bytes_opt: Option<Vec<u8>> = .None
+    if spec.packed is .Some(packed) {
+        bytes_opt = .Some(packed.clone())
+    } else if spec.filepath.len() > 0u64 {
+        let path = resolve_blender_path(spec.filepath, ce_blend_dir(ctx, graph))
+        match ba_core.fs_read(path) {
+            .Ok(b) => { bytes_opt = .Some(b) }
+            .Err(e) => {
+                ce_warn(mut out, "Compositor Image node '${node.name}' could not read '${path}': ${e.message}")
+            }
+        }
+    }
+    if bytes_opt is .None {
+        return ce_fill_outputs(node, [
+            ("Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 0.0f32])),
+            ("Alpha", CompValue.scalar(0.0f32)),
+        ], .None)
+    }
+    let .Some(bytes) = bytes_opt else {
+        return ce_fill_outputs(node, [
+            ("Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 0.0f32])),
+            ("Alpha", CompValue.scalar(0.0f32)),
+        ], .None)
+    }
+    match decode_image_bytes(bytes, spec.colorspace, spec.alpha_mode) {
+        .Ok(img) => {
+            let cv = CompValue.image(img)
+            let alpha = map1(cv, { p => [p[3], p[3], p[3], 1.0f32] })
+            ce_fill_outputs(node, [("Image", cv), ("Alpha", alpha)], .None)
+        }
+        .Err(e) => {
+            ce_warn(mut out, "Compositor Image node '${node.name}' could not decode '${spec.name}': ${e.message}")
+            ce_fill_outputs(node, [
+                ("Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 0.0f32])),
+                ("Alpha", CompValue.scalar(0.0f32)),
+            ], .None)
+        }
+    }
+}
+
+priv fn ce_read_sampling(
+    mut run: CeRun,
+    mut out: CeOut,
+    graph: CompositorGraph,
+    ctx: EvalContext,
+    passes: RenderPasses,
+    group_inputs: Map<str, CompValue>,
+    ni: u64,
+) -> (Interpolation, ExtensionMode, ExtensionMode) needs { std.sys.Fs } {
+    let interp: Interpolation = if ce_has_inp(graph, run.tree_idx, ni, "Interpolation") {
+        let v = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Interpolation", CompValue.scalar(1.0f32))
+        Interpolation.from_i32(v.as_i32())
+    } else {
+        Interpolation.Bilinear
+    }
+    let ex: ExtensionMode = if ce_has_inp(graph, run.tree_idx, ni, "Extension X") {
+        let v = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Extension X", CompValue.scalar(0.0f32))
+        ExtensionMode.from_i32(v.as_i32())
+    } else {
+        ExtensionMode.Clip
+    }
+    let ey: ExtensionMode = if ce_has_inp(graph, run.tree_idx, ni, "Extension Y") {
+        let v = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Extension Y", CompValue.scalar(0.0f32))
+        ExtensionMode.from_i32(v.as_i32())
+    } else {
+        ExtensionMode.Clip
+    }
+    (interp, ex, ey)
+}
+
+priv fn ce_eval_group(
+    mut run: CeRun,
+    mut out: CeOut,
+    graph: CompositorGraph,
+    ctx: EvalContext,
+    passes: RenderPasses,
+    group_inputs: Map<str, CompValue>,
+    ni: u64,
+) -> Vec<CompValue> needs { std.sys.Fs } {
+    let tree = graph.trees[run.tree_idx]
+    let node = tree.nodes[ni]
+    let tree_index_opt: Option<u64> = match node.data {
+        .Group { tree_index } => .Some(tree_index),
+        _ => .None,
+    }
+    let .Some(tree_index) = tree_index_opt else {
+        ce_warn(mut out, "Compositor group node '${node.name}' has no bound node tree")
+        return ce_eval_muted(mut run, mut out, graph, ctx, passes, group_inputs, ni)
+    }
+    if !out.active_trees.insert(tree_index) {
+        ce_warn(mut out, "Recursive compositor node group '${node.name}' detected; skipping")
+        return ce_eval_muted(mut run, mut out, graph, ctx, passes, group_inputs, ni)
+    }
+    let bindings: Map<str, CompValue> = Map.new<str, CompValue>()
+    let ii: u64 = 0u64
+    while ii < node.inputs.len() {
+        let inp = node.inputs[ii]
+        if inp.identifier != "__extend__" {
+            let val = ce_eval_input(mut run, mut out, graph, ctx, passes, group_inputs, ni, ii)
+            bindings.insert(inp.identifier.clone(), val.clone())
+            if bindings.get_view_str(inp.name) is .None {
+                bindings.insert(inp.name.clone(), val)
+            }
+        }
+        ii += 1u64
+    }
+    let sub_tree = graph.trees[tree_index]
+    let out_node_idx = ce_pick_output(sub_tree.nodes, "NodeGroupOutput")
+    let sub_run = CeRun {
+        tree_idx: tree_index,
+        cache: Map.new<u64, Vec<CompValue>>(),
+        visiting: Set.new<u64>(),
+    }
+    let outs: Vec<CompValue> = Vec.with_capacity<CompValue>(node.outputs.len())
+    match out_node_idx {
+        .Some(oni) => {
+            let out_node = sub_tree.nodes[oni]
+            let oi: u64 = 0u64
+            while oi < node.outputs.len() {
+                let o = node.outputs[oi]
+                let pick_opt: Option<u64> = match out_node.find_input(o.identifier) {
+                    .Some(v) => .Some(v),
+                    .None => out_node.find_input(o.name),
+                }
+                if pick_opt is .Some(pi) {
+                    let v = ce_eval_input(mut sub_run, mut out, graph, ctx, passes, bindings, oni, pi)
+                    outs.push(v)
+                } else {
+                    outs.push(CompValue.Single(o.default))
+                }
+                oi += 1u64
+            }
+        }
+        .None => {
+            let oi: u64 = 0u64
+            while oi < node.outputs.len() {
+                outs.push(CompValue.Single(node.outputs[oi].default))
+                oi += 1u64
+            }
+        }
+    }
+    let fi: u64 = 0u64
+    while fi < sub_tree.nodes.len() {
+        let fn_node = sub_tree.nodes[fi]
+        if !fn_node.muted && fn_node.idname == "CompositorNodeOutputFile" {
+            ce_eval_file_output(mut sub_run, mut out, graph, ctx, passes, bindings, fi)
+        }
+        fi += 1u64
+    }
+    out.active_trees.remove(tree_index)
+    outs
+}
+
+priv fn ce_vec1(move a: CompValue) -> Vec<CompValue> {
+    let out: Vec<CompValue> = Vec.with_capacity<CompValue>(1u64)
+    out.push(move a)
+    out
+}
+
+priv fn ce_vec2(move a: CompValue, move b: CompValue) -> Vec<CompValue> {
+    let out: Vec<CompValue> = Vec.with_capacity<CompValue>(2u64)
+    out.push(move a)
+    out.push(move b)
+    out
+}
+
+priv fn ce_vec3(move a: CompValue, move b: CompValue, move c: CompValue) -> Vec<CompValue> {
+    let out: Vec<CompValue> = Vec.with_capacity<CompValue>(3u64)
+    out.push(move a)
+    out.push(move b)
+    out.push(move c)
+    out
+}
+
+priv fn ce_eval_node_inner(
+    mut run: CeRun,
+    mut out: CeOut,
+    graph: CompositorGraph,
+    ctx: EvalContext,
+    passes: RenderPasses,
+    group_inputs: Map<str, CompValue>,
+    ni: u64,
+) -> Vec<CompValue> needs { std.sys.Fs } {
+    let tree = graph.trees[run.tree_idx]
+    let node = tree.nodes[ni]
+    let id = node.idname
+    let dims: (u64, u64) = (ctx.width, ctx.height)
+
+    if id == "NodeReroute" {
+        let v = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 0u64, CompValue.color([0.0f32; 4]))
+        return ce_vec1(move v)
+    }
+    if id == "NodeGroupInput" {
+        let outs: Vec<CompValue> = Vec.with_capacity<CompValue>(node.outputs.len())
+        let oi: u64 = 0u64
+        while oi < node.outputs.len() {
+            let o = node.outputs[oi]
+            let v_opt: Option<view CompValue> = match group_inputs.get_view_str(o.identifier) {
+                .Some(v) => .Some(v),
+                .None => group_inputs.get_view_str(o.name),
+            }
+            if v_opt is .Some(v) {
+                outs.push(v.to_owned())
+            } else {
+                outs.push(CompValue.Single(o.default))
+            }
+            oi += 1u64
+        }
+        return outs
+    }
+    if id == "CompositorNodeGroup" {
+        return ce_eval_group(mut run, mut out, graph, ctx, passes, group_inputs, ni)
+    }
+    if id == "CompositorNodeRLayers" {
+        return ce_eval_render_layers(run, mut out, graph, passes, ni)
+    }
+    if id == "CompositorNodeImage" {
+        return ce_eval_image_node(run, mut out, graph, ctx, ni)
+    }
+    if id == "CompositorNodeRGB" || id == "ShaderNodeRGB" {
+        let c: [f32; 4] = if node.outputs.len() > 0u64 { node.outputs[0u64].default } else { [0.5f32, 0.5f32, 0.5f32, 1.0f32] }
+        return ce_vec1(move CompValue.color(c))
+    }
+    if id == "CompositorNodeValue" || id == "ShaderNodeValue" {
+        let v: f32 = if node.outputs.len() > 0u64 { node.outputs[0u64].default[0u64] } else { 0.5f32 }
+        return ce_vec1(move CompValue.scalar(v))
+    }
+    if id == "CompositorNodeNormal" {
+        let v: [f32; 4] = if node.outputs.len() > 0u64 { node.outputs[0u64].default } else { [0.0f32, 0.0f32, 1.0f32, 0.0f32] }
+        return ce_vec1(move CompValue.Single(v))
+    }
+    if id == "CompositorNodeBlankImage" {
+        let col = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Color", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32])).as_single()
+        let sz = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Size", CompValue.vector([dims.0.to_f32(), dims.1.to_f32(), 0.0f32])).as_single()
+        let w_raw = std.f32.round(sz[0u64]).to_i64()
+        let w_i = if w_raw < 1i64 { 1i64 } else { w_raw }
+        let h_raw = std.f32.round(sz[1u64]).to_i64()
+        let h_i = if h_raw < 1i64 { 1i64 } else { h_raw }
+        return ce_vec1(move CompValue.image(FloatImage.filled(w_i.to_u64(), h_i.to_u64(), col)))
+    }
+    if id == "CompositorNodeSceneTime" {
+        let frame = ctx.frame.to_f32()
+        let secs = frame / std.f32.max(graph.fps, 1e-3f32)
+        return ce_fill_outputs(node, [
+            ("Seconds", CompValue.scalar(secs)),
+            ("Frame", CompValue.scalar(frame)),
+        ], .None)
+    }
+    if id == "CompositorNodeImageCoordinates" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let coords = eval_image_coordinates(img)
+        return ce_fill_outputs(node, [
+            ("Uniform", coords.0),
+            ("Normalized", coords.1),
+            ("Pixel", coords.2),
+        ], .None)
+    }
+    if id == "CompositorNodeImageInfo" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let d: (u64, u64) = match img.dims() {
+            .Some(v) => v,
+            .None => (0u64, 0u64),
+        }
+        let dv = CompValue.vector([d.0.to_f32(), d.1.to_f32(), 0.0f32])
+        return ce_fill_outputs(node, [
+            ("Dimensions", dv.clone()),
+            ("Resolution", dv),
+            ("Location", CompValue.vector([0.0f32; 3])),
+            ("Rotation", CompValue.scalar(0.0f32)),
+            ("Scale", CompValue.vector([1.0f32, 1.0f32, 1.0f32])),
+        ], .None)
+    }
+
+    if id == "ShaderNodeMix" {
+        let sm_dt: i32 = 2i32
+        let sm_nu: bool = false
+        let sm_cf: bool = true
+        let sm_cr: bool = false
+        let sm_bm: BlendMode = BlendMode.Mix
+        match node.data {
+            .ShaderMix { data_type, non_uniform, clamp_factor, clamp_result, blend_mode } => {
+                sm_dt = data_type
+                sm_nu = non_uniform
+                sm_cf = clamp_factor
+                sm_cr = clamp_result
+                sm_bm = blend_mode
+            }
+            _ => {}
+        }
+        let outs: Vec<CompValue> = Vec.with_capacity<CompValue>(node.outputs.len())
+        let oi: u64 = 0u64
+        while oi < node.outputs.len() {
+            outs.push(CompValue.Single(node.outputs[oi].default))
+            oi += 1u64
+        }
+        if sm_dt == 0i32 {
+            let f = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Factor_Float", CompValue.scalar(0.5f32))
+            let a = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "A_Float", CompValue.scalar(0.0f32))
+            let b = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "B_Float", CompValue.scalar(0.0f32))
+            let r = eval_mix_float(f, a, b, sm_cf)
+            let target = match node.find_output("Result_Float") {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            if target < outs.len() {
+                outs[target] = r
+            }
+        } else if sm_dt == 1i32 {
+            let f: CompValue = if sm_nu {
+                ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Factor_Vector", CompValue.vector([0.5f32; 3]))
+            } else {
+                ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Factor_Float", CompValue.scalar(0.5f32))
+            }
+            let a = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "A_Vector", CompValue.vector([0.0f32; 3]))
+            let b = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "B_Vector", CompValue.vector([0.0f32; 3]))
+            let r = eval_mix_vector(f, a, b, sm_nu, sm_cf)
+            let target = match node.find_output("Result_Vector") {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            if target < outs.len() {
+                outs[target] = r
+            }
+        } else {
+            let f = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Factor_Float", CompValue.scalar(0.5f32))
+            let a = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "A_Color", CompValue.color([0.5f32, 0.5f32, 0.5f32, 1.0f32]))
+            let b = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "B_Color", CompValue.color([0.5f32, 0.5f32, 0.5f32, 1.0f32]))
+            let r = eval_mix_color(f, a, b, sm_bm, false, sm_cf, sm_cr, false)
+            let target = match node.find_output("Result_Color") {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            if target < outs.len() {
+                outs[target] = r
+            }
+        }
+        return outs
+    }
+    if id == "CompositorNodeMixRGB" {
+        let mx_bm: BlendMode = BlendMode.from_i32(node.custom1)
+        let mx_ua: bool = false
+        let mx_cr: bool = false
+        match node.data {
+            .LegacyMixRgb { blend_mode, use_alpha, clamp_result } => {
+                mx_bm = blend_mode
+                mx_ua = use_alpha
+                mx_cr = clamp_result
+            }
+            _ => {}
+        }
+        let f = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 0u64, CompValue.scalar(1.0f32))
+        let a = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 1u64, CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let b = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 2u64, CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let r = eval_mix_color(f, a, b, mx_bm, mx_ua, true, mx_cr, true)
+        return ce_vec1(move r)
+    }
+    if id == "CompositorNodeAlphaOver" {
+        if ce_has_inp(graph, run.tree_idx, ni, "Background") {
+            let bg = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Background", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+            let fg = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Foreground", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+            let fac = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Fac", CompValue.scalar(1.0f32))
+            let op = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Type", CompValue.scalar(0.0f32)).as_i32()
+            let straight = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Straight Alpha", CompValue.scalar(0.0f32)).as_bool()
+            return ce_vec1(move eval_alpha_over(bg, fg, fac, op, straight))
+        }
+        let fac = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 0u64, CompValue.scalar(1.0f32))
+        let bg = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 1u64, CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let fg = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 2u64, CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let straight_legacy: bool = match node.data {
+            .LegacyAlphaOver { use_premultiply, premul } => use_premultiply || premul > 0.5f32,
+            _ => node.custom1 != 0i32,
+        }
+        return ce_vec1(move eval_alpha_over(bg, fg, fac, 0i32, straight_legacy))
+    }
+    if id == "CompositorNodePremulKey" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let mode: i32 = if ce_has_inp(graph, run.tree_idx, ni, "Type") {
+            ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Type", CompValue.scalar(0.0f32)).as_i32()
+        } else {
+            node.custom1
+        }
+        return ce_vec1(move eval_alpha_convert(img, mode))
+    }
+    if id == "CompositorNodeColorBalance" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let fac = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Fac", CompValue.scalar(1.0f32))
+        if ce_has_inp(graph, run.tree_idx, ni, "Type") {
+            let method = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Type", CompValue.scalar(0.0f32)).as_i32()
+            let res: CompValue = CompValue.color([0.0f32; 4])
+            if method == 1i32 {
+                let bo = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Base Offset", CompValue.scalar(0.0f32))
+                let co = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Color Offset", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+                let bp = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Base Power", CompValue.scalar(1.0f32))
+                let cp = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Color Power", CompValue.color([1.0f32, 1.0f32, 1.0f32, 1.0f32]))
+                let bs = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Base Slope", CompValue.scalar(1.0f32))
+                let cs = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Color Slope", CompValue.color([1.0f32, 1.0f32, 1.0f32, 1.0f32]))
+                res = eval_color_balance_cdl(img, fac, bo, co, bp, cp, bs, cs)
+            } else if method == 2i32 {
+                let it = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Input Temperature", CompValue.scalar(6500.0f32)).as_f32()
+                let ii = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Input Tint", CompValue.scalar(10.0f32)).as_f32()
+                let ot = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Output Temperature", CompValue.scalar(6500.0f32)).as_f32()
+                let oi_t = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Output Tint", CompValue.scalar(10.0f32)).as_f32()
+                res = eval_color_balance_whitepoint(img, fac, it, ii, ot, oi_t)
+            } else {
+                let bl = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Base Lift", CompValue.scalar(0.0f32))
+                let cl = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Color Lift", CompValue.color([1.0f32, 1.0f32, 1.0f32, 1.0f32]))
+                let bg = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Base Gamma", CompValue.scalar(1.0f32))
+                let cg = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Color Gamma", CompValue.color([1.0f32, 1.0f32, 1.0f32, 1.0f32]))
+                let bn = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Base Gain", CompValue.scalar(1.0f32))
+                let cn = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Color Gain", CompValue.color([1.0f32, 1.0f32, 1.0f32, 1.0f32]))
+                res = eval_color_balance_lgg(img, fac, bl, cl, bg, cg, bn, cn)
+            }
+            return ce_vec1(move res)
+        }
+        match node.data {
+            .LegacyColorBalance {
+                method, lift, gamma, gain, offset, power, slope,
+                in_temp, in_tint, out_temp, out_tint
+            } => {
+                let res: CompValue = CompValue.color([0.0f32; 4])
+                if method == 1i32 {
+                    res = eval_color_balance_cdl(
+                        img, fac,
+                        CompValue.scalar(0.0f32),
+                        CompValue.color([offset[0u64], offset[1u64], offset[2u64], 1.0f32]),
+                        CompValue.scalar(1.0f32),
+                        CompValue.color([power[0u64], power[1u64], power[2u64], 1.0f32]),
+                        CompValue.scalar(1.0f32),
+                        CompValue.color([slope[0u64], slope[1u64], slope[2u64], 1.0f32]),
+                    )
+                } else if method == 2i32 {
+                    res = eval_color_balance_whitepoint(img, fac, in_temp, in_tint, out_temp, out_tint)
+                } else {
+                    res = eval_color_balance_lgg(
+                        img, fac,
+                        CompValue.scalar(0.0f32),
+                        CompValue.color([lift[0u64], lift[1u64], lift[2u64], 1.0f32]),
+                        CompValue.scalar(1.0f32),
+                        CompValue.color([gamma[0u64], gamma[1u64], gamma[2u64], 1.0f32]),
+                        CompValue.scalar(1.0f32),
+                        CompValue.color([gain[0u64], gain[1u64], gain[2u64], 1.0f32]),
+                    )
+                }
+                return ce_vec1(move res)
+            }
+            _ => {}
+        }
+        return ce_vec1(move img)
+    }
+    if id == "CompositorNodeHueSat" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let h = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Hue", CompValue.scalar(0.5f32))
+        let s = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Saturation", CompValue.scalar(1.0f32))
+        let v = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Value", CompValue.scalar(1.0f32))
+        let f = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Fac", CompValue.scalar(1.0f32))
+        return ce_vec1(move eval_hue_sat(img, h, s, v, f))
+    }
+    if id == "CompositorNodeBrightContrast" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let b = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Bright", CompValue.scalar(0.0f32))
+        let c = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Contrast", CompValue.scalar(0.0f32))
+        return ce_vec1(move eval_bright_contrast(img, b, c))
+    }
+    if id == "CompositorNodeCurveRGB" || id == "ShaderNodeRGBCurve" {
+        let img: CompValue = if ce_has_inp(graph, run.tree_idx, ni, "Image") {
+            ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        } else {
+            ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Color", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        }
+        let fac = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Fac", CompValue.scalar(1.0f32))
+        let black = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Black Level", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let white = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "White Level", CompValue.color([1.0f32, 1.0f32, 1.0f32, 1.0f32]))
+        let cm: BakedCurveMapping = match node.data {
+            .Curves(c) => c.get(),
+            _ => BakedCurveMapping.default(),
+        }
+        return ce_vec1(move eval_rgb_curves(img, fac, black, white, cm))
+    }
+    if id == "ShaderNodeFloatCurve" {
+        let fac = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Factor", CompValue.scalar(1.0f32))
+        let val = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Value", CompValue.scalar(0.0f32))
+        let cm_real: BakedCurveMapping = match node.data {
+            .Curves(c) => c.get(),
+            _ => BakedCurveMapping.default(),
+        }
+        return ce_vec1(move eval_float_curve(val, fac, cm_real.channels[0u64]))
+    }
+    if id == "ShaderNodeVectorCurve" {
+        let fac = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Fac", CompValue.scalar(1.0f32))
+        let val = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Vector", CompValue.vector([0.0f32; 3]))
+        let cm: BakedCurveMapping = match node.data {
+            .Curves(c) => c.get(),
+            _ => BakedCurveMapping.default(),
+        }
+        return ce_vec1(move eval_vector_curve(val, fac, cm))
+    }
+    if id == "CompositorNodeExposure" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let exp = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Exposure", CompValue.scalar(0.0f32))
+        return ce_vec1(move eval_exposure(img, exp))
+    }
+    if id == "ShaderNodeGamma" || id == "CompositorNodeGamma" {
+        let img: CompValue = if ce_has_inp(graph, run.tree_idx, ni, "Color") {
+            ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Color", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        } else {
+            ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        }
+        let g = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Gamma", CompValue.scalar(1.0f32))
+        return ce_vec1(move eval_gamma(img, g))
+    }
+    if id == "CompositorNodeInvert" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Color", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let fac = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Fac", CompValue.scalar(1.0f32))
+        let ic: bool = false
+        let ia: bool = false
+        if ce_has_inp(graph, run.tree_idx, ni, "Invert Color") {
+            ic = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Invert Color", CompValue.scalar(1.0f32)).as_bool()
+            ia = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Invert Alpha", CompValue.scalar(0.0f32)).as_bool()
+        } else {
+            ic = ((node.custom1 & 1i32) != 0i32) || node.custom1 == 0i32
+            ia = (node.custom1 & 2i32) != 0i32
+        }
+        return ce_vec1(move eval_invert(img, fac, ic, ia))
+    }
+    if id == "CompositorNodeTonemap" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let p: ToneMapParams = ToneMapParams { kind: 0i32, key: 0.0f32, balance: 0.0f32, gamma: 0.0f32, intensity: 0.0f32, contrast: 0.0f32, light_adaptation: 0.0f32, chromatic_adaptation: 0.0f32 }
+        if ce_has_inp(graph, run.tree_idx, ni, "Type") {
+            p = ToneMapParams {
+                kind: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Type", CompValue.scalar(0.0f32)).as_i32(),
+                key: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Key", CompValue.scalar(0.18f32)).as_f32(),
+                balance: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Balance", CompValue.scalar(1.0f32)).as_f32(),
+                gamma: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Gamma", CompValue.scalar(1.0f32)).as_f32(),
+                intensity: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Intensity", CompValue.scalar(0.0f32)).as_f32(),
+                contrast: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Contrast", CompValue.scalar(0.0f32)).as_f32(),
+                light_adaptation: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Light Adaptation", CompValue.scalar(1.0f32)).as_f32(),
+                chromatic_adaptation: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Chromatic Adaptation", CompValue.scalar(0.0f32)).as_f32(),
+            }
+        } else {
+            let legacy_opt: Option<ToneMapParams> = match node.data {
+                .LegacyToneMap(tp) => .Some(tp),
+                _ => .None,
+            }
+            if legacy_opt is .Some(tp) {
+                p = tp
+            } else {
+                p = ToneMapParams {
+                    kind: 0i32,
+                    key: 0.18f32,
+                    balance: 1.0f32,
+                    gamma: 1.0f32,
+                    intensity: 0.0f32,
+                    contrast: 0.0f32,
+                    light_adaptation: 1.0f32,
+                    chromatic_adaptation: 0.0f32,
+                }
+            }
+        }
+        return ce_vec1(move eval_tone_map(img, p))
+    }
+    if id == "CompositorNodeSetAlpha" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let a = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Alpha", CompValue.scalar(1.0f32))
+        let mode: i32 = if ce_has_inp(graph, run.tree_idx, ni, "Type") {
+            ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Type", CompValue.scalar(0.0f32)).as_i32()
+        } else {
+            node.custom1
+        }
+        return ce_vec1(move eval_set_alpha(img, a, mode))
+    }
+    if id == "CompositorNodeSeparateColor"
+        || id == "CompositorNodeSepRGBA"
+        || id == "CompositorNodeSepHSVA"
+        || id == "CompositorNodeSepYCCA"
+        || id == "CompositorNodeSepYUVA" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let sep_mode: u8 = 0u8
+        let sep_ycc: u8 = 0u8
+        if id == "CompositorNodeSepRGBA" {
+            sep_mode = 0u8
+            sep_ycc = 0u8
+        } else if id == "CompositorNodeSepHSVA" {
+            sep_mode = 1u8
+            sep_ycc = 0u8
+        } else if id == "CompositorNodeSepYCCA" {
+            sep_mode = 3u8
+            sep_ycc = node.custom1.to_u8()
+        } else if id == "CompositorNodeSepYUVA" {
+            sep_mode = 4u8
+            sep_ycc = 0u8
+        } else {
+            sep_mode = 0u8
+            sep_ycc = 0u8
+            match node.data {
+                .CombSepColor { mode, ycc_mode } => {
+                    sep_mode = mode
+                    sep_ycc = ycc_mode
+                }
+                _ => {}
+            }
+        }
+        let sep = eval_separate_color(img, sep_mode, sep_ycc)
+        let outv: Vec<CompValue> = Vec.with_capacity<CompValue>(4u64)
+        outv.push(sep[0u64].clone())
+        outv.push(sep[1u64].clone())
+        outv.push(sep[2u64].clone())
+        outv.push(sep[3u64].clone())
+        return outv
+    }
+    if id == "CompositorNodeCombineColor"
+        || id == "CompositorNodeCombRGBA"
+        || id == "CompositorNodeCombHSVA"
+        || id == "CompositorNodeCombYCCA"
+        || id == "CompositorNodeCombYUVA" {
+        let c0 = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 0u64, CompValue.scalar(0.0f32))
+        let c1 = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 1u64, CompValue.scalar(0.0f32))
+        let c2 = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 2u64, CompValue.scalar(0.0f32))
+        let a = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 3u64, CompValue.scalar(1.0f32))
+        let comb_mode: u8 = 0u8
+        let comb_ycc: u8 = 0u8
+        if id == "CompositorNodeCombRGBA" {
+            comb_mode = 0u8
+            comb_ycc = 0u8
+        } else if id == "CompositorNodeCombHSVA" {
+            comb_mode = 1u8
+            comb_ycc = 0u8
+        } else if id == "CompositorNodeCombYCCA" {
+            comb_mode = 3u8
+            comb_ycc = node.custom1.to_u8()
+        } else if id == "CompositorNodeCombYUVA" {
+            comb_mode = 4u8
+            comb_ycc = 0u8
+        } else {
+            comb_mode = 0u8
+            comb_ycc = 0u8
+            match node.data {
+                .CombSepColor { mode, ycc_mode } => {
+                    comb_mode = mode
+                    comb_ycc = ycc_mode
+                }
+                _ => {}
+            }
+        }
+        return ce_vec1(move eval_combine_color(c0, c1, c2, a, comb_mode, comb_ycc))
+    }
+    if id == "CompositorNodeRGBToBW" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        return ce_vec1(move eval_rgb_to_bw(img))
+    }
+    if id == "CompositorNodeConvertColorSpace" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        match node.data {
+            .ConvertColorSpace { from, to } => {
+                return ce_vec1(move eval_convert_color_space(img, from, to))
+            }
+            _ => {
+                return ce_vec1(move eval_convert_color_space(img, "", ""))
+            }
+        }
+    }
+    if id == "CompositorNodePosterize" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        let steps = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Steps", CompValue.scalar(8.0f32))
+        return ce_vec1(move eval_posterize(img, steps))
+    }
+    if id == "ShaderNodeValToRGB" || id == "CompositorNodeValToRGB" {
+        let fac = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Fac", CompValue.scalar(0.5f32))
+        let ramp: ColorRampData = match node.data {
+            .ColorRamp(r) => r.clone(),
+            _ => ColorRampData.default(),
+        }
+        let (c, a) = eval_color_ramp(fac, ramp)
+        return ce_vec2(move c, move a)
+    }
+
+    if id == "CompositorNodeBlur" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        if ce_has_inp(graph, run.tree_idx, ni, "Type") {
+            let size = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Size", CompValue.vector([0.0f32; 3]))
+            let kind = BlurType.from_i32(ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Type", CompValue.scalar(5.0f32)).as_i32())
+            let ext = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Extend Bounds", CompValue.scalar(0.0f32)).as_bool()
+            let sep = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Separable", CompValue.scalar(1.0f32)).as_bool()
+            return ce_vec1(move eval_blur(img, size, kind, ext, sep))
+        }
+        match node.data {
+            .LegacyBlur {
+                sizex, sizey, relative, percentx, percenty,
+                filter_type, bokeh, extend_bounds
+            } => {
+                let d: (u64, u64) = match img.dims() {
+                    .Some(v) => v,
+                    .None => dims,
+                }
+                let bx: f32 = 0.0f32
+                let by: f32 = 0.0f32
+                if relative {
+                    bx = d.0.to_f32() * percentx * 0.01f32
+                    by = d.1.to_f32() * percenty * 0.01f32
+                } else {
+                    bx = sizex
+                    by = sizey
+                }
+                let sf = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Size", CompValue.scalar(1.0f32))
+                let size = map1(sf, { p => [bx * p[0u64], by * p[0u64], 0.0f32, 0.0f32] })
+                return ce_vec1(move eval_blur(img, size, filter_type, extend_bounds, !bokeh))
+            }
+            _ => {}
+        }
+        return ce_vec1(move img)
+    }
+    if id == "CompositorNodeBokehImage" {
+        let flaps = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Flaps", CompValue.scalar(5.0f32)).as_i32()
+        let angle = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Angle", CompValue.scalar(0.0f32)).as_f32()
+        let round = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Roundness", CompValue.scalar(0.0f32)).as_f32()
+        let cat = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Catadioptric Size", CompValue.scalar(0.0f32)).as_f32()
+        let shift = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Color Shift", CompValue.scalar(0.0f32)).as_f32()
+        let kernel = make_bokeh_kernel(129u64, flaps, angle, round, cat, shift)
+        return ce_vec1(move CompValue.image(move kernel))
+    }
+    if id == "CompositorNodeBokehBlur" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let bokeh = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Bokeh", CompValue.color([1.0f32; 4]))
+        let size = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Size", CompValue.scalar(1.0f32))
+        let mask = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Mask", CompValue.scalar(1.0f32))
+        let ext = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Extend Bounds", CompValue.scalar(0.0f32)).as_bool()
+        return ce_vec1(move eval_bokeh_blur(img, bokeh, size, mask, ext))
+    }
+    if id == "CompositorNodeGlare" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let p: GlareParams = GlareParams.default()
+        if ce_has_inp(graph, run.tree_idx, ni, "Type") {
+            let tint = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Tint", CompValue.color([1.0f32; 4])).as_single()
+            p = GlareParams {
+                kind: GlareKind.from_i32(ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Type", CompValue.scalar(4.0f32)).as_i32()),
+                quality: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Quality", CompValue.scalar(1.0f32)).as_i32(),
+                threshold: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Highlights Threshold", CompValue.scalar(1.0f32)).as_f32(),
+                smoothness: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Highlights Smoothness", CompValue.scalar(0.1f32)).as_f32(),
+                clamp_highlights: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Clamp Highlights", CompValue.scalar(0.0f32)).as_bool(),
+                max_highlights: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Maximum Highlights", CompValue.scalar(10.0f32)).as_f32(),
+                strength: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Strength", CompValue.scalar(1.0f32)).as_f32(),
+                saturation: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Saturation", CompValue.scalar(1.0f32)).as_f32(),
+                tint: [tint[0u64], tint[1u64], tint[2u64]],
+                size: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Size", CompValue.scalar(0.5f32)).as_f32(),
+                streaks: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Streaks", CompValue.scalar(4.0f32)).as_i32(),
+                streaks_angle: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Streaks Angle", CompValue.scalar(0.0f32)).as_f32(),
+                iterations: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Iterations", CompValue.scalar(3.0f32)).as_i32(),
+                fade: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Fade", CompValue.scalar(0.9f32)).as_f32(),
+                color_modulation: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Color Modulation", CompValue.scalar(0.25f32)).as_f32(),
+                diagonal: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Diagonal Star", CompValue.scalar(0.0f32)).as_bool(),
+            }
+        } else {
+            let legacy_opt: Option<GlareParams> = match node.data {
+                .LegacyGlare(gp) => .Some(gp.clone()),
+                _ => .None,
+            }
+            if legacy_opt is .Some(gp) {
+                p = gp
+            } else {
+                p = GlareParams.default()
+            }
+        }
+        let gr = eval_glare(img, p)
+        return ce_fill_outputs(node, [
+            ("Image", gr.0),
+            ("Glare", gr.1),
+            ("Highlights", gr.2),
+        ], .None)
+    }
+    if id == "CompositorNodeDefocus" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let z = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Z", CompValue.scalar(1.0f32))
+        match node.data {
+            .Defocus { params, camera } => {
+                let cam: CameraParams = CameraParams.default()
+                if ctx.camera is .Some(c) {
+                    cam = c
+                } else if camera is .Some(c) {
+                    cam = c
+                } else {
+                    cam = graph.camera
+                }
+                return ce_vec1(move eval_defocus(img, z, params, cam))
+            }
+            _ => {
+                return ce_vec1(move img)
+            }
+        }
+    }
+    if id == "CompositorNodeLensdist" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let ld_proj: bool = false
+        let ld_fit: bool = false
+        if ce_has_inp(graph, run.tree_idx, ni, "Type") {
+            ld_proj = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Type", CompValue.scalar(0.0f32)).as_i32() == 1i32
+            ld_fit = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Fit", CompValue.scalar(0.0f32)).as_bool()
+        } else {
+            let legacy_opt: Option<(bool, bool)> = match node.data {
+                .LegacyLensDist { projector, fit } => .Some((projector, fit)),
+                _ => .None,
+            }
+            if legacy_opt is .Some(v) {
+                ld_proj = v.0
+                ld_fit = v.1
+            } else {
+                ld_proj = false
+                ld_fit = false
+            }
+        }
+        let dist: f32 = 0.0f32
+        if ce_has_inp(graph, run.tree_idx, ni, "Distortion") {
+            dist = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Distortion", CompValue.scalar(0.0f32)).as_f32()
+        } else {
+            dist = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Distort", CompValue.scalar(0.0f32)).as_f32()
+        }
+        let disp = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Dispersion", CompValue.scalar(0.0f32)).as_f32()
+        return ce_vec1(move eval_lens_distortion(img, ld_proj, dist, disp, ld_fit))
+    }
+    if id == "CompositorNodeDenoise" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let alb = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Albedo", CompValue.color([0.0f32; 4]))
+        let nrm = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Normal", CompValue.vector([0.0f32; 3]))
+        return ce_vec1(move eval_denoise(img, alb, nrm, ctx.already_denoised))
+    }
+    if id == "CompositorNodeFilter" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let fac = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Fac", CompValue.scalar(1.0f32))
+        let ft: i32 = if ce_has_inp(graph, run.tree_idx, ni, "Type") {
+            ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Type", CompValue.scalar(0.0f32)).as_i32()
+        } else {
+            node.custom1
+        }
+        return ce_vec1(move eval_filter(img, fac, ft))
+    }
+    if id == "CompositorNodeDilateErode" {
+        let mask = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Mask", CompValue.scalar(0.0f32))
+        let de_size: i32 = 0i32
+        let de_mode: i32 = 0i32
+        let de_fsize: f32 = 0.0f32
+        let de_falloff: i32 = 0i32
+        if ce_has_inp(graph, run.tree_idx, ni, "Type") {
+            de_size = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Size", CompValue.scalar(0.0f32)).as_i32()
+            de_mode = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Type", CompValue.scalar(0.0f32)).as_i32()
+            de_fsize = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Falloff Size", CompValue.scalar(0.0f32)).as_f32()
+            de_falloff = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Falloff", CompValue.scalar(0.0f32)).as_i32()
+        } else {
+            de_size = node.custom2
+            de_mode = node.custom1
+            de_fsize = node.custom3
+            de_falloff = 0i32
+        }
+        return ce_vec1(move eval_dilate_erode(mask, de_size, de_mode, de_fsize, de_falloff))
+    }
+    if id == "CompositorNodeBilateralblur" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let det = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Determinator", CompValue.color([0.0f32; 4]))
+        let bl_size: i32 = 0i32
+        let bl_thresh: f32 = 0.0f32
+        if ce_has_inp(graph, run.tree_idx, ni, "Size") {
+            bl_size = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Size", CompValue.scalar(3.0f32)).as_i32()
+            bl_thresh = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Threshold", CompValue.scalar(0.1f32)).as_f32()
+        } else {
+            let legacy_opt: Option<(i32, f32)> = match node.data {
+                .LegacyBilateral { size, threshold } => .Some((size, threshold)),
+                _ => .None,
+            }
+            if legacy_opt is .Some(v) {
+                bl_size = v.0
+                bl_thresh = v.1
+            } else {
+                bl_size = 3i32
+                bl_thresh = 0.1f32
+            }
+        }
+        return ce_vec1(move eval_bilateral_blur(img, det, bl_size, bl_thresh))
+    }
+    if id == "CompositorNodeDBlur" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let db_samples: i32 = 0i32
+        let db_center: [f32; 2] = [0.0f32, 0.0f32]
+        let db_rot: f32 = 0.0f32
+        let db_sc: f32 = 0.0f32
+        let db_amt: f32 = 0.0f32
+        let db_dir: f32 = 0.0f32
+        if ce_has_inp(graph, run.tree_idx, ni, "Samples") {
+            let c = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Center", CompValue.vector([0.5f32, 0.5f32, 0.0f32])).as_single()
+            db_samples = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Samples", CompValue.scalar(1.0f32)).as_i32()
+            db_center = [c[0u64], c[1u64]]
+            db_rot = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Rotation", CompValue.scalar(0.0f32)).as_f32()
+            db_sc = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Scale", CompValue.scalar(0.0f32)).as_f32()
+            db_amt = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Translation Amount", CompValue.scalar(0.0f32)).as_f32()
+            db_dir = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Translation Direction", CompValue.scalar(0.0f32)).as_f32()
+        } else {
+            let legacy_opt: Option<(i32, [f32; 2], f32, f32, f32, f32)> = match node.data {
+                .LegacyDBlur { samples, center, rotation, scale, amount, direction } =>
+                    .Some((samples, center, rotation, scale, amount, direction)),
+                _ => .None,
+            }
+            if legacy_opt is .Some(v) {
+                db_samples = v.0
+                db_center = v.1
+                db_rot = v.2
+                db_sc = v.3
+                db_amt = v.4
+                db_dir = v.5
+            } else {
+                db_samples = 1i32
+                db_center = [0.5f32, 0.5f32]
+                db_rot = 0.0f32
+                db_sc = 0.0f32
+                db_amt = 0.0f32
+                db_dir = 0.0f32
+            }
+        }
+        return ce_vec1(move eval_directional_blur(img, db_samples, db_center, db_rot, db_sc, db_amt, db_dir))
+    }
+    if id == "CompositorNodePixelate" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Color", CompValue.color([0.0f32; 4]))
+        let sz = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Size", CompValue.scalar(1.0f32)).as_i32()
+        return ce_vec1(move eval_pixelate(img, sz))
+    }
+    if id == "CompositorNodeCryptomatteV2" || id == "CompositorNodeCryptomatte" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let c_layer_name: str = "CryptoObject"
+        let c_target_bits: Vec<u32> = Vec.new<u32>()
+        match node.data {
+            .Cryptomatte { layer_name, target_bits, .. } => {
+                c_layer_name = layer_name.clone()
+                c_target_bits = target_bits.clone()
+            }
+            _ => {}
+        }
+        let cm_img: CompValue = CompValue.color([0.0f32; 4])
+        let cm_matte: CompValue = CompValue.color([0.0f32; 4])
+        let cm_pick: CompValue = CompValue.color([0.0f32; 4])
+        if id == "CompositorNodeCryptomatte" {
+            let owned: Vec<FloatImage> = Vec.new<FloatImage>()
+            let ii: u64 = 1u64
+            while ii < node.inputs.len() {
+                let val = ce_eval_input(mut run, mut out, graph, ctx, passes, group_inputs, ni, ii)
+                let img_opt: Option<FloatImage> = match val {
+                    .Image(im) => .Some(im),
+                    _ => .None,
+                }
+                if img_opt is .Some(im) {
+                    owned.push(im)
+                }
+                ii += 1u64
+            }
+            let triple = eval_cryptomatte(img, owned, c_target_bits, dims)
+            cm_img = triple.0
+            cm_matte = triple.1
+            cm_pick = triple.2
+        } else {
+            let layers_view = passes.cryptomatte_layers(c_layer_name)
+            let layers: Vec<FloatImage> = Vec.with_capacity<FloatImage>(layers_view.len())
+            let li: u64 = 0u64
+            while li < layers_view.len() {
+                layers.push(layers_view[li].to_owned())
+                li += 1u64
+            }
+            if layers.len() == 0u64 {
+                ce_warn(mut out, "Compositor Cryptomatte node '${node.name}' requested layer '${c_layer_name}' which is not present in render passes")
+            }
+            let triple = eval_cryptomatte(img, layers, c_target_bits, dims)
+            cm_img = triple.0
+            cm_matte = triple.1
+            cm_pick = triple.2
+        }
+        return ce_fill_outputs(node, [
+            ("Image", cm_img),
+            ("Matte", cm_matte),
+            ("Pick", cm_pick),
+        ], .None)
+    }
+    if id == "CompositorNodeIDMask" {
+        let idv = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "ID value", CompValue.scalar(0.0f32))
+        let idx: i32 = 0i32
+        let aa: bool = false
+        if ce_has_inp(graph, run.tree_idx, ni, "Index") {
+            idx = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Index", CompValue.scalar(0.0f32)).as_i32()
+            aa = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Anti-Alias", CompValue.scalar(0.0f32)).as_bool()
+        } else {
+            idx = node.custom1
+            aa = node.custom2 != 0i32
+        }
+        return ce_vec1(move eval_id_mask(idv, idx, aa))
+    }
+    if id == "CompositorNodeColorMatte" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let key = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Key Color", CompValue.color([1.0f32; 4]))
+        let h: CompValue = CompValue.scalar(0.0f32)
+        let s: CompValue = CompValue.scalar(0.0f32)
+        let v: CompValue = CompValue.scalar(0.0f32)
+        if ce_has_inp(graph, run.tree_idx, ni, "Hue") {
+            h = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Hue", CompValue.scalar(0.01f32))
+            s = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Saturation", CompValue.scalar(0.1f32))
+            v = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Value", CompValue.scalar(0.1f32))
+        } else {
+            let legacy_opt: Option<(f32, f32, f32)> = match node.data {
+                .LegacyChroma { t1, t2, t3 } => .Some((t1, t2, t3)),
+                _ => .None,
+            }
+            if legacy_opt is .Some(vals) {
+                h = CompValue.scalar(vals.0)
+                s = CompValue.scalar(vals.1)
+                v = CompValue.scalar(vals.2)
+            } else {
+                h = CompValue.scalar(0.01f32)
+                s = CompValue.scalar(0.1f32)
+                v = CompValue.scalar(0.1f32)
+            }
+        }
+        let pair = eval_color_key(img, key, h, s, v)
+        let oi = pair.0
+        let om = pair.1
+        return ce_vec2(move oi, move om)
+    }
+    if id == "CompositorNodeChromaMatte" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let key = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Key Color", CompValue.color([0.0f32, 1.0f32, 0.0f32, 1.0f32]))
+        let cmn: f32 = 0.0f32
+        let cmx: f32 = 0.0f32
+        let cfo: f32 = 0.0f32
+        if ce_has_inp(graph, run.tree_idx, ni, "Minimum") {
+            cmn = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Minimum", CompValue.scalar(0.1f32)).as_f32()
+            cmx = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Maximum", CompValue.scalar(0.3f32)).as_f32()
+            cfo = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Falloff", CompValue.scalar(1.0f32)).as_f32()
+        } else {
+            let legacy_opt: Option<(f32, f32, f32)> = match node.data {
+                .LegacyChroma { t1, t2, t3 } => .Some((t1, t2, t3)),
+                _ => .None,
+            }
+            if legacy_opt is .Some(vals) {
+                cmn = ba_core.to_radians_f32(vals.1)
+                cmx = ba_core.to_radians_f32(vals.0)
+                cfo = vals.2
+            } else {
+                cmn = 0.1f32
+                cmx = 0.3f32
+                cfo = 1.0f32
+            }
+        }
+        let pair = eval_chroma_key(img, key, cmn, cmx, cfo)
+        let oi = pair.0
+        let om = pair.1
+        return ce_vec2(move oi, move om)
+    }
+    if id == "CompositorNodeLumaMatte" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let lmn: f32 = 0.0f32
+        let lmx: f32 = 0.0f32
+        if ce_has_inp(graph, run.tree_idx, ni, "Minimum") {
+            lmn = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Minimum", CompValue.scalar(0.0f32)).as_f32()
+            lmx = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Maximum", CompValue.scalar(1.0f32)).as_f32()
+        } else {
+            let legacy_opt: Option<(f32, f32)> = match node.data {
+                .LegacyChroma { t1, t2, .. } => .Some((t2, t1)),
+                _ => .None,
+            }
+            if legacy_opt is .Some(vals) {
+                lmn = vals.0
+                lmx = vals.1
+            } else {
+                lmn = 0.0f32
+                lmx = 1.0f32
+            }
+        }
+        let pair = eval_luma_key(img, lmn, lmx)
+        let oi = pair.0
+        let om = pair.1
+        return ce_vec2(move oi, move om)
+    }
+    if id == "CompositorNodeKeying" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let key = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Key Color", CompValue.color([0.0f32, 1.0f32, 0.0f32, 1.0f32]))
+        let garb = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Garbage Matte", CompValue.scalar(0.0f32))
+        let core = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Core Matte", CompValue.scalar(0.0f32))
+        let kp: KeyingParams = KeyingParams { pre_blur: 0i32, screen_balance: 0.5f32, black_level: 0.0f32, white_level: 1.0f32, edge_size: 3i32, edge_tolerance: 0.1f32, post_blur: 0i32, dilate_size: 0i32, feather_size: 0i32, feather_falloff: 0i32, despill_strength: 1.0f32, despill_balance: 0.5f32 }
+        if ce_has_inp(graph, run.tree_idx, ni, "Key Balance") {
+            kp = KeyingParams {
+                pre_blur: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Preprocess Blur Size", CompValue.scalar(0.0f32)).as_i32(),
+                screen_balance: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Key Balance", CompValue.scalar(0.5f32)).as_f32(),
+                black_level: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Black Level", CompValue.scalar(0.0f32)).as_f32(),
+                white_level: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "White Level", CompValue.scalar(1.0f32)).as_f32(),
+                edge_size: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Edge Search Size", CompValue.scalar(3.0f32)).as_i32(),
+                edge_tolerance: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Edge Tolerance", CompValue.scalar(0.1f32)).as_f32(),
+                post_blur: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Postprocess Blur Size", CompValue.scalar(0.0f32)).as_i32(),
+                dilate_size: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Postprocess Dilate Size", CompValue.scalar(0.0f32)).as_i32(),
+                feather_size: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Postprocess Feather Size", CompValue.scalar(0.0f32)).as_i32(),
+                feather_falloff: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Feather Falloff", CompValue.scalar(0.0f32)).as_i32(),
+                despill_strength: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Despill Strength", CompValue.scalar(1.0f32)).as_f32(),
+                despill_balance: ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Despill Balance", CompValue.scalar(0.5f32)).as_f32(),
+            }
+        } else {
+            let legacy_opt: Option<KeyingParams> = match node.data {
+                .LegacyKeying(p) => .Some(p),
+                _ => .None,
+            }
+            if legacy_opt is .Some(p) {
+                kp = p
+            } else {
+                kp = KeyingParams {
+                    pre_blur: 0i32,
+                    screen_balance: 0.5f32,
+                    black_level: 0.0f32,
+                    white_level: 1.0f32,
+                    edge_size: 3i32,
+                    edge_tolerance: 0.1f32,
+                    post_blur: 0i32,
+                    dilate_size: 0i32,
+                    feather_size: 0i32,
+                    feather_falloff: 0i32,
+                    despill_strength: 1.0f32,
+                    despill_balance: 0.5f32,
+                }
+            }
+        }
+        let triple = eval_keying(img, key, garb, core, kp)
+        let oi = triple.0
+        let om = triple.1
+        let oe = triple.2
+        return ce_vec3(move oi, move om, move oe)
+    }
+    if id == "CompositorNodeBoxMask" || id == "CompositorNodeEllipseMask" {
+        let is_ellipse = id == "CompositorNodeEllipseMask"
+        let base = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Mask", CompValue.scalar(0.0f32))
+        let val = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Value", CompValue.scalar(1.0f32))
+        let sm_op: i32 = 0i32
+        let sm_pos: [f32; 2] = [0.5f32, 0.5f32]
+        let sm_size: [f32; 2] = [0.2f32, 0.1f32]
+        let sm_rot: f32 = 0.0f32
+        if ce_has_inp(graph, run.tree_idx, ni, "Position") {
+            let p = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Position", CompValue.vector([0.5f32, 0.5f32, 0.0f32])).as_single()
+            let s = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Size", CompValue.vector([0.2f32, 0.1f32, 0.0f32])).as_single()
+            sm_op = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Operation", CompValue.scalar(0.0f32)).as_i32()
+            sm_pos = [p[0u64], p[1u64]]
+            sm_size = [s[0u64], s[1u64]]
+            sm_rot = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Rotation", CompValue.scalar(0.0f32)).as_f32()
+        } else {
+            let legacy_opt: Option<(i32, [f32; 2], [f32; 2], f32)> = match node.data {
+                .LegacyShapeMask { op, pos, size, rotation } => .Some((op, pos, size, rotation)),
+                _ => .None,
+            }
+            if legacy_opt is .Some(v) {
+                sm_op = v.0
+                sm_pos = v.1
+                sm_size = v.2
+                sm_rot = v.3
+            } else {
+                sm_op = 0i32
+                sm_pos = [0.5f32, 0.5f32]
+                sm_size = [0.2f32, 0.1f32]
+                sm_rot = 0.0f32
+            }
+        }
+        return ce_vec1(move eval_shape_mask(is_ellipse, sm_op, base, val, sm_pos, sm_size, sm_rot, dims))
+    }
+    if id == "CompositorNodeTranslate" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let x = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "X", CompValue.scalar(0.0f32)).as_f32()
+        let y = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Y", CompValue.scalar(0.0f32)).as_f32()
+        let s = ce_read_sampling(mut run, mut out, graph, ctx, passes, group_inputs, ni)
+        return ce_vec1(move eval_transform(img, x, y, 0.0f32, 1.0f32, 1.0f32, s.0, s.1, s.2, .None))
+    }
+    if id == "CompositorNodeRotate" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let ang: f32 = if ce_has_inp(graph, run.tree_idx, ni, "Angle") {
+            ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Angle", CompValue.scalar(0.0f32)).as_f32()
+        } else {
+            ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Degr", CompValue.scalar(0.0f32)).as_f32()
+        }
+        let s = ce_read_sampling(mut run, mut out, graph, ctx, passes, group_inputs, ni)
+        return ce_vec1(move eval_transform(img, 0.0f32, 0.0f32, ang, 1.0f32, 1.0f32, s.0, s.1, s.2, .None))
+    }
+    if id == "CompositorNodeScale" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let st: i32 = if ce_has_inp(graph, run.tree_idx, ni, "Type") {
+            ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Type", CompValue.scalar(0.0f32)).as_i32()
+        } else {
+            node.custom1
+        }
+        let x = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "X", CompValue.scalar(1.0f32)).as_f32()
+        let y = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Y", CompValue.scalar(1.0f32)).as_f32()
+        let ft: i32 = if ce_has_inp(graph, run.tree_idx, ni, "Frame Type") {
+            ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Frame Type", CompValue.scalar(0.0f32)).as_i32()
+        } else {
+            node.custom2
+        }
+        let s = ce_read_sampling(mut run, mut out, graph, ctx, passes, group_inputs, ni)
+        return ce_vec1(move eval_scale(img, st, x, y, ft, s.0, s.1, s.2, dims))
+    }
+    if id == "CompositorNodeTransform" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let x = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "X", CompValue.scalar(0.0f32)).as_f32()
+        let y = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Y", CompValue.scalar(0.0f32)).as_f32()
+        let ang = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Angle", CompValue.scalar(0.0f32)).as_f32()
+        let sc = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Scale", CompValue.scalar(1.0f32)).as_f32()
+        let s = ce_read_sampling(mut run, mut out, graph, ctx, passes, group_inputs, ni)
+        return ce_vec1(move eval_transform(img, x, y, ang, sc, sc, s.0, s.1, s.2, .None))
+    }
+    if id == "CompositorNodeCrop" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let x = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "X", CompValue.scalar(0.0f32)).as_i32()
+        let y = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Y", CompValue.scalar(0.0f32)).as_i32()
+        let w = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Width", CompValue.scalar(dims.0.to_f32())).as_i32()
+        let h = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Height", CompValue.scalar(dims.1.to_f32())).as_i32()
+        let ac = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Alpha Crop", CompValue.scalar(0.0f32)).as_bool()
+        return ce_vec1(move eval_crop(img, x, y, w, h, ac))
+    }
+    if id == "CompositorNodeFlip" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let fx: bool = false
+        let fy: bool = false
+        if ce_has_inp(graph, run.tree_idx, ni, "Flip X") {
+            fx = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Flip X", CompValue.scalar(0.0f32)).as_bool()
+            fy = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Flip Y", CompValue.scalar(0.0f32)).as_bool()
+        } else if node.custom1 == 0i32 {
+            fx = true
+            fy = false
+        } else if node.custom1 == 1i32 {
+            fx = false
+            fy = true
+        } else {
+            fx = true
+            fy = true
+        }
+        return ce_vec1(move eval_flip(img, fx, fy))
+    }
+    if id == "CompositorNodeMapUV" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let uv = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "UV", CompValue.vector([0.0f32; 3]))
+        let s = ce_read_sampling(mut run, mut out, graph, ctx, passes, group_inputs, ni)
+        return ce_vec1(move eval_map_uv(img, uv, s.0, s.1, s.2))
+    }
+    if id == "CompositorNodeDisplace" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let disp: CompValue = CompValue.vector([0.0f32; 3])
+        if ce_has_inp(graph, run.tree_idx, ni, "Displacement") {
+            disp = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Displacement", CompValue.vector([0.0f32; 3]))
+        } else {
+            let v = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Vector", CompValue.vector([0.0f32; 3]))
+            let xs = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "X Scale", CompValue.scalar(0.0f32)).as_f32()
+            let ys = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Y Scale", CompValue.scalar(0.0f32)).as_f32()
+            disp = map1(v, { p => [p[0u64] * xs, p[1u64] * ys, 0.0f32, 0.0f32] })
+        }
+        let s = ce_read_sampling(mut run, mut out, graph, ctx, passes, group_inputs, ni)
+        return ce_vec1(move eval_displace(img, disp, s.0, s.1, s.2))
+    }
+    if id == "ShaderNodeMath" || id == "CompositorNodeMath" {
+        let math_opt: Option<(i32, bool)> = match node.data {
+            .Math { op, clamp } => .Some((op, clamp)),
+            _ => .None,
+        }
+        let op: i32 = 0i32
+        let clamp: bool = false
+        if math_opt is .Some(v) {
+            op = v.0
+            clamp = v.1
+        } else {
+            op = node.custom1
+            clamp = node.custom2 != 0i32
+        }
+        let a = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 0u64, CompValue.scalar(0.0f32))
+        let b = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 1u64, CompValue.scalar(0.0f32))
+        let c = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 2u64, CompValue.scalar(0.0f32))
+        return ce_vec1(move eval_math(op, a, b, c, clamp))
+    }
+    if id == "ShaderNodeVectorMath" {
+        let vm_opt: Option<i32> = match node.data {
+            .VectorMath { op } => .Some(op),
+            _ => .None,
+        }
+        let op: i32 = if vm_opt is .Some(v) { v } else { node.custom1 }
+        let a = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 0u64, CompValue.vector([0.0f32; 3]))
+        let b = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 1u64, CompValue.vector([0.0f32; 3]))
+        let c = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 2u64, CompValue.vector([0.0f32; 3]))
+        let s = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Scale", CompValue.scalar(1.0f32))
+        let pair = eval_vector_math(op, a, b, c, s)
+        return ce_fill_outputs(node, [
+            ("Vector", pair.0),
+            ("Value", pair.1),
+        ], .None)
+    }
+    if id == "ShaderNodeMapRange" || id == "CompositorNodeMapRange" {
+        let mr_opt: Option<(bool, u8, bool)> = match node.data {
+            .MapRange { is_vector, interpolation, clamp } => .Some((is_vector, interpolation, clamp)),
+            _ => .None,
+        }
+        let mr_is_vec: bool = false
+        let mr_interp: u8 = 0u8
+        let mr_clamp: bool = false
+        if mr_opt is .Some(v) {
+            mr_is_vec = v.0
+            mr_interp = v.1
+            mr_clamp = v.2
+        } else {
+            mr_is_vec = false
+            mr_interp = 0u8
+            mr_clamp = true
+        }
+        if mr_is_vec {
+            let v = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Vector", CompValue.vector([0.0f32; 3]))
+            let fmin = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "From_Min_FLOAT3", CompValue.vector([0.0f32; 3]))
+            let fmax = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "From_Max_FLOAT3", CompValue.vector([1.0f32; 3]))
+            let tmin = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "To_Min_FLOAT3", CompValue.vector([0.0f32; 3]))
+            let tmax = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "To_Max_FLOAT3", CompValue.vector([1.0f32; 3]))
+            let steps = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Steps_FLOAT3", CompValue.vector([4.0f32; 3]))
+            let r = eval_map_range(v, fmin, fmax, tmin, tmax, steps, mr_interp, mr_clamp, true)
+            return ce_fill_outputs(node, [("Vector", r)], .None)
+        }
+        let v = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Value", CompValue.scalar(0.0f32))
+        let fmin = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "From Min", CompValue.scalar(0.0f32))
+        let fmax = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "From Max", CompValue.scalar(1.0f32))
+        let tmin = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "To Min", CompValue.scalar(0.0f32))
+        let tmax = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "To Max", CompValue.scalar(1.0f32))
+        let steps = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Steps", CompValue.scalar(4.0f32))
+        let r = eval_map_range(v, fmin, fmax, tmin, tmax, steps, mr_interp, mr_clamp, false)
+        return ce_fill_outputs(node, [("Result", r.clone()), ("Value", r)], .None)
+    }
+    if id == "ShaderNodeClamp" {
+        let range_mode: bool = match node.data {
+            .Clamp { range_mode } => range_mode,
+            _ => false,
+        }
+        let v = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Value", CompValue.scalar(0.0f32))
+        let mn = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Min", CompValue.scalar(0.0f32))
+        let mx = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Max", CompValue.scalar(1.0f32))
+        return ce_vec1(move eval_clamp(v, mn, mx, range_mode))
+    }
+    if id == "CompositorNodeSwitch" {
+        let cond: CompValue = if ce_has_inp(graph, run.tree_idx, ni, "Switch") {
+            ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Switch", CompValue.scalar(0.0f32))
+        } else {
+            CompValue.scalar(if node.custom1 != 0i32 { 1.0f32 } else { 0.0f32 })
+        }
+        if cond.is_single() {
+            let key: str = if cond.as_bool() { "On" } else { "Off" }
+            let v = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, key, CompValue.color([0.0f32; 4]))
+            return ce_vec1(move v)
+        }
+        let off = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Off", CompValue.color([0.0f32; 4]))
+        let on = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "On", CompValue.color([0.0f32; 4]))
+        return ce_vec1(move eval_switch(cond, off, on))
+    }
+    if id == "CompositorNodeLevels" {
+        let img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let ch: i32 = if ce_has_inp(graph, run.tree_idx, ni, "Channel") {
+            ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Channel", CompValue.scalar(1.0f32)).as_i32()
+        } else {
+            node.custom1
+        }
+        let lv = eval_levels(img, ch)
+        return ce_fill_outputs(node, [
+            ("Mean", lv[0u64].clone()),
+            ("Standard Deviation", lv[1u64].clone()),
+            ("Minimum", lv[2u64].clone()),
+            ("Maximum", lv[3u64].clone()),
+        ], .None)
+    }
+    if id == "CompositorNodeNormalize" {
+        let v = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Value", CompValue.scalar(0.0f32))
+        return ce_vec1(move eval_normalize(v))
+    }
+    if id == "ShaderNodeSeparateXYZ" {
+        let v = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Vector", CompValue.vector([0.0f32; 3]))
+        let sep = eval_separate_xyz(v)
+        let outv: Vec<CompValue> = Vec.with_capacity<CompValue>(3u64)
+        outv.push(sep[0u64].clone())
+        outv.push(sep[1u64].clone())
+        outv.push(sep[2u64].clone())
+        return outv
+    }
+    if id == "ShaderNodeCombineXYZ" {
+        let x = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "X", CompValue.scalar(0.0f32))
+        let y = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Y", CompValue.scalar(0.0f32))
+        let z = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Z", CompValue.scalar(0.0f32))
+        return ce_vec1(move eval_combine_xyz(x, y, z))
+    }
+    if id == "CompositorNodeZcombine" {
+        let a = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 0u64, CompValue.color([0.0f32; 4]))
+        let za = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 1u64, CompValue.scalar(1.0f32))
+        let b = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 2u64, CompValue.color([0.0f32; 4]))
+        let zb = ce_inp_idx(mut run, mut out, graph, ctx, passes, group_inputs, ni, 3u64, CompValue.scalar(1.0f32))
+        let ua = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Use Alpha", CompValue.scalar(0.0f32)).as_bool()
+        let pair = eval_z_combine(a, za, b, zb, ua)
+        let zc = pair.0
+        let zd = pair.1
+        return ce_vec2(move zc, move zd)
+    }
+    if id == "CompositorNodeSplit" {
+        let pos = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Position", CompValue.vector([0.5f32, 0.5f32, 0.0f32])).as_single()
+        let rot = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Rotation", CompValue.scalar(0.0f32)).as_f32()
+        let a = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        let b = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image_001", CompValue.color([0.0f32; 4]))
+        return ce_vec1(move eval_split(a, b, [pos[0u64], pos[1u64]], rot, dims))
+    }
+    if id == "CompositorNodeRelativeToPixel" {
+        let rp_opt: Option<(bool, i32)> = match node.data {
+            .RelativeToPixel { is_vector, ref_dim } => .Some((is_vector, ref_dim)),
+            _ => .None,
+        }
+        let rp_is_vec: bool = false
+        let rp_ref_dim: i32 = 0i32
+        if rp_opt is .Some(v) {
+            rp_is_vec = v.0
+            rp_ref_dim = v.1
+        } else {
+            rp_is_vec = false
+            rp_ref_dim = 0i32
+        }
+        let ref_img = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Image", CompValue.color([0.0f32; 4]))
+        if rp_is_vec {
+            let v = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Vector Value", CompValue.vector([0.0f32; 3]))
+            let r = eval_relative_to_pixel(v, ref_img, rp_ref_dim, true, dims)
+            return ce_fill_outputs(node, [("Vector Value", r)], .None)
+        }
+        let v = ce_inp(mut run, mut out, graph, ctx, passes, group_inputs, ni, "Float Value", CompValue.scalar(0.0f32))
+        let r = eval_relative_to_pixel(v, ref_img, rp_ref_dim, false, dims)
+        return ce_fill_outputs(node, [("Float Value", r)], .None)
+    }
+
+    ce_warn(mut out, "Unsupported compositor node '${node.name}' (${node.idname}); passing through first input")
+    ce_eval_muted(mut run, mut out, graph, ctx, passes, group_inputs, ni)
+}

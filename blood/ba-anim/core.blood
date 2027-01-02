@@ -1,0 +1,1374 @@
+namespace ba_anim
+
+@derive(Eq, Show)
+pub struct AnimError {
+    pub message: str
+}
+
+pub fn AnimError.new(msg: str) -> AnimError {
+    AnimError { message: msg.clone() }
+}
+
+pub fn err(msg: str) -> AnimError {
+    AnimError { message: msg.clone() }
+}
+
+pub fn ensure_ok(cond: bool, msg: str) fails { AnimError } {
+    if !cond {
+        fail AnimError { message: msg.clone() }
+    }
+}
+
+pub fn ctx(e: AnimError, label: str) -> AnimError {
+    AnimError { message: "${label}: ${e.message}" }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum EulerOrder {
+    Xyz,
+    Xzy,
+    Yxz,
+    Yzx,
+    Zxy,
+    Zyx,
+    XyzEx,
+    XzyEx,
+    YxzEx,
+    YzxEx,
+    ZxyEx,
+    ZyxEx,
+}
+
+// Array and representation conversions.
+
+pub fn v2_from_arr(a: [f32; 2]) -> math.Vec2 {
+    math.Vec2.new(a[0], a[1])
+}
+
+pub fn v2_to_arr(v: math.Vec2) -> [f32; 2] {
+    [v.x, v.y]
+}
+
+pub fn v3_from_arr(a: [f32; 3]) -> math.Vec3 {
+    math.Vec3.new(a[0], a[1], a[2])
+}
+
+pub fn v3_to_arr(v: math.Vec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+pub fn v4_from_arr(a: [f32; 4]) -> math.Vec4 {
+    math.Vec4.new(a[0], a[1], a[2], a[3])
+}
+
+pub fn v4_to_arr(v: math.Vec4) -> [f32; 4] {
+    [v.x, v.y, v.z, v.w]
+}
+
+pub fn dv2_from_arr(a: [f64; 2]) -> math.DVec2 {
+    math.DVec2.new(a[0], a[1])
+}
+
+pub fn dv3_from_arr(a: [f64; 3]) -> math.DVec3 {
+    math.DVec3.new(a[0], a[1], a[2])
+}
+
+pub fn dv3_to_arr(v: math.DVec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
+}
+
+pub fn dv3_from_v3(v: math.Vec3) -> math.DVec3 {
+    math.DVec3.new(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+}
+
+pub fn dv3_to_v3(v: math.DVec3) -> math.Vec3 {
+    math.Vec3.new(v.x.to_f32(), v.y.to_f32(), v.z.to_f32())
+}
+
+pub fn dv3_from_f32_arr(a: [f32; 3]) -> math.DVec3 {
+    math.DVec3.new(a[0].to_f64(), a[1].to_f64(), a[2].to_f64())
+}
+
+pub fn dv3_to_f32_arr(v: math.DVec3) -> [f32; 3] {
+    [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()]
+}
+
+pub fn q_from_xyzw_arr(a: [f32; 4]) -> math.Quat {
+    math.Quat.from_xyzw(a[0], a[1], a[2], a[3])
+}
+
+pub fn q_to_xyzw_arr(q: math.Quat) -> [f32; 4] {
+    [q.x, q.y, q.z, q.w]
+}
+
+pub fn q_from_wxyz_arr(a: [f32; 4]) -> math.Quat {
+    math.Quat.from_xyzw(a[1], a[2], a[3], a[0])
+}
+
+pub fn q_to_wxyz_arr(q: math.Quat) -> [f32; 4] {
+    [q.w, q.x, q.y, q.z]
+}
+
+pub fn dq_from_q(q: math.Quat) -> math.DQuat {
+    math.DQuat.from_xyzw(q.x.to_f64(), q.y.to_f64(), q.z.to_f64(), q.w.to_f64())
+}
+
+pub fn dq_to_q(q: math.DQuat) -> math.Quat {
+    math.Quat.from_xyzw(q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), q.w.to_f32())
+}
+
+pub fn m3_from_cols_2d(c: [[f32; 3]; 3]) -> math.Mat3 {
+    math.Mat3.from_cols(v3_from_arr(c[0]), v3_from_arr(c[1]), v3_from_arr(c[2]))
+}
+
+pub fn m3_to_cols_2d(m: math.Mat3) -> [[f32; 3]; 3] {
+    [
+        [m.x_axis.x, m.x_axis.y, m.x_axis.z],
+        [m.y_axis.x, m.y_axis.y, m.y_axis.z],
+        [m.z_axis.x, m.z_axis.y, m.z_axis.z],
+    ]
+}
+
+pub fn m3_from_cols_arr(a: [f32; 9]) -> math.Mat3 {
+    math.Mat3.from_cols(
+        math.Vec3.new(a[0], a[1], a[2]),
+        math.Vec3.new(a[3], a[4], a[5]),
+        math.Vec3.new(a[6], a[7], a[8]),
+    )
+}
+
+pub fn m3_to_cols_arr(m: math.Mat3) -> [f32; 9] {
+    [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z,
+        m.y_axis.x, m.y_axis.y, m.y_axis.z,
+        m.z_axis.x, m.z_axis.y, m.z_axis.z,
+    ]
+}
+
+pub fn m4_from_cols_2d(c: [[f32; 4]; 4]) -> math.Mat4 {
+    math.Mat4.from_cols(v4_from_arr(c[0]), v4_from_arr(c[1]), v4_from_arr(c[2]), v4_from_arr(c[3]))
+}
+
+pub fn m4_to_cols_2d(m: math.Mat4) -> [[f32; 4]; 4] {
+    [
+        [m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w],
+        [m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w],
+        [m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w],
+        [m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w],
+    ]
+}
+
+pub fn m4_from_cols_arr(a: [f32; 16]) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(a[0], a[1], a[2], a[3]),
+        math.Vec4.new(a[4], a[5], a[6], a[7]),
+        math.Vec4.new(a[8], a[9], a[10], a[11]),
+        math.Vec4.new(a[12], a[13], a[14], a[15]),
+    )
+}
+
+pub fn m4_to_cols_arr(m: math.Mat4) -> [f32; 16] {
+    [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w,
+        m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w,
+        m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w,
+        m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w,
+    ]
+}
+
+pub fn dm3_from_m3(m: math.Mat3) -> math.DMat3 {
+    math.DMat3.from_f32(m)
+}
+
+pub fn dm3_to_m3(m: math.DMat3) -> math.Mat3 {
+    math.DMat3.to_f32(m)
+}
+
+pub fn dm4_from_m4(m: math.Mat4) -> math.DMat4 {
+    math.DMat4.from_f32(m)
+}
+
+pub fn dm4_to_m4(m: math.DMat4) -> math.Mat4 {
+    math.DMat4.to_f32(m)
+}
+
+pub fn dm4_from_cols_2d(c: [[f64; 4]; 4]) -> math.DMat4 {
+    math.DMat4.from_cols(
+        math.DVec4.new(c[0][0], c[0][1], c[0][2], c[0][3]),
+        math.DVec4.new(c[1][0], c[1][1], c[1][2], c[1][3]),
+        math.DVec4.new(c[2][0], c[2][1], c[2][2], c[2][3]),
+        math.DVec4.new(c[3][0], c[3][1], c[3][2], c[3][3]),
+    )
+}
+
+pub fn dm4_to_cols_2d(m: math.DMat4) -> [[f64; 4]; 4] {
+    [
+        [m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w],
+        [m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w],
+        [m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w],
+        [m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w],
+    ]
+}
+
+// Vector helpers.
+
+pub fn v3_at(v: math.Vec3, i: u64) -> f32 requires i < 3u64 {
+    if i == 0u64 { v.x } else if i == 1u64 { v.y } else { v.z }
+}
+
+pub fn v3_set(v: math.Vec3, i: u64, value: f32) -> math.Vec3 requires i < 3u64 {
+    if i == 0u64 {
+        math.Vec3.new(value, v.y, v.z)
+    } else if i == 1u64 {
+        math.Vec3.new(v.x, value, v.z)
+    } else {
+        math.Vec3.new(v.x, v.y, value)
+    }
+}
+
+pub fn dv3_at(v: math.DVec3, i: u64) -> f64 requires i < 3u64 {
+    if i == 0u64 { v.x } else if i == 1u64 { v.y } else { v.z }
+}
+
+pub fn dv3_set(v: math.DVec3, i: u64, value: f64) -> math.DVec3 requires i < 3u64 {
+    if i == 0u64 {
+        math.DVec3.new(value, v.y, v.z)
+    } else if i == 1u64 {
+        math.DVec3.new(v.x, value, v.z)
+    } else {
+        math.DVec3.new(v.x, v.y, value)
+    }
+}
+
+pub fn v3_min_elem(v: math.Vec3) -> f32 {
+    std.f32.min(v.x, std.f32.min(v.y, v.z))
+}
+
+pub fn v3_max_elem(v: math.Vec3) -> f32 {
+    std.f32.max(v.x, std.f32.max(v.y, v.z))
+}
+
+pub fn dv3_min_elem(v: math.DVec3) -> f64 {
+    let xy = if v.x < v.y { v.x } else { v.y }
+    if xy < v.z { xy } else { v.z }
+}
+
+pub fn dv3_max_elem(v: math.DVec3) -> f64 {
+    let xy = if v.x > v.y { v.x } else { v.y }
+    if xy > v.z { xy } else { v.z }
+}
+
+pub fn v3_any_ortho(v: math.Vec3) -> math.Vec3 {
+    let ax = if v.x < 0.0f32 { -v.x } else { v.x }
+    let ay = if v.y < 0.0f32 { -v.y } else { v.y }
+    if ax > ay {
+        math.Vec3.new(-v.z, 0.0f32, v.x)
+    } else {
+        math.Vec3.new(0.0f32, v.z, -v.y)
+    }
+}
+
+pub fn v3_any_ortho_pair(v: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let sign = std.f32.signum(v.z)
+    let a = -1.0f32 / (sign + v.z)
+    let b = v.x * v.y * a
+    (
+        math.Vec3.new(1.0f32 + sign * v.x * v.x * a, sign * b, -sign * v.x),
+        math.Vec3.new(b, sign + v.y * v.y * a, -v.y),
+    )
+}
+
+pub fn dv3_any_ortho(v: math.DVec3) -> math.DVec3 {
+    let ax = if v.x < 0.0f64 { -v.x } else { v.x }
+    let ay = if v.y < 0.0f64 { -v.y } else { v.y }
+    if ax > ay {
+        math.DVec3.new(-v.z, 0.0f64, v.x)
+    } else {
+        math.DVec3.new(0.0f64, v.z, -v.y)
+    }
+}
+
+pub fn v3_project_onto(v: math.Vec3, onto: math.Vec3) -> math.Vec3 {
+    let inv = 1.0f32 / math.Vec3.dot(onto, onto)
+    math.Vec3.scale(onto, math.Vec3.dot(v, onto) * inv)
+}
+
+pub fn v3_reject_from(v: math.Vec3, from: math.Vec3) -> math.Vec3 {
+    math.Vec3.sub(v, v3_project_onto(v, from))
+}
+
+pub fn v3_reject_from_norm(v: math.Vec3, from: math.Vec3) -> math.Vec3 {
+    math.Vec3.sub(v, math.Vec3.scale(from, math.Vec3.dot(v, from)))
+}
+
+pub fn v3_angle_between(a: math.Vec3, b: math.Vec3) -> f32 {
+    let denom = std.f32.sqrt(math.Vec3.length_sq(a) * math.Vec3.length_sq(b))
+    std.f32.acos(safe_clamp_f32(math.Vec3.dot(a, b) / denom, -1.0f32, 1.0f32))
+}
+
+pub fn v3_normalize_or(v: math.Vec3, fallback: math.Vec3) -> math.Vec3 {
+    match math.Vec3.try_normalize(v) {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+pub fn dv3_normalize_or(v: math.DVec3, fallback: math.DVec3) -> math.DVec3 {
+    match math.DVec3.try_normalize(v) {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+pub fn v3_clamp_length_max(v: math.Vec3, max: f32) -> math.Vec3 {
+    let len_sq = math.Vec3.length_sq(v)
+    if len_sq > max * max {
+        math.Vec3.scale(math.Vec3.div(v, math.Vec3.splat(std.f32.sqrt(len_sq))), max)
+    } else {
+        v
+    }
+}
+
+pub fn v2_perp_dot(a: math.Vec2, b: math.Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+pub fn dv2_perp_dot(a: math.DVec2, b: math.DVec2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+pub fn v4_truncate(v: math.Vec4) -> math.Vec3 {
+    math.Vec3.new(v.x, v.y, v.z)
+}
+
+pub fn dv4_truncate(v: math.DVec4) -> math.DVec3 {
+    math.DVec3.new(v.x, v.y, v.z)
+}
+
+// Quaternion helpers.
+
+priv fn core_q_from_rotation_axes(x_axis: math.Vec3, y_axis: math.Vec3, z_axis: math.Vec3) -> math.Quat {
+    let m00 = x_axis.x
+    let m01 = x_axis.y
+    let m02 = x_axis.z
+    let m10 = y_axis.x
+    let m11 = y_axis.y
+    let m12 = y_axis.z
+    let m20 = z_axis.x
+    let m21 = z_axis.y
+    let m22 = z_axis.z
+    if m22 <= 0.0f32 {
+        let dif10 = m11 - m00
+        let omm22 = 1.0f32 - m22
+        if dif10 <= 0.0f32 {
+            let four_xsq = omm22 - dif10
+            let inv4x = 0.5f32 / std.f32.sqrt(four_xsq)
+            math.Quat.from_xyzw(
+                four_xsq * inv4x,
+                (m01 + m10) * inv4x,
+                (m02 + m20) * inv4x,
+                (m12 - m21) * inv4x,
+            )
+        } else {
+            let four_ysq = omm22 + dif10
+            let inv4y = 0.5f32 / std.f32.sqrt(four_ysq)
+            math.Quat.from_xyzw(
+                (m01 + m10) * inv4y,
+                four_ysq * inv4y,
+                (m12 + m21) * inv4y,
+                (m20 - m02) * inv4y,
+            )
+        }
+    } else {
+        let sum10 = m11 + m00
+        let opm22 = 1.0f32 + m22
+        if sum10 <= 0.0f32 {
+            let four_zsq = opm22 - sum10
+            let inv4z = 0.5f32 / std.f32.sqrt(four_zsq)
+            math.Quat.from_xyzw(
+                (m02 + m20) * inv4z,
+                (m12 + m21) * inv4z,
+                four_zsq * inv4z,
+                (m01 - m10) * inv4z,
+            )
+        } else {
+            let four_wsq = opm22 + sum10
+            let inv4w = 0.5f32 / std.f32.sqrt(four_wsq)
+            math.Quat.from_xyzw(
+                (m12 - m21) * inv4w,
+                (m20 - m02) * inv4w,
+                (m01 - m10) * inv4w,
+                four_wsq * inv4w,
+            )
+        }
+    }
+}
+
+priv fn core_dq_from_rotation_axes(x_axis: math.DVec3, y_axis: math.DVec3, z_axis: math.DVec3) -> math.DQuat {
+    let m00 = x_axis.x
+    let m01 = x_axis.y
+    let m02 = x_axis.z
+    let m10 = y_axis.x
+    let m11 = y_axis.y
+    let m12 = y_axis.z
+    let m20 = z_axis.x
+    let m21 = z_axis.y
+    let m22 = z_axis.z
+    if m22 <= 0.0f64 {
+        let dif10 = m11 - m00
+        let omm22 = 1.0f64 - m22
+        if dif10 <= 0.0f64 {
+            let four_xsq = omm22 - dif10
+            let inv4x = 0.5f64 / std.f64.sqrt(four_xsq)
+            math.DQuat.from_xyzw(
+                four_xsq * inv4x,
+                (m01 + m10) * inv4x,
+                (m02 + m20) * inv4x,
+                (m12 - m21) * inv4x,
+            )
+        } else {
+            let four_ysq = omm22 + dif10
+            let inv4y = 0.5f64 / std.f64.sqrt(four_ysq)
+            math.DQuat.from_xyzw(
+                (m01 + m10) * inv4y,
+                four_ysq * inv4y,
+                (m12 + m21) * inv4y,
+                (m20 - m02) * inv4y,
+            )
+        }
+    } else {
+        let sum10 = m11 + m00
+        let opm22 = 1.0f64 + m22
+        if sum10 <= 0.0f64 {
+            let four_zsq = opm22 - sum10
+            let inv4z = 0.5f64 / std.f64.sqrt(four_zsq)
+            math.DQuat.from_xyzw(
+                (m02 + m20) * inv4z,
+                (m12 + m21) * inv4z,
+                four_zsq * inv4z,
+                (m01 - m10) * inv4z,
+            )
+        } else {
+            let four_wsq = opm22 + sum10
+            let inv4w = 0.5f64 / std.f64.sqrt(four_wsq)
+            math.DQuat.from_xyzw(
+                (m12 - m21) * inv4w,
+                (m20 - m02) * inv4w,
+                (m01 - m10) * inv4w,
+                four_wsq * inv4w,
+            )
+        }
+    }
+}
+
+pub fn q_from_mat3(m: math.Mat3) -> math.Quat {
+    core_q_from_rotation_axes(m.x_axis, m.y_axis, m.z_axis)
+}
+
+pub fn q_from_mat4(m: math.Mat4) -> math.Quat {
+    core_q_from_rotation_axes(
+        v4_truncate(m.x_axis),
+        v4_truncate(m.y_axis),
+        v4_truncate(m.z_axis),
+    )
+}
+
+pub fn q_to_axis_angle(q: math.Quat) -> (math.Vec3, f32) {
+    let v = math.Vec3.new(q.x, q.y, q.z)
+    let length = math.Vec3.length(v)
+    if length >= 1.0e-8f32 {
+        let angle = 2.0f32 * std.f32.atan2(length, q.w)
+        (math.Vec3.div(v, math.Vec3.splat(length)), angle)
+    } else {
+        (math.Vec3.X, 0.0f32)
+    }
+}
+
+pub fn q_from_scaled_axis(v: math.Vec3) -> math.Quat {
+    let length = math.Vec3.length(v)
+    if length == 0.0f32 {
+        math.Quat.IDENTITY
+    } else {
+        math.Quat.from_axis_angle(math.Vec3.div(v, math.Vec3.splat(length)), length)
+    }
+}
+
+pub fn q_to_scaled_axis(q: math.Quat) -> math.Vec3 {
+    let aa = q_to_axis_angle(q)
+    math.Vec3.scale(aa.0, aa.1)
+}
+
+priv fn core_q_from_euler_variant(order: EulerOrder) -> (math.EulerRot, bool) {
+    match order {
+        .Xyz => (math.EulerRot.Xyz, false),
+        .Xzy => (math.EulerRot.Xzy, false),
+        .Yxz => (math.EulerRot.Yxz, false),
+        .Yzx => (math.EulerRot.Yzx, false),
+        .Zxy => (math.EulerRot.Zxy, false),
+        .Zyx => (math.EulerRot.Zyx, false),
+        .XyzEx => (math.EulerRot.Zyx, true),
+        .XzyEx => (math.EulerRot.Yzx, true),
+        .YxzEx => (math.EulerRot.Zxy, true),
+        .YzxEx => (math.EulerRot.Xzy, true),
+        .ZxyEx => (math.EulerRot.Yxz, true),
+        .ZyxEx => (math.EulerRot.Xyz, true),
+    }
+}
+
+pub fn q_from_euler(order: EulerOrder, a: f32, b: f32, c: f32) -> math.Quat {
+    let spec = core_q_from_euler_variant(order)
+    if spec.1 {
+        math.Quat.from_euler(spec.0, c, b, a)
+    } else {
+        math.Quat.from_euler(spec.0, a, b, c)
+    }
+}
+
+pub fn dq_from_euler(order: EulerOrder, a: f64, b: f64, c: f64) -> math.DQuat {
+    let spec = core_q_from_euler_variant(order)
+    if spec.1 {
+        math.DQuat.from_euler(spec.0, c, b, a)
+    } else {
+        math.DQuat.from_euler(spec.0, a, b, c)
+    }
+}
+
+priv fn core_euler_meta(order: EulerOrder) -> (u64, bool, bool) {
+    match order {
+        .Xyz => (0u64, true, true),
+        .Xzy => (0u64, false, true),
+        .Yxz => (1u64, false, true),
+        .Yzx => (1u64, true, true),
+        .Zxy => (2u64, true, true),
+        .Zyx => (2u64, false, true),
+        .XyzEx => (2u64, false, false),
+        .XzyEx => (1u64, true, false),
+        .YxzEx => (2u64, true, false),
+        .YzxEx => (0u64, false, false),
+        .ZxyEx => (1u64, false, false),
+        .ZyxEx => (0u64, true, false),
+    }
+}
+
+priv fn core_quat_to_mat3(q: math.Quat) -> math.Mat3 {
+    let x2 = q.x + q.x
+    let y2 = q.y + q.y
+    let z2 = q.z + q.z
+    let xx = q.x * x2
+    let xy = q.x * y2
+    let xz = q.x * z2
+    let yy = q.y * y2
+    let yz = q.y * z2
+    let zz = q.z * z2
+    let wx = q.w * x2
+    let wy = q.w * y2
+    let wz = q.w * z2
+    math.Mat3.from_cols(
+        math.Vec3.new(1.0f32 - (yy + zz), xy + wz, xz - wy),
+        math.Vec3.new(xy - wz, 1.0f32 - (xx + zz), yz + wx),
+        math.Vec3.new(xz + wy, yz - wx, 1.0f32 - (xx + yy)),
+    )
+}
+
+priv fn core_dquat_to_mat3(q: math.DQuat) -> math.DMat3 {
+    let x2 = q.x + q.x
+    let y2 = q.y + q.y
+    let z2 = q.z + q.z
+    let xx = q.x * x2
+    let xy = q.x * y2
+    let xz = q.x * z2
+    let yy = q.y * y2
+    let yz = q.y * z2
+    let zz = q.z * z2
+    let wx = q.w * x2
+    let wy = q.w * y2
+    let wz = q.w * z2
+    math.DMat3.from_cols(
+        math.DVec3.new(1.0f64 - (yy + zz), xy + wz, xz - wy),
+        math.DVec3.new(xy - wz, 1.0f64 - (xx + zz), yz + wx),
+        math.DVec3.new(xz + wy, yz - wx, 1.0f64 - (xx + yy)),
+    )
+}
+
+pub fn q_to_euler(q: math.Quat, order: EulerOrder) -> (f32, f32, f32) {
+    let meta = core_euler_meta(order)
+    let i = meta.0
+    let parity_even = meta.1
+    let frame_static = meta.2
+    let j = if parity_even { (i + 1u64) % 3u64 } else { (i + 2u64) % 3u64 }
+    let k = if parity_even { (i + 2u64) % 3u64 } else { (i + 1u64) % 3u64 }
+    let cols = m3_to_cols_2d(core_quat_to_mat3(q))
+    let cy = std.f32.sqrt(cols[i][i] * cols[i][i] + cols[j][i] * cols[j][i])
+    let ea_x: f32 = 0.0f32
+    let ea_y: f32 = 0.0f32
+    let ea_z: f32 = 0.0f32
+    if cy > 16.0f32 * std.f32.EPSILON {
+        ea_x = std.f32.atan2(cols[k][j], cols[k][k])
+        ea_y = std.f32.atan2(-cols[k][i], cy)
+        ea_z = std.f32.atan2(cols[j][i], cols[i][i])
+    } else {
+        ea_x = std.f32.atan2(-cols[j][k], cols[j][j])
+        ea_y = std.f32.atan2(-cols[k][i], cy)
+        ea_z = 0.0f32
+    }
+    let rx = if parity_even { -ea_x } else { ea_x }
+    let ry = if parity_even { -ea_y } else { ea_y }
+    let rz = if parity_even { -ea_z } else { ea_z }
+    if frame_static {
+        (rx, ry, rz)
+    } else {
+        (rz, ry, rx)
+    }
+}
+
+pub fn dq_to_euler(q: math.DQuat, order: EulerOrder) -> (f64, f64, f64) {
+    let meta = core_euler_meta(order)
+    let i = meta.0
+    let parity_even = meta.1
+    let frame_static = meta.2
+    let j = if parity_even { (i + 1u64) % 3u64 } else { (i + 2u64) % 3u64 }
+    let k = if parity_even { (i + 2u64) % 3u64 } else { (i + 1u64) % 3u64 }
+    let m = core_dquat_to_mat3(q)
+    let cols: [[f64; 3]; 3] = [
+        [m.x_axis.x, m.x_axis.y, m.x_axis.z],
+        [m.y_axis.x, m.y_axis.y, m.y_axis.z],
+        [m.z_axis.x, m.z_axis.y, m.z_axis.z],
+    ]
+    let cy = std.f64.sqrt(cols[i][i] * cols[i][i] + cols[j][i] * cols[j][i])
+    let ea_x: f64 = 0.0f64
+    let ea_y: f64 = 0.0f64
+    let ea_z: f64 = 0.0f64
+    if cy > 16.0f64 * std.f64.EPSILON {
+        ea_x = std.f64.atan2(cols[k][j], cols[k][k])
+        ea_y = std.f64.atan2(-cols[k][i], cy)
+        ea_z = std.f64.atan2(cols[j][i], cols[i][i])
+    } else {
+        ea_x = std.f64.atan2(-cols[j][k], cols[j][j])
+        ea_y = std.f64.atan2(-cols[k][i], cy)
+        ea_z = 0.0f64
+    }
+    let rx = if parity_even { -ea_x } else { ea_x }
+    let ry = if parity_even { -ea_y } else { ea_y }
+    let rz = if parity_even { -ea_z } else { ea_z }
+    if frame_static {
+        (rx, ry, rz)
+    } else {
+        (rz, ry, rx)
+    }
+}
+
+pub fn q_from_rotation_arc(a: math.Vec3, b: math.Vec3) -> math.Quat {
+    math.Quat.from_rotation_arc(a, b)
+}
+
+pub fn q_normalize(q: math.Quat) -> math.Quat {
+    match math.Quat.try_normalize(q) {
+        .Some(n) => n,
+        .None => math.Quat.IDENTITY,
+    }
+}
+
+pub fn q_angle_between(a: math.Quat, b: math.Quat) -> f32 {
+    let qa = q_normalize(a)
+    let qb = q_normalize(b)
+    let dot = math.Quat.dot(qa, qb)
+    let mag = if dot < 0.0f32 { -dot } else { dot }
+    std.f32.acos(safe_clamp_f32(mag, 0.0f32, 1.0f32)) * 2.0f32
+}
+
+pub fn q_add(a: math.Quat, b: math.Quat) -> math.Quat {
+    math.Quat.from_xyzw(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w)
+}
+
+pub fn q_scale(q: math.Quat, s: f32) -> math.Quat {
+    math.Quat.from_xyzw(q.x * s, q.y * s, q.z * s, q.w * s)
+}
+
+pub fn q_lerp(a: math.Quat, b: math.Quat, t: f32) -> math.Quat {
+    let dot = math.Quat.dot(a, b)
+    let bias = if dot >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    let left = q_scale(a, 1.0f32 - t)
+    let right = q_scale(q_scale(b, bias), t)
+    q_normalize(q_add(left, right))
+}
+
+// Matrix helpers.
+
+pub fn m3_inverse(m: math.Mat3) -> math.Mat3 {
+    match math.Mat3.try_inverse(m) {
+        .Some(inv) => inv,
+        .None => math.Mat3.ZERO,
+    }
+}
+
+pub fn m4_inverse(m: math.Mat4) -> math.Mat4 {
+    match math.Mat4.try_inverse(m) {
+        .Some(inv) => inv,
+        .None => math.Mat4.ZERO,
+    }
+}
+
+pub fn dm3_inverse(m: math.DMat3) -> math.DMat3 {
+    match math.DMat3.try_inverse(m) {
+        .Some(inv) => inv,
+        .None => math.DMat3.ZERO,
+    }
+}
+
+pub fn dm4_inverse(m: math.DMat4) -> math.DMat4 {
+    match math.DMat4.try_inverse(m) {
+        .Some(inv) => inv,
+        .None => math.DMat4.ZERO,
+    }
+}
+
+priv fn core_sign_f32(x: f32) -> f32 {
+    if std.f32.is_nan(x) { std.f32.NAN } else { std.f32.copysign(1.0f32, x) }
+}
+
+priv fn core_sign_f64(x: f64) -> f64 {
+    if std.f64.is_nan(x) { std.f64.NAN } else { std.f64.copysign(1.0f64, x) }
+}
+
+pub fn m4_to_scale_rot_trans(m: math.Mat4) -> (math.Vec3, math.Quat, math.Vec3) {
+    let det = math.Mat4.determinant(m)
+    let sign = core_sign_f32(det)
+    let x = v4_truncate(m.x_axis)
+    let y = v4_truncate(m.y_axis)
+    let z = v4_truncate(m.z_axis)
+    let sx = math.Vec3.length(x) * sign
+    let sy = math.Vec3.length(y)
+    let sz = math.Vec3.length(z)
+    let scale = math.Vec3.new(sx, sy, sz)
+    let inv = math.Vec3.new(1.0f32 / sx, 1.0f32 / sy, 1.0f32 / sz)
+    let rotation = core_q_from_rotation_axes(
+        math.Vec3.scale(x, inv.x),
+        math.Vec3.scale(y, inv.y),
+        math.Vec3.scale(z, inv.z),
+    )
+    (scale, rotation, v4_truncate(m.w_axis))
+}
+
+pub fn dm4_to_scale_rot_trans(m: math.DMat4) -> (math.DVec3, math.DQuat, math.DVec3) {
+    let det = math.DMat4.determinant(m)
+    let sign = core_sign_f64(det)
+    let x = math.DVec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+    let y = math.DVec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+    let z = math.DVec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+    let sx = math.DVec3.length(x) * sign
+    let sy = math.DVec3.length(y)
+    let sz = math.DVec3.length(z)
+    let scale = math.DVec3.new(sx, sy, sz)
+    let inv = math.DVec3.new(1.0f64 / sx, 1.0f64 / sy, 1.0f64 / sz)
+    let rotation = core_dq_from_rotation_axes(
+        math.DVec3.scale(x, inv.x),
+        math.DVec3.scale(y, inv.y),
+        math.DVec3.scale(z, inv.z),
+    )
+    (scale, rotation, math.DVec3.new(m.w_axis.x, m.w_axis.y, m.w_axis.z))
+}
+
+pub fn m4_col(m: math.Mat4, i: u64) -> math.Vec4 {
+    if i == 0u64 { m.x_axis } else if i == 1u64 { m.y_axis } else if i == 2u64 { m.z_axis } else { m.w_axis }
+}
+
+pub fn m3_col(m: math.Mat3, i: u64) -> math.Vec3 {
+    if i == 0u64 { m.x_axis } else if i == 1u64 { m.y_axis } else { m.z_axis }
+}
+
+pub fn m3_row(m: math.Mat3, i: u64) -> math.Vec3 {
+    if i == 0u64 {
+        math.Vec3.new(m.x_axis.x, m.y_axis.x, m.z_axis.x)
+    } else if i == 1u64 {
+        math.Vec3.new(m.x_axis.y, m.y_axis.y, m.z_axis.y)
+    } else {
+        math.Vec3.new(m.x_axis.z, m.y_axis.z, m.z_axis.z)
+    }
+}
+
+pub fn m4_translation(m: math.Mat4) -> math.Vec3 {
+    math.Vec3.new(m.w_axis.x, m.w_axis.y, m.w_axis.z)
+}
+
+pub fn m4_with_translation(m: math.Mat4, t: math.Vec3) -> math.Mat4 {
+    math.Mat4.from_cols(m.x_axis, m.y_axis, m.z_axis, math.Vec4.new(t.x, t.y, t.z, 1.0f32))
+}
+
+pub fn m3_from_diagonal(d: math.Vec3) -> math.Mat3 {
+    math.Mat3.from_cols(
+        math.Vec3.new(d.x, 0.0f32, 0.0f32),
+        math.Vec3.new(0.0f32, d.y, 0.0f32),
+        math.Vec3.new(0.0f32, 0.0f32, d.z),
+    )
+}
+
+pub fn m3_scale(m: math.Mat3, s: f32) -> math.Mat3 {
+    math.Mat3.from_cols(math.Vec3.scale(m.x_axis, s), math.Vec3.scale(m.y_axis, s), math.Vec3.scale(m.z_axis, s))
+}
+
+pub fn m3_add(a: math.Mat3, b: math.Mat3) -> math.Mat3 {
+    math.Mat3.from_cols(math.Vec3.add(a.x_axis, b.x_axis), math.Vec3.add(a.y_axis, b.y_axis), math.Vec3.add(a.z_axis, b.z_axis))
+}
+
+pub fn m3_sub(a: math.Mat3, b: math.Mat3) -> math.Mat3 {
+    math.Mat3.from_cols(math.Vec3.sub(a.x_axis, b.x_axis), math.Vec3.sub(a.y_axis, b.y_axis), math.Vec3.sub(a.z_axis, b.z_axis))
+}
+
+pub fn dm3_scale(m: math.DMat3, s: f64) -> math.DMat3 {
+    math.DMat3.from_cols(math.DVec3.scale(m.x_axis, s), math.DVec3.scale(m.y_axis, s), math.DVec3.scale(m.z_axis, s))
+}
+
+pub fn dm3_add(a: math.DMat3, b: math.DMat3) -> math.DMat3 {
+    math.DMat3.from_cols(math.DVec3.add(a.x_axis, b.x_axis), math.DVec3.add(a.y_axis, b.y_axis), math.DVec3.add(a.z_axis, b.z_axis))
+}
+
+pub fn dm3_sub(a: math.DMat3, b: math.DMat3) -> math.DMat3 {
+    math.DMat3.from_cols(math.DVec3.sub(a.x_axis, b.x_axis), math.DVec3.sub(a.y_axis, b.y_axis), math.DVec3.sub(a.z_axis, b.z_axis))
+}
+
+pub fn m4_add(a: math.Mat4, b: math.Mat4) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.add(a.x_axis, b.x_axis),
+        math.Vec4.add(a.y_axis, b.y_axis),
+        math.Vec4.add(a.z_axis, b.z_axis),
+        math.Vec4.add(a.w_axis, b.w_axis),
+    )
+}
+
+pub fn m4_scale(m: math.Mat4, s: f32) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.scale(m.x_axis, s),
+        math.Vec4.scale(m.y_axis, s),
+        math.Vec4.scale(m.z_axis, s),
+        math.Vec4.scale(m.w_axis, s),
+    )
+}
+
+// Scalar helpers.
+
+priv fn core_f32_total_key(x: f32) -> u32 {
+    let bits = std.f32.to_bits(x)
+    if (bits & 0x80000000u32) != 0u32 {
+        bits ^ 0xffffffffu32
+    } else {
+        bits | 0x80000000u32
+    }
+}
+
+priv fn core_f64_total_key(x: f64) -> u64 {
+    let bits = std.f64.to_bits(x)
+    if (bits & 0x8000000000000000u64) != 0u64 {
+        bits ^ 0xffffffffffffffffu64
+    } else {
+        bits | 0x8000000000000000u64
+    }
+}
+
+pub fn f32_total_cmp(a: f32, b: f32) -> Ordering {
+    let ka = core_f32_total_key(a)
+    let kb = core_f32_total_key(b)
+    if ka < kb {
+        std.Ordering.Less
+    } else if ka > kb {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+pub fn f64_total_cmp(a: f64, b: f64) -> Ordering {
+    let ka = core_f64_total_key(a)
+    let kb = core_f64_total_key(b)
+    if ka < kb {
+        std.Ordering.Less
+    } else if ka > kb {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+pub fn safe_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if std.f32.is_nan(lo) || std.f32.is_nan(hi) || lo > hi {
+        return x
+    }
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+pub fn safe_clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if std.f64.is_nan(lo) || std.f64.is_nan(hi) || lo > hi {
+        return x
+    }
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+pub fn f32_to_rad(x: f32) -> f32 {
+    x * (std.f32.PI / 180.0f32)
+}
+
+pub fn f32_to_deg(x: f32) -> f32 {
+    x * (180.0f32 / std.f32.PI)
+}
+
+pub fn f64_to_rad(x: f64) -> f64 {
+    x * (std.f64.PI / 180.0f64)
+}
+
+pub fn f64_to_deg(x: f64) -> f64 {
+    x * (180.0f64 / std.f64.PI)
+}
+
+pub fn f32_powi(x: f32, n: i32) -> f32 {
+    if n == 0i32 {
+        return 1.0f32
+    }
+    let e: u32 = if n < 0i32 { std.i32.unsigned_abs(n) } else { n.to_u32() }
+    let acc: f32 = 1.0f32
+    let base: f32 = x
+    let k: u32 = e
+    while k > 0u32 {
+        if (k & 1u32) != 0u32 {
+            acc = acc * base
+        }
+        let next = k >> 1u32
+        if next > 0u32 {
+            base = base * base
+        }
+        k = next
+    }
+    if n < 0i32 {
+        1.0f32 / acc
+    } else {
+        acc
+    }
+}
+
+pub fn f64_powi(x: f64, n: i32) -> f64 {
+    if n == 0i32 {
+        return 1.0f64
+    }
+    let e: u32 = if n < 0i32 { std.i32.unsigned_abs(n) } else { n.to_u32() }
+    let acc: f64 = 1.0f64
+    let base: f64 = x
+    let k: u32 = e
+    while k > 0u32 {
+        if (k & 1u32) != 0u32 {
+            acc = acc * base
+        }
+        let next = k >> 1u32
+        if next > 0u32 {
+            base = base * base
+        }
+        k = next
+    }
+    if n < 0i32 {
+        1.0f64 / acc
+    } else {
+        acc
+    }
+}
+
+pub fn f64_asinh(x: f64) -> f64 {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) || x == 0.0f64 {
+        return x
+    }
+    let ax = if x < 0.0f64 { -x } else { x }
+    let r = if ax > 1.0e150f64 {
+        std.f64.ln(ax) + 0.6931471805599453f64
+    } else {
+        std.f64.log1p(ax + ax * ax / (1.0f64 + std.f64.hypot(ax, 1.0f64)))
+    }
+    if x < 0.0f64 { -r } else { r }
+}
+
+pub fn f64_acosh(x: f64) -> f64 {
+    if std.f64.is_nan(x) {
+        return x
+    }
+    if x < 1.0f64 {
+        return std.f64.NAN
+    }
+    if std.f64.is_infinite(x) {
+        return x
+    }
+    if x > 1.0e150f64 {
+        return std.f64.ln(x) + 0.6931471805599453f64
+    }
+    std.f64.ln(x + std.f64.sqrt((x - 1.0f64) * (x + 1.0f64)))
+}
+
+pub fn f64_atanh(x: f64) -> f64 {
+    if std.f64.is_nan(x) {
+        return x
+    }
+    if x > 1.0f64 || x < -1.0f64 {
+        return std.f64.NAN
+    }
+    if x == 1.0f64 {
+        return std.f64.INFINITY
+    }
+    if x == -1.0f64 {
+        return std.f64.NEG_INFINITY
+    }
+    if x == 0.0f64 {
+        return x
+    }
+    0.5f64 * (std.f64.log1p(x) - std.f64.log1p(-x))
+}
+
+pub fn f32_rem(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) || std.f32.is_infinite(a) || b == 0.0f32 {
+        return std.f32.NAN
+    }
+    if std.f32.is_infinite(b) || a == 0.0f32 {
+        return a
+    }
+    a % b
+}
+
+pub fn f64_rem(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) || std.f64.is_infinite(a) || b == 0.0f64 {
+        return std.f64.NAN
+    }
+    if std.f64.is_infinite(b) || a == 0.0f64 {
+        return a
+    }
+    a % b
+}
+
+pub fn f32_to_i32_sat(x: f32) -> i32 {
+    std.f32.to_i32_sat(x)
+}
+
+pub fn f64_to_i32_sat(x: f64) -> i32 {
+    std.f64.to_i32_sat(x)
+}
+
+pub fn f64_to_i64_sat(x: f64) -> i64 {
+    if std.f64.is_nan(x) {
+        return 0i64
+    }
+    if x >= 9223372036854775808.0f64 {
+        return std.i64.MAX
+    }
+    if x <= -9223372036854775808.0f64 {
+        return std.i64.MIN
+    }
+    x.to_i64()
+}
+
+pub fn f32_to_u32_bits_cast(x: f32) -> u32 {
+    std.f32.to_i32_sat(std.f32.floor(x)).to_u32()
+}
+
+pub fn i32_rem_euclid(a: i32, b: i32) -> i32 requires b != 0i32 {
+    if b == -1i32 {
+        return 0i32
+    }
+    let r = a % b
+    if r < 0i32 {
+        if b < 0i32 { r.wrapping_sub(b) } else { r.wrapping_add(b) }
+    } else {
+        r
+    }
+}
+
+pub fn i64_rem_euclid(a: i64, b: i64) -> i64 requires b != 0i64 {
+    if b == -1i64 {
+        return 0i64
+    }
+    let r = a % b
+    if r < 0i64 {
+        if b < 0i64 { r.wrapping_sub(b) } else { r.wrapping_add(b) }
+    } else {
+        r
+    }
+}
+
+pub fn i64_div_euclid(a: i64, b: i64) -> i64 requires b != 0i64 && !(a == std.i64.MIN && b == -1i64) {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 {
+        if b > 0i64 { q.wrapping_sub(1i64) } else { q.wrapping_add(1i64) }
+    } else {
+        q
+    }
+}
+
+pub fn i64_checked_div_euclid(lhs: i64, rhs: i64) -> Option<i64> {
+    if rhs == 0i64 || (lhs == std.i64.MIN && rhs == -1i64) {
+        return .None
+    }
+    .Some(i64_div_euclid(lhs, rhs))
+}
+
+// Byte readers and writers.
+
+priv fn core_check_bounds(buf: [u8], off: u64, need: u64) fails { AnimError } {
+    if off > buf.len() || buf.len() - off < need {
+        fail AnimError { message: "byte read out of bounds" }
+    }
+}
+
+pub fn read_u16_le(buf: [u8]) -> u16 fails { AnimError } {
+    read_u16_le_at(buf, 0u64)?
+}
+
+pub fn read_u16_le_at(buf: [u8], off: u64) -> u16 fails { AnimError } {
+    core_check_bounds(buf, off, 2u64)?
+    let b0 = buf[off].to_u16()
+    let b1 = buf[off + 1u64].to_u16()
+    b0 | (b1 << 8u16)
+}
+
+pub fn read_u16_le_at_unchecked(buf: [u8], off: u64) -> u16 requires off <= buf.len() && buf.len() - off >= 2u64 {
+    let b0 = buf[off].to_u16()
+    let b1 = buf[off + 1u64].to_u16()
+    b0 | (b1 << 8u16)
+}
+
+pub fn read_i16_le(buf: [u8]) -> i16 fails { AnimError } {
+    read_i16_le_at(buf, 0u64)?
+}
+
+pub fn read_i16_le_at(buf: [u8], off: u64) -> i16 fails { AnimError } {
+    read_u16_le_at(buf, off)?.to_i16()
+}
+
+pub fn read_i16_le_at_unchecked(buf: [u8], off: u64) -> i16 requires off <= buf.len() && buf.len() - off >= 2u64 {
+    read_u16_le_at_unchecked(buf, off).to_i16()
+}
+
+pub fn read_u32_le(buf: [u8]) -> u32 fails { AnimError } {
+    read_u32_le_at(buf, 0u64)?
+}
+
+pub fn read_u32_le_at(buf: [u8], off: u64) -> u32 fails { AnimError } {
+    core_check_bounds(buf, off, 4u64)?
+    let b0 = buf[off].to_u32()
+    let b1 = buf[off + 1u64].to_u32()
+    let b2 = buf[off + 2u64].to_u32()
+    let b3 = buf[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+pub fn read_u32_le_at_unchecked(buf: [u8], off: u64) -> u32 requires off <= buf.len() && buf.len() - off >= 4u64 {
+    let b0 = buf[off].to_u32()
+    let b1 = buf[off + 1u64].to_u32()
+    let b2 = buf[off + 2u64].to_u32()
+    let b3 = buf[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+pub fn read_i32_le(buf: [u8]) -> i32 fails { AnimError } {
+    read_i32_le_at(buf, 0u64)?
+}
+
+pub fn read_i32_le_at(buf: [u8], off: u64) -> i32 fails { AnimError } {
+    read_u32_le_at(buf, off)?.to_i32()
+}
+
+pub fn read_i32_le_at_unchecked(buf: [u8], off: u64) -> i32 requires off <= buf.len() && buf.len() - off >= 4u64 {
+    read_u32_le_at_unchecked(buf, off).to_i32()
+}
+
+pub fn read_u64_le(buf: [u8]) -> u64 fails { AnimError } {
+    read_u64_le_at(buf, 0u64)?
+}
+
+pub fn read_u64_le_at(buf: [u8], off: u64) -> u64 fails { AnimError } {
+    core_check_bounds(buf, off, 8u64)?
+    let b0 = buf[off].to_u64()
+    let b1 = buf[off + 1u64].to_u64()
+    let b2 = buf[off + 2u64].to_u64()
+    let b3 = buf[off + 3u64].to_u64()
+    let b4 = buf[off + 4u64].to_u64()
+    let b5 = buf[off + 5u64].to_u64()
+    let b6 = buf[off + 6u64].to_u64()
+    let b7 = buf[off + 7u64].to_u64()
+    b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64) | (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64)
+}
+
+pub fn read_u64_le_at_unchecked(buf: [u8], off: u64) -> u64 requires off <= buf.len() && buf.len() - off >= 8u64 {
+    let b0 = buf[off].to_u64()
+    let b1 = buf[off + 1u64].to_u64()
+    let b2 = buf[off + 2u64].to_u64()
+    let b3 = buf[off + 3u64].to_u64()
+    let b4 = buf[off + 4u64].to_u64()
+    let b5 = buf[off + 5u64].to_u64()
+    let b6 = buf[off + 6u64].to_u64()
+    let b7 = buf[off + 7u64].to_u64()
+    b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64) | (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64)
+}
+
+pub fn read_i64_le(buf: [u8]) -> i64 fails { AnimError } {
+    read_i64_le_at(buf, 0u64)?
+}
+
+pub fn read_i64_le_at(buf: [u8], off: u64) -> i64 fails { AnimError } {
+    read_u64_le_at(buf, off)?.to_i64()
+}
+
+pub fn read_i64_le_at_unchecked(buf: [u8], off: u64) -> i64 requires off <= buf.len() && buf.len() - off >= 8u64 {
+    read_u64_le_at_unchecked(buf, off).to_i64()
+}
+
+pub fn read_f32_le(buf: [u8]) -> f32 fails { AnimError } {
+    read_f32_le_at(buf, 0u64)?
+}
+
+pub fn read_f32_le_at(buf: [u8], off: u64) -> f32 fails { AnimError } {
+    std.f32.from_bits(read_u32_le_at(buf, off)?)
+}
+
+pub fn read_f32_le_at_unchecked(buf: [u8], off: u64) -> f32 requires off <= buf.len() && buf.len() - off >= 4u64 {
+    std.f32.from_bits(read_u32_le_at_unchecked(buf, off))
+}
+
+pub fn read_f64_le(buf: [u8]) -> f64 fails { AnimError } {
+    read_f64_le_at(buf, 0u64)?
+}
+
+pub fn read_f64_le_at(buf: [u8], off: u64) -> f64 fails { AnimError } {
+    std.f64.from_bits(read_u64_le_at(buf, off)?)
+}
+
+pub fn read_f64_le_at_unchecked(buf: [u8], off: u64) -> f64 requires off <= buf.len() && buf.len() - off >= 8u64 {
+    std.f64.from_bits(read_u64_le_at_unchecked(buf, off))
+}
+
+pub fn read_u16_be(buf: [u8]) -> u16 fails { AnimError } {
+    read_u16_be_at(buf, 0u64)?
+}
+
+pub fn read_u16_be_at(buf: [u8], off: u64) -> u16 fails { AnimError } {
+    core_check_bounds(buf, off, 2u64)?
+    let b0 = buf[off].to_u16()
+    let b1 = buf[off + 1u64].to_u16()
+    (b0 << 8u16) | b1
+}
+
+pub fn read_u16_be_at_unchecked(buf: [u8], off: u64) -> u16 requires off <= buf.len() && buf.len() - off >= 2u64 {
+    let b0 = buf[off].to_u16()
+    let b1 = buf[off + 1u64].to_u16()
+    (b0 << 8u16) | b1
+}
+
+pub fn read_u32_be(buf: [u8]) -> u32 fails { AnimError } {
+    read_u32_be_at(buf, 0u64)?
+}
+
+pub fn read_u32_be_at(buf: [u8], off: u64) -> u32 fails { AnimError } {
+    core_check_bounds(buf, off, 4u64)?
+    let b0 = buf[off].to_u32()
+    let b1 = buf[off + 1u64].to_u32()
+    let b2 = buf[off + 2u64].to_u32()
+    let b3 = buf[off + 3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+pub fn read_u32_be_at_unchecked(buf: [u8], off: u64) -> u32 requires off <= buf.len() && buf.len() - off >= 4u64 {
+    let b0 = buf[off].to_u32()
+    let b1 = buf[off + 1u64].to_u32()
+    let b2 = buf[off + 2u64].to_u32()
+    let b3 = buf[off + 3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+pub fn read_u64_be(buf: [u8]) -> u64 fails { AnimError } {
+    read_u64_be_at(buf, 0u64)?
+}
+
+pub fn read_u64_be_at(buf: [u8], off: u64) -> u64 fails { AnimError } {
+    core_check_bounds(buf, off, 8u64)?
+    let b0 = buf[off].to_u64()
+    let b1 = buf[off + 1u64].to_u64()
+    let b2 = buf[off + 2u64].to_u64()
+    let b3 = buf[off + 3u64].to_u64()
+    let b4 = buf[off + 4u64].to_u64()
+    let b5 = buf[off + 5u64].to_u64()
+    let b6 = buf[off + 6u64].to_u64()
+    let b7 = buf[off + 7u64].to_u64()
+    (b0 << 56u64) | (b1 << 48u64) | (b2 << 40u64) | (b3 << 32u64) | (b4 << 24u64) | (b5 << 16u64) | (b6 << 8u64) | b7
+}
+
+pub fn read_u64_be_at_unchecked(buf: [u8], off: u64) -> u64 requires off <= buf.len() && buf.len() - off >= 8u64 {
+    let b0 = buf[off].to_u64()
+    let b1 = buf[off + 1u64].to_u64()
+    let b2 = buf[off + 2u64].to_u64()
+    let b3 = buf[off + 3u64].to_u64()
+    let b4 = buf[off + 4u64].to_u64()
+    let b5 = buf[off + 5u64].to_u64()
+    let b6 = buf[off + 6u64].to_u64()
+    let b7 = buf[off + 7u64].to_u64()
+    (b0 << 56u64) | (b1 << 48u64) | (b2 << 40u64) | (b3 << 32u64) | (b4 << 24u64) | (b5 << 16u64) | (b6 << 8u64) | b7
+}
+
+pub fn read_f32_be(buf: [u8]) -> f32 fails { AnimError } {
+    read_f32_be_at(buf, 0u64)?
+}
+
+pub fn read_f32_be_at(buf: [u8], off: u64) -> f32 fails { AnimError } {
+    std.f32.from_bits(read_u32_be_at(buf, off)?)
+}
+
+pub fn read_f32_be_at_unchecked(buf: [u8], off: u64) -> f32 requires off <= buf.len() && buf.len() - off >= 4u64 {
+    std.f32.from_bits(read_u32_be_at_unchecked(buf, off))
+}
+
+pub fn read_f64_be(buf: [u8]) -> f64 fails { AnimError } {
+    read_f64_be_at(buf, 0u64)?
+}
+
+pub fn read_f64_be_at(buf: [u8], off: u64) -> f64 fails { AnimError } {
+    std.f64.from_bits(read_u64_be_at(buf, off)?)
+}
+
+pub fn read_f64_be_at_unchecked(buf: [u8], off: u64) -> f64 requires off <= buf.len() && buf.len() - off >= 8u64 {
+    std.f64.from_bits(read_u64_be_at_unchecked(buf, off))
+}
+
+pub fn push_f32_le(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn push_f64_le(mut b: std.bytes.Bytes, v: f64) {
+    b.push_u64_le(std.f64.to_bits(v))
+}
+
+pub fn str_cmp(a: str, b: str) -> Ordering {
+    let la = a.len()
+    let lb = b.len()
+    let n = if la < lb { la } else { lb }
+    let i: u64 = 0u64
+    while i < n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb {
+            return std.Ordering.Less
+        }
+        if ca > cb {
+            return std.Ordering.Greater
+        }
+        i += 1u64
+    }
+    if la < lb {
+        std.Ordering.Less
+    } else if la > lb {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}

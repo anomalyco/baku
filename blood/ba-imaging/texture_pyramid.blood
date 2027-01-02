@@ -1,0 +1,405 @@
+namespace ba_imaging.texture
+
+// RGB in xyz, support in w. Store unassociated colours at every level.
+
+priv struct tp_Level {
+    w: u64
+    h: u64
+    p: Vec<Vec4>
+}
+
+priv fn tp_zero4() -> Vec4 {
+    Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+}
+
+priv fn tp_zero3() -> Vec3 {
+    Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+}
+
+priv fn tp_level_reduce(l: tp_Level) -> tp_Level {
+    let w2 = (l.w + 1u64) / 2u64
+    let h2 = (l.h + 1u64) / 2u64
+    let p: Vec<Vec4> = Vec.filled(w2 * h2, tp_zero4())
+    let y = 0u64
+    while y < h2 {
+        let x = 0u64
+        while x < w2 {
+            let sx = 0.0f32
+            let sy = 0.0f32
+            let sz = 0.0f32
+            let weight = 0.0f32
+            let j_end = if 2u64 * y + 2u64 < l.h { 2u64 * y + 2u64 } else { l.h }
+            let i_end = if 2u64 * x + 2u64 < l.w { 2u64 * x + 2u64 } else { l.w }
+            let j = 2u64 * y
+            while j < j_end {
+                let i = 2u64 * x
+                while i < i_end {
+                    let v = l.p[j * l.w + i]
+                    sx = sx + (v.x * v.w)
+                    sy = sy + (v.y * v.w)
+                    sz = sz + (v.z * v.w)
+                    weight = weight + v.w
+                    i += 1u64
+                }
+                j += 1u64
+            }
+            if weight > 0.0f32 {
+                let idx = y * w2 + x
+                p[idx] = Vec4 {
+                    x: sx / weight
+                    y: sy / weight
+                    z: sz / weight
+                    w: weight * 0.25f32
+                }
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    tp_Level { w: w2, h: h2, p }
+}
+
+priv fn tp_axis(i: u64, len: u64) -> u64 {
+    if i % 2u64 == 1u64 {
+        let q = i / 2u64 + 1u64
+        let last = len - 1u64
+        if q < last { q } else { last }
+    } else {
+        let q = i / 2u64
+        if q == 0u64 { 0u64 } else { q - 1u64 }
+    }
+}
+
+priv fn tp_tap(l: tp_Level, x: u64, y: u64, supported: bool) -> Vec4 {
+    let v = l.p[y * l.w + x]
+    if supported && v.w == 0.0f32 {
+        Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+    } else {
+        Vec4 { x: v.x, y: v.y, z: v.z, w: 1.0f32 }
+    }
+}
+
+priv fn tp_row(l: tp_Level, x: u64, i: u64, k: u64, supported: bool) -> Vec4 {
+    let a = tp_tap(l, x / 2u64, k, supported)
+    let b = tp_tap(l, i, k, supported)
+    Vec4.lerp(a, b, 0.25f32)
+}
+
+priv fn tp_level_up(l: tp_Level, x: u64, y: u64, supported: bool) -> Vec3 {
+    let i = tp_axis(x, l.w)
+    let j = tp_axis(y, l.h)
+    let lo = tp_row(l, x, i, y / 2u64, supported)
+    let hi = tp_row(l, x, i, j, supported)
+    let value = Vec4.lerp(lo, hi, 0.25f32)
+    if value.w > 0.0f32 {
+        Vec3 { x: value.x / value.w, y: value.y / value.w, z: value.z / value.w }
+    } else {
+        Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    }
+}
+
+priv fn tp_level_pull(mut l: tp_Level) {
+    let all_supported = true
+    let k = 0u64
+    while k < l.p.len() {
+        if !(l.p[k].w > 0.0f32) {
+            all_supported = false
+            break
+        }
+        k += 1u64
+    }
+    if all_supported || l.p.len() <= 1u64 {
+        return
+    }
+    let coarse = tp_level_reduce(l)
+    tp_level_pull(mut coarse)
+    let y = 0u64
+    while y < l.h {
+        let x = 0u64
+        while x < l.w {
+            let idx = y * l.w + x
+            let v = l.p[idx]
+            if v.w == 0.0f32 {
+                let up = tp_level_up(coarse, x, y, false)
+                l.p[idx] = Vec4 { x: up.x, y: up.y, z: up.z, w: 0.0f32 }
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+/// Push measured colours up the mip chain and pull estimates into holes.
+/// Support remains zero for estimates; at least one measured texel is needed.
+pub fn inpaint(width: u64, move pixels: Vec<Vec4>) -> Option<Vec<Vec4>> {
+    if width == 0u64 {
+        return .None
+    }
+    if pixels.len() % width != 0u64 {
+        return .None
+    }
+    let any = false
+    let k = 0u64
+    while k < pixels.len() {
+        if pixels[k].w > 0.0f32 {
+            any = true
+            break
+        }
+        k += 1u64
+    }
+    if !any {
+        return .None
+    }
+    let level = tp_Level { w: width, h: pixels.len() / width, p: pixels }
+    tp_level_pull(mut level)
+    .Some(level.p)
+}
+
+/// Stream one view at a time. Blend signed detail at fine resolution and
+/// low frequencies with progressively wider support, never counting holes.
+pub struct Blend {
+    levels: Vec<tp_Level>
+}
+
+pub fn Blend.new() -> Blend {
+    Blend { levels: Vec.new<tp_Level>() }
+}
+
+pub fn Blend.add(mut blend: Blend, w: u64, move colors: Vec<Vec4>) {
+    let view = tp_Level { w, h: colors.len() / w, p: colors }
+    let band = 0u64
+    while band <= 5u64 {
+        if blend.levels.len() == band {
+            blend.levels.push(tp_Level {
+                w: view.w
+                h: view.h
+                p: Vec.filled(view.p.len(), Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 })
+            })
+        }
+        let has_coarse = band < 5u64 && view.p.len() > 1u64
+        let next = tp_Level { w: view.w, h: view.h, p: Vec.new<Vec4>() }
+        if has_coarse {
+            next = tp_level_reduce(view)
+        }
+        let y = 0u64
+        while y < view.h {
+            let x = 0u64
+            while x < view.w {
+                let pixel = view.p[y * view.w + x]
+                if pixel.w > 0.0f32 {
+                    let color = Vec3 { x: pixel.x, y: pixel.y, z: pixel.z }
+                    if has_coarse {
+                        color = Vec3.sub(color, tp_level_up(next, x, y, true))
+                    }
+                    let weighted = Vec4 {
+                        x: color.x * pixel.w
+                        y: color.y * pixel.w
+                        z: color.z * pixel.w
+                        w: 1.0f32 * pixel.w
+                    }
+                    let idx = y * view.w + x
+                    let old = blend.levels[band].p[idx]
+                    blend.levels[band].p[idx] = Vec4.add(old, weighted)
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        if has_coarse {
+            view = next
+            band += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+pub fn Blend.finish(move blend: Blend) -> Vec<Vec4> {
+    let levels = blend.levels
+    levels.reverse()
+    let parent = tp_Level { w: 0u64, h: 0u64, p: Vec.new<Vec4>() }
+    let has_parent = false
+    for level in move levels {
+        let y = 0u64
+        while y < level.h {
+            let x = 0u64
+            while x < level.w {
+                let idx = y * level.w + x
+                let p = level.p[idx]
+                let c = if p.w > 0.0f32 {
+                    Vec3 { x: p.x / p.w, y: p.y / p.w, z: p.z / p.w }
+                } else {
+                    tp_zero3()
+                }
+                if has_parent {
+                    c = Vec3.add(c, tp_level_up(parent, x, y, p.w > 0.0f32))
+                }
+                level.p[idx] = Vec4 { x: c.x, y: c.y, z: c.z, w: p.w }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        if !has_parent {
+            tp_level_pull(mut level)
+        }
+        parent = level
+        has_parent = true
+    }
+    parent.p
+}
+
+// A diagonal strip or a winding masked chart may cover only O(n) samples
+// in an n^2 bounding box. Store just the active 2x2 tiles and their parents.
+// Five signed detail bands use a box expansion here; the remaining levels
+// propagate only missing colors, without creating measured confidence.
+priv struct tp_Tiles {
+    parent: Vec<u64>
+    next_len: u64
+    sum: Vec<Vec4>
+}
+
+pub struct SparseBlend {
+    levels: Vec<tp_Tiles>
+}
+
+pub fn SparseBlend.new(reg: [u64], n: u64) -> SparseBlend {
+    if reg.len() == 0u64 {
+        return SparseBlend { levels: Vec.new<tp_Tiles>() }
+    }
+    let coords: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(reg.len())
+    let ri = 0u64
+    while ri < reg.len() {
+        let i = reg[ri]
+        coords.push((i % n, i / n))
+        ri += 1u64
+    }
+    let levels: Vec<tp_Tiles> = Vec.new<tp_Tiles>()
+    loop {
+        let level = tp_Tiles {
+            parent: Vec.with_capacity<u64>(coords.len())
+            next_len: 0u64
+            sum: Vec.filled(coords.len(), Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 })
+        }
+        if coords.len() == 1u64 {
+            levels.push(level)
+            break
+        }
+        let lookup: Map<(u64, u64), u64> = Map.new<(u64, u64), u64>()
+        let next: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+        let ci = 0u64
+        while ci < coords.len() {
+            let c = coords[ci]
+            let key = (c.0 / 2u64, c.1 / 2u64)
+            match lookup.lookup(key) {
+                .Some(idx) => {
+                    level.parent.push(idx)
+                }
+                .None => {
+                    let idx = next.len()
+                    next.push(key)
+                    lookup.insert(key, idx)
+                    level.parent.push(idx)
+                }
+            }
+            ci += 1u64
+        }
+        level.next_len = next.len()
+        levels.push(level)
+        coords = next
+    }
+    SparseBlend { levels }
+}
+
+pub fn SparseBlend.add(mut blend: SparseBlend, move pixels: Vec<Vec4>) {
+    let ctx: Vec<Vec4> = pixels
+    let band = 0u64
+    while band < blend.levels.len() {
+        let next_len = blend.levels[band].next_len
+        let has_parent = !blend.levels[band].parent.is_empty()
+        let coarse: Vec<Vec4> = Vec.new<Vec4>()
+        if has_parent {
+            coarse = Vec.filled(next_len, Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 })
+            let plen = blend.levels[band].parent.len()
+            let limit = if ctx.len() < plen { ctx.len() } else { plen }
+            let k = 0u64
+            while k < limit {
+                let c = ctx[k]
+                let pi = blend.levels[band].parent[k]
+                let weighted = Vec4 {
+                    x: c.x * c.w
+                    y: c.y * c.w
+                    z: c.z * c.w
+                    w: 1.0f32 * c.w
+                }
+                let old = coarse[pi]
+                coarse[pi] = Vec4.add(old, weighted)
+                k += 1u64
+            }
+            let ci = 0u64
+            while ci < coarse.len() {
+                let p = coarse[ci]
+                if p.w > 0.0f32 {
+                    coarse[ci] = Vec4 {
+                        x: p.x / p.w
+                        y: p.y / p.w
+                        z: p.z / p.w
+                        w: p.w * 0.25f32
+                    }
+                }
+                ci += 1u64
+            }
+        }
+        let i = 0u64
+        while i < ctx.len() {
+            let p = ctx[i]
+            if p.w > 0.0f32 {
+                let color = Vec3 { x: p.x, y: p.y, z: p.z }
+                if band < 5u64 && !coarse.is_empty() {
+                    let pi = blend.levels[band].parent[i]
+                    let up = coarse[pi]
+                    color = Vec3.sub(color, Vec3 { x: up.x, y: up.y, z: up.z })
+                }
+                let weighted = Vec4 {
+                    x: color.x * p.w
+                    y: color.y * p.w
+                    z: color.z * p.w
+                    w: 1.0f32 * p.w
+                }
+                let old = blend.levels[band].sum[i]
+                blend.levels[band].sum[i] = Vec4.add(old, weighted)
+            }
+            i += 1u64
+        }
+        ctx = coarse
+        band += 1u64
+    }
+}
+
+pub fn SparseBlend.finish(move blend: SparseBlend) -> Vec<Vec4> {
+    let levels = blend.levels
+    levels.reverse()
+    let total = levels.len()
+    let coarse: Vec<Vec4> = Vec.new<Vec4>()
+    let band = total
+    for level in move levels {
+        band -= 1u64
+        let i = 0u64
+        while i < level.sum.len() {
+            let p = level.sum[i]
+            let color = if p.w > 0.0f32 {
+                Vec3 { x: p.x / p.w, y: p.y / p.w, z: p.z / p.w }
+            } else {
+                Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+            }
+            if !coarse.is_empty() && (band < 5u64 || p.w == 0.0f32) {
+                let pi = level.parent[i]
+                let up = coarse[pi]
+                color = Vec3.add(color, Vec3 { x: up.x, y: up.y, z: up.z })
+            }
+            level.sum[i] = Vec4 { x: color.x, y: color.y, z: color.z, w: p.w }
+            i += 1u64
+        }
+        coarse = level.sum
+    }
+    coarse
+}

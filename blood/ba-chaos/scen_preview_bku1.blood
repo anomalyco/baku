@@ -1,0 +1,638 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// H2 (`preview_bku1_chaos`): fast preview resilience across `BKU1`
+// `RenderFrame` (0x10) and `RenderSequence` (0x1a) for `engine=0` (Cycles),
+// `engine=2` (Workbench), and `engine=3` (Wireframe) in both PNG and
+// scene-linear OPEN_EXR, plus `ba run --preset workbench|wireframe` and Blood
+// `Film.engine`. Injects worker disconnect/restart and Home broker restart
+// during a mixed concurrent `BKU1` storm, asserting strict per-engine cache
+// isolation, sub-second warm preview latency, and zero crashes.
+
+priv const PB_SESSION: str = "chaos-preview"
+priv const PB_ENGINE_CYCLES: u8 = 0u8
+priv const PB_ENGINE_WORKBENCH: u8 = 2u8
+priv const PB_ENGINE_WIREFRAME: u8 = 3u8
+priv const PB_FMT_PNG: u8 = 0u8
+priv const PB_FMT_EXR: u8 = 1u8
+priv const PB_RPC_TIMEOUT_MS: u64 = 60000u64
+priv const PB_STORM_TIMEOUT_MS: u64 = 90000u64
+
+priv struct pb_StormState {
+    pub completed: u64,
+    pub err: str,
+}
+
+priv fn pb_guard_drop(h: Harness, mut stopped: bool) needs { ChaosOs } {
+    if !stopped {
+        let _ = try { proc_stop_session(h, PB_SESSION.clone())?; 0i32 } catch { ChaosError { .. } => 0i32 }
+        stopped = true
+    }
+}
+
+priv fn pb_response_desc(resp: Response) -> str {
+    match resp {
+        .FarmWatch { .. } => "FarmWatch"
+        .Heartbeat { .. } => "Heartbeat"
+        .Error { code, message, fix_hint } => "Error { code: ${code}, message: ${message}, fix_hint: ${fix_hint} }"
+        .SessionInfo { pid, producer_generation, scene, .. } => "SessionInfo { pid: ${pid}, producer_generation: ${producer_generation}, scene: ${scene} }"
+        .RenderFrame { path, frame, width, height, file_format, bytes, producer_generation, cached } => "RenderFrame { path: ${path}, frame: ${frame}, width: ${width}, height: ${height}, file_format: ${file_format}, bytes: ${bytes}, producer_generation: ${producer_generation}, cached: ${cached} }"
+        .RenderSequence { sequence_digest, cached_count, rendered_count, .. } => "RenderSequence { sequence_digest: ${sequence_digest}, cached_count: ${cached_count}, rendered_count: ${rendered_count} }"
+    }
+}
+
+priv fn pb_bku1_call(rt: str, id: u32, call: Call, timeout_ms: u64) -> Response needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let fd_res: Result<i64, ChaosError> = try { .Ok(wire_connect(rt, .None, id, call)?) } catch { e => .Err(e) }
+    let fd = match fd_res {
+        .Ok(v) => v
+        .Err(e) => { fail cerr_ctx("BKU1 connect", e) }
+    }
+    let to_res: Result<(), ChaosError> = try { os_uds_set_timeouts(fd, timeout_ms, BROKER_WRITE_TIMEOUT_MS)?; .Ok(()) } catch { e => .Err(e) }
+    match to_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            os_fd_close(fd)
+            fail e
+        }
+    }
+    let read_res: Result<Response, ChaosError> = try { .Ok(wire_read_response(fd, id)?) } catch { e => .Err(e) }
+    os_fd_close(fd)
+    match read_res {
+        .Ok(v) => v
+        .Err(e) => { fail cerr_ctx("BKU1 read frame", e) }
+    }
+}
+
+priv fn pb_run_ba_store(h: Harness, cwd: str, store: str, args: [str], label: str) -> str needs { ChaosOs } fails { ChaosError } {
+    h.check()?
+    let spec = proc_isolated(h, h.cfg.home.ba_bin.clone())
+    spec.cwd = cwd.clone()
+    spec.env_set.push(("BAKU_FRAME_STORE", store.clone()))
+    for a in args {
+        spec.args.push(a.clone())
+    }
+    let res: Result<str, ChaosError> = try { .Ok(proc_capture_diag(spec, h.deadline_ns)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(s) => s
+        .Err(e) => { fail cerr_ctx(label, e) }
+    }
+}
+
+priv fn pb_verify_rendered(path: str, engine: u8, fmt: u8, width: u32, height: u32) -> str needs { std.sys.Fs } fails { ChaosError } {
+    if fmt == PB_FMT_PNG {
+        return verify_png(path, .Some((width, height)), true)?
+    }
+    if fmt == PB_FMT_EXR {
+        // Single-layer Cycles OPEN_EXR writes flat RGBA; Workbench/Wireframe
+        // preview OPEN_EXR writes scene-linear `beauty.{R,G,B,A}`.
+        if engine == PB_ENGINE_CYCLES {
+            let r = verify_exr_channels(path, (width, height), ["A", "B", "G", "R"], false)?
+            return r.1
+        }
+        let r = verify_exr_channels(path, (width, height), ["beauty.A", "beauty.B", "beauty.G", "beauty.R"], false)?
+        return r.1
+    }
+    fail cerr("unexpected BKU1 file_format ${fmt}")
+}
+
+priv fn pb_sorted_object(v: std.json.Value) -> std.json.Value {
+    let ks = j_keys(v.clone())
+    sort_strings(mut ks)
+    let out = j_obj()
+    for k in ks {
+        match j_get(v, k.clone()) {
+            .Some(val) => { j_set(mut out, k, val) }
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn scen_preview_bku1(mut h: Harness, _w: Workload) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { ChaosError } {
+    let started_ns = now_mono_ns()
+    let width: u32 = match h.cfg.run.profile {
+        .Quick => 128u32
+        .Standard => 256u32
+        .Nightmare => 384u32
+    }
+    let height: u32 = match h.cfg.run.profile {
+        .Quick => 96u32
+        .Standard => 192u32
+        .Nightmare => 288u32
+    }
+    let frames: u32 = match h.cfg.run.profile {
+        .Quick => 4u32
+        .Standard => 6u32
+        .Nightmare => 8u32
+    }
+    let storm_threads: u64 = match h.cfg.run.profile {
+        .Quick => 6u64
+        .Standard => 8u64
+        .Nightmare => 12u64
+    }
+    let rounds: u64 = match h.cfg.run.profile {
+        .Quick => 3u64
+        .Standard => 5u64
+        .Nightmare => 6u64
+    }
+    let work = path_join(h.root.clone(), "h2-preview-bku1")
+    let store = path_join(work.clone(), "frame-store")
+    fs_mkdir_all(store.clone())?
+
+    let stopped = false
+    defer pb_guard_drop(h, mut stopped)
+
+    // 1. Blood `Film.engine` (WORKBENCH + WIREFRAME, PNG + EXR) on the session.
+    let film_script = path_join(work.clone(), "preview_film.blood")
+    fs_write_text(film_script.clone(), preview_scene_blood(frames, width, height, true))?
+    let film_args = Vec.new<str>()
+    film_args.push("--session")
+    film_args.push(PB_SESSION.clone())
+    film_args.push("run")
+    film_args.push(film_script.clone())
+    film_args.push("--no-qa")
+    let _ = pb_run_ba_store(h, work.clone(), store.clone(), film_args.view_of(), "ba run preview_film.blood (Film.engine)")?
+    let film_wb_png = verify_png(path_join(work.clone(), "film_wb.png"), .Some((width, height)), true)?
+    let film_wf_png = verify_png(path_join(work.clone(), "film_wf.png"), .Some((width, height)), true)?
+    ensure_ok(film_wb_png != film_wf_png, "Film.engine WORKBENCH and WIREFRAME PNGs were identical")?
+    let film_wb_exr_res = verify_beauty_exr(path_join(work.clone(), "film_wb.exr"), (width, height), false)?
+    let film_wb_exr = film_wb_exr_res.1
+    let film_wf_exr_res = verify_beauty_exr(path_join(work.clone(), "film_wf.exr"), (width, height), false)?
+    let film_wf_exr = film_wf_exr_res.1
+    ensure_ok(film_wb_exr != film_wf_exr, "Film.engine WORKBENCH and WIREFRAME EXRs were identical")?
+
+    // 2. `ba run --preset workbench|wireframe` CLI flags.
+    let scene_script = path_join(work.clone(), "preview_scene.blood")
+    fs_write_text(scene_script.clone(), preview_scene_blood(frames, width, height, false))?
+    let size_arg = "${width}x${height}"
+    let presets = Vec.new<(str, str)>()
+    presets.push(("workbench", "preset_wb.png"))
+    presets.push(("wireframe", "preset_wf.png"))
+    for pair in presets {
+        let preset = pair.0.clone()
+        let out_name = pair.1.clone()
+        let reset_args = Vec.new<str>()
+        reset_args.push("--session")
+        reset_args.push(PB_SESSION.clone())
+        reset_args.push("session.reset")
+        let _ = pb_run_ba_store(h, work, store, reset_args.view_of(), "session.reset before --preset")?
+        let run_args = Vec.new<str>()
+        run_args.push("--session")
+        run_args.push(PB_SESSION.clone())
+        run_args.push("run")
+        run_args.push(scene_script.clone())
+        run_args.push("--preset")
+        run_args.push(preset.clone())
+        run_args.push("--render")
+        run_args.push(out_name)
+        run_args.push("--size")
+        run_args.push(size_arg.clone())
+        run_args.push("--no-qa")
+        let _ = pb_run_ba_store(h, work, store, run_args.view_of(), "ba run --preset ${preset}")?
+    }
+    let preset_wb_sha = verify_png(path_join(work.clone(), "preset_wb.png"), .Some((width, height)), true)?
+    let preset_wf_sha = verify_png(path_join(work.clone(), "preset_wf.png"), .Some((width, height)), true)?
+    ensure_ok(preset_wb_sha != preset_wf_sha, "--preset workbench and wireframe PNGs were identical")?
+
+    // 3. Query BKU1 0x0f SessionInfo and measure warm sub-second preview latency.
+    let next_id = std.sync.Atomic.new(100u32)
+    let info_call = Call.SessionInfo {
+        session: PB_SESSION.clone(),
+        want_digest: false,
+        camera: .None,
+    }
+    let info_resp = pb_bku1_call(h.rt.clone(), next_id.fetch_add(1u32, .Relaxed), info_call, PB_RPC_TIMEOUT_MS)?
+    let pid0: u32 = 0u32
+    let gen0: u64 = 0u64
+    let scene_name: str = ""
+    match info_resp {
+        .SessionInfo { pid, producer_generation, scene, .. } => {
+            pid0 = pid
+            gen0 = producer_generation
+            scene_name = scene.clone()
+        }
+        other => { fail cerr("expected BKU1 SessionInfo, got ${pb_response_desc(other)}") }
+    }
+
+    let preview_obj = j_obj()
+    for engine in [PB_ENGINE_WORKBENCH, PB_ENGINE_WIREFRAME] {
+        // Warm-up call (first call may initialize wgpu/mesh cache).
+        let warm_path = path_join(work, "warm_e${engine}.png")
+        let warm_call = Call.RenderFrame {
+            session: PB_SESSION.clone(),
+            frame: 1i32,
+            width: width,
+            height: height,
+            percentage: 100u32,
+            samples: 1u32,
+            engine: engine,
+            device: 0u8,
+            file_format: PB_FMT_PNG,
+            film_transparent: false,
+            camera: .Some("Camera"),
+            scene: .Some(scene_name.clone()),
+            passes: Vec.new<str>(),
+            path: .Some(warm_path.clone()),
+            use_cache: false,
+        }
+        let _ = pb_bku1_call(h.rt, next_id.fetch_add(1u32, .Relaxed), warm_call, PB_RPC_TIMEOUT_MS)?
+        for fmt in [PB_FMT_PNG, PB_FMT_EXR] {
+            let ext = if fmt == PB_FMT_PNG { "png" } else { "exr" }
+            let dst = path_join(work, "timed_e${engine}.${ext}")
+            let t0_ns = now_mono_ns()
+            let timed_call = Call.RenderFrame {
+                session: PB_SESSION.clone(),
+                frame: 2i32,
+                width: width,
+                height: height,
+                percentage: 100u32,
+                samples: 1u32,
+                engine: engine,
+                device: 0u8,
+                file_format: fmt,
+                film_transparent: false,
+                camera: .Some("Camera"),
+                scene: .Some(scene_name.clone()),
+                passes: Vec.new<str>(),
+                path: .Some(dst.clone()),
+                use_cache: false,
+            }
+            let resp = pb_bku1_call(h.rt, next_id.fetch_add(1u32, .Relaxed), timed_call, PB_RPC_TIMEOUT_MS)?
+            let ms = (now_mono_ns() - t0_ns).to_f64() / 1000000.0
+            match resp {
+                .RenderFrame { bytes, cached, producer_generation, .. } => {
+                    ensure_ok(bytes > 0u64 && !cached, "unexpected uncached RenderFrame reply")?
+                    ensure_ok(producer_generation == gen0, "producer_generation drifted")?
+                    let _ = pb_verify_rendered(dst.clone(), engine, fmt, width, height)?
+                }
+                other => { fail cerr("expected RenderFrame(e=${engine}, fmt=${fmt}), got ${pb_response_desc(other)}") }
+            }
+            let ms_s = fmt_f64(ms, 1u8)
+            ensure_ok(ms < 1000.0, "warm BKU1 preview engine=${engine} fmt=${ext} exceeded 1s: ${ms_s} ms")?
+            j_set(mut preview_obj, "e${engine}_${ext}", j_f64(ms))
+        }
+    }
+
+    // 4. Strict cache isolation across engine=0 (Cycles), 2 (Workbench), 3 (Wireframe)
+    //    for both RenderFrame (path=None) and RenderSequence, PNG and EXR.
+    let cycles_device: u8 = if h.cfg.home.device == "CPU" { 1u8 } else { 0u8 }
+    let baseline_shas = Map.new<str, str>()
+    let seq_obj = j_obj()
+    for fmt in [PB_FMT_PNG, PB_FMT_EXR] {
+        let paths = std.BTreeSet.new<str>()
+        let hashes = std.BTreeSet.new<str>()
+        let digests = std.BTreeSet.new<str>()
+        for engine in [PB_ENGINE_CYCLES, PB_ENGINE_WORKBENCH, PB_ENGINE_WIREFRAME] {
+            let dev: u8 = if engine == PB_ENGINE_CYCLES { cycles_device } else { 1u8 }
+            let expect_cached = false
+            let round: u64 = 0u64
+            while round < 2u64 {
+                let call = Call.RenderFrame {
+                    session: PB_SESSION.clone(),
+                    frame: 1i32,
+                    width: width,
+                    height: height,
+                    percentage: 100u32,
+                    samples: 2u32,
+                    engine: engine,
+                    device: dev,
+                    file_format: fmt,
+                    film_transparent: false,
+                    camera: .Some("Camera"),
+                    scene: .Some(scene_name.clone()),
+                    passes: Vec.new<str>(),
+                    path: .None,
+                    use_cache: true,
+                }
+                let resp = pb_bku1_call(h.rt, next_id.fetch_add(1u32, .Relaxed), call, PB_RPC_TIMEOUT_MS)?
+                match resp {
+                    .RenderFrame { path, bytes, cached, producer_generation, .. } => {
+                        ensure_ok(bytes > 0u64, "empty cached RenderFrame")?
+                        ensure_ok(producer_generation == gen0, "producer_generation drifted")?
+                        ensure_ok(cached == expect_cached, "cache isolation mismatch for engine=${engine} fmt=${fmt}: got cached=${cached}, expected ${expect_cached}")?
+                        let sha = pb_verify_rendered(path.clone(), engine, fmt, width, height)?
+                        if !expect_cached {
+                            let inserted_path = std.BTreeSet.insert(mut paths, path.clone())
+                            ensure_ok(inserted_path, "cache path collision for engine=${engine} fmt=${fmt}: ${path}")?
+                            let inserted_hash = std.BTreeSet.insert(mut hashes, sha.clone())
+                            ensure_ok(inserted_hash, "cache content collision for engine=${engine} fmt=${fmt}")?
+                            baseline_shas.insert("${engine}_${fmt}".clone(), sha.clone())
+                        } else {
+                            let key = "${engine}_${fmt}"
+                            let expect_sha = match baseline_shas.get_cloned_str(key.clone()) {
+                                .Some(v) => v
+                                .None => { fail cerr("missing baseline SHA for engine=${engine} fmt=${fmt}") }
+                            }
+                            ensure_ok(expect_sha == sha, "cached repeat SHA changed for engine=${engine} fmt=${fmt}")?
+                        }
+                    }
+                    other => { fail cerr("expected RenderFrame(e=${engine}, fmt=${fmt}), got ${pb_response_desc(other)}") }
+                }
+                round = round + 1u64
+                expect_cached = true
+            }
+
+            // RenderSequence cache isolation on frames [2, 3].
+            let seq_dir = path_join(work, "seq_e${engine}_f${fmt}")
+            let first_digest = ""
+            let seq_round: u64 = 0u64
+            while seq_round < 2u64 {
+                let seq_expect_cached = seq_round == 1u64
+                let seq_frames = Vec.new<i32>()
+                seq_frames.push(2i32)
+                seq_frames.push(3i32)
+                let call = Call.RenderSequence {
+                    session: PB_SESSION.clone(),
+                    start: .None,
+                    end: .None,
+                    step: .None,
+                    frames: seq_frames,
+                    width: width,
+                    height: height,
+                    percentage: 100u32,
+                    samples: 2u32,
+                    engine: engine,
+                    device: dev,
+                    file_format: fmt,
+                    film_transparent: false,
+                    camera: .Some("Camera"),
+                    scene: .Some(scene_name.clone()),
+                    passes: Vec.new<str>(),
+                    output_dir: .Some(seq_dir.clone()),
+                    use_cache: true,
+                }
+                let resp = pb_bku1_call(h.rt, next_id.fetch_add(1u32, .Relaxed), call, PB_RPC_TIMEOUT_MS)?
+                match resp {
+                    .RenderSequence { sequence_digest, cached_count, rendered_count, frames: out_frames, .. } => {
+                        ensure_ok(sequence_digest.len() == 64u64, "invalid sequence_digest")?
+                        ensure_ok(out_frames.len() == 2u64, "expected 2 sequence frames")?
+                        if seq_expect_cached {
+                            ensure_ok(cached_count == 2u32 && rendered_count == 0u32, "expected (2,0) cache hit for e=${engine} fmt=${fmt}, got (${cached_count},${rendered_count})")?
+                            ensure_ok(sequence_digest == first_digest, "sequence_digest changed")?
+                        } else {
+                            ensure_ok(cached_count == 0u32 && rendered_count == 2u32, "expected (0,2) cache miss for e=${engine} fmt=${fmt}, got (${cached_count},${rendered_count})")?
+                            let inserted = std.BTreeSet.insert(mut digests, sequence_digest.clone())
+                            ensure_ok(inserted, "sequence_digest collision across engines for fmt=${fmt}")?
+                            first_digest = sequence_digest.clone()
+                            j_set(mut seq_obj, "e${engine}_f${fmt}", j_str(sequence_digest.clone()))
+                        }
+                        for rf in out_frames {
+                            let _ = pb_verify_rendered(rf.path.clone(), engine, fmt, width, height)?
+                        }
+                    }
+                    other => { fail cerr("expected RenderSequence(e=${engine}, fmt=${fmt}), got ${pb_response_desc(other)}") }
+                }
+                seq_round = seq_round + 1u64
+            }
+        }
+    }
+
+    // `sequence_digest` is `Frozen::scene` (`scene:bin:v2`: canonical scene,
+    // resolution, samples, film_transparent, sim_manifest, engine, preset); it
+    // intentionally does not hash `opts.format` directly (so `e{engine}_f0` and
+    // `e{engine}_f1` match on the unsealed/DigestCache path, and may differ
+    // when `wants_farm` applies `set_format` before sealing a `.blend`).
+    // Format isolation (PNG vs OPEN_EXR) is enforced by `Frozen::with_format`,
+    // verified by the `(0, 2)` miss / `(2, 0)` hit assertions above.
+    let seq_keys = j_keys(seq_obj.clone())
+    ensure_ok(seq_keys.len() == 6u64, "expected 6 (engine, format) sequence_digest entries, got ${seq_keys.len()}")?
+
+    // 5. Mixed concurrent BKU1 storm while injecting worker disconnect + Home broker restart.
+    let storm_dir = path_join(work.clone(), "storm")
+    fs_mkdir_all(storm_dir.clone())?
+    let state = std.sync.Mutex.new(pb_StormState { completed: 0u64, err: "" })
+    let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    let disconnected_lane: Option<str> = .None
+    let home_restart_s: Option<f64> = .None
+    let rt = h.rt.clone()
+    let dir = storm_dir.clone()
+    let scene = scene_name.clone()
+    scope {
+        let tid = 0u64
+        while tid < storm_threads {
+            let t = fork {
+                let completed_local: u64 = 0u64
+                let r: u64 = 0u64
+                let failed = false
+                while r < rounds {
+                    let idx = (tid + r) % 3u64
+                    let engine: u8 = if idx == 0u64 {
+                        PB_ENGINE_WORKBENCH
+                    } else if idx == 1u64 {
+                        PB_ENGINE_WIREFRAME
+                    } else {
+                        PB_ENGINE_CYCLES
+                    }
+                    let fmt: u8 = if (tid + r) % 2u64 == 0u64 { PB_FMT_PNG } else { PB_FMT_EXR }
+                    let ext = if fmt == PB_FMT_PNG { "png" } else { "exr" }
+                    let dev: u8 = if engine == PB_ENGINE_CYCLES { cycles_device } else { 1u8 }
+                    let id = next_id.fetch_add(1u32, .Relaxed)
+                    let body_res: Result<(), ChaosError> = try {
+                        if r % 3u64 == 2u64 {
+                            let out_dir = path_join(dir.clone(), "t${tid}_r${r}_e${engine}")
+                            let seq_frames = Vec.new<i32>()
+                            seq_frames.push(1i32)
+                            seq_frames.push(2i32)
+                            let call = Call.RenderSequence {
+                                session: PB_SESSION.clone(),
+                                start: .None,
+                                end: .None,
+                                step: .None,
+                                frames: seq_frames,
+                                width: width,
+                                height: height,
+                                percentage: 100u32,
+                                samples: 2u32,
+                                engine: engine,
+                                device: dev,
+                                file_format: fmt,
+                                film_transparent: false,
+                                camera: .Some("Camera"),
+                                scene: .Some(scene.clone()),
+                                passes: Vec.new<str>(),
+                                output_dir: .Some(out_dir.clone()),
+                                use_cache: true,
+                            }
+                            let resp = pb_bku1_call(rt.clone(), id, call, PB_STORM_TIMEOUT_MS)?
+                            match resp {
+                                .RenderSequence { frames: out, .. } => {
+                                    ensure_ok(out.len() == 2u64, "storm sequence frame count")?
+                                    for rf in out {
+                                        let _ = pb_verify_rendered(rf.path.clone(), engine, fmt, width, height)?
+                                    }
+                                }
+                                other => { fail cerr("storm RenderSequence t${tid} r${r}: ${pb_response_desc(other)}") }
+                            }
+                        } else {
+                            let use_cache = r % 2u64 == 0u64
+                            let frame_i = (((tid + r) % frames.to_u64()).to_i32()) + 1i32
+                            let dst = path_join(dir.clone(), "t${tid}_r${r}_e${engine}.${ext}")
+                            let call = Call.RenderFrame {
+                                session: PB_SESSION.clone(),
+                                frame: frame_i,
+                                width: width,
+                                height: height,
+                                percentage: 100u32,
+                                samples: 2u32,
+                                engine: engine,
+                                device: dev,
+                                file_format: fmt,
+                                film_transparent: false,
+                                camera: .Some("Camera"),
+                                scene: .Some(scene.clone()),
+                                passes: Vec.new<str>(),
+                                path: .Some(dst.clone()),
+                                use_cache: use_cache,
+                            }
+                            let resp = pb_bku1_call(rt.clone(), id, call, PB_STORM_TIMEOUT_MS)?
+                            match resp {
+                                .RenderFrame { bytes, .. } => {
+                                    ensure_ok(bytes > 0u64, "storm RenderFrame empty")?
+                                    let _ = pb_verify_rendered(dst.clone(), engine, fmt, width, height)?
+                                }
+                                other => { fail cerr("storm RenderFrame t${tid} r${r}: ${pb_response_desc(other)}") }
+                            }
+                        }
+                        Result.Ok(())
+                    } catch {
+                        e => Result.Err(e)
+                    }
+                    match body_res {
+                        .Ok(_) => { completed_local = completed_local + 1u64 }
+                        .Err(e) => {
+                            state.with { mut s =>
+                                if s.err.len() == 0u64 {
+                                    s.err = e.message.clone()
+                                }
+                            }
+                            failed = true
+                        }
+                    }
+                    if failed {
+                        break
+                    }
+                    r = r + 1u64
+                }
+                state.with { mut s => { s.completed = s.completed + completed_local } }
+            }
+            tasks.push_linear(move t)
+            tid = tid + 1u64
+        }
+
+        // Inject worker disconnect/restart and Home broker restart concurrently.
+        let fault_res: Result<(), ChaosError> = try {
+            if h.workers.len() > 0u64 {
+                let lane_name = h.workers[0u64].worker.name.clone()
+                h.workers[0u64].signal("KILL")?
+                h.workers[0u64].restart()?
+                disconnected_lane = .Some(lane_name)
+            }
+            let hf_ok = try { let _ = h.home_fds()?; true } catch { ChaosError { .. } => false }
+            if hf_ok {
+                let rr = h.restart_home_broker()?
+                home_restart_s = .Some(rr.0)
+            }
+            .Ok(())
+        } catch { e => .Err(e) }
+        tasks.drain_with { move t => t.join_ok() }
+        if fault_res is .Err(fe) {
+            state.with { mut s => {
+                if s.err.is_empty() {
+                    s.err = fe.message
+                }
+            } }
+        }
+    }
+    let storm_snap = state.into_inner()
+    if storm_snap.err.len() > 0u64 {
+        fail cerr(storm_snap.err.clone())
+    }
+    let storm_completed = storm_snap.completed
+
+    // 6. Verify session daemon survived (same PID) and cached frames were not poisoned.
+    let post_info_call = Call.SessionInfo {
+        session: PB_SESSION.clone(),
+        want_digest: false,
+        camera: .None,
+    }
+    let post_info = pb_bku1_call(h.rt.clone(), next_id.fetch_add(1u32, .Relaxed), post_info_call, PB_RPC_TIMEOUT_MS)?
+    match post_info {
+        .SessionInfo { pid, producer_generation, .. } => {
+            ensure_ok(pid == pid0, "preview session daemon crashed (${pid0} -> ${pid})")?
+            ensure_ok(producer_generation == gen0, "producer_generation changed")?
+        }
+        other => { fail cerr("post-storm SessionInfo failed: ${pb_response_desc(other)}") }
+    }
+
+    for engine in [PB_ENGINE_CYCLES, PB_ENGINE_WORKBENCH, PB_ENGINE_WIREFRAME] {
+        for fmt in [PB_FMT_PNG, PB_FMT_EXR] {
+            let key = "${engine}_${fmt}"
+            let expected_sha_opt = baseline_shas.get_cloned_str(key.clone())
+            if expected_sha_opt is .Some(expected_sha) {
+                let dev: u8 = if engine == PB_ENGINE_CYCLES { cycles_device } else { 1u8 }
+                let call = Call.RenderFrame {
+                    session: PB_SESSION.clone(),
+                    frame: 1i32,
+                    width: width,
+                    height: height,
+                    percentage: 100u32,
+                    samples: 2u32,
+                    engine: engine,
+                    device: dev,
+                    file_format: fmt,
+                    film_transparent: false,
+                    camera: .Some("Camera"),
+                    scene: .Some(scene_name.clone()),
+                    passes: Vec.new<str>(),
+                    path: .None,
+                    use_cache: true,
+                }
+                let resp = pb_bku1_call(h.rt, next_id.fetch_add(1u32, .Relaxed), call, PB_RPC_TIMEOUT_MS)?
+                match resp {
+                    .RenderFrame { path, cached, .. } => {
+                        ensure_ok(cached, "post-storm cache entry evicted/missed for e=${engine} fmt=${fmt}")?
+                        let got = pb_verify_rendered(path.clone(), engine, fmt, width, height)?
+                        ensure_ok(got == expected_sha, "post-storm cache poisoning detected for e=${engine} fmt=${fmt}")?
+                    }
+                    other => { fail cerr("post-storm RenderFrame(e=${engine}, fmt=${fmt}): ${pb_response_desc(other)}") }
+                }
+            }
+        }
+    }
+
+    if h.workers.len() > 0u64 {
+        h.ready()?
+    }
+    if home_restart_s is .Some(_) {
+        let _snap = watch_probe_snapshot(h.rt.clone())?
+    }
+
+    if !stopped {
+        proc_stop_session(h, PB_SESSION.clone())?
+        stopped = true
+    }
+    ensure_ok(!proc_session_locked(h.rt.clone(), PB_SESSION.clone())?, "session ${PB_SESSION} lock remained held after stop")?
+
+    let elapsed_ns = now_mono_ns() - started_ns
+    let elapsed_s = elapsed_ns.to_f64() / 1000000000.0
+    let out = j_obj()
+    j_set(mut out, "width", j_u64(width.to_u64()))
+    j_set(mut out, "height", j_u64(height.to_u64()))
+    j_set(mut out, "film_engine_distinct", j_bool(true))
+    j_set(mut out, "preset_cli_distinct", j_bool(true))
+    j_set(mut out, "preview_latency_ms", pb_sorted_object(preview_obj))
+    j_set(mut out, "isolated_frame_keys", j_u64(baseline_shas.len()))
+    j_set(mut out, "sequence_digests", pb_sorted_object(seq_obj))
+    j_set(mut out, "storm_requests", j_u64(storm_completed))
+    match disconnected_lane {
+        .Some(v) => j_set(mut out, "disconnected_lane", j_str(v)),
+        .None => j_set(mut out, "disconnected_lane", j_null())
+    }
+    match home_restart_s {
+        .Some(v) => j_set(mut out, "home_restart_s", j_f64(v)),
+        .None => j_set(mut out, "home_restart_s", j_null())
+    }
+    j_set(mut out, "daemon_pid_preserved", j_bool(true))
+    j_set(mut out, "elapsed_s", j_f64(elapsed_s))
+    out
+}

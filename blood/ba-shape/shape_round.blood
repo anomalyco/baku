@@ -1,0 +1,187 @@
+// Constant-radius box rounds: octants, quarter-cylinders and planar faces
+// meet at the same vertices. One division produces a straight chamfer.
+namespace ba_shape.round
+
+priv fn rd_format_strictly_below(limit: f64) -> str {
+    if !(std.f64.is_finite(limit) && limit > 0.0f64) {
+        return "0"
+    }
+    let exp = std.f64.floor(std.f64.log10(limit)).to_i32()
+    let scale = std.f64.pow(10.0f64, (3i32 - exp).to_f64())
+    let floored = std.f64.floor(limit * scale) / scale
+    if floored >= limit || floored.to_f32() >= limit.to_f32() {
+        let adjusted = std.f64.max(std.f64.floor(limit * scale) - 1.0f64, 0.0f64)
+        floored = adjusted / scale
+    }
+    let dec_raw = 3i32 - exp
+    let decimals = if dec_raw < 0i32 {
+        0i32
+    } else if dec_raw > 8i32 {
+        8i32
+    } else {
+        dec_raw
+    }
+    let formatted = std.text.fmt_f64_fixed(floored, decimals.to_u64())
+    if std.text.contains(formatted, ".") {
+        let end = formatted.len()
+        while end > 0u64 && formatted.byte(end - 1u64) == 48u8 {
+            end -= 1u64
+        }
+        if end > 0u64 && formatted.byte(end - 1u64) == 46u8 {
+            end -= 1u64
+        }
+        if end == 0u64 {
+            "0"
+        } else {
+            formatted[0u64..end].clone()
+        }
+    } else {
+        formatted
+    }
+}
+
+priv fn rd_face(mut g: ba_shape.Geometry, t: [u32; 3], normal: math.Vec3) {
+    let tt = t
+    let pa = ba_shape.v3_from_arr(g.positions[tt[0].to_u64()])
+    let pb = ba_shape.v3_from_arr(g.positions[tt[1].to_u64()])
+    let pc = ba_shape.v3_from_arr(g.positions[tt[2].to_u64()])
+    let cross = math.Vec3.cross(math.Vec3.sub(pb, pa), math.Vec3.sub(pc, pa))
+    if math.Vec3.dot(cross, normal) < 0.0f32 {
+        tt = [tt[0], tt[2], tt[1]]
+    }
+    g.indices.push(tt)
+}
+
+pub fn is_box(g: ba_shape.Geometry) -> bool {
+    if g.positions.len() != 8u64 || g.indices.len() != 12u64 {
+        return false
+    }
+    let (lov, hiv) = ba_shape.shape.bounds(g)
+    let lo = ba_shape.v3_to_arr(lov)
+    let hi = ba_shape.v3_to_arr(hiv)
+    let seen = 0u16
+    for i in 0u64..g.positions.len() {
+        let p = g.positions[i]
+        let corner = 0u16
+        for axis in 0u64..3u64 {
+            if p[axis] == hi[axis] {
+                corner |= 1u16 << axis.to_u16()
+            } else if p[axis] != lo[axis] {
+                return false
+            }
+        }
+        seen |= 1u16 << corner
+    }
+    seen == 255u16
+}
+
+priv fn rd_id(stride: u64, oct: u64, i: u64, j: u64, n: u64) -> u32 {
+    (stride * oct + i * (2u64 * n + 3u64 - i) / 2u64 + j).to_u32()
+}
+
+priv fn rd_signs(oct: u64) -> math.Vec3 {
+    let x = if (oct & 1u64) != 0u64 { 1.0f32 } else { -1.0f32 }
+    let y = if (oct & 2u64) != 0u64 { 1.0f32 } else { -1.0f32 }
+    let z = if (oct & 4u64) != 0u64 { 1.0f32 } else { -1.0f32 }
+    math.Vec3.new(x, y, z)
+}
+
+priv fn rd_arc(stride: u64, o: u64, k: u64, u: u64, v: u64, n: u64) -> u32 {
+    let p = [0u64, 0u64, 0u64]
+    p[u] = k
+    p[v] = n - k
+    rd_id(stride, o, p[0], p[1], n)
+}
+
+priv fn rd_normalize(v: math.Vec3) -> math.Vec3 {
+    let len = math.Vec3.length(v)
+    math.Vec3.scale(v, 1.0f32 / len)
+}
+
+pub fn rounded(g: ba_shape.Geometry, r: f32, n: u64) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    if n == 0u64 {
+        fail ba_shape.err("rounded requires at least one segment")
+    }
+    let (lo, hi) = ba_shape.shape.bounds(g)
+    let half = math.Vec3.scale(math.Vec3.sub(hi, lo), 0.5f32)
+    let limit = ba_shape.v3_min_elem(half)
+    let inner = math.Vec3.sub(half, math.Vec3.splat(r))
+    if ba_shape.v3_min_elem(inner) <= 0.0f32 {
+        let safe = rd_format_strictly_below(limit.to_f64())
+        let r_str = ""
+        r_str.push_f32_shortest(r)
+        fail ba_shape.err("the bevel width ${r_str} is wider than half the shortest side (max safe width ${safe}) | fix: pass at most ${safe}")
+    }
+    let np1 = std.u64.checked_add(n, 1u64) ?? fail ba_shape.err("rounded box vertex count overflow")
+    let np2 = std.u64.checked_add(n, 2u64) ?? fail ba_shape.err("rounded box vertex count overflow")
+    let grid = std.u64.checked_mul(np1, np2) ?? fail ba_shape.err("rounded box vertex count overflow")
+    let verts = std.u64.checked_mul(4u64, grid) ?? fail ba_shape.err("rounded box vertex count overflow")
+    let n2 = std.u64.checked_mul(n, n) ?? fail ba_shape.err("rounded box triangle count overflow")
+    let t1 = std.u64.checked_mul(8u64, n2) ?? fail ba_shape.err("rounded box triangle count overflow")
+    let t2 = std.u64.checked_mul(24u64, n) ?? fail ba_shape.err("rounded box triangle count overflow")
+    let t3 = std.u64.checked_add(t1, t2) ?? fail ba_shape.err("rounded box triangle count overflow")
+    let tris = std.u64.checked_add(t3, 12u64) ?? fail ba_shape.err("rounded box triangle count overflow")
+    ba_shape.shape.check_size(verts, tris)?
+    let mid = math.Vec3.scale(math.Vec3.add(hi, lo), 0.5f32)
+    let out = ba_shape.Geometry.new()
+    let stride = grid / 2u64
+    for oct in 0u64..8u64 {
+        let s = rd_signs(oct)
+        for i in 0u64..=n {
+            for j in 0u64..=(n - i) {
+                let raw = math.Vec3.new(i.to_f32(), j.to_f32(), (n - i - j).to_f32())
+                let d = rd_normalize(raw)
+                let shell = math.Vec3.add(inner, math.Vec3.scale(d, r))
+                out.positions.push(ba_shape.v3_to_arr(math.Vec3.add(mid, math.Vec3.mul(s, shell))))
+            }
+        }
+        for i in 0u64..n {
+            for j in 0u64..(n - i) {
+                let a = rd_id(stride, oct, i, j, n)
+                let b = rd_id(stride, oct, i + 1u64, j, n)
+                let c = rd_id(stride, oct, i, j + 1u64, n)
+                rd_face(mut out, [a, b, c], s)
+                if i + j + 1u64 < n {
+                    rd_face(mut out, [b, rd_id(stride, oct, i + 1u64, j + 1u64, n), c], s)
+                }
+            }
+        }
+    }
+    for axis in 0u64..3u64 {
+        let u = (axis + 1u64) % 3u64
+        let v = (axis + 2u64) % 3u64
+        let bit = 1u64 << axis
+        for oct in 0u64..8u64 {
+            if (oct & bit) != 0u64 {
+                continue
+            }
+            let n_arr = ba_shape.v3_to_arr(rd_signs(oct))
+            n_arr[axis] = 0.0f32
+            let normal = ba_shape.v3_from_arr(n_arr)
+            for k in 0u64..n {
+                let a = rd_arc(stride, oct, k, u, v, n)
+                let b = rd_arc(stride, oct, k + 1u64, u, v, n)
+                let c = rd_arc(stride, oct | bit, k + 1u64, u, v, n)
+                let d = rd_arc(stride, oct | bit, k, u, v, n)
+                rd_face(mut out, [a, b, c], normal)
+                rd_face(mut out, [a, c, d], normal)
+            }
+        }
+        let sides = [0u64, bit]
+        for si in 0u64..2u64 {
+            let side = sides[si]
+            let axes = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+            let normal = math.Vec3.scale(axes[axis], ba_shape.v3_at(rd_signs(side), axis))
+            let p = [0u64, 0u64, 0u64]
+            p[axis] = n
+            let bits = [0u64, 1u64 << u, (1u64 << u) | (1u64 << v), 1u64 << v]
+            let a = rd_id(stride, side | bits[0], p[0], p[1], n)
+            let b = rd_id(stride, side | bits[1], p[0], p[1], n)
+            let c = rd_id(stride, side | bits[2], p[0], p[1], n)
+            let d = rd_id(stride, side | bits[3], p[0], p[1], n)
+            rd_face(mut out, [a, b, c], normal)
+            rd_face(mut out, [a, c, d], normal)
+        }
+    }
+    out
+}

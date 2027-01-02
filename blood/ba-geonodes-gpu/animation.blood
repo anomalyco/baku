@@ -1,0 +1,98 @@
+// Streaming evaluation of a native rig. Static mesh, shape and skin buffers
+// are uploaded once. Only palettes and shape coefficients change per sample.
+// Faithful port of crates/ba-geonodes-gpu/src/animation.rs.
+
+namespace ba_geonodes_gpu
+
+pub struct RigSkin {
+    pub name: str
+    pub basis: Vec<Vec3>
+    pub deltas: Vec<Vec<Vec3>>
+    pub indices: Vec<u32>
+    pub face_offsets: Vec<u32>
+    pub weights: Vec<Vec<(u32, f32)>>
+    pub dual_quaternion: bool
+    pub mask: Option<ArmatureMask>
+}
+
+pub struct RigSpec {
+    pub palette_rest: Vec<Mat4>
+    pub skins: Vec<RigSkin>
+}
+
+pub struct SkinFrame {
+    pub to_armature: Mat4
+    pub to_mesh: Mat4
+    pub palette: Vec<Mat4>
+    pub coefficients: Vec<f32>
+}
+
+pub struct RigFrame {
+    pub world: Mat4
+    pub bones: Vec<Mat4>
+    pub skins: Vec<SkinFrame>
+}
+
+pub struct AnimatedRig {
+    priv rig: RigSpec
+    priv programs: Vec<DeformProgram>
+}
+
+pub fn AnimatedRig.prepare(mut e: Engine, move spec: RigSpec) -> AnimatedRig needs { graphics.gpu.Gpu } fails { Error } {
+    let programs = Vec.with_capacity<DeformProgram>(spec.skins.len())
+    let empty_uvs: Vec<Vec2> = []
+    let i = 0u64
+    while i < spec.skins.len() {
+        let skin = spec.skins[i]
+        let topology = Topology {
+            indices: skin.indices.clone()
+            face_offsets: skin.face_offsets.clone()
+        }
+        let mesh = Mesh.new(mut e, skin.basis.view_of(), move topology, empty_uvs.view_of())?
+        let bones = Vec.filled<Mat4>(spec.palette_rest.len(), Mat4.IDENTITY)
+        let armature = Armature {
+            bones: move bones
+            weights: skin.weights.clone()
+            dual_quaternion: skin.dual_quaternion
+        }
+        let deltas = skin.deltas.view_of()
+        let mask = skin.mask.clone()
+        let program = armature.prepare_deform_masked(mut e, mesh, deltas, mask)?
+        program.bind_rest(spec.palette_rest.view_of())
+        programs.push(move program)
+        i = i + 1u64
+    }
+    AnimatedRig {
+        rig: move spec
+        programs: move programs
+    }
+}
+
+pub fn AnimatedRig.spec(r: AnimatedRig) -> RigSpec {
+    r.rig.clone()
+}
+
+pub fn AnimatedRig.skin_count(r: AnimatedRig) -> u64 {
+    r.programs.len()
+}
+
+pub fn AnimatedRig.deform(mut r: AnimatedRig, mut e: Engine, frame: RigFrame) -> Vec<Mesh> needs { graphics.gpu.Gpu } fails { Error } {
+    if frame.skins.len() != r.programs.len() {
+        fail err("rig frame has ${frame.skins.len()} skins, expected ${r.programs.len()}")
+    }
+    let meshes = Vec.with_capacity<Mesh>(r.programs.len())
+    let i = 0u64
+    while i < r.programs.len() {
+        let skin = frame.skins[i]
+        let out = r.programs[i].run_in_space(
+            mut e,
+            skin.palette.view_of(),
+            skin.coefficients.view_of(),
+            skin.to_armature,
+            skin.to_mesh
+        )?
+        meshes.push(move out)
+        i = i + 1u64
+    }
+    meshes
+}

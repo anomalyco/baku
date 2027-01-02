@@ -1,0 +1,787 @@
+namespace ba_core.session
+
+// Resolve partial edits against the *base*, not a possibly newer head.
+// SceneStore owns entity stamps, tombstones, validation and the publication CAS.
+//
+// Pure-Blood adaptation: Session is a plain owned value; callers pass it
+// exclusively to mutating methods. Attached viewport interest and reservation
+// state live in the value; AgentBatch release is explicit because Blood plain
+// values have no destructor.
+
+pub struct CommitRequest {
+    pub base_revision: u64 = 0u64
+    pub actor_id: str = ""
+    pub ops: Vec<Edit> = []
+}
+
+/// Geometry IDs refer to immutable meshes in this document's BSG1 directory.
+/// A replacement rebinds just this instance; shared geometry is never mutated.
+@derive(Eq)
+pub enum Edit {
+    AddEntity { id: [u8; 16], geometry: [u8; 16], transform: [f32; 12] }
+    UpdateTransform { id: [u8; 16], transform: [f32; 12] }
+    ReplaceMesh { id: [u8; 16], geometry: [u8; 16] }
+    SetVisibility { id: [u8; 16], visibility: u32 }
+    SetMaterial { id: [u8; 16], material: [u8; 16] }
+    SetLens { id: [u8; 16], lens: f32 }
+    SetEnergy { id: [u8; 16], energy: f32 }
+    SetAttribute { id: [u8; 16], name: str, value: f32 }
+    SetKeyframe { id: [u8; 16], frame: i32, transform: [f32; 12] }
+    AddMaterial { id: [u8; 16], color: [f32; 3] }
+    SetName { id: [u8; 16], name: str }
+    RemoveEntity { id: [u8; 16] }
+}
+
+@derive(Eq)
+pub enum Cause {
+    StaleBase
+    DeletedIdReuse
+    Invalid(str)
+    RevisionExhausted
+}
+
+priv fn conflict_cause_debug(c: Cause) -> str {
+    match c {
+        .StaleBase => "StaleBase"
+        .DeletedIdReuse => "DeletedIdReuse"
+        .Invalid(reason) => "Invalid(\"${reason}\")"
+        .RevisionExhausted => "RevisionExhausted"
+    }
+}
+
+@derive(Eq)
+pub struct ConflictError {
+    pub base_revision: u64 = 0u64
+    pub head_revision: u64 = 0u64
+    pub conflicting_entities: Vec<[u8; 16]> = []
+    pub cause: Cause = Cause.StaleBase
+}
+
+pub fn ConflictError.format(e: ConflictError) -> str {
+    "${conflict_cause_debug(e.cause)} at revision ${e.head_revision} (base ${e.base_revision})"
+}
+
+pub fn ConflictError.from_graph(e: ba_scene_graph.ConflictError) -> ConflictError {
+    let cause = match e.cause {
+        .StaleBase => Cause.StaleBase
+        .DeletedIdReuse => Cause.DeletedIdReuse
+        .Invalid { reason } => Cause.Invalid(reason.clone())
+        .RevisionExhausted => Cause.RevisionExhausted
+    }
+    ConflictError {
+        base_revision: e.base_revision
+        head_revision: e.head_revision
+        conflicting_entities: e.conflicting_entities.clone()
+        cause: cause
+    }
+}
+
+pub struct Receipt {
+    pub revision: u64 = 0u64
+    pub root: [u8; 32] = [0u8; 32]
+    pub external_edits: Vec<ExternalEdit> = []
+}
+
+pub struct ExternalEdit {
+    pub rev: u64 = 0u64
+    pub actor: str = ""
+    pub changed: std.BTreeSet<str> = std.BTreeSet.new<str>()
+}
+
+priv struct ActorKey {
+    actor: str
+    role: ba_scene_graph.ActorRole
+}
+
+priv fn session_role_code(role: ba_scene_graph.ActorRole) -> u8 {
+    match role {
+        .Agent => 0u8
+        .Ui => 1u8
+        .Extension => 2u8
+        .Other => 3u8
+    }
+}
+
+impl Ord for ActorKey {
+    fn cmp(a: ActorKey, b: ActorKey) -> Ordering {
+        let c = std.text.cmp(a.actor, b.actor)
+        if c is Ordering.Less { return Ordering.Less }
+        if c is Ordering.Greater { return Ordering.Greater }
+        let ar = session_role_code(a.role)
+        let br = session_role_code(b.role)
+        if ar < br { return Ordering.Less }
+        if ar > br { return Ordering.Greater }
+        Ordering.Equal
+    }
+    fn unordered(_v: ActorKey) -> bool { false }
+}
+
+priv struct ActorEntry {
+    at_ns: Option<u64>
+    seen: Option<u64>
+}
+
+priv struct FieldKey {
+    id: [u8; 16]
+    field: str
+}
+
+impl Ord for FieldKey {
+    fn cmp(a: FieldKey, b: FieldKey) -> Ordering {
+        let i: u64 = 0u64
+        while i < 16u64 {
+            if a.id[i] < b.id[i] { return Ordering.Less }
+            if a.id[i] > b.id[i] { return Ordering.Greater }
+            i = i + 1u64
+        }
+        std.text.cmp(a.field, b.field)
+    }
+    fn unordered(_v: FieldKey) -> bool { false }
+}
+
+priv struct ChangeField {
+    id: [u8; 16]
+    field: str
+}
+
+impl Ord for ChangeField {
+    fn cmp(a: ChangeField, b: ChangeField) -> Ordering {
+        let i: u64 = 0u64
+        while i < 16u64 {
+            if a.id[i] < b.id[i] { return Ordering.Less }
+            if a.id[i] > b.id[i] { return Ordering.Greater }
+            i = i + 1u64
+        }
+        std.text.cmp(a.field, b.field)
+    }
+    fn unordered(_v: ChangeField) -> bool { false }
+}
+
+priv struct ChangeAgg {
+    rev: u64
+    fields: std.BTreeSet<ChangeField>
+}
+
+priv struct Tandem {
+    actors: std.BTreeMap<ActorKey, ActorEntry>
+    reserved: std.BTreeMap<FieldKey, u64>
+}
+
+priv fn tandem_new() -> Tandem {
+    Tandem {
+        actors: std.BTreeMap.new<ActorKey, ActorEntry>()
+        reserved: std.BTreeMap.new<FieldKey, u64>()
+    }
+}
+
+priv const ACTIVE_NS: u64 = 300_000_000_000u64
+
+priv fn Tandem.cursor_seen(mut t: Tandem, actor: str, role: ba_scene_graph.ActorRole) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let keys = t.actors.keys_cloned()
+    for key in move keys {
+        let entry_opt = t.actors.get_cloned(key)
+        let keep = match move entry_opt {
+            .Some(entry) => match entry.at_ns {
+                .Some(at) => ba_core.sat_sub_u64(now, at) < ACTIVE_NS,
+                .None => false,
+            },
+            .None => false,
+        }
+        if !keep {
+            let _ = t.actors.remove(key)
+        }
+    }
+    let key = ActorKey { actor: actor.clone(), role: role }
+    if t.actors.get_cloned(key) is .Some(entry) {
+        match entry.seen {
+            .Some(v) => return .Some(v)
+            .None => return .None,
+        }
+    }
+    t.actors.insert(move key, ActorEntry { at_ns: .None, seen: .None })
+    .None
+}
+
+priv fn Tandem.finish_commit(mut t: Tandem, actor: str, role: ba_scene_graph.ActorRole, rev: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let key = ActorKey { actor: actor.clone(), role: role }
+    t.actors.insert(move key, ActorEntry { at_ns: .Some(now), seen: .Some(rev) })
+}
+
+/// A trusted producer may declare its write set while preparing a batch.
+/// Reservations only affect overlapping interactive writes, and are scoped
+/// to this guard (call AgentBatch.release or Session.end_agent_batch).
+pub struct AgentBatch {
+    priv fields: Vec<FieldKey>
+}
+
+pub struct Session {
+    priv store: ba_core.store.SceneStore
+    priv tandem: Tandem
+    priv viewport: ba_core.viewport.Viewport
+    pub epoch: ba_scene_graph.EpochState
+    priv stopped: bool
+    priv cycles: Vec<ba_core.cycles_live.LiveRenderer>
+}
+
+pub fn Session.new(snapshot: ba_scene_graph.Snapshot) -> Session {
+    let store = ba_core.store.SceneStore.new(snapshot)
+    Session.from_store(move store)
+}
+
+pub fn Session.from_store(move store: ba_core.store.SceneStore) -> Session {
+    Session {
+        store: store
+        tandem: tandem_new()
+        viewport: ba_core.viewport.Viewport.new()
+        epoch: ba_scene_graph.EpochState.new()
+        stopped: false
+        cycles: Vec.new_linear<ba_core.cycles_live.LiveRenderer>()
+    }
+}
+
+pub fn Session.store(s: Session) -> view ba_core.store.SceneStore from { s } {
+    s.store
+}
+
+priv fn live_config_copy(config: ba_core.cycles_live.LiveConfig) -> ba_core.cycles_live.LiveConfig {
+    config.clone()
+}
+
+priv fn live_config_compatible(live: ba_core.cycles_live.LiveRenderer, config: ba_core.cycles_live.LiveConfig) -> bool {
+    let current = live.config()
+    if current.width != config.width || current.height != config.height {
+        return false
+    }
+    if current.binary != config.binary {
+        return false
+    }
+    if current.device != config.device {
+        return false
+    }
+    if current.denoise != config.denoise || current.need_linear != config.need_linear {
+        return false
+    }
+    if current.samples.len() != config.samples.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < current.samples.len() {
+        if current.samples[i] != config.samples[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Start the session's warm renderer once. Configuration is supplied by
+/// the trusted host; subsequent callers share the same progressive stream.
+pub fn Session.start_cycles(mut s: Session, config: ba_core.cycles_live.LiveConfig) -> Result<ba_core.cycles_live.LiveRenderer, ba_core.Error> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ba_core.CoreOs } {
+    if s.stopped {
+        return .Err(ba_core.err("session stopped"))
+    }
+    if !std.Vec.is_empty_linear(s.cycles) {
+        let active_opt = session_take_cycle(mut s)
+        match move active_opt {
+            .Some(active) => {
+                if live_config_compatible(active, config) && !active.is_closed() {
+                    let ret = active
+                    std.Vec.push_linear(mut s.cycles, move active)
+                    return .Ok(ret)
+                }
+                // Sampling length is fixed for a worker lifetime. A different
+                // configuration always gets a newly configured integrator.
+                active.stop()
+            }
+            .None => {}
+        }
+    }
+    let live = ba_core.cycles_live.LiveRenderer.start_with_viewport(
+        s.store,
+        live_config_copy(config),
+        s.viewport,
+    )?
+    let ret = live
+    std.Vec.push_linear(mut s.cycles, move live)
+    .Ok(ret)
+}
+
+pub fn Session.head(s: Session) -> ba_scene_graph.Snapshot {
+    s.store.head()
+}
+
+pub fn Session.pin(s: Session, revision: u64) -> Option<ba_scene_graph.Snapshot> {
+    s.store.pin(revision)
+}
+
+pub fn Session.live_allocations(s: Session) -> (u64, u64) {
+    (s.epoch.live_leases(), s.epoch.live_regions())
+}
+
+pub fn Session.commit(mut s: Session, request: CommitRequest) -> Result<Receipt, ConflictError> needs { std.sys.Clock } {
+    s.commit_as(request, ba_scene_graph.ActorRole.Other)
+}
+
+// BCO1 promised atomic rejection of multiple legacy operations per
+// entity. BKU1's explicit field batches have a finer write set.
+pub fn Session.commit_legacy(mut s: Session, request: CommitRequest, role: ba_scene_graph.ActorRole) -> Result<Receipt, ConflictError> needs { std.sys.Clock } {
+    let targets = Set.new<ba_scene_graph.IdKey16>()
+    let ops = request.ops.clone()
+    for op in move ops {
+        let id_opt: Option<[u8; 16]> = match move op {
+            .UpdateTransform { id, .. } => .Some(id)
+            .ReplaceMesh { id, .. } => .Some(id)
+            .AddEntity { id, .. } => .Some(id)
+            .RemoveEntity { id } => .Some(id)
+            _ => .None,
+        }
+        match move id_opt {
+            .Some(oid) => {
+                let first = targets.insert(ba_scene_graph.id_to_key(oid))
+                if !first {
+                    let conflicts: Vec<[u8; 16]> = [oid]
+                    return .Err(session_conflict(
+                        s,
+                        request.base_revision,
+                        Cause.Invalid("multiple operations on one ID"),
+                        conflicts,
+                    ))
+                }
+            }
+            .None => {}
+        }
+    }
+    s.commit_as(request, role)
+}
+
+priv fn session_conflict(s: Session, base_revision: u64, cause: Cause, conflicting_entities: Vec<[u8; 16]>) -> ConflictError {
+    let head_revision = s.head().revision()
+    ConflictError {
+        base_revision: base_revision
+        head_revision: head_revision
+        conflicting_entities: conflicting_entities.clone()
+        cause: cause.clone()
+    }
+}
+
+/// The trusted host selects the role. Neither actor names nor the edit
+/// JSON grant precedence.
+pub fn Session.commit_as(mut s: Session, request: CommitRequest, role: ba_scene_graph.ActorRole) -> Result<Receipt, ConflictError> needs { std.sys.Clock } {
+    let base_revision = request.base_revision
+    let actor_id = request.actor_id.clone()
+    let ops = request.ops.clone()
+    if std.text.trim(actor_id).is_empty() || ops.is_empty() {
+        let no_entities: Vec<[u8; 16]> = []
+        return .Err(session_conflict(
+            s,
+            base_revision,
+            Cause.Invalid("actor or operation count"),
+            no_entities,
+        ))
+    }
+    let pinned = s.pin(base_revision)
+    let base = match move pinned {
+        .Some(v) => v,
+        .None => {
+            let no_entities: Vec<[u8; 16]> = []
+            return .Err(session_conflict(s, base_revision, Cause.StaleBase, no_entities))
+        }
+    }
+    let edits = Vec.new<ba_scene_graph.SceneOp>()
+    let fields = Vec.new<ba_scene_graph.FieldEdit>()
+    for op in move ops {
+        match move op {
+            .AddEntity { id, geometry, transform } => {
+                if base.entity(id).is_some() {
+                    let conflicts: Vec<[u8; 16]> = [id]
+                    return .Err(session_conflict(
+                        s,
+                        base_revision,
+                        Cause.Invalid("entity already exists"),
+                        conflicts,
+                    ))
+                }
+                let ent = ba_scene_graph.Entity.new(id)
+                ent.geometry = geometry
+                ent.transform = transform
+                edits.push(ba_scene_graph.SceneOp.Put { entity: ent })
+            }
+            .RemoveEntity { id } => {
+                edits.push(ba_scene_graph.SceneOp.Delete { id: id })
+            }
+            .UpdateTransform { id, transform } => {
+                fields.push(ba_scene_graph.FieldEdit.Transform { id: id, transform: transform })
+            }
+            .ReplaceMesh { id, geometry } => {
+                if base.mesh(geometry).is_none() {
+                    let conflicts: Vec<[u8; 16]> = [id]
+                    return .Err(session_conflict(
+                        s,
+                        base_revision,
+                        Cause.Invalid("unknown mesh"),
+                        conflicts,
+                    ))
+                }
+                fields.push(ba_scene_graph.FieldEdit.Mesh { id: id, mesh: geometry })
+            }
+            .SetVisibility { id, visibility } => {
+                fields.push(ba_scene_graph.FieldEdit.Visibility { id: id, visibility: visibility })
+            }
+            .SetMaterial { id, material } => {
+                fields.push(ba_scene_graph.FieldEdit.Material { id: id, material: material })
+            }
+            .SetLens { id, lens } => {
+                fields.push(ba_scene_graph.FieldEdit.Lens { id: id, lens: lens })
+            }
+            .SetEnergy { id, energy } => {
+                fields.push(ba_scene_graph.FieldEdit.Energy { id: id, energy: energy })
+            }
+            .SetAttribute { id, name, value } => {
+                fields.push(ba_scene_graph.FieldEdit.Attribute { id: id, name: name, value: value })
+            }
+            .SetKeyframe { id, frame, transform } => {
+                fields.push(ba_scene_graph.FieldEdit.Keyframe { id: id, frame: frame, transform: transform })
+            }
+            .AddMaterial { id, color } => {
+                fields.push(ba_scene_graph.FieldEdit.AddMaterial { id: id, color: color })
+            }
+            .SetName { id, name } => {
+                fields.push(ba_scene_graph.FieldEdit.Name { id: id, name: name })
+            }
+        }
+    }
+    let prior_seen = s.tandem.cursor_seen(actor_id, role)
+    if role == ba_scene_graph.ActorRole.Ui || role == ba_scene_graph.ActorRole.Extension {
+        let blocked = std.BTreeSet.new<ba_core.OrdId16>()
+        for field in fields {
+            let fid = field.id()
+            let fname = field.field()
+            let hit = s.tandem.reserved.contains(FieldKey { id: fid, field: fname.clone() })
+            let blocked_hit = if !hit && !(field is .AddMaterial { .. }) {
+                s.tandem.reserved.contains(FieldKey { id: fid, field: "removed" })
+            } else {
+                hit
+            }
+            if blocked_hit {
+                let _ = blocked.insert(ba_core.OrdId16.from_id(fid))
+            }
+        }
+        let active_keys = s.tandem.reserved.keys_cloned()
+        for op in edits {
+            let oid = op.id()
+            let found = false
+            for key in active_keys {
+                if key.id == oid && key.field != "material_add" {
+                    found = true
+                    break
+                }
+            }
+            if found {
+                let _ = blocked.insert(ba_core.OrdId16.from_id(oid))
+            }
+        }
+        if !blocked.is_empty() {
+            let ord_ids = blocked.to_vec_cloned()
+            let conflicts = Vec.with_capacity<[u8; 16]>(ord_ids.len())
+            for oid in move ord_ids {
+                conflicts.push(ba_core.OrdId16.to_id(oid))
+            }
+            return .Err(session_conflict(s, base_revision, Cause.StaleBase, conflicts))
+        }
+    }
+    let graph_request = ba_scene_graph.CommitRequest {
+        base_revision: base_revision
+        actor_id: actor_id.clone()
+        ops: edits
+    }
+    let commit_result = s.store.commit_as(graph_request, role, fields)
+    let receipt = match move commit_result {
+        .Ok(r) => r,
+        .Err(e) => return .Err(ConflictError.from_graph(e)),
+    }
+    let since_rev = match prior_seen {
+        .Some(v) => v,
+        .None => base_revision,
+    }
+    let external_edits = s.external_edits(actor_id, role, since_rev, receipt.revision)
+    s.tandem.finish_commit(actor_id, role, receipt.revision)
+    .Ok(Receipt {
+        revision: receipt.revision
+        root: receipt.root
+        external_edits: external_edits
+    })
+}
+
+pub fn Session.cycles_active(s: Session) -> bool {
+    if std.Vec.is_empty_linear(s.cycles) {
+        return false
+    }
+    let list = std.Vec.view_linear(s.cycles)
+    !list[0u64].is_closed()
+}
+
+/// Publish an external worker frame without registering a reader.
+pub fn Session.publish_frame(s: Session, frame: ba_core.cycles_live.LiveFrame, converged: bool) -> Result<(), ba_core.Error> {
+    s.viewport.publish(frame, converged)
+}
+
+/// Subscribe to the latest progressive frame.
+pub fn Session.viewport(s: Session) -> ba_core.viewport.Viewport {
+    s.viewport.attach()
+}
+
+pub fn Session.subscribe(s: Session) -> ba_core.store.Subscription {
+    s.store.subscribe("ui")
+}
+
+pub fn Session.stop(mut s: Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ba_core.CoreOs } {
+    s.stopped = true
+    s.store.notify()
+    s.shutdown()
+}
+
+pub fn Session.wait(s: Session, cursor: u64) -> bool {
+    // Plain owned session: no cross-thread condition variable; report whether
+    // the session is still running for callers that poll revisions.
+    let _ = cursor
+    !s.stopped
+}
+
+pub fn Session.agent_batch(mut s: Session, fields: [([u8; 16], str)]) -> AgentBatch {
+    let stored = Vec.with_capacity<FieldKey>(fields.len())
+    for pair in fields {
+        let fid: [u8; 16] = pair.0
+        let fname = pair.1.clone()
+        let key = FieldKey { id: fid, field: fname.clone() }
+        let prev = match s.tandem.reserved.get_cloned(key) {
+            .Some(v) => v
+            .None => 0u64
+        }
+        let next = ba_core.wrap_add_u64(prev, 1u64)
+        s.tandem.reserved.insert(FieldKey { id: fid, field: fname.clone() }, next)
+        stored.push(FieldKey { id: fid, field: fname })
+    }
+    AgentBatch { fields: stored }
+}
+
+priv fn session_batch_release(mut s: Session, batch: AgentBatch) {
+    let i: u64 = 0u64
+    while i < batch.fields.len() {
+        let key = FieldKey {
+            id: batch.fields[i].id
+            field: batch.fields[i].field.clone()
+        }
+        let cur_opt = s.tandem.reserved.remove(key)
+        match move cur_opt {
+            .Some(count) => {
+                if count > 1u64 {
+                    s.tandem.reserved.insert(FieldKey {
+                        id: batch.fields[i].id
+                        field: batch.fields[i].field.clone()
+                    }, count - 1u64)
+                }
+            }
+            .None => {
+                assert false
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn AgentBatch.release(b: AgentBatch, mut s: Session) {
+    session_batch_release(mut s, b)
+}
+
+pub fn Session.end_agent_batch(mut s: Session, batch: AgentBatch) {
+    session_batch_release(mut s, batch)
+}
+
+priv fn session_name(scene: ba_scene_graph.Snapshot, id: [u8; 16]) -> Option<str> {
+    let ent_opt = scene.entity(id)
+    let ent = match move ent_opt {
+        .Some(e) => e
+        .None => return .None,
+    }
+    let bs_opt = scene.bytes(ent.name)
+    let bs = match move bs_opt {
+        .Some(v) => v
+        .None => return .None,
+    }
+    if bs.len() < 8u64 {
+        return .None
+    }
+    let name_bytes = bs[8u64..bs.len()]
+    let s = std.text.from_utf8_slice(name_bytes) catch {
+        std.Malformed { .. } => return .None,
+    }
+    if s.is_empty() {
+        return .None
+    }
+    .Some(s)
+}
+
+priv fn session_push_change(
+    mut changes: std.BTreeMap<ActorKey, ChangeAgg>,
+    actor: str,
+    role: ba_scene_graph.ActorRole,
+    rev: u64,
+    id: [u8; 16],
+    field: str,
+) {
+    let key = ActorKey { actor: actor.clone(), role: role }
+    let agg_opt = changes.remove(key)
+    let agg = match move agg_opt {
+        .Some(a) => a
+        .None => ChangeAgg {
+            rev: rev
+            fields: std.BTreeSet.new<ChangeField>()
+        },
+    }
+    agg.rev = rev
+    let _ = agg.fields.insert(ChangeField { id: id, field: field.clone() })
+    changes.insert(move key, move agg)
+}
+
+pub fn Session.external_edits(
+    mut s: Session,
+    actor: str,
+    role: ba_scene_graph.ActorRole,
+    since: u64,
+    through: u64,
+) -> Vec<ExternalEdit> {
+    if ba_core.sat_add_u64(since, 1u64) >= through {
+        return Vec.new<ExternalEdit>()
+    }
+    let changes = std.BTreeMap.new<ActorKey, ChangeAgg>()
+    let snapshot_opt = s.pin(through - 1u64)
+    let snapshot = match move snapshot_opt {
+        .Some(v) => v
+        .None => {
+            assert false
+            return Vec.new<ExternalEdit>()
+        }
+    }
+    let deleted = std.BTreeMap.new<ba_core.OrdId16, u64>()
+    let sub = s.store.since(since)
+    let limit = through - 1u64
+    while sub.cursor() < limit {
+        let delta_opt = sub.try_recv(mut s.store)
+        let d = match move delta_opt {
+            .Some(v) => v
+            .None => break,
+        }
+        let parent_rev = d.parent_revision
+        for rid in d.removed_entities {
+            let id_val: [u8; 16] = rid
+            deleted.insert(ba_core.OrdId16.from_id(id_val), parent_rev)
+        }
+        if d.actor_id == actor && role == d.actor_role {
+            continue
+        }
+        let delta_actor = d.actor_id.clone()
+        let delta_role = d.actor_role
+        let delta_rev = d.revision
+        if d.changed_fields.len() > 0u64 {
+            for pair in d.changed_fields {
+                let fid: [u8; 16] = pair.0
+                session_push_change(mut changes, delta_actor, delta_role, delta_rev, fid, pair.1)
+            }
+        } else {
+            for aid in d.added_entities {
+                let id_val: [u8; 16] = aid
+                session_push_change(mut changes, delta_actor, delta_role, delta_rev, id_val, "added")
+            }
+            for rid in d.removed_entities {
+                let id_val: [u8; 16] = rid
+                session_push_change(mut changes, delta_actor, delta_role, delta_rev, id_val, "removed")
+            }
+            for mid in d.modified_entities {
+                let id_val: [u8; 16] = mid
+                session_push_change(mut changes, delta_actor, delta_role, delta_rev, id_val, "updated")
+            }
+        }
+    }
+    // Collapse by stable ID first. Resolve only the final spelling of
+    // each label, falling back to the last live name for tombstones.
+    let out = Vec.new<ExternalEdit>()
+    let actor_keys = changes.keys_cloned()
+    for key in move actor_keys {
+        let agg_opt = changes.remove(key)
+        let agg = match move agg_opt {
+            .Some(v) => v
+            .None => continue,
+        }
+        let changed = std.BTreeSet.new<str>()
+        let cf_list = agg.fields.to_vec_cloned()
+        for cf in move cf_list {
+            let ChangeField { id, field } = move cf
+            let label: str = if field == "material_add" {
+                ba_core.id_to_hex(id)
+            } else {
+                let name_opt: Option<str> = match session_name(snapshot, id) {
+                    .Some(n) => Option.Some(n)
+                    .None => match deleted.get_cloned(ba_core.OrdId16.from_id(id)) {
+                        .Some(parent_rev) => {
+                            let prev_opt = s.pin(parent_rev)
+                            match move prev_opt {
+                                .Some(prev) => session_name(prev, id)
+                                .None => Option.None,
+                            }
+                        }
+                        .None => Option.None,
+                    },
+                }
+                match name_opt {
+                    .Some(n) => n
+                    .None => ba_core.id_to_hex(id),
+                }
+            }
+            let rendered = "${label}.${field}"
+            let _ = changed.insert(rendered)
+        }
+        out.push(ExternalEdit {
+            rev: agg.rev
+            actor: key.actor.clone()
+            changed: changed
+        })
+    }
+    out
+}
+
+/// Stop the attached live renderer (the destructor action of the Rust type).
+pub fn Session.shutdown(mut s: Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ba_core.CoreOs } {
+    session_stop_all_cycles(mut s.cycles)
+}
+
+pub fn Session.release(mut s: Session) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ba_core.CoreOs } {
+    s.shutdown()
+}
+
+priv fn session_take_cycle(mut s: Session) -> Option<ba_core.cycles_live.LiveRenderer> {
+    if std.Vec.is_empty_linear(s.cycles) {
+        return .None
+    }
+    let live = try {
+        std.Vec.pop_linear(mut s.cycles)?
+    } catch {
+        std.NotFound { .. } => {
+            assert false
+            return .None
+        }
+    }
+    .Some(live)
+}
+
+priv fn session_stop_all_cycles(mut cycles: std.Vec<ba_core.cycles_live.LiveRenderer>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ba_core.CoreOs } {
+    while !std.Vec.is_empty_linear(cycles) {
+        let live = try {
+            std.Vec.pop_linear(mut cycles)?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        live.stop()
+    }
+}

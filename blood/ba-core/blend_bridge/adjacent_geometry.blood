@@ -1,0 +1,668 @@
+namespace ba_core.blend_bridge.adjacent_geometry
+
+// Circular adjacent patches on three-valent polygon cages. Work in the
+// local frame of each vertex: the offset distance may be much smaller
+// than the model's distance from the origin.
+
+priv const FRAC_1_SQRT_2: f32 = 0.707_106_77f32
+
+@derive(Copy)
+struct Sector {
+    prev: u64
+    next: u64
+    face: u64
+    offset: math.Vec3
+    normal: math.Vec3
+}
+
+priv fn point(pos: [math.Vec4], v: u64) -> math.Vec3 {
+    return pos[v].truncate()
+}
+
+priv fn avg(p: [math.Vec3; 3]) -> math.Vec3 {
+    let sum = p[0u64].add(p[1u64]).add(p[2u64])
+    return sum.div(math.Vec3.splat(3.0f32))
+}
+
+// Resample the four-segment profile at the first third of the target
+// profile's chord-length parameterization, starting from either end.
+priv fn fraction(point: (f32) -> math.Vec3) -> Option<f32> {
+    let l3 = 0.0f32
+    let k = 0u64
+    while k < 3u64 {
+        let t0 = k.to_f32() / 3.0f32
+        let t1 = (k + 1u64).to_f32() / 3.0f32
+        l3 += point(t0).distance(point(t1))
+        k += 1u64
+    }
+    let l4 = 0.0f32
+    let k4 = 0u64
+    while k4 < 4u64 {
+        let t0 = k4.to_f32() / 4.0f32
+        let t1 = (k4 + 1u64).to_f32() / 4.0f32
+        l4 += point(t0).distance(point(t1))
+        k4 += 1u64
+    }
+    let p0 = point(0.0f32)
+    let target = p0.distance(point(1.0f32 / 3.0f32)) / l3 * l4
+    let t = (target - p0.distance(point(0.25f32))) / point(0.25f32).distance(point(0.5f32))
+    if t >= 0.0f32 && t <= 1.0f32 {
+        return .Some(t)
+    }
+    .None
+}
+
+priv fn profile(
+    p: [math.Vec3; 3],
+    middle: [math.Vec3; 3],
+    i: u64,
+    t: f32,
+) -> math.Vec3 {
+    let a = p[i]
+    let b = p[(i + 1u64) % 3u64]
+    let m = middle[i]
+    let sc = std.f32.sin_cos(std.f32.HALF_PI * t)
+    let s = sc.0
+    let c = sc.1
+    return a.add(b).sub(m).add(m.sub(a).scale(s)).add(m.sub(b).scale(c))
+}
+
+// One Levin boundary refinement of the three input quads, followed by
+// Sabin's extraordinary-vertex rule. The two-segment case keeps only
+// the re-evaluated center; three segments interpolate a smaller triangle.
+priv fn patch(
+    p: [math.Vec3; 3],
+    dirs: [math.Vec3; 3],
+    segments: u64,
+    cube: bool,
+) -> Option<Vec<math.Vec3>> {
+    let out = Vec.new<math.Vec3>()
+    let oi = 0u64
+    while oi < 3u64 {
+        out.push(p[oi])
+        oi += 1u64
+    }
+    if cube {
+        let center = avg(p).scale(1.5f32)
+        let axes = [
+            p[0u64].sub(center),
+            p[1u64].sub(center),
+            p[2u64].sub(center),
+        ]
+        let i = 0u64
+        while i < 3u64 {
+            let a = axes[i]
+            let b = axes[(i + 1u64) % 3u64]
+            let c = axes[(i + 2u64) % 3u64]
+            if segments == 2u64 {
+                out.push(center.add(a.add(b).scale(FRAC_1_SQRT_2)))
+                if i == 0u64 {
+                    out.push(center.scale(1.0f32 - 1.0f32 / std.f32.sqrt(3.0f32)))
+                }
+            } else {
+                out.push(center.add(a.scale(0.8664038f32)).add(b.scale(0.499344f32)))
+                out.push(center.add(a.scale(0.8664038f32)).add(c.scale(0.499344f32)))
+                out.push(center.add(a.scale(0.7366326f32)).add(b.add(c).scale(0.4782116f32)))
+            }
+            i += 1u64
+        }
+        return .Some(out)
+    }
+    let middle = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    let ii = 0u64
+    while ii < 3u64 {
+        let i = ii
+        let chord_opt = p[(i + 1u64) % 3u64].sub(p[i]).try_normalize()
+        let .Some(chord) = chord_opt else {
+            return .None
+        }
+        let projection = dirs[i].sub(chord.scale(dirs[i].dot(chord)))
+        if projection.length_sq() < 1.0e-8f32 {
+            return .None
+        }
+        middle[i] = dirs[i].scale(projection.dot(p[i]) / projection.length_sq())
+        ii += 1u64
+    }
+    let mid = [
+        profile(p, middle, 0u64, 0.5f32),
+        profile(p, middle, 1u64, 0.5f32),
+        profile(p, middle, 2u64, 0.5f32),
+    ]
+    let adjusted = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    let ai = 0u64
+    while ai < 3u64 {
+        let next = (ai + 1u64) % 3u64
+        adjusted[ai] = mid[ai].add(
+            mid[ai]
+                .scale(2.0f32)
+                .sub(p[ai])
+                .sub(p[next])
+                .div(math.Vec3.splat(6.0f32))
+        )
+        ai += 1u64
+    }
+    let fullness: f32 = if segments == 2u64 { 0.559f32 } else { 0.642f32 }
+    let control = avg(p).scale(1.0f32 - fullness)
+    let face = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    let fi = 0u64
+    while fi < 3u64 {
+        face[fi] = p[fi]
+            .add(adjusted[fi])
+            .add(adjusted[(fi + 2u64) % 3u64])
+            .add(control)
+            .scale(0.25f32)
+        fi += 1u64
+    }
+    let edge = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    let ei = 0u64
+    while ei < 3u64 {
+        edge[ei] = adjusted[ei]
+            .add(control)
+            .add(face[ei])
+            .add(face[(ei + 1u64) % 3u64])
+            .scale(0.25f32)
+        ei += 1u64
+    }
+    let center = avg(edge).add(control.sub(avg(face)).scale(0.06524758f32))
+    if segments == 2u64 {
+        out.push(mid[0u64])
+        out.push(center)
+        out.push(mid[1u64])
+        out.push(mid[2u64])
+        return .Some(out)
+    }
+    let i = 0u64
+    while i < 3u64 {
+        let j = (i + 2u64) % 3u64
+        let u_opt = fraction({ t => profile(p, middle, i, t) })
+        let .Some(u) = u_opt else {
+            return .None
+        }
+        let v_opt = fraction({ t => profile(p, middle, j, 1.0f32 - t) })
+        let .Some(v) = v_opt else {
+            return .None
+        }
+        out.push(profile(p, middle, i, 0.25f32).lerp(mid[i], u))
+        out.push(profile(p, middle, j, 0.75f32).lerp(mid[j], v))
+        out.push(face[i].lerp(edge[i], u).lerp(edge[j].lerp(center, u), v))
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn path(start: u64, end: u64, segments: u64) -> [u32; 4] {
+    let i = if end == (start + 1u64) % 3u64 { start } else { end }
+    let ids = if segments == 2u64 {
+        let rows = [
+            [0u32, 3u32, 1u32, 0u32],
+            [1u32, 5u32, 2u32, 0u32],
+            [2u32, 6u32, 0u32, 0u32],
+        ]
+        rows[i]
+    } else {
+        let rows = [
+            [0u32, 3u32, 7u32, 1u32],
+            [1u32, 6u32, 10u32, 2u32],
+            [2u32, 9u32, 4u32, 0u32],
+        ]
+        rows[i]
+    }
+    if ids[0u64] != start.to_u32() {
+        let lo = 0u64
+        let hi = segments
+        while lo < hi {
+            let tmp = ids[lo]
+            ids[lo] = ids[hi]
+            ids[hi] = tmp
+            lo += 1u64
+            hi -= 1u64
+        }
+    }
+    return ids
+}
+
+priv fn ag_sector(sectors: [Vec<Sector>], v: u64, face: u64) -> Option<u64> {
+    let i = 0u64
+    while i < sectors[v].len() {
+        if sectors[v][i].face == face {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ag_next_face(sectors: [Vec<Sector>], v: u64, w: u64) -> Option<u64> {
+    let i = 0u64
+    while i < sectors[v].len() {
+        if sectors[v][i].next == w {
+            return .Some(sectors[v][i].face)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ag_row(
+    sectors: [Vec<Sector>],
+    v: u64,
+    f: u64,
+    g: u64,
+    segments: u64,
+    stride: u64,
+) -> Option<[u32; 4]> {
+    let fi_opt = ag_sector(sectors, v, f)
+    let .Some(fi) = fi_opt else {
+        return .None
+    }
+    let gi_opt = ag_sector(sectors, v, g)
+    let .Some(gi) = gi_opt else {
+        return .None
+    }
+    let ids = path(fi, gi, segments)
+    let base = (v * stride).to_u32()
+    let out = [0u32, 0u32, 0u32, 0u32]
+    let k = 0u64
+    while k < 4u64 {
+        out[k] = base + ids[k]
+        k += 1u64
+    }
+    .Some(out)
+}
+
+priv fn ag_edge(
+    mut pairs: Map<ba_core.U64Pair, u64>,
+    mut ordered: Vec<(u64, u64)>,
+    mut disk: Vec<Vec<u64>>,
+    n: u64,
+    a: u64,
+    b: u64,
+) -> Option<()> {
+    if a >= n || b >= n || a == b {
+        return .None
+    }
+    let key = ba_core.U64Pair.ordered(a, b)
+    let old = pairs.replace(key, ordered.len())
+    if old is .Some(_) {
+        return .None
+    }
+    ordered.push((a, b))
+    disk[a].push(b)
+    disk[b].push(a)
+    .Some(())
+}
+
+/// The disk begins opposite the second authored incident edge. A solidified
+/// sheet copies its edge domain twice before appending the vertical edges.
+pub fn apply(
+    engine: ba_core.geonodes.Engine,
+    src: ba_blend.Mesh,
+    cage: ba_core.geonodes.Mesh,
+    width: f32,
+    segments: u64,
+    shell: bool,
+) -> Option<ba_core.geonodes.Mesh> {
+    let n = cage.vertex_count()
+    let faces = cage.topology.faces()
+    let shell_layers = if shell { 1u64 } else { 0u64 }
+    let has_long = false
+    let fi0 = 0u64
+    while fi0 < faces.len() {
+        if faces[fi0].len() > 4u64 {
+            has_long = true
+            break
+        }
+        fi0 += 1u64
+    }
+    if !(segments >= 2u64 && segments <= 3u64)
+        || !std.f32.is_finite(width)
+        || width <= 0.0f32
+        || n == 0u64
+        || cage.topology.indices.len() != 3u64 * n
+        || src.positions.len() * (1u64 + shell_layers) != n
+        || !has_long
+    {
+        return .None
+    }
+    let pos = cage.positions.clone()
+    let disk = Vec.with_capacity<Vec<u64>>(n)
+    let di0 = 0u64
+    while di0 < n {
+        disk.push(Vec.new<u64>())
+        di0 += 1u64
+    }
+    let pairs = Map.new<ba_core.U64Pair, u64>()
+    let ordered = Vec.new<(u64, u64)>()
+    let layer = 0u64
+    while layer <= shell_layers {
+        let offset = src.positions.len() * layer
+        let ei = 0u64
+        while ei < src.edges.len() {
+            let ed = src.edges[ei]
+            let a = ed[0].to_u64() + offset
+            let b = ed[1].to_u64() + offset
+            let edge_res = ag_edge(mut pairs, mut ordered, mut disk, n, a, b)
+            match edge_res {
+                .Some(_) => {}
+                .None => return .None,
+            }
+            ei += 1u64
+        }
+        layer += 1u64
+    }
+    if shell {
+        let v = 0u64
+        while v < n / 2u64 {
+            let edge_res = ag_edge(mut pairs, mut ordered, mut disk, n, v, v + n / 2u64)
+            match edge_res {
+                .Some(_) => {}
+                .None => return .None,
+            }
+            v += 1u64
+        }
+    }
+    let di = 0u64
+    while di < disk.len() {
+        if disk[di].len() != 3u64 {
+            return .None
+        }
+        di += 1u64
+    }
+    let sectors = Vec.with_capacity<Vec<Sector>>(n)
+    let si0 = 0u64
+    while si0 < n {
+        sectors.push(Vec.new<Sector>())
+        si0 += 1u64
+    }
+    let face = 0u64
+    while face < faces.len() {
+        let ring = faces[face].clone()
+        let len = ring.len()
+        let v0 = point(pos.view_of(), ring[0u64].to_u64())
+        let normal_acc = math.Vec3.ZERO
+        let ni = 1u64
+        while ni + 1u64 < len {
+            let a = point(pos.view_of(), ring[ni % len].to_u64()).sub(v0)
+            let b = point(pos.view_of(), ring[(ni + 1u64) % len].to_u64()).sub(v0)
+            normal_acc = normal_acc.add(a.cross(b))
+            ni += 1u64
+        }
+        let normal_opt = normal_acc.try_normalize()
+        let .Some(normal) = normal_opt else {
+            return .None
+        }
+        let ci = 0u64
+        while ci < len {
+            let v = ring[ci % len].to_u64()
+            let prev = ring[(ci + len - 1u64) % len].to_u64()
+            let next = ring[(ci + 1u64) % len].to_u64()
+            let a = point(pos.view_of(), prev).sub(point(pos.view_of(), v))
+            let b = point(pos.view_of(), next).sub(point(pos.view_of(), v))
+            if a.dot(normal).abs() > 1.0e-5f32 * a.length()
+                || !disk[v].contains(prev)
+                || !disk[v].contains(next)
+            {
+                return .None
+            }
+            let an_opt = a.try_normalize()
+            let .Some(an) = an_opt else {
+                return .None
+            }
+            let bn_opt = b.try_normalize()
+            let .Some(bn) = bn_opt else {
+                return .None
+            }
+            let left = an.cross(normal)
+            let right = normal.cross(bn)
+            let denom = 1.0f32 + left.dot(right)
+            if denom < 1.0e-5f32 {
+                return .None
+            }
+            let offset = left.add(right).scale(width / denom)
+            sectors[v].push(Sector {
+                prev,
+                next,
+                face,
+                offset,
+                normal,
+            })
+            ci += 1u64
+        }
+        face += 1u64
+    }
+    let stride = if segments == 2u64 { 7u64 } else { 12u64 }
+    let positions = Vec.with_capacity<math.Vec4>(n * stride)
+    let v = 0u64
+    while v < sectors.len() {
+        if sectors[v].len() != 3u64 {
+            return .None
+        }
+        let middle = disk[v][1u64]
+        let start_opt: Option<u64> = .None
+        let si = 0u64
+        while si < sectors[v].len() {
+            if sectors[v][si].prev != middle && sectors[v][si].next != middle {
+                start_opt = .Some(si)
+                break
+            }
+            si += 1u64
+        }
+        let .Some(start) = start_opt else {
+            return .None
+        }
+        if start == 1u64 {
+            let t0 = sectors[v][0u64]
+            sectors[v][0u64] = sectors[v][1u64]
+            sectors[v][1u64] = sectors[v][2u64]
+            sectors[v][2u64] = t0
+        } else if start == 2u64 {
+            let t2 = sectors[v][2u64]
+            sectors[v][2u64] = sectors[v][1u64]
+            sectors[v][1u64] = sectors[v][0u64]
+            sectors[v][0u64] = t2
+        }
+        if sectors[v][1u64].next != sectors[v][0u64].prev {
+            let tmp = sectors[v][1u64]
+            sectors[v][1u64] = sectors[v][2u64]
+            sectors[v][2u64] = tmp
+        }
+        let dirs = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+        let cube = true
+        let i = 0u64
+        while i < 3u64 {
+            let s = sectors[v][i]
+            let next_sec = sectors[v][(i + 1u64) % 3u64]
+            if s.prev != next_sec.next {
+                return .None
+            }
+            let d_opt = point(pos.view_of(), s.prev)
+                .sub(point(pos.view_of(), v))
+                .try_normalize()
+            let .Some(d) = d_opt else {
+                return .None
+            }
+            dirs[i] = d
+            let dot_next = s.normal.dot(next_sec.normal).abs() < 1.0e-5f32
+            let dot_opp = dirs[i].dot(sectors[v][(i + 2u64) % 3u64].normal) < -0.99999f32
+            cube = cube && dot_next && dot_opp
+            i += 1u64
+        }
+        let p_offsets = [
+            sectors[v][0u64].offset,
+            sectors[v][1u64].offset,
+            sectors[v][2u64].offset,
+        ]
+        let points_opt = patch(p_offsets, dirs, segments, cube)
+        let .Some(points) = points_opt else {
+            return .None
+        }
+        let pi = 0u64
+        while pi < points.len() {
+            let q = point(pos.view_of(), v).add(points[pi])
+            if !q.is_finite() {
+                return .None
+            }
+            positions.push(q.extend(1.0f32))
+            pi += 1u64
+        }
+        v += 1u64
+    }
+    let topo = ba_core.geonodes.Topology.default()
+    let owners = Vec.new<u32>()
+    let f = 0u64
+    while f < faces.len() {
+        let ring = faces[f].clone()
+        let inset = Vec.new<u32>()
+        let ri = 0u64
+        while ri < ring.len() {
+            let v = ring[ri % ring.len()].to_u64()
+            let w = ring[(ri + 1u64) % ring.len()].to_u64()
+            let sf_opt = ag_sector(sectors.view_of(), v, f)
+            let .Some(sf) = sf_opt else {
+                return .None
+            }
+            let sw_opt = ag_sector(sectors.view_of(), w, f)
+            let .Some(sw) = sw_opt else {
+                return .None
+            }
+            let a = (v * stride).to_u32() + sf.to_u32()
+            let b = (w * stride).to_u32() + sw.to_u32()
+            let delta = positions[b.to_u64()].sub(positions[a.to_u64()]).truncate()
+            if delta.dot(point(pos.view_of(), w).sub(point(pos.view_of(), v))) <= 0.0f32 {
+                return .None
+            }
+            inset.push(a)
+            ri += 1u64
+        }
+        if shell && f >= src.face_count() {
+            if inset.len() > 1u64 {
+                let last = inset[inset.len() - 1u64]
+                let k = inset.len() - 1u64
+                while k > 0u64 {
+                    inset[k] = inset[k - 1u64]
+                    k -= 1u64
+                }
+                inset[0u64] = last
+            }
+        }
+        topo.push(inset.view_of())
+        owners.push(f.to_u32())
+        f += 1u64
+    }
+    let oi = 0u64
+    while oi < ordered.len() {
+        let v = ordered[oi].0
+        let w = ordered[oi].1
+        let f_opt = ag_next_face(sectors.view_of(), v, w)
+        let .Some(f) = f_opt else {
+            return .None
+        }
+        let g_opt = ag_next_face(sectors.view_of(), w, v)
+        let .Some(g) = g_opt else {
+            return .None
+        }
+        let a_opt = ag_row(sectors.view_of(), v, f, g, segments, stride)
+        let .Some(a) = a_opt else {
+            return .None
+        }
+        let b_opt = ag_row(sectors.view_of(), w, f, g, segments, stride)
+        let .Some(b) = b_opt else {
+            return .None
+        }
+        let k = 0u64
+        while k < segments {
+            topo.push([
+                b[k],
+                a[k],
+                a[k + 1u64],
+                b[k + 1u64],
+            ])
+            let owner_face = if k < ba_core.div_ceil_u64(segments, 2u64) { f } else { g }
+            owners.push(owner_face.to_u32())
+            k += 1u64
+        }
+        oi += 1u64
+    }
+    let vf = 0u64
+    while vf < sectors.len() {
+        let base = (vf * stride).to_u32()
+        if segments == 2u64 {
+            let quads = [
+                [0u32, 3u32, 4u32, 6u32],
+                [1u32, 5u32, 4u32, 3u32],
+                [2u32, 6u32, 4u32, 5u32],
+            ]
+            let qi = 0u64
+            while qi < 3u64 {
+                let quad = quads[qi]
+                topo.push([
+                    base + quad[0u64],
+                    base + quad[1u64],
+                    base + quad[2u64],
+                    base + quad[3u64],
+                ])
+                owners.push(sectors[vf][qi].face.to_u32())
+                qi += 1u64
+            }
+        } else {
+            let quads = [
+                [0u32, 3u32, 5u32, 4u32],
+                [3u32, 7u32, 8u32, 5u32],
+                [1u32, 6u32, 8u32, 7u32],
+                [6u32, 10u32, 11u32, 8u32],
+                [2u32, 9u32, 11u32, 10u32],
+                [9u32, 4u32, 5u32, 11u32],
+            ]
+            let qi = 0u64
+            while qi < 6u64 {
+                let quad = quads[qi]
+                topo.push([
+                    base + quad[0u64],
+                    base + quad[1u64],
+                    base + quad[2u64],
+                    base + quad[3u64],
+                ])
+                owners.push(sectors[vf][qi / 2u64].face.to_u32())
+                qi += 1u64
+            }
+        }
+        if segments == 3u64 {
+            topo.push([
+                base + 5u32,
+                base + 8u32,
+                base + 11u32,
+            ])
+            owners.push(sectors[vf][0u64].face.to_u32())
+        }
+        vf += 1u64
+    }
+    let pos_up_opt = engine.upload(positions.view_of())
+    let .Ok(pos_up) = pos_up_opt else {
+        return .None
+    }
+    let empty_uv: Vec<math.Vec2> = Vec.new<math.Vec2>()
+    let uv_up_opt = engine.upload(empty_uv.view_of())
+    let .Ok(uv_up) = uv_up_opt else {
+        return .None
+    }
+    let mat_gather = ba_core.geonodes.gather(engine, cage.materials.view_of(), owners.view_of())
+    let .Ok(materials) = mat_gather else {
+        return .None
+    }
+    let smooth_gather = ba_core.geonodes.gather(engine, cage.smooth.view_of(), owners.view_of())
+    let .Ok(smooth) = smooth_gather else {
+        return .None
+    }
+    let mesh_opt = ba_core.geonodes.Mesh.from_parts(
+        engine,
+        pos_up,
+        uv_up,
+        topo,
+        materials,
+        smooth,
+    )
+    let .Ok(result) = mesh_opt else {
+        return .None
+    }
+    .Some(result)
+}

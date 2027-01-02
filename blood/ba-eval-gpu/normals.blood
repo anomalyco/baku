@@ -1,0 +1,270 @@
+// Blender vertex normal evaluation (angle weighted and Weighted Normal modes)
+// plus normal displacement. Faithful port of crates/ba-eval-gpu/src/normals.rs
+// and the packed layout read by normals.wgsl.
+namespace ba_eval_gpu
+
+priv const nrm_HEADER_WORDS: u64 = 7u64
+priv const nrm_INC_ENTRY_WORDS: u64 = 3u64
+
+priv const nrm_KIND_STANDARD: u32 = 0u32
+priv const nrm_KIND_WEIGHTED: u32 = 1u32
+priv const nrm_KIND_DISPLACE: u32 = 2u32
+
+priv fn nrm_chk_add(a: u64, b: u64, msg: str) -> u64 fails { Error } {
+    if b > 0xffffffffffffffffu64 - a {
+        fail err(msg)
+    }
+    a + b
+}
+
+priv fn nrm_chk_mul(a: u64, b: u64, msg: str) -> u64 fails { Error } {
+    if a != 0u64 && b > 0xffffffffffffffffu64 / a {
+        fail err(msg)
+    }
+    a * b
+}
+
+priv fn nrm_as_u32(n: u64, what: str) -> u32 fails { Error } {
+    if n > 0xffffffffu64 {
+        fail err("normals: ${what} exceeds u32 addressing")
+    }
+    n.to_u32()
+}
+
+// Blender WeightedNormalModifierData.weight (1..100) conversion from
+// MOD_weighted_normal.cc modify_mesh.
+priv fn nrm_weight_factor(weight: u32) -> f32 {
+    let factor = weight.to_f32() / 50.0f32
+    if weight == 100u32 {
+        return 32767.0f32
+    }
+    if weight == 1u32 {
+        return 1.0f32 / 32767.0f32
+    }
+    if (factor - 1.0f32) * 25.0f32 > 1.0f32 {
+        return (factor - 1.0f32) * 25.0f32
+    }
+    factor
+}
+
+priv fn normals_validate_weighted(weight: u32, threshold: f32, mode: u32) fails { Error } {
+    if weight < 1u32 || weight > 100u32 {
+        fail err("normals: weighted normal weight ${weight} is outside Blender's 1..=100 range")
+    }
+    if mode > 2u32 {
+        fail err("normals: unsupported weighted normal mode ${mode}")
+    }
+    if !std.f32.is_finite(threshold) || threshold < 0.0f32 {
+        fail err("normals: weighted normal threshold must be finite and non-negative")
+    }
+}
+
+priv fn nrm_validate_mesh(mesh: Mesh) fails { Error } {
+    let verts = mesh.positions.len()
+    if verts > 0xffffffffu64 {
+        fail err("normals: vertex count exceeds u32 addressing")
+    }
+    let vi = 0u64
+    while vi < verts {
+        let p = mesh.positions[vi]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            fail err("normals: vertex ${vi} position is not finite")
+        }
+        vi = vi + 1u64
+    }
+    let nfaces = mesh.faces.len()
+    if nfaces > 0xffffffffu64 {
+        fail err("normals: face count exceeds u32 addressing")
+    }
+    let corners_total = 0u64
+    let fi = 0u64
+    while fi < nfaces {
+        let face = mesh.faces[fi]
+        let flen = face.len()
+        if flen < 3u64 {
+            fail err("normals: face ${fi} has fewer than 3 corners")
+        }
+        if flen > 0xffffffffu64 {
+            fail err("normals: face ${fi} has too many corners")
+        }
+        if flen > 0xffffffffffffffffu64 - corners_total {
+            fail err("normals: corner count overflow")
+        }
+        corners_total = corners_total + flen
+        let ci = 0u64
+        while ci < flen {
+            let v = face[ci]
+            if v.to_u64() >= verts {
+                fail err("normals: face ${fi} corner ${ci} references vertex ${v} out of range")
+            }
+            ci = ci + 1u64
+        }
+        fi = fi + 1u64
+    }
+    if corners_total > 0xffffffffu64 {
+        fail err("normals: corner count exceeds u32 addressing")
+    }
+}
+
+priv fn nrm_pack(mesh: Mesh, kind: u32, mode: u32, weight_bits: u32, threshold_bits: u32, distance_bits: u32) -> Vec<u32> fails { Error } {
+    nrm_validate_mesh(mesh)?
+    let nfaces = mesh.faces.len()
+    let nverts = mesh.positions.len()
+    let counts: Vec<u32> = Vec.filled(nverts, 0u32)
+    let total_corners = 0u64
+    let fi = 0u64
+    while fi < nfaces {
+        let face = mesh.faces[fi]
+        let flen = face.len()
+        let ci = 0u64
+        while ci < flen {
+            let v = face[ci]
+            total_corners = total_corners + 1u64
+            let idx = v.to_u64()
+            let c = counts[idx]
+            if c == 0xffffffffu32 {
+                fail err("normals: vertex incidence overflow")
+            }
+            counts[idx] = c + 1u32
+            ci = ci + 1u64
+        }
+        fi = fi + 1u64
+    }
+
+    let offsets: Vec<u32> = Vec.filled(nverts + 1u64, 0u32)
+    let running = 0u32
+    let ov = 0u64
+    while ov < nverts {
+        offsets[ov] = running
+        let c = counts[ov]
+        if c > 0xffffffffu32 - running {
+            fail err("normals: incidence offset overflow")
+        }
+        running = running + c
+        ov = ov + 1u64
+    }
+    offsets[nverts] = running
+
+    let face_ids: Vec<u32> = Vec.filled(total_corners, 0u32)
+    let corner_ids: Vec<u32> = Vec.filled(total_corners, 0u32)
+    let cursor = Vec.with_capacity<u32>(nverts)
+    let cv = 0u64
+    while cv < nverts {
+        cursor.push(offsets[cv])
+        cv = cv + 1u64
+    }
+    let face_rel_starts = Vec.with_capacity<u32>(nfaces)
+    let face_lens = Vec.with_capacity<u32>(nfaces)
+    let corners = Vec.with_capacity<u32>(total_corners)
+    let fi2 = 0u64
+    while fi2 < nfaces {
+        let face = mesh.faces[fi2]
+        let flen = face.len()
+        if corners.len() > 0xffffffffu64 {
+            fail err("normals: face corner offset overflow")
+        }
+        face_rel_starts.push(corners.len().to_u32())
+        if flen > 0xffffffffu64 {
+            fail err("normals: face corner count overflow")
+        }
+        face_lens.push(flen.to_u32())
+        let ci = 0u64
+        while ci < flen {
+            let v = face[ci]
+            corners.push(v)
+            let vi = v.to_u64()
+            let slot = cursor[vi].to_u64()
+            face_ids[slot] = fi2.to_u32()
+            corner_ids[slot] = ci.to_u32()
+            cursor[vi] = cursor[vi] + 1u32
+            ci = ci + 1u64
+        }
+        fi2 = fi2 + 1u64
+    }
+
+    let inc_offsets_off = nrm_HEADER_WORDS
+    if nverts > 0xffffffffffffffffu64 - 1u64 {
+        fail err("normals: vertex count overflow")
+    }
+    let inc_offsets_len = nverts + 1u64
+    let inc_entries_off = nrm_chk_add(inc_offsets_off, inc_offsets_len, "normals: packed layout overflow")?
+    let entry_words = nrm_chk_mul(total_corners, nrm_INC_ENTRY_WORDS, "normals: incidence data overflow")?
+    let face_corners_off = nrm_chk_add(inc_entries_off, entry_words, "normals: packed layout overflow")?
+    let total_words = nrm_chk_add(face_corners_off, total_corners, "normals: packed layout overflow")?
+    if total_words > 0xffffffffu64 {
+        fail err("normals: packed data exceeds u32 addressing")
+    }
+
+    let data: Vec<u32> = Vec.filled(total_words, 0u32)
+    data[0u64] = kind
+    data[1u64] = mode
+    data[2u64] = weight_bits
+    data[3u64] = threshold_bits
+    data[4u64] = distance_bits
+    data[5u64] = nrm_as_u32(inc_offsets_off, "incidence offset table")?
+    data[6u64] = nrm_as_u32(inc_entries_off, "incidence entry table")?
+
+    let k = 0u64
+    while k < offsets.len() {
+        data[inc_offsets_off + k] = offsets[k]
+        k = k + 1u64
+    }
+    let j = 0u64
+    while j < total_corners {
+        let fi3 = face_ids[j].to_u64()
+        let e = inc_entries_off + nrm_INC_ENTRY_WORDS * j
+        let face_start = face_corners_off + face_rel_starts[fi3].to_u64()
+        data[e] = nrm_as_u32(face_start, "face vertex start")?
+        data[e + 1u64] = face_lens[fi3]
+        data[e + 2u64] = corner_ids[j]
+        j = j + 1u64
+    }
+    let i = 0u64
+    while i < corners.len() {
+        data[face_corners_off + i] = corners[i]
+        i = i + 1u64
+    }
+    data
+}
+
+/// Build the vertex normal pass.
+///
+/// None computes Blender's standard angle-weighted vertex normals.
+/// Some((weight, threshold, mode)) computes the Weighted Normal modifier with
+/// all faces smooth and no sharp edges (the modifier defaults: weight 50,
+/// threshold 0.01, mode 0 FACE_AREA; modes 1 CORNER_ANGLE and 2
+/// FACE_AREA_WITH_ANGLE).
+priv fn normals_build(mesh: Mesh, weighted: Option<(u32, f32, u32)>) -> Pass fails { Error } {
+    let kind = nrm_KIND_STANDARD
+    let mode = 0u32
+    let weight_bits = 0u32
+    let threshold_bits = 0u32
+    if weighted is .Some((weight, threshold, wmode)) {
+        normals_validate_weighted(weight, threshold, wmode)?
+        kind = nrm_KIND_WEIGHTED
+        mode = wmode
+        weight_bits = std.f32.to_bits(nrm_weight_factor(weight))
+        threshold_bits = std.f32.to_bits(threshold)
+    }
+    let data = nrm_pack(mesh, kind, mode, weight_bits, threshold_bits, 0u32)?
+    Pass {
+        kernel: .Normals
+        data
+        count: mesh.positions.len()
+        repeats: 1u64
+    }
+}
+
+/// Displace every vertex along its standard Blender vertex normal.
+priv fn normals_displace(mesh: Mesh, distance: f32) -> Pass fails { Error } {
+    if !std.f32.is_finite(distance) {
+        fail err("normals: displacement distance must be finite")
+    }
+    let data = nrm_pack(mesh, nrm_KIND_DISPLACE, 0u32, 0u32, 0u32, std.f32.to_bits(distance))?
+    Pass {
+        kernel: .Normals
+        data
+        count: mesh.positions.len()
+        repeats: 1u64
+    }
+}

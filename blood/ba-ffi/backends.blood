@@ -1,0 +1,845 @@
+// SPDX-License-Identifier: MIT
+// Typed Blood service & trait boundaries for Wave 3 grand integration.
+//
+// In standalone `blood/ba-ffi` builds, `DefaultBackends` wires pure-Blood
+// reference implementations where self-contained and returns explicit
+// `BA_ENGINE` diagnostics for operations that require sibling Wave 1-3
+// packages (`ba_core`, `ba_blend`, `ba_commands`, `ba_fluid_gpu`, `ba_snow_gpu`,
+// `ba_cloth_gpu`, `ba_hair_gpu`, `ba_rigid_gpu`, `ba_bake_gpu`, `ba_remesh_gpu`,
+// `ba_geonodes_gpu`, `ba_eval_gpu`, `ba_anim`, `ba_shape`, `ba_imaging`,
+// `ba_edit`, `ba_ext`, `ba_links`, `ba_csg`, `ba_exr`, `ba_fbx`, `ba_mux`).
+//
+// During Wave 3 grand integration, replace `DefaultBackends` with the live
+// composite layer providing these 5 services — zero C ABI or caller changes.
+namespace ba_ffi
+
+// ---- Pure traits for pluggable domain hooks ----
+
+/// Pure geometry solidify contract implemented by `ba_geonodes_gpu` / local CPU.
+pub trait SolidifyKernel {
+    fn solidify_mesh(k: Self, mesh: MeshData, thickness: f32, offset: f32, rim: bool) -> MeshData fails { FfiError }
+}
+
+/// Pure fluid-cache codec contract (v2 ONLY — zero v1 backcompat).
+pub trait FluidCacheCodec {
+    fn encode_frame(c: Self, frame: u32, surface: CachedJetSurface) -> Vec<u8> fails { FfiError }
+    fn decode_frame(c: Self, bytes: [u8], expected_frame: u32) -> CachedJetSurface fails { FfiError }
+}
+
+/// Pure extension-provenance encoder/decoder contract (`BAEXTM01`).
+pub trait ProvenanceCodec {
+    fn encode_provenance(c: Self, items: [ExtensionProvenance]) -> Vec<u8> fails { FfiError }
+    fn decode_provenance(c: Self, bytes: [u8]) -> Vec<ExtensionProvenance> fails { FfiError }
+}
+
+// ---- Complete typed request / result records for Wave 3 wiring ----
+
+pub struct ExportAssetOptions {
+    pub format: str
+    pub selected_only: bool
+    pub objects: Vec<str>
+    pub export_anim: bool
+    pub frame: Option<u32>
+    pub frame_start: Option<i64>
+    pub frame_end: Option<i64>
+    pub apply_modifiers: bool
+    pub compress: bool
+    pub embed_textures: bool
+    pub flags: u32
+    /// Raw validated `opts_json` from the legacy `ba_scene_export_asset_ex` C ABI parameter (empty when absent).
+    pub raw_options: str
+}
+
+pub struct CyclesBakeRequest {
+    pub target_id: u32
+    pub sources: Vec<u32>
+    pub pass_type: str
+    pub pass_filter: str
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub margin: u32
+    pub frame: Option<u32>
+    pub device: str
+    pub uv_layer: Option<str>
+    pub normal_swizzle: Option<(str, str, str)>
+    pub cage_extrusion: f32
+    pub max_ray_distance: f32
+    pub clear_image: bool
+    pub material_slots: Vec<u32>
+    pub out_path: Option<str>
+    pub image_name: Option<str>
+}
+
+pub struct SelectedBakeRequest {
+    pub target_id: u32
+    pub sources: Vec<u32>
+    pub frame: u32
+    pub config: BaBakeConfig
+    pub out_path: str
+}
+
+pub struct TextureProjectRequest {
+    pub mesh: MeshData
+    pub uv_name: str
+    pub photos: Vec<BaPhoto>
+    pub photo_images: Vec<ImageData>
+    pub width: u32
+    pub height: u32
+    pub gutter: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum HairSolveMode {
+    Settle,
+    Step,
+    RestOnly,
+}
+
+pub struct HairSolveRequest {
+    pub mode: HairSolveMode
+    pub input: BaHairRawInput
+    pub groom: Option<BaHairGroom>
+    pub hair: Option<BaHair>
+    pub dt: f32
+    pub substeps: u32
+}
+
+pub struct HairSolveResult {
+    pub positions: Vec<f32>
+    pub velocities: Vec<f32>
+    pub orientations: Vec<f32>
+    pub rest_darboux: Vec<f32>
+    pub stats: BaHairSettleStats
+}
+
+pub struct SceneClothRequest {
+    pub mesh: MeshData
+    pub config: BaCloth
+    pub pins: Vec<f32>
+    pub colliders: Vec<BaCollider>
+    pub collider_meshes: Vec<MeshData>
+}
+
+pub struct SceneSoftRequest {
+    pub mesh: MeshData
+    pub cloth: BaCloth
+    pub soft: BaSoftBody
+    pub pins: Vec<f32>
+    pub colliders: Vec<BaCollider>
+    pub collider_meshes: Vec<MeshData>
+}
+
+pub struct EvaluatorDesc {
+    pub eval_id: str
+    pub ext_id: str
+    pub ext_version: str
+    pub slot_id: str
+    pub default_state: Vec<u8>
+    pub flags: u32
+    pub channels: Vec<ba_ext.NativeChannelInfo> = Vec.new<ba_ext.NativeChannelInfo>()
+}
+
+/// World-instance geometry for a scene mesh sampled across frames.
+pub struct SimMeshInstance {
+    pub id: u32
+    pub positions: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    /// World matrix per frame (index 0 is frame 0).
+    pub poses: Vec<Mat4>
+}
+
+pub struct SceneRigidRequest {
+    pub config: BaRigid
+    pub bodies: Vec<BaBody>
+    /// Same length and order as `bodies`.
+    pub meshes: Vec<SimMeshInstance>
+}
+
+pub struct SnowSceneSolveRequest {
+    pub source: SnowSource
+    pub frame: u32
+    /// One per `source.spec.solids` entry (empty pose list for primitives).
+    pub solids: Vec<SimMeshInstance>
+    /// One per `source.spec.covers` entry: receiver meshes at frame 0.
+    pub cover_surfaces: Vec<Vec<SimMeshInstance>>
+    /// Per-cover receiver hold flags (1 = holds snow).
+    pub cover_holds: Vec<Vec<u32>>
+    /// One per `source.spec.volumes` entry; populated only for mesh volumes.
+    pub volume_meshes: Vec<SimMeshInstance>
+    /// Scene liquid sources eligible for snow-liquid coupling.
+    pub liquids: Vec<LiquidSource>
+    pub mesh_volume_count: u64
+}
+
+pub struct GarmentSolveRequest {
+    /// Complete shot built from the scene meshes.
+    pub shot: ba_cloth_gpu.garment.cache.Shot
+    pub cache_dir: Option<str>
+}
+
+pub fn sim_key3_eval(keys: [Keyframe3], frame: u32, mode: u32) -> [f32; 3] {
+    let has_lo = false
+    let has_hi = false
+    let lo_i: u64 = 0u64
+    let hi_i: u64 = 0u64
+    let lo_f: u32 = 0u32
+    let hi_f: u32 = 0u32
+    for i in 0u64..keys.len() {
+        let f = keys[i].frame
+        if f <= frame {
+            if !has_lo || f > lo_f {
+                has_lo = true
+                lo_i = i
+                lo_f = f
+            }
+        }
+        if f >= frame {
+            if !has_hi || f < hi_f {
+                has_hi = true
+                hi_i = i
+                hi_f = f
+            }
+        }
+    }
+    if !has_lo {
+        if !has_hi { return [0.0f32, 0.0f32, 0.0f32] }
+        return keys[hi_i].value
+    }
+    if !has_hi { return keys[lo_i].value }
+    if lo_f == hi_f { return keys[lo_i].value }
+    let lo = keys[lo_i].value
+    let hi = keys[hi_i].value
+    let raw = (frame - lo_f).to_f32() / (hi_f - lo_f).to_f32()
+    let u = match mode {
+        BA_INTERP_STEP => 0.0f32,
+        BA_INTERP_BEZIER => {
+            let t = std.f32.clamp(raw, 0.0f32, 1.0f32)
+            t * t * (3.0f32 - 2.0f32 * t)
+        },
+        _ => raw,
+    }
+    Vec3.lerp(Vec3.from_arr(lo), Vec3.from_arr(hi), u).to_arr()
+}
+
+priv fn sim_interp_value(st: SceneState, key: str) -> Option<u32> {
+    match st.custom_props.get_view(key) {
+        .Some(bytes) => if bytes.len() >= 1u64 { .Some(bytes[0u64].to_u32()) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn sim_obj_interp_channel(st: SceneState, oi: u64, channel: u32) -> u32 {
+    let oid = if st.objects[oi].data_id is .Some(did) { did } else { st.objects[oi].id }
+    let k1 = "film.interp.${oid}.${channel}"
+    match sim_interp_value(st, k1) {
+        .Some(v) => return v,
+        .None => {},
+    }
+    let k0 = "film.interp.${oid}.0"
+    match sim_interp_value(st, k0) {
+        .Some(v) => return v,
+        .None => {},
+    }
+    let d = st.objects[oi].default_interp
+    if d <= BA_INTERP_STEP { d } else { 0u32 }
+}
+
+pub fn sim_local_transform_at(st: SceneState, oi: u64, frame: u32) -> Transform {
+    let t = st.objects[oi].transform
+    let kl = st.objects[oi].keys_loc.clone()
+    if !kl.is_empty() {
+        t.location = sim_key3_eval(kl, frame, sim_obj_interp_channel(st, oi, 1u32))
+    }
+    let kr = st.objects[oi].keys_rot.clone()
+    if !kr.is_empty() {
+        t.rotation = sim_key3_eval(kr, frame, sim_obj_interp_channel(st, oi, 2u32))
+    }
+    let ks = st.objects[oi].keys_scale.clone()
+    if !ks.is_empty() {
+        t.scale = sim_key3_eval(ks, frame, sim_obj_interp_channel(st, oi, 3u32))
+    }
+    t
+}
+
+pub fn sim_object_world_matrix_at(st: SceneState, obj_id: u32, frame: u32) -> Mat4 fails { FfiError } {
+    let cur = obj_id
+    let acc = Mat4.identity()
+    let visited = Vec.new<u32>()
+    while true {
+        for v in visited {
+            if v == cur { fail err_invalid("parent cycle detected at object ${cur}") }
+        }
+        visited.push(cur)
+        let .Some(oi) = st.find_object_idx(cur) else {
+            fail err_invalid("unknown object id ${cur}")
+        }
+        let local = sim_local_transform_at(st, oi, frame).to_mat4()
+        acc = local.mul(acc)
+        let .Some(pid) = st.objects[oi].parent else { break }
+        cur = pid
+    }
+    acc
+}
+
+pub fn sim_mat4_scale(m: Mat4) -> [f32; 3] {
+    let cx = Vec3.new(m.m[0u64], m.m[1u64], m.m[2u64])
+    let cy = Vec3.new(m.m[4u64], m.m[5u64], m.m[6u64])
+    let cz = Vec3.new(m.m[8u64], m.m[9u64], m.m[10u64])
+    [cx.length(), cy.length(), cz.length()]
+}
+
+pub fn sim_mesh_triangles(mesh: MeshData) -> Vec<[u32; 3]> {
+    let tris = Vec.new<[u32; 3]>()
+    if !mesh.indices.is_empty() && (mesh.indices.len() % 3u64) == 0u64 {
+        let n = mesh.indices.len() / 3u64
+        for i in 0u64..n {
+            tris.push([mesh.indices[i * 3u64], mesh.indices[i * 3u64 + 1u64], mesh.indices[i * 3u64 + 2u64]])
+        }
+        return tris
+    }
+    if mesh.face_offsets.len() >= 2u64 && mesh.corner_verts.len() > 0u64 {
+        let nf = mesh.face_offsets.len() - 1u64
+        for f in 0u64..nf {
+            let a = mesh.face_offsets[f].to_u64()
+            let b = mesh.face_offsets[f + 1u64].to_u64()
+            if b >= a + 3u64 && b <= mesh.corner_verts.len() {
+                for t in 1u64..(b - a - 1u64) {
+                    tris.push([mesh.corner_verts[a], mesh.corner_verts[a + t], mesh.corner_verts[a + t + 1u64]])
+                }
+            }
+        }
+    }
+    tris
+}
+
+pub fn sim_mesh_instance(st: SceneState, id: u32, frames: u32) -> SimMeshInstance fails { FfiError } {
+    let obj_opt: Option<u64> = if st.find_object_idx(id) is .Some(oi) {
+        if st.objects[oi].kind != BA_OBJ_MESH { fail err_invalid("mesh index") }
+        .Some(oi)
+    } else {
+        let found: Option<u64> = .None
+        for oi in 0u64..st.objects.len() {
+            if st.objects[oi].kind == BA_OBJ_MESH && st.objects[oi].data_id is .Some(did) && did == id {
+                found = .Some(oi)
+                break
+            }
+        }
+        found
+    }
+    let mi_opt: Option<u64> = if obj_opt is .Some(oi) {
+        match st.objects[oi].data_id {
+            .Some(did) => st.find_mesh_idx(did),
+            .None => .None,
+        }
+    } else {
+        st.find_mesh_idx(id)
+    }
+    let .Some(mi) = mi_opt else { fail err_invalid("mesh index") }
+    let mesh = st.meshes[mi].clone()
+    let tris = sim_mesh_triangles(mesh.clone())
+    let poses = Vec.with_capacity<Mat4>(frames.to_u64())
+    let n = if frames == 0u32 { 1u32 } else { frames }
+    for f in 0u32..n {
+        let m = match obj_opt {
+            .Some(oi) => {
+                let oid = st.objects[oi].id
+                sim_object_world_matrix_at(st, oid, f)?
+            },
+            .None => Mat4.identity(),
+        }
+        poses.push(m)
+    }
+    SimMeshInstance {
+        id: id
+        positions: mesh.positions.clone()
+        triangles: tris
+        poses: poses
+    }
+}
+
+pub fn sim_has_object_animation(st: SceneState, obj_id: u32) -> bool {
+    let .Some(oi) = st.find_object_idx(obj_id) else { return false }
+    !st.objects[oi].keys_loc.is_empty() || !st.objects[oi].keys_rot.is_empty()
+        || !st.objects[oi].keys_scale.is_empty() || st.objects[oi].parent is .Some(_)
+        || !st.objects[oi].constraints.is_empty()
+}
+
+pub struct ActorBakeRequest {
+    pub binding: ActorBinding
+    pub config: BaActorBake
+    pub inputs_digest: u64
+    pub out_path: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct PreviewFlags {
+    pub transparent: bool
+    pub need_depth: bool
+}
+
+// ---- 1. CoreBackend: ba_core / ba_blend / ba_scene_graph / ba_shape / ba_csg / ba_remesh_gpu / ba_anim ----
+
+pub service CoreBackend {
+    fn open_blend_bytes(bytes: [u8], is_engine: bool) -> SceneState fails { FfiError }
+    fn save_blend_bytes(scene: SceneState, compress: bool) -> Vec<u8> fails { FfiError }
+    fn export_bsg1(scene: SceneState, width: u32, height: u32, samples: u32) -> (Vec<u8>, Vec<u8>) fails { FfiError }
+    fn eval_mesh(scene: SceneState, obj_id: u32) -> MeshData fails { FfiError }
+    fn boolean_mesh(target: MeshData, cutter: MeshData, op: str) -> MeshData fails { FfiError }
+    fn remesh_voxel(mesh: MeshData, voxel_size: f32, adaptivity: f32) -> MeshData fails { FfiError }
+    fn remesh_quadri(mesh: MeshData, target_faces: u32) -> MeshData fails { FfiError }
+    fn decimate_mesh(mesh: MeshData, ratio: f32) -> MeshData fails { FfiError }
+    fn uv_unwrap(mesh: MeshData, method: str, margin: f32) -> Vec<[f32; 2]> fails { FfiError }
+    fn eval_armature_frame(scene: SceneState, armature: str, frame: f32) -> Vec<(str, [f32; 16])> fails { FfiError }
+    fn import_asset(path: str, kind: u32) -> HostImport fails { FfiError }
+    fn export_asset(scene: SceneState, path: str, format: str, flags: u32) -> () fails { FfiError }
+    fn export_asset_ex(scene: SceneState, path: str, opts: ExportAssetOptions) -> () fails { FfiError }
+    fn link_asset(scene_id: u64, path: str, kind: str, name: str) -> Vec<u8> fails { FfiError }
+    fn apply_bmot(path: str, start_frame: u32) -> Vec<u8> fails { FfiError }
+    fn symbolize_frames(addrs: [u64]) -> Vec<RawStackFrame>
+}
+
+// ---- 2. SimBackend: ba_fluid_gpu / ba_snow_gpu / ba_cloth_gpu / ba_hair_gpu / ba_rigid_gpu / ba_links ----
+
+pub service SimBackend {
+    fn gpu_available() -> bool
+    fn wake_step(config: BaWakeConfig, props: [BaProp], t_ns: u64) -> WakeFrame fails { FfiError }
+    fn solve_liquid_frame(source: LiquidSource, frame: u32) -> CachedJetSurface fails { FfiError }
+    fn export_smoke_vdb(source: SmokeSource, frame: u32) -> Vec<u8> fails { FfiError }
+    fn solve_snow(config: BaSnowConfig, mat: BaSnowMaterial, cache_dir: Option<str>) -> (BaSnowStats, Vec<u8>) fails { FfiError }
+    fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError }
+    fn solve_snow_frame_scene(req: SnowSceneSolveRequest) -> SnowSolveResult fails { FfiError }
+    fn solve_cloth_raw(input: BaClothRawInput, flags: u32) -> Vec<f32> fails { FfiError }
+    fn solve_cloth_folds_raw(input: BaClothRawInput, hinges: [BaClothBendHinge]) -> Vec<f32> fails { FfiError }
+    fn solve_scene_cloth(req: SceneClothRequest) -> Vec<(u32, Vec<[f32; 3]>)> fails { FfiError }
+    fn solve_scene_soft(req: SceneSoftRequest) -> Vec<(u32, Vec<[f32; 3]>)> fails { FfiError }
+    fn solve_soft_step_raw(input: BaSoftRawInput) -> Vec<f32> fails { FfiError }
+    fn solve_soft_layer_raw(layer_cfg: BaSoftLayer, payload: [u8]) -> Vec<f32> fails { FfiError }
+    fn solve_soft_skin_raw(points: [f32], faces: [u32], constraints: [BaSoftConstraint], capsules: [BaSoftCapsule]) -> Vec<f32> fails { FfiError }
+    fn solve_hair_raw(input: BaHairRawInput) -> (Vec<f32>, BaHairSettleStats) fails { FfiError }
+    fn solve_hair_op(req: HairSolveRequest) -> HairSolveResult fails { FfiError }
+    fn solve_garments(config: BaGarmentConfig, count: u64, cache_dir: Option<str>) -> BaGarmentStats fails { FfiError }
+    fn solve_garment_system(source: GarmentSource) -> GarmentSolveResult fails { FfiError }
+    fn solve_garment_scene(req: GarmentSolveRequest) -> GarmentSolveResult fails { FfiError }
+    fn solve_rigid(config: BaRigid, bodies: [BaBody]) -> Vec<(u32, Vec<(u32, [f32; 3], [f32; 4])>)> fails { FfiError }
+    fn solve_rigid_scene(req: SceneRigidRequest) -> Vec<(u32, Vec<(u32, [f32; 3], [f32; 4])>)> fails { FfiError }
+    fn step_links(sim: LinksSim, step: BaLinksStep) -> (LinksSim, BaLinksStats) fails { FfiError }
+    fn step_links_ex(sim: LinksSim, step: BaLinksStep, collider_verts: [f32], targets: [f32]) -> (LinksSim, BaLinksStats) fails { FfiError }
+    fn bake_actor(req: ActorBakeRequest) -> (BaActorBakeInfo, ActorBakeRecord) fails { FfiError }
+}
+
+// ---- 3. MediaBackend: ba_imaging / ba_exr / ba_edit / ba_mux ----
+
+pub service MediaBackend {
+    fn load_image(path: str, space: str, alpha: str) -> ImageData fails { FfiError }
+    fn save_png(img: ImageData, path: str) -> () fails { FfiError }
+    fn save_exr(width: u32, height: u32, linear_rgba: [[f32; 4]], path: str) -> () fails { FfiError }
+    fn save_image_ex(img: ImageData, path: str, format: str, quality: u32) -> () fails { FfiError }
+    fn encode_video(frame_paths: [str], audio: [BaAudioTrack], opts: BaVideoOptions, out_path: str) -> () fails { FfiError }
+    fn encode_sequence(pattern: str, start: u32, end_frame: u32, opts: BaVideoOptions, out_path: str) -> () fails { FfiError }
+    fn texture_project(mesh: MeshData, uv_name: str, photos: [BaPhoto], width: u32, height: u32) -> ImageData fails { FfiError }
+    fn texture_project_ex(req: TextureProjectRequest) -> ImageData fails { FfiError }
+}
+
+// ---- 4. ExtBackend: ba_ext (BEV2 / native extension v2 & actor eval v3) ----
+
+pub service ExtBackend {
+    fn discover(root: str) -> Vec<ExtInfo> fails { FfiError }
+    fn load(path: str) -> ExtInfo fails { FfiError }
+    fn call(ext_id: str, op: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError }
+    fn eval(ext_id: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError }
+    fn panel(ext_id: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError }
+    fn overlay(ext_id: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError }
+    fn validate_slot(slot_id: str, bytes: [u8]) -> () fails { FfiError }
+    fn describe_evaluator(eval_id: str) -> EvaluatorDesc fails { FfiError }
+    fn library(ext_id: str, query: [u8]) -> Vec<u8> fails { FfiError }
+    fn actor_eval_v3(ext_id: str, binding: ActorBinding, frame: f32, flags: u32) -> Vec<u8> fails { FfiError }
+    fn actor_apply(ext_id: str, binding: ActorBinding, payload: [u8], flags: u32) -> Vec<u8> fails { FfiError }
+    fn actor_setup(eval_id: str, scene_handle: u64, entity: str, state: [u8]) -> () fails { FfiError }
+}
+
+// ---- 5. RenderBackend: Cycles live worker (WarmCycles, unbounded recv_request) & preview raster & bake ----
+
+pub service RenderBackend {
+    fn warm_spawn(binary: str, device: str) -> u64 fails { FfiError }
+    fn warm_submit(worker_id: u64, desc: [u8], arena: [u8], width: u32, height: u32, samples: u32, denoise: bool) -> u64 fails { FfiError }
+    /// Unbounded wait for the next frame progress/completion of `request_id` (#761: NO wall-clock timeout!).
+    fn warm_recv_request(worker_id: u64, request_id: u64) -> RenderedFrame fails { FfiError }
+    fn warm_close(worker_id: u64) -> ()
+    fn render_preview(scene: SceneState, preset: PreviewPreset, width: u32, height: u32, device: PreviewDevice, flags: PreviewFlags) -> RenderedFrame fails { FfiError }
+    fn bake_map(scene: SceneState, target_id: u32, sources: [u32], config: BaBakeConfig, out_path: str) -> () fails { FfiError }
+    fn bake_cycles(scene: SceneState, req: CyclesBakeRequest) -> Option<ImageData> fails { FfiError }
+    fn bake_selected(scene: SceneState, req: SelectedBakeRequest) -> () fails { FfiError }
+}
+
+// ---- Standalone default layers (replaced by live Wave 1-3 layers at grand integration) ----
+
+pub layer CoreBackend.Standalone: CoreBackend {
+    fn open_blend_bytes(bytes: [u8], is_engine: bool) -> SceneState fails { FfiError } {
+        standalone_decode_scene_or_fail(bytes, is_engine)?
+    }
+    fn save_blend_bytes(scene: SceneState, compress: bool) -> Vec<u8> fails { FfiError } {
+        standalone_encode_scene(scene, compress)?
+    }
+    fn export_bsg1(scene: SceneState, width: u32, height: u32, samples: u32) -> (Vec<u8>, Vec<u8>) fails { FfiError } {
+        standalone_export_bsg1(scene, width, height, samples)?
+    }
+    fn eval_mesh(scene: SceneState, obj_id: u32) -> MeshData fails { FfiError } {
+        standalone_eval_mesh(scene, obj_id)?
+    }
+    fn boolean_mesh(target: MeshData, cutter: MeshData, op: str) -> MeshData fails { FfiError } {
+        let _ = target
+        let _ = cutter
+        let _ = op
+        fail err_backend_unwired("ba_csg", "boolean_mesh")
+    }
+    fn remesh_voxel(mesh: MeshData, voxel_size: f32, adaptivity: f32) -> MeshData fails { FfiError } {
+        let _ = mesh
+        let _ = voxel_size
+        let _ = adaptivity
+        fail err_backend_unwired("ba_remesh_gpu", "remesh_voxel")
+    }
+    fn remesh_quadri(mesh: MeshData, target_faces: u32) -> MeshData fails { FfiError } {
+        let _ = mesh
+        let _ = target_faces
+        fail err_backend_unwired("ba_remesh_gpu", "remesh_quadri")
+    }
+    fn decimate_mesh(mesh: MeshData, ratio: f32) -> MeshData fails { FfiError } {
+        let _ = mesh
+        let _ = ratio
+        fail err_backend_unwired("ba_remesh_gpu", "decimate_mesh")
+    }
+    fn uv_unwrap(mesh: MeshData, method: str, margin: f32) -> Vec<[f32; 2]> fails { FfiError } {
+        box_project_uvs(mesh, method, margin)?
+    }
+    fn eval_armature_frame(scene: SceneState, armature: str, frame: f32) -> Vec<(str, [f32; 16])> fails { FfiError } {
+        eval_armature_local(scene, armature, frame)?
+    }
+    fn import_asset(path: str, kind: u32) -> HostImport fails { FfiError } {
+        let _ = path
+        let _ = kind
+        fail err_backend_unwired("ba_core", "import_asset")
+    }
+    fn export_asset(scene: SceneState, path: str, format: str, flags: u32) -> () fails { FfiError } {
+        let _ = scene
+        let _ = path
+        let _ = format
+        let _ = flags
+        fail err_backend_unwired("ba_core", "export_asset")
+    }
+    fn export_asset_ex(scene: SceneState, path: str, opts: ExportAssetOptions) -> () fails { FfiError } {
+        let _ = scene
+        let _ = path
+        let _ = opts
+        fail err_backend_unwired("ba_core", "export_asset_ex")
+    }
+    fn link_asset(scene_id: u64, path: str, kind: str, name: str) -> Vec<u8> fails { FfiError } {
+        let _ = scene_id
+        let _ = path
+        let _ = kind
+        let _ = name
+        fail err_backend_unwired("ba_core", "link_asset")
+    }
+    fn apply_bmot(path: str, start_frame: u32) -> Vec<u8> fails { FfiError } {
+        let _ = path
+        let _ = start_frame
+        fail err_backend_unwired("ba_anim", "apply_bmot")
+    }
+    fn symbolize_frames(addrs: [u64]) -> Vec<RawStackFrame> {
+        let _ = addrs
+        Vec.new<RawStackFrame>()
+    }
+}
+
+pub layer SimBackend.Standalone: SimBackend {
+    fn gpu_available() -> bool { false }
+    fn wake_step(config: BaWakeConfig, props: [BaProp], t_ns: u64) -> WakeFrame fails { FfiError } {
+        eval_wake_cpu(config, props, t_ns)?
+    }
+    fn solve_liquid_frame(source: LiquidSource, frame: u32) -> CachedJetSurface fails { FfiError } {
+        let _ = source
+        let _ = frame
+        fail err_backend_unwired("ba_fluid_gpu", "solve_liquid_frame")
+    }
+    fn export_smoke_vdb(source: SmokeSource, frame: u32) -> Vec<u8> fails { FfiError } {
+        let _ = source
+        let _ = frame
+        fail err_backend_unwired("ba_fluid_gpu", "export_smoke_vdb")
+    }
+    fn solve_snow(config: BaSnowConfig, mat: BaSnowMaterial, cache_dir: Option<str>) -> (BaSnowStats, Vec<u8>) fails { FfiError } {
+        let _ = config
+        let _ = mat
+        let _ = cache_dir
+        fail err_backend_unwired("ba_snow_gpu", "solve_snow")
+    }
+    fn solve_snow_frame(source: SnowSource, frame: u32) -> SnowSolveResult fails { FfiError } {
+        let _ = source
+        let _ = frame
+        fail err_backend_unwired("ba_snow_gpu", "solve_snow_frame")
+    }
+    fn solve_snow_frame_scene(req: SnowSceneSolveRequest) -> SnowSolveResult fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("ba_snow_gpu", "solve_snow_frame_scene")
+    }
+    fn solve_cloth_raw(input: BaClothRawInput, flags: u32) -> Vec<f32> fails { FfiError } {
+        let _ = input
+        let _ = flags
+        fail err_backend_unwired("ba_cloth_gpu", "solve_cloth_raw")
+    }
+    fn solve_cloth_folds_raw(input: BaClothRawInput, hinges: [BaClothBendHinge]) -> Vec<f32> fails { FfiError } {
+        let _ = input
+        let _ = hinges
+        fail err_backend_unwired("ba_cloth_gpu", "solve_cloth_folds_raw")
+    }
+    fn solve_scene_cloth(req: SceneClothRequest) -> Vec<(u32, Vec<[f32; 3]>)> fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("ba_cloth_gpu", "solve_scene_cloth")
+    }
+    fn solve_scene_soft(req: SceneSoftRequest) -> Vec<(u32, Vec<[f32; 3]>)> fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("ba_cloth_gpu", "solve_scene_soft")
+    }
+    fn solve_soft_step_raw(input: BaSoftRawInput) -> Vec<f32> fails { FfiError } {
+        let _ = input
+        fail err_backend_unwired("ba_cloth_gpu", "solve_soft_step_raw")
+    }
+    fn solve_soft_layer_raw(layer_cfg: BaSoftLayer, payload: [u8]) -> Vec<f32> fails { FfiError } {
+        let _ = layer_cfg
+        let _ = payload
+        fail err_backend_unwired("ba_cloth_gpu", "solve_soft_layer_raw")
+    }
+    fn solve_soft_skin_raw(points: [f32], faces: [u32], constraints: [BaSoftConstraint], capsules: [BaSoftCapsule]) -> Vec<f32> fails { FfiError } {
+        let _ = points
+        let _ = faces
+        let _ = constraints
+        let _ = capsules
+        fail err_backend_unwired("ba_cloth_gpu", "solve_soft_skin_raw")
+    }
+    fn solve_hair_raw(input: BaHairRawInput) -> (Vec<f32>, BaHairSettleStats) fails { FfiError } {
+        let _ = input
+        fail err_backend_unwired("ba_hair_gpu", "solve_hair_raw")
+    }
+    fn solve_hair_op(req: HairSolveRequest) -> HairSolveResult fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("ba_hair_gpu", "solve_hair_op")
+    }
+    fn solve_garments(config: BaGarmentConfig, count: u64, cache_dir: Option<str>) -> BaGarmentStats fails { FfiError } {
+        let _ = config
+        let _ = count
+        let _ = cache_dir
+        fail err_backend_unwired("ba_cloth_gpu", "solve_garments")
+    }
+    fn solve_garment_system(source: GarmentSource) -> GarmentSolveResult fails { FfiError } {
+        let _ = source
+        fail err_backend_unwired("ba_cloth_gpu", "solve_garment_system")
+    }
+    fn solve_garment_scene(req: GarmentSolveRequest) -> GarmentSolveResult fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("ba_cloth_gpu", "solve_garment_scene")
+    }
+    fn solve_rigid(config: BaRigid, bodies: [BaBody]) -> Vec<(u32, Vec<(u32, [f32; 3], [f32; 4])>)> fails { FfiError } {
+        let _ = config
+        let _ = bodies
+        fail err_backend_unwired("ba_rigid_gpu", "solve_rigid")
+    }
+    fn solve_rigid_scene(req: SceneRigidRequest) -> Vec<(u32, Vec<(u32, [f32; 3], [f32; 4])>)> fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("ba_rigid_gpu", "solve_rigid_scene")
+    }
+    fn step_links(sim: LinksSim, step: BaLinksStep) -> (LinksSim, BaLinksStats) fails { FfiError } {
+        step_links_cpu(sim, step)?
+    }
+    fn step_links_ex(sim: LinksSim, step: BaLinksStep, collider_verts: [f32], targets: [f32]) -> (LinksSim, BaLinksStats) fails { FfiError } {
+        let next = sim.clone()
+        next.collider_verts = collider_verts.to_vec()
+        next.last_targets = targets.to_vec()
+        step_links_cpu(next, step)?
+    }
+    fn bake_actor(req: ActorBakeRequest) -> (BaActorBakeInfo, ActorBakeRecord) fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("ba_cloth_gpu", "bake_actor")
+    }
+}
+
+pub layer MediaBackend.Standalone: MediaBackend needs { std.sys.Fs } {
+    fn load_image(path: str, space: str, alpha: str) -> ImageData fails { FfiError } {
+        standalone_load_image(path, space, alpha)?
+    }
+    fn save_png(img: ImageData, path: str) -> () fails { FfiError } {
+        standalone_save_png(img, path)?
+    }
+    fn save_exr(width: u32, height: u32, linear_rgba: [[f32; 4]], path: str) -> () fails { FfiError } {
+        let _ = width
+        let _ = height
+        let _ = linear_rgba
+        let _ = path
+        fail err_backend_unwired("ba_exr", "save_exr")
+    }
+    fn save_image_ex(img: ImageData, path: str, format: str, quality: u32) -> () fails { FfiError } {
+        let _ = quality
+        let up = ascii_upper(format)
+        if up == "PNG" || (up.is_empty() && ascii_lower(path).ends_with(".png")) {
+            return standalone_save_png(img, path)?
+        }
+        fail err_backend_unwired("ba_imaging", "save_image_ex($format)")
+    }
+    fn encode_video(frame_paths: [str], audio: [BaAudioTrack], opts: BaVideoOptions, out_path: str) -> () fails { FfiError } {
+        let _ = frame_paths
+        let _ = audio
+        let _ = opts
+        let _ = out_path
+        fail err_backend_unwired("ba_edit", "encode_video")
+    }
+    fn encode_sequence(pattern: str, start: u32, end_frame: u32, opts: BaVideoOptions, out_path: str) -> () fails { FfiError } {
+        let _ = pattern
+        let _ = start
+        let _ = end_frame
+        let _ = opts
+        let _ = out_path
+        fail err_backend_unwired("ba_edit", "encode_sequence")
+    }
+    fn texture_project(mesh: MeshData, uv_name: str, photos: [BaPhoto], width: u32, height: u32) -> ImageData fails { FfiError } {
+        let _ = mesh
+        let _ = uv_name
+        let _ = photos
+        let _ = width
+        let _ = height
+        fail err_backend_unwired("ba_imaging", "texture_project")
+    }
+    fn texture_project_ex(req: TextureProjectRequest) -> ImageData fails { FfiError } {
+        let _ = req
+        fail err_backend_unwired("ba_imaging", "texture_project_ex")
+    }
+}
+
+pub layer ExtBackend.Standalone: ExtBackend {
+    fn discover(root: str) -> Vec<ExtInfo> fails { FfiError } {
+        let _ = root
+        Vec.new<ExtInfo>()
+    }
+    fn load(path: str) -> ExtInfo fails { FfiError } {
+        let _ = path
+        fail err_backend_unwired("ba_ext", "load")
+    }
+    fn call(ext_id: str, op: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = ext_id
+        let _ = op
+        let _ = scene_handle
+        let _ = payload
+        fail err_backend_unwired("ba_ext", "call")
+    }
+    fn eval(ext_id: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = ext_id
+        let _ = scene_handle
+        let _ = payload
+        fail err_backend_unwired("ba_ext", "eval")
+    }
+    fn panel(ext_id: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = ext_id
+        let _ = scene_handle
+        let _ = payload
+        fail err_backend_unwired("ba_ext", "panel")
+    }
+    fn overlay(ext_id: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = ext_id
+        let _ = scene_handle
+        let _ = payload
+        fail err_backend_unwired("ba_ext", "overlay")
+    }
+    fn validate_slot(slot_id: str, bytes: [u8]) -> () fails { FfiError } {
+        let _ = slot_id
+        let _ = bytes
+    }
+    fn describe_evaluator(eval_id: str) -> EvaluatorDesc fails { FfiError } {
+        let _ = eval_id
+        fail err_backend_unwired("ba_ext", "describe_evaluator")
+    }
+    fn library(ext_id: str, query: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = ext_id
+        let _ = query
+        fail err_backend_unwired("ba_ext", "library")
+    }
+    fn actor_eval_v3(ext_id: str, binding: ActorBinding, frame: f32, flags: u32) -> Vec<u8> fails { FfiError } {
+        let _ = ext_id
+        let _ = binding
+        let _ = frame
+        let _ = flags
+        fail err_backend_unwired("ba_ext", "actor_eval_v3")
+    }
+    fn actor_apply(ext_id: str, binding: ActorBinding, payload: [u8], flags: u32) -> Vec<u8> fails { FfiError } {
+        let _ = ext_id
+        let _ = binding
+        let _ = payload
+        let _ = flags
+        fail err_backend_unwired("ba_ext", "actor_apply")
+    }
+    fn actor_setup(eval_id: str, scene_handle: u64, entity: str, state: [u8]) -> () fails { FfiError } {
+        let _ = eval_id
+        let _ = scene_handle
+        let _ = entity
+        let _ = state
+    }
+}
+
+pub layer RenderBackend.Standalone: RenderBackend {
+    fn warm_spawn(binary: str, device: str) -> u64 fails { FfiError } {
+        let _ = binary
+        let _ = device
+        fail err_backend_unwired("ba_core.cycles_live", "warm_spawn")
+    }
+    fn warm_submit(worker_id: u64, desc: [u8], arena: [u8], width: u32, height: u32, samples: u32, denoise: bool) -> u64 fails { FfiError } {
+        let _ = worker_id
+        let _ = desc
+        let _ = arena
+        let _ = width
+        let _ = height
+        let _ = samples
+        let _ = denoise
+        fail err_backend_unwired("ba_core.cycles_live", "warm_submit")
+    }
+    fn warm_recv_request(worker_id: u64, request_id: u64) -> RenderedFrame fails { FfiError } {
+        let _ = worker_id
+        let _ = request_id
+        fail err_backend_unwired("ba_core.cycles_live", "warm_recv_request")
+    }
+    fn warm_close(worker_id: u64) -> () {
+        let _ = worker_id
+    }
+    fn render_preview(scene: SceneState, preset: PreviewPreset, width: u32, height: u32, device: PreviewDevice, flags: PreviewFlags) -> RenderedFrame fails { FfiError } {
+        let _ = scene
+        let _ = preset
+        let _ = width
+        let _ = height
+        let _ = device
+        let _ = flags
+        fail err_backend_unwired("ba_core.preview_raster", "render_preview")
+    }
+    fn bake_map(scene: SceneState, target_id: u32, sources: [u32], config: BaBakeConfig, out_path: str) -> () fails { FfiError } {
+        let _ = scene
+        let _ = target_id
+        let _ = sources
+        let _ = config
+        let _ = out_path
+        fail err_backend_unwired("ba_bake_gpu", "bake_map")
+    }
+    fn bake_cycles(scene: SceneState, req: CyclesBakeRequest) -> Option<ImageData> fails { FfiError } {
+        let _ = scene
+        let _ = req
+        fail err_backend_unwired("ba_bake_gpu", "bake_cycles")
+    }
+    fn bake_selected(scene: SceneState, req: SelectedBakeRequest) -> () fails { FfiError } {
+        let _ = scene
+        let _ = req
+        fail err_backend_unwired("ba_bake_gpu", "bake_selected")
+    }
+}
+
+/// Composite default backend layer provided by `ba_ffi_dispatch_inner`.
+/// Wave 3 grand integration swaps this single definition to the live layers.
+pub layer DefaultBackends = {
+    CoreBackend.Standalone,
+    SimBackend.Standalone,
+    MediaBackend.Standalone,
+    ExtBackend.Standalone,
+    RenderBackend.Standalone,
+}

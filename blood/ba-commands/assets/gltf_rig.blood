@@ -1,0 +1,1607 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.gltf_rig
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct PosKey {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+}
+
+pub struct ExportedSkin {
+    pub armature_obj: ba_commands.dom.Handle,
+    pub armature_name: str,
+    pub joints: Vec<(u64, u64, str, Option<u64>)>,
+    pub rest_local: Vec<ba_commands.math.Mat4>,
+}
+
+pub struct ExportedMorph {
+    pub mesh_data: ba_commands.dom.Handle,
+    pub gltf_node: u64,
+    pub target_names: Vec<str>,
+}
+
+pub struct RigExports {
+    pub skins: Vec<ExportedSkin>,
+    pub morphs: Vec<ExportedMorph>,
+    pub modified: bool,
+}
+
+pub fn RigExports.new() -> RigExports {
+    RigExports {
+        skins: Vec.new<ExportedSkin>(),
+        morphs: Vec.new<ExportedMorph>(),
+        modified: false,
+    }
+}
+
+priv struct MeshVertexLookup {
+    pub authored: Vec<[f32; 3]>,
+    pub authored_exact: std.BTreeMap<PosKey, u64>,
+    pub authored_tree: ba_commands.math.KdTree3,
+    pub evaluated: Option<(std.BTreeMap<PosKey, u64>, ba_commands.math.KdTree3)>,
+    pub counts_match: bool,
+}
+
+priv fn handle_of(id: u64, kind: ba_commands.dom.Kind) -> ba_commands.dom.Handle {
+    ba_commands.dom.Handle { id: id, kind: kind, generation: 0u64, owner_id: 0u64 }
+}
+
+priv fn basis(y_up: bool) -> ba_commands.math.Mat4 {
+    if y_up {
+        return ba_commands.math.z_up_to_y_up()
+    }
+    ba_commands.math.Mat4.identity()
+}
+
+priv fn value_list_len(v: std.json.Value) -> u64 {
+    if v is .List { items } {
+        return items.len()
+    }
+    0u64
+}
+
+priv fn is_list_value(v: std.json.Value) -> bool {
+    if v is .List { items } {
+        return true
+    }
+    false
+}
+
+priv fn is_object_value(v: std.json.Value) -> bool {
+    if v is .Object { keys, values } {
+        return true
+    }
+    false
+}
+
+priv fn value_str_eq(v: std.json.Value, s: str) -> bool {
+    if v is .Str { value } {
+        return value == s
+    }
+    false
+}
+
+priv fn value_as_str(v: std.json.Value) -> Option<str> {
+    if v is .Str { value } {
+        return .Some(value.clone())
+    }
+    .None
+}
+
+priv fn list_at(v: std.json.Value, idx: u64) -> Option<std.json.Value> {
+    if v is .List { items } {
+        if idx < items.len() {
+            return .Some(items[idx].clone())
+        }
+    }
+    .None
+}
+
+priv fn list_contains_str(v: std.json.Value, name: str) -> bool {
+    let n = value_list_len(v)
+    let i: u64 = 0u64
+    while i < n {
+        let item_opt = list_at(v, i)
+        if item_opt is .Some(item) {
+            if value_str_eq(item, name) {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn find_str_index(names: [str], needle: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == needle {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn index_of_name(names: [str], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn bit_key(p: [f32; 3]) -> PosKey {
+    let bx: u32 = 0u32
+    let by: u32 = 0u32
+    let bz: u32 = 0u32
+    if p[0] != 0.0f32 {
+        bx = std.f32.to_bits(p[0])
+    }
+    if p[1] != 0.0f32 {
+        by = std.f32.to_bits(p[1])
+    }
+    if p[2] != 0.0f32 {
+        bz = std.f32.to_bits(p[2])
+    }
+    PosKey { x: bx, y: by, z: bz }
+}
+
+priv fn exact_positions(points: [[f32; 3]]) -> std.BTreeMap<PosKey, u64> {
+    let map: std.BTreeMap<PosKey, u64> = std.BTreeMap.new<PosKey, u64>()
+    let i: u64 = 0u64
+    while i < points.len() {
+        let key = bit_key(points[i])
+        if !map.contains(key) {
+            map.insert(move key, i)
+        }
+        i = i + 1u64
+    }
+    map
+}
+
+priv fn pts_to_vec3(pts: [[f32; 3]]) -> Vec<ba_commands.math.Vec3> {
+    let out: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(pts.len())
+    let i: u64 = 0u64
+    while i < pts.len() {
+        let p = pts[i]
+        out.push(ba_commands.math.Vec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64()))
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn transform_points(m: ba_commands.math.Mat4, pts: [[f32; 3]]) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(pts.len())
+    let i: u64 = 0u64
+    while i < pts.len() {
+        let p = pts[i]
+        let v = ba_commands.math.Vec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64())
+        let r = ba_commands.math.Mat4.transform_point(m, v)
+        let a = ba_commands.math.Vec3.to_arr(r)
+        out.push([a[0].to_f32(), a[1].to_f32(), a[2].to_f32()])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn affine_gltf(affine: [f32; 12], to_gltf: ba_commands.math.Mat4) -> ba_commands.math.Mat4 {
+    let matrix = ba_commands.math.Mat4.from_affine(affine)
+    ba_commands.math.Mat4.mul(to_gltf, matrix)
+}
+
+priv fn decompose_trs(m: ba_commands.math.Mat4) -> ([f64; 3], [f64; 4], [f64; 3]) {
+    let decomposed = ba_commands.math.Mat4.decompose(m)
+    let trans_v = decomposed.0
+    let rot_q = decomposed.1
+    let scale_v = decomposed.2
+    let trans_arr: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    if ba_commands.math.Vec3.is_finite(trans_v) {
+        trans_arr = ba_commands.math.Vec3.to_arr(trans_v)
+    }
+    let scale_arr: [f64; 3] = [1.0f64, 1.0f64, 1.0f64]
+    if ba_commands.math.Vec3.is_finite(scale_v) {
+        scale_arr = ba_commands.math.Vec3.to_arr(scale_v)
+    }
+    let rf32 = ba_commands.math.Quat.to_xyzw_f32(rot_q)
+    let rot_finite = std.f32.is_finite(rf32[0]) && std.f32.is_finite(rf32[1]) && std.f32.is_finite(rf32[2]) && std.f32.is_finite(rf32[3])
+    let rot_arr: [f64; 4] = [0.0f64, 0.0f64, 0.0f64, 1.0f64]
+    if rot_finite {
+        let qn = ba_commands.math.Quat.norm(rot_q)
+        let a = ba_commands.math.Quat.to_xyzw_f32(qn)
+        rot_arr = [a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()]
+    }
+    (trans_arr, rot_arr, scale_arr)
+}
+
+priv fn bone_roll_basis(dir: ba_commands.math.Vec3) -> ba_commands.math.Mat3 {
+    let len = ba_commands.math.Vec3.len(dir)
+    if !std.f64.is_finite(len) || len <= 1.0e-12f64 {
+        return ba_commands.math.Mat3.identity()
+    }
+    let x = dir.x / len
+    let y = dir.y / len
+    let z = dir.z / len
+    let safe_threshold: f64 = 6.1e-3f64
+    let critical_threshold: f64 = 2.5e-4f64
+    let threshold_squared: f64 = critical_threshold * critical_threshold
+    let theta = 1.0f64 + y
+    let theta_alt = x * x + z * z
+    if theta > safe_threshold || theta_alt > threshold_squared {
+        let th: f64 = if theta <= safe_threshold {
+            theta_alt * 0.5f64 + theta_alt * theta_alt * 0.125f64
+        } else {
+            theta
+        }
+        return ba_commands.math.Mat3.from_cols(
+            ba_commands.math.Vec3.new(1.0f64 - (x * x) / th, -x, (-x * z) / th),
+            ba_commands.math.Vec3.new(x, y, z),
+            ba_commands.math.Vec3.new((-x * z) / th, -z, 1.0f64 - (z * z) / th),
+        )
+    }
+    ba_commands.math.Mat3.from_cols(
+        ba_commands.math.Vec3.new(-1.0f64, 0.0f64, 0.0f64),
+        ba_commands.math.Vec3.new(0.0f64, -1.0f64, 0.0f64),
+        ba_commands.math.Vec3.new(0.0f64, 0.0f64, 1.0f64),
+    )
+}
+
+priv fn bone_rest_matrix_armature_space(head: [f32; 3], tail: [f32; 3]) -> ba_commands.math.Mat4 {
+    let h = ba_commands.math.Vec3.new(head[0].to_f64(), head[1].to_f64(), head[2].to_f64())
+    let dx = (tail[0] - head[0]).to_f64()
+    let dy = (tail[1] - head[1]).to_f64()
+    let dz = (tail[2] - head[2]).to_f64()
+    let dir = ba_commands.math.Vec3.new(dx, dy, dz)
+    let rot = bone_roll_basis(dir)
+    let c = ba_commands.math.Mat3.to_cols(rot)
+    let c0 = ba_commands.math.Vec4.new(c[0u64], c[1u64], c[2u64], 0.0f64)
+    let c1 = ba_commands.math.Vec4.new(c[3u64], c[4u64], c[5u64], 0.0f64)
+    let c2 = ba_commands.math.Vec4.new(c[6u64], c[7u64], c[8u64], 0.0f64)
+    let c3 = ba_commands.math.Vec4.new(h.x, h.y, h.z, 1.0f64)
+    ba_commands.math.Mat4.from_cols(c0, c1, c2, c3)
+}
+
+priv fn find_object_index(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    let n = e.doc.objects.len()
+    let i: u64 = 0u64
+    while i < n {
+        if e.doc.objects[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_mesh_data_index(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    let n = e.doc.meshes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if e.doc.meshes[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_armature_data_index(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    let n = e.doc.armatures.len()
+    let i: u64 = 0u64
+    while i < n {
+        if e.doc.armatures[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn object_local_matrix(o: ba_commands.dom.ObjectData) -> ba_commands.math.Mat4 {
+    let loc = ba_commands.math.Vec3.new(o.location[0].to_f64(), o.location[1].to_f64(), o.location[2].to_f64())
+    let rot = ba_commands.math.Vec3.new(o.rotation_euler[0].to_f64(), o.rotation_euler[1].to_f64(), o.rotation_euler[2].to_f64())
+    let scl = ba_commands.math.Vec3.new(o.scale[0].to_f64(), o.scale[1].to_f64(), o.scale[2].to_f64())
+    let q = ba_commands.math.Quat.from_euler(rot, "ZYX")
+    ba_commands.math.Mat4.from_trs(loc, q, scl)
+}
+
+priv fn object_world_matrix(e: ba_commands.dom.NativeEngine, obj_idx: u64) -> ba_commands.math.Mat4 {
+    let chain: Vec<u64> = Vec.new<u64>()
+    let cur: Option<u64> = .Some(obj_idx)
+    loop {
+        if cur is .Some(ci) {
+            let seen = false
+            let k: u64 = 0u64
+            while k < chain.len() {
+                if chain[k] == ci {
+                    seen = true
+                }
+                k = k + 1u64
+            }
+            if seen {
+                break
+            }
+            chain.push(ci)
+            let obj = e.doc.objects[ci]
+            if obj.parent is .Some(pname) {
+                cur = find_object_index(e, pname)
+            } else {
+                cur = .None
+            }
+        } else {
+            break
+        }
+    }
+    let last: u64 = chain.len() - 1u64
+    let world = object_local_matrix(e.doc.objects[chain[last]])
+    let k: u64 = last
+    while k > 0u64 {
+        k = k - 1u64
+        world = ba_commands.math.Mat4.mul(world, object_local_matrix(e.doc.objects[chain[k]]))
+    }
+    world
+}
+
+priv fn evaluated_world_points(e: ba_commands.dom.NativeEngine, obj_name: str, to_gltf: ba_commands.math.Mat4) -> Option<Vec<[f32; 3]>> {
+    if e.cached_snap is .Some(snap) {
+        let i: u64 = 0u64
+        while i < snap.meshes.len() {
+            let m = snap.meshes[i]
+            if m.name == obj_name {
+                let matrix = affine_gltf(m.transform, to_gltf)
+                let pts = transform_points(matrix, m.positions.view_of())
+                return .Some(pts)
+            }
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+priv fn append_bytes(mut bin: Vec<u8>, bytes: [u8]) -> u64 {
+    let rem = bin.len() % 4u64
+    let pad: u64 = 4u64 - rem
+    let p: u64 = 0u64
+    while p < pad {
+        if rem != 0u64 || p < pad {
+            if rem != 0u64 {
+                bin.push(0u8)
+            }
+        }
+        p = p + 1u64
+    }
+    let offset = bin.len()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        bin.push(bytes[i])
+        i = i + 1u64
+    }
+    offset
+}
+
+priv fn push_array(mut root: std.json.Value, key: str, move item: std.json.Value) -> u64 {
+    if root is .Object { keys, values } {
+        let ks = keys.clone()
+        let vs = values.clone()
+        let found: i64 = -1i64
+        let i: u64 = 0u64
+        while i < ks.len() {
+            if ks[i] == key {
+                if found < 0i64 {
+                    found = i.to_i64()
+                }
+            }
+            i = i + 1u64
+        }
+        let out: u64 = 0u64
+        if found < 0i64 {
+            let list = ba_commands.jv.arr()
+            ba_commands.jv.push(mut list, move item)
+            let n = value_list_len(list)
+            ks.push(key.clone())
+            vs.push(move list)
+            if n > 0u64 {
+                out = n - 1u64
+            }
+        } else {
+            let idx = found.to_u64()
+            if !is_list_value(vs[idx]) {
+                std.mem.replace(mut vs[idx], ba_commands.jv.arr())
+            }
+            ba_commands.jv.push(mut vs[idx], move item)
+            let n = value_list_len(vs[idx])
+            if n > 0u64 {
+                out = n - 1u64
+            }
+        }
+        root = .Object { keys: ks, values: vs }
+        return out
+    }
+    0u64
+}
+
+priv fn add_extension_used(mut root: std.json.Value, name: str) {
+    if root is .Object { keys, values } {
+        let ks = keys.clone()
+        let vs = values.clone()
+        let found: i64 = -1i64
+        let i: u64 = 0u64
+        while i < ks.len() {
+            if ks[i] == name {
+                if found < 0i64 {
+                    found = i.to_i64()
+                }
+            }
+            i = i + 1u64
+        }
+        if found < 0i64 {
+            let list = ba_commands.jv.arr()
+            ba_commands.jv.push(mut list, ba_commands.jv.str_v(name))
+            ks.push(name.clone())
+            vs.push(move list)
+        } else {
+            let idx = found.to_u64()
+            if !is_list_value(vs[idx]) {
+                std.mem.replace(mut vs[idx], ba_commands.jv.arr())
+            }
+            if !list_contains_str(vs[idx], name) {
+                ba_commands.jv.push(mut vs[idx], ba_commands.jv.str_v(name))
+            }
+        }
+        root = .Object { keys: ks, values: vs }
+    }
+}
+
+priv fn append_accessor_f32(mut json: std.json.Value, mut bin: Vec<u8>, values: [f32], kind: str, width: u64, bounds: bool, target: Option<u32>) -> u64 {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(values.len() * 4u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        let bits: u32 = std.f32.to_bits(values[i])
+        raw.push((bits & 255u32).to_u8())
+        raw.push(((bits >> 8u32) & 255u32).to_u8())
+        raw.push(((bits >> 16u32) & 255u32).to_u8())
+        raw.push(((bits >> 24u32) & 255u32).to_u8())
+        i = i + 1u64
+    }
+    let offset = append_bytes(mut bin, raw.view_of())
+    let byte_length = raw.len()
+    let view = ba_commands.jv.obj()
+    ba_commands.jv.set(mut view, "buffer", ba_commands.jv.u64_v(0u64))
+    ba_commands.jv.set(mut view, "byteOffset", ba_commands.jv.u64_v(offset))
+    ba_commands.jv.set(mut view, "byteLength", ba_commands.jv.u64_v(byte_length))
+    if target is .Some(t) {
+        ba_commands.jv.set(mut view, "target", ba_commands.jv.u32_v(t))
+    }
+    let view_idx = push_array(mut json, "bufferViews", move view)
+    let count = values.len() / width
+    let acc = ba_commands.jv.obj()
+    ba_commands.jv.set(mut acc, "bufferView", ba_commands.jv.u64_v(view_idx))
+    ba_commands.jv.set(mut acc, "componentType", ba_commands.jv.u64_v(5126u64))
+    ba_commands.jv.set(mut acc, "count", ba_commands.jv.u64_v(count))
+    ba_commands.jv.set(mut acc, "type", ba_commands.jv.str_v(kind))
+    if bounds && count > 0u64 {
+        let min_v: Vec<f32> = Vec.filled<f32>(width, std.f32.INFINITY)
+        let max_v: Vec<f32> = Vec.filled<f32>(width, std.f32.NEG_INFINITY)
+        let ci: u64 = 0u64
+        while ci < count {
+            let base = ci * width
+            let c: u64 = 0u64
+            while c < width {
+                let v = values[base + c]
+                if std.f32.is_finite(v) {
+                    if v < min_v[c] {
+                        min_v[c] = v
+                    }
+                    if v > max_v[c] {
+                        max_v[c] = v
+                    }
+                }
+                c = c + 1u64
+            }
+            ci = ci + 1u64
+        }
+        ba_commands.jv.set(mut acc, "min", ba_commands.jv.f32_list_v(min_v.view_of()))
+        ba_commands.jv.set(mut acc, "max", ba_commands.jv.f32_list_v(max_v.view_of()))
+    }
+    push_array(mut json, "accessors", move acc)
+}
+
+priv fn append_accessor_u16_vec4(mut json: std.json.Value, mut bin: Vec<u8>, values: [[u16; 4]]) -> u64 {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(values.len() * 8u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        let quad = values[i]
+        let lane: u64 = 0u64
+        while lane < 4u64 {
+            let bits: u16 = quad[lane]
+            raw.push((bits & 255u16).to_u8())
+            raw.push(((bits >> 8u16) & 255u16).to_u8())
+            lane = lane + 1u64
+        }
+        i = i + 1u64
+    }
+    let offset = append_bytes(mut bin, raw.view_of())
+    let view = ba_commands.jv.obj()
+    ba_commands.jv.set(mut view, "buffer", ba_commands.jv.u64_v(0u64))
+    ba_commands.jv.set(mut view, "byteOffset", ba_commands.jv.u64_v(offset))
+    ba_commands.jv.set(mut view, "byteLength", ba_commands.jv.u64_v(raw.len()))
+    ba_commands.jv.set(mut view, "target", ba_commands.jv.u64_v(34962u64))
+    let view_idx = push_array(mut json, "bufferViews", move view)
+    let acc = ba_commands.jv.obj()
+    ba_commands.jv.set(mut acc, "bufferView", ba_commands.jv.u64_v(view_idx))
+    ba_commands.jv.set(mut acc, "componentType", ba_commands.jv.u64_v(5123u64))
+    ba_commands.jv.set(mut acc, "count", ba_commands.jv.u64_v(values.len()))
+    ba_commands.jv.set(mut acc, "type", ba_commands.jv.str_v("VEC4"))
+    push_array(mut json, "accessors", move acc)
+}
+
+priv fn read_vec3_accessor(json: std.json.Value, bin: [u8], acc_idx: u64) -> Option<Vec<[f32; 3]>> {
+    let .Some(accessors_val) = ba_commands.jv.get(json, "accessors") else { return .None }
+    let .Some(acc) = list_at(accessors_val, acc_idx) else { return .None }
+    let .Some(ct) = ba_commands.jv.u64_at(acc, "componentType") else { return .None }
+    if ct != 5126u64 {
+        return .None
+    }
+    let .Some(ty) = ba_commands.jv.str_at(acc, "type") else { return .None }
+    if ty != "VEC3" {
+        return .None
+    }
+    let .Some(count) = ba_commands.jv.u64_at(acc, "count") else { return .None }
+    let .Some(view_idx) = ba_commands.jv.u64_at(acc, "bufferView") else { return .None }
+    let .Some(views_val) = ba_commands.jv.get(json, "bufferViews") else { return .None }
+    let .Some(view) = list_at(views_val, view_idx) else { return .None }
+    let v_off = ba_commands.jv.u64_or(view, "byteOffset", 0u64)
+    let a_off = ba_commands.jv.u64_or(acc, "byteOffset", 0u64)
+    let stride = ba_commands.jv.u64_or(view, "byteStride", 12u64)
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let base = std.u64.saturating_add(std.u64.saturating_add(v_off, a_off), std.u64.saturating_mul(i, stride))
+        if std.u64.saturating_add(base, 12u64) > bin.len() {
+            return .None
+        }
+        let x = ba_commands.jv.load_f32_le(bin, base)
+        let y = ba_commands.jv.load_f32_le(bin, std.u64.saturating_add(base, 4u64))
+        let z = ba_commands.jv.load_f32_le(bin, std.u64.saturating_add(base, 8u64))
+        out.push([x, y, z])
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn load_shape_keys_by_index(e: ba_commands.dom.NativeEngine, mesh_idx: u64) -> Option<(Vec<[f32; 3]>, Vec<(str, Vec<[f32; 3]>, f32)>)> {
+    let mesh = e.doc.meshes[mesh_idx]
+    if mesh.shape_keys.len() == 0u64 {
+        return .None
+    }
+    let first_is_basis = false
+    let basis_idx: u64 = 0u64
+    if mesh.shape_keys[0u64].name == "Basis" {
+        first_is_basis = true
+    } else {
+        let bi: u64 = 0u64
+        while bi < mesh.shape_keys.len() {
+            if mesh.shape_keys[bi].name == "Basis" {
+                basis_idx = bi
+                first_is_basis = true
+                break
+            }
+            bi = bi + 1u64
+        }
+    }
+    let basis_pts: Vec<[f32; 3]> = if first_is_basis {
+        mesh.shape_keys[basis_idx].positions.clone()
+    } else {
+        mesh.geom.positions.clone()
+    }
+    let blocks: Vec<(str, Vec<[f32; 3]>, f32)> = Vec.new<(str, Vec<[f32; 3]>, f32)>()
+    let i: u64 = 0u64
+    while i < mesh.shape_keys.len() {
+        if !(first_is_basis && i == basis_idx) {
+            let sk = mesh.shape_keys[i]
+            if sk.positions.len() == basis_pts.len() {
+                blocks.push((sk.name.clone(), sk.positions.clone(), sk.value))
+            }
+        }
+        i = i + 1u64
+    }
+    if blocks.len() == 0u64 {
+        return .None
+    }
+    .Some((basis_pts, blocks))
+}
+
+pub fn read_shape_keys(e: ba_commands.dom.NativeEngine, mesh_data: ba_commands.dom.Handle) -> Option<(Vec<[f32; 3]>, Vec<(str, Vec<[f32; 3]>, f32)>)> {
+    let .Some(mi) = find_mesh_data_index(e, mesh_data.id) else { return .None }
+    load_shape_keys_by_index(e, mi)
+}
+
+priv fn eval_keyframes_linear(keys: [ba_commands.dom.KeyframeData], frame: f32) -> Option<f32> {
+    if keys.len() == 0u64 {
+        return .None
+    }
+    if frame <= keys[0].frame {
+        return .Some(keys[0].value)
+    }
+    let last = keys.len() - 1u64
+    if frame >= keys[last].frame {
+        return .Some(keys[last].value)
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if keys[mid].frame <= frame {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let idx = lo
+    if idx < 1u64 {
+        idx = 1u64
+    }
+    if idx > keys.len() - 1u64 {
+        idx = keys.len() - 1u64
+    }
+    let t0 = keys[idx - 1u64].frame
+    let v0 = keys[idx - 1u64].value
+    let t1 = keys[idx].frame
+    let v1 = keys[idx].value
+    let s: f32 = 0.0f32
+    if t1 > t0 {
+        s = (frame - t0) / (t1 - t0)
+    }
+    .Some(v0 + (v1 - v0) * s)
+}
+
+pub fn sample_morph_weights_at(e: ba_commands.dom.NativeEngine, mesh_data: ba_commands.dom.Handle, target_names: [str], frame: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled<f32>(target_names.len(), 0.0f32)
+    let .Some(mi) = find_mesh_data_index(e, mesh_data.id) else { return out }
+    let mesh = e.doc.meshes[mi]
+    let by_name: std.BTreeMap<str, f32> = std.BTreeMap.new<str, f32>()
+    let i: u64 = 0u64
+    while i < mesh.shape_keys.len() {
+        let sk = mesh.shape_keys[i]
+        by_name.insert(move sk.name.clone(), sk.value)
+        i = i + 1u64
+    }
+    let ti0: u64 = 0u64
+    while ti0 < target_names.len() {
+        let got = by_name.get_cloned(target_names[ti0])
+        if got is .Some(v) {
+            out[ti0] = v
+        }
+        ti0 = ti0 + 1u64
+    }
+    let frame_f32 = frame.to_f32()
+    let ai: u64 = 0u64
+    while ai < e.doc.actions.len() {
+        let act = e.doc.actions[ai]
+        let fi: u64 = 0u64
+        while fi < act.fcurves.len() {
+            let fc = act.fcurves[fi]
+            let path = fc.data_path
+            let pre = ba_commands.jv.strip_prefix(path, "key_blocks[\"")
+            if pre is .Some(rest) {
+                let suf = ba_commands.jv.strip_suffix(rest, "\"].value")
+                if suf is .Some(tname) {
+                    let ti: i64 = -1i64
+                    let k: u64 = 0u64
+                    while k < target_names.len() {
+                        if target_names[k] == tname {
+                            ti = k.to_i64()
+                        }
+                        k = k + 1u64
+                    }
+                    if ti >= 0i64 {
+                        let val_opt = eval_keyframes_linear(fc.keyframes.view_of(), frame_f32)
+                        if val_opt is .Some(val) {
+                            out[ti.to_u64()] = val
+                        }
+                    }
+                }
+            }
+            fi = fi + 1u64
+        }
+        ai = ai + 1u64
+    }
+    out
+}
+
+priv fn entries_sorted_by_key(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let e = ba_commands.jv.entries(v)
+    let i: u64 = 1u64
+    while i < e.len() {
+        let key = e[i].clone()
+        let j: u64 = i
+        while j > 0u64 {
+            let ord = ba_commands.jv.cmp_str(key.0, e[j - 1u64].0)
+            let should_shift = match ord {
+                .Less => true,
+                _ => false,
+            }
+            if !should_shift {
+                break
+            }
+            let prev = e[j - 1u64].clone()
+            std.mem.replace(mut e[j], move prev)
+            j = j - 1u64
+        }
+        std.mem.replace(mut e[j], move key)
+        i = i + 1u64
+    }
+    e
+}
+
+priv fn prim_set_attr(mut prim: std.json.Value, name: str, acc_idx: u64) {
+    let attrs_opt = ba_commands.jv.get(prim, "attributes")
+    let attrs = ba_commands.jv.obj()
+    if attrs_opt is .Some(a) {
+        if is_object_value(a) {
+            attrs = a
+        }
+    }
+    ba_commands.jv.set(mut attrs, name, ba_commands.jv.u64_v(acc_idx))
+    ba_commands.jv.set(mut prim, "attributes", move attrs)
+}
+
+priv fn MeshVertexLookup.new(move authored: Vec<[f32; 3]>, move evaluated: Option<Vec<[f32; 3]>>) -> MeshVertexLookup {
+    let counts_match = false
+    let evaluated_built: Option<(std.BTreeMap<PosKey, u64>, ba_commands.math.KdTree3)> = .None
+    if evaluated is .Some(ps) {
+        counts_match = ps.len() == authored.len()
+        let emap = exact_positions(ps.view_of())
+        let epvec = pts_to_vec3(ps.view_of())
+        let etree = ba_commands.math.KdTree3.build(epvec.view_of())
+        evaluated_built = .Some((emap, etree))
+    }
+    let authored_exact = exact_positions(authored.view_of())
+    let avec = pts_to_vec3(authored.view_of())
+    let authored_tree = ba_commands.math.KdTree3.build(avec.view_of())
+    MeshVertexLookup {
+        authored: authored,
+        authored_exact: authored_exact,
+        authored_tree: authored_tree,
+        evaluated: evaluated_built,
+        counts_match: counts_match,
+    }
+}
+
+priv fn MeshVertexLookup.map(l: MeshVertexLookup, prim_positions: [[f32; 3]]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    if l.authored.len() == 0u64 {
+        return out
+    }
+    let last = l.authored.len() - 1u64
+    let i: u64 = 0u64
+    while i < prim_positions.len() {
+        let point = prim_positions[i]
+        let key = bit_key(point)
+        let mapped: Option<u64> = .None
+        if l.evaluated is .Some(pair) {
+            let found: Option<u64> = .None
+            let exact_opt = pair.0.get_cloned(key)
+            if exact_opt is .Some(v) {
+                found = .Some(v)
+            } else {
+                let pt = ba_commands.math.Vec3.new(point[0].to_f64(), point[1].to_f64(), point[2].to_f64())
+                let hit = ba_commands.math.KdTree3.nearest(pair.1, pt)
+                if hit is .Some(h) {
+                    found = .Some(h.0.to_u64())
+                }
+            }
+            if l.counts_match {
+                if found is .Some(idx0) {
+                    let clamped = idx0
+                    if clamped > last {
+                        clamped = last
+                    }
+                    mapped = .Some(clamped)
+                }
+            }
+        }
+        if mapped is .None {
+            let exact_opt = l.authored_exact.get_cloned(key)
+            if exact_opt is .Some(idx1) {
+                mapped = .Some(idx1)
+            } else {
+                let pt = ba_commands.math.Vec3.new(point[0].to_f64(), point[1].to_f64(), point[2].to_f64())
+                let hit = ba_commands.math.KdTree3.nearest(l.authored_tree, pt)
+                if hit is .Some(h) {
+                    mapped = .Some(h.0.to_u64())
+                } else {
+                    mapped = .Some(0u64)
+                }
+            }
+        }
+        if mapped is .Some(idx2) {
+            out.push(idx2)
+        } else {
+            out.push(0u64)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn rig_node_children(node: std.json.Value) -> Result<Vec<u64>, ba_protocol.CommandError> {
+    match ba_commands.jv.opt_i32_list(node, "children")? {
+        .Some(xs) => {
+            let out = Vec.with_capacity<u64>(xs.len())
+            for i in 0..xs.len() {
+                let v = xs[i]
+                if v < 0 {
+                    return .Err(ba_commands.jv.err_val("node has a negative child index"))
+                }
+                out.push(v.to_u64())
+            }
+            .Ok(out)
+        },
+        .None => .Ok(Vec.new<u64>()),
+    }
+}
+
+pub fn attach(e: ba_commands.dom.NativeEngine, mut root: std.json.Value, mut bin: Vec<u8>, y_up: bool) -> Result<RigExports, ba_protocol.CommandError> {
+    attach_with_options(e, mut root, mut bin, y_up, false)
+}
+
+pub fn attach_with_options(e: ba_commands.dom.NativeEngine, mut root: std.json.Value, mut bin: Vec<u8>, y_up: bool, apply_modifiers: bool) -> Result<RigExports, ba_protocol.CommandError> {
+    let out = RigExports.new()
+    let to_gltf = basis(y_up)
+    let nodes_val_opt = ba_commands.jv.get(root, "nodes")
+    let nodes_vec: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if nodes_val_opt is .Some(nv) {
+        nodes_vec = ba_commands.jv.items(nv)
+    }
+    let node_count = nodes_vec.len()
+    let meshes_val_opt = ba_commands.jv.get(root, "meshes")
+    let meshes_vec: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if meshes_val_opt is .Some(mv) {
+        meshes_vec = ba_commands.jv.items(mv)
+    }
+    let mat_index_by_name: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let mats_opt = ba_commands.jv.get(root, "materials")
+    if mats_opt is .Some(mats_val) {
+        let mats_items = ba_commands.jv.items(mats_val)
+        let mi: u64 = 0u64
+        while mi < mats_items.len() {
+            let name_opt = ba_commands.jv.str_at(mats_items[mi], "name")
+            if name_opt is .Some(n) {
+                mat_index_by_name.insert(move n, mi)
+            }
+            mi = mi + 1u64
+        }
+    }
+    let exported_skins_by_arm: std.BTreeMap<u64, (u64, Vec<(u64, u64, str, Option<u64>)>)> = std.BTreeMap.new<u64, (u64, Vec<(u64, u64, str, Option<u64>)>)>()
+    // Reuse skins already written from the model so the export carries one skin per armature.
+    match ba_commands.jv.get(root, "skins") {
+        .Some(skins_val) => {
+            let skins_list = ba_commands.jv.items(skins_val)
+            let ski: u64 = 0u64
+            while ski < skins_list.len() {
+                let sobj = skins_list[ski].clone()
+                let sname = ba_commands.jv.str_at(sobj, "name").unwrap_or("")
+                let joints_opt = ba_commands.jv.opt_i32_list(sobj, "joints")?
+                match joints_opt {
+                    .Some(jlist) => {
+                        let arm_old_opt: Option<u64> = .None
+                        let oi0: u64 = 0u64
+                        while oi0 < e.doc.objects.len() {
+                            let oo = e.doc.objects[oi0]
+                            if oo.obj_type == "ARMATURE" && oo.name == sname {
+                                arm_old_opt = .Some(oo.id)
+                                break
+                            }
+                            oi0 = oi0 + 1u64
+                        }
+                        match arm_old_opt {
+                            .Some(arm_old) => {
+                                let joint_nodes_local = Vec.with_capacity<u64>(jlist.len())
+                                let ji0: u64 = 0u64
+                                while ji0 < jlist.len() {
+                                    if jlist[ji0] < 0 {
+                                        joint_nodes_local.push(u64.MAX)
+                                    } else {
+                                        joint_nodes_local.push(jlist[ji0].to_u64())
+                                    }
+                                    ji0 = ji0 + 1u64
+                                }
+                                let jinfo: Vec<(u64, u64, str, Option<u64>)> = Vec.with_capacity<(u64, u64, str, Option<u64>)>(jlist.len())
+                                let ja: u64 = 0u64
+                                while ja < jlist.len() {
+                                    let node_i = jlist[ja]
+                                    if node_i >= 0 && node_i.to_u64() < nodes_vec.len() {
+                                        let nidx_j = node_i.to_u64()
+                                        let name_j = ba_commands.jv.str_at(nodes_vec[nidx_j], "name").unwrap_or("")
+                                        let parent_slot: Option<u64> = .None
+                                        let pc: u64 = 0u64
+                                        while pc < nodes_vec.len() {
+                                            let kids = rig_node_children(nodes_vec[pc].clone())?
+                                            let has_child = false
+                                            let kk: u64 = 0u64
+                                            while kk < kids.len() {
+                                                if kids[kk] == nidx_j {
+                                                    has_child = true
+                                                    break
+                                                }
+                                                kk = kk + 1u64
+                                            }
+                                            if has_child {
+                                                let ps: u64 = 0u64
+                                                while ps < joint_nodes_local.len() {
+                                                    if joint_nodes_local[ps] == pc {
+                                                        parent_slot = .Some(ps)
+                                                        break
+                                                    }
+                                                    ps = ps + 1u64
+                                                }
+                                                if parent_slot is .Some(_) {
+                                                    break
+                                                }
+                                            }
+                                            pc = pc + 1u64
+                                        }
+                                        jinfo.push((ja, nidx_j, name_j, parent_slot))
+                                    } else {
+                                        jinfo.push((ja, 0u64, "", .None))
+                                    }
+                                    ja = ja + 1u64
+                                }
+                                exported_skins_by_arm.insert(arm_old, (ski, jinfo))
+                            },
+                            .None => {}
+                        }
+                    },
+                    .None => {}
+                }
+                ski = ski + 1u64
+            }
+        },
+        .None => {}
+    }
+    let variant_names: Vec<str> = Vec.new<str>()
+    let nodes_changed = false
+    let meshes_changed = false
+    let node_idx: u64 = 0u64
+    while node_idx < node_count {
+        let node_obj = nodes_vec[node_idx].clone()
+        let mesh_idx_opt = ba_commands.jv.u64_at(node_obj, "mesh")
+        if mesh_idx_opt is .Some(mesh_idx) {
+            let obj_name_opt = ba_commands.jv.str_at(node_obj, "name")
+            if obj_name_opt is .Some(obj_name) {
+                let obj_idx_opt = find_object_index(e, obj_name)
+                if obj_idx_opt is .Some(obj_idx) {
+                    if mesh_idx < meshes_vec.len() {
+                        let obj = e.doc.objects[obj_idx]
+                        if obj.data_kind == ba_commands.dom.Kind.Mesh {
+                            let mesh_data_idx_opt = find_mesh_data_index(e, obj.data_id)
+                            if mesh_data_idx_opt is .Some(mesh_data_idx) {
+                                let mesh_data = e.doc.meshes[mesh_data_idx]
+                                let authored_positions: Vec<[f32; 3]> = mesh_data.geom.positions.clone()
+                                let obj_world = object_world_matrix(e, obj_idx)
+                                let obj_world_gltf = ba_commands.math.Mat4.mul(to_gltf, obj_world)
+                                let authored_world_gltf = transform_points(obj_world_gltf, authored_positions.view_of())
+                                let evaluated_world = evaluated_world_points(e, obj_name, to_gltf)
+                                let lookup = MeshVertexLookup.new(authored_world_gltf.clone(), move evaluated_world)
+                                let mesh_obj = meshes_vec[mesh_idx].clone()
+                                let prims_opt = ba_commands.jv.get(mesh_obj, "primitives")
+                                let prims_vec: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                                if prims_opt is .Some(pv) {
+                                    prims_vec = ba_commands.jv.items(pv)
+                                }
+                                let prim_count = prims_vec.len()
+                                let vmaps: Vec<Option<Vec<u64>>> = Vec.with_capacity<Option<Vec<u64>>>(prim_count)
+                                let p_idx0: u64 = 0u64
+                                while p_idx0 < prim_count {
+                                    let prim = prims_vec[p_idx0].clone()
+                                    let mapped_opt: Option<Vec<u64>> = .None
+                                    let attrs_opt = ba_commands.jv.get(prim, "attributes")
+                                    if attrs_opt is .Some(attrs) {
+                                        let pos_opt = ba_commands.jv.u64_at(attrs, "POSITION")
+                                        if pos_opt is .Some(pos_acc) {
+                                            let prim_pos_opt = read_vec3_accessor(root, bin.view_of(), pos_acc)
+                                            if prim_pos_opt is .Some(prim_pos) {
+                                                mapped_opt = .Some(lookup.map(prim_pos.view_of()))
+                                            }
+                                        }
+                                    }
+                                    vmaps.push(mapped_opt)
+                                    p_idx0 = p_idx0 + 1u64
+                                }
+                                let node_mesh_modified = false
+                                let arm_obj_idx_opt: Option<u64> = .None
+                                let gi0: u64 = 0u64
+                                while gi0 < obj.modifiers.len() {
+                                    let md = obj.modifiers[gi0]
+                                    if md.kind == "ARMATURE" {
+                                        if md.object is .Some(arm_name) {
+                                            let ai_opt = find_object_index(e, arm_name)
+                                            if ai_opt is .Some(ai) {
+                                                arm_obj_idx_opt = .Some(ai)
+                                            }
+                                        }
+                                    }
+                                    gi0 = gi0 + 1u64
+                                }
+                                if arm_obj_idx_opt is .Some(arm_idx) {
+                                    let arm_obj = e.doc.objects[arm_idx]
+                                    let arm_data_idx_opt = find_armature_data_index(e, arm_obj.data_id)
+                                    if arm_data_idx_opt is .Some(arm_data_idx) {
+                                        let arm_bones = e.doc.armatures[arm_data_idx].bones
+                                        if arm_bones.len() > 0u64 {
+                                            let arm_old = arm_obj.id
+                                            let existing_opt = exported_skins_by_arm.get_cloned(arm_old)
+                                            let skin_idx: u64 = 0u64
+                                            let joint_info: Vec<(u64, u64, str, Option<u64>)> = Vec.new<(u64, u64, str, Option<u64>)>()
+                                            if existing_opt is .Some(existing) {
+                                                skin_idx = existing.0
+                                                joint_info = existing.1.clone()
+                                            } else {
+                                                let bn = arm_bones.len()
+                                                let bone_names: Vec<str> = Vec.with_capacity<str>(bn)
+                                                let bone_heads: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(bn)
+                                                let bone_tails: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(bn)
+                                                let bone_parents: Vec<Option<str>> = Vec.with_capacity<Option<str>>(bn)
+                                                let bi: u64 = 0u64
+                                                while bi < bn {
+                                                    let b = arm_bones[bi]
+                                                    bone_names.push(b.name.clone())
+                                                    bone_heads.push([b.head[0], b.head[1], b.head[2]])
+                                                    bone_tails.push([b.tail[0], b.tail[1], b.tail[2]])
+                                                    bone_parents.push(b.parent.clone())
+                                                    bi = bi + 1u64
+                                                }
+                                                let parent_indices: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(bn)
+                                                let bi2: u64 = 0u64
+                                                while bi2 < bn {
+                                                    if bone_parents[bi2] is .Some(pname) {
+                                                        parent_indices.push(index_of_name(bone_names.view_of(), pname))
+                                                    } else {
+                                                        parent_indices.push(.None)
+                                                    }
+                                                    bi2 = bi2 + 1u64
+                                                }
+                                                let arm_world = object_world_matrix(e, arm_idx)
+                                                let arm_world_gltf = ba_commands.math.Mat4.mul(to_gltf, arm_world)
+                                                let world_mats_gltf: Vec<ba_commands.math.Mat4> = Vec.with_capacity<ba_commands.math.Mat4>(bn)
+                                                let bi3: u64 = 0u64
+                                                while bi3 < bn {
+                                                    let rest_arm = bone_rest_matrix_armature_space(bone_heads[bi3], bone_tails[bi3])
+                                                    world_mats_gltf.push(ba_commands.math.Mat4.mul(arm_world_gltf, rest_arm))
+                                                    bi3 = bi3 + 1u64
+                                                }
+                                                let joint_node_indices: Vec<u64> = Vec.with_capacity<u64>(bn)
+                                                let rest_locals: Vec<ba_commands.math.Mat4> = Vec.with_capacity<ba_commands.math.Mat4>(bn)
+                                                let ji: u64 = 0u64
+                                                while ji < bn {
+                                                    let parent_world = ba_commands.math.Mat4.identity()
+                                                    if parent_indices[ji] is .Some(pi) {
+                                                        parent_world = world_mats_gltf[pi]
+                                                    }
+                                                    let local = ba_commands.math.Mat4.identity()
+                                                    let pinv_opt = ba_commands.math.Mat4.inv(parent_world)
+                                                    if pinv_opt is .Some(pinv) {
+                                                        local = ba_commands.math.Mat4.mul(pinv, world_mats_gltf[ji])
+                                                    }
+                                                    rest_locals.push(local)
+                                                    let trs = decompose_trs(local)
+                                                    let t = trs.0
+                                                    let r = trs.1
+                                                    let s = trs.2
+                                                    let jnode = ba_commands.jv.obj()
+                                                    ba_commands.jv.set(mut jnode, "name", ba_commands.jv.str_v(bone_names[ji]))
+                                                    let t_abs = std.f64.abs(t[0]) > 1e-7f64 || std.f64.abs(t[1]) > 1e-7f64 || std.f64.abs(t[2]) > 1e-7f64
+                                                    if t_abs {
+                                                        ba_commands.jv.set(mut jnode, "translation", ba_commands.jv.f64_3_v([t[0], t[1], t[2]]))
+                                                    }
+                                                    let r_abs = std.f64.abs(r[0]) > 1e-7f64 || std.f64.abs(r[1]) > 1e-7f64 || std.f64.abs(r[2]) > 1e-7f64 || std.f64.abs(r[3] - 1.0f64) > 1e-7f64
+                                                    if r_abs {
+                                                        ba_commands.jv.set(mut jnode, "rotation", ba_commands.jv.f64_4_v([r[0], r[1], r[2], r[3]]))
+                                                    }
+                                                    let s_abs = std.f64.abs(s[0] - 1.0f64) > 1e-7f64 || std.f64.abs(s[1] - 1.0f64) > 1e-7f64 || std.f64.abs(s[2] - 1.0f64) > 1e-7f64
+                                                    if s_abs {
+                                                        ba_commands.jv.set(mut jnode, "scale", ba_commands.jv.f64_3_v([s[0], s[1], s[2]]))
+                                                    }
+                                                    let g_idx = nodes_vec.len()
+                                                    nodes_vec.push(move jnode)
+                                                    joint_node_indices.push(g_idx)
+                                                    ji = ji + 1u64
+                                                }
+                                                let root_joints: Vec<u64> = Vec.new<u64>()
+                                                let ji2: u64 = 0u64
+                                                while ji2 < bn {
+                                                    let child_g = joint_node_indices[ji2]
+                                                    if parent_indices[ji2] is .Some(pi2) {
+                                                        let parent_g = joint_node_indices[pi2]
+                                                        let pnode = nodes_vec[parent_g].clone()
+                                                        push_array(mut pnode, "children", ba_commands.jv.u64_v(child_g))
+                                                        std.mem.replace(mut nodes_vec[parent_g], move pnode)
+                                                    } else {
+                                                        root_joints.push(child_g)
+                                                    }
+                                                    ji2 = ji2 + 1u64
+                                                }
+                                                let first_root: Option<u64> = .None
+                                                if root_joints.len() > 0u64 {
+                                                    first_root = .Some(root_joints[0])
+                                                    let scenes_opt = ba_commands.jv.get(root, "scenes")
+                                                    let scenes_vec: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                                                    if scenes_opt is .Some(sv) {
+                                                        scenes_vec = ba_commands.jv.items(sv)
+                                                    }
+                                                    if scenes_vec.len() == 0u64 {
+                                                        scenes_vec.push(ba_commands.jv.obj())
+                                                    }
+                                                    let scene0 = scenes_vec[0].clone()
+                                                    let rj_i: u64 = 0u64
+                                                    while rj_i < root_joints.len() {
+                                                        push_array(mut scene0, "nodes", ba_commands.jv.u64_v(root_joints[rj_i]))
+                                                        rj_i = rj_i + 1u64
+                                                    }
+                                                    std.mem.replace(mut scenes_vec[0], move scene0)
+                                                    ba_commands.jv.set(mut root, "scenes", ba_commands.jv.list_v(move scenes_vec))
+                                                }
+                                                let ibm_floats: Vec<f32> = Vec.with_capacity<f32>(bn * 16u64)
+                                                let wi: u64 = 0u64
+                                                while wi < world_mats_gltf.len() {
+                                                    let inv = ba_commands.math.Mat4.identity()
+                                                    let inv_opt = ba_commands.math.Mat4.inv(world_mats_gltf[wi])
+                                                    if inv_opt is .Some(m) {
+                                                        inv = m
+                                                    }
+                                                    let cols = ba_commands.math.Mat4.to_cols(inv)
+                                                    let ci: u64 = 0u64
+                                                    while ci < 16u64 {
+                                                        ibm_floats.push(cols[ci].to_f32())
+                                                        ci = ci + 1u64
+                                                    }
+                                                    wi = wi + 1u64
+                                                }
+                                                let ibm_acc = append_accessor_f32(mut root, mut bin, ibm_floats.view_of(), "MAT4", 16u64, false, .None)
+                                                let skin_obj = ba_commands.jv.obj()
+                                                ba_commands.jv.set(mut skin_obj, "name", ba_commands.jv.str_v(arm_obj.name))
+                                                let joints_arr = ba_commands.jv.arr()
+                                                let ji3: u64 = 0u64
+                                                while ji3 < joint_node_indices.len() {
+                                                    ba_commands.jv.push(mut joints_arr, ba_commands.jv.u64_v(joint_node_indices[ji3]))
+                                                    ji3 = ji3 + 1u64
+                                                }
+                                                ba_commands.jv.set(mut skin_obj, "joints", move joints_arr)
+                                                ba_commands.jv.set(mut skin_obj, "inverseBindMatrices", ba_commands.jv.u64_v(ibm_acc))
+                                                if first_root is .Some(fr) {
+                                                    ba_commands.jv.set(mut skin_obj, "skeleton", ba_commands.jv.u64_v(fr))
+                                                }
+                                                let new_skin_idx = push_array(mut root, "skins", move skin_obj)
+                                                let new_joint_info: Vec<(u64, u64, str, Option<u64>)> = Vec.with_capacity<(u64, u64, str, Option<u64>)>(bn)
+                                                let ji4: u64 = 0u64
+                                                while ji4 < bn {
+                                                    new_joint_info.push((ji4, joint_node_indices[ji4], bone_names[ji4].clone(), parent_indices[ji4]))
+                                                    ji4 = ji4 + 1u64
+                                                }
+                                                out.skins.push(ExportedSkin {
+                                                    armature_obj: handle_of(arm_obj.id, ba_commands.dom.Kind.Object),
+                                                    armature_name: arm_obj.name.clone(),
+                                                    joints: new_joint_info.clone(),
+                                                    rest_local: rest_locals,
+                                                })
+                                                let pair = (new_skin_idx, new_joint_info.clone())
+                                                exported_skins_by_arm.insert(move arm_old, move pair)
+                                                skin_idx = new_skin_idx
+                                                joint_info = new_joint_info
+                                            }
+                                            let bone_name_to_joint: std.BTreeMap<str, u16> = std.BTreeMap.new<str, u16>()
+                                            let ji5: u64 = 0u64
+                                            while ji5 < joint_info.len() {
+                                                bone_name_to_joint.insert(move joint_info[ji5].2.clone(), ji5.to_u16())
+                                                ji5 = ji5 + 1u64
+                                            }
+                                            let vert_count = authored_positions.len()
+                                            let per_vert_weights: Vec<Vec<(u16, f32)>> = Vec.with_capacity<Vec<(u16, f32)>>(vert_count)
+                                            let vi0: u64 = 0u64
+                                            while vi0 < vert_count {
+                                                per_vert_weights.push(Vec.new<(u16, f32)>())
+                                                vi0 = vi0 + 1u64
+                                            }
+                                            let vgi: u64 = 0u64
+                                            while vgi < obj.vertex_groups.len() {
+                                                let vg = obj.vertex_groups[vgi]
+                                                let joint_opt = bone_name_to_joint.get_cloned(vg.name)
+                                                if joint_opt is .Some(joint_id) {
+                                                    let wi2: u64 = 0u64
+                                                    while wi2 < vg.weights.len() {
+                                                        let wpair = vg.weights[wi2]
+                                                        let v_idx = wpair.0.to_u64()
+                                                        let w = wpair.1
+                                                        if v_idx < per_vert_weights.len() && std.f32.is_finite(w) && w > 0.0f32 {
+                                                            per_vert_weights[v_idx].push((joint_id, w))
+                                                        }
+                                                        wi2 = wi2 + 1u64
+                                                    }
+                                                }
+                                                vgi = vgi + 1u64
+                                            }
+                                            let max_influences: u64 = 0u64
+                                            let idx_w: u64 = 0u64
+                                            while idx_w < per_vert_weights.len() {
+                                                let list = per_vert_weights[idx_w].clone()
+                                                let llen = list.len()
+                                                let a: u64 = 1u64
+                                                while a < llen {
+                                                    let keyw = list[a]
+                                                    let kw = keyw.1
+                                                    let b: u64 = a
+                                                    while b > 0u64 {
+                                                        if list[b - 1u64].1 < kw {
+                                                            let prev = list[b - 1u64]
+                                                            std.mem.replace(mut list[b], move prev)
+                                                            b = b - 1u64
+                                                        } else {
+                                                            break
+                                                        }
+                                                    }
+                                                    std.mem.replace(mut list[b], move keyw)
+                                                    a = a + 1u64
+                                                }
+                                                let sum: f32 = 0.0f32
+                                                let k: u64 = 0u64
+                                                while k < llen {
+                                                    sum = sum + list[k].1
+                                                    k = k + 1u64
+                                                }
+                                                if sum > 0.0f32 {
+                                                    let k2: u64 = 0u64
+                                                    while k2 < llen {
+                                                        let w2 = list[k2].1 / sum
+                                                        let jid = list[k2].0
+                                                        let nw = (jid, w2)
+                                                        std.mem.replace(mut list[k2], move nw)
+                                                        k2 = k2 + 1u64
+                                                    }
+                                                }
+                                                if llen > max_influences {
+                                                    max_influences = llen
+                                                }
+                                                std.mem.replace(mut per_vert_weights[idx_w], move list)
+                                                idx_w = idx_w + 1u64
+                                            }
+                                            let num_sets = (std.u64.saturating_add(max_influences, 3u64)) / 4u64
+                                            let num_sets_eff = 1u64
+                                            if num_sets > 1u64 {
+                                                num_sets_eff = num_sets
+                                            }
+                                            let p_idx1: u64 = 0u64
+                                            while p_idx1 < prim_count {
+                                                if vmaps[p_idx1] is .Some(vmap) {
+                                                    let rest_pos_flat: Vec<f32> = Vec.with_capacity<f32>(vmap.len() * 3u64)
+                                                    let qi0: u64 = 0u64
+                                                    while qi0 < vmap.len() {
+                                                        let av = vmap[qi0]
+                                                        let p = authored_world_gltf[av]
+                                                        rest_pos_flat.push(p[0])
+                                                        rest_pos_flat.push(p[1])
+                                                        rest_pos_flat.push(p[2])
+                                                        qi0 = qi0 + 1u64
+                                                    }
+                                                    let new_pos_acc = append_accessor_f32(mut root, mut bin, rest_pos_flat.view_of(), "VEC3", 3u64, true, .Some(34962u32))
+                                                    let prim = prims_vec[p_idx1].clone()
+                                                    prim_set_attr(mut prim, "POSITION", new_pos_acc)
+                                                    let attrs_opt2 = ba_commands.jv.get(prim, "attributes")
+                                                    let attrs2 = ba_commands.jv.obj()
+                                                    if attrs_opt2 is .Some(a2) {
+                                                        if is_object_value(a2) {
+                                                            attrs2 = a2
+                                                        }
+                                                    }
+                                                    let set_i: u64 = 0u64
+                                                    while set_i < num_sets_eff {
+                                                        let j_quads: Vec<[u16; 4]> = Vec.with_capacity<[u16; 4]>(vmap.len())
+                                                        let w_floats: Vec<f32> = Vec.with_capacity<f32>(vmap.len() * 4u64)
+                                                        let qi1: u64 = 0u64
+                                                        while qi1 < vmap.len() {
+                                                            let av = vmap[qi1]
+                                                            let list = per_vert_weights[av]
+                                                            let jq: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+                                                            let wq: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                                                            let lane: u64 = 0u64
+                                                            while lane < 4u64 {
+                                                                let li = set_i * 4u64 + lane
+                                                                if li < list.len() {
+                                                                    let pair0 = list[li]
+                                                                    jq[lane] = pair0.0
+                                                                    wq[lane] = pair0.1
+                                                                }
+                                                                lane = lane + 1u64
+                                                            }
+                                                            if set_i == 0u64 && wq[0] == 0.0f32 && wq[1] == 0.0f32 && wq[2] == 0.0f32 && wq[3] == 0.0f32 {
+                                                                wq[0] = 1.0f32
+                                                            }
+                                                            j_quads.push(jq)
+                                                            w_floats.push(wq[0])
+                                                            w_floats.push(wq[1])
+                                                            w_floats.push(wq[2])
+                                                            w_floats.push(wq[3])
+                                                            qi1 = qi1 + 1u64
+                                                        }
+                                                        let j_acc = append_accessor_u16_vec4(mut root, mut bin, j_quads.view_of())
+                                                        let w_acc = append_accessor_f32(mut root, mut bin, w_floats.view_of(), "VEC4", 4u64, false, .Some(34962u32))
+                                                        let jkey = "JOINTS_${set_i}"
+                                                        let wkey = "WEIGHTS_${set_i}"
+                                                        ba_commands.jv.set(mut attrs2, jkey, ba_commands.jv.u64_v(j_acc))
+                                                        ba_commands.jv.set(mut attrs2, wkey, ba_commands.jv.u64_v(w_acc))
+                                                        set_i = set_i + 1u64
+                                                    }
+                                                    ba_commands.jv.set(mut prim, "attributes", move attrs2)
+                                                    std.mem.replace(mut prims_vec[p_idx1], move prim)
+                                                    node_mesh_modified = true
+                                                }
+                                                p_idx1 = p_idx1 + 1u64
+                                            }
+                                            let node_mod = nodes_vec[node_idx].clone()
+                                            ba_commands.jv.set(mut node_mod, "skin", ba_commands.jv.u64_v(skin_idx))
+                                            std.mem.replace(mut nodes_vec[node_idx], move node_mod)
+                                            nodes_changed = true
+                                            out.modified = true
+                                        }
+                                    }
+                                }
+                                let sk_opt: Option<(Vec<[f32; 3]>, Vec<(str, Vec<[f32; 3]>, f32)>)> = if apply_modifiers { .None } else { load_shape_keys_by_index(e, mesh_data_idx) }
+                                if sk_opt is .Some(shape_pair) {
+                                    let basis_pts = shape_pair.0
+                                    let keys = shape_pair.1
+                                    if basis_pts.len() == authored_positions.len() {
+                                        let weights: Vec<f32> = Vec.with_capacity<f32>(keys.len())
+                                        let names: Vec<str> = Vec.with_capacity<str>(keys.len())
+                                        let ki0: u64 = 0u64
+                                        while ki0 < keys.len() {
+                                            names.push(keys[ki0].0.clone())
+                                            weights.push(keys[ki0].2)
+                                            ki0 = ki0 + 1u64
+                                        }
+                                        let basis_world_gltf: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(basis_pts.len())
+                                        let pi0: u64 = 0u64
+                                        while pi0 < basis_pts.len() {
+                                            let p = basis_pts[pi0]
+                                            let wv = ba_commands.math.Mat4.transform_point(obj_world_gltf, ba_commands.math.Vec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64()))
+                                            let arr = ba_commands.math.Vec3.to_arr(wv)
+                                            basis_world_gltf.push([arr[0].to_f32(), arr[1].to_f32(), arr[2].to_f32()])
+                                            pi0 = pi0 + 1u64
+                                        }
+                                        let p_idx2: u64 = 0u64
+                                        while p_idx2 < prim_count {
+                                            if vmaps[p_idx2] is .Some(vmap2) {
+                                                let basis_flat: Vec<f32> = Vec.with_capacity<f32>(vmap2.len() * 3u64)
+                                                let qi2: u64 = 0u64
+                                                while qi2 < vmap2.len() {
+                                                    let av = vmap2[qi2]
+                                                    let bp = basis_world_gltf[av]
+                                                    basis_flat.push(bp[0])
+                                                    basis_flat.push(bp[1])
+                                                    basis_flat.push(bp[2])
+                                                    qi2 = qi2 + 1u64
+                                                }
+                                                let new_pos_acc = append_accessor_f32(mut root, mut bin, basis_flat.view_of(), "VEC3", 3u64, true, .Some(34962u32))
+                                                let targets_vec: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(keys.len())
+                                                let ki1: u64 = 0u64
+                                                while ki1 < keys.len() {
+                                                    let kpts = keys[ki1].1
+                                                    let deltas: Vec<f32> = Vec.with_capacity<f32>(vmap2.len() * 3u64)
+                                                    let qi3: u64 = 0u64
+                                                    while qi3 < vmap2.len() {
+                                                        let av = vmap2[qi3]
+                                                        let b = basis_pts[av]
+                                                        let k: [f32; 3] = b
+                                                        if av < kpts.len() {
+                                                            k = kpts[av]
+                                                        }
+                                                        let dx = (k[0] - b[0]).to_f64()
+                                                        let dy = (k[1] - b[1]).to_f64()
+                                                        let dz = (k[2] - b[2]).to_f64()
+                                                        let dv = ba_commands.math.Vec3.new(dx, dy, dz)
+                                                        let gv = ba_commands.math.Mat4.transform_vec(obj_world_gltf, dv)
+                                                        let ga = ba_commands.math.Vec3.to_arr(gv)
+                                                        deltas.push(ga[0].to_f32())
+                                                        deltas.push(ga[1].to_f32())
+                                                        deltas.push(ga[2].to_f32())
+                                                        qi3 = qi3 + 1u64
+                                                    }
+                                                    let d_acc = append_accessor_f32(mut root, mut bin, deltas.view_of(), "VEC3", 3u64, true, .Some(34962u32))
+                                                    let tgt = ba_commands.jv.obj()
+                                                    ba_commands.jv.set(mut tgt, "POSITION", ba_commands.jv.u64_v(d_acc))
+                                                    targets_vec.push(move tgt)
+                                                    ki1 = ki1 + 1u64
+                                                }
+                                                let prim2 = prims_vec[p_idx2].clone()
+                                                prim_set_attr(mut prim2, "POSITION", new_pos_acc)
+                                                ba_commands.jv.set(mut prim2, "targets", ba_commands.jv.list_v(move targets_vec))
+                                                std.mem.replace(mut prims_vec[p_idx2], move prim2)
+                                                node_mesh_modified = true
+                                            }
+                                            p_idx2 = p_idx2 + 1u64
+                                        }
+                                        ba_commands.jv.set(mut mesh_obj, "weights", ba_commands.jv.f32_list_v(weights.view_of()))
+                                        let extras_opt = ba_commands.jv.get(mesh_obj, "extras")
+                                        let extras = ba_commands.jv.obj()
+                                        if extras_opt is .Some(ev) {
+                                            if is_object_value(ev) {
+                                                extras = ev
+                                            }
+                                        }
+                                        ba_commands.jv.set(mut extras, "targetNames", ba_commands.jv.str_list_v(names.view_of()))
+                                        ba_commands.jv.set(mut mesh_obj, "extras", move extras)
+                                        out.morphs.push(ExportedMorph {
+                                            mesh_data: handle_of(mesh_data.id, ba_commands.dom.Kind.Mesh),
+                                            gltf_node: node_idx,
+                                            target_names: names,
+                                        })
+                                        node_mesh_modified = true
+                                        out.modified = true
+                                    }
+                                }
+                                let variants_opt = mesh_data.idprops.get_cloned("gltf2_variants")
+                                if variants_opt is .Some(vval) {
+                                    let entries = entries_sorted_by_key(vval)
+                                    if entries.len() > 0u64 {
+                                        let prim_mappings: Vec<std.BTreeMap<u64, Vec<u64>>> = Vec.with_capacity<std.BTreeMap<u64, Vec<u64>>>(prim_count)
+                                        let pi1: u64 = 0u64
+                                        while pi1 < prim_count {
+                                            prim_mappings.push(std.BTreeMap.new<u64, Vec<u64>>())
+                                            pi1 = pi1 + 1u64
+                                        }
+                                        let any_mapping = false
+                                        let ei: u64 = 0u64
+                                        while ei < entries.len() {
+                                            let vname = entries[ei].0.clone()
+                                            let vi_opt = find_str_index(variant_names.view_of(), vname)
+                                            let vi: u64 = 0u64
+                                            if vi_opt is .Some(idxv) {
+                                                vi = idxv
+                                            } else {
+                                                variant_names.push(vname.clone())
+                                                vi = variant_names.len() - 1u64
+                                            }
+                                            let arr_items = ba_commands.jv.items(entries[ei].1)
+                                            let slot_idx: u64 = 0u64
+                                            while slot_idx < arr_items.len() {
+                                                if slot_idx >= prim_count {
+                                                    break
+                                                }
+                                                let mname_opt = value_as_str(arr_items[slot_idx])
+                                                if mname_opt is .Some(mname) {
+                                                    let mat_opt = mat_index_by_name.get_cloned(mname)
+                                                    if mat_opt is .Some(mat_idx) {
+                                                        let m = prim_mappings[slot_idx].clone()
+                                                        let existing_v = m.get_cloned(mat_idx)
+                                                        if existing_v is .Some(vlist0) {
+                                                            let vlist = vlist0
+                                                            vlist.push(vi)
+                                                            m.insert(move mat_idx, move vlist)
+                                                        } else {
+                                                            let vlist = Vec.new<u64>()
+                                                            vlist.push(vi)
+                                                            m.insert(move mat_idx, move vlist)
+                                                        }
+                                                        std.mem.replace(mut prim_mappings[slot_idx], move m)
+                                                        any_mapping = true
+                                                    }
+                                                }
+                                                slot_idx = slot_idx + 1u64
+                                            }
+                                            ei = ei + 1u64
+                                        }
+                                        if any_mapping {
+                                            let p_idx3: u64 = 0u64
+                                            while p_idx3 < prim_count {
+                                                let ent_map = prim_mappings[p_idx3].clone()
+                                                if ent_map.len() > 0u64 {
+                                                    let ent = ent_map.entries_cloned()
+                                                    let mappings_vec: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(ent.len())
+                                                    let mi2: u64 = 0u64
+                                                    while mi2 < ent.len() {
+                                                        let mat_idx2 = ent[mi2].0
+                                                        let variants = ent[mi2].1
+                                                        let varr = ba_commands.jv.arr()
+                                                        let vi2: u64 = 0u64
+                                                        while vi2 < variants.len() {
+                                                            ba_commands.jv.push(mut varr, ba_commands.jv.u64_v(variants[vi2]))
+                                                            vi2 = vi2 + 1u64
+                                                        }
+                                                        let mobj = ba_commands.jv.obj()
+                                                        ba_commands.jv.set(mut mobj, "material", ba_commands.jv.u64_v(mat_idx2))
+                                                        ba_commands.jv.set(mut mobj, "variants", move varr)
+                                                        mappings_vec.push(move mobj)
+                                                        mi2 = mi2 + 1u64
+                                                    }
+                                                    let prim3 = prims_vec[p_idx3].clone()
+                                                    let ext_opt = ba_commands.jv.get(prim3, "extensions")
+                                                    let ext = ba_commands.jv.obj()
+                                                    if ext_opt is .Some(eval) {
+                                                        if is_object_value(eval) {
+                                                            ext = eval
+                                                        }
+                                                    }
+                                                    let khr = ba_commands.jv.obj()
+                                                    ba_commands.jv.set(mut khr, "mappings", ba_commands.jv.list_v(move mappings_vec))
+                                                    ba_commands.jv.set(mut ext, "KHR_materials_variants", move khr)
+                                                    ba_commands.jv.set(mut prim3, "extensions", move ext)
+                                                    std.mem.replace(mut prims_vec[p_idx3], move prim3)
+                                                }
+                                                p_idx3 = p_idx3 + 1u64
+                                            }
+                                            node_mesh_modified = true
+                                            out.modified = true
+                                        }
+                                    }
+                                }
+                                if node_mesh_modified {
+                                    ba_commands.jv.set(mut mesh_obj, "primitives", ba_commands.jv.list_v(move prims_vec))
+                                    std.mem.replace(mut meshes_vec[mesh_idx], move mesh_obj)
+                                    meshes_changed = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        node_idx = node_idx + 1u64
+    }
+    if nodes_changed {
+        ba_commands.jv.set(mut root, "nodes", ba_commands.jv.list_v(move nodes_vec))
+    }
+    if meshes_changed {
+        ba_commands.jv.set(mut root, "meshes", ba_commands.jv.list_v(move meshes_vec))
+    }
+    if variant_names.len() > 0u64 {
+        let variants_json: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(variant_names.len())
+        let vi3: u64 = 0u64
+        while vi3 < variant_names.len() {
+            let vo = ba_commands.jv.obj()
+            ba_commands.jv.set(mut vo, "name", ba_commands.jv.str_v(variant_names[vi3]))
+            variants_json.push(move vo)
+            vi3 = vi3 + 1u64
+        }
+        let ext_opt2 = ba_commands.jv.get(root, "extensions")
+        let ext2 = ba_commands.jv.obj()
+        if ext_opt2 is .Some(ev2) {
+            if is_object_value(ev2) {
+                ext2 = ev2
+            }
+        }
+        let khr2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut khr2, "variants", ba_commands.jv.list_v(move variants_json))
+        ba_commands.jv.set(mut ext2, "KHR_materials_variants", move khr2)
+        ba_commands.jv.set(mut root, "extensions", move ext2)
+        add_extension_used(mut root, "KHR_materials_variants")
+    }
+    if out.modified {
+        let rem2 = bin.len() % 4u64
+        if rem2 != 0u64 {
+            let pad2 = 4u64 - rem2
+            let p2: u64 = 0u64
+            while p2 < pad2 {
+                bin.push(0u8)
+                p2 = p2 + 1u64
+            }
+        }
+        let buf_opt = ba_commands.jv.get(root, "buffers")
+        let buffers_vec: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        if buf_opt is .Some(bv) {
+            if is_list_value(bv) {
+                buffers_vec = ba_commands.jv.items(bv)
+            }
+        }
+        if buffers_vec.len() == 0u64 {
+            buffers_vec.push(ba_commands.jv.obj())
+        }
+        let buf0 = buffers_vec[0].clone()
+        ba_commands.jv.set(mut buf0, "byteLength", ba_commands.jv.u64_v(bin.len()))
+        std.mem.replace(mut buffers_vec[0], move buf0)
+        ba_commands.jv.set(mut root, "buffers", ba_commands.jv.list_v(move buffers_vec))
+    }
+    .Ok(out)
+}

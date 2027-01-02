@@ -1,0 +1,2969 @@
+namespace ba_core.dom.eval
+
+//! Use the production blend bridge for evaluated transforms, rigs, constraints,
+//! shape keys, polygon modifiers, geometry nodes and material graphs. The
+//! sidecar owns the parsed document; the store receives the same evaluation.
+
+priv const ev_BSG_LOWER_SLOT: u32 = 16u32
+priv const ev_IDP_INT: i64 = 1i64
+priv const ev_IDP_FLOAT: i64 = 2i64
+priv const ev_IDP_ARRAY: i64 = 5i64
+priv const ev_IDP_GROUP: i64 = 6i64
+priv const ev_IDP_DOUBLE: i64 = 8i64
+priv const ev_IDP_IDPARRAY: i64 = 9i64
+priv const ev_IDP_BOOLEAN: i64 = 10i64
+
+priv fn ev_ensure(cond: bool, msg: str) -> Result<(), ba_core.dom.ShimError> {
+    if cond {
+        return .Ok(())
+    }
+    return .Err(ba_core.dom.ShimError.internal(msg))
+}
+
+priv fn ev_bump_lower_calls() needs { ba_core.CoreOs } {
+    let _ = ba_core.CoreOs.slot_fetch_add(ev_BSG_LOWER_SLOT, 1u64)
+}
+
+/// Number of .blend -> BSG1 lowerings performed.
+pub fn bsg_lower_calls() -> u64 needs { ba_core.CoreOs } {
+    return ba_core.CoreOs.slot_load(ev_BSG_LOWER_SLOT)
+}
+
+priv fn ev_dir(path: str) -> str {
+    match ba_core.path_parent(path) {
+        .Some(p) => {
+            if p.is_empty() {
+                return "."
+            }
+            return p
+        }
+        .None => return ".",
+    }
+}
+
+priv fn ev_u32_le_bytes(v: u32) -> [u8; 4] {
+    let out: [u8; 4] = [0u8; 4]
+    out[0u64] = (v & 255u32).to_u8()
+    out[1u64] = ((v >> 8u32) & 255u32).to_u8()
+    out[2u64] = ((v >> 16u32) & 255u32).to_u8()
+    out[3u64] = ((v >> 24u32) & 255u32).to_u8()
+    return out
+}
+
+priv fn ev_u64_le_bytes(v: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift: u64 = i * 8u64
+        out[i] = ((v >> shift) & 255u64).to_u8()
+        i += 1u64
+    }
+    return out
+}
+
+priv fn ev_float_bytes(value: f32, endian: ba_blend.Endian) -> [u8; 4] {
+    let le = ev_u32_le_bytes(std.f32.to_bits(value))
+    match endian {
+        .Little => return le,
+        .Big => return [le[3u64], le[2u64], le[1u64], le[0u64]],
+    }
+}
+
+priv fn ev_int_bytes(value: i32, width: u64, endian: ba_blend.Endian) -> Option<Vec<u8>> {
+    if width == 1u64 {
+        let out = Vec.new<u8>()
+        out.push(value.to_u8())
+        return .Some(out)
+    }
+    if width == 2u64 {
+        let bits = value.to_i16().to_u16()
+        let le: [u8; 2] = [(bits & 255u16).to_u8(), ((bits >> 8u16) & 255u16).to_u8()]
+        let out = Vec.new<u8>()
+        match endian {
+            .Little => {
+                out.push(le[0u64])
+                out.push(le[1u64])
+            }
+            .Big => {
+                out.push(le[1u64])
+                out.push(le[0u64])
+            }
+        }
+        return .Some(out)
+    }
+    if width == 4u64 {
+        let le = ev_u32_le_bytes(value.to_u32())
+        let out = Vec.new<u8>()
+        match endian {
+            .Little => {
+                out.push(le[0u64])
+                out.push(le[1u64])
+                out.push(le[2u64])
+                out.push(le[3u64])
+            }
+            .Big => {
+                out.push(le[3u64])
+                out.push(le[2u64])
+                out.push(le[1u64])
+                out.push(le[0u64])
+            }
+        }
+        return .Some(out)
+    }
+    return .None
+}
+
+priv fn ev_double_bytes(value: f32, endian: ba_blend.Endian) -> [u8; 8] {
+    let le = ev_u64_le_bytes(std.f64.to_bits(value.to_f64()))
+    match endian {
+        .Little => return le,
+        .Big => return [le[7u64], le[6u64], le[5u64], le[4u64], le[3u64], le[2u64], le[1u64], le[0u64]],
+    }
+}
+
+priv fn ev_cache_denoise(cache: Option<ba_core.blend_bridge.EvalCache>) -> Option<bool> {
+    if cache is .Some(c) {
+        return c.denoise_use_gpu_override
+    }
+    return Option<bool>.None
+}
+
+/// The bridge accepts paths. Relative assets resolve against the document
+/// directory, as authored; the stream is parsed in memory without a
+/// temporary file.
+pub fn lower(bytes: [u8], path: str) -> Result<(ba_core.blend_bridge.BlendSidecar, ba_scene_graph.Snapshot), ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let no_cache: Option<ba_core.blend_bridge.EvalCache> = .None
+    return lower_in_memory(bytes, path, Option<[u8; 16]>.None, Option<[u8; 16]>.None, mut no_cache)
+}
+
+priv fn ev_load_cached(
+    move blend_owned: ba_blend.BlendOwned,
+    dir: str,
+    ns_in: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+    mut cache: Option<ba_core.blend_bridge.EvalCache>,
+    authored_rev: Option<u64>,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<(ba_core.blend_bridge.BlendSidecar, ba_scene_graph.Snapshot), ba_core.dom.ShimError>
+needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let blend = ba_blend.BlendOwned.as_view(blend_owned)
+    let ids = ba_core.blend_bridge.derive_identity(blend, ns_in, document_id)
+    let ns = ids.0
+    let doc_id = ids.1
+    let lowered = match ba_core.blend_bridge.lower_cached_snapshot_with_denoise(blend, doc_id, ns, dir, mut cache, authored_rev, denoise_use_gpu_override) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_core(e)),
+    }
+    let snapshot = lowered.0
+    let warnings = lowered.1
+    let polygons = lowered.2
+    let sidecar = ba_core.blend_bridge.BlendSidecar {
+        blend_owned: blend_owned,
+        ns: ns,
+        document_id: doc_id,
+        dir: dir.clone(),
+        original: snapshot.clone(),
+        warnings: warnings,
+        polygons: polygons,
+    }
+    return .Ok((sidecar, snapshot))
+}
+
+pub fn lower_in_memory(
+    bytes: [u8],
+    path: str,
+    ns_in: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+    mut cache: Option<ba_core.blend_bridge.EvalCache>,
+) -> Result<(ba_core.blend_bridge.BlendSidecar, ba_scene_graph.Snapshot), ba_core.dom.ShimError>
+needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let denoise_use_gpu_override = ev_cache_denoise(cache)
+    return lower_in_memory_with_denoise(bytes, path, ns_in, document_id, mut cache, denoise_use_gpu_override)
+}
+
+pub fn lower_in_memory_with_denoise(
+    bytes: [u8],
+    path: str,
+    ns_in: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+    mut cache: Option<ba_core.blend_bridge.EvalCache>,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<(ba_core.blend_bridge.BlendSidecar, ba_scene_graph.Snapshot), ba_core.dom.ShimError>
+needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    ev_bump_lower_calls()
+    let dir = ev_dir(path)
+    let blend_owned = match ba_blend.BlendOwned.parse_with_limit(bytes, std.u64.MAX) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_blend(e)),
+    }
+    return ev_load_cached(move blend_owned, dir, ns_in, document_id, mut cache, Option<u64>.None, denoise_use_gpu_override)
+}
+
+pub fn lower_blend_rev(
+    move blend: ba_blend.BlendOwned,
+    path: str,
+    ns_in: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+    mut cache: Option<ba_core.blend_bridge.EvalCache>,
+    authored_rev: Option<u64>,
+) -> Result<(ba_core.blend_bridge.BlendSidecar, ba_scene_graph.Snapshot), ba_core.dom.ShimError>
+needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let denoise_use_gpu_override = ev_cache_denoise(cache)
+    return lower_blend_rev_with_denoise(move blend, path, ns_in, document_id, mut cache, authored_rev, denoise_use_gpu_override)
+}
+
+pub fn lower_blend_rev_with_denoise(
+    move blend: ba_blend.BlendOwned,
+    path: str,
+    ns_in: Option<[u8; 16]>,
+    document_id: Option<[u8; 16]>,
+    mut cache: Option<ba_core.blend_bridge.EvalCache>,
+    authored_rev: Option<u64>,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<(ba_core.blend_bridge.BlendSidecar, ba_scene_graph.Snapshot), ba_core.dom.ShimError>
+needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    ev_bump_lower_calls()
+    let dir = ev_dir(path)
+    return ev_load_cached(move blend, dir, ns_in, document_id, mut cache, authored_rev, denoise_use_gpu_override)
+}
+
+pub fn lower_existing_sidecar_rev(
+    sidecar: ba_core.blend_bridge.BlendSidecar,
+    path: str,
+    mut cache: Option<ba_core.blend_bridge.EvalCache>,
+    authored_rev: Option<u64>,
+) -> Result<(ba_core.blend_bridge.BlendSidecar, ba_scene_graph.Snapshot), ba_core.dom.ShimError>
+needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let denoise_use_gpu_override = ev_cache_denoise(cache)
+    return lower_existing_sidecar_rev_with_denoise(sidecar, path, mut cache, authored_rev, denoise_use_gpu_override)
+}
+
+pub fn lower_existing_sidecar_rev_with_denoise(
+    sidecar: ba_core.blend_bridge.BlendSidecar,
+    path: str,
+    mut cache: Option<ba_core.blend_bridge.EvalCache>,
+    authored_rev: Option<u64>,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<(ba_core.blend_bridge.BlendSidecar, ba_scene_graph.Snapshot), ba_core.dom.ShimError>
+needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    ev_bump_lower_calls()
+    let dir = ev_dir(path)
+    let ns = sidecar.ns()
+    let doc_id = sidecar.document_id()
+    let blend = sidecar.blend()
+    let lowered = match ba_core.blend_bridge.lower_cached_snapshot_with_denoise(blend, doc_id, ns, dir, mut cache, authored_rev, denoise_use_gpu_override) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_core(e)),
+    }
+    let snapshot = lowered.0
+    let warnings = lowered.1
+    let polygons = lowered.2
+    let updated = sidecar
+        .with_original_and_polygons(snapshot, warnings, polygons)
+        .with_dir(dir)
+    return .Ok((updated, snapshot))
+}
+
+priv fn ev_snapshot_name(snapshot: ba_scene_graph.Snapshot, name: [u8; 32]) -> str {
+    match snapshot.bytes(name) {
+        .Some(bytes) => {
+            match ba_core.scene.decode_string(bytes.view_of(), "entity name") {
+                .Ok(text) => return text,
+                .Err(_err) => return "",
+            }
+        }
+        .None => return "",
+    }
+}
+
+/// One evaluated object geometry read from an immutable BSG1 snapshot.
+pub struct EvaluatedMesh {
+    pub entity: [u8; 16]
+    pub name: str
+    pub geometry: [u8; 16]
+    pub visibility: u32
+    pub flags: u32
+    pub transform: [f32; 12]
+    pub positions: Vec<[f32; 3]>
+    pub triangles: Vec<[u32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub corner_normals: bool
+    pub uvs: Vec<[f32; 2]>
+    pub tri_material: Vec<u32>
+    pub tri_flags: Vec<u8>
+    pub slots: Vec<[u8; 16]>
+}
+
+/// Triangle mesh passed to an external GPU stack evaluator.
+pub struct GpuMesh {
+    pub positions: Vec<[f32; 3]>
+    pub faces: Vec<Vec<u32>>
+    pub edges: Vec<[u32; 2]>
+}
+
+/// Output of an external GPU stack evaluator.
+pub struct GpuMeshOutput {
+    pub positions: Vec<[f32; 3]>
+    pub normals: Vec<[f32; 3]>
+    pub faces: Vec<Vec<u32>>
+    pub adapter: str
+}
+
+pub struct StackHook {
+    pub call: fn(GpuMesh, i32) -> Result<GpuMeshOutput, ba_core.dom.ShimError>
+}
+
+pub struct GpuStackEvaluator {
+    pub evaluate_fn: fn(GpuMesh, i32) -> Result<GpuMeshOutput, ba_core.dom.ShimError>
+}
+
+pub fn GpuStackEvaluator.new(evaluate_fn: fn(GpuMesh, i32) -> Result<GpuMeshOutput, ba_core.dom.ShimError>) -> GpuStackEvaluator {
+    return GpuStackEvaluator { evaluate_fn: evaluate_fn }
+}
+
+pub fn GpuStackEvaluator.evaluate(move e: GpuStackEvaluator, move mesh: GpuMesh, frame: i32) -> Result<GpuMeshOutput, ba_core.dom.ShimError> {
+    let run = e.evaluate_fn
+    match run(mesh, frame) {
+        .Ok(v) => return .Ok(GpuMeshOutput {
+            positions: v.positions.clone(),
+            normals: v.normals.clone(),
+            faces: v.faces.clone(),
+            adapter: v.adapter.clone(),
+        }),
+        .Err(e) => {
+            let code = e.code
+            let kind = e.kind.clone()
+            let message = e.message.clone()
+            return .Err(ba_core.dom.ShimError.new(code, kind, message))
+        }
+    }
+}
+
+priv fn ev_pointcloud_mesh(record: ba_scene_graph.Entity, points_le: [u8], material: [u8; 16], name: str) -> Option<EvaluatedMesh> {
+    let rows = points_le.len() / 16u64
+    let active = 0u64
+    let i: u64 = 0u64
+    while i < rows {
+        let radius = ba_core.load_f32_le(points_le, i * 16u64 + 12u64)
+        if radius > 0.0f32 {
+            active += 1u64
+        }
+        i += 1u64
+    }
+    let cap_pos = match ba_core.checked_mul_u64(active, 6u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let cap_tri = match ba_core.checked_mul_u64(active, 8u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(cap_pos)
+    let triangles = Vec.with_capacity<[u32; 3]>(cap_tri)
+    let ri: u64 = 0u64
+    while ri < rows {
+        let base_off = ri * 16u64
+        let x = ba_core.load_f32_le(points_le, base_off)
+        let y = ba_core.load_f32_le(points_le, base_off + 4u64)
+        let z = ba_core.load_f32_le(points_le, base_off + 8u64)
+        let radius = ba_core.load_f32_le(points_le, base_off + 12u64)
+        if radius > 0.0f32 {
+            if positions.len() > 4294967295u64 {
+                return .None
+            }
+            let base = positions.len().to_u32()
+            positions.push([x + radius, y, z])
+            positions.push([x - radius, y, z])
+            positions.push([x, y + radius, z])
+            positions.push([x, y - radius, z])
+            positions.push([x, y, z + radius])
+            positions.push([x, y, z - radius])
+            let conn: [[u32; 3]; 8] = [
+                [0u32, 2u32, 4u32],
+                [2u32, 1u32, 4u32],
+                [1u32, 3u32, 4u32],
+                [3u32, 0u32, 4u32],
+                [2u32, 0u32, 5u32],
+                [1u32, 2u32, 5u32],
+                [3u32, 1u32, 5u32],
+                [0u32, 3u32, 5u32],
+            ]
+            let ci: u64 = 0u64
+            while ci < 8u64 {
+                let a = ba_core.checked_add_u32(base, conn[ci][0u64])
+                let b = ba_core.checked_add_u32(base, conn[ci][1u64])
+                let c = ba_core.checked_add_u32(base, conn[ci][2u64])
+                if a is .Some(va) {
+                    if b is .Some(vb) {
+                        if c is .Some(vc) {
+                            triangles.push([va, vb, vc])
+                        } else { return .None }
+                    } else { return .None }
+                } else { return .None }
+                ci += 1u64
+            }
+        }
+        ri += 1u64
+    }
+    if positions.is_empty() {
+        return .None
+    }
+    let normals = Vec.filled<[f32; 3]>(positions.len(), [0.0f32, 0.0f32, 0.0f32])
+    let ti: u64 = 0u64
+    while ti < triangles.len() {
+        let tri = triangles[ti]
+        let a = positions[tri[0u64].to_u64()]
+        let b = positions[tri[1u64].to_u64()]
+        let c = positions[tri[2u64].to_u64()]
+        let ab0 = b[0u64] - a[0u64]
+        let ab1 = b[1u64] - a[1u64]
+        let ab2 = b[2u64] - a[2u64]
+        let ac0 = c[0u64] - a[0u64]
+        let ac1 = c[1u64] - a[1u64]
+        let ac2 = c[2u64] - a[2u64]
+        let n0 = ab1 * ac2 - ab2 * ac1
+        let n1 = ab2 * ac0 - ab0 * ac2
+        let n2 = ab0 * ac1 - ab1 * ac0
+        if std.f32.is_finite(n0) && std.f32.is_finite(n1) && std.f32.is_finite(n2) {
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let idx = tri[k].to_u64()
+                let cur = normals[idx]
+                normals[idx] = [cur[0u64] + n0, cur[1u64] + n1, cur[2u64] + n2]
+                k += 1u64
+            }
+        }
+        ti += 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < normals.len() {
+        let n = normals[ni]
+        let length = std.f32.sqrt(n[0u64] * n[0u64] + n[1u64] * n[1u64] + n[2u64] * n[2u64])
+        if std.f32.is_finite(length) && length > 1.0e-20f32 {
+            normals[ni] = [n[0u64] / length, n[1u64] / length, n[2u64] / length]
+        } else {
+            normals[ni] = [0.0f32, 0.0f32, 1.0f32]
+        }
+        ni += 1u64
+    }
+    let tri_count = triangles.len()
+    let tri_material = Vec.filled<u32>(tri_count, 0u32)
+    let tri_flags = Vec.filled<u8>(tri_count, 0u8)
+    let slots = Vec.new<[u8; 16]>()
+    slots.push(material)
+    return .Some(EvaluatedMesh {
+        entity: record.id,
+        name: name.clone(),
+        geometry: record.geometry,
+        visibility: record.visibility,
+        flags: record.flags,
+        transform: record.transform,
+        positions: positions,
+        triangles: triangles,
+        normals: normals,
+        corner_normals: false,
+        uvs: Vec.new<[f32; 2]>(),
+        tri_material: tri_material,
+        tri_flags: tri_flags,
+        slots: slots,
+    })
+}
+
+priv fn ev_pointcloud_evaluated_mesh(snapshot: ba_scene_graph.Snapshot, record: ba_scene_graph.Entity) -> Option<EvaluatedMesh> {
+    let root = snapshot.root_record()
+    let ids = ba_core.scene.ids(snapshot, root.assets)
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        if snapshot.asset(id) is .Some(data) {
+            match ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(data.view_of()) {
+                .Some(cloud) => {
+                    if cloud.entity == record.id {
+                        let name = ev_snapshot_name(snapshot, record.name)
+                        return ev_pointcloud_mesh(record, cloud.points_le, cloud.material, name)
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn ev_view_vectors(rows: [[u8; 12]]) -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(rows.len())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let row = rows[i]
+        out.push([
+            ba_core.load_f32_le(row, 0u64),
+            ba_core.load_f32_le(row, 4u64),
+            ba_core.load_f32_le(row, 8u64),
+        ])
+        i += 1u64
+    }
+    return out
+}
+
+priv fn ev_view_triangles(rows: [[u8; 12]]) -> Vec<[u32; 3]> {
+    let out = Vec.with_capacity<[u32; 3]>(rows.len())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let row = rows[i]
+        out.push([
+            ba_core.load_u32_le(row, 0u64),
+            ba_core.load_u32_le(row, 4u64),
+            ba_core.load_u32_le(row, 8u64),
+        ])
+        i += 1u64
+    }
+    return out
+}
+
+priv fn ev_view_uvs(rows: [[u8; 8]]) -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(rows.len())
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let row = rows[i]
+        out.push([
+            ba_core.load_f32_le(row, 0u64),
+            ba_core.load_f32_le(row, 4u64),
+        ])
+        i += 1u64
+    }
+    return out
+}
+
+priv fn ev_evaluated_mesh_inner(snapshot: ba_scene_graph.Snapshot, entity: [u8; 16]) -> Result<EvaluatedMesh, ba_core.Error> {
+    let record = match snapshot.entity(entity) {
+        .Some(v) => v,
+        .None => return ba_core.bail("missing evaluated entity"),
+    }
+    if ba_scene_graph.id_is_zero(record.geometry) {
+        match ev_pointcloud_evaluated_mesh(snapshot, record) {
+            .Some(mesh) => return .Ok(mesh),
+            .None => {}
+        }
+    }
+    ba_core.ensure(!ba_scene_graph.id_is_zero(record.geometry), "entity has no evaluated mesh geometry")?
+    let vw = match snapshot.mesh_view(record.geometry) {
+        .Some(v) => v,
+        .None => return ba_core.bail("missing evaluated mesh"),
+    }
+    let positions = ev_view_vectors(vw.positions)
+    let triangles = ev_view_triangles(vw.indices)
+    let normals = match vw.normals {
+        .Some(rows) => ev_view_vectors(rows),
+        .None => Vec.new<[f32; 3]>(),
+    }
+    let uvs = match vw.uv {
+        .Some(rows) => ev_view_uvs(rows),
+        .None => Vec.new<[f32; 2]>(),
+    }
+    let tri_material = Vec.with_capacity<u32>(vw.tri_material.len())
+    let tmi: u64 = 0u64
+    while tmi < vw.tri_material.len() {
+        tri_material.push(ba_core.load_u32_le(vw.tri_material[tmi], 0u64))
+        tmi += 1u64
+    }
+    return .Ok(EvaluatedMesh {
+        entity: record.id,
+        name: ev_snapshot_name(snapshot, record.name),
+        geometry: record.geometry,
+        visibility: record.visibility,
+        flags: record.flags,
+        transform: record.transform,
+        positions: positions,
+        triangles: triangles,
+        normals: normals,
+        corner_normals: (vw.record.flags & 1u32) != 0u32,
+        uvs: uvs,
+        tri_material: tri_material,
+        tri_flags: vw.tri_flags.clone(),
+        slots: vw.slots.clone(),
+    })
+}
+
+/// Read the evaluated mesh attached to one entity.
+pub fn evaluated_mesh(snapshot: ba_scene_graph.Snapshot, entity: [u8; 16]) -> Result<EvaluatedMesh, ba_core.dom.ShimError> {
+    match ev_evaluated_mesh_inner(snapshot, entity) {
+        .Ok(mesh) => return .Ok(mesh),
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_core(e)),
+    }
+}
+
+pub fn ba_core.dom.NativeEngine.sample_world_matrices(
+    eng: ba_core.dom.NativeEngine,
+    targets: [ba_core.dom.Handle],
+    frames: [f32],
+) -> Result<Vec<Option<Vec<math.Mat4>>>, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let olds = Vec.with_capacity<u64>(targets.len())
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let handle = targets[i]
+        let value = match eng.value(handle) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if value.ty != "Object" {
+            return .Err(ba_core.dom.ShimError.invalid("expected an Object"))
+        }
+        olds.push(handle.old())
+        i += 1u64
+    }
+    let dir = ev_dir(eng.doc.path)
+    let doc = eng.document()
+    return .Ok(ba_core.blend_bridge.sample_object_world_matrices(doc, dir, olds, frames))
+}
+
+pub fn ba_core.dom.NativeEngine.evaluated_polygon_mesh(
+    eng: ba_core.dom.NativeEngine,
+    object: ba_core.dom.Handle,
+) -> Result<Option<ba_blend.Mesh>, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let inner = match ev_polygon_mesh_of(eng, object, Option<f32>.None) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match inner {
+        .Ok(mesh) => return .Ok(.Some(mesh)),
+        .Err(_err) => return .Ok(.None),
+    }
+}
+
+/// Like evaluated_polygon_mesh, evaluated at frame without mutating the engine's
+/// current frame or flushing a BSG1 snapshot.
+pub fn ba_core.dom.NativeEngine.evaluated_polygon_mesh_at(
+    eng: ba_core.dom.NativeEngine,
+    object: ba_core.dom.Handle,
+    frame: f32,
+) -> Result<Option<ba_blend.Mesh>, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let inner = match ev_polygon_mesh_of(eng, object, .Some(frame)) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match inner {
+        .Ok(mesh) => return .Ok(.Some(mesh)),
+        .Err(_err) => return .Ok(.None),
+    }
+}
+
+/// Batch-sample shape-keyed local vertex positions for a modifier-free mesh
+/// object across frames, avoiding per-frame full-scene rig evaluation.
+pub fn ba_core.dom.NativeEngine.sample_shape_key_positions(
+    eng: ba_core.dom.NativeEngine,
+    object: ba_core.dom.Handle,
+    frames: [f32],
+) -> Result<Option<Vec<Vec<[f32; 3]>>>, ba_core.dom.ShimError> needs { ba_core.CoreOs } {
+    let value = match eng.value(object) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if value.ty != "Object" || value.int("type") != 1i64 {
+        return .Err(ba_core.dom.ShimError.invalid("expected a mesh object"))
+    }
+    match ba_core.blend_bridge.sample_shape_key_positions(eng.document(), object.old(), frames) {
+        .Ok(v) => return .Ok(.Some(v)),
+        .Err(_err) => return .Ok(.None),
+    }
+}
+
+/// evaluated_polygon_mesh, or the reason why its modifiers leave none.
+pub fn ba_core.dom.NativeEngine.require_polygon_mesh(
+    eng: ba_core.dom.NativeEngine,
+    object: ba_core.dom.Handle,
+) -> Result<ba_blend.Mesh, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let inner = match ev_polygon_mesh_of(eng, object, Option<f32>.None) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match inner {
+        .Ok(mesh) => return .Ok(mesh),
+        .Err(err) => {
+            let text = ba_core.Error.format(err)
+            return .Err(ba_core.dom.ShimError.invalid(text))
+        }
+    }
+}
+
+priv fn ev_polygon_mesh_of(
+    eng: ba_core.dom.NativeEngine,
+    object: ba_core.dom.Handle,
+    frame: Option<f32>,
+) -> Result<Result<ba_blend.Mesh, ba_core.Error>, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let value = match eng.value(object) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if value.ty != "Object" || value.int("type") != 1i64 {
+        return .Err(ba_core.dom.ShimError.invalid("expected a mesh object"))
+    }
+    let dir = ev_dir(eng.doc.path)
+    return .Ok(ba_core.blend_bridge.evaluate_polygon_mesh_at(eng.document(), dir, object.old(), frame))
+}
+
+/// Read every evaluated mesh entity in stable snapshot order.
+pub fn evaluated_meshes(snapshot: ba_scene_graph.Snapshot) -> Result<Vec<EvaluatedMesh>, ba_core.dom.ShimError> {
+    let out = Vec.new<EvaluatedMesh>()
+    let ents = ba_core.scene.entities(snapshot)
+    let i: u64 = 0u64
+    while i < ents.len() {
+        let entity = ents[i]
+        if !ba_scene_graph.id_is_zero(entity.geometry) {
+            match snapshot.mesh(entity.geometry) {
+                .Some(_rec) => {
+                    match ev_evaluated_mesh_inner(snapshot, entity.id) {
+                        .Ok(mesh) => out.push(mesh),
+                        .Err(e) => return .Err(ba_core.dom.ShimError.from_core(e)),
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    return .Ok(out)
+}
+
+/// Read one evaluated mesh by object name.
+pub fn evaluated_mesh_named(snapshot: ba_scene_graph.Snapshot, name: str) -> Result<EvaluatedMesh, ba_core.dom.ShimError> {
+    let ents = ba_core.scene.entities(snapshot)
+    let found_opt: Option<[u8; 16]> = .None
+    let i: u64 = 0u64
+    while i < ents.len() {
+        let entity = ents[i]
+        if ev_snapshot_name(snapshot, entity.name) == name {
+            found_opt = .Some(entity.id)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(entity) = found_opt else {
+        let quoted = std.text.fmt_quoted(name)
+        return .Err(ba_core.dom.ShimError.missing("mesh object ${quoted}"))
+    }
+    return evaluated_mesh(snapshot, entity)
+}
+
+pub fn evaluate_mesh_stack(
+    snapshot: ba_scene_graph.Snapshot,
+    entity: [u8; 16],
+    engine: ba_core.geonodes.Engine,
+    stack: [ba_core.geonodes.Modifier],
+) -> Result<ba_scene_graph.Snapshot, ba_core.dom.ShimError> {
+    let base = snapshot.revision()
+    let store = ba_core.store.SceneStore.new(snapshot.clone())
+    let receipt = match ba_core.geonodes_bridge.evaluate_stack(mut store, base, entity, engine, stack) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_core(e)),
+    }
+    match store.pin(receipt.revision) {
+        .Some(s) => return .Ok(s),
+        .None => return .Err(ba_core.dom.ShimError.from_core(ba_core.err("missing graph revision"))),
+    }
+}
+
+pub fn evaluate_mesh_graph(
+    snapshot: ba_scene_graph.Snapshot,
+    entity: [u8; 16],
+    engine: ba_core.geonodes.Engine,
+    build: (ba_core.geonodes.Mesh) -> ba_core.geonodes.NodeGraph,
+) -> Result<ba_scene_graph.Snapshot, ba_core.dom.ShimError> {
+    let base = snapshot.revision()
+    let store = ba_core.store.SceneStore.new(snapshot.clone())
+    let receipt = match ba_core.geonodes_bridge.evaluate_graph(mut store, base, entity, engine, build) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_core(e)),
+    }
+    match store.pin(receipt.revision) {
+        .Some(s) => return .Ok(s),
+        .None => return .Err(ba_core.dom.ShimError.from_core(ba_core.err("missing graph revision"))),
+    }
+}
+
+pub fn try_evaluate_mesh_graph(
+    snapshot: ba_scene_graph.Snapshot,
+    entity: [u8; 16],
+    engine: ba_core.geonodes.Engine,
+    build: (ba_core.geonodes.Mesh) -> Result<ba_core.geonodes.NodeGraph, ba_core.Error>,
+) -> Result<ba_scene_graph.Snapshot, ba_core.dom.ShimError> {
+    let base = snapshot.revision()
+    let store = ba_core.store.SceneStore.new(snapshot.clone())
+    let receipt = match ba_core.geonodes_bridge.try_evaluate_graph(mut store, base, entity, engine, build) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_core(e)),
+    }
+    match store.pin(receipt.revision) {
+        .Some(s) => return .Ok(s),
+        .None => return .Err(ba_core.dom.ShimError.from_core(ba_core.err("missing graph revision"))),
+    }
+}
+
+pub fn GpuMesh.from_bsg(mesh: ba_scene_graph.Mesh) -> Result<GpuMesh, ba_core.dom.ShimError> {
+    match ev_ensure(mesh.positions.len() > 0u64, "evaluated mesh has no vertices for GPU stack") {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let pi: u64 = 0u64
+    while pi < mesh.positions.len() {
+        let p = mesh.positions[pi]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            return .Err(ba_core.dom.ShimError.internal("non-finite mesh position"))
+        }
+        pi += 1u64
+    }
+    let count = mesh.positions.len()
+    let edges = std.BTreeSet.new<ba_core.U32Pair>()
+    let faces = Vec.with_capacity<Vec<u32>>(mesh.indices.len())
+    let ti: u64 = 0u64
+    while ti < mesh.indices.len() {
+        let triangle = mesh.indices[ti]
+        let a = triangle[0u64]
+        let b = triangle[1u64]
+        let c = triangle[2u64]
+        if a.to_u64() >= count || b.to_u64() >= count || c.to_u64() >= count {
+            return .Err(ba_core.dom.ShimError.internal("mesh index out of range for GPU stack"))
+        }
+        if a == b || b == c || c == a {
+            return .Err(ba_core.dom.ShimError.internal("degenerate triangle for GPU stack"))
+        }
+        edges.insert(ba_core.U32Pair.ordered(a, b))
+        edges.insert(ba_core.U32Pair.ordered(b, c))
+        edges.insert(ba_core.U32Pair.ordered(c, a))
+        let face = Vec.new<u32>()
+        face.push(a)
+        face.push(b)
+        face.push(c)
+        faces.push(face)
+        ti += 1u64
+    }
+    let edge_list = edges.to_vec_cloned()
+    let out_edges = Vec.with_capacity<[u32; 2]>(edge_list.len())
+    let ei: u64 = 0u64
+    while ei < edge_list.len() {
+        let pair = edge_list[ei]
+        out_edges.push([pair.a, pair.b])
+        ei += 1u64
+    }
+    return .Ok(GpuMesh {
+        positions: mesh.positions.clone(),
+        faces: faces,
+        edges: out_edges,
+    })
+}
+
+priv fn ev_tris_eq(a: [[u32; 3]], b: [[u32; 3]]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x[0u64] != y[0u64] || x[1u64] != y[1u64] || x[2u64] != y[2u64] {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+pub fn GpuMeshOutput.to_bsg(o: GpuMeshOutput, source: ba_scene_graph.Mesh) -> Result<ba_scene_graph.Mesh, ba_core.dom.ShimError> {
+    let count = o.positions.len()
+    match ev_ensure(count > 0u64, "evaluated mesh has no vertices") {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let pi: u64 = 0u64
+    while pi < count {
+        let p = o.positions[pi]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            return .Err(ba_core.dom.ShimError.internal("non-finite evaluated mesh position"))
+        }
+        pi += 1u64
+    }
+    let indices = Vec.new<[u32; 3]>()
+    let fi: u64 = 0u64
+    while fi < o.faces.len() {
+        let face = o.faces[fi]
+        if face.len() < 3u64 {
+            return .Err(ba_core.dom.ShimError.internal("evaluated face has fewer than three vertices"))
+        }
+        let i: u64 = 0u64
+        while i < face.len() {
+            if face[i].to_u64() >= count {
+                return .Err(ba_core.dom.ShimError.internal("evaluated mesh index out of range"))
+            }
+            i += 1u64
+        }
+        let wi: u64 = 1u64
+        while wi + 1u64 < face.len() {
+            let tri: [u32; 3] = [face[0u64], face[wi], face[wi + 1u64]]
+            if tri[0u64] != tri[1u64] && tri[1u64] != tri[2u64] && tri[0u64] != tri[2u64] {
+                indices.push(tri)
+            }
+            wi += 1u64
+        }
+        fi += 1u64
+    }
+    let normals = Vec.new<[f32; 3]>()
+    let corner_normals = false
+    if o.normals.is_empty() {
+        // keep empty normals
+    } else if o.normals.len() == count {
+        let ni: u64 = 0u64
+        while ni < o.normals.len() {
+            let n = o.normals[ni]
+            if !std.f32.is_finite(n[0u64]) || !std.f32.is_finite(n[1u64]) || !std.f32.is_finite(n[2u64]) {
+                return .Err(ba_core.dom.ShimError.internal("non-finite evaluated mesh normal"))
+            }
+            ni += 1u64
+        }
+        let ci: u64 = 0u64
+        while ci < o.normals.len() {
+            normals.push(o.normals[ci])
+            ci += 1u64
+        }
+    } else {
+        let corner_count_opt = ba_core.checked_mul_u64(indices.len(), 3u64)
+        let corner_count = match corner_count_opt {
+            .Some(v) => v,
+            .None => return .Err(ba_core.dom.ShimError.internal("evaluated corner count overflow")),
+        }
+        if o.normals.len() == corner_count {
+            let ni: u64 = 0u64
+            while ni < o.normals.len() {
+                let n = o.normals[ni]
+                if !std.f32.is_finite(n[0u64]) || !std.f32.is_finite(n[1u64]) || !std.f32.is_finite(n[2u64]) {
+                    return .Err(ba_core.dom.ShimError.internal("non-finite evaluated mesh normal"))
+                }
+                ni += 1u64
+            }
+            let ci: u64 = 0u64
+            while ci < o.normals.len() {
+                normals.push(o.normals[ci])
+                ci += 1u64
+            }
+            corner_normals = true
+        } else {
+            return .Err(ba_core.dom.ShimError.internal("evaluated normal count ${o.normals.len()} matches neither vertices ${count} nor corners ${corner_count}"))
+        }
+    }
+    let same_topology = ev_tris_eq(indices.view_of(), source.indices.view_of()) && count == source.positions.len()
+    let uv = Vec.new<[f32; 2]>()
+    let tri_material = Vec.new<u32>()
+    let tri_flags = Vec.new<u8>()
+    let attrs = Vec.new<ba_scene_graph.Attribute>()
+    let author_topology: [u8; 32] = [0u8; 32]
+    let deform: [u8; 32] = [0u8; 32]
+    let out_uv = uv
+    let out_tri_material = tri_material
+    let out_tri_flags = tri_flags
+    let out_attrs = attrs
+    let out_author = author_topology
+    let out_deform = deform
+    if same_topology {
+        out_uv = source.uv.clone()
+        out_tri_material = source.tri_material.clone()
+        out_tri_flags = source.tri_flags.clone()
+        out_attrs = source.attrs.clone()
+        out_author = source.author_topology
+        out_deform = source.deform
+    } else {
+        let triangles = indices.len()
+        if !source.uv.is_empty() {
+            let uv_count = match ba_core.checked_mul_u64(triangles, 3u64) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.dom.ShimError.internal("evaluated UV count overflow")),
+            }
+            let n = Vec.filled<[f32; 2]>(uv_count, [0.0f32, 0.0f32])
+            out_uv = n
+        }
+        out_tri_material = Vec.filled<u32>(triangles, 0u32)
+        out_tri_flags = Vec.filled<u8>(triangles, 0u8)
+    }
+    return .Ok(ba_scene_graph.Mesh {
+        positions: o.positions.clone(),
+        indices: indices,
+        normals: normals,
+        corner_normals: corner_normals,
+        uv: out_uv,
+        tri_material: out_tri_material,
+        tri_flags: out_tri_flags,
+        attrs: out_attrs,
+        slots: source.slots.clone(),
+        author_topology: out_author,
+        deform: out_deform,
+    })
+}
+
+priv fn ev_chunks16(bs: [u8]) -> Vec<[u8; 16]> {
+    let out = Vec.with_capacity<[u8; 16]>(bs.len() / 16u64)
+    let n = bs.len() / 16u64
+    let i: u64 = 0u64
+    while i < n {
+        out.push(ba_core.id_from_slice(bs, i * 16u64))
+        i += 1u64
+    }
+    return out
+}
+
+priv fn ev_slot_textured(scene: ba_scene_graph.Scene, slot: [u8; 16]) -> bool {
+    let material_opt = scene.materials.get_cloned(ba_scene_graph.id_to_key(slot))
+    let .Some(material) = material_opt else {
+        return false
+    }
+    let ni: u64 = 0u64
+    while ni < material.nodes.len() {
+        let ty = material.nodes[ni].1.ty
+        if ty == "image_texture" || ty == "normal_map" {
+            return true
+        }
+        ni += 1u64
+    }
+    let li: u64 = 0u64
+    while li < material.links.len() {
+        if material.links[li].out == "UV" {
+            return true
+        }
+        li += 1u64
+    }
+    return false
+}
+
+/// Evaluate one entity through an external GPU stack hook and publish a
+/// derived snapshot. The input snapshot is not modified.
+pub fn evaluate_mesh_with_hook(
+    snapshot: ba_scene_graph.Snapshot,
+    entity: [u8; 16],
+    hook: StackHook,
+    frame: i32,
+) -> Result<ba_scene_graph.Snapshot, ba_core.dom.ShimError> {
+    let base = snapshot.revision()
+    let store = ba_core.store.SceneStore.new(snapshot.clone())
+    let scene = match ba_core.scene.rebuild(snapshot) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_core(e)),
+    }
+    let entity_key = ba_scene_graph.id_to_key(entity)
+    let record_opt = scene.entities.get_cloned(entity_key)
+    let .Some(record) = record_opt else {
+        return .Err(ba_core.dom.ShimError.internal("missing entity for GPU stack"))
+    }
+    match ev_ensure(!ba_scene_graph.id_is_zero(record.geometry), "entity has no mesh geometry") {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let geometry_id = record.geometry
+    let original_opt = scene.meshes.get_cloned(ba_scene_graph.id_to_key(geometry_id))
+    let .Some(original) = original_opt else {
+        return .Err(ba_core.dom.ShimError.internal("missing mesh geometry"))
+    }
+    let input = GpuMesh.from_bsg(original)?
+    let run_hook = hook.call
+    let output = match run_hook(input, frame) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let code = e.code
+            let kind = e.kind.clone()
+            let message = e.message.clone()
+            return .Err(ba_core.dom.ShimError.new(code, kind, message))
+        }
+    }
+    let evaluated = GpuMeshOutput.to_bsg(output, original)?
+    match ev_ensure(output.faces.len() == 0u64 || evaluated.indices.len() != 0u64, "evaluated mesh has only degenerate faces") {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let overrides = Vec.new<[u8; 16]>()
+    let entities = scene.entities.values()
+    let ui: u64 = 0u64
+    while ui < entities.len() {
+        let user = entities[ui]
+        if user.geometry == geometry_id {
+            match scene.resources.bytes(user.override_slots) {
+                .Some(ids) => {
+                    let chunks = ev_chunks16(ids.view_of())
+                    let ci: u64 = 0u64
+                    while ci < chunks.len() {
+                        overrides.push(chunks[ci])
+                        ci += 1u64
+                    }
+                }
+                .None => {}
+            }
+        }
+        ui += 1u64
+    }
+    if evaluated.uv.is_empty() {
+        let need_uv = false
+        let si: u64 = 0u64
+        while si < evaluated.slots.len() {
+            if ev_slot_textured(scene, evaluated.slots[si]) {
+                need_uv = true
+                break
+            }
+            si += 1u64
+        }
+        if !need_uv {
+            let oi: u64 = 0u64
+            while oi < overrides.len() {
+                if ev_slot_textured(scene, overrides[oi]) {
+                    need_uv = true
+                    break
+                }
+                oi += 1u64
+            }
+        }
+        if need_uv {
+            let uv_len = match ba_core.checked_mul_u64(evaluated.indices.len(), 3u64) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.dom.ShimError.internal("evaluated UV count overflow")),
+            }
+            while evaluated.uv.len() < uv_len {
+                evaluated.uv.push([0.0f32, 0.0f32])
+            }
+        }
+    }
+    let shared = false
+    let ci: u64 = 0u64
+    while ci < entities.len() {
+        let candidate = entities[ci]
+        if candidate.id != entity && candidate.geometry == geometry_id {
+            shared = true
+            break
+        }
+        ci += 1u64
+    }
+    if shared {
+        let new_id = match ev_derived_id(scene, base, entity, geometry_id, b"gpu-stack") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(ba_core.dom.ShimError.from_core(e)),
+        }
+        scene.meshes.insert(ba_scene_graph.id_to_key(new_id), evaluated)
+        match scene.entities.get_cloned(entity_key) {
+            .Some(rec) => {
+                rec.geometry = new_id
+                scene.entities.insert(entity_key, rec)
+            }
+            .None => {}
+        }
+    } else {
+        scene.meshes.insert(ba_scene_graph.id_to_key(geometry_id), evaluated)
+    }
+    let next = match ba_scene_graph.Scene.build(scene) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_bsg(e)),
+    }
+    let receipt = match ba_core.store.SceneStore.publish(mut store, base, "dom.gpu.eval", next) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_core(e)),
+    }
+    match store.pin(receipt.revision) {
+        .Some(s) => return .Ok(s),
+        .None => return .Err(ba_core.dom.ShimError.from_core(ba_core.err("missing graph revision"))),
+    }
+}
+
+priv fn ev_scene_uses_id(scene: ba_scene_graph.Scene, id: [u8; 16]) -> bool {
+    let key = ba_scene_graph.id_to_key(id)
+    if scene.entities.contains(key) {
+        return true
+    }
+    if scene.meshes.contains(key) {
+        return true
+    }
+    if scene.materials.contains(key) {
+        return true
+    }
+    if scene.cameras.contains(key) {
+        return true
+    }
+    if scene.lights.contains(key) {
+        return true
+    }
+    let cameras = scene.cameras.values_view()
+    let ci: u64 = 0u64
+    while ci < cameras.len() {
+        if cameras[ci].entity == id {
+            return true
+        }
+        ci += 1u64
+    }
+    let lights = scene.lights.values_view()
+    let li: u64 = 0u64
+    while li < lights.len() {
+        if lights[li].entity == id {
+            return true
+        }
+        li += 1u64
+    }
+    return scene.assets.contains(id)
+}
+
+@overflow(wrap)
+priv fn ev_derived_id(
+    scene: ba_scene_graph.Scene,
+    base: u64,
+    entity: [u8; 16],
+    geometry: [u8; 16],
+    tag: [u8],
+) -> Result<[u8; 16], ba_core.Error> {
+    let attempt: u64 = 0u64
+    while attempt < 1024u64 {
+        let buf = Vec.new<u8>()
+        buf.push_bytes(b"ba-core/dom/eval/v1\x00")
+        buf.push_bytes(tag)
+        buf.push_u64_le(base)
+        buf.push_bytes(entity)
+        buf.push_bytes(geometry)
+        buf.push_u64_le(attempt)
+        let hasher = std.hash.Blake3.new()
+        hasher.update(buf.view_of())
+        let digest = hasher.finish()
+        let id: [u8; 16] = [0u8; 16]
+        let i: u64 = 0u64
+        while i < 16u64 {
+            id[i] = digest[i]
+            i += 1u64
+        }
+        if !ba_scene_graph.id_is_zero(id) && !ev_scene_uses_id(scene, id) {
+            return .Ok(id)
+        }
+        attempt += 1u64
+    }
+    return ba_core.bail("unable to allocate a unique derived mesh identifier")
+}
+
+pub fn ba_core.dom.NativeEngine.evaluate_current(mut eng: ba_core.dom.NativeEngine) -> Result<ba_scene_graph.Snapshot, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let doc = match ba_core.dom.Document.reevaluated(mut eng.doc) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    return .Ok(doc.graph)
+}
+
+pub fn ba_core.dom.NativeEngine.evaluated_mesh(mut eng: ba_core.dom.NativeEngine, entity: [u8; 16]) -> Result<EvaluatedMesh, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let snap = match ba_core.dom.NativeEngine.snapshot(mut eng) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    return evaluated_mesh(snap, entity)
+}
+
+pub fn ba_core.dom.NativeEngine.evaluated_meshes(mut eng: ba_core.dom.NativeEngine) -> Result<Vec<EvaluatedMesh>, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let snap = match ba_core.dom.NativeEngine.snapshot(mut eng) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    return evaluated_meshes(snap)
+}
+
+pub fn ba_core.dom.NativeEngine.evaluated_mesh_named(mut eng: ba_core.dom.NativeEngine, name: str) -> Result<EvaluatedMesh, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let snap = match ba_core.dom.NativeEngine.snapshot(mut eng) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    return evaluated_mesh_named(snap, name)
+}
+
+pub fn ba_core.dom.NativeEngine.evaluate_mesh_stack(
+    mut eng: ba_core.dom.NativeEngine,
+    entity: [u8; 16],
+    engine: ba_core.geonodes.Engine,
+    stack: [ba_core.geonodes.Modifier],
+) -> Result<ba_scene_graph.Snapshot, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let snap = match ba_core.dom.NativeEngine.snapshot(mut eng) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    return evaluate_mesh_stack(snap, entity, engine, stack)
+}
+
+pub fn ba_core.dom.NativeEngine.evaluate_mesh_graph(
+    mut eng: ba_core.dom.NativeEngine,
+    entity: [u8; 16],
+    engine: ba_core.geonodes.Engine,
+    build: (ba_core.geonodes.Mesh) -> ba_core.geonodes.NodeGraph,
+) -> Result<ba_scene_graph.Snapshot, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let snap = match ba_core.dom.NativeEngine.snapshot(mut eng) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    return evaluate_mesh_graph(snap, entity, engine, build)
+}
+
+pub fn ba_core.dom.NativeEngine.evaluate_mesh_with_gpu(
+    mut eng: ba_core.dom.NativeEngine,
+    entity: [u8; 16],
+    hook: StackHook,
+) -> Result<ba_scene_graph.Snapshot, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let snap = match ba_core.dom.NativeEngine.snapshot(mut eng) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let frame = eng.frame()
+    return evaluate_mesh_with_hook(snap, entity, hook, frame)
+}
+
+priv fn ev_cf(field: str, at: u64, range: [f32; 2]) -> Option<(str, u64, [f32; 2])> {
+    if at == 0u64 {
+        return .Some((field.clone(), 0u64, range))
+    }
+    return .None
+}
+
+priv fn ev_channel_field(id: ba_blend.Value, path: str, index: i32) -> Option<(str, u64, [f32; 2])> {
+    let any: [f32; 2] = [std.f32.MIN, std.f32.MAX]
+    let positive: [f32; 2] = [0.0f32, std.f32.MAX]
+    let at: u64 = if index >= 0i32 { index.to_u64() } else { 0u64 }
+    let idty = id.ty.clone()
+    match (idty, path) {
+        ("Object", "location") => return .Some(("loc", at, any)),
+        ("Object", "rotation_euler") => return .Some(("rot", at, any)),
+        ("Object", "rotation_quaternion") => return .Some(("quat", at, any)),
+        ("Object", "scale") => return .Some(("size", at, any)),
+        ("Object", "delta_location") => return .Some(("dloc", at, any)),
+        ("Object", "delta_rotation_euler") => return .Some(("drot", at, any)),
+        ("Object", "delta_rotation_quaternion") => return .Some(("dquat", at, any)),
+        ("Object", "rotation_axis_angle") => {
+            if at == 0u64 {
+                return .Some(("rotAngle", 0u64, any))
+            } else if at <= 3u64 {
+                return .Some(("rotAxis", at - 1u64, any))
+            }
+            return .None
+        }
+        ("Object", "delta_scale") => return .Some(("dscale", at, any)),
+        ("Camera", "lens") => return ev_cf("lens", at, [1.0f32, std.f32.MAX]),
+        ("Camera", "ortho_scale") => return ev_cf("ortho_scale", at, [1.0e-6f32, std.f32.MAX]),
+        ("Camera", "clip_start") => return ev_cf("clipsta", at, [1.0e-6f32, std.f32.MAX]),
+        ("Camera", "clip_end") => return ev_cf("clipend", at, [1.0e-6f32, std.f32.MAX]),
+        ("Camera", "shift_x") => return ev_cf("shiftx", at, any),
+        ("Camera", "shift_y") => return ev_cf("shifty", at, any),
+        ("Camera", "sensor_width") => return ev_cf("sensor_x", at, [1.0f32, std.f32.MAX]),
+        ("Camera", "sensor_height") => return ev_cf("sensor_y", at, [1.0f32, std.f32.MAX]),
+        ("Camera", "dof.focus_distance") => return ev_cf("dof.focus_distance", at, positive),
+        ("Camera", "dof.aperture_fstop") => return ev_cf("dof.aperture_fstop", at, [1.0e-4f32, std.f32.MAX]),
+        ("Camera", "dof.aperture_blades") => return ev_cf("dof.aperture_blades", at, [0.0f32, 16.0f32]),
+        ("Camera", "dof.aperture_rotation") => return ev_cf("dof.aperture_rotation", at, [-std.f32.PI, std.f32.PI]),
+        ("Camera", "dof.aperture_ratio") => return ev_cf("dof.aperture_ratio", at, [0.01f32, std.f32.MAX]),
+        ("Lamp", "energy") => {
+            let name: str = if id.field("energy_new") is .Some(_) { "energy_new" } else { "energy" }
+            return ev_cf(name, at, any)
+        }
+        ("Lamp", "color") => {
+            let names: [str; 3] = ["r", "g", "b"]
+            if at < 3u64 {
+                return .Some((names[at].clone(), 0u64, positive))
+            }
+            return .None
+        }
+        ("Lamp", "shadow_soft_size") => return ev_cf("radius", at, positive),
+        ("Lamp", "spot_size") => return ev_cf("spotsize", at, [1.0f32 * std.f32.PI / 180.0f32, std.f32.PI]),
+        ("Lamp", "spot_blend") => return ev_cf("spotblend", at, [0.0f32, 1.0f32]),
+        ("Lamp", "size") => return ev_cf("area_size", at, [1.0e-5f32, std.f32.MAX]),
+        ("Lamp", "size_y") => return ev_cf("area_sizey", at, [1.0e-5f32, std.f32.MAX]),
+        ("Lamp", "angle") => return ev_cf("sun_angle", at, [0.0f32, std.f32.PI]),
+        ("Material", "diffuse_color") => {
+            let names: [str; 4] = ["r", "g", "b", "a"]
+            if at < 4u64 {
+                return .Some((names[at].clone(), 0u64, positive))
+            }
+            return .None
+        }
+        ("Material", "metallic") => return ev_cf("metallic", at, [0.0f32, 1.0f32]),
+        ("Material", "roughness") => return ev_cf("roughness", at, [0.0f32, 1.0f32]),
+        ("Material", "specular_intensity") => return ev_cf("spec", at, [0.0f32, 1.0f32]),
+        ("World", "color") => {
+            let names: [str; 3] = ["horr", "horg", "horb"]
+            if at < 3u64 {
+                return .Some((names[at].clone(), 0u64, positive))
+            }
+            return .None
+        }
+        _ => return .None,
+    }
+}
+
+priv enum EvIdpropSegment {
+    Key(str)
+    Index(u64)
+    Member(str)
+}
+
+priv enum EvIdpropTarget {
+    Scalar(ba_blend.Value)
+    Element { prop: ba_blend.Value, index: u64 }
+}
+
+priv fn ev_parse_idprop_path(path: str) -> Option<Vec<EvIdpropSegment>> {
+    if path.len() == 0u64 || path.byte(0u64) != 91u8 {
+        return .None
+    }
+    let out = Vec.new<EvIdpropSegment>()
+    let pos: u64 = 0u64
+    while pos < path.len() {
+        if path.byte(pos) == 91u8 {
+            pos += 1u64
+            if pos >= path.len() {
+                return .None
+            }
+            let quote = path.byte(pos)
+            if quote == 34u8 || quote == 39u8 {
+                pos += 1u64
+                let start = pos
+                let escaped = false
+                let end_opt: Option<u64> = .None
+                while pos < path.len() {
+                    let byte = path.byte(pos)
+                    if escaped {
+                        escaped = false
+                        pos += 1u64
+                    } else if byte == 92u8 {
+                        escaped = true
+                        pos += 1u64
+                    } else if byte == quote {
+                        end_opt = .Some(pos)
+                        pos += 1u64
+                        break
+                    } else {
+                        pos += 1u64
+                    }
+                }
+                let .Some(end) = end_opt else {
+                    return .None
+                }
+                if pos >= path.len() || path.byte(pos) != 93u8 {
+                    return .None
+                }
+                pos += 1u64
+                let raw: str = path[start..end].clone()
+                let key = Vec.new<u8>()
+                let at: u64 = 0u64
+                while at < raw.len() {
+                    let byte = raw.byte(at)
+                    if byte == 92u8 && at + 1u64 < raw.len() {
+                        let nxt = raw.byte(at + 1u64)
+                        let mapped_opt: Option<u8> = .None
+                        if nxt == 34u8 {
+                            mapped_opt = .Some(34u8)
+                        } else if nxt == 92u8 {
+                            mapped_opt = .Some(92u8)
+                        } else if nxt == 116u8 {
+                            mapped_opt = .Some(9u8)
+                        } else if nxt == 110u8 {
+                            mapped_opt = .Some(10u8)
+                        } else if nxt == 114u8 {
+                            mapped_opt = .Some(13u8)
+                        } else if nxt == 97u8 {
+                            mapped_opt = .Some(7u8)
+                        } else if nxt == 98u8 {
+                            mapped_opt = .Some(8u8)
+                        } else if nxt == 102u8 {
+                            mapped_opt = .Some(12u8)
+                        }
+                        if mapped_opt is .Some(v) {
+                            key.push(v)
+                            at += 2u64
+                            continue
+                        }
+                    }
+                    key.push(byte)
+                    at += 1u64
+                }
+                let key_str = ba_core.str_from_utf8_lossy(key.view_of())
+                out.push(EvIdpropSegment.Key(key_str))
+            } else {
+                let start = pos
+                while pos < path.len() && path.byte(pos) != 93u8 {
+                    pos += 1u64
+                }
+                if pos == start || pos >= path.len() {
+                    return .None
+                }
+                let text: str = path[start..pos].clone()
+                let trimmed = std.text.trim(text)
+                let index = match ba_core.parse_i64(trimmed) {
+                    .Ok(v) => v,
+                    .Err(_err) => return .None,
+                }
+                if index < 0i64 {
+                    return .None
+                }
+                out.push(EvIdpropSegment.Index(index.to_u64()))
+                pos += 1u64
+            }
+            if pos < path.len() && path.byte(pos) == 46u8 {
+                pos += 1u64
+            }
+        } else {
+            let start = pos
+            while pos < path.len() && path.byte(pos) != 46u8 && path.byte(pos) != 91u8 {
+                pos += 1u64
+            }
+            if pos == start {
+                return .None
+            }
+            let name: str = path[start..pos].clone()
+            out.push(EvIdpropSegment.Member(name))
+            if pos < path.len() && path.byte(pos) == 46u8 {
+                pos += 1u64
+            }
+        }
+    }
+    if out.len() == 0u64 {
+        return .None
+    }
+    match out[0u64].clone() {
+        .Key(_name) => {}
+        _ => return .None,
+    }
+    return .Some(out)
+}
+
+priv fn ev_idprop_child(group: ba_blend.Value, name: str) -> Option<ba_blend.Value> from { group } {
+    if group.ty != "IDProperty" || group.int("type") != ev_IDP_GROUP {
+        return .None
+    }
+    let direct = false
+    match group.field("data.group") {
+        .Some(list) => {
+            if list.follow("first") is .Some(_) {
+                direct = true
+            }
+        }
+        .None => {}
+    }
+    if direct {
+        let items = group.list("data.group")
+        let i: u64 = 0u64
+        while i < items.len() {
+            let child = items[i]
+            if child.ty == "IDProperty" && child.string("name") == name {
+                return .Some(child)
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let declared_i = group.int("len")
+    if declared_i <= 0i64 {
+        return .None
+    }
+    let declared = declared_i.to_u64()
+    let width = group.file.header.pointer_size
+    if width == 0u64 {
+        return .None
+    }
+    let data = match group.data_bytes("data.pointer") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let available = data.len() / width
+    let limit = if declared < available { declared } else { available }
+    let index: u64 = 0u64
+    while index < limit {
+        match ev_idprop_pointer_at(group, index) {
+            .Some(old) => {
+                if old != 0u64 {
+                    match group.get(old) {
+                        .Some(child) => {
+                            if child.ty == "IDProperty" && child.string("name") == name {
+                                return .Some(child)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        index += 1u64
+    }
+    return .None
+}
+
+priv fn ev_idprop_pointer_at(prop: ba_blend.Value, index: u64) -> Option<u64> {
+    let len_i = prop.int("len")
+    if len_i < 0i64 {
+        return .None
+    }
+    let len = len_i.to_u64()
+    if index >= len {
+        return .None
+    }
+    let width = prop.file.header.pointer_size
+    let bytes = match prop.data_bytes("data.pointer") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let start = match ba_core.checked_mul_u64(index, width) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let end = match ba_core.checked_add_u64(start, width) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if end > bytes.len() {
+        return .None
+    }
+    let chunk = bytes[start..end]
+    if width == 4u64 {
+        let raw: [u8; 4] = [chunk[0u64], chunk[1u64], chunk[2u64], chunk[3u64]]
+        return .Some(prop.file.header.endian.u32(raw).to_u64())
+    }
+    if width == 8u64 {
+        let raw: [u8; 8] = [
+            chunk[0u64], chunk[1u64], chunk[2u64], chunk[3u64],
+            chunk[4u64], chunk[5u64], chunk[6u64], chunk[7u64],
+        ]
+        return .Some(prop.file.header.endian.u64(raw))
+    }
+    return .None
+}
+
+priv fn ev_idprop_member_index(name: str, len: u64) -> Option<u64> {
+    if name.len() != 1u64 {
+        return .None
+    }
+    let b = name.byte(0u64)
+    let index: u64 = if b == 120u8 || b == 114u8 {
+        0u64
+    } else if b == 121u8 || b == 103u8 {
+        1u64
+    } else if b == 122u8 || b == 98u8 {
+        2u64
+    } else if b == 119u8 || b == 97u8 {
+        3u64
+    } else {
+        return .None
+    }
+    if index < len {
+        return .Some(index)
+    }
+    return .None
+}
+
+priv fn ev_value_index(v: ba_blend.Value) -> u64 {
+    if v.data.len() == 0u64 {
+        return 0u64
+    }
+    return v.offset / v.data.len()
+}
+
+priv fn ev_value_at(id: ba_blend.Value, old: u64, index: u64) -> Option<ba_blend.Value> from { id } {
+    let .Some(block) = id.file.resolve_raw(id.start, old) else {
+        return .None
+    }
+    return ba_blend.Value.from_raw(id.file, block, index)
+}
+
+priv fn ev_group_child_loc(group: ba_blend.Value, name: str) -> Option<(u64, u64)> {
+    let .Some(v) = ev_idprop_child(group, name) else {
+        return .None
+    }
+    return .Some((v.old, ev_value_index(v)))
+}
+
+priv fn ev_child_by_old_loc(owner: ba_blend.Value, old: u64) -> Option<(u64, u64)> {
+    let .Some(v) = owner.get(old) else {
+        return .None
+    }
+    if v.ty != "IDProperty" {
+        return .None
+    }
+    return .Some((v.old, ev_value_index(v)))
+}
+
+priv fn ev_array_child_loc(owner: ba_blend.Value, index: u64) -> Option<(u64, u64)> {
+    let arr = owner.array("data.pointer")
+    if index >= arr.len() {
+        return .None
+    }
+    let v = arr[index]
+    if v.ty != "IDProperty" {
+        return .None
+    }
+    return .Some((v.old, ev_value_index(v)))
+}
+
+priv fn ev_resolve_idprop(id: ba_blend.Value, path: str, channel_index: i32) -> Option<EvIdpropTarget> from { id } {
+    let segments = match ev_parse_idprop_path(path) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let first_seg = segments[0u64].clone()
+    let first = match first_seg {
+        .Key(name) => name,
+        _ => return .None,
+    }
+    let root_opt: Option<ba_blend.Value> = match id.follow("id.properties") {
+        .Some(v) => .Some(v),
+        .None => id.follow("properties"),
+    }
+    let .Some(root) = root_opt else {
+        return .None
+    }
+    let loc0 = match ev_group_child_loc(root, first) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let cur_old = loc0.0
+    let cur_index = loc0.1
+    let element: Option<u64> = .None
+    let last = segments.len() - 1u64
+    let pos: u64 = 1u64
+    while pos < segments.len() {
+        let terminal = pos == last
+        let seg = segments[pos].clone()
+        let cur_prop = match ev_value_at(id, cur_old, cur_index) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        match seg {
+            .Key(name) => {
+                if element is .Some(_) {
+                    return .None
+                }
+                let loc = match ev_group_child_loc(cur_prop, name) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                cur_old = loc.0
+                cur_index = loc.1
+            }
+            .Index(index) => {
+                if element is .Some(_) {
+                    return .None
+                }
+                let ptype = cur_prop.int("type")
+                if ptype == ev_IDP_ARRAY && cur_prop.int("subtype") == ev_IDP_GROUP {
+                    let old = match ev_idprop_pointer_at(cur_prop, index) {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    let loc = match ev_child_by_old_loc(cur_prop, old) {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    cur_old = loc.0
+                    cur_index = loc.1
+                } else if ptype == ev_IDP_ARRAY {
+                    if !terminal {
+                        return .None
+                    }
+                    element = .Some(index)
+                } else if ptype == ev_IDP_IDPARRAY {
+                    let loc = match ev_array_child_loc(cur_prop, index) {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    cur_old = loc.0
+                    cur_index = loc.1
+                } else {
+                    return .None
+                }
+            }
+            .Member(name) => {
+                if element is .Some(_) {
+                    return .None
+                }
+                let ptype = cur_prop.int("type")
+                if ptype == ev_IDP_GROUP {
+                    let loc = match ev_group_child_loc(cur_prop, name) {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    cur_old = loc.0
+                    cur_index = loc.1
+                } else if ptype == ev_IDP_ARRAY || ptype == ev_IDP_IDPARRAY {
+                    let len_i = cur_prop.int("len")
+                    if len_i < 0i64 {
+                        return .None
+                    }
+                    let index = match ev_idprop_member_index(name, len_i.to_u64()) {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    if ptype == ev_IDP_IDPARRAY {
+                        let loc = match ev_array_child_loc(cur_prop, index) {
+                            .Some(v) => v,
+                            .None => return .None,
+                        }
+                        cur_old = loc.0
+                        cur_index = loc.1
+                    } else if cur_prop.int("subtype") == ev_IDP_GROUP {
+                        let old = match ev_idprop_pointer_at(cur_prop, index) {
+                            .Some(v) => v,
+                            .None => return .None,
+                        }
+                        let loc = match ev_child_by_old_loc(cur_prop, old) {
+                            .Some(v) => v,
+                            .None => return .None,
+                        }
+                        cur_old = loc.0
+                        cur_index = loc.1
+                    } else if terminal {
+                        element = .Some(index)
+                    } else {
+                        return .None
+                    }
+                } else {
+                    return .None
+                }
+            }
+        }
+        pos += 1u64
+    }
+    let prop = match ev_value_at(id, cur_old, cur_index) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let at: u64 = if channel_index >= 0i32 { channel_index.to_u64() } else { 0u64 }
+    if prop.int("type") == ev_IDP_ARRAY {
+        if prop.int("subtype") == ev_IDP_GROUP {
+            return .None
+        }
+        let len_i = prop.int("len")
+        if len_i < 0i64 {
+            return .None
+        }
+        let index = match element {
+            .Some(v) => v,
+            .None => at,
+        }
+        if index >= len_i.to_u64() {
+            return .None
+        }
+        return .Some(EvIdpropTarget.Element { prop: prop, index: index })
+    } else if element is .Some(_) || at != 0u64 || prop.int("type") == ev_IDP_IDPARRAY {
+        return .None
+    }
+    return .Some(EvIdpropTarget.Scalar(prop))
+}
+
+priv fn ev_idprop_patch(
+    id: ba_blend.Value,
+    path: str,
+    index: i32,
+    value: f32,
+    endian: ba_blend.Endian,
+) -> Option<(ba_core.dom.Key, u64, Vec<u8>)> {
+    if !std.f32.is_finite(value) {
+        return .None
+    }
+    let target = match ev_resolve_idprop(id, path, index) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match target {
+        .Scalar(prop) => {
+            let slot = match prop.field("data.val") {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let offset = slot.offset
+            let ptype = prop.int("type")
+            let bytes0 = Vec.new<u8>()
+            let bytes = bytes0
+            if ptype == ev_IDP_INT && slot.data.len() == 4u64 {
+                match ev_int_bytes(std.f32.round(value).to_i32(), 4u64, endian) {
+                    .Some(v) => bytes = v,
+                    .None => return .None,
+                }
+            } else if ptype == ev_IDP_BOOLEAN && slot.data.len() == 4u64 {
+                let b: i32 = if value != 0.0f32 { 1i32 } else { 0i32 }
+                match ev_int_bytes(b, 4u64, endian) {
+                    .Some(v) => bytes = v,
+                    .None => return .None,
+                }
+            } else if ptype == ev_IDP_FLOAT && slot.data.len() == 4u64 {
+                let fb = ev_float_bytes(value, endian)
+                bytes.push(fb[0u64])
+                bytes.push(fb[1u64])
+                bytes.push(fb[2u64])
+                bytes.push(fb[3u64])
+            } else if ptype == ev_IDP_DOUBLE {
+                let db = ev_double_bytes(value, endian)
+                let i: u64 = 0u64
+                while i < 8u64 {
+                    bytes.push(db[i])
+                    i += 1u64
+                }
+            } else {
+                return .None
+            }
+            let block = match id.file.local_data_raw(id.start, prop.old) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let payload = id.file.payload_raw(block)
+            let end = match ba_core.checked_add_u64(offset, bytes.len()) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if end > payload.len() {
+                return .None
+            }
+            if ba_core.bytes_eq(payload[offset..end], bytes.view_of()) {
+                return .None
+            }
+            return .Some((ba_core.dom.Key.data(id.old, prop.old), offset, bytes))
+        }
+        .Element { prop: prop, index: index } => {
+            let len_i = prop.int("len")
+            if len_i < 0i64 {
+                return .None
+            }
+            if index >= len_i.to_u64() {
+                return .None
+            }
+            let subtype = prop.int("subtype")
+            let width0: u64 = 0u64
+            let width = width0
+            let bytes0 = Vec.new<u8>()
+            let bytes = bytes0
+            if subtype == ev_IDP_INT {
+                width = 4u64
+                match ev_int_bytes(std.f32.round(value).to_i32(), 4u64, endian) {
+                    .Some(v) => bytes = v,
+                    .None => return .None,
+                }
+            } else if subtype == ev_IDP_BOOLEAN {
+                width = 1u64
+                bytes.push(if value != 0.0f32 { 1u8 } else { 0u8 })
+            } else if subtype == ev_IDP_FLOAT {
+                width = 4u64
+                let fb = ev_float_bytes(value, endian)
+                bytes.push(fb[0u64])
+                bytes.push(fb[1u64])
+                bytes.push(fb[2u64])
+                bytes.push(fb[3u64])
+            } else if subtype == ev_IDP_DOUBLE {
+                width = 8u64
+                let db = ev_double_bytes(value, endian)
+                let bi: u64 = 0u64
+                while bi < 8u64 {
+                    bytes.push(db[bi])
+                    bi += 1u64
+                }
+            } else {
+                return .None
+            }
+            let old = prop.ptr("data.pointer")
+            if old == 0u64 {
+                return .None
+            }
+            let offset = match ba_core.checked_mul_u64(index, width) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let end = match ba_core.checked_add_u64(offset, width) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let data = match prop.data_bytes("data.pointer") {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if end > data.len() {
+                return .None
+            }
+            if id.file.local_data_raw(id.start, old) is .None {
+                return .None
+            }
+            if ba_core.bytes_eq(data[offset..end], bytes.view_of()) {
+                return .None
+            }
+            return .Some((ba_core.dom.Key.data(id.old, old), offset, bytes))
+        }
+    }
+}
+
+priv fn ev_node_socket_patch(
+    owner_id_old: u64,
+    tree: ba_blend.Value,
+    path: str,
+    index: i32,
+    value: f32,
+    endian: ba_blend.Endian,
+) -> Option<(ba_core.dom.Key, u64, Vec<u8>)> {
+    if !std.f32.is_finite(value) || tree.ty != "bNodeTree" {
+        return .None
+    }
+    let parsed = match ba_core.anim.parse_node_socket_default_path(path) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .None,
+        .Err(_err) => return .None,
+    }
+    let node_name = parsed.0
+    let is_output = parsed.1
+    let selector = parsed.2
+    let nodes = tree.list("nodes")
+    let node_opt: Option<ba_blend.Value> = .None
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        let node = nodes[ni]
+        let name = node.string("name")
+        let label = node.string("label")
+        if name == node_name || (name.len() == 0u64 && label == node_name) || label == node_name {
+            node_opt = .Some(node)
+            break
+        }
+        ni += 1u64
+    }
+    let .Some(node) = node_opt else {
+        return .None
+    }
+    let list_name: str = if is_output { "outputs" } else { "inputs" }
+    let socket_opt: Option<ba_blend.Value> = match selector {
+        .Index(i) => {
+            let sockets = node.list(list_name)
+            if i < sockets.len() {
+                .Some(sockets[i])
+            } else {
+                .None
+            }
+        }
+        .Name(wanted) => {
+            let sockets = node.list(list_name)
+            let found: Option<ba_blend.Value> = .None
+            let si: u64 = 0u64
+            while si < sockets.len() {
+                if sockets[si].string("identifier") == wanted {
+                    found = .Some(sockets[si])
+                    break
+                }
+                si += 1u64
+            }
+            if found is .None {
+                let sj: u64 = 0u64
+                while sj < sockets.len() {
+                    if sockets[sj].string("name") == wanted {
+                        found = .Some(sockets[sj])
+                        break
+                    }
+                    sj += 1u64
+                }
+            }
+            found
+        }
+    }
+    let .Some(socket) = socket_opt else {
+        return .None
+    }
+    let default_val = match socket.follow("default_value") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let dty = default_val.ty
+    let slot_opt: Option<ba_blend.Value> = .None
+    let bytes = Vec.new<u8>()
+    if dty == "bNodeSocketValueFloat" && (index == 0i32 || index == -1i32) {
+        match default_val.field("value") {
+            .Some(f) => {
+                match f.at(0u64) {
+                    .Some(slot) => {
+                        if slot.data.len() != 4u64 {
+                            return .None
+                        }
+                        slot_opt = .Some(slot)
+                        let fb = ev_float_bytes(value, endian)
+                        bytes.push(fb[0u64])
+                        bytes.push(fb[1u64])
+                        bytes.push(fb[2u64])
+                        bytes.push(fb[3u64])
+                    }
+                    .None => return .None,
+                }
+            }
+            .None => return .None,
+        }
+    } else if dty == "bNodeSocketValueRGBA" && index >= 0i32 && index < 4i32 {
+        match default_val.field("value") {
+            .Some(f) => {
+                match f.at(index.to_u64()) {
+                    .Some(slot) => {
+                        if slot.data.len() != 4u64 {
+                            return .None
+                        }
+                        slot_opt = .Some(slot)
+                        let fb = ev_float_bytes(value, endian)
+                        bytes.push(fb[0u64])
+                        bytes.push(fb[1u64])
+                        bytes.push(fb[2u64])
+                        bytes.push(fb[3u64])
+                    }
+                    .None => return .None,
+                }
+            }
+            .None => return .None,
+        }
+    } else if dty == "bNodeSocketValueVector" && index >= 0i32 && index < 3i32 {
+        match default_val.field("value") {
+            .Some(f) => {
+                match f.at(index.to_u64()) {
+                    .Some(slot) => {
+                        if slot.data.len() != 4u64 {
+                            return .None
+                        }
+                        slot_opt = .Some(slot)
+                        let fb = ev_float_bytes(value, endian)
+                        bytes.push(fb[0u64])
+                        bytes.push(fb[1u64])
+                        bytes.push(fb[2u64])
+                        bytes.push(fb[3u64])
+                    }
+                    .None => return .None,
+                }
+            }
+            .None => return .None,
+        }
+    } else if dty == "bNodeSocketValueInt" && (index == 0i32 || index == -1i32) {
+        match default_val.field("value") {
+            .Some(f) => {
+                match f.at(0u64) {
+                    .Some(slot) => {
+                        slot_opt = .Some(slot)
+                        let ib = match ev_int_bytes(std.f32.round(value).to_i32(), slot.data.len(), endian) {
+                            .Some(v) => v,
+                            .None => return .None,
+                        }
+                        let k: u64 = 0u64
+                        while k < ib.len() {
+                            bytes.push(ib[k])
+                            k += 1u64
+                        }
+                    }
+                    .None => return .None,
+                }
+            }
+            .None => return .None,
+        }
+    } else if dty == "bNodeSocketValueBoolean" && (index == 0i32 || index == -1i32) {
+        match default_val.field("value") {
+            .Some(f) => {
+                match f.at(0u64) {
+                    .Some(slot) => {
+                        slot_opt = .Some(slot)
+                        let b: i32 = if value != 0.0f32 { 1i32 } else { 0i32 }
+                        let ib = match ev_int_bytes(b, slot.data.len(), endian) {
+                            .Some(v) => v,
+                            .None => return .None,
+                        }
+                        let k: u64 = 0u64
+                        while k < ib.len() {
+                            bytes.push(ib[k])
+                            k += 1u64
+                        }
+                    }
+                    .None => return .None,
+                }
+            }
+            .None => return .None,
+        }
+    } else {
+        return .None
+    }
+    let .Some(slot) = slot_opt else {
+        return .None
+    }
+    if ba_core.bytes_eq(slot.data, bytes.view_of()) {
+        return .None
+    }
+    return .Some((ba_core.dom.Key.data(owner_id_old, default_val.old), slot.offset, bytes))
+}
+
+priv fn ev_visibility_bit(path: str) -> Option<u8> {
+    if path == "hide_viewport" {
+        return .Some(1u8)
+    }
+    if path == "hide_render" {
+        return .Some(4u8)
+    }
+    return .None
+}
+
+priv fn ev_action_visible(action: ba_blend.Action) -> bool {
+    let curves = action.all_fcurves()
+    let i: u64 = 0u64
+    while i < curves.len() {
+        let path = curves[i].path()
+        if ev_visibility_bit(path) is .Some(_) {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn ev_actions_visible(actions: [ba_blend.Action], action_old: u64) -> bool {
+    if actions.len() >= 16u64 {
+        let lo: u64 = 0u64
+        let hi: u64 = actions.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2u64
+            if actions[mid].old < action_old {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        if lo < actions.len() && actions[lo].old == action_old {
+            return ev_action_visible(actions[lo])
+        }
+    }
+    let i: u64 = 0u64
+    while i < actions.len() {
+        if actions[i].old == action_old {
+            return ev_action_visible(actions[i])
+        }
+        i += 1u64
+    }
+    return false
+}
+
+priv fn ev_keys_visibility(
+    file: ba_blend.Blend,
+    data: ba_blend.AnimData,
+    preloaded_actions: Option<(Vec<ba_blend.Action>, ba_core.anim.Stacks)>,
+) -> bool {
+    if data.tracks.len() > 0u64 {
+        return true
+    }
+    if data.action == 0u64 {
+        return false
+    }
+    if preloaded_actions is .Some(pair) {
+        let acts = pair.0
+        return ev_actions_visible(acts.view_of(), data.action)
+    }
+    match file.get(data.action) {
+        .Some(v) => {
+            match ba_blend.rig_action(v) {
+                .Some(action) => return ev_action_visible(action),
+                .None => return false,
+            }
+        }
+        .None => return false,
+    }
+}
+
+priv fn ev_visibility_patch(
+    id: ba_blend.Value,
+    bit: u8,
+    value: f32,
+    endian: ba_blend.Endian,
+) -> Option<(u64, u64, u8, bool)> {
+    let dna = id.file.dna
+    let record = match dna.find(id.ty) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let names: [str; 2] = ["visibility_flag", "restrictflag"]
+    let flags_opt: Option<ba_blend.Value> = .None
+    let pointer = false
+    let fi: u64 = 0u64
+    while fi < 2u64 {
+        let nm = names[fi]
+        match id.field(nm) {
+            .Some(f) => {
+                match dna.field(record, nm) {
+                    .Some(df) => {
+                        flags_opt = .Some(f)
+                        pointer = df.pointer
+                        break
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        fi += 1u64
+    }
+    let .Some(flags) = flags_opt else {
+        return .None
+    }
+    let low = match ev_low_byte(flags.offset, flags.data.len(), pointer, id.data.len(), endian) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let hidden = std.f32.is_finite(value) && value.to_i32() != 0i32
+    let is_hidden = (id.data[low] & bit) != 0u8
+    if is_hidden == hidden {
+        return .None
+    }
+    return .Some((id.old, low, bit, hidden))
+}
+
+priv fn ev_field_bit_patch(
+    id: ba_blend.Value,
+    path: str,
+    bit: u8,
+    value: f32,
+    endian: ba_blend.Endian,
+) -> Option<(u64, u64, u8, bool)> {
+    let field = match id.field(path) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let low = match ev_low_byte(field.offset, field.data.len(), false, id.data.len(), endian) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let on = std.f32.is_finite(value) && value.to_i32() != 0i32
+    let is_on = (id.data[low] & bit) != 0u8
+    if is_on == on {
+        return .None
+    }
+    return .Some((id.old, low, bit, on))
+}
+
+priv fn ev_low_byte(
+    offset: u64,
+    len: u64,
+    pointer: bool,
+    record: u64,
+    endian: ba_blend.Endian,
+) -> Option<u64> {
+    if len == 0u64 || pointer {
+        return .None
+    }
+    let last = len - 1u64
+    let end = match ba_core.checked_add_u64(offset, last) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if end >= record {
+        return .None
+    }
+    match endian {
+        .Little => return .Some(offset),
+        .Big => return .Some(offset + last),
+    }
+}
+
+priv fn ev_eval_adt(
+    file: ba_blend.Blend,
+    owner: ba_blend.Value,
+    sample_action: bool,
+    only_visibility: bool,
+    frame: f32,
+    preloaded_actions: Option<(Vec<ba_blend.Action>, ba_core.anim.Stacks)>,
+    mut cache: Option<(Vec<ba_blend.Action>, ba_core.anim.Stacks)>,
+) -> Option<(ba_core.anim.Values, ba_core.anim.Values)> needs { ba_core.CoreOs } {
+    let adt = match owner.follow("adt") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let action_vals0 = ba_core.anim.Values.new()
+    let action_vals = action_vals0
+    if sample_action {
+        match ba_core.anim.anim_data(owner) {
+            .Some(data) => {
+                if data.action != 0u64 || data.tracks.len() > 0u64 {
+                    if preloaded_actions is .Some(pair) {
+                        let sampled_opt: Option<ba_core.anim.Values> = .None
+                        match ba_core.anim.evaluate_with(data, pair.0.view_of(), frame, ba_core.anim.Values.new(), pair.1) {
+                            .Ok(sampled) => sampled_opt = .Some(sampled),
+                            .Err(_err) => {}
+                        }
+                        match sampled_opt {
+                            .Some(sampled) => {
+                                if only_visibility {
+                                    let filtered = ba_core.anim.Values.new()
+                                    let entries = sampled.entries_cloned()
+                                    let ei: u64 = 0u64
+                                    while ei < entries.len() {
+                                        let entry = entries[ei]
+                                        let key = ba_core.anim.ChannelKey.new(entry.0.path.clone(), entry.0.index)
+                                        if ev_visibility_bit(key.path) is .Some(_) {
+                                            filtered.insert(key, entry.1)
+                                        }
+                                        ei += 1u64
+                                    }
+                                    action_vals = filtered
+                                } else {
+                                    action_vals = sampled
+                                }
+                            }
+                            .None => {}
+                        }
+                    } else {
+                        if cache is .None {
+                            let acts = file.actions()
+                            let st = ba_core.anim.stacks(file, acts.view_of())
+                            cache = .Some((acts, st))
+                        }
+                        if cache is .Some(pair2) {
+                            let sampled_opt: Option<ba_core.anim.Values> = .None
+                            match ba_core.anim.evaluate_with(data, pair2.0.view_of(), frame, ba_core.anim.Values.new(), pair2.1) {
+                                .Ok(sampled) => sampled_opt = .Some(sampled),
+                                .Err(_err) => {}
+                            }
+                            match sampled_opt {
+                                .Some(sampled) => {
+                                    if only_visibility {
+                                        let filtered = ba_core.anim.Values.new()
+                                        let entries = sampled.entries_cloned()
+                                        let ei: u64 = 0u64
+                                        while ei < entries.len() {
+                                            let entry = entries[ei]
+                                            let key = ba_core.anim.ChannelKey.new(entry.0.path.clone(), entry.0.index)
+                                            if ev_visibility_bit(key.path) is .Some(_) {
+                                                filtered.insert(key, entry.1)
+                                            }
+                                            ei += 1u64
+                                        }
+                                        action_vals = filtered
+                                    } else {
+                                        action_vals = sampled
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let driver_vals = ba_core.anim.Values.new()
+    if adt.ptr("drivers.first") != 0u64 {
+        match ba_core.anim.Drivers.read_at(owner, frame) {
+            .Ok(drivers) => {
+                let driven = action_vals.clone()
+                match drivers.evaluate(frame, mut driven) {
+                    .Ok(_) => {
+                        let channels = drivers.driven_channels()
+                        let ci: u64 = 0u64
+                        while ci < channels.len() {
+                            let dpath = channels[ci].0.clone()
+                            let dindex = channels[ci].1
+                            let key = ba_core.anim.ChannelKey.new(dpath, dindex.to_u32())
+                            match driven.get(key) {
+                                .Some(val) => driver_vals.insert(key, val),
+                                .None => {}
+                            }
+                            ci += 1u64
+                        }
+                    }
+                    .Err(_err) => {}
+                }
+            }
+            .Err(_err) => {}
+        }
+    }
+    return .Some((action_vals, driver_vals))
+}
+
+priv fn ev_process_values(
+    mut patches: Vec<(ba_core.dom.Key, u64, Vec<u8>)>,
+    mut flags: Vec<(u64, u64, u8, bool)>,
+    id: ba_blend.Value,
+    values: ba_core.anim.Values,
+    code: str,
+    embedded_tree: Option<ba_blend.Value>,
+    endian: ba_blend.Endian,
+) {
+    let entries = values.entries_cloned()
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let entry = entries[ei]
+        let ck = entry.0
+        let path = ck.path
+        let index = ck.index.to_i32()
+        let value = entry.1
+        if code == "OB" {
+            if ev_visibility_bit(path) is .Some(bit) {
+                match ev_visibility_patch(id, bit, value, endian) {
+                    .Some(p) => flags.push(p),
+                    .None => {}
+                }
+                ei += 1u64
+                continue
+            }
+        }
+        if code == "CA" && path == "dof.use_dof" {
+            match ev_field_bit_patch(id, "dof.flag", 1u8, value, endian) {
+                .Some(p) => flags.push(p),
+                .None => {}
+            }
+            ei += 1u64
+            continue
+        }
+        if embedded_tree is .Some(tree) {
+            match ev_node_socket_patch(id.old, tree, path, index, value, endian) {
+                .Some(p) => {
+                    patches.push(p)
+                    ei += 1u64
+                    continue
+                }
+                .None => {}
+            }
+        }
+        let field_opt = ev_channel_field(id, path, index)
+        if field_opt is .None {
+            match ev_idprop_patch(id, path, index, value, endian) {
+                .Some(p) => patches.push(p),
+                .None => {}
+            }
+            ei += 1u64
+            continue
+        }
+        let .Some(field) = field_opt else {
+            ei += 1u64
+            continue
+        }
+        let fname = field.0
+        let fidx = field.1
+        let range = field.2
+        let slot_opt: Option<ba_blend.Value> = match id.field(fname) {
+            .Some(v) => v.at(fidx),
+            .None => .None,
+        }
+        if slot_opt is .Some(slot) {
+            let minv = range[0u64]
+            let maxv = range[1u64]
+            let clamped = if value < minv { minv } else if value > maxv { maxv } else { value }
+            if slot.data.len() == 4u64 && slot.ty == "float" && std.f32.is_finite(value) {
+                let bytes = ev_float_bytes(clamped, endian)
+                if !ba_core.bytes_eq(slot.data, bytes) {
+                    let out = Vec.with_capacity<u8>(4u64)
+                    out.push(bytes[0u64])
+                    out.push(bytes[1u64])
+                    out.push(bytes[2u64])
+                    out.push(bytes[3u64])
+                    patches.push((ba_core.dom.Key.id(id.old), slot.offset, out))
+                }
+            } else if std.f32.is_finite(value) {
+                let sty = slot.ty
+                if sty == "int" || sty == "short" || sty == "ushort" || sty == "char" || sty == "uchar" || sty == "bool" {
+                    match ev_int_bytes(std.f32.round(clamped).to_i32(), slot.data.len(), endian) {
+                        .Some(bytes) => {
+                            if !ba_core.bytes_eq(slot.data, bytes.view_of()) {
+                                patches.push((ba_core.dom.Key.id(id.old), slot.offset, bytes))
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        ei += 1u64
+    }
+}
+
+priv fn ev_patch_node_values(
+    mut patches: Vec<(ba_core.dom.Key, u64, Vec<u8>)>,
+    tree_val: ba_blend.Value,
+    values: ba_core.anim.Values,
+    endian: ba_blend.Endian,
+) {
+    let entries = values.entries_cloned()
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let entry = entries[ei]
+        let path = entry.0.path
+        let index = entry.0.index.to_i32()
+        let value = entry.1
+        match ev_node_socket_patch(tree_val.old, tree_val, path, index, value, endian) {
+            .Some(p) => patches.push(p),
+            .None => {
+                match ev_idprop_patch(tree_val, path, index, value, endian) {
+                    .Some(p) => patches.push(p),
+                    .None => {}
+                }
+            }
+        }
+        ei += 1u64
+    }
+}
+
+priv fn ev_process_id(
+    mut patches: Vec<(ba_core.dom.Key, u64, Vec<u8>)>,
+    mut flags: Vec<(u64, u64, u8, bool)>,
+    mut cache: Option<(Vec<ba_blend.Action>, ba_core.anim.Stacks)>,
+    file: ba_blend.Blend,
+    code: str,
+    id: ba_blend.Value,
+    frame: f32,
+    endian: ba_blend.Endian,
+    preloaded_actions: Option<(Vec<ba_blend.Action>, ba_core.anim.Stacks)>,
+) needs { ba_core.CoreOs } {
+    if code == "NT" {
+        let pair_opt = ev_eval_adt(file, id, true, false, frame, preloaded_actions, mut cache)
+        if pair_opt is .Some(pair) {
+            ev_patch_node_values(mut patches, id, pair.0, endian)
+            ev_patch_node_values(mut patches, id, pair.1, endian)
+        }
+        return
+    }
+    let sample_action = if code != "OB" {
+        true
+    } else {
+        let vis = false
+        match ba_core.anim.anim_data(id) {
+            .Some(data) => {
+                if ev_keys_visibility(file, data, preloaded_actions) {
+                    vis = true
+                }
+            }
+            .None => {}
+        }
+        vis
+    }
+    let pair_opt = ev_eval_adt(file, id, sample_action, code == "OB", frame, preloaded_actions, mut cache)
+    if pair_opt is .Some(pair) {
+        let embedded_tree: Option<ba_blend.Value> = .None
+        if code == "MA" || code == "WO" || code == "LA" {
+            match id.follow("nodetree") {
+                .Some(t) => {
+                    if t.ty == "bNodeTree" {
+                        embedded_tree = .Some(t)
+                    }
+                }
+                .None => {}
+            }
+        }
+        ev_process_values(mut patches, mut flags, id, pair.0, code, embedded_tree, endian)
+        ev_process_values(mut patches, mut flags, id, pair.1, code, embedded_tree, endian)
+    }
+    if code == "MA" || code == "WO" || code == "LA" {
+        match id.follow("nodetree") {
+            .Some(tree) => {
+                if tree.ty == "bNodeTree" {
+                    let pair2_opt = ev_eval_adt(file, tree, true, false, frame, preloaded_actions, mut cache)
+                    if pair2_opt is .Some(pair2) {
+                        ev_patch_node_values(mut patches, tree, pair2.0, endian)
+                        ev_patch_node_values(mut patches, tree, pair2.1, endian)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn ev_collect_channel_patches(
+    file: ba_blend.Blend,
+    adt_owners: Option<Vec<([u8; 2], u64)>>,
+    preloaded_actions: Option<(Vec<ba_blend.Action>, ba_core.anim.Stacks)>,
+) -> Option<(Vec<(u64, u64, u8, bool)>, Vec<(ba_core.dom.Key, u64, Vec<u8>)>)> needs { ba_core.CoreOs } {
+    if adt_owners is .Some(owners0) {
+        if owners0.len() == 0u64 {
+            return .None
+        }
+    }
+    let endian = file.header.endian
+    let frame = match ba_core.blend_bridge.source_scene(file) {
+        .Some(s) => s.int("r.cfra").to_f32() + s.float("r.subframe"),
+        .None => 1.0f32,
+    }
+    let actions_cache: Option<(Vec<ba_blend.Action>, ba_core.anim.Stacks)> = .None
+    let patches = Vec.new<(ba_core.dom.Key, u64, Vec<u8>)>()
+    let flags = Vec.new<(u64, u64, u8, bool)>()
+    if adt_owners is .Some(owners) {
+        let oi: u64 = 0u64
+        while oi < owners.len() {
+            let pair = owners[oi]
+            let old = pair.1
+            match file.get(old) {
+                .Some(val) => {
+                    match ba_core.str_from_utf8(pair.0) {
+                        .Ok(code) => {
+                            ev_process_id(mut patches, mut flags, mut actions_cache, file, code, val, frame, endian, preloaded_actions)
+                        }
+                        .Err(_err) => {}
+                    }
+                }
+                .None => {}
+            }
+            oi += 1u64
+        }
+    } else {
+        let codes: [str; 6] = ["OB", "CA", "LA", "MA", "WO", "NT"]
+        let ci: u64 = 0u64
+        while ci < 6u64 {
+            let code = codes[ci]
+            let ids = file.ids(code)
+            let ii: u64 = 0u64
+            while ii < ids.len() {
+                let id = ids[ii]
+                ev_process_id(mut patches, mut flags, mut actions_cache, file, code, id, frame, endian, preloaded_actions)
+                ii += 1u64
+            }
+            ci += 1u64
+        }
+    }
+    if patches.len() == 0u64 && flags.len() == 0u64 {
+        return .None
+    }
+    return .Some((flags, patches))
+}
+
+/// Sample animated channels and drivers on the authored stream and return an
+/// owned patched blend when any channel differs from the authored value.
+pub fn compute_channel_patches_blend(
+    file: ba_blend.Blend,
+    adt_owners: Option<Vec<([u8; 2], u64)>>,
+    preloaded_actions: Option<(Vec<ba_blend.Action>, ba_core.anim.Stacks)>,
+) -> Result<Option<ba_blend.BlendOwned>, ba_core.dom.ShimError> needs { ba_core.CoreOs } {
+    let collected = ev_collect_channel_patches(file, adt_owners, preloaded_actions)
+    let .Some(pair) = collected else {
+        return .Ok(.None)
+    }
+    let flags = pair.0
+    let patches = pair.1
+    let raw = match ba_blend.Blend.to_raw_bytes(file) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_blend(e)),
+    }
+    let owned = match ba_blend.BlendOwned.parse_with_limit(raw.view_of(), std.u64.MAX) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_blend(e)),
+    }
+    let block_patches = Map.new<u64, Vec<u8>>()
+    let fi: u64 = 0u64
+    while fi < flags.len() {
+        let flag = flags[fi]
+        let old = flag.0
+        let offset = flag.1
+        let bit = flag.2
+        let hidden = flag.3
+        let block = match ba_blend.Blend.block_raw(file, old) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.dom.ShimError.missing("missing visibility block")),
+        }
+        if offset >= block.len {
+            return .Err(ba_core.dom.ShimError.range("visibility flags outside the object"))
+        }
+        let buf0 = match block_patches.get_cloned(block.start) {
+            .Some(v) => v,
+            .None => ba_blend.Blend.payload_raw(file, block).to_vec(),
+        }
+        let buf = buf0
+        if offset >= buf.len() {
+            return .Err(ba_core.dom.ShimError.range("visibility flags outside blend"))
+        }
+        let byte = buf[offset]
+        if hidden {
+            buf[offset] = byte | bit
+        } else {
+            buf[offset] = byte & (255u8 ^ bit)
+        }
+        block_patches.insert(block.start, buf)
+        fi += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < patches.len() {
+        let item = patches[pi]
+        let key = item.0
+        let offset = item.1
+        let patch_bytes = item.2
+        let block_opt: Option<ba_blend.Block> = if key.is_data() {
+            match file.get(key.owner) {
+                .Some(owner) => owner.file.local_data_raw(owner.start, key.old),
+                .None => .None,
+            }
+        } else {
+            ba_blend.Blend.block_raw(file, key.old)
+        }
+        let block = match block_opt {
+            .Some(v) => v,
+            .None => {
+                if key.is_data() {
+                    return .Err(ba_core.dom.ShimError.missing("missing channel patch data block"))
+                }
+                return .Err(ba_core.dom.ShimError.missing("missing channel patch block"))
+            }
+        }
+        let end_opt = ba_core.checked_add_u64(offset, patch_bytes.len())
+        let end = match end_opt {
+            .Some(e) => e,
+            .None => return .Err(ba_core.dom.ShimError.range("channel patch outside block")),
+        }
+        if end > block.len {
+            return .Err(ba_core.dom.ShimError.range("channel patch outside block"))
+        }
+        let buf0 = match block_patches.get_cloned(block.start) {
+            .Some(v) => v,
+            .None => ba_blend.Blend.payload_raw(file, block).to_vec(),
+        }
+        let buf = buf0
+        if end > buf.len() {
+            return .Err(ba_core.dom.ShimError.range("channel patch outside block"))
+        }
+        let k: u64 = 0u64
+        while k < patch_bytes.len() {
+            buf[offset + k] = patch_bytes[k]
+            k += 1u64
+        }
+        block_patches.insert(block.start, buf)
+        pi += 1u64
+    }
+    let patch_vec = std.Map.into_entries(move block_patches)
+    match ba_blend.BlendOwned.apply_block_overrides(mut owned, move patch_vec) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(ba_core.dom.ShimError.from_blend(e)),
+    }
+    return .Ok(.Some(owned))
+}
+
+/// Sample animated channels and drivers on the authored stream and return
+/// the patched bytes when any channel differs from the authored value.
+pub fn compute_channel_patches(file: ba_blend.Blend) -> Result<Option<Vec<u8>>, ba_core.dom.ShimError> needs { ba_core.CoreOs } {
+    let res = compute_channel_patches_blend(file, Option<Vec<([u8; 2], u64)>>.None, Option<(Vec<ba_blend.Action>, ba_core.anim.Stacks)>.None)?
+    match res {
+        .Some(owned) => {
+            let vw = ba_blend.BlendOwned.as_view(owned)
+            match ba_blend.Blend.to_raw_bytes(vw) {
+                .Ok(raw) => return .Ok(.Some(raw)),
+                .Err(e) => return .Err(ba_core.dom.ShimError.from_blend(e)),
+            }
+        }
+        .None => return .Ok(.None),
+    }
+}
+
+pub fn ba_core.dom.Document.reevaluated(mut d: ba_core.dom.Document) -> Result<ba_core.dom.Document, ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let doc = d.clone()
+    ba_core.blend_bridge.EvalCache.clear(mut d.eval_cache)
+    ba_core.blend_bridge.EvalCache.clear(mut doc.eval_cache)
+    let authored = d.file.blend_owned.clone()
+    let ns_id = d.file.ns()
+    let document_id = d.file.document_id()
+    let cache_opt: Option<ba_core.blend_bridge.EvalCache> = .Some(doc.eval_cache.clone())
+    let patched = compute_channel_patches_blend(ba_blend.BlendOwned.as_view(authored), Option<Vec<([u8; 2], u64)>>.None, Option<(Vec<ba_blend.Action>, ba_core.anim.Stacks)>.None)?
+    match patched {
+        .Some(patched_owned) => {
+            let lowered = lower_blend_rev_with_denoise(move patched_owned, d.path.clone(), .Some(ns_id), .Some(document_id), mut cache_opt, Option<u64>.None, d.denoise_use_gpu_override)?
+            let sampled = lowered.0
+            let graph = lowered.1
+            let original = sampled.original()
+            let new_file = ba_core.blend_bridge.BlendSidecar.unlowered(authored, ns_id, document_id, original)
+            doc.file = new_file
+            doc.evaluated = .Some(sampled)
+            doc.graph = graph
+        }
+        .None => {
+            let dir = ev_dir(d.path)
+            let loaded = ev_load_cached(move authored, dir, .Some(ns_id), .Some(document_id), mut cache_opt, Option<u64>.None, d.denoise_use_gpu_override)?
+            doc.file = loaded.0
+            doc.evaluated = .None
+            doc.graph = loaded.1
+        }
+    }
+    match cache_opt {
+        .Some(c) => {
+            doc.eval_cache = c.clone()
+            d.eval_cache = c
+        }
+        .None => {}
+    }
+    match ba_core.dom.Document.apply_stacks_only(mut doc) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    return .Ok(doc)
+}
+
+pub fn ba_core.dom.Document.evaluated(d: ba_core.dom.Document) -> ba_core.blend_bridge.BlendSidecar {
+    match d.evaluated.clone() {
+        .Some(sc) => return sc,
+        .None => return d.file.clone(),
+    }
+}
+
+pub fn ba_core.dom.Document.apply_stacks_only(mut d: ba_core.dom.Document) -> Result<(), ba_core.dom.ShimError> {
+    let keys = d.stacks.keys()
+    let new_stacks = Map.new<ba_core.dom.Key, StackHook>()
+    let ei: u64 = 0u64
+    while ei < keys.len() {
+        let key = keys[ei]
+        ei += 1u64
+        let hook_opt = d.stacks.shift_remove(key)
+        let hook = match hook_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if !d.lifetimes.contains(key) {
+            continue
+        }
+        let name = match key.value(d.file.blend()) {
+            .Ok(v) => v.id_name(),
+            .Err(e) => {
+                d.stacks = new_stacks
+                return .Err(e)
+            }
+        }
+        let ev = std.mem.take(mut d.evaluated)
+        let id_opt: Option<[u8; 16]> = match ev {
+            .Some(sc) => {
+                let found = sc.object_id(name)
+                d.evaluated = .Some(sc)
+                found
+            }
+            .None => d.file.object_id(name),
+        }
+        if id_opt is .Some(id) {
+            let keep = match d.graph.entity(id) {
+                .Some(entity) => {
+                    match d.graph.mesh(entity.geometry) {
+                        .Some(_rec) => true,
+                        .None => false,
+                    }
+                }
+                .None => false,
+            }
+            if keep {
+                let frame = d.frame()
+                let graph = d.graph.clone()
+                match evaluate_mesh_with_hook(graph, id, hook, frame) {
+                    .Ok(next) => d.graph = next,
+                    .Err(e) => {
+                        new_stacks.insert(key, hook)
+                        d.stacks = new_stacks
+                        return .Err(e)
+                    }
+                }
+            }
+        }
+        new_stacks.insert(key, hook)
+    }
+    d.stacks = new_stacks
+    return .Ok(())
+}
+
+pub fn ba_core.dom.NativeEngine.set_gpu_stack(mut eng: ba_core.dom.NativeEngine, object: ba_core.dom.Handle, hook: Option<StackHook>) -> Result<(), ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let kind = match eng.kind(object) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if kind != ba_core.dom.Kind.Object {
+        return .Err(ba_core.dom.ShimError.value("expected a mesh object"))
+    }
+    let doc0 = eng.doc.clone()
+    let doc = doc0
+    doc.authored_rev = std.sync.next_unique_id()
+    doc.plan_rev = std.sync.next_unique_id()
+    match hook {
+        .Some(h) => doc.stacks.insert(object.key, h),
+        .None => {
+            let _ = doc.stacks.remove(object.key)
+        }
+    }
+    let doc2 = match ba_core.dom.Document.reevaluated(mut doc) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if eng.in_transaction {
+        eng.doc = doc2
+        return .Ok(())
+    }
+    let graph = doc2.graph.clone()
+    return eng.publish(move doc2, graph)
+}

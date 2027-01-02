@@ -1,0 +1,343 @@
+namespace ba_core.dom
+
+/// An ID or one of its owned records. A serialized address by itself is not
+/// an identity: a new file or a new record may reuse the same address.
+@derive(Copy, Eq, Hash, Show)
+pub struct Handle {
+    pub key: Key
+    pub generation: u64
+}
+
+pub fn Handle.old(h: Handle) -> u64 {
+    return h.key.old
+}
+
+pub fn Handle.owner(h: Handle) -> u64 {
+    return h.key.owner
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Kind {
+    Scene
+    Object
+    Mesh
+    Material
+    ShaderNodeTree
+    Camera
+    Light
+    Collection
+    Armature
+    Action
+    ActionSlot
+    FCurve
+    Modifier
+    Constraint
+    Image
+    World
+    Text
+    Font
+    Volume
+    CacheFile
+    Curves
+    PointCloud
+    ShapeKey
+    KeyBlock
+    TimeMarker
+    VertexGroup
+    SoftBody
+    ToolSettings
+    IDProperty
+    Library
+    Node
+    Socket
+    Bone
+    Other
+}
+
+pub fn Kind.code(k: Kind) -> str {
+    match k {
+        .Scene => "SC"
+        .Object => "OB"
+        .Mesh => "ME"
+        .Material => "MA"
+        .ShaderNodeTree => "NT"
+        .Camera => "CA"
+        .Light => "LA"
+        .Collection => "GR"
+        .Armature => "AR"
+        .Action => "AC"
+        .ActionSlot => ""
+        .FCurve => ""
+        .Modifier => ""
+        .Constraint => ""
+        .Image => "IM"
+        .World => "WO"
+        .Text => "TX"
+        .Font => "VF"
+        .Volume => "VO"
+        .CacheFile => "CF"
+        .Curves => "CV"
+        .PointCloud => "PT"
+        .ShapeKey => "KE"
+        .KeyBlock => ""
+        .TimeMarker => ""
+        .VertexGroup => ""
+        .SoftBody => ""
+        .ToolSettings => ""
+        .IDProperty => ""
+        .Library => "LI"
+        .Node => ""
+        .Socket => ""
+        .Bone => ""
+        .Other => ""
+    }
+}
+
+pub fn Kind.sdna(k: Kind) -> str {
+    match k {
+        .Scene => "Scene"
+        .Object => "Object"
+        .Mesh => "Mesh"
+        .Material => "Material"
+        .ShaderNodeTree => "bNodeTree"
+        .Camera => "Camera"
+        .Light => "Lamp"
+        .Collection => "Collection"
+        .Armature => "bArmature"
+        .Action => "bAction"
+        .ActionSlot => "ActionSlot"
+        .FCurve => "FCurve"
+        .Modifier => "ModifierData"
+        .Constraint => "bConstraint"
+        .Image => "Image"
+        .World => "World"
+        .Text => "Text"
+        .Font => "VFont"
+        .Volume => "Volume"
+        .CacheFile => "CacheFile"
+        .Curves => "Curves"
+        .PointCloud => "PointCloud"
+        .ShapeKey => "Key"
+        .KeyBlock => "KeyBlock"
+        .TimeMarker => "TimeMarker"
+        .VertexGroup => "bDeformGroup"
+        .SoftBody => "SoftBody"
+        .ToolSettings => "ToolSettings"
+        .IDProperty => "IDProperty"
+        .Library => "Library"
+        .Node => "bNode"
+        .Socket => "bNodeSocket"
+        .Bone => "Bone"
+        .Other => ""
+    }
+}
+
+pub fn Kind.from_type(ty: str) -> Kind {
+    if std.text.ends_with(ty, "ModifierData") {
+        return .Modifier
+    }
+    match ty {
+        "Scene" => .Scene
+        "Object" => .Object
+        "Mesh" => .Mesh
+        "Material" => .Material
+        "bNodeTree" => .ShaderNodeTree
+        "Camera" => .Camera
+        "Lamp" => .Light
+        "Light" => .Light
+        "Collection" => .Collection
+        "bArmature" => .Armature
+        "bAction" => .Action
+        "Action" => .Action
+        "ActionSlot" => .ActionSlot
+        "FCurve" => .FCurve
+        "bConstraint" => .Constraint
+        "Image" => .Image
+        "World" => .World
+        "Text" => .Text
+        "VFont" => .Font
+        "Volume" => .Volume
+        "CacheFile" => .CacheFile
+        "Curves" => .Curves
+        "PointCloud" => .PointCloud
+        "Key" => .ShapeKey
+        "KeyBlock" => .KeyBlock
+        "TimeMarker" => .TimeMarker
+        "bDeformGroup" => .VertexGroup
+        "SoftBody" => .SoftBody
+        "ToolSettings" => .ToolSettings
+        "IDProperty" => .IDProperty
+        "Library" => .Library
+        "bNode" => .Node
+        "bNodeSocket" => .Socket
+        "Bone" => .Bone
+        _ => .Other
+    }
+}
+
+pub fn Kind.to_u16(k: Kind) -> u16 {
+    match k {
+        .Scene => 0u16
+        .Object => 1u16
+        .Mesh => 2u16
+        .Material => 3u16
+        .ShaderNodeTree => 4u16
+        .Camera => 5u16
+        .Light => 6u16
+        .Collection => 7u16
+        .Armature => 8u16
+        .Action => 9u16
+        .ActionSlot => 10u16
+        .FCurve => 11u16
+        .Modifier => 12u16
+        .Constraint => 13u16
+        .Image => 14u16
+        .World => 15u16
+        .Text => 16u16
+        .Font => 17u16
+        .Volume => 18u16
+        .CacheFile => 19u16
+        .Curves => 20u16
+        .PointCloud => 21u16
+        .ShapeKey => 22u16
+        .KeyBlock => 23u16
+        .TimeMarker => 24u16
+        .VertexGroup => 25u16
+        .SoftBody => 26u16
+        .ToolSettings => 27u16
+        .IDProperty => 28u16
+        .Library => 29u16
+        .Node => 30u16
+        .Socket => 31u16
+        .Bone => 32u16
+        .Other => 33u16
+    }
+}
+
+/// Script-scoped encoded handles. The low 16 bits select the accessor kind;
+/// the upper bits are dense table indices so no pointer is rounded via f64.
+pub struct HandleTable {
+    pub slots: Vec<(Handle, Kind)>
+    pub index: Map<Handle, u64>
+}
+
+pub fn HandleTable.new() -> HandleTable {
+    return HandleTable {
+        slots: Vec.new<(Handle, Kind)>(),
+        index: Map.new<Handle, u64>(),
+    }
+}
+
+pub fn HandleTable.default() -> HandleTable {
+    return HandleTable.new()
+}
+
+pub fn HandleTable.encode(mut t: HandleTable, eng: NativeEngine, h: Handle) -> Result<f64, ShimError> {
+    let kind = match NativeEngine.kind(eng, h) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    let index: u64 = match t.index.lookup(h) {
+        .Some(v) => v
+        .None => {
+            t.slots.push((h, kind))
+            let n = t.slots.len()
+            t.index.insert(h, n)
+            n
+        }
+    }
+    let encoded = ba_core.wrap_add_u64(
+        ba_core.wrap_mul_u64(index, 65536u64),
+        kind.to_u16().to_u64(),
+    )
+    if encoded >= (1u64 << 53u64) {
+        return .Err(ShimError.range("handle table exhausted"))
+    }
+    return .Ok(encoded.to_f64())
+}
+
+pub fn HandleTable.decode(t: HandleTable, eng: NativeEngine, encoded: f64) -> Result<Handle, ShimError> {
+    let limit = (1u64 << 53u64).to_f64()
+    if !std.f64.is_finite(encoded)
+        || std.f64.fract(encoded) != 0.0f64
+        || encoded < 65536.0f64
+        || encoded >= limit
+    {
+        return .Err(ShimError.invalid("invalid RNA handle"))
+    }
+    let n = encoded.to_u64()
+    let slot_idx = (n >> 16u64) - 1u64
+    if slot_idx >= t.slots.len() {
+        return .Err(ShimError.removed("unknown RNA handle"))
+    }
+    let entry = t.slots[slot_idx]
+    let handle = entry.0
+    let kind = entry.1
+    if kind.to_u16() != (n & 0xffffu64).to_u16() {
+        return .Err(ShimError.removed("unknown RNA handle"))
+    }
+    let cur = match NativeEngine.kind(eng, handle) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    if cur != kind {
+        return .Err(ShimError.removed("RNA type changed"))
+    }
+    return .Ok(handle)
+}
+
+pub fn default_id_name(code: str) -> str {
+    match code {
+        "SC" => "Scene"
+        "OB" => "Object"
+        "ME" => "Mesh"
+        "MA" => "Material"
+        "NT" => "NodeTree"
+        "CA" => "Camera"
+        "LA" => "Light"
+        "GR" => "Collection"
+        "AR" => "Armature"
+        "AC" => "Action"
+        "IM" => "Image"
+        "WO" => "World"
+        "TX" => "Text"
+        "VF" => "Font"
+        "VO" => "Volume"
+        "CF" => "CacheFile"
+        "CV" => "Curves"
+        "PT" => "PointCloud"
+        "KE" => "Key"
+        "CU" => "Curve"
+        "MB" => "Metaball"
+        "LT" => "Lattice"
+        "LI" => "Library"
+        _ => "ID"
+    }
+}
+
+pub fn unique_name(file: ba_blend.Blend, kind: Kind, name: str) -> Result<str, ShimError> {
+    let code = kind.code()
+    if ba_core.str_has_nul(name) || code.is_empty() {
+        return .Err(ShimError.value("expected a named ID"))
+    }
+    let base: str = if name.is_empty() {
+        default_id_name(code)
+    } else {
+        name.clone()
+    }
+    let max: u64 = match file.dna.find("ID") {
+        .Some(sdna) => match file.dna.field(sdna, "name") {
+            .Some(f) => if f.size > 3u64 { f.size - 3u64 } else { 0u64 }
+            .None => 63u64
+        }
+        .None => 63u64
+    }
+    let lim = if max < base.len() { max } else { base.len() }
+    let cut = std.text.floor_char_boundary(base, lim)
+    let truncated: str = base[0u64..cut].clone()
+    let idx = ba_blend.BlendIndexes.new()
+    match ba_blend.blend_unique_name(file, mut idx, code, truncated, max) {
+        .Some(v) => .Ok(v)
+        .None => .Err(ShimError.range("no free datablock name"))
+    }
+}

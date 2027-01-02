@@ -1,0 +1,567 @@
+namespace ba_rigid_gpu
+
+/// Host-side packing and validation for the rigid-body solver.
+pub struct Packed {
+    /// 16 words per body: p[4], q[4], v[4], w[4].
+    pub states: Vec<u32>
+    /// 24 words per body: dim[4], mat[4], inertia0..2[4], geo[4].
+    pub info: Vec<u32>
+    /// 12 words per triangle.
+    pub triangles: Vec<u32>
+    /// 4 words per vec4f.
+    pub keys: Vec<u32>
+    /// Bounding radius per body.
+    pub radii: Vec<f32>
+    /// Local center of mass per body.
+    pub coms: Vec<[f32; 3]>
+    /// Whether any body is a hull or mesh.
+    pub has_poly: bool
+    /// Body counts for sphere, box, capsule, hull and mesh.
+    pub shape_counts: [u64; 5]
+}
+
+@derive(Copy, Eq, Hash)
+priv struct PackVertKey {
+    priv x: u32
+    priv y: u32
+    priv z: u32
+}
+
+priv fn pack_vert_bits(v: f32) -> u32 {
+    if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+}
+
+priv fn pack_vert_key(v: [f32; 3], com: [f32; 3]) -> PackVertKey {
+    PackVertKey {
+        x: pack_vert_bits(v[0] - com[0])
+        y: pack_vert_bits(v[1] - com[1])
+        z: pack_vert_bits(v[2] - com[2])
+    }
+}
+
+priv fn check_vec3(v: [f32; 3], what: str) fails { Error } {
+    if !(std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2])) {
+        fail err("${what} contains a non-finite component")
+    }
+}
+
+priv fn normalized_quat(q: [f32; 4], what: str) -> [f32; 4] fails { Error } {
+    if !(std.f32.is_finite(q[0]) && std.f32.is_finite(q[1]) && std.f32.is_finite(q[2]) && std.f32.is_finite(q[3])) {
+        fail err("${what} contains a non-finite component")
+    }
+    let qx: f64 = q[0].to_f64()
+    let qy: f64 = q[1].to_f64()
+    let qz: f64 = q[2].to_f64()
+    let qw: f64 = q[3].to_f64()
+    let len: f64 = std.f64.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if !std.f64.is_finite(len) || len <= 1.0e-12f64 {
+        fail err("${what} has zero or invalid length")
+    }
+    [
+        (qx / len).to_f32(),
+        (qy / len).to_f32(),
+        (qz / len).to_f32(),
+        (qw / len).to_f32(),
+    ]
+}
+
+priv fn check_f32(v: f32, what: str) fails { Error } {
+    if !std.f32.is_finite(v) {
+        fail err("${what} is not finite")
+    }
+}
+
+priv fn zero_inertia() -> [[f32; 3]; 3] {
+    [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32],
+    ]
+}
+
+priv fn diagonal_inverse(ixx: f64, iyy: f64, izz: f64) -> [[f32; 3]; 3] fails { Error } {
+    if !std.f64.is_finite(ixx) || !std.f64.is_finite(iyy) || !std.f64.is_finite(izz)
+        || ixx <= 0.0f64 || iyy <= 0.0f64 || izz <= 0.0f64 {
+        fail err("degenerate inertia tensor")
+    }
+    let r0: f64 = 1.0f64 / ixx
+    let r1: f64 = 1.0f64 / iyy
+    let r2: f64 = 1.0f64 / izz
+    if !std.f64.is_finite(r0) || !std.f64.is_finite(r1) || !std.f64.is_finite(r2) {
+        fail err("inertia tensor is not finite")
+    }
+    [
+        [r0.to_f32(), 0.0f32, 0.0f32],
+        [0.0f32, r1.to_f32(), 0.0f32],
+        [0.0f32, 0.0f32, r2.to_f32()],
+    ]
+}
+
+priv fn rotate_quat_vec3(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let w: f32 = q[3]
+    let bx: f32 = q[0]
+    let by: f32 = q[1]
+    let bz: f32 = q[2]
+    let b2: f32 = bx * bx + by * by + bz * bz
+    let db: f32 = v[0] * bx + v[1] * by + v[2] * bz
+    let s1: f32 = w * w - b2
+    let s2: f32 = db * 2.0f32
+    let s3: f32 = w * 2.0f32
+    let cx: f32 = by * v[2] - bz * v[1]
+    let cy: f32 = bz * v[0] - bx * v[2]
+    let cz: f32 = bx * v[1] - by * v[0]
+    [
+        v[0] * s1 + bx * s2 + cx * s3,
+        v[1] * s1 + by * s2 + cy * s3,
+        v[2] * s1 + bz * s2 + cz * s3,
+    ]
+}
+priv fn validate_triangles(vertices: [[f32; 3]], faces: [[u32; 3]], require_closed: bool) -> bool fails { Error } {
+    if vertices.len() == 0u64 {
+        fail err("shape has no vertices")
+    }
+    let vi: u64 = 0u64
+    while vi < vertices.len() {
+        check_vec3(vertices[vi], "vertex ${vi}")?
+        vi = vi + 1u64
+    }
+    if faces.len() == 0u64 {
+        fail err("shape has no faces")
+    }
+    let directed = Map.new<u64, u64>()
+    let fi: u64 = 0u64
+    while fi < faces.len() {
+        let f0: u32 = faces[fi][0]
+        let f1: u32 = faces[fi][1]
+        let f2: u32 = faces[fi][2]
+        if f0.to_u64() >= vertices.len() || f1.to_u64() >= vertices.len() || f2.to_u64() >= vertices.len() {
+            fail err("face ${fi} has an out-of-range vertex index")
+        }
+        if f0 == f1 || f1 == f2 || f0 == f2 {
+            fail err("face ${fi} repeats a vertex index")
+        }
+        let i0: u64 = f0.to_u64()
+        let i1: u64 = f1.to_u64()
+        let i2: u64 = f2.to_u64()
+        let ax: f32 = vertices[i0][0]
+        let ay: f32 = vertices[i0][1]
+        let az: f32 = vertices[i0][2]
+        let bx: f32 = vertices[i1][0]
+        let by: f32 = vertices[i1][1]
+        let bz: f32 = vertices[i1][2]
+        let cx: f32 = vertices[i2][0]
+        let cy: f32 = vertices[i2][1]
+        let cz: f32 = vertices[i2][2]
+        let e1x: f32 = bx - ax
+        let e1y: f32 = by - ay
+        let e1z: f32 = bz - az
+        let e2x: f32 = cx - ax
+        let e2y: f32 = cy - ay
+        let e2z: f32 = cz - az
+        let nx: f32 = e1y * e2z - e1z * e2y
+        let ny: f32 = e1z * e2x - e1x * e2z
+        let nz: f32 = e1x * e2y - e1y * e2x
+        let area2: f32 = nx * nx + ny * ny + nz * nz
+        if !std.f32.is_finite(area2) || area2 <= 0.0f32 {
+            fail err("face ${fi} is degenerate")
+        }
+        let k0: u64 = (i0 << 32u64) | i1
+        let c0: u64 = directed.lookup(k0) ?? 0u64
+        directed.insert(k0, c0 + 1u64)
+        let k1: u64 = (i1 << 32u64) | i2
+        let c1: u64 = directed.lookup(k1) ?? 0u64
+        directed.insert(k1, c1 + 1u64)
+        let k2: u64 = (i2 << 32u64) | i0
+        let c2: u64 = directed.lookup(k2) ?? 0u64
+        directed.insert(k2, c2 + 1u64)
+        fi = fi + 1u64
+    }
+    let closed: bool = for key in directed.keys_view() {
+        let k: u64 = key
+        let count: u64 = directed.lookup(k) ?? 0u64
+        if count != 1u64 {
+            break false
+        }
+        let u: u64 = k >> 32u64
+        let v: u64 = k & 0xffffffffu64
+        let rk: u64 = (v << 32u64) | u
+        let rev: u64 = directed.lookup(rk) ?? 0u64
+        if rev != 1u64 {
+            break false
+        }
+    } else {
+        true
+    }
+    if require_closed && !closed {
+        fail err("shape must be a closed, consistently wound manifold")
+    }
+    closed
+}
+pub fn pack_bodies(bodies: [Body], s: Settings) -> Packed fails { Error } {
+    let frames: u64 = s.frames.to_u64()
+    let packed = Packed {
+        states: Vec.new<u32>(),
+        info: Vec.new<u32>(),
+        triangles: Vec.new<u32>(),
+        keys: Vec.new<u32>(),
+        radii: Vec.new<f32>(),
+        coms: Vec.new<[f32; 3]>(),
+        has_poly: false,
+        shape_counts: [0u64, 0u64, 0u64, 0u64, 0u64],
+    }
+    let tri_total: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < bodies.len() {
+        let body = bodies[bi]
+        check_vec3(body.position, "body ${bi} position")?
+        check_vec3(body.velocity, "body ${bi} velocity")?
+        check_vec3(body.angular_velocity, "body ${bi} angular velocity")?
+        let q = normalized_quat(body.rotation, "body ${bi} rotation")?
+        if !std.f32.is_finite(body.mass) || body.mass < 0.0f32 {
+            fail err("body ${bi} mass must be finite and non-negative")
+        }
+        check_f32(body.friction, "body ${bi} friction")?
+        check_f32(body.restitution, "body ${bi} restitution")?
+        check_f32(body.linear_damping, "body ${bi} linear damping")?
+        check_f32(body.angular_damping, "body ${bi} angular damping")?
+        if body.friction < 0.0f32 {
+            fail err("body ${bi} friction must be non-negative")
+        }
+        if body.restitution < 0.0f32 || body.restitution > 1.0f32 {
+            fail err("body ${bi} restitution must be in [0, 1]")
+        }
+        if body.linear_damping < 0.0f32 || body.angular_damping < 0.0f32 {
+            fail err("body ${bi} damping must be non-negative")
+        }
+        let klen: u64 = body.keyframes.len()
+        let has_keys: bool = klen > 0u64
+        if has_keys {
+            if body.mass != 0.0f32 {
+                fail err("body ${bi} has keyframes but non-zero mass; kinematic bodies require mass=0")
+            }
+            if klen != frames {
+                fail err("body ${bi} has ${klen} keyframes, expected ${frames} (settings.frames)")
+            }
+        }
+        let mass: f64 = body.mass.to_f64()
+        let dim: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let com: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let inv_inertia: [[f32; 3]; 3] = zero_inertia()
+        let bounding: f32 = 0.0f32
+        let shape_id: u32 = 0u32
+        let tri_count: u64 = 0u64
+        let first_triangle: u64 = tri_total
+        match body.shape {
+            .Sphere { radius } => {
+                check_f32(radius, "body ${bi} sphere radius")?
+                if radius <= 0.0f32 {
+                    fail err("body ${bi} sphere radius must be positive")
+                }
+                shape_id = 0u32
+                bounding = radius
+                dim = [radius, 0.0f32, 0.0f32, bounding]
+                if body.mass > 0.0f32 {
+                    let r: f64 = radius.to_f64()
+                    let i: f64 = 0.4f64 * mass * r * r
+                    inv_inertia = diagonal_inverse(i, i, i)?
+                }
+            }
+            .Box { half } => {
+                check_vec3(half, "body ${bi} box half extents")?
+                if half[0] <= 0.0f32 || half[1] <= 0.0f32 || half[2] <= 0.0f32 {
+                    fail err("body ${bi} box half extents must be positive")
+                }
+                shape_id = 1u32
+                let hx0: f32 = half[0]
+                let hy0: f32 = half[1]
+                let hz0: f32 = half[2]
+                bounding = std.f32.sqrt(hx0 * hx0 + hy0 * hy0 + hz0 * hz0)
+                if !std.f32.is_finite(bounding) || bounding <= 0.0f32 {
+                    fail err("body ${bi} box has invalid bounding radius")
+                }
+                dim = [hx0, hy0, hz0, bounding]
+                if body.mass > 0.0f32 {
+                    let hx: f64 = hx0.to_f64()
+                    let hy: f64 = hy0.to_f64()
+                    let hz: f64 = hz0.to_f64()
+                    let ixx: f64 = mass / 3.0f64 * (hy * hy + hz * hz)
+                    let iyy: f64 = mass / 3.0f64 * (hx * hx + hz * hz)
+                    let izz: f64 = mass / 3.0f64 * (hx * hx + hy * hy)
+                    inv_inertia = diagonal_inverse(ixx, iyy, izz)?
+                }
+            }
+            .Capsule { radius, half_segment } => {
+                check_f32(radius, "body ${bi} capsule radius")?
+                check_f32(half_segment, "body ${bi} capsule half segment")?
+                if radius <= 0.0f32 || half_segment < 0.0f32 {
+                    fail err("body ${bi} capsule radius must be positive and half_segment non-negative")
+                }
+                shape_id = 2u32
+                bounding = radius + half_segment
+                if !std.f32.is_finite(bounding) || bounding <= 0.0f32 {
+                    fail err("body ${bi} capsule has invalid bounding radius")
+                }
+                dim = [radius, 0.0f32, half_segment, bounding]
+                if body.mass > 0.0f32 {
+                    let r: f64 = radius.to_f64()
+                    let h: f64 = half_segment.to_f64()
+                    let pi: f64 = std.f64.PI
+                    let r2: f64 = r * r
+                    let r3: f64 = r2 * r
+                    let r4: f64 = r2 * r2
+                    let r5: f64 = r4 * r
+                    let h2: f64 = h * h
+                    let h3: f64 = h2 * h
+                    let vol: f64 = pi * r2 * (2.0f64 * h + 4.0f64 * r / 3.0f64)
+                    let izz_unit: f64 = pi * (h * r4 + 8.0f64 / 15.0f64 * r5)
+                    let ixx_unit: f64 = pi
+                        * (h * r4 / 2.0f64
+                            + 2.0f64 / 3.0f64 * r2 * h3
+                            + 8.0f64 / 15.0f64 * r5
+                            + h * r4
+                            + 4.0f64 / 3.0f64 * h2 * r3)
+                    let ixx: f64 = mass * ixx_unit / vol
+                    let izz: f64 = mass * izz_unit / vol
+                    inv_inertia = diagonal_inverse(ixx, ixx, izz)?
+                }
+            }
+            .Hull { vertices, faces } => {
+                shape_id = 3u32
+                let closed = validate_triangles(vertices.view_of(), faces.view_of(), true)?
+                hull_validate(vertices.view_of(), faces.view_of())?
+                let props = solid_props(vertices.view_of(), faces.view_of(), body.mass, closed)?
+                com = props.com
+                inv_inertia = props.inv_inertia
+                bounding = props.bounding
+                dim = [bounding, 0.0f32, 0.0f32, bounding]
+                tri_count = faces.len()
+                let seen = Set.new<PackVertKey>()
+                let fi: u64 = 0u64
+                while fi < faces.len() {
+                    let i0: u64 = faces[fi][0].to_u64()
+                    let i1: u64 = faces[fi][1].to_u64()
+                    let i2: u64 = faces[fi][2].to_u64()
+                    let first0 = if seen.insert(pack_vert_key(vertices[i0], com)) { 1.0f32 } else { 0.0f32 }
+                    let first1 = if seen.insert(pack_vert_key(vertices[i1], com)) { 1.0f32 } else { 0.0f32 }
+                    let first2 = if seen.insert(pack_vert_key(vertices[i2], com)) { 1.0f32 } else { 0.0f32 }
+                    packed.triangles.push(std.f32.to_bits(vertices[i0][0] - com[0]))
+                    packed.triangles.push(std.f32.to_bits(vertices[i0][1] - com[1]))
+                    packed.triangles.push(std.f32.to_bits(vertices[i0][2] - com[2]))
+                    packed.triangles.push(std.f32.to_bits(first0))
+                    packed.triangles.push(std.f32.to_bits(vertices[i1][0] - com[0]))
+                    packed.triangles.push(std.f32.to_bits(vertices[i1][1] - com[1]))
+                    packed.triangles.push(std.f32.to_bits(vertices[i1][2] - com[2]))
+                    packed.triangles.push(std.f32.to_bits(first1))
+                    packed.triangles.push(std.f32.to_bits(vertices[i2][0] - com[0]))
+                    packed.triangles.push(std.f32.to_bits(vertices[i2][1] - com[1]))
+                    packed.triangles.push(std.f32.to_bits(vertices[i2][2] - com[2]))
+                    packed.triangles.push(std.f32.to_bits(first2))
+                    fi = fi + 1u64
+                }
+            }
+            .Mesh { vertices, faces } => {
+                if body.mass > 0.0f32 {
+                    fail err("body ${bi}: triangle mesh must be static or kinematic")
+                }
+                shape_id = 4u32
+                let closed = validate_triangles(vertices.view_of(), faces.view_of(), false)?
+                let props = solid_props(vertices.view_of(), faces.view_of(), body.mass, closed)?
+                com = props.com
+                inv_inertia = props.inv_inertia
+                bounding = props.bounding
+                dim = [bounding, 0.0f32, 0.0f32, bounding]
+                tri_count = faces.len()
+                let fi: u64 = 0u64
+                while fi < faces.len() {
+                    let i0: u64 = faces[fi][0].to_u64()
+                    let i1: u64 = faces[fi][1].to_u64()
+                    let i2: u64 = faces[fi][2].to_u64()
+                    packed.triangles.push(std.f32.to_bits(vertices[i0][0] - com[0]))
+                    packed.triangles.push(std.f32.to_bits(vertices[i0][1] - com[1]))
+                    packed.triangles.push(std.f32.to_bits(vertices[i0][2] - com[2]))
+                    packed.triangles.push(std.f32.to_bits(0.0f32))
+                    packed.triangles.push(std.f32.to_bits(vertices[i1][0] - com[0]))
+                    packed.triangles.push(std.f32.to_bits(vertices[i1][1] - com[1]))
+                    packed.triangles.push(std.f32.to_bits(vertices[i1][2] - com[2]))
+                    packed.triangles.push(std.f32.to_bits(0.0f32))
+                    packed.triangles.push(std.f32.to_bits(vertices[i2][0] - com[0]))
+                    packed.triangles.push(std.f32.to_bits(vertices[i2][1] - com[1]))
+                    packed.triangles.push(std.f32.to_bits(vertices[i2][2] - com[2]))
+                    packed.triangles.push(std.f32.to_bits(0.0f32))
+                    fi = fi + 1u64
+                }
+            }
+        }
+        tri_total = tri_total + tri_count
+        if tri_total > std.u32.MAX.to_u64() {
+            fail err("triangle buffer exceeds u32 indexing range")
+        }
+        if first_triangle > std.u32.MAX.to_u64() {
+            fail err("triangle offset exceeds u32 range")
+        }
+        if tri_count > std.u32.MAX.to_u64() {
+            fail err("triangle count exceeds u32 range")
+        }
+        let first_triangle_u32: u32 = first_triangle.to_u32()
+        let tri_count_u32: u32 = tri_count.to_u32()
+        let key_offset_plus_one: u32 = 0u32
+        if has_keys {
+            let key_vec4s: u64 = packed.keys.len() / 4u64
+            if key_vec4s >= std.u32.MAX.to_u64() {
+                fail err("keyframe buffer exceeds u32 indexing range")
+            }
+            let start: u64 = key_vec4s
+            if start + 1u64 > std.u32.MAX.to_u64() {
+                fail err("keyframe offset exceeds u32 range")
+            }
+            key_offset_plus_one = (start + 1u64).to_u32()
+            let ki: u64 = 0u64
+            while ki < body.keyframes.len() {
+                let pose = body.keyframes[ki]
+                check_vec3(pose.position, "body ${bi} keyframe ${ki} position")?
+                let kq = normalized_quat(pose.rotation, "body ${bi} keyframe ${ki} rotation")?
+                let rc = rotate_quat_vec3(kq, com)
+                let wc: [f32; 3] = [
+                    pose.position[0] + rc[0],
+                    pose.position[1] + rc[1],
+                    pose.position[2] + rc[2],
+                ]
+                check_vec3(wc, "body ${bi} keyframe ${ki} COM")?
+                packed.keys.push(std.f32.to_bits(wc[0]))
+                packed.keys.push(std.f32.to_bits(wc[1]))
+                packed.keys.push(std.f32.to_bits(wc[2]))
+                packed.keys.push(std.f32.to_bits(0.0f32))
+                packed.keys.push(std.f32.to_bits(kq[0]))
+                packed.keys.push(std.f32.to_bits(kq[1]))
+                packed.keys.push(std.f32.to_bits(kq[2]))
+                packed.keys.push(std.f32.to_bits(kq[3]))
+                ki = ki + 1u64
+            }
+        }
+        if !std.f32.is_finite(bounding) || bounding <= 0.0f32 {
+            fail err("body ${bi} has invalid bounding radius")
+        }
+        if !std.f32.is_finite(dim[0]) || !std.f32.is_finite(dim[1])
+            || !std.f32.is_finite(dim[2]) || !std.f32.is_finite(dim[3]) {
+            fail err("body ${bi} has non-finite shape dimensions")
+        }
+        let rc_w = rotate_quat_vec3(q, com)
+        let com_world: [f32; 3] = [
+            body.position[0] + rc_w[0],
+            body.position[1] + rc_w[1],
+            body.position[2] + rc_w[2],
+        ]
+        check_vec3(com_world, "body ${bi} world COM")?
+        let inv_mass: f32 = if body.mass > 0.0f32 {
+            let inv64: f64 = 1.0f64 / body.mass.to_f64()
+            inv64.to_f32()
+        } else {
+            0.0f32
+        }
+        if !std.f32.is_finite(inv_mass) {
+            fail err("body ${bi} inverse mass is not finite")
+        }
+        packed.states.push(std.f32.to_bits(com_world[0]))
+        packed.states.push(std.f32.to_bits(com_world[1]))
+        packed.states.push(std.f32.to_bits(com_world[2]))
+        packed.states.push(std.f32.to_bits(inv_mass))
+        packed.states.push(std.f32.to_bits(q[0]))
+        packed.states.push(std.f32.to_bits(q[1]))
+        packed.states.push(std.f32.to_bits(q[2]))
+        packed.states.push(std.f32.to_bits(q[3]))
+        packed.states.push(std.f32.to_bits(body.velocity[0]))
+        packed.states.push(std.f32.to_bits(body.velocity[1]))
+        packed.states.push(std.f32.to_bits(body.velocity[2]))
+        packed.states.push(std.f32.to_bits(0.0f32))
+        packed.states.push(std.f32.to_bits(body.angular_velocity[0]))
+        packed.states.push(std.f32.to_bits(body.angular_velocity[1]))
+        packed.states.push(std.f32.to_bits(body.angular_velocity[2]))
+        packed.states.push(std.f32.to_bits(0.0f32))
+        packed.info.push(std.f32.to_bits(dim[0]))
+        packed.info.push(std.f32.to_bits(dim[1]))
+        packed.info.push(std.f32.to_bits(dim[2]))
+        packed.info.push(std.f32.to_bits(dim[3]))
+        packed.info.push(std.f32.to_bits(body.friction))
+        packed.info.push(std.f32.to_bits(body.restitution))
+        packed.info.push(std.f32.to_bits(body.linear_damping))
+        packed.info.push(std.f32.to_bits(body.angular_damping))
+        packed.info.push(std.f32.to_bits(inv_inertia[0][0]))
+        packed.info.push(std.f32.to_bits(inv_inertia[1][0]))
+        packed.info.push(std.f32.to_bits(inv_inertia[2][0]))
+        packed.info.push(std.f32.to_bits(com[0]))
+        packed.info.push(std.f32.to_bits(inv_inertia[0][1]))
+        packed.info.push(std.f32.to_bits(inv_inertia[1][1]))
+        packed.info.push(std.f32.to_bits(inv_inertia[2][1]))
+        packed.info.push(std.f32.to_bits(com[1]))
+        packed.info.push(std.f32.to_bits(inv_inertia[0][2]))
+        packed.info.push(std.f32.to_bits(inv_inertia[1][2]))
+        packed.info.push(std.f32.to_bits(inv_inertia[2][2]))
+        packed.info.push(std.f32.to_bits(com[2]))
+        packed.info.push(shape_id)
+        packed.info.push(first_triangle_u32)
+        packed.info.push(tri_count_u32)
+        packed.info.push(key_offset_plus_one)
+        packed.radii.push(bounding)
+        packed.coms.push(com)
+        let si: u64 = shape_id.to_u64()
+        packed.shape_counts[si] = packed.shape_counts[si] + 1u64
+        if shape_id == 3u32 || shape_id == 4u32 {
+            packed.has_poly = true
+        }
+        bi = bi + 1u64
+    }
+    let ib: u64 = 0u64
+    while ib < bodies.len() {
+        let base: u64 = ib * 24u64
+        let wi: u64 = 0u64
+        while wi < 20u64 {
+            let x: f32 = std.f32.from_bits(packed.info[base + wi])
+            if !std.f32.is_finite(x) {
+                fail err("body ${ib} produced non-finite info")
+            }
+            wi = wi + 1u64
+        }
+        ib = ib + 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < tri_total {
+        let base: u64 = ti * 12u64
+        let wi: u64 = 0u64
+        while wi < 12u64 {
+            let x: f32 = std.f32.from_bits(packed.triangles[base + wi])
+            if !std.f32.is_finite(x) {
+                fail err("triangle ${ti} contains a non-finite component")
+            }
+            wi = wi + 1u64
+        }
+        ti = ti + 1u64
+    }
+    let key_vec4_total: u64 = packed.keys.len() / 4u64
+    let ki2: u64 = 0u64
+    while ki2 < key_vec4_total {
+        let base: u64 = ki2 * 4u64
+        let wi: u64 = 0u64
+        while wi < 4u64 {
+            let x: f32 = std.f32.from_bits(packed.keys[base + wi])
+            if !std.f32.is_finite(x) {
+                fail err("keyframe vec4 ${ki2} contains a non-finite component")
+            }
+            wi = wi + 1u64
+        }
+        ki2 = ki2 + 1u64
+    }
+    let sb: u64 = 0u64
+    while sb < bodies.len() {
+        let base: u64 = sb * 16u64
+        let wi: u64 = 0u64
+        while wi < 16u64 {
+            let x: f32 = std.f32.from_bits(packed.states[base + wi])
+            if !std.f32.is_finite(x) {
+                fail err("body ${sb} state contains a non-finite component")
+            }
+            wi = wi + 1u64
+        }
+        sb = sb + 1u64
+    }
+    packed
+}

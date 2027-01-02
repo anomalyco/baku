@@ -1,0 +1,734 @@
+/// Exact adaptive orientation and incircle predicates using expansion arithmetic.
+namespace ba_shape.csg
+
+priv const cp_splitter: f64 = 134_217_729.0
+priv const cp_error_bound: f64 = 1.0e-12
+
+priv fn cp_pow2(x: f64, k_in: i64) -> f64 {
+    if x == 0.0 || k_in == 0 { return x }
+    let result = x
+    let remaining = k_in
+    while remaining > 1000 {
+        result *= std.f64.from_bits((1000u64 + 1023u64) << 52u64)
+        remaining -= 1000
+    }
+    while remaining < -1000 {
+        result *= std.f64.from_bits((1023u64 - 1000u64) << 52u64)
+        remaining += 1000
+    }
+    if remaining > 0 {
+        result *= std.f64.from_bits((remaining + 1023i64).to_u64() << 52u64)
+    }
+    if remaining < 0 {
+        result *= std.f64.from_bits((remaining + 1023i64).to_u64() << 52u64)
+    }
+    result
+}
+
+priv fn cp_exponent(m: f64) -> i64 {
+    let bits = m.to_bits() & 0x7fff_ffff_ffff_ffff
+    let field = bits >> 52
+    if field == 0u64 { -1022 } else { field.to_i64() - 1023 }
+}
+
+priv fn cp_two_diff(a: f64, b: f64) -> (f64, f64) {
+    let x = a - b
+    let bvirt = a - x
+    let avirt = x + bvirt
+    let bround = bvirt - b
+    let around = a - avirt
+    let y = around + bround
+    (x, y)
+}
+
+priv fn cp_two_product(a: f64, b: f64) -> (f64, f64) {
+    let x = a * b
+    let c = cp_splitter * a
+    let abig = c - a
+    let ahi = c - abig
+    let alo = a - ahi
+    let d = cp_splitter * b
+    let dbig = d - b
+    let bhi = d - dbig
+    let blo = b - bhi
+    let err1 = x - ahi * bhi
+    let err2 = err1 - alo * bhi
+    let err3 = err2 - ahi * blo
+    let y = alo * blo - err3
+    (x, y)
+}
+
+/// Adds scalar b exactly to expansion exp and returns the resulting expansion.
+priv fn cp_grow_expansion(exp: Vec<f64>, b: f64) -> Vec<f64> {
+    if b == 0.0 { return exp.clone() }
+    let out: Vec<f64> = Vec.with_capacity(exp.len() + 1)
+    let q = b
+    let i: u64 = 0
+    while i < exp.len() {
+        let ei = exp[i]
+        let s = q + ei
+        let v = s - q
+        let h = (q - (s - v)) + (ei - v)
+        q = s
+        if h != 0.0 { out.push(h) }
+        i += 1
+    }
+    if q != 0.0 { out.push(q) }
+    out
+}
+
+/// Adds a * b * sgn exactly to the expansion.
+priv fn cp_add_two_product(exp: Vec<f64>, a: f64, b: f64, sgn: f64) -> Vec<f64> {
+    if a == 0.0 || b == 0.0 { return exp.clone() }
+    let (product, err) = cp_two_product(a, b)
+    let p = if sgn < 0.0 { -product } else { product }
+    let e = if sgn < 0.0 { -err } else { err }
+    let n1 = cp_grow_expansion(exp, p)
+    cp_grow_expansion(n1, e)
+}
+
+/// Adds (a0 + a1) * (b0 + b1) * sgn exactly to the expansion.
+priv fn cp_add_quad(
+    exp: Vec<f64>, a0: f64, a1: f64, b0: f64, b1: f64, sgn: f64,
+) -> Vec<f64> {
+    let n1 = cp_add_two_product(exp, a0, b0, sgn)
+    let n2 = cp_add_two_product(n1, a0, b1, sgn)
+    let n3 = cp_add_two_product(n2, a1, b0, sgn)
+    cp_add_two_product(n3, a1, b1, sgn)
+}
+
+/// Adds a * b * c * sgn exactly to the expansion.
+priv fn cp_add_triple_scalar(
+    exp: Vec<f64>, a: f64, b: f64, c: f64, sgn: f64,
+) -> Vec<f64> {
+    if a == 0.0 || b == 0.0 || c == 0.0 { return exp.clone() }
+    let (ab, ab_err) = cp_two_product(a, b)
+    let n1 = cp_add_two_product(exp, ab, c, sgn)
+    if ab_err == 0.0 { return n1 }
+    cp_add_two_product(n1, ab_err, c, sgn)
+}
+
+/// Adds (a0 + a1) * (b0 + b1) * (c0 + c1) * sgn exactly to the expansion.
+priv fn cp_add_triple_quad(
+    exp: Vec<f64>,
+    a0: f64, a1: f64,
+    b0: f64, b1: f64,
+    c0: f64, c1: f64,
+    sgn: f64,
+) -> Vec<f64> {
+    let avs: [f64; 2] = [a0, a1]
+    let bvs: [f64; 2] = [b0, b1]
+    let cvs: [f64; 2] = [c0, c1]
+    let n = exp.clone()
+    let i: u64 = 0
+    while i < 2 {
+        let j: u64 = 0
+        while j < 2 {
+            let k: u64 = 0
+            while k < 2 {
+                n = cp_add_triple_scalar(n, avs[i], bvs[j], cvs[k], sgn)
+                k += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+    n
+}
+
+/// Adds product of expansions a and b with sign sgn exactly to exp.
+priv fn cp_add_expansion_product(exp: Vec<f64>, a: Vec<f64>, b: Vec<f64>, sgn: f64) -> Vec<f64> {
+    let n = exp.clone()
+    let i: u64 = 0
+    while i < a.len() {
+        let ai = a[i]
+        let j: u64 = 0
+        while j < b.len() {
+            n = cp_add_two_product(n, ai, b[j], sgn)
+            j += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn cp_two_exp(hi: f64, lo: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(2)
+    if hi != 0.0 { out.push(hi) }
+    if lo != 0.0 { out.push(lo) }
+    out
+}
+
+priv fn cp_square_sum_two(hi_a: f64, lo_a: f64, hi_b: f64, lo_b: f64) -> Vec<f64> {
+    let ea = cp_two_exp(hi_a, lo_a)
+    let eb = cp_two_exp(hi_b, lo_b)
+    let out: Vec<f64> = Vec.new()
+    let n1 = cp_add_expansion_product(out, ea, ea, 1.0)
+    cp_add_expansion_product(n1, eb, eb, 1.0)
+}
+
+priv fn cp_cross_exp(ax: Vec<f64>, ay: Vec<f64>, bx: Vec<f64>, by: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    let n1 = cp_add_expansion_product(out, ax, by, 1.0)
+    cp_add_expansion_product(n1, ay, bx, -1.0)
+}
+
+priv fn cp_expansion_sign(exp: Vec<f64>) -> i32 {
+    let i = exp.len()
+    let scan = true
+    let sign = 0
+    while scan {
+        if i == 0 {
+            scan = false
+        } else {
+            i -= 1
+            let v = exp[i]
+            if v > 0.0 {
+                sign = 1
+                scan = false
+            } else if v < 0.0 {
+                sign = -1
+                scan = false
+            }
+        }
+    }
+    sign
+}
+
+priv fn cp_expansion_value(exp: Vec<f64>) -> f64 {
+    let total: f64 = 0.0
+    let i = exp.len()
+    while i > 0 {
+        i -= 1
+        total += exp[i]
+    }
+    total
+}
+
+priv fn cp_with_sign(v: f64, sign: i32) -> f64 {
+    if sign == 0 { return 0.0 }
+    if sign > 0 {
+        if v > 0.0 { v } else if v < 0.0 { -v } else { std.f64.MIN_POSITIVE }
+    } else {
+        if v < 0.0 { v } else if v > 0.0 { -v } else { -std.f64.MIN_POSITIVE }
+    }
+}
+
+priv fn cp_orient2d_eval(a: Vec2, b: Vec2, c: Vec2) -> (i32, f64) {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() { return (0, 0.0) }
+    let max_abs = std.f64.max(
+        std.f64.max(std.f64.max(a.x.abs(), a.y.abs()), std.f64.max(b.x.abs(), b.y.abs())),
+        std.f64.max(c.x.abs(), c.y.abs()),
+    )
+    if max_abs == 0.0 { return (0, 0.0) }
+    let exp = cp_exponent(max_abs)
+    let k = -exp
+    let ax = cp_pow2(a.x, k)
+    let ay = cp_pow2(a.y, k)
+    let bx = cp_pow2(b.x, k)
+    let by = cp_pow2(b.y, k)
+    let cx = cp_pow2(c.x, k)
+    let cy = cp_pow2(c.y, k)
+    let acx = ax - cx
+    let bcx = bx - cx
+    let acy = ay - cy
+    let bcy = by - cy
+    let detleft = acx * bcy
+    let detright = acy * bcx
+    let det = detleft - detright
+    let detsum = detleft.abs() + detright.abs()
+    if detsum == 0.0 { return (0, 0.0) }
+    let bound = cp_error_bound * detsum
+    if det > bound { return (1, cp_with_sign(cp_pow2(det, 2i64 * exp), 1)) }
+    if det < -bound { return (-1, cp_with_sign(cp_pow2(det, 2i64 * exp), -1)) }
+    let terms: Vec<f64> = Vec.with_capacity(32)
+    let (acx0, acx1) = cp_two_diff(ax, cx)
+    let (acy0, acy1) = cp_two_diff(ay, cy)
+    let (bcx0, bcx1) = cp_two_diff(bx, cx)
+    let (bcy0, bcy1) = cp_two_diff(by, cy)
+    let n1 = cp_add_quad(terms, acx0, acx1, bcy0, bcy1, 1.0)
+    let n2 = cp_add_quad(n1, acy0, acy1, bcx0, bcx1, -1.0)
+    let sign = cp_expansion_sign(n2)
+    let value = cp_with_sign(cp_pow2(cp_expansion_value(n2), 2i64 * exp), sign)
+    (sign, value)
+}
+
+priv fn cp_orient3d_eval(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> (i32, f64) {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() || !d.is_finite() { return (0, 0.0) }
+    let max_abs = std.f64.max(
+        std.f64.max(
+            std.f64.max(std.f64.max(a.x.abs(), a.y.abs()), a.z.abs()),
+            std.f64.max(std.f64.max(b.x.abs(), b.y.abs()), b.z.abs()),
+        ),
+        std.f64.max(
+            std.f64.max(std.f64.max(c.x.abs(), c.y.abs()), c.z.abs()),
+            std.f64.max(std.f64.max(d.x.abs(), d.y.abs()), d.z.abs()),
+        ),
+    )
+    if max_abs == 0.0 { return (0, 0.0) }
+    let exp = cp_exponent(max_abs)
+    let k = -exp
+    let ax = cp_pow2(a.x, k)
+    let ay = cp_pow2(a.y, k)
+    let az = cp_pow2(a.z, k)
+    let bx = cp_pow2(b.x, k)
+    let by = cp_pow2(b.y, k)
+    let bz = cp_pow2(b.z, k)
+    let cx = cp_pow2(c.x, k)
+    let cy = cp_pow2(c.y, k)
+    let cz = cp_pow2(c.z, k)
+    let dx = cp_pow2(d.x, k)
+    let dy = cp_pow2(d.y, k)
+    let dz = cp_pow2(d.z, k)
+    let ux = bx - ax
+    let uy = by - ay
+    let uz = bz - az
+    let vx = cx - ax
+    let vy = cy - ay
+    let vz = cz - az
+    let wx = dx - ax
+    let wy = dy - ay
+    let wz = dz - az
+    let det = ux * (vy * wz - vz * wy)
+        + uy * (vz * wx - vx * wz)
+        + uz * (vx * wy - vy * wx)
+    let permanent = ux.abs() * (vy.abs() * wz.abs() + vz.abs() * wy.abs())
+        + uy.abs() * (vz.abs() * wx.abs() + vx.abs() * wz.abs())
+        + uz.abs() * (vx.abs() * wy.abs() + vy.abs() * wx.abs())
+    if permanent == 0.0 { return (0, 0.0) }
+    let bound = cp_error_bound * permanent
+    if det > bound { return (1, cp_with_sign(cp_pow2(det, 3i64 * exp), 1)) }
+    if det < -bound { return (-1, cp_with_sign(cp_pow2(det, 3i64 * exp), -1)) }
+    let terms: Vec<f64> = Vec.with_capacity(256)
+    let (ux0, ux1) = cp_two_diff(bx, ax)
+    let (uy0, uy1) = cp_two_diff(by, ay)
+    let (uz0, uz1) = cp_two_diff(bz, az)
+    let (vx0, vx1) = cp_two_diff(cx, ax)
+    let (vy0, vy1) = cp_two_diff(cy, ay)
+    let (vz0, vz1) = cp_two_diff(cz, az)
+    let (wx0, wx1) = cp_two_diff(dx, ax)
+    let (wy0, wy1) = cp_two_diff(dy, ay)
+    let (wz0, wz1) = cp_two_diff(dz, az)
+    let n1 = cp_add_triple_quad(terms, ux0, ux1, vy0, vy1, wz0, wz1, 1.0)
+    let n2 = cp_add_triple_quad(n1, ux0, ux1, vz0, vz1, wy0, wy1, -1.0)
+    let n3 = cp_add_triple_quad(n2, uy0, uy1, vx0, vx1, wz0, wz1, -1.0)
+    let n4 = cp_add_triple_quad(n3, uy0, uy1, vz0, vz1, wx0, wx1, 1.0)
+    let n5 = cp_add_triple_quad(n4, uz0, uz1, vx0, vx1, wy0, wy1, 1.0)
+    let n6 = cp_add_triple_quad(n5, uz0, uz1, vy0, vy1, wx0, wx1, -1.0)
+    let sign = cp_expansion_sign(n6)
+    let value = cp_with_sign(cp_pow2(cp_expansion_value(n6), 3i64 * exp), sign)
+    (sign, value)
+}
+
+priv fn cp_incircle_eval(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> (i32, f64) {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() || !d.is_finite() { return (0, 0.0) }
+    let max_abs = std.f64.max(
+        std.f64.max(
+            std.f64.max(std.f64.max(a.x.abs(), a.y.abs()), std.f64.max(b.x.abs(), b.y.abs())),
+            std.f64.max(std.f64.max(c.x.abs(), c.y.abs()), std.f64.max(d.x.abs(), d.y.abs())),
+        ),
+        0.0,
+    )
+    if max_abs == 0.0 { return (0, 0.0) }
+    let exp = cp_exponent(max_abs)
+    let k = -exp
+    let ax = cp_pow2(a.x, k)
+    let ay = cp_pow2(a.y, k)
+    let bx = cp_pow2(b.x, k)
+    let by = cp_pow2(b.y, k)
+    let cx = cp_pow2(c.x, k)
+    let cy = cp_pow2(c.y, k)
+    let dx = cp_pow2(d.x, k)
+    let dy = cp_pow2(d.y, k)
+    let adx = ax - dx
+    let ady = ay - dy
+    let bdx = bx - dx
+    let bdy = by - dy
+    let cdx = cx - dx
+    let cdy = cy - dy
+    let al = adx * adx + ady * ady
+    let bl = bdx * bdx + bdy * bdy
+    let cl = cdx * cdx + cdy * cdy
+    let t_bc_xy = bdx * cdy
+    let t_bc_yx = bdy * cdx
+    let t_ca_xy = cdx * ady
+    let t_ca_yx = cdy * adx
+    let t_ab_xy = adx * bdy
+    let t_ab_yx = ady * bdx
+    let cross_bc = t_bc_xy - t_bc_yx
+    let cross_ca = t_ca_xy - t_ca_yx
+    let cross_ab = t_ab_xy - t_ab_yx
+    let det = al * cross_bc + bl * cross_ca + cl * cross_ab
+    let permanent = al.abs() * (t_bc_xy.abs() + t_bc_yx.abs())
+        + bl.abs() * (t_ca_xy.abs() + t_ca_yx.abs())
+        + cl.abs() * (t_ab_xy.abs() + t_ab_yx.abs())
+    if permanent == 0.0 { return (0, 0.0) }
+    let bound = cp_error_bound * permanent
+    if det > bound { return (1, cp_with_sign(cp_pow2(det, 4i64 * exp), 1)) }
+    if det < -bound { return (-1, cp_with_sign(cp_pow2(det, 4i64 * exp), -1)) }
+    let (adx0, adx1) = cp_two_diff(ax, dx)
+    let (ady0, ady1) = cp_two_diff(ay, dy)
+    let (bdx0, bdx1) = cp_two_diff(bx, dx)
+    let (bdy0, bdy1) = cp_two_diff(by, dy)
+    let (cdx0, cdx1) = cp_two_diff(cx, dx)
+    let (cdy0, cdy1) = cp_two_diff(cy, dy)
+    let adxe = cp_two_exp(adx0, adx1)
+    let adye = cp_two_exp(ady0, ady1)
+    let bdxe = cp_two_exp(bdx0, bdx1)
+    let bdye = cp_two_exp(bdy0, bdy1)
+    let cdxe = cp_two_exp(cdx0, cdx1)
+    let cdye = cp_two_exp(cdy0, cdy1)
+    let alift = cp_square_sum_two(adx0, adx1, ady0, ady1)
+    let blift = cp_square_sum_two(bdx0, bdx1, bdy0, bdy1)
+    let clift = cp_square_sum_two(cdx0, cdx1, cdy0, cdy1)
+    let cross_bc_e = cp_cross_exp(bdxe, bdye, cdxe, cdye)
+    let cross_ca_e = cp_cross_exp(cdxe, cdye, adxe, adye)
+    let cross_ab_e = cp_cross_exp(adxe, adye, bdxe, bdye)
+    let terms: Vec<f64> = Vec.with_capacity(256)
+    let n1 = cp_add_expansion_product(terms, alift, cross_bc_e, 1.0)
+    let n2 = cp_add_expansion_product(n1, blift, cross_ca_e, 1.0)
+    let n3 = cp_add_expansion_product(n2, clift, cross_ab_e, 1.0)
+    let sign = cp_expansion_sign(n3)
+    let value = cp_with_sign(cp_pow2(cp_expansion_value(n3), 4i64 * exp), sign)
+    (sign, value)
+}
+
+@derive(Copy)
+priv struct CpDyadic {
+    priv nonzero: bool = false
+    priv neg: bool = false
+    priv mant: u64 = 0
+    priv exp: i64 = 0
+}
+
+priv struct CpBig {
+    priv neg: bool = false
+    priv limbs: Vec<u32> = []
+}
+
+priv fn cp_big_zero() -> CpBig {
+    CpBig { neg: false, limbs: Vec.new<u32>() }
+}
+
+priv fn cp_big_trim(words: Vec<u32>) -> Vec<u32> {
+    let out = words.clone()
+    while out.len() > 0u64 && out[out.len() - 1u64] == 0u32 {
+        out.truncate(out.len() - 1u64)
+    }
+    out
+}
+
+priv fn cp_big_mag_cmp(a: Vec<u32>, b: Vec<u32>) -> i32 {
+    if a.len() > b.len() { return 1 }
+    if a.len() < b.len() { return -1 }
+    let i = a.len()
+    while i > 0u64 {
+        i -= 1u64
+        if a[i] > b[i] { return 1 }
+        if a[i] < b[i] { return -1 }
+    }
+    0
+}
+
+priv fn cp_big_mag_add(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let out: Vec<u32> = Vec.with_capacity(n + 1u64)
+    let carry: u64 = 0
+    for i in 0..n {
+        let av = if i < a.len() { a[i].to_u64() } else { 0u64 }
+        let bv = if i < b.len() { b[i].to_u64() } else { 0u64 }
+        let sum = av + bv + carry
+        out.push((sum & 0xffff_ffffu64).to_u32())
+        carry = sum >> 32u64
+    }
+    if carry != 0u64 { out.push(carry.to_u32()) }
+    cp_big_trim(out)
+}
+
+priv fn cp_big_mag_sub(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(a.len())
+    let borrow: i64 = 0
+    for i in 0..a.len() {
+        let av = a[i].to_i64()
+        let bv = if i < b.len() { b[i].to_i64() } else { 0i64 }
+        let diff = av - bv - borrow
+        if diff < 0i64 {
+            out.push((diff + 4_294_967_296i64).to_u32())
+            borrow = 1i64
+        } else {
+            out.push(diff.to_u32())
+            borrow = 0i64
+        }
+    }
+    cp_big_trim(out)
+}
+
+priv fn cp_big_neg(a: CpBig) -> CpBig {
+    if a.limbs.len() == 0u64 { return cp_big_zero() }
+    CpBig { neg: !a.neg, limbs: a.limbs.clone() }
+}
+
+priv fn cp_big_add(a: CpBig, b: CpBig) -> CpBig {
+    if a.limbs.len() == 0u64 { return CpBig { neg: b.neg, limbs: b.limbs.clone() } }
+    if b.limbs.len() == 0u64 { return CpBig { neg: a.neg, limbs: a.limbs.clone() } }
+    if a.neg == b.neg {
+        return CpBig { neg: a.neg, limbs: cp_big_mag_add(a.limbs, b.limbs) }
+    }
+    let cmp = cp_big_mag_cmp(a.limbs, b.limbs)
+    if cmp == 0 { return cp_big_zero() }
+    if cmp > 0 {
+        CpBig { neg: a.neg, limbs: cp_big_mag_sub(a.limbs, b.limbs) }
+    } else {
+        CpBig { neg: b.neg, limbs: cp_big_mag_sub(b.limbs, a.limbs) }
+    }
+}
+
+priv fn cp_big_sub(a: CpBig, b: CpBig) -> CpBig {
+    cp_big_add(a, cp_big_neg(b))
+}
+
+priv fn cp_big_mul(a: CpBig, b: CpBig) -> CpBig {
+    if a.limbs.len() == 0u64 || b.limbs.len() == 0u64 { return cp_big_zero() }
+    let n = a.limbs.len() + b.limbs.len()
+    let out = Vec.filled<u32>(n, 0u32)
+    for i in 0..a.limbs.len() {
+        let ai = a.limbs[i].to_u64()
+        let carry: u64 = 0
+        for j in 0..b.limbs.len() {
+            let idx = i + j
+            let cur = ai * b.limbs[j].to_u64() + out[idx].to_u64() + carry
+            out[idx] = (cur & 0xffff_ffffu64).to_u32()
+            carry = cur >> 32u64
+        }
+        out[i + b.limbs.len()] = carry.to_u32()
+    }
+    CpBig { neg: a.neg != b.neg, limbs: cp_big_trim(out) }
+}
+
+priv fn cp_big_sign(a: CpBig) -> i32 {
+    if a.limbs.len() == 0u64 { return 0 }
+    if a.neg { -1 } else { 1 }
+}
+
+priv fn cp_dyadic(x: f64) -> CpDyadic {
+    let bits = x.to_bits()
+    let neg = (bits >> 63u64) != 0u64
+    let abs_bits = bits & 0x7fff_ffff_ffff_ffffu64
+    let field = abs_bits >> 52u64
+    let frac = abs_bits & 0x000f_ffff_ffff_ffffu64
+    if field == 0u64 {
+        if frac == 0u64 {
+            return CpDyadic { nonzero: false, neg: false, mant: 0u64, exp: 0i64 }
+        }
+        return CpDyadic { nonzero: true, neg, mant: frac, exp: -1074i64 }
+    }
+    CpDyadic {
+        nonzero: true
+        neg
+        mant: (1u64 << 52u64) | frac
+        exp: field.to_i64() - 1023i64 - 52i64
+    }
+}
+
+priv fn cp_big_shl(words: Vec<u32>, shift_bits: i64) -> Vec<u32> {
+    if words.len() == 0u64 || shift_bits <= 0i64 { return words.clone() }
+    let ws = (shift_bits / 32i64).to_u64()
+    let bs = (shift_bits % 32i64).to_u64()
+    let out = Vec.filled<u32>(ws + words.len() + 1u64, 0u32)
+    for i in 0..words.len() {
+        let w = words[i].to_u64()
+        let idx = ws + i
+        let low = (w << bs) & 0xffff_ffffu64
+        out[idx] = (out[idx].to_u64() | low).to_u32()
+        if bs > 0u64 {
+            let high = w >> (32u64 - bs)
+            out[idx + 1u64] = (out[idx + 1u64].to_u64() | high).to_u32()
+        }
+    }
+    cp_big_trim(out)
+}
+
+priv fn cp_big_of(d: CpDyadic, common: i64) -> CpBig {
+    if !d.nonzero || d.mant == 0u64 { return cp_big_zero() }
+    let words: Vec<u32> = Vec.with_capacity(2)
+    words.push((d.mant & 0xffff_ffffu64).to_u32())
+    let hi = d.mant >> 32u64
+    if hi != 0u64 { words.push(hi.to_u32()) }
+    CpBig { neg: d.neg, limbs: cp_big_shl(words, d.exp - common) }
+}
+
+priv fn cp_needs_exact(values: [f64; 12], count: u64, degree: i64) -> bool {
+    let any = false
+    let min_exp = 0i64
+    let max_exp = 0i64
+    for i in 0..count {
+        let x = values[i]
+        if x == 0.0 { continue }
+        let abs_bits = x.to_bits() & 0x7fff_ffff_ffff_ffffu64
+        let field = abs_bits >> 52u64
+        if field == 0u64 { return true }
+        if field == 0x7ffu64 { return false }
+        let e = field.to_i64() - 1023i64
+        if !any {
+            min_exp = e
+            max_exp = e
+            any = true
+        } else {
+            if e < min_exp { min_exp = e }
+            if e > max_exp { max_exp = e }
+        }
+    }
+    if !any { return false }
+    // Reserve 64 exponent bits for expansion error terms at the determinant degree.
+    (max_exp - min_exp + 64i64) * degree > 1022i64
+}
+
+priv fn cp_exact_orient2d_sign(a: Vec2, b: Vec2, c: Vec2) -> i32 {
+    let vals: [f64; 12] = [a.x, a.y, b.x, b.y, c.x, c.y, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let ds: Vec<CpDyadic> = Vec.with_capacity(6u64)
+    let any = false
+    let common = 0i64
+    for i in 0..6u64 {
+        let d = cp_dyadic(vals[i])
+        ds.push(d)
+        if d.nonzero && (!any || d.exp < common) {
+            common = d.exp
+            any = true
+        }
+    }
+    if !any { return 0 }
+    let ax = cp_big_of(ds[0], common)
+    let ay = cp_big_of(ds[1], common)
+    let bx = cp_big_of(ds[2], common)
+    let by = cp_big_of(ds[3], common)
+    let cx = cp_big_of(ds[4], common)
+    let cy = cp_big_of(ds[5], common)
+    let acx = cp_big_sub(ax, cx)
+    let acy = cp_big_sub(ay, cy)
+    let bcx = cp_big_sub(bx, cx)
+    let bcy = cp_big_sub(by, cy)
+    let det = cp_big_sub(cp_big_mul(acx, bcy), cp_big_mul(acy, bcx))
+    cp_big_sign(det)
+}
+
+priv fn cp_exact_orient3d_sign(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> i32 {
+    let vals: [f64; 12] = [a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, d.x, d.y, d.z]
+    let ds: Vec<CpDyadic> = Vec.with_capacity(12u64)
+    let any = false
+    let common = 0i64
+    for i in 0..12u64 {
+        let dy = cp_dyadic(vals[i])
+        ds.push(dy)
+        if dy.nonzero && (!any || dy.exp < common) {
+            common = dy.exp
+            any = true
+        }
+    }
+    if !any { return 0 }
+    let ax = cp_big_of(ds[0], common)
+    let ay = cp_big_of(ds[1], common)
+    let az = cp_big_of(ds[2], common)
+    let bx = cp_big_of(ds[3], common)
+    let by = cp_big_of(ds[4], common)
+    let bz = cp_big_of(ds[5], common)
+    let cx = cp_big_of(ds[6], common)
+    let cy = cp_big_of(ds[7], common)
+    let cz = cp_big_of(ds[8], common)
+    let dx = cp_big_of(ds[9], common)
+    let dyb = cp_big_of(ds[10], common)
+    let dz = cp_big_of(ds[11], common)
+    let ux = cp_big_sub(bx, ax)
+    let uy = cp_big_sub(by, ay)
+    let uz = cp_big_sub(bz, az)
+    let vx = cp_big_sub(cx, ax)
+    let vy = cp_big_sub(cy, ay)
+    let vz = cp_big_sub(cz, az)
+    let wx = cp_big_sub(dx, ax)
+    let wy = cp_big_sub(dyb, ay)
+    let wz = cp_big_sub(dz, az)
+    let t0 = cp_big_mul(ux, cp_big_sub(cp_big_mul(vy, wz), cp_big_mul(vz, wy)))
+    let t1 = cp_big_mul(uy, cp_big_sub(cp_big_mul(vz, wx), cp_big_mul(vx, wz)))
+    let t2 = cp_big_mul(uz, cp_big_sub(cp_big_mul(vx, wy), cp_big_mul(vy, wx)))
+    let det = cp_big_add(cp_big_add(t0, t1), t2)
+    cp_big_sign(det)
+}
+
+priv fn cp_exact_incircle_sign(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> i32 {
+    let vals: [f64; 12] = [a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y, 0.0, 0.0, 0.0, 0.0]
+    let ds: Vec<CpDyadic> = Vec.with_capacity(8u64)
+    let any = false
+    let common = 0i64
+    for i in 0..8u64 {
+        let dy = cp_dyadic(vals[i])
+        ds.push(dy)
+        if dy.nonzero && (!any || dy.exp < common) {
+            common = dy.exp
+            any = true
+        }
+    }
+    if !any { return 0 }
+    let ax = cp_big_of(ds[0], common)
+    let ay = cp_big_of(ds[1], common)
+    let bx = cp_big_of(ds[2], common)
+    let by = cp_big_of(ds[3], common)
+    let cx = cp_big_of(ds[4], common)
+    let cy = cp_big_of(ds[5], common)
+    let dx = cp_big_of(ds[6], common)
+    let dyb = cp_big_of(ds[7], common)
+    let adx = cp_big_sub(ax, dx)
+    let ady = cp_big_sub(ay, dyb)
+    let bdx = cp_big_sub(bx, dx)
+    let bdy = cp_big_sub(by, dyb)
+    let cdx = cp_big_sub(cx, dx)
+    let cdy = cp_big_sub(cy, dyb)
+    let al = cp_big_add(cp_big_mul(adx, adx), cp_big_mul(ady, ady))
+    let bl = cp_big_add(cp_big_mul(bdx, bdx), cp_big_mul(bdy, bdy))
+    let cl = cp_big_add(cp_big_mul(cdx, cdx), cp_big_mul(cdy, cdy))
+    let cross_bc = cp_big_sub(cp_big_mul(bdx, cdy), cp_big_mul(bdy, cdx))
+    let cross_ca = cp_big_sub(cp_big_mul(cdx, ady), cp_big_mul(cdy, adx))
+    let cross_ab = cp_big_sub(cp_big_mul(adx, bdy), cp_big_mul(ady, bdx))
+    let t0 = cp_big_mul(al, cross_bc)
+    let t1 = cp_big_mul(bl, cross_ca)
+    let t2 = cp_big_mul(cl, cross_ab)
+    let det = cp_big_add(cp_big_add(t0, t1), t2)
+    cp_big_sign(det)
+}
+
+/// Exact-sign 2D orientation determinant of counter-clockwise (a, b, c).
+pub fn orient2d(a: Vec2, b: Vec2, c: Vec2) -> f64 {
+    cp_orient2d_eval(a, b, c).1
+}
+
+/// Exact sign of the 2D orientation determinant: 1 counter-clockwise, -1 clockwise, 0 collinear.
+pub fn orient2d_sign(a: Vec2, b: Vec2, c: Vec2) -> i32 {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() { return 0 }
+    let vals: [f64; 12] = [a.x, a.y, b.x, b.y, c.x, c.y, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if cp_needs_exact(vals, 6u64, 2i64) { return cp_exact_orient2d_sign(a, b, c) }
+    cp_orient2d_eval(a, b, c).0
+}
+
+/// Exact-sign 3D orientation determinant dot(cross(b - a, c - a), d - a).
+pub fn orient3d(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> f64 {
+    cp_orient3d_eval(a, b, c, d).1
+}
+
+/// Exact sign of the 3D orientation determinant.
+pub fn orient3d_sign(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> i32 {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() || !d.is_finite() { return 0 }
+    let vals: [f64; 12] = [a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, d.x, d.y, d.z]
+    if cp_needs_exact(vals, 12u64, 3i64) { return cp_exact_orient3d_sign(a, b, c, d) }
+    cp_orient3d_eval(a, b, c, d).0
+}
+
+/// Exact-sign incircle determinant: positive when d lies inside the circumcircle of CCW (a, b, c).
+pub fn incircle(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
+    cp_incircle_eval(a, b, c, d).1
+}
+
+/// Exact sign of the incircle determinant.
+pub fn incircle_sign(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> i32 {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() || !d.is_finite() { return 0 }
+    let vals: [f64; 12] = [a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y, 0.0, 0.0, 0.0, 0.0]
+    if cp_needs_exact(vals, 8u64, 4i64) { return cp_exact_incircle_sign(a, b, c, d) }
+    cp_incircle_eval(a, b, c, d).0
+}

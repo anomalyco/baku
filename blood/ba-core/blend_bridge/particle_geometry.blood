@@ -1,0 +1,3172 @@
+namespace ba_core.blend_bridge.particle_geometry
+
+//! A particle system emits a second surface, not an edit to the emitter's
+//! polygon cage. Merge only after both surfaces are in triangle space.
+//!
+//! Saved hair paths and saved object/collection particle instances are
+//! evaluated from the ParticleSystem/ParticleSettings/ParticleData records
+//! stored in the blend. Missing simulation caches are not regenerated and
+//! child particles are not synthesized.
+
+priv const PART_EMITTER: i64 = 0i64
+priv const PART_HAIR: i64 = 2i64
+priv const PART_DRAW_NOT: i64 = 0i64
+priv const PART_DRAW_HALO: i64 = 1i64
+priv const PART_DRAW_LINE: i64 = 5i64
+priv const PART_DRAW_PATH: i64 = 6i64
+priv const PART_DRAW_OB: i64 = 7i64
+priv const PART_DRAW_GR: i64 = 8i64
+priv const PART_DRAW_GLOBAL_OB: i64 = 2i64
+priv const PART_DRAW_COUNT_GR: i64 = 64i64
+priv const PART_DRAW_ROTATE_OB: i64 = 128i64
+priv const PART_DRAW_PARENT: i64 = 256i64
+priv const PART_DRAW_RAND_GR: i64 = 1024i64
+priv const PART_DRAW_VEL_LENGTH: i64 = 4096i64
+priv const PART_DRAW_WHOLE_GR: i64 = 16384i64
+priv const PART_DRAW_NO_SCALE_OB: i64 = 65536i64
+priv const PART_ROT_VEL: i64 = 2i64
+priv const PSYS_DISABLED: i64 = 8192i64
+priv const PSYS_DELETE: i64 = 256i64
+priv const COLLECTION_HIDE_RENDER: i64 = 8i64
+priv const OB_DUPLI_FLAG_RENDER: u8 = 2u8
+
+pub struct Rng {
+    pub state: u64,
+}
+
+struct InstanceProto {
+    geometry: [u8; 16],
+    name: [u8; 32],
+    world: math.Mat4,
+    translation: math.Vec3,
+    track: i16,
+    up: i16,
+    visibility: u32,
+}
+
+struct Prototype {
+    mesh: ba_scene_graph.Mesh,
+    world: math.Mat4,
+    translation: math.Vec3,
+    track: i16,
+    up: i16,
+}
+
+@overflow(wrap)
+pub fn Rng.step(mut r: Rng) -> u32 {
+    r.state = std.u64.wrapping_add(
+        std.u64.wrapping_mul(r.state, 0x5deece66du64),
+        11u64,
+    ) & 0xffff_ffff_ffffu64
+    return (r.state >> 17u64).to_u32()
+}
+
+@overflow(wrap)
+pub fn Rng.int(mut r: Rng) -> i32 {
+    return Rng.step(mut r).to_i32()
+}
+
+@overflow(wrap)
+pub fn Rng.float(mut r: Rng) -> f32 {
+    return Rng.int(mut r).to_f32() / 2147483648.0f32
+}
+
+@overflow(wrap)
+priv fn pg_seed(v: u32) -> u64 {
+    let h = ba_core.blend_bridge.noise_geometry.HASH[(v & 255u32).to_u64()].to_u32()
+    let mixed = std.u32.wrapping_add(v, h)
+    return (mixed.to_u64() << 16u64) | 0x330eu64
+}
+
+@overflow(wrap)
+pub fn Rng.new_srandom(v: u32) -> Rng {
+    let rng = Rng { state: pg_seed(v) }
+    let s1 = Rng.step(mut rng)
+    rng.state = pg_seed(s1)
+    let s2 = Rng.step(mut rng)
+    rng.state = pg_seed(s2)
+    return rng
+}
+
+@overflow(wrap)
+priv fn pg_draw_int(mut r: u64) -> u32 {
+    r = std.u64.wrapping_add(
+        std.u64.wrapping_mul(r, 0x5deece66du64),
+        11u64,
+    ) & 0xffff_ffff_ffffu64
+    return (r >> 17u64).to_u32()
+}
+
+priv struct ParticleTables {
+    base: [f32; 1024],
+    offset: [u32; 1024],
+    multiplier: [u32; 1024],
+}
+
+@overflow(wrap)
+priv fn pg_frand_tables() -> ParticleTables {
+    let rng = Rng.new_srandom(5831u32)
+    let base: [f32; 1024] = [0.0f32; 1024]
+    let offset: [u32; 1024] = [0u32; 1024]
+    let multiplier: [u32; 1024] = [0u32; 1024]
+    let i = 0u64
+    while i < 1024u64 {
+        base[i] = Rng.float(mut rng)
+        offset[i] = Rng.int(mut rng).to_u32()
+        multiplier[i] = Rng.int(mut rng).to_u32()
+        i += 1u64
+    }
+    return ParticleTables { base: base, offset: offset, multiplier: multiplier }
+}
+
+@overflow(wrap)
+pub fn psys_frand(system_seed: i64, seed: u32) -> f32 {
+    let tables = pg_frand_tables()
+    let index = ba_core.rem_euclid_i64(system_seed, 1024i64).to_u64()
+    let mixed = std.u32.wrapping_add(
+        tables.offset[index],
+        std.u32.wrapping_mul(seed, tables.multiplier[index]),
+    )
+    let at = (mixed % 1024u32).to_u64()
+    return tables.base[at]
+}
+
+priv fn pg_v3_arr(v: math.Vec3) -> [f32; 3] {
+    return [v.x, v.y, v.z]
+}
+
+priv fn pg_transform_normal(normal: math.Mat4, p: [f32; 3]) -> [f32; 3] {
+    let v = normal.transform_vector3(ba_core.v3_arr(p)).normalize_or_zero()
+    return pg_v3_arr(v)
+}
+
+priv fn pg_resize_uv(mut v: Vec<[f32; 2]>, new_len: u64, fill: [f32; 2]) {
+    if new_len < v.len() {
+        v.truncate(new_len)
+        return
+    }
+    while v.len() < new_len {
+        v.push(fill)
+    }
+}
+
+priv fn instance_object(part: ba_blend.Value) -> u64 {
+    if part.field("instance_object") is .Some(_) {
+        return part.ptr("instance_object")
+    }
+    return part.ptr("dup_ob")
+}
+
+priv fn instance_collection(part: ba_blend.Value) -> Option<ba_blend.Value> {
+    if part.field("instance_collection") is .Some(_) {
+        return part.follow("instance_collection")
+    }
+    return part.follow("dup_group")
+}
+
+// Renamed from dupliweights to instance_weights in dna_rename_defs.h.
+priv fn instance_weights_field(part: ba_blend.Value) -> str {
+    if part.field("instance_weights") is .Some(_) {
+        return "instance_weights"
+    }
+    return "dupliweights"
+}
+
+priv fn prototype_ids(
+    file: ba_blend.Blend,
+    part: ba_blend.Value,
+) -> Result<Vec<u64>, ba_core.Error> {
+    let ids = Vec.new<u64>()
+    let ren_as = part.int("ren_as")
+    if ren_as == PART_DRAW_OB {
+        let ob = instance_object(part)
+        if ob != 0u64 {
+            ids.push(ob)
+        }
+    } else if ren_as == PART_DRAW_GR {
+        let coll_old: u64 = 0u64
+        match instance_collection(part) {
+            .Some(v) => {
+                coll_old = v.old
+            }
+            .None => {}
+        }
+        let members = Vec.new<u64>()
+        let seen = Set.new<u64>()
+        collection_members(file, coll_old, mut members, mut seen)?
+        let draw = part.int("draw")
+        if (draw & PART_DRAW_COUNT_GR) != 0i64 && (draw & PART_DRAW_WHOLE_GR) == 0i64 {
+            let order = collection_order(file, coll_old)
+            let cache = Vec.with_capacity<u64>(order.len())
+            let oi = 0u64
+            while oi < order.len() {
+                cache.push(order[oi].0)
+                oi += 1u64
+            }
+            let member_set = Set.new<u64>()
+            let mi = 0u64
+            while mi < members.len() {
+                member_set.insert(members[mi])
+                mi += 1u64
+            }
+            let weights = part.list(instance_weights_field(part))
+            if weights.len() == 0u64 {
+                let i = 0u64
+                while i < members.len() {
+                    ids.push(members[i])
+                    i += 1u64
+                }
+            } else {
+                let wi = 0u64
+                while wi < weights.len() {
+                    let weight = weights[wi]
+                    wi += 1u64
+                    let ptr = weight.ptr("ob")
+                    let old: u64 = if ptr != 0u64 {
+                        ptr
+                    } else {
+                        let idx = weight.int("index")
+                        if idx >= 0i64 && idx.to_u64() < cache.len() {
+                            cache[idx.to_u64()]
+                        } else {
+                            0u64
+                        }
+                    }
+                    let count = weight.int("count")
+                    if old == 0u64 || count <= 0i64 || !member_set.contains(old) {
+                        continue
+                    }
+                    let n = count.to_u64()
+                    let k = 0u64
+                    while k < n {
+                        ids.push(old)
+                        k += 1u64
+                    }
+                }
+            }
+        } else {
+            let i = 0u64
+            while i < members.len() {
+                ids.push(members[i])
+                i += 1u64
+            }
+        }
+    }
+    return .Ok(ids)
+}
+
+pub fn bind(file: ba_blend.Blend, mut objects: [ba_blend.Object]) {
+    for object in mut objects {
+        let mod_olds = Vec.new<u64>()
+        let mi = 0u64
+        while mi < object.modifiers.len() {
+            let m = object.modifiers[mi]
+            if m.show_render && m.kind == "PARTICLE_SYSTEM" {
+                mod_olds.push(m.old)
+            }
+            mi += 1u64
+        }
+        if mod_olds.is_empty() {
+            continue
+        }
+        let materials = Set.new<u64>()
+        let si = 0u64
+        while si < object.material_slots.len() {
+            materials.insert(object.material_slots[si].material)
+            si += 1u64
+        }
+        let moi = 0u64
+        while moi < mod_olds.len() {
+            let mod_old = mod_olds[moi]
+            moi += 1u64
+            let part_opt: Option<ba_blend.Value> = .None
+            let mod_opt = file.get(mod_old)
+            if mod_opt is .Some(m) {
+                let sys_opt = m.follow("psys")
+                if sys_opt is .Some(s) {
+                    if s.follow("part") is .Some(p) {
+                        part_opt = .Some(p)
+                    }
+                }
+            }
+            let .Some(part) = part_opt else {
+                continue
+            }
+            let ids_res = prototype_ids(file, part)
+            let .Ok(ids) = ids_res else {
+                continue
+            }
+            if ids.is_empty() {
+                continue
+            }
+            if materials.is_empty() {
+                materials.insert(0u64)
+                object.material_slots.push(ba_blend.MaterialSlot {
+                    index: 0u64,
+                    material: 0u64,
+                    name: "",
+                    linked_to_object: true,
+                })
+            }
+            let ii = 0u64
+            while ii < ids.len() {
+                let id = ids[ii]
+                ii += 1u64
+                let src_opt = render_visible_object(file, id)
+                let .Some(source) = src_opt else {
+                    continue
+                }
+                let ids_count = if source.material_slots.is_empty() { 1u64 } else { source.material_slots.len() }
+                let sj = 0u64
+                while sj < ids_count {
+                    let material: u64 = if source.material_slots.is_empty() {
+                        0u64
+                    } else {
+                        source.material_slots[sj].material
+                    }
+                    if materials.insert(material) {
+                        object.material_slots.push(ba_blend.MaterialSlot {
+                            index: object.material_slots.len(),
+                            material: material,
+                            name: "",
+                            linked_to_object: true,
+                        })
+                    }
+                    sj += 1u64
+                }
+            }
+        }
+    }
+}
+
+pub fn is_path_hair(file: ba_blend.Blend, modifier_old: u64) -> bool {
+    let .Some(m) = file.get(modifier_old) else {
+        return false
+    }
+    let .Some(s) = m.follow("psys") else {
+        return false
+    }
+    let .Some(p) = s.follow("part") else {
+        return false
+    }
+    return p.int("type") == PART_HAIR && p.int("ren_as") == PART_DRAW_PATH
+}
+
+pub fn lower(
+    modifier: ba_blend.Value,
+    owner: ba_blend.Object,
+    mut source: ba_blend.Mesh,
+    slots: [[u8; 16]],
+    mut remaining: u64,
+) -> Result<ba_scene_graph.Mesh, ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let src_cost0 = source.corner_verts.len()
+    let src_cost1 = source.positions.len()
+    let src_cost = if src_cost0 > src_cost1 { src_cost0 } else { src_cost1 }
+    ba_core.blend_bridge.eval.charge(mut remaining, src_cost)?
+    let .Some(system) = modifier.follow("psys") else {
+        return .Err(ba_core.err("missing particle system"))
+    }
+    let .Some(part) = system.follow("part") else {
+        return .Err(ba_core.err("missing particle settings"))
+    }
+    ba_core.ensure(
+        modifier.ty == "ParticleSystemModifierData"
+            && system.ty == "ParticleSystem"
+            && part.ty == "ParticleSettings",
+        "invalid particle system",
+    )?
+    let slot_list = slots.to_vec()
+    let mesh = ba_core.blend_bridge.geometry.lower(source, move slot_list)?
+    // BKE_object_visibility: the emitter itself can be hidden in renders.
+    if (owner.duplicator_visibility_flag & OB_DUPLI_FLAG_RENDER) == 0u8 {
+        mesh.positions.clear()
+        mesh.indices.clear()
+        mesh.normals.clear()
+        mesh.corner_normals = false
+        mesh.uv.clear()
+        mesh.tri_material.clear()
+        mesh.tri_flags.clear()
+    }
+    let kind = part.int("type")
+    let ren_as = part.int("ren_as")
+    if kind == PART_HAIR && ren_as == PART_DRAW_PATH {
+        // Native Cycles Curves strands are staged separately by particle_hair::stage
+        // in render mode; keep the legacy parent-tube approximation for direct
+        // mesh-only lowering when applicable.
+        let hair_opt = ba_blend.particle_paths(modifier, source, mut remaining)
+        match move hair_opt {
+            .Some(hair) => {
+                let slot_list2 = slots.to_vec()
+                let hair_lowered = ba_core.blend_bridge.geometry.lower_owned(mut hair, move slot_list2)?
+                append(mut mesh, hair_lowered, math.Mat4.IDENTITY)?
+            }
+            .None => {}
+        }
+    } else if (kind == PART_HAIR || kind == PART_EMITTER)
+        && (ren_as == PART_DRAW_GR || ren_as == PART_DRAW_OB)
+    {
+        particle_instances(owner, system, part, source, mut mesh, mut remaining)?
+    } else if ren_as == PART_DRAW_NOT
+        || ren_as == PART_DRAW_HALO
+        || ren_as == PART_DRAW_LINE
+        || ren_as == PART_DRAW_PATH
+    {
+        // NONE renders only the emitter (respecting show_emitter above);
+        // HALO, LINE and emitter PATH are staged as native Cycles assets.
+    }
+    return .Ok(mesh)
+}
+
+priv fn append(
+    mut mesh: ba_scene_graph.Mesh,
+    extra: ba_scene_graph.Mesh,
+    matrix: math.Mat4,
+) -> Result<(), ba_core.Error> {
+    if mesh.positions.len() > std.u32.MAX.to_u64() {
+        return .Err(ba_core.err("out of range integral type conversion attempted"))
+    }
+    let start = mesh.positions.len().to_u32()
+    let det = matrix.determinant()
+    let inv_opt = matrix.try_inverse()
+    let .Some(inv) = inv_opt else {
+        return .Err(ba_core.err("invalid particle matrix"))
+    }
+    let normal = inv.transpose()
+    if !normal.is_finite() || !std.f32.is_finite(det) || det == 0.0f32 {
+        return .Err(ba_core.err("invalid particle matrix"))
+    }
+    if !mesh.corner_normals && extra.corner_normals {
+        let rebuilt = Vec.with_capacity<[f32; 3]>(mesh.indices.len() * 3u64)
+        let ii = 0u64
+        while ii < mesh.indices.len() {
+            let tri = mesh.indices[ii]
+            rebuilt.push(mesh.normals[tri[0u64].to_u64()])
+            rebuilt.push(mesh.normals[tri[1u64].to_u64()])
+            rebuilt.push(mesh.normals[tri[2u64].to_u64()])
+            ii += 1u64
+        }
+        mesh.normals = rebuilt
+        mesh.corner_normals = true
+    }
+    let pi = 0u64
+    while pi < extra.positions.len() {
+        let p = extra.positions[pi]
+        let q = matrix.transform_point3(ba_core.v3_arr(p))
+        if !q.is_finite() {
+            return .Err(ba_core.err("invalid particle position"))
+        }
+        mesh.positions.push(pg_v3_arr(q))
+        pi += 1u64
+    }
+    if !mesh.corner_normals {
+        let ni = 0u64
+        while ni < extra.normals.len() {
+            mesh.normals.push(pg_transform_normal(normal, extra.normals[ni]))
+            ni += 1u64
+        }
+    }
+    let uv = !mesh.uv.is_empty() || !extra.uv.is_empty()
+    if uv {
+        pg_resize_uv(mut mesh.uv, 3u64 * mesh.indices.len(), [0.0f32, 0.0f32])
+    }
+    let order: [u64; 3] = if det < 0.0f32 { [0u64, 2u64, 1u64] } else { [0u64, 1u64, 2u64] }
+    let fi = 0u64
+    while fi < extra.indices.len() {
+        let tri = extra.indices[fi]
+        mesh.indices.push([
+            tri[order[0u64]] + start,
+            tri[order[1u64]] + start,
+            tri[order[2u64]] + start,
+        ])
+        let k = 0u64
+        while k < 3u64 {
+            let ord = order[k]
+            let l = fi * 3u64 + ord
+            if uv {
+                let uvv: [f32; 2] = if l < extra.uv.len() { extra.uv[l] } else { [0.0f32, 0.0f32] }
+                mesh.uv.push(uvv)
+            }
+            if mesh.corner_normals {
+                let idx: u64 = if extra.corner_normals { l } else { tri[ord].to_u64() }
+                mesh.normals.push(pg_transform_normal(normal, extra.normals[idx]))
+            }
+            k += 1u64
+        }
+        fi += 1u64
+    }
+    let tfi = 0u64
+    while tfi < extra.tri_flags.len() {
+        mesh.tri_flags.push(extra.tri_flags[tfi])
+        tfi += 1u64
+    }
+    let tmi = 0u64
+    while tmi < extra.tri_material.len() {
+        mesh.tri_material.push(extra.tri_material[tmi])
+        tmi += 1u64
+    }
+    return .Ok(())
+}
+
+priv fn polygon_normal(positions: [[f32; 3]], verts: [i32]) -> Option<math.Vec3> {
+    if verts.len() < 3u64 {
+        return .None
+    }
+    let normal = math.Vec3.ZERO
+    let last = verts[verts.len() - 1u64]
+    if last < 0i32 || last.to_u64() >= positions.len() {
+        return .None
+    }
+    let a = ba_core.v3_arr(positions[last.to_u64()])
+    let i = 0u64
+    while i < verts.len() {
+        let vertex = verts[i]
+        if vertex < 0i32 || vertex.to_u64() >= positions.len() {
+            return .None
+        }
+        let b = ba_core.v3_arr(positions[vertex.to_u64()])
+        normal.x = normal.x + (a.y - b.y) * (a.z + b.z)
+        normal.y = normal.y + (a.z - b.z) * (a.x + b.x)
+        normal.z = normal.z + (a.x - b.x) * (a.y + b.y)
+        a = b
+        i += 1u64
+    }
+    return normal.try_normalize()
+}
+
+priv fn particle_face(
+    pa: ba_blend.Value,
+    mesh: ba_blend.Mesh,
+    face: Option<u64>,
+) -> Option<u64> {
+    let face_i: i64 = if face is .Some(f) {
+        if f > std.i64.MAX.to_u64() {
+            return .None
+        }
+        f.to_i64()
+    } else {
+        let cached = pa.int("num_dmcache")
+        if cached == -1i64 || cached == -2i64 {
+            pa.int("num")
+        } else {
+            cached
+        }
+    }
+    if face_i < 0i64 {
+        return .None
+    }
+    let f = face_i.to_u64()
+    if f < mesh.face_count() {
+        return .Some(f)
+    }
+    return .None
+}
+
+priv fn hair_co(mesh: ba_blend.Mesh, verts: [i32], i: u64) -> Option<[f32; 3]> {
+    if i >= verts.len() {
+        return .None
+    }
+    let v = verts[i]
+    if v < 0i32 {
+        return .None
+    }
+    let vu = v.to_u64()
+    if vu >= mesh.positions.len() {
+        return .None
+    }
+    return .Some(mesh.positions[vu])
+}
+
+// Convert a stored HairKey path from face-local coordinates to a path in
+// the emitter's object space.
+priv fn hair_points(
+    pa: ba_blend.Value,
+    mesh: ba_blend.Mesh,
+    face: Option<u64>,
+) -> Option<Vec<[f32; 3]>> {
+    let .Some(face_idx) = particle_face(pa, mesh, face) else {
+        return .None
+    }
+    let .Some(verts) = mesh.face_verts(face_idx) else {
+        return .None
+    }
+    if !(verts.len() == 3u64 || verts.len() == 4u64) {
+        return .None
+    }
+    let .Some(a_arr) = hair_co(mesh, verts, 0u64) else {
+        return .None
+    }
+    let .Some(b_arr) = hair_co(mesh, verts, 1u64) else {
+        return .None
+    }
+    let .Some(c_arr) = hair_co(mesh, verts, 2u64) else {
+        return .None
+    }
+    let a = ba_core.v3_arr(a_arr)
+    let b = ba_core.v3_arr(b_arr)
+    let c = ba_core.v3_arr(c_arr)
+    let .Some(y) = b.sub(a).try_normalize() else {
+        return .None
+    }
+    let .Some(z) = y.cross(c.sub(a)).try_normalize() else {
+        return .None
+    }
+    let x = y.cross(z)
+    let weights = pa.floats4("fuv")
+    let origin = math.Vec3.ZERO
+    let wi = 0u64
+    while wi < weights.len() && wi < verts.len() {
+        let .Some(co_arr) = hair_co(mesh, verts, wi) else {
+            return .None
+        }
+        origin = origin.add(ba_core.v3_arr(co_arr).scale(weights[wi]))
+        wi += 1u64
+    }
+    let totkey_i = pa.int("totkey")
+    if totkey_i < 0i64 {
+        return .None
+    }
+    let count = totkey_i.to_u64()
+    if count < 2u64 {
+        return .None
+    }
+    let path = Vec.with_capacity<[f32; 3]>(count)
+    let hair_arr = pa.array("hair")
+    let ki = 0u64
+    while ki < count && ki < hair_arr.len() {
+        let key = hair_arr[ki]
+        if !key.ty_eq("HairKey") {
+            return .None
+        }
+        let co3 = key.floats3("co")
+        let point = origin
+            .add(x.scale(co3[0u64]))
+            .add(y.scale(co3[1u64]))
+            .add(z.scale(co3[2u64]))
+        if !point.is_finite() {
+            return .None
+        }
+        path.push(pg_v3_arr(point))
+        ki += 1u64
+    }
+    if path.len() != count {
+        return .None
+    }
+    return .Some(path)
+}
+
+priv fn render_visible_object(file: ba_blend.Blend, old: u64) -> Option<ba_blend.Object> {
+    let .Some(object) = file.object(old) else {
+        return .None
+    }
+    if object.hide_render {
+        return .None
+    }
+    return .Some(object)
+}
+
+priv fn collection_members(
+    file: ba_blend.Blend,
+    collection: u64,
+    mut out: Vec<u64>,
+    mut seen: Set<u64>,
+) -> Result<(), ba_core.Error> {
+    let pending = Vec.new<u64>()
+    pending.push(collection)
+    while !pending.is_empty() {
+        let cur = pending.pop() ?? 0u64
+        if cur == 0u64 || !seen.insert(cur) {
+            continue
+        }
+        let coll_opt = file.get(cur)
+        if coll_opt is .None {
+            continue
+        }
+        let .Some(coll) = coll_opt else {
+            continue
+        }
+        if !(coll.ty_eq("Collection") || coll.ty_eq("Group")) {
+            continue
+        }
+        if (coll.int("flag") & COLLECTION_HIDE_RENDER) != 0i64 {
+            continue
+        }
+        let links = coll.list("gobject")
+        let li = 0u64
+        while li < links.len() {
+            let link = links[li]
+            li += 1u64
+            if !(link.ty_eq("CollectionObject") || link.ty_eq("GroupObject")) {
+                continue
+            }
+            let object = link.ptr("ob")
+            if object != 0u64 && seen.insert(object) {
+                out.push(object)
+            }
+        }
+        let children = coll.list("children")
+        let kids = Vec.new<u64>()
+        let ci = 0u64
+        while ci < children.len() {
+            let link = children[ci]
+            ci += 1u64
+            if link.ty_eq("CollectionChild") {
+                let old = link.ptr("collection")
+                if old != 0u64 {
+                    kids.push(old)
+                }
+            }
+        }
+        let ki = kids.len()
+        while ki > 0u64 {
+            ki -= 1u64
+            pending.push(kids[ki])
+        }
+    }
+    return .Ok(())
+}
+
+priv fn collection_order_visit(
+    file: ba_blend.Blend,
+    collection: u64,
+    hidden: bool,
+    mut order: Vec<(u64, bool)>,
+    mut index: Map<u64, u64>,
+    mut path: Set<u64>,
+) {
+    let coll_opt = file.get(collection)
+    if coll_opt is .None {
+        return
+    }
+    let .Some(coll) = coll_opt else {
+        return
+    }
+    if !(coll.ty_eq("Collection") || coll.ty_eq("Group")) {
+        return
+    }
+    if !path.insert(collection) {
+        return
+    }
+    let hidden_now = hidden || (coll.int("flag") & COLLECTION_HIDE_RENDER) != 0i64
+    let links = coll.list("gobject")
+    let li = 0u64
+    while li < links.len() {
+        let link = links[li]
+        li += 1u64
+        if !(link.ty_eq("CollectionObject") || link.ty_eq("GroupObject")) {
+            continue
+        }
+        let old = link.ptr("ob")
+        if old == 0u64 {
+            continue
+        }
+        let slot_opt = index.lookup(old)
+        if slot_opt is .Some(slot) {
+            let pair = order[slot]
+            order[slot] = (pair.0, pair.1 || !hidden_now)
+        } else {
+            index.insert(old, order.len())
+            order.push((old, !hidden_now))
+        }
+    }
+    let children = coll.list("children")
+    let kids = Vec.new<u64>()
+    let ci = 0u64
+    while ci < children.len() {
+        let link = children[ci]
+        ci += 1u64
+        if link.ty_eq("CollectionChild") {
+            let old = link.ptr("collection")
+            if old != 0u64 {
+                kids.push(old)
+            }
+        }
+    }
+    let ki = 0u64
+    while ki < kids.len() {
+        collection_order_visit(file, kids[ki], hidden_now, mut order, mut index, mut path)
+        ki += 1u64
+    }
+    let _ = path.remove(collection)
+}
+
+priv fn collection_order(file: ba_blend.Blend, collection: u64) -> Vec<(u64, bool)> {
+    let order = Vec.new<(u64, bool)>()
+    let index = Map.new<u64, u64>()
+    let path = Set.new<u64>()
+    collection_order_visit(file, collection, false, mut order, mut index, mut path)
+    return order
+}
+
+// Blender's vec_to_quat used to align an instanced object to a particle.
+pub fn vec_to_quat(vec: math.Vec3, track: i16, upflag: i16) -> math.Quat {
+    let eps = 1e-4f32
+    let q = math.Quat.IDENTITY
+    let len = vec.length()
+    if len == 0.0f32 {
+        return q
+    }
+    let tvec = vec
+    let axis = track
+    if track > 2i16 {
+        tvec = vec
+        axis = track - 3i16
+    } else {
+        tvec = vec.neg()
+        axis = track
+    }
+    let axis_ok = if axis < 0i16 || axis > 2i16 { 1i16 } else { axis }
+    let up_ok = if upflag < 0i16 || upflag > 2i16 { 2i16 } else { upflag }
+    let nor0: math.Vec3 = if axis_ok == 0i16 {
+        if std.f32.abs(tvec.y) + std.f32.abs(tvec.z) < eps {
+            math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+        } else {
+            math.Vec3.new(0.0f32, -tvec.z, tvec.y)
+        }
+    } else if axis_ok == 1i16 {
+        if std.f32.abs(tvec.x) + std.f32.abs(tvec.z) < eps {
+            math.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+        } else {
+            math.Vec3.new(tvec.z, 0.0f32, -tvec.x)
+        }
+    } else {
+        if std.f32.abs(tvec.x) + std.f32.abs(tvec.y) < eps {
+            math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+        } else {
+            math.Vec3.new(-tvec.y, tvec.x, 0.0f32)
+        }
+    }
+    let co0: f32 = if axis_ok == 0i16 { tvec.x } else if axis_ok == 1i16 { tvec.y } else { tvec.z }
+    let co = co0 / len
+    let nor = match nor0.try_normalize() {
+        .Some(n) => n
+        .None => math.Vec3.Z
+    }
+    let q1 = math.Quat.from_axis_angle(nor, std.f32.acos(std.f32.clamp(co, -1.0f32, 1.0f32)))
+    let out = q1
+    if axis_ok != up_ok {
+        let mat = math.Mat3.from_quat(q1)
+        let fp = mat.z_axis
+        let angle: f32 = if axis_ok == 0i16 {
+            if up_ok == 1i16 {
+                0.5f32 * std.f32.atan2(fp.z, fp.y)
+            } else {
+                -0.5f32 * std.f32.atan2(fp.y, fp.z)
+            }
+        } else if axis_ok == 1i16 {
+            if up_ok == 0i16 {
+                -0.5f32 * std.f32.atan2(fp.z, fp.x)
+            } else {
+                0.5f32 * std.f32.atan2(fp.x, fp.z)
+            }
+        } else {
+            if up_ok == 0i16 {
+                0.5f32 * std.f32.atan2(-fp.y, -fp.x)
+            } else {
+                -0.5f32 * std.f32.atan2(-fp.x, -fp.y)
+            }
+        }
+        let co2 = std.f32.cos(angle)
+        let si = std.f32.sin(angle) / len
+        tvec = tvec.scale(si)
+        let q2 = math.Quat.from_xyzw(tvec.x, tvec.y, tvec.z, co2)
+        out = math.Quat.mul(q2, q1)
+    }
+    return out
+}
+
+priv fn instance_basis_matrix(world: math.Mat4, track: i16, up: i16, draw: i64) -> math.Mat4 {
+    let scale = math.Vec3.new(
+        world.x_axis.truncate().length(),
+        world.y_axis.truncate().length(),
+        world.z_axis.truncate().length(),
+    )
+    let obmat = world
+    obmat.w_axis = math.Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    if (draw & PART_DRAW_ROTATE_OB) == 0i64 {
+        let basis = math.Mat4.from_quat(vec_to_quat(math.Vec3.new(-1.0f32, 0.0f32, 0.0f32), track, up))
+        let final_basis = basis
+        if (draw & PART_DRAW_NO_SCALE_OB) == 0i64 {
+            final_basis = math.Mat4.mul(basis, math.Mat4.from_scale(scale))
+        }
+        obmat = final_basis
+    } else if (draw & PART_DRAW_NO_SCALE_OB) != 0i64 {
+        let inv = math.Vec3.new(
+            1.0f32 / std.f32.max(scale.x, std.f32.EPSILON),
+            1.0f32 / std.f32.max(scale.y, std.f32.EPSILON),
+            1.0f32 / std.f32.max(scale.z, std.f32.EPSILON),
+        )
+        obmat = math.Mat4.mul(obmat, math.Mat4.from_scale(inv))
+    }
+    return obmat
+}
+
+priv fn place_instance(
+    pamat: math.Mat4,
+    proto: Prototype,
+    draw: i64,
+    size: f32,
+    path_scale: f32,
+    collection_offset: Option<[f32; 3]>,
+) -> math.Mat4 {
+    return place_instance_matrix(
+        pamat,
+        proto.world,
+        proto.translation,
+        proto.track,
+        proto.up,
+        draw,
+        size,
+        path_scale,
+        collection_offset,
+    )
+}
+
+pub fn place_instance_matrix(
+    pamat: math.Mat4,
+    world: math.Mat4,
+    translation: math.Vec3,
+    track: i16,
+    up: i16,
+    draw: i64,
+    size: f32,
+    path_scale: f32,
+    collection_offset: Option<[f32; 3]>,
+) -> math.Mat4 {
+    let factor = size * path_scale
+    let matrix: math.Mat4 = if (draw & PART_DRAW_WHOLE_GR) != 0i64 && collection_offset is .Some(_) {
+        let offset: [f32; 3] = match collection_offset {
+            .Some(v) => v
+            .None => [0.0f32, 0.0f32, 0.0f32]
+        }
+        let member = world
+        member.w_axis.x = member.w_axis.x - offset[0u64]
+        member.w_axis.y = member.w_axis.y - offset[1u64]
+        member.w_axis.z = member.w_axis.z - offset[2u64]
+        member.x_axis = member.x_axis.scale(factor)
+        member.y_axis = member.y_axis.scale(factor)
+        member.z_axis = member.z_axis.scale(factor)
+        member.w_axis.x = member.w_axis.x * factor
+        member.w_axis.y = member.w_axis.y * factor
+        member.w_axis.z = member.w_axis.z * factor
+        math.Mat4.mul(pamat, member)
+    } else {
+        let tmat = math.Mat4.mul(pamat, instance_basis_matrix(world, track, up, draw))
+        tmat.x_axis = tmat.x_axis.scale(factor)
+        tmat.y_axis = tmat.y_axis.scale(factor)
+        tmat.z_axis = tmat.z_axis.scale(factor)
+        tmat.w_axis.w = 1.0f32
+        if (draw & PART_DRAW_GLOBAL_OB) != 0i64 {
+            tmat.w_axis.x = tmat.w_axis.x + translation.x
+            tmat.w_axis.y = tmat.w_axis.y + translation.y
+            tmat.w_axis.z = tmat.w_axis.z + translation.z
+        }
+        tmat
+    }
+    matrix.w_axis.w = 1.0f32
+    return matrix
+}
+
+priv fn normalize_state_quat(rot: [f32; 4]) -> Option<math.Quat> {
+    let q = math.Quat.from_xyzw(rot[1u64], rot[2u64], rot[3u64], rot[0u64])
+    if !q.is_finite() || math.Quat.length_sq(q) <= std.f32.EPSILON * std.f32.EPSILON {
+        return .None
+    }
+    return math.Quat.try_normalize(q)
+}
+
+priv fn face_normal(mesh: ba_blend.Mesh, face: u64, fuv: [f32]) -> Option<math.Vec3> {
+    let .Some(verts) = mesh.face_verts(face) else {
+        return .None
+    }
+    let sharp = if face < mesh.sharp_face.len() { mesh.sharp_face[face] } else { false }
+    if !sharp
+        && (verts.len() == 3u64 || verts.len() == 4u64)
+        && mesh.normals.len() == mesh.positions.len()
+    {
+        let normal = math.Vec3.ZERO
+        let i = 0u64
+        while i < verts.len() {
+            let vertex = verts[i]
+            let w = if i < fuv.len() { fuv[i] } else { 0.0f32 }
+            let nm = ba_core.v3_arr(mesh.normals[vertex.to_u64()])
+            normal = normal.add(nm.scale(w))
+            i += 1u64
+        }
+        match normal.try_normalize() {
+            .Some(n) => return .Some(n)
+            .None => {}
+        }
+    }
+    return polygon_normal(mesh.positions.view_of(), verts)
+}
+
+pub fn interp_quat(a: math.Quat, b: math.Quat, t: f32) -> math.Quat {
+    let cosom = math.Quat.dot(a, b)
+    let a_adj = a
+    if cosom < 0.0f32 {
+        cosom = -cosom
+        a_adj = math.Quat.neg(a)
+    }
+    let omega = std.f32.acos(std.f32.clamp(cosom, -1.0f32, 1.0f32))
+    let sinom = std.f32.sin(omega)
+    let w0: f32 = if std.f32.abs(cosom) < 1.0f32 - 1e-4f32 {
+        std.f32.sin((1.0f32 - t) * omega) / sinom
+    } else {
+        1.0f32 - t
+    }
+    let w1: f32 = if std.f32.abs(cosom) < 1.0f32 - 1e-4f32 {
+        std.f32.sin(t * omega) / sinom
+    } else {
+        t
+    }
+    return math.Quat.from_xyzw(
+        w0 * a_adj.x + w1 * b.x,
+        w0 * a_adj.y + w1 * b.y,
+        w0 * a_adj.z + w1 * b.z,
+        w0 * a_adj.w + w1 * b.w,
+    )
+}
+
+priv fn hair_birth_rotation(
+    mesh: ba_blend.Mesh,
+    face: u64,
+    fuv: [f32],
+    part: ba_blend.Value,
+    emitter: math.Mat4,
+    particle_index: u64,
+    system_seed: i64,
+) -> Option<math.Quat> {
+    let .Some(local_normal) = face_normal(mesh, face, fuv) else {
+        return .None
+    }
+    let .Some(normal) = emitter.transform_vector3(local_normal).try_normalize() else {
+        return .None
+    }
+    let srt = ba_core.mat4_to_scale_rotation_translation(emitter)
+    let object_rot = srt.1
+    let rotmode = part.int("rotmode")
+    let randrotfac = part.float("randrotfac")
+    let random_rotation: Option<math.Quat> = .None
+    if randrotfac != 0.0f32 {
+        let r: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let ri = 0u64
+        while ri < 4u64 {
+            let s = std.u32.wrapping_add(
+                std.u32.wrapping_add(particle_index.to_u32(), 16u32),
+                ri.to_u32(),
+            )
+            r[ri] = 2.0f32 * (psys_frand(system_seed, s) - 0.5f32)
+            ri += 1u64
+        }
+        let q_raw = math.Quat.from_xyzw(r[1u64], r[2u64], r[3u64], r[0u64])
+        let q = math.Quat.normalize_or_identity(q_raw)
+        random_rotation = .Some(math.Quat.mul(q, object_rot))
+    }
+    if rotmode == 2i64 {
+        return .None
+    }
+    let rot: math.Quat = if rotmode == 1i64 || rotmode == 9i64 || rotmode == 6i64 || rotmode == 7i64 || rotmode == 8i64 {
+        let local_n: math.Vec3 = if rotmode == 1i64 || rotmode == 9i64 {
+            normal.neg()
+        } else if rotmode == 6i64 {
+            emitter.x_axis.truncate()
+        } else if rotmode == 7i64 {
+            emitter.y_axis.truncate()
+        } else {
+            emitter.z_axis.truncate()
+        }
+        let obj_inv = math.Quat.inverse(object_rot)
+        let local = math.Quat.mul_vec3(obj_inv, local_n)
+        let .Some(local_unit) = local.try_normalize() else {
+            return .None
+        }
+        let q2 = vec_to_quat(local_unit, 0i16, 2i16)
+        let rot0 = match random_rotation {
+            .Some(random) => {
+                let random_adj = math.Quat.mul(random, obj_inv)
+                math.Quat.normalize_or_identity(interp_quat(q2, random_adj, randrotfac))
+            }
+            .None => q2
+        }
+        math.Quat.mul(object_rot, rot0)
+    } else if rotmode == 3i64 || rotmode == 4i64 || rotmode == 5i64 {
+        let axis: math.Vec3 = if rotmode == 3i64 {
+            math.Vec3.X
+        } else if rotmode == 4i64 {
+            math.Vec3.Y
+        } else {
+            math.Vec3.Z
+        }
+        let q2 = vec_to_quat(axis.neg(), 0i16, 2i16)
+        match random_rotation {
+            .Some(random) => math.Quat.normalize_or_identity(interp_quat(q2, random, randrotfac))
+            .None => q2
+        }
+    } else {
+        math.Quat.IDENTITY
+    }
+    let phase = part.float("phasefac")
+        + part.float("randphasefac")
+            * psys_frand(system_seed, std.u32.wrapping_add(particle_index.to_u32(), 20u32))
+    let q_phase = math.Quat.from_axis_angle(math.Vec3.X, phase * std.f32.PI)
+    let rot_final = math.Quat.mul(rot, q_phase)
+    return .Some(math.Quat.normalize_or_identity(rot_final))
+}
+
+priv fn hair_particle_world(
+    pa: ba_blend.Value,
+    source: ba_blend.Mesh,
+    part: ba_blend.Value,
+    emitter: math.Mat4,
+    face: Option<u64>,
+    particle_index: u64,
+    system_seed: i64,
+) -> Option<(math.Mat4, f32)> {
+    let .Some(path) = hair_points(pa, source, face) else {
+        return .None
+    }
+    let world_path = Vec.with_capacity<math.Vec3>(path.len())
+    let pi = 0u64
+    while pi < path.len() {
+        world_path.push(emitter.transform_point3(ba_core.v3_arr(path[pi])))
+        pi += 1u64
+    }
+    if world_path.is_empty() {
+        return .None
+    }
+    let root = world_path[0u64]
+    let tip = world_path[world_path.len() - 1u64]
+    let delta = tip.sub(root)
+    let length = delta.length()
+    if !std.f32.is_finite(length) || length <= std.f32.EPSILON {
+        return .None
+    }
+    let vec = delta.div(math.Vec3.splat(length))
+    let rotmode = part.int("rotmode")
+    let pamat: math.Mat4 = if rotmode == PART_ROT_VEL {
+        let .Some(face_idx) = particle_face(pa, source, face) else {
+            return .None
+        }
+        let .Some(verts) = source.face_verts(face_idx) else {
+            return .None
+        }
+        let fuv = pa.floats4("fuv")
+        let ln_opt = face_normal(source, face_idx, fuv)
+        let local_normal: math.Vec3 = match ln_opt {
+            .Some(v) => v
+            .None => match polygon_normal(source.positions.view_of(), verts) {
+                .Some(v) => v
+                .None => return .None
+            }
+        }
+        let .Some(nor0) = emitter.transform_vector3(local_normal).try_normalize() else {
+            return .None
+        }
+        let nor = nor0
+        if std.f32.abs(nor.dot(vec)) > 0.999_999f32 {
+            if std.f32.abs(math.Vec3.X.dot(vec)) > 0.999_999f32 {
+                nor = math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+            } else {
+                nor = math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+            }
+        }
+        let .Some(side0) = nor.cross(vec).try_normalize() else {
+            return .None
+        }
+        let side = side0
+        let phasefac0 = part.float("phasefac")
+        let randphase = part.float("randphasefac")
+        let phasefac = if randphase != 0.0f32 {
+            phasefac0
+                + randphase
+                    * psys_frand(system_seed, std.u32.wrapping_add(particle_index.to_u32(), 20u32))
+        } else {
+            phasefac0
+        }
+        if phasefac != 0.0f32 {
+            let phase = phasefac * std.f32.PI
+            side = math.Quat.mul_vec3(math.Quat.from_axis_angle(vec, phase), side)
+        }
+        let .Some(nor2) = vec.cross(side).try_normalize() else {
+            return .None
+        }
+        let m = math.Mat4.from_cols(
+            math.Vec4.new(vec.x, vec.y, vec.z, 0.0f32),
+            math.Vec4.new(side.x, side.y, side.z, 0.0f32),
+            math.Vec4.new(nor2.x, nor2.y, nor2.z, 0.0f32),
+            math.Vec4.new(root.x, root.y, root.z, 1.0f32),
+        )
+        m.w_axis.w = 1.0f32
+        m
+    } else {
+        let .Some(face_idx) = particle_face(pa, source, face) else {
+            return .None
+        }
+        let fuv = pa.floats4("fuv")
+        let .Some(q) = hair_birth_rotation(source, face_idx, fuv, part, emitter, particle_index, system_seed) else {
+            return .None
+        }
+        let m = math.Mat4.from_quat(q)
+        m.w_axis = math.Vec4.new(root.x, root.y, root.z, 1.0f32)
+        m
+    }
+    pamat.w_axis.w = 1.0f32
+    return .Some((pamat, length))
+}
+
+priv fn visible_state(alive: i64, settings: i64) -> bool {
+    if alive == 3i64 || alive == 4i64 {
+        return true
+    }
+    if alive == 2i64 {
+        return (settings & (1i64 << 5i64)) != 0i64
+    }
+    if alive == 1i64 {
+        return (settings & (1i64 << 6i64)) != 0i64
+    }
+    return false
+}
+
+priv fn collection_offset(part: ba_blend.Value) -> Option<[f32; 3]> {
+    match instance_collection(part) {
+        .Some(v) => {
+            if v.field("instance_offset") is .Some(_) {
+                return .Some(v.floats3("instance_offset"))
+            }
+            return .Some(v.floats3("dupli_ofs"))
+        }
+        .None => {
+            return .None
+        }
+    }
+}
+
+priv fn particle_instances(
+    owner: ba_blend.Object,
+    system: ba_blend.Value,
+    part: ba_blend.Value,
+    source: ba_blend.Mesh,
+    mut mesh: ba_scene_graph.Mesh,
+    mut remaining: u64,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let file = system.file
+    let draw = part.int("draw")
+    let kind = part.int("type")
+    if (system.int("flag") & (PSYS_DISABLED | PSYS_DELETE)) != 0i64 {
+        return .Ok(())
+    }
+    let totpart_i = system.int("totpart")
+    let count_i = if totpart_i > 0i64 { totpart_i } else { 0i64 }
+    let count = count_i.to_u64()
+    ba_core.blend_bridge.eval.charge(mut remaining, count)?
+    let emitter = ba_core.mat4_from_cols_arr(owner.matrix_world)
+    let inv_opt = emitter.try_inverse()
+    if !emitter.is_finite() || inv_opt is .None || emitter.determinant() == 0.0f32 {
+        return .Ok(())
+    }
+    let .Some(inverse) = inv_opt else {
+        return .Ok(())
+    }
+    if !inverse.is_finite() {
+        return .Ok(())
+    }
+    let coll_offset = collection_offset(part)
+    let prototypes = Vec.new<Prototype>()
+    let proto_ids = prototype_ids(file, part)?
+    let pidi = 0u64
+    while pidi < proto_ids.len() {
+        let old = proto_ids[pidi]
+        pidi += 1u64
+        if render_visible_object(file, old) is .None {
+            continue
+        }
+        let proto_opt = Prototype.new(file, old, owner, mesh.slots.view_of(), mut remaining)
+        match proto_opt {
+            .Some(proto) => {
+                prototypes.push(move proto)
+            }
+            .None => {}
+        }
+    }
+    if prototypes.is_empty() {
+        return .Ok(())
+    }
+    // Blender BLI_rng_new_srandom: two warm-up draws, then the seeded stream.
+    let random = pg_seed(std.u32.wrapping_add(31415926u32, system.int("seed").to_u32()))
+    let warm = 0u64
+    while warm < 2u64 {
+        let dv = pg_draw_int(mut random)
+        random = pg_seed(dv)
+        warm += 1u64
+    }
+    let placements = Vec.new<(u64, math.Mat4, f32, f32)>()
+    if kind == PART_EMITTER {
+        let empty_worlds = Map.new<u64, math.Mat4>()
+        let frame = saved_scene_frame(file)
+        let states = ba_core.blend_bridge.particle_sim.evaluate_emitter(
+            file,
+            .None,
+            owner,
+            system,
+            part,
+            source,
+            emitter,
+            empty_worlds,
+            frame,
+        )
+        let part_flag = part.int("flag")
+        let si = 0u64
+        while si < states.len() {
+            let st = states[si]
+            si += 1u64
+            if st.unexist
+                || !visible_state(st.alive, part_flag)
+                || !st.co.is_finite()
+                || !std.f32.is_finite(st.size)
+                || st.size <= 0.0f32
+            {
+                continue
+            }
+            let m = math.Mat4.from_quat(st.rot)
+            m.w_axis = math.Vec4.new(st.co.x, st.co.y, st.co.z, 1.0f32)
+            placements.push((st.index, m, st.size, 1.0f32))
+        }
+    } else {
+        let records = system.array("particles")
+        let ri = 0u64
+        let particle_index = 0u64
+        while particle_index < count {
+            if ri >= records.len() {
+                break
+            }
+            let pa = records[ri]
+            ri += 1u64
+            if !pa.ty_eq("ParticleData") {
+                break
+            }
+            if (pa.int("flag") & 1i64) != 0i64 {
+                particle_index += 1u64
+                continue
+            }
+            let size = pa.float("size")
+            if !std.f32.is_finite(size) || size <= 0.0f32 {
+                particle_index += 1u64
+                continue
+            }
+            let hpw_opt = hair_particle_world(
+                pa,
+                source,
+                part,
+                emitter,
+                .None,
+                particle_index,
+                system.int("seed"),
+            )
+            match hpw_opt {
+                .Some(hpw) => {
+                    placements.push((particle_index, hpw.0, size, hpw.1))
+                }
+                .None => {}
+            }
+            particle_index += 1u64
+        }
+    }
+    let whole = (draw & PART_DRAW_WHOLE_GR) != 0i64
+    let pli = 0u64
+    while pli < placements.len() {
+        let particle_index = placements[pli].0
+        let pamat = placements[pli].1
+        let size = placements[pli].2
+        let path_scale = placements[pli].3
+        pli += 1u64
+        if whole && coll_offset is .Some(_) {
+            let pri = 0u64
+            while pri < prototypes.len() {
+                let pidx = pri
+                pri += 1u64
+                let .Some(proto) = prototypes.get_view(pidx) else {
+                    continue
+                }
+                let world = place_instance(pamat, proto, draw, size, path_scale, coll_offset)
+                let local = math.Mat4.mul(inverse, world)
+                let cost0 = proto.mesh.positions.len()
+                let cost1 = 3u64 * proto.mesh.indices.len()
+                let cost2 = if cost0 > cost1 { cost0 } else { cost1 }
+                let cost = if cost2 > 1u64 { cost2 } else { 1u64 }
+                ba_core.blend_bridge.eval.charge(mut remaining, cost)?
+                append(mut mesh, proto.mesh, local)?
+            }
+        } else {
+            let pcount = prototypes.len()
+            let pick = if (draw & PART_DRAW_RAND_GR) != 0i64 {
+                pg_draw_int(mut random).to_u64() % pcount
+            } else {
+                particle_index % pcount
+            }
+            let .Some(proto) = prototypes.get_view(pick) else {
+                continue
+            }
+            let world = place_instance(pamat, proto, draw, size, path_scale, coll_offset)
+            let local = math.Mat4.mul(inverse, world)
+            let cost0 = proto.mesh.positions.len()
+            let cost1 = 3u64 * proto.mesh.indices.len()
+            let cost2 = if cost0 > cost1 { cost0 } else { cost1 }
+            let cost = if cost2 > 1u64 { cost2 } else { 1u64 }
+            ba_core.blend_bridge.eval.charge(mut remaining, cost)?
+            append(mut mesh, proto.mesh, local)?
+        }
+    }
+    return .Ok(())
+}
+
+priv fn render_child_percent(part: ba_blend.Value) -> i64 {
+    if part.field("ren_child_nbr") is .Some(_) {
+        return part.int("ren_child_nbr")
+    }
+    return part.int("child_render_percent")
+}
+
+priv fn newell_area(positions: [[f32; 3]], verts: [i32]) -> f32 {
+    let n: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    if verts.len() < 3u64 {
+        return 0.0f32
+    }
+    let last = verts[verts.len() - 1u64]
+    if last < 0i32 || last.to_u64() >= positions.len() {
+        return 0.0f32
+    }
+    let prev = positions[last.to_u64()]
+    let i = 0u64
+    while i < verts.len() {
+        let vertex = verts[i]
+        if vertex < 0i32 || vertex.to_u64() >= positions.len() {
+            return 0.0f32
+        }
+        let curr = positions[vertex.to_u64()]
+        n[0u64] = n[0u64] + (prev[1u64] - curr[1u64]) * (prev[2u64] + curr[2u64])
+        n[1u64] = n[1u64] + (prev[2u64] - curr[2u64]) * (prev[0u64] + curr[0u64])
+        n[2u64] = n[2u64] + (prev[0u64] - curr[0u64]) * (prev[1u64] + curr[1u64])
+        prev = curr
+        i += 1u64
+    }
+    return 0.5f32 * std.f32.sqrt(n[0u64] * n[0u64] + n[1u64] * n[1u64] + n[2u64] * n[2u64])
+}
+
+pub fn binary_search_sum(sum: [f32], value: f32) -> u64 {
+    if sum.is_empty() {
+        return 0u64
+    }
+    let low = 0u64
+    let high = sum.len() - 1u64
+    if high == low || sum[low] >= value {
+        return low
+    }
+    if sum[high - 1u64] < value {
+        return high
+    }
+    while low < high {
+        let mid = (low + high) / 2u64
+        if sum[mid] >= value && sum[mid - 1u64] < value {
+            return mid
+        }
+        if sum[mid] > value {
+            high = mid - 1u64
+        } else {
+            low = mid + 1u64
+        }
+    }
+    return low
+}
+
+// Parent face assignment produced by particle_distribute for a hair system.
+priv fn distribution_faces(
+    part: ba_blend.Value,
+    mesh: ba_blend.Mesh,
+    totpart: u64,
+    seed: i64,
+) -> Option<Vec<u64>> {
+    let virtual_parents = part.int("childtype") == 2i64 && part.float("parents") != 0.0f32
+    return distribution_faces_core(
+        mesh,
+        totpart,
+        part.int("from"),
+        part.int("flag"),
+        seed,
+        virtual_parents,
+    )
+}
+
+pub fn distribution_faces_core(
+    mesh: ba_blend.Mesh,
+    totpart: u64,
+    src: i64,
+    flag: i64,
+    seed: i64,
+    virtual_parents: bool,
+) -> Option<Vec<u64>> {
+    if !(src == 1i64 || src == 2i64) || totpart == 0u64 {
+        return .None
+    }
+    let totelem = mesh.face_count()
+    if totelem == 0u64 {
+        return .None
+    }
+    let area_weighted = (flag & (1i64 << 8i64)) != 0i64
+    let weight = Vec.filled<f32>(totelem, 0.0f32)
+    if area_weighted {
+        let total = 0.0f32
+        let face = 0u64
+        while face < weight.len() {
+            let fv_opt = mesh.face_verts(face)
+            let area: f32 = match fv_opt {
+                .Some(verts) => newell_area(mesh.positions.view_of(), verts)
+                .None => 0.0f32
+            }
+            weight[face] = area
+            total = total + area
+            face += 1u64
+        }
+        if total == 0.0f32 || !std.f32.is_finite(total) {
+            return .None
+        }
+        let wi = 0u64
+        while wi < weight.len() {
+            weight[wi] = weight[wi] / total
+            wi += 1u64
+        }
+    } else {
+        let n0 = if totelem < totpart { totelem } else { totpart }
+        let min = 1.0f32 / n0.to_f32()
+        let wi = 0u64
+        while wi < weight.len() {
+            weight[wi] = min
+            wi += 1u64
+        }
+    }
+    let total_weight = 0.0f32
+    let wi2 = 0u64
+    while wi2 < weight.len() {
+        let w = weight[wi2]
+        if w > 0.0f32 {
+            total_weight = total_weight + w
+        }
+        wi2 += 1u64
+    }
+    if total_weight == 0.0f32 {
+        return .None
+    }
+    let inv = 1.0f32 / total_weight
+    let sum = Vec.new<f32>()
+    let map = Vec.new<u64>()
+    let index = 0u64
+    while index < weight.len() {
+        let w = weight[index]
+        if w > 0.0f32 {
+            let prev = if sum.is_empty() { 0.0f32 } else { sum[sum.len() - 1u64] }
+            let next = prev + w * inv
+            if sum.is_empty() || next > prev {
+                sum.push(next)
+                map.push(index)
+            }
+        }
+        index += 1u64
+    }
+    if sum.is_empty() {
+        return .None
+    }
+    let element = Vec.filled<u64>(totpart, 0u64)
+    let rng = Rng.new_srandom(std.u32.wrapping_add(31415926u32, seed.to_u32()))
+    if (flag & (1i64 << 7i64)) != 0i64 {
+        let item = 0u64
+        while item < element.len() {
+            let last = sum[sum.len() - 1u64]
+            let pos = Rng.float(mut rng) * last
+            let idx = binary_search_sum(sum.view_of(), pos)
+            element[item] = map[idx]
+            item += 1u64
+        }
+    } else {
+        let step: f64 = if totpart < 2u64 {
+            0.5f64
+        } else {
+            1.0f64 / totpart.to_f64()
+        }
+        let pos = if totpart < map.len() {
+            0.5f64 / map.len().to_f64()
+        } else {
+            step * 0.5f64
+        }
+        let i = 0u64
+        let item = 0u64
+        while item < element.len() {
+            while i < map.len() - 1u64 && pos > sum[i].to_f64() {
+                i += 1u64
+            }
+            element[item] = map[i]
+            pos = pos + step
+            item += 1u64
+        }
+    }
+    if !virtual_parents {
+        element.sort_unstable()
+    }
+    return .Some(element)
+}
+
+pub fn member_pick(draw: i64, particle_index: u64, len: u64, mut rng: Rng) -> u64 {
+    if (draw & PART_DRAW_RAND_GR) != 0i64 {
+        let value = Rng.int(mut rng)
+        return value.to_u32().to_u64() % len
+    }
+    return particle_index % len
+}
+
+priv fn Prototype.new(
+    file: ba_blend.Blend,
+    old: u64,
+    owner: ba_blend.Object,
+    slots: [[u8; 16]],
+    mut remaining: u64,
+) -> Option<Prototype> needs { std.sys.Fs, ba_core.CoreOs } {
+    let .Some(object) = render_visible_object(file, old) else {
+        return .None
+    }
+    let mi = 0u64
+    while mi < object.modifiers.len() {
+        let m = object.modifiers[mi]
+        mi += 1u64
+        if m.show_render && m.kind == "PARTICLE_SYSTEM" {
+            return .None
+        }
+    }
+    let .Some(raw) = file.get(object.data) else {
+        return .None
+    }
+    let c0 = std.num.max(raw.int("corners_num"), raw.int("totloop"))
+    let c1 = std.num.max(raw.int("verts_num"), raw.int("totvert"))
+    let cost_i = std.num.max(c0, c1)
+    if cost_i < 0i64 {
+        return .None
+    }
+    match ba_core.blend_bridge.eval.charge(mut remaining, cost_i.to_u64()) {
+        .Ok(_) => {}
+        .Err(_) => {
+            return .None
+        }
+    }
+    let .Some(base) = file.mesh(object.data).ok() else {
+        return .None
+    }
+    let slot_ids = Vec.new<u64>()
+    let si = 0u64
+    while si < object.material_slots.len() {
+        slot_ids.push(object.material_slots[si].material)
+        si += 1u64
+    }
+    if object.material_slots.is_empty() {
+        slot_ids.push(0u64)
+    }
+    let remap = Vec.new<u64>()
+    let idi = 0u64
+    while idi < slot_ids.len() {
+        let id = slot_ids[idi]
+        idi += 1u64
+        let found = false
+        let pos = 0u64
+        let oi = 0u64
+        while oi < owner.material_slots.len() {
+            if owner.material_slots[oi].material == id {
+                found = true
+                pos = oi
+                break
+            }
+            oi += 1u64
+        }
+        if !found {
+            return .None
+        }
+        remap.push(pos)
+    }
+    let bindings = Vec.new<[u8; 16]>()
+    let ri = 0u64
+    while ri < remap.len() {
+        let idx = remap[ri]
+        ri += 1u64
+        if idx >= slots.len() {
+            return .None
+        }
+        bindings.push(slots[idx])
+    }
+    let eval_res = ba_core.blend_bridge.eval.lower(
+        file,
+        mut base,
+        object,
+        bindings.view_of(),
+        .None,
+        mut remaining,
+    )
+    let .Some(mesh) = eval_res.ok() else {
+        return .None
+    }
+    let ti = 0u64
+    while ti < mesh.tri_material.len() {
+        let m = mesh.tri_material[ti]
+        let idx = m.to_u64()
+        if idx >= remap.len() {
+            return .None
+        }
+        mesh.tri_material[ti] = remap[idx].to_u32()
+        ti += 1u64
+    }
+    let .Some(world_arr) = file.object_world(old) else {
+        return .None
+    }
+    let world = ba_core.mat4_from_cols_arr(world_arr)
+    if !world.is_finite() || world.determinant() == 0.0f32 {
+        return .None
+    }
+    let .Some(raw_old) = file.get(old) else {
+        return .None
+    }
+    let track: i16 = if raw_old.field("trackflag") is .Some(_) {
+        raw_old.int("trackflag").to_i16()
+    } else {
+        1i16
+    }
+    let up: i16 = if raw_old.field("upflag") is .Some(_) {
+        raw_old.int("upflag").to_i16()
+    } else {
+        2i16
+    }
+    return .Some(Prototype {
+        mesh: mesh,
+        world: world,
+        translation: world.w_axis.truncate(),
+        track: track,
+        up: up,
+    })
+}
+
+priv fn affine(m: math.Mat4) -> [f32; 12] {
+    return ba_core.mat4_to_affine12(m)
+}
+
+priv fn load_proto(
+    file: ba_blend.Blend,
+    mut scene: ba_scene_graph.Scene,
+    key: ([u8], u64) -> [u8; 16],
+    objects: [ba_blend.Object],
+    by_old: Map<u64, u64>,
+    worlds: Map<u64, math.Mat4>,
+    old: u64,
+    mut remaining: u64,
+    reused_nonempty: Set<ba_scene_graph.IdKey16>,
+) -> Option<InstanceProto> needs { std.sys.Fs, ba_core.CoreOs } {
+    let object_opt: Option<ba_blend.Object> = .None
+    match by_old.lookup(old) {
+        .Some(idx) => {
+            object_opt = .Some(objects[idx].clone())
+        }
+        .None => {
+            object_opt = file.object(old)
+        }
+    }
+    let .Some(object) = object_opt else {
+        return .None
+    }
+    if object.hide_render || object.ty != ba_blend.ObjectType.Mesh {
+        return .None
+    }
+    // Reuse already-lowered scene geometry when the prototype is present in the scene
+    // (also handles objects whose data pointer was remapped during nonmesh::prepare).
+    let ob_key = key(b"OB", old)
+    let existing_opt = scene.entities.get_view(ba_core.id_key(ob_key))
+    if existing_opt is .Some(existing) {
+        let geom_ok = existing.geometry != [0u8; 16]
+        let reuse = false
+        if geom_ok {
+            let seen = reused_nonempty.contains(ba_core.id_key(existing.geometry))
+            let nonempty = false
+            if !seen {
+                match scene.meshes.get_view(ba_core.id_key(existing.geometry)) {
+                    .Some(m) => {
+                        nonempty = !m.indices.is_empty()
+                    }
+                    .None => {}
+                }
+            }
+            reuse = seen || nonempty
+        }
+        if reuse {
+            let t = existing.transform
+            let ent_world = ba_core.mat4_from_affine12(t)
+            let world = ent_world
+            match worlds.lookup(old) {
+                .Some(m) => {
+                    if m.is_finite() && m.determinant() != 0.0f32 {
+                        world = m
+                    }
+                }
+                .None => {}
+            }
+            if world.is_finite() && world.determinant() != 0.0f32 {
+                let track: i16 = 1i16
+                let up: i16 = 2i16
+                match file.get(old) {
+                    .Some(r) => {
+                        if r.field("trackflag") is .Some(_) {
+                            track = r.int("trackflag").to_i16()
+                        }
+                        if r.field("upflag") is .Some(_) {
+                            up = r.int("upflag").to_i16()
+                        }
+                    }
+                    .None => {}
+                }
+                return .Some(InstanceProto {
+                    geometry: existing.geometry,
+                    name: existing.name,
+                    world: world,
+                    translation: world.w_axis.truncate(),
+                    track: track,
+                    up: up,
+                    visibility: ba_core.blend_bridge.visibility(object),
+                })
+            }
+        }
+    }
+    let .Some(data) = file.get(object.data) else {
+        return .None
+    }
+    if !data.ty_eq("Mesh") {
+        return .None
+    }
+    let .Some(source) = file.mesh(object.data).ok() else {
+        return .None
+    }
+    let slots = Vec.new<[u8; 16]>()
+    let msi = 0u64
+    while msi < object.material_slots.len() {
+        slots.push(key(b"MA", object.material_slots[msi].material))
+        msi += 1u64
+    }
+    if slots.is_empty() {
+        slots.push(key(b"MA", 0u64))
+    }
+    let sli = 0u64
+    while sli < slots.len() {
+        let slot = slots[sli]
+        sli += 1u64
+        let skey = ba_core.id_key(slot)
+        if scene.materials.get_view(skey) is .None {
+            scene.materials.insert(skey, ba_scene_graph.MaterialGraph.principled([0.8f32; 3u64]))
+        }
+    }
+    let empty_objs = Vec.new<ba_blend.Object>()
+    let empty_skins = Map.new<u64, Vec<[f32; 3]>>()
+    let empty_worlds = Map.new<u64, math.Mat4>()
+    let empty_poses = Map.new<u64, ba_core.blend_bridge.rigs.Pose>()
+    let empty_nodes = ba_core.blend_bridge.nodes_mesh.NodesContext.new(
+        empty_objs,
+        empty_skins,
+        empty_worlds,
+        empty_poses,
+    )
+    let eval_cage: Option<ba_blend.Mesh> = .None
+    let lowered_res = ba_core.blend_bridge.eval.lower_in_with_cage(
+        file,
+        mut source,
+        object,
+        slots.view_of(),
+        .None,
+        mut remaining,
+        mut empty_nodes,
+        mut eval_cage,
+    )
+    let mesh: ba_scene_graph.Mesh = match lowered_res {
+        .Ok(m) => m
+        .Err(_) => {
+            let .Some(raw_src) = file.mesh(object.data).ok() else {
+                return .None
+            }
+            let raw_slots = slots.clone()
+            let raw_res = ba_core.blend_bridge.geometry.lower(raw_src, move raw_slots)
+            let .Some(fallback) = raw_res.ok() else {
+                return .None
+            }
+            fallback
+        }
+    }
+    if mesh.indices.is_empty() {
+        return .None
+    }
+    match eval_cage {
+        .Some(cage) => {
+            if !cage.colors.is_empty() {
+                let _ = ba_core.blend_bridge.geometry.colors(cage, mut mesh, mut scene)
+            }
+        }
+        .None => {
+            if !source.colors.is_empty() {
+                let _ = ba_core.blend_bridge.geometry.colors(source, mut mesh, mut scene)
+            }
+        }
+    }
+    let has_uv_material = false
+    if mesh.uv.is_empty() {
+        let si2 = 0u64
+        while si2 < slots.len() && !has_uv_material {
+            let slot = slots[si2]
+            si2 += 1u64
+            let mat_opt = scene.materials.get_view(ba_core.id_key(slot))
+            match mat_opt {
+                .Some(material) => {
+                    let ni = 0u64
+                    while ni < material.nodes.len() {
+                        let ty = material.nodes[ni].1.ty
+                        ni += 1u64
+                        if ty == "image_texture" || ty == "normal_map" {
+                            has_uv_material = true
+                            break
+                        }
+                    }
+                    if !has_uv_material {
+                        let li = 0u64
+                        while li < material.links.len() {
+                            if material.links[li].out == "UV" {
+                                has_uv_material = true
+                                break
+                            }
+                            li += 1u64
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    if mesh.uv.is_empty() && has_uv_material {
+        pg_resize_uv(mut mesh.uv, mesh.indices.len() * 3u64, [0.0f32, 0.0f32])
+    }
+    let geometry = key(b"PT", old)
+    let gkey = ba_core.id_key(geometry)
+    if scene.meshes.get_view(gkey) is .None {
+        scene.meshes.insert(gkey, move mesh)
+    }
+    let world: math.Mat4 = match worlds.lookup(old) {
+        .Some(m) => m
+        .None => ba_core.mat4_from_cols_arr(object.matrix_world)
+    }
+    if !world.is_finite() || world.determinant() == 0.0f32 {
+        return .None
+    }
+    let .Some(raw) = file.get(old) else {
+        return .None
+    }
+    let track: i16 = if raw.field("trackflag") is .Some(_) {
+        raw.int("trackflag").to_i16()
+    } else {
+        1i16
+    }
+    let up: i16 = if raw.field("upflag") is .Some(_) {
+        raw.int("upflag").to_i16()
+    } else {
+        2i16
+    }
+    let name_opt = scene.resources.string(object.name).ok()
+    let .Some(name) = name_opt else {
+        return .None
+    }
+    return .Some(InstanceProto {
+        geometry: geometry,
+        name: name,
+        world: world,
+        translation: world.w_axis.truncate(),
+        track: track,
+        up: up,
+        visibility: ba_core.blend_bridge.visibility(object),
+    })
+}
+
+priv fn emit_instance(
+    mut scene: ba_scene_graph.Scene,
+    scope: [u8; 16],
+    serial: u64,
+    proto: InstanceProto,
+    world: math.Mat4,
+    mut emitted: Vec<[u8; 16]>,
+) -> Result<(), ba_core.Error> {
+    if !world.is_finite() {
+        return .Ok(())
+    }
+    let entity = ba_scene_graph.Entity.new(ba_core.blend_bridge.key(scope, b"I", serial))
+    entity.name = proto.name
+    entity.geometry = proto.geometry
+    entity.visibility = proto.visibility
+    entity.transform = affine(world)
+    let id = entity.id
+    let ekey = ba_core.id_key(id)
+    if scene.entities.get_view(ekey) is .None {
+        scene.entities.insert(ekey, move entity)
+    }
+    emitted.push(id)
+    return .Ok(())
+}
+
+priv fn simplify_settings(file: ba_blend.Blend) -> (bool, f32) {
+    let scene_opt: Option<ba_blend.Value> = .None
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        let g = globs[0u64]
+        if g.follow("curscene") is .Some(cs) {
+            scene_opt = .Some(cs)
+        }
+    }
+    if scene_opt is .None {
+        let scenes = file.ids("SC")
+        if scenes.len() > 0u64 {
+            scene_opt = .Some(scenes[0u64])
+        }
+    }
+    let render_opt: Option<ba_blend.Value> = .None
+    if scene_opt is .Some(sc) {
+        if sc.field("r") is .Some(r) {
+            render_opt = .Some(r)
+        }
+    }
+    match render_opt {
+        .Some(r) => {
+            let do_simplify = (r.int("mode") & (1i64 << 24i64)) != 0i64
+            let factor: f32 = if r.field("simplify_particles_render") is .Some(_) {
+                r.float("simplify_particles_render")
+            } else {
+                0.0f32
+            }
+            return (do_simplify, factor)
+        }
+        .None => {
+            return (false, 0.0f32)
+        }
+    }
+}
+
+priv fn saved_scene_frame(file: ba_blend.Blend) -> f32 {
+    let scene_opt: Option<ba_blend.Value> = .None
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        let g = globs[0u64]
+        if g.follow("curscene") is .Some(cs) {
+            scene_opt = .Some(cs)
+        }
+    }
+    if scene_opt is .None {
+        let scenes = file.ids("SC")
+        if scenes.len() > 0u64 {
+            scene_opt = .Some(scenes[0u64])
+        }
+    }
+    match scene_opt {
+        .Some(sc) => {
+            return sc.int("r.cfra").to_f32() + sc.float("r.subframe")
+        }
+        .None => {
+            return 1.0f32
+        }
+    }
+}
+
+priv fn resolve_emitter_mesh(
+    file: ba_blend.Blend,
+    owner: ba_blend.Object,
+    rest_mesh: ba_blend.Mesh,
+    modifier_old: u64,
+    use_mod_stack: bool,
+    frame: f32,
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+) -> (ba_blend.Mesh, bool) needs { std.sys.Fs, ba_core.CoreOs } {
+    let shaped: Option<ba_blend.Mesh> = .None
+    let has_key = match file.get(owner.data) {
+        .Some(d) => d.ptr("key") != 0u64
+        .None => false
+    }
+    if has_key && !nodes.skins.contains(owner.old) {
+        let pos_res = ba_core.blend_bridge.shapes.positions(file, rest_mesh, frame)
+        match pos_res {
+            .Ok(pos) => {
+                let m = rest_mesh.clone()
+                m.positions = pos
+                m.normals.clear()
+                m.custom_normals = .None
+                shaped = .Some(m)
+            }
+            .Err(_) => {}
+        }
+    }
+    match shaped {
+        .Some(src) => {
+            let pair = ba_core.blend_bridge.eval.hair_emitter_pair(
+                file,
+                src,
+                owner,
+                modifier_old,
+                use_mod_stack,
+                mut remaining,
+                mut nodes,
+            )
+            match pair {
+                .Ok(v) => {
+                    return v
+                }
+                .Err(_) => {
+                    return (src.clone(), true)
+                }
+            }
+        }
+        .None => {
+            let pair = ba_core.blend_bridge.eval.hair_emitter_pair(
+                file,
+                rest_mesh,
+                owner,
+                modifier_old,
+                use_mod_stack,
+                mut remaining,
+                mut nodes,
+            )
+            match pair {
+                .Ok(v) => {
+                    return v
+                }
+                .Err(_) => {
+                    return (rest_mesh.clone(), true)
+                }
+            }
+        }
+    }
+    return (rest_mesh.clone(), true)
+}
+
+priv fn particle_material_id(
+    owner: ba_blend.Object,
+    part: ba_blend.Value,
+    key: ([u8], u64) -> [u8; 16],
+) -> [u8; 16] {
+    let omat_i = part.int("omat")
+    let omat_raw = if omat_i > 1i64 { omat_i } else { 1i64 }
+    let omat = omat_raw.to_u64() - 1u64
+    let slot = if owner.material_slots.is_empty() {
+        0u64
+    } else {
+        let max_slot = owner.material_slots.len() - 1u64
+        if omat < max_slot { omat } else { max_slot }
+    }
+    let mat_old: u64 = if slot < owner.material_slots.len() {
+        owner.material_slots[slot].material
+    } else {
+        0u64
+    }
+    return key(b"MA", mat_old)
+}
+
+priv fn sphere_sample(mut rng: Rng) -> math.Vec3 {
+    loop {
+        let x = 2.0f32 * Rng.float(mut rng) - 1.0f32
+        let y = 2.0f32 * Rng.float(mut rng) - 1.0f32
+        let z = 2.0f32 * Rng.float(mut rng) - 1.0f32
+        if x * x + y * y + z * z < 1.0f32 {
+            return math.Vec3.new(x, y, z)
+        }
+    }
+}
+
+priv fn emit_picked_instance(
+    mut scene: ba_scene_graph.Scene,
+    scope: [u8; 16],
+    serial: u64,
+    pamat: math.Mat4,
+    size: f32,
+    path_scale: f32,
+    draw: i64,
+    whole: bool,
+    collection_offset: Option<[f32; 3]>,
+    oblist: [u64],
+    protos: Map<u64, Option<InstanceProto>>,
+    mut rng: Rng,
+    mut owner_emitted: Vec<[u8; 16]>,
+) -> Result<(), ba_core.Error> {
+    if !std.f32.is_finite(size) || size <= 0.0f32 {
+        return .Ok(())
+    }
+    if whole && collection_offset is .Some(_) {
+        let oi = 0u64
+        while oi < oblist.len() {
+            let old = oblist[oi]
+            oi += 1u64
+            let proto_outer = protos.lookup(old)
+            match proto_outer {
+                .Some(inner) => {
+                    match inner {
+                        .Some(proto) => {
+                            let world = place_instance_matrix(
+                                pamat,
+                                proto.world,
+                                proto.translation,
+                                proto.track,
+                                proto.up,
+                                draw,
+                                size,
+                                path_scale,
+                                collection_offset,
+                            )
+                            emit_instance(
+                                mut scene,
+                                ba_core.blend_bridge.key(scope, b"PR", old),
+                                serial,
+                                proto,
+                                world,
+                                mut owner_emitted,
+                            )?
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    } else {
+        if oblist.is_empty() {
+            return .Ok(())
+        }
+        let pick = member_pick(draw, serial, oblist.len(), mut rng)
+        let old = oblist[pick]
+        let proto_outer = protos.lookup(old)
+        match proto_outer {
+            .Some(inner) => {
+                match inner {
+                    .Some(proto) => {
+                        let world = place_instance_matrix(
+                            pamat,
+                            proto.world,
+                            proto.translation,
+                            proto.track,
+                            proto.up,
+                            draw,
+                            size,
+                            path_scale,
+                            collection_offset,
+                        )
+                        emit_instance(
+                            mut scene,
+                            ba_core.blend_bridge.key(scope, b"PR", old),
+                            serial,
+                            proto,
+                            world,
+                            mut owner_emitted,
+                        )?
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    return .Ok(())
+}
+
+priv fn proto_visible(
+    file: ba_blend.Blend,
+    objects: [ba_blend.Object],
+    by_old: Map<u64, u64>,
+    old: u64,
+) -> bool {
+    match by_old.lookup(old) {
+        .Some(idx) => {
+            return !objects[idx].hide_render
+        }
+        .None => {}
+    }
+    match file.object(old) {
+        .Some(o) => {
+            return !o.hide_render
+        }
+        .None => {}
+    }
+    return false
+}
+
+pub fn instances(
+    file: ba_blend.Blend,
+    dir: str,
+    mut scene: ba_scene_graph.Scene,
+    key: ([u8], u64) -> [u8; 16],
+    objects: [ba_blend.Object],
+    frame: f32,
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+    mut dupli_order: Map<u64, Vec<[u8; 16]>>,
+    reused_nonempty: Set<ba_scene_graph.IdKey16>,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    if file.evaluation != ba_blend.InstanceMode.Render {
+        return .Ok(())
+    }
+    let by_old = Map.new<u64, u64>()
+    let oi0 = 0u64
+    while oi0 < objects.len() {
+        by_old.insert(objects[oi0].old, oi0)
+        oi0 += 1u64
+    }
+    let simplify = simplify_settings(file)
+    let use_simplify = simplify.0
+    let simplify_child = simplify.1
+    let curve_shape = ba_core.blend_bridge.hair_shape.shape(file)
+    let oi = 0u64
+    while oi < objects.len() {
+        let owner = objects[oi].clone()
+        oi += 1u64
+        if owner.hide_render || owner.modifiers.is_empty() {
+            continue
+        }
+        let owner_key = key(b"OB", owner.old)
+        if scene.entities.get_view(ba_core.id_key(owner_key)) is .None {
+            continue
+        }
+        let mi = 0u64
+        while mi < owner.modifiers.len() {
+            let modifier = owner.modifiers[mi]
+            mi += 1u64
+            if modifier.kind != "PARTICLE_SYSTEM" || !modifier.show_render {
+                continue
+            }
+            let .Some(mv) = file.get(modifier.old) else {
+                continue
+            }
+            let .Some(system) = mv.follow("psys") else {
+                continue
+            }
+            let .Some(part) = system.follow("part") else {
+                continue
+            }
+            if mv.ty != "ParticleSystemModifierData"
+                || system.ty != "ParticleSystem"
+                || part.ty != "ParticleSettings"
+            {
+                continue
+            }
+            if (system.int("flag") & (PSYS_DISABLED | PSYS_DELETE)) != 0i64 {
+                continue
+            }
+            let draw = part.int("draw")
+            let ren_as = part.int("ren_as")
+            let kind = part.int("type")
+            if ren_as == PART_DRAW_NOT || !(kind == PART_HAIR || kind == PART_EMITTER) {
+                continue
+            }
+            if kind == PART_HAIR && ren_as == PART_DRAW_PATH {
+                // Handled by particle_hair::stage.
+                continue
+            }
+            let ent_opt = scene.entities.get_view(ba_core.id_key(owner_key))
+            let emitter: math.Mat4 = match ent_opt {
+                .Some(e) => ba_core.mat4_from_affine12(e.transform)
+                .None => match nodes.worlds.lookup(owner.old) {
+                    .Some(m) => m
+                    .None => ba_core.mat4_from_cols_arr(owner.matrix_world)
+                }
+            }
+            let inv_opt = emitter.try_inverse()
+            if !emitter.is_finite() || inv_opt is .None || emitter.determinant() == 0.0f32 {
+                continue
+            }
+            let .Some(inverse) = inv_opt else {
+                continue
+            }
+            if !inverse.is_finite() {
+                continue
+            }
+            let .Some(source) = file.mesh(owner.data).ok() else {
+                continue
+            }
+            let use_mod_stack = part.int("use_modifier_stack") != 0i64
+
+            // Native Cycles PointCloud / Hair assets for emitter HALO, LINE and PATH modes.
+            if kind == PART_EMITTER
+                && (ren_as == PART_DRAW_HALO || ren_as == PART_DRAW_LINE || ren_as == PART_DRAW_PATH)
+            {
+                let em_pair = resolve_emitter_mesh(
+                    file,
+                    owner,
+                    source,
+                    modifier.old,
+                    use_mod_stack,
+                    frame,
+                    mut remaining,
+                    mut nodes,
+                )
+                let (emit_mesh, _ignored_pair) = em_pair
+                let material = particle_material_id(owner, part, key)
+                if ren_as == PART_DRAW_HALO {
+                    let states = ba_core.blend_bridge.particle_sim.evaluate_emitter(
+                        file,
+                        .Some(dir.clone()),
+                        owner,
+                        system,
+                        part,
+                        emit_mesh,
+                        emitter,
+                        nodes.worlds,
+                        frame,
+                    )
+                    let part_flag = part.int("flag")
+                    let pts = Vec.with_capacity<[f32; 4]>(states.len())
+                    let si = 0u64
+                    while si < states.len() {
+                        let st = states[si]
+                        si += 1u64
+                        if st.unexist
+                            || !visible_state(st.alive, part_flag)
+                            || !st.co.is_finite()
+                            || !std.f32.is_finite(st.size)
+                            || st.size <= 0.0f32
+                        {
+                            continue
+                        }
+                        pts.push([st.co.x, st.co.y, st.co.z, st.size])
+                    }
+                    ba_core.blend_bridge.particle_hair.stage_pointcloud_asset(
+                        mut scene,
+                        owner_key,
+                        material,
+                        owner,
+                        pts.view_of(),
+                    )
+                } else if ren_as == PART_DRAW_LINE {
+                    let states = ba_core.blend_bridge.particle_sim.evaluate_emitter(
+                        file,
+                        .Some(dir.clone()),
+                        owner,
+                        system,
+                        part,
+                        emit_mesh,
+                        emitter,
+                        nodes.worlds,
+                        frame,
+                    )
+                    let part_flag = part.int("flag")
+                    let dl: [f32; 2] = if part.field("draw_line") is .Some(_) {
+                        part.floats2("draw_line")
+                    } else {
+                        [0.5f32, 0.5f32]
+                    }
+                    let vel_len = (draw & PART_DRAW_VEL_LENGTH) != 0i64
+                    let rad_scale: f32 = if part.field("rad_scale") is .Some(_) {
+                        std.f32.max(part.float("rad_scale"), 0.0f32) * 0.5f32
+                    } else {
+                        0.005f32
+                    }
+                    let positions = Vec.new<[f32; 3]>()
+                    let radii = Vec.new<f32>()
+                    let offsets = Vec.new<u32>()
+                    offsets.push(0u32)
+                    let emission = Vec.new<(u64, [f32; 4])>()
+                    let si = 0u64
+                    while si < states.len() {
+                        let st = states[si]
+                        si += 1u64
+                        if st.unexist || !visible_state(st.alive, part_flag) || !st.co.is_finite() {
+                            continue
+                        }
+                        let dir_v: math.Vec3 = if vel_len {
+                            st.vel
+                        } else {
+                            match st.vel.try_normalize() {
+                                .Some(v) => v
+                                .None => math.Vec3.Z
+                            }
+                        }
+                        let p0 = inverse.transform_point3(st.co.sub(dir_v.scale(dl[0u64])))
+                        let p1 = inverse.transform_point3(st.co.add(dir_v.scale(dl[1u64])))
+                        if !p0.is_finite() || !p1.is_finite() {
+                            continue
+                        }
+                        let r = std.f32.max(st.size * rad_scale, 1e-4f32)
+                        positions.push(pg_v3_arr(p0))
+                        positions.push(pg_v3_arr(p1))
+                        radii.push(r)
+                        radii.push(r)
+                        offsets.push(positions.len().to_u32())
+                        emission.push((st.face, st.fuv))
+                    }
+                    let empty_corners = Vec.new<[u32; 4]>()
+                    ba_core.blend_bridge.particle_hair.stage_curves_asset(
+                        file,
+                        mut scene,
+                        owner_key,
+                        material,
+                        owner,
+                        curve_shape,
+                        emit_mesh,
+                        source,
+                        positions.view_of(),
+                        radii.view_of(),
+                        offsets.view_of(),
+                        emission.view_of(),
+                        empty_corners.view_of(),
+                    )
+                } else {
+                    let ren_step_i = std.num.clamp(part.int("ren_step"), 0i64, 12i64)
+                    let segments = 1u64 << ren_step_i.to_u64()
+                    let trajs = ba_core.blend_bridge.particle_sim.evaluate_emitter_trajectories(
+                        file,
+                        owner,
+                        system,
+                        part,
+                        emit_mesh,
+                        emitter,
+                        nodes.worlds,
+                        segments,
+                    )
+                    let positions = Vec.with_capacity<[f32; 3]>(trajs.len() * (segments + 1u64))
+                    let radii = Vec.with_capacity<f32>(trajs.len() * (segments + 1u64))
+                    let offsets = Vec.with_capacity<u32>(trajs.len() + 1u64)
+                    offsets.push(0u32)
+                    let emission = Vec.with_capacity<(u64, [f32; 4])>(trajs.len())
+                    let ti = 0u64
+                    while ti < trajs.len() {
+                        let pts_len = trajs[ti].0.len()
+                        if pts_len < 2u64 {
+                            ti += 1u64
+                            continue
+                        }
+                        let start = positions.len()
+                        let ok = true
+                        let pi = 0u64
+                        while pi < pts_len {
+                            let pt = trajs[ti].0[pi]
+                            pi += 1u64
+                            let lp = inverse.transform_point3(pt)
+                            if !lp.is_finite() {
+                                ok = false
+                                break
+                            }
+                            positions.push(pg_v3_arr(lp))
+                        }
+                        if !ok {
+                            positions.truncate(start)
+                            ti += 1u64
+                            continue
+                        }
+                        let rji = 0u64
+                        while rji < trajs[ti].1.len() {
+                            radii.push(trajs[ti].1[rji])
+                            rji += 1u64
+                        }
+                        offsets.push(positions.len().to_u32())
+                        emission.push((trajs[ti].2, trajs[ti].3))
+                        ti += 1u64
+                    }
+                    let empty_corners = Vec.new<[u32; 4]>()
+                    ba_core.blend_bridge.particle_hair.stage_curves_asset(
+                        file,
+                        mut scene,
+                        owner_key,
+                        material,
+                        owner,
+                        curve_shape,
+                        emit_mesh,
+                        source,
+                        positions.view_of(),
+                        radii.view_of(),
+                        offsets.view_of(),
+                        emission.view_of(),
+                        empty_corners.view_of(),
+                    )
+                }
+                continue
+            }
+
+            if !(ren_as == PART_DRAW_OB || ren_as == PART_DRAW_GR) {
+                continue
+            }
+            let whole = (draw & PART_DRAW_WHOLE_GR) != 0i64
+            let use_count = (draw & PART_DRAW_COUNT_GR) != 0i64 && !whole
+            let coll_offset = collection_offset(part)
+            let oblist = Vec.new<u64>()
+            if ren_as == PART_DRAW_GR {
+                let coll_opt = instance_collection(part)
+                let .Some(collection) = coll_opt else {
+                    continue
+                }
+                let order = collection_order(file, collection.old)
+                let has_owner = false
+                let oi2 = 0u64
+                while oi2 < order.len() {
+                    if order[oi2].0 == owner.old {
+                        has_owner = true
+                        break
+                    }
+                    oi2 += 1u64
+                }
+                if has_owner {
+                    continue
+                }
+                let visible = Vec.new<u64>()
+                let vi = 0u64
+                while vi < order.len() {
+                    let old = order[vi].0
+                    let shown = order[vi].1
+                    vi += 1u64
+                    if shown && proto_visible(file, objects, by_old, old) {
+                        visible.push(old)
+                    }
+                }
+                if visible.is_empty() {
+                    continue
+                }
+                if use_count {
+                    let weights = part.list(instance_weights_field(part))
+                    if weights.len() == 0u64 {
+                        let vei = 0u64
+                        while vei < visible.len() {
+                            oblist.push(visible[vei])
+                            vei += 1u64
+                        }
+                    } else {
+                        let visible_set = Set.new<u64>()
+                        let vsi = 0u64
+                        while vsi < visible.len() {
+                            visible_set.insert(visible[vsi])
+                            vsi += 1u64
+                        }
+                        let cache = Vec.with_capacity<u64>(order.len())
+                        let cai = 0u64
+                        while cai < order.len() {
+                            cache.push(order[cai].0)
+                            cai += 1u64
+                        }
+                        let wi = 0u64
+                        while wi < weights.len() {
+                            let weight = weights[wi]
+                            wi += 1u64
+                            let pointer = weight.ptr("ob")
+                            let old: u64 = if pointer != 0u64 {
+                                pointer
+                            } else {
+                                let idx = weight.int("index")
+                                if idx >= 0i64 && idx.to_u64() < cache.len() {
+                                    cache[idx.to_u64()]
+                                } else {
+                                    0u64
+                                }
+                            }
+                            let cnt = weight.int("count")
+                            if old == 0u64 || cnt <= 0i64 || !visible_set.contains(old) {
+                                continue
+                            }
+                            let n = cnt.to_u64()
+                            let k = 0u64
+                            while k < n {
+                                oblist.push(old)
+                                k += 1u64
+                            }
+                        }
+                    }
+                } else {
+                    let vei = 0u64
+                    while vei < visible.len() {
+                        oblist.push(visible[vei])
+                        vei += 1u64
+                    }
+                }
+            } else {
+                let old = instance_object(part)
+                if old == 0u64 || old == owner.old {
+                    continue
+                }
+                oblist.push(old)
+            }
+            if oblist.is_empty() {
+                continue
+            }
+            let protos = Map.new<u64, Option<InstanceProto>>()
+            let any_proto = false
+            let obi = 0u64
+            while obi < oblist.len() {
+                let old = oblist[obi]
+                obi += 1u64
+                let existing = protos.lookup(old)
+                if existing is .None {
+                    let loaded = load_proto(
+                        file,
+                        mut scene,
+                        key,
+                        objects,
+                        by_old,
+                        nodes.worlds,
+                        old,
+                        mut remaining,
+                        reused_nonempty,
+                    )
+                    match loaded {
+                        .Some(v) => {
+                            any_proto = true
+                            protos.insert(old, .Some(v))
+                        }
+                        .None => {
+                            protos.insert(old, .None)
+                        }
+                    }
+                }
+            }
+            if !any_proto {
+                continue
+            }
+            let psys_seed = system.int("seed")
+            let rng = Rng.new_srandom(std.u32.wrapping_add(31415926u32, psys_seed.to_u32()))
+            let scope = ba_core.blend_bridge.key(owner_key, b"psys", modifier.old)
+            let existing_emit = dupli_order.lookup(owner.old)
+            let owner_emitted: Vec<[u8; 16]> = match existing_emit {
+                .Some(v) => v
+                .None => Vec.new<[u8; 16]>()
+            }
+            dupli_order.insert(owner.old, owner_emitted.clone())
+
+            let childtype = part.int("childtype")
+            let raw_child: i64 = if childtype == 0i64 {
+                0i64
+            } else {
+                let pct = render_child_percent(part)
+                if pct > 0i64 { pct } else { 0i64 }
+            }
+            let child_num: u64 = if use_simplify {
+                std.f32.to_u64(std.f32.max(simplify_child * raw_child.to_f32(), 0.0f32))
+            } else {
+                raw_child.to_u64()
+            }
+
+            if kind == PART_EMITTER {
+                let em_pair = resolve_emitter_mesh(
+                    file,
+                    owner,
+                    source,
+                    modifier.old,
+                    use_mod_stack,
+                    frame,
+                    mut remaining,
+                    mut nodes,
+                )
+                let (emit_mesh, _ignored_pair) = em_pair
+                let states = ba_core.blend_bridge.particle_sim.evaluate_emitter(
+                    file,
+                    .Some(dir.clone()),
+                    owner,
+                    system,
+                    part,
+                    emit_mesh,
+                    emitter,
+                    nodes.worlds,
+                    frame,
+                )
+                if states.is_empty() {
+                    dupli_order.insert(owner.old, move owner_emitted)
+                    continue
+                }
+                let part_flag = part.int("flag")
+                let has_simple_children = childtype == 1i64 && child_num > 0u64
+                let draw_parent = !has_simple_children || (draw & PART_DRAW_PARENT) != 0i64
+                if draw_parent {
+                    let si = 0u64
+                    while si < states.len() {
+                        let st = states[si]
+                        si += 1u64
+                        if st.unexist || !visible_state(st.alive, part_flag) || !st.co.is_finite() {
+                            continue
+                        }
+                        let pamat = math.Mat4.from_quat(st.rot)
+                        pamat.w_axis = math.Vec4.new(st.co.x, st.co.y, st.co.z, 1.0f32)
+                        emit_picked_instance(
+                            mut scene,
+                            scope,
+                            st.index,
+                            pamat,
+                            st.size,
+                            1.0f32,
+                            draw,
+                            whole,
+                            coll_offset,
+                            oblist.view_of(),
+                            protos,
+                            mut rng,
+                            mut owner_emitted,
+                        )?
+                    }
+                }
+                if has_simple_children {
+                    let child_seed: i64 = if system.field("child_seed") is .Some(_) {
+                        system.int("child_seed")
+                    } else {
+                        0i64
+                    }
+                    let crng_seed = std.u32.wrapping_add(
+                        std.u32.wrapping_add(31415926u32, psys_seed.to_u32()),
+                        child_seed.to_u32(),
+                    )
+                    let crng = Rng.new_srandom(crng_seed)
+                    let childrad: f32 = if part.field("childrad") is .Some(_) {
+                        part.float("childrad")
+                    } else {
+                        0.2f32
+                    }
+                    let childflat: f32 = if part.field("childflat") is .Some(_) {
+                        part.float("childflat")
+                    } else {
+                        0.0f32
+                    }
+                    let childsize: f32 = if part.field("childsize") is .Some(_) {
+                        part.float("childsize")
+                    } else {
+                        1.0f32
+                    }
+                    let childrandsize: f32 = if part.field("childrandsize") is .Some(_) {
+                        part.float("childrandsize")
+                    } else {
+                        0.0f32
+                    }
+                    let parent_n = states.len()
+                    let ci = 0u64
+                    let child_iter = 0u64
+                    while child_iter < child_num {
+                        let si = 0u64
+                        while si < states.len() {
+                            let st = states[si]
+                            si += 1u64
+                            let off = sphere_sample(mut crng).scale(childrad)
+                            let child_index = ci
+                            ci += 1u64
+                            if st.unexist || !visible_state(st.alive, part_flag) || !st.co.is_finite() {
+                                continue
+                            }
+                            off.x = off.x * childflat
+                            let cpos = st.co.add(math.Quat.mul_vec3(st.rot, off))
+                            let csize = st.size * childsize
+                            if childrandsize != 0.0f32 {
+                                csize = csize
+                                    * (1.0f32
+                                        - childrandsize
+                                            * psys_frand(psys_seed, (child_index + 26u64).to_u32()))
+                            }
+                            let pamat = math.Mat4.from_quat(st.rot)
+                            pamat.w_axis = math.Vec4.new(cpos.x, cpos.y, cpos.z, 1.0f32)
+                            emit_picked_instance(
+                                mut scene,
+                                scope,
+                                parent_n + child_index,
+                                pamat,
+                                csize,
+                                1.0f32,
+                                draw,
+                                whole,
+                                coll_offset,
+                                oblist.view_of(),
+                                protos,
+                                mut rng,
+                                mut owner_emitted,
+                            )?
+                        }
+                        child_iter += 1u64
+                    }
+                }
+                dupli_order.insert(owner.old, move owner_emitted)
+                continue
+            }
+
+            // PART_HAIR with OBJECT or COLLECTION instancing.
+            let saved_totpart: u64 = if system.ptr("particles") != 0u64 {
+                let tp = system.int("totpart")
+                let tpv = if tp > 0i64 { tp } else { 0i64 }
+                tpv.to_u64()
+            } else {
+                0u64
+            }
+            let totpart: u64 = if saved_totpart > 0u64 {
+                saved_totpart
+            } else {
+                let tp2 = part.int("totpart")
+                let tp2v = if tp2 > 0i64 { tp2 } else { 0i64 }
+                tp2v.to_u64()
+            }
+            if totpart == 0u64 {
+                dupli_order.insert(owner.old, move owner_emitted)
+                continue
+            }
+            let has_prior_mods = false
+            let pmi = 0u64
+            while pmi < owner.modifiers.len() {
+                let m = owner.modifiers[pmi]
+                pmi += 1u64
+                if m.old == modifier.old {
+                    break
+                }
+                if m.show_render && !(m.kind == "COLLISION" || m.kind == "PARTICLE_SYSTEM") {
+                    has_prior_mods = true
+                }
+            }
+            let has_children = childtype != 0i64 && child_num > 0u64
+            let has_shape_keys = match file.get(owner.data) {
+                .Some(d) => d.ptr("key") != 0u64
+                .None => false
+            }
+            if saved_totpart == 0u64
+                || has_prior_mods
+                || has_children
+                || has_shape_keys
+                || part.int("from") != 1i64
+            {
+                let em_pair = resolve_emitter_mesh(
+                    file,
+                    owner,
+                    source,
+                    modifier.old,
+                    use_mod_stack,
+                    frame,
+                    mut remaining,
+                    mut nodes,
+                )
+                let (emit_mesh, deformed_only) = em_pair
+                let obmat_rot: [[f32; 3]; 3] = [
+                    pg_v3_arr(emitter.x_axis.truncate()),
+                    pg_v3_arr(emitter.y_axis.truncate()),
+                    pg_v3_arr(emitter.z_axis.truncate()),
+                ]
+                let obmat_inv: [[f32; 4]; 4] = ba_core.mat4_to_cols_arr(inverse)
+                let opts = ba_blend.HairEvalOptions {
+                    simplify_child: simplify_child,
+                    use_simplify: use_simplify,
+                    use_render_params: true,
+                    obmat_rot: obmat_rot,
+                    obmat_inv: .Some(obmat_inv),
+                    frame: .Some(frame),
+                    for_dupli: true,
+                }
+                let strands_opt = ba_blend.particle_strands_with_options(
+                    mv,
+                    emit_mesh,
+                    source,
+                    deformed_only,
+                    opts,
+                    false,
+                    { _f, _v => (1.0f32, 1.0f32) },
+                )
+                let .Some(strands) = strands_opt else {
+                    dupli_order.insert(owner.old, move owner_emitted)
+                    continue
+                }
+                let rotmode = part.int("rotmode")
+                let curves = std.u64.saturating_sub(strands.offsets.len(), 1u64)
+                let curve_idx = 0u64
+                while curve_idx < curves {
+                    let ds_opt = strands.dupli.get_view(curve_idx)
+                    let .Some(ds) = ds_opt else {
+                        curve_idx += 1u64
+                        continue
+                    }
+                    if !std.f32.is_finite(ds.size) {
+                        curve_idx += 1u64
+                        continue
+                    }
+                    let start_k = strands.offsets[curve_idx].to_u64()
+                    let end_k = strands.offsets[curve_idx + 1u64].to_u64()
+                    if end_k <= start_k + 1u64 {
+                        curve_idx += 1u64
+                        continue
+                    }
+                    let root = emitter.transform_point3(ba_core.v3_arr(strands.positions[start_k]))
+                    let tip = emitter.transform_point3(ba_core.v3_arr(strands.positions[end_k - 1u64]))
+                    let delta = tip.sub(root)
+                    let length = delta.length()
+                    if !std.f32.is_finite(length) || length <= std.f32.EPSILON {
+                        curve_idx += 1u64
+                        continue
+                    }
+                    let vec = delta.div(math.Vec3.splat(length))
+                    let pamat: math.Mat4 = if rotmode == PART_ROT_VEL {
+                        let local_normal: math.Vec3 = match emit_mesh.face_verts(ds.parent_face) {
+                            .Some(verts) => match face_normal(emit_mesh, ds.parent_face, ds.parent_fuv) {
+                                .Some(v) => v
+                                .None => match polygon_normal(emit_mesh.positions.view_of(), verts) {
+                                    .Some(v) => v
+                                    .None => math.Vec3.Z
+                                }
+                            }
+                            .None => math.Vec3.Z
+                        }
+                        let transformed = emitter.transform_vector3(local_normal)
+                        let nor0 = match transformed.try_normalize() {
+                            .Some(v) => v
+                            .None => math.Vec3.Z
+                        }
+                        let nor = nor0
+                        if std.f32.abs(nor.dot(vec)) > 0.999_999f32 {
+                            if std.f32.abs(math.Vec3.X.dot(vec)) > 0.999_999f32 {
+                                nor = math.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+                            } else {
+                                nor = math.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+                            }
+                        }
+                        let .Some(side0) = nor.cross(vec).try_normalize() else {
+                            curve_idx += 1u64
+                            continue
+                        }
+                        let side = side0
+                        let phasefac0 = part.float("phasefac")
+                        let randphase = part.float("randphasefac")
+                        let phasefac = if randphase != 0.0f32 {
+                            phasefac0
+                                + randphase
+                                    * psys_frand(
+                                        psys_seed,
+                                        std.u32.wrapping_add(ds.parent_index.to_u32(), 20u32),
+                                    )
+                        } else {
+                            phasefac0
+                        }
+                        if phasefac != 0.0f32 {
+                            side = math.Quat.mul_vec3(
+                                math.Quat.from_axis_angle(vec, phasefac * std.f32.PI),
+                                side,
+                            )
+                        }
+                        let .Some(nor2) = vec.cross(side).try_normalize() else {
+                            curve_idx += 1u64
+                            continue
+                        }
+                        math.Mat4.from_cols(
+                            math.Vec4.new(vec.x, vec.y, vec.z, 0.0f32),
+                            math.Vec4.new(side.x, side.y, side.z, 0.0f32),
+                            math.Vec4.new(nor2.x, nor2.y, nor2.z, 0.0f32),
+                            math.Vec4.new(root.x, root.y, root.z, 1.0f32),
+                        )
+                    } else {
+                        let q_opt = hair_birth_rotation(
+                            emit_mesh,
+                            ds.parent_face,
+                            ds.parent_fuv,
+                            part,
+                            emitter,
+                            ds.parent_index,
+                            psys_seed,
+                        )
+                        let q: math.Quat = match q_opt {
+                            .Some(v) => v
+                            .None => math.Quat.IDENTITY
+                        }
+                        let m = math.Mat4.from_quat(q)
+                        m.w_axis = math.Vec4.new(root.x, root.y, root.z, 1.0f32)
+                        m
+                    }
+                    pamat.w_axis.w = 1.0f32
+                    emit_picked_instance(
+                        mut scene,
+                        scope,
+                        ds.particle_index,
+                        pamat,
+                        ds.size,
+                        length,
+                        draw,
+                        whole,
+                        coll_offset,
+                        oblist.view_of(),
+                        protos,
+                        mut rng,
+                        mut owner_emitted,
+                    )?
+                    curve_idx += 1u64
+                }
+                dupli_order.insert(owner.old, move owner_emitted)
+                continue
+            }
+
+            let emitter_mesh: ba_blend.Mesh = match ba_core.blend_bridge.eval.emitter_mesh(
+                file,
+                source,
+                owner,
+                modifier.old,
+                mut remaining,
+            ) {
+                .Ok(m) => m
+                .Err(_) => source.clone()
+            }
+            let faces_opt: Option<Vec<u64>> = if use_mod_stack {
+                distribution_faces(part, emitter_mesh, totpart, psys_seed)
+            } else {
+                distribution_faces(part, source, totpart, psys_seed)
+            }
+            let faces = Vec.new<u64>()
+            let has_faces = false
+            match faces_opt {
+                .Some(f) => {
+                    faces = f
+                    has_faces = true
+                }
+                .None => {}
+            }
+            let records = system.array("particles")
+            let index = 0u64
+            while index < totpart {
+                if index >= records.len() {
+                    dupli_order.insert(owner.old, move owner_emitted)
+                    return .Err(ba_core.err("invalid particle records"))
+                }
+                let pa = records[index]
+                if !pa.ty_eq("ParticleData") {
+                    dupli_order.insert(owner.old, move owner_emitted)
+                    return .Err(ba_core.err("invalid particle records"))
+                }
+                if (pa.int("flag") & 1i64) != 0i64 {
+                    index += 1u64
+                    continue
+                }
+                let size = pa.float("size")
+                if !std.f32.is_finite(size) {
+                    index += 1u64
+                    continue
+                }
+                let mut_face: Option<u64> = .None
+                if has_faces && index < faces.len() {
+                    mut_face = .Some(faces[index])
+                }
+                let hpw_opt = hair_particle_world(
+                    pa,
+                    emitter_mesh,
+                    part,
+                    emitter,
+                    mut_face,
+                    index,
+                    psys_seed,
+                )
+                match hpw_opt {
+                    .Some(hpw) => {
+                        emit_picked_instance(
+                            mut scene,
+                            scope,
+                            index,
+                            hpw.0,
+                            size,
+                            hpw.1,
+                            draw,
+                            whole,
+                            coll_offset,
+                            oblist.view_of(),
+                            protos,
+                            mut rng,
+                            mut owner_emitted,
+                        )?
+                    }
+                    .None => {}
+                }
+                index += 1u64
+            }
+            dupli_order.insert(owner.old, move owner_emitted)
+        }
+    }
+    return .Ok(())
+}

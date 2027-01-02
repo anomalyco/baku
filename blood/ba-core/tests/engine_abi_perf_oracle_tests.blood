@@ -1,0 +1,2913 @@
+/// Runtime tests for engine_abi (errors, config, control-plane codecs, provenance, platform, progress),
+/// the binary perf ring (BPRF) and the embedded Blender-schema-free schema oracle.
+namespace ba_core.t_abi_perf_oracle
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn t_apo_tmpdir() -> Result<str, ba_core.Error> needs { std.sys.Env, ba_core.CoreOs } {
+    let base = ba_core.path_temp_dir()
+    ba_core.os_mkdtemp(ba_core.path_join(base, "ba-abi-perf-oracle-"))
+}
+
+priv fn t_apo_bytes(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len())
+    out.push_bytes(data)
+    out
+}
+
+priv fn t_apo_append_byte(data: [u8], b: u8) -> Vec<u8> {
+    let out = t_apo_bytes(data)
+    out.push_byte(b)
+    out
+}
+
+priv fn t_apo_set_byte(data: [u8], at: u64, b: u8) -> Vec<u8> {
+    let out = t_apo_bytes(data)
+    out[at] = b
+    out
+}
+
+priv fn t_apo_truncate_bytes(data: [u8], n: u64) -> Vec<u8> {
+    let out = t_apo_bytes(data)
+    out.truncate(n)
+    out
+}
+
+priv fn t_apo_u8x64_set(raw: [u8; 64], at: u64, b: u8) -> [u8; 64] {
+    let out: [u8; 64] = raw
+    out[at] = b
+    out
+}
+
+priv fn t_apo_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => match b {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+priv fn t_apo_json_str(v: std.json.Value, key: str, want: str) -> bool {
+    match ba_core.j_get_str(v, key) {
+        .Some(found) => found == want,
+        .None => false,
+    }
+}
+
+priv fn t_apo_json_bool(v: std.json.Value, key: str, want: bool) -> bool {
+    match ba_core.j_get_bool(v, key) {
+        .Some(found) => found == want,
+        .None => false,
+    }
+}
+
+priv fn t_apo_json_u64(v: std.json.Value, key: str, want: u64) -> bool {
+    match ba_core.j_get_u64(v, key) {
+        .Some(found) => found == want,
+        .None => false,
+    }
+}
+
+priv fn t_apo_json_f64(v: std.json.Value, key: str, want: f64) -> bool {
+    match ba_core.j_get_f64(v, key) {
+        .Some(found) => found == want,
+        .None => false,
+    }
+}
+
+priv fn t_apo_json_array(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match ba_core.j_get(v, key) {
+        .Some(x) => ba_core.j_as_vec(x),
+        .None => Vec.new<std.json.Value>(),
+    }
+}
+
+priv fn t_apo_json_strs_contain(v: std.json.Value, key: str, want: str) -> bool {
+    let items = t_apo_json_array(v, key)
+    let i = 0u64
+    while i < items.len() {
+        if items[i].as_str() is .Some(found) && found == want {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn t_apo_json_items_contain(v: std.json.Value, key: str, field: str, want: str) -> bool {
+    let items = t_apo_json_array(v, key)
+    let i = 0u64
+    while i < items.len() {
+        if t_apo_json_str(items[i], field, want) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn t_apo_json_items_all_kind(v: std.json.Value, want: str) -> bool {
+    let items = t_apo_json_array(v, "items")
+    if items.len() == 0u64 {
+        return false
+    }
+    let i = 0u64
+    while i < items.len() {
+        if !t_apo_json_str(items[i], "kind", want) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn t_apo_json_items_all_bool_true(v: std.json.Value, key: str) -> bool {
+    let items = t_apo_json_array(v, "items")
+    if items.len() == 0u64 {
+        return false
+    }
+    let i = 0u64
+    while i < items.len() {
+        if !t_apo_json_bool(items[i], key, true) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn t_apo_named_f64(v: std.json.Value, array_key: str, name: str, field: str) -> Option<f64> {
+    let items = t_apo_json_array(v, array_key)
+    let i = 0u64
+    while i < items.len() {
+        if t_apo_json_str(items[i], "name", name) {
+            return ba_core.j_get_f64(items[i], field)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn t_apo_input_array_item(v: std.json.Value, input_name: str, field: str) -> Option<std.json.Value> {
+    let items = t_apo_json_array(v, "inputs")
+    let i = 0u64
+    while i < items.len() {
+        if t_apo_json_str(items[i], "name", input_name) {
+            return ba_core.j_get(items[i], field)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn t_apo_cmd_ok(move res: Result<std.json.Value, ba_core.engine_abi.CommandError>) -> std.json.Value {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => ba_core.j_null(),
+    }
+}
+
+priv fn t_apo_cmd_err(move res: Result<std.json.Value, ba_core.engine_abi.CommandError>) -> ba_core.engine_abi.CommandError {
+    match res {
+        .Ok(_) => ba_core.engine_abi.CommandError.new(ba_core.engine_abi.ErrorCode.InternalError, "expected a command error"),
+        .Err(e) => e,
+    }
+}
+
+priv fn t_apo_list_has(pairs: [(str, str)], id: str, kind: str) -> bool {
+    let i = 0u64
+    while i < pairs.len() {
+        if pairs[i].0 == id && pairs[i].1 == kind {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn t_apo_entries_has(pairs: [(str, std.json.Value)], key: str) -> bool {
+    let i = 0u64
+    while i < pairs.len() {
+        if pairs[i].0 == key {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn t_apo_cfg_eq(a: ba_core.engine_abi.BaConfig, b: ba_core.engine_abi.BaConfig) {
+    assert a.gpu == b.gpu
+    assert t_apo_opt_str_eq(a.gpu_env, b.gpu_env)
+    assert a.default_engine == b.default_engine
+    assert a.cycles_device == b.cycles_device
+    assert t_apo_opt_str_eq(a.cache_dir, b.cache_dir)
+    assert a.default_timeout_ms == b.default_timeout_ms
+    assert a.idle_shutdown_secs == b.idle_shutdown_secs
+    assert a.render_stall_secs == b.render_stall_secs
+    assert a.log_level == b.log_level
+    assert a.shader_cache_size == b.shader_cache_size
+    assert a.gpu_slots == b.gpu_slots
+    assert a.gpu_min_free_mib == b.gpu_min_free_mib
+    assert t_apo_opt_str_eq(a.gpu_slot_prefix, b.gpu_slot_prefix)
+    assert a.gpu_slots_for_cpu_renders == b.gpu_slots_for_cpu_renders
+    assert a.file_rollback_max_bytes == b.file_rollback_max_bytes
+    assert a.tasks == b.tasks
+    assert a.farm == b.farm
+    assert a.max_gpu_sessions == b.max_gpu_sessions
+    assert a.max_parked_bytes == b.max_parked_bytes
+    assert a.parked_ttl_secs == b.parked_ttl_secs
+    assert a.gpu_priority.len() == b.gpu_priority.len()
+    let ea = a.gpu_priority.entries_cloned()
+    let eb = b.gpu_priority.entries_cloned()
+    let i = 0u64
+    while i < ea.len() {
+        assert ea[i].0 == eb[i].0 && ea[i].1 == eb[i].1
+        i = i + 1u64
+    }
+}
+
+priv fn t_apo_sample_cfg() -> ba_core.engine_abi.BaConfig {
+    let cfg = ba_core.engine_abi.BaConfig.default()
+    cfg.gpu = ba_core.engine_abi.GpuMode.On
+    cfg.default_engine = "CYCLES"
+    cfg.cycles_device = "CUDA"
+    cfg.cache_dir = .Some("/var/cache/baku")
+    cfg.default_timeout_ms = 123456u64
+    cfg.idle_shutdown_secs = 42u64
+    cfg.render_stall_secs = 99u64
+    cfg.log_level = "debug"
+    cfg.shader_cache_size = 8589934592u64
+    cfg.gpu_slots = 5u64
+    cfg.gpu_min_free_mib = 512u64
+    cfg.gpu_slot_prefix = .Some("slot-")
+    cfg.gpu_slots_for_cpu_renders = true
+    cfg.gpu_priority.insert("render", 30i32)
+    cfg.gpu_priority.insert("render-gpu*", 70i32)
+    cfg.file_rollback_max_bytes = 1048576u64
+    cfg.tasks = false
+    cfg.farm = true
+    cfg.max_gpu_sessions = 7u64
+    cfg.max_parked_bytes = 10485760u64
+    cfg.parked_ttl_secs = 3600u64
+    cfg
+}
+
+priv fn t_apo_pb_mesh(
+    joints: u64,
+    weights: u64,
+    positions: u64,
+    normals: u64,
+    arm_index: u64,
+    vertex_count: u64,
+) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("armature_index", ba_core.j_u64(arm_index)))
+    pairs.push(("joints_offset", ba_core.j_u64(joints)))
+    pairs.push(("weights_offset", ba_core.j_u64(weights)))
+    pairs.push(("positions_offset", ba_core.j_u64(positions)))
+    pairs.push(("normals_offset", ba_core.j_u64(normals)))
+    pairs.push(("vertex_count", ba_core.j_u64(vertex_count)))
+    ba_core.j_obj(move pairs)
+}
+
+priv fn t_apo_pb_armature(bone_count_declared: u64) -> std.json.Value {
+    let names = Vec.new<std.json.Value>()
+    names.push(ba_core.j_str("root"))
+    names.push(ba_core.j_str("spine"))
+    names.push(ba_core.j_str("arm"))
+    names.push(ba_core.j_str("hand"))
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("bone_names", ba_core.j_arr(move names)))
+    pairs.push(("bone_count", ba_core.j_u64(bone_count_declared)))
+    ba_core.j_obj(move pairs)
+}
+
+priv fn t_apo_pb_mesh_array(joints: u64, weights: u64, positions: u64, normals: u64, arm_index: u64, vertex_count: u64) -> std.json.Value {
+    let meshes = Vec.new<std.json.Value>()
+    meshes.push(t_apo_pb_mesh(joints, weights, positions, normals, arm_index, vertex_count))
+    ba_core.j_arr(move meshes)
+}
+
+priv fn t_apo_pb_header(layout: ba_core.engine_abi.WatchPlaybackLayout) -> std.json.Value {
+    let objs = Vec.new<std.json.Value>()
+    objs.push(ba_core.j_null())
+    objs.push(ba_core.j_null())
+    objs.push(ba_core.j_null())
+    let cams = Vec.new<std.json.Value>()
+    cams.push(ba_core.j_null())
+    let arms = Vec.new<std.json.Value>()
+    arms.push(t_apo_pb_armature(4u64))
+    let meshes = Vec.new<std.json.Value>()
+    meshes.push(t_apo_pb_mesh(layout.skin_joints, layout.skin_weights, layout.rest_positions, layout.rest_normals, 0u64, 5u64))
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("schema", ba_core.j_str(ba_core.engine_abi.WATCH_PLAYBACK_SCHEMA)))
+    pairs.push(("frame_start", ba_core.j_i32(1i32)))
+    pairs.push(("frame_end", ba_core.j_i32(2i32)))
+    pairs.push(("frame_count", ba_core.j_u64(2u64)))
+    pairs.push(("animated_objects", ba_core.j_arr(move objs)))
+    pairs.push(("animated_cameras", ba_core.j_arr(move cams)))
+    pairs.push(("armatures", ba_core.j_arr(move arms)))
+    pairs.push(("skinned_meshes", ba_core.j_arr(move meshes)))
+    pairs.push(("binary_bytes", ba_core.j_u64(layout.bytes)))
+    pairs.push(("offsets", layout.to_json()))
+    ba_core.j_obj(move pairs)
+}
+
+// ---------------------------------------------------------------------------
+// engine_abi: error codes and wire error payloads
+// ---------------------------------------------------------------------------
+
+test "ErrorCode wire names debug names exit statuses retryability and fix hints are consistent" {
+    let all = ba_core.engine_abi.ErrorCode.ALL
+    assert all.len() == 14u64
+    let seen_wire = std.BTreeSet.new<str>()
+    let seen_debug = std.BTreeSet.new<str>()
+    let i = 0u64
+    while i < all.len() {
+        let code = all[i]
+        let wire = code.as_str()
+        let debug = code.debug_name()
+        assert wire.len() > 0u64 && debug.len() > 0u64
+        assert wire != debug
+        let _ = seen_wire.insert(wire.clone())
+        let _ = seen_debug.insert(debug.clone())
+        assert ba_core.engine_abi.ErrorCode.from_str(wire) is .Some(parsed) && parsed == code
+        assert std.text.show(code) == wire
+        let hint = code.fix_hint()
+        assert hint.len() >= 20u64
+        let exit = code.exit_code()
+        assert exit == ba_core.engine_abi.EXIT_FAILURE || exit == ba_core.engine_abi.EXIT_USAGE || exit == ba_core.engine_abi.EXIT_NOT_FOUND || exit == ba_core.engine_abi.EXIT_STATE
+        assert exit != ba_core.engine_abi.EXIT_CHECK_FAILED
+        i = i + 1u64
+    }
+    assert seen_wire.len() == 14u64 && seen_debug.len() == 14u64
+
+    assert ba_core.engine_abi.ErrorCode.AuthError.exit_code() == ba_core.engine_abi.EXIT_USAGE
+    assert ba_core.engine_abi.ErrorCode.ParseError.exit_code() == ba_core.engine_abi.EXIT_USAGE
+    assert ba_core.engine_abi.ErrorCode.ValidationError.exit_code() == ba_core.engine_abi.EXIT_USAGE
+    assert ba_core.engine_abi.ErrorCode.UnknownCommand.exit_code() == ba_core.engine_abi.EXIT_USAGE
+    assert ba_core.engine_abi.ErrorCode.NotFound.exit_code() == ba_core.engine_abi.EXIT_NOT_FOUND
+    assert ba_core.engine_abi.ErrorCode.InvalidState.exit_code() == ba_core.engine_abi.EXIT_STATE
+    assert ba_core.engine_abi.ErrorCode.DriverUnsafe.exit_code() == ba_core.engine_abi.EXIT_STATE
+    assert ba_core.engine_abi.ErrorCode.JobCancelled.exit_code() == ba_core.engine_abi.EXIT_STATE
+    assert ba_core.engine_abi.ErrorCode.SessionStopping.exit_code() == ba_core.engine_abi.EXIT_STATE
+    assert ba_core.engine_abi.ErrorCode.SessionCapacity.exit_code() == ba_core.engine_abi.EXIT_FAILURE
+    assert ba_core.engine_abi.ErrorCode.BlenderError.exit_code() == ba_core.engine_abi.EXIT_FAILURE
+    assert ba_core.engine_abi.ErrorCode.Timeout.exit_code() == ba_core.engine_abi.EXIT_FAILURE
+    assert ba_core.engine_abi.ErrorCode.ScriptError.exit_code() == ba_core.engine_abi.EXIT_FAILURE
+    assert ba_core.engine_abi.ErrorCode.InternalError.exit_code() == ba_core.engine_abi.EXIT_FAILURE
+    assert ba_core.engine_abi.EXIT_USAGE == 2i32 && ba_core.engine_abi.EXIT_FAILURE == 1i32
+    assert ba_core.engine_abi.EXIT_NOT_FOUND == 3i32 && ba_core.engine_abi.EXIT_STATE == 5i32 && ba_core.engine_abi.EXIT_CHECK_FAILED == 6i32
+
+    assert ba_core.engine_abi.ErrorCode.Timeout.is_retryable()
+    assert ba_core.engine_abi.ErrorCode.InternalError.is_retryable()
+    assert ba_core.engine_abi.ErrorCode.BlenderError.is_retryable()
+    assert ba_core.engine_abi.ErrorCode.SessionStopping.is_retryable()
+    assert ba_core.engine_abi.ErrorCode.SessionCapacity.is_retryable()
+    assert !ba_core.engine_abi.ErrorCode.AuthError.is_retryable()
+    assert !ba_core.engine_abi.ErrorCode.ParseError.is_retryable()
+    assert !ba_core.engine_abi.ErrorCode.UnknownCommand.is_retryable()
+    assert !ba_core.engine_abi.ErrorCode.ValidationError.is_retryable()
+    assert !ba_core.engine_abi.ErrorCode.NotFound.is_retryable()
+    assert !ba_core.engine_abi.ErrorCode.InvalidState.is_retryable()
+    assert !ba_core.engine_abi.ErrorCode.DriverUnsafe.is_retryable()
+    assert !ba_core.engine_abi.ErrorCode.JobCancelled.is_retryable()
+    assert !ba_core.engine_abi.ErrorCode.ScriptError.is_retryable()
+    assert ba_core.engine_abi.ErrorCode.from_str("NOT_A_CODE").is_none()
+    assert ba_core.engine_abi.ErrorCode.from_str("").is_none()
+    assert ba_core.engine_abi.ErrorCode.from_str("not_found").is_none()
+}
+
+test "ErrorBody JSON omits absent options and round-trips hints details and null options" {
+    let body = ba_core.engine_abi.ErrorBody.new(ba_core.engine_abi.ErrorCode.NotFound, "scene missing")
+    let json = body.to_json()
+    assert t_apo_json_str(json, "code", "NOT_FOUND")
+    assert t_apo_json_str(json, "message", "scene missing")
+    assert !ba_core.j_has(json, "fix_hint") && !ba_core.j_has(json, "details")
+    assert body.effective_fix_hint() == ba_core.engine_abi.ErrorCode.NotFound.fix_hint()
+
+    let details = ba_core.j_obj(Vec.new<(str, std.json.Value)>())
+    let rich = body.with_hint("look in scene.inspect").with_details(details)
+    let rj = rich.to_json()
+    assert t_apo_json_str(rj, "fix_hint", "look in scene.inspect")
+    assert ba_core.j_has(rj, "details")
+    assert rich.effective_fix_hint() == "look in scene.inspect"
+    let wire = ba_core.j_encode(rj)
+    let parsed = ba_core.j_parse(wire)?
+    let decoded = ba_core.engine_abi.ErrorBody.from_json(parsed)?
+    assert decoded.code == ba_core.engine_abi.ErrorCode.NotFound
+    assert decoded.message == "scene missing"
+    assert decoded.fix_hint is .Some(h) && h == "look in scene.inspect"
+    assert decoded.details is .Some(d) && d.is_object()
+
+    // Explicit nulls and unknown fields are accepted; absent code or message is rejected.
+    let nulls = ba_core.j_parse("{\"code\":\"TIMEOUT\",\"message\":\"slow\",\"fix_hint\":null,\"details\":null,\"extra\":123}")?
+    let null_body = ba_core.engine_abi.ErrorBody.from_json(nulls)?
+    assert null_body.code == ba_core.engine_abi.ErrorCode.Timeout
+    assert null_body.fix_hint.is_none() && null_body.details.is_none()
+    assert null_body.effective_fix_hint() == ba_core.engine_abi.ErrorCode.Timeout.fix_hint()
+
+    let bads: [str] = [
+        "[]",
+        "{\"message\":\"x\"}",
+        "{\"code\":\"NOPE\",\"message\":\"x\"}",
+        "{\"code\":\"NOT_FOUND\"}",
+        "{\"code\":\"NOT_FOUND\",\"message\":\"x\",\"fix_hint\":5}",
+    ]
+    let i = 0u64
+    while i < bads.len() {
+        let parsed_bad = ba_core.j_parse(bads[i])?
+        assert ba_core.engine_abi.ErrorBody.from_json(parsed_bad).is_err()
+        i = i + 1u64
+    }
+}
+
+test "CommandError fills default hints preserves details and formats Show output" {
+    let plain = ba_core.engine_abi.CommandError.new(ba_core.engine_abi.ErrorCode.ValidationError, "bad limit")
+    assert plain.fix_hint.is_none() && plain.details.is_none()
+    assert plain.format() == "[ValidationError] bad limit"
+    assert std.text.show(plain) == "[ValidationError] bad limit"
+    let plain_body = plain.to_body()
+    assert plain_body.code == ba_core.engine_abi.ErrorCode.ValidationError
+    assert plain_body.message == "bad limit"
+    assert plain_body.fix_hint is .Some(h) && h == ba_core.engine_abi.ErrorCode.ValidationError.fix_hint()
+
+    let with_hint = ba_core.engine_abi.CommandError.new(ba_core.engine_abi.ErrorCode.NotFound, "no node")
+    let aliased = with_hint.with_fix_hint("search first")
+    assert aliased.fix_hint is .Some(h) && h == "search first"
+    let details = ba_core.j_obj(Vec.new<(str, std.json.Value)>())
+    let full = aliased.with_details(details)
+    let full_body = full.to_body()
+    assert full_body.fix_hint is .Some(h) && h == "search first"
+    assert full_body.details is .Some(d) && d.is_object()
+    assert full.format() == "[NotFound] no node"
+    assert std.text.show(full) == "[NotFound] no node"
+    let round = ba_core.engine_abi.ErrorBody.from_json(ba_core.j_parse(ba_core.j_encode(full_body.to_json()))?)?
+    assert round.code == ba_core.engine_abi.ErrorCode.NotFound
+    assert round.message == "no node"
+    assert round.fix_hint is .Some(h) && h == "search first"
+}
+
+// ---------------------------------------------------------------------------
+// engine_abi: config
+// ---------------------------------------------------------------------------
+
+test "BaConfig defaults and documented constants match their ceilings and ordering" {
+    let cfg = ba_core.engine_abi.BaConfig.default()
+    assert cfg.gpu == ba_core.engine_abi.GpuMode.Auto
+    assert cfg.gpu_env.is_none()
+    assert cfg.default_engine == "BLENDER_EEVEE"
+    assert cfg.cycles_device == "AUTO"
+    assert cfg.cache_dir.is_none()
+    assert cfg.default_timeout_ms == 600000u64
+    assert cfg.idle_shutdown_secs == 600u64
+    assert cfg.render_stall_secs == ba_core.engine_abi.DEFAULT_RENDER_STALL_SECS && cfg.render_stall_secs == 0u64
+    assert cfg.log_level == "info"
+    assert cfg.shader_cache_size == ba_core.engine_abi.DEFAULT_SHADER_CACHE_SIZE && cfg.shader_cache_size == 4294967296u64
+    assert cfg.gpu_slots == ba_core.engine_abi.DEFAULT_GPU_SLOTS && cfg.gpu_slots == 2u64
+    assert cfg.gpu_min_free_mib == 0u64
+    assert cfg.gpu_slot_prefix.is_none()
+    assert !cfg.gpu_slots_for_cpu_renders
+    assert cfg.gpu_priority.len() == 0u64
+    assert cfg.file_rollback_max_bytes == ba_core.engine_abi.DEFAULT_FILE_ROLLBACK_MAX_BYTES && cfg.file_rollback_max_bytes == 4294967296u64
+    assert cfg.tasks
+    assert !cfg.farm
+    assert cfg.max_gpu_sessions == ba_core.engine_abi.DEFAULT_MAX_GPU_SESSIONS && cfg.max_gpu_sessions == 3u64
+    assert cfg.max_parked_bytes == ba_core.engine_abi.DEFAULT_MAX_PARKED_BYTES && cfg.max_parked_bytes == 4294967296u64
+    assert cfg.parked_ttl_secs == ba_core.engine_abi.DEFAULT_PARKED_TTL_SECS && cfg.parked_ttl_secs == 86400u64
+
+    assert ba_core.engine_abi.ENV_CONFIG_PATH == "BAKU_CONFIG"
+    assert ba_core.engine_abi.ENV_OVERRIDES.len() == 14u64
+    assert ba_core.engine_abi.HOST_POLICY_KEYS.len() == 3u64
+    assert ba_core.engine_abi.CYCLES_DEVICES.len() == 7u64
+    assert ba_core.engine_abi.CYCLES_AUTO_ORDER.len() == 6u64
+    assert ba_core.engine_abi.CYCLES_AUTO_ORDER[0u64] == "OPTIX"
+    assert ba_core.engine_abi.CYCLES_AUTO_ORDER[5u64] == "CPU"
+    assert ba_core.engine_abi.MAX_GPU_SESSIONS_CEILING == 64u64 && ba_core.engine_abi.MAX_GPU_SESSIONS_CEILING > ba_core.engine_abi.DEFAULT_MAX_GPU_SESSIONS
+    assert ba_core.engine_abi.MAX_PARKED_BYTES_CEILING == 1099511627776u64
+    assert ba_core.engine_abi.PARKED_TTL_SECS_CEILING == 604800u64
+    assert ba_core.engine_abi.FILE_ROLLBACK_MAX_BYTES_CEILING == 1099511627776u64
+    assert ba_core.engine_abi.SHADER_CACHE_SIZE_CEILING == 68719476736u64
+    assert ba_core.engine_abi.SHADER_CACHE_SIZE_CEILING > ba_core.engine_abi.DEFAULT_SHADER_CACHE_SIZE
+}
+
+test "GpuMode parses words case-insensitively and round-trips through JSON and Show" {
+    assert ba_core.engine_abi.GpuMode.parse("auto") is .Some(ba_core.engine_abi.GpuMode.Auto)
+    assert ba_core.engine_abi.GpuMode.parse(" AUTO ") is .Some(ba_core.engine_abi.GpuMode.Auto)
+    for word in ["1", "true", "TRUE", "yes", "Yes", "on", " On "] {
+        assert ba_core.engine_abi.GpuMode.parse(word) is .Some(ba_core.engine_abi.GpuMode.On)
+    }
+    for word in ["0", "false", "FALSE", "no", "No", "off", " Off "] {
+        assert ba_core.engine_abi.GpuMode.parse(word) is .Some(ba_core.engine_abi.GpuMode.Off)
+    }
+    assert ba_core.engine_abi.GpuMode.parse("maybe").is_none()
+    assert ba_core.engine_abi.GpuMode.parse("").is_none()
+    assert ba_core.engine_abi.GpuMode.parse("2").is_none()
+
+    assert ba_core.engine_abi.GpuMode.format(ba_core.engine_abi.GpuMode.Auto) == "auto"
+    assert ba_core.engine_abi.GpuMode.format(ba_core.engine_abi.GpuMode.On) == "true"
+    assert ba_core.engine_abi.GpuMode.format(ba_core.engine_abi.GpuMode.Off) == "false"
+    assert std.text.show(ba_core.engine_abi.GpuMode.On) == "true"
+    let auto_json = ba_core.engine_abi.GpuMode.to_json(ba_core.engine_abi.GpuMode.Auto)
+    assert auto_json.as_str() is .Some(s) && s == "auto"
+    let on_json = ba_core.engine_abi.GpuMode.to_json(ba_core.engine_abi.GpuMode.On)
+    assert on_json.as_bool() is .Some(b) && b
+    let off_json = ba_core.engine_abi.GpuMode.to_json(ba_core.engine_abi.GpuMode.Off)
+    assert off_json.as_bool() is .Some(b) && !b
+    assert ba_core.engine_abi.GpuMode.from_json(auto_json) is .Some(ba_core.engine_abi.GpuMode.Auto)
+    assert ba_core.engine_abi.GpuMode.from_json(on_json) is .Some(ba_core.engine_abi.GpuMode.On)
+    assert ba_core.engine_abi.GpuMode.from_json(off_json) is .Some(ba_core.engine_abi.GpuMode.Off)
+    assert ba_core.engine_abi.GpuMode.from_json(ba_core.j_str(" off ")) is .Some(ba_core.engine_abi.GpuMode.Off)
+    assert ba_core.engine_abi.GpuMode.from_json(ba_core.j_u64(1u64)).is_none()
+    assert ba_core.engine_abi.GpuMode.from_json(ba_core.j_str("nope")).is_none()
+}
+
+test "BaConfig host policy validation accepts ceilings and reset restores only host keys" {
+    let cfg = ba_core.engine_abi.BaConfig.default()
+    assert cfg.validate_host_policy().is_ok()
+
+    let low = ba_core.engine_abi.BaConfig.default()
+    low.max_gpu_sessions = 0u64
+    assert low.validate_host_policy().is_err()
+    low.max_gpu_sessions = ba_core.engine_abi.MAX_GPU_SESSIONS_CEILING
+    assert low.validate_host_policy().is_ok()
+    low.max_gpu_sessions = ba_core.engine_abi.MAX_GPU_SESSIONS_CEILING + 1u64
+    assert low.validate_host_policy().is_err()
+    low.max_gpu_sessions = ba_core.engine_abi.DEFAULT_MAX_GPU_SESSIONS
+
+    low.max_parked_bytes = 0u64
+    assert low.validate_host_policy().is_ok()
+    low.max_parked_bytes = ba_core.engine_abi.MAX_PARKED_BYTES_CEILING
+    assert low.validate_host_policy().is_ok()
+    low.max_parked_bytes = ba_core.engine_abi.MAX_PARKED_BYTES_CEILING + 1u64
+    assert low.validate_host_policy().is_err()
+    low.max_parked_bytes = ba_core.engine_abi.DEFAULT_MAX_PARKED_BYTES
+
+    low.parked_ttl_secs = 0u64
+    assert low.validate_host_policy().is_ok()
+    low.parked_ttl_secs = ba_core.engine_abi.PARKED_TTL_SECS_CEILING
+    assert low.validate_host_policy().is_ok()
+    low.parked_ttl_secs = ba_core.engine_abi.PARKED_TTL_SECS_CEILING + 1u64
+    assert low.validate_host_policy().is_err()
+    low.parked_ttl_secs = ba_core.engine_abi.DEFAULT_PARKED_TTL_SECS
+
+    low.max_gpu_sessions = 12u64
+    low.max_parked_bytes = 4096u64
+    low.parked_ttl_secs = 77u64
+    low.gpu_slots = 9u64
+    low.log_level = "trace"
+    low.reset_host_policy()
+    assert low.max_gpu_sessions == ba_core.engine_abi.DEFAULT_MAX_GPU_SESSIONS
+    assert low.max_parked_bytes == ba_core.engine_abi.DEFAULT_MAX_PARKED_BYTES
+    assert low.parked_ttl_secs == ba_core.engine_abi.DEFAULT_PARKED_TTL_SECS
+    assert low.gpu_slots == 9u64 && low.log_level == "trace"
+    assert low.validate_host_policy().is_ok()
+}
+
+test "BaConfig gpu_priority_of prefers exact names then longest wildcard prefix and clamps" {
+    let cfg = ba_core.engine_abi.BaConfig.default()
+    cfg.gpu_priority.insert("render", 50i32)
+    cfg.gpu_priority.insert("render-gpu*", 80i32)
+    cfg.gpu_priority.insert("render*", 10i32)
+    cfg.gpu_priority.insert("render-gpu-hi", 90i32)
+    cfg.gpu_priority.insert("high*", 500i32)
+    cfg.gpu_priority.insert("low*", -500i32)
+    cfg.gpu_priority.insert("literal", 70i32)
+    assert cfg.gpu_priority_of("render") == 50i32
+    assert cfg.gpu_priority_of("render-gpu-hi") == 90i32
+    assert cfg.gpu_priority_of("render-gpu-2") == 80i32
+    assert cfg.gpu_priority_of("render-foo") == 10i32
+    assert cfg.gpu_priority_of("high-flyer") == 100i32
+    assert cfg.gpu_priority_of("low-lander") == -100i32
+    assert cfg.gpu_priority_of("other") == 0i32
+    assert cfg.gpu_priority_of("literal") == 70i32
+    assert cfg.gpu_priority_of("literal-suffix") == 0i32
+
+    let empty = ba_core.engine_abi.BaConfig.default()
+    assert empty.gpu_priority_of("anything") == 0i32
+}
+
+test "BaConfig gpu_decision reports mode source and probe reasons" {
+    let cfg = ba_core.engine_abi.BaConfig.default()
+    let off = cfg.gpu_decision({ => .Some("Vulkan") })
+    assert off.enabled
+    assert off.reason == "config gpu=auto: Vulkan"
+    let off_none = cfg.gpu_decision({ => .None })
+    assert !off_none.enabled
+    assert off_none.reason == "config gpu=auto: no usable GPU device"
+
+    let forced = ba_core.engine_abi.BaConfig.default()
+    forced.gpu = ba_core.engine_abi.GpuMode.On
+    forced.gpu_env = .Some("BAKU_GPU=on")
+    let forced_dec = forced.gpu_decision({ => .None })
+    assert forced_dec.enabled
+    assert forced_dec.reason == "env BAKU_GPU=on"
+
+    let disabled = ba_core.engine_abi.BaConfig.default()
+    disabled.gpu = ba_core.engine_abi.GpuMode.Off
+    disabled.gpu_env = .Some("BAKU_GPU=off")
+    let disabled_dec = disabled.gpu_decision({ => .Some("Vulkan") })
+    assert !disabled_dec.enabled
+    assert disabled_dec.reason == "env BAKU_GPU=off"
+}
+
+test "BaConfig JSON round-trip preserves every field and defaults ignore unknown keys" {
+    let cfg = t_apo_sample_cfg()
+    let v = cfg.to_json()
+    assert !ba_core.j_has(v, "gpu_env")
+    assert t_apo_json_bool(v, "gpu", true)
+    assert t_apo_json_str(v, "default_engine", "CYCLES")
+    assert t_apo_json_str(v, "cycles_device", "CUDA")
+    assert t_apo_json_str(v, "cache_dir", "/var/cache/baku")
+    assert t_apo_json_u64(v, "default_timeout_ms", 123456u64)
+    assert t_apo_json_u64(v, "idle_shutdown_secs", 42u64)
+    assert t_apo_json_u64(v, "render_stall_secs", 99u64)
+    assert t_apo_json_str(v, "log_level", "debug")
+    assert t_apo_json_u64(v, "shader_cache_size", 8589934592u64)
+    assert t_apo_json_u64(v, "gpu_slots", 5u64)
+    assert t_apo_json_u64(v, "gpu_min_free_mib", 512u64)
+    assert t_apo_json_str(v, "gpu_slot_prefix", "slot-")
+    assert t_apo_json_bool(v, "gpu_slots_for_cpu_renders", true)
+    assert t_apo_json_u64(v, "file_rollback_max_bytes", 1048576u64)
+    assert t_apo_json_bool(v, "tasks", false)
+    assert t_apo_json_bool(v, "farm", true)
+    assert t_apo_json_u64(v, "max_gpu_sessions", 7u64)
+    assert t_apo_json_u64(v, "max_parked_bytes", 10485760u64)
+    assert t_apo_json_u64(v, "parked_ttl_secs", 3600u64)
+    let prio = match ba_core.j_get(v, "gpu_priority") {
+        .Some(p) => p,
+        .None => ba_core.j_null(),
+    }
+    match ba_core.j_get_i64(prio, "render") {
+        .Some(n) => assert n == 30i64,
+        .None => assert false,
+    }
+    match ba_core.j_get_i64(prio, "render-gpu*") {
+        .Some(n) => assert n == 70i64,
+        .None => assert false,
+    }
+
+    let decoded = ba_core.engine_abi.BaConfig.from_json(ba_core.j_parse(ba_core.j_encode(v))?)?
+    t_apo_cfg_eq(cfg, decoded)
+
+    let default_json = ba_core.engine_abi.BaConfig.default().to_json()
+    assert !ba_core.j_has(default_json, "farm")
+    match ba_core.j_get(default_json, "gpu") {
+        .Some(g) => assert g.as_str() is .Some(s) && s == "auto",
+        .None => assert false,
+    }
+    let defaults = ba_core.engine_abi.BaConfig.from_json(ba_core.j_parse("{\"unknown\":42,\"gpu_slots\":7,\"cache_dir\":null,\"gpu_slot_prefix\":null}")?)?
+    assert defaults.gpu == ba_core.engine_abi.GpuMode.Auto
+    assert defaults.gpu_slots == 7u64
+    assert defaults.cache_dir.is_none() && defaults.gpu_slot_prefix.is_none()
+    assert defaults.default_engine == "BLENDER_EEVEE"
+
+    let bounds = ba_core.engine_abi.BaConfig.from_json(ba_core.j_parse("{\"gpu_priority\":{\"lo\":-2147483648,\"hi\":2147483647}}")?)?
+    assert bounds.gpu_priority.get_cloned("lo") is .Some(lo) && lo == -2147483648i32
+    assert bounds.gpu_priority.get_cloned("hi") is .Some(hi) && hi == 2147483647i32
+}
+
+test "BaConfig from_json rejects wrong types unknown gpu syntax and out-of-range priorities" {
+    let cases: [str] = [
+        "[]",
+        "{\"gpu\":\"maybe\"}",
+        "{\"gpu\":123}",
+        "{\"default_engine\":5}",
+        "{\"cycles_device\":true}",
+        "{\"cache_dir\":7}",
+        "{\"gpu_priority\":[]}",
+        "{\"gpu_priority\":{\"a\":\"1\"}}",
+        "{\"gpu_priority\":{\"a\":2147483648}}",
+        "{\"gpu_priority\":{\"a\":-2147483649}}",
+        "{\"gpu_slots\":\"5\"}",
+        "{\"tasks\":1}",
+        "{\"gpu_slots_for_cpu_renders\":\"yes\"}",
+        "{\"default_timeout_ms\":-1}",
+        "{\"max_gpu_sessions\":-2}",
+    ]
+    assert cases.len() == 15u64
+    let i = 0u64
+    while i < cases.len() {
+        let parsed = ba_core.j_parse(cases[i])?
+        assert ba_core.engine_abi.BaConfig.from_json(parsed).is_err()
+        i = i + 1u64
+    }
+}
+
+priv fn t_apo_env_valid(name: str) -> Option<str> {
+    if name == "BAKU_GPU" { return .Some(" yes ") }
+    if name == "BAKU_DEFAULT_ENGINE" { return .Some(" CYCLES ") }
+    if name == "BAKU_CYCLES_DEVICE" { return .Some(" HIP ") }
+    if name == "BAKU_CACHE_DIR" { return .Some(" /cache/dir ") }
+    if name == "BAKU_DEFAULT_TIMEOUT_MS" { return .Some(" 1234 ") }
+    if name == "BAKU_IDLE_SHUTDOWN_SECS" { return .Some(" 55 ") }
+    if name == "BAKU_RENDER_STALL_SECS" { return .Some(" 12 ") }
+    if name == "BAKU_LOG_LEVEL" { return .Some(" warn ") }
+    if name == "BAKU_SHADER_CACHE_SIZE" { return .Some(" 8192 ") }
+    if name == "BAKU_GPU_SLOTS" { return .Some(" 4 ") }
+    if name == "BAKU_GPU_MIN_FREE_MIB" { return .Some(" 256 ") }
+    if name == "BAKU_GPU_SLOT_PREFIX" { return .Some(" gpu- ") }
+    if name == "BAKU_GPU_SLOTS_FOR_CPU_RENDERS" { return .Some(" on ") }
+    if name == "BAKU_TASKS" { return .Some(" off ") }
+    .None
+}
+
+priv fn t_apo_env_clear(name: str) -> Option<str> {
+    if name == "BAKU_CACHE_DIR" || name == "BAKU_GPU_SLOT_PREFIX" { return .Some("   ") }
+    .None
+}
+
+priv fn t_apo_env_invalid(name: str) -> Option<str> {
+    if name == "BAKU_GPU" { return .Some("maybe") }
+    if name == "BAKU_DEFAULT_ENGINE" { return .Some("   ") }
+    if name == "BAKU_CYCLES_DEVICE" { return .Some("") }
+    if name == "BAKU_DEFAULT_TIMEOUT_MS" { return .Some("nope") }
+    if name == "BAKU_IDLE_SHUTDOWN_SECS" { return .Some("-4") }
+    if name == "BAKU_RENDER_STALL_SECS" { return .Some("1.5") }
+    if name == "BAKU_LOG_LEVEL" { return .Some("   ") }
+    if name == "BAKU_SHADER_CACHE_SIZE" { return .Some("big") }
+    if name == "BAKU_GPU_SLOTS" { return .Some("-1") }
+    if name == "BAKU_GPU_MIN_FREE_MIB" { return .Some("many") }
+    if name == "BAKU_GPU_SLOTS_FOR_CPU_RENDERS" { return .Some("perhaps") }
+    if name == "BAKU_TASKS" { return .Some("2") }
+    .None
+}
+
+test "BaConfig apply_env_overrides_with maps all fourteen variables and clears empty paths" {
+    provide { std.sys.Env.Test } {
+    let cfg = ba_core.engine_abi.BaConfig.default()
+    match cfg.apply_env_overrides_with({ name => t_apo_env_valid(name) }) {
+        .Ok(()) => {},
+        .Err(_) => assert false,
+    }
+    assert cfg.gpu == ba_core.engine_abi.GpuMode.On
+    assert cfg.gpu_env is .Some(e) && e == "BAKU_GPU=yes"
+    assert cfg.default_engine == "CYCLES"
+    assert cfg.cycles_device == "HIP"
+    assert cfg.cache_dir is .Some(c) && c == "/cache/dir"
+    assert cfg.default_timeout_ms == 1234u64
+    assert cfg.idle_shutdown_secs == 55u64
+    assert cfg.render_stall_secs == 12u64
+    assert cfg.log_level == "warn"
+    assert cfg.shader_cache_size == 8192u64
+    assert cfg.gpu_slots == 4u64
+    assert cfg.gpu_min_free_mib == 256u64
+    assert cfg.gpu_slot_prefix is .Some(p) && p == "gpu-"
+    assert cfg.gpu_slots_for_cpu_renders
+    assert !cfg.tasks
+
+    let base_cfg = ba_core.engine_abi.BaConfig.default()
+    let with_override = match base_cfg.with_env_overrides() {
+        .Ok(v) => v,
+        .Err(_) => ba_core.engine_abi.BaConfig.default(),
+    }
+    assert with_override.gpu == ba_core.engine_abi.GpuMode.Auto
+    assert with_override.default_timeout_ms == 600000u64
+
+    let clear_cfg = t_apo_sample_cfg()
+    match clear_cfg.apply_env_overrides_with({ name => t_apo_env_clear(name) }) {
+        .Ok(()) => {},
+        .Err(_) => assert false,
+    }
+    assert clear_cfg.cache_dir.is_none() && clear_cfg.gpu_slot_prefix.is_none()
+    assert clear_cfg.gpu_slots == 5u64 && clear_cfg.default_engine == "CYCLES"
+
+    // None lookups leave the config untouched.
+    let untouched = t_apo_sample_cfg()
+    match untouched.apply_env_overrides_with({ name => t_apo_env_clear(name) }) {
+        .Ok(()) => {},
+        .Err(_) => assert false,
+    }
+    match untouched.apply_env_overrides_with({ name => if name == "BAKU_NONE" { .Some("x") } else { .None } }) {
+        .Ok(()) => {},
+        .Err(_) => assert false,
+    }
+    assert untouched.default_timeout_ms == 123456u64
+    }
+}
+
+test "BaConfig apply_env_overrides_with rejects invalid values naming the variable" {
+    let vars = ba_core.engine_abi.ENV_OVERRIDES
+    let i = 0u64
+    while i < vars.len() {
+        let name = vars[i]
+        let cfg = ba_core.engine_abi.BaConfig.default()
+        let res = cfg.apply_env_overrides_with({ query => if query == name { t_apo_env_invalid(query) } else { .None } })
+        let bad_raw: str = match t_apo_env_invalid(name) {
+            .Some(v) => v
+            .None => ""
+        }
+        let want_bad = std.text.trim(bad_raw)
+        let clearable = name == "BAKU_CACHE_DIR" || name == "BAKU_GPU_SLOT_PREFIX"
+        match res {
+            .Ok(()) => {
+                assert clearable
+                assert cfg.cache_dir.is_none() && cfg.gpu_slot_prefix.is_none()
+            },
+            .Err(err) => {
+                match err {
+                    .InvalidEnv { var, value, reason } => {
+                        assert !clearable
+                        assert var == name
+                        assert value == want_bad
+                        assert reason.len() > 0u64
+                    },
+                    _ => assert false,
+                }
+            },
+        }
+        i = i + 1u64
+    }
+    let bad_cfg = ba_core.engine_abi.BaConfig.default()
+    match bad_cfg.apply_env_overrides_with({ name => if name == "BAKU_GPU" { .Some("maybe") } else { .None } }) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            match e {
+                .InvalidEnv { var, value, reason } => {
+                    assert var == "BAKU_GPU" && value == "maybe" && reason.len() > 0u64
+                },
+                _ => assert false,
+            }
+        },
+    }
+}
+
+test "BaConfig save_to writes pretty JSON creates parents reloads and overwrites atomically" {
+    provide { std.sys.Host, ba_core.CoreOs, std.os.Libc } {
+        let dir = t_apo_tmpdir()?
+        defer { let _ = ba_core.fs_remove_tree(dir) }
+        let path = ba_core.path_join(dir, "nested/conf/config.json")
+        let cfg = t_apo_sample_cfg()
+        match cfg.save_to(path) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        assert ba_core.fs_is_file(path)?
+        assert ba_core.fs_is_dir(ba_core.path_join(dir, "nested/conf"))?
+        let raw = ba_core.fs_read(path)?
+        let text = std.text.from_utf8_slice(raw.view_of())?
+        assert text.len() > 100u64
+        assert text.byte(0u64) == 123u8 && text.byte(text.len() - 1u64) == 10u8
+        assert std.text.count(text, "\n") > 1u64
+        let trimmed = std.text.trim(text)
+        assert std.text.ends_with(trimmed, "}")
+
+        let loaded = match ba_core.engine_abi.BaConfig.load_file(path) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                ba_core.engine_abi.BaConfig.default()
+            },
+        }
+        t_apo_cfg_eq(cfg, loaded)
+        let files = std.sys.Fs.list(ba_core.path_join(dir, "nested/conf"))?
+        assert files.len() == 1u64 && files[0].name == "config.json"
+
+        let updated = ba_core.engine_abi.BaConfig.default()
+        updated.gpu = ba_core.engine_abi.GpuMode.Off
+        updated.log_level = "error"
+        updated.gpu_priority.insert("worker*", -25i32)
+        match updated.save_to(path) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        let reloaded = match ba_core.engine_abi.BaConfig.load_file(path) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                ba_core.engine_abi.BaConfig.default()
+            },
+        }
+        t_apo_cfg_eq(updated, reloaded)
+        assert reloaded.gpu == ba_core.engine_abi.GpuMode.Off
+        assert reloaded.gpu_priority.get_cloned("worker*") is .Some(v) && v == -25i32
+        assert std.sys.Fs.list(ba_core.path_join(dir, "nested/conf"))?.len() == 1u64
+    }
+}
+
+test "BaConfig load_file returns defaults for missing or blank files and typed Parse/Read errors" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let dir = t_apo_tmpdir()?
+        defer { let _ = ba_core.fs_remove_tree(dir) }
+        let missing = ba_core.path_join(dir, "absent.json")
+        let from_missing = match ba_core.engine_abi.BaConfig.load_file(missing) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                ba_core.engine_abi.BaConfig.default()
+            },
+        }
+        t_apo_cfg_eq(ba_core.engine_abi.BaConfig.default(), from_missing)
+
+        let blank = ba_core.path_join(dir, "blank.json")
+        ba_core.fs_write_text(blank, "  \n\t \n")?
+        let from_blank = match ba_core.engine_abi.BaConfig.load_file(blank) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                ba_core.engine_abi.BaConfig.default()
+            },
+        }
+        t_apo_cfg_eq(ba_core.engine_abi.BaConfig.default(), from_blank)
+
+        let broken = ba_core.path_join(dir, "broken.json")
+        ba_core.fs_write_text(broken, "{ not json")?
+        let .Err(parse_err) = ba_core.engine_abi.BaConfig.load_file(broken) else {
+            assert false
+            return
+        }
+        match parse_err {
+            .Parse { path, source } => {
+                assert path == broken && source.len() > 0u64
+            },
+            _ => assert false,
+        }
+
+        let wrong = ba_core.path_join(dir, "wrong.json")
+        ba_core.fs_write_text(wrong, "{\"gpu_slots\":-1}")?
+        let .Err(type_err) = ba_core.engine_abi.BaConfig.load_file(wrong) else {
+            assert false
+            return
+        }
+        match type_err {
+            .Parse { path, .. } => assert path == wrong,
+            _ => assert false,
+        }
+
+        let .Err(read_err) = ba_core.engine_abi.BaConfig.load_file(dir) else {
+            assert false
+            return
+        }
+        match read_err {
+            .Read { path, .. } => assert path == dir,
+            _ => assert false,
+        }
+    }
+}
+
+test "BaConfig load_from applies process environment overrides and reports InvalidEnv" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, ba_core.CoreOs } {
+        let dir = t_apo_tmpdir()?
+        defer { let _ = ba_core.fs_remove_tree(dir) }
+        let path = ba_core.path_join(dir, "config.json")
+        ba_core.fs_write_text(path, "{\"gpu\":false,\"default_timeout_ms\":1000,\"tasks\":true,\"log_level\":\"info\"}")?
+        std.sys.Env.Test.set("BAKU_GPU", " auto ")
+        std.sys.Env.Test.set("BAKU_DEFAULT_TIMEOUT_MS", "2500")
+        std.sys.Env.Test.set("BAKU_TASKS", "off")
+        std.sys.Env.Test.set("BAKU_CACHE_DIR", " /cache/env ")
+        std.sys.Env.Test.set("BAKU_LOG_LEVEL", " debug ")
+        let cfg = match ba_core.engine_abi.BaConfig.load_from(path) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                ba_core.engine_abi.BaConfig.default()
+            },
+        }
+        assert cfg.gpu == ba_core.engine_abi.GpuMode.Auto
+        assert cfg.gpu_env is .Some(e) && e == "BAKU_GPU=auto"
+        assert cfg.default_timeout_ms == 2500u64
+        assert !cfg.tasks
+        assert cfg.cache_dir is .Some(c) && c == "/cache/env"
+        assert cfg.log_level == "debug"
+
+        std.sys.Env.Test.set("BAKU_GPU", "definitely")
+        let .Err(err) = ba_core.engine_abi.BaConfig.load_from(path) else {
+            assert false
+            return
+        }
+        match err {
+            .InvalidEnv { var, value, reason } => {
+                assert var == "BAKU_GPU" && value == "definitely" && reason.len() > 0u64
+            },
+            _ => assert false,
+        }
+        std.sys.Env.Test.unset("BAKU_GPU")
+        std.sys.Env.Test.unset("BAKU_DEFAULT_TIMEOUT_MS")
+        std.sys.Env.Test.unset("BAKU_TASKS")
+        std.sys.Env.Test.unset("BAKU_CACHE_DIR")
+        std.sys.Env.Test.unset("BAKU_LOG_LEVEL")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// engine_abi: control-plane hook codecs
+// ---------------------------------------------------------------------------
+
+test "push_lp and read_lp frame multiple little-endian length-prefixed items and reject truncation" {
+    let buf = Vec.new<u8>()
+    let empty: [u8] = []
+    let one: [u8] = [1u8, 2u8, 3u8]
+    let two: [u8] = [250u8, 251u8]
+    ba_core.engine_abi.push_lp(mut buf, empty)
+    ba_core.engine_abi.push_lp(mut buf, one)
+    ba_core.engine_abi.push_lp_str(mut buf, "hello")
+    ba_core.engine_abi.push_lp(mut buf, two)
+    assert buf.len() == (4u64 + 0u64) + (4u64 + 3u64) + (4u64 + 5u64) + (4u64 + 2u64)
+    let raw = buf.view_of()
+    assert ba_core.load_u32_le(raw, 0u64) == 0u32
+    assert ba_core.load_u32_le(raw, 4u64) == 3u32
+    assert ba_core.load_u32_le(raw, 11u64) == 5u32
+    assert ba_core.load_u32_le(raw, 20u64) == 2u32
+
+    let r1 = match ba_core.engine_abi.read_lp(raw) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert r1.0.len() == 0u64
+    let r2 = match ba_core.engine_abi.read_lp(r1.1) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert ba_core.bytes_eq(r2.0, one)
+    let r3 = match ba_core.engine_abi.read_lp(r2.1) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let text = std.text.from_utf8_slice(r3.0)?
+    assert text == "hello"
+    let r4 = match ba_core.engine_abi.read_lp(r3.1) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert ba_core.bytes_eq(r4.0, two)
+    assert r4.1.len() == 0u64
+
+    // Trailing bytes remain available as the rest slice.
+    let with_tail = Vec.new<u8>()
+    ba_core.engine_abi.push_lp(mut with_tail, one)
+    with_tail.push(99u8)
+    let rt = match ba_core.engine_abi.read_lp(with_tail.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert ba_core.bytes_eq(rt.0, one)
+    assert rt.1.len() == 1u64 && rt.1[0u64] == 99u8
+
+    // Truncated headers and payloads fail rather than reading out of bounds.
+    let short_headers: [u64] = [0u64, 1u64, 2u64, 3u64]
+    let si = 0u64
+    while si < short_headers.len() {
+        let cut = t_apo_truncate_bytes(raw, short_headers[si])
+        assert ba_core.engine_abi.read_lp(cut.view_of()).is_err()
+        si = si + 1u64
+    }
+    let header_only: [u8] = [1u8, 0u8, 0u8, 0u8]
+    assert ba_core.engine_abi.read_lp(header_only).is_err()
+    let huge_len: [u8] = [255u8, 255u8, 255u8, 255u8, 1u8, 2u8]
+    assert ba_core.engine_abi.read_lp(huge_len).is_err()
+}
+
+test "encode_bsl and decode_bsl round-trip UTF-8 strings and enforce the BSL1 framing" {
+    let empty_items: [str] = []
+    let empty_bytes = match ba_core.engine_abi.encode_bsl(empty_items) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert empty_bytes.len() == 4u64 && ba_core.load_u32_le(empty_bytes.view_of(), 0u64) == 0u32
+    let empty_dec = ba_core.engine_abi.decode_bsl(empty_bytes.view_of())?
+    assert empty_dec.len() == 0u64
+    assert ba_core.engine_abi.decode_bsl([])?.len() == 0u64
+
+    let items: [str] = ["", "hello", "café — 3D", "z"]
+    let encoded = match ba_core.engine_abi.encode_bsl(items) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let raw = encoded.view_of()
+    assert ba_core.load_u32_le(raw, 0u64) == 4u32
+    assert ba_core.load_u32_le(raw, 4u64) == 0u32
+    assert ba_core.load_u32_le(raw, 8u64) == 5u32
+    assert raw[12u64] == 104u8 && raw[13u64] == 101u8
+    let decoded = ba_core.engine_abi.decode_bsl(raw)?
+    assert decoded.len() == 4u64
+    assert decoded[0u64] == "" && decoded[1u64] == "hello" && decoded[2u64] == "café — 3D" && decoded[3u64] == "z"
+
+    let with_tail = t_apo_bytes(raw)
+    with_tail.push_byte(9u8)
+    with_tail.push_byte(8u8)
+    with_tail.push_byte(7u8)
+    let split = match ba_core.engine_abi.decode_bsl_prefix(with_tail.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert split.0.len() == 4u64 && split.1.len() == 3u64
+    assert split.1[0u64] == 9u8 && split.1[1u64] == 8u8 && split.1[2u64] == 7u8
+    assert ba_core.engine_abi.decode_bsl(with_tail.view_of())?.len() == 4u64
+
+    // Truncation at header, count, length and payload boundaries is rejected.
+    let short_hdr: [u64] = [1u64, 2u64, 3u64]
+    let hi = 0u64
+    while hi < short_hdr.len() {
+        assert ba_core.engine_abi.decode_bsl_prefix(t_apo_truncate_bytes(raw, short_hdr[hi]).view_of()).is_err()
+        hi = hi + 1u64
+    }
+    let count_mismatch: [u8] = [2u8, 0u8, 0u8, 0u8]
+    assert ba_core.engine_abi.decode_bsl_prefix(count_mismatch).is_err()
+    let missing_length: [u8] = [1u8, 0u8, 0u8, 0u8, 65u8, 66u8, 67u8, 68u8]
+    assert ba_core.engine_abi.decode_bsl_prefix(missing_length).is_err()
+    let short_payload: [u8] = [1u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 104u8, 105u8]
+    assert ba_core.engine_abi.decode_bsl_prefix(short_payload).is_err()
+    let huge_count: [u8] = [255u8, 255u8, 255u8, 255u8]
+    assert ba_core.engine_abi.decode_bsl_prefix(huge_count).is_err()
+}
+
+test "encode_bsl_bytes keeps binary items and decode_bsl_prefix rejects invalid UTF-8" {
+    let items: [[u8]] = [[0u8, 1u8, 2u8], [], [65u8, 66u8], [67u8]]
+    let encoded = match ba_core.engine_abi.encode_bsl_bytes(items) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert ba_core.load_u32_le(encoded.view_of(), 0u64) == 4u32
+    let decoded = match ba_core.engine_abi.decode_bsl_prefix(encoded.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert decoded.0.len() == 4u64
+    assert decoded.0[0u64].len() == 3u64 && decoded.0[1u64] == "" && decoded.0[2u64] == "AB" && decoded.0[3u64] == "C"
+    assert decoded.1.len() == 0u64
+
+    let invalid: [u8] = [1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 255u8]
+    let .Err(err) = ba_core.engine_abi.decode_bsl(invalid) else {
+        assert false
+        return
+    }
+    assert std.text.contains(err.message, "invalid UTF-8")
+    let overlong: [u8] = [1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 192u8, 175u8]
+    assert ba_core.engine_abi.decode_bsl(overlong).is_err()
+}
+
+test "cp_clear removes the control-plane hook and cp_call returns None when no callback is installed" {
+    provide { ba_core.CoreOs } {
+        ba_core.engine_abi.cp_clear()
+        assert !ba_core.engine_abi.cp_is_installed()
+        match ba_core.engine_abi.cp_call(ba_core.engine_abi.CP_NOOP, []) {
+            .Ok(opt) => assert opt.is_none(),
+            .Err(_) => assert false,
+        }
+        let input: [u8] = [1u8, 2u8, 3u8]
+        match ba_core.engine_abi.cp_call(ba_core.engine_abi.CP_SESSION_PROBE, input) {
+            .Ok(opt) => assert opt.is_none(),
+            .Err(_) => assert false,
+        }
+        ba_core.engine_abi.cp_clear()
+        assert !ba_core.engine_abi.cp_is_installed()
+        assert ba_core.engine_abi.CP_NOOP == 0u32
+        assert ba_core.engine_abi.CP_MEMORY_INFO == 35u32
+        assert ba_core.engine_abi.CP_SPEC_ADMIT == 1u32 && ba_core.engine_abi.CP_GPU_SLOT_ENQUEUE == 10u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// engine_abi: extension metadata and provenance
+// ---------------------------------------------------------------------------
+
+priv fn t_apo_eval_ids() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("eval.z")
+    out.push("eval.a")
+    out.push("eval.z")
+    out
+}
+
+priv fn t_apo_caps_installed() -> Vec<ba_core.engine_abi.InstalledExt> {
+    let out = Vec.new<ba_core.engine_abi.InstalledExt>()
+    out.push(ba_core.engine_abi.InstalledExt { id: "farm.one", version: "1.0.0", blake3: [1u8; 32] })
+    out.push(ba_core.engine_abi.InstalledExt { id: "farm.two", version: "2.1.0", blake3: [9u8; 32] })
+    out
+}
+
+priv fn t_apo_prov_sample() -> Vec<ba_core.engine_abi.ExtProvenance> {
+    let out = Vec.new<ba_core.engine_abi.ExtProvenance>()
+    let rel_a = std.BTreeMap.new<str, str>()
+    rel_a.insert("linux-x86_64", "https://example.invalid/a-linux")
+    rel_a.insert("macos-arm64", "https://example.invalid/a-macos")
+    out.push(ba_core.engine_abi.ExtProvenance {
+        id: "z.ext",
+        version: "2.0.0",
+        eval_ids: t_apo_eval_ids(),
+        source: "https://example.invalid/z-src",
+        repository: "https://example.invalid/z-repo",
+        commit: "abcdef0123456789",
+        blake3: .Some([7u8; 32]),
+        releases: rel_a,
+    })
+    let rel_b = std.BTreeMap.new<str, str>()
+    out.push(ba_core.engine_abi.ExtProvenance {
+        id: "a.ext",
+        version: "1.0.0",
+        eval_ids: Vec.new<str>(),
+        source: "file:///src/a",
+        repository: "",
+        commit: "",
+        blake3: .None,
+        releases: rel_b,
+    })
+    out
+}
+
+test "BAEXTM01 provenance encoding sorts entries dedups evals and round-trips binary fields" {
+    let entries = t_apo_prov_sample()
+    let encoded = ba_core.engine_abi.encode_provenance(entries.view_of())
+    let raw = encoded.view_of()
+    assert raw.len() > 16u64
+    assert ba_core.bytes_eq(raw[0u64..8u64], ba_core.engine_abi.PROVENANCE_MAGIC)
+    assert ba_core.load_u32_le(raw, 8u64) == 1u32
+    assert ba_core.load_u32_le(raw, 12u64) == 2u32
+
+    let decoded = match ba_core.engine_abi.decode_provenance(raw) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert decoded.len() == 2u64
+    assert decoded[0u64].id == "a.ext" && decoded[1u64].id == "z.ext"
+    let a = decoded[0u64].clone()
+    assert a.version == "1.0.0"
+    assert a.eval_ids.len() == 0u64
+    assert a.source == "file:///src/a" && a.repository == "" && a.commit == ""
+    assert a.blake3.is_none()
+    assert a.releases.len() == 0u64
+    let z = decoded[1u64].clone()
+    assert z.version == "2.0.0"
+    assert z.eval_ids.len() == 2u64
+    assert z.eval_ids[0u64] == "eval.a" && z.eval_ids[1u64] == "eval.z"
+    assert z.source == "https://example.invalid/z-src"
+    assert z.repository == "https://example.invalid/z-repo"
+    assert z.commit == "abcdef0123456789"
+    assert z.blake3 is .Some(h) && h == [7u8; 32]
+    assert z.releases.get_cloned("macos-arm64") is .Some(u) && u == "https://example.invalid/a-macos"
+    assert z.releases.get_cloned("linux-x86_64") is .Some(u) && u == "https://example.invalid/a-linux"
+
+    // Re-encoding decoded data is byte-identical.
+    let again = ba_core.engine_abi.encode_provenance(decoded.view_of())
+    assert ba_core.bytes_eq(again.view_of(), raw)
+
+    let empty_entries: [ba_core.engine_abi.ExtProvenance] = []
+    let empty = ba_core.engine_abi.encode_provenance(empty_entries)
+    assert empty.len() == 16u64 && ba_core.load_u32_le(empty.view_of(), 12u64) == 0u32
+    let empty_dec = ba_core.engine_abi.decode_provenance(empty.view_of())?
+    assert empty_dec.len() == 0u64
+
+    let default_entry = ba_core.engine_abi.ExtProvenance.default()
+    assert default_entry.id == "" && default_entry.version == "" && default_entry.blake3.is_none()
+    assert default_entry.releases.len() == 0u64
+}
+
+test "BAEXTM01 provenance decoding rejects bad magic bad version truncation trailing bytes and bad flags" {
+    let sample = t_apo_prov_sample()
+    let encoded = ba_core.engine_abi.encode_provenance(sample.view_of())
+    let raw = encoded.view_of()
+    assert ba_core.engine_abi.decode_provenance(raw).is_ok()
+
+    let bad_magic = t_apo_set_byte(raw, 0u64, 0u8)
+    assert ba_core.engine_abi.decode_provenance(bad_magic.view_of()).is_err()
+    let bad_magic2 = t_apo_set_byte(raw, 7u64, 50u8)
+    assert ba_core.engine_abi.decode_provenance(bad_magic2.view_of()).is_err()
+    let bad_version = t_apo_set_byte(raw, 8u64, 2u8)
+    assert ba_core.engine_abi.decode_provenance(bad_version.view_of()).is_err()
+
+    let mut_counts = t_apo_bytes(raw)
+    mut_counts[12u64] = 9u8
+    assert ba_core.engine_abi.decode_provenance(mut_counts.view_of()).is_err()
+
+    // Corrupt the trailing bytes by appending a byte: decoder must reject it.
+    let trailing = t_apo_append_byte(raw, 0u8)
+    assert ba_core.engine_abi.decode_provenance(trailing.view_of()).is_err()
+
+    let cuts: [u64] = [0u64, 4u64, 8u64, 11u64, 12u64, 13u64, 20u64, raw.len() - 1u64, raw.len() - 2u64]
+    let i = 0u64
+    while i < cuts.len() {
+        let cut = t_apo_truncate_bytes(raw, cuts[i])
+        assert ba_core.engine_abi.decode_provenance(cut.view_of()).is_err()
+        i = i + 1u64
+    }
+
+    // A blake3 flag other than 0/1 is rejected.
+    let tiny = Vec.new<u8>()
+    tiny.push_bytes(ba_core.engine_abi.PROVENANCE_MAGIC)
+    tiny.push_u32_le(1u32)
+    tiny.push_u32_le(1u32)
+    tiny.push_u32_le(0u32)
+    tiny.push_u32_le(0u32)
+    tiny.push_u32_le(0u32)
+    tiny.push_u32_le(0u32)
+    tiny.push_u32_le(0u32)
+    tiny.push_u32_le(0u32)
+    let valid_tiny = t_apo_bytes(tiny.view_of())
+    valid_tiny.push_byte(0u8)
+    valid_tiny.push_u32_le(0u32)
+    assert ba_core.engine_abi.decode_provenance(valid_tiny.view_of()).is_ok()
+    tiny.push_byte(2u8)
+    tiny.push_u32_le(0u32)
+    assert ba_core.engine_abi.decode_provenance(tiny.view_of()).is_err()
+}
+
+test "parse_ext_source_flag parses id target and equals inside URLs and rejects malformed specs" {
+    let plain = match ba_core.engine_abi.parse_ext_source_flag("demo=/path/to/ext") {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert plain.id == "demo" && plain.source == "/path/to/ext" && plain.target.is_none()
+    let targeted = match ba_core.engine_abi.parse_ext_source_flag(" demo @ linux-x86_64 = https://example.invalid/demo.zip?x=1&y=2 ") {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert targeted.id == "demo"
+    assert targeted.source == "https://example.invalid/demo.zip?x=1&y=2"
+    assert targeted.target is .Some(t) && t == "linux-x86_64"
+    let json = ba_core.engine_abi.ExtSource.to_json(targeted)
+    assert t_apo_json_str(json, "id", "demo")
+    assert t_apo_json_str(json, "target", "linux-x86_64")
+    let returned = ba_core.engine_abi.ExtSource.from_json(json)?
+    assert returned.id == "demo" && returned.source == targeted.source && returned.target is .Some(t) && t == "linux-x86_64"
+
+    let json_plain = ba_core.engine_abi.ExtSource.to_json(plain)
+    assert !ba_core.j_has(json_plain, "target")
+
+    let bads: [str] = [
+        "demo",
+        "demo=   ",
+        "=/path",
+        "demo@=/path",
+        "demo@   =/path",
+        " @target=/path",
+        "demo= ",
+    ]
+    let i = 0u64
+    while i < bads.len() {
+        let res = ba_core.engine_abi.parse_ext_source_flag(bads[i])
+        assert res.is_err()
+        i = i + 1u64
+    }
+}
+
+test "ExtCaps packed LE round-trips nullary and multi-extension capabilities and validates digest" {
+    let caps = ba_core.engine_abi.ExtCaps.default()
+    assert caps.target == "" && !caps.has_blood && caps.installed.len() == 0u64
+    let full = ba_core.engine_abi.ExtCaps {
+        target: "linux-x86_64",
+        has_blood: true,
+        installed: t_apo_caps_installed(),
+    }
+    let raw = ba_core.engine_abi.ExtCaps.encode_le(full)
+    assert raw.view_of()[0u64] == 1u8 && raw.view_of()[1u64] == 1u8
+    let decoded = match ba_core.engine_abi.ExtCaps.decode_le(raw.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert decoded.target == "linux-x86_64" && decoded.has_blood
+    assert decoded.installed.len() == 2u64
+    assert decoded.installed[0u64].id == "farm.one" && decoded.installed[0u64].blake3 == [1u8; 32]
+    assert decoded.installed[1u64].id == "farm.two" && decoded.installed[1u64].version == "2.1.0"
+    assert decoded.has_extension("farm.one")
+    assert !decoded.has_extension("farm.three")
+    assert decoded.has_extension_digest("farm.two", [9u8; 32])
+    assert !decoded.has_extension_digest("farm.two", [8u8; 32])
+    assert ba_core.engine_abi.ExtCaps.has_extension(decoded, "farm.one")
+
+    let bad_version = t_apo_set_byte(raw.view_of(), 0u64, 9u8)
+    assert ba_core.engine_abi.ExtCaps.decode_le(bad_version.view_of()).is_err()
+    let bad_flag = t_apo_set_byte(raw.view_of(), 1u64, 2u8)
+    assert ba_core.engine_abi.ExtCaps.decode_le(bad_flag.view_of()).is_err()
+    let trailing = t_apo_append_byte(raw.view_of(), 1u8)
+    assert ba_core.engine_abi.ExtCaps.decode_le(trailing.view_of()).is_err()
+    let truncated = t_apo_truncate_bytes(raw.view_of(), raw.len() - 1u64)
+    assert ba_core.engine_abi.ExtCaps.decode_le(truncated.view_of()).is_err()
+    let empty = ba_core.engine_abi.ExtCaps.encode_le(ba_core.engine_abi.ExtCaps.default())
+    let empty_dec = ba_core.engine_abi.ExtCaps.decode_le(empty.view_of())?
+    assert empty_dec.installed.len() == 0u64 && !empty_dec.has_blood
+    let json = ba_core.engine_abi.ExtCaps.to_json(full)
+    let from_json = ba_core.engine_abi.ExtCaps.from_json(json)?
+    assert from_json.target == full.target && from_json.has_blood && from_json.installed.len() == 2u64
+}
+
+// ---------------------------------------------------------------------------
+// engine_abi: platform
+// ---------------------------------------------------------------------------
+
+test "with_runtime_dir nests overrides restores previous roots and drives scratch_dir" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        ba_core.os_tls_runtime_dir_clear()
+        let before = ba_core.engine_abi.runtime_dir()
+        let outer_root = ba_core.path_join(ba_core.path_temp_dir(), "ba-outer-rt")
+        let inner_root = ba_core.path_join(ba_core.path_temp_dir(), "ba-inner-rt")
+        let outer_res = ba_core.engine_abi.with_runtime_dir(outer_root, { =>
+            let r1 = ba_core.engine_abi.runtime_dir()
+            let s1 = ba_core.engine_abi.scratch_dir()
+            let inner_res = ba_core.engine_abi.with_runtime_dir(inner_root, { =>
+                let r2 = ba_core.engine_abi.runtime_dir()
+                let s2 = ba_core.engine_abi.scratch_dir()
+                (r2, s2)
+            })
+            let r3 = ba_core.engine_abi.runtime_dir()
+            (r1, s1, inner_res, r3)
+        })
+        let tuple = match outer_res {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert tuple.0 == outer_root
+        assert tuple.1 == ba_core.engine_abi.scratch_dir_in(outer_root)
+        assert tuple.3 == outer_root
+        let inner = match tuple.2 {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert inner.0 == inner_root
+        assert inner.1 == ba_core.engine_abi.scratch_dir_in(inner_root)
+        assert inner.1 == ba_core.path_join(inner_root, "scratch")
+        assert ba_core.engine_abi.runtime_dir() == before
+        assert ba_core.os_tls_runtime_dir_get().is_none()
+        assert ba_core.engine_abi.scratch_dir() == ba_core.engine_abi.scratch_dir_in(before)
+    }
+}
+
+test "runtime_dir expands env precedence and normalizes relative roots" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, ba_core.CoreOs } {
+        ba_core.os_tls_runtime_dir_clear()
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.unset("BAKU_RUNTIME_DIR")
+        std.sys.Env.Test.unset("BAKU_STATE_DIR")
+        assert ba_core.engine_abi.runtime_dir() == ba_core.path_join("/home/tester", ".baku")
+
+        std.sys.Env.Test.set("BAKU_STATE_DIR", "/var/state/baku")
+        assert ba_core.engine_abi.runtime_dir() == ba_core.path_join("/var/state/baku", "runtime")
+
+        std.sys.Env.Test.set("BAKU_RUNTIME_DIR", "/run/baku-rt")
+        assert ba_core.engine_abi.runtime_dir() == "/run/baku-rt"
+
+        std.sys.Env.Test.set("BAKU_RUNTIME_DIR", "")
+        assert ba_core.engine_abi.runtime_dir() == ba_core.path_join("/var/state/baku", "runtime")
+
+        std.sys.Env.Test.set("BAKU_RUNTIME_DIR", "rel/../rt")
+        let cwd = ba_core.fs_resolve(".")?
+        assert ba_core.engine_abi.runtime_dir() == ba_core.path_normalize(ba_core.path_join(cwd, "rel/../rt"))
+
+        std.sys.Env.Test.set("BAKU_STATE_DIR", "")
+        std.sys.Env.Test.unset("BAKU_RUNTIME_DIR")
+        assert ba_core.engine_abi.runtime_dir() == ba_core.path_join("/home/tester", ".baku")
+        std.sys.Env.Test.unset("BAKU_STATE_DIR")
+    }
+}
+
+test "config_dir state_dir expand_home and config_path follow XDG and env rules" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.unset("BAKU_STATE_DIR")
+        std.sys.Env.Test.unset("XDG_STATE_HOME")
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.unset("BAKU_CONFIG")
+
+        assert ba_core.engine_abi.home_dir() is .Some(h) && h == "/home/tester"
+        assert ba_core.engine_abi.expand_home("~") == "/home/tester"
+        assert ba_core.engine_abi.expand_home("~/cache/x") == ba_core.path_join("/home/tester", "cache/x")
+        assert ba_core.engine_abi.expand_home("~user") == "~user"
+        assert ba_core.engine_abi.expand_home("/abs/path") == "/abs/path"
+        assert ba_core.engine_abi.expand_home("rel/path") == "rel/path"
+
+        assert ba_core.engine_abi.config_dir() == ba_core.path_join(ba_core.path_join("/home/tester", ".config"), "baku")
+        assert ba_core.engine_abi.state_dir() == ba_core.path_join(ba_core.path_join(ba_core.path_join("/home/tester", ".local"), "state"), "baku")
+        assert ba_core.engine_abi.BaConfig.config_path() == ba_core.path_join(ba_core.engine_abi.config_dir(), "config.json")
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg/config")
+        assert ba_core.engine_abi.config_dir() == ba_core.path_join("/xdg/config", "baku")
+        assert ba_core.engine_abi.BaConfig.config_path() == ba_core.path_join(ba_core.path_join("/xdg/config", "baku"), "config.json")
+        std.sys.Env.Test.set("BAKU_CONFIG", "/custom/baku.json")
+        assert ba_core.engine_abi.BaConfig.config_path() == "/custom/baku.json"
+        std.sys.Env.Test.set("BAKU_CONFIG", "")
+        assert ba_core.engine_abi.BaConfig.config_path() == ba_core.path_join(ba_core.engine_abi.config_dir(), "config.json")
+
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/xdg/state")
+        assert ba_core.engine_abi.state_dir() == ba_core.path_join("/xdg/state", "baku")
+        std.sys.Env.Test.set("BAKU_STATE_DIR", "/var/baku-state")
+        assert ba_core.engine_abi.state_dir() == "/var/baku-state"
+        std.sys.Env.Test.set("BAKU_STATE_DIR", "rel/../state")
+        let cwd = ba_core.fs_resolve(".")?
+        assert ba_core.engine_abi.state_dir() == ba_core.path_normalize(ba_core.path_join(cwd, "rel/../state"))
+        std.sys.Env.Test.set("BAKU_STATE_DIR", "")
+        assert ba_core.engine_abi.state_dir() == ba_core.path_join("/xdg/state", "baku")
+
+        std.sys.Env.Test.unset("XDG_STATE_HOME")
+        std.sys.Env.Test.unset("BAKU_STATE_DIR")
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.unset("BAKU_CONFIG")
+    }
+}
+
+test "platform helpers format limits hints and probe GPU devices deterministically" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, ba_core.CoreOs } {
+    assert ba_core.engine_abi.scratch_dir_in("/srv/baku-rt") == ba_core.path_join("/srv/baku-rt", "scratch")
+    let hint = ba_core.engine_abi.runtime_dir_hint()
+    assert std.text.contains(hint, "BAKU_RUNTIME_DIR")
+    let long_path = "/srv/very/long/runtime/root/socket.sock"
+    let msg = ba_core.engine_abi.socket_path_too_long(long_path, 108u64, "/srv/very/long/runtime/root")
+    assert std.text.contains(msg, long_path)
+    assert std.text.contains(msg, "108")
+    let triple = ba_core.engine_abi.host_target_triple()
+    assert triple.len() >= 10u64 && std.text.contains(triple, "-")
+    assert std.text.starts_with(triple, "linux-") || std.text.starts_with(triple, "macos-") || std.text.starts_with(triple, "windows-") || std.text.starts_with(triple, "wasm-")
+    assert std.text.ends_with(triple, "-x86_64") || std.text.ends_with(triple, "-aarch64")
+    match ba_core.engine_abi.vendor_of_env("__GL_SHADER_DISK_CACHE") {
+        .Some(v) => assert v == ba_core.engine_abi.GpuVendor.Nvidia,
+        .None => assert false,
+    }
+    assert ba_core.engine_abi.vendor_of_env("CUDA_VISIBLE_DEVICES").is_none()
+    assert ba_core.engine_abi.vendor_of_env("PATH").is_none()
+    std.sys.Env.Test.set(ba_core.engine_abi.ENV_GPU_DEVICE_PROBE, "none")
+        assert ba_core.engine_abi.usable_gpu_device().is_none()
+        std.sys.Env.Test.set(ba_core.engine_abi.ENV_GPU_DEVICE_PROBE, "  present  ")
+        match ba_core.engine_abi.usable_gpu_device() {
+            .Some(d) => assert d == "BAKU_GPU_DEVICE_PROBE=present",
+            .None => assert false,
+        }
+        std.sys.Env.Test.unset(ba_core.engine_abi.ENV_GPU_DEVICE_PROBE)
+        assert ba_core.engine_abi.host_target_triple() == triple
+    }
+}
+
+test "replace_file atomically replaces the destination and removes the source" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let dir = t_apo_tmpdir()?
+        defer { let _ = ba_core.fs_remove_tree(dir) }
+        let from = ba_core.path_join(dir, "new.txt")
+        let to = ba_core.path_join(dir, "target.txt")
+        ba_core.fs_write_text(from, "new-content")?
+        ba_core.fs_write_text(to, "old-content")?
+        assert ba_core.fs_read_text(from)? == "new-content"
+        match ba_core.engine_abi.replace_file(from, to) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        assert ba_core.fs_read_text(to)? == "new-content"
+        assert !ba_core.fs_exists(from)?
+        assert ba_core.fs_exists(to)?
+        let other = ba_core.path_join(dir, "fresh.txt")
+        ba_core.fs_write_text(other, "fresh")?
+        match ba_core.engine_abi.replace_file(other, to) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        assert ba_core.fs_read_text(to)? == "fresh"
+        assert !ba_core.fs_exists(other)?
+        assert ba_core.engine_abi.replace_file(ba_core.path_join(dir, "missing"), to).is_err()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// engine_abi: progress and playback watch contracts
+// ---------------------------------------------------------------------------
+
+test "progress constants and silence_limit_ms honor BA_TEST_SHORT_SILENCE" {
+    provide { std.sys.Env.Test } {
+    assert ba_core.engine_abi.PROTOCOL_VERSION == 6u32
+    assert ba_core.engine_abi.KEEPALIVE_INTERVAL_MS == 200u64
+    assert ba_core.engine_abi.SILENCE_LIMIT_MS == 30000u64
+    assert ba_core.engine_abi.KEEPALIVE_INTERVAL == ba_core.engine_abi.KEEPALIVE_INTERVAL_MS
+    assert ba_core.engine_abi.SILENCE_LIMIT == ba_core.engine_abi.SILENCE_LIMIT_MS
+    assert ba_core.engine_abi.WATCH_HEADER == 4194304u64
+    assert ba_core.engine_abi.WATCH_CHUNK == 67108864u64
+    assert ba_core.engine_abi.WATCH_TOTAL == 134217728u64
+    assert ba_core.engine_abi.WATCH_TOTAL == ba_core.engine_abi.WATCH_CHUNK * 2u64
+    assert ba_core.engine_abi.WATCH_PNG == ba_core.engine_abi.WATCH_TOTAL
+    assert ba_core.engine_abi.WATCH_PLAYBACK_SCHEMA == "baku.playback-pack/1"
+    assert ba_core.engine_abi.WATCH_ALPN == "baku/session-watch/1"
+    assert ba_core.engine_abi.WATCH_SCHEMA == "baku.scene-delta/1"
+        std.sys.Env.Test.unset("BA_TEST_SHORT_SILENCE")
+        assert ba_core.engine_abi.silence_limit_ms() == 30000u64
+        assert ba_core.engine_abi.silence_limit() == 30000u64
+        std.sys.Env.Test.set("BA_TEST_SHORT_SILENCE", "1")
+        assert ba_core.engine_abi.silence_limit_ms() == 3000u64
+        assert ba_core.engine_abi.silence_limit() == 3000u64
+        std.sys.Env.Test.set("BA_TEST_SHORT_SILENCE", "0")
+        assert ba_core.engine_abi.silence_limit_ms() == 30000u64
+        std.sys.Env.Test.set("BA_TEST_SHORT_SILENCE", "true")
+        assert ba_core.engine_abi.silence_limit_ms() == 30000u64
+        std.sys.Env.Test.unset("BA_TEST_SHORT_SILENCE")
+    }
+}
+
+test "ProgressEvent computes clamped progress percent and completion from frame counts" {
+    let quarter = ba_core.engine_abi.ProgressEvent.new("job-1", 25i32, 25i32, 100i32, "render")
+    assert quarter.job_id == "job-1" && quarter.frame == 25i32 && quarter.frames_done == 25i32 && quarter.total_frames == 100i32
+    assert quarter.stage == "render"
+    assert (quarter.progress - 0.25f32).abs() < 0.000001f32
+    assert (quarter.percent() - 25.0f32).abs() < 0.0001f32
+    assert !quarter.is_complete()
+    let done = ba_core.engine_abi.ProgressEvent.new("job-1", 100i32, 100i32, 100i32, "write")
+    assert (done.progress - 1.0f32).abs() < 0.000001f32
+    assert (done.percent() - 100.0f32).abs() < 0.0001f32
+    assert done.is_complete()
+    let over = ba_core.engine_abi.ProgressEvent.new("job-1", 130i32, 130i32, 100i32, "write")
+    assert over.progress == 1.0f32 && over.is_complete() && over.percent() == 100.0f32
+    let negative = ba_core.engine_abi.ProgressEvent.new("job-1", -5i32, -5i32, 100i32, "prep")
+    assert negative.progress == 0.0f32 && !negative.is_complete() && negative.percent() == 0.0f32
+    let zero_total = ba_core.engine_abi.ProgressEvent.new("job-0", 0i32, 0i32, 0i32, "idle")
+    assert zero_total.progress == 0.0f32 && !zero_total.is_complete() && zero_total.percent() == 0.0f32
+    let negative_total = ba_core.engine_abi.ProgressEvent.new("job-neg", 1i32, 1i32, -10i32, "idle")
+    assert negative_total.progress == 0.0f32 && !negative_total.is_complete()
+    let manual = ba_core.engine_abi.ProgressEvent {
+        job_id: "manual",
+        frame: 0i32,
+        frames_done: 0i32,
+        total_frames: 10i32,
+        progress: 2.5f32,
+        stage: "x",
+    }
+    assert manual.percent() == 100.0f32
+    let low = ba_core.engine_abi.ProgressEvent {
+        job_id: "low",
+        frame: 0i32,
+        frames_done: 0i32,
+        total_frames: 10i32,
+        progress: -0.5f32,
+        stage: "x",
+    }
+    assert low.percent() == 0.0f32
+}
+
+test "ProgressEvent JSON round-trips and rejects missing or mistyped fields" {
+    let ev = ba_core.engine_abi.ProgressEvent.new("job-json", 3i32, 1i32, 3i32, "render")
+    let json = ev.to_json()
+    assert t_apo_json_str(json, "job_id", "job-json")
+    assert t_apo_json_str(json, "stage", "render")
+    let parsed = ba_core.j_parse(ba_core.j_encode(json))?
+    let back = ba_core.engine_abi.ProgressEvent.from_json(parsed)?
+    assert back.job_id == ev.job_id && back.frame == ev.frame && back.frames_done == ev.frames_done && back.total_frames == ev.total_frames
+    assert back.stage == ev.stage
+    assert back.progress == ev.progress
+
+    let with_extra = ba_core.j_parse("{\"job_id\":\"j\",\"frame\":1,\"frames_done\":2,\"total_frames\":4,\"progress\":0.5,\"stage\":\"s\",\"extra\":99}")?
+    let extra_ev = ba_core.engine_abi.ProgressEvent.from_json(with_extra)?
+    assert extra_ev.job_id == "j" && extra_ev.progress == 0.5f32 && !extra_ev.is_complete()
+
+    let bads: [str] = [
+        "[]",
+        "{\"frame\":1,\"frames_done\":2,\"total_frames\":4,\"progress\":0.5,\"stage\":\"s\"}",
+        "{\"job_id\":\"j\",\"frames_done\":2,\"total_frames\":4,\"progress\":0.5,\"stage\":\"s\"}",
+        "{\"job_id\":\"j\",\"frame\":1,\"total_frames\":4,\"progress\":0.5,\"stage\":\"s\"}",
+        "{\"job_id\":\"j\",\"frame\":1,\"frames_done\":2,\"progress\":0.5,\"stage\":\"s\"}",
+        "{\"job_id\":\"j\",\"frame\":1,\"frames_done\":2,\"total_frames\":4,\"stage\":\"s\"}",
+        "{\"job_id\":\"j\",\"frame\":1,\"frames_done\":2,\"total_frames\":4,\"progress\":\"half\",\"stage\":\"s\"}",
+        "{\"job_id\":\"j\",\"frame\":1,\"frames_done\":2,\"total_frames\":4,\"progress\":0.5}",
+        "{\"job_id\":\"j\",\"frame\":2147483648,\"frames_done\":2,\"total_frames\":4,\"progress\":0.5,\"stage\":\"s\"}",
+        "{\"job_id\":5,\"frame\":1,\"frames_done\":2,\"total_frames\":4,\"progress\":0.5,\"stage\":\"s\"}",
+    ]
+    let i = 0u64
+    while i < bads.len() {
+        let v = ba_core.j_parse(bads[i])?
+        assert ba_core.engine_abi.ProgressEvent.from_json(v).is_err()
+        i = i + 1u64
+    }
+}
+
+test "WatchPlaybackRange validates bounds and resolves defaults and include_skin rules" {
+    let range = ba_core.engine_abi.WatchPlaybackRange.default()
+    assert range.frame_start.is_none() && range.frame_end.is_none() && range.include_skin.is_none()
+    assert range.valid()
+    let default_res = match range.resolve(1i32, 10i32) {
+        .Some(v) => v,
+        .None => (-1i32, -1i32, false),
+    }
+    assert default_res.0 == 1i32 && default_res.1 == 10i32 && default_res.2
+
+    let partial = ba_core.engine_abi.WatchPlaybackRange { frame_start: .Some(3i32), frame_end: .Some(6i32), include_skin: .None }
+    assert partial.valid()
+    let partial_res = match partial.resolve(1i32, 10i32) {
+        .Some(v) => v,
+        .None => (-1i32, -1i32, false),
+    }
+    assert partial_res.0 == 3i32 && partial_res.1 == 6i32 && !partial_res.2
+    let skin = ba_core.engine_abi.WatchPlaybackRange { frame_start: .Some(1i32), frame_end: .Some(1i32), include_skin: .Some(true) }
+    let skin_res = match skin.resolve(1i32, 10i32) {
+        .Some(v) => v,
+        .None => (-1i32, -1i32, false),
+    }
+    assert skin_res.0 == 1i32 && skin_res.1 == 1i32 && skin_res.2
+
+    let reversed = ba_core.engine_abi.WatchPlaybackRange { frame_start: .Some(5i32), frame_end: .Some(4i32), include_skin: .None }
+    assert !reversed.valid()
+    let extremes = ba_core.engine_abi.WatchPlaybackRange { frame_start: .Some(-1048574i32), frame_end: .Some(1048574i32), include_skin: .None }
+    assert extremes.valid()
+    let too_low = ba_core.engine_abi.WatchPlaybackRange { frame_start: .Some(-1048575i32), frame_end: .None, include_skin: .None }
+    assert !too_low.valid()
+    let too_high = ba_core.engine_abi.WatchPlaybackRange { frame_start: .None, frame_end: .Some(1048575i32), include_skin: .None }
+    assert !too_high.valid()
+    assert partial.resolve(4i32, 10i32).is_none()
+    assert partial.resolve(1i32, 5i32).is_none()
+    assert reversed.resolve(1i32, 10i32).is_none()
+}
+
+test "WatchPlaybackLayout computes exact aligned section offsets caps bytes and validates headers" {
+    let layout_opt = ba_core.engine_abi.WatchPlaybackLayout.new(2u64, 3u64, 1u64, 4u64, 5u64)
+    let layout = match layout_opt {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert layout.transforms == 0u64
+    assert layout.visibility == 384u64
+    assert layout.camera_lenses == 392u64
+    assert layout.bone_palettes == 408u64
+    assert layout.skin_joints == 920u64
+    assert layout.skin_weights == 960u64
+    assert layout.rest_positions == 1040u64
+    assert layout.rest_normals == 1100u64
+    assert layout.bytes == 1160u64
+    assert layout.visibility % 4u64 == 0u64 && layout.camera_lenses % 4u64 == 0u64 && layout.bytes % 4u64 == 0u64
+    assert layout.camera_lenses >= layout.visibility + 6u64
+    assert layout.skin_weights - layout.skin_joints == 40u64
+    assert layout.bytes <= ba_core.engine_abi.WATCH_TOTAL
+
+    assert ba_core.engine_abi.WatchPlaybackLayout.new(0u64, 1u64, 0u64, 0u64, 0u64).is_none()
+    assert ba_core.engine_abi.WatchPlaybackLayout.new(1u64, 1u64, 2u64, 0u64, 0u64).is_none()
+    assert ba_core.engine_abi.WatchPlaybackLayout.new(3000000u64, 1u64, 0u64, 0u64, 0u64).is_none()
+    assert ba_core.engine_abi.WatchPlaybackLayout.new(1u64, 3000000u64, 0u64, 0u64, 0u64).is_none()
+    let min_layout = match ba_core.engine_abi.WatchPlaybackLayout.new(1u64, 1u64, 0u64, 0u64, 0u64) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert min_layout.visibility == 64u64
+    assert min_layout.camera_lenses == 68u64
+    assert min_layout.bone_palettes == 68u64
+    assert min_layout.bytes == 68u64
+
+    let json = layout.to_json()
+    let restored = match ba_core.engine_abi.WatchPlaybackLayout.from_json(json) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert restored == layout
+    assert ba_core.engine_abi.WatchPlaybackLayout.from_json(ba_core.j_str("x")).is_none()
+    let missing = ba_core.j_parse("{\"transforms\":0}")?
+    assert ba_core.engine_abi.WatchPlaybackLayout.from_json(missing).is_none()
+
+    let header = t_apo_pb_header(layout)
+    let from_header = match ba_core.engine_abi.WatchPlaybackLayout.from_header(header) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert from_header == layout
+
+    let mutated = ba_core.j_parse(ba_core.j_encode(header))?
+    ba_core.j_set(mut mutated, "schema", ba_core.j_str("baku.playback-pack/2"))
+    assert ba_core.engine_abi.WatchPlaybackLayout.from_header(mutated).is_none()
+    let bad_count = ba_core.j_parse(ba_core.j_encode(header))?
+    ba_core.j_set(mut bad_count, "frame_count", ba_core.j_u64(3u64))
+    assert ba_core.engine_abi.WatchPlaybackLayout.from_header(bad_count).is_none()
+    let bad_bytes = ba_core.j_parse(ba_core.j_encode(header))?
+    ba_core.j_set(mut bad_bytes, "binary_bytes", ba_core.j_u64(1159u64))
+    assert ba_core.engine_abi.WatchPlaybackLayout.from_header(bad_bytes).is_none()
+
+    let other_offsets = ba_core.j_parse(ba_core.j_encode(header))?
+    let other_layout = match ba_core.engine_abi.WatchPlaybackLayout.new(2u64, 3u64, 1u64, 4u64, 6u64) {
+        .Some(v) => v,
+        .None => layout,
+    }
+    ba_core.j_set(mut other_offsets, "offsets", other_layout.to_json())
+    assert ba_core.engine_abi.WatchPlaybackLayout.from_header(other_offsets).is_none()
+
+    let bad_arm = ba_core.j_parse(ba_core.j_encode(header))?
+    let arm_arr = Vec.new<std.json.Value>()
+    arm_arr.push(t_apo_pb_armature(3u64))
+    ba_core.j_set(mut bad_arm, "armatures", ba_core.j_arr(move arm_arr))
+    assert ba_core.engine_abi.WatchPlaybackLayout.from_header(bad_arm).is_none()
+
+    let bad_arm_idx = ba_core.j_parse(ba_core.j_encode(header))?
+    ba_core.j_set(mut bad_arm_idx, "skinned_meshes", t_apo_pb_mesh_array(920u64, 960u64, 1040u64, 1100u64, 1u64, 5u64))
+    assert ba_core.engine_abi.WatchPlaybackLayout.from_header(bad_arm_idx).is_none()
+    let bad_joints = ba_core.j_parse(ba_core.j_encode(header))?
+    ba_core.j_set(mut bad_joints, "skinned_meshes", t_apo_pb_mesh_array(921u64, 960u64, 1040u64, 1100u64, 0u64, 5u64))
+    assert ba_core.engine_abi.WatchPlaybackLayout.from_header(bad_joints).is_none()
+    let bad_weights = ba_core.j_parse(ba_core.j_encode(header))?
+    ba_core.j_set(mut bad_weights, "skinned_meshes", t_apo_pb_mesh_array(920u64, 961u64, 1040u64, 1100u64, 0u64, 5u64))
+    assert ba_core.engine_abi.WatchPlaybackLayout.from_header(bad_weights).is_none()
+    let bad_positions = ba_core.j_parse(ba_core.j_encode(header))?
+    ba_core.j_set(mut bad_positions, "skinned_meshes", t_apo_pb_mesh_array(920u64, 960u64, 1041u64, 1100u64, 0u64, 5u64))
+    assert ba_core.engine_abi.WatchPlaybackLayout.from_header(bad_positions).is_none()
+    let bad_normals = ba_core.j_parse(ba_core.j_encode(header))?
+    ba_core.j_set(mut bad_normals, "skinned_meshes", t_apo_pb_mesh_array(920u64, 960u64, 1040u64, 1101u64, 0u64, 5u64))
+    assert ba_core.engine_abi.WatchPlaybackLayout.from_header(bad_normals).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// perf_ring
+// ---------------------------------------------------------------------------
+
+priv fn t_apo_local_span(id: u64, at: u64) -> ba_core.perf_ring.PerfSpan {
+    ba_core.perf_ring.PerfSpan {
+        trace_id: id,
+        req_id: id,
+        start_mono_ns: at,
+        dur_us: 10u32,
+        bytes: 0u32,
+        kind: 0x0888u16,
+        role: 0u8,
+        flags: 0u8,
+        arg0: 0u32,
+        arg1: 0u32,
+        aux: [0u8; 20],
+    }
+}
+
+test "PerfSpan binary layout round-trips all fields and fixed-string helpers stay UTF-8 safe" {
+    let base = ba_core.perf_ring.PerfSpan {
+        trace_id: 0x1122334455667788u64,
+        req_id: 42u64,
+        start_mono_ns: 1234567890u64,
+        dur_us: 850u32,
+        bytes: 196608u32,
+        kind: 0x0203u16,
+        role: 2u8,
+        flags: 18u8,
+        arg0: 7u32,
+        arg1: 96u32,
+        aux: [0u8; 20],
+    }
+    let span = ba_core.perf_ring.PerfSpan.with_aux_str(base, "fight-stance")
+    let raw = ba_core.perf_ring.PerfSpan.to_bytes(span)
+    assert raw.len() == 64u64
+    assert ba_core.load_u64_le(raw, 0u64) == 0x1122334455667788u64
+    assert ba_core.load_u64_le(raw, 8u64) == 42u64
+    assert ba_core.load_u64_le(raw, 16u64) == 1234567890u64
+    assert ba_core.load_u32_le(raw, 24u64) == 850u32
+    assert ba_core.load_u32_le(raw, 28u64) == 196608u32
+    assert raw[32u64] == 0x03u8 && raw[33u64] == 0x02u8
+    assert raw[34u64] == 2u8 && raw[35u64] == 18u8
+    assert ba_core.load_u32_le(raw, 36u64) == 7u32
+    assert ba_core.load_u32_le(raw, 40u64) == 96u32
+    assert ba_core.perf_ring.decode_fixed_str(raw[44u64..64u64]) == "fight-stance"
+    let decoded = ba_core.perf_ring.PerfSpan.from_bytes(raw)
+    assert decoded == span
+    assert decoded.aux_str() == "fight-stance"
+}
+
+test "PerfSpan default values and fixed string truncation preserve valid UTF-8" {
+    let d = ba_core.perf_ring.PerfSpan.default()
+    assert d.trace_id == 0u64 && d.req_id == 0u64 && d.start_mono_ns == 0u64 && d.dur_us == 0u32 && d.bytes == 0u32
+    assert d.kind == 0u16 && d.role == 2u8 && d.flags == 0u8 && d.arg0 == 0u32 && d.arg1 == 0u32
+    assert d.aux_str() == ""
+    assert ba_core.perf_ring.decode_fixed_str([0u8; 20]) == ""
+    let encoded_ab = ba_core.perf_ring.encode_fixed_str_20("AB")
+    assert ba_core.perf_ring.decode_fixed_str(encoded_ab) == "AB"
+    let invalid: [u8] = [255u8, 254u8]
+    assert ba_core.perf_ring.decode_fixed_str(invalid) == ""
+
+    let tag16 = ba_core.perf_ring.encode_fixed_str_16("0123456789abcdefXYZ")
+    assert ba_core.perf_ring.decode_fixed_str(tag16) == "0123456789abcdef"
+    let tag20 = ba_core.perf_ring.encode_fixed_str_20("abcdefghijklmnopqrstuvwxyz")
+    assert ba_core.perf_ring.decode_fixed_str(tag20) == "abcdefghijklmnopqrst"
+    let unicode = ba_core.perf_ring.encode_fixed_str_20("aééééé")
+    let decoded_u = ba_core.perf_ring.decode_fixed_str(unicode)
+    assert decoded_u.len() == 11u64 && std.text.starts_with(decoded_u, "aé")
+    let long_unicode = ba_core.perf_ring.encode_fixed_str_20("aééééééééééé")
+    let decoded_long = ba_core.perf_ring.decode_fixed_str(long_unicode)
+    assert decoded_long.len() == 19u64 && std.text.starts_with(decoded_long, "aé")
+}
+
+// keep the full-span literal test separate from the replaced-literal helper above
+test "PerfSpan high-bit kind packs little-endian across both kind bytes" {
+    let s = ba_core.perf_ring.PerfSpan {
+        trace_id: 1u64,
+        req_id: 2u64,
+        start_mono_ns: 3u64,
+        dur_us: 4u32,
+        bytes: 5u32,
+        kind: 0xABCDu16,
+        role: 4u8,
+        flags: 63u8,
+        arg0: 0xDEADBEEFu32,
+        arg1: 0x12345678u32,
+        aux: [9u8; 20],
+    }
+    let raw = ba_core.perf_ring.PerfSpan.to_bytes(s)
+    assert raw[32u64] == 0xCDu8 && raw[33u64] == 0xABu8
+    assert raw[34u64] == 4u8 && raw[35u64] == 63u8
+    assert ba_core.load_u32_le(raw, 36u64) == 0xDEADBEEFu32
+    assert ba_core.load_u32_le(raw, 40u64) == 0x12345678u32
+    let back = ba_core.perf_ring.PerfSpan.from_bytes(raw)
+    assert back == s && back.aux[0u64] == 9u8 && back.aux[19u64] == 9u8
+}
+
+test "perf_ring enums kinds thresholds and fixed flags have exact wire values" {
+    assert ba_core.perf_ring.PerfRole.Ui.as_u8() == 1u8
+    assert ba_core.perf_ring.PerfRole.Daemon.as_u8() == 2u8
+    assert ba_core.perf_ring.PerfRole.CyclesWorker.as_u8() == 3u8
+    assert ba_core.perf_ring.PerfRole.Farm.as_u8() == 4u8
+    assert ba_core.perf_ring.PerfRole.Ui.slug() == "ui"
+    assert ba_core.perf_ring.PerfRole.Daemon.slug() == "daemon"
+    assert ba_core.perf_ring.PerfRole.CyclesWorker.slug() == "cycles-worker"
+    assert ba_core.perf_ring.PerfRole.Farm.slug() == "farm"
+    let roles: [ba_core.perf_ring.PerfRole] = [
+        ba_core.perf_ring.PerfRole.Ui,
+        ba_core.perf_ring.PerfRole.Daemon,
+        ba_core.perf_ring.PerfRole.CyclesWorker,
+        ba_core.perf_ring.PerfRole.Farm,
+    ]
+    let ri = 0u64
+    while ri < roles.len() {
+        assert ba_core.perf_ring.PerfRole.from_u8(roles[ri].as_u8()) is .Some(back) && back == roles[ri]
+        assert ri == 0u64 || roles[ri - 1u64] < roles[ri]
+        ri = ri + 1u64
+    }
+    assert ba_core.perf_ring.PerfRole.from_u8(0u8).is_none()
+    assert ba_core.perf_ring.PerfRole.from_u8(5u8).is_none()
+
+    let triggers: [ba_core.perf_ring.FlushTrigger] = [
+        ba_core.perf_ring.FlushTrigger.Shutdown,
+        ba_core.perf_ring.FlushTrigger.Explicit,
+        ba_core.perf_ring.FlushTrigger.AnomalyFrame33Ms,
+        ba_core.perf_ring.FlushTrigger.AnomalyInput50Ms,
+        ba_core.perf_ring.FlushTrigger.AnomalyAction100Ms,
+    ]
+    let slugs: [str] = ["shutdown", "explicit", "anomaly_frame_gt_33ms", "anomaly_input_gt_50ms", "anomaly_action_gt_100ms"]
+    let ti = 0u64
+    while ti < triggers.len() {
+        assert triggers[ti].as_u8() == ti.to_u8()
+        assert triggers[ti].as_str() == slugs[ti]
+        assert ba_core.perf_ring.FlushTrigger.from_u8(ti.to_u8()) is .Some(back) && back == triggers[ti]
+        ti = ti + 1u64
+    }
+    assert ba_core.perf_ring.FlushTrigger.from_u8(5u8).is_none()
+
+    assert ba_core.perf_ring.FLAG_ANOMALY == 1u8 && ba_core.perf_ring.FLAG_CACHE_HIT == 2u8 && ba_core.perf_ring.FLAG_ERROR == 4u8
+    assert ba_core.perf_ring.FLAG_COALESCED == 8u8 && ba_core.perf_ring.FLAG_REGION_FD == 16u8 && ba_core.perf_ring.FLAG_POOL_SLOT == 32u8
+    assert ba_core.perf_ring.kinds_name(ba_core.perf_ring.KIND_UI_FRAME) == "ui.frame"
+    assert ba_core.perf_ring.kinds_name(ba_core.perf_ring.KIND_UI_MODE_SWITCH) == "ui.mode_switch"
+    assert ba_core.perf_ring.kinds_name(ba_core.perf_ring.KIND_DAEMON_BMOT_CHUNK) == "daemon.bmot_chunk"
+    assert ba_core.perf_ring.kinds_name(ba_core.perf_ring.KIND_CYCLES_PROGRESSIVE_PASS) == "cycles.progressive_pass"
+    assert ba_core.perf_ring.kinds_name(ba_core.perf_ring.KIND_FARM_QUIC_STREAM) == "farm.quic_stream"
+    assert ba_core.perf_ring.kinds_name(0x7777u16) == "custom.span"
+
+    let frame_pair = match ba_core.perf_ring.kinds_anomaly_threshold_us(ba_core.perf_ring.KIND_UI_FRAME) {
+        .Some(p) => p,
+        .None => (0u32, ba_core.perf_ring.FlushTrigger.Shutdown),
+    }
+    assert frame_pair.0 == ba_core.perf_ring.THRESHOLD_FRAME_US && frame_pair.1 == ba_core.perf_ring.FlushTrigger.AnomalyFrame33Ms
+    let input_pair = match ba_core.perf_ring.kinds_anomaly_threshold_us(ba_core.perf_ring.KIND_UI_DRAG_HANDLE) {
+        .Some(p) => p,
+        .None => (0u32, ba_core.perf_ring.FlushTrigger.Shutdown),
+    }
+    assert input_pair.0 == ba_core.perf_ring.THRESHOLD_INPUT_PHOTON_US && input_pair.1 == ba_core.perf_ring.FlushTrigger.AnomalyInput50Ms
+    for action_kind in [ba_core.perf_ring.KIND_DAEMON_ACTION, ba_core.perf_ring.KIND_DAEMON_EXT_INVOKE, ba_core.perf_ring.KIND_DAEMON_CLIP_SELECT] {
+        let action_pair = match ba_core.perf_ring.kinds_anomaly_threshold_us(action_kind) {
+            .Some(p) => p,
+            .None => (0u32, ba_core.perf_ring.FlushTrigger.Shutdown),
+        }
+        assert action_pair.0 == ba_core.perf_ring.THRESHOLD_ACTION_US && action_pair.1 == ba_core.perf_ring.FlushTrigger.AnomalyAction100Ms
+    }
+    assert ba_core.perf_ring.kinds_anomaly_threshold_us(ba_core.perf_ring.KIND_UI_MODE_SWITCH).is_none()
+    assert ba_core.perf_ring.kinds_anomaly_threshold_us(0x7777u16).is_none()
+    assert ba_core.perf_ring.RECORD_BYTES == 64u64 && ba_core.perf_ring.RING_CAPACITY == 65536u64
+    assert ba_core.perf_ring.BPRF_VERSION == 1u32 && ba_core.perf_ring.BPRF_MAGIC == [66u8, 80u8, 82u8, 70u8]
+}
+
+test "BperfHeader binary layout round-trips and rejects bad magic version role trigger reserved bytes" {
+    let header = ba_core.perf_ring.BperfHeader {
+        version: 1u32,
+        role: ba_core.perf_ring.PerfRole.CyclesWorker,
+        trigger: ba_core.perf_ring.FlushTrigger.Explicit,
+        pid: 4242u32,
+        wall_epoch_ns: 0x123456789ABCDEF0u64,
+        mono_base_ns: 987654321u64,
+        span_count: 3u64,
+        dropped_spans: 7u64,
+        session_tag: ba_core.perf_ring.encode_fixed_str_16("studio-demo"),
+    }
+    let raw = ba_core.perf_ring.BperfHeader.to_bytes(header)
+    assert raw[0u64] == 66u8 && raw[1u64] == 80u8 && raw[2u64] == 82u8 && raw[3u64] == 70u8
+    assert ba_core.load_u32_le(raw, 4u64) == 1u32
+    assert raw[8u64] == 3u8 && raw[9u64] == 1u8 && ba_core.load_u16_le(raw, 10u64) == 0u16
+    assert ba_core.load_u32_le(raw, 12u64) == 4242u32
+    assert ba_core.load_u64_le(raw, 16u64) == 0x123456789ABCDEF0u64
+    assert ba_core.load_u64_le(raw, 24u64) == 987654321u64
+    assert ba_core.load_u64_le(raw, 32u64) == 3u64
+    assert ba_core.load_u64_le(raw, 40u64) == 7u64
+    assert ba_core.perf_ring.decode_fixed_str(raw[48u64..64u64]) == "studio-demo"
+    assert header.session_str() == "studio-demo"
+    let decoded = match ba_core.perf_ring.BperfHeader.from_bytes(raw) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert decoded == header
+    assert ba_core.perf_ring.BperfHeader.from_bytes(t_apo_u8x64_set(raw, 0u64, 0u8)).is_err()
+    assert ba_core.perf_ring.BperfHeader.from_bytes(t_apo_u8x64_set(raw, 3u64, 0u8)).is_err()
+    assert ba_core.perf_ring.BperfHeader.from_bytes(t_apo_u8x64_set(raw, 4u64, 2u8)).is_err()
+    assert ba_core.perf_ring.BperfHeader.from_bytes(t_apo_u8x64_set(raw, 8u64, 0u8)).is_err()
+    assert ba_core.perf_ring.BperfHeader.from_bytes(t_apo_u8x64_set(raw, 8u64, 5u8)).is_err()
+    assert ba_core.perf_ring.BperfHeader.from_bytes(t_apo_u8x64_set(raw, 9u64, 5u8)).is_err()
+    assert ba_core.perf_ring.BperfHeader.from_bytes(t_apo_u8x64_set(raw, 10u64, 1u8)).is_err()
+    assert ba_core.perf_ring.BperfHeader.from_bytes(t_apo_u8x64_set(raw, 11u64, 1u8)).is_err()
+}
+
+test "BPRF batch files append decode read and reject corrupt lengths truncation and bad magic" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let dir = t_apo_tmpdir()?
+        defer { let _ = ba_core.fs_remove_tree(dir) }
+        let path = ba_core.path_join(dir, "deep/logs/perf-ui.bperf")
+        let s1 = ba_core.perf_ring.PerfSpan { trace_id: 1001u64, req_id: 1u64, start_mono_ns: 500u64, dur_us: 10u32, bytes: 64u32, kind: ba_core.perf_ring.KIND_UI_FRAME, role: 1u8, flags: 0u8, arg0: 1u32, arg1: 2u32, aux: [0u8; 20] }
+        let s2 = ba_core.perf_ring.PerfSpan { trace_id: 1002u64, req_id: 2u64, start_mono_ns: 900u64, dur_us: 20u32, bytes: 128u32, kind: ba_core.perf_ring.KIND_UI_MODE_SWITCH, role: 1u8, flags: ba_core.perf_ring.FLAG_CACHE_HIT, arg0: 3u32, arg1: 4u32, aux: [0u8; 20] }
+        let spans = Vec.new<ba_core.perf_ring.PerfSpan>()
+        spans.push(s1)
+        spans.push(s2)
+        match ba_core.perf_ring.write_batch_to_path(path, ba_core.perf_ring.PerfRole.Ui, ba_core.perf_ring.FlushTrigger.Explicit, "sess-1", 111u64, 222u64, 3u64, spans.view_of()) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        let raw1 = ba_core.fs_read(path)?
+        assert raw1.len() == 192u64
+        let batches = match ba_core.perf_ring.read_bperf_file(path) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert batches.len() == 1u64
+        let h = batches[0u64].header
+        assert h.version == 1u32 && h.role == ba_core.perf_ring.PerfRole.Ui && h.trigger == ba_core.perf_ring.FlushTrigger.Explicit
+        assert h.pid == std.sys.Process.pid()
+        assert h.wall_epoch_ns == 111u64 && h.mono_base_ns == 222u64 && h.span_count == 2u64 && h.dropped_spans == 3u64
+        assert h.session_str() == "sess-1"
+        assert batches[0u64].spans.len() == 2u64
+        assert batches[0u64].spans[0u64] == s1 && batches[0u64].spans[1u64] == s2
+        let decoded = match ba_core.perf_ring.decode_bperf_bytes(raw1.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert decoded.len() == 1u64 && decoded[0u64].spans[0u64] == s1
+        assert ba_core.perf_ring.decode_bperf_bytes([]).is_ok()
+        assert ba_core.perf_ring.decode_bperf_bytes(t_apo_truncate_bytes(raw1.view_of(), 63u64).view_of()).is_err()
+        assert ba_core.perf_ring.decode_bperf_bytes(t_apo_truncate_bytes(raw1.view_of(), 128u64).view_of()).is_err()
+        assert ba_core.perf_ring.decode_bperf_bytes(t_apo_set_byte(raw1.view_of(), 0u64, 0u8).view_of()).is_err()
+        assert ba_core.perf_ring.decode_bperf_bytes(t_apo_append_byte(raw1.view_of(), 1u8).view_of()).is_err()
+
+        let second = Vec.new<ba_core.perf_ring.PerfSpan>()
+        second.push(s2)
+        match ba_core.perf_ring.write_batch_to_path(path, ba_core.perf_ring.PerfRole.Farm, ba_core.perf_ring.FlushTrigger.Shutdown, "sess-2", 333u64, 444u64, 0u64, second.view_of()) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        let raw2 = ba_core.fs_read(path)?
+        assert raw2.len() == 320u64
+        let all = match ba_core.perf_ring.read_bperf_file(path) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert all.len() == 2u64
+        assert all[1u64].header.role == ba_core.perf_ring.PerfRole.Farm
+        assert all[1u64].header.trigger == ba_core.perf_ring.FlushTrigger.Shutdown
+        assert all[1u64].header.session_str() == "sess-2"
+        assert all[1u64].spans.len() == 1u64 && all[1u64].spans[0u64] == s2
+    }
+}
+
+test "PerfRing records drains snapshots flushes anomaly batches and writes empty explicit batches" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let dir = t_apo_tmpdir()?
+        defer { let _ = ba_core.fs_remove_tree(dir) }
+        let ring = ba_core.perf_ring.PerfRing.new(ba_core.perf_ring.PerfRole.Ui)
+        assert ring.role() == ba_core.perf_ring.PerfRole.Ui
+        assert ring.output_path().is_none()
+        match ring.flush(ba_core.perf_ring.FlushTrigger.Shutdown) {
+            .Ok(opt) => assert opt.is_none(),
+            .Err(_) => assert false,
+        }
+        ring.configure(ba_core.perf_ring.PerfRole.Ui, dir, "studio-demo")
+        let path = match ring.output_path() {
+            .Some(p) => p,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let leaf = ba_core.path_join("logs", "perf-ui-studio-demo-${std.sys.Process.pid()}.bperf")
+        assert path == ba_core.path_join(dir, leaf)
+
+        let old_span = ba_core.perf_ring.PerfSpan { trace_id: 100u64, req_id: 1u64, start_mono_ns: 1_000_000_000u64, dur_us: 500u32, bytes: 0u32, kind: ba_core.perf_ring.KIND_UI_MODE_SWITCH, role: 0u8, flags: 0u8, arg0: 1u32, arg1: 0u32, aux: [0u8; 20] }
+        match ring.record(ba_core.perf_ring.PerfSpan.with_aux_str(old_span, "Edit->Scene")) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        let now = ring.mono_ns()
+        let slow = ba_core.perf_ring.PerfSpan { trace_id: 200u64, req_id: 2u64, start_mono_ns: now, dur_us: 42_000u32, bytes: 0u32, kind: ba_core.perf_ring.KIND_UI_FRAME, role: 0u8, flags: 0u8, arg0: 12u32, arg1: 0u32, aux: [0u8; 20] }
+        match ring.record(ba_core.perf_ring.PerfSpan.with_aux_str(slow, "slow-frame")) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        assert ba_core.fs_exists(path)?
+        let raw = ba_core.fs_read(path)?
+        assert raw.len() >= 64u64 && raw.len() % 64u64 == 0u64
+        assert raw[0u64] == 66u8 && raw[1u64] == 80u8 && raw[2u64] == 82u8 && raw[3u64] == 70u8 && raw[4u64] == 1u8
+        let batches = match ba_core.perf_ring.decode_bperf_bytes(raw.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert batches.len() == 1u64
+        assert batches[0u64].header.trigger == ba_core.perf_ring.FlushTrigger.AnomalyFrame33Ms
+        assert batches[0u64].header.session_str() == "studio-demo"
+        assert batches[0u64].header.role == ba_core.perf_ring.PerfRole.Ui
+        let found_slow = false
+        let i = 0u64
+        while i < batches[0u64].spans.len() {
+            let s = batches[0u64].spans[i]
+            assert s.role == ba_core.perf_ring.PerfRole.Ui.as_u8()
+            if s.trace_id == 200u64 {
+                found_slow = ((s.flags & ba_core.perf_ring.FLAG_ANOMALY) != 0u8) && s.aux_str() == "slow-frame"
+            }
+            i = i + 1u64
+        }
+        assert found_slow
+
+        match ring.flush(ba_core.perf_ring.FlushTrigger.Shutdown) {
+            .Ok(opt) => assert opt is .Some(p) && p == path,
+            .Err(_) => assert false,
+        }
+        match ring.flush(ba_core.perf_ring.FlushTrigger.Explicit) {
+            .Ok(opt) => assert opt is .Some(p) && p == path,
+            .Err(_) => assert false,
+        }
+        let after = match ba_core.perf_ring.read_bperf_file(path) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert after.len() == 3u64
+        assert after[1u64].header.trigger == ba_core.perf_ring.FlushTrigger.Shutdown
+        assert after[1u64].spans.len() == 2u64
+        assert after[2u64].header.trigger == ba_core.perf_ring.FlushTrigger.Explicit
+        assert after[2u64].spans.len() == 0u64
+    }
+}
+
+@timeout(ms: 60000)
+test "PerfRing wrap-around retains the newest ring capacity and reports dropped spans" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let ring = ba_core.perf_ring.PerfRing.new(ba_core.perf_ring.PerfRole.Daemon)
+        let total: u64 = ba_core.perf_ring.RING_CAPACITY + 7u64
+        let i = 0u64
+        while i < total {
+            let s = ba_core.perf_ring.PerfSpan {
+                trace_id: i,
+                req_id: i * 2u64,
+                start_mono_ns: 1000u64 + i,
+                dur_us: 5u32,
+                bytes: 0u32,
+                kind: 0x0999u16,
+                role: 0u8,
+                flags: 0u8,
+                arg0: 0u32,
+                arg1: 0u32,
+                aux: [0u8; 20],
+            }
+            match ring.record(s) {
+                .Ok(()) => {},
+                .Err(_) => assert false,
+            }
+            i = i + 1u64
+        }
+        let snap = ring.drain_snapshot(Option<u64>.None, false)
+        let (spans, dropped) = snap
+        assert spans.len() == ba_core.perf_ring.RING_CAPACITY
+        assert dropped == 7u64
+        assert spans[0u64].trace_id == 7u64
+        assert spans[spans.len() - 1u64].trace_id == total - 1u64
+        let j = 1u64
+        while j < spans.len() {
+            assert spans[j].trace_id == spans[j - 1u64].trace_id + 1u64
+            j = j + 1u64
+        }
+        let snap2 = ring.drain_snapshot(Option<u64>.None, false)
+        assert snap2.0.len() == ba_core.perf_ring.RING_CAPACITY && snap2.1 == 7u64
+        let snap3 = ring.drain_snapshot(Option<u64>.None, true)
+        assert snap3.0.len() == ba_core.perf_ring.RING_CAPACITY
+        let snap4 = ring.drain_snapshot(Option<u64>.None, false)
+        assert snap4.0.len() == 0u64 && snap4.1 == 0u64
+    }
+}
+
+test "PerfRing snapshot filters by start time and SpanGuard records measured spans on local rings" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let ring = ba_core.perf_ring.PerfRing.new(ba_core.perf_ring.PerfRole.Daemon)
+        match ring.record(t_apo_local_span(1u64, 100u64)) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        match ring.record(t_apo_local_span(2u64, 500u64)) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        match ring.record(t_apo_local_span(3u64, 1000u64)) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        let filtered = ring.drain_snapshot(.Some(500u64), false)
+        assert filtered.0.len() == 2u64 && filtered.1 == 0u64
+        assert filtered.0[0u64].trace_id == 2u64 && filtered.0[1u64].trace_id == 3u64
+        let all = ring.drain_snapshot(.Some(0u64), true)
+        assert all.0.len() == 3u64
+        let after = ring.drain_snapshot(Option<u64>.None, false)
+        assert after.0.len() == 0u64
+
+        let g = ba_core.perf_ring.SpanGuard.start_on(ring, ba_core.perf_ring.KIND_UI_DRAG_HANDLE, 777u64, 9u64)
+        ba_core.perf_ring.SpanGuard.set_bytes(mut g, 4096u32)
+        ba_core.perf_ring.SpanGuard.add_flags(mut g, ba_core.perf_ring.FLAG_CACHE_HIT | ba_core.perf_ring.FLAG_POOL_SLOT)
+        ba_core.perf_ring.SpanGuard.set_args(mut g, 11u32, 22u32)
+        ba_core.perf_ring.SpanGuard.set_label(mut g, "drag")
+        match ba_core.perf_ring.SpanGuard.finish_on(ring, g) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        let snap = ring.drain_snapshot(Option<u64>.None, false)
+        assert snap.0.len() == 1u64
+        let rec = snap.0[0u64]
+        assert rec.trace_id == 777u64 && rec.req_id == 9u64
+        assert rec.kind == ba_core.perf_ring.KIND_UI_DRAG_HANDLE
+        assert rec.role == ba_core.perf_ring.PerfRole.Daemon.as_u8()
+        assert rec.bytes == 4096u32
+        assert rec.flags == (ba_core.perf_ring.FLAG_CACHE_HIT | ba_core.perf_ring.FLAG_POOL_SLOT)
+        assert rec.arg0 == 11u32 && rec.arg1 == 22u32
+        assert rec.aux_str() == "drag"
+        assert rec.start_mono_ns <= ring.mono_ns()
+    }
+}
+
+test "global PerfRing shares one CoreOs slot configures records SpanGuard flushes and releases" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        match ba_core.perf_ring.global_release() {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        let dir = t_apo_tmpdir()?
+        defer { let _ = ba_core.fs_remove_tree(dir) }
+        match ba_core.perf_ring.global_init() {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        let h1 = match ba_core.perf_ring.global_ring_handle() {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        let h2 = match ba_core.perf_ring.global_ring_handle() {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        assert h1 != 0u64 && h1 == h2
+        match ba_core.perf_ring.global_role() {
+            .Ok(r) => assert r == ba_core.perf_ring.PerfRole.Daemon,
+            .Err(_) => assert false,
+        }
+        match ba_core.perf_ring.global_output_path() {
+            .Ok(opt) => assert opt.is_none(),
+            .Err(_) => assert false,
+        }
+        match ba_core.perf_ring.global_configure(ba_core.perf_ring.PerfRole.Farm, dir, "glob-session") {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        match ba_core.perf_ring.global_role() {
+            .Ok(r) => assert r == ba_core.perf_ring.PerfRole.Farm,
+            .Err(_) => assert false,
+        }
+        let path = match ba_core.perf_ring.global_output_path() {
+            .Ok(.Some(p)) => p,
+            .Ok(.None) => {
+                assert false
+                return
+            },
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let leaf = "perf-farm-glob-session-${std.sys.Process.pid()}.bperf"
+        assert path == ba_core.path_join(ba_core.path_join(dir, "logs"), leaf)
+
+        let span = ba_core.perf_ring.PerfSpan {
+            trace_id: 9001u64,
+            req_id: 5u64,
+            start_mono_ns: 12345u64,
+            dur_us: 77u32,
+            bytes: 128u32,
+            kind: ba_core.perf_ring.KIND_DAEMON_ACTION,
+            role: 0u8,
+            flags: ba_core.perf_ring.FLAG_ERROR,
+            arg0: 1u32,
+            arg1: 2u32,
+            aux: [0u8; 20],
+        }
+        match ba_core.perf_ring.global_record(span) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        let snap = match ba_core.perf_ring.global_drain_snapshot(Option<u64>.None, false) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert snap.0.len() == 1u64
+        assert snap.0[0u64].trace_id == 9001u64 && snap.0[0u64].role == ba_core.perf_ring.PerfRole.Farm.as_u8()
+        let guard = match ba_core.perf_ring.SpanGuard.start(ba_core.perf_ring.KIND_UI_FRAME, 9002u64, 6u64) {
+            .Ok(g) => g,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        ba_core.perf_ring.SpanGuard.set_bytes(mut guard, 512u32)
+        match ba_core.perf_ring.SpanGuard.finish_global(guard) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        let flush_path = match ba_core.perf_ring.global_flush(ba_core.perf_ring.FlushTrigger.Explicit) {
+            .Ok(.Some(p)) => p,
+            .Ok(.None) => {
+                assert false
+                return
+            },
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert flush_path == path
+        let batches = match ba_core.perf_ring.read_bperf_file(path) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert batches.len() == 1u64
+        assert batches[0u64].header.role == ba_core.perf_ring.PerfRole.Farm
+        assert batches[0u64].header.trigger == ba_core.perf_ring.FlushTrigger.Explicit
+        assert batches[0u64].header.session_str() == "glob-session"
+        assert batches[0u64].spans.len() == 2u64
+        let found1 = false
+        let found2 = false
+        let i = 0u64
+        while i < batches[0u64].spans.len() {
+            let s = batches[0u64].spans[i]
+            if s.trace_id == 9001u64 { found1 = true }
+            if s.trace_id == 9002u64 {
+                found2 = s.bytes == 512u32
+            }
+            i = i + 1u64
+        }
+        assert found1 && found2
+
+        let t_before = match ba_core.perf_ring.global_mono_ns() {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        match ba_core.perf_ring.global_flush_window(ba_core.perf_ring.FlushTrigger.Explicit, .Some(9_000_000_000_000u64)) {
+            .Ok(opt) => assert opt is .Some(p) && p == path,
+            .Err(_) => assert false,
+        }
+        assert ba_core.perf_ring.global_mono_ns()? >= t_before
+
+        match ba_core.perf_ring.global_release() {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        match ba_core.perf_ring.global_release() {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        let h3 = match ba_core.perf_ring.global_ring_handle() {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        assert h3 != 0u64
+        match ba_core.perf_ring.global_role() {
+            .Ok(r) => assert r == ba_core.perf_ring.PerfRole.Daemon,
+            .Err(_) => assert false,
+        }
+        match ba_core.perf_ring.global_output_path() {
+            .Ok(opt) => assert opt.is_none(),
+            .Err(_) => assert false,
+        }
+        match ba_core.perf_ring.global_release() {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "PerfRing sanitizes session names in output paths and next_trace_id stays non-zero unique" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let ring = ba_core.perf_ring.PerfRing.new(ba_core.perf_ring.PerfRole.Ui)
+        ring.configure(ba_core.perf_ring.PerfRole.Ui, "/rt", "a/b c:d")
+        let p1 = match ring.output_path() {
+            .Some(p) => p,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert p1 == ba_core.path_join("/rt/logs", "perf-ui-a_b_c_d-${std.sys.Process.pid()}.bperf")
+        ring.configure(ba_core.perf_ring.PerfRole.Ui, "/rt", "")
+        let p2 = match ring.output_path() {
+            .Some(p) => p,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert p2 == ba_core.path_join("/rt/logs", "perf-ui-default-${std.sys.Process.pid()}.bperf")
+        ring.configure(ba_core.perf_ring.PerfRole.Ui, "/rt", "abcdefghijklmnopqrstuvwxyz0123456789")
+        let p3 = match ring.output_path() {
+            .Some(p) => p,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert p3 == ba_core.path_join("/rt/logs", "perf-ui-abcdefghijklmnopqrstuvwxyz012345-${std.sys.Process.pid()}.bperf")
+        let a = ba_core.perf_ring.next_trace_id()
+        let b = ba_core.perf_ring.next_trace_id()
+        let c = ba_core.perf_ring.next_trace_id()
+        assert a != 0u64 && b != 0u64 && c != 0u64
+        assert a != b && b != c && a != c
+    }
+}
+
+// ---------------------------------------------------------------------------
+// schema_oracle
+// ---------------------------------------------------------------------------
+
+test "schema_oracle search_limit clamps accepts 1..100 and reports ValidationError" {
+    let empty = ba_core.j_parse("{}")?
+    match ba_core.schema_oracle.search_limit(empty) {
+        .Ok(n) => assert n == 20u64,
+        .Err(_) => assert false,
+    }
+    let null_limit = ba_core.j_parse("{\"limit\":null}")?
+    match ba_core.schema_oracle.search_limit(null_limit) {
+        .Ok(n) => assert n == 20u64,
+        .Err(_) => assert false,
+    }
+    let one = ba_core.j_parse("{\"limit\":1}")?
+    match ba_core.schema_oracle.search_limit(one) {
+        .Ok(n) => assert n == 1u64,
+        .Err(_) => assert false,
+    }
+    let hundred = ba_core.j_parse("{\"limit\":100}")?
+    match ba_core.schema_oracle.search_limit(hundred) {
+        .Ok(n) => assert n == 100u64,
+        .Err(_) => assert false,
+    }
+    let bads: [str] = ["{\"limit\":0}", "{\"limit\":101}", "{\"limit\":2.5}", "{\"limit\":\"5\"}", "{\"limit\":-1}"]
+    let i = 0u64
+    while i < bads.len() {
+        let v = ba_core.j_parse(bads[i])?
+        let err = t_apo_cmd_err_result_u64(ba_core.schema_oracle.search_limit(v))
+        assert err.code == ba_core.engine_abi.ErrorCode.ValidationError
+        assert err.fix_hint is .Some(h) && h.len() > 0u64
+        i = i + 1u64
+    }
+}
+
+priv fn t_apo_cmd_err_result_u64(move res: Result<u64, ba_core.engine_abi.CommandError>) -> ba_core.engine_abi.CommandError {
+    match res {
+        .Ok(_) => ba_core.engine_abi.CommandError.new(ba_core.engine_abi.ErrorCode.InternalError, "expected a validation error"),
+        .Err(e) => e,
+    }
+}
+
+@timeout(ms: 120000)
+test "Oracle.load builds the full Blender 5.3.0 snapshot serves exact search describe and typed errors" {
+    let oracle = match ba_core.schema_oracle.Oracle.load() {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert oracle.blender_version() == "5.3.0"
+    assert oracle.struct_count() == 4111u64
+    assert oracle.operator_count() == 2355u64
+    assert oracle.node_count() == 531u64
+    assert oracle.describes_count() == 7124u64
+    let index = oracle.index()
+    assert t_apo_json_str(index, "blender_version", "5.3.0")
+    assert t_apo_json_u64(index, "structs", 4111u64)
+    assert t_apo_json_u64(index, "operators", 2355u64)
+    assert t_apo_json_u64(index, "nodes", 531u64)
+    assert t_apo_json_u64(index, "modifiers", 97u64)
+    assert t_apo_json_u64(index, "constraints", 30u64)
+    assert t_apo_json_u64(index, "entries", 6466u64)
+    assert t_apo_json_u64(index, "describes", 7124u64)
+
+    let all_listed = oracle.list(Option<str>.None)
+    assert all_listed.len() == 7124u64
+    assert t_apo_list_has(all_listed.view_of(), "Object", "struct")
+    assert t_apo_list_has(all_listed.view_of(), "mesh.primitive_cube_add", "operator")
+    let modifiers = oracle.list(.Some("modifier"))
+    assert modifiers.len() == 97u64
+    assert t_apo_list_has(modifiers.view_of(), "SubsurfModifier", "modifier")
+    assert t_apo_list_has(modifiers.view_of(), "DisplaceModifier", "modifier")
+    let operators = oracle.list(.Some("operator"))
+    assert operators.len() == 2355u64
+    assert t_apo_list_has(operators.view_of(), "mesh.primitive_cube_add", "operator")
+    let structs = oracle.list(.Some("struct"))
+    assert structs.len() == 4111u64
+    assert t_apo_list_has(structs.view_of(), "Object", "struct")
+    let shader_nodes = oracle.list(.Some("shader_node"))
+    let geom_nodes = oracle.list(.Some("geometry_node"))
+    let comp_nodes = oracle.list(.Some("compositor_node"))
+    let func_nodes = oracle.list(.Some("function_node"))
+    assert shader_nodes.len() + geom_nodes.len() + comp_nodes.len() + func_nodes.len() == 531u64
+    assert t_apo_list_has(shader_nodes.view_of(), "ShaderNodeBsdfPrincipled", "shader_node")
+    assert oracle.list(.Some("constraint")).len() == 30u64
+
+    let entries = match oracle.entries() {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert entries.len() == 7124u64
+    assert t_apo_entries_has(entries.view_of(), "struct:Object")
+    assert t_apo_entries_has(entries.view_of(), "struct:Mesh")
+    assert t_apo_entries_has(entries.view_of(), "shader_node:ShaderNodeBsdfPrincipled")
+
+    let obj = match oracle.lookup("struct", "Object") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => {
+            assert false
+            return
+        },
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert t_apo_json_str(obj, "kind", "struct")
+    assert t_apo_json_str(obj, "id", "Object")
+    assert t_apo_json_str(obj, "base", "ID")
+    assert t_apo_json_str(obj, "blender_version", "5.3.0")
+    assert ba_core.j_get_str(obj, "description") is .Some(d) && d.len() > 10u64
+    assert t_apo_json_items_contain(obj, "properties", "name", "location")
+    assert t_apo_json_array(obj, "functions").len() == 33u64
+    let mesh_obj = match oracle.lookup("struct", "Mesh") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => ba_core.j_null(),
+        .Err(_) => ba_core.j_null(),
+    }
+    assert t_apo_json_str(mesh_obj, "id", "Mesh") && t_apo_json_items_contain(mesh_obj, "properties", "name", "vertices")
+    let camera_obj = match oracle.lookup("struct", "Camera") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => ba_core.j_null(),
+        .Err(_) => ba_core.j_null(),
+    }
+    assert t_apo_json_str(camera_obj, "id", "Camera") && t_apo_json_items_contain(camera_obj, "properties", "name", "lens")
+    let node_obj = match oracle.lookup("shader_node", "ShaderNodeBsdfPrincipled") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => ba_core.j_null(),
+        .Err(_) => ba_core.j_null(),
+    }
+    assert t_apo_json_str(node_obj, "id", "ShaderNodeBsdfPrincipled") && t_apo_json_str(node_obj, "kind", "shader_node")
+    assert t_apo_json_items_contain(node_obj, "inputs", "name", "Base Color")
+    assert t_apo_json_items_contain(node_obj, "outputs", "name", "BSDF")
+    match oracle.lookup("struct", "DefinitelyNotARealNode") {
+        .Ok(.None) => {},
+        .Ok(.Some(_)) => assert false,
+        .Err(_) => assert false,
+    }
+    match oracle.lookup("operator", "Object") {
+        .Ok(.None) => {},
+        .Ok(.Some(_)) => assert false,
+        .Err(_) => assert false,
+    }
+
+    let search = t_apo_cmd_ok(oracle.search(ba_core.j_parse("{\"query\":\"Principled\",\"limit\":5}")?))
+    assert t_apo_json_str(search, "query", "Principled")
+    assert t_apo_json_str(search, "category", "all")
+    assert t_apo_json_str(search, "blender_version", "5.3.0")
+    assert t_apo_json_bool(search, "index_cached", true)
+    assert t_apo_json_f64(search, "index_build_ms", 0.0f64)
+    let items = t_apo_json_array(search, "items")
+    assert items.len() > 0u64 && items.len() <= 5u64
+    assert t_apo_json_str(items[0u64], "id", "ShaderNodeBsdfPrincipled")
+    assert t_apo_json_str(items[0u64], "kind", "shader_node")
+    match ba_core.j_get(items[0u64], "sockets_preview") {
+        .Some(preview) => {
+            assert t_apo_json_strs_contain(preview, "inputs", "Base Color")
+            assert t_apo_json_strs_contain(preview, "outputs", "BSDF")
+        },
+        .None => assert false,
+    }
+
+    let meta = t_apo_cmd_ok(oracle.search_with_meta(ba_core.j_parse("{\"query\":\"Principled\",\"limit\":2}")?, 12.3456f64, false))
+    assert t_apo_json_bool(meta, "index_cached", false)
+    match ba_core.j_get_f64(meta, "index_build_ms") {
+        .Some(ms) => assert (ms - 12.346f64).abs() < 0.0000001f64,
+        .None => assert false,
+    }
+
+    let mod_search = t_apo_cmd_ok(oracle.search(ba_core.j_parse("{\"query\":\"Displace\",\"category\":\"modifier\",\"limit\":5}")?))
+    let mod_items = t_apo_json_array(mod_search, "items")
+    assert mod_items.len() > 0u64
+    assert t_apo_json_str(mod_items[0u64], "kind", "modifier")
+    assert t_apo_json_str(mod_items[0u64], "id", "DisplaceModifier")
+    assert t_apo_json_items_all_kind(mod_search, "modifier")
+
+    let sub_search = t_apo_cmd_ok(oracle.search(ba_core.j_parse("{\"query\":\"subdivision\"}")?))
+    match ba_core.j_get_u64(sub_search, "total_matches") {
+        .Some(total) => assert total >= t_apo_json_array(sub_search, "items").len(),
+        .None => assert false,
+    }
+    assert t_apo_json_items_contain(sub_search, "items", "id", "SubsurfModifier")
+    let obj_search = t_apo_cmd_ok(oracle.search(ba_core.j_parse("{\"query\":\"Object\"}")?))
+    assert t_apo_json_items_contain(obj_search, "items", "id", "Object")
+    let cube_ops = t_apo_cmd_ok(oracle.search(ba_core.j_parse("{\"query\":\"cube\",\"category\":\"operator\",\"headless_only\":true,\"limit\":10}")?))
+    assert t_apo_json_array(cube_ops, "items").len() > 0u64
+    assert t_apo_json_items_all_kind(cube_ops, "operator")
+    assert t_apo_json_items_all_bool_true(cube_ops, "headless_safe")
+    let none_search = t_apo_cmd_ok(oracle.search(ba_core.j_parse("{\"query\":\"zzqqxx\"}")?))
+    assert t_apo_json_u64(none_search, "total_matches", 0u64)
+    assert t_apo_json_array(none_search, "items").len() == 0u64
+
+    let err_empty = t_apo_cmd_err(oracle.search(ba_core.j_parse("{\"query\":\"   \"}")?))
+    assert err_empty.code == ba_core.engine_abi.ErrorCode.ValidationError
+    let err_cat = t_apo_cmd_err(oracle.search(ba_core.j_parse("{\"query\":\"cube\",\"category\":\"widget\"}")?))
+    assert err_cat.code == ba_core.engine_abi.ErrorCode.ValidationError
+    let err_limit = t_apo_cmd_err(oracle.search(ba_core.j_parse("{\"query\":\"cube\",\"limit\":0}")?))
+    assert err_limit.code == ba_core.engine_abi.ErrorCode.ValidationError
+    let err_missing = t_apo_cmd_err(oracle.search(ba_core.j_parse("{}")?))
+    assert err_missing.code == ba_core.engine_abi.ErrorCode.ValidationError
+
+    let described_obj = t_apo_cmd_ok(oracle.describe(ba_core.j_parse("{\"id\":\"Object\"}")?))
+    assert t_apo_json_str(described_obj, "kind", "struct")
+    assert t_apo_json_str(described_obj, "id", "Object")
+    assert t_apo_json_str(described_obj, "base", "ID")
+    assert t_apo_json_items_contain(described_obj, "properties", "name", "location")
+    let described_mesh = t_apo_cmd_ok(oracle.describe(ba_core.j_parse("{\"id\":\"mesh\",\"kind\":\"struct\"}")?))
+    assert t_apo_json_str(described_mesh, "kind", "struct")
+    assert t_apo_json_str(described_mesh, "id", "Mesh")
+    assert t_apo_json_array(described_mesh, "properties").len() > 10u64
+    let described_cam = t_apo_cmd_ok(oracle.describe(ba_core.j_parse("{\"id\":\"Camera\"}")?))
+    assert t_apo_json_str(described_cam, "kind", "struct") && t_apo_json_str(described_cam, "id", "Camera")
+    assert t_apo_json_items_contain(described_cam, "properties", "name", "clip_start")
+    assert t_apo_json_items_contain(described_cam, "properties", "name", "lens")
+
+    let principled = t_apo_cmd_ok(oracle.describe(ba_core.j_parse("{\"id\":\"ShaderNodeBsdfPrincipled\"}")?))
+    assert t_apo_json_str(principled, "kind", "shader_node")
+    assert t_apo_json_str(principled, "id", "ShaderNodeBsdfPrincipled")
+    assert t_apo_json_array(principled, "inputs").len() > 5u64
+    assert t_apo_json_items_contain(principled, "inputs", "name", "Base Color")
+    match t_apo_input_array_item(principled, "Base Color", "default_value") {
+        .Some(v) => {
+            let comps = ba_core.j_as_vec(v)
+            assert comps.len() == 4u64
+            match comps[0u64].as_f64() {
+                .Some(x) => assert x == 0.800000011920929f64 && x != 0.8f64,
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    match t_apo_named_f64(principled, "inputs", "Subsurface Scale", "default_value") {
+        .Some(x) => assert x == 0.004999999888241291f64,
+        .None => assert false,
+    }
+    match t_apo_named_f64(principled, "inputs", "Subsurface IOR", "default_value") {
+        .Some(x) => assert x == 1.399999976158142f64,
+        .None => assert false,
+    }
+    match t_apo_named_f64(principled, "inputs", "IOR", "default_value") {
+        .Some(x) => assert x == 1.5f64,
+        .None => assert false,
+    }
+    // Encode/parse of the exact payload keeps the promoted f32 defaults bit-exact.
+    let reparsed = ba_core.j_parse(ba_core.j_encode(principled))?
+    match t_apo_named_f64(reparsed, "inputs", "Subsurface Scale", "default_value") {
+        .Some(x) => assert x == 0.004999999888241291f64,
+        .None => assert false,
+    }
+    match t_apo_named_f64(reparsed, "inputs", "Subsurface IOR", "default_value") {
+        .Some(x) => assert x == 1.399999976158142f64 && x != 1.4f64,
+        .None => assert false,
+    }
+
+    let mod_desc = t_apo_cmd_ok(oracle.describe(ba_core.j_parse("{\"id\":\"DisplaceModifier\",\"kind\":\"modifier\"}")?))
+    assert t_apo_json_str(mod_desc, "kind", "modifier")
+    assert t_apo_json_items_contain(mod_desc, "properties", "name", "strength")
+    let op_desc = t_apo_cmd_ok(oracle.describe(ba_core.j_parse("{\"id\":\"mesh.primitive_cube_add\",\"kind\":\"operator\"}")?))
+    assert t_apo_json_str(op_desc, "kind", "operator")
+    assert t_apo_json_bool(op_desc, "headless_safe", true)
+    assert t_apo_json_items_contain(op_desc, "parameters", "name", "size")
+
+    let unknown = t_apo_cmd_err(oracle.describe(ba_core.j_parse("{\"id\":\"DefinitelyNotARealNode\"}")?))
+    assert unknown.code == ba_core.engine_abi.ErrorCode.NotFound
+    assert unknown.message.len() > 0u64
+    assert unknown.fix_hint is .Some(h) && h.len() > 0u64
+    match unknown.details {
+        .Some(d) => {
+            let suggestions = t_apo_json_array(d, "suggestions")
+            assert suggestions.len() > 0u64
+        },
+        .None => assert false,
+    }
+    let typo = t_apo_cmd_err(oracle.describe(ba_core.j_parse("{\"id\":\"SubsurfModifer\"}")?))
+    assert typo.code == ba_core.engine_abi.ErrorCode.NotFound
+    match typo.details {
+        .Some(d) => assert t_apo_json_strs_contain(d, "suggestions", "SubsurfModifier"),
+        .None => assert false,
+    }
+    let wrong_kind = t_apo_cmd_err(oracle.describe(ba_core.j_parse("{\"id\":\"SubsurfModifier\",\"kind\":\"operator\"}")?))
+    assert wrong_kind.code == ba_core.engine_abi.ErrorCode.NotFound
+    match wrong_kind.details {
+        .Some(d) => assert t_apo_json_str(d, "detected_kind", "modifier"),
+        .None => assert false,
+    }
+    let bad_kind = t_apo_cmd_err(oracle.describe(ba_core.j_parse("{\"id\":\"Object\",\"kind\":\"widget\"}")?))
+    assert bad_kind.code == ba_core.engine_abi.ErrorCode.ValidationError
+    let empty_id = t_apo_cmd_err(oracle.describe(ba_core.j_parse("{\"id\":\"  \"}")?))
+    assert empty_id.code == ba_core.engine_abi.ErrorCode.ValidationError
+
+    let polled = t_apo_cmd_ok(oracle.describe_with_poll(ba_core.j_parse("{\"id\":\"anim.clear_useless_actions\",\"kind\":\"operator\"}")?, { id => if id == "anim.clear_useless_actions" { .Some("needs active object") } else { .None } }))
+    assert t_apo_json_str(polled, "poll_error", "needs active object")
+    let polled_ok = t_apo_cmd_ok(oracle.describe_with_poll(ba_core.j_parse("{\"id\":\"anim.clear_useless_actions\",\"kind\":\"operator\"}")?, { id => if id == "anim.clear_useless_actions" { Option<str>.None } else { .Some("unexpected") } }))
+    match ba_core.j_get(polled_ok, "poll_error") {
+        .Some(v) => assert v.is_null(),
+        .None => assert false,
+    }
+    let struct_poll = t_apo_cmd_ok(oracle.describe_with_poll(ba_core.j_parse("{\"id\":\"Object\"}")?, { _ => .Some("should not be called") }))
+    assert !ba_core.j_has(struct_poll, "poll_error")
+    assert t_apo_json_str(struct_poll, "kind", "struct")
+}
+
+@timeout(ms: 120000)
+test "schema_oracle global cache builds once reports cached metadata and serves global API" {
+    provide { ba_core.CoreOs } {
+        let h1 = match ba_core.schema_oracle.oracle_handle() {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        let h2 = match ba_core.schema_oracle.oracle_handle() {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        assert h1 != 0u64 && h1 == h2
+        let first = t_apo_cmd_ok(ba_core.schema_oracle.search(ba_core.j_parse("{\"query\":\"Principled\",\"limit\":5}")?))
+        assert t_apo_json_str(first, "query", "Principled")
+        let first_cached = match ba_core.j_get_bool(first, "index_cached") {
+            .Some(b) => b,
+            .None => false,
+        }
+        let first_ms = match ba_core.j_get_f64(first, "index_build_ms") {
+            .Some(ms) => ms,
+            .None => -1.0f64,
+        }
+        assert first_cached || first_ms > 0.0f64
+        assert !first_cached || first_ms == 0.0f64
+        let items = t_apo_json_array(first, "items")
+        assert items.len() > 0u64 && items.len() <= 5u64
+        assert t_apo_json_str(items[0u64], "id", "ShaderNodeBsdfPrincipled")
+        assert t_apo_json_str(items[0u64], "kind", "shader_node")
+        let second = t_apo_cmd_ok(ba_core.schema_oracle.search(ba_core.j_parse("{\"query\":\"Principled\",\"limit\":5}")?))
+        assert t_apo_json_bool(second, "index_cached", true)
+        assert t_apo_json_f64(second, "index_build_ms", 0.0f64)
+        assert t_apo_json_str(second, "blender_version", "5.3.0")
+
+        assert ba_core.schema_oracle.oracle_handle()? == h1
+        assert ba_core.schema_oracle.struct_count()? == 4111u64
+        assert ba_core.schema_oracle.oracle_struct_count()? == 4111u64
+        assert ba_core.schema_oracle.blender_version()? == "5.3.0"
+        let idx = ba_core.schema_oracle.index()?
+        assert t_apo_json_u64(idx, "structs", 4111u64)
+        assert t_apo_json_u64(idx, "describes", 7124u64)
+        assert t_apo_json_str(idx, "blender_version", "5.3.0")
+
+        let lookup_obj = match ba_core.schema_oracle.lookup("struct", "Object")? {
+            .Some(v) => v,
+            .None => ba_core.j_null(),
+        }
+        assert t_apo_json_str(lookup_obj, "id", "Object")
+        assert t_apo_json_str(lookup_obj, "kind", "struct")
+        let missing_lookup = ba_core.schema_oracle.lookup("struct", "MissingStruct")?
+        assert missing_lookup.is_none()
+
+        let desc_obj = t_apo_cmd_ok(ba_core.schema_oracle.describe(ba_core.j_parse("{\"id\":\"Object\"}")?))
+        assert t_apo_json_str(desc_obj, "kind", "struct")
+        assert t_apo_json_str(desc_obj, "id", "Object")
+        assert t_apo_json_str(desc_obj, "base", "ID")
+        assert t_apo_json_items_contain(desc_obj, "properties", "name", "location")
+        let desc_mesh = t_apo_cmd_ok(ba_core.schema_oracle.describe(ba_core.j_parse("{\"id\":\"Mesh\"}")?))
+        assert t_apo_json_str(desc_mesh, "kind", "struct") && t_apo_json_str(desc_mesh, "id", "Mesh")
+        let desc_cam = t_apo_cmd_ok(ba_core.schema_oracle.describe(ba_core.j_parse("{\"id\":\"Camera\"}")?))
+        assert t_apo_json_str(desc_cam, "kind", "struct") && t_apo_json_str(desc_cam, "id", "Camera")
+        let desc_node = t_apo_cmd_ok(ba_core.schema_oracle.describe(ba_core.j_parse("{\"id\":\"ShaderNodeBsdfPrincipled\"}")?))
+        assert t_apo_json_str(desc_node, "kind", "shader_node")
+        assert t_apo_json_str(desc_node, "id", "ShaderNodeBsdfPrincipled")
+        assert t_apo_json_items_contain(desc_node, "inputs", "name", "Base Color")
+        match t_apo_named_f64(desc_node, "inputs", "Subsurface IOR", "default_value") {
+            .Some(x) => assert x == 1.399999976158142f64,
+            .None => assert false,
+        }
+
+        let global_missing = t_apo_cmd_err(ba_core.schema_oracle.describe(ba_core.j_parse("{\"id\":\"DefinitelyNotARealNode\"}")?))
+        assert global_missing.code == ba_core.engine_abi.ErrorCode.NotFound
+        match global_missing.details {
+            .Some(d) => assert t_apo_json_array(d, "suggestions").len() > 0u64,
+            .None => assert false,
+        }
+        let global_empty_query = t_apo_cmd_err(ba_core.schema_oracle.search(ba_core.j_parse("{\"query\":\"  \"}")?))
+        assert global_empty_query.code == ba_core.engine_abi.ErrorCode.ValidationError
+
+        let mod_kind: Option<str> = .Some("modifier")
+        let listed = ba_core.schema_oracle.list(mod_kind)?
+        assert listed.len() == 97u64
+        assert t_apo_list_has(listed.view_of(), "DisplaceModifier", "modifier")
+
+        let polled = t_apo_cmd_ok(ba_core.schema_oracle.describe_with_poll(ba_core.j_parse("{\"id\":\"anim.clear_useless_actions\",\"kind\":\"operator\"}")?, { id => if id == "anim.clear_useless_actions" { .Some("not in a scene") } else { .None } }))
+        assert t_apo_json_str(polled, "kind", "operator")
+        assert t_apo_json_str(polled, "poll_error", "not in a scene")
+        assert t_apo_json_items_contain(polled, "parameters", "name", "only_unused")
+        assert ba_core.schema_oracle.oracle_handle()? == h1
+    }
+}

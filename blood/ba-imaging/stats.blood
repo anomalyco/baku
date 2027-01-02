@@ -1,0 +1,835 @@
+namespace ba_imaging.stats
+
+// Luminance statistics for rendered images, display-referred statistics and
+// diffing (port of crates/ba-imaging/src/stats.rs).
+
+// ---- Legacy ImageStats (RS-02) ----
+
+priv fn st_round4_f32(value: f64) -> f32 {
+    std.f64.round(value * 10000.0f64).to_f32() / 10000.0f32
+}
+
+priv fn st_round4_f64(value: f64) -> f64 {
+    std.f64.round(value * 10000.0f64) / 10000.0f64
+}
+
+priv fn st_clipped_pct(clipped: u64, n: f64) -> f32 {
+    let scaled = (clipped.to_f64() / n * 100.0f64) * 100.0f64
+    std.f64.round(scaled).to_f32() / 100.0f32
+}
+
+priv fn st_blank_stats(width: u32, height: u32) -> ba_imaging.ImageStats {
+    ba_imaging.ImageStats {
+        width: width,
+        height: height,
+        mean_luma: 0.0f32,
+        min_luma: 0.0f32,
+        max_luma: 0.0f32,
+        std_luma: 0.0f32,
+        clipped_pct: 0.0f32,
+        is_blank: true
+    }
+}
+
+priv fn st_rgb_stats(
+    width: u32,
+    height: u32,
+    data: [u8],
+    stride: u64,
+    grey: bool
+) -> ba_imaging.ImageStats {
+    let n = width.to_f64() * height.to_f64()
+    if n == 0.0f64 {
+        return st_blank_stats(width, height)
+    }
+    let count = width.to_u64() * height.to_u64()
+    let sum = 0.0f64
+    let sum_sq = 0.0f64
+    let min_l = 1.0f64
+    let max_l = 0.0f64
+    let clipped = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * stride
+        let r = data[base]
+        let g = if grey { r } else { data[base + 1u64] }
+        let b = if grey { r } else { data[base + 2u64] }
+        let l = (0.2126f64 * r.to_f64() + 0.7152f64 * g.to_f64() + 0.0722f64 * b.to_f64()) / 255.0f64
+        sum += l
+        sum_sq += l * l
+        if l < min_l {
+            min_l = l
+        }
+        if l > max_l {
+            max_l = l
+        }
+        if l >= 0.995f64 {
+            clipped += 1u64
+        }
+        i += 1u64
+    }
+    let mean = sum / n
+    let variance = std.f64.max(sum_sq / n - mean * mean, 0.0f64)
+    let std_dev = std.f64.sqrt(variance)
+    ba_imaging.ImageStats {
+        width: width,
+        height: height,
+        mean_luma: st_round4_f32(mean),
+        min_luma: st_round4_f32(min_l),
+        max_luma: st_round4_f32(max_l),
+        std_luma: st_round4_f32(std_dev),
+        clipped_pct: st_clipped_pct(clipped, n),
+        is_blank: max_l < 0.002f64 || std_dev < 1e-5f64
+    }
+}
+
+/// Compute luminance statistics from an already decoded RGB image.
+pub fn compute_image_stats_from_rgb8(img: ba_imaging.RgbImage) -> ba_imaging.ImageStats fails { ba_imaging.Error } {
+    let expected = ba_imaging.checked_mul3_u64(img.width.to_u64(), img.height.to_u64(), 3u64)?
+    if img.data.len() != expected {
+        fail ba_imaging.err("RGB buffer length ${img.data.len()} does not match ${img.width}x${img.height}x3 (${expected})")
+    }
+    st_rgb_stats(img.width, img.height, img.data.view_of(), 3u64, false)
+}
+
+/// Compute luminance statistics from an already decoded RGBA image, premultiplied over black.
+pub fn compute_image_stats_from_rgba8(width: u32, height: u32, rgba: [u8]) -> ba_imaging.ImageStats {
+    let n = width.to_f64() * height.to_f64()
+    if n == 0.0f64 || rgba.len() < 4u64 {
+        return st_blank_stats(width, height)
+    }
+    let sum = 0.0f64
+    let sum_sq = 0.0f64
+    let min_l = 1.0f64
+    let max_l = 0.0f64
+    let alpha_sum = 0.0f64
+    let alpha_sum_sq = 0.0f64
+    let max_alpha = 0u8
+    let clipped = 0u64
+    let chunks = rgba.len() / 4u64
+    let i: u64 = 0u64
+    while i < chunks {
+        let base = i * 4u64
+        let r = rgba[base]
+        let g = rgba[base + 1u64]
+        let b = rgba[base + 2u64]
+        let a = rgba[base + 3u64]
+        let af = a.to_f64() / 255.0f64
+        let l = (0.2126f64 * r.to_f64() + 0.7152f64 * g.to_f64() + 0.0722f64 * b.to_f64()) / 255.0f64 * af
+        sum += l
+        sum_sq += l * l
+        alpha_sum += af
+        alpha_sum_sq += af * af
+        if l < min_l {
+            min_l = l
+        }
+        if l > max_l {
+            max_l = l
+        }
+        if l >= 0.995f64 {
+            clipped += 1u64
+        }
+        if a > max_alpha {
+            max_alpha = a
+        }
+        i += 1u64
+    }
+    let mean = sum / n
+    let std_dev = std.f64.sqrt(std.f64.max(sum_sq / n - mean * mean, 0.0f64))
+    let alpha_mean = alpha_sum / n
+    let alpha_std = std.f64.sqrt(std.f64.max(alpha_sum_sq / n - alpha_mean * alpha_mean, 0.0f64))
+    let max_alpha_f = max_alpha.to_f64() / 255.0f64
+    let visible_alpha = max_alpha_f >= 0.002f64
+    let visible_colour = max_l >= 0.002f64 && std_dev >= 1e-5f64
+    let varied_alpha = visible_alpha && alpha_std >= 1e-5f64
+    ba_imaging.ImageStats {
+        width: width,
+        height: height,
+        mean_luma: st_round4_f32(mean),
+        min_luma: st_round4_f32(min_l),
+        max_luma: st_round4_f32(max_l),
+        std_luma: st_round4_f32(std_dev),
+        clipped_pct: st_clipped_pct(clipped, n),
+        is_blank: max_alpha_f == 0.0f64 || !(visible_colour || varied_alpha)
+    }
+}
+
+/// Measure top-down RGBA8 pixels as written to a PNG of the requested color mode.
+pub fn compute_image_stats_from_pixels(
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    channels: ba_imaging.PngChannels
+) -> ba_imaging.ImageStats fails { ba_imaging.Error } {
+    let expected = ba_imaging.checked_mul3_u64(width.to_u64(), height.to_u64(), 4u64)?
+    if rgba.len() != expected {
+        fail ba_imaging.err("RGBA buffer has ${rgba.len()} bytes for a ${width}x${height} image")
+    }
+    if channels == ba_imaging.PngChannels.Rgba {
+        return compute_image_stats_from_rgba8(width, height, rgba)
+    }
+    if channels == ba_imaging.PngChannels.Grey {
+        return st_rgb_stats(width, height, rgba, 4u64, true)
+    }
+    st_rgb_stats(width, height, rgba, 4u64, false)
+}
+
+/// Compute luminance statistics for an image file.
+pub fn compute_image_stats(path: str) -> ba_imaging.ImageStats needs { std.sys.Fs } fails { ba_imaging.Error } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch {
+        e => fail ba_imaging.io_err_ctx("failed to open image ${path}", e)
+    }
+    if ba_imaging.exr_io.is_exr_bytes(bytes) {
+        let decoded = ba_imaging.exr_io.read_exr_rgba_from_bytes(bytes, .None) catch {
+            e => fail ba_imaging.err("failed to open image ${path}: ${e.message}")
+        }
+        if decoded.has_alpha {
+            let rgba = decoded.to_srgb_rgba8()
+            return compute_image_stats_from_rgba8(rgba.width, rgba.height, rgba.data.view_of())
+        }
+        let rgb = decoded.to_srgb_rgb8()
+        return compute_image_stats_from_rgb8(rgb)?
+    }
+    let decoded = ba_imaging.decode_image(bytes) catch {
+        e => fail ba_imaging.err("failed to open image ${path}: ${e.message}")
+    }
+    compute_image_stats_from_rgba8(decoded.width, decoded.height, decoded.rgba8.view_of())
+}
+
+// ---- TileLuma ----
+
+/// Luma of one contact-sheet tile, on its 8-bit pixels.
+@derive(Copy)
+pub struct TileLuma {
+    pub mean_luma: f64
+    pub clipped: f64
+    pub near_black: f64
+    pub blank: bool
+}
+
+/// Luma of a tile in one pass over its pixels.
+pub fn tile_luma(img: ba_imaging.RgbImage) -> TileLuma {
+    let n = img.width.to_f64() * img.height.to_f64()
+    if n == 0.0f64 {
+        return TileLuma { mean_luma: 0.0f64, clipped: 0.0f64, near_black: 0.0f64, blank: true }
+    }
+    let data = img.data.view_of()
+    let count = img.width.to_u64() * img.height.to_u64()
+    let sum = 0.0f64
+    let sum_sq = 0.0f64
+    let max_l = 0.0f64
+    let clipped = 0u64
+    let black = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 3u64
+        let l = 0.2126f64 * data[base].to_f64() +
+            0.7152f64 * data[base + 1u64].to_f64() +
+            0.0722f64 * data[base + 2u64].to_f64()
+        sum += l
+        sum_sq += l * l
+        max_l = std.f64.max(max_l, l)
+        if l >= 250.0f64 {
+            clipped += 1u64
+        }
+        if l <= 5.0f64 {
+            black += 1u64
+        }
+        i += 1u64
+    }
+    let mean = sum / n / 255.0f64
+    let variance = (sum_sq / n) / (255.0f64 * 255.0f64) - mean * mean
+    let std_dev = std.f64.sqrt(std.f64.max(variance, 0.0f64))
+    TileLuma {
+        mean_luma: st_round4_f64(mean),
+        clipped: st_round4_f64(clipped.to_f64() / n),
+        near_black: st_round4_f64(black.to_f64() / n),
+        blank: max_l / 255.0f64 < 0.002f64 || std_dev < 1e-5f64
+    }
+}
+
+// ---- Display-referred stats ----
+
+/// Display-referred RGB8 statistics options. Luma is Rec.709 rounded to a byte.
+pub struct StatsOptions {
+    pub crop: Crop
+    pub luma_above: Option<f64>
+    pub luma_below: Option<f64>
+    pub mask: Option<Mask>
+    /// Optional OpenEXR layer name or dotted channel prefix (e.g. `beauty`, `normal`).
+    pub layer: Option<str>
+}
+
+pub fn StatsOptions.default() -> StatsOptions {
+    StatsOptions {
+        crop: Crop.default(),
+        luma_above: .None,
+        luma_below: .None,
+        mask: .None,
+        layer: .None
+    }
+}
+
+@derive(Copy)
+pub struct Distribution {
+    pub min: u8
+    pub p10: u8
+    pub p50: u8
+    pub p90: u8
+    pub p99: u8
+    pub max: u8
+    pub mean: f64
+}
+
+@derive(Copy)
+pub struct Coverage {
+    pub pixels: u64
+    pub pct: f64
+    /// Absolute pixel coordinates, null (like bbox) if there are no hits.
+    pub centroid: Option<[f64; 2]>
+    pub bbox: Option<[u32; 4]>
+}
+
+pub struct Stats {
+    pub width: u32
+    pub height: u32
+    pub bounds: [u32; 4]
+    pub luma: Distribution
+    pub r: Distribution
+    pub g: Distribution
+    pub b: Distribution
+    pub luma_above: Option<Coverage>
+    pub luma_below: Option<Coverage>
+    pub mask: Option<Coverage>
+}
+
+pub struct Diff {
+    pub width: u32
+    pub height: u32
+    pub bounds: [u32; 4]
+    pub mae: f64
+    pub rmse: f64
+    /// Peak 255; infinity (exact match) is null in JSON.
+    pub psnr_db: Option<f64>
+    pub max_abs_diff: u8
+    pub changed_pixels: u64
+    pub changed_pct: f64
+    pub changed_bbox: Option<[u32; 4]>
+    pub identical: bool
+}
+
+@derive(Copy)
+struct StHits {
+    count: u64
+    sum_x: u64
+    sum_y: u64
+    bbox: Option<[u32; 4]>
+}
+
+priv fn st_hits_new() -> StHits {
+    StHits { count: 0u64, sum_x: 0u64, sum_y: 0u64, bbox: .None }
+}
+
+priv fn st_hits_add(mut h: StHits, x: u32, y: u32) {
+    h.count += 1u64
+    h.sum_x += x.to_u64()
+    h.sum_y += y.to_u64()
+    if h.bbox is .Some(b) {
+        let x0 = if x < b[0] { x } else { b[0] }
+        let y0 = if y < b[1] { y } else { b[1] }
+        let x1 = if x > b[2] { x } else { b[2] }
+        let y1 = if y > b[3] { y } else { b[3] }
+        h.bbox = .Some([x0, y0, x1, y1])
+    } else {
+        h.bbox = .Some([x, y, x, y])
+    }
+}
+
+priv fn st_hits_finish(h: StHits, n: u64) -> Coverage {
+    let k = h.count.to_f64()
+    let centroid: Option<[f64; 2]> = if h.bbox.is_some() {
+        .Some([h.sum_x.to_f64() / k, h.sum_y.to_f64() / k])
+    } else {
+        .None
+    }
+    Coverage {
+        pixels: h.count,
+        pct: 100.0f64 * k / n.to_f64(),
+        centroid: centroid,
+        bbox: h.bbox
+    }
+}
+
+priv fn st_area(bounds: [u32; 4]) -> u64 {
+    let w = bounds[2] - bounds[0] + 1u32
+    let h = bounds[3] - bounds[1] + 1u32
+    w.to_u64() * h.to_u64()
+}
+
+priv fn st_rank_target(n: u64, p: u64) -> u64 {
+    let prod = n * p
+    if prod == 0u64 {
+        return 1u64
+    }
+    let ceil = (prod - 1u64) / 100u64 + 1u64
+    if ceil < 1u64 { 1u64 } else { ceil }
+}
+
+priv fn st_rank(cumulative: [u64; 256], target: u64) -> u8 {
+    let out: u8 = 255u8
+    let done = false
+    let i: u64 = 0u64
+    while i < 256u64 && !done {
+        if cumulative[i] >= target {
+            out = i.to_u8()
+            done = true
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn st_distribution(hist: [u64; 256], n: u64) -> Distribution {
+    let cumulative = [0u64; 256]
+    let sum = 0u64
+    let seen = 0u64
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let count = hist[i]
+        sum += count * i
+        seen += count
+        cumulative[i] = seen
+        i += 1u64
+    }
+    let mean = sum.to_f64() / n.to_f64()
+    Distribution {
+        min: st_rank(cumulative, st_rank_target(n, 0u64)),
+        p10: st_rank(cumulative, st_rank_target(n, 10u64)),
+        p50: st_rank(cumulative, st_rank_target(n, 50u64)),
+        p90: st_rank(cumulative, st_rank_target(n, 90u64)),
+        p99: st_rank(cumulative, st_rank_target(n, 99u64)),
+        max: st_rank(cumulative, st_rank_target(n, 100u64)),
+        mean: mean
+    }
+}
+
+priv fn st_pixel_luma(r: u8, g: u8, b: u8) -> u8 {
+    let sum = 2126u32 * r.to_u32() +
+        7152u32 * g.to_u32() +
+        722u32 * b.to_u32() +
+        5000u32
+    (sum / 10000u32).to_u8()
+}
+
+priv fn st_measure(
+    data: [u8],
+    width: u32,
+    height: u32,
+    channels: u64,
+    options: StatsOptions
+) -> Stats fails { ba_imaging.Error } {
+    let bounds = Crop.resolve(options.crop, width, height)?
+    let n = st_area(bounds)
+    if options.luma_above is .Some(t) {
+        if !(t >= 0.0f64 && t <= 255.0f64) {
+            fail ba_imaging.err("luma threshold must be in 0..255")
+        }
+    }
+    if options.luma_below is .Some(t) {
+        if !(t >= 0.0f64 && t <= 255.0f64) {
+            fail ba_imaging.err("luma threshold must be in 0..255")
+        }
+    }
+    let above: u8 = if options.luma_above is .Some(t) { t.to_u8() } else { 255u8 }
+    let below: u8 = if options.luma_below is .Some(t) { std.f64.ceil(t).to_u8() } else { 0u8 }
+    let h_luma = [0u64; 256]
+    let h_r = [0u64; 256]
+    let h_g = [0u64; 256]
+    let h_b = [0u64; 256]
+    let light = st_hits_new()
+    let dark = st_hits_new()
+    let masked = st_hits_new()
+    let x0 = bounds[0]
+    let y0 = bounds[1]
+    let x1 = bounds[2]
+    let y1 = bounds[3]
+    let y = y0
+    while y <= y1 {
+        let row_base = y.to_u64() * width.to_u64()
+        let x = x0
+        while x <= x1 {
+            let idx = (row_base + x.to_u64()) * channels
+            let r = data[idx]
+            let g = data[idx + 1u64]
+            let b = data[idx + 2u64]
+            let l = st_pixel_luma(r, g, b)
+            h_luma[l.to_u64()] += 1u64
+            h_r[r.to_u64()] += 1u64
+            h_g[g.to_u64()] += 1u64
+            h_b[b.to_u64()] += 1u64
+            if l > above {
+                st_hits_add(mut light, x, y)
+            }
+            if l < below {
+                st_hits_add(mut dark, x, y)
+            }
+            if options.mask is .Some(m) {
+                if Mask.matches(m, [r, g, b]) {
+                    st_hits_add(mut masked, x, y)
+                }
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let luma_d = st_distribution(h_luma, n)
+    let r_d = st_distribution(h_r, n)
+    let g_d = st_distribution(h_g, n)
+    let b_d = st_distribution(h_b, n)
+    let above_cov: Option<Coverage> = if options.luma_above is .Some(_) {
+        .Some(st_hits_finish(light, n))
+    } else {
+        .None
+    }
+    let below_cov: Option<Coverage> = if options.luma_below is .Some(_) {
+        .Some(st_hits_finish(dark, n))
+    } else {
+        .None
+    }
+    let mask_cov: Option<Coverage> = if options.mask is .Some(_) {
+        .Some(st_hits_finish(masked, n))
+    } else {
+        .None
+    }
+    Stats {
+        width: width,
+        height: height,
+        bounds: bounds,
+        luma: luma_d,
+        r: r_d,
+        g: g_d,
+        b: b_d,
+        luma_above: above_cov,
+        luma_below: below_cov,
+        mask: mask_cov
+    }
+}
+
+priv fn st_clone_opt_str(v: Option<str>) -> Option<str> {
+    if v is .Some(s) {
+        .Some(s.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn st_measure_image(img: ba_imaging.RgbaImage, options: StatsOptions) -> Stats fails { ba_imaging.Error } {
+    st_measure(img.data.view_of(), img.width, img.height, 4u64, options)?
+}
+
+priv fn st_measure_file(path: str, options: StatsOptions) -> Stats needs { std.sys.Fs } fails { ba_imaging.Error } {
+    let img = decode(path, st_clone_opt_str(options.layer))?
+    st_measure_image(img, options)?
+}
+
+/// Measure an image file.
+pub fn stats_file(path: str, options: StatsOptions) -> Stats needs { std.sys.Fs } fails { ba_imaging.Error } {
+    st_measure_file(path, options)?
+}
+
+/// Like stats_file, with strip workers disabled for file-parallel batches.
+pub fn stats_file_serial(path: str, options: StatsOptions) -> Stats needs { std.sys.Fs } fails { ba_imaging.Error } {
+    st_measure_file(path, options)?
+}
+
+/// Measure in-memory image bytes with an explicit path label for errors.
+pub fn stats_bytes(path: str, bytes: [u8], options: StatsOptions) -> Stats fails { ba_imaging.Error } {
+    let img = decode_bytes_with_path(path, bytes, st_clone_opt_str(options.layer))?
+    st_measure_image(img, options)?
+}
+
+/// Four histograms and all requested spatial measurements in one pass.
+pub fn stats(img: ba_imaging.RgbImage, options: StatsOptions) -> Stats fails { ba_imaging.Error } {
+    st_measure(img.data.view_of(), img.width, img.height, 3u64, options)?
+}
+
+// ---- Diff ----
+
+/// An owned frame for consecutive comparisons: top-down RGBA8 pixels.
+pub struct DiffFrame {
+    pub image: ba_imaging.RgbaImage
+}
+
+pub fn DiffFrame.load(path: str) -> DiffFrame needs { std.sys.Fs } fails { ba_imaging.Error } {
+    DiffFrame.load_layer(path, .None)?
+}
+
+pub fn DiffFrame.load_layer(path: str, layer: Option<str>) -> DiffFrame needs { std.sys.Fs } fails { ba_imaging.Error } {
+    let img = decode(path, layer)?
+    DiffFrame { image: img }
+}
+
+pub fn DiffFrame.from_bytes(path: str, bytes: [u8]) -> DiffFrame fails { ba_imaging.Error } {
+    DiffFrame.from_bytes_layer(path, bytes, .None)?
+}
+
+pub fn DiffFrame.from_bytes_layer(path: str, bytes: [u8], layer: Option<str>) -> DiffFrame fails { ba_imaging.Error } {
+    let img = decode_bytes_with_path(path, bytes, layer)?
+    DiffFrame { image: img }
+}
+
+pub fn DiffFrame.compare(frame: DiffFrame, other: DiffFrame, crop: Crop, threshold: u8) -> Diff fails { ba_imaging.Error } {
+    st_delta(
+        frame.image.data.view_of(),
+        frame.image.width,
+        frame.image.height,
+        4u64,
+        other.image.data.view_of(),
+        other.image.width,
+        other.image.height,
+        4u64,
+        crop,
+        threshold
+    )?
+}
+
+priv fn st_abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn st_delta(
+    a: [u8],
+    aw: u32,
+    ah: u32,
+    a_ch: u64,
+    b: [u8],
+    bw: u32,
+    bh: u32,
+    b_ch: u64,
+    crop: Crop,
+    threshold: u8
+) -> Diff fails { ba_imaging.Error } {
+    if aw != bw || ah != bh {
+        fail ba_imaging.err("image dimensions differ: ${aw}x${ah} vs ${bw}x${bh}")
+    }
+    let width = aw
+    let height = ah
+    let bounds = Crop.resolve(crop, width, height)?
+    let n = st_area(bounds)
+    let hits = st_hits_new()
+    let sum = 0u64
+    let squared = 0u64
+    let max_abs_diff = 0u8
+    let x0 = bounds[0]
+    let y0 = bounds[1]
+    let x1 = bounds[2]
+    let y1 = bounds[3]
+    let y = y0
+    while y <= y1 {
+        let row_base = y.to_u64() * width.to_u64()
+        let x = x0
+        while x <= x1 {
+            let pixel_index = row_base + x.to_u64()
+            let ia = pixel_index * a_ch
+            let ib = pixel_index * b_ch
+            let d0 = st_abs_diff_u8(a[ia], b[ib])
+            let d1 = st_abs_diff_u8(a[ia + 1u64], b[ib + 1u64])
+            let d2 = st_abs_diff_u8(a[ia + 2u64], b[ib + 2u64])
+            let m01 = if d0 > d1 { d0 } else { d1 }
+            let m = if m01 > d2 { m01 } else { d2 }
+            sum += d0.to_u64() + d1.to_u64() + d2.to_u64()
+            squared += d0.to_u64() * d0.to_u64() +
+                d1.to_u64() * d1.to_u64() +
+                d2.to_u64() * d2.to_u64()
+            if m > max_abs_diff {
+                max_abs_diff = m
+            }
+            if m > threshold {
+                st_hits_add(mut hits, x, y)
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let changed = st_hits_finish(hits, n)
+    let samples = 3.0f64 * n.to_f64()
+    let rmse = std.f64.sqrt(squared.to_f64() / samples)
+    let psnr_db: Option<f64> = if rmse != 0.0f64 {
+        .Some(20.0f64 * std.f64.log10(255.0f64 / rmse))
+    } else {
+        .None
+    }
+    Diff {
+        width: width,
+        height: height,
+        bounds: bounds,
+        mae: sum.to_f64() / samples,
+        rmse: rmse,
+        psnr_db: psnr_db,
+        max_abs_diff: max_abs_diff,
+        changed_pixels: changed.pixels,
+        changed_pct: changed.pct,
+        changed_bbox: changed.bbox,
+        identical: max_abs_diff == 0u8
+    }
+}
+
+/// Errors use all RGB samples. Only the changed region uses the threshold:
+/// a pixel changes if any absolute channel delta strictly exceeds it.
+pub fn diff(a: ba_imaging.RgbImage, b: ba_imaging.RgbImage, crop: Crop, threshold: u8) -> Diff fails { ba_imaging.Error } {
+    st_delta(
+        a.data.view_of(),
+        a.width,
+        a.height,
+        3u64,
+        b.data.view_of(),
+        b.width,
+        b.height,
+        3u64,
+        crop,
+        threshold
+    )?
+}
+
+// ---- JSON serialization (exact serde field order and skip rules) ----
+
+priv fn st_json_f64(v: f64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: ba_imaging.serde_f64_str(v) } }
+}
+
+priv fn st_json_u64(v: u64) -> std.json.Value {
+    std.json.Value.from_u64(v)
+}
+
+priv fn st_json_u32(v: u32) -> std.json.Value {
+    std.json.Value.from_u64(v.to_u64())
+}
+
+priv fn st_json_u8(v: u8) -> std.json.Value {
+    std.json.Value.from_u64(v.to_u64())
+}
+
+priv fn st_json_bool(v: bool) -> std.json.Value {
+    std.json.Value.Bool { value: v }
+}
+
+priv fn st_json_u32_4(v: [u32; 4]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    std.buf.push(mut items, st_json_u32(v[0]))
+    std.buf.push(mut items, st_json_u32(v[1]))
+    std.buf.push(mut items, st_json_u32(v[2]))
+    std.buf.push(mut items, st_json_u32(v[3]))
+    std.json.Value.List { items: items }
+}
+
+priv fn st_json_f64_2(v: [f64; 2]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    std.buf.push(mut items, st_json_f64(v[0]))
+    std.buf.push(mut items, st_json_f64(v[1]))
+    std.json.Value.List { items: items }
+}
+
+priv fn st_json_opt_f64(v: Option<f64>) -> std.json.Value {
+    if v is .Some(x) {
+        st_json_f64(x)
+    } else {
+        std.json.Value.Null
+    }
+}
+
+priv fn st_json_opt_f64_2(v: Option<[f64; 2]>) -> std.json.Value {
+    if v is .Some(a) {
+        st_json_f64_2(a)
+    } else {
+        std.json.Value.Null
+    }
+}
+
+priv fn st_json_opt_u32_4(v: Option<[u32; 4]>) -> std.json.Value {
+    if v is .Some(a) {
+        st_json_u32_4(a)
+    } else {
+        std.json.Value.Null
+    }
+}
+
+pub fn Distribution.to_json(d: Distribution) -> std.json.Value {
+    let o = std.json.object()
+    o.push("min", st_json_u8(d.min))
+    o.push("p10", st_json_u8(d.p10))
+    o.push("p50", st_json_u8(d.p50))
+    o.push("p90", st_json_u8(d.p90))
+    o.push("p99", st_json_u8(d.p99))
+    o.push("max", st_json_u8(d.max))
+    o.push("mean", st_json_f64(d.mean))
+    o.finish()
+}
+
+pub fn Coverage.to_json(c: Coverage) -> std.json.Value {
+    let o = std.json.object()
+    o.push("pixels", st_json_u64(c.pixels))
+    o.push("pct", st_json_f64(c.pct))
+    o.push("centroid", st_json_opt_f64_2(c.centroid))
+    o.push("bbox", st_json_opt_u32_4(c.bbox))
+    o.finish()
+}
+
+pub fn Stats.to_json(s: Stats) -> std.json.Value {
+    let o = std.json.object()
+    o.push("width", st_json_u32(s.width))
+    o.push("height", st_json_u32(s.height))
+    o.push("box", st_json_u32_4(s.bounds))
+    o.push("luma", Distribution.to_json(s.luma))
+    o.push("r", Distribution.to_json(s.r))
+    o.push("g", Distribution.to_json(s.g))
+    o.push("b", Distribution.to_json(s.b))
+    if s.luma_above is .Some(c) {
+        o.push("luma_above", Coverage.to_json(c))
+    }
+    if s.luma_below is .Some(c) {
+        o.push("luma_below", Coverage.to_json(c))
+    }
+    if s.mask is .Some(c) {
+        o.push("mask", Coverage.to_json(c))
+    }
+    o.finish()
+}
+
+pub fn Diff.to_json(d: Diff) -> std.json.Value {
+    let o = std.json.object()
+    o.push("width", st_json_u32(d.width))
+    o.push("height", st_json_u32(d.height))
+    o.push("box", st_json_u32_4(d.bounds))
+    o.push("mae", st_json_f64(d.mae))
+    o.push("rmse", st_json_f64(d.rmse))
+    o.push("psnr_db", st_json_opt_f64(d.psnr_db))
+    o.push("max_abs_diff", st_json_u8(d.max_abs_diff))
+    o.push("changed_pixels", st_json_u64(d.changed_pixels))
+    o.push("changed_pct", st_json_f64(d.changed_pct))
+    o.push("changed_bbox", st_json_opt_u32_4(d.changed_bbox))
+    o.push("identical", st_json_bool(d.identical))
+    o.finish()
+}
+
+pub fn TileLuma.to_json(t: TileLuma) -> std.json.Value {
+    let o = std.json.object()
+    o.push("mean_luma", st_json_f64(t.mean_luma))
+    o.push("clipped", st_json_f64(t.clipped))
+    o.push("near_black", st_json_f64(t.near_black))
+    o.push("blank", st_json_bool(t.blank))
+    o.finish()
+}
+
+pub fn TileLuma.from_json(v: std.json.Value) -> TileLuma fails { ba_imaging.Error } {
+    TileLuma {
+        mean_luma: ba_imaging.bi_json_req_f64(v, "mean_luma")?,
+        clipped: ba_imaging.bi_json_req_f64(v, "clipped")?,
+        near_black: ba_imaging.bi_json_req_f64(v, "near_black")?,
+        blank: ba_imaging.bi_json_req_bool(v, "blank")?
+    }
+}
+
+pub fn TileLuma.from_json_str(s: str) -> TileLuma fails { ba_imaging.Error } {
+    let v = ba_imaging.bi_json_parse(s)?
+    TileLuma.from_json(v)?
+}

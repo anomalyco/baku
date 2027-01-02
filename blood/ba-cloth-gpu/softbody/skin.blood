@@ -1,0 +1,849 @@
+namespace ba_cloth_gpu.softbody.skin
+
+// Project an embedded skin after transferring reduced displacements.
+// A free boundary may move, but zero mobility is an exact Dirichlet condition.
+// The reference and moving surfaces have identical winding and topology.
+
+@derive(Copy, Show)
+pub struct Constraint {
+    /// Desired relative motion (m), pressure mobility in [0,1].
+    pub delta: [f32; 4]
+    /// Local half-space n.x >= w. A zero normal disables contact.
+    pub plane: [f32; 4]
+    /// Independently conserved region; zero means fixed.
+    pub r#region: u32
+}
+
+@derive(Copy, Show)
+pub struct Capsule {
+    pub a: [f32; 3]
+    pub radius: f32
+    pub b: [f32; 3]
+    /// Apply to this region; zero applies to every movable vertex.
+    pub r#region: u32
+}
+
+@derive(Copy)
+priv struct PreparedCapsule {
+    priv a: [f32; 3]
+    priv ab: [f32; 3]
+    priv min: [f32; 3]
+    priv max: [f32; 3]
+    priv ab_len2: f32
+    priv radius: f32
+    priv r2: f32
+}
+
+@derive(Copy)
+priv struct ActiveFace {
+    priv x: [f32; 3]
+    priv y: [f32; 3]
+    priv xy: [f32; 3]
+    priv i: u32
+    priv j: u32
+    priv k: u32
+    /// Shared region id when all three corners belong to the same region,
+    /// otherwise max u32 (look up per-corner regions in `regions`).
+    priv r#region: u32
+}
+
+@derive(Copy)
+priv struct FreeVert {
+    priv plane_n: [f32; 3]
+    priv plane_w: f32
+    priv plane_len2: f32
+    priv mobility: f32
+    priv idx: u32
+    priv r#region: u32
+}
+
+priv const sbs_MAX_PROJECTION_ITERS: u64 = 256u64
+
+priv struct Scratch {
+    priv rest: Vec<[f32; 3]>
+    priv moved: Vec<[f32; 3]>
+    priv disp: Vec<[f32; 3]>
+    priv grad: Vec<[f32; 3]>
+    priv regions: Vec<u32>
+    priv active: Vec<ActiveFace>
+    priv free: Vec<FreeVert>
+    priv best: Vec<[f32; 3]>
+    priv groups: Vec<(f64, f64)>
+    priv caps: Vec<PreparedCapsule>
+    priv cap_offsets: Vec<u32>
+    priv cap_indices: Vec<u32>
+}
+
+priv fn sbs_scratch_new() -> Scratch {
+    Scratch {
+        rest: Vec.new<[f32; 3]>()
+        moved: Vec.new<[f32; 3]>()
+        disp: Vec.new<[f32; 3]>()
+        grad: Vec.new<[f32; 3]>()
+        regions: Vec.new<u32>()
+        active: Vec.new<ActiveFace>()
+        free: Vec.new<FreeVert>()
+        best: Vec.new<[f32; 3]>()
+        groups: Vec.new<(f64, f64)>()
+        caps: Vec.new<PreparedCapsule>()
+        cap_offsets: Vec.new<u32>()
+        cap_indices: Vec.new<u32>()
+    }
+}
+
+priv fn sbs_copy3(a: [f32; 3]) -> [f32; 3] {
+    [a[0u64], a[1u64], a[2u64]]
+}
+
+priv fn sbs_v3_is_zero(a: [f32; 3]) -> bool {
+    a[0u64] == 0.0f32 && a[1u64] == 0.0f32 && a[2u64] == 0.0f32
+}
+
+priv fn sbs_any_lt(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0u64] < b[0u64] || a[1u64] < b[1u64] || a[2u64] < b[2u64]
+}
+
+priv fn sbs_any_gt(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0u64] > b[0u64] || a[1u64] > b[0u64] || a[2u64] > b[2u64]
+}
+
+priv fn sbs_v3_min(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    let x = if a[0u64] < b[0u64] { a[0u64] } else { b[0u64] }
+    let y = if a[1u64] < b[1u64] { a[1u64] } else { b[1u64] }
+    let z = if a[2u64] < b[2u64] { a[2u64] } else { b[2u64] }
+    [x, y, z]
+}
+
+priv fn sbs_v3_max(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    let x = if a[0u64] > b[0u64] { a[0u64] } else { b[0u64] }
+    let y = if a[1u64] > b[1u64] { a[1u64] } else { b[1u64] }
+    let z = if a[2u64] > b[2u64] { a[2u64] } else { b[2u64] }
+    [x, y, z]
+}
+
+priv fn sbs_prepare_plane(plane_n: [f32; 3], plane_w: f32) -> ([f32; 3], f32, f32) {
+    let len2 = ba_cloth_gpu.v3_len2(plane_n)
+    if len2 > 0.0f32 && std.f32.is_finite(len2) {
+        return (sbs_copy3(plane_n), plane_w, len2)
+    }
+    if !ba_cloth_gpu.v3_is_finite(plane_n) || sbs_v3_is_zero(plane_n) {
+        return (sbs_copy3(plane_n), plane_w, len2)
+    }
+    let nx = plane_n[0u64].to_f64()
+    let ny = plane_n[1u64].to_f64()
+    let nz = plane_n[2u64].to_f64()
+    let l2 = nx * nx + ny * ny + nz * nz
+    if !(l2 > 0.0f64 && std.f64.is_finite(l2)) {
+        return (sbs_copy3(plane_n), plane_w, len2)
+    }
+    let l = std.f64.sqrt(l2)
+    let u = [(nx / l).to_f32(), (ny / l).to_f32(), (nz / l).to_f32()]
+    let w = (plane_w.to_f64() / l).to_f32()
+    if ba_cloth_gpu.v3_is_finite(u) && !sbs_v3_is_zero(u) && std.f32.is_finite(w) {
+        (u, w, ba_cloth_gpu.v3_len2(u))
+    } else {
+        (sbs_copy3(plane_n), plane_w, len2)
+    }
+}
+
+priv fn sbs_contact(
+    mut p: [f32; 3],
+    plane_n: [f32; 3],
+    plane_w: f32,
+    plane_len2: f32,
+    cap_ids: [u32],
+    caps: [PreparedCapsule],
+) -> [f32; 3] fails { ba_cloth_gpu.Error } {
+    if !ba_cloth_gpu.v3_is_finite(p) {
+        fail ba_cloth_gpu.err("nonfinite embedded skin")
+    }
+    if plane_len2 > 0.0f32 && std.f32.is_finite(plane_len2) {
+        let pen = plane_w - ba_cloth_gpu.v3_dot(plane_n, p)
+        if pen > 0.0f32 {
+            let corr = pen / plane_len2
+            let q = ba_cloth_gpu.v3_add(p, ba_cloth_gpu.v3_scale(plane_n, corr))
+            if std.f32.is_finite(corr) && ba_cloth_gpu.v3_is_finite(q) {
+                p = q
+            } else {
+                // Scale-invariant fallback on a very small or very large plane
+                // normal so contact still resolves without non-finite points.
+                let nx = plane_n[0u64].to_f64()
+                let ny = plane_n[1u64].to_f64()
+                let nz = plane_n[2u64].to_f64()
+                let px = p[0u64].to_f64()
+                let py = p[1u64].to_f64()
+                let pz = p[2u64].to_f64()
+                let len2 = nx * nx + ny * ny + nz * nz
+                let gap = plane_w.to_f64() - (nx * px + ny * py + nz * pz)
+                if !(len2 > 0.0f64 && std.f64.is_finite(len2) && gap > 0.0f64 && std.f64.is_finite(gap)) {
+                    fail ba_cloth_gpu.err("nonfinite skin contact")
+                }
+                let scale = gap / len2
+                let q2 = [
+                    (px + nx * scale).to_f32(),
+                    (py + ny * scale).to_f32(),
+                    (pz + nz * scale).to_f32(),
+                ]
+                if !ba_cloth_gpu.v3_is_finite(q2) {
+                    fail ba_cloth_gpu.err("nonfinite skin contact")
+                }
+                p = q2
+            }
+        }
+    }
+    let k = 0u64
+    while k < cap_ids.len() {
+        let ci = cap_ids[k].to_u64()
+        let cap_min = [
+            caps[ci].min[0u64],
+            caps[ci].min[1u64],
+            caps[ci].min[2u64],
+        ]
+        let cap_max = [
+            caps[ci].max[0u64],
+            caps[ci].max[1u64],
+            caps[ci].max[2u64],
+        ]
+        if !(sbs_any_lt(p, cap_min) || sbs_any_gt(p, cap_max)) {
+            let cap_a = [
+                caps[ci].a[0u64],
+                caps[ci].a[1u64],
+                caps[ci].a[2u64],
+            ]
+            let cap_ab = [
+                caps[ci].ab[0u64],
+                caps[ci].ab[1u64],
+                caps[ci].ab[2u64],
+            ]
+            let cap_ab_len2 = caps[ci].ab_len2
+            let cap_radius = caps[ci].radius
+            let cap_r2 = caps[ci].r2
+            let t = if cap_ab_len2 > 0.0f32 {
+                let t0 = ba_cloth_gpu.v3_dot(ba_cloth_gpu.v3_sub(p, cap_a), cap_ab) / cap_ab_len2
+                if std.f32.is_finite(t0) {
+                    std.f32.clamp(t0, 0.0f32, 1.0f32)
+                } else {
+                    0.0f32
+                }
+            } else {
+                0.0f32
+            }
+            let origin = ba_cloth_gpu.v3_add(cap_a, ba_cloth_gpu.v3_scale(cap_ab, t))
+            if !ba_cloth_gpu.v3_is_finite(origin) {
+                fail ba_cloth_gpu.err("nonfinite skin contact")
+            }
+            let d = ba_cloth_gpu.v3_sub(p, origin)
+            if !ba_cloth_gpu.v3_is_finite(d) {
+                fail ba_cloth_gpu.err("nonfinite skin contact")
+            }
+            if ba_cloth_gpu.v3_len2(d) < cap_r2 {
+                let dl = ba_cloth_gpu.v3_len(d)
+                let drcp = 1.0f32 / dl
+                let dir = if std.f32.is_finite(drcp) && drcp > 0.0f32 {
+                    ba_cloth_gpu.v3_scale(d, drcp)
+                } else {
+                    let abl = ba_cloth_gpu.v3_len(cap_ab)
+                    let abrcp = 1.0f32 / abl
+                    if std.f32.is_finite(abrcp) && abrcp > 0.0f32 {
+                        let u = ba_cloth_gpu.v3_scale(cap_ab, abrcp)
+                        let sign = std.f32.signum(u[2u64])
+                        let a = -1.0f32 / (sign + u[2u64])
+                        let b = u[0u64] * u[1u64] * a
+                        [b, sign + u[1u64] * u[1u64] * a, -u[1u64]]
+                    } else {
+                        [1.0f32, 0.0f32, 0.0f32]
+                    }
+                }
+                if !ba_cloth_gpu.v3_is_finite(dir) {
+                    fail ba_cloth_gpu.err("nonfinite skin contact")
+                }
+                let q = ba_cloth_gpu.v3_add(origin, ba_cloth_gpu.v3_scale(dir, cap_radius))
+                if !ba_cloth_gpu.v3_is_finite(q) {
+                    fail ba_cloth_gpu.err("nonfinite skin contact")
+                }
+                p = q
+            }
+        }
+        k = k + 1u64
+    }
+    sbs_copy3(p)
+}
+
+priv fn sbs_run(
+    mut s: Scratch,
+    points: [[f32; 3]],
+    faces: [[u32; 3]],
+    constraints: [Constraint],
+    capsules: [Capsule],
+) -> () fails { ba_cloth_gpu.Error } {
+    let count = points.len()
+    if count != constraints.len() || count >= std.u32.MAX.to_u64() || capsules.len() > std.u32.MAX.to_u64() {
+        fail ba_cloth_gpu.err("invalid embedded skin")
+    }
+    s.caps.clear()
+    s.caps.reserve(capsules.len())
+    let ci0 = 0u64
+    while ci0 < capsules.len() {
+        let ca = [
+            capsules[ci0].a[0u64],
+            capsules[ci0].a[1u64],
+            capsules[ci0].a[2u64],
+        ]
+        let cb = [
+            capsules[ci0].b[0u64],
+            capsules[ci0].b[1u64],
+            capsules[ci0].b[2u64],
+        ]
+        let crad = capsules[ci0].radius
+        if !ba_cloth_gpu.v3_is_finite(ca) || !ba_cloth_gpu.v3_is_finite(cb) || !std.f32.is_finite(crad) || crad < 0.0f32 {
+            fail ba_cloth_gpu.err("invalid embedded skin")
+        }
+        let a = ca
+        let b = cb
+        let ab = ba_cloth_gpu.v3_sub(b, a)
+        let ab_len2 = ba_cloth_gpu.v3_len2(ab)
+        let r2 = crad * crad
+        // Conservative AABB pad so rounding never rejects a point with |d|^2 < r^2.
+        let pad = ba_cloth_gpu.v3_splat(crad * (1.0f32 + 8.0f32 * std.f32.EPSILON) + 1.0e-6f32)
+        let min = ba_cloth_gpu.v3_sub(sbs_v3_min(a, b), pad)
+        let max = ba_cloth_gpu.v3_add(sbs_v3_max(a, b), pad)
+        if !(ba_cloth_gpu.v3_is_finite(ab)
+            && std.f32.is_finite(ab_len2)
+            && std.f32.is_finite(r2)
+            && ba_cloth_gpu.v3_is_finite(pad)
+            && ba_cloth_gpu.v3_is_finite(min)
+            && ba_cloth_gpu.v3_is_finite(max))
+        {
+            fail ba_cloth_gpu.err("invalid embedded skin")
+        }
+        s.caps.push(PreparedCapsule {
+            a: a,
+            ab: ab,
+            min: min,
+            max: max,
+            ab_len2: ab_len2,
+            radius: crad,
+            r2: r2,
+        })
+        ci0 = ci0 + 1u64
+    }
+
+    s.rest.clear()
+    s.rest.reserve(count)
+    s.moved.clear()
+    s.moved.reserve(count)
+    s.disp.clear()
+    let zi = 0u64
+    while zi < count {
+        s.disp.push([0.0f32, 0.0f32, 0.0f32])
+        zi = zi + 1u64
+    }
+    s.grad.clear()
+    let zg = 0u64
+    while zg < count {
+        s.grad.push([0.0f32, 0.0f32, 0.0f32])
+        zg = zg + 1u64
+    }
+    s.regions.clear()
+    s.regions.reserve(count)
+    s.free.clear()
+
+    let max_region = 0u64
+    let i = 0u64
+    while i < count {
+        let pt = [points[i][0u64], points[i][1u64], points[i][2u64]]
+        let delta = [
+            constraints[i].delta[0u64],
+            constraints[i].delta[1u64],
+            constraints[i].delta[2u64],
+            constraints[i].delta[3u64],
+        ]
+        let plane = [
+            constraints[i].plane[0u64],
+            constraints[i].plane[1u64],
+            constraints[i].plane[2u64],
+            constraints[i].plane[3u64],
+        ]
+        let r#region = constraints[i].r#region
+        if !(std.f32.is_finite(pt[0u64])
+            && std.f32.is_finite(pt[1u64])
+            && std.f32.is_finite(pt[2u64])
+            && std.f32.is_finite(delta[0u64])
+            && std.f32.is_finite(delta[1u64])
+            && std.f32.is_finite(delta[2u64])
+            && delta[3u64] >= 0.0f32
+            && delta[3u64] <= 1.0f32
+            && std.f32.is_finite(plane[0u64])
+            && std.f32.is_finite(plane[1u64])
+            && std.f32.is_finite(plane[2u64])
+            && std.f32.is_finite(plane[3u64])
+            && r#region.to_u64() <= count)
+        {
+            fail ba_cloth_gpu.err("invalid embedded skin")
+        }
+        let r = [pt[0u64], pt[1u64], pt[2u64]]
+        s.rest.push([pt[0u64], pt[1u64], pt[2u64]])
+        s.moved.push(r)
+        s.regions.push(r#region)
+        let reg = r#region.to_u64()
+        if reg > max_region {
+            max_region = reg
+        }
+        if r#region != 0u32 && delta[3u64] > 0.0f32 {
+            let prepared = sbs_prepare_plane([plane[0u64], plane[1u64], plane[2u64]], plane[3u64])
+            let plane_n = prepared.0
+            let plane_w = prepared.1
+            let plane_len2 = prepared.2
+            s.free.push(FreeVert {
+                plane_n: plane_n,
+                plane_w: plane_w,
+                plane_len2: plane_len2,
+                mobility: delta[3u64],
+                idx: i.to_u32(),
+                r#region: r#region,
+            })
+        }
+        i = i + 1u64
+    }
+
+    let num_groups = max_region + 1u64
+    // Build per-region capsule index lists (CSR), preserving the caller's exact
+    // capsule order for every region (including wildcard region == 0 capsules).
+    s.cap_offsets.clear()
+    let co0 = 0u64
+    while co0 < num_groups + 1u64 {
+        s.cap_offsets.push(0u32)
+        co0 = co0 + 1u64
+    }
+    s.cap_indices.clear()
+    if capsules.len() > 0u64 {
+        let wild = 0u32
+        let wci = 0u64
+        while wci < capsules.len() {
+            let creg = capsules[wci].r#region
+            if creg == 0u32 {
+                wild = wild + 1u32
+            } else if creg.to_u64() < num_groups {
+                let at = creg.to_u64() + 1u64
+                s.cap_offsets[at] = s.cap_offsets[at] + 1u32
+            }
+            wci = wci + 1u64
+        }
+        let cr = 1u64
+        while cr < num_groups {
+            let at = cr + 1u64
+            s.cap_offsets[at] = s.cap_offsets[at] + s.cap_offsets[cr] + wild
+            cr = cr + 1u64
+        }
+        let total = s.cap_offsets[num_groups].to_u64()
+        let ti = 0u64
+        while ti < total {
+            s.cap_indices.push(0u32)
+            ti = ti + 1u64
+        }
+        // Advance cap_offsets[r] as the write cursor, then shift back below.
+        let ci1 = 0u64
+        while ci1 < capsules.len() {
+            let ci = ci1.to_u32()
+            let creg = capsules[ci1].r#region
+            if creg == 0u32 {
+                let rr2 = 1u64
+                while rr2 < num_groups {
+                    let at = s.cap_offsets[rr2].to_u64()
+                    s.cap_indices[at] = ci
+                    s.cap_offsets[rr2] = s.cap_offsets[rr2] + 1u32
+                    rr2 = rr2 + 1u64
+                }
+            } else {
+                let rr2 = creg.to_u64()
+                if rr2 < num_groups {
+                    let at = s.cap_offsets[rr2].to_u64()
+                    s.cap_indices[at] = ci
+                    s.cap_offsets[rr2] = s.cap_offsets[rr2] + 1u32
+                }
+            }
+            ci1 = ci1 + 1u64
+        }
+        let rr = num_groups
+        while rr > 1u64 {
+            rr = rr - 1u64
+            s.cap_offsets[rr] = s.cap_offsets[rr - 1u64]
+        }
+        s.cap_offsets[0u64] = 0u32
+    }
+
+    s.active.clear()
+    s.active.reserve(faces.len())
+    let fli = 0u64
+    while fli < faces.len() {
+        let face = [faces[fli][0u64], faces[fli][1u64], faces[fli][2u64]]
+        let iu = face[0u64].to_u64()
+        let ju = face[1u64].to_u64()
+        let ku = face[2u64].to_u64()
+        if iu >= count || ju >= count || ku >= count {
+            fail ba_cloth_gpu.err("skin face index")
+        }
+        let mi = constraints[iu].r#region != 0u32 && constraints[iu].delta[3u64] > 0.0f32
+        let mj = constraints[ju].r#region != 0u32 && constraints[ju].delta[3u64] > 0.0f32
+        let mk = constraints[ku].r#region != 0u32 && constraints[ku].delta[3u64] > 0.0f32
+        if mi || mj || mk {
+            let a0 = [s.rest[iu][0u64], s.rest[iu][1u64], s.rest[iu][2u64]]
+            let x = ba_cloth_gpu.v3_sub(
+                [s.rest[ju][0u64], s.rest[ju][1u64], s.rest[ju][2u64]],
+                a0,
+            )
+            let y = ba_cloth_gpu.v3_sub(
+                [s.rest[ku][0u64], s.rest[ku][1u64], s.rest[ku][2u64]],
+                a0,
+            )
+            let xy = ba_cloth_gpu.v3_cross(x, y)
+            if !(ba_cloth_gpu.v3_is_finite(x)
+                && ba_cloth_gpu.v3_is_finite(y)
+                && ba_cloth_gpu.v3_is_finite(xy))
+            {
+                fail ba_cloth_gpu.err("invalid embedded skin")
+            }
+            let ri = s.regions[iu]
+            let r#region = if ri == s.regions[ju] && ri == s.regions[ku] {
+                ri
+            } else {
+                std.u32.MAX
+            }
+            s.active.push(ActiveFace {
+                x: x,
+                y: y,
+                xy: xy,
+                i: face[0u64],
+                j: face[1u64],
+                k: face[2u64],
+                r#region: r#region,
+            })
+        }
+        fli = fli + 1u64
+    }
+
+    let fvi = 0u64
+    while fvi < s.free.len() {
+        let fidx = s.free[fvi].idx.to_u64()
+        let freg = s.free[fvi].r#region.to_u64()
+        let fplane_n = [
+            s.free[fvi].plane_n[0u64],
+            s.free[fvi].plane_n[1u64],
+            s.free[fvi].plane_n[2u64],
+        ]
+        let fplane_w = s.free[fvi].plane_w
+        let fplane_len2 = s.free[fvi].plane_len2
+        let start = s.cap_offsets[freg].to_u64()
+        let end = s.cap_offsets[freg + 1u64].to_u64()
+        let p0 = ba_cloth_gpu.v3_add(
+            [s.rest[fidx][0u64], s.rest[fidx][1u64], s.rest[fidx][2u64]],
+            [
+                constraints[fidx].delta[0u64],
+                constraints[fidx].delta[1u64],
+                constraints[fidx].delta[2u64],
+            ],
+        )
+        if !ba_cloth_gpu.v3_is_finite(p0) {
+            fail ba_cloth_gpu.err("nonfinite embedded skin")
+        }
+        let m = sbs_contact(mut p0, fplane_n, fplane_w, fplane_len2, s.cap_indices.view_of()[start..end], s.caps.view_of())?
+        s.moved[fidx] = m
+        s.disp[fidx] = ba_cloth_gpu.v3_sub(
+            m,
+            [s.rest[fidx][0u64], s.rest[fidx][1u64], s.rest[fidx][2u64]],
+        )
+        fvi = fvi + 1u64
+    }
+
+    s.groups.clear()
+    let g0i = 0u64
+    while g0i < num_groups {
+        s.groups.push((0.0f64, 0.0f64))
+        g0i = g0i + 1u64
+    }
+    s.best.clear()
+    s.best.reserve(s.free.len())
+
+    // Project volume in the space of admissible pressure displacements.
+    // Stop at the spatial resolution of the skin or when blocked contact
+    // prevents any further reduction. Keep the best feasible iterate.
+    let previous = std.f64.INFINITY
+    let iterations = 0u64
+    while true {
+        let gr = 0u64
+        while gr < num_groups {
+            s.groups[gr] = (0.0f64, 0.0f64)
+            gr = gr + 1u64
+        }
+        // Exact signed swept volume per triangle from Simpson integration of
+        // its quadratic area vector. Assign each corner its own share of flux;
+        // unlike origin-based wedge volumes this works on an open, fixed rim.
+        let afi = 0u64
+        while afi < s.active.len() {
+            let fi3 = s.active[afi].i.to_u64()
+            let fj3 = s.active[afi].j.to_u64()
+            let fk3 = s.active[afi].k.to_u64()
+            let freq = s.active[afi].r#region
+            let fx = [
+                s.active[afi].x[0u64],
+                s.active[afi].x[1u64],
+                s.active[afi].x[2u64],
+            ]
+            let fy = [
+                s.active[afi].y[0u64],
+                s.active[afi].y[1u64],
+                s.active[afi].y[2u64],
+            ]
+            let fxy = [
+                s.active[afi].xy[0u64],
+                s.active[afi].xy[1u64],
+                s.active[afi].xy[2u64],
+            ]
+            let b0 = [s.moved[fi3][0u64], s.moved[fi3][1u64], s.moved[fi3][2u64]]
+            let u = ba_cloth_gpu.v3_sub(
+                [s.moved[fj3][0u64], s.moved[fj3][1u64], s.moved[fj3][2u64]],
+                b0,
+            )
+            let v = ba_cloth_gpu.v3_sub(
+                [s.moved[fk3][0u64], s.moved[fk3][1u64], s.moved[fk3][2u64]],
+                b0,
+            )
+            let uv = ba_cloth_gpu.v3_cross(u, v)
+            let area = ba_cloth_gpu.v3_scale(
+                ba_cloth_gpu.v3_add(
+                    ba_cloth_gpu.v3_add(
+                        fxy,
+                        ba_cloth_gpu.v3_cross(
+                            ba_cloth_gpu.v3_add(fx, u),
+                            ba_cloth_gpu.v3_add(fy, v),
+                        ),
+                    ),
+                    uv,
+                ),
+                1.0f32 / 36.0f32,
+            )
+            let normal = ba_cloth_gpu.v3_scale(uv, 1.0f32 / 6.0f32)
+            if !(ba_cloth_gpu.v3_is_finite(u)
+                && ba_cloth_gpu.v3_is_finite(v)
+                && ba_cloth_gpu.v3_is_finite(uv)
+                && ba_cloth_gpu.v3_is_finite(area)
+                && ba_cloth_gpu.v3_is_finite(normal))
+            {
+                fail ba_cloth_gpu.err("nonfinite surface flux")
+            }
+            if freq != std.u32.MAX {
+                let sum = ba_cloth_gpu.v3_add(
+                    ba_cloth_gpu.v3_add(
+                        [s.disp[fi3][0u64], s.disp[fi3][1u64], s.disp[fi3][2u64]],
+                        [s.disp[fj3][0u64], s.disp[fj3][1u64], s.disp[fj3][2u64]],
+                    ),
+                    [s.disp[fk3][0u64], s.disp[fk3][1u64], s.disp[fk3][2u64]],
+                )
+                let gi3 = freq.to_u64()
+                let old0 = s.groups[gi3].0
+                let old1 = s.groups[gi3].1
+                s.groups[gi3] = (old0 + ba_cloth_gpu.v3_dot(area, sum).to_f64(), old1)
+            } else {
+                let ri3 = s.regions[fi3].to_u64()
+                let oi0 = s.groups[ri3].0
+                let oi1 = s.groups[ri3].1
+                s.groups[ri3] = (
+                    oi0 + ba_cloth_gpu.v3_dot(
+                        area,
+                        [s.disp[fi3][0u64], s.disp[fi3][1u64], s.disp[fi3][2u64]],
+                    ).to_f64(),
+                    oi1,
+                )
+                let rj3 = s.regions[fj3].to_u64()
+                let oj0 = s.groups[rj3].0
+                let oj1 = s.groups[rj3].1
+                s.groups[rj3] = (
+                    oj0 + ba_cloth_gpu.v3_dot(
+                        area,
+                        [s.disp[fj3][0u64], s.disp[fj3][1u64], s.disp[fj3][2u64]],
+                    ).to_f64(),
+                    oj1,
+                )
+                let rk3 = s.regions[fk3].to_u64()
+                let ok0 = s.groups[rk3].0
+                let ok1 = s.groups[rk3].1
+                s.groups[rk3] = (
+                    ok0 + ba_cloth_gpu.v3_dot(
+                        area,
+                        [s.disp[fk3][0u64], s.disp[fk3][1u64], s.disp[fk3][2u64]],
+                    ).to_f64(),
+                    ok1,
+                )
+            }
+            s.grad[fi3] = ba_cloth_gpu.v3_add(
+                [s.grad[fi3][0u64], s.grad[fi3][1u64], s.grad[fi3][2u64]],
+                normal,
+            )
+            s.grad[fj3] = ba_cloth_gpu.v3_add(
+                [s.grad[fj3][0u64], s.grad[fj3][1u64], s.grad[fj3][2u64]],
+                normal,
+            )
+            s.grad[fk3] = ba_cloth_gpu.v3_add(
+                [s.grad[fk3][0u64], s.grad[fk3][1u64], s.grad[fk3][2u64]],
+                normal,
+            )
+            afi = afi + 1u64
+        }
+        let residual = 0.0f64
+        let rgi = 0u64
+        while rgi < num_groups {
+            residual = residual + std.f64.abs(s.groups[rgi].0)
+            rgi = rgi + 1u64
+        }
+        if !std.f64.is_finite(residual) {
+            fail ba_cloth_gpu.err("nonfinite surface flux")
+        }
+        if residual >= previous {
+            let bi = 0u64
+            while bi < s.free.len() {
+                let idx = s.free[bi].idx.to_u64()
+                s.moved[idx] = [s.best[bi][0u64], s.best[bi][1u64], s.best[bi][2u64]]
+                bi = bi + 1u64
+            }
+            break
+        }
+        if residual == 0.0f64 {
+            break
+        }
+        if iterations >= sbs_MAX_PROJECTION_ITERS {
+            break
+        }
+        previous = residual
+        iterations = iterations + 1u64
+        let largest = 0.0f64
+        let fv2 = 0u64
+        while fv2 < s.free.len() {
+            let idx = s.free[fv2].idx.to_u64()
+            let reg = s.free[fv2].r#region.to_u64()
+            let plane_n = [
+                s.free[fv2].plane_n[0u64],
+                s.free[fv2].plane_n[1u64],
+                s.free[fv2].plane_n[2u64],
+            ]
+            let plane_w = s.free[fv2].plane_w
+            let plane_len2 = s.free[fv2].plane_len2
+            let mobility = s.free[fv2].mobility
+            let gi = [s.grad[idx][0u64], s.grad[idx][1u64], s.grad[idx][2u64]]
+            let gi_len2 = ba_cloth_gpu.v3_len2(gi)
+            if !ba_cloth_gpu.v3_is_finite(gi) || !std.f32.is_finite(gi_len2) {
+                fail ba_cloth_gpu.err("nonfinite surface flux")
+            }
+            let length = std.f32.sqrt(gi_len2)
+            if !std.f32.is_finite(length) {
+                fail ba_cloth_gpu.err("nonfinite surface flux")
+            }
+            let area = length
+            // Active half-space: only the tangential pressure response
+            // contributes to the volume derivative on a platen.
+            if length > 0.0f32 && plane_len2 > 0.0f32 {
+                let dot = ba_cloth_gpu.v3_dot(gi, plane_n)
+                let sgn = std.f64.signum(s.groups[reg].0).to_f32()
+                let mpt = [s.moved[idx][0u64], s.moved[idx][1u64], s.moved[idx][2u64]]
+                if dot * sgn > 0.0f32
+                    && ba_cloth_gpu.v3_dot(plane_n, mpt) <= plane_w + std.f32.EPSILON
+                {
+                    let tangent = dot * dot / (plane_len2 * length)
+                    if std.f32.is_finite(tangent) {
+                        area = std.f32.max(length - tangent, 0.0f32)
+                    } else {
+                        area = 0.0f32
+                    }
+                }
+            }
+            let old0 = s.groups[reg].0
+            let old1 = s.groups[reg].1
+            s.groups[reg] = (old0, old1 + (mobility * area).to_f64())
+            fv2 = fv2 + 1u64
+        }
+        let ngi = 0u64
+        while ngi < num_groups {
+            let raw0 = s.groups[ngi].0
+            let raw1 = s.groups[ngi].1
+            let new0 = if raw1 > 0.0f64 { raw0 / raw1 } else { 0.0f64 }
+            s.groups[ngi] = (new0, raw1)
+            if !std.f32.is_finite(new0.to_f32()) {
+                fail ba_cloth_gpu.err("nonfinite surface flux")
+            }
+            largest = std.f64.max(largest, std.f64.abs(new0))
+            ngi = ngi + 1u64
+        }
+        // Require both ten-micrometre pressure resolution and less than
+        // one cubic centimetre of residual across the active regions.
+        if largest == 0.0f64 || (largest <= 1.0e-5f64 && residual < 1.0e-6f64) {
+            break
+        }
+        s.best.clear()
+        let fv3 = 0u64
+        while fv3 < s.free.len() {
+            let idx = s.free[fv3].idx.to_u64()
+            let cur = [s.moved[idx][0u64], s.moved[idx][1u64], s.moved[idx][2u64]]
+            s.best.push(cur)
+            let reg = s.free[fv3].r#region.to_u64()
+            let plane_n = [
+                s.free[fv3].plane_n[0u64],
+                s.free[fv3].plane_n[1u64],
+                s.free[fv3].plane_n[2u64],
+            ]
+            let plane_w = s.free[fv3].plane_w
+            let plane_len2 = s.free[fv3].plane_len2
+            let mobility = s.free[fv3].mobility
+            let offset = mobility * s.groups[reg].0.to_f32()
+            let gi = [s.grad[idx][0u64], s.grad[idx][1u64], s.grad[idx][2u64]]
+            let gl = ba_cloth_gpu.v3_len(gi)
+            let grcp = 1.0f32 / gl
+            let nrm = if std.f32.is_finite(grcp) && grcp > 0.0f32 {
+                ba_cloth_gpu.v3_scale(gi, grcp)
+            } else {
+                [0.0f32, 0.0f32, 0.0f32]
+            }
+            let p = ba_cloth_gpu.v3_sub(cur, ba_cloth_gpu.v3_scale(nrm, offset))
+            if !std.f32.is_finite(offset) || !ba_cloth_gpu.v3_is_finite(p) {
+                fail ba_cloth_gpu.err("nonfinite surface flux")
+            }
+            let start = s.cap_offsets[reg].to_u64()
+            let end = s.cap_offsets[reg + 1u64].to_u64()
+            let m = sbs_contact(mut p, plane_n, plane_w, plane_len2, s.cap_indices.view_of()[start..end], s.caps.view_of())?
+            s.moved[idx] = m
+            s.disp[idx] = ba_cloth_gpu.v3_sub(
+                m,
+                [s.rest[idx][0u64], s.rest[idx][1u64], s.rest[idx][2u64]],
+            )
+            s.grad[idx] = [0.0f32, 0.0f32, 0.0f32]
+            fv3 = fv3 + 1u64
+        }
+    }
+}
+
+/// Project `points` in place.
+/// On error, `points` is left unmodified.
+pub fn project_in_place(
+    mut points: [[f32; 3]],
+    faces: [[u32; 3]],
+    constraints: [Constraint],
+    capsules: [Capsule],
+) -> () fails { ba_cloth_gpu.Error } {
+    let s = sbs_scratch_new()
+    sbs_run(mut s, points, faces, constraints, capsules)?
+    let fv = 0u64
+    while fv < s.free.len() {
+        let idx = s.free[fv].idx.to_u64()
+        points[idx] = [s.moved[idx][0u64], s.moved[idx][1u64], s.moved[idx][2u64]]
+        fv = fv + 1u64
+    }
+}
+
+pub fn project(
+    points: [[f32; 3]],
+    faces: [[u32; 3]],
+    constraints: [Constraint],
+    capsules: [Capsule],
+) -> Vec<[f32; 3]> fails { ba_cloth_gpu.Error } {
+    let out: Vec<[f32; 3]> = points.to_vec()
+    project_in_place(mut out.view_of_mut(), faces, constraints, capsules)?
+    out
+}

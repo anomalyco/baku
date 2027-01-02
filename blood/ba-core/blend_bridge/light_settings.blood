@@ -1,0 +1,659 @@
+namespace ba_core.blend_bridge.light_settings
+
+// Source properties not represented by the compact entity/light records.
+// Light linking runtime indices are evaluated data. Build the sets from
+// authored receiver/blocker collections rather than reading saved pointers.
+
+pub fn properties(id: ba_blend.Value, name: str) -> Option<ba_blend.Value> from { id } {
+    let fields: [str; 2] = ["id.system_properties", "id.properties"]
+    let fi: u64 = 0u64
+    while fi < 2u64 {
+        if id.follow(fields[fi]) is .Some(root) {
+            let items = root.list("data.group")
+            let ii: u64 = 0u64
+            while ii < items.len() {
+                let p = items[ii]
+                if p.int("type") == 6i64 && p.string("name") == name {
+                    if id.get(p.old) is .Some(target) {
+                        return .Some(target)
+                    }
+                }
+                ii += 1u64
+            }
+        }
+        fi += 1u64
+    }
+    .None
+}
+
+pub fn number(group: Option<ba_blend.Value>, name: str) -> Option<f32> {
+    let .Some(g) = group else {
+        return .None
+    }
+    let items = g.list("data.group")
+    let found: Option<ba_blend.Value> = .None
+    let ii: u64 = 0u64
+    while ii < items.len() {
+        let p = items[ii]
+        if p.string("name") == name {
+            found = .Some(p)
+            break
+        }
+        ii += 1u64
+    }
+    let .Some(p) = found else {
+        return .None
+    }
+    let ty = p.int("type")
+    let v: f32 = 0.0f32
+    if ty == 1i64 || ty == 10i64 {
+        v = p.int("data.val").to_f32()
+    } else if ty == 2i64 {
+        v = p.float("data.val")
+    } else if ty == 8i64 {
+        let .Some(fa) = p.field("data.val") else {
+            return .None
+        }
+        let .Some(fb) = p.field("data.val2") else {
+            return .None
+        }
+        let raw = Vec.new<u8>()
+        raw.push_bytes(fa.data)
+        raw.push_bytes(fb.data)
+        if raw.len() != 8u64 {
+            return .None
+        }
+        let bits = std.bytes.load_u64_le(raw.view_of(), 0u64)
+        v = std.f64.from_bits(bits).to_f32()
+    } else {
+        return .None
+    }
+    if std.f32.is_finite(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+priv struct Sets {
+    receiver: Map<u64, u8> = Map.new<u64, u8>()
+    membership: Map<u64, u64> = Map.new<u64, u64>()
+}
+
+/// Why the light links of a file would not reach the renderer.
+pub fn check_links(file: ba_blend.Blend) -> Result<(), str> {
+    let objects = file.ids("OB")
+    let fields: [str; 2] = ["receiver_collection", "blocker_collection"]
+    let fi: u64 = 0u64
+    while fi < 2u64 {
+        let _sets = linking(file, objects.view_of(), fields[fi])?
+        fi += 1u64
+    }
+    .Ok(())
+}
+
+priv fn linking(file: ba_blend.Blend, objects: [ba_blend.Value], field: str) -> Result<Sets, str> {
+    let roots = Vec.new<u64>()
+    let index_of = Map.new<u64, u64>()
+    let emitters = Vec.new<(u64, u64)>()
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let o = objects[oi]
+        if o.follow("light_linking") is .Some(ll) {
+            if ll.follow(field) is .Some(c) {
+                let old = c.old
+                let idx: u64 = 0u64
+                if index_of.lookup(old) is .Some(existing) {
+                    idx = existing
+                } else {
+                    idx = roots.len()
+                    index_of.insert(old, idx)
+                    roots.push(old)
+                }
+                emitters.push((o.old, idx))
+            }
+        }
+        oi += 1u64
+    }
+    if roots.len() > 64u64 {
+        return .Err("more than 64 lights with links of their own")
+    }
+    let links = std.BTreeMap.new<u64, (u64, u64)>()
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let root_old = roots[ri]
+        let bit = 1u64 << ri
+        let stack = Vec.new<(u64, Option<i64>, bool)>()
+        let inh0: Option<i64> = .None
+        stack.push((root_old, inh0, false))
+        let seen = Set.new<(u64, Option<i64>)>()
+        while stack.len() > 0u64 {
+            let .Some(item) = stack.try_pop() else {
+                break
+            }
+            let (c_old, inherited, visit) = item
+            let .Some(c) = file.get(c_old) else {
+                return .Err("a light link points at a missing collection")
+            }
+            if !visit {
+                if !seen.insert((c_old, inherited)) {
+                    continue
+                }
+                if c.ty != "Collection" {
+                    return .Err("a light is linked to something other than a collection")
+                }
+                stack.push((c_old, inherited, true))
+                let start = stack.len()
+                let children = c.list("children")
+                let ci: u64 = 0u64
+                while ci < children.len() {
+                    let child = children[ci]
+                    let state: i64 = match inherited {
+                        .Some(s) => s
+                        .None => child.int("light_linking.link_state")
+                    }
+                    let .Some(child_val) = child.follow("collection") else {
+                        return .Err("a collection has an empty child")
+                    }
+                    let state_opt: Option<i64> = .Some(state)
+                    stack.push((child_val.old, state_opt, false))
+                    ci += 1u64
+                }
+                let a = start
+                let b = stack.len()
+                while a + 1u64 < b {
+                    stack.swap(a, b - 1u64)
+                    a += 1u64
+                    b -= 1u64
+                }
+                continue
+            }
+            let gos = c.list("gobject")
+            let gi: u64 = 0u64
+            while gi < gos.len() {
+                let go = gos[gi]
+                let state: i64 = match inherited {
+                    .Some(s) => s
+                    .None => go.int("light_linking.link_state")
+                }
+                let old = go.ptr("ob")
+                if old != 0u64 {
+                    let pair0: (u64, u64) = match links.get_cloned(old) {
+                        .Some(prev) => prev
+                        .None => (0u64, 0u64)
+                    }
+                    let p0: u64 = pair0.0
+                    let p1: u64 = pair0.1
+                    if state == 0i64 {
+                        p0 = p0 | bit
+                        p1 = p1 & (18446744073709551615u64 ^ bit)
+                    } else {
+                        p1 = p1 | bit
+                        p0 = p0 & (18446744073709551615u64 ^ bit)
+                    }
+                    links.insert(old, (p0, p1))
+                }
+                gi += 1u64
+            }
+        }
+        ri += 1u64
+    }
+    let sets = Sets {}
+    let ids = Map.new<(u64, u64), u64>()
+    let entries = links.entries_cloned()
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let old = entries[ei].0
+        let key = entries[ei].1
+        let next = ids.len() + 1u64
+        let id: u64 = 0u64
+        if ids.lookup(key) is .Some(existing) {
+            id = existing
+        } else {
+            id = next
+            ids.insert(key, id)
+        }
+        if id >= 64u64 {
+            return .Err("more than 63 groups of objects that differ in the lights linked to them")
+        }
+        sets.receiver.insert(old, id.to_u8())
+        ei += 1u64
+    }
+    let id_entries = ids.entries()
+    let emi: u64 = 0u64
+    while emi < emitters.len() {
+        let old = emitters[emi].0
+        let i = emitters[emi].1
+        let include: u64 = 0u64
+        let exclude: u64 = 0u64
+        let ki: u64 = 0u64
+        while ki < id_entries.len() {
+            let key = id_entries[ki].0
+            let id = id_entries[ki].1
+            if (key.0 & (1u64 << i)) != 0u64 {
+                include = include | (1u64 << id)
+            }
+            if (key.1 & (1u64 << i)) != 0u64 {
+                exclude = exclude | (1u64 << id)
+            }
+            ki += 1u64
+        }
+        let mask: u64 = if include == 0u64 { 18446744073709551615u64 } else { include }
+        sets.membership.insert(old, mask & (18446744073709551615u64 ^ exclude))
+        emi += 1u64
+    }
+    .Ok(sets)
+}
+
+pub struct LightCycles {
+    pub cast_shadow: bool = false
+    pub mis: bool = true
+    pub portal: bool = false
+    pub caustics: bool = false
+    pub max_bounces: u32 = 1024u32
+}
+
+pub fn light_cycles(mode: i64, cycles: str -> Option<f32>) -> LightCycles {
+    let cast_shadow: bool = (mode & 1i64) != 0i64
+    let mis: bool = true
+    if cycles("use_multiple_importance_sampling") is .Some(v) {
+        mis = v != 0.0f32
+    }
+    let portal: bool = false
+    if cycles("is_portal") is .Some(v) {
+        portal = v == 1.0f32
+    }
+    let caustics: bool = false
+    if cycles("is_caustics_light") is .Some(v) {
+        caustics = v == 1.0f32
+    }
+    let max_bounces: u32 = 1024u32
+    if cycles("max_bounces") is .Some(v) {
+        if std.f32.is_finite(v) && v >= 0.0f32 && v < 2147483648.0f32 {
+            max_bounces = ls_f32_to_u32(v)
+        }
+    }
+    LightCycles {
+        cast_shadow: cast_shadow
+        mis: mis
+        portal: portal
+        caustics: caustics
+        max_bounces: max_bounces
+    }
+}
+
+pub fn caustic_settings(cycles: str -> Option<f32>) -> (bool, bool, bool) {
+    let reflective: bool = true
+    if cycles("caustics_reflective") is .Some(v) {
+        reflective = v != 0.0f32
+    }
+    let refractive: bool = true
+    if cycles("caustics_refractive") is .Some(v) {
+        refractive = v != 0.0f32
+    }
+    let biased: bool = false
+    if cycles("volume_biased") is .Some(v) {
+        biased = v == 1.0f32
+    }
+    (reflective, refractive, biased)
+}
+
+@derive(Copy, Eq, Show)
+pub struct AdaptiveProfile {
+    pub use_adaptive_sampling: bool = false
+    pub adaptive_threshold: f32 = 0.0f32
+    pub adaptive_min_samples: i32 = 0i32
+    pub dither_intensity: f32 = 0.0f32
+}
+
+pub fn adaptive_profile(cycles: str -> Option<f32>, dither: Option<f32>) -> AdaptiveProfile {
+    let use_adaptive: bool = true
+    if cycles("use_adaptive_sampling") is .Some(v) {
+        use_adaptive = v != 0.0f32
+    }
+    let threshold: f32 = 0.01f32
+    if cycles("adaptive_threshold") is .Some(v) {
+        if std.f32.is_finite(v) && v >= 0.0f32 && v <= 1.0f32 {
+            threshold = v
+        }
+    }
+    let min_samples: i32 = 0i32
+    if cycles("adaptive_min_samples") is .Some(v) {
+        if std.f32.is_finite(v) && v >= 0.0f32 && v <= 2147483648.0f32 {
+            let u = ls_f32_to_u32(v)
+            if u > 2147483647u32 {
+                min_samples = 2147483647i32
+            } else {
+                min_samples = u.to_i32()
+            }
+        }
+    }
+    let dither_intensity: f32 = 1.0f32
+    if dither is .Some(dv) {
+        if std.f32.is_finite(dv) {
+            dither_intensity = dv
+        }
+    }
+    dither_intensity = std.f32.max(dither_intensity, 0.0f32)
+    AdaptiveProfile {
+        use_adaptive_sampling: use_adaptive
+        adaptive_threshold: threshold
+        adaptive_min_samples: min_samples
+        dither_intensity: dither_intensity
+    }
+}
+
+priv struct ObjectLightSettings {
+    flags: u32
+    pass: u32
+    spread: f32
+    light_flags: u32
+    max_bounces: u32
+    l: (u8, u64)
+    s: (u8, u64)
+}
+
+priv fn ls_f32_to_u32(v: f32) -> u32 {
+    if std.f32.is_nan(v) {
+        return 0u32
+    }
+    if v <= 0.0f32 {
+        return 0u32
+    }
+    if v >= 4294967295.0f32 {
+        return 4294967295u32
+    }
+    v.to_u32()
+}
+
+priv fn ls_f32_to_u8(v: f32) -> u8 {
+    if std.f32.is_nan(v) {
+        return 0u8
+    }
+    if v <= 0.0f32 {
+        return 0u8
+    }
+    if v >= 255.0f32 {
+        return 255u8
+    }
+    v.to_u8()
+}
+
+priv fn object_settings(o: ba_blend.Value, lights: Sets, shadows: Sets) -> Option<ObjectLightSettings> {
+    let visibility: i64 = 0i64
+    if o.field("visibility_flag") is .Some(v) {
+        visibility = v.int("")
+    } else if o.field("restrictflag") is .Some(v2) {
+        visibility = v2.int("")
+    }
+    let vis_u: u32 = (visibility & 4294967295i64).to_u32()
+    let flags: u32 = (vis_u >> 9u32) & 3u32
+    let idx_raw = o.int("index")
+    let idx_clamped: i64 = if idx_raw < 0i64 { 0i64 } else if idx_raw > 32767i64 { 32767i64 } else { idx_raw }
+    let pass: u32 = idx_clamped.to_u32()
+    let spread: f32 = std.f32.PI
+    let light_flags: u32 = 0u32
+    let max_bounces: u32 = 1024u32
+    if o.int("type") == 10i64 {
+        if o.follow("data") is .Some(light) {
+            if light.ty == "Light" || light.ty == "Lamp" {
+                if light.int("type") == 4i64 {
+                    if light.field("area_spread") is .Some(field) {
+                        let angle = field.float("")
+                        if angle >= 0.0f32 && angle <= std.f32.PI {
+                            spread = angle
+                        }
+                    }
+                }
+                let cycles = properties(light, "cycles")
+                let fields = light_cycles(light.int("mode"), { name => number(cycles, name) })
+                if !fields.cast_shadow {
+                    flags = flags | 4u32
+                }
+                if !fields.mis {
+                    flags = flags | 8u32
+                }
+                let portal_u: u32 = if fields.portal { 1u32 } else { 0u32 }
+                let caustics_u: u32 = if fields.caustics { 1u32 } else { 0u32 }
+                light_flags = portal_u | (caustics_u << 1u32)
+                max_bounces = fields.max_bounces
+            }
+        }
+    }
+    let l_set: u8 = 0u8
+    if lights.receiver.lookup(o.old) is .Some(v) {
+        l_set = v
+    }
+    let l_mask: u64 = 18446744073709551615u64
+    if lights.membership.lookup(o.old) is .Some(v) {
+        l_mask = v
+    }
+    let s_set: u8 = 0u8
+    if shadows.receiver.lookup(o.old) is .Some(v) {
+        s_set = v
+    }
+    let s_mask: u64 = 18446744073709551615u64
+    if shadows.membership.lookup(o.old) is .Some(v) {
+        s_mask = v
+    }
+    if flags == 0u32 && pass == 0u32 && spread == std.f32.PI && light_flags == 0u32 && max_bounces == 1024u32 && l_set == 0u8 && l_mask == 18446744073709551615u64 && s_set == l_set && s_mask == l_mask {
+        return .None
+    }
+    .Some(ObjectLightSettings {
+        flags: flags
+        pass: pass
+        spread: spread
+        light_flags: light_flags
+        max_bounces: max_bounces
+        l: (l_set, l_mask)
+        s: (s_set, s_mask)
+    })
+}
+
+priv fn append_object_settings(mut data: Vec<u8>, settings: ObjectLightSettings) {
+    data.push_u32_le(settings.flags)
+    data.push_u32_le(settings.pass)
+    ba_core.push_f32_le(mut data, std.f32.abs(settings.spread))
+    let pairs: [(u8, u64); 2] = [settings.l, settings.s]
+    let i: u64 = 0u64
+    while i < 2u64 {
+        data.push(pairs[i].0)
+        data.push_u64_le(pairs[i].1)
+        i += 1u64
+    }
+    data.push_u32_le(settings.light_flags)
+    data.push_u32_le(settings.max_bounces)
+}
+
+priv fn ls_active_scene(file: ba_blend.Blend) -> Option<ba_blend.Value> from { file } {
+    let globs = file.ids("GLOB")
+    if globs.len() > 0u64 {
+        let g0 = globs[0u64]
+        if g0.follow("curscene") is .Some(v) {
+            if v.ty == "Scene" {
+                return file.get(v.old)
+            }
+        }
+    }
+    let scs = file.ids("SC")
+    if scs.len() > 0u64 {
+        return .Some(scs[0u64])
+    }
+    .None
+}
+
+priv fn settings_header(
+    file: ba_blend.Blend,
+    mut scene: ba_scene_graph.Scene,
+    tag: [u8],
+) -> Option<(Vec<u8>, bool)> {
+    let .Some(source) = ls_active_scene(file) else {
+        return .None
+    }
+    let group = properties(source, "cycles")
+    let dither: Option<f32> = .None
+    if source.field("r.dither_intensity") is .Some(f) {
+        dither = .Some(f.float(""))
+    }
+    let adaptive = adaptive_profile({ name => number(group, name) }, dither)
+    if std.text.contains(scene.provenance, "\ncycles-v1 ") && !std.text.contains(scene.provenance, "\ncycles-v2 ") && (adaptive.use_adaptive_sampling || adaptive.adaptive_threshold != 0.01f32 || adaptive.adaptive_min_samples != 0i32 || adaptive.dither_intensity != 0.0f32) {
+        let u: u32 = if adaptive.use_adaptive_sampling { 1u32 } else { 0u32 }
+        scene.provenance.push("\ncycles-v2 ${u} ${adaptive.adaptive_threshold} ${adaptive.adaptive_min_samples} ${adaptive.dither_intensity}")
+    }
+    let caust = caustic_settings({ name => number(group, name) })
+    let reflective = caust.0
+    let refractive = caust.1
+    let biased = caust.2
+    let data = Vec.new<u8>()
+    data.push_bytes(tag)
+    let r_u: u32 = if reflective { 1u32 } else { 0u32 }
+    let f_u: u32 = if refractive { 1u32 } else { 0u32 }
+    let b_u: u32 = if biased { 1u32 } else { 0u32 }
+    let settings: u32 = r_u | (f_u << 1u32) | (b_u << 2u32)
+    let steps: u32 = 1024u32
+    if number(group, "volume_max_steps") is .Some(v) {
+        if v >= 2.0f32 && v < 2147483648.0f32 {
+            steps = ls_f32_to_u32(v)
+        }
+    }
+    let rate: f32 = 1.0f32
+    if number(group, "volume_step_rate") is .Some(v) {
+        if v > 0.0f32 {
+            rate = v
+        }
+    }
+    rate = std.f32.max(rate, std.f32.MIN_POSITIVE)
+    data.push_u32_le(settings)
+    data.push_u32_le(steps)
+    ba_core.push_f32_le(mut data, rate)
+    let sobol: bool = false
+    if number(group, "sampling_pattern") is .Some(v) {
+        if v == 1.0f32 {
+            sobol = true
+        }
+    }
+    let filter: u32 = 2u32
+    if number(group, "pixel_filter_type") is .Some(n) {
+        if n >= 0.0f32 && n <= 2.0f32 {
+            filter = ls_f32_to_u32(n)
+        }
+    }
+    let width: f32 = 1.0f32
+    if filter != 0u32 {
+        width = 1.5f32
+        if number(group, "filter_width") is .Some(v) {
+            if v >= 0.0f32 {
+                width = v
+            }
+        }
+    }
+    let threshold: f32 = 0.01f32
+    if number(group, "light_sampling_threshold") is .Some(v) {
+        threshold = v
+    }
+    threshold = std.f32.clamp(threshold, 0.0f32, 1.0f32)
+    data.push_u32_le(if sobol { 1u32 } else { 0u32 })
+    data.push_u32_le(filter)
+    ba_core.push_f32_le(mut data, width)
+    ba_core.push_f32_le(mut data, std.f32.abs(threshold))
+    let default_header: bool = true
+    if settings != 3u32 {
+        default_header = false
+    }
+    if steps != 1024u32 {
+        default_header = false
+    }
+    if rate != 1.0f32 {
+        default_header = false
+    }
+    if sobol {
+        default_header = false
+    }
+    if filter != 2u32 {
+        default_header = false
+    }
+    if width != 1.5f32 {
+        default_header = false
+    }
+    if threshold != 0.01f32 {
+        default_header = false
+    }
+    .Some((data, default_header))
+}
+
+priv fn insert_light_settings(mut scene: ba_scene_graph.Scene, move data: Vec<u8>) {
+    let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, data.len(), data.view_of())
+    scene.assets.insert(ba_core.id_from_slice(hash, 0u64), move data)
+}
+
+pub fn apply(file: ba_blend.Blend, mut scene: ba_scene_graph.Scene) {
+    let .Some(header) = settings_header(file, mut scene, b"BALIT001") else {
+        return
+    }
+    let data = header.0
+    let default_header = header.1
+    let objects = file.ids("OB")
+    let lights: Sets = match linking(file, objects.view_of(), "receiver_collection") {
+        .Ok(v) => v
+        .Err(_e) => Sets {}
+    }
+    let shadows: Sets = match linking(file, objects.view_of(), "blocker_collection") {
+        .Ok(v) => v
+        .Err(_e) => Sets {}
+    }
+    let names = ba_core.blend_bridge.rigs.ObjectNames.from_file(file)
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let o = objects[oi]
+        let name = o.id_name()
+        if !name.is_empty() && names.unique(file, name, o.old) {
+            if object_settings(o, lights, shadows) is .Some(settings) {
+                data.push_u32_le(name.len().to_u32())
+                data.push_str(name)
+                append_object_settings(mut data, settings)
+            }
+        }
+        oi += 1u64
+    }
+    if data.len() == 36u64 && default_header {
+        return
+    }
+    insert_light_settings(mut scene, move data)
+}
+
+pub fn sync_with_ids(
+    file: ba_blend.Blend,
+    mut scene: ba_scene_graph.Scene,
+    object_id: u64 -> [u8; 16],
+) {
+    let .Some(header) = settings_header(file, mut scene, b"BALIT002") else {
+        return
+    }
+    let data = header.0
+    let default_header = header.1
+    let objects = file.ids("OB")
+    let lights: Sets = match linking(file, objects.view_of(), "receiver_collection") {
+        .Ok(v) => v
+        .Err(_e) => Sets {}
+    }
+    let shadows: Sets = match linking(file, objects.view_of(), "blocker_collection") {
+        .Ok(v) => v
+        .Err(_e) => Sets {}
+    }
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let o = objects[oi]
+        if object_settings(o, lights, shadows) is .Some(settings) {
+            data.push_bytes(object_id(o.old))
+            append_object_settings(mut data, settings)
+        }
+        oi += 1u64
+    }
+    if data.len() == 36u64 && default_header {
+        return
+    }
+    insert_light_settings(mut scene, move data)
+}
+
+pub fn sync(file: ba_blend.Blend, mut scene: ba_scene_graph.Scene) {
+    apply(file, mut scene)
+}

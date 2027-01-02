@@ -1,0 +1,811 @@
+namespace ba_imaging
+
+// The model image of a render: the picture a model is handed, sized and
+// encoded for vision models so that no client re-encodes it on the way; the
+// full-resolution file stays as written.
+//
+// Size: the long edge is capped at MODEL_IMAGE_MAX_EDGE (1568 px). Encoding:
+// a JPEG at the highest quality whose base64 fits MODEL_IMAGE_MAX_BASE64_BYTES
+// (5 MiB), or a PNG when the image is transparent by the client's test (over 5%
+// of a 64 x 64 sample grid with alpha below 250). PNG or JPEG images the client
+// would pass on unchanged are handed over as they are (reaches_model_unchanged).
+
+/// Longest side of a model image in pixels.
+pub const MODEL_IMAGE_MAX_EDGE: u32 = 1568u32
+/// Largest model image as base64: the client's default maxBase64Bytes and the
+/// tightest per-image request limit.
+pub const MODEL_IMAGE_MAX_BASE64_BYTES: u64 = 5242880u64
+/// The client passes a PNG on unchanged up to this much base64.
+priv const MI_PNG_PASSTHROUGH_MAX_BASE64_BYTES: u64 = 393216u64
+/// ...or up to this many pixels.
+priv const MI_SMALL_PNG_MAX_PIXELS: u64 = 65536u64
+
+/// An encoded model image.
+pub struct ModelImage {
+    pub bytes: Vec<u8>
+    pub mime: str
+    pub width: u32
+    pub height: u32
+    /// The JPEG quality chosen (1..=100); None for a PNG.
+    pub quality: Option<u8>
+}
+
+/// The extension of a model image's MIME type.
+pub fn model_image_extension(mime: str) -> str {
+    if mime == "image/png" {
+        "png"
+    } else {
+        "jpg"
+    }
+}
+
+/// Length of bytes bytes once base64-encoded, padding included.
+pub fn base64_len(bytes: u64) -> u64 {
+    let q = bytes / 3u64
+    let r = bytes % 3u64
+    let groups = if r != 0u64 { q + 1u64 } else { q }
+    groups * 4u64
+}
+
+/// Whether a PNG or JPEG of this size reaches the model as it is: within the
+/// edge cap and the base64 budget, and one the client does not re-encode.
+pub fn reaches_model_unchanged(
+    mime: str,
+    width: u32,
+    height: u32,
+    bytes: u64,
+    transparent: bool
+) -> bool {
+    let b64 = base64_len(bytes)
+    let longest = if width > height { width } else { height }
+    if longest > MODEL_IMAGE_MAX_EDGE || b64 > MODEL_IMAGE_MAX_BASE64_BYTES {
+        return false
+    }
+    mime == "image/jpeg" ||
+        b64 <= MI_PNG_PASSTHROUGH_MAX_BASE64_BYTES ||
+        width.to_u64() * height.to_u64() <= MI_SMALL_PNG_MAX_PIXELS ||
+        transparent
+}
+
+/// The client's transparency test: of an evenly spaced grid of up to 64 x 64
+/// pixels, more than 5% have alpha below 250.
+pub fn is_transparent(width: u32, height: u32, rgba: [u8]) -> bool {
+    if width == 0u32 || height == 0u32 {
+        return false
+    }
+    let columns = if width < 64u32 { width.to_u64() } else { 64u64 }
+    let rows = if height < 64u32 { height.to_u64() } else { 64u64 }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let transparent: u64 = 0u64
+    let row: u64 = 0u64
+    while row < rows {
+        let y = ((2u64 * row + 1u64) * h) / (2u64 * rows)
+        let column: u64 = 0u64
+        while column < columns {
+            let x = ((2u64 * column + 1u64) * w) / (2u64 * columns)
+            let alpha = rgba[(y * w + x) * 4u64 + 3u64]
+            if alpha < 250u8 {
+                transparent += 1u64
+            }
+            column += 1u64
+        }
+        row += 1u64
+    }
+    transparent * 100u64 > 5u64 * columns * rows
+}
+
+// ---- Private helpers ----
+
+priv fn mi_guess_format(bytes: [u8]) -> ImageFormatKind {
+    let fmt = guess_image_format(bytes)
+    if fmt == ImageFormatKind.Tga {
+        return ImageFormatKind.Unknown
+    }
+    if fmt == ImageFormatKind.Jpeg {
+        if bytes.len() < 3u64 || bytes[2] != 0xffu8 {
+            return ImageFormatKind.Unknown
+        }
+    }
+    if fmt == ImageFormatKind.Gif {
+        if bytes.len() < 6u64 || bytes[3] != '8' ||
+            !(bytes[4] == '7' || bytes[4] == '9') || bytes[5] != 'a'
+        {
+            return ImageFormatKind.Unknown
+        }
+    }
+    if bytes.len() >= 2u64 && bytes[0] == 'P' {
+        let c = bytes[1]
+        if c == '1' || c == '2' || c == '4' || c == '5' || c == '7' {
+            return ImageFormatKind.Ppm
+        }
+    }
+    fmt
+}
+
+priv fn mi_fitted(width: u32, height: u32, edge: u32) -> (u32, u32) {
+    let longest = if width > height { width } else { height }
+    if longest <= edge {
+        return (width, height)
+    }
+    let scale = edge.to_f64() / longest.to_f64()
+    let w0 = std.f64.round(width.to_f64() * scale).to_u32()
+    let h0 = std.f64.round(height.to_f64() * scale).to_u32()
+    let w = if w0 < 1u32 { 1u32 } else { w0 }
+    let h = if h0 < 1u32 { 1u32 } else { h0 }
+    (w, h)
+}
+
+/// The size of the model image of a width x height image: the long side at
+/// most MODEL_IMAGE_MAX_EDGE, the aspect kept to the nearest pixel; never
+/// upscaled.
+pub fn model_image_size(width: u32, height: u32) -> (u32, u32) {
+    mi_fitted(width, height, MODEL_IMAGE_MAX_EDGE)
+}
+
+priv fn mi_fits(bytes: [u8]) -> bool {
+    base64_len(bytes.len()) <= MODEL_IMAGE_MAX_BASE64_BYTES
+}
+
+priv fn mi_resize_rgb8_to(move img: RgbImage, w: u32, h: u32) -> RgbImage fails { Error } {
+    if w == img.width && h == img.height {
+        return img
+    }
+    resize_rgb8(img, w, h, ResizeFilter.Lanczos3)?
+}
+
+priv fn mi_resize_rgba8_to(move img: RgbaImage, w: u32, h: u32) -> RgbaImage fails { Error } {
+    if w == img.width && h == img.height {
+        return img
+    }
+    resize_rgba8(img, w, h, ResizeFilter.Lanczos3)?
+}
+
+priv fn mi_resized_rgb8(move img: RgbImage, edge: u32) -> RgbImage fails { Error } {
+    let (w, h) = mi_fitted(img.width, img.height, edge)
+    mi_resize_rgb8_to(move img, w, h)?
+}
+
+priv fn mi_capped_rgb8(img: RgbImage) -> RgbImage fails { Error } {
+    let clone = RgbImage { width: img.width, height: img.height, data: img.data.clone() }
+    mi_resized_rgb8(move clone, MODEL_IMAGE_MAX_EDGE)?
+}
+
+priv fn mi_resized_rgba8(move img: RgbaImage, edge: u32) -> RgbaImage fails { Error } {
+    let (w, h) = mi_fitted(img.width, img.height, edge)
+    mi_resize_rgba8_to(move img, w, h)?
+}
+
+priv fn mi_encode_jpeg(img: RgbImage, quality: u8) -> ModelImage fails { Error } {
+    let bytes = encode_jpeg_rgb8(img, quality)?
+    ModelImage {
+        bytes: bytes,
+        mime: "image/jpeg",
+        width: img.width,
+        height: img.height,
+        quality: .Some(quality)
+    }
+}
+
+/// The JPEG at the highest quality that fits the budget: quality 100 when it
+/// fits, else the largest quality that fits by bisection; smaller by a quarter
+/// at a time when not even quality 1 fits.
+priv fn mi_jpeg_fitted(move img: RgbImage) -> ModelImage fails { Error } {
+    let current = img
+    loop {
+        let best = mi_encode_jpeg(current, 100u8)?
+        if mi_fits(best.bytes.view_of()) {
+            return best
+        }
+        let lo: u8 = 1u8
+        let hi: u8 = 99u8
+        let found: Option<ModelImage> = .None
+        while lo <= hi {
+            let quality: u8 = lo + (hi - lo) / 2u8
+            let encoded = mi_encode_jpeg(current, quality)?
+            if mi_fits(encoded.bytes.view_of()) {
+                found = .Some(encoded)
+                lo = quality + 1u8
+            } else {
+                hi = quality - 1u8
+            }
+        }
+        if found is .Some(encoded) {
+            return encoded
+        }
+        let maxdim = if current.width > current.height { current.width } else { current.height }
+        if maxdim <= 1u32 {
+            return mi_encode_jpeg(current, 1u8)?
+        }
+        let edge0 = (maxdim.to_u64() * 3u64 / 4u64).to_u32()
+        let edge = if edge0 < 1u32 { 1u32 } else { edge0 }
+        current = mi_resized_rgb8(move current, edge)?
+    }
+}
+
+/// The PNG, smaller by a quarter at a time while it is over the budget.
+priv fn mi_png_fitted(move img: RgbaImage) -> ModelImage fails { Error } {
+    let current = img
+    loop {
+        let bytes = encode_png_rgba8(
+            current.width,
+            current.height,
+            current.data.view_of(),
+            PngChannels.Rgba
+        )?
+        let encoded = ModelImage {
+            bytes: bytes,
+            mime: "image/png",
+            width: current.width,
+            height: current.height,
+            quality: .None
+        }
+        if mi_fits(encoded.bytes.view_of()) {
+            return encoded
+        }
+        let maxdim = if current.width > current.height { current.width } else { current.height }
+        if maxdim <= 1u32 {
+            return encoded
+        }
+        let edge0 = (maxdim.to_u64() * 3u64 / 4u64).to_u32()
+        let edge = if edge0 < 1u32 { 1u32 } else { edge0 }
+        current = mi_resized_rgba8(move current, edge)?
+    }
+}
+
+/// The model image of top-down RGBA8 pixels, downscaled (never up) to
+/// MODEL_IMAGE_MAX_EDGE: a PNG keeping the alpha when alpha and the image is
+/// transparent, else a JPEG (with alpha, of the pixels over black).
+pub fn model_image_rgba8(
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    alpha: bool
+) -> ModelImage fails { Error } {
+    model_image_rgba8_capped(width, height, rgba, alpha, MODEL_IMAGE_MAX_EDGE)?
+}
+
+/// A smaller visual check, made directly from the display pixels.
+pub fn model_image_rgba8_capped(
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    alpha: bool,
+    edge: u32
+) -> ModelImage fails { Error } {
+    let wh = width.to_u64() * height.to_u64()
+    let fits_len = if wh > std.u64.MAX / 4u64 {
+        false
+    } else {
+        rgba.len() >= wh * 4u64
+    }
+    if !fits_len {
+        fail err("RGBA buffer has ${rgba.len()} bytes for a ${width}x${height} image")
+    }
+    let need = wh * 4u64
+    let edge_c = if edge < 1u32 {
+        1u32
+    } else if edge > MODEL_IMAGE_MAX_EDGE {
+        MODEL_IMAGE_MAX_EDGE
+    } else {
+        edge
+    }
+    let (w, h) = mi_fitted(width, height, edge_c)
+    let same = w == width && h == height
+    let work = if same {
+        let d = if rgba.len() > need { rgba[0u64..need].to_vec() } else { rgba.to_vec() }
+        RgbaImage { width: width, height: height, data: d }
+    } else {
+        let d = if rgba.len() > need { rgba[0u64..need].to_vec() } else { rgba.to_vec() }
+        let src = RgbaImage { width: width, height: height, data: d }
+        resize_rgba8(src, w, h, ResizeFilter.Lanczos3)?
+    }
+    if alpha && is_transparent(w, h, work.data.view_of()) {
+        return mi_png_fitted(move work)?
+    }
+    let count = checked_mul_u64(w.to_u64(), h.to_u64())?
+    let rgb_bytes = Vec.with_capacity<u8>(checked_mul_u64(count, 3u64)?)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 4u64
+        let r = work.data[base]
+        let g = work.data[base + 1u64]
+        let b = work.data[base + 2u64]
+        if alpha {
+            let a = work.data[base + 3u64]
+            if a == 255u8 {
+                rgb_bytes.push(r)
+                rgb_bytes.push(g)
+                rgb_bytes.push(b)
+            } else {
+                let a16 = a.to_u16()
+                let r16 = r.to_u16()
+                let g16 = g.to_u16()
+                let b16 = b.to_u16()
+                rgb_bytes.push(((r16 * a16 + 127u16) / 255u16).to_u8())
+                rgb_bytes.push(((g16 * a16 + 127u16) / 255u16).to_u8())
+                rgb_bytes.push(((b16 * a16 + 127u16) / 255u16).to_u8())
+            }
+        } else {
+            rgb_bytes.push(r)
+            rgb_bytes.push(g)
+            rgb_bytes.push(b)
+        }
+        i += 1u64
+    }
+    let rgb = RgbImage { width: w, height: h, data: rgb_bytes }
+    mi_jpeg_fitted(move rgb)?
+}
+
+/// The model image of an RGB8 image: a JPEG, downscaled (never up) to
+/// MODEL_IMAGE_MAX_EDGE.
+pub fn model_image_rgb8(img: RgbImage) -> ModelImage fails { Error } {
+    let capped = mi_capped_rgb8(img)?
+    mi_jpeg_fitted(move capped)?
+}
+
+priv fn mi_image_caps() -> image.Caps {
+    image.Caps { max_pixels: image.MAX_RASTER_PIXELS, max_chunks: std.u64.MAX }
+}
+
+priv struct MiDecoded {
+    width: u32
+    height: u32
+    has_alpha: bool
+    rgba8: Vec<u8>
+}
+
+priv fn mi_cicp_u8_round(v: u8) -> u8 {
+    std.f32.round(v.to_f32() * (1.0f32 / 255.0f32) * 255.0f32).to_u8()
+}
+
+priv fn mi_cicp_u16_round(v: u16) -> u8 {
+    std.f32.round(v.to_f32() * (1.0f32 / 65535.0f32) * 255.0f32).to_u8()
+}
+
+priv fn mi_u16_to_u8_div(v: u16) -> u8 {
+    ((v.to_u32() + 128u32) / 257u32).to_u8()
+}
+
+priv fn mi_read_png_sample(data: [u8], at: u64, is16: bool) -> u16 {
+    if is16 {
+        read_u16_be(data, at)
+    } else {
+        data[at].to_u16()
+    }
+}
+
+priv fn mi_decode_png(bytes: [u8]) -> MiDecoded fails { Error } {
+    let raw = png_decode_raw(bytes)?
+    let width = raw.header.width
+    let height = raw.header.height
+    let count = checked_mul_u64(width.to_u64(), height.to_u64())?
+    let ch = raw.channels.to_u64()
+    if ch < 1u64 || ch > 4u64 {
+        fail err("PNG raw sample layout is invalid")
+    }
+    let is16 = raw.is_16bit
+    let bps: u64 = if is16 { 2u64 } else { 1u64 }
+    let want = checked_mul3_u64(count, ch, bps)?
+    if raw.bytes.len() != want {
+        fail err("PNG raw buffer length ${raw.bytes.len()} does not match ${want}")
+    }
+    let data = raw.bytes.view_of()
+    let out = Vec.with_capacity<u8>(checked_mul_u64(count, 4u64)?)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * ch * bps
+        if ch == 1u64 {
+            let v = mi_read_png_sample(data, base, is16)
+            let l = if is16 { mi_cicp_u16_round(v) } else { mi_cicp_u8_round(v.to_u8()) }
+            out.push(l)
+            out.push(l)
+            out.push(l)
+            out.push(255u8)
+        } else if ch == 2u64 {
+            let v0 = mi_read_png_sample(data, base, is16)
+            let v1 = mi_read_png_sample(data, base + bps, is16)
+            let l = if is16 { mi_cicp_u16_round(v0) } else { mi_cicp_u8_round(v0.to_u8()) }
+            let a = if is16 { mi_cicp_u16_round(v1) } else { mi_cicp_u8_round(v1.to_u8()) }
+            out.push(l)
+            out.push(l)
+            out.push(l)
+            out.push(a)
+        } else if ch == 3u64 {
+            let v0 = mi_read_png_sample(data, base, is16)
+            let v1 = mi_read_png_sample(data, base + bps, is16)
+            let v2 = mi_read_png_sample(data, base + 2u64 * bps, is16)
+            if is16 {
+                out.push(mi_u16_to_u8_div(v0))
+                out.push(mi_u16_to_u8_div(v1))
+                out.push(mi_u16_to_u8_div(v2))
+            } else {
+                out.push(v0.to_u8())
+                out.push(v1.to_u8())
+                out.push(v2.to_u8())
+            }
+            out.push(255u8)
+        } else {
+            let v0 = mi_read_png_sample(data, base, is16)
+            let v1 = mi_read_png_sample(data, base + bps, is16)
+            let v2 = mi_read_png_sample(data, base + 2u64 * bps, is16)
+            let v3 = mi_read_png_sample(data, base + 3u64 * bps, is16)
+            if is16 {
+                out.push(mi_u16_to_u8_div(v0))
+                out.push(mi_u16_to_u8_div(v1))
+                out.push(mi_u16_to_u8_div(v2))
+                out.push(mi_u16_to_u8_div(v3))
+            } else {
+                out.push(v0.to_u8())
+                out.push(v1.to_u8())
+                out.push(v2.to_u8())
+                out.push(v3.to_u8())
+            }
+        }
+        i += 1u64
+    }
+    MiDecoded {
+        width: width,
+        height: height,
+        has_alpha: ch == 2u64 || ch == 4u64,
+        rgba8: out
+    }
+}
+
+priv fn mi_decode_known(bytes: [u8], fmt: ImageFormatKind) -> MiDecoded fails { Error } {
+    if fmt == ImageFormatKind.Png {
+        return mi_decode_png(bytes)?
+    }
+    let img = decode_image(bytes)?
+    let width = img.width
+    let height = img.height
+    let count = checked_mul_u64(width.to_u64(), height.to_u64())?
+    let want = checked_mul_u64(count, 4u64)?
+    if img.rgba8.len() != want {
+        fail err("RGBA buffer length ${img.rgba8.len()} does not match ${width}x${height}x4 (${want})")
+    }
+    let hdr = image.inspect(bytes, mi_image_caps()) catch { e => fail err("${e}") }
+    let has_alpha = hdr.has_alpha
+    MiDecoded { width: width, height: height, has_alpha: has_alpha, rgba8: img.rgba8 }
+}
+
+priv fn mi_format_debug(fmt: ImageFormatKind) -> str {
+    match fmt {
+        ImageFormatKind.Png => "Png"
+        ImageFormatKind.Jpeg => "Jpeg"
+        ImageFormatKind.Webp => "WebP"
+        ImageFormatKind.Qoi => "Qoi"
+        ImageFormatKind.Tiff => "Tiff"
+        ImageFormatKind.Tga => "Tga"
+        ImageFormatKind.Bmp => "Bmp"
+        ImageFormatKind.Gif => "Gif"
+        ImageFormatKind.Ppm => "Pnm"
+        ImageFormatKind.Exr => "OpenExr"
+        ImageFormatKind.Unknown => "Unknown"
+    }
+}
+
+priv fn mi_format_supported(fmt: ImageFormatKind) -> bool {
+    match fmt {
+        ImageFormatKind.Png => true
+        ImageFormatKind.Jpeg => true
+        ImageFormatKind.Webp => true
+        ImageFormatKind.Tiff => true
+        ImageFormatKind.Qoi => true
+        ImageFormatKind.Bmp => true
+        ImageFormatKind.Gif => true
+        ImageFormatKind.Ppm => true
+        _ => false
+    }
+}
+
+priv fn mi_decode_labeled(bytes: [u8], label: str, layer: Option<str>) -> MiDecoded fails { Error } {
+    let fmt = mi_guess_format(bytes)
+    if fmt == ImageFormatKind.Exr {
+        let decoded = ba_imaging.exr_io.read_exr_rgba_from_bytes(bytes, layer) catch {
+            e => fail err("${label}: ${e.message}")
+        }
+        let rgb = decoded.to_srgb_rgb8()
+        let count = checked_mul_u64(rgb.width.to_u64(), rgb.height.to_u64())?
+        let want3 = checked_mul_u64(count, 3u64)?
+        if rgb.data.len() != want3 {
+            fail err("${label}: RGB buffer length ${rgb.data.len()} does not match ${rgb.width}x${rgb.height}x3 (${want3})")
+        }
+        let rgba = Vec.with_capacity<u8>(checked_mul_u64(count, 4u64)?)
+        let i: u64 = 0u64
+        while i < count {
+            let base = i * 3u64
+            rgba.push(rgb.data[base])
+            rgba.push(rgb.data[base + 1u64])
+            rgba.push(rgb.data[base + 2u64])
+            rgba.push(255u8)
+            i += 1u64
+        }
+        return MiDecoded {
+            width: rgb.width,
+            height: rgb.height,
+            has_alpha: false,
+            rgba8: rgba
+        }
+    }
+    if layer is .Some(name) {
+        fail err("${label}: --layer '${name}' is only supported for OpenEXR images")
+    }
+    if fmt == ImageFormatKind.Unknown {
+        fail err("${label}: The image format could not be determined")
+    }
+    if !mi_format_supported(fmt) {
+        fail err("${label}: The image format ${mi_format_debug(fmt)} is not supported")
+    }
+    mi_decode_known(bytes, fmt) catch {
+        e => fail err("${label}: ${e.message}")
+    }
+}
+
+priv fn mi_rgba_drop_alpha(rgba: [u8], width: u32, height: u32) -> RgbImage fails { Error } {
+    let count = checked_mul_u64(width.to_u64(), height.to_u64())?
+    let want = checked_mul_u64(count, 4u64)?
+    if rgba.len() != want {
+        fail err("RGBA buffer length ${rgba.len()} does not match ${width}x${height}x4 (${want})")
+    }
+    let rgb = Vec.with_capacity<u8>(checked_mul_u64(count, 3u64)?)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 4u64
+        rgb.push(rgba[base])
+        rgb.push(rgba[base + 1u64])
+        rgb.push(rgba[base + 2u64])
+        i += 1u64
+    }
+    RgbImage { width: width, height: height, data: rgb }
+}
+
+/// The model image of a supported raster file (any file name), as
+/// model_image_rgba8 makes it of its pixels: alpha when the file has an alpha
+/// channel.
+pub fn model_image_file(path: str) -> ModelImage needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail err("cannot read ${path}: ${e.kind}")
+    }
+    let fmt = mi_guess_format(bytes)
+    if fmt == ImageFormatKind.Unknown {
+        fail err("cannot decode ${path}: The image format could not be determined")
+    }
+    if !mi_format_supported(fmt) {
+        fail err("cannot decode ${path}: The image format ${mi_format_debug(fmt)} is not supported")
+    }
+    let dec = mi_decode_known(bytes, fmt) catch {
+        e => fail err("cannot decode ${path}: ${e.message}")
+    }
+    if dec.has_alpha {
+        model_image_rgba8(dec.width, dec.height, dec.rgba8.view_of(), true)?
+    } else {
+        let rgb = mi_rgba_drop_alpha(dec.rgba8.view_of(), dec.width, dec.height)?
+        let capped = mi_capped_rgb8(rgb)?
+        mi_jpeg_fitted(move capped)?
+    }
+}
+
+priv fn mi_rgba_over_black(img: RgbaImage) -> RgbImage fails { Error } {
+    let count = checked_mul_u64(img.width.to_u64(), img.height.to_u64())?
+    let want = checked_mul_u64(count, 4u64)?
+    if img.data.len() != want {
+        fail err("RGBA buffer length ${img.data.len()} does not match ${img.width}x${img.height}x4 (${want})")
+    }
+    let rgb = Vec.with_capacity<u8>(checked_mul_u64(count, 3u64)?)
+    let i: u64 = 0u64
+    while i < count {
+        let base = i * 4u64
+        let r = img.data[base]
+        let g = img.data[base + 1u64]
+        let b = img.data[base + 2u64]
+        let a = img.data[base + 3u64]
+        if a == 255u8 {
+            rgb.push(r)
+            rgb.push(g)
+            rgb.push(b)
+        } else {
+            let a16 = a.to_u16()
+            let r16 = r.to_u16()
+            let g16 = g.to_u16()
+            let b16 = b.to_u16()
+            rgb.push(((r16 * a16 + 127u16) / 255u16).to_u8())
+            rgb.push(((g16 * a16 + 127u16) / 255u16).to_u8())
+            rgb.push(((b16 * a16 + 127u16) / 255u16).to_u8())
+        }
+        i += 1u64
+    }
+    RgbImage { width: img.width, height: img.height, data: rgb }
+}
+
+/// Target sizing mode for resize_image_file and resize_image_bytes.
+@derive(Copy, Eq, Show)
+pub enum ResizeTarget {
+    /// Model-optimized downscale (longest edge at most MODEL_IMAGE_MAX_EDGE,
+    /// never upscaled, encoded within MODEL_IMAGE_MAX_BASE64_BYTES).
+    Model
+    /// Downscale so the longest edge is at most edge (preserving aspect ratio,
+    /// never upscaled).
+    MaxEdge(u32)
+    /// Resize to exact width x height pixels.
+    Exact { width: u32, height: u32 }
+}
+
+/// Encoded output metadata returned by resize_image_bytes / resize_image_file.
+pub struct ResizedImage {
+    pub bytes: Vec<u8>
+    pub mime: str
+    pub width: u32
+    pub height: u32
+    pub source_width: u32
+    pub source_height: u32
+    pub quality: Option<u8>
+}
+
+priv fn mi_output_is_png(output: str) -> bool fails { Error } {
+    match path_ext(output) {
+        .Some(e) => {
+            if std.text.eq_ignore_ascii_case(e, "png") {
+                true
+            } else if std.text.eq_ignore_ascii_case(e, "jpg") ||
+                std.text.eq_ignore_ascii_case(e, "jpeg")
+            {
+                false
+            } else {
+                fail err("unsupported output extension for ${output}: use .png, .jpg, or .jpeg")
+            }
+        }
+        .None => {
+            fail err("unsupported output extension for ${output}: use .png, .jpg, or .jpeg")
+        }
+    }
+}
+
+priv fn mi_encode_to_size(
+    move dec: MiDecoded,
+    has_alpha: bool,
+    w: u32,
+    h: u32,
+    want_png: bool
+) -> ModelImage fails { Error } {
+    let MiDecoded { width: sw, height: sh, rgba8, .. } = dec
+    let same = w == sw && h == sh
+    let _ = same
+    if want_png {
+        if has_alpha {
+            let src = RgbaImage { width: sw, height: sh, data: rgba8 }
+            let dst = mi_resize_rgba8_to(move src, w, h)?
+            let bytes = encode_png_rgba8(w, h, dst.data.view_of(), PngChannels.Rgba)?
+            ModelImage {
+                bytes: bytes,
+                mime: "image/png",
+                width: w,
+                height: h,
+                quality: .None
+            }
+        } else {
+            let rgb_data = mi_rgba_drop_alpha(rgba8.view_of(), sw, sh)?
+            let dst = mi_resize_rgb8_to(move rgb_data, w, h)?
+            let bytes = encode_png_rgb8(dst)?
+            ModelImage {
+                bytes: bytes,
+                mime: "image/png",
+                width: w,
+                height: h,
+                quality: .None
+            }
+        }
+    } else {
+        if has_alpha {
+            let src = RgbaImage { width: sw, height: sh, data: rgba8 }
+            let dst = mi_resize_rgba8_to(move src, w, h)?
+            let rgb = mi_rgba_over_black(dst)?
+            mi_encode_jpeg(rgb, 92u8)?
+        } else {
+            let rgb_data = mi_rgba_drop_alpha(rgba8.view_of(), sw, sh)?
+            let dst = mi_resize_rgb8_to(move rgb_data, w, h)?
+            mi_encode_jpeg(dst, 92u8)?
+        }
+    }
+}
+
+priv fn mi_encode_resized(move dec: MiDecoded, output: str, target: ResizeTarget) -> ResizedImage fails { Error } {
+    let want_png = mi_output_is_png(output)?
+    let MiDecoded { width: source_width, height: source_height, has_alpha, rgba8 } = dec
+    if source_width == 0u32 || source_height == 0u32 {
+        fail err("cannot resize a zero-sized image")
+    }
+    let encoded = match target {
+        ResizeTarget.Model => {
+            if want_png {
+                let (cw, ch) = mi_fitted(source_width, source_height, MODEL_IMAGE_MAX_EDGE)
+                let src = RgbaImage { width: source_width, height: source_height, data: rgba8.clone() }
+                let capped = if cw == source_width && ch == source_height {
+                    src
+                } else {
+                    resize_rgba8(src, cw, ch, ResizeFilter.Lanczos3)?
+                }
+                mi_png_fitted(move capped)?
+            } else if has_alpha {
+                let (cw, ch) = mi_fitted(source_width, source_height, MODEL_IMAGE_MAX_EDGE)
+                let src = RgbaImage { width: source_width, height: source_height, data: rgba8.clone() }
+                let capped = if cw == source_width && ch == source_height {
+                    src
+                } else {
+                    resize_rgba8(src, cw, ch, ResizeFilter.Lanczos3)?
+                }
+                let rgb = mi_rgba_over_black(capped)?
+                mi_jpeg_fitted(move rgb)?
+            } else {
+                let rgb = mi_rgba_drop_alpha(rgba8.view_of(), source_width, source_height)?
+                let capped = mi_capped_rgb8(rgb)?
+                mi_jpeg_fitted(move capped)?
+            }
+        }
+        ResizeTarget.MaxEdge(edge) => {
+            if edge == 0u32 {
+                fail err("max_edge must be at least 1")
+            }
+            let (w, h) = mi_fitted(source_width, source_height, edge)
+            let next_dec = MiDecoded { width: source_width, height: source_height, has_alpha: has_alpha, rgba8: move rgba8 }
+            mi_encode_to_size(move next_dec, has_alpha, w, h, want_png)?
+        }
+        ResizeTarget.Exact { width, height } => {
+            if width == 0u32 || height == 0u32 {
+                fail err("width and height must be at least 1")
+            }
+            let next_dec = MiDecoded { width: source_width, height: source_height, has_alpha: has_alpha, rgba8: move rgba8 }
+            mi_encode_to_size(move next_dec, has_alpha, width, height, want_png)?
+        }
+    }
+    ResizedImage {
+        bytes: encoded.bytes,
+        mime: encoded.mime,
+        width: encoded.width,
+        height: encoded.height,
+        source_width: source_width,
+        source_height: source_height,
+        quality: encoded.quality
+    }
+}
+
+/// Decode an image (PNG, JPEG, WebP, or OpenEXR with optional layer,
+/// converting linear EXR to clipped sRGB8) from bytes and encode it resized
+/// for output's extension (.png, .jpg, .jpeg).
+pub fn resize_image_bytes(
+    input_label: str,
+    bytes: [u8],
+    output: str,
+    target: ResizeTarget,
+    layer: Option<str>
+) -> ResizedImage fails { Error } {
+    let dec = mi_decode_labeled(bytes, input_label, layer)?
+    mi_encode_resized(move dec, output, target)?
+}
+
+/// Decode input (PNG, JPEG, WebP, or OpenEXR with optional layer), resize
+/// according to target, and write the encoded image to output (creating
+/// missing parent directories).
+pub fn resize_image_file(
+    input: str,
+    output: str,
+    target: ResizeTarget,
+    layer: Option<str>
+) -> ResizedImage needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read(input) catch {
+        e => fail io_err(e)
+    }
+    let dec = mi_decode_labeled(bytes, input, layer)?
+    let resized = mi_encode_resized(dec, output, target)?
+    if path_parent(output) is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                e => fail err("cannot create ${parent}: ${e.kind}")
+            }
+        }
+    }
+    std.sys.Fs.write(output, resized.bytes) catch {
+        e => fail err("cannot write ${output}: ${e.kind}")
+    }
+    resized
+}

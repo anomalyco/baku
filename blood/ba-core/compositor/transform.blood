@@ -1,0 +1,1367 @@
+/// Transform, math, vector math, mapping, and utility compositor nodes.
+namespace ba_core.compositor
+
+priv fn ct_max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn ct_min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn ct_clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn ct_safe_div(a: f32, b: f32) -> f32 {
+    if b != 0.0f32 { a / b } else { 0.0f32 }
+}
+
+priv fn ct_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a * (1.0f32 - t) + b * t
+}
+
+priv fn ct_lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let inv = 1.0f32 - t
+    [
+        a[0] * inv + b[0] * t,
+        a[1] * inv + b[1] * t,
+        a[2] * inv + b[2] * t,
+        a[3] * inv + b[3] * t,
+    ]
+}
+
+priv fn ct_luminance(c: [f32; 4]) -> f32 {
+    c[0] * 0.2126f32 + c[1] * 0.7152f32 + c[2] * 0.0722f32
+}
+
+priv fn ct_rem_f32(a: f32, b: f32) -> f32 {
+    if b != 0.0f32 {
+        a - b * std.f32.trunc(a / b)
+    } else {
+        0.0f32
+    }
+}
+
+priv fn ct_common_domain2(a: CompValue, b: CompValue) -> Option<(u64, u64)> {
+    match a.dims() {
+        .Some(d) => return .Some(d),
+        .None => {}
+    }
+    match b.dims() {
+        .Some(d) => return .Some(d),
+        .None => {}
+    }
+    .None
+}
+
+priv fn ct_common_domain3(a: CompValue, b: CompValue, c: CompValue) -> Option<(u64, u64)> {
+    match a.dims() {
+        .Some(d) => return .Some(d),
+        .None => {}
+    }
+    match b.dims() {
+        .Some(d) => return .Some(d),
+        .None => {}
+    }
+    match c.dims() {
+        .Some(d) => return .Some(d),
+        .None => {}
+    }
+    .None
+}
+
+priv fn ct_common_domain4(
+    a: CompValue,
+    b: CompValue,
+    c: CompValue,
+    d: CompValue,
+) -> Option<(u64, u64)> {
+    match a.dims() {
+        .Some(v) => return .Some(v),
+        .None => {}
+    }
+    match b.dims() {
+        .Some(v) => return .Some(v),
+        .None => {}
+    }
+    match c.dims() {
+        .Some(v) => return .Some(v),
+        .None => {}
+    }
+    match d.dims() {
+        .Some(v) => return .Some(v),
+        .None => {}
+    }
+    .None
+}
+
+priv fn ct_common_domain6(
+    a: CompValue,
+    b: CompValue,
+    c: CompValue,
+    d: CompValue,
+    e: CompValue,
+    f: CompValue,
+) -> Option<(u64, u64)> {
+    match a.dims() {
+        .Some(v) => return .Some(v),
+        .None => {}
+    }
+    match b.dims() {
+        .Some(v) => return .Some(v),
+        .None => {}
+    }
+    match c.dims() {
+        .Some(v) => return .Some(v),
+        .None => {}
+    }
+    match d.dims() {
+        .Some(v) => return .Some(v),
+        .None => {}
+    }
+    match e.dims() {
+        .Some(v) => return .Some(v),
+        .None => {}
+    }
+    match f.dims() {
+        .Some(v) => return .Some(v),
+        .None => {}
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 2D Transforms (Translate, Rotate, Scale, Transform, Crop, Flip, Map UV, Displace)
+// ---------------------------------------------------------------------------
+
+/// Apply an affine transform around the image center (in Blender bottom-left
+/// pixel coordinates: +X right, +Y up, +angle counter-clockwise).
+pub fn eval_transform(
+    img: CompValue,
+    tx: f32,
+    ty: f32,
+    angle: f32,
+    sx: f32,
+    sy: f32,
+    interp: Interpolation,
+    ext_x: ExtensionMode,
+    ext_y: ExtensionMode,
+    out_dims: Option<(u64, u64)>,
+) -> CompValue {
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    if src.is_empty() {
+        return img.clone()
+    }
+    let sw = src.width
+    let sh = src.height
+    let dims: (u64, u64) = match out_dims {
+        .Some(d) => {
+            let aw = d.0
+            let ah = d.1
+            (aw, ah)
+        }
+        .None => (sw, sh),
+    }
+    let dw = dims.0
+    let dh = dims.1
+    if dw == 0u64 || dh == 0u64 {
+        return CompValue.image(FloatImage.new(dw, dh))
+    }
+    if sx.abs() < 1e-8f32 || sy.abs() < 1e-8f32 {
+        return CompValue.image(FloatImage.new(dw, dh))
+    }
+    let inv_sx = 1.0f32 / sx
+    let inv_sy = 1.0f32 / sy
+    let sc_pair = std.f32.sin_cos(angle)
+    let sa = sc_pair.0
+    let ca = sc_pair.1
+    let dcx = dw.to_f32() * 0.5f32
+    let dcy = dh.to_f32() * 0.5f32
+    let scx = sw.to_f32() * 0.5f32
+    let scy = sh.to_f32() * 0.5f32
+    let out = FloatImage.new(dw, dh)
+    let y: u64 = 0u64
+    while y < dh {
+        // Convert top-left y to Blender bottom-left center-relative dy.
+        let by = (dh - 1u64 - y).to_f32() + 0.5f32
+        let oy = by - dcy - ty
+        let x: u64 = 0u64
+        while x < dw {
+            let bx = x.to_f32() + 0.5f32
+            let ox = bx - dcx - tx
+            // Inverse rotate by -angle, then inverse scale.
+            let rx = (ox * ca + oy * sa) * inv_sx
+            let ry = (-ox * sa + oy * ca) * inv_sy
+            let sbx = rx + scx
+            let sby = ry + scy
+            // Convert back to top-left pixel-center coordinate.
+            let px = sbx - 0.5f32
+            let py = (sh.to_f32() - sby) - 0.5f32
+            out.pixels[y * dw + x] = src.sample_pixel(px, py, interp, ext_x, ext_y)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    CompValue.image(out)
+}
+
+pub fn eval_scale(
+    img: CompValue,
+    scale_type: i32,
+    x: f32,
+    y: f32,
+    frame_type: i32,
+    interp: Interpolation,
+    ext_x: ExtensionMode,
+    ext_y: ExtensionMode,
+    render_dims: (u64, u64),
+) -> CompValue {
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    let sw = (if src.width < 1u64 { 1u64 } else { src.width }).to_f32()
+    let sh = (if src.height < 1u64 { 1u64 } else { src.height }).to_f32()
+    let rwi = render_dims.0
+    let rhi = render_dims.1
+    let rw = (if rwi < 1u64 { 1u64 } else { rwi }).to_f32()
+    let rh = (if rhi < 1u64 { 1u64 } else { rhi }).to_f32()
+    let res: (f32, f32, Option<(u64, u64)>) = match scale_type {
+        1 => (x / sw, y / sh, .None), // Absolute
+        2 => (x / 100.0f32, y / 100.0f32, .None), // Render Percent
+        3 => {
+            // Render Size (0=Stretch, 1=Fit, 2=Crop)
+            let rx = rw / sw
+            let ry = rh / sh
+            let fxy: (f32, f32) = match frame_type {
+                1 => {
+                    let s = ct_min_f32(rx, ry)
+                    (s, s)
+                }
+                2 => {
+                    let s = ct_max_f32(rx, ry)
+                    (s, s)
+                }
+                _ => (rx, ry),
+            }
+            (fxy.0, fxy.1, .Some((rwi, rhi)))
+        }
+        _ => (x, y, .None), // Relative
+    }
+    eval_transform(img, 0.0f32, 0.0f32, 0.0f32, res.0, res.1, interp, ext_x, ext_y, res.2)
+}
+
+pub fn eval_crop(
+    img: CompValue,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    alpha_crop: bool,
+) -> CompValue {
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    if src.is_empty() {
+        return img.clone()
+    }
+    let sw = src.width
+    let sh = src.height
+    let x0_raw = if x > 0i32 { x.to_u64() } else { 0u64 }
+    let y0_b_raw = if y > 0i32 { y.to_u64() } else { 0u64 }
+    let wpos = if width > 0i32 { width } else { 0i32 }
+    let hpos = if height > 0i32 { height } else { 0i32 }
+    let x1_s = std.i32.saturating_add(x, wpos)
+    let y1_s = std.i32.saturating_add(y, hpos)
+    let x1_raw = if x1_s > 0i32 { x1_s.to_u64() } else { 0u64 }
+    let y1_b_raw = if y1_s > 0i32 { y1_s.to_u64() } else { 0u64 }
+    let x0 = if x0_raw > sw { sw } else { x0_raw }
+    let x1 = if x1_raw > sw { sw } else { x1_raw }
+    let y0_b = if y0_b_raw > sh { sh } else { y0_b_raw }
+    let y1_b = if y1_b_raw > sh { sh } else { y1_b_raw }
+    if alpha_crop {
+        let out = FloatImage.new(sw, sh)
+        let ty: u64 = 0u64
+        while ty < sh {
+            let by = sh - 1u64 - ty
+            if by >= y0_b && by < y1_b {
+                let tx: u64 = 0u64
+                while tx < sw {
+                    if tx >= x0 && tx < x1 {
+                        out.pixels[ty * sw + tx] = src.get(tx, ty)
+                    }
+                    tx += 1u64
+                }
+            }
+            ty += 1u64
+        }
+        return CompValue.image(out)
+    }
+    let cw_raw = std.u64.saturating_sub(x1, x0)
+    let ch_raw = std.u64.saturating_sub(y1_b, y0_b)
+    let cw = if cw_raw < 1u64 { 1u64 } else { cw_raw }
+    let ch = if ch_raw < 1u64 { 1u64 } else { ch_raw }
+    let out = FloatImage.new(cw, ch)
+    let oy: u64 = 0u64
+    while oy < ch {
+        let by = y0_b + (ch - 1u64 - oy)
+        if by < sh {
+            let sy = sh - 1u64 - by
+            let ox: u64 = 0u64
+            while ox < cw {
+                let sx = x0 + ox
+                if sx < sw {
+                    out.pixels[oy * cw + ox] = src.get(sx, sy)
+                }
+                ox += 1u64
+            }
+        }
+        oy += 1u64
+    }
+    CompValue.image(out)
+}
+
+pub fn eval_flip(img: CompValue, flip_x: bool, flip_y: bool) -> CompValue {
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    if src.is_empty() || (!flip_x && !flip_y) {
+        return img.clone()
+    }
+    let w = src.width
+    let h = src.height
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let sy = if flip_y { h - 1u64 - y } else { y }
+        let x: u64 = 0u64
+        while x < w {
+            let sx = if flip_x { w - 1u64 - x } else { x }
+            out.pixels[y * w + x] = src.get(sx, sy)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    CompValue.image(out)
+}
+
+pub fn eval_map_uv(
+    img: CompValue,
+    uv: CompValue,
+    interp: Interpolation,
+    ext_x: ExtensionMode,
+    ext_y: ExtensionMode,
+) -> CompValue {
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    let dims: (u64, u64) = match uv.dims() {
+        .Some(d) => {
+            let dw = d.0
+            let dh = d.1
+            (dw, dh)
+        }
+        .None => (src.width, src.height),
+    }
+    let w = dims.0
+    let h = dims.1
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let c = uv.at(x, y, w, h)
+            // Blender UV v=0 is bottom, so flip to top-left v = 1 - c[1].
+            out.pixels[y * w + x] = src.sample_uv(c[0], 1.0f32 - c[1], interp, ext_x, ext_y)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    CompValue.image(out)
+}
+
+pub fn eval_displace(
+    img: CompValue,
+    disp: CompValue,
+    interp: Interpolation,
+    ext_x: ExtensionMode,
+    ext_y: ExtensionMode,
+) -> CompValue {
+    let src = match img {
+        .Image(s) => s,
+        _ => { return img.clone() },
+    }
+    let w = src.width
+    let h = src.height
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let dv = disp.at(x, y, w, h)
+            // In Blender, displacement subtracts (dx, dy) in bottom-left pixel space.
+            let sx = x.to_f32() - dv[0]
+            let sy = y.to_f32() + dv[1]
+            out.pixels[y * w + x] = src.sample_pixel(sx, sy, interp, ext_x, ext_y)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    CompValue.image(out)
+}
+
+// ---------------------------------------------------------------------------
+// Math (all 41 NODE_MATH_* operations)
+// ---------------------------------------------------------------------------
+
+priv fn ct_wrap_f32(val: f32, max_v: f32, min_v: f32) -> f32 {
+    let range = max_v - min_v
+    if range != 0.0f32 {
+        val - (range * std.f32.floor((val - min_v) / range))
+    } else {
+        min_v
+    }
+}
+
+priv fn ct_pingpong(a: f32, b: f32) -> f32 {
+    if b != 0.0f32 {
+        let t = (a - b) / (b * 2.0f32)
+        ((t - std.f32.floor(t)) * b * 2.0f32 - b).abs()
+    } else {
+        0.0f32
+    }
+}
+
+priv fn ct_smoothmin(a: f32, b: f32, k: f32) -> f32 {
+    if k != 0.0f32 {
+        let h = ct_max_f32(k - (a - b).abs(), 0.0f32) / k
+        a.min(b) - h * h * h * k * (1.0f32 / 6.0f32)
+    } else {
+        a.min(b)
+    }
+}
+
+pub fn math_op(op: i32, a: f32, b: f32, c: f32, clamp: bool) -> f32 {
+    let v: f32 = match op {
+        0 => a + b,
+        1 => a - b,
+        2 => a * b,
+        3 => ct_safe_div(a, b),
+        4 => std.f32.sin(a),
+        5 => std.f32.cos(a),
+        6 => std.f32.tan(a),
+        7 => std.f32.asin(a.clamp(-1.0f32, 1.0f32)),
+        8 => std.f32.acos(a.clamp(-1.0f32, 1.0f32)),
+        9 => std.f32.atan(a),
+        10 => {
+            if a >= 0.0f32 {
+                std.f32.pow(a, b)
+            } else {
+                let bi = std.f32.trunc(b)
+                if (b - bi).abs() < 1e-6f32 {
+                    std.f32.pow(a, bi)
+                } else {
+                    0.0f32
+                }
+            }
+        }
+        11 => {
+            if a > 0.0f32 && b > 0.0f32 {
+                ct_safe_div(std.f32.ln(a), std.f32.ln(b))
+            } else {
+                0.0f32
+            }
+        }
+        12 => a.min(b),
+        13 => a.max(b),
+        14 => std.f32.floor(a + 0.5f32),
+        15 => if a < b { 1.0f32 } else { 0.0f32 },
+        16 => if a > b { 1.0f32 } else { 0.0f32 },
+        17 => ct_rem_f32(a, b),
+        18 => a.abs(),
+        19 => std.f32.atan2(a, b),
+        20 => std.f32.floor(a),
+        21 => std.f32.ceil(a),
+        22 => a - std.f32.floor(a),
+        23 => if a > 0.0f32 { std.f32.sqrt(a) } else { 0.0f32 },
+        24 => if a > 0.0f32 { 1.0f32 / std.f32.sqrt(a) } else { 0.0f32 },
+        25 => {
+            if a > 0.0f32 {
+                1.0f32
+            } else if a < 0.0f32 {
+                -1.0f32
+            } else {
+                0.0f32
+            }
+        }
+        26 => std.f32.exp(a),
+        27 => ba_core.to_radians_f32(a),
+        28 => ba_core.to_degrees_f32(a),
+        29 => std.f32.sinh(a),
+        30 => std.f32.cosh(a),
+        31 => std.f32.tanh(a),
+        32 => std.f32.trunc(a),
+        33 => if b != 0.0f32 { std.f32.floor(a / b) * b } else { 0.0f32 },
+        34 => ct_wrap_f32(a, b, c),
+        35 => if (a - b).abs() <= ct_max_f32(c, 1e-5f32) { 1.0f32 } else { 0.0f32 },
+        36 => a * b + c,
+        37 => ct_pingpong(a, b),
+        38 => ct_smoothmin(a, b, c),
+        39 => -ct_smoothmin(-a, -b, c),
+        40 => if b != 0.0f32 { a - b * std.f32.floor(a / b) } else { 0.0f32 },
+        _ => a,
+    }
+    if clamp {
+        v.clamp(0.0f32, 1.0f32)
+    } else {
+        v
+    }
+}
+
+pub fn eval_math(op: i32, a: CompValue, b: CompValue, c: CompValue, clamp: bool) -> CompValue {
+    let domain = ct_common_domain3(a, b, c)
+    match domain {
+        .None => {
+            let pa = a.as_single()
+            let pb = b.as_single()
+            let pc = c.as_single()
+            let v = math_op(op, pa[0], pb[0], pc[0], clamp)
+            CompValue.Single([v, v, v, 1.0f32])
+        }
+        .Some(d) => {
+            let w = d.0
+            let h = d.1
+            let out = FloatImage.new(w, h)
+            let y: u64 = 0u64
+            while y < h {
+                let x: u64 = 0u64
+                while x < w {
+                    let pa = a.at(x, y, w, h)
+                    let pb = b.at(x, y, w, h)
+                    let pc = c.at(x, y, w, h)
+                    let v = math_op(op, pa[0], pb[0], pc[0], clamp)
+                    out.pixels[y * w + x] = [v, v, v, 1.0f32]
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            CompValue.image(out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vector Math (all 30 NODE_VECTOR_MATH_* operations)
+// ---------------------------------------------------------------------------
+
+priv fn ct_dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn ct_len3(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(ct_dot3(a, a))
+}
+
+priv fn ct_norm3(a: [f32; 3]) -> [f32; 3] {
+    let l = ct_len3(a)
+    if l > 0.0f32 {
+        [a[0] / l, a[1] / l, a[2] / l]
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn ct_vector_math_apply(
+    op: i32,
+    pa: [f32; 4],
+    pb: [f32; 4],
+    pc: [f32; 4],
+    s: f32,
+) -> ([f32; 3], f32) {
+    let va: [f32; 3] = [pa[0], pa[1], pa[2]]
+    let vb: [f32; 3] = [pb[0], pb[1], pb[2]]
+    let vc: [f32; 3] = [pc[0], pc[1], pc[2]]
+    match op {
+        0 => ([va[0] + vb[0], va[1] + vb[1], va[2] + vb[2]], 0.0f32),
+        1 => ([va[0] - vb[0], va[1] - vb[1], va[2] - vb[2]], 0.0f32),
+        2 => ([va[0] * vb[0], va[1] * vb[1], va[2] * vb[2]], 0.0f32),
+        3 => (
+            [
+                ct_safe_div(va[0], vb[0]),
+                ct_safe_div(va[1], vb[1]),
+                ct_safe_div(va[2], vb[2]),
+            ],
+            0.0f32,
+        ),
+        4 => (
+            [
+                va[1] * vb[2] - va[2] * vb[1],
+                va[2] * vb[0] - va[0] * vb[2],
+                va[0] * vb[1] - va[1] * vb[0],
+            ],
+            0.0f32,
+        ),
+        5 => {
+            let l2 = ct_dot3(vb, vb)
+            if l2 != 0.0f32 {
+                let k = ct_dot3(va, vb) / l2
+                ([vb[0] * k, vb[1] * k, vb[2] * k], 0.0f32)
+            } else {
+                ([0.0f32; 3], 0.0f32)
+            }
+        }
+        6 => {
+            let n = ct_norm3(vb)
+            let k = 2.0f32 * ct_dot3(va, n)
+            ([va[0] - k * n[0], va[1] - k * n[1], va[2] - k * n[2]], 0.0f32)
+        }
+        7 => ([0.0f32; 3], ct_dot3(va, vb)),
+        8 => (
+            [0.0f32; 3],
+            ct_len3([va[0] - vb[0], va[1] - vb[1], va[2] - vb[2]]),
+        ),
+        9 => ([0.0f32; 3], ct_len3(va)),
+        10 => ([va[0] * s, va[1] * s, va[2] * s], 0.0f32),
+        11 => (ct_norm3(va), 0.0f32),
+        12 => (
+            [
+                if vb[0] != 0.0f32 { std.f32.floor(va[0] / vb[0]) * vb[0] } else { 0.0f32 },
+                if vb[1] != 0.0f32 { std.f32.floor(va[1] / vb[1]) * vb[1] } else { 0.0f32 },
+                if vb[2] != 0.0f32 { std.f32.floor(va[2] / vb[2]) * vb[2] } else { 0.0f32 },
+            ],
+            0.0f32,
+        ),
+        13 => ([std.f32.floor(va[0]), std.f32.floor(va[1]), std.f32.floor(va[2])], 0.0f32),
+        14 => ([std.f32.ceil(va[0]), std.f32.ceil(va[1]), std.f32.ceil(va[2])], 0.0f32),
+        15 => (
+            [
+                ct_rem_f32(va[0], vb[0]),
+                ct_rem_f32(va[1], vb[1]),
+                ct_rem_f32(va[2], vb[2]),
+            ],
+            0.0f32,
+        ),
+        16 => (
+            [
+                va[0] - std.f32.floor(va[0]),
+                va[1] - std.f32.floor(va[1]),
+                va[2] - std.f32.floor(va[2]),
+            ],
+            0.0f32,
+        ),
+        17 => ([va[0].abs(), va[1].abs(), va[2].abs()], 0.0f32),
+        18 => ([va[0].min(vb[0]), va[1].min(vb[1]), va[2].min(vb[2])], 0.0f32),
+        19 => ([va[0].max(vb[0]), va[1].max(vb[1]), va[2].max(vb[2])], 0.0f32),
+        20 => (
+            [
+                ct_wrap_f32(va[0], vb[0], vc[0]),
+                ct_wrap_f32(va[1], vb[1], vc[1]),
+                ct_wrap_f32(va[2], vb[2], vc[2]),
+            ],
+            0.0f32,
+        ),
+        21 => ([std.f32.sin(va[0]), std.f32.sin(va[1]), std.f32.sin(va[2])], 0.0f32),
+        22 => ([std.f32.cos(va[0]), std.f32.cos(va[1]), std.f32.cos(va[2])], 0.0f32),
+        23 => ([std.f32.tan(va[0]), std.f32.tan(va[1]), std.f32.tan(va[2])], 0.0f32),
+        24 => {
+            let n = ct_norm3(vb)
+            let eta = if s != 0.0f32 { 1.0f32 / s } else { 0.0f32 }
+            let ndi = ct_dot3(n, va)
+            let k = 1.0f32 - eta * eta * (1.0f32 - ndi * ndi)
+            if k < 0.0f32 {
+                ([0.0f32; 3], 0.0f32)
+            } else {
+                let f = eta * ndi + std.f32.sqrt(k)
+                (
+                    [
+                        eta * va[0] - f * n[0],
+                        eta * va[1] - f * n[1],
+                        eta * va[2] - f * n[2],
+                    ],
+                    0.0f32,
+                )
+            }
+        }
+        25 => {
+            if ct_dot3(vc, vb) < 0.0f32 {
+                (va, 0.0f32)
+            } else {
+                ([-va[0], -va[1], -va[2]], 0.0f32)
+            }
+        }
+        26 => (
+            [
+                va[0] * vb[0] + vc[0],
+                va[1] * vb[1] + vc[1],
+                va[2] * vb[2] + vc[2],
+            ],
+            0.0f32,
+        ),
+        27 => (
+            [
+                math_op(10, va[0], vb[0], 0.0f32, false),
+                math_op(10, va[1], vb[1], 0.0f32, false),
+                math_op(10, va[2], vb[2], 0.0f32, false),
+            ],
+            0.0f32,
+        ),
+        28 => (
+            [
+                math_op(25, va[0], 0.0f32, 0.0f32, false),
+                math_op(25, va[1], 0.0f32, 0.0f32, false),
+                math_op(25, va[2], 0.0f32, 0.0f32, false),
+            ],
+            0.0f32,
+        ),
+        29 => (
+            [
+                std.f32.floor(va[0] + 0.5f32),
+                std.f32.floor(va[1] + 0.5f32),
+                std.f32.floor(va[2] + 0.5f32),
+            ],
+            0.0f32,
+        ),
+        _ => (va, 0.0f32),
+    }
+}
+
+/// Returns (Vector, Value).
+pub fn eval_vector_math(
+    op: i32,
+    a: CompValue,
+    b: CompValue,
+    c: CompValue,
+    scale: CompValue,
+) -> (CompValue, CompValue) {
+    let domain = ct_common_domain4(a, b, c, scale)
+    match domain {
+        .None => {
+            let res = ct_vector_math_apply(op, a.as_single(), b.as_single(), c.as_single(), scale.as_f32())
+            (CompValue.vector(res.0), CompValue.scalar(res.1))
+        }
+        .Some(d) => {
+            let w = d.0
+            let h = d.1
+            let out_v = FloatImage.new(w, h)
+            let out_f = FloatImage.new(w, h)
+            let y: u64 = 0u64
+            while y < h {
+                let x: u64 = 0u64
+                while x < w {
+                    let res = ct_vector_math_apply(
+                        op,
+                        a.at(x, y, w, h),
+                        b.at(x, y, w, h),
+                        c.at(x, y, w, h),
+                        scale.at(x, y, w, h)[0],
+                    )
+                    out_v.pixels[y * w + x] = [res.0[0], res.0[1], res.0[2], 0.0f32]
+                    out_f.pixels[y * w + x] = [res.1, res.1, res.1, 1.0f32]
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            (CompValue.image(out_v), CompValue.image(out_f))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Map Range & Clamp
+// ---------------------------------------------------------------------------
+
+priv fn ct_map_range_scalar(
+    val: f32,
+    fmin: f32,
+    fmax: f32,
+    tmin: f32,
+    tmax: f32,
+    steps: f32,
+    interp: u8,
+    clamp: bool,
+) -> f32 {
+    if fmax == fmin {
+        return 0.0f32
+    }
+    let factor = (val - fmin) / (fmax - fmin)
+    match interp {
+        1 => {
+            // Stepped linear
+            factor = if steps > 0.0f32 {
+                std.f32.floor(factor * (steps + 1.0f32)) / steps
+            } else {
+                0.0f32
+            }
+        }
+        2 => {
+            // Smoothstep
+            let t = factor.clamp(0.0f32, 1.0f32)
+            factor = t * t * (3.0f32 - 2.0f32 * t)
+        }
+        3 => {
+            // Smootherstep
+            let t = factor.clamp(0.0f32, 1.0f32)
+            factor = t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+        }
+        _ => {}
+    }
+    let out = tmin + factor * (tmax - tmin)
+    if clamp && interp < 2u8 {
+        let (lo, hi) = if tmin <= tmax { (tmin, tmax) } else { (tmax, tmin) }
+        out = out.clamp(lo, hi)
+    }
+    out
+}
+
+priv fn ct_map_range_apply(
+    is_vector: bool,
+    interp: u8,
+    clamp: bool,
+    v: [f32; 4],
+    a: [f32; 4],
+    b: [f32; 4],
+    c: [f32; 4],
+    d: [f32; 4],
+    s: [f32; 4],
+) -> [f32; 4] {
+    if is_vector {
+        [
+            ct_map_range_scalar(v[0], a[0], b[0], c[0], d[0], s[0], interp, clamp),
+            ct_map_range_scalar(v[1], a[1], b[1], c[1], d[1], s[1], interp, clamp),
+            ct_map_range_scalar(v[2], a[2], b[2], c[2], d[2], s[2], interp, clamp),
+            0.0f32,
+        ]
+    } else {
+        let r = ct_map_range_scalar(v[0], a[0], b[0], c[0], d[0], s[0], interp, clamp)
+        [r, r, r, 1.0f32]
+    }
+}
+
+pub fn eval_map_range(
+    val: CompValue,
+    fmin: CompValue,
+    fmax: CompValue,
+    tmin: CompValue,
+    tmax: CompValue,
+    steps: CompValue,
+    interp: u8,
+    clamp: bool,
+    is_vector: bool,
+) -> CompValue {
+    let domain = ct_common_domain6(val, fmin, fmax, tmin, tmax, steps)
+    match domain {
+        .None => {
+            let px = ct_map_range_apply(
+                is_vector,
+                interp,
+                clamp,
+                val.as_single(),
+                fmin.as_single(),
+                fmax.as_single(),
+                tmin.as_single(),
+                tmax.as_single(),
+                steps.as_single(),
+            )
+            CompValue.Single(px)
+        }
+        .Some(d) => {
+            let w = d.0
+            let h = d.1
+            let out = FloatImage.new(w, h)
+            let y: u64 = 0u64
+            while y < h {
+                let x: u64 = 0u64
+                while x < w {
+                    out.pixels[y * w + x] = ct_map_range_apply(
+                        is_vector,
+                        interp,
+                        clamp,
+                        val.at(x, y, w, h),
+                        fmin.at(x, y, w, h),
+                        fmax.at(x, y, w, h),
+                        tmin.at(x, y, w, h),
+                        tmax.at(x, y, w, h),
+                        steps.at(x, y, w, h),
+                    )
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            CompValue.image(out)
+        }
+    }
+}
+
+pub fn eval_clamp(val: CompValue, min_v: CompValue, max_v: CompValue, range_mode: bool) -> CompValue {
+    let domain = ct_common_domain3(val, min_v, max_v)
+    match domain {
+        .None => {
+            let v = val.as_single()
+            let mn = min_v.as_single()
+            let mx = max_v.as_single()
+            let lo_hi: (f32, f32) = if range_mode && mn[0] > mx[0] {
+                (mx[0], mn[0])
+            } else {
+                (mn[0], mx[0])
+            }
+            let r = v[0].max(lo_hi.0).min(lo_hi.1)
+            CompValue.Single([r, r, r, 1.0f32])
+        }
+        .Some(d) => {
+            let w = d.0
+            let h = d.1
+            let out = FloatImage.new(w, h)
+            let y: u64 = 0u64
+            while y < h {
+                let x: u64 = 0u64
+                while x < w {
+                    let v = val.at(x, y, w, h)
+                    let mn = min_v.at(x, y, w, h)
+                    let mx = max_v.at(x, y, w, h)
+                    let lo_hi: (f32, f32) = if range_mode && mn[0] > mx[0] {
+                        (mx[0], mn[0])
+                    } else {
+                        (mn[0], mx[0])
+                    }
+                    let r = v[0].max(lo_hi.0).min(lo_hi.1)
+                    out.pixels[y * w + x] = [r, r, r, 1.0f32]
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            CompValue.image(out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Levels, Normalize, Image Coordinates, Z Combine, Split, Separate/Combine XYZ
+// ---------------------------------------------------------------------------
+
+priv fn ct_pick_channel(c: [f32; 4], channel: i32) -> f32 {
+    match channel {
+        2 => c[0],
+        3 => c[1],
+        4 => c[2],
+        5 => ct_luminance(c),
+        _ => (c[0] + c[1] + c[2]) / 3.0f32,
+    }
+}
+
+/// Returns (Mean, StdDev, Min, Max).
+/// channel: 1 = Luminance (avg RGB), 2 = R, 3 = G, 4 = B, 5 = Luminance BT.709.
+pub fn eval_levels(img: CompValue, channel: i32) -> [CompValue; 4] {
+    let src = match img {
+        .Image(s) => s,
+        _ => {
+            let v = ct_pick_channel(img.as_single(), channel)
+            return [
+                CompValue.scalar(v),
+                CompValue.scalar(0.0f32),
+                CompValue.scalar(v),
+                CompValue.scalar(v),
+            ]
+        }
+    }
+    if src.is_empty() {
+        return [
+            CompValue.scalar(0.0f32),
+            CompValue.scalar(0.0f32),
+            CompValue.scalar(0.0f32),
+            CompValue.scalar(0.0f32),
+        ]
+    }
+    let n = src.pixels.len().to_f64()
+    let sum = 0.0f64
+    let sum2 = 0.0f64
+    let mn = std.f32.INFINITY
+    let mx = std.f32.NEG_INFINITY
+    let i: u64 = 0u64
+    while i < src.pixels.len() {
+        let v = ct_pick_channel(src.pixels[i], channel)
+        let vd = v.to_f64()
+        sum += vd
+        sum2 += vd * vd
+        if v < mn { mn = v }
+        if v > mx { mx = v }
+        i += 1u64
+    }
+    let mean = sum / n
+    let var = sum2 / n - mean * mean
+    let var0 = if var > 0.0f64 { var } else { 0.0f64 }
+    [
+        CompValue.scalar(mean.to_f32()),
+        CompValue.scalar(std.f64.sqrt(var0).to_f32()),
+        CompValue.scalar(mn),
+        CompValue.scalar(mx),
+    ]
+}
+
+pub fn eval_normalize(val: CompValue) -> CompValue {
+    let src = match val {
+        .Image(s) => s,
+        _ => { return CompValue.scalar(0.0f32) },
+    }
+    if src.is_empty() {
+        return val.clone()
+    }
+    let mn = std.f32.INFINITY
+    let mx = std.f32.NEG_INFINITY
+    let i: u64 = 0u64
+    while i < src.pixels.len() {
+        let c0 = src.pixels[i][0]
+        if c0 < mn { mn = c0 }
+        if c0 > mx { mx = c0 }
+        i += 1u64
+    }
+    let span = mx - mn
+    let scale = if span != 0.0f32 && std.f32.is_finite(span) {
+        1.0f32 / span
+    } else {
+        0.0f32
+    }
+    let out = FloatImage.new(src.width, src.height)
+    let j: u64 = 0u64
+    while j < src.pixels.len() {
+        let v = ((src.pixels[j][0] - mn) * scale).clamp(0.0f32, 1.0f32)
+        out.pixels[j] = [v, v, v, 1.0f32]
+        j += 1u64
+    }
+    CompValue.image(out)
+}
+
+/// Returns (Uniform, Normalized, Pixel) in Blender bottom-left coordinates.
+pub fn eval_image_coordinates(img: CompValue) -> (CompValue, CompValue, CompValue) {
+    let dims: (u64, u64) = match img.dims() {
+        .Some(d) => {
+            let dw = d.0
+            let dh = d.1
+            (dw, dh)
+        }
+        .None => {
+            return (
+                CompValue.vector([0.0f32, 0.0f32, 0.0f32]),
+                CompValue.vector([0.0f32, 0.0f32, 0.0f32]),
+                CompValue.vector([0.0f32, 0.0f32, 0.0f32]),
+            )
+        }
+    }
+    let w = dims.0
+    let h = dims.1
+    let wf = (if w < 1u64 { 1u64 } else { w }).to_f32()
+    let hf = (if h < 1u64 { 1u64 } else { h }).to_f32()
+    let max_d = ct_max_f32(wf, hf)
+    let uni = FloatImage.new(w, h)
+    let norm = FloatImage.new(w, h)
+    let pix = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let by = (h - 1u64 - y).to_f32()
+        let ny = (by + 0.5f32) / hf
+        let uy = (by + 0.5f32 - hf * 0.5f32) / (max_d * 0.5f32)
+        let x: u64 = 0u64
+        while x < w {
+            let xf = x.to_f32()
+            let nx = (xf + 0.5f32) / wf
+            let ux = (xf + 0.5f32 - wf * 0.5f32) / (max_d * 0.5f32)
+            let idx = y * w + x
+            uni.pixels[idx] = [ux, uy, 0.0f32, 0.0f32]
+            norm.pixels[idx] = [nx, ny, 0.0f32, 0.0f32]
+            pix.pixels[idx] = [xf, by, 0.0f32, 0.0f32]
+            x += 1u64
+        }
+        y += 1u64
+    }
+    (
+        CompValue.image(uni),
+        CompValue.image(norm),
+        CompValue.image(pix),
+    )
+}
+
+priv fn ct_extract_channel(v: CompValue, ch: u64) -> CompValue {
+    match v {
+        .Single(p) => {
+            let x = p[ch]
+            CompValue.Single([x, x, x, 1.0f32])
+        }
+        .Image(src) => {
+            let out = FloatImage.new(src.width, src.height)
+            let i: u64 = 0u64
+            while i < src.pixels.len() {
+                let x = src.pixels[i][ch]
+                out.pixels[i] = [x, x, x, 1.0f32]
+                i += 1u64
+            }
+            CompValue.image(out)
+        }
+    }
+}
+
+pub fn eval_separate_xyz(v: CompValue) -> [CompValue; 3] {
+    [
+        ct_extract_channel(v, 0u64),
+        ct_extract_channel(v, 1u64),
+        ct_extract_channel(v, 2u64),
+    ]
+}
+
+pub fn eval_combine_xyz(x: CompValue, y: CompValue, z: CompValue) -> CompValue {
+    let domain = ct_common_domain3(x, y, z)
+    match domain {
+        .None => {
+            let px = x.as_single()
+            let py = y.as_single()
+            let pz = z.as_single()
+            CompValue.Single([px[0], py[0], pz[0], 0.0f32])
+        }
+        .Some(d) => {
+            let w = d.0
+            let h = d.1
+            let out = FloatImage.new(w, h)
+            let yy: u64 = 0u64
+            while yy < h {
+                let xx: u64 = 0u64
+                while xx < w {
+                    let px = x.at(xx, yy, w, h)
+                    let py = y.at(xx, yy, w, h)
+                    let pz = z.at(xx, yy, w, h)
+                    out.pixels[yy * w + xx] = [px[0], py[0], pz[0], 0.0f32]
+                    xx += 1u64
+                }
+                yy += 1u64
+            }
+            CompValue.image(out)
+        }
+    }
+}
+
+priv fn ct_z_combine_apply(
+    use_alpha: bool,
+    ca: [f32; 4],
+    da: f32,
+    cb: [f32; 4],
+    db: f32,
+) -> ([f32; 4], f32) {
+    let a_front = da <= db
+    let fg: [f32; 4] = if a_front { ca } else { cb }
+    let bg: [f32; 4] = if a_front { cb } else { ca }
+    let df = if a_front { da } else { db }
+    let dbg = if a_front { db } else { da }
+    if use_alpha {
+        let fa = fg[3].clamp(0.0f32, 1.0f32)
+        let inv = 1.0f32 - fa
+        (
+            [
+                fg[0] + bg[0] * inv,
+                fg[1] + bg[1] * inv,
+                fg[2] + bg[2] * inv,
+                fg[3] + bg[3] * inv,
+            ],
+            ct_lerp(dbg, df, fa),
+        )
+    } else {
+        (fg, df)
+    }
+}
+
+pub fn eval_z_combine(
+    a: CompValue,
+    za: CompValue,
+    b: CompValue,
+    zb: CompValue,
+    use_alpha: bool,
+) -> (CompValue, CompValue) {
+    let domain = ct_common_domain4(a, za, b, zb)
+    match domain {
+        .None => {
+            let res = ct_z_combine_apply(use_alpha, a.as_single(), za.as_f32(), b.as_single(), zb.as_f32())
+            (CompValue.color(res.0), CompValue.scalar(res.1))
+        }
+        .Some(d) => {
+            let w = d.0
+            let h = d.1
+            let out_c = FloatImage.new(w, h)
+            let out_z = FloatImage.new(w, h)
+            let y: u64 = 0u64
+            while y < h {
+                let x: u64 = 0u64
+                while x < w {
+                    let res = ct_z_combine_apply(
+                        use_alpha,
+                        a.at(x, y, w, h),
+                        za.at(x, y, w, h)[0],
+                        b.at(x, y, w, h),
+                        zb.at(x, y, w, h)[0],
+                    )
+                    out_c.pixels[y * w + x] = res.0
+                    out_z.pixels[y * w + x] = [res.1, res.1, res.1, 1.0f32]
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            (CompValue.image(out_c), CompValue.image(out_z))
+        }
+    }
+}
+
+pub fn eval_split(
+    a: CompValue,
+    b: CompValue,
+    pos: [f32; 2],
+    rotation: f32,
+    default_dims: (u64, u64),
+) -> CompValue {
+    let dims: (u64, u64) = match ct_common_domain2(a, b) {
+        .Some(d) => {
+            let dw = d.0
+            let dh = d.1
+            (dw, dh)
+        }
+        .None => {
+            let dw = default_dims.0
+            let dh = default_dims.1
+            (dw, dh)
+        }
+    }
+    let w = dims.0
+    let h = dims.1
+    let sc_pair = std.f32.sin_cos(rotation)
+    let sa = sc_pair.0
+    let ca = sc_pair.1
+    let wf = (if w < 1u64 { 1u64 } else { w }).to_f32()
+    let hf = (if h < 1u64 { 1u64 } else { h }).to_f32()
+    let out = FloatImage.new(w, h)
+    let y: u64 = 0u64
+    while y < h {
+        let by = ((h - 1u64 - y).to_f32() + 0.5f32) / hf - pos[1]
+        let x: u64 = 0u64
+        while x < w {
+            let bx = (x.to_f32() + 0.5f32) / wf - pos[0]
+            let side = bx * ca + by * sa
+            if side >= 0.0f32 {
+                out.pixels[y * w + x] = a.at(x, y, w, h)
+            } else {
+                out.pixels[y * w + x] = b.at(x, y, w, h)
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    CompValue.image(out)
+}
+
+pub fn eval_switch(cond: CompValue, off: CompValue, on: CompValue) -> CompValue {
+    if cond.is_single() {
+        return if cond.as_bool() { on.clone() } else { off.clone() }
+    }
+    let domain = ct_common_domain3(cond, off, on)
+    match domain {
+        .None => {
+            let c = cond.as_single()
+            let a = off.as_single()
+            let b = on.as_single()
+            CompValue.Single(if c[0] > 0.5f32 { b } else { a })
+        }
+        .Some(d) => {
+            let w = d.0
+            let h = d.1
+            let out = FloatImage.new(w, h)
+            let y: u64 = 0u64
+            while y < h {
+                let x: u64 = 0u64
+                while x < w {
+                    let c = cond.at(x, y, w, h)
+                    let a = off.at(x, y, w, h)
+                    let b = on.at(x, y, w, h)
+                    out.pixels[y * w + x] = if c[0] > 0.5f32 { b } else { a }
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            CompValue.image(out)
+        }
+    }
+}
+
+pub fn eval_relative_to_pixel(
+    val: CompValue,
+    ref_img: CompValue,
+    ref_dim: i32,
+    is_vector: bool,
+    default_dims: (u64, u64),
+) -> CompValue {
+    let dims: (u64, u64) = match ref_img.dims() {
+        .Some(d) => {
+            let dw = d.0
+            let dh = d.1
+            (dw, dh)
+        }
+        .None => {
+            let dw = default_dims.0
+            let dh = default_dims.1
+            (dw, dh)
+        }
+    }
+    let w = dims.0
+    let h = dims.1
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let sxy: (f32, f32) = match ref_dim {
+        1 => (wf, wf),
+        2 => (hf, hf),
+        3 => {
+            let m = ct_max_f32(wf, hf)
+            (m, m)
+        }
+        4 => {
+            let m = ct_min_f32(wf, hf)
+            (m, m)
+        }
+        5 => {
+            let d = std.f32.sqrt(wf * wf + hf * hf)
+            (d, d)
+        }
+        _ => (wf, hf),
+    }
+    let sx = sxy.0
+    let sy = sxy.1
+    match val {
+        .Single(p) => {
+            if is_vector {
+                CompValue.Single([p[0] * sx, p[1] * sy, 0.0f32, 0.0f32])
+            } else {
+                let r = p[0] * sx
+                CompValue.Single([r, r, r, 1.0f32])
+            }
+        }
+        .Image(src) => {
+            let out = FloatImage.new(src.width, src.height)
+            let i: u64 = 0u64
+            while i < src.pixels.len() {
+                let p = src.pixels[i]
+                if is_vector {
+                    out.pixels[i] = [p[0] * sx, p[1] * sy, 0.0f32, 0.0f32]
+                } else {
+                    let r = p[0] * sx
+                    out.pixels[i] = [r, r, r, 1.0f32]
+                }
+                i += 1u64
+            }
+            CompValue.image(out)
+        }
+    }
+}

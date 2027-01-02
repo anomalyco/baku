@@ -1,0 +1,2282 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.blood_compile
+
+pub const EXPECTED_BLOOD_VERSION: str = "0.0.30"
+pub const BLOOD_CACHE_SUBDIR: str = "blood-cache"
+pub const BLOOD_COMPILE_CACHE_SUBDIR: str = "blood-compile-cache"
+pub const MISSING_EXT_FIX_HINT: str = "Install the missing extension into ~/.local/share/baku/extensions/ or <project>/.baku/extensions/, or set BA_EXTENSIONS_DIR to its directory. Run `ba guide --list` to inspect installed extensions (or `ba farm ext add <id> --source <path|url>` for farm workers)."
+
+pub struct BloodCompileError {
+    pub diagnostics: str,
+    pub fix_hint: str,
+}
+
+pub struct BloodToolchainError {
+    pub message: str,
+    pub fix_hint: str,
+}
+
+pub struct CompiledPlugin {
+    pub path: str,
+    pub hash: str,
+    pub cache_hit: bool,
+    pub compile_ms: f64,
+    pub is_direct: bool,
+}
+
+pub struct ExtPkgInput {
+    pub name: str,
+    pub dir: str,
+    pub version: str,
+    pub root: str = "",
+}
+
+pub struct ByteSink {
+    pub bytes: Vec<u8>,
+}
+
+pub fn ByteSink.new() -> ByteSink {
+    ByteSink { bytes: Vec.new<u8>() }
+}
+
+pub fn ByteSink.put_u8(mut s: ByteSink, b: u8) {
+    s.bytes.push(b)
+}
+
+pub fn ByteSink.put_str(mut s: ByteSink, text: str) {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        s.bytes.push(text.byte(i))
+        i = i + 1
+    }
+}
+
+pub fn ByteSink.put_bytes(mut s: ByteSink, data: [u8]) {
+    let i: u64 = 0
+    let n = data.len()
+    while i < n {
+        s.bytes.push(data[i])
+        i = i + 1
+    }
+}
+
+pub fn ByteSink.put_u64_le(mut s: ByteSink, v: u64) {
+    s.put_u8((v & 0xffu64).to_u8())
+    s.put_u8(((v >> 8u64) & 0xffu64).to_u8())
+    s.put_u8(((v >> 16u64) & 0xffu64).to_u8())
+    s.put_u8(((v >> 24u64) & 0xffu64).to_u8())
+    s.put_u8(((v >> 32u64) & 0xffu64).to_u8())
+    s.put_u8(((v >> 40u64) & 0xffu64).to_u8())
+    s.put_u8(((v >> 48u64) & 0xffu64).to_u8())
+    s.put_u8(((v >> 56u64) & 0xffu64).to_u8())
+}
+
+pub fn ByteSink.put_len_str(mut s: ByteSink, text: str) {
+    s.put_u64_le(text.len())
+    s.put_str(text)
+}
+
+pub fn ByteSink.into_vec(move s: ByteSink) -> Vec<u8> {
+    s.bytes
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_alpha_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn eq_str(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    let n = a.len()
+    while i < n {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn starts_with_str(s: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    if plen > s.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < plen {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn ends_with_str(s: str, suffix: str) -> bool {
+    let slen = suffix.len()
+    let n = s.len()
+    if slen > n {
+        return false
+    }
+    let start = n - slen
+    let i: u64 = 0
+    while i < slen {
+        if s.byte(start + i) != suffix.byte(i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn trim_ws(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        if is_ws_byte(s.byte(start)) {
+            start = start + 1
+        } else {
+            break
+        }
+    }
+    let end: u64 = n
+    while end > start {
+        if is_ws_byte(s.byte(end - 1)) {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn find_sub(s: str, needle: str) -> Option<u64> {
+    let n = needle.len()
+    let len = s.len()
+    if n == 0 {
+        return .Some(0u64)
+    }
+    if n > len {
+        return .None
+    }
+    let i: u64 = 0
+    while i <= len - n {
+        let j: u64 = 0
+        let ok = true
+        while j < n {
+            if s.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn replace_all(s: str, pat: str, rep: str) -> str {
+    let plen = pat.len()
+    if plen == 0 {
+        return s.clone()
+    }
+    let out: str = ""
+    let n = s.len()
+    let pos: u64 = 0
+    loop {
+        let rest = s[pos..n]
+        match find_sub(rest, pat) {
+            .Some(found) => {
+                if found > 0 {
+                    out.push(rest[0..found])
+                }
+                out.push(rep)
+                pos = pos + found + plen
+            }
+            .None => {
+                out.push(rest)
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn split_lines(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == '\n' {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s[start..n].clone())
+    out
+}
+
+priv fn join_lines(lines: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(lines[i])
+        i = i + 1
+    }
+    out
+}
+
+priv fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    if !starts_with_str(s, prefix) {
+        return .None
+    }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+priv fn root_pkg(pkg: str) -> str {
+    match find_sub(pkg, ".") {
+        .Some(pos) => pkg[0..pos].clone(),
+        .None => pkg.clone(),
+    }
+}
+
+priv fn is_ident_segment(seg: str) -> bool {
+    let n = seg.len()
+    if n == 0 {
+        return false
+    }
+    let first = seg.byte(0)
+    if !(is_alpha_byte(first) || first == '_') {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = seg.byte(i)
+        if !(is_alpha_byte(b) || is_digit_byte(b) || b == '_') {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn parse_use_package_name(trimmed: str) -> Option<str> {
+    let rest = match strip_prefix_str(trimmed, "use ") {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let without_comment = match find_sub(rest, "//") {
+        .Some(pos) => rest[0..pos].clone(),
+        .None => rest,
+    }
+    let stmt_full = trim_ws(without_comment)
+    let name = if stmt_full.len() > 0 && stmt_full.byte(stmt_full.len() - 1) == ';' {
+        trim_ws(stmt_full[0..stmt_full.len() - 1])
+    } else {
+        stmt_full
+    }
+    if name.len() == 0 {
+        return .None
+    }
+    let n = name.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || name.byte(i) == '.' {
+            if !is_ident_segment(name[start..i]) {
+                return .None
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    .Some(name)
+}
+
+priv fn scan_top_level_uses(source: str) -> Vec<(str, u64)> {
+    let out = Vec.new<(str, u64)>()
+    let lines = split_lines(source)
+    let in_block = false
+    let in_string = false
+    let brace_depth: u64 = 0
+    let idx: u64 = 0
+    while idx < lines.len() {
+        let raw = lines[idx].clone()
+        let line = if ends_with_str(raw, "\r") {
+            raw[0..raw.len() - 1].clone()
+        } else {
+            raw
+        }
+        if !in_block && !in_string && brace_depth == 0u64 {
+            let trimmed = trim_ws(line)
+            match parse_use_package_name(trimmed) {
+                .Some(pkg) => out.push((pkg, idx + 1u64)),
+                .None => (),
+            }
+        }
+        let bytes_len = line.len()
+        let i: u64 = 0
+        while i < bytes_len {
+            if in_block {
+                if i + 1u64 < bytes_len && line.byte(i) == '*' && line.byte(i + 1u64) == '/' {
+                    in_block = false
+                    i = i + 2u64
+                } else {
+                    i = i + 1u64
+                }
+            } else if in_string {
+                if line.byte(i) == '\\' {
+                    i = i + 2u64
+                } else if line.byte(i) == '"' {
+                    in_string = false
+                    i = i + 1u64
+                } else {
+                    i = i + 1u64
+                }
+            } else if i + 1u64 < bytes_len && line.byte(i) == '/' && line.byte(i + 1u64) == '/' {
+                break
+            } else if i + 1u64 < bytes_len && line.byte(i) == '/' && line.byte(i + 1u64) == '*' {
+                in_block = true
+                i = i + 2u64
+            } else if line.byte(i) == '"' {
+                in_string = true
+                i = i + 1u64
+            } else if line.byte(i) == '{' {
+                brace_depth = brace_depth + 1u64
+                i = i + 1u64
+            } else if line.byte(i) == '}' {
+                if brace_depth > 0u64 {
+                    brace_depth = brace_depth - 1u64
+                }
+                i = i + 1u64
+            } else {
+                i = i + 1u64
+            }
+        }
+        idx = idx + 1u64
+    }
+    out
+}
+
+pub fn scan_extension_imports(source: str) -> Vec<str> {
+    let uses = scan_top_level_uses(source)
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < uses.len() {
+        let pkg = uses[i].0.clone()
+        let root = root_pkg(pkg)
+        if !eq_str(root, "baku") && !eq_str(root, "std") {
+            out.push(pkg)
+        }
+        i = i + 1u64
+    }
+    ba_commands.jv.sort_strs(mut out)
+    ba_commands.jv.dedup_sorted_strs(mut out)
+    out
+}
+
+pub fn sdk_blood_file_names() -> Vec<str> {
+    let v = Vec.with_capacity<str>(16u64)
+    v.push("baku.blood")
+    v.push("ba_ext.blood")
+    v.push("actor.blood")
+    v.push("bmot.blood")
+    v.push("film.blood")
+    v.push("model.blood")
+    v.push("assets.blood")
+    v.push("fluid.blood")
+    v.push("shader.blood")
+    v.push("texture.blood")
+    v.push("vision.blood")
+    v.push("objects.blood")
+    v.push("snow.blood")
+    v.push("bake.blood")
+    v.push("cloth.blood")
+    v.push("links.blood")
+    v
+}
+
+priv fn io_err_str(what: str, p: str, e: std.sys.IoError) -> str {
+    let s: str = "${what} '${p}': "
+    s.push(ba_commands.jv.io_kind_str(e.kind))
+    s
+}
+
+priv fn write_text_cmd(p: str, text: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    match ba_commands.path.write_text(p, text) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(ba_commands.jv.err_io("write", p, e)),
+    }
+}
+
+priv fn write_bytes_cmd(p: str, data: [u8]) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    match ba_commands.path.write_bytes(p, data) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(ba_commands.jv.err_io("write", p, e)),
+    }
+}
+
+priv fn physical_or(p: str) -> str needs { std.sys.Fs } {
+    match ba_commands.path.physical(p) {
+        .Ok(q) => q,
+        .Err(_) => p.clone(),
+    }
+}
+
+priv fn chmod_quiet(p: str, mode: u32) needs { std.sys.Fs } {
+    match std.os.target() {
+        .Windows => (),
+        _ => {
+            if p.len() > 0u64 && mode > 0u32 {
+                match ba_commands.path.stat_follow(p) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+}
+
+priv fn run_process(program: str, args: Vec<str>, cwd: str, timeout_ns: u64) -> Result<std.sys.Output, std.sys.IoError> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_ns,
+        raw_win_args: .None,
+    }
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match run_res {
+        .Ok(out) => .Ok(out),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn exit_str(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit code ${code}",
+        .Signal { number } => "signal ${number}",
+        .Unknown => "unknown status",
+    }
+}
+
+priv fn is_executable(p: str) -> bool needs { std.sys.Fs } {
+    match ba_commands.path.stat_follow(p) {
+        .Ok(st) => {
+            let is_file = match st.kind {
+                .File => true,
+                _ => false,
+            }
+            if !is_file {
+                return false
+            }
+            match std.os.target() {
+                .Windows => true,
+                .Wasm => false,
+                _ => (st.mode.to_u64() & 73u64) != 0u64,
+            }
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn binary_stamp(p: str) -> (u64, i64) needs { std.sys.Fs } {
+    match ba_commands.path.stat_follow(p) {
+        .Ok(st) => (st.len, st.modified.ns),
+        .Err(_) => (0u64, 0i64),
+    }
+}
+
+priv fn env_nonempty(key: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                return .Some(v.clone())
+            }
+        }
+        .None => (),
+    }
+    .None
+}
+
+priv fn home_dir() -> Option<str> needs { std.sys.Env } {
+    let first = if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }
+    let second = if std.os.target() is .Windows { "HOME" } else { "USERPROFILE" }
+    match env_nonempty(first) {
+        .Some(v) => return .Some(v),
+        .None => (),
+    }
+    match env_nonempty(second) {
+        .Some(v) => return .Some(v),
+        .None => (),
+    }
+    .None
+}
+
+priv fn blood_version_fix_hint() -> str needs { std.sys.Env, std.sys.Fs } {
+    let exe = if eq_str(executable_name(), "blood.exe") { "blood.exe" } else { executable_name() }
+    let default_dir = "~/.local/share/blood-${EXPECTED_BLOOD_VERSION}"
+    match home_dir() {
+        .Some(home) => {
+            let share = ba_commands.path.join3(home, ".local", "share")
+            let local_dir = ba_commands.path.join(share, "blood-${EXPECTED_BLOOD_VERSION}")
+            let local_bin = ba_commands.path.join(local_dir, exe)
+            if is_executable(local_bin) {
+                return "Expected blood ${EXPECTED_BLOOD_VERSION}. Found a matching binary at '${local_bin}': set BLOOD='${local_bin}' (or BA_BLOOD_BIN='${local_bin}'), or prepend '${local_dir}' to PATH."
+            }
+        }
+        .None => (),
+    }
+    "Expected blood ${EXPECTED_BLOOD_VERSION}. Set BLOOD=/path/to/blood (or BA_BLOOD_BIN=/path/to/blood), or prepend ${default_dir} to PATH."
+}
+
+priv fn executable_name() -> str {
+    match std.os.target() {
+        .Windows => "blood.exe",
+        _ => "blood",
+    }
+}
+
+pub fn plugin_extension() -> str {
+    match std.os.target() {
+        .Windows => ".dll",
+        .MacOs => ".dylib",
+        _ => ".so",
+    }
+}
+
+pub fn parse_blood_version(output: str) -> Option<str> {
+    let trimmed = trim_ws(output)
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let body = match strip_prefix_str(trimmed, "blood ") {
+        .Some(rest) => rest,
+        .None => return .None,
+    }
+    let n = body.len()
+    let end: u64 = 0
+    while end < n {
+        let b: u8 = body.byte(end)
+        if b == 46u8 || (b >= 48u8 && b <= 57u8) {
+            end = end + 1u64
+        } else {
+            break
+        }
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let first: u8 = body.byte(0)
+    if first < 48u8 || first > 57u8 {
+        return .None
+    }
+    .Some(body[0..end].clone())
+}
+
+pub fn find_blood_binary() -> Result<str, BloodToolchainError> needs { std.sys.Env, std.sys.Fs } {
+    let exe = executable_name()
+    let keys = ["BLOOD", "BA_BLOOD_BIN"]
+    let i: u64 = 0
+    while i < 2u64 {
+        let key = keys[i]
+        match std.sys.Env.var(key) {
+            .Some(v) => {
+                if v.len() > 0u64 {
+                    let p = ba_commands.path.normalize(v)
+                    if is_executable(p) {
+                        return .Ok(physical_or(p))
+                    }
+                    return .Err(BloodToolchainError {
+                        message: "${key} points to '${p}', which is not an executable Blood ${EXPECTED_BLOOD_VERSION} binary",
+                        fix_hint: blood_version_fix_hint(),
+                    })
+                }
+            }
+            .None => (),
+        }
+        i = i + 1u64
+    }
+    match home_dir() {
+        .Some(home) => {
+            let share = ba_commands.path.join3(home, ".local", "share")
+            let pinned_dir = ba_commands.path.join(share, "blood-${EXPECTED_BLOOD_VERSION}")
+            let pinned = ba_commands.path.join(pinned_dir, exe)
+            if is_executable(pinned) {
+                return .Ok(physical_or(pinned))
+            }
+        }
+        .None => (),
+    }
+    match std.os.target() {
+        .Windows => {
+            match env_nonempty("LOCALAPPDATA") {
+                .Some(local) => {
+                    let blood_dir = ba_commands.path.join3(local, "Programs", "Blood")
+                    let cand = ba_commands.path.join3(blood_dir, "bin", exe)
+                    if is_executable(cand) {
+                        return .Ok(physical_or(cand))
+                    }
+                }
+                .None => (),
+            }
+        }
+        _ => (),
+    }
+    match std.sys.Env.var("PATH") {
+        .Some(raw_path) => {
+            let dirs = ba_commands.path.split_paths(raw_path)
+            let di: u64 = 0
+            while di < dirs.len() {
+                let cand = ba_commands.path.join(dirs[di], exe)
+                if is_executable(cand) {
+                    return .Ok(physical_or(cand))
+                }
+                di = di + 1u64
+            }
+        }
+        .None => (),
+    }
+    match home_dir() {
+        .Some(home) => {
+            let local_bin_dir = ba_commands.path.join3(home, ".local", "bin")
+            let cand = ba_commands.path.join(local_bin_dir, exe)
+            if is_executable(cand) {
+                return .Ok(physical_or(cand))
+            }
+        }
+        .None => (),
+    }
+    .Err(BloodToolchainError {
+        message: "Blood ${EXPECTED_BLOOD_VERSION} compiler not found (searched $$BLOOD, $$BA_BLOOD_BIN, $$PATH, ~/.local/share/blood-${EXPECTED_BLOOD_VERSION}, and ~/.local/bin/${exe})",
+        fix_hint: blood_version_fix_hint(),
+    })
+}
+
+pub fn verify_blood_version(bin: str, cache_dir: str) -> Result<str, BloodToolchainError> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let (sz, mt) = binary_stamp(bin)
+    let stamp_path = ba_commands.path.join(cache_dir, ".verified-blood")
+    let expected_stamp = "${bin}|${sz}|${mt}|${EXPECTED_BLOOD_VERSION}"
+    match ba_commands.path.read_text(stamp_path) {
+        .Ok(existing) => {
+            if eq_str(existing, expected_stamp) {
+                return .Ok(EXPECTED_BLOOD_VERSION)
+            }
+        }
+        .Err(_) => (),
+    }
+    let args = Vec.with_capacity<str>(1u64)
+    args.push("--version")
+    let run_res = run_process(bin, args, "", 0u64)
+    match run_res {
+        .Ok(out) => {
+            if !exit_ok(out.status) {
+                return .Err(BloodToolchainError {
+                    message: "'${bin} --version' exited with ${exit_str(out.status)}",
+                    fix_hint: blood_version_fix_hint(),
+                })
+            }
+            match parse_blood_version(out.stdout) {
+                .Some(ver) => {
+                    if eq_str(ver, EXPECTED_BLOOD_VERSION) {
+                        match write_text_cmd(stamp_path, expected_stamp) {
+                            .Ok(_) => (),
+                            .Err(_) => (),
+                        }
+                        return .Ok(ver)
+                    }
+                    return .Err(BloodToolchainError {
+                        message: "incompatible Blood compiler at '${bin}': expected blood ${EXPECTED_BLOOD_VERSION}, got '${ver}'",
+                        fix_hint: blood_version_fix_hint(),
+                    })
+                }
+                .None => {
+                    let got = if trim_ws(out.stdout).len() > 0u64 {
+                        trim_ws(out.stdout)
+                    } else {
+                        trim_ws(out.stderr)
+                    }
+                    return .Err(BloodToolchainError {
+                        message: "incompatible Blood compiler at '${bin}': expected blood ${EXPECTED_BLOOD_VERSION}, got '${got}'",
+                        fix_hint: blood_version_fix_hint(),
+                    })
+                }
+            }
+        }
+        .Err(e) => .Err(BloodToolchainError {
+            message: "failed to execute '${bin} --version': ${ba_commands.jv.io_kind_str(e.kind)}",
+            fix_hint: blood_version_fix_hint(),
+        }),
+    }
+}
+
+pub fn compile_error_fix_hint(diagnostics: str) -> str {
+    let lower = ba_commands.jv.lower(diagnostics)
+    if contains_str(lower, "is not installed") && contains_str(lower, "extension") {
+        return MISSING_EXT_FIX_HINT.clone()
+    }
+    if contains_str(lower, "let mut")
+        || (contains_str(lower, "unexpected") && contains_str(lower, "mut"))
+        || (contains_str(lower, "expected pattern") && contains_str(lower, "mut"))
+    {
+        return "Blood has no `let mut`; `let` bindings are mutable by default (write `let x = ...`, and use `mut` only on `mut` parameters and call-site arguments). See `ba guide blood` or the `blood` skill."
+    }
+    if contains_str(lower, "cannot find module")
+        || contains_str(lower, "unknown module")
+        || contains_str(lower, "unresolved import")
+        || contains_str(lower, "no module named")
+        || contains_str(lower, "unknown package")
+    {
+        return "Sibling `.blood` files in the same directory share the package namespace automatically (no `mod foo;` or `use ./foo`); keep `use baku;` at the top and call sibling functions directly. See `ba guide blood` or the `blood` skill."
+    }
+    if contains_str(lower, "arity")
+        || contains_str(lower, "too many arguments")
+        || contains_str(lower, "too few arguments")
+        || (contains_str(lower, "expected ") && contains_str(lower, " argument"))
+        || (contains_str(lower, "takes ") && contains_str(lower, " argument"))
+    {
+        return "Argument count mismatch: check the exact function/method signature in `bindings/blood/*.blood`, `ba guide blood`, or the `blood` skill."
+    }
+    if contains_str(lower, "unbound")
+        || contains_str(lower, "unknown name")
+        || contains_str(lower, "unknown identifier")
+        || contains_str(lower, "cannot find")
+        || contains_str(lower, "not found in")
+        || contains_str(lower, "no method")
+        || contains_str(lower, "no field")
+        || contains_str(lower, "undefined")
+    {
+        return "Unbound name, method, or field: verify spelling, the `baku.` prefix, and exact signatures in `bindings/blood/*.blood`, `ba guide blood`, or the `blood` skill."
+    }
+    if contains_str(lower, "unhandled")
+        || contains_str(lower, "missing effect")
+        || contains_str(lower, "needs {")
+        || contains_str(lower, "fails {")
+    {
+        return "Missing effect or error propagation: declare `pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError }` and append `?` to fallible calls. See `ba guide blood` or the `blood` skill."
+    }
+    if contains_str(lower, "type mismatch")
+        || contains_str(lower, "mismatched types")
+        || (contains_str(lower, "expected ") && contains_str(lower, "found "))
+    {
+        return "Type mismatch: Blood requires explicit numeric suffixes (`0u32`, `1.0`) and conversions (`.to_f32()`, `.to_u32()`) with no implicit int/float coercion. See `ba guide blood` or the `blood` skill."
+    }
+    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood ${EXPECTED_BLOOD_VERSION} syntax and SDK signatures."
+}
+
+priv fn contains_str(haystack: str, needle: str) -> bool {
+    match find_sub(haystack, needle) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn ensure_private_blood_cache_dir(runtime_root: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var("BLOOD_CACHE_DIR") {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                return .None
+            }
+        }
+        .None => (),
+    }
+    let dir = ba_commands.path.join(runtime_root, BLOOD_COMPILE_CACHE_SUBDIR)
+    let marker = ba_commands.path.join(dir, ".keep")
+    match ba_commands.path.ensure_parent(marker) {
+        .Ok(_) => {
+            chmod_quiet(dir, 448u32)
+            .Some(dir)
+        }
+        .Err(_) => .None,
+    }
+}
+
+pub fn load_sdk_files(sdk_dir: str) -> Result<Vec<(str, str)>, str> needs { std.sys.Fs } {
+    let names = sdk_blood_file_names()
+    let out = Vec.with_capacity<(str, str)>(names.len())
+    let embedded: Vec<(str, str)> = Vec.new<(str, str)>()
+    let have_embedded = false
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i].clone()
+        let disk_text: Option<str> = if sdk_dir.len() == 0u64 {
+            .None
+        } else {
+            let p = ba_commands.path.join(sdk_dir, name.clone())
+            match ba_commands.path.read_text(p) {
+                .Ok(text) => .Some(text),
+                .Err(_) => .None,
+            }
+        }
+        let content = match disk_text {
+            .Some(text) => text,
+            .None => {
+                if !have_embedded {
+                    embedded = ba_spec.sdk_blood_files()
+                    have_embedded = true
+                }
+                match embedded_sdk_file(embedded.view_of(), name.clone()) {
+                    .Some(text) => text,
+                    .None => return .Err("SDK file '${name}' is missing from disk and the embedded Blood SDK"),
+                }
+            }
+        }
+        out.push((name, content))
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn embedded_sdk_file(files: [(str, str)], name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < files.len() {
+        if eq_str(files[i].0, name) {
+            return .Some(files[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn read_first_text(cands: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < cands.len() {
+        let p = cands[i].clone()
+        match ba_commands.path.read_text(p) {
+            .Ok(text) => return .Some(text),
+            .Err(_) => (),
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn load_sdk_aux(sdk_dir: str) -> Result<(str, str, str), str> needs { std.sys.Fs } {
+    let c_h = Vec.new<str>()
+    if sdk_dir.len() > 0u64 {
+        c_h.push(ba_commands.path.join3(sdk_dir, "include", "baku.h"))
+        c_h.push(ba_commands.path.join(sdk_dir, "baku.h"))
+        let two_up = ba_commands.path.join3(sdk_dir, "..", "..")
+        let repo_pkg = ba_commands.path.join3(two_up, "crates", "ba-ffi")
+        c_h.push(ba_commands.path.normalize(ba_commands.path.join3(repo_pkg, "include", "baku.h")))
+        let one_up = ba_commands.path.join(sdk_dir, "..")
+        let sibling_pkg = ba_commands.path.join3(one_up, "ba-ffi", "include")
+        c_h.push(ba_commands.path.normalize(ba_commands.path.join(sibling_pkg, "baku.h")))
+    }
+    let baku_h = match read_first_text(c_h) {
+        .Some(t) => t,
+        .None => {
+            let decoded: Result<str, std.Malformed> = try std.text.from_utf8(ba_spec.baku_h_bytes())
+            match move decoded {
+                .Ok(t) => t,
+                .Err(_) => return .Err("embedded baku.h is not valid UTF-8"),
+            }
+        },
+    }
+    let c_shim = Vec.new<str>()
+    if sdk_dir.len() > 0u64 {
+        c_shim.push(ba_commands.path.join3(sdk_dir, "hotload", "hotload_shim.c"))
+        c_shim.push(ba_commands.path.join(sdk_dir, "hotload_shim.c"))
+    }
+    let shim_c = match read_first_text(c_shim) {
+        .Some(t) => t,
+        .None => ba_spec.hotload_shim_c(),
+    }
+    let c_hot = Vec.new<str>()
+    if sdk_dir.len() > 0u64 {
+        c_hot.push(ba_commands.path.join3(sdk_dir, "hotload", "hotload.blood"))
+        c_hot.push(ba_commands.path.join(sdk_dir, "hotload.blood"))
+    }
+    let hot = match read_first_text(c_hot) {
+        .Some(t) => t,
+        .None => ba_spec.hotload_blood(),
+    }
+    .Ok((baku_h, shim_c, hot))
+}
+
+pub fn discover_blood_sdk() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match std.sys.Env.var("BAKU_BLOOD_SDK") {
+        .Some(v) => {
+            if v.len() > 0u64 {
+                let p = ba_commands.path.normalize(v)
+                if ba_commands.path.is_file(ba_commands.path.join(p, "baku.blood")) {
+                    return .Some(physical_or(p))
+                }
+            }
+        }
+        .None => (),
+    }
+    let self_res: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    match self_res {
+        .Ok(exe_raw) => {
+            let exe = physical_or(exe_raw)
+            match ba_commands.path.parent(exe) {
+                .Some(p1) => {
+                    let cand_sibling = ba_commands.path.join3(p1, "bindings", "blood")
+                    if ba_commands.path.is_file(ba_commands.path.join(cand_sibling, "baku.blood")) {
+                        return .Some(cand_sibling)
+                    }
+                    let p2_opt = ba_commands.path.parent(p1)
+                    let pref = match p2_opt {
+                        .Some(p2) => p2,
+                        .None => p1,
+                    }
+                    let cand_repo = ba_commands.path.join3(pref, "bindings", "blood")
+                    if ba_commands.path.is_file(ba_commands.path.join(cand_repo, "baku.blood")) {
+                        return .Some(cand_repo)
+                    }
+                }
+                .None => (),
+            }
+        }
+        .Err(_) => (),
+    }
+    match ba_commands.path.cwd() {
+        .Ok(cwd0) => {
+            let cur = cwd0
+            loop {
+                let cand = ba_commands.path.join3(cur, "bindings", "blood")
+                if ba_commands.path.is_file(ba_commands.path.join(cand, "baku.blood")) {
+                    return .Some(cand)
+                }
+                let par_opt = ba_commands.path.parent(cur)
+                match par_opt {
+                    .Some(p) => {
+                        if eq_str(p, cur) {
+                            break
+                        }
+                        cur = p
+                    }
+                    .None => break,
+                }
+            }
+        }
+        .Err(_) => (),
+    }
+    match home_dir() {
+        .Some(home) => {
+            let share = ba_commands.path.join3(home, ".local", "share")
+            let cand = ba_commands.path.join3(ba_commands.path.join3(share, "baku", "current"), "bindings", "blood")
+            if ba_commands.path.is_file(ba_commands.path.join(cand, "baku.blood")) {
+                return .Some(cand)
+            }
+        }
+        .None => (),
+    }
+    .None
+}
+
+pub fn sdk_hash_hex(files: [(str, str)]) -> str {
+    let sink = ByteSink.new()
+    sink.put_str("baku-blood-sdk/v1")
+    let i: u64 = 0
+    while i < files.len() {
+        sink.put_len_str(files[i].0)
+        sink.put_len_str(files[i].1)
+        i = i + 1u64
+    }
+    let data = sink.into_vec()
+    ba_commands.jv.blake3_hex(data.view_of())
+}
+
+pub fn compute_cache_key(source: str, modules: [(str, str)], sdk_hash: str, exts: [ExtPkgInput], compiler_ver: str, abi_tag: str) -> str {
+    let sink = ByteSink.new()
+    sink.put_str("baku-blood-artifact/v2")
+    sink.put_len_str(sdk_hash)
+    sink.put_len_str(compiler_ver)
+    sink.put_len_str(abi_tag)
+    sink.put_len_str(source)
+    let i: u64 = 0
+    while i < modules.len() {
+        sink.put_str("mod")
+        sink.put_len_str(modules[i].0)
+        sink.put_len_str(modules[i].1)
+        i = i + 1u64
+    }
+    let ei: u64 = 0
+    while ei < exts.len() {
+        sink.put_str("ext")
+        sink.put_len_str(exts[ei].name)
+        sink.put_len_str(exts[ei].dir)
+        sink.put_len_str(exts[ei].version)
+        ei = ei + 1u64
+    }
+    let data = sink.into_vec()
+    ba_commands.jv.blake3_hex(data.view_of())
+}
+
+pub fn generate_workspace_manifest(members: [str]) -> str {
+    let joined: str = ""
+    let i: u64 = 0
+    while i < members.len() {
+        if i > 0u64 {
+            joined.push(", ")
+        }
+        joined.push("\"")
+        joined.push(members[i])
+        joined.push("\"")
+        i = i + 1u64
+    }
+    let out: str = "Workspace { members: ["
+    out.push(joined)
+    out.push("] }\n")
+    out
+}
+
+pub fn generate_script_manifest(deps: [str]) -> str {
+    let dep_list: str = ""
+    let i: u64 = 0
+    while i < deps.len() {
+        if i > 0u64 {
+            dep_list.push(", ")
+        }
+        dep_list.push("Dep { name: \"")
+        dep_list.push(deps[i])
+        dep_list.push("\", allow_ffi: true }")
+        i = i + 1u64
+    }
+    let out: str = "Package {\n    name: \"ba_script\"\n    deps: ["
+    out.push(dep_list)
+    out.push("]\n    ffi: .Some { value: Ffi {\n        symbols: [\"ba_blood_entry\"]\n    } }\n}\n")
+    out
+}
+
+pub fn generate_entry_wrapper(ns: str) -> str {
+    let out: str = "namespace ${ns}\n\n"
+    out.push("@export(\"ba_blood_entry\")\n")
+    out.push("pub fn ba_blood_entry(api: u64, scene: u64) -> i32 {\n")
+    out.push("    provide { baku.Baku, baku.BakuExt, baku.Hotload, std.sys.Host } {\n")
+    out.push("        let status = try {\n")
+    out.push("            baku.hotload_begin(api)?\n")
+    out.push("            run(baku.Scene { handle: scene })?\n")
+    out.push("            baku.BA_OK\n")
+    out.push("        } catch {\n")
+    out.push("            baku.BaError { status, said } => {\n")
+    out.push("                if !said.is_empty() {\n")
+    out.push("                    baku.set_last_error(said)\n")
+    out.push("                }\n")
+    out.push("                status\n")
+    out.push("            }\n")
+    out.push("        }\n")
+    out.push("        baku.hotload_end()\n")
+    out.push("        status\n")
+    out.push("    }\n")
+    out.push("}\n")
+    out
+}
+
+priv fn baku_package_manifest() -> str {
+    let out: str = ""
+    out.push("Package {\n")
+    out.push("    name: \"baku\"\n")
+    out.push("    version: \"0.1.0\"\n")
+    out.push("    ffi: .Some { value: Ffi {\n")
+    out.push("        symbols: [\n")
+    out.push("            \"ba_hotload_*\", \"ba_host_arg_*\",\n")
+    out.push("            \"ba_scene_*\", \"ba_edit_*\", \"ba_mesh_*\", \"ba_shader_*\", \"ba_object_*\",\n")
+    out.push("            \"ba_light_*\", \"ba_anim_*\", \"ba_material_*\", \"ba_collection_*\",\n")
+    out.push("            \"ba_image_*\", \"ba_texture_*\", \"ba_camera_*\", \"ba_spatial_*\", \"ba_visual_diff*\",\n")
+    out.push("            \"ba_ext_*\", \"ba_actor_*\", \"ba_curves_*\", \"ba_armature_*\", \"ba_cloth_*\", \"ba_hair_*\",\n")
+    out.push("            \"ba_last_error\", \"ba_set_last_error\", \"ba_bytes_free\",\n")
+    out.push("            \"ba_geonodes_eval\", \"ba_anim_eval_frame\", \"ba_fluid_create\", \"ba_snow_*\", \"ba_garment_*\", \"ba_links_*\",\n")
+    out.push("            \"ba_fluid_step_ns\", \"ba_fluid_read_mask\", \"ba_fluid_free\",\n")
+    out.push("            \"ba_render_bsg1\", \"ba_render_bsg1_with_options\"\n")
+    out.push("        ]\n")
+    out.push("        common: Link {\n")
+    out.push("            c_sources: [\"hotload_shim.c\"]\n")
+    out.push("            include_dirs: [\"include\"]\n")
+    out.push("        }\n")
+    out.push("    } }\n")
+    out.push("}\n")
+    out
+}
+
+priv fn use_line_matches(trimmed: str, pkg: str) -> bool {
+    let prefix: str = "use ${pkg}"
+    if eq_str(trimmed, prefix) {
+        return true
+    }
+    if eq_str(trimmed, "${prefix};") {
+        return true
+    }
+    if starts_with_str(trimmed, "${prefix} ") {
+        return true
+    }
+    if starts_with_str(trimmed, "${prefix};//") {
+        return true
+    }
+    starts_with_str(trimmed, "${prefix} //")
+}
+
+priv fn mod_line_matches(trimmed: str, mod_name: str) -> bool {
+    let prefix: str = "mod ${mod_name}"
+    if eq_str(trimmed, prefix) {
+        return true
+    }
+    if eq_str(trimmed, "${prefix};") {
+        return true
+    }
+    if starts_with_str(trimmed, "${prefix};//") {
+        return true
+    }
+    starts_with_str(trimmed, "${prefix} //")
+}
+
+pub fn prepare_user_source_with_exts(source: str, ext_pkgs: [str]) -> (str, str) {
+    let existing_ns: Option<str> = .None
+    let lines = split_lines(source)
+    let li: u64 = 0
+    while li < lines.len() {
+        let raw = lines[li].clone()
+        let trimmed = trim_ws(raw)
+        if trimmed.len() == 0u64 || starts_with_str(trimmed, "//") {
+            li = li + 1u64
+            continue
+        }
+        match strip_prefix_str(trimmed, "namespace ") {
+            .Some(rest) => {
+                let n = rest.len()
+                let end: u64 = 0
+                while end < n {
+                    let b = rest.byte(end)
+                    if is_ws_byte(b) || b == ';' {
+                        break
+                    }
+                    end = end + 1u64
+                }
+                if end > 0u64 {
+                    existing_ns = .Some(rest[0..end].clone())
+                }
+                break
+            }
+            .None => {
+                li = li + 1u64
+            }
+        }
+    }
+    let injected_ns = false
+    let target_ns = match existing_ns {
+        .Some(ns) => {
+            injected_ns = true
+            ns
+        }
+        .None => "ba_script",
+    }
+    let out_lines = Vec.with_capacity<str>(lines.len())
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = lines[i].clone()
+        let cr = ends_with_str(raw, "\r")
+        let line = if cr {
+            raw[0..raw.len() - 1].clone()
+        } else {
+            raw
+        }
+        let trimmed = trim_ws(line)
+        let is_known = use_line_matches(trimmed, "baku")
+        if !is_known {
+            let ei: u64 = 0
+            while ei < ext_pkgs.len() {
+                if use_line_matches(trimmed, ext_pkgs[ei]) {
+                    is_known = true
+                    break
+                }
+                ei = ei + 1u64
+            }
+        }
+        let rewritten: str = if is_known {
+            if !injected_ns {
+                injected_ns = true
+                "namespace ${target_ns} // ${trimmed}"
+            } else {
+                "// ${trimmed}"
+            }
+        } else if !injected_ns && trimmed.len() > 0u64 && !starts_with_str(trimmed, "//") {
+            injected_ns = true
+            "namespace ${target_ns}; ${line}"
+        } else {
+            line
+        }
+        if cr {
+            out_lines.push("${rewritten}\r")
+        } else {
+            out_lines.push(rewritten)
+        }
+        i = i + 1u64
+    }
+    if !injected_ns {
+        out_lines.push("namespace ${target_ns}")
+    }
+    (target_ns, join_lines(out_lines))
+}
+
+priv fn prepare_module_source(source: str, default_ns: str, ext_pkgs: [str], local_mod_names: [str]) -> str {
+    let lines = split_lines(source)
+    let has_ns = false
+    let li: u64 = 0
+    while li < lines.len() {
+        let trimmed = trim_ws(lines[li].clone())
+        if trimmed.len() == 0u64 || starts_with_str(trimmed, "//") {
+            li = li + 1u64
+            continue
+        }
+        if starts_with_str(trimmed, "namespace ") {
+            has_ns = true
+            break
+        }
+        li = li + 1u64
+    }
+    let injected = has_ns
+    let out = Vec.with_capacity<str>(lines.len())
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = lines[i].clone()
+        let cr = ends_with_str(raw, "\r")
+        let line = if cr {
+            raw[0..raw.len() - 1].clone()
+        } else {
+            raw
+        }
+        let trimmed = trim_ws(line)
+        let is_stripped = use_line_matches(trimmed, "baku")
+        if !is_stripped {
+            let ei: u64 = 0
+            while ei < ext_pkgs.len() {
+                if use_line_matches(trimmed, ext_pkgs[ei]) {
+                    is_stripped = true
+                    break
+                }
+                ei = ei + 1u64
+            }
+        }
+        if !is_stripped {
+            let mi: u64 = 0
+            while mi < local_mod_names.len() {
+                if mod_line_matches(trimmed, local_mod_names[mi]) {
+                    is_stripped = true
+                    break
+                }
+                mi = mi + 1u64
+            }
+        }
+        let rewritten: str = if is_stripped {
+            if !injected {
+                injected = true
+                "namespace ${default_ns} // ${trimmed}"
+            } else {
+                "// ${trimmed}"
+            }
+        } else if !injected && trimmed.len() > 0u64 && !starts_with_str(trimmed, "//") {
+            injected = true
+            "namespace ${default_ns}; ${line}"
+        } else {
+            line
+        }
+        if cr {
+            out.push("${rewritten}\r")
+        } else {
+            out.push(rewritten)
+        }
+        i = i + 1u64
+    }
+    if !injected {
+        out.push("namespace ${default_ns}")
+    }
+    join_lines(out)
+}
+
+priv fn has_pub_fn_run(source: str) -> bool {
+    let lines = split_lines(source)
+    let i: u64 = 0
+    while i < lines.len() {
+        let t = trim_ws(lines[i].clone())
+        if !starts_with_str(t, "//") && (starts_with_str(t, "pub fn run(") || starts_with_str(t, "pub fn run (")) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn source_has_direct_entry(source: str) -> bool {
+    let lines = split_lines(source)
+    let i: u64 = 0
+    while i < lines.len() {
+        let t = trim_ws(lines[i].clone())
+        if !starts_with_str(t, "//") && (starts_with_str(t, "pub fn ba_blood_entry(") || starts_with_str(t, "pub fn ba_blood_entry (")) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn walk_files_map(dir: str, prefix: str, mut map: std.BTreeMap<str, str>) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let entries = match ba_commands.path.list_dir(dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_commands.jv.err_io("read directory", dir, e)),
+    }
+    let names = Vec.with_capacity<str>(entries.len())
+    let ei: u64 = 0
+    while ei < entries.len() {
+        names.push(entries[ei].name.clone())
+        ei = ei + 1u64
+    }
+    ba_commands.jv.sort_strs(mut names)
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i].clone()
+        i = i + 1u64
+        if starts_with_str(name, ".") {
+            continue
+        }
+        let child = ba_commands.path.join(dir, name)
+        if ba_commands.path.is_dir(child) {
+            let pref2 = if prefix.len() == 0u64 {
+                name.clone()
+            } else {
+                "${prefix}/${name}"
+            }
+            match walk_files_map(child, pref2, mut map) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(e),
+            }
+        } else if ba_commands.path.is_file(child) {
+            let rel = if prefix.len() == 0u64 {
+                name.clone()
+            } else {
+                "${prefix}/${name}"
+            }
+            map.insert(move rel, move child)
+        }
+    }
+    .Ok(())
+}
+
+priv fn walk_ext_files_confined(
+    ext_name: str,
+    dir: str,
+    prefix: str,
+    confine_root_real: str,
+    mut visited: Vec<str>,
+    mut map: std.BTreeMap<str, str>,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let entries = match ba_commands.path.list_dir(dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_commands.jv.err_io("read directory", dir, e)),
+    }
+    let names = Vec.with_capacity<str>(entries.len())
+    let ei: u64 = 0
+    while ei < entries.len() {
+        names.push(entries[ei].name.clone())
+        ei = ei + 1u64
+    }
+    ba_commands.jv.sort_strs(mut names)
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names[i].clone()
+        i = i + 1u64
+        if starts_with_str(name, ".") {
+            continue
+        }
+        let child = ba_commands.path.join(dir, name)
+        let rel = if prefix.len() == 0u64 {
+            name.clone()
+        } else {
+            "${prefix}/${name}"
+        }
+        let child_real = match ba_commands.path.physical(child.clone()) {
+            .Ok(p) => p,
+            .Err(_) => return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' entry '${rel}' cannot be resolved inside the extension root", MISSING_EXT_FIX_HINT)),
+        }
+        if !ba_commands.farm_abi.ext_path_strictly_inside(confine_root_real.clone(), child_real.clone()) {
+            return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' entry '${rel}' escapes the extension root", MISSING_EXT_FIX_HINT))
+        }
+        let st = match ba_commands.path.stat_nofollow(child_real.clone()) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(ba_commands.jv.err_io("stat", child_real, e)),
+        }
+        match st.kind {
+            .Dir => {
+                if ba_commands.jv.contains_str(visited.view_of(), child_real.clone()) {
+                    return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' entry '${rel}' forms a directory symlink cycle", MISSING_EXT_FIX_HINT))
+                }
+                visited.push(child_real.clone())
+                walk_ext_files_confined(ext_name.clone(), child_real, rel, confine_root_real.clone(), mut visited, mut map)?
+            },
+            .File => {
+                map.insert(move rel, move child_real)
+            },
+            _ => {
+                return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' entry '${rel}' is not a regular file or directory", MISSING_EXT_FIX_HINT))
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn collect_ext_files_confined(ext: ExtPkgInput) -> Result<std.BTreeMap<str, str>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let ext_name = ext.name.clone()
+    let ext_dir = ext.dir.clone()
+    if !ba_commands.path.is_dir(ext_dir.clone()) {
+        return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' directory '${ext_dir}' does not exist", MISSING_EXT_FIX_HINT))
+    }
+    let dir_real = match ba_commands.path.physical(ext_dir.clone()) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(ba_commands.jv.err_io("resolve", ext_dir, e)),
+    }
+    let confine_real = if ext.root.len() > 0u64 {
+        match ba_commands.path.physical(ext.root.clone()) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(ba_commands.jv.err_io("resolve", ext.root.clone(), e)),
+        }
+    } else {
+        dir_real.clone()
+    }
+    let same_root = blood_path_same(dir_real.clone(), confine_real.clone())
+    if !same_root && !ba_commands.farm_abi.ext_path_strictly_inside(confine_real.clone(), dir_real.clone()) {
+        return .Err(ba_commands.jv.err_state_hint("extension package '${ext_name}' directory escapes its extension root", MISSING_EXT_FIX_HINT))
+    }
+    let visited = Vec.new<str>()
+    visited.push(dir_real.clone())
+    let files = std.BTreeMap.new<str, str>()
+    walk_ext_files_confined(ext_name, dir_real, "", confine_real, mut visited, mut files)?
+    .Ok(files)
+}
+
+priv fn join_rel(base: str, rel: str) -> str {
+    let out: str = ""
+    out.push(base)
+    let n = rel.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if rel.byte(i) == '/' {
+            if i > start {
+                let seg = rel[start..i].clone()
+                let next = ba_commands.path.join(out, seg)
+                out = next
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < n {
+        let seg = rel[start..n].clone()
+        let next = ba_commands.path.join(out, seg)
+        out = next
+    }
+    out
+}
+
+pub fn collect_sibling_modules(entry_path: str) -> Result<Vec<(str, str)>, str> needs { std.sys.Fs } {
+    let canon_entry = match ba_commands.path.physical(entry_path) {
+        .Ok(p) => p,
+        .Err(_) => match ba_commands.path.absolutize(entry_path) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        },
+    }
+    let entry_is_dir = ba_commands.path.is_dir(entry_path)
+    let dir = if entry_is_dir {
+        canon_entry.clone()
+    } else {
+        match ba_commands.path.parent(canon_entry) {
+            .Some(p) => p,
+            .None => return .Ok(Vec.new<(str, str)>()),
+        }
+    }
+    let is_package = entry_is_dir || ba_commands.path.is_file(ba_commands.path.join(dir, "package.blood"))
+    let files = std.BTreeMap.new<str, str>()
+    match walk_files_map(dir, "", mut files) {
+        .Ok(_) => (),
+        .Err(e) => {
+            let detail: str = ""
+            detail.push("walking local Blood directory failed")
+            return .Err(detail)
+        }
+    }
+    let entries = files.entries_cloned()
+    let modules = Vec.new<(str, str)>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let rel = entries[i].0.clone()
+        let p = entries[i].1.clone()
+        i = i + 1u64
+        let fname = match ba_commands.path.file_name(rel) {
+            .Some(n) => n,
+            .None => rel.clone(),
+        }
+        if !ends_with_str(fname, ".blood") || eq_str(fname, "package.blood") || eq_str(fname, "workspace.blood") {
+            continue
+        }
+        if !entry_is_dir {
+            let pc = physical_or(p)
+            if eq_str(pc, canon_entry) {
+                continue
+            }
+        }
+        let text = match ba_commands.path.read_text(p) {
+            .Ok(t) => t,
+            .Err(e) => return .Err("read '${p}': ${e}"),
+        }
+        if !is_package && has_pub_fn_run(text) {
+            continue
+        }
+        modules.push((rel, text))
+    }
+    .Ok(modules)
+}
+
+pub fn is_trusted_plugin_path(plugin_path: str, runtime_root: str) -> Result<str, str> needs { std.sys.Fs } {
+    let root_abs = match ba_commands.path.physical(runtime_root) {
+        .Ok(p) => p,
+        .Err(_) => match ba_commands.path.absolutize(runtime_root) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        },
+    }
+    let plugin_abs = match ba_commands.path.physical(plugin_path) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(io_err_str("resolve plugin", plugin_path, e)),
+    }
+    if !ba_commands.path.is_file(plugin_abs) {
+        return .Err("plugin file '${plugin_abs}' does not exist")
+    }
+    let cache_root = ba_commands.path.join(root_abs, BLOOD_CACHE_SUBDIR)
+    if !ba_commands.path.is_under(plugin_abs, cache_root) {
+        return .Err("plugin path '${plugin_abs}' is outside trusted cache '${cache_root}'")
+    }
+    let parent_ok = match ba_commands.path.parent(plugin_abs) {
+        .Some(par) => ba_commands.path.trim_dir(par) == ba_commands.path.trim_dir(cache_root),
+        .None => false,
+    }
+    if !parent_ok {
+        return .Err("plugin path '${plugin_abs}' must be a direct child of '${cache_root}'")
+    }
+    let fname = match ba_commands.path.file_name(plugin_abs) {
+        .Some(n) => n,
+        .None => return .Err("plugin path '${plugin_abs}' has no file name"),
+    }
+    let ext = plugin_extension()
+    let stem = match ba_commands.jv.strip_suffix(fname, ext) {
+        .Some(st) => st,
+        .None => return .Err("plugin '${fname}' must have extension '${ext}'"),
+    }
+    if stem.len() != 64u64 || !std.enc.is_lower_hex(stem) {
+        return .Err("plugin '${fname}' must be named <64-lowercase-hex>${ext}")
+    }
+    .Ok(plugin_abs)
+}
+
+priv fn is_known_import(pkg: str, root: str, ext_pkg_names: [str], local_mod_names: [str]) -> bool {
+    if eq_str(root, "baku") || eq_str(root, "std") {
+        return true
+    }
+    let ei: u64 = 0
+    while ei < ext_pkg_names.len() {
+        let p = ext_pkg_names[ei]
+        if eq_str(p, pkg) || eq_str(p, root) {
+            return true
+        }
+        ei = ei + 1u64
+    }
+    let mi: u64 = 0
+    while mi < local_mod_names.len() {
+        let m = local_mod_names[mi]
+        if eq_str(m, pkg) || eq_str(m, root) {
+            return true
+        }
+        mi = mi + 1u64
+    }
+    false
+}
+
+pub fn check_missing_extension_imports(source: str, display_name: str, modules: [(str, str)], ext_pkg_names: [str], local_mod_names: [str]) -> Option<BloodCompileError> {
+    let missing = Vec.new<(str, str, u64)>()
+    let uses = scan_top_level_uses(source)
+    let ui: u64 = 0
+    while ui < uses.len() {
+        let pkg = uses[ui].0.clone()
+        let line = uses[ui].1
+        let root = root_pkg(pkg)
+        if !is_known_import(pkg, root, ext_pkg_names, local_mod_names) {
+            missing.push((pkg, display_name.clone(), line))
+        }
+        ui = ui + 1u64
+    }
+    let mi: u64 = 0
+    while mi < modules.len() {
+        let rel = modules[mi].0.clone()
+        let content = modules[mi].1
+        let uses_m = scan_top_level_uses(content)
+        let mui: u64 = 0
+        while mui < uses_m.len() {
+            let pkg = uses_m[mui].0.clone()
+            let line = uses_m[mui].1
+            let root = root_pkg(pkg)
+            if !is_known_import(pkg, root, ext_pkg_names, local_mod_names) {
+                missing.push((pkg, rel.clone(), line))
+            }
+            mui = mui + 1u64
+        }
+        mi = mi + 1u64
+    }
+    if missing.len() == 0u64 {
+        return .None
+    }
+    let msg: str = ""
+    let k: u64 = 0
+    while k < missing.len() {
+        if msg.len() > 0u64 {
+            msg.push("\n")
+        }
+        let pkg = missing[k].0
+        let file = missing[k].1
+        let line = missing[k].2
+        msg.push("error: module/extension package '${pkg}' is not installed (imported at ${file}:${line})")
+        k = k + 1u64
+    }
+    msg.push("\nRun `ba guide --list` to list installed extension guides, or set BA_EXTENSIONS_DIR to the directory containing the extension.")
+    .Some(BloodCompileError {
+        diagnostics: msg,
+        fix_hint: MISSING_EXT_FIX_HINT.clone(),
+    })
+}
+
+priv fn hash_ext_dirs(sdk_hash: str, exts: [ExtPkgInput]) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let sink = ByteSink.new()
+    sink.put_len_str(sdk_hash)
+    let i: u64 = 0
+    while i < exts.len() {
+        let ext_name = exts[i].name.clone()
+        let ext_dir = exts[i].dir.clone()
+        let ext_ver = exts[i].version.clone()
+        sink.put_str("ext")
+        sink.put_len_str(ext_name)
+        sink.put_len_str(ext_dir)
+        sink.put_len_str(ext_ver)
+        let files = collect_ext_files_confined(exts[i].clone())?
+        let entries = files.entries_cloned()
+        let fi: u64 = 0
+        while fi < entries.len() {
+            let rel = entries[fi].0.clone()
+            let p = entries[fi].1.clone()
+            let data = match ba_commands.path.read_bytes(p) {
+                .Ok(d) => d,
+                .Err(e) => return .Err(ba_commands.jv.err_io("read", p, e)),
+            }
+            sink.put_len_str(rel)
+            sink.put_u64_le(data.len())
+            sink.put_bytes(data.view_of())
+            fi = fi + 1u64
+        }
+        i = i + 1u64
+    }
+    let data = sink.into_vec()
+    .Ok(ba_commands.jv.blake3_hex(data.view_of()))
+}
+
+priv fn clean_script_dir(script_dir: str) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    if !ba_commands.path.is_dir(script_dir) {
+        return .Ok(())
+    }
+    let entries = match ba_commands.path.list_dir(script_dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_commands.jv.err_io("read directory", script_dir, e)),
+    }
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        i = i + 1u64
+        if eq_str(name, "package.blood") {
+            continue
+        }
+        let p = ba_commands.path.join(script_dir, name)
+        if ba_commands.path.is_dir(p) {
+            ba_commands.path.remove_tree_quiet(p)
+        } else {
+            ba_commands.path.remove_quiet(p)
+        }
+    }
+    .Ok(())
+}
+
+priv fn ensure_workspace_staged(
+    ws_dir: str,
+    combined_sdk_hex: str,
+    sdk_files: [(str, str)],
+    baku_h: str,
+    shim_c: str,
+    hotload_blood: str,
+    exts: [ExtPkgInput],
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let stamp_file = ba_commands.path.join(ws_dir, ".sdk-hash")
+    let baku_pkg = ba_commands.path.join3(ws_dir, "baku", "package.blood")
+    let script_pkg = ba_commands.path.join3(ws_dir, "ba_script", "package.blood")
+    match ba_commands.path.read_text(stamp_file) {
+        .Ok(existing) => {
+            if eq_str(existing, combined_sdk_hex) && ba_commands.path.is_file(baku_pkg) && ba_commands.path.is_file(script_pkg) {
+                return .Ok(())
+            }
+        }
+        .Err(_) => (),
+    }
+    ba_commands.path.remove_tree_quiet(ws_dir)
+    let ws_manifest_path = ba_commands.path.join(ws_dir, "workspace.blood")
+    match ba_commands.path.ensure_parent(ws_manifest_path) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let baku_dir = ba_commands.path.join(ws_dir, "baku")
+    let inc_dir = ba_commands.path.join(baku_dir, "include")
+    let script_dir = ba_commands.path.join(ws_dir, "ba_script")
+    match ba_commands.path.ensure_parent(ba_commands.path.join(baku_dir, "package.blood")) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match ba_commands.path.ensure_parent(ba_commands.path.join(inc_dir, "baku.h")) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match ba_commands.path.ensure_parent(ba_commands.path.join(script_dir, "package.blood")) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let staged_exts = Vec.new<ExtPkgInput>()
+    let sxi: u64 = 0
+    while sxi < exts.len() {
+        if ba_commands.farm_abi.ext_package_name_allowed(exts[sxi].name.clone()) {
+            staged_exts.push(exts[sxi].clone())
+        }
+        sxi = sxi + 1u64
+    }
+    let members = Vec.with_capacity<str>(2u64 + staged_exts.len())
+    members.push("baku")
+    members.push("ba_script")
+    let deps = Vec.with_capacity<str>(1u64 + staged_exts.len())
+    deps.push("baku")
+    let ei: u64 = 0
+    while ei < staged_exts.len() {
+        let ext_name = staged_exts[ei].name.clone()
+        members.push(ext_name.clone())
+        deps.push(ext_name)
+        ei = ei + 1u64
+    }
+    match write_text_cmd(ws_manifest_path, generate_workspace_manifest(members.view_of())) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match write_text_cmd(ba_commands.path.join(baku_dir, "package.blood"), baku_package_manifest()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match write_text_cmd(ba_commands.path.join(inc_dir, "baku.h"), baku_h) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match write_text_cmd(ba_commands.path.join(baku_dir, "hotload_shim.c"), shim_c) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match write_text_cmd(ba_commands.path.join(baku_dir, "hotload.blood"), hotload_blood) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let si: u64 = 0
+    while si < sdk_files.len() {
+        let name = sdk_files[si].0.clone()
+        let content = sdk_files[si].1
+        match write_text_cmd(ba_commands.path.join(baku_dir, name), content) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        si = si + 1u64
+    }
+    let xi: u64 = 0
+    while xi < staged_exts.len() {
+        let ext_name = staged_exts[xi].name.clone()
+        let files = collect_ext_files_confined(staged_exts[xi].clone())?
+        let entries = files.entries_cloned()
+        let fi: u64 = 0
+        while fi < entries.len() {
+            let rel = entries[fi].0.clone()
+            let src = entries[fi].1.clone()
+            let data = match ba_commands.path.read_bytes(src) {
+                .Ok(d) => d,
+                .Err(e) => return .Err(ba_commands.jv.err_io("read", src, e)),
+            }
+            let ext_root = ba_commands.path.join(ws_dir, ext_name)
+            let dst = join_rel(ext_root, rel)
+            match ba_commands.path.ensure_parent(dst) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(e),
+            }
+            match write_bytes_cmd(dst, data.view_of()) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(e),
+            }
+            fi = fi + 1u64
+        }
+        xi = xi + 1u64
+    }
+    match write_text_cmd(ba_commands.path.join(script_dir, "package.blood"), generate_script_manifest(deps.view_of())) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match write_text_cmd(stamp_file, combined_sdk_hex) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    .Ok(())
+}
+
+priv fn compiled_ms_since(started: u64) -> f64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let ns = ba_commands.jv.elapsed_ns(started, now)
+    ba_commands.jv.ns_to_ms_round2(ns)
+}
+
+priv fn clean_diagnostics(raw: str, ws_dir: str, display_name: str) -> str {
+    let full_user = ba_commands.path.normalize(ba_commands.path.join3(ws_dir, "ba_script", "user_script.blood"))
+    let s1 = replace_all(raw, full_user, display_name)
+    let s2 = replace_all(s1, "ba_script/user_script.blood", display_name)
+    let s2b = replace_all(s2, "ba_script\\user_script.blood", display_name)
+    let s3 = replace_all(s2b, "namespace ba_script; ", "")
+    trim_ws(s3)
+}
+
+priv fn combined_build_failure(out: std.sys.Output) -> str {
+    let combined: str = ""
+    let out_trim = trim_ws(out.stdout)
+    if out_trim.len() > 0u64 {
+        combined.push(out_trim)
+    }
+    let err_trim = trim_ws(out.stderr)
+    if err_trim.len() > 0u64 {
+        if combined.len() > 0u64 {
+            combined.push("\n")
+        }
+        combined.push(err_trim)
+    }
+    if combined.len() == 0u64 {
+        combined.push("blood build exited with ${exit_str(out.status)}")
+    }
+    combined
+}
+
+priv fn blood_path_same(a: str, b: str) -> bool {
+    match ba_commands.path.strip_prefix_path(a.clone(), b.clone()) {
+        .Some(rel) => rel.len() == 0u64 || rel == ".",
+        .None => false,
+    }
+}
+
+priv fn blood_compile_skip_project_dir(entry_dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    ba_commands.farm_abi.ext_is_untrusted_project_dir(entry_dir)
+}
+
+priv fn discover_ext_pkgs_for(source: str, entry_name: str, modules: [(str, str)]) -> Vec<ExtPkgInput> needs { std.sys.Fs, std.sys.Env } {
+    let used = Vec.new<str>()
+    let uses = scan_top_level_uses(source)
+    let ui = 0u64
+    while ui < uses.len() {
+        let root = root_pkg(uses[ui].0.clone())
+        if root.len() > 0u64 && !ba_commands.jv.contains_str(used.view_of(), root.clone()) {
+            used.push(root)
+        }
+        ui = ui + 1u64
+    }
+    let mi = 0u64
+    while mi < modules.len() {
+        let muses = scan_top_level_uses(modules[mi].1.clone())
+        let mui = 0u64
+        while mui < muses.len() {
+            let root = root_pkg(muses[mui].0.clone())
+            if root.len() > 0u64 && !ba_commands.jv.contains_str(used.view_of(), root.clone()) {
+                used.push(root)
+            }
+            mui = mui + 1u64
+        }
+        mi = mi + 1u64
+    }
+    let out = Vec.new<ExtPkgInput>()
+    if used.len() == 0u64 {
+        return out
+    }
+    let projects = Vec.new<str>()
+    if entry_name != "<inline>" && entry_name.len() > 0u64 {
+        let abs_opt: Option<str> = match ba_commands.path.physical(entry_name.clone()) {
+            .Ok(p) => .Some(p),
+            .Err(_) => match ba_commands.path.absolutize(entry_name.clone()) {
+                .Ok(p) => .Some(p),
+                .Err(_) => .None,
+            },
+        }
+        match abs_opt {
+            .Some(abs_entry) => {
+                match ba_commands.path.parent(abs_entry) {
+                    .Some(raw_dir) => if raw_dir.len() > 0u64 {
+                        let entry_dir = physical_or(raw_dir.clone())
+                        if !blood_compile_skip_project_dir(entry_dir.clone()) && !ba_commands.jv.contains_str(projects.view_of(), entry_dir.clone()) {
+                            projects.push(entry_dir)
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    let manifests = ba_commands.farm_abi.discover_ext_manifests_local(projects.view_of())
+    let di = 0u64
+    while di < manifests.len() {
+        let m = manifests[di].clone()
+        di = di + 1u64
+        match m.blood_pkg.clone() {
+            .Some(pkg) => {
+                if pkg.name.len() == 0u64 || pkg.dir.len() == 0u64 {
+                    continue
+                }
+                if !ba_commands.jv.contains_str(used.view_of(), pkg.name.clone()) {
+                    continue
+                }
+                if !ba_commands.farm_abi.ext_package_name_allowed(pkg.name.clone()) {
+                    continue
+                }
+                if !ba_commands.path.is_file(ba_commands.path.join(pkg.dir.clone(), "package.blood")) {
+                    continue
+                }
+                let dup = false
+                let oi = 0u64
+                while oi < out.len() {
+                    if out[oi].name == pkg.name {
+                        dup = true
+                        break
+                    }
+                    oi = oi + 1u64
+                }
+                if !dup {
+                    let ver = if pkg.version.len() > 0u64 { pkg.version.clone() } else { m.version.clone() }
+                    out.push(ExtPkgInput { name: pkg.name, dir: pkg.dir, version: ver, root: physical_or(m.dir.clone()) })
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn compile_or_cached(
+    source: str,
+    entry_name: str,
+    runtime_root: str,
+    modules: [(str, str)],
+    exts: [ExtPkgInput],
+    abi_tag: str,
+) -> Result<CompiledPlugin, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let eff_exts = Vec.new<ExtPkgInput>()
+    let xi = 0u64
+    while xi < exts.len() {
+        if ba_commands.farm_abi.ext_package_name_allowed(exts[xi].name.clone()) {
+            eff_exts.push(exts[xi].clone())
+        }
+        xi = xi + 1u64
+    }
+    if eff_exts.len() == 0u64 {
+        let found = discover_ext_pkgs_for(source.clone(), entry_name.clone(), modules)
+        let fi = 0u64
+        while fi < found.len() {
+            eff_exts.push(found[fi].clone())
+            fi = fi + 1u64
+        }
+    }
+    let cache_dir = ba_commands.path.join(runtime_root, BLOOD_CACHE_SUBDIR)
+    let marker = ba_commands.path.join(cache_dir, ".keep")
+    match ba_commands.path.ensure_parent(marker) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let blood_bin = match find_blood_binary() {
+        .Ok(p) => p,
+        .Err(e) => return .Err(ba_commands.jv.err_state_hint(e.message, e.fix_hint)),
+    }
+    match verify_blood_version(blood_bin, cache_dir) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(ba_commands.jv.err_state_hint(e.message, e.fix_hint)),
+    }
+    // Fall back to the embedded Blood SDK when no SDK directory (or an
+    // individual hotload/header file) is present on disk, so standalone,
+    // relocated, render-worker and farm binaries still compile scripts.
+    let sdk_dir = match discover_blood_sdk() {
+        .Some(p) => p,
+        .None => "",
+    }
+    let sdk_files = match load_sdk_files(sdk_dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_commands.jv.err_state_hint(e, "Set BAKU_BLOOD_SDK to a complete Blood SDK directory, or restore the embedded Blood SDK data.")),
+    }
+    let sdk_aux = match load_sdk_aux(sdk_dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_commands.jv.err_state_hint(e, "Set BAKU_BLOOD_SDK to a complete Blood SDK directory with hotload/hotload_shim.c, hotload/hotload.blood and baku.h, or restore the embedded Blood SDK data.")),
+    }
+    let baku_h = sdk_aux.0
+    let shim_c = sdk_aux.1
+    let hotload_blood = sdk_aux.2
+    let sdk_hash_val = sdk_hash_hex(sdk_files.view_of())
+    let ext_names = Vec.with_capacity<str>(eff_exts.len())
+    let ei: u64 = 0
+    while ei < eff_exts.len() {
+        let ename = eff_exts[ei].name.clone()
+        let edir = eff_exts[ei].dir.clone()
+        if !ba_commands.path.is_dir(edir) {
+            return .Err(ba_commands.jv.err_state_hint("extension package '${ename}' directory '${edir}' does not exist", MISSING_EXT_FIX_HINT))
+        }
+        ext_names.push(ename)
+        ei = ei + 1u64
+    }
+    let local_mod_names = Vec.with_capacity<str>(modules.len())
+    let mi: u64 = 0
+    while mi < modules.len() {
+        let rel = modules[mi].0
+        match ba_commands.path.file_stem(rel) {
+            .Some(stem) => local_mod_names.push(stem),
+            .None => (),
+        }
+        mi = mi + 1u64
+    }
+    match check_missing_extension_imports(source, entry_name, modules, ext_names.view_of(), local_mod_names.view_of()) {
+        .Some(err) => return .Err(ba_commands.jv.err_script_hint(err.diagnostics, err.fix_hint)),
+        .None => (),
+    }
+    let combined_sdk_hash = match hash_ext_dirs(sdk_hash_val, eff_exts.view_of()) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let prep_pair = prepare_user_source_with_exts(source, ext_names.view_of())
+    let ns = prep_pair.0
+    let raw_prepared = prep_pair.1
+    let prepared_source = if local_mod_names.len() == 0u64 {
+        raw_prepared
+    } else {
+        prepare_module_source(raw_prepared, ns, ext_names.view_of(), local_mod_names.view_of())
+    }
+    let prepared_modules = Vec.with_capacity<(str, str)>(modules.len())
+    let mi2: u64 = 0
+    while mi2 < modules.len() {
+        let rel = modules[mi2].0.clone()
+        let content = modules[mi2].1
+        let prep = prepare_module_source(content, ns, ext_names.view_of(), local_mod_names.view_of())
+        prepared_modules.push((rel, prep))
+        mi2 = mi2 + 1u64
+    }
+    let direct = source_has_direct_entry(source)
+    let entry_source = if direct {
+        ""
+    } else {
+        generate_entry_wrapper(ns)
+    }
+    let cache_key = compute_cache_key(prepared_source, prepared_modules.view_of(), combined_sdk_hash, eff_exts.view_of(), EXPECTED_BLOOD_VERSION, abi_tag)
+    let ext = plugin_extension()
+    let artifact_path = ba_commands.path.join(cache_dir, "${cache_key}${ext}")
+    if ba_commands.path.is_file(artifact_path) {
+        return .Ok(CompiledPlugin {
+            path: artifact_path,
+            hash: cache_key,
+            cache_hit: true,
+            compile_ms: compiled_ms_since(t0),
+            is_direct: direct,
+        })
+    }
+    let short_hash = if sdk_hash_val.len() >= 16u64 {
+        sdk_hash_val[0..16].clone()
+    } else {
+        sdk_hash_val.clone()
+    }
+    let ws_dir = ba_commands.path.join(cache_dir, "workspace-${short_hash}")
+    match ensure_workspace_staged(ws_dir, combined_sdk_hash, sdk_files.view_of(), baku_h, shim_c, hotload_blood, eff_exts.view_of()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let script_dir = ba_commands.path.join(ws_dir, "ba_script")
+    match clean_script_dir(script_dir) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match write_text_cmd(ba_commands.path.join(script_dir, "user_script.blood"), prepared_source) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if !direct {
+        match write_text_cmd(ba_commands.path.join(script_dir, "__ba_entry.blood"), entry_source) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+    }
+    let pi: u64 = 0
+    while pi < prepared_modules.len() {
+        let rel = prepared_modules[pi].0.clone()
+        let content = prepared_modules[pi].1
+        let safe_rel = if eq_str(rel, "user_script.blood") || eq_str(rel, "__ba_entry.blood") {
+            "__mod_${rel}"
+        } else {
+            rel
+        }
+        if ba_commands.path.has_parent_component(safe_rel) || ba_commands.path.is_abs(safe_rel) {
+            return .Err(ba_commands.jv.err_val_hint("invalid module path '${safe_rel}'", "Module paths must be relative and must not contain '..'."))
+        }
+        let dst = join_rel(script_dir, safe_rel)
+        match ba_commands.path.ensure_parent(dst) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        match write_text_cmd(dst, content) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        pi = pi + 1u64
+    }
+    let tmp_name = ba_commands.path.temp_file_name("build", "blood", t0)
+    let tmp_dir = ba_commands.path.join(cache_dir, tmp_name)
+    let tmp_so = ba_commands.path.join(tmp_dir, "plugin${ext}")
+    let tmp_hdr = ba_commands.path.join(tmp_dir, "plugin.h")
+    match ba_commands.path.ensure_parent(tmp_so) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let args = Vec.with_capacity<str>(18u64)
+    let db_path = ba_commands.path.join(ws_dir, "db")
+    args.push("--db")
+    args.push(db_path)
+    args.push("--no-color")
+    args.push("build")
+    args.push("ba_script")
+    args.push("--dev")
+    args.push("--symbols")
+    args.push("--emit")
+    args.push("cdylib")
+    args.push("--emit-header")
+    args.push(tmp_hdr.clone())
+    args.push("-o")
+    args.push(tmp_so.clone())
+    let run_res = run_process(blood_bin, args, ws_dir, 0u64)
+    match run_res {
+        .Ok(out) => {
+            if !exit_ok(out.status) || !ba_commands.path.is_file(tmp_so) {
+                ba_commands.path.remove_tree_quiet(tmp_dir)
+                let combined = combined_build_failure(out)
+                let cleaned = clean_diagnostics(combined, ws_dir, entry_name)
+                let hint = compile_error_fix_hint(cleaned)
+                return .Err(ba_commands.jv.err_script_hint(cleaned, hint))
+            }
+            let bytes = match ba_commands.path.read_bytes(tmp_so) {
+                .Ok(b) => b,
+                .Err(e) => {
+                    ba_commands.path.remove_tree_quiet(tmp_dir)
+                    return .Err(ba_commands.jv.err_io("read", tmp_so, e))
+                }
+            }
+            match ba_commands.path.write_atomic(artifact_path, bytes.view_of(), "blood-plugin") {
+                .Ok(_) => (),
+                .Err(e) => {
+                    ba_commands.path.remove_tree_quiet(tmp_dir)
+                    return .Err(ba_commands.jv.err_io("write", artifact_path, e))
+                }
+            }
+            chmod_quiet(artifact_path, 493u32)
+            ba_commands.path.remove_tree_quiet(tmp_dir)
+            .Ok(CompiledPlugin {
+                path: artifact_path,
+                hash: cache_key,
+                cache_hit: false,
+                compile_ms: compiled_ms_since(t0),
+                is_direct: direct,
+            })
+        }
+        .Err(e) => {
+            ba_commands.path.remove_tree_quiet(tmp_dir)
+            .Err(ba_commands.jv.err_internal("failed to spawn '${blood_bin}': ${ba_commands.jv.io_kind_str(e.kind)}"))
+        }
+    }
+}
+
+pub fn parse_script_kv(raw: str) -> Result<(str, str), str> {
+    match ba_commands.jv.split_once(raw, "=") {
+        .Some(pair) => {
+            let key = trim_ws(pair.0)
+            if key.len() == 0u64 {
+                return .Err("the script argument '${raw}' has no name before the = | fix: write it as name=value")
+            }
+            .Ok((key, pair.1.clone()))
+        }
+        .None => .Err("the script argument '${raw}' is not name=value | fix: write it as name=value"),
+    }
+}
+
+pub fn parse_trailing_script_args(tokens: [str], mut out: Vec<(str, str)>) -> Result<(), str> {
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if starts_with_str(tok, "--") {
+            let rest = tok[2..tok.len()].clone()
+            match ba_commands.jv.split_once(rest, "=") {
+                .Some(pair) => {
+                    let k = pair.0
+                    if k.len() == 0u64 {
+                        return .Err("the script argument '${tok}' has no name before the = | fix: write it as name=value")
+                    }
+                    out.push((k.clone(), pair.1.clone()))
+                }
+                .None => {
+                    if rest.len() == 0u64 {
+                        return .Err("there is a second -- among the script arguments | fix: keep one -- and write each argument as name=value")
+                    }
+                    let next_is_val = i + 1u64 < tokens.len() && !starts_with_str(tokens[i + 1u64], "--")
+                    if next_is_val {
+                        i = i + 1u64
+                        out.push((rest.clone(), tokens[i].clone()))
+                    } else {
+                        out.push((rest.clone(), "true"))
+                    }
+                }
+            }
+        } else {
+            match parse_script_kv(tok) {
+                .Ok(pair) => out.push(pair),
+                .Err(e) => return .Err(e),
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}

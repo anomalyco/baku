@@ -1,0 +1,363 @@
+namespace ba_edit.codec
+
+// Direct frame-sequence + multi-track audio encoding through the bundled
+// FFmpeg 8 ABI: H.264 MP4 presets (preview, master, social) and ProRes 422 HQ
+// MOV (prores). No shell-out; no arbitrary frame count or audio track caps.
+// Mirrors crates/ba-edit/src/codec/sequence.rs.
+
+/// Named delivery preset for sequence video encoding.
+@derive(Copy, Eq, Show)
+pub enum EncodePreset {
+    Preview
+    Master
+    Social
+    ProRes
+}
+
+pub fn EncodePreset.from_name(name: str) -> EncodePreset fails { ba_edit.Error } {
+    let other = std.text.ascii_lower_str(name.trim())
+    if other == "preview" || other == "draft" {
+        return EncodePreset.Preview
+    }
+    if other == "master" || other == "high" {
+        return EncodePreset.Master
+    }
+    if other == "social" || other == "social-x" || other == "web" {
+        return EncodePreset.Social
+    }
+    if other == "prores" || other == "prores422hq" || other == "mov" {
+        return EncodePreset.ProRes
+    }
+    fail ba_edit.err("unknown video preset '${other}' (expected preview, master, social, or prores)")
+}
+
+pub fn EncodePreset.default_crf(p: EncodePreset) -> u8 {
+    match p {
+        .Preview => 23u8,
+        .Master => 16u8,
+        .Social => 20u8,
+        .ProRes => 0u8,
+    }
+}
+
+/// One audio track to mix onto the sequence timeline (WAV, MP3, FLAC, AAC/M4A, Ogg).
+pub struct AudioTrack {
+    pub path: str
+    /// Start position on the movie timeline in seconds.
+    /// Positive delays the clip; negative trims the clip start.
+    pub start_seconds: f64
+    /// Gain adjustment in decibels (0.0 = unity).
+    pub gain_db: f32
+}
+
+/// Parameters controlling sequence video + audio assembly.
+pub struct SequenceEncodeOptions {
+    pub rate: ba_edit.time.Rate
+    pub preset: EncodePreset
+    pub crf_override: Option<u8>
+    pub audio_tracks: Vec<AudioTrack>
+}
+
+pub fn SequenceEncodeOptions.default() -> SequenceEncodeOptions {
+    SequenceEncodeOptions {
+        rate: ba_edit.time.Rate.default(),
+        preset: EncodePreset.Preview,
+        crf_override: .None,
+        audio_tracks: Vec.new<AudioTrack>(),
+    }
+}
+
+/// Decode and mix an arbitrary number of audio tracks into an interleaved
+/// stereo 48 kHz float buffer of exact length total_samples stereo frames.
+pub fn mix_audio_tracks(
+    tracks: [AudioTrack],
+    total_samples: u64,
+) -> Vec<f32> needs { std.sys.Fs, ba_edit.EditOs, EditMedia } fails { ba_edit.Error } {
+    if total_samples == 0u64 {
+        fail ba_edit.err("video timeline has zero audio samples")
+    }
+    let out_len = ba_edit.checked_mul_u64(total_samples, 2u64) catch {
+        _ => fail ba_edit.err("audio buffer overflow")
+    }
+    let mix = Vec.filled<f32>(out_len, 0.0f32)
+    if tracks.len() == 0u64 {
+        return mix
+    }
+    let ti: u64 = 0u64
+    while ti < tracks.len() {
+        let track = tracks[ti]
+        if !std.f64.is_finite(track.start_seconds) {
+            fail ba_edit.err("audio track '${track.path}' has non-finite start_seconds")
+        }
+        if !std.f32.is_finite(track.gain_db) {
+            fail ba_edit.err("audio track '${track.path}' has non-finite gain_db")
+        }
+        let pcm = ba_edit.decode_audio_48k_stereo(track.path) catch {
+            e => fail ba_edit.err_ctx("decode audio track ${track.path}", e)
+        }
+        let track_frames: u64 = pcm.len() / 2u64
+        if track_frames == 0u64 {
+            ti += 1u64
+            continue
+        }
+        let gain: f32 = std.f32.pow(10.0f32, track.gain_db / 20.0f32)
+        let rounded: f64 = std.f64.round(track.start_seconds * 48000.0f64)
+        let offset: i64 = rounded.to_i64()
+        let src_start: u64 = 0u64
+        let dst_start: u64 = 0u64
+        if offset >= 0i64 {
+            dst_start = offset.to_u64()
+        } else if offset == std.i64.MIN {
+            src_start = 9223372036854775808u64
+        } else {
+            src_start = (-offset).to_u64()
+        }
+        if dst_start >= total_samples || src_start >= track_frames {
+            ti += 1u64
+            continue
+        }
+        let a: u64 = total_samples - dst_start
+        let b: u64 = track_frames - src_start
+        let copy_frames: u64 = if a < b { a } else { b }
+        let ci: u64 = 0u64
+        while ci < copy_frames {
+            let si: u64 = (src_start + ci) * 2u64
+            let di: u64 = (dst_start + ci) * 2u64
+            mix[di] += pcm[si] * gain
+            mix[di + 1u64] += pcm[si + 1u64] * gain
+            ci += 1u64
+        }
+        ti += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < mix.len() {
+        let sample: f32 = mix[mi]
+        if !std.f32.is_finite(sample) {
+            mix[mi] = 0.0f32
+        } else {
+            mix[mi] = std.f32.clamp(sample, -1.0f32, 1.0f32)
+        }
+        mi += 1u64
+    }
+    mix
+}
+
+/// Load one rendered frame as display-referred sRGB RGB8. Linear EXR frames
+/// pass through Baku's AgX display transform so highlights roll off cleanly.
+pub fn load_frame_rgb8(path: str) -> ba_imaging.RgbImage needs { std.sys.Fs } fails { ba_edit.Error } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch {
+        e => fail ba_edit.err_ctx("open frame ${path}", ba_edit.io_err(e))
+    }
+    let fmt = ba_imaging.guess_image_format(bytes.view_of())
+    let is_exr: bool = fmt is .Exr
+    if ba_edit.path_ext(path) is .Some(ext) {
+        if std.text.eq_ignore_ascii_case(ext, "exr") {
+            is_exr = true
+        }
+    }
+    if is_exr {
+        let decoded = ba_imaging.exr_io.read_exr_rgba_from_reader(bytes.view_of(), .None) catch {
+            e => fail ba_edit.err_ctx("open EXR frame ${path}", ba_edit.img_err(e))
+        }
+        let rgb = decoded.to_agx_rgb8() catch {
+            e => fail ba_edit.img_err(e)
+        }
+        return rgb
+    }
+    let img = ba_imaging.decode_rgb8(bytes.view_of()) catch {
+        e => fail ba_edit.err_ctx("open frame ${path}", ba_edit.img_err(e))
+    }
+    if img.width == 0u32 || img.height == 0u32 {
+        fail ba_edit.err("empty image frame ${path}")
+    }
+    img
+}
+
+priv fn csq_absolutize(path: str) -> str needs { std.sys.Fs } fails { ba_edit.Error } {
+    if ba_edit.path_is_abs(path) {
+        return path.clone()
+    }
+    let cwd: str = std.sys.Fs.resolve(".") catch {
+        e => fail ba_edit.err_ctx("resolve current directory", ba_edit.io_err(e))
+    }
+    ba_edit.path_join(cwd, path)
+}
+
+priv fn csq_chunk_frame(
+    paths: [str],
+    offset: u64,
+    i: u64,
+    first: ba_imaging.RgbImage,
+    size: [u32; 2],
+) -> ba_imaging.RgbImage needs { std.sys.Fs } fails { ba_edit.Error } {
+    let path = paths[offset + i]
+    let img: ba_imaging.RgbImage = if offset == 0u64 && i == 0u64 {
+        first.clone()
+    } else {
+        load_frame_rgb8(path)?
+    }
+    if img.width != size[0] || img.height != size[1] {
+        fail ba_edit.err("frame ${path} has size ${img.width}x${img.height}, expected ${size[0]}x${size[1]}")
+    }
+    img
+}
+
+priv fn csq_prores_write_audio(
+    muxer: Muxer,
+    audio: Packets,
+    rate_num: u32,
+    samples: i64,
+    until_scaled: ba_edit.I128,
+    a_pts_in: i64,
+    music_idx_in: u64,
+) -> (i64, u64) needs { EditMedia } fails { ba_edit.Error } {
+    let a_pts: i64 = a_pts_in
+    let music_idx: u64 = music_idx_in
+    let rn: i64 = rate_num.to_i64()
+    while a_pts < samples
+        && ba_edit.I128.cmp(ba_edit.I128.mul_i64(a_pts, rn), until_scaled) != std.Ordering.Greater {
+        let rem: i64 = samples - a_pts
+        let dur: i64 = if rem < 1024i64 { rem } else { 1024i64 }
+        if music_idx >= audio.units.len() {
+            fail ba_edit.err("missing audio packet")
+        }
+        let unit = audio.units[music_idx]
+        muxer.write_packet(1i32, a_pts, a_pts, dur, true, unit.view_of())?
+        music_idx += 1u64
+        a_pts += dur
+    }
+    (a_pts, music_idx)
+}
+
+/// Encode ProRes 422 HQ (prores_ks, profile 3, apch, yuv422p10le) + 48 kHz AAC into MOV.
+priv fn csq_encode_prores_mov(
+    abs_out: str,
+    rate: ba_edit.time.Rate,
+    size: [u32; 2],
+    frame_paths: [str],
+    first: ba_imaging.RgbImage,
+    audio_packets: Packets,
+    samples: i64,
+) -> () needs { std.sys.Fs, EditMedia } fails { ba_edit.Error } {
+    let venc = VideoEncoder.open(MEDIA_KIND_PRORES, size[0], size[1], rate.num, rate.den, 0u8)?
+    defer VideoEncoder.close(mut venc)
+    let muxer = Muxer.open(abs_out, MEDIA_CONTAINER_MOV, rate.num)?
+    defer Muxer.close(mut muxer)
+    muxer.add_video_prores(venc)?
+    muxer.add_audio(audio_packets.priming, audio_packets.header.view_of())?
+    muxer.write_header()?
+    let a_pts: i64 = -audio_packets.priming.to_i64()
+    let music_idx: u64 = 0u64
+    let video_pts: i64 = 0i64
+    let idx: u64 = 0u64
+    while idx < frame_paths.len() {
+        let yuv: ba_edit.color.Planes = if idx == 0u64 {
+            if first.width != size[0] || first.height != size[1] {
+                fail ba_edit.err("frame ${frame_paths[idx]} has size ${first.width}x${first.height}, expected ${size[0]}x${size[1]}")
+            }
+            ba_edit.color.to_yuv422p10(first)?
+        } else {
+            let img = load_frame_rgb8(frame_paths[idx])?
+            if img.width != size[0] || img.height != size[1] {
+                fail ba_edit.err("frame ${frame_paths[idx]} has size ${img.width}x${img.height}, expected ${size[0]}x${size[1]}")
+            }
+            ba_edit.color.to_yuv422p10(img)?
+        }
+        venc.send_frame(idx.to_i64(), yuv.y.view_of(), yuv.cb.view_of(), yuv.cr.view_of())?
+        while true {
+            let pkt_opt = venc.drain_packet()?
+            let pkt = match pkt_opt {
+                .Some(x) => x,
+                .None => break,
+            }
+            let until = ba_edit.I128.mul_i64(video_pts, 48000i64)
+            let upd = csq_prores_write_audio(muxer, audio_packets, rate.num, samples, until, a_pts, music_idx)?
+            a_pts = upd.0
+            music_idx = upd.1
+            muxer.write_packet(0i32, video_pts, video_pts, rate.den.to_i64(), true, pkt.data.view_of())?
+            video_pts += rate.den.to_i64()
+        }
+        idx += 1u64
+    }
+    venc.flush()?
+    while true {
+        let pkt_opt = venc.drain_packet()?
+        let pkt = match pkt_opt {
+            .Some(x) => x,
+            .None => break,
+        }
+        let until = ba_edit.I128.mul_i64(video_pts, 48000i64)
+        let upd = csq_prores_write_audio(muxer, audio_packets, rate.num, samples, until, a_pts, music_idx)?
+        a_pts = upd.0
+        music_idx = upd.1
+        muxer.write_packet(0i32, video_pts, video_pts, rate.den.to_i64(), true, pkt.data.view_of())?
+        video_pts += rate.den.to_i64()
+    }
+    let _ = csq_prores_write_audio(muxer, audio_packets, rate.num, samples, ba_edit.I128.from_i64(std.i64.MAX), a_pts, music_idx)?
+    muxer.write_trailer()?
+}
+
+/// Encode an ordered list of rendered PNG/EXR frames and optional audio tracks
+/// directly to an MP4 (preview/master/social) or ProRes 422 HQ MOV (prores).
+pub fn encode_frame_paths(
+    frame_paths: [str],
+    options: SequenceEncodeOptions,
+    out_path: str,
+) -> () needs { std.sys.Fs, ba_edit.EditOs, EditMedia } fails { ba_edit.Error } {
+    if frame_paths.len() == 0u64 {
+        fail ba_edit.err("cannot encode an empty frame sequence")
+    }
+    ba_edit.time.Rate.validate(options.rate)?
+    if options.crf_override is .Some(crf_in) {
+        if crf_in < 1u8 || crf_in > 51u8 {
+            fail ba_edit.err("CRF must be in 1..=51, got ${crf_in}")
+        }
+    }
+    let first = load_frame_rgb8(frame_paths[0])?
+    let size: [u32; 2] = [first.width, first.height]
+    let abs_out = csq_absolutize(out_path)?
+    if ba_edit.path_parent(abs_out) is .Some(parent) {
+        if parent.len() > 0u64 {
+            std.sys.Fs.make_dir_all(parent) catch {
+                e => fail ba_edit.err_ctx("create output directory ${parent}", ba_edit.io_err(e))
+            }
+        }
+    }
+    let frame_count: u64 = frame_paths.len()
+    let samples: i64 = ba_edit.time.Rate.sample(options.rate, frame_count.to_i64())?
+    if samples < 0i64 {
+        fail ba_edit.err("movie audio sample count overflow")
+    }
+    let total_samples: u64 = samples.to_u64()
+    let pcm = mix_audio_tracks(options.audio_tracks.view_of(), total_samples)?
+    let audio_packets = audio(pcm.view_of())?
+    match options.preset {
+        .Preview | .Master | .Social => {
+            if size[0] % 2u32 != 0u32 || size[1] % 2u32 != 0u32 {
+                fail ba_edit.err("H.264 yuv420p requires even width and height, got ${size[0]}x${size[1]}")
+            }
+            let crf: u8 = match options.crf_override {
+                .Some(c) => c,
+                .None => options.preset.default_crf(),
+            }
+            let video = Video { rate: options.rate, size: size, hdr: false, crf: crf }
+            let cap = ba_edit.checked_add_u64(frame_count, 47u64)?
+            let segments = Vec.with_capacity<Packets>(cap / 48u64)
+            let offset: u64 = 0u64
+            while offset < frame_count {
+                let rem: u64 = frame_count - offset
+                let len: u64 = if rem < 48u64 { rem } else { 48u64 }
+                let seg = picture(video, len, { i => try csq_chunk_frame(frame_paths, offset, i, first, size) })?
+                segments.push(move seg)
+                offset += len
+            }
+            mux(abs_out, video, segments, audio_packets, samples)?
+        },
+        .ProRes => {
+            if size[0] % 2u32 != 0u32 {
+                fail ba_edit.err("ProRes 422 HQ requires even width, got ${size[0]}x${size[1]}")
+            }
+            csq_encode_prores_mov(abs_out, options.rate, size, frame_paths, first, audio_packets, samples)?
+        },
+    }
+}

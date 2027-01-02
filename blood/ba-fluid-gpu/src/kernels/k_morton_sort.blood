@@ -1,0 +1,238 @@
+namespace ba_fluid_gpu.k.morton_sort
+
+// CONTRACT: morton_sort (exact port of morton_sort.wgsl)
+//
+// Entry points (all workgroup_size = (64, 1, 1), param_words = 12):
+//   compute_morton_keys : 64 x 1 x 1, param_words = 12
+//   bitonic_sort_step   : 64 x 1 x 1, param_words = 12
+//   reorder_particles   : 64 x 1 x 1, param_words = 12
+//
+// pr_params word layout (GpuSortParams, 3 x vec4 = 12 words, verbatim):
+//   word 0 : counts.x            (u32) particle_count
+//   word 1 : counts.y            (u32) padded_pow2 (padded)
+//   word 2 : counts.z            (u32) k_stage
+//   word 3 : counts.w            (u32) j_step
+//   word 4 : domain_min_inv_dx.x (f32) min_x
+//   word 5 : domain_min_inv_dx.y (f32) min_y
+//   word 6 : domain_min_inv_dx.z (f32) min_z
+//   word 7 : domain_min_inv_dx.w (f32) inv_dx
+//   word 8 : grid_dims.x         (u32) nx
+//   word 9 : grid_dims.y         (u32) ny
+//   word 10: grid_dims.z         (u32) nz
+//   word 11: grid_dims.w         (u32) pad (unused)
+//
+// No overrides, no arrayLength, no trailing nwg words: the 1D flat thread index
+// uses kc.flat_id(64u32) (fixed 65535 row pitch), matching dispatch_1d.
+//
+// Buffer slots (word-addressed; raw u32 because particles carry bitcast flags):
+//   ro_u(0) = particles_in  : array<GpuParticle> (20 words/entry; pos_mass.xyz = words 0..2)
+//   rw_u(0) = particles_out : array<GpuParticle> (20 words/entry; reorder target)
+//   rw_u(1) = keys          : array<vec2<u32>> (2 words/entry; word 0 = morton30, word 1 = orig_idx)
+//
+// Slots ACTUALLY referenced per entry point:
+//   compute_morton_keys: ro_u(0) particles_in, rw_u(1) keys
+//   bitonic_sort_step  : rw_u(1) keys (reads + conditional writes)
+//   reorder_particles  : ro_u(0) particles_in, rw_u(0) particles_out, rw_u(1) keys (reads)
+
+pub const PARAM_WORDS: u32 = 12u32
+pub const PARAM_WORDS_COMPUTE_MORTON_KEYS: u32 = 12u32
+pub const PARAM_WORDS_BITONIC_SORT_STEP: u32 = 12u32
+pub const PARAM_WORDS_REORDER_PARTICLES: u32 = 12u32
+
+pub const SLOT_PARTICLES_IN: u32 = 0u32
+pub const SLOT_PARTICLES_OUT: u32 = 0u32
+pub const SLOT_KEYS: u32 = 1u32
+
+pub const PARTICLE_WORDS: u32 = 20u32
+pub const EMPTY_KEY: u32 = 0xFFFFFFFFu32
+pub const MORTON_MAX_COORD: u32 = 1023u32
+pub const MORTON_MASK: u32 = 0x3FFFFFFFu32
+
+// Clamped, NaN-safe quantization of one world-space axis to a 10-bit grid cell.
+priv fn grid_coord(
+    component: graphics.shaders.Scalar,
+    domain_min: graphics.shaders.Scalar,
+    inv_dx: graphics.shaders.Scalar,
+    dim: graphics.shaders.Uint,
+) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let dim_safe = dim.max(ba_fluid_gpu.kc.u(1u32))
+    let hi_u = dim_safe.sub(ba_fluid_gpu.kc.u(1u32)).min(ba_fluid_gpu.kc.u(MORTON_MAX_COORD))
+    let hi = hi_u.to_f32()
+    let t_raw = component.sub(domain_min).mul(inv_dx)
+    let t_fix = t_raw.eq(t_raw).not().select(ba_fluid_gpu.kc.f(0.0f32), t_raw)
+    let t = t_fix.clamp(ba_fluid_gpu.kc.f(0.0f32), hi)
+    let c = t.to_uint()
+    c.min(hi_u)
+}
+
+// Spreads the low 10 bits of n into every third bit (bits 0,3,6,...,27).
+priv fn part1by2(n_in: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let m0 = ba_fluid_gpu.kc.u(0x000003FFu32)
+    let m1 = ba_fluid_gpu.kc.u(0x030000FFu32)
+    let m2 = ba_fluid_gpu.kc.u(0x0300F00Fu32)
+    let m3 = ba_fluid_gpu.kc.u(0x030C30C3u32)
+    let m4 = ba_fluid_gpu.kc.u(0x09249249u32)
+    let n0 = n_in.bit_and(m0)
+    let n1 = n0.bit_or(n0.shl(ba_fluid_gpu.kc.u(16u32))).bit_and(m1)
+    let n2 = n1.bit_or(n1.shl(ba_fluid_gpu.kc.u(8u32))).bit_and(m2)
+    let n3 = n2.bit_or(n2.shl(ba_fluid_gpu.kc.u(4u32))).bit_and(m3)
+    n3.bit_or(n3.shl(ba_fluid_gpu.kc.u(2u32))).bit_and(m4)
+}
+
+// 30-bit Morton (Z-order) code:
+//   x -> bits 0,3,6,...,  y -> bits 1,4,7,...,  z -> bits 2,5,8,...
+priv fn morton30(
+    cx: graphics.shaders.Uint,
+    cy: graphics.shaders.Uint,
+    cz: graphics.shaders.Uint,
+) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let mx = part1by2(cx)
+    let my = part1by2(cy)
+    let mz = part1by2(cz)
+    mx.bit_or(my.shl(ba_fluid_gpu.kc.u(1u32))).bit_or(mz.shl(ba_fluid_gpu.kc.u(2u32))).bit_and(ba_fluid_gpu.kc.u(MORTON_MASK))
+}
+
+// Lexicographic ordering on (morton30, orig_idx): true when a sorts after b.
+priv fn key_greater(a: graphics.shaders.UVec2, b: graphics.shaders.UVec2) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    let xgt = a.x.gt(b.x)
+    let xeq = a.x.eq(b.x)
+    let ygt = a.y.gt(b.y)
+    xgt.or(xeq.and(ygt))
+}
+
+priv fn compute_morton_keys_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let idx = ba_fluid_gpu.kc.flat_id(64u32)
+        let particle_count = ba_fluid_gpu.kc.pu(0u32)
+        let padded = ba_fluid_gpu.kc.pu(1u32)
+        graphics.shaders.return_if(idx.ge(padded))
+
+        let key = graphics.shaders.local_u32(ba_fluid_gpu.kc.u(EMPTY_KEY))
+        graphics.shaders.begin_if(idx.lt(particle_count))
+        let base = idx.mul(ba_fluid_gpu.kc.u(PARTICLE_WORDS))
+        let pos_x = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES_IN, base)
+        let pos_y = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES_IN, base.add(ba_fluid_gpu.kc.u(1u32)))
+        let pos_z = ba_fluid_gpu.kc.ro_u_f(SLOT_PARTICLES_IN, base.add(ba_fluid_gpu.kc.u(2u32)))
+
+        let min_x = ba_fluid_gpu.kc.pf(4u32)
+        let min_y = ba_fluid_gpu.kc.pf(5u32)
+        let min_z = ba_fluid_gpu.kc.pf(6u32)
+        let inv_dx = ba_fluid_gpu.kc.pf(7u32)
+        let nx = ba_fluid_gpu.kc.pu(8u32)
+        let ny = ba_fluid_gpu.kc.pu(9u32)
+        let nz = ba_fluid_gpu.kc.pu(10u32)
+
+        let cx = grid_coord(pos_x, min_x, inv_dx, nx)
+        let cy = grid_coord(pos_y, min_y, inv_dx, ny)
+        let cz = grid_coord(pos_z, min_z, inv_dx, nz)
+
+        key.set(morton30(cx, cy, cz))
+        graphics.shaders.end_if()
+
+        let keys = graphics.shaders.rw_buffer_u32(SLOT_KEYS)
+        let kbase = idx.mul(ba_fluid_gpu.kc.u(2u32))
+        keys.store(kbase, key.get())
+        keys.store(kbase.add(ba_fluid_gpu.kc.u(1u32)), idx)
+        ba_fluid_gpu.kc.finish_checked(64u32, 1u32, 1u32, "morton_sort.compute_morton_keys")?
+    }
+}
+
+priv fn bitonic_sort_step_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let idx = ba_fluid_gpu.kc.flat_id(64u32)
+        let padded = ba_fluid_gpu.kc.pu(1u32)
+        let k_stage = ba_fluid_gpu.kc.pu(2u32)
+        let j_step = ba_fluid_gpu.kc.pu(3u32)
+
+        graphics.shaders.return_if(idx.ge(padded))
+        graphics.shaders.return_if(j_step.eq(ba_fluid_gpu.kc.u(0u32)))
+
+        let ixj = idx.bit_xor(j_step)
+        graphics.shaders.return_if(ixj.le(idx))
+        graphics.shaders.return_if(ixj.ge(padded))
+
+        let ascending = idx.bit_and(k_stage).eq(ba_fluid_gpu.kc.u(0u32))
+
+        let keys = graphics.shaders.rw_buffer_u32(SLOT_KEYS)
+        let ia = idx.mul(ba_fluid_gpu.kc.u(2u32))
+        let ib = ixj.mul(ba_fluid_gpu.kc.u(2u32))
+        let kax = keys.load(ia)
+        let kay = keys.load(ia.add(ba_fluid_gpu.kc.u(1u32)))
+        let kbx = keys.load(ib)
+        let kby = keys.load(ib.add(ba_fluid_gpu.kc.u(1u32)))
+        let ka = graphics.shaders.uvec2(kax, kay)
+        let kb = graphics.shaders.uvec2(kbx, kby)
+
+        // WGSL select(false_val, true_val, ascending)
+        let need_swap = ba_fluid_gpu.kc.select_bool(
+            ascending,
+            key_greater(ka, kb),
+            key_greater(kb, ka),
+        )
+
+        graphics.shaders.begin_if(need_swap)
+        keys.store(ia, kbx)
+        keys.store(ia.add(ba_fluid_gpu.kc.u(1u32)), kby)
+        keys.store(ib, kax)
+        keys.store(ib.add(ba_fluid_gpu.kc.u(1u32)), kay)
+        graphics.shaders.end_if()
+        ba_fluid_gpu.kc.finish_checked(64u32, 1u32, 1u32, "morton_sort.bitonic_sort_step")?
+    }
+}
+
+priv fn reorder_particles_program() -> graphics.shaders.ComputeProgram fails { ba_fluid_gpu.FluidError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let idx = ba_fluid_gpu.kc.flat_id(64u32)
+        let particle_count = ba_fluid_gpu.kc.pu(0u32)
+        graphics.shaders.return_if(idx.ge(particle_count))
+
+        let keys = graphics.shaders.rw_buffer_u32(SLOT_KEYS)
+        let src = keys.load(idx.mul(ba_fluid_gpu.kc.u(2u32)).add(ba_fluid_gpu.kc.u(1u32)))
+        graphics.shaders.return_if(src.ge(particle_count))
+
+        let out = graphics.shaders.rw_buffer_u32(SLOT_PARTICLES_OUT)
+        let base_out = idx.mul(ba_fluid_gpu.kc.u(PARTICLE_WORDS))
+        let base_in = src.mul(ba_fluid_gpu.kc.u(PARTICLE_WORDS))
+        let k = graphics.shaders.begin_for(ba_fluid_gpu.kc.u(0u32), ba_fluid_gpu.kc.u(PARTICLE_WORDS), PARTICLE_WORDS)
+        let w = graphics.shaders.load_raw_u32(SLOT_PARTICLES_IN, base_in.add(k))
+        out.store(base_out.add(k), w)
+        graphics.shaders.end_for()
+        ba_fluid_gpu.kc.finish_checked(64u32, 1u32, 1u32, "morton_sort.reorder_particles")?
+    }
+}
+
+pub fn kernel_names() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("compute_morton_keys")
+    out.push("bitonic_sort_step")
+    out.push("reorder_particles")
+    move out
+}
+
+pub fn build(name: str) -> Option<ba_fluid_gpu.KernelSpec> fails { ba_fluid_gpu.FluidError } {
+    if name == "compute_morton_keys" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "morton_sort",
+            name: "compute_morton_keys",
+            param_words: PARAM_WORDS_COMPUTE_MORTON_KEYS,
+            program: compute_morton_keys_program()?,
+        })
+    }
+    if name == "bitonic_sort_step" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "morton_sort",
+            name: "bitonic_sort_step",
+            param_words: PARAM_WORDS_BITONIC_SORT_STEP,
+            program: bitonic_sort_step_program()?,
+        })
+    }
+    if name == "reorder_particles" {
+        return .Some(ba_fluid_gpu.KernelSpec {
+            group: "morton_sort",
+            name: "reorder_particles",
+            param_words: PARAM_WORDS_REORDER_PARTICLES,
+            program: reorder_particles_program()?,
+        })
+    }
+    .None
+}

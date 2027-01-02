@@ -1,0 +1,976 @@
+namespace ba_cloth_gpu.garment.cache
+
+// A shot of garments: meshes sampled over the film, the live simulation and
+// its solved frames on disk, so a shot is solved once and rendered in any order.
+
+/// Magic of a cloth frame file: eight ASCII bytes.
+pub const MAGIC: str = "BCLOTH01"
+
+priv const gch_HEADER: u64 = 48u64
+priv const gch_CHECKSUM: u64 = 32u64
+
+/// Frames solved by other shaders or other solver code are stale.
+pub fn revision() -> str {
+    ba_cloth_gpu.GARMENT_REVISION.clone()
+}
+
+priv fn gch_put_u32_le(mut out: [u8], at: u64, value: u32) {
+    out[at] = (value & 255u32).to_u8()
+    out[at + 1u64] = ((value >> 8) & 255u32).to_u8()
+    out[at + 2u64] = ((value >> 16) & 255u32).to_u8()
+    out[at + 3u64] = ((value >> 24) & 255u32).to_u8()
+}
+
+priv fn gch_put_u64_le(mut out: [u8], at: u64, value: u64) {
+    let i = 0u64
+    while i < 8u64 {
+        out[at + i] = ((value >> (i * 8u64)) & 255u64).to_u8()
+        i = i + 1u64
+    }
+}
+
+priv fn gch_hash_bytes(mut h: std.hash.Blake3, bytes: [u8]) {
+    h.update(bytes)
+}
+
+priv fn gch_hash_u32(mut h: std.hash.Blake3, value: u32) {
+    let b: [u8; 4] = [0u8; 4]
+    gch_put_u32_le(mut b, 0u64, value)
+    h.update(b)
+}
+
+priv fn gch_hash_len(mut h: std.hash.Blake3, len: u64) {
+    let b: [u8; 8] = [0u8; 8]
+    gch_put_u64_le(mut b, 0u64, len)
+    h.update(b)
+}
+
+priv fn gch_hash_f32(mut h: std.hash.Blake3, value: f32) {
+    gch_hash_u32(mut h, std.f32.to_bits(value))
+}
+
+priv fn gch_hash_points(mut h: std.hash.Blake3, points: [[f32; 3]]) {
+    gch_hash_len(mut h, points.len())
+    let i = 0u64
+    while i < points.len() {
+        let p = points[i]
+        gch_hash_f32(mut h, p[0u64])
+        gch_hash_f32(mut h, p[1u64])
+        gch_hash_f32(mut h, p[2u64])
+        i = i + 1u64
+    }
+}
+
+priv fn gch_hash_indices2(mut h: std.hash.Blake3, items: [[u32; 2]]) {
+    gch_hash_len(mut h, items.len())
+    let i = 0u64
+    while i < items.len() {
+        let item = items[i]
+        gch_hash_u32(mut h, item[0u64])
+        gch_hash_u32(mut h, item[1u64])
+        i = i + 1u64
+    }
+}
+
+priv fn gch_hash_indices3(mut h: std.hash.Blake3, items: [[u32; 3]]) {
+    gch_hash_len(mut h, items.len())
+    let i = 0u64
+    while i < items.len() {
+        let item = items[i]
+        gch_hash_u32(mut h, item[0u64])
+        gch_hash_u32(mut h, item[1u64])
+        gch_hash_u32(mut h, item[2u64])
+        i = i + 1u64
+    }
+}
+
+priv fn gch_hash_material(mut h: std.hash.Blake3, m: ba_cloth_gpu.garment.Material) {
+    gch_hash_f32(mut h, m.stretch[0u64])
+    gch_hash_f32(mut h, m.stretch[1u64])
+    gch_hash_f32(mut h, m.max_stretch[0u64])
+    gch_hash_f32(mut h, m.max_stretch[1u64])
+    gch_hash_f32(mut h, m.damping[0u64])
+    gch_hash_f32(mut h, m.damping[1u64])
+    gch_hash_f32(mut h, m.friction[0u64])
+    gch_hash_f32(mut h, m.friction[1u64])
+    gch_hash_f32(mut h, m.body_friction[0u64])
+    gch_hash_f32(mut h, m.body_friction[1u64])
+    gch_hash_f32(mut h, m.bend[0u64])
+    gch_hash_f32(mut h, m.bend[1u64])
+    gch_hash_f32(mut h, m.bend[2u64])
+    gch_hash_f32(mut h, m.kg_m2)
+    gch_hash_f32(mut h, m.shear)
+    gch_hash_f32(mut h, m.poisson)
+    gch_hash_f32(mut h, m.bend_hardening)
+    gch_hash_f32(mut h, m.crease_angle)
+    gch_hash_f32(mut h, m.crease_rate)
+    gch_hash_f32(mut h, m.thickness)
+    gch_hash_f32(mut h, m.drag)
+    gch_hash_f32(mut h, m.skin_drag)
+    gch_hash_f32(mut h, m.lift)
+}
+
+priv fn gch_hash_garment(mut h: std.hash.Blake3, g: ba_cloth_gpu.garment.Garment) {
+    gch_hash_points(mut h, g.positions)
+    gch_hash_indices3(mut h, g.triangles)
+    match g.rest {
+        .Shape { positions, warp } => {
+            gch_hash_u32(mut h, 0u32)
+            gch_hash_points(mut h, positions)
+            gch_hash_f32(mut h, warp[0u64])
+            gch_hash_f32(mut h, warp[1u64])
+            gch_hash_f32(mut h, warp[2u64])
+        }
+        .Pattern { corners } => {
+            gch_hash_u32(mut h, 1u32)
+            gch_hash_len(mut h, corners.len())
+            let i = 0u64
+            while i < corners.len() {
+                let tri = corners[i]
+                let j = 0u64
+                while j < 3u64 {
+                    let c = tri[j]
+                    gch_hash_f32(mut h, c[0u64])
+                    gch_hash_f32(mut h, c[1u64])
+                    j = j + 1u64
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    gch_hash_u32(mut h, if g.folds is .FromShape { 1u32 } else { 0u32 })
+    gch_hash_u32(mut h, g.layer)
+    gch_hash_len(mut h, g.materials.len())
+    let mi = 0u64
+    while mi < g.materials.len() {
+        gch_hash_material(mut h, g.materials[mi])
+        mi = mi + 1u64
+    }
+    gch_hash_len(mut h, g.triangle_material.len())
+    let tm = 0u64
+    while tm < g.triangle_material.len() {
+        gch_hash_u32(mut h, g.triangle_material[tm])
+        tm = tm + 1u64
+    }
+    gch_hash_len(mut h, g.triangle_layer.len())
+    let tl = 0u64
+    while tl < g.triangle_layer.len() {
+        gch_hash_u32(mut h, g.triangle_layer[tl])
+        tl = tl + 1u64
+    }
+    gch_hash_len(mut h, g.triangle_part.len())
+    let tp = 0u64
+    while tp < g.triangle_part.len() {
+        gch_hash_u32(mut h, g.triangle_part[tp])
+        tp = tp + 1u64
+    }
+    gch_hash_len(mut h, g.pins.len())
+    let pn = 0u64
+    while pn < g.pins.len() {
+        gch_hash_f32(mut h, g.pins[pn])
+        pn = pn + 1u64
+    }
+    gch_hash_len(mut h, g.pin_stiffness.len())
+    let ps = 0u64
+    while ps < g.pin_stiffness.len() {
+        gch_hash_f32(mut h, g.pin_stiffness[ps])
+        ps = ps + 1u64
+    }
+    gch_hash_len(mut h, g.stiffness.len())
+    let st = 0u64
+    while st < g.stiffness.len() {
+        gch_hash_f32(mut h, g.stiffness[st])
+        st = st + 1u64
+    }
+    gch_hash_len(mut h, g.attachments.len())
+    let at = 0u64
+    while at < g.attachments.len() {
+        let a = g.attachments[at]
+        gch_hash_u32(mut h, a.vertex)
+        gch_hash_u32(mut h, a.body)
+        gch_hash_u32(mut h, a.triangle)
+        gch_hash_f32(mut h, a.barycentric[0u64])
+        gch_hash_f32(mut h, a.barycentric[1u64])
+        gch_hash_f32(mut h, a.barycentric[2u64])
+        gch_hash_f32(mut h, a.offset)
+        gch_hash_f32(mut h, a.normal_stiffness)
+        gch_hash_f32(mut h, a.tangent_stiffness)
+        at = at + 1u64
+    }
+    gch_hash_len(mut h, g.elastic.len())
+    let el = 0u64
+    while el < g.elastic.len() {
+        let e = g.elastic[el]
+        gch_hash_f32(mut h, e[0u64])
+        gch_hash_f32(mut h, e[1u64])
+        el = el + 1u64
+    }
+    gch_hash_len(mut h, g.creases.len())
+    let cr = 0u64
+    while cr < g.creases.len() {
+        let c = g.creases[cr]
+        gch_hash_u32(mut h, c.edge[0u64])
+        gch_hash_u32(mut h, c.edge[1u64])
+        gch_hash_f32(mut h, c.angle)
+        gch_hash_f32(mut h, c.stiffness)
+        cr = cr + 1u64
+    }
+    gch_hash_len(mut h, g.seams.len())
+    let sm = 0u64
+    while sm < g.seams.len() {
+        let s = g.seams[sm]
+        gch_hash_u32(mut h, s.start_frame)
+        gch_hash_u32(mut h, s.frames)
+        gch_hash_indices2(mut h, s.pairs)
+        sm = sm + 1u64
+    }
+    gch_hash_len(mut h, g.chambers.len())
+    let ch = 0u64
+    while ch < g.chambers.len() {
+        let c = g.chambers[ch]
+        gch_hash_f32(mut h, c.pressure)
+        gch_hash_u32(mut h, if c.sealed { 1u32 } else { 0u32 })
+        gch_hash_len(mut h, c.triangles.len())
+        let ti = 0u64
+        while ti < c.triangles.len() {
+            gch_hash_u32(mut h, c.triangles[ti])
+            ti = ti + 1u64
+        }
+        ch = ch + 1u64
+    }
+}
+
+/// Where a mesh is at one frame. Frames without deformation share their points.
+priv struct gch_Pose {
+    priv matrix: [f32; 16]
+    priv points: Vec<[f32; 3]>
+    priv same: bool
+}
+
+/// One mesh over the film, one pose per frame from frame 0.
+pub struct Track {
+    priv poses: Vec<gch_Pose>
+}
+
+priv fn gch_hash_track(mut h: std.hash.Blake3, t: Track) {
+    gch_hash_len(mut h, t.poses.len())
+    let i = 0u64
+    while i < t.poses.len() {
+        let pose = t.poses[i]
+        let j = 0u64
+        while j < 16u64 {
+            gch_hash_f32(mut h, pose.matrix[j])
+            j = j + 1u64
+        }
+        gch_hash_u32(mut h, if pose.same { 1u32 } else { 0u32 })
+        if !pose.same {
+            gch_hash_points(mut h, pose.points)
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn gch_hash_config(mut h: std.hash.Blake3, c: ba_cloth_gpu.garment.Config, settle: u32) {
+    gch_hash_len(mut h, c.ties.len())
+    let ti = 0u64
+    while ti < c.ties.len() {
+        let t = c.ties[ti]
+        gch_hash_u32(mut h, t.garment_a)
+        gch_hash_u32(mut h, t.vertex_a)
+        gch_hash_u32(mut h, t.garment_b)
+        gch_hash_u32(mut h, t.vertex_b[0u64])
+        gch_hash_u32(mut h, t.vertex_b[1u64])
+        gch_hash_f32(mut h, t.t)
+        gch_hash_f32(mut h, t.rest_length)
+        gch_hash_f32(mut h, t.stiffness)
+        ti = ti + 1u64
+    }
+    gch_hash_indices2(mut h, c.disabled_collisions)
+    gch_hash_f32(mut h, c.gravity[0u64])
+    gch_hash_f32(mut h, c.gravity[1u64])
+    gch_hash_f32(mut h, c.gravity[2u64])
+    gch_hash_f32(mut h, c.wind.velocity[0u64])
+    gch_hash_f32(mut h, c.wind.velocity[1u64])
+    gch_hash_f32(mut h, c.wind.velocity[2u64])
+    gch_hash_f32(mut h, c.fps)
+    gch_hash_f32(mut h, c.air_density)
+    gch_hash_f32(mut h, c.damping)
+    gch_hash_f32(mut h, c.wind.gust)
+    gch_hash_f32(mut h, c.wind.turbulence)
+    gch_hash_f32(mut h, c.wind.eddy)
+    gch_hash_u32(mut h, c.wind.seed)
+    let substeps = match c.substeps {
+        .Some(n) => n,
+        .None => 0u32,
+    }
+    gch_hash_u32(mut h, substeps)
+    gch_hash_u32(mut h, if c.self_collision { 1u32 } else { 0u32 })
+    gch_hash_u32(mut h, settle)
+}
+
+pub fn Track.default() -> Track {
+    Track { poses: Vec.new<gch_Pose>() }
+}
+
+priv fn gch_points_equal(a: [[f32; 3]], b: [[f32; 3]]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        let pa = a[i]
+        let pb = b[i]
+        if pa[0u64] != pb[0u64] || pa[1u64] != pb[1u64] || pa[2u64] != pb[2u64] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Adds the next frame: points in the mesh's own space and where that space is.
+pub fn Track.push(mut t: Track, matrix: [f32; 16], points: [[f32; 3]]) -> () fails { ba_cloth_gpu.Error } {
+    if !ba_cloth_gpu.m4_is_finite(matrix) || ba_cloth_gpu.m4_det(matrix) == 0.0f32 {
+        fail ba_cloth_gpu.err("its transform is not invertible")
+    }
+    if t.poses.len() > 0u64 {
+        let last_idx = t.poses.len() - 1u64
+        let last_len = t.poses[last_idx].points.len()
+        if last_len != points.len() {
+            fail ba_cloth_gpu.err("its vertex count changes during the shot")
+        }
+        let last_det = ba_cloth_gpu.m4_det(t.poses[last_idx].matrix)
+        if last_det * ba_cloth_gpu.m4_det(matrix) < 0.0f32 {
+            fail ba_cloth_gpu.err("its transform turns inside out during the shot")
+        }
+        let same = gch_points_equal(t.poses[last_idx].points, points)
+        if same {
+            let copy = t.poses[last_idx].points.clone()
+            t.poses.push(gch_Pose { matrix: matrix, points: copy, same: true })
+            return
+        }
+    }
+    t.poses.push(gch_Pose { matrix: matrix, points: points.to_vec(), same: false })
+}
+
+pub fn Track.frames(t: Track) -> u64 {
+    t.poses.len()
+}
+
+/// Whether the mesh is mirrored, so that its triangles face inward in the world.
+pub fn Track.mirrored(t: Track) -> bool {
+    if t.poses.len() == 0u64 {
+        return false
+    }
+    let p = t.poses[0u64]
+    ba_cloth_gpu.m4_det(p.matrix) < 0.0f32
+}
+
+pub fn Track.matrix(t: Track, frame: u32) -> Option<[f32; 16]> {
+    let idx = frame.to_u64()
+    if idx >= t.poses.len() {
+        return .None
+    }
+    let p = t.poses[idx]
+    return .Some(p.matrix)
+}
+
+priv fn Track.append(t: Track, frame: u64, mut out: Vec<[f32; 3]>) {
+    let pose = t.poses[frame]
+    let n = pose.points.len()
+    let i = 0u64
+    while i < n {
+        let p = pose.points[i]
+        out.push(ba_cloth_gpu.m4_mul_point(pose.matrix, p))
+        i = i + 1u64
+    }
+}
+
+/// World positions at a frame of the track.
+pub fn Track.world(t: Track, frame: u32) -> Vec<[f32; 3]> {
+    let out = Vec.new<[f32; 3]>()
+    let idx = frame.to_u64()
+    if idx >= t.poses.len() {
+        return out
+    }
+    Track.append(t, idx, mut out)
+    out
+}
+
+/// Everything that decides how the cloth moves.
+pub struct Shot {
+    pub config: ba_cloth_gpu.garment.Config
+    /// Positions are those of frame 0 of `cloth`.
+    pub garments: Vec<ba_cloth_gpu.garment.Garment>
+    pub bodies: Vec<ba_cloth_gpu.garment.Body>
+    /// What pins follow, one per garment.
+    pub cloth: Vec<Track>
+    pub body: Vec<Track>
+    /// Frames solved before frame 0 with everything held still.
+    pub settle: u32
+}
+
+/// What the last frame cost and where it came from.
+@derive(Copy, Eq, Show)
+pub struct Report {
+    pub frame: u32
+    pub vertices: u32
+    pub triangles: u32
+    /// Frames solved, read back from disk and found damaged there so far.
+    pub solved: u32
+    pub loaded: u32
+    pub damaged: u32
+    /// Time of the last solved frame.
+    pub solve_ms: f32
+}
+
+pub fn Report.default() -> Report {
+    Report {
+        frame: 0u32
+        vertices: 0u32
+        triangles: 0u32
+        solved: 0u32
+        loaded: 0u32
+        damaged: 0u32
+        solve_ms: 0.0f32
+    }
+}
+
+/// Last film frame that can be asked for.
+pub fn Shot.last_frame(s: Shot) -> u32 {
+    if s.cloth.len() == 0u64 {
+        return 0u32
+    }
+    let n = s.cloth[0u64].frames()
+    if n == 0u64 {
+        0u32
+    } else {
+        (n - 1u64).to_u32()
+    }
+}
+
+priv fn Shot.validate(s: Shot) -> () fails { ba_cloth_gpu.Error } {
+    ba_cloth_gpu.garment.Config.validate_with(s.config, s.garments, s.bodies)?
+    if s.cloth.len() != s.garments.len() || s.body.len() != s.bodies.len() {
+        fail ba_cloth_gpu.err("every garment and body needs its poses")
+    }
+    let frames = Shot.last_frame(s).to_u64() + 1u64
+    let gi = 0u64
+    while gi < s.garments.len() {
+        let g = s.garments[gi]
+        let track = s.cloth[gi]
+        if track.frames() != frames {
+            fail ba_cloth_gpu.err("'${g.name}' does not match its poses")
+        }
+        let pi = 0u64
+        while pi < track.poses.len() {
+            if track.poses[pi].points.len() != g.positions.len() {
+                fail ba_cloth_gpu.err("'${g.name}' does not match its poses")
+            }
+            pi = pi + 1u64
+        }
+        gi = gi + 1u64
+    }
+    let bi = 0u64
+    while bi < s.bodies.len() {
+        let b = s.bodies[bi]
+        let track = s.body[bi]
+        if track.frames() != frames {
+            fail ba_cloth_gpu.err("'${b.name}' does not match its poses")
+        }
+        let pi = 0u64
+        while pi < track.poses.len() {
+            if track.poses[pi].points.len() != b.positions.len() {
+                fail ba_cloth_gpu.err("'${b.name}' does not match its poses")
+            }
+            pi = pi + 1u64
+        }
+        bi = bi + 1u64
+    }
+    let vi = 0u64
+    while vi < s.bodies.len() {
+        ba_cloth_gpu.garment.Body.validate(s.bodies[vi])?
+        vi = vi + 1u64
+    }
+}
+
+/// BLAKE3 key of the shot with an explicit revision string.
+pub fn Shot.key_with_revision(s: Shot, rev: str) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    let magic = std.bytes.of_str(MAGIC)
+    gch_hash_bytes(mut h, magic.view_of())
+    let rev_bytes = std.bytes.of_str(rev)
+    gch_hash_bytes(mut h, rev_bytes.view_of())
+    gch_hash_config(mut h, s.config, s.settle)
+    gch_hash_len(mut h, s.garments.len())
+    let gi = 0u64
+    while gi < s.garments.len() {
+        gch_hash_garment(mut h, s.garments[gi])
+        gi = gi + 1u64
+    }
+    gch_hash_len(mut h, s.bodies.len())
+    let bi = 0u64
+    while bi < s.bodies.len() {
+        let b = s.bodies[bi]
+        gch_hash_indices3(mut h, b.triangles)
+        gch_hash_f32(mut h, b.friction)
+        gch_hash_f32(mut h, b.gap)
+        bi = bi + 1u64
+    }
+    let ci = 0u64
+    while ci < s.cloth.len() {
+        gch_hash_track(mut h, s.cloth[ci])
+        ci = ci + 1u64
+    }
+    let bi2 = 0u64
+    while bi2 < s.body.len() {
+        gch_hash_track(mut h, s.body[bi2])
+        bi2 = bi2 + 1u64
+    }
+    h.finish()
+}
+
+pub fn Shot.key(s: Shot) -> [u8; 32] {
+    Shot.key_with_revision(s, revision())
+}
+
+priv fn Shot.poses(tracks: [Track], frame: u64) -> Vec<[f32; 3]> {
+    let out = Vec.new<[f32; 3]>()
+    for t in tracks {
+        Track.append(t, frame, mut out)
+    }
+    out
+}
+
+priv fn gch_header_ok(bytes: [u8], key: [u8; 32], frame: u32, vertices: u32) -> bool {
+    if bytes.len() < gch_HEADER {
+        return false
+    }
+    let magic = std.bytes.of_str(MAGIC)
+    if !std.bytes.starts_with(bytes, magic.view_of()) {
+        return false
+    }
+    let i = 0u64
+    while i < 32u64 {
+        if bytes[8u64 + i] != key[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    if std.bytes.load_u32_le(bytes, 40u64) != frame {
+        return false
+    }
+    if std.bytes.load_u32_le(bytes, 44u64) != vertices {
+        return false
+    }
+    true
+}
+
+priv fn gch_hash_eq32(hash: [u8; 32], bytes: [u8]) -> bool {
+    if bytes.len() < 32u64 {
+        return false
+    }
+    let i = 0u64
+    while i < 32u64 {
+        if hash[i] != bytes[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Encode one solved frame: 48-byte header, LE f32 points, 32-byte BLAKE3.
+pub fn encode_frame(key: [u8; 32], frame: u32, points: [[f32; 3]]) -> Vec<u8> fails { ba_cloth_gpu.Error } {
+    let vertices = ba_cloth_gpu.to_u32_checked(points.len())?
+    let cap = gch_HEADER + points.len() * 12u64 + gch_CHECKSUM
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let magic = std.bytes.of_str(MAGIC)
+    out.push_bytes(magic.view_of())
+    out.push_bytes(key)
+    out.push_u32_le(frame)
+    out.push_u32_le(vertices)
+    let i = 0u64
+    while i < points.len() {
+        let p = points[i]
+        out.push_u32_le(std.f32.to_bits(p[0u64]))
+        out.push_u32_le(std.f32.to_bits(p[1u64]))
+        out.push_u32_le(std.f32.to_bits(p[2u64]))
+        i = i + 1u64
+    }
+    let sum = std.hash.blake3(out.view_of())
+    out.push_bytes(sum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode one frame, returning None on any damage or mismatch.
+pub fn decode_frame(bytes: [u8], expected_key: [u8; 32], expected_frame: u32, expected_vertices: u32) -> Option<Vec<[f32; 3]>> {
+    let body = gch_HEADER + expected_vertices.to_u64() * 12u64
+    let total = body + gch_CHECKSUM
+    if bytes.len() != total {
+        return .None
+    }
+    if !gch_header_ok(bytes, expected_key, expected_frame, expected_vertices) {
+        return .None
+    }
+    let sum = std.hash.blake3(bytes[0u64..body])
+    if !gch_hash_eq32(sum, bytes[body..total]) {
+        return .None
+    }
+    let n = expected_vertices.to_u64()
+    let points = Vec.with_capacity<[f32; 3]>(n)
+    let i = 0u64
+    while i < n {
+        let at = gch_HEADER + i * 12u64
+        let x = std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+        let y = std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 4u64))
+        let z = std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 8u64))
+        points.push([x, y, z])
+        i = i + 1u64
+    }
+    .Some(points)
+}
+
+priv fn gch_path(dir: str, frame: u32) -> str {
+    ba_cloth_gpu.path_join(dir, "cloth_${ba_cloth_gpu.format_u32_pad6(frame)}.bcloth")
+}
+
+priv enum gch_ReadState {
+    Missing
+    Damaged
+    Io(str)
+    Got(Vec<[f32; 3]>)
+}
+
+priv fn gch_read(dir: str, key: [u8; 32], frame: u32, vertices: u64) -> gch_ReadState needs { std.sys.Fs } {
+    let p = gch_path(dir, frame)
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(p.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return gch_ReadState.Missing
+            }
+            return gch_ReadState.Io("${p}: ${std.sys.IoKind.message(kind)}")
+        }
+    }
+    if vertices > std.u32.MAX.to_u64() {
+        return gch_ReadState.Damaged
+    }
+    let expected_vertices = vertices.to_u32()
+    let body = gch_HEADER + vertices * 12u64
+    let total = body + gch_CHECKSUM
+    if bytes.len() != total {
+        return gch_ReadState.Damaged
+    }
+    if !gch_header_ok(bytes, key, frame, expected_vertices) {
+        return gch_ReadState.Damaged
+    }
+    let sum = std.hash.blake3(bytes[0u64..body])
+    if !gch_hash_eq32(sum, bytes[body..total]) {
+        return gch_ReadState.Damaged
+    }
+    let points = Vec.with_capacity<[f32; 3]>(vertices)
+    let i = 0u64
+    while i < vertices {
+        let at = gch_HEADER + i * 12u64
+        let x = std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+        let y = std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 4u64))
+        let z = std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 8u64))
+        points.push([x, y, z])
+        i = i + 1u64
+    }
+    gch_ReadState.Got(points)
+}
+
+priv fn gch_write(dir: str, key: [u8; 32], frame: u32, points: [[f32; 3]]) -> () needs { std.sys.Fs } fails { ba_cloth_gpu.Error } {
+    let p = gch_path(dir, frame)
+    let bytes = encode_frame(key, frame, points)?
+    try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.Fs.write_atomic(p.clone(), bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ba_cloth_gpu.err("${p}: ${std.sys.IoKind.message(kind)}")
+    }
+}
+
+/// Solves a shot in order and answers for any of its frames.
+pub struct Session {
+    priv shot: Shot
+    priv key: [u8; 32]
+    priv store: Option<str>
+    priv sim: Option<ba_cloth_gpu.garment.Simulation>
+    priv vertices: u64
+    priv kept: std.BTreeMap<u32, Vec<[f32; 3]>>
+    priv report: Report
+    priv adapter_label: Option<str>
+}
+
+priv fn gch_hex8(key: [u8; 32]) -> str {
+    std.enc.hex_str(key[0u64..8u64])
+}
+
+/// Checks the whole shot. Needs no GPU: that starts with the first unsolved frame.
+/// `cache` gets a folder named by the key, `None` keeps the frames in memory.
+pub fn Session.new(shot: Shot, cache: Option<str>) -> Session fails { ba_cloth_gpu.Error } {
+    Shot.validate(shot)?
+    let joined = ba_cloth_gpu.garment.Assembly.new(shot.garments)?
+    let key = Shot.key(shot)
+    let store: Option<str> = if cache is .Some(dir) {
+        .Some(ba_cloth_gpu.path_join(dir.clone(), gch_hex8(key)))
+    } else {
+        .None
+    }
+    let vertices = joined.positions.len()
+    let rep = Report.default()
+    rep.vertices = vertices.to_u32()
+    rep.triangles = joined.triangles.len().to_u32()
+    Session {
+        shot: shot.clone()
+        key: key
+        store: store
+        sim: .None
+        vertices: vertices
+        kept: std.BTreeMap.new<u32, Vec<[f32; 3]>>()
+        report: rep
+        adapter_label: .None
+    }
+}
+
+pub fn Session.key(s: Session) -> [u8; 32] {
+    s.key
+}
+
+pub fn Session.shot(s: Session) -> Shot {
+    s.shot.clone()
+}
+
+/// Folder that holds the frames of this shot.
+pub fn Session.store(s: Session) -> Option<str> {
+    if s.store is .Some(dir) {
+        return .Some(dir.clone())
+    }
+    .None
+}
+
+/// GPU of the live simulation, if one was needed so far.
+pub fn Session.adapter(s: Session) -> Option<str> {
+    if s.adapter_label is .Some(label) {
+        return .Some(label.clone())
+    }
+    .None
+}
+
+pub fn Session.report(s: Session) -> Report {
+    s.report
+}
+
+/// Replaces the GPU read-back timeout for subsequent solves.
+pub fn Session.set_timeout(mut s: Session, timeout_ns: Option<u64>) {
+    s.shot.config.timeout_ns = timeout_ns
+    let old = move s.sim
+    s.sim = .None
+    match move old {
+        .Some(sim) => {
+            ba_cloth_gpu.garment.Simulation.set_timeout(mut sim, timeout_ns)
+            s.sim = .Some(move sim)
+        },
+        .None => {}
+    }
+}
+
+/// Replaces the cooperative cancellation flag for subsequent solves.
+pub fn Session.set_cancel(mut s: Session, cancel: Option<fn() -> bool>) {
+    s.shot.config.cancel = cancel
+    let old = move s.sim
+    s.sim = .None
+    match move old {
+        .Some(sim) => {
+            ba_cloth_gpu.garment.Simulation.set_cancel(mut sim, cancel)
+            s.sim = .Some(move sim)
+        },
+        .None => {}
+    }
+}
+
+priv fn Session.keep(mut s: Session, frame: u32, points: [[f32; 3]]) -> Vec<[f32; 3]> {
+    let out = points.to_vec()
+    let stored = points.to_vec()
+    s.kept.insert(frame, stored)
+    if s.store is .Some(_) {
+        let keys = s.kept.keys_cloned()
+        let i = 0u64
+        while i < keys.len() {
+            let k = keys[i]
+            let diff = if k > frame { k - frame } else { frame - k }
+            if diff > 2u32 {
+                let _ = s.kept.remove(k)
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn Session.known(mut s: Session, frame: u32) -> Option<Vec<[f32; 3]>> needs { std.sys.Fs } fails { ba_cloth_gpu.Error } {
+    match s.kept.get_cloned(frame) {
+        .Some(points) => return .Some(points),
+        .None => {}
+    }
+    if s.store is .Some(dir) {
+        let outcome = gch_read(dir.clone(), s.key, frame, s.vertices)
+        match move outcome {
+            .Missing => return .None,
+            .Damaged => {
+                s.report.damaged = s.report.damaged + 1u32
+                return .None
+            },
+            .Io(message) => fail ba_cloth_gpu.err(message),
+            .Got(points) => {
+                s.report.loaded = s.report.loaded + 1u32
+                return .Some(s.keep(frame, points))
+            },
+        }
+    }
+    .None
+}
+
+priv fn Session.solve(
+    mut s: Session,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    frame: u32,
+) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu, std.sys.Fs } fails { ba_cloth_gpu.Error } {
+    let settle = s.shot.settle
+    if frame > std.u32.MAX - settle {
+        fail ba_cloth_gpu.err("too many frames to settle")
+    }
+    let target = settle + frame
+    loop {
+        let old_opt = move s.sim
+        s.sim = .None
+        let maybe_sim: Option<ba_cloth_gpu.garment.Simulation> = .None
+        match move old_opt {
+            .Some(old) => {
+                if ba_cloth_gpu.garment.Simulation.frame(old) <= target {
+                    maybe_sim = .Some(move old)
+                } else {
+                    ba_cloth_gpu.garment.Simulation.destroy(move old, mut runner, mut cache)
+                    s.adapter_label = .None
+                }
+            }
+            .None => {}
+        }
+        let sim_obj = match move maybe_sim {
+            .Some(x) => x,
+            .None => {
+                let fresh = ba_cloth_gpu.garment.Simulation.new(
+                    mut runner,
+                    mut cache,
+                    s.shot.config,
+                    s.shot.garments,
+                    s.shot.bodies,
+                )?
+                fresh
+            }
+        }
+        if s.adapter_label is .None {
+            let label = ba_cloth_gpu.garment.Simulation.adapter(sim_obj)
+            s.adapter_label = .Some(label)
+        }
+        let outcome: Result<Option<Vec<[f32; 3]>>, ba_cloth_gpu.Error> = try {
+            let points: Option<Vec<[f32; 3]>> = .None
+            if ba_cloth_gpu.garment.Simulation.frame(sim_obj) == 0u32 && settle == 0u32 {
+                let start = Shot.poses(s.shot.cloth, 0u64)
+                let got = s.record(0u32, start)?
+                points = .Some(move got)
+            }
+            while ba_cloth_gpu.garment.Simulation.frame(sim_obj) < target {
+                let next_frame = ba_cloth_gpu.garment.Simulation.frame(sim_obj) + 1u32
+                let film = if next_frame > settle { next_frame - settle } else { 0u32 }
+                let targets = Shot.poses(s.shot.cloth, film.to_u64())
+                let bodies = Shot.poses(s.shot.body, film.to_u64())
+                let frame_data = ba_cloth_gpu.garment.Frame {
+                    targets: targets
+                    bodies: bodies
+                    wind: .None
+                }
+                let begun = std.perf.now_ns()
+                let solved = ba_cloth_gpu.garment.Simulation.advance(
+                    mut sim_obj,
+                    mut runner,
+                    mut cache,
+                    frame_data,
+                )?
+                let elapsed = std.perf.now_ns() - begun
+                s.report.solve_ms = (elapsed.to_f64() / 1000000.0f64).to_f32()
+                s.report.solved = s.report.solved + 1u32
+                if ba_cloth_gpu.garment.Simulation.frame(sim_obj) >= settle {
+                    let out_frame = ba_cloth_gpu.garment.Simulation.frame(sim_obj) - settle
+                    let got = s.record(out_frame, solved)?
+                    points = .Some(move got)
+                }
+            }
+            points
+        }
+        s.sim = .Some(move sim_obj)
+        let points = match move outcome {
+            .Ok(p) => p,
+            .Err(e) => fail e,
+        }
+        match move points {
+            .Some(p) => return p,
+            .None => {
+                let doomed = move s.sim
+                s.sim = .None
+                match move doomed {
+                    .Some(old) => ba_cloth_gpu.garment.Simulation.destroy(move old, mut runner, mut cache),
+                    .None => {}
+                }
+                s.adapter_label = .None
+            },
+        }
+    }
+}
+
+priv fn Session.record(
+    mut s: Session,
+    frame: u32,
+    points: [[f32; 3]],
+) -> Vec<[f32; 3]> needs { std.sys.Fs } fails { ba_cloth_gpu.Error } {
+    if s.store is .Some(dir) {
+        gch_write(dir.clone(), s.key, frame, points)?
+    }
+    s.keep(frame, points)
+}
+
+/// World positions of all garments, one after the other, at a film frame.
+pub fn Session.frame(
+    mut s: Session,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    frame: u32,
+) -> Vec<[f32; 3]> needs { graphics.gpu.Gpu, std.sys.Fs } fails { ba_cloth_gpu.Error } {
+    let last = Shot.last_frame(s.shot)
+    if frame > last {
+        fail ba_cloth_gpu.err("cloth frame ${frame} is after the last one, ${last}")
+    }
+    let known = Session.known(mut s, frame)?
+    let points = match move known {
+        .Some(p) => p,
+        .None => Session.solve(mut s, mut runner, mut cache, frame)?
+    }
+    s.report.frame = frame
+    points
+}
+
+pub fn Session.destroy(
+    move s: Session,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+) needs { graphics.gpu.Gpu, std.sys.Fs } {
+    match move s.sim {
+        .Some(sim) => ba_cloth_gpu.garment.Simulation.destroy(move sim, mut runner, mut cache),
+        .None => {}
+    }
+}

@@ -1,0 +1,184 @@
+/// Cross-language engine -> pure-Blood control-plane hook and BSL1/length-prefixed codecs.
+namespace ba_core.engine_abi
+
+pub const CP_NOOP: u32 = 0u32
+pub const CP_SPEC_ADMIT: u32 = 1u32
+pub const CP_SPEC_VALIDATE_SCHEMA: u32 = 2u32
+pub const CP_SPEC_VALIDATE_BMESH_OP: u32 = 3u32
+pub const CP_SPEC_WRITES_SCENE: u32 = 4u32
+pub const CP_SPEC_CHECK_RESULT: u32 = 5u32
+pub const CP_SPEC_ADMIT_DESCRIBABLE: u32 = 6u32
+pub const CP_GPU_SLOT_ENQUEUE: u32 = 10u32
+pub const CP_GPU_SLOT_POLL: u32 = 11u32
+pub const CP_GPU_SLOT_CANCEL: u32 = 12u32
+pub const CP_GPU_SLOT_RELEASE: u32 = 13u32
+pub const CP_GPU_SLOT_RESERVE_UPDATE: u32 = 14u32
+pub const CP_GPU_SLOT_STATES: u32 = 15u32
+pub const CP_GPU_SLOT_VRAM_PRESSURE: u32 = 16u32
+pub const CP_GPU_SLOT_IDLE_REG: u32 = 17u32
+pub const CP_GPU_SLOT_IDLE_DROP: u32 = 18u32
+pub const CP_GPU_SLOT_IDLE_CHECK: u32 = 19u32
+pub const CP_GPU_GATE_ENTER: u32 = 20u32
+pub const CP_PERMIT_ACQUIRE: u32 = 21u32
+pub const CP_PERMIT_OP: u32 = 22u32
+pub const CP_SESSION_PROBE: u32 = 23u32
+pub const CP_PARK_QUERY: u32 = 24u32
+pub const CP_PARK_BEGIN: u32 = 25u32
+pub const CP_PARK_FINISH: u32 = 26u32
+pub const CP_PARK_ABORT: u32 = 27u32
+pub const CP_PARK_PREVIEWS: u32 = 28u32
+pub const CP_SHADER_CACHE: u32 = 29u32
+pub const CP_FARM_FOREGROUND: u32 = 30u32
+pub const CP_FARM_PUBLISH: u32 = 31u32
+pub const CP_TASKS_PRODUCER: u32 = 32u32
+pub const CP_BOOT_STAGE: u32 = 33u32
+pub const CP_RUNTIME_FS_NET: u32 = 34u32
+pub const CP_MEMORY_INFO: u32 = 35u32
+
+/// Install the control-plane callback (zero cb clears it).
+pub fn cp_install(cb: u64, ctx: u64) needs { ba_core.CoreOs } {
+    ba_core.os_cp_hook_install(cb, ctx)
+}
+
+/// Clear the control-plane callback.
+pub fn cp_clear() needs { ba_core.CoreOs } {
+    ba_core.os_cp_hook_install(0u64, 0u64)
+}
+
+/// Whether a control-plane callback is currently installed.
+pub fn cp_is_installed() -> bool needs { ba_core.CoreOs } {
+    ba_core.os_cp_hook_is_installed()
+}
+
+/// Invoke the installed control-plane hook; returns None when no callback is installed.
+pub fn cp_call(op: u32, input: [u8]) -> Result<Option<(i32, Vec<u8>)>, ba_core.Error> needs { ba_core.CoreOs } {
+    ba_core.os_cp_hook_call(op, input)
+}
+
+/// Append one len: u32 LE + bytes length-prefixed item.
+pub fn push_lp(mut out: Vec<u8>, bytes: [u8]) {
+    let max_len: u64 = 4294967295u64
+    let _checked: u64 = max_len - bytes.len()
+    let len: u32 = bytes.len().to_u32()
+    out.push_u32_le(len)
+    out.push_bytes(bytes)
+}
+
+/// Append one len: u32 LE + UTF-8 bytes length-prefixed string.
+pub fn push_lp_str(mut out: Vec<u8>, value: str) {
+    let max_len: u64 = 4294967295u64
+    let _checked: u64 = max_len - value.len()
+    let len: u32 = value.len().to_u32()
+    out.push_u32_le(len)
+    out.push_str(value)
+}
+
+/// Read one len: u32 LE length-prefixed slice and return (item, rest).
+pub fn read_lp(data: [u8]) -> Result<([u8], [u8]), ba_core.Error> from { data } {
+    if data.len() < 4u64 {
+        return .Err(ba_core.err("truncated length-prefixed item header"))
+    }
+    let len: u64 = ba_core.load_u32_le(data, 0u64).to_u64()
+    let end: u64 = 4u64 + len
+    if end > data.len() {
+        return .Err(ba_core.err("truncated length-prefixed item payload"))
+    }
+    .Ok((data[4u64..end], data[end..]))
+}
+
+/// Encode string items in packed little-endian BSL1 format:
+/// count: u32 LE, then count items of (len: u32 LE, bytes: [u8; len]).
+pub fn encode_bsl(items: [str]) -> Result<Vec<u8>, ba_core.Error> {
+    let out = Vec.new<u8>()
+    out.push_u32_le(0u32)
+    let count: u32 = 0u32
+    for item in items {
+        if item.len() > 4294967295u64 {
+            return .Err(ba_core.err("BSL1 item exceeds u32::MAX"))
+        }
+        count = match ba_core.checked_add_u32(count, 1u32) {
+            .Some(c) => c,
+            .None => return .Err(ba_core.err("BSL1 item count exceeds u32::MAX")),
+        }
+        out.push_u32_le(item.len().to_u32())
+        out.push_str(item)
+    }
+    out.put_u32_le(0u64, count)
+    .Ok(out)
+}
+
+/// Encode byte-slice items in packed little-endian BSL1 format.
+pub fn encode_bsl_bytes(items: [[u8]]) -> Result<Vec<u8>, ba_core.Error> {
+    let out = Vec.new<u8>()
+    out.push_u32_le(0u32)
+    let count: u32 = 0u32
+    for item in items {
+        if item.len() > 4294967295u64 {
+            return .Err(ba_core.err("BSL1 item exceeds u32::MAX"))
+        }
+        count = match ba_core.checked_add_u32(count, 1u32) {
+            .Some(c) => c,
+            .None => return .Err(ba_core.err("BSL1 item count exceeds u32::MAX")),
+        }
+        out.push_u32_le(item.len().to_u32())
+        out.push_bytes(item)
+    }
+    out.put_u32_le(0u64, count)
+    .Ok(out)
+}
+
+/// Decode a BSL1 prefix into UTF-8 strings and return the trailing bytes.
+pub fn decode_bsl_prefix(data: [u8]) -> Result<(Vec<str>, [u8]), ba_core.Error> from { data } {
+    if data.len() == 0u64 {
+        return .Ok((Vec.new<str>(), data))
+    }
+    if data.len() < 4u64 {
+        return .Err(ba_core.err("truncated BSL1 header"))
+    }
+    let count: u64 = ba_core.load_u32_le(data, 0u64).to_u64()
+    let remain0: u64 = data.len() - 4u64
+    let max_cap: u64 = remain0 / 4u64
+    let cap: u64 = if count < max_cap { count } else { max_cap }
+    let out = Vec.with_capacity<str>(cap)
+    let pos: u64 = 4u64
+    let i: u64 = 0u64
+    while i < count {
+        let end_len: u64 = match ba_core.checked_add_u64(pos, 4u64) {
+            .Some(v) => v,
+            .None => return .Err(eah_err_bsl_overflow()),
+        }
+        if end_len > data.len() {
+            return .Err(ba_core.err("truncated BSL1 item length"))
+        }
+        let len: u64 = ba_core.load_u32_le(data, pos).to_u64()
+        pos = end_len
+        let end_data: u64 = match ba_core.checked_add_u64(pos, len) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("BSL1 item length overflow")),
+        }
+        if end_data > data.len() {
+            return .Err(ba_core.err("truncated BSL1 item payload"))
+        }
+        let item: str = try {
+            std.text.from_utf8_slice(data[pos..end_data])?
+        } catch {
+            std.Malformed { at } => return .Err(ba_core.err("invalid UTF-8 in BSL1 item: malformed input at byte ${at}")),
+        }
+        out.push(move item)
+        pos = end_data
+        i = i + 1u64
+    }
+    .Ok((out, data[pos..]))
+}
+
+/// Decode a BSL1 buffer into UTF-8 strings. An empty buffer decodes to an empty list.
+pub fn decode_bsl(data: [u8]) -> Result<Vec<str>, ba_core.Error> {
+    match decode_bsl_prefix(data) {
+        .Ok(pair) => .Ok(pair.0),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn eah_err_bsl_overflow() -> ba_core.Error {
+    ba_core.err("BSL1 offset overflow")
+}

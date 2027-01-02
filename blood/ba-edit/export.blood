@@ -1,0 +1,1190 @@
+namespace ba_edit
+
+// Open picture-clock take bundles and aligned PCM24 stems. The source index
+// preserves handles and edit decisions; audio is written as sparse 24-bit
+// 48 kHz stereo WAVEFORMATEXTENSIBLE stems with a JSON manifest.
+
+priv const exp_SR: u64 = 48000u64
+priv const exp_PCM24_SCALE: f64 = 8388608.0f64
+priv const exp_PCM24_MAX: i32 = 8388607i32
+
+priv struct exp_Strips {
+    priv n: u64
+    priv samples: u64
+    priv selected: Vec<(u64, ba_edit.mix.Stem)>
+    priv dialogue: Vec<ba_edit.mix.Stem>
+    priv waves: Map<str, Vec<f32>>
+    priv buses: u64
+}
+
+priv fn exp_debug_i32s(run: [i32]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < run.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        std.text.push_i64(mut out, run[i].to_i64())
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn exp_div_ceil_u64(a: u64, b: u64) -> u64 {
+    let q = a / b
+    if a % b == 0u64 {
+        q
+    } else {
+        q + 1u64
+    }
+}
+
+priv fn exp_opt_f64_json(o: Option<f64>) -> std.json.Value {
+    match o {
+        .Some(v) => ba_edit.j_f64(v),
+        .None => ba_edit.j_null()
+    }
+}
+
+priv fn exp_slice_to_vec(xs: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn exp_strs_to_json(xs: [str]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(ba_edit.j_str(xs[i].clone()))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn exp_pcm24(s: ba_edit.mix.Stem, v: f64) -> i32 fails { Error } {
+    if !(std.f64.abs(v) <= 1.0f64) {
+        fail ba_edit.err("stem ${s.id} exceeds PCM24 full scale before mastering")
+    }
+    let scaled: i32 = std.f64.round(v * exp_PCM24_SCALE).to_i32()
+    if scaled > exp_PCM24_MAX {
+        exp_PCM24_MAX
+    } else {
+        scaled
+    }
+}
+
+priv fn exp_take_json(
+    t: Timeline,
+    available: [i32; 2],
+    files: [str],
+    move events: Vec<std.json.Value>,
+    move audio: Vec<std.json.Value>
+) -> std.json.Value {
+    let plate = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    plate.push(("files", exp_strs_to_json(files)))
+    let passes = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    passes.push(("plate", ba_edit.j_obj_sorted(move plate)))
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+    pairs.push(("schema", ba_edit.j_str("baku.take/1")))
+    pairs.push(("size", ba_edit.j_u32_pair(t.canvas)))
+    pairs.push(("rate", ba_edit.time.Rate.to_json(t.rate)))
+    pairs.push(("available", ba_edit.j_i32_pair(available)))
+    pairs.push(("frame_origin", ba_edit.j_i32(available[0])))
+    pairs.push(("passes", ba_edit.j_obj_sorted(move passes)))
+    pairs.push(("events", ba_edit.j_arr(move events)))
+    pairs.push(("audio", ba_edit.j_arr(move audio)))
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn exp_write_take(
+    dir: str,
+    t: Timeline,
+    available: [i32; 2],
+    files: [str],
+    move events: Vec<std.json.Value>,
+    move audio: Vec<std.json.Value>
+) -> () needs { std.sys.Fs } fails { Error } {
+    let value = exp_take_json(t, available, files, move events, move audio)
+    let bytes = ba_edit.j_encode_bytes(value)
+    let path = ba_edit.path_join(dir, "take.json")
+    std.sys.Fs.write(path, bytes) catch {
+        e => fail ba_edit.io_err(e)
+    }
+}
+
+priv fn exp_event_raw_json(e: ba_edit.SourceEvent) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(9u64)
+    pairs.push(("id", ba_edit.j_str(e.id)))
+    if e.intensity_ppm is .Some(v) {
+        pairs.push(("intensity_ppm", ba_edit.j_u32(v)))
+    }
+    pairs.push(("kind", ba_edit.j_str(e.kind)))
+    pairs.push(("sample_offset", ba_edit.j_i32(e.sample_offset)))
+    pairs.push(("source_frame", ba_edit.j_i32(e.source_frame)))
+    pairs.push(("sub_frame_ppm", ba_edit.j_u32(e.sub_frame_ppm)))
+    if !e.tags.is_empty() {
+        let tag_items = Vec.with_capacity<std.json.Value>(e.tags.len())
+        let ti: u64 = 0u64
+        while ti < e.tags.len() {
+            tag_items.push(ba_edit.j_str(e.tags[ti].clone()))
+            ti += 1u64
+        }
+        pairs.push(("tags", ba_edit.j_arr(move tag_items)))
+    }
+    if e.uv_ppm is .Some(u) {
+        pairs.push(("uv_ppm", ba_edit.j_u32_pair(u)))
+    }
+    if e.world_pos_mm is .Some(w) {
+        let items = Vec.with_capacity<std.json.Value>(3u64)
+        items.push(ba_edit.j_i64(w[0]))
+        items.push(ba_edit.j_i64(w[1]))
+        items.push(ba_edit.j_i64(w[2]))
+        pairs.push(("world_pos_mm", ba_edit.j_arr(move items)))
+    }
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn exp_event_remapped_json(
+    e: ba_edit.SourceEvent,
+    record_frame: u32,
+    clip_id: str,
+    unique_id: str
+) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(10u64)
+    pairs.push(("id", ba_edit.j_str(unique_id)))
+    if e.intensity_ppm is .Some(v) {
+        pairs.push(("intensity_ppm", ba_edit.j_u32(v)))
+    }
+    pairs.push(("kind", ba_edit.j_str(e.kind)))
+    let meta_pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    meta_pairs.push(("clip", ba_edit.j_str(clip_id)))
+    meta_pairs.push(("event", ba_edit.j_str(e.id)))
+    meta_pairs.push(("source_frame", ba_edit.j_i32(e.source_frame)))
+    pairs.push(("meta", ba_edit.j_obj_sorted(move meta_pairs)))
+    pairs.push(("sample_offset", ba_edit.j_i32(e.sample_offset)))
+    pairs.push(("source_frame", ba_edit.j_u32(record_frame)))
+    pairs.push(("sub_frame_ppm", ba_edit.j_u32(e.sub_frame_ppm)))
+    if !e.tags.is_empty() {
+        let tag_items = Vec.with_capacity<std.json.Value>(e.tags.len())
+        let ti: u64 = 0u64
+        while ti < e.tags.len() {
+            tag_items.push(ba_edit.j_str(e.tags[ti].clone()))
+            ti += 1u64
+        }
+        pairs.push(("tags", ba_edit.j_arr(move tag_items)))
+    }
+    if e.uv_ppm is .Some(u) {
+        pairs.push(("uv_ppm", ba_edit.j_u32_pair(u)))
+    }
+    if e.world_pos_mm is .Some(w) {
+        let items = Vec.with_capacity<std.json.Value>(3u64)
+        items.push(ba_edit.j_i64(w[0]))
+        items.push(ba_edit.j_i64(w[1]))
+        items.push(ba_edit.j_i64(w[2]))
+        pairs.push(("world_pos_mm", ba_edit.j_arr(move items)))
+    }
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn exp_clip_json(c: Clip) -> std.json.Value {
+    let ramp_items = Vec.with_capacity<std.json.Value>(c.ramp.len())
+    let ri: u64 = 0u64
+    while ri < c.ramp.len() {
+        ramp_items.push(ba_edit.j_i32_pair(c.ramp[ri]))
+        ri += 1u64
+    }
+    let beat_v: std.json.Value = if c.beat is .Some(b) {
+        ba_edit.j_str(b)
+    } else {
+        ba_edit.j_null()
+    }
+    let trans_v: std.json.Value = if c.transition is .Some(tr) {
+        let tp = Vec.with_capacity<(str, std.json.Value)>(3u64)
+        tp.push(("kind", ba_edit.Effect.to_json(tr.kind)))
+        tp.push(("left", ba_edit.j_u32(tr.left)))
+        tp.push(("right", ba_edit.j_u32(tr.right)))
+        ba_edit.j_obj_sorted(move tp)
+    } else {
+        ba_edit.j_null()
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+    pairs.push(("id", ba_edit.j_str(c.id)))
+    pairs.push(("shot", ba_edit.j_str(c.shot)))
+    pairs.push(("at", ba_edit.j_u32_pair(c.at)))
+    pairs.push(("source_in", ba_edit.j_i32(c.source_in)))
+    pairs.push(("ramp", ba_edit.j_arr(move ramp_items)))
+    pairs.push(("beat", beat_v))
+    pairs.push(("transition", trans_v))
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn exp_clips_json(clips: Vec<Clip>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(clips.len())
+    let i: u64 = 0u64
+    while i < clips.len() {
+        items.push(exp_clip_json(clips[i].clone()))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn exp_stem_span(s: ba_edit.mix.Stem, n: u64) -> (u64, u64) {
+    let lo: u64 = if s.at > 0i64 { s.at.to_u64() } else { 0u64 }
+    let at128 = ba_edit.I128.from_i64(s.at)
+    let samp128 = ba_edit.I128.from_u64(s.samples)
+    let sum128 = ba_edit.I128.add(at128, samp128)
+    let n128 = ba_edit.I128.from_u64(n)
+    let hi128 = if ba_edit.I128.cmp(sum128, n128) == .Greater { n128 } else { sum128 }
+    let hi: u64 = if ba_edit.I128.is_neg(hi128) {
+        0u64
+    } else {
+        ba_edit.I128.to_u64_checked(hi128) catch {
+            ba_edit.Error { .. } => 0u64
+        }
+    }
+    (lo, hi)
+}
+
+priv fn exp_strips(
+    project: Project,
+    t: Timeline,
+    ids: [str]
+) -> exp_Strips needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let n_i: i64 = t.samples()?
+    if n_i < 0i64 {
+        fail ba_edit.err("out of range integral type conversion attempted")
+    }
+    let n: u64 = n_i.to_u64()
+    let wanted = Set.new<str>()
+    let wi: u64 = 0u64
+    while wi < ids.len() {
+        wanted.insert(ids[wi].clone())
+        wi += 1u64
+    }
+    if wanted.len() != ids.len() {
+        fail ba_edit.err("duplicate stem selection")
+    }
+
+    let active = Vec.new<ba_edit.mix.Stem>()
+    let si: u64 = 0u64
+    while si < t.stems.len() {
+        let s = t.stems[si].clone()
+        if ba_edit.mix.active(s, 0u64, n) {
+            active.push(s)
+        }
+        si += 1u64
+    }
+
+    let selected = Vec.new<(u64, ba_edit.mix.Stem)>()
+    let ai: u64 = 0u64
+    while ai < active.len() {
+        let s = active[ai].clone()
+        let keep: bool = if ids.len() == 0u64 {
+            true
+        } else {
+            wanted.remove(s.id.clone())
+        }
+        if keep {
+            selected.push((ai, s))
+        }
+        ai += 1u64
+    }
+    if wanted.len() > 0u64 {
+        let items = wanted.items_view()
+        let first: str = ""
+        let have: bool = false
+        let fi: u64 = 0u64
+        while fi < items.len() {
+            let cur = items[fi].clone()
+            if !have || std.text.cmp(cur.clone(), first.clone()) == .Less {
+                first = cur
+                have = true
+            }
+            fi += 1u64
+        }
+        fail ba_edit.err("unknown or inactive stem: ${first}")
+    }
+
+    if t.rate.num == 0u32 {
+        fail ba_edit.err("rate ${t.rate.num}/${t.rate.den} must be positive")
+    }
+    let end_u = uint.U128.from_u64(t.end().to_u64())
+    let den_u = uint.U128.from_u64(t.rate.den.to_u64())
+    let num_u = uint.U128.from_u64(t.rate.num.to_u64())
+    let prod = uint.U128.wrapping_mul(
+        uint.U128.wrapping_mul(end_u, uint.U128.from_u64(exp_SR)),
+        den_u
+    )
+    let cover_u = uint.U128.div_ceil(prod, num_u) catch {
+        _ => fail ba_edit.err("rate ${t.rate.num}/${t.rate.den} must be positive")
+    }
+    let need_u = uint.U128.wrapping_add(
+        uint.U128.wrapping_mul(cover_u, uint.U128.from_u64(6u64)),
+        uint.U128.from_u64(128u64)
+    )
+    if !uint.U128.le(need_u, uint.U128.from_u64(std.u32.MAX.to_u64())) {
+        fail ba_edit.err("stem exceeds RIFF size")
+    }
+    let samples: u64 = uint.U128.to_u64_checked(cover_u) catch {
+        _ => fail ba_edit.err("stem exceeds RIFF size")
+    }
+
+    let bus_keys = Set.new<str>()
+    let sel_i: u64 = 0u64
+    while sel_i < selected.len() {
+        let s = selected[sel_i].1.clone()
+        if s.duck is .Some(d) {
+            bus_keys.insert(d.key.clone())
+        }
+        sel_i += 1u64
+    }
+
+    let dialogue = Vec.new<ba_edit.mix.Stem>()
+    let di: u64 = 0u64
+    while di < active.len() {
+        let s = active[di].clone()
+        if ba_edit.mix.is_key(s) && (bus_keys.contains_str("") || bus_keys.contains_str(s.id)) {
+            dialogue.push(s)
+        }
+        di += 1u64
+    }
+
+    let waves = Map.new<str, Vec<f32>>()
+    let stem_i: u64 = 0u64
+    while stem_i < dialogue.len() + selected.len() {
+        let s = if stem_i < dialogue.len() {
+            dialogue[stem_i].clone()
+        } else {
+            selected[stem_i - dialogue.len()].1.clone()
+        }
+        let present: bool = match waves.get_view_str(s.sha256) {
+            .Some(_) => true,
+            .None => false
+        }
+        if !present {
+            let pcm = wave(project, s.clone())?
+            waves.insert(s.sha256.clone(), pcm)
+        }
+        stem_i += 1u64
+    }
+
+    let check_i: u64 = 0u64
+    while check_i < dialogue.len() + selected.len() {
+        let s = if check_i < dialogue.len() {
+            dialogue[check_i].clone()
+        } else {
+            selected[check_i - dialogue.len()].1.clone()
+        }
+        let avail: u64 = match waves.get_view_str(s.sha256) {
+            .Some(buf) => buf.len() / 2u64,
+            .None => fail ba_edit.err("short audio: ${s.id}")
+        }
+        let need = ba_edit.checked_add_u64(s.source_in, s.samples)?
+        if need > avail {
+            fail ba_edit.err("short audio: ${s.id}")
+        }
+        check_i += 1u64
+    }
+
+    exp_Strips {
+        n: n,
+        samples: samples,
+        selected: selected,
+        dialogue: dialogue,
+        waves: waves,
+        buses: bus_keys.len()
+    }
+}
+
+priv fn exp_key_media(
+    order: [ba_edit.mix.Stem],
+    waves: Map<str, Vec<f32>>,
+) -> Map<str, Vec<f32>> fails { Error } {
+    let wanted = Set.new<str>()
+    let i: u64 = 0u64
+    while i < order.len() {
+        let s = order[i]
+        if s.duck is .Some(d) {
+            wanted.insert(d.key.clone())
+        }
+        i += 1u64
+    }
+    let key_media = Map.new<str, Vec<f32>>()
+    if wanted.len() == 0u64 {
+        return key_media
+    }
+    let all = wanted.contains("")
+    let j: u64 = 0u64
+    while j < order.len() {
+        let s = order[j]
+        if ba_edit.mix.is_key(s) && (all || wanted.contains(s.id.clone())) {
+            if key_media.get_view_str(s.id) is .None {
+                let buf_opt = waves.get_cloned_str(s.sha256)
+                match buf_opt {
+                    .Some(buf) => key_media.insert(s.id.clone(), buf),
+                    .None => fail ba_edit.err("missing detector ${s.id}"),
+                }
+            }
+        }
+        j += 1u64
+    }
+    key_media
+}
+
+priv fn exp_export_keys(dialogue: Vec<ba_edit.mix.Stem>) -> str {
+    let items = Vec.with_capacity<std.json.Value>(dialogue.len())
+    let i: u64 = 0u64
+    while i < dialogue.len() {
+        items.push(ba_edit.mix.Stem.to_json(dialogue[i]))
+        i += 1u64
+    }
+    ba_edit.j_key("export-keys:v1", ba_edit.j_arr(move items))
+}
+
+priv fn exp_pcm24_key(
+    s: ba_edit.mix.Stem,
+    n: u64,
+    export_keys: str
+) -> str {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(ba_edit.mix.Stem.to_json(s))
+    items.push(ba_edit.j_u64(n))
+    if s.duck is .Some(_) {
+        items.push(ba_edit.j_str(export_keys))
+    } else {
+        items.push(ba_edit.j_null())
+    }
+    ba_edit.j_key("export-pcm24:v2", ba_edit.j_arr(move items))
+}
+
+priv fn exp_pcm_block(
+    s: ba_edit.mix.Stem,
+    buf: [f32],
+    bus: ba_edit.mix.Keys,
+    n: u64,
+    pos: u64,
+    len: u64,
+    mut state: ba_edit.mix.MixState
+) -> Vec<u8> fails { Error } {
+    let block = ba_edit.mix.Window { start: pos, len: len, end: n, keys: bus }
+    let data = Vec.filled<u8>(len * 6u64, 0u8)
+    let frame_i: u64 = 0u64
+    let (_events, _scale) = block.channel(s, buf, mut state, { _, pair => {
+        if frame_i >= len {
+            return .Err(ba_edit.err("long PCM24 tap"))
+        }
+        let left = exp_pcm24(s, pair[0]) catch {
+            e => return .Err(e)
+        }
+        let right = exp_pcm24(s, pair[1]) catch {
+            e => return .Err(e)
+        }
+        let off: u64 = frame_i * 6u64
+        let ul: u32 = left.to_u32()
+        data[off] = (ul & 0xffu32).to_u8()
+        data[off + 1u64] = ((ul >> 8u32) & 0xffu32).to_u8()
+        data[off + 2u64] = ((ul >> 16u32) & 0xffu32).to_u8()
+        let ur: u32 = right.to_u32()
+        data[off + 3u64] = (ur & 0xffu32).to_u8()
+        data[off + 4u64] = ((ur >> 8u32) & 0xffu32).to_u8()
+        data[off + 5u64] = ((ur >> 16u32) & 0xffu32).to_u8()
+        frame_i += 1u64
+        .Ok(())
+    } })?
+    if frame_i != len {
+        fail ba_edit.err("short PCM24 tap")
+    }
+    data
+}
+
+priv fn exp_render_range_vec(
+    s: ba_edit.mix.Stem,
+    buf: [f32],
+    bus: ba_edit.mix.Keys,
+    n: u64,
+    from: u64,
+    to: u64,
+    mut state: ba_edit.mix.MixState
+) -> Vec<u8> fails { Error } {
+    let out = Vec.with_capacity<u8>((to - from) * 6u64)
+    let pos: u64 = from
+    while pos < to {
+        let len: u64 = std.num.min(BLOCK, to - pos)
+        let bytes = exp_pcm_block(s, buf, bus, n, pos, len, mut state)?
+        out.push_bytes(bytes.view_of())
+        pos += BLOCK
+    }
+    out
+}
+
+priv fn exp_write_range(
+    path: str,
+    header_len: u64,
+    s: ba_edit.mix.Stem,
+    buf: [f32],
+    bus: ba_edit.mix.Keys,
+    n: u64,
+    from: u64,
+    to: u64,
+    mut state: ba_edit.mix.MixState
+) -> () needs { ba_edit.EditOs } fails { Error } {
+    let pos: u64 = from
+    while pos < to {
+        let len: u64 = std.num.min(BLOCK, to - pos)
+        let bytes = exp_pcm_block(s, buf, bus, n, pos, len, mut state)?
+        let offset = header_len + pos * 6u64
+        ba_edit.os_write_at(path, offset, bytes.view_of())?
+        pos += BLOCK
+    }
+}
+
+priv fn exp_cache_sig(id: str, digest: str) -> str {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(ba_edit.j_str(id))
+    items.push(ba_edit.j_str(digest))
+    ba_edit.j_key("cache:v1", ba_edit.j_arr(move items))
+}
+
+priv fn exp_cache_get_pcm24(root: str, id: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let r: Result<Vec<u8>, ba_edit.Error> = try ba_edit.cache.get(root, id.clone())
+    let data = match r.ok() {
+        .Some(v) => v,
+        .None => return .None
+    }
+    if data.len() < 64u64 {
+        return .None
+    }
+    let proof = data[0u64 .. 64u64]
+    let payload = data[64u64 ..]
+    let digest = ba_edit.sha256_hex(payload)
+    let sig = exp_cache_sig(id, digest)
+    if sig.len() != proof.len() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < proof.len() {
+        if sig.byte(i) != proof[i] {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(payload.to_vec())
+}
+
+priv fn exp_stems(
+    project: Project,
+    t: Timeline,
+    dir: str,
+    ids: [str]
+) -> Vec<std.json.Value> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let st = exp_strips(project, t, ids)?
+    if st.selected.is_empty() {
+        return Vec.new<std.json.Value>()
+    }
+    let header = ba_edit.wav_pcm24_header(st.samples)?
+    let header_len: u64 = header.len()
+    let export_keys = exp_export_keys(st.dialogue.clone())
+    let payload_len = ba_edit.checked_mul_u64(st.samples, 6u64)?
+    let total_len = ba_edit.checked_add_u64(header_len, payload_len)?
+
+    let file_paths = Vec.new<str>()
+    let states = Vec.new<ba_edit.mix.MixState>()
+    let fi: u64 = 0u64
+    while fi < st.selected.len() {
+        let orig = st.selected[fi].0
+        let path = ba_edit.path_join(dir, "stem-${orig}.wav")
+        let created = ba_edit.os_create_new(path.clone(), header.view_of())?
+        if !created {
+            fail ba_edit.err("file exists: ${path}")
+        }
+        ba_edit.os_set_file_len(path.clone(), total_len)?
+        file_paths.push(path)
+        states.push(ba_edit.mix.MixState.default())
+        fi += 1u64
+    }
+
+    let buses_n: u64 = if st.buses > 0u64 { st.buses } else { 1u64 }
+    let per_chunk: u64 = if 128u64 / buses_n > 0u64 { 128u64 / buses_n } else { 1u64 }
+    let chunk: u64 = BLOCK * per_chunk
+
+    let start: u64 = 0u64
+    while start < st.n {
+        let len: u64 = std.num.min(chunk, st.n - start)
+        let jobs = Vec.new<(u64, ba_edit.mix.Stem)>()
+        let si: u64 = 0u64
+        while si < st.selected.len() {
+            let s = st.selected[si].1.clone()
+            if ba_edit.mix.active(s, start, len) {
+                jobs.push((si, s))
+            }
+            si += 1u64
+        }
+        if !jobs.is_empty() {
+            let order = Vec.new<ba_edit.mix.Stem>()
+            let ji: u64 = 0u64
+            while ji < jobs.len() {
+                let s = jobs[ji].1.clone()
+                if s.duck is .Some(_) {
+                    order.push(s)
+                }
+                ji += 1u64
+            }
+            let dli: u64 = 0u64
+            while dli < st.dialogue.len() {
+                let d = st.dialogue[dli].clone()
+                if ba_edit.mix.active(d, start, len) {
+                    order.push(d)
+                }
+                dli += 1u64
+            }
+            let key_media = exp_key_media(order.view_of(), st.waves)?
+            let bus = ba_edit.mix.Keys.new(order, key_media, start, len)?
+            let j: u64 = 0u64
+            while j < jobs.len() {
+                let pos_i = jobs[j].0
+                let s = jobs[j].1.clone()
+                let path = file_paths[pos_i].clone()
+                let state = states[pos_i].clone()
+                let (lo, hi) = exp_stem_span(s, st.n)
+                let from = if start > lo { start } else { lo }
+                let end_of_chunk = start + len
+                let to = if end_of_chunk < hi { end_of_chunk } else { hi }
+                let buf: [f32] = match st.waves.get_view_str(s.sha256) {
+                    .Some(v) => v.view_of(),
+                    .None => fail ba_edit.err("missing wave: ${s.id}")
+                }
+                if !s.fx.is_empty() && from == lo && to == hi && to - from <= 480000u64 {
+                    let id = exp_pcm24_key(s, st.n, export_keys)
+                    let cached = exp_cache_get_pcm24(project.state, id.clone())
+                    let pcm = match move cached {
+                        .Some(v) => v,
+                        .None => {
+                            let bytes = exp_render_range_vec(
+                                s, buf, bus, st.n, from, to, mut state
+                            )?
+                            let digest = ba_edit.sha256_hex(bytes.view_of())
+                            ba_edit.cache.put(project.state, id, digest, bytes.view_of())?
+                            bytes
+                        }
+                    }
+                    if pcm.len() != (to - from) * 6u64 {
+                        fail ba_edit.err("short PCM24 tap")
+                    }
+                    let offset = header_len + 6u64 * from
+                    ba_edit.os_write_at(path, offset, pcm.view_of())?
+                } else {
+                    exp_write_range(
+                        path, header_len, s, buf, bus, st.n, from, to, mut state
+                    )?
+                }
+                if to == hi {
+                    state = ba_edit.mix.MixState.default()
+                }
+                states[pos_i] = state
+                j += 1u64
+            }
+        }
+        start += chunk
+    }
+
+    let rows = Vec.new<(str, std.json.Value)>()
+    let ri: u64 = 0u64
+    while ri < st.selected.len() {
+        let orig = st.selected[ri].0
+        let s = st.selected[ri].1.clone()
+        let hash = ba_edit.os_file_sha256(file_paths[ri].clone())?
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(9u64)
+        pairs.push(("id", ba_edit.j_str(s.id)))
+        pairs.push(("path", ba_edit.j_str("stem-${orig}.wav")))
+        pairs.push(("role", ba_edit.mix.Role.to_json(s.role)))
+        pairs.push(("sample_rate", ba_edit.j_u32(48000u32)))
+        pairs.push(("channels", ba_edit.j_u32(2u32)))
+        pairs.push(("codec", ba_edit.j_str("pcm_s24le")))
+        pairs.push(("samples", ba_edit.j_u64(st.samples)))
+        pairs.push(("start_offset_samples", ba_edit.j_u64(0u64)))
+        pairs.push(("sha256", ba_edit.j_str(hash)))
+        rows.push((s.id.clone(), ba_edit.j_obj_sorted(move pairs)))
+        ri += 1u64
+    }
+    rows.sort_by({ a, b => std.text.cmp(a.0.clone(), b.0.clone()) })
+    let out = Vec.with_capacity<std.json.Value>(rows.len())
+    let oi: u64 = 0u64
+    while oi < rows.len() {
+        out.push(rows[oi].1.clone())
+        oi += 1u64
+    }
+    out
+}
+
+priv fn exp_meter_row(
+    s: ba_edit.mix.Stem,
+    m: ba_edit.meter.Meter,
+    lo: u64,
+    hi: u64,
+    clipped: u64,
+    active: Option<f64>
+) -> std.json.Value {
+    let peak: f64 = m.sample_peak.to_f64()
+    let peak_dbfs: Option<f64> = if peak > 0.0f64 {
+        .Some(20.0f64 * std.f64.log10(peak))
+    } else {
+        .None
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(15u64)
+    pairs.push(("start_sample", ba_edit.j_u64(lo)))
+    pairs.push(("end_sample", ba_edit.j_u64(hi)))
+    pairs.push(("start_s", ba_edit.j_f64(lo.to_f64() / 48000.0f64)))
+    pairs.push(("end_s", ba_edit.j_f64(hi.to_f64() / 48000.0f64)))
+    pairs.push(("peak_dbfs", exp_opt_f64_json(peak_dbfs)))
+    pairs.push(("dbtp", exp_opt_f64_json(m.true_peak_dbtp)))
+    pairs.push(("rms_dbfs", exp_opt_f64_json(m.rms_dbfs)))
+    pairs.push(("lufs", exp_opt_f64_json(m.lufs)))
+    pairs.push(("peak_sample", ba_edit.j_u64(m.peak_sample)))
+    pairs.push(("clipped_samples", ba_edit.j_u64(clipped)))
+    pairs.push(("id", ba_edit.j_str(s.id)))
+    pairs.push(("role", ba_edit.mix.Role.to_json(s.role)))
+    pairs.push(("active_samples", ba_edit.j_u64(hi - lo)))
+    pairs.push(("active_rms_dbfs", exp_opt_f64_json(active)))
+    pairs.push(("timeline_peak_sample", ba_edit.j_u64(m.peak_sample)))
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+pub fn meter_stems(
+    project: Project,
+    t: Timeline,
+    ids: [str]
+) -> Vec<std.json.Value> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let st = exp_strips(project, t, ids)?
+    let total: u64 = st.samples
+    let selected = Vec.new<(u64, ba_edit.mix.Stem)>()
+    let i: u64 = 0u64
+    while i < st.selected.len() {
+        selected.push((st.selected[i].0, st.selected[i].1.clone()))
+        i += 1u64
+    }
+    selected.sort_by({ a, b =>
+        if a.1.samples > b.1.samples {
+            std.Ordering.Less
+        } else if a.1.samples < b.1.samples {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    let rows = Vec.new<(u64, std.json.Value)>()
+    let si: u64 = 0u64
+    while si < selected.len() {
+        let index = selected[si].0
+        let s = selected[si].1.clone()
+        let (lo, hi) = exp_stem_span(s, st.n)
+        let state = ba_edit.mix.MixState.default()
+        let levels = ba_edit.meter.Levels.new(total)?
+        let q = lo / 4800u64
+        let keep = if q > 5u64 { q - 5u64 } else { 0u64 }
+        let lead = lo - keep * 4800u64
+        levels.silence(lead)?
+        let cap = 2u64 * std.num.min(BLOCK, hi - lo)
+        let pcm = Vec.with_capacity<f32>(cap)
+        let buf: [f32] = match st.waves.get_view_str(s.sha256) {
+            .Some(v) => v.view_of(),
+            .None => fail ba_edit.err("missing wave: ${s.id}")
+        }
+        let pos: u64 = lo
+        while pos < hi {
+            let len: u64 = std.num.min(BLOCK, hi - pos)
+            let start: u64 = pos
+            let keys = if s.duck is .Some(_) {
+                let order = Vec.new<ba_edit.mix.Stem>()
+                order.push(s.clone())
+                let di: u64 = 0u64
+                while di < st.dialogue.len() {
+                    let d = st.dialogue[di].clone()
+                    if ba_edit.mix.active(d, start, len) {
+                        order.push(d)
+                    }
+                    di += 1u64
+                }
+                let key_media = exp_key_media(order.view_of(), st.waves)?
+                ba_edit.mix.Keys.new(order, key_media, start, len)?
+            } else {
+                ba_edit.mix.Keys.default()
+            }
+            let block = ba_edit.mix.Window {
+                start: start,
+                len: len,
+                end: st.n,
+                keys: keys
+            }
+            pcm.clear()
+            let (_events, _scale) = block.channel(s, buf, mut state, { _, pair => {
+                let l = exp_pcm24(s, pair[0]) catch {
+                    e => return .Err(e)
+                }
+                pcm.push(l.to_f32() / 8388608.0f32)
+                let r = exp_pcm24(s, pair[1]) catch {
+                    e => return .Err(e)
+                }
+                pcm.push(r.to_f32() / 8388608.0f32)
+                .Ok(())
+            } })?
+            levels.push(pcm.view_of(), pos, 2u64)?
+            pos += BLOCK
+        }
+        let cb = exp_div_ceil_u64(hi, 4800u64)
+        let tail_end = std.num.min(total, (cb + 5u64) * 4800u64)
+        levels.silence(tail_end - hi)?
+        let active = levels.rms(hi - lo)
+        let clipped = levels.clipped
+        let meter = levels.finish(total)?
+        let row = exp_meter_row(s, meter, lo, hi, clipped, active)
+        rows.push((index, row))
+        si += 1u64
+    }
+    rows.sort_by({ a, b =>
+        if a.0 < b.0 {
+            std.Ordering.Less
+        } else if a.0 > b.0 {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    let out = Vec.with_capacity<std.json.Value>(rows.len())
+    let oi: u64 = 0u64
+    while oi < rows.len() {
+        out.push(rows[oi].1.clone())
+        oi += 1u64
+    }
+    out
+}
+
+priv fn exp_picture(
+    t: Timeline,
+    dir: str,
+    cut: Cut
+) -> (Vec<str>, Vec<std.json.Value>) needs { std.sys.Fs, ba_edit.EditOs } fails { Error } {
+    let shots = Map.new<str, str>()
+    let ci: u64 = 0u64
+    while ci < t.clips.len() {
+        let sh = t.clips[ci].shot.clone()
+        if shots.lookup_str(sh.clone()) is .None {
+            let n = shots.len()
+            shots.insert(sh, "shot-${n}")
+        }
+        ci += 1u64
+    }
+    let names = Vec.new<str>()
+    let keys_v = shots.keys_view()
+    let ki: u64 = 0u64
+    while ki < keys_v.len() {
+        names.push(keys_v[ki].clone())
+        ki += 1u64
+    }
+    names.sort_by({ a, b => std.text.cmp(a.clone(), b.clone()) })
+
+    let workers_base = ba_edit.parallel.workers(t.canvas[0].to_u64() * t.canvas[1].to_u64())
+    let workers: u64 = if !t.overlays.is_empty() && workers_base > 2u64 {
+        2u64
+    } else {
+        workers_base
+    }
+
+    let index_pairs = Vec.new<(str, std.json.Value)>()
+    let plates = Vec.new<(str, str, i32)>()
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        let shot = names[ni].clone()
+        let key: str = match shots.lookup_str(shot.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("unknown shot ${shot}")
+        }
+        let take = t.selected(shot.clone())?
+        let avail = take.available
+        let folder = ba_edit.path_join(dir, key.clone())
+        std.sys.Fs.create_dir(folder.clone()) catch {
+            e => fail ba_edit.io_err(e)
+        }
+        let events_v = Vec.with_capacity<std.json.Value>(take.events.len())
+        let ei: u64 = 0u64
+        while ei < take.events.len() {
+            events_v.push(exp_event_raw_json(take.events[ei].clone()))
+            ei += 1u64
+        }
+        let files_here = Vec.new<str>()
+        let source: i32 = avail[0]
+        while source < avail[1] {
+            let file_name = "${source}.exr"
+            plates.push((ba_edit.path_join(folder, file_name.clone()), shot.clone(), source))
+            files_here.push(file_name)
+            source += 1i32
+        }
+        let empty_audio = Vec.new<std.json.Value>()
+        exp_write_take(
+            folder,
+            t,
+            avail,
+            files_here.view_of(),
+            move events_v,
+            move empty_audio
+        )?
+        let shot_rec: Shot = match t.shots.lookup_str(shot.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("unknown shot ${shot}")
+        }
+        let ip = Vec.with_capacity<(str, std.json.Value)>(3u64)
+        ip.push(("shot", ba_edit.j_str(shot)))
+        ip.push(("pick", ba_edit.j_str(shot_rec.pick)))
+        ip.push(("manifest", ba_edit.j_str("${key}/take.json")))
+        index_pairs.push((key, ba_edit.j_obj_sorted(move ip)))
+        ni += 1u64
+    }
+
+    let src_pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    src_pairs.push(("shots", ba_edit.j_obj_sorted(move index_pairs)))
+    src_pairs.push(("clips", exp_clips_json(t.clips)))
+    let src_bytes = ba_edit.j_encode_bytes(ba_edit.j_obj_sorted(move src_pairs))
+    std.sys.Fs.write(ba_edit.path_join(dir, "sources.json"), src_bytes) catch {
+        e => fail ba_edit.io_err(e)
+    }
+
+    let spans = cut.spans()
+    let joins = Vec.new<(str, Span, u32)>()
+    let files = Vec.new<str>()
+    let events = Vec.new<std.json.Value>()
+    let ids = Set.new<str>()
+    let cl_i: u64 = 0u64
+    while cl_i < t.clips.len() {
+        let c = t.clips[cl_i].clone()
+        let key: str = match shots.lookup_str(c.shot.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("unknown shot ${c.shot}")
+        }
+        let avail = c.at
+        let take = t.selected(c.shot.clone())?
+        let frame: u32 = avail[0]
+        while frame < avail[1] {
+            let source: i32 = c.source_at(frame)?
+            let found: Option<Span> = .None
+            let spi: u64 = 0u64
+            while spi < spans.len() {
+                let sp = spans[spi]
+                if sp.at[1] > frame {
+                    found = .Some(sp)
+                    break
+                }
+                spi += 1u64
+            }
+            let span: Span = match move found {
+                .Some(v) => v,
+                .None => fail ba_edit.err("missing span for frame ${frame}")
+            }
+            let overlay_here: bool = false
+            let oi: u64 = 0u64
+            while oi < t.overlays.len() {
+                let o = t.overlays[oi].clone()
+                if o.at[0] <= frame && frame < o.at[1] {
+                    overlay_here = true
+                    break
+                }
+                oi += 1u64
+            }
+            if span.join || overlay_here {
+                let name = "join-${frame}.exr"
+                joins.push((ba_edit.path_join(dir, name.clone()), span, frame))
+                files.push(name)
+            } else {
+                files.push("${key}/${source}.exr")
+            }
+            let ei: u64 = 0u64
+            while ei < take.events.len() {
+                let e = take.events[ei].clone()
+                if e.source_frame == source {
+                    let uid: str = e.id.clone()
+                    let n: u64 = ids.len()
+                    while !ids.insert(uid.clone()) {
+                        uid = "hit.${n}"
+                        n += 1u64
+                    }
+                    events.push(exp_event_remapped_json(e, frame, c.id, uid))
+                }
+                ei += 1u64
+            }
+            frame += 1u32
+        }
+        cl_i += 1u64
+    }
+
+    let total_jobs = plates.len() + joins.len()
+    let denom: u64 = if total_jobs > 0u64 { total_jobs } else { 1u64 }
+    let q = workers / denom
+    let lanes: u64 = if q < 1u64 { 1u64 } else { q }
+    let pi: u64 = 0u64
+    while pi < plates.len() {
+        let path = plates[pi].0.clone()
+        let shot = plates[pi].1.clone()
+        let source = plates[pi].2
+        let image = cut.source_image(shot, source)?
+        ba_edit.plate.write_plate(path, image, lanes)?
+        pi += 1u64
+    }
+    let sdr: Profile = Profile.Sdr
+    let video = sdr.video(t.clone())
+    let ji: u64 = 0u64
+    while ji < joins.len() {
+        let path = joins[ji].0.clone()
+        let span = joins[ji].1
+        let frame = joins[ji].2
+        let image = cut.image(span, frame, video)?
+        ba_edit.plate.write_plate(path, image, lanes)?
+        ji += 1u64
+    }
+    (files, events)
+}
+
+priv fn exp_compose(
+    p: Project,
+    t: Timeline,
+    dir: str
+) -> () needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let versions = ba_edit.frames.Versions.default()
+    let cut = ba_edit.Cut.resolve(
+        p,
+        t.clone(),
+        { _, frames, _ => .Err(ba_edit.err("render missing scene frames ${exp_debug_i32s(frames)} to the shared store first")) },
+        true,
+        mut versions
+    )?
+    defer ba_edit.Cut.release(mut cut)
+    let empty_ids = Vec.new<str>()
+    let audio = exp_stems(p, t.clone(), dir.clone(), empty_ids.view_of())?
+    let (files, events) = exp_picture(t.clone(), dir.clone(), cut)?
+    if t.end() > std.i32.MAX.to_u32() {
+        fail ba_edit.err("out of range integral type conversion attempted")
+    }
+    let avail: [i32; 2] = [0i32, t.end().to_i32()]
+    exp_write_take(dir, t, avail, files.view_of(), move events, move audio)?
+}
+
+priv fn exp_export(
+    p: Project,
+    out: str,
+    expected: Option<u64>,
+    audio_only: bool,
+    ids: Vec<str>
+) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let t = p.snapshot()?
+    match expected {
+        .Some(r) => {
+            if r != t.revision {
+                fail ba_edit.err("REV_CONFLICT: stale export")
+            }
+        },
+        .None => {}
+    }
+    t.validate()?
+    let out_exists = std.sys.Fs.exists(out) catch {
+        e => fail ba_edit.io_err(e)
+    }
+    if out_exists {
+        fail ba_edit.err("expected a new take directory")
+    }
+    if t.end() == 0u32 {
+        fail ba_edit.err("cannot export an empty timeline")
+    }
+    let parent: str = match ba_edit.path_parent(out) {
+        .Some(v) => if v.is_empty() { "." } else { v },
+        .None => "."
+    }
+    std.sys.Fs.make_dir_all(parent.clone()) catch {
+        e => fail ba_edit.io_err(e)
+    }
+    let tree = ba_edit.os_mkdtemp(parent, "baku-")?
+
+    let receipt_res: Result<std.json.Value, ba_edit.Error> = try {
+        let receipt: std.json.Value = ba_edit.j_null()
+        if audio_only {
+            let audio = exp_stems(p, t.clone(), tree.clone(), ids.view_of())?
+            let audio_json = ba_edit.j_arr(move audio)
+            let manifest_pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+            manifest_pairs.push(("schema", ba_edit.j_str("baku.audio/1")))
+            manifest_pairs.push(("revision", ba_edit.j_u64(t.revision)))
+            manifest_pairs.push(("rate", ba_edit.time.Rate.to_json(t.rate)))
+            manifest_pairs.push(("frames", ba_edit.j_u32(t.end())))
+            manifest_pairs.push(("audio", audio_json.clone()))
+            let manifest_file = ba_edit.j_obj_sorted(move manifest_pairs)
+            let file_bytes = ba_edit.j_encode_bytes(manifest_file.clone())
+            std.sys.Fs.write(
+                ba_edit.path_join(tree.clone(), "audio.json"),
+                file_bytes
+            ) catch {
+                e => fail ba_edit.io_err(e)
+            }
+            let receipt_pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+            receipt_pairs.push(("schema", ba_edit.j_str("baku.audio/1")))
+            receipt_pairs.push(("revision", ba_edit.j_u64(t.revision)))
+            receipt_pairs.push(("rate", ba_edit.time.Rate.to_json(t.rate)))
+            receipt_pairs.push(("frames", ba_edit.j_u32(t.end())))
+            receipt_pairs.push(("audio", move audio_json))
+            receipt_pairs.push(("path", ba_edit.j_str(out)))
+            receipt_pairs.push(("manifest", ba_edit.j_str(ba_edit.path_join(out, "audio.json"))))
+            receipt = ba_edit.j_obj_sorted(move receipt_pairs)
+        } else {
+            exp_compose(p, t.clone(), tree.clone())?
+            let receipt_pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+            receipt_pairs.push(("path", ba_edit.j_str(out)))
+            receipt_pairs.push(("revision", ba_edit.j_u64(t.revision)))
+            receipt_pairs.push(("take", ba_edit.j_str(ba_edit.path_join(out, "take.json"))))
+            receipt_pairs.push(("sources", ba_edit.j_str(ba_edit.path_join(out, "sources.json"))))
+            receipt_pairs.push(("rate", ba_edit.time.Rate.to_json(t.rate)))
+            receipt_pairs.push(("frames", ba_edit.j_u32(t.end())))
+            receipt_pairs.push(("clips", ba_edit.j_u64(t.clips.len())))
+            receipt = ba_edit.j_obj_sorted(move receipt_pairs)
+        }
+        let tree_for_promote = tree.clone()
+        let out_for_promote = out.clone()
+        p.promote(t.clone(), { => {
+            let r: Result<(), ba_edit.Error> = try {
+                let exists = std.sys.Fs.exists(out_for_promote.clone()) catch {
+                    e => fail ba_edit.io_err(e)
+                }
+                if exists {
+                    fail ba_edit.err("destination already exists")
+                }
+                ba_edit.os_rename_replace(tree_for_promote.clone(), out_for_promote.clone())?
+                ()
+            }
+            r
+        }})?
+        receipt
+    }
+    match move receipt_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = try ba_edit.os_remove_dir_all(tree.clone())
+            fail e
+        }
+    }
+}
+
+pub fn Project.export_take(
+    p: Project,
+    out: str,
+    expected: Option<u64>
+) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    exp_export(p, out, expected, false, Vec.new<str>())?
+}
+
+pub fn Project.export_audio(
+    p: Project,
+    out: str,
+    expected: Option<u64>,
+    ids: [str]
+) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    exp_export(p, out, expected, true, exp_slice_to_vec(ids))?
+}

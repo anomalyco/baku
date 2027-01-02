@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.isolate
+
+pub struct IsolateGuard {
+    pub saved: Vec<(str, bool, bool)>
+}
+
+priv fn iso_is_geometry(kind: str) -> bool {
+    let k: str = ba_commands.jv.upper(kind)
+    match k {
+        "MESH" | "CURVE" | "CURVES" | "SURFACE" | "FONT" | "VOLUME" | "META" | "GPENCIL" | "GREASEPENCIL" | "POINTCLOUD" => true
+        _ => false
+    }
+}
+
+priv fn iso_is_light(kind: str) -> bool {
+    let k: str = ba_commands.jv.upper(kind)
+    k == "LIGHT"
+}
+
+priv fn iso_is_camera(kind: str) -> bool {
+    let k: str = ba_commands.jv.upper(kind)
+    k == "CAMERA"
+}
+
+priv fn iso_has_wildcard(s: str) -> bool {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == '*' || c == '?' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn iso_wildcard_match(pattern: str, name: str) -> bool {
+    let plen: u64 = pattern.len()
+    let nlen: u64 = name.len()
+    let pi: u64 = 0u64
+    let ni: u64 = 0u64
+    let star_pi: i64 = -1i64
+    let star_ni: u64 = 0u64
+    while ni < nlen {
+        if pi < plen && (pattern.byte(pi) == '?' || pattern.byte(pi) == name.byte(ni)) {
+            pi += 1u64
+            ni += 1u64
+        } else if pi < plen && pattern.byte(pi) == '*' {
+            star_pi = pi.to_i64()
+            star_ni = ni
+            pi += 1u64
+        } else if star_pi >= 0i64 {
+            pi = star_pi.to_u64() + 1u64
+            star_ni += 1u64
+            ni = star_ni
+        } else {
+            return false
+        }
+    }
+    while pi < plen && pattern.byte(pi) == '*' {
+        pi += 1u64
+    }
+    pi == plen
+}
+
+priv fn iso_available_names(names: [str]) -> str {
+    let out: str = ""
+    let count: u64 = 0u64
+    for n in names {
+        if count >= 64u64 {
+            break
+        }
+        if count == 0u64 {
+            out = "$n"
+        } else {
+            out = "$out, $n"
+        }
+        count += 1u64
+    }
+    out
+}
+
+priv fn iso_missing_error(what: str, names: [str]) -> ba_protocol.CommandError {
+    let avail: str = iso_available_names(names)
+    let msg: str = "isolate: $what"
+    let hint: str = "Choose render geometry by name or * / ? pattern. Available objects: $avail"
+    ba_commands.jv.err_val_hint(msg, hint)
+}
+
+priv fn iso_expand_collection(e: ba_commands.dom.NativeEngine, cname: str, mut out: Vec<str>, mut visited: Vec<str>) -> bool {
+    if ba_commands.jv.contains_str(visited.view_of(), cname) {
+        return false
+    }
+    visited.push(cname.clone())
+    let found: bool = false
+    for col in e.doc.collections {
+        if col.name == cname {
+            found = true
+            for obj_name in col.objects {
+                out.push(obj_name.clone())
+            }
+            for child in col.children {
+                let _got: bool = iso_expand_collection(e, child, mut out, mut visited)
+            }
+            break
+        }
+    }
+    found
+}
+
+priv fn iso_restore_saved(mut e: ba_commands.dom.NativeEngine, saved: Vec<(str, bool, bool)>) {
+    let si: u64 = 0u64
+    while si < saved.len() {
+        let oname: str = saved[si].0.clone()
+        let vp: bool = saved[si].1
+        let r: bool = saved[si].2
+        let i: u64 = 0u64
+        while i < e.doc.objects.len() {
+            if e.doc.objects[i].name == oname {
+                e.doc.objects[i].hide_viewport = vp
+                e.doc.objects[i].hide_render = r
+                break
+            }
+            i += 1u64
+        }
+        si += 1u64
+    }
+}
+
+pub fn apply(mut e: ba_commands.dom.NativeEngine, targets: [str], keep_lights: bool, keep_cameras: bool) -> Result<IsolateGuard, ba_protocol.CommandError> {
+    let names: Vec<str> = Vec.new<str>()
+    let kinds: Vec<str> = Vec.new<str>()
+    let geom_flags: Vec<bool> = Vec.new<bool>()
+    let saved: Vec<(str, bool, bool)> = Vec.new<(str, bool, bool)>()
+    for obj in e.doc.objects {
+        names.push(obj.name.clone())
+        kinds.push(obj.obj_type.clone())
+        geom_flags.push(iso_is_geometry(obj.obj_type))
+        saved.push((obj.name.clone(), obj.hide_viewport, obj.hide_render))
+    }
+
+    let selected: Vec<bool> = Vec.filled<bool>(names.len(), false)
+    let expanded_names: Vec<str> = Vec.new<str>()
+    let visited: Vec<str> = Vec.new<str>()
+
+    for pattern in targets {
+        if pattern.len() == 0u64 {
+            return .Err(iso_missing_error("expected nonempty names", names.view_of()))
+        }
+        let found: bool = false
+        for col in e.doc.collections {
+            if iso_wildcard_match(pattern, col.name) {
+                found = true
+                let out: Vec<str> = Vec.new<str>()
+                let _got: bool = iso_expand_collection(e, col.name, mut out, mut visited)
+                expanded_names.append_move(move out)
+            }
+        }
+        let i: u64 = 0u64
+        while i < names.len() {
+            if iso_wildcard_match(pattern, names[i]) {
+                found = true
+                if geom_flags[i] {
+                    selected[i] = true
+                }
+            }
+            i += 1u64
+        }
+        if !found && !iso_has_wildcard(pattern) {
+            let what: str = "no scene object named '$pattern'"
+            return .Err(iso_missing_error(what, names.view_of()))
+        }
+    }
+
+    for ename in expanded_names {
+        let j: u64 = 0u64
+        while j < names.len() {
+            if names[j] == ename && geom_flags[j] {
+                selected[j] = true
+            }
+            j += 1u64
+        }
+    }
+
+    let any_selected: bool = false
+    let k: u64 = 0u64
+    while k < selected.len() {
+        if selected[k] {
+            any_selected = true
+        }
+        k += 1u64
+    }
+    if !any_selected {
+        return .Err(iso_missing_error("no matching geometry", names.view_of()))
+    }
+
+    let i: u64 = 0u64
+    while i < names.len() {
+        if geom_flags[i] {
+            let keep: bool = selected[i]
+            let new_r: bool = !keep
+            if e.doc.objects[i].hide_render != new_r {
+                e.doc.objects[i].hide_render = new_r
+            }
+        } else {
+            let knd: str = kinds[i]
+            if iso_is_light(knd) {
+                if !keep_lights && !e.doc.objects[i].hide_render {
+                    e.doc.objects[i].hide_render = true
+                }
+            } else if iso_is_camera(knd) {
+                if !keep_cameras && !e.doc.objects[i].hide_render {
+                    e.doc.objects[i].hide_render = true
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    if e.cancel_flag {
+        iso_restore_saved(mut e, saved)
+        return .Err(ba_commands.jv.err_cancelled("render isolation cancelled"))
+    }
+
+    .Ok(IsolateGuard { saved: saved })
+}
+
+pub fn restore(mut e: ba_commands.dom.NativeEngine, g: IsolateGuard) {
+    iso_restore_saved(mut e, g.saved)
+}

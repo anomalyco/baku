@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MIT
+// Extern service bindings to ffi_os.c and host_vtable.c, plus TLS/singleton helpers.
+namespace ba_ffi
+
+pub shareable extern service FfiOs {
+    fn slot_get(idx: u32) -> u64 = "ba_fos_slot_get"
+    fn slot_cas(idx: u32, expected: u64, desired: u64) -> i32 = "ba_fos_slot_cas"
+    fn next_id() -> u64 = "ba_fos_next_id"
+    fn yield_now() = "ba_fos_yield"
+    fn thread_id() -> u64 = "ba_fos_thread_id"
+
+    fn err_set(msg: [u8]) = "ba_fos_err_set"
+    fn err_clear() = "ba_fos_err_clear"
+    fn err_ptr() -> std.ffi.Ptr<u8> = "ba_fos_err_ptr"
+    fn err_len() -> u64 = "ba_fos_err_len"
+    fn err_copy(mut dst: [u8]) -> u64 = "ba_fos_err_copy"
+
+    fn base_dir_set(path: [u8], present: u32) = "ba_fos_base_dir_set"
+    fn base_dir_has() -> u32 = "ba_fos_base_dir_has"
+    fn base_dir_len() -> u64 = "ba_fos_base_dir_len"
+    fn base_dir_copy(mut dst: [u8]) -> u64 = "ba_fos_base_dir_copy"
+
+    fn preview_get() -> u32 = "ba_fos_preview_get"
+    fn preview_swap(next: u32) -> u32 = "ba_fos_preview_swap"
+
+    fn tls_slot_get(idx: u32) -> u64 = "ba_fos_tls_slot_get"
+    fn tls_slot_swap(idx: u32, val: u64) -> u64 = "ba_fos_tls_slot_swap"
+    fn claim_push(slot_idx: u32, dir_idx: u32, box_id: u64) -> i32 = "ba_fos_claim_push"
+    fn claim_pop(box_id: u64) = "ba_fos_claim_pop"
+    fn claim_is_held(box_id: u64) -> u32 = "ba_fos_claim_is_held"
+
+    fn alloc(size: u64) -> u64 = "ba_fos_alloc"
+    fn free(addr: u64) = "ba_fos_free"
+    fn copy_from_raw(src_addr: u64, mut dst: [u8]) = "ba_fos_copy_from_raw"
+    fn copy_to_raw(dst_addr: u64, src: [u8]) = "ba_fos_copy_to_raw"
+    fn cstr_len(addr: u64) -> u64 = "ba_fos_cstr_len"
+
+    fn guard_call(op: u32, args: [u64]) -> i32 = "ba_fos_guard_call"
+    fn call_progress(
+        cb_addr: u64,
+        frame_index: u32,
+        total_frames: u32,
+        frame_number: u32,
+        elapsed_ms: f64,
+        path_nul: [u8],
+        user_data: u64,
+    ) -> i32 = "ba_fos_call_progress"
+
+    fn self_lib_path(mut dst: [u8]) -> u64 = "ba_fos_self_lib_path"
+    fn getcwd(mut dst: [u8]) -> u64 = "ba_fos_getcwd"
+    fn backtrace(mut out: [u64]) -> u64 = "ba_fos_backtrace"
+    fn symbolize_addr(addr: u64, mut dst: [u8]) -> u64 = "ba_fos_symbolize_addr"
+    fn is_executable(path_nul: [u8]) -> u32 = "ba_fos_is_executable"
+    fn pid() -> u64 = "ba_fos_pid"
+
+    fn host_api_ptr() -> std.ffi.Ptr<u8> = "ba_fos_host_api_ptr"
+    fn host_api_addr() -> u64 = "ba_fos_host_api_addr"
+    fn host_api_fn_addr() -> u64 = "ba_fos_host_api_fn_addr"
+    fn host_lookup_fn_addr() -> u64 = "ba_fos_host_lookup_fn_addr"
+    fn slot_addr(idx: u32) -> u64 = "ba_fos_slot_addr"
+    fn lookup_slot(key: [u8]) -> u64 = "ba_fos_lookup_slot"
+
+    fn bind_host_dispatch(guard_fn: u64, err_ptr_fn: u64, host_api_fn: u64, lookup_slot_fn: u64) = "ba_fos_bind_host_dispatch"
+    fn local_dispatch_addrs(mut out: [u64]) = "ba_fos_local_dispatch_addrs"
+    fn bind_shared_lib(lib_path: [u8]) -> i32 = "ba_fos_bind_shared_lib"
+    fn plugin_dlopen_resolve(lib_path: [u8], mut out: [u64]) -> i32 = "ba_fos_plugin_dlopen_resolve"
+    fn invoke_plugin(
+        is_direct: u32,
+        entry_fn: u64,
+        thread_enter_fn: u64,
+        thread_leave_fn: u64,
+        cdylib_trap_fn: u64,
+        last_trap_code_fn: u64,
+        last_trap_msg_fn: u64,
+        scene_handle: u64,
+        out_status: u64,
+        out_trapped: u64,
+        out_trap_code: u64,
+    ) -> i32 = "ba_fos_invoke_plugin"
+    fn plugin_trap_msg_len() -> u64 = "ba_fos_plugin_trap_msg_len"
+    fn plugin_trap_msg_copy(mut dst: [u8]) -> u64 = "ba_fos_plugin_trap_msg_copy"
+    fn stdout_cap_begin() -> i32 = "ba_fos_stdout_cap_begin"
+    fn stdout_cap_end() -> i32 = "ba_fos_stdout_cap_end"
+    fn stdout_cap_len() -> u64 = "ba_fos_stdout_cap_len"
+    fn stdout_cap_copy(mut dst: [u8]) -> u64 = "ba_fos_stdout_cap_copy"
+}
+
+pub const SLOT_SCENES: u32 = 0u32
+pub const SLOT_ENGINES: u32 = 1u32
+pub const SLOT_FLUIDS: u32 = 2u32
+pub const SLOT_LINKS: u32 = 3u32
+pub const SLOT_EXT_REGISTRY: u32 = 4u32
+pub const SLOT_BAKE_CACHE: u32 = 5u32
+pub const SLOT_ACTOR_HOOKS: u32 = 6u32
+pub const SLOT_TEMP_COUNTER: u32 = 7u32
+pub const SLOT_LIVE_ALLOCS: u32 = 8u32
+pub const SLOT_WARM_WORKERS: u32 = 9u32
+
+pub const TLS_HOST_ARGS: u32 = 0u32
+pub const TLS_REPLY_CACHE: u32 = 1u32
+pub const TLS_FAILURE_SITE: u32 = 2u32
+pub const TLS_ENGINE_STACK: u32 = 3u32
+pub const TLS_LIVE_RENDER: u32 = 4u32
+pub const TLS_PIPELINE_OPS: u32 = 5u32
+
+pub const ISIZE_MAX: u64 = 9223372036854775807u64
+pub const I32_MAX_U64: u64 = 2147483647u64
+pub const MAX_VERTICES: u64 = 2147483647u64
+pub const MAX_TRIANGLES: u64 = 715827882u64
+
+pub fn self_library_path() -> Option<str> needs { FfiOs } {
+    let empty = Vec.new<u8>()
+    let need = FfiOs.self_lib_path(mut empty.slice_mut(0u64, 0u64))
+    if need == 0u64 { return .None }
+    let buf = Vec.filled<u8>(need, 0u8)
+    let got = FfiOs.self_lib_path(mut buf.slice_mut(0u64, need))
+    if got == 0u64 || got > need { return .None }
+    buf.truncate(got)
+    match (try std.text.from_utf8(buf)) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+pub fn is_executable_path(path: str) -> bool needs { FfiOs } {
+    if path.is_empty() { return false }
+    let b = std.bytes.Bytes.with_capacity(path.len() + 1u64)
+    b.push_str(path)
+    b.push_byte(0u8)
+    FfiOs.is_executable(b.view_of()) != 0u32
+}
+
+pub fn invoke_progress_cb(
+    cb_addr: u64,
+    frame_index: u32,
+    total_frames: u32,
+    frame_number: u32,
+    elapsed_ms: f64,
+    path: str,
+    user_data: u64,
+) -> i32 needs { FfiOs } {
+    if cb_addr == 0u64 { return 0i32 }
+    let b = std.bytes.Bytes.with_capacity(path.len() + 1u64)
+    b.push_str(path)
+    b.push_byte(0u8)
+    FfiOs.call_progress(cb_addr, frame_index, total_frames, frame_number, elapsed_ms, b.view_of(), user_data)
+}
+
+pub fn path_join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+pub fn path_is_abs(p: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), p)
+}
+
+pub fn path_parent(p: str) -> Option<str> {
+    match (try std.path.parent_in(std.path.host_flavor(), p)) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+pub fn path_file_name(p: str) -> Option<str> {
+    match (try std.path.file_name_in(std.path.host_flavor(), p)) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+pub fn path_extension(p: str) -> Option<str> {
+    match (try std.path.extension_in(std.path.host_flavor(), p)) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+pub fn path_with_extension(p: str, ext: str) -> Option<str> {
+    match (try std.path.with_extension_in(std.path.host_flavor(), p, ext)) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+pub fn path_normalize(p: str) -> str {
+    std.path.normalize_in(std.path.host_flavor(), p)
+}
+
+pub fn path_relative(base: str, p: str) -> str {
+    std.path.relative_in(std.path.host_flavor(), base, p)
+}
+
+pub fn path_is_under(p: str, dir: str) -> bool {
+    std.path.is_under_in(std.path.host_flavor(), p, dir)
+}
+
+pub fn path_split_paths(raw: str) -> Vec<str> {
+    std.path.split_paths_in(std.path.host_flavor(), raw)
+}
+
+pub fn path_file_stem(p: str) -> Option<str> {
+    let .Some(name) = path_file_name(p) else { return .None }
+    let .Some(ext) = path_extension(p) else { return .Some(name) }
+    if ext.is_empty() || name.len() <= ext.len() + 1u64 {
+        return .Some(name)
+    }
+    let cut = name.len() - ext.len() - 1u64
+    if name.byte(cut) == 46u8 && std.text.is_char_boundary(name, cut) {
+        .Some(name[0u64..cut].clone())
+    } else {
+        .Some(name)
+    }
+}
+/// Return the actual process working directory (UTF-8, not cached `PWD`).
+pub fn current_dir() -> Option<str> needs { FfiOs } {
+    let empty = Vec.new<u8>()
+    let need = FfiOs.getcwd(mut empty.slice_mut(0u64, 0u64))
+    if need == 0u64 { return .None }
+    let buf = Vec.filled<u8>(need, 0u8)
+    let got = FfiOs.getcwd(mut buf.slice_mut(0u64, need))
+    if got == 0u64 || got > need { return .None }
+    buf.truncate(got)
+    match (try std.text.from_utf8(buf)) {
+        .Ok(d) => .Some(d),
+        .Err(_) => .None,
+    }
+}
+
+/// Host-aware temporary directory (never hardcodes `/tmp` on Windows).
+pub fn host_temp_dir() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        if std.sys.Env.var("TMP") is .Some(v) {
+            if !v.is_empty() { return std.path.temp_base_of_in(std.path.host_flavor(), v) }
+        }
+        if std.sys.Env.var("TEMP") is .Some(v) {
+            if !v.is_empty() { return std.path.temp_base_of_in(std.path.host_flavor(), v) }
+        }
+        if std.sys.Env.var("USERPROFILE") is .Some(v) {
+            if !v.is_empty() { return path_join(v, "AppData\\Local\\Temp") }
+        }
+        return std.path.temp_base_of_in(std.path.host_flavor(), "")
+    }
+    let raw = std.sys.Env.var("TMPDIR") ?? ""
+    std.path.temp_base_of_in(std.path.host_flavor(), raw)
+}

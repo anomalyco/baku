@@ -1,0 +1,2526 @@
+namespace ba_imaging.texture
+
+// Triangle mesh loading (JSON, OBJ/MTL, GLB), face evaluation, chart union
+// and occluder retention. Port of crates/ba-imaging/src/texture/mesh.rs.
+
+pub struct Tri {
+    pub pos: [Vec3; 3]
+    pub uv: [Vec2; 3]
+    pub weight: [f32; 3]
+    pub normal: Vec3
+    pub selected: bool
+    pub chart: u64
+}
+
+pub struct Mesh {
+    pub faces: Vec<Tri>
+}
+
+pub fn Mesh.len(m: Mesh) -> u64 {
+    m.faces.len()
+}
+
+pub fn Mesh.is_empty(m: Mesh) -> bool {
+    m.faces.is_empty()
+}
+
+// ---- Small numeric helpers ----
+
+priv fn tm_abs_f32(v: f32) -> f32 {
+    if v < 0.0f32 {
+        -v
+    } else {
+        v
+    }
+}
+
+priv fn tm_parse_f32(s: str) -> Option<f32> {
+    try { .Some(std.num.parse_f32(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn tm_parse_i64(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn tm_parse_u8(s: str) -> Option<u8> {
+    try { .Some(std.num.parse_u8(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn tm_lower_ascii(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn tm_norm_ext(ext: str) -> str {
+    let low = tm_lower_ascii(ext)
+    if low.len() > 0u64 && low.byte(0u64) == 46u8 {
+        low[1u64..low.len()].clone()
+    } else {
+        low
+    }
+}
+
+priv fn tm_split_first_space_index(line: str) -> Option<u64> {
+    let n = line.len()
+    let b: [u8] = line
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == 32u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tm_first_char_len(line: str) -> u64 {
+    let n = line.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let c = line.byte(0u64)
+    if c < 0x80u8 {
+        1u64
+    } else if c < 0xe0u8 {
+        2u64
+    } else if c < 0xf0u8 {
+        3u64
+    } else {
+        4u64
+    }
+}
+
+// ---- Chart / face builder ----
+
+priv struct tm_Buffers {
+    positions: Vec<[f32; 3]>
+    uvs: Vec<[f32; 2]>
+    triangles: Vec<[u64; 3]>
+    weights: Vec<f32>
+    materials: Vec<str>
+}
+
+priv fn tm_root(mut parent: Vec<u64>, i: u64) -> u64 {
+    let j = i
+    let go: bool = true
+    while go {
+        if parent[j] == j {
+            go = false
+        } else {
+            parent[j] = parent[parent[j]]
+            j = parent[j]
+        }
+    }
+    j
+}
+
+priv fn tm_append(mut mesh: Mesh, b: tm_Buffers, material: Option<str>) -> () fails { ba_imaging.Error } {
+    let n = b.positions.len()
+    let i: u64 = 0u64
+    while i < n {
+        let p = b.positions[i]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            fail ba_imaging.err("non-finite mesh")
+        }
+        i += 1u64
+    }
+    let uvn = b.uvs.len()
+    let ui: u64 = 0u64
+    while ui < uvn {
+        let q = b.uvs[ui]
+        if !std.f32.is_finite(q[0]) || !std.f32.is_finite(q[1]) {
+            fail ba_imaging.err("non-finite mesh")
+        }
+        ui += 1u64
+    }
+    if !(b.uvs.is_empty() || b.uvs.len() == n) {
+        fail ba_imaging.err("expected one UV per vertex")
+    }
+    if !b.weights.is_empty() {
+        if b.weights.len() != n {
+            fail ba_imaging.err("expected vertex weights in 0..1")
+        }
+        let wi: u64 = 0u64
+        while wi < n {
+            let w = b.weights[wi]
+            if !(w >= 0.0f32 && w <= 1.0f32) {
+                fail ba_imaging.err("expected vertex weights in 0..1")
+            }
+            wi += 1u64
+        }
+    }
+    if !(b.materials.is_empty() || b.materials.len() == b.triangles.len()) {
+        fail ba_imaging.err("expected one material per triangle")
+    }
+    let start = mesh.faces.len()
+    let parent = Vec.new<u64>()
+    let edges: Map<(u64, u64), u64> = Map.new<(u64, u64), u64>()
+    let ti: u64 = 0u64
+    let tn = b.triangles.len()
+    while ti < tn {
+        let idx = b.triangles[ti]
+        let v0 = idx[0]
+        let v1 = idx[1]
+        let v2 = idx[2]
+        if !(v0 < n && v1 < n && v2 < n) {
+            fail ba_imaging.err("triangle index outside positions")
+        }
+        let p0 = Vec3.from_array(b.positions[v0])
+        let p1 = Vec3.from_array(b.positions[v1])
+        let p2 = Vec3.from_array(b.positions[v2])
+        let e1 = Vec3.sub(p1, p0)
+        let e2 = Vec3.sub(p2, p0)
+        let normal = Vec3.normalize_or_zero(Vec3.cross(e1, e2))
+        let uv0 = if v0 < b.uvs.len() { Vec2.from_array(b.uvs[v0]) } else { Vec2.new(0.0f32, 0.0f32) }
+        let uv1 = if v1 < b.uvs.len() { Vec2.from_array(b.uvs[v1]) } else { Vec2.new(0.0f32, 0.0f32) }
+        let uv2 = if v2 < b.uvs.len() { Vec2.from_array(b.uvs[v2]) } else { Vec2.new(0.0f32, 0.0f32) }
+        let range_ok: bool = std.f32.is_finite(normal.x) && std.f32.is_finite(normal.y) && std.f32.is_finite(normal.z)
+        if range_ok {
+            if tm_abs_f32(p0.x) >= 1e17f32 || tm_abs_f32(p0.y) >= 1e17f32 || tm_abs_f32(p0.z) >= 1e17f32 ||
+                tm_abs_f32(p1.x) >= 1e17f32 || tm_abs_f32(p1.y) >= 1e17f32 || tm_abs_f32(p1.z) >= 1e17f32 ||
+                tm_abs_f32(p2.x) >= 1e17f32 || tm_abs_f32(p2.y) >= 1e17f32 || tm_abs_f32(p2.z) >= 1e17f32 {
+                range_ok = false
+            }
+        }
+        if range_ok {
+            if tm_abs_f32(uv0.x) >= 1e12f32 || tm_abs_f32(uv0.y) >= 1e12f32 ||
+                tm_abs_f32(uv1.x) >= 1e12f32 || tm_abs_f32(uv1.y) >= 1e12f32 ||
+                tm_abs_f32(uv2.x) >= 1e12f32 || tm_abs_f32(uv2.y) >= 1e12f32 {
+                range_ok = false
+            }
+        }
+        if !range_ok {
+            fail ba_imaging.err("mesh coordinates out of range")
+        }
+        let w0 = if b.weights.is_empty() { 1.0f32 } else { b.weights[v0] }
+        let w1 = if b.weights.is_empty() { 1.0f32 } else { b.weights[v1] }
+        let w2 = if b.weights.is_empty() { 1.0f32 } else { b.weights[v2] }
+        let duv1 = Vec2.sub(uv1, uv0)
+        let duv2 = Vec2.sub(uv2, uv0)
+        let uv_area = (duv1.x * duv2.y) - (duv1.y * duv2.x)
+        let selected: bool = tm_abs_f32(uv_area) > 1e-12f32 && (w0 > 0.0f32 || w1 > 0.0f32 || w2 > 0.0f32)
+        if selected {
+            if material is .Some(mat) {
+                let matched = false
+                if ti < b.materials.len() {
+                    let s = b.materials[ti]
+                    if !s.is_empty() && s == mat {
+                        matched = true
+                    }
+                }
+                if !matched {
+                    selected = false
+                }
+            }
+        }
+        let nonzero = !(normal.x == 0.0f32 && normal.y == 0.0f32 && normal.z == 0.0f32)
+        if nonzero {
+            let id = parent.len()
+            parent.push(id)
+            if selected {
+                let j: u64 = 0u64
+                while j < 3u64 {
+                    let a = idx[j]
+                    let c = idx[(j + 1u64) % 3u64]
+                    let ka = if a < c { a } else { c }
+                    let kb = if a < c { c } else { a }
+                    if edges.lookup((ka, kb)) is .Some(other) {
+                        let l = tm_root(mut parent, id)
+                        let r = tm_root(mut parent, other)
+                        if l < r {
+                            parent[r] = l
+                        } else {
+                            parent[l] = r
+                        }
+                    } else {
+                        edges.insert((ka, kb), id)
+                    }
+                    j += 1u64
+                }
+            }
+            let tri = Tri {
+                pos: [p0, p1, p2]
+                uv: [uv0, uv1, uv2]
+                weight: [w0, w1, w2]
+                normal: normal
+                selected: selected
+                chart: 0u64
+            }
+            mesh.faces.push(tri)
+        }
+        ti += 1u64
+    }
+    let total = mesh.faces.len()
+    let local: u64 = 0u64
+    while local < total - start {
+        let r = tm_root(mut parent, local)
+        mesh.faces[start + local].chart = start + r
+        local += 1u64
+    }
+}
+
+pub fn Mesh.from_buffers(positions: Vec<[f32; 3]>, uvs: Vec<[f32; 2]>, triangles: Vec<[u64; 3]>) -> Mesh fails { ba_imaging.Error } {
+    let mesh = Mesh { faces: Vec.new<Tri>() }
+    let b = tm_Buffers {
+        positions: positions.clone()
+        uvs: uvs.clone()
+        triangles: triangles.clone()
+        weights: Vec.new<f32>()
+        materials: Vec.new<str>()
+    }
+    tm_append(mut mesh, b, .None)?
+    let any = false
+    for f in mesh.faces {
+        if f.selected {
+            any = true
+        }
+    }
+    if !any {
+        fail ba_imaging.err("no selected faces with UVs")
+    }
+    mesh
+}
+
+// ---- Strict JSON mesh loader ----
+
+priv fn tm_json_u64(v: std.json.Value) -> Option<u64> {
+    v.as_u64()
+}
+
+priv fn tm_json_f32(v: std.json.Value) -> Option<f32> {
+    if v.as_f64() is .Some(x) {
+        .Some(x.to_f32())
+    } else {
+        .None
+    }
+}
+
+priv fn tm_parse_vec3_json(v: std.json.Value) -> [f32; 3] fails { ba_imaging.Error } {
+    if !v.is_array() || v.len() != 3u64 {
+        fail ba_imaging.err("expected a 3-component float array")
+    }
+    let a0: Option<f32> = match v.at_view(0u64) { .Some(x) => tm_json_f32(x), .None => .None }
+    let a1: Option<f32> = match v.at_view(1u64) { .Some(x) => tm_json_f32(x), .None => .None }
+    let a2: Option<f32> = match v.at_view(2u64) { .Some(x) => tm_json_f32(x), .None => .None }
+    let .Some(x0) = a0 else { fail ba_imaging.err("expected a 3-component float array") }
+    let .Some(x1) = a1 else { fail ba_imaging.err("expected a 3-component float array") }
+    let .Some(x2) = a2 else { fail ba_imaging.err("expected a 3-component float array") }
+    [x0, x1, x2]
+}
+
+priv fn tm_parse_vec2_json(v: std.json.Value) -> [f32; 2] fails { ba_imaging.Error } {
+    if !v.is_array() || v.len() != 2u64 {
+        fail ba_imaging.err("expected a 2-component float array")
+    }
+    let a0: Option<f32> = match v.at_view(0u64) { .Some(x) => tm_json_f32(x), .None => .None }
+    let a1: Option<f32> = match v.at_view(1u64) { .Some(x) => tm_json_f32(x), .None => .None }
+    let .Some(x0) = a0 else { fail ba_imaging.err("expected a 2-component float array") }
+    let .Some(x1) = a1 else { fail ba_imaging.err("expected a 2-component float array") }
+    [x0, x1]
+}
+
+priv fn tm_parse_tri_json(v: std.json.Value) -> [u64; 3] fails { ba_imaging.Error } {
+    if !v.is_array() || v.len() != 3u64 {
+        fail ba_imaging.err("expected a 3-component integer array")
+    }
+    let a0: Option<u64> = match v.at_view(0u64) { .Some(x) => tm_json_u64(x), .None => .None }
+    let a1: Option<u64> = match v.at_view(1u64) { .Some(x) => tm_json_u64(x), .None => .None }
+    let a2: Option<u64> = match v.at_view(2u64) { .Some(x) => tm_json_u64(x), .None => .None }
+    let .Some(x0) = a0 else { fail ba_imaging.err("expected a 3-component integer array") }
+    let .Some(x1) = a1 else { fail ba_imaging.err("expected a 3-component integer array") }
+    let .Some(x2) = a2 else { fail ba_imaging.err("expected a 3-component integer array") }
+    [x0, x1, x2]
+}
+
+priv fn tm_parse_buffers_json(bytes: [u8]) -> tm_Buffers fails { ba_imaging.Error } {
+    let root = std.json.Value.parse_bytes(bytes) catch { _ => fail ba_imaging.err("invalid JSON mesh") }
+    if !root.is_object() {
+        fail ba_imaging.err("invalid JSON mesh")
+    }
+    let has_positions = false
+    let has_uvs = false
+    let has_triangles = false
+    let has_weights = false
+    let has_materials = false
+    let positions = Vec.new<[f32; 3]>()
+    let uvs = Vec.new<[f32; 2]>()
+    let triangles = Vec.new<[u64; 3]>()
+    let weights = Vec.new<f32>()
+    let materials = Vec.new<str>()
+    if root is .Object { keys, values } {
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let key = keys[i]
+            let val = values[i]
+            if key == "positions" {
+                if has_positions {
+                    fail ba_imaging.err("duplicate field `positions`")
+                }
+                has_positions = true
+                if !val.is_array() {
+                    fail ba_imaging.err("expected sequence for `positions`")
+                }
+                let j: u64 = 0u64
+                let cnt = val.len()
+                while j < cnt {
+                    let .Some(item) = val.at_view(j) else { fail ba_imaging.err("invalid `positions`") }
+                    positions.push(tm_parse_vec3_json(item)?)
+                    j += 1u64
+                }
+            } else if key == "uvs" {
+                if has_uvs {
+                    fail ba_imaging.err("duplicate field `uvs`")
+                }
+                has_uvs = true
+                if !val.is_array() {
+                    fail ba_imaging.err("expected sequence for `uvs`")
+                }
+                let j: u64 = 0u64
+                let cnt = val.len()
+                while j < cnt {
+                    let .Some(item) = val.at_view(j) else { fail ba_imaging.err("invalid `uvs`") }
+                    uvs.push(tm_parse_vec2_json(item)?)
+                    j += 1u64
+                }
+            } else if key == "triangles" {
+                if has_triangles {
+                    fail ba_imaging.err("duplicate field `triangles`")
+                }
+                has_triangles = true
+                if !val.is_array() {
+                    fail ba_imaging.err("expected sequence for `triangles`")
+                }
+                let j: u64 = 0u64
+                let cnt = val.len()
+                while j < cnt {
+                    let .Some(item) = val.at_view(j) else { fail ba_imaging.err("invalid `triangles`") }
+                    triangles.push(tm_parse_tri_json(item)?)
+                    j += 1u64
+                }
+            } else if key == "weights" {
+                if has_weights {
+                    fail ba_imaging.err("duplicate field `weights`")
+                }
+                has_weights = true
+                if !val.is_array() {
+                    fail ba_imaging.err("expected sequence for `weights`")
+                }
+                let j: u64 = 0u64
+                let cnt = val.len()
+                while j < cnt {
+                    let .Some(item) = val.at_view(j) else { fail ba_imaging.err("invalid `weights`") }
+                    let .Some(w) = tm_json_f32(item) else { fail ba_imaging.err("expected number in `weights`") }
+                    weights.push(w)
+                    j += 1u64
+                }
+            } else if key == "materials" {
+                if has_materials {
+                    fail ba_imaging.err("duplicate field `materials`")
+                }
+                has_materials = true
+                if !val.is_array() {
+                    fail ba_imaging.err("expected sequence for `materials`")
+                }
+                let j: u64 = 0u64
+                let cnt = val.len()
+                while j < cnt {
+                    let .Some(item) = val.at_view(j) else { fail ba_imaging.err("invalid `materials`") }
+                    let .Some(s) = item.as_str() else { fail ba_imaging.err("expected string in `materials`") }
+                    materials.push(s)
+                    j += 1u64
+                }
+            } else {
+                fail ba_imaging.err("unknown field `${key}`")
+            }
+            i += 1u64
+        }
+    }
+    if !has_positions {
+        fail ba_imaging.err("missing field `positions`")
+    }
+    if !has_triangles {
+        fail ba_imaging.err("missing field `triangles`")
+    }
+    tm_Buffers {
+        positions: positions
+        uvs: uvs
+        triangles: triangles
+        weights: weights
+        materials: materials
+    }
+}
+
+// ---- OBJ / MTL loader (tobj-compatible, single index + triangulate) ----
+
+@derive(Copy)
+priv struct tm_VertexIndices {
+    v: u64
+    vt: u64
+    vn: u64
+}
+
+priv struct tm_Face {
+    verts: Vec<tm_VertexIndices>
+}
+
+priv struct tm_MeshData {
+    positions: Vec<f32>
+    texcoords: Vec<f32>
+    normals: Vec<f32>
+    vertex_color: Vec<f32>
+    indices: Vec<u64>
+    material_id: Option<u64>
+}
+
+priv struct tm_Model {
+    mesh: tm_MeshData
+    name: str
+}
+
+priv struct tm_ObjState {
+    models: Vec<tm_Model>
+    pos: Vec<f32>
+    v_color: Vec<f32>
+    texcoord: Vec<f32>
+    normal: Vec<f32>
+    faces: Vec<tm_Face>
+    name: str
+    mat_id: Option<u64>
+    mat_names: Vec<str>
+    mat_map: Map<str, u64>
+    mtl_err: Option<str>
+    denied: Option<ba_imaging.Error>
+}
+
+priv fn tm_empty_mesh_data() -> tm_MeshData {
+    tm_MeshData {
+        positions: Vec.new<f32>()
+        texcoords: Vec.new<f32>()
+        normals: Vec.new<f32>()
+        vertex_color: Vec.new<f32>()
+        indices: Vec.new<u64>()
+        material_id: .None
+    }
+}
+
+priv fn tm_sat_mul3_add2_ge(v: u64, limit: u64) -> bool {
+    if v > (std.u64.MAX - 2u64) / 3u64 {
+        return true
+    }
+    v * 3u64 + 2u64 >= limit
+}
+
+priv fn tm_mul2_add1_ge(v: u64, limit: u64) -> bool {
+    if v > (std.u64.MAX - 1u64) / 2u64 {
+        return true
+    }
+    v * 2u64 + 1u64 >= limit
+}
+
+priv fn tm_obj_add_vertex(
+    mut data: tm_MeshData,
+    mut index_map: Map<(u64, u64, u64), u64>,
+    vert: tm_VertexIndices,
+    pos: Vec<f32>,
+    texcoord: Vec<f32>,
+    normal: Vec<f32>,
+    v_color: Vec<f32>
+) -> () fails { ba_imaging.Error } {
+    let key = (vert.v, vert.vt, vert.vn)
+    if index_map.lookup(key) is .Some(i) {
+        data.indices.push(i)
+        return
+    }
+    if tm_sat_mul3_add2_ge(vert.v, pos.len()) {
+        fail ba_imaging.err("face vertex index out of bounds")
+    }
+    let v = vert.v
+    data.positions.push(pos[v * 3u64])
+    data.positions.push(pos[v * 3u64 + 1u64])
+    data.positions.push(pos[v * 3u64 + 2u64])
+    if !texcoord.is_empty() && vert.vt != std.u64.MAX {
+        if tm_mul2_add1_ge(vert.vt, texcoord.len()) {
+            fail ba_imaging.err("face texcoord index out of bounds")
+        }
+        data.texcoords.push(texcoord[vert.vt * 2u64])
+        data.texcoords.push(texcoord[vert.vt * 2u64 + 1u64])
+    }
+    if !normal.is_empty() && vert.vn != std.u64.MAX {
+        if tm_sat_mul3_add2_ge(vert.vn, normal.len()) {
+            fail ba_imaging.err("face normal index out of bounds")
+        }
+        data.normals.push(normal[vert.vn * 3u64])
+        data.normals.push(normal[vert.vn * 3u64 + 1u64])
+        data.normals.push(normal[vert.vn * 3u64 + 2u64])
+    }
+    if !v_color.is_empty() {
+        if tm_sat_mul3_add2_ge(v, v_color.len()) {
+            fail ba_imaging.err("face vertex color index out of bounds")
+        }
+        data.vertex_color.push(v_color[v * 3u64])
+        data.vertex_color.push(v_color[v * 3u64 + 1u64])
+        data.vertex_color.push(v_color[v * 3u64 + 2u64])
+    }
+    let next = index_map.len()
+    data.indices.push(next)
+    index_map.insert(key, next)
+}
+
+priv fn tm_obj_export_faces(st: tm_ObjState) -> tm_MeshData fails { ba_imaging.Error } {
+    let data = tm_empty_mesh_data()
+    data.material_id = st.mat_id
+    let index_map: Map<(u64, u64, u64), u64> = Map.new<(u64, u64, u64), u64>()
+    let fi: u64 = 0u64
+    let fcount = st.faces.len()
+    while fi < fcount {
+        let face = st.faces[fi]
+        let len = face.verts.len()
+        if len == 1u64 || len == 2u64 {
+            // ignore_points / ignore_lines
+            fi += 1u64
+            continue
+        }
+        if len == 0u64 {
+            fail ba_imaging.err("invalid polygon")
+        }
+        if len == 3u64 {
+            tm_obj_add_vertex(mut data, mut index_map, face.verts[0], st.pos, st.texcoord, st.normal, st.v_color)?
+            tm_obj_add_vertex(mut data, mut index_map, face.verts[1], st.pos, st.texcoord, st.normal, st.v_color)?
+            tm_obj_add_vertex(mut data, mut index_map, face.verts[2], st.pos, st.texcoord, st.normal, st.v_color)?
+        } else if len == 4u64 {
+            tm_obj_add_vertex(mut data, mut index_map, face.verts[0], st.pos, st.texcoord, st.normal, st.v_color)?
+            tm_obj_add_vertex(mut data, mut index_map, face.verts[1], st.pos, st.texcoord, st.normal, st.v_color)?
+            tm_obj_add_vertex(mut data, mut index_map, face.verts[2], st.pos, st.texcoord, st.normal, st.v_color)?
+            tm_obj_add_vertex(mut data, mut index_map, face.verts[0], st.pos, st.texcoord, st.normal, st.v_color)?
+            tm_obj_add_vertex(mut data, mut index_map, face.verts[2], st.pos, st.texcoord, st.normal, st.v_color)?
+            tm_obj_add_vertex(mut data, mut index_map, face.verts[3], st.pos, st.texcoord, st.normal, st.v_color)?
+        } else {
+            let a = face.verts[0]
+            let b = face.verts[1]
+            let k: u64 = 2u64
+            while k < len {
+                let c = face.verts[k]
+                tm_obj_add_vertex(mut data, mut index_map, a, st.pos, st.texcoord, st.normal, st.v_color)?
+                tm_obj_add_vertex(mut data, mut index_map, b, st.pos, st.texcoord, st.normal, st.v_color)?
+                tm_obj_add_vertex(mut data, mut index_map, c, st.pos, st.texcoord, st.normal, st.v_color)?
+                b = c
+                k += 1u64
+            }
+        }
+        fi += 1u64
+    }
+    data
+}
+
+priv fn tm_obj_pop_model(mut st: tm_ObjState) -> () fails { ba_imaging.Error } {
+    let data = tm_obj_export_faces(st)?
+    st.models.push(tm_Model { mesh: data, name: st.name.clone() })
+    st.faces.clear()
+}
+
+priv struct tm_MtlErr {
+    msg: str
+}
+
+priv fn tm_mtl_err(msg: str) -> tm_MtlErr {
+    tm_MtlErr { msg: msg.clone() }
+}
+
+priv fn tm_mtl_parse_float3(words: Vec<str>) -> () fails { tm_MtlErr } {
+    if words.len() < 4u64 {
+        fail tm_mtl_err("material parse error")
+    }
+    let .Some(_a) = tm_parse_f32(words[1]) else { fail tm_mtl_err("material parse error") }
+    let .Some(_b) = tm_parse_f32(words[2]) else { fail tm_mtl_err("material parse error") }
+    let .Some(_c) = tm_parse_f32(words[3]) else { fail tm_mtl_err("material parse error") }
+}
+
+priv fn tm_mtl_parse_float1(words: Vec<str>) -> () fails { tm_MtlErr } {
+    if words.len() < 2u64 {
+        fail tm_mtl_err("material parse error")
+    }
+    let .Some(_x) = tm_parse_f32(words[1]) else { fail tm_mtl_err("material parse error") }
+}
+
+priv fn tm_mtl_parse_nonempty_tex(line: str, cut: u64) -> () fails { tm_MtlErr } {
+    if line.len() <= cut {
+        fail tm_mtl_err("material parse error")
+    }
+    let rest = line[cut..line.len()]
+    let t = std.text.trim(rest)
+    if t.is_empty() {
+        fail tm_mtl_err("material parse error")
+    }
+}
+
+priv fn tm_parse_mtl(bytes: [u8]) -> Result<Vec<str>, tm_MtlErr> {
+    let text: str = try { std.text.from_utf8_slice(bytes)? } catch { _ => return .Err(tm_mtl_err("read error")) }
+    let lines = std.text.lines_views(text)
+    let names = Vec.new<str>()
+    let cur_name: str = ""
+    for raw_line in lines {
+        let line = std.text.trim(raw_line)
+        let words = std.text.split_whitespace(line)
+        if words.len() == 0u64 {
+            continue
+        }
+        let kw = words[0]
+        if kw == "#" {
+            continue
+        }
+        if kw == "newmtl" {
+            if !cur_name.is_empty() {
+                names.push(cur_name.clone())
+            }
+            cur_name = ""
+            if line.len() < 6u64 {
+                return .Err(tm_mtl_err("invalid object name"))
+            }
+            let nm = std.text.trim(line[6u64..line.len()])
+            if nm.is_empty() {
+                return .Err(tm_mtl_err("invalid object name"))
+            }
+            cur_name = nm.clone()
+        } else if kw == "Ka" || kw == "Kd" || kw == "Ks" || kw == "Ke" {
+            tm_mtl_parse_float3(words) catch { msg => return .Err(msg) }
+        } else if kw == "Ns" || kw == "Ni" || kw == "d" {
+            tm_mtl_parse_float1(words) catch { msg => return .Err(msg) }
+        } else if kw == "map_Ka" || kw == "map_Kd" || kw == "map_Ks" || kw == "map_Ns" || kw == "map_ns" || kw == "map_NS" {
+            tm_mtl_parse_nonempty_tex(line, 6u64) catch { msg => return .Err(msg) }
+        } else if kw == "map_Bump" || kw == "map_bump" {
+            tm_mtl_parse_nonempty_tex(line, 8u64) catch { msg => return .Err(msg) }
+        } else if kw == "bump" {
+            tm_mtl_parse_nonempty_tex(line, 4u64) catch { msg => return .Err(msg) }
+        } else if kw == "map_d" {
+            tm_mtl_parse_nonempty_tex(line, 5u64) catch { msg => return .Err(msg) }
+        } else if kw == "illum" {
+            if words.len() < 2u64 {
+                return .Err(tm_mtl_err("material parse error"))
+            }
+            if tm_parse_u8(words[1]) is .None {
+                return .Err(tm_mtl_err("material parse error"))
+            }
+        } else {
+            // unrecognized parameter: kept as unknown_param, never an error
+        }
+    }
+    if !cur_name.is_empty() {
+        names.push(cur_name.clone())
+    }
+    .Ok(names)
+}
+
+priv fn tm_obj_parse_face_token(tok: str, pos_sz: u64, tex_sz: u64, norm_sz: u64) -> Option<tm_VertexIndices> {
+    let parts = std.text.split(tok, "/")
+    let v: u64 = std.u64.MAX
+    let vt: u64 = std.u64.MAX
+    let vn: u64 = std.u64.MAX
+    let vv = v
+    let vvt = vt
+    let vvn = vn
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let part = parts[i]
+        if !part.is_empty() {
+            if i >= 3u64 {
+                return .None
+            }
+            let .Some(x) = tm_parse_i64(part) else { return .None }
+            let val: u64 = if x < 0i64 {
+                if i == 0u64 {
+                    (pos_sz.to_i64() + x).to_u64()
+                } else if i == 1u64 {
+                    (tex_sz.to_i64() + x).to_u64()
+                } else {
+                    (norm_sz.to_i64() + x).to_u64()
+                }
+            } else {
+                (x - 1i64).to_u64()
+            }
+            if i == 0u64 {
+                vv = val
+            } else if i == 1u64 {
+                vvt = val
+            } else {
+                vvn = val
+            }
+        }
+        i += 1u64
+    }
+    .Some(tm_VertexIndices { v: vv, vt: vvt, vn: vvn })
+}
+
+priv fn tm_obj_parse_face(
+    words: Vec<str>,
+    mut st: tm_ObjState
+) -> () fails { ba_imaging.Error } {
+    let pos_sz = st.pos.len() / 3u64
+    let tex_sz = st.texcoord.len() / 2u64
+    let norm_sz = st.normal.len() / 3u64
+    let verts = Vec.new<tm_VertexIndices>()
+    let i: u64 = 1u64
+    while i < words.len() {
+        let .Some(vi) = tm_obj_parse_face_token(words[i], pos_sz, tex_sz, norm_sz) else {
+            fail ba_imaging.err("face parse error")
+        }
+        verts.push(vi)
+        i += 1u64
+    }
+    st.faces.push(tm_Face { verts: verts })
+}
+
+priv fn tm_obj_parse_line(
+    line: str,
+    mut st: tm_ObjState,
+    dir: str,
+    read_mtl: (str) -> Result<Vec<u8>, ba_imaging.Error>
+) -> () fails { ba_imaging.Error } {
+    let words = std.text.split_whitespace(line)
+    if words.len() == 0u64 {
+        return
+    }
+    let kw = words[0]
+    if kw == "#" {
+        return
+    }
+    if kw == "v" {
+        if words.len() < 4u64 {
+            fail ba_imaging.err("position parse error")
+        }
+        let .Some(x) = tm_parse_f32(words[1]) else { fail ba_imaging.err("position parse error") }
+        let .Some(y) = tm_parse_f32(words[2]) else { fail ba_imaging.err("position parse error") }
+        let .Some(z) = tm_parse_f32(words[3]) else { fail ba_imaging.err("position parse error") }
+        st.pos.push(x)
+        st.pos.push(y)
+        st.pos.push(z)
+        let rem = words.len() - 4u64
+        if rem == 0u64 {
+            return
+        }
+        if rem == 1u64 {
+            let .Some(w) = tm_parse_f32(words[4]) else { fail ba_imaging.err("position parse error") }
+            if w == 0.0f32 {
+                fail ba_imaging.err("scaling (w) by zero")
+            }
+            let n = st.pos.len()
+            st.pos[n - 3u64] = st.pos[n - 3u64] / w
+            st.pos[n - 2u64] = st.pos[n - 2u64] / w
+            st.pos[n - 1u64] = st.pos[n - 1u64] / w
+            return
+        }
+        if rem == 2u64 {
+            fail ba_imaging.err("color parse error (too many or too few components)")
+        }
+        if rem > 3u64 {
+            fail ba_imaging.err("color parse error (too many or too few components)")
+        }
+        if tm_parse_f32(words[4]) is .Some(r) {
+            st.v_color.push(r)
+            if tm_parse_f32(words[5]) is .Some(g) {
+                st.v_color.push(g)
+                if tm_parse_f32(words[6]) is .Some(b) {
+                    st.v_color.push(b)
+                }
+            }
+        }
+        return
+    }
+    if kw == "vt" {
+        if words.len() < 3u64 {
+            fail ba_imaging.err("texcoord parse error")
+        }
+        let .Some(u) = tm_parse_f32(words[1]) else { fail ba_imaging.err("texcoord parse error") }
+        let .Some(v) = tm_parse_f32(words[2]) else { fail ba_imaging.err("texcoord parse error") }
+        st.texcoord.push(u)
+        st.texcoord.push(v)
+        return
+    }
+    if kw == "vn" {
+        if words.len() < 4u64 {
+            fail ba_imaging.err("normal parse error")
+        }
+        let .Some(x) = tm_parse_f32(words[1]) else { fail ba_imaging.err("normal parse error") }
+        let .Some(y) = tm_parse_f32(words[2]) else { fail ba_imaging.err("normal parse error") }
+        let .Some(z) = tm_parse_f32(words[3]) else { fail ba_imaging.err("normal parse error") }
+        st.normal.push(x)
+        st.normal.push(y)
+        st.normal.push(z)
+        return
+    }
+    if kw == "f" || kw == "l" {
+        tm_obj_parse_face(words, mut st)?
+        return
+    }
+    if kw == "o" || kw == "g" {
+        if !st.faces.is_empty() {
+            tm_obj_pop_model(mut st)?
+        }
+        let size = tm_first_char_len(line)
+        let nm = std.text.trim(line[size..line.len()])
+        if nm.is_empty() {
+            st.name = "unnamed_object"
+        } else {
+            st.name = nm.clone()
+        }
+        return
+    }
+    if kw == "mtllib" {
+        let mtllib: str = if tm_split_first_space_index(line) is .Some(at) {
+            std.text.trim(line[at + 1u64..line.len()])
+        } else {
+            ""
+        }
+        let path = ba_imaging.path_join(dir, mtllib)
+        let res = read_mtl(path)
+        if res is .Ok(data) {
+            match tm_parse_mtl(data) {
+                .Ok(names) => {
+                    let offset = st.mat_names.len()
+                    let k: u64 = 0u64
+                    while k < names.len() {
+                        let name: str = names[k].clone()
+                        st.mat_map.insert(name.clone(), offset + k)
+                        st.mat_names.push(name)
+                        k += 1u64
+                    }
+                }
+                .Err(msg) => {
+                    st.mtl_err = .Some(msg.msg.clone())
+                }
+            }
+        } else if res is .Err(e) {
+            st.denied = .Some(e)
+            st.mtl_err = .Some("open file failed")
+        }
+        return
+    }
+    if kw == "usemtl" {
+        let mat_name: str = if tm_split_first_space_index(line) is .Some(at) {
+            std.text.trim(line[at + 1u64..line.len()])
+        } else {
+            ""
+        }
+        if mat_name.is_empty() {
+            fail ba_imaging.err("material parse error")
+        }
+        let new_mat = st.mat_map.lookup(mat_name)
+        let same: bool = if st.mat_id is .Some(old) {
+            if new_mat is .Some(nw) {
+                old == nw
+            } else {
+                false
+            }
+        } else if new_mat is .None {
+            true
+        } else {
+            false
+        }
+        if !same && !st.faces.is_empty() {
+            tm_obj_pop_model(mut st)?
+        }
+        st.mat_id = new_mat
+        return
+    }
+    // Everything else is ignored.
+}
+
+priv fn tm_load_obj(bytes: [u8], dir: str, read_mtl: (str) -> Result<Vec<u8>, ba_imaging.Error>) -> (Vec<tm_Model>, Vec<str>) fails { ba_imaging.Error } {
+    let text: str = std.text.from_utf8_slice(bytes) catch { _ => fail ba_imaging.err("read error") }
+    let lines = std.text.lines_views(text)
+    let st = tm_ObjState {
+        models: Vec.new<tm_Model>()
+        pos: Vec.new<f32>()
+        v_color: Vec.new<f32>()
+        texcoord: Vec.new<f32>()
+        normal: Vec.new<f32>()
+        faces: Vec.new<tm_Face>()
+        name: "unnamed_object"
+        mat_id: .None
+        mat_names: Vec.new<str>()
+        mat_map: Map.new<str, u64>()
+        mtl_err: .None
+        denied: .None
+    }
+    for line in lines {
+        tm_obj_parse_line(line, mut st, dir, read_mtl)?
+    }
+    tm_obj_pop_model(mut st)?
+    match st.denied {
+        .Some(e) => fail e
+        .None => {}
+    }
+    if st.mat_names.is_empty() {
+        if st.mtl_err is .Some(msg) {
+            fail ba_imaging.err(msg)
+        }
+    }
+    (st.models, st.mat_names)
+}
+
+// ---- GLB loader (glTF 2.0 binary) ----
+
+priv struct tm_Accessor {
+    buffer_view: Option<u64>
+    byte_offset: u64
+    count: u64
+    component_type: u64
+    type_code: u8
+    sparse: bool
+    sparse_count: u64
+    sparse_indices_view: Option<u64>
+    sparse_indices_offset: u64
+    sparse_indices_type: u64
+    sparse_values_view: Option<u64>
+    sparse_values_offset: u64
+    min_ok: bool
+    max_ok: bool
+}
+
+@derive(Copy)
+priv struct tm_BufferView {
+    buffer: u64
+    byte_length: u64
+    byte_offset: u64
+    byte_stride: Option<u64>
+}
+
+priv struct tm_Material {
+    name: Option<str>
+}
+
+priv struct tm_Primitive {
+    pos: Option<u64>
+    tex0: Option<u64>
+    indices: Option<u64>
+    material: Option<u64>
+    mode: u64
+    attr_accessors: Vec<u64>
+    target_accessors: Vec<u64>
+}
+
+priv struct tm_Mesh {
+    primitives: Vec<tm_Primitive>
+}
+
+priv struct tm_Node {
+    children: Vec<u64>
+    mesh: Option<u64>
+    matrix: Option<[f32; 16]>
+    translation: Option<[f32; 3]>
+    rotation: Option<[f32; 4]>
+    scale: Option<[f32; 3]>
+    camera: Option<u64>
+    skin: Option<u64>
+}
+
+priv struct tm_Scene {
+    nodes: Vec<u64>
+}
+
+priv struct tm_GltfDoc {
+    nodes: Vec<tm_Node>
+    meshes: Vec<tm_Mesh>
+    accessors: Vec<tm_Accessor>
+    views: Vec<tm_BufferView>
+    materials: Vec<tm_Material>
+    scenes: Vec<tm_Scene>
+    scene: Option<u64>
+    buffers_len: u64
+    cameras_len: u64
+    skins_len: u64
+}
+
+priv fn tm_json_req_u64(v: std.json.Value, key: str) -> u64 fails { ba_imaging.Error } {
+    let .Some(x) = v.get_view(key) else { fail ba_imaging.err("missing field `${key}`") }
+    let .Some(n) = x.as_u64() else { fail ba_imaging.err("invalid field `${key}`") }
+    n
+}
+
+priv fn tm_json_opt_u64(v: std.json.Value, key: str) -> Option<u64> fails { ba_imaging.Error } {
+    if v.get_view(key) is .Some(x) {
+        if x.is_null() {
+            return .None
+        }
+        let .Some(n) = x.as_u64() else { fail ba_imaging.err("invalid field `${key}`") }
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn tm_json_def_u64(v: std.json.Value, key: str, def: u64) -> u64 fails { ba_imaging.Error } {
+    if v.get_view(key) is .Some(x) {
+        let .Some(n) = x.as_u64() else { fail ba_imaging.err("invalid field `${key}`") }
+        return n
+    }
+    def
+}
+
+priv fn tm_json_req_str(v: std.json.Value, key: str) -> str fails { ba_imaging.Error } {
+    let .Some(x) = v.get_view(key) else { fail ba_imaging.err("missing field `${key}`") }
+    let .Some(s) = x.as_str() else { fail ba_imaging.err("invalid field `${key}`") }
+    s
+}
+
+priv fn tm_json_opt_str(v: std.json.Value, key: str) -> Option<str> fails { ba_imaging.Error } {
+    if v.get_view(key) is .Some(x) {
+        if x.is_null() {
+            return .None
+        }
+        let .Some(s) = x.as_str() else { fail ba_imaging.err("invalid field `${key}`") }
+        return .Some(s)
+    }
+    .None
+}
+
+priv fn tm_json_def_bool(v: std.json.Value, key: str, def: bool) -> bool fails { ba_imaging.Error } {
+    if v.get_view(key) is .Some(x) {
+        let .Some(b) = x.as_bool() else { fail ba_imaging.err("invalid field `${key}`") }
+        return b
+    }
+    def
+}
+
+priv fn tm_json_opt_f32s3(v: std.json.Value, key: str) -> Option<[f32; 3]> fails { ba_imaging.Error } {
+    if v.get_view(key) is .Some(x) {
+        if x.is_null() {
+            return .None
+        }
+        if !x.is_array() || x.len() != 3u64 {
+            fail ba_imaging.err("invalid field `${key}`")
+        }
+        let a0: Option<f32> = if x.at_view(0u64) is .Some(e) { tm_json_f32(e) } else { .None }
+        let a1: Option<f32> = if x.at_view(1u64) is .Some(e) { tm_json_f32(e) } else { .None }
+        let a2: Option<f32> = if x.at_view(2u64) is .Some(e) { tm_json_f32(e) } else { .None }
+        let .Some(v0) = a0 else { fail ba_imaging.err("invalid field `${key}`") }
+        let .Some(v1) = a1 else { fail ba_imaging.err("invalid field `${key}`") }
+        let .Some(v2) = a2 else { fail ba_imaging.err("invalid field `${key}`") }
+        return .Some([v0, v1, v2])
+    }
+    .None
+}
+
+priv fn tm_json_opt_f32s4(v: std.json.Value, key: str) -> Option<[f32; 4]> fails { ba_imaging.Error } {
+    if v.get_view(key) is .Some(x) {
+        if x.is_null() {
+            return .None
+        }
+        if !x.is_array() || x.len() != 4u64 {
+            fail ba_imaging.err("invalid field `${key}`")
+        }
+        let a0: Option<f32> = if x.at_view(0u64) is .Some(e) { tm_json_f32(e) } else { .None }
+        let a1: Option<f32> = if x.at_view(1u64) is .Some(e) { tm_json_f32(e) } else { .None }
+        let a2: Option<f32> = if x.at_view(2u64) is .Some(e) { tm_json_f32(e) } else { .None }
+        let a3: Option<f32> = if x.at_view(3u64) is .Some(e) { tm_json_f32(e) } else { .None }
+        let .Some(v0) = a0 else { fail ba_imaging.err("invalid field `${key}`") }
+        let .Some(v1) = a1 else { fail ba_imaging.err("invalid field `${key}`") }
+        let .Some(v2) = a2 else { fail ba_imaging.err("invalid field `${key}`") }
+        let .Some(v3) = a3 else { fail ba_imaging.err("invalid field `${key}`") }
+        return .Some([v0, v1, v2, v3])
+    }
+    .None
+}
+
+priv fn tm_json_opt_f32s16(v: std.json.Value, key: str) -> Option<[f32; 16]> fails { ba_imaging.Error } {
+    if v.get_view(key) is .Some(x) {
+        if x.is_null() {
+            return .None
+        }
+        if !x.is_array() || x.len() != 16u64 {
+            fail ba_imaging.err("invalid field `${key}`")
+        }
+        let arr: [f32; 16] = [0.0f32; 16]
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let .Some(el) = x.at_view(i) else { fail ba_imaging.err("invalid field `${key}`") }
+            let .Some(f) = tm_json_f32(el) else { fail ba_imaging.err("invalid field `${key}`") }
+            arr[i] = f
+            i += 1u64
+        }
+        return .Some(arr)
+    }
+    .None
+}
+
+priv fn tm_json_u64_array(v: std.json.Value, key: str, required: bool) -> Option<Vec<u64>> fails { ba_imaging.Error } {
+    if v.get_view(key) is .Some(x) {
+        if x.is_null() {
+            if required {
+                fail ba_imaging.err("invalid field `${key}`")
+            }
+            return .None
+        }
+        if !x.is_array() {
+            fail ba_imaging.err("invalid field `${key}`")
+        }
+        let out = Vec.with_capacity<u64>(x.len())
+        let i: u64 = 0u64
+        while i < x.len() {
+            let .Some(el) = x.at_view(i) else { fail ba_imaging.err("invalid field `${key}`") }
+            let .Some(n) = el.as_u64() else { fail ba_imaging.err("invalid field `${key}`") }
+            out.push(n)
+            i += 1u64
+        }
+        return .Some(out)
+    }
+    if required {
+        fail ba_imaging.err("missing field `${key}`")
+    }
+    .None
+}
+
+priv fn tm_json_opt_f32_list(v: std.json.Value, key: str) -> () fails { ba_imaging.Error } {
+    if v.get_view(key) is .Some(x) {
+        if x.is_null() {
+            return
+        }
+        if !x.is_array() {
+            fail ba_imaging.err("invalid field `${key}`")
+        }
+        let i: u64 = 0u64
+        while i < x.len() {
+            let .Some(el) = x.at_view(i) else { fail ba_imaging.err("invalid field `${key}`") }
+            if tm_json_f32(el) is .None {
+                fail ba_imaging.err("invalid field `${key}`")
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn tm_json_type_code(v: std.json.Value, key: str) -> u8 fails { ba_imaging.Error } {
+    let s = tm_json_req_str(v, key)?
+    if s == "SCALAR" {
+        1u8
+    } else if s == "VEC2" {
+        2u8
+    } else if s == "VEC3" {
+        3u8
+    } else if s == "VEC4" {
+        4u8
+    } else if s == "MAT2" {
+        5u8
+    } else if s == "MAT3" {
+        6u8
+    } else if s == "MAT4" {
+        7u8
+    } else {
+        fail ba_imaging.err("invalid field `${key}`")
+    }
+}
+
+priv fn tm_json_u32_suffix_ok(s: str, prefix: str) -> Option<u64> {
+    if !s.starts_with(prefix) {
+        return .None
+    }
+    let rest = s[prefix.len()..s.len()]
+    if rest.is_empty() {
+        return .None
+    }
+    try { .Some(std.num.parse_u32(rest)?.to_u64()) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn tm_gltf_minmax_shape_ok(v: std.json.Value) -> bool {
+    if !v.is_array() || v.len() != 3u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 3u64 {
+        if v.at_view(i) is .Some(el) {
+            if !el.is_number() {
+                return false
+            }
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tm_parse_accessor(v: std.json.Value) -> tm_Accessor fails { ba_imaging.Error } {
+    if !v.is_object() {
+        fail ba_imaging.err("invalid accessor")
+    }
+    let buffer_view = tm_json_opt_u64(v, "bufferView")?
+    let byte_offset = if tm_json_opt_u64(v, "byteOffset")? is .Some(n) { n } else { 0u64 }
+    let count = tm_json_req_u64(v, "count")?
+    let component_type = tm_json_req_u64(v, "componentType")?
+    if !(component_type == 5120u64 || component_type == 5121u64 || component_type == 5122u64 ||
+        component_type == 5123u64 || component_type == 5125u64 || component_type == 5126u64) {
+        fail ba_imaging.err("invalid accessor componentType")
+    }
+    let type_code = tm_json_type_code(v, "type")?
+    let _normalized = tm_json_def_bool(v, "normalized", false)?
+    let sparse = false
+    let sparse_count: u64 = 0u64
+    let sparse_indices_view: Option<u64> = .None
+    let sparse_indices_offset: u64 = 0u64
+    let sparse_indices_type: u64 = 0u64
+    let sparse_values_view: Option<u64> = .None
+    let sparse_values_offset: u64 = 0u64
+    if v.get_view("sparse") is .Some(sv) {
+        if !sv.is_null() {
+            if !sv.is_object() {
+                fail ba_imaging.err("invalid accessor sparse")
+            }
+            sparse = true
+            sparse_count = tm_json_req_u64(sv, "count")?
+            if sparse_count > count {
+                fail ba_imaging.err("sparse count exceeds accessor count")
+            }
+            let .Some(ind) = sv.get_view("indices") else { fail ba_imaging.err("missing sparse indices") }
+            if !ind.is_object() {
+                fail ba_imaging.err("invalid sparse indices")
+            }
+            let iv = tm_json_req_u64(ind, "bufferView")?
+            let ict = tm_json_req_u64(ind, "componentType")?
+            if !(ict == 5121u64 || ict == 5123u64 || ict == 5125u64) {
+                fail ba_imaging.err("invalid sparse index componentType")
+            }
+            let ioff = if tm_json_opt_u64(ind, "byteOffset")? is .Some(n) { n } else { 0u64 }
+            let .Some(vals) = sv.get_view("values") else { fail ba_imaging.err("missing sparse values") }
+            if !vals.is_object() {
+                fail ba_imaging.err("invalid sparse values")
+            }
+            let vv = tm_json_req_u64(vals, "bufferView")?
+            let voff = if tm_json_opt_u64(vals, "byteOffset")? is .Some(n) { n } else { 0u64 }
+            sparse_indices_view = .Some(iv)
+            sparse_indices_offset = ioff
+            sparse_indices_type = ict
+            sparse_values_view = .Some(vv)
+            sparse_values_offset = voff
+        }
+    }
+    if !sparse && buffer_view is .None {
+        fail ba_imaging.err("missing accessor bufferView")
+    }
+    let min_ok = false
+    let max_ok = false
+    if v.get_view("min") is .Some(mv) {
+        if !mv.is_null() {
+            min_ok = tm_gltf_minmax_shape_ok(mv)
+        }
+    }
+    if v.get_view("max") is .Some(mv) {
+        if !mv.is_null() {
+            max_ok = tm_gltf_minmax_shape_ok(mv)
+        }
+    }
+    tm_Accessor {
+        buffer_view: buffer_view
+        byte_offset: byte_offset
+        count: count
+        component_type: component_type
+        type_code: type_code
+        sparse: sparse
+        sparse_count: sparse_count
+        sparse_indices_view: sparse_indices_view
+        sparse_indices_offset: sparse_indices_offset
+        sparse_indices_type: sparse_indices_type
+        sparse_values_view: sparse_values_view
+        sparse_values_offset: sparse_values_offset
+        min_ok: min_ok
+        max_ok: max_ok
+    }
+}
+
+priv fn tm_parse_view(v: std.json.Value) -> tm_BufferView fails { ba_imaging.Error } {
+    if !v.is_object() {
+        fail ba_imaging.err("invalid bufferView")
+    }
+    let buffer = tm_json_req_u64(v, "buffer")?
+    let byte_length = tm_json_req_u64(v, "byteLength")?
+    let byte_offset = if tm_json_opt_u64(v, "byteOffset")? is .Some(n) { n } else { 0u64 }
+    let byte_stride: Option<u64> = .None
+    if tm_json_opt_u64(v, "byteStride")? is .Some(st) {
+        if st < 4u64 || st > 252u64 {
+            fail ba_imaging.err("invalid bufferView byteStride")
+        }
+        byte_stride = .Some(st)
+    }
+    if tm_json_opt_u64(v, "target")? is .Some(tg) {
+        if !(tg == 34962u64 || tg == 34963u64) {
+            fail ba_imaging.err("invalid bufferView target")
+        }
+    }
+    let _name = tm_json_opt_str(v, "name")?
+    tm_BufferView {
+        buffer: buffer
+        byte_length: byte_length
+        byte_offset: byte_offset
+        byte_stride: byte_stride
+    }
+}
+
+priv fn tm_parse_buffer_check(v: std.json.Value) -> () fails { ba_imaging.Error } {
+    if !v.is_object() {
+        fail ba_imaging.err("invalid buffer")
+    }
+    let _bl = tm_json_def_u64(v, "byteLength", 0u64)?
+    let _uri = tm_json_opt_str(v, "uri")?
+    let _name = tm_json_opt_str(v, "name")?
+}
+
+priv fn tm_parse_material(v: std.json.Value) -> tm_Material fails { ba_imaging.Error } {
+    if !v.is_object() {
+        fail ba_imaging.err("invalid material")
+    }
+    let name = tm_json_opt_str(v, "name")?
+    tm_Material { name: name }
+}
+
+priv fn tm_parse_primitive(v: std.json.Value, accessor_count: u64, material_count: u64) -> tm_Primitive fails { ba_imaging.Error } {
+    if !v.is_object() {
+        fail ba_imaging.err("invalid primitive")
+    }
+    let .Some(attrs) = v.get_view("attributes") else { fail ba_imaging.err("missing primitive attributes") }
+    if !attrs.is_object() {
+        fail ba_imaging.err("invalid primitive attributes")
+    }
+    let pos: Option<u64> = .None
+    let tex0: Option<u64> = .None
+    let attr_accessors = Vec.new<u64>()
+    if attrs is .Object { keys, values } {
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let sem = keys[i]
+            let .Some(av) = values[i].as_u64() else { fail ba_imaging.err("invalid attribute accessor index") }
+            if av >= accessor_count {
+                fail ba_imaging.err("accessor index out of bounds")
+            }
+            attr_accessors.push(av)
+            if sem == "POSITION" {
+                pos = .Some(av)
+            } else if sem == "NORMAL" || sem == "TANGENT" {
+                // valid semantic, unused by the baker
+            } else if tm_json_u32_suffix_ok(sem, "TEXCOORD_") is .Some(set) {
+                if set == 0u64 {
+                    tex0 = .Some(av)
+                }
+            } else if tm_json_u32_suffix_ok(sem, "COLOR_") is .Some(_) {
+                // unused
+            } else if tm_json_u32_suffix_ok(sem, "JOINTS_") is .Some(_) {
+                // unused
+            } else if tm_json_u32_suffix_ok(sem, "WEIGHTS_") is .Some(_) {
+                // unused
+            } else {
+                fail ba_imaging.err("invalid vertex attribute semantic")
+            }
+            i += 1u64
+        }
+    }
+    let indices = tm_json_opt_u64(v, "indices")?
+    if indices is .Some(ix) {
+        if ix >= accessor_count {
+            fail ba_imaging.err("accessor index out of bounds")
+        }
+    }
+    let material = tm_json_opt_u64(v, "material")?
+    if material is .Some(mx) {
+        if mx >= material_count {
+            fail ba_imaging.err("material index out of bounds")
+        }
+    }
+    let mode = tm_json_def_u64(v, "mode", 4u64)?
+    if mode < 1u64 || mode > 6u64 {
+        fail ba_imaging.err("invalid primitive mode")
+    }
+    let target_accessors = Vec.new<u64>()
+    if v.get_view("targets") is .Some(tv) {
+        if !tv.is_null() {
+            if !tv.is_array() {
+                fail ba_imaging.err("invalid primitive targets")
+            }
+            let ti: u64 = 0u64
+            while ti < tv.len() {
+                let .Some(tobj) = tv.at_view(ti) else { fail ba_imaging.err("invalid primitive target") }
+                if !tobj.is_object() {
+                    fail ba_imaging.err("invalid primitive target")
+                }
+                if tm_json_opt_u64(tobj, "POSITION")? is .Some(ax) {
+                    if ax >= accessor_count {
+                        fail ba_imaging.err("accessor index out of bounds")
+                    }
+                    target_accessors.push(ax)
+                }
+                if tm_json_opt_u64(tobj, "NORMAL")? is .Some(ax) {
+                    if ax >= accessor_count {
+                        fail ba_imaging.err("accessor index out of bounds")
+                    }
+                    target_accessors.push(ax)
+                }
+                if tm_json_opt_u64(tobj, "TANGENT")? is .Some(ax) {
+                    if ax >= accessor_count {
+                        fail ba_imaging.err("accessor index out of bounds")
+                    }
+                    target_accessors.push(ax)
+                }
+                ti += 1u64
+            }
+        }
+    }
+    tm_Primitive {
+        pos: pos
+        tex0: tex0
+        indices: indices
+        material: material
+        mode: mode
+        attr_accessors: attr_accessors
+        target_accessors: target_accessors
+    }
+}
+
+priv fn tm_parse_mesh(v: std.json.Value, accessor_count: u64, material_count: u64) -> tm_Mesh fails { ba_imaging.Error } {
+    if !v.is_object() {
+        fail ba_imaging.err("invalid mesh")
+    }
+    let .Some(pv) = v.get_view("primitives") else { fail ba_imaging.err("missing mesh primitives") }
+    if !pv.is_array() {
+        fail ba_imaging.err("invalid mesh primitives")
+    }
+    let prims = Vec.with_capacity<tm_Primitive>(pv.len())
+    let i: u64 = 0u64
+    while i < pv.len() {
+        let .Some(item) = pv.at_view(i) else { fail ba_imaging.err("invalid mesh primitive") }
+        prims.push(tm_parse_primitive(item, accessor_count, material_count)?)
+        i += 1u64
+    }
+    let _name = tm_json_opt_str(v, "name")?
+    tm_json_opt_f32_list(v, "weights")?
+    tm_Mesh { primitives: prims }
+}
+
+priv fn tm_parse_node(v: std.json.Value) -> tm_Node fails { ba_imaging.Error } {
+    if !v.is_object() {
+        fail ba_imaging.err("invalid node")
+    }
+    let children = if tm_json_u64_array(v, "children", false)? is .Some(arr) { arr } else { Vec.new<u64>() }
+    let mesh = tm_json_opt_u64(v, "mesh")?
+    let matrix = tm_json_opt_f32s16(v, "matrix")?
+    let translation = tm_json_opt_f32s3(v, "translation")?
+    let rotation = tm_json_opt_f32s4(v, "rotation")?
+    let scale = tm_json_opt_f32s3(v, "scale")?
+    let camera = tm_json_opt_u64(v, "camera")?
+    let skin = tm_json_opt_u64(v, "skin")?
+    let _name = tm_json_opt_str(v, "name")?
+    tm_json_opt_f32_list(v, "weights")?
+    tm_Node {
+        children: children
+        mesh: mesh
+        matrix: matrix
+        translation: translation
+        rotation: rotation
+        scale: scale
+        camera: camera
+        skin: skin
+    }
+}
+
+priv fn tm_parse_scene(v: std.json.Value) -> tm_Scene fails { ba_imaging.Error } {
+    if !v.is_object() {
+        fail ba_imaging.err("invalid scene")
+    }
+    let .Some(arr) = tm_json_u64_array(v, "nodes", true)? else { fail ba_imaging.err("missing scene nodes") }
+    let _name = tm_json_opt_str(v, "name")?
+    tm_Scene { nodes: arr }
+}
+
+priv fn tm_required_extension_supported(name: str) -> bool {
+    name == "KHR_lights_punctual" ||
+        name == "KHR_texture_transform" ||
+        name == "KHR_texture_basisu" ||
+        name == "EXT_texture_webp" ||
+        name == "MSFT_texture_dds"
+}
+
+priv fn tm_check_array_len(v: std.json.Value, key: str) -> u64 fails { ba_imaging.Error } {
+    if v.get_view(key) is .Some(x) {
+        if !x.is_array() {
+            fail ba_imaging.err("invalid field `${key}`")
+        }
+        return x.len()
+    }
+    0u64
+}
+
+priv fn tm_gltf_parse_doc(root: std.json.Value) -> tm_GltfDoc fails { ba_imaging.Error } {
+    if !root.is_object() {
+        fail ba_imaging.err("invalid glTF root")
+    }
+    let .Some(asset) = root.get_view("asset") else { fail ba_imaging.err("missing asset") }
+    if !asset.is_object() {
+        fail ba_imaging.err("invalid asset")
+    }
+    let _version = tm_json_req_str(asset, "version")?
+    // gltf 1.4.1 ENABLED_EXTENSIONS for the features enabled by the Rust
+    // command build: KHR_lights_punctual, KHR_texture_transform and
+    // allow_empty_texture (KHR_texture_basisu, EXT_texture_webp, MSFT_texture_dds).
+    if root.get_view("extensionsRequired") is .Some(ev) {
+        if !ev.is_array() {
+            fail ba_imaging.err("invalid extensionsRequired")
+        }
+        let ei: u64 = 0u64
+        while ei < ev.len() {
+            let .Some(el) = ev.at_view(ei) else { fail ba_imaging.err("invalid extensionsRequired") }
+            let .Some(name) = el.as_str() else { fail ba_imaging.err("invalid extensionsRequired") }
+            if !tm_required_extension_supported(name) {
+                fail ba_imaging.err("unsupported required extension")
+            }
+            ei += 1u64
+        }
+    }
+    let buffers_len = tm_check_array_len(root, "buffers")?
+    let cameras_len = tm_check_array_len(root, "cameras")?
+    let skins_len = tm_check_array_len(root, "skins")?
+    let _animations_len = tm_check_array_len(root, "animations")?
+    let _images_len = tm_check_array_len(root, "images")?
+    let _samplers_len = tm_check_array_len(root, "samplers")?
+    let _textures_len = tm_check_array_len(root, "textures")?
+    if root.get_view("buffers") is .Some(bv) {
+        if bv.is_array() {
+            let i: u64 = 0u64
+            while i < bv.len() {
+                let .Some(el) = bv.at_view(i) else { fail ba_imaging.err("invalid buffer") }
+                tm_parse_buffer_check(el)?
+                i += 1u64
+            }
+        }
+    }
+    let views = Vec.new<tm_BufferView>()
+    if root.get_view("bufferViews") is .Some(av) {
+        if !av.is_array() {
+            fail ba_imaging.err("invalid bufferViews")
+        }
+        let i: u64 = 0u64
+        while i < av.len() {
+            let .Some(el) = av.at_view(i) else { fail ba_imaging.err("invalid bufferView") }
+            views.push(tm_parse_view(el)?)
+            i += 1u64
+        }
+    }
+    let accessors = Vec.new<tm_Accessor>()
+    if root.get_view("accessors") is .Some(av) {
+        if !av.is_array() {
+            fail ba_imaging.err("invalid accessors")
+        }
+        let i: u64 = 0u64
+        while i < av.len() {
+            let .Some(el) = av.at_view(i) else { fail ba_imaging.err("invalid accessor") }
+            accessors.push(tm_parse_accessor(el)?)
+            i += 1u64
+        }
+    }
+    let materials = Vec.new<tm_Material>()
+    if root.get_view("materials") is .Some(mv) {
+        if !mv.is_array() {
+            fail ba_imaging.err("invalid materials")
+        }
+        let i: u64 = 0u64
+        while i < mv.len() {
+            let .Some(el) = mv.at_view(i) else { fail ba_imaging.err("invalid material") }
+            materials.push(tm_parse_material(el)?)
+            i += 1u64
+        }
+    }
+    let meshes = Vec.new<tm_Mesh>()
+    if root.get_view("meshes") is .Some(mv) {
+        if !mv.is_array() {
+            fail ba_imaging.err("invalid meshes")
+        }
+        let i: u64 = 0u64
+        while i < mv.len() {
+            let .Some(el) = mv.at_view(i) else { fail ba_imaging.err("invalid mesh") }
+            meshes.push(tm_parse_mesh(el, accessors.len(), materials.len())?)
+            i += 1u64
+        }
+    }
+    let nodes = Vec.new<tm_Node>()
+    if root.get_view("nodes") is .Some(nv) {
+        if !nv.is_array() {
+            fail ba_imaging.err("invalid nodes")
+        }
+        let i: u64 = 0u64
+        while i < nv.len() {
+            let .Some(el) = nv.at_view(i) else { fail ba_imaging.err("invalid node") }
+            nodes.push(tm_parse_node(el)?)
+            i += 1u64
+        }
+    }
+    let scenes = Vec.new<tm_Scene>()
+    if root.get_view("scenes") is .Some(sv) {
+        if !sv.is_array() {
+            fail ba_imaging.err("invalid scenes")
+        }
+        let i: u64 = 0u64
+        while i < sv.len() {
+            let .Some(el) = sv.at_view(i) else { fail ba_imaging.err("invalid scene") }
+            scenes.push(tm_parse_scene(el)?)
+            i += 1u64
+        }
+    }
+    let scene = tm_json_opt_u64(root, "scene")?
+    // Validation pass mirroring the glTF document validation checks used here.
+    let vi: u64 = 0u64
+    while vi < views.len() {
+        if views[vi].buffer >= buffers_len {
+            fail ba_imaging.err("buffer index out of bounds")
+        }
+        vi += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < accessors.len() {
+        let acc = accessors[ai].clone()
+        if acc.buffer_view is .Some(bv) {
+            if bv >= views.len() {
+                fail ba_imaging.err("bufferView index out of bounds")
+            }
+        }
+        if acc.sparse {
+            if acc.sparse_indices_view is .Some(iv) && iv >= views.len() {
+                fail ba_imaging.err("bufferView index out of bounds")
+            }
+            if acc.sparse_values_view is .Some(vv) && vv >= views.len() {
+                fail ba_imaging.err("bufferView index out of bounds")
+            }
+        } else if acc.buffer_view is .None {
+            fail ba_imaging.err("missing accessor bufferView")
+        }
+        ai += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < meshes.len() {
+        let mesh = meshes[mi]
+        let pi: u64 = 0u64
+        while pi < mesh.primitives.len() {
+            let pr = mesh.primitives[pi]
+            let .Some(pidx) = pr.pos else { fail ba_imaging.err("missing POSITION") }
+            if pidx >= accessors.len() {
+                fail ba_imaging.err("accessor index out of bounds")
+            }
+            let pa = accessors[pidx].clone()
+            if !pa.min_ok || !pa.max_ok {
+                fail ba_imaging.err("POSITION accessor requires min and max")
+            }
+            let ti: u64 = 0u64
+            while ti < pr.attr_accessors.len() {
+                if pr.attr_accessors[ti] >= accessors.len() {
+                    fail ba_imaging.err("accessor index out of bounds")
+                }
+                ti += 1u64
+            }
+            if pr.indices is .Some(ix) && ix >= accessors.len() {
+                fail ba_imaging.err("accessor index out of bounds")
+            }
+            if pr.material is .Some(mx) && mx >= materials.len() {
+                fail ba_imaging.err("material index out of bounds")
+            }
+            let gi: u64 = 0u64
+            while gi < pr.target_accessors.len() {
+                if pr.target_accessors[gi] >= accessors.len() {
+                    fail ba_imaging.err("accessor index out of bounds")
+                }
+                gi += 1u64
+            }
+            pi += 1u64
+        }
+        mi += 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        let nd = nodes[ni]
+        let ci: u64 = 0u64
+        while ci < nd.children.len() {
+            if nd.children[ci] >= nodes.len() {
+                fail ba_imaging.err("node index out of bounds")
+            }
+            ci += 1u64
+        }
+        if nd.mesh is .Some(midx) && midx >= meshes.len() {
+            fail ba_imaging.err("mesh index out of bounds")
+        }
+        if nd.camera is .Some(cidx) && cidx >= cameras_len {
+            fail ba_imaging.err("camera index out of bounds")
+        }
+        if nd.skin is .Some(sidx) && sidx >= skins_len {
+            fail ba_imaging.err("skin index out of bounds")
+        }
+        ni += 1u64
+    }
+    let si: u64 = 0u64
+    while si < scenes.len() {
+        let sc = scenes[si]
+        let k: u64 = 0u64
+        while k < sc.nodes.len() {
+            if sc.nodes[k] >= nodes.len() {
+                fail ba_imaging.err("node index out of bounds")
+            }
+            k += 1u64
+        }
+        si += 1u64
+    }
+    if scene is .Some(sx) && sx >= scenes.len() {
+        fail ba_imaging.err("scene index out of bounds")
+    }
+    tm_GltfDoc {
+        nodes: nodes
+        meshes: meshes
+        accessors: accessors
+        views: views
+        materials: materials
+        scenes: scenes
+        scene: scene
+        buffers_len: buffers_len
+        cameras_len: cameras_len
+        skins_len: skins_len
+    }
+}
+
+priv fn tm_gltf_chunk_split(data: [u8]) -> (u64, u64, u64, u64) fails { ba_imaging.Error } {
+    let n = data.len()
+    if n < 12u64 {
+        fail ba_imaging.err("invalid GLB header")
+    }
+    if !(data[0u64] == 103u8 && data[1u64] == 108u8 && data[2u64] == 84u8 && data[3u64] == 70u8) {
+        fail ba_imaging.err("not glTF magic")
+    }
+    let version = ba_imaging.read_u32_le(data, 4u64)
+    if version != 2u32 {
+        fail ba_imaging.err("unsupported GLB version")
+    }
+    let length = ba_imaging.read_u32_le(data, 8u64).to_u64()
+    if length < 12u64 || length - 12u64 > n - 12u64 {
+        fail ba_imaging.err("could not completely read the object")
+    }
+    if n - 12u64 < 8u64 {
+        fail ba_imaging.err("invalid GLB JSON chunk")
+    }
+    let json_len = ba_imaging.read_u32_le(data, 12u64).to_u64()
+    let json_ty = ba_imaging.read_u32_le(data, 16u64)
+    if json_ty != 0x4e4f534au32 {
+        fail ba_imaging.err("was not expecting chunk type")
+    }
+    if json_len > n - 20u64 {
+        fail ba_imaging.err("JSON chunk length exceeds that of slice")
+    }
+    let json_start = 20u64
+    let after_json = 20u64 + json_len
+    if after_json == n {
+        // No BIN chunk; caller reports the missing embedded buffer.
+        (json_start, json_len, 0u64, 0u64)
+    } else {
+        if n - after_json < 8u64 {
+            fail ba_imaging.err("invalid GLB BIN chunk")
+        }
+        let bin_len = ba_imaging.read_u32_le(data, after_json).to_u64()
+        let bin_ty = ba_imaging.read_u32_le(data, after_json + 4u64)
+        if bin_ty != 0x004e4942u32 {
+            fail ba_imaging.err("was not expecting chunk type")
+        }
+        if bin_len > n - after_json - 8u64 {
+            fail ba_imaging.err("BIN chunk length exceeds that of slice")
+        }
+        (json_start, json_len, after_json + 8u64, bin_len)
+    }
+}
+
+priv fn tm_span(
+    view: tm_BufferView,
+    byte_offset: u64,
+    count: u64,
+    blob_len: u64,
+    item_size: u64
+) -> Option<(u64, u64, u64)> {
+    if view.buffer != 0u64 {
+        return .None
+    }
+    if view.byte_offset > std.u64.MAX - view.byte_length {
+        return .None
+    }
+    let view_end = view.byte_offset + view.byte_length
+    if view_end > blob_len {
+        return .None
+    }
+    if count == 0u64 {
+        return .Some((0u64, item_size, 0u64))
+    }
+    let stride = if view.byte_stride is .Some(st) { st } else { item_size }
+    if stride == 0u64 {
+        return .None
+    }
+    if count - 1u64 > std.u64.MAX / stride {
+        return .None
+    }
+    let span_steps = stride * (count - 1u64)
+    if span_steps > std.u64.MAX - item_size {
+        return .None
+    }
+    let tail = span_steps + item_size
+    if byte_offset > view.byte_length || tail > view.byte_length - byte_offset {
+        return .None
+    }
+    if view.byte_offset > std.u64.MAX - byte_offset {
+        return .None
+    }
+    .Some((view.byte_offset + byte_offset, stride, count))
+}
+
+priv fn tm_acc_span(acc: tm_Accessor, view: tm_BufferView, blob_len: u64, item_size: u64) -> Option<(u64, u64, u64)> {
+    tm_span(view, acc.byte_offset, acc.count, blob_len, item_size)
+}
+
+priv fn tm_sparse_value_span(
+    doc: tm_GltfDoc,
+    acc: tm_Accessor,
+    blob_len: u64,
+    item_size: u64
+) -> Option<(u64, u64, u64)> {
+    let .Some(vv) = acc.sparse_values_view else { return .None }
+    let view = doc.views[vv]
+    tm_span(view, acc.sparse_values_offset, acc.sparse_count, blob_len, item_size)
+}
+
+priv fn tm_read_sparse_indices(doc: tm_GltfDoc, acc: tm_Accessor, blob: [u8]) -> Vec<u64> fails { ba_imaging.Error } {
+    let out = Vec.new<u64>()
+    if !acc.sparse {
+        return out
+    }
+    if !(acc.sparse_indices_type == 5121u64 || acc.sparse_indices_type == 5123u64 ||
+        acc.sparse_indices_type == 5125u64) {
+        fail ba_imaging.err("invalid sparse index componentType")
+    }
+    let .Some(iv) = acc.sparse_indices_view else { fail ba_imaging.err("missing sparse indices") }
+    let index_size: u64 = if acc.sparse_indices_type == 5121u64 {
+        1u64
+    } else if acc.sparse_indices_type == 5123u64 {
+        2u64
+    } else {
+        4u64
+    }
+    let view = doc.views[iv]
+    let .Some((base, stride, count)) = tm_span(
+        view,
+        acc.sparse_indices_offset,
+        acc.sparse_count,
+        blob.len(),
+        index_size
+    ) else { fail ba_imaging.err("invalid sparse indices") }
+    let prev: u64 = 0u64
+    let k: u64 = 0u64
+    while k < count {
+        let off = base + k * stride
+        let idx = tm_read_index_value(acc.sparse_indices_type, blob, off)
+        if idx >= acc.count {
+            fail ba_imaging.err("sparse index out of bounds")
+        }
+        if k > 0u64 && idx <= prev {
+            fail ba_imaging.err("sparse indices must strictly increase")
+        }
+        prev = idx
+        out.push(idx)
+        k += 1u64
+    }
+    out
+}
+
+priv fn tm_read_index_value(component_type: u64, blob: [u8], off: u64) -> u64 {
+    if component_type == 5121u64 {
+        blob[off].to_u64()
+    } else if component_type == 5123u64 {
+        ba_imaging.read_u16_le(blob, off).to_u64()
+    } else {
+        ba_imaging.read_u32_le(blob, off).to_u64()
+    }
+}
+
+priv fn tm_read_uv_raw(component_type: u64, blob: [u8], off: u64) -> [f32; 2] {
+    let inv255: f32 = 1.0f32 / 255.0f32
+    let inv65535: f32 = 1.0f32 / 65535.0f32
+    if component_type == 5121u64 {
+        [blob[off].to_f32() * inv255, blob[off + 1u64].to_f32() * inv255]
+    } else if component_type == 5123u64 {
+        [
+            ba_imaging.read_u16_le(blob, off).to_f32() * inv65535,
+            ba_imaging.read_u16_le(blob, off + 2u64).to_f32() * inv65535
+        ]
+    } else {
+        [
+            ba_imaging.read_f32_le(blob, off),
+            ba_imaging.read_f32_le(blob, off + 4u64)
+        ]
+    }
+}
+
+priv fn tm_glb_read_positions(doc: tm_GltfDoc, acc_idx: u64, blob: [u8]) -> Vec<[f32; 3]> fails { ba_imaging.Error } {
+    let acc = doc.accessors[acc_idx].clone()
+    if acc.component_type != 5126u64 || acc.type_code != 3u8 {
+        fail ba_imaging.err("POSITION must be f32 VEC3")
+    }
+    let out = Vec.with_capacity<[f32; 3]>(acc.count)
+    if acc.buffer_view is .Some(bv) {
+        let view = doc.views[bv]
+        let .Some((base, stride, count)) = tm_acc_span(acc, view, blob.len(), 12u64) else {
+            fail ba_imaging.err("missing POSITION")
+        }
+        let k: u64 = 0u64
+        while k < count {
+            let off = base + k * stride
+            out.push([
+                ba_imaging.read_f32_le(blob, off),
+                ba_imaging.read_f32_le(blob, off + 4u64),
+                ba_imaging.read_f32_le(blob, off + 8u64)
+            ])
+            k += 1u64
+        }
+    } else {
+        if !acc.sparse {
+            fail ba_imaging.err("missing POSITION")
+        }
+        let z: u64 = 0u64
+        while z < acc.count {
+            out.push([0.0f32, 0.0f32, 0.0f32])
+            z += 1u64
+        }
+    }
+    if acc.sparse {
+        let indices = tm_read_sparse_indices(doc, acc, blob)?
+        let .Some((vbase, vstride, vcount)) = tm_sparse_value_span(doc, acc, blob.len(), 12u64) else {
+            fail ba_imaging.err("missing POSITION")
+        }
+        if indices.len() != vcount || out.len() != acc.count {
+            fail ba_imaging.err("missing POSITION")
+        }
+        let k: u64 = 0u64
+        while k < vcount {
+            let idx = indices[k]
+            let off = vbase + k * vstride
+            out[idx] = [
+                ba_imaging.read_f32_le(blob, off),
+                ba_imaging.read_f32_le(blob, off + 4u64),
+                ba_imaging.read_f32_le(blob, off + 8u64)
+            ]
+            k += 1u64
+        }
+    }
+    out
+}
+
+priv fn tm_glb_read_uvs(doc: tm_GltfDoc, acc_idx_opt: Option<u64>, blob: [u8]) -> Vec<[f32; 2]> fails { ba_imaging.Error } {
+    let .Some(acc_idx) = acc_idx_opt else { return Vec.new<[f32; 2]>() }
+    let acc = doc.accessors[acc_idx].clone()
+    if acc.type_code != 2u8 {
+        fail ba_imaging.err("TEXCOORD_0 must be VEC2")
+    }
+    if !(acc.component_type == 5121u64 || acc.component_type == 5123u64 || acc.component_type == 5126u64) {
+        fail ba_imaging.err("unsupported TEXCOORD_0 componentType")
+    }
+    let item_size: u64 = if acc.component_type == 5121u64 { 2u64 } else if acc.component_type == 5123u64 { 4u64 } else { 8u64 }
+    let raw = Vec.new<[f32; 2]>()
+    if acc.buffer_view is .Some(bv) {
+        let view = doc.views[bv]
+        let span = tm_acc_span(acc, view, blob.len(), item_size)
+        let .Some((base, stride, count)) = span else { return Vec.new<[f32; 2]>() }
+        let k: u64 = 0u64
+        while k < count {
+            let off = base + k * stride
+            raw.push(tm_read_uv_raw(acc.component_type, blob, off))
+            k += 1u64
+        }
+    } else {
+        if !acc.sparse {
+            fail ba_imaging.err("missing TEXCOORD_0 bufferView")
+        }
+        let z: u64 = 0u64
+        while z < acc.count {
+            raw.push([0.0f32, 0.0f32])
+            z += 1u64
+        }
+    }
+    if acc.sparse {
+        let indices = tm_read_sparse_indices(doc, acc, blob)?
+        let span = tm_sparse_value_span(doc, acc, blob.len(), item_size)
+        let .Some((vbase, vstride, vcount)) = span else { return Vec.new<[f32; 2]>() }
+        if indices.len() != vcount || raw.len() != acc.count {
+            return Vec.new<[f32; 2]>()
+        }
+        let k: u64 = 0u64
+        while k < vcount {
+            let idx = indices[k]
+            let off = vbase + k * vstride
+            raw[idx] = tm_read_uv_raw(acc.component_type, blob, off)
+            k += 1u64
+        }
+    }
+    let out = Vec.with_capacity<[f32; 2]>(raw.len())
+    let f: u64 = 0u64
+    while f < raw.len() {
+        let p = raw[f]
+        out.push([p[0], 1.0f32 - p[1]])
+        f += 1u64
+    }
+    out
+}
+
+priv fn tm_glb_read_indices(doc: tm_GltfDoc, acc_idx: u64, blob: [u8]) -> Vec<u64> fails { ba_imaging.Error } {
+    let acc = doc.accessors[acc_idx].clone()
+    if acc.type_code != 1u8 {
+        fail ba_imaging.err("bad GLB indices")
+    }
+    if !(acc.component_type == 5121u64 || acc.component_type == 5123u64 || acc.component_type == 5125u64) {
+        fail ba_imaging.err("bad GLB indices")
+    }
+    let item_size: u64 = if acc.component_type == 5121u64 { 1u64 } else if acc.component_type == 5123u64 { 2u64 } else { 4u64 }
+    let out = Vec.new<u64>()
+    if acc.buffer_view is .Some(bv) {
+        let view = doc.views[bv]
+        let span = tm_acc_span(acc, view, blob.len(), item_size)
+        let .Some((base, stride, count)) = span else { fail ba_imaging.err("bad GLB indices") }
+        let k: u64 = 0u64
+        while k < count {
+            let off = base + k * stride
+            out.push(tm_read_index_value(acc.component_type, blob, off))
+            k += 1u64
+        }
+    } else {
+        if !acc.sparse {
+            fail ba_imaging.err("bad GLB indices")
+        }
+        let z: u64 = 0u64
+        while z < acc.count {
+            out.push(0u64)
+            z += 1u64
+        }
+    }
+    if acc.sparse {
+        let indices = tm_read_sparse_indices(doc, acc, blob)?
+        let span = tm_sparse_value_span(doc, acc, blob.len(), item_size)
+        let .Some((vbase, vstride, vcount)) = span else { fail ba_imaging.err("bad GLB indices") }
+        if indices.len() != vcount || out.len() != acc.count {
+            fail ba_imaging.err("bad GLB indices")
+        }
+        let k: u64 = 0u64
+        while k < vcount {
+            let idx = indices[k]
+            let off = vbase + k * vstride
+            out[idx] = tm_read_index_value(acc.component_type, blob, off)
+            k += 1u64
+        }
+    }
+    out
+}
+
+// ---- Small 4x4 matrix math (gltf scene transform + glam operations) ----
+
+@derive(Copy)
+priv struct tm_Mat4 {
+    c: [[f32; 4]; 4]
+}
+
+priv fn tm_mat4_identity() -> tm_Mat4 {
+    tm_Mat4 {
+        c: [
+            [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        ]
+    }
+}
+
+priv fn tm_mat4_from_gltf_array(a: [f32; 16]) -> tm_Mat4 {
+    tm_Mat4 {
+        c: [
+            [a[0u64], a[1u64], a[2u64], a[3u64]],
+            [a[4u64], a[5u64], a[6u64], a[7u64]],
+            [a[8u64], a[9u64], a[10u64], a[11u64]],
+            [a[12u64], a[13u64], a[14u64], a[15u64]]
+        ]
+    }
+}
+
+// gltf::math::Matrix4 * Matrix4 and Vector4 arithmetic (exact association).
+priv fn tm_gltf_v4_add(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+}
+
+priv fn tm_gltf_v4_scale(a: [f32; 4], s: f32) -> [f32; 4] {
+    [a[0] * s, a[1] * s, a[2] * s, a[3] * s]
+}
+
+priv fn tm_gltf_mul(lhs: tm_Mat4, rhs: tm_Mat4) -> tm_Mat4 {
+    let out = tm_Mat4 { c: [[0.0f32; 4]; 4] }
+    let col: u64 = 0u64
+    while col < 4u64 {
+        let rc = rhs.c[col]
+        let a0 = tm_gltf_v4_scale(lhs.c[0], rc[0])
+        let a1 = tm_gltf_v4_scale(lhs.c[1], rc[1])
+        let a2 = tm_gltf_v4_scale(lhs.c[2], rc[2])
+        let a3 = tm_gltf_v4_scale(lhs.c[3], rc[3])
+        let s01 = tm_gltf_v4_add(a0, a1)
+        let s012 = tm_gltf_v4_add(s01, a2)
+        let s0123 = tm_gltf_v4_add(s012, a3)
+        out.c[col] = s0123
+        col += 1u64
+    }
+    out
+}
+
+priv fn tm_node_local_matrix(nd: tm_Node) -> tm_Mat4 {
+    if nd.matrix is .Some(m) {
+        return tm_mat4_from_gltf_array(m)
+    }
+    let t = if nd.translation is .Some(v) { v } else { [0.0f32, 0.0f32, 0.0f32] }
+    let r = if nd.rotation is .Some(v) { v } else { [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    let s = if nd.scale is .Some(v) { v } else { [1.0f32, 1.0f32, 1.0f32] }
+    let tm: tm_Mat4 = tm_Mat4 {
+        c: [
+            [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+            [t[0], t[1], t[2], 1.0f32]
+        ]
+    }
+    let qs = r[3]
+    let qx = r[0]
+    let qy = r[1]
+    let qz = r[2]
+    let x2 = qx + qx
+    let y2 = qy + qy
+    let z2 = qz + qz
+    let xx2 = x2 * qx
+    let xy2 = x2 * qy
+    let xz2 = x2 * qz
+    let yy2 = y2 * qy
+    let yz2 = y2 * qz
+    let zz2 = z2 * qz
+    let sy2 = y2 * qs
+    let sz2 = z2 * qs
+    let sx2 = x2 * qs
+    let rm: tm_Mat4 = tm_Mat4 {
+        c: [
+            [(1.0f32 - yy2) - zz2, xy2 + sz2, xz2 - sy2, 0.0f32],
+            [xy2 - sz2, (1.0f32 - xx2) - zz2, yz2 + sx2, 0.0f32],
+            [xz2 + sy2, yz2 - sx2, (1.0f32 - xx2) - yy2, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        ]
+    }
+    let sm: tm_Mat4 = tm_Mat4 {
+        c: [
+            [s[0], 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, s[1], 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, s[2], 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        ]
+    }
+    let trs = tm_gltf_mul(tm_gltf_mul(tm, rm), sm)
+    trs
+}
+
+// glam Mat4::mul (mul_vec4 per column).
+priv fn tm_glam_mul(lhs: tm_Mat4, rhs: tm_Mat4) -> tm_Mat4 {
+    let out = tm_Mat4 { c: [[0.0f32; 4]; 4] }
+    let col: u64 = 0u64
+    while col < 4u64 {
+        let v = rhs.c[col]
+        let r: [f32; 4] = [0.0f32; 4]
+        let row: u64 = 0u64
+        while row < 4u64 {
+            let x = lhs.c[0][row] * v[0]
+            let y = lhs.c[1][row] * v[1]
+            let z = lhs.c[2][row] * v[2]
+            let w = lhs.c[3][row] * v[3]
+            r[row] = ((x + y) + z) + w
+            row += 1u64
+        }
+        out.c[col] = r
+        col += 1u64
+    }
+    out
+}
+
+priv fn tm_transform_point3(m: tm_Mat4, x: f32, y: f32, z: f32) -> Vec3 {
+    // glam: res = x_col*px; res = y_col*py + res; res = z_col*pz + res; res = w_col + res.
+    let ax = m.c[0][0] * x
+    let ay = m.c[0][1] * x
+    let az = m.c[0][2] * x
+    let bx = m.c[1][0] * y
+    let by = m.c[1][1] * y
+    let bz = m.c[1][2] * y
+    let cx = m.c[2][0] * z
+    let cy = m.c[2][1] * z
+    let cz = m.c[2][2] * z
+    let qx = (bx + ax)
+    let qy = (by + ay)
+    let qz = (bz + az)
+    let tx = (cx + qx) + m.c[3][0]
+    let ty = (cy + qy) + m.c[3][1]
+    let tz = (cz + qz) + m.c[3][2]
+    Vec3 { x: tx, y: ty, z: tz }
+}
+
+priv fn tm_mat4_det(m: tm_Mat4) -> f32 {
+    let m00 = m.c[0][0]
+    let m01 = m.c[0][1]
+    let m02 = m.c[0][2]
+    let m03 = m.c[0][3]
+    let m10 = m.c[1][0]
+    let m11 = m.c[1][1]
+    let m12 = m.c[1][2]
+    let m13 = m.c[1][3]
+    let m20 = m.c[2][0]
+    let m21 = m.c[2][1]
+    let m22 = m.c[2][2]
+    let m23 = m.c[2][3]
+    let m30 = m.c[3][0]
+    let m31 = m.c[3][1]
+    let m32 = m.c[3][2]
+    let m33 = m.c[3][3]
+    let a2323 = m22 * m33 - m23 * m32
+    let a1323 = m21 * m33 - m23 * m31
+    let a1223 = m21 * m32 - m22 * m31
+    let a0323 = m20 * m33 - m23 * m30
+    let a0223 = m20 * m32 - m22 * m30
+    let a0123 = m20 * m31 - m21 * m30
+    let t0 = ((m11 * a2323) - (m12 * a1323)) + (m13 * a1223)
+    let t1 = ((m10 * a2323) - (m12 * a0323)) + (m13 * a0223)
+    let t2 = ((m10 * a1323) - (m11 * a0323)) + (m13 * a0123)
+    let t3 = ((m10 * a1223) - (m11 * a0223)) + (m12 * a0123)
+    (((m00 * t0) - (m01 * t1)) + (m02 * t2)) - (m03 * t3)
+}
+
+priv fn tm_load_glb(bytes: [u8], material: Option<str>) -> Mesh fails { ba_imaging.Error } {
+    let (json_start, json_len, bin_start, bin_len) = tm_gltf_chunk_split(bytes)?
+    if bin_len == 0u64 && bin_start == 0u64 && json_start + json_len == bytes.len() {
+        // JSON-only GLB has no blob, which mesh.rs rejects.
+        // Still parse the document first so malformed JSON errors match.
+        let json_bytes = bytes[json_start..json_start + json_len]
+        let root = std.json.Value.parse_bytes(json_bytes) catch { _ => fail ba_imaging.err("invalid glTF JSON") }
+        let _doc = tm_gltf_parse_doc(root)?
+        fail ba_imaging.err("expected embedded GLB buffers")
+    }
+    let json_bytes = bytes[json_start..json_start + json_len]
+    let root = std.json.Value.parse_bytes(json_bytes) catch { _ => fail ba_imaging.err("invalid glTF JSON") }
+    let doc = tm_gltf_parse_doc(root)?
+    let blob = bytes[bin_start..bin_start + bin_len]
+    let mesh = Mesh { faces: Vec.new<Tri>() }
+    let scene_idx: u64 = 0u64
+    if doc.scene is .Some(sx) {
+        scene_idx = sx
+    } else if doc.scenes.len() > 0u64 {
+        scene_idx = 0u64
+    } else {
+        fail ba_imaging.err("missing scene")
+    }
+    // Stack of (node index, parent transform); scene root nodes pushed in order.
+    let stack = Vec.new<(u64, tm_Mat4)>()
+    let sc = doc.scenes[scene_idx]
+    let ri: u64 = 0u64
+    while ri < sc.nodes.len() {
+        stack.push((sc.nodes[ri], tm_mat4_identity()))
+        ri += 1u64
+    }
+    let seen = Set.new<u64>()
+    while !stack.is_empty() {
+        let (node_idx, parent) = stack.pop() catch { _ => fail ba_imaging.err("internal stack error") }
+        if !seen.insert(node_idx) {
+            fail ba_imaging.err("repeated GLB node")
+        }
+        let nd = doc.nodes[node_idx]
+        let local = tm_node_local_matrix(nd)
+        let transform = tm_glam_mul(parent, local)
+        let ci: u64 = 0u64
+        while ci < nd.children.len() {
+            stack.push((nd.children[ci], transform))
+            ci += 1u64
+        }
+        let .Some(mesh_idx) = nd.mesh else { continue }
+        let m = doc.meshes[mesh_idx]
+        let pi: u64 = 0u64
+        while pi < m.primitives.len() {
+            let pr = m.primitives[pi]
+            if pr.mode != 4u64 {
+                fail ba_imaging.err("only GLB triangles supported")
+            }
+            let .Some(pos_idx) = pr.pos else { fail ba_imaging.err("missing POSITION") }
+            let raw_positions = tm_glb_read_positions(doc, pos_idx, blob)?
+            let flip = tm_mat4_det(transform) < 0.0f32
+            let positions = Vec.with_capacity<[f32; 3]>(raw_positions.len())
+            let vi: u64 = 0u64
+            while vi < raw_positions.len() {
+                let p = raw_positions[vi]
+                let q = tm_transform_point3(transform, p[0], p[1], p[2])
+                positions.push([q.x, q.y, q.z])
+                vi += 1u64
+            }
+            let uvs = tm_glb_read_uvs(doc, pr.tex0, blob)?
+            let indices_flat = Vec.new<u64>()
+            if pr.indices is .Some(ix) {
+                indices_flat = tm_glb_read_indices(doc, ix, blob)?
+            } else {
+                let vi2: u64 = 0u64
+                while vi2 < positions.len() {
+                    indices_flat.push(vi2)
+                    vi2 += 1u64
+                }
+            }
+            if indices_flat.len() % 3u64 != 0u64 {
+                fail ba_imaging.err("incomplete triangle")
+            }
+            let tri_count = indices_flat.len() / 3u64
+            let triangles = Vec.with_capacity<[u64; 3]>(tri_count)
+            let tk: u64 = 0u64
+            while tk < tri_count {
+                let a = indices_flat[tk * 3u64]
+                let b = indices_flat[tk * 3u64 + 1u64]
+                let c = indices_flat[tk * 3u64 + 2u64]
+                if flip {
+                    triangles.push([a, c, b])
+                } else {
+                    triangles.push([a, b, c])
+                }
+                tk += 1u64
+            }
+            let mat_name: str = if pr.material is .Some(mx) {
+                if doc.materials[mx].name is .Some(s) { s.clone() } else { "" }
+            } else {
+                ""
+            }
+            let mats = Vec.with_capacity<str>(tri_count)
+            let mi: u64 = 0u64
+            while mi < tri_count {
+                mats.push(mat_name.clone())
+                mi += 1u64
+            }
+            let b = tm_Buffers {
+                positions: positions
+                uvs: uvs
+                triangles: triangles
+                weights: Vec.new<f32>()
+                materials: mats
+            }
+            tm_append(mut mesh, b, material)?
+            pi += 1u64
+        }
+    }
+    mesh
+}
+
+// ---- Extension dispatch / public loaders ----
+
+priv fn tm_load_ext(
+    ext_in: str,
+    bytes: [u8],
+    material: Option<str>,
+    dir: str,
+    read_mtl: (str) -> Result<Vec<u8>, ba_imaging.Error>
+) -> Mesh fails { ba_imaging.Error } {
+    if material is .Some(m) {
+        if m.is_empty() {
+            fail ba_imaging.err("material name cannot be empty")
+        }
+    }
+    let ext = tm_norm_ext(ext_in)
+    let mesh = Mesh { faces: Vec.new<Tri>() }
+    if ext == "json" {
+        let b = tm_parse_buffers_json(bytes)?
+        tm_append(mut mesh, b, material)?
+    } else if ext == "obj" {
+        let (models, mat_names) = tm_load_obj(bytes, dir, read_mtl)?
+        let oi: u64 = 0u64
+        while oi < models.len() {
+            let obj = models[oi]
+            let m = obj.mesh
+            let name: str = ""
+            if m.material_id is .Some(mid) && mid < mat_names.len() {
+                name = mat_names[mid].clone()
+            }
+            let positions = Vec.with_capacity<[f32; 3]>(m.positions.len() / 3u64)
+            let p: u64 = 0u64
+            while p + 2u64 < m.positions.len() {
+                positions.push([m.positions[p], m.positions[p + 1u64], m.positions[p + 2u64]])
+                p += 3u64
+            }
+            let uvs = Vec.with_capacity<[f32; 2]>(m.texcoords.len() / 2u64)
+            let u: u64 = 0u64
+            while u + 1u64 < m.texcoords.len() {
+                uvs.push([m.texcoords[u], m.texcoords[u + 1u64]])
+                u += 2u64
+            }
+            let tri_count = m.indices.len() / 3u64
+            let triangles = Vec.with_capacity<[u64; 3]>(tri_count)
+            let t: u64 = 0u64
+            while t + 2u64 < m.indices.len() {
+                triangles.push([m.indices[t], m.indices[t + 1u64], m.indices[t + 2u64]])
+                t += 3u64
+            }
+            let mats = Vec.with_capacity<str>(tri_count)
+            let q: u64 = 0u64
+            while q < tri_count {
+                mats.push(name.clone())
+                q += 1u64
+            }
+            let b = tm_Buffers {
+                positions: positions
+                uvs: uvs
+                triangles: triangles
+                weights: Vec.new<f32>()
+                materials: mats
+            }
+            tm_append(mut mesh, b, material)?
+            oi += 1u64
+        }
+    } else if ext == "glb" {
+        mesh = tm_load_glb(bytes, material)?
+    } else {
+        fail ba_imaging.err("expected a .glb, .obj or .json mesh")
+    }
+    let any = false
+    for f in mesh.faces {
+        if f.selected {
+            any = true
+        }
+    }
+    if !any {
+        fail ba_imaging.err("no selected faces with UVs")
+    }
+    mesh
+}
+
+pub fn Mesh.from_bytes(
+    ext: str,
+    bytes: [u8],
+    material: Option<str>,
+    read_mtl: (str) -> Result<Vec<u8>, ba_imaging.Error>
+) -> Mesh fails { ba_imaging.Error } {
+    tm_load_ext(ext, bytes, material, "", read_mtl)?
+}
+
+pub fn Mesh.load_with(
+    path: str,
+    material: Option<str>,
+    read: (str) -> Result<Vec<u8>, ba_imaging.Error>
+) -> Mesh fails { ba_imaging.Error } {
+    if material is .Some(m) {
+        if m.is_empty() {
+            fail ba_imaging.err("material name cannot be empty")
+        }
+    }
+    let ext = if ba_imaging.path_ext(path) is .Some(e) { e } else { "" }
+    let norm = tm_norm_ext(ext)
+    if !(norm == "json" || norm == "obj" || norm == "glb") {
+        fail ba_imaging.err("expected a .glb, .obj or .json mesh")
+    }
+    let bytes = match read(path) {
+        .Ok(b) => b,
+        .Err(e) => fail e,
+    }
+    let dir = if ba_imaging.path_parent(path) is .Some(par) { par } else { "." }
+    tm_load_ext(ext, bytes, material, dir, read)?
+}
+
+pub fn Mesh.load(path: str, material: Option<str>) -> Mesh needs { std.sys.Fs } fails { ba_imaging.Error } {
+    Mesh.load_with(path, material, { p =>
+        match try std.sys.Fs.read(p) {
+            .Ok(b) => .Ok(b),
+            .Err(e) => .Err(ba_imaging.io_err(e)),
+        }
+    })?
+}

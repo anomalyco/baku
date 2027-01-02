@@ -1,0 +1,635 @@
+namespace ba_fluid_gpu.sparse_grid
+
+// O(1) page-table sparse 8^3 brick grid for the sparse_bricks kernel group.
+//
+// A SparseBrickGrid owns every buffer the five-stage brick pass touches and
+// records that pass into a caller-supplied CmdBatch:
+//
+// | slot | buffer        | contents |
+// |------|---------------|----------|
+// | 0    | data_in       | GpuParticle stream (5 vec4<f32> per particle) or gas scalars (1 vec4<f32> per cell) |
+// | 0    | brick_flags   | atomic<u32> per brick; 1 = active this frame |
+// | 1    | page_table    | u32 per brick; 0 = inactive, otherwise slot + 1 |
+// | 2    | active_bricks | compacted 30-bit brick keys, slot order is unspecified |
+// | 3    | counters      | shared GpuCounters; slot 4 = active brick count, slot 5 = overflow flags |
+// | 4    | dispatch_args | (x, y, 1, brick_count), ready for an indirect dispatch |
+//
+// Brick keys pack (bx, by, bz) as bx | (by << 10) | (bz << 20), which caps the
+// domain at 1024 bricks (8192 voxels) per axis. pack_brick_coord and
+// unpack_brick_coord are the host counterparts of the shader's brick_key().
+//
+// The page table stays zero-initialised: an inactive brick is 0, an active brick
+// stores slot + 1, so slot 0 is never mistaken for "no brick".
+
+/// Workgroup size of every sparse_bricks entry point except write_dispatch_args.
+priv const WORKGROUP_SIZE: u32 = 64u32
+
+/// Bits per packed brick coordinate field (10 bits => 1024 bricks => 8192 voxels per axis).
+priv const BRICK_KEY_BITS: u32 = 10u32
+
+/// Mask of one packed brick coordinate field.
+priv const BRICK_KEY_MASK: u32 = 1023u32
+
+/// Maximum number of bricks along one axis that the 30-bit key can represent.
+priv const MAX_BRICKS_PER_AXIS: u32 = 1024u32
+
+/// Voxels along one edge of a brick.
+priv const BRICK_DIM: u32 = 8u32
+
+/// data_in stride of a liquid particle in vec4<f32> units (GpuParticle = 80 B).
+priv const LIQUID_STRIDE_VEC4: u32 = 5u32
+
+/// data_in stride of a gas cell in vec4<f32> units (density, temperature, fuel, flame = 16 B).
+priv const GAS_STRIDE_VEC4: u32 = 1u32
+
+/// Bytes per liquid particle in data_in.
+priv const PARTICLE_BYTES: u64 = 80u64
+
+/// Bytes per gas cell in data_in.
+priv const SCALAR_BYTES: u64 = 16u64
+
+/// Bytes per data_in vec4<f32> element.
+priv const VEC4_BYTES: u64 = 16u64
+
+/// Size of GpuSparseParams in bytes; also the UBO word payload (16 words).
+priv const PARAMS_BYTES: u64 = 64u64
+
+/// Size of the indirect dispatch argument block in bytes.
+priv const DISPATCH_ARGS_BYTES: u64 = 16u64
+
+/// Size of the shared GpuCounters block in bytes.
+priv const COUNTERS_BYTES: u64 = 32u64
+
+/// Packs a brick coordinate into the 30-bit key handed to brick consumers.
+///
+/// Each axis is clipped to 10 bits (& 1023), exactly as the shader does, so
+/// pack_brick_coord(1024, 0, 0) == pack_brick_coord(0, 0, 0). The key stays below
+/// bit 30, leaving the top two bits clear for flags.
+pub fn pack_brick_coord(bx: u32, by: u32, bz: u32) -> u32 {
+    (bx & BRICK_KEY_MASK)
+        | ((by & BRICK_KEY_MASK) << BRICK_KEY_BITS)
+        | ((bz & BRICK_KEY_MASK) << (2u32 * BRICK_KEY_BITS))
+}
+
+/// Unpacks a 30-bit brick key produced by pack_brick_coord or read from active_bricks[].
+pub fn unpack_brick_coord(packed: u32) -> [u32; 3] {
+    [
+        packed & BRICK_KEY_MASK,
+        (packed >> BRICK_KEY_BITS) & BRICK_KEY_MASK,
+        (packed >> (2u32 * BRICK_KEY_BITS)) & BRICK_KEY_MASK,
+    ]
+}
+
+/// Validated brick-grid geometry derived from a DomainConfig.
+@derive(Copy, Eq)
+priv struct GridLayout {
+    /// Voxels per axis [nx, ny, nz].
+    priv voxels: [u32; 3]
+    /// Bricks per axis [ceil(nx/8), ceil(ny/8), ceil(nz/8)].
+    priv brick_dims: [u32; 3]
+    /// Total page-table entries bricks_x * bricks_y * bricks_z.
+    priv total_bricks: u32
+}
+
+/// Derives and validates the brick grid for domain.
+priv fn grid_layout(domain: ba_fluid_gpu.config.DomainConfig) -> GridLayout fails { ba_fluid_gpu.FluidError } {
+    let voxels = domain.resolution
+    let brick_dims = [
+        ba_fluid_gpu.div_ceil_u32(voxels[0], BRICK_DIM),
+        ba_fluid_gpu.div_ceil_u32(voxels[1], BRICK_DIM),
+        ba_fluid_gpu.div_ceil_u32(voxels[2], BRICK_DIM),
+    ]
+    for axis in 0u64..3u64 {
+        let bricks = brick_dims[axis]
+        if bricks == 0u32 || bricks > MAX_BRICKS_PER_AXIS {
+            fail ba_fluid_gpu.err_config("sparse brick grid: $bricks bricks along axis $axis must be in 1..=${MAX_BRICKS_PER_AXIS}")
+        }
+    }
+    let bx = brick_dims[0]
+    let by = brick_dims[1]
+    let bz = brick_dims[2]
+    let total_u64 = bx.to_u64() * by.to_u64() * bz.to_u64()
+    if total_u64 > u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_config("sparse brick grid: ${bx}x${by}x${bz} bricks overflow u32")
+    }
+    GridLayout {
+        voxels: voxels,
+        brick_dims: brick_dims,
+        total_bricks: total_u64.to_u32(),
+    }
+}
+
+/// Number of WORKGROUP_SIZE-wide workgroups needed for elements, never zero.
+priv fn workgroups_for(elements: u64) -> u64 {
+    let groups = ba_fluid_gpu.div_ceil_u64(elements, WORKGROUP_SIZE.to_u64())
+    if groups < 1u64 { 1u64 } else { groups }
+}
+
+/// Rejects a pass whose 2D workgroup split would exceed the device or kernel row grid.
+priv fn check_dispatch_fit(what: str, elements: u64, dispatch_slots: u64, max_workgroups: u32) fails { ba_fluid_gpu.FluidError } {
+    let groups = workgroups_for(elements)
+    if groups > dispatch_slots {
+        fail ba_fluid_gpu.err_config("sparse brick grid: the $what pass needs $groups workgroups, but the device allows only $max_workgroups per dispatch dimension ($dispatch_slots in a 2D split)")
+    }
+}
+
+/// Number of vec4<f32> elements in a data_in buffer (the kernel's arrayLength word).
+priv fn data_in_vec4_len(buf: ba_fluid_gpu.GpuBuf) -> u32 fails { ba_fluid_gpu.FluidError } {
+    let count = buf.bytes / VEC4_BYTES
+    if count > u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_gpu("sparse brick grid: data_in buffer ${buf.name} exceeds u32 vec4 element count")
+    }
+    count.to_u32()
+}
+
+/// Number of u32 elements in a buffer (the kernel's arrayLength word).
+priv fn word_len_u32(bytes: u64, label: str) -> u32 fails { ba_fluid_gpu.FluidError } {
+    let words = bytes / 4u64
+    if words > u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_gpu("sparse brick grid: $label buffer has $words words, exceeding u32 arrayLength")
+    }
+    words.to_u32()
+}
+
+/// Builds the exact 24-word parameter block of the sparse_bricks kernel group.
+///
+/// Words 0..16 are the verbatim GpuSparseParams uniform; words 16..24 are the
+/// trailing WGSL arrayLength element counts for data_in, brick_flags, page_table,
+/// active_bricks, counters and dispatch_args, followed by two zero pads.
+priv fn sparse_param_words(
+    s: SparseBrickGrid,
+    grid_dims: [u32; 4],
+    stride_vec4: u32,
+    pool_w: u32,
+    data_in_vec4: u32,
+) -> Vec<u32> fails { ba_fluid_gpu.FluidError } {
+    let params = ba_fluid_gpu.GpuSparseParams {
+        grid_dims: grid_dims,
+        brick_dims: [s.brick_dims[0], s.brick_dims[1], s.brick_dims[2], BRICK_DIM],
+        pool: [s.max_active_bricks, stride_vec4, 0u32, pool_w],
+        domain_min_inv_dx: [s.domain_min[0], s.domain_min[1], s.domain_min[2], s.inv_dx],
+    }
+    let out = params.to_words()
+    out.push(data_in_vec4)
+    out.push(word_len_u32(s.brick_flags.bytes, "brick_flags")?)
+    out.push(word_len_u32(s.page_table.bytes, "page_table")?)
+    out.push(word_len_u32(s.active_bricks.bytes, "active_bricks")?)
+    out.push(word_len_u32(s.counters.bytes, "counters")?)
+    out.push(word_len_u32(s.dispatch_args.bytes, "dispatch_args")?)
+    out.push(0u32)
+    out.push(0u32)
+    move out
+}
+
+/// Live GPU-resident buffers and layout of a SparseBrickGrid (zero readback).
+@derive(Eq, Show)
+pub struct SparseBrickGridVramOutputs {
+    pub page_table: ba_fluid_gpu.GpuBuf
+    pub active_bricks: ba_fluid_gpu.GpuBuf
+    pub dispatch_args: ba_fluid_gpu.GpuBuf
+    pub brick_flags: ba_fluid_gpu.GpuBuf
+    pub counters: ba_fluid_gpu.GpuBuf
+    pub max_active_bricks: u32
+    pub total_bricks: u32
+    pub brick_dims: [u32; 3]
+    pub voxels: [u32; 3]
+}
+
+/// GPU page table, brick pool and compute dispatch state of sparse_bricks.
+///
+/// All buffers are allocated once in SparseBrickGrid.new; per-frame work only records the
+/// five compute stages into the caller's CmdBatch.
+@derive(Show)
+pub struct SparseBrickGrid {
+    /// Allocation scope tag of this grid in the shared GpuContext.
+    priv scope: str
+    /// Voxels per axis [nx, ny, nz].
+    priv voxels: [u32; 3]
+    /// Bricks per axis.
+    priv brick_dims: [u32; 3]
+    /// Total page-table entries.
+    priv total_bricks: u32
+    /// Capacity of active_bricks[] (always >= 1).
+    priv max_active_bricks: u32
+    /// World-space AABB minimum corner.
+    priv domain_min: [f32; 3]
+    /// Reciprocal of the uniform voxel size.
+    priv inv_dx: f32
+    /// atomic<u32> per brick: 1 if the brick is active this frame.
+    priv brick_flags: ba_fluid_gpu.GpuBuf
+    /// u32 per brick: 0 or slot + 1.
+    priv page_table: ba_fluid_gpu.GpuBuf
+    /// Compacted brick keys of the active page table.
+    priv active_bricks: ba_fluid_gpu.GpuBuf
+    /// (workgroups_x, workgroups_y, 1, brick_count) for indirect brick consumers.
+    priv dispatch_args: ba_fluid_gpu.GpuBuf
+    /// The simulation's shared GpuCounters (slot 4 = active bricks, slot 5 = overflow flags).
+    priv counters: ba_fluid_gpu.GpuBuf
+}
+
+/// Allocates the page table, brick pool, dispatch arguments and compiles the five kernels.
+///
+/// counters_buf is the simulation-wide GpuCounters buffer, shared with the Marching
+/// Cubes and whitewater passes: the brick pass resets slot 4 and sets slot 5's overflow
+/// bit, so the buffer must hold at least GpuCounters (32 bytes).
+///
+/// The active-brick pool defaults to the worst case (every brick active). A non-zero
+/// memory_budget.max_sparse_bricks caps it; a cap below the number of touching bricks is
+/// handled by the shader, which raises the overflow flag instead of writing out of bounds.
+pub fn SparseBrickGrid.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    domain: ba_fluid_gpu.config.DomainConfig,
+    counters_buf: ba_fluid_gpu.GpuBuf,
+) -> SparseBrickGrid needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    domain.validate()?
+    let layout = grid_layout(domain)?
+    if counters_buf.bytes < COUNTERS_BYTES {
+        fail ba_fluid_gpu.err_config("sparse brick grid: the shared counters buffer must hold GpuCounters (${COUNTERS_BYTES} B), got ${counters_buf.bytes} B")
+    }
+    let dx = domain.voxel_size()
+    if !std.f32.is_finite(dx) || dx <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("sparse brick grid: voxel size $dx must be finite and positive")
+    }
+
+    let max_binding = ctx.caps.max_storage_buffer_binding_size
+    let max_buffer = ctx.caps.max_buffer_size
+    let raw_max_wg = if ctx.caps.max_compute_workgroups_per_dim < 1u32 {
+        1u32
+    } else {
+        ctx.caps.max_compute_workgroups_per_dim
+    }
+    // The brick kernels linearize gid.x + gid.y * (65535 * 64), so the 2D row pitch is fixed
+    // at DISPATCH_ROW_MAX and the per-axis ceiling is the smaller of the device limit and it.
+    let wg_dim = ba_fluid_gpu.min_u32(raw_max_wg, ba_fluid_gpu.DISPATCH_ROW_MAX)
+    let dispatch_slots = wg_dim.to_u64() * wg_dim.to_u64()
+    let gas_cells = std.u64.saturating_mul(
+        std.u64.saturating_mul(layout.voxels[0].to_u64(), layout.voxels[1].to_u64()),
+        layout.voxels[2].to_u64(),
+    )
+    check_dispatch_fit("page table", layout.total_bricks.to_u64(), dispatch_slots, raw_max_wg)?
+    check_dispatch_fit("gas grid", gas_cells, dispatch_slots, raw_max_wg)?
+    check_dispatch_fit("liquid particle", domain.liquid.max_particles.to_u64(), dispatch_slots, raw_max_wg)?
+
+    let total_bricks = layout.total_bricks
+    let table_bytes = total_bricks.to_u64() * 4u64
+    if table_bytes > max_binding || table_bytes > max_buffer {
+        fail ba_fluid_gpu.err_config("sparse brick grid: $total_bricks page-table entries ($table_bytes B) exceed the device limit (storage binding $max_binding B, buffer $max_buffer B)")
+    }
+
+    let requested_cap = if domain.memory_budget.max_sparse_bricks == 0u32 {
+        total_bricks
+    } else {
+        ba_fluid_gpu.min_u32(domain.memory_budget.max_sparse_bricks, total_bricks)
+    }
+    let slots = ba_fluid_gpu.min_u64(
+        ba_fluid_gpu.min_u64(
+            ba_fluid_gpu.max_u32(requested_cap, 1u32).to_u64(),
+            max_binding / 4u64,
+        ),
+        total_bricks.to_u64(),
+    )
+    if slots > u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_config("sparse brick grid: active brick capacity exceeds u32")
+    }
+    let max_active_bricks = slots.to_u32()
+    let active_bytes = max_active_bricks.to_u64() * 4u64
+
+    let requested_bytes = table_bytes * 2u64 + active_bytes + DISPATCH_ARGS_BYTES + PARAMS_BYTES
+    let budget_bytes = domain.memory_budget.max_vram_bytes
+    if budget_bytes > 0u64 && requested_bytes > budget_bytes {
+        let bx = layout.brick_dims[0]
+        let by = layout.brick_dims[1]
+        let bz = layout.brick_dims[2]
+        fail ba_fluid_gpu.err_budget(
+            requested_bytes,
+            budget_bytes,
+            "sparse brick page table ${bx}x${by}x${bz} ($total_bricks bricks, $max_active_bricks active slots)",
+        )
+    }
+
+    let scope = ctx.alloc_scope("sparse_grid")
+    let brick_flags_res = try ctx.alloc_buf(scope, "brick_flags", table_bytes)
+    let brick_flags = match brick_flags_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            ctx.free_scope(scope)
+            fail e
+        }
+    }
+    let page_table_res = try ctx.alloc_buf(scope, "page_table", table_bytes)
+    let page_table = match page_table_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            ctx.free_scope(scope)
+            fail e
+        }
+    }
+    let active_bricks_res = try ctx.alloc_buf(scope, "active_bricks", active_bytes)
+    let active_bricks = match active_bricks_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            ctx.free_scope(scope)
+            fail e
+        }
+    }
+    // Idle defaults: one workgroup so an indirect dispatch recorded before the first update
+    // is still legal, and a zero brick count so it does no work.
+    let dispatch_args_res = try ctx.alloc_buf_init(scope, "dispatch_args", [1u32, 1u32, 1u32, 0u32], true)
+    let dispatch_args = match dispatch_args_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            ctx.free_scope(scope)
+            fail e
+        }
+    }
+
+    let grid = SparseBrickGrid {
+        scope: scope,
+        voxels: layout.voxels,
+        brick_dims: layout.brick_dims,
+        total_bricks: total_bricks,
+        max_active_bricks: max_active_bricks,
+        domain_min: domain.domain_min,
+        inv_dx: 1.0f32 / dx,
+        brick_flags: brick_flags,
+        page_table: page_table,
+        active_bricks: active_bricks,
+        dispatch_args: dispatch_args,
+        counters: counters_buf.clone(),
+    }
+    move grid
+}
+
+/// Releases every buffer owned by this grid in ctx.
+pub fn SparseBrickGrid.destroy(mut s: SparseBrickGrid, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ctx.free_scope(s.scope)
+}
+
+/// Records clear -> mark -> compact -> write_dispatch_args for the liquid particle buffer.
+///
+/// particle_count is clamped to the number of GpuParticle slots actually present in
+/// particles_buf, so a stale count can never read past the buffer. A count of zero still
+/// clears the page table and publishes an empty active-brick list.
+///
+/// Only bit zero of the raw c2_flags.w word marks a live parcel.
+pub fn SparseBrickGrid.encode_update_liquid(
+    s: SparseBrickGrid,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    particles_buf: ba_fluid_gpu.GpuBuf,
+    particle_count: u32,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let capacity_u64 = particles_buf.bytes / PARTICLE_BYTES
+    let capacity = if capacity_u64 > u32.MAX.to_u64() {
+        u32.MAX
+    } else {
+        capacity_u64.to_u32()
+    }
+    let live = ba_fluid_gpu.min_u32(particle_count, capacity)
+    let data_in_vec4 = data_in_vec4_len(particles_buf)?
+    let grid_dims = [s.voxels[0], s.voxels[1], s.voxels[2], live]
+
+    let clear_sig = ctx.ensure_kernel("sparse_bricks", "clear_bricks")?
+    let clear_groups = ba_fluid_gpu.dispatch_1d(s.total_bricks.to_u64(), WORKGROUP_SIZE)?
+    let clear_params = sparse_param_words(s, grid_dims, LIQUID_STRIDE_VEC4, 0u32, 0u32)?
+    batch.dispatch(
+        mut ctx,
+        clear_sig,
+        clear_groups,
+        [
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_BRICK_FLAGS, s.brick_flags),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_PAGE_TABLE, s.page_table),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_COUNTERS, s.counters),
+        ],
+        move clear_params,
+    )?
+
+    if live > 0u32 {
+        let mark_sig = ctx.ensure_kernel("sparse_bricks", "mark_liquid_bricks")?
+        let mark_groups = ba_fluid_gpu.dispatch_1d(live.to_u64(), WORKGROUP_SIZE)?
+        let mark_params = sparse_param_words(s, grid_dims, LIQUID_STRIDE_VEC4, 0u32, data_in_vec4)?
+        batch.dispatch(
+            mut ctx,
+            mark_sig,
+            mark_groups,
+            [
+                ba_fluid_gpu.bind_ro_u(ba_fluid_gpu.k.sparse_bricks.SLOT_DATA_IN, particles_buf),
+                ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_BRICK_FLAGS, s.brick_flags),
+            ],
+            move mark_params,
+        )?
+    }
+
+    let compact_sig = ctx.ensure_kernel("sparse_bricks", "compact_bricks")?
+    let compact_groups = ba_fluid_gpu.dispatch_1d(s.total_bricks.to_u64(), WORKGROUP_SIZE)?
+    let compact_params = sparse_param_words(s, grid_dims, LIQUID_STRIDE_VEC4, 0u32, 0u32)?
+    batch.dispatch(
+        mut ctx,
+        compact_sig,
+        compact_groups,
+        [
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_BRICK_FLAGS, s.brick_flags),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_PAGE_TABLE, s.page_table),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_ACTIVE_BRICKS, s.active_bricks),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_COUNTERS, s.counters),
+        ],
+        move compact_params,
+    )?
+
+    let args_sig = ctx.ensure_kernel("sparse_bricks", "write_dispatch_args")?
+    let args_params = sparse_param_words(s, grid_dims, LIQUID_STRIDE_VEC4, 0u32, 0u32)?
+    batch.dispatch(
+        mut ctx,
+        args_sig,
+        (1u32, 1u32, 1u32),
+        [
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_COUNTERS, s.counters),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_DISPATCH_ARGS, s.dispatch_args),
+        ],
+        move args_params,
+    )?
+}
+
+/// Records clear -> mark -> compact -> write_dispatch_args for the gas scalar buffer.
+///
+/// scalars_buf holds one vec4<f32> (density, temperature_k, fuel, flame) per cell.
+/// threshold is the density/fuel/flame cutoff; a non-finite or non-positive value falls
+/// back to the shader's 0.01 default instead of poisoning the comparison.
+pub fn SparseBrickGrid.encode_update_gas(
+    s: SparseBrickGrid,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    scalars_buf: ba_fluid_gpu.GpuBuf,
+    threshold: f32,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let cells = std.u64.saturating_mul(
+        std.u64.saturating_mul(s.voxels[0].to_u64(), s.voxels[1].to_u64()),
+        s.voxels[2].to_u64(),
+    )
+    let available = scalars_buf.bytes / SCALAR_BYTES
+    let live_u64 = ba_fluid_gpu.min_u64(
+        ba_fluid_gpu.min_u64(cells, available),
+        u32.MAX.to_u64(),
+    )
+    let live = live_u64.to_u32()
+    let threshold_bits = if std.f32.is_finite(threshold) && threshold > 0.0f32 {
+        std.f32.to_bits(threshold)
+    } else {
+        0u32
+    }
+    let data_in_vec4 = data_in_vec4_len(scalars_buf)?
+    let grid_dims = [s.voxels[0], s.voxels[1], s.voxels[2], live]
+
+    let clear_sig = ctx.ensure_kernel("sparse_bricks", "clear_bricks")?
+    let clear_groups = ba_fluid_gpu.dispatch_1d(s.total_bricks.to_u64(), WORKGROUP_SIZE)?
+    let clear_params = sparse_param_words(s, grid_dims, GAS_STRIDE_VEC4, threshold_bits, 0u32)?
+    batch.dispatch(
+        mut ctx,
+        clear_sig,
+        clear_groups,
+        [
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_BRICK_FLAGS, s.brick_flags),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_PAGE_TABLE, s.page_table),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_COUNTERS, s.counters),
+        ],
+        move clear_params,
+    )?
+
+    if live > 0u32 {
+        let mark_sig = ctx.ensure_kernel("sparse_bricks", "mark_gas_bricks")?
+        let mark_groups = ba_fluid_gpu.dispatch_1d(live.to_u64(), WORKGROUP_SIZE)?
+        let mark_params = sparse_param_words(s, grid_dims, GAS_STRIDE_VEC4, threshold_bits, data_in_vec4)?
+        batch.dispatch(
+            mut ctx,
+            mark_sig,
+            mark_groups,
+            [
+                ba_fluid_gpu.bind_ro_u(ba_fluid_gpu.k.sparse_bricks.SLOT_DATA_IN, scalars_buf),
+                ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_BRICK_FLAGS, s.brick_flags),
+            ],
+            move mark_params,
+        )?
+    }
+
+    let compact_sig = ctx.ensure_kernel("sparse_bricks", "compact_bricks")?
+    let compact_groups = ba_fluid_gpu.dispatch_1d(s.total_bricks.to_u64(), WORKGROUP_SIZE)?
+    let compact_params = sparse_param_words(s, grid_dims, GAS_STRIDE_VEC4, threshold_bits, 0u32)?
+    batch.dispatch(
+        mut ctx,
+        compact_sig,
+        compact_groups,
+        [
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_BRICK_FLAGS, s.brick_flags),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_PAGE_TABLE, s.page_table),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_ACTIVE_BRICKS, s.active_bricks),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_COUNTERS, s.counters),
+        ],
+        move compact_params,
+    )?
+
+    let args_sig = ctx.ensure_kernel("sparse_bricks", "write_dispatch_args")?
+    let args_params = sparse_param_words(s, grid_dims, GAS_STRIDE_VEC4, threshold_bits, 0u32)?
+    batch.dispatch(
+        mut ctx,
+        args_sig,
+        (1u32, 1u32, 1u32),
+        [
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_COUNTERS, s.counters),
+            ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.sparse_bricks.SLOT_DISPATCH_ARGS, s.dispatch_args),
+        ],
+        move args_params,
+    )?
+}
+
+/// Reads back the compacted brick coordinates of the most recently encoded update.
+///
+/// Flush the caller's CmdBatch before calling this. The count comes from
+/// dispatch_args[3], which write_dispatch_args publishes inside the command stream,
+/// so the result always matches the submitted pass. Blocks until the readback completes;
+/// intended for diagnostics, meshing hand-off and tests, not for the hot path.
+pub fn SparseBrickGrid.read_active_bricks(s: SparseBrickGrid, ctx: ba_fluid_gpu.GpuContext) -> Vec<[u32; 3]> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let args = ctx.read_range(s.dispatch_args, 0u64, DISPATCH_ARGS_BYTES)?
+    if args.len() < 4u64 {
+        fail ba_fluid_gpu.err_gpu("sparse brick readback: expected 4 dispatch words, got ${args.len()}")
+    }
+    let count = ba_fluid_gpu.min_u32(args[3u64], s.max_active_bricks)
+    if count == 0u32 {
+        return []
+    }
+    let keys = ctx.read_range(s.active_bricks, 0u64, count.to_u64() * 4u64)?
+    if keys.len() < count.to_u64() {
+        fail ba_fluid_gpu.err_gpu("sparse brick readback: expected $count brick keys, got ${keys.len()}")
+    }
+    let out = Vec.with_capacity<[u32; 3]>(count.to_u64())
+    let i = 0u64
+    while i < count.to_u64() {
+        out.push(unpack_brick_coord(keys[i]))
+        i += 1u64
+    }
+    move out
+}
+
+/// The indirect dispatch arguments (x, y, 1, brick_count) of the latest update.
+///
+/// As write_dispatch_args specifies, the launch is split over X and Y so neither axis
+/// exceeds the 65535-workgroup per-dimension limit, with one workgroup per active brick
+/// (and both axes clamped to at least one). The arguments read (1, 1, 1, 0) before the
+/// first update.
+pub fn SparseBrickGrid.dispatch_args_buf(s: SparseBrickGrid) -> ba_fluid_gpu.GpuBuf {
+    s.dispatch_args.clone()
+}
+
+/// Capacity of active_bricks[] in bricks.
+pub fn SparseBrickGrid.max_active_bricks(s: SparseBrickGrid) -> u32 {
+    s.max_active_bricks
+}
+
+/// Total page-table entries (bricks_x * bricks_y * bricks_z).
+pub fn SparseBrickGrid.total_bricks(s: SparseBrickGrid) -> u32 {
+    s.total_bricks
+}
+
+/// Bricks per axis.
+pub fn SparseBrickGrid.brick_dims(s: SparseBrickGrid) -> [u32; 3] {
+    s.brick_dims
+}
+
+/// Voxels per axis [nx, ny, nz].
+pub fn SparseBrickGrid.voxels(s: SparseBrickGrid) -> [u32; 3] {
+    s.voxels
+}
+
+/// The u32 page table (0, or slot + 1): input for brick consumers.
+pub fn SparseBrickGrid.page_table_buf(s: SparseBrickGrid) -> ba_fluid_gpu.GpuBuf {
+    s.page_table.clone()
+}
+
+/// The atomic<u32> brick flags of the latest update.
+pub fn SparseBrickGrid.brick_flags_buf(s: SparseBrickGrid) -> ba_fluid_gpu.GpuBuf {
+    s.brick_flags.clone()
+}
+
+/// The compacted brick key pool (active_bricks).
+pub fn SparseBrickGrid.active_bricks_buf(s: SparseBrickGrid) -> ba_fluid_gpu.GpuBuf {
+    s.active_bricks.clone()
+}
+
+/// The shared GpuCounters buffer the grid reads and writes.
+pub fn SparseBrickGrid.counters_buf(s: SparseBrickGrid) -> ba_fluid_gpu.GpuBuf {
+    s.counters.clone()
+}
+
+/// Zero-copy VRAM output handles and layout of this grid.
+pub fn SparseBrickGrid.vram_outputs(s: SparseBrickGrid) -> SparseBrickGridVramOutputs {
+    SparseBrickGridVramOutputs {
+        page_table: s.page_table.clone(),
+        active_bricks: s.active_bricks.clone(),
+        dispatch_args: s.dispatch_args.clone(),
+        brick_flags: s.brick_flags.clone(),
+        counters: s.counters.clone(),
+        max_active_bricks: s.max_active_bricks,
+        total_bricks: s.total_bricks,
+        brick_dims: s.brick_dims,
+        voxels: s.voxels,
+    }
+}

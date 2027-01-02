@@ -1,0 +1,915 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Pure-binary BKU1 (baku.bin-rpc/1) helpers for the bku1-program-run eval task
+// and oracle. Zero JSON on the wire.
+
+pub const OP_SESSION_INFO_REQ: u8 = 0x0fu8
+pub const OP_SESSION_INFO_RESP: u8 = 0x8fu8
+pub const OP_PROGRAM_RUN_REQ: u8 = 0x1bu8
+pub const OP_PROGRAM_RUN_RESP: u8 = 0x9bu8
+priv const BK_OP_HEARTBEAT: u8 = 0x81u8
+priv const BK_OP_ERROR: u8 = 0x80u8
+priv const BK_MAX_FRAME_BYTES: u64 = 138412032u64
+
+priv fn bk_invalid() -> BenchError {
+    berr("invalid baku.bin-rpc/1 frame")
+}
+
+priv fn bk_hex2(b: u8) -> str {
+    let digits = b"0123456789abcdef"
+    let out = Vec.with_capacity<u8>(2u64)
+    out.push_byte(digits[((b >> 4u8) & 15u8).to_u64()])
+    out.push_byte(digits[(b & 15u8).to_u64()])
+    std.Vec.into_str_lossy(out)
+}
+
+priv fn bk_bytes_debug(data: [u8]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < data.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("${data[i]}")
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn bk_read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn bk_read_u64_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1u64].to_u64() << 8u64)
+        | (data[off + 2u64].to_u64() << 16u64)
+        | (data[off + 3u64].to_u64() << 24u64)
+        | (data[off + 4u64].to_u64() << 32u64)
+        | (data[off + 5u64].to_u64() << 40u64)
+        | (data[off + 6u64].to_u64() << 48u64)
+        | (data[off + 7u64].to_u64() << 56u64)
+}
+
+priv struct BkEncoder {
+    bytes: Vec<u8>
+}
+
+priv fn bk_enc_new() -> BkEncoder {
+    BkEncoder { bytes: Vec.new<u8>() }
+}
+
+priv fn bk_enc_put_u8(mut e: BkEncoder, value: u8) {
+    e.bytes.push_byte(value)
+}
+
+priv fn bk_enc_put_bool(mut e: BkEncoder, value: bool) {
+    if value {
+        e.bytes.push_byte(1u8)
+    } else {
+        e.bytes.push_byte(0u8)
+    }
+}
+
+priv fn bk_enc_put_u32(mut e: BkEncoder, value: u32) {
+    e.bytes.push_u32_le(value)
+}
+
+priv fn bk_enc_put_str(mut e: BkEncoder, value: str) fails { BenchError } {
+    if value.len() > 4294967295u64 {
+        fail bk_invalid()
+    }
+    e.bytes.push_u32_le(value.len().to_u32())
+    e.bytes.push_str(value)
+    if e.bytes.len() > BK_MAX_FRAME_BYTES {
+        fail bk_invalid()
+    }
+}
+
+priv fn bk_enc_put_opt_str(mut e: BkEncoder, value: Option<str>) fails { BenchError } {
+    if value is .Some(text) {
+        bk_enc_put_bool(mut e, true)
+        bk_enc_put_str(mut e, text)?
+    } else {
+        bk_enc_put_bool(mut e, false)
+    }
+}
+
+priv struct BkDecoder {
+    data: Vec<u8>
+    pos: u64
+}
+
+priv fn bk_dec_left(d: BkDecoder) -> u64 {
+    d.data.len() - d.pos
+}
+
+priv fn bk_dec_get_u8(mut d: BkDecoder) -> u8 fails { BenchError } {
+    if bk_dec_left(d) < 1u64 {
+        fail berr("unexpected end of baku.bin-rpc/1 frame")
+    }
+    let b = d.data[d.pos]
+    d.pos = d.pos + 1u64
+    b
+}
+
+priv fn bk_dec_get_bool(mut d: BkDecoder) -> bool fails { BenchError } {
+    let b = bk_dec_get_u8(mut d)?
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail bk_invalid()
+    }
+}
+
+priv fn bk_dec_get_u32(mut d: BkDecoder) -> u32 fails { BenchError } {
+    if bk_dec_left(d) < 4u64 {
+        fail berr("unexpected end of baku.bin-rpc/1 frame")
+    }
+    let out = bk_read_u32_le(d.data.view_of(), d.pos)
+    d.pos = d.pos + 4u64
+    out
+}
+
+priv fn bk_dec_get_u64(mut d: BkDecoder) -> u64 fails { BenchError } {
+    if bk_dec_left(d) < 8u64 {
+        fail berr("unexpected end of baku.bin-rpc/1 frame")
+    }
+    let out = bk_read_u64_le(d.data.view_of(), d.pos)
+    d.pos = d.pos + 8u64
+    out
+}
+
+priv fn bk_dec_get_f64(mut d: BkDecoder) -> f64 fails { BenchError } {
+    let bits = bk_dec_get_u64(mut d)?
+    let value = std.f64.from_bits(bits)
+    if !std.f64.is_finite(value) {
+        fail bk_invalid()
+    }
+    value
+}
+
+priv fn bk_dec_get_str(mut d: BkDecoder) -> str fails { BenchError } {
+    let len = bk_dec_get_u32(mut d)?.to_u64()
+    if len > bk_dec_left(d) {
+        fail bk_invalid()
+    }
+    let start = d.pos
+    let end = start + len
+    let out = try {
+        std.text.from_utf8_slice(d.data[start..end])?
+    } catch {
+        std.Malformed { .. } => fail bk_invalid()
+    }
+    d.pos = end
+    out
+}
+
+priv fn bk_dec_get_opt_str(mut d: BkDecoder) -> Option<str> fails { BenchError } {
+    if bk_dec_get_bool(mut d)? {
+        .Some(bk_dec_get_str(mut d)?)
+    } else {
+        .None
+    }
+}
+
+pub struct ProgramArg {
+    pub key: str
+    pub value: str
+}
+
+pub enum Bku1Call {
+    SessionInfo {
+        session: str,
+        want_digest: bool,
+        camera: Option<str>
+    }
+    ProgramRun {
+        session: str,
+        mode: u8,
+        program: str,
+        cwd: str,
+        inputs: Vec<str>,
+        args: Vec<ProgramArg>,
+        denoise: bool,
+        include_qa: bool
+    }
+}
+
+pub enum Bku1Response {
+    Error {
+        code: str,
+        message: str,
+        fix_hint: str
+    }
+    Heartbeat {}
+    SessionInfo {
+        session_id: str,
+        pid: u32,
+        producer_generation: u64,
+        scene: str,
+        filepath: str,
+        dirty: bool,
+        sequence_digest: Option<str>
+    }
+    ProgramRun {
+        cache_hit: bool,
+        compile_ms: f64,
+        dlopen_exec_ms: f64,
+        sync_ms: f64,
+        flush_ms: f64,
+        worker_render_ms: f64,
+        worker_pid: u32,
+        artifact_hash: str
+    }
+}
+
+priv fn bk_call_op(c: Bku1Call) -> u8 {
+    match c {
+        .SessionInfo { .. } => OP_SESSION_INFO_REQ,
+        .ProgramRun { .. } => OP_PROGRAM_RUN_REQ,
+    }
+}
+
+priv fn bk_call_session(c: Bku1Call) -> str {
+    match c {
+        .SessionInfo { session, .. } => session.clone(),
+        .ProgramRun { session, .. } => session.clone(),
+    }
+}
+
+priv fn bk_has_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn bk_call_valid(c: Bku1Call) -> bool {
+    let session = bk_call_session(c)
+    if session.len() == 0u64 || bk_has_nul(session) {
+        return false
+    }
+    match c {
+        .SessionInfo { camera, .. } => {
+            match camera {
+                .Some(cam) => cam.len() > 0u64 && !bk_has_nul(cam),
+                .None => true,
+            }
+        }
+        .ProgramRun { mode, program, cwd, inputs, args, .. } => {
+            let ok_program = if mode == 1u8 {
+                program.len() > 0u64 && !bk_has_nul(program)
+            } else {
+                program.trim().len() > 0u64 && !bk_has_nul(program)
+            }
+            if !(mode <= 2u8 && ok_program && !bk_has_nul(cwd)) {
+                return false
+            }
+            for input in inputs {
+                if input.len() == 0u64 || bk_has_nul(input) {
+                    return false
+                }
+            }
+            for arg in args {
+                if arg.key.len() == 0u64 || bk_has_nul(arg.key) || bk_has_nul(arg.value) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn bk_call_encode(c: Bku1Call, mut out: BkEncoder) -> () fails { BenchError } {
+    match c {
+        .SessionInfo { session, want_digest, camera } => {
+            bk_enc_put_str(mut out, session)?
+            bk_enc_put_bool(mut out, want_digest)
+            bk_enc_put_opt_str(mut out, camera)?
+        }
+        .ProgramRun { session, mode, program, cwd, inputs, args, denoise, include_qa } => {
+            bk_enc_put_str(mut out, session)?
+            bk_enc_put_u8(mut out, mode)
+            bk_enc_put_str(mut out, program)?
+            bk_enc_put_str(mut out, cwd)?
+            if inputs.len() > 4294967295u64 {
+                fail bk_invalid()
+            }
+            bk_enc_put_u32(mut out, inputs.len().to_u32())
+            for input in inputs {
+                bk_enc_put_str(mut out, input)?
+            }
+            if args.len() > 4294967295u64 {
+                fail bk_invalid()
+            }
+            bk_enc_put_u32(mut out, args.len().to_u32())
+            for arg in args {
+                bk_enc_put_str(mut out, arg.key)?
+                bk_enc_put_str(mut out, arg.value)?
+            }
+            bk_enc_put_bool(mut out, denoise)
+            bk_enc_put_bool(mut out, include_qa)
+        }
+    }
+}
+
+pub fn Bku1Call.request(c: Bku1Call, id: u32, token: Option<str>, peer: Option<str>) -> Vec<u8> fails { BenchError } {
+    let has_token = token is .Some(_)
+    let has_peer = peer is .Some(_)
+    if !bk_call_valid(c) || (has_token && has_peer) {
+        fail bk_invalid()
+    }
+    let body = bk_enc_new()
+    if has_token {
+        if token is .Some(secret) {
+            bk_enc_put_str(mut body, secret)?
+        }
+    } else if has_peer {
+        if peer is .Some(secret) {
+            bk_enc_put_str(mut body, secret)?
+        }
+    }
+    bk_call_encode(c, mut body)?
+    if body.bytes.len() > BK_MAX_FRAME_BYTES {
+        fail bk_invalid()
+    }
+    let flags: u8 = (if has_token { 1u8 } else { 0u8 }) | (if has_peer { 2u8 } else { 0u8 })
+    let out = Vec.with_capacity<u8>(16u64 + body.bytes.len())
+    out.push_str("BKU1")
+    out.push_byte(bk_call_op(c))
+    out.push_byte(flags)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(id)
+    out.push_u32_le(body.bytes.len().to_u32())
+    out.push_bytes(body.bytes.view_of())
+    out
+}
+
+priv fn bk_decode_frame(bytes: [u8], expected_op: Option<u8>, expected_id: Option<u32>) -> Bku1Response fails { BenchError } {
+    if bytes.len() < 12u64 {
+        fail berr("response too short: ${bytes.len()} bytes")
+    }
+    if bytes[0] == 123u8 {
+        fail berr("response starts with '{' (JSON is forbidden)")
+    }
+    if expected_op is .Some(op) {
+        if bytes[0] != op {
+            fail berr("expected response opcode 0x${bk_hex2(op)}, got 0x${bk_hex2(bytes[0])}")
+        }
+    }
+    if bytes[1] != 0u8 || bytes[2] != 0u8 || bytes[3] != 0u8 {
+        fail berr("non-zero response envelope flags or reserved bytes")
+    }
+    let id = bk_read_u32_le(bytes, 4u64)
+    if expected_id is .Some(expected) {
+        if id != expected {
+            fail berr("response id ${id} does not match request id ${expected}")
+        }
+    }
+    let body_len = bk_read_u32_le(bytes, 8u64).to_u64()
+    if 12u64 + body_len != bytes.len() {
+        fail berr("response body_len ${body_len} + 12 != ${bytes.len()} bytes")
+    }
+    let body = Vec.with_capacity<u8>(body_len)
+    body.push_bytes(bytes[12u64..bytes.len()])
+    let d = BkDecoder { data: body, pos: 0u64 }
+    let op = bytes[0]
+    let response: Bku1Response = if op == BK_OP_ERROR {
+        let code = bk_dec_get_str(mut d)?
+        let message = bk_dec_get_str(mut d)?
+        let fix_hint = bk_dec_get_str(mut d)?
+        Bku1Response.Error { code: code, message: message, fix_hint: fix_hint }
+    } else if op == BK_OP_HEARTBEAT {
+        Bku1Response.Heartbeat {}
+    } else if op == OP_SESSION_INFO_RESP {
+        let session_id = bk_dec_get_str(mut d)?
+        let pid = bk_dec_get_u32(mut d)?
+        let producer_generation = bk_dec_get_u64(mut d)?
+        let scene = bk_dec_get_str(mut d)?
+        let filepath = bk_dec_get_str(mut d)?
+        let dirty = bk_dec_get_bool(mut d)?
+        let sequence_digest = bk_dec_get_opt_str(mut d)?
+        Bku1Response.SessionInfo {
+            session_id: session_id,
+            pid: pid,
+            producer_generation: producer_generation,
+            scene: scene,
+            filepath: filepath,
+            dirty: dirty,
+            sequence_digest: sequence_digest,
+        }
+    } else if op == OP_PROGRAM_RUN_RESP {
+        let cache_hit = bk_dec_get_bool(mut d)?
+        let compile_ms = bk_dec_get_f64(mut d)?
+        let dlopen_exec_ms = bk_dec_get_f64(mut d)?
+        let sync_ms = bk_dec_get_f64(mut d)?
+        let flush_ms = bk_dec_get_f64(mut d)?
+        let worker_render_ms = bk_dec_get_f64(mut d)?
+        let worker_pid = bk_dec_get_u32(mut d)?
+        let artifact_hash = bk_dec_get_str(mut d)?
+        Bku1Response.ProgramRun {
+            cache_hit: cache_hit,
+            compile_ms: compile_ms,
+            dlopen_exec_ms: dlopen_exec_ms,
+            sync_ms: sync_ms,
+            flush_ms: flush_ms,
+            worker_render_ms: worker_render_ms,
+            worker_pid: worker_pid,
+            artifact_hash: artifact_hash,
+        }
+    } else {
+        fail berr("unsupported BKU1 response opcode 0x${bk_hex2(op)}")
+    }
+    if bk_dec_left(d) != 0u64 {
+        fail berr("trailing ${bk_dec_left(d)} bytes in BKU1 response")
+    }
+    response
+}
+
+pub struct RawExchange {
+    pub req_bytes: Vec<u8>
+    pub resp_bytes: Vec<u8>
+    pub response: Bku1Response
+}
+
+pub struct LiveDaemon {
+    priv child: ChildProc
+    priv runtime_dir: str
+    priv name: str
+    priv stopped: bool
+}
+
+priv fn bk_random_token() -> str needs { BenchOs } {
+    let state = now_unix_ns()
+        ^ (os_getpid().to_u64() << 32u64)
+        ^ os_next_seq().wrapping_mul(0x9e3779b97f4a7c15u64)
+    let out = Vec.with_capacity<u8>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        state = state ^ (state << 13u64)
+        state = state ^ (state >> 7u64)
+        state = state ^ (state << 17u64)
+        let nibble = (state & 15u64).to_u8()
+        let ch: u8 = if nibble < 10u8 {
+            48u8 + nibble
+        } else {
+            97u8 + nibble - 10u8
+        }
+        out.push_byte(ch)
+        i = i + 1u64
+    }
+    std.Vec.into_str_lossy(out)
+}
+
+priv fn bk_socket_path_for(root: str, session: str) -> str {
+    let candidate = path_join(path_join(root, "sockets"), "${session}.sock")
+    let max_bytes: u64 = if std.os.windows() { 107u64 } else { 100u64 }
+    if candidate.len() <= max_bytes {
+        return candidate
+    }
+    let key = Vec.new<u8>()
+    key.push_str(root)
+    key.push_byte(0u8)
+    key.push_str(session)
+    let hash = fnv1a64(key.view_of())
+    path_join(path_join(root, "s"), "${fmt_hex_u64(hash)}.sock")
+}
+
+priv fn bk_valid_session_id(session: str) -> bool {
+    if session.len() == 0u64 || session.len() > 64u64 {
+        return false
+    }
+    if !str_is_ascii_alnum(session.byte(0u64)) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < session.len() {
+        let b = session.byte(i)
+        if !(str_is_ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn bk_line_is_ready(line: Vec<u8>) -> bool {
+    if line.len() < 5u64 {
+        return false
+    }
+    line[0u64] == 82u8 && line[1u64] == 69u8 && line[2u64] == 65u8 && line[3u64] == 68u8 && line[4u64] == 89u8
+}
+
+priv fn bk_read_pipe_timeout(child: ChildProc, mut chunk: Vec<u8>, timeout_ms: i32) -> (i64, BenchIoKind) needs { BenchOs } {
+    let slice = chunk.slice_mut(0u64, chunk.len())
+    let res: Result<i64, BenchIoKind> = try {
+        .Ok(child.read_pipe(1i32, mut slice, timeout_ms)?)
+    } catch {
+        BenchError { io_kind, .. } => .Err(io_kind)
+    }
+    match res {
+        .Ok(n) => (n, .None),
+        .Err(k) => (-1i64, k),
+    }
+}
+
+// 0 = READY, 1 = EOF without READY, 2 = timed out.
+priv fn bk_wait_ready(child: ChildProc) -> u8 needs { BenchOs } {
+    let deadline = now_mono_ns() + 30000000000u64
+    let line = Vec.new<u8>()
+    let chunk = Vec.filled(4096u64, 0u8)
+    let done = false
+    let status = 1u8
+    while !done {
+        let now = now_mono_ns()
+        if now >= deadline {
+            status = 2u8
+            done = true
+            break
+        }
+        let remain_ns = deadline - now
+        let ms = remain_ns / 1000000u64
+        let timeout_ms: i32 = if ms == 0u64 { 1i32 } else { ms.to_i32() }
+        let read_res = bk_read_pipe_timeout(child, mut chunk, timeout_ms)
+        let n = read_res.0
+        let kind = read_res.1
+        if n < 0i64 {
+            if kind == .TimedOut {
+                status = 2u8
+            } else {
+                status = 1u8
+            }
+            done = true
+        } else if n == 0i64 {
+            if bk_line_is_ready(line) {
+                status = 0u8
+            } else {
+                status = 1u8
+            }
+            done = true
+        } else {
+            let got = n.to_u64()
+            let i: u64 = 0u64
+            while i < got {
+                let b = chunk[i]
+                line.push_byte(b)
+                if b == 10u8 {
+                    if bk_line_is_ready(line) {
+                        status = 0u8
+                        done = true
+                        break
+                    }
+                    line.clear()
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    status
+}
+
+pub fn LiveDaemon.start(runtime_dir: str, daemon_bin: str, session: str) -> LiveDaemon needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    if !bk_valid_session_id(session) {
+        fail berr("invalid session id ${str_debug(session)}")
+    }
+    let sessions = path_join(runtime_dir, "sessions")
+    let sockets = path_join(runtime_dir, "sockets")
+    let logs = path_join(runtime_dir, "logs")
+    let locks = path_join(runtime_dir, "locks")
+    let cache = path_join(runtime_dir, "shader-cache")
+    let dirs = Vec.new<str>()
+    dirs.push(runtime_dir.clone())
+    dirs.push(sessions.clone())
+    dirs.push(sockets.clone())
+    dirs.push(logs.clone())
+    dirs.push(locks.clone())
+    dirs.push(cache.clone())
+    for d in dirs {
+        try {
+            fs_mkdir_all(d)?
+        } catch {
+            BenchError { message, .. } => fail berr("create ${d}: ${message}")
+        }
+    }
+    let socket_path = bk_socket_path_for(runtime_dir, session)
+    if path_parent(socket_path) is .Some(parent) {
+        try {
+            fs_mkdir_all(parent)?
+        } catch {
+            BenchError { message, .. } => fail berr("create ${parent}: ${message}")
+        }
+    }
+    if fs_exists(socket_path) {
+        fs_remove_file(socket_path)
+    }
+    let token = bk_random_token()
+    let log_file = path_join(logs, "${session}.log")
+    let spec = CmdSpec.new(daemon_bin)
+        .arg("--socket").arg(socket_path.clone())
+        .arg("--session").arg(session)
+        .arg("--idle-shutdown").arg("60")
+        .env("BAKU_TOKEN", token)
+        .env("BAKU_RUNTIME_DIR", runtime_dir)
+        .env("BAKU_SESSION", session)
+        .env("BAKU_IDLE_SHUTDOWN_SECS", "60")
+        .env("BAKU_CACHE_DIR", cache)
+        .env("BAKU_GPU", "0")
+        .env("BA_OFFLINE", "1")
+        .stdin(IO_NULL)
+        .stdout(IO_PIPE)
+        .stderr(IO_NULL)
+    let child = try {
+        os_spawn(spec)?
+    } catch {
+        BenchError { message, .. } => fail berr("spawn ${daemon_bin}: ${message}")
+    }
+    let status = bk_wait_ready(child)
+    if status != 0u8 {
+        let ch = child
+        ch.kill()
+        let _ = try {
+            ch.wait()?
+            true
+        } catch {
+            BenchError { .. } => false
+        }
+        ch.close()
+        if status == 2u8 {
+            fail berr("timed out waiting for ba-daemon session ${str_debug(session)} READY")
+        }
+        fail berr("ba-daemon session ${str_debug(session)} did not report READY")
+    }
+    let started_at = now_unix_ns().to_f64() / 1000000000.0f64
+    let doc = j_obj()
+    j_set(mut doc, "session_id", j_str(session))
+    j_set(mut doc, "socket_path", j_str(socket_path))
+    j_set(mut doc, "token", j_str(token))
+    j_set(mut doc, "started_at", j_f64(started_at))
+    j_set(mut doc, "log_file", j_str(log_file))
+    j_set(mut doc, "protocol", j_u64(0u64))
+    let payload = j_encode(doc)
+    let rec_path = path_join(sessions, "${session}.json")
+    try {
+        fs_write_text(rec_path, payload)?
+    } catch {
+        BenchError { message, .. } => {
+            let ch = child
+            ch.kill()
+            let _ = try {
+                ch.wait()?
+                true
+            } catch {
+                BenchError { .. } => false
+            }
+            ch.close()
+            fail berr("write ${rec_path}: ${message}")
+        }
+    }
+    let _ = try {
+        os_chmod(rec_path, 384u32)?
+        true
+    } catch {
+        BenchError { .. } => false
+    }
+    LiveDaemon {
+        child: child,
+        runtime_dir: runtime_dir.clone(),
+        name: session.clone(),
+        stopped: false,
+    }
+}
+
+priv fn bk_stop_inner(mut d: LiveDaemon) needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    if d.stopped {
+        return
+    }
+    d.stopped = true
+    let ch = d.child
+    ch.kill()
+    let wait_err: Option<BenchError> = try {
+        let _ = ch.wait()?
+        .None
+    } catch {
+        BenchError { message, io_kind } => .Some(BenchError { message: message, io_kind: io_kind })
+    }
+    ch.close()
+    let sessions = path_join(d.runtime_dir, "sessions")
+    fs_remove_file(path_join(sessions, "${d.name}.json"))
+    fs_remove_file(path_join(sessions, "${d.name}.lock"))
+    fs_remove_file(bk_socket_path_for(d.runtime_dir, d.name))
+    if wait_err is .Some(e) {
+        fail e
+    }
+}
+
+pub fn LiveDaemon.stop(move d: LiveDaemon) needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    bk_stop_inner(mut d)?
+}
+
+priv fn bk_observe_socket(runtime_dir: str, session: str) -> (i64, str) needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let rec_path = path_join(path_join(runtime_dir, "sessions"), "${session}.json")
+    let raw = try {
+        fs_read_text(rec_path)?
+    } catch {
+        BenchError { message, .. } => fail berr("read session record ${rec_path}: ${message}")
+    }
+    let doc = try {
+        j_parse(raw)?
+    } catch {
+        BenchError { message, .. } => fail berr("parse session record: ${message}")
+    }
+    let socket_path: str = match j_str_at(doc, "socket_path") {
+        .Some(s) => s,
+        .None => fail berr("session record missing socket_path"),
+    }
+    let token: str = match j_str_at(doc, "token") {
+        .Some(s) => s,
+        .None => fail berr("session record missing token"),
+    }
+    let fd = try {
+        os_uds_connect(socket_path)?
+    } catch {
+        BenchError { message, .. } => fail berr("connect ${socket_path}: ${message}")
+    }
+    let _ = try {
+        os_uds_set_timeouts(fd, 35000u64, 5000u64)?
+        true
+    } catch {
+        BenchError { message, .. } => {
+            os_fd_close(fd)
+            fail berr("set socket timeouts: ${message}")
+        }
+    }
+    (fd, token)
+}
+
+priv fn bk_call_raw_inner(fd: i64, token: str, id: u32, call: Bku1Call) -> RawExchange needs { BenchOs } fails { BenchError } {
+    let req_bytes = try {
+        call.request(id, .Some(token.clone()), .None)?
+    } catch {
+        BenchError { message, .. } => fail berr("encode BKU1 request: ${message}")
+    }
+    let _ = try {
+        os_fd_write_all(fd, req_bytes.view_of())?
+        true
+    } catch {
+        BenchError { message, .. } => fail berr("write BKU1 request: ${message}")
+    }
+    while true {
+        let hdr = try {
+            os_fd_read_exact(fd, 12u64)?
+        } catch {
+            BenchError { message, .. } => fail berr("read BKU1 response header: ${message}")
+        }
+        let op = hdr[0]
+        let len = bk_read_u32_le(hdr.view_of(), 8u64).to_u64()
+        let body = try {
+            os_fd_read_exact(fd, len)?
+        } catch {
+            BenchError { message, .. } => fail berr("read BKU1 response body (${len} bytes): ${message}")
+        }
+        if op == BK_OP_HEARTBEAT {
+            continue
+        }
+        let resp_bytes = Vec.with_capacity<u8>(12u64 + len)
+        resp_bytes.push_bytes(hdr.view_of())
+        resp_bytes.push_bytes(body.view_of())
+        let response = try {
+            bk_decode_frame(resp_bytes.view_of(), .None, .Some(id))?
+        } catch {
+            BenchError { message, .. } => fail berr("decode BKU1 response op=0x${bk_hex2(op)}: ${message}")
+        }
+        return RawExchange {
+            req_bytes: req_bytes,
+            resp_bytes: resp_bytes,
+            response: response,
+        }
+    }
+    fail berr("BKU1 call loop ended")
+}
+
+// Send one BKU1 call over the live session socket, skipping heartbeats, and
+// return the exact raw request bytes (with BKU1 preface), raw response
+// envelope+payload bytes, and decoded response.
+pub fn bku1_call_raw(runtime_dir: str, session: str, id: u32, call: Bku1Call) -> RawExchange needs { BenchOs, std.sys.Fs } fails { BenchError } {
+    let opened = try {
+        bk_observe_socket(runtime_dir, session)?
+    } catch {
+        BenchError { message, .. } => fail berr("connect BKU1 socket for ${str_debug(session)}: ${message}")
+    }
+    let fd = opened.0
+    let token = opened.1
+    let result = try {
+        bk_call_raw_inner(fd, token, id, call)?
+    } catch {
+        BenchError { message, io_kind } => {
+            os_fd_close(fd)
+            fail BenchError { message: message, io_kind: io_kind }
+        }
+    }
+    os_fd_close(fd)
+    result
+}
+
+pub fn session_info_call(session: str, want_digest: bool) -> Bku1Call {
+    Bku1Call.SessionInfo {
+        session: session.clone(),
+        want_digest: want_digest,
+        camera: .None,
+    }
+}
+
+pub fn program_run_path_call(session: str, script: str, cwd: str, args: Vec<(str, str)>) -> Bku1Call {
+    let out_args = Vec.with_capacity<ProgramArg>(args.len())
+    for a in args {
+        out_args.push(ProgramArg { key: a.0.clone(), value: a.1.clone() })
+    }
+    Bku1Call.ProgramRun {
+        session: session.clone(),
+        mode: 0u8,
+        program: script.clone(),
+        cwd: cwd.clone(),
+        inputs: Vec.new<str>(),
+        args: out_args,
+        denoise: false,
+        include_qa: false,
+    }
+}
+
+pub fn program_run_code_call(session: str, code: str, cwd: str) -> Bku1Call {
+    Bku1Call.ProgramRun {
+        session: session.clone(),
+        mode: 1u8,
+        program: code.clone(),
+        cwd: cwd.clone(),
+        inputs: Vec.new<str>(),
+        args: Vec.new<ProgramArg>(),
+        denoise: false,
+        include_qa: false,
+    }
+}
+
+// Validate a captured BKU1 request frame (BKU1 preface + 12-byte LE envelope + body).
+pub fn validate_request_bytes(bytes: [u8], expected_op: u8) -> () fails { BenchError } {
+    if bytes.len() < 16u64 {
+        fail berr("request too short: ${bytes.len()} bytes")
+    }
+    if bytes[0] == 123u8 {
+        fail berr("request starts with '{' (JSON is forbidden)")
+    }
+    if !(bytes[0] == 66u8 && bytes[1] == 75u8 && bytes[2] == 85u8 && bytes[3] == 49u8) {
+        fail berr("expected BKU1 preface, got ${bk_bytes_debug(bytes[0u64..4u64])}")
+    }
+    if bytes[4] != expected_op {
+        fail berr("expected opcode 0x${bk_hex2(expected_op)}, got 0x${bk_hex2(bytes[4])}")
+    }
+    if bytes[6] != 0u8 || bytes[7] != 0u8 {
+        fail berr("non-zero reserved envelope bytes")
+    }
+    let body_len = bk_read_u32_le(bytes, 12u64).to_u64()
+    if 16u64 + body_len != bytes.len() {
+        fail berr("envelope body_len ${body_len} + 16 != ${bytes.len()} bytes")
+    }
+}
+
+// Decode and validate a captured BKU1 response frame (12-byte LE envelope + body).
+pub fn decode_response_bytes(bytes: [u8], expected_op: u8) -> Bku1Response fails { BenchError } {
+    if bytes.len() < 12u64 {
+        fail berr("response too short: ${bytes.len()} bytes")
+    }
+    if bytes[0] == 123u8 {
+        fail berr("response starts with '{' (JSON is forbidden)")
+    }
+    if bytes[0] != expected_op {
+        fail berr("expected response opcode 0x${bk_hex2(expected_op)}, got 0x${bk_hex2(bytes[0])}")
+    }
+    let id = bk_read_u32_le(bytes, 4u64)
+    bk_decode_frame(bytes, .Some(expected_op), .Some(id))?
+}
+
+pub fn is_hex_64(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if !str_is_ascii_hex(s.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}

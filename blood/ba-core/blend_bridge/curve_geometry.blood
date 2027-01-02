@@ -1,0 +1,215 @@
+namespace ba_core.blend_bridge.curve_geometry
+
+// Legacy Curve deformation. Path lengths are computed in curve space;
+// only Array fit converts them by the target's uniform scale factor.
+
+priv const MOD_CURVE_INVERT_VGROUP: i64 = 1i64
+priv const H: f32 = 0.707_106_77f32
+
+pub fn track_quat(axis: u64) -> Option<math.Quat> {
+    match axis {
+        0u64 => .Some(math.Quat.from_xyzw(0.0f32, -H, 0.0f32, H)),
+        1u64 => .Some(math.Quat.from_xyzw(0.5f32, 0.5f32, 0.5f32, 0.5f32)),
+        2u64 => .Some(math.Quat.IDENTITY),
+        3u64 => .Some(math.Quat.from_xyzw(-0.5f32, 0.5f32, 0.5f32, 0.5f32)),
+        4u64 => .Some(math.Quat.from_xyzw(-0.5f32, -0.5f32, 0.5f32, 0.5f32)),
+        5u64 => .Some(math.Quat.from_xyzw(H, H, 0.0f32, 0.0f32)),
+        _ => .None,
+    }
+}
+
+pub fn deform_local(
+    axis: u64,
+    local: [f32; 3],
+    point: [f32; 3],
+    quat: [f32; 4],
+    radius: f32
+) -> Option<math.Vec3> {
+    let delta: math.Vec3 = match axis {
+        0u64 => math.Vec3.new(0.0f32, local[2u64], -local[1u64]),
+        3u64 => math.Vec3.new(0.0f32, local[2u64], -local[1u64]),
+        1u64 => math.Vec3.new(local[0u64], 0.0f32, local[2u64]),
+        2u64 => math.Vec3.new(local[0u64], local[1u64], 0.0f32),
+        4u64 => math.Vec3.new(-local[2u64], 0.0f32, local[0u64]),
+        5u64 => math.Vec3.new(-local[0u64], -local[1u64], 0.0f32),
+        _ => return .None,
+    }
+    let .Some(tq) = track_quat(axis) else {
+        return .None
+    }
+    let q_raw = math.Quat.mul(math.Quat.from_xyzw(quat[1u64], quat[2u64], quat[3u64], quat[0u64]), tq)
+    let .Some(q) = q_raw.try_normalize() else {
+        return .None
+    }
+    let moved = math.Quat.mul_vec3(q, delta.scale(radius))
+    .Some(math.Vec3.add(ba_core.v3_arr(point), moved))
+}
+
+priv fn curve_has_deform(source: ba_blend.Value) -> bool {
+    if source.ptr("dvert") != 0u64 {
+        return true
+    }
+    let l1 = source.array("vert_data.layers")
+    for i in 0u64..l1.len() {
+        if l1[i].int("type") == 2i64 && l1[i].ptr("data") != 0u64 {
+            return true
+        }
+    }
+    let l2 = source.array("vdata.layers")
+    for i in 0u64..l2.len() {
+        if l2[i].int("type") == 2i64 && l2[i].ptr("data") != 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn curve_weight(
+    weights: Vec<Vec<(u32, f32)>>,
+    group: Option<u64>,
+    use_dverts: bool,
+    invert: bool,
+    vertex: u64
+) -> f32 {
+    let .Some(gi) = group else {
+        return 1.0f32
+    }
+    if !use_dverts {
+        return 1.0f32
+    }
+    let found = 0.0f32
+    if vertex < weights.len() {
+        let list = weights[vertex]
+        for k in 0u64..list.len() {
+            if list[k].0.to_u64() == gi {
+                found = list[k].1
+                break
+            }
+        }
+    }
+    if invert { 1.0f32 - found } else { found }
+}
+
+pub fn apply(
+    file: ba_blend.Blend,
+    owner: ba_blend.Object,
+    old: u64,
+    mesh: ba_blend.Mesh
+) -> Option<ba_blend.Mesh> {
+    let .Some(m) = file.get(old) else {
+        return .None
+    }
+    if m.ty != "CurveModifierData" || (m.int("flag") & ~MOD_CURVE_INVERT_VGROUP) != 0i64 {
+        return .None
+    }
+    let target = m.ptr("object")
+    let axis_raw0 = m.int("defaxis") - 1i64
+    let axis_raw = if axis_raw0 < 0i64 { 0i64 } else if axis_raw0 > 5i64 { 5i64 } else { axis_raw0 }
+    let axis = axis_raw.to_u64()
+    let .Some(target_world) = file.object_world(target) else {
+        return .None
+    }
+    let .Some(target_inv) = ba_core.mat4_from_cols_arr(target_world).try_inverse() else {
+        return .None
+    }
+    let owner_world = ba_core.mat4_from_cols_arr(owner.matrix_world)
+    let transform = math.Mat4.mul(target_inv, owner_world)
+    let .Some(inverse) = transform.try_inverse() else {
+        return .None
+    }
+    if !math.Mat4.is_finite(inverse) || !math.Mat4.is_finite(transform) {
+        return .None
+    }
+    let .Some(path) = ba_blend.DeformPath.read(file, target) else {
+        return .None
+    }
+    let output = mesh.clone()
+    output.normals.clear()
+    output.custom_normals = .None
+    let index = axis % 3u64
+    let group_name = m.string("name")
+    let group: Option<u64> = .None
+    if !group_name.is_empty() {
+        for gi in 0u64..mesh.vertex_groups.len() {
+            if mesh.vertex_groups[gi] == group_name {
+                group = .Some(gi)
+                break
+            }
+        }
+    }
+    let has_deform = false
+    if file.get(mesh.old) is .Some(source) {
+        has_deform = curve_has_deform(source)
+    }
+    let use_dverts = group is .Some(_) && has_deform
+    if use_dverts && mesh.weights.len() != mesh.positions.len() {
+        return .None
+    }
+    let invert = (m.int("flag") & MOD_CURVE_INVERT_VGROUP) != 0i64
+    let low = std.f32.INFINITY
+    let high = std.f32.NEG_INFINITY
+    if !path.bounds_off {
+        for i in 0u64..output.positions.len() {
+            if curve_weight(mesh.weights, group, use_dverts, invert, i) <= 0.0f32 {
+                continue
+            }
+            let q = transform.transform_point3(ba_core.v3_arr(output.positions[i]))
+            output.positions[i] = [q.x, q.y, q.z]
+            low = std.f32.min(low, output.positions[i][index])
+            high = std.f32.max(high, output.positions[i][index])
+        }
+    }
+    let reverse = axis > 2u64
+    let start = if path.bounds_off {
+        0.0f32
+    } else if reverse {
+        high
+    } else {
+        low
+    }
+    let length = if !path.stretch {
+        path.length()
+    } else if path.bounds_off {
+        1.0f32
+    } else {
+        high - low
+    }
+    for i in 0u64..output.positions.len() {
+        let weight = curve_weight(mesh.weights, group, use_dverts, invert, i)
+        if weight <= 0.0f32 {
+            continue
+        }
+        let local = if path.bounds_off {
+            let q = transform.transform_point3(ba_core.v3_arr(output.positions[i]))
+            [q.x, q.y, q.z]
+        } else {
+            output.positions[i]
+        }
+        let distance = if reverse {
+            start - local[index]
+        } else {
+            local[index] - start
+        }
+        let t = if length > std.f32.EPSILON {
+            distance / length
+        } else {
+            0.0f32
+        }
+        let .Some(sample) = path.sample(t) else {
+            return .None
+        }
+        let point = sample.0
+        let quat = sample.1
+        let radius = sample.2
+        let .Some(deformed) = deform_local(axis, local, point, quat, radius) else {
+            return .None
+        }
+        let blended = math.Vec3.lerp(ba_core.v3_arr(local), deformed, weight)
+        let out = inverse.transform_point3(blended)
+        if !math.Vec3.is_finite(out) {
+            return .None
+        }
+        output.positions[i] = [out.x, out.y, out.z]
+    }
+    .Some(output)
+}

@@ -1,0 +1,1879 @@
+// Backward compile the two sides of joins and retimes. Resolve only the
+// consumed set of source times, once per take. Segment identity never includes
+// the record offset, review metadata, file hint or current edit revision.
+namespace ba_edit
+
+pub struct Segment {
+    pub at: [u32; 2]
+    pub recipe: str
+    pub payload: str
+    pub encoded: bool
+}
+
+pub fn Segment.to_json(s: Segment) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push(("at", ba_edit.j_u32_pair(s.at)))
+    pairs.push(("recipe", ba_edit.j_str(s.recipe)))
+    pairs.push(("payload", ba_edit.j_str(s.payload)))
+    pairs.push(("encoded", ba_edit.j_bool(s.encoded)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Segment.from_json(v: std.json.Value) -> Segment fails { Error } {
+    let at: [u32; 2] = ba_edit.j_as_u32_pair(ba_edit.j_req(v, "at")?)?
+    let recipe: str = ba_edit.j_req_str(v, "recipe")?
+    let payload: str = ba_edit.j_req_str(v, "payload")?
+    let encoded: bool = ba_edit.j_req_bool(v, "encoded")?
+    Segment { at: at, recipe: recipe, payload: payload, encoded: encoded }
+}
+
+pub fn Profile.video(p: Profile, t: Timeline) -> ba_edit.codec.Video {
+    let w: u32 = t.canvas[0]
+    let h: u32 = t.canvas[1]
+    let minwh: u32 = if w < h { w } else { h }
+    let size: [u32; 2] = if (p is .Phone) && minwh > 720u32 {
+        let sw: u32 = (w.to_u64() * 720u64 / minwh.to_u64()).to_u32()
+        let sh: u32 = (h.to_u64() * 720u64 / minwh.to_u64()).to_u32()
+        [(sw / 2u32) * 2u32, (sh / 2u32) * 2u32]
+    } else {
+        [w, h]
+    }
+    let hdr: bool = p is .Hdr10
+    let crf: u8 = match p {
+        .Sdr => 16u8,
+        .Hdr10 => 18u8,
+        .Phone => 22u8,
+        .Web => 25u8,
+    }
+    ba_edit.codec.Video { rate: t.rate, size: size, hdr: hdr, crf: crf }
+}
+
+priv enum pic_Decoded {
+    Exr { width: u32, height: u32, pixels: Vec<f32> },
+    Bit16 { width: u32, height: u32, rgba16: Vec<u16>, rgba8: Vec<u8> },
+    Bit8 { width: u32, height: u32, rgba8: Vec<u8> },
+}
+
+priv enum pic_Cell {
+    Image(ba_edit.Blob),
+    Raster(ba_edit.Blob, bool),
+    Solid([u8; 3]),
+    Card { title: str, ink: [u8; 3], background: [u8; 3], closed: Option<bool> },
+    Plate(ba_edit.frames.Receipt),
+}
+
+priv struct pic_Prepared {
+    priv comp: ba_edit.compositor.Compositor,
+    priv a: Vec<f32>,
+    priv b: Vec<f32>,
+    priv blend: ba_edit.compositor.Blend,
+    priv layers: Vec<ba_edit.compositor.Layer>,
+}
+
+priv struct pic_Job {
+    priv s: Span,
+    priv recipe: str,
+    priv pixels: Vec<str>,
+}
+
+priv struct pic_CachedVideo {
+    priv value: ba_edit.codec.Packets,
+    priv digest: str,
+    priv hit: bool,
+}
+
+pub struct Cut {
+    priv project: Project,
+    priv timeline: Timeline,
+    priv linear: bool,
+    priv overlays: Stack,
+    priv rasters: std.BTreeMap<str, Vec<ba_edit.Blob>>,
+    priv holds: Vec<(str, Vec<f32>)>,
+    priv spans: Vec<Span>,
+    priv plates: std.BTreeMap<str, std.BTreeMap<i32, ba_edit.frames.Receipt>>,
+    priv images: std.BTreeMap<str, ba_edit.Blob>,
+    pub sources: Map<str, ba_edit.frames.Report>,
+    pub store_pin: ba_edit.OsLock,
+}
+
+// ---- JSON key and serialization helpers ----
+
+priv fn pic_effect_name(e: Effect) -> str {
+    match e {
+        .Dissolve => "dissolve",
+        .Wipe => "wipe",
+        .Dip => "dip",
+        .Over => "over",
+    }
+}
+
+priv fn pic_transition_json(t: Transition) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    pairs.push(("kind", ba_edit.j_str(pic_effect_name(t.kind))))
+    pairs.push(("left", ba_edit.j_u32(t.left)))
+    pairs.push(("right", ba_edit.j_u32(t.right)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn pic_str_items(xs: [str]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(ba_edit.j_str(xs[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn pic_rgb_items(rgb: [u8; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(ba_edit.j_u32(rgb[0].to_u32()))
+    items.push(ba_edit.j_u32(rgb[1].to_u32()))
+    items.push(ba_edit.j_u32(rgb[2].to_u32()))
+    ba_edit.j_arr(move items)
+}
+
+priv fn pic_opt_bool_json(v: Option<bool>) -> std.json.Value {
+    match v {
+        .Some(b) => ba_edit.j_bool(b),
+        .None => ba_edit.j_null(),
+    }
+}
+
+priv fn pic_receipt_json(r: ba_edit.frames.Receipt) -> std.json.Value {
+    ba_edit.frames.Receipt.to_json_f32(r)
+}
+
+priv fn pic_plates_json(plates: std.BTreeMap<str, std.BTreeMap<i32, ba_edit.frames.Receipt>>) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(plates.len())
+    let outer = plates.entries_cloned()
+    let oi: u64 = 0u64
+    while oi < outer.len() {
+        let shot = outer[oi].0.clone()
+        let inner = outer[oi].1.clone()
+        let ipairs = Vec.with_capacity<(str, std.json.Value)>(inner.len())
+        let entries = inner.entries_cloned()
+        let ii: u64 = 0u64
+        while ii < entries.len() {
+            let key = std.text.show(entries[ii].0)
+            ipairs.push((key, pic_receipt_json(entries[ii].1.clone())))
+            ii += 1u64
+        }
+        pairs.push((shot, ba_edit.j_obj(move ipairs)))
+        oi += 1u64
+    }
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn pic_cell_digest(cell: pic_Cell) -> str {
+    match cell {
+        .Image(blob) => ba_edit.j_key("image:v1", ba_edit.j_str(blob.blake3)),
+        .Raster(blob, _) => ba_edit.j_key("raster:v1", ba_edit.j_str(blob.blake3)),
+        .Solid(rgb) => ba_edit.j_key("solid:v1", pic_rgb_items(rgb)),
+        .Card { title, ink, background, closed } => {
+            let items = Vec.with_capacity<std.json.Value>(4u64)
+            items.push(ba_edit.j_str(title))
+            items.push(pic_rgb_items(ink))
+            items.push(pic_rgb_items(background))
+            items.push(pic_opt_bool_json(closed))
+            ba_edit.j_key("font8x8:v1", ba_edit.j_arr(move items))
+        },
+        .Plate(r) => r.pixels.clone(),
+    }
+}
+
+// ---- Blob and image decoding ----
+
+priv fn pic_check_blob_result(p: Project, blob: ba_edit.Blob) -> Result<(), Error> needs { std.sys.Fs, EditOs } {
+    let r: Result<str, Error> = try p.check_blob(blob)
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn pic_verify_image(p: Project, blob: ba_edit.Blob) -> bool needs { std.sys.Fs, EditOs } fails { Error } {
+    let path: str = path_join(p.root, blob.path.clone())
+    let data: Vec<u8> = p.read_local(path, blob.bytes)?
+    if data.len() != blob.bytes {
+        fail err("blob size mismatch")
+    }
+    let exr: bool = data.len() >= 4u64
+        && data[0u64] == 0x76u8
+        && data[1u64] == 0x2fu8
+        && data[2u64] == 0x31u8
+        && data[3u64] == 0x01u8
+    let b3: str = blake3_hex(data.view_of())
+    let sha: str = sha256_hex(data.view_of())
+    if !(b3 == blob.blake3 && sha == blob.sha256) {
+        fail err("blob content mismatch")
+    }
+    exr
+}
+
+priv fn pic_picture_bytes(p: Project, blob: ba_edit.Blob) -> Vec<u8> needs { std.sys.Fs, EditOs } fails { Error } {
+    let data: Vec<u8> = p.read_scoped(blob.path.clone(), blob.bytes)?
+    if !(data.len() == blob.bytes && blake3_hex(data.view_of()) == blob.blake3) {
+        fail err("changed pinned picture")
+    }
+    data
+}
+
+priv fn pic_plate_bytes(p: Project, r: ba_edit.frames.Receipt) -> Vec<u8> needs { std.sys.Fs, EditOs } fails { Error } {
+    let path: str = p.store.blob(r.clone())?
+    let data: Vec<u8> = if path_is_under(path.clone(), p.root.clone()) {
+        p.read_local(path.clone(), r.bytes)?
+    } else {
+        std.sys.Fs.read(path.clone()) catch {
+            e => fail io_err(e)
+        }
+    }
+    if !(data.len() == r.bytes && sha256_hex(data.view_of()) == r.blob) {
+        fail err("source frame changed during encode")
+    }
+    data
+}
+
+priv fn pic_decoded_size(d: pic_Decoded) -> [u32; 2] {
+    match d {
+        .Exr { width, height, .. } => [width, height],
+        .Bit16 { width, height, .. } => [width, height],
+        .Bit8 { width, height, .. } => [width, height],
+    }
+}
+
+priv fn pic_decode_still(data: [u8], size: [u32; 2]) -> pic_Decoded fails { Error } {
+    let fmt: ba_imaging.ImageFormatKind = ba_imaging.guess_image_format(data)
+    if fmt is .Exr {
+        let dims: [u32; 2] = ba_imaging.exr_io.exr_dimensions_from_bytes(data, .None) catch {
+            e => fail img_err(e)
+        }
+        if dims[0] > size[0] || dims[1] > size[1] {
+            fail err("EXR raster ${dims[0]}x${dims[1]} exceeds limit ${size[0]}x${size[1]}")
+        }
+        let decoded: ba_imaging.exr_io.DecodedExrRgba = ba_imaging.exr_io.read_exr_rgba_from_bytes(data, .None) catch {
+            e => fail img_err(e)
+        }
+        let pixels = Vec.with_capacity<f32>(decoded.pixels.len() * 4u64)
+        let i: u64 = 0u64
+        while i < decoded.pixels.len() {
+            let p = decoded.pixels[i]
+            pixels.push(p[0])
+            pixels.push(p[1])
+            pixels.push(p[2])
+            pixels.push(p[3])
+            i += 1u64
+        }
+        return pic_Decoded.Exr { width: decoded.width, height: decoded.height, pixels: move pixels }
+    }
+    let dims: (u32, u32) = ba_imaging.image_dimensions_from_bytes(data) catch {
+        e => fail img_err(e)
+    }
+    if dims.0 > size[0] || dims.1 > size[1] {
+        fail err("image ${dims.0}x${dims.1} exceeds limit ${size[0]}x${size[1]}")
+    }
+    let decoded: ba_imaging.DecodedImage = ba_imaging.decode_image(data) catch {
+        e => fail img_err(e)
+    }
+    let width: u32 = decoded.width
+    let height: u32 = decoded.height
+    let rgba8: Vec<u8> = decoded.rgba8.clone()
+    let rgba16_opt: Option<Vec<u16>> = decoded.rgba16.clone()
+    match rgba16_opt {
+        .Some(r16) => pic_Decoded.Bit16 {
+            width: width,
+            height: height,
+            rgba16: r16,
+            rgba8: rgba8,
+        },
+        .None => pic_Decoded.Bit8 { width: width, height: height, rgba8: rgba8 },
+    }
+}
+
+priv fn pic_decode_png_unbounded(data: [u8]) -> pic_Decoded fails { Error } {
+    let fmt: ba_imaging.ImageFormatKind = ba_imaging.guess_image_format(data)
+    if !(fmt is .Png) {
+        fail err("unsupported image format; expected PNG")
+    }
+    let decoded: ba_imaging.DecodedImage = ba_imaging.decode_image(data) catch {
+        e => fail img_err(e)
+    }
+    let width: u32 = decoded.width
+    let height: u32 = decoded.height
+    let rgba8: Vec<u8> = decoded.rgba8.clone()
+    let rgba16_opt: Option<Vec<u16>> = decoded.rgba16.clone()
+    match rgba16_opt {
+        .Some(r16) => pic_Decoded.Bit16 {
+            width: width,
+            height: height,
+            rgba16: r16,
+            rgba8: rgba8,
+        },
+        .None => pic_Decoded.Bit8 { width: width, height: height, rgba8: rgba8 },
+    }
+}
+
+priv fn pic_f32_to_u8(v: f32) -> u8 {
+    let clamped: f32 = if !(v < 1.0f32) {
+        1.0f32
+    } else if v > 0.0f32 {
+        v
+    } else {
+        0.0f32
+    }
+    std.f32.round(clamped * 255.0f32).to_u8()
+}
+
+priv fn pic_decoded_rgba8(move d: pic_Decoded) -> Vec<u8> {
+    match d {
+        .Exr { width, height, pixels } => {
+            let count: u64 = width.to_u64() * height.to_u64()
+            let out = Vec.with_capacity<u8>(count * 4u64)
+            let i: u64 = 0u64
+            while i < count {
+                let base: u64 = i * 4u64
+                out.push(pic_f32_to_u8(pixels[base]))
+                out.push(pic_f32_to_u8(pixels[base + 1u64]))
+                out.push(pic_f32_to_u8(pixels[base + 2u64]))
+                out.push(pic_f32_to_u8(pixels[base + 3u64]))
+                i += 1u64
+            }
+            out
+        },
+        .Bit16 { rgba8, .. } => rgba8,
+        .Bit8 { rgba8, .. } => rgba8,
+    }
+}
+
+priv fn pic_linear_pixels(move d: pic_Decoded) -> Vec<f32> fails { Error } {
+    match d {
+        .Exr { width, height, pixels } => {
+            let count: u64 = width.to_u64() * height.to_u64()
+            let i: u64 = 0u64
+            while i < count {
+                let base: u64 = i * 4u64
+                let finite: bool = std.f32.is_finite(pixels[base])
+                    && std.f32.is_finite(pixels[base + 1u64])
+                    && std.f32.is_finite(pixels[base + 2u64])
+                    && std.f32.is_finite(pixels[base + 3u64])
+                let a: f32 = pixels[base + 3u64]
+                if !(finite && a >= 0.0f32 && a <= 1.0f32) {
+                    fail err("invalid EXR pixel")
+                }
+                i += 1u64
+            }
+            pixels
+        },
+        .Bit16 { width, height, rgba16, .. } => {
+            let count: u64 = width.to_u64() * height.to_u64()
+            let out = Vec.with_capacity<f32>(count * 4u64)
+            let i: u64 = 0u64
+            while i < count {
+                let base: u64 = i * 4u64
+                let r: f32 = std.f32.clamp(rgba16[base].to_f32() / 65535.0f32, 0.0f32, 1.0f32)
+                let g: f32 = std.f32.clamp(rgba16[base + 1u64].to_f32() / 65535.0f32, 0.0f32, 1.0f32)
+                let b: f32 = std.f32.clamp(rgba16[base + 2u64].to_f32() / 65535.0f32, 0.0f32, 1.0f32)
+                let a: f32 = std.f32.clamp(rgba16[base + 3u64].to_f32() / 65535.0f32, 0.0f32, 1.0f32)
+                let er: f32 = if r <= 0.04045f32 { r / 12.92f32 } else { std.f32.pow((r + 0.055f32) / 1.055f32, 2.4f32) }
+                let eg: f32 = if g <= 0.04045f32 { g / 12.92f32 } else { std.f32.pow((g + 0.055f32) / 1.055f32, 2.4f32) }
+                let eb: f32 = if b <= 0.04045f32 { b / 12.92f32 } else { std.f32.pow((b + 0.055f32) / 1.055f32, 2.4f32) }
+                out.push(a * er)
+                out.push(a * eg)
+                out.push(a * eb)
+                out.push(a)
+                i += 1u64
+            }
+            out
+        },
+        .Bit8 { width, height, rgba8 } => {
+            let (dec, _enc) = ba_edit.paint.tables()
+            let count: u64 = width.to_u64() * height.to_u64()
+            let out = Vec.with_capacity<f32>(count * 4u64)
+            let i: u64 = 0u64
+            while i < count {
+                let base: u64 = i * 4u64
+                let a: f32 = rgba8[base + 3u64].to_f32() / 255.0f32
+                out.push(dec[rgba8[base].to_u64()] * a)
+                out.push(dec[rgba8[base + 1u64].to_u64()] * a)
+                out.push(dec[rgba8[base + 2u64].to_u64()] * a)
+                out.push(a)
+                i += 1u64
+            }
+            out
+        },
+    }
+}
+
+priv fn pic_linear_rgb8(img: ba_imaging.RgbImage) -> Vec<f32> {
+    let (dec, _enc) = ba_edit.paint.tables()
+    let count: u64 = img.width.to_u64() * img.height.to_u64()
+    let out = Vec.with_capacity<f32>(count * 4u64)
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * 3u64
+        out.push(dec[img.data[base].to_u64()])
+        out.push(dec[img.data[base + 1u64].to_u64()])
+        out.push(dec[img.data[base + 2u64].to_u64()])
+        out.push(1.0f32)
+        i += 1u64
+    }
+    out
+}
+
+pub fn raster_size(data: [u8]) -> [u32; 2] fails { Error } {
+    let fmt: ba_imaging.ImageFormatKind = ba_imaging.guess_image_format(data)
+    let ok: bool = (fmt is .Png) || (fmt is .Jpeg) || (fmt is .Webp) || (fmt is .Exr)
+    if !ok {
+        fail err("expected PNG, JPEG, WebP or EXR")
+    }
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    if fmt is .Exr {
+        let dims: [u32; 2] = ba_imaging.exr_io.exr_dimensions_from_bytes(data, .None) catch {
+            e => fail img_err(e)
+        }
+        w = dims[0]
+        h = dims[1]
+    } else {
+        let dims: (u32, u32) = ba_imaging.image_dimensions_from_bytes(data) catch {
+            e => fail img_err(e)
+        }
+        w = dims.0
+        h = dims.1
+    }
+    if !(w >= 1u32 && h >= 1u32) {
+        fail err("raster dimensions must be positive")
+    }
+    [w, h]
+}
+
+priv fn pic_sample_bilinear(pix: [f32], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] fails { Error } {
+    if !(u >= 0.0f32 && u <= 1.0f32) || !(v >= 0.0f32 && v <= 1.0f32) {
+        fail err("invalid raster sample")
+    }
+    if w == 0u32 || h == 0u32 {
+        fail err("invalid raster sample")
+    }
+    let ui_raw: f32 = w.to_f32() * u - 0.5f32
+    let vi_raw: f32 = h.to_f32() * v - 0.5f32
+    let max_x: f32 = (w - 1u32).to_f32()
+    let max_y: f32 = (h - 1u32).to_f32()
+    let x: f32 = if ui_raw < 0.0f32 { 0.0f32 } else if ui_raw > max_x { max_x } else { ui_raw }
+    let y: f32 = if vi_raw < 0.0f32 { 0.0f32 } else if vi_raw > max_y { max_y } else { vi_raw }
+    let uf: u64 = std.f32.floor(x).to_u64()
+    let vf: u64 = std.f32.floor(y).to_u64()
+    let w64: u64 = w.to_u64()
+    let h64: u64 = h.to_u64()
+    let uc: u64 = if uf + 1u64 < w64 { uf + 1u64 } else { w64 - 1u64 }
+    let vc: u64 = if vf + 1u64 < h64 { vf + 1u64 } else { h64 - 1u64 }
+    let i00: u64 = (vf * w64 + uf) * 4u64
+    let i01: u64 = (vc * w64 + uf) * 4u64
+    let i10: u64 = (vf * w64 + uc) * 4u64
+    let i11: u64 = (vc * w64 + uc) * 4u64
+    let ufw: f32 = x - uf.to_f32()
+    let vfw: f32 = y - vf.to_f32()
+    let ucw: f32 = (uf + 1u64).to_f32() - x
+    let vcw: f32 = (vf + 1u64).to_f32() - y
+    let wff: f32 = ucw * vcw
+    let wfc: f32 = ucw * vfw
+    let wcf: f32 = ufw * vcw
+    let wcc: f32 = ufw * vfw
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let c: u64 = 0u64
+    while c < 4u64 {
+        let v0: f32 = wff * pix[i00 + c] + wfc * pix[i01 + c]
+        let v1: f32 = v0 + wcf * pix[i10 + c]
+        out[c] = v1 + wcc * pix[i11 + c]
+        c += 1u64
+    }
+    out
+}
+
+pub fn decode_raster(data: [u8], dst: [u32; 2]) -> Vec<f32> fails { Error } {
+    let size: [u32; 2] = raster_size(data)?
+    let decoded: pic_Decoded = pic_decode_still(data, size)?
+    let got: [u32; 2] = pic_decoded_size(decoded)
+    if !(got[0] == size[0] && got[1] == size[1]) {
+        fail err("raster dimensions changed")
+    }
+    let pixels: Vec<f32> = pic_linear_pixels(move decoded)?
+    let count: u64 = size[0].to_u64() * size[1].to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * 4u64
+        if pixels[base + 3u64] == 0.0f32 {
+            pixels[base] = 0.0f32
+            pixels[base + 1u64] = 0.0f32
+            pixels[base + 2u64] = 0.0f32
+            pixels[base + 3u64] = 0.0f32
+        }
+        i += 1u64
+    }
+    if size[0] == dst[0] && size[1] == dst[1] {
+        return pixels
+    }
+    let dw: u64 = dst[0].to_u64()
+    let dh: u64 = dst[1].to_u64()
+    if dw != 0u64 && dh > std.u64.MAX / dw {
+        fail err("raster resize overflow")
+    }
+    let cap: u64 = dw * dh
+    if cap > std.u64.MAX / 4u64 {
+        fail err("raster resize overflow")
+    }
+    let out = Vec.with_capacity<f32>(cap * 4u64)
+    let yd: u32 = 0u32
+    while yd < dst[1] {
+        let v: f32 = (yd.to_f32() + 0.5f32) / dst[1].to_f32()
+        let xd: u32 = 0u32
+        while xd < dst[0] {
+            let u: f32 = (xd.to_f32() + 0.5f32) / dst[0].to_f32()
+            let p: [f32; 4] = pic_sample_bilinear(pixels.view_of(), size[0], size[1], u, v)?
+            out.push(p[0])
+            out.push(p[1])
+            out.push(p[2])
+            out.push(p[3])
+            xd += 1u32
+        }
+        yd += 1u32
+    }
+    out
+}
+
+// ---- Cells ----
+
+priv fn pic_source_cell(c: Cut, shot: str, source: i32) -> pic_Cell fails { Error } {
+    let take: Take = c.timeline.selected(shot.clone())?
+    let avail: [i32; 2] = take.available
+    let src_enum: Source = take.source.clone()
+    match src_enum {
+        .RasterReel { .. } => {
+            let frames_opt: Option<Vec<ba_edit.Blob>> = c.rasters.get_cloned(shot.clone())
+            let frames: Vec<ba_edit.Blob> = match frames_opt {
+                .Some(v) => v,
+                .None => fail err("missing raster reel ${shot}"),
+            }
+            let i: u64 = if frames.len() == 1u64 {
+                0u64
+            } else {
+                let diff64: i64 = source.to_i64() - avail[0].to_i64()
+                if diff64 < -2147483648i64 || diff64 > 2147483647i64 {
+                    fail err("invalid raster time")
+                }
+                let diff32: i32 = diff64.to_i32()
+                if diff32 < 0i32 {
+                    fail err("out of range integral type conversion attempted")
+                }
+                diff32.to_u64()
+            }
+            if i >= frames.len() {
+                fail err("missing raster frame")
+            }
+            pic_Cell.Raster(frames[i].clone(), frames.len() == 1u64)
+        },
+        .Solid { rgb } => pic_Cell.Solid(rgb),
+        .Image { asset_hash, .. } => {
+            let blob_opt: Option<ba_edit.Blob> = c.images.get_cloned(asset_hash.clone())
+            match blob_opt {
+                .Some(b) => pic_Cell.Image(b),
+                .None => fail err("missing bin image ${asset_hash}"),
+            }
+        },
+        .Card { title, ink, background, blink } => {
+            let closed: Option<bool> = match blink {
+                .Some(pair) => .Some(pair[0] <= source && source < pair[1]),
+                .None => .None,
+            }
+            pic_Cell.Card {
+                title: title.clone(),
+                ink: ink,
+                background: background,
+                closed: closed,
+            }
+        },
+        _ => {
+            let map_opt: Option<std.BTreeMap<i32, ba_edit.frames.Receipt>> = c.plates.get_cloned(shot.clone())
+            let map: std.BTreeMap<i32, ba_edit.frames.Receipt> = match map_opt {
+                .Some(m) => m,
+                .None => fail err("missing plate ${shot}"),
+            }
+            let r_opt: Option<ba_edit.frames.Receipt> = map.get_cloned(source)
+            match r_opt {
+                .Some(r) => pic_Cell.Plate(r),
+                .None => fail err("missing plate frame"),
+            }
+        }
+    }
+}
+
+priv fn pic_cut_cell(c: Cut, i: u64, f: u32) -> pic_Cell fails { Error } {
+    let clip: Clip = c.timeline.clips[i].clone()
+    let source: i32 = clip.source_at(f)?
+    pic_source_cell(c, clip.shot.clone(), source)?
+}
+
+priv fn pic_cell_linear(mut c: Cut, move cell: pic_Cell, size: [u32; 2]) -> Vec<f32> needs { std.sys.Fs, EditOs } fails { Error } {
+    match cell {
+        .Raster(blob, cache_flag) => {
+            let area: u64 = size[0].to_u64() * size[1].to_u64()
+            let cache_allowed: bool = cache_flag && area <= 8388608u64
+            let hash: str = blob.blake3.clone()
+            if cache_allowed {
+                let hi: u64 = 0u64
+                while hi < c.holds.len() {
+                    if c.holds[hi].0 == hash {
+                        return c.holds[hi].1.clone()
+                    }
+                    hi += 1u64
+                }
+            }
+            let data: Vec<u8> = pic_picture_bytes(c.project.clone(), blob)?
+            let pixels: Vec<f32> = decode_raster(data.view_of(), size)?
+            if cache_allowed {
+                if c.holds.len() > 1u64 {
+                    c.holds.truncate(1u64)
+                }
+                c.holds.insert(0u64, (hash, pixels.clone())) catch {
+                    _ => fail err("raster cache unavailable")
+                }
+            }
+            pixels
+        },
+        .Image(blob) => {
+            let data: Vec<u8> = pic_picture_bytes(c.project.clone(), blob)?
+            let decoded: pic_Decoded = pic_decode_still(data.view_of(), size)?
+            let got: [u32; 2] = pic_decoded_size(decoded)
+            if !(got[0] == size[0] && got[1] == size[1]) {
+                fail err("source raster differs from sequence")
+            }
+            pic_linear_pixels(move decoded)?
+        },
+        .Plate(r) => {
+            let data: Vec<u8> = pic_plate_bytes(c.project.clone(), r)?
+            let decoded: pic_Decoded = pic_decode_png_unbounded(data.view_of())?
+            let got: [u32; 2] = pic_decoded_size(decoded)
+            if !(got[0] == size[0] && got[1] == size[1]) {
+                fail err("source raster differs from sequence")
+            }
+            pic_linear_pixels(move decoded)?
+        },
+        .Solid(rgb) => {
+            let img: ba_imaging.RgbImage = ba_imaging.RgbImage.from_pixel(size[0], size[1], rgb) catch {
+                e => fail img_err(e)
+            }
+            pic_linear_rgb8(img)
+        },
+        .Card { title, ink, background, closed } => {
+            let img: ba_imaging.RgbImage = ba_edit.paint.card(size, title, ink, background, closed)?
+            pic_linear_rgb8(img)
+        },
+    }
+}
+
+priv fn pic_rgba_to_rgb(data: [u8], w: u32, h: u32) -> ba_imaging.RgbImage fails { Error } {
+    let count: u64 = w.to_u64() * h.to_u64()
+    let out = Vec.with_capacity<u8>(count * 3u64)
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * 4u64
+        out.push(data[base])
+        out.push(data[base + 1u64])
+        out.push(data[base + 2u64])
+        i += 1u64
+    }
+    ba_imaging.RgbImage.from_raw(w, h, move out) catch {
+        e => fail img_err(e)
+    }
+}
+
+priv fn pic_cell_draw(c: Cut, move cell: pic_Cell, size: [u32; 2]) -> ba_imaging.RgbImage needs { std.sys.Fs, EditOs } fails { Error } {
+    match cell {
+        .Raster(_, _) => fail err("raster needs linear compositor"),
+        .Image(blob) => {
+            let data: Vec<u8> = pic_picture_bytes(c.project.clone(), blob)?
+            let decoded: pic_Decoded = pic_decode_still(data.view_of(), size)?
+            let got: [u32; 2] = pic_decoded_size(decoded)
+            if !(got[0] == size[0] && got[1] == size[1]) {
+                fail err("bin image raster differs from sequence")
+            }
+            let rgba: Vec<u8> = pic_decoded_rgba8(move decoded)
+            ba_edit.paint.flatten(ba_imaging.RgbaImage {
+                width: size[0],
+                height: size[1],
+                data: move rgba,
+            })
+        },
+        .Solid(rgb) => ba_imaging.RgbImage.from_pixel(size[0], size[1], rgb) catch {
+            e => fail img_err(e)
+        },
+        .Card { title, ink, background, closed } => {
+            ba_edit.paint.card(size, title, ink, background, closed)?
+        },
+        .Plate(r) => {
+            let alpha: bool = r.alpha
+            let data: Vec<u8> = pic_plate_bytes(c.project.clone(), r)?
+            let decoded: pic_Decoded = pic_decode_png_unbounded(data.view_of())?
+            let got: [u32; 2] = pic_decoded_size(decoded)
+            let rgba: Vec<u8> = pic_decoded_rgba8(move decoded)
+            if !alpha {
+                return pic_rgba_to_rgb(rgba.view_of(), got[0], got[1])?
+            }
+            ba_edit.paint.flatten(ba_imaging.RgbaImage {
+                width: got[0],
+                height: got[1],
+                data: move rgba,
+            })
+        },
+    }
+}
+
+// ---- Plan / Prepared ----
+
+priv fn pic_grade_of(t: Timeline) -> ba_edit.compositor.Grade {
+    ba_edit.Grade.to_compositor(t.grade)
+}
+
+priv fn pic_plan(src: [u32; 2], dst: [u32; 2], grade: ba_edit.compositor.Grade) -> ba_edit.compositor.Compositor fails { Error } {
+    ba_edit.compositor.Compositor.new(src, dst, grade)?
+}
+
+priv fn pic_prepare(mut c: Cut, s: Span, frame: u32, plan: ba_edit.compositor.Compositor) -> pic_Prepared needs { std.sys.Fs, EditOs } fails { Error } {
+    let src: [u32; 2] = c.timeline.canvas
+    let cell0: pic_Cell = pic_cut_cell(c, s.clip, frame)?
+    let current: Vec<f32> = pic_cell_linear(mut c, move cell0, src)?
+    let a: Vec<f32> = Vec.new<f32>()
+    let b: Vec<f32> = Vec.new<f32>()
+    let blend: ba_edit.compositor.Blend = ba_edit.compositor.Blend.Single
+    if s.join {
+        let clip: Clip = c.timeline.clips[s.clip].clone()
+        let tr_opt: Option<Transition> = clip.transition
+        let tr: Transition = match tr_opt {
+            .Some(t) => t,
+            .None => fail err("missing join"),
+        }
+        let i: u32 = frame - s.at[0]
+        let n: u32 = tr.left + tr.right - 1u32
+        let weight: f32 = i.to_f32() / n.to_f32()
+        let this_blend: ba_edit.compositor.Blend = match tr.kind {
+            .Dissolve => ba_edit.compositor.Blend.Dissolve(weight),
+            .Dip => ba_edit.compositor.Blend.Dip(weight),
+            .Wipe => {
+                let x: u64 = i.to_u64() * src[0].to_u64() / n.to_u64()
+                ba_edit.compositor.Blend.Wipe(x.to_u32())
+            },
+            .Over => ba_edit.compositor.Blend.Over,
+        }
+        let left_cell: pic_Cell = pic_cut_cell(c, s.clip - 1u64, frame)?
+        let left_px: Vec<f32> = pic_cell_linear(mut c, move left_cell, src)?
+        a = left_px
+        b = current
+        blend = this_blend
+    } else {
+        a = current
+    }
+    let proj: Project = c.project.clone()
+    let layers: Vec<ba_edit.compositor.Layer> = ba_edit.Stack.layers(mut c.overlays, proj, frame)?
+    ba_edit.compositor.validate_layers(layers.view_of())?
+    pic_Prepared {
+        comp: plan.clone(),
+        a: a,
+        b: b,
+        blend: blend,
+        layers: layers,
+    }
+}
+
+priv fn pic_finish_cpu(p: pic_Prepared) -> ba_imaging.RgbImage fails { Error } {
+    ba_edit.compositor.compose_cpu(p.comp, p.a.view_of(), p.b.view_of(), p.blend, p.layers.view_of())?
+}
+
+priv fn pic_finish_gpu(move p: pic_Prepared, mut gpu: ba_edit.compositor.GpuCompositor) -> ba_imaging.RgbImage needs { graphics.gpu.Gpu } fails { Error } {
+    let pic_Prepared { comp, a, b, blend, layers } = move p
+    let frame: ba_edit.compositor.Frame = ba_edit.compositor.Frame {
+        a: move a,
+        b: move b,
+        blend: blend,
+    }
+    let out: ba_edit.compositor.GpuComposeOutput = ba_edit.compositor.GpuCompositor.compose(mut gpu, comp, frame, layers.view_of())?
+    let w: u32 = out.width
+    let h: u32 = out.height
+    let bytes: Vec<u8> = ba_edit.compositor.GpuComposeOutput.rgb_bytes(out)
+    ba_imaging.RgbImage.from_raw(w, h, move bytes) catch {
+        e => fail img_err(e)
+    }
+}
+
+// ---- Cut internals ----
+
+priv fn pic_linear_base(c: Cut, s: Span) -> bool {
+    if c.linear {
+        return true
+    }
+    let start: u64 = if s.join { s.clip - 1u64 } else { s.clip }
+    let i: u64 = start
+    while i <= s.clip {
+        let shot: str = c.timeline.clips[i].shot.clone()
+        if c.rasters.contains(shot) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn pic_recipe(c: Cut, s: Span, v: ba_edit.codec.Video) -> (str, Vec<str>) needs { ba_edit.codec.EditMedia } fails { Error } {
+    let ordered = Vec.new<str>()
+    let f: u32 = s.at[0]
+    let join_clip: Clip = c.timeline.clips[s.clip].clone()
+    while f < s.at[1] {
+        let cell: pic_Cell = pic_cut_cell(c, s.clip, f)?
+        let hash: str = pic_cell_digest(cell)
+        if s.join {
+            let tr_opt: Option<Transition> = join_clip.transition
+            let tr: Transition = match tr_opt {
+                .Some(t) => t,
+                .None => fail err("missing join"),
+            }
+            let left_cell: pic_Cell = pic_cut_cell(c, s.clip - 1u64, f)?
+            let left_hash: str = pic_cell_digest(left_cell)
+            let items = Vec.with_capacity<std.json.Value>(4u64)
+            items.push(ba_edit.j_str(left_hash))
+            items.push(ba_edit.j_str(hash))
+            items.push(pic_transition_json(tr))
+            items.push(ba_edit.j_u64((f - s.at[0]).to_u64()))
+            hash = ba_edit.j_key("join:v1", ba_edit.j_arr(move items))
+        }
+        let with_overlay: str = c.overlays.frame_key(f, hash)
+        ordered.push(with_overlay)
+        f += 1u32
+    }
+    let graded: std.json.Value = ba_edit.Grade.to_json(c.timeline.grade)
+    let video_json: std.json.Value = ba_edit.codec.Video.to_json(v)
+    let ordered_json: std.json.Value = pic_str_items(ordered.view_of())
+    let items = Vec.with_capacity<std.json.Value>(5u64)
+    items.push(ba_edit.j_str(ba_edit.codec.identity()?))
+    items.push(ba_edit.j_u32_pair(c.timeline.canvas))
+    items.push(graded)
+    items.push(video_json)
+    items.push(ordered_json)
+    let domain: str = if pic_linear_base(c, s) { "linear-gop:v2" } else { "closed-gop:v3" }
+    let id: str = ba_edit.j_key(domain, ba_edit.j_arr(move items))
+    (id, ordered)
+}
+
+priv fn pic_image_impl(mut c: Cut, s: Span, frame: u32, v: ba_edit.codec.Video) -> ba_imaging.RgbImage needs { std.sys.Fs, EditOs } fails { Error } {
+    if pic_linear_base(c, s) {
+        let plan: ba_edit.compositor.Compositor = pic_plan(c.timeline.canvas, v.size, pic_grade_of(c.timeline))?
+        let prep: pic_Prepared = pic_prepare(mut c, s, frame, plan)?
+        return pic_finish_cpu(prep)?
+    }
+    let canvas: [u32; 2] = c.timeline.canvas
+    let c0: pic_Cell = pic_cut_cell(c, s.clip, frame)?
+    let img: ba_imaging.RgbImage = pic_cell_draw(c, move c0, canvas)?
+    if s.join {
+        let clip: Clip = c.timeline.clips[s.clip].clone()
+        let tr_opt: Option<Transition> = clip.transition
+        let tr: Transition = match tr_opt {
+            .Some(t) => t,
+            .None => fail err("missing join"),
+        }
+        let c1: pic_Cell = pic_cut_cell(c, s.clip - 1u64, frame)?
+        let left: ba_imaging.RgbImage = pic_cell_draw(c, move c1, canvas)?
+        let blended: ba_imaging.RgbImage = ba_edit.paint.transition(left, img, ba_edit.Effect.to_paint(tr.kind), frame - s.at[0], tr.left + tr.right)?
+        img = blended
+    }
+    ba_edit.paint.grade(mut img, pic_grade_of(c.timeline))
+    if !(v.size[0] == c.timeline.canvas[0] && v.size[1] == c.timeline.canvas[1]) {
+        let resized: ba_imaging.RgbImage = ba_imaging.resize_rgb8(img, v.size[0], v.size[1], ba_imaging.ResizeFilter.Triangle) catch {
+            e => fail img_err(e)
+        }
+        img = resized
+    }
+    if pic_overlaps(c, frame) {
+        let proj: Project = c.project.clone()
+        let layers: Vec<ba_edit.compositor.Layer> = ba_edit.Stack.layers(mut c.overlays, proj, frame)?
+        let plan: ba_edit.compositor.Compositor = pic_plan(v.size, v.size, ba_edit.compositor.Grade.default())?
+        plan.canvas = c.timeline.canvas
+        let lin: Vec<f32> = pic_linear_rgb8(img)
+        let prep: pic_Prepared = pic_Prepared {
+            comp: plan,
+            a: lin,
+            b: Vec.new<f32>(),
+            blend: ba_edit.compositor.Blend.Single,
+            layers: layers,
+        }
+        return pic_finish_cpu(prep)?
+    }
+    img
+}
+
+priv fn pic_source_image_impl(mut c: Cut, shot: str, source: i32) -> ba_imaging.RgbImage needs { std.sys.Fs, EditOs } fails { Error } {
+    let is_raster: bool = c.rasters.contains(shot.clone())
+    if c.linear || is_raster {
+        let src: [u32; 2] = c.timeline.canvas
+        let cell: pic_Cell = pic_source_cell(c, shot.clone(), source)?
+        let a: Vec<f32> = pic_cell_linear(mut c, move cell, src)?
+        let plan: ba_edit.compositor.Compositor = pic_plan(src, src, pic_grade_of(c.timeline))?
+        let prep: pic_Prepared = pic_Prepared {
+            comp: plan,
+            a: a,
+            b: Vec.new<f32>(),
+            blend: ba_edit.compositor.Blend.Single,
+            layers: Vec.new<ba_edit.compositor.Layer>(),
+        }
+        return pic_finish_cpu(prep)?
+    }
+    let cell: pic_Cell = pic_source_cell(c, shot.clone(), source)?
+    let img: ba_imaging.RgbImage = pic_cell_draw(c, move cell, c.timeline.canvas)?
+    ba_edit.paint.grade(mut img, pic_grade_of(c.timeline))
+    img
+}
+
+// Cell helper for overlays.overlaps on a read Cut (mirrors overlay Stack.overlaps).
+priv fn pic_overlaps(c: Cut, frame: u32) -> bool {
+    ba_edit.Stack.overlaps(c.overlays, [frame, frame + 1u32])
+}
+
+priv fn pic_resolve_scene(
+    store: ba_edit.frames.Store,
+    fz_arg: ba_edit.frames.Frozen,
+    fz_cb: ba_edit.frames.Frozen,
+    times: [i32],
+    render: (ba_edit.frames.Frozen, [i32], str) -> Result<(), Error>
+) -> (ba_edit.frames.Manifest, ba_edit.frames.Report) needs { std.sys.Fs, EditOs } fails { Error } {
+    store.resolve(
+        fz_arg,
+        times,
+        1i32,
+        48u64,
+        .None,
+        { frames, stage => render(fz_cb.clone(), frames, stage) }
+    )?
+}
+
+pub fn Cut.resolve(
+    p: Project,
+    t: Timeline,
+    render: (ba_edit.frames.Frozen, [i32], str) -> Result<(), Error>,
+    handles: bool,
+    mut versions: ba_edit.frames.Versions
+) -> Cut needs { std.sys.Fs, EditOs } fails { Error } {
+    let spans: Vec<Span> = Timeline.spans(t.clone())?
+    let linear: bool = ba_edit.Grade.linear(t.grade)
+    let ci: u64 = 0u64
+    while ci < t.clips.len() {
+        let tr_opt: Option<Transition> = t.clips[ci].transition
+        if tr_opt is .Some(tr) {
+            if tr.kind is .Over {
+                linear = true
+            }
+        }
+        ci += 1u64
+    }
+    let overlays: Stack = ba_edit.Stack.resolve(p.clone(), t.clone())?
+    let rasters = std.BTreeMap.new<str, Vec<ba_edit.Blob>>()
+    let images = std.BTreeMap.new<str, ba_edit.Blob>()
+    let needed = Map.new<str, std.BTreeSet<i32>>()
+    let si: u64 = 0u64
+    while si < spans.len() {
+        let s: Span = spans[si]
+        let start_clip: u64 = if s.join { s.clip - 1u64 } else { s.clip }
+        let idx: u64 = start_clip
+        while idx <= s.clip {
+            let c: Clip = t.clips[idx].clone()
+            let take: Take = Timeline.selected(t, c.shot.clone())?
+            let src_enum: Source = take.source.clone()
+            let is_raster_reel: bool = match src_enum.clone() {
+                .RasterReel { .. } => true,
+                _ => false,
+            }
+            if is_raster_reel {
+                if !rasters.contains(c.shot.clone()) {
+                    let blobs: Vec<ba_edit.Blob> = p.raster_blobs(take)?
+                    let bi: u64 = 0u64
+                    while bi < blobs.len() {
+                        let blob: ba_edit.Blob = blobs[bi].clone()
+                        let path: str = path_join(p.root, blob.path.clone())
+                        versions.verify(path, blob.blake3.clone(), { => pic_check_blob_result(p, blob.clone()) })?
+                        bi += 1u64
+                    }
+                    rasters.insert(c.shot.clone(), move blobs)
+                }
+            } else {
+                let img_hash_opt: Option<str> = match src_enum.clone() {
+                    .Image { asset_hash, .. } => .Some(asset_hash.clone()),
+                    _ => .None,
+                }
+                if img_hash_opt is .Some(ah) {
+                    if !images.contains(ah.clone()) {
+                        let blob: ba_edit.Blob = p.asset_blob(ah.clone())?
+                        let exr: bool = pic_verify_image(p, blob.clone())?
+                        if exr {
+                            linear = true
+                        }
+                        images.insert(ah.clone(), move blob)
+                    }
+                }
+                let needs_plate: bool = match src_enum {
+                    .Solid { .. } => false,
+                    .Card { .. } => false,
+                    .Image { .. } => false,
+                    _ => true,
+                }
+                if needs_plate {
+                    let set_opt: Option<std.BTreeSet<i32>> = needed.lookup_str(c.shot.clone())
+                    let set: std.BTreeSet<i32> = match set_opt {
+                        .Some(v) => v,
+                        .None => std.BTreeSet.new<i32>(),
+                    }
+                    let f: u32 = s.at[0]
+                    while f < s.at[1] {
+                        let src: i32 = Clip.source_at(c, f)?
+                        set.insert(src)
+                        f += 1u32
+                    }
+                    needed.insert(c.shot.clone(), move set)
+                }
+            }
+            idx += 1u64
+        }
+        si += 1u64
+    }
+    let plates = std.BTreeMap.new<str, std.BTreeMap<i32, ba_edit.frames.Receipt>>()
+    let sources = Map.new<str, ba_edit.frames.Report>()
+    let names = needed.keys()
+    let names_owned = Vec.with_capacity<str>(names.len())
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        names_owned.push(names[ni].clone())
+        ni += 1u64
+    }
+    names_owned.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    let store_pin: ba_edit.OsLock = ba_edit.OsLock.empty()
+    if names_owned.len() > 0u64 {
+        store_pin = p.store.pin()?
+    }
+    let resolution: Result<(), Error> = try {
+    let name_i: u64 = 0u64
+    while name_i < names_owned.len() {
+        let name: str = names_owned[name_i].clone()
+        let take: Take = Timeline.selected(t, name.clone())?
+        let times: Vec<i32> = Vec.new<i32>()
+        if handles {
+            let a: i64 = take.available[0].to_i64()
+            let b: i64 = take.available[1].to_i64()
+            let cur: i64 = a
+            while cur < b {
+                times.push(cur.to_i32())
+                cur += 1i64
+            }
+        } else {
+            let set: std.BTreeSet<i32> = match needed.lookup_str(name.clone()) {
+                .Some(v) => v,
+                .None => std.BTreeSet.new<i32>(),
+            }
+            times = set.to_vec_cloned()
+        }
+        let avail: [i32; 2] = take.available
+        let reel_opt: Option<Reel> = .None
+        let frozen_opt: Option<ba_edit.frames.Frozen> = .None
+        let take_src: Source = take.source.clone()
+        match take_src {
+            .Reel { index } => {
+                let reel: Reel = p.get_page("reels", index.clone())?
+                Reel.validate(reel, avail, t.canvas)?
+                frozen_opt = .Some(reel.frozen.clone())
+                reel_opt = .Some(move reel)
+            },
+            .Scene { frozen } => {
+                frozen_opt = .Some(frozen.clone())
+            },
+            _ => fail err("unsealed source ${name}"),
+        }
+        let frozen: ba_edit.frames.Frozen = match frozen_opt {
+            .Some(f) => f,
+            .None => fail err("unsealed source ${name}"),
+        }
+        match reel_opt {
+            .Some(reel) => {
+                let map = std.BTreeMap.new<i32, ba_edit.frames.Receipt>()
+                if !handles {
+                    let ti: u64 = 0u64
+                    while ti < times.len() {
+                        let f: i32 = times[ti]
+                        let pf_opt: Option<PinnedFrame> = reel.frames.get_cloned(f)
+                        match pf_opt {
+                            .Some(pf) => {
+                                let blob: ba_edit.Blob = pf.blob.clone()
+                                let path: str = path_join(p.root, blob.path.clone())
+                                versions.verify(path, blob.blake3.clone(), { => pic_check_blob_result(p, blob.clone()) })?
+                            },
+                            .None => fail err("missing pinned frame"),
+                        }
+                        ti += 1u64
+                    }
+                }
+                let res: (ba_edit.frames.Manifest, ba_edit.frames.Report) = p.store.resolve_pinned_with(
+                    frozen.clone(),
+                    times.view_of(),
+                    { f => pic_pinned_receipt(reel, f) },
+                    { f => pic_reel_restore(p, reel, f) },
+                    mut versions
+                )?
+                let (res_manifest, report) = res
+                let ready_frames: Vec<ba_edit.frames.Receipt> = res_manifest.frames.clone()
+                let ri: u64 = 0u64
+                while ri < ready_frames.len() {
+                    let r: ba_edit.frames.Receipt = ready_frames[ri].clone()
+                    let pf_opt: Option<PinnedFrame> = reel.frames.get_cloned(r.frame)
+                    match pf_opt {
+                        .Some(pf) => {
+                            if r.pixels != pf.receipt.pixels {
+                                fail err("pixel drift in ${name} frame ${r.frame}")
+                            }
+                        },
+                        .None => fail err("missing pinned frame"),
+                    }
+                    map.insert(r.frame, move r)
+                    ri += 1u64
+                }
+                plates.insert(name.clone(), move map)
+                sources.insert(name.clone(), move report)
+            },
+            .None => {
+                let map = std.BTreeMap.new<i32, ba_edit.frames.Receipt>()
+                let fz_cb: ba_edit.frames.Frozen = frozen.clone()
+                let fz_arg: ba_edit.frames.Frozen = frozen.clone()
+                                let res: (ba_edit.frames.Manifest, ba_edit.frames.Report) = pic_resolve_scene(
+                    p.store,
+                    fz_arg,
+                    fz_cb,
+                    times.view_of(),
+                    render
+                )?
+                let (res_manifest, report) = res
+                let ready_frames: Vec<ba_edit.frames.Receipt> = res_manifest.frames.clone()
+                let ri: u64 = 0u64
+                while ri < ready_frames.len() {
+                    let r: ba_edit.frames.Receipt = ready_frames[ri].clone()
+                    map.insert(r.frame, move r)
+                    ri += 1u64
+                }
+                plates.insert(name.clone(), move map)
+                sources.insert(name.clone(), move report)
+            },
+        }
+        name_i += 1u64
+    }
+    ()
+    }
+    match resolution {
+        .Ok(_) => {},
+        .Err(e) => {
+            ba_edit.os_lock_release(mut store_pin)
+            fail e
+        },
+    }
+    Cut {
+        project: p.clone(),
+        timeline: t.clone(),
+        linear: linear,
+        overlays: overlays,
+        rasters: rasters,
+        holds: Vec.new<(str, Vec<f32>)>(),
+        spans: spans,
+        plates: plates,
+        images: images,
+        sources: sources,
+        store_pin: store_pin,
+    }
+}
+
+pub fn Cut.release(mut c: Cut) needs { EditOs } {
+    ba_edit.os_lock_release(mut c.store_pin)
+}
+
+priv fn pic_pinned_receipt(reel: Reel, f: i32) -> Result<ba_edit.frames.Receipt, Error> {
+    let pf_opt: Option<PinnedFrame> = reel.frames.get_cloned(f)
+    match pf_opt {
+        .Some(pf) => .Ok(pf.receipt.clone()),
+        .None => .Err(err("missing pinned frame")),
+    }
+}
+
+priv fn pic_reel_restore(p: Project, reel: Reel, f: i32) -> Result<Vec<u8>, Error> needs { std.sys.Fs, EditOs } {
+    let pf_opt: Option<PinnedFrame> = reel.frames.get_cloned(f)
+    match pf_opt {
+        .Some(pf) => {
+            let r: Result<Vec<u8>, Error> = try pic_picture_bytes(p, pf.blob.clone())
+            r
+        },
+        .None => .Err(err("missing pinned frame")),
+    }
+}
+
+pub fn Cut.spans(c: Cut) -> Vec<Span> {
+    c.spans.clone()
+}
+
+pub fn Cut.overlay_hash(c: Cut) -> Option<str> fails { Error } {
+    ba_edit.Stack.fingerprint(c.overlays)
+}
+
+pub fn Cut.fingerprint(c: Cut) -> str fails { Error } {
+    let oh: Option<str> = ba_edit.Stack.fingerprint(c.overlays)
+    let pj: std.json.Value = pic_plates_json(c.plates)
+    if oh is .Some(hash) {
+        let items = Vec.with_capacity<std.json.Value>(2u64)
+        items.push(pj.clone())
+        items.push(ba_edit.j_str(hash))
+        return ba_edit.j_key("resolved-overlays:v1", ba_edit.j_arr(move items))
+    }
+    ba_edit.j_key("resolved-plates:v1", pj)
+}
+
+pub fn Cut.source_image(c: Cut, shot: str, source: i32) -> ba_imaging.RgbImage needs { std.sys.Fs, EditOs } fails { Error } {
+    let cc: Cut = c.clone()
+    pic_source_image_impl(mut cc, shot, source)?
+}
+
+pub fn Cut.image(c: Cut, s: Span, frame: u32, v: ba_edit.codec.Video) -> ba_imaging.RgbImage needs { std.sys.Fs, EditOs } fails { Error } {
+    let cc: Cut = c.clone()
+    pic_image_impl(mut cc, s, frame, v)?
+}
+
+// ---- Cache helpers for closed GOPs ----
+
+priv fn pic_cache_append(mut dst: Vec<u8>, block: [u8]) -> () fails { Error } {
+    if block.len() > std.u32.MAX.to_u64() {
+        fail err("out of range integral type conversion attempted")
+    }
+    ba_edit.push_u32_le(mut dst, block.len().to_u32())
+    dst.push_bytes(block)
+}
+
+priv fn pic_packets_pack(p: ba_edit.codec.Packets) -> Vec<u8> fails { Error } {
+    let out = Vec.new<u8>()
+    ba_edit.push_i32_le(mut out, p.priming)
+    pic_cache_append(mut out, p.header.view_of())?
+    let i: u64 = 0u64
+    while i < p.units.len() {
+        pic_cache_append(mut out, p.units[i].view_of())?
+        i += 1u64
+    }
+    out
+}
+
+priv fn pic_packets_unpack(bytes: [u8]) -> ba_edit.codec.Packets fails { Error } {
+    if bytes.len() < 4u64 {
+        fail err("missing codec header")
+    }
+    let priming: i32 = ba_edit.read_i32_le(bytes, 0u64)
+    let (header, at0) = ba_edit.cache.split(bytes, 4u64)?
+    let at: u64 = at0
+    let units = Vec.new<Vec<u8>>()
+    while at < bytes.len() {
+        let (unit, next) = ba_edit.cache.split(bytes, at)?
+        if unit.is_empty() {
+            fail err("empty packet")
+        }
+        units.push(move unit)
+        at = next
+    }
+    ba_edit.codec.Packets { header: header, priming: priming, units: units }
+}
+
+priv fn pic_cache_signature(id: str, digest: str) -> str {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(ba_edit.j_str(id))
+    items.push(ba_edit.j_str(digest))
+    ba_edit.j_key("cache:v1", ba_edit.j_arr(move items))
+}
+
+priv fn pic_proof_matches(sig: str, proof: [u8]) -> bool {
+    if sig.len() != proof.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < proof.len() {
+        if sig.byte(i) != proof[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn pic_cache_read_packets(state: str, id: str) -> Option<(ba_edit.codec.Packets, str)> needs { std.sys.Fs } {
+    let path: str = path_join(path_join(state, "objects"), id)
+    let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+    match raw_opt {
+        .Some(raw) => {
+            if raw.len() >= 64u64 {
+                let digest: str = sha256_hex(raw[64u64..raw.len()])
+                let sig: str = pic_cache_signature(id.clone(), digest.clone())
+                if pic_proof_matches(sig, raw.view_of()[0u64..64u64]) {
+                    let unpacked: Option<ba_edit.codec.Packets> = try {
+                        .Some(pic_packets_unpack(raw[64u64..raw.len()])?)
+                    } catch { ba_edit.Error { .. } => .None }
+                    if unpacked is .Some(p) {
+                        return .Some((p.clone(), digest))
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    return .None
+}
+
+priv fn pic_cache_store_packets(state: str, id: str, p: ba_edit.codec.Packets) -> str needs { std.sys.Fs } fails { Error } {
+    let payload: Vec<u8> = pic_packets_pack(p)?
+    let digest: str = sha256_hex(payload.view_of())
+    ba_edit.cache.put(state, id, digest.clone(), payload.view_of())?
+    digest
+}
+
+// ---- Segment encoding (CPU) ----
+
+priv fn pic_encode_gop_cpu(
+    mut c: Cut,
+    s: Span,
+    v: ba_edit.codec.Video,
+    pixels: [str],
+    plan: Option<ba_edit.compositor.Compositor>
+) -> ba_edit.codec.Packets needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let count: u64 = pixels.len()
+    if count < 1u64 || count > 48u64 {
+        fail err("picture segment must have 1..48 frames")
+    }
+    let kind: u32 = if v.hdr { ba_edit.codec.MEDIA_KIND_H265 } else { ba_edit.codec.MEDIA_KIND_H264 }
+    let e = ba_edit.codec.VideoEncoder.open(kind, v.size[0], v.size[1], v.rate.num, v.rate.den, v.crf)?
+    defer ba_edit.codec.VideoEncoder.close(mut e)
+    let header: Vec<u8> = ba_edit.codec.VideoEncoder.extradata(e)
+    let priming: i32 = ba_edit.codec.VideoEncoder.priming(e)
+    let out = ba_edit.codec.Packets { header: header, priming: priming, units: Vec.new<Vec<u8>>() }
+    let i: u64 = 0u64
+    while i < count {
+        let hold: bool = i > 0u64 && pixels[i] == pixels[i - 1u64]
+        if hold {
+            ba_edit.codec.VideoEncoder.send_hold(e, i.to_i64())?
+        } else {
+            let frame: u32 = s.at[0] + i.to_u32()
+            let img: ba_imaging.RgbImage = if pic_linear_base(c, s) {
+                let pl: ba_edit.compositor.Compositor = match plan {
+                    .Some(x) => x.clone(),
+                    .None => pic_plan(c.timeline.canvas, v.size, pic_grade_of(c.timeline))?,
+                }
+                let prep: pic_Prepared = pic_prepare(mut c, s, frame, pl)?
+                pic_finish_cpu(prep)?
+            } else {
+                pic_image_impl(mut c, s, frame, v)?
+            }
+            let yuv: ba_edit.color.Planes = ba_edit.codec.planes(v, img)?
+            ba_edit.codec.VideoEncoder.send_frame(e, i.to_i64(), yuv.y.view_of(), yuv.cb.view_of(), yuv.cr.view_of())?
+        }
+        while true {
+            match ba_edit.codec.VideoEncoder.drain_packet(e)? {
+                .Some(p) => out.units.push(move p.data),
+                .None => break,
+            }
+        }
+        i += 1u64
+    }
+    ba_edit.codec.VideoEncoder.flush(e)?
+    while true {
+        match ba_edit.codec.VideoEncoder.drain_packet(e)? {
+            .Some(p) => out.units.push(move p.data),
+            .None => break,
+        }
+    }
+    if out.units.len() != count {
+        fail err("incomplete or open GOP")
+    }
+    if count > 0u64 && !ba_edit.codec.media_is_idr(out.units[0].view_of(), v.hdr) {
+        fail err("incomplete or open GOP")
+    }
+    out
+}
+
+priv fn pic_encode_job_cpu(
+    mut c: Cut,
+    job: pic_Job,
+    v: ba_edit.codec.Video,
+    plan: Option<ba_edit.compositor.Compositor>
+) -> pic_CachedVideo needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let hit_opt: Option<(ba_edit.codec.Packets, str)> = pic_cache_read_packets(c.project.state.clone(), job.recipe.clone())
+    if hit_opt is .Some(pair) {
+        let expected: u64 = (job.s.at[1] - job.s.at[0]).to_u64()
+        if pair.0.units.len() != expected {
+            fail err("segment length mismatch")
+        }
+        return pic_CachedVideo { value: pair.0.clone(), digest: pair.1.clone(), hit: true }
+    }
+    let packets: ba_edit.codec.Packets = pic_encode_gop_cpu(mut c, job.s, v, job.pixels.view_of(), plan)?
+    let expected: u64 = (job.s.at[1] - job.s.at[0]).to_u64()
+    if packets.units.len() != expected {
+        fail err("segment length mismatch")
+    }
+    let digest: str = pic_cache_store_packets(c.project.state.clone(), job.recipe.clone(), packets)?
+    pic_CachedVideo { value: packets, digest: digest, hit: false }
+}
+
+priv fn pic_playlist_cpu(mut c: Cut, v: ba_edit.codec.Video) -> (Vec<ba_edit.codec.Packets>, Vec<Segment>) needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let w: u32 = v.size[0]
+    let h: u32 = v.size[1]
+    let has_plan: bool = c.linear || !c.rasters.is_empty()
+    let plan_opt: Option<ba_edit.compositor.Compositor> = if has_plan {
+        .Some(pic_plan(c.timeline.canvas, v.size, pic_grade_of(c.timeline))?)
+    } else {
+        .None
+    }
+    let limit: u64 = if has_plan || !c.timeline.overlays.is_empty() {
+        let pixels: u64 = c.timeline.canvas[0].to_u64() * c.timeline.canvas[1].to_u64()
+        if c.project.gpu && pixels <= 2073600u64 && ba_edit.parallel.workers(pixels) >= 12u64 && !c.timeline.overlays.is_empty() {
+            2u64
+        } else {
+            1u64
+        }
+    } else {
+        let ww: u64 = ba_edit.parallel.workers(w.to_u64() * h.to_u64()) / 2u64
+        if ww < 1u64 { 1u64 } else { ww }
+    }
+    let recipes = std.BTreeMap.new<str, u64>()
+    let jobs = Vec.new<pic_Job>()
+    let indices = Vec.new<u64>()
+    let si: u64 = 0u64
+    while si < c.spans.len() {
+        let s: Span = c.spans[si]
+        let (recipe, pix) = pic_recipe(c, s, v)?
+        let existing: Option<u64> = recipes.get_cloned(recipe.clone())
+        let idx: u64 = match existing {
+            .Some(x) => x,
+            .None => {
+                let new_i: u64 = jobs.len()
+                jobs.push(pic_Job { s: s, recipe: recipe.clone(), pixels: pix.clone() })
+                recipes.insert(recipe.clone(), new_i)
+                new_i
+            }
+        }
+        indices.push(idx)
+        si += 1u64
+    }
+    let results = Vec.with_capacity<pic_CachedVideo>(jobs.len())
+    let ji: u64 = 0u64
+    while ji < jobs.len() {
+        let job: pic_Job = jobs[ji].clone()
+        let res: pic_CachedVideo = pic_encode_job_cpu(mut c, job, v, plan_opt)?
+        results.push(move res)
+        ji += 1u64
+    }
+    let _ = limit
+    let packets = Vec.with_capacity<ba_edit.codec.Packets>(c.spans.len())
+    let segments = Vec.with_capacity<Segment>(c.spans.len())
+    let used = Vec.filled<bool>(jobs.len(), false)
+    let oi: u64 = 0u64
+    while oi < c.spans.len() {
+        let s: Span = c.spans[oi]
+        let idx: u64 = indices[oi]
+        let recipe: str = jobs[idx].recipe.clone()
+        let video: pic_CachedVideo = if !used[idx] {
+            used[idx] = true
+            pic_CachedVideo {
+                value: results[idx].value.clone(),
+                digest: results[idx].digest.clone(),
+                hit: results[idx].hit,
+            }
+        } else {
+            let again: Option<(ba_edit.codec.Packets, str)> = pic_cache_read_packets(c.project.state.clone(), recipe.clone())
+            match again {
+                .Some(pair) => pic_CachedVideo { value: pair.0.clone(), digest: pair.1.clone(), hit: true },
+                .None => fail err("lost repeated GOP"),
+            }
+        }
+        let encoded: bool = !video.hit
+        segments.push(Segment { at: s.at, recipe: recipe, payload: video.digest.clone(), encoded: encoded })
+        packets.push(video.value)
+        oi += 1u64
+    }
+    (packets, segments)
+}
+
+pub fn Cut.playlist(c: Cut, v: ba_edit.codec.Video) -> (Vec<ba_edit.codec.Packets>, Vec<Segment>) needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let cc: Cut = c.clone()
+    pic_playlist_cpu(mut cc, v)?
+}
+
+// ---- GPU entry points ----
+
+priv fn pic_image_gpu_impl(
+    mut c: Cut,
+    s: Span,
+    frame: u32,
+    v: ba_edit.codec.Video,
+    mut gpu: ba_edit.compositor.GpuCompositor
+) -> ba_imaging.RgbImage needs { std.sys.Fs, EditOs, graphics.gpu.Gpu } fails { Error } {
+    if pic_linear_base(c, s) {
+        let plan: ba_edit.compositor.Compositor = pic_plan(c.timeline.canvas, v.size, pic_grade_of(c.timeline))?
+        let prep: pic_Prepared = pic_prepare(mut c, s, frame, plan)?
+        return pic_finish_gpu(move prep, mut gpu)?
+    }
+    let canvas: [u32; 2] = c.timeline.canvas
+    let c0: pic_Cell = pic_cut_cell(c, s.clip, frame)?
+    let img: ba_imaging.RgbImage = pic_cell_draw(c, move c0, canvas)?
+    if s.join {
+        let clip: Clip = c.timeline.clips[s.clip].clone()
+        let tr_opt: Option<Transition> = clip.transition
+        let tr: Transition = match tr_opt {
+            .Some(t) => t,
+            .None => fail err("missing join"),
+        }
+        let c1: pic_Cell = pic_cut_cell(c, s.clip - 1u64, frame)?
+        let left: ba_imaging.RgbImage = pic_cell_draw(c, move c1, canvas)?
+        let blended: ba_imaging.RgbImage = ba_edit.paint.transition(left, img, ba_edit.Effect.to_paint(tr.kind), frame - s.at[0], tr.left + tr.right)?
+        img = blended
+    }
+    ba_edit.paint.grade(mut img, pic_grade_of(c.timeline))
+    if !(v.size[0] == c.timeline.canvas[0] && v.size[1] == c.timeline.canvas[1]) {
+        let resized: ba_imaging.RgbImage = ba_imaging.resize_rgb8(img, v.size[0], v.size[1], ba_imaging.ResizeFilter.Triangle) catch {
+            e => fail img_err(e)
+        }
+        img = resized
+    }
+    if pic_overlaps(c, frame) {
+        let proj: Project = c.project.clone()
+        let layers: Vec<ba_edit.compositor.Layer> = ba_edit.Stack.layers(mut c.overlays, proj, frame)?
+        let plan: ba_edit.compositor.Compositor = pic_plan(v.size, v.size, ba_edit.compositor.Grade.default())?
+        plan.canvas = c.timeline.canvas
+        let lin: Vec<f32> = pic_linear_rgb8(img)
+        let prep: pic_Prepared = pic_Prepared {
+            comp: plan,
+            a: lin,
+            b: Vec.new<f32>(),
+            blend: ba_edit.compositor.Blend.Single,
+            layers: layers,
+        }
+        return pic_finish_gpu(move prep, mut gpu)?
+    }
+    img
+}
+
+priv fn pic_source_image_gpu_impl(
+    mut c: Cut,
+    shot: str,
+    source: i32,
+    mut gpu: ba_edit.compositor.GpuCompositor
+) -> ba_imaging.RgbImage needs { std.sys.Fs, EditOs, graphics.gpu.Gpu } fails { Error } {
+    let is_raster: bool = c.rasters.contains(shot.clone())
+    if c.linear || is_raster {
+        let src: [u32; 2] = c.timeline.canvas
+        let cell: pic_Cell = pic_source_cell(c, shot.clone(), source)?
+        let a: Vec<f32> = pic_cell_linear(mut c, move cell, src)?
+        let plan: ba_edit.compositor.Compositor = pic_plan(src, src, pic_grade_of(c.timeline))?
+        let prep: pic_Prepared = pic_Prepared {
+            comp: plan,
+            a: a,
+            b: Vec.new<f32>(),
+            blend: ba_edit.compositor.Blend.Single,
+            layers: Vec.new<ba_edit.compositor.Layer>(),
+        }
+        return pic_finish_gpu(move prep, mut gpu)?
+    }
+    let cell: pic_Cell = pic_source_cell(c, shot.clone(), source)?
+    let img: ba_imaging.RgbImage = pic_cell_draw(c, move cell, c.timeline.canvas)?
+    ba_edit.paint.grade(mut img, pic_grade_of(c.timeline))
+    img
+}
+
+priv fn pic_encode_gop_gpu(
+    mut c: Cut,
+    s: Span,
+    v: ba_edit.codec.Video,
+    pixels: [str],
+    plan: Option<ba_edit.compositor.Compositor>,
+    mut gpu: ba_edit.compositor.GpuCompositor
+) -> ba_edit.codec.Packets needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { Error } {
+    let count: u64 = pixels.len()
+    if count < 1u64 || count > 48u64 {
+        fail err("picture segment must have 1..48 frames")
+    }
+    let kind: u32 = if v.hdr { ba_edit.codec.MEDIA_KIND_H265 } else { ba_edit.codec.MEDIA_KIND_H264 }
+    let e = ba_edit.codec.VideoEncoder.open(kind, v.size[0], v.size[1], v.rate.num, v.rate.den, v.crf)?
+    defer ba_edit.codec.VideoEncoder.close(mut e)
+    let header: Vec<u8> = ba_edit.codec.VideoEncoder.extradata(e)
+    let priming: i32 = ba_edit.codec.VideoEncoder.priming(e)
+    let out = ba_edit.codec.Packets { header: header, priming: priming, units: Vec.new<Vec<u8>>() }
+    let i: u64 = 0u64
+    while i < count {
+        let hold: bool = i > 0u64 && pixels[i] == pixels[i - 1u64]
+        if hold {
+            ba_edit.codec.VideoEncoder.send_hold(e, i.to_i64())?
+        } else {
+            let frame: u32 = s.at[0] + i.to_u32()
+            let gpu_res: Result<ba_imaging.RgbImage, Error> = try {
+                if pic_linear_base(c, s) {
+                    let pl: ba_edit.compositor.Compositor = match plan {
+                        .Some(x) => x.clone(),
+                        .None => pic_plan(c.timeline.canvas, v.size, pic_grade_of(c.timeline))?,
+                    }
+                    let prep: pic_Prepared = pic_prepare(mut c, s, frame, pl)?
+                    pic_finish_gpu(move prep, mut gpu)?
+                } else {
+                    pic_image_gpu_impl(mut c, s, frame, v, mut gpu)?
+                }
+            }
+            let img: ba_imaging.RgbImage = match gpu_res {
+                .Ok(x) => x,
+                .Err(_) => pic_image_impl(mut c, s, frame, v)?,
+            }
+            let yuv: ba_edit.color.Planes = ba_edit.codec.planes(v, img)?
+            ba_edit.codec.VideoEncoder.send_frame(e, i.to_i64(), yuv.y.view_of(), yuv.cb.view_of(), yuv.cr.view_of())?
+        }
+        while true {
+            match ba_edit.codec.VideoEncoder.drain_packet(e)? {
+                .Some(p) => out.units.push(move p.data),
+                .None => break,
+            }
+        }
+        i += 1u64
+    }
+    ba_edit.codec.VideoEncoder.flush(e)?
+    while true {
+        match ba_edit.codec.VideoEncoder.drain_packet(e)? {
+            .Some(p) => out.units.push(move p.data),
+            .None => break,
+        }
+    }
+    if out.units.len() != count {
+        fail err("incomplete or open GOP")
+    }
+    if count > 0u64 && !ba_edit.codec.media_is_idr(out.units[0].view_of(), v.hdr) {
+        fail err("incomplete or open GOP")
+    }
+    out
+}
+
+priv fn pic_encode_job_gpu(
+    mut c: Cut,
+    job: pic_Job,
+    v: ba_edit.codec.Video,
+    plan: Option<ba_edit.compositor.Compositor>,
+    mut gpu: ba_edit.compositor.GpuCompositor
+) -> pic_CachedVideo needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { Error } {
+    let hit_opt: Option<(ba_edit.codec.Packets, str)> = pic_cache_read_packets(c.project.state.clone(), job.recipe.clone())
+    if hit_opt is .Some(pair) {
+        let expected: u64 = (job.s.at[1] - job.s.at[0]).to_u64()
+        if pair.0.units.len() != expected {
+            fail err("segment length mismatch")
+        }
+        return pic_CachedVideo { value: pair.0.clone(), digest: pair.1.clone(), hit: true }
+    }
+    let packets: ba_edit.codec.Packets = pic_encode_gop_gpu(mut c, job.s, v, job.pixels.view_of(), plan, mut gpu)?
+    let expected: u64 = (job.s.at[1] - job.s.at[0]).to_u64()
+    if packets.units.len() != expected {
+        fail err("segment length mismatch")
+    }
+    let digest: str = pic_cache_store_packets(c.project.state.clone(), job.recipe.clone(), packets)?
+    pic_CachedVideo { value: packets, digest: digest, hit: false }
+}
+
+pub fn Cut.playlist_gpu_with(
+    c: Cut,
+    v: ba_edit.codec.Video,
+    mut gpu: ba_edit.compositor.GpuCompositor
+) -> (Vec<ba_edit.codec.Packets>, Vec<Segment>) needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { Error } {
+    let cc: Cut = c.clone()
+    let w: u32 = v.size[0]
+    let h: u32 = v.size[1]
+    let has_plan: bool = cc.linear || !cc.rasters.is_empty()
+    let plan_opt: Option<ba_edit.compositor.Compositor> = if has_plan {
+        .Some(pic_plan(cc.timeline.canvas, v.size, pic_grade_of(cc.timeline))?)
+    } else {
+        .None
+    }
+    let _limit: u64 = if has_plan || !cc.timeline.overlays.is_empty() {
+        let pixels: u64 = cc.timeline.canvas[0].to_u64() * cc.timeline.canvas[1].to_u64()
+        if cc.project.gpu && pixels <= 2073600u64 && ba_edit.parallel.workers(pixels) >= 12u64 && !cc.timeline.overlays.is_empty() {
+            2u64
+        } else {
+            1u64
+        }
+    } else {
+        let ww: u64 = ba_edit.parallel.workers(w.to_u64() * h.to_u64()) / 2u64
+        if ww < 1u64 { 1u64 } else { ww }
+    }
+    let recipes = std.BTreeMap.new<str, u64>()
+    let jobs = Vec.new<pic_Job>()
+    let indices = Vec.new<u64>()
+    let si: u64 = 0u64
+    while si < cc.spans.len() {
+        let s: Span = cc.spans[si]
+        let (recipe, pix) = pic_recipe(cc, s, v)?
+        let existing: Option<u64> = recipes.get_cloned(recipe.clone())
+        let idx: u64 = match existing {
+            .Some(x) => x,
+            .None => {
+                let new_i: u64 = jobs.len()
+                jobs.push(pic_Job { s: s, recipe: recipe.clone(), pixels: pix.clone() })
+                recipes.insert(recipe.clone(), new_i)
+                new_i
+            }
+        }
+        indices.push(idx)
+        si += 1u64
+    }
+    let results = Vec.with_capacity<pic_CachedVideo>(jobs.len())
+    let ji: u64 = 0u64
+    while ji < jobs.len() {
+        let job: pic_Job = jobs[ji].clone()
+        let res: pic_CachedVideo = pic_encode_job_gpu(mut cc, job, v, plan_opt, mut gpu)?
+        results.push(move res)
+        ji += 1u64
+    }
+    let packets = Vec.with_capacity<ba_edit.codec.Packets>(cc.spans.len())
+    let segments = Vec.with_capacity<Segment>(cc.spans.len())
+    let used = Vec.filled<bool>(jobs.len(), false)
+    let oi: u64 = 0u64
+    while oi < cc.spans.len() {
+        let s: Span = cc.spans[oi]
+        let idx: u64 = indices[oi]
+        let recipe: str = jobs[idx].recipe.clone()
+        let video: pic_CachedVideo = if !used[idx] {
+            used[idx] = true
+            pic_CachedVideo {
+                value: results[idx].value.clone(),
+                digest: results[idx].digest.clone(),
+                hit: results[idx].hit,
+            }
+        } else {
+            let again: Option<(ba_edit.codec.Packets, str)> = pic_cache_read_packets(cc.project.state.clone(), recipe.clone())
+            match again {
+                .Some(pair) => pic_CachedVideo { value: pair.0.clone(), digest: pair.1.clone(), hit: true },
+                .None => fail err("lost repeated GOP"),
+            }
+        }
+        let encoded: bool = !video.hit
+        segments.push(Segment { at: s.at, recipe: recipe, payload: video.digest.clone(), encoded: encoded })
+        packets.push(video.value)
+        oi += 1u64
+    }
+    (packets, segments)
+}
+
+pub fn Cut.playlist_gpu(
+    c: Cut,
+    v: ba_edit.codec.Video
+) -> (Vec<ba_edit.codec.Packets>, Vec<Segment>) needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { Error } {
+    if !c.project.gpu {
+        return Cut.playlist(c, v)?
+    }
+    let init: Result<ba_edit.compositor.GpuCompositor, Error> = try ba_edit.compositor.GpuCompositor.new()
+    match init {
+        .Ok(gpu) => {
+            let res: Result<(Vec<ba_edit.codec.Packets>, Vec<Segment>), Error> = try Cut.playlist_gpu_with(c.clone(), v, mut gpu)
+            ba_edit.compositor.GpuCompositor.destroy(move gpu)
+            match res {
+                .Ok(out) => out,
+                .Err(_) => Cut.playlist(c, v)?,
+            }
+        },
+        .Err(_) => Cut.playlist(c, v)?,
+    }
+}
+
+pub fn Cut.playlist_with_gpu(
+    c: Cut,
+    v: ba_edit.codec.Video
+) -> (Vec<ba_edit.codec.Packets>, Vec<Segment>) needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { Error } {
+    Cut.playlist_gpu(c, v)?
+}
+
+pub fn Cut.image_gpu_with(
+    c: Cut,
+    s: Span,
+    frame: u32,
+    v: ba_edit.codec.Video,
+    mut gpu: ba_edit.compositor.GpuCompositor
+) -> ba_imaging.RgbImage needs { std.sys.Fs, EditOs, graphics.gpu.Gpu } fails { Error } {
+    let cc: Cut = c.clone()
+    let res: Result<ba_imaging.RgbImage, Error> = try pic_image_gpu_impl(mut cc, s, frame, v, mut gpu)
+    match res {
+        .Ok(img) => img,
+        .Err(_) => Cut.image(c, s, frame, v)?,
+    }
+}
+
+pub fn Cut.image_gpu(
+    c: Cut,
+    s: Span,
+    frame: u32,
+    v: ba_edit.codec.Video
+) -> ba_imaging.RgbImage needs { std.sys.Fs, EditOs, graphics.gpu.Gpu } fails { Error } {
+    if !c.project.gpu {
+        return Cut.image(c, s, frame, v)?
+    }
+    let init: Result<ba_edit.compositor.GpuCompositor, Error> = try ba_edit.compositor.GpuCompositor.new()
+    match init {
+        .Ok(gpu) => {
+            let res: Result<ba_imaging.RgbImage, Error> = try Cut.image_gpu_with(c.clone(), s, frame, v, mut gpu)
+            ba_edit.compositor.GpuCompositor.destroy(move gpu)
+            match res {
+                .Ok(img) => img,
+                .Err(_) => Cut.image(c, s, frame, v)?,
+            }
+        },
+        .Err(_) => Cut.image(c, s, frame, v)?,
+    }
+}
+
+pub fn Cut.image_with_gpu(
+    c: Cut,
+    s: Span,
+    frame: u32,
+    v: ba_edit.codec.Video
+) -> ba_imaging.RgbImage needs { std.sys.Fs, EditOs, graphics.gpu.Gpu } fails { Error } {
+    Cut.image_gpu(c, s, frame, v)?
+}
+
+pub fn Cut.source_image_gpu_with(
+    c: Cut,
+    shot: str,
+    source: i32,
+    mut gpu: ba_edit.compositor.GpuCompositor
+) -> ba_imaging.RgbImage needs { std.sys.Fs, EditOs, graphics.gpu.Gpu } fails { Error } {
+    let cc: Cut = c.clone()
+    let res: Result<ba_imaging.RgbImage, Error> = try pic_source_image_gpu_impl(mut cc, shot, source, mut gpu)
+    match res {
+        .Ok(img) => img,
+        .Err(_) => Cut.source_image(c, shot, source)?,
+    }
+}
+
+pub fn Cut.source_image_gpu(
+    c: Cut,
+    shot: str,
+    source: i32
+) -> ba_imaging.RgbImage needs { std.sys.Fs, EditOs, graphics.gpu.Gpu } fails { Error } {
+    if !c.project.gpu {
+        return Cut.source_image(c, shot, source)?
+    }
+    let init: Result<ba_edit.compositor.GpuCompositor, Error> = try ba_edit.compositor.GpuCompositor.new()
+    match init {
+        .Ok(gpu) => {
+            let res: Result<ba_imaging.RgbImage, Error> = try Cut.source_image_gpu_with(c.clone(), shot, source, mut gpu)
+            ba_edit.compositor.GpuCompositor.destroy(move gpu)
+            match res {
+                .Ok(img) => img,
+                .Err(_) => Cut.source_image(c, shot, source)?,
+            }
+        },
+        .Err(_) => Cut.source_image(c, shot, source)?,
+    }
+}
+
+pub fn render_with_gpu(
+    c: Cut,
+    v: ba_edit.codec.Video
+) -> (Vec<ba_edit.codec.Packets>, Vec<Segment>) needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { Error } {
+    Cut.playlist_gpu(c, v)?
+}

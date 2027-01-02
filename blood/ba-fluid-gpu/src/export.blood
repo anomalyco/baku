@@ -1,0 +1,3292 @@
+namespace ba_fluid_gpu.export
+
+// CPU-side export of solved fluid surfaces and spray.
+//
+// Four sinks are implemented here, all strictly validated before a single byte
+// reaches the disk:
+// * `.bfluid` version-2 frame container (BFLD v2).
+// * binary little-endian `.ply` with position, normal and velocity properties.
+// * ASCII `.obj` with `v`, `vn` and triangle `f` records.
+// * the zero-disk Blender `ba_mesh_upload` payload.
+
+/// `.bfluid` magic number at byte offset 0.
+pub const BFLUID_MAGIC: [u8; 4] = [66u8, 70u8, 76u8, 68u8]
+/// Current version-2 `.bfluid` container version.
+pub const BFLUID_VERSION_V2: u32 = 2u32
+/// `.bfluid` container version written by this module.
+pub const BFLUID_VERSION: u32 = 2u32
+/// Size of the version-2 header prefix preceding the BLAKE3 checksum.
+pub const BFLUID_V2_HEADER_PREFIX_LEN: u64 = 64u64
+/// Size of the version-2 BLAKE3-256 header checksum.
+pub const BFLUID_V2_CHECKSUM_LEN: u64 = 32u64
+/// Size of the fixed version-2 `.bfluid` header in bytes.
+pub const BFLUID_V2_HEADER_LEN: u64 = 96u64
+
+/// Version-2 flag: MC positions use quantized `i32` delta-shuffled coordinates.
+pub const BFLUID_V2_FLAG_POS_QUANTIZED: u32 = 1u32
+/// Version-2 flag: MC normals are recomputed from decoded geometry.
+pub const BFLUID_V2_FLAG_RECOMPUTE_NORMALS: u32 = 2u32
+/// Version-2 flag: MC normals use octahedral signed-normalized 16-bit pairs.
+pub const BFLUID_V2_FLAG_NORMALS_OCT16: u32 = 4u32
+/// Version-2 flag: MC velocities use `f16` XOR-delta shuffled planes.
+pub const BFLUID_V2_FLAG_VEL_F16: u32 = 8u32
+/// Version-2 flag: a packed 2-bit per-triangle meshopt corner-rotation chunk follows.
+pub const BFLUID_V2_FLAG_INDEX_ROTATIONS: u32 = 16u32
+/// Version-2 flag: ballistic spheres use quantized centres, `f16` radii and velocities.
+pub const BFLUID_V2_FLAG_SPHERES_QUANTIZED: u32 = 32u32
+/// Version-2 flag: whitewater positions use quantized `i32` delta-shuffled coordinates.
+pub const BFLUID_V2_FLAG_WW_POS_QUANTIZED: u32 = 64u32
+/// Version-2 flag: whitewater velocities use `f16` XOR-delta shuffled planes.
+pub const BFLUID_V2_FLAG_WW_VEL_F16: u32 = 128u32
+/// Version-2 flag: whitewater radii use a shared `u16` quantization step.
+pub const BFLUID_V2_FLAG_WW_RADIUS_U16: u32 = 256u32
+/// Version-2 flag: whitewater initial lifetimes use `f16` plus a cap sentinel.
+pub const BFLUID_V2_FLAG_WW_LIFETIME_F16: u32 = 512u32
+/// Version-2 flag: whitewater remaining lifetimes are derived from one drop time.
+pub const BFLUID_V2_FLAG_WW_DERIVE_LIFE: u32 = 1024u32
+/// Version-2 flag: whitewater stable pool slots use `u32` delta-shuffled values.
+pub const BFLUID_V2_FLAG_WW_SLOT_U32_DELTA: u32 = 2048u32
+/// Version-2 flag: sparse `oct16` normal overrides applied after recompute normals.
+pub const BFLUID_V2_FLAG_NORMAL_OVERRIDES: u32 = 4096u32
+/// Version-2 flag: section 5 holds canonical 48 B `BallisticDroplet` SoA columns.
+pub const BFLUID_V2_FLAG_DROPLETS: u32 = 1u32 << 13u32
+/// Version-2 flag: droplet centres use quantized `i32` delta-shuffled coordinates.
+pub const BFLUID_V2_FLAG_DROPLET_POS_QUANTIZED: u32 = 1u32 << 14u32
+/// Version-2 flag: droplet velocities use `f16` XOR-shuffled planes.
+pub const BFLUID_V2_FLAG_DROPLET_VEL_F16: u32 = 1u32 << 15u32
+/// Version-2 flag: droplet stretch uses exact canonical Q10 `i16` delta-shuffled planes.
+pub const BFLUID_V2_FLAG_DROPLET_STRETCH_LOG2: u32 = 1u32 << 16u32
+/// Version-2 flag: droplet `osc_amp` and `age` use canonical `f16` bits XOR-shuffled.
+pub const BFLUID_V2_FLAG_DROPLET_META_F16: u32 = 1u32 << 17u32
+/// Version-2 flag: angular velocity columns `x,y,z` follow the droplet `id` column.
+pub const BFLUID_V2_FLAG_DROPLET_HAS_ANGVEL: u32 = 1u32 << 18u32
+/// Version-2 flag: droplet angular velocity uses `f16` XOR-shuffled planes.
+pub const BFLUID_V2_FLAG_DROPLET_ANGVEL_F16: u32 = 1u32 << 19u32
+/// Version-2 flag: droplet radii use `u16` log2 Q11 byte-shuffled codes.
+pub const BFLUID_V2_FLAG_DROPLET_RADIUS_LOG2_U16: u32 = 1u32 << 20u32
+/// Version-2 flag: droplet rows are permuted into sorted order.
+pub const BFLUID_V2_FLAG_DROPLET_SORTED: u32 = 1u32 << 21u32
+/// Version-2 flag: sorted droplet rows are in 3D Morton order.
+pub const BFLUID_V2_FLAG_DROPLET_MORTON: u32 = 1u32 << 22u32
+
+/// All version-2 flags defined by this module.
+pub const BFLUID_V2_KNOWN_FLAGS: u32 = (1u32 << 23u32) - 1u32
+priv const BFLUID_V2_WW_FLAGS: u32 = 4032u32
+priv const BFLUID_V2_MC_VERTEX_FLAGS: u32 = 4111u32
+priv const BFLUID_V2_DROPLET_FLAGS: u32 = 8380416u32
+priv const BFLUID_V2_DROPLET_SUB_FLAGS: u32 = 8372224u32
+priv const WW_LIFETIME_CAP_SENTINEL: u16 = 65535u16
+
+/// Bytes of position/normal/velocity data stored per vertex (3 floats each).
+priv const VERTEX_STRIDE: u64 = 36u64
+
+/// Vertices in the expanded ballistic sphere (42v/80t icosphere).
+pub const BALLISTIC_SPHERE_VERTICES: u64 = 42u64
+/// Triangles in the expanded ballistic sphere (42v/80t icosphere).
+pub const BALLISTIC_SPHERE_TRIANGLES: u64 = 80u64
+/// Indices in the expanded ballistic sphere (42v/80t icosphere).
+pub const BALLISTIC_SPHERE_INDICES: u64 = 240u64
+
+/// One exported simulation frame: surface mesh plus surviving spray/foam/bubbles.
+@derive(Eq)
+pub struct BfluidFrame {
+    /// Simulation frame index this payload was extracted from.
+    pub frame: u32 = 0u32
+    /// Extracted surface mesh.
+    pub mesh: ba_fluid_gpu.FluidMesh = ba_fluid_gpu.FluidMesh {}
+    /// Active secondary whitewater particles.
+    pub whitewater: Vec<ba_fluid_gpu.GpuWhitewater> = []
+}
+
+pub fn BfluidFrame.default() -> BfluidFrame {
+    BfluidFrame {}
+}
+
+/// Options controlling `BFLD` version-2 cache encoding.
+@derive(Copy, Eq, Show)
+pub struct BfluidWriteOptions {
+    pub compression: ba_fluid_gpu.config.CacheCompression = .VisuallyLossless
+    /// Quantization step in metres for visually lossless positions.
+    pub pos_step: Option<f32> = .None
+    /// Rigid domain transform stored in the v2 header.
+    pub transform: ba_fluid_gpu.transform.DomainTransform
+    /// Optional solver `drop_time` for deriving whitewater `life`.
+    pub ww_drop_time: Option<f32> = .None
+    /// Optional exact solver whitewater radius quantum (`radius_limit / 4095.0`).
+    pub ww_radius_step: Option<f32> = .None
+    /// Optional solver whitewater lifetime cap (`lifetime_s`).
+    pub ww_lifetime_cap: Option<f32> = .None
+    /// Sort droplet rows by id (never applied in `Lossless`).
+    pub sort_droplets: bool = false
+    /// Sort droplet rows by 3D Morton code of the centre (never applied in `Lossless`).
+    pub sort_droplets_morton: bool = false
+    /// Store droplet `osc_amp`/`age` as exact f32 instead of canonical f16 bits.
+    pub exact_meta: bool = false
+}
+
+/// Default visually lossless options with identity transform.
+pub fn BfluidWriteOptions.default() -> BfluidWriteOptions {
+    BfluidWriteOptions {
+        compression: .VisuallyLossless,
+        pos_step: .None,
+        transform: ba_fluid_gpu.transform.DomainTransform.identity(),
+        ww_drop_time: .None,
+        ww_radius_step: .None,
+        ww_lifetime_cap: .None,
+        sort_droplets: false,
+        sort_droplets_morton: false,
+        exact_meta: false,
+    }
+}
+
+/// Bit-exact round-trip options.
+pub fn BfluidWriteOptions.lossless() -> BfluidWriteOptions {
+    BfluidWriteOptions {
+        compression: .Lossless,
+        pos_step: .None,
+        transform: ba_fluid_gpu.transform.DomainTransform.identity(),
+        ww_drop_time: .None,
+        ww_radius_step: .None,
+        ww_lifetime_cap: .None,
+        sort_droplets: false,
+        sort_droplets_morton: false,
+        exact_meta: false,
+    }
+}
+
+/// Parsed header of a version-2 `.bfluid` frame.
+@derive(Eq, Show)
+pub struct BfluidHeader {
+    pub version: u32 = 0u32
+    pub frame: u32 = 0u32
+    pub mc_vertices: u64 = 0u64
+    pub mc_indices: u64 = 0u64
+    pub sphere_count: u64 = 0u64
+    pub whitewater_count: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub transform: ba_fluid_gpu.transform.DomainTransform
+}
+
+/// True when header `sphere_count` addresses canonical ballistic droplets.
+pub fn BfluidHeader.has_droplets(h: BfluidHeader) -> bool {
+    (h.flags & BFLUID_V2_FLAG_DROPLETS) != 0u32
+}
+
+/// Total mesh vertices after expanding ballistic spheres.
+pub fn BfluidHeader.expanded_vertices(h: BfluidHeader) -> Option<u64> {
+    if h.has_droplets() {
+        return .None
+    }
+    let products_r = try ba_fluid_gpu.checked_mul_u64(h.sphere_count, BALLISTIC_SPHERE_VERTICES, ".bfluid header")
+    let products = match products_r {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let total_r = try ba_fluid_gpu.checked_add_u64(products, h.mc_vertices, ".bfluid header")
+    let total = match total_r {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    return .Some(total)
+}
+
+/// Total mesh triangles after expanding ballistic spheres.
+pub fn BfluidHeader.expanded_triangles(h: BfluidHeader) -> Option<u64> {
+    if h.has_droplets() {
+        return .None
+    }
+    let products_r = try ba_fluid_gpu.checked_mul_u64(h.sphere_count, BALLISTIC_SPHERE_TRIANGLES, ".bfluid header")
+    let products = match products_r {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let total_r = try ba_fluid_gpu.checked_add_u64(products, h.mc_indices / 3u64, ".bfluid header")
+    let total = match total_r {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    return .Some(total)
+}
+
+/// Parsed `.bfluid` frame with ballistic spheres left unexpanded.
+@derive(Eq)
+pub struct BfluidParts {
+    pub version: u32 = 0u32
+    pub frame: u32 = 0u32
+    pub mesh: ba_fluid_gpu.FluidMesh = ba_fluid_gpu.FluidMesh {}
+    pub ballistic_spheres: Vec<ba_fluid_gpu.BallisticSphere> = []
+    pub whitewater: Vec<ba_fluid_gpu.GpuWhitewater> = []
+    pub transform: ba_fluid_gpu.transform.DomainTransform
+    pub droplets: Vec<ba_fluid_gpu.droplet_physics.BallisticDroplet> = []
+    pub droplet_ang_vel: Vec<[f32; 3]> = []
+    pub droplet_exact_stretch: Vec<[f32; 2]> = []
+}
+
+pub fn BfluidParts.default() -> BfluidParts {
+    BfluidParts {
+        version: 0u32,
+        frame: 0u32,
+        mesh: ba_fluid_gpu.FluidMesh {},
+        ballistic_spheres: [],
+        whitewater: [],
+        transform: ba_fluid_gpu.transform.DomainTransform.identity(),
+        droplets: [],
+        droplet_ang_vel: [],
+        droplet_exact_stretch: [],
+    }
+}
+
+/// Expand the unexpanded ballistic spheres and droplets onto the surface mesh.
+pub fn BfluidParts.into_frame(move p: BfluidParts) -> BfluidFrame fails { ba_fluid_gpu.FluidError } {
+    let BfluidParts {
+        version: _,
+        frame,
+        mesh,
+        ballistic_spheres,
+        whitewater,
+        transform,
+        droplets,
+        droplet_ang_vel: _,
+        droplet_exact_stretch,
+    } = move p
+    ba_fluid_gpu.mesh_ops.append_ballistic_spheres(mut mesh, ballistic_spheres.view_of(), transform)?
+    if !droplets.is_empty() {
+        let bank = ba_fluid_gpu.droplet_bank.ArchetypeBank.new()
+        ba_fluid_gpu.bainst.expand_droplets_to_mesh_with_stretch(mut mesh, droplets.view_of(), droplet_exact_stretch.view_of(), 0u8, mut bank)?
+    }
+    BfluidFrame { frame: frame, mesh: move mesh, whitewater: move whitewater }
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_visually_lossless(options: BfluidWriteOptions) -> bool {
+    match options.compression {
+        .VisuallyLossless => true,
+        .Lossless => false,
+    }
+}
+
+priv fn is_lossless(options: BfluidWriteOptions) -> bool {
+    match options.compression {
+        .Lossless => true,
+        .VisuallyLossless => false,
+    }
+}
+
+/// Exact "is this exactly 0, 1 or 2" test for the whitewater kind lane.
+priv fn whitewater_kind_is_valid(kind: f32) -> bool {
+    if !std.f32.is_finite(kind) {
+        return false
+    }
+    let rounded = kind.to_i32()
+    if rounded < 0i32 || rounded > 2i32 {
+        return false
+    }
+    std.f32.to_bits(kind) == std.f32.to_bits(rounded.to_f32())
+}
+
+/// Shorthand geometry/format failure.
+priv fn invalid_geom(message: str) -> ba_fluid_gpu.FluidError {
+    ba_fluid_gpu.err_geom(message)
+}
+
+/// A single vectorizable reduction on the hot path.
+pub fn all_finite(values: [f32]) -> bool {
+    let finite = true
+    for value in values {
+        if !std.f32.is_finite(value) {
+            finite = false
+        }
+    }
+    finite
+}
+
+priv fn vec3_column_finite(values: [[f32; 3]]) -> bool {
+    for v in values {
+        if !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_mesh_column(values: [[f32; 3]], name: str) fails { ba_fluid_gpu.FluidError } {
+    let i = 0u64
+    while i < values.len() {
+        let v = values[i]
+        let j = 0u64
+        while j < 3u64 {
+            if !std.f32.is_finite(v[j]) {
+                fail invalid_geom("mesh vertex ${i / 3u64} $name component $j is not finite (${v[j]})")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Validate a mesher mesh before export.
+pub fn validate_mesh(mesh: ba_fluid_gpu.FluidMesh) fails { ba_fluid_gpu.FluidError } {
+    let vertex_count = mesh.positions.len()
+    if mesh.normals.len() != vertex_count {
+        fail invalid_geom("mesh has $vertex_count positions but ${mesh.normals.len()} normals")
+    }
+    if mesh.velocities.len() != vertex_count {
+        fail invalid_geom("mesh has $vertex_count positions but ${mesh.velocities.len()} velocities")
+    }
+    if mesh.indices.len() % 3u64 != 0u64 {
+        fail invalid_geom("mesh has ${mesh.indices.len()} indices, which is not a multiple of 3 (triangles only)")
+    }
+    validate_mesh_column(mesh.positions.view_of(), "position")?
+    validate_mesh_column(mesh.normals.view_of(), "normal")?
+    validate_mesh_column(mesh.velocities.view_of(), "velocity")?
+    let i = 0u64
+    while i < mesh.indices.len() {
+        if mesh.indices[i].to_u64() >= vertex_count {
+            fail invalid_geom("mesh triangle ${i / 3u64} corner ${i % 3u64} indexes vertex ${mesh.indices[i]}, but only $vertex_count vertices exist")
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian primitives
+// ---------------------------------------------------------------------------
+
+priv fn push_u32(mut out: Vec<u8>, value: u32) {
+    out.push((value & 255u32).to_u8())
+    out.push(((value >> 8u32) & 255u32).to_u8())
+    out.push(((value >> 16u32) & 255u32).to_u8())
+    out.push(((value >> 24u32) & 255u32).to_u8())
+}
+
+priv fn push_f32(mut out: Vec<u8>, value: f32) {
+    push_u32(mut out, std.f32.to_bits(value))
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, value: u64) {
+    out.push((value & 255u64).to_u8())
+    out.push(((value >> 8u64) & 255u64).to_u8())
+    out.push(((value >> 16u64) & 255u64).to_u8())
+    out.push(((value >> 24u64) & 255u64).to_u8())
+    out.push(((value >> 32u64) & 255u64).to_u8())
+    out.push(((value >> 40u64) & 255u64).to_u8())
+    out.push(((value >> 48u64) & 255u64).to_u8())
+    out.push(((value >> 56u64) & 255u64).to_u8())
+}
+
+priv fn push_u8x4(mut out: Vec<u8>, arr: [u8; 4]) {
+    out.push(arr[0])
+    out.push(arr[1])
+    out.push(arr[2])
+    out.push(arr[3])
+}
+
+priv fn push_u8x28(mut out: Vec<u8>, arr: [u8; 28]) {
+    let i = 0u64
+    while i < 28u64 {
+        out.push(arr[i])
+        i += 1u64
+    }
+}
+
+priv fn push_u8x32(mut out: Vec<u8>, arr: [u8; 32]) {
+    let i = 0u64
+    while i < 32u64 {
+        out.push(arr[i])
+        i += 1u64
+    }
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    let bs = std.bytes.of_str(s)
+    for b in bs {
+        out.push(b)
+    }
+}
+
+priv fn push_meta4(mut body: Vec<u8>, a: f32, b: f32, c: f32, d: f32) {
+    push_f32(mut body, a)
+    push_f32(mut body, b)
+    push_f32(mut body, c)
+    push_f32(mut body, d)
+}
+
+priv fn push_meta5(mut body: Vec<u8>, a: f32, b: f32, c: f32, d: f32, e: f32) {
+    push_f32(mut body, a)
+    push_f32(mut body, b)
+    push_f32(mut body, c)
+    push_f32(mut body, d)
+    push_f32(mut body, e)
+}
+
+priv fn append_chunk_ref(mut body: Vec<u8>, raw: [u8]) {
+    let (chunk_codec, data) = ba_fluid_gpu.codec.encode_chunk(raw)
+    ba_fluid_gpu.codec.write_encoded_chunk(mut body, chunk_codec, data.view_of())
+}
+
+priv fn encode_f32_vec3_plane(values: [[f32; 3]], axis: u64) -> Vec<u8> {
+    let plane = Vec.with_capacity<f32>(values.len())
+    for v in values {
+        plane.push(v[axis])
+    }
+    ba_fluid_gpu.codec.encode_f32_xor_shuf(plane.view_of())
+}
+
+priv fn encode_f32_whitewater_plane(particles: [ba_fluid_gpu.GpuWhitewater], which: u32, axis: u64) -> Vec<u8> {
+    let plane = Vec.with_capacity<f32>(particles.len())
+    for p in particles {
+        if which == 0u32 {
+            plane.push(p.pos_life[axis])
+        } else if which == 1u32 {
+            plane.push(p.vel_kind[axis])
+        } else {
+            plane.push(p.meta[axis])
+        }
+    }
+    ba_fluid_gpu.codec.encode_f32_xor_shuf(plane.view_of())
+}
+
+priv fn encode_f32_sphere_centre_plane(spheres: [ba_fluid_gpu.BallisticSphere], axis: u64) -> Vec<u8> {
+    let plane = Vec.with_capacity<f32>(spheres.len())
+    for sphere in spheres {
+        plane.push(sphere.centre[axis])
+    }
+    ba_fluid_gpu.codec.encode_f32_xor_shuf(plane.view_of())
+}
+
+priv fn encode_f32_sphere_radius_plane(spheres: [ba_fluid_gpu.BallisticSphere]) -> Vec<u8> {
+    let plane = Vec.with_capacity<f32>(spheres.len())
+    for sphere in spheres {
+        plane.push(sphere.radius)
+    }
+    ba_fluid_gpu.codec.encode_f32_xor_shuf(plane.view_of())
+}
+
+priv fn encode_f32_sphere_velocity_plane(spheres: [ba_fluid_gpu.BallisticSphere], axis: u64) -> Vec<u8> {
+    let plane = Vec.with_capacity<f32>(spheres.len())
+    for sphere in spheres {
+        plane.push(sphere.velocity[axis])
+    }
+    ba_fluid_gpu.codec.encode_f32_xor_shuf(plane.view_of())
+}
+
+priv fn try_encode_f16_vec3_plane(values: [[f32; 3]], axis: u64) -> Option<Vec<u8>> {
+    let bits = Vec.with_capacity<u16>(values.len())
+    for v in values {
+        match ba_fluid_gpu.codec.f32_to_f16_finite(v[axis]) {
+            .Some(b) => bits.push(b),
+            .None => return .None,
+        }
+    }
+    return .Some(ba_fluid_gpu.codec.encode_u16_xor_shuf(bits.view_of()))
+}
+
+priv fn try_encode_f16_whitewater_plane(particles: [ba_fluid_gpu.GpuWhitewater], which: u32, axis: u64) -> Option<Vec<u8>> {
+    let bits = Vec.with_capacity<u16>(particles.len())
+    for p in particles {
+        let v = if which == 0u32 {
+            p.pos_life[axis]
+        } else if which == 1u32 {
+            p.vel_kind[axis]
+        } else {
+            p.meta[axis]
+        }
+        match ba_fluid_gpu.codec.f32_to_f16_finite(v) {
+            .Some(b) => bits.push(b),
+            .None => return .None,
+        }
+    }
+    return .Some(ba_fluid_gpu.codec.encode_u16_xor_shuf(bits.view_of()))
+}
+
+priv fn try_encode_f16_sphere_velocity_plane(spheres: [ba_fluid_gpu.BallisticSphere], axis: u64) -> Option<Vec<u8>> {
+    let bits = Vec.with_capacity<u16>(spheres.len())
+    for sphere in spheres {
+        match ba_fluid_gpu.codec.f32_to_f16_finite(sphere.velocity[axis]) {
+            .Some(b) => bits.push(b),
+            .None => return .None,
+        }
+    }
+    return .Some(ba_fluid_gpu.codec.encode_u16_xor_shuf(bits.view_of()))
+}
+
+/// Reject non-finite lanes and unknown whitewater kinds before encoding.
+priv fn validate_whitewater(particles: [ba_fluid_gpu.GpuWhitewater]) fails { ba_fluid_gpu.FluidError } {
+    let index = 0u64
+    while index < particles.len() {
+        let particle = particles[index]
+        let names: [str; 3] = ["position/lifetime", "velocity/kind", "metadata"]
+        let lane = 0u64
+        while lane < 3u64 {
+            let name = names[lane]
+            let group = 0u64
+            while group < 4u64 {
+                let value = if lane == 0u64 {
+                    particle.pos_life[group]
+                } else if lane == 1u64 {
+                    particle.vel_kind[group]
+                } else {
+                    particle.meta[group]
+                }
+                if !std.f32.is_finite(value) {
+                    fail invalid_geom("whitewater particle $index $name component $group is not finite ($value)")
+                }
+                group += 1u64
+            }
+            lane += 1u64
+        }
+        let kind = particle.vel_kind[3]
+        if !whitewater_kind_is_valid(kind) {
+            fail invalid_geom("whitewater particle $index has kind $kind, expected 0 (spray), 1 (foam) or 2 (bubble)")
+        }
+        index += 1u64
+    }
+}
+
+priv fn validate_export_transform(transform: ba_fluid_gpu.transform.DomainTransform) fails { ba_fluid_gpu.FluidError } {
+    let _ok = transform.validate() catch {
+        e => fail invalid_geom(".bfluid v2 transform is invalid: $e")
+    }
+}
+
+priv fn validate_ballistic_spheres(spheres: [ba_fluid_gpu.BallisticSphere], transform: ba_fluid_gpu.transform.DomainTransform) fails { ba_fluid_gpu.FluidError } {
+    let index = 0u64
+    while index < spheres.len() {
+        let sphere = spheres[index]
+        let axis = 0u64
+        while axis < 3u64 {
+            if !std.f32.is_finite(sphere.centre[axis]) {
+                fail invalid_geom("ballistic sphere $index centre component $axis is not finite (${sphere.centre[axis]})")
+            }
+            axis += 1u64
+        }
+        let axis2 = 0u64
+        while axis2 < 3u64 {
+            if !std.f32.is_finite(sphere.velocity[axis2]) {
+                fail invalid_geom("ballistic sphere $index velocity component $axis2 is not finite (${sphere.velocity[axis2]})")
+            }
+            axis2 += 1u64
+        }
+        if !std.f32.is_finite(sphere.radius) || sphere.radius < 0.0f32 {
+            fail invalid_geom("ballistic sphere $index radius ${sphere.radius} must be finite and >= 0")
+        }
+        if !ba_fluid_gpu.mesh_ops.sphere_expansion_is_finite(sphere, transform) {
+            fail invalid_geom("ballistic sphere $index expands to non-finite vertex coordinates")
+        }
+        index += 1u64
+    }
+}
+
+priv fn checked_column_bytes(count: u64, stride: u64, label: str) -> u64 fails { ba_fluid_gpu.FluidError } {
+    ba_fluid_gpu.checked_mul_u64(count, stride, "$label: byte length overflows size")?
+}
+
+priv fn normal_fallback(transform: ba_fluid_gpu.transform.DomainTransform) -> [f32; 3] {
+    if transform.is_identity() {
+        [0.0f32, 0.0f32, 1.0f32]
+    } else {
+        transform.dir_local_to_world([0.0f32, 0.0f32, 1.0f32])
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct QuantizedMeta {
+    pub origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub step: f32 = 0.0f32
+}
+
+priv struct QuantizedVec3 {
+    pub origin: [f32; 3]
+    pub step: f32
+    pub planes: [Vec<u8>; 3]
+}
+
+priv fn validate_quantized_meta(origin: [f32; 3], step: f32, label: str) fails { ba_fluid_gpu.FluidError } {
+    let a = 0u64
+    while a < 3u64 {
+        if !std.f32.is_finite(origin[a]) {
+            fail invalid_geom("$label: quantization origin must be finite")
+        }
+        a += 1u64
+    }
+    if !std.f32.is_finite(step) || step <= 0.0f32 {
+        fail invalid_geom("$label: quantization step must be finite and > 0, got $step")
+    }
+}
+
+priv fn read_quantized_meta(bytes: [u8], mut offset: u64, label: str) -> QuantizedMeta fails { ba_fluid_gpu.FluidError } {
+    let ox = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, label)?
+    let oy = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, label)?
+    let oz = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, label)?
+    let step = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, label)?
+    let origin = [ox, oy, oz]
+    validate_quantized_meta(origin, step, label)?
+    QuantizedMeta { origin, step }
+}
+
+priv fn decode_ww_radius_u16(code: u16, step: f32) -> f32 {
+    code.to_f32() * step
+}
+
+priv fn ww_derived_life(lifetime: f32, birth: f32, drop_time: f32) -> f32 {
+    lifetime - std.f32.max(drop_time - birth, 0.0f32)
+}
+
+priv struct WwRadiusPlan {
+    pub step: f32
+    pub codes: Vec<u16>
+}
+
+priv struct WwLifetimePlan {
+    pub cap: f32
+    pub codes: Vec<u16>
+    pub decoded: Vec<f32>
+}
+
+@derive(Copy)
+priv struct WwLifePlan {
+    pub drop_time: f32
+}
+
+priv struct WwScalarPlans {
+    pub radius: Option<WwRadiusPlan> = .None
+    pub lifetime: Option<WwLifetimePlan> = .None
+    pub life: Option<WwLifePlan> = .None
+    pub decoded_lifetimes: Vec<f32> = []
+}
+
+priv fn plan_ww_radius(particles: [ba_fluid_gpu.GpuWhitewater], options: BfluidWriteOptions) -> Option<WwRadiusPlan> {
+    if particles.is_empty() {
+        return .None
+    }
+    if options.ww_radius_step is .Some(step) && std.f32.is_finite(step) && step > 0.0f32 {
+        let step_d = step.to_f64()
+        let codes = Vec.with_capacity<u16>(particles.len())
+        let exact = for particle in particles {
+            let radius = particle.meta[0]
+            let q = std.f64.round(radius.to_f64() / step_d)
+            if !std.f64.is_finite(q) || q < 0.0f64 || q > 65535.0f64 {
+                break false
+            }
+            let code = q.to_u16()
+            let decoded = code.to_f32() * step
+            if std.f32.to_bits(decoded) != std.f32.to_bits(radius) {
+                break false
+            }
+            codes.push(code)
+        } else {
+            true
+        }
+        if exact {
+            return .Some(WwRadiusPlan { step: step, codes: move codes })
+        }
+    }
+    if !is_visually_lossless(options) {
+        return .None
+    }
+    for particle in particles {
+        if !std.f32.is_finite(particle.meta[0]) || particle.meta[0] < 0.0f32 {
+            return .None
+        }
+    }
+    let max_r = 0.0f32
+    let min_pos_r = 0.0f32
+    let has_pos = false
+    for particle in particles {
+        let radius = particle.meta[0]
+        if radius > max_r {
+            max_r = radius
+        }
+        if radius > 0.0f32 && (!has_pos || radius < min_pos_r) {
+            min_pos_r = radius
+            has_pos = true
+        }
+    }
+    if max_r == 0.0f32 {
+        return .Some(WwRadiusPlan { step: 1.0f32, codes: Vec.filled<u16>(particles.len(), 0u16) })
+    }
+    let step = (max_r.to_f64() / 65535.0f64).to_f32()
+    if !std.f32.is_finite(step) || step <= 0.0f32 {
+        return .None
+    }
+    if has_pos && min_pos_r < step * 0.5f32 {
+        return .None
+    }
+    let codes = Vec.with_capacity<u16>(particles.len())
+    for particle in particles {
+        let radius = particle.meta[0]
+        let code = 0u16
+        if radius != 0.0f32 {
+            let q = std.f64.round(radius.to_f64() / step.to_f64())
+            if !std.f64.is_finite(q) || q < 1.0f64 || q > 65535.0f64 {
+                return .None
+            }
+            code = q.to_u16()
+            let decoded = code.to_f32() * step
+            if !std.f32.is_finite(decoded) || decoded <= 0.0f32 {
+                return .None
+            }
+        }
+        codes.push(code)
+    }
+    return .Some(WwRadiusPlan { step: step, codes: move codes })
+}
+
+priv fn plan_ww_lifetime(particles: [ba_fluid_gpu.GpuWhitewater], options: BfluidWriteOptions) -> Option<WwLifetimePlan> {
+    if particles.is_empty() {
+        return .None
+    }
+    let cap = 0.0f32
+    let have_cap = false
+    if options.ww_lifetime_cap is .Some(c) && std.f32.is_finite(c) {
+        cap = c
+        have_cap = true
+    }
+    if !have_cap {
+        let max_lifetime = std.f32.NEG_INFINITY
+        for particle in particles {
+            if std.f32.is_finite(particle.meta[1]) {
+                max_lifetime = std.f32.max(max_lifetime, particle.meta[1])
+            }
+        }
+        if !std.f32.is_finite(max_lifetime) {
+            return .None
+        }
+        cap = max_lifetime
+    }
+    let visually_lossless = is_visually_lossless(options)
+    let codes = Vec.with_capacity<u16>(particles.len())
+    let decoded = Vec.with_capacity<f32>(particles.len())
+    let index = 0u64
+    while index < particles.len() {
+        let lifetime = particles[index].meta[1]
+        if !std.f32.is_finite(lifetime) {
+            return .None
+        }
+        let code = 0u16
+        let decoded_lifetime = 0.0f32
+        if std.f32.to_bits(lifetime) == std.f32.to_bits(cap) {
+            code = WW_LIFETIME_CAP_SENTINEL
+            decoded_lifetime = cap
+        } else {
+            let bits = match ba_fluid_gpu.codec.f32_to_f16_finite(lifetime) {
+                .Some(b) => b,
+                .None => return .None,
+            }
+            let value_r = try ba_fluid_gpu.codec.f16_bits_to_f32_finite(bits, "bfluid v2 whitewater lifetimes", index)
+            let value = match value_r {
+                .Ok(v) => v,
+                .Err(_) => return .None,
+            }
+            code = bits
+            decoded_lifetime = value
+        }
+        if visually_lossless {
+            if lifetime > 0.0f32 && decoded_lifetime <= 0.0f32 {
+                return .None
+            }
+        } else {
+            if std.f32.to_bits(decoded_lifetime) != std.f32.to_bits(lifetime) {
+                return .None
+            }
+        }
+        codes.push(code)
+        decoded.push(decoded_lifetime)
+        index += 1u64
+    }
+    return .Some(WwLifetimePlan { cap: cap, codes: move codes, decoded: move decoded })
+}
+
+priv fn plan_ww_life(particles: [ba_fluid_gpu.GpuWhitewater], decoded_lifetimes: [f32], options: BfluidWriteOptions) -> Option<WwLifePlan> {
+    if particles.is_empty() || decoded_lifetimes.len() != particles.len() {
+        return .None
+    }
+    let drop_time = 0.0f32
+    let have_drop = false
+    if options.ww_drop_time is .Some(t) && std.f32.is_finite(t) {
+        drop_time = t
+        have_drop = true
+    } else {
+        let index = 0u64
+        while index < particles.len() {
+            let particle = particles[index]
+            if particle.pos_life[3] < particle.meta[1] {
+                let time = particle.meta[2] + (particle.meta[1] - particle.pos_life[3])
+                if std.f32.is_finite(time) {
+                    drop_time = time
+                    have_drop = true
+                    break
+                }
+            }
+            index += 1u64
+        }
+    }
+    if !have_drop {
+        return .None
+    }
+    if !std.f32.is_finite(drop_time) {
+        return .None
+    }
+    let visually_lossless = is_visually_lossless(options)
+    let index = 0u64
+    while index < particles.len() {
+        let particle = particles[index]
+        let lifetime = decoded_lifetimes[index]
+        let remaining = ww_derived_life(lifetime, particle.meta[2], drop_time)
+        if !std.f32.is_finite(remaining) {
+            return .None
+        }
+        if visually_lossless {
+            if (remaining > 0.0f32) != (particle.pos_life[3] > 0.0f32) {
+                return .None
+            }
+            let tolerance = 1.0e-4f32 * std.f32.max(std.f32.abs(particle.meta[1]), 1.0f32)
+            if std.f32.abs(remaining - particle.pos_life[3]) > tolerance {
+                return .None
+            }
+        } else {
+            if std.f32.to_bits(remaining) != std.f32.to_bits(particle.pos_life[3]) {
+                return .None
+            }
+        }
+        index += 1u64
+    }
+    return .Some(WwLifePlan { drop_time })
+}
+
+priv fn plan_ww_scalars(particles: [ba_fluid_gpu.GpuWhitewater], options: BfluidWriteOptions) -> WwScalarPlans {
+    let decoded_lifetimes = Vec.with_capacity<f32>(particles.len())
+    for particle in particles {
+        decoded_lifetimes.push(particle.meta[1])
+    }
+    let radius = plan_ww_radius(particles, options)
+    let lifetime_plan = plan_ww_lifetime(particles, options)
+    let lifetime_result: Option<WwLifetimePlan> = .None
+    let life: Option<WwLifePlan> = plan_ww_life(particles, decoded_lifetimes.view_of(), options)
+    if lifetime_plan is .Some(plan) {
+        let k = 0u64
+        while k < plan.decoded.len() && k < decoded_lifetimes.len() {
+            decoded_lifetimes[k] = plan.decoded[k]
+            k += 1u64
+        }
+        life = plan_ww_life(particles, decoded_lifetimes.view_of(), options)
+        let mismatch = false
+        if is_visually_lossless(options) && life is .None {
+            let j = 0u64
+            while j < particles.len() && j < plan.decoded.len() {
+                let particle = particles[j]
+                let lt_q = plan.decoded[j]
+                if particle.pos_life[3] <= particle.meta[1] + 1.0e-5f32 && particle.pos_life[3] > lt_q + 1.0e-5f32 {
+                    mismatch = true
+                    break
+                }
+                j += 1u64
+            }
+        }
+        if mismatch {
+            let k2 = 0u64
+            while k2 < particles.len() && k2 < decoded_lifetimes.len() {
+                decoded_lifetimes[k2] = particles[k2].meta[1]
+                k2 += 1u64
+            }
+            life = plan_ww_life(particles, decoded_lifetimes.view_of(), options)
+        } else {
+            lifetime_result = .Some(plan.clone())
+        }
+    }
+    WwScalarPlans {
+        radius: move radius,
+        lifetime: move lifetime_result,
+        life: move life,
+        decoded_lifetimes: move decoded_lifetimes,
+    }
+}
+
+/// Update whitewater scalar lanes in-place to the exact values a visually
+/// lossless v2 cache would decode.
+pub fn apply_whitewater_scalar_quantization(mut points: Vec<ba_fluid_gpu.GpuWhitewater>, options: BfluidWriteOptions) {
+    if points.is_empty() || is_lossless(options) {
+        return
+    }
+    let plans = plan_ww_scalars(points.view_of(), options)
+    let WwScalarPlans { radius, lifetime, life, decoded_lifetimes } = move plans
+    if radius is .Some(plan) {
+        let index = 0u64
+        while index < points.len() {
+            let p = points[index]
+            p.meta[0] = decode_ww_radius_u16(plan.codes[index], plan.step)
+            points[index] = p
+            index += 1u64
+        }
+    }
+    if lifetime is .Some(plan) {
+        let index = 0u64
+        while index < points.len() {
+            let p = points[index]
+            p.meta[1] = plan.decoded[index]
+            points[index] = p
+            index += 1u64
+        }
+    }
+    if life is .Some(plan) {
+        let index = 0u64
+        while index < points.len() {
+            let p = points[index]
+            p.pos_life[3] = ww_derived_life(decoded_lifetimes[index], p.meta[2], plan.drop_time)
+            points[index] = p
+            index += 1u64
+        }
+    }
+}
+
+priv struct QuantizedSpheres {
+    pub origin: [f32; 3]
+    pub step: f32
+    pub radius_scale: f32
+    pub centre_planes: [Vec<u8>; 3]
+    pub radius_bits: Vec<u16>
+    pub velocity_planes: [Vec<u8>; 3]
+}
+
+priv fn try_quantize_vec3_planes(points: [[f32; 3]], step: f32) -> Option<QuantizedVec3> {
+    let pair = match ba_fluid_gpu.codec.try_encode_quantized_vec3(points, step) {
+        .Some(p) => move p,
+        .None => return .None,
+    }
+    let (origin, planes) = move pair
+    return .Some(QuantizedVec3 { origin: origin, step: step, planes: move planes })
+}
+
+priv fn plan_quantized_spheres(spheres: [ba_fluid_gpu.BallisticSphere], options: BfluidWriteOptions) -> Option<QuantizedSpheres> {
+    if spheres.is_empty() {
+        return .None
+    }
+    let centres = Vec.with_capacity<[f32; 3]>(spheres.len())
+    for sphere in spheres {
+        centres.push(sphere.centre)
+    }
+    let step = match options.pos_step {
+        .Some(s) => s,
+        .None => match ba_fluid_gpu.codec.auto_pos_step(centres.view_of()) {
+            .Some(s) => s,
+            .None => return .None,
+        },
+    }
+    let pair = match ba_fluid_gpu.codec.try_encode_quantized_vec3(centres.view_of(), step) {
+        .Some(p) => move p,
+        .None => return .None,
+    }
+    let (origin, centre_planes) = move pair
+    let max_radius = 0.0f32
+    for sphere in spheres {
+        max_radius = std.f32.max(max_radius, sphere.radius)
+    }
+    let radius_scale = if max_radius == 0.0f32 {
+        1.0f32
+    } else {
+        match ba_fluid_gpu.codec.scaled_f16_scale(max_radius) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+    }
+    let radius_bits = Vec.with_capacity<u16>(spheres.len())
+    let index = 0u64
+    while index < spheres.len() {
+        let sphere = spheres[index]
+        let bits = match ba_fluid_gpu.codec.quantize_scaled_f16(sphere.radius, radius_scale, false) {
+            .Some(b) => b,
+            .None => return .None,
+        }
+        let decoded_r = try ba_fluid_gpu.codec.dequantize_scaled_f16(bits, radius_scale, "bfluid v2 sphere radii", index)
+        let decoded = match decoded_r {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if sphere.radius > 0.0f32 && decoded <= 0.0f32 {
+            return .None
+        }
+        let step_d = step.to_f64()
+        let qcentre = [0.0f32, 0.0f32, 0.0f32]
+        let a = 0u64
+        while a < 3u64 {
+            let orig_d = origin[a].to_f64()
+            let q = std.f64.round((sphere.centre[a].to_f64() - orig_d) / step_d).to_i32()
+            qcentre[a] = (orig_d + q.to_f64() * step_d).to_f32()
+            a += 1u64
+        }
+        let candidate = ba_fluid_gpu.BallisticSphere {
+            centre: qcentre,
+            radius: decoded,
+            velocity: [0.0f32, 0.0f32, 0.0f32],
+        }
+        if !ba_fluid_gpu.mesh_ops.sphere_expansion_is_finite(candidate, options.transform) {
+            return .None
+        }
+        radius_bits.push(bits)
+        index += 1u64
+    }
+    let vx = match try_encode_f16_sphere_velocity_plane(spheres, 0u64) {
+        .Some(v) => move v,
+        .None => return .None,
+    }
+    let vy = match try_encode_f16_sphere_velocity_plane(spheres, 1u64) {
+        .Some(v) => move v,
+        .None => return .None,
+    }
+    let vz = match try_encode_f16_sphere_velocity_plane(spheres, 2u64) {
+        .Some(v) => move v,
+        .None => return .None,
+    }
+    return .Some(QuantizedSpheres {
+        origin: origin,
+        step: step,
+        radius_scale: radius_scale,
+        centre_planes: move centre_planes,
+        radius_bits: move radius_bits,
+        velocity_planes: [move vx, move vy, move vz],
+    })
+}
+
+priv fn whitewater_slots_exact(particles: [ba_fluid_gpu.GpuWhitewater]) -> bool {
+    for particle in particles {
+        let slot = particle.meta[3]
+        if !(slot >= 0.0f32 && slot < 4294967296.0f32) {
+            return false
+        }
+        if std.f32.to_bits(slot.to_u32().to_f32()) != std.f32.to_bits(slot) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Droplet SoA planning helpers
+// ---------------------------------------------------------------------------
+
+priv fn validate_droplets(
+    droplets: [ba_fluid_gpu.droplet_physics.BallisticDroplet],
+    ang_vel: [[f32; 3]],
+    exact_stretch: [[f32; 2]],
+) fails { ba_fluid_gpu.FluidError } {
+    let count = droplets.len()
+    if !ang_vel.is_empty() && ang_vel.len() != count {
+        fail invalid_geom("droplet angular velocity has ${ang_vel.len()} rows for $count droplets")
+    }
+    if !exact_stretch.is_empty() && exact_stretch.len() != count {
+        fail invalid_geom("droplet exact stretch has ${exact_stretch.len()} rows for $count droplets")
+    }
+    let i = 0u64
+    while i < count {
+        let d = droplets[i]
+        let _ok = d.validate() catch {
+            e => fail invalid_geom("droplet $i is invalid: $e")
+        }
+        if !ang_vel.is_empty() {
+            let a = ang_vel[i]
+            if !std.f32.is_finite(a[0]) || !std.f32.is_finite(a[1]) || !std.f32.is_finite(a[2]) {
+                fail invalid_geom("droplet $i angular velocity is not finite")
+            }
+        }
+        if !exact_stretch.is_empty() {
+            let s = exact_stretch[i]
+            if !std.f32.is_finite(s[0]) || !std.f32.is_finite(s[1]) || s[0] <= 0.0f32 || s[1] <= 0.0f32 {
+                fail invalid_geom("droplet $i exact stretch must be finite and > 0")
+            }
+            let sz = (1.0f64 / (s[0].to_f64() * s[1].to_f64())).to_f32()
+            if !std.f32.is_finite(sz) || sz <= 0.0f32 {
+                fail invalid_geom("droplet $i exact stretch z is not representable as finite positive f32")
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn stretch_q10_row_exact(s: [f32; 2], qx: i16, qy: i16) -> bool {
+    let res = try ba_fluid_gpu.droplet_physics.unpack_stretch_q10(qx, qy)
+    match res {
+        .Ok(u) => std.f32.to_bits(u[0]) == std.f32.to_bits(s[0]) && std.f32.to_bits(u[1]) == std.f32.to_bits(s[1]),
+        .Err(_) => false,
+    }
+}
+
+priv fn f32_to_f16_strict(v: f32) -> Option<u16> {
+    let bits = match ba_fluid_gpu.codec.f32_to_f16_finite(v) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let h: f16 = std.f16.from_bits(bits)
+    let back: f32 = std.f16.to_f32(h)
+    if v != 0.0f32 && back == 0.0f32 {
+        return .None
+    }
+    .Some(bits)
+}
+
+priv fn try_encode_f16_ballistic_velocity_plane(
+    droplets: [ba_fluid_gpu.droplet_physics.BallisticDroplet],
+    axis: u64,
+) -> Option<Vec<u8>> {
+    let bits = Vec.with_capacity<u16>(droplets.len())
+    for d in droplets {
+        let b = match f32_to_f16_strict(d.velocity[axis]) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        bits.push(b)
+    }
+    .Some(ba_fluid_gpu.codec.encode_u16_xor_shuf(bits.view_of()))
+}
+
+priv fn try_encode_f16_ballistic_velocity_planes(
+    droplets: [ba_fluid_gpu.droplet_physics.BallisticDroplet],
+) -> Option<[Vec<u8>; 3]> {
+    let p0 = try_encode_f16_ballistic_velocity_plane(droplets, 0u64)?
+    let p1 = try_encode_f16_ballistic_velocity_plane(droplets, 1u64)?
+    let p2 = try_encode_f16_ballistic_velocity_plane(droplets, 2u64)?
+    .Some([move p0, move p1, move p2])
+}
+
+priv fn try_encode_f16_vec3_plane_strict(values: [[f32; 3]], axis: u64) -> Option<Vec<u8>> {
+    let bits = Vec.with_capacity<u16>(values.len())
+    for v in values {
+        let b = match f32_to_f16_strict(v[axis]) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        bits.push(b)
+    }
+    .Some(ba_fluid_gpu.codec.encode_u16_xor_shuf(bits.view_of()))
+}
+
+priv fn try_encode_f16_vec3_planes_strict(values: [[f32; 3]]) -> Option<[Vec<u8>; 3]> {
+    let p0 = try_encode_f16_vec3_plane_strict(values, 0u64)?
+    let p1 = try_encode_f16_vec3_plane_strict(values, 1u64)?
+    let p2 = try_encode_f16_vec3_plane_strict(values, 2u64)?
+    .Some([move p0, move p1, move p2])
+}
+
+priv fn encode_f32_ballistic_centre_plane(
+    droplets: [ba_fluid_gpu.droplet_physics.BallisticDroplet],
+    axis: u64,
+) -> Vec<u8> {
+    let values = Vec.with_capacity<f32>(droplets.len())
+    for d in droplets {
+        values.push(d.centre[axis])
+    }
+    ba_fluid_gpu.codec.encode_f32_xor_shuf(values.view_of())
+}
+
+priv fn encode_f32_ballistic_velocity_plane(
+    droplets: [ba_fluid_gpu.droplet_physics.BallisticDroplet],
+    axis: u64,
+) -> Vec<u8> {
+    let values = Vec.with_capacity<f32>(droplets.len())
+    for d in droplets {
+        values.push(d.velocity[axis])
+    }
+    ba_fluid_gpu.codec.encode_f32_xor_shuf(values.view_of())
+}
+
+priv fn encode_f32_ballistic_radius_plane(
+    droplets: [ba_fluid_gpu.droplet_physics.BallisticDroplet],
+) -> Vec<u8> {
+    let values = Vec.with_capacity<f32>(droplets.len())
+    for d in droplets {
+        values.push(d.r_eq)
+    }
+    ba_fluid_gpu.codec.encode_f32_xor_shuf(values.view_of())
+}
+
+priv fn encode_f32_ballistic_osc_amp_plane(
+    droplets: [ba_fluid_gpu.droplet_physics.BallisticDroplet],
+) -> Vec<u8> {
+    let values = Vec.with_capacity<f32>(droplets.len())
+    for d in droplets {
+        values.push(d.osc_amp())
+    }
+    ba_fluid_gpu.codec.encode_f32_xor_shuf(values.view_of())
+}
+
+priv fn encode_f32_ballistic_age_plane(
+    droplets: [ba_fluid_gpu.droplet_physics.BallisticDroplet],
+) -> Vec<u8> {
+    let values = Vec.with_capacity<f32>(droplets.len())
+    for d in droplets {
+        values.push(d.age())
+    }
+    ba_fluid_gpu.codec.encode_f32_xor_shuf(values.view_of())
+}
+
+priv fn spread_bits_21(x: u32) -> u64 {
+    let v = x.to_u64() & 2097151u64
+    let a = (v | (v << 32u64)) & 0x1f00000000ffffu64
+    let b = (a | (a << 16u64)) & 0x1f0000ff0000ffu64
+    let c = (b | (b << 8u64)) & 0x100f00f00f00f00fu64
+    let d = (c | (c << 4u64)) & 0x10c30c30c30c30c3u64
+    (d | (d << 2u64)) & 0x1249249249249249u64
+}
+
+priv fn morton_droplet_key(centre: [f32; 3], lo: [f32; 3], extent: f64) -> u64 {
+    let q = [0u32, 0u32, 0u32]
+    let a = 0u64
+    while a < 3u64 {
+        let norm = (centre[a].to_f64() - lo[a].to_f64()) / extent * 2097151.0f64
+        let clamped = ba_fluid_gpu.clamp_f64(norm, 0.0f64, 2097151.0f64)
+        q[a] = std.f64.round(clamped).to_u32()
+        a += 1u64
+    }
+    spread_bits_21(q[0]) | (spread_bits_21(q[1]) << 1u64) | (spread_bits_21(q[2]) << 2u64)
+}
+
+priv fn cmp_order_u64(keys: [u64], a: u64, b: u64) -> std.Ordering {
+    let ka = keys[a]
+    let kb = keys[b]
+    if ka < kb {
+        return std.Ordering.Less
+    }
+    if ka > kb {
+        return std.Ordering.Greater
+    }
+    if a < b {
+        return std.Ordering.Less
+    }
+    if a > b {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn compute_droplet_perm(
+    droplets: [ba_fluid_gpu.droplet_physics.BallisticDroplet],
+    morton: bool,
+) -> Vec<u64> {
+    let n = droplets.len()
+    let keys = Vec.with_capacity<u64>(n)
+    if morton && n > 0u64 {
+        let lo = droplets[0].centre
+        let hi = droplets[0].centre
+        let i = 1u64
+        while i < n {
+            let p = droplets[i].centre
+            let a = 0u64
+            while a < 3u64 {
+                lo[a] = std.f32.min(lo[a], p[a])
+                hi[a] = std.f32.max(hi[a], p[a])
+                a += 1u64
+            }
+            i += 1u64
+        }
+        let e0 = hi[0].to_f64() - lo[0].to_f64()
+        let e1 = hi[1].to_f64() - lo[1].to_f64()
+        let e2 = hi[2].to_f64() - lo[2].to_f64()
+        let extent = std.f64.max(std.f64.max(e0, e1), e2)
+        let k = 0u64
+        while k < n {
+            if std.f64.is_finite(extent) && extent > 0.0f64 {
+                keys.push(morton_droplet_key(droplets[k].centre, lo, extent))
+            } else {
+                keys.push(0u64)
+            }
+            k += 1u64
+        }
+    } else {
+        for d in droplets {
+            keys.push(d.id.to_u64())
+        }
+    }
+    let order = Vec.with_capacity<u64>(n)
+    let j = 0u64
+    while j < n {
+        order.push(j)
+        j += 1u64
+    }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => cmp_order_u64(keys.view_of(), a, b) }
+    move order
+}
+
+// ---------------------------------------------------------------------------
+// `.bfluid` v2 encoding
+// ---------------------------------------------------------------------------
+
+priv fn write_bfluid_core(
+    frame_index: u32,
+    mesh: ba_fluid_gpu.FluidMesh,
+    whitewater: [ba_fluid_gpu.GpuWhitewater],
+    ballistic_spheres: [ba_fluid_gpu.BallisticSphere],
+    droplets: [ba_fluid_gpu.droplet_physics.BallisticDroplet],
+    droplet_ang_vel: [[f32; 3]],
+    droplet_exact_stretch: [[f32; 2]],
+    options: BfluidWriteOptions,
+) -> (Vec<u8>, Option<Vec<u64>>) fails { ba_fluid_gpu.FluidError } {
+    validate_mesh(mesh)?
+    validate_whitewater(whitewater)?
+    validate_export_transform(options.transform)?
+    validate_ballistic_spheres(ballistic_spheres, options.transform)?
+    validate_droplets(droplets, droplet_ang_vel, droplet_exact_stretch)?
+    if options.pos_step is .Some(step) && (!std.f32.is_finite(step) || step <= 0.0f32) {
+        fail invalid_geom(".bfluid v2 pos_step must be finite and > 0, got $step")
+    }
+    if !ballistic_spheres.is_empty() && !droplets.is_empty() {
+        fail invalid_geom(".bfluid v2 cannot store ballistic spheres and canonical droplets in one file")
+    }
+
+    let vertex_len = mesh.positions.len()
+    if vertex_len > 4294967295u64 {
+        fail invalid_geom("mesh has $vertex_len vertices, more than the .bfluid header can address")
+    }
+    let vertex_count = vertex_len.to_u32()
+    let index_len = mesh.indices.len()
+    if index_len > 4294967295u64 {
+        fail invalid_geom("mesh has $index_len indices, more than the .bfluid header can address")
+    }
+    let index_count = index_len.to_u32()
+    let whitewater_len = whitewater.len()
+    if whitewater_len > 4294967295u64 {
+        fail invalid_geom("frame $frame_index has $whitewater_len whitewater particles, more than the .bfluid header can address")
+    }
+    let whitewater_count = whitewater_len.to_u32()
+    let sphere_len = ballistic_spheres.len()
+    if sphere_len > 4294967295u64 {
+        fail invalid_geom("frame $frame_index has $sphere_len ballistic spheres, more than the .bfluid header can address")
+    }
+    let droplet_len = droplets.len()
+    if droplet_len > 4294967295u64 {
+        fail invalid_geom("frame $frame_index has $droplet_len droplets, more than the .bfluid header can address")
+    }
+    let has_droplets = droplet_len > 0u64
+    let geometry_len = if has_droplets { droplet_len } else { sphere_len }
+    let geometry_count = geometry_len.to_u32()
+
+    let sphere_vertex_span = BALLISTIC_SPHERE_VERTICES.to_u32()
+    let sphere_vertex_total = ba_fluid_gpu.checked_mul_u32(geometry_count, sphere_vertex_span, ".bfluid v2 sphere vertex span") catch {
+        _ => fail invalid_geom(".bfluid v2 frame $frame_index expanded vertex count exceeds u32")
+    }
+    let _expanded_v = ba_fluid_gpu.checked_add_u32(vertex_count, sphere_vertex_total, ".bfluid v2 expanded vertex count") catch {
+        _ => fail invalid_geom(".bfluid v2 frame $frame_index expanded vertex count exceeds u32")
+    }
+    let sphere_index_span = ba_fluid_gpu.checked_mul_u64(BALLISTIC_SPHERE_TRIANGLES, 3u64, "ballistic sphere index span") catch {
+        _ => fail invalid_geom("ballistic sphere index span overflows size")
+    }
+    let sphere_index_total = ba_fluid_gpu.checked_mul_u64(geometry_len, sphere_index_span, ".bfluid v2 sphere index span") catch {
+        _ => fail invalid_geom(".bfluid v2 frame $frame_index expanded index count overflows size")
+    }
+    let _expanded_i = ba_fluid_gpu.checked_add_u64(index_len, sphere_index_total, ".bfluid v2 expanded index count") catch {
+        _ => fail invalid_geom(".bfluid v2 frame $frame_index expanded index count overflows size")
+    }
+
+    let visually_lossless = is_visually_lossless(options)
+    let vertex_count_usize = vertex_len
+    let index_count_usize = index_len
+    let whitewater_count_usize = whitewater_len
+    let sphere_count_usize = sphere_len
+    let droplet_count_usize = droplet_len
+
+    let droplet_rows = Vec.with_capacity<ba_fluid_gpu.droplet_physics.BallisticDroplet>(droplet_len)
+    for d in droplets {
+        droplet_rows.push(d)
+    }
+    let ang_rows = Vec.with_capacity<[f32; 3]>(droplet_ang_vel.len())
+    for a in droplet_ang_vel {
+        ang_rows.push(a)
+    }
+    let stretch_rows = Vec.with_capacity<[f32; 2]>(droplet_exact_stretch.len())
+    for s in droplet_exact_stretch {
+        stretch_rows.push(s)
+    }
+    let perm_out: Option<Vec<u64>> = .None
+    let droplet_sorted = false
+    let droplet_morton = false
+    if has_droplets && visually_lossless && options.sort_droplets {
+        let perm = compute_droplet_perm(droplet_rows.view_of(), options.sort_droplets_morton)
+        let sorted_drops = Vec.with_capacity<ba_fluid_gpu.droplet_physics.BallisticDroplet>(droplet_count_usize)
+        let sorted_ang = Vec.with_capacity<[f32; 3]>(ang_rows.len())
+        let sorted_stretch = Vec.with_capacity<[f32; 2]>(stretch_rows.len())
+        let pi = 0u64
+        while pi < perm.len() {
+            let src = perm[pi]
+            sorted_drops.push(droplet_rows[src])
+            if !ang_rows.is_empty() {
+                sorted_ang.push(ang_rows[src])
+            }
+            if !stretch_rows.is_empty() {
+                sorted_stretch.push(stretch_rows[src])
+            }
+            pi += 1u64
+        }
+        droplet_rows = move sorted_drops
+        ang_rows = move sorted_ang
+        stretch_rows = move sorted_stretch
+        perm_out = .Some(move perm)
+        droplet_sorted = true
+        if options.sort_droplets_morton {
+            droplet_morton = true
+        }
+    }
+
+    let body = Vec.new<u8>()
+    let flags = 0u32
+
+    // Pre-encode MC indices.
+    let have_indices = false
+    let index_buffer = Vec.new<u8>()
+    let has_rotations = false
+    let rotation_chunk = Vec.new<u8>()
+    let check_indices = Vec.new<u32>()
+    if index_count_usize > 0u64 {
+        let buffer = ba_fluid_gpu.meshopt.encode_index_buffer(mesh.indices.view_of(), vertex_count_usize) catch {
+            e => fail invalid_geom("meshopt index encoding failed: $e")
+        }
+        if buffer.len() == 0u64 {
+            fail invalid_geom(".bfluid v2 meshopt index encoder produced zero bytes")
+        }
+        let check = ba_fluid_gpu.meshopt.decode_index_buffer(index_count_usize, buffer.view_of()) catch {
+            e => fail invalid_geom("meshopt index verification failed: $e")
+        }
+        index_buffer = move buffer
+        check_indices = move check
+        have_indices = true
+        if !visually_lossless {
+            let triangle_count = index_count_usize / 3u64
+            let rotations = Vec.filled<u8>(ba_fluid_gpu.div_ceil_u64(triangle_count, 4u64), 0u8)
+            let any = false
+            let triangle = 0u64
+            while triangle < triangle_count {
+                let base = triangle * 3u64
+                let o0 = mesh.indices[base]
+                let o1 = mesh.indices[base + 1u64]
+                let o2 = mesh.indices[base + 2u64]
+                let d0 = check_indices[base]
+                let d1 = check_indices[base + 1u64]
+                let d2 = check_indices[base + 2u64]
+                let rotation = 0u8
+                if d0 == o0 && d1 == o1 && d2 == o2 {
+                    rotation = 0u8
+                } else if d1 == o0 && d2 == o1 && d0 == o2 {
+                    rotation = 1u8
+                } else if d2 == o0 && d0 == o1 && d1 == o2 {
+                    rotation = 2u8
+                } else {
+                    fail invalid_geom(".bfluid v2 meshopt index rotation mismatch")
+                }
+                if rotation != 0u8 {
+                    any = true
+                    let slot = triangle >> 2u64
+                    let shift = ((triangle & 3u64) * 2u64).to_u8()
+                    rotations[slot] = rotations[slot] | (rotation << shift)
+                }
+                triangle += 1u64
+            }
+            if any {
+                flags = flags | BFLUID_V2_FLAG_INDEX_ROTATIONS
+                rotation_chunk = move rotations
+                has_rotations = true
+            }
+        }
+    }
+
+    // MC positions.
+    let have_qpos_meta = false
+    let qpos_origin = [0.0f32, 0.0f32, 0.0f32]
+    let qpos_step = 0.0f32
+    if vertex_count_usize > 0u64 {
+        let encoded_quant = false
+        if visually_lossless {
+            let quant: Option<QuantizedVec3> = match options.pos_step {
+                .Some(step) => try_quantize_vec3_planes(mesh.positions.view_of(), step),
+                .None => match ba_fluid_gpu.codec.auto_pos_step(mesh.positions.view_of()) {
+                    .Some(step) => try_quantize_vec3_planes(mesh.positions.view_of(), step),
+                    .None => .None,
+                },
+            }
+            if quant is .Some(q) {
+                flags = flags | BFLUID_V2_FLAG_POS_QUANTIZED
+                have_qpos_meta = true
+                qpos_origin = q.origin
+                qpos_step = q.step
+                push_meta4(mut body, q.origin[0], q.origin[1], q.origin[2], q.step)
+                let pi = 0u64
+                while pi < 3u64 {
+                    append_chunk_ref(mut body, q.planes[pi].view_of())
+                    pi += 1u64
+                }
+                encoded_quant = true
+            }
+        }
+        if !encoded_quant {
+            let axis = 0u64
+            while axis < 3u64 {
+                let raw = encode_f32_vec3_plane(mesh.positions.view_of(), axis)
+                append_chunk_ref(mut body, raw.view_of())
+                axis += 1u64
+            }
+        }
+    }
+
+    // MC normals.
+    if vertex_count_usize > 0u64 {
+        let fallback = normal_fallback(options.transform)
+        let stored_lossless = false
+        if visually_lossless {
+            let all_unit = for normal in mesh.normals {
+                let len_sq = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]
+                if std.f32.abs(len_sq - 1.0f32) > 2.0e-2f32 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_unit {
+                let decoded_positions = Vec.with_capacity<[f32; 3]>(vertex_count_usize)
+                if have_qpos_meta {
+                    let step_d = qpos_step.to_f64()
+                    let orig_d = [qpos_origin[0].to_f64(), qpos_origin[1].to_f64(), qpos_origin[2].to_f64()]
+                    for p_in in mesh.positions {
+                        let out = [0.0f32, 0.0f32, 0.0f32]
+                        let a = 0u64
+                        while a < 3u64 {
+                            let q = std.f64.round((p_in[a].to_f64() - orig_d[a]) / step_d).to_i32()
+                            out[a] = (orig_d[a] + q.to_f64() * step_d).to_f32()
+                            a += 1u64
+                        }
+                        decoded_positions.push(out)
+                    }
+                } else {
+                    for p_in in mesh.positions {
+                        decoded_positions.push(p_in)
+                    }
+                }
+                let recomputed = ba_fluid_gpu.mesh_ops.compute_normals_with_fallback(decoded_positions.view_of(), check_indices.view_of(), fallback)
+                if recomputed.len() != vertex_count_usize {
+                    fail invalid_geom(".bfluid v2 normal recomputation produced ${recomputed.len()} normals for $vertex_count_usize vertices")
+                }
+                let override_idx = Vec.new<u32>()
+                let i = 0u64
+                while i < vertex_count_usize {
+                    let area = recomputed[i]
+                    let given = mesh.normals[i]
+                    let dot = area[0] * given[0] + area[1] * given[1] + area[2] * given[2]
+                    let area_len = std.f32.sqrt(area[0] * area[0] + area[1] * area[1] + area[2] * area[2])
+                    let given_len = std.f32.sqrt(given[0] * given[0] + given[1] * given[1] + given[2] * given[2])
+                    if !std.f32.is_finite(dot) || dot < (1.0f32 - 1.0e-4f32) * area_len * given_len {
+                        override_idx.push(i.to_u32())
+                    }
+                    i += 1u64
+                }
+                if override_idx.is_empty() {
+                    flags = flags | BFLUID_V2_FLAG_RECOMPUTE_NORMALS
+                } else if std.u64.saturating_mul(override_idx.len(), 2u64) < vertex_count_usize {
+                    flags = flags | BFLUID_V2_FLAG_RECOMPUTE_NORMALS | BFLUID_V2_FLAG_NORMAL_OVERRIDES
+                    let count = override_idx.len()
+                    let ox = Vec.with_capacity<i16>(count)
+                    let oy = Vec.with_capacity<i16>(count)
+                    for idx in override_idx {
+                        let oct = ba_fluid_gpu.codec.encode_oct16(mesh.normals[idx.to_u64()])
+                        ox.push(oct[0])
+                        oy.push(oct[1])
+                    }
+                    push_u32(mut body, count.to_u32())
+                    let raw_idx = ba_fluid_gpu.codec.encode_u32_delta_shuf(override_idx.view_of())
+                    append_chunk_ref(mut body, raw_idx.view_of())
+                    let raw_ox = ba_fluid_gpu.codec.encode_i16_delta_shuf(ox.view_of())
+                    append_chunk_ref(mut body, raw_ox.view_of())
+                    let raw_oy = ba_fluid_gpu.codec.encode_i16_delta_shuf(oy.view_of())
+                    append_chunk_ref(mut body, raw_oy.view_of())
+                } else {
+                    flags = flags | BFLUID_V2_FLAG_NORMALS_OCT16
+                    let ox = Vec.with_capacity<i16>(vertex_count_usize)
+                    let oy = Vec.with_capacity<i16>(vertex_count_usize)
+                    for normal in mesh.normals {
+                        let oct = ba_fluid_gpu.codec.encode_oct16(normal)
+                        ox.push(oct[0])
+                        oy.push(oct[1])
+                    }
+                    let raw_ox = ba_fluid_gpu.codec.encode_i16_delta_shuf(ox.view_of())
+                    append_chunk_ref(mut body, raw_ox.view_of())
+                    let raw_oy = ba_fluid_gpu.codec.encode_i16_delta_shuf(oy.view_of())
+                    append_chunk_ref(mut body, raw_oy.view_of())
+                }
+            } else {
+                stored_lossless = true
+            }
+        } else {
+            let recomputed = ba_fluid_gpu.mesh_ops.compute_normals_with_fallback(mesh.positions.view_of(), mesh.indices.view_of(), fallback)
+            if recomputed.len() != vertex_count_usize {
+                fail invalid_geom(".bfluid v2 normal recomputation produced ${recomputed.len()} normals for $vertex_count_usize vertices")
+            }
+            let bit_exact = true
+            let i = 0u64
+            while i < vertex_count_usize {
+                let a = recomputed[i]
+                let g = mesh.normals[i]
+                if std.f32.to_bits(a[0]) != std.f32.to_bits(g[0])
+                    || std.f32.to_bits(a[1]) != std.f32.to_bits(g[1])
+                    || std.f32.to_bits(a[2]) != std.f32.to_bits(g[2])
+                {
+                    bit_exact = false
+                    break
+                }
+                i += 1u64
+            }
+            if bit_exact {
+                flags = flags | BFLUID_V2_FLAG_RECOMPUTE_NORMALS
+            } else {
+                stored_lossless = true
+            }
+        }
+        if stored_lossless {
+            let axis = 0u64
+            while axis < 3u64 {
+                let raw = encode_f32_vec3_plane(mesh.normals.view_of(), axis)
+                append_chunk_ref(mut body, raw.view_of())
+                axis += 1u64
+            }
+        }
+    }
+
+    // MC velocities.
+    if vertex_count_usize > 0u64 {
+        let f16_planes: [Vec<u8>; 3] = [Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>()]
+        let use_f16 = false
+        if visually_lossless {
+            use_f16 = true
+            let axis = 0u64
+            while axis < 3u64 {
+                match try_encode_f16_vec3_plane(mesh.velocities.view_of(), axis) {
+                    .Some(raw) => {
+                        let kf = 0u64
+                        while kf < raw.len() {
+                            f16_planes[axis].push(raw[kf])
+                            kf += 1u64
+                        }
+                    },
+                    .None => {
+                        use_f16 = false
+                        break
+                    }
+                }
+                axis += 1u64
+            }
+        }
+        if use_f16 {
+            flags = flags | BFLUID_V2_FLAG_VEL_F16
+            let axis2 = 0u64
+            while axis2 < 3u64 {
+                append_chunk_ref(mut body, f16_planes[axis2].view_of())
+                axis2 += 1u64
+            }
+        } else {
+            let axis3 = 0u64
+            while axis3 < 3u64 {
+                let raw = encode_f32_vec3_plane(mesh.velocities.view_of(), axis3)
+                append_chunk_ref(mut body, raw.view_of())
+                axis3 += 1u64
+            }
+        }
+    }
+
+    // MC indices in wire order after MC velocities.
+    if have_indices {
+        push_u64_le(mut body, index_buffer.len())
+        append_chunk_ref(mut body, index_buffer.view_of())
+        if has_rotations {
+            append_chunk_ref(mut body, rotation_chunk.view_of())
+        }
+    }
+
+    // Section 5: canonical droplet SoA columns when droplets are present.
+    if droplet_count_usize > 0u64 {
+        let d_meta = Vec.new<u8>()
+        let d_chunks = Vec.new<u8>()
+        flags = flags | BFLUID_V2_FLAG_DROPLETS
+        if droplet_sorted {
+            flags = flags | BFLUID_V2_FLAG_DROPLET_SORTED
+            if droplet_morton {
+                flags = flags | BFLUID_V2_FLAG_DROPLET_MORTON
+            }
+        }
+
+        // C0-C2 droplet centres.
+        let encoded_d_centre = false
+        if visually_lossless {
+            let centres = Vec.with_capacity<[f32; 3]>(droplet_count_usize)
+            for d in droplet_rows {
+                centres.push(d.centre)
+            }
+            let step_choice: Option<f32> = match options.pos_step {
+                .Some(step) => .Some(step),
+                .None => ba_fluid_gpu.codec.auto_pos_step(centres.view_of()),
+            }
+            if step_choice is .Some(step) {
+                let d_quant: Option<([f32; 3], [Vec<u8>; 3])> = ba_fluid_gpu.codec.try_encode_quantized_vec3(centres.view_of(), step)
+                match d_quant {
+                    .Some(pair) => {
+                        flags = flags | BFLUID_V2_FLAG_DROPLET_POS_QUANTIZED
+                        push_meta4(mut d_meta, pair.0[0], pair.0[1], pair.0[2], step)
+                        let pi = 0u64
+                        while pi < 3u64 {
+                            append_chunk_ref(mut d_chunks, pair.1[pi].view_of())
+                            pi += 1u64
+                        }
+                        encoded_d_centre = true
+                    },
+                    .None => {}
+                }
+            }
+        }
+        if !encoded_d_centre {
+            let axis = 0u64
+            while axis < 3u64 {
+                let raw_c = encode_f32_ballistic_centre_plane(droplet_rows.view_of(), axis)
+                append_chunk_ref(mut d_chunks, raw_c.view_of())
+                axis += 1u64
+            }
+        }
+
+        // C3-C5 droplet velocities.
+        let d_vel_plan: Option<[Vec<u8>; 3]> = if visually_lossless {
+            try_encode_f16_ballistic_velocity_planes(droplet_rows.view_of())
+        } else {
+            .None
+        }
+        let encoded_d_vel = false
+        match d_vel_plan {
+            .Some(planes) => {
+                flags = flags | BFLUID_V2_FLAG_DROPLET_VEL_F16
+                let axis = 0u64
+                while axis < 3u64 {
+                    append_chunk_ref(mut d_chunks, planes[axis].view_of())
+                    axis += 1u64
+                }
+                encoded_d_vel = true
+            },
+            .None => {}
+        }
+        if !encoded_d_vel {
+            let axis = 0u64
+            while axis < 3u64 {
+                let raw_v = encode_f32_ballistic_velocity_plane(droplet_rows.view_of(), axis)
+                append_chunk_ref(mut d_chunks, raw_v.view_of())
+                axis += 1u64
+            }
+        }
+
+        // C6 r_eq.
+        let encoded_d_radius = false
+        if visually_lossless {
+            let radii = Vec.with_capacity<f32>(droplet_count_usize)
+            for d in droplet_rows {
+                radii.push(d.r_eq)
+            }
+            let rplan: Option<(f32, Vec<u16>)> = ba_fluid_gpu.droplet_physics.try_encode_radii_log2_q11(radii.view_of())
+            match rplan {
+                .Some(pair) => {
+                    flags = flags | BFLUID_V2_FLAG_DROPLET_RADIUS_LOG2_U16
+                    push_f32(mut d_meta, pair.0)
+                    let raw_r = ba_fluid_gpu.codec.shuffle_u16(pair.1.view_of())
+                    append_chunk_ref(mut d_chunks, raw_r.view_of())
+                    encoded_d_radius = true
+                },
+                .None => {}
+            }
+        }
+        if !encoded_d_radius {
+            let raw_r = encode_f32_ballistic_radius_plane(droplet_rows.view_of())
+            append_chunk_ref(mut d_chunks, raw_r.view_of())
+        }
+
+        // C7 orientation.
+        let orient_vals = Vec.with_capacity<u32>(droplet_count_usize)
+        for d in droplet_rows {
+            orient_vals.push(d.orientation)
+        }
+        let raw_o = ba_fluid_gpu.codec.encode_u32_delta_shuf(orient_vals.view_of())
+        append_chunk_ref(mut d_chunks, raw_o.view_of())
+
+        // C8-C9 stretch x,y.
+        let use_q10_stretch = true
+        let sx_q = Vec.with_capacity<i16>(droplet_count_usize)
+        let sy_q = Vec.with_capacity<i16>(droplet_count_usize)
+        if stretch_rows.is_empty() {
+            for d in droplet_rows {
+                sx_q.push(d.stretch_qx)
+                sy_q.push(d.stretch_qy)
+            }
+        } else {
+            let require_exact = !visually_lossless
+            let all_pack = for k in 0..droplet_count_usize {
+                let s = stretch_rows[k]
+                let packed_opt = ba_fluid_gpu.droplet_physics.try_pack_stretch_q10(s[0], s[1])
+                if packed_opt is .Some(pair) {
+                    if require_exact && !stretch_q10_row_exact(s, pair.0, pair.1) {
+                        break false
+                    }
+                    sx_q.push(pair.0)
+                    sy_q.push(pair.1)
+                } else {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !all_pack {
+                use_q10_stretch = false
+                sx_q.clear()
+                sy_q.clear()
+            }
+        }
+        if use_q10_stretch {
+            flags = flags | BFLUID_V2_FLAG_DROPLET_STRETCH_LOG2
+            let raw_sx = ba_fluid_gpu.codec.encode_i16_delta_shuf(sx_q.view_of())
+            append_chunk_ref(mut d_chunks, raw_sx.view_of())
+            let raw_sy = ba_fluid_gpu.codec.encode_i16_delta_shuf(sy_q.view_of())
+            append_chunk_ref(mut d_chunks, raw_sy.view_of())
+        } else {
+            let axis = 0u64
+            while axis < 2u64 {
+                let vals = Vec.with_capacity<f32>(droplet_count_usize)
+                let k = 0u64
+                while k < droplet_count_usize {
+                    vals.push(stretch_rows[k][axis])
+                    k += 1u64
+                }
+                let raw_s = ba_fluid_gpu.codec.encode_f32_xor_shuf(vals.view_of())
+                append_chunk_ref(mut d_chunks, raw_s.view_of())
+                axis += 1u64
+            }
+        }
+
+        // C10 archetype_id, C11 flags.
+        let arch_vals = Vec.with_capacity<u8>(droplet_count_usize)
+        let flag_vals = Vec.with_capacity<u8>(droplet_count_usize)
+        for d in droplet_rows {
+            arch_vals.push(d.archetype_id)
+            flag_vals.push(d.flags)
+        }
+        append_chunk_ref(mut d_chunks, arch_vals.view_of())
+        append_chunk_ref(mut d_chunks, flag_vals.view_of())
+
+        // C12 osc_phase.
+        let phase_vals = Vec.with_capacity<u16>(droplet_count_usize)
+        for d in droplet_rows {
+            phase_vals.push(d.osc_phase)
+        }
+        let raw_p = ba_fluid_gpu.codec.shuffle_u16(phase_vals.view_of())
+        append_chunk_ref(mut d_chunks, raw_p.view_of())
+
+        // C13-C14 osc_amp, age.
+        let use_meta_f16 = (!visually_lossless) || !options.exact_meta
+        if use_meta_f16 {
+            flags = flags | BFLUID_V2_FLAG_DROPLET_META_F16
+            let amp_bits = Vec.with_capacity<u16>(droplet_count_usize)
+            let age_bits = Vec.with_capacity<u16>(droplet_count_usize)
+            for d in droplet_rows {
+                amp_bits.push(d.osc_amp_f16)
+                age_bits.push(d.age_f16)
+            }
+            let raw_a = ba_fluid_gpu.codec.encode_u16_xor_shuf(amp_bits.view_of())
+            append_chunk_ref(mut d_chunks, raw_a.view_of())
+            let raw_g = ba_fluid_gpu.codec.encode_u16_xor_shuf(age_bits.view_of())
+            append_chunk_ref(mut d_chunks, raw_g.view_of())
+        } else {
+            let raw_a = encode_f32_ballistic_osc_amp_plane(droplet_rows.view_of())
+            append_chunk_ref(mut d_chunks, raw_a.view_of())
+            let raw_g = encode_f32_ballistic_age_plane(droplet_rows.view_of())
+            append_chunk_ref(mut d_chunks, raw_g.view_of())
+        }
+
+        // C15 id.
+        let id_vals = Vec.with_capacity<u32>(droplet_count_usize)
+        for d in droplet_rows {
+            id_vals.push(d.id)
+        }
+        let raw_id = ba_fluid_gpu.codec.encode_u32_delta_shuf(id_vals.view_of())
+        append_chunk_ref(mut d_chunks, raw_id.view_of())
+
+        // C16-C18 angular velocity.
+        if !ang_rows.is_empty() {
+            flags = flags | BFLUID_V2_FLAG_DROPLET_HAS_ANGVEL
+            let ang_plan: Option<[Vec<u8>; 3]> = if visually_lossless {
+                try_encode_f16_vec3_planes_strict(ang_rows.view_of())
+            } else {
+                .None
+            }
+            let encoded_ang = false
+            match ang_plan {
+                .Some(planes) => {
+                    flags = flags | BFLUID_V2_FLAG_DROPLET_ANGVEL_F16
+                    let axis = 0u64
+                    while axis < 3u64 {
+                        append_chunk_ref(mut d_chunks, planes[axis].view_of())
+                        axis += 1u64
+                    }
+                    encoded_ang = true
+                },
+                .None => {}
+            }
+            if !encoded_ang {
+                let axis = 0u64
+                while axis < 3u64 {
+                    let raw_ang = encode_f32_vec3_plane(ang_rows.view_of(), axis)
+                    append_chunk_ref(mut d_chunks, raw_ang.view_of())
+                    axis += 1u64
+                }
+            }
+        }
+
+        for b in d_meta {
+            body.push(b)
+        }
+        for b in d_chunks {
+            body.push(b)
+        }
+    }
+
+    // Ballistic spheres.
+    if sphere_count_usize > 0u64 && !has_droplets {
+        let quantized: Option<QuantizedSpheres> = if visually_lossless {
+            plan_quantized_spheres(ballistic_spheres, options)
+        } else {
+            .None
+        }
+        if quantized is .Some(q) {
+            flags = flags | BFLUID_V2_FLAG_SPHERES_QUANTIZED
+            push_meta5(mut body, q.origin[0], q.origin[1], q.origin[2], q.step, q.radius_scale)
+            let pi = 0u64
+            while pi < 3u64 {
+                append_chunk_ref(mut body, q.centre_planes[pi].view_of())
+                pi += 1u64
+            }
+            let raw_radius = ba_fluid_gpu.codec.encode_u16_xor_shuf(q.radius_bits.view_of())
+            append_chunk_ref(mut body, raw_radius.view_of())
+            let pj = 0u64
+            while pj < 3u64 {
+                append_chunk_ref(mut body, q.velocity_planes[pj].view_of())
+                pj += 1u64
+            }
+        } else {
+            let axis = 0u64
+            while axis < 3u64 {
+                let raw = encode_f32_sphere_centre_plane(ballistic_spheres, axis)
+                append_chunk_ref(mut body, raw.view_of())
+                axis += 1u64
+            }
+            let raw = encode_f32_sphere_radius_plane(ballistic_spheres)
+            append_chunk_ref(mut body, raw.view_of())
+            let axis2 = 0u64
+            while axis2 < 3u64 {
+                let raw_v = encode_f32_sphere_velocity_plane(ballistic_spheres, axis2)
+                append_chunk_ref(mut body, raw_v.view_of())
+                axis2 += 1u64
+            }
+        }
+    }
+
+    // Whitewater.
+    if whitewater_count_usize > 0u64 {
+        let quantized_ww: Option<QuantizedVec3> = if visually_lossless {
+            let points = Vec.with_capacity<[f32; 3]>(whitewater_count_usize)
+            for particle in whitewater {
+                points.push([particle.pos_life[0], particle.pos_life[1], particle.pos_life[2]])
+            }
+            match options.pos_step {
+                .Some(step) => try_quantize_vec3_planes(points.view_of(), step),
+                .None => match ba_fluid_gpu.codec.auto_pos_step(points.view_of()) {
+                    .Some(step) => try_quantize_vec3_planes(points.view_of(), step),
+                    .None => .None,
+                },
+            }
+        } else {
+            .None
+        }
+        if quantized_ww is .Some(q) {
+            flags = flags | BFLUID_V2_FLAG_WW_POS_QUANTIZED
+            push_meta4(mut body, q.origin[0], q.origin[1], q.origin[2], q.step)
+            let pi = 0u64
+            while pi < 3u64 {
+                append_chunk_ref(mut body, q.planes[pi].view_of())
+                pi += 1u64
+            }
+        } else {
+            let axis = 0u64
+            while axis < 3u64 {
+                let raw = encode_f32_whitewater_plane(whitewater, 0u32, axis)
+                append_chunk_ref(mut body, raw.view_of())
+                axis += 1u64
+            }
+        }
+
+        let vel_f16_planes: [Vec<u8>; 3] = [Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>()]
+        let have_vel_f16 = false
+        if visually_lossless {
+            let e0 = try_encode_f16_whitewater_plane(whitewater, 1u32, 0u64)
+            let e1 = try_encode_f16_whitewater_plane(whitewater, 1u32, 1u64)
+            let e2 = try_encode_f16_whitewater_plane(whitewater, 1u32, 2u64)
+            if e0 is .Some(v0) {
+                if e1 is .Some(v1) {
+                    if e2 is .Some(v2) {
+                        let kb0 = 0u64
+                        while kb0 < v0.len() {
+                            vel_f16_planes[0].push(v0[kb0])
+                            kb0 += 1u64
+                        }
+                        let kb1 = 0u64
+                        while kb1 < v1.len() {
+                            vel_f16_planes[1].push(v1[kb1])
+                            kb1 += 1u64
+                        }
+                        let kb2 = 0u64
+                        while kb2 < v2.len() {
+                            vel_f16_planes[2].push(v2[kb2])
+                            kb2 += 1u64
+                        }
+                        have_vel_f16 = true
+                    }
+                }
+            }
+        }
+        if have_vel_f16 {
+            flags = flags | BFLUID_V2_FLAG_WW_VEL_F16
+            let axis = 0u64
+            while axis < 3u64 {
+                append_chunk_ref(mut body, vel_f16_planes[axis].view_of())
+                axis += 1u64
+            }
+        } else {
+            let axis2 = 0u64
+            while axis2 < 3u64 {
+                let raw = encode_f32_whitewater_plane(whitewater, 1u32, axis2)
+                append_chunk_ref(mut body, raw.view_of())
+                axis2 += 1u64
+            }
+        }
+
+        let kinds = Vec.with_capacity<u8>(whitewater_count_usize)
+        for particle in whitewater {
+            kinds.push(particle.vel_kind[3].to_u8())
+        }
+        append_chunk_ref(mut body, kinds.view_of())
+
+        let plans = plan_ww_scalars(whitewater, options)
+        let WwScalarPlans { radius, lifetime, life, decoded_lifetimes: _ } = move plans
+
+        if radius is .Some(rplan) {
+            flags = flags | BFLUID_V2_FLAG_WW_RADIUS_U16
+            push_f32(mut body, rplan.step)
+            let raw = ba_fluid_gpu.codec.shuffle_u16(rplan.codes.view_of())
+            append_chunk_ref(mut body, raw.view_of())
+        } else {
+            let raw = encode_f32_whitewater_plane(whitewater, 2u32, 0u64)
+            append_chunk_ref(mut body, raw.view_of())
+        }
+
+        if lifetime is .Some(lplan) {
+            flags = flags | BFLUID_V2_FLAG_WW_LIFETIME_F16
+            push_f32(mut body, lplan.cap)
+            let raw = ba_fluid_gpu.codec.shuffle_u16(lplan.codes.view_of())
+            append_chunk_ref(mut body, raw.view_of())
+        } else {
+            let raw = encode_f32_whitewater_plane(whitewater, 2u32, 1u64)
+            append_chunk_ref(mut body, raw.view_of())
+        }
+
+        let raw_birth = encode_f32_whitewater_plane(whitewater, 2u32, 2u64)
+        append_chunk_ref(mut body, raw_birth.view_of())
+
+        if life is .Some(liplan) {
+            flags = flags | BFLUID_V2_FLAG_WW_DERIVE_LIFE
+            push_f32(mut body, liplan.drop_time)
+        } else {
+            let raw = encode_f32_whitewater_plane(whitewater, 0u32, 3u64)
+            append_chunk_ref(mut body, raw.view_of())
+        }
+
+        if whitewater_slots_exact(whitewater) {
+            flags = flags | BFLUID_V2_FLAG_WW_SLOT_U32_DELTA
+            let slots = Vec.with_capacity<u32>(whitewater_count_usize)
+            for particle in whitewater {
+                slots.push(particle.meta[3].to_u32())
+            }
+            let raw_slots = ba_fluid_gpu.codec.encode_u32_delta_shuf(slots.view_of())
+            append_chunk_ref(mut body, raw_slots.view_of())
+        } else {
+            let raw = encode_f32_whitewater_plane(whitewater, 2u32, 3u64)
+            append_chunk_ref(mut body, raw.view_of())
+        }
+    }
+
+    let prefix = Vec.with_capacity<u8>(BFLUID_V2_HEADER_LEN)
+    push_u8x4(mut prefix, BFLUID_MAGIC)
+    push_u32(mut prefix, BFLUID_VERSION_V2)
+    push_u32(mut prefix, frame_index)
+    push_u32(mut prefix, vertex_count)
+    push_u32(mut prefix, index_count)
+    push_u32(mut prefix, whitewater_count)
+    push_u32(mut prefix, geometry_count)
+    push_u32(mut prefix, flags)
+    let transform_bytes = options.transform.to_le_bytes()
+    push_u8x28(mut prefix, transform_bytes)
+    push_u32(mut prefix, 0u32)
+    let checksum = ba_fluid_gpu.codec.checksum_split(prefix.view_of(), body.view_of())
+    let out = Vec.with_capacity<u8>(std.u64.saturating_add(BFLUID_V2_HEADER_LEN, body.len()))
+    for b in prefix {
+        out.push(b)
+    }
+    push_u8x32(mut out, checksum)
+    for b in body {
+        out.push(b)
+    }
+    return (move out, move perm_out)
+}
+
+/// Serialize one frame and optional ballistic spheres into `BFLD` v2 bytes.
+pub fn write_bfluid_v2_bytes(
+    frame: BfluidFrame,
+    ballistic_spheres: [ba_fluid_gpu.BallisticSphere],
+    options: BfluidWriteOptions,
+) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    let empty_droplets: Vec<ba_fluid_gpu.droplet_physics.BallisticDroplet> = []
+    let empty_ang: Vec<[f32; 3]> = []
+    let empty_stretch: Vec<[f32; 2]> = []
+    let (bytes, _perm) = write_bfluid_core(
+        frame.frame,
+        frame.mesh,
+        frame.whitewater.view_of(),
+        ballistic_spheres,
+        empty_droplets.view_of(),
+        empty_ang.view_of(),
+        empty_stretch.view_of(),
+        options,
+    )?
+    return move bytes
+}
+
+/// Serialize unexpanded `BfluidParts` (including canonical droplets) into
+/// `BFLD` v2 bytes, returning the droplet row permutation when sorted.
+pub fn write_bfluid_parts_bytes_with_perm(
+    parts: BfluidParts,
+    options: BfluidWriteOptions,
+) -> (Vec<u8>, Option<Vec<u64>>) fails { ba_fluid_gpu.FluidError } {
+    let effective_options = if options.transform.is_identity() && !parts.transform.is_identity() {
+        BfluidWriteOptions { transform: parts.transform, ..options }
+    } else {
+        options
+    }
+    return write_bfluid_core(
+        parts.frame,
+        parts.mesh,
+        parts.whitewater.view_of(),
+        parts.ballistic_spheres.view_of(),
+        parts.droplets.view_of(),
+        parts.droplet_ang_vel.view_of(),
+        parts.droplet_exact_stretch.view_of(),
+        effective_options,
+    )?
+}
+
+/// Serialize parts with the default visually lossless options.
+pub fn write_bfluid_parts_bytes(parts: BfluidParts) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    let options = BfluidWriteOptions.default()
+    let (bytes, _perm) = write_bfluid_parts_bytes_with_perm(parts, options)?
+    return move bytes
+}
+
+/// Serialize one frame with default lossless options and no ballistic spheres.
+pub fn write_bfluid_bytes(frame: BfluidFrame) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    let none: Vec<ba_fluid_gpu.BallisticSphere> = []
+    let options = BfluidWriteOptions.lossless()
+    return write_bfluid_v2_bytes(frame, none.view_of(), options)?
+}
+
+// ---------------------------------------------------------------------------
+// `.bfluid` decoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn read_chunk(bytes: [u8], mut offset: u64, expected_len: u64, label: str) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    let (chunk_codec, stored) = ba_fluid_gpu.codec.read_chunk_slice(bytes, mut offset, label)?
+    return ba_fluid_gpu.codec.decode_chunk_exact(chunk_codec, stored, expected_len, label)?
+}
+
+priv fn read_chunk_f32(bytes: [u8], mut offset: u64, count: u64, label: str) -> Vec<f32> fails { ba_fluid_gpu.FluidError } {
+    let raw = read_chunk(bytes, mut offset, checked_column_bytes(count, 4u64, label)?, label)?
+    return ba_fluid_gpu.codec.decode_f32_xor_shuf(raw.view_of(), count, label)?
+}
+
+priv fn read_chunk_f16(bytes: [u8], mut offset: u64, count: u64, label: str) -> Vec<f32> fails { ba_fluid_gpu.FluidError } {
+    let raw = read_chunk(bytes, mut offset, checked_column_bytes(count, 2u64, label)?, label)?
+    return ba_fluid_gpu.codec.decode_f16_xor_shuf(raw.view_of(), count, label)?
+}
+
+priv fn read_chunk_quantized_axis(bytes: [u8], mut offset: u64, count: u64, origin: f32, step: f32, label: str) -> Vec<f32> fails { ba_fluid_gpu.FluidError } {
+    let raw = read_chunk(bytes, mut offset, checked_column_bytes(count, 4u64, label)?, label)?
+    return ba_fluid_gpu.codec.decode_quantized_axis(raw.view_of(), count, origin, step, label)?
+}
+
+priv fn assemble_vec3(x: Vec<f32>, y: Vec<f32>, z: Vec<f32>, label: str) -> Vec<[f32; 3]> fails { ba_fluid_gpu.FluidError } {
+    if y.len() != x.len() || z.len() != x.len() {
+        fail invalid_geom("$label: mismatched decoded column lengths")
+    }
+    let out = Vec.with_capacity<[f32; 3]>(x.len())
+    let i = 0u64
+    while i < x.len() {
+        out.push([x[i], y[i], z[i]])
+        i += 1u64
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// `.bfluid` header parsing
+// ---------------------------------------------------------------------------
+
+priv fn bfluid_version(bytes: [u8]) -> u32 fails { ba_fluid_gpu.FluidError } {
+    if bytes.len() < 4u64 {
+        fail invalid_geom(".bfluid header truncated: need 4 bytes, found ${bytes.len()}")
+    }
+    if bytes[0] != BFLUID_MAGIC[0] || bytes[1] != BFLUID_MAGIC[1] || bytes[2] != BFLUID_MAGIC[2] || bytes[3] != BFLUID_MAGIC[3] {
+        fail invalid_geom("not a .bfluid file: magic does not match BFLD")
+    }
+    if bytes.len() < 8u64 {
+        fail invalid_geom(".bfluid header truncated: need 8 bytes, found ${bytes.len()}")
+    }
+    std.bytes.load_u32_le(bytes, 4u64)
+}
+
+priv fn has_flag(flags: u32, bit: u32) -> bool {
+    (flags & bit) != 0u32
+}
+
+priv fn parse_v2_header(bytes: [u8]) -> BfluidHeader fails { ba_fluid_gpu.FluidError } {
+    if bytes.len() < BFLUID_V2_HEADER_LEN {
+        fail invalid_geom(".bfluid v2 header truncated: need $BFLUID_V2_HEADER_LEN bytes, found ${bytes.len()}")
+    }
+    let version = bfluid_version(bytes)?
+    if version != BFLUID_VERSION_V2 {
+        fail invalid_geom("unsupported .bfluid version $version (only v2 is supported)")
+    }
+    let offset = 8u64
+    let frame = ba_fluid_gpu.codec.read_u32_le(bytes, mut offset, ".bfluid v2 header")?
+    let vertex_count = ba_fluid_gpu.codec.read_u32_le(bytes, mut offset, ".bfluid v2 header")?
+    let index_count = ba_fluid_gpu.codec.read_u32_le(bytes, mut offset, ".bfluid v2 header")?
+    let whitewater_count = ba_fluid_gpu.codec.read_u32_le(bytes, mut offset, ".bfluid v2 header")?
+    let sphere_count = ba_fluid_gpu.codec.read_u32_le(bytes, mut offset, ".bfluid v2 header")?
+    let flags = ba_fluid_gpu.codec.read_u32_le(bytes, mut offset, ".bfluid v2 header")?
+
+    let unknown_mask = 4294967295u32 ^ BFLUID_V2_KNOWN_FLAGS
+    if (flags & unknown_mask) != 0u32 {
+        fail invalid_geom(".bfluid v2 frame $frame has unknown flags $flags")
+    }
+    if has_flag(flags, BFLUID_V2_FLAG_RECOMPUTE_NORMALS) && has_flag(flags, BFLUID_V2_FLAG_NORMALS_OCT16) {
+        fail invalid_geom(".bfluid v2 frame $frame sets both recompute-normals and oct16-normals flags")
+    }
+    if has_flag(flags, BFLUID_V2_FLAG_NORMAL_OVERRIDES) && !has_flag(flags, BFLUID_V2_FLAG_RECOMPUTE_NORMALS) {
+        fail invalid_geom(".bfluid v2 frame $frame sets normal-overrides flag without recompute-normals")
+    }
+    if vertex_count == 0u32 && (flags & BFLUID_V2_MC_VERTEX_FLAGS) != 0u32 {
+        fail invalid_geom(".bfluid v2 frame $frame sets vertex flags with zero vertices")
+    }
+    if index_count == 0u32 && has_flag(flags, BFLUID_V2_FLAG_INDEX_ROTATIONS) {
+        fail invalid_geom(".bfluid v2 frame $frame sets index-rotation flags with zero indices")
+    }
+    if sphere_count == 0u32 && has_flag(flags, BFLUID_V2_FLAG_SPHERES_QUANTIZED) {
+        fail invalid_geom(".bfluid v2 frame $frame sets sphere-quantization flags with zero spheres")
+    }
+    if has_flag(flags, BFLUID_V2_FLAG_DROPLETS) && has_flag(flags, BFLUID_V2_FLAG_SPHERES_QUANTIZED) {
+        fail invalid_geom(".bfluid v2 frame $frame sets both droplets and sphere-quantization flags")
+    }
+    if !has_flag(flags, BFLUID_V2_FLAG_DROPLETS) && (flags & BFLUID_V2_DROPLET_SUB_FLAGS) != 0u32 {
+        fail invalid_geom(".bfluid v2 frame $frame sets droplet flags without the droplets flag")
+    }
+    if sphere_count == 0u32 && (flags & BFLUID_V2_DROPLET_FLAGS) != 0u32 {
+        fail invalid_geom(".bfluid v2 frame $frame sets droplet flags with zero droplets")
+    }
+    if has_flag(flags, BFLUID_V2_FLAG_DROPLET_ANGVEL_F16) && !has_flag(flags, BFLUID_V2_FLAG_DROPLET_HAS_ANGVEL) {
+        fail invalid_geom(".bfluid v2 frame $frame sets droplet angvel-f16 without has-angvel")
+    }
+    if has_flag(flags, BFLUID_V2_FLAG_DROPLET_MORTON) && !has_flag(flags, BFLUID_V2_FLAG_DROPLET_SORTED) {
+        fail invalid_geom(".bfluid v2 frame $frame sets droplet morton flag without sorted flag")
+    }
+    if whitewater_count == 0u32 && (flags & BFLUID_V2_WW_FLAGS) != 0u32 {
+        fail invalid_geom(".bfluid v2 frame $frame sets whitewater flags with zero particles")
+    }
+
+    let transform = ba_fluid_gpu.transform.DomainTransform.from_le_bytes(bytes[32u64..60u64])
+    let _tok = transform.validate() catch {
+        e => fail invalid_geom(".bfluid v2 frame $frame has invalid transform: $e")
+    }
+    let reserved = std.bytes.load_u32_le(bytes, 60u64)
+    if reserved != 0u32 {
+        fail invalid_geom(".bfluid v2 frame $frame reserved field must be 0, found $reserved")
+    }
+    if index_count % 3u32 != 0u32 {
+        fail invalid_geom(".bfluid v2 frame $frame declares $index_count indices, which is not a multiple of 3")
+    }
+    if index_count > 0u32 && vertex_count == 0u32 {
+        fail invalid_geom(".bfluid v2 frame $frame declares $index_count indices but no vertices")
+    }
+    let sphere_vertex_span = BALLISTIC_SPHERE_VERTICES.to_u32()
+    let sphere_vertex_total = ba_fluid_gpu.checked_mul_u32(sphere_count, sphere_vertex_span, ".bfluid v2 sphere vertex span") catch {
+        _ => fail invalid_geom(".bfluid v2 frame $frame expanded vertex count exceeds u32")
+    }
+    let _expanded_v = ba_fluid_gpu.checked_add_u32(vertex_count, sphere_vertex_total, ".bfluid v2 expanded vertex count") catch {
+        _ => fail invalid_geom(".bfluid v2 frame $frame expanded vertex count exceeds u32")
+    }
+    let sphere_index_span = ba_fluid_gpu.checked_mul_u64(BALLISTIC_SPHERE_TRIANGLES, 3u64, "ballistic sphere index span") catch {
+        _ => fail invalid_geom("ballistic sphere index span overflows size")
+    }
+    let sphere_index_total = ba_fluid_gpu.checked_mul_u64(sphere_count.to_u64(), sphere_index_span, ".bfluid v2 sphere index span") catch {
+        _ => fail invalid_geom(".bfluid v2 frame $frame expanded index count overflows size")
+    }
+    let _expanded_i = ba_fluid_gpu.checked_add_u64(index_count.to_u64(), sphere_index_total, ".bfluid v2 expanded index count") catch {
+        _ => fail invalid_geom(".bfluid v2 frame $frame expanded index count overflows size")
+    }
+
+    BfluidHeader {
+        version: BFLUID_VERSION_V2,
+        frame,
+        mc_vertices: vertex_count.to_u64(),
+        mc_indices: index_count.to_u64(),
+        sphere_count: sphere_count.to_u64(),
+        whitewater_count: whitewater_count.to_u64(),
+        flags,
+        transform,
+    }
+}
+
+/// Parse and validate a version-2 `.bfluid` header without
+/// decompressing the payload or verifying the version-2 BLAKE3 checksum.
+pub fn read_bfluid_header(bytes: [u8]) -> BfluidHeader fails { ba_fluid_gpu.FluidError } {
+    let version = bfluid_version(bytes)?
+    if version != BFLUID_VERSION_V2 {
+        fail invalid_geom("unsupported .bfluid version $version (only v2 is supported)")
+    }
+    return parse_v2_header(bytes)?
+}
+
+priv fn read_v2_parts(bytes: [u8]) -> BfluidParts fails { ba_fluid_gpu.FluidError } {
+    let header = parse_v2_header(bytes)?
+    let computed = ba_fluid_gpu.codec.checksum_split(bytes[0u64..BFLUID_V2_HEADER_PREFIX_LEN], bytes[BFLUID_V2_HEADER_LEN..bytes.len()])
+    let ci = 0u64
+    while ci < BFLUID_V2_CHECKSUM_LEN {
+        if computed[ci] != bytes[BFLUID_V2_HEADER_PREFIX_LEN + ci] {
+            fail invalid_geom(".bfluid v2 frame ${header.frame} BLAKE3 checksum mismatch")
+        }
+        ci += 1u64
+    }
+
+    let n = header.mc_vertices
+    let m = header.mc_indices
+    let w = header.whitewater_count
+    let s = header.sphere_count
+    let flags = header.flags
+    let transform = header.transform
+    let pos_quantized = has_flag(flags, BFLUID_V2_FLAG_POS_QUANTIZED)
+    let recompute_normals = has_flag(flags, BFLUID_V2_FLAG_RECOMPUTE_NORMALS)
+    let normals_oct16 = has_flag(flags, BFLUID_V2_FLAG_NORMALS_OCT16)
+    let normal_overrides = has_flag(flags, BFLUID_V2_FLAG_NORMAL_OVERRIDES)
+    let vel_f16 = has_flag(flags, BFLUID_V2_FLAG_VEL_F16)
+    let index_rotations = has_flag(flags, BFLUID_V2_FLAG_INDEX_ROTATIONS)
+    let spheres_quantized = has_flag(flags, BFLUID_V2_FLAG_SPHERES_QUANTIZED)
+    let ww_pos_quantized = has_flag(flags, BFLUID_V2_FLAG_WW_POS_QUANTIZED)
+    let ww_vel_f16 = has_flag(flags, BFLUID_V2_FLAG_WW_VEL_F16)
+    let ww_radius_u16 = has_flag(flags, BFLUID_V2_FLAG_WW_RADIUS_U16)
+    let ww_lifetime_f16 = has_flag(flags, BFLUID_V2_FLAG_WW_LIFETIME_F16)
+    let ww_derive_life = has_flag(flags, BFLUID_V2_FLAG_WW_DERIVE_LIFE)
+    let ww_slot_u32_delta = has_flag(flags, BFLUID_V2_FLAG_WW_SLOT_U32_DELTA)
+    let has_droplets = has_flag(flags, BFLUID_V2_FLAG_DROPLETS)
+    let d_pos_quantized = has_flag(flags, BFLUID_V2_FLAG_DROPLET_POS_QUANTIZED)
+    let d_vel_f16 = has_flag(flags, BFLUID_V2_FLAG_DROPLET_VEL_F16)
+    let d_stretch_q10 = has_flag(flags, BFLUID_V2_FLAG_DROPLET_STRETCH_LOG2)
+    let d_meta_f16 = has_flag(flags, BFLUID_V2_FLAG_DROPLET_META_F16)
+    let d_has_angvel = has_flag(flags, BFLUID_V2_FLAG_DROPLET_HAS_ANGVEL)
+    let d_angvel_f16 = has_flag(flags, BFLUID_V2_FLAG_DROPLET_ANGVEL_F16)
+    let d_radius_log2 = has_flag(flags, BFLUID_V2_FLAG_DROPLET_RADIUS_LOG2_U16)
+
+    let offset = BFLUID_V2_HEADER_LEN
+
+    // MC positions.
+    let positions: Vec<[f32; 3]> = []
+    if n > 0u64 {
+        if pos_quantized {
+            let meta = read_quantized_meta(bytes, mut offset, ".bfluid v2 mc positions")?
+            let x = read_chunk_quantized_axis(bytes, mut offset, n, meta.origin[0], meta.step, "bfluid v2 mc positions x")?
+            let y = read_chunk_quantized_axis(bytes, mut offset, n, meta.origin[1], meta.step, "bfluid v2 mc positions y")?
+            let z = read_chunk_quantized_axis(bytes, mut offset, n, meta.origin[2], meta.step, "bfluid v2 mc positions z")?
+            positions = assemble_vec3(x, y, z, "bfluid v2 mc positions")?
+        } else {
+            let x = read_chunk_f32(bytes, mut offset, n, "bfluid v2 mc positions x")?
+            let y = read_chunk_f32(bytes, mut offset, n, "bfluid v2 mc positions y")?
+            let z = read_chunk_f32(bytes, mut offset, n, "bfluid v2 mc positions z")?
+            positions = assemble_vec3(x, y, z, "bfluid v2 mc positions")?
+        }
+    }
+
+    // MC normals.
+    let normals: Vec<[f32; 3]> = []
+    let override_idxs = Vec.new<u32>()
+    let override_ox = Vec.new<i16>()
+    let override_oy = Vec.new<i16>()
+    let have_overrides = false
+    if n > 0u64 && recompute_normals && normal_overrides {
+        let count_u32 = ba_fluid_gpu.codec.read_u32_le(bytes, mut offset, ".bfluid v2 normal override count")?
+        let count = count_u32.to_u64()
+        if count == 0u64 || count > n {
+            fail invalid_geom(".bfluid v2 frame ${header.frame} normal override count $count out of range 1..=$n")
+        }
+        let raw_i = read_chunk(bytes, mut offset, checked_column_bytes(count, 4u64, "bfluid v2 normal override indices")?, "bfluid v2 normal override indices")?
+        override_idxs = ba_fluid_gpu.codec.decode_u32_delta_shuf(raw_i.view_of(), count, "bfluid v2 normal override indices")?
+        let raw_x = read_chunk(bytes, mut offset, checked_column_bytes(count, 2u64, "bfluid v2 normal override oct x")?, "bfluid v2 normal override oct x")?
+        override_ox = ba_fluid_gpu.codec.decode_i16_delta_shuf(raw_x.view_of(), count, "bfluid v2 normal override oct x")?
+        let raw_y = read_chunk(bytes, mut offset, checked_column_bytes(count, 2u64, "bfluid v2 normal override oct y")?, "bfluid v2 normal override oct y")?
+        override_oy = ba_fluid_gpu.codec.decode_i16_delta_shuf(raw_y.view_of(), count, "bfluid v2 normal override oct y")?
+        let prev = 0u32
+        let have_prev = false
+        let pos = 0u64
+        while pos < override_idxs.len() {
+            let idx = override_idxs[pos]
+            if idx.to_u64() >= n || (have_prev && idx <= prev) {
+                fail invalid_geom(".bfluid v2 frame ${header.frame} invalid normal override index $idx at $pos")
+            }
+            prev = idx
+            have_prev = true
+            pos += 1u64
+        }
+        have_overrides = true
+    } else if n > 0u64 && !recompute_normals {
+        if normals_oct16 {
+            let raw_x = read_chunk(bytes, mut offset, checked_column_bytes(n, 2u64, "bfluid v2 mc normals oct x")?, "bfluid v2 mc normals oct x")?
+            let ox = ba_fluid_gpu.codec.decode_i16_delta_shuf(raw_x.view_of(), n, "bfluid v2 mc normals oct x")?
+            let raw_y = read_chunk(bytes, mut offset, checked_column_bytes(n, 2u64, "bfluid v2 mc normals oct y")?, "bfluid v2 mc normals oct y")?
+            let oy = ba_fluid_gpu.codec.decode_i16_delta_shuf(raw_y.view_of(), n, "bfluid v2 mc normals oct y")?
+            if ox.len() != n || oy.len() != n {
+                fail invalid_geom(".bfluid v2 oct16 normals column length mismatch")
+            }
+            let built = Vec.with_capacity<[f32; 3]>(n)
+            let k = 0u64
+            while k < n {
+                built.push(ba_fluid_gpu.codec.decode_oct16(ox[k], oy[k]))
+                k += 1u64
+            }
+            normals = move built
+        } else {
+            let x = read_chunk_f32(bytes, mut offset, n, "bfluid v2 mc normals x")?
+            let y = read_chunk_f32(bytes, mut offset, n, "bfluid v2 mc normals y")?
+            let z = read_chunk_f32(bytes, mut offset, n, "bfluid v2 mc normals z")?
+            normals = assemble_vec3(x, y, z, "bfluid v2 mc normals")?
+        }
+    }
+
+    // MC velocities.
+    let velocities: Vec<[f32; 3]> = []
+    if n > 0u64 {
+        if vel_f16 {
+            let x = read_chunk_f16(bytes, mut offset, n, "bfluid v2 mc velocities x")?
+            let y = read_chunk_f16(bytes, mut offset, n, "bfluid v2 mc velocities y")?
+            let z = read_chunk_f16(bytes, mut offset, n, "bfluid v2 mc velocities z")?
+            velocities = assemble_vec3(x, y, z, "bfluid v2 mc velocities")?
+        } else {
+            let x = read_chunk_f32(bytes, mut offset, n, "bfluid v2 mc velocities x")?
+            let y = read_chunk_f32(bytes, mut offset, n, "bfluid v2 mc velocities y")?
+            let z = read_chunk_f32(bytes, mut offset, n, "bfluid v2 mc velocities z")?
+            velocities = assemble_vec3(x, y, z, "bfluid v2 mc velocities")?
+        }
+    }
+
+    // MC indices.
+    let indices: Vec<u32> = []
+    if m > 0u64 {
+        let meshopt_len = ba_fluid_gpu.codec.read_u64_le(bytes, mut offset, ".bfluid v2 meshopt length")?
+        let min_len = ba_fluid_gpu.checked_add_u64(m / 3u64, 17u64, ".bfluid v2 meshopt minimum length") catch {
+            _ => fail invalid_geom(".bfluid v2 meshopt minimum length overflows size")
+        }
+        let bound = ba_fluid_gpu.meshopt.encode_index_buffer_bound(m, n) catch {
+            e => fail invalid_geom(".bfluid v2 frame ${header.frame} meshopt bound calculation failed: $e")
+        }
+        if meshopt_len < min_len || meshopt_len > bound {
+            fail invalid_geom(".bfluid v2 frame ${header.frame} meshopt length $meshopt_len is outside [$min_len, $bound]")
+        }
+        let raw = read_chunk(bytes, mut offset, meshopt_len, "bfluid v2 mc indices meshopt")?
+        if raw.len() != meshopt_len {
+            fail invalid_geom(".bfluid v2 frame ${header.frame} meshopt chunk has ${raw.len()} bytes, expected $meshopt_len")
+        }
+        let decoded_indices = ba_fluid_gpu.meshopt.decode_index_buffer(m, raw.view_of()) catch {
+            e => fail invalid_geom(".bfluid v2 frame ${header.frame} meshopt index decoding failed: $e")
+        }
+        if index_rotations {
+            let rotation_len = checked_column_bytes(ba_fluid_gpu.div_ceil_u64(m / 3u64, 4u64), 1u64, "bfluid v2 rotations")?
+            let rotations = read_chunk(bytes, mut offset, rotation_len, "bfluid v2 mc index rotations")?
+            let triangle_count = m / 3u64
+            let remainder = triangle_count % 4u64
+            if remainder != 0u64 {
+                if rotations.is_empty() {
+                    fail invalid_geom(".bfluid v2 frame ${header.frame} index rotations chunk is empty")
+                }
+                let last = rotations[rotations.len() - 1u64]
+                let used_bits = (remainder * 2u64).to_u8()
+                let padding_mask = 255u8 ^ ((1u8 << used_bits) - 1u8)
+                if (last & padding_mask) != 0u8 {
+                    fail invalid_geom(".bfluid v2 frame ${header.frame} index rotation padding bits are nonzero")
+                }
+            }
+            let triangle = 0u64
+            while triangle < triangle_count {
+                let shift = ((triangle & 3u64) * 2u64).to_u8()
+                let rotation = (rotations[triangle >> 2u64] >> shift) & 3u8
+                let base = triangle * 3u64
+                if rotation == 1u8 {
+                    let d0 = decoded_indices[base]
+                    let d1 = decoded_indices[base + 1u64]
+                    let d2 = decoded_indices[base + 2u64]
+                    decoded_indices[base] = d1
+                    decoded_indices[base + 1u64] = d2
+                    decoded_indices[base + 2u64] = d0
+                } else if rotation == 2u8 {
+                    let d0 = decoded_indices[base]
+                    let d1 = decoded_indices[base + 1u64]
+                    let d2 = decoded_indices[base + 2u64]
+                    decoded_indices[base] = d2
+                    decoded_indices[base + 1u64] = d0
+                    decoded_indices[base + 2u64] = d1
+                } else if rotation == 3u8 {
+                    fail invalid_geom(".bfluid v2 frame ${header.frame} triangle $triangle has invalid index rotation 3")
+                }
+                triangle += 1u64
+            }
+        }
+        let check_pos = 0u64
+        while check_pos < decoded_indices.len() {
+            if decoded_indices[check_pos].to_u64() >= n {
+                fail invalid_geom(".bfluid v2 frame ${header.frame} index $check_pos references vertex ${decoded_indices[check_pos]} of $n")
+            }
+            check_pos += 1u64
+        }
+        indices = move decoded_indices
+    }
+
+    // Recomputed normals.
+    if n > 0u64 && recompute_normals {
+        let fallback = normal_fallback(transform)
+        let recomputed = ba_fluid_gpu.mesh_ops.compute_normals_with_fallback(positions.view_of(), indices.view_of(), fallback)
+        if recomputed.len() != n {
+            fail invalid_geom(".bfluid v2 frame ${header.frame} normal recomputation produced ${recomputed.len()} normals for $n vertices")
+        }
+        if have_overrides {
+            let k = 0u64
+            while k < override_idxs.len() {
+                let idx = override_idxs[k].to_u64()
+                recomputed[idx] = ba_fluid_gpu.codec.decode_oct16(override_ox[k], override_oy[k])
+                k += 1u64
+            }
+        }
+        if !vec3_column_finite(recomputed.view_of()) {
+            fail invalid_geom(".bfluid v2 frame ${header.frame} recomputed normals contain non-finite values")
+        }
+        normals = move recomputed
+    }
+
+    // Canonical droplets (section 5 when DROPLETS is set).
+    let droplets: Vec<ba_fluid_gpu.droplet_physics.BallisticDroplet> = []
+    let droplet_ang_vel: Vec<[f32; 3]> = []
+    let droplet_exact_stretch: Vec<[f32; 2]> = []
+    if s > 0u64 && has_droplets {
+        let have_dq_meta = false
+        let dq_origin = [0.0f32, 0.0f32, 0.0f32]
+        let dq_step = 0.0f32
+        if d_pos_quantized {
+            let meta = read_quantized_meta(bytes, mut offset, ".bfluid v2 droplet centres")?
+            dq_origin = meta.origin
+            dq_step = meta.step
+            have_dq_meta = true
+        }
+        let have_d_rmin = false
+        let d_rmin = 1.0f32
+        if d_radius_log2 {
+            let r_min = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, ".bfluid v2 droplet radii")?
+            if !std.f32.is_finite(r_min) || r_min <= 0.0f32 {
+                fail invalid_geom(".bfluid v2 frame ${header.frame} droplet r_min must be finite and > 0, got $r_min")
+            }
+            d_rmin = r_min
+            have_d_rmin = true
+        }
+
+        // C0-C2 centres.
+        let dcx: Vec<f32> = []
+        let dcy: Vec<f32> = []
+        let dcz: Vec<f32> = []
+        if have_dq_meta {
+            dcx = read_chunk_quantized_axis(bytes, mut offset, s, dq_origin[0], dq_step, "bfluid v2 droplet centres x")?
+            dcy = read_chunk_quantized_axis(bytes, mut offset, s, dq_origin[1], dq_step, "bfluid v2 droplet centres y")?
+            dcz = read_chunk_quantized_axis(bytes, mut offset, s, dq_origin[2], dq_step, "bfluid v2 droplet centres z")?
+        } else {
+            dcx = read_chunk_f32(bytes, mut offset, s, "bfluid v2 droplet centres x")?
+            dcy = read_chunk_f32(bytes, mut offset, s, "bfluid v2 droplet centres y")?
+            dcz = read_chunk_f32(bytes, mut offset, s, "bfluid v2 droplet centres z")?
+        }
+
+        // C3-C5 velocities.
+        let dvx: Vec<f32> = []
+        let dvy: Vec<f32> = []
+        let dvz: Vec<f32> = []
+        if d_vel_f16 {
+            dvx = read_chunk_f16(bytes, mut offset, s, "bfluid v2 droplet velocities x")?
+            dvy = read_chunk_f16(bytes, mut offset, s, "bfluid v2 droplet velocities y")?
+            dvz = read_chunk_f16(bytes, mut offset, s, "bfluid v2 droplet velocities z")?
+        } else {
+            dvx = read_chunk_f32(bytes, mut offset, s, "bfluid v2 droplet velocities x")?
+            dvy = read_chunk_f32(bytes, mut offset, s, "bfluid v2 droplet velocities y")?
+            dvz = read_chunk_f32(bytes, mut offset, s, "bfluid v2 droplet velocities z")?
+        }
+
+        // C6 r_eq.
+        let d_radii: Vec<f32> = []
+        if have_d_rmin {
+            let raw_r = read_chunk(bytes, mut offset, checked_column_bytes(s, 2u64, "bfluid v2 droplet radii")?, "bfluid v2 droplet radii")?
+            let codes = ba_fluid_gpu.codec.unshuffle_u16(raw_r.view_of(), s, "bfluid v2 droplet radii")?
+            d_radii = ba_fluid_gpu.droplet_physics.decode_radii_log2_q11(d_rmin, codes.view_of())?
+        } else {
+            d_radii = read_chunk_f32(bytes, mut offset, s, "bfluid v2 droplet radii")?
+        }
+
+        // C7 orientation.
+        let raw_orient = read_chunk(bytes, mut offset, checked_column_bytes(s, 4u64, "bfluid v2 droplet orientation")?, "bfluid v2 droplet orientation")?
+        let d_orient = ba_fluid_gpu.codec.decode_u32_delta_shuf(raw_orient.view_of(), s, "bfluid v2 droplet orientation")?
+
+        // C8-C9 stretch x,y.
+        let dsx_q: Vec<i16> = []
+        let dsy_q: Vec<i16> = []
+        if d_stretch_q10 {
+            let raw_sx = read_chunk(bytes, mut offset, checked_column_bytes(s, 2u64, "bfluid v2 droplet stretch x")?, "bfluid v2 droplet stretch x")?
+            dsx_q = ba_fluid_gpu.codec.decode_i16_delta_shuf(raw_sx.view_of(), s, "bfluid v2 droplet stretch x")?
+            let raw_sy = read_chunk(bytes, mut offset, checked_column_bytes(s, 2u64, "bfluid v2 droplet stretch y")?, "bfluid v2 droplet stretch y")?
+            dsy_q = ba_fluid_gpu.codec.decode_i16_delta_shuf(raw_sy.view_of(), s, "bfluid v2 droplet stretch y")?
+        } else {
+            let exact_x = read_chunk_f32(bytes, mut offset, s, "bfluid v2 droplet stretch x")?
+            let exact_y = read_chunk_f32(bytes, mut offset, s, "bfluid v2 droplet stretch y")?
+            let pack_x = Vec.with_capacity<i16>(s)
+            let pack_y = Vec.with_capacity<i16>(s)
+            let exact_rows = Vec.with_capacity<[f32; 2]>(s)
+            let k = 0u64
+            while k < s {
+                let sx = exact_x[k]
+                let sy = exact_y[k]
+                if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) || sx <= 0.0f32 || sy <= 0.0f32 {
+                    fail invalid_geom(".bfluid v2 frame ${header.frame} droplet $k exact stretch must be finite and > 0")
+                }
+                let sz = (1.0f64 / (sx.to_f64() * sy.to_f64())).to_f32()
+                if !std.f32.is_finite(sz) || sz <= 0.0f32 {
+                    fail invalid_geom(".bfluid v2 frame ${header.frame} droplet $k exact stretch z is not representable")
+                }
+                let packed_opt = ba_fluid_gpu.droplet_physics.try_pack_stretch_q10(sx, sy)
+                if packed_opt is .Some(p) {
+                    pack_x.push(p.0)
+                    pack_y.push(p.1)
+                } else {
+                    pack_x.push(0i16)
+                    pack_y.push(0i16)
+                }
+                exact_rows.push([sx, sy])
+                k += 1u64
+            }
+            dsx_q = move pack_x
+            dsy_q = move pack_y
+            droplet_exact_stretch = move exact_rows
+        }
+
+        // C10 archetype_id, C11 flags.
+        let raw_arch = read_chunk(bytes, mut offset, checked_column_bytes(s, 1u64, "bfluid v2 droplet archetype_id")?, "bfluid v2 droplet archetype_id")?
+        let raw_flags = read_chunk(bytes, mut offset, checked_column_bytes(s, 1u64, "bfluid v2 droplet flags")?, "bfluid v2 droplet flags")?
+        let kf = 0u64
+        while kf < s {
+            let fl = raw_flags[kf]
+            if (fl & ba_fluid_gpu.droplet_physics.DROP_FLAG_KNOWN_MASK) != fl {
+                fail invalid_geom(".bfluid v2 frame ${header.frame} droplet $kf has unknown flag bits $fl")
+            }
+            kf += 1u64
+        }
+
+        // C12 osc_phase.
+        let raw_phase = read_chunk(bytes, mut offset, checked_column_bytes(s, 2u64, "bfluid v2 droplet osc_phase")?, "bfluid v2 droplet osc_phase")?
+        let d_phase = ba_fluid_gpu.codec.unshuffle_u16(raw_phase.view_of(), s, "bfluid v2 droplet osc_phase")?
+
+        // C13-C14 osc_amp, age.
+        let d_amp: Vec<u16> = []
+        let d_age: Vec<u16> = []
+        if d_meta_f16 {
+            let raw_a = read_chunk(bytes, mut offset, checked_column_bytes(s, 2u64, "bfluid v2 droplet osc_amp")?, "bfluid v2 droplet osc_amp")?
+            d_amp = ba_fluid_gpu.codec.decode_u16_xor_shuf(raw_a.view_of(), s, "bfluid v2 droplet osc_amp")?
+            let raw_g = read_chunk(bytes, mut offset, checked_column_bytes(s, 2u64, "bfluid v2 droplet age")?, "bfluid v2 droplet age")?
+            d_age = ba_fluid_gpu.codec.decode_u16_xor_shuf(raw_g.view_of(), s, "bfluid v2 droplet age")?
+            let km = 0u64
+            while km < s {
+                let _amp = ba_fluid_gpu.codec.f16_bits_to_f32_finite(d_amp[km], "bfluid v2 droplet osc_amp", km)?
+                let age_val = ba_fluid_gpu.codec.f16_bits_to_f32_finite(d_age[km], "bfluid v2 droplet age", km)?
+                if !std.f32.is_finite(age_val) || age_val < 0.0f32 {
+                    fail invalid_geom(".bfluid v2 frame ${header.frame} droplet $km age is invalid ($age_val)")
+                }
+                km += 1u64
+            }
+        } else {
+            let amp_f = read_chunk_f32(bytes, mut offset, s, "bfluid v2 droplet osc_amp")?
+            let age_f = read_chunk_f32(bytes, mut offset, s, "bfluid v2 droplet age")?
+            let km = 0u64
+            while km < s {
+                let av = amp_f[km]
+                let gv = age_f[km]
+                if !std.f32.is_finite(av) {
+                    fail invalid_geom(".bfluid v2 frame ${header.frame} droplet $km osc_amp is not finite")
+                }
+                if !std.f32.is_finite(gv) || gv < 0.0f32 {
+                    fail invalid_geom(".bfluid v2 frame ${header.frame} droplet $km age is invalid ($gv)")
+                }
+                let ah: f16 = std.f32.to_f16(av)
+                let gh: f16 = std.f32.to_f16(gv)
+                d_amp.push(std.f16.to_bits(ah))
+                d_age.push(std.f16.to_bits(gh))
+                km += 1u64
+            }
+        }
+
+        // C15 id.
+        let raw_id = read_chunk(bytes, mut offset, checked_column_bytes(s, 4u64, "bfluid v2 droplet id")?, "bfluid v2 droplet id")?
+        let d_ids = ba_fluid_gpu.codec.decode_u32_delta_shuf(raw_id.view_of(), s, "bfluid v2 droplet id")?
+
+        // C16-C18 angular velocity.
+        if d_has_angvel {
+            let dax: Vec<f32> = []
+            let day: Vec<f32> = []
+            let daz: Vec<f32> = []
+            if d_angvel_f16 {
+                dax = read_chunk_f16(bytes, mut offset, s, "bfluid v2 droplet ang_vel x")?
+                day = read_chunk_f16(bytes, mut offset, s, "bfluid v2 droplet ang_vel y")?
+                daz = read_chunk_f16(bytes, mut offset, s, "bfluid v2 droplet ang_vel z")?
+            } else {
+                dax = read_chunk_f32(bytes, mut offset, s, "bfluid v2 droplet ang_vel x")?
+                day = read_chunk_f32(bytes, mut offset, s, "bfluid v2 droplet ang_vel y")?
+                daz = read_chunk_f32(bytes, mut offset, s, "bfluid v2 droplet ang_vel z")?
+            }
+            droplet_ang_vel = assemble_vec3(dax, day, daz, "bfluid v2 droplet ang_vel")?
+        }
+
+        if dcx.len() != s || dcy.len() != s || dcz.len() != s || dvx.len() != s || dvy.len() != s || dvz.len() != s || d_radii.len() != s || d_orient.len() != s || dsx_q.len() != s || dsy_q.len() != s || raw_arch.len() != s || raw_flags.len() != s || d_phase.len() != s || d_amp.len() != s || d_age.len() != s || d_ids.len() != s {
+            fail invalid_geom(".bfluid v2 droplet column length mismatch")
+        }
+        let built_drop = Vec.with_capacity<ba_fluid_gpu.droplet_physics.BallisticDroplet>(s)
+        let di = 0u64
+        while di < s {
+            let row = ba_fluid_gpu.droplet_physics.BallisticDroplet {
+                centre: [dcx[di], dcy[di], dcz[di]],
+                velocity: [dvx[di], dvy[di], dvz[di]],
+                r_eq: d_radii[di],
+                orientation: d_orient[di],
+                stretch_qx: dsx_q[di],
+                stretch_qy: dsy_q[di],
+                archetype_id: raw_arch[di],
+                flags: raw_flags[di],
+                osc_phase: d_phase[di],
+                osc_amp_f16: d_amp[di],
+                age_f16: d_age[di],
+                id: d_ids[di],
+            }
+            let _ok = row.validate() catch {
+                e => fail invalid_geom(".bfluid v2 frame ${header.frame} droplet $di is invalid: $e")
+            }
+            built_drop.push(row)
+            di += 1u64
+        }
+        if d_has_angvel {
+            let ai = 0u64
+            while ai < droplet_ang_vel.len() {
+                let a = droplet_ang_vel[ai]
+                if !std.f32.is_finite(a[0]) || !std.f32.is_finite(a[1]) || !std.f32.is_finite(a[2]) {
+                    fail invalid_geom(".bfluid v2 frame ${header.frame} droplet $ai angular velocity is not finite")
+                }
+                ai += 1u64
+            }
+        }
+        droplets = move built_drop
+    }
+
+    // Ballistic spheres.
+    let ballistic_spheres: Vec<ba_fluid_gpu.BallisticSphere> = []
+    if s > 0u64 && !has_droplets {
+        if spheres_quantized {
+            let origin_x = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, ".bfluid v2 sphere centres")?
+            let origin_y = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, ".bfluid v2 sphere centres")?
+            let origin_z = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, ".bfluid v2 sphere centres")?
+            let step = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, ".bfluid v2 sphere centres")?
+            let origin = [origin_x, origin_y, origin_z]
+            validate_quantized_meta(origin, step, ".bfluid v2 sphere centres")?
+            let radius_scale = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, ".bfluid v2 sphere radii")?
+            if !std.f32.is_finite(radius_scale) || radius_scale <= 0.0f32 {
+                fail invalid_geom(".bfluid v2 frame ${header.frame} sphere radius_scale must be finite and > 0, got $radius_scale")
+            }
+            let cx = read_chunk_quantized_axis(bytes, mut offset, s, origin[0], step, "bfluid v2 sphere centres x")?
+            let cy = read_chunk_quantized_axis(bytes, mut offset, s, origin[1], step, "bfluid v2 sphere centres y")?
+            let cz = read_chunk_quantized_axis(bytes, mut offset, s, origin[2], step, "bfluid v2 sphere centres z")?
+            let raw_radii = read_chunk(bytes, mut offset, checked_column_bytes(s, 2u64, "bfluid v2 sphere radii")?, "bfluid v2 sphere radii")?
+            let radius_bits = ba_fluid_gpu.codec.decode_u16_xor_shuf(raw_radii.view_of(), s, "bfluid v2 sphere radii")?
+            let radii = Vec.with_capacity<f32>(s)
+            let ri = 0u64
+            while ri < radius_bits.len() {
+                radii.push(ba_fluid_gpu.codec.dequantize_scaled_f16(radius_bits[ri], radius_scale, "bfluid v2 sphere radii", ri)?)
+                ri += 1u64
+            }
+            let vx = read_chunk_f16(bytes, mut offset, s, "bfluid v2 sphere velocities x")?
+            let vy = read_chunk_f16(bytes, mut offset, s, "bfluid v2 sphere velocities y")?
+            let vz = read_chunk_f16(bytes, mut offset, s, "bfluid v2 sphere velocities z")?
+            if cx.len() != s || cy.len() != s || cz.len() != s || radii.len() != s || vx.len() != s || vy.len() != s || vz.len() != s {
+                fail invalid_geom(".bfluid v2 quantized sphere column length mismatch")
+            }
+            let built = Vec.with_capacity<ba_fluid_gpu.BallisticSphere>(s)
+            let si = 0u64
+            while si < s {
+                built.push(ba_fluid_gpu.BallisticSphere {
+                    centre: [cx[si], cy[si], cz[si]],
+                    radius: radii[si],
+                    velocity: [vx[si], vy[si], vz[si]],
+                })
+                si += 1u64
+            }
+            ballistic_spheres = move built
+        } else {
+            let cx = read_chunk_f32(bytes, mut offset, s, "bfluid v2 sphere centres x")?
+            let cy = read_chunk_f32(bytes, mut offset, s, "bfluid v2 sphere centres y")?
+            let cz = read_chunk_f32(bytes, mut offset, s, "bfluid v2 sphere centres z")?
+            let radii = read_chunk_f32(bytes, mut offset, s, "bfluid v2 sphere radii")?
+            let vx = read_chunk_f32(bytes, mut offset, s, "bfluid v2 sphere velocities x")?
+            let vy = read_chunk_f32(bytes, mut offset, s, "bfluid v2 sphere velocities y")?
+            let vz = read_chunk_f32(bytes, mut offset, s, "bfluid v2 sphere velocities z")?
+            if cx.len() != s || cy.len() != s || cz.len() != s || radii.len() != s || vx.len() != s || vy.len() != s || vz.len() != s {
+                fail invalid_geom(".bfluid v2 sphere column length mismatch")
+            }
+            let built = Vec.with_capacity<ba_fluid_gpu.BallisticSphere>(s)
+            let si = 0u64
+            while si < s {
+                built.push(ba_fluid_gpu.BallisticSphere {
+                    centre: [cx[si], cy[si], cz[si]],
+                    radius: radii[si],
+                    velocity: [vx[si], vy[si], vz[si]],
+                })
+                si += 1u64
+            }
+            ballistic_spheres = move built
+        }
+        validate_ballistic_spheres(ballistic_spheres.view_of(), transform)?
+    }
+
+    // Whitewater.
+    let whitewater: Vec<ba_fluid_gpu.GpuWhitewater> = []
+    if w > 0u64 {
+        let have_ww_pos_meta = false
+        let ww_pos_origin = [0.0f32, 0.0f32, 0.0f32]
+        let ww_pos_step = 0.0f32
+        if ww_pos_quantized {
+            let meta = read_quantized_meta(bytes, mut offset, ".bfluid v2 whitewater positions")?
+            ww_pos_origin = meta.origin
+            ww_pos_step = meta.step
+            have_ww_pos_meta = true
+        }
+        let px: Vec<f32> = []
+        let py: Vec<f32> = []
+        let pz: Vec<f32> = []
+        if have_ww_pos_meta {
+            px = read_chunk_quantized_axis(bytes, mut offset, w, ww_pos_origin[0], ww_pos_step, "bfluid v2 whitewater positions x")?
+            py = read_chunk_quantized_axis(bytes, mut offset, w, ww_pos_origin[1], ww_pos_step, "bfluid v2 whitewater positions y")?
+            pz = read_chunk_quantized_axis(bytes, mut offset, w, ww_pos_origin[2], ww_pos_step, "bfluid v2 whitewater positions z")?
+        } else {
+            px = read_chunk_f32(bytes, mut offset, w, "bfluid v2 whitewater positions x")?
+            py = read_chunk_f32(bytes, mut offset, w, "bfluid v2 whitewater positions y")?
+            pz = read_chunk_f32(bytes, mut offset, w, "bfluid v2 whitewater positions z")?
+        }
+        let vx: Vec<f32> = []
+        let vy: Vec<f32> = []
+        let vz: Vec<f32> = []
+        if ww_vel_f16 {
+            vx = read_chunk_f16(bytes, mut offset, w, "bfluid v2 whitewater velocities x")?
+            vy = read_chunk_f16(bytes, mut offset, w, "bfluid v2 whitewater velocities y")?
+            vz = read_chunk_f16(bytes, mut offset, w, "bfluid v2 whitewater velocities z")?
+        } else {
+            vx = read_chunk_f32(bytes, mut offset, w, "bfluid v2 whitewater velocities x")?
+            vy = read_chunk_f32(bytes, mut offset, w, "bfluid v2 whitewater velocities y")?
+            vz = read_chunk_f32(bytes, mut offset, w, "bfluid v2 whitewater velocities z")?
+        }
+        let kinds = read_chunk(bytes, mut offset, checked_column_bytes(w, 1u64, "bfluid v2 whitewater kinds")?, "bfluid v2 whitewater kinds")?
+        if kinds.len() != w {
+            fail invalid_geom(".bfluid v2 whitewater kind column length mismatch")
+        }
+        let radii: Vec<f32> = []
+        if ww_radius_u16 {
+            let step = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, ".bfluid v2 whitewater radius_step")?
+            if !std.f32.is_finite(step) || step <= 0.0f32 {
+                fail invalid_geom(".bfluid v2 frame ${header.frame} whitewater radius_step must be finite and > 0, got $step")
+            }
+            let raw = read_chunk(bytes, mut offset, checked_column_bytes(w, 2u64, "bfluid v2 whitewater radii")?, "bfluid v2 whitewater radii")?
+            let codes = ba_fluid_gpu.codec.unshuffle_u16(raw.view_of(), w, "bfluid v2 whitewater radii")?
+            let k = 0u64
+            while k < codes.len() {
+                let radius = decode_ww_radius_u16(codes[k], step)
+                if !std.f32.is_finite(radius) {
+                    fail invalid_geom(".bfluid v2 frame ${header.frame} whitewater radius is not finite")
+                }
+                radii.push(radius)
+                k += 1u64
+            }
+        } else {
+            radii = read_chunk_f32(bytes, mut offset, w, "bfluid v2 whitewater radii")?
+        }
+        let lifetimes: Vec<f32> = []
+        if ww_lifetime_f16 {
+            let cap = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, ".bfluid v2 whitewater lifetime_cap")?
+            if !std.f32.is_finite(cap) {
+                fail invalid_geom(".bfluid v2 frame ${header.frame} whitewater lifetime_cap must be finite, got $cap")
+            }
+            let raw = read_chunk(bytes, mut offset, checked_column_bytes(w, 2u64, "bfluid v2 whitewater lifetimes")?, "bfluid v2 whitewater lifetimes")?
+            let codes = ba_fluid_gpu.codec.unshuffle_u16(raw.view_of(), w, "bfluid v2 whitewater lifetimes")?
+            let k = 0u64
+            while k < codes.len() {
+                let code = codes[k]
+                if code == WW_LIFETIME_CAP_SENTINEL {
+                    lifetimes.push(cap)
+                } else {
+                    lifetimes.push(ba_fluid_gpu.codec.f16_bits_to_f32_finite(code, "bfluid v2 whitewater lifetimes", k)?)
+                }
+                k += 1u64
+            }
+        } else {
+            lifetimes = read_chunk_f32(bytes, mut offset, w, "bfluid v2 whitewater lifetimes")?
+        }
+        let birth = read_chunk_f32(bytes, mut offset, w, "bfluid v2 whitewater birth")?
+        let life: Vec<f32> = []
+        if ww_derive_life {
+            let drop_time = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, ".bfluid v2 whitewater drop_time")?
+            if !std.f32.is_finite(drop_time) {
+                fail invalid_geom(".bfluid v2 frame ${header.frame} whitewater drop_time must be finite, got $drop_time")
+            }
+            let k = 0u64
+            while k < w {
+                let remaining = ww_derived_life(lifetimes[k], birth[k], drop_time)
+                if !std.f32.is_finite(remaining) {
+                    fail invalid_geom(".bfluid v2 frame ${header.frame} whitewater particle $k derived life is not finite")
+                }
+                life.push(remaining)
+                k += 1u64
+            }
+        } else {
+            life = read_chunk_f32(bytes, mut offset, w, "bfluid v2 whitewater life")?
+        }
+        let slots: Vec<f32> = []
+        if ww_slot_u32_delta {
+            let raw = read_chunk(bytes, mut offset, checked_column_bytes(w, 4u64, "bfluid v2 whitewater slots")?, "bfluid v2 whitewater slots")?
+            let values = ba_fluid_gpu.codec.decode_u32_delta_shuf(raw.view_of(), w, "bfluid v2 whitewater slots")?
+            let k = 0u64
+            while k < values.len() {
+                slots.push(values[k].to_f32())
+                k += 1u64
+            }
+        } else {
+            slots = read_chunk_f32(bytes, mut offset, w, "bfluid v2 whitewater slots")?
+        }
+        if px.len() != w || py.len() != w || pz.len() != w || vx.len() != w || vy.len() != w || vz.len() != w || radii.len() != w || lifetimes.len() != w || birth.len() != w || life.len() != w || slots.len() != w {
+            fail invalid_geom(".bfluid v2 whitewater column length mismatch")
+        }
+        let built_ww = Vec.with_capacity<ba_fluid_gpu.GpuWhitewater>(w)
+        let index = 0u64
+        while index < w {
+            let kind = kinds[index]
+            if kind > 2u8 {
+                fail invalid_geom(".bfluid v2 frame ${header.frame} whitewater particle $index has kind code $kind, expected 0, 1 or 2")
+            }
+            built_ww.push(ba_fluid_gpu.GpuWhitewater {
+                pos_life: [px[index], py[index], pz[index], life[index]],
+                vel_kind: [vx[index], vy[index], vz[index], kind.to_f32()],
+                meta: [radii[index], lifetimes[index], birth[index], slots[index]],
+            })
+            index += 1u64
+        }
+        whitewater = move built_ww
+        validate_whitewater(whitewater.view_of())?
+    }
+    if offset != bytes.len() {
+        fail invalid_geom(".bfluid v2 frame ${header.frame} has trailing bytes: payload ended at byte $offset, file has ${bytes.len()}")
+    }
+
+    let mesh = ba_fluid_gpu.FluidMesh {
+        positions: move positions,
+        normals: move normals,
+        velocities: move velocities,
+        indices: move indices,
+        active_cells: 0u32,
+        vertex_overflow: false,
+        triangle_overflow: false,
+        extract_ms: 0.0f64,
+    }
+    validate_mesh(mesh)?
+    BfluidParts {
+        version: BFLUID_VERSION_V2,
+        frame: header.frame,
+        mesh: move mesh,
+        ballistic_spheres: move ballistic_spheres,
+        whitewater: move whitewater,
+        transform: transform,
+        droplets: move droplets,
+        droplet_ang_vel: move droplet_ang_vel,
+        droplet_exact_stretch: move droplet_exact_stretch,
+    }
+}
+
+/// Parse and strictly validate one `.bfluid` version-2 frame.
+pub fn read_bfluid_parts_bytes(bytes: [u8]) -> BfluidParts fails { ba_fluid_gpu.FluidError } {
+    let version = bfluid_version(bytes)?
+    if version != BFLUID_VERSION_V2 {
+        fail invalid_geom("unsupported .bfluid version $version (only v2 is supported)")
+    }
+    return read_v2_parts(bytes)?
+}
+
+/// Parse and strictly validate one `.bfluid` frame, expanding ballistic spheres.
+pub fn read_bfluid_bytes(bytes: [u8]) -> BfluidFrame fails { ba_fluid_gpu.FluidError } {
+    let parts = read_bfluid_parts_bytes(bytes)?
+    return parts.into_frame()?
+}
+
+/// Serialize one frame with default lossless options and write it to `path`,
+/// returning the byte count written.
+pub fn write_bfluid_file(path: str, frame: BfluidFrame) -> u64 needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let bytes = write_bfluid_bytes(frame)?
+    let _written = std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    bytes.len()
+}
+
+/// Serialize one frame and optional ballistic spheres with explicit v2 options
+/// and write it to `path`, returning the byte count written.
+pub fn write_bfluid_v2_file(
+    path: str,
+    frame: BfluidFrame,
+    ballistic_spheres: [ba_fluid_gpu.BallisticSphere],
+    options: BfluidWriteOptions,
+) -> u64 needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let bytes = write_bfluid_v2_bytes(frame, ballistic_spheres, options)?
+    let _written = std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    bytes.len()
+}
+
+/// Read, validate and return one `.bfluid` frame from `path`.
+pub fn read_bfluid_file(path: str) -> BfluidFrame needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    return read_bfluid_bytes(bytes.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// `.ply` (binary little-endian)
+// ---------------------------------------------------------------------------
+
+/// PLY vertex property names in storage order.
+priv const PLY_PROPERTIES: [str; 9] = ["x", "y", "z", "nx", "ny", "nz", "vx", "vy", "vz"]
+
+/// Write a binary little-endian `.ply` with position, normal and velocity vertex
+/// properties and triangle faces, returning the byte count written.
+pub fn write_ply_file(path: str, mesh: ba_fluid_gpu.FluidMesh) -> u64 needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let none: Vec<ba_fluid_gpu.PointField> = []
+    return write_ply_columns(path, mesh, none.view_of())?
+}
+
+/// The layered writer also carries scalar attributes into a PLY sidecar.
+pub fn write_ply_columns(path: str, mesh: ba_fluid_gpu.FluidMesh, columns: [ba_fluid_gpu.PointField]) -> u64 needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    validate_mesh(mesh)?
+
+    let vertex_len = mesh.positions.len()
+    if vertex_len > 4294967295u64 {
+        fail invalid_geom("mesh has $vertex_len vertices, more than the .ply header can address")
+    }
+    let vertex_count = vertex_len.to_u32()
+    let triangle_count = mesh.indices.len() / 3u64
+    if triangle_count > 4294967295u64 {
+        fail invalid_geom("mesh has $triangle_count triangles, more than the .ply header can address")
+    }
+    let face_count = triangle_count.to_u32()
+
+    let header = "ply\n"
+    header.push("format binary_little_endian 1.0\n")
+    header.push("comment ba-fluid-gpu surface mesh\n")
+    header.push("element vertex $vertex_count\n")
+    for name in PLY_PROPERTIES {
+        header.push("property float $name\n")
+    }
+    for col in columns {
+        if col.values.len() != vertex_len {
+            fail invalid_geom("invalid PLY column ${col.name}")
+        }
+        for value in col.values {
+            if !std.f32.is_finite(value) {
+                fail invalid_geom("invalid PLY column ${col.name}")
+            }
+        }
+        header.push("property float ${col.name}\n")
+    }
+    header.push("element face $face_count\n")
+    header.push("property list uchar int vertex_indices\n")
+    header.push("end_header\n")
+
+    let stride = VERTEX_STRIDE + columns.len() * 4u64
+    let vertex_bytes = Vec.with_capacity<u8>(vertex_len * stride)
+    let i = 0u64
+    while i < vertex_len {
+        let p = mesh.positions[i]
+        let n = mesh.normals[i]
+        let v = mesh.velocities[i]
+        push_f32(mut vertex_bytes, p[0])
+        push_f32(mut vertex_bytes, p[1])
+        push_f32(mut vertex_bytes, p[2])
+        push_f32(mut vertex_bytes, n[0])
+        push_f32(mut vertex_bytes, n[1])
+        push_f32(mut vertex_bytes, n[2])
+        push_f32(mut vertex_bytes, v[0])
+        push_f32(mut vertex_bytes, v[1])
+        push_f32(mut vertex_bytes, v[2])
+        for col in columns {
+            push_f32(mut vertex_bytes, col.values[i])
+        }
+        i += 1u64
+    }
+
+    let face_bytes = Vec.with_capacity<u8>(triangle_count * 13u64)
+    let t = 0u64
+    while t < triangle_count {
+        face_bytes.push(3u8)
+        let c = 0u64
+        while c < 3u64 {
+            let index = mesh.indices[t * 3u64 + c]
+            if index > 2147483647u32 {
+                fail invalid_geom("vertex index $index does not fit the .ply signed 32-bit face layout")
+            }
+            push_u32(mut face_bytes, index)
+            c += 1u64
+        }
+        t += 1u64
+    }
+
+    let total = std.u64.saturating_add(std.u64.saturating_add(header.len(), vertex_bytes.len()), face_bytes.len())
+    let out = Vec.with_capacity<u8>(total)
+    push_str_bytes(mut out, header)
+    for b in vertex_bytes {
+        out.push(b)
+    }
+    for b in face_bytes {
+        out.push(b)
+    }
+    let _written = std.sys.Fs.write_atomic(path, out.view_of()) catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    out.len()
+}
+
+// ---------------------------------------------------------------------------
+// `.obj` (ASCII)
+// ---------------------------------------------------------------------------
+
+priv fn fmt6(x: f32) -> str {
+    std.text.fmt_f64_fixed(x.to_f64(), 6u64)
+}
+
+/// Write an ASCII `.obj` with `v`, `vn` and triangle `f` records, returning the
+/// byte count written.
+pub fn write_obj_file(path: str, mesh: ba_fluid_gpu.FluidMesh) -> u64 needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    validate_mesh(mesh)?
+    let out = Vec.new<u8>()
+    push_str_bytes(mut out, "# ba-fluid-gpu surface mesh\n")
+    let vc = mesh.positions.len()
+    let tc = mesh.indices.len() / 3u64
+    push_str_bytes(mut out, "# $vc vertices, $tc triangles\n")
+    for p in mesh.positions {
+        push_str_bytes(mut out, "v ${fmt6(p[0])} ${fmt6(p[1])} ${fmt6(p[2])}\n")
+    }
+    for n in mesh.normals {
+        push_str_bytes(mut out, "vn ${fmt6(n[0])} ${fmt6(n[1])} ${fmt6(n[2])}\n")
+    }
+    let t = 0u64
+    while t < tc {
+        push_str_bytes(mut out, "f")
+        let c = 0u64
+        while c < 3u64 {
+            let idx = mesh.indices[t * 3u64 + c] + 1u32
+            push_str_bytes(mut out, " $idx//$idx")
+            c += 1u64
+        }
+        push_str_bytes(mut out, "\n")
+        t += 1u64
+    }
+    let _written = std.sys.Fs.write_atomic(path, out.view_of()) catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    out.len()
+}
+
+// ---------------------------------------------------------------------------
+// Blender in-memory handoff
+// ---------------------------------------------------------------------------
+
+/// Zero-disk mesh payload matching Blender's `ba_mesh_upload` C ABI.
+@derive(Eq, Show)
+pub struct BlenderMeshPayload {
+    /// Flat XYZ triples: `[x0, y0, z0, x1, y1, z1, ...]`.
+    pub verts_xyz: Vec<f32> = []
+    /// Concatenated 0-based vertex indices for every face.
+    pub face_verts: Vec<i32> = []
+    /// Number of vertices in each face (always 3 for this module).
+    pub face_sizes: Vec<i32> = []
+    /// Shade smooth across the surface when Blender builds the mesh.
+    pub smooth: bool = false
+}
+
+pub fn BlenderMeshPayload.default() -> BlenderMeshPayload {
+    BlenderMeshPayload {}
+}
+
+/// Number of vertices in the payload.
+pub fn BlenderMeshPayload.vertex_count(p: BlenderMeshPayload) -> u64 {
+    p.verts_xyz.len() / 3u64
+}
+
+/// Number of faces in the payload.
+pub fn BlenderMeshPayload.polygon_count(p: BlenderMeshPayload) -> u64 {
+    p.face_sizes.len()
+}
+
+/// True when the payload has no faces to hand to Blender.
+pub fn BlenderMeshPayload.is_empty(p: BlenderMeshPayload) -> bool {
+    p.face_sizes.is_empty()
+}
+
+/// Convert a solved triangle mesh into Blender's in-memory upload payload.
+pub fn to_blender_mesh_payload(mesh: ba_fluid_gpu.FluidMesh, smooth: bool) -> BlenderMeshPayload fails { ba_fluid_gpu.FluidError } {
+    validate_mesh(mesh)?
+    let verts_xyz = Vec.with_capacity<f32>(mesh.positions.len() * 3u64)
+    for position in mesh.positions {
+        verts_xyz.push(position[0])
+        verts_xyz.push(position[1])
+        verts_xyz.push(position[2])
+    }
+    let face_verts = Vec.with_capacity<i32>(mesh.indices.len())
+    for index in mesh.indices {
+        if index > 2147483647u32 {
+            fail invalid_geom("vertex index $index does not fit Blender's signed 32-bit face layout")
+        }
+        face_verts.push(std.u32.cast_signed(index))
+    }
+    let face_sizes = Vec.filled<i32>(mesh.indices.len() / 3u64, 3i32)
+    BlenderMeshPayload {
+        verts_xyz: move verts_xyz,
+        face_verts: move face_verts,
+        face_sizes: move face_sizes,
+        smooth: smooth,
+    }
+}

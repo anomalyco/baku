@@ -1,0 +1,326 @@
+//! Circular three-segment profile at orthogonal, convex valence-three
+//! corners. Replace the planner's flat cap with Blender's adjacent patch.
+//! The dimensionless stencil is the unit octant of make_cube_corner_adj_vmesh
+//! (profile 0.5, subdivide 2 -> 4, resample to 3, project to unit sphere).
+//! Each corner reuses nine boundary points and inserts three inner points.
+namespace ba_core.blend_bridge.trihedral
+
+const PATCH: [[u32; 4]; 6] = [
+    [0u32, 3u32, 5u32, 4u32],
+    [3u32, 7u32, 8u32, 5u32],
+    [1u32, 6u32, 8u32, 7u32],
+    [6u32, 10u32, 11u32, 8u32],
+    [2u32, 9u32, 11u32, 10u32],
+    [9u32, 4u32, 5u32, 11u32],
+]
+
+priv fn tri_axis(
+    pos: [math.Vec4],
+    j: u32,
+    center: math.Vec3,
+    width: f32,
+) -> math.Vec3 {
+    math.Vec3.div(pos[j.to_u64()].truncate().sub(center), math.Vec3.splat(width))
+}
+
+priv fn tri_face_point(source: ba_blend.Mesh, face: [i32], i: u64) -> math.Vec3 {
+    let idx = face[i % face.len()].to_u64()
+    ba_core.v3_arr(source.positions[idx])
+}
+
+pub fn refine(
+    engine: ba_core.geonodes.Engine,
+    source: ba_blend.Mesh,
+    mut mesh: ba_core.geonodes.Mesh,
+    mut uv: Vec<[f32; 2]>,
+    width: f32,
+) -> Result<(), ba_core.Error> {
+    let n = source.positions.len()
+    if n == 0u64
+        || source.edges.len() * 2u64 != 3u64 * n
+        || source.corner_verts.len() != 3u64 * n
+        || mesh.vertex_count() != 9u64 * n
+        || mesh.topology.face_count() < n
+    {
+        return .Ok(())
+    }
+    let zero_axes = [math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO]
+    let directions = Vec.with_capacity<[math.Vec3; 3]>(n)
+    let di0 = 0u64
+    while di0 < n {
+        directions.push(zero_axes)
+        di0 += 1u64
+    }
+    let degree = Vec.filled<u64>(n, 0u64)
+    let ei = 0u64
+    while ei < source.edges.len() {
+        let edge_pair = source.edges[ei]
+        let a = edge_pair[0u64]
+        let b = edge_pair[1u64]
+        if a < 0i32 || b < 0i32
+            || a.to_u64() >= source.positions.len()
+            || b.to_u64() >= source.positions.len()
+        {
+            return .Ok(())
+        }
+        let au = a.to_u64()
+        let bu = b.to_u64()
+        let pairs = [(au, bu), (bu, au)]
+        let pi = 0u64
+        while pi < 2u64 {
+            let v = pairs[pi].0
+            let w = pairs[pi].1
+            let edge = ba_core.v3_arr(source.positions[v]).sub(ba_core.v3_arr(source.positions[w]))
+            if degree[v] >= 3u64 || edge.length() <= width * 2.0f32 {
+                return .Ok(())
+            }
+            directions[v][degree[v]] = edge.normalize_or_zero()
+            degree[v] += 1u64
+            pi += 1u64
+        }
+        ei += 1u64
+    }
+    let di1 = 0u64
+    while di1 < degree.len() {
+        if degree[di1] != 3u64 {
+            return .Ok(())
+        }
+        di1 += 1u64
+    }
+    let di2 = 0u64
+    while di2 < directions.len() {
+        let d = directions[di2]
+        let k = 0u64
+        while k < 3u64 {
+            let dot = math.Vec3.dot(d[k], d[(k + 1u64) % 3u64])
+            if std.f32.abs(dot) > 1e-5f32 {
+                return .Ok(())
+            }
+            k += 1u64
+        }
+        di2 += 1u64
+    }
+    // Orthogonal incident edges alone do not imply a convex corner.
+    // In particular a re-entrant corner on a prism has a local turn
+    // opposite to its polygon's normal. Keep the original cage there.
+    let oi = 0u64
+    while oi + 1u64 < source.face_offsets.len() {
+        let start = source.face_offsets[oi].to_u64()
+        let end = source.face_offsets[oi + 1u64].to_u64()
+        let face: [i32] = source.corner_verts[start..end]
+        let flen = face.len()
+        let origin = tri_face_point(source, face, 0u64)
+        let normal = math.Vec3.ZERO
+        let ni = 1u64
+        while ni + 1u64 < flen {
+            let a = tri_face_point(source, face, ni).sub(origin)
+            let b = tri_face_point(source, face, ni + 1u64).sub(origin)
+            normal = normal.add(math.Vec3.cross(a, b))
+            ni += 1u64
+        }
+        let ci = 0u64
+        while ci < flen {
+            let incoming = tri_face_point(source, face, ci + 1u64).sub(tri_face_point(source, face, ci))
+            let outgoing = tri_face_point(source, face, ci + 2u64).sub(tri_face_point(source, face, ci + 1u64))
+            if math.Vec3.dot(math.Vec3.cross(incoming, outgoing), normal) <= 0.0f32 {
+                return .Ok(())
+            }
+            ci += 1u64
+        }
+        oi += 1u64
+    }
+    let pos = ba_core.geonodes.Engine.download(engine, mesh.positions)?
+    let first = mesh.topology.face_count() - n
+    let new_pos = Vec.filled<math.Vec4>(12u64 * n, math.Vec4.ZERO)
+    let map = Vec.filled<u32>(pos.len(), std.u32.MAX)
+    let cap = Vec.filled<u64>(n, std.u64.MAX)
+    let values_len = if uv.is_empty() { 0u64 } else { 12u64 * n }
+    let values = Vec.filled<[f32; 2]>(values_len, [0.0f32, 0.0f32])
+    let mesh_faces = mesh.topology.faces()
+    let fi = first
+    while fi < mesh_faces.len() {
+        let face = mesh_faces[fi]
+        if face.len() != 9u64 {
+            return .Ok(())
+        }
+        let corner = 0u32
+        let found_corner = false
+        let ci = 0u64
+        while ci < face.len() {
+            let j = face[ci]
+            if j.to_u64() < 3u64 * n {
+                corner = j
+                found_corner = true
+                break
+            }
+            ci += 1u64
+        }
+        if !found_corner {
+            return .Ok(())
+        }
+        let v = source.corner_verts[corner.to_u64()].to_u64()
+        if cap[v] != std.u64.MAX {
+            return .Ok(())
+        }
+        cap[v] = fi
+        let axes = directions[v]
+        let center = ba_core.v3_arr(source.positions[v]).sub(
+            axes[0u64].add(axes[1u64]).add(axes[2u64]).scale(width)
+        )
+        // BMesh walks the incident disk counter-clockwise and starts the
+        // boundary between the last and first edges (opposite the middle).
+        let start_opt: Option<u64> = .None
+        let si = 0u64
+        while si < face.len() {
+            let j = face[si]
+            if j.to_u64() < 3u64 * n
+                && math.Vec3.dot(tri_axis(pos, j, center, width), axes[1u64]) > 0.9999f32
+            {
+                start_opt = .Some(si)
+                break
+            }
+            si += 1u64
+        }
+        if start_opt is .None {
+            return .Ok(())
+        }
+        let .Some(start) = start_opt else {
+            return .Ok(())
+        }
+        let c0 = face[(start + 0u64) % 9u64]
+        let c3 = face[(start + 3u64) % 9u64]
+        let c6 = face[(start + 6u64) % 9u64]
+        let basis = [
+            tri_axis(pos, c0, center, width),
+            tri_axis(pos, c3, center, width),
+            tri_axis(pos, c6, center, width),
+        ]
+        let bk = 0u64
+        while bk < 3u64 {
+            if !(std.f32.abs(basis[bk].length_sq() - 1.0f32) < 1e-4f32) {
+                return .Ok(())
+            }
+            bk += 1u64
+        }
+        if math.Vec3.dot(math.Vec3.cross(basis[0u64], basis[1u64]), basis[2u64]) < 0.9999f32 {
+            return .Ok(())
+        }
+        let base = v * 12u64
+        let j = 0u64
+        while j < 3u64 {
+            let dir = basis[j]
+            let side = basis[(j + 1u64) % 3u64]
+            let other = basis[(j + 2u64) % 3u64]
+            let k = base + 3u64 + 3u64 * j
+            let corner_idx = face[(start + 3u64 * j) % 9u64]
+            new_pos[base + j] = pos[corner_idx.to_u64()]
+            new_pos[k] = center.add(
+                dir.scale(0.8664038f32).add(side.scale(0.499344f32)).scale(width)
+            ).extend(1.0f32)
+            new_pos[k + 1u64] = center.add(
+                dir.scale(0.8664038f32).add(other.scale(0.499344f32)).scale(width)
+            ).extend(1.0f32)
+            new_pos[k + 2u64] = center.add(
+                dir.scale(0.7366326f32).add(side.add(other).scale(0.4782116f32)).scale(width)
+            ).extend(1.0f32)
+            let triples = [
+                (3u64 * j, base + j),
+                (3u64 * j + 1u64, k),
+                (3u64 * j + 8u64, k + 1u64),
+            ]
+            let ti = 0u64
+            while ti < 3u64 {
+                let offset = triples[ti].0
+                let index = triples[ti].1
+                let atv = face[(start + offset) % 9u64]
+                map[atv.to_u64()] = index.to_u32()
+                if !uv.is_empty() {
+                    values[index] = uv[
+                        mesh.topology.face_offsets[fi].to_u64() + (start + offset) % 9u64
+                    ]
+                }
+                ti += 1u64
+            }
+            if !uv.is_empty() {
+                let va = ba_core.v2_arr(values[k])
+                let vb = ba_core.v2_arr(values[k + 1u64])
+                let mid = math.Vec2.lerp(va, vb, 0.5f32)
+                values[k + 2u64] = [mid.x, mid.y]
+            }
+            j += 1u64
+        }
+        fi += 1u64
+    }
+    ba_core.ensure(!map.contains(std.u32.MAX), "incomplete bevel patch")?
+    let topo = ba_core.geonodes.Topology.default()
+    let owners = Vec.new<u32>()
+    let new_uv = Vec.new<[f32; 2]>()
+    let fi2 = 0u64
+    while fi2 < first && fi2 < mesh_faces.len() {
+        let face = mesh_faces[fi2]
+        let points = Vec.with_capacity<u32>(face.len())
+        let k = 0u64
+        while k < face.len() {
+            points.push(map[face[k].to_u64()])
+            k += 1u64
+        }
+        topo.push(points.view_of())
+        owners.push(fi2.to_u32())
+        if !uv.is_empty() {
+            let a = mesh.topology.face_offsets[fi2].to_u64()
+            let uk = 0u64
+            while uk < face.len() {
+                new_uv.push(uv[a + uk])
+                uk += 1u64
+            }
+        }
+        fi2 += 1u64
+    }
+    let cv = 0u64
+    while cv < cap.len() {
+        let owner = cap[cv].to_u32()
+        let base_u32 = (12u64 * cv).to_u32()
+        let qi = 0u64
+        while qi < 6u64 {
+            let quad = PATCH[qi]
+            let ids = Vec.with_capacity<u32>(4u64)
+            let qk = 0u64
+            while qk < 4u64 {
+                ids.push(quad[qk] + base_u32)
+                qk += 1u64
+            }
+            if !uv.is_empty() {
+                let z = 0u64
+                while z < ids.len() {
+                    new_uv.push(values[ids[z].to_u64()])
+                    z += 1u64
+                }
+            }
+            owners.push(owner)
+            topo.push(ids.view_of())
+            qi += 1u64
+        }
+        let tri_ids = Vec.with_capacity<u32>(3u64)
+        tri_ids.push(5u32 + base_u32)
+        tri_ids.push(8u32 + base_u32)
+        tri_ids.push(11u32 + base_u32)
+        if !uv.is_empty() {
+            let z = 0u64
+            while z < tri_ids.len() {
+                new_uv.push(values[tri_ids[z].to_u64()])
+                z += 1u64
+            }
+        }
+        owners.push(owner)
+        topo.push(tri_ids.view_of())
+        cv += 1u64
+    }
+    let pos_buf = ba_core.geonodes.Engine.upload(engine, new_pos.view_of())?
+    let empty_uv: Vec<math.Vec2> = Vec.new<math.Vec2>()
+    let uv_buf = ba_core.geonodes.Engine.upload(engine, empty_uv.view_of())?
+    let mats = ba_core.geonodes.gather(engine, mesh.materials.view_of(), owners.view_of())?
+    let smooths = ba_core.geonodes.gather(engine, mesh.smooth.view_of(), owners.view_of())?
+    mesh = ba_core.geonodes.Mesh.from_parts(engine, pos_buf, uv_buf, topo, mats, smooths)?
+    uv = new_uv
+    .Ok(())
+}

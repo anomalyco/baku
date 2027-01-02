@@ -1,0 +1,1364 @@
+namespace ba_fluid_gpu.shallow_water
+
+// GPU 2D conservative shallow-water wave & wake heightfield solver
+// (`k_shallow_water.blood`).
+//
+// Ported from crates/ba-fluid-gpu/src/shallow_water.rs. Solves conservative
+// Saint-Venant equations with well-balanced Local Lax-Friedrichs (Rusanov)
+// fluxes: Audusse et al. (2004) hydrostatic reconstruction plus semi-implicit
+// Manning drag (FullSWOF). Shares the caller-owned ba_fluid_gpu.GpuContext and
+// its Runner/KernelCache so all solver buffers stay resident in VRAM.
+
+priv const WORKGROUP_SIZE: u32 = 128u32
+priv const PARAM_WORDS: u64 = 20u64
+
+// Compact kernel slot constants mirroring k_shallow_water.blood.
+priv const SLOT_STATE_A: u32 = 0u32
+priv const SLOT_STATE_B: u32 = 1u32
+priv const SLOT_FACES: u32 = 2u32
+priv const SLOT_DRAIN: u32 = 3u32
+priv const SLOT_ACCUM_SINK: u32 = 4u32
+priv const SLOT_FORCING: u32 = 0u32
+priv const SLOT_CLOCK: u32 = 0u32
+
+/// Contact transport is reserved for a grouted or moving film. Plain rain and
+/// flat capillary sheets use conservative cell momenta.
+@derive(Copy, Eq, Show)
+pub enum Transport {
+    Conservative
+    Contact
+    /// Derived, spillway-balanced rain receiver. Never an SW01 authoring option.
+    Pinned
+}
+
+/// Street gully / drain sink removing water inside a circular footprint.
+@derive(Copy, Eq, Show)
+pub struct Sink {
+    pub center: [f32; 2] = [0.0f32, 0.0f32]
+    pub radius_m: f32 = 0.1f32
+    /// Optional vertical drain rate in m/s. When omitted (`.None`), water
+    /// reaching the sink drains completely on each step.
+    pub rate_m_s: Option<f32> = .None
+}
+
+/// Configuration for a 2D GPU shallow-water wave/wake patch.
+@derive(Eq, Show)
+pub struct ShallowWaterConfig {
+    /// Enable the wet/dry pressure and independent capillary mode.
+    pub capillary: Option<ba_fluid_gpu.capillary.CapillaryConfig> = .None
+    /// Signed row-major offsets from surface_z - base_depth_m, metres.
+    pub bed: Vec<f32> = []
+    /// Optional street gullies / drains that remove water inside their radius.
+    pub sinks: Vec<Sink> = []
+    /// Fast-forward GPU steps run before frame 1 without writing intermediate outputs.
+    pub warmup_steps: u32 = 0u32
+    pub resolution: [u32; 2] = [512u32, 512u32]
+    pub origin_xy: [f32; 2] = [-4.0f32, -4.0f32]
+    pub size_xy: [f32; 2] = [8.0f32, 8.0f32]
+    pub base_depth_m: f32 = 0.45f32
+    pub surface_z: f32 = 0.0f32
+    pub gravity: f32 = 9.81f32
+    pub drag_rate: f32 = 0.35f32
+    /// Manning roughness (s/m^(1/3)); defaults to 0.013 on authored terrain,
+    /// zero on legacy flat lakes. Set to zero for a frictionless bed.
+    pub manning_n: Option<f32> = .None
+    pub transport: Option<Transport> = .None
+    pub sponge_border: bool = true
+    pub sponge_strength: f32 = 6.0f32
+    pub substeps_per_frame: u32 = 8u32
+}
+
+pub fn ShallowWaterConfig.default() -> ShallowWaterConfig {
+    ShallowWaterConfig.lake_splash()
+}
+
+pub fn ShallowWaterConfig.lake_splash() -> ShallowWaterConfig {
+    ShallowWaterConfig {}
+}
+
+pub fn ShallowWaterConfig.swamp_plunge() -> ShallowWaterConfig {
+    ShallowWaterConfig {
+        base_depth_m: 0.35f32,
+        drag_rate: 1.4f32,
+        sponge_strength: 8.0f32,
+        ..ShallowWaterConfig.lake_splash()
+    }
+}
+
+/// Cell pitch `(dx, dy)` in metres.
+pub fn ShallowWaterConfig.cell_size(w: ShallowWaterConfig) -> (f32, f32) {
+    let rx = if w.resolution[0] > 1u32 { w.resolution[0] } else { 1u32 }
+    let ry = if w.resolution[1] > 1u32 { w.resolution[1] } else { 1u32 }
+    (w.size_xy[0] / rx.to_f32(), w.size_xy[1] / ry.to_f32())
+}
+
+priv fn sw_issue(cond: bool, msg: str, mut errors: Vec<str>) {
+    if !cond {
+        errors.push(msg.clone())
+    }
+}
+
+priv fn sw_range(x: f32, lo: f32, hi: f32) -> bool {
+    std.f32.is_finite(x) && x >= lo && x <= hi
+}
+
+priv fn sw_f32_slice_finite(arr: [f32]) -> bool {
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if !std.f32.is_finite(arr[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Collect all independent range and shape violations before touching a GPU.
+pub fn ShallowWaterConfig.issues(w: ShallowWaterConfig) -> Vec<str> {
+    let errors = Vec.new<str>()
+    let k: u64 = 0u64
+    while k < 2u64 {
+        sw_issue(w.resolution[k] >= 8u32, "shallow_water.resolution[$k] must be at least 8", mut errors)
+        sw_issue(
+            std.f32.is_finite(w.size_xy[k]) && w.size_xy[k] > 1.0e-3f32,
+            "shallow_water.size_xy[$k] must exceed 1e-3",
+            mut errors,
+        )
+        sw_issue(
+            std.f32.is_finite(w.origin_xy[k]),
+            "shallow_water.origin_xy[$k] must be finite",
+            mut errors,
+        )
+        k += 1u64
+    }
+    match w.manning_n {
+        .Some(n) => sw_issue(sw_range(n, 0.0f32, 1.0f32), "shallow_water.manning_n must be in 0..=1", mut errors),
+        .None => {}
+    }
+    sw_issue(std.f32.is_finite(w.surface_z), "shallow_water.surface_z must be finite", mut errors)
+    sw_issue(sw_range(w.drag_rate, 0.0f32, 10000.0f32), "shallow_water.drag_rate must be in 0..=10000", mut errors)
+    sw_issue(
+        std.f32.is_finite(w.sponge_strength) && w.sponge_strength >= 0.0f32,
+        "shallow_water.sponge_strength must be finite and nonnegative",
+        mut errors,
+    )
+    sw_issue(
+        std.f32.is_finite(w.base_depth_m) && w.base_depth_m >= 0.0f32,
+        "shallow_water.base_depth_m must be finite and nonnegative",
+        mut errors,
+    )
+    sw_issue(
+        std.f32.is_finite(w.gravity) && w.gravity > 0.0f32,
+        "shallow_water.gravity must be positive",
+        mut errors,
+    )
+    sw_issue(w.substeps_per_frame >= 1u32, "shallow_water.substeps_per_frame must be >= 1", mut errors)
+    let cells = w.resolution[0].to_u64() * w.resolution[1].to_u64()
+    sw_issue(
+        w.bed.is_empty() || (w.bed.len() == cells && sw_f32_slice_finite(w.bed.view_of())),
+        "shallow_water.bed needs one finite height per cell",
+        mut errors,
+    )
+    sw_issue(w.warmup_steps <= 2048u32, "shallow_water.warmup_steps must be in 0..=2048", mut errors)
+    sw_issue(w.sinks.len() <= 1024u64, "shallow_water.sinks supports at most 1024 sinks", mut errors)
+    let si: u64 = 0u64
+    while si < w.sinks.len() {
+        let sink = w.sinks[si]
+        sw_issue(
+            std.f32.is_finite(sink.center[0]) && std.f32.is_finite(sink.center[1]),
+            "shallow_water.sinks[$si].center must be finite",
+            mut errors,
+        )
+        sw_issue(
+            sw_range(sink.radius_m, 0.0001f32, 1000.0f32),
+            "shallow_water.sinks[$si].radius_m must be in 0.0001..=1000 m",
+            mut errors,
+        )
+        match sink.rate_m_s {
+            .Some(r) => sw_issue(
+                std.f32.is_finite(r) && r > 0.0f32 && r <= 1000.0f32,
+                "shallow_water.sinks[$si].rate_m_s must be in (0, 1000] m/s",
+                mut errors,
+            ),
+            .None => {}
+        }
+        si += 1u64
+    }
+    let is_contact = match w.transport {
+        .Some(t) => t == Transport.Contact
+        .None => false
+    }
+    sw_issue(w.capillary is .Some(_) || !is_contact, "shallow_water.contact transport requires capillary", mut errors)
+    match w.capillary {
+        .Some(c) => {
+            let is_conservative = match w.transport {
+                .Some(t) => t == Transport.Conservative
+                .None => false
+            }
+            sw_issue(
+                c.driver is .None || !is_conservative,
+                "shallow_water.a moving capillary driver requires contact transport",
+                mut errors,
+            )
+            sw_issue(w.bed.is_empty() || c.bed.is_empty(), "shallow_water.bed conflicts with capillary.bed", mut errors)
+            let nested = ba_fluid_gpu.capillary.CapillaryConfig.issues(c, w.resolution)
+            let ni: u64 = 0u64
+            while ni < nested.len() {
+                errors.push(nested[ni].clone())
+                ni += 1u64
+            }
+        }
+        .None => {}
+    }
+    errors
+}
+
+pub fn ShallowWaterConfig.validate(w: ShallowWaterConfig) fails { ba_fluid_gpu.FluidError } {
+    let errors = ShallowWaterConfig.issues(w)
+    if !errors.is_empty() {
+        let msg = ""
+        let i: u64 = 0u64
+        while i < errors.len() {
+            if i > 0u64 { msg.push("; ") }
+            msg.push(errors[i])
+            i += 1u64
+        }
+        fail ba_fluid_gpu.err_config(msg)
+    }
+}
+
+// Head-filled terrain pools predate conservative runoff and used the contact
+// solver with an unclipped surface gradient and linear drag.
+priv fn ShallowWaterConfig.head_pool(w: ShallowWaterConfig) -> bool {
+    if w.transport is .Some(_) { return false }
+    if w.manning_n is .Some(_) { return false }
+    match w.capillary {
+        .Some(c) => ba_fluid_gpu.capillary.CapillaryConfig.head_filled_pool(c, w.bed.view_of()) && c.rain is .None
+        .None => false
+    }
+}
+
+pub fn ShallowWaterConfig.staggered(w: ShallowWaterConfig) -> bool {
+    match w.transport {
+        .Some(t) => t == Transport.Contact
+        .None => {
+            if w.head_pool() { return true }
+            match w.capillary {
+                .Some(c) => c.driver is .Some(_) || c.grout is .Some(_)
+                .None => false
+            }
+        }
+    }
+}
+
+/// Cell-centred velocity (m/s), including staggered film discharges.
+pub fn ShallowWaterConfig.velocity(w: ShallowWaterConfig, state: [[f32; 4]], i: u64) -> [f32; 2] {
+    let cell = state[i]
+    let h = cell[0]
+    if h <= 1.0e-7f32 {
+        return [0.0f32, 0.0f32]
+    }
+    let x = cell[1]
+    let y = cell[2]
+    if w.staggered() {
+        let nx = w.resolution[0].to_u64()
+        let left = if (i % nx) == 0u64 { 0.0f32 } else { state[i - 1u64][1] }
+        let bottom = if i < nx { 0.0f32 } else { state[i - nx][2] }
+        x = 0.5f32 * (x + left)
+        y = 0.5f32 * (y + bottom)
+    }
+    [x / h, y / h]
+}
+
+@derive(Copy, Eq, Show)
+priv struct StepClock {
+    priv fastest: u32 = 0u32
+    priv remaining: f32 = 0.0f32
+    priv dt: f32 = 0.0f32
+    priv peak_cfl: f32 = 0.0f32
+    priv steps: u32 = 0u32
+}
+
+/// Summary metrics for one shallow-water step.
+@derive(Copy, Eq, Show)
+pub struct ShallowWaterStats {
+    pub total_volume_m3: f64 = 0.0f64
+    pub max_wave_amplitude_m: f32 = 0.0f32
+    pub step_ms: f64 = 0.0f64
+    pub substeps: u32 = 0u32
+    pub peak_cfl: f32 = 0.0f32
+    pub drained_volume_m3: f64 = 0.0f64
+}
+
+/// GPU-resident output handles of the shallow-water solver for zero-copy
+/// downstream consumers (no readback and no disk I/O).
+@derive(Eq, Show)
+pub struct ShallowWaterVramOutputs {
+    pub state: ba_fluid_gpu.GpuBuf
+    pub accum_sink: ba_fluid_gpu.GpuBuf
+    pub clock: ba_fluid_gpu.GpuBuf
+    pub resolution: [u32; 2]
+    pub origin_xy: [f32; 2]
+    pub size_xy: [f32; 2]
+    pub surface_z: f32
+}
+
+/// GPU 2D shallow-water wave & wake solver.
+pub struct ShallowWaterSolver {
+    priv scope: str
+    priv grid: ba_fluid_gpu.capillary.Grid
+    priv config: ShallowWaterConfig
+    priv nx: u32
+    priv ny: u32
+    priv total_cells: u32
+    priv state_a: ba_fluid_gpu.GpuBuf
+    priv state_b: ba_fluid_gpu.GpuBuf
+    priv accum_sink: ba_fluid_gpu.GpuBuf
+    priv faces: ba_fluid_gpu.GpuBuf
+    priv drain_buffer: ba_fluid_gpu.GpuBuf
+    priv clock: ba_fluid_gpu.GpuBuf
+    priv front_is_a: bool
+    priv signal_speed: f32
+    priv warmup_remaining: u32
+    priv snapshot: Vec<[f32; 4]>
+    priv snapshot_dirty: bool
+}
+
+priv fn sw_cells_to_words(cells: [[f32; 4]]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(cells.len() * 4u64)
+    let i: u64 = 0u64
+    while i < cells.len() {
+        let c = cells[i]
+        out.push(std.f32.to_bits(c[0]))
+        out.push(std.f32.to_bits(c[1]))
+        out.push(std.f32.to_bits(c[2]))
+        out.push(std.f32.to_bits(c[3]))
+        i += 1u64
+    }
+    move out
+}
+
+priv fn sw_words_to_cells(words: [u32], count: u64) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let b = i * 4u64
+        out.push([
+            std.f32.from_bits(words[b]),
+            std.f32.from_bits(words[b + 1u64]),
+            std.f32.from_bits(words[b + 2u64]),
+            std.f32.from_bits(words[b + 3u64]),
+        ])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn sw_f32_to_u32_sat(v: f32) -> u32 {
+    if std.f32.is_nan(v) || v <= 0.0f32 {
+        return 0u32
+    }
+    if v >= 4294967296.0f32 {
+        return std.u32.MAX
+    }
+    v.to_u32()
+}
+
+priv fn sw_grid_position(origin: [f32; 2], dx: f32, dy: f32, nx: u32, i: u64) -> [f32; 2] {
+    let nx64 = nx.to_u64()
+    let x = (i % nx64).to_f32() + 0.5f32
+    let y = (i / nx64).to_f32() + 0.5f32
+    [origin[0] + x * dx, origin[1] + y * dy]
+}
+
+priv fn sw_initial_cell(
+    config: ShallowWaterConfig,
+    dx: f32,
+    dy: f32,
+    nx: u32,
+    i: u64,
+) -> (f32, f32) {
+    match config.capillary {
+        .Some(cap) => {
+            let p = sw_grid_position(config.origin_xy, dx, dy, nx, i)
+            let z = ba_fluid_gpu.capillary.CapillaryConfig.bed_z(cap, p, i)
+            let h = ba_fluid_gpu.capillary.CapillaryConfig.fill(cap, p, config.base_depth_m, z)
+            (h, z)
+        }
+        .None => {
+            let z = if i < config.bed.len() { config.bed[i] } else { 0.0f32 }
+            let h = std.f32.max(config.base_depth_m - z, 0.0f32)
+            (h, z)
+        }
+    }
+}
+
+priv fn sw_sink_bound(v: f32, n: u32) -> u64 {
+    let clamped = ba_fluid_gpu.clamp_f32(v, 0.0f32, n.to_f32())
+    clamped.to_u32().to_u64()
+}
+
+priv fn sw_apply_sink(mut aux: Vec<[f32; 4]>, idx: u64, rate: Option<f32>) {
+    let cell = aux[idx]
+    let slot = cell[0]
+    match rate {
+        .None => {
+            aux[idx] = [-1.0f32, cell[1], cell[2], cell[3]]
+        }
+        .Some(r) => {
+            if slot >= 0.0f32 {
+                aux[idx] = [slot + r, cell[1], cell[2], cell[3]]
+            }
+        }
+    }
+}
+
+priv fn sw_is_pinned(w: ShallowWaterConfig) -> bool {
+    match w.transport {
+        .Some(t) => t == Transport.Pinned
+        .None => false
+    }
+}
+
+priv fn sw_terrain(w: ShallowWaterConfig) -> bool {
+    if !w.bed.is_empty() {
+        return true
+    }
+    match w.capillary {
+        .Some(c) => !c.bed.is_empty()
+        .None => false
+    }
+}
+
+priv fn sw_any_dry(state: [[f32; 4]]) -> bool {
+    let i: u64 = 0u64
+    while i < state.len() {
+        if state[i][0] <= 1.0e-7f32 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sw_eta(state: [[f32; 4]], nx: u64, ny: u64, x: i64, y: i64) -> f32 {
+    let nx_max = nx.to_i64() - 1i64
+    let ny_max = ny.to_i64() - 1i64
+    let cx = if x < 0i64 { 0i64 } else if x > nx_max { nx_max } else { x }
+    let cy = if y < 0i64 { 0i64 } else if y > ny_max { ny_max } else { y }
+    let cell = state[cx.to_u64() + cy.to_u64() * nx]
+    cell[0] + cell[3]
+}
+
+pub fn ShallowWaterSolver.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    move config: ShallowWaterConfig,
+) -> ShallowWaterSolver needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    config.validate()?
+    if !config.bed.is_empty() {
+        match std.mem.replace(mut config.capillary, .None) {
+            .Some(cap_in) => {
+                let cap = cap_in.clone()
+                cap.bed = std.mem.replace(mut config.bed, Vec.new<f32>())
+                config.capillary = .Some(move cap)
+            }
+            .None => {}
+        }
+    }
+    let nx = config.resolution[0]
+    let ny = config.resolution[1]
+    let total_cells = std.u32.checked_mul(nx, ny) catch {
+        _ => fail ba_fluid_gpu.err_config("shallow_water cell count overflow")
+    }
+    let binding_limit = ctx.storage_limit()
+    let bytes = ba_fluid_gpu.checked_mul_u64(total_cells.to_u64(), 16u64, "shallow-water state buffer")?
+    let flux_bytes = std.u64.checked_mul(bytes, 2u64) catch {
+        _ => fail ba_fluid_gpu.err_overflow("shallow-water flux buffer", std.u64.MAX, binding_limit)
+    }
+    if binding_limit > 0u64 && bytes > binding_limit {
+        fail ba_fluid_gpu.err_overflow("shallow-water state buffer", bytes, binding_limit)
+    }
+    if binding_limit > 0u64 && flux_bytes > binding_limit {
+        fail ba_fluid_gpu.err_overflow("shallow-water flux buffer", flux_bytes, binding_limit)
+    }
+    let scope = ctx.alloc_scope("shallow_water")
+    let state_a = ctx.alloc_buf(scope, "sw-state-a", bytes)?
+    let state_b = ctx.alloc_buf(scope, "sw-state-b", bytes)?
+    let clock = ctx.alloc_buf(scope, "adaptive SWE clock", 20u64)?
+    let cs = config.cell_size()
+    let dx = cs.0
+    let dy = cs.1
+    let bathy = config.surface_z - config.base_depth_m
+    let geom = ba_fluid_gpu.capillary.Grid.chart(
+        config.resolution,
+        config.origin_xy,
+        [dx, dy],
+        false,
+        [0.0f32, 0.0f32, bathy],
+        config.gravity,
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+    )
+    let grid = ba_fluid_gpu.capillary.Grid.with_clock(
+        mut ctx,
+        config.capillary,
+        geom,
+        [state_a.clone(), state_b.clone()],
+        .Some(clock.clone()),
+    )?
+    let faces = ctx.alloc_buf(scope, "shared shallow-water faces", flux_bytes)?
+    let drain_buffer = ctx.alloc_buf(scope, "donor draining fractions", bytes / 4u64)?
+    let accum_sink = ctx.alloc_buf(scope, "shallow-water flow_accum and sinks", bytes)?
+    let init_state = Vec.with_capacity<[f32; 4]>(total_cells.to_u64())
+    let deepest = 0.0f32
+    let i: u64 = 0u64
+    while i < total_cells.to_u64() {
+        let hz = sw_initial_cell(config, dx, dy, nx, i)
+        let h = hz.0
+        let z = hz.1
+        deepest = std.f32.max(deepest, h)
+        // Remove the world datum before conversion to f32. The free surface of
+        // the initial lake is exactly zero on the GPU.
+        let relative = (z.to_f64() - config.base_depth_m.to_f64()).to_f32()
+        init_state.push([h, 0.0f32, 0.0f32, relative])
+        i += 1u64
+    }
+    let init_words = sw_cells_to_words(init_state.view_of())
+    ctx.write_buf(state_a, init_words.view_of())?
+    ctx.write_buf(state_b, init_words.view_of())?
+    let init_aux = Vec.filled<[f32; 4]>(total_cells.to_u64(), [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    if !config.sinks.is_empty() {
+        let nx64 = nx.to_u64()
+        let si: u64 = 0u64
+        while si < config.sinks.len() {
+            let sink = config.sinks[si]
+            let r2 = sink.radius_m * sink.radius_m
+            let hit = false
+            let min_x = sw_sink_bound(
+                std.f32.floor((sink.center[0] - sink.radius_m - config.origin_xy[0]) / dx),
+                nx,
+            )
+            let max_x = sw_sink_bound(
+                std.f32.ceil((sink.center[0] + sink.radius_m - config.origin_xy[0]) / dx),
+                nx,
+            )
+            let min_y = sw_sink_bound(
+                std.f32.floor((sink.center[1] - sink.radius_m - config.origin_xy[1]) / dy),
+                ny,
+            )
+            let max_y = sw_sink_bound(
+                std.f32.ceil((sink.center[1] + sink.radius_m - config.origin_xy[1]) / dy),
+                ny,
+            )
+            let y: u64 = min_y
+            while y < max_y {
+                let cy = config.origin_xy[1] + (y.to_f32() + 0.5f32) * dy - sink.center[1]
+                let x: u64 = min_x
+                while x < max_x {
+                    let cx = config.origin_xy[0] + (x.to_f32() + 0.5f32) * dx - sink.center[0]
+                    if cx * cx + cy * cy <= r2 {
+                        sw_apply_sink(mut init_aux, x + y * nx64, sink.rate_m_s)
+                        hit = true
+                    }
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            if !hit {
+                let fx = (sink.center[0] - config.origin_xy[0]) / dx
+                let fy = (sink.center[1] - config.origin_xy[1]) / dy
+                if fx >= 0.0f32 && fy >= 0.0f32 && fx < nx.to_f32() && fy < ny.to_f32() {
+                    let ix = ba_fluid_gpu.min_u64(std.f32.floor(fx).to_u32().to_u64(), nx64 - 1u64)
+                    let iy = ba_fluid_gpu.min_u64(std.f32.floor(fy).to_u32().to_u64(), ny.to_u64() - 1u64)
+                    sw_apply_sink(mut init_aux, ix + iy * nx64, sink.rate_m_s)
+                }
+            }
+            si += 1u64
+        }
+    }
+    let aux_words = sw_cells_to_words(init_aux.view_of())
+    ctx.write_buf(accum_sink, aux_words.view_of())?
+    let signal_speed = std.f32.sqrt(config.gravity * deepest)
+    let warmup_remaining = config.warmup_steps
+    ShallowWaterSolver {
+        scope: move scope,
+        grid: move grid,
+        config: move config,
+        nx: nx,
+        ny: ny,
+        total_cells: total_cells,
+        state_a: move state_a,
+        state_b: move state_b,
+        accum_sink: move accum_sink,
+        faces: move faces,
+        drain_buffer: move drain_buffer,
+        clock: move clock,
+        front_is_a: true,
+        signal_speed: signal_speed,
+        warmup_remaining: warmup_remaining,
+        snapshot: move init_state,
+        snapshot_dirty: false,
+    }
+}
+
+pub fn ShallowWaterSolver.destroy(
+    mut s: ShallowWaterSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) -> () needs { graphics.gpu.Gpu } {
+    ba_fluid_gpu.capillary.Grid.destroy(mut s.grid, mut ctx)
+    ctx.free_scope(s.scope)
+}
+
+pub fn ShallowWaterSolver.config(s: ShallowWaterSolver) -> ShallowWaterConfig {
+    s.config.clone()
+}
+
+pub fn ShallowWaterSolver.vram_outputs(s: ShallowWaterSolver) -> ShallowWaterVramOutputs {
+    let state = if s.front_is_a { s.state_a.clone() } else { s.state_b.clone() }
+    ShallowWaterVramOutputs {
+        state: move state,
+        accum_sink: s.accum_sink.clone(),
+        clock: s.clock.clone(),
+        resolution: s.config.resolution,
+        origin_xy: s.config.origin_xy,
+        size_xy: s.config.size_xy,
+        surface_z: s.config.surface_z,
+    }
+}
+
+pub fn ShallowWaterSolver.warmup_remaining(s: ShallowWaterSolver) -> u32 {
+    s.warmup_remaining
+}
+
+priv fn ShallowWaterSolver.front_buf(s: ShallowWaterSolver) -> ba_fluid_gpu.GpuBuf {
+    if s.front_is_a { s.state_a.clone() } else { s.state_b.clone() }
+}
+
+priv fn ShallowWaterSolver.back_buf(s: ShallowWaterSolver) -> ba_fluid_gpu.GpuBuf {
+    if s.front_is_a { s.state_b.clone() } else { s.state_a.clone() }
+}
+
+priv fn ShallowWaterSolver.read_front(
+    s: ShallowWaterSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let front = s.front_buf()
+    let words = ctx.read_buf(front)?
+    sw_words_to_cells(words.view_of(), s.total_cells.to_u64())
+}
+
+/// Inject a zero-net-volume cavity+rim splash or moving-body wake impulse.
+pub fn ShallowWaterSolver.apply_impact(
+    mut s: ShallowWaterSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    world_x: f32,
+    world_y: f32,
+    radius_m: f32,
+    depth_delta_m: f32,
+    wake_vel_xy: [f32; 2],
+    radial_speed: f32,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    // The initial state and the last complete frame are already resident on
+    // the host. Normalize the discrete, clipped rim by what we can actually
+    // remove. In particular an empty domain stays empty.
+    if s.snapshot_dirty {
+        let live = s.read_front(ctx)?
+        s.snapshot = move live
+        s.snapshot_dirty = false
+    }
+    let cs = s.config.cell_size()
+    let dx = cs.0
+    let dy = cs.1
+    let nx64 = s.nx.to_u64()
+    let origin_x = s.config.origin_xy[0]
+    let origin_y = s.config.origin_xy[1]
+    let radius = std.f32.max(radius_m, std.f32.max(dx, dy))
+    let footprint = Vec.new<(u64, f32)>()
+    let removed = 0.0f64
+    let rim = 0.0f64
+    let i: u64 = 0u64
+    while i < s.snapshot.len() {
+        let col = s.snapshot[i]
+        let x = origin_x + ((i % nx64).to_f32() + 0.5f32) * dx - world_x
+        let y = origin_y + ((i / nx64).to_f32() + 0.5f32) * dy - world_y
+        let d = (x * x + y * y) / (radius * radius)
+        if d <= 9.0f32 {
+            let kernel = std.f32.exp(-d)
+            let change = depth_delta_m * (d - 1.0f32) * kernel
+            rim += std.f32.max(change, 0.0f32).to_f64()
+            let lowered = std.f32.max(col[0] + std.f32.min(change, 0.0f32), 0.0f32)
+            removed += (col[0] - lowered).to_f64()
+            footprint.push((i, change))
+        }
+        i += 1u64
+    }
+    if rim > 0.0f64 {
+        let k: u64 = 0u64
+        while k < footprint.len() {
+            let pair = footprint[k]
+            let idx = pair.0
+            let change = pair.1
+            let col = s.snapshot[idx]
+            let old = col[0]
+            let scaled = if change > 0.0f32 {
+                (change.to_f64() * removed / rim).to_f32()
+            } else {
+                change
+            }
+            let new_h = std.f32.max(old + scaled, 0.0f32)
+            s.snapshot[idx] = [new_h, col[1], col[2], col[3]]
+            k += 1u64
+        }
+    }
+    let words = Vec.with_capacity<u32>(PARAM_WORDS)
+    ba_fluid_gpu.push_u32x4_words(mut words, [s.nx, s.ny, 0u32, 0u32])
+    ba_fluid_gpu.push_f32x4_words(mut words, [origin_x, origin_y, dx, dy])
+    ba_fluid_gpu.push_f32x4_words(mut words, [wake_vel_xy[0], wake_vel_xy[1], 0.0f32, 0.0f32])
+    ba_fluid_gpu.push_f32x4_words(mut words, [world_x, world_y, radius, radial_speed])
+    words.push(s.total_cells)
+    words.push(0u32)
+    words.push(0u32)
+    words.push(0u32)
+    let thickness = Vec.with_capacity<u32>(s.total_cells.to_u64())
+    let ti: u64 = 0u64
+    while ti < s.snapshot.len() {
+        thickness.push(std.f32.to_bits(s.snapshot[ti][0]))
+        ti += 1u64
+    }
+    ctx.write_buf(s.drain_buffer, thickness.view_of())?
+    let kernel = ctx.ensure_kernel("shallow_water", "sw_apply_impact")?
+    let groups = ba_fluid_gpu.dispatch_1d(s.total_cells.to_u64(), WORKGROUP_SIZE)?
+    let front = s.front_buf()
+    let cmd = ba_fluid_gpu.CmdBatch.new()
+    let binds: [ba_fluid_gpu.BufBind] = [
+        ba_fluid_gpu.bind_rw_f(SLOT_STATE_A, front),
+        ba_fluid_gpu.bind_rw_f(SLOT_DRAIN, s.drain_buffer),
+    ]
+    cmd.dispatch(mut ctx, kernel, groups, binds, move words)?
+    cmd.flush(mut ctx)?
+    s.snapshot_dirty = true
+}
+
+priv fn sw_advance_words(
+    s: ShallowWaterSolver,
+    dx: f32,
+    dy: f32,
+    frame_dt: f32,
+    substeps: u32,
+    contact: bool,
+    head_pool: bool,
+    manning_n: f32,
+) -> Vec<u32> {
+    let sponge_word = if s.config.sponge_border { 1u32 } else { 0u32 }
+    let contact_word = if contact { 1u32 } else { 0u32 }
+    let pool_word = if head_pool { 1u32 } else { 0u32 }
+    let yield_rho = match s.config.capillary {
+        .Some(c) => c.yield_pa / c.density_kg_m3
+        .None => 0.0f32
+    }
+    let visc_rho = match s.config.capillary {
+        .Some(c) => c.viscosity / c.density_kg_m3
+        .None => 0.0f32
+    }
+    let words = Vec.with_capacity<u32>(PARAM_WORDS)
+    ba_fluid_gpu.push_u32x4_words(mut words, [s.nx, s.ny, sponge_word, contact_word + pool_word])
+    ba_fluid_gpu.push_f32x4_words(mut words, [s.config.origin_xy[0], s.config.origin_xy[1], dx, dy])
+    ba_fluid_gpu.push_f32x4_words(
+        mut words,
+        [
+            s.config.gravity,
+            frame_dt / substeps.to_f32(),
+            s.config.drag_rate,
+            s.config.sponge_strength,
+        ],
+    )
+    ba_fluid_gpu.push_f32x4_words(
+        mut words,
+        [
+            yield_rho,
+            -s.config.base_depth_m,
+            visc_rho,
+            s.config.gravity * manning_n * manning_n,
+        ],
+    )
+    words.push(s.total_cells)
+    words.push(0u32)
+    words.push(0u32)
+    words.push(0u32)
+    move words
+}
+
+priv fn sw_basin_words(s: ShallowWaterSolver) -> Vec<u32> {
+    let cs = s.config.cell_size()
+    let words = Vec.with_capacity<u32>(16u64)
+    ba_fluid_gpu.push_u32x4_words(mut words, [s.nx, s.ny, 0u32, 0u32])
+    ba_fluid_gpu.push_f32x4_words(mut words, [s.config.origin_xy[0], s.config.origin_xy[1], cs.0, cs.1])
+    ba_fluid_gpu.push_u32x4_words(mut words, [0u32, 0u32, 0u32, 0u32])
+    ba_fluid_gpu.push_u32x4_words(mut words, [0u32, 0u32, 0u32, 0u32])
+    move words
+}
+priv fn ShallowWaterSolver.advance(
+    mut s: ShallowWaterSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_dt: f32,
+    forcing: ba_fluid_gpu.capillary.Forcing,
+    colliders: [ba_fluid_gpu.collider.Collider],
+    driver_frame: Option<u32>,
+) -> StepClock needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let cs = s.config.cell_size()
+    let dx = cs.0
+    let dy = cs.1
+    if !std.f32.is_finite(frame_dt) || frame_dt <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("shallow_water requires a finite positive time step")
+    }
+    let contact = ShallowWaterConfig.staggered(s.config)
+    let head_pool = ShallowWaterConfig.head_pool(s.config)
+    let driver = match s.config.capillary {
+        .Some(c) => c.driver is .Some(_)
+        .None => false
+    }
+    let has_cap = s.config.capillary is .Some(_)
+    let terrain = sw_terrain(s.config)
+    let manning_n = match s.config.manning_n {
+        .Some(v) => v
+        .None => if terrain && !head_pool { 0.013f32 } else { 0.0f32 }
+    }
+    // The previous frame is only a dispatch batch estimate, never the
+    // stability bound. The GPU selects dt from the live columns.
+    let min_pitch = std.f32.min(dx, dy)
+    let speed_raw = std.f32.ceil(frame_dt * s.signal_speed / (0.34f32 * min_pitch))
+    let estimate = ba_fluid_gpu.min_u32(sw_f32_to_u32_sat(speed_raw), 256u32)
+    let substeps = ba_fluid_gpu.max_u32(s.config.substeps_per_frame, estimate)
+    ba_fluid_gpu.capillary.Grid.prepare(
+        mut s.grid,
+        mut ctx,
+        s.config.capillary,
+        frame_dt,
+        substeps,
+        forcing,
+        colliders,
+        driver_frame,
+    )?
+    let params = sw_advance_words(s, dx, dy, frame_dt, substeps, contact, head_pool, manning_n)
+    let clock_words = Vec.with_capacity<u32>(5u64)
+    clock_words.push(0u32)
+    clock_words.push(std.f32.to_bits(frame_dt))
+    clock_words.push(0u32)
+    clock_words.push(0u32)
+    clock_words.push(0u32)
+    ctx.write_buf(s.clock, clock_words.view_of())?
+    let k_measure = ctx.ensure_kernel("shallow_water", "sw_measure")?
+    let k_tick = ctx.ensure_kernel("shallow_water", "sw_tick")?
+    let k_faces = ctx.ensure_kernel("shallow_water", "sw_faces")?
+    let k_drain = ctx.ensure_kernel("shallow_water", "sw_drain")?
+    let k_step = ctx.ensure_kernel("shallow_water", "sw_step_flux")?
+    let k_predict = ctx.ensure_kernel("shallow_water", "sw_predict_film")?
+    let k_contact = ctx.ensure_kernel("shallow_water", "sw_contact_flux")?
+    let k_integrate = ctx.ensure_kernel("shallow_water", "sw_integrate_film")?
+    let cell_groups = ba_fluid_gpu.dispatch_1d(s.total_cells.to_u64(), WORKGROUP_SIZE)?
+    let count = substeps
+    let first = true
+    let previous_remaining = frame_dt.to_f64()
+    let clock = StepClock {}
+    loop {
+        let cmd = ba_fluid_gpu.CmdBatch.new()
+        if first {
+            // Apply the frame's drops before measuring the live speed.
+            ba_fluid_gpu.capillary.Grid.drive(s.grid, mut cmd, mut ctx, s.front_is_a, 0u32)?
+        }
+        let step: u32 = 0u32
+        while step < count {
+            let front = s.front_buf()
+            let back = s.back_buf()
+            let measure_binds: [ba_fluid_gpu.BufBind] = [
+                ba_fluid_gpu.bind_rw_f(SLOT_STATE_A, front),
+                ba_fluid_gpu.bind_rw_u(SLOT_CLOCK, s.clock),
+            ]
+            cmd.dispatch(mut ctx, k_measure, cell_groups, measure_binds, params.clone())?
+            let tick_binds: [ba_fluid_gpu.BufBind] = [
+                ba_fluid_gpu.bind_rw_u(SLOT_CLOCK, s.clock),
+            ]
+            cmd.dispatch(mut ctx, k_tick, (1u32, 1u32, 1u32), tick_binds, params.clone())?
+            if driver {
+                ba_fluid_gpu.capillary.Grid.drive(s.grid, mut cmd, mut ctx, s.front_is_a, step)?
+            }
+            if contact {
+                let predict_binds: [ba_fluid_gpu.BufBind] = [
+                    ba_fluid_gpu.bind_rw_f(SLOT_STATE_A, front),
+                    ba_fluid_gpu.bind_rw_f(SLOT_STATE_B, back),
+                    ba_fluid_gpu.bind_ro_f(SLOT_FORCING, s.grid.force),
+                    ba_fluid_gpu.bind_rw_u(SLOT_CLOCK, s.clock),
+                ]
+                cmd.dispatch(mut ctx, k_predict, cell_groups, predict_binds, params.clone())?
+                let contact_binds: [ba_fluid_gpu.BufBind] = [
+                    ba_fluid_gpu.bind_rw_f(SLOT_STATE_B, back),
+                    ba_fluid_gpu.bind_rw_f(SLOT_FACES, s.faces),
+                    ba_fluid_gpu.bind_rw_u(SLOT_CLOCK, s.clock),
+                ]
+                cmd.dispatch(mut ctx, k_contact, cell_groups, contact_binds, params.clone())?
+            } else {
+                let faces_binds: [ba_fluid_gpu.BufBind] = [
+                    ba_fluid_gpu.bind_rw_f(SLOT_STATE_A, front),
+                    ba_fluid_gpu.bind_rw_f(SLOT_FACES, s.faces),
+                ]
+                cmd.dispatch(mut ctx, k_faces, cell_groups, faces_binds, params.clone())?
+            }
+            let drain_binds: [ba_fluid_gpu.BufBind] = [
+                ba_fluid_gpu.bind_rw_f(SLOT_STATE_A, front),
+                ba_fluid_gpu.bind_rw_f(SLOT_FACES, s.faces),
+                ba_fluid_gpu.bind_rw_f(SLOT_DRAIN, s.drain_buffer),
+                ba_fluid_gpu.bind_rw_u(SLOT_CLOCK, s.clock),
+            ]
+            cmd.dispatch(mut ctx, k_drain, cell_groups, drain_binds, params.clone())?
+            if contact {
+                let integrate_binds: [ba_fluid_gpu.BufBind] = [
+                    ba_fluid_gpu.bind_rw_f(SLOT_STATE_A, front),
+                    ba_fluid_gpu.bind_rw_f(SLOT_STATE_B, back),
+                    ba_fluid_gpu.bind_rw_f(SLOT_FACES, s.faces),
+                    ba_fluid_gpu.bind_rw_f(SLOT_DRAIN, s.drain_buffer),
+                    ba_fluid_gpu.bind_rw_u(SLOT_CLOCK, s.clock),
+                    ba_fluid_gpu.bind_rw_f(SLOT_ACCUM_SINK, s.accum_sink),
+                ]
+                cmd.dispatch(mut ctx, k_integrate, cell_groups, integrate_binds, params.clone())?
+            } else {
+                let step_binds: [ba_fluid_gpu.BufBind] = [
+                    ba_fluid_gpu.bind_rw_f(SLOT_STATE_A, front),
+                    ba_fluid_gpu.bind_rw_f(SLOT_STATE_B, back),
+                    ba_fluid_gpu.bind_rw_f(SLOT_FACES, s.faces),
+                    ba_fluid_gpu.bind_rw_f(SLOT_DRAIN, s.drain_buffer),
+                    ba_fluid_gpu.bind_rw_u(SLOT_CLOCK, s.clock),
+                    ba_fluid_gpu.bind_rw_f(SLOT_ACCUM_SINK, s.accum_sink),
+                ]
+                cmd.dispatch(mut ctx, k_step, cell_groups, step_binds, params.clone())?
+            }
+            s.front_is_a = !s.front_is_a
+            if driver {
+                ba_fluid_gpu.capillary.Grid.advance(mut s.grid, mut cmd, mut ctx, s.front_is_a, step)?
+            }
+            step += 1u32
+        }
+        cmd.flush(mut ctx)?
+        s.snapshot_dirty = true
+        let clock_out = ctx.read_buf(s.clock)?
+        let current = StepClock {
+            fastest: clock_out[0],
+            remaining: std.f32.from_bits(clock_out[1]),
+            dt: std.f32.from_bits(clock_out[2]),
+            peak_cfl: std.f32.from_bits(clock_out[3]),
+            steps: clock_out[4],
+        }
+        if current.remaining <= frame_dt * 1.0e-7f32 {
+            clock = current
+            break
+        }
+        let rem_f = current.remaining.to_f64()
+        if !std.f32.is_finite(current.remaining)
+            || !std.f32.is_finite(current.dt)
+            || current.dt <= 0.0f32
+            || rem_f >= previous_remaining
+        {
+            fail ba_fluid_gpu.err_gpu("shallow-water adaptive integration made no timestep progress")
+        }
+        previous_remaining = rem_f
+        let next_count = ba_fluid_gpu.clamp_u32(
+            sw_f32_to_u32_sat(std.f32.ceil(current.remaining / current.dt)),
+            1u32,
+            256u32,
+        )
+        count = next_count
+        first = false
+    }
+    if has_cap && !driver {
+        let cmd = ba_fluid_gpu.CmdBatch.new()
+        ba_fluid_gpu.capillary.Grid.advance(mut s.grid, mut cmd, mut ctx, s.front_is_a, substeps - 1u32)?
+        cmd.flush(mut ctx)?
+    }
+    clock
+}
+
+/// Advance the shallow-water surface by `frame_dt`.
+pub fn ShallowWaterSolver.step_frame(
+    mut s: ShallowWaterSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_dt: f32,
+) -> ShallowWaterStats needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let colliders: [ba_fluid_gpu.collider.Collider] = []
+    s.step_with_colliders(mut ctx, frame_dt, colliders)?
+}
+
+pub fn ShallowWaterSolver.rain_forcing(s: ShallowWaterSolver) -> ba_fluid_gpu.GpuBuf {
+    s.grid.force.clone()
+}
+
+pub fn ShallowWaterSolver.rain_bed(s: ShallowWaterSolver) -> ba_fluid_gpu.GpuBuf {
+    s.grid.bed.clone()
+}
+
+pub fn ShallowWaterSolver.rain_wave(
+    s: ShallowWaterSolver,
+) -> ba_fluid_gpu.GpuBuf fails { ba_fluid_gpu.FluidError } {
+    ba_fluid_gpu.capillary.Grid.wave_front(s.grid)?
+}
+
+pub fn ShallowWaterSolver.step_rain(
+    mut s: ShallowWaterSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    dt: f32,
+) -> () needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let none_c: [ba_fluid_gpu.collider.Collider] = []
+    if !sw_is_pinned(s.config) {
+        let _ = s.advance(mut ctx, dt, ba_fluid_gpu.capillary.Forcing.Rain, none_c, .None)?
+        return
+    }
+    // The basin is at hydrostatic rest and overflow drains immediately. Leave
+    // those columns untouched: apply a zero-sum cavity directly to the current
+    // sheet, then use its usual dispersive CFL integrator.
+    ba_fluid_gpu.capillary.Grid.prepare(
+        mut s.grid,
+        mut ctx,
+        s.config.capillary,
+        dt,
+        1u32,
+        ba_fluid_gpu.capillary.Forcing.Rain,
+        none_c,
+        .None,
+    )?
+    let wave = ba_fluid_gpu.capillary.Grid.wave_front(s.grid)?
+    let words = sw_basin_words(s)
+    let kernel = ctx.ensure_kernel("basin", "basin_excite")?
+    let groups = ba_fluid_gpu.dispatch_1d(s.total_cells.to_u64(), WORKGROUP_SIZE)?
+    let cmd = ba_fluid_gpu.CmdBatch.new()
+    let binds: [ba_fluid_gpu.BufBind] = [
+        ba_fluid_gpu.bind_ro_f(0u32, s.grid.force),
+        ba_fluid_gpu.bind_ro_f(1u32, s.state_a),
+        ba_fluid_gpu.bind_rw_f(0u32, wave),
+    ]
+    cmd.dispatch(mut ctx, kernel, groups, binds, move words)?
+    ba_fluid_gpu.capillary.Grid.advance(mut s.grid, mut cmd, mut ctx, true, 0u32)?
+    cmd.flush(mut ctx)?
+}
+
+/// Run one fast-forward GPU warmup step without reading back the full state.
+pub fn ShallowWaterSolver.step_warmup_one(
+    mut s: ShallowWaterSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_dt: f32,
+    colliders: [ba_fluid_gpu.collider.Collider],
+) -> bool needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if s.warmup_remaining == 0u32 {
+        return false
+    }
+    let cs = s.config.cell_size()
+    let dx = cs.0
+    let dy = cs.1
+    // Hold any keyed capillary.driver at its rest pose (frame 0) during warmup
+    // so its shot trajectory stays aligned with the frame clock.
+    let clock = s.advance(mut ctx, frame_dt, ba_fluid_gpu.capillary.Forcing.Scene, colliders, .Some(0u32))?
+    if clock.steps > 0u32 && frame_dt > 0.0f32 && std.f32.is_finite(clock.peak_cfl) {
+        let inferred = clock.peak_cfl * std.f32.min(dx, dy) * clock.steps.to_f32() / frame_dt
+        if std.f32.is_finite(inferred) {
+            s.signal_speed = inferred
+        }
+    }
+    s.warmup_remaining -= 1u32
+    true
+}
+
+pub fn ShallowWaterSolver.step_with_colliders(
+    mut s: ShallowWaterSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_dt: f32,
+    colliders: [ba_fluid_gpu.collider.Collider],
+) -> ShallowWaterStats needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let started = std.perf.now_ns()
+    while s.warmup_remaining > 0u32 {
+        let _ = s.step_warmup_one(mut ctx, frame_dt, colliders)?
+    }
+    let driver_frame: Option<u32> = if s.config.warmup_steps > 0u32 {
+        .Some(std.u32.saturating_add(
+            std.u32.saturating_sub(
+                ba_fluid_gpu.capillary.Grid.frame(s.grid),
+                s.config.warmup_steps,
+            ),
+            1u32,
+        ))
+    } else {
+        .None
+    }
+    let clock = s.advance(mut ctx, frame_dt, ba_fluid_gpu.capillary.Forcing.Scene, colliders, driver_frame)?
+    let state = s.read_front(ctx)?
+    let cs = s.config.cell_size()
+    let dx = cs.0
+    let dy = cs.1
+    let contact = ShallowWaterConfig.staggered(s.config)
+    let area = dx.to_f64() * dy.to_f64()
+    let total_vol = 0.0f64
+    let max_amp = 0.0f32
+    s.signal_speed = 0.0f32
+    let i: u64 = 0u64
+    while i < state.len() {
+        let cell = state[i]
+        let finite = std.f32.is_finite(cell[0])
+            && std.f32.is_finite(cell[1])
+            && std.f32.is_finite(cell[2])
+            && std.f32.is_finite(cell[3])
+        if !finite {
+            fail ba_fluid_gpu.err_gpu("non-finite shallow-water state")
+        }
+        // The wet/dry variant limits all four outflows by donor depth. Rusanov
+        // on a deep lake also needs an advective CFL bound.
+        if cell[0] > 1.0e-7f32 {
+            let u = if contact { 0.0f32 } else { std.f32.hypot(cell[1], cell[2]) / cell[0] }
+            let speed = u + std.f32.sqrt(s.config.gravity * cell[0])
+            s.signal_speed = std.f32.max(s.signal_speed, speed)
+        }
+        total_vol += std.f32.max(cell[0], 0.0f32).to_f64() * area
+        if cell[0] > 1.0e-6f32 {
+            max_amp = std.f32.max(max_amp, std.f32.abs(cell[0] + cell[3]))
+        }
+        i += 1u64
+    }
+    let drained = if s.config.sinks.is_empty() {
+        0.0f64
+    } else {
+        s.read_drained_volume_m3(ctx)?
+    }
+    s.snapshot = move state
+    s.snapshot_dirty = false
+    let elapsed = std.perf.now_ns() - started
+    ShallowWaterStats {
+        total_volume_m3: total_vol,
+        max_wave_amplitude_m: max_amp,
+        step_ms: elapsed.to_f64() / 1000000.0f64,
+        substeps: clock.steps,
+        peak_cfl: clock.peak_cfl,
+        drained_volume_m3: drained,
+    }
+}
+
+pub fn ShallowWaterSolver.read_state(
+    s: ShallowWaterSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let cells = if s.snapshot_dirty {
+        s.read_front(ctx)?
+    } else {
+        s.snapshot.clone()
+    }
+    let z_off = s.config.surface_z.to_f64()
+    let out = Vec.with_capacity<[f32; 4]>(cells.len())
+    let i: u64 = 0u64
+    while i < cells.len() {
+        let cell = cells[i]
+        out.push([
+            cell[0],
+            cell[1],
+            cell[2],
+            (cell[3].to_f64() + z_off).to_f32(),
+        ])
+        i += 1u64
+    }
+    move out
+}
+
+/// Cumulative per-cell discharge magnitude `sum(h * |u| * dt)` in m^2.
+pub fn ShallowWaterSolver.read_flow_accum(
+    s: ShallowWaterSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+) -> Vec<f32> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let words = ctx.read_buf(s.accum_sink)?
+    let aux = sw_words_to_cells(words.view_of(), s.total_cells.to_u64())
+    let out = Vec.with_capacity<f32>(aux.len())
+    let i: u64 = 0u64
+    while i < aux.len() {
+        out.push(std.f32.max(aux[i][1], 0.0f32))
+        i += 1u64
+    }
+    move out
+}
+
+/// Cumulative volume removed by all configured sinks (m^3).
+pub fn ShallowWaterSolver.read_drained_volume_m3(
+    s: ShallowWaterSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+) -> f64 needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let words = ctx.read_buf(s.accum_sink)?
+    let aux = sw_words_to_cells(words.view_of(), s.total_cells.to_u64())
+    let cs = s.config.cell_size()
+    let area = cs.0.to_f64() * cs.1.to_f64()
+    let sum = 0.0f64
+    let i: u64 = 0u64
+    while i < aux.len() {
+        sum += std.f32.max(aux[i][2], 0.0f32).to_f64() * area
+        i += 1u64
+    }
+    sum
+}
+
+/// Independent displacement, vertical velocity, crest foam and bed offset.
+pub fn ShallowWaterSolver.wave_state(
+    s: ShallowWaterSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    ba_fluid_gpu.capillary.Grid.read(s.grid, ctx)?
+}
+
+pub fn ShallowWaterSolver.render_state(
+    s: ShallowWaterSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let fields = s.read_state(ctx)?
+    let waves = s.wave_state(ctx)?
+    let i: u64 = 0u64
+    while i < waves.len() {
+        fields.push(waves[i])
+        i += 1u64
+    }
+    move fields
+}
+
+/// Extract a smooth displaced wave surface mesh with analytical normals and velocities.
+pub fn ShallowWaterSolver.extract_mesh(
+    s: ShallowWaterSolver,
+    ctx: ba_fluid_gpu.GpuContext,
+) -> ba_fluid_gpu.FluidMesh needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let state = s.render_state(ctx)?
+    let surface = ShallowWaterConfig.surface(s.config, state.view_of())
+    let mesh = std.mem.replace(mut surface.mesh, ba_fluid_gpu.FluidMesh {})
+    move mesh
+}
+
+/// Keep the exact same displacement, normals and point attributes when loading
+/// the regular grid on a machine without a GPU.
+pub fn ShallowWaterConfig.surface(w: ShallowWaterConfig, state: [[f32; 4]]) -> ba_fluid_gpu.Surface {
+    ShallowWaterConfig.decode_surface(w, state, ShallowWaterConfig.staggered(w))
+}
+
+pub fn ShallowWaterConfig.decode_surface(
+    w: ShallowWaterConfig,
+    state: [[f32; 4]],
+    staggered: bool,
+) -> ba_fluid_gpu.Surface {
+    if w.capillary is .Some(_) || sw_any_dry(state) {
+        let patch = ba_fluid_gpu.film_surface.FilmSurfaceParams.new(
+            w.resolution,
+            [w.origin_xy[0], w.origin_xy[1], w.surface_z - w.base_depth_m],
+            [1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+            w.size_xy[0],
+            w.size_xy[1],
+        )
+        if w.capillary is .None {
+            let expanded = Vec.with_capacity<[f32; 4]>(state.len() * 2u64)
+            let i: u64 = 0u64
+            while i < state.len() {
+                expanded.push(state[i])
+                i += 1u64
+            }
+            let j: u64 = 0u64
+            while j < state.len() {
+                let bed = if j < w.bed.len() { w.bed[j] } else { 0.0f32 }
+                expanded.push([0.0f32, 0.0f32, 0.0f32, bed])
+                j += 1u64
+            }
+            let surface = ba_fluid_gpu.capillary.surface(
+                patch,
+                expanded.view_of(),
+                1.0e-7f32,
+                1.0f32,
+                .Some((w.base_depth_m, staggered)),
+            )
+            surface.scalars.truncate(2u64)
+            return move surface
+        }
+        return ba_fluid_gpu.capillary.surface(
+            patch,
+            state,
+            1.0e-5f32,
+            1.0f32,
+            .Some((w.base_depth_m, staggered)),
+        )
+    }
+    ShallowWaterConfig.regular_grid(w, state)
+}
+
+/// Before v9 even a partially dry SW01 sample included every quad. Keep
+/// reconstructing those counts rather than bypassing validation.
+pub fn ShallowWaterConfig.regular_grid(w: ShallowWaterConfig, state: [[f32; 4]]) -> ba_fluid_gpu.Surface {
+    let started = std.perf.now_ns()
+    let cs = w.cell_size()
+    let dx = cs.0
+    let dy = cs.1
+    let nx = w.resolution[0].to_u64()
+    let ny = w.resolution[1].to_u64()
+    let count = nx * ny
+    let heights = Vec.with_capacity<f32>(count)
+    let foam = Vec.with_capacity<f32>(count)
+    let positions = Vec.with_capacity<[f32; 3]>(count)
+    let normals = Vec.with_capacity<[f32; 3]>(count)
+    let velocities = Vec.with_capacity<[f32; 3]>(count)
+    let foam_scale = 0.1f32 * std.f32.max(w.base_depth_m, 1.0e-6f32)
+    let y: u64 = 0u64
+    while y < ny {
+        let wy = w.origin_xy[1] + (y.to_f32() + 0.5f32) * dy
+        let x: u64 = 0u64
+        while x < nx {
+            let wx = w.origin_xy[0] + (x.to_f32() + 0.5f32) * dx
+            let s = state[x + y * nx]
+            let z = s[0] + s[3]
+            positions.push([wx, wy, z])
+            // Positive free-surface elevation relative to undisturbed water.
+            // A crest 10% of the local rest depth is full white.
+            let height = z - w.surface_z
+            heights.push(height)
+            foam.push(ba_fluid_gpu.clamp_f32(height / foam_scale, 0.0f32, 1.0f32))
+            let xi = x.to_i64()
+            let yi = y.to_i64()
+            let dz_dx = (sw_eta(state, nx, ny, xi + 1i64, yi) - sw_eta(state, nx, ny, xi - 1i64, yi))
+                / (2.0f32 * dx)
+            let dz_dy = (sw_eta(state, nx, ny, xi, yi + 1i64) - sw_eta(state, nx, ny, xi, yi - 1i64))
+                / (2.0f32 * dy)
+            let inv = 1.0f32 / std.f32.sqrt(dz_dx * dz_dx + dz_dy * dz_dy + 1.0f32)
+            normals.push([-dz_dx * inv, -dz_dy * inv, inv])
+            let inv_h = if s[0] > 1.0e-4f32 { 1.0f32 / s[0] } else { 0.0f32 }
+            velocities.push([s[1] * inv_h, s[2] * inv_h, 0.0f32])
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let indices = Vec.with_capacity<u32>((nx - 1u64) * (ny - 1u64) * 6u64)
+    let y2: u64 = 0u64
+    while y2 + 1u64 < ny {
+        let x2: u64 = 0u64
+        while x2 + 1u64 < nx {
+            let v00 = (x2 + y2 * nx).to_u32()
+            let v10 = (x2 + 1u64 + y2 * nx).to_u32()
+            let v11 = (x2 + 1u64 + (y2 + 1u64) * nx).to_u32()
+            let v01 = (x2 + (y2 + 1u64) * nx).to_u32()
+            indices.push(v00)
+            indices.push(v10)
+            indices.push(v11)
+            indices.push(v00)
+            indices.push(v11)
+            indices.push(v01)
+            x2 += 1u64
+        }
+        y2 += 1u64
+    }
+    let active_cells = ((nx - 1u64) * (ny - 1u64)).to_u32()
+    let elapsed = std.perf.now_ns() - started
+    let mesh = ba_fluid_gpu.FluidMesh {
+        positions: move positions,
+        normals: move normals,
+        velocities: move velocities,
+        indices: move indices,
+        active_cells: active_cells,
+        vertex_overflow: false,
+        triangle_overflow: false,
+        extract_ms: elapsed.to_f64() / 1000000.0f64,
+    }
+    let scalars = Vec.with_capacity<ba_fluid_gpu.PointField>(2u64)
+    scalars.push(ba_fluid_gpu.PointField { name: "height", values: move heights })
+    scalars.push(ba_fluid_gpu.PointField { name: "foam", values: move foam })
+    ba_fluid_gpu.Surface { mesh: move mesh, scalars: move scalars }
+}

@@ -1,0 +1,2736 @@
+namespace ba_fluid_gpu.emitter
+
+// Deterministic, allocation-bounded emitter seeding for liquid particles and gas voxels.
+//
+// Both emitter kinds are pure CPU data. They validate their geometry and parameters strictly
+// (rejecting NaN, Inf, zero/negative extents, and self-intersecting rings), never panic, and never
+// produce non-finite values.
+//
+// Liquid seeding uses a stratified jittered lattice driven by a stateless `splitmix64` hash, so a
+// given `(emitter, frame, seed)` always produces the exact same particle set regardless of thread
+// count or call order. Gas emitters are packed into the 64-byte `GpuGasEmitter` consumed by
+// `gas_advect.wgsl` (shape codes `0 = Sphere, 1 = Box, 2 = Cylinder, 3 = Jet`).
+//
+// CPU source preflight (`overlap_sources`, `overlap_obstacle`) operates in world space, including
+// the actual jet length, the +Y emitter cylinder and the collider's pose.
+
+/// Smallest accepted geometric extent (radius, height, half extent) in meters.
+priv const MIN_EXTENT_M: f32 = 1.0e-4f32
+/// Largest accepted geometric extent in meters.
+priv const MAX_EXTENT_M: f32 = 1.0e4f32
+/// Largest accepted absolute world coordinate in meters.
+priv const MAX_COORD_M: f32 = 1.0e6f32
+/// Largest accepted emitter speed tunable in m/s.
+priv const MAX_SPEED_MPS: f32 = 1.0e4f32
+/// Active bit written into `GpuParticle::c2_flags.w` (bitcast `u32`, bit 0 = active).
+priv const PARTICLE_FLAG_ACTIVE: u32 = 1u32
+/// Liquid jet seeding stub length measured in nozzle radii.
+priv const JET_STUB_RADII: f32 = 2.0f32
+/// Gas jet plume extent measured in nozzle radii (encoded into `extents_rate.xyz`).
+priv const GAS_JET_PLUME_RADII: f32 = 4.0f32
+/// `gas_advect.wgsl` clamps stored temperature to this value (Kelvin).
+priv const MAX_TEMPERATURE_K: f32 = 8000.0f32
+/// Degenerate triangle area threshold in m^2.
+priv const MIN_TRIANGLE_AREA_M2: f64 = 1.0e-12f64
+/// Eddy lattice noise gain constant.
+priv const EDDY_GAIN: f32 = 1.84f32
+/// pi as f64 matching `std::f64::consts::PI`.
+priv const PI_F64: f64 = 3.141592653589793f64
+/// f64 machine epsilon.
+priv const F64_EPSILON: f64 = 2.220446049250313e-16f64
+/// Smallest positive normal f32.
+priv const F32_MIN_POSITIVE: f32 = 1.17549435e-38f32
+/// Largest finite f32.
+priv const F32_MAX: f32 = 3.40282347e+38f32
+/// `u64::MAX` as f64 (2^64), matching Rust's `usize::MAX as f64` on 64-bit hosts.
+priv const U64_MAX_AS_F64: f64 = 18446744073709551616.0f64
+/// TAU as f32.
+priv const TAU: f32 = 6.283185307179586f32
+/// PI as f32.
+priv const PI: f32 = 3.141592653589793f32
+
+/// Independent hash channels used for the stratified jitter of each parametric axis.
+priv const JITTER_CHANNEL_A: u64 = 0x9E3779B97F4A7C15u64
+priv const JITTER_CHANNEL_B: u64 = 0xD1B54A32D192ED03u64
+priv const JITTER_CHANNEL_C: u64 = 0xC2B2AE3D27D4EB4Fu64
+priv const JITTER_CHANNEL_D: u64 = 0x165667B19E3779F9u64
+
+// ---------------------------------------------------------------------------------------------
+// Liquid emitters
+// ---------------------------------------------------------------------------------------------
+
+priv fn sm64(state_in: u64) -> u64 {
+    let s = state_in
+    ba_fluid_gpu.splitmix64_next(mut s)
+}
+
+/// Analytic volume or surface from which liquid particles are seeded.
+@derive(Eq)
+pub enum LiquidEmitterShape {
+    /// Solid ball.
+    Sphere {
+        /// World-space center (m).
+        center: [f32; 3]
+        /// Ball radius (m), `> 0`.
+        radius: f32
+    }
+    /// Axis-aligned box.
+    Box {
+        /// World-space minimum corner (m).
+        min: [f32; 3]
+        /// World-space maximum corner (m), strictly greater than `min` on every axis.
+        max: [f32; 3]
+    }
+    /// Solid cylinder with its axis along world +Y, centered on `center`.
+    Cylinder {
+        /// World-space centroid (m).
+        center: [f32; 3]
+        /// Cross-section radius (m), `> 0`.
+        radius: f32
+        /// Total height along +Y (m), `> 0`.
+        height: f32
+    }
+    /// Nozzle stub: a cylinder of length `2 * radius` starting at `origin` along `direction`.
+    Jet {
+        /// Nozzle mouth center (m).
+        origin: [f32; 3]
+        /// Non-zero ejection axis; normalized internally.
+        direction: [f32; 3]
+        /// Nozzle radius (m), `> 0`.
+        radius: f32
+    }
+    /// Solid torus lying in the plane perpendicular to the domain's up axis (`-gravity`).
+    CrownRing {
+        /// Ring center (m).
+        center: [f32; 3]
+        /// Distance from the ring center to the tube centerline (m), `> 0`.
+        major_radius: f32
+        /// Tube radius (m), in `(0, major_radius]`.
+        tube_radius: f32
+        /// Outward radial speed (m/s).
+        outward_speed: f32
+        /// Upward speed along `-gravity` (m/s).
+        upward_speed: f32
+    }
+    /// Thin splat disc lying in a wall plane, ejecting away from the wall.
+    WallSplat {
+        /// Center of the impact footprint on the wall (m).
+        origin: [f32; 3]
+        /// Outward wall normal (non-zero); normalized internally.
+        target_normal: [f32; 3]
+        /// Splat footprint radius (m), `> 0`.
+        radius: f32
+        /// Ejection speed away from the wall (m/s), `>= 0`.
+        speed: f32
+        /// Half-angle of the ejection cone around the wall normal (rad), in `[0, PI/2]`.
+        spread_angle_rad: f32
+    }
+    /// Triangle soup; particles are area-weighted across the triangles.
+    MeshSurface {
+        /// World-space vertices (m); at least 3, all finite.
+        vertices: Vec<[f32; 3]>
+        /// Triangle indices; every index must be `< vertices.len()`.
+        triangles: Vec<[u32; 3]>
+    }
+}
+
+/// Validate extents, finiteness, and mesh topology.
+pub fn LiquidEmitterShape.validate(s: LiquidEmitterShape) fails { ba_fluid_gpu.FluidError } {
+    match s {
+        .Sphere { center, radius } => {
+            check_coord("sphere.center", center)?
+            check_range("sphere.radius", radius, MIN_EXTENT_M, MAX_EXTENT_M)?
+        }
+        .Box { min, max } => {
+            check_coord("box.min", min)?
+            check_coord("box.max", max)?
+            for axis in 0u64..3u64 {
+                let extent = max[axis] - min[axis]
+                if !std.f32.is_finite(extent) || extent < MIN_EXTENT_M {
+                    fail ba_fluid_gpu.err_config("box extent along axis ${axis} = ${extent} m must be >= ${MIN_EXTENT_M} m (min = ${min[axis]}, max = ${max[axis]})")
+                }
+                if extent > MAX_EXTENT_M {
+                    fail ba_fluid_gpu.err_config("box extent along axis ${axis} = ${extent} m must be <= ${MAX_EXTENT_M} m")
+                }
+            }
+        }
+        .Cylinder { center, radius, height } => {
+            check_coord("cylinder.center", center)?
+            check_range("cylinder.radius", radius, MIN_EXTENT_M, MAX_EXTENT_M)?
+            check_range("cylinder.height", height, MIN_EXTENT_M, MAX_EXTENT_M)?
+        }
+        .Jet { origin, direction, radius } => {
+            check_coord("jet.origin", origin)?
+            check_direction("jet.direction", direction)?
+            check_range("jet.radius", radius, MIN_EXTENT_M, MAX_EXTENT_M)?
+        }
+        .CrownRing { center, major_radius, tube_radius, outward_speed, upward_speed } => {
+            check_coord("crown_ring.center", center)?
+            check_range("crown_ring.major_radius", major_radius, MIN_EXTENT_M, MAX_EXTENT_M)?
+            check_range("crown_ring.tube_radius", tube_radius, MIN_EXTENT_M, major_radius)?
+            check_range("crown_ring.outward_speed", outward_speed, -MAX_SPEED_MPS, MAX_SPEED_MPS)?
+            check_range("crown_ring.upward_speed", upward_speed, -MAX_SPEED_MPS, MAX_SPEED_MPS)?
+        }
+        .WallSplat { origin, target_normal, radius, speed, spread_angle_rad } => {
+            check_coord("wall_splat.origin", origin)?
+            check_direction("wall_splat.target_normal", target_normal)?
+            check_range("wall_splat.radius", radius, MIN_EXTENT_M, MAX_EXTENT_M)?
+            check_range("wall_splat.speed", speed, 0.0f32, MAX_SPEED_MPS)?
+            check_range("wall_splat.spread_angle_rad", spread_angle_rad, 0.0f32, PI / 2.0f32)?
+        }
+        .MeshSurface { vertices, triangles } => {
+            if vertices.len() < 3u64 {
+                fail ba_fluid_gpu.err_geom("mesh emitter needs at least 3 vertices (got ${vertices.len()})")
+            }
+            if triangles.is_empty() {
+                fail ba_fluid_gpu.err_geom("mesh emitter needs at least one triangle")
+            }
+            let vi = 0u64
+            while vi < vertices.len() {
+                let vertex = vertices[vi]
+                for axis in 0u64..3u64 {
+                    let value = vertex[axis]
+                    if !std.f32.is_finite(value) || std.f32.abs(value) > MAX_COORD_M {
+                        fail ba_fluid_gpu.err_geom("mesh vertex ${vi} axis ${axis} = ${value} is not a finite world coordinate")
+                    }
+                }
+                vi += 1u64
+            }
+            let usable = 0u64
+            let ti = 0u64
+            while ti < triangles.len() {
+                let triangle = triangles[ti]
+                for corner in 0u64..3u64 {
+                    let index = triangle[corner].to_u64()
+                    if index >= vertices.len() {
+                        fail ba_fluid_gpu.err_geom("mesh triangle ${ti} references vertex ${index} but only ${vertices.len()} vertices exist")
+                    }
+                }
+                let area_opt = triangle_area(vertices.view_of(), triangle)
+                if area_opt is .Some(area) && area > MIN_TRIANGLE_AREA_M2 {
+                    usable += 1u64
+                }
+                ti += 1u64
+            }
+            if usable == 0u64 {
+                fail ba_fluid_gpu.err_geom("mesh emitter has no non-degenerate triangle (all areas are zero)")
+            }
+        }
+    }
+}
+
+/// Number of particles requested by this shape at `dx` meters per cell.
+priv fn LiquidEmitterShape.desired_count(s: LiquidEmitterShape, dx: f64, particles_per_cell: f64, mesh_area: f64) -> f64 {
+    let cell_volume = dx * dx * dx
+    let cell_area = dx * dx
+    let count = match s {
+        .Sphere { radius, .. } => {
+            let r = radius.to_f64()
+            4.0f64 / 3.0f64 * PI_F64 * r * r * r / cell_volume * particles_per_cell
+        }
+        .Box { min, max } => {
+            let ex = (max[0] - min[0]).to_f64()
+            let ey = (max[1] - min[1]).to_f64()
+            let ez = (max[2] - min[2]).to_f64()
+            ex * ey * ez / cell_volume * particles_per_cell
+        }
+        .Cylinder { radius, height, .. } => {
+            let r = radius.to_f64()
+            PI_F64 * r * r * height.to_f64() / cell_volume * particles_per_cell
+        }
+        .Jet { radius, .. } => {
+            let r = radius.to_f64()
+            2.0f64 * PI_F64 * r * r * r / cell_volume * particles_per_cell
+        }
+        .CrownRing { major_radius, tube_radius, .. } => {
+            let major = major_radius.to_f64()
+            let tube = tube_radius.to_f64()
+            2.0f64 * PI_F64 * PI_F64 * major * tube * tube / cell_volume * particles_per_cell
+        }
+        .WallSplat { radius, .. } => {
+            let r = radius.to_f64()
+            PI_F64 * r * r / cell_area * particles_per_cell
+        }
+        .MeshSurface { .. } => mesh_area / cell_area * particles_per_cell
+    }
+    if std.f64.is_finite(count) {
+        std.f64.max(count, 0.0f64)
+    } else {
+        0.0f64
+    }
+}
+
+/// One state of a keyed `Jet` nozzle. A channel a key leaves out is
+/// interpolated between the keys that carry it, and stays at the emitter's
+/// own value when none does. Frames count as collider keys do: integer `f`
+/// is the end of the step that produces frame `f`.
+@derive(Eq)
+pub struct EmitterKeyframe {
+    pub frame: i32 = 0i32
+    /// Nozzle mouth center (m).
+    pub origin: Option<[f32; 3]> = .None
+    /// Ejection axis; normalized after interpolation.
+    pub direction: Option<[f32; 3]> = .None
+    /// Nozzle radius (m).
+    pub radius: Option<f32> = .None
+    /// Speed along the interpolated direction (m/s). An emitter keys either
+    /// this or `initial_velocity`, not both.
+    pub speed: Option<f32> = .None
+    pub initial_velocity: Option<[f32; 3]> = .None
+    /// Half-angle of the cone the jet opens into (rad): the rim leaves at
+    /// this angle to the axis, the centre along it.
+    pub spread: Option<f32> = .None
+    /// Turbulence the jet carries out of the nozzle: rms lateral velocity
+    /// as a share of its speed.
+    pub turbulence: Option<f32> = .None
+    /// Size of the largest eddies (m); the nozzle radius when not keyed.
+    pub turbulence_scale: Option<f32> = .None
+}
+
+/// A jet nozzle at one instant.
+@derive(Copy, Eq, Show)
+priv struct Nozzle {
+    origin: [f32; 3]
+    axis: [f32; 3]
+    radius: f32
+    velocity: [f32; 3]
+    spread: f32
+    turbulence: f32
+    eddy: f32
+}
+
+priv fn mix_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn Nozzle.lerp(n: Nozzle, other: Nozzle, t: f32) -> Nozzle {
+    let axis_raw = [mix_f32(n.axis[0], other.axis[0], t), mix_f32(n.axis[1], other.axis[1], t), mix_f32(n.axis[2], other.axis[2], t)]
+    Nozzle {
+        origin: [mix_f32(n.origin[0], other.origin[0], t), mix_f32(n.origin[1], other.origin[1], t), mix_f32(n.origin[2], other.origin[2], t)]
+        axis: normalize_or(axis_raw, n.axis)
+        radius: mix_f32(n.radius, other.radius, t)
+        velocity: [mix_f32(n.velocity[0], other.velocity[0], t), mix_f32(n.velocity[1], other.velocity[1], t), mix_f32(n.velocity[2], other.velocity[2], t)]
+        spread: mix_f32(n.spread, other.spread, t)
+        turbulence: mix_f32(n.turbulence, other.turbulence, t)
+        eddy: mix_f32(n.eddy, other.eddy, t)
+    }
+}
+
+/// Position on the mouth and cone/eddy contribution to the exit
+/// velocity. `run` locates the frozen turbulence in the column.
+priv fn Nozzle.launch(n: Nozzle, disk: [f32; 2], speed: f32, run: f32, salt: u64) -> ([f32; 3], [f32; 3]) {
+    let (u, v) = orthonormal_basis(n.axis)
+    let a = disk[0]
+    let b = disk[1]
+    let point = [
+        n.origin[0] + n.radius * (a * u[0] + b * v[0]),
+        n.origin[1] + n.radius * (a * u[1] + b * v[1]),
+        n.origin[2] + n.radius * (a * u[2] + b * v[2]),
+    ]
+    // The rim leaves at the spread angle. Turbulence is a field
+    // frozen into the column: lateral coordinates in the nozzle
+    // and the length that has left it so far.
+    let tan_spread = std.f32.tan(n.spread)
+    let lateral = [a * tan_spread, b * tan_spread, 0.0f32]
+    if n.turbulence > 0.0f32 {
+        let q = [(a * n.radius) / n.eddy, (b * n.radius) / n.eddy, (-run) / n.eddy]
+        let e = eddies(q, salt)
+        lateral[0] = lateral[0] + n.turbulence * e[0]
+        lateral[1] = lateral[1] + n.turbulence * e[1]
+        lateral[2] = 0.5f32 * n.turbulence * e[2]
+    }
+    let extra = [
+        speed * (lateral[0] * u[0] + lateral[1] * v[0] + lateral[2] * n.axis[0]),
+        speed * (lateral[0] * u[1] + lateral[1] * v[1] + lateral[2] * n.axis[1]),
+        speed * (lateral[0] * u[2] + lateral[1] * v[2] + lateral[2] * n.axis[2]),
+    ]
+    (point, extra)
+}
+
+/// Smooth vector noise on a unit lattice, each component in -1..1.
+priv fn lattice_noise(p: [f32; 3], salt: u64) -> [f32; 3] {
+    let cell = [std.f32.floor(p[0]), std.f32.floor(p[1]), std.f32.floor(p[2])]
+    let t = [0.0f32, 0.0f32, 0.0f32]
+    for k in 0u64..3u64 {
+        let f = p[k] - cell[k]
+        t[k] = f * f * (3.0f32 - 2.0f32 * f)
+    }
+    let out = [0.0f32, 0.0f32, 0.0f32]
+    for corner in 0u64..8u64 {
+        let weight = 1.0f32
+        let key = salt
+        for k in 0u64..3u64 {
+            let bit = (corner >> k) & 1u64
+            if bit == 1u64 {
+                weight *= t[k]
+            } else {
+                weight *= 1.0f32 - t[k]
+            }
+            let site_i = cell[k].to_i64() + bit.to_i64()
+            let site = std.i64.cast_unsigned(site_i)
+            key = sm64(key ^ std.u64.wrapping_mul(site, 0x9E3779B97F4A7C15u64))
+        }
+        for c in 0u64..3u64 {
+            let bits = sm64(std.u64.wrapping_add(key, c))
+            out[c] += weight * (2.0f32 * unit_from_bits(bits) - 1.0f32)
+        }
+    }
+    out
+}
+
+/// Two octaves of `lattice_noise`, scaled so that the first two
+/// components together have a root mean square of one.
+priv fn eddies(p: [f32; 3], salt: u64) -> [f32; 3] {
+    let coarse = lattice_noise(p, salt)
+    let fine = lattice_noise([2.0f32 * p[0] + 17.3f32, 2.0f32 * p[1] + 17.3f32, 2.0f32 * p[2] + 17.3f32], salt ^ 0x5bd1e995u64)
+    [
+        EDDY_GAIN * (coarse[0] + 0.5f32 * fine[0]),
+        EDDY_GAIN * (coarse[1] + 0.5f32 * fine[1]),
+        EDDY_GAIN * (coarse[2] + 0.5f32 * fine[2]),
+    ]
+}
+
+/// A liquid (APIC/MLS-MPM) particle source.
+@derive(Eq)
+pub struct LiquidEmitter {
+    /// Keys of a moving `Jet`: origin, direction, radius and speed over
+    /// time.
+    pub keyframes: Vec<EmitterKeyframe> = []
+    /// Optional per-emitter recipe. A bare preset name is also accepted.
+    pub phase: Option<ba_fluid_gpu.phase.PhaseConfig> = .None
+    /// Stable, non-empty identifier used in logs, presets, and serialized sessions.
+    pub id: str = ""
+    /// Sampling volume or surface.
+    pub shape: LiquidEmitterShape = .Sphere { center: [0.0f32, 0.0f32, 0.0f32], radius: 1.0f32 }
+    /// Base velocity added to every seeded particle (m/s).
+    pub initial_velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// `true` emits on every frame in the window; `false` emits a single burst on `start_frame`.
+    pub continuous: bool = true
+    /// Seeded particles per voxel of volume (or per voxel of surface for mesh/splat shapes).
+    pub particles_per_cell: u32 = 4u32
+    /// First frame (inclusive) that emits.
+    pub start_frame: u32 = 0u32
+    /// Last frame (inclusive) that emits; `None` means unbounded.
+    pub end_frame: Option<u32> = .None
+    /// Fraction of each stratum that is randomly jittered: `0` = regular lattice, `1` = full stratum.
+    pub jitter: f32 = 1.0f32
+    /// Master switch; a disabled emitter never seeds particles.
+    pub enabled: bool = true
+}
+
+/// Validate the identifier, shape, velocity, jitter, particle budget, and frame window.
+pub fn LiquidEmitter.validate(e: LiquidEmitter) fails { ba_fluid_gpu.FluidError } {
+    check_emitter_id("liquid emitter", e.id)?
+    e.shape.validate()?
+    check_coord("initial_velocity", e.initial_velocity)?
+    let speed = vec_norm(e.initial_velocity)
+    if speed > MAX_SPEED_MPS {
+        fail ba_fluid_gpu.err_config("initial_velocity magnitude ${speed} m/s exceeds ${MAX_SPEED_MPS} m/s")
+    }
+    if e.particles_per_cell == 0u32 {
+        fail ba_fluid_gpu.err_config("particles_per_cell must be >= 1")
+    }
+    check_range("jitter", e.jitter, 0.0f32, 1.0f32)?
+    validate_keys(e)?
+    if e.end_frame is .Some(end) {
+        if end < e.start_frame {
+            fail ba_fluid_gpu.err_config("end_frame = ${end} must be >= start_frame = ${e.start_frame}")
+        }
+    }
+}
+
+priv fn validate_keys(e: LiquidEmitter) fails { ba_fluid_gpu.FluidError } {
+    if e.keyframes.is_empty() {
+        return
+    }
+    let is_jet = match e.shape {
+        .Jet { .. } => true
+        _ => false
+    }
+    if !is_jet {
+        fail ba_fluid_gpu.err_config("${e.id}: keyframes move a jet nozzle; use shape Jet")
+    }
+    let has_speed = false
+    let has_velocity = false
+    let i = 0u64
+    while i < e.keyframes.len() {
+        let k = e.keyframes[i]
+        if i > 0u64 {
+            let prev = e.keyframes[i - 1u64]
+            if k.frame <= prev.frame {
+                fail ba_fluid_gpu.err_config("${e.id}: keyframes must be strictly increasing (frame ${k.frame})")
+            }
+        }
+        if k.origin is .Some(origin) {
+            check_coord("keyframe.origin", origin)?
+        }
+        if k.direction is .Some(direction) {
+            check_direction("keyframe.direction", direction)?
+        }
+        if k.radius is .Some(radius) {
+            check_range("keyframe.radius", radius, MIN_EXTENT_M, MAX_EXTENT_M)?
+        }
+        if k.speed is .Some(s) {
+            check_range("keyframe.speed", s, 0.0f32, MAX_SPEED_MPS)?
+        }
+        if k.initial_velocity is .Some(v) {
+            check_coord("keyframe.initial_velocity", v)?
+            check_range("keyframe.initial_velocity", vec_norm(v), 0.0f32, MAX_SPEED_MPS)?
+        }
+        if k.spread is .Some(spread) {
+            check_range("keyframe.spread", spread, 0.0f32, 1.2f32)?
+        }
+        if k.turbulence is .Some(turbulence) {
+            check_range("keyframe.turbulence", turbulence, 0.0f32, 1.0f32)?
+        }
+        if k.turbulence_scale is .Some(scale) {
+            check_range("keyframe.turbulence_scale", scale, MIN_EXTENT_M, MAX_EXTENT_M)?
+        }
+        if k.speed is .Some(_) { has_speed = true }
+        if k.initial_velocity is .Some(_) { has_velocity = true }
+        i += 1u64
+    }
+    if has_speed && has_velocity {
+        fail ba_fluid_gpu.err_config("${e.id}: key either speed (along the keyed direction) or initial_velocity, not both")
+    }
+}
+
+/// Pick a 3-vector channel from a keyframe: 0 origin, 1 direction, 2 initial_velocity.
+priv fn pick_keyframe_v3(k: EmitterKeyframe, channel: u32) -> Option<[f32; 3]> {
+    if channel == 0u32 {
+        return k.origin
+    }
+    if channel == 1u32 {
+        return k.direction
+    }
+    if channel == 2u32 {
+        return k.initial_velocity
+    }
+    .None
+}
+
+/// Pick a scalar channel from a keyframe: 3 radius, 4 speed, 5 spread, 6 turbulence, 7 turbulence_scale.
+priv fn pick_keyframe_f32(k: EmitterKeyframe, channel: u32) -> Option<f32> {
+    if channel == 3u32 {
+        return k.radius
+    }
+    if channel == 4u32 {
+        return k.speed
+    }
+    if channel == 5u32 {
+        return k.spread
+    }
+    if channel == 6u32 {
+        return k.turbulence
+    }
+    if channel == 7u32 {
+        return k.turbulence_scale
+    }
+    .None
+}
+
+/// One keyed 3-vector channel at source time `t`: linear between the keys that
+/// carry it, held before the first and after the last.
+priv fn channel_v3(e: LiquidEmitter, t: f64, channel: u32) -> Option<[f32; 3]> {
+    let have_before = false
+    let before_frame = 0.0f64
+    let before_val = [0.0f32, 0.0f32, 0.0f32]
+    for k in e.keyframes {
+        let picked = pick_keyframe_v3(k, channel)
+        if picked is .Some(value) {
+            let frame = k.frame.to_f64()
+            if frame >= t {
+                if have_before {
+                    let u = ((t - before_frame) / (frame - before_frame)).to_f32()
+                    return .Some([
+                        before_val[0] + (value[0] - before_val[0]) * u,
+                        before_val[1] + (value[1] - before_val[1]) * u,
+                        before_val[2] + (value[2] - before_val[2]) * u,
+                    ])
+                }
+                return .Some(value)
+            }
+            have_before = true
+            before_frame = frame
+            before_val = value
+        }
+    }
+    if have_before { .Some(before_val) } else { .None }
+}
+
+/// One keyed scalar channel at source time `t`: linear between the keys that
+/// carry it, held before the first and after the last.
+priv fn channel_f32(e: LiquidEmitter, t: f64, channel: u32) -> Option<f32> {
+    let have_before = false
+    let before_frame = 0.0f64
+    let before_val = 0.0f32
+    for k in e.keyframes {
+        let picked = pick_keyframe_f32(k, channel)
+        if picked is .Some(value) {
+            let frame = k.frame.to_f64()
+            if frame >= t {
+                if have_before {
+                    let u = ((t - before_frame) / (frame - before_frame)).to_f32()
+                    return .Some(before_val + (value - before_val) * u)
+                }
+                return .Some(value)
+            }
+            have_before = true
+            before_frame = frame
+            before_val = value
+        }
+    }
+    if have_before { .Some(before_val) } else { .None }
+}
+
+/// The nozzle of a jet at source time `t` (frames).
+priv fn nozzle(e: LiquidEmitter, t: f64) -> Option<Nozzle> {
+    match e.shape {
+        .Jet { origin, direction, radius } => {
+            let dir_raw = channel_v3(e, t, 1u32) ?? direction
+            let axis = normalize_or(dir_raw, [0.0f32, 0.0f32, 1.0f32])
+            let rr = channel_f32(e, t, 3u32) ?? radius
+            let spread = channel_f32(e, t, 5u32) ?? 0.0f32
+            let turbulence = channel_f32(e, t, 6u32) ?? 0.0f32
+            let eddy = channel_f32(e, t, 7u32) ?? rr
+            let velocity = match channel_f32(e, t, 4u32) {
+                .Some(sp) => [axis[0] * sp, axis[1] * sp, axis[2] * sp]
+                .None => channel_v3(e, t, 2u32) ?? e.initial_velocity
+            }
+            .Some(Nozzle {
+                origin: channel_v3(e, t, 0u32) ?? origin
+                axis
+                radius: rr
+                velocity
+                spread
+                turbulence
+                eddy
+            })
+        }
+        _ => .None
+    }
+}
+
+/// This emitter as it stands at source time `t`, without its keys.
+pub fn LiquidEmitter.at(e: LiquidEmitter, t: f64) -> LiquidEmitter {
+    let still = e.clone()
+    if !e.keyframes.is_empty() {
+        let n_opt = nozzle(e, t)
+        if n_opt is .Some(n) {
+            still.shape = .Jet { origin: n.origin, direction: n.axis, radius: n.radius }
+            still.initial_velocity = n.velocity
+            still.keyframes.clear()
+        }
+    }
+    still
+}
+
+/// Whether this emitter seeds particles on `frame` (before domain clipping).
+pub fn LiquidEmitter.is_active(e: LiquidEmitter, frame: u32) -> bool {
+    e.enabled && frame_in_window(e.start_frame, e.end_frame, frame) && (e.continuous || frame == e.start_frame)
+}
+
+/// Seeded after the step of its frame when the domain asks for a lip inlet.
+pub fn LiquidEmitter.at_lip(e: LiquidEmitter, domain: ba_fluid_gpu.config.DomainConfig) -> bool {
+    let is_jet = match e.shape {
+        .Jet { .. } => true
+        _ => false
+    }
+    domain.liquid.lip_inlet && e.continuous && is_jet
+}
+
+/// Seed particles for `frame` into `domain`, returning at most `max_to_emit` particles.
+///
+/// Sampling is a stratified jittered lattice over the shape's natural parametrization:
+/// volumetric shapes sample `volume / dx^3 * particles_per_cell` cells, while
+/// `WallSplat` and `MeshSurface` sample `area / dx^2 * particles_per_cell` surface
+/// cells. Positions farther than half a voxel outside the domain AABB are discarded;
+/// positions inside are snapped into the AABB. Velocities are clamped to
+/// `domain.max_speed`.
+pub fn LiquidEmitter.emit_particles(
+    e: LiquidEmitter,
+    domain: ba_fluid_gpu.config.DomainConfig,
+    frame: u32,
+    seed: u64,
+    max_to_emit: u64,
+) -> Vec<ba_fluid_gpu.GpuParticle> fails { ba_fluid_gpu.FluidError } {
+    e.emit_substep(domain, frame, seed, max_to_emit, 0u32, 1u32)?
+}
+
+/// Emit the part of a V6 lip inlet born during zero-based CFL interval
+/// `substep`, positioned at its end. Use the same seed and *frame*
+/// budget for every interval. Splitting the frame changes neither the
+/// birth events nor their positions on the mouth. Other sources only
+/// support the whole frame (`0, 1`).
+pub fn LiquidEmitter.emit_substep(
+    e: LiquidEmitter,
+    domain: ba_fluid_gpu.config.DomainConfig,
+    frame: u32,
+    seed: u64,
+    max_to_emit: u64,
+    substep: u32,
+    substeps: u32,
+) -> Vec<ba_fluid_gpu.GpuParticle> fails { ba_fluid_gpu.FluidError } {
+    e.validate()?
+    let stream = domain.liquid.v6 && e.at_lip(domain)
+    if substep >= substeps || (substeps > 1u32 && !stream) {
+        fail ba_fluid_gpu.err_config("expected a valid substep interval of a V6 lip inlet")
+    }
+    let geometry = DomainGeometry.new(domain, e.particles_per_cell)?
+    if max_to_emit == 0u64 || !e.is_active(frame) {
+        return []
+    }
+
+    // Treat the prescribed velocity as nozzle-relative. Integrating
+    // successive cumulative budgets rather than independently rounding
+    // counts carries fractional marker debt across ticks. Rejection
+    // does not turn into an unphysical catch-up burst.
+    // The plug of this tick ends at the nozzle of source time frame + 1.
+    let now = frame.to_f64() + 1.0f64
+    if e.continuous && (domain.liquid.metered_inlet || domain.liquid.lip_inlet) {
+        let mid_opt = nozzle(e, now - 0.5f64)
+        if mid_opt is .Some(mid) {
+            return emit_metered(e, domain, geometry, frame, seed, max_to_emit, substep, substeps, stream, now, mid)
+        }
+    }
+    if !e.keyframes.is_empty() {
+        let still = e.at(now)
+        return still.emit_particles(domain, frame, seed, max_to_emit)?
+    }
+    let mesh = MeshCdf.empty()
+    let solids = Vec.with_capacity<MeshSolid>(1u64)
+    match e.shape {
+        .MeshSurface { vertices, triangles } => {
+            mesh = MeshCdf.new(vertices.view_of(), triangles.view_of())
+            let solid_opt = MeshSolid.new(vertices.view_of(), triangles.view_of())
+            if solid_opt is .Some(solid_val) {
+                solids.push(solid_val)
+            }
+        }
+        _ => {}
+    }
+    let desired = if !solids.is_empty() {
+        let dx64 = geometry.dx.to_f64()
+        solids[0].volume / (dx64 * dx64 * dx64) * e.particles_per_cell.to_f64()
+    } else {
+        e.shape.desired_count(geometry.dx.to_f64(), e.particles_per_cell.to_f64(), mesh.total_area)
+    }
+    let target = ba_fluid_gpu.min_u64(ba_fluid_gpu.min_u64(clamp_count(desired), max_to_emit), geometry.capacity)
+    if target == 0u64 {
+        return []
+    }
+
+    let ctx = SeedCtx {
+        seed
+        jitter: e.jitter
+        mass: geometry.mass_for(e.particles_per_cell)
+    }
+    let out = Vec.with_capacity<ba_fluid_gpu.GpuParticle>(target)
+    match e.shape {
+        .Sphere { center, radius } => {
+            let counts = strata3(target)
+            let n_radial = counts[0]
+            let n_polar = counts[1]
+            let n_azimuth = counts[2]
+            for radial in 0u64..n_radial {
+                for polar in 0u64..n_polar {
+                    for azimuth in 0u64..n_azimuth {
+                        let index = (radial * n_polar + polar) * n_azimuth + azimuth
+                        let radius_fraction = std.f32.cbrt(ctx.frac(radial, n_radial, index, 0u64))
+                        let cos_theta = 1.0f32 - 2.0f32 * ctx.frac(polar, n_polar, index, 1u64)
+                        let phi = TAU * ctx.frac(azimuth, n_azimuth, index, 2u64)
+                        let sin_theta = std.f32.sqrt(std.f32.max(1.0f32 - cos_theta * cos_theta, 0.0f32))
+                        let r = radius * radius_fraction
+                        let pos = [
+                            center[0] + r * sin_theta * std.f32.cos(phi),
+                            center[1] + r * sin_theta * std.f32.sin(phi),
+                            center[2] + r * cos_theta,
+                        ]
+                        push_particle(mut out, geometry, ctx.mass, pos, e.initial_velocity)
+                    }
+                }
+            }
+        }
+        .Box { min, max } => {
+            let extents = [max[0] - min[0], max[1] - min[1], max[2] - min[2]]
+            let counts = strata3(target)
+            let n_x = counts[0]
+            let n_y = counts[1]
+            let n_z = counts[2]
+            if domain.liquid.uses_narrow_band() {
+                box_strata(mut out, geometry, ctx, min, extents, n_x * n_y * n_z, e.initial_velocity)
+                return out
+            }
+            for x in 0u64..n_x {
+                for y in 0u64..n_y {
+                    for z in 0u64..n_z {
+                        let index = (x * n_y + y) * n_z + z
+                        let u = ctx.frac(x, n_x, index, 0u64)
+                        let v = ctx.frac(y, n_y, index, 1u64)
+                        let w = ctx.frac(z, n_z, index, 2u64)
+                        let pos = [
+                            min[0] + extents[0] * u,
+                            min[1] + extents[1] * v,
+                            min[2] + extents[2] * w,
+                        ]
+                        push_particle(mut out, geometry, ctx.mass, pos, e.initial_velocity)
+                    }
+                }
+            }
+        }
+        .Cylinder { center, radius, height } => {
+            let counts = strata3(target)
+            let n_radial = counts[0]
+            let n_azimuth = counts[1]
+            let n_axial = counts[2]
+            for radial in 0u64..n_radial {
+                for azimuth in 0u64..n_azimuth {
+                    for axial in 0u64..n_axial {
+                        let index = (radial * n_azimuth + azimuth) * n_axial + axial
+                        let r = radius * std.f32.sqrt(ctx.frac(radial, n_radial, index, 0u64))
+                        let phi = TAU * ctx.frac(azimuth, n_azimuth, index, 1u64)
+                        let y = center[1] + (ctx.frac(axial, n_axial, index, 2u64) - 0.5f32) * height
+                        let pos = [center[0] + r * std.f32.cos(phi), y, center[2] + r * std.f32.sin(phi)]
+                        push_particle(mut out, geometry, ctx.mass, pos, e.initial_velocity)
+                    }
+                }
+            }
+        }
+        .Jet { origin, direction, radius } => {
+            let axis = normalize_or(direction, [0.0f32, 0.0f32, 1.0f32])
+            let (basis_u, basis_v) = orthonormal_basis(axis)
+            let length = JET_STUB_RADII * radius
+            let counts = strata3(target)
+            let n_radial = counts[0]
+            let n_azimuth = counts[1]
+            let n_axial = counts[2]
+            for radial in 0u64..n_radial {
+                for azimuth in 0u64..n_azimuth {
+                    for axial in 0u64..n_axial {
+                        let index = (radial * n_azimuth + azimuth) * n_axial + axial
+                        let r = radius * std.f32.sqrt(ctx.frac(radial, n_radial, index, 0u64))
+                        let phi = TAU * ctx.frac(azimuth, n_azimuth, index, 1u64)
+                        let travel = length * ctx.frac(axial, n_axial, index, 2u64)
+                        let sin_phi = std.f32.sin(phi)
+                        let cos_phi = std.f32.cos(phi)
+                        let radial_dir = [
+                            basis_u[0] * cos_phi + basis_v[0] * sin_phi,
+                            basis_u[1] * cos_phi + basis_v[1] * sin_phi,
+                            basis_u[2] * cos_phi + basis_v[2] * sin_phi,
+                        ]
+                        let pos = [
+                            origin[0] + axis[0] * travel + radial_dir[0] * r,
+                            origin[1] + axis[1] * travel + radial_dir[1] * r,
+                            origin[2] + axis[2] * travel + radial_dir[2] * r,
+                        ]
+                        push_particle(mut out, geometry, ctx.mass, pos, e.initial_velocity)
+                    }
+                }
+            }
+        }
+        .CrownRing { center, major_radius, tube_radius, outward_speed, upward_speed } => {
+            let up = geometry.up
+            let (basis_u, basis_v) = orthonormal_basis(up)
+            let counts = strata3(target)
+            let n_theta = counts[0]
+            let n_phi = counts[1]
+            let n_tube = counts[2]
+            for theta in 0u64..n_theta {
+                for phi_index in 0u64..n_phi {
+                    for tube in 0u64..n_tube {
+                        let index = (theta * n_phi + phi_index) * n_tube + tube
+                        let angle = TAU * ctx.frac(theta, n_theta, index, 0u64)
+                        let tube_angle = TAU * ctx.frac(phi_index, n_phi, index, 1u64)
+                        let s = tube_radius * std.f32.sqrt(ctx.frac(tube, n_tube, index, 2u64))
+                        let sin_angle = std.f32.sin(angle)
+                        let cos_angle = std.f32.cos(angle)
+                        let radial = [
+                            basis_u[0] * cos_angle + basis_v[0] * sin_angle,
+                            basis_u[1] * cos_angle + basis_v[1] * sin_angle,
+                            basis_u[2] * cos_angle + basis_v[2] * sin_angle,
+                        ]
+                        let ring = major_radius + s * std.f32.cos(tube_angle)
+                        let lift = s * std.f32.sin(tube_angle)
+                        let pos = [
+                            center[0] + radial[0] * ring + up[0] * lift,
+                            center[1] + radial[1] * ring + up[1] * lift,
+                            center[2] + radial[2] * ring + up[2] * lift,
+                        ]
+                        let vel = [
+                            e.initial_velocity[0] + radial[0] * outward_speed + up[0] * upward_speed,
+                            e.initial_velocity[1] + radial[1] * outward_speed + up[1] * upward_speed,
+                            e.initial_velocity[2] + radial[2] * outward_speed + up[2] * upward_speed,
+                        ]
+                        push_particle(mut out, geometry, ctx.mass, pos, vel)
+                    }
+                }
+            }
+        }
+        .WallSplat { origin, target_normal, radius, speed, spread_angle_rad } => {
+            let normal = normalize_or(target_normal, [0.0f32, 1.0f32, 0.0f32])
+            let (basis_u, basis_v) = orthonormal_basis(normal)
+            let spread_cos = std.f32.cos(spread_angle_rad)
+            let spread_sin = std.f32.sin(spread_angle_rad)
+            let thickness = 0.5f32 * geometry.dx
+            let counts = strata2(target)
+            let n_radial = counts[0]
+            let n_azimuth = counts[1]
+            for radial in 0u64..n_radial {
+                for azimuth in 0u64..n_azimuth {
+                    let index = radial * n_azimuth + azimuth
+                    let r = radius * std.f32.sqrt(ctx.frac(radial, n_radial, index, 0u64))
+                    let angle = TAU * ctx.frac(azimuth, n_azimuth, index, 1u64)
+                    let sin_angle = std.f32.sin(angle)
+                    let cos_angle = std.f32.cos(angle)
+                    let radial_dir = [
+                        basis_u[0] * cos_angle + basis_v[0] * sin_angle,
+                        basis_u[1] * cos_angle + basis_v[1] * sin_angle,
+                        basis_u[2] * cos_angle + basis_v[2] * sin_angle,
+                    ]
+                    let offset = (ctx.unit(index, 2u64) - 0.5f32) * thickness
+                    let pos = [
+                        origin[0] + radial_dir[0] * r + normal[0] * offset,
+                        origin[1] + radial_dir[1] * r + normal[1] * offset,
+                        origin[2] + radial_dir[2] * r + normal[2] * offset,
+                    ]
+                    let vel = [
+                        e.initial_velocity[0] + normal[0] * speed * spread_cos + radial_dir[0] * speed * spread_sin,
+                        e.initial_velocity[1] + normal[1] * speed * spread_cos + radial_dir[1] * speed * spread_sin,
+                        e.initial_velocity[2] + normal[2] * speed * spread_cos + radial_dir[2] * speed * spread_sin,
+                    ]
+                    push_particle(mut out, geometry, ctx.mass, pos, vel)
+                }
+            }
+        }
+        .MeshSurface { vertices, triangles } => {
+            if !solids.is_empty() {
+                for index in 0u64..target {
+                    let pos = solids[0].sample(index, target, ctx)
+                    push_particle(mut out, geometry, ctx.mass, pos, e.initial_velocity)
+                }
+                return out
+            }
+            if mesh.entries.is_empty() || mesh.total_area <= 0.0f64 {
+                return out
+            }
+            for index in 0u64..target {
+                let area_fraction = (index.to_f64()
+                    + 0.5f64
+                    + (ctx.unit(index, 0u64).to_f64() - 0.5f64) * e.jitter.to_f64())
+                    / target.to_f64()
+                let slot = mesh_cdf_slot(mesh, area_fraction * mesh.total_area)
+                if slot >= mesh.entries.len() {
+                    continue
+                }
+                let entry = mesh.entries[slot]
+                let triangle_index = entry.triangle_index
+                if triangle_index >= triangles.len() {
+                    continue
+                }
+                let triangle = triangles[triangle_index]
+                let corners = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+                let resolved = true
+                for corner in 0u64..3u64 {
+                    let vertex_index = triangle[corner].to_u64()
+                    if vertex_index >= vertices.len() {
+                        resolved = false
+                    } else {
+                        corners[corner] = vertices[vertex_index]
+                    }
+                }
+                if !resolved {
+                    continue
+                }
+                let u = r2_fraction(index, 0.7548776662466927f64)
+                let v = r2_fraction(index, 0.5698402909980532f64)
+                u = ba_fluid_gpu.clamp_f32(u + (ctx.unit(index, 1u64) - 0.5f32) * e.jitter, 0.0f32, 1.0f32)
+                v = ba_fluid_gpu.clamp_f32(v + (ctx.unit(index, 2u64) - 0.5f32) * e.jitter, 0.0f32, 1.0f32)
+                if u + v > 1.0f32 {
+                    u = 1.0f32 - u
+                    v = 1.0f32 - v
+                }
+                let edge1 = sub(corners[1], corners[0])
+                let edge2 = sub(corners[2], corners[0])
+                let pos = [
+                    corners[0][0] + edge1[0] * u + edge2[0] * v,
+                    corners[0][1] + edge1[1] * u + edge2[1] * v,
+                    corners[0][2] + edge1[2] * u + edge2[2] * v,
+                ]
+                let normal = cross(edge1, edge2)
+                let normal_len = vec_norm(normal)
+                if normal_len > 1.0e-12f32 {
+                    let shift = (ctx.unit(index, 3u64) - 0.5f32) * geometry.dx
+                    pos[0] += normal[0] / normal_len * shift
+                    pos[1] += normal[1] / normal_len * shift
+                    pos[2] += normal[2] / normal_len * shift
+                }
+                push_particle(mut out, geometry, ctx.mass, pos, e.initial_velocity)
+            }
+        }
+    }
+    out.truncate(target)
+    out
+}
+
+/// Compute the metered / lip-inlet jet plug for one tick (or substep).
+priv fn emit_metered(
+    e: LiquidEmitter,
+    domain: ba_fluid_gpu.config.DomainConfig,
+    geometry: DomainGeometry,
+    frame: u32,
+    seed: u64,
+    max_to_emit: u64,
+    substep: u32,
+    substeps: u32,
+    stream: bool,
+    now: f64,
+    mid: Nozzle,
+) -> Vec<ba_fluid_gpu.GpuParticle> {
+    let dt = domain.frame_dt()
+    let keyed = Vec.with_capacity<Nozzle>(17u64)
+    if !e.keyframes.is_empty() {
+        let i = 0u64
+        while i <= 16u64 {
+            let t = now - i.to_f64() / 16.0f64
+            let n_opt = nozzle(e, t)
+            if n_opt is .Some(nz) {
+                keyed.push(nz)
+            }
+            i += 1u64
+        }
+    }
+    let origin = mid.origin
+    let axis = mid.axis
+    let radius = mid.radius
+    let speed = nozzle_along(geometry, mid)
+    let length = speed * dt
+    let per_tick = PI_F64 * radius.to_f64() * radius.to_f64() * length.to_f64() / geometry.rest_volume.to_f64()
+    let elapsed = (frame - e.start_frame).to_f64()
+    let n_f64 = std.f64.round((elapsed + 1.0f64) * per_tick) - std.f64.round(elapsed * per_tick)
+    let n = n_f64.to_u64()
+    let count = ba_fluid_gpu.min_u64(ba_fluid_gpu.min_u64(n, max_to_emit), geometry.capacity)
+    if count == 0u64 {
+        return []
+    }
+    let ctx = SeedCtx {
+        seed
+        jitter: e.jitter
+        mass: geometry.mass_for(e.particles_per_cell)
+    }
+    // The eddies belong to the emitter, not to the frame's seed.
+    let salt = 0x243f6a8885a308d3u64
+    let id_bs: [u8] = e.id
+    for bi in 0..id_bs.len() {
+        salt = sm64(salt ^ id_bs[bi].to_u64())
+    }
+
+    if stream {
+        let start = elapsed * per_tick
+        // The ith marker crosses the plane when the cumulative budget
+        // passes i + 1/2. Keep the fractional debt in its crossing time
+        // too. When limited, distribute the available slots across the
+        // entire frame, with no catch-up in the next one.
+        let debt = if count == n { start - std.f64.round(start) } else { 0.0f64 }
+        let rate = if count == n { per_tick } else { count.to_f64() }
+        let end = (substep + 1u32).to_f64() / substeps.to_f64()
+        let first = if substep == 0u32 {
+            0u64
+        } else {
+            ba_fluid_gpu.min_u64(boundary_count(debt, rate, substeps, substep), count)
+        }
+        let last = if substep + 1u32 == substeps {
+            count
+        } else {
+            ba_fluid_gpu.min_u64(boundary_count(debt, rate, substeps, substep + 1u32), count)
+        }
+        let out = Vec.with_capacity<ba_fluid_gpu.GpuParticle>(last - first)
+        let pitch = std.f32.cbrt(geometry.rest_volume) / (std.f64.sqrt(PI_F64).to_f32() * radius)
+        for i in first..last {
+            // Attach a disk sample to each crossing, never to the
+            // frame. No coherent rotation or axial phase reset.
+            let ordinal = std.u64.wrapping_add(std.f64.round(start).to_u64(), i)
+            let disk = ctx.inlet_disk(ordinal, salt, pitch)
+            let birth = (i.to_f64() + 0.5f64 - debt) / rate
+            let nz = nozzle_sample(keyed, mid, (1.0f64 - birth).to_f32())
+            let speed_i = nozzle_along(geometry, nz)
+            // Keep the frozen field on the same physical clock
+            // when a frame is split or sampled late in a run.
+            let run = (speed_i.to_f64() * dt.to_f64() * (frame.to_f64() + birth)).to_f32()
+            let launched = Nozzle.launch(nz, disk, speed_i, run, salt)
+            let (point, extra) = launched
+            // Only the residual flight from crossing to the end of
+            // this interval is missing from the grid integration.
+            let since = dt * std.f64.max(end - birth, 0.0f64).to_f32()
+            let exit = geometry.limit_velocity([nz.velocity[0] + extra[0], nz.velocity[1] + extra[1], nz.velocity[2] + extra[2]])
+            let dv = [domain.gravity[0] * since, domain.gravity[1] * since, domain.gravity[2] * since]
+            let drift = [exit[0] + 0.5f32 * dv[0], exit[1] + 0.5f32 * dv[1], exit[2] + 0.5f32 * dv[2]]
+            // Do not start a returning marker inside the nozzle.
+            let back_dot = drift[0] * nz.axis[0] + drift[1] * nz.axis[1] + drift[2] * nz.axis[2]
+            let back = std.f32.min(back_dot, 0.0f32)
+            let p = [
+                point[0] + (drift[0] - back * nz.axis[0]) * since,
+                point[1] + (drift[1] - back * nz.axis[1]) * since,
+                point[2] + (drift[2] - back * nz.axis[2]) * since,
+            ]
+            let velocity = [exit[0] + dv[0], exit[1] + dv[1], exit[2] + dv[2]]
+            push_particle(mut out, geometry, ctx.mass, p, velocity)
+        }
+        return out
+    }
+
+    let out = Vec.with_capacity<ba_fluid_gpu.GpuParticle>(count)
+    let (u, v) = orthonormal_basis(axis)
+    // Equal-area disk and a stratified swept interval. The source
+    // origin is the upstream plane, one tick behind the visible lip;
+    // with lip_inlet the session seeds after the step instead, and
+    // the origin is the lip.
+    // A Kronecker lattice admits a non-cubic number of markers.
+    let rotation = ctx.unit(0u64, 1u64) * ctx.jitter
+    for i in 0u64..count {
+        let q = (i.to_f64() + 0.5f64) / count.to_f64()
+        let r_arg = q + (ctx.unit(i, 0u64) - 0.5f32).to_f64() * e.jitter.to_f64() / count.to_f64()
+        let r = radius * std.f32.sqrt(r_arg.to_f32())
+        let f_theta = std.f64.fract(i.to_f64() * 0.618033988749895f64).to_f32()
+        let theta = TAU * (f_theta + rotation)
+        let fraction = std.f32.fract(std.f64.fract(i.to_f64() * 0.4142135623730951f64).to_f32() + ctx.unit(0u64, 2u64) * e.jitter)
+        let sin_t = std.f32.sin(theta)
+        let cos_t = std.f32.cos(theta)
+        if keyed.is_empty() {
+            let axial = length * fraction
+            let p = [
+                origin[0] + axis[0] * axial + r * (cos_t * u[0] + sin_t * v[0]),
+                origin[1] + axis[1] * axial + r * (cos_t * u[1] + sin_t * v[1]),
+                origin[2] + axis[2] * axial + r * (cos_t * u[2] + sin_t * v[2]),
+            ]
+            push_particle(mut out, geometry, ctx.mass, p, e.initial_velocity)
+            continue
+        }
+        let nz = nozzle_sample(keyed, mid, fraction)
+        let speed_i = nozzle_along(geometry, nz)
+        let since = dt * fraction
+        let run = speed_i * dt * (now.to_f32() - fraction)
+        let launched = Nozzle.launch(nz, [cos_t * r / radius, sin_t * r / radius], speed_i, run, salt)
+        let (point, extra) = launched
+        let p = [
+            point[0] + (nz.axis[0] * speed_i + extra[0]) * since,
+            point[1] + (nz.axis[1] * speed_i + extra[1]) * since,
+            point[2] + (nz.axis[2] * speed_i + extra[2]) * since,
+        ]
+        let velocity = [nz.velocity[0] + extra[0], nz.velocity[1] + extra[1], nz.velocity[2] + extra[2]]
+        push_particle(mut out, geometry, ctx.mass, p, velocity)
+    }
+    out
+}
+
+priv fn nozzle_along(geometry: DomainGeometry, nz: Nozzle) -> f32 {
+    let v = geometry.limit_velocity(nz.velocity)
+    std.f32.max(v[0] * nz.axis[0] + v[1] * nz.axis[1] + v[2] * nz.axis[2], 0.0f32)
+}
+
+priv fn nozzle_sample(keyed: Vec<Nozzle>, mid: Nozzle, fraction: f32) -> Nozzle {
+    if keyed.is_empty() {
+        return mid
+    }
+    let span = fraction * 16.0f32
+    let at_raw = span.to_u64()
+    let at = if at_raw > 15u64 { 15u64 } else { at_raw }
+    Nozzle.lerp(keyed[at], keyed[at + 1u64], span - at.to_f32())
+}
+
+priv fn boundary_count(debt: f64, rate: f64, substeps: u32, step: u32) -> u64 {
+    std.f64.round(debt + rate * step.to_f64() / substeps.to_f64()).to_u64()
+}
+
+/// Re-express this emitter in a domain-local frame: `p_local =
+/// R^T (p_world - origin)`.
+///
+/// Point and direction shapes transform directly. Rotated `Box` and
+/// `Cylinder` emitters become closed `MeshSurface` shapes, which emit
+/// uniformly inside their solid volume, so particles stay strictly inside
+/// the exact rotated world shape instead of its inflated local AABB.
+pub fn LiquidEmitter.transformed_to_local(e: LiquidEmitter, xf: ba_fluid_gpu.transform.DomainTransform) -> LiquidEmitter {
+    if xf.is_identity() {
+        return e.clone()
+    }
+    let out = e.clone()
+    out.initial_velocity = xf.dir_world_to_local(e.initial_velocity)
+    let new_keys = Vec.with_capacity<EmitterKeyframe>(e.keyframes.len())
+    for i in 0..e.keyframes.len() {
+        let k = e.keyframes[i]
+        let origin: Option<[f32; 3]> = match k.origin {
+            .Some(o) => .Some(xf.point_world_to_local(o))
+            .None => .None
+        }
+        let direction: Option<[f32; 3]> = match k.direction {
+            .Some(d) => .Some(transform_direction(xf, d))
+            .None => .None
+        }
+        let initial_velocity: Option<[f32; 3]> = match k.initial_velocity {
+            .Some(v) => .Some(xf.dir_world_to_local(v))
+            .None => .None
+        }
+        new_keys.push(EmitterKeyframe {
+            frame: k.frame
+            origin
+            direction
+            radius: k.radius
+            speed: k.speed
+            initial_velocity
+            spread: k.spread
+            turbulence: k.turbulence
+            turbulence_scale: k.turbulence_scale
+        })
+    }
+    out.keyframes = new_keys
+    out.shape = match e.shape {
+        .Sphere { center, radius } => .Sphere { center: xf.point_world_to_local(center), radius }
+        .Box { min, max } => {
+            let pure_translation = xf.rotation[0] == 0.0f32
+                && xf.rotation[1] == 0.0f32
+                && xf.rotation[2] == 0.0f32
+                && (xf.rotation[3] == 1.0f32 || xf.rotation[3] == -1.0f32)
+            if pure_translation {
+                .Box { min: xf.point_world_to_local(min), max: xf.point_world_to_local(max) }
+            } else {
+                transformed_box_mesh(xf, min, max)
+            }
+        }
+        .Cylinder { center, radius, height } => {
+            let center_local = xf.point_world_to_local(center)
+            let axis_local = xf.dir_world_to_local([0.0f32, 1.0f32, 0.0f32])
+            let axis_aligned = std.f32.abs(axis_local[0]) < 1.0e-7f32
+                && std.f32.abs(axis_local[2]) < 1.0e-7f32
+                && axis_local[1] > 0.0f32
+            if axis_aligned {
+                .Cylinder { center: center_local, radius, height }
+            } else {
+                rotated_cylinder_mesh(center_local, axis_local, radius, height)
+            }
+        }
+        .Jet { origin, direction, radius } => .Jet {
+            origin: xf.point_world_to_local(origin)
+            direction: transform_direction(xf, direction)
+            radius
+        }
+        .CrownRing { center, major_radius, tube_radius, outward_speed, upward_speed } => .CrownRing {
+            center: xf.point_world_to_local(center)
+            major_radius
+            tube_radius
+            outward_speed
+            upward_speed
+        }
+        .WallSplat { origin, target_normal, radius, speed, spread_angle_rad } => .WallSplat {
+            origin: xf.point_world_to_local(origin)
+            target_normal: transform_direction(xf, target_normal)
+            radius
+            speed
+            spread_angle_rad
+        }
+        .MeshSurface { vertices, triangles } => {
+            let new_verts = Vec.with_capacity<[f32; 3]>(vertices.len())
+            for i in 0..vertices.len() {
+                new_verts.push(xf.point_world_to_local(vertices[i]))
+            }
+            .MeshSurface { vertices: new_verts, triangles: triangles.clone() }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gas / smoke / fire voxel emitters
+// ---------------------------------------------------------------------------------------------
+
+/// EmberGen-class voxel emitter volume; shape codes match `gas_advect.wgsl`.
+@derive(Copy, Eq, Show)
+pub enum GasEmitterShape {
+    /// Solid ball, code `0`.
+    Sphere {
+        /// World-space center (m).
+        center: [f32; 3]
+        /// Ball radius (m), `> 0`.
+        radius: f32
+    }
+    /// Axis-aligned box, code `1`.
+    Box {
+        /// World-space center (m).
+        center: [f32; 3]
+        /// Half extents along each axis (m), all `> 0`.
+        half_extents: [f32; 3]
+    }
+    /// Solid cylinder with its axis along world +Y, code `2`.
+    Cylinder {
+        /// World-space centroid (m).
+        center: [f32; 3]
+        /// Cross-section radius (m), `> 0`.
+        radius: f32
+        /// Half height along +Y (m), `> 0`.
+        half_height: f32
+    }
+    /// Widening column jet, code `3`.
+    Jet {
+        /// Nozzle mouth center (m).
+        origin: [f32; 3]
+        /// Non-zero plume axis; normalized internally.
+        direction: [f32; 3]
+        /// Nozzle radius (m), `> 0`.
+        radius: f32
+    }
+}
+
+/// Validate extents, finiteness, and axis directions.
+pub fn GasEmitterShape.validate(s: GasEmitterShape) fails { ba_fluid_gpu.FluidError } {
+    match s {
+        .Sphere { center, radius } => {
+            check_coord("gas sphere.center", center)?
+            check_range("gas sphere.radius", radius, MIN_EXTENT_M, MAX_EXTENT_M)?
+        }
+        .Box { center, half_extents } => {
+            check_coord("gas box.center", center)?
+            for axis in 0u64..3u64 {
+                check_range("gas box.half_extents[${axis}]", half_extents[axis], MIN_EXTENT_M, MAX_EXTENT_M)?
+            }
+        }
+        .Cylinder { center, radius, half_height } => {
+            check_coord("gas cylinder.center", center)?
+            check_range("gas cylinder.radius", radius, MIN_EXTENT_M, MAX_EXTENT_M)?
+            check_range("gas cylinder.half_height", half_height, MIN_EXTENT_M, MAX_EXTENT_M)?
+        }
+        .Jet { origin, direction, radius } => {
+            check_coord("gas jet.origin", origin)?
+            check_direction("gas jet.direction", direction)?
+            check_range("gas jet.radius", radius, MIN_EXTENT_M, MAX_EXTENT_M)?
+        }
+    }
+}
+
+/// Shape discriminant consumed by `gas_advect.wgsl`.
+priv fn GasEmitterShape.gpu_code(s: GasEmitterShape) -> u32 {
+    match s {
+        .Sphere { .. } => 0u32
+        .Box { .. } => 1u32
+        .Cylinder { .. } => 2u32
+        .Jet { .. } => 3u32
+    }
+}
+
+/// A continuous volumetric gas/smoke/fire emitter.
+@derive(Eq, Show)
+pub struct GasEmitter {
+    /// Stable, non-empty identifier.
+    pub id: str = ""
+    /// Injection volume.
+    pub shape: GasEmitterShape = .Sphere { center: [0.0f32, 0.0f32, 0.0f32], radius: 1.0f32 }
+    /// Injected smoke/soot density per unit of emission rate, `>= 0`.
+    pub density: f32 = 0.0f32
+    /// Injected temperature in Kelvin (clamped to `1..=8000` by the gas shader).
+    pub temperature_k: f32 = 300.0f32
+    /// Injected fuel mass fraction, `>= 0`.
+    pub fuel: f32 = 0.0f32
+    /// Injected upward jet velocity along `-gravity` (m/s), `>= 0`.
+    pub speed: f32 = 0.0f32
+    /// Emission strength multiplier per second, `>= 0`.
+    pub emission_rate: f32 = 0.0f32
+    /// First frame (inclusive) that injects.
+    pub start_frame: u32 = 0u32
+    /// Last frame (inclusive) that injects; `None` means unbounded.
+    pub end_frame: Option<u32> = .None
+    /// Master switch; a disabled emitter is packed with `active = 0`.
+    pub enabled: bool = true
+}
+
+/// Validate the identifier, shape, scalar fields, and frame window.
+pub fn GasEmitter.validate(g: GasEmitter) fails { ba_fluid_gpu.FluidError } {
+    check_emitter_id("gas emitter", g.id)?
+    g.shape.validate()?
+    check_range("gas emitter density", g.density, 0.0f32, 1.0e5f32)?
+    check_range("gas emitter temperature_k", g.temperature_k, 1.0f32, MAX_TEMPERATURE_K)?
+    check_range("gas emitter fuel", g.fuel, 0.0f32, 1.0e5f32)?
+    check_range("gas emitter speed", g.speed, 0.0f32, MAX_SPEED_MPS)?
+    check_range("gas emitter emission_rate", g.emission_rate, 0.0f32, 1.0e6f32)?
+    if g.end_frame is .Some(end) {
+        if end < g.start_frame {
+            fail ba_fluid_gpu.err_config("end_frame = ${end} must be >= start_frame = ${g.start_frame}")
+        }
+    }
+}
+
+/// Whether this emitter injects on `frame`.
+pub fn GasEmitter.is_active(g: GasEmitter, frame: u32) -> bool {
+    g.enabled && frame_in_window(g.start_frame, g.end_frame, frame)
+}
+
+/// Re-express this gas emitter in a domain-local frame.
+///
+/// Spheres, jets and cylinder anchors transform their centre/origin and
+/// direction; a rotated box becomes the local AABB of its rotated corners
+/// (the GPU gas emitter packs axis-aligned extents).
+pub fn GasEmitter.transformed_to_local(g: GasEmitter, xf: ba_fluid_gpu.transform.DomainTransform) -> GasEmitter {
+    if xf.is_identity() {
+        return g.clone()
+    }
+    let out = g.clone()
+    out.shape = match g.shape {
+        .Sphere { center, radius } => .Sphere { center: xf.point_world_to_local(center), radius }
+        .Box { center, half_extents } => {
+            let lx = xf.dir_world_to_local([1.0f32, 0.0f32, 0.0f32])
+            let ly = xf.dir_world_to_local([0.0f32, 1.0f32, 0.0f32])
+            let lz = xf.dir_world_to_local([0.0f32, 0.0f32, 1.0f32])
+            let local_half = [
+                std.f32.abs(lx[0]) * half_extents[0] + std.f32.abs(ly[0]) * half_extents[1] + std.f32.abs(lz[0]) * half_extents[2],
+                std.f32.abs(lx[1]) * half_extents[0] + std.f32.abs(ly[1]) * half_extents[1] + std.f32.abs(lz[1]) * half_extents[2],
+                std.f32.abs(lx[2]) * half_extents[0] + std.f32.abs(ly[2]) * half_extents[1] + std.f32.abs(lz[2]) * half_extents[2],
+            ]
+            .Box { center: xf.point_world_to_local(center), half_extents: local_half }
+        }
+        .Cylinder { center, radius, half_height } => .Cylinder {
+            center: xf.point_world_to_local(center)
+            radius
+            half_height
+        }
+        .Jet { origin, direction, radius } => .Jet {
+            origin: xf.point_world_to_local(origin)
+            direction: transform_direction(xf, direction)
+            radius
+        }
+    }
+    out
+}
+
+/// Pack into the 64-byte `GpuGasEmitter` read by `gas_advect.wgsl`.
+///
+/// `pos_radius.xyz` is the shape anchor (center, box center, cylinder centroid, or jet origin),
+/// `pos_radius.w` the sphere/cylinder/jet radius (bounding-sphere radius for boxes),
+/// `extents_rate.xyz` the box half extents, cylinder radial/axial half extents, or the unit jet
+/// axis scaled by a four-radius plume extent, and `extents_rate.w` the emission rate.
+/// Non-finite inputs are sanitized so the packed struct is always finite.
+pub fn GasEmitter.to_gpu(g: GasEmitter, frame: u32, seed: u32) -> ba_fluid_gpu.GpuGasEmitter {
+    let packed = match g.shape {
+        .Sphere { center, radius } => (center, radius, [radius, radius, radius])
+        .Box { center, half_extents } => (center, vec_norm(half_extents), half_extents)
+        .Cylinder { center, radius, half_height } => (center, radius, [radius, half_height, radius])
+        .Jet { origin, direction, radius } => {
+            let axis = normalize_or(direction, [0.0f32, 1.0f32, 0.0f32])
+            let safe_radius = std.f32.max(finite_or(radius, MIN_EXTENT_M), MIN_EXTENT_M)
+            let plume = GAS_JET_PLUME_RADII * safe_radius
+            (origin, radius, [axis[0] * plume, axis[1] * plume, axis[2] * plume])
+        }
+    }
+    let (anchor, radius, extents) = packed
+    let active = if g.is_active(frame) { 1u32 } else { 0u32 }
+    ba_fluid_gpu.GpuGasEmitter {
+        shape_flags: [
+            g.shape.gpu_code()
+            active
+            seed
+            0u32
+        ]
+        pos_radius: [
+            finite_or(anchor[0], 0.0f32)
+            finite_or(anchor[1], 0.0f32)
+            finite_or(anchor[2], 0.0f32)
+            ba_fluid_gpu.clamp_f32(finite_or(radius, MIN_EXTENT_M), MIN_EXTENT_M, MAX_EXTENT_M)
+        ]
+        extents_rate: [
+            finite_or(extents[0], 0.0f32)
+            finite_or(extents[1], 0.0f32)
+            finite_or(extents[2], 0.0f32)
+            ba_fluid_gpu.clamp_f32(finite_or(g.emission_rate, 0.0f32), 0.0f32, 1.0e6f32)
+        ]
+        fields: [
+            ba_fluid_gpu.clamp_f32(finite_or(g.density, 0.0f32), 0.0f32, 1.0e5f32)
+            ba_fluid_gpu.clamp_f32(finite_or(g.temperature_k, 1.0f32), 1.0f32, MAX_TEMPERATURE_K)
+            ba_fluid_gpu.clamp_f32(finite_or(g.fuel, 0.0f32), 0.0f32, 1.0e5f32)
+            ba_fluid_gpu.clamp_f32(finite_or(g.speed, 0.0f32), 0.0f32, MAX_SPEED_MPS)
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Validation helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn check_emitter_id(kind: str, id: str) fails { ba_fluid_gpu.FluidError } {
+    if id.trim().is_empty() {
+        fail ba_fluid_gpu.err_config("${kind}.id must not be empty")
+    }
+    if id.len() > 256u64 {
+        fail ba_fluid_gpu.err_config("${kind}.id must be at most 256 bytes (got ${id.len()})")
+    }
+}
+
+priv fn check_finite(name: str, value: f32) fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(value) {
+        fail ba_fluid_gpu.err_config("${name} must be finite (got ${value})")
+    }
+}
+
+priv fn check_range(name: str, value: f32, low: f32, high: f32) fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(value) || value < low || value > high {
+        fail ba_fluid_gpu.err_config("${name} = ${value} must be finite and within [${low}, ${high}]")
+    }
+}
+
+priv fn check_coord(name: str, value: [f32; 3]) fails { ba_fluid_gpu.FluidError } {
+    for axis in 0u64..3u64 {
+        let component = value[axis]
+        if !std.f32.is_finite(component) || std.f32.abs(component) > MAX_COORD_M {
+            fail ba_fluid_gpu.err_config("${name}[${axis}] = ${component} must be finite and within +/-${MAX_COORD_M} m")
+        }
+    }
+    check_finite(name, vec_norm(value))?
+}
+
+priv fn check_direction(name: str, value: [f32; 3]) fails { ba_fluid_gpu.FluidError } {
+    check_coord(name, value)?
+    let length = vec_norm(value)
+    if !(length >= MIN_EXTENT_M && length <= MAX_SPEED_MPS) {
+        fail ba_fluid_gpu.err_config("${name} = (${value[0]}, ${value[1]}, ${value[2]}) must be a non-degenerate direction (length ${length})")
+    }
+}
+
+priv fn finite_or(value: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(value) { value } else { fallback }
+}
+
+/// Narrow a positive `f64` quantity into a strictly positive, finite `f32`.
+priv fn positive_f32(value: f64) -> f32 {
+    if std.f64.is_finite(value) && value >= F32_MIN_POSITIVE.to_f64() {
+        std.f64.min(value, F32_MAX.to_f64()).to_f32()
+    } else {
+        F32_MIN_POSITIVE
+    }
+}
+
+priv fn frame_in_window(start: u32, end: Option<u32>, frame: u32) -> bool {
+    if frame < start {
+        return false
+    }
+    match end {
+        .Some(last) => frame <= last
+        .None => true
+    }
+}
+
+priv fn clamp_count(desired: f64) -> u64 {
+    if !std.f64.is_finite(desired) || desired <= 0.0f64 {
+        return 0u64
+    }
+    let rounded = std.f64.max(std.f64.round(desired), 1.0f64)
+    if rounded >= U64_MAX_AS_F64 {
+        18446744073709551615u64
+    } else {
+        rounded.to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stratification
+// ---------------------------------------------------------------------------------------------
+
+/// Balanced 3-axis stratum counts whose product never exceeds `target`.
+priv fn strata3(target: u64) -> [u64; 3] {
+    if target == 0u64 {
+        return [1u64, 1u64, 1u64]
+    }
+    let counts = [1u64, 1u64, 1u64]
+    let product = 1u64
+    loop {
+        let chosen = 9u64
+        for axis in 0u64..3u64 {
+            let candidate = product / counts[axis] * (counts[axis] + 1u64)
+            if candidate <= target && (chosen == 9u64 || counts[axis] < counts[chosen]) {
+                chosen = axis
+            }
+        }
+        if chosen == 9u64 {
+            return counts
+        }
+        product = product / counts[chosen] * (counts[chosen] + 1u64)
+        counts[chosen] += 1u64
+    }
+}
+
+/// Balanced 2-axis (radial, azimuthal) stratum counts whose product never exceeds `target`.
+priv fn strata2(target: u64) -> [u64; 2] {
+    let t = if target < 1u64 { 1u64 } else { target }
+    let radial = 1u64
+    while (radial + 1u64) <= t / (radial + 1u64) {
+        radial += 1u64
+    }
+    let azimuth = ba_fluid_gpu.max_u64(t / radial, 1u64)
+    [radial, azimuth]
+}
+
+/// Stratum-local fraction in `[0, 1]`; `jitter = 0` yields the stratum center.
+@derive(Copy, Eq, Show)
+priv struct SeedCtx {
+    seed: u64
+    jitter: f32
+    mass: f32
+}
+
+priv fn SeedCtx.unit(ctx: SeedCtx, index: u64, channel: u64) -> f32 {
+    jitter_unit(ctx.seed, index, channel)
+}
+
+/// R2 samples of the mouth in emission order. Fixed-point increments
+/// (1/plastic constant and its square, in turns) retain the low bits
+/// of the ordinal even on long runs. Jitter each site independently
+/// by at most half a marker pitch, reflecting at the square boundary.
+priv fn SeedCtx.inlet_disk(ctx: SeedCtx, ordinal: u64, salt: u64, pitch: f32) -> [f32; 2] {
+    let x = inlet_disk_sample(ctx, ordinal, salt, pitch, 0xc13fa9a902a6328fu64, 0u64)
+    let y = inlet_disk_sample(ctx, ordinal, salt, pitch, 0x91e10da5c79e7b1du64, 1u64)
+    // Concentric equal-area square-to-disk map. Unlike polar (sqrt,
+    // angle) this preserves neighbour spacing near the centre too.
+    let radius = 0.0f32
+    let octant = 0.0f32
+    if std.f32.abs(x) > std.f32.abs(y) {
+        radius = x
+        octant = y / x
+    } else if y != 0.0f32 {
+        radius = y
+        octant = 2.0f32 - x / y
+    } else {
+        return [0.0f32, 0.0f32]
+    }
+    let angle = (PI / 4.0f32) * octant
+    [radius * std.f32.cos(angle), radius * std.f32.sin(angle)]
+}
+
+priv fn inlet_disk_sample(ctx: SeedCtx, ordinal: u64, salt: u64, pitch: f32, step: u64, channel: u64) -> f32 {
+    let phase = std.u64.wrapping_add(std.u64.wrapping_mul(ordinal, step), sm64(salt ^ step))
+    let jitter = jitter_unit(ctx.seed ^ sm64(ordinal), 0u64, channel) - 0.5f32
+    let x = unit_from_bits(phase) + ctx.jitter * jitter * std.f32.min(pitch, 1.0f32)
+    1.0f32 - 2.0f32 * std.f32.abs(std.f32.abs(x) - 1.0f32)
+}
+
+priv fn SeedCtx.frac(ctx: SeedCtx, stratum: u64, count: u64, index: u64, channel: u64) -> f32 {
+    let count_f = if count < 1u64 { 1.0f32 } else { count.to_f32() }
+    let jittered = 0.5f32 + (ctx.unit(index, channel) - 0.5f32) * ctx.jitter
+    (stratum.to_f32() + jittered) / count_f
+}
+
+priv fn unit_from_bits(bits: u64) -> f32 {
+    (bits >> 40u64).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+priv fn jitter_unit(seed: u64, index: u64, channel: u64) -> f32 {
+    let salt = match channel {
+        0u64 => JITTER_CHANNEL_A
+        1u64 => JITTER_CHANNEL_B
+        2u64 => JITTER_CHANNEL_C
+        _ => JITTER_CHANNEL_D
+    }
+    let key = seed
+        ^ std.u64.wrapping_mul(index, 0xD1B54A32D192ED03u64)
+        ^ std.u64.wrapping_mul(salt, 0x9E3779B97F4A7C15u64)
+    unit_from_bits(sm64(key))
+}
+
+/// R2 low-discrepancy fraction used for mesh barycentric coordinates.
+priv fn r2_fraction(index: u64, alpha: f64) -> f32 {
+    std.f64.fract(0.5f64 + index.to_f64() * alpha).to_f32()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small vector helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn vec_norm(value: [f32; 3]) -> f32 {
+    std.f32.sqrt(value[0] * value[0] + value[1] * value[1] + value[2] * value[2])
+}
+
+priv fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn normalize_or(value: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let length = vec_norm(value)
+    if std.f32.is_finite(length) && length > 1.0e-6f32 {
+        [value[0] / length, value[1] / length, value[2] / length]
+    } else {
+        fallback
+    }
+}
+
+/// Two unit vectors spanning the plane perpendicular to `normal`.
+priv fn orthonormal_basis(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let reference = if std.f32.abs(normal[0]) < 0.9f32 {
+        [1.0f32, 0.0f32, 0.0f32]
+    } else {
+        [0.0f32, 1.0f32, 0.0f32]
+    }
+    let first = normalize_or(cross(normal, reference), [0.0f32, 1.0f32, 0.0f32])
+    let second = normalize_or(cross(normal, first), [0.0f32, 0.0f32, 1.0f32])
+    (first, second)
+}
+
+priv fn transform_direction(xf: ba_fluid_gpu.transform.DomainTransform, direction: [f32; 3]) -> [f32; 3] {
+    let local = xf.dir_world_to_local(direction)
+    normalize_or(local, normalize_or(direction, [0.0f32, 0.0f32, 1.0f32]))
+}
+
+/// Closed, outward-oriented mesh of the exactly rotated local box corners.
+priv fn transformed_box_mesh(xf: ba_fluid_gpu.transform.DomainTransform, min: [f32; 3], max: [f32; 3]) -> LiquidEmitterShape {
+    let vertices: Vec<[f32; 3]> = [
+        xf.point_world_to_local([min[0], min[1], min[2]])
+        xf.point_world_to_local([max[0], min[1], min[2]])
+        xf.point_world_to_local([max[0], max[1], min[2]])
+        xf.point_world_to_local([min[0], max[1], min[2]])
+        xf.point_world_to_local([min[0], min[1], max[2]])
+        xf.point_world_to_local([max[0], min[1], max[2]])
+        xf.point_world_to_local([max[0], max[1], max[2]])
+        xf.point_world_to_local([min[0], max[1], max[2]])
+    ]
+    let triangles: Vec<[u32; 3]> = [
+        [0u32, 2u32, 1u32]
+        [0u32, 3u32, 2u32]
+        [4u32, 5u32, 6u32]
+        [4u32, 6u32, 7u32]
+        [0u32, 1u32, 5u32]
+        [0u32, 5u32, 4u32]
+        [3u32, 7u32, 6u32]
+        [3u32, 6u32, 2u32]
+        [0u32, 4u32, 7u32]
+        [0u32, 7u32, 3u32]
+        [1u32, 6u32, 5u32]
+        [1u32, 2u32, 6u32]
+    ]
+    .MeshSurface { vertices, triangles }
+}
+
+priv fn push_oriented_tri(vertices: [[f32; 3]], centroid: [f32; 3], tri: [u32; 3], mut triangles: Vec<[u32; 3]>) {
+    let a = vertices[tri[0].to_u64()]
+    let b = vertices[tri[1].to_u64()]
+    let c = vertices[tri[2].to_u64()]
+    let to_centroid = [a[0] - centroid[0], a[1] - centroid[1], a[2] - centroid[2]]
+    let rel_b = [b[0] - centroid[0], b[1] - centroid[1], b[2] - centroid[2]]
+    let rel_c = [c[0] - centroid[0], c[1] - centroid[1], c[2] - centroid[2]]
+    let cross_bc = cross(rel_b, rel_c)
+    let vol6 = to_centroid[0] * cross_bc[0] + to_centroid[1] * cross_bc[1] + to_centroid[2] * cross_bc[2]
+    if vol6 < 0.0f32 {
+        triangles.push([tri[0], tri[2], tri[1]])
+    } else {
+        triangles.push(tri)
+    }
+}
+
+/// Closed mesh of a cylinder whose exact axis has been rotated into local space.
+priv fn rotated_cylinder_mesh(center: [f32; 3], axis_in: [f32; 3], radius: f32, height: f32) -> LiquidEmitterShape {
+    let SIDES: u64 = 64u64
+    let axis = normalize_or(axis_in, [0.0f32, 1.0f32, 0.0f32])
+    let (u, v) = orthonormal_basis(axis)
+    let half_height = 0.5f32 * height
+    let centroid = center
+    let vertices = Vec.with_capacity<[f32; 3]>(SIDES * 2u64)
+    for i in 0u64..SIDES {
+        let angle = TAU * i.to_f32() / SIDES.to_f32()
+        let sin_a = std.f32.sin(angle)
+        let cos_a = std.f32.cos(angle)
+        vertices.push([
+            center[0] + axis[0] * (-half_height) + radius * (u[0] * cos_a + v[0] * sin_a),
+            center[1] + axis[1] * (-half_height) + radius * (u[1] * cos_a + v[1] * sin_a),
+            center[2] + axis[2] * (-half_height) + radius * (u[2] * cos_a + v[2] * sin_a),
+        ])
+    }
+    for i in 0u64..SIDES {
+        let angle = TAU * i.to_f32() / SIDES.to_f32()
+        let sin_a = std.f32.sin(angle)
+        let cos_a = std.f32.cos(angle)
+        vertices.push([
+            center[0] + axis[0] * half_height + radius * (u[0] * cos_a + v[0] * sin_a),
+            center[1] + axis[1] * half_height + radius * (u[1] * cos_a + v[1] * sin_a),
+            center[2] + axis[2] * half_height + radius * (u[2] * cos_a + v[2] * sin_a),
+        ])
+    }
+    let triangles = Vec.with_capacity<[u32; 3]>(SIDES * 4u64)
+    for i in 0u64..SIDES {
+        let j = (i + 1u64) % SIDES
+        let bi = i.to_u32()
+        let bj = j.to_u32()
+        let ti = (SIDES + i).to_u32()
+        let tj = (SIDES + j).to_u32()
+        push_oriented_tri(vertices.view_of(), centroid, [bi, bj, tj], mut triangles)
+        push_oriented_tri(vertices.view_of(), centroid, [bi, tj, ti], mut triangles)
+    }
+    let top0 = SIDES.to_u32()
+    let bot0 = 0u32
+    for i in 1u32..(SIDES.to_u32() - 1u32) {
+        push_oriented_tri(vertices.view_of(), centroid, [top0, top0 + i, top0 + i + 1u32], mut triangles)
+        push_oriented_tri(vertices.view_of(), centroid, [bot0, bot0 + i + 1u32, bot0 + i], mut triangles)
+    }
+    .MeshSurface { vertices, triangles }
+}
+
+/// World up axis for the domain (`-gravity` normalized, `+Y` when gravity is zero).
+priv fn up_direction(domain: ba_fluid_gpu.config.DomainConfig) -> [f32; 3] {
+    let gravity = domain.gravity
+    if std.f32.is_finite(gravity[0]) && std.f32.is_finite(gravity[1]) && std.f32.is_finite(gravity[2]) {
+        let length = vec_norm(gravity)
+        if length > 1.0e-6f32 {
+            return [-gravity[0] / length, -gravity[1] / length, -gravity[2] / length]
+        }
+    }
+    [0.0f32, 1.0f32, 0.0f32]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mesh sampling support
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct MeshCdfEntry {
+    triangle_index: u64
+    cumulative: f64
+}
+
+/// Cumulative area distribution over the non-degenerate triangles of a mesh emitter.
+priv struct MeshCdf {
+    entries: Vec<MeshCdfEntry>
+    total_area: f64
+}
+
+priv fn MeshCdf.empty() -> MeshCdf {
+    MeshCdf {
+        entries: []
+        total_area: 0.0f64
+    }
+}
+
+priv fn MeshCdf.new(vertices: [[f32; 3]], triangles: [[u32; 3]]) -> MeshCdf {
+    let entries = Vec.with_capacity<MeshCdfEntry>(triangles.len())
+    let total_area = 0.0f64
+    for triangle_index in 0u64..triangles.len() {
+        let triangle = triangles[triangle_index]
+        let area_opt = triangle_area(vertices, triangle)
+        if area_opt is .Some(area) && area > MIN_TRIANGLE_AREA_M2 {
+            total_area += area
+            entries.push(MeshCdfEntry { triangle_index, cumulative: total_area })
+        }
+    }
+    MeshCdf {
+        entries
+        total_area
+    }
+}
+
+/// First entry whose cumulative area is >= `threshold` (clamped to the last entry).
+priv fn mesh_cdf_slot(mesh: MeshCdf, threshold: f64) -> u64 {
+    let n = mesh.entries.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if mesh.entries[mid].cumulative < threshold {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo > n - 1u64 { n - 1u64 } else { lo }
+}
+
+/// One tetrahedron of a closed star-shaped mesh's solid decomposition.
+@derive(Copy, Eq, Show)
+priv struct SolidTet {
+    a: [f32; 3]
+    b: [f32; 3]
+    c: [f32; 3]
+    cumulative: f64
+}
+
+/// Closed, consistently oriented triangle mesh decomposed into volume tets
+/// around its vertex centroid. Sampling is uniform by volume and strictly
+/// inside the mesh.
+priv struct MeshSolid {
+    centroid: [f32; 3]
+    tets: Vec<SolidTet>
+    volume: f64
+}
+
+priv fn MeshSolid.new(vertices: [[f32; 3]], triangles: [[u32; 3]]) -> Option<MeshSolid> {
+    if vertices.len() < 4u64 || triangles.len() < 4u64 {
+        return .None
+    }
+    let edges = std.Map.new<u64, i32>()
+    let used = Vec.filled<bool>(vertices.len(), false)
+    for ti in 0u64..triangles.len() {
+        let triangle = triangles[ti]
+        for corner in 0u64..3u64 {
+            let index = triangle[corner].to_u64()
+            if index >= vertices.len() {
+                return .None
+            }
+            used[index] = true
+        }
+        let a = triangle[0]
+        let b = triangle[1]
+        let c = triangle[2]
+        let us = [a, b, c]
+        let vs = [b, c, a]
+        for k in 0u64..3u64 {
+            let u = us[k]
+            let vv = vs[k]
+            if u == vv {
+                return .None
+            }
+            let key_fwd = (u.to_u64() << 32u64) | vv.to_u64()
+            let cur_fwd = edges.lookup(key_fwd) ?? 0i32
+            edges.insert(key_fwd, cur_fwd + 1i32)
+            let key_rev = (vv.to_u64() << 32u64) | u.to_u64()
+            let cur_rev = edges.lookup(key_rev) ?? 0i32
+            edges.insert(key_rev, cur_rev - 1i32)
+        }
+    }
+    for key in edges.keys_view() {
+        if (edges.lookup(key) ?? 0i32) != 0i32 {
+            return .None
+        }
+    }
+    let sum = [0.0f64, 0.0f64, 0.0f64]
+    let count = 0u64
+    for i in 0u64..vertices.len() {
+        if !used[i] {
+            continue
+        }
+        let vertex = vertices[i]
+        sum[0] += vertex[0].to_f64()
+        sum[1] += vertex[1].to_f64()
+        sum[2] += vertex[2].to_f64()
+        count += 1u64
+    }
+    if count == 0u64 {
+        return .None
+    }
+    let centroid = [
+        (sum[0] / count.to_f64()).to_f32(),
+        (sum[1] / count.to_f64()).to_f32(),
+        (sum[2] / count.to_f64()).to_f32(),
+    ]
+    let g = centroid
+    let tets = Vec.with_capacity<SolidTet>(triangles.len())
+    let cumulative = 0.0f64
+    let sign = 0.0f64
+    for ti in 0u64..triangles.len() {
+        let triangle = triangles[ti]
+        let i0 = triangle[0].to_u64()
+        let i1 = triangle[1].to_u64()
+        let i2 = triangle[2].to_u64()
+        if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
+            return .None
+        }
+        let a = vertices[i0]
+        let b = vertices[i1]
+        let c = vertices[i2]
+        let ra = [
+            (a[0] - g[0]).to_f64(),
+            (a[1] - g[1]).to_f64(),
+            (a[2] - g[2]).to_f64(),
+        ]
+        let rb = [
+            (b[0] - g[0]).to_f64(),
+            (b[1] - g[1]).to_f64(),
+            (b[2] - g[2]).to_f64(),
+        ]
+        let rc = [
+            (c[0] - g[0]).to_f64(),
+            (c[1] - g[1]).to_f64(),
+            (c[2] - g[2]).to_f64(),
+        ]
+        let cross_rc = [
+            rb[1] * rc[2] - rb[2] * rc[1],
+            rb[2] * rc[0] - rb[0] * rc[2],
+            rb[0] * rc[1] - rb[1] * rc[0],
+        ]
+        let v6 = ra[0] * cross_rc[0] + ra[1] * cross_rc[1] + ra[2] * cross_rc[2]
+        if !std.f64.is_finite(v6) || std.f64.abs(v6) <= 1.0e-12f64 {
+            continue
+        }
+        if sign == 0.0f64 {
+            sign = std.f64.signum(v6)
+        } else if std.f64.signum(v6) != sign {
+            return .None
+        }
+        cumulative += std.f64.abs(v6)
+        tets.push(SolidTet { a, b, c, cumulative })
+    }
+    if tets.is_empty() || cumulative <= 0.0f64 {
+        return .None
+    }
+    .Some(MeshSolid {
+        centroid
+        tets
+        volume: cumulative / 6.0f64
+    })
+}
+
+priv fn sort3_f32(a: [f32; 3]) -> [f32; 3] {
+    let r0 = a[0]
+    let r1 = a[1]
+    let r2 = a[2]
+    if r0 > r1 {
+        let tmp = r0
+        r0 = r1
+        r1 = tmp
+    }
+    if r1 > r2 {
+        let tmp = r1
+        r1 = r2
+        r2 = tmp
+    }
+    if r0 > r1 {
+        let tmp = r0
+        r0 = r1
+        r1 = tmp
+    }
+    [r0, r1, r2]
+}
+
+priv fn MeshSolid.sample(s: MeshSolid, index: u64, target: u64, ctx: SeedCtx) -> [f32; 3] {
+    let raw = (index.to_f64()
+        + 0.5f64
+        + (ctx.unit(index, 0u64).to_f64() - 0.5f64) * ctx.jitter.to_f64())
+        / target.to_f64()
+    let fraction = ba_fluid_gpu.clamp_f64(raw, 0.0f64, 1.0f64 - F64_EPSILON)
+    let n = s.tets.len()
+    if n == 0u64 {
+        return s.centroid
+    }
+    let threshold = fraction * s.tets[n - 1u64].cumulative
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if s.tets[mid].cumulative < threshold {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let slot = if lo > n - 1u64 { n - 1u64 } else { lo }
+    let tet = s.tets[slot]
+    let r = sort3_f32([ctx.unit(index, 1u64), ctx.unit(index, 2u64), ctx.unit(index, 3u64)])
+    let d0 = r[0].to_f64()
+    let d1 = (r[1] - r[0]).to_f64()
+    let d2 = (r[2] - r[1]).to_f64()
+    let d3 = (1.0f32 - r[2]).to_f64()
+    [
+        (d0 * tet.a[0].to_f64()
+            + d1 * tet.b[0].to_f64()
+            + d2 * tet.c[0].to_f64()
+            + d3 * s.centroid[0].to_f64()).to_f32(),
+        (d0 * tet.a[1].to_f64()
+            + d1 * tet.b[1].to_f64()
+            + d2 * tet.c[1].to_f64()
+            + d3 * s.centroid[1].to_f64()).to_f32(),
+        (d0 * tet.a[2].to_f64()
+            + d1 * tet.b[2].to_f64()
+            + d2 * tet.c[2].to_f64()
+            + d3 * s.centroid[2].to_f64()).to_f32(),
+    ]
+}
+
+priv fn triangle_area(vertices: [[f32; 3]], triangle: [u32; 3]) -> Option<f64> {
+    let i0 = triangle[0].to_u64()
+    let i1 = triangle[1].to_u64()
+    let i2 = triangle[2].to_u64()
+    if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
+        return .None
+    }
+    let a = vertices[i0]
+    let b = vertices[i1]
+    let c = vertices[i2]
+    let ab = [
+        b[0].to_f64() - a[0].to_f64(),
+        b[1].to_f64() - a[1].to_f64(),
+        b[2].to_f64() - a[2].to_f64(),
+    ]
+    let ac = [
+        c[0].to_f64() - a[0].to_f64(),
+        c[1].to_f64() - a[1].to_f64(),
+        c[2].to_f64() - a[2].to_f64(),
+    ]
+    let normal = [
+        ab[1] * ac[2] - ab[2] * ac[1],
+        ab[2] * ac[0] - ab[0] * ac[2],
+        ab[0] * ac[1] - ab[1] * ac[0],
+    ]
+    let area = 0.5f64 * std.f64.sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+    if std.f64.is_finite(area) { .Some(area) } else { .None }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Domain view and particle construction
+// ---------------------------------------------------------------------------------------------
+
+/// Validated geometric and tuning view of a `DomainConfig` used while seeding.
+@derive(Copy)
+priv struct DomainGeometry {
+    min: [f32; 3]
+    max: [f32; 3]
+    dx: f32
+    half_cell: f32
+    up: [f32; 3]
+    rest_density: f32
+    /// Rest volume of one seeded particle in m^3 (`dx^3 / particles_per_cell`).
+    rest_volume: f32
+    max_speed: f32
+    capacity: u64
+}
+
+priv fn DomainGeometry.new(domain: ba_fluid_gpu.config.DomainConfig, particles_per_cell: u32) -> DomainGeometry fails { ba_fluid_gpu.FluidError } {
+    let is_gas = match domain.mode {
+        .Gas => true
+        _ => false
+    }
+    if is_gas {
+        fail ba_fluid_gpu.err_config("liquid emitters require SolverMode::Liquid or SolverMode::Coupled")
+    }
+    if domain.resolution[0] == 0u32 || domain.resolution[1] == 0u32 || domain.resolution[2] == 0u32 {
+        fail ba_fluid_gpu.err_config("domain.resolution axes must be non-zero")
+    }
+    for axis in 0u64..3u64 {
+        let low = domain.domain_min[axis]
+        let high = domain.domain_max[axis]
+        if !std.f32.is_finite(low) || !std.f32.is_finite(high) || high <= low {
+            fail ba_fluid_gpu.err_config("domain bounds along axis ${axis} must be finite with max > min (min = ${low}, max = ${high})")
+        }
+    }
+    let dx = domain.voxel_size()
+    if !std.f32.is_finite(dx) || dx <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("derived voxel size ${dx} must be finite and positive")
+    }
+    // True rest volume of one seeded particle (m^3): the mass below is
+    // `rest_density * dx^3 / particles_per_cell`, so the Tait weak-compressibility
+    // EOS in `liquid_p2g.wgsl` (`(mass / volume) / rest_density`) sees exactly 1.0
+    // at rest instead of a hardcoded 1.0 m^3 that disabled the EOS.
+    let ppc = if particles_per_cell < 1u32 { 1u32 } else { particles_per_cell }
+    let dx64 = dx.to_f64()
+    let rest_volume = positive_f32(dx64 * dx64 * dx64 / ppc.to_f64())
+    let density = domain.liquid.rest_density
+    if !std.f32.is_finite(density) || density <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("liquid.rest_density = ${density} must be finite and positive")
+    }
+    if !std.f32.is_finite(domain.max_speed) || domain.max_speed <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("max_speed = ${domain.max_speed} must be finite and positive")
+    }
+    if domain.liquid.max_particles == 0u32 {
+        fail ba_fluid_gpu.err_config("liquid.max_particles must be >= 1 to emit particles")
+    }
+    DomainGeometry {
+        min: domain.domain_min
+        max: domain.domain_max
+        dx
+        half_cell: 0.5f32 * dx
+        up: up_direction(domain)
+        rest_density: density
+        rest_volume
+        max_speed: domain.max_speed
+        capacity: domain.liquid.max_particles.to_u64()
+    }
+}
+
+/// Mass per seeded particle so that `particles_per_cell` particles fill one voxel at rest density.
+priv fn DomainGeometry.mass_for(g: DomainGeometry, particles_per_cell: u32) -> f32 {
+    let dx64 = g.dx.to_f64()
+    let cell_volume = dx64 * dx64 * dx64
+    let ppc = if particles_per_cell < 1u32 { 1u32 } else { particles_per_cell }
+    positive_f32(g.rest_density.to_f64() * cell_volume / ppc.to_f64())
+}
+
+/// Clamp a sample into the domain AABB, rejecting anything more than half a voxel outside.
+priv fn DomainGeometry.clamped_point(g: DomainGeometry, point: [f32; 3]) -> Option<[f32; 3]> {
+    let clamped = [0.0f32, 0.0f32, 0.0f32]
+    for axis in 0u64..3u64 {
+        let value = point[axis]
+        if !std.f32.is_finite(value) {
+            return .None
+        }
+        if value < g.min[axis] - g.half_cell || value > g.max[axis] + g.half_cell {
+            return .None
+        }
+        clamped[axis] = ba_fluid_gpu.clamp_f32(value, g.min[axis], g.max[axis])
+    }
+    .Some(clamped)
+}
+
+/// Sanitize and clamp a seeded velocity to `domain.max_speed`.
+priv fn DomainGeometry.limit_velocity(g: DomainGeometry, velocity_in: [f32; 3]) -> [f32; 3] {
+    let velocity = velocity_in
+    for axis in 0u64..3u64 {
+        if !std.f32.is_finite(velocity[axis]) {
+            velocity[axis] = 0.0f32
+        }
+    }
+    let speed = vec_norm(velocity)
+    if speed > g.max_speed && speed > F32_MIN_POSITIVE {
+        let scale = g.max_speed / speed
+        velocity[0] *= scale
+        velocity[1] *= scale
+        velocity[2] *= scale
+    }
+    velocity
+}
+
+/// Equal-volume Cartesian strata: a wide shallow bath needs many more
+/// samples across than through its depth. Distribute the integer remainder
+/// across rows and slabs instead of clipping the last side. The source
+/// volume, count, velocity and random stream are unchanged.
+priv fn box_strata(
+    mut out: Vec<ba_fluid_gpu.GpuParticle>,
+    geometry: DomainGeometry,
+    ctx: SeedCtx,
+    min: [f32; 3],
+    size: [f32; 3],
+    count: u64,
+    vel: [f32; 3],
+) {
+    let spacing = std.f32.cbrt(size[0] * size[1] * size[2] / count.to_f32())
+    let nz_raw = std.f32.round(size[2] / spacing).to_u64()
+    let nz = clamp_u64(nz_raw, 1u64, count)
+    for z in 0u64..nz {
+        let first = count * z / nz
+        let slab = count * (z + 1u64) / nz - first
+        let nx_raw = std.f32.round(size[0] / spacing).to_u64()
+        let nx = clamp_u64(nx_raw, 1u64, slab)
+        for x in 0u64..nx {
+            let start = slab * x / nx
+            let ny = slab * (x + 1u64) / nx - start
+            for y in 0u64..ny {
+                let i = first + start + y
+                // Quiet start at a prescribed planar interface. Jitter
+                // tangentially there, but keep the first normal moment
+                // close to the authored liquid/air crossing.
+                let ax = ctx.frac(0u64, 1u64, i, 0u64) - 0.5f32
+                let taper_x = if x == 0u64 || x + 1u64 == nx { 0.12f32 } else { 1.0f32 }
+                let fx = 0.5f32 + ax * taper_x
+                let ay = ctx.frac(0u64, 1u64, i, 1u64) - 0.5f32
+                let taper_y = if y == 0u64 || y + 1u64 == ny { 0.12f32 } else { 1.0f32 }
+                let fy = 0.5f32 + ay * taper_y
+                let az = ctx.frac(0u64, 1u64, i, 2u64) - 0.5f32
+                let taper_z = if z == 0u64 || z + 1u64 == nz { 0.12f32 } else { 1.0f32 }
+                let fz = 0.5f32 + az * taper_z
+                let local = [
+                    (start.to_f32() + fx * ny.to_f32()) / slab.to_f32(),
+                    (y.to_f32() + fy) / ny.to_f32(),
+                    (first.to_f32() + fz * slab.to_f32()) / count.to_f32(),
+                ]
+                let pos = [
+                    min[0] + local[0] * size[0],
+                    min[1] + local[1] * size[1],
+                    min[2] + local[2] * size[2],
+                ]
+                push_particle(mut out, geometry, ctx.mass, pos, vel)
+            }
+        }
+    }
+}
+
+priv fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn push_particle(
+    mut out: Vec<ba_fluid_gpu.GpuParticle>,
+    geometry: DomainGeometry,
+    mass: f32,
+    position: [f32; 3],
+    velocity: [f32; 3],
+) {
+    let point_opt = geometry.clamped_point(position)
+    if point_opt is .Some(point) {
+        let vel = geometry.limit_velocity(velocity)
+        out.push(ba_fluid_gpu.GpuParticle {
+            pos_mass: [point[0], point[1], point[2], mass]
+            vel_vol: [vel[0], vel[1], vel[2], geometry.rest_volume]
+            c0_wet: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            c1_age: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            c2_flags: [0.0f32, 0.0f32, 0.0f32, std.f32.from_bits(PARTICLE_FLAG_ACTIVE)]
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CPU source preflight (overlap.rs)
+// ---------------------------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv enum Convex {
+    Ball([f64; 3], f64)
+    Cuboid([f64; 3], [f64; 3], [f64; 4])
+    Cylinder([f64; 3], [f64; 3], f64, f64)
+    Capsule([f64; 3], [f64; 3], f64)
+    Triangle([[f64; 3]; 3])
+}
+
+priv fn vec_d3(p: [f32; 3]) -> [f64; 3] {
+    [p[0].to_f64(), p[1].to_f64(), p[2].to_f64()]
+}
+
+priv fn d3_neg(a: [f64; 3]) -> [f64; 3] {
+    [-a[0], -a[1], -a[2]]
+}
+
+priv fn d3_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn d3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn d3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn d3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn d3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn d3_signum_scalar(x: f64) -> f64 {
+    if x > 0.0f64 {
+        1.0f64
+    } else if x < 0.0f64 {
+        -1.0f64
+    } else {
+        0.0f64
+    }
+}
+
+priv fn d3_normalize_or_zero(a: [f64; 3]) -> [f64; 3] {
+    let l2 = d3_dot(a, a)
+    if !std.f64.is_finite(l2) || l2 <= 0.0f64 {
+        return [0.0f64, 0.0f64, 0.0f64]
+    }
+    let inv = 1.0f64 / std.f64.sqrt(l2)
+    [a[0] * inv, a[1] * inv, a[2] * inv]
+}
+
+priv fn d3_normalize_strict(a: [f64; 3]) -> [f64; 3] {
+    let len = std.f64.sqrt(d3_dot(a, a))
+    [a[0] / len, a[1] / len, a[2] / len]
+}
+
+priv fn dq_conj(q: [f64; 4]) -> [f64; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+priv fn dq_rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let u = [q[0], q[1], q[2]]
+    let w = q[3]
+    let t = d3_scale(d3_cross(u, v), 2.0f64)
+    d3_add(d3_add(v, d3_scale(t, w)), d3_cross(u, t))
+}
+
+priv fn Convex.support(c: Convex, d: [f64; 3]) -> [f64; 3] {
+    match c {
+        .Ball(center, radius) => d3_add(center, d3_scale(d, radius))
+        .Cuboid(center, half, q) => {
+            let local = dq_rotate(dq_conj(q), d)
+            let signed = [
+                d3_signum_scalar(local[0]) * half[0],
+                d3_signum_scalar(local[1]) * half[1],
+                d3_signum_scalar(local[2]) * half[2],
+            ]
+            d3_add(center, dq_rotate(q, signed))
+        }
+        .Cylinder(center, n, radius, half_height) => {
+            let axis = d3_dot(d, n)
+            let axial = d3_scale(n, d3_signum_scalar(axis) * half_height)
+            let radial = d3_normalize_or_zero(d3_sub(d, d3_scale(n, axis)))
+            d3_add(d3_add(center, axial), d3_scale(radial, radius))
+        }
+        .Capsule(a, b, radius) => {
+            if d3_dot(a, d) > d3_dot(b, d) {
+                d3_add(a, d3_scale(d, radius))
+            } else {
+                d3_add(b, d3_scale(d, radius))
+            }
+        }
+        .Triangle(v) => {
+            let best = v[0]
+            let best_dot = d3_dot(best, d)
+            for i in 1u64..3u64 {
+                let cand = v[i]
+                let cand_dot = d3_dot(cand, d)
+                if cand_dot >= best_dot {
+                    best = cand
+                    best_dot = cand_dot
+                }
+            }
+            best
+        }
+    }
+}
+
+/// GJK origin test on the Minkowski difference. Drop a face as
+/// soon as its outer Voronoi region contains the origin. Contact
+/// alone is allowed; undecidable near-degenerate pairs fail closed.
+priv fn Convex.intersects(this: Convex, other: Convex) -> bool {
+    let dir = [1.0f64, 0.0f64, 0.0f64]
+    let points = [[0.0f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, 0.0f64]]
+    let size = 0u64
+    for _ in 0u64..48u64 {
+        let dir_len_sq = d3_dot(dir, dir)
+        if dir_len_sq < 1.0e-24f64 {
+            return true
+        }
+        let d = d3_normalize_strict(dir)
+        let a = d3_sub(Convex.support(this, d), Convex.support(other, d3_neg(d)))
+        if d3_dot(a, d) <= 1.0e-6f64 {
+            return false
+        }
+        points[3] = points[2]
+        points[2] = points[1]
+        points[1] = points[0]
+        points[0] = a
+        size += 1u64
+        let b = points[1]
+        let c = points[2]
+        let e = points[3]
+        if size == 1u64 {
+            dir = d3_neg(a)
+            continue
+        }
+        let ab = d3_sub(b, a)
+        if size == 2u64 {
+            dir = d3_cross(d3_cross(ab, d3_neg(a)), ab)
+            continue
+        }
+        let ac = d3_sub(c, a)
+        let normal = d3_cross(ab, ac)
+        if size == 3u64 {
+            if d3_dot(d3_cross(normal, ac), d3_neg(a)) > 0.0f64 {
+                if d3_dot(ac, d3_neg(a)) > 0.0f64 {
+                    points[1] = c
+                    size = 2u64
+                    dir = d3_cross(d3_cross(ac, d3_neg(a)), ac)
+                    continue
+                }
+            } else if d3_dot(d3_cross(ab, normal), d3_neg(a)) <= 0.0f64 {
+                if d3_dot(normal, d3_neg(a)) > 0.0f64 {
+                    dir = normal
+                } else {
+                    points[1] = c
+                    points[2] = b
+                    dir = d3_neg(normal)
+                }
+                continue
+            }
+            size = 2u64
+            dir = d3_cross(d3_cross(ab, d3_neg(a)), ab)
+            continue
+        }
+        let outside = false
+        let us = [b, c, e]
+        let vs = [c, e, b]
+        let ops = [e, b, c]
+        for i in 0u64..3u64 {
+            let u = us[i]
+            let v = vs[i]
+            let opposite = ops[i]
+            let n0 = d3_cross(d3_sub(u, a), d3_sub(v, a))
+            let n = if d3_dot(n0, d3_sub(opposite, a)) > 0.0f64 { d3_neg(n0) } else { n0 }
+            if d3_dot(n, d3_neg(a)) > 0.0f64 {
+                points[1] = u
+                points[2] = v
+                size = 3u64
+                dir = n
+                outside = true
+                break
+            }
+        }
+        if !outside {
+            return true
+        }
+    }
+    true
+}
+
+/// Any orthonormal pair `(u, v)` spanning the plane perpendicular to `axis`.
+priv fn any_orthonormal_pair(axis: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let reference = if std.f64.abs(axis[0]) < 0.9f64 {
+        [1.0f64, 0.0f64, 0.0f64]
+    } else {
+        [0.0f64, 1.0f64, 0.0f64]
+    }
+    let u = d3_normalize_or_zero(d3_cross(axis, reference))
+    let v = d3_normalize_or_zero(d3_cross(axis, u))
+    (u, v)
+}
+
+/// Visit without materialising another copy of a mesh. Enclose curved
+/// torus arcs by chord capsules with the exact sagitta as a margin.
+priv fn source_convex_parts(shape: LiquidEmitterShape, domain: ba_fluid_gpu.config.DomainConfig) -> Vec<Convex> {
+    let parts = Vec.with_capacity<Convex>(16u64)
+    match shape {
+        .Sphere { center, radius } => {
+            parts.push(Convex.Ball(vec_d3(center), radius.to_f64()))
+        }
+        .Box { min, max } => {
+            let lo = vec_d3(min)
+            let hi = vec_d3(max)
+            let c = d3_scale(d3_add(lo, hi), 0.5f64)
+            let h = d3_scale(d3_sub(hi, lo), 0.5f64)
+            parts.push(Convex.Cuboid(c, h, [0.0f64, 0.0f64, 0.0f64, 1.0f64]))
+        }
+        .Cylinder { center, height, radius } => {
+            parts.push(Convex.Cylinder(
+                vec_d3(center),
+                [0.0f64, 1.0f64, 0.0f64],
+                radius.to_f64(),
+                height.to_f64() * 0.5f64,
+            ))
+        }
+        .Jet { origin, direction, radius } => {
+            let n = d3_normalize_strict(vec_d3(direction))
+            let r = radius.to_f64()
+            let c = d3_add(vec_d3(origin), d3_scale(n, r))
+            parts.push(Convex.Cylinder(c, n, r, r))
+        }
+        .WallSplat { origin, target_normal, radius, .. } => {
+            let n = d3_normalize_strict(vec_d3(target_normal))
+            parts.push(Convex.Cylinder(
+                vec_d3(origin),
+                n,
+                radius.to_f64(),
+                domain.voxel_size().to_f64() * 0.25f64,
+            ))
+        }
+        .CrownRing { center, major_radius, tube_radius, .. } => {
+            let neg_g = d3_neg(vec_d3(domain.gravity))
+            let l2 = d3_dot(neg_g, neg_g)
+            let axis = if std.f64.is_finite(l2) && l2 > 0.0f64 {
+                d3_normalize_strict(neg_g)
+            } else {
+                [0.0f64, 0.0f64, 1.0f64]
+            }
+            let pair = any_orthonormal_pair(axis)
+            let (u, v) = pair
+            let step = 2.0f64 * PI_F64 / 128.0f64
+            let major = major_radius.to_f64()
+            let radius = tube_radius.to_f64() + major * (1.0f64 - std.f64.cos(0.5f64 * step))
+            let center_d = vec_d3(center)
+            let i = 0u64
+            while i < 128u64 {
+                let t0 = i.to_f64() * step
+                let t1 = (i + 1u64).to_f64() * step
+                let p0 = d3_add(
+                    center_d,
+                    d3_scale(d3_add(d3_scale(u, std.f64.cos(t0)), d3_scale(v, std.f64.sin(t0))), major),
+                )
+                let p1 = d3_add(
+                    center_d,
+                    d3_scale(d3_add(d3_scale(u, std.f64.cos(t1)), d3_scale(v, std.f64.sin(t1))), major),
+                )
+                parts.push(Convex.Capsule(p0, p1, radius))
+                i += 1u64
+            }
+        }
+        .MeshSurface { vertices, triangles } => {
+            for ti in 0u64..triangles.len() {
+                let triangle = triangles[ti]
+                let i0 = triangle[0].to_u64()
+                let i1 = triangle[1].to_u64()
+                let i2 = triangle[2].to_u64()
+                if i0 < vertices.len() && i1 < vertices.len() && i2 < vertices.len() {
+                    parts.push(Convex.Triangle([
+                        vec_d3(vertices[i0]),
+                        vec_d3(vertices[i1]),
+                        vec_d3(vertices[i2]),
+                    ]))
+                }
+            }
+        }
+    }
+    parts
+}
+
+/// True when any convex part of `a` intersects any convex part of `b`.
+pub fn overlap_sources(a: LiquidEmitterShape, b: LiquidEmitterShape, domain: ba_fluid_gpu.config.DomainConfig) -> bool {
+    let pa = source_convex_parts(a, domain)
+    let pb = source_convex_parts(b, domain)
+    for p in pa {
+        for q in pb {
+            if Convex.intersects(p, q) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pose_world(pose: ba_fluid_gpu.collider.ColliderPose, p: [f32; 3]) -> [f64; 3] {
+    let w = pose.world(p)
+    [w[0].to_f64(), w[1].to_f64(), w[2].to_f64()]
+}
+
+priv fn pose_rotation_dq(pose: ba_fluid_gpu.collider.ColliderPose) -> [f64; 4] {
+    let r = pose.rotation
+    let q = [r[0].to_f64(), r[1].to_f64(), r[2].to_f64(), r[3].to_f64()]
+    let l2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+    if !std.f64.is_finite(l2) || l2 <= 0.0f64 {
+        return [0.0f64, 0.0f64, 0.0f64, 1.0f64]
+    }
+    let inv = 1.0f64 / std.f64.sqrt(l2)
+    [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+}
+
+priv fn intersects_solid(parts: Vec<Convex>, solid: Convex) -> bool {
+    for p in parts {
+        if Convex.intersects(p, solid) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the collider solid at `frame` intersects the world-space emitter shape.
+pub fn overlap_obstacle(
+    source: LiquidEmitterShape,
+    c: ba_fluid_gpu.collider.Collider,
+    frame: u32,
+    domain: ba_fluid_gpu.config.DomainConfig,
+) -> bool {
+    let pose = c.pose(frame.to_f64(), domain.frame_dt())
+    let rotation = pose_rotation_dq(pose)
+    match c.shape {
+        .Box { center, half_extents } => {
+            let solid = Convex.Cuboid(pose_world(pose, center), vec_d3(half_extents), rotation)
+            let parts = source_convex_parts(source, domain)
+            intersects_solid(parts, solid)
+        }
+        .Sphere { center, radius } => {
+            let solid = Convex.Ball(pose_world(pose, center), radius.to_f64())
+            let parts = source_convex_parts(source, domain)
+            intersects_solid(parts, solid)
+        }
+        .Cylinder { center, radius, half_height } => {
+            let axis = dq_rotate(rotation, [0.0f64, 0.0f64, 1.0f64])
+            let solid = Convex.Cylinder(pose_world(pose, center), axis, radius.to_f64(), half_height.to_f64())
+            let parts = source_convex_parts(source, domain)
+            intersects_solid(parts, solid)
+        }
+        .Capsule { a, b, radius } => {
+            let solid = Convex.Capsule(pose_world(pose, a), pose_world(pose, b), radius.to_f64())
+            let parts = source_convex_parts(source, domain)
+            intersects_solid(parts, solid)
+        }
+        .Plane { normal, offset } => {
+            let n0 = d3_normalize_strict(vec_d3(normal))
+            let p32 = [
+                (n0[0] * offset.to_f64()).to_f32(),
+                (n0[1] * offset.to_f64()).to_f32(),
+                (n0[2] * offset.to_f64()).to_f32(),
+            ]
+            let p = pose_world(pose, p32)
+            let n = dq_rotate(rotation, n0)
+            let neg_n = d3_neg(n)
+            let parts = source_convex_parts(source, domain)
+            for shape in parts {
+                let sp = Convex.support(shape, neg_n)
+                if d3_dot(n, d3_sub(sp, p)) < -1.0e-6f64 {
+                    return true
+                }
+            }
+            false
+        }
+        .TriangleMesh(mesh) => {
+            let parts = source_convex_parts(source, domain)
+            for shape in parts {
+                let p = Convex.support(shape, [1.0f64, 0.0f64, 0.0f64])
+                let p32 = [p[0].to_f32(), p[1].to_f32(), p[2].to_f32()]
+                let evaluated = pose.evaluate(c.shape, p32)
+                let (_eval_n, dist) = evaluated
+                if dist < -1.0e-6f32 {
+                    return true
+                }
+                for ti in 0u64..mesh.triangles.len() {
+                    let t = mesh.triangles[ti]
+                    let i0 = t[0].to_u64()
+                    let i1 = t[1].to_u64()
+                    let i2 = t[2].to_u64()
+                    if i0 < mesh.vertices.len() && i1 < mesh.vertices.len() && i2 < mesh.vertices.len() {
+                        let tri = Convex.Triangle([
+                            pose_world(pose, mesh.vertices[i0]),
+                            pose_world(pose, mesh.vertices[i1]),
+                            pose_world(pose, mesh.vertices[i2]),
+                        ])
+                        if Convex.intersects(shape, tri) {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .DeformingMesh(mesh) => {
+            let f = frame.to_f64()
+            let (i0, i1, alpha, span) = mesh.interval(f)
+            let bvh = ba_fluid_gpu.collider.deforming.DeformingBvh.new_in_domain(
+                mesh,
+                .Some((domain.domain_min, domain.domain_max, 4.0f32 * domain.voxel_size())),
+            ) catch {
+                ba_fluid_gpu.FluidError.InvalidConfig(_) | ba_fluid_gpu.FluidError.InvalidState(_) | ba_fluid_gpu.FluidError.MemoryBudgetExceeded { .. } | ba_fluid_gpu.FluidError.GpuUnavailable(_) | ba_fluid_gpu.FluidError.GpuExecution(_) | ba_fluid_gpu.FluidError.BufferOverflow { .. } | ba_fluid_gpu.FluidError.InvalidGeometry(_) | ba_fluid_gpu.FluidError.Cancelled | ba_fluid_gpu.FluidError.Io(_) => return false
+            }
+            if bvh.is_empty() {
+                return false
+            }
+            let interval_dt = if span > 0.0f32 {
+                span * domain.frame_dt()
+            } else {
+                domain.frame_dt()
+            }
+            bvh.refit_interval(mesh, i0, i1, interval_dt)
+            let verts: Vec<[f32; 3]> = []
+            mesh.sample_positions_into(f, mut verts)
+            let parts = source_convex_parts(source, domain)
+            for shape in parts {
+                let p = Convex.support(shape, [1.0f64, 0.0f64, 0.0f64])
+                let p32 = [p[0].to_f32(), p[1].to_f32(), p[2].to_f32()]
+                let evaluated = bvh.evaluate_sdf_at(p32, alpha)
+                let (_eval_n, dist) = evaluated
+                if dist < -1.0e-6f32 {
+                    return true
+                }
+                for ti in 0u64..mesh.triangles.len() {
+                    let t = mesh.triangles[ti]
+                    let vi0 = t[0].to_u64()
+                    let vi1 = t[1].to_u64()
+                    let vi2 = t[2].to_u64()
+                    if vi0 < verts.len() && vi1 < verts.len() && vi2 < verts.len() {
+                        let tri = Convex.Triangle([
+                            vec_d3(verts[vi0]),
+                            vec_d3(verts[vi1]),
+                            vec_d3(verts[vi2]),
+                        ])
+                        if Convex.intersects(shape, tri) {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+    }
+}

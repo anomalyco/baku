@@ -1,0 +1,188 @@
+//! Measure the emitted accessors, including seam splits. Weld only for
+//! geometric edge incidence, and only within the current mesh node.
+namespace ba_core.glb
+
+@derive(Copy, Eq, Hash)
+pub struct GlbsVertKey {
+    pub a: u32 = 0u32
+    pub b: u32 = 0u32
+    pub c: u32 = 0u32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct GlbsEdgeKey {
+    pub a: u32 = 0u32
+    pub b: u32 = 0u32
+}
+
+pub struct Stats {
+    pub objects: u64 = 0u64
+    pub vertices: u64 = 0u64
+    pub triangles: u64 = 0u64
+    pub degenerate: u64 = 0u64
+    pub non_manifold: u64 = 0u64
+    pub min: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    pub max: math.Vec3 = math.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+}
+
+pub struct Weld {
+    pub vertices: Map<GlbsVertKey, u32> = Map.new<GlbsVertKey, u32>()
+    pub edges: Map<GlbsEdgeKey, u32> = Map.new<GlbsEdgeKey, u32>()
+    pub ids: Vec<u32> = []
+}
+
+pub fn Stats.default() -> Stats {
+    Stats {}
+}
+
+pub fn Weld.default() -> Weld {
+    Weld {}
+}
+
+priv fn glbs_bits(v: f32) -> u32 {
+    if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+}
+
+priv fn glbs_pair_lt(a: [u32; 2], b: [u32; 2]) -> bool {
+    if a[0u64] < b[0u64] { return true }
+    if a[0u64] > b[0u64] { return false }
+    a[1u64] < b[1u64]
+}
+
+priv fn glbs_pos_d(positions: [[f32; 3]], i: u32) -> math.DVec3 {
+    let p = positions[i.to_u64()]
+    math.DVec3.new(p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64())
+}
+
+pub fn Stats.primitive(
+    mut s: Stats,
+    mut weld: Weld,
+    positions: [[f32; 3]],
+    indices: [u32],
+) {
+    weld.ids.clear()
+    weld.ids.reserve(positions.len())
+    let pi: u64 = 0u64
+    while pi < positions.len() {
+        let p = positions[pi]
+        let key = GlbsVertKey {
+            a: glbs_bits(p[0u64]),
+            b: glbs_bits(p[1u64]),
+            c: glbs_bits(p[2u64]),
+        }
+        let next = weld.vertices.len().to_u32()
+        let entry = weld.vertices.get_cloned(key)
+        let id: u32 = if entry is .Some(existing) {
+            existing
+        } else {
+            weld.vertices.insert(key, next)
+            next
+        }
+        weld.ids.push(id)
+        let v = math.Vec3.new(p[0u64], p[1u64], p[2u64])
+        if s.vertices == 0u64 {
+            s.min = v
+            s.max = v
+        }
+        s.min = math.Vec3.min(s.min, v)
+        s.max = math.Vec3.max(s.max, v)
+        s.vertices = s.vertices + 1u64
+        pi = pi + 1u64
+    }
+    let ti: u64 = 0u64
+    while ti + 3u64 <= indices.len() {
+        let i0 = indices[ti]
+        let i1 = indices[ti + 1u64]
+        let i2 = indices[ti + 2u64]
+        let a_d = glbs_pos_d(positions, i0)
+        let b_d = glbs_pos_d(positions, i1)
+        let c_d = glbs_pos_d(positions, i2)
+        let ab = b_d.sub(a_d)
+        let ac = c_d.sub(a_d)
+        let bc = b_d.sub(c_d)
+        let scale = std.f64.max(
+            std.f64.max(ab.length_sq(), ac.length_sq()),
+            bc.length_sq(),
+        )
+        if ab.cross(ac).length() <= 64.0f64 * std.f64.EPSILON * scale {
+            s.degenerate = s.degenerate + 1u64
+        }
+        let a = weld.ids[i0.to_u64()]
+        let b = weld.ids[i1.to_u64()]
+        let c = weld.ids[i2.to_u64()]
+        // A collapsed triangle (u, u, v) traverses the same edge twice; count each face once per distinct non-self edge.
+        let sides: [[u32; 2]; 3] = [
+            [if a < b { a } else { b }, if a < b { b } else { a }],
+            [if b < c { b } else { c }, if b < c { c } else { b }],
+            [if c < a { c } else { a }, if c < a { a } else { c }],
+        ]
+        if glbs_pair_lt(sides[1u64], sides[0u64]) {
+            let tmp = sides[0u64]
+            sides[0u64] = sides[1u64]
+            sides[1u64] = tmp
+        }
+        if glbs_pair_lt(sides[2u64], sides[1u64]) {
+            let tmp = sides[1u64]
+            sides[1u64] = sides[2u64]
+            sides[2u64] = tmp
+        }
+        if glbs_pair_lt(sides[1u64], sides[0u64]) {
+            let tmp = sides[0u64]
+            sides[0u64] = sides[1u64]
+            sides[1u64] = tmp
+        }
+        let si: u64 = 0u64
+        while si < 3u64 {
+            let side = sides[si]
+            let distinct = side[0u64] != side[1u64]
+            let unique = si == 0u64
+                || sides[si - 1u64][0u64] != side[0u64]
+                || sides[si - 1u64][1u64] != side[1u64]
+            if distinct && unique {
+                let ekey = GlbsEdgeKey { a: side[0u64], b: side[1u64] }
+                let old = weld.edges.get_cloned(ekey)
+                let count: u32 = match old {
+                    .Some(n) => n
+                    .None => 0u32
+                }
+                weld.edges.insert(ekey, count + 1u32)
+            }
+            si = si + 1u64
+        }
+        s.triangles = s.triangles + 1u64
+        ti = ti + 3u64
+    }
+}
+
+pub fn Stats.node(mut s: Stats, weld: Weld) {
+    s.objects = s.objects + 1u64
+    let vals = weld.edges.values_view()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        if vals[i] != 2u32 {
+            s.non_manifold = s.non_manifold + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn Stats.report(s: Stats, path: str, bytes: u64) -> std.json.Value {
+    let dmin = math.DVec3.from_f32(s.min)
+    let dmax = math.DVec3.from_f32(s.max)
+    let size = dmax.sub(dmin)
+    let bounds_fields = Vec.new<(str, std.json.Value)>()
+    bounds_fields.push(("min", ba_core.j_f32_3([s.min.x, s.min.y, s.min.z])))
+    bounds_fields.push(("max", ba_core.j_f32_3([s.max.x, s.max.y, s.max.z])))
+    bounds_fields.push(("size", ba_core.j_f64_3([size.x, size.y, size.z])))
+    let bounds = ba_core.j_obj(move bounds_fields)
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("path", ba_core.j_str(path)))
+    fields.push(("bytes", ba_core.j_u64(bytes)))
+    fields.push(("objects", ba_core.j_u64(s.objects)))
+    fields.push(("vertices", ba_core.j_u64(s.vertices)))
+    fields.push(("triangles", ba_core.j_u64(s.triangles)))
+    fields.push(("degenerate_tris", ba_core.j_u64(s.degenerate)))
+    fields.push(("non_manifold_edges", ba_core.j_u64(s.non_manifold)))
+    fields.push(("bounds_yup", bounds))
+    ba_core.j_obj(move fields)
+}

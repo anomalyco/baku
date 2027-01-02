@@ -1,0 +1,1353 @@
+namespace ba_fluid_gpu.wetting
+
+// Sticky triangle-mesh wetting skin (wetting/skin.rs).
+// A sticky mesh is wetted on its own welded topology: one state per vertex
+// of a refined copy replaces a texel chart per triangle, so contact, runoff
+// and the contact line cross every edge of the input.
+
+/// Longest edge of the refined copy, in receiver texel pitches.
+pub const EDGE_PER_PITCH: f32 = 1.5f32
+
+priv const SK_ISO: f32 = 0.05f32
+priv const SK_EMPTY: u32 = 0xffffffffu32
+priv const SK_MAX_FILM: f32 = 0.0010f32
+priv const SK_MIN_WALL_VISCOSITY: f32 = 0.045f32
+priv const SK_CREASE_COS: f32 = 0.766f32
+priv const SK_F32_MIN_POSITIVE: f32 = 1.17549435e-38f32
+
+// ---------------------------------------------------------------------------
+// Vector helpers matching glam's exact float semantics.
+// ---------------------------------------------------------------------------
+
+priv fn sk_try_normalize(v: [f32; 3]) -> Option<[f32; 3]> {
+    let l2 = ba_fluid_gpu.v3_dot(v, v)
+    let rcp = 1.0f32 / std.f32.sqrt(l2)
+    if std.f32.is_finite(rcp) && rcp > 0.0f32 {
+        .Some(ba_fluid_gpu.v3_scale(v, rcp))
+    } else {
+        .None
+    }
+}
+
+priv fn sk_try_normalize_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let n = sk_try_normalize(v)
+    match n {
+        .Some(x) => x
+        .None => fallback
+    }
+}
+
+priv fn sk_normalize(v: [f32; 3]) -> [f32; 3] {
+    let inv = 1.0f32 / std.f32.sqrt(ba_fluid_gpu.v3_dot(v, v))
+    ba_fluid_gpu.v3_scale(v, inv)
+}
+
+priv fn sk_normalize_or_zero(v: [f32; 3]) -> [f32; 3] {
+    let l2 = ba_fluid_gpu.v3_dot(v, v)
+    let rcp = 1.0f32 / std.f32.sqrt(l2)
+    if std.f32.is_finite(rcp) && rcp > 0.0f32 {
+        ba_fluid_gpu.v3_scale(v, rcp)
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn sk_v3_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn sk_arr3_lt(a: [f32; 3], b: [f32; 3]) -> bool {
+    let i: u64 = 0u64
+    while i < 3u64 {
+        if a[i] < b[i] {
+            return true
+        }
+        if a[i] > b[i] {
+            return false
+        }
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sk_angle_between(u: [f32; 3], v: [f32; 3]) -> f32 {
+    let lu = std.f32.sqrt(ba_fluid_gpu.v3_dot(u, u))
+    let lv = std.f32.sqrt(ba_fluid_gpu.v3_dot(v, v))
+    let denom = lu * lv
+    if !std.f32.is_finite(denom) || denom <= SK_F32_MIN_POSITIVE {
+        return 0.0f32
+    }
+    let c = ba_fluid_gpu.clamp_f32(ba_fluid_gpu.v3_dot(u, v) / denom, -1.0f32, 1.0f32)
+    std.f32.acos(c)
+}
+
+// Both triangles of an edge must cut it at the same point.
+priv fn sk_cut(a_in: [f32; 3], b_in: [f32; 3], axis: u64, limit: f32) -> [f32; 3] {
+    let a = a_in
+    let b = b_in
+    let (lo, hi) = if sk_arr3_lt(a, b) { (a, b) } else { (b, a) }
+    let t = (limit - lo[axis]) / (hi[axis] - lo[axis])
+    let p = ba_fluid_gpu.v3_lerp(lo, hi, t)
+    p[axis] = limit
+    p
+}
+
+// A kilometre-wide ground triangle must not be refined outside the domain.
+priv fn sk_clip(tri: [[f32; 3]; 3], lo: [f32; 3], hi: [f32; 3]) -> Vec<[f32; 3]> {
+    let poly: Vec<[f32; 3]> = []
+    poly.push(tri[0])
+    poly.push(tri[1])
+    poly.push(tri[2])
+    let all_in = true
+    let i0: u64 = 0u64
+    while i0 < 3u64 {
+        let p = tri[i0]
+        let j0: u64 = 0u64
+        while j0 < 3u64 {
+            if !(p[j0] >= lo[j0] && p[j0] <= hi[j0]) {
+                all_in = false
+            }
+            j0 += 1u64
+        }
+        i0 += 1u64
+    }
+    if all_in {
+        return poly
+    }
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        let si: u64 = 0u64
+        while si < 2u64 {
+            let sign = if si == 0u64 { -1.0f32 } else { 1.0f32 }
+            let limit = if sign > 0.0f32 { hi[axis] } else { lo[axis] }
+            if poly.is_empty() {
+                return poly
+            }
+            let prev = poly[poly.len() - 1u64]
+            let next: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(poly.len() + 1u64)
+            let pi: u64 = 0u64
+            while pi < poly.len() {
+                let p = poly[pi]
+                let a = sign * (prev[axis] - limit)
+                let b = sign * (p[axis] - limit)
+                if a * b < 0.0f32 {
+                    next.push(sk_cut(prev, p, axis, limit))
+                }
+                if b <= 0.0f32 {
+                    next.push(p)
+                }
+                prev = p
+                pi += 1u64
+            }
+            poly = next
+            si += 1u64
+        }
+        axis += 1u64
+    }
+    poly
+}
+
+/// A refined copy and one shading normal per vertex of it.
+pub struct Refined {
+    pub mesh: ba_fluid_gpu.collider.TriangleMeshData
+    pub source_faces: Vec<u32>
+    pub normals: Vec<[f32; 3]>
+}
+
+// Clip to the domain, weld coincident vertices and split every edge longer
+// than `edge`. An edge has one midpoint for both of its triangles, so the
+// result has no T-junctions. Corner normals are interpolated through every
+// split: a smooth-shaded input stays smooth however coarse its facets are.
+pub fn refine(
+    m: ba_fluid_gpu.collider.TriangleMeshData,
+    d: ba_fluid_gpu.config.DomainConfig,
+    edge: f32,
+) -> Option<Refined> {
+    let lo = d.domain_min
+    let hi = d.domain_max
+    let verts: Vec<[f32; 3]> = []
+    let qkeys: Vec<[i64; 3]> = []
+    let ids = std.Map.new<u64, Vec<u32>>()
+    let faces: Vec<[u32; 3]> = []
+    let source_faces: Vec<u32> = []
+    let face_idx: u64 = 0u64
+    while face_idx < m.triangles.len() {
+        let tri = m.triangles[face_idx]
+        let t3: [[f32; 3]; 3] = [
+            m.vertices[tri[0].to_u64()],
+            m.vertices[tri[1].to_u64()],
+            m.vertices[tri[2].to_u64()],
+        ]
+        let poly = sk_clip(t3, lo, hi)
+        let pi: u64 = 2u64
+        while pi < poly.len() {
+            let corners: [[f32; 3]; 3] = [poly[0], poly[pi - 1u64], poly[pi]]
+            let ids3: [u32; 3] = [0u32, 0u32, 0u32]
+            let ci: u64 = 0u64
+            while ci < 3u64 {
+                let p = corners[ci]
+                let key: [i64; 3] = [
+                    std.f64.round(p[0].to_f64() * 100000.0f64).to_i64(),
+                    std.f64.round(p[1].to_f64() * 100000.0f64).to_i64(),
+                    std.f64.round(p[2].to_f64() * 100000.0f64).to_i64(),
+                ]
+                let h = std.u64.wrapping_mul(std.i64.cast_unsigned(key[0]), 0x9e3779b97f4a7c15u64)
+                    ^ std.u64.wrapping_mul(std.i64.cast_unsigned(key[1]), 0xc2b2ae3d27d4eb4fu64)
+                    ^ std.u64.wrapping_mul(std.i64.cast_unsigned(key[2]), 0x165667b19e3779f9u64)
+                let found: u32 = 0xffffffffu32
+                let seen: bool = false
+                if ids.lookup(h) is .Some(bucket) {
+                    let bi: u64 = 0u64
+                    while bi < bucket.len() {
+                        let cand = bucket[bi]
+                        let ck = qkeys[cand.to_u64()]
+                        if ck[0] == key[0] && ck[1] == key[1] && ck[2] == key[2] {
+                            found = cand
+                            seen = true
+                            break
+                        }
+                        bi += 1u64
+                    }
+                }
+                if seen {
+                    ids3[ci] = found
+                } else {
+                    let id = verts.len().to_u32()
+                    verts.push(p)
+                    qkeys.push(key)
+                    let nb: Vec<u32> = Vec.with_capacity<u32>(1u64)
+                    if ids.lookup(h) is .Some(old_bucket) {
+                        let oi: u64 = 0u64
+                        while oi < old_bucket.len() {
+                            nb.push(old_bucket[oi])
+                            oi += 1u64
+                        }
+                    }
+                    nb.push(id)
+                    ids.insert(h, nb)
+                    ids3[ci] = id
+                }
+                ci += 1u64
+            }
+            let a = verts[ids3[0].to_u64()]
+            let b = verts[ids3[1].to_u64()]
+            let c = verts[ids3[2].to_u64()]
+            let cross = ba_fluid_gpu.v3_cross(
+                ba_fluid_gpu.v3_sub(b, a),
+                ba_fluid_gpu.v3_sub(c, a),
+            )
+            if ba_fluid_gpu.v3_dot(cross, cross) > 1.0e-20f32 {
+                faces.push(ids3)
+                source_faces.push(face_idx.to_u32())
+            }
+            pi += 1u64
+        }
+        face_idx += 1u64
+    }
+    // Area-weighted face normals around each vertex, per smoothing group.
+    let weighted: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(faces.len())
+    let wf: u64 = 0u64
+    while wf < faces.len() {
+        let t = faces[wf]
+        let a = verts[t[0].to_u64()]
+        let b = verts[t[1].to_u64()]
+        let c = verts[t[2].to_u64()]
+        weighted.push(ba_fluid_gpu.v3_cross(
+            ba_fluid_gpu.v3_sub(b, a),
+            ba_fluid_gpu.v3_sub(c, a),
+        ))
+        wf += 1u64
+    }
+    let fans: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(verts.len())
+    let vi: u64 = 0u64
+    while vi < verts.len() {
+        fans.push([])
+        vi += 1u64
+    }
+    let ff: u64 = 0u64
+    while ff < faces.len() {
+        let t = faces[ff]
+        let kk: u64 = 0u64
+        while kk < 3u64 {
+            fans[t[kk].to_u64()].push(ff.to_u32())
+            kk += 1u64
+        }
+        ff += 1u64
+    }
+    let tris: Vec<[(u32, [f32; 3], u32); 3]> = Vec.with_capacity<[(u32, [f32; 3], u32); 3]>(faces.len())
+    let tf: u64 = 0u64
+    while tf < faces.len() {
+        let t = faces[tf]
+        let flat = sk_normalize(weighted[tf])
+        let tri_c: [(u32, [f32; 3], u32); 3] = [
+            (0u32, [0.0f32, 0.0f32, 0.0f32], 0u32),
+            (0u32, [0.0f32, 0.0f32, 0.0f32], 0u32),
+            (0u32, [0.0f32, 0.0f32, 0.0f32], 0u32),
+        ]
+        let kk: u64 = 0u64
+        while kk < 3u64 {
+            let i = t[kk]
+            let sum = [0.0f32, 0.0f32, 0.0f32]
+            let gi: u64 = 0u64
+            while gi < fans[i.to_u64()].len() {
+                let g = fans[i.to_u64()][gi].to_u64()
+                let wn = weighted[g]
+                if ba_fluid_gpu.v3_dot(sk_normalize(wn), flat) > SK_CREASE_COS {
+                    sum = ba_fluid_gpu.v3_add(sum, wn)
+                }
+                gi += 1u64
+            }
+            let normal = sk_try_normalize_or(sum, flat)
+            tri_c[kk] = (i, normal, source_faces[tf])
+            kk += 1u64
+        }
+        tris.push(tri_c)
+        tf += 1u64
+    }
+    let limit = edge * edge
+    let iter: u32 = 0u32
+    while iter < 24u32 {
+        let mids = std.Map.new<u64, u32>()
+        let next: Vec<[(u32, [f32; 3], u32); 3]> = Vec.with_capacity<[(u32, [f32; 3], u32); 3]>(tris.len() * 2u64)
+        let ti: u64 = 0u64
+        while ti < tris.len() {
+            let t = tris[ti]
+            let mid_edges: [Option<(u32, [f32; 3], u32)>; 3] = [.None, .None, .None]
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let i = t[k].0
+                let j = t[(k + 1u64) % 3u64].0
+                let p = ba_fluid_gpu.min_u32(i, j)
+                let q = ba_fluid_gpu.max_u32(i, j)
+                let a = verts[p.to_u64()]
+                let b = verts[q.to_u64()]
+                let delta = ba_fluid_gpu.v3_sub(b, a)
+                if ba_fluid_gpu.v3_dot(delta, delta) > limit {
+                    let key = (p.to_u64() << 32u64) | q.to_u64()
+                    let id: u32 = 0u32
+                    if mids.lookup(key) is .Some(existing) {
+                        id = existing
+                    } else {
+                        if verts.len() >= 4294967295u64 {
+                            return .None
+                        }
+                        id = verts.len().to_u32()
+                        verts.push(ba_fluid_gpu.v3_scale(ba_fluid_gpu.v3_add(a, b), 0.5f32))
+                        mids.insert(key, id)
+                    }
+                    let nsum = ba_fluid_gpu.v3_add(t[k].1, t[(k + 1u64) % 3u64].1)
+                    let normal = sk_try_normalize_or(nsum, t[k].1)
+                    mid_edges[k] = .Some((id, normal, t[k].2))
+                }
+                k += 1u64
+            }
+            let marked = 0u32
+            let mi: u64 = 0u64
+            while mi < 3u64 {
+                if mid_edges[mi] is .Some(_) {
+                    marked += 1u32
+                }
+                mi += 1u64
+            }
+            if marked == 0u32 {
+                next.push(t)
+            } else if marked == 3u32 {
+                let ab = mid_edges[0] ?? t[0]
+                let bc = mid_edges[1] ?? t[1]
+                let ca = mid_edges[2] ?? t[2]
+                next.push([t[0], ab, ca])
+                next.push([ab, t[1], bc])
+                next.push([ca, bc, t[2]])
+                next.push([ab, bc, ca])
+            } else if marked == 1u32 {
+                let k1: u64 = 0u64
+                while k1 < 3u64 {
+                    if mid_edges[k1] is .Some(_) {
+                        break
+                    }
+                    k1 += 1u64
+                }
+                let a = t[k1]
+                let b = t[(k1 + 1u64) % 3u64]
+                let c = t[(k1 + 2u64) % 3u64]
+                let ab = mid_edges[k1] ?? a
+                next.push([a, ab, c])
+                next.push([ab, b, c])
+            } else {
+                let kn: u64 = 0u64
+                while kn < 3u64 {
+                    if mid_edges[kn] is .None {
+                        break
+                    }
+                    kn += 1u64
+                }
+                let kk = (kn + 1u64) % 3u64
+                let a = t[kk]
+                let b = t[(kk + 1u64) % 3u64]
+                let c = t[(kk + 2u64) % 3u64]
+                let ab = mid_edges[kk] ?? a
+                let bc = mid_edges[(kk + 1u64) % 3u64] ?? b
+                next.push([ab, b, bc])
+                let pa = verts[a.0.to_u64()]
+                let pab = verts[ab.0.to_u64()]
+                let pbc = verts[bc.0.to_u64()]
+                let pc = verts[c.0.to_u64()]
+                let dab = ba_fluid_gpu.v3_sub(pa, pbc)
+                let d1 = ba_fluid_gpu.v3_dot(dab, dab)
+                let dac = ba_fluid_gpu.v3_sub(pab, pc)
+                let d2 = ba_fluid_gpu.v3_dot(dac, dac)
+                if d1 <= d2 {
+                    next.push([a, ab, bc])
+                    next.push([a, bc, c])
+                } else {
+                    next.push([a, ab, c])
+                    next.push([ab, bc, c])
+                }
+            }
+            ti += 1u64
+        }
+        if mids.is_empty() {
+            break
+        }
+        tris = next
+        iter += 1u32
+    }
+    let kept: Vec<[(u32, [f32; 3], u32); 3]> = Vec.with_capacity<[(u32, [f32; 3], u32); 3]>(tris.len())
+    let ki: u64 = 0u64
+    while ki < tris.len() {
+        let t = tris[ki]
+        let a = verts[t[0].0.to_u64()]
+        let b = verts[t[1].0.to_u64()]
+        let c = verts[t[2].0.to_u64()]
+        let cross = ba_fluid_gpu.v3_cross(
+            ba_fluid_gpu.v3_sub(b, a),
+            ba_fluid_gpu.v3_sub(c, a),
+        )
+        if ba_fluid_gpu.v3_dot(cross, cross) > 1.0e-20f32 {
+            kept.push(t)
+        }
+        ki += 1u64
+    }
+    tris = kept
+    if tris.is_empty() {
+        return .None
+    }
+    // One normal per welded vertex: a film rounds a crease it runs over.
+    let normals = Vec.filled<[f32; 3]>(verts.len(), [0.0f32, 0.0f32, 0.0f32])
+    // Weighted by corner angle, so the result ignores the triangulation.
+    let tri_i: u64 = 0u64
+    while tri_i < tris.len() {
+        let t = tris[tri_i]
+        let p: [[f32; 3]; 3] = [
+            verts[t[0].0.to_u64()],
+            verts[t[1].0.to_u64()],
+            verts[t[2].0.to_u64()],
+        ]
+        let kk: u64 = 0u64
+        while kk < 3u64 {
+            let u = ba_fluid_gpu.v3_sub(p[(kk + 1u64) % 3u64], p[kk])
+            let v = ba_fluid_gpu.v3_sub(p[(kk + 2u64) % 3u64], p[kk])
+            let angle = sk_angle_between(u, v)
+            let idx = t[kk].0.to_u64()
+            normals[idx] = ba_fluid_gpu.v3_add(normals[idx], ba_fluid_gpu.v3_scale(t[kk].1, angle))
+            kk += 1u64
+        }
+        tri_i += 1u64
+    }
+    let final_normals: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(normals.len())
+    let ni: u64 = 0u64
+    while ni < normals.len() {
+        final_normals.push(sk_try_normalize_or(normals[ni], [0.0f32, 0.0f32, 1.0f32]))
+        ni += 1u64
+    }
+    let out_source: Vec<u32> = Vec.with_capacity<u32>(tris.len())
+    let out_tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(tris.len())
+    let oi: u64 = 0u64
+    while oi < tris.len() {
+        let t = tris[oi]
+        out_source.push(t[0].2)
+        out_tris.push([t[0].0, t[1].0, t[2].0])
+        oi += 1u64
+    }
+    .Some(Refined {
+        source_faces: out_source,
+        normals: final_normals,
+        mesh: ba_fluid_gpu.collider.TriangleMeshData {
+            vertices: verts,
+            triangles: out_tris,
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Derived topology, runoff film and contact-line shell.
+// ---------------------------------------------------------------------------
+
+/// Derived from the mesh alone; never stored with a cache.
+pub struct Topology {
+    pub normals: Vec<[f32; 3]>
+    pub areas: Vec<f32>
+    pub start: Vec<u32>
+    pub nbrs: Vec<u32>
+    /// Edges of exactly one triangle: the rim of an open mesh.
+    pub rim: Set<u64>
+}
+
+pub fn Topology.new(m: ba_fluid_gpu.collider.TriangleMeshData, shading: [[f32; 3]]) -> Topology {
+    let n = m.vertices.len()
+    let normals = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let areas = Vec.filled<f32>(n, 0.0f32)
+    let edges = std.Map.new<u64, u32>()
+    let ti: u64 = 0u64
+    while ti < m.triangles.len() {
+        let tri = m.triangles[ti]
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        let p0 = m.vertices[a.to_u64()]
+        let p1 = m.vertices[b.to_u64()]
+        let p2 = m.vertices[c.to_u64()]
+        let x = ba_fluid_gpu.v3_cross(
+            ba_fluid_gpu.v3_sub(p1, p0),
+            ba_fluid_gpu.v3_sub(p2, p0),
+        )
+        let ids = [a, b, c]
+        let kk: u64 = 0u64
+        while kk < 3u64 {
+            let idx = ids[kk].to_u64()
+            normals[idx] = ba_fluid_gpu.v3_add(normals[idx], x)
+            areas[idx] = areas[idx] + ba_fluid_gpu.v3_len(x) / 6.0f32
+            kk += 1u64
+        }
+        let pairs: [[u32; 2]; 3] = [[a, b], [b, c], [c, a]]
+        let pk: u64 = 0u64
+        while pk < 3u64 {
+            let u = pairs[pk][0]
+            let v = pairs[pk][1]
+            let lo = ba_fluid_gpu.min_u32(u, v)
+            let hi = ba_fluid_gpu.max_u32(u, v)
+            let key = (lo.to_u64() << 32u64) | hi.to_u64()
+            let cur = edges.lookup(key) ?? 0u32
+            edges.insert(key, cur + 1u32)
+            pk += 1u64
+        }
+        ti += 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < n {
+        normals[ni] = sk_try_normalize_or(normals[ni], [0.0f32, 0.0f32, 1.0f32])
+        ni += 1u64
+    }
+    if shading.len() == n {
+        let si: u64 = 0u64
+        while si < n {
+            normals[si] = sk_try_normalize_or(shading[si], normals[si])
+            si += 1u64
+        }
+    }
+    let adj: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    let ai: u64 = 0u64
+    while ai < n {
+        adj.push(Vec.with_capacity<u32>(0u64))
+        ai += 1u64
+    }
+    for key in edges.keys_view() {
+        let a = (key >> 32u64).to_u32()
+        let b = (key & 4294967295u64).to_u32()
+        adj[a.to_u64()].push(b)
+        adj[b.to_u64()].push(a)
+    }
+    let start = Vec.with_capacity<u32>(n + 1u64)
+    let nbrs = Vec.with_capacity<u32>(edges.len() * 2u64)
+    start.push(0u32)
+    let ri: u64 = 0u64
+    while ri < n {
+        adj[ri].sort()
+        let rj: u64 = 0u64
+        while rj < adj[ri].len() {
+            nbrs.push(adj[ri][rj])
+            rj += 1u64
+        }
+        start.push(nbrs.len().to_u32())
+        ri += 1u64
+    }
+    let rim = Set.new<u64>()
+    for key in edges.keys_view() {
+        if (edges.lookup(key) ?? 0u32) == 1u32 {
+            rim.insert(key)
+        }
+    }
+    Topology { normals, areas, start, nbrs, rim }
+}
+
+pub fn Topology.ring(t: Topology, i: u64) -> [u32] {
+    let a = t.start[i].to_u64()
+    let b = t.start[i + 1u64].to_u64()
+    t.nbrs.view_of()[a..b]
+}
+
+pub fn Topology.bvh(t: Topology, m: ba_fluid_gpu.collider.TriangleMeshData) -> Vec<ba_fluid_gpu.collider.Node> {
+    let _ = t
+    ba_fluid_gpu.collider.mesh_bvh(m.vertices.view_of(), m.triangles.view_of())
+}
+
+priv fn sk_hash(x: i32, y: i32, z: i32, seed: u32) -> f32 {
+    let xu = std.i32.cast_unsigned(x)
+    let yu = std.i32.cast_unsigned(y)
+    let zu = std.i32.cast_unsigned(z)
+    let k0 = seed
+        ^ std.u32.wrapping_mul(xu, 747796405u32)
+        ^ std.u32.wrapping_mul(yu, 2891336453u32)
+        ^ std.u32.wrapping_mul(zu, 3639132858u32)
+    let shift = std.u32.wrapping_add(k0 >> 28u32, 4u32)
+    let k1 = std.u32.wrapping_mul((k0 >> shift) ^ k0, 277803737u32)
+    let v = ((k1 ^ (k1 >> 22u32)) >> 24u32).to_f32() / 255.0f32
+    v
+}
+
+priv fn sk_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+// Value noise fixed to the wall, as `retention` in collider_sdf.wgsl.
+priv fn sk_retention(p: [f32; 3], seed: u32) -> f32 {
+    let q = [
+        std.f32.floor(p[0]),
+        std.f32.floor(p[1]),
+        std.f32.floor(p[2]),
+    ]
+    let f = [p[0] - q[0], p[1] - q[1], p[2] - q[2]]
+    let t = [
+        f[0] * f[0] * (3.0f32 - 2.0f32 * f[0]),
+        f[1] * f[1] * (3.0f32 - 2.0f32 * f[1]),
+        f[2] * f[2] * (3.0f32 - 2.0f32 * f[2]),
+    ]
+    let xi = q[0].to_i32()
+    let yi = q[1].to_i32()
+    let zi = q[2].to_i32()
+    let x1 = std.i32.wrapping_add(xi, 1i32)
+    let y1 = std.i32.wrapping_add(yi, 1i32)
+    let z1 = std.i32.wrapping_add(zi, 1i32)
+    let v000 = sk_hash(xi, yi, zi, seed)
+    let v100 = sk_hash(x1, yi, zi, seed)
+    let v010 = sk_hash(xi, y1, zi, seed)
+    let v110 = sk_hash(x1, y1, zi, seed)
+    let v001 = sk_hash(xi, yi, z1, seed)
+    let v101 = sk_hash(x1, yi, z1, seed)
+    let v011 = sk_hash(xi, y1, z1, seed)
+    let v111 = sk_hash(x1, y1, z1, seed)
+    let p0 = sk_lerp(sk_lerp(v000, v100, t[0]), sk_lerp(v010, v110, t[0]), t[1])
+    let p1 = sk_lerp(sk_lerp(v001, v101, t[0]), sk_lerp(v011, v111, t[0]), t[1])
+    sk_lerp(p0, p1, t[2])
+}
+
+priv fn sk_smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ba_fluid_gpu.clamp_f32((x - a) / (b - a), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv struct Part {
+    priv gravity: [f32; 3]
+    priv h: Vec<f32>
+    priv wet: Vec<f32>
+    /// Film a full contact leaves behind: lanes that persist down a wall.
+    priv depth: Vec<f32>
+    priv pull: Vec<f32>
+    priv reach: Vec<f32>
+    priv speed: Vec<f32>
+    priv start: Vec<u32>
+    // Downhill neighbour, volume fraction, area-adjusted thickness ratio.
+    priv down: Vec<(u32, f32, f32)>
+    priv incoming: Vec<f32>
+    priv proposal: Vec<f32>
+    priv delta: Vec<f32>
+}
+
+priv fn Part.new(
+    m: ba_fluid_gpu.collider.TriangleMeshData,
+    t: Topology,
+    gravity: [f32; 3],
+    seed: u32,
+) -> Part {
+    let n = m.vertices.len()
+    let part = Part {
+        gravity,
+        h: Vec.filled<f32>(n, 0.0f32),
+        wet: Vec.filled<f32>(n, 0.0f32),
+        depth: Vec.with_capacity<f32>(n),
+        pull: Vec.with_capacity<f32>(n),
+        reach: Vec.with_capacity<f32>(n),
+        speed: Vec.filled<f32>(n, 0.0f32),
+        incoming: Vec.filled<f32>(n, 0.0f32),
+        proposal: Vec.filled<f32>(n, 0.0f32),
+        start: Vec.with_capacity<u32>(n + 1u64),
+        down: [],
+        delta: Vec.filled<f32>(n, 0.0f32),
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let p = m.vertices[i]
+        let normal = t.normals[i]
+        // Stretch the lanes along the fall line of a steep wall.
+        let tall = 0.026f32 + (0.21f32 - 0.026f32) * (1.0f32 - std.f32.abs(normal[2]))
+        let q = [p[0] / 0.026f32, p[1] / 0.026f32, p[2] / tall]
+        let q2 = ba_fluid_gpu.v3_scale(q, 2.7f32)
+        let pin = 0.68f32 * sk_retention(q, seed)
+            + 0.32f32 * sk_retention(q2, std.u32.wrapping_add(seed, 3049u32))
+        part.depth.push(
+            0.00010f32 + (0.00065f32 - 0.00010f32) * sk_smoothstep(0.22f32, 0.80f32, pin),
+        )
+        i += 1u64
+    }
+    part.set_gravity(m, t, gravity)
+    part
+}
+
+// Keep film and pinning in material coordinates. Only rebuild the
+// downhill stencil when rotation changes gravity in that frame.
+priv fn Part.set_gravity(
+    mut p: Part,
+    m: ba_fluid_gpu.collider.TriangleMeshData,
+    t: Topology,
+    gravity: [f32; 3],
+) {
+    p.gravity = gravity
+    p.down.clear()
+    p.pull.clear()
+    p.reach.clear()
+    p.start.clear()
+    p.start.push(0u32)
+    let n = m.vertices.len()
+    let i: u64 = 0u64
+    while i < n {
+        let vertex = m.vertices[i]
+        let normal = t.normals[i]
+        let gdot = ba_fluid_gpu.v3_dot(gravity, normal)
+        let slope = ba_fluid_gpu.v3_sub(gravity, ba_fluid_gpu.v3_scale(normal, gdot))
+        let pull = ba_fluid_gpu.v3_len(slope)
+        let first = p.down.len()
+        let total = 0.0f32
+        let reach = 0.0f32
+        if pull > 1.0e-4f32 {
+            let dir = ba_fluid_gpu.v3_scale(slope, 1.0f32 / pull)
+            let has_best = false
+            let best_j: u32 = 0u32
+            let best_along: f32 = 0.0f32
+            let best_len: f32 = 0.0f32
+            let ring = t.ring(i)
+            let ri: u64 = 0u64
+            while ri < ring.len() {
+                let j = ring[ri]
+                let e = ba_fluid_gpu.v3_sub(m.vertices[j.to_u64()], vertex)
+                let len = ba_fluid_gpu.v3_len(e)
+                if len <= 1.0e-9f32 {
+                    ri += 1u64
+                    continue
+                }
+                let along = std.f32.max(
+                    ba_fluid_gpu.v3_dot(ba_fluid_gpu.v3_scale(e, 1.0f32 / len), dir),
+                    0.0f32,
+                )
+                if along > 0.55f32 {
+                    let a2 = along * along
+                    let a4 = a2 * a2
+                    let w = a4 * a2
+                    p.down.push((j, w, 0.0f32))
+                    total += w
+                    reach += w * along * len
+                } else if along > 1.0e-2f32 {
+                    if !has_best || along > best_along {
+                        best_j = j
+                        best_along = along
+                        best_len = len
+                        has_best = true
+                    }
+                }
+                ri += 1u64
+            }
+            if total == 0.0f32 && has_best {
+                let a2 = best_along * best_along
+                let a4 = a2 * a2
+                let w = std.f32.max(a4 * a2, 1.0e-6f32)
+                p.down.push((best_j, w, 0.0f32))
+                total = w
+                reach = w * best_along * best_len
+            }
+        }
+        let k: u64 = first
+        while k < p.down.len() {
+            let entry = p.down[k]
+            let j = entry.0
+            let share = entry.1 / total
+            let ratio = share * t.areas[i] / std.f32.max(t.areas[j.to_u64()], SK_F32_MIN_POSITIVE)
+            p.down[k] = (j, share, ratio)
+            k += 1u64
+        }
+        if total > 0.0f32 {
+            p.pull.push(pull)
+        } else {
+            p.pull.push(0.0f32)
+        }
+        if total > 0.0f32 {
+            p.reach.push(std.f32.max(reach / total, 1.0e-9f32))
+        } else {
+            p.reach.push(1.0f32)
+        }
+        p.start.push(p.down.len().to_u32())
+        i += 1u64
+    }
+}
+
+// Lubrication speed is rho |g_t| h^2 / (3 mu). Only the Courant
+// number divides by the mean projected distance to downstream nodes.
+priv fn Part.step(
+    mut p: Part,
+    cells: [[f32; 4]],
+    dt: f32,
+    fluid: ba_fluid_gpu.config.LiquidConfig,
+) fails { ba_fluid_gpu.FluidError } {
+    // Thin wall films creep at low shear rate; match collider_sdf.wgsl's
+    // 0.045 Pa s wall-film viscosity floor so low-viscosity bulk liquids
+    // cannot race ahead of free-falling droplets.
+    let mobility = fluid.rest_density
+        / (3.0f32 * std.f32.max(fluid.viscosity, SK_MIN_WALL_VISCOSITY))
+    let n = p.h.len()
+    let i: u64 = 0u64
+    while i < n {
+        p.speed[i] = 0.0f32
+        i += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < n {
+        let cell = cells[ci]
+        let clamped = ba_fluid_gpu.clamp_f32(cell[0], 0.0f32, 1.0f32) * p.depth[ci]
+        p.h[ci] = std.f32.max(p.h[ci], clamped)
+        ci += 1u64
+    }
+    // The fastest moving front can change after any accepted transfer.
+    // Recompute its CFL interval instead of clipping the travelled
+    // distance to a fixed number of edges per frame. Saturated sinks
+    // cannot accept volume and must not force tiny idle steps.
+    let remaining = dt.to_f64()
+    while remaining > 0.0f64 {
+        let fastest = 0.0f32
+        let ri: u64 = 0u64
+        while ri < n {
+            let h = p.h[ri]
+            let rate = mobility * p.pull[ri] * h * h / p.reach[ri]
+            p.proposal[ri] = rate
+            if rate > fastest {
+                let a = p.start[ri].to_u64()
+                let b = p.start[ri + 1u64].to_u64()
+                let any = false
+                let k = a
+                while k < b {
+                    let j = p.down[k].0
+                    if p.h[j.to_u64()] < SK_MAX_FILM {
+                        any = true
+                    }
+                    k += 1u64
+                }
+                if any {
+                    fastest = rate
+                }
+            }
+            ri += 1u64
+        }
+        if fastest == 0.0f32 {
+            break
+        }
+        let sub = std.f64.min(remaining, 0.3f64 / fastest.to_f64())
+        let next = remaining - sub
+        if !std.f64.is_finite(sub)
+            || sub <= 0.0f64
+            || !std.f64.is_finite(next)
+            || next >= remaining
+        {
+            fail ba_fluid_gpu.err_config("wetting runoff CFL cannot make time progress; check clipped edges and fluid parameters")
+        }
+        remaining = next
+        let fi: u64 = 0u64
+        while fi < n {
+            p.incoming[fi] = 0.0f32
+            fi += 1u64
+        }
+        let oi: u64 = 0u64
+        while oi < n {
+            let out = p.h[oi] * p.proposal[oi] * sub.to_f32()
+            p.proposal[oi] = out
+            if out > 0.0f32 {
+                let a = p.start[oi].to_u64()
+                let b = p.start[oi + 1u64].to_u64()
+                let k = a
+                while k < b {
+                    let entry = p.down[k]
+                    let j = entry.0.to_u64()
+                    p.incoming[j] = p.incoming[j] + out * entry.2
+                    k += 1u64
+                }
+            }
+            oi += 1u64
+        }
+        // Each receiver publishes a common acceptance fraction. Rejected
+        // volume stays at its donor; accepted volume is area weighted.
+        let ai: u64 = 0u64
+        while ai < n {
+            let take = p.incoming[ai]
+            if take > 0.0f32 {
+                p.incoming[ai] = ba_fluid_gpu.clamp_f32(
+                    (SK_MAX_FILM - p.h[ai]) / take,
+                    0.0f32,
+                    1.0f32,
+                )
+            } else {
+                p.incoming[ai] = 0.0f32
+            }
+            ai += 1u64
+        }
+        let di: u64 = 0u64
+        while di < n {
+            p.delta[di] = 0.0f32
+            di += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < n {
+            let out = p.proposal[pi]
+            if out > 0.0f32 {
+                let sent = 0.0f32
+                let a = p.start[pi].to_u64()
+                let b = p.start[pi + 1u64].to_u64()
+                let k = a
+                while k < b {
+                    let entry = p.down[k]
+                    let j = entry.0.to_u64()
+                    let moved = out * p.incoming[j]
+                    sent += moved * entry.1
+                    p.delta[j] = p.delta[j] + moved * entry.2
+                    k += 1u64
+                }
+                p.delta[pi] = p.delta[pi] - sent
+                p.speed[pi] = p.speed[pi] + sent / p.h[pi] * p.reach[pi] / dt
+            }
+            pi += 1u64
+        }
+        let hi: u64 = 0u64
+        while hi < n {
+            p.h[hi] = p.h[hi] + p.delta[hi]
+            hi += 1u64
+        }
+    }
+    let dry = std.f32.exp(-0.35f32 * dt)
+    let fade = std.f32.exp(-0.08f32 * dt)
+    let si: u64 = 0u64
+    while si < n {
+        let cell = cells[si]
+        p.h[si] = p.h[si] * dry
+        let c0 = ba_fluid_gpu.clamp_f32(cell[0], 0.0f32, 1.0f32)
+        let w0 = std.f32.max(p.wet[si] * fade, c0)
+        p.wet[si] = std.f32.max(w0, sk_smoothstep(0.00002f32, 0.00030f32, p.h[si]))
+        si += 1u64
+    }
+}
+
+/// The part of receiver wetting the GPU cannot advance: it has no mesh
+/// adjacency. Contacts are still found per substep on the GPU.
+pub struct Film {
+    priv frame: u32
+    priv parts: Vec<Part>
+}
+
+pub fn Film.default() -> Film {
+    Film { frame: 0u32, parts: [] }
+}
+
+/// Advance every skin film to `frame` and replace the contact samples the
+/// GPU keeps for them by [thickness, runoff speed, 0, wet mask].
+pub fn Film.advance(
+    mut film: Film,
+    charts: [Chart],
+    mut cells: Vec<[f32; 4]>,
+    frame: u32,
+    domain: ba_fluid_gpu.config.DomainConfig,
+) fails { ba_fluid_gpu.FluidError } {
+    let skin_count = 0u64
+    for chart in charts {
+        if Chart.is_skin(chart) {
+            skin_count += 1u64
+        }
+    }
+    let stale = film.parts.len() != skin_count || frame < film.frame
+    if !stale {
+        let si: u64 = 0u64
+        for chart in charts {
+            if Chart.is_skin(chart) {
+                match chart.owner.shape {
+                    .TriangleMesh(mesh) => {
+                        if film.parts[si].h.len() != mesh.vertices.len() {
+                            stale = true
+                        }
+                    }
+                    _ => {}
+                }
+                si += 1u64
+            }
+        }
+    }
+    if stale {
+        film.frame = 0u32
+        let rebuilt: Vec<Part> = Vec.with_capacity<Part>(skin_count)
+        let si2: u64 = 0u64
+        for chart in charts {
+            if Chart.is_skin(chart) {
+                match chart.owner.shape {
+                    .TriangleMesh(mesh) => {
+                        let topo = Topology.new(mesh, chart.normals.view_of())
+                        let pose = chart.owner.pose(frame.to_f64(), domain.frame_dt())
+                        let gravity = ba_fluid_gpu.q_rotate(
+                            ba_fluid_gpu.q_conj(pose.rotation),
+                            domain.gravity,
+                        )
+                        let seed = std.u32.wrapping_mul(1597334677u32, si2.to_u32() + 1u32)
+                        rebuilt.push(Part.new(mesh, topo, gravity, seed))
+                    }
+                    _ => {}
+                }
+                si2 += 1u64
+            }
+        }
+        film.parts = rebuilt
+    }
+    let elapsed = (frame - film.frame).to_f32() * domain.frame_dt()
+    let offset: u64 = 0u64
+    let si3: u64 = 0u64
+    for chart in charts {
+        if Chart.is_skin(chart) {
+            match chart.owner.shape {
+                .TriangleMesh(mesh) => {
+                    let topo = Topology.new(mesh, chart.normals.view_of())
+                    let pose = chart.owner.pose(frame.to_f64(), domain.frame_dt())
+                    let gravity = ba_fluid_gpu.q_rotate(
+                        ba_fluid_gpu.q_conj(pose.rotation),
+                        domain.gravity,
+                    )
+                    if !sk_v3_eq(film.parts[si3].gravity, gravity) {
+                        film.parts[si3].set_gravity(mesh, topo, gravity)
+                    }
+                    let n = film.parts[si3].h.len()
+                    let slice = cells.view_of()[offset..offset + n]
+                    if elapsed > 0.0f32 {
+                        let res = try film.parts[si3].step(slice, elapsed, domain.liquid)
+                        match res {
+                            .Ok(_) => {}
+                            .Err(e) => {
+                                // Never expose partially advanced skins on a repeat read.
+                                film.parts.clear()
+                                fail e
+                            }
+                        }
+                    }
+                    let ci: u64 = 0u64
+                    while ci < n {
+                        cells[offset + ci] = [
+                            film.parts[si3].h[ci],
+                            film.parts[si3].speed[ci],
+                            0.0f32,
+                            film.parts[si3].wet[ci],
+                        ]
+                        ci += 1u64
+                    }
+                }
+                _ => {}
+            }
+            si3 += 1u64
+        }
+        offset += chart.cells()
+    }
+    film.frame = frame
+}
+
+priv fn sk_feather(x: f32) -> f32 {
+    sk_smoothstep(SK_ISO, SK_ISO + 0.07f32, x)
+}
+
+// The back vertex immediately follows the front, as film_surface.rs.
+priv fn sk_shell_vertex(
+    mut out: ba_fluid_gpu.Surface,
+    pose: ba_fluid_gpu.collider.ColliderPose,
+    p: [f32; 3],
+    n: [f32; 3],
+    height: f32,
+    thickness: f32,
+    mask: f32,
+) -> u32 {
+    let id = out.mesh.positions.len().to_u32()
+    let base = ba_fluid_gpu.v3_add(p, ba_fluid_gpu.v3_scale(n, 0.00004f32))
+    let top = ba_fluid_gpu.v3_add(
+        base,
+        ba_fluid_gpu.v3_scale(n, std.f32.max(height, 1.0e-6f32)),
+    )
+    let world_top = pose.world(top)
+    out.mesh.positions.push(world_top)
+    out.mesh.velocities.push(pose.velocity(world_top))
+    let world_base = pose.world(base)
+    out.mesh.positions.push(world_base)
+    out.mesh.velocities.push(pose.velocity(world_base))
+    let back = ba_fluid_gpu.q_rotate(pose.rotation, ba_fluid_gpu.v3_neg(n))
+    out.mesh.normals.push([0.0f32, 0.0f32, 0.0f32])
+    out.mesh.normals.push(back)
+    out.scalars[0].values.push(thickness)
+    out.scalars[0].values.push(thickness)
+    out.scalars[1].values.push(mask)
+    out.scalars[1].values.push(mask)
+    id
+}
+
+priv fn sk_shell_cap(mut out: ba_fluid_gpu.Surface, a: u32, b: u32, c: u32) {
+    out.mesh.indices.push(a)
+    out.mesh.indices.push(b)
+    out.mesh.indices.push(c)
+    out.mesh.indices.push(a + 1u32)
+    out.mesh.indices.push(c + 1u32)
+    out.mesh.indices.push(b + 1u32)
+}
+
+priv fn sk_shell_wall(mut out: ba_fluid_gpu.Surface, a: u32, b: u32) {
+    out.mesh.indices.push(b)
+    out.mesh.indices.push(a)
+    out.mesh.indices.push(a + 1u32)
+    out.mesh.indices.push(b)
+    out.mesh.indices.push(a + 1u32)
+    out.mesh.indices.push(b + 1u32)
+}
+
+/// A closed shell over the wet part of the mesh. The contact line is the
+/// iso-contour of a smoothed wetness, so it cuts through triangles and
+/// never follows their edges.
+pub fn skin_surface(
+    m: ba_fluid_gpu.collider.TriangleMeshData,
+    t: Topology,
+    cells: [[f32; 4]],
+    pose: ba_fluid_gpu.collider.ColliderPose,
+    mut out: ba_fluid_gpu.Surface,
+) {
+    let n = m.vertices.len()
+    let wet_any = false
+    let wi: u64 = 0u64
+    while wi < n {
+        let c = cells[wi]
+        if c[0] > 1.0e-6f32 || c[3] > 0.02f32 {
+            wet_any = true
+        }
+        wi += 1u64
+    }
+    if !wet_any {
+        return
+    }
+    // signal, visible height, mask: the three channels of `filter`.
+    let field = Vec.with_capacity<[f32; 3]>(n)
+    let fi: u64 = 0u64
+    while fi < n {
+        let c = cells[fi]
+        let height = c[0]
+        let mask = ba_fluid_gpu.clamp_f32(c[3], 0.0f32, 1.0f32)
+        let signal = if height > 1.0e-6f32 || mask > 0.02f32 {
+            let m1 = std.f32.max(mask, height / 0.00045f32)
+            let m2 = std.f32.min(m1, 1.0f32)
+            0.4f32 + 0.6f32 * std.f32.sqrt(m2)
+        } else {
+            0.0f32
+        }
+        field.push([signal, std.f32.max(height, mask * 0.00042f32), mask])
+        fi += 1u64
+    }
+    let smooth_iter: u32 = 0u32
+    while smooth_iter < 2u32 {
+        let old = field.clone()
+        let i: u64 = 0u64
+        while i < n {
+            let ring = t.ring(i)
+            if ring.len() > 0u64 {
+                let sum: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                let ri: u64 = 0u64
+                while ri < ring.len() {
+                    let j = ring[ri].to_u64()
+                    let o = old[j]
+                    sum[0] += o[0]
+                    sum[1] += o[1]
+                    sum[2] += o[2]
+                    ri += 1u64
+                }
+                let inv = 1.0f32 / ring.len().to_f32()
+                let mean: [f32; 3] = [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+                let o = old[i]
+                field[i] = [
+                    0.5f32 * (o[0] + mean[0]),
+                    0.5f32 * (o[1] + mean[1]),
+                    0.5f32 * (o[2] + mean[2]),
+                ]
+            }
+            i += 1u64
+        }
+        smooth_iter += 1u32
+    }
+    let first = out.mesh.positions.len()
+    let first_index = out.mesh.indices.len()
+    let own = Vec.filled<u32>(n, SK_EMPTY)
+    let cuts = std.Map.new<u64, u32>()
+    let tri_i: u64 = 0u64
+    while tri_i < m.triangles.len() {
+        let tri = m.triangles[tri_i]
+        let flags: [bool; 3] = [
+            field[tri[0].to_u64()][0] > SK_ISO,
+            field[tri[1].to_u64()][0] > SK_ISO,
+            field[tri[2].to_u64()][0] > SK_ISO,
+        ]
+        if !(flags[0] || flags[1] || flags[2]) {
+            tri_i += 1u64
+            continue
+        }
+        out.mesh.active_cells += 1u32
+        // Polygon vertex and whether the edge leaving it lies on the mesh
+        // edge `k` (true) or on the contact line (false).
+        let poly_id: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+        let poly_k: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+        let poly_edge: [bool; 4] = [false, false, false, false]
+        let count: u64 = 0u64
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let a = tri[k]
+            let b = tri[(k + 1u64) % 3u64]
+            if flags[k] {
+                if own[a.to_u64()] == SK_EMPTY {
+                    let f = field[a.to_u64()]
+                    let fade = sk_feather(f[0])
+                    let ca = cells[a.to_u64()]
+                    let cm = ba_fluid_gpu.clamp_f32(ca[3], 0.0f32, 1.0f32)
+                    let mask = std.f32.min(std.f32.max(cm, f[2]), 1.0f32) * fade
+                    let pa = m.vertices[a.to_u64()]
+                    let na = t.normals[a.to_u64()]
+                    own[a.to_u64()] = sk_shell_vertex(
+                        mut out,
+                        pose,
+                        pa,
+                        na,
+                        f[1] * fade,
+                        ca[0],
+                        mask,
+                    )
+                }
+                poly_id[count] = own[a.to_u64()]
+                poly_k[count] = k.to_u32()
+                poly_edge[count] = true
+                count += 1u64
+            }
+            if flags[k] != flags[(k + 1u64) % 3u64] {
+                let lo = ba_fluid_gpu.min_u32(a, b)
+                let hi = ba_fluid_gpu.max_u32(a, b)
+                let key = (lo.to_u64() << 32u64) | hi.to_u64()
+                let id: u32 = 0u32
+                if cuts.lookup(key) is .Some(existing) {
+                    id = existing
+                } else {
+                    let fa = field[lo.to_u64()][0]
+                    let fb = field[hi.to_u64()][0]
+                    let s = ba_fluid_gpu.clamp_f32((SK_ISO - fa) / (fb - fa), 0.01f32, 0.99f32)
+                    let nl = t.normals[lo.to_u64()]
+                    let nh = t.normals[hi.to_u64()]
+                    let normal = sk_try_normalize_or(ba_fluid_gpu.v3_lerp(nl, nh, s), nl)
+                    let pl = m.vertices[lo.to_u64()]
+                    let ph = m.vertices[hi.to_u64()]
+                    id = sk_shell_vertex(
+                        mut out,
+                        pose,
+                        ba_fluid_gpu.v3_lerp(pl, ph, s),
+                        normal,
+                        0.0f32,
+                        0.0f32,
+                        0.0f32,
+                    )
+                    cuts.insert(key, id)
+                }
+                poly_id[count] = id
+                poly_k[count] = k.to_u32()
+                poly_edge[count] = !flags[k]
+                count += 1u64
+            }
+            k += 1u64
+        }
+        let ci: u64 = 2u64
+        while ci < count {
+            sk_shell_cap(mut out, poly_id[0], poly_id[ci - 1u64], poly_id[ci])
+            ci += 1u64
+        }
+        let wi2: u64 = 0u64
+        while wi2 < count {
+            let a = poly_id[wi2]
+            let b = poly_id[(wi2 + 1u64) % count]
+            let kk = poly_k[wi2].to_u64()
+            let u = tri[kk]
+            let v = tri[(kk + 1u64) % 3u64]
+            let lo = ba_fluid_gpu.min_u32(u, v)
+            let hi = ba_fluid_gpu.max_u32(u, v)
+            let key = (lo.to_u64() << 32u64) | hi.to_u64()
+            if !poly_edge[wi2] || t.rim.contains(key) {
+                sk_shell_wall(mut out, a, b)
+            }
+            wi2 += 1u64
+        }
+        tri_i += 1u64
+    }
+    // The free surface is shaded as the wall is, tilted by the relief of
+    // the film alone: the facets of a coarse smooth mesh must not return.
+    let pairs = (out.mesh.positions.len() - first) / 2u64
+    let relief = Vec.filled<[[f32; 3]; 2]>(
+        pairs,
+        [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]],
+    )
+    let idx_end = out.mesh.indices.len()
+    let ii = first_index
+    while ii + 2u64 < idx_end {
+        let a = out.mesh.indices[ii].to_u64()
+        let b = out.mesh.indices[ii + 1u64].to_u64()
+        let c = out.mesh.indices[ii + 2u64].to_u64()
+        if (a % 2u64) == (first % 2u64)
+            && (b % 2u64) == (first % 2u64)
+            && (c % 2u64) == (first % 2u64)
+        {
+            let tri_ids = [a, b, c]
+            let side: u64 = 0u64
+            while side < 2u64 {
+                let pa = out.mesh.positions[a + side]
+                let pb = out.mesh.positions[b + side]
+                let pc = out.mesh.positions[c + side]
+                let x = ba_fluid_gpu.v3_cross(
+                    ba_fluid_gpu.v3_sub(pb, pa),
+                    ba_fluid_gpu.v3_sub(pc, pa),
+                )
+                let ci3: u64 = 0u64
+                while ci3 < 3u64 {
+                    let corner = tri_ids[ci3]
+                    let pair_idx = (corner - first) / 2u64
+                    relief[pair_idx][side] = ba_fluid_gpu.v3_add(relief[pair_idx][side], x)
+                    ci3 += 1u64
+                }
+                side += 1u64
+            }
+        }
+        ii += 3u64
+    }
+    let pair_i: u64 = 0u64
+    while pair_i < pairs {
+        let i = first + 2u64 * pair_i
+        let shade = ba_fluid_gpu.v3_neg(out.mesh.normals[i + 1u64])
+        let top = sk_normalize_or_zero(relief[pair_i][0])
+        let wall = sk_normalize_or_zero(relief[pair_i][1])
+        let tilt = ba_fluid_gpu.v3_sub(top, wall)
+        let n = sk_try_normalize_or(ba_fluid_gpu.v3_add(shade, tilt), shade)
+        out.mesh.normals[i] = n
+        pair_i += 1u64
+    }
+}

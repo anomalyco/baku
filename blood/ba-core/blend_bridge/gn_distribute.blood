@@ -1,0 +1,722 @@
+namespace ba_core.blend_bridge.gn_distribute
+
+//! Distribute Points on Faces: the corner-triangle sampling, Poisson
+//! elimination and attribute propagation of
+//! node_geo_distribute_points_on_faces.cc.
+
+pub struct Rng {
+    x: u64
+}
+
+@overflow(wrap)
+pub fn Rng.new(seed: u32) -> Rng {
+    return Rng {
+        x: (seed.to_u64() << 16u64) | 0x330Eu64
+    }
+}
+
+@overflow(wrap)
+priv fn Rng.step(mut r: Rng) {
+    r.x = (0x5DEECE66Du64 * r.x + 0xBu64) & 0x0000_FFFF_FFFF_FFFFu64
+}
+
+@overflow(wrap)
+pub fn Rng.skip(mut r: Rng, n: u64) {
+    let i = 0u64
+    while i < n {
+        Rng.step(mut r)
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn Rng.get_float(mut r: Rng) -> f32 {
+    Rng.step(mut r)
+    let value = (r.x >> 17u64).to_u32().to_i32().to_u32()
+    return value.to_f32() / 2147483648.0f32
+}
+
+@overflow(wrap)
+pub fn Rng.round_probabilistic(mut r: Rng, x: f32) -> i32 {
+    let fract = x - x.floor()
+    let round_up = fract > Rng.get_float(mut r)
+    return x.to_i32() + (if round_up { 1i32 } else { 0i32 })
+}
+
+@overflow(wrap)
+pub fn Rng.barycentric(mut r: Rng) -> [f32; 3] {
+    let rand1 = Rng.get_float(mut r)
+    let rand2 = Rng.get_float(mut r)
+    if rand1 + rand2 > 1.0f32 {
+        rand1 = 1.0f32 - rand1
+        rand2 = 1.0f32 - rand2
+    }
+    return [rand1, rand2, 1.0f32 - rand1 - rand2]
+}
+
+/// Triangle corners of a mesh, as `Mesh::corner_tris` caches them.
+pub fn corner_tris(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> Result<Vec<[u64; 3]>, ba_core.Error> {
+    let out = Vec.new<[u64; 3]>()
+    let local = Vec.new<[u64; 3]>()
+    let face = 0u64
+    while face < geo.face_count() {
+        let start = geo.face_offsets[face].to_u64()
+        let end = geo.face_offsets[face + 1u64].to_u64()
+        let count = end - start
+        if !ba_core.blend_bridge.corner_tris.corner_tris(
+            count,
+            { i => geo.positions[geo.corner_verts[start + i].to_u64()] },
+            mut local,
+        ) {
+            return ba_core.bail("unsupported face triangulation")
+        }
+        let ti = 0u64
+        while ti < local.len() {
+            let tri = local[ti]
+            out.push([start + tri[0], start + tri[1], start + tri[2]])
+            ti += 1u64
+        }
+        face += 1u64
+    }
+    return .Ok(out)
+}
+
+/// Same as `corner_tris`, paired with the face each triangle belongs to.
+pub fn corner_tris_with_faces(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+) -> Result<(Vec<[u64; 3]>, Vec<u64>), ba_core.Error> {
+    let out = Vec.new<[u64; 3]>()
+    let faces = Vec.new<u64>()
+    let local = Vec.new<[u64; 3]>()
+    let face = 0u64
+    while face < geo.face_count() {
+        let start = geo.face_offsets[face].to_u64()
+        let end = geo.face_offsets[face + 1u64].to_u64()
+        let count = end - start
+        if !ba_core.blend_bridge.corner_tris.corner_tris(
+            count,
+            { i => geo.positions[geo.corner_verts[start + i].to_u64()] },
+            mut local,
+        ) {
+            return ba_core.bail("unsupported face triangulation")
+        }
+        let ti = 0u64
+        while ti < local.len() {
+            let tri = local[ti]
+            out.push([start + tri[0], start + tri[1], start + tri[2]])
+            faces.push(face)
+            ti += 1u64
+        }
+        face += 1u64
+    }
+    return .Ok((out, faces))
+}
+
+priv fn area_tri_v3(v1: [f32; 3], v2: [f32; 3], v3: [f32; 3]) -> f32 {
+    let n1 = [v1[0] - v2[0], v1[1] - v2[1], v1[2] - v2[2]]
+    let n2 = [v2[0] - v3[0], v2[1] - v3[1], v2[2] - v3[2]]
+    let n = [
+        n1[1] * n2[2] - n1[2] * n2[1],
+        n1[2] * n2[0] - n1[0] * n2[2],
+        n1[0] * n2[1] - n1[1] * n2[0],
+    ]
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+    return len * 0.5f32
+}
+
+priv fn mix3_vec(w: [f32; 3], v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> [f32; 3] {
+    let out = [0.0f32; 3]
+    let k = 0u64
+    while k < 3u64 {
+        out[k] = w[0] * v0[k] + w[1] * v1[k] + w[2] * v2[k]
+        k += 1u64
+    }
+    return out
+}
+
+priv fn mix3_data(
+    w: [f32; 3],
+    data: ba_core.blend_bridge.mesh_nodes.Data,
+    i0: u64,
+    i1: u64,
+    i2: u64,
+) -> ba_core.blend_bridge.mesh_nodes.Data {
+    return match data {
+        .Bool(v) => {
+            let x = if v[i0] { 1.0f32 } else { 0.0f32 }
+            let y = if v[i1] { 1.0f32 } else { 0.0f32 }
+            let z = if v[i2] { 1.0f32 } else { 0.0f32 }
+            ba_core.blend_bridge.mesh_nodes.Data.Bool(
+                Vec.filled<bool>(1u64, w[0] * x + w[1] * y + w[2] * z >= 0.5f32)
+            )
+        }
+        .Int(v) => {
+            let x = w[0] * v[i0].to_f32() + w[1] * v[i1].to_f32() + w[2] * v[i2].to_f32()
+            ba_core.blend_bridge.mesh_nodes.Data.Int(Vec.filled<i32>(1u64, round_i32(x)))
+        }
+        .Float(v) => {
+            let value = w[0] * v[i0] + w[1] * v[i1] + w[2] * v[i2]
+            ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.filled<f32>(1u64, value))
+        }
+        .Vector(v) => {
+            let value = mix3_vec(w, v[i0], v[i1], v[i2])
+            ba_core.blend_bridge.mesh_nodes.Data.Vector(Vec.filled<[f32; 3]>(1u64, value))
+        }
+        .Color(v) => {
+            let a = v[i0]
+            let b = v[i1]
+            let c = v[i2]
+            let value = [
+                w[0] * a[0] + w[1] * b[0] + w[2] * c[0],
+                w[0] * a[1] + w[1] * b[1] + w[2] * c[1],
+                w[0] * a[2] + w[1] * b[2] + w[2] * c[2],
+                w[0] * a[3] + w[1] * b[3] + w[2] * c[3],
+            ]
+            ba_core.blend_bridge.mesh_nodes.Data.Color(Vec.filled<[f32; 4]>(1u64, value))
+        }
+    }
+}
+
+priv fn round_i32(x: f32) -> i32 {
+    // C++ `std::round`: halfway cases away from zero.
+    if x >= 0.0f32 {
+        return (x + 0.5f32).floor().to_i32()
+    } else {
+        return (x - 0.5f32).ceil().to_i32()
+    }
+}
+
+pub struct PointSample {
+    pub positions: Vec<[f32; 3]>,
+    pub bary: Vec<[f32; 3]>,
+    pub tri: Vec<u64>
+}
+
+/// `calc_tri_point_offsets`, `sample_bary_coords`, Poisson elimination.
+pub fn sample_points(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    densities: Option<[f32]>,
+    constant_density: Option<f32>,
+    seed: i32,
+    poisson: Option<(f32, [f32])>,
+) -> Result<Option<PointSample>, ba_core.Error> {
+    let tris = corner_tris(geo)?
+    let counts = Vec.with_capacity<i32>(tris.len())
+    let seed_u = seed.to_u32()
+    let tri_i = 0u64
+    while tri_i < tris.len() {
+        let tri = tris[tri_i]
+        let density: f32 = if densities is .Some(d) {
+            (d[tri[0]] + d[tri[1]] + d[tri[2]]) / 3.0f32
+        } else if constant_density is .Some(cd) {
+            cd
+        } else {
+            return ba_core.bail("missing density")
+        }
+        let area = area_tri_v3(
+            geo.positions[geo.corner_verts[tri[0]].to_u64()],
+            geo.positions[geo.corner_verts[tri[1]].to_u64()],
+            geo.positions[geo.corner_verts[tri[2]].to_u64()],
+        )
+        let tri_seed = ba_core.blend_bridge.node_noise.hash2(tri_i.to_u32(), seed_u)
+        let rng = Rng.new(tri_seed)
+        counts.push(Rng.round_probabilistic(mut rng, area * density))
+        tri_i += 1u64
+    }
+    let total = 0u64
+    let ci = 0u64
+    while ci < counts.len() {
+        let raw = counts[ci]
+        let c: i32 = if raw < 0i32 { 0i32 } else { raw }
+        total += c.to_u64()
+        ci += 1u64
+    }
+    if total == 0u64 {
+        return .Ok(.None)
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(total)
+    let bary = Vec.with_capacity<[f32; 3]>(total)
+    let tri_indices = Vec.with_capacity<u64>(total)
+    let tri_i2 = 0u64
+    while tri_i2 < tris.len() {
+        let raw = counts[tri_i2]
+        let count = (if raw < 0i32 { 0i32 } else { raw }).to_u64()
+        if count == 0u64 {
+            tri_i2 += 1u64
+            continue
+        }
+        let tri = tris[tri_i2]
+        let v0 = geo.positions[geo.corner_verts[tri[0]].to_u64()]
+        let v1 = geo.positions[geo.corner_verts[tri[1]].to_u64()]
+        let v2 = geo.positions[geo.corner_verts[tri[2]].to_u64()]
+        let tri_seed = ba_core.blend_bridge.node_noise.hash2(tri_i2.to_u32(), seed_u)
+        let rng = Rng.new(tri_seed)
+        Rng.skip(mut rng, 1u64)
+        let k = 0u64
+        while k < count {
+            let b = Rng.barycentric(mut rng)
+            positions.push(mix3_vec(b, v0, v1, v2))
+            bary.push(b)
+            tri_indices.push(tri_i2)
+            k += 1u64
+        }
+        tri_i2 += 1u64
+    }
+    if poisson is .Some((min_dist, density_factors)) {
+        if min_dist > 0.0f32 {
+            let radius_sq = min_dist * min_dist
+            let mask = Vec.filled<bool>(positions.len(), false)
+            let i = 0u64
+            while i < positions.len() {
+                if !mask[i] {
+                    let p = positions[i]
+                    let j = 0u64
+                    while j < positions.len() {
+                        let q = positions[j]
+                        let dx = p[0] - q[0]
+                        let dy = p[1] - q[1]
+                        let dz = p[2] - q[2]
+                        let d2 = dx * dx + dy * dy + dz * dz
+                        if j != i && d2 <= radius_sq {
+                            mask[j] = true
+                        }
+                        j += 1u64
+                    }
+                }
+                i += 1u64
+            }
+            let elim = mask
+            let i2 = 0u64
+            while i2 < positions.len() {
+                if !elim[i2] {
+                    let tri = tris[tri_indices[i2]]
+                    let b = bary[i2]
+                    let v0 = density_factors[tri[0]]
+                    let v1 = density_factors[tri[1]]
+                    let v2 = density_factors[tri[2]]
+                    let probability = v0 * b[0] + v1 * b[1] + v2 * b[2]
+                    let hash = ba_core.blend_bridge.node_noise.hash_float_to_float3(b)
+                    if hash > probability {
+                        elim[i2] = true
+                    }
+                }
+                i2 += 1u64
+            }
+            let ri = positions.len()
+            while ri > 0u64 {
+                ri -= 1u64
+                if elim[ri] {
+                    let last = positions.len() - 1u64
+                    positions.swap(ri, last)
+                    positions.truncate(last)
+                    let last2 = bary.len() - 1u64
+                    bary.swap(ri, last2)
+                    bary.truncate(last2)
+                    let last3 = tri_indices.len() - 1u64
+                    tri_indices.swap(ri, last3)
+                    tri_indices.truncate(last3)
+                }
+            }
+            if positions.is_empty() {
+                return .Ok(.None)
+            }
+        }
+    }
+    return .Ok(.Some(PointSample {
+        positions: positions,
+        bary: bary,
+        tri: tri_indices,
+    }))
+}
+
+priv fn is_mesh_builtin(name: str) -> bool {
+    return match name {
+        "position" | "material_index" | ".edge_verts" | ".corner_vert" | ".corner_edge" | "sharp_face" | "sharp_edge" => true,
+        _ => false,
+    }
+}
+
+priv fn is_pointcloud_builtin(name: str) -> bool {
+    return match name {
+        "position" | "radius" => true,
+        _ => false,
+    }
+}
+
+priv fn nd_all(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    name: str,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    count: u64,
+) -> Result<bool, ba_core.Error> {
+    let _ = count
+    match geo.attr(name) {
+        .Some(attr) => {
+            if attr.domain != domain {
+                return ba_core.bail("unsupported sharpness attribute")
+            }
+            match attr.data {
+                .Bool(v) => {
+                    if v.len() == 0u64 {
+                        return .Ok(false)
+                    }
+                    let i = 0u64
+                    while i < v.len() {
+                        if !v[i] {
+                            return .Ok(false)
+                        }
+                        i += 1u64
+                    }
+                    return .Ok(true)
+                }
+                _ => return ba_core.bail("unsupported sharpness attribute")
+            }
+        }
+        .None => return .Ok(false)
+    }
+}
+
+pub fn normal_domain(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> Result<u8, ba_core.Error> {
+    if geo.face_count() == 0u64 {
+        return .Ok(0u8)
+    }
+    if nd_all(
+        geo,
+        "sharp_face",
+        ba_core.blend_bridge.mesh_nodes.Domain.Face,
+        geo.face_count(),
+    )? {
+        return .Ok(1u8)
+    }
+    if nd_all(
+        geo,
+        "sharp_edge",
+        ba_core.blend_bridge.mesh_nodes.Domain.Edge,
+        geo.edges.len(),
+    )? {
+        return .Ok(1u8)
+    }
+    let faces_any: bool = match geo.attr("sharp_face") {
+        .Some(attr) => match attr.data {
+            .Bool(v) => {
+                let any = false
+                let i = 0u64
+                while i < v.len() {
+                    if v[i] {
+                        any = true
+                    }
+                    i += 1u64
+                }
+                any
+            }
+            _ => false
+        }
+        .None => false
+    }
+    let edges_any: bool = match geo.attr("sharp_edge") {
+        .Some(attr) => match attr.data {
+            .Bool(v) => {
+                let any = false
+                let i = 0u64
+                while i < v.len() {
+                    if v[i] {
+                        any = true
+                    }
+                    i += 1u64
+                }
+                any
+            }
+            _ => false
+        }
+        .None => false
+    }
+    if !faces_any && !edges_any {
+        return .Ok(0u8)
+    } else {
+        return .Ok(2u8)
+    }
+}
+
+pub struct DistributeOutput {
+    pub geo: ba_core.blend_bridge.mesh_nodes.Geo
+}
+
+priv fn put_attr(
+    mut attrs: Vec<ba_core.blend_bridge.mesh_nodes.Attr>,
+    name: str,
+    move data: ba_core.blend_bridge.mesh_nodes.Data,
+    storage: ba_core.blend_bridge.mesh_nodes.Storage,
+) {
+    let i = 0u64
+    while i < attrs.len() {
+        if attrs[i].name == name {
+            attrs[i].data = move data
+            attrs[i].storage = storage
+            return
+        }
+        i += 1u64
+    }
+    attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+        name: name.clone(),
+        domain: ba_core.blend_bridge.mesh_nodes.Domain.Point,
+        data: data,
+        storage: storage,
+    })
+}
+
+pub fn build_cloud(
+    mesh: ba_core.blend_bridge.mesh_nodes.Geo,
+    sample: PointSample,
+    seed: i32,
+    normal_attr: Option<str>,
+) -> Result<DistributeOutput, ba_core.Error> {
+    let n = sample.positions.len()
+    let (tris, tri_faces) = corner_tris_with_faces(mesh)?
+    let attrs = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+    attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+        name: "radius",
+        domain: ba_core.blend_bridge.mesh_nodes.Domain.Point,
+        data: ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.filled<f32>(n, 0.05f32)),
+        storage: ba_core.blend_bridge.mesh_nodes.Storage.Single,
+    })
+    let ai = 0u64
+    while ai < mesh.attrs.len() {
+        let attr = mesh.attrs[ai]
+        if attr.domain == ba_core.blend_bridge.mesh_nodes.Domain.Edge {
+            ai += 1u64
+            continue
+        }
+        let name = attr.name.clone()
+        if is_mesh_builtin(name) && !is_pointcloud_builtin(name) {
+            ai += 1u64
+            continue
+        }
+        if name == "position" || name == ".select_vert" {
+            ai += 1u64
+            continue
+        }
+        let dst_name: str = if name == ".select_poly" {
+            ".selection"
+        } else {
+            name.clone()
+        }
+        let is_single = match attr.storage {
+            .Single => true,
+            _ => false,
+        }
+        if is_single {
+            let value: ba_core.blend_bridge.mesh_nodes.Data = match attr.data.kind() {
+                .Bool => {
+                    let first = match attr.data {
+                        .Bool(v) => if v.len() > 0u64 { v[0] } else { false },
+                        _ => false,
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Bool(Vec.filled<bool>(n, first))
+                }
+                .Int => {
+                    let first = match attr.data {
+                        .Int(v) => if v.len() > 0u64 { v[0] } else { 0i32 },
+                        _ => 0i32,
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Int(Vec.filled<i32>(n, first))
+                }
+                .Float => {
+                    let first = match attr.data {
+                        .Float(v) => if v.len() > 0u64 { v[0] } else { 0.0f32 },
+                        _ => 0.0f32,
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Float(Vec.filled<f32>(n, first))
+                }
+                .Vector => {
+                    let first = match attr.data {
+                        .Vector(v) => if v.len() > 0u64 { v[0] } else { [0.0f32; 3] },
+                        _ => [0.0f32; 3],
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Vector(Vec.filled<[f32; 3]>(n, first))
+                }
+                .Color => {
+                    let first = match attr.data {
+                        .Color(v) => if v.len() > 0u64 { v[0] } else { [0.0f32; 4] },
+                        _ => [0.0f32; 4],
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Data.Color(Vec.filled<[f32; 4]>(n, first))
+                }
+            }
+            attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                name: dst_name.clone(),
+                domain: ba_core.blend_bridge.mesh_nodes.Domain.Point,
+                data: value,
+                storage: ba_core.blend_bridge.mesh_nodes.Storage.Single,
+            })
+            ai += 1u64
+            continue
+        }
+        let kind = attr.data.kind()
+        let out: Vec<ba_core.blend_bridge.mesh_nodes.Data> = Vec.with_capacity<ba_core.blend_bridge.mesh_nodes.Data>(n)
+        let i = 0u64
+        while i < n {
+            let tri = tris[sample.tri[i]]
+            let (i0, i1, i2): (u64, u64, u64) = match attr.domain {
+                ba_core.blend_bridge.mesh_nodes.Domain.Point => (
+                    mesh.corner_verts[tri[0]].to_u64(),
+                    mesh.corner_verts[tri[1]].to_u64(),
+                    mesh.corner_verts[tri[2]].to_u64(),
+                ),
+                ba_core.blend_bridge.mesh_nodes.Domain.Corner => (tri[0], tri[1], tri[2]),
+                ba_core.blend_bridge.mesh_nodes.Domain.Face => {
+                    let f = tri_faces[sample.tri[i]]
+                    (f, f, f)
+                }
+                _ => return ba_core.bail("edge attribute sampled"),
+            }
+            out.push(mix3_data(sample.bary[i], attr.data, i0, i1, i2))
+            i += 1u64
+        }
+        let data: ba_core.blend_bridge.mesh_nodes.Data = match kind {
+            .Bool => {
+                let vals = Vec.with_capacity<bool>(out.len())
+                let oi = 0u64
+                while oi < out.len() {
+                    let d = out[oi]
+                    match d {
+                        .Bool(v) => vals.push(v[0]),
+                        _ => vals.push(false),
+                    }
+                    oi += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Bool(vals)
+            }
+            .Int => {
+                let vals = Vec.with_capacity<i32>(out.len())
+                let oi = 0u64
+                while oi < out.len() {
+                    let d = out[oi]
+                    match d {
+                        .Int(v) => vals.push(v[0]),
+                        _ => vals.push(0i32),
+                    }
+                    oi += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Int(vals)
+            }
+            .Float => {
+                let vals = Vec.with_capacity<f32>(out.len())
+                let oi = 0u64
+                while oi < out.len() {
+                    let d = out[oi]
+                    match d {
+                        .Float(v) => vals.push(v[0]),
+                        _ => vals.push(0.0f32),
+                    }
+                    oi += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Float(vals)
+            }
+            .Vector => {
+                let vals = Vec.with_capacity<[f32; 3]>(out.len())
+                let oi = 0u64
+                while oi < out.len() {
+                    let d = out[oi]
+                    match d {
+                        .Vector(v) => vals.push(v[0]),
+                        _ => vals.push([0.0f32; 3]),
+                    }
+                    oi += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Vector(vals)
+            }
+            .Color => {
+                let vals = Vec.with_capacity<[f32; 4]>(out.len())
+                let oi = 0u64
+                while oi < out.len() {
+                    let d = out[oi]
+                    match d {
+                        .Color(v) => vals.push(v[0]),
+                        _ => vals.push([0.0f32; 4]),
+                    }
+                    oi += 1u64
+                }
+                ba_core.blend_bridge.mesh_nodes.Data.Color(vals)
+            }
+        }
+        attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+            name: dst_name.clone(),
+            domain: ba_core.blend_bridge.mesh_nodes.Domain.Point,
+            data: data,
+            storage: ba_core.blend_bridge.mesh_nodes.Storage.Array,
+        })
+        ai += 1u64
+    }
+    // id attribute
+    let ids = Vec.with_capacity<i32>(n)
+    let ii = 0u64
+    while ii < n {
+        let tri_i = sample.tri[ii]
+        let h = ba_core.blend_bridge.node_noise.hash_float3(sample.bary[ii])
+        let hid = ba_core.blend_bridge.node_noise.hash2(h, tri_i.to_u32())
+        ids.push(hid.to_i32())
+        ii += 1u64
+    }
+    put_attr(
+        mut attrs,
+        "id",
+        ba_core.blend_bridge.mesh_nodes.Data.Int(ids),
+        ba_core.blend_bridge.mesh_nodes.Storage.Array,
+    )
+    // Normal output
+    if normal_attr is .Some(normal_name) {
+        let domain = normal_domain(mesh)?
+        let normals: Vec<[f32; 3]> = match domain {
+            0u8 => {
+                let vert_normals = mesh.vert_normals()
+                let ns = Vec.with_capacity<[f32; 3]>(sample.bary.len())
+                let i = 0u64
+                while i < sample.bary.len() {
+                    let b = sample.bary[i]
+                    let tri = tris[sample.tri[i]]
+                    let v0 = vert_normals[mesh.corner_verts[tri[0]].to_u64()]
+                    let v1 = vert_normals[mesh.corner_verts[tri[1]].to_u64()]
+                    let v2 = vert_normals[mesh.corner_verts[tri[2]].to_u64()]
+                    ns.push(ba_core.blend_bridge.mesh_nodes.normalize(mix3_vec(b, v0, v1, v2)))
+                    i += 1u64
+                }
+                ns
+            }
+            1u8 => {
+                let face_normals = mesh.face_normals()
+                let ns = Vec.with_capacity<[f32; 3]>(sample.tri.len())
+                let i = 0u64
+                while i < sample.tri.len() {
+                    let tri_i = sample.tri[i]
+                    ns.push(face_normals[tri_faces[tri_i]])
+                    i += 1u64
+                }
+                ns
+            }
+            _ => return ba_core.bail("unsupported mesh normal domain"),
+        }
+        attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+            name: normal_name.clone(),
+            domain: ba_core.blend_bridge.mesh_nodes.Domain.Point,
+            data: ba_core.blend_bridge.mesh_nodes.Data.Vector(normals),
+            storage: ba_core.blend_bridge.mesh_nodes.Storage.Array,
+        })
+    }
+    let _ = seed
+    return .Ok(DistributeOutput {
+        geo: ba_core.blend_bridge.mesh_nodes.Geo {
+            positions: sample.positions.clone(),
+            cloud: true,
+            attrs: attrs,
+            complete: true,
+            ..ba_core.blend_bridge.mesh_nodes.Geo.default()
+        },
+    })
+}
+
+pub fn ensure_mesh(geo: ba_core.blend_bridge.mesh_nodes.Geo) -> Result<(), ba_core.Error> {
+    return ba_core.ensure(
+        geo.instances is .None && !geo.cloud,
+        "unsupported distribute input",
+    )
+}

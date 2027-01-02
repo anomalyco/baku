@@ -1,0 +1,275 @@
+// Opaque linear RGBA HALF plates: single-part ZIP16 OpenEXR scanline chunks
+// matching crates/ba-edit/src/plate.rs and plate/predict.rs.
+namespace ba_edit.plate
+
+priv const PLT_SCANLINE_IMAGE: str = "scanlineimage"
+priv const PLT_LAYER_NAME: str = "plate"
+
+priv fn plt_push_str(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+}
+
+priv fn plt_attr_head(mut out: Vec<u8>, name: str, kind: str, size: i32) {
+    plt_push_str(mut out, name)
+    out.push(0u8)
+    plt_push_str(mut out, kind)
+    out.push(0u8)
+    out.push_u32_le(size.to_u32())
+}
+
+priv fn plt_push_channel(mut out: Vec<u8>, name: str, linear: bool) {
+    plt_push_str(mut out, name)
+    out.push(0u8)
+    out.push_u32_le(1u32)
+    out.push(if linear { 1u8 } else { 0u8 })
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_u32_le(1u32)
+    out.push_u32_le(1u32)
+}
+
+priv fn plt_write_u32_at(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = (v & 255u32).to_u8()
+    out[at + 1u64] = ((v >> 8) & 255u32).to_u8()
+    out[at + 2u64] = ((v >> 16) & 255u32).to_u8()
+    out[at + 3u64] = ((v >> 24) & 255u32).to_u8()
+}
+
+priv fn plt_write_u64_at(mut out: Vec<u8>, at: u64, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift: u64 = i * 8u64
+        out[at + i] = ((v >> shift) & 255u64).to_u8()
+        i += 1u64
+    }
+}
+
+// sRGB 8-bit code to linear-light IEEE binary16 bit pattern.
+pub fn linear_table() -> [u16; 256] {
+    let lut: [u16; 256] = [0u16; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let code: u8 = i.to_u8()
+        let lin: f64 = ba_edit.color.srgb_eotf(code)
+        lut[i] = std.f16.to_bits(std.f64.to_f16(lin))
+        i += 1u64
+    }
+    lut
+}
+
+@overflow(wrap)
+priv fn plt_predict_encode_with(
+    width: u64,
+    rgb: [u8],
+    mut out: Vec<u8>,
+    lut: [u16; 256],
+) {
+    let total: u64 = out.len()
+    let half: u64 = total / 2u64
+    let row_bytes: u64 = 3u64 * width
+    let rows: u64 = rgb.len() / row_bytes
+    let last_byte: u8 = rgb[rgb.len() - 3u64]
+    let last_bits: u16 = lut[last_byte.to_u64()]
+    let prev0: u8 = 128u8
+    let prev1: u8 = (last_bits & 255u16).to_u8()
+    let r: u64 = 0u64
+    while r < rows {
+        let src_base: u64 = r * row_bytes
+        let low_base: u64 = r * 4u64 * width
+        let high_base: u64 = half + r * 4u64 * width
+        let x: u64 = 0u64
+        while x < width {
+            out[low_base + x] = 128u8
+            x += 1u64
+        }
+        out[low_base] = 0u8 - prev0 + 128u8
+        let y: u64 = 0u64
+        while y < width {
+            out[high_base + y] = 128u8
+            y += 1u64
+        }
+        out[high_base] = 0x3cu8 - prev1 + 128u8
+        prev0 = 0u8
+        prev1 = 0x3cu8
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let channel: u64 = 2u64 - c
+            let lo_base: u64 = low_base + (c + 1u64) * width
+            let hi_base: u64 = high_base + (c + 1u64) * width
+            let px: u64 = 0u64
+            while px < width {
+                let v: u8 = rgb[src_base + 3u64 * px + channel]
+                let bits: u16 = lut[v.to_u64()]
+                let lo: u8 = (bits & 255u16).to_u8()
+                let hi: u8 = ((bits >> 8) & 255u16).to_u8()
+                out[lo_base + px] = lo - prev0 + 128u8
+                out[hi_base + px] = hi - prev1 + 128u8
+                prev0 = lo
+                prev1 = hi
+                px += 1u64
+            }
+            c += 1u64
+        }
+        r += 1u64
+    }
+}
+
+pub fn predict_encode(width: u64, rgb: [u8], mut out: Vec<u8>) {
+    let lut = linear_table()
+    plt_predict_encode_with(width, rgb, mut out, lut)
+}
+
+priv fn plt_block(width: u64, rgb: [u8], lut: [u16; 256]) -> Vec<u8> {
+    let n: u64 = (rgb.len() / 3u64) * 8u64
+    let delta = Vec.filled<u8>(n, 0u8)
+    plt_predict_encode_with(width, rgb, mut delta, lut)
+    let compressed = std.compress.deflate.deflate_zlib_level(delta.view_of(), 1u8)
+    if compressed.len() >= n {
+        let raw = Vec.with_capacity<u8>(n)
+        let row_bytes: u64 = 3u64 * width
+        let rows: u64 = rgb.len() / row_bytes
+        let r: u64 = 0u64
+        while r < rows {
+            let row_base: u64 = r * row_bytes
+            let x: u64 = 0u64
+            while x < width {
+                raw.push(0x00u8)
+                raw.push(0x3cu8)
+                x += 1u64
+            }
+            let ci: u64 = 0u64
+            while ci < 3u64 {
+                let c: u64 = 2u64 - ci
+                let px: u64 = 0u64
+                while px < width {
+                    let v: u8 = rgb[row_base + 3u64 * px + c]
+                    let bits: u16 = lut[v.to_u64()]
+                    raw.push((bits & 255u16).to_u8())
+                    raw.push(((bits >> 8) & 255u16).to_u8())
+                    px += 1u64
+                }
+                ci += 1u64
+            }
+            r += 1u64
+        }
+        raw
+    } else {
+        compressed
+    }
+}
+
+pub fn write_plate(
+    path: str,
+    img: ba_imaging.RgbImage,
+    lanes: u64,
+) -> () needs { std.sys.Fs } fails { ba_edit.Error } {
+    let w: u64 = img.width.to_u64()
+    let h: u64 = img.height.to_u64()
+    if w == 0u64 || h == 0u64 {
+        fail ba_edit.err("empty EXR")
+    }
+    if w >= 1073741823u64 || h >= 1073741823u64 {
+        fail ba_edit.err("window size exceeding integer maximum")
+    }
+    let pixels = ba_edit.checked_mul_u64(w, h)?
+    let need = ba_edit.checked_mul_u64(pixels, 3u64)?
+    if img.data.len() != need {
+        fail ba_edit.err("RGB buffer length ${img.data.len()} does not match ${w}x${h}x3 (${need})")
+    }
+    let chunks: u64 = (h + 15u64) / 16u64
+    let out = Vec.with_capacity<u8>(512u64 + 8u64 * chunks)
+    out.push(0x76u8)
+    out.push(0x2fu8)
+    out.push(0x31u8)
+    out.push(0x01u8)
+    out.push_u32_le(2u32)
+    // chunkCount
+    plt_attr_head(mut out, "chunkCount", "int", 4i32)
+    out.push_u32_le(chunks.to_u32())
+    // channels: A, B, G, R (F16, sampling 1x1, A linear)
+    plt_attr_head(mut out, "channels", "chlist", 73i32)
+    plt_push_channel(mut out, "A", true)
+    plt_push_channel(mut out, "B", false)
+    plt_push_channel(mut out, "G", false)
+    plt_push_channel(mut out, "R", false)
+    out.push(0u8)
+    // compression: ZIP16
+    plt_attr_head(mut out, "compression", "compression", 1i32)
+    out.push(3u8)
+    // lineOrder: increasing
+    plt_attr_head(mut out, "lineOrder", "lineOrder", 1i32)
+    out.push(0u8)
+    // displayWindow
+    plt_attr_head(mut out, "displayWindow", "box2i", 16i32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le((w - 1u64).to_u32())
+    out.push_u32_le((h - 1u64).to_u32())
+    // pixelAspectRatio = 1.0
+    plt_attr_head(mut out, "pixelAspectRatio", "float", 4i32)
+    out.push_u32_le(0x3f800000u32)
+    // screenWindowCenter = (0, 0)
+    plt_attr_head(mut out, "screenWindowCenter", "v2f", 8i32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    // screenWindowWidth = 1.0
+    plt_attr_head(mut out, "screenWindowWidth", "float", 4i32)
+    out.push_u32_le(0x3f800000u32)
+    // dataWindow
+    plt_attr_head(mut out, "dataWindow", "box2i", 16i32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le((w - 1u64).to_u32())
+    out.push_u32_le((h - 1u64).to_u32())
+    // type (scanlineimage)
+    plt_attr_head(mut out, "type", "string", 13i32)
+    plt_push_str(mut out, PLT_SCANLINE_IMAGE)
+    // name (layer_name = plate)
+    plt_attr_head(mut out, "name", "string", 5i32)
+    plt_push_str(mut out, PLT_LAYER_NAME)
+    out.push(0u8)
+    let prefix: u64 = out.len()
+    let table_len: u64 = 8u64 * chunks
+    let zi: u64 = 0u64
+    while zi < table_len {
+        out.push(0u8)
+        zi += 1u64
+    }
+    // Blocks reset the zlib stream per chunk and emit in increasing order;
+    // Rust's lanes only partition compression work, so the bytes are identical.
+    let _lanes_eff: u64 = lanes
+    let lut = linear_table()
+    let row_bytes: u64 = 3u64 * w
+    let data: [u8] = img.data.view_of()
+    let bi: u64 = 0u64
+    while bi < chunks {
+        let y0: u64 = bi * 16u64
+        let rows_left: u64 = h - y0
+        let rows_in_block: u64 = if rows_left < 16u64 { rows_left } else { 16u64 }
+        let src_start: u64 = y0 * row_bytes
+        let rgb_len: u64 = rows_in_block * row_bytes
+        let rgb: [u8] = data[src_start .. src_start + rgb_len]
+        let block_bytes = plt_block(w, rgb, lut)
+        let table_pos: u64 = prefix + 8u64 * bi
+        let start: u64 = out.len()
+        plt_write_u64_at(mut out, table_pos, start)
+        out.push_u32_le(y0.to_u32())
+        out.push_u32_le(0u32)
+        let block_start: u64 = out.len()
+        out.push_bytes(block_bytes.view_of())
+        let len64: u64 = out.len() - block_start
+        if len64 > 2147483647u64 {
+            fail ba_edit.err("integer overflow")
+        }
+        plt_write_u32_at(mut out, start + 4u64, len64.to_u32())
+        bi += 1u64
+    }
+    std.sys.Fs.write(path, out) catch {
+        e => fail ba_edit.io_err(e)
+    }
+}

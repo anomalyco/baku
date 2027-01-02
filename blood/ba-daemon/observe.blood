@@ -4,10 +4,10 @@ namespace ba_daemon
 // matching `crates/ba-daemon/src/observe.rs`.
 //
 // Zero JSON, zero `std.Unsafe`. All wire-frame encoding and legacy request
-// admission go through stateless `ba_bridge.Bridge.eng_proto` calls.
+// admission go through pure-Blood protocol codecs.
 
 /// Reply channel tags sent by the Blood actor on `ObserveReq.reply_chan`.
-/// `OBS_REPLY_OK` carries the verbatim `sample_bin` from `Bridge.eng_observe`.
+/// `OBS_REPLY_OK` carries the verbatim `sample_bin` from `ba_host.eng_observe`.
 /// Any non-zero tag (`OBS_REPLY_ERR`) carries a UTF-8 error message.
 pub const OBS_REPLY_OK: u32 = 0
 pub const OBS_REPLY_ERR: u32 = 1
@@ -142,7 +142,7 @@ pub fn observe_push(ctx: DaemonCtx, read_bin: [u8], reply_chan: u64, cancel_h: u
     true
 }
 
-/// Encode `read_bin = kind: u8 + lp(args_blob)` for `Bridge.eng_observe`.
+/// Encode `read_bin = kind: u8 + lp(args_blob)` for `ba_host.eng_observe`.
 fn obs_encode_read(kind: u8, args: [u8]) -> Vec<u8> {
     let w = BinWriter.with_capacity(5u64 + args.len())
     w.write_u8(kind)
@@ -274,10 +274,10 @@ priv fn obs_send_bytes(mut s: ObsReply, data: [u8]) -> bool needs { Os } {
     true
 }
 
-priv fn obs_send_idle(mut s: ObsReply) -> bool needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+priv fn obs_send_idle(mut s: ObsReply) -> bool needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let frame = Vec.new<u8>()
     if s.is_binary {
-        let payload = ba_bridge.u32_le_bytes(s.bin_id)
+        let payload = ba_host.u32_le_bytes(s.bin_id)
         match proto_bku1_encode_hb(payload) {
             .Ok(f) => frame = f,
             .Err(_) => return false,
@@ -285,7 +285,7 @@ priv fn obs_send_idle(mut s: ObsReply) -> bool needs { Os, ba_bridge.Bridge, ba_
     } else {
         let w = BinWriter.with_capacity(1u64)
         w.write_u8(0u8)
-        match proto_encode_ctrl(ba_bridge.CTRL_WATCH_FRAME, BinWriter.into_vec(move w)) {
+        match proto_encode_ctrl(ba_host.CTRL_WATCH_FRAME, BinWriter.into_vec(move w)) {
             .Ok(f) => frame = f,
             .Err(_) => return false,
         }
@@ -293,7 +293,7 @@ priv fn obs_send_idle(mut s: ObsReply) -> bool needs { Os, ba_bridge.Bridge, ba_
     obs_send_bytes(mut s, frame)
 }
 
-priv fn obs_send_sample(mut s: ObsReply, sample_bin: [u8]) -> Option<str> needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+priv fn obs_send_sample(mut s: ObsReply, sample_bin: [u8]) -> Option<str> needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let frame = Vec.new<u8>()
     if s.is_binary {
         let w = BinWriter.with_capacity(4u64 + sample_bin.len())
@@ -307,7 +307,7 @@ priv fn obs_send_sample(mut s: ObsReply, sample_bin: [u8]) -> Option<str> needs 
         let w = BinWriter.with_capacity(5u64 + sample_bin.len())
         w.write_u8(2u8)
         w.write_lp(sample_bin)
-        match proto_encode_ctrl(ba_bridge.CTRL_WATCH_FRAME, BinWriter.into_vec(move w)) {
+        match proto_encode_ctrl(ba_host.CTRL_WATCH_FRAME, BinWriter.into_vec(move w)) {
             .Ok(f) => frame = f,
             .Err(err) => return .Some(if err.is_empty() { "failed to encode observer sample" } else { err }),
         }
@@ -321,7 +321,7 @@ priv fn obs_send_sample(mut s: ObsReply, sample_bin: [u8]) -> Option<str> needs 
     .None
 }
 
-priv fn obs_send_list(mut s: ObsReply, runtime_root: str) -> Option<str> needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+priv fn obs_send_list(mut s: ObsReply, runtime_root: str) -> Option<str> needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let frame = Vec.new<u8>()
     if s.is_binary {
         let w = BinWriter.with_capacity(12u64 + runtime_root.len())
@@ -336,7 +336,7 @@ priv fn obs_send_list(mut s: ObsReply, runtime_root: str) -> Option<str> needs {
         let w = BinWriter.with_capacity(5u64 + runtime_root.len())
         w.write_u8(3u8)
         w.write_lp_str(runtime_root)
-        match proto_encode_ctrl(ba_bridge.CTRL_WATCH_FRAME, BinWriter.into_vec(move w)) {
+        match proto_encode_ctrl(ba_host.CTRL_WATCH_FRAME, BinWriter.into_vec(move w)) {
             .Ok(f) => frame = f,
             .Err(err) => return .Some(if err.is_empty() { "failed to list sessions" } else { err }),
         }
@@ -347,7 +347,7 @@ priv fn obs_send_list(mut s: ObsReply, runtime_root: str) -> Option<str> needs {
     .None
 }
 
-priv fn obs_fail(mut s: ObsReply, message: str) needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+priv fn obs_fail(mut s: ObsReply, message: str) needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     if s.partial {
         return
     }
@@ -359,7 +359,7 @@ priv fn obs_fail(mut s: ObsReply, message: str) needs { Os, ba_bridge.Bridge, ba
             "SESSION_ERROR"
         }
         let items: Vec<str> = [code, message.clone(), ""]
-        let bsl = ba_bridge.encode_bsl(items)
+        let bsl = ba_host.encode_bsl(items)
         let w = BinWriter.with_capacity(4u64 + bsl.len())
         w.write_u32(s.bin_id)
         w.write_bytes(bsl)
@@ -371,7 +371,7 @@ priv fn obs_fail(mut s: ObsReply, message: str) needs { Os, ba_bridge.Bridge, ba
         let w = BinWriter.with_capacity(5u64 + message.len())
         w.write_u8(1u8)
         w.write_lp_str(message)
-        match proto_encode_ctrl(ba_bridge.CTRL_WATCH_FRAME, BinWriter.into_vec(move w)) {
+        match proto_encode_ctrl(ba_host.CTRL_WATCH_FRAME, BinWriter.into_vec(move w)) {
             .Ok(f) => frame = f,
             .Err(_) => return,
         }
@@ -391,7 +391,7 @@ priv fn obs_wait_reply(
     reply_chan: u64,
     cancel_h: u64,
     init_heartbeat_ns: u64,
-) -> ObsWait needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+) -> ObsWait needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let heartbeat_ns = init_heartbeat_ns
     loop {
         match os_chan_recv_timeout(reply_chan, OBS_RECV_POLL_MS) {
@@ -431,7 +431,7 @@ priv fn obs_loop_inner(
     read_bin: [u8],
     interval_ms: u64,
     mut cursor_submitted: bool,
-) -> Option<str> needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let heartbeat_ns = std.perf.now_ns()
     let seen: u64 = 0u64
     let interval_ns = obs_ms_to_ns_sat(interval_ms)
@@ -540,14 +540,14 @@ priv fn obs_run(
     ctx: DaemonCtx,
     read_bin: [u8],
     interval_ms: u64,
-) -> Option<str> needs { Os, ba_bridge.Bridge, std.sys.Random, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { Os, ba_host.HostOs, std.sys.Random, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let _ = Os.atomic_add(ctx.subscriptions, 1u64)
 
     let is_ui_sub = interval_ms > 0u64
     if is_ui_sub {
         let _ = Os.atomic_add(ctx.ui_subscribers, 1u64)
         ctx_mark_work(ctx)
-        let _ = ba_bridge.rt_call_empty(ba_bridge.RT_MARK_WORK)
+        ba_host.mark_work()
     }
 
     let cursor_id: u64 = 0u64
@@ -568,7 +568,7 @@ priv fn obs_run(
 
     if is_ui_sub {
         ctx_mark_work(ctx)
-        let _ = ba_bridge.rt_call_empty(ba_bridge.RT_MARK_WORK)
+        ba_host.mark_work()
         if Os.atomic_sub(ctx.ui_subscribers, 1u64) == 1u64 {
             ctx_wake_actor(ctx)
         }
@@ -586,7 +586,7 @@ pub fn observe_serve_bku1(
     observe_kind: u8,
     observe_args: [u8],
     runtime_root: str,
-) needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+) needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env, std.sys.Process } {
     let reply = ObsReply { fd: fd, is_binary: true, bin_id: id, partial: false }
     let empty = Vec.new<u8>()
 
@@ -605,7 +605,7 @@ pub fn observe_serve_bku1(
             obs_fail(mut reply, "invalid input parameter")
             return
         }
-        interval_ms = ba_bridge.read_u64_le(observe_args, 0u64)
+        interval_ms = ba_host.read_u64_le(observe_args, 0u64)
         obs_encode_read(OBS_READ_SCENE, empty)
     } else if observe_kind == OBS_BKU1_PACK {
         obs_encode_read(OBS_READ_PACK, observe_args)
@@ -630,7 +630,7 @@ pub fn observe_serve_legacy(
     fd: i32,
     raw_req: [u8],
     runtime_root: str,
-) needs { Os, ba_bridge.Bridge, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+) needs { Os, ba_host.HostOs, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Env, std.sys.Process } {
     let reply = ObsReply { fd: fd, is_binary: false, bin_id: 0u32, partial: false }
 
     let admitted = Vec.new<u8>()
@@ -669,7 +669,7 @@ pub fn observe_serve_legacy(
         return
     }
 
-    let extra = ba_bridge.decode_bsl(extra_raw)
+    let extra = ba_host.decode_bsl(extra_raw)
     let .Some(obs_kind) = obs_kv_find(extra, "obs_kind") else {
         obs_fail(mut reply, "invalid input parameter")
         return

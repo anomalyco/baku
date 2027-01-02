@@ -1,0 +1,1306 @@
+namespace ba_scene_graph
+
+// Native Blood tests for the BSG1 material shader graph codec, strict
+// validator, registry aliases, probe evaluator, and corrupt-input handling.
+
+priv fn tb2_map() -> Map<str, ShaderValue> {
+    Map.new<str, ShaderValue>()
+}
+
+priv fn tb2_u32_le(v: u32) -> [u8; 4] {
+    let out: [u8; 4] = [0u8; 4]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        out[i] = ((v >> (i * 8u64).to_u32()) & 0xffu32).to_u8()
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn tb2_splitmix(mut state: u64) -> u64 {
+    state = std.u64.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+    let z: u64 = state
+    z = std.u64.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+    z = std.u64.wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn tb2_noise_node(scale: Option<f32>, dims: str) -> ShaderNode {
+    let p = tb2_map()
+    p.insert("detail", ShaderValue.F32(2.0f32))
+    p.insert("dimensions", ShaderValue.Enum(dims.clone()))
+    if scale is .Some(v) {
+        p.insert("scale", ShaderValue.F32(v))
+    }
+    ShaderNode { ty: "noise_texture", params: move p }
+}
+
+priv fn tb2_noise_scale_node() -> ShaderNode {
+    tb2_noise_node(.Some(1.0f32), "3D")
+}
+
+priv fn tb2_noise_no_scale_node() -> ShaderNode {
+    let p = tb2_map()
+    p.insert("detail", ShaderValue.F32(2.0f32))
+    p.insert("dimensions", ShaderValue.Enum("3D".clone()))
+    ShaderNode { ty: "noise_texture", params: move p }
+}
+
+priv fn tb2_pbsdf_node(color: [f32; 3]) -> ShaderNode {
+    let p = tb2_map()
+    p.insert("base_color", ShaderValue.F3(color))
+    p.insert("metallic", ShaderValue.F32(0.0f32))
+    p.insert("roughness", ShaderValue.F32(0.5f32))
+    p.insert("ior", ShaderValue.F32(1.5f32))
+    p.insert("alpha", ShaderValue.F32(1.0f32))
+    p.insert("emission_color", ShaderValue.F3([1.0f32, 1.0f32, 1.0f32]))
+    p.insert("emission_strength", ShaderValue.F32(0.0f32))
+    p.insert("transmission", ShaderValue.F32(0.0f32))
+    p.insert("coat", ShaderValue.F32(0.0f32))
+    ShaderNode { ty: "principled_bsdf", params: move p }
+}
+
+// Principled node with base_color left for a link.
+priv fn tb2_pbsdf_no_base_node() -> ShaderNode {
+    let p = tb2_map()
+    p.insert("metallic", ShaderValue.F32(0.0f32))
+    p.insert("roughness", ShaderValue.F32(0.5f32))
+    p.insert("ior", ShaderValue.F32(1.5f32))
+    p.insert("alpha", ShaderValue.F32(1.0f32))
+    p.insert("emission_color", ShaderValue.F3([1.0f32, 1.0f32, 1.0f32]))
+    p.insert("emission_strength", ShaderValue.F32(0.0f32))
+    p.insert("transmission", ShaderValue.F32(0.0f32))
+    p.insert("coat", ShaderValue.F32(0.0f32))
+    ShaderNode { ty: "principled_bsdf", params: move p }
+}
+
+// Principled node with both colour sockets left for links.
+priv fn tb2_pbsdf_linked_node() -> ShaderNode {
+    let p = tb2_map()
+    p.insert("metallic", ShaderValue.F32(0.0f32))
+    p.insert("roughness", ShaderValue.F32(0.5f32))
+    p.insert("ior", ShaderValue.F32(1.5f32))
+    p.insert("alpha", ShaderValue.F32(1.0f32))
+    p.insert("emission_strength", ShaderValue.F32(0.0f32))
+    p.insert("transmission", ShaderValue.F32(0.0f32))
+    p.insert("coat", ShaderValue.F32(0.0f32))
+    ShaderNode { ty: "principled_bsdf", params: move p }
+}
+
+priv fn tb2_add_node(mut nodes: Vec<(u32, ShaderNode)>, id: u32, ty: str, move params: Map<str, ShaderValue>) {
+    nodes.push((id, ShaderNode { ty: ty.clone(), params: move params }))
+}
+
+priv fn tb2_add_shader_node(mut nodes: Vec<(u32, ShaderNode)>, id: u32, move node: ShaderNode) {
+    nodes.push((id, move node))
+}
+
+priv fn tb2_link(src: u32, out: str, dst: u32, inlet: str) -> ShaderLink {
+    ShaderLink { src: src, out: out.clone(), dst: dst, inlet: inlet.clone() }
+}
+
+priv fn tb2_graph(move nodes: Vec<(u32, ShaderNode)>, move links: Vec<ShaderLink>) -> MaterialGraph {
+    MaterialGraph { nodes: move nodes, links: move links }
+}
+
+priv fn tb2_manual_strings(items: Vec<str>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4u64)
+    out.push_u32_le(items.len().to_u32())
+    let i: u64 = 0u64
+    while i < items.len() {
+        let text = items[i]
+        out.push_u32_le(text.len().to_u32())
+        out.push_bytes(std.bytes.of_str(text).view_of())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn tb2_copy_bytes(bs: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bs.len())
+    out.push_bytes(bs.view_of())
+    out
+}
+
+priv fn tb2_put_u32(mut bs: Vec<u8>, at: u64, v: u32) {
+    let b = tb2_u32_le(v)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        bs[at + i] = b[i]
+        i = i + 1u64
+    }
+}
+
+priv fn tb2_append_string(raw: Vec<u8>, text: str) -> Vec<u8> {
+    let out = tb2_copy_bytes(raw)
+    let count = std.bytes.load_u32_le(out.view_of(), 0u64)
+    tb2_put_u32(mut out, 0u64, count + 1u32)
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(std.bytes.of_str(text).view_of())
+    out
+}
+
+priv fn tb2_find_bytes(bs: Vec<u8>, needle: [u8; 4]) -> Option<u64> {
+    let n = bs.len()
+    if n < 4u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        if bs[i] == needle[0] && bs[i + 1u64] == needle[1] && bs[i + 2u64] == needle[2] && bs[i + 3u64] == needle[3] {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn tb2_approx(a: f32, b: f32) -> bool {
+    let d = std.f32.abs(a - b)
+    d <= 0.0001f32
+}
+
+priv fn tb2_vec4_approx(a: [f32; 4], b: [f32; 4]) -> bool {
+    tb2_approx(a[0], b[0]) && tb2_approx(a[1], b[1]) && tb2_approx(a[2], b[2]) && tb2_approx(a[3], b[3])
+}
+
+priv fn tb2_wave(p: [f32; 3], scale: f32, seed: f32) -> f32 {
+    let a0 = std.f32.sin(scale * (p[0] * 1.0f32 + p[1] * 0.7f32 + p[2] * 0.4f32) + seed)
+    let a1 = std.f32.sin(scale * (p[0] * -0.6f32 + p[1] * 1.1f32 + p[2] * 0.8f32) + seed)
+    let a2 = std.f32.sin(scale * (p[0] * 0.3f32 + p[1] * -0.9f32 + p[2] * 1.3f32) + seed)
+    0.5f32 + 0.11f32 * (a0 + a1 + a2)
+}
+
+priv fn tb2_principled_bytes(color: [f32; 3]) -> (Vec<u8>, Vec<u8>) {
+    match MaterialGraph.principled(color).encode() {
+        .Ok(pair) => pair
+        .Err(_) => {
+            assert false
+            (Vec.new<u8>(), Vec.new<u8>())
+        }
+    }
+}
+
+priv fn tb2_ramp_table(a: [f32; 4], b: [f32; 4]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(32u64)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        out.push_u32_le(std.f32.to_bits(a[i]))
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        out.push_u32_le(std.f32.to_bits(b[i]))
+        i = i + 1u64
+    }
+    out
+}
+
+test "registry parsing count and every alias" {
+    let reg = shader_build_registry()
+    assert reg.specs.len() == 134u64
+    assert reg.by_name.len() == 134u64
+    assert shader_registry_hash() == SHADER_REGISTRY_HASH
+    assert std.hash.blake3(std.bytes.of_str(SHADER_REGISTRY)) == SHADER_REGISTRY_HASH
+
+    match shader_spec_lookup("principled_bsdf") {
+        .Some(spec) => assert spec.name == "principled_bsdf"
+        .None => assert false
+    }
+    match shader_spec_lookup("output") {
+        .Some(_) => assert false
+        .None => {}
+    }
+    assert shader_spec_lookup("not_a_shader").is_none()
+
+    let aliases: Vec<(str, str)> = [
+        ("color_ramp", "rgb_ramp"),
+        ("tex_coord", "texture_coordinate"),
+        ("mix_shader", "mix_closure"),
+        ("add_shader", "add_closure"),
+        ("bright_contrast", "brightness_contrast"),
+        ("volume_absorption", "absorption_volume"),
+        ("volume_scatter", "scatter_volume"),
+    ]
+    for i in 0..aliases.len() {
+        let pair = aliases[i]
+        let alias = pair.0
+        let target = pair.1
+        assert shader_canonical_node_name(alias) == target
+        assert shader_canonical_node_name(target) == target
+        match shader_spec_lookup(target) {
+            .Some(spec) => assert spec.name == target
+            .None => assert false
+        }
+        match shader_find_spec(reg, target) {
+            .Some(spec) => assert spec.name == target
+            .None => assert false
+        }
+        match ShaderNode.named(target) {
+            .Some(node) => assert node.ty == target
+            .None => assert false
+        }
+    }
+    assert shader_canonical_node_name("principled_bsdf") == "principled_bsdf"
+    assert shader_canonical_node_name("unknown_alias") == "unknown_alias"
+
+    match shader_spec_lookup("absorption_volume") {
+        .Some(spec) => {
+            assert spec.name == "absorption_volume"
+            assert spec.inputs.len() == 2u64
+            assert spec.outputs.len() == 1u64
+            assert spec.outputs[0].name == "volume"
+        }
+        .None => assert false
+    }
+    match shader_spec_lookup("scatter_volume") {
+        .Some(spec) => {
+            assert spec.name == "scatter_volume"
+            assert spec.inputs.len() == 8u64
+            assert spec.outputs.len() == 1u64
+            assert spec.outputs[0].name == "volume"
+        }
+        .None => assert false
+    }
+}
+
+test "principled roundtrip is canonical" {
+    let (graph, strings) = tb2_principled_bytes([0.8f32, 0.25f32, 0.1f32])
+    assert shader_validate_strings(strings.view_of()).is_ok()
+    match shader_validate(graph.view_of(), strings.view_of()) {
+        .Ok(refs) => assert refs.len() == 0u64
+        .Err(_) => assert false
+    }
+    let (again, again_strings) = tb2_principled_bytes([0.8f32, 0.25f32, 0.1f32])
+    let decoded = match MaterialGraph.decode(graph.view_of(), strings.view_of()) {
+        .Ok(d) => d
+        .Err(_) => {
+            assert false
+            MaterialGraph { nodes: Vec.new<(u32, ShaderNode)>(), links: Vec.new<ShaderLink>() }
+        }
+    }
+    let reencoded = match decoded.encode() {
+        .Ok(pair) => pair
+        .Err(_) => {
+            assert false
+            (Vec.new<u8>(), Vec.new<u8>())
+        }
+    }
+    assert reencoded.0.view_of() == again.view_of()
+    assert reencoded.1.view_of() == again_strings.view_of()
+    assert graph.view_of() == again.view_of()
+    assert strings.view_of() == again_strings.view_of()
+    assert std.bytes.load_u32_le(graph.view_of(), 64u64) == 1u32
+    assert std.bytes.load_u32_le(graph.view_of(), 68u64) == 1u32
+    let i: u64 = 0u64
+    while i < 32u64 {
+        assert graph[72u64 + i] == 0u8
+        i = i + 1u64
+    }
+    assert decoded.nodes.len() == 1u64
+    assert decoded.nodes[0].0 == 1u32
+    assert decoded.nodes[0].1.ty == "principled_bsdf"
+    assert decoded.links.len() == 1u64
+    assert decoded.links[0].src == 1u32
+    assert decoded.links[0].out == "BSDF"
+    assert decoded.links[0].dst == 0u32
+    assert decoded.links[0].inlet == "surface"
+}
+
+test "floats are finite and normalized" {
+    let (graph, strings) = tb2_principled_bytes([-0.0f32, 0.0f32, 1.0f32])
+    assert shader_validate(graph.view_of(), strings.view_of()).is_ok()
+    assert MaterialGraph.principled([std.f32.NAN, 0.0f32, 0.0f32]).encode().is_err()
+    assert MaterialGraph.principled([0.0f32, std.f32.INFINITY, 0.0f32]).encode().is_err()
+    assert MaterialGraph.principled([0.0f32, 0.0f32, std.f32.NEG_INFINITY]).encode().is_err()
+
+    let (graph2, strings2) = tb2_principled_bytes([123.456f32, 0.5f32, 0.25f32])
+    let needle = tb2_u32_le(std.f32.to_bits(123.456f32))
+    let pos = match tb2_find_bytes(graph2, needle) {
+        .Some(p) => p
+        .None => {
+            assert false
+            0u64
+        }
+    }
+    let neg_zero = tb2_copy_bytes(graph2)
+    let nz = tb2_u32_le(std.f32.to_bits(-0.0f32))
+    let k: u64 = 0u64
+    while k < 4u64 {
+        neg_zero[pos + k] = nz[k]
+        k = k + 1u64
+    }
+    assert shader_validate(neg_zero.view_of(), strings2.view_of()).is_err()
+
+    let nan = tb2_copy_bytes(graph2)
+    let nb = tb2_u32_le(std.f32.to_bits(std.f32.NAN))
+    k = 0u64
+    while k < 4u64 {
+        nan[pos + k] = nb[k]
+        k = k + 1u64
+    }
+    assert shader_validate(nan.view_of(), strings2.view_of()).is_err()
+
+    let inf = tb2_copy_bytes(graph2)
+    let ib = tb2_u32_le(std.f32.to_bits(std.f32.INFINITY))
+    k = 0u64
+    while k < 4u64 {
+        inf[pos + k] = ib[k]
+        k = k + 1u64
+    }
+    assert shader_validate(inf.view_of(), strings2.view_of()).is_err()
+}
+
+test "strings validation rejects adversarial tables" {
+    let empty = Vec.with_capacity<u8>(4u64)
+    empty.push_u32_le(0u32)
+    assert shader_validate_strings(empty.view_of()).is_ok()
+    let no_bytes: Vec<u8> = Vec.new<u8>()
+    assert shader_validate_strings(no_bytes.view_of()).is_err()
+
+    let unsorted: Vec<str> = ["b", "a"]
+    assert shader_validate_strings(tb2_manual_strings(unsorted).view_of()).is_err()
+    let duplicate: Vec<str> = ["a", "a"]
+    assert shader_validate_strings(tb2_manual_strings(duplicate).view_of()).is_err()
+    let blank: Vec<str> = [""]
+    assert shader_validate_strings(tb2_manual_strings(blank).view_of()).is_err()
+    let valid: Vec<str> = ["a", "b"]
+    let good = tb2_manual_strings(valid)
+    assert shader_validate_strings(good.view_of()).is_ok()
+    let trailing = tb2_copy_bytes(good)
+    trailing.push(0u8)
+    assert shader_validate_strings(trailing.view_of()).is_err()
+
+    let bad_utf8 = Vec.with_capacity<u8>(9u64)
+    bad_utf8.push_u32_le(1u32)
+    bad_utf8.push_u32_le(1u32)
+    bad_utf8.push(0xffu8)
+    assert shader_validate_strings(bad_utf8.view_of()).is_err()
+
+    let huge_len = Vec.with_capacity<u8>(8u64)
+    huge_len.push_u32_le(1u32)
+    huge_len.push_u32_le(4294967295u32)
+    assert shader_validate_strings(huge_len.view_of()).is_err()
+
+    let many = Vec.with_capacity<u8>(9u64)
+    many.push_u32_le(4294967295u32)
+    many.push_u32_le(1u32)
+    many.push(97u8)
+    assert shader_validate_strings(many.view_of()).is_err()
+
+    let long_bytes = Vec.with_capacity<u8>(1025u64)
+    let i: u64 = 0u64
+    while i < 1025u64 {
+        long_bytes.push(97u8)
+        i = i + 1u64
+    }
+    let long: str = try {
+        std.text.from_utf8_slice(long_bytes.view_of())?
+    } catch {
+        _ => {
+            assert false
+            ""
+        }
+    }
+    let long_items: Vec<str> = [long]
+    assert shader_validate_strings(tb2_manual_strings(long_items).view_of()).is_ok()
+
+    let nul_bytes = Vec.with_capacity<u8>(9u64)
+    nul_bytes.push_u32_le(1u32)
+    nul_bytes.push_u32_le(1u32)
+    nul_bytes.push(0u8)
+    assert shader_validate_strings(nul_bytes.view_of()).is_err()
+}
+
+test "graph validation rejects truncation trailing and header corruption" {
+    let (graph, strings) = tb2_principled_bytes([0.7f32, 0.4f32, 0.2f32])
+    let cuts: Vec<u64> = [0u64, 1u64, 31u64, 32u64, 63u64, 64u64, 67u64, 68u64, 71u64, 72u64, 103u64, 104u64, graph.len() - 1u64]
+    for i in 0..cuts.len() {
+        let cut = cuts[i]
+        assert shader_validate(graph.view_of()[0u64..cut], strings.view_of()).is_err()
+    }
+    let trailing = tb2_copy_bytes(graph)
+    trailing.push(0u8)
+    assert shader_validate(trailing.view_of(), strings.view_of()).is_err()
+
+    let bad_registry = tb2_copy_bytes(graph)
+    bad_registry[0u64] = bad_registry[0u64] ^ 1u8
+    assert shader_validate(bad_registry.view_of(), strings.view_of()).is_err()
+
+    let bad_strings = tb2_copy_bytes(strings)
+    bad_strings.push(0u8)
+    let (g_ok, _) = tb2_principled_bytes([0.1f32, 0.2f32, 0.3f32])
+    assert shader_validate(g_ok.view_of(), bad_strings.view_of()).is_err()
+
+    let bad_hash = tb2_copy_bytes(graph)
+    bad_hash[32u64] = bad_hash[32u64] ^ 1u8
+    assert shader_validate(bad_hash.view_of(), strings.view_of()).is_err()
+    match shader_validate(bad_hash.view_of(), strings.view_of()) {
+        .Err(BsgError.Digest) => {}
+        _ => assert false
+    }
+
+    let bad_options = tb2_copy_bytes(graph)
+    bad_options[72u64] = 1u8
+    assert shader_validate(bad_options.view_of(), strings.view_of()).is_err()
+
+    let bad_node_id = tb2_copy_bytes(graph)
+    tb2_put_u32(mut bad_node_id, 104u64, 0u32)
+    assert shader_validate(bad_node_id.view_of(), strings.view_of()).is_err()
+
+    let bad_flags = tb2_copy_bytes(graph)
+    bad_flags[122u64] = 1u8
+    assert shader_validate(bad_flags.view_of(), strings.view_of()).is_err()
+
+    let bad_len = tb2_copy_bytes(graph)
+    tb2_put_u32(mut bad_len, 124u64, 4294967295u32)
+    assert shader_validate(bad_len.view_of(), strings.view_of()).is_err()
+}
+
+test "recipe graph reports external raw streams" {
+    let nodes = Vec.new<(u32, ShaderNode)>()
+    let p1 = tb2_map()
+    p1.insert("detail", ShaderValue.F32(2.0f32))
+    p1.insert("dimensions", ShaderValue.Enum("3D".clone()))
+    p1.insert("scale", ShaderValue.F32(4.0f32))
+    tb2_add_node(mut nodes, 1u32, "noise_texture", move p1)
+    let p2 = tb2_map()
+    p2.insert("strength", ShaderValue.F32(0.2f32))
+    tb2_add_node(mut nodes, 2u32, "bump", move p2)
+    let p3 = tb2_map()
+    p3.insert("color_ramp", ShaderValue.Array([9u8; 32]))
+    p3.insert("interpolate", ShaderValue.Bool(false))
+    tb2_add_node(mut nodes, 3u32, "rgb_ramp", move p3)
+    let p4 = tb2_map()
+    p4.insert("alpha_type", ShaderValue.Enum("auto".clone()))
+    p4.insert("colorspace", ShaderValue.Str("sRGB".clone()))
+    p4.insert("filename", ShaderValue.Asset([7u8; 32]))
+    tb2_add_node(mut nodes, 4u32, "image_texture", move p4)
+    let p5 = tb2_map()
+    p5.insert("alpha", ShaderValue.F32(1.0f32))
+    p5.insert("coat", ShaderValue.F32(0.0f32))
+    p5.insert("emission_color", ShaderValue.F3([0.0f32; 3]))
+    p5.insert("emission_strength", ShaderValue.F32(0.0f32))
+    p5.insert("ior", ShaderValue.F32(1.5f32))
+    p5.insert("metallic", ShaderValue.F32(0.0f32))
+    p5.insert("transmission", ShaderValue.F32(0.0f32))
+    tb2_add_node(mut nodes, 5u32, "principled_bsdf", move p5)
+    let links = Vec.new<ShaderLink>()
+    links.push(tb2_link(1u32, "fac", 2u32, "height"))
+    links.push(tb2_link(1u32, "fac", 3u32, "fac"))
+    links.push(tb2_link(2u32, "normal", 5u32, "normal"))
+    links.push(tb2_link(3u32, "color", 5u32, "base_color"))
+    links.push(tb2_link(4u32, "alpha", 5u32, "roughness"))
+    links.push(tb2_link(5u32, "BSDF", 0u32, "surface"))
+    let graph = tb2_graph(move nodes, move links)
+    let (bytes, strings) = match graph.encode() {
+        .Ok(pair) => pair
+        .Err(_) => {
+            assert false
+            (Vec.new<u8>(), Vec.new<u8>())
+        }
+    }
+    let refs = match shader_validate(bytes.view_of(), strings.view_of()) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            Vec.new<ShaderResource>()
+        }
+    }
+    assert refs.len() == 2u64
+    match refs[0] {
+        .Image { hash } => assert hash[0] == 7u8 && hash[31] == 7u8
+        .Ramp { .. } => assert false
+    }
+    match refs[1] {
+        .Ramp { hash } => assert hash[0] == 9u8 && hash[31] == 9u8
+        .Image { .. } => assert false
+    }
+    assert shader_validate_strings(strings.view_of()).is_ok()
+
+    // Same hash as both an image and a ramp stays two distinct resources.
+    let nodes2 = Vec.new<(u32, ShaderNode)>()
+    let q1 = tb2_map()
+    q1.insert("fac", ShaderValue.F32(0.5f32))
+    q1.insert("color_ramp", ShaderValue.Array([5u8; 32]))
+    tb2_add_node(mut nodes2, 1u32, "rgb_ramp", move q1)
+    let q2 = tb2_map()
+    q2.insert("alpha_type", ShaderValue.Enum("auto".clone()))
+    q2.insert("colorspace", ShaderValue.Str("sRGB".clone()))
+    q2.insert("filename", ShaderValue.Asset([5u8; 32]))
+    tb2_add_node(mut nodes2, 2u32, "image_texture", move q2)
+    let q3 = tb2_map()
+    q3.insert("alpha", ShaderValue.F32(1.0f32))
+    q3.insert("coat", ShaderValue.F32(0.0f32))
+    q3.insert("emission_strength", ShaderValue.F32(0.0f32))
+    q3.insert("ior", ShaderValue.F32(1.5f32))
+    q3.insert("metallic", ShaderValue.F32(0.0f32))
+    q3.insert("roughness", ShaderValue.F32(0.5f32))
+    q3.insert("transmission", ShaderValue.F32(0.0f32))
+    tb2_add_node(mut nodes2, 3u32, "principled_bsdf", move q3)
+    let links2 = Vec.new<ShaderLink>()
+    links2.push(tb2_link(1u32, "color", 3u32, "base_color"))
+    links2.push(tb2_link(2u32, "color", 3u32, "emission_color"))
+    links2.push(tb2_link(3u32, "BSDF", 0u32, "surface"))
+    let graph2 = tb2_graph(move nodes2, move links2)
+    let (b2, s2) = match graph2.encode() {
+        .Ok(pair) => pair
+        .Err(_) => {
+            assert false
+            (Vec.new<u8>(), Vec.new<u8>())
+        }
+    }
+    let refs2 = match shader_validate(b2.view_of(), s2.view_of()) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            Vec.new<ShaderResource>()
+        }
+    }
+    assert refs2.len() == 2u64
+    match refs2[0] {
+        .Image { hash } => assert hash[0] == 5u8
+        .Ramp { .. } => assert false
+    }
+    match refs2[1] {
+        .Ramp { hash } => assert hash[0] == 5u8
+        .Image { .. } => assert false
+    }
+}
+
+test "rejects schema link cycle and depth violations" {
+    let zero_nodes = Vec.new<(u32, ShaderNode)>()
+    tb2_add_node(mut zero_nodes, 0u32, "principled_bsdf", tb2_map())
+    let zero_links = Vec.new<ShaderLink>()
+    zero_links.push(tb2_link(0u32, "BSDF", 0u32, "surface"))
+    assert tb2_graph(move zero_nodes, move zero_links).encode().is_err()
+
+    let unknown_nodes = Vec.new<(u32, ShaderNode)>()
+    tb2_add_node(mut unknown_nodes, 1u32, "unknown_node", tb2_map())
+    let unknown_links = Vec.new<ShaderLink>()
+    unknown_links.push(tb2_link(1u32, "out", 0u32, "surface"))
+    assert tb2_graph(move unknown_nodes, move unknown_links).encode().is_err()
+
+    let bad_enum_nodes = Vec.new<(u32, ShaderNode)>()
+    tb2_add_shader_node(mut bad_enum_nodes, 1u32, tb2_noise_node(.Some(1.0f32), "5D"))
+    let bad_enum_graph = tb2_graph(move bad_enum_nodes, Vec.new<ShaderLink>())
+    assert bad_enum_graph.encode().is_err()
+    match bad_enum_graph.encode() {
+        .Err(BsgError.Invalid { msg }) => assert msg == "unknown enum label"
+        _ => assert false
+    }
+
+    let missing_nodes = Vec.new<(u32, ShaderNode)>()
+    let np = tb2_map()
+    np.insert("base_color", ShaderValue.F3([1.0f32; 3]))
+    tb2_add_node(mut missing_nodes, 1u32, "principled_bsdf", move np)
+    let missing_links = Vec.new<ShaderLink>()
+    missing_links.push(tb2_link(1u32, "BSDF", 0u32, "surface"))
+    assert tb2_graph(move missing_nodes, move missing_links).encode().is_err()
+
+    let zero_asset_nodes = Vec.new<(u32, ShaderNode)>()
+    let zp = tb2_map()
+    zp.insert("alpha_type", ShaderValue.Enum("auto".clone()))
+    zp.insert("colorspace", ShaderValue.Str("sRGB".clone()))
+    zp.insert("filename", ShaderValue.Asset([0u8; 32]))
+    tb2_add_node(mut zero_asset_nodes, 1u32, "image_texture", move zp)
+    let zero_asset_graph = tb2_graph(move zero_asset_nodes, Vec.new<ShaderLink>())
+    assert zero_asset_graph.encode().is_err()
+
+    let conv_nodes = Vec.new<(u32, ShaderNode)>()
+    tb2_add_shader_node(mut conv_nodes, 1u32, tb2_noise_scale_node())
+    tb2_add_shader_node(mut conv_nodes, 2u32, tb2_pbsdf_no_base_node())
+    let conv_links = Vec.new<ShaderLink>()
+    conv_links.push(tb2_link(1u32, "fac", 2u32, "base_color"))
+    conv_links.push(tb2_link(2u32, "BSDF", 0u32, "surface"))
+    let converted = tb2_graph(move conv_nodes, move conv_links)
+    assert converted.encode().is_ok()
+    // Thin Wall is an integer socket, unlike node settings whose
+    // storage happens to use the same numeric types.
+    converted.links.push(tb2_link(1u32, "fac", 2u32, "thin_wall"))
+    assert converted.encode().is_ok()
+    converted.links.truncate(2u64)
+    converted.links[1u64] = tb2_link(1u32, "fac", 0u32, "surface")
+    assert converted.encode().is_err()
+
+    let prop_nodes = Vec.new<(u32, ShaderNode)>()
+    tb2_add_node(mut prop_nodes, 1u32, "value", tb2_map())
+    tb2_add_node(mut prop_nodes, 2u32, "color", tb2_map())
+    tb2_add_node(mut prop_nodes, 3u32, "emission", tb2_map())
+    let prop_links = Vec.new<ShaderLink>()
+    prop_links.push(tb2_link(1u32, "value", 2u32, "value"))
+    prop_links.push(tb2_link(2u32, "color", 3u32, "color"))
+    prop_links.push(tb2_link(3u32, "emission", 0u32, "surface"))
+    match tb2_graph(move prop_nodes, move prop_links).encode() {
+        .Err(BsgError.Invalid { msg }) => assert msg == "incompatible link"
+        _ => assert false
+    }
+
+    let orphan_nodes = Vec.new<(u32, ShaderNode)>()
+    tb2_add_shader_node(mut orphan_nodes, 1u32, tb2_pbsdf_node([1.0f32, 1.0f32, 1.0f32]))
+    tb2_add_shader_node(mut orphan_nodes, 2u32, tb2_noise_scale_node())
+    let orphan_links = Vec.new<ShaderLink>()
+    orphan_links.push(tb2_link(1u32, "BSDF", 0u32, "surface"))
+    assert tb2_graph(move orphan_nodes, move orphan_links).encode().is_err()
+
+    let dup_nodes = Vec.new<(u32, ShaderNode)>()
+    let dp = tb2_map()
+    dp.insert("height", ShaderValue.F32(1.0f32))
+    dp.insert("strength", ShaderValue.F32(1.0f32))
+    tb2_add_node(mut dup_nodes, 1u32, "bump", move dp)
+    tb2_add_shader_node(mut dup_nodes, 2u32, tb2_pbsdf_node([1.0f32, 1.0f32, 1.0f32]))
+    let dup_links = Vec.new<ShaderLink>()
+    dup_links.push(tb2_link(1u32, "normal", 2u32, "normal"))
+    dup_links.push(tb2_link(1u32, "normal", 2u32, "normal"))
+    dup_links.push(tb2_link(2u32, "BSDF", 0u32, "surface"))
+    assert tb2_graph(move dup_nodes, move dup_links).encode().is_err()
+
+    let cyc_nodes = Vec.new<(u32, ShaderNode)>()
+    tb2_add_shader_node(mut cyc_nodes, 1u32, tb2_noise_no_scale_node())
+    tb2_add_shader_node(mut cyc_nodes, 2u32, tb2_noise_no_scale_node())
+    let bp = tb2_map()
+    bp.insert("strength", ShaderValue.F32(1.0f32))
+    tb2_add_node(mut cyc_nodes, 3u32, "background_shader", move bp)
+    let cyc_links = Vec.new<ShaderLink>()
+    cyc_links.push(tb2_link(1u32, "fac", 2u32, "scale"))
+    cyc_links.push(tb2_link(2u32, "fac", 1u32, "scale"))
+    cyc_links.push(tb2_link(2u32, "color", 3u32, "color"))
+    cyc_links.push(tb2_link(3u32, "background", 0u32, "surface"))
+    let cyclic = tb2_graph(move cyc_nodes, move cyc_links)
+    match cyclic.encode() {
+        .Err(BsgError.Depth) => {}
+        _ => assert false
+    }
+
+    let deep_nodes = Vec.new<(u32, ShaderNode)>()
+    let deep_links = Vec.new<ShaderLink>()
+    let id: u32 = 1u32
+    while id <= 66u32 {
+        if id == 1u32 {
+            tb2_add_shader_node(mut deep_nodes, id, tb2_noise_node(.Some(4.0f32), "3D"))
+        } else {
+            tb2_add_shader_node(mut deep_nodes, id, tb2_noise_no_scale_node())
+        }
+        if id < 66u32 {
+            deep_links.push(tb2_link(id, "fac", id + 1u32, "scale"))
+        }
+        id = id + 1u32
+    }
+    let dbp = tb2_map()
+    dbp.insert("strength", ShaderValue.F32(1.0f32))
+    tb2_add_node(mut deep_nodes, 67u32, "background_shader", move dbp)
+    deep_links.push(tb2_link(66u32, "color", 67u32, "color"))
+    deep_links.push(tb2_link(67u32, "background", 0u32, "surface"))
+    let too_deep = tb2_graph(move deep_nodes, move deep_links)
+    assert too_deep.encode().is_ok()
+
+    // Invalid sockets and linked constants are rejected.
+    let sock_nodes = Vec.new<(u32, ShaderNode)>()
+    let sp = tb2_map()
+    sp.insert("bogus_socket", ShaderValue.F32(1.0f32))
+    tb2_add_node(mut sock_nodes, 1u32, "noise_texture", move sp)
+    let sock_graph = tb2_graph(move sock_nodes, Vec.new<ShaderLink>())
+    assert sock_graph.encode().is_err()
+    match sock_graph.encode() {
+        .Err(BsgError.Invalid { msg }) => assert msg == "unknown input socket"
+        _ => assert false
+    }
+
+    let out_sock_nodes = Vec.new<(u32, ShaderNode)>()
+    tb2_add_shader_node(mut out_sock_nodes, 1u32, tb2_noise_scale_node())
+    let out_sock_links = Vec.new<ShaderLink>()
+    out_sock_links.push(tb2_link(1u32, "no_such_output", 0u32, "surface"))
+    assert tb2_graph(move out_sock_nodes, move out_sock_links).encode().is_err()
+
+    let out_sock2_nodes = Vec.new<(u32, ShaderNode)>()
+    tb2_add_shader_node(mut out_sock2_nodes, 1u32, tb2_noise_scale_node())
+    let out_sock2_links = Vec.new<ShaderLink>()
+    out_sock2_links.push(tb2_link(1u32, "fac", 0u32, "no_such_input"))
+    assert tb2_graph(move out_sock2_nodes, move out_sock2_links).encode().is_err()
+
+    let no_out_nodes = Vec.new<(u32, ShaderNode)>()
+    tb2_add_shader_node(mut no_out_nodes, 1u32, tb2_pbsdf_node([0.1f32, 0.2f32, 0.3f32]))
+    let no_out_graph = tb2_graph(move no_out_nodes, Vec.new<ShaderLink>())
+    assert no_out_graph.encode().is_err()
+
+    // A link into a socket that already holds a constant is rejected.
+    let const_nodes = Vec.new<(u32, ShaderNode)>()
+    tb2_add_shader_node(mut const_nodes, 1u32, tb2_noise_scale_node())
+    tb2_add_shader_node(mut const_nodes, 2u32, tb2_noise_no_scale_node())
+    tb2_add_shader_node(mut const_nodes, 3u32, tb2_pbsdf_linked_node())
+    let const_links = Vec.new<ShaderLink>()
+    const_links.push(tb2_link(3u32, "BSDF", 0u32, "surface"))
+    const_links.push(tb2_link(2u32, "fac", 1u32, "scale"))
+    const_links.push(tb2_link(2u32, "color", 3u32, "base_color"))
+    const_links.push(tb2_link(1u32, "color", 3u32, "emission_color"))
+    let const_graph = tb2_graph(move const_nodes, move const_links)
+    match const_graph.encode() {
+        .Err(BsgError.Invalid { msg }) => assert msg == "linked socket already has a constant"
+        _ => assert false
+    }
+}
+
+test "ShaderNode socket and value vocabulary" {
+    match ShaderNode.named("noise_texture") {
+        .Some(n) => {
+            assert n.ty == "noise_texture"
+            assert n.input_names().len() == 12u64
+            assert n.linkable_input_names().len() == 12u64
+            assert n.output_names().len() == 2u64
+            assert n.input_name("scale") == .Some("scale".clone())
+            assert n.input_name("bogus").is_none()
+            assert n.output_name("color") == .Some("color".clone())
+            assert n.output_name("bogus").is_none()
+            assert n.input_kind("scale") == .Some(LinkKind.Float)
+            assert n.input_kind("vector") == .Some(LinkKind.Vector)
+            assert n.input_kind("dimensions").is_none()
+            assert n.input_kind("bogus").is_none()
+            assert n.output_kind("color") == .Some(LinkKind.Color)
+            assert n.output_kind("fac") == .Some(LinkKind.Float)
+            assert n.output_kind("bogus").is_none()
+
+            let v1 = ShaderValue.Str("3D".clone())
+            match n.constant("dimensions", mut v1) {
+                .Some(pair) => {
+                    assert pair.0 == "dimensions"
+                    match pair.1 {
+                        .Enum(label) => assert label == "3D"
+                        _ => assert false
+                    }
+                }
+                .None => assert false
+            }
+            let v2 = ShaderValue.Enum("5D".clone())
+            assert n.constant("dimensions", mut v2).is_none()
+            let v3 = ShaderValue.F32(1.0f32)
+            assert n.constant("dimensions", mut v3).is_none()
+            let v4 = ShaderValue.Bool(true)
+            assert n.constant("scale", mut v4).is_none()
+            let v5 = ShaderValue.F32(1.0f32)
+            assert n.constant("bogus", mut v5).is_none()
+            let v6 = ShaderValue.F32(2.0f32)
+            match n.constant("scale", mut v6) {
+                .Some(pair) => {
+                    assert pair.0 == "scale"
+                    match pair.1 {
+                        .F32(v) => assert v == 2.0f32
+                        _ => assert false
+                    }
+                }
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    assert ShaderNode.named("unknown_node").is_none()
+    match ShaderNode.named("ambient_occlusion") {
+        .Some(n) => {
+            assert n.input_kind("samples").is_none()
+            let linkable = n.linkable_input_names()
+            let saw_samples = false
+            for i in 0..linkable.len() {
+                if linkable[i] == "samples" {
+                    saw_samples = true
+                }
+            }
+            assert !saw_samples
+            let v7 = ShaderValue.I32(4i32)
+            match n.constant("samples", mut v7) {
+                .Some(pair) => {
+                    assert pair.0 == "samples"
+                    match pair.1 {
+                        .I32(v) => assert v == 4i32
+                        _ => assert false
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => assert false
+    }
+    match ShaderNode.named("principled_bsdf") {
+        .Some(n) => {
+            assert n.output_kind("BSDF") == .Some(LinkKind.Closure)
+            assert n.input_kind("normal") == .Some(LinkKind.Vector)
+            assert n.input_kind("thin_wall") == .Some(LinkKind.Integer)
+            let v8 = ShaderValue.I32(1i32)
+            match n.constant("thin_wall", mut v8) {
+                .Some(pair) => assert pair.0 == "thin_wall"
+                .None => assert false
+            }
+            let v9 = ShaderValue.F32(1.0f32)
+            assert n.constant("base_color", mut v9).is_none()
+        }
+        .None => assert false
+    }
+    match ShaderNode.named("output") {
+        .Some(_) => assert false
+        .None => {}
+    }
+    match ShaderNode.named("uvmap") {
+        .Some(n) => {
+            assert n.ty == "uvmap"
+            assert n.input_name("from_dupli") == .Some("from_dupli".clone())
+        }
+        .None => assert false
+    }
+}
+
+test "rejects unused string entries" {
+    let (graph, strings) = tb2_principled_bytes([0.3f32, 0.6f32, 0.9f32])
+    let extended = tb2_append_string(strings, "zzzz")
+    assert shader_validate_strings(extended.view_of()).is_ok()
+    let patched = tb2_copy_bytes(graph)
+    let h = slab_hash(14u16, 1u16, 1u32, extended.len(), extended.view_of())
+    let i: u64 = 0u64
+    while i < 32u64 {
+        patched[32u64 + i] = h[i]
+        i = i + 1u64
+    }
+    assert shader_validate(patched.view_of(), extended.view_of()).is_err()
+    match shader_validate(patched.view_of(), extended.view_of()) {
+        .Err(BsgError.Invalid { msg }) => assert msg == "unused string table entry"
+        _ => assert false
+    }
+}
+
+test "probe evaluates attributes geometry and coordinates" {
+    let nodes = Vec.new<(u32, ShaderNode)>()
+    let ap = tb2_map()
+    ap.insert("attribute", ShaderValue.Str(".cycles.attr.wet".clone()))
+    ap.insert("missing", ShaderValue.F3([0.1f32, 0.2f32, 0.3f32]))
+    ap.insert("missing_alpha", ShaderValue.F32(0.25f32))
+    tb2_add_node(mut nodes, 1u32, "attribute", move ap)
+    let bp = tb2_map()
+    bp.insert("attribute", ShaderValue.Str("dry".clone()))
+    bp.insert("missing", ShaderValue.F3([0.1f32, 0.2f32, 0.3f32]))
+    bp.insert("missing_alpha", ShaderValue.F32(0.25f32))
+    tb2_add_node(mut nodes, 2u32, "attribute", move bp)
+    tb2_add_node(mut nodes, 3u32, "geometry", tb2_map())
+    tb2_add_node(mut nodes, 4u32, "texture_coordinate", tb2_map())
+    tb2_add_node(mut nodes, 5u32, "camera_info", tb2_map())
+    tb2_add_node(mut nodes, 6u32, "light_path", tb2_map())
+    let graph = tb2_graph(move nodes, Vec.new<ShaderLink>())
+    let attrs: Map<str, [f32; 4]> = Map.new<str, [f32; 4]>()
+    attrs.insert("wet", [0.2f32, 0.4f32, 0.6f32, 0.8f32])
+    let ramps: Map<HashKey32, Vec<u8>> = Map.new<HashKey32, Vec<u8>>()
+    let p = Probe {
+        graph: graph,
+        attribute: move attrs,
+        ramp: move ramps,
+        position: [1.0f32, 2.0f32, 3.0f32],
+        normal: [0.0f32, 1.0f32, 0.0f32],
+        view_distance: 4.5f32,
+        ray: Ray.Camera,
+    }
+    assert tb2_vec4_approx(p.output(1u32, "color"), [0.2f32, 0.4f32, 0.6f32, 0.8f32])
+    assert tb2_vec4_approx(p.output(1u32, "alpha"), [0.8f32, 0.8f32, 0.8f32, 0.8f32])
+    assert tb2_vec4_approx(p.output(1u32, "fac"), [0.4f32, 0.4f32, 0.4f32, 0.4f32])
+    assert tb2_vec4_approx(p.output(2u32, "color"), [0.1f32, 0.2f32, 0.3f32, 0.25f32])
+    assert tb2_vec4_approx(p.output(3u32, "position"), [1.0f32, 2.0f32, 3.0f32, 1.0f32])
+    assert tb2_vec4_approx(p.output(3u32, "normal"), [0.0f32, 1.0f32, 0.0f32, 1.0f32])
+    assert tb2_vec4_approx(p.output(4u32, "generated"), [1.0f32, 2.0f32, 3.0f32, 1.0f32])
+    assert tb2_vec4_approx(p.output(5u32, "view_distance"), [4.5f32, 4.5f32, 4.5f32, 4.5f32])
+    assert tb2_vec4_approx(p.output(6u32, "is_camera_ray"), [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    assert tb2_vec4_approx(p.output(6u32, "is_shadow_ray"), [0.0f32; 4])
+    assert tb2_vec4_approx(p.output(6u32, "ray_length"), [0.0f32; 4])
+    assert p.input(1u32, "missing_alpha").is_some()
+    assert p.input(6u32, "is_camera_ray").is_none()
+    assert p.input(99u32, "nope").is_none()
+
+    let ramps2: Map<HashKey32, Vec<u8>> = Map.new<HashKey32, Vec<u8>>()
+    let attrs2: Map<str, [f32; 4]> = Map.new<str, [f32; 4]>()
+    let p2 = Probe {
+        graph: graph,
+        attribute: move attrs2,
+        ramp: move ramps2,
+        position: [0.5f32, 0.25f32, 0.125f32],
+        normal: [0.0f32, 0.0f32, 1.0f32],
+        view_distance: 1.0f32,
+        ray: Ray.Shadow(2.5f32),
+    }
+    assert tb2_vec4_approx(p2.output(6u32, "is_camera_ray"), [0.0f32; 4])
+    assert tb2_vec4_approx(p2.output(6u32, "is_shadow_ray"), [1.0f32; 4])
+    assert tb2_vec4_approx(p2.output(6u32, "ray_length"), [2.5f32; 4])
+    assert tb2_vec4_approx(p2.output(6u32, "is_diffuse_ray"), [0.0f32; 4])
+}
+
+test "probe evaluates math map_range mix and vectors" {
+    let nodes = Vec.new<(u32, ShaderNode)>()
+    let vp = tb2_map()
+    vp.insert("value", ShaderValue.F32(0.25f32))
+    tb2_add_node(mut nodes, 1u32, "value", move vp)
+
+    let mr1 = tb2_map()
+    mr1.insert("from_min", ShaderValue.F32(0.0f32))
+    mr1.insert("from_max", ShaderValue.F32(2.0f32))
+    mr1.insert("to_min", ShaderValue.F32(10.0f32))
+    mr1.insert("to_max", ShaderValue.F32(20.0f32))
+    mr1.insert("value", ShaderValue.F32(1.0f32))
+    mr1.insert("clamp", ShaderValue.Bool(true))
+    tb2_add_node(mut nodes, 2u32, "map_range", move mr1)
+
+    let mr2 = tb2_map()
+    mr2.insert("from_min", ShaderValue.F32(0.0f32))
+    mr2.insert("from_max", ShaderValue.F32(2.0f32))
+    mr2.insert("to_min", ShaderValue.F32(10.0f32))
+    mr2.insert("to_max", ShaderValue.F32(20.0f32))
+    mr2.insert("value", ShaderValue.F32(4.0f32))
+    mr2.insert("clamp", ShaderValue.Bool(false))
+    tb2_add_node(mut nodes, 3u32, "map_range", move mr2)
+
+    let mr3 = tb2_map()
+    mr3.insert("from_min", ShaderValue.F32(0.0f32))
+    mr3.insert("from_max", ShaderValue.F32(2.0f32))
+    mr3.insert("to_min", ShaderValue.F32(10.0f32))
+    mr3.insert("to_max", ShaderValue.F32(20.0f32))
+    mr3.insert("value", ShaderValue.F32(4.0f32))
+    tb2_add_node(mut nodes, 4u32, "map_range", move mr3)
+
+    let madd = tb2_map()
+    madd.insert("math_type", ShaderValue.Enum("add".clone()))
+    madd.insert("value1", ShaderValue.F32(2.0f32))
+    madd.insert("value2", ShaderValue.F32(3.0f32))
+    tb2_add_node(mut nodes, 5u32, "math", move madd)
+
+    let msub = tb2_map()
+    msub.insert("math_type", ShaderValue.Enum("subtract".clone()))
+    msub.insert("value1", ShaderValue.F32(2.0f32))
+    msub.insert("value2", ShaderValue.F32(3.0f32))
+    tb2_add_node(mut nodes, 6u32, "math", move msub)
+
+    let mmul = tb2_map()
+    mmul.insert("math_type", ShaderValue.Enum("multiply".clone()))
+    mmul.insert("value1", ShaderValue.F32(2.0f32))
+    mmul.insert("value2", ShaderValue.F32(3.0f32))
+    tb2_add_node(mut nodes, 7u32, "math", move mmul)
+
+    let mdiv = tb2_map()
+    mdiv.insert("math_type", ShaderValue.Enum("divide".clone()))
+    mdiv.insert("value1", ShaderValue.F32(2.0f32))
+    mdiv.insert("value2", ShaderValue.F32(4.0f32))
+    tb2_add_node(mut nodes, 8u32, "math", move mdiv)
+
+    let mmax = tb2_map()
+    mmax.insert("math_type", ShaderValue.Enum("maximum".clone()))
+    mmax.insert("value1", ShaderValue.F32(2.0f32))
+    mmax.insert("value2", ShaderValue.F32(3.0f32))
+    tb2_add_node(mut nodes, 9u32, "math", move mmax)
+
+    let mmin = tb2_map()
+    mmin.insert("math_type", ShaderValue.Enum("minimum".clone()))
+    mmin.insert("value1", ShaderValue.F32(2.0f32))
+    mmin.insert("value2", ShaderValue.F32(3.0f32))
+    tb2_add_node(mut nodes, 10u32, "math", move mmin)
+
+    let mgt = tb2_map()
+    mgt.insert("math_type", ShaderValue.Enum("greater_than".clone()))
+    mgt.insert("value1", ShaderValue.F32(2.0f32))
+    mgt.insert("value2", ShaderValue.F32(1.0f32))
+    tb2_add_node(mut nodes, 11u32, "math", move mgt)
+
+    let mlt = tb2_map()
+    mlt.insert("math_type", ShaderValue.Enum("less_than".clone()))
+    mlt.insert("value1", ShaderValue.F32(2.0f32))
+    mlt.insert("value2", ShaderValue.F32(1.0f32))
+    tb2_add_node(mut nodes, 12u32, "math", move mlt)
+
+    let mpow = tb2_map()
+    mpow.insert("math_type", ShaderValue.Enum("power".clone()))
+    mpow.insert("value1", ShaderValue.F32(2.0f32))
+    mpow.insert("value2", ShaderValue.F32(3.0f32))
+    tb2_add_node(mut nodes, 13u32, "math", move mpow)
+
+    let mclamp = tb2_map()
+    mclamp.insert("math_type", ShaderValue.Enum("subtract".clone()))
+    mclamp.insert("value1", ShaderValue.F32(2.0f32))
+    mclamp.insert("value2", ShaderValue.F32(3.0f32))
+    mclamp.insert("use_clamp", ShaderValue.Bool(true))
+    tb2_add_node(mut nodes, 14u32, "math", move mclamp)
+
+    let mdef = tb2_map()
+    tb2_add_node(mut nodes, 15u32, "math", move mdef)
+
+    let va = tb2_map()
+    va.insert("math_type", ShaderValue.Enum("add".clone()))
+    va.insert("vector1", ShaderValue.F3([1.0f32, 2.0f32, 3.0f32]))
+    va.insert("vector2", ShaderValue.F3([4.0f32, 5.0f32, 6.0f32]))
+    tb2_add_node(mut nodes, 16u32, "vector_math", move va)
+
+    let vs = tb2_map()
+    vs.insert("math_type", ShaderValue.Enum("subtract".clone()))
+    vs.insert("vector1", ShaderValue.F3([1.0f32, 2.0f32, 3.0f32]))
+    vs.insert("vector2", ShaderValue.F3([4.0f32, 5.0f32, 6.0f32]))
+    tb2_add_node(mut nodes, 17u32, "vector_math", move vs)
+
+    let vm = tb2_map()
+    vm.insert("math_type", ShaderValue.Enum("multiply".clone()))
+    vm.insert("vector1", ShaderValue.F3([1.0f32, 2.0f32, 3.0f32]))
+    vm.insert("vector2", ShaderValue.F3([4.0f32, 5.0f32, 6.0f32]))
+    tb2_add_node(mut nodes, 18u32, "vector_math", move vm)
+
+    let vsc = tb2_map()
+    vsc.insert("math_type", ShaderValue.Enum("scale".clone()))
+    vsc.insert("vector1", ShaderValue.F3([1.0f32, 2.0f32, 3.0f32]))
+    vsc.insert("scale", ShaderValue.F32(2.0f32))
+    tb2_add_node(mut nodes, 19u32, "vector_math", move vsc)
+
+    let vlen = tb2_map()
+    vlen.insert("math_type", ShaderValue.Enum("length".clone()))
+    vlen.insert("vector1", ShaderValue.F3([3.0f32, 4.0f32, 0.0f32]))
+    tb2_add_node(mut nodes, 20u32, "vector_math", move vlen)
+
+    let vn = tb2_map()
+    vn.insert("math_type", ShaderValue.Enum("normalize".clone()))
+    vn.insert("vector1", ShaderValue.F3([3.0f32, 4.0f32, 0.0f32]))
+    tb2_add_node(mut nodes, 21u32, "vector_math", move vn)
+
+    let mix1 = tb2_map()
+    mix1.insert("color1", ShaderValue.F3([1.0f32, 0.0f32, 0.0f32]))
+    mix1.insert("color2", ShaderValue.F3([0.0f32, 0.0f32, 1.0f32]))
+    mix1.insert("fac", ShaderValue.F32(0.25f32))
+    mix1.insert("mix_type", ShaderValue.Enum("mix".clone()))
+    tb2_add_node(mut nodes, 22u32, "mix", move mix1)
+
+    let mix2 = tb2_map()
+    mix2.insert("color1", ShaderValue.F3([1.0f32, 0.0f32, 0.0f32]))
+    mix2.insert("color2", ShaderValue.F3([0.0f32, 0.0f32, 1.0f32]))
+    mix2.insert("fac", ShaderValue.F32(0.5f32))
+    mix2.insert("mix_type", ShaderValue.Enum("multiply".clone()))
+    tb2_add_node(mut nodes, 23u32, "mix", move mix2)
+
+    let mix3 = tb2_map()
+    mix3.insert("a", ShaderValue.F3([1.0f32, 0.0f32, 0.0f32]))
+    mix3.insert("b", ShaderValue.F3([0.0f32, 0.0f32, 1.0f32]))
+    mix3.insert("fac", ShaderValue.F32(2.0f32))
+    mix3.insert("blend_type", ShaderValue.Enum("mix".clone()))
+    tb2_add_node(mut nodes, 24u32, "mix_color", move mix3)
+
+    let mix4 = tb2_map()
+    mix4.insert("a", ShaderValue.F3([0.5f32, 0.5f32, 0.5f32]))
+    mix4.insert("b", ShaderValue.F3([0.0f32, 2.0f32, 0.0f32]))
+    mix4.insert("fac", ShaderValue.F32(1.0f32))
+    mix4.insert("blend_type", ShaderValue.Enum("multiply".clone()))
+    tb2_add_node(mut nodes, 25u32, "mix_color", move mix4)
+
+    let sc = tb2_map()
+    sc.insert("color", ShaderValue.F3([0.1f32, 0.2f32, 0.3f32]))
+    tb2_add_node(mut nodes, 26u32, "separate_color", move sc)
+    let sx = tb2_map()
+    sx.insert("vector", ShaderValue.F3([0.4f32, 0.5f32, 0.6f32]))
+    tb2_add_node(mut nodes, 27u32, "separate_xyz", move sx)
+
+    let sc_link = tb2_map()
+    tb2_add_node(mut nodes, 28u32, "separate_color", move sc_link)
+    let links = Vec.new<ShaderLink>()
+    links.push(tb2_link(1u32, "value", 28u32, "color"))
+    let graph = tb2_graph(move nodes, move links)
+    let attrs: Map<str, [f32; 4]> = Map.new<str, [f32; 4]>()
+    let ramps: Map<HashKey32, Vec<u8>> = Map.new<HashKey32, Vec<u8>>()
+    let p = Probe {
+        graph: graph,
+        attribute: move attrs,
+        ramp: move ramps,
+        position: [1.0f32, 2.0f32, 3.0f32],
+        normal: [0.0f32, 0.0f32, 1.0f32],
+        view_distance: 1.0f32,
+        ray: Ray.Camera,
+    }
+    assert tb2_vec4_approx(p.output(2u32, "result"), [15.0f32; 4])
+    assert tb2_vec4_approx(p.output(3u32, "result"), [30.0f32; 4])
+    assert tb2_vec4_approx(p.output(4u32, "result"), [20.0f32; 4])
+    assert tb2_vec4_approx(p.output(5u32, "value"), [5.0f32; 4])
+    assert tb2_vec4_approx(p.output(6u32, "value"), [-1.0f32; 4])
+    assert tb2_vec4_approx(p.output(7u32, "value"), [6.0f32; 4])
+    assert tb2_vec4_approx(p.output(8u32, "value"), [0.5f32; 4])
+    assert tb2_vec4_approx(p.output(9u32, "value"), [3.0f32; 4])
+    assert tb2_vec4_approx(p.output(10u32, "value"), [2.0f32; 4])
+    assert tb2_vec4_approx(p.output(11u32, "value"), [1.0f32; 4])
+    assert tb2_vec4_approx(p.output(12u32, "value"), [0.0f32; 4])
+    assert tb2_vec4_approx(p.output(13u32, "value"), [8.0f32; 4])
+    assert tb2_vec4_approx(p.output(14u32, "value"), [0.0f32; 4])
+    assert tb2_vec4_approx(p.output(15u32, "value"), [1.0f32; 4])
+    assert tb2_vec4_approx(p.output(16u32, "vector"), [5.0f32, 7.0f32, 9.0f32, 2.0f32])
+    assert tb2_vec4_approx(p.output(17u32, "vector"), [-3.0f32, -3.0f32, -3.0f32, 0.0f32])
+    assert tb2_vec4_approx(p.output(18u32, "vector"), [4.0f32, 10.0f32, 18.0f32, 1.0f32])
+    assert tb2_vec4_approx(p.output(19u32, "vector"), [2.0f32, 4.0f32, 6.0f32, 2.0f32])
+    assert tb2_vec4_approx(p.output(20u32, "value"), [5.0f32; 4])
+    assert tb2_vec4_approx(p.output(21u32, "vector"), [0.6f32, 0.8f32, 0.0f32, 0.2f32])
+    assert tb2_vec4_approx(p.output(22u32, "color"), [0.75f32, 0.0f32, 0.25f32, 1.0f32])
+    assert tb2_vec4_approx(p.output(23u32, "color"), [0.5f32, 0.0f32, 0.0f32, 1.0f32])
+    assert tb2_vec4_approx(p.output(24u32, "result"), [0.0f32, 0.0f32, 1.0f32, 1.0f32])
+    assert tb2_vec4_approx(p.output(25u32, "result"), [0.0f32, 1.0f32, 0.0f32, 1.0f32])
+    assert tb2_vec4_approx(p.output(26u32, "r"), [0.1f32; 4])
+    assert tb2_vec4_approx(p.output(26u32, "g"), [0.2f32; 4])
+    assert tb2_vec4_approx(p.output(26u32, "b"), [0.3f32; 4])
+    assert tb2_vec4_approx(p.output(27u32, "x"), [0.4f32; 4])
+    assert tb2_vec4_approx(p.output(27u32, "y"), [0.5f32; 4])
+    assert tb2_vec4_approx(p.output(27u32, "z"), [0.6f32; 4])
+    match p.input(28u32, "color") {
+        .Some(v) => assert tb2_vec4_approx(v, [0.25f32; 4])
+        .None => assert false
+    }
+    assert tb2_vec4_approx(p.output(28u32, "r"), [0.25f32; 4])
+}
+
+test "probe evaluates ramps noise voronoi and bump" {
+    let hash = [3u8; 32]
+    let table = tb2_ramp_table([1.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32, 1.0f32, 0.5f32])
+    let ramps: Map<HashKey32, Vec<u8>> = Map.new<HashKey32, Vec<u8>>()
+    ramps.insert(h_to_key(hash), table)
+
+    let nodes = Vec.new<(u32, ShaderNode)>()
+    let r1 = tb2_map()
+    r1.insert("fac", ShaderValue.F32(0.5f32))
+    r1.insert("color_ramp", ShaderValue.Array(hash))
+    tb2_add_node(mut nodes, 1u32, "rgb_ramp", move r1)
+    let r2 = tb2_map()
+    r2.insert("fac", ShaderValue.F32(2.0f32))
+    r2.insert("color_ramp", ShaderValue.Array(hash))
+    tb2_add_node(mut nodes, 2u32, "rgb_ramp", move r2)
+    let r3 = tb2_map()
+    r3.insert("fac", ShaderValue.F32(0.0f32))
+    r3.insert("color_ramp", ShaderValue.Array(hash))
+    tb2_add_node(mut nodes, 3u32, "rgb_ramp", move r3)
+
+    let n1 = tb2_map()
+    n1.insert("vector", ShaderValue.F3([0.2f32, 0.3f32, 0.4f32]))
+    n1.insert("scale", ShaderValue.F32(2.0f32))
+    tb2_add_node(mut nodes, 4u32, "noise_texture", move n1)
+    let n2 = tb2_map()
+    n2.insert("vector", ShaderValue.F3([0.2f32, 0.3f32, 0.4f32]))
+    n2.insert("scale", ShaderValue.F32(2.0f32))
+    tb2_add_node(mut nodes, 5u32, "voronoi_texture", move n2)
+
+    let b1 = tb2_map()
+    b1.insert("height", ShaderValue.F32(3.0f32))
+    b1.insert("strength", ShaderValue.F32(0.5f32))
+    b1.insert("distance", ShaderValue.F32(2.0f32))
+    tb2_add_node(mut nodes, 6u32, "bump", move b1)
+    let vp = tb2_map()
+    vp.insert("value", ShaderValue.F32(0.25f32))
+    tb2_add_node(mut nodes, 7u32, "value", move vp)
+    let b2 = tb2_map()
+    b2.insert("height", ShaderValue.F32(1.0f32))
+    b2.insert("strength", ShaderValue.F32(1.0f32))
+    b2.insert("distance", ShaderValue.F32(1.0f32))
+    tb2_add_node(mut nodes, 8u32, "bump", move b2)
+    let links = Vec.new<ShaderLink>()
+    links.push(tb2_link(7u32, "value", 8u32, "normal"))
+    let graph = tb2_graph(move nodes, move links)
+    let attrs: Map<str, [f32; 4]> = Map.new<str, [f32; 4]>()
+    let p = Probe {
+        graph: graph,
+        attribute: move attrs,
+        ramp: move ramps,
+        position: [0.0f32, 0.0f32, 0.0f32],
+        normal: [0.0f32, 1.0f32, 0.0f32],
+        view_distance: 1.0f32,
+        ray: Ray.Camera,
+    }
+    assert tb2_vec4_approx(p.output(1u32, "color"), [0.5f32, 0.0f32, 0.5f32, 0.75f32])
+    assert tb2_vec4_approx(p.output(2u32, "color"), [0.0f32, 0.0f32, 1.0f32, 0.5f32])
+    assert tb2_vec4_approx(p.output(3u32, "color"), [1.0f32, 0.0f32, 0.0f32, 1.0f32])
+
+    let pos: [f32; 3] = [0.2f32, 0.3f32, 0.4f32]
+    let scale = 2.0f32
+    let p0 = tb2_wave(pos, scale, 0.0f32)
+    let p1 = tb2_wave(pos, scale, 1.7f32)
+    let p2 = tb2_wave(pos, scale, 3.4f32)
+    let p3 = tb2_wave(pos, scale, 5.1f32)
+    assert tb2_vec4_approx(p.output(4u32, "fac"), [p0, p0, p0, p0])
+    assert tb2_vec4_approx(p.output(4u32, "color"), [p0, p1, p2, p3])
+    assert tb2_vec4_approx(p.output(5u32, "color"), [p0, p1, p2, p3])
+    assert tb2_vec4_approx(p.output(5u32, "distance"), [p0, p0, p0, p0])
+    assert tb2_vec4_approx(p.output(6u32, "normal"), [3.0f32, 4.0f32, 3.0f32, 4.0f32])
+    assert tb2_vec4_approx(p.output(8u32, "normal"), [1.25f32; 4])
+}
+
+test "corrupt inputs never trap and stay consistent" {
+    let (g0, s0) = tb2_principled_bytes([0.4f32, 0.6f32, 0.8f32])
+
+    // Every strict prefix is rejected cleanly.
+    let cut: u64 = 0u64
+    while cut < g0.len() {
+        assert shader_validate(g0.view_of()[0u64..cut], s0.view_of()).is_err()
+        cut = cut + 1u64
+    }
+    cut = 0u64
+    while cut < s0.len() {
+        assert shader_validate_strings(s0.view_of()[0u64..cut]).is_err()
+        cut = cut + 1u64
+    }
+
+    // Every single-byte corruption of graph and string table is harmless.
+    let gi: u64 = 0u64
+    while gi < g0.len() {
+        let g = tb2_copy_bytes(g0)
+        g[gi] = g[gi] ^ 0x80u8
+        let r = shader_validate(g.view_of(), s0.view_of())
+        let d = MaterialGraph.decode(g.view_of(), s0.view_of())
+        if r.is_ok() {
+            assert d.is_ok()
+            if d is .Ok(decoded) {
+                match decoded.encode() {
+                    .Ok(pair) => assert shader_validate(pair.0.view_of(), pair.1.view_of()).is_ok()
+                    .Err(_) => assert false
+                }
+            }
+        } else {
+            assert d.is_err()
+        }
+        gi = gi + 1u64
+    }
+    let si: u64 = 0u64
+    while si < s0.len() {
+        let s = tb2_copy_bytes(s0)
+        s[si] = s[si] ^ 0x80u8
+        let r = shader_validate(g0.view_of(), s.view_of())
+        let d = MaterialGraph.decode(g0.view_of(), s.view_of())
+        if r.is_ok() {
+            assert d.is_ok()
+        } else {
+            assert d.is_err()
+        }
+        si = si + 1u64
+    }
+
+    // Deterministic SplitMix64 mutation sweep over both buffers together.
+    let state: u64 = 0x123456789abcdef0u64
+    let round: u64 = 0u64
+    while round < 512u64 {
+        let r = tb2_splitmix(mut state)
+        let g = tb2_copy_bytes(g0)
+        let s = tb2_copy_bytes(s0)
+        let mode = r & 7u64
+        let idx = r % g.len()
+        g[idx] = (r >> 32u64).to_u8()
+        let sidx = (r >> 16u64) % s.len()
+        s[sidx] = (r >> 48u64).to_u8()
+        if mode == 1u64 {
+            g.truncate((r >> 8u64) % (g.len() + 1u64))
+        } else if mode == 2u64 {
+            s.truncate((r >> 8u64) % (s.len() + 1u64))
+        } else if mode == 3u64 {
+            g.push(0xffu8)
+        } else if mode == 4u64 {
+            s.push(0u8)
+        }
+        let vr = shader_validate(g.view_of(), s.view_of())
+        let ds = MaterialGraph.decode(g.view_of(), s.view_of())
+        let sr = shader_validate_strings(s.view_of())
+        if vr.is_ok() {
+            assert ds.is_ok()
+            assert sr.is_ok()
+            if ds is .Ok(decoded) {
+                match decoded.encode() {
+                    .Ok(pair) => assert shader_validate(pair.0.view_of(), pair.1.view_of()).is_ok()
+                    .Err(_) => assert false
+                }
+            }
+        } else {
+            assert ds.is_err()
+        }
+        round = round + 1u64
+    }
+}

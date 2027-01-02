@@ -1,0 +1,125 @@
+namespace ba_cloth_gpu
+
+priv fn se_write_text(path: str, text: str) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    let ok = try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    assert ok
+}
+
+priv fn se_hash_named_file(mut h: std.hash.Blake3, dir: str, name: str) needs { std.sys.Fs } {
+    let file_path = path_join(dir, name)
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(file_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+    h.update(std.bytes.of_str(name).view_of())
+    let len_buf = std.bytes.Bytes.with_capacity(8u64)
+    len_buf.push_u64_le(bytes.len())
+    h.update(len_buf.view_of())
+    h.update(bytes.view_of())
+}
+
+priv fn se_compute_garment_revision(sources: [ShaderSource]) -> str needs { std.sys.Fs } {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("0.7.5").view_of())
+    let in_workspace = try {
+        std.sys.Fs.exists("blood/ba-cloth-gpu/garment")?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let pkg_dir = if in_workspace { "blood/ba-cloth-gpu" } else { "." }
+    let garment_dir = if in_workspace { "blood/ba-cloth-gpu/garment" } else { "garment" }
+    se_hash_named_file(mut h, pkg_dir, "package.blood")
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(garment_dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            Vec.new<std.sys.DirEntry>()
+        }
+    }
+    let names = Vec.new<str>()
+    for entry in entries {
+        if entry.kind is .File && std.text.ends_with(entry.name, ".blood") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    for name in names {
+        se_hash_named_file(mut h, garment_dir, name)
+    }
+    for s in sources {
+        if s.group == "core" && !s.name.starts_with("step_") {
+            continue
+        }
+        h.update(std.bytes.of_str(s.name).view_of())
+        let b = std.bytes.of_str(s.slang)
+        let len_buf = std.bytes.Bytes.with_capacity(8u64)
+        len_buf.push_u64_le(b.len())
+        h.update(len_buf.view_of())
+        h.update(b.view_of())
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn se_run() needs { std.sys.Env, std.sys.Fs } {
+    let sources: Vec<ShaderSource> = try {
+        shader_sources()?
+    } catch {
+        _ => {
+            assert false
+            Vec.new<ShaderSource>()
+        }
+    }
+    assert sources.len() == 122u64
+    let rev = se_compute_garment_revision(sources.view_of())
+    match std.sys.Env.var("BAKU_EMIT_SLANG_DIR") {
+        .Some(dir) => {
+            if dir.len() > 0u64 {
+                let made = try {
+                    std.sys.Fs.make_dir_all(dir)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                assert made
+                let manifest = ""
+                for entry in sources {
+                    let base = "cloth__${entry.name}"
+                    se_write_text(path_join(dir, "${base}.slang"), entry.slang)
+                    se_write_text(path_join(dir, "${base}.hash"), blake3_hex(entry.slang))
+                    manifest.push("${entry.group} ${entry.name}\n")
+                }
+                se_write_text(path_join(dir, "cloth__manifest.txt"), manifest)
+                se_write_text(path_join(dir, "cloth__garment_revision.hash"), rev)
+                return
+            }
+        }
+        .None => {}
+    }
+    for entry in sources {
+        assert entry.name.len() > 0u64
+        assert entry.slang.len() > 0u64
+        assert entry.hash.len() == 64u64
+        let actual = blake3_hex(entry.slang)
+        if actual != entry.hash {
+            assert false
+        }
+    }
+    assert rev == GARMENT_REVISION
+}
+
+test "shader_sources freshness and codegen emitter" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        se_run()
+    }
+}

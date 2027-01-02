@@ -1,0 +1,3080 @@
+namespace ba_snow_gpu
+
+// GPU snow-liquid porous coupling host state, UBO packing, encode helpers, and
+// SnowSolver coupling methods. Ports crates/ba-snow-gpu/src/coupling.rs and
+// the CouplingGpu / SnowSolver encode helpers from src/solver.rs.
+//
+// Overlap grid footprint is strictly 72 bytes per overlap cell:
+//   snow_cell 16 B, pore_state 2 x 16 B, pore_dye 2 x 8 B, melt_budget 4 B,
+//   melt_actual 4 B (with parameter UBO, dead-slot list and dead metadata).
+//
+// All couple_* kernels use the 2D ROW=65535 dispatch convention via
+// gpu_pass_dispatch(..., div_ceil_u32(total, wg)) or their indirect Args rows.
+
+// ---------------------------------------------------------------------------
+// Public constants
+// ---------------------------------------------------------------------------
+
+pub const AUTO_LIQUID_TEMP_C: f32 = -1000.0f32
+
+// ---------------------------------------------------------------------------
+// Private constants
+// ---------------------------------------------------------------------------
+
+priv const cp_slot_ubo: u32 = 0u32
+priv const cp_slot_snow_cell: u32 = 1u32
+priv const cp_slot_pore_0: u32 = 2u32
+priv const cp_slot_pore_1: u32 = 3u32
+priv const cp_slot_dye_0: u32 = 4u32
+priv const cp_slot_dye_1: u32 = 5u32
+priv const cp_slot_melt_budget: u32 = 6u32
+priv const cp_slot_melt_actual: u32 = 7u32
+priv const cp_slot_dead_slots: u32 = 8u32
+priv const cp_slot_dead_meta: u32 = 9u32
+priv const cp_slot_dummy: u32 = 10u32
+priv const cp_slot_count: u64 = 11u64
+
+priv const cp_DARCY_ROUNDS: u32 = 2u32
+priv const cp_DARCY_PER_ROUND: u32 = 3u32
+priv const cp_DARCY_TOTAL: u32 = 6u32
+
+priv const cp_CLEAR_WATER_TINT_R: f32 = 0.76f32
+priv const cp_CLEAR_WATER_TINT_G: f32 = 0.84f32
+priv const cp_CLEAR_WATER_TINT_B: f32 = 0.92f32
+
+// ---------------------------------------------------------------------------
+// Public helpers
+// ---------------------------------------------------------------------------
+
+/// Packs an initial per-snow-particle WetStain record (S_w = wet, all else 0).
+pub fn pack_wet_stain_init(wet: f32) -> [u32; 4] {
+    let clamped: f32 = std.f32.clamp(wet, 0.0f32, 1.0f32)
+    let q: u32 = std.f32.round(clamped * 65535.0f32).to_u32()
+    return [q & 65535u32, 0u32, 0u32, 0u32]
+}
+
+priv fn cp_unpack_2x16(bits: u32) -> [f32; 2] {
+    let lo: f32 = (bits & 65535u32).to_f32() / 65535.0f32
+    let hi: f32 = ((bits >> 16u32) & 65535u32).to_f32() / 65535.0f32
+    return [lo, hi]
+}
+
+/// Parameters controlling optional two-way GPU coupling between a liquid
+/// solver and a snow solver.
+@derive(Copy, Eq, Show)
+pub struct SnowLiquidCoupling {
+    pub enabled: bool = true
+    pub momentum_transfer: f32 = 1.0f32
+    pub wet_rate: f32 = 3.5f32
+    pub melt_rate: f32 = 1.0f32
+    pub porosity_drag: f32 = 12.0f32
+    pub stain_absorption: f32 = 9.0f32
+    pub stain_wicking: f32 = 0.18f32
+    pub stain_color: [f32; 3] = [-1.0f32, 0.0f32, 0.0f32]
+    pub solid_threshold: f32 = 0.48f32
+    pub liquid_temp_c: f32 = -1000.0f32
+    pub snow_temp_c: f32 = -4.0f32
+    pub thermal_conductance: f32 = 1.0f32
+}
+
+pub fn SnowLiquidCoupling.default() -> SnowLiquidCoupling {
+    SnowLiquidCoupling {
+        enabled: true,
+        momentum_transfer: 1.0f32,
+        wet_rate: 3.5f32,
+        melt_rate: 1.0f32,
+        porosity_drag: 12.0f32,
+        stain_absorption: 9.0f32,
+        stain_wicking: 0.18f32,
+        stain_color: [-1.0f32, 0.0f32, 0.0f32],
+        solid_threshold: 0.48f32,
+        liquid_temp_c: AUTO_LIQUID_TEMP_C,
+        snow_temp_c: -4.0f32,
+        thermal_conductance: 1.0f32,
+    }
+}
+
+pub fn SnowLiquidCoupling.disabled() -> SnowLiquidCoupling {
+    let c = SnowLiquidCoupling.default()
+    c.enabled = false
+    return c
+}
+
+priv fn cp_validate_nonneg(name: str, v: f32) fails { SnowError } {
+    if !std.f32.is_finite(v) || v < 0.0f32 {
+        fail err_config("coupling.${name} must be finite and >= 0, got ${v}")
+    }
+}
+
+priv fn cp_checked_mul(a: u64, b: u64, what: str) -> u64 fails { SnowError } {
+    let r: u64 = a.checked_mul(b) catch {
+        std.Overflow => fail err_config("coupling ${what} size overflows u64")
+    }
+    return r
+}
+
+priv fn cp_grid_cells_checked(dims: [u32; 3], what: str) -> u64 fails { SnowError } {
+    let ab: u64 = cp_checked_mul(dims[0].to_u64(), dims[1].to_u64(), what)?
+    return cp_checked_mul(ab, dims[2].to_u64(), what)?
+}
+
+priv fn cp_liq_face_count(meta: LiquidCouplingMeta) -> u64 fails { SnowError } {
+    let fx: u64 = meta.dims[0].to_u64() + 1u64
+    let fy: u64 = meta.dims[1].to_u64() + 1u64
+    let fz: u64 = meta.dims[2].to_u64() + 1u64
+    if meta.face_dims[0].to_u64() != fx
+        || meta.face_dims[1].to_u64() != fy
+        || meta.face_dims[2].to_u64() != fz {
+        fail err_config("coupling LiquidCouplingMeta.face_dims (${meta.face_dims[0]}, ${meta.face_dims[1]}, ${meta.face_dims[2]}) must equal dims + 1 (${fx}, ${fy}, ${fz})")
+    }
+    let fxy: u64 = cp_checked_mul(fx, fy, "liquid face grid")?
+    return cp_checked_mul(fxy, fz, "liquid face grid")?
+}
+
+priv fn cp_require_ext_bytes(
+    bufs: [graphics.gpu.Buffer],
+    slot: u32,
+    label: str,
+    need: u64,
+) fails { SnowError } {
+    let idx: u64 = slot.to_u64()
+    if bufs.len() <= idx {
+        fail err_config("coupling ${label} (external buffer slot ${slot}) is required but missing")
+    }
+    let got: u64 = bufs[idx].size()
+    if got < need {
+        fail err_config("coupling ${label} (external buffer slot ${slot}) needs at least ${need} bytes, has ${got}")
+    }
+}
+
+priv fn cp_require_pool_bytes(
+    pool: GpuBufPool,
+    slot: u32,
+    label: str,
+    need: u64,
+) fails { SnowError } {
+    if !pool.has(slot) {
+        fail err_config("coupling ${label} (pool slot ${slot}) is required but not allocated")
+    }
+    let got: u64 = pool.size(slot)
+    if got < need {
+        fail err_config("coupling ${label} (pool slot ${slot}) needs at least ${need} bytes, has ${got}")
+    }
+}
+
+priv fn cp_validate_dyn_ext(meta: DynamicSolidMeta, dyn_bufs: [graphics.gpu.Buffer]) fails { SnowError } {
+    let ov: u64 = cp_grid_cells_checked(meta.overlap_size, "dynamic solid overlap")?
+    let vec_bytes: u64 = cp_checked_mul(ov, 16u64, "dynamic solid overlap vec4")?
+    let scalar_bytes: u64 = cp_checked_mul(ov, 4u64, "dynamic solid overlap scalar")?
+    cp_require_ext_bytes(dyn_bufs, DYN_BUF_OBS_SDF, "dynamic solid obs sdf", vec_bytes)?
+    cp_require_ext_bytes(dyn_bufs, DYN_BUF_OBS_VEL, "dynamic solid obs vel", vec_bytes)?
+    cp_require_ext_bytes(dyn_bufs, DYN_BUF_POROSITY, "dynamic solid porosity", scalar_bytes)?
+    cp_require_ext_bytes(dyn_bufs, DYN_BUF_INFIL_CAP, "dynamic solid infil cap", scalar_bytes)?
+}
+
+priv fn cp_validate_dyn_pool(meta: DynamicSolidMeta, dyn_pool: GpuBufPool) fails { SnowError } {
+    let ov: u64 = cp_grid_cells_checked(meta.overlap_size, "dynamic solid overlap")?
+    let vec_bytes: u64 = cp_checked_mul(ov, 16u64, "dynamic solid overlap vec4")?
+    let scalar_bytes: u64 = cp_checked_mul(ov, 4u64, "dynamic solid overlap scalar")?
+    cp_require_pool_bytes(dyn_pool, DYN_BUF_OBS_SDF, "dynamic solid obs sdf", vec_bytes)?
+    cp_require_pool_bytes(dyn_pool, DYN_BUF_OBS_VEL, "dynamic solid obs vel", vec_bytes)?
+    cp_require_pool_bytes(dyn_pool, DYN_BUF_POROSITY, "dynamic solid porosity", scalar_bytes)?
+    cp_require_pool_bytes(dyn_pool, DYN_BUF_INFIL_CAP, "dynamic solid infil cap", scalar_bytes)?
+}
+
+priv fn cp_validate_liq_ext_ov(
+    meta: LiquidCouplingMeta,
+    liq_bufs: [graphics.gpu.Buffer],
+    has_pore: bool,
+    ov_size: [u32; 3],
+) fails { SnowError } {
+    let cells: u64 = cp_grid_cells_checked(meta.dims, "liquid cell grid")?
+    let faces: u64 = cp_liq_face_count(meta)?
+    let ov: u64 = cp_grid_cells_checked(ov_size, "liquid overlap")?
+    let faces_bytes: u64 = cp_checked_mul(faces, 16u64, "liquid grid velocity")?
+    cp_require_ext_bytes(liq_bufs, LIQ_BUF_GRID_VEL, "liquid grid velocity", faces_bytes)?
+    if has_pore {
+        let cells_bytes: u64 = cp_checked_mul(cells, 16u64, "liquid obs sdf")?
+        cp_require_ext_bytes(liq_bufs, LIQ_BUF_OBS_SDF, "liquid obs sdf", cells_bytes)?
+    }
+    if meta.particle_count > 0u32 {
+        let particle_bytes: u64 = cp_checked_mul(meta.particle_count.to_u64(), 80u64, "liquid particles")?
+        cp_require_ext_bytes(liq_bufs, LIQ_BUF_PARTICLES, "liquid particles", particle_bytes)?
+    }
+    if meta.has_impact_accum {
+        let impact_bytes: u64 = cp_checked_mul(ov, 16u64, "liquid impact accum")?
+        cp_require_ext_bytes(liq_bufs, LIQ_BUF_IMPACT_ACCUM, "liquid impact accum", impact_bytes)?
+    }
+    if meta.has_infil_mass {
+        let mass_bytes: u64 = cp_checked_mul(ov, 4u64, "liquid infil mass")?
+        cp_require_ext_bytes(liq_bufs, LIQ_BUF_INFIL_MASS, "liquid infil mass", mass_bytes)?
+    }
+    if meta.has_infil_heat {
+        let heat_bytes: u64 = cp_checked_mul(ov, 4u64, "liquid infil heat")?
+        cp_require_ext_bytes(liq_bufs, LIQ_BUF_INFIL_HEAT, "liquid infil heat", heat_bytes)?
+    }
+}
+
+priv fn cp_validate_liq_ext(meta: LiquidCouplingMeta, liq_bufs: [graphics.gpu.Buffer], has_pore: bool) fails { SnowError } {
+    cp_validate_liq_ext_ov(meta, liq_bufs, has_pore, meta.overlap_size)?
+}
+
+priv fn cp_validate_liq_pool_ov(
+    meta: LiquidCouplingMeta,
+    liq_pool: GpuBufPool,
+    has_pore: bool,
+    ov_size: [u32; 3],
+) fails { SnowError } {
+    let cells: u64 = cp_grid_cells_checked(meta.dims, "liquid cell grid")?
+    let faces: u64 = cp_liq_face_count(meta)?
+    let ov: u64 = cp_grid_cells_checked(ov_size, "liquid overlap")?
+    let faces_bytes: u64 = cp_checked_mul(faces, 16u64, "liquid grid velocity")?
+    cp_require_pool_bytes(liq_pool, LIQ_BUF_GRID_VEL, "liquid grid velocity", faces_bytes)?
+    if has_pore {
+        let cells_bytes: u64 = cp_checked_mul(cells, 16u64, "liquid obs sdf")?
+        cp_require_pool_bytes(liq_pool, LIQ_BUF_OBS_SDF, "liquid obs sdf", cells_bytes)?
+    }
+    if meta.particle_count > 0u32 {
+        let particle_bytes: u64 = cp_checked_mul(meta.particle_count.to_u64(), 80u64, "liquid particles")?
+        cp_require_pool_bytes(liq_pool, LIQ_BUF_PARTICLES, "liquid particles", particle_bytes)?
+    }
+    if meta.has_impact_accum {
+        let impact_bytes: u64 = cp_checked_mul(ov, 16u64, "liquid impact accum")?
+        cp_require_pool_bytes(liq_pool, LIQ_BUF_IMPACT_ACCUM, "liquid impact accum", impact_bytes)?
+    }
+    if meta.has_infil_mass {
+        let mass_bytes: u64 = cp_checked_mul(ov, 4u64, "liquid infil mass")?
+        cp_require_pool_bytes(liq_pool, LIQ_BUF_INFIL_MASS, "liquid infil mass", mass_bytes)?
+    }
+    if meta.has_infil_heat {
+        let heat_bytes: u64 = cp_checked_mul(ov, 4u64, "liquid infil heat")?
+        cp_require_pool_bytes(liq_pool, LIQ_BUF_INFIL_HEAT, "liquid infil heat", heat_bytes)?
+    }
+}
+
+priv fn cp_validate_liq_pool(meta: LiquidCouplingMeta, liq_pool: GpuBufPool, has_pore: bool) fails { SnowError } {
+    cp_validate_liq_pool_ov(meta, liq_pool, has_pore, meta.overlap_size)?
+}
+
+pub fn SnowLiquidCoupling.validate(c: SnowLiquidCoupling) fails { SnowError } {
+    cp_validate_nonneg("momentum_transfer", c.momentum_transfer)?
+    cp_validate_nonneg("wet_rate", c.wet_rate)?
+    cp_validate_nonneg("melt_rate", c.melt_rate)?
+    cp_validate_nonneg("porosity_drag", c.porosity_drag)?
+    cp_validate_nonneg("stain_absorption", c.stain_absorption)?
+    cp_validate_nonneg("stain_wicking", c.stain_wicking)?
+    cp_validate_nonneg("thermal_conductance", c.thermal_conductance)?
+    if !std.f32.is_finite(c.solid_threshold) || c.solid_threshold < 0.05f32 || c.solid_threshold > 0.95f32 {
+        fail err_config("coupling.solid_threshold must be in [0.05, 0.95], got ${c.solid_threshold}")
+    }
+    if !std.f32.is_finite(c.liquid_temp_c) || !std.f32.is_finite(c.snow_temp_c) {
+        fail err_config("coupling temperatures must be finite")
+    }
+    if c.snow_temp_c < -273.15f32 || c.snow_temp_c > 0.0f32 {
+        fail err_config("coupling.snow_temp_c must be in [-273.15, 0.0], got ${c.snow_temp_c}")
+    }
+    if c.stain_color[0] >= 0.0f32 {
+        let i: u64 = 0u64
+        while i < 3u64 {
+            let ch: f32 = c.stain_color[i]
+            if !std.f32.is_finite(ch) || ch < 0.0f32 || ch > 1.0f32 {
+                fail err_config("coupling.stain_color[${i}] must be in [0, 1], got ${ch}")
+            }
+            i += 1u64
+        }
+    }
+}
+
+pub fn SnowLiquidCoupling.resolved_stain_color(c: SnowLiquidCoupling, fallback: [f32; 3]) -> [f32; 3] {
+    if c.stain_color[0] >= 0.0f32 {
+        return c.stain_color
+    }
+    return fallback
+}
+
+pub fn SnowLiquidCoupling.resolved_liquid_temp_c(c: SnowLiquidCoupling, fallback: f32) -> f32 {
+    if c.liquid_temp_c > -273.15f32 {
+        return c.liquid_temp_c
+    }
+    return fallback
+}
+
+pub fn overlap_bounds(
+    a_min: [f32; 3],
+    a_max: [f32; 3],
+    b_min: [f32; 3],
+    b_max: [f32; 3],
+) -> Option<([f32; 3], [f32; 3])> {
+    let mn: [f32; 3] = [
+        std.f32.max(a_min[0], b_min[0]),
+        std.f32.max(a_min[1], b_min[1]),
+        std.f32.max(a_min[2], b_min[2]),
+    ]
+    let mx: [f32; 3] = [
+        std.f32.min(a_max[0], b_max[0]),
+        std.f32.min(a_max[1], b_max[1]),
+        std.f32.min(a_max[2], b_max[2]),
+    ]
+    if mn[0] < mx[0] && mn[1] < mx[1] && mn[2] < mx[2] {
+        return .Some((mn, mx))
+    }
+    return .None
+}
+
+pub fn derive_liquid_temp_c(preset: LiquidPreset) -> f32 {
+    if preset is LiquidPreset.ArterialBlood || preset is LiquidPreset.ThickBlood {
+        return 37.0f32
+    }
+    if preset is LiquidPreset.Water {
+        return 10.0f32
+    }
+    return 22.0f32
+}
+
+pub fn derive_specific_heat(preset: LiquidPreset) -> f32 {
+    if preset is LiquidPreset.ArterialBlood || preset is LiquidPreset.ThickBlood {
+        return 3600.0f32
+    }
+    if preset is LiquidPreset.Water || preset is LiquidPreset.Slime || preset is LiquidPreset.Ooze || preset is LiquidPreset.Custom {
+        return 4184.0f32
+    }
+    if preset is LiquidPreset.Milk {
+        return 3930.0f32
+    }
+    if preset is LiquidPreset.Honey {
+        return 2400.0f32
+    }
+    if preset is LiquidPreset.Oil {
+        return 2000.0f32
+    }
+    return 140.0f32
+}
+
+pub fn derive_stain_color(preset: LiquidPreset, optics: Option<BeerLambertLiquidShader>) -> [f32; 3] {
+    if optics is .Some(sh) {
+        let t: [f32; 3] = sh.transmittance(0.015f32)
+        let base: [f32; 4] = sh.base_color
+        let is_clear_water: bool = t[0] > 0.85f32 && t[1] > 0.85f32 && t[2] > 0.85f32 && base[0] > 0.85f32 && base[1] > 0.85f32
+        if is_clear_water {
+            return [cp_CLEAR_WATER_TINT_R, cp_CLEAR_WATER_TINT_G, cp_CLEAR_WATER_TINT_B]
+        }
+        let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let ci: u64 = 0u64
+        while ci < 3u64 {
+            out[ci] = std.f32.clamp(t[ci] * 0.55f32 + base[ci] * 0.45f32, 0.005f32, 0.98f32)
+            ci += 1u64
+        }
+        return out
+    }
+    if preset is LiquidPreset.ArterialBlood {
+        return [0.46f32, 0.009f32, 0.011f32]
+    }
+    if preset is LiquidPreset.ThickBlood {
+        return [0.22f32, 0.006f32, 0.008f32]
+    }
+    if preset is LiquidPreset.Honey {
+        return [0.72f32, 0.38f32, 0.04f32]
+    }
+    if preset is LiquidPreset.Oil {
+        return [0.06f32, 0.05f32, 0.04f32]
+    }
+    if preset is LiquidPreset.Milk {
+        return [0.95f32, 0.94f32, 0.90f32]
+    }
+    if preset is LiquidPreset.Slime {
+        return [0.18f32, 0.62f32, 0.14f32]
+    }
+    if preset is LiquidPreset.Ooze {
+        return [0.14f32, 0.34f32, 0.08f32]
+    }
+    if preset is LiquidPreset.Mercury {
+        return [0.62f32, 0.65f32, 0.70f32]
+    }
+    return [cp_CLEAR_WATER_TINT_R, cp_CLEAR_WATER_TINT_G, cp_CLEAR_WATER_TINT_B]
+}
+
+priv fn cp_derive_viscosity_ratio(preset: LiquidPreset, viscosity_pa_s: f32) -> f32 {
+    if preset is LiquidPreset.Water {
+        return std.f32.clamp(viscosity_pa_s / 0.001f32, 0.5f32, 50.0f32)
+    }
+    if preset is LiquidPreset.ArterialBlood {
+        return 4.8f32
+    }
+    if preset is LiquidPreset.ThickBlood {
+        return 7.5f32
+    }
+    return std.f32.clamp(viscosity_pa_s / 0.001f32, 0.5f32, 500.0f32)
+}
+
+priv fn cp_derive_dye_strength(preset: LiquidPreset, resolved_stain: [f32; 3]) -> f32 {
+    let is_clear_tint: bool = std.f32.abs(resolved_stain[0] - cp_CLEAR_WATER_TINT_R) < 0.001f32
+        && std.f32.abs(resolved_stain[1] - cp_CLEAR_WATER_TINT_G) < 0.001f32
+        && std.f32.abs(resolved_stain[2] - cp_CLEAR_WATER_TINT_B) < 0.001f32
+    let is_clear_water: bool = (is_clear_tint && (preset is LiquidPreset.Water || preset is LiquidPreset.Custom))
+        || (preset is LiquidPreset.Water && resolved_stain[0] > 0.72f32 && resolved_stain[1] > 0.78f32 && resolved_stain[2] > 0.84f32)
+    if is_clear_water {
+        return 0.0f32
+    }
+    return 1.0f32
+}
+
+// ---------------------------------------------------------------------------
+// CoupleParams packing (44 words = CoupleParams at UBO words 28..71)
+// ---------------------------------------------------------------------------
+
+priv fn cp_build_params(
+    cfg: SnowLiquidCoupling,
+    preset: LiquidPreset,
+    viscosity: f32,
+    dims: [u32; 3],
+    flags: u32,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    ldx: f32,
+    rho_l: f32,
+    ov_min: [u32; 3],
+    ov_size: [u32; 3],
+    snow_particles: u32,
+    liq_particles: u32,
+    step_dt: f32,
+    frame_dt: f32,
+    snow_ref_density: f32,
+) -> [u32; 44] {
+    let auto_stain: [f32; 3] = derive_stain_color(preset, .None)
+    let stain: [f32; 3] = cfg.resolved_stain_color(auto_stain)
+    let t_liq: f32 = cfg.resolved_liquid_temp_c(derive_liquid_temp_c(preset))
+    let c_liq: f32 = derive_specific_heat(preset)
+    let mu_ratio: f32 = cp_derive_viscosity_ratio(preset, viscosity)
+    let dye_strength: f32 = cp_derive_dye_strength(preset, stain)
+    let rho64: f64 = rho_l.to_f64()
+    let ldx64: f64 = ldx.to_f64()
+    let cell_mass: f64 = std.f64.max(rho64 * ldx64 * ldx64 * ldx64, 1.0e-18f64)
+    let mass_unit: f32 = (cell_mass * 1.0e-6f64).to_f32()
+    let inv_mass_unit: f32 = (1.0e6f64 / cell_mass).to_f32()
+    let rest_pmass: f32 = (cell_mass / 8.0f64).to_f32()
+    let darcy_dt: f32 = frame_dt / cp_DARCY_TOTAL.to_f32()
+    let stefan_dt: f32 = (frame_dt * 0.65f32) / cp_DARCY_ROUNDS.to_f32()
+    let out: [u32; 44] = [0u32; 44]
+    out[0u64] = dims[0]
+    out[1u64] = dims[1]
+    out[2u64] = dims[2]
+    out[3u64] = flags
+    out[4u64] = std.f32.to_bits(domain_min[0])
+    out[5u64] = std.f32.to_bits(domain_min[1])
+    out[6u64] = std.f32.to_bits(domain_min[2])
+    out[7u64] = std.f32.to_bits(ldx)
+    out[8u64] = std.f32.to_bits(domain_max[0])
+    out[9u64] = std.f32.to_bits(domain_max[1])
+    out[10u64] = std.f32.to_bits(domain_max[2])
+    out[11u64] = std.f32.to_bits(rho_l)
+    out[12u64] = ov_min[0]
+    out[13u64] = ov_min[1]
+    out[14u64] = ov_min[2]
+    out[15u64] = snow_particles
+    out[16u64] = ov_size[0]
+    out[17u64] = ov_size[1]
+    out[18u64] = ov_size[2]
+    out[19u64] = liq_particles
+    out[20u64] = std.f32.to_bits(cfg.momentum_transfer)
+    out[21u64] = std.f32.to_bits(cfg.wet_rate)
+    out[22u64] = std.f32.to_bits(cfg.melt_rate)
+    out[23u64] = std.f32.to_bits(cfg.porosity_drag)
+    out[24u64] = std.f32.to_bits(stain[0])
+    out[25u64] = std.f32.to_bits(stain[1])
+    out[26u64] = std.f32.to_bits(stain[2])
+    out[27u64] = std.f32.to_bits(cfg.stain_absorption)
+    out[28u64] = std.f32.to_bits(cfg.stain_wicking)
+    out[29u64] = std.f32.to_bits(cfg.solid_threshold)
+    out[30u64] = std.f32.to_bits(step_dt)
+    out[31u64] = std.f32.to_bits(frame_dt)
+    out[32u64] = std.f32.to_bits(t_liq)
+    out[33u64] = std.f32.to_bits(cfg.snow_temp_c)
+    out[34u64] = std.f32.to_bits(cfg.thermal_conductance)
+    out[35u64] = std.f32.to_bits(c_liq)
+    out[36u64] = std.f32.to_bits(mass_unit)
+    out[37u64] = std.f32.to_bits(inv_mass_unit)
+    out[38u64] = std.f32.to_bits(mu_ratio)
+    out[39u64] = std.f32.to_bits(dye_strength)
+    out[40u64] = std.f32.to_bits(darcy_dt)
+    out[41u64] = std.f32.to_bits(stefan_dt)
+    out[42u64] = std.f32.to_bits(snow_ref_density)
+    out[43u64] = std.f32.to_bits(rest_pmass)
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch / binding helpers
+// ---------------------------------------------------------------------------
+
+priv fn cp_sb(binding: u32, slot: u32) -> SlotBind {
+    SlotBind { binding: binding, slot: slot, offset: 0u64, size: 0u64, dynamic: false }
+}
+
+priv fn cp_sb_dyn(binding: u32, slot: u32, size: u64) -> SlotBind {
+    SlotBind { binding: binding, slot: slot, offset: 0u64, size: size, dynamic: true }
+}
+
+priv fn cp_db(binding: u32, source: u8, slot: u32) -> DualBind {
+    DualBind { binding: binding, source: source, slot: slot, offset: 0u64, size: 0u64, dynamic: false }
+}
+
+
+
+priv fn cp_liq_db_ext(binding: u32, slot: u32, liq_bufs: [graphics.gpu.Buffer]) -> DualBind fails { SnowError } {
+    if liq_bufs.len() > slot.to_u64() {
+        return cp_db(binding, 2u8, slot)
+    }
+    fail err_config("coupling required liquid buffer slot ${slot} (binding ${binding}) is missing")
+}
+
+priv fn cp_liq_db_pool(binding: u32, slot: u32, liq_pool: GpuBufPool) -> DualBind fails { SnowError } {
+    if liq_pool.has(slot) {
+        return cp_db(binding, 2u8, slot)
+    }
+    fail err_config("coupling required liquid pool buffer slot ${slot} (binding ${binding}) is not allocated")
+}
+
+priv fn cp_discard_fail(move enc: graphics.gpu.Encoder, e: SnowError) -> SnowError needs { graphics.gpu.Gpu } {
+    graphics.gpu.Gpu.discard_encoder(move enc)
+    e.clone()
+}
+
+priv fn cp_trash_fail(mut trash: GpuBindTrash, move bind: GpuBinds, e: SnowError) -> SnowError {
+    trash.push(move bind)
+    e.clone()
+}
+
+priv fn cp_dispatch_slots(
+    move enc: graphics.gpu.Encoder,
+    k: GpuKernel,
+    pool_a: GpuBufPool,
+    binds: [SlotBind],
+    groups: u32,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if groups == 0u32 {
+        return move enc
+    }
+    let bind = gpu_bind_pool(k, pool_a, binds) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    enc = gpu_pass_dispatch(move enc, k, bind, .None, groups) catch {
+        e => fail cp_trash_fail(mut trash, move bind, e)
+    }
+    trash.push(move bind)
+    return move enc
+}
+
+priv fn cp_dispatch_dual2(
+    move enc: graphics.gpu.Encoder,
+    k: GpuKernel,
+    pool_a: GpuBufPool,
+    pool_b: GpuBufPool,
+    binds: [DualBind],
+    groups: u32,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if groups == 0u32 {
+        return move enc
+    }
+    let bind = gpu_bind_two_pools(k, pool_a, pool_b, binds) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    enc = gpu_pass_dispatch(move enc, k, bind, .None, groups) catch {
+        e => fail cp_trash_fail(mut trash, move bind, e)
+    }
+    trash.push(move bind)
+    return move enc
+}
+
+priv fn cp_dispatch_dual3(
+    move enc: graphics.gpu.Encoder,
+    k: GpuKernel,
+    pool_a: GpuBufPool,
+    pool_b: GpuBufPool,
+    pool_c: GpuBufPool,
+    binds: [DualBind],
+    groups: u32,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if groups == 0u32 {
+        return move enc
+    }
+    let bind = gpu_bind_three_pools(k, pool_a, pool_b, pool_c, binds) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    enc = gpu_pass_dispatch(move enc, k, bind, .None, groups) catch {
+        e => fail cp_trash_fail(mut trash, move bind, e)
+    }
+    trash.push(move bind)
+    return move enc
+}
+
+priv fn cp_dispatch_ext(
+    move enc: graphics.gpu.Encoder,
+    k: GpuKernel,
+    pool_a: GpuBufPool,
+    pool_b: GpuBufPool,
+    ext: [graphics.gpu.Buffer],
+    binds: [DualBind],
+    groups: u32,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if groups == 0u32 {
+        return move enc
+    }
+    let bind = gpu_bind_two_pools_ext(k, pool_a, pool_b, ext, binds) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    enc = gpu_pass_dispatch(move enc, k, bind, .None, groups) catch {
+        e => fail cp_trash_fail(mut trash, move bind, e)
+    }
+    trash.push(move bind)
+    return move enc
+}
+
+priv fn cp_indirect_slots(
+    move enc: graphics.gpu.Encoder,
+    k: GpuKernel,
+    pool: GpuBufPool,
+    binds: [SlotBind],
+    args_slot: u32,
+    args_offset: u64,
+    dyn_offset: Option<u32>,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let bind = gpu_bind_pool(k, pool, binds) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    enc = gpu_pass_indirect_pool(move enc, k, bind, dyn_offset, pool, args_slot, args_offset) catch {
+        e => fail cp_trash_fail(mut trash, move bind, e)
+    }
+    trash.push(move bind)
+    return move enc
+}
+
+priv fn cp_indirect_dual2(
+    move enc: graphics.gpu.Encoder,
+    k: GpuKernel,
+    pool_a: GpuBufPool,
+    pool_b: GpuBufPool,
+    binds: [DualBind],
+    args_pool: GpuBufPool,
+    args_slot: u32,
+    args_offset: u64,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let bind = gpu_bind_two_pools(k, pool_a, pool_b, binds) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    enc = gpu_pass_indirect_pool(move enc, k, bind, .None, args_pool, args_slot, args_offset) catch {
+        e => fail cp_trash_fail(mut trash, move bind, e)
+    }
+    trash.push(move bind)
+    return move enc
+}
+
+priv fn cp_indirect_dual3(
+    move enc: graphics.gpu.Encoder,
+    k: GpuKernel,
+    pool_a: GpuBufPool,
+    pool_b: GpuBufPool,
+    pool_c: GpuBufPool,
+    binds: [DualBind],
+    args_pool: GpuBufPool,
+    args_slot: u32,
+    args_offset: u64,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let bind = gpu_bind_three_pools(k, pool_a, pool_b, pool_c, binds) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    enc = gpu_pass_indirect_pool(move enc, k, bind, .None, args_pool, args_slot, args_offset) catch {
+        e => fail cp_trash_fail(mut trash, move bind, e)
+    }
+    trash.push(move bind)
+    return move enc
+}
+
+priv fn cp_indirect_ext(
+    move enc: graphics.gpu.Encoder,
+    k: GpuKernel,
+    pool_a: GpuBufPool,
+    pool_b: GpuBufPool,
+    ext: [graphics.gpu.Buffer],
+    binds: [DualBind],
+    args_pool: GpuBufPool,
+    args_slot: u32,
+    args_offset: u64,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let bind = gpu_bind_two_pools_ext(k, pool_a, pool_b, ext, binds) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    enc = gpu_pass_indirect_pool(move enc, k, bind, .None, args_pool, args_slot, args_offset) catch {
+        e => fail cp_trash_fail(mut trash, move bind, e)
+    }
+    trash.push(move bind)
+    return move enc
+}
+
+priv fn cp_submit(move enc: graphics.gpu.Encoder, what: str) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let cmd = graphics.gpu.Gpu.finish(move enc) catch {
+        cause => fail err_from_gpu_detail(cause, what)
+    }
+    let _ = graphics.gpu.Gpu.submit(move cmd) catch {
+        cause => fail err_from_gpu_detail(cause, what)
+    }
+}
+priv fn cp_copy_frame_enc(
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    cg_pool: GpuBufPool,
+    src_slot: u32,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let spos: u64 = solver_pool.pos(src_slot)
+    let dpos: u64 = cg_pool.pos(cp_slot_ubo)
+    if spos == GPU_NO_SLOT {
+        fail cp_discard_fail(move enc, err_gpu("solver frame UBO is not allocated"))
+    }
+    if dpos == GPU_NO_SLOT {
+        fail cp_discard_fail(move enc, err_gpu("coupling UBO is not allocated"))
+    }
+    graphics.gpu.Gpu.copy_buffer(
+        mut enc,
+        solver_pool.entries.view_linear()[spos].buf,
+        0u64,
+        cg_pool.entries.view_linear()[dpos].buf,
+        0u64,
+        112u64,
+    ) catch {
+        cause => fail cp_discard_fail(move enc, err_from_gpu_detail(cause, "snow coupling frame copy"))
+    }
+    graphics.gpu.Gpu.copy_buffer(
+        mut enc,
+        solver_pool.entries.view_linear()[spos].buf,
+        128u64,
+        cg_pool.entries.view_linear()[dpos].buf,
+        296u64,
+        4u64,
+    ) catch {
+        cause => fail cp_discard_fail(move enc, err_from_gpu_detail(cause, "snow coupling full-keys cap copy"))
+    }
+    return move enc
+}
+
+priv fn cp_write_caps_enc(
+    move enc: graphics.gpu.Encoder,
+    cg: CouplingGpu,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    cg.pool.fill_enc(mut enc, cp_slot_ubo, 288u64, 4u64, cg.overlap_cap) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    cg.pool.fill_enc(mut enc, cp_slot_ubo, 292u64, 4u64, cg.cap_liq_particles) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    cg.pool.fill_enc(mut enc, cp_slot_ubo, 300u64, 4u64, cg.dead_cap) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    return move enc
+}
+
+priv fn cp_copy_frame_now(
+    cg: CouplingGpu,
+    solver_pool: GpuBufPool,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let enc0 = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "snow coupling frame sync encoder")
+    }
+    let enc1 = cp_copy_frame_enc(move enc0, solver_pool, cg.pool, SLOT_NOW)?
+    cp_submit(move enc1, "snow coupling frame sync")?
+}
+
+// ---------------------------------------------------------------------------
+// CouplingGpu record
+// ---------------------------------------------------------------------------
+
+/// Step mode for couple_step_advance: the first step of a substep batch uses
+/// NearIn + the opposite grid parity; subsequent steps use NearOut + Grid(l).
+@derive(Copy, Eq, Show)
+pub enum CpStepMode {
+    First,
+    Next,
+}
+
+priv struct cp_OverlapInfo {
+    priv ov_min: [u32; 3]
+    priv ov_size: [u32; 3]
+    priv total: u32
+    priv has_pore: bool
+}
+
+priv fn cp_new_pool() -> GpuBufPool needs { graphics.gpu.Gpu } fails { SnowError } {
+    let pool = GpuBufPool.new(cp_slot_count)
+    errdefer GpuBufPool.destroy(move pool)
+    let ubo = gpu_create_uniform(304u64)?
+    pool.set(cp_slot_ubo, move ubo)
+    let dm = gpu_create_storage("snow couple dead meta", 16u64, gpu_usage_empty())?
+    pool.set(cp_slot_dead_meta, move dm)
+    let dummy = gpu_create_storage("snow couple dummy", 16u64, gpu_usage_empty())?
+    pool.set(cp_slot_dummy, move dummy)
+    return move pool
+}
+
+/// Lazily allocated GPU state owned by SnowSolver only when coupling is enabled.
+pub linear struct CouplingGpu {
+    pub pool: GpuBufPool
+    pub init_pore_grid: GpuKernel
+    pub move_wet_layout: GpuKernel
+    pub move_wet_full: GpuKernel
+    pub snow_to_liquid_splat: GpuKernel
+    pub snow_to_liquid_sdf: GpuKernel
+    pub cool_free_liquid_particles: GpuKernel
+    pub ingest_infiltration: GpuKernel
+    pub darcy_richards_step: GpuKernel
+    pub stefan_enthalpy_step: GpuKernel
+    pub wake_from_liquid: GpuKernel
+    pub liquid_to_snow_particles: GpuKernel
+    pub commit_meltwater: GpuKernel
+    pub collect_dead_slots: GpuKernel
+    pub exfiltrate_pore_liquid: GpuKernel
+    pub liquid_to_snow_grid: GpuKernel
+    pub wick_stain: GpuKernel
+    pub advance_coupled: GpuKernel
+    pub emit_vertices_coupled: GpuKernel
+    pub overlap_cap: u32
+    pub dead_cap: u32
+    pub last_overlap_min: [u32; 3]
+    pub last_overlap_size: [u32; 3]
+    pub last_ldx: f32
+    pub last_rho_l: f32
+    pub ever_had_liquid: bool
+    pub cparams: [u32; 44]
+    pub cap_full_keys: u32
+    pub cap_liq_particles: u32
+}
+
+pub fn CouplingGpu.new() -> CouplingGpu needs { graphics.gpu.Gpu } fails { SnowError } {
+    let k0 = compile_named_kernel("couple_init_pore_grid")?
+    errdefer GpuKernel.destroy(move k0)
+    let k1 = compile_named_kernel("couple_move_wet_layout")?
+    errdefer GpuKernel.destroy(move k1)
+    let k2 = compile_named_kernel("couple_move_wet_full")?
+    errdefer GpuKernel.destroy(move k2)
+    let k3 = compile_named_kernel("couple_snow_to_liquid_splat")?
+    errdefer GpuKernel.destroy(move k3)
+    let k4 = compile_named_kernel("couple_snow_to_liquid_sdf")?
+    errdefer GpuKernel.destroy(move k4)
+    let k5 = compile_named_kernel("couple_cool_free_liquid_particles")?
+    errdefer GpuKernel.destroy(move k5)
+    let k6 = compile_named_kernel("couple_ingest_infiltration")?
+    errdefer GpuKernel.destroy(move k6)
+    let k7 = compile_named_kernel("couple_darcy_richards_step")?
+    errdefer GpuKernel.destroy(move k7)
+    let k8 = compile_named_kernel("couple_stefan_enthalpy_step")?
+    errdefer GpuKernel.destroy(move k8)
+    let k9 = compile_named_kernel("couple_wake_from_liquid")?
+    errdefer GpuKernel.destroy(move k9)
+    let k10 = compile_named_kernel("couple_liquid_to_snow_particles")?
+    errdefer GpuKernel.destroy(move k10)
+    let k11 = compile_named_kernel("couple_commit_meltwater")?
+    errdefer GpuKernel.destroy(move k11)
+    let k12 = compile_named_kernel("couple_collect_dead_slots")?
+    errdefer GpuKernel.destroy(move k12)
+    let k13 = compile_named_kernel("couple_exfiltrate_pore_liquid")?
+    errdefer GpuKernel.destroy(move k13)
+    let k14 = compile_named_kernel("couple_liquid_to_snow_grid")?
+    errdefer GpuKernel.destroy(move k14)
+    let k15 = compile_named_kernel("couple_wick_stain")?
+    errdefer GpuKernel.destroy(move k15)
+    let k16 = compile_named_kernel("couple_step_advance")?
+    errdefer GpuKernel.destroy(move k16)
+    let k17 = compile_named_kernel("couple_mesh_emit_vertices")?
+    errdefer GpuKernel.destroy(move k17)
+    let pool = cp_new_pool()?
+    return CouplingGpu {
+        pool: move pool
+        init_pore_grid: move k0
+        move_wet_layout: move k1
+        move_wet_full: move k2
+        snow_to_liquid_splat: move k3
+        snow_to_liquid_sdf: move k4
+        cool_free_liquid_particles: move k5
+        ingest_infiltration: move k6
+        darcy_richards_step: move k7
+        stefan_enthalpy_step: move k8
+        wake_from_liquid: move k9
+        liquid_to_snow_particles: move k10
+        commit_meltwater: move k11
+        collect_dead_slots: move k12
+        exfiltrate_pore_liquid: move k13
+        liquid_to_snow_grid: move k14
+        wick_stain: move k15
+        advance_coupled: move k16
+        emit_vertices_coupled: move k17
+        overlap_cap: 0u32
+        dead_cap: 0u32
+        last_overlap_min: [0u32, 0u32, 0u32]
+        last_overlap_size: [0u32, 0u32, 0u32]
+        last_ldx: 0.0f32
+        last_rho_l: 1000.0f32
+        ever_had_liquid: false
+        cparams: [0u32; 44]
+        cap_full_keys: 1u32
+        cap_liq_particles: 0u32
+    }
+}
+
+pub fn CouplingGpu.destroy(move cg: CouplingGpu) needs { graphics.gpu.Gpu } {
+    let CouplingGpu {
+        pool,
+        init_pore_grid,
+        move_wet_layout,
+        move_wet_full,
+        snow_to_liquid_splat,
+        snow_to_liquid_sdf,
+        cool_free_liquid_particles,
+        ingest_infiltration,
+        darcy_richards_step,
+        stefan_enthalpy_step,
+        wake_from_liquid,
+        liquid_to_snow_particles,
+        commit_meltwater,
+        collect_dead_slots,
+        exfiltrate_pore_liquid,
+        liquid_to_snow_grid,
+        wick_stain,
+        advance_coupled,
+        emit_vertices_coupled,
+        overlap_cap: _,
+        dead_cap: _,
+        last_overlap_min: _,
+        last_overlap_size: _,
+        last_ldx: _,
+        last_rho_l: _,
+        ever_had_liquid: _,
+        cparams: _,
+        cap_full_keys: _,
+        cap_liq_particles: _,
+    } = move cg
+    GpuKernel.destroy(move init_pore_grid)
+    GpuKernel.destroy(move move_wet_layout)
+    GpuKernel.destroy(move move_wet_full)
+    GpuKernel.destroy(move snow_to_liquid_splat)
+    GpuKernel.destroy(move snow_to_liquid_sdf)
+    GpuKernel.destroy(move cool_free_liquid_particles)
+    GpuKernel.destroy(move ingest_infiltration)
+    GpuKernel.destroy(move darcy_richards_step)
+    GpuKernel.destroy(move stefan_enthalpy_step)
+    GpuKernel.destroy(move wake_from_liquid)
+    GpuKernel.destroy(move liquid_to_snow_particles)
+    GpuKernel.destroy(move commit_meltwater)
+    GpuKernel.destroy(move collect_dead_slots)
+    GpuKernel.destroy(move exfiltrate_pore_liquid)
+    GpuKernel.destroy(move liquid_to_snow_grid)
+    GpuKernel.destroy(move wick_stain)
+    GpuKernel.destroy(move advance_coupled)
+    GpuKernel.destroy(move emit_vertices_coupled)
+    GpuBufPool.destroy(move pool)
+}
+
+
+/// Lazily allocated GPU state owned by SnowSolver only when coupling is enabled.
+pub fn CouplingGpu.overlap_bytes(cg: CouplingGpu) -> u64 {
+    let total: u64 = cg.pool.size(cp_slot_ubo).saturating_add(cg.pool.size(cp_slot_dead_meta))
+    if cg.pool.has(cp_slot_snow_cell) {
+        total = total.saturating_add(cg.pool.size(cp_slot_snow_cell))
+    }
+    if cg.pool.has(cp_slot_pore_0) {
+        total = total.saturating_add(cg.pool.size(cp_slot_pore_0))
+    }
+    if cg.pool.has(cp_slot_pore_1) {
+        total = total.saturating_add(cg.pool.size(cp_slot_pore_1))
+    }
+    if cg.pool.has(cp_slot_dye_0) {
+        total = total.saturating_add(cg.pool.size(cp_slot_dye_0))
+    }
+    if cg.pool.has(cp_slot_dye_1) {
+        total = total.saturating_add(cg.pool.size(cp_slot_dye_1))
+    }
+    if cg.pool.has(cp_slot_melt_budget) {
+        total = total.saturating_add(cg.pool.size(cp_slot_melt_budget))
+    }
+    if cg.pool.has(cp_slot_melt_actual) {
+        total = total.saturating_add(cg.pool.size(cp_slot_melt_actual))
+    }
+    if cg.pool.has(cp_slot_dead_slots) {
+        total = total.saturating_add(cg.pool.size(cp_slot_dead_slots))
+    }
+    return total
+}
+
+pub fn CouplingGpu.ensure_overlap_buffers(
+    mut cg: CouplingGpu,
+    cells: u32,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    reinit: bool,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let want: u32 = std.num.max(cells, 1u32)
+    let need_alloc: bool = !cg.pool.has(cp_slot_snow_cell) || cg.overlap_cap < want
+    if need_alloc {
+        let cap: u32 = std.num.max(want, cg.overlap_cap)
+        let cap64: u64 = cap.to_u64()
+        let need_bytes: u64 = cap64.saturating_mul(16u64)
+        let limit: u64 = gpu_buffer_limit()
+        if need_bytes > limit {
+            let hint: str = format_min_cell_hint(domain_min, domain_max, 16u64, limit, false)
+            fail err_config("snow-liquid porous coupling grid (${need_bytes} bytes) exceeds adapter limit (${limit} bytes); ${hint}")
+        }
+        let sc = gpu_create_storage("snow couple cell", cap64.saturating_mul(16u64), gpu_usage_empty())?
+        cg.pool.set(cp_slot_snow_cell, move sc)
+        let pa = gpu_create_storage("snow pore state a", cap64.saturating_mul(16u64), gpu_usage_empty())?
+        cg.pool.set(cp_slot_pore_0, move pa)
+        let pb = gpu_create_storage("snow pore state b", cap64.saturating_mul(16u64), gpu_usage_empty())?
+        cg.pool.set(cp_slot_pore_1, move pb)
+        let da = gpu_create_storage("snow pore dye a", cap64.saturating_mul(8u64), gpu_usage_empty())?
+        cg.pool.set(cp_slot_dye_0, move da)
+        let db = gpu_create_storage("snow pore dye b", cap64.saturating_mul(8u64), gpu_usage_empty())?
+        cg.pool.set(cp_slot_dye_1, move db)
+        let mb = gpu_create_storage("snow melt budget", cap64.saturating_mul(4u64), gpu_usage_empty())?
+        cg.pool.set(cp_slot_melt_budget, move mb)
+        let ma = gpu_create_storage("snow melt actual", cap64.saturating_mul(4u64), gpu_usage_empty())?
+        cg.pool.set(cp_slot_melt_actual, move ma)
+        cg.overlap_cap = cap
+    }
+    if need_alloc || reinit {
+        let w = Vec.with_capacity<u32>(1u64)
+        w.push(cg.overlap_cap)
+        cg.pool.write_words(cp_slot_ubo, 288u64, w.view_of())?
+        let groups: u32 = div_ceil_u32(cg.overlap_cap, 64u32)
+        let enc = graphics.gpu.Gpu.begin_encoder() catch {
+            cause => fail err_from_gpu_detail(cause, "snow init pore grid encoder")
+        }
+        let trash = GpuBindTrash.new()
+        defer GpuBindTrash.destroy(move trash)
+        let binds_a = Vec.with_capacity<SlotBind>(4u64)
+        binds_a.push(cp_sb(0u32, cp_slot_ubo))
+        binds_a.push(cp_sb(16u32, cp_slot_snow_cell))
+        binds_a.push(cp_sb(17u32, cp_slot_pore_0))
+        binds_a.push(cp_sb(18u32, cp_slot_dye_0))
+        enc = cp_dispatch_slots(
+            move enc,
+            cg.init_pore_grid,
+            cg.pool,
+            binds_a.view_of(),
+            groups,
+            mut trash,
+        )?
+        let binds_b = Vec.with_capacity<SlotBind>(4u64)
+        binds_b.push(cp_sb(0u32, cp_slot_ubo))
+        binds_b.push(cp_sb(16u32, cp_slot_snow_cell))
+        binds_b.push(cp_sb(17u32, cp_slot_pore_1))
+        binds_b.push(cp_sb(18u32, cp_slot_dye_1))
+        enc = cp_dispatch_slots(
+            move enc,
+            cg.init_pore_grid,
+            cg.pool,
+            binds_b.view_of(),
+            groups,
+            mut trash,
+        )?
+        let mb_sz: u64 = cg.pool.size(cp_slot_melt_budget)
+        cg.pool.fill_enc(mut enc, cp_slot_melt_budget, 0u64, mb_sz, 0u32) catch {
+            e => fail cp_discard_fail(move enc, e)
+        }
+        let ma_sz: u64 = cg.pool.size(cp_slot_melt_actual)
+        cg.pool.fill_enc(mut enc, cp_slot_melt_actual, 0u64, ma_sz, 0u32) catch {
+            e => fail cp_discard_fail(move enc, e)
+        }
+        cp_submit(move enc, "snow init pore grid")?
+    }
+}
+
+pub fn CouplingGpu.ensure_dead_slots(
+    mut cg: CouplingGpu,
+    particle_count: u32,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let want: u32 = std.num.max(particle_count, 1u32)
+    if !cg.pool.has(cp_slot_dead_slots) || cg.dead_cap < want {
+        let doubled: u32 = cg.dead_cap.saturating_mul(2u32)
+        let cap: u32 = std.num.max(std.num.max(want, doubled), 1024u32)
+        let buf = gpu_create_storage("snow couple dead slots", cap.to_u64().saturating_mul(4u64), gpu_usage_empty())?
+        cg.pool.set(cp_slot_dead_slots, move buf)
+        cg.dead_cap = cap
+        let w = Vec.with_capacity<u32>(1u64)
+        w.push(cg.dead_cap)
+        cg.pool.write_words(cp_slot_ubo, 300u64, w.view_of())?
+    }
+}
+
+priv fn cp_pack_ubo(
+    frame_u: FrameUniform,
+    cparams: [u32; 44],
+    cap_pore_out: u32,
+    cap_liq_particles: u32,
+    cap_full_keys: u32,
+    cap_dead_slots: u32,
+) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(76u64)
+    let fw: [u32; 28] = frame_u.to_words()
+    let i: u64 = 0u64
+    while i < 28u64 {
+        out.push(fw[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 44u64 {
+        out.push(cparams[j])
+        j += 1u64
+    }
+    out.push(cap_pore_out)
+    out.push(cap_liq_particles)
+    out.push(cap_full_keys)
+    out.push(cap_dead_slots)
+    return out
+}
+
+pub fn CouplingGpu.write_ubo(
+    mut cg: CouplingGpu,
+    frame_u: FrameUniform,
+    cparams: [u32; 44],
+    cap_full_keys: u32,
+    cap_liq_particles: u32,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let cf: u32 = if cap_full_keys < 1u32 { 1u32 } else { cap_full_keys }
+    cg.cparams = cparams
+    cg.cap_full_keys = cf
+    cg.cap_liq_particles = cap_liq_particles
+    let words: Vec<u32> = cp_pack_ubo(frame_u, cparams, cg.overlap_cap, cap_liq_particles, cf, cg.dead_cap)
+    cg.pool.write_words(cp_slot_ubo, 0u64, words.view_of())?
+}
+
+pub fn CouplingGpu.write_frame_ubo(
+    mut cg: CouplingGpu,
+    frame_u: FrameUniform,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let words: Vec<u32> = cp_pack_ubo(frame_u, cg.cparams, cg.overlap_cap, cg.cap_liq_particles, cg.cap_full_keys, cg.dead_cap)
+    cg.pool.write_words(cp_slot_ubo, 0u64, words.view_of())?
+}
+
+priv fn cp_cap_full_keys(pool: GpuBufPool) -> u32 fails { SnowError } {
+    let words: u64 = pool.size(SLOT_FULL_KEYS) / 4u64
+    if words > std.u32.MAX.to_u64() {
+        fail err_overflow("full keys", words, std.u32.MAX.to_u64())
+    }
+    let full_words: u32 = if words < 1u64 { 1u32 } else { words.to_u32() }
+    let out: u32 = full_words
+    if pool.has(SLOT_FOUND) {
+        let found_words: u64 = pool.size(SLOT_FOUND) / 4u64
+        if found_words > std.u32.MAX.to_u64() {
+            fail err_overflow("full keys found", found_words, std.u32.MAX.to_u64())
+        }
+        out = std.num.min(full_words, found_words.to_u32().saturating_add(1u32))
+    }
+    if out < 1u32 {
+        return 1u32
+    }
+    return out
+}
+
+priv fn cp_cap_liq_bufs(liq_bufs: [graphics.gpu.Buffer]) -> u32 fails { SnowError } {
+    let idx: u64 = LIQ_BUF_PARTICLES.to_u64()
+    if liq_bufs.len() <= idx {
+        return 0u32
+    }
+    let n: u64 = liq_bufs[idx].size() / 80u64
+    if n > std.u32.MAX.to_u64() {
+        fail err_overflow("liquid particles", n, std.u32.MAX.to_u64())
+    }
+    return n.to_u32()
+}
+
+priv fn cp_cap_liq_pool(liq_pool: GpuBufPool) -> u32 fails { SnowError } {
+    let n: u64 = liq_pool.size(LIQ_BUF_PARTICLES) / 80u64
+    if n > std.u32.MAX.to_u64() {
+        fail err_overflow("liquid particles", n, std.u32.MAX.to_u64())
+    }
+    return n.to_u32()
+}
+
+priv fn cp_snow_ref_rho(config: SnowConfig) -> f32 {
+    if config.materials.len() > 0u64 {
+        return config.materials[0u64].density
+    }
+    return 260.0f32
+}
+
+priv fn cp_read_pool_bytes(pool: GpuBufPool, slot: u32, offset: u64, len: u64) -> Vec<u8> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if len == 0u64 {
+        return []
+    }
+    let pos: u64 = pool.pos(slot)
+    if pos == GPU_NO_SLOT {
+        fail err_gpu("coupling pool slot ${slot} is not allocated")
+    }
+    let raw: Vec<u8> = gpu_read_bytes(pool.entries.view_linear()[pos].buf, offset, len)?
+    return raw
+}
+// ---------------------------------------------------------------------------
+// CouplingGpu encode helpers
+// ---------------------------------------------------------------------------
+
+pub fn CouplingGpu.encode_move_wet_layout(
+    cg: CouplingGpu,
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    p_side: u8,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let pother: u8 = p_side ^ 1u8
+    let binds = Vec.with_capacity<SlotBind>(6u64)
+    binds.push(cp_sb(7u32, slot_wet_stain(p_side)))
+    binds.push(cp_sb(11u32, SLOT_BINS))
+    binds.push(cp_sb(12u32, SLOT_COUNTERS))
+    binds.push(cp_sb(14u32, SLOT_SPOT))
+    binds.push(cp_sb(15u32, SLOT_BLOCKS))
+    binds.push(cp_sb(19u32, slot_wet_stain(pother)))
+    return cp_indirect_slots(
+        move enc,
+        cg.move_wet_layout,
+        solver_pool,
+        binds.view_of(),
+        SLOT_ARGS,
+        16u64,
+        .None,
+        mut trash,
+    )?
+}
+
+pub fn CouplingGpu.encode_move_wet_full(
+    cg: CouplingGpu,
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    p_side: u8,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let pother: u8 = p_side ^ 1u8
+    let binds = Vec.with_capacity<SlotBind>(5u64)
+    binds.push(cp_sb(7u32, slot_wet_stain(p_side)))
+    binds.push(cp_sb(11u32, SLOT_CELLS))
+    binds.push(cp_sb(12u32, SLOT_COUNTERS))
+    binds.push(cp_sb(14u32, SLOT_SPOT))
+    binds.push(cp_sb(19u32, slot_wet_stain(pother)))
+    return cp_indirect_slots(
+        move enc,
+        cg.move_wet_full,
+        solver_pool,
+        binds.view_of(),
+        SLOT_ARGS,
+        0u64,
+        .None,
+        mut trash,
+    )?
+}
+
+pub fn CouplingGpu.encode_emit_vertices_coupled(
+    cg: CouplingGpu,
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    p_side: u8,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let binds = Vec.with_capacity<SlotBind>(15u64)
+    binds.push(cp_sb(0u32, SLOT_NOW))
+    binds.push(cp_sb(1u32, SLOT_MATERIALS))
+    binds.push(cp_sb(2u32, slot_strain_a(p_side)))
+    binds.push(cp_sb(3u32, slot_motion(p_side)))
+    binds.push(cp_sb(8u32, slot_place(p_side)))
+    binds.push(cp_sb(9u32, slot_strain_b(p_side)))
+    binds.push(cp_sb(10u32, SLOT_FULL_PAGES))
+    binds.push(cp_sb(11u32, SLOT_CELLS))
+    binds.push(cp_sb(13u32, slot_wet_stain(p_side)))
+    binds.push(cp_sb(16u32, SLOT_BRICK_KEYS))
+    binds.push(cp_sb(17u32, SLOT_FIELD))
+    binds.push(cp_sb(18u32, SLOT_BRICK_INFO))
+    binds.push(cp_sb(19u32, SLOT_VERTICES))
+    binds.push(cp_sb(24u32, SLOT_BRICKS))
+    binds.push(cp_sb(25u32, SLOT_TOTALS))
+    return cp_indirect_slots(
+        move enc,
+        cg.emit_vertices_coupled,
+        solver_pool,
+        binds.view_of(),
+        SLOT_MESH_ARGS,
+        0u64,
+        .None,
+        mut trash,
+    )?
+}
+
+pub fn CouplingGpu.encode_wake_from_liquid_ext(
+    mut cg: CouplingGpu,
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    liq_bufs: [graphics.gpu.Buffer],
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !cg.pool.has(cp_slot_pore_0) || !cg.pool.has(cp_slot_melt_budget) {
+        return move enc
+    }
+    let cap: u32 = cp_cap_full_keys(solver_pool) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    cg.cap_full_keys = if cap < 1u32 { 1u32 } else { cap }
+    enc = cp_copy_frame_enc(move enc, solver_pool, cg.pool, SLOT_SORT)?
+    enc = cp_write_caps_enc(move enc, cg)?
+    let binds = Vec.with_capacity<DualBind>(7u64)
+    binds.push(cp_db(0u32, 1u8, cp_slot_ubo))
+    binds.push(cp_db(3u32, 1u8, cp_slot_pore_0))
+    let b_grid: DualBind = cp_liq_db_ext(4u32, LIQ_BUF_GRID_VEL, liq_bufs) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    binds.push(b_grid)
+    binds.push(cp_db(12u32, 0u8, SLOT_COUNTERS))
+    binds.push(cp_db(14u32, 0u8, SLOT_FOUND))
+    binds.push(cp_db(27u32, 1u8, cp_slot_melt_budget))
+    binds.push(cp_db(29u32, 0u8, SLOT_STIR))
+    return cp_indirect_ext(
+        move enc,
+        cg.wake_from_liquid,
+        solver_pool,
+        cg.pool,
+        liq_bufs,
+        binds.view_of(),
+        solver_pool,
+        SLOT_ARGS,
+        112u64,
+        mut trash,
+    )?
+}
+
+
+pub fn CouplingGpu.encode_wake_from_liquid_pool(
+    mut cg: CouplingGpu,
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    liq_pool: GpuBufPool,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !cg.pool.has(cp_slot_pore_0) || !cg.pool.has(cp_slot_melt_budget) {
+        return move enc
+    }
+    let cap: u32 = cp_cap_full_keys(solver_pool) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    cg.cap_full_keys = if cap < 1u32 { 1u32 } else { cap }
+    enc = cp_copy_frame_enc(move enc, solver_pool, cg.pool, SLOT_SORT)?
+    enc = cp_write_caps_enc(move enc, cg)?
+    let binds = Vec.with_capacity<DualBind>(7u64)
+    binds.push(cp_db(0u32, 1u8, cp_slot_ubo))
+    binds.push(cp_db(3u32, 1u8, cp_slot_pore_0))
+    let b_grid: DualBind = cp_liq_db_pool(4u32, LIQ_BUF_GRID_VEL, liq_pool) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    binds.push(b_grid)
+    binds.push(cp_db(12u32, 0u8, SLOT_COUNTERS))
+    binds.push(cp_db(14u32, 0u8, SLOT_FOUND))
+    binds.push(cp_db(27u32, 1u8, cp_slot_melt_budget))
+    binds.push(cp_db(29u32, 0u8, SLOT_STIR))
+    return cp_indirect_dual3(
+        move enc,
+        cg.wake_from_liquid,
+        solver_pool,
+        cg.pool,
+        liq_pool,
+        binds.view_of(),
+        solver_pool,
+        SLOT_ARGS,
+        112u64,
+        mut trash,
+    )?
+}
+
+
+pub fn CouplingGpu.encode_liquid_to_snow_particles_ext(
+    mut cg: CouplingGpu,
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    p_side: u8,
+    meta: LiquidCouplingMeta,
+    liq_bufs: [graphics.gpu.Buffer],
+    cfg: SnowLiquidCoupling,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !cg.pool.has(cp_slot_snow_cell)
+        || !cg.pool.has(cp_slot_pore_0)
+        || !cg.pool.has(cp_slot_dye_0)
+        || !cg.pool.has(cp_slot_melt_budget)
+        || !cg.pool.has(cp_slot_melt_actual) {
+        return move enc
+    }
+    let ov_size: [u32; 3] = cg.last_overlap_size
+    let ov_total: u32 = ov_size[0]
+        .saturating_mul(ov_size[1])
+        .saturating_mul(ov_size[2])
+    let has_pore: bool = ov_total > 0u32
+    cp_validate_liq_ext_ov(meta, liq_bufs, has_pore, ov_size) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    let cap: u32 = cp_cap_full_keys(solver_pool) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    let capliq: u32 = cp_cap_liq_bufs(liq_bufs) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    cg.cap_full_keys = if cap < 1u32 { 1u32 } else { cap }
+    cg.cap_liq_particles = capliq
+    enc = cp_copy_frame_enc(move enc, solver_pool, cg.pool, SLOT_NOW)?
+    enc = cp_write_caps_enc(move enc, cg)?
+    let do_exfil: bool = ov_total > 0u32
+        && meta.particle_count > 0u32
+        && cfg.wet_rate > 0.0f32
+        && cg.pool.has(cp_slot_dead_slots)
+    if do_exfil {
+        let dm_size: u64 = cg.pool.size(cp_slot_dead_meta)
+        cg.pool.fill_enc(mut enc, cp_slot_dead_meta, 0u64, dm_size, 0u32) catch {
+            e => fail cp_discard_fail(move enc, e)
+        }
+    }
+    let binds = Vec.with_capacity<DualBind>(16u64)
+    binds.push(cp_db(0u32, 1u8, cp_slot_ubo))
+    binds.push(cp_db(1u32, 0u8, SLOT_MATERIALS))
+    binds.push(cp_db(2u32, 0u8, slot_motion(p_side)))
+    binds.push(cp_db(3u32, 1u8, cp_slot_pore_0))
+    let b_grid: DualBind = cp_liq_db_ext(4u32, LIQ_BUF_GRID_VEL, liq_bufs) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    binds.push(b_grid)
+    if meta.has_impact_accum {
+        let b_impact: DualBind = cp_liq_db_ext(5u32, LIQ_BUF_IMPACT_ACCUM, liq_bufs) catch {
+            e => fail cp_discard_fail(move enc, e)
+        }
+        binds.push(b_impact)
+    } else {
+        binds.push(cp_db(5u32, 1u8, cp_slot_dummy))
+    }
+    binds.push(cp_db(8u32, 0u8, slot_place(p_side)))
+    binds.push(cp_db(12u32, 0u8, SLOT_COUNTERS))
+    binds.push(cp_db(13u32, 1u8, cp_slot_dye_0))
+    binds.push(cp_db(16u32, 1u8, cp_slot_snow_cell))
+    binds.push(cp_db(19u32, 0u8, slot_wet_stain(p_side)))
+    binds.push(cp_db(20u32, 0u8, slot_strain_a(p_side)))
+    binds.push(cp_db(21u32, 0u8, slot_strain_b(p_side)))
+    binds.push(cp_db(27u32, 1u8, cp_slot_melt_budget))
+    binds.push(cp_db(28u32, 1u8, cp_slot_melt_actual))
+    enc = cp_indirect_ext(
+        move enc,
+        cg.liquid_to_snow_particles,
+        solver_pool,
+        cg.pool,
+        liq_bufs,
+        binds.view_of(),
+        solver_pool,
+        SLOT_ARGS,
+        16u64,
+        mut trash,
+    )?
+    if ov_total > 0u32 {
+        let cb = Vec.with_capacity<SlotBind>(4u64)
+        cb.push(cp_sb(0u32, cp_slot_ubo))
+        cb.push(cp_sb(17u32, cp_slot_pore_0))
+        cb.push(cp_sb(27u32, cp_slot_melt_budget))
+        cb.push(cp_sb(28u32, cp_slot_melt_actual))
+        enc = cp_dispatch_slots(
+            move enc,
+            cg.commit_meltwater,
+            cg.pool,
+            cb.view_of(),
+            div_ceil_u32(ov_total, 64u32),
+            mut trash,
+        )?
+    }
+    if do_exfil {
+        let collect = Vec.with_capacity<DualBind>(4u64)
+        collect.push(cp_db(0u32, 0u8, cp_slot_ubo))
+        collect.push(cp_db(20u32, 2u8, LIQ_BUF_PARTICLES))
+        collect.push(cp_db(21u32, 0u8, cp_slot_dead_slots))
+        collect.push(cp_db(30u32, 0u8, cp_slot_dead_meta))
+        enc = cp_dispatch_ext(
+            move enc,
+            cg.collect_dead_slots,
+            cg.pool,
+            cg.pool,
+            liq_bufs,
+            collect.view_of(),
+            div_ceil_u32(meta.particle_count, 128u32),
+            mut trash,
+        )?
+        let exfil = Vec.with_capacity<DualBind>(8u64)
+        exfil.push(cp_db(0u32, 0u8, cp_slot_ubo))
+        exfil.push(cp_db(6u32, 2u8, LIQ_BUF_OBS_SDF))
+        exfil.push(cp_db(16u32, 0u8, cp_slot_snow_cell))
+        exfil.push(cp_db(17u32, 0u8, cp_slot_pore_0))
+        exfil.push(cp_db(18u32, 0u8, cp_slot_dye_0))
+        exfil.push(cp_db(20u32, 2u8, LIQ_BUF_PARTICLES))
+        exfil.push(cp_db(21u32, 0u8, cp_slot_dead_slots))
+        exfil.push(cp_db(30u32, 0u8, cp_slot_dead_meta))
+        enc = cp_dispatch_ext(
+            move enc,
+            cg.exfiltrate_pore_liquid,
+            cg.pool,
+            cg.pool,
+            liq_bufs,
+            exfil.view_of(),
+            div_ceil_u32(ov_total, 64u32),
+            mut trash,
+        )?
+    }
+    return move enc
+}
+
+
+pub fn CouplingGpu.encode_liquid_to_snow_particles_pool(
+    mut cg: CouplingGpu,
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    p_side: u8,
+    meta: LiquidCouplingMeta,
+    liq_pool: GpuBufPool,
+    cfg: SnowLiquidCoupling,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !cg.pool.has(cp_slot_snow_cell)
+        || !cg.pool.has(cp_slot_pore_0)
+        || !cg.pool.has(cp_slot_dye_0)
+        || !cg.pool.has(cp_slot_melt_budget)
+        || !cg.pool.has(cp_slot_melt_actual) {
+        return move enc
+    }
+    let ov_size: [u32; 3] = cg.last_overlap_size
+    let ov_total: u32 = ov_size[0]
+        .saturating_mul(ov_size[1])
+        .saturating_mul(ov_size[2])
+    let has_pore: bool = ov_total > 0u32
+    cp_validate_liq_pool_ov(meta, liq_pool, has_pore, ov_size) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    let cap: u32 = cp_cap_full_keys(solver_pool) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    let capliq: u32 = cp_cap_liq_pool(liq_pool) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    cg.cap_full_keys = if cap < 1u32 { 1u32 } else { cap }
+    cg.cap_liq_particles = capliq
+    enc = cp_copy_frame_enc(move enc, solver_pool, cg.pool, SLOT_NOW)?
+    enc = cp_write_caps_enc(move enc, cg)?
+    let do_exfil: bool = ov_total > 0u32
+        && meta.particle_count > 0u32
+        && cfg.wet_rate > 0.0f32
+        && cg.pool.has(cp_slot_dead_slots)
+    if do_exfil {
+        let dm_size: u64 = cg.pool.size(cp_slot_dead_meta)
+        cg.pool.fill_enc(mut enc, cp_slot_dead_meta, 0u64, dm_size, 0u32) catch {
+            e => fail cp_discard_fail(move enc, e)
+        }
+    }
+    let binds = Vec.with_capacity<DualBind>(16u64)
+    binds.push(cp_db(0u32, 1u8, cp_slot_ubo))
+    binds.push(cp_db(1u32, 0u8, SLOT_MATERIALS))
+    binds.push(cp_db(2u32, 0u8, slot_motion(p_side)))
+    binds.push(cp_db(3u32, 1u8, cp_slot_pore_0))
+    let b_grid: DualBind = cp_liq_db_pool(4u32, LIQ_BUF_GRID_VEL, liq_pool) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    binds.push(b_grid)
+    if meta.has_impact_accum {
+        let b_impact: DualBind = cp_liq_db_pool(5u32, LIQ_BUF_IMPACT_ACCUM, liq_pool) catch {
+            e => fail cp_discard_fail(move enc, e)
+        }
+        binds.push(b_impact)
+    } else {
+        binds.push(cp_db(5u32, 1u8, cp_slot_dummy))
+    }
+    binds.push(cp_db(8u32, 0u8, slot_place(p_side)))
+    binds.push(cp_db(12u32, 0u8, SLOT_COUNTERS))
+    binds.push(cp_db(13u32, 1u8, cp_slot_dye_0))
+    binds.push(cp_db(16u32, 1u8, cp_slot_snow_cell))
+    binds.push(cp_db(19u32, 0u8, slot_wet_stain(p_side)))
+    binds.push(cp_db(20u32, 0u8, slot_strain_a(p_side)))
+    binds.push(cp_db(21u32, 0u8, slot_strain_b(p_side)))
+    binds.push(cp_db(27u32, 1u8, cp_slot_melt_budget))
+    binds.push(cp_db(28u32, 1u8, cp_slot_melt_actual))
+    enc = cp_indirect_dual3(
+        move enc,
+        cg.liquid_to_snow_particles,
+        solver_pool,
+        cg.pool,
+        liq_pool,
+        binds.view_of(),
+        solver_pool,
+        SLOT_ARGS,
+        16u64,
+        mut trash,
+    )?
+    if ov_total > 0u32 {
+        let cb = Vec.with_capacity<SlotBind>(4u64)
+        cb.push(cp_sb(0u32, cp_slot_ubo))
+        cb.push(cp_sb(17u32, cp_slot_pore_0))
+        cb.push(cp_sb(27u32, cp_slot_melt_budget))
+        cb.push(cp_sb(28u32, cp_slot_melt_actual))
+        enc = cp_dispatch_slots(
+            move enc,
+            cg.commit_meltwater,
+            cg.pool,
+            cb.view_of(),
+            div_ceil_u32(ov_total, 64u32),
+            mut trash,
+        )?
+    }
+    if do_exfil {
+        let collect = Vec.with_capacity<DualBind>(4u64)
+        collect.push(cp_db(0u32, 0u8, cp_slot_ubo))
+        collect.push(cp_db(20u32, 2u8, LIQ_BUF_PARTICLES))
+        collect.push(cp_db(21u32, 0u8, cp_slot_dead_slots))
+        collect.push(cp_db(30u32, 0u8, cp_slot_dead_meta))
+        enc = cp_dispatch_dual3(
+            move enc,
+            cg.collect_dead_slots,
+            cg.pool,
+            cg.pool,
+            liq_pool,
+            collect.view_of(),
+            div_ceil_u32(meta.particle_count, 128u32),
+            mut trash,
+        )?
+        let exfil = Vec.with_capacity<DualBind>(8u64)
+        exfil.push(cp_db(0u32, 0u8, cp_slot_ubo))
+        exfil.push(cp_db(6u32, 2u8, LIQ_BUF_OBS_SDF))
+        exfil.push(cp_db(16u32, 0u8, cp_slot_snow_cell))
+        exfil.push(cp_db(17u32, 0u8, cp_slot_pore_0))
+        exfil.push(cp_db(18u32, 0u8, cp_slot_dye_0))
+        exfil.push(cp_db(20u32, 2u8, LIQ_BUF_PARTICLES))
+        exfil.push(cp_db(21u32, 0u8, cp_slot_dead_slots))
+        exfil.push(cp_db(30u32, 0u8, cp_slot_dead_meta))
+        enc = cp_dispatch_dual3(
+            move enc,
+            cg.exfiltrate_pore_liquid,
+            cg.pool,
+            cg.pool,
+            liq_pool,
+            exfil.view_of(),
+            div_ceil_u32(ov_total, 64u32),
+            mut trash,
+        )?
+    }
+    return move enc
+}
+
+
+pub fn CouplingGpu.encode_wick_stain(
+    mut cg: CouplingGpu,
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    p_side: u8,
+    particles: u32,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    if particles == 0u32 {
+        return move enc
+    }
+    let cap: u32 = cp_cap_full_keys(solver_pool) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    cg.cap_full_keys = cap
+    enc = cp_copy_frame_enc(move enc, solver_pool, cg.pool, SLOT_NOW)?
+    let pother: u8 = p_side ^ 1u8
+    let binds = Vec.with_capacity<DualBind>(7u64)
+    binds.push(cp_db(0u32, 1u8, cp_slot_ubo))
+    binds.push(cp_db(7u32, 0u8, slot_wet_stain(p_side)))
+    binds.push(cp_db(8u32, 0u8, slot_place(p_side)))
+    binds.push(cp_db(10u32, 0u8, SLOT_FULL_PAGES))
+    binds.push(cp_db(11u32, 0u8, SLOT_CELLS))
+    binds.push(cp_db(12u32, 0u8, SLOT_COUNTERS))
+    binds.push(cp_db(19u32, 0u8, slot_wet_stain(pother)))
+    enc = cp_indirect_dual2(
+        move enc,
+        cg.wick_stain,
+        solver_pool,
+        cg.pool,
+        binds.view_of(),
+        solver_pool,
+        SLOT_ARGS,
+        0u64,
+        mut trash,
+    )?
+    let copy_bytes: u64 = particles.to_u64().saturating_mul(16u64)
+    solver_pool.copy_enc(
+        mut enc,
+        slot_wet_stain(pother),
+        0u64,
+        slot_wet_stain(p_side),
+        0u64,
+        copy_bytes,
+    ) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    return move enc
+}
+
+
+pub fn CouplingGpu.encode_advance_coupled(
+    cg: CouplingGpu,
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    p_side: u8,
+    l_side: u8,
+    step_index: u32,
+    mode: CpStepMode,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let stride: u64 = std.num.max(gpu_uniform_align(), 1u64)
+    let step64: u32 = step_index
+    let max_step: u64 = std.u32.MAX.to_u64() / stride
+    if step64.to_u64() > max_step {
+        let e = err_overflow("substep ubo offset", step64.to_u64().saturating_mul(stride), std.u32.MAX.to_u64())
+        fail cp_discard_fail(move enc, e)
+    }
+    let dyn_off: Option<u32> = .Some((step64.to_u64() * stride).to_u32())
+    let is_first: bool = mode is CpStepMode.First
+    let near_in_slot: u32 = if is_first { SLOT_NEAR_IN } else { SLOT_NEAR_OUT }
+    let grid_parity: u8 = if is_first { l_side ^ 1u8 } else { l_side }
+    let binds = Vec.with_capacity<SlotBind>(16u64)
+    binds.push(cp_sb_dyn(0u32, SLOT_SUBSTEPS_UBO, 160u64))
+    binds.push(cp_sb(1u32, SLOT_MATERIALS))
+    binds.push(cp_sb(2u32, slot_grid(grid_parity)))
+    binds.push(cp_sb(8u32, SLOT_BLOCKS))
+    binds.push(cp_sb(9u32, near_in_slot))
+    binds.push(cp_sb(10u32, SLOT_NEAR_OUT))
+    binds.push(cp_sb(11u32, SLOT_TOUCH))
+    binds.push(cp_sb(12u32, slot_wet_stain(p_side)))
+    binds.push(cp_sb(13u32, SLOT_SHAPES))
+    binds.push(cp_sb(14u32, SLOT_POSES))
+    binds.push(cp_sb(15u32, SLOT_LATTICE))
+    binds.push(cp_sb(16u32, slot_place(p_side)))
+    binds.push(cp_sb(17u32, slot_strain_a(p_side)))
+    binds.push(cp_sb(18u32, slot_strain_b(p_side)))
+    binds.push(cp_sb(24u32, SLOT_COUNTERS))
+    binds.push(cp_sb(25u32, SLOT_SUMS))
+    return cp_indirect_slots(
+        move enc,
+        cg.advance_coupled,
+        solver_pool,
+        binds.view_of(),
+        SLOT_ARGS,
+        32u64,
+        dyn_off,
+        mut trash,
+    )?
+}
+
+pub fn CouplingGpu.encode_liquid_to_snow_grid_ext(
+    mut cg: CouplingGpu,
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    liq_bufs: [graphics.gpu.Buffer],
+    meta: LiquidCouplingMeta,
+    frame_u: FrameUniform,
+    l_side: u8,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let ov_size: [u32; 3] = cg.last_overlap_size
+    let has_pore: bool = ov_size[0] > 0u32 && ov_size[1] > 0u32 && ov_size[2] > 0u32
+    cp_validate_liq_ext_ov(meta, liq_bufs, has_pore, ov_size) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    let cap: u32 = cp_cap_full_keys(solver_pool) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    let capliq: u32 = cp_cap_liq_bufs(liq_bufs) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    cg.cap_full_keys = cap
+    cg.cap_liq_particles = capliq
+    cg.write_frame_ubo(frame_u) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    let binds = Vec.with_capacity<DualBind>(6u64)
+    binds.push(cp_db(0u32, 1u8, cp_slot_ubo))
+    let b_grid: DualBind = cp_liq_db_ext(4u32, LIQ_BUF_GRID_VEL, liq_bufs) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    binds.push(b_grid)
+    if meta.has_impact_accum {
+        let b_impact: DualBind = cp_liq_db_ext(5u32, LIQ_BUF_IMPACT_ACCUM, liq_bufs) catch {
+            e => fail cp_discard_fail(move enc, e)
+        }
+        binds.push(b_impact)
+    } else {
+        binds.push(cp_db(5u32, 1u8, cp_slot_dummy))
+    }
+    binds.push(cp_db(12u32, 0u8, SLOT_COUNTERS))
+    binds.push(cp_db(14u32, 0u8, slot_keys(l_side)))
+    binds.push(cp_db(20u32, 0u8, slot_grid(l_side)))
+    return cp_indirect_ext(
+        move enc,
+        cg.liquid_to_snow_grid,
+        solver_pool,
+        cg.pool,
+        liq_bufs,
+        binds.view_of(),
+        solver_pool,
+        SLOT_ARGS,
+        48u64,
+        mut trash,
+    )?
+}
+
+pub fn CouplingGpu.encode_liquid_to_snow_grid_pool(
+    mut cg: CouplingGpu,
+    move enc: graphics.gpu.Encoder,
+    solver_pool: GpuBufPool,
+    liq_pool: GpuBufPool,
+    meta: LiquidCouplingMeta,
+    frame_u: FrameUniform,
+    l_side: u8,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let ov_size: [u32; 3] = cg.last_overlap_size
+    let has_pore: bool = ov_size[0] > 0u32 && ov_size[1] > 0u32 && ov_size[2] > 0u32
+    cp_validate_liq_pool_ov(meta, liq_pool, has_pore, ov_size) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    let cap: u32 = cp_cap_full_keys(solver_pool) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    let capliq: u32 = cp_cap_liq_pool(liq_pool) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    cg.cap_full_keys = cap
+    cg.cap_liq_particles = capliq
+    cg.write_frame_ubo(frame_u) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    let binds = Vec.with_capacity<DualBind>(6u64)
+    binds.push(cp_db(0u32, 1u8, cp_slot_ubo))
+    let b_grid: DualBind = cp_liq_db_pool(4u32, LIQ_BUF_GRID_VEL, liq_pool) catch {
+        e => fail cp_discard_fail(move enc, e)
+    }
+    binds.push(b_grid)
+    if meta.has_impact_accum {
+        let b_impact: DualBind = cp_liq_db_pool(5u32, LIQ_BUF_IMPACT_ACCUM, liq_pool) catch {
+            e => fail cp_discard_fail(move enc, e)
+        }
+        binds.push(b_impact)
+    } else {
+        binds.push(cp_db(5u32, 1u8, cp_slot_dummy))
+    }
+    binds.push(cp_db(12u32, 0u8, SLOT_COUNTERS))
+    binds.push(cp_db(14u32, 0u8, slot_keys(l_side)))
+    binds.push(cp_db(20u32, 0u8, slot_grid(l_side)))
+    return cp_indirect_dual3(
+        move enc,
+        cg.liquid_to_snow_grid,
+        solver_pool,
+        cg.pool,
+        liq_pool,
+        binds.view_of(),
+        solver_pool,
+        SLOT_ARGS,
+        48u64,
+        mut trash,
+    )?
+}
+priv fn cp_build_step_binds(p_side: u8, l_side: u8, mode: CpStepMode) -> Vec<SlotBind> {
+    let is_first: bool = mode is CpStepMode.First
+    let near_in_slot: u32 = if is_first { SLOT_NEAR_IN } else { SLOT_NEAR_OUT }
+    let grid_parity: u8 = if is_first { l_side ^ 1u8 } else { l_side }
+    let binds = Vec.with_capacity<SlotBind>(16u64)
+    binds.push(cp_sb_dyn(0u32, SLOT_SUBSTEPS_UBO, 160u64))
+    binds.push(cp_sb(1u32, SLOT_MATERIALS))
+    binds.push(cp_sb(2u32, slot_grid(grid_parity)))
+    binds.push(cp_sb(8u32, SLOT_BLOCKS))
+    binds.push(cp_sb(9u32, near_in_slot))
+    binds.push(cp_sb(10u32, SLOT_NEAR_OUT))
+    binds.push(cp_sb(11u32, SLOT_TOUCH))
+    binds.push(cp_sb(12u32, slot_wet_stain(p_side)))
+    binds.push(cp_sb(13u32, SLOT_SHAPES))
+    binds.push(cp_sb(14u32, SLOT_POSES))
+    binds.push(cp_sb(15u32, SLOT_LATTICE))
+    binds.push(cp_sb(16u32, slot_place(p_side)))
+    binds.push(cp_sb(17u32, slot_strain_a(p_side)))
+    binds.push(cp_sb(18u32, slot_strain_b(p_side)))
+    binds.push(cp_sb(24u32, SLOT_COUNTERS))
+    binds.push(cp_sb(25u32, SLOT_SUMS))
+    return binds
+}
+
+pub fn CouplingGpu.bind_step_first(
+    cg: CouplingGpu,
+    solver_pool: GpuBufPool,
+    p_side: u8,
+    l_side: u8,
+) -> GpuBinds needs { graphics.gpu.Gpu } fails { SnowError } {
+    let binds = cp_build_step_binds(p_side, l_side, CpStepMode.First)
+    return gpu_bind_pool(cg.advance_coupled, solver_pool, binds.view_of())?
+}
+
+pub fn CouplingGpu.bind_step_next(
+    cg: CouplingGpu,
+    solver_pool: GpuBufPool,
+    p_side: u8,
+    l_side: u8,
+) -> GpuBinds needs { graphics.gpu.Gpu } fails { SnowError } {
+    let binds = cp_build_step_binds(p_side, l_side, CpStepMode.Next)
+    return gpu_bind_pool(cg.advance_coupled, solver_pool, binds.view_of())?
+}
+
+pub fn CouplingGpu.bind_grid_couple_ext(
+    cg: CouplingGpu,
+    solver_pool: GpuBufPool,
+    l_side: u8,
+    liq_bufs: [graphics.gpu.Buffer],
+) -> GpuBinds needs { graphics.gpu.Gpu } fails { SnowError } {
+    cp_copy_frame_now(cg, solver_pool)?
+    let has_impact: bool = (cg.cparams[3u64] & 2u32) != 0u32
+    let binds = Vec.with_capacity<DualBind>(6u64)
+    binds.push(cp_db(0u32, 1u8, cp_slot_ubo))
+    binds.push(cp_liq_db_ext(4u32, LIQ_BUF_GRID_VEL, liq_bufs)?)
+    if has_impact {
+        binds.push(cp_liq_db_ext(5u32, LIQ_BUF_IMPACT_ACCUM, liq_bufs)?)
+    } else {
+        binds.push(cp_db(5u32, 1u8, cp_slot_dummy))
+    }
+    binds.push(cp_db(12u32, 0u8, SLOT_COUNTERS))
+    binds.push(cp_db(14u32, 0u8, slot_keys(l_side)))
+    binds.push(cp_db(20u32, 0u8, slot_grid(l_side)))
+    return gpu_bind_two_pools_ext(cg.liquid_to_snow_grid, solver_pool, cg.pool, liq_bufs, binds.view_of())?
+}
+
+pub fn CouplingGpu.bind_grid_couple_pool(
+    cg: CouplingGpu,
+    solver_pool: GpuBufPool,
+    l_side: u8,
+    liq_pool: GpuBufPool,
+) -> GpuBinds needs { graphics.gpu.Gpu } fails { SnowError } {
+    cp_copy_frame_now(cg, solver_pool)?
+    let has_impact: bool = (cg.cparams[3u64] & 2u32) != 0u32
+    let binds = Vec.with_capacity<DualBind>(6u64)
+    binds.push(cp_db(0u32, 1u8, cp_slot_ubo))
+    binds.push(cp_liq_db_pool(4u32, LIQ_BUF_GRID_VEL, liq_pool)?)
+    if has_impact {
+        binds.push(cp_liq_db_pool(5u32, LIQ_BUF_IMPACT_ACCUM, liq_pool)?)
+    } else {
+        binds.push(cp_db(5u32, 1u8, cp_slot_dummy))
+    }
+    binds.push(cp_db(12u32, 0u8, SLOT_COUNTERS))
+    binds.push(cp_db(14u32, 0u8, slot_keys(l_side)))
+    binds.push(cp_db(20u32, 0u8, slot_grid(l_side)))
+    return gpu_bind_three_pools(cg.liquid_to_snow_grid, solver_pool, cg.pool, liq_pool, binds.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Pore Darcy-Richards / Stefan encode helpers
+// ---------------------------------------------------------------------------
+
+priv fn cp_encode_pore_cycle_ext(
+    mut cg: CouplingGpu,
+    move enc: graphics.gpu.Encoder,
+    liq_bufs: [graphics.gpu.Buffer],
+    meta: LiquidCouplingMeta,
+    total: u32,
+    has_infil: bool,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let mb_size: u64 = cg.pool.size(cp_slot_melt_budget)
+    if mb_size > 0u64 {
+        cg.pool.fill_enc(mut enc, cp_slot_melt_budget, 0u64, mb_size, 0u32) catch {
+            e => fail cp_discard_fail(move enc, e)
+        }
+    }
+    let ma_size: u64 = cg.pool.size(cp_slot_melt_actual)
+    if ma_size > 0u64 {
+        cg.pool.fill_enc(mut enc, cp_slot_melt_actual, 0u64, ma_size, 0u32) catch {
+            e => fail cp_discard_fail(move enc, e)
+        }
+    }
+    if has_infil && meta.particle_count > 0u32 {
+        let cb = Vec.with_capacity<DualBind>(5u64)
+        cb.push(cp_db(0u32, 0u8, cp_slot_ubo))
+        cb.push(cp_db(3u32, 0u8, cp_slot_pore_0))
+        cb.push(cp_db(16u32, 0u8, cp_slot_snow_cell))
+        cb.push(cp_db(20u32, 2u8, LIQ_BUF_PARTICLES))
+        cb.push(cp_db(26u32, 2u8, LIQ_BUF_INFIL_HEAT))
+        enc = cp_dispatch_ext(
+            move enc,
+            cg.cool_free_liquid_particles,
+            cg.pool,
+            cg.pool,
+            liq_bufs,
+            cb.view_of(),
+            div_ceil_u32(meta.particle_count, 128u32),
+            mut trash,
+        )?
+    }
+    if has_infil {
+        let ib = Vec.with_capacity<DualBind>(7u64)
+        ib.push(cp_db(0u32, 0u8, cp_slot_ubo))
+        ib.push(cp_db(16u32, 0u8, cp_slot_snow_cell))
+        ib.push(cp_db(17u32, 0u8, cp_slot_pore_0))
+        ib.push(cp_db(18u32, 0u8, cp_slot_dye_0))
+        ib.push(cp_db(25u32, 2u8, LIQ_BUF_INFIL_MASS))
+        ib.push(cp_db(26u32, 2u8, LIQ_BUF_INFIL_HEAT))
+        ib.push(cp_db(27u32, 0u8, cp_slot_melt_budget))
+        enc = cp_dispatch_ext(
+            move enc,
+            cg.ingest_infiltration,
+            cg.pool,
+            cg.pool,
+            liq_bufs,
+            ib.view_of(),
+            div_ceil_u32(total, 64u32),
+            mut trash,
+        )?
+    }
+    let groups: u32 = div_ceil_u32(total, 64u32)
+    let side: u32 = 0u32
+    let round: u32 = 0u32
+    while round < cp_DARCY_ROUNDS {
+        let k: u32 = 0u32
+        while k < cp_DARCY_PER_ROUND {
+            let db = Vec.with_capacity<DualBind>(7u64)
+            db.push(cp_db(0u32, 0u8, cp_slot_ubo))
+            if side == 0u32 {
+                db.push(cp_db(3u32, 0u8, cp_slot_pore_0))
+                db.push(cp_db(6u32, 2u8, LIQ_BUF_OBS_SDF))
+                db.push(cp_db(13u32, 0u8, cp_slot_dye_0))
+                db.push(cp_db(16u32, 0u8, cp_slot_snow_cell))
+                db.push(cp_db(17u32, 0u8, cp_slot_pore_1))
+                db.push(cp_db(18u32, 0u8, cp_slot_dye_1))
+            } else {
+                db.push(cp_db(3u32, 0u8, cp_slot_pore_1))
+                db.push(cp_db(6u32, 2u8, LIQ_BUF_OBS_SDF))
+                db.push(cp_db(13u32, 0u8, cp_slot_dye_1))
+                db.push(cp_db(16u32, 0u8, cp_slot_snow_cell))
+                db.push(cp_db(17u32, 0u8, cp_slot_pore_0))
+                db.push(cp_db(18u32, 0u8, cp_slot_dye_0))
+            }
+            enc = cp_dispatch_ext(
+                move enc,
+                cg.darcy_richards_step,
+                cg.pool,
+                cg.pool,
+                liq_bufs,
+                db.view_of(),
+                groups,
+                mut trash,
+            )?
+            side = side ^ 1u32
+            k += 1u32
+        }
+        let sb = Vec.with_capacity<SlotBind>(4u64)
+        sb.push(cp_sb(0u32, cp_slot_ubo))
+        sb.push(cp_sb(16u32, cp_slot_snow_cell))
+        if side == 0u32 {
+            sb.push(cp_sb(17u32, cp_slot_pore_0))
+        } else {
+            sb.push(cp_sb(17u32, cp_slot_pore_1))
+        }
+        sb.push(cp_sb(27u32, cp_slot_melt_budget))
+        enc = cp_dispatch_slots(
+            move enc,
+            cg.stefan_enthalpy_step,
+            cg.pool,
+            sb.view_of(),
+            groups,
+            mut trash,
+        )?
+        round += 1u32
+    }
+    return move enc
+}
+
+priv fn cp_encode_pore_cycle_pool(
+    mut cg: CouplingGpu,
+    move enc: graphics.gpu.Encoder,
+    liq_pool: GpuBufPool,
+    meta: LiquidCouplingMeta,
+    total: u32,
+    has_infil: bool,
+    mut trash: GpuBindTrash,
+) -> graphics.gpu.Encoder needs { graphics.gpu.Gpu } fails { SnowError } {
+    let mb_size: u64 = cg.pool.size(cp_slot_melt_budget)
+    if mb_size > 0u64 {
+        cg.pool.fill_enc(mut enc, cp_slot_melt_budget, 0u64, mb_size, 0u32) catch {
+            e => fail cp_discard_fail(move enc, e)
+        }
+    }
+    let ma_size: u64 = cg.pool.size(cp_slot_melt_actual)
+    if ma_size > 0u64 {
+        cg.pool.fill_enc(mut enc, cp_slot_melt_actual, 0u64, ma_size, 0u32) catch {
+            e => fail cp_discard_fail(move enc, e)
+        }
+    }
+    if has_infil && meta.particle_count > 0u32 {
+        let cb = Vec.with_capacity<DualBind>(5u64)
+        cb.push(cp_db(0u32, 0u8, cp_slot_ubo))
+        cb.push(cp_db(3u32, 0u8, cp_slot_pore_0))
+        cb.push(cp_db(16u32, 0u8, cp_slot_snow_cell))
+        cb.push(cp_db(20u32, 2u8, LIQ_BUF_PARTICLES))
+        cb.push(cp_db(26u32, 2u8, LIQ_BUF_INFIL_HEAT))
+        enc = cp_dispatch_dual3(
+            move enc,
+            cg.cool_free_liquid_particles,
+            cg.pool,
+            cg.pool,
+            liq_pool,
+            cb.view_of(),
+            div_ceil_u32(meta.particle_count, 128u32),
+            mut trash,
+        )?
+    }
+    if has_infil {
+        let ib = Vec.with_capacity<DualBind>(7u64)
+        ib.push(cp_db(0u32, 0u8, cp_slot_ubo))
+        ib.push(cp_db(16u32, 0u8, cp_slot_snow_cell))
+        ib.push(cp_db(17u32, 0u8, cp_slot_pore_0))
+        ib.push(cp_db(18u32, 0u8, cp_slot_dye_0))
+        ib.push(cp_db(25u32, 2u8, LIQ_BUF_INFIL_MASS))
+        ib.push(cp_db(26u32, 2u8, LIQ_BUF_INFIL_HEAT))
+        ib.push(cp_db(27u32, 0u8, cp_slot_melt_budget))
+        enc = cp_dispatch_dual3(
+            move enc,
+            cg.ingest_infiltration,
+            cg.pool,
+            cg.pool,
+            liq_pool,
+            ib.view_of(),
+            div_ceil_u32(total, 64u32),
+            mut trash,
+        )?
+    }
+    let groups: u32 = div_ceil_u32(total, 64u32)
+    let side: u32 = 0u32
+    let round: u32 = 0u32
+    while round < cp_DARCY_ROUNDS {
+        let k: u32 = 0u32
+        while k < cp_DARCY_PER_ROUND {
+            let db = Vec.with_capacity<DualBind>(7u64)
+            db.push(cp_db(0u32, 0u8, cp_slot_ubo))
+            if side == 0u32 {
+                db.push(cp_db(3u32, 0u8, cp_slot_pore_0))
+                db.push(cp_db(6u32, 2u8, LIQ_BUF_OBS_SDF))
+                db.push(cp_db(13u32, 0u8, cp_slot_dye_0))
+                db.push(cp_db(16u32, 0u8, cp_slot_snow_cell))
+                db.push(cp_db(17u32, 0u8, cp_slot_pore_1))
+                db.push(cp_db(18u32, 0u8, cp_slot_dye_1))
+            } else {
+                db.push(cp_db(3u32, 0u8, cp_slot_pore_1))
+                db.push(cp_db(6u32, 2u8, LIQ_BUF_OBS_SDF))
+                db.push(cp_db(13u32, 0u8, cp_slot_dye_1))
+                db.push(cp_db(16u32, 0u8, cp_slot_snow_cell))
+                db.push(cp_db(17u32, 0u8, cp_slot_pore_0))
+                db.push(cp_db(18u32, 0u8, cp_slot_dye_0))
+            }
+            enc = cp_dispatch_dual3(
+                move enc,
+                cg.darcy_richards_step,
+                cg.pool,
+                cg.pool,
+                liq_pool,
+                db.view_of(),
+                groups,
+                mut trash,
+            )?
+            side = side ^ 1u32
+            k += 1u32
+        }
+        let sb = Vec.with_capacity<SlotBind>(4u64)
+        sb.push(cp_sb(0u32, cp_slot_ubo))
+        sb.push(cp_sb(16u32, cp_slot_snow_cell))
+        if side == 0u32 {
+            sb.push(cp_sb(17u32, cp_slot_pore_0))
+        } else {
+            sb.push(cp_sb(17u32, cp_slot_pore_1))
+        }
+        sb.push(cp_sb(27u32, cp_slot_melt_budget))
+        enc = cp_dispatch_slots(
+            move enc,
+            cg.stefan_enthalpy_step,
+            cg.pool,
+            sb.view_of(),
+            groups,
+            mut trash,
+        )?
+        round += 1u32
+    }
+    return move enc
+}
+
+// ---------------------------------------------------------------------------
+// Snow -> Liquid rasterization helpers
+// ---------------------------------------------------------------------------
+
+priv fn cp_rasterize_ext(
+    mut cg: CouplingGpu,
+    s: SnowSolver,
+    meta: DynamicSolidMeta,
+    dyn_bufs: [graphics.gpu.Buffer],
+    cfg: SnowLiquidCoupling,
+    frame_u: FrameUniform,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let total: u32 = meta.overlap_size[0]
+        .saturating_mul(meta.overlap_size[1])
+        .saturating_mul(meta.overlap_size[2])
+    let rho: f32 = cp_snow_ref_rho(s.config)
+    let cp: [u32; 44] = cp_build_params(
+        cfg,
+        meta.preset,
+        meta.viscosity,
+        meta.dims,
+        13u32,
+        meta.domain_min,
+        meta.domain_max,
+        meta.dx,
+        meta.rest_density,
+        meta.overlap_min,
+        meta.overlap_size,
+        s.particles,
+        0u32,
+        s.dt(),
+        1.0f32 / s.config.fps,
+        rho,
+    )
+    let cap: u32 = s.full_capacity.saturating_add(1u32)
+    cg.write_ubo(frame_u, cp, cap, 0u32)?
+    let geom_changed: bool = cg.last_overlap_min != meta.overlap_min
+        || cg.last_overlap_size != meta.overlap_size
+        || std.f32.abs(cg.last_ldx - meta.dx) > 0.000001f32
+    cg.last_overlap_min = meta.overlap_min
+    cg.last_overlap_size = meta.overlap_size
+    cg.last_ldx = meta.dx
+    cg.last_rho_l = meta.rest_density
+    cg.ensure_overlap_buffers(total, meta.domain_min, meta.domain_max, geom_changed)?
+    let p: u8 = s.particle_side
+    let splat = Vec.with_capacity<DualBind>(12u64)
+    splat.push(cp_db(0u32, 1u8, cp_slot_ubo))
+    splat.push(cp_db(1u32, 0u8, SLOT_MATERIALS))
+    splat.push(cp_db(2u32, 0u8, slot_motion(p)))
+    splat.push(cp_db(3u32, 1u8, cp_slot_pore_0))
+    splat.push(cp_db(8u32, 0u8, slot_place(p)))
+    splat.push(cp_db(9u32, 0u8, slot_strain_b(p)))
+    splat.push(cp_db(10u32, 0u8, SLOT_FULL_PAGES))
+    splat.push(cp_db(11u32, 0u8, SLOT_CELLS))
+    splat.push(cp_db(16u32, 1u8, cp_slot_snow_cell))
+    splat.push(cp_db(21u32, 2u8, DYN_BUF_OBS_VEL))
+    splat.push(cp_db(22u32, 2u8, DYN_BUF_POROSITY))
+    splat.push(cp_db(24u32, 2u8, DYN_BUF_INFIL_CAP))
+    let sdf = Vec.with_capacity<DualBind>(3u64)
+    sdf.push(cp_db(0u32, 1u8, cp_slot_ubo))
+    sdf.push(cp_db(16u32, 1u8, cp_slot_snow_cell))
+    sdf.push(cp_db(20u32, 2u8, DYN_BUF_OBS_SDF))
+    let enc0 = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "snow-to-liquid encoder")
+    }
+    let trash = GpuBindTrash.new()
+    defer GpuBindTrash.destroy(move trash)
+    let groups: u32 = div_ceil_u32(total, 64u32)
+    let enc1 = cp_dispatch_ext(
+        move enc0,
+        cg.snow_to_liquid_splat,
+        s.buffers,
+        cg.pool,
+        dyn_bufs,
+        splat.view_of(),
+        groups,
+        mut trash,
+    )?
+    let enc2 = cp_dispatch_ext(
+        move enc1,
+        cg.snow_to_liquid_sdf,
+        s.buffers,
+        cg.pool,
+        dyn_bufs,
+        sdf.view_of(),
+        groups,
+        mut trash,
+    )?
+    cp_submit(move enc2, "snow-to-liquid")?
+}
+
+priv fn cp_rasterize_pool(
+    mut cg: CouplingGpu,
+    s: SnowSolver,
+    meta: DynamicSolidMeta,
+    dyn_pool: GpuBufPool,
+    cfg: SnowLiquidCoupling,
+    frame_u: FrameUniform,
+) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let total: u32 = meta.overlap_size[0]
+        .saturating_mul(meta.overlap_size[1])
+        .saturating_mul(meta.overlap_size[2])
+    let rho: f32 = cp_snow_ref_rho(s.config)
+    let cp: [u32; 44] = cp_build_params(
+        cfg,
+        meta.preset,
+        meta.viscosity,
+        meta.dims,
+        13u32,
+        meta.domain_min,
+        meta.domain_max,
+        meta.dx,
+        meta.rest_density,
+        meta.overlap_min,
+        meta.overlap_size,
+        s.particles,
+        0u32,
+        s.dt(),
+        1.0f32 / s.config.fps,
+        rho,
+    )
+    let cap: u32 = s.full_capacity.saturating_add(1u32)
+    cg.write_ubo(frame_u, cp, cap, 0u32)?
+    let geom_changed: bool = cg.last_overlap_min != meta.overlap_min
+        || cg.last_overlap_size != meta.overlap_size
+        || std.f32.abs(cg.last_ldx - meta.dx) > 0.000001f32
+    cg.last_overlap_min = meta.overlap_min
+    cg.last_overlap_size = meta.overlap_size
+    cg.last_ldx = meta.dx
+    cg.last_rho_l = meta.rest_density
+    cg.ensure_overlap_buffers(total, meta.domain_min, meta.domain_max, geom_changed)?
+    let p: u8 = s.particle_side
+    let splat = Vec.with_capacity<DualBind>(12u64)
+    splat.push(cp_db(0u32, 1u8, cp_slot_ubo))
+    splat.push(cp_db(1u32, 0u8, SLOT_MATERIALS))
+    splat.push(cp_db(2u32, 0u8, slot_motion(p)))
+    splat.push(cp_db(3u32, 1u8, cp_slot_pore_0))
+    splat.push(cp_db(8u32, 0u8, slot_place(p)))
+    splat.push(cp_db(9u32, 0u8, slot_strain_b(p)))
+    splat.push(cp_db(10u32, 0u8, SLOT_FULL_PAGES))
+    splat.push(cp_db(11u32, 0u8, SLOT_CELLS))
+    splat.push(cp_db(16u32, 1u8, cp_slot_snow_cell))
+    splat.push(cp_db(21u32, 2u8, DYN_BUF_OBS_VEL))
+    splat.push(cp_db(22u32, 2u8, DYN_BUF_POROSITY))
+    splat.push(cp_db(24u32, 2u8, DYN_BUF_INFIL_CAP))
+    let sdf = Vec.with_capacity<DualBind>(3u64)
+    sdf.push(cp_db(0u32, 1u8, cp_slot_ubo))
+    sdf.push(cp_db(16u32, 1u8, cp_slot_snow_cell))
+    sdf.push(cp_db(20u32, 2u8, DYN_BUF_OBS_SDF))
+    let enc0 = graphics.gpu.Gpu.begin_encoder() catch {
+        cause => fail err_from_gpu_detail(cause, "snow-to-liquid encoder")
+    }
+    let trash = GpuBindTrash.new()
+    defer GpuBindTrash.destroy(move trash)
+    let groups: u32 = div_ceil_u32(total, 64u32)
+    let enc1 = cp_dispatch_dual3(
+        move enc0,
+        cg.snow_to_liquid_splat,
+        s.buffers,
+        cg.pool,
+        dyn_pool,
+        splat.view_of(),
+        groups,
+        mut trash,
+    )?
+    let enc2 = cp_dispatch_dual3(
+        move enc1,
+        cg.snow_to_liquid_sdf,
+        s.buffers,
+        cg.pool,
+        dyn_pool,
+        sdf.view_of(),
+        groups,
+        mut trash,
+    )?
+    cp_submit(move enc2, "snow-to-liquid")?
+}
+// ---------------------------------------------------------------------------
+// SnowSolver coupling state & diagnostics
+// ---------------------------------------------------------------------------
+
+priv fn cp_load_f32(bs: [u8], at: u64) -> f32 {
+    return std.f32.from_bits(std.bytes.load_u32_le(bs, at))
+}
+
+priv fn cp_setup_wet_stains(mut s: SnowSolver) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    let cap: u32 = std.num.max(s.particle_capacity, 1u32)
+    let bytes: u64 = cap.to_u64().saturating_mul(16u64)
+    let w0 = gpu_create_storage("snow wet stain", bytes, gpu_usage_empty())?
+    s.buffers.set(slot_wet_stain(0u8), move w0)
+    let w1 = gpu_create_storage("snow wet stain", bytes, gpu_usage_empty())?
+    s.buffers.set(slot_wet_stain(1u8), move w1)
+    let p: u8 = s.particle_side
+    if s.particles > 0u32 {
+        let count: u64 = s.particles.to_u64()
+        let raw: Vec<u8> = cp_read_pool_bytes(s.buffers, slot_strain_b(p), 0u64, count.saturating_mul(16u64))?
+        let view = raw.view_of()
+        let words = Vec.with_capacity<u32>(count.saturating_mul(4u64))
+        let i: u64 = 0u64
+        while i < count {
+            let attr: u32 = std.bytes.load_u32_le(view, i.saturating_mul(16u64).saturating_add(12u64))
+            let mat_idx: u64 = (attr & 255u32).to_u64()
+            let wet: f32 = if mat_idx < s.config.materials.len() {
+                s.config.materials[mat_idx].wetness
+            } else {
+                0.0f32
+            }
+            let init: [u32; 4] = pack_wet_stain_init(wet)
+            words.push(init[0])
+            words.push(init[1])
+            words.push(init[2])
+            words.push(init[3])
+            i += 1u64
+        }
+        s.buffers.write_words(slot_wet_stain(p), 0u64, words.view_of())?
+    }
+}
+
+pub fn SnowSolver.is_coupled(s: SnowSolver) -> bool {
+    return !s.coupling.is_empty_linear()
+}
+
+pub fn SnowSolver.enable_coupling(mut s: SnowSolver) -> () needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !s.coupling.is_empty_linear() {
+        return
+    }
+    s.page_in_all()?
+    let gpu = CouplingGpu.new()?
+    cp_setup_wet_stains(mut s) catch {
+        e => {
+            CouplingGpu.destroy(move gpu)
+            fail e
+        }
+    }
+    s.coupling.push_linear(move gpu)
+}
+
+pub fn SnowSolver.read_wet_stain(s: SnowSolver) -> Vec<[f32; 5]> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.coupling.is_empty_linear() || s.particles == 0u32 {
+        return Vec.new<[f32; 5]>()
+    }
+    let count: u64 = s.particles.to_u64()
+    let raw: Vec<u8> = cp_read_pool_bytes(
+        s.buffers,
+        slot_wet_stain(s.particle_side),
+        0u64,
+        count.saturating_mul(16u64),
+    )?
+    let view = raw.view_of()
+    let out = Vec.with_capacity<[f32; 5]>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = i.saturating_mul(16u64)
+        let w0: u32 = std.bytes.load_u32_le(view, off)
+        let w1: u32 = std.bytes.load_u32_le(view, off + 4u64)
+        let w2: u32 = std.bytes.load_u32_le(view, off + 8u64)
+        let w3: u32 = std.bytes.load_u32_le(view, off + 12u64)
+        let a: [f32; 2] = cp_unpack_2x16(w0)
+        let b: [f32; 2] = cp_unpack_2x16(w1)
+        let c: [f32; 2] = cp_unpack_2x16(w2)
+        let d: [f32; 2] = cp_unpack_2x16(w3)
+        out.push([a[0], b[0], c[0], c[1], d[0]])
+        i += 1u64
+    }
+    return out
+}
+
+pub fn SnowSolver.read_thermal_state(s: SnowSolver) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.coupling.is_empty_linear() || s.particles == 0u32 {
+        return Vec.new<[f32; 4]>()
+    }
+    let count: u64 = s.particles.to_u64()
+    let raw: Vec<u8> = cp_read_pool_bytes(
+        s.buffers,
+        slot_wet_stain(s.particle_side),
+        0u64,
+        count.saturating_mul(16u64),
+    )?
+    let view = raw.view_of()
+    let out = Vec.with_capacity<[f32; 4]>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = i.saturating_mul(16u64)
+        let w0: u32 = std.bytes.load_u32_le(view, off)
+        let w1: u32 = std.bytes.load_u32_le(view, off + 4u64)
+        let w3: u32 = std.bytes.load_u32_le(view, off + 12u64)
+        let a: [f32; 2] = cp_unpack_2x16(w0)
+        let b: [f32; 2] = cp_unpack_2x16(w1)
+        let d: [f32; 2] = cp_unpack_2x16(w3)
+        out.push([a[0], b[0], d[1], a[1]])
+        i += 1u64
+    }
+    return out
+}
+
+priv fn cp_read_stats_with_cg(cg: CouplingGpu) -> CouplingStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    if !cg.pool.has(cp_slot_pore_0) {
+        let st = CouplingStats.default()
+        st.overlap_bytes = cg.overlap_bytes()
+        return st
+    }
+    if !cg.pool.has(cp_slot_snow_cell) {
+        return CouplingStats.default()
+    }
+    let total: u64 = cg.last_overlap_size[0].to_u64()
+        .saturating_mul(cg.last_overlap_size[1].to_u64())
+        .saturating_mul(cg.last_overlap_size[2].to_u64())
+    if total == 0u64 || cg.last_ldx <= 0.0f32 {
+        let st = CouplingStats.default()
+        st.overlap_bytes = cg.overlap_bytes()
+        return st
+    }
+    let bytes: u64 = total.saturating_mul(16u64)
+    let pores_raw: Vec<u8> = cp_read_pool_bytes(cg.pool, cp_slot_pore_0, 0u64, bytes)?
+    let cells_raw: Vec<u8> = cp_read_pool_bytes(cg.pool, cp_slot_snow_cell, 0u64, bytes)?
+    let pores = pores_raw.view_of()
+    let cells = cells_raw.view_of()
+    let ldx64: f64 = cg.last_ldx.to_f64()
+    let v_c: f64 = ldx64 * ldx64 * ldx64
+    let rho_l: f64 = cg.last_rho_l.to_f64()
+    let stats = CouplingStats.default()
+    stats.overlap_bytes = cg.overlap_bytes()
+    let sw_sum: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < total {
+        let off: u64 = i.saturating_mul(16u64)
+        let m_p: f64 = std.f32.max(cp_load_f32(pores, off), 0.0f32).to_f64()
+        let m_g: f64 = std.f32.max(cp_load_f32(pores, off + 8u64), 0.0f32).to_f64()
+        stats.pore_liquid_mass_kg += m_p
+        stats.glaze_mass_kg += m_g
+        let phi_g: f32 = std.f64.clamp(m_g / (917.0f64 * v_c), 0.0f64, 1.0f64).to_f32()
+        if phi_g > stats.max_glaze_frac {
+            stats.max_glaze_frac = phi_g
+        }
+        if phi_g > 0.001f32 {
+            stats.glazed_cells += 1u32
+        }
+        let occ: f32 = cp_load_f32(cells, off + 4u64)
+        if occ >= 0.05f32 {
+            let m_ice: f64 = std.f32.max(cp_load_f32(cells, off), 0.0f32).to_f64()
+            let phi_i: f64 = std.f64.clamp(m_ice / (917.0f64 * v_c), 0.0f64, 0.99f64)
+            let phi_eff: f64 = std.f64.max(1.0f64 - phi_i - phi_g.to_f64(), 0.0f64)
+            let cap: f64 = rho_l * v_c * phi_eff * 0.92f64
+            if cap > 1.0e-12f64 {
+                let sw: f32 = std.f64.clamp(m_p / cap, 0.0f64, 1.0f64).to_f32()
+                if sw > stats.max_saturation {
+                    stats.max_saturation = sw
+                }
+                if sw > 0.01f32 {
+                    stats.wet_cells += 1u32
+                    sw_sum += sw.to_f64()
+                }
+            }
+        }
+        i += 1u64
+    }
+    if stats.wet_cells > 0u32 {
+        stats.mean_wet_saturation = (sw_sum / stats.wet_cells.to_f64()).to_f32()
+    }
+    return stats
+}
+
+pub fn SnowSolver.read_coupling_stats(mut s: SnowSolver) -> CouplingStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    if s.coupling.is_empty_linear() {
+        return CouplingStats.default()
+    }
+    let cg = s.coupling.pop_linear() catch {
+        std.NotFound => return CouplingStats.default()
+    }
+    let stats = cp_read_stats_with_cg(cg) catch {
+        e => {
+            s.coupling.push_linear(move cg)
+            fail e
+        }
+    }
+    s.coupling.push_linear(move cg)
+    return stats
+}
+
+// ---------------------------------------------------------------------------
+// Snow -> Liquid rasterization
+// ---------------------------------------------------------------------------
+
+pub fn SnowSolver.rasterize_to_liquid(
+    mut s: SnowSolver,
+    meta: DynamicSolidMeta,
+    dyn_bufs: [graphics.gpu.Buffer],
+    cfg: SnowLiquidCoupling,
+) -> bool needs { graphics.gpu.Gpu } fails { SnowError } {
+    cfg.validate()?
+    if !cfg.enabled || (s.particles == 0u32 && s.parked_particles == 0u64) {
+        return false
+    }
+    let total: u32 = meta.overlap_size[0]
+        .saturating_mul(meta.overlap_size[1])
+        .saturating_mul(meta.overlap_size[2])
+    if total == 0u32 {
+        return false
+    }
+    cp_validate_dyn_ext(meta, dyn_bufs)?
+    s.enable_coupling()?
+    if !s.sorted {
+        s.sort_all()?
+    }
+    let fu: FrameUniform = s.uniform(std.num.max(s.frame, 1u32), 1.0f32)
+    s.write_now_ubo(fu)?
+    s.ensure_materials_uploaded()?
+    let cg = s.coupling.pop_linear() catch {
+        std.NotFound => return false
+    }
+    cp_rasterize_ext(mut cg, s, meta, dyn_bufs, cfg, fu) catch {
+        e => {
+            s.coupling.push_linear(move cg)
+            fail e
+        }
+    }
+    s.coupling.push_linear(move cg)
+    return true
+}
+
+pub fn SnowSolver.rasterize_to_liquid_pool(
+    mut s: SnowSolver,
+    meta: DynamicSolidMeta,
+    dyn_pool: GpuBufPool,
+    cfg: SnowLiquidCoupling,
+) -> bool needs { graphics.gpu.Gpu } fails { SnowError } {
+    cfg.validate()?
+    if !cfg.enabled || (s.particles == 0u32 && s.parked_particles == 0u64) {
+        return false
+    }
+    let total: u32 = meta.overlap_size[0]
+        .saturating_mul(meta.overlap_size[1])
+        .saturating_mul(meta.overlap_size[2])
+    if total == 0u32 {
+        return false
+    }
+    cp_validate_dyn_pool(meta, dyn_pool)?
+    s.enable_coupling()?
+    if !s.sorted {
+        s.sort_all()?
+    }
+    let fu: FrameUniform = s.uniform(std.num.max(s.frame, 1u32), 1.0f32)
+    s.write_now_ubo(fu)?
+    s.ensure_materials_uploaded()?
+    let cg = s.coupling.pop_linear() catch {
+        std.NotFound => return false
+    }
+    cp_rasterize_pool(mut cg, s, meta, dyn_pool, cfg, fu) catch {
+        e => {
+            s.coupling.push_linear(move cg)
+            fail e
+        }
+    }
+    s.coupling.push_linear(move cg)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Liquid -> Snow coupled stepping
+// ---------------------------------------------------------------------------
+
+priv fn cp_note_liquid(mut s: SnowSolver, particle_count: u32) -> bool {
+    if s.coupling.is_empty_linear() {
+        return particle_count == 0u32
+    }
+    let cg = s.coupling.pop_linear() catch {
+        std.NotFound => return particle_count == 0u32
+    }
+    let skip: bool = false
+    if particle_count > 0u32 {
+        cg.ever_had_liquid = true
+        skip = false
+    } else {
+        skip = !cg.ever_had_liquid
+    }
+    s.coupling.push_linear(move cg)
+    return skip
+}
+
+priv fn cp_step_overlaps(mut cg: CouplingGpu, meta: LiquidCouplingMeta) -> cp_OverlapInfo needs { graphics.gpu.Gpu } fails { SnowError } {
+    let last: [u32; 3] = cg.last_overlap_size
+    if last[0] == 0u32 && last[1] == 0u32 && last[2] == 0u32 {
+        cg.ensure_overlap_buffers(1u32, meta.domain_min, meta.domain_max, false)?
+        return cp_OverlapInfo {
+            ov_min: [0u32, 0u32, 0u32],
+            ov_size: [0u32, 0u32, 0u32],
+            total: 0u32,
+            has_pore: false,
+        }
+    }
+    let total: u32 = last[0].saturating_mul(last[1]).saturating_mul(last[2])
+    let want: u32 = if total == 0u32 { 1u32 } else { total }
+    cg.ensure_overlap_buffers(want, meta.domain_min, meta.domain_max, false)?
+    return cp_OverlapInfo {
+        ov_min: cg.last_overlap_min,
+        ov_size: cg.last_overlap_size,
+        total: total,
+        has_pore: total > 0u32,
+    }
+}
+
+priv fn cp_couple_flags(meta: LiquidCouplingMeta, has_pore: bool, has_infil: bool) -> u32 {
+    let flags: u32 = 0u32
+    if meta.particle_count > 0u32 {
+        flags = flags | 1u32
+    }
+    if meta.has_impact_accum {
+        flags = flags | 2u32
+    }
+    if has_pore {
+        flags = flags | 4u32
+    }
+    if has_infil {
+        flags = flags | 8u32
+    }
+    return flags
+}
+
+pub fn SnowSolver.step_frame_coupled(
+    mut s: SnowSolver,
+    meta: LiquidCouplingMeta,
+    liq_bufs: [graphics.gpu.Buffer],
+    cfg: SnowLiquidCoupling,
+) -> SnowStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    cfg.validate()?
+    if !cfg.enabled {
+        return s.step_frame()?
+    }
+    let ov = overlap_bounds(s.config.min, s.config.max, meta.domain_min, meta.domain_max)
+    if ov is .None {
+        return s.step_frame()?
+    }
+    s.enable_coupling()?
+    if cp_note_liquid(mut s, meta.particle_count) {
+        return s.step_frame()?
+    }
+    let cg = s.coupling.pop_linear() catch {
+        std.NotFound => return s.step_frame()?
+    }
+    let pre_ov: [u32; 3] = cg.last_overlap_size
+    let pre_has_pore: bool = pre_ov[0] > 0u32 && pre_ov[1] > 0u32 && pre_ov[2] > 0u32
+    cp_validate_liq_ext_ov(meta, liq_bufs, pre_has_pore, pre_ov) catch {
+        e => {
+            s.coupling.push_linear(move cg)
+            fail e
+        }
+    }
+    let info = cp_step_overlaps(mut cg, meta) catch {
+        e => {
+            s.coupling.push_linear(move cg)
+            fail e
+        }
+    }
+    let has_infil: bool = info.has_pore && meta.has_infil_mass && meta.has_infil_heat
+    let flags: u32 = cp_couple_flags(meta, info.has_pore, has_infil)
+    let snow_ref: f32 = cp_snow_ref_rho(s.config)
+    let step_dt: f32 = s.dt()
+    let frame_dt: f32 = 1.0f32 / s.config.fps
+    let cp: [u32; 44] = cp_build_params(
+        cfg,
+        meta.preset,
+        meta.viscosity,
+        meta.dims,
+        flags,
+        meta.domain_min,
+        meta.domain_max,
+        meta.dx,
+        meta.rest_density,
+        info.ov_min,
+        info.ov_size,
+        s.particles,
+        meta.particle_count,
+        step_dt,
+        frame_dt,
+        snow_ref,
+    )
+    let cap_full: u32 = s.full_capacity.saturating_add(1u32)
+    let cap_liq: u32 = cp_cap_liq_bufs(liq_bufs) catch {
+        e => {
+            s.coupling.push_linear(move cg)
+            fail e
+        }
+    }
+    cg.last_ldx = meta.dx
+    cg.last_rho_l = meta.rest_density
+    cg.write_ubo(s.last_now_frame, cp, cap_full, cap_liq) catch {
+        e => {
+            s.coupling.push_linear(move cg)
+            fail e
+        }
+    }
+    if info.has_pore {
+        let enc0 = graphics.gpu.Gpu.begin_encoder() catch {
+            cause => {
+                s.coupling.push_linear(move cg)
+                fail err_from_gpu_detail(cause, "snow porous darcy-stefan encoder")
+            }
+        }
+        let trash = GpuBindTrash.new()
+        defer GpuBindTrash.destroy(move trash)
+        let enc1 = cp_encode_pore_cycle_ext(mut cg, move enc0, liq_bufs, meta, info.total, has_infil, mut trash) catch {
+            e => {
+                s.coupling.push_linear(move cg)
+                fail e
+            }
+        }
+        cp_submit(move enc1, "snow porous darcy-stefan") catch {
+            e => {
+                s.coupling.push_linear(move cg)
+                fail e
+            }
+        }
+    }
+    s.coupling.push_linear(move cg)
+    s.sort_all_with_liquid_ext(meta, liq_bufs, cfg)?
+    cp[15u64] = s.particles
+    cp[30u64] = std.f32.to_bits(step_dt)
+    let cg2 = s.coupling.pop_linear() catch {
+        std.NotFound => return s.step_frame_internal_ext(meta, liq_bufs, cfg)?
+    }
+    let cap_full2: u32 = s.full_capacity.saturating_add(1u32)
+    let cap_liq2: u32 = cp_cap_liq_bufs(liq_bufs) catch {
+        e => {
+            s.coupling.push_linear(move cg2)
+            fail e
+        }
+    }
+    if info.has_pore && meta.particle_count > 0u32 && cfg.wet_rate > 0.0f32 {
+        cg2.ensure_dead_slots(meta.particle_count) catch {
+            e => {
+                s.coupling.push_linear(move cg2)
+                fail e
+            }
+        }
+    }
+    cg2.write_ubo(s.last_now_frame, cp, cap_full2, cap_liq2) catch {
+        e => {
+            s.coupling.push_linear(move cg2)
+            fail e
+        }
+    }
+    s.coupling.push_linear(move cg2)
+    return s.step_frame_internal_ext(meta, liq_bufs, cfg)?
+}
+
+pub fn SnowSolver.step_frame_coupled_pool(
+    mut s: SnowSolver,
+    meta: LiquidCouplingMeta,
+    liq_pool: GpuBufPool,
+    cfg: SnowLiquidCoupling,
+) -> SnowStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    cfg.validate()?
+    if !cfg.enabled {
+        return s.step_frame()?
+    }
+    let ov = overlap_bounds(s.config.min, s.config.max, meta.domain_min, meta.domain_max)
+    if ov is .None {
+        return s.step_frame()?
+    }
+    s.enable_coupling()?
+    if cp_note_liquid(mut s, meta.particle_count) {
+        return s.step_frame()?
+    }
+    let cg = s.coupling.pop_linear() catch {
+        std.NotFound => return s.step_frame()?
+    }
+    let pre_ov: [u32; 3] = cg.last_overlap_size
+    let pre_has_pore: bool = pre_ov[0] > 0u32 && pre_ov[1] > 0u32 && pre_ov[2] > 0u32
+    cp_validate_liq_pool_ov(meta, liq_pool, pre_has_pore, pre_ov) catch {
+        e => {
+            s.coupling.push_linear(move cg)
+            fail e
+        }
+    }
+    let info = cp_step_overlaps(mut cg, meta) catch {
+        e => {
+            s.coupling.push_linear(move cg)
+            fail e
+        }
+    }
+    let has_infil: bool = info.has_pore && meta.has_infil_mass && meta.has_infil_heat
+    let flags: u32 = cp_couple_flags(meta, info.has_pore, has_infil)
+    let snow_ref: f32 = cp_snow_ref_rho(s.config)
+    let step_dt: f32 = s.dt()
+    let frame_dt: f32 = 1.0f32 / s.config.fps
+    let cp: [u32; 44] = cp_build_params(
+        cfg,
+        meta.preset,
+        meta.viscosity,
+        meta.dims,
+        flags,
+        meta.domain_min,
+        meta.domain_max,
+        meta.dx,
+        meta.rest_density,
+        info.ov_min,
+        info.ov_size,
+        s.particles,
+        meta.particle_count,
+        step_dt,
+        frame_dt,
+        snow_ref,
+    )
+    let cap_full: u32 = s.full_capacity.saturating_add(1u32)
+    let cap_liq: u32 = cp_cap_liq_pool(liq_pool) catch {
+        e => {
+            s.coupling.push_linear(move cg)
+            fail e
+        }
+    }
+    cg.last_ldx = meta.dx
+    cg.last_rho_l = meta.rest_density
+    cg.write_ubo(s.last_now_frame, cp, cap_full, cap_liq) catch {
+        e => {
+            s.coupling.push_linear(move cg)
+            fail e
+        }
+    }
+    if info.has_pore {
+        let enc0 = graphics.gpu.Gpu.begin_encoder() catch {
+            cause => {
+                s.coupling.push_linear(move cg)
+                fail err_from_gpu_detail(cause, "snow porous darcy-stefan encoder")
+            }
+        }
+        let trash = GpuBindTrash.new()
+        defer GpuBindTrash.destroy(move trash)
+        let enc1 = cp_encode_pore_cycle_pool(mut cg, move enc0, liq_pool, meta, info.total, has_infil, mut trash) catch {
+            e => {
+                s.coupling.push_linear(move cg)
+                fail e
+            }
+        }
+        cp_submit(move enc1, "snow porous darcy-stefan") catch {
+            e => {
+                s.coupling.push_linear(move cg)
+                fail e
+            }
+        }
+    }
+    s.coupling.push_linear(move cg)
+    s.sort_all_with_liquid_pool(meta, liq_pool, cfg)?
+    cp[15u64] = s.particles
+    cp[30u64] = std.f32.to_bits(step_dt)
+    let cg2 = s.coupling.pop_linear() catch {
+        std.NotFound => return s.step_frame_internal_pool(meta, liq_pool, cfg)?
+    }
+    let cap_full2: u32 = s.full_capacity.saturating_add(1u32)
+    let cap_liq2: u32 = cp_cap_liq_pool(liq_pool) catch {
+        e => {
+            s.coupling.push_linear(move cg2)
+            fail e
+        }
+    }
+    if info.has_pore && meta.particle_count > 0u32 && cfg.wet_rate > 0.0f32 {
+        cg2.ensure_dead_slots(meta.particle_count) catch {
+            e => {
+                s.coupling.push_linear(move cg2)
+                fail e
+            }
+        }
+    }
+    cg2.write_ubo(s.last_now_frame, cp, cap_full2, cap_liq2) catch {
+        e => {
+            s.coupling.push_linear(move cg2)
+            fail e
+        }
+    }
+    s.coupling.push_linear(move cg2)
+    return s.step_frame_internal_pool(meta, liq_pool, cfg)?
+}
+
+// ---------------------------------------------------------------------------
+// Lockstep two-way GPU coordinator (two-phase FluidSession wiring)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CoupledStepper {
+    pub active: bool = false
+}
+
+pub fn CoupledStepper.default() -> CoupledStepper {
+    return CoupledStepper { active: false }
+}
+
+pub fn CoupledStepper.prepare_overlap(
+    liq_min: [f32; 3],
+    liq_max: [f32; 3],
+    snow_min: [f32; 3],
+    snow_max: [f32; 3],
+    cfg: SnowLiquidCoupling,
+) -> Option<([f32; 3], [f32; 3], f32)> {
+    if !cfg.enabled {
+        return .None
+    }
+    let ov = overlap_bounds(liq_min, liq_max, snow_min, snow_max)
+    if ov is .Some(bounds) {
+        let (mn, mx) = bounds
+        return .Some((mn, mx, cfg.porosity_drag))
+    }
+    return .None
+}
+
+/// Phase 1: rasterize snow fields into external liquid solid-overlap buffers
+/// before the liquid solver steps. Returns true when coupling is active.
+pub fn CoupledStepper.begin_frame(
+    mut snow: SnowSolver,
+    meta: DynamicSolidMeta,
+    dyn_bufs: [graphics.gpu.Buffer],
+    cfg: SnowLiquidCoupling,
+) -> bool needs { graphics.gpu.Gpu } fails { SnowError } {
+    let ov = CoupledStepper.prepare_overlap(meta.domain_min, meta.domain_max, snow.config.min, snow.config.max, cfg)
+    if ov is .None {
+        return false
+    }
+    return snow.rasterize_to_liquid(meta, dyn_bufs, cfg)?
+}
+
+pub fn CoupledStepper.begin_frame_pool(
+    mut snow: SnowSolver,
+    meta: DynamicSolidMeta,
+    dyn_pool: GpuBufPool,
+    cfg: SnowLiquidCoupling,
+) -> bool needs { graphics.gpu.Gpu } fails { SnowError } {
+    let ov = CoupledStepper.prepare_overlap(meta.domain_min, meta.domain_max, snow.config.min, snow.config.max, cfg)
+    if ov is .None {
+        return false
+    }
+    return snow.rasterize_to_liquid_pool(meta, dyn_pool, cfg)?
+}
+
+/// Phase 2: step snow with liquid-to-snow ingestion/percolation/Stefan melting
+/// after the liquid solver has stepped.
+pub fn CoupledStepper.finish_frame(
+    mut snow: SnowSolver,
+    meta: LiquidCouplingMeta,
+    liq_bufs: [graphics.gpu.Buffer],
+    cfg: SnowLiquidCoupling,
+) -> SnowStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    return snow.step_frame_coupled(meta, liq_bufs, cfg)?
+}
+
+pub fn CoupledStepper.finish_frame_pool(
+    mut snow: SnowSolver,
+    meta: LiquidCouplingMeta,
+    liq_pool: GpuBufPool,
+    cfg: SnowLiquidCoupling,
+) -> SnowStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    return snow.step_frame_coupled_pool(meta, liq_pool, cfg)?
+}
+
+/// Phase 2 on a SnowSession: step snow coupled and advance its air stage.
+pub fn CoupledStepper.finish_session_frame(
+    mut session: SnowSession,
+    meta: LiquidCouplingMeta,
+    liq_bufs: [graphics.gpu.Buffer],
+    cfg: SnowLiquidCoupling,
+) -> SnowStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    return session.step_coupled(meta, liq_bufs, cfg)?
+}
+
+/// Pool-backed phase 2 on a SnowSession: step snow coupled and advance air.
+pub fn CoupledStepper.finish_session_frame_pool(
+    mut session: SnowSession,
+    meta: LiquidCouplingMeta,
+    liq_pool: GpuBufPool,
+    cfg: SnowLiquidCoupling,
+) -> SnowStats needs { graphics.gpu.Gpu } fails { SnowError } {
+    return session.step_coupled_pool(meta, liq_pool, cfg)?
+}

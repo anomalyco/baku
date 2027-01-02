@@ -1,0 +1,1050 @@
+/// Reads Blender 5.3 compositor node trees (`compositor_effects`,
+/// `compositing_node_group`, and legacy `nodetree`) from `ba_blend::Blend`,
+/// including nested `CompositorNodeGroup` subtrees and both 5.3 socket-based
+/// and legacy DNA `storage` parameters.
+namespace ba_core.compositor
+
+priv const CL_R_DOCOMP: i64 = 64i64
+priv const CL_NODE_DO_OUTPUT: i64 = 64i64
+priv const CL_NODE_MUTED: i64 = 512i64
+priv const CL_NODE_LINK_MUTED: i64 = 16i64
+priv const CL_EFFECT_ENABLE_FOR_RENDER: i64 = 1i64
+
+/// Fast zero-allocation check: does `scene` have an active compositor tree?
+pub fn scene_has_active_compositor(scene: ba_blend.Value) -> bool {
+    if (scene.int("r.scemode") & CL_R_DOCOMP) == 0i64 {
+        return false
+    }
+    let effects = scene.list("compositor_effects")
+    let ei: u64 = 0u64
+    while ei < effects.len() {
+        let eff = effects[ei]
+        if (eff.int("flags") & CL_EFFECT_ENABLE_FOR_RENDER) != 0i64 && eff.ptr("node_group") != 0u64 {
+            return true
+        }
+        ei += 1u64
+    }
+    if scene.ptr("compositing_node_group") != 0u64 {
+        return true
+    }
+    if scene.ptr("nodetree") != 0u64 {
+        if scene.field("use_nodes") is .None {
+            return true
+        }
+        return scene.int("use_nodes") != 0i64
+    }
+    false
+}
+
+/// Extract the active scene compositor graph, or `None` if compositing is
+/// disabled or no compositor tree is bound.
+pub fn extract_scene_compositor(
+    file: ba_blend.Blend,
+    scene: ba_blend.Value,
+    blend_path: Option<str>,
+) -> Option<CompositorGraph> {
+    if !scene_has_active_compositor(scene) {
+        return .None
+    }
+    let root_values: Vec<u64> = Vec.new<u64>()
+    let seen_roots: Set<u64> = Set.new<u64>()
+    let effects = scene.list("compositor_effects")
+    let ei: u64 = 0u64
+    while ei < effects.len() {
+        let eff = effects[ei]
+        if (eff.int("flags") & CL_EFFECT_ENABLE_FOR_RENDER) == 0i64 {
+            ei += 1u64
+            continue
+        }
+        if eff.follow("node_group") is .Some(tree) {
+            if tree.ty_eq("bNodeTree") && seen_roots.insert(tree.old) {
+                root_values.push(tree.old)
+            }
+        }
+        ei += 1u64
+    }
+    if root_values.len() == 0u64 {
+        if scene.follow("compositing_node_group") is .Some(tree) {
+            if tree.ty_eq("bNodeTree") {
+                root_values.push(tree.old)
+            }
+        }
+    }
+    if root_values.len() == 0u64 {
+        let use_nodes_ok = if scene.field("use_nodes") is .None {
+            true
+        } else {
+            scene.int("use_nodes") != 0i64
+        }
+        if use_nodes_ok {
+            if scene.follow("nodetree") is .Some(tree) {
+                if tree.ty_eq("bNodeTree") {
+                    root_values.push(tree.old)
+                }
+            }
+        }
+    }
+    if root_values.len() == 0u64 {
+        return .None
+    }
+
+    let loader = Loader {
+        file: file,
+        trees: Vec.new<NodeTreeIr>(),
+        by_addr: Map.new<u64, u64>(),
+        active: Set.new<u64>(),
+    }
+    let roots: Vec<u64> = Vec.with_capacity<u64>(root_values.len())
+    let ri: u64 = 0u64
+    while ri < root_values.len() {
+        let rv_old = root_values[ri]
+        if scene.get(rv_old) is .Some(rv) {
+            if loader.load_tree(rv) is .Some(idx) {
+                roots.push(idx)
+            }
+        }
+        ri += 1u64
+    }
+    if roots.len() == 0u64 {
+        return .None
+    }
+    let camera = match cl_read_scene_camera(scene) {
+        .Some(c) => c,
+        .None => CameraParams.default(),
+    }
+    let frs_sec = scene.int("r.frs_sec")
+    let frs_sec_max = if frs_sec < 1i64 { 1i64 } else { frs_sec }
+    let fps_num = frs_sec_max.to_f32()
+    let fps_base = scene.float("r.frs_sec_base")
+    let fps = if fps_base > 0.0f32 {
+        fps_num / fps_base
+    } else {
+        fps_num
+    }
+    let blend_dir: Option<str> = .None
+    let blend_name: str = "untitled"
+    if blend_path is .Some(p) {
+        if p.len() > 0u64 {
+            blend_dir = ba_core.path_parent(p)
+            let stem_opt = ba_core.path_file_stem(p)
+            if stem_opt is .Some(stem) {
+                blend_name = stem
+            } else {
+                blend_name = "untitled"
+            }
+        }
+    }
+    .Some(CompositorGraph {
+        roots: roots,
+        trees: loader.trees,
+        camera: camera,
+        blend_dir: blend_dir,
+        blend_name: blend_name,
+        fps: fps,
+    })
+}
+
+priv struct Loader {
+    file: ba_blend.Blend
+    trees: Vec<NodeTreeIr>
+    by_addr: Map<u64, u64>
+    active: Set<u64>
+}
+
+priv fn Loader.load_tree(mut l: Loader, tree: ba_blend.Value) -> Option<u64> {
+    let addr = tree.old
+    if l.by_addr.lookup(addr) is .Some(idx) {
+        return .Some(idx)
+    }
+    if !l.active.insert(addr) {
+        // Cycle in nested node groups; break cleanly.
+        return .None
+    }
+    let slot = l.trees.len()
+    l.trees.push(NodeTreeIr {
+        name: tree.id_name(),
+        nodes: Vec.new<CompNode>(),
+    })
+    l.by_addr.insert(addr, slot)
+
+    let nodes: Vec<CompNode> = Vec.new<CompNode>()
+    let out_map: Map<u64, (u64, u64)> = Map.new<u64, (u64, u64)>()
+    let in_map: Map<u64, (u64, u64)> = Map.new<u64, (u64, u64)>()
+
+    let nvals = tree.list("nodes")
+    let nvi: u64 = 0u64
+    while nvi < nvals.len() {
+        let nv = nvals[nvi]
+        let ni = nodes.len()
+        let idname = nv.string("idname")
+        let name = nv.string("name")
+        let flag = nv.int("flag")
+        let custom1 = nv.int("custom1").to_i32()
+        let custom2 = nv.int("custom2").to_i32()
+        let custom3 = nv.float("custom3")
+        let custom4 = nv.float("custom4")
+
+        let inputs: Vec<InputSocket> = Vec.new<InputSocket>()
+        let raw_inputs: Vec<ba_blend.Value> = Vec.new<ba_blend.Value>()
+        let ivals = nv.list("inputs")
+        let svi: u64 = 0u64
+        while svi < ivals.len() {
+            let sv = ivals[svi]
+            let si = inputs.len()
+            let s_id = sv.string("identifier")
+            let s_name = sv.string("name")
+            let s_idname = sv.string("idname")
+            let kind = SocketKind.from_idname(s_idname, sv.int("type").to_i32())
+            let default = cl_read_socket_default(sv, kind)
+            in_map.insert(sv.old, (ni, si))
+            inputs.push(InputSocket {
+                identifier: s_id,
+                name: s_name,
+                kind: kind,
+                default: default,
+                link: .None,
+            })
+            raw_inputs.push(sv)
+            svi += 1u64
+        }
+
+        let outputs: Vec<OutputSocket> = Vec.new<OutputSocket>()
+        let ovals = nv.list("outputs")
+        let svo: u64 = 0u64
+        while svo < ovals.len() {
+            let sv = ovals[svo]
+            let si = outputs.len()
+            let s_id = sv.string("identifier")
+            let s_name = sv.string("name")
+            let s_idname = sv.string("idname")
+            let kind = SocketKind.from_idname(s_idname, sv.int("type").to_i32())
+            let default = cl_read_socket_default(sv, kind)
+            out_map.insert(sv.old, (ni, si))
+            outputs.push(OutputSocket {
+                identifier: s_id,
+                name: s_name,
+                kind: kind,
+                default: default,
+            })
+            svo += 1u64
+        }
+
+        let data = l.read_node_data(tree, nv, idname, custom1, custom2, raw_inputs)
+        nodes.push(CompNode {
+            name: name,
+            idname: idname,
+            muted: (flag & CL_NODE_MUTED) != 0i64,
+            is_active_output: (flag & CL_NODE_DO_OUTPUT) != 0i64,
+            custom1: custom1,
+            custom2: custom2,
+            custom3: custom3,
+            custom4: custom4,
+            inputs: inputs,
+            outputs: outputs,
+            data: data,
+        })
+        nvi += 1u64
+    }
+
+    let lvals = tree.list("links")
+    let lvi: u64 = 0u64
+    while lvi < lvals.len() {
+        let lv = lvals[lvi]
+        if (lv.int("flag") & CL_NODE_LINK_MUTED) != 0i64 {
+            lvi += 1u64
+            continue
+        }
+        let from_sock = lv.ptr("fromsock")
+        let to_sock = lv.ptr("tosock")
+        let from_opt = out_map.lookup(from_sock)
+        let to_opt = in_map.lookup(to_sock)
+        if from_opt is .Some(fp) && to_opt is .Some(tp) {
+            let fn_idx = fp.0
+            let fo_idx = fp.1
+            let tn_idx = tp.0
+            let ti_idx = tp.1
+            nodes[tn_idx].inputs[ti_idx].link = .Some(LinkSource {
+                node: fn_idx,
+                output: fo_idx,
+            })
+        }
+        lvi += 1u64
+    }
+
+    l.trees[slot].nodes = nodes
+    l.active.remove(addr)
+    .Some(slot)
+}
+
+priv fn Loader.read_node_data(
+    mut l: Loader,
+    tree: ba_blend.Value,
+    nv: ba_blend.Value,
+    idname: str,
+    custom1: i32,
+    custom2: i32,
+    raw_inputs: [ba_blend.Value],
+) -> NodeData {
+    let storage = nv.follow("storage")
+    if idname == "CompositorNodeGroup" {
+        let id_ptr = nv.ptr("id")
+        if id_ptr != 0u64 {
+            let sub_opt: Option<ba_blend.Value> = nv.follow("id")
+            if sub_opt is .None {
+                sub_opt = tree.get(id_ptr)
+            }
+            if sub_opt is .Some(sub) {
+                if sub.ty_eq("bNodeTree") {
+                    if l.load_tree(sub) is .Some(tree_index) {
+                        return NodeData.Group { tree_index: tree_index }
+                    }
+                }
+            }
+        }
+        return NodeData.None
+    }
+    if idname == "CompositorNodeRLayers" {
+        let layer_name = cl_read_rlayers_name(nv, custom1)
+        return NodeData.RenderLayers { layer_name: layer_name }
+    }
+    if idname == "CompositorNodeImage" {
+        if nv.follow("id") is .Some(img) {
+            if img.ty_eq("Image") {
+                return NodeData.Image(cl_read_image_spec(l.file, img))
+            }
+        }
+        return NodeData.None
+    }
+    if idname == "CompositorNodeOutputFile" {
+        if storage is .Some(st) {
+            return NodeData.FileOutput(cl_read_file_output(st, raw_inputs))
+        }
+        return NodeData.None
+    }
+    if idname == "ShaderNodeMix" {
+        if storage is .Some(st) {
+            if st.ty_eq("NodeShaderMix") {
+                return NodeData.ShaderMix {
+                    data_type: st.int("data_type").to_i32(),
+                    non_uniform: st.int("factor_mode") != 0i64,
+                    clamp_factor: st.int("clamp_factor") != 0i64,
+                    clamp_result: st.int("clamp_result") != 0i64,
+                    blend_mode: BlendMode.from_i32(st.int("blend_type").to_i32()),
+                }
+            }
+        }
+        return NodeData.ShaderMix {
+            data_type: 2i32,
+            non_uniform: false,
+            clamp_factor: true,
+            clamp_result: false,
+            blend_mode: BlendMode.from_i32(custom1),
+        }
+    }
+    if idname == "CompositorNodeMixRGB" {
+        return NodeData.LegacyMixRgb {
+            blend_mode: BlendMode.from_i32(custom1),
+            use_alpha: (custom2 & 1i32) != 0i32,
+            clamp_result: (custom2 & 2i32) != 0i32,
+        }
+    }
+    if idname == "CompositorNodeAlphaOver" {
+        if storage is .Some(st) {
+            if st.ty_eq("NodeTwoFloats") {
+                return NodeData.LegacyAlphaOver {
+                    use_premultiply: custom1 != 0i32,
+                    premul: st.float("x"),
+                }
+            }
+        }
+        return NodeData.None
+    }
+    if idname == "CompositorNodeColorBalance" {
+        if storage is .Some(st) {
+            if st.ty_eq("NodeColorBalance") {
+                return NodeData.LegacyColorBalance {
+                    method: custom1,
+                    lift: st.floats3("lift"),
+                    gamma: st.floats3("gamma"),
+                    gain: st.floats3("gain"),
+                    offset: st.floats3("offset"),
+                    power: st.floats3("power"),
+                    slope: st.floats3("slope"),
+                    in_temp: st.float("input_temperature"),
+                    in_tint: st.float("input_tint"),
+                    out_temp: st.float("output_temperature"),
+                    out_tint: st.float("output_tint"),
+                }
+            }
+        }
+        return NodeData.None
+    }
+    if idname == "CompositorNodeCurveRGB"
+        || idname == "ShaderNodeRGBCurve"
+        || idname == "ShaderNodeFloatCurve"
+        || idname == "ShaderNodeVectorCurve" {
+        if storage is .Some(st) {
+            if st.ty_eq("CurveMapping") {
+                return NodeData.Curves(Box.new(cl_read_curve_mapping(st)))
+            }
+        }
+        return NodeData.Curves(Box.new(BakedCurveMapping.default()))
+    }
+    if idname == "ShaderNodeValToRGB" || idname == "CompositorNodeValToRGB" {
+        if storage is .Some(st) {
+            if st.ty_eq("ColorBand") {
+                return NodeData.ColorRamp(cl_read_color_band(st))
+            }
+        }
+        return NodeData.ColorRamp(ColorRampData.default())
+    }
+    if idname == "CompositorNodeSeparateColor" || idname == "CompositorNodeCombineColor" {
+        if storage is .Some(st) {
+            return NodeData.CombSepColor {
+                mode: st.int("mode").to_u8(),
+                ycc_mode: st.int("ycc_mode").to_u8(),
+            }
+        }
+        return NodeData.CombSepColor {
+            mode: custom1.to_u8(),
+            ycc_mode: custom2.to_u8(),
+        }
+    }
+    if idname == "CompositorNodeConvertColorSpace" {
+        if storage is .Some(st) {
+            let from = cl_non_empty_or(st.string("from_color_space"), st.string("from_interop_id"))
+            let to = cl_non_empty_or(st.string("to_color_space"), st.string("to_interop_id"))
+            return NodeData.ConvertColorSpace { from: from, to: to }
+        }
+        return NodeData.ConvertColorSpace { from: "", to: "" }
+    }
+    if idname == "CompositorNodeBlur" {
+        if storage is .Some(st) {
+            if st.ty_eq("NodeBlurData") {
+                return NodeData.LegacyBlur {
+                    sizex: st.int("sizex").to_f32(),
+                    sizey: st.int("sizey").to_f32(),
+                    relative: st.int("relative") != 0i64,
+                    percentx: st.float("percentx"),
+                    percenty: st.float("percenty"),
+                    filter_type: BlurType.from_i32(st.int("filtertype").to_i32()),
+                    bokeh: st.int("bokeh") != 0i64,
+                    extend_bounds: custom1 != 0i32,
+                }
+            }
+        }
+        return NodeData.None
+    }
+    if idname == "CompositorNodeGlare" {
+        if storage is .Some(st) {
+            if st.ty_eq("NodeGlare") {
+                let mix = st.float("mix")
+                let strength = if mix <= -1.0f32 {
+                    0.0f32
+                } else {
+                    let shifted = mix + 1.0f32
+                    if shifted > 0.0f32 { shifted } else { 0.0f32 }
+                }
+                let size_raw = st.int("size")
+                let size_clamped = if size_raw < 1i64 {
+                    1i64
+                } else if size_raw > 9i64 {
+                    9i64
+                } else {
+                    size_raw
+                }
+                let sz = size_clamped.to_f32()
+                let streaks_raw = st.int("streaks")
+                let streaks_max = if streaks_raw < 1i64 { 1i64 } else { streaks_raw }
+                let iter_raw = st.int("iter")
+                let iter_max = if iter_raw < 1i64 { 1i64 } else { iter_raw }
+                return NodeData.LegacyGlare(GlareParams {
+                    kind: GlareKind.from_i32(st.int("type").to_i32()),
+                    quality: st.int("quality").to_i32(),
+                    threshold: st.float("threshold"),
+                    smoothness: 0.1f32,
+                    clamp_highlights: false,
+                    max_highlights: 10.0f32,
+                    strength: strength,
+                    saturation: 1.0f32,
+                    tint: [1.0f32, 1.0f32, 1.0f32],
+                    size: std.f32.pow(2.0f32, sz - 9.0f32),
+                    streaks: streaks_max.to_i32(),
+                    streaks_angle: st.float("angle_ofs"),
+                    iterations: iter_max.to_i32(),
+                    fade: st.float("fade"),
+                    color_modulation: st.float("colmod"),
+                    diagonal: st.int("star_45") != 0i64,
+                })
+            }
+        }
+        return NodeData.None
+    }
+    if idname == "CompositorNodeDefocus" {
+        let params: DefocusParams = if storage is .Some(st) {
+            if st.ty_eq("NodeDefocus") {
+                let fstop_raw = st.float("fstop")
+                let f_stop = if fstop_raw < 1e-3f32 { 1e-3f32 } else { fstop_raw }
+                DefocusParams {
+                    bokeh_type: st.int("bktype").to_i32(),
+                    rotation: st.float("rotation"),
+                    f_stop: f_stop,
+                    max_blur: st.float("maxblur"),
+                    use_zbuffer: st.int("no_zbuf") == 0i64,
+                    z_scale: st.float("scale"),
+                }
+            } else {
+                DefocusParams {
+                    bokeh_type: 0i32,
+                    rotation: 0.0f32,
+                    f_stop: 128.0f32,
+                    max_blur: 16.0f32,
+                    use_zbuffer: false,
+                    z_scale: 1.0f32,
+                }
+            }
+        } else {
+            DefocusParams {
+                bokeh_type: 0i32,
+                rotation: 0.0f32,
+                f_stop: 128.0f32,
+                max_blur: 16.0f32,
+                use_zbuffer: false,
+                z_scale: 1.0f32,
+            }
+        }
+        let camera: Option<CameraParams> = cl_follow_scene_camera(nv)
+        return NodeData.Defocus { params: params, camera: camera }
+    }
+    if idname == "CompositorNodeTonemap" {
+        if storage is .Some(st) {
+            if st.ty_eq("NodeTonemap") {
+                return NodeData.LegacyToneMap(ToneMapParams {
+                    kind: st.int("type").to_i32(),
+                    key: st.float("key"),
+                    balance: st.float("offset"),
+                    gamma: st.float("gamma"),
+                    intensity: st.float("f"),
+                    contrast: st.float("m"),
+                    light_adaptation: st.float("a"),
+                    chromatic_adaptation: st.float("c"),
+                })
+            }
+        }
+        return NodeData.None
+    }
+    if idname == "CompositorNodeLensdist" {
+        if storage is .Some(st) {
+            if st.ty_eq("NodeLensDist") {
+                return NodeData.LegacyLensDist {
+                    projector: st.int("proj") != 0i64,
+                    fit: st.int("fit") != 0i64,
+                }
+            }
+        }
+        return NodeData.None
+    }
+    if idname == "CompositorNodeBoxMask" || idname == "CompositorNodeEllipseMask" {
+        if storage is .Some(st) {
+            return NodeData.LegacyShapeMask {
+                op: custom1,
+                pos: [st.float("x"), st.float("y")],
+                size: [st.float("width"), st.float("height")],
+                rotation: st.float("rotation"),
+            }
+        }
+        return NodeData.None
+    }
+    if idname == "CompositorNodeDBlur" {
+        if storage is .Some(st) {
+            if st.ty_eq("NodeDBlurData") {
+                let iter_raw = st.int("iter")
+                let iter_clamped = if iter_raw < 0i64 {
+                    0i64
+                } else if iter_raw > 10i64 {
+                    10i64
+                } else {
+                    iter_raw
+                }
+                return NodeData.LegacyDBlur {
+                    samples: 1i32 << iter_clamped.to_i32(),
+                    center: [st.float("center_x"), st.float("center_y")],
+                    rotation: st.float("spin"),
+                    scale: st.float("zoom"),
+                    amount: st.float("distance"),
+                    direction: st.float("angle"),
+                }
+            }
+        }
+        return NodeData.None
+    }
+    if idname == "CompositorNodeBilateralblur" {
+        if storage is .Some(st) {
+            if st.ty_eq("NodeBilateralBlurData") {
+                return NodeData.LegacyBilateral {
+                    size: std.f32.round(st.float("sigma_space")).to_i32(),
+                    threshold: st.float("sigma_color"),
+                }
+            }
+        }
+        return NodeData.None
+    }
+    if idname == "CompositorNodeColorMatte" || idname == "CompositorNodeChromaMatte" || idname == "CompositorNodeLumaMatte" {
+        if storage is .Some(st) {
+            if st.ty_eq("NodeChroma") {
+                return NodeData.LegacyChroma {
+                    t1: st.float("t1"),
+                    t2: st.float("t2"),
+                    t3: st.float("t3"),
+                }
+            }
+        }
+        return NodeData.None
+    }
+    if idname == "CompositorNodeKeying" {
+        if storage is .Some(st) {
+            if st.ty_eq("NodeKeyingData") {
+                return NodeData.LegacyKeying(KeyingParams {
+                    pre_blur: st.int("blur_pre").to_i32(),
+                    screen_balance: st.float("screen_balance"),
+                    black_level: st.float("clip_black"),
+                    white_level: st.float("clip_white"),
+                    edge_size: st.int("edge_kernel_radius").to_i32(),
+                    edge_tolerance: st.float("edge_kernel_tolerance"),
+                    post_blur: st.int("blur_post").to_i32(),
+                    dilate_size: st.int("dilate_distance").to_i32(),
+                    feather_size: st.int("feather_distance").to_i32(),
+                    feather_falloff: st.int("feather_falloff").to_i32(),
+                    despill_strength: st.float("despill_factor"),
+                    despill_balance: st.float("despill_balance"),
+                })
+            }
+        }
+        return NodeData.None
+    }
+    if idname == "CompositorNodeCryptomatteV2" || idname == "CompositorNodeCryptomatte" {
+        let target_bits: Vec<u32> = Vec.new<u32>()
+        let layer_name: str = ""
+        if storage is .Some(st) {
+            if st.ty_eq("NodeCryptomatte") {
+                layer_name = st.string("layer_name")
+                let entries = st.list("entries")
+                let eni: u64 = 0u64
+                while eni < entries.len() {
+                    let entry = entries[eni]
+                    let eh = entry.float("encoded_hash")
+                    let name = entry.string("name")
+                    let bits = std.f32.to_bits(eh)
+                    if bits != 0u32 {
+                        target_bits.push(bits)
+                    } else if name.len() > 0u64 {
+                        target_bits.push(std.f32.to_bits(cryptomatte_name_to_float(name)))
+                    }
+                    eni += 1u64
+                }
+                if target_bits.len() == 0u64 {
+                    let mid = st.string("matte_id")
+                    if mid.len() > 0u64 {
+                        target_bits = parse_cryptomatte_matte_id(mid)
+                    }
+                }
+            }
+        }
+        return NodeData.Cryptomatte {
+            source: custom1,
+            layer_name: layer_name,
+            target_bits: target_bits,
+        }
+    }
+    if idname == "ShaderNodeMapRange" || idname == "CompositorNodeMapRange" {
+        if storage is .Some(st) {
+            if st.ty_eq("NodeMapRange") {
+                let dt = st.int("data_type")
+                return NodeData.MapRange {
+                    is_vector: dt == 1i64 || dt == 16i64,
+                    interpolation: st.int("interpolation_type").to_u8(),
+                    clamp: st.int("clamp") != 0i64,
+                }
+            }
+        }
+        return NodeData.MapRange {
+            is_vector: false,
+            interpolation: 0u8,
+            clamp: custom1 != 0i32,
+        }
+    }
+    if idname == "ShaderNodeMath" || idname == "CompositorNodeMath" {
+        return NodeData.Math {
+            op: custom1,
+            clamp: custom2 != 0i32,
+        }
+    }
+    if idname == "ShaderNodeVectorMath" {
+        return NodeData.VectorMath { op: custom1 }
+    }
+    if idname == "ShaderNodeClamp" {
+        return NodeData.Clamp {
+            range_mode: custom1 == 1i32,
+        }
+    }
+    if idname == "CompositorNodeRelativeToPixel" {
+        return NodeData.RelativeToPixel {
+            is_vector: custom1 == 1i32,
+            ref_dim: custom2,
+        }
+    }
+    NodeData.None
+}
+
+priv fn cl_non_empty_or(a: str, b: str) -> str {
+    if a.len() > 0u64 {
+        a.clone()
+    } else {
+        b.clone()
+    }
+}
+
+priv fn cl_read_socket_default(sv: ba_blend.Value, kind: SocketKind) -> [f32; 4] {
+    let block_opt = sv.follow("default_value")
+    if block_opt is .None {
+        return match kind {
+            .Color => [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            .Vector => [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            _ => [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        }
+    }
+    let .Some(block) = block_opt else {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    if block.ty_eq("bNodeSocketValueFloat") {
+        let v = block.float("value")
+        return [v, v, v, 1.0f32]
+    }
+    if block.ty_eq("bNodeSocketValueInt") || block.ty_eq("bNodeSocketValueMenu") {
+        let v = block.int("value").to_f32()
+        return [v, v, v, 1.0f32]
+    }
+    if block.ty_eq("bNodeSocketValueBoolean") {
+        let v = if block.int("value") != 0i64 { 1.0f32 } else { 0.0f32 }
+        return [v, v, v, 1.0f32]
+    }
+    if block.ty_eq("bNodeSocketValueVector") || block.ty_eq("bNodeSocketValueRGBA") {
+        return block.floats4("value")
+    }
+    if block.ty_eq("bNodeSocketValueIntVector") {
+        if block.field("value") is .Some(f) {
+            let x: f32 = if f.at(0u64) is .Some(v) { v.int("").to_f32() } else { 0.0f32 }
+            let y: f32 = if f.at(1u64) is .Some(v) { v.int("").to_f32() } else { 0.0f32 }
+            let z: f32 = if f.at(2u64) is .Some(v) { v.int("").to_f32() } else { 0.0f32 }
+            return [x, y, z, 0.0f32]
+        }
+        return [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+}
+
+priv fn cl_read_rlayers_name(nv: ba_blend.Value, index: i32) -> str {
+    if nv.follow("id") is .Some(sc) {
+        if sc.ty_eq("Scene") {
+            let view_layers = sc.list("view_layers")
+            let want = if index < 0i32 { 0u64 } else { index.to_u64() }
+            let vi: u64 = 0u64
+            while vi < view_layers.len() {
+                if vi == want {
+                    let vl = view_layers[vi]
+                    return vl.string("name")
+                }
+                vi += 1u64
+            }
+        }
+    }
+    ""
+}
+
+priv fn cl_packed_bytes(pf: ba_blend.Value) -> Option<Vec<u8>> {
+    let size_raw = pf.int("size")
+    if size_raw < 0i64 {
+        return .None
+    }
+    let size = size_raw.to_u64()
+    if pf.data_bytes("data") is .Some(data) {
+        let chosen = if size <= data.len() {
+            data[0u64..size]
+        } else {
+            data
+        }
+        return .Some(chosen.to_vec())
+    }
+    .None
+}
+
+priv fn cl_read_image_spec(_file: ba_blend.Blend, img: ba_blend.Value) -> ImageNodeSpec {
+    let name = img.id_name()
+    let filepath = cl_non_empty_or(img.string("filepath"), img.string("name"))
+    let colorspace = img.string("colorspace_settings.name")
+    let alpha_mode = img.int("alpha_mode").to_i32()
+    let packed: Option<Vec<u8>> = .None
+    let used_first = false
+    let packed_files = img.list("packedfiles")
+    if packed_files.len() > 0u64 {
+        let ipf = packed_files[0u64]
+        if ipf.follow("packedfile") is .Some(pf) {
+            packed = cl_packed_bytes(pf)
+            used_first = true
+        }
+    }
+    if !used_first {
+        if img.follow("packedfile") is .Some(pf) {
+            packed = cl_packed_bytes(pf)
+        }
+    }
+    ImageNodeSpec {
+        name: name,
+        filepath: filepath,
+        packed: packed,
+        colorspace: colorspace,
+        alpha_mode: alpha_mode,
+    }
+}
+
+priv fn cl_read_file_output(st: ba_blend.Value, raw_inputs: [ba_blend.Value]) -> FileOutputSpec {
+    if st.ty_eq("NodeCompositorFileOutput") || (st.field("items_count") is .Some(_)) {
+        let directory = cl_non_empty_or(st.string("directory"), st.string("base_path"))
+        let file_name = st.string("file_name")
+        let format = FileOutputFormat.from_imtype(st.int("format.imtype").to_i32())
+        let color_depth = st.int("format.depth").to_u8()
+        let color_mode = st.int("format.planes").to_u8()
+        let save_as_render = st.int("save_as_render") != 0i64
+        let use_file_extension = st.int("use_file_extension") != 0i64
+        let count_raw = st.int("items_count")
+        let count = if count_raw < 0i64 { 0u64 } else { count_raw.to_u64() }
+        let items: Vec<FileOutputItemSpec> = Vec.with_capacity<FileOutputItemSpec>(count)
+        let arr = st.array("items")
+        let i: u64 = 0u64
+        while i < arr.len() && i < count {
+            let item = arr[i]
+            let ident = item.int("identifier")
+            let name = item.string("name")
+            let socket_kind = SocketKind.from_type_code(item.int("socket_type").to_i32())
+            let ovr = item.int("override_node_format") != 0i64
+            let (ifmt, idepth, imode, isave): (FileOutputFormat, u8, u8, bool) = if ovr {
+                (
+                    FileOutputFormat.from_imtype(item.int("format.imtype").to_i32()),
+                    item.int("format.depth").to_u8(),
+                    item.int("format.planes").to_u8(),
+                    item.int("save_as_render") != 0i64,
+                )
+            } else {
+                (format, color_depth, color_mode, save_as_render)
+            }
+            items.push(FileOutputItemSpec {
+                socket_identifier: "Item_${ident}",
+                name: name,
+                socket_kind: socket_kind,
+                format: ifmt,
+                color_depth: idepth,
+                color_mode: imode,
+                save_as_render: isave,
+            })
+            i += 1u64
+        }
+        return FileOutputSpec {
+            directory: directory,
+            file_name: file_name,
+            format: format,
+            color_depth: color_depth,
+            color_mode: color_mode,
+            save_as_render: save_as_render,
+            use_file_extension: use_file_extension,
+            items: items,
+        }
+    }
+    let directory = st.string("base_path")
+    let format = FileOutputFormat.from_imtype(st.int("format.imtype").to_i32())
+    let color_depth = st.int("format.depth").to_u8()
+    let color_mode = st.int("format.planes").to_u8()
+    let items: Vec<FileOutputItemSpec> = Vec.new<FileOutputItemSpec>()
+    let ri: u64 = 0u64
+    while ri < raw_inputs.len() {
+        let sv = raw_inputs[ri]
+        let ident = sv.string("identifier")
+        if ident == "__extend__" {
+            ri += 1u64
+            continue
+        }
+        let name = sv.string("name")
+        let ifmt = format
+        let idepth = color_depth
+        let imode = color_mode
+        let isave = true
+        if sv.follow("storage") is .Some(sst) {
+            let p = sst.string("path")
+            if p.len() > 0u64 {
+                name = p
+            }
+            isave = sst.int("save_as_render") != 0i64
+            if sst.int("use_node_format") == 0i64 {
+                ifmt = FileOutputFormat.from_imtype(sst.int("format.imtype").to_i32())
+                idepth = sst.int("format.depth").to_u8()
+                imode = sst.int("format.planes").to_u8()
+            }
+        }
+        items.push(FileOutputItemSpec {
+            socket_identifier: ident,
+            name: name,
+            socket_kind: SocketKind.from_idname(sv.string("idname"), sv.int("type").to_i32()),
+            format: ifmt,
+            color_depth: idepth,
+            color_mode: imode,
+            save_as_render: isave,
+        })
+        ri += 1u64
+    }
+    FileOutputSpec {
+        directory: directory,
+        file_name: "",
+        format: format,
+        color_depth: color_depth,
+        color_mode: color_mode,
+        save_as_render: true,
+        use_file_extension: true,
+        items: items,
+    }
+}
+
+priv fn cl_read_curve_ch(
+    map: ba_blend.Value,
+    idx: u64,
+    clip_x: [f32; 2],
+    extend: bool,
+) -> BakedCurve {
+    let cm_opt: Option<ba_blend.Value> = match map.field("cm") {
+        .Some(f) => f.at(idx),
+        .None => .None,
+    }
+    let .Some(cm) = cm_opt else {
+        return BakedCurve.default()
+    }
+    let tot_raw = cm.int("totpoint")
+    if tot_raw < 0i64 {
+        return BakedCurve.default()
+    }
+    let n = tot_raw.to_u64()
+    if n < 2u64 {
+        return BakedCurve.default()
+    }
+    let arr = cm.array("curve")
+    let pts: Vec<(math.Vec2, i64)> = Vec.with_capacity<(math.Vec2, i64)>(n)
+    let i: u64 = 0u64
+    while i < arr.len() && i < n {
+        let p = arr[i]
+        pts.push((math.Vec2.new(p.float("x"), p.float("y")), p.int("flag")))
+        i += 1u64
+    }
+    if pts.len() != n {
+        return BakedCurve.default()
+    }
+    match BakedCurve.bake(pts, clip_x, extend) {
+        .Some(c) => c,
+        .None => BakedCurve.default(),
+    }
+}
+
+priv fn cl_read_curve_mapping(map: ba_blend.Value) -> BakedCurveMapping {
+    let flag = map.int("flag")
+    let extend = (flag & 16i64) != 0i64
+    let use_clip = (flag & 1i64) != 0i64
+    let xmin = map.float("clipr.xmin")
+    let xmax = map.float("clipr.xmax")
+    let clip_x: [f32; 2] = if xmax > xmin {
+        [xmin, xmax]
+    } else {
+        [0.0f32, 1.0f32]
+    }
+    BakedCurveMapping {
+        channels: [
+            cl_read_curve_ch(map, 0u64, clip_x, extend),
+            cl_read_curve_ch(map, 1u64, clip_x, extend),
+            cl_read_curve_ch(map, 2u64, clip_x, extend),
+            cl_read_curve_ch(map, 3u64, clip_x, extend),
+        ],
+        film_like: map.int("tone") == 2i64,
+        use_clip: use_clip,
+        clip_min_y: map.float("clipr.ymin"),
+        clip_max_y: map.float("clipr.ymax"),
+    }
+}
+
+priv fn cl_read_color_band(cb: ba_blend.Value) -> ColorRampData {
+    let tot_raw = cb.int("tot")
+    let tot = if tot_raw < 0i64 { 0u64 } else { tot_raw.to_u64() }
+    let stops: Vec<(f32, [f32; 4])> = Vec.with_capacity<(f32, [f32; 4])>(tot)
+    if cb.field("data") is .Some(data) {
+        let i: u64 = 0u64
+        while i < tot {
+            if data.at(i) is .Some(el) {
+                stops.push((
+                    el.float("pos"),
+                    [el.float("r"), el.float("g"), el.float("b"), el.float("a")],
+                ))
+            }
+            i += 1u64
+        }
+    }
+    stops.sort_by { a, b => ba_core.cmp_f32(a.0, b.0) }
+    if stops.len() == 0u64 {
+        return ColorRampData.default()
+    }
+    ColorRampData {
+        stops: stops,
+        interpolation: cb.int("ipotype").to_u8(),
+        hue_interpolation: cb.int("ipotype_hue").to_u8(),
+        color_mode: cb.int("color_mode").to_u8(),
+    }
+}
+
+priv fn cl_follow_scene_camera(nv: ba_blend.Value) -> Option<CameraParams> {
+    if nv.follow("id") is .Some(v) {
+        if v.ty_eq("Scene") {
+            return cl_read_scene_camera(v)
+        }
+    }
+    .None
+}
+
+priv fn cl_read_scene_camera(scene: ba_blend.Value) -> Option<CameraParams> {
+    let cam_ob = match scene.follow("camera") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let cam = match cam_ob.follow("data") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !cam.ty_eq("Camera") {
+        return .None
+    }
+    let lens = cam.float("lens")
+    let sensor_x = cam.float("sensor_x")
+    let sensor_y = cam.float("sensor_y")
+    let sensor_fit = cam.int("sensor_fit").to_i32()
+    let focus_dist = cam.float("dof.focus_distance")
+    if cam.follow("dof.focus_object") is .Some(fob) {
+        let cp = cam_ob.floats3("loc")
+        let fp = fob.floats3("loc")
+        let dx = cp[0] - fp[0]
+        let dy = cp[1] - fp[1]
+        let dz = cp[2] - fp[2]
+        let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if d > 0.0f32 {
+            focus_dist = d
+        }
+    }
+    .Some(CameraParams {
+        focal_length_m: if lens > 0.0f32 { lens / 1000.0f32 } else { 0.05f32 },
+        sensor_width_m: if sensor_x > 0.0f32 { sensor_x / 1000.0f32 } else { 0.036f32 },
+        sensor_height_m: if sensor_y > 0.0f32 { sensor_y / 1000.0f32 } else { 0.024f32 },
+        sensor_fit: sensor_fit,
+        focus_distance_m: if focus_dist > 0.0f32 { focus_dist } else { 10.0f32 },
+    })
+}

@@ -1,0 +1,2925 @@
+//! Writable RNA properties map to explicit SDNA fields. Never expose raw
+//! pointers, length fields, internal flags or cache state as numeric setters.
+
+namespace ba_core.dom
+
+/// Maximum length of an ID datablock name (including NUL).
+priv const dpa_max_child_name: u64 = 63u64
+/// Maximum f32 widened to f64.
+priv const dpa_max_f64: f64 = 3.402_823_466_385_288_6e38f64
+
+pub const IDP_STRING: i64 = 0i64
+pub const IDP_INT: i64 = 1i64
+pub const IDP_FLOAT: i64 = 2i64
+pub const IDP_GROUP: i64 = 6i64
+pub const IDP_DOUBLE: i64 = 8i64
+pub const IDP_BOOLEAN: i64 = 10i64
+/// The subtype of a UTF-8 string property.
+pub const IDP_STRING_UTF8: i64 = 0i64
+
+
+/// What a property group member is set to.
+pub enum PropStored {
+    Int(i32)
+    Bool(bool)
+    Float(f32)
+    Double(f64)
+    Text(str)
+}
+
+pub fn PropStored.ty(s: PropStored) -> i64 {
+    match s {
+        .Int(_) => IDP_INT,
+        .Bool(_) => IDP_BOOLEAN,
+        .Float(_) => IDP_FLOAT,
+        .Double(_) => IDP_DOUBLE,
+        .Text(_) => IDP_STRING,
+    }
+}
+
+/// Writable RNA property description.
+pub enum PropField {
+    Number(str, f64, f64)
+    Int(str, i64, i64)
+    IntVector(Vec<str>)
+    Vector(str, u64)
+    BoolBits(str, Vec<i64>)
+    InvBit(str, i64)
+    FlagSet(str, Vec<(str, i64)>)
+    NodeLocation
+    Color(Vec<str>)
+    Bit(str, i64)
+    Text(str)
+    Enum(str, Vec<(str, i64)>)
+    MaskedEnum(str, i64, Vec<(str, i64)>)
+}
+
+pub enum PropEnumTable {
+    Device
+    Denoiser
+    PreviewDenoiser
+    DenoisingPrefilter
+    DenoisingQuality
+    DenoisingInputPasses
+    UpscaleQuality
+    SamplingPattern
+    LayerSamples
+    DirectLightSampling
+    GuidingDistribution
+    GuidingDirectionalSampling
+    PixelFilter
+    DebugBvhType
+    BakeType
+    RollingShutterType
+    TextureLimit
+    DebugBvhLayout
+    FastGiMethod
+}
+
+priv fn dpa_i32_try(n: i64) -> Option<i32> {
+    if n >= -2147483648i64 && n <= 2147483647i64 {
+        return .Some(n.to_i32())
+    }
+    .None
+}
+
+priv fn dpa_has_nul(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn dpa_str_items(items: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(items.len())
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn dpa_i64_items(items: [i64]) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(items.len())
+    for item in items {
+        out.push(item)
+    }
+    out
+}
+
+priv fn dpa_pair_items(items: [(str, i64)]) -> Vec<(str, i64)> {
+    let out = Vec.with_capacity<(str, i64)>(items.len())
+    for item in items {
+        out.push((item.0.clone(), item.1))
+    }
+    out
+}
+
+priv fn dpa_vec3_from_array(a: [f32; 3]) -> math.Vec3 {
+    math.Vec3.new(a[0u64], a[1u64], a[2u64])
+}
+
+priv fn dpa_vec3_to_array(v: math.Vec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+priv fn dpa_mat4_from_cols_array(a: [f32; 16]) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4.new(a[0u64], a[1u64], a[2u64], a[3u64]),
+        math.Vec4.new(a[4u64], a[5u64], a[6u64], a[7u64]),
+        math.Vec4.new(a[8u64], a[9u64], a[10u64], a[11u64]),
+        math.Vec4.new(a[12u64], a[13u64], a[14u64], a[15u64])
+    )
+}
+
+/// The group `name` among the system properties of an ID: where Blender 5 and the renderer
+/// read an add-on's settings before they look at the ID's custom properties.
+pub fn prop_system_group(id: ba_blend.Value, name: str) -> Option<ba_blend.Value> from { id } {
+    let root_opt = id.follow("id.system_properties")
+    if root_opt is .Some(root) {
+        if root.ty_eq("IDProperty") && root.int("type") == IDP_GROUP {
+            for p in root.list("data.group") {
+                if p.ty_eq("IDProperty") && p.int("type") == IDP_GROUP && p.string("name") == name {
+                    if id.file.resolve_raw(root.start, p.old) is .Some(b) {
+                        return ba_blend.Value.from_raw(id.file, b, 0u64)
+                    }
+                    return .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn prop_group_member(group: ba_blend.Value, name: str) -> Option<ba_blend.Value> from { group } {
+    for p in group.list("data.group") {
+        if p.ty_eq("IDProperty") && p.string("name") == name {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// A number, boolean or string member of a property group as JSON. A double spans the two
+/// value words.
+pub fn prop_member_json(item: ba_blend.Value) -> Option<std.json.Value> {
+    let ty = item.int("type")
+    if ty == IDP_INT || ty == IDP_BOOLEAN {
+        return .Some(ba_core.j_i64(item.int("data.val")))
+    }
+    if ty == IDP_FLOAT {
+        let value = item.float("data.val").to_f64()
+        if std.f64.is_finite(value) {
+            return .Some(ba_core.j_f64(value))
+        }
+        return .None
+    }
+    if ty == IDP_DOUBLE {
+        let low_opt = item.field("data.val")
+        let high_opt = item.field("data.val2")
+        if low_opt is .Some(lo) && high_opt is .Some(hi) {
+            let low = lo.data
+            let high = hi.data
+            if low.len() + high.len() != 8u64 {
+                return .None
+            }
+            let buf = [0u8; 8]
+            let i = 0u64
+            while i < low.len() {
+                buf[i] = low[i]
+                i = i + 1u64
+            }
+            let j = 0u64
+            while j < high.len() {
+                buf[low.len() + j] = high[j]
+                j = j + 1u64
+            }
+            let bits = item.file.header.endian.u64(buf)
+            let value = std.f64.from_bits(bits)
+            if std.f64.is_finite(value) {
+                return .Some(ba_core.j_f64(value))
+            }
+        }
+        return .None
+    }
+    if ty == IDP_STRING {
+        if item.data_bytes("data.pointer") is .Some(bytes) {
+            let end = bytes.len()
+            let k = 0u64
+            while k < bytes.len() {
+                if bytes[k] == 0u8 {
+                    end = k
+                    break
+                }
+                k = k + 1u64
+            }
+            let text_bytes = bytes[0u64..end]
+            match ba_core.str_from_utf8(text_bytes) {
+                .Ok(text) => return .Some(ba_core.j_str(text)),
+                .Err(_) => return .None,
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// `value` as a member of type `existing` holds it, when that type can: a boolean stays a
+/// boolean and a float a float. Otherwise, and for a new member, the type the value has.
+pub fn prop_stored(value: std.json.Value, existing: Option<i64>, what: str) -> Result<PropStored, ShimError> {
+    let whole_opt: Option<i32> = match value.as_i64() {
+        .Some(n) => dpa_i32_try(n),
+        .None => match value.as_bool() {
+            .Some(b) => if b { .Some(1i32) } else { .Some(0i32) },
+            .None => .None,
+        },
+    }
+    let ex_val: i64 = match existing {
+        .Some(t) => t,
+        .None => -1i64,
+    }
+    if ex_val == IDP_BOOLEAN {
+        if whole_opt is .Some(w) && (w == 0i32 || w == 1i32) {
+            return .Ok(PropStored.Bool(w == 1i32))
+        }
+    }
+    if ex_val == IDP_INT {
+        if whole_opt is .Some(w) {
+            return .Ok(PropStored.Int(w))
+        }
+    }
+    if ex_val == IDP_FLOAT && value.is_number() {
+        if value.as_f64() is .Some(f) {
+            let ff = f.to_f32()
+            if std.f32.is_finite(ff) {
+                return .Ok(PropStored.Float(ff))
+            }
+        }
+    }
+    if ex_val == IDP_DOUBLE && value.is_number() {
+        if value.as_f64() is .Some(f) && std.f64.is_finite(f) {
+            return .Ok(PropStored.Double(f))
+        }
+    }
+    if value.as_bool() is .Some(flag) {
+        return .Ok(PropStored.Bool(flag))
+    }
+    if value.is_number() {
+        if value.as_i64() is .Some(n) {
+            if dpa_i32_try(n) is .Some(i) {
+                return .Ok(PropStored.Int(i))
+            }
+            let f = n.to_f64()
+            if std.f64.is_finite(f) {
+                return .Ok(PropStored.Double(f))
+            }
+        }
+        if value.as_f64() is .Some(f) && std.f64.is_finite(f) {
+            return .Ok(PropStored.Double(f))
+        }
+        return .Err(ShimError.value("${what} expects a finite number"))
+    }
+    if value.as_str() is .Some(text) {
+        if !dpa_has_nul(text) {
+            return .Ok(PropStored.Text(text.clone()))
+        }
+    }
+    .Err(ShimError.value("${what} expects a number, a boolean or a string"))
+}
+
+pub fn prop_escape_rna_name(name: str) -> str {
+    let out = std.text.Builder.with_capacity(name.len())
+    for ch in std.text.chars(name) {
+        let code: u32 = ch
+        if code == 34u32 || code == 92u32 {
+            out.push_byte(92u8)
+        }
+        out.push_char(ch)
+    }
+    out.finish()
+}
+
+pub fn prop_join_rna_path(prefix: str, path: str) -> str {
+    if std.text.starts_with(path, "[") {
+        return "${prefix}${path}"
+    }
+    "${prefix}.${path}"
+}
+
+pub fn prop_curve_rna_path(curve: ba_blend.Value) -> str {
+    if curve.data_bytes("rna_path") is .Some(bytes) {
+        let end = bytes.len()
+        let i = 0u64
+        while i < bytes.len() {
+            if bytes[i] == 0u8 {
+                end = i
+                break
+            }
+            i = i + 1u64
+        }
+        return ba_core.str_from_utf8_lossy(bytes[0u64..end])
+    }
+    curve.string("rna_path").clone()
+}
+
+priv fn dpa_name_stem(base: str) -> str {
+    if ba_core.str_rsplit_once(base, ".") is .Some((left, right)) {
+        if right.len() > 0u64 {
+            let all_digits = true
+            let i = 0u64
+            while i < right.len() {
+                if !std.text.is_ascii_digit(right.byte(i)) {
+                    all_digits = false
+                    break
+                }
+                i = i + 1u64
+            }
+            if all_digits {
+                return left
+            }
+        }
+    }
+    base.clone()
+}
+
+priv fn dpa_dot_3(index: u64) -> str {
+    let out = std.text.with_capacity(8u64)
+    out.push_byte(46u8)
+    std.text.push_u64_pad_start(mut out, index, 3u64, std.text.Char(48u32))
+    out
+}
+
+pub fn prop_unique_child_name(base: str, existing: [str]) -> str {
+    let present = false
+    for name in existing {
+        if name == base {
+            present = true
+            break
+        }
+    }
+    if !present {
+        return base.clone()
+    }
+    let stem = dpa_name_stem(base)
+    let index: u64 = 1u64
+    while true {
+        let suffix = dpa_dot_3(index)
+        let limit = if dpa_max_child_name > suffix.len() {
+            dpa_max_child_name - suffix.len()
+        } else {
+            0u64
+        }
+        let end = if stem.len() < limit { stem.len() } else { limit }
+        let cut = end
+        while cut > 0u64 && !std.text.is_char_boundary(stem, cut) {
+            cut = cut - 1u64
+        }
+        let part: str = stem[0u64..cut].clone()
+        let candidate = "${part}${suffix}"
+        let exists = false
+        for name in existing {
+            if name == candidate {
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            return candidate
+        }
+        index = index + 1u64
+    }
+    base.clone()
+}
+
+pub fn prop_unique_name_for_code(
+    file: ba_blend.Blend,
+    code: str,
+    name: str,
+    exclude_old: u64,
+    lib_old: u64
+) -> Result<str, ShimError> {
+    if dpa_has_nul(name) || code.len() == 0u64 {
+        return .Err(ShimError.value("expected a named ID"))
+    }
+    let base: str = if name.len() == 0u64 {
+        default_id_name(code)
+    } else {
+        name.clone()
+    }
+    let used = std.BTreeSet.new<str>()
+    for v in file.ids(code) {
+        let keep = true
+        if v.old == exclude_old {
+            keep = false
+        }
+        if keep {
+            let vlib = if v.ty_eq("ID") {
+                v.ptr("lib")
+            } else {
+                v.ptr("id.lib")
+            }
+            if vlib == lib_old {
+                let _ = used.insert(v.id_name())
+            }
+        }
+    }
+    let max: u64 = if file.dna.find("ID") is .Some(id_sdna) {
+        if file.dna.field(id_sdna, "name") is .Some(id_field) {
+            if id_field.size > 3u64 {
+                id_field.size - 3u64
+            } else {
+                0u64
+            }
+        } else {
+            63u64
+        }
+    } else {
+        63u64
+    }
+    let lim = if max < base.len() { max } else { base.len() }
+    let cut = std.text.floor_char_boundary(base, lim)
+    let truncated: str = base[0u64..cut].clone()
+    if !used.contains(truncated) {
+        return .Ok(truncated)
+    }
+    let stem = dpa_name_stem(truncated)
+    let max_i = used.len() + 1u64
+    let i: u64 = 1u64
+    while i <= max_i {
+        let suffix = dpa_dot_3(i)
+        let limit = if max > suffix.len() {
+            max - suffix.len()
+        } else {
+            0u64
+        }
+        let lim2 = if limit < stem.len() { limit } else { stem.len() }
+        let end = std.text.floor_char_boundary(stem, lim2)
+        let part: str = stem[0u64..end].clone()
+        let candidate = "${part}${suffix}"
+        if !used.contains(candidate) {
+            return .Ok(candidate)
+        }
+        i = i + 1u64
+    }
+    .Err(ShimError.range("no free datablock name"))
+}
+
+pub fn prop_mapping(record: ba_blend.Value, name: str) -> Option<PropField> {
+    let record_ty: str = record.ty_str()
+    let flag = if record.field("visibility_flag") is .Some(_) {
+        "visibility_flag"
+    } else {
+        "restrictflag"
+    }
+    if record_ty == "Scene" && name == "frame_current" {
+        return .Some(PropField.Int("r.cfra", -1048574i64, 1048574i64))
+    }
+    if record_ty == "Scene" && name == "frame_start" {
+        return .Some(PropField.Int("r.sfra", 0i64, 1048574i64))
+    }
+    if record_ty == "Scene" && name == "frame_end" {
+        return .Some(PropField.Int("r.efra", 0i64, 1048574i64))
+    }
+    if record_ty == "Scene" && name == "frame_step" {
+        return .Some(PropField.Int("r.frame_step", 1i64, 1048574i64))
+    }
+    if record_ty == "Scene" && name == "frame_subframe" {
+        return .Some(PropField.Number("r.subframe", 0.0f64, 1.0f64))
+    }
+    if record_ty == "Scene" && name == "render.resolution_x" {
+        return .Some(PropField.Int("r.xsch", 4i64, 65536i64))
+    }
+    if record_ty == "Scene" && name == "render.resolution_y" {
+        return .Some(PropField.Int("r.ysch", 4i64, 65536i64))
+    }
+    if record_ty == "Scene" && name == "render.resolution_percentage" {
+        return .Some(PropField.Int("r.size", 1i64, 32767i64))
+    }
+    if record_ty == "Scene" && name == "render.fps" {
+        return .Some(PropField.Int("r.frs_sec", 1i64, 32767i64))
+    }
+    if record_ty == "Scene" && name == "render.fps_base" {
+        return .Some(PropField.Number("r.frs_sec_base", 1e-5f64, 1e6f64))
+    }
+    if record_ty == "Scene" && name == "render.pixel_aspect_x" {
+        return .Some(PropField.Number("r.xasp", 1.0f64, 200.0f64))
+    }
+    if record_ty == "Scene" && name == "render.pixel_aspect_y" {
+        return .Some(PropField.Number("r.yasp", 1.0f64, 200.0f64))
+    }
+    if record_ty == "Scene" && name == "render.engine" {
+        return .Some(PropField.Text("r.engine"))
+    }
+    if record_ty == "Scene" && name == "render.filepath" {
+        return .Some(PropField.Text("r.pic"))
+    }
+    if record_ty == "Scene" && name == "render.film_transparent" {
+        return .Some(PropField.Bit("r.alphamode", 1i64))
+    }
+    if record_ty == "Scene" && name == "render.use_border" {
+        return .Some(PropField.Bit("r.mode", 1i64 << 9i64))
+    }
+    if record_ty == "Scene" && name == "render.use_crop_to_border" {
+        return .Some(PropField.Bit("r.mode", 1i64 << 11i64))
+    }
+    if record_ty == "Scene" && name == "render.use_motion_blur" {
+        return .Some(PropField.Bit("r.mode", 1i64 << 14i64))
+    }
+    if record_ty == "Scene" && name == "render.use_simplify" {
+        return .Some(PropField.Bit("r.mode", 1i64 << 24i64))
+    }
+    if record_ty == "Scene" && name == "render.simplify_subdivision" {
+        return .Some(PropField.Int("r.simplify_subsurf", 0i64, 32767i64))
+    }
+    if record_ty == "Scene" && name == "render.simplify_subdivision_render" {
+        return .Some(PropField.Int("r.simplify_subsurf_render", 0i64, 32767i64))
+    }
+    if record_ty == "Scene" && name == "render.use_persistent_data" {
+        return .Some(PropField.Bit("r.mode", 1i64 << 26i64))
+    }
+    if record_ty == "Scene" && name == "render.use_sequencer" {
+        return .Some(PropField.Bit("r.scemode", 1i64 << 0i64))
+    }
+    if record_ty == "Scene" && name == "render.use_file_extension" {
+        return .Some(PropField.Bit("r.scemode", 1i64 << 4i64))
+    }
+    if record_ty == "Scene" && name == "render.use_compositing" {
+        return .Some(PropField.Bit("r.scemode", 1i64 << 6i64))
+    }
+    if record_ty == "Scene" && name == "render.use_multiview" {
+        return .Some(PropField.Bit("r.scemode", 1i64 << 21i64))
+    }
+    if record_ty == "Scene" && name == "render.use_stamp" {
+        return .Some(PropField.Bit("r.stamp", 1i64 << 6i64))
+    }
+    if record_ty == "Scene" && name == "render.border_min_x" {
+        return .Some(PropField.Number("r.border.xmin", 0.0f64, 1.0f64))
+    }
+    if record_ty == "Scene" && name == "render.border_max_x" {
+        return .Some(PropField.Number("r.border.xmax", 0.0f64, 1.0f64))
+    }
+    if record_ty == "Scene" && name == "render.border_min_y" {
+        return .Some(PropField.Number("r.border.ymin", 0.0f64, 1.0f64))
+    }
+    if record_ty == "Scene" && name == "render.border_max_y" {
+        return .Some(PropField.Number("r.border.ymax", 0.0f64, 1.0f64))
+    }
+    if record_ty == "Scene" && name == "render.frame_map_old" {
+        return .Some(PropField.Int("r.framapto", 1i64, 900i64))
+    }
+    if record_ty == "Scene" && name == "render.frame_map_new" {
+        return .Some(PropField.Int("r.images", 1i64, 900i64))
+    }
+    if record_ty == "Scene" && name == "render.image_settings.file_format" {
+        return .Some(PropField.Enum("r.im_format.imtype", dpa_pair_items([
+                ("TARGA", 0i64),
+                ("IRIS", 1i64),
+                ("JPEG", 4i64),
+                ("TARGA_RAW", 14i64),
+                ("PNG", 17i64),
+                ("BMP", 20i64),
+                ("HDR", 21i64),
+                ("TIFF", 22i64),
+                ("OPEN_EXR", 23i64),
+                ("FFMPEG", 24i64),
+                ("CINEON", 26i64),
+                ("DPX", 27i64),
+                ("OPEN_EXR_MULTILAYER", 28i64),
+                ("JPEG2000", 30i64),
+                ("WEBP", 35i64),
+            ])))
+    }
+    if record_ty == "Scene" && name == "render.image_settings.color_mode" {
+        return .Some(PropField.Enum("r.im_format.planes", dpa_pair_items([("BW", 8i64), ("RGB", 24i64), ("RGBA", 32i64)])))
+    }
+    if record_ty == "Scene" && name == "render.image_settings.color_depth" {
+        return .Some(PropField.Enum("r.im_format.depth", dpa_pair_items([
+                ("8", 1i64 << 1i64),
+                ("10", 1i64 << 2i64),
+                ("12", 1i64 << 3i64),
+                ("16", 1i64 << 4i64),
+                ("32", 1i64 << 6i64),
+            ])))
+    }
+    if record_ty == "Scene" && name == "render.image_settings.quality" {
+        return .Some(PropField.Int("r.im_format.quality", 0i64, 100i64))
+    }
+    if record_ty == "Scene" && name == "render.image_settings.compression" {
+        return .Some(PropField.Int("r.im_format.compress", 0i64, 100i64))
+    }
+    if record_ty == "Scene" && name == "render.image_settings.exr_codec" {
+        return .Some(PropField.Enum("r.im_format.exr_codec", dpa_pair_items([
+                ("NONE", 0i64),
+                ("PXR24", 1i64),
+                ("ZIP", 2i64),
+                ("PIZ", 3i64),
+                ("RLE", 4i64),
+                ("ZIPS", 5i64),
+                ("B44", 6i64),
+                ("B44A", 7i64),
+                ("DWAA", 8i64),
+                ("DWAB", 9i64),
+                ("HTJ2K", 10i64),
+            ])))
+    }
+    if record_ty == "Scene" && name == "render.bake.margin" {
+        return .Some(PropField.Int("r.bake.margin", 0i64, 32767i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.margin_type" {
+        return .Some(PropField.Enum("r.bake.margin_type", dpa_pair_items([("ADJACENT_FACES", 0i64), ("EXTEND", 1i64)])))
+    }
+    if record_ty == "Scene" && name == "render.bake.width" {
+        return .Some(PropField.Int("r.bake.width", 4i64, 10000i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.height" {
+        return .Some(PropField.Int("r.bake.height", 4i64, 10000i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.filepath" {
+        return .Some(PropField.Text("r.bake.filepath"))
+    }
+    if record_ty == "Scene" && name == "render.bake.type" {
+        return .Some(PropField.Enum("r.bake.type", dpa_pair_items([
+                ("NORMALS", 0i64),
+                ("DISPLACEMENT", 1i64),
+                ("VECTOR_DISPLACEMENT", 3i64),
+            ])))
+    }
+    if record_ty == "Scene" && name == "render.bake.target" {
+        return .Some(PropField.Enum("r.bake.target", dpa_pair_items([("IMAGE_TEXTURES", 0i64), ("VERTEX_COLORS", 1i64)])))
+    }
+    if record_ty == "Scene" && name == "render.bake.save_mode" {
+        return .Some(PropField.Enum("r.bake.save_mode", dpa_pair_items([("INTERNAL", 0i64), ("EXTERNAL", 1i64)])))
+    }
+    if record_ty == "Scene" && name == "render.bake.view_from" {
+        return .Some(PropField.Enum("r.bake.view_from", dpa_pair_items([("ABOVE_SURFACE", 0i64), ("ACTIVE_CAMERA", 1i64)])))
+    }
+    if record_ty == "Scene" && name == "render.bake.normal_space" {
+        return .Some(PropField.Enum("r.bake.normal_space", dpa_pair_items([("OBJECT", 2i64), ("TANGENT", 3i64)])))
+    }
+    if record_ty == "Scene" && name == "render.bake.displacement_space" {
+        return .Some(PropField.Enum("r.bake.displacement_space", dpa_pair_items([("OBJECT", 2i64), ("TANGENT", 3i64)])))
+    }
+    if record_ty == "Scene" && name == "render.bake.cage_extrusion" {
+        return .Some(PropField.Number("r.bake.cage_extrusion", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "Scene" && name == "render.bake.max_ray_distance" {
+        return .Some(PropField.Number("r.bake.max_ray_distance", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "Scene" && name == "render.bake.use_clear" {
+        return .Some(PropField.Bit("r.bake.flag", 1i64 << 0i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.use_selected_to_active" {
+        return .Some(PropField.Bit("r.bake.flag", 1i64 << 2i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.use_multires" {
+        return .Some(PropField.Bit("r.bake.flag", 1i64 << 4i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.use_lores_mesh" {
+        return .Some(PropField.Bit("r.bake.flag", 1i64 << 5i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.use_cage" {
+        return .Some(PropField.Bit("r.bake.flag", 1i64 << 8i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.use_split_materials" {
+        return .Some(PropField.Bit("r.bake.flag", 1i64 << 9i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.use_automatic_name" {
+        return .Some(PropField.Bit("r.bake.flag", 1i64 << 10i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.use_pass_emit" {
+        return .Some(PropField.Bit("r.bake.pass_filter", 1i64 << 1i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.use_pass_diffuse" {
+        return .Some(PropField.Bit("r.bake.pass_filter", 1i64 << 2i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.use_pass_glossy" {
+        return .Some(PropField.Bit("r.bake.pass_filter", 1i64 << 3i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.use_pass_transmission" {
+        return .Some(PropField.Bit("r.bake.pass_filter", 1i64 << 4i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.use_pass_direct" {
+        return .Some(PropField.Bit("r.bake.pass_filter", 1i64 << 6i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.use_pass_indirect" {
+        return .Some(PropField.Bit("r.bake.pass_filter", 1i64 << 7i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.use_pass_color" {
+        return .Some(PropField.Bit("r.bake.pass_filter", 1i64 << 8i64))
+    }
+    if record_ty == "Scene" && name == "render.bake.pass_filter" {
+        return .Some(PropField.FlagSet("r.bake.pass_filter", dpa_pair_items([
+                ("EMIT", 1i64 << 1i64),
+                ("DIFFUSE", 1i64 << 2i64),
+                ("GLOSSY", 1i64 << 3i64),
+                ("TRANSMISSION", 1i64 << 4i64),
+                ("DIRECT", 1i64 << 6i64),
+                ("INDIRECT", 1i64 << 7i64),
+                ("COLOR", 1i64 << 8i64),
+            ])))
+    }
+    if record_ty == "Scene" && name == "render.compositor_device" && (record.field("r.compositor_device") is .Some(_)) {
+        return .Some(PropField.Enum("r.compositor_device", dpa_pair_items([("CPU", 0i64), ("GPU", 1i64)])))
+    }
+    if record_ty == "Scene" && name == "render.dither_intensity" && (record.field("r.dither_intensity") is .Some(_)) {
+        return .Some(PropField.Number("r.dither_intensity", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "Scene" && name == "eevee.taa_render_samples" {
+        return .Some(PropField.Int("eevee.taa_render_samples", 1i64, 16777216i64))
+    }
+    if record_ty == "Scene" && name == "view_settings.exposure" {
+        return .Some(PropField.Number("view_settings.exposure", -32.0f64, 32.0f64))
+    }
+    if record_ty == "Scene" && name == "view_settings.gamma" {
+        return .Some(PropField.Number("view_settings.gamma", 0.0f64, 5.0f64))
+    }
+    if record_ty == "Scene" && name == "view_settings.view_transform" {
+        return .Some(PropField.Text("view_settings.view_transform"))
+    }
+    if record_ty == "Scene" && name == "view_settings.look" {
+        return .Some(PropField.Text("view_settings.look"))
+    }
+    if record_ty == "Scene" && name == "view_settings.use_curve_mapping" {
+        return .Some(PropField.Bit("view_settings.flag", 1i64 << 0i64))
+    }
+    if record_ty == "Scene" && name == "view_settings.use_white_balance" {
+        return .Some(PropField.Bit("view_settings.flag", 1i64 << 2i64))
+    }
+    if record_ty == "Scene" && name == "view_settings.white_balance_temperature" {
+        return .Some(PropField.Number("view_settings.temperature", 1800.0f64, 100_000.0f64))
+    }
+    if record_ty == "Scene" && name == "view_settings.white_balance_tint" {
+        return .Some(PropField.Number("view_settings.tint", -500.0f64, 500.0f64))
+    }
+    if record_ty == "Scene" && name == "display_settings.display_device" {
+        return .Some(PropField.Text("display_settings.display_device"))
+    }
+    if record_ty == "Scene" && name == "unit_settings.scale_length" {
+        return .Some(PropField.Number("unit.scale_length", 1e-9f64, 1e9f64))
+    }
+    if record_ty == "Scene" && name == "unit_settings.system" {
+        return .Some(PropField.Enum("unit.system", dpa_pair_items([("NONE", 0i64), ("METRIC", 1i64), ("IMPERIAL", 2i64)])))
+    }
+    if record_ty == "Scene" && name == "unit_settings.system_rotation" {
+        return .Some(PropField.Enum("unit.system_rotation", dpa_pair_items([("DEGREES", 0i64), ("RADIANS", 1i64)])))
+    }
+    if record_ty == "Scene" && name == "unit_settings.use_separate" {
+        return .Some(PropField.Bit("unit.flag", 1i64))
+    }
+    if record_ty == "Scene" && name == "unit_settings.length_unit" {
+        return .Some(PropField.Enum("unit.length_unit", dpa_pair_items([
+                ("ADAPTIVE", -1i64),
+                ("ADAPTIVE", 255i64),
+                ("KILOMETERS", 0i64),
+                ("METERS", 3i64),
+                ("CENTIMETERS", 5i64),
+                ("MILLIMETERS", 6i64),
+                ("MICROMETERS", 7i64),
+                ("MILES", 0i64),
+                ("FEET", 4i64),
+                ("INCHES", 5i64),
+                ("THOU", 6i64),
+                ("DEFAULT", 0i64),
+            ])))
+    }
+    if record_ty == "ToolSettings" && (name == "snap_elements" || name == "snap_elements_base") {
+        return .Some(PropField.FlagSet("snap_mode", dpa_pair_items([
+                ("VERTEX", 1i64 << 0i64),
+                ("EDGE", 1i64 << 1i64),
+                ("FACE", 1i64 << 2i64),
+                ("VOLUME", 1i64 << 3i64),
+                ("EDGE_MIDPOINT", 1i64 << 4i64),
+                ("EDGE_PERPENDICULAR", 1i64 << 5i64),
+                ("FACE_NEAREST", 1i64 << 6i64),
+                ("GRID", 1i64 << 7i64),
+                ("INCREMENT", 1i64 << 8i64),
+                ("FACE_PROJECT", 1i64 << 9i64),
+                ("ORIGIN", 1i64 << 10i64),
+                ("FACE_MIDPOINT", 1i64 << 11i64),
+            ])))
+    }
+    if record_ty == "ToolSettings" && name == "snap_playhead_element" && (record.field("snap_playhead_mode") is .Some(_)) {
+        return .Some(PropField.FlagSet("snap_playhead_mode", dpa_pair_items([
+                    ("FRAME", 1i64 << 0i64),
+                    ("SECOND", 1i64 << 1i64),
+                    ("MARKER", 1i64 << 2i64),
+                    ("KEY", 1i64 << 3i64),
+                    ("Strip", 1i64 << 4i64),
+                ])))
+    }
+    if record_ty == "ToolSettings" && name == "use_snap" {
+        return .Some(PropField.Bit("snap_flag", 1i64 << 0i64))
+    }
+    if record_ty == "ToolSettings" && name == "use_snap_align_rotation" {
+        return .Some(PropField.Bit("snap_flag", 1i64 << 1i64))
+    }
+    if record_ty == "ToolSettings" && name == "use_snap_peel_object" {
+        return .Some(PropField.Bit("snap_flag", 1i64 << 2i64))
+    }
+    if record_ty == "ToolSettings" && name == "use_snap_self" {
+        return .Some(PropField.InvBit("snap_flag", 1i64 << 4i64))
+    }
+    if record_ty == "ToolSettings" && name == "use_snap_grid_absolute" {
+        return .Some(PropField.Bit("snap_flag", 1i64 << 5i64))
+    }
+    if record_ty == "ToolSettings" && name == "use_snap_backface_culling" {
+        return .Some(PropField.Bit("snap_flag", 1i64 << 6i64))
+    }
+    if record_ty == "ToolSettings" && name == "snap_target" {
+        return .Some(PropField.Enum("snap_target", dpa_pair_items([("CLOSEST", 0i64), ("CENTER", 1i64), ("MEDIAN", 2i64), ("ACTIVE", 3i64)])))
+    }
+    if record_ty == "ToolSettings" && name == "double_threshold" && (record.field("doublimit") is .Some(_)) {
+        return .Some(PropField.Number("doublimit", 0.0f64, 1.0f64))
+    }
+    if record_ty == "ToolSettings" && name == "use_mesh_automerge" && (record.field("automerge") is .Some(_)) {
+        return .Some(PropField.Bit("automerge", 1i64))
+    }
+    if record_ty == "ToolSettings" && name == "proportional_size" && (record.field("proportional_size") is .Some(_)) {
+        return .Some(PropField.Number("proportional_size", 1e-5f64, 1e5f64))
+    }
+    if record_ty == "ToolSettings" && name == "transform_pivot_point" && (record.field("transform_pivot_point") is .Some(_)) {
+        return .Some(PropField.Enum("transform_pivot_point", dpa_pair_items([
+                    ("BOUNDING_BOX_CENTER", 0i64),
+                    ("CURSOR", 1i64),
+                    ("INDIVIDUAL_ORIGINS", 2i64),
+                    ("MEDIAN_POINT", 3i64),
+                    ("ACTIVE_ELEMENT", 4i64),
+                ])))
+    }
+    if record_ty == "Object" && name == "location" {
+        return .Some(PropField.Vector("loc", 3u64))
+    }
+    if record_ty == "Object" && name == "scale" {
+        return .Some(PropField.Vector(
+            if (record.field("scale") is .Some(_)) {
+                "scale"
+            } else {
+                "size"
+            }, 3u64))
+    }
+    if record_ty == "Object" && name == "rotation_euler" {
+        return .Some(PropField.Vector("rot", 3u64))
+    }
+    if record_ty == "Object" && name == "rotation_quaternion" {
+        return .Some(PropField.Vector("quat", 4u64))
+    }
+    if record_ty == "Object" && name == "delta_location" {
+        return .Some(PropField.Vector("dloc", 3u64))
+    }
+    if record_ty == "Object" && name == "delta_rotation_euler" {
+        return .Some(PropField.Vector("drot", 3u64))
+    }
+    if record_ty == "Object" && name == "delta_rotation_quaternion" {
+        return .Some(PropField.Vector("dquat", 4u64))
+    }
+    if record_ty == "Object" && name == "delta_scale" {
+        return .Some(PropField.Vector("dscale", 3u64))
+    }
+    if record_ty == "Object" && name == "rotation_mode" {
+        return .Some(PropField.Enum("rotmode", dpa_pair_items([
+                ("AXIS_ANGLE", -1i64),
+                ("QUATERNION", 0i64),
+                ("XYZ", 1i64),
+                ("XZY", 2i64),
+                ("YXZ", 3i64),
+                ("YZX", 4i64),
+                ("ZXY", 5i64),
+                ("ZYX", 6i64),
+            ])))
+    }
+    if record_ty == "Object" && name == "matrix_parent_inverse" {
+        return .Some(PropField.Vector("parentinv", 16u64))
+    }
+    if record_ty == "Object" && name == "color" {
+        return .Some(PropField.Vector("col", 4u64))
+    }
+    if record_ty == "Object" && name == "hide_viewport" {
+        return .Some(PropField.Bit(flag.clone(), 1i64))
+    }
+    if record_ty == "Object" && name == "hide_select" {
+        return .Some(PropField.Bit(flag.clone(), 2i64))
+    }
+    if record_ty == "Object" && name == "hide_render" {
+        return .Some(PropField.Bit(flag.clone(), 4i64))
+    }
+    if record_ty == "Object" && name == "visible_camera" {
+        return .Some(PropField.InvBit(flag.clone(), 1i64 << 3i64))
+    }
+    if record_ty == "Object" && name == "visible_diffuse" {
+        return .Some(PropField.InvBit(flag.clone(), 1i64 << 4i64))
+    }
+    if record_ty == "Object" && name == "visible_glossy" {
+        return .Some(PropField.InvBit(flag.clone(), 1i64 << 5i64))
+    }
+    if record_ty == "Object" && name == "visible_transmission" {
+        return .Some(PropField.InvBit(flag.clone(), 1i64 << 6i64))
+    }
+    if record_ty == "Object" && name == "visible_volume_scatter" {
+        return .Some(PropField.InvBit(flag.clone(), 1i64 << 7i64))
+    }
+    if record_ty == "Object" && name == "visible_shadow" {
+        return .Some(PropField.InvBit(flag.clone(), 1i64 << 8i64))
+    }
+    if record_ty == "Object" && name == "is_holdout" {
+        return .Some(PropField.Bit(flag.clone(), 1i64 << 9i64))
+    }
+    if record_ty == "Object" && name == "is_shadow_catcher" {
+        return .Some(PropField.Bit(flag.clone(), 1i64 << 10i64))
+    }
+    if record_ty == "Object" && name == "parent_type" {
+        return .Some(PropField.MaskedEnum("partype", 15i64, dpa_pair_items([
+                ("OBJECT", 0i64),
+                ("ARMATURE", 4i64),
+                ("LATTICE", 4i64),
+                ("VERTEX", 5i64),
+                ("VERTEX_3", 6i64),
+                ("BONE", 7i64),
+            ])))
+    }
+    if record_ty == "Object" && name == "parent_bone" {
+        return .Some(PropField.Text("parsubstr"))
+    }
+    if record_ty == "Object" && name == "parent_vertices" {
+        return .Some(PropField.IntVector(dpa_str_items(["par1", "par2", "par3"])))
+    }
+    if record_ty == "Object" && name == "show_only_shape_key" && (record.field("shapeflag") is .Some(_)) {
+        return .Some(PropField.Bit("shapeflag", 1i64))
+    }
+    if record_ty == "Object" && name == "use_shape_key_edit_mode" && (record.field("shapeflag") is .Some(_)) {
+        return .Some(PropField.Bit("shapeflag", 2i64))
+    }
+    if record_ty == "Object" && name == "pass_index" && (record.field("index") is .Some(_)) {
+        return .Some(PropField.Int("index", 0i64, 32767i64))
+    }
+    if record_ty == "Object" && name == "display_type" {
+        return .Some(PropField.Enum("dt", dpa_pair_items([
+                ("BOUNDS", 1i64),
+                ("WIRE", 2i64),
+                ("SOLID", 3i64),
+                ("TEXTURED", 5i64),
+                ("TEXTURED", 0i64),
+                ("SOLID", 4i64),
+                ("TEXTURED", 6i64),
+            ])))
+    }
+    if record_ty == "Object" && name == "empty_display_size" {
+        return .Some(PropField.Number("empty_drawsize", 0.0001f64, 1000.0f64))
+    }
+    if record_ty == "Object" && name == "empty_display_type" {
+        return .Some(PropField.Enum("empty_drawtype", dpa_pair_items([
+                ("PLAIN_AXES", 1i64),
+                ("ARROWS", 2i64),
+                ("SINGLE_ARROW", 3i64),
+                ("CIRCLE", 4i64),
+                ("CUBE", 5i64),
+                ("CONE", 6i64),
+                ("SPHERE", 7i64),
+                ("IMAGE", 8i64),
+            ])))
+    }
+    if record_ty == "Object" && name == "empty_image_offset" && (record.field("ima_ofs") is .Some(_)) {
+        return .Some(PropField.Vector("ima_ofs", 2u64))
+    }
+    if record_ty == "Camera" && name == "lens" {
+        return .Some(PropField.Number("lens", 1.0f64, dpa_max_f64))
+    }
+    if record_ty == "Camera" && name == "clip_start" {
+        return .Some(PropField.Number("clipsta", 1e-6f64, dpa_max_f64))
+    }
+    if record_ty == "Camera" && name == "clip_end" {
+        return .Some(PropField.Number("clipend", 1e-6f64, dpa_max_f64))
+    }
+    if record_ty == "Camera" && name == "ortho_scale" {
+        return .Some(PropField.Number("ortho_scale", 1e-6f64, dpa_max_f64))
+    }
+    if record_ty == "Camera" && name == "sensor_width" {
+        return .Some(PropField.Number("sensor_x", 1.0f64, dpa_max_f64))
+    }
+    if record_ty == "Camera" && name == "sensor_height" {
+        return .Some(PropField.Number("sensor_y", 1.0f64, dpa_max_f64))
+    }
+    if record_ty == "Camera" && name == "shift_x" {
+        return .Some(PropField.Number("shiftx", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "Camera" && name == "shift_y" {
+        return .Some(PropField.Number("shifty", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "Camera" && name == "type" {
+        return .Some(PropField.Enum("type", dpa_pair_items([("PERSP", 0i64), ("ORTHO", 1i64), ("PANO", 2i64), ("CUSTOM", 3i64)])))
+    }
+    if record_ty == "Camera" && name == "panorama_type" {
+        return .Some(PropField.Enum("panorama_type", dpa_pair_items([
+                ("EQUIRECTANGULAR", 0i64),
+                ("FISHEYE_EQUIDISTANT", 1i64),
+                ("FISHEYE_EQUISOLID", 2i64),
+                ("MIRRORBALL", 3i64),
+                ("FISHEYE_LENS_POLYNOMIAL", 4i64),
+                ("EQUIANGULAR_CUBEMAP_FACE", 5i64),
+                ("CENTRAL_CYLINDRICAL", 6i64),
+            ])))
+    }
+    if record_ty == "Camera" && name == "sensor_fit" {
+        return .Some(PropField.Enum("sensor_fit", dpa_pair_items([("AUTO", 0i64), ("HORIZONTAL", 1i64), ("VERTICAL", 2i64)])))
+    }
+    if record_ty == "Camera" && name == "dof.use_dof" {
+        return .Some(PropField.Bit("dof.flag", 1i64))
+    }
+    if record_ty == "Camera" && name == "dof.focus_distance" {
+        return .Some(PropField.Number("dof.focus_distance", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "Camera" && name == "dof.aperture_fstop" {
+        return .Some(PropField.Number("dof.aperture_fstop", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "Camera" && name == "dof.aperture_blades" {
+        return .Some(PropField.Int("dof.aperture_blades", 0i64, 16i64))
+    }
+    if record_ty == "Camera" && name == "dof.aperture_rotation" {
+        return .Some(PropField.Number(
+            "dof.aperture_rotation",
+            -std.f64.PI,
+            std.f64.PI))
+    }
+    if record_ty == "Camera" && name == "dof.aperture_ratio" {
+        return .Some(PropField.Number("dof.aperture_ratio", 0.01f64, dpa_max_f64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "type" {
+        return .Some(PropField.Enum("type", dpa_pair_items([("POINT", 0i64), ("SUN", 1i64), ("SPOT", 2i64), ("AREA", 4i64)])))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "energy" {
+        return .Some(PropField.Number(
+            if (record.field("energy_new") is .Some(_)) {
+                "energy_new"
+            } else {
+                "energy"
+            },
+            -dpa_max_f64,
+            dpa_max_f64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "color" {
+        return .Some(PropField.Color(dpa_str_items(["r", "g", "b"])))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "size" {
+        return .Some(PropField.Number("area_size", 0.0f64, dpa_max_f64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "size_y" {
+        return .Some(PropField.Number("area_sizey", 0.0f64, dpa_max_f64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "angle" {
+        return .Some(PropField.Number("sun_angle", 0.0f64, std.f64.PI))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "shadow_soft_size" {
+        return .Some(PropField.Number("radius", 0.0f64, dpa_max_f64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "spot_blend" {
+        return .Some(PropField.Number("spotblend", 0.0f64, 1.0f64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "spot_size" {
+        return .Some(PropField.Number("spotsize", 0.0f64, std.f64.PI))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "use_shadow" {
+        return .Some(PropField.Bit("mode", 1i64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "spread" {
+        return .Some(PropField.Number("area_spread", 0.0f64, std.f64.PI))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "temperature" {
+        return .Some(PropField.Number("temperature", 0.0f64, dpa_max_f64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "shape" {
+        return .Some(PropField.Enum("area_shape", dpa_pair_items([("SQUARE", 0i64), ("RECTANGLE", 1i64), ("DISK", 4i64), ("ELLIPSE", 5i64)])))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "use_soft_falloff" {
+        return .Some(PropField.Bit("mode", 1i64 << 21i64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "use_temperature" {
+        return .Some(PropField.Bit("mode", 1i64 << 24i64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "normalize" {
+        return .Some(PropField.InvBit("mode", 1i64 << 25i64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "diffuse_factor" {
+        return .Some(PropField.Number("diff_fac", 0.0f64, dpa_max_f64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "specular_factor" {
+        return .Some(PropField.Number("spec_fac", 0.0f64, dpa_max_f64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "transmission_factor" {
+        return .Some(PropField.Number("transmission_fac", 0.0f64, dpa_max_f64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "volume_factor" {
+        return .Some(PropField.Number("volume_fac", 0.0f64, dpa_max_f64))
+    }
+    if (record_ty == "Lamp" || record_ty == "Light") && name == "exposure" {
+        return .Some(PropField.Number("exposure", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "World" && name == "color" {
+        return .Some(PropField.Color(dpa_str_items(["horr", "horg", "horb"])))
+    }
+    if record_ty == "Material" && name == "diffuse_color" {
+        return .Some(PropField.Color(dpa_str_items(["r", "g", "b", "a"])))
+    }
+    if record_ty == "Material" && name == "roughness" {
+        return .Some(PropField.Number("roughness", 0.0f64, 1.0f64))
+    }
+    if record_ty == "Material" && name == "metallic" {
+        return .Some(PropField.Number("metallic", 0.0f64, 1.0f64))
+    }
+    if record_ty == "Material" && name == "alpha" {
+        return .Some(PropField.Number("alpha", 0.0f64, 1.0f64))
+    }
+    if record_ty == "Material" && name == "surface_render_method" {
+        return .Some(PropField.Enum("surface_render_method", dpa_pair_items([("DITHERED", 0i64), ("BLENDED", 1i64)])))
+    }
+    if record_ty == "Material" && name == "blend_method" {
+        return .Some(PropField.Enum("blend_method", dpa_pair_items([("OPAQUE", 0i64), ("CLIP", 3i64), ("HASHED", 4i64), ("BLEND", 5i64)])))
+    }
+    if record_ty == "Material" && name == "displacement_method" {
+        return .Some(PropField.Enum("displacement_method", dpa_pair_items([("BUMP", 0i64), ("DISPLACEMENT", 1i64), ("BOTH", 2i64)])))
+    }
+    if record_ty == "Material" && name == "thickness_mode" {
+        return .Some(PropField.Enum("thickness_mode", dpa_pair_items([("SPHERE", 0i64), ("SLAB", 1i64)])))
+    }
+    if record_ty == "Material" && name == "volume_intersection_method" {
+        return .Some(PropField.Enum("volume_intersection_method", dpa_pair_items([("FAST", 0i64), ("ACCURATE", 1i64)])))
+    }
+    if record_ty == "Material" && name == "alpha_threshold" {
+        return .Some(PropField.Number("alpha_threshold", 0.0f64, 1.0f64))
+    }
+    if record_ty == "Material" && name == "refraction_depth" {
+        return .Some(PropField.Number("refract_depth", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "Material" && name == "use_backface_culling" {
+        return .Some(PropField.Bit("blend_flag", 1i64 << 0i64))
+    }
+    if record_ty == "Material" && name == "use_backface_culling_shadow" {
+        return .Some(PropField.Bit("blend_flag", 1i64 << 7i64))
+    }
+    if record_ty == "Material" && name == "use_backface_culling_lightprobe_volume" {
+        return .Some(PropField.Bit("blend_flag", 1i64 << 5i64))
+    }
+    if record_ty == "Material" && name == "specular_intensity" {
+        return .Some(PropField.Number("spec", 0.0f64, 1.0f64))
+    }
+    if record_ty == "Material" && name == "specular_color" {
+        return .Some(PropField.Color(dpa_str_items(["specr", "specg", "specb"])))
+    }
+    if record_ty == "Material" && name == "pass_index" {
+        return .Some(PropField.Int("index", 0i64, 32767i64))
+    }
+    if record_ty == "Collection" && name == "hide_viewport" {
+        return .Some(PropField.Bit("flag", 1i64))
+    }
+    if record_ty == "Collection" && name == "hide_select" {
+        return .Some(PropField.Bit("flag", 2i64))
+    }
+    if record_ty == "Collection" && name == "hide_render" {
+        return .Some(PropField.Bit("flag", 8i64))
+    }
+    if record_ty == "LayerCollection" && name == "exclude" {
+        return .Some(PropField.Bit("flag", 1i64 << 4i64))
+    }
+    if record_ty == "LayerCollection" && name == "holdout" {
+        return .Some(PropField.Bit("flag", 1i64 << 5i64))
+    }
+    if record_ty == "LayerCollection" && name == "indirect_only" {
+        return .Some(PropField.Bit("flag", 1i64 << 6i64))
+    }
+    if record_ty == "LayerCollection" && name == "hide_viewport" {
+        return .Some(PropField.Bit("flag", 1i64 << 7i64))
+    }
+    if record_ty == "Collection" && name == "instance_offset" {
+        return .Some(PropField.Vector(
+            if (record.field("instance_offset") is .Some(_)) {
+                "instance_offset"
+            } else {
+                "dupli_ofs"
+            }, 3u64))
+    }
+    if record_ty == "Text" && name == "use_module" {
+        return .Some(PropField.Bit("flags", 16i64))
+    }
+    if record_ty == "Volume" && name == "is_sequence" {
+        return .Some(PropField.Bit("is_sequence", 1i64))
+    }
+    if record_ty == "Volume" && name == "frame_start" {
+        return .Some(PropField.Int("frame_start", -1_048_574i64, 1_048_574i64))
+    }
+    if record_ty == "Volume" && name == "frame_duration" {
+        return .Some(PropField.Int("frame_duration", 0i64, 1_048_574i64))
+    }
+    if record_ty == "Volume" && name == "frame_offset" {
+        return .Some(PropField.Int("frame_offset", -1_048_574i64, 1_048_574i64))
+    }
+    if record_ty == "Volume" && name == "sequence_mode" {
+        return .Some(PropField.Enum("sequence_mode", dpa_pair_items([("CLIP", 0i64), ("EXTEND", 1i64), ("REPEAT", 2i64), ("PING_PONG", 3i64)])))
+    }
+    if record_ty == "Image" && name == "colorspace_settings.name" {
+        return .Some(PropField.Text("colorspace_settings.name"))
+    }
+    if record_ty == "Image" && name == "generated_color" {
+        return .Some(PropField.Vector("gen_color", 4u64))
+    }
+    if record_ty == "Image" && name == "source" {
+        return .Some(PropField.Enum("source", dpa_pair_items([
+                ("FILE", 1i64),
+                ("SEQUENCE", 2i64),
+                ("MOVIE", 3i64),
+                ("GENERATED", 4i64),
+                ("VIEWER", 5i64),
+                ("TILED", 6i64),
+            ])))
+    }
+    if record_ty == "bNode" && name == "label" {
+        return .Some(PropField.Text("label"))
+    }
+    if record_ty == "bNode" && name == "location" {
+        return .Some(PropField.NodeLocation)
+    }
+    if record_ty == "bNode" && name == "width" {
+        return .Some(PropField.Number("width", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "bNode" && name == "mute" {
+        return .Some(PropField.Bit("flag", 1i64 << 9i64))
+    }
+    if record_ty == "bConstraint" && name == "influence" {
+        return .Some(PropField.Number("enforce", 0.0f64, 1.0f64))
+    }
+    if record_ty == "bConstraint" && name == "head_tail" {
+        return .Some(PropField.Number("headtail", 0.0f64, 1.0f64))
+    }
+    if record_ty == "bConstraint" && name == "mute" {
+        return .Some(PropField.Bit("flag", 1i64 << 9i64))
+    }
+    if record_ty == "FCurve" && name == "mute" {
+        return .Some(PropField.Bit("flag", 1i64 << 4i64))
+    }
+    if record_ty == "FCurve" && name == "array_index" {
+        return .Some(PropField.Int("array_index", 0i64, 2147483647i64))
+    }
+    if record_ty == "TimeMarker" && name == "frame" {
+        return .Some(PropField.Int("frame", -1_048_574i64, 1_048_574i64))
+    }
+    if record_ty == "TimeMarker" && name == "select" {
+        return .Some(PropField.Bit("flag", 1i64))
+    }
+    if record_ty == "bDeformGroup" && name == "lock_weight" {
+        return .Some(PropField.Bit("flag", 1i64))
+    }
+    if record_ty == "Key" && name == "use_relative" {
+        return .Some(PropField.Enum("type", dpa_pair_items([("0", 0i64), ("1", 1i64)])))
+    }
+    if record_ty == "Key" && name == "eval_time" {
+        return .Some(PropField.Number("ctime", -1048574.0f64, 1048574.0f64))
+    }
+    if record_ty == "KeyBlock" && name == "value" {
+        return .Some(PropField.Number("curval", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "KeyBlock" && name == "slider_min" {
+        return .Some(PropField.Number("slidermin", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "KeyBlock" && name == "slider_max" {
+        return .Some(PropField.Number("slidermax", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "KeyBlock" && name == "mute" {
+        return .Some(PropField.Bit("flag", 1i64))
+    }
+    if record_ty == "KeyBlock" && name == "vertex_group" {
+        return .Some(PropField.Text("vgroup"))
+    }
+    if record_ty == "KeyBlock" && name == "interpolation" {
+        return .Some(PropField.Enum("type", dpa_pair_items([
+                ("KEY_LINEAR", 0i64),
+                ("KEY_CARDINAL", 1i64),
+                ("KEY_BSPLINE", 2i64),
+                ("KEY_CATMULL_ROM", 3i64),
+            ])))
+    }
+    if record_ty == "SoftBody" && name == "mass" {
+        return .Some(PropField.Number("nodemass", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "SoftBody" && name == "vertex_group_mass" {
+        return .Some(PropField.Text("namedVG_Mass"))
+    }
+    if record_ty == "SoftBody" && name == "gravity" {
+        return .Some(PropField.Number("grav", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "SoftBody" && name == "friction" {
+        return .Some(PropField.Number("mediafrict", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "SoftBody" && name == "error_threshold" {
+        return .Some(PropField.Number("rklimit", 0.001f64, 10.0f64))
+    }
+    if record_ty == "SoftBody" && name == "speed" {
+        return .Some(PropField.Number("physics_speed", 0.01f64, 100.0f64))
+    }
+    if record_ty == "SoftBody" && name == "goal_spring" {
+        return .Some(PropField.Number("goalspring", 0.0f64, 0.999f64))
+    }
+    if record_ty == "SoftBody" && name == "goal_friction" {
+        return .Some(PropField.Number("goalfrict", 0.0f64, 50.0f64))
+    }
+    if record_ty == "SoftBody" && name == "goal_min" {
+        return .Some(PropField.Number("mingoal", 0.0f64, 1.0f64))
+    }
+    if record_ty == "SoftBody" && name == "goal_max" {
+        return .Some(PropField.Number("maxgoal", 0.0f64, 1.0f64))
+    }
+    if record_ty == "SoftBody" && name == "goal_default" {
+        return .Some(PropField.Number("defgoal", 0.0f64, 1.0f64))
+    }
+    if record_ty == "SoftBody" && name == "pull" {
+        return .Some(PropField.Number("inspring", 0.0f64, 0.999f64))
+    }
+    if record_ty == "SoftBody" && name == "push" {
+        return .Some(PropField.Number("inpush", 0.0f64, 0.999f64))
+    }
+    if record_ty == "SoftBody" && name == "damping" {
+        return .Some(PropField.Number("infrict", 0.0f64, 50.0f64))
+    }
+    if record_ty == "SoftBody" && name == "vertex_group_spring" {
+        return .Some(PropField.Text("namedVG_Spring_K"))
+    }
+    if record_ty == "SoftBody" && name == "bend" {
+        return .Some(PropField.Number("secondspring", 0.0f64, 10.0f64))
+    }
+    if record_ty == "SoftBody" && name == "shear" {
+        return .Some(PropField.Number("shearstiff", 0.0f64, 1.0f64))
+    }
+    if record_ty == "SoftBody" && name == "aero" {
+        return .Some(PropField.Int("aeroedge", 0i64, 30000i64))
+    }
+    if record_ty == "SoftBody" && name == "plastic" {
+        return .Some(PropField.Int("plastic", 0i64, 100i64))
+    }
+    if record_ty == "SoftBody" && name == "step_min" {
+        return .Some(PropField.Int("minloops", 0i64, 30000i64))
+    }
+    if record_ty == "SoftBody" && name == "step_max" {
+        return .Some(PropField.Int("maxloops", 0i64, 30000i64))
+    }
+    if record_ty == "SoftBody" && name == "choke" {
+        return .Some(PropField.Int("choke", 0i64, 100i64))
+    }
+    if record_ty == "Bone" && name == "head" {
+        return .Some(PropField.Vector("head", 3u64))
+    }
+    if record_ty == "Bone" && name == "tail" {
+        return .Some(PropField.Vector("tail", 3u64))
+    }
+    if record_ty == "Bone" && name == "roll" {
+        return .Some(PropField.Number("roll", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "Bone" && name == "length" {
+        return .Some(PropField.Number("length", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "Bone" && name == "select" {
+        return .Some(PropField.Bit("flag", 1i64 << 0i64))
+    }
+    if record_ty == "Bone" && name == "use_connect" {
+        return .Some(PropField.Bit("flag", 1i64 << 4i64))
+    }
+    if record_ty == "Bone" && name == "use_deform" {
+        return .Some(PropField.InvBit("flag", 1i64 << 12i64))
+    }
+    if record_ty == "bPoseChannel" && name == "select" {
+        return .Some(PropField.Bit("flag", 1i64 << 6i64))
+    }
+    if record_ty == "bPoseChannel" && name == "location" {
+        return .Some(PropField.Vector("loc", 3u64))
+    }
+    if record_ty == "bPoseChannel" && name == "scale" {
+        return .Some(PropField.Vector(
+            if (record.field("scale") is .Some(_)) {
+                "scale"
+            } else {
+                "size"
+            }, 3u64))
+    }
+    if record_ty == "bPoseChannel" && name == "rotation_euler" {
+        return .Some(PropField.Vector("eul", 3u64))
+    }
+    if record_ty == "bPoseChannel" && name == "rotation_quaternion" {
+        return .Some(PropField.Vector("quat", 4u64))
+    }
+    if record_ty == "bPoseChannel" && name == "rotation_mode" {
+        return .Some(PropField.Enum("rotmode", dpa_pair_items([
+                ("AXIS_ANGLE", -1i64),
+                ("QUATERNION", 0i64),
+                ("XYZ", 1i64),
+                ("XZY", 2i64),
+                ("YXZ", 3i64),
+                ("YZX", 4i64),
+                ("ZXY", 5i64),
+                ("ZYX", 6i64),
+            ])))
+    }
+    if name == "show_render" && std.text.ends_with(record_ty, "ModifierData") {
+        return .Some(PropField.Bit(
+            if record_ty == "ModifierData" {
+                "mode"
+            } else {
+                "modifier.mode"
+            },
+            2i64))
+    }
+    if name == "show_viewport" && std.text.ends_with(record_ty, "ModifierData") {
+        return .Some(PropField.Bit(
+            if record_ty == "ModifierData" {
+                "mode"
+            } else {
+                "modifier.mode"
+            },
+            1i64))
+    }
+    if record_ty == "SubsurfModifierData" && name == "levels" {
+        return .Some(PropField.Int("levels", 0i64, 11i64))
+    }
+    if record_ty == "SubsurfModifierData" && name == "render_levels" {
+        return .Some(PropField.Int("renderLevels", 0i64, 11i64))
+    }
+    if record_ty == "MultiresModifierData" && name == "levels" {
+        return .Some(PropField.Int("lvl", 0i64, 11i64))
+    }
+    if record_ty == "MultiresModifierData" && name == "render_levels" {
+        return .Some(PropField.Int("renderlvl", 0i64, 11i64))
+    }
+    if record_ty == "SubsurfModifierData" && name == "subdivision_type" {
+        return .Some(PropField.Enum("subdivType", dpa_pair_items([("CATMULL_CLARK", 0i64), ("SIMPLE", 1i64)])))
+    }
+    if record_ty == "SolidifyModifierData" && name == "thickness" {
+        return .Some(PropField.Number("offset", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "SolidifyModifierData" && name == "offset" {
+        return .Some(PropField.Number("offset_fac", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "SolidifyModifierData" && name == "use_rim" {
+        return .Some(PropField.Bit("flag", 1i64 << 0i64))
+    }
+    if record_ty == "SolidifyModifierData" && name == "use_even_offset" {
+        return .Some(PropField.Bit("flag", 1i64 << 1i64))
+    }
+    if record_ty == "SolidifyModifierData" && name == "use_quality_normals" {
+        return .Some(PropField.Bit("flag", 1i64 << 2i64))
+    }
+    if record_ty == "SolidifyModifierData" && name == "invert_vertex_group" {
+        return .Some(PropField.Bit("flag", 1i64 << 3i64))
+    }
+    if record_ty == "SolidifyModifierData" && name == "use_flat_faces" {
+        return .Some(PropField.Bit("flag", 1i64 << 4i64))
+    }
+    if record_ty == "SolidifyModifierData" && name == "use_flip_normals" {
+        return .Some(PropField.Bit("flag", 1i64 << 5i64))
+    }
+    if record_ty == "SolidifyModifierData" && name == "use_rim_only" {
+        return .Some(PropField.Bit("flag", 1i64 << 6i64))
+    }
+    if record_ty == "SolidifyModifierData" && name == "material_offset" {
+        return .Some(PropField.Int("mat_ofs", -32768i64, 32767i64))
+    }
+    if record_ty == "SolidifyModifierData" && name == "material_offset_rim" {
+        return .Some(PropField.Int("mat_ofs_rim", -32768i64, 32767i64))
+    }
+    if record_ty == "ArrayModifierData" && name == "count" {
+        return .Some(PropField.Int("count", 1i64, 2147483647i64))
+    }
+    if record_ty == "ArrayModifierData" && name == "fit_type" {
+        return .Some(PropField.Enum("fit_type", dpa_pair_items([("FIXED_COUNT", 0i64), ("FIT_LENGTH", 1i64), ("FIT_CURVE", 2i64)])))
+    }
+    if record_ty == "ArrayModifierData" && name == "fit_length" {
+        return .Some(PropField.Number("length", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "ArrayModifierData" && name == "use_constant_offset" {
+        return .Some(PropField.Bit("offset_type", 1i64 << 0i64))
+    }
+    if record_ty == "ArrayModifierData" && name == "use_relative_offset" {
+        return .Some(PropField.Bit("offset_type", 1i64 << 1i64))
+    }
+    if record_ty == "ArrayModifierData" && name == "use_object_offset" {
+        return .Some(PropField.Bit("offset_type", 1i64 << 2i64))
+    }
+    if record_ty == "ArrayModifierData" && name == "constant_offset_displace" {
+        return .Some(PropField.Vector("offset", 3u64))
+    }
+    if record_ty == "ArrayModifierData" && name == "relative_offset_displace" {
+        return .Some(PropField.Vector("scale", 3u64))
+    }
+    if record_ty == "ArrayModifierData" && name == "use_merge_vertices" {
+        return .Some(PropField.Bit("flags", 1i64 << 0i64))
+    }
+    if record_ty == "ArrayModifierData" && name == "use_merge_vertices_cap" {
+        return .Some(PropField.Bit("flags", 1i64 << 1i64))
+    }
+    if record_ty == "ArrayModifierData" && name == "merge_threshold" {
+        return .Some(PropField.Number("merge_dist", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "BevelModifierData" && (name == "width" || name == "width_pct") {
+        return .Some(PropField.Number("value", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "BevelModifierData" && name == "segments" {
+        return .Some(PropField.Int("res", 1i64, 1000i64))
+    }
+    if record_ty == "BevelModifierData" && name == "profile" {
+        return .Some(PropField.Number("profile", 0.0f64, 1.0f64))
+    }
+    if record_ty == "BevelModifierData" && name == "angle_limit" {
+        return .Some(PropField.Number("bevel_angle", 0.0f64, std.f64.PI))
+    }
+    if record_ty == "BevelModifierData" && name == "affect" {
+        return .Some(PropField.Enum("affect_type", dpa_pair_items([("VERTICES", 0i64), ("EDGES", 1i64)])))
+    }
+    if record_ty == "BevelModifierData" && name == "offset_type" {
+        return .Some(PropField.Enum("val_flags", dpa_pair_items([
+                ("OFFSET", 0i64),
+                ("WIDTH", 1i64),
+                ("DEPTH", 2i64),
+                ("PERCENT", 3i64),
+                ("ABSOLUTE", 4i64),
+            ])))
+    }
+    if record_ty == "BevelModifierData" && name == "limit_method" {
+        return .Some(PropField.Enum("lim_flags", dpa_pair_items([("NONE", 0i64), ("VGROUP", 4i64), ("ANGLE", 8i64), ("WEIGHT", 16i64)])))
+    }
+    if record_ty == "BevelModifierData" && name == "invert_vertex_group" {
+        return .Some(PropField.Bit("flags", 1i64 << 2i64))
+    }
+    if record_ty == "BevelModifierData" && name == "use_clamp_overlap" {
+        return .Some(PropField.InvBit("flags", 1i64 << 13i64))
+    }
+    if record_ty == "BevelModifierData" && name == "loop_slide" {
+        return .Some(PropField.InvBit("flags", 1i64 << 14i64))
+    }
+    if record_ty == "BevelModifierData" && name == "harden_normals" {
+        return .Some(PropField.Bit("flags", -32768i64))
+    }
+    if record_ty == "BevelModifierData" && name == "material" {
+        return .Some(PropField.Int("mat", -1i64, 32767i64))
+    }
+    if record_ty == "MirrorModifierData" && name == "use_clip" {
+        return .Some(PropField.Bit("flag", 1i64 << 0i64))
+    }
+    if record_ty == "MirrorModifierData" && name == "use_mirror_u" {
+        return .Some(PropField.Bit("flag", 1i64 << 1i64))
+    }
+    if record_ty == "MirrorModifierData" && name == "use_mirror_v" {
+        return .Some(PropField.Bit("flag", 1i64 << 2i64))
+    }
+    if record_ty == "MirrorModifierData" && name == "use_axis" {
+        return .Some(PropField.BoolBits("flag", dpa_i64_items([1i64 << 3i64, 1i64 << 4i64, 1i64 << 5i64])))
+    }
+    if record_ty == "MirrorModifierData" && name == "use_mirror_vertex_groups" {
+        return .Some(PropField.Bit("flag", 1i64 << 6i64))
+    }
+    if record_ty == "MirrorModifierData" && name == "use_mirror_merge" {
+        return .Some(PropField.InvBit("flag", 1i64 << 7i64))
+    }
+    if record_ty == "MirrorModifierData" && name == "use_bisect_axis" {
+        return .Some(PropField.BoolBits("flag", dpa_i64_items([1i64 << 8i64, 1i64 << 9i64, 1i64 << 10i64])))
+    }
+    if record_ty == "MirrorModifierData" && name == "use_bisect_flip_axis" {
+        return .Some(PropField.BoolBits("flag", dpa_i64_items([1i64 << 11i64, 1i64 << 12i64, 1i64 << 13i64])))
+    }
+    if record_ty == "MirrorModifierData" && name == "merge_threshold" {
+        return .Some(PropField.Number("tolerance", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "MirrorModifierData" && name == "bisect_threshold" {
+        return .Some(PropField.Number("bisect_threshold", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "MeshSeqCacheModifierData" && name == "object_path" {
+        return .Some(PropField.Text("object_path"))
+    }
+    if record_ty == "MeshSeqCacheModifierData" && name == "use_vertex_interpolation" {
+        return .Some(PropField.Bit("read_flag", 1i64 << 4i64))
+    }
+    if record_ty == "MeshSeqCacheModifierData" && name == "velocity_scale" {
+        return .Some(PropField.Number("velocity_scale", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "CacheFile" && name == "filepath" {
+        return .Some(PropField.Text("filepath"))
+    }
+    if record_ty == "CacheFile" && name == "is_sequence" {
+        return .Some(PropField.Bit("is_sequence", 1i64))
+    }
+    if record_ty == "CacheFile" && name == "override_frame" {
+        return .Some(PropField.Bit("override_frame", 1i64))
+    }
+    if record_ty == "CacheFile" && name == "frame" {
+        return .Some(PropField.Number("frame", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "CacheFile" && name == "frame_offset" {
+        return .Some(PropField.Number("frame_offset", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "CacheFile" && name == "scale" {
+        return .Some(PropField.Number("scale", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "CacheFile" && name == "velocity_name" {
+        return .Some(PropField.Text("velocity_name"))
+    }
+    if record_ty == "CacheFile" && name == "velocity_unit" {
+        return .Some(PropField.Enum("velocity_unit", dpa_pair_items([("FRAME", 0i64), ("SECOND", 1i64)])))
+    }
+    if record_ty == "DisplaceModifierData" && name == "strength" {
+        return .Some(PropField.Number("strength", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "DisplaceModifierData" && name == "mid_level" {
+        return .Some(PropField.Number("midlevel", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "DisplaceModifierData" && name == "direction" {
+        return .Some(PropField.Enum("direction", dpa_pair_items([
+                ("X", 0i64),
+                ("Y", 1i64),
+                ("Z", 2i64),
+                ("NORMAL", 3i64),
+                ("RGB_TO_XYZ", 4i64),
+                ("CUSTOM_NORMAL", 5i64),
+            ])))
+    }
+    if record_ty == "DisplaceModifierData" && name == "space" {
+        return .Some(PropField.Enum("space", dpa_pair_items([("LOCAL", 0i64), ("GLOBAL", 1i64)])))
+    }
+    if record_ty == "DisplaceModifierData" && name == "invert_vertex_group" {
+        return .Some(PropField.Bit("flag", 1i64))
+    }
+    if record_ty == "SimpleDeformModifierData" && name == "deform_method" {
+        return .Some(PropField.Enum("mode", dpa_pair_items([("TWIST", 1i64), ("BEND", 2i64), ("TAPER", 3i64), ("STRETCH", 4i64)])))
+    }
+    if record_ty == "SimpleDeformModifierData" && name == "deform_axis" {
+        return .Some(PropField.Enum("deform_axis", dpa_pair_items([("X", 0i64), ("Y", 1i64), ("Z", 2i64)])))
+    }
+    if record_ty == "SimpleDeformModifierData" && (name == "factor" || name == "angle") {
+        return .Some(PropField.Number("factor", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "SimpleDeformModifierData" && name == "limits" {
+        return .Some(PropField.Vector("limit", 2u64))
+    }
+    if record_ty == "SimpleDeformModifierData" && name == "vertex_group" {
+        return .Some(PropField.Text("vgroup_name"))
+    }
+    if record_ty == "SimpleDeformModifierData" && name == "invert_vertex_group" {
+        return .Some(PropField.Bit("flag", 1i64))
+    }
+    if record_ty == "ArmatureModifierData" && name == "use_vertex_groups" {
+        return .Some(PropField.Bit("deformflag", 1i64 << 0i64))
+    }
+    if record_ty == "ArmatureModifierData" && name == "use_bone_envelopes" {
+        return .Some(PropField.Bit("deformflag", 1i64 << 1i64))
+    }
+    if record_ty == "ArmatureModifierData" && name == "use_deform_preserve_volume" {
+        return .Some(PropField.Bit("deformflag", 1i64 << 2i64))
+    }
+    if record_ty == "ArmatureModifierData" && name == "use_multi_modifier" {
+        return .Some(PropField.Bit("deformflag", 1i64 << 3i64))
+    }
+    if record_ty == "ArmatureModifierData" && name == "invert_vertex_group" {
+        return .Some(PropField.Bit("deformflag", 1i64 << 4i64))
+    }
+    if record_ty == "OceanModifierData" && name == "geometry_mode" {
+        return .Some(PropField.Enum("geometry_mode", dpa_pair_items([("GENERATE", 0i64), ("DISPLACE", 1i64)])))
+    }
+    if record_ty == "OceanModifierData" && name == "resolution" {
+        return .Some(PropField.Int("resolution", 1i64, 1024i64))
+    }
+    if record_ty == "OceanModifierData" && name == "viewport_resolution" {
+        return .Some(PropField.Int("viewport_resolution", 1i64, 1024i64))
+    }
+    if record_ty == "OceanModifierData" && name == "spatial_size" {
+        return .Some(PropField.Int("spatial_size", 1i64, 10000i64))
+    }
+    if record_ty == "OceanModifierData" && name == "wind_velocity" {
+        return .Some(PropField.Number("wind_velocity", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "OceanModifierData" && name == "damping" {
+        return .Some(PropField.Number("damp", 0.0f64, 1.0f64))
+    }
+    if record_ty == "OceanModifierData" && name == "wave_scale_min" {
+        return .Some(PropField.Number("smallest_wave", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "OceanModifierData" && name == "depth" {
+        return .Some(PropField.Number("depth", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "OceanModifierData" && name == "wave_alignment" {
+        return .Some(PropField.Number("wave_alignment", 0.0f64, 1.0f64))
+    }
+    if record_ty == "OceanModifierData" && name == "wave_direction" {
+        return .Some(PropField.Number("wave_direction", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "OceanModifierData" && name == "wave_scale" {
+        return .Some(PropField.Number("wave_scale", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "OceanModifierData" && name == "choppiness" {
+        return .Some(PropField.Number("chop_amount", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "OceanModifierData" && name == "time" {
+        return .Some(PropField.Number("time", -dpa_max_f64, dpa_max_f64))
+    }
+    if record_ty == "OceanModifierData" && name == "repeat_x" {
+        return .Some(PropField.Int("repeat_x", 1i64, 1024i64))
+    }
+    if record_ty == "OceanModifierData" && name == "repeat_y" {
+        return .Some(PropField.Int("repeat_y", 1i64, 1024i64))
+    }
+    if record_ty == "OceanModifierData" && name == "random_seed" {
+        return .Some(PropField.Int("seed", 0i64, 2147483647i64))
+    }
+    if record_ty == "OceanModifierData" && name == "size" {
+        return .Some(PropField.Number("size", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "OceanModifierData" && name == "use_foam" {
+        return .Some(PropField.Bit("flag", 1i64 << 0i64))
+    }
+    if record_ty == "OceanModifierData" && name == "use_normals" {
+        return .Some(PropField.Bit("flag", 1i64 << 1i64))
+    }
+    if record_ty == "OceanModifierData" && name == "foam_layer_name" {
+        return .Some(PropField.Text("foamlayername"))
+    }
+    if record_ty == "DataTransferModifierData" && name == "use_object_transform" {
+        return .Some(PropField.Bit("flags", 1i64 << 0i64))
+    }
+    if record_ty == "DataTransferModifierData" && name == "use_max_distance" {
+        return .Some(PropField.Bit("flags", 1i64 << 1i64))
+    }
+    if record_ty == "DataTransferModifierData" && name == "invert_vertex_group" {
+        return .Some(PropField.Bit("flags", 1i64 << 2i64))
+    }
+    if record_ty == "DataTransferModifierData" && name == "max_distance" {
+        return .Some(PropField.Number("map_max_distance", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "DataTransferModifierData" && name == "ray_radius" {
+        return .Some(PropField.Number("map_ray_radius", 0.0f64, dpa_max_f64))
+    }
+    if record_ty == "DataTransferModifierData" && name == "islands_precision" {
+        return .Some(PropField.Number("islands_precision", 0.0f64, 1.0f64))
+    }
+    if record_ty == "DataTransferModifierData" && name == "mix_factor" {
+        return .Some(PropField.Number("mix_factor", 0.0f64, 1.0f64))
+    }
+    if record_ty == "DataTransferModifierData" && name == "mix_mode" {
+        return .Some(PropField.Enum("mix_mode", dpa_pair_items([
+                ("REPLACE", 0i64),
+                ("ABOVE_THRESHOLD", 1i64),
+                ("BELOW_THRESHOLD", 2i64),
+                ("MIX", 16i64),
+                ("ADD", 17i64),
+                ("SUB", 18i64),
+                ("MUL", 19i64),
+            ])))
+    }
+    if record_ty == "DataTransferModifierData" && name == "vert_mapping" {
+        return .Some(PropField.Enum("vmap_mode", dpa_pair_items([
+                ("TOPOLOGY", 0x0F00_0000i64),
+                ("NEAREST", 0x0100_0110i64),
+                ("EDGE_NEAREST", 0x0100_0120i64),
+                ("EDGEINTERP_NEAREST", 0x0100_0520i64),
+                ("POLY_NEAREST", 0x0100_0180i64),
+                ("POLYINTERP_NEAREST", 0x0100_0580i64),
+                ("POLYINTERP_VNORPROJ", 0x0100_0680i64),
+                ("PROJECTED_FACE_INTERPOLATED", 0x0100_0680i64),
+            ])))
+    }
+    if record_ty == "DataTransferModifierData" && name == "edge_mapping" {
+        return .Some(PropField.Enum("emap_mode", dpa_pair_items([
+                ("TOPOLOGY", 0x0F00_0000i64),
+                ("VERT_NEAREST", 0x0200_0110i64),
+                ("NEAREST", 0x0200_0120i64),
+                ("POLY_NEAREST", 0x0200_0180i64),
+                ("EDGEINTERP_VNORPROJ", 0x0200_0610i64),
+            ])))
+    }
+    if record_ty == "DataTransferModifierData" && name == "loop_mapping" {
+        return .Some(PropField.Enum("lmap_mode", dpa_pair_items([
+                ("TOPOLOGY", 0x0F00_0000i64),
+                ("NEAREST_NORMAL", 0x0400_0950i64),
+                ("NEAREST_POLYNOR", 0x0400_0990i64),
+                ("NEAREST_POLY", 0x0400_0180i64),
+                ("POLYINTERP_NEAREST", 0x0400_0580i64),
+                ("POLYINTERP_LNORPROJ", 0x0400_0680i64),
+                ("PROJECTED_FACE_INTERPOLATED", 0x0400_0680i64),
+            ])))
+    }
+    if record_ty == "DataTransferModifierData" && name == "poly_mapping" {
+        return .Some(PropField.Enum("pmap_mode", dpa_pair_items([
+                ("TOPOLOGY", 0x0F00_0000i64),
+                ("NEAREST", 0x0800_0180i64),
+                ("NORMAL", 0x0800_0880i64),
+                ("POLYINTERP_PNORPROJ", 0x0800_0680i64),
+                ("PROJECTED_FACE_INTERPOLATED", 0x0800_0680i64),
+            ])))
+    }
+    if record_ty == "MaskModifierData" && (name == "vertex_group" || name == "vgroup") {
+        return .Some(PropField.Text("vgroup"))
+    }
+    if record_ty == "MaskModifierData" && name == "threshold" {
+        return .Some(PropField.Number("threshold", 0.0f64, 1.0f64))
+    }
+    if name == "vertex_group" && std.text.ends_with(record_ty, "ModifierData") && (record.field("defgrp_name") is .Some(_)) {
+        return .Some(PropField.Text("defgrp_name"))
+    }
+    if name == "invert_vertex_group" && std.text.ends_with(record_ty, "ModifierData") && (record.field("flag") is .Some(_)) && (record_ty == "MaskModifierData" || record_ty == "WarpModifierData" || record_ty == "WaveModifierData") {
+        return .Some(PropField.Bit("flag", 1i64))
+    }
+    .None
+}
+
+pub fn prop_number(value: std.json.Value) -> Result<f64, ShimError> {
+    if value.as_f64() is .Some(v) && std.f64.is_finite(v) {
+        return .Ok(v)
+    }
+    .Err(ShimError.value("expected a finite number"))
+}
+
+pub fn prop_matrix_number(value: std.json.Value) -> Result<f32, ShimError> {
+    let number = match value.as_f64() {
+        .Some(v) => if std.f64.is_finite(v) { v } else { return .Err(ShimError.value("expected a finite matrix element")) },
+        .None => return .Err(ShimError.value("expected a finite matrix element")),
+    }
+    let float = number.to_f32()
+    if !std.f32.is_finite(float) {
+        return .Err(ShimError.range("matrix element outside f32 range"))
+    }
+    .Ok(float)
+}
+
+/// Read a 4x4 matrix from a mathutils-style column-major flat array or four
+/// row-major rows, returning a standard column-vector transform.
+pub fn prop_object_matrix(value: std.json.Value) -> Result<math.Mat4, ShimError> {
+    match value {
+        .List { items } => {
+            if items.len() == 16u64 {
+                let all_num = true
+                let j = 0u64
+                while j < 16u64 {
+                    if !items[j].is_number() {
+                        all_num = false
+                        break
+                    }
+                    j = j + 1u64
+                }
+                if all_num {
+                    let flat = [0.0f32; 16]
+                    let k = 0u64
+                    while k < 16u64 {
+                        flat[k] = prop_matrix_number(items[k].clone())?
+                        k = k + 1u64
+                    }
+                    return .Ok(dpa_mat4_from_cols_array(flat))
+                }
+            }
+            if items.len() != 4u64 {
+                return .Err(ShimError.value("matrix_world expects four rows or 16 numbers"))
+            }
+            let rows = [[0.0f32; 4]; 4]
+            let r = 0u64
+            while r < 4u64 {
+                let row_item = items[r].clone()
+                match row_item {
+                    .List { items: cells } => {
+                        if cells.len() != 4u64 {
+                            return .Err(ShimError.value("matrix_world rows must hold four numbers"))
+                        }
+                        let c = 0u64
+                        while c < 4u64 {
+                            rows[r][c] = prop_matrix_number(cells[c].clone())?
+                            c = c + 1u64
+                        }
+                    }
+                    _ => return .Err(ShimError.value("matrix_world rows must hold four numbers")),
+                }
+                r = r + 1u64
+            }
+            let c0 = math.Vec4.new(rows[0][0], rows[1][0], rows[2][0], rows[3][0])
+            let c1 = math.Vec4.new(rows[0][1], rows[1][1], rows[2][1], rows[3][1])
+            let c2 = math.Vec4.new(rows[0][2], rows[1][2], rows[2][2], rows[3][2])
+            let c3 = math.Vec4.new(rows[0][3], rows[1][3], rows[2][3], rows[3][3])
+            .Ok(math.Mat4.from_cols(c0, c1, c2, c3))
+        }
+        _ => .Err(ShimError.value("matrix_world expects a 4x4 matrix")),
+    }
+}
+
+pub fn prop_parse_flat_matrix(value: std.json.Value) -> Result<math.Mat4, ShimError> {
+    match value {
+        .List { items } => {
+            if items.len() != 16u64 {
+                return .Err(ShimError.missing("object world matrix"))
+            }
+            let flat = [0.0f32; 16]
+            let k = 0u64
+            while k < 16u64 {
+                flat[k] = prop_matrix_number(items[k].clone())?
+                k = k + 1u64
+            }
+            .Ok(dpa_mat4_from_cols_array(flat))
+        }
+        _ => .Err(ShimError.missing("object world matrix")),
+    }
+}
+
+priv fn dpa_mat3_at(m: math.Mat3, a: u64, b: u64) -> f64 {
+    let col = match a {
+        0u64 => m.x_axis,
+        1u64 => m.y_axis,
+        _ => m.z_axis,
+    }
+    let v = match b {
+        0u64 => col.x,
+        1u64 => col.y,
+        _ => col.z,
+    }
+    v.to_f64()
+}
+
+pub fn prop_matrix_euler(rotation: math.Mat3, mode: i32) -> [f32; 3] {
+    let axes: [u64; 3] = match mode {
+        2i32 => [0u64, 2u64, 1u64],
+        3i32 => [1u64, 0u64, 2u64],
+        4i32 => [1u64, 2u64, 0u64],
+        5i32 => [2u64, 0u64, 1u64],
+        6i32 => [2u64, 1u64, 0u64],
+        _ => [0u64, 1u64, 2u64],
+    }
+    let parity = mode == 2i32 || mode == 3i32 || mode == 6i32
+    let i = axes[0]
+    let j = axes[1]
+    let k = axes[2]
+    let aii = dpa_mat3_at(rotation, i, i)
+    let aij = dpa_mat3_at(rotation, i, j)
+    let cy = std.f64.sqrt(aii * aii + aij * aij)
+    let e1 = [0.0f64; 3]
+    let e2 = [0.0f64; 3]
+    if cy > 16.0f64 * 1.192_092_9e-7f64 {
+        e1[i] = std.f64.atan2(dpa_mat3_at(rotation, j, k), dpa_mat3_at(rotation, k, k))
+        e1[j] = std.f64.atan2(-dpa_mat3_at(rotation, i, k), cy)
+        e1[k] = std.f64.atan2(dpa_mat3_at(rotation, i, j), dpa_mat3_at(rotation, i, i))
+        e2[i] = std.f64.atan2(-dpa_mat3_at(rotation, j, k), -dpa_mat3_at(rotation, k, k))
+        e2[j] = std.f64.atan2(-dpa_mat3_at(rotation, i, k), -cy)
+        e2[k] = std.f64.atan2(-dpa_mat3_at(rotation, i, j), -dpa_mat3_at(rotation, i, i))
+    } else {
+        e1[i] = std.f64.atan2(-dpa_mat3_at(rotation, k, j), dpa_mat3_at(rotation, j, j))
+        e1[j] = std.f64.atan2(-dpa_mat3_at(rotation, i, k), cy)
+        e1[k] = 0.0f64
+        let q = 0u64
+        while q < 3u64 {
+            e2[q] = e1[q]
+            q = q + 1u64
+        }
+    }
+    if parity {
+        let p = 0u64
+        while p < 3u64 {
+            e1[p] = -e1[p]
+            e2[p] = -e2[p]
+            p = p + 1u64
+        }
+    }
+    let d1 = std.f64.abs(e1[0u64]) + std.f64.abs(e1[1u64]) + std.f64.abs(e1[2u64])
+    let d2 = std.f64.abs(e2[0u64]) + std.f64.abs(e2[1u64]) + std.f64.abs(e2[2u64])
+    let chosen = e1
+    if d1 > d2 {
+        chosen = e2
+    }
+    [chosen[0u64].to_f32(), chosen[1u64].to_f32(), chosen[2u64].to_f32()]
+}
+
+pub fn prop_euler_to_mat3_mode(e: [f32; 3], mode: i32) -> math.Mat3 {
+    let rx = math.Mat3.from_rotation_x(e[0u64])
+    let ry = math.Mat3.from_rotation_y(e[1u64])
+    let rz = math.Mat3.from_rotation_z(e[2u64])
+    // Blender extrinsic Euler rotation orders (ROT_MODE_XYZ = 1 .. ROT_MODE_ZYX = 6).
+    match mode {
+        2i32 => math.Mat3.mul(math.Mat3.mul(ry, rz), rx),
+        3i32 => math.Mat3.mul(math.Mat3.mul(rz, rx), ry),
+        4i32 => math.Mat3.mul(math.Mat3.mul(rx, rz), ry),
+        5i32 => math.Mat3.mul(math.Mat3.mul(ry, rx), rz),
+        6i32 => math.Mat3.mul(math.Mat3.mul(rx, ry), rz),
+        _ => math.Mat3.mul(math.Mat3.mul(rz, ry), rx),
+    }
+}
+
+pub fn prop_quat_wxyz_to_mat3(q: [f32; 4]) -> math.Mat3 {
+    let quat = math.Quat.from_xyzw(q[1u64], q[2u64], q[3u64], q[0u64])
+    if math.Quat.length_sq(quat) > 0.0f32 && math.Quat.is_finite(quat) {
+        return math.Mat3.from_quat(math.Quat.normalize_or_identity(quat))
+    }
+    math.Mat3.from_quat(math.Quat.from_xyzw(1.0f32, 0.0f32, 0.0f32, 0.0f32))
+}
+
+pub fn prop_axis_angle_to_mat3(axis: [f32; 3], angle: f32) -> math.Mat3 {
+    let v = dpa_vec3_from_array(axis)
+    if math.Vec3.length_sq(v) > 1e-20f32 && math.Vec3.is_finite(v) && std.f32.is_finite(angle) {
+        return math.Mat3.from_axis_angle(math.Vec3.normalize_or_zero(v), angle)
+    }
+    math.Mat3.IDENTITY
+}
+
+/// Quaternion from an orthonormal rotation basis (xyzw layout, glam algorithm).
+priv fn dpa_quat_from_mat3(m: math.Mat3) -> math.Quat {
+    let m00 = m.x_axis.x
+    let m01 = m.x_axis.y
+    let m02 = m.x_axis.z
+    let m10 = m.y_axis.x
+    let m11 = m.y_axis.y
+    let m12 = m.y_axis.z
+    let m20 = m.z_axis.x
+    let m21 = m.z_axis.y
+    let m22 = m.z_axis.z
+    if m22 <= 0.0f32 {
+        let dif10 = m11 - m00
+        let omm22 = 1.0f32 - m22
+        if dif10 <= 0.0f32 {
+            let four_xsq = omm22 - dif10
+            let inv4x = 0.5f32 / std.f32.sqrt(four_xsq)
+            return math.Quat.from_xyzw(
+                four_xsq * inv4x,
+                (m01 + m10) * inv4x,
+                (m02 + m20) * inv4x,
+                (m12 - m21) * inv4x
+            )
+        }
+        let four_ysq = omm22 + dif10
+        let inv4y = 0.5f32 / std.f32.sqrt(four_ysq)
+        return math.Quat.from_xyzw(
+            (m01 + m10) * inv4y,
+            four_ysq * inv4y,
+            (m12 + m21) * inv4y,
+            (m20 - m02) * inv4y
+        )
+    }
+    let sum10 = m11 + m00
+    let opm22 = 1.0f32 + m22
+    if sum10 <= 0.0f32 {
+        let four_zsq = opm22 - sum10
+        let inv4z = 0.5f32 / std.f32.sqrt(four_zsq)
+        return math.Quat.from_xyzw(
+            (m02 + m20) * inv4z,
+            (m12 + m21) * inv4z,
+            four_zsq * inv4z,
+            (m01 - m10) * inv4z
+        )
+    }
+    let four_wsq = opm22 + sum10
+    let inv4w = 0.5f32 / std.f32.sqrt(four_wsq)
+    math.Quat.from_xyzw(
+        (m12 - m21) * inv4w,
+        (m20 - m02) * inv4w,
+        (m01 - m10) * inv4w,
+        four_wsq * inv4w
+    )
+}
+
+/// Axis and angle of a unit quaternion (same convention as glam).
+priv fn dpa_quat_to_axis_angle(q: math.Quat) -> (math.Vec3, f32) {
+    let v = math.Vec3.new(q.x, q.y, q.z)
+    let length = math.Vec3.length(v)
+    if length < 1.0e-8f32 {
+        return (math.Vec3.new(1.0f32, 0.0f32, 0.0f32), 0.0f32)
+    }
+    let axis = math.Vec3.scale(v, 1.0f32 / length)
+    let angle = 2.0f32 * std.f32.atan2(length, q.w)
+    (axis, angle)
+}
+
+pub fn prop_object_basis_matrix(v: ba_blend.Value, with_deltas: bool) -> math.Mat4 {
+    let loc = v.floats3("loc")
+    let scale = if v.field("scale") is .Some(_) {
+        v.floats3("scale")
+    } else {
+        v.floats3("size")
+    }
+    let mode: i32 = if v.field("rotmode") is .Some(_) {
+        v.int("rotmode").to_i32()
+    } else {
+        1i32
+    }
+    let rot = match mode {
+        0i32 => prop_quat_wxyz_to_mat3(v.floats4("quat")),
+        -1i32 => prop_axis_angle_to_mat3(v.floats3("rotAxis"), v.float("rotAngle")),
+        _ => prop_euler_to_mat3_mode(v.floats3("rot"), mode),
+    }
+    if with_deltas {
+        if v.field("dloc") is .Some(_) {
+            let d = v.floats3("dloc")
+            let i = 0u64
+            while i < 3u64 {
+                loc[i] = loc[i] + d[i]
+                i = i + 1u64
+            }
+        }
+        if v.field("dscale") is .Some(_) {
+            let d = v.floats3("dscale")
+            let i = 0u64
+            while i < 3u64 {
+                scale[i] = scale[i] * d[i]
+                i = i + 1u64
+            }
+        }
+        let drot = match mode {
+            0i32 if (v.field("dquat") is .Some(_)) => prop_quat_wxyz_to_mat3(v.floats4("dquat")),
+            -1i32 if (v.field("drotAxis") is .Some(_)) && (v.field("drotAngle") is .Some(_)) => {
+                prop_axis_angle_to_mat3(v.floats3("drotAxis"), v.float("drotAngle"))
+            }
+            _ if (v.field("drot") is .Some(_)) => prop_euler_to_mat3_mode(v.floats3("drot"), mode),
+            _ => math.Mat3.IDENTITY,
+        }
+        rot = math.Mat3.mul(drot, rot)
+    }
+    let scaled = math.Mat3.from_cols(
+        math.Vec3.scale(rot.x_axis, scale[0u64]),
+        math.Vec3.scale(rot.y_axis, scale[1u64]),
+        math.Vec3.scale(rot.z_axis, scale[2u64])
+    )
+    math.Mat4.from_mat3_translation(scaled, dpa_vec3_from_array(loc))
+}
+
+pub fn prop_object_parent_inverse(v: ba_blend.Value) -> math.Mat4 {
+    if v.ptr("parent") != 0u64 && v.field("parentinv") is .Some(_) {
+        let values = v.floats16("parentinv")
+        let all_zero = true
+        let i = 0u64
+        while i < 16u64 {
+            if values[i] != 0.0f32 {
+                all_zero = false
+                break
+            }
+            i = i + 1u64
+        }
+        if all_zero {
+            return math.Mat4.IDENTITY
+        }
+        return dpa_mat4_from_cols_array(values)
+    }
+    math.Mat4.IDENTITY
+}
+
+pub fn prop_object_parent_world(v: ba_blend.Value) -> Option<math.Mat4> {
+    let chain = Vec.new<(math.Mat4, math.Mat4)>()
+    let seen = std.BTreeSet.new<u64>()
+    let node_old = v.old
+    let world = math.Mat4.IDENTITY
+    let stop = false
+    while !stop {
+        let .Some(node) = v.file.get(node_old) else {
+            return .None
+        }
+        if !seen.insert(node.old) {
+            return .None
+        }
+        let local = prop_object_basis_matrix(node, true)
+        let parent = node.ptr("parent")
+        if parent == 0u64 || parent == node.old {
+            world = local
+            stop = true
+        } else {
+            let next_opt = node.follow("parent")
+            if next_opt is .Some(parent_value) && parent_value.ty_eq("Object") {
+                chain.push((local, prop_object_parent_inverse(node)))
+                node_old = parent_value.old
+            } else {
+                world = local
+                stop = true
+            }
+        }
+    }
+    let ci = chain.len()
+    while ci > 0u64 {
+        ci = ci - 1u64
+        let local2 = chain[ci].0
+        let inv2 = chain[ci].1
+        world = math.Mat4.mul(math.Mat4.mul(world, inv2), local2)
+    }
+    if math.Mat4.is_finite(world) {
+        .Some(world)
+    } else {
+        .None
+    }
+}
+
+pub fn prop_decompose_object_matrix(
+    object: ba_blend.Value,
+    local: math.Mat4,
+    mode: i32,
+    strip_deltas: bool
+) -> Result<([f32; 3], [f32; 3], [f32; 3], math.Quat, ([f32; 3], f32)), ShimError> {
+    if !strip_deltas {
+        return prop_decompose_matrix(local, mode)
+    }
+    let (loc, scale, _euler_unused, quat, _axis_unused) = prop_decompose_matrix(local, mode)?
+    if object.field("dloc") is .Some(_) {
+        let dloc = object.floats3("dloc")
+        let i = 0u64
+        while i < 3u64 {
+            loc[i] = loc[i] - dloc[i]
+            i = i + 1u64
+        }
+    }
+    if object.field("dscale") is .Some(_) {
+        let dscale = object.floats3("dscale")
+        let i = 0u64
+        while i < 3u64 {
+            if std.f32.abs(dscale[i]) > 1e-20f32 && std.f32.is_finite(dscale[i]) {
+                scale[i] = scale[i] / dscale[i]
+            }
+            i = i + 1u64
+        }
+    }
+    let drot = match mode {
+        0i32 if (object.field("dquat") is .Some(_)) => prop_quat_wxyz_to_mat3(object.floats4("dquat")),
+        -1i32 if (object.field("drotAxis") is .Some(_)) && (object.field("drotAngle") is .Some(_)) => {
+            prop_axis_angle_to_mat3(object.floats3("drotAxis"), object.float("drotAngle"))
+        }
+        _ if (object.field("drot") is .Some(_)) => {
+            prop_euler_to_mat3_mode(object.floats3("drot"), mode)
+        }
+        _ => math.Mat3.IDENTITY,
+    }
+    let rot_mat = math.Mat3.mul(math.Mat3.transpose(drot), math.Mat3.from_quat(quat))
+    let out_quat = dpa_quat_from_mat3(rot_mat)
+    if !math.Quat.is_finite(out_quat) {
+        out_quat = math.Quat.IDENTITY
+    } else if math.Quat.length_sq(out_quat) > 0.0f32 {
+        out_quat = math.Quat.normalize_or_identity(out_quat)
+    }
+    let euler = prop_matrix_euler(rot_mat, mode)
+    let axis_pair = dpa_quat_to_axis_angle(out_quat)
+    let axis0 = axis_pair.0
+    let angle0 = axis_pair.1
+    let axis_arr = [0.0f32, 1.0f32, 0.0f32]
+    let angle_final = 0.0f32
+    if math.Vec3.is_finite(axis0) && std.f32.is_finite(angle0) {
+        if math.Vec3.length_sq(axis0) > 1e-20f32 {
+            axis_arr = dpa_vec3_to_array(math.Vec3.normalize_or_zero(axis0))
+        }
+        angle_final = angle0
+    }
+    .Ok((loc, scale, euler, out_quat, (axis_arr, angle_final)))
+}
+
+pub fn prop_decompose_matrix(matrix: math.Mat4, mode: i32) -> Result<([f32; 3], [f32; 3], [f32; 3], math.Quat, ([f32; 3], f32)), ShimError> {
+    let translation = [matrix.w_axis.x, matrix.w_axis.y, matrix.w_axis.z]
+    let columns = [
+        math.Vec4.truncate(matrix.x_axis),
+        math.Vec4.truncate(matrix.y_axis),
+        math.Vec4.truncate(matrix.z_axis),
+    ]
+    let scale = [0.0f32; 3]
+    let i = 0u64
+    while i < 3u64 {
+        let length = math.Vec3.length(columns[i])
+        scale[i] = length
+        if length > 1e-20f32 && std.f32.is_finite(length) {
+            columns[i] = math.Vec3.div(columns[i], math.Vec3.splat(length))
+        } else {
+            columns[i] = math.Vec3.ZERO
+        }
+        i = i + 1u64
+    }
+    let determinant = math.Vec3.dot(columns[0u64], math.Vec3.cross(columns[1u64], columns[2u64]))
+    if determinant < 0.0f32 {
+        let j = 0u64
+        while j < 3u64 {
+            columns[j] = math.Vec3.neg(columns[j])
+            scale[j] = -scale[j]
+            j = j + 1u64
+        }
+    }
+    let rotation = math.Mat3.from_cols(columns[0u64], columns[1u64], columns[2u64])
+    let quat = dpa_quat_from_mat3(rotation)
+    if !math.Quat.is_finite(quat) {
+        quat = math.Quat.IDENTITY
+    }
+    if math.Quat.length_sq(quat) > 0.0f32 {
+        quat = math.Quat.normalize_or_identity(quat)
+    }
+    let euler = prop_matrix_euler(rotation, mode)
+    let axis_pair = dpa_quat_to_axis_angle(quat)
+    let axis0 = axis_pair.0
+    let angle0 = axis_pair.1
+    let axis_arr = [0.0f32, 1.0f32, 0.0f32]
+    let angle_final = 0.0f32
+    if math.Vec3.is_finite(axis0) && std.f32.is_finite(angle0) {
+        if math.Vec3.length_sq(axis0) > 1e-20f32 {
+            axis_arr = dpa_vec3_to_array(math.Vec3.normalize_or_zero(axis0))
+        }
+        angle_final = angle0
+    }
+    let k = 0u64
+    while k < 3u64 {
+        if !std.f32.is_finite(translation[k]) || !std.f32.is_finite(scale[k]) || !std.f32.is_finite(euler[k]) {
+            return .Err(ShimError.value("non-finite transform value"))
+        }
+        k = k + 1u64
+    }
+    .Ok((translation, scale, euler, quat, (axis_arr, angle_final)))
+}
+
+pub fn prop_vector(value: std.json.Value, n: u64) -> Result<Vec<f32>, ShimError> {
+    match value {
+        .List { items } => {
+            if items.len() != n {
+                return .Err(ShimError.value("expected ${n} components"))
+            }
+            let out = Vec.with_capacity<f32>(n)
+            let i = 0u64
+            while i < n {
+                let item = items[i].clone()
+                let f = prop_number(item)?.to_f32()
+                if !std.f32.is_finite(f) {
+                    return .Err(ShimError.range("component outside f32 range"))
+                }
+                out.push(f)
+                i = i + 1u64
+            }
+            .Ok(out)
+        }
+        _ => .Err(ShimError.value("expected ${n} components")),
+    }
+}
+
+pub fn prop_socket_default(v: ba_blend.Value) -> Result<std.json.Value, ShimError> {
+    let data = match v.follow("default_value") {
+        .Some(d) => d,
+        .None => return .Err(ShimError.missing("socket default value")),
+    }
+    let ty = data.ty_str()
+    if ty == "bNodeSocketValueFloat" {
+        return .Ok(ba_core.j_f32(data.float("value")))
+    }
+    if ty == "bNodeSocketValueInt" {
+        return .Ok(ba_core.j_i64(data.int("value")))
+    }
+    if ty == "bNodeSocketValueBoolean" {
+        return .Ok(ba_core.j_bool(data.int("value") != 0i64))
+    }
+    if ty == "bNodeSocketValueVector" {
+        return .Ok(ba_core.j_f32_3(data.floats3("value")))
+    }
+    if ty == "bNodeSocketValueRGBA" {
+        return .Ok(ba_core.j_f32_4(data.floats4("value")))
+    }
+    if ty == "bNodeSocketValueString" {
+        return .Ok(ba_core.j_str(data.string("value")))
+    }
+    .Err(ShimError.unsupported("unsupported socket value"))
+}
+
+pub fn prop_node_location(v: ba_blend.Value) -> Result<Vec<f32>, ShimError> {
+    if v.field("location") is .Some(_) {
+        let loc = v.floats2("location")
+        let out = Vec.with_capacity<f32>(2u64)
+        out.push(loc[0u64])
+        out.push(loc[1u64])
+        return .Ok(out)
+    }
+    if v.field("locx") is .Some(_) && v.field("locy") is .Some(_) {
+        let out = Vec.with_capacity<f32>(2u64)
+        out.push(v.float("locx"))
+        out.push(v.float("locy"))
+        return .Ok(out)
+    }
+    .Err(ShimError.missing("bNode.location"))
+}
+
+pub fn prop_name_path(v: ba_blend.Value) -> str {
+    if v.field("id.name") is .Some(_) {
+        return "id.name"
+    }
+    if v.field("modifier.name") is .Some(_) {
+        return "modifier.name"
+    }
+    "name"
+}
+
+pub const CYCLES_BOOLS: [(str, bool); 38] = [
+    ("shading_system", false),
+    ("preview_pause", false),
+    ("use_denoising", true),
+    ("denoising_use_gpu", false),
+    ("use_preview_denoising", false),
+    ("preview_denoising_use_gpu", true),
+    ("use_sample_subset", false),
+    ("preview_scrambling_distance", false),
+    ("auto_scrambling_distance", false),
+    ("use_adaptive_sampling", true),
+    ("use_preview_adaptive_sampling", true),
+    ("use_light_tree", true),
+    ("caustics_reflective", true),
+    ("caustics_refractive", true),
+    ("use_guiding", false),
+    ("use_deterministic_guiding", true),
+    ("use_surface_guiding", true),
+    ("use_volume_guiding", true),
+    ("use_guiding_direct_light", true),
+    ("use_guiding_mis_weights", true),
+    ("volume_biased", false),
+    ("film_transparent_glass", false),
+    ("use_pixel_jitter", false),
+    ("use_animated_seed", false),
+    ("debug_use_spatial_splits", false),
+    ("debug_use_hair_bvh", true),
+    ("debug_use_compact_bvh", false),
+    ("use_camera_cull", false),
+    ("use_distance_cull", false),
+    ("use_fast_gi", false),
+    ("use_auto_tile", true),
+    ("debug_use_cpu_avx2", true),
+    ("debug_use_cpu_sse42", true),
+    ("debug_use_cuda_adaptive_compile", false),
+    ("debug_use_optix_debug", false),
+    ("debug_use_hip_adaptive_compile", false),
+    ("debug_use_metal_adaptive_compile", false),
+    ("debug_use_texture_cache_eviction", true),
+]
+
+pub const CYCLES_INTS: [(str, i64); 23] = [
+    ("preview_denoising_start_sample", 1i64),
+    ("preview_samples", 1024i64),
+    ("sample_offset", 0i64),
+    ("sample_subset_length", 2048i64),
+    ("adaptive_min_samples", 0i64),
+    ("preview_adaptive_min_samples", 0i64),
+    ("min_light_bounces", 0i64),
+    ("min_transparent_bounces", 0i64),
+    ("guiding_training_samples", 128i64),
+    ("max_bounces", 12i64),
+    ("diffuse_bounces", 4i64),
+    ("glossy_bounces", 4i64),
+    ("transmission_bounces", 12i64),
+    ("volume_bounces", 0i64),
+    ("transparent_max_bounces", 8i64),
+    ("volume_max_steps", 1024i64),
+    ("max_subdivisions", 12i64),
+    ("seed", 0i64),
+    ("debug_bvh_time_steps", 0i64),
+    ("ao_bounces", 1i64),
+    ("ao_bounces_render", 1i64),
+    ("tile_size", 2048i64),
+    ("debug_texture_cache_preserve_unused", 0i64),
+]
+
+pub const CYCLES_FLOATS: [(str, f64); 24] = [
+    ("time_limit", 0.0f64),
+    ("scrambling_distance", 1.0f64),
+    ("light_sampling_threshold", 0.01f64),
+    ("adaptive_threshold", 0.01f64),
+    ("preview_adaptive_threshold", 0.1f64),
+    ("blur_glossy", 1.0f64),
+    ("surface_guiding_probability", 0.5f64),
+    ("volume_guiding_probability", 0.5f64),
+    ("guiding_roughness_threshold", 0.05f64),
+    ("volume_step_rate", 1.0f64),
+    ("volume_preview_step_rate", 1.0f64),
+    ("dicing_rate", 1.0f64),
+    ("preview_dicing_rate", 8.0f64),
+    ("offscreen_dicing_scale", 4.0f64),
+    ("film_exposure", 1.0f64),
+    ("film_transparent_roughness", 0.1f64),
+    ("filter_width", 1.5f64),
+    ("sample_clamp_direct", 0.0f64),
+    ("sample_clamp_indirect", 10.0f64),
+    ("camera_cull_margin", 0.1f64),
+    ("distance_cull_margin", 50.0f64),
+    ("rolling_shutter_duration", 0.1f64),
+    ("texture_resolution", 1.0f64),
+    ("texture_resolution_render", 1.0f64),
+]
+
+pub const CYCLES_DEVICE: [(str, i64); 2] = [
+    ("CPU", 0i64),
+    ("GPU", 1i64),
+]
+
+pub const CYCLES_DENOISER: [(str, i64); 4] = [
+    ("NONE", 0i64),
+    ("OPTIX", 2i64),
+    ("OPENIMAGEDENOISE", 4i64),
+    ("DLSS", 8i64),
+]
+
+pub const CYCLES_PREVIEW_DENOISER: [(str, i64); 5] = [
+    ("AUTO", 0i64),
+    ("NONE", 0i64),
+    ("OPTIX", 2i64),
+    ("OPENIMAGEDENOISE", 4i64),
+    ("DLSS", 8i64),
+]
+
+pub const CYCLES_DENOISING_PREFILTER: [(str, i64); 3] = [
+    ("NONE", 1i64),
+    ("FAST", 2i64),
+    ("ACCURATE", 3i64),
+]
+
+pub const CYCLES_DENOISING_QUALITY: [(str, i64); 3] = [
+    ("HIGH", 1i64),
+    ("BALANCED", 2i64),
+    ("FAST", 3i64),
+]
+
+pub const CYCLES_DENOISING_INPUT_PASSES: [(str, i64); 3] = [
+    ("RGB", 1i64),
+    ("RGB_ALBEDO", 2i64),
+    ("RGB_ALBEDO_NORMAL", 3i64),
+]
+
+pub const CYCLES_UPSCALE_QUALITY: [(str, i64); 5] = [
+    ("NONE", 0i64),
+    ("QUALITY", 1i64),
+    ("BALANCED", 2i64),
+    ("PERFORMANCE", 3i64),
+    ("ULTRA_PERFORMANCE", 4i64),
+]
+
+pub const CYCLES_SAMPLING_PATTERN: [(str, i64); 6] = [
+    ("SOBOL_BURLEY", 0i64),
+    ("TABULATED_SOBOL", 1i64),
+    ("BLUE_NOISE", 2i64),
+    ("BLUE_NOISE_FIRST", 3i64),
+    ("BLUE_NOISE_ROUND", 4i64),
+    ("AUTOMATIC", 5i64),
+]
+
+pub const CYCLES_LAYER_SAMPLES: [(str, i64); 3] = [
+    ("USE", 0i64),
+    ("BOUNDED", 1i64),
+    ("IGNORE", 2i64),
+]
+
+pub const CYCLES_DIRECT_LIGHT_SAMPLING: [(str, i64); 3] = [
+    ("MULTIPLE_IMPORTANCE_SAMPLING", 0i64),
+    ("FORWARD_PATH_TRACING", 1i64),
+    ("NEXT_EVENT_ESTIMATION", 2i64),
+]
+
+pub const CYCLES_PIXEL_FILTER: [(str, i64); 3] = [
+    ("BOX", 0i64),
+    ("GAUSSIAN", 1i64),
+    ("BLACKMAN_HARRIS", 2i64),
+]
+
+pub const CYCLES_GUIDING_DISTRIBUTION: [(str, i64); 3] = [
+    ("PARALLAX_AWARE_VMM", 0i64),
+    ("DIRECTIONAL_QUAD_TREE", 1i64),
+    ("VMM", 2i64),
+]
+
+pub const CYCLES_GUIDING_DIRECTIONAL_SAMPLING: [(str, i64); 3] = [
+    ("MIS", 0i64),
+    ("RIS", 1i64),
+    ("ROUGHNESS", 2i64),
+]
+
+pub const CYCLES_DEBUG_BVH_TYPE: [(str, i64); 2] = [
+    ("DYNAMIC_BVH", 0i64),
+    ("STATIC_BVH", 1i64),
+]
+
+pub const CYCLES_DEBUG_BVH_LAYOUT: [(str, i64); 2] = [
+    ("BVH2", 1i64),
+    ("EMBREE", 4i64),
+]
+
+pub const CYCLES_BAKE_TYPE: [(str, i64); 12] = [
+    ("COMBINED", 0i64),
+    ("AO", 1i64),
+    ("SHADOW", 2i64),
+    ("POSITION", 11i64),
+    ("NORMAL", 3i64),
+    ("UV", 4i64),
+    ("ROUGHNESS", 5i64),
+    ("EMIT", 6i64),
+    ("ENVIRONMENT", 7i64),
+    ("DIFFUSE", 8i64),
+    ("GLOSSY", 9i64),
+    ("TRANSMISSION", 10i64),
+]
+
+pub const CYCLES_ROLLING_SHUTTER_TYPE: [(str, i64); 2] = [
+    ("NONE", 0i64),
+    ("TOP", 1i64),
+]
+
+pub const CYCLES_TEXTURE_LIMIT: [(str, i64); 8] = [
+    ("OFF", 0i64),
+    ("128", 1i64),
+    ("256", 2i64),
+    ("512", 3i64),
+    ("1024", 4i64),
+    ("2048", 5i64),
+    ("4096", 6i64),
+    ("8192", 7i64),
+]
+
+pub const CYCLES_FAST_GI_METHOD: [(str, i64); 2] = [
+    ("REPLACE", 0i64),
+    ("ADD", 1i64),
+]
+
+pub const CYCLES_CURVE_SHAPE: [(str, i64); 3] = [
+    ("RIBBONS", 0i64),
+    ("THICK", 1i64),
+    ("THICK_LINEAR", 2i64),
+]
+
+pub const MATERIAL_CYCLES_EMISSION_SAMPLING: [(str, i64); 5] = [
+    ("NONE", 0i64),
+    ("AUTO", 1i64),
+    ("FRONT", 2i64),
+    ("BACK", 3i64),
+    ("FRONT_BACK", 4i64),
+]
+
+pub const MATERIAL_CYCLES_DISPLACEMENT: [(str, i64); 3] = [
+    ("BUMP", 0i64),
+    ("DISPLACEMENT", 1i64),
+    ("BOTH", 2i64),
+]
+
+pub const MATERIAL_CYCLES_VOLUME_SAMPLING: [(str, i64); 3] = [
+    ("DISTANCE", 0i64),
+    ("EQUIANGULAR", 1i64),
+    ("MULTIPLE_IMPORTANCE", 2i64),
+]
+
+pub const MATERIAL_CYCLES_VOLUME_INTERPOLATION: [(str, i64); 2] = [
+    ("LINEAR", 0i64),
+    ("CUBIC", 1i64),
+]
+
+pub const SHADER_MIX_BLEND_TYPES: [(str, i64); 19] = [
+    ("MIX", 0i64),
+    ("ADD", 1i64),
+    ("MULTIPLY", 2i64),
+    ("SUBTRACT", 3i64),
+    ("SCREEN", 4i64),
+    ("DIVIDE", 5i64),
+    ("DIFFERENCE", 6i64),
+    ("DARKEN", 7i64),
+    ("LIGHTEN", 8i64),
+    ("OVERLAY", 9i64),
+    ("DODGE", 10i64),
+    ("BURN", 11i64),
+    ("HUE", 12i64),
+    ("SATURATION", 13i64),
+    ("VALUE", 14i64),
+    ("COLOR", 15i64),
+    ("SOFT_LIGHT", 16i64),
+    ("LINEAR_LIGHT", 17i64),
+    ("EXCLUSION", 18i64),
+]
+
+pub const SHADER_MATH_OPS: [(str, i64); 41] = [
+    ("ADD", 0i64),
+    ("SUBTRACT", 1i64),
+    ("MULTIPLY", 2i64),
+    ("DIVIDE", 3i64),
+    ("SINE", 4i64),
+    ("COSINE", 5i64),
+    ("TANGENT", 6i64),
+    ("ARCSINE", 7i64),
+    ("ARCCOSINE", 8i64),
+    ("ARCTANGENT", 9i64),
+    ("POWER", 10i64),
+    ("LOGARITHM", 11i64),
+    ("MINIMUM", 12i64),
+    ("MAXIMUM", 13i64),
+    ("ROUND", 14i64),
+    ("LESS_THAN", 15i64),
+    ("GREATER_THAN", 16i64),
+    ("MODULO", 17i64),
+    ("ABSOLUTE", 18i64),
+    ("ARCTAN2", 19i64),
+    ("FLOOR", 20i64),
+    ("CEIL", 21i64),
+    ("FRACTION", 22i64),
+    ("SQRT", 23i64),
+    ("INVERSESQRT", 24i64),
+    ("SIGN", 25i64),
+    ("EXPONENT", 26i64),
+    ("RADIANS", 27i64),
+    ("DEGREES", 28i64),
+    ("SINH", 29i64),
+    ("COSH", 30i64),
+    ("TANH", 31i64),
+    ("TRUNC", 32i64),
+    ("SNAP", 33i64),
+    ("WRAP", 34i64),
+    ("COMPARE", 35i64),
+    ("MULTIPLY_ADD", 36i64),
+    ("PINGPONG", 37i64),
+    ("SMOOTH_MIN", 38i64),
+    ("SMOOTH_MAX", 39i64),
+    ("FLOORED_MODULO", 40i64),
+]
+
+pub const SHADER_VECTOR_MATH_OPS: [(str, i64); 30] = [
+    ("ADD", 0i64),
+    ("SUBTRACT", 1i64),
+    ("MULTIPLY", 2i64),
+    ("DIVIDE", 3i64),
+    ("CROSS_PRODUCT", 4i64),
+    ("PROJECT", 5i64),
+    ("REFLECT", 6i64),
+    ("DOT_PRODUCT", 7i64),
+    ("DISTANCE", 8i64),
+    ("LENGTH", 9i64),
+    ("SCALE", 10i64),
+    ("NORMALIZE", 11i64),
+    ("SNAP", 12i64),
+    ("FLOOR", 13i64),
+    ("CEIL", 14i64),
+    ("MODULO", 15i64),
+    ("FRACTION", 16i64),
+    ("ABSOLUTE", 17i64),
+    ("MINIMUM", 18i64),
+    ("MAXIMUM", 19i64),
+    ("WRAP", 20i64),
+    ("SINE", 21i64),
+    ("COSINE", 22i64),
+    ("TANGENT", 23i64),
+    ("REFRACT", 24i64),
+    ("FACEFORWARD", 25i64),
+    ("MULTIPLY_ADD", 26i64),
+    ("POWER", 27i64),
+    ("SIGN", 28i64),
+    ("ROUND", 29i64),
+]
+
+pub fn prop_cycles_enum_spec(key: str) -> Option<(PropEnumTable, str)> {
+    if key == "device" { return .Some((PropEnumTable.Device, "CPU")) }
+    if key == "denoiser" { return .Some((PropEnumTable.Denoiser, "OPENIMAGEDENOISE")) }
+    if key == "preview_denoiser" { return .Some((PropEnumTable.PreviewDenoiser, "AUTO")) }
+    if key == "denoising_prefilter" { return .Some((PropEnumTable.DenoisingPrefilter, "ACCURATE")) }
+    if key == "preview_denoising_prefilter" { return .Some((PropEnumTable.DenoisingPrefilter, "FAST")) }
+    if key == "denoising_quality" { return .Some((PropEnumTable.DenoisingQuality, "HIGH")) }
+    if key == "preview_denoising_quality" { return .Some((PropEnumTable.DenoisingQuality, "BALANCED")) }
+    if key == "denoising_input_passes" { return .Some((PropEnumTable.DenoisingInputPasses, "RGB_ALBEDO_NORMAL")) }
+    if key == "preview_denoising_input_passes" { return .Some((PropEnumTable.DenoisingInputPasses, "RGB_ALBEDO")) }
+    if key == "preview_denoising_upscale_quality" { return .Some((PropEnumTable.UpscaleQuality, "BALANCED")) }
+    if key == "sampling_pattern" { return .Some((PropEnumTable.SamplingPattern, "AUTOMATIC")) }
+    if key == "use_layer_samples" { return .Some((PropEnumTable.LayerSamples, "USE")) }
+    if key == "direct_light_sampling_type" {
+        return .Some((PropEnumTable.DirectLightSampling, "MULTIPLE_IMPORTANCE_SAMPLING"))
+    }
+    if key == "guiding_distribution_type" { return .Some((PropEnumTable.GuidingDistribution, "PARALLAX_AWARE_VMM")) }
+    if key == "guiding_directional_sampling_type" {
+        return .Some((PropEnumTable.GuidingDirectionalSampling, "RIS"))
+    }
+    if key == "pixel_filter_type" { return .Some((PropEnumTable.PixelFilter, "BLACKMAN_HARRIS")) }
+    if key == "debug_bvh_type" { return .Some((PropEnumTable.DebugBvhType, "DYNAMIC_BVH")) }
+    if key == "bake_type" { return .Some((PropEnumTable.BakeType, "COMBINED")) }
+    if key == "rolling_shutter_type" { return .Some((PropEnumTable.RollingShutterType, "NONE")) }
+    if key == "texture_limit" || key == "texture_limit_render" {
+        return .Some((PropEnumTable.TextureLimit, "OFF"))
+    }
+    if key == "debug_bvh_layout" { return .Some((PropEnumTable.DebugBvhLayout, "EMBREE")) }
+    if key == "fast_gi_method" { return .Some((PropEnumTable.FastGiMethod, "REPLACE")) }
+    .None
+}
+
+pub fn prop_cycles_bool(raw: Option<std.json.Value>, default: bool) -> bool {
+    match raw {
+        .Some(value) => {
+            if value.as_bool() is .Some(b) {
+                return b
+            }
+            if value.as_i64() is .Some(n) {
+                return n != 0i64
+            }
+            if value.as_f64() is .Some(f) && std.f64.is_finite(f) {
+                return f != 0.0f64
+            }
+            default
+        }
+        .None => default,
+    }
+}
+
+pub fn prop_cycles_int(raw: Option<std.json.Value>) -> Option<i64> {
+    match raw {
+        .Some(v) => {
+            if v.as_i64() is .Some(n) {
+                return .Some(n)
+            }
+            if v.as_f64() is .Some(f) && std.f64.is_finite(f) {
+                return .Some(f.to_i64())
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+pub fn prop_cycles_float(raw: Option<std.json.Value>) -> Option<f64> {
+    match raw {
+        .Some(v) => {
+            if v.as_f64() is .Some(f) && std.f64.is_finite(f) {
+                return .Some(f)
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+priv fn dpa_enum_get_items(raw: Option<std.json.Value>, items: [(str, i64)], default: str) -> str {
+    match raw {
+        .Some(v) => {
+            if v.as_str() is .Some(s) {
+                for pair in items {
+                    if std.text.eq_ignore_ascii_case(pair.0, s) {
+                        return pair.0.clone()
+                    }
+                }
+                return default.clone()
+            }
+            let id_opt: Option<i64> = if v.as_i64() is .Some(n) {
+                .Some(n)
+            } else if v.as_f64() is .Some(f) && std.f64.is_finite(f) {
+                .Some(f.to_i64())
+            } else {
+                .None
+            }
+            if id_opt is .Some(id) {
+                for pair in items {
+                    if pair.1 == id {
+                        return pair.0.clone()
+                    }
+                }
+            }
+            default.clone()
+        }
+        .None => default.clone(),
+    }
+}
+
+priv fn dpa_enum_store_items(key: str, value: std.json.Value, items: [(str, i64)]) -> Result<std.json.Value, ShimError> {
+    if value.as_str() is .Some(s) {
+        for pair in items {
+            if pair.0 == s {
+                return .Ok(ba_core.j_i64(pair.1))
+            }
+        }
+        return .Err(ShimError.value("invalid cycles.${key} '${s}'"))
+    }
+    if value.is_number() {
+        if value.as_i64() is .Some(id) {
+            for pair in items {
+                if pair.1 == id {
+                    return .Ok(ba_core.j_i64(id))
+                }
+            }
+        }
+        return .Err(ShimError.range("cycles.${key}"))
+    }
+    .Err(ShimError.value("cycles.${key} expects string or int"))
+}
+
+pub fn prop_cycles_enum_get(raw: Option<std.json.Value>, table: PropEnumTable, default: str) -> str {
+    match table {
+        .Device => dpa_enum_get_items(raw, CYCLES_DEVICE, default),
+        .Denoiser => dpa_enum_get_items(raw, CYCLES_DENOISER, default),
+        .PreviewDenoiser => dpa_enum_get_items(raw, CYCLES_PREVIEW_DENOISER, default),
+        .DenoisingPrefilter => dpa_enum_get_items(raw, CYCLES_DENOISING_PREFILTER, default),
+        .DenoisingQuality => dpa_enum_get_items(raw, CYCLES_DENOISING_QUALITY, default),
+        .DenoisingInputPasses => dpa_enum_get_items(raw, CYCLES_DENOISING_INPUT_PASSES, default),
+        .UpscaleQuality => dpa_enum_get_items(raw, CYCLES_UPSCALE_QUALITY, default),
+        .SamplingPattern => dpa_enum_get_items(raw, CYCLES_SAMPLING_PATTERN, default),
+        .LayerSamples => dpa_enum_get_items(raw, CYCLES_LAYER_SAMPLES, default),
+        .DirectLightSampling => dpa_enum_get_items(raw, CYCLES_DIRECT_LIGHT_SAMPLING, default),
+        .GuidingDistribution => dpa_enum_get_items(raw, CYCLES_GUIDING_DISTRIBUTION, default),
+        .GuidingDirectionalSampling => dpa_enum_get_items(raw, CYCLES_GUIDING_DIRECTIONAL_SAMPLING, default),
+        .PixelFilter => dpa_enum_get_items(raw, CYCLES_PIXEL_FILTER, default),
+        .DebugBvhType => dpa_enum_get_items(raw, CYCLES_DEBUG_BVH_TYPE, default),
+        .BakeType => dpa_enum_get_items(raw, CYCLES_BAKE_TYPE, default),
+        .RollingShutterType => dpa_enum_get_items(raw, CYCLES_ROLLING_SHUTTER_TYPE, default),
+        .TextureLimit => dpa_enum_get_items(raw, CYCLES_TEXTURE_LIMIT, default),
+        .DebugBvhLayout => dpa_enum_get_items(raw, CYCLES_DEBUG_BVH_LAYOUT, default),
+        .FastGiMethod => dpa_enum_get_items(raw, CYCLES_FAST_GI_METHOD, default),
+    }
+}
+
+pub fn prop_cycles_enum_store(key: str, value: std.json.Value, table: PropEnumTable) -> Result<std.json.Value, ShimError> {
+    match table {
+        .Device => dpa_enum_store_items(key, value, CYCLES_DEVICE),
+        .Denoiser => dpa_enum_store_items(key, value, CYCLES_DENOISER),
+        .PreviewDenoiser => dpa_enum_store_items(key, value, CYCLES_PREVIEW_DENOISER),
+        .DenoisingPrefilter => dpa_enum_store_items(key, value, CYCLES_DENOISING_PREFILTER),
+        .DenoisingQuality => dpa_enum_store_items(key, value, CYCLES_DENOISING_QUALITY),
+        .DenoisingInputPasses => dpa_enum_store_items(key, value, CYCLES_DENOISING_INPUT_PASSES),
+        .UpscaleQuality => dpa_enum_store_items(key, value, CYCLES_UPSCALE_QUALITY),
+        .SamplingPattern => dpa_enum_store_items(key, value, CYCLES_SAMPLING_PATTERN),
+        .LayerSamples => dpa_enum_store_items(key, value, CYCLES_LAYER_SAMPLES),
+        .DirectLightSampling => dpa_enum_store_items(key, value, CYCLES_DIRECT_LIGHT_SAMPLING),
+        .GuidingDistribution => dpa_enum_store_items(key, value, CYCLES_GUIDING_DISTRIBUTION),
+        .GuidingDirectionalSampling => dpa_enum_store_items(key, value, CYCLES_GUIDING_DIRECTIONAL_SAMPLING),
+        .PixelFilter => dpa_enum_store_items(key, value, CYCLES_PIXEL_FILTER),
+        .DebugBvhType => dpa_enum_store_items(key, value, CYCLES_DEBUG_BVH_TYPE),
+        .BakeType => dpa_enum_store_items(key, value, CYCLES_BAKE_TYPE),
+        .RollingShutterType => dpa_enum_store_items(key, value, CYCLES_ROLLING_SHUTTER_TYPE),
+        .TextureLimit => dpa_enum_store_items(key, value, CYCLES_TEXTURE_LIMIT),
+        .DebugBvhLayout => dpa_enum_store_items(key, value, CYCLES_DEBUG_BVH_LAYOUT),
+        .FastGiMethod => dpa_enum_store_items(key, value, CYCLES_FAST_GI_METHOD),
+    }
+}

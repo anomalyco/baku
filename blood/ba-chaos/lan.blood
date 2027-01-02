@@ -1,0 +1,1539 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Isolated local or SSH worker lanes, ported from crates/ba-chaos/src/lan.rs.
+// Every lane owns a fresh private runtime, configuration, identity and trust
+// store; broker PIDs are only ever taken from that runtime's exclusive lock
+// and verified by command line. Local spawning uses CmdSpec/os_spawn with
+// unbounded tempfile capture and local signals use the cross-OS os_signal_pid.
+
+priv const lan_tool_path: str = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin"
+
+priv const lan_ssh_prelude: str = r##"if [ -n "${PATH-}" ]; then PATH="$PATH:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin"; else PATH="/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin"; fi; export PATH; LC_ALL=C; export LC_ALL; "##
+
+// The parent shell owns both children. A failed viewer exits immediately;
+// a disconnected controller closes fd 3 and the monitor fences the viewer.
+pub const VIEWER_SUPERVISOR: str = r##"
+set -eu
+umask 077
+exec 3<&0
+"$@" </dev/null 3<&- &
+viewer=$!
+file=".viewer-$viewer"
+echo "$viewer" > "$file"
+cleanup() {
+  trap - EXIT HUP INT TERM
+  kill -KILL "$viewer" 2>/dev/null || :
+  wait "$viewer" 2>/dev/null || :
+  if [ -n "${monitor-}" ]; then kill "$monitor" 2>/dev/null || :; fi
+  rm -f "$file"
+}
+trap cleanup EXIT HUP INT TERM
+( read -r _ <&3 || :; kill -KILL "$viewer" 2>/dev/null || : ) &
+monitor=$!
+wait "$viewer" || exit $?
+"##
+
+priv struct lan_Captured {
+    priv code: i32
+    priv stdout: Vec<u8>
+    priv stderr: Vec<u8>
+}
+
+priv fn lan_now() -> u64 needs { ChaosOs } {
+    now_mono_ns()
+}
+
+priv fn lan_add_ms(base_ns: u64, ms: u64) -> u64 {
+    let add = if ms > std.u64.MAX / 1000000u64 { std.u64.MAX } else { ms * 1000000u64 }
+    if base_ns > std.u64.MAX - add { std.u64.MAX } else { base_ns + add }
+}
+
+priv fn lan_min_ns(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn lan_tick_failed(deadline_ns: u64, respect_stop: bool) -> bool needs { ChaosOs } {
+    if respect_stop && os_is_interrupted() {
+        return true
+    }
+    now_mono_ns() >= deadline_ns
+}
+
+priv fn lan_check_until(deadline_ns: u64) needs { ChaosOs } fails { ChaosError } {
+    if os_is_interrupted() {
+        fail cerr("interrupted")
+    }
+    if now_mono_ns() >= deadline_ns {
+        fail cerr("run deadline reached")
+    }
+}
+
+priv fn lan_tick(deadline_ns: u64, respect_stop: bool) needs { ChaosOs } fails { ChaosError } {
+    if respect_stop {
+        lan_check_until(deadline_ns)?
+        return
+    }
+    if now_mono_ns() >= deadline_ns {
+        fail cerr("worker operation deadline reached")
+    }
+}
+
+pub fn sh_quote(s: str) -> str {
+    let b = std.text.Builder.with_capacity(s.len() + 2u64)
+    b.push_str("'")
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == '\'' {
+            if i > start {
+                b.push_str_range(s, start, i - start)
+            }
+            b.push_str("'\"'\"'")
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < s.len() {
+        b.push_str_range(s, start, s.len() - start)
+    }
+    b.push_str("'")
+    b.finish()
+}
+
+priv fn lan_has_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn lan_has_nul_control(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn lan_has_space_control(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn lan_has_nul_cr_lf(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn lan_is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn lan_trim_cr(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 13u8 {
+        end = end - 1u64
+    }
+    if end == s.len() {
+        return s.clone()
+    }
+    s[0u64..end].clone()
+}
+
+priv fn lan_next_word(text: str) -> Option<(str, str)> {
+    let t = std.text.trim_start(text)
+    if t.len() == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < t.len() && !lan_is_space_byte(t.byte(i)) {
+        i = i + 1u64
+    }
+    let word = t[0u64..i].clone()
+    let rest: str = if i < t.len() {
+        t[i..t.len()].clone()
+    } else {
+        ""
+    }
+    .Some((word, rest))
+}
+
+pub fn resolve_local_daemon(ba_bin: str) -> str needs { std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let sibling = if std.os.windows() { "ba-daemon.exe" } else { "ba-daemon" }
+    let raw = std.text.trim(ba_bin)
+    let located: Option<str> = .None
+    let has_parent = match path_parent(raw) { .Some(p) => !p.is_empty(), .None => false }
+    let multi = std.text.contains(raw, "/") || std.text.contains(raw, "\\") || has_parent
+    if multi {
+        located = .Some(raw.clone())
+    } else {
+        let path_env = env_var("PATH")
+        if path_env is .Some(paths) {
+            for dir in path_split_list(paths) {
+                if located is .Some(_) {
+                    break
+                }
+                let candidate = path_join(dir, raw)
+                if fs_is_file(candidate) {
+                    located = .Some(candidate)
+                    break
+                }
+                if std.os.windows() {
+                    let exe = path_join(dir, "${raw}.exe")
+                    if fs_is_file(exe) {
+                        located = .Some(exe)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if located is .Some(found) {
+        let resolved = try {
+            path_canonical(found)?
+        } catch {
+            ChaosError { .. } => found.clone()
+        }
+        let adjacent = match path_parent(resolved) {
+            .Some(p) => path_join(p, sibling)
+            .None => sibling.clone()
+        }
+        if fs_is_file(adjacent) {
+            return adjacent
+        }
+    }
+    match path_parent(raw) {
+        .Some(p) => path_join(p, sibling)
+        .None => sibling.clone()
+    }
+}
+
+priv fn lan_remote_flag(worker: Worker) -> bool fails { ChaosError } {
+    if worker.transport == "local" {
+        ensure_ok(worker.host == "local", "worker ${worker.name} is local but has a remote host")?
+        return false
+    }
+    if worker.transport == "ssh" {
+        let bad_host = worker.host.len() == 0u64
+            || worker.host == "local"
+            || std.text.starts_with(worker.host, "-")
+            || lan_has_space_control(worker.host)
+        ensure_ok(!bad_host, "worker ${worker.name} has an invalid SSH host")?
+        return true
+    }
+    fail cerr("worker ${worker.name} has unsupported transport \"${worker.transport}\"")
+}
+
+priv fn lan_daemon_bin(worker: Worker, remote: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let raw = std.text.trim(worker.ba_bin)
+    ensure_ok(raw.len() > 0u64 && !lan_has_nul(raw), "worker ${worker.name} has no binary path")?
+    let name = path_file_name(raw) ?? ""
+    if name == "ba-daemon" || name == "ba-daemon.exe" {
+        return raw.clone()
+    }
+    ensure_ok(!std.text.ends_with(raw, "/") && !std.text.ends_with(raw, "\\"), "worker ${worker.name} binary path does not name a file")?
+    if !remote {
+        return resolve_local_daemon(raw)?
+    }
+    match path_parent(raw) {
+        .Some(p) => path_join(p, "ba-daemon")
+        .None => "ba-daemon"
+    }
+}
+
+priv fn lan_ssh_command(host: str, script: str) -> CmdSpec {
+    let spec = CmdSpec.new("ssh")
+    spec.args.push("-o")
+    spec.args.push("BatchMode=yes")
+    spec.args.push("-o")
+    spec.args.push("ConnectTimeout=10")
+    spec.args.push("-T")
+    spec.args.push(host.clone())
+    spec.args.push("${lan_ssh_prelude}${script}")
+    spec
+}
+
+priv fn lan_run_capture(spec_in: CmdSpec, input: Option<Vec<u8>>, deadline_ns: u64, respect_stop: bool) -> lan_Captured needs { ChaosOs } fails { ChaosError } {
+    let spec = spec_in.clone()
+    if input is .Some(_) {
+        spec.stdin_mode = IO_PIPE
+    } else {
+        spec.stdin_mode = IO_NULL
+    }
+    spec.stdout_mode = IO_TEMPFILE
+    spec.stderr_mode = IO_TEMPFILE
+    spec.stdout_path = ""
+    spec.stderr_path = ""
+    spec.new_pgrp = 1i32
+    let child = try {
+        os_spawn(spec)?
+    } catch {
+        e => {
+            fail cerr_ctx("start worker command", e)
+        }
+    }
+    if input is .Some(data) {
+        let _wrote = try {
+            child.write_stdin(data.view_of())?
+            true
+        } catch {
+            ChaosError { .. } => false
+        }
+    }
+    child.close_stdin()
+    let code: i32 = 0i32
+    let timed_out = false
+    while true {
+        let waited = child.try_wait()?
+        if waited is .Some(c) {
+            code = c
+            break
+        }
+        if lan_tick_failed(deadline_ns, respect_stop) {
+            timed_out = true
+            break
+        }
+        sleep_ms(15u64)
+    }
+    if timed_out {
+        child.kill()
+        let _ = try { child.wait()? } catch { ChaosError { .. } => 0i32 }
+        child.close()
+        if respect_stop {
+            if os_is_interrupted() {
+                fail cerr("interrupted")
+            }
+            fail cerr("run deadline reached")
+        }
+        fail cerr("worker operation deadline reached")
+    }
+    let out = child.read_stdout_all()?
+    let err = child.read_stderr_all()?
+    child.close()
+    lan_Captured { code: code, stdout: out, stderr: err }
+}
+
+priv fn lan_status_str(code: i32) -> str {
+    if code < 0i32 {
+        "signal: ${0i32 - code}"
+    } else {
+        "exit status: ${code}"
+    }
+}
+
+priv fn lan_stderr_tail(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes)
+    let trimmed = std.text.trim(text)
+    if trimmed.len() == 0u64 {
+        return ""
+    }
+    let tail = str_tail_chars(trimmed, 400u64)
+    let a = std.text.replace(tail, "\r", " | ")
+    std.text.replace(a, "\n", " | ")
+}
+
+priv fn lan_remote_probe(host: str, deadline_ns: u64) -> (str, Vec<(str, str)>) needs { ChaosOs } fails { ChaosError } {
+    lan_tick(deadline_ns, true)?
+    let script = r##"printf '%s\n' "$PATH" "${DYLD_LIBRARY_PATH-}" "${LD_LIBRARY_PATH-}""##
+    let cap = lan_run_capture(lan_ssh_command(host, script), .None, deadline_ns, true)?
+    if cap.code != 0i32 {
+        fail cerr("read remote worker environment: ${lan_stderr_tail(cap.stderr.view_of())}")
+    }
+    let text = std.text.from_utf8_lossy(cap.stdout.view_of())
+    let lines = std.text.split(text, "\n")
+    let path_val: str = if lines.len() > 0u64 { lan_trim_cr(lines[0u64]) } else { "" }
+    let bad_path = path_val.len() == 0u64 || lan_has_nul_control(path_val)
+    ensure_ok(!bad_path, "invalid remote worker PATH")?
+    let v0: str = if lines.len() > 1u64 { lan_trim_cr(lines[1u64]) } else { "" }
+    let v1: str = if lines.len() > 2u64 { lan_trim_cr(lines[2u64]) } else { "" }
+    ensure_ok(!lan_has_nul(v0), "invalid remote worker environment")?
+    ensure_ok(!lan_has_nul(v1), "invalid remote worker environment")?
+    let extra = Vec.new<(str, str)>()
+    if v0.len() > 0u64 {
+        extra.push(("DYLD_LIBRARY_PATH", v0))
+    }
+    if v1.len() > 0u64 {
+        extra.push(("LD_LIBRARY_PATH", v1))
+    }
+    (path_val, extra)
+}
+
+priv fn lan_env_map(l: Lane, remote: bool) -> Vec<(str, str)> needs { std.sys.Env } {
+    let path_val = if remote {
+        if l.remote_path.len() == 0u64 {
+            lan_tool_path
+        } else {
+            l.remote_path.clone()
+        }
+    } else {
+        match env_var("PATH") {
+            .Some(p) => p
+            .None => lan_tool_path
+        }
+    }
+    let env = Vec.new<(str, str)>()
+    env.push(("HOME", path_join(l.root, "home")))
+    env.push(("USERPROFILE", path_join(l.root, "home")))
+    env.push(("XDG_CONFIG_HOME", path_join(l.root, "config")))
+    env.push(("XDG_STATE_HOME", path_join(l.root, "state")))
+    env.push(("XDG_CACHE_HOME", path_join(l.root, "cache")))
+    env.push(("XDG_RUNTIME_DIR", path_join(l.root, "run")))
+    env.push(("BAKU_RUNTIME_DIR", path_join(l.root, "rt")))
+    env.push(("BAKU_STATE_DIR", path_join(l.root, "state")))
+    env.push(("BAKU_CONFIG", path_join(l.root, "config/baku/config.json")))
+    env.push(("TMPDIR", path_join(l.root, "tmp")))
+    env.push(("TMP", path_join(l.root, "tmp")))
+    env.push(("TEMP", path_join(l.root, "tmp")))
+    env.push(("PATH", path_val))
+    env.push(("LANG", "C"))
+    env.push(("LC_ALL", "C"))
+    if remote {
+        for pair in l.remote_env {
+            env.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    for pair in l.extra_env {
+        env.push((pair.0.clone(), pair.1.clone()))
+    }
+    env
+}
+
+priv fn lan_env_prefix(l: Lane, remote: bool) -> str needs { std.sys.Env } {
+    let b = std.text.Builder.from_str("env -i")
+    for pair in lan_env_map(l, remote) {
+        b.push_str(" ")
+        b.push_str(sh_quote("${pair.0}=${pair.1}"))
+    }
+    b.finish()
+}
+
+priv fn lan_remote_exec_line(l: Lane, program: str, args: Vec<str>) -> str needs { std.sys.Env } {
+    let b = std.text.Builder.new()
+    b.push_str("cd ")
+    b.push_str(sh_quote(l.root))
+    b.push_str(" && exec ")
+    b.push_str(lan_env_prefix(l, true))
+    b.push_str(" ")
+    b.push_str(sh_quote(program))
+    for arg in args {
+        b.push_str(" ")
+        b.push_str(sh_quote(arg))
+    }
+    b.finish()
+}
+
+priv fn lan_local_spec(l: Lane, program: str, args: Vec<str>) -> CmdSpec needs { std.sys.Env } {
+    let spec = CmdSpec.new(program)
+    for a in args {
+        spec.args.push(a.clone())
+    }
+    spec.cwd = l.root.clone()
+    spec.env_clear = true
+    for kv in lan_env_map(l, false) {
+        spec.env_set.push((kv.0.clone(), kv.1.clone()))
+    }
+    let keep_keys = [
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "BA_CYCLES_WORKER",
+        "BAKU_CYCLES_WORKER",
+        "BA_BLOOD_CYCLES",
+        "BAKU_EDIT_LIB_DIR",
+        "BAKU_BLOOD_SDK",
+    ]
+    for key in keep_keys {
+        let already = false
+        for kv in l.extra_env {
+            if kv.0 == key {
+                already = true
+                break
+            }
+        }
+        if !already {
+            if env_var(key) is .Some(value) {
+                spec.env_set.push((key.clone(), value))
+            }
+        }
+    }
+    if std.os.windows() {
+        let win_keys = ["SystemRoot", "WINDIR", "PATHEXT", "COMSPEC"]
+        for key in win_keys {
+            if env_var(key) is .Some(value) {
+                spec.env_set.push((key.clone(), value))
+            }
+        }
+    }
+    spec
+}
+
+pub fn Lane.command(l: Lane, program: str, args: Vec<str>) -> CmdSpec needs { std.sys.Env } {
+    if l.remote {
+        lan_ssh_command(l.worker.host, lan_remote_exec_line(l, program, args))
+    } else {
+        lan_local_spec(l, program, args)
+    }
+}
+
+priv fn lan_shell(l: Lane, script: str) -> CmdSpec {
+    if l.remote {
+        return lan_ssh_command(l.worker.host, script)
+    }
+    let spec = CmdSpec.new("/bin/sh")
+    spec.args.push("-c")
+    spec.args.push(script.clone())
+    spec.env_clear = true
+    spec.env_set.push(("PATH", lan_tool_path))
+    spec.env_set.push(("LC_ALL", "C"))
+    spec.env_set.push(("LANG", "C"))
+    spec
+}
+
+priv fn lan_device(l: Lane) -> str {
+    std.text.trim(l.worker.device)
+}
+
+priv fn lan_policy_json(l: Lane) -> str {
+    let o = j_obj()
+    j_set(mut o, "loopback", move j_bool(l.loopback))
+    j_set(mut o, "relay", move j_bool(false))
+    j_set(mut o, "mdns", move j_bool(false))
+    j_set(mut o, "device", move j_str(lan_device(l)))
+    j_encode(o)
+}
+
+priv fn lan_config_json(l: Lane) -> str {
+    let o = j_obj()
+    j_set(mut o, "farm", move j_bool(true))
+    j_set(mut o, "cycles_device", move j_str(lan_device(l)))
+    j_encode(o)
+}
+
+priv fn lan_root_str(l: Lane) -> str fails { ChaosError } {
+    ensure_ok(path_is_abs(l.root), "invalid worker root")?
+    if path_parent(l.root) is .None {
+        fail cerr("invalid worker root")
+    }
+    ensure_ok(!lan_has_nul(l.root), "invalid worker root")?
+    l.root.clone()
+}
+
+priv fn lan_write_private(l: Lane, relative: str, bytes: [u8]) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let path = path_join(l.root, relative)
+    try {
+        fs_write_private(path, bytes)?
+    } catch {
+        e => {
+            fail cerr_ctx("write ${relative} for worker ${l.worker.name}", e)
+        }
+    }
+}
+
+priv fn lan_setup(l: Lane) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let policy = lan_policy_json(l)
+    let config = lan_config_json(l)
+    let subs = ["home", "config", "config/baku", "state", "rt", "cache", "tmp", "run"]
+    if l.remote {
+        let root = lan_root_str(l)?
+        let qroot = sh_quote(root)
+        let b = std.text.Builder.from_str("umask 077 && ")
+        b.push_str("chmod 700 ${qroot} && ")
+        for sub in subs {
+            let path = sh_quote("${root}/${sub}")
+            b.push_str("mkdir -p ${path} && chmod 700 ${path} && ")
+        }
+        let policy_path = sh_quote("${root}/config/baku/farm-policy.json")
+        let config_path = sh_quote("${root}/config/baku/config.json")
+        b.push_str("printf '%s' ${sh_quote(policy)} > ${policy_path} && ")
+        b.push_str("printf '%s' ${sh_quote(config)} > ${config_path} && ")
+        b.push_str("chmod 600 ${policy_path} ${config_path}")
+        let script = b.finish()
+        lan_run_ok(l, lan_shell(l, script), .None, l.deadline, true, "configure worker")?
+        return
+    }
+    for sub in subs {
+        let path = path_join(l.root, sub)
+        try {
+            fs_mkdir_private(path)?
+        } catch {
+            e => {
+                fail cerr_ctx("create ${sub} for worker ${l.worker.name}", e)
+            }
+        }
+    }
+    let policy_bytes = std.bytes.of_str(policy)
+    lan_write_private(l, "config/baku/farm-policy.json", policy_bytes.view_of())?
+    let config_bytes = std.bytes.of_str(config)
+    lan_write_private(l, "config/baku/config.json", config_bytes.view_of())?
+}
+
+priv fn lan_run_ok(l: Lane, cmd: CmdSpec, input: Option<Vec<u8>>, deadline_ns: u64, respect_stop: bool, what: str) -> Vec<u8> needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let cap = try {
+        lan_run_capture(cmd, input, deadline_ns, respect_stop)?
+    } catch {
+        e => {
+            fail cerr_ctx("${what} for worker ${l.worker.name}", e)
+        }
+    }
+    if cap.code != 0i32 {
+        let detail = lan_stderr_tail(cap.stderr.view_of())
+        let status = lan_status_str(cap.code)
+        if detail.len() == 0u64 {
+            fail cerr("${what} for worker ${l.worker.name} failed (${status})")
+        }
+        fail cerr("${what} for worker ${l.worker.name} failed (${status}): ${detail}")
+    }
+    cap.stdout
+}
+
+priv fn lan_read_id(l: Lane) -> str needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let args = Vec.new<str>()
+    args.push("--farm-admin")
+    args.push("id")
+    let cmd = Lane.command(l, l.daemon, args)
+    let output = lan_run_ok(l, cmd, .None, l.deadline, true, "read worker id")?
+    let text = try {
+        std.text.from_utf8(output)?
+    } catch {
+        std.Malformed { .. } => {
+            fail cerr("worker id is not UTF-8")
+        }
+    }
+    let words = std.text.split_whitespace(text)
+    if words.len() == 0u64 {
+        fail cerr("worker daemon returned no id")
+    }
+    let id = words[0u64].clone()
+    ensure_ok(words.len() == 1u64, "fresh worker daemon reported an unexpected status")?
+    let valid = id.len() == 64u64
+    if valid {
+        let i: u64 = 0u64
+        while i < id.len() {
+            if !str_is_ascii_lower_hex(id.byte(i)) {
+                valid = false
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    ensure_ok(valid, "worker daemon returned an invalid id")?
+    id
+}
+
+priv fn lan_temp_base() -> str needs { std.sys.Env, std.sys.Fs } {
+    let t = fs_temp_dir()
+    if t.len() <= 40u64 {
+        return t
+    }
+    if !std.os.windows() && fs_is_dir("/tmp") {
+        return "/tmp"
+    }
+    t
+}
+
+priv fn lan_remote_mktemp(host: str, deadline_ns: u64) -> str needs { ChaosOs } fails { ChaosError } {
+    lan_tick(deadline_ns, true)?
+    let script = r##"d=$(mktemp -d /tmp/ba-lane.XXXXXX) || exit 1
+cd "$d" && pwd -P"##
+    let cap = lan_run_capture(lan_ssh_command(host, script), .None, deadline_ns, true)?
+    if cap.code != 0i32 {
+        fail cerr("create remote worker root: ${lan_stderr_tail(cap.stderr.view_of())}")
+    }
+    let text = try {
+        std.text.from_utf8(cap.stdout)?
+    } catch {
+        std.Malformed { .. } => {
+            fail cerr("remote worker root is not UTF-8")
+        }
+    }
+    let line = std.text.trim(text)
+    let prefix_len: u64 = if std.text.starts_with(line, "/tmp/ba-lane.") {
+        13u64
+    } else if std.text.starts_with(line, "/private/tmp/ba-lane.") {
+        21u64
+    } else {
+        0u64
+    }
+    let ok = prefix_len > 0u64 && line.len() >= prefix_len && line.len() - prefix_len == 6u64
+    if ok {
+        let i = prefix_len
+        while i < line.len() {
+            if !str_is_ascii_alnum(line.byte(i)) {
+                ok = false
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    ensure_ok(ok, "unexpected remote worker root")?
+    line
+}
+
+pub fn Lane.prepare(worker: Worker, loopback: bool, deadline_ns: u64) -> Lane needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    lan_tick(deadline_ns, true)?
+    let remote = lan_remote_flag(worker)?
+    let daemon = lan_daemon_bin(worker, remote)?
+    let device = std.text.trim(worker.device)
+    ensure_ok(device.len() > 0u64 && !lan_has_nul_control(device), "worker ${worker.name} needs a valid device")?
+    let remote_path: str = ""
+    let remote_env = Vec.new<(str, str)>()
+    if remote {
+        let (rp, re) = lan_remote_probe(worker.host, deadline_ns)?
+        remote_path = rp
+        remote_env = re
+    }
+    let root: str = ""
+    if remote {
+        root = lan_remote_mktemp(worker.host, deadline_ns)?
+    } else {
+        let base = lan_temp_base()
+        let temp = try {
+            fs_mkdtemp(base, "ba-lane-")?
+        } catch {
+            e => {
+                fail cerr_ctx("create private directory for worker ${worker.name}", e)
+            }
+        }
+        let resolved = try {
+            path_canonical(temp)?
+        } catch {
+            ChaosError { .. } => temp.clone()
+        }
+        root = resolved
+    }
+    let faults = Vec.new<str>()
+    for f in worker.faults {
+        faults.push(f.clone())
+    }
+    let lane = Lane {
+        worker: Worker {
+            name: worker.name.clone(),
+            transport: worker.transport.clone(),
+            host: worker.host.clone(),
+            ba_bin: worker.ba_bin.clone(),
+            device: worker.device.clone(),
+            faults: faults,
+        },
+        id: "",
+        root: root,
+        remote: remote,
+        daemon: daemon,
+        loopback: loopback,
+        remote_path: remote_path,
+        remote_env: remote_env,
+        extra_env: Vec.new<(str, str)>(),
+        deadline: deadline_ns,
+        owned_handle: std.sync.Atomic.new(-1i64),
+        owned_pid: std.sync.Atomic.new(0u32),
+        cleaned: std.sync.Atomic.new(false),
+    }
+    let prep_res: Result<(), ChaosError> = try {
+        lan_setup(lane)?
+        let id = lan_read_id(lane)?
+        lane.id = id
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match prep_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            if lane.remote {
+                let cleanup_res: Result<(), ChaosError> = try {
+                    lan_remove_root(lane, deadline_ns, true)?
+                    Result.Ok(())
+                } catch {
+                    err => .Err(err)
+                }
+                let _ = cleanup_res
+            } else {
+                fs_remove_tree(lane.root)
+            }
+            fail e
+        }
+    }
+    lane
+}
+
+pub fn Lane.start(worker: Worker, loopback: bool, deadline_ns: u64) -> Lane needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    Lane.prepare(worker, loopback, deadline_ns)?
+}
+
+pub fn Lane.root_path(l: Lane) -> str {
+    l.root.clone()
+}
+
+pub fn Lane.set_env(mut l: Lane, key: str, value: str) needs { std.sys.Env } {
+    let kept = Vec.new<(str, str)>()
+    for kv in l.extra_env {
+        if kv.0 != key {
+            kept.push((kv.0.clone(), kv.1.clone()))
+        }
+    }
+    kept.push((key.clone(), value.clone()))
+    l.extra_env = kept
+}
+
+pub fn Lane.join(l: Lane, ticket: str) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    lan_check_until(l.deadline)?
+    let t = std.text.trim(ticket)
+    ensure_ok(t.len() >= 1u64 && t.len() <= 8192u64 && !lan_has_nul_cr_lf(t), "invalid worker ticket")?
+    let existing = lan_broker_pid(l, l.deadline, true)?
+    let no_existing = existing is .None
+    ensure_ok(no_existing, "worker ${l.worker.name} already has a broker")?
+    let input = std.bytes.of_str("${t}\n")
+    let args = Vec.new<str>()
+    args.push("--farm-admin")
+    args.push("join")
+    let cmd = Lane.command(l, l.daemon, args)
+    lan_run_ok(l, cmd, .Some(input), l.deadline, true, "join worker")?
+    let until = lan_min_ns(l.deadline, lan_add_ms(lan_now(), 10000u64))
+    let _pid = lan_wait_ready(l, until, l.deadline, true, false)?
+}
+
+pub fn Lane.signal(l: Lane, signal: str) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    lan_check_until(l.deadline)?
+    let s = std.text.trim(signal)
+    let supported = s == "STOP" || s == "CONT" || s == "KILL" || s == "TERM"
+    ensure_ok(supported, "unsupported worker signal \"${s}\"")?
+    let pid_opt = lan_broker_pid(l, l.deadline, true)?
+    if pid_opt is .None {
+        fail cerr("no worker broker for ${l.worker.name}")
+    }
+    let pid = pid_opt ?? 0u32
+    let kids = Vec.new<(u32, str)>()
+    if s == "KILL" {
+        let found = lan_descendants(l, pid, l.deadline, true)?
+        for k in found {
+            kids.push((k.0, k.1.clone()))
+        }
+    }
+    lan_send_signal(l, pid, s, l.deadline, true, false)?
+    if s == "STOP" {
+        lan_wait_stopped(l, pid, true)?
+    } else if s == "CONT" {
+        lan_wait_stopped(l, pid, false)?
+    } else {
+        let kid_pids = Vec.new<u32>()
+        for k in kids {
+            kid_pids.push(k.0)
+        }
+        lan_wait_gone(l, pid, l.deadline, true)?
+        if kid_pids.len() > 0u64 {
+            lan_wait_pids_gone(l, kid_pids, l.deadline, true)?
+        }
+    }
+}
+
+pub fn Lane.stop_worker(l: Lane) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    Lane.signal(l, "TERM")?
+}
+
+pub fn Lane.freeze(l: Lane) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    Lane.signal(l, "STOP")?
+}
+
+pub fn Lane.thaw(l: Lane) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    Lane.signal(l, "CONT")?
+}
+
+pub fn Lane.kill_broker(l: Lane) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    Lane.signal(l, "KILL")?
+}
+
+pub fn Lane.kill_child(l: Lane) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    lan_check_until(l.deadline)?
+    let broker_opt = lan_broker_pid(l, l.deadline, true)?
+    if broker_opt is .None {
+        fail cerr("no worker broker for ${l.worker.name}")
+    }
+    let broker = broker_opt ?? 0u32
+    let kids = lan_descendants(l, broker, l.deadline, true)?
+    let pids = Vec.new<u32>()
+    for k in kids {
+        pids.push(k.0)
+    }
+    ensure_ok(pids.len() > 0u64, "worker ${l.worker.name} has no renderer child")?
+    for pid in pids {
+        lan_send_signal(l, pid, "KILL", l.deadline, true, true)?
+    }
+    lan_wait_pids_gone(l, pids, l.deadline, true)?
+    let again_opt = lan_broker_pid(l, l.deadline, true)?
+    if again_opt is .None {
+        fail cerr("worker ${l.worker.name} broker exited after renderer kill")
+    }
+    let again = again_opt ?? 0u32
+    ensure_ok(again == broker, "worker ${l.worker.name} broker identity changed")?
+}
+
+pub fn Lane.kill_children(l: Lane) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    Lane.kill_child(l)?
+}
+
+pub fn Lane.restart(l: Lane) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    lan_check_until(l.deadline)?
+    let current = lan_broker_pid(l, l.deadline, true)?
+    if current is .Some(pid) {
+        let kids = lan_descendants(l, pid, l.deadline, true)?
+        lan_send_signal(l, pid, "KILL", l.deadline, true, true)?
+        let kid_pids = Vec.new<u32>()
+        for k in kids {
+            kid_pids.push(k.0)
+        }
+        lan_wait_gone(l, pid, l.deadline, true)?
+        if kid_pids.len() > 0u64 {
+            lan_wait_pids_gone(l, kid_pids, l.deadline, true)?
+        }
+    }
+    let after = lan_broker_pid(l, l.deadline, true)?
+    let lock_free = after is .None
+    ensure_ok(lock_free, "worker ${l.worker.name} broker still holds its lock")?
+    if l.remote {
+        let root_str = lan_root_str(l)?
+        let root = sh_quote(root_str)
+        let log = sh_quote("${root_str}/broker.log")
+        let line = "cd ${root} && ( nohup ${lan_env_prefix(l, true)} ${sh_quote(l.daemon)} --farm-worker --resume >> ${log} 2>&1 < /dev/null & )"
+        let cap = lan_run_capture(lan_ssh_command(l.worker.host, line), .None, l.deadline, true)?
+        ensure_ok(cap.code == 0i32, "start worker ${l.worker.name} broker: ${lan_stderr_tail(cap.stderr.view_of())}")?
+    } else {
+        let args = Vec.new<str>()
+        args.push("--farm-worker")
+        args.push("--resume")
+        let spec = Lane.command(l, l.daemon, args)
+        spec.stdin_mode = IO_NULL
+        let log = path_join(l.root, "broker.log")
+        spec.stdout_mode = IO_FILE_APPEND
+        spec.stdout_path = log
+        spec.stderr_mode = IO_SAME_OUT
+        spec.stderr_path = ""
+        spec.new_pgrp = 1i32
+        let child = try {
+            os_spawn(spec)?
+        } catch {
+            e => {
+                fail cerr_ctx("start worker ${l.worker.name} broker", e)
+            }
+        }
+        lan_owned_set(l, child)
+    }
+    let until = lan_min_ns(l.deadline, lan_add_ms(lan_now(), 15000u64))
+    let _pid = lan_wait_ready(l, until, l.deadline, true, !l.remote)?
+}
+
+priv fn lan_remove_root(l: Lane, deadline_ns: u64, respect_stop: bool) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    if l.remote {
+        let root_str = lan_root_str(l)?
+        let qr = sh_quote(root_str)
+        let b = std.text.Builder.from_str("set -eu\ncd ")
+        b.push_str(qr)
+        b.push_str(r##"
+for f in .viewer-*; do
+  [ -f "$f" ] || continue
+  read -r pid < "$f"
+  case "$pid" in ''|*[!0-9]*) exit 1;; esac
+  [ "$pid" -gt 1 ] || exit 1
+  if kill -0 "$pid" 2>/dev/null; then
+    lsof -nP -a -p "$pid" -d cwd -Fn | grep -Fx "n$PWD" >/dev/null || exit 1
+    kill -KILL "$pid"
+  fi
+done
+cd /
+rm -rf "##)
+        b.push_str(qr)
+        let script = b.finish()
+        let _ = lan_run_ok(l, lan_shell(l, script), .None, deadline_ns, respect_stop, "remove worker root")?
+    } else {
+        fs_remove_tree(l.root)
+    }
+}
+
+pub fn Lane.cleanup(l: Lane) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    if l.cleaned.load(std.sync.Ordering.Acquire) {
+        return
+    }
+    let deadline_ns = lan_add_ms(lan_now(), 8000u64)
+    let owned_pid: Option<u32> = lan_owned_pid(l)
+    let primary = Vec.new<u32>()
+    let broker_opt = lan_broker_pid(l, deadline_ns, false)?
+    if broker_opt is .Some(pid) {
+        if !primary.contains(pid) {
+            primary.push(pid)
+        }
+    }
+    if owned_pid is .Some(pid) {
+        let alive: bool = try {
+            lan_pid_alive(l, pid, deadline_ns, false)?
+        } catch {
+            ChaosError { .. } => false
+        }
+        if alive && !primary.contains(pid) {
+            primary.push(pid)
+        }
+    }
+    primary.sort()
+    let all = Vec.new<u32>()
+    for pid in primary {
+        if !all.contains(pid) {
+            all.push(pid)
+        }
+        let kids_res: Vec<(u32, str)> = try {
+            lan_descendants(l, pid, deadline_ns, false)?
+        } catch {
+            ChaosError { .. } => Vec.new<(u32, str)>()
+        }
+        for kid in kids_res {
+            if !all.contains(kid.0) {
+                all.push(kid.0)
+            }
+        }
+    }
+    all.sort()
+    for pid in primary {
+        let _sent = try {
+            lan_send_signal(l, pid, "TERM", deadline_ns, false, true)?
+            true
+        } catch {
+            ChaosError { .. } => false
+        }
+    }
+    let grace = lan_min_ns(deadline_ns, lan_add_ms(lan_now(), 300u64))
+    while lan_now() < grace {
+        lan_reap_owned(l)
+        let owners = lan_lock_owners(l, deadline_ns, false)?
+        let busy = owners.len() > 0u64
+        let alive = false
+        for pid in all {
+            if lan_pid_alive(l, pid, deadline_ns, false)? {
+                alive = true
+                break
+            }
+        }
+        if !busy && !alive {
+            break
+        }
+        sleep_ms(25u64)
+    }
+    // Do not signal a cached PID after its lock or parent is gone.
+    // The child receives EOF (or the kernel parent-death signal) when
+    // the broker exits. Audit the original descendants below.
+    let broker_again = lan_broker_pid(l, deadline_ns, false)?
+    if broker_again is .Some(pid) {
+        if primary.contains(pid) {
+            lan_send_signal(l, pid, "KILL", deadline_ns, false, true)?
+        }
+    }
+    let until = lan_min_ns(deadline_ns, lan_add_ms(lan_now(), 5000u64))
+    while true {
+        lan_reap_owned(l)
+        let owners = lan_lock_owners(l, deadline_ns, false)?
+        let alive = false
+        for pid in all {
+            if lan_pid_alive(l, pid, deadline_ns, false)? {
+                alive = true
+                break
+            }
+        }
+        if owners.len() == 0u64 && !alive {
+            break
+        }
+        if lan_now() >= until {
+            fail cerr("worker ${l.worker.name} broker or renderer did not exit")
+        }
+        sleep_ms(25u64)
+    }
+    let owned_close = lan_owned_get(l)
+    if owned_close is .Some(c0) {
+        let child = c0
+        lan_owned_clear(l)
+        let _tw: Option<i32> = try {
+            child.try_wait()?
+        } catch {
+            ChaosError { .. } => .None
+        }
+        child.kill()
+        let _w: i32 = try {
+            child.wait()?
+        } catch {
+            ChaosError { .. } => 0i32
+        }
+        ChaosOs.child_close(child.handle, 0i32)
+    }
+    lan_remove_root(l, deadline_ns, false)?
+    l.cleaned.store(true, std.sync.Ordering.Release)
+}
+
+pub fn Lane.device(l: Lane) -> str {
+    lan_device(l)
+}
+
+pub fn Lane.viewer(l: Lane, program: str, args: Vec<str>, stdout_mode: i32) -> Viewer needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let cmd: CmdSpec = if l.remote {
+        let argv = Vec.new<str>()
+        argv.push("-c")
+        argv.push(VIEWER_SUPERVISOR.clone())
+        argv.push("viewer")
+        argv.push(program.clone())
+        for a in args {
+            argv.push(a.clone())
+        }
+        Lane.command(l, "sh", argv)
+    } else {
+        Lane.command(l, program, args)
+    }
+    cmd.stdin_mode = IO_PIPE
+    cmd.stdout_mode = stdout_mode
+    cmd.stderr_mode = IO_NULL
+    cmd.stdout_path = ""
+    cmd.stderr_path = ""
+    let child = os_spawn(cmd)?
+    Viewer { child: child, remote: l.remote }
+}
+
+priv fn lan_lock_owners(l: Lane, deadline_ns: u64, respect_stop: bool) -> Vec<u32> needs { ChaosOs } fails { ChaosError } {
+    lan_tick(deadline_ns, respect_stop)?
+    let root = lan_root_str(l)?
+    let lock = "${root}/rt/farm/broker.lock"
+    let b = std.text.Builder.new()
+    b.push_str("lock=")
+    b.push_str(sh_quote(lock))
+    b.push_str(r##"
+[ -e "$lock" ] || exit 0
+if command -v lsof >/dev/null 2>&1; then
+  lsof -n -P -t "$lock" 2>/dev/null || true
+elif [ -d /proc ]; then
+  for f in /proc/[0-9]*/fd/*; do
+    [ "$(readlink "$f" 2>/dev/null)" = "$lock" ] || continue
+    p=${f#/proc/}
+    printf '%s\n' "${p%%/*}"
+  done
+else
+  echo 'no lock inspector' >&2
+  exit 3
+fi
+"##)
+    let script = b.finish()
+    let cap = lan_run_capture(lan_shell(l, script), .None, deadline_ns, respect_stop)?
+    if cap.code != 0i32 {
+        fail cerr("cannot inspect worker ${l.worker.name} broker lock: ${lan_stderr_tail(cap.stderr.view_of())}")
+    }
+    let text = try {
+        std.text.from_utf8(cap.stdout)?
+    } catch {
+        std.Malformed { .. } => {
+            fail cerr("lock owner output is not UTF-8")
+        }
+    }
+    let pids = Vec.new<u32>()
+    for raw_line in std.text.split(text, "\n") {
+        let line = std.text.trim(lan_trim_cr(raw_line))
+        if line.len() > 0u64 {
+            let pid_opt = parse_u32_opt(line)
+            if pid_opt is .None {
+                fail cerr("invalid lock owner for worker ${l.worker.name}")
+            }
+            let pid = pid_opt ?? 0u32
+            ensure_ok(pid > 1u32 && pid <= 2147483647u32, "invalid lock owner pid for worker ${l.worker.name}")?
+            if !pids.contains(pid) {
+                pids.push(pid)
+            }
+        }
+    }
+    pids.sort()
+    pids
+}
+
+priv fn lan_command_line(l: Lane, pid: u32, deadline_ns: u64, respect_stop: bool) -> Option<str> needs { ChaosOs } fails { ChaosError } {
+    let script = "ps -ww -o args= -p ${pid} 2>/dev/null || true"
+    let cap = lan_run_capture(lan_shell(l, script), .None, deadline_ns, respect_stop)?
+    let text = std.text.trim(std.text.from_utf8_lossy(cap.stdout.view_of()))
+    if text.len() == 0u64 {
+        return .None
+    }
+    .Some(text)
+}
+
+priv fn lan_verify_broker(l: Lane, pid: u32, deadline_ns: u64, respect_stop: bool) -> Option<bool> needs { ChaosOs } fails { ChaosError } {
+    if !l.remote {
+        ensure_ok(pid != os_getpid(), "worker ${l.worker.name} lock claims this process")?
+    }
+    let cmd_opt = lan_command_line(l, pid, deadline_ns, respect_stop)?
+    if cmd_opt is .None {
+        return .None
+    }
+    let cmd = cmd_opt ?? ""
+    let ok = std.text.contains(cmd, "ba-daemon") && std.text.contains(cmd, "--farm-worker") && std.text.contains(cmd, "--resume")
+    .Some(ok)
+}
+
+priv fn lan_broker_pid(l: Lane, deadline_ns: u64, respect_stop: bool) -> Option<u32> needs { ChaosOs } fails { ChaosError } {
+    let attempt: u64 = 0u64
+    while attempt < 3u64 {
+        lan_tick(deadline_ns, respect_stop)?
+        let owners = lan_lock_owners(l, deadline_ns, respect_stop)?
+        if owners.len() == 0u64 {
+            return .None
+        }
+        ensure_ok(owners.len() == 1u64, "worker ${l.worker.name} has multiple broker lock owners")?
+        let pid = owners[0u64]
+        let ver = lan_verify_broker(l, pid, deadline_ns, respect_stop)?
+        if ver is .Some(verified) {
+            ensure_ok(verified, "worker ${l.worker.name} lock owner ${pid} is not its worker broker")?
+            return .Some(pid)
+        }
+        if attempt < 2u64 {
+            sleep_ms(10u64)
+        }
+        attempt = attempt + 1u64
+    }
+    fail cerr("worker ${l.worker.name} broker vanished while verifying its lock")
+}
+
+priv fn lan_process_state(l: Lane, pid: u32, deadline_ns: u64, respect_stop: bool) -> Option<str> needs { ChaosOs } fails { ChaosError } {
+    let script = "ps -o stat= -p ${pid} 2>/dev/null || true"
+    let cap = lan_run_capture(lan_shell(l, script), .None, deadline_ns, respect_stop)?
+    let state = std.text.trim(std.text.from_utf8_lossy(cap.stdout.view_of()))
+    if state.len() == 0u64 {
+        return .None
+    }
+    .Some(state)
+}
+
+priv fn lan_pid_alive(l: Lane, pid: u32, deadline_ns: u64, respect_stop: bool) -> bool needs { ChaosOs } fails { ChaosError } {
+    let state_opt = lan_process_state(l, pid, deadline_ns, respect_stop)?
+    if state_opt is .Some(state) {
+        return !std.text.starts_with(state, "Z") && !std.text.starts_with(state, "X")
+    }
+    false
+}
+
+priv fn lan_descendants(l: Lane, root_pid: u32, deadline_ns: u64, respect_stop: bool) -> Vec<(u32, str)> needs { ChaosOs } fails { ChaosError } {
+    let script = r##"ps -axww -o pid=,ppid=,args= | awk '/[b]a-daemon --render-child|[b]wrap .*--render-child|[b]a-cycles-worker|[b]a-blood-cycles-worker/ {print $1,$2,"renderer"}'"##
+    let cap = lan_run_capture(lan_shell(l, script), .None, deadline_ns, respect_stop)?
+    if cap.code != 0i32 {
+        fail cerr("list processes for worker ${l.worker.name}: ${lan_stderr_tail(cap.stderr.view_of())}")
+    }
+    let text = std.text.from_utf8_lossy(cap.stdout.view_of())
+    let rows = Vec.new<(u32, u32, str)>()
+    for raw_line in std.text.split(text, "\n") {
+        let line = lan_trim_cr(raw_line)
+        let w1 = lan_next_word(line)
+        if w1 is .Some(pair1) {
+            let w2 = lan_next_word(pair1.1)
+            if w2 is .Some(pair2) {
+                let pid_opt = parse_u32_opt(pair1.0)
+                let ppid_opt = parse_u32_opt(pair2.0)
+                if pid_opt is .Some(pid) {
+                    if pid > 1u32 && pid <= 2147483647u32 && ppid_opt is .Some(ppid) {
+                        rows.push((pid, ppid, std.text.trim_start(pair2.1)))
+                    }
+                }
+            }
+        }
+    }
+    let found = Vec.new<(u32, str)>()
+    let seen = Vec.new<u32>()
+    let frontier = Vec.new<u32>()
+    frontier.push(root_pid)
+    while frontier.len() > 0u64 {
+        let next = Vec.new<u32>()
+        for parent in frontier {
+            for row in rows {
+                if row.1 == parent && row.0 != root_pid && !seen.contains(row.0) {
+                    seen.push(row.0)
+                    found.push((row.0, row.2.clone()))
+                    next.push(row.0)
+                }
+            }
+        }
+        frontier = next
+    }
+    found
+}
+
+priv fn lan_send_signal(l: Lane, pid: u32, signal: str, deadline_ns: u64, respect_stop: bool, missing_ok: bool) needs { ChaosOs } fails { ChaosError } {
+    let valid = pid > 1u32 && pid <= 2147483647u32 && (signal == "STOP" || signal == "CONT" || signal == "KILL" || signal == "TERM")
+    ensure_ok(valid, "invalid worker signal or pid")?
+    if l.remote {
+        let script = if missing_ok {
+            "kill -s ${signal} ${pid} 2>/dev/null || true"
+        } else {
+            "kill -s ${signal} ${pid}"
+        }
+        let cap = lan_run_capture(lan_shell(l, script), .None, deadline_ns, respect_stop)?
+        if cap.code != 0i32 {
+            fail cerr("signal ${signal} to worker ${l.worker.name} pid ${pid} failed: ${lan_stderr_tail(cap.stderr.view_of())}")
+        }
+        return
+    }
+    let sig: i32 = if signal == "STOP" {
+        SIG_STOP
+    } else if signal == "CONT" {
+        SIG_CONT
+    } else if signal == "KILL" {
+        SIG_KILL
+    } else {
+        SIG_TERM
+    }
+    try {
+        os_signal_pid(pid, sig, missing_ok)?
+    } catch {
+        e => {
+            fail cerr_ctx("signal ${signal} to worker ${l.worker.name}", e)
+        }
+    }
+}
+
+priv fn lan_wait_stopped(l: Lane, pid: u32, want_stopped: bool) needs { ChaosOs } fails { ChaosError } {
+    let deadline_ns = l.deadline
+    let until = lan_min_ns(deadline_ns, lan_add_ms(lan_now(), 5000u64))
+    while true {
+        lan_check_until(deadline_ns)?
+        let state_opt = lan_process_state(l, pid, deadline_ns, true)?
+        if state_opt is .None {
+            fail cerr("worker ${l.worker.name} broker ${pid} exited")
+        }
+        let state = state_opt ?? ""
+        if std.text.starts_with(state, "Z") || std.text.starts_with(state, "X") {
+            fail cerr("worker ${l.worker.name} broker ${pid} exited")
+        }
+        let stopped = std.text.starts_with(state, "T") || std.text.starts_with(state, "t")
+        if stopped == want_stopped {
+            return
+        }
+        if lan_now() >= until {
+            let what = if want_stopped { "stop" } else { "continue" }
+            fail cerr("worker ${l.worker.name} broker ${pid} did not ${what}")
+        }
+        sleep_ms(20u64)
+    }
+}
+
+priv fn lan_wait_gone(l: Lane, pid: u32, deadline_ns: u64, respect_stop: bool) needs { ChaosOs } fails { ChaosError } {
+    let until = lan_min_ns(deadline_ns, lan_add_ms(lan_now(), 10000u64))
+    while true {
+        lan_tick(deadline_ns, respect_stop)?
+        lan_reap_owned(l)
+        let owners = lan_lock_owners(l, deadline_ns, respect_stop)?
+        let alive = lan_pid_alive(l, pid, deadline_ns, respect_stop)?
+        if owners.len() == 0u64 && !alive {
+            return
+        }
+        if lan_now() >= until {
+            fail cerr("worker ${l.worker.name} broker ${pid} did not exit")
+        }
+        sleep_ms(25u64)
+    }
+}
+
+priv fn lan_wait_pids_gone(l: Lane, pids: Vec<u32>, deadline_ns: u64, respect_stop: bool) needs { ChaosOs } fails { ChaosError } {
+    let until = lan_min_ns(deadline_ns, lan_add_ms(lan_now(), 10000u64))
+    while true {
+        lan_tick(deadline_ns, respect_stop)?
+        let alive = false
+        for pid in pids {
+            if lan_pid_alive(l, pid, deadline_ns, respect_stop)? {
+                alive = true
+                break
+            }
+        }
+        if !alive {
+            return
+        }
+        if lan_now() >= until {
+            fail cerr("worker ${l.worker.name} renderer child did not exit")
+        }
+        sleep_ms(25u64)
+    }
+}
+
+priv fn lan_owned_get(l: Lane) -> Option<ChildProc> {
+    let h = l.owned_handle.load(std.sync.Ordering.Acquire)
+    if h < 0i64 {
+        return .None
+    }
+    let pid = l.owned_pid.load(std.sync.Ordering.Acquire)
+    .Some(ChildProc { handle: h, pid: pid, exited: false, exit_code: 0i32, kill_group: true })
+}
+
+priv fn lan_owned_pid(l: Lane) -> Option<u32> {
+    let h = l.owned_handle.load(std.sync.Ordering.Acquire)
+    if h < 0i64 {
+        return .None
+    }
+    .Some(l.owned_pid.load(std.sync.Ordering.Acquire))
+}
+
+priv fn lan_owned_set(l: Lane, child: ChildProc) {
+    l.owned_pid.store(child.pid, std.sync.Ordering.Release)
+    l.owned_handle.store(child.handle, std.sync.Ordering.Release)
+}
+
+priv fn lan_owned_clear(l: Lane) {
+    l.owned_handle.store(-1i64, std.sync.Ordering.Release)
+    l.owned_pid.store(0u32, std.sync.Ordering.Release)
+}
+
+priv fn lan_reap_owned(l: Lane) needs { ChaosOs } {
+    let owned_opt = lan_owned_get(l)
+    if owned_opt is .Some(c0) {
+        let child = c0
+        let done: bool = try {
+            let st = child.try_wait()?
+            if st is .Some(_) { true } else { false }
+        } catch {
+            ChaosError { .. } => false
+        }
+        if done {
+            child.close()
+            lan_owned_clear(l)
+        }
+    }
+}
+
+priv fn lan_log_tail(l: Lane) -> str needs { std.sys.Fs } {
+    if l.remote {
+        return ""
+    }
+    let log_path = path_join(l.root, "broker.log")
+    let bytes: Vec<u8> = try {
+        fs_read(log_path)?
+    } catch {
+        ChaosError { .. } => Vec.new<u8>()
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let trimmed = std.text.trim(text)
+    if trimmed.len() == 0u64 {
+        return ""
+    }
+    let tail = str_tail_chars(trimmed, 600u64)
+    let a = std.text.replace(tail, "\r", " | ")
+    let cleaned = std.text.replace(a, "\n", " | ")
+    ": ${cleaned}"
+}
+
+priv fn lan_wait_ready(l: Lane, until: u64, deadline_ns: u64, respect_stop: bool, check_owned: bool) -> u32 needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    loop {
+        lan_tick(deadline_ns, respect_stop)?
+        let broker_opt = lan_broker_pid(l, deadline_ns, respect_stop)?
+        if broker_opt is .Some(pid) {
+            if lan_pid_alive(l, pid, deadline_ns, respect_stop)? {
+                return pid
+            }
+        }
+        if check_owned {
+            let exited: Option<str> = .None
+            let owned_now = lan_owned_get(l)
+            if owned_now is .Some(c0) {
+                let child = c0
+                let st = child.try_wait()?
+                if st is .Some(code) {
+                    child.close()
+                    lan_owned_clear(l)
+                    exited = .Some(lan_status_str(code))
+                }
+            }
+            if exited is .Some(status) {
+                lan_reap_owned(l)
+                fail cerr("worker ${l.worker.name} broker exited before becoming ready (${status})${lan_log_tail(l)}")
+            }
+        }
+        if lan_now() >= until {
+            fail cerr("worker ${l.worker.name} broker did not become ready${lan_log_tail(l)}")
+        }
+        sleep_ms(30u64)
+    }
+}
+
+pub struct Lane {
+    pub worker: Worker
+    pub id: str
+    priv root: str
+    priv remote: bool
+    priv daemon: str
+    priv loopback: bool
+    priv remote_path: str
+    priv remote_env: Vec<(str, str)>
+    priv extra_env: Vec<(str, str)>
+    priv deadline: u64
+    priv owned_handle: std.sync.Atomic<i64>
+    priv owned_pid: std.sync.Atomic<u32>
+    priv cleaned: std.sync.Atomic<bool>
+}
+
+@derive(Copy)
+pub struct Viewer {
+    pub child: ChildProc
+    priv remote: bool
+}
+
+pub fn Viewer.is_alive(v: Viewer) -> bool needs { ChaosOs } {
+    let child = v.child
+    if child.handle < 0i64 {
+        return false
+    }
+    let r: Option<bool> = try {
+        let st = child.try_wait()?
+        if st is .Some(_) { .Some(false) } else { .Some(true) }
+    } catch {
+        ChaosError { .. } => .Some(false)
+    }
+    r ?? false
+}
+
+pub fn Viewer.take_stdout(v: Viewer) -> i64 needs { ChaosOs } fails { ChaosError } {
+    let child = v.child
+    child.take_stdout()?
+}
+
+pub fn Viewer.close(v: Viewer) needs { ChaosOs } {
+    let child = v.child
+    if child.handle < 0i64 {
+        return
+    }
+    child.close_stdin()
+    if v.remote {
+        let end = lan_add_ms(lan_now(), 3000u64)
+        loop {
+            if lan_now() >= end {
+                break
+            }
+            let done: bool = try {
+                let st = child.try_wait()?
+                if st is .Some(_) { true } else { false }
+            } catch {
+                ChaosError { .. } => true
+            }
+            if done {
+                child.close()
+                return
+            }
+            sleep_ms(20u64)
+        }
+    }
+    child.kill()
+    let _ = try { child.wait()? } catch { ChaosError { .. } => 0i32 }
+    child.close()
+}

@@ -1,0 +1,1706 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.mesh.sculpt
+
+//! mesh.sculpt_strokes: ordered pin and polyline brushes on a mesh's base coordinates.
+//!
+//! The mesh is read once, the strokes are computed in metres (f64), each seeing the edits
+//! before it, and the coordinates are written once. Only positions change. No iteration over
+//! hash tables or parallel floating-point reductions: a replay gives the same bits.
+
+@derive(Copy, Eq)
+pub enum Op {
+    Inflate,
+    Deflate,
+    Crease,
+    Ridge,
+    Flatten,
+    Pinch,
+    Grab,
+    Smooth,
+    Clay,
+}
+
+@derive(Copy, Eq)
+pub enum Falloff {
+    Smooth,
+    Sphere,
+    Sharp,
+    Constant,
+}
+
+pub struct Stroke {
+    pub op: Op,
+    pub at: Option<[f64; 3]>,
+    pub curve: Vec<[f64; 3]>,
+    pub radius: f64,
+    pub strength: Option<f64>,
+    pub delta: Option<[f64; 3]>,
+    pub falloff: Falloff,
+    pub mirror: Option<str>,
+    pub topology_aware: Option<bool>,
+    pub mask_group: Option<str>,
+    pub preserve_volume: bool,
+}
+
+pub fn Stroke.check(s: Stroke) -> Result<(), str> {
+    let has_at: bool = match s.at {
+        .Some(_) => true,
+        .None => false,
+    }
+    let clen = s.curve.len()
+    let ok = (has_at && clen == 0u64) || (!has_at && clen >= 2u64)
+    if !ok {
+        return .Err("Specify exactly one of at or curve")
+    }
+    match s.op {
+        .Grab => {
+            match s.delta {
+                .Some(_) => {},
+                .None => return .Err("grab requires delta"),
+            }
+        },
+        _ => {
+            match s.strength {
+                .Some(_) => {},
+                .None => return .Err("strength is required except for grab"),
+            }
+        },
+    }
+    let capped = match s.op {
+        .Flatten => true,
+        .Pinch => true,
+        .Smooth => true,
+        _ => false,
+    }
+    if capped {
+        match s.strength {
+            .Some(v) => {
+                if v > 1.0 {
+                    return .Err("flatten, pinch and smooth strength must be in 0..1")
+                }
+            },
+            .None => {},
+        }
+    }
+    if s.radius < 1e-30 || s.radius > 1e30 {
+        return .Err("Stroke exceeds numeric range")
+    }
+    let strength_val = match s.strength {
+        .Some(v) => v,
+        .None => 0.0,
+    }
+    if strength_val > 1e30 {
+        return .Err("Stroke exceeds numeric range")
+    }
+    for k in 0..s.curve.len() {
+        if abs_gt3(s.curve[k], 1e30) {
+            return .Err("Stroke exceeds numeric range")
+        }
+    }
+    match s.at {
+        .Some(a) => {
+            if abs_gt3(a, 1e30) {
+                return .Err("Stroke exceeds numeric range")
+            }
+        },
+        .None => {},
+    }
+    match s.delta {
+        .Some(d) => {
+            if abs_gt3(d, 1e30) {
+                return .Err("Stroke exceeds numeric range")
+            }
+        },
+        .None => {},
+    }
+    .Ok(())
+}
+
+pub fn Stroke.weight(s: Stroke, d: f64) -> f64 {
+    let t = std.f64.min(d / s.radius, 1.0)
+    match s.falloff {
+        .Smooth => {
+            let a = 1.0 - t
+            a * a * (1.0 + 2.0 * t)
+        },
+        .Sphere => std.f64.sqrt(1.0 - t * t),
+        .Sharp => {
+            let a = 1.0 - t
+            a * a
+        },
+        .Constant => 1.0,
+    }
+}
+
+priv fn abs_gt3(v: [f64; 3], limit: f64) -> bool {
+    if std.f64.abs(v[0]) > limit {
+        return true
+    }
+    if std.f64.abs(v[1]) > limit {
+        return true
+    }
+    std.f64.abs(v[2]) > limit
+}
+
+priv fn max_abs3(v: ba_commands.math.Vec3) -> f64 {
+    let ax = std.f64.abs(v.x)
+    let ay = std.f64.abs(v.y)
+    let az = std.f64.abs(v.z)
+    std.f64.max(ax, std.f64.max(ay, az))
+}
+
+priv fn neg_axis_vec(v: ba_commands.math.Vec3, axis: u64) -> ba_commands.math.Vec3 {
+    if axis == 0u64 {
+        ba_commands.math.Vec3.new(-v.x, v.y, v.z)
+    } else if axis == 1u64 {
+        ba_commands.math.Vec3.new(v.x, -v.y, v.z)
+    } else {
+        ba_commands.math.Vec3.new(v.x, v.y, -v.z)
+    }
+}
+
+priv fn axis_component(v: ba_commands.math.Vec3, axis: u64) -> f64 {
+    if axis == 0u64 {
+        v.x
+    } else if axis == 1u64 {
+        v.y
+    } else {
+        v.z
+    }
+}
+
+priv fn lt3_arr(a: [f64; 3], bx: f64, by: f64, bz: f64) -> bool {
+    if a[0] != bx {
+        return a[0] < bx
+    }
+    if a[1] != by {
+        return a[1] < by
+    }
+    a[2] < bz
+}
+
+priv fn next_up_pos(x: f64) -> f64 {
+    std.f64.from_bits(std.f64.to_bits(x) + 1u64)
+}
+
+priv fn clamp01(t: f64) -> f64 {
+    if t < 0.0 {
+        0.0
+    } else if t > 1.0 {
+        1.0
+    } else {
+        t
+    }
+}
+
+// ---------------------------------------------------------------- Bounds
+
+@derive(Copy)
+pub struct Bounds {
+    pub lo: ba_commands.math.Vec3,
+    pub hi: ba_commands.math.Vec3,
+}
+
+pub fn Bounds.empty() -> Bounds {
+    Bounds {
+        lo: ba_commands.math.Vec3.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY),
+        hi: ba_commands.math.Vec3.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY),
+    }
+}
+
+pub fn Bounds.join(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        lo: ba_commands.math.Vec3.min(a.lo, b.lo),
+        hi: ba_commands.math.Vec3.max(a.hi, b.hi),
+    }
+}
+
+pub fn Bounds.include(mut b: Bounds, v: ba_commands.math.Vec3) {
+    b.lo = ba_commands.math.Vec3.min(b.lo, v)
+    b.hi = ba_commands.math.Vec3.max(b.hi, v)
+}
+
+pub fn Bounds.distance_sq(b: Bounds, q: ba_commands.math.Vec3) -> f64 {
+    let hi_clamped = ba_commands.math.Vec3.max(q, b.lo)
+    let p = ba_commands.math.Vec3.min(hi_clamped, b.hi)
+    ba_commands.math.Vec3.dist_sq(q, p)
+}
+
+// ---------------------------------------------------------------- Rows
+
+pub struct Rows {
+    pub offsets: Vec<u64>,
+    pub items: Vec<u64>,
+}
+
+pub fn Rows.new(n: u64, pairs: Vec<(u64, u64)>) -> Result<Rows, str> {
+    let offsets = Vec.filled<u64>(n + 1u64, 0u64)
+    let pn = pairs.len()
+    for k in 0..pn {
+        let i = pairs[k].0
+        if i >= n {
+            return .Err("Invalid mesh vertex index")
+        }
+        offsets[i] = offsets[i] + 1u64
+    }
+    let total: u64 = 0u64
+    for k in 0..offsets.len() {
+        total = total + offsets[k]
+        offsets[k] = total
+    }
+    let items = Vec.filled<u64>(total, 0u64)
+    for k in 0..pn {
+        let i = pairs[k].0
+        let j = pairs[k].1
+        offsets[i] = offsets[i] - 1u64
+        items[offsets[i]] = j
+    }
+    .Ok(Rows { offsets: offsets, items: items })
+}
+
+// ---------------------------------------------------------------- Topology
+
+pub struct Topology {
+    pub starts: Vec<i32>,
+    pub corners: Vec<i32>,
+    pub neighbours: Rows,
+    pub faces: Rows,
+}
+
+pub fn Topology.new(g: ba_commands.dom.MeshGeometry) -> Result<Topology, str> {
+    let n = g.positions.len()
+    let corners = g.corner_verts.clone()
+    let starts = Vec.new<i32>()
+    if g.face_offsets.is_empty() {
+        starts.push(0i32)
+    } else {
+        for k in 0..g.face_offsets.len() {
+            starts.push(g.face_offsets[k])
+        }
+    }
+    if starts[0] != 0i32 {
+        return .Err("Invalid mesh face offsets")
+    }
+    for k in 0..(starts.len() - 1u64) {
+        if starts[k] > starts[k + 1u64] {
+            return .Err("Invalid mesh face offsets")
+        }
+    }
+    let last_start = starts[starts.len() - 1u64].to_u64()
+    if last_start != corners.len() {
+        return .Err("Invalid mesh face offsets")
+    }
+    let edge_pairs = Vec.new<(u64, u64)>()
+    for k in 0..g.edges.len() {
+        let a = g.edges[k][0].to_u64()
+        let b = g.edges[k][1].to_u64()
+        edge_pairs.push((a, b))
+        edge_pairs.push((b, a))
+    }
+    let neighbours = match Rows.new(n, edge_pairs) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    // Sort each neighbour row so the umbrella reduction is deterministic.
+    let row_i = 0u64
+    while row_i < neighbours.offsets.len() - 1u64 {
+        let s0 = neighbours.offsets[row_i]
+        let e0 = neighbours.offsets[row_i + 1u64]
+        if e0 > s0 + 1u64 {
+            let seg = Vec.new<u64>()
+            for m in s0..e0 {
+                seg.push(neighbours.items[m])
+            }
+            ba_commands.jv.sort_u64(mut seg)
+            for m in 0..seg.len() {
+                neighbours.items[s0 + m] = seg[m]
+            }
+        }
+        row_i = row_i + 1u64
+    }
+    let face_pairs = Vec.new<(u64, u64)>()
+    let fcount = starts.len() - 1u64
+    for f in 0..fcount {
+        let s0 = starts[f].to_u64()
+        let s1 = starts[f + 1u64].to_u64()
+        for k in s0..s1 {
+            let v = corners[k].to_u64()
+            face_pairs.push((v, f))
+        }
+    }
+    let faces = match Rows.new(n, face_pairs) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(Topology { starts: starts, corners: corners, neighbours: neighbours, faces: faces })
+}
+
+pub fn Topology.area(t: Topology, p: Vec<ba_commands.math.Vec3>, i: u64) -> ba_commands.math.Vec3 {
+    let area = ba_commands.math.Vec3.zero()
+    let fst = t.faces.offsets[i]
+    let fen = t.faces.offsets[i + 1u64]
+    for fk in fst..fen {
+        let f = t.faces.items[fk]
+        let cs0 = t.starts[f].to_u64()
+        let cs1 = t.starts[f + 1u64].to_u64()
+        let last_v = t.corners[cs1 - 1u64].to_u64()
+        let prev = ba_commands.math.Vec3.sub(p[last_v], p[i])
+        for ck in cs0..cs1 {
+            let v = t.corners[ck].to_u64()
+            let next = ba_commands.math.Vec3.sub(p[v], p[i])
+            area = ba_commands.math.Vec3.add(area, ba_commands.math.Vec3.cross(prev, next))
+            prev = next
+        }
+    }
+    area
+}
+
+// ---------------------------------------------------------------- BVH index
+
+pub const BLOCK: u64 = 32u64
+
+priv fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    let q = a / b
+    if a - q * b > 0u64 {
+        q + 1u64
+    } else {
+        q
+    }
+}
+
+priv fn next_power_of_two_u64(x: u64) -> u64 {
+    let p = 1u64
+    while p < x {
+        p = p + p
+    }
+    p
+}
+
+pub struct Index {
+    pub boxes: Vec<Bounds>,
+    pub base: u64,
+}
+
+pub fn Index.new(p: Vec<ba_commands.math.Vec3>) -> Index {
+    let n = p.len()
+    let blocks = div_ceil_u64(n, BLOCK)
+    let base = next_power_of_two_u64(blocks)
+    let boxes = Vec.filled<Bounds>(2u64 * base, Bounds.empty())
+    for bi in 0..blocks {
+        let bb = Bounds.empty()
+        let start = bi * BLOCK
+        let end = std.num.min(n, start + BLOCK)
+        for k in start..end {
+            bb.include(p[k])
+        }
+        boxes[base + bi] = bb
+    }
+    let node = base
+    while node > 1u64 {
+        node = node - 1u64
+        boxes[node] = Bounds.join(boxes[2u64 * node], boxes[2u64 * node + 1u64])
+    }
+    Index { boxes: boxes, base: base }
+}
+
+pub fn Index.include(mut x: Index, i: u64, q: ba_commands.math.Vec3) {
+    let node = x.base + i / BLOCK
+    while node > 0u64 {
+        let b_lo = x.boxes[node].lo
+        let b_hi = x.boxes[node].hi
+        if q.x >= b_lo.x && q.y >= b_lo.y && q.z >= b_lo.z && q.x <= b_hi.x && q.y <= b_hi.y && q.z <= b_hi.z {
+            break
+        }
+        let nb = x.boxes[node]
+        nb.include(q)
+        x.boxes[node] = nb
+        node = node / 2u64
+    }
+}
+
+priv fn query_leaves_rec(x: Index, node: u64, reg: Bounds, mut out: Vec<u64>) {
+    let b = x.boxes[node]
+    if b.hi.x < reg.lo.x || b.hi.y < reg.lo.y || b.hi.z < reg.lo.z {
+        return
+    }
+    if b.lo.x > reg.hi.x || b.lo.y > reg.hi.y || b.lo.z > reg.hi.z {
+        return
+    }
+    if node >= x.base {
+        out.push((node - x.base) * BLOCK)
+    } else {
+        query_leaves_rec(x, node * 2u64, reg, mut out)
+        query_leaves_rec(x, node * 2u64 + 1u64, reg, mut out)
+    }
+}
+
+priv fn query_leaves(x: Index, reg: Bounds, mut out: Vec<u64>) {
+    query_leaves_rec(x, 1u64, reg, mut out)
+}
+
+pub fn Index.exact(x: Index, p: Vec<ba_commands.math.Vec3>, q: ba_commands.math.Vec3) -> Option<u64> {
+    let reg = Bounds { lo: q, hi: q }
+    let leaves = Vec.new<u64>()
+    query_leaves(x, reg, mut leaves)
+    let n = p.len()
+    for k in 0..leaves.len() {
+        let start = leaves[k]
+        let end = std.num.min(n, start + BLOCK)
+        for i in start..end {
+            let v = p[i]
+            if v.x == q.x && v.y == q.y && v.z == q.z {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+pub fn Index.nearest(
+    x: Index,
+    p: Vec<ba_commands.math.Vec3>,
+    q: ba_commands.math.Vec3,
+    r: f64,
+    sign: ba_commands.math.Vec3,
+    all_allowed: bool,
+    dist: Vec<f64>,
+) -> Option<u64> {
+    let best = r * r
+    let id: Option<u64> = .None
+    let tie_x = std.f64.INFINITY
+    let tie_y = std.f64.INFINITY
+    let tie_z = std.f64.INFINITY
+    let extent = ba_commands.math.Vec3.new(r, r, r)
+    let reg = Bounds {
+        lo: ba_commands.math.Vec3.sub(q, extent),
+        hi: ba_commands.math.Vec3.add(q, extent),
+    }
+    let leaves = Vec.new<u64>()
+    query_leaves(x, reg, mut leaves)
+    let n = p.len()
+    for k in 0..leaves.len() {
+        let start = leaves[k]
+        let bi = x.base + start / BLOCK
+        if Bounds.distance_sq(x.boxes[bi], q) > best {
+            continue
+        }
+        let end = std.num.min(n, start + BLOCK)
+        for j in start..end {
+            let v = p[j]
+            let d = ba_commands.math.Vec3.dist_sq(v, q)
+            let better = d < best
+            if !better && d == best {
+                let has_id = match id {
+                    .Some(_) => true,
+                    .None => false,
+                }
+                if has_id {
+                    let t = ba_commands.math.Vec3.to_arr(ba_commands.math.Vec3.mul(v, sign))
+                    if lt3_arr(t, tie_x, tie_y, tie_z) {
+                        better = true
+                    }
+                }
+            }
+            if !better {
+                continue
+            }
+            if !all_allowed {
+                if !std.f64.is_finite(dist[j]) {
+                    continue
+                }
+            }
+            best = d
+            id = .Some(j)
+            let t = ba_commands.math.Vec3.to_arr(ba_commands.math.Vec3.mul(v, sign))
+            tie_x = t[0]
+            tie_y = t[1]
+            tie_z = t[2]
+        }
+    }
+    id
+}
+
+// ---------------------------------------------------------------- Min heap
+
+pub struct MinHeap {
+    pub keys: Vec<u64>,
+    pub vals: Vec<u64>,
+}
+
+pub fn MinHeap.new() -> MinHeap {
+    MinHeap { keys: Vec.new<u64>(), vals: Vec.new<u64>() }
+}
+
+pub fn MinHeap.is_empty(h: MinHeap) -> bool {
+    h.keys.len() == 0u64
+}
+
+priv fn heap_less(ak: u64, av: u64, bk: u64, bv: u64) -> bool {
+    if ak != bk {
+        return ak < bk
+    }
+    av < bv
+}
+
+pub fn MinHeap.push(mut h: MinHeap, key: u64, val: u64) {
+    h.keys.push(key)
+    h.vals.push(val)
+    let i = h.keys.len() - 1u64
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        let ki = h.keys[i]
+        let vi = h.vals[i]
+        let kp = h.keys[parent]
+        let vp = h.vals[parent]
+        if heap_less(ki, vi, kp, vp) {
+            h.keys[i] = kp
+            h.vals[i] = vp
+            h.keys[parent] = ki
+            h.vals[parent] = vi
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+pub fn MinHeap.pop(mut h: MinHeap) -> Option<(u64, u64)> {
+    let n = h.keys.len()
+    if n == 0u64 {
+        return .None
+    }
+    let top_k = h.keys[0]
+    let top_v = h.vals[0]
+    let last_k = h.keys[n - 1u64]
+    let last_v = h.vals[n - 1u64]
+    h.keys.truncate(n - 1u64)
+    h.vals.truncate(n - 1u64)
+    if n > 1u64 {
+        h.keys[0] = last_k
+        h.vals[0] = last_v
+        let m = h.keys.len()
+        let i = 0u64
+        loop {
+            let l = 2u64 * i + 1u64
+            let r = 2u64 * i + 2u64
+            let smallest = i
+            if l < m {
+                if heap_less(h.keys[l], h.vals[l], h.keys[smallest], h.vals[smallest]) {
+                    smallest = l
+                }
+            }
+            if r < m {
+                if heap_less(h.keys[r], h.vals[r], h.keys[smallest], h.vals[smallest]) {
+                    smallest = r
+                }
+            }
+            if smallest == i {
+                break
+            }
+            let tk = h.keys[i]
+            let tv = h.vals[i]
+            h.keys[i] = h.keys[smallest]
+            h.vals[i] = h.vals[smallest]
+            h.keys[smallest] = tk
+            h.vals[smallest] = tv
+            i = smallest
+        }
+    }
+    .Some((top_k, top_v))
+}
+
+// ---------------------------------------------------------------- Geometry helpers
+
+priv fn closest_on_seg(a: ba_commands.math.Vec3, b: ba_commands.math.Vec3, v: ba_commands.math.Vec3) -> ba_commands.math.Vec3 {
+    let edge = ba_commands.math.Vec3.sub(b, a)
+    let len = ba_commands.math.Vec3.len_sq(edge)
+    if len == 0.0 {
+        return a
+    }
+    let t = ba_commands.math.Vec3.dot(ba_commands.math.Vec3.sub(v, a), edge) / len
+    let tc = clamp01(t)
+    ba_commands.math.Vec3.add(a, ba_commands.math.Vec3.scale(edge, tc))
+}
+
+pub struct Brush {
+    pub path: Vec<ba_commands.math.Vec3>,
+    pub sign: ba_commands.math.Vec3,
+}
+
+pub fn Brush.spine(b: Brush, v: ba_commands.math.Vec3) -> ba_commands.math.Vec3 {
+    let best = b.path[0]
+    let n = b.path.len()
+    for k in 0..(n - 1u64) {
+        let q = closest_on_seg(b.path[k], b.path[k + 1u64], v)
+        if ba_commands.math.Vec3.dist_sq(q, v) < ba_commands.math.Vec3.dist_sq(best, v) {
+            best = q
+        }
+    }
+    best
+}
+
+@derive(Copy)
+pub struct Edit {
+    pub i: u64,
+    pub w: f64,
+    pub displacement: ba_commands.math.Vec3,
+}
+
+// ---------------------------------------------------------------- Surface
+
+pub struct Surface {
+    pub p: Vec<ba_commands.math.Vec3>,
+    pub index: Index,
+    pub topo: Topology,
+    pub orientation: f64,
+}
+
+pub fn Surface.area(s: Surface, i: u64) -> ba_commands.math.Vec3 {
+    ba_commands.math.Vec3.scale(Topology.area(s.topo, s.p, i), s.orientation)
+}
+
+pub fn Surface.relax(s: Surface, i: u64) -> ba_commands.math.Vec3 {
+    let st = s.topo.neighbours.offsets[i]
+    let en = s.topo.neighbours.offsets[i + 1u64]
+    let count = en - st
+    if count == 0u64 {
+        return ba_commands.math.Vec3.zero()
+    }
+    let acc = ba_commands.math.Vec3.zero()
+    for k in st..en {
+        let j = s.topo.neighbours.items[k]
+        acc = ba_commands.math.Vec3.add(acc, ba_commands.math.Vec3.sub(s.p[j], s.p[i]))
+    }
+    ba_commands.math.Vec3.scale(acc, 1.0 / count.to_f64())
+}
+
+priv fn walk_offer(
+    i: u64,
+    d: f64,
+    limit: f64,
+    mut dist: Vec<f64>,
+    mut ids: Vec<u64>,
+    mut heap: MinHeap,
+) {
+    if d < limit && d < dist[i] {
+        if std.f64.is_infinite(dist[i]) {
+            ids.push(i)
+        }
+        dist[i] = d
+        heap.push(std.f64.to_bits(d), i)
+    }
+}
+
+pub fn Surface.walk(
+    s: Surface,
+    seeds: Vec<(u64, f64)>,
+    limit: f64,
+    mut dist: Vec<f64>,
+    mut ids: Vec<u64>,
+    mut heap: MinHeap,
+) {
+    for k in 0..seeds.len() {
+        let i = seeds[k].0
+        let d = seeds[k].1
+        walk_offer(i, d, limit, mut dist, mut ids, mut heap)
+    }
+    loop {
+        let popped = heap.pop()
+        match popped {
+            .Some(kv) => {
+                let bits = kv.0
+                let i = kv.1
+                let d = std.f64.from_bits(bits)
+                if d != dist[i] {
+                    continue
+                }
+                let st = s.topo.neighbours.offsets[i]
+                let en = s.topo.neighbours.offsets[i + 1u64]
+                for nk in st..en {
+                    let j = s.topo.neighbours.items[nk]
+                    let nd = d + ba_commands.math.Vec3.dist(s.p[i], s.p[j])
+                    walk_offer(j, nd, limit, mut dist, mut ids, mut heap)
+                }
+            },
+            .None => {
+                break
+            },
+        }
+    }
+}
+
+pub fn Brush.footprint(
+    b: Brush,
+    stroke: Stroke,
+    mask: Option<Vec<f32>>,
+    mesh: Surface,
+    mut dist: Vec<f64>,
+) -> Result<Vec<(u64, f64)>, str> {
+    let r = stroke.radius
+    let ids = Vec.new<u64>()
+    let p = mesh.p
+    let topo_aware: bool = match stroke.topology_aware {
+        .Some(v) => v,
+        .None => true,
+    }
+    if topo_aware {
+        let heap = MinHeap.new()
+        let seeds = Vec.new<(u64, f64)>()
+        let step_len = 0.0
+        let first_q = b.path[0]
+        step_len = brush_seed(b, stroke, mesh, mut seeds, step_len, first_q, 0.0, r, mut dist, mut ids, mut heap)
+        let budget: u64 = 16384u64
+        let pn = b.path.len()
+        for k in 0..(pn - 1u64) {
+            let p0 = b.path[k]
+            let p1 = b.path[k + 1u64]
+            let length = ba_commands.math.Vec3.dist(p0, p1)
+            let steps_f = std.f64.ceil((length * 4.0) / r)
+            let steps = steps_f.to_u64()
+            if steps > budget {
+                return .Err("Curve exceeds 16384 samples; shorten it or increase radius")
+            }
+            budget = budget - steps
+            let j = 1u64
+            while j <= steps {
+                let t = j.to_f64() / steps.to_f64()
+                let q = ba_commands.math.Vec3.lerp(p0, p1, t)
+                let step = length / steps.to_f64()
+                step_len = brush_seed(b, stroke, mesh, mut seeds, step_len, q, step, r, mut dist, mut ids, mut heap)
+                j = j + 1u64
+            }
+        }
+        Surface.walk(mesh, seeds, r, mut dist, mut ids, mut heap)
+    } else {
+        let reg = Bounds.empty()
+        for k in 0..b.path.len() {
+            let q = b.path[k]
+            reg.include(q)
+        }
+        let rr = ba_commands.math.Vec3.new(r, r, r)
+        reg.lo = ba_commands.math.Vec3.sub(reg.lo, rr)
+        reg.hi = ba_commands.math.Vec3.add(reg.hi, rr)
+        let leaves = Vec.new<u64>()
+        query_leaves(mesh.index, reg, mut leaves)
+        for li in 0..leaves.len() {
+            let start = leaves[li]
+            let end = std.num.min(p.len(), start + BLOCK)
+            for i in start..end {
+                let d = ba_commands.math.Vec3.dist(p[i], Brush.spine(b, p[i]))
+                if d < r {
+                    ids.push(i)
+                    dist[i] = d
+                }
+            }
+        }
+    }
+    let out = Vec.new<(u64, f64)>()
+    for k in 0..ids.len() {
+        let i = ids[k]
+        let d = dist[i]
+        dist[i] = std.f64.INFINITY
+        let m_scale: f64 = match mask {
+            .Some(m) => {
+                let mv = m[i].to_f64()
+                std.f64.clamp(mv, 0.0, 1.0)
+            },
+            .None => 1.0,
+        }
+        let w = Stroke.weight(stroke, d) * m_scale
+        if w > 0.0 {
+            out.push((i, w))
+        }
+    }
+    .Ok(out)
+}
+
+priv fn brush_seed(
+    b: Brush,
+    stroke: Stroke,
+    mesh: Surface,
+    mut seeds: Vec<(u64, f64)>,
+    step_len_in: f64,
+    q: ba_commands.math.Vec3,
+    step: f64,
+    r: f64,
+    mut dist: Vec<f64>,
+    mut ids: Vec<u64>,
+    mut heap: MinHeap,
+) -> f64 {
+    let step_len = step_len_in
+    let last: Option<u64> = .None
+    if seeds.len() > 0u64 {
+        last = .Some(seeds[seeds.len() - 1u64].0)
+    }
+    let has_last = match last {
+        .Some(_) => true,
+        .None => false,
+    }
+    if has_last {
+        let li = match last { .Some(x) => x, .None => 0u64 }
+        step_len = std.f64.min(step_len + step, r)
+        let limit = next_up_pos(r + step_len)
+        let one = Vec.new<(u64, f64)>()
+        one.push((li, 0.0))
+        Surface.walk(mesh, one, limit, mut dist, mut ids, mut heap)
+    }
+    let all_allowed = !has_last
+    let hit = Index.nearest(mesh.index, mesh.p, q, r, b.sign, all_allowed, dist)
+    for k in 0..ids.len() {
+        dist[ids[k]] = std.f64.INFINITY
+    }
+    ids.clear()
+    let result_step = step_len
+    match hit {
+        .Some(i) => {
+            let same = match last {
+                .Some(l) => l == i,
+                .None => false,
+            }
+            if !same {
+                let spine_i = Brush.spine(b, mesh.p[i])
+                let d1 = ba_commands.math.Vec3.dist(mesh.p[i], spine_i)
+                let d2 = ba_commands.math.Vec3.dist(mesh.p[i], q)
+                let d = std.f64.min(d1, d2)
+                seeds.push((i, d))
+                result_step = 0.0
+            }
+        },
+        .None => {},
+    }
+    result_step
+}
+
+pub fn Surface.edits(
+    s: Surface,
+    brush: Brush,
+    stroke: Stroke,
+    mask: Option<Vec<f32>>,
+    mut dist: Vec<f64>,
+) -> Result<Vec<Edit>, str> {
+    let hits = match Brush.footprint(brush, stroke, mask, s, mut dist) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let strength: f64 = match stroke.strength {
+        .Some(v) => v,
+        .None => 0.0,
+    }
+    let is_flat_or_clay = match stroke.op {
+        .Flatten => true,
+        .Clay => true,
+        _ => false,
+    }
+    let plane: ba_commands.math.Vec3 = if is_flat_or_clay {
+        let acc = ba_commands.math.Vec3.zero()
+        for k in 0..hits.len() {
+            let i = hits[k].0
+            let w = hits[k].1
+            acc = ba_commands.math.Vec3.add(acc, ba_commands.math.Vec3.scale(Surface.area(s, i), w))
+        }
+        ba_commands.math.Vec3.norm_or(acc, ba_commands.math.Vec3.zero())
+    } else {
+        ba_commands.math.Vec3.zero()
+    }
+    let out = Vec.new<Edit>()
+    for k in 0..hits.len() {
+        let i = hits[k].0
+        let w = hits[k].1
+        let v = s.p[i]
+        let displacement: ba_commands.math.Vec3 = match stroke.op {
+            .Grab => {
+                let d = match stroke.delta {
+                    .Some(a) => ba_commands.math.Vec3.from_arr(a),
+                    .None => ba_commands.math.Vec3.zero(),
+                }
+                ba_commands.math.Vec3.mul(d, brush.sign)
+            },
+            .Smooth => {
+                let vol: f64 = if stroke.preserve_volume { 0.5 } else { 1.0 }
+                ba_commands.math.Vec3.scale(Surface.relax(s, i), strength * vol)
+            },
+            .Flatten => {
+                let height = ba_commands.math.Vec3.dot(ba_commands.math.Vec3.sub(Brush.spine(brush, v), v), plane)
+                ba_commands.math.Vec3.scale(plane, height * strength)
+            },
+            .Clay => {
+                let height = ba_commands.math.Vec3.dot(ba_commands.math.Vec3.sub(Brush.spine(brush, v), v), plane)
+                let m = std.f64.max(height + strength, 0.0)
+                ba_commands.math.Vec3.scale(plane, m)
+            },
+            .Inflate => {
+                let n = ba_commands.math.Vec3.norm_or(Surface.area(s, i), ba_commands.math.Vec3.zero())
+                ba_commands.math.Vec3.scale(n, strength)
+            },
+            .Deflate => {
+                let n = ba_commands.math.Vec3.norm_or(Surface.area(s, i), ba_commands.math.Vec3.zero())
+                ba_commands.math.Vec3.scale(ba_commands.math.Vec3.neg(n), strength)
+            },
+            .Pinch => {
+                let n = ba_commands.math.Vec3.norm_or(Surface.area(s, i), ba_commands.math.Vec3.zero())
+                let toward = ba_commands.math.Vec3.sub(Brush.spine(brush, v), v)
+                let tangent = ba_commands.math.Vec3.sub(toward, ba_commands.math.Vec3.scale(n, ba_commands.math.Vec3.dot(toward, n)))
+                ba_commands.math.Vec3.scale(tangent, strength)
+            },
+            .Ridge => {
+                let n = ba_commands.math.Vec3.norm_or(Surface.area(s, i), ba_commands.math.Vec3.zero())
+                let toward = ba_commands.math.Vec3.sub(Brush.spine(brush, v), v)
+                let tangent = ba_commands.math.Vec3.sub(toward, ba_commands.math.Vec3.scale(n, ba_commands.math.Vec3.dot(toward, n)))
+                let kf = std.f64.min(0.5 * strength / stroke.radius, 0.5)
+                ba_commands.math.Vec3.add(ba_commands.math.Vec3.scale(n, strength), ba_commands.math.Vec3.scale(tangent, kf))
+            },
+            .Crease => {
+                let n = ba_commands.math.Vec3.norm_or(Surface.area(s, i), ba_commands.math.Vec3.zero())
+                let toward = ba_commands.math.Vec3.sub(Brush.spine(brush, v), v)
+                let tangent = ba_commands.math.Vec3.sub(toward, ba_commands.math.Vec3.scale(n, ba_commands.math.Vec3.dot(toward, n)))
+                let kf = std.f64.min(0.5 * strength / stroke.radius, 0.5)
+                ba_commands.math.Vec3.add(ba_commands.math.Vec3.scale(n, -strength), ba_commands.math.Vec3.scale(tangent, kf))
+            },
+        }
+        out.push(Edit { i: i, w: w, displacement: ba_commands.math.Vec3.scale(displacement, w) })
+    }
+    .Ok(out)
+}
+
+pub fn Surface.volume6(
+    s: Surface,
+    faces: Vec<u64>,
+    origin: ba_commands.math.Vec3,
+    mut gradient: Vec<ba_commands.math.Vec3>,
+) -> f64 {
+    let has_g = gradient.len() > 0u64
+    let volume = 0.0
+    for fk in 0..faces.len() {
+        let f = faces[fk]
+        let cs0 = s.topo.starts[f].to_u64()
+        let cs1 = s.topo.starts[f + 1u64].to_u64()
+        let face_len = cs1 - cs0
+        if face_len < 3u64 {
+            continue
+        }
+        let i = s.topo.corners[cs0].to_u64()
+        let a = ba_commands.math.Vec3.sub(s.p[i], origin)
+        let k0 = 1u64
+        while k0 + 1u64 < face_len {
+            let j = s.topo.corners[cs0 + k0].to_u64()
+            let k = s.topo.corners[cs0 + k0 + 1u64].to_u64()
+            let b = ba_commands.math.Vec3.sub(s.p[j], origin)
+            let c = ba_commands.math.Vec3.sub(s.p[k], origin)
+            let bc = ba_commands.math.Vec3.cross(b, c)
+            volume = volume + ba_commands.math.Vec3.dot(a, bc)
+            if has_g {
+                gradient[i] = ba_commands.math.Vec3.add(gradient[i], bc)
+                gradient[j] = ba_commands.math.Vec3.add(gradient[j], ba_commands.math.Vec3.cross(c, a))
+                gradient[k] = ba_commands.math.Vec3.add(gradient[k], ba_commands.math.Vec3.cross(a, b))
+            }
+            k0 = k0 + 1u64
+        }
+    }
+    volume
+}
+
+pub fn Surface.taubin(
+    mut s: Surface,
+    mut edits: Vec<Edit>,
+    strength: f64,
+    mut gradient: Vec<ba_commands.math.Vec3>,
+) {
+    if edits.len() == 0u64 {
+        return
+    }
+    let origin = s.p[edits[0u64].i]
+    let faces = Vec.new<u64>()
+    let interior = true
+    for k in 0..edits.len() {
+        let i = edits[k].i
+        let f_len = s.topo.faces.offsets[i + 1u64] - s.topo.faces.offsets[i]
+        let nb_len = s.topo.neighbours.offsets[i + 1u64] - s.topo.neighbours.offsets[i]
+        if f_len != nb_len {
+            interior = false
+            break
+        }
+    }
+    if interior {
+        for k in 0..edits.len() {
+            let i = edits[k].i
+            let st = s.topo.faces.offsets[i]
+            let en = s.topo.faces.offsets[i + 1u64]
+            for fk in st..en {
+                faces.push(s.topo.faces.items[fk])
+            }
+        }
+        ba_commands.jv.sort_u64(mut faces)
+        let deduped = Vec.new<u64>()
+        for k in 0..faces.len() {
+            if k == 0u64 || faces[k] != faces[k - 1u64] {
+                deduped.push(faces[k])
+            }
+        }
+        faces = deduped
+    }
+    let tmp_grad = Vec.new<ba_commands.math.Vec3>()
+    let target = Surface.volume6(s, faces, origin, mut tmp_grad)
+    let max_step = 0.0
+    for k in 0..edits.len() {
+        let l = ba_commands.math.Vec3.len(edits[k].displacement)
+        if l > max_step {
+            max_step = l
+        }
+    }
+    for k in 0..edits.len() {
+        let i = edits[k].i
+        s.p[i] = ba_commands.math.Vec3.add(s.p[i], edits[k].displacement)
+    }
+    for k in 0..edits.len() {
+        let i = edits[k].i
+        let factor = -0.53 * strength * edits[k].w
+        edits[k].displacement = ba_commands.math.Vec3.scale(Surface.relax(s, i), factor)
+    }
+    for k in 0..edits.len() {
+        let i = edits[k].i
+        s.p[i] = ba_commands.math.Vec3.add(s.p[i], edits[k].displacement)
+    }
+    if faces.len() == 0u64 {
+        return
+    }
+    while gradient.len() < s.p.len() {
+        gradient.push(ba_commands.math.Vec3.zero())
+    }
+    let outer = 0u64
+    while outer < 8u64 {
+        outer = outer + 1u64
+        for k in 0..edits.len() {
+            gradient[edits[k].i] = ba_commands.math.Vec3.zero()
+        }
+        let residual = target - Surface.volume6(s, faces, origin, mut gradient)
+        if std.f64.abs(residual) <= std.f64.abs(target) * 1e-10 {
+            break
+        }
+        let derivative = 0.0
+        for k in 0..edits.len() {
+            let g = gradient[edits[k].i]
+            let dn = ba_commands.math.Vec3.norm_or(g, ba_commands.math.Vec3.zero())
+            edits[k].displacement = ba_commands.math.Vec3.scale(dn, edits[k].w)
+            derivative = derivative + ba_commands.math.Vec3.dot(edits[k].displacement, g)
+        }
+        if derivative <= 0.0 {
+            break
+        }
+        let step = std.f64.clamp(residual / derivative, -max_step, max_step)
+        let improved = false
+        let tries = 0u64
+        while tries < 8u64 {
+            tries = tries + 1u64
+            for k in 0..edits.len() {
+                let i = edits[k].i
+                s.p[i] = ba_commands.math.Vec3.add(s.p[i], ba_commands.math.Vec3.scale(edits[k].displacement, step))
+            }
+            let probe = Vec.new<ba_commands.math.Vec3>()
+            let new_res = target - Surface.volume6(s, faces, origin, mut probe)
+            if std.f64.abs(new_res) < std.f64.abs(residual) {
+                improved = true
+                break
+            }
+            for k in 0..edits.len() {
+                let i = edits[k].i
+                s.p[i] = ba_commands.math.Vec3.sub(s.p[i], ba_commands.math.Vec3.scale(edits[k].displacement, step))
+            }
+            step = step * 0.5
+        }
+        if !improved {
+            break
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Sorting / dedup
+
+priv fn merge_edits(src: Vec<Edit>, mut dst: Vec<Edit>, left: u64, mid: u64, right: u64) {
+    let a = left
+    let b = mid
+    let k = left
+    while a < mid && b < right {
+        if src[a].i <= src[b].i {
+            dst[k] = src[a]
+            a = a + 1u64
+        } else {
+            dst[k] = src[b]
+            b = b + 1u64
+        }
+        k = k + 1u64
+    }
+    while a < mid {
+        dst[k] = src[a]
+        a = a + 1u64
+        k = k + 1u64
+    }
+    while b < right {
+        dst[k] = src[b]
+        b = b + 1u64
+        k = k + 1u64
+    }
+}
+
+priv fn sort_edits_by_i(move edits: Vec<Edit>) -> Vec<Edit> {
+    let n = edits.len()
+    if n <= 1u64 {
+        return edits
+    }
+    let src = edits
+    let zero_edit = Edit { i: 0u64, w: 0.0, displacement: ba_commands.math.Vec3.zero() }
+    let dst = Vec.filled<Edit>(n, zero_edit)
+    let width = 1u64
+    while width < n {
+        let left = 0u64
+        while left < n {
+            let mid = std.num.min(left + width, n)
+            let right = std.num.min(left + 2u64 * width, n)
+            merge_edits(src, mut dst, left, mid, right)
+            left = left + 2u64 * width
+        }
+        for k in 0..n {
+            src[k] = dst[k]
+        }
+        width = width * 2u64
+    }
+    src
+}
+
+priv fn same_weight(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) <= 32.0 * std.f64.EPSILON
+}
+
+priv fn dedup_edits_sorted(move edits: Vec<Edit>) -> Vec<Edit> {
+    let n = edits.len()
+    if n == 0u64 {
+        return edits
+    }
+    let out = Vec.new<Edit>()
+    let k = 0u64
+    while k < n {
+        let kept = edits[k]
+        let m = k + 1u64
+        while m < n && edits[m].i == kept.i {
+            let b = edits[m]
+            if same_weight(kept.w, b.w) {
+                kept.displacement = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.add(kept.displacement, b.displacement), 0.5)
+            } else if b.w > kept.w {
+                kept = b
+            }
+            m = m + 1u64
+        }
+        out.push(kept)
+        k = m
+    }
+    out
+}
+
+priv fn contains_edit_i(edits: Vec<Edit>, target: u64) -> bool {
+    let lo = 0u64
+    let hi = edits.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if edits[mid].i == target {
+            return true
+        }
+        if edits[mid].i < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- Apply
+
+pub fn Surface.apply(
+    mut s: Surface,
+    stroke: Stroke,
+    mask: Option<Vec<f32>>,
+    mut dist: Vec<f64>,
+    mut gradient: Vec<ba_commands.math.Vec3>,
+    mut changed: Vec<u64>,
+) -> Result<(), str> {
+    let path = Vec.new<ba_commands.math.Vec3>()
+    match stroke.at {
+        .Some(a) => path.push(ba_commands.math.Vec3.from_arr(a)),
+        .None => {},
+    }
+    for k in 0..stroke.curve.len() {
+        path.push(ba_commands.math.Vec3.from_arr(stroke.curve[k]))
+    }
+    let brush = Brush { path: path, sign: ba_commands.math.Vec3.one() }
+    let edits = match Surface.edits(s, brush, stroke, mask, mut dist) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    let pairs = Vec.new<(u64, u64)>()
+    let mirror_axis: Option<u64> = .None
+    match stroke.mirror {
+        .Some(m) => {
+            if m == "x" {
+                mirror_axis = .Some(0u64)
+            } else if m == "y" {
+                mirror_axis = .Some(1u64)
+            } else if m == "z" {
+                mirror_axis = .Some(2u64)
+            }
+        },
+        .None => {},
+    }
+    match mirror_axis {
+        .Some(axis) => {
+            let old_sign = brush.sign
+            brush.sign = neg_axis_vec(old_sign, axis)
+            for k in 0..brush.path.len() {
+                brush.path[k] = neg_axis_vec(brush.path[k], axis)
+            }
+            let more = match Surface.edits(s, brush, stroke, mask, mut dist) {
+                .Ok(e) => e,
+                .Err(e) => return .Err(e),
+            }
+            for k in 0..more.len() {
+                edits.push(more[k])
+            }
+            edits = sort_edits_by_i(move edits)
+            edits = dedup_edits_sorted(move edits)
+            for k in 0..edits.len() {
+                let i = edits[k].i
+                let pi = s.p[i]
+                let comp = axis_component(pi, axis)
+                if comp == 0.0 {
+                    pairs.push((i, i))
+                } else if comp > 0.0 {
+                    let mirrored = ba_commands.math.Vec3.mul(pi, brush.sign)
+                    match Index.exact(s.index, s.p, mirrored) {
+                        .Some(j) => {
+                            if contains_edit_i(edits, j) {
+                                let mask_ok = match mask {
+                                    .Some(m) => m[i] == m[j],
+                                    .None => true,
+                                }
+                                if mask_ok {
+                                    pairs.push((i, j))
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    let smooth_and_preserve = match stroke.op {
+        .Smooth => stroke.preserve_volume,
+        _ => false,
+    }
+    if smooth_and_preserve {
+        let str_val: f64 = match stroke.strength {
+            .Some(v) => v,
+            .None => 0.0,
+        }
+        Surface.taubin(mut s, mut edits, str_val, mut gradient)
+    } else {
+        for k in 0..edits.len() {
+            let i = edits[k].i
+            s.p[i] = ba_commands.math.Vec3.add(s.p[i], edits[k].displacement)
+        }
+    }
+    for k in 0..pairs.len() {
+        let i = pairs[k].0
+        let j = pairs[k].1
+        let mean = ba_commands.math.Vec3.scale(
+            ba_commands.math.Vec3.add(s.p[i], ba_commands.math.Vec3.mul(s.p[j], brush.sign)),
+            0.5,
+        )
+        s.p[i] = mean
+        s.p[j] = ba_commands.math.Vec3.mul(mean, brush.sign)
+    }
+    for k in 0..edits.len() {
+        let i = edits[k].i
+        let v = s.p[i]
+        if !ba_commands.math.Vec3.is_finite(v) || max_abs3(v) > 1e60 {
+            return .Err("Non-finite or oversized sculpt result")
+        }
+        s.index.include(i, v)
+        changed.push(i)
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------- Parsing
+
+priv fn invalid(msg: str) -> ba_protocol.CommandError {
+    ba_commands.core.support.validation("mesh.sculpt_strokes: $msg")
+}
+
+priv fn parse_f64_triple(v: std.json.Value) -> Result<[f64; 3], ba_protocol.CommandError> {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 {
+                return .Err(invalid("expected [x, y, z]"))
+            }
+            let vx = items[0]
+            let vy = items[1]
+            let vz = items[2]
+            let x = match ba_commands.core.camera.fit_helpers.json_f64(vx) {
+                .Some(x) => x,
+                .None => return .Err(invalid("expected a number")),
+            }
+            let y = match ba_commands.core.camera.fit_helpers.json_f64(vy) {
+                .Some(x) => x,
+                .None => return .Err(invalid("expected a number")),
+            }
+            let z = match ba_commands.core.camera.fit_helpers.json_f64(vz) {
+                .Some(x) => x,
+                .None => return .Err(invalid("expected a number")),
+            }
+            .Ok([x, y, z])
+        },
+        _ => .Err(invalid("expected [x, y, z]")),
+    }
+}
+
+priv fn parse_curve_field(sv: std.json.Value) -> Result<Vec<[f64; 3]>, ba_protocol.CommandError> {
+    let out = Vec.new<[f64; 3]>()
+    match ba_commands.jv.get(sv, "curve") {
+        .None => .Ok(out),
+        .Some(v) => {
+            match v {
+                .Null => .Ok(out),
+                .List { items } => {
+                    let n = items.len()
+                    for k in 0..n {
+                        let it = items[k]
+                        match parse_f64_triple(it) {
+                            .Ok(a) => out.push(a),
+                            .Err(e) => return .Err(e),
+                        }
+                    }
+                    .Ok(out)
+                },
+                _ => .Err(invalid("curve must be an array of [x, y, z]")),
+            }
+        },
+    }
+}
+
+priv fn parse_one_stroke(item: std.json.Value) -> Result<Stroke, str> {
+    let op_s = match ba_commands.jv.str_at(item, "op") {
+        .Some(s) => s,
+        .None => return .Err("missing op"),
+    }
+    let op = match op_s {
+        "inflate" => Op.Inflate,
+        "deflate" => Op.Deflate,
+        "crease" => Op.Crease,
+        "ridge" => Op.Ridge,
+        "flatten" => Op.Flatten,
+        "pinch" => Op.Pinch,
+        "grab" => Op.Grab,
+        "smooth" => Op.Smooth,
+        "clay" => Op.Clay,
+        _ => return .Err("unknown op"),
+    }
+    let at: Option<[f64; 3]> = match ba_commands.jv.opt_f64_3(item, "at") {
+        .Ok(o) => o,
+        .Err(_) => return .Err("invalid at"),
+    }
+    let curve = match parse_curve_field(item) {
+        .Ok(c) => c,
+        .Err(_) => return .Err("invalid curve"),
+    }
+    let radius = match ba_commands.jv.f64_at(item, "radius") {
+        .Some(r) => r,
+        .None => return .Err("missing radius"),
+    }
+    let strength: Option<f64> = match ba_commands.jv.opt_f64(item, "strength") {
+        .Ok(o) => o,
+        .Err(_) => return .Err("invalid strength"),
+    }
+    let delta: Option<[f64; 3]> = match ba_commands.jv.opt_f64_3(item, "delta") {
+        .Ok(o) => o,
+        .Err(_) => return .Err("invalid delta"),
+    }
+    let falloff = match ba_commands.jv.str_at(item, "falloff") {
+        .Some(s) => {
+            match s {
+                "smooth" => Falloff.Smooth,
+                "sphere" => Falloff.Sphere,
+                "sharp" => Falloff.Sharp,
+                "constant" => Falloff.Constant,
+                _ => return .Err("unknown falloff"),
+            }
+        },
+        .None => Falloff.Smooth,
+    }
+    let mirror: Option<str> = match ba_commands.jv.str_at(item, "mirror") {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    let topology_aware: Option<bool> = ba_commands.jv.bool_at(item, "topology_aware")
+    let mask_group: Option<str> = match ba_commands.jv.str_at(item, "mask_group") {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    let preserve_volume = ba_commands.jv.bool_or(item, "preserve_volume", false)
+    .Ok(Stroke {
+        op: op,
+        at: at,
+        curve: curve,
+        radius: radius,
+        strength: strength,
+        delta: delta,
+        falloff: falloff,
+        mirror: mirror,
+        topology_aware: topology_aware,
+        mask_group: mask_group,
+        preserve_volume: preserve_volume,
+    })
+}
+
+priv fn parse_strokes(params: std.json.Value) -> Result<Vec<Stroke>, ba_protocol.CommandError> {
+    let out = Vec.new<Stroke>()
+    let sv = match ba_commands.jv.get(params, "strokes") {
+        .Some(v) => v,
+        .None => return .Err(invalid("Expected strokes array")),
+    }
+    match sv {
+        .List { items } => {
+            let n = items.len()
+            for k in 0..n {
+                let it = items[k]
+                match parse_one_stroke(it) {
+                    .Ok(s) => out.push(s),
+                    .Err(msg) => return .Err(invalid("strokes[${k}]: $msg")),
+                }
+            }
+            .Ok(out)
+        },
+        _ => .Err(invalid("Expected strokes array")),
+    }
+}
+
+// ---------------------------------------------------------------- Object checks
+
+priv fn editable_mesh(
+    e: ba_commands.dom.NativeEngine,
+    name: str,
+) -> Result<(ba_commands.dom.Handle, ba_commands.dom.Handle), ba_protocol.CommandError> {
+    let object = ba_commands.core.geom.author.object_handle(e, name)?
+    let mesh_handle = match ba_commands.core.geom.author.mesh_handle(e, name) {
+        .Ok(h) => h,
+        .Err(_) => {
+            return .Err(
+                ba_commands.core.support
+                    .invalid_state("Expected a mesh in object mode")
+                    .with_hint("Use a local mesh in the current view layer."),
+            )
+        },
+    }
+    let mesh_d = match ba_commands.dom.mesh_data(e, mesh_handle) {
+        .Ok(m) => m,
+        .Err(se) => return .Err(ba_commands.core.support.shim(se)),
+    }
+    if mesh_d.shape_keys.len() > 0u64 {
+        return .Err(
+            ba_commands.core.support
+                .invalid_state("Mesh '$name' has shape keys that can overwrite the sculpt.")
+                .with_hint("Apply or remove shape keys on a local copy before sculpting."),
+        )
+    }
+    let obj_d = match e.object_data_by_handle(object) {
+        .Ok(o) => o,
+        .Err(se) => return .Err(ba_commands.core.support.shim(se)),
+    }
+    let obj_linked = match obj_d.library {
+        .Some(_) => true,
+        .None => false,
+    }
+    let mesh_linked = match mesh_d.library {
+        .Some(_) => true,
+        .None => false,
+    }
+    if obj_linked || obj_d.is_override || mesh_linked {
+        return .Err(
+            ba_commands.core.support
+                .invalid_state("'$name' uses linked, overridden or read-only data.")
+                .with_hint("Make both the object and its mesh local and editable before sculpting."),
+        )
+    }
+    .Ok((object, mesh_handle))
+}
+
+priv fn unit_scale(e: ba_commands.dom.NativeEngine) -> f64 {
+    let scene = match e.active_scene_data() {
+        .Ok(sc) => sc,
+        .Err(_) => return 1.0,
+    }
+    let scale = scene.unit_scale.to_f64()
+    let has_unit_system = scene.unit_system != "NONE" && scene.unit_system != ""
+    if has_unit_system && std.f64.is_finite(scale) && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+priv fn world_point(
+    world: ba_commands.math.Mat4,
+    is_identity: bool,
+    scale: f64,
+    v: [f32; 3],
+) -> ba_commands.math.Vec3 {
+    let base = ba_commands.math.Vec3.from_f32(v)
+    if is_identity {
+        ba_commands.math.Vec3.scale(base, scale)
+    } else {
+        ba_commands.math.Vec3.scale(ba_commands.math.Mat4.transform_point(world, base), scale)
+    }
+}
+
+// ---------------------------------------------------------------- Handler
+
+pub fn handle_sculpt_strokes(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let name = match ba_commands.core.support.str_param(params, "object") {
+        .Some(s) => s,
+        .None => return .Err(invalid("Expected object")),
+    }
+    let (object, _mesh_handle) = match editable_mesh(ctx.engine, name) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let strokes = match parse_strokes(params) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    for k in 0..strokes.len() {
+        match Stroke.check(strokes[k]) {
+            .Ok(_) => {},
+            .Err(msg) => return .Err(invalid("strokes[${k}]: $msg")),
+        }
+    }
+    let geometry = match ba_commands.core.geom.author.read_mesh(ctx.engine, name) {
+        .Ok(g) => g,
+        .Err(e) => return .Err(e),
+    }
+    let positions = geometry.positions.clone()
+    let n = positions.len()
+    if n == 0u64 {
+        return .Err(invalid("Mesh has no vertices"))
+    }
+    let scale = unit_scale(ctx.engine)
+    let is_world = ba_commands.jv.str_or(params, "space", "") == "world"
+    let world: ba_commands.math.Mat4 = if is_world {
+        ba_commands.dom.NativeEngine.world_matrix_of(ctx.engine, name)
+    } else {
+        ba_commands.math.Mat4.identity()
+    }
+    let determinant = ba_commands.math.Mat4.det(world)
+    if determinant == 0.0 || !ba_commands.math.Mat4.is_finite(world) {
+        return .Err(invalid("Invalid or singular world transform"))
+    }
+    let inverse = match ba_commands.math.Mat4.inv(world) {
+        .Some(m) => m,
+        .None => return .Err(invalid("Invalid or singular world transform")),
+    }
+    let world_is_identity = !is_world
+    let p = Vec.new<ba_commands.math.Vec3>()
+    for k in 0..n {
+        let vf = positions[k]
+        p.push(world_point(world, world_is_identity, scale, vf))
+    }
+    for k in 0..p.len() {
+        let v = p[k]
+        if !ba_commands.math.Vec3.is_finite(v) || max_abs3(v) > 1e60 {
+            return .Err(invalid("Invalid input coordinates"))
+        }
+    }
+    let topo = match Topology.new(geometry) {
+        .Ok(t) => t,
+        .Err(msg) => return .Err(invalid(msg)),
+    }
+    let index = Index.new(p)
+    let before = index.boxes[1]
+    let orientation = if determinant < 0.0 { -1.0 } else { 1.0 }
+    let surface = Surface { p: p, index: index, topo: topo, orientation: orientation }
+    let dist = Vec.filled<f64>(n, std.f64.INFINITY)
+    let gradient = Vec.new<ba_commands.math.Vec3>()
+    let changed = Vec.new<u64>()
+    for si in 0..strokes.len() {
+        let mask: Option<Vec<f32>> = .None
+        if strokes[si].mask_group is .Some(g) {
+            match ctx.engine.vertex_group_weights(object, g, n) {
+                .Ok(m) => {
+                    mask = .Some(m)
+                },
+                .Err(se) => return .Err(invalid(se.message)),
+            }
+        }
+        match surface.apply(strokes[si], mask, mut dist, mut gradient, mut changed) {
+            .Ok(_) => {},
+            .Err(msg) => return .Err(invalid(msg)),
+        }
+    }
+    ba_commands.jv.sort_u64(mut changed)
+    let deduped_changed = Vec.new<u64>()
+    for k in 0..changed.len() {
+        if k == 0u64 || changed[k] != changed[k - 1u64] {
+            deduped_changed.push(changed[k])
+        }
+    }
+    changed = deduped_changed
+    let count: u64 = 0u64
+    let max2: f64 = 0.0
+    for k in 0..changed.len() {
+        let i = changed[k]
+        let vf = positions[i]
+        let old = world_point(world, world_is_identity, scale, vf)
+        let diff_metres = ba_commands.math.Vec3.sub(surface.p[i], old)
+        let diff_base = ba_commands.math.Vec3.div_s(diff_metres, scale)
+        let delta = ba_commands.math.Mat4.transform_vec(inverse, diff_base)
+        let out_vec = ba_commands.math.Vec3.add(ba_commands.math.Vec3.from_f32(vf), delta)
+        let out_arr = ba_commands.math.Vec3.to_f32(out_vec)
+        if !std.f32.is_finite(out_arr[0]) || !std.f32.is_finite(out_arr[1]) || !std.f32.is_finite(out_arr[2]) {
+            return .Err(invalid("Result exceeds f32 coordinate range"))
+        }
+        if vf[0] != out_arr[0] || vf[1] != out_arr[1] || vf[2] != out_arr[2] {
+            positions[i] = out_arr
+            count = count + 1u64
+        }
+        let np = world_point(world, world_is_identity, scale, positions[i])
+        surface.p[i] = np
+        let d2 = ba_commands.math.Vec3.dist_sq(surface.p[i], old)
+        if d2 > max2 {
+            max2 = d2
+        }
+    }
+    let after = Bounds.empty()
+    for k in 0..surface.p.len() {
+        after.include(surface.p[k])
+    }
+    if count != 0u64 {
+        geometry.positions = positions
+        match ba_commands.core.geom.author.replace_mesh(mut ctx.engine, name, geometry) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+    }
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "object", move ba_commands.jv.str_v(name))
+    ba_commands.jv.set(mut out, "strokes_applied", move ba_commands.jv.u64_v(strokes.len()))
+    ba_commands.jv.set(mut out, "vertices_affected", move ba_commands.jv.u64_v(count))
+    ba_commands.jv.set(mut out, "max_displacement_mm", move ba_commands.jv.f64_v(std.f64.sqrt(max2) * 1000.0))
+    let bd = ba_commands.jv.obj()
+    let delta_lo = ba_commands.math.Vec3.sub(after.lo, before.lo)
+    let delta_hi = ba_commands.math.Vec3.sub(after.hi, before.hi)
+    ba_commands.jv.set(mut bd, "min", move ba_commands.jv.f64_3_v(ba_commands.math.Vec3.to_arr(delta_lo)))
+    ba_commands.jv.set(mut bd, "max", move ba_commands.jv.f64_3_v(ba_commands.math.Vec3.to_arr(delta_hi)))
+    ba_commands.jv.set(mut out, "bounds_delta", move bd)
+    .Ok(out)
+}

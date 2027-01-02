@@ -1,0 +1,638 @@
+namespace ba_fluid_gpu.liquid_solver
+
+// Auxiliary GPU passes for the hybrid liquid solver: cellular foam XPBD,
+// V6 primary-marker separation, opt-in frame timing, and optical splat
+// attribute transfer (port of liquid_solver/cellular.rs, separation.rs,
+// timing.rs and optics.rs).
+
+// ---------------------------------------------------------------------------
+// Cellular foam XPBD
+// ---------------------------------------------------------------------------
+
+priv const cel_WORKGROUP_POOL: u32 = 64u32
+priv const cel_WORKGROUP_CELLS: u32 = 128u32
+priv const cel_PARAM_WORDS: u64 = 100u64
+priv const cel_ITERATIONS: u32 = 5u32
+
+/// Resident scratch bytes for cellular foam: two snapshots of
+/// (position, lambda) plus one delta lambda per pool slot.
+pub fn cellular_bytes(domain: ba_fluid_gpu.config.DomainConfig) -> u64 {
+    std.u64.saturating_mul(domain.liquid.whitewater.max_particles.to_u64(), 36u64)
+}
+
+/// Surface XPBD on the resident foam pool. The MAC accumulator is dead
+/// between G2P and optical history, so bins reuse the fixed grid.
+pub struct Cellular {
+    pub scope: str,
+    pub snapshots: [ba_fluid_gpu.GpuBuf; 2],
+    pub lambda: ba_fluid_gpu.GpuBuf,
+    pub capacity: u32,
+    pub cells: u32,
+    priv whitewater: ba_fluid_gpu.GpuBuf,
+    priv grid_vel: ba_fluid_gpu.GpuBuf,
+    priv grid_fixed: ba_fluid_gpu.GpuBuf,
+}
+
+priv fn cel_param_words(sim_params: ba_fluid_gpu.GpuSimParams) -> Vec<u32> fails { ba_fluid_gpu.FluidError } {
+    let out = sim_params.to_words()
+    if out.len() != cel_PARAM_WORDS {
+        fail ba_fluid_gpu.err_gpu("cellular requires $cel_PARAM_WORDS GpuSimParams words, got ${out.len()}")
+    }
+    out
+}
+
+pub fn Cellular.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    whitewater: ba_fluid_gpu.GpuBuf,
+    grid_vel: ba_fluid_gpu.GpuBuf,
+    grid_fixed: ba_fluid_gpu.GpuBuf,
+    domain: ba_fluid_gpu.config.DomainConfig,
+) -> Cellular fails { ba_fluid_gpu.FluidError } {
+    let capacity = domain.liquid.whitewater.max_particles
+    let res = domain.resolution
+    let cells64 = std.u64.saturating_mul(
+        std.u64.saturating_mul(res[0].to_u64(), res[1].to_u64()),
+        res[2].to_u64(),
+    )
+    if cells64 > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_config("cellular grid cell count exceeds u32 range")
+    }
+    let cells = cells64.to_u32()
+    let scope = ctx.alloc_scope("cellular")
+    let cap64 = capacity.to_u64()
+    let snap_bytes = std.u64.saturating_mul(cap64, 16u64)
+    let lambda_bytes = std.u64.saturating_mul(cap64, 4u64)
+    let even = ctx.alloc_buf(scope, "snap_even", snap_bytes)?
+    let odd = ctx.alloc_buf(scope, "snap_odd", snap_bytes)?
+    let lambda = ctx.alloc_buf(scope, "delta_lambda", lambda_bytes)?
+    Cellular {
+        scope: scope,
+        snapshots: [move even, move odd],
+        lambda: move lambda,
+        capacity: capacity,
+        cells: cells,
+        whitewater: whitewater.clone(),
+        grid_vel: grid_vel.clone(),
+        grid_fixed: grid_fixed.clone(),
+    }
+}
+
+pub fn Cellular.destroy(s: Cellular, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ctx.free_scope(s.scope)
+}
+
+pub fn Cellular.encode(
+    c: Cellular,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    sim_params: ba_fluid_gpu.GpuSimParams,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let pbase = cel_param_words(sim_params)?
+    let sig_clear = ctx.ensure_kernel("cellular", "clear_foam_bins")?
+    let sig_seed = ctx.ensure_kernel("cellular", "bin_foam")?
+    let sig_lambda = ctx.ensure_kernel("cellular", "foam_lambda")?
+    let sig_correct = ctx.ensure_kernel("cellular", "foam_correct")?
+    let sig_finish = ctx.ensure_kernel("cellular", "foam_finish")?
+    let cells_threads = std.u64.saturating_mul(c.cells.to_u64(), 8u64)
+    let g_clear = ba_fluid_gpu.dispatch_1d(cells_threads, cel_WORKGROUP_CELLS)?
+    let p0 = pbase.clone()
+    batch.dispatch(mut ctx, sig_clear, g_clear, [
+        ba_fluid_gpu.bind_rw_u(1u32, c.grid_fixed),
+    ], move p0)?
+    let pool_groups = ba_fluid_gpu.dispatch_1d(c.capacity.to_u64(), cel_WORKGROUP_POOL)?
+    let p1 = pbase.clone()
+    batch.dispatch(mut ctx, sig_seed, pool_groups, [
+        ba_fluid_gpu.bind_rw_u(0u32, c.whitewater),
+        ba_fluid_gpu.bind_rw_u(1u32, c.grid_fixed),
+        ba_fluid_gpu.bind_rw_f(0u32, c.snapshots[1u64]),
+    ], move p1)?
+    let iteration: u32 = 0u32
+    while iteration < cel_ITERATIONS {
+        let side = iteration % 2u32
+        let other = 1u32 - side
+        let side_i = side.to_u64()
+        let other_i = other.to_u64()
+        let pl = pbase.clone()
+        batch.dispatch(mut ctx, sig_lambda, pool_groups, [
+            ba_fluid_gpu.bind_ro_f(0u32, c.grid_vel),
+            ba_fluid_gpu.bind_ro_f(1u32, c.snapshots[other_i]),
+            ba_fluid_gpu.bind_rw_u(0u32, c.whitewater),
+            ba_fluid_gpu.bind_rw_u(1u32, c.grid_fixed),
+            ba_fluid_gpu.bind_rw_f(1u32, c.lambda),
+        ], move pl)?
+        let pc = pbase.clone()
+        batch.dispatch(mut ctx, sig_correct, pool_groups, [
+            ba_fluid_gpu.bind_ro_f(0u32, c.grid_vel),
+            ba_fluid_gpu.bind_ro_f(1u32, c.snapshots[other_i]),
+            ba_fluid_gpu.bind_rw_u(0u32, c.whitewater),
+            ba_fluid_gpu.bind_rw_u(1u32, c.grid_fixed),
+            ba_fluid_gpu.bind_rw_f(0u32, c.snapshots[side_i]),
+            ba_fluid_gpu.bind_rw_f(1u32, c.lambda),
+        ], move pc)?
+        iteration += 1u32
+    }
+    let pf = pbase.clone()
+    batch.dispatch(mut ctx, sig_finish, pool_groups, [
+        ba_fluid_gpu.bind_ro_f(1u32, c.snapshots[0u64]),
+        ba_fluid_gpu.bind_rw_u(0u32, c.whitewater),
+    ], move pf)?
+}
+
+// ---------------------------------------------------------------------------
+// V6 primary-marker separation
+// ---------------------------------------------------------------------------
+
+priv const sep_MARKER_BYTES: u64 = 40u64
+priv const sep_PARAM_WORDS: u64 = 44u64
+priv const sep_WORKGROUP: u32 = 128u32
+
+/// Tail bytes reserved in the counters buffer for RK3 chord velocities.
+pub fn separation_chord_bytes(domain: ba_fluid_gpu.config.DomainConfig) -> u64 {
+    if domain.liquid.v6 {
+        std.u64.saturating_mul(12u64, domain.liquid.max_particles.to_u64())
+    } else {
+        0u64
+    }
+}
+
+/// Resident scratch bytes for primary-marker separation.
+pub fn separation_bytes(domain: ba_fluid_gpu.config.DomainConfig) -> u64 {
+    if domain.liquid.v6 {
+        let markers = std.u64.saturating_mul(sep_MARKER_BYTES, domain.liquid.max_particles.to_u64())
+        std.u64.saturating_add(markers, separation_chord_bytes(domain))
+    } else {
+        0u64
+    }
+}
+
+/// V6 primary-marker passes. The fixed grid is dead before P2G and is reused
+/// for half-cell heads; per-marker links index a frozen position snapshot.
+pub struct Separation {
+    pub scope: str,
+    pub markers: ba_fluid_gpu.GpuBuf,
+    pub cells: u32,
+    pub capacity: u32,
+    priv particles: ba_fluid_gpu.GpuBuf,
+    priv grid_fixed: ba_fluid_gpu.GpuBuf,
+    priv grid_obs_sdf: ba_fluid_gpu.GpuBuf,
+}
+
+priv fn sep_param_words(sim_params: ba_fluid_gpu.GpuSimParams) -> Vec<u32> fails { ba_fluid_gpu.FluidError } {
+    let words = sim_params.to_words()
+    if words.len() < sep_PARAM_WORDS {
+        fail ba_fluid_gpu.err_gpu("separation requires $sep_PARAM_WORDS GpuSimParams words, got ${words.len()}")
+    }
+    let out = Vec.with_capacity<u32>(sep_PARAM_WORDS)
+    let i: u64 = 0u64
+    while i < sep_PARAM_WORDS {
+        out.push(words[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn Separation.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    particles: ba_fluid_gpu.GpuBuf,
+    grid_fixed: ba_fluid_gpu.GpuBuf,
+    grid_obs_sdf: ba_fluid_gpu.GpuBuf,
+    domain: ba_fluid_gpu.config.DomainConfig,
+) -> Separation fails { ba_fluid_gpu.FluidError } {
+    let capacity = domain.liquid.max_particles
+    let res = domain.resolution
+    let cells64 = std.u64.saturating_mul(
+        std.u64.saturating_mul(res[0].to_u64(), res[1].to_u64()),
+        res[2].to_u64(),
+    )
+    if cells64 > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_config("separation grid cell count exceeds u32 range")
+    }
+    let cells = cells64.to_u32()
+    let scope = ctx.alloc_scope("liquid_separation")
+    let marker_bytes = std.u64.saturating_mul(sep_MARKER_BYTES, capacity.to_u64())
+    let markers = ctx.alloc_buf(scope, "markers", marker_bytes)?
+    Separation {
+        scope: scope,
+        markers: move markers,
+        cells: cells,
+        capacity: capacity,
+        particles: particles.clone(),
+        grid_fixed: grid_fixed.clone(),
+        grid_obs_sdf: grid_obs_sdf.clone(),
+    }
+}
+
+pub fn Separation.destroy(s: Separation, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ctx.free_scope(s.scope)
+}
+
+pub fn Separation.encode(
+    s: Separation,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    sim_params: ba_fluid_gpu.GpuSimParams,
+    count: u32,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if count == 0u32 {
+        return
+    }
+    let pbase = sep_param_words(sim_params)?
+    let sig_clear = ctx.ensure_kernel("separation", "clear_bins")?
+    let sig_bin = ctx.ensure_kernel("separation", "bin_markers")?
+    let sig_relax = ctx.ensure_kernel("separation", "relax_markers")?
+    let bins = std.u64.saturating_mul(s.cells.to_u64(), 8u64)
+    let g_clear = ba_fluid_gpu.dispatch_1d(bins, sep_WORKGROUP)?
+    let p0 = pbase.clone()
+    batch.dispatch(mut ctx, sig_clear, g_clear, [
+        ba_fluid_gpu.bind_rw_u(ba_fluid_gpu.k.separation.SLOT_HEADS, s.grid_fixed),
+    ], move p0)?
+    let groups = ba_fluid_gpu.dispatch_1d(count.to_u64(), sep_WORKGROUP)?
+    let p1 = pbase.clone()
+    batch.dispatch(mut ctx, sig_bin, groups, [
+        ba_fluid_gpu.bind_rw_u(0u32, s.particles),
+        ba_fluid_gpu.bind_rw_u(1u32, s.grid_fixed),
+        ba_fluid_gpu.bind_rw_u(2u32, s.markers),
+        ba_fluid_gpu.bind_ro_f(0u32, s.grid_obs_sdf),
+    ], move p1)?
+    let p2 = pbase.clone()
+    batch.dispatch(mut ctx, sig_relax, groups, [
+        ba_fluid_gpu.bind_rw_u(0u32, s.particles),
+        ba_fluid_gpu.bind_rw_u(1u32, s.grid_fixed),
+        ba_fluid_gpu.bind_rw_u(2u32, s.markers),
+    ], move p2)?
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in per-frame timing
+// ---------------------------------------------------------------------------
+
+/// Host-timed stage timeline with the last GPU submission duration when the
+/// adapter reports timestamps. The first stamp is the baseline; every
+/// subsequent label names the stage that just finished.
+pub struct Timing {
+    priv labels: Vec<str>,
+    priv marks: Vec<u64>,
+}
+
+priv fn tm_fmt3(ms: f64) -> str {
+    let v = if std.f64.is_finite(ms) && ms > 0.0f64 { ms } else { 0.0f64 }
+    let scaled = std.f64.round(v * 1000.0f64)
+    if scaled >= 9000000000000000.0f64 {
+        return "${v}"
+    }
+    let whole = (scaled / 1000.0f64).to_i64()
+    let frac = (scaled - whole.to_f64() * 1000.0f64).to_i64()
+    let w = whole.to_u64()
+    let f = frac.to_u64()
+    let d0 = f / 100u64
+    let d1 = (f / 10u64) % 10u64
+    let d2 = f % 10u64
+    "$w.$d0$d1$d2"
+}
+
+pub fn Timing.new(ctx: ba_fluid_gpu.GpuContext, max_substeps: u32) -> Option<Timing> {
+    if !ctx.adapter_summary().supports_timestamps {
+        return .None
+    }
+    let hint = std.u64.saturating_add(std.u64.saturating_mul(80u64, max_substeps.to_u64()), 8u64)
+    return .Some(Timing {
+        labels: Vec.with_capacity<str>(hint),
+        marks: Vec.with_capacity<u64>(hint),
+    })
+}
+
+pub fn Timing.begin(mut t: Timing) {
+    t.labels.clear()
+    t.marks.clear()
+}
+
+pub fn Timing.stamp(mut t: Timing, label: str) {
+    t.labels.push(label.clone())
+    t.marks.push(std.perf.now_ns())
+}
+
+/// Format the frame timing line; empty when fewer than two stamps exist.
+pub fn Timing.report(t: Timing, ctx: ba_fluid_gpu.GpuContext) -> str {
+    let count = t.labels.len()
+    if count < 2u64 {
+        return ""
+    }
+    let stage_names = Vec.with_capacity<str>(count)
+    let stage_ms = Vec.with_capacity<f64>(count)
+    let total_host = 0.0f64
+    let i: u64 = 1u64
+    while i < count {
+        let dt_ns = std.u64.saturating_sub(t.marks[i], t.marks[i - 1u64])
+        let dt_ms = dt_ns.to_f64() / 1000000.0f64
+        total_host += dt_ms
+        let found = false
+        let j: u64 = 0u64
+        while j < stage_names.len() {
+            if stage_names[j] == t.labels[i] {
+                stage_ms[j] += dt_ms
+                found = true
+                break
+            }
+            j += 1u64
+        }
+        if !found {
+            stage_names.push(t.labels[i].clone())
+            stage_ms.push(dt_ms)
+        }
+        i += 1u64
+    }
+    let total_ms = match ctx.last_gpu_time_ns() {
+        .Some(ns) => ns.to_f64() / 1000000.0f64,
+        .None => total_host,
+    }
+    let line = "liquid GPU ms: total=${tm_fmt3(total_ms)}"
+    let k: u64 = 0u64
+    while k < stage_names.len() {
+        line.push(" ${stage_names[k]}=${tm_fmt3(stage_ms[k])}")
+        k += 1u64
+    }
+    line
+}
+
+pub fn Timing.report_print(t: Timing, ctx: ba_fluid_gpu.GpuContext) needs { std.sys.Stdio } {
+    let line = Timing.report(t, ctx)
+    if !line.is_empty() {
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optical attribute transfer
+// ---------------------------------------------------------------------------
+
+/// Reconstruct material coordinates on the final welded mesh after smoothing.
+@derive(Copy, Eq, Show)
+pub struct Optics {
+    pub enabled: bool = true,
+}
+
+pub fn Optics.new() -> Optics {
+    Optics {}
+}
+
+/// GPU buffers read/written by the optical splat transfer. They are dead
+/// between drift and the next P2G, so the solver reuses them in place.
+pub struct OpticsBuffers {
+    pub particles: ba_fluid_gpu.GpuBuf
+    pub whitewater: ba_fluid_gpu.GpuBuf
+    pub obs_sdf: ba_fluid_gpu.GpuBuf
+    pub fixed: ba_fluid_gpu.GpuBuf
+    pub vel_rhs: ba_fluid_gpu.GpuBuf
+    pub vel_prev: ba_fluid_gpu.GpuBuf
+}
+
+pub fn OpticsBuffers.new(
+    particles: ba_fluid_gpu.GpuBuf,
+    whitewater: ba_fluid_gpu.GpuBuf,
+    obs_sdf: ba_fluid_gpu.GpuBuf,
+    fixed: ba_fluid_gpu.GpuBuf,
+    vel_rhs: ba_fluid_gpu.GpuBuf,
+    vel_prev: ba_fluid_gpu.GpuBuf,
+) -> OpticsBuffers {
+    OpticsBuffers {
+        particles: particles.clone(),
+        whitewater: whitewater.clone(),
+        obs_sdf: obs_sdf.clone(),
+        fixed: fixed.clone(),
+        vel_rhs: vel_rhs.clone(),
+        vel_prev: vel_prev.clone(),
+    }
+}
+
+/// Per-frame solver state needed by the optical attribute transfer.
+@derive(Copy, Eq, Show)
+pub struct OpticsFrame {
+    pub dims: [u32; 3] = [0u32, 0u32, 0u32],
+    pub domain_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub dx: f32 = 0.0f32,
+    pub particle_count: u32 = 0u32,
+    pub whitewater_capacity: u32 = 0u32,
+    pub closed_mask: u32 = 0u32,
+    pub drop_time: f32 = 0.0f32,
+    pub frame_dt: f32 = 0.0f32,
+}
+
+pub fn sample_optical_attributes_at_positions(
+    opt: Optics,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    buffers: OpticsBuffers,
+    palette: ba_fluid_gpu.phase.Palette,
+    liquid: ba_fluid_gpu.config.LiquidConfig,
+    positions: [[f32; 3]],
+    frame: OpticsFrame,
+) -> Vec<ba_fluid_gpu.PointField> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if !opt.enabled {
+        return []
+    }
+    let mixed = palette.mixed()
+    let foam = liquid.uses_foam()
+    if !mixed && !foam {
+        return []
+    }
+    let names = Vec.with_capacity<str>(16u64)
+    if mixed {
+        names.push("mix_color_r")
+        names.push("mix_color_g")
+        names.push("mix_color_b")
+        names.push("mix_absorption_r")
+        names.push("mix_absorption_g")
+        names.push("mix_absorption_b")
+        names.push("mix_roughness")
+        names.push("mix_ior")
+        names.push("mix_transmission")
+        names.push("mix_metallic")
+        if palette.phase_sss {
+            names.push("mix_subsurface")
+        }
+    }
+    let channels = names.len()
+    if foam {
+        names.push("foam_density")
+        names.push("foam_edge")
+        names.push("foam_age")
+    }
+    let out = Vec.with_capacity<ba_fluid_gpu.PointField>(names.len())
+    for name in move names {
+        out.push(ba_fluid_gpu.PointField {
+            name: move name,
+            values: Vec.with_capacity<f32>(positions.len()),
+        })
+    }
+    if positions.is_empty() {
+        return out
+    }
+    let basis: [[f32; 11]; 4] = [[0.0f32; 11]; 4]
+    let rows = ba_fluid_gpu.min_u64(palette.recipes.len(), 4u64)
+    let r: u64 = 0u64
+    while r < rows {
+        basis[r][0u64] = palette.recipes[r].optics.base_color[0]
+        basis[r][1u64] = palette.recipes[r].optics.base_color[1]
+        basis[r][2u64] = palette.recipes[r].optics.base_color[2]
+        basis[r][3u64] = (1.0f32 - palette.recipes[r].optics.volume_absorption_color[0])
+            * palette.recipes[r].optics.volume_absorption_density
+        basis[r][4u64] = (1.0f32 - palette.recipes[r].optics.volume_absorption_color[1])
+            * palette.recipes[r].optics.volume_absorption_density
+        basis[r][5u64] = (1.0f32 - palette.recipes[r].optics.volume_absorption_color[2])
+            * palette.recipes[r].optics.volume_absorption_density
+        basis[r][6u64] = palette.recipes[r].optics.roughness
+        basis[r][7u64] = palette.recipes[r].optics.ior
+        let clear_fraction = palette.recipes[r].optics.clear_fraction
+        basis[r][8u64] = if clear_fraction < 1.0f32 {
+            clear_fraction
+        } else {
+            palette.recipes[r].optics.transmission_weight
+        }
+        basis[r][9u64] = palette.recipes[r].optics.metallic
+        basis[r][10u64] = palette.recipes[r].optics.subsurface
+        if palette.phase_sss {
+            let c: u64 = 0u64
+            while c < 3u64 {
+                basis[r][c] = std.f32.ln(std.f32.max(basis[r][c], 1.0e-6f32))
+                c += 1u64
+            }
+        }
+        r += 1u64
+    }
+    let secondary = if foam { frame.whitewater_capacity } else { 0u32 }
+    let stride = (if mixed { 1u64 } else { 0u64 }) + (if foam { 1u64 } else { 0u64 })
+    let denom = std.u64.saturating_mul(16u64, stride)
+    let page_capacity = buffers.vel_rhs.bytes / denom
+    if page_capacity == 0u64 {
+        fail ba_fluid_gpu.err_gpu("optical gather grid buffer too small for stride $stride")
+    }
+    let radius_limit = std.f32.max(
+        std.f32.min(0.36f32 * frame.dx, liquid.whitewater.radius_max_m),
+        1.0e-5f32,
+    )
+    let lifetime = liquid.whitewater.lifetime_s
+    let densities: [f32; 4] = [0.0f32; 4]
+    let recipe_count = palette.recipes.len()
+    if recipe_count > 0u64 {
+        let di: u64 = 0u64
+        while di < 4u64 {
+            let idx = if di < recipe_count { di } else { 0u64 }
+            densities[di] = palette.recipes[idx].physics.rest_density
+            di += 1u64
+        }
+    }
+    let primary = if mixed { frame.particle_count } else { 0u32 }
+    let scatter_count = if secondary > primary { secondary } else { primary }
+    let max_age = ba_fluid_gpu.clamp_f32(frame.drop_time, 0.0f32, 60.0f32)
+    let total_points = positions.len()
+    let offset: u64 = 0u64
+    let page_index: u64 = 0u64
+    while offset < total_points {
+        let remaining = total_points - offset
+        let n_points = ba_fluid_gpu.min_u64(page_capacity, remaining)
+        if n_points > std.u32.MAX.to_u64() {
+            fail ba_fluid_gpu.err_gpu("optical gather page $n_points exceeds u32 index range")
+        }
+        let p = Vec.with_capacity<u32>(20u64)
+        p.push(frame.dims[0])
+        p.push(frame.dims[1])
+        p.push(frame.dims[2])
+        p.push(frame.particle_count)
+        p.push(std.f32.to_bits(frame.domain_min[0]))
+        p.push(std.f32.to_bits(frame.domain_min[1]))
+        p.push(std.f32.to_bits(frame.domain_min[2]))
+        p.push(std.f32.to_bits(frame.dx))
+        p.push(secondary)
+        p.push(n_points.to_u32())
+        p.push(frame.closed_mask)
+        p.push(if mixed { 1u32 } else { 0u32 })
+        p.push(std.f32.to_bits(frame.drop_time))
+        p.push(std.f32.to_bits(frame.frame_dt))
+        p.push(std.f32.to_bits(lifetime))
+        p.push(std.f32.to_bits(radius_limit))
+        p.push(std.f32.to_bits(densities[0]))
+        p.push(std.f32.to_bits(densities[1]))
+        p.push(std.f32.to_bits(densities[2]))
+        p.push(std.f32.to_bits(densities[3]))
+        let pos_words = Vec.with_capacity<u32>(std.u64.saturating_mul(n_points, 3u64))
+        let pi: u64 = 0u64
+        while pi < n_points {
+            let pt = positions[offset + pi]
+            pos_words.push(std.f32.to_bits(pt[0]))
+            pos_words.push(std.f32.to_bits(pt[1]))
+            pos_words.push(std.f32.to_bits(pt[2]))
+            pi += 1u64
+        }
+        ctx.write_range(buffers.vel_prev, 0u64, pos_words.view_of())?
+        let batch = ba_fluid_gpu.CmdBatch.new()
+        if page_index == 0u64 {
+            let clear_bytes = std.u64.saturating_mul(buffers.vel_rhs.bytes, stride)
+            batch.fill(mut ctx, buffers.fixed, 0u32, 0u64, Option<u64>.Some(clear_bytes))?
+            let launch = if scatter_count == 0u32 { 1u32 } else { scatter_count }
+            let groups = ba_fluid_gpu.dispatch_1d(launch.to_u64(), 128u32)?
+            let sig = ctx.ensure_kernel("optical_splat", "scatter")?
+            let ps = p.clone()
+            batch.dispatch(mut ctx, sig, groups, [
+                ba_fluid_gpu.bind_ro_u(0u32, buffers.particles),
+                ba_fluid_gpu.bind_ro_u(1u32, buffers.whitewater),
+                ba_fluid_gpu.bind_ro_f(0u32, buffers.obs_sdf),
+                ba_fluid_gpu.bind_rw_i(0u32, buffers.fixed),
+            ], move ps)?
+        }
+        let g_groups = ba_fluid_gpu.dispatch_1d(n_points, 128u32)?
+        let sig_gather = ctx.ensure_kernel("optical_splat", "gather")?
+        batch.dispatch(mut ctx, sig_gather, g_groups, [
+            ba_fluid_gpu.bind_ro_f(1u32, buffers.vel_prev),
+            ba_fluid_gpu.bind_rw_i(0u32, buffers.fixed),
+            ba_fluid_gpu.bind_rw_f(0u32, buffers.vel_rhs),
+        ], move p)?
+        batch.flush(mut ctx)?
+        let bytes = std.u64.saturating_mul(16u64, std.u64.saturating_mul(n_points, stride))
+        let raw = ctx.read_range(buffers.vel_rhs, 0u64, bytes)?
+        let word_stride = std.u64.saturating_mul(stride, 4u64)
+        let point_i: u64 = 0u64
+        while point_i < n_points {
+            let base = point_i * word_stride
+            let v0 = 0.0f32
+            let v1 = 0.0f32
+            let v2 = 0.0f32
+            let v3 = 0.0f32
+            if mixed {
+                v0 = std.f32.from_bits(raw[base])
+                v1 = std.f32.from_bits(raw[base + 1u64])
+                v2 = std.f32.from_bits(raw[base + 2u64])
+                v3 = std.f32.from_bits(raw[base + 3u64])
+            }
+            let foam_base = if mixed { base + 4u64 } else { base }
+            let col_i: u64 = 0u64
+            while col_i < out.len() {
+                if col_i < channels {
+                    let a = basis[0u64][col_i]
+                    let b = basis[1u64][col_i]
+                    let c = basis[2u64][col_i]
+                    let d = basis[3u64][col_i]
+                    let dot = a * v0 + b * v1 + c * v2 + d * v3
+                    let value = if col_i < 3u64 && palette.phase_sss {
+                        std.f32.exp(dot)
+                    } else {
+                        dot
+                    }
+                    out[col_i].values.push(value)
+                } else {
+                    let component = col_i - channels
+                    let fv = std.f32.from_bits(raw[foam_base + component])
+                    let value = if component == 2u64 {
+                        ba_fluid_gpu.clamp_f32(fv, 0.0f32, max_age)
+                    } else {
+                        fv
+                    }
+                    out[col_i].values.push(value)
+                }
+                col_i += 1u64
+            }
+            point_i += 1u64
+        }
+        offset += n_points
+        page_index += 1u64
+    }
+    out
+}

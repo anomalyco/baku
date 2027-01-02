@@ -1,0 +1,1064 @@
+//! A scoped SDNA edit. Only changed payloads are materialized while staging.
+//! DATA blocks must follow their ID, and their addresses are only unique within it.
+
+namespace ba_core.dom
+
+priv const ded_DATA: [u8; 4] = [68u8, 65u8, 84u8, 65u8]
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Key {
+    pub owner: u64
+    pub old: u64
+    pub data: bool
+}
+
+impl Ord for Key {
+    fn cmp(a: Key, b: Key) -> Ordering {
+        if a.owner < b.owner { return Ordering.Less }
+        if a.owner > b.owner { return Ordering.Greater }
+        if a.old < b.old { return Ordering.Less }
+        if a.old > b.old { return Ordering.Greater }
+        if a.data == b.data { return Ordering.Equal }
+        if !a.data && b.data { return Ordering.Less }
+        return Ordering.Greater
+    }
+    fn unordered(_v: Key) -> bool { false }
+}
+
+pub fn Key.old(k: Key) -> u64 {
+    return k.old
+}
+
+pub fn Key.is_data(k: Key) -> bool {
+    return k.data
+}
+
+pub fn Key.id(old: u64) -> Key {
+    return Key { owner: old, old: old, data: false }
+}
+
+pub fn Key.data(owner: u64, old: u64) -> Key {
+    return Key { owner: owner, old: old, data: true }
+}
+
+pub fn Key.value(k: Key, file: ba_blend.Blend) -> Result<ba_blend.Value, ShimError> from { file } {
+    let owner = match file.get(k.owner) {
+        .Some(v) => v,
+        .None => return .Err(ShimError.removed("missing owning ID")),
+    }
+    if !k.data {
+        return .Ok(owner)
+    }
+    let start = owner.start
+    let .Some(b) = file.local_data_raw(start, k.old) else {
+        return .Err(ShimError.removed("missing owned DATA"))
+    }
+    return match ba_blend.Value.from_raw(file, b, 0u64) {
+        .Some(v) => .Ok(v),
+        .None => .Err(ShimError.removed("missing owned DATA")),
+    }
+}
+
+/// Semantic mutations recorded while staging, so persistent collection, view
+/// layer and object-membership indexes update incrementally instead of
+/// rescanning the document.
+pub enum CacheOp {
+    ObjectCreated { old: u64 }
+    ObjectDeleted { old: u64 }
+    CollectionLinkAdded { collection: Key, link: u64, object: u64 }
+    CollectionLinkRemoved { collection: Key, link: u64, object: u64 }
+    CollectionChildAdded { collection: Key, link: u64, child: u64 }
+    CollectionChildRemoved { collection: Key, link: u64, child: u64 }
+    ViewBaseAdded { view_layer: Key, base: u64, object: u64 }
+    ViewBaseRemoved { view_layer: Key, base: u64, object: u64 }
+    CollectionDeleted { key: Key }
+}
+
+pub struct FinishedEdit {
+    pub delta: ba_blend.BlockDelta
+    pub added: Vec<Key>
+    pub deleted: Vec<Key>
+    pub changed_keys: Vec<Key>
+    pub ops: Vec<CacheOp>
+    pub next_addr: u64
+    /// Whether this edit only touches records whose evaluation can be deferred
+    /// cheaply until the evaluated snapshot is observed.
+    pub lazy_safe: bool
+}
+
+pub fn ded_empty_blend_owned() -> ba_blend.BlendOwned {
+    ba_blend.BlendOwned {
+        header: ba_blend.Header {
+            endian: ba_blend.Endian.Little,
+            pointer_size: 8u64,
+            version: 503u16,
+            large: true,
+        },
+        bytes: Vec.new<u8>(),
+        layout: ba_blend.BlockLayout {
+            blocks: Vec.new<ba_blend.Block>(),
+            index: Map.new<u64, u64>(),
+            unique_data: Map.new<u64, u64>(),
+            scoped: Map.new<ba_blend.U64Pair, u64>(),
+            owners: Vec.new<u64>(),
+            owner_olds: Vec.new<u64>(),
+            dna_block_idx: 0u64,
+        },
+        dna: ba_blend.Dna {
+            names: Vec.new<str>(),
+            bare_names: Vec.new<str>(),
+            types: Vec.new<str>(),
+            type_sizes: Vec.new<u64>(),
+            structures: Vec.new<ba_blend.Structure>(),
+            by_name: Map.new<str, u64>(),
+            pointer_size: 8u64,
+            endian: ba_blend.Endian.Little,
+        },
+        overlay: ba_blend.BlockOverlay.empty(),
+        evaluation: ba_blend.InstanceMode.Render,
+        root_bound: .None,
+    }
+}
+
+pub fn ded_clone_blend_view(file: ba_blend.Blend) -> ba_blend.BlendOwned {
+    let rb: Option<str> = if file.has_root_bound { .Some(file.root_bound.to_owned()) } else { .None }
+    ba_blend.BlendOwned {
+        header: file.header,
+        bytes: file.bytes.to_vec(),
+        layout: file.layout.to_owned(),
+        dna: file.dna.to_owned(),
+        overlay: file.overlay.to_owned(),
+        evaluation: file.evaluation,
+        root_bound: rb,
+    }
+}
+
+pub struct Edit {
+    pub owned: ba_blend.BlendOwned
+    pub cache: ba_core.dom.DomCache
+    added_blocks: Map<Key, ba_blend.BlockMeta>
+    pub changed: Vec<(Key, Vec<u8>)>
+    added: Vec<Key>
+    deleted: Set<Key>
+    ops: Vec<CacheOp>
+    pub next_addr: u64
+    lazy_object_slots: bool
+}
+
+pub fn Edit.file(e: Edit) -> ba_blend.Blend from { e } {
+    ba_blend.BlendOwned.as_view(e.owned)
+}
+
+pub fn Edit.new(file: ba_blend.Blend) -> Edit {
+    let max = 0u64
+    for b in file.blocks_vec() {
+        if b.old > max {
+            max = b.old
+        }
+    }
+    let next = (max.saturating_add(4096u64).saturating_add(7u64)) & ~7u64
+    let max8 = max.saturating_add(8u64)
+    let next2 = if next < max8 { max8 } else { next }
+    return Edit.from_owned(ded_clone_blend_view(file), ba_core.dom.DomCache.new(), next2)
+}
+
+pub fn Edit.with_cache(file: ba_blend.Blend, cache: ba_core.dom.DomCache, next: u64) -> Edit {
+    return Edit.from_owned(ded_clone_blend_view(file), cache, next)
+}
+
+pub fn Edit.from_owned(move owned: ba_blend.BlendOwned, cache: ba_core.dom.DomCache, next: u64) -> Edit {
+    return Edit {
+        owned: move owned,
+        cache: cache.clone(),
+        added_blocks: Map.new<Key, ba_blend.BlockMeta>(),
+        changed: Vec.new<(Key, Vec<u8>)>(),
+        added: Vec.new<Key>(),
+        deleted: Set.new<Key>(),
+        ops: Vec.new<CacheOp>(),
+        next_addr: next,
+        lazy_object_slots: false,
+    }
+}
+
+pub fn Edit.into_owned(move e: Edit) -> ba_blend.BlendOwned {
+    e.owned
+}
+
+pub fn Edit.value(e: Edit, key: Key) -> Result<ba_blend.Value, ShimError> from { e } {
+    return dm_owned_value(e.owned, key.owner, key.old, key.data)
+}
+
+priv fn Edit.ded_exists_id(e: Edit, id: u64) -> bool {
+    if e.deleted.contains(Key.id(id)) {
+        return false
+    }
+    return e.added_blocks.contains(Key.id(id)) || e.file().get(id) is .Some(_)
+}
+
+priv fn Edit.ded_validate_insert(
+    e: Edit,
+    owner: Option<u64>,
+    count: u64,
+    len: u64,
+) -> Result<(), ShimError> {
+    match owner {
+        .Some(id) => {
+            if !e.ded_exists_id(id) {
+                return .Err(ShimError.removed("unknown DATA owner"))
+            }
+        }
+        .None => {}
+    }
+    if len > 9223372036854775807u64 || count > 9223372036854775807u64 || count == 0u64 {
+        return .Err(ShimError.range("invalid block size"))
+    }
+    return .Ok(())
+}
+
+priv fn Edit.ded_insert_payload(
+    mut e: Edit,
+    owner: Option<u64>,
+    code: [u8; 4],
+    sdna: u64,
+    count: u64,
+    len: u64,
+    move payload: Vec<u8>,
+) -> Result<Key, ShimError> {
+    if payload.len() != len {
+        return .Err(ShimError.range("invalid block size"))
+    }
+    let old = e.next_addr
+    let next = match ba_core.checked_add_u64(old, 8u64) {
+        .Some(v) => v,
+        .None => return .Err(ShimError.range("address space exhausted")),
+    }
+    e.next_addr = next
+    let key = match owner {
+        .Some(id) => Key.data(id, old),
+        .None => Key.id(old),
+    }
+    e.added_blocks.insert(key, ba_blend.BlockMeta {
+        code: code,
+        old: old,
+        sdna: sdna,
+        count: count,
+        len: len,
+    })
+    e.added.push(key)
+    e.changed.push((key, move payload))
+    return .Ok(key)
+}
+
+priv fn Edit.ded_insert(
+    mut e: Edit,
+    owner: Option<u64>,
+    code: [u8; 4],
+    sdna: u64,
+    count: u64,
+    len: u64,
+) -> Result<Key, ShimError> {
+    e.ded_validate_insert(owner, count, len)?
+    let payload = Vec.filled<u8>(len, 0u8)
+    return e.ded_insert_payload(owner, code, sdna, count, len, move payload)
+}
+
+/// Insert an existing ID block payload with the next allocated address.
+pub fn Edit.add_raw_id(
+    mut e: Edit,
+    code: [u8; 4],
+    sdna: u64,
+    count: u64,
+    len: u64,
+    payload: [u8],
+) -> Result<Key, ShimError> {
+    let key = e.ded_insert(.None, code, sdna, count, len)?
+    let idx = e.ensure_changed(key)?
+    if payload.len() != e.changed[idx].1.len() {
+        return .Err(ShimError.range("invalid ID block payload size"))
+    }
+    let i = 0u64
+    while i < payload.len() {
+        e.changed[idx].1[i] = payload[i]
+        i += 1u64
+    }
+    return .Ok(key)
+}
+
+pub fn Edit.add_id(mut e: Edit, kind: Kind, name: str) -> Result<Key, ShimError> {
+    let code = kind.code()
+    if code.len() != 2u64 || name.is_empty() {
+        return .Err(ShimError.value("expected a named ID"))
+    }
+    let tag: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    tag[0u64] = code.byte(0u64)
+    tag[1u64] = code.byte(1u64)
+    let sdna = e.ded_schema(kind.sdna())?
+    let len = match e.owned.dna.structure(sdna) {
+        .Some(st) => st.size,
+        .None => return .Err(ShimError.unsupported("missing SDNA structure")),
+    }
+    let key = e.ded_insert(.None, tag, sdna, 1u64, len)?
+    let full_name: str = "${code}${name}"
+    e.string(key, "id.name", full_name)?
+    // Match Blender 5.3 starting user counts: Scenes start at 1, Texts
+    // start with a fake user (id.flag |= 512, us = 1), and newly created
+    // unlinked datablocks (meshes, objects, materials, cameras, lights,
+    // collections, etc.) start at 0 until referenced.
+    match kind {
+        .Scene => {
+            e.int(key, "id.us", 1i64)?
+        }
+        .Text => {
+            e.int(key, "id.flag", 512i64)?
+            e.int(key, "id.us", 1i64)?
+        }
+        _ => {
+            e.int(key, "id.us", 0i64)?
+        }
+    }
+    return .Ok(key)
+}
+
+priv fn Edit.ded_schema(e: Edit, ty: str) -> Result<u64, ShimError> {
+    return match e.owned.dna.find(ty) {
+        .Some(v) => .Ok(v),
+        .None => .Err(ShimError.unsupported("missing SDNA type ${ty}")),
+    }
+}
+
+pub fn Edit.add(mut e: Edit, owner: u64, ty: str, count: u64) -> Result<Key, ShimError> {
+    let sdna = e.ded_schema(ty)?
+    let size = match e.owned.dna.structure(sdna) {
+        .Some(st) => st.size,
+        .None => return .Err(ShimError.unsupported("missing SDNA structure")),
+    }
+    let len = match ba_core.checked_mul_u64(size, count) {
+        .Some(v) => v,
+        .None => return .Err(ShimError.range("block size overflow")),
+    }
+    return e.ded_insert(.Some(owner), ded_DATA, sdna, count, len)
+}
+
+pub fn Edit.raw(mut e: Edit, owner: u64, bytes: [u8]) -> Result<Key, ShimError> {
+    let rem = bytes.len() % 4u64
+    let padded = if rem == 0u64 {
+        bytes.len()
+    } else {
+        match ba_core.checked_add_u64(bytes.len(), 4u64 - rem) {
+            .Some(v) => v,
+            .None => return .Err(ShimError.range("block size overflow")),
+        }
+    }
+    let key = e.ded_insert(.Some(owner), ded_DATA, 0u64, 1u64, padded)?
+    let idx = e.ensure_changed(key)?
+    let i = 0u64
+    while i < bytes.len() {
+        e.changed[idx].1[i] = bytes[i]
+        i += 1u64
+    }
+    return .Ok(key)
+}
+
+/// Insert a raw DATA block, moving `payload` without a second copy.
+pub fn Edit.raw_owned(mut e: Edit, owner: u64, move payload: Vec<u8>) -> Result<Key, ShimError> {
+    let rem = payload.len() % 4u64
+    let padded = if rem == 0u64 {
+        payload.len()
+    } else {
+        match ba_core.checked_add_u64(payload.len(), 4u64 - rem) {
+            .Some(v) => v,
+            .None => return .Err(ShimError.range("block size overflow")),
+        }
+    }
+    e.ded_validate_insert(.Some(owner), 1u64, padded)?
+    if padded != payload.len() {
+        payload.resize_u8(padded, 0u8)
+    }
+    return e.ded_insert_payload(.Some(owner), ded_DATA, 0u64, 1u64, padded, move payload)
+}
+
+pub fn Edit.delete(mut e: Edit, key: Key) -> Result<(), ShimError> {
+    let _ = e.ded_block(key)?
+    e.deleted.insert(key)
+    return .Ok(())
+}
+
+priv fn Edit.ded_block(e: Edit, key: Key) -> Result<ba_blend.BlockMeta, ShimError> {
+    if e.deleted.contains(key) || e.deleted.contains(Key.id(key.owner)) {
+        return .Err(ShimError.removed("block no longer exists"))
+    }
+    let added_opt = e.added_blocks.lookup(key)
+    if added_opt is .Some(block) {
+        return .Ok(block)
+    }
+    if key.data {
+        if e.file().id_block_meta(key.owner) is .None {
+            return .Err(ShimError.removed("missing owning ID"))
+        }
+        return match e.file().local_block_meta(key.owner, key.old) {
+            .Some(b) => .Ok(b),
+            .None => .Err(ShimError.removed("block no longer exists")),
+        }
+    }
+    return match e.file().id_block_meta(key.old) {
+        .Some(b) => .Ok(b),
+        .None => .Err(ShimError.removed("block no longer exists")),
+    }
+}
+
+priv fn Edit.ded_existing_payload(e: Edit, key: Key) -> Result<[u8], ShimError> from { e } {
+    let blk = dm_find_block(e.owned, key.owner, key.old, key.data)?
+    .Ok(dm_owned_payload(e.owned, blk.start, blk.len))
+}
+
+priv fn Edit.ded_changed_index(e: Edit, key: Key) -> Option<u64> {
+    let i = 0u64
+    while i < e.changed.len() {
+        if e.changed[i].0 == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+pub fn Edit.bytes(e: Edit, key: Key) -> Result<[u8], ShimError> from { e } {
+    let _ = e.ded_block(key)?
+    let idx_opt = e.ded_changed_index(key)
+    if idx_opt is .Some(idx) {
+        return .Ok(e.changed[idx].1.view_of())
+    }
+    return e.ded_existing_payload(key)
+}
+
+pub fn Edit.ensure_changed(mut e: Edit, key: Key) -> Result<u64, ShimError> {
+    let _ = e.ded_block(key)?
+    if e.ded_changed_index(key) is .Some(idx) {
+        return .Ok(idx)
+    }
+    let copy = e.ded_existing_payload(key)?.to_vec()
+    e.changed.push((key, move copy))
+    .Ok(e.changed.len() - 1u64)
+}
+
+pub fn Edit.write_bytes(mut e: Edit, key: Key, offset: u64, src: [u8]) -> Result<(), ShimError> {
+    let idx = e.ensure_changed(key)?
+    let total = e.changed[idx].1.len()
+    if offset > total || src.len() > total - offset {
+        return .Err(ShimError.range("write outside block"))
+    }
+    let i = 0u64
+    while i < src.len() {
+        e.changed[idx].1[offset + i] = src[i]
+        i += 1u64
+    }
+    .Ok(())
+}
+
+pub fn Edit.fill_bytes(mut e: Edit, key: Key, offset: u64, len: u64, val: u8) -> Result<(), ShimError> {
+    let idx = e.ensure_changed(key)?
+    let total = e.changed[idx].1.len()
+    if offset > total || len > total - offset {
+        return .Err(ShimError.range("fill outside block"))
+    }
+    let i = 0u64
+    while i < len {
+        e.changed[idx].1[offset + i] = val
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn ded_write_uint_at(endian: ba_blend.Endian, mut buf: Vec<u8>, start: u64, end: u64, value: u64) -> Result<(), ShimError> {
+    let n = end - start
+    if n != 1u64 && n != 2u64 && n != 4u64 && n != 8u64 {
+        return .Err(ShimError.value("invalid integer width"))
+    }
+    let is_le = endian is .Little
+    let i = 0u64
+    while i < n {
+        let shift = if is_le { i * 8u64 } else { (n - 1u64 - i) * 8u64 }
+        buf[start + i] = ((value >> shift) & 0xffu64).to_u8()
+        i += 1u64
+    }
+    .Ok(())
+}
+
+pub fn Edit.bytes_mut(mut e: Edit, key: Key) -> Result<[u8], ShimError> from { e } {
+    let idx = e.ensure_changed(key)?
+    return .Ok(e.changed[idx].1.view_of_mut())
+}
+
+priv fn Edit.ded_range(e: Edit, key: Key, path: str) -> Result<(u64, u64), ShimError> {
+    let dna = e.owned.dna
+    let block = e.ded_block(key)?
+    let mut_sdna = block.sdna
+    let start = 0u64
+    let parts = std.text.split(path, ".")
+    let pi = 0u64
+    while pi < parts.len() {
+        let name = parts[pi]
+        let field = match dna.field(mut_sdna, name) {
+            .Some(f) => f,
+            .None => return .Err(ShimError.missing("unknown SDNA field ${path}")),
+        }
+        start += field.offset
+        if pi + 1u64 == parts.len() {
+            return .Ok((start, start + field.size))
+        }
+        if field.pointer {
+            return .Err(ShimError.value("cannot descend into a pointer"))
+        }
+        mut_sdna = e.ded_schema(dna.type_name(field.ty))?
+        pi += 1u64
+    }
+    return .Err(ShimError.missing("empty SDNA path"))
+}
+
+pub fn Edit.field_range(e: Edit, key: Key, path: str) -> Result<(u64, u64), ShimError> {
+    e.ded_range(key, path)
+}
+
+pub fn Edit.field(mut e: Edit, key: Key, path: str) -> Result<[u8], ShimError> from { e } {
+    let range = e.ded_range(key, path)?
+    let dst = e.bytes_mut(key)?
+    if range.0 > range.1 || range.1 > dst.len() {
+        return .Err(ShimError.range("field outside block"))
+    }
+    return .Ok(dst[range.0..range.1])
+}
+
+pub fn Edit.ptr(mut e: Edit, key: Key, path: str, addr: u64) -> Result<(), ShimError> {
+    let endian = e.owned.header.endian
+    let width = e.owned.header.pointer_size
+    let range = e.ded_range(key, path)?
+    let idx = e.ensure_changed(key)?
+    if range.0 > range.1 || range.1 > e.changed[idx].1.len() || range.1 - range.0 != width {
+        return .Err(ShimError.value("invalid pointer field"))
+    }
+    return ded_write_uint_at(endian, mut e.changed[idx].1, range.0, range.1, addr)
+}
+
+pub fn Edit.int(mut e: Edit, key: Key, path: str, value: i64) -> Result<(), ShimError> {
+    let endian = e.owned.header.endian
+    let range = e.ded_range(key, path)?
+    let idx = e.ensure_changed(key)?
+    if range.0 > range.1 || range.1 > e.changed[idx].1.len() {
+        return .Err(ShimError.range("integer outside ${path}"))
+    }
+    let bits = (range.1 - range.0) * 8u64
+    let bad_width = !(bits == 8u64 || bits == 16u64 || bits == 32u64 || bits == 64u64)
+    let out_of_range = false
+    if !bad_width && bits < 64u64 {
+        let min = -(1i64 << (bits - 1u64).to_i64())
+        let max = 1i64 << bits.to_i64()
+        if value < min || value >= max {
+            out_of_range = true
+        }
+    }
+    if bad_width || out_of_range {
+        return .Err(ShimError.range("integer outside ${path}"))
+    }
+    let mask = std.u64.MAX >> (64u64 - bits)
+    return ded_write_uint_at(endian, mut e.changed[idx].1, range.0, range.1, value.to_u64() & mask)
+}
+
+pub fn Edit.floats(mut e: Edit, key: Key, path: str, values: [f32]) -> Result<(), ShimError> {
+    let endian = e.owned.header.endian
+    let range = e.ded_range(key, path)?
+    let idx = e.ensure_changed(key)?
+    if range.0 > range.1 || range.1 > e.changed[idx].1.len() || range.1 - range.0 != values.len() * 4u64 {
+        return .Err(ShimError.value("invalid ${path} vector"))
+    }
+    let vi = 0u64
+    while vi < values.len() {
+        if !std.f32.is_finite(values[vi]) {
+            return .Err(ShimError.value("invalid ${path} vector"))
+        }
+        vi += 1u64
+    }
+    let di = 0u64
+    while di < values.len() {
+        let at = range.0 + di * 4u64
+        let bits = std.f32.to_bits(values[di]).to_u64()
+        ded_write_uint_at(endian, mut e.changed[idx].1, at, at + 4u64, bits)?
+        di += 1u64
+    }
+    return .Ok(())
+}
+
+pub fn Edit.string(mut e: Edit, key: Key, path: str, value: str) -> Result<(), ShimError> {
+    let range = e.ded_range(key, path)?
+    let idx = e.ensure_changed(key)?
+    if range.0 > range.1 || range.1 > e.changed[idx].1.len() {
+        return .Err(ShimError.value("invalid string for ${path}"))
+    }
+    let field_len = range.1 - range.0
+    if value.len() >= field_len || ba_core.str_has_nul(value) {
+        return .Err(ShimError.value("invalid string for ${path}"))
+    }
+    let zi = range.0
+    while zi < range.1 {
+        e.changed[idx].1[zi] = 0u8
+        zi += 1u64
+    }
+    let i = 0u64
+    while i < value.len() {
+        e.changed[idx].1[range.0 + i] = value.byte(i)
+        i += 1u64
+    }
+    return .Ok(())
+}
+
+priv fn ded_read_ptr(width: u64, endian: ba_blend.Endian, s: [u8]) -> Result<u64, ShimError> {
+    if width == 4u64 && s.len() >= 4u64 {
+        let raw = [s[0u64], s[1u64], s[2u64], s[3u64]]
+        return .Ok(endian.u32(raw).to_u64())
+    }
+    if width == 8u64 && s.len() >= 8u64 {
+        let raw = [s[0u64], s[1u64], s[2u64], s[3u64], s[4u64], s[5u64], s[6u64], s[7u64]]
+        return .Ok(endian.u64(raw))
+    }
+    return .Err(ShimError.value("invalid ListBase"))
+}
+
+// Derived records embed Link (or a base containing it) at offset 0.
+priv fn Edit.ded_links(e: Edit, key: Key, path: Option<str>) -> Result<(u64, u64), ShimError> {
+    let src = e.bytes(key)?
+    let width = e.owned.header.pointer_size
+    let range = match path {
+        .Some(p) => e.ded_range(key, p)?,
+        .None => (0u64, 2u64 * width),
+    }
+    let bad = range.0 > range.1 || range.1 > src.len() || range.1 - range.0 != 2u64 * width
+    if bad {
+        return .Err(ShimError.value("invalid ListBase"))
+    }
+    if width != 4u64 && width != 8u64 {
+        return .Err(ShimError.value("invalid ListBase"))
+    }
+    let data = src[range.0..range.1]
+    let endian = e.owned.header.endian
+    let first = ded_read_ptr(width, endian, data[0u64..width])?
+    let second = ded_read_ptr(width, endian, data[width..2u64 * width])?
+    return .Ok((first, second))
+}
+
+priv fn Edit.ded_set_links(
+    mut e: Edit,
+    key: Key,
+    path: Option<str>,
+    links: (u64, u64),
+) -> Result<(), ShimError> {
+    let endian = e.owned.header.endian
+    let width = e.owned.header.pointer_size
+    let range = match path {
+        .Some(p) => e.ded_range(key, p)?,
+        .None => (0u64, 2u64 * width),
+    }
+    if width != 4u64 && width != 8u64 {
+        return .Err(ShimError.value("invalid list link"))
+    }
+    let idx = e.ensure_changed(key)?
+    let bad = range.0 > range.1 || range.1 > e.changed[idx].1.len() || range.1 - range.0 != 2u64 * width
+    if bad {
+        return .Err(ShimError.value("invalid list link"))
+    }
+    ded_write_uint_at(endian, mut e.changed[idx].1, range.0, range.0 + width, links.0)?
+    ded_write_uint_at(endian, mut e.changed[idx].1, range.0 + width, range.0 + 2u64 * width, links.1)?
+    return .Ok(())
+}
+
+pub fn Edit.push(mut e: Edit, parent: Key, list: str, item: Key) -> Result<(), ShimError> {
+    let parent_links = e.ded_links(parent, .Some(list.clone()))?
+    let first = parent_links.0
+    let last = parent_links.1
+    let item_links = e.ded_links(item, .None)?
+    let empty_mismatch = (first == 0u64) != (last == 0u64)
+    if parent.owner != item.owner
+        || first == item.old
+        || last == item.old
+        || item_links.0 != 0u64
+        || item_links.1 != 0u64
+        || empty_mismatch
+    {
+        return .Err(ShimError.value("invalid list append"))
+    }
+    if last != 0u64 {
+        let tail = Key.data(parent.owner, last)
+        let tail_links = e.ded_links(tail, .None)?
+        let next = tail_links.0
+        let prev = tail_links.1
+        if next != 0u64 {
+            return .Err(ShimError.value("invalid list tail"))
+        }
+        e.ded_set_links(tail, .None, (item.old, prev))?
+    }
+    e.ded_set_links(item, .None, (0u64, last))?
+    let new_first = if first == 0u64 { item.old } else { first }
+    e.ded_set_links(parent, .Some(list.clone()), (new_first, item.old))?;
+    return .Ok(())
+}
+
+pub fn Edit.unlink(mut e: Edit, parent: Key, list: str, item: Key) -> Result<(), ShimError> {
+    let parent_links = e.ded_links(parent, .Some(list.clone()))?
+    let first_init = parent_links.0
+    let last_init = parent_links.1
+    let item_links = e.ded_links(item, .None)?
+    let next = item_links.0
+    let prev = item_links.1
+    let first_mismatch = (first_init == item.old) != (prev == 0u64)
+    let last_mismatch = (last_init == item.old) != (next == 0u64)
+    if parent.owner != item.owner || first_mismatch || last_mismatch {
+        return .Err(ShimError.value("not a member of this list"))
+    }
+    let final_first = if prev == 0u64 {
+        next
+    } else {
+        let before = Key.data(parent.owner, prev)
+        let before_links = e.ded_links(before, .None)?
+        let old = before_links.0
+        let p = before_links.1
+        if old != item.old {
+            return .Err(ShimError.value("broken list link"))
+        }
+        e.ded_set_links(before, .None, (next, p))?
+        first_init
+    }
+    let final_last = if next == 0u64 {
+        prev
+    } else {
+        let after = Key.data(parent.owner, next)
+        let after_links = e.ded_links(after, .None)?
+        let n = after_links.0
+        let old = after_links.1
+        if old != item.old {
+            return .Err(ShimError.value("broken list link"))
+        }
+        e.ded_set_links(after, .None, (n, prev))?
+        last_init
+    }
+    e.ded_set_links(item, .None, (0u64, 0u64))?
+    e.ded_set_links(parent, .Some(list.clone()), (final_first, final_last))?;
+    return .Ok(())
+}
+
+/// Mark this edit as touching `Object` records solely to update material
+/// slot tables (`mat`, `matbits`, `totcol`, `actcol`), which can safely
+/// defer scene evaluation when no live observer is attached.
+pub fn Edit.allow_lazy_object_slots(mut e: Edit) {
+    e.lazy_object_slots = true
+}
+
+pub fn Edit.note_object_created(mut e: Edit, old: u64) {
+    e.ops.push(CacheOp.ObjectCreated { old: old })
+}
+
+pub fn Edit.note_object_deleted(mut e: Edit, old: u64) {
+    e.ops.push(CacheOp.ObjectDeleted { old: old })
+}
+
+pub fn Edit.note_collection_link_added(mut e: Edit, collection: Key, link: u64, object: u64) {
+    e.ops.push(CacheOp.CollectionLinkAdded { collection: collection, link: link, object: object })
+}
+
+pub fn Edit.note_collection_link_removed(mut e: Edit, collection: Key, link: u64, object: u64) {
+    e.ops.push(CacheOp.CollectionLinkRemoved { collection: collection, link: link, object: object })
+}
+
+pub fn Edit.note_collection_child_added(mut e: Edit, collection: Key, link: u64, child: u64) {
+    e.ops.push(CacheOp.CollectionChildAdded { collection: collection, link: link, child: child })
+}
+
+pub fn Edit.note_collection_child_removed(mut e: Edit, collection: Key, link: u64, child: u64) {
+    e.ops.push(CacheOp.CollectionChildRemoved { collection: collection, link: link, child: child })
+}
+
+pub fn Edit.note_view_base_added(mut e: Edit, view_layer: Key, base: u64, object: u64) {
+    e.ops.push(CacheOp.ViewBaseAdded { view_layer: view_layer, base: base, object: object })
+}
+
+pub fn Edit.note_view_base_removed(mut e: Edit, view_layer: Key, base: u64, object: u64) {
+    e.ops.push(CacheOp.ViewBaseRemoved { view_layer: view_layer, base: base, object: object })
+}
+
+pub fn Edit.note_collection_deleted(mut e: Edit, key: Key) {
+    e.ops.push(CacheOp.CollectionDeleted { key: key })
+}
+
+pub fn Edit.collection_data(e: Edit, key: Key) -> Result<ba_core.dom.CollectionData, ShimError> {
+    let value = Key.value(key, e.file())?
+    let cache_opt: Option<ba_core.dom.DomCache> = .Some(e.cache.clone())
+    return .Ok(ba_core.dom.collection_data(cache_opt, key, value))
+}
+
+pub fn Edit.view_data(e: Edit, key: Key) -> Result<ba_core.dom.ViewData, ShimError> {
+    let value = Key.value(key, e.file())?
+    let cache_opt: Option<ba_core.dom.DomCache> = .Some(e.cache.clone())
+    return .Ok(ba_core.dom.view_data(cache_opt, key, value))
+}
+
+pub fn Edit.object_collections(e: Edit, old: u64) -> Option<Vec<u64>> {
+    return e.cache.object_collections(old)
+}
+
+pub fn Edit.finish(move e: Edit) -> Result<Vec<u8>, ShimError> {
+    let original = e.owned.bytes.clone()
+    let base_res = ba_blend.Blend.to_raw_bytes(e.file())
+    let finish = e.finish_meta()?
+    if finish.delta.is_empty() {
+        return .Ok(original)
+    }
+    let base = match base_res {
+        .Ok(v) => v,
+        .Err(err) => return .Err(ShimError.from_blend(err)),
+    }
+    let owned = match ba_blend.BlendOwned.parse(base.view_of()) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(ShimError.from_blend(err)),
+    }
+    match ba_blend.BlendOwned.apply_delta(mut owned, move finish.delta) {
+        .Ok(_) => {}
+        .Err(err) => return .Err(ShimError.from_blend(err)),
+    }
+    let view = owned.as_view()
+    return match ba_blend.Blend.to_raw_bytes(view) {
+        .Ok(v) => .Ok(v),
+        .Err(err) => .Err(ShimError.from_blend(err)),
+    }
+}
+
+pub fn Edit.finish_meta(mut e: Edit) -> Result<FinishedEdit, ShimError> {
+    let delta = ba_blend.BlockDelta.empty()
+    let added = Vec.with_capacity<Key>(e.added.len())
+    let deleted = Vec.with_capacity<Key>(e.deleted.len())
+    let changed_keys = Vec.with_capacity<Key>(e.changed.len())
+
+    let ai = 0u64
+    while ai < e.added.len() {
+        let key = e.added[ai]
+        ai += 1u64
+        if e.deleted.contains(key) || e.deleted.contains(Key.id(key.owner)) {
+            continue
+        }
+        let meta = match e.added_blocks.lookup(key) {
+            .Some(m) => m,
+            .None => return .Err(ShimError.removed("missing staged block metadata")),
+        }
+        let idx_opt = e.ded_changed_index(key)
+        let .Some(idx) = idx_opt else {
+            return .Err(ShimError.removed("missing staged block payload"))
+        }
+        let .Some(payload) = e.changed.try_remove(idx) else {
+            return .Err(ShimError.removed("missing staged block payload"))
+        }
+        let payload_bytes = payload.1
+        let owner_opt: Option<u64> = if key.data { .Some(key.owner) } else { .None }
+        delta.added.push(ba_blend.AddedBlockSpec {
+            owner: owner_opt,
+            code: meta.code,
+            old: meta.old,
+            sdna: meta.sdna,
+            count: meta.count,
+            payload: move payload_bytes,
+        })
+        added.push(key)
+    }
+
+    let deleted_items = e.deleted.items()
+    let di = 0u64
+    while di < deleted_items.len() {
+        let key = deleted_items[di]
+        di += 1u64
+        if e.added_blocks.contains(key) {
+            continue
+        }
+        if key.data {
+            if e.deleted.contains(Key.id(key.owner)) {
+                continue
+            }
+            delta.deleted_data.push((key.owner, key.old))
+        } else {
+            delta.deleted_ids.push(key.old)
+        }
+        deleted.push(key)
+    }
+
+    let remaining = std.mem.replace(mut e.changed, Vec.new<(Key, Vec<u8>)>())
+    for entry in remaining {
+        let key = entry.0
+        let data = entry.1.clone()
+        if e.deleted.contains(key) || e.deleted.contains(Key.id(key.owner)) {
+            continue
+        }
+        let existing = e.ded_existing_payload(key)?
+        if existing.len() != data.len() {
+            return .Err(ShimError.range("edited block length mismatch"))
+        }
+        if std.slice.eq(existing, data.view_of()) {
+            continue
+        }
+        if key.data {
+            delta.changed_data.push((key.owner, key.old, move data))
+        } else {
+            delta.changed_ids.push((key.old, move data))
+        }
+        changed_keys.push(key)
+    }
+
+    let lazy_safe = e.ded_compute_lazy_safe(added.view_of(), deleted.view_of(), changed_keys.view_of())
+    let ops = std.mem.replace(mut e.ops, Vec.new<CacheOp>())
+    return .Ok(FinishedEdit {
+        delta: move delta,
+        added: move added,
+        deleted: move deleted,
+        changed_keys: move changed_keys,
+        ops: move ops,
+        next_addr: e.next_addr,
+        lazy_safe: lazy_safe,
+    })
+}
+
+priv fn ded_is_shader_or_media(ty: str) -> bool {
+    if ty == "Material"
+        || ty == "bNodeTree"
+        || ty == "bNode"
+        || ty == "bNodeSocket"
+        || ty == "bNodeLink"
+        || ty == "ColorBand"
+        || ty == "CurveMapping"
+        || ty == "CurveMapPoint"
+        || ty == "Image"
+        || ty == "ImageTile"
+        || ty == "PackedFile"
+        || ty == "ImagePackedFile"
+        || ty == "IDProperty"
+        || ty == "IDPropertyData"
+        || ty == "IDPropertyUIData"
+    {
+        return true
+    }
+    return ty.starts_with("bNodeSocketValue") || ty.starts_with("Node")
+}
+
+priv fn ded_allowed_common(ty: str) -> bool {
+    if ty == "Mesh"
+        || ty == "Attribute"
+        || ty == "AttributeArray"
+        || ty == "Collection"
+        || ty == "CollectionObject"
+        || ty == "Base"
+        || ty == "ViewLayer"
+    {
+        return true
+    }
+    return ded_is_shader_or_media(ty)
+}
+
+priv fn ded_owner_type_ok(ty: str, lazy_obj: bool) -> bool {
+    if ty == "Mesh" || ty == "Material" || ty == "bNodeTree" || ty == "Image" {
+        return true
+    }
+    return lazy_obj && ty == "Object"
+}
+
+priv fn ded_owner_allows_raw(e: Edit, owner: u64, lazy_obj: bool) -> bool {
+    let added_opt = e.added_blocks.lookup(Key.id(owner))
+    if added_opt is .Some(b) {
+        match e.owned.dna.structure(b.sdna) {
+            .Some(s) => {
+                if ded_owner_type_ok(s.name, lazy_obj) {
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    let file_opt = e.file().id_block_meta(owner)
+    if file_opt is .Some(b2) {
+        match e.owned.dna.structure(b2.sdna) {
+            .Some(s2) => return ded_owner_type_ok(s2.name, lazy_obj),
+            .None => {}
+        }
+    }
+    return false
+}
+
+priv fn ded_check_key(e: Edit, key: Key, lazy_obj: bool) -> bool {
+    let added_opt = e.added_blocks.lookup(key)
+    if added_opt is .Some(block) {
+        if key.data && block.sdna == 0u64 && ded_owner_allows_raw(e, key.owner, lazy_obj) {
+            return true
+        }
+        match e.owned.dna.structure(block.sdna) {
+            .Some(s) => return s.name == "Object" || ded_allowed_common(s.name),
+            .None => return false,
+        }
+    }
+    match Key.value(key, e.file()) {
+        .Ok(value) => {
+            let ty = value.ty
+            return ded_allowed_common(ty) || (lazy_obj && ty == "Object")
+        }
+        .Err(_) => {
+            if key.data && ded_owner_allows_raw(e, key.owner, lazy_obj) {
+                match e.file().local_block_meta(key.owner, key.old) {
+                    .Some(b) => return b.sdna == 0u64,
+                    .None => return false,
+                }
+            }
+            return false
+        }
+    }
+}
+
+priv fn Edit.ded_compute_lazy_safe(
+    e: Edit,
+    added: [Key],
+    deleted: [Key],
+    changed_keys: [Key],
+) -> bool {
+    let lazy_obj = e.lazy_object_slots
+    let safe = true
+    for key in added {
+        if safe && !ded_check_key(e, key, lazy_obj) {
+            safe = false
+        }
+    }
+    for key in deleted {
+        if safe && !ded_check_key(e, key, lazy_obj) {
+            safe = false
+        }
+    }
+    for key in changed_keys {
+        if safe && !ded_check_key(e, key, lazy_obj) {
+            safe = false
+        }
+    }
+    return safe
+}
+
+priv fn ded_write_uint(endian: ba_blend.Endian, mut dst: [u8], value: u64) -> Result<(), ShimError> {
+    let width = dst.len()
+    if width > 8u64 {
+        return .Err(ShimError.range("value does not fit field"))
+    }
+    if width < 8u64 {
+        let limit = 1u64 << (8u64 * width)
+        if value >= limit {
+            return .Err(ShimError.range("value does not fit field"))
+        }
+    }
+    let i = 0u64
+    while i < width {
+        let shift = 8u64 * i
+        let byte = ((value >> shift) & 255u64).to_u8()
+        if endian == ba_blend.Endian.Little {
+            dst[i] = byte
+        } else {
+            dst[width - 1u64 - i] = byte
+        }
+        i += 1u64
+    }
+    return .Ok(())
+}

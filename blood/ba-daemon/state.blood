@@ -897,7 +897,7 @@ pub fn ctx_get_running(ctx: DaemonCtx) -> Option<(str, str, u64)> needs { Os } {
 
 /// Mark a disconnected client's `atomic32` cancel handle and cancel any active
 /// render if that exact request is currently executing on the actor.
-pub fn ctx_client_gone(ctx: DaemonCtx, cancel_h: u64) needs { Os, ba_bridge.Bridge } {
+pub fn ctx_client_gone(ctx: DaemonCtx, cancel_h: u64) needs { Os, ba_host.HostOs } {
     if cancel_h == 0u64 {
         return
     }
@@ -905,7 +905,7 @@ pub fn ctx_client_gone(ctx: DaemonCtx, cancel_h: u64) needs { Os, ba_bridge.Brid
     Os.mutex_lock(ctx.running_mtx)
     let is_running = Os.atomic_load(ctx.running_cancel_atomic) == cancel_h
     if is_running {
-        ba_bridge.Bridge.eng_cancel_render(0u32)
+        ba_host.cancel_render(false)
     }
     Os.mutex_unlock(ctx.running_mtx)
 }

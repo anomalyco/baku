@@ -120,7 +120,7 @@ pub fn definitions() -> Vec<std.json.Value> {
     r_input.push("properties", r_props.finish())
     r_input.push("type", .Str { value: "object" })
     let r_def = std.json.object()
-    r_def.push("description", .Str { value: "Run a Blood 0.0.28 program (code or path), return inline QA JSON + optional attached PNG." })
+    r_def.push("description", .Str { value: "Run a Blood 0.0.30 program (code or path), return inline QA JSON + optional attached PNG." })
     r_def.push("inputSchema", r_input.finish())
     r_def.push("name", .Str { value: TOOL_RUN.clone() })
     tools.push(r_def.finish())

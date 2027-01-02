@@ -1,0 +1,889 @@
+namespace ba_cloth_gpu.garment
+
+// Fabrics in SI units.
+//
+// Sources: bending, shear and extension from published KES-F and FAST tables
+// (1 gf·cm²/cm of bending is 98 µN·m, 1 gf/(cm·°) of shear is 56 N/m). Tension
+// is the slope up to 100 gf/cm (98 N/m), what garments see when worn, not the
+// steeper one near rupture. Bias bending follows Cooper: it lies between a
+// quarter of warp plus weft, for threads that turn freely, and their mean.
+
+pub fn material_names() -> [str; 37] {
+    [
+        "silk_charmeuse",
+        "chiffon",
+        "cotton_poplin",
+        "knit_jersey",
+        "heavy_fleece",
+        "linen",
+        "wool_suiting",
+        "heavy_denim",
+        "leather",
+        "satin",
+        "crepe",
+        "rib",
+        "twill",
+        "gabardine",
+        "corduroy",
+        "tweed",
+        "flannel",
+        "canvas",
+        "wool_coating",
+        "knit",
+        "lambswool",
+        "velvet",
+        "suede",
+        "nylon",
+        "tulle",
+        "washed_denim",
+        "raw_denim",
+        "worn_denim",
+        "hide",
+        "silk",
+        "poplin",
+        "jersey",
+        "fleece",
+        "wool",
+        "suiting",
+        "coating",
+        "denim",
+    ]
+}
+
+pub fn Material.names() -> [str; 37] {
+    material_names()
+}
+
+pub fn Material.named(name: str) -> Option<Material> {
+    if name == "silk_charmeuse" {
+        return .Some(Material.silk_charmeuse())
+    }
+    if name == "chiffon" {
+        return .Some(Material.chiffon())
+    }
+    if name == "cotton_poplin" {
+        return .Some(Material.cotton_poplin())
+    }
+    if name == "knit_jersey" {
+        return .Some(Material.knit_jersey())
+    }
+    if name == "heavy_fleece" {
+        return .Some(Material.heavy_fleece())
+    }
+    if name == "linen" {
+        return .Some(Material.linen())
+    }
+    if name == "wool_suiting" {
+        return .Some(Material.wool_suiting())
+    }
+    if name == "heavy_denim" {
+        return .Some(Material.heavy_denim())
+    }
+    if name == "leather" {
+        return .Some(Material.leather())
+    }
+    if name == "satin" {
+        return .Some(Material.satin())
+    }
+    if name == "crepe" {
+        return .Some(Material.crepe())
+    }
+    if name == "rib" {
+        return .Some(Material.rib())
+    }
+    if name == "twill" {
+        return .Some(Material.twill())
+    }
+    if name == "gabardine" {
+        return .Some(Material.gabardine())
+    }
+    if name == "corduroy" {
+        return .Some(Material.corduroy())
+    }
+    if name == "tweed" {
+        return .Some(Material.tweed())
+    }
+    if name == "flannel" {
+        return .Some(Material.flannel())
+    }
+    if name == "canvas" {
+        return .Some(Material.canvas())
+    }
+    if name == "wool_coating" {
+        return .Some(Material.wool_coating())
+    }
+    if name == "knit" {
+        return .Some(Material.knit())
+    }
+    if name == "lambswool" {
+        return .Some(Material.lambswool())
+    }
+    if name == "velvet" {
+        return .Some(Material.velvet())
+    }
+    if name == "suede" {
+        return .Some(Material.suede())
+    }
+    if name == "nylon" {
+        return .Some(Material.nylon())
+    }
+    if name == "tulle" {
+        return .Some(Material.tulle())
+    }
+    if name == "washed_denim" {
+        return .Some(Material.washed_denim())
+    }
+    if name == "raw_denim" {
+        return .Some(Material.raw_denim())
+    }
+    if name == "worn_denim" {
+        return .Some(Material.worn_denim())
+    }
+    if name == "hide" {
+        return .Some(Material.hide())
+    }
+    if name == "silk" {
+        let m = Material.silk_charmeuse()
+        m.name = name.clone()
+        return .Some(m)
+    }
+    if name == "poplin" {
+        let m = Material.cotton_poplin()
+        m.name = name.clone()
+        return .Some(m)
+    }
+    if name == "jersey" {
+        let m = Material.knit_jersey()
+        m.name = name.clone()
+        return .Some(m)
+    }
+    if name == "fleece" {
+        let m = Material.heavy_fleece()
+        m.name = name.clone()
+        return .Some(m)
+    }
+    if name == "wool" {
+        let m = Material.wool_suiting()
+        m.name = name.clone()
+        return .Some(m)
+    }
+    if name == "suiting" {
+        let m = Material.wool_suiting()
+        m.name = name.clone()
+        return .Some(m)
+    }
+    if name == "coating" {
+        let m = Material.wool_coating()
+        m.name = name.clone()
+        return .Some(m)
+    }
+    if name == "denim" {
+        let m = Material.heavy_denim()
+        m.name = name.clone()
+        return .Some(m)
+    }
+    .None
+}
+
+pub fn Material.named_checked(name: str) -> Material fails { ba_cloth_gpu.Error } {
+    match Material.named(name) {
+        .Some(m) => m,
+        .None => {
+            let all = material_names()
+            let list = ""
+            let i: u64 = 0u64
+            while i < all.len() {
+                if i > 0u64 {
+                    list.push(", ")
+                }
+                list.push(all[i].clone())
+                i += 1u64
+            }
+            fail ba_cloth_gpu.err("unknown fabric '${name}', use one of ${list}")
+        }
+    }
+}
+
+/// 19 momme satin: slick, heavy for its softness, runs like a liquid.
+pub fn Material.silk_charmeuse() -> Material {
+    Material {
+    name: "silk_charmeuse",
+    kg_m2: 0.082f32,
+    stretch: [6000.0f32, 5000.0f32],
+    // Long floats let the threads slide: the least shear of all wovens.
+    shear: 12.0f32,
+    poisson: 0.1f32,
+    max_stretch: [0.03f32, 0.03f32],
+    // 5-end satin of 69 g/m²: 0.046 and 0.014 gf·cm²/cm, softer once washed.
+    bend: [3.2e-6f32, 1.4e-6f32, 1.6e-6f32],
+    bend_hardening: 1.3e-7f32,
+    crease_angle: 3.2f32,
+    crease_rate: 0.4f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.00018f32,
+    friction: [0.26f32, 0.2f32],
+    body_friction: [0.22f32, 0.18f32],
+    drag: 1.1f32,
+    skin_drag: 0.04f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Open plain weave of hard twisted yarn: hardly any weight, yet springy.
+pub fn Material.chiffon() -> Material {
+    Material {
+    name: "chiffon",
+    kg_m2: 0.038f32,
+    stretch: [4000.0f32, 3000.0f32],
+    shear: 14.0f32,
+    poisson: 0.1f32,
+    max_stretch: [0.04f32, 0.05f32],
+    // Plain silk of 34 g/m²: 0.028 and 0.020 gf·cm²/cm, softer once washed.
+    bend: [2.1e-6f32, 1.6e-6f32, 1.7e-6f32],
+    bend_hardening: 6e-8f32,
+    crease_angle: 3.8f32,
+    crease_rate: 0.3f32,
+    // So light that damped threads would shake on a fine mesh.
+    damping: [0.0f32, 0.0004f32],
+    thickness: 0.00012f32,
+    friction: [0.38f32, 0.3f32],
+    body_friction: [0.28f32, 0.22f32],
+    // Air passes through.
+    drag: 0.8f32,
+    skin_drag: 0.06f32,
+    lift: 0.4f32,
+    }
+}
+
+/// Pressed shirting.
+pub fn Material.cotton_poplin() -> Material {
+    Material {
+    name: "cotton_poplin",
+    kg_m2: 0.118f32,
+    // 3 % and 3.4 % at 100 gf/cm.
+    stretch: [4000.0f32, 3000.0f32],
+    shear: 40.0f32,
+    poisson: 0.1f32,
+    max_stretch: [0.025f32, 0.03f32],
+    // Shirtings span 2.5 to 12.7 µN·m; this one still has its finish.
+    bend: [9.5e-6f32, 4.8e-6f32, 5.4e-6f32],
+    bend_hardening: 2.5e-7f32,
+    crease_angle: 2.9f32,
+    crease_rate: 1.0f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.00025f32,
+    friction: [0.7f32, 0.45f32],
+    body_friction: [0.42f32, 0.35f32],
+    drag: 1.1f32,
+    skin_drag: 0.05f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Cotton single jersey, wales along the warp.
+pub fn Material.knit_jersey() -> Material {
+    Material {
+    name: "knit_jersey",
+    kg_m2: 0.16f32,
+    // Loops open before threads stretch: 12 % along, 25 % across at 98 N/m.
+    stretch: [800.0f32, 390.0f32],
+    shear: 27.0f32,
+    poisson: 0.3f32,
+    max_stretch: [0.2f32, 0.35f32],
+    // 0.025 to 0.05 gf·cm²/cm along the wales, half of it across.
+    bend: [3e-6f32, 1.7e-6f32, 1.9e-6f32],
+    bend_hardening: 1.4e-6f32,
+    crease_angle: 4.0f32,
+    crease_rate: 0.3f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0006f32,
+    friction: [0.75f32, 0.6f32],
+    body_friction: [0.4f32, 0.32f32],
+    drag: 1.1f32,
+    skin_drag: 0.07f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Brushed sweatshirt fleece. No published bending values were found; these
+/// follow from weight and thickness between jersey and interlock knits.
+pub fn Material.heavy_fleece() -> Material {
+    Material {
+    name: "heavy_fleece",
+    kg_m2: 0.34f32,
+    stretch: [1600.0f32, 900.0f32],
+    shear: 60.0f32,
+    poisson: 0.25f32,
+    max_stretch: [0.12f32, 0.2f32],
+    bend: [2.2e-5f32, 1.7e-5f32, 1.8e-5f32],
+    bend_hardening: 6e-6f32,
+    crease_angle: 5.0f32,
+    crease_rate: 0.2f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0022f32,
+    friction: [0.85f32, 0.7f32],
+    body_friction: [0.45f32, 0.38f32],
+    drag: 1.2f32,
+    skin_drag: 0.1f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Finished dress linen: crisp, sheds little, creases where it is bent.
+pub fn Material.linen() -> Material {
+    Material {
+    name: "linen",
+    kg_m2: 0.165f32,
+    // Flax hardly gives: 1.5 % at 500 gf/cm.
+    stretch: [7000.0f32, 6000.0f32],
+    shear: 30.0f32,
+    poisson: 0.1f32,
+    max_stretch: [0.015f32, 0.02f32],
+    // 0.285 gf·cm²/cm finished, 0.49 raw, and a drape coefficient of 75 %.
+    bend: [4.2e-5f32, 3.1e-5f32, 2.9e-5f32],
+    bend_hardening: 6e-7f32,
+    crease_angle: 2.7f32,
+    crease_rate: 1.2f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0004f32,
+    friction: [0.8f32, 0.65f32],
+    body_friction: [0.36f32, 0.3f32],
+    drag: 1.1f32,
+    skin_drag: 0.05f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Worsted twill for jackets and trousers: soft weight that springs back.
+pub fn Material.wool_suiting() -> Material {
+    Material {
+    name: "wool_suiting",
+    kg_m2: 0.25f32,
+    stretch: [4000.0f32, 2800.0f32],
+    shear: 38.0f32,
+    poisson: 0.1f32,
+    max_stretch: [0.035f32, 0.05f32],
+    // 211 to 250 g/m²: 10.6 to 17 along the warp, 7.6 to 11 across.
+    bend: [1.4e-5f32, 9.5e-6f32, 9.5e-6f32],
+    bend_hardening: 1e-6f32,
+    crease_angle: 4.2f32,
+    crease_rate: 0.3f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0005f32,
+    friction: [0.85f32, 0.7f32],
+    body_friction: [0.45f32, 0.4f32],
+    drag: 1.1f32,
+    skin_drag: 0.07f32,
+    lift: 0.6f32,
+    }
+}
+
+/// 14 ounce 3/1 twill, one wash.
+pub fn Material.heavy_denim() -> Material {
+    Material {
+    name: "heavy_denim",
+    kg_m2: 0.475f32,
+    stretch: [9000.0f32, 6000.0f32],
+    // 3.5 gf/(cm·°).
+    shear: 190.0f32,
+    poisson: 0.1f32,
+    max_stretch: [0.015f32, 0.02f32],
+    // 0.273 gf·cm²/cm at 354 g/m², which grows with the cube of the weight.
+    bend: [1.5e-4f32, 7e-5f32, 8.2e-5f32],
+    bend_hardening: 4e-6f32,
+    crease_angle: 2.2f32,
+    crease_rate: 0.6f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.001f32,
+    friction: [0.75f32, 0.55f32],
+    body_friction: [0.4f32, 0.33f32],
+    drag: 1.1f32,
+    skin_drag: 0.05f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Cow nappa of 1.1 mm. No threads, so nearly alike in every direction.
+pub fn Material.leather() -> Material {
+    Material {
+    name: "leather",
+    kg_m2: 0.75f32,
+    stretch: [9000.0f32, 8000.0f32],
+    // An even sheet: stretch / (2 (1 + poisson)).
+    shear: 3200.0f32,
+    poisson: 0.35f32,
+    max_stretch: [0.05f32, 0.06f32],
+    // From bending lengths of 2.4 to 3.2 cm and drape coefficients above 80 %.
+    bend: [2.4e-4f32, 2.2e-4f32, 2.3e-4f32],
+    bend_hardening: 3e-6f32,
+    crease_angle: 3.5f32,
+    crease_rate: 0.4f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0011f32,
+    friction: [0.7f32, 0.6f32],
+    body_friction: [0.55f32, 0.48f32],
+    drag: 1.1f32,
+    skin_drag: 0.03f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Silk satin: heavier than charmeuse with a firm hand and a liquid sheen.
+pub fn Material.satin() -> Material {
+    Material {
+    name: "satin",
+    kg_m2: 0.125f32,
+    stretch: [5000.0f32, 4200.0f32],
+    shear: 16.0f32,
+    poisson: 0.12f32,
+    max_stretch: [0.03f32, 0.03f32],
+    bend: [5.5e-6f32, 3.2e-6f32, 3.5e-6f32],
+    bend_hardening: 2e-7f32,
+    crease_angle: 3.0f32,
+    crease_rate: 0.45f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.00022f32,
+    friction: [0.3f32, 0.24f32],
+    body_friction: [0.24f32, 0.2f32],
+    drag: 1.1f32,
+    skin_drag: 0.04f32,
+    lift: 0.55f32,
+    }
+}
+
+/// High-twist crepe: pebbled surface, springy and fairly forgiving.
+pub fn Material.crepe() -> Material {
+    Material {
+    name: "crepe",
+    kg_m2: 0.19f32,
+    stretch: [900.0f32, 650.0f32],
+    shear: 20.0f32,
+    poisson: 0.2f32,
+    max_stretch: [0.1f32, 0.14f32],
+    bend: [3.6e-6f32, 2.9e-6f32, 3.0e-6f32],
+    bend_hardening: 2e-7f32,
+    crease_angle: 3.4f32,
+    crease_rate: 0.5f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.00055f32,
+    friction: [0.6f32, 0.45f32],
+    body_friction: [0.36f32, 0.3f32],
+    drag: 1.1f32,
+    skin_drag: 0.06f32,
+    lift: 0.55f32,
+    }
+}
+
+/// Rib knit: strong wales, pulled in across, with little bending stiffness.
+pub fn Material.rib() -> Material {
+    Material {
+    name: "rib",
+    kg_m2: 0.21f32,
+    stretch: [300.0f32, 100.0f32],
+    shear: 20.0f32,
+    poisson: 0.3f32,
+    max_stretch: [0.25f32, 0.4f32],
+    bend: [4.5e-6f32, 2.8e-6f32, 3.0e-6f32],
+    bend_hardening: 6e-7f32,
+    crease_angle: 3.8f32,
+    crease_rate: 0.25f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.001f32,
+    friction: [0.8f32, 0.65f32],
+    body_friction: [0.45f32, 0.38f32],
+    drag: 1.15f32,
+    skin_drag: 0.08f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Worsted twill: crisp diagonal rib, good recovery.
+pub fn Material.twill() -> Material {
+    Material {
+    name: "twill",
+    kg_m2: 0.26f32,
+    stretch: [1500.0f32, 1200.0f32],
+    shear: 28.0f32,
+    poisson: 0.12f32,
+    max_stretch: [0.03f32, 0.04f32],
+    bend: [2.0e-5f32, 1.6e-5f32, 1.7e-5f32],
+    bend_hardening: 1.2e-6f32,
+    crease_angle: 3.2f32,
+    crease_rate: 0.6f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.00065f32,
+    friction: [0.8f32, 0.65f32],
+    body_friction: [0.42f32, 0.35f32],
+    drag: 1.1f32,
+    skin_drag: 0.06f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Worsted gabardine: steep twill, dense and slick along the wale.
+pub fn Material.gabardine() -> Material {
+    Material {
+    name: "gabardine",
+    kg_m2: 0.24f32,
+    stretch: [2600.0f32, 1800.0f32],
+    shear: 85.0f32,
+    poisson: 0.1f32,
+    max_stretch: [0.025f32, 0.035f32],
+    bend: [1.6e-5f32, 1.1e-5f32, 1.1e-5f32],
+    bend_hardening: 1e-6f32,
+    crease_angle: 3.0f32,
+    crease_rate: 0.5f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.00055f32,
+    friction: [0.7f32, 0.55f32],
+    body_friction: [0.4f32, 0.33f32],
+    drag: 1.1f32,
+    skin_drag: 0.05f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Cotton corduroy: cut-pile wales, thicker and stiffer along the warp.
+pub fn Material.corduroy() -> Material {
+    Material {
+    name: "corduroy",
+    kg_m2: 0.3f32,
+    stretch: [2200.0f32, 1500.0f32],
+    shear: 55.0f32,
+    poisson: 0.1f32,
+    max_stretch: [0.025f32, 0.035f32],
+    bend: [3.0e-5f32, 1.2e-5f32, 1.6e-5f32],
+    bend_hardening: 2e-6f32,
+    crease_angle: 2.5f32,
+    crease_rate: 0.8f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0015f32,
+    friction: [0.85f32, 0.7f32],
+    body_friction: [0.45f32, 0.38f32],
+    drag: 1.15f32,
+    skin_drag: 0.07f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Wool tweed: coarse, elastic and a little bulky.
+pub fn Material.tweed() -> Material {
+    Material {
+    name: "tweed",
+    kg_m2: 0.34f32,
+    stretch: [1800.0f32, 1500.0f32],
+    shear: 60.0f32,
+    poisson: 0.12f32,
+    max_stretch: [0.03f32, 0.04f32],
+    bend: [3.4e-5f32, 2.8e-5f32, 2.7e-5f32],
+    bend_hardening: 2.5e-6f32,
+    crease_angle: 3.6f32,
+    crease_rate: 0.4f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0012f32,
+    friction: [0.9f32, 0.75f32],
+    body_friction: [0.5f32, 0.42f32],
+    drag: 1.2f32,
+    skin_drag: 0.08f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Brushed wool flannel: soft, warm and matte.
+pub fn Material.flannel() -> Material {
+    Material {
+    name: "flannel",
+    kg_m2: 0.28f32,
+    stretch: [1200.0f32, 900.0f32],
+    shear: 30.0f32,
+    poisson: 0.12f32,
+    max_stretch: [0.04f32, 0.05f32],
+    bend: [2.2e-5f32, 1.8e-5f32, 1.6e-5f32],
+    bend_hardening: 1.5e-6f32,
+    crease_angle: 3.5f32,
+    crease_rate: 0.25f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0014f32,
+    friction: [0.9f32, 0.75f32],
+    body_friction: [0.48f32, 0.4f32],
+    drag: 1.2f32,
+    skin_drag: 0.08f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Cotton canvas duck: tight, heavy weave that stands on its own.
+pub fn Material.canvas() -> Material {
+    Material {
+    name: "canvas",
+    kg_m2: 0.46f32,
+    stretch: [6000.0f32, 4500.0f32],
+    shear: 130.0f32,
+    poisson: 0.12f32,
+    max_stretch: [0.015f32, 0.02f32],
+    bend: [1.3e-4f32, 9e-5f32, 9e-5f32],
+    bend_hardening: 3e-6f32,
+    crease_angle: 2.4f32,
+    crease_rate: 0.8f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0011f32,
+    friction: [0.85f32, 0.7f32],
+    body_friction: [0.45f32, 0.38f32],
+    drag: 1.15f32,
+    skin_drag: 0.05f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Heavy wool coating: thick, dense and slow to crease.
+pub fn Material.wool_coating() -> Material {
+    Material {
+    name: "wool_coating",
+    kg_m2: 0.46f32,
+    stretch: [1300.0f32, 1000.0f32],
+    shear: 30.0f32,
+    poisson: 0.1f32,
+    max_stretch: [0.04f32, 0.05f32],
+    bend: [4.0e-5f32, 3.2e-5f32, 3.1e-5f32],
+    bend_hardening: 2e-6f32,
+    crease_angle: 4.0f32,
+    crease_rate: 0.2f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0018f32,
+    friction: [0.9f32, 0.75f32],
+    body_friction: [0.5f32, 0.42f32],
+    drag: 1.2f32,
+    skin_drag: 0.09f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Chunky wool knit: stretchy, thick and softly draped.
+pub fn Material.knit() -> Material {
+    Material {
+    name: "knit",
+    kg_m2: 0.34f32,
+    stretch: [45.0f32, 28.0f32],
+    shear: 9.0f32,
+    poisson: 0.3f32,
+    max_stretch: [0.45f32, 0.6f32],
+    bend: [1.6e-5f32, 1.1e-5f32, 1.2e-5f32],
+    bend_hardening: 4e-6f32,
+    crease_angle: 4.2f32,
+    crease_rate: 0.15f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0028f32,
+    friction: [0.85f32, 0.7f32],
+    body_friction: [0.48f32, 0.4f32],
+    drag: 1.2f32,
+    skin_drag: 0.1f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Lambswool scarf: loosely woven, soft and a little felted.
+pub fn Material.lambswool() -> Material {
+    Material {
+    name: "lambswool",
+    kg_m2: 0.23f32,
+    stretch: [260.0f32, 200.0f32],
+    shear: 7.0f32,
+    poisson: 0.2f32,
+    max_stretch: [0.18f32, 0.25f32],
+    bend: [7.0e-6f32, 5.5e-6f32, 6.0e-6f32],
+    bend_hardening: 8e-7f32,
+    crease_angle: 3.8f32,
+    crease_rate: 0.15f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0035f32,
+    friction: [0.85f32, 0.7f32],
+    body_friction: [0.5f32, 0.42f32],
+    drag: 1.2f32,
+    skin_drag: 0.09f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Cotton velvet: dense cut pile with a deep, soft pile.
+pub fn Material.velvet() -> Material {
+    Material {
+    name: "velvet",
+    kg_m2: 0.28f32,
+    stretch: [500.0f32, 350.0f32],
+    shear: 12.0f32,
+    poisson: 0.2f32,
+    max_stretch: [0.06f32, 0.08f32],
+    bend: [7.0e-6f32, 5.0e-6f32, 5.2e-6f32],
+    bend_hardening: 4e-7f32,
+    crease_angle: 3.6f32,
+    crease_rate: 0.3f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0013f32,
+    friction: [0.65f32, 0.5f32],
+    body_friction: [0.4f32, 0.32f32],
+    drag: 1.15f32,
+    skin_drag: 0.07f32,
+    lift: 0.65f32,
+    }
+}
+
+/// Brushed suede: thick, matte and slightly stiff.
+pub fn Material.suede() -> Material {
+    Material {
+    name: "suede",
+    kg_m2: 0.55f32,
+    stretch: [1800.0f32, 1600.0f32],
+    shear: 120.0f32,
+    poisson: 0.3f32,
+    max_stretch: [0.05f32, 0.06f32],
+    bend: [9e-5f32, 8e-5f32, 8.2e-5f32],
+    bend_hardening: 2e-6f32,
+    crease_angle: 3.6f32,
+    crease_rate: 0.4f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0012f32,
+    friction: [0.8f32, 0.65f32],
+    body_friction: [0.55f32, 0.48f32],
+    drag: 1.15f32,
+    skin_drag: 0.05f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Ripstop nylon: light, slick and springy.
+pub fn Material.nylon() -> Material {
+    Material {
+    name: "nylon",
+    kg_m2: 0.075f32,
+    stretch: [1600.0f32, 1500.0f32],
+    shear: 60.0f32,
+    poisson: 0.15f32,
+    max_stretch: [0.12f32, 0.12f32],
+    bend: [1e-5f32, 8e-6f32, 8.5e-6f32],
+    bend_hardening: 3e-6f32,
+    crease_angle: 3.2f32,
+    crease_rate: 0.7f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.00015f32,
+    friction: [0.3f32, 0.24f32],
+    body_friction: [0.24f32, 0.2f32],
+    drag: 0.9f32,
+    skin_drag: 0.03f32,
+    lift: 0.45f32,
+    }
+}
+
+/// Stiff net tulle: almost weightless, crisp and open.
+pub fn Material.tulle() -> Material {
+    Material {
+    name: "tulle",
+    kg_m2: 0.022f32,
+    stretch: [300.0f32, 250.0f32],
+    shear: 30.0f32,
+    poisson: 0.2f32,
+    max_stretch: [0.12f32, 0.15f32],
+    bend: [8e-6f32, 6.4e-6f32, 6.6e-6f32],
+    bend_hardening: 2e-7f32,
+    crease_angle: 4.5f32,
+    crease_rate: 0.25f32,
+    damping: [0.0f32, 0.0004f32],
+    thickness: 0.0002f32,
+    friction: [0.5f32, 0.38f32],
+    body_friction: [0.3f32, 0.24f32],
+    drag: 0.85f32,
+    skin_drag: 0.05f32,
+    lift: 0.45f32,
+    }
+}
+
+/// Washed medium denim: softened twill with a broken-in hand.
+pub fn Material.washed_denim() -> Material {
+    Material {
+    name: "washed_denim",
+    kg_m2: 0.4f32,
+    stretch: [2200.0f32, 1600.0f32],
+    shear: 45.0f32,
+    poisson: 0.12f32,
+    max_stretch: [0.02f32, 0.025f32],
+    bend: [2e-5f32, 1.5e-5f32, 1.6e-5f32],
+    bend_hardening: 1.5e-6f32,
+    crease_angle: 2.6f32,
+    crease_rate: 0.7f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.00095f32,
+    friction: [0.72f32, 0.55f32],
+    body_friction: [0.4f32, 0.33f32],
+    drag: 1.1f32,
+    skin_drag: 0.05f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Raw denim: stiff, dense and sharply creased.
+pub fn Material.raw_denim() -> Material {
+    Material {
+    name: "raw_denim",
+    kg_m2: 0.45f32,
+    stretch: [3000.0f32, 2200.0f32],
+    shear: 70.0f32,
+    poisson: 0.12f32,
+    max_stretch: [0.015f32, 0.02f32],
+    bend: [3.4e-5f32, 2.4e-5f32, 2.6e-5f32],
+    bend_hardening: 3e-6f32,
+    crease_angle: 2.2f32,
+    crease_rate: 0.7f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0011f32,
+    friction: [0.8f32, 0.6f32],
+    body_friction: [0.42f32, 0.35f32],
+    drag: 1.15f32,
+    skin_drag: 0.05f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Worn-in denim: lighter, looser and softer again.
+pub fn Material.worn_denim() -> Material {
+    Material {
+    name: "worn_denim",
+    kg_m2: 0.37f32,
+    stretch: [1800.0f32, 1300.0f32],
+    shear: 38.0f32,
+    poisson: 0.12f32,
+    max_stretch: [0.025f32, 0.03f32],
+    bend: [1.5e-5f32, 1.1e-5f32, 1.2e-5f32],
+    bend_hardening: 1e-6f32,
+    crease_angle: 2.8f32,
+    crease_rate: 0.7f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.00085f32,
+    friction: [0.68f32, 0.52f32],
+    body_friction: [0.38f32, 0.32f32],
+    drag: 1.1f32,
+    skin_drag: 0.05f32,
+    lift: 0.6f32,
+    }
+}
+
+/// Thick rawhide: firm, waxy and heavier than garment leather.
+pub fn Material.hide() -> Material {
+    Material {
+    name: "hide",
+    kg_m2: 0.65f32,
+    stretch: [2500.0f32, 2200.0f32],
+    shear: 160.0f32,
+    poisson: 0.32f32,
+    max_stretch: [0.05f32, 0.06f32],
+    bend: [1.6e-4f32, 1.4e-4f32, 1.45e-4f32],
+    bend_hardening: 3e-6f32,
+    crease_angle: 3.4f32,
+    crease_rate: 0.4f32,
+    damping: [0.0001f32, 0.0004f32],
+    thickness: 0.0012f32,
+    friction: [0.7f32, 0.6f32],
+    body_friction: [0.55f32, 0.48f32],
+    drag: 1.1f32,
+    skin_drag: 0.03f32,
+    lift: 0.6f32,
+    }
+}

@@ -1,0 +1,1212 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Measurement runners for the toy scene, an optional external scene,
+// init probes, and optional Cycles checks.
+//
+// Every timing is a median of `repeat` runs unless the metric name says
+// otherwise. Previews are rendered twice and the warm (second) call is reported;
+// the first call's cost is attached as a note. Renders use the same preview
+// presets the agent-facing commands use: Workbench, EEVEE with `simplify_subdiv
+// = 0`, and full-fidelity EEVEE.
+
+pub const EEVEE: str = "BLENDER_EEVEE"
+pub const WORKBENCH: str = "BLENDER_WORKBENCH"
+pub const CYCLES: str = "CYCLES"
+
+priv const PREVIEW_W: i32 = 320i32
+priv const PREVIEW_H: i32 = 180i32
+priv const PREVIEW_SAMPLES: i32 = 4i32
+priv const TOY_ANIM_FRAMES: i32 = 16i32
+priv const SCENE_ANIM_FRAMES: i32 = 16i32
+
+// Control empty and property the external-scene section creates for its measurements.
+priv const BENCH_CONTROL: str = "BA_BenchControl"
+priv const BENCH_PROP: str = "amount"
+
+priv const MAX_FRAME_BYTES: u64 = 33554432u64
+
+// --- small helpers --------------------------------------------------------------------------
+
+priv fn ms_elapsed_ms(t0: u64) -> f64 needs { BenchOs } {
+    let dt = now_mono_ns() - t0
+    dt.to_f64() / 1_000_000.0
+}
+
+priv fn ms_elapsed_us(t0: u64) -> f64 needs { BenchOs } {
+    let dt = now_mono_ns() - t0
+    dt.to_f64() / 1000.0
+}
+
+priv fn ms_fmt1(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 1u64)
+}
+
+priv fn ms_fmt2(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 2u64)
+}
+
+priv fn ms_fmt3(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 3u64)
+}
+
+priv fn ms_fmt0(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 0u64)
+}
+
+priv fn ms_bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn ms_round_ms(ms: f64) -> f64 {
+    if std.f64.is_finite(ms) {
+        std.f64.round(ms * 1000.0) / 1000.0
+    } else {
+        0.0f64
+    }
+}
+
+priv fn ms_j_str_array(xs: [str]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for s in xs {
+        std.buf.push(mut items, j_str(s))
+    }
+    std.json.Value.List { items: items }
+}
+
+priv fn ms_j_f64_array(xs: [f64]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for x in xs {
+        std.buf.push(mut items, j_f64(x))
+    }
+    std.json.Value.List { items: items }
+}
+
+// --- JSON request/response helpers (serde-compatible wire shape) ---------------------------
+
+priv fn ms_request_json(id: str, cmd: str, params: std.json.Value, token: Option<str>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", j_str(id))
+    o.push("cmd", j_str(cmd))
+    o.push("params", params)
+    match token {
+        .Some(t) => o.push("token", j_str(t)),
+        .None => o.push("token", .Null),
+    }
+    o.push("protocol", j_u64(PROTOCOL_VERSION.to_u64()))
+    o.finish()
+}
+
+priv fn ms_response_ok(id: str, result: std.json.Value, ms: f64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", j_str(id))
+    o.push("ok", j_bool(true))
+    o.push("ms", j_f64(ms_round_ms(ms)))
+    o.push("result", result)
+    o.finish()
+}
+
+priv fn ms_ipc_request_json() -> std.json.Value {
+    let params = std.json.object()
+    params.push("include_bounds", j_bool(true))
+    params.push("limit", j_u64(20u64))
+    ms_request_json("bench", "scene.inspect", params.finish(), .None)
+}
+
+priv fn ms_small_response() -> std.json.Value {
+    let res = std.json.object()
+    res.push("objects", j_u64(30u64))
+    res.push("truncated", j_bool(false))
+    ms_response_ok("bench", res.finish(), 0.05f64)
+}
+
+priv fn ms_large_response() -> std.json.Value {
+    let objects = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < 122u64 {
+        let obj = std.json.object()
+        obj.push("bounds", ms_j_f64_array([-1.0f64, -1.0f64, -1.0f64, 1.0f64, 1.0f64, 1.0f64]))
+        let cp = std.json.object()
+        cp.push("amount", j_f64(0.5f64))
+        obj.push("custom_props", cp.finish())
+        obj.push("loc", ms_j_f64_array([i.to_f64() * 0.01f64, 0.0f64, 0.5f64]))
+        obj.push("materials", ms_j_str_array(["Base", "Detail"]))
+        obj.push("modifiers", ms_j_str_array(["SUBSURF", "DISPLACE"]))
+        obj.push("name", j_str("Obj_${fmt_u64_pad(i, 3u64)}"))
+        obj.push("parent", .Null)
+        obj.push("rot", ms_j_f64_array([0.0f64, 0.0f64, 0.0f64]))
+        obj.push("scale", ms_j_f64_array([1.0f64, 1.0f64, 1.0f64]))
+        obj.push("type", j_str("MESH"))
+        std.buf.push(mut objects, obj.finish())
+        i = i + 1u64
+    }
+    let res = std.json.object()
+    res.push("materials", j_u64(58u64))
+    res.push("objects", std.json.Value.List { items: objects })
+    res.push("world", j_str("World"))
+    ms_response_ok("bench", res.finish(), 0.25f64)
+}
+
+// --- framed IPC -----------------------------------------------------------------------------
+
+pub fn write_ipc_frame(fd: i64, msg: std.json.Value) -> () needs { BenchOs } fails { BenchError } {
+    let payload_s = j_encode(msg)
+    let payload = std.bytes.of_str(payload_s)
+    if payload.len() == 0u64 {
+        fail berr("refusing to write an empty frame")
+    }
+    if payload.len() > MAX_FRAME_BYTES {
+        fail berr("frame is ${payload.len()} bytes, exceeding the ${MAX_FRAME_BYTES} byte limit")
+    }
+    let hdr = Vec.filled(4u64, 0u8)
+    let n = payload.len().to_u32()
+    hdr[0u64] = ((n >> 24u32) & 255u32).to_u8()
+    hdr[1u64] = ((n >> 16u32) & 255u32).to_u8()
+    hdr[2u64] = ((n >> 8u32) & 255u32).to_u8()
+    hdr[3u64] = (n & 255u32).to_u8()
+    os_fd_write_all(fd, hdr.view_of())?
+    os_fd_write_all(fd, payload.view_of())?
+}
+
+pub fn read_ipc_frame(fd: i64) -> Option<std.json.Value> needs { BenchOs } fails { BenchError } {
+    let len_buf = Vec.filled(4u64, 0u8)
+    let got: u64 = 0u64
+    while got < 4u64 {
+        let rc = BenchOs.fd_read(fd, mut len_buf[got..4u64])
+        if rc < 0i64 {
+            let err = os_last_err("read socket")
+            if !(err.io_kind is .Interrupted) {
+                fail err
+            }
+        } else if rc == 0i64 {
+            if got == 0u64 {
+                return .None
+            }
+            fail BenchError {
+                message: "truncated frame length prefix: got ${got} of 4 bytes",
+                io_kind: .UnexpectedEof,
+            }
+        } else {
+            got = got + rc.to_u64()
+        }
+    }
+    let declared = (((len_buf[0u64].to_u32() << 24u32) | (len_buf[1u64].to_u32() << 16u32) | (len_buf[2u64].to_u32() << 8u32) | len_buf[3u64].to_u32())).to_u64()
+    if declared == 0u64 {
+        fail berr("invalid frame length 0")
+    }
+    if declared > MAX_FRAME_BYTES {
+        fail berr("invalid frame length ${declared}: exceeds the ${MAX_FRAME_BYTES} byte limit")
+    }
+    let payload = Vec.filled(declared, 0u8)
+    let off: u64 = 0u64
+    while off < declared {
+        let rc = BenchOs.fd_read(fd, mut payload[off..declared])
+        if rc < 0i64 {
+            let err = os_last_err("read socket")
+            if !(err.io_kind is .Interrupted) {
+                fail err
+            }
+        } else if rc == 0i64 {
+            fail BenchError {
+                message: "truncated JSON payload: expected ${declared} bytes",
+                io_kind: .UnexpectedEof,
+            }
+        } else {
+            off = off + rc.to_u64()
+        }
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(payload.view_of())
+    match parsed {
+        .Ok(msg) => .Some(msg),
+        .Err(e) => fail berr("invalid JSON frame: ${std.json.Bad.format(e)}"),
+    }
+}
+
+// --- init probe -----------------------------------------------------------------------------
+
+priv fn ms_sort_gpu_value(v: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    let backend: str = j_str_at(v, "backend") ?? ""
+    o.push("backend", j_str(backend))
+    let dev: std.json.Value = match j_get(v, "device") {
+        .Some(d) => d,
+        .None => .Null,
+    }
+    o.push("device", dev)
+    let enabled: bool = j_bool_at(v, "enabled") ?? false
+    o.push("enabled", j_bool(enabled))
+    o.finish()
+}
+
+/// Init a fresh process (only used by the `--init-probe` child mode) and report
+/// how long `BenchEngine.init_default` took.
+pub fn probe_init(gpu: bool) -> std.json.Value needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+    let (init_ms, version, gpu_info) = BenchEngine.probe_init_only(gpu)?
+    let o = std.json.object()
+    o.push("blender_version", j_str(version))
+    o.push("gpu", ms_sort_gpu_value(gpu_info))
+    o.push("init_gpu", j_bool(gpu))
+    o.push("init_ms", j_f64(round3(init_ms)))
+    o.finish()
+}
+
+// --- result parsing helpers -----------------------------------------------------------------
+
+priv fn ms_result_render_ms(result: std.json.Value) -> f64 {
+    match j_get(result, "render_ms") {
+        .Some(v) => match v.as_f64() {
+            .Some(x) => x,
+            .None => 0.0f64,
+        },
+        .None => match j_get(result, "elapsed_ms") {
+            .Some(v) => match v.as_f64() {
+                .Some(x) => x,
+                .None => 0.0f64,
+            },
+            .None => 0.0f64,
+        },
+    }
+}
+
+priv fn ms_sequence_render_ms(result: std.json.Value, fallback_ms: f64) -> f64 {
+    let chunks_opt: Option<f64> = match j_get(result, "chunks") {
+        .Some(ch) => {
+            if ch.is_array() {
+                let sum: f64 = 0.0f64
+                for c in j_arr_items(ch) {
+                    match j_get(c, "elapsed_ms") {
+                        .Some(v) => match v.as_f64() {
+                            .Some(f) => sum = sum + f,
+                            .None => {}
+                        },
+                        .None => {}
+                    }
+                }
+                if sum > 0.0f64 { .Some(sum) } else { .None }
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    if chunks_opt is .Some(total) {
+        return total
+    }
+    match j_get(result, "elapsed_ms") {
+        .Some(v) => match v.as_f64() {
+            .Some(x) => x,
+            .None => fallback_ms,
+        },
+        .None => fallback_ms,
+    }
+}
+
+priv fn ms_checkpoint_quiet(mut eng: BenchEngine) -> str needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } {
+    let id = "b-${eng.req_seq}"
+    eng.req_seq = eng.req_seq + 1u64
+    let path = path_join(eng.runtime_dir, "ckpt-${id}.blend")
+    let _ = try { eng.file_save_exact(path)?; true } catch { BenchError { .. } => false }
+    path
+}
+
+priv fn ms_summarize_device(raw: str) -> str {
+    let s = std.text.replace(raw, "\n", " ")
+    if s.len() > 120u64 {
+        let out = s[0u64..120u64].clone()
+        out.push("...")
+        return out
+    }
+    s
+}
+
+// --- stats / progress -----------------------------------------------------------------------
+
+priv fn emit_render_frame_done(frame: i32, done: i32, total: i32, progress: f32) -> () needs { BenchOs } {
+    BenchOs.progress_emit_render(frame, done, total, progress)
+}
+
+pub fn with_progress_counter(f: () -> ()) -> u64 needs { BenchOs } {
+    let id = BenchOs.counter_new()
+    BenchOs.progress_scope_push(id)
+    f()
+    BenchOs.progress_scope_pop()
+    let count = BenchOs.counter_get(id)
+    BenchOs.counter_free(id)
+    count
+}
+
+// --- toy scene measurements -----------------------------------------------------------------
+
+pub fn measure_toy(mut eng: BenchEngine, out_dir: str, repeat: u64, gpu: bool, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs, std.sys.Env } {
+    let build = try { build_toy_scene(mut eng)? } catch { BenchError { message, .. } => {
+        report.add(Metric.skipped("toy", "build", "toy scene build failed: ${message}"))
+        return
+    } }
+    report.add(Metric.ms("toy", "file_reset", round3(build.reset_ms)).at_most(30.0))
+    report.add(Metric.ms("toy", "build_24_objects", round3(build.build_ms)))
+    report.add(Metric.ms("toy", "object_create_upload_transform", round3(build.per_object_ms)).with_note("object_create + mesh_upload + transform, per object"))
+    report.add(Metric.ms("toy", "camera_lights_setup", round3(build.setup_ms)))
+    report.add(Metric.count("toy", "objects", build.object_count.to_f64()))
+    for note in build.notes {
+        report.note("toy: ${note}")
+    }
+
+    // Custom property hot path (controls agents drive through custom properties).
+    let r5: u64 = if repeat < 5u64 { 5u64 } else { repeat }
+    let prop_runs: u64 = if r5 * 20u64 < 50u64 { 50u64 } else { r5 * 20u64 }
+    let prop_us = Vec.with_capacity<f64>(prop_runs)
+    let pi: u64 = 0u64
+    while pi < prop_runs {
+        let value = (pi % 100u64).to_f64() / 100.0f64
+        let t = now_mono_ns()
+        let prop_ok = try { set_custom_prop(mut eng, "Controls_Toy", "amount", value)?; true } catch { BenchError { message, .. } => {
+            report.add(Metric.skipped("toy", "custom_prop_set", message))
+            return
+        } }
+        let _ = prop_ok
+        prop_us.push(ms_elapsed_us(t))
+        pi = pi + 1u64
+    }
+    report.add(Metric.us("toy", "custom_prop_set", round3(median(prop_us))).at_most(1.0))
+
+    let sync_dep: Result<(), str> = try { .Ok(eng.sync_to_bridge()?) } catch { BenchError { message, .. } => .Err(message) }
+    let dep_res: Result<f64, str> = match sync_dep {
+        .Ok(()) => try { .Ok(median_ms(repeat, { => eng.depsgraph_update()? })?) } catch { BenchError { message, .. } => .Err(message) },
+        .Err(e) => .Err(e),
+    }
+    match dep_res {
+        .Ok(ms) => report.add(Metric.ms("toy", "depsgraph_update", round3(ms)).at_most(1.0)),
+        .Err(e) => report.add(Metric.skipped("toy", "depsgraph_update", e)),
+    }
+
+    let inspect_bytes: u64 = 0u64
+    let sync_insp: Result<(), str> = try { .Ok(eng.sync_to_bridge()?) } catch { BenchError { message, .. } => .Err(message) }
+    let insp_res: Result<f64, str> = match sync_insp {
+        .Ok(()) => try { .Ok(median_ms(repeat, { =>
+            let s = eng.scene_inspect_json()?
+            inspect_bytes = s.len()
+            ()
+        })?) } catch { BenchError { message, .. } => .Err(message) },
+        .Err(e) => .Err(e),
+    }
+    match insp_res {
+        .Ok(ms) => {
+            report.add(Metric.ms("toy", "scene_inspect", round3(ms)).at_most(0.5))
+            report.add(Metric.bytes("toy", "scene_inspect_bytes", inspect_bytes.to_f64()))
+        }
+        .Err(e) => report.add(Metric.skipped("toy", "scene_inspect", e)),
+    }
+
+    measure_snapshots(mut eng, out_dir, "toy", mut report)
+
+    if gpu {
+        if warm_up(mut eng, out_dir, mut report, "toy") {
+            measure_previews(mut eng, out_dir, "toy", mut report)
+            measure_animation(mut eng, out_dir, "toy", TOY_ANIM_FRAMES, mut report)
+            measure_contact_sheets(mut eng, out_dir, "toy", mut report)
+        }
+    } else {
+        report.add(Metric.skipped("toy", "gpu_renders", "GPU benchmarks disabled (default); pass --gpu when the GPU is free"))
+    }
+}
+
+pub fn measure_scene(mut eng: BenchEngine, scene: str, out_dir: str, repeat: u64, gpu: bool, heavy: bool, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs, std.sys.Env } {
+    let t = now_mono_ns()
+    let first_open: Result<i32, str> = try { .Ok(eng.file_open(scene)?) } catch { BenchError { message, .. } => .Err(message) }
+    let first_open_ms = ms_elapsed_ms(t)
+    let count: i32 = match first_open {
+        .Ok(c) => c,
+        .Err(e) => {
+            report.add(Metric.skipped("scene", "open_scene", "could not open ${scene}: ${e}"))
+            return
+        }
+    }
+    // A warm daemon opens production scenes from page cache; report the first
+    // open separately and the median of repeat warm opens against the target.
+    let open_samples = Vec.new<f64>()
+    open_samples.push(first_open_ms)
+    let rmax: u64 = if repeat < 2u64 { 2u64 } else { repeat }
+    let wi: u64 = 1u64
+    while wi < rmax {
+        let t2 = now_mono_ns()
+        let wr: Result<i32, str> = try { .Ok(eng.file_open(scene)?) } catch { BenchError { message, .. } => .Err(message) }
+        match wr {
+            .Ok(n) => {
+                count = n
+                open_samples.push(ms_elapsed_ms(t2))
+            }
+            .Err(e) => {
+                report.note("warm reopen failed: ${e}")
+                break
+            }
+        }
+        wi = wi + 1u64
+    }
+    report.add(Metric.ms("scene", "open_scene", round3(median(open_samples))).at_most(25.0).with_note("warm median of ${open_samples.len()} opens; first open ${ms_fmt1(first_open_ms)} ms (page-cache dependent)"))
+    report.add(Metric.ms("scene", "open_scene_first", round3(first_open_ms)))
+    report.add(Metric.count("scene", "objects", count.to_f64()))
+
+    // The scene gets its own control empty, so any .blend works.
+    let control_exists: bool = try { let _cid = native_scene_find_object(eng.scene_handle, BENCH_CONTROL)?; true } catch { BenchError { .. } => false }
+    let ensure_res: Result<(), str> = if control_exists {
+        .Ok(())
+    } else {
+        let add_res: Result<u32, str> = try { .Ok(eng.add_empty_object(BENCH_CONTROL)?) } catch { BenchError { message, .. } => .Err(message) }
+        match add_res {
+            .Ok(_id) => .Ok(()),
+            .Err(e) => .Err(e),
+        }
+    }
+    let prop_error: Option<str> = match ensure_res {
+        .Ok(()) => {
+            let prop_res: Result<(), str> = try { .Ok(set_custom_prop(mut eng, BENCH_CONTROL, BENCH_PROP, 0.0f64)?) } catch { BenchError { message, .. } => .Err(message) }
+            match prop_res {
+                .Ok(()) => .None,
+                .Err(e) => .Some(e),
+            }
+        }
+        .Err(e) => .Some(e),
+    }
+    let prop_us = Vec.with_capacity<f64>(200u64)
+    let i: u64 = 0u64
+    while i < 200u64 && prop_error is .None {
+        let value = (i % 100u64).to_f64() / 100.0f64
+        let t2 = now_mono_ns()
+        let prop_res: Result<(), str> = try { .Ok(set_custom_prop(mut eng, BENCH_CONTROL, BENCH_PROP, value)?) } catch { BenchError { message, .. } => .Err(message) }
+        match prop_res {
+            .Ok(()) => prop_us.push(ms_elapsed_us(t2)),
+            .Err(e) => {
+                prop_error = .Some(e)
+                break
+            }
+        }
+        i = i + 1u64
+    }
+    if prop_error is .None && !prop_us.is_empty() {
+        report.add(Metric.us("scene", "custom_prop_set", round3(median(prop_us))).at_most(1.0))
+    } else {
+        let note: str = prop_error ?? "no samples"
+        report.add(Metric.skipped("scene", "custom_prop_set", note))
+    }
+
+    let sync_dep: Result<(), str> = try { .Ok(eng.sync_to_bridge()?) } catch { BenchError { message, .. } => .Err(message) }
+    let dep_res: Result<f64, str> = match sync_dep {
+        .Ok(()) => try { .Ok(median_ms(repeat, { => eng.depsgraph_update()? })?) } catch { BenchError { message, .. } => .Err(message) },
+        .Err(e) => .Err(e),
+    }
+    match dep_res {
+        .Ok(ms) => report.add(Metric.ms("scene", "depsgraph_update", round3(ms)).at_most(1.0)),
+        .Err(e) => report.add(Metric.skipped("scene", "depsgraph_update", e)),
+    }
+
+    let inspect_bytes: u64 = 0u64
+    let sync_insp: Result<(), str> = try { .Ok(eng.sync_to_bridge()?) } catch { BenchError { message, .. } => .Err(message) }
+    let insp_res: Result<f64, str> = match sync_insp {
+        .Ok(()) => try { .Ok(median_ms(repeat, { =>
+            let s = eng.scene_inspect_json()?
+            inspect_bytes = s.len()
+            ()
+        })?) } catch { BenchError { message, .. } => .Err(message) },
+        .Err(e) => .Err(e),
+    }
+    match insp_res {
+        .Ok(ms) => {
+            report.add(Metric.ms("scene", "scene_inspect", round3(ms)).at_most(0.5))
+            report.add(Metric.bytes("scene", "scene_inspect_bytes", inspect_bytes.to_f64()))
+        }
+        .Err(e) => report.add(Metric.skipped("scene", "scene_inspect", e)),
+    }
+
+    measure_snapshots(mut eng, out_dir, "scene", mut report)
+
+    if !gpu {
+        report.add(Metric.skipped("scene", "gpu_renders", "GPU benchmarks disabled (default); pass --gpu when the GPU is free"))
+        return
+    }
+
+    if warm_up(mut eng, out_dir, mut report, "scene") {
+        measure_previews(mut eng, out_dir, "scene", mut report)
+        measure_animation(mut eng, out_dir, "scene", SCENE_ANIM_FRAMES, mut report)
+        measure_contact_sheets(mut eng, out_dir, "scene", mut report)
+        if heavy {
+            measure_heavy_sequence(mut eng, out_dir, mut report)
+        } else {
+            report.add(Metric.skipped("scene", "anim_16f_1080p_12spp", "pass --heavy to render the 16-frame 1080p 12spp sequence"))
+        }
+    }
+}
+
+pub fn measure_cycles(mut eng: BenchEngine, out_dir: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } {
+    let devices: [(str, str, str); 5] = [
+        ("OPTIX", "optix_first", "optix_warm"),
+        ("CUDA", "cuda_first", "cuda_warm"),
+        ("HIP", "hip_first", "hip_warm"),
+        ("METAL", "metal_first", "metal_warm"),
+        ("ONEAPI", "oneapi_first", "oneapi_warm"),
+    ]
+    for spec in devices {
+        let device = spec.0
+        let first_name = spec.1
+        let warm_name = spec.2
+        let act: Result<(str, str), str> = try { .Ok(activate_cycles_device(eng.gpu, device)?) } catch { BenchError { message, .. } => .Err(message) }
+        let device_json: str = match act {
+            .Ok(pair) => pair.1,
+            .Err(e) => {
+                report.add(Metric.skipped("cycles", first_name, "${device} device setup failed: ${e}"))
+                continue
+            }
+        }
+        let cp: str = ms_checkpoint_quiet(mut eng)
+        let lower = std.text.ascii_lower_str(device)
+        let path = path_join(out_dir, "cycles_${lower}.png")
+        let times = Vec.with_capacity<f64>(2u64)
+        let last_bytes: u64 = 0u64
+        let err_msg: Option<str> = .None
+        let last_device: str = ""
+        let ri: u64 = 0u64
+        while ri < 2u64 {
+            let params = std.json.object()
+            params.push("attach", j_str("none"))
+            params.push("device", j_str(device))
+            params.push("engine", j_str(CYCLES))
+            params.push("frame", j_i64(1i64))
+            params.push("height", j_i64(PREVIEW_H.to_i64()))
+            params.push("path", j_str(path))
+            params.push("samples", j_i64(8i64))
+            params.push("width", j_i64(PREVIEW_W.to_i64()))
+            let rr: Result<std.json.Value, str> = try { .Ok(eng.dispatch("render.frame", params.finish())?) } catch { BenchError { message, .. } => .Err(message) }
+            match rr {
+                .Ok(result) => {
+                    times.push(ms_result_render_ms(result))
+                    last_bytes = j_u64_at(result, "bytes") ?? 0u64
+                    match j_str_at(result, "device") {
+                        .Some(d) => last_device = d,
+                        .None => {}
+                    }
+                }
+                .Err(e) => {
+                    err_msg = .Some(e)
+                    break
+                }
+            }
+            ri = ri + 1u64
+        }
+        let _ = try { eng.restore(cp)?; true } catch { BenchError { .. } => false }
+        if err_msg is .Some(e) {
+            report.add(Metric.skipped("cycles", first_name, "${device} render failed: ${e}"))
+        } else if times.len() >= 2u64 {
+            let first = times[0u64]
+            let warm = times[1u64]
+            let stats_res: Result<ImageStats, str> = try { .Ok(compute_image_stats(path)?) } catch { BenchError { message, .. } => .Err(message) }
+            let stats: str = match stats_res {
+                .Ok(s) => "mean_luma=${ms_fmt3(s.mean_luma.to_f64())} is_blank=${ms_bool_str(s.is_blank)}",
+                .Err(e) => "stats unavailable: ${e}",
+            }
+            let dev_raw = if last_device.len() > 0u64 { last_device } else { device_json }
+            let dev_note = ms_summarize_device(dev_raw)
+            report.add(Metric.ms("cycles", first_name, round3(first)).with_note("first 320x180 8spp; device=${dev_note}"))
+            report.add(Metric.ms("cycles", warm_name, round3(warm)).at_most(3000.0).with_note("warm persistent 320x180 8spp; ${stats}; device=${dev_note}"))
+            if last_bytes == 0u64 {
+                report.note("cycles ${device}: render produced no PNG bytes")
+            }
+        } else {
+            report.add(Metric.skipped("cycles", first_name, "no render result"))
+        }
+    }
+}
+
+// --- IPC measurements -----------------------------------------------------------------------
+
+priv fn ms_client_loop(cli_fd: i64, iterations: u64) -> Result<Vec<f64>, str> needs { BenchOs } {
+    defer os_fd_close(cli_fd)
+    let req = ms_ipc_request_json()
+    let samples = Vec.with_capacity<f64>(iterations)
+    let i: u64 = 0u64
+    while i < iterations {
+        let t = now_mono_ns()
+        let _ = try { write_ipc_frame(cli_fd, req)?; true } catch { BenchError { message, .. } => { return .Err(message) } }
+        let got: Option<std.json.Value> = try { read_ipc_frame(cli_fd)? } catch { BenchError { message, .. } => { return .Err(message) } }
+        if got is .None {
+            return .Err("cli read EOF mid-round-trip")
+        }
+        samples.push((now_mono_ns() - t).to_f64() / 1000.0f64)
+        i = i + 1u64
+    }
+    .Ok(samples)
+}
+
+priv fn ms_daemon_loop(daemon_fd: i64, is_large: bool, iterations: u64) -> Result<(), str> needs { BenchOs } {
+    defer os_fd_close(daemon_fd)
+    let resp = if is_large { ms_large_response() } else { ms_small_response() }
+    let i: u64 = 0u64
+    while i < iterations {
+        let got: Option<std.json.Value> = try { read_ipc_frame(daemon_fd)? } catch { BenchError { message, .. } => { return .Err(message) } }
+        if got is .None {
+            return .Err("daemon read EOF mid-round-trip")
+        }
+        let _ = try { write_ipc_frame(daemon_fd, resp)?; true } catch { BenchError { message, .. } => { return .Err(message) } }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn ms_ipc_samples(is_large: bool, iterations: u64) -> Vec<f64> needs { BenchOs, std.tasks.Tasks } fails { BenchError } {
+    let (cli, daemon) = os_uds_pair()?
+    let asked: Result<Vec<f64>, str> = .Ok(Vec.new<f64>())
+    let peer_res: Result<(), str> = .Ok(())
+    scope {
+        let task = fork { ms_daemon_loop(daemon, is_large, iterations) }
+        asked = ms_client_loop(cli, iterations)
+        peer_res = task.join_ok()
+    }
+    match asked {
+        .Err(e) => fail berr(e),
+        .Ok(samples) => match peer_res {
+            .Err(e) => fail berr(e),
+            .Ok(()) => samples,
+        },
+    }
+}
+
+/// CPU-only transport cost: a full JSON request/response round trip over a local
+/// socket, exactly the framing the `ba` CLI and `ba-daemon` use. Process
+/// startup is measured by the RS-16 CLI tests.
+pub fn measure_ipc(repeat: u64, mut report: Report) -> () needs { BenchOs, std.tasks.Tasks } {
+    let r5: u64 = if repeat < 5u64 { 5u64 } else { repeat }
+    let iterations: u64 = if r5 * 20u64 < 100u64 { 100u64 } else { r5 * 20u64 }
+    let small_res: Result<Vec<f64>, str> = try { .Ok(ms_ipc_samples(false, iterations)?) } catch { BenchError { message, .. } => .Err(message) }
+    match small_res {
+        .Ok(samples) => report.add(Metric.us("ipc", "cli_daemon_round_trip", round3(median(samples))).at_most(1500.0).with_note("${iterations} length-prefixed request/response frames over a local socket pair")),
+        .Err(e) => report.add(Metric.skipped("ipc", "cli_daemon_round_trip", e)),
+    }
+
+    // ~22 KB response: the measured size of scene.inspect on one 122-object example scene.
+    let bytes = j_encode(ms_large_response()).len()
+    let large_iters: u64 = if iterations < 100u64 { iterations } else { 100u64 }
+    let large_res: Result<Vec<f64>, str> = try { .Ok(ms_ipc_samples(true, large_iters)?) } catch { BenchError { message, .. } => .Err(message) }
+    match large_res {
+        .Ok(samples) => report.add(Metric.us("ipc", "cli_daemon_round_trip_22kb", round3(median(samples))).with_note("122-object response, ${format_bytes(bytes.to_f64())} bytes; no target (the 1.5 ms target is for session.ping)")),
+        .Err(e) => report.add(Metric.skipped("ipc", "cli_daemon_round_trip_22kb", e)),
+    }
+}
+
+priv fn ms_run_code(spec: CmdSpec) -> Result<i32, str> needs { BenchOs } {
+    try {
+        let (code, _out, _err) = os_run_output(spec, .None)?
+        .Ok(code)
+    } catch {
+        BenchError { message, .. } => .Err(message),
+    }
+}
+
+/// Measure full end-to-end fresh-connection and full CLI process invocation
+/// (spawn `ba`, connect, `session.ping`, exit) against a real warm GPU-free `ba-daemon`.
+pub fn measure_cli_e2e(repeat: u64, mut report: Report) -> () needs { BenchOs, std.sys.Fs, std.sys.Env } {
+    let exe: str = try { os_self_exe()? } catch { BenchError { .. } => {
+        report.add(Metric.skipped("ipc", "cli_process_ping", "current_exe unavailable"))
+        return
+    } }
+    let bin_dir: str = match path_parent(exe) {
+        .Some(d) => d,
+        .None => {
+            report.add(Metric.skipped("ipc", "cli_process_ping", "binary directory unavailable"))
+            return
+        }
+    }
+    let suffix = exe_suffix()
+    let ba_bin = path_join(bin_dir, "ba${suffix}")
+    let daemon_bin = path_join(bin_dir, "ba-daemon${suffix}")
+    if !fs_is_file(ba_bin) || !fs_is_file(daemon_bin) {
+        report.add(Metric.skipped("ipc", "cli_process_ping", "sibling ba / ba-daemon binaries not found in ${bin_dir}"))
+        return
+    }
+
+    let rt_base = path_join(fs_temp_dir(), "ba-bench-cli-${os_getpid()}")
+    let rt_dir = path_join(rt_base, "baku")
+    fs_remove_tree(rt_base)
+    let mkd = try { fs_mkdir_all(rt_dir)?; true } catch { BenchError { message, .. } => {
+        report.add(Metric.skipped("ipc", "cli_process_ping", "mkdir: ${message}"))
+        return
+    } }
+    let _ = mkd
+
+    let start_spec = CmdSpec.new(ba_bin)
+        .arg("--session").arg("bench").arg("daemon").arg("start")
+        .env("BAKU_RUNTIME_DIR", rt_dir)
+        .env("BAKU_DAEMON_BIN", daemon_bin)
+        .env("BAKU_GPU", "0")
+    let start_ok = match ms_run_code(start_spec) {
+        .Ok(code) => code == 0i32,
+        .Err(_) => false,
+    }
+    if !start_ok {
+        fs_remove_tree(rt_dir)
+        report.add(Metric.skipped("ipc", "cli_process_ping", "failed to start warm ba-daemon"))
+        return
+    }
+
+    // Read session record for socket path + token so we can time fresh raw socket connects too.
+    let rec_path = path_join(path_join(rt_dir, "sessions"), "bench.json")
+    let rec: Option<std.json.Value> = try { .Some(j_parse(fs_read_text(rec_path)?)?) } catch { BenchError { .. } => .None }
+    let sock_path: Option<str> = match rec {
+        .Some(v) => match j_get(v, "socket_path") {
+            .Some(x) => match x.as_str() {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let token: Option<str> = match rec {
+        .Some(v) => match j_get(v, "token") {
+            .Some(x) => match x.as_str() {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    let runs: u64 = if repeat < 10u64 { 10u64 } else if repeat > 30u64 { 30u64 } else { repeat }
+
+    // 1. Fresh local socket connect + session.ping + close against the real warm daemon.
+    if sock_path is .Some(sock) {
+        let conn_samples = Vec.with_capacity<f64>(runs)
+        let req = ms_request_json("bench-conn", "session.ping", j_obj(), token)
+        let ok_all: bool = true
+        let w: u64 = 0u64
+        while w < 2u64 {
+            let conn: Result<i64, str> = try { .Ok(os_uds_connect(sock)?) } catch { BenchError { message, .. } => .Err(message) }
+            match conn {
+                .Ok(fd) => {
+                    let _ = try { write_ipc_frame(fd, req)?; true } catch { BenchError { .. } => false }
+                    let _ = try { read_ipc_frame(fd)?; true } catch { BenchError { .. } => false }
+                    os_fd_close(fd)
+                }
+                .Err(_) => {}
+            }
+            w = w + 1u64
+        }
+        let ri: u64 = 0u64
+        while ri < runs && ok_all {
+            let t = now_mono_ns()
+            let conn: Result<i64, str> = try { .Ok(os_uds_connect(sock)?) } catch { BenchError { message, .. } => .Err(message) }
+            match conn {
+                .Ok(fd) => {
+                    let wr_ok = try { write_ipc_frame(fd, req)?; true } catch { BenchError { .. } => false }
+                    if !wr_ok {
+                        os_fd_close(fd)
+                        ok_all = false
+                    } else {
+                        let rr: Result<Option<std.json.Value>, str> = try { .Ok(read_ipc_frame(fd)?) } catch { BenchError { message, .. } => .Err(message) }
+                        match rr {
+                            .Ok(.Some(r)) => {
+                                let good = j_bool_at(r, "ok") ?? false
+                                if good {
+                                    conn_samples.push(ms_elapsed_ms(t))
+                                } else {
+                                    ok_all = false
+                                }
+                            }
+                            _ => ok_all = false,
+                        }
+                        os_fd_close(fd)
+                    }
+                }
+                .Err(_) => ok_all = false,
+            }
+            ri = ri + 1u64
+        }
+        if ok_all && !conn_samples.is_empty() {
+            report.add(Metric.ms("ipc", "fresh_conn_ping", round3(median(conn_samples))).at_most(1.0).with_note("${runs} fresh connect + session.ping + close against warm ba-daemon"))
+        }
+    }
+
+    // 2. Full CLI process path: spawn `ba --session bench session.ping`, connect, reply, exit.
+    let w2: u64 = 0u64
+    while w2 < 2u64 {
+        let spec = CmdSpec.new(ba_bin)
+            .arg("--session").arg("bench").arg("session.ping")
+            .env("BAKU_RUNTIME_DIR", rt_dir)
+        let _ = ms_run_code(spec)
+        w2 = w2 + 1u64
+    }
+    let cli_samples = Vec.with_capacity<f64>(runs)
+    let cli_ok: bool = true
+    let ci: u64 = 0u64
+    while ci < runs && cli_ok {
+        let t = now_mono_ns()
+        let spec = CmdSpec.new(ba_bin)
+            .arg("--session").arg("bench").arg("session.ping")
+            .env("BAKU_RUNTIME_DIR", rt_dir)
+        match ms_run_code(spec) {
+            .Ok(code) => {
+                if code == 0i32 {
+                    cli_samples.push(ms_elapsed_ms(t))
+                } else {
+                    cli_ok = false
+                }
+            }
+            .Err(_) => cli_ok = false,
+        }
+        ci = ci + 1u64
+    }
+    if cli_ok && !cli_samples.is_empty() {
+        report.add(Metric.ms("ipc", "cli_process_ping", round3(median(cli_samples))).at_most(1.5).with_note("${runs} full `ba --session bench session.ping` process spawns against warm ba-daemon"))
+    } else {
+        report.add(Metric.skipped("ipc", "cli_process_ping", "CLI ping failed"))
+    }
+
+    let stop_spec = CmdSpec.new(ba_bin)
+        .arg("--session").arg("bench").arg("daemon").arg("stop")
+        .env("BAKU_RUNTIME_DIR", rt_dir)
+    let _ = ms_run_code(stop_spec)
+    fs_remove_tree(rt_base)
+}
+
+// --- render measurements --------------------------------------------------------------------
+
+priv fn measure_previews(mut eng: BenchEngine, out_dir: str, scene_name: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } {
+    let modes: [(str, str, str, f64); 3] = [
+        ("preview_workbench", "workbench", WORKBENCH, 35.0f64),
+        ("preview_eevee_fast", "eevee_fast", EEVEE, 300.0f64),
+        ("preview_eevee_full", "eevee_full", EEVEE, 1000.0f64),
+    ]
+    for spec in modes {
+        let metric = spec.0
+        let preset = spec.1
+        let engine = spec.2
+        let target = spec.3
+        let path = path_join(out_dir, "${scene_name}_${metric}.png")
+        let runs = Vec.with_capacity<f64>(2u64)
+        let note: str = ""
+        let failed: Option<str> = .None
+        let ri: u64 = 0u64
+        while ri < 2u64 {
+            let params = std.json.object()
+            params.push("attach", j_str("none"))
+            params.push("frame", j_i64(1i64))
+            params.push("height", j_i64(PREVIEW_H.to_i64()))
+            params.push("path", j_str(path))
+            params.push("preset", j_str(preset))
+            params.push("samples", j_i64(PREVIEW_SAMPLES.to_i64()))
+            params.push("width", j_i64(PREVIEW_W.to_i64()))
+            let rr: Result<std.json.Value, str> = try { .Ok(eng.dispatch("render.frame", params.finish())?) } catch { BenchError { message, .. } => .Err(message) }
+            match rr {
+                .Ok(result) => {
+                    runs.push(ms_result_render_ms(result))
+                    let st_res: Result<ImageStats, str> = try { .Ok(compute_image_stats(path)?) } catch { BenchError { message, .. } => .Err(message) }
+                    match st_res {
+                        .Ok(stats) => note = "mean_luma=${ms_fmt3(stats.mean_luma.to_f64())} clipped=${ms_fmt2(stats.clipped_pct.to_f64())}% is_blank=${ms_bool_str(stats.is_blank)}",
+                        .Err(e) => note = "stats unavailable: ${e}",
+                    }
+                }
+                .Err(e) => {
+                    failed = .Some(e)
+                    break
+                }
+            }
+            ri = ri + 1u64
+        }
+        if failed is .Some(e) {
+            report.add(Metric.skipped(scene_name, metric, "${engine} preview failed: ${e}"))
+        } else if runs.len() >= 2u64 {
+            let first = runs[0u64]
+            let warm = runs[1u64]
+            let cold_metric: Option<str> = if metric == "preview_eevee_fast" {
+                .Some("preview_eevee_fast_cold")
+            } else if metric == "preview_eevee_full" {
+                .Some("preview_eevee_full_cold")
+            } else {
+                .None
+            }
+            if cold_metric is .Some(cm) {
+                report.add(Metric.ms(scene_name, cm, round3(first)).with_note("cold first render; ${note}"))
+            }
+            report.add(Metric.ms(scene_name, metric, round3(warm)).at_most(target).with_note("warm repeat (first=${ms_fmt1(first)} ms); ${note}"))
+        } else if runs.len() == 1u64 {
+            report.add(Metric.ms(scene_name, metric, round3(runs[0u64])).at_most(target).with_note(note))
+        } else {
+            report.add(Metric.skipped(scene_name, metric, "no render result returned"))
+        }
+    }
+}
+
+priv fn measure_animation(mut eng: BenchEngine, out_dir: str, scene_name: str, frames: i32, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } {
+    let dir = path_join(out_dir, "${scene_name}_anim")
+    let mkd = try { fs_mkdir_all(dir)?; true } catch { BenchError { message, .. } => {
+        report.add(Metric.skipped(scene_name, "anim_16f_320x180", "mkdir ${dir} failed: ${message}"))
+        return
+    } }
+    let _ = mkd
+    let counter_id = BenchOs.counter_new()
+    let cp: str = ms_checkpoint_quiet(mut eng)
+    let _ = try { eng.set_render_engine(EEVEE)?; true } catch { BenchError { .. } => false }
+    let params = std.json.object()
+    params.push("detail", j_bool(true))
+    params.push("engine", j_str(EEVEE))
+    params.push("frame_end", j_i64((frames * 2i32 - 1i32).to_i64()))
+    params.push("frame_start", j_i64(1i64))
+    params.push("frame_step", j_i64(2i64))
+    params.push("height", j_i64(PREVIEW_H.to_i64()))
+    params.push("out_dir", j_str(dir))
+    params.push("samples", j_i64(PREVIEW_SAMPLES.to_i64()))
+    params.push("width", j_i64(PREVIEW_W.to_i64()))
+    let t = now_mono_ns()
+    BenchOs.progress_scope_push(counter_id)
+    let result_res: Result<std.json.Value, str> = try { .Ok(eng.dispatch_job("ba-bench-anim", "render.sequence", params.finish(), counter_id)?) } catch { BenchError { message, .. } => .Err(message) }
+    BenchOs.progress_scope_pop()
+    let progress_count = BenchOs.counter_get(counter_id)
+    BenchOs.counter_free(counter_id)
+    let wall_ms = ms_elapsed_ms(t)
+    let _ = try { eng.restore(cp)?; true } catch { BenchError { .. } => false }
+    match result_res {
+        .Ok(res) => {
+            let frames_rendered: i64 = match j_get(res, "frames_rendered") {
+                .Some(v) => match v.as_i64() {
+                    .Some(n) => n,
+                    .None => 0i64,
+                },
+                .None => 0i64,
+            }
+            if frames_rendered > 0i64 {
+                let total_ms = ms_sequence_render_ms(res, wall_ms)
+                let per_frame = total_ms / frames_rendered.to_f64()
+                report.add(Metric.ms(scene_name, "anim_16f_320x180", round3(per_frame)).at_most(400.0).with_note("${frames_rendered} frames via render.sequence; total ${ms_fmt1(total_ms)} ms, wall ${ms_fmt1(wall_ms)} ms"))
+                report.add(Metric.count(scene_name, "anim_progress_events", progress_count.to_f64()).target(frames_rendered.to_f64(), .AtLeast).with_note("per-frame progress callbacks delivered"))
+            } else {
+                report.add(Metric.skipped(scene_name, "anim_16f_320x180", "render.sequence rendered ${frames_rendered} frames"))
+            }
+        }
+        .Err(e) => report.add(Metric.skipped(scene_name, "anim_16f_320x180", "render.sequence failed: ${e}")),
+    }
+}
+
+priv fn measure_contact_sheets(mut eng: BenchEngine, out_dir: str, scene_name: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } {
+    // 6 tiles (frames 1,3,5,7,9,11) rendered through render.contact_sheet.
+    let modes: [(str, str, str, f64); 3] = [
+        ("contact_sheet_6f_workbench", "workbench", WORKBENCH, 200.0f64),
+        ("contact_sheet_6f_eevee_fast", "eevee_fast", EEVEE, 1600.0f64),
+        ("contact_sheet_6f_eevee_full", "eevee_full", EEVEE, 2500.0f64),
+    ]
+    for spec in modes {
+        let metric = spec.0
+        let preset = spec.1
+        let engine = spec.2
+        let target = spec.3
+        let dir = path_join(out_dir, "${scene_name}_${metric}")
+        let mkd = try { fs_mkdir_all(dir)?; true } catch { BenchError { message, .. } => {
+            report.add(Metric.skipped(scene_name, metric, "mkdir ${dir} failed: ${message}"))
+            false
+        } }
+        if !mkd {
+            continue
+        }
+        let sheet_path = path_join(dir, "sheet.png")
+        let frames = Vec.new<i64>()
+        frames.push(1i64)
+        frames.push(3i64)
+        frames.push(5i64)
+        frames.push(7i64)
+        frames.push(9i64)
+        frames.push(11i64)
+        let params = std.json.object()
+        params.push("detail", j_bool(true))
+        params.push("frames", j_i64_vec(frames.view_of()))
+        params.push("path", j_str(sheet_path))
+        params.push("preset", j_str(preset))
+        params.push("samples", j_i64(PREVIEW_SAMPLES.to_i64()))
+        params.push("tile_height", j_i64(PREVIEW_H.to_i64()))
+        params.push("tile_width", j_i64(PREVIEW_W.to_i64()))
+        let rr: Result<std.json.Value, str> = try { .Ok(eng.dispatch("render.contact_sheet", params.finish())?) } catch { BenchError { message, .. } => .Err(message) }
+        match rr {
+            .Ok(res) => {
+                let frames_rendered: i64 = match j_get(res, "anim_frames_rendered") {
+                    .Some(v) => match v.as_i64() {
+                        .Some(n) => n,
+                        .None => 0i64,
+                    },
+                    .None => 0i64,
+                }
+                let compose_ms: f64 = j_f64_at(res, "compose_ms") ?? 0.0f64
+                let sum_opt: Option<f64> = match j_get(res, "frame_times_ms") {
+                    .Some(arr) => {
+                        if arr.is_array() {
+                            let sum: f64 = 0.0f64
+                            for v in j_arr_items(arr) {
+                                if v.as_f64() is .Some(f) {
+                                    sum = sum + f
+                                }
+                            }
+                            if sum > 0.0f64 { .Some(sum) } else { .None }
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None,
+                }
+                let total_ms: f64 = match sum_opt {
+                    .Some(sum) => sum,
+                    .None => {
+                        let elapsed = j_f64_at(res, "elapsed_ms") ?? 0.0f64
+                        std.f64.max(elapsed - compose_ms, 0.0f64)
+                    }
+                }
+                report.add(Metric.ms(scene_name, metric, round3(total_ms)).at_most(target).with_note("${frames_rendered} tiles, render only (compose ${ms_fmt1(compose_ms)} ms)"))
+            }
+            .Err(e) => report.add(Metric.skipped(scene_name, metric, "${engine} contact-sheet render failed: ${e}")),
+        }
+    }
+}
+
+priv fn measure_heavy_sequence(mut eng: BenchEngine, out_dir: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } {
+    let dir = path_join(out_dir, "scene_anim_1080p")
+    let mkd = try { fs_mkdir_all(dir)?; true } catch { BenchError { message, .. } => {
+        report.add(Metric.skipped("scene", "anim_16f_1080p_12spp", "mkdir ${dir} failed: ${message}"))
+        return
+    } }
+    let _ = mkd
+    let counter_id = BenchOs.counter_new()
+    let cp: str = ms_checkpoint_quiet(mut eng)
+    let _ = try { eng.set_render_engine(EEVEE)?; true } catch { BenchError { .. } => false }
+    let params = std.json.object()
+    params.push("detail", j_bool(true))
+    params.push("engine", j_str(EEVEE))
+    params.push("frame_end", j_i64(31i64))
+    params.push("frame_start", j_i64(1i64))
+    params.push("frame_step", j_i64(2i64))
+    params.push("height", j_i64(1080i64))
+    params.push("out_dir", j_str(dir))
+    params.push("samples", j_i64(12i64))
+    params.push("width", j_i64(1920i64))
+    let t = now_mono_ns()
+    BenchOs.progress_scope_push(counter_id)
+    let result_res: Result<std.json.Value, str> = try { .Ok(eng.dispatch_job("ba-bench-anim", "render.sequence", params.finish(), counter_id)?) } catch { BenchError { message, .. } => .Err(message) }
+    BenchOs.progress_scope_pop()
+    let _count = BenchOs.counter_get(counter_id)
+    BenchOs.counter_free(counter_id)
+    let wall_ms = ms_elapsed_ms(t)
+    let _ = try { eng.restore(cp)?; true } catch { BenchError { .. } => false }
+    match result_res {
+        .Ok(res) => {
+            let frames_rendered: i64 = match j_get(res, "frames_rendered") {
+                .Some(v) => match v.as_i64() {
+                    .Some(n) => n,
+                    .None => 0i64,
+                },
+                .None => 0i64,
+            }
+            if frames_rendered > 0i64 {
+                let total_ms = ms_sequence_render_ms(res, wall_ms)
+                report.add(Metric.ms("scene", "anim_16f_1080p_12spp", round3(total_ms / frames_rendered.to_f64())).at_most(600.0).with_note("${frames_rendered} frames via render.sequence; total ${ms_fmt0(total_ms)} ms"))
+            } else {
+                report.add(Metric.skipped("scene", "anim_16f_1080p_12spp", "rendered ${frames_rendered} frames"))
+            }
+        }
+        .Err(e) => report.add(Metric.skipped("scene", "anim_16f_1080p_12spp", "render failed: ${e}")),
+    }
+}
+
+// --- snapshots / warmup ---------------------------------------------------------------------
+
+priv fn snapshot_dir(out_dir: str) -> str needs { BenchOs, std.sys.Env, std.sys.Fs } {
+    let _ = out_dir
+    path_join(ba_protocol.scratch_dir(), "ba-bench-${os_getpid()}")
+}
+
+priv fn measure_snapshots(mut eng: BenchEngine, out_dir: str, scene_name: str, mut report: Report) -> () needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs, std.sys.Env } {
+    let dir = snapshot_dir(out_dir)
+    let mkd = try { fs_mkdir_all(dir)?; true } catch { BenchError { message, .. } => {
+        report.add(Metric.skipped(scene_name, "snapshot_save", "snapshot dir ${dir} unavailable: ${message}"))
+        return
+    } }
+    let _ = mkd
+    let name: str = if scene_name == "scene" { "scene" } else { "toy" }
+    let path = path_join(dir, "${name}.blend")
+
+    let t = now_mono_ns()
+    let save_res: Result<u64, str> = try { .Ok(eng.file_save_exact(path)?) } catch { BenchError { message, .. } => .Err(message) }
+    match save_res {
+        .Ok(bytes) => {
+            let save_ms = ms_elapsed_ms(t)
+            report.add(Metric.ms(scene_name, "snapshot_save", round3(save_ms)).with_note("${name}.blend via file_save_exact (scratch dir), ${bytes} bytes"))
+            let t2 = now_mono_ns()
+            let open_res: Result<i32, str> = try { .Ok(eng.file_open_copy(path)?) } catch { BenchError { message, .. } => .Err(message) }
+            match open_res {
+                .Ok(count) => report.add(Metric.ms(scene_name, "snapshot_restore", round3(ms_elapsed_ms(t2))).with_note("reopened snapshot with ${count} objects")),
+                .Err(e) => report.add(Metric.skipped(scene_name, "snapshot_restore", "reopening snapshot failed: ${e}")),
+            }
+        }
+        .Err(e) => report.add(Metric.skipped(scene_name, "snapshot_save", "save to ${path} failed: ${e}")),
+    }
+
+    fs_remove_file(path)
+    let _ = try { std.sys.Fs.remove(dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn warm_up(mut eng: BenchEngine, out_dir: str, mut report: Report, scene_name: str) -> bool needs { BenchFfi, BenchOs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } {
+    let ok: bool = true
+    let specs: [(str, str, str, str); 2] = [
+        (WORKBENCH, "workbench", "workbench", "warmup_workbench"),
+        (EEVEE, "eevee", "eevee_fast", "warmup_eevee"),
+    ]
+    for spec in specs {
+        let engine = spec.0
+        let slug = spec.1
+        let preset = spec.2
+        let metric = spec.3
+        let path = path_join(out_dir, "${scene_name}_warm_${slug}.png")
+        let params = std.json.object()
+        params.push("attach", j_str("none"))
+        params.push("frame", j_i64(1i64))
+        params.push("height", j_i64(90i64))
+        params.push("path", j_str(path))
+        params.push("preset", j_str(preset))
+        params.push("samples", j_i64(1i64))
+        params.push("width", j_i64(160i64))
+        let rr: Result<std.json.Value, str> = try { .Ok(eng.dispatch("render.frame", params.finish())?) } catch { BenchError { message, .. } => .Err(message) }
+        match rr {
+            .Ok(_) => {}
+            .Err(e) => {
+                report.add(Metric.skipped(scene_name, metric, "${engine} warm-up failed: ${e}"))
+                ok = false
+            }
+        }
+    }
+    ok
+}
+
+// --- timing ---------------------------------------------------------------------------------
+
+pub fn median_ms(repeat: u64, f: () -> () fails E) -> f64 needs { BenchOs } fails { E } {
+    let runs: u64 = if repeat < 1u64 { 1u64 } else { repeat }
+    let samples = Vec.with_capacity<f64>(runs)
+    let i: u64 = 0u64
+    while i < runs {
+        let t = now_mono_ns()
+        f()?
+        samples.push(ms_elapsed_ms(t))
+        i = i + 1u64
+    }
+    median(samples)
+}
+
+pub fn median(samples: Vec<f64>) -> f64 {
+    if samples.is_empty() {
+        return 0.0f64
+    }
+    let xs = Vec.with_capacity<f64>(samples.len())
+    for x in samples {
+        xs.push(x)
+    }
+    sort_f64(mut xs)
+    let n = xs.len()
+    let mid = n / 2u64
+    if n % 2u64 == 0u64 {
+        (xs[mid - 1u64] + xs[mid]) / 2.0f64
+    } else {
+        xs[mid]
+    }
+}

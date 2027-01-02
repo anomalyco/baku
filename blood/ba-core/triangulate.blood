@@ -1,0 +1,299 @@
+namespace ba_core.triangulate
+
+// Triangulate in corner space: two loops referencing the same vertex can
+// carry different UVs and normals. Keep the usual diagonal for convex quads.
+
+priv fn tri_v3_is_zero(v: math.DVec3) -> bool {
+    v.x == 0.0f64 && v.y == 0.0f64 && v.z == 0.0f64
+}
+
+priv fn tri_v2_eq(a: math.DVec2, b: math.DVec2) -> bool {
+    a.x == b.x && a.y == b.y
+}
+
+priv fn tri_perp_dot(a: math.DVec2, b: math.DVec2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+priv fn tri_signum(x: f64) -> f64 {
+    if x > 0.0f64 {
+        return 1.0f64
+    }
+    if x < 0.0f64 {
+        return -1.0f64
+    }
+    x
+}
+
+priv fn tri_project(p: math.DVec3, axis: u64) -> math.DVec2 {
+    if axis == 0u64 {
+        return math.DVec2.new(p.y, p.z)
+    }
+    if axis == 1u64 {
+        return math.DVec2.new(p.z, p.x)
+    }
+    math.DVec2.new(p.x, p.y)
+}
+
+priv fn tri_turn(projected: [math.DVec2], orientation: f64, a: u64, b: u64, c: u64) -> f64 {
+    let pa = projected[a]
+    let pb = projected[b]
+    let pc = projected[c]
+    tri_perp_dot(pb.sub(pa), pc.sub(pa)) * orientation
+}
+
+priv fn tri_collect_points(count: u64, point: u64 -> [f32; 3]) -> Vec<math.DVec3> {
+    let points = Vec.with_capacity<math.DVec3>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let p = point(i)
+        points.push(math.DVec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64()))
+        i = i + 1u64
+    }
+    points
+}
+
+/// Triangulate a polygon with Blender's authored-mesh diagonal and winding rules.
+pub fn triangles(count: u64, point: u64 -> [f32; 3], mut output: Vec<[u64; 3]>) -> Result<(), ba_core.Error> {
+    output.clear()
+    if count < 3u64 {
+        return .Err(ba_core.err("invalid polygon"))
+    }
+    if count == 3u64 {
+        output.push([0u64, 1u64, 2u64])
+        return .Ok(())
+    }
+    let points = tri_collect_points(count, point)
+    tessellate_points(false, move points, mut output)
+}
+
+// Evaluated Geometry Nodes output has a stricter contract than authored
+// Blender meshes, which can contain folded quads and collapsed faces.
+pub fn checked_triangles(count: u64, point: u64 -> [f32; 3], mut output: Vec<[u64; 3]>) -> Result<(), ba_core.Error> {
+    output.clear()
+    if count < 3u64 {
+        return .Err(ba_core.err("invalid polygon"))
+    }
+    if count == 3u64 {
+        output.push([0u64, 1u64, 2u64])
+        return .Ok(())
+    }
+    let points = tri_collect_points(count, point)
+    tessellate_points(true, move points, mut output)
+}
+
+priv fn tessellate_points(strict: bool, move points: Vec<math.DVec3>, mut output: Vec<[u64; 3]>) -> Result<(), ba_core.Error> {
+    let count = points.len()
+    let origin = points[0]
+    if !strict && count == 4u64 {
+        // Blender tests the two 3D triangle normals across diagonal 0-2.
+        // Projecting a folded quad first can turn it into a bow tie.
+        let b = points[1u64].sub(origin)
+        let c = points[2u64].sub(origin)
+        let d = points[3u64].sub(origin)
+        let left = b.cross(c)
+        let right = c.cross(d)
+        let left_zero = tri_v3_is_zero(left)
+        let right_zero = tri_v3_is_zero(right)
+        let flip = left.dot(right) < 0.0f64
+        if !flip && (left_zero || right_zero) {
+            let lhs = b.cross(d)
+            let rhs = c.sub(b).cross(d.sub(b))
+            if lhs.dot(rhs) > 0.0f64 {
+                flip = true
+            }
+        }
+        if flip {
+            output.push([0u64, 1u64, 3u64])
+            output.push([1u64, 2u64, 3u64])
+        } else {
+            output.push([0u64, 1u64, 2u64])
+            output.push([0u64, 2u64, 3u64])
+        }
+        return .Ok(())
+    }
+    // Translation-invariant Newell vector accumulated in double precision.
+    let area = math.DVec3.ZERO
+    let ni: u64 = 1u64
+    while ni < count - 1u64 {
+        let pi = points[ni].sub(origin)
+        let pj = points[ni + 1u64].sub(origin)
+        area = area.add(pi.cross(pj))
+        ni = ni + 1u64
+    }
+    let abs_area = area.abs()
+    let a = abs_area.x
+    let b = abs_area.y
+    let c = abs_area.z
+    let axis: u64 = if a >= b && a >= c {
+        0u64
+    } else if b >= c {
+        1u64
+    } else {
+        2u64
+    }
+    let area_axis: f64 = if axis == 0u64 {
+        area.x
+    } else if axis == 1u64 {
+        area.y
+    } else {
+        area.z
+    }
+    let projected = Vec.with_capacity<math.DVec2>(count)
+    let pi0: u64 = 0u64
+    while pi0 < count {
+        projected.push(tri_project(points[pi0], axis))
+        pi0 = pi0 + 1u64
+    }
+    if area_axis == 0.0f64 {
+        if strict {
+            return .Err(ba_core.err("degenerate polygon"))
+        }
+        // No preferred projection. Retain the n-2 loop triangles just as
+        // Blender does, even when all positions coincide. Distinct loops
+        // may carry seams and connect to non-collapsed neighboring faces.
+        let fi: u64 = 1u64
+        while fi < count - 1u64 {
+            output.push([0u64, fi, fi + 1u64])
+            fi = fi + 1u64
+        }
+        return .Ok(())
+    }
+    let orientation = tri_signum(area_axis)
+    let proj = projected.view_of()
+    let convex = true
+    let ci0: u64 = 0u64
+    while ci0 < count {
+        if !(tri_turn(proj, orientation, ci0, (ci0 + 1u64) % count, (ci0 + 2u64) % count) > 0.0f64) {
+            convex = false
+            break
+        }
+        ci0 = ci0 + 1u64
+    }
+    if convex {
+        let ci1: u64 = 2u64
+        while ci1 < count {
+            if !(tri_turn(proj, orientation, 0u64, 1u64, ci1) > 0.0f64) {
+                convex = false
+                break
+            }
+            ci1 = ci1 + 1u64
+        }
+    }
+    if convex {
+        let ci2: u64 = 1u64
+        while ci2 < count - 1u64 {
+            if !(tri_turn(proj, orientation, 0u64, ci2, ci2 + 1u64) > 0.0f64) {
+                convex = false
+                break
+            }
+            ci2 = ci2 + 1u64
+        }
+    }
+    if convex {
+        let fi: u64 = 1u64
+        while fi < count - 1u64 {
+            output.push([0u64, fi, fi + 1u64])
+            fi = fi + 1u64
+        }
+        return .Ok(())
+    }
+    // A consistent local turn alone does not exclude double winding.
+    // Reject proper crossings before clipping non-convex rings.
+    if strict {
+        let ai: u64 = 0u64
+        while ai < count {
+            let b_idx = (ai + 1u64) % count
+            let ci: u64 = ai + 2u64
+            while ci < count {
+                let d_idx = (ci + 1u64) % count
+                let t1 = tri_turn(proj, orientation, ai, b_idx, ci)
+                let t2 = tri_turn(proj, orientation, ai, b_idx, d_idx)
+                let t3 = tri_turn(proj, orientation, ci, d_idx, ai)
+                let t4 = tri_turn(proj, orientation, ci, d_idx, b_idx)
+                if t1 * t2 < 0.0f64 && t3 * t4 < 0.0f64 {
+                    return .Err(ba_core.err("self-intersecting polygon"))
+                }
+                ci = ci + 1u64
+            }
+            ai = ai + 1u64
+        }
+    }
+    let ring = Vec.with_capacity<u64>(count)
+    let ri: u64 = 0u64
+    while ri < count {
+        ring.push(ri)
+        ri = ri + 1u64
+    }
+    let cursor: u64 = 0u64
+    while ring.len() > 3u64 {
+        let n = ring.len()
+        let ear: Option<u64> = .None
+        let flat: Option<u64> = .None
+        let offset: u64 = 0u64
+        while offset < n {
+            let index = (cursor + offset) % n
+            let a_idx = ring[(index + n - 1u64) % n]
+            let b_idx = ring[index]
+            let c_idx = ring[(index + 1u64) % n]
+            let winding = tri_turn(proj, orientation, a_idx, b_idx, c_idx)
+            if winding <= 0.0f64 {
+                if winding == 0.0f64 && flat.is_none() {
+                    flat = .Some(index)
+                }
+                offset = offset + 1u64
+                continue
+            }
+            let blocked = false
+            let pi: u64 = 0u64
+            while pi < ring.len() {
+                let p_idx = ring[pi]
+                let pp = proj[p_idx]
+                if !tri_v2_eq(pp, proj[a_idx])
+                    && !tri_v2_eq(pp, proj[b_idx])
+                    && !tri_v2_eq(pp, proj[c_idx])
+                    && tri_turn(proj, orientation, a_idx, b_idx, p_idx) >= 0.0f64
+                    && tri_turn(proj, orientation, b_idx, c_idx, p_idx) >= 0.0f64
+                    && tri_turn(proj, orientation, c_idx, a_idx, p_idx) >= 0.0f64
+                {
+                    blocked = true
+                    break
+                }
+                pi = pi + 1u64
+            }
+            if !blocked {
+                ear = .Some(index)
+                break
+            }
+            offset = offset + 1u64
+        }
+        if strict && ear.is_none() {
+            return .Err(ba_core.err("self-intersecting polygon"))
+        }
+        // Only after trying every positive-area ear may we clip a flat
+        // boundary corner. For overlapping rings with no simple interior,
+        // finish in boundary order. Each step still cancels one internal
+        // diagonal and consumes one corner; never discard the whole face.
+        let chosen: u64 = match ear {
+            .Some(v) => v,
+            .None => match flat {
+                .Some(v) => v,
+                .None => cursor,
+            },
+        }
+        let prev_idx = ring[(chosen + n - 1u64) % n]
+        let next_idx = ring[(chosen + 1u64) % n]
+        let center_idx = ring[chosen]
+        output.push([prev_idx, center_idx, next_idx])
+        let _ = ring.try_remove(chosen)
+        cursor = chosen % (n - 1u64)
+    }
+    if strict {
+        let rem = tri_turn(proj, orientation, ring[0], ring[1], ring[2])
+        if !(rem > 0.0f64) {
+            return .Err(ba_core.err("degenerate polygon remainder"))
+        }
+    }
+    output.push([ring[0], ring[1], ring[2]])
+    .Ok(())
+}

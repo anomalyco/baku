@@ -47,7 +47,7 @@ pub fn Binding.stamp(project: Binding) -> i64 needs { std.sys.Fs } fails { Remot
     stamp_of(project.dir.clone())?
 }
 
-pub fn Binding.head(project: Binding) -> str needs { ba_bridge.Bridge } fails { RemoteEditError } {
+pub fn Binding.head(project: Binding) -> str needs { std.sys.Fs, ba_edit.EditOs } fails { RemoteEditError } {
     head_hash(project.dir.clone())?
 }
 
@@ -57,7 +57,7 @@ pub fn Binding.load(
     builds: Builds,
     stamp_ns: i64,
     previous: Option<Cut>,
-) -> Cut needs { std.sys.Fs, ba_bridge.Bridge }  fails { RemoteEditError } {
+) -> Cut needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia }  fails { RemoteEditError } {
     let info = project_open_inspect(dir.clone())?
     let head = head_hash(dir.clone())?
     let timeline = parse_timeline(info.inspect.clone(), info.name.clone(), info.revision)
@@ -178,7 +178,7 @@ pub fn Binding.load(
     })
 }
 
-pub fn Binding.refresh(mut b: Binding, project_id: str, metadata: bool) needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
+pub fn Binding.refresh(mut b: Binding, project_id: str, metadata: bool) needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { RemoteEditError } {
     let stamp = stamp_of(b.dir.clone())?
     let need = b.dirty || stamp != b.cut.stamp_ns
     if !need && metadata {
@@ -195,7 +195,7 @@ pub fn Binding.refresh(mut b: Binding, project_id: str, metadata: bool) needs { 
     ()
 }
 
-pub fn Binding.source(b: Binding, shot: str, from: str) -> AddSource needs { std.sys.Fs, ba_bridge.Bridge }  fails { RemoteEditError } {
+pub fn Binding.source(b: Binding, shot: str, from: str) -> AddSource needs {}  fails { RemoteEditError } {
     let cut = b.cut.clone()
     // Re-inspect is represented by the immutable current timeline captured by load.
     match cut.timeline.shots.get_cloned(shot.clone()) {
@@ -269,7 +269,7 @@ pub struct Registry {
     pub output_in_use: u64,
 }
 
-pub fn Registry.open(roots: Vec<str>, read_only: bool, host: str) -> Registry needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
+pub fn Registry.open(roots: Vec<str>, read_only: bool, host: str) -> Registry needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { RemoteEditError } {
     let projects = std.BTreeMap.new<str, Binding>()
     for root in roots {
         let dir = try { std.sys.Fs.resolve(root)? } catch { _ => fail edit_error("cannot open project") }
@@ -327,7 +327,7 @@ pub fn Registry.handle(
     control: bool,
     allowed: bool,
     frame: [u8],
-) -> Vec<u8> needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { RemoteEditError } {
     let call = match parse_bku1_request(frame) {
         .Ok(c) => c,
         .Err(s) => fail edit_error(s),
@@ -421,7 +421,7 @@ priv fn dispatch(
     client_idx: Option<u64>,
     editable: bool,
     allowed: bool,
-) -> EditReply needs { std.sys.Fs, ba_bridge.Bridge }  fails { RemoteEditError } {
+) -> EditReply needs { std.sys.Fs, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia }  fails { RemoteEditError } {
     if call.op == OP_EDIT_LIST_PROJECTS {
         let projects = Vec.new<EditCard>()
         let left: u64 = REGISTRY_POSTER_BUDGET
@@ -510,10 +510,7 @@ priv fn dispatch(
             idx = idx + 1u64
         }
         let req_json = "{\"base_revision\":${call.expected_rev},\"request_id\":${json_quote(call.client_op_id)},\"request_hash_hex\":${json_quote(req_hash)},\"action\":\"apply\",\"params\":{\"ops\":[${op_text}],\"op\":${op_text}},\"request\":[${arr}]}"
-        let payload = Vec.new<u8>()
-        push_lp_text(mut payload, b.dir.clone())
-        push_lp_text(mut payload, req_json)
-        let out = engine_media(2u8, payload)?
+        let out = project_apply_resolved(b.dir.clone(), req_json)?
         let parsed: Option<std.json.Value> = try {
             Option<std.json.Value>.Some(std.json.Value.parse_bytes(out)?)
         } catch {
@@ -721,7 +718,7 @@ pub fn EditHub.new() -> EditHub {
     }
 }
 
-pub fn EditHub.open(mut h: EditHub, roots: Vec<str>, read_only: bool, host: str) -> u64 needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
+pub fn EditHub.open(mut h: EditHub, roots: Vec<str>, read_only: bool, host: str) -> u64 needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { RemoteEditError } {
     let registry = Registry.open(roots, read_only, host)?
     let handle = h.next_registry
     h.next_registry = handle + 1u64
@@ -763,7 +760,7 @@ pub fn EditHub.handle_call(
     control: bool,
     allowed: bool,
     frame: [u8],
-) -> Vec<u8> needs { std.sys.Fs, ba_bridge.Bridge } fails { RemoteEditError } {
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { RemoteEditError } {
     if !h.registries.contains(handle) {
         fail edit_error("unknown remote edit registry handle ${handle}")
     }

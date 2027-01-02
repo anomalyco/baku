@@ -1,0 +1,573 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.scene.lint
+
+priv const FRAME_LIMIT: i64 = 1048574i64
+
+priv fn bad_frames() -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(
+        "Invalid frames",
+        "Use --frames START:END [--step N], one frame or a JSON frame array (-1048574..1048574)"
+    )
+}
+
+priv fn frame_in_range(n: i64) -> bool {
+    n >= -FRAME_LIMIT && n <= FRAME_LIMIT
+}
+
+priv fn check_frame(n: i64) -> Result<i32, ba_protocol.CommandError> {
+    if !frame_in_range(n) {
+        return .Err(bad_frames())
+    }
+    .Ok(n.to_i32())
+}
+
+priv fn has_glob(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 42u8 || b == 63u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn str_starts_with(s: str, p: str) -> bool {
+    if s.len() < p.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < p.len() {
+        if s.byte(i) != p.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn str_contains(s: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if s.len() < needle.len() {
+        return false
+    }
+    let limit = s.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched = true
+        while j < needle.len() {
+            if s.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn str_in(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn object_filter(params: std.json.Value) -> Result<(bool, Vec<str>), ba_protocol.CommandError> {
+    let opt = ba_commands.jv.opt_str_list(params, "objects")?
+    match opt {
+        .Some(xs) => .Ok((true, xs)),
+        .None => .Ok((false, Vec.new<str>()))
+    }
+}
+
+priv fn collect_object_names(
+    e: ba_commands.dom.NativeEngine,
+    params: std.json.Value
+) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let (use_filter, filter_names) = object_filter(params)?
+    let names = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < e.doc.objects.len() {
+        let ty = e.doc.objects[i].obj_type
+        let name = e.doc.objects[i].name
+        if ty == "MESH" || ty == "ARMATURE" {
+            let include = if use_filter {
+                str_in(filter_names.view_of(), name)
+            } else {
+                true
+            }
+            if include {
+                names.push(name.clone())
+            }
+        }
+        i += 1u64
+    }
+    ba_commands.jv.sort_strs(mut names)
+    ba_commands.jv.dedup_sorted_strs(mut names)
+    .Ok(names)
+}
+
+priv fn validate_allowlist(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    let pairs = match ba_commands.jv.get(params, "allowlist") {
+        .Some(v) => ba_commands.jv.items(v),
+        .None => Vec.new<std.json.Value>()
+    }
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let a = ba_commands.jv.str_or(pairs[i], "a", "")
+        let b = ba_commands.jv.str_or(pairs[i], "b", "")
+        let reason = ba_commands.jv.str_or(pairs[i], "reason", "")
+        let pattern = has_glob(a) || has_glob(b)
+        let distinct = a != b
+        let reason_empty = ba_commands.jv.split_ws(reason).len() == 0u64
+        if a.len() == 0u64 || b.len() == 0u64 || (!pattern && !distinct) || reason_empty {
+            return .Err(ba_commands.jv.err_val(
+                "Allowlist entries require two distinct names or glob patterns and a reason"
+            ))
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn lint_frames(params: std.json.Value) -> Result<Option<Vec<i32>>, ba_protocol.CommandError> {
+    let step = ba_commands.jv.i64_or(params, "step", 1i64)
+    let has_step_value = ba_commands.jv.has(params, "step")
+    let str_opt = ba_commands.jv.str_at(params, "frames")
+    match str_opt {
+        .Some(s) => {
+            let split_opt = ba_commands.jv.split_once(s, ":")
+            match split_opt {
+                .Some(pair) => {
+                    let (a_s, b_s) = pair
+                    let a = match ba_commands.jv.parse_i64_opt(a_s) {
+                        .Some(n) => n,
+                        .None => return .Err(bad_frames())
+                    }
+                    let b = match ba_commands.jv.parse_i64_opt(b_s) {
+                        .Some(n) => n,
+                        .None => return .Err(bad_frames())
+                    }
+                    if !frame_in_range(a) || !frame_in_range(b) {
+                        return .Err(bad_frames())
+                    }
+                    if step < 1i64 || b < a {
+                        return .Err(bad_frames())
+                    }
+                    let list = Vec.new<i32>()
+                    let cur = a
+                    while cur <= b {
+                        list.push(cur.to_i32())
+                        let remaining = b - cur
+                        if step > remaining {
+                            break
+                        }
+                        cur += step
+                    }
+                    return .Ok(.Some(list))
+                },
+                .None => ()
+            }
+            if has_step_value {
+                return .Err(bad_frames())
+            }
+            let n = match ba_commands.jv.parse_i64_opt(s) {
+                .Some(v) => v,
+                .None => return .Err(bad_frames())
+            }
+            let frame = check_frame(n)?
+            let list = Vec.new<i32>()
+            list.push(frame)
+            return .Ok(.Some(list))
+        },
+        .None => ()
+    }
+    if has_step_value {
+        return .Err(bad_frames())
+    }
+    let fv = ba_commands.jv.get_or_null(params, "frames")
+    if ba_commands.jv.eq_val(fv, ba_commands.jv.null_v()) {
+        return .Ok(.None)
+    }
+    let num_opt = ba_commands.jv.i64_at(params, "frames")
+    match num_opt {
+        .Some(n) => {
+            let frame = check_frame(n)?
+            let list = Vec.new<i32>()
+            list.push(frame)
+            return .Ok(.Some(list))
+        },
+        .None => ()
+    }
+    let arr_opt = ba_commands.jv.opt_i32_list(params, "frames")?
+    match arr_opt {
+        .Some(list) => {
+            if list.len() == 0u64 {
+                return .Err(bad_frames())
+            }
+            let i: u64 = 0u64
+            while i < list.len() {
+                let v = list[i]
+                if v < -1048574i32 || v > 1048574i32 {
+                    return .Err(bad_frames())
+                }
+                i += 1u64
+            }
+            ba_commands.jv.sort_i32(mut list)
+            ba_commands.jv.dedup_sorted_i32(mut list)
+            .Ok(.Some(list))
+        },
+        .None => .Err(bad_frames())
+    }
+}
+
+priv fn warning_kind(message: str) -> str {
+    if str_contains(message, "unsupported modifier") || str_contains(message, "custom split normals") {
+        "unsupported_modifier"
+    } else if str_contains(message, "unsupported shader node") ||
+        str_starts_with(message, "Material '") ||
+        str_starts_with(message, "World") ||
+        str_starts_with(message, "Light") {
+        "unsupported_shader_node"
+    } else if str_starts_with(message, "Object '") {
+        "unsupported_modifier"
+    } else {
+        "unsupported_shader_node"
+    }
+}
+
+priv fn warning_object(message: str) -> Option<str> {
+    let rest = match ba_commands.jv.strip_prefix(message, "Object '") {
+        .Some(r) => r,
+        .None => return .None
+    }
+    let split_opt = ba_commands.jv.split_once(rest, "':")
+    match split_opt {
+        .Some(pair) => {
+            let (name, _) = pair
+            if name.len() > 0u64 {
+                .Some(name)
+            } else {
+                .None
+            }
+        },
+        .None => .None
+    }
+}
+
+priv fn from_uv(f: ba_commands.core.scene.lint.uv.UvFinding, frame: i32) -> ba_commands.core.scene.lint.policy.LintFinding {
+    let lf = ba_commands.core.scene.lint.policy.LintFinding.new(f.rule, f.category, f.severity, f.message)
+    if f.object.len() > 0u64 {
+        lf.object = .Some(f.object.clone())
+    }
+    if f.other.len() > 0u64 {
+        lf.other = .Some(f.other.clone())
+    }
+    lf.frame = .Some(frame)
+    lf.value = .Some(f.value)
+    lf.threshold = .Some(f.threshold)
+    lf.details = f.details.clone()
+    lf
+}
+
+priv fn from_geom(f: ba_commands.core.scene.lint.geom.GeomFinding) -> ba_commands.core.scene.lint.policy.LintFinding {
+    let lf = ba_commands.core.scene.lint.policy.LintFinding.new(f.rule, f.category, f.severity, f.message)
+    if f.object.len() > 0u64 {
+        lf.object = .Some(f.object.clone())
+    }
+    lf.other = f.other.clone()
+    lf.frame = .Some(f.frame)
+    lf.location = f.location
+    lf.value = f.value
+    lf.threshold = f.threshold
+    lf.details = f.details.clone()
+    lf
+}
+
+priv fn from_rig(f: ba_commands.core.scene.lint.rig.RigFinding) -> ba_commands.core.scene.lint.policy.LintFinding {
+    let lf = ba_commands.core.scene.lint.policy.LintFinding.new(f.rule, f.category, f.severity, f.message)
+    if f.object.len() > 0u64 {
+        lf.object = .Some(f.object.clone())
+    }
+    if f.other.len() > 0u64 {
+        lf.other = .Some(f.other.clone())
+    }
+    lf.frame = .Some(f.frame)
+    lf.location = .Some([f.location[0].to_f64(), f.location[1].to_f64(), f.location[2].to_f64()])
+    lf.value = .Some(f.value)
+    lf.threshold = .Some(f.threshold)
+    lf.details = f.details.clone()
+    lf
+}
+
+priv fn collect_geom(
+    e: ba_commands.dom.NativeEngine,
+    object_names: [str],
+    frame: i32
+) -> Vec<ba_commands.core.scene.lint.geom.GeomFinding> {
+    let meshes = Vec.new<ba_commands.core.scene.lint.geom.Mesh>()
+    let i: u64 = 0u64
+    while i < e.doc.objects.len() {
+        let obj = e.doc.objects[i].clone()
+        if obj.obj_type == "MESH" && (object_names.is_empty() || str_in(object_names, obj.name)) {
+            if e.mesh_idx_by_id(obj.data_id) is .Some(mi) {
+                let md = e.doc.meshes[mi].clone()
+                let wm = e.world_matrix_of(obj.name)
+                let pts = Vec.with_capacity<ba_commands.math.Vec3>(md.geom.positions.len())
+                let vi: u64 = 0u64
+                while vi < md.geom.positions.len() {
+                    let lp = ba_commands.math.Vec3.from_f32(md.geom.positions[vi])
+                    pts.push(wm.transform_point(lp))
+                    vi += 1u64
+                }
+                let tri_res = ba_commands.dom.MeshGeometry.triangulate(md.geom)
+                let tris = tri_res.0
+                let faces = Vec.with_capacity<[u64; 3]>(tris.len())
+                let qf = Vec.with_capacity<bool>(tris.len())
+                let ti: u64 = 0u64
+                while ti < tris.len() {
+                    let t = tris[ti]
+                    faces.push([t[0].to_u64(), t[1].to_u64(), t[2].to_u64()])
+                    qf.push(false)
+                    ti += 1u64
+                }
+                let surf = ba_commands.core.scene.lint.geom.Surface.new(pts, faces)
+                let bnd = surf.bounds
+                let sig = ba_commands.core.scene.lint.geom.geometry_signature(pts, faces)
+                let sc = ba_commands.math.Vec3.from_f32(obj.scale)
+                meshes.push(ba_commands.core.scene.lint.geom.Mesh {
+                    part: .None,
+                    name: obj.name.clone(),
+                    bounds: bnd,
+                    animated: obj.action.is_some(),
+                    signature: .Some(sig),
+                    missing: false,
+                    points: pts,
+                    faces: faces,
+                    quad_first: qf,
+                    surface: surf,
+                    authored: .None,
+                    object_scale: sc
+                })
+            }
+        }
+        i += 1u64
+    }
+    let unit_scale: f64 = match e.active_scene_data() {
+        .Ok(sc) => if sc.unit_scale > 0.0f32 { sc.unit_scale.to_f64() } else { 1.0 },
+        .Err(_) => 1.0,
+    }
+    ba_commands.core.scene.lint.geom.lint_all(meshes, .None, frame, unit_scale * 1000.0)
+}
+
+priv fn eval_frame(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+    frame: i32,
+    object_names: [str],
+    rig: bool,
+    set_frame: bool
+) -> Result<Vec<ba_commands.core.scene.lint.policy.LintFinding>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if set_frame {
+        let set_res = ctx.engine.frame_set(frame)
+        match set_res {
+            .Ok(_) => (),
+            .Err(e) => return .Err(ba_commands.handlers.session.map_shim_err(e))
+        }
+    }
+    let out = Vec.new<ba_commands.core.scene.lint.policy.LintFinding>()
+    let uv = ba_commands.core.scene.lint.uv.lint(ctx.engine)
+    let i: u64 = 0u64
+    while i < uv.len() {
+        out.push(from_uv(uv[i], frame))
+        i += 1u64
+    }
+    let geom = collect_geom(ctx.engine, object_names, frame)
+    i = 0u64
+    while i < geom.len() {
+        out.push(from_geom(geom[i]))
+        i += 1u64
+    }
+    if rig {
+        let rigs = ba_commands.core.scene.lint.rig.check(ctx.engine, params, object_names, frame)
+        i = 0u64
+        while i < rigs.len() {
+            out.push(from_rig(rigs[i]))
+            i += 1u64
+        }
+    }
+    .Ok(out)
+}
+
+pub fn handle(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    validate_allowlist(params)?
+    let (use_filter, filter_names) = object_filter(params)?
+    let names = collect_object_names(ctx.engine, params)?
+    let rig = ba_commands.jv.bool_or(params, "rig", false)
+    let baseline_path = ba_commands.jv.str_at(params, "baseline")
+    let save_path = ba_commands.jv.str_at(params, "save_baseline")
+    let baseline_opt: Option<ba_commands.core.scene.lint.policy.LintBaseline> = .None
+    let save_seed: Option<ba_commands.core.scene.lint.policy.LintBaseline> = .None
+    match baseline_path {
+        .Some(p) => {
+            let b = ba_commands.core.scene.lint.policy.load_baseline(p)?
+            save_seed = .Some(b.clone())
+            baseline_opt = .Some(b)
+        },
+        .None => ()
+    }
+    let original_frame = ctx.engine.frame()
+    let original_subframe = ctx.engine.subframe()
+    let requested = lint_frames(params)?
+    let sought = false
+    let eval_frames: Vec<i32> = match requested {
+        .Some(fs) => {
+            sought = true
+            fs
+        },
+        .None => {
+            let one = Vec.new<i32>()
+            one.push(original_frame)
+            one
+        }
+    }
+    let findings = Vec.new<ba_commands.core.scene.lint.policy.LintFinding>()
+    let loop_err: Option<ba_protocol.CommandError> = .None
+    let fi: u64 = 0u64
+    while fi < eval_frames.len() {
+        if ctx.is_cancelled() {
+            loop_err = .Some(ba_commands.jv.err_cancelled("Lint was cancelled"))
+            break
+        }
+        let frame = eval_frames[fi]
+        let res = eval_frame(mut ctx, params, frame, names.view_of(), rig, sought)
+        match res {
+            .Ok(more) => {
+                findings.append_move(move more)
+            },
+            .Err(e) => {
+                loop_err = .Some(e)
+                break
+            }
+        }
+        fi += 1u64
+    }
+    let restore_err: Option<ba_protocol.CommandError> = .None
+    if sought {
+        let rr = ctx.engine.frame_set_subframe(original_frame, original_subframe)
+        match rr {
+            .Ok(_) => (),
+            .Err(e) => {
+                restore_err = .Some(ba_commands.handlers.session.map_shim_err(e))
+            }
+        }
+    }
+    match loop_err {
+        .Some(e) => return .Err(e),
+        .None => ()
+    }
+    match restore_err {
+        .Some(e) => return .Err(e),
+        .None => ()
+    }
+    let fpi: u64 = 0u64
+    while fpi < findings.len() {
+        findings[fpi].fingerprint = ba_commands.core.scene.lint.policy.finding_fingerprint(findings[fpi])
+        fpi += 1u64
+    }
+    match save_path {
+        .Some(path) => {
+            let to_save = match save_seed {
+                .Some(b) => b,
+                .None => ba_commands.core.scene.lint.policy.LintBaseline.new()
+            }
+            let si: u64 = 0u64
+            while si < findings.len() {
+                let fi = findings[si]
+                let val = match fi.value {
+                    .Some(v) => v,
+                    .None => 0.0f64,
+                }
+                if std.f64.is_finite(val) {
+                    let key = ba_commands.core.scene.lint.policy.finding_key(fi)
+                    let is_err = fi.severity == "error"
+                    to_save.add(key, val, is_err)
+                }
+                si += 1u64
+            }
+            ba_commands.path.ensure_parent(path)?
+            let key_opt = ctx.state.before_file_write(path, ctx.config.file_rollback_max_bytes)?
+            let save_res = ba_commands.core.scene.lint.policy.save_baseline(path, to_save)
+            match save_res {
+                .Ok(_) => {
+                    match key_opt {
+                        .Some(key) => ctx.state.after_file_write(key),
+                        .None => ()
+                    }
+                },
+                .Err(e) => return .Err(e)
+            }
+        },
+        .None => ()
+    }
+    match baseline_opt {
+        .Some(b) => {
+            findings = ba_commands.core.scene.lint.policy.filter_baseline(b, mut findings)
+        },
+        .None => ()
+    }
+    let warnings = ctx.engine.warnings()
+    let wi: u64 = 0u64
+    while wi < warnings.len() {
+        let msg = warnings[wi]
+        let include = true
+        match warning_object(msg) {
+            .Some(name) => {
+                if use_filter && !str_in(filter_names.view_of(), name) {
+                    include = false
+                }
+            },
+            .None => ()
+        }
+        if include {
+            let kind = warning_kind(msg)
+            findings.push(ba_commands.core.scene.lint.policy.LintFinding.new(kind, "engine", "warning", msg))
+        }
+        wi += 1u64
+    }
+    let policy = ba_commands.core.scene.lint.policy.LintPolicy.from_params(params)
+    let lint_targets = ba_commands.core.scene.lint.policy.select_targets(ctx.engine, params)?
+    let _ = policy.count_materials(ctx.engine, params, lint_targets.view_of())
+    let kept = Vec.new<ba_commands.core.scene.lint.policy.LintFinding>()
+    let ki: u64 = 0u64
+    while ki < findings.len() {
+        let code = findings[ki].rule
+        if policy.keep(code) {
+            kept.push(findings[ki].clone())
+        }
+        ki += 1u64
+    }
+    findings = kept
+    let fail_on = ba_commands.jv.str_or(params, "fail_on", "")
+    let output = ba_commands.core.scene.lint.policy.format_output(findings.view_of(), policy, fail_on)
+    let frames_json = ba_commands.jv.i32_list_v(eval_frames.view_of())
+    ba_commands.jv.set(mut output, "frames", move frames_json)
+    let final_output = policy.receipt(move output)
+    .Ok(final_output)
+}

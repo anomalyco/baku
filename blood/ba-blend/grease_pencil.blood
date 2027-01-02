@@ -1,0 +1,2603 @@
+namespace ba_blend
+
+// Blender 4.3-5.3 Grease Pencil v3 (ID_GP / GreasePencil) SDNA reader.
+// Reads layer trees, keyframe maps, lazy drawings from AttributeStorage or
+// CustomData, MaterialGPencilStyle and core GPv3 modifier records.
+
+// GreasePencil.flag
+pub const GREASE_PENCIL_ANIM_CHANNEL_EXPANDED: u32 = 1u32 << 0u32
+pub const GREASE_PENCIL_AUTOLOCK_LAYERS: u32 = 1u32 << 1u32
+pub const GREASE_PENCIL_STROKE_ORDER_3D: u32 = 1u32 << 2u32
+
+// GreasePencilLayerTreeNode.flag
+pub const GP_LAYER_TREE_NODE_HIDE: u32 = 1u32 << 0u32
+pub const GP_LAYER_TREE_NODE_LOCKED: u32 = 1u32 << 1u32
+pub const GP_LAYER_TREE_NODE_SELECT: u32 = 1u32 << 2u32
+pub const GP_LAYER_TREE_NODE_MUTE: u32 = 1u32 << 3u32
+pub const GP_LAYER_TREE_NODE_USE_LIGHTS: u32 = 1u32 << 4u32
+pub const GP_LAYER_TREE_NODE_HIDE_ONION_SKINNING: u32 = 1u32 << 5u32
+pub const GP_LAYER_TREE_NODE_EXPANDED: u32 = 1u32 << 6u32
+pub const GP_LAYER_TREE_NODE_HIDE_MASKS: u32 = 1u32 << 7u32
+pub const GP_LAYER_TREE_NODE_DISABLE_MASKS_IN_VIEWLAYER: u32 = 1u32 << 8u32
+pub const GP_LAYER_TREE_NODE_IGNORE_LOCKED_MATERIALS: u32 = 1u32 << 9u32
+
+// GreasePencilFrame.flag
+pub const GP_FRAME_SELECTED: u32 = 1u32 << 0u32
+pub const GP_FRAME_IMPLICIT_HOLD: u32 = 1u32 << 1u32
+
+// GreasePencilLayerMask.flag
+pub const GP_LAYER_MASK_HIDE: u16 = 1u16 << 0u16
+pub const GP_LAYER_MASK_INVERT: u16 = 1u16 << 1u16
+
+// Object.dtx
+pub const OB_USE_GPENCIL_LIGHTS: i64 = 1i64 << 10i64
+
+// MaterialGPencilStyle.flag
+pub const GP_MATERIAL_HIDE: i32 = 1i32 << 1i32
+pub const GP_MATERIAL_TEX_CLAMP: i32 = 1i32 << 4i32
+pub const GP_MATERIAL_FILL_TEX_MIX: i32 = 1i32 << 5i32
+pub const GP_MATERIAL_STROKE_SHOW: i32 = 1i32 << 8i32
+pub const GP_MATERIAL_FILL_SHOW: i32 = 1i32 << 9i32
+pub const GP_MATERIAL_STROKE_TEX_MIX: i32 = 1i32 << 11i32
+pub const GP_MATERIAL_DISABLE_STENCIL: i32 = 1i32 << 12i32
+pub const GP_MATERIAL_IS_STROKE_HOLDOUT: i32 = 1i32 << 13i32
+pub const GP_MATERIAL_IS_FILL_HOLDOUT: i32 = 1i32 << 14i32
+
+// GreasePencilModifierInfluenceFlag
+pub const GP_INFLUENCE_INVERT_LAYER_FILTER: i32 = 1i32 << 0i32
+pub const GP_INFLUENCE_USE_LAYER_PASS_FILTER: i32 = 1i32 << 1i32
+pub const GP_INFLUENCE_INVERT_LAYER_PASS_FILTER: i32 = 1i32 << 2i32
+pub const GP_INFLUENCE_INVERT_MATERIAL_FILTER: i32 = 1i32 << 3i32
+pub const GP_INFLUENCE_USE_MATERIAL_PASS_FILTER: i32 = 1i32 << 4i32
+pub const GP_INFLUENCE_INVERT_MATERIAL_PASS_FILTER: i32 = 1i32 << 5i32
+pub const GP_INFLUENCE_INVERT_VERTEX_GROUP: i32 = 1i32 << 6i32
+pub const GP_INFLUENCE_USE_CUSTOM_CURVE: i32 = 1i32 << 7i32
+pub const GP_INFLUENCE_USE_LAYER_GROUP_FILTER: i32 = 1i32 << 8i32
+
+// CurveType
+pub const CURVE_TYPE_CATMULL_ROM: i8 = 0i8
+pub const CURVE_TYPE_POLY: i8 = 1i8
+pub const CURVE_TYPE_BEZIER: i8 = 2i8
+pub const CURVE_TYPE_NURBS: i8 = 3i8
+
+// Blender 5.1.24 migrated show_stroke / show_fill from MaterialGPencilStyle
+// onto per-curve hide_stroke and fill_id attributes.
+pub const STROKE_FILL_ATTR_VERSION_MAJOR: u32 = 501u32
+pub const STROKE_FILL_ATTR_VERSION_MINOR: i64 = 24i64
+pub const STROKE_FILL_ATTR_VERSION: (u32, i64) = (501u32, 24i64)
+
+// AttrType (Blender 5.0+ AttributeStorage)
+priv const GP_DT_BOOL: i16 = 0i16
+priv const GP_DT_INT8: i16 = 1i16
+priv const GP_DT_INT32: i16 = 3i16
+priv const GP_DT_FLOAT: i16 = 5i16
+priv const GP_DT_FLOAT2: i16 = 6i16
+priv const GP_DT_FLOAT3: i16 = 7i16
+priv const GP_DT_COLOR_BYTE: i16 = 9i16
+priv const GP_DT_COLOR_FLOAT: i16 = 10i16
+priv const GP_DT_FLOAT4: i16 = 13i16
+
+// AttrDomain
+priv const GP_DOMAIN_POINT: i8 = 0i8
+priv const GP_DOMAIN_CURVE: i8 = 4i8
+priv const GP_DOMAIN_LAYER: i8 = 6i8
+
+// CustomData layer types (4.3-4.5 fallback and MDeformVert)
+priv const GP_CD_MDEFORMVERT: i64 = 2i64
+priv const GP_CD_PROP_FLOAT: i64 = 10i64
+priv const GP_CD_PROP_INT32: i64 = 11i64
+priv const GP_CD_PROP_BYTE_COLOR: i64 = 17i64
+priv const GP_CD_PROP_FLOAT4: i64 = 24i64
+priv const GP_CD_PROP_INT8: i64 = 45i64
+priv const GP_CD_PROP_COLOR: i64 = 47i64
+priv const GP_CD_PROP_FLOAT3: i64 = 48i64
+priv const GP_CD_PROP_FLOAT2: i64 = 49i64
+priv const GP_CD_PROP_BOOL: i64 = 50i64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GpCapType {
+    Round,
+    Flat,
+}
+
+pub fn GpCapType.default() -> GpCapType {
+    return GpCapType.Round
+}
+
+pub fn GpCapType.from_i8(v: i8) -> GpCapType {
+    if v == 1i8 {
+        return GpCapType.Flat
+    }
+    return GpCapType.Round
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GpBlendMode {
+    Regular,
+    HardLight,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+}
+
+pub fn GpBlendMode.default() -> GpBlendMode {
+    return GpBlendMode.Regular
+}
+
+pub fn GpBlendMode.from_i64(v: i64) -> GpBlendMode {
+    if v == 1i64 {
+        return GpBlendMode.HardLight
+    }
+    if v == 2i64 {
+        return GpBlendMode.Add
+    }
+    if v == 3i64 {
+        return GpBlendMode.Subtract
+    }
+    if v == 4i64 {
+        return GpBlendMode.Multiply
+    }
+    if v == 5i64 {
+        return GpBlendMode.Divide
+    }
+    return GpBlendMode.Regular
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct GpFrame {
+    pub drawing_index: i32
+    pub flag: u32
+    pub implicit_hold: bool
+    pub key_type: i8
+}
+
+pub fn GpFrame.is_end(f: GpFrame) -> bool {
+    return f.drawing_index < 0i32
+}
+
+@derive(Eq, Hash, Show)
+pub struct GpLayerMask {
+    pub layer_name: str
+    pub hide: bool
+    pub invert: bool
+}
+
+pub struct GpLayerGroup {
+    pub old: u64
+    pub name: str
+    pub parent: Option<u64>
+    pub flag: u32
+    pub hidden: bool
+    pub visible: bool
+    pub color_tag: i8
+}
+
+pub struct GpLayer {
+    pub old: u64
+    pub index: u64
+    pub name: str
+    pub parent_group: Option<u64>
+    pub flag: u32
+    pub hidden: bool
+    pub visible: bool
+    pub use_lights: bool
+    pub use_masks: bool
+    pub opacity: f32
+    pub blend_mode: GpBlendMode
+    pub masks: Vec<GpLayerMask>
+    pub parent: u64
+    pub parent_bone: str
+    pub parent_inv: [[f32; 4]; 4]
+    pub translation: [f32; 3]
+    pub rotation: [f32; 3]
+    pub scale: [f32; 3]
+    pub view_layer_name: str
+    pub pass_index: i32
+    pub radius_offset: f32
+    pub tint_color: [f32; 4]
+    pub frames: Vec<(i32, GpFrame)>
+}
+
+pub fn GpLayer.frame_at(layer: GpLayer, frame_number: i32) -> Option<(i32, GpFrame)> {
+    let lo = 0u64
+    let hi = layer.frames.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let key_mid = layer.frames[mid].0
+        if key_mid <= frame_number {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return .None
+    }
+    let key = layer.frames[lo - 1u64].0
+    let frame = layer.frames[lo - 1u64].1
+    if frame.is_end() {
+        return .None
+    }
+    return .Some((key, frame))
+}
+
+pub fn GpLayer.drawing_index_at(layer: GpLayer, frame_number: i32) -> Option<u64> {
+    let found = layer.frame_at(frame_number)
+    if found is .None {
+        return .None
+    }
+    let .Some(pair) = found else {
+        return .None
+    }
+    let frame = pair.1
+    if frame.drawing_index < 0i32 {
+        return .None
+    }
+    return .Some(frame.drawing_index.to_u64())
+}
+
+pub struct GreasePencil {
+    pub old: u64
+    pub name: str
+    pub flag: u32
+    pub stroke_order_3d: bool
+    pub layers: Vec<GpLayer>
+    pub groups: Vec<GpLayerGroup>
+    pub drawing_ptrs: Vec<u64>
+    pub materials: Vec<u64>
+    pub vertex_group_names: Vec<str>
+    pub file_version: (u32, i64)
+}
+
+pub fn GreasePencil.uses_attribute_stroke_fill(gp: GreasePencil) -> bool {
+    let ver_major = gp.file_version.0
+    let ver_minor = gp.file_version.1
+    if ver_major > STROKE_FILL_ATTR_VERSION_MAJOR {
+        return true
+    }
+    if ver_major < STROKE_FILL_ATTR_VERSION_MAJOR {
+        return false
+    }
+    return ver_minor >= STROKE_FILL_ATTR_VERSION_MINOR
+}
+
+pub fn GreasePencil.layer_in_group(gp: GreasePencil, layer: GpLayer, group_name: str) -> bool {
+    let cur = layer.parent_group
+    while true {
+        if cur is .None {
+            break
+        }
+        let .Some(idx) = cur else {
+            break
+        }
+        if idx >= gp.groups.len() {
+            break
+        }
+        let group = gp.groups[idx]
+        if group.name == group_name {
+            return true
+        }
+        cur = group.parent
+    }
+    return false
+}
+
+pub fn GreasePencil.decode_drawing(gp: GreasePencil, blend: Blend, index: u64) -> Option<GpDrawing> {
+    if index >= gp.drawing_ptrs.len() {
+        return .None
+    }
+    let ptr = gp.drawing_ptrs[index]
+    if ptr == 0u64 {
+        return .Some(gp_drawing_default())
+    }
+    let owner_opt = blend.get(gp.old)
+    if owner_opt is .None {
+        return .None
+    }
+    let .Some(owner) = owner_opt else {
+        return .None
+    }
+    let visited = Set.new<u64>()
+    visited.insert(gp.old)
+    return gp_read_drawing_from_owner(blend, owner, ptr, mut visited)
+}
+
+pub struct GpDrawing {
+    pub old: u64
+    pub curve_offsets: Vec<u64>
+    pub positions: Vec<[f32; 3]>
+    pub radii: Vec<f32>
+    pub opacities: Vec<f32>
+    pub vertex_colors: Vec<[f32; 4]>
+    pub rotations: Vec<f32>
+    pub miter_angles: Vec<f32>
+    pub weights: Vec<Vec<(u32, f32)>>
+    pub handle_left: Option<Vec<[f32; 3]>>
+    pub handle_right: Option<Vec<[f32; 3]>>
+    pub curve_types: Vec<i8>
+    pub resolutions: Vec<i32>
+    pub cyclic: Vec<bool>
+    pub material_indices: Vec<i32>
+    pub fill_colors: Vec<[f32; 4]>
+    pub fill_opacities: Vec<f32>
+    pub fill_ids: Vec<i32>
+    pub has_fill_id_attr: bool
+    pub hide_stroke: Vec<bool>
+    pub has_hide_stroke_attr: bool
+    pub is_fill_guide: Vec<bool>
+    pub init_times: Vec<f32>
+    pub start_caps: Vec<GpCapType>
+    pub end_caps: Vec<GpCapType>
+    pub aspect_ratios: Vec<f32>
+    pub softness: Vec<f32>
+    pub u_scales: Vec<f32>
+    pub u_translations: Vec<f32>
+    pub uv_rotations: Vec<f32>
+    pub uv_translations: Vec<[f32; 2]>
+    pub uv_scales: Vec<[f32; 2]>
+}
+
+pub fn GpDrawing.default() -> GpDrawing {
+    return gp_drawing_default()
+}
+
+pub fn GpDrawing.point_count(d: GpDrawing) -> u64 {
+    return d.positions.len()
+}
+
+pub fn GpDrawing.curve_count(d: GpDrawing) -> u64 {
+    if d.curve_offsets.is_empty() {
+        return 0u64
+    }
+    return d.curve_offsets.len() - 1u64
+}
+
+pub fn GpDrawing.is_empty(d: GpDrawing) -> bool {
+    return d.curve_count() == 0u64 || d.positions.is_empty()
+}
+
+pub fn GpDrawing.curve_range(d: GpDrawing, curve: u64) -> (u64, u64) {
+    let start = d.curve_offsets[curve]
+    let end = d.curve_offsets[curve + 1u64]
+    return (start, end)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GpStrokeStyle {
+    Solid,
+    Texture,
+}
+
+pub fn GpStrokeStyle.default() -> GpStrokeStyle {
+    return GpStrokeStyle.Solid
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GpFillStyle {
+    Solid,
+    Gradient,
+    Checker,
+    Texture,
+}
+
+pub fn GpFillStyle.default() -> GpFillStyle {
+    return GpFillStyle.Solid
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GpGradientType {
+    Linear,
+    Radial,
+}
+
+pub fn GpGradientType.default() -> GpGradientType {
+    return GpGradientType.Linear
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GpMaterialMode {
+    Line,
+    Dot,
+    Square,
+}
+
+pub fn GpMaterialMode.default() -> GpMaterialMode {
+    return GpMaterialMode.Line
+}
+
+pub struct GpMaterialStyle {
+    pub stroke_image: u64
+    pub fill_image: u64
+    pub stroke_rgba: [f32; 4]
+    pub fill_rgba: [f32; 4]
+    pub mix_rgba: [f32; 4]
+    pub flag: i32
+    pub hide: bool
+    pub show_stroke: bool
+    pub show_fill: bool
+    pub tex_clamp: bool
+    pub disable_stencil: bool
+    pub stroke_holdout: bool
+    pub fill_holdout: bool
+    pub pass_index: i16
+    pub stroke_style: GpStrokeStyle
+    pub fill_style: GpFillStyle
+    pub gradient_type: GpGradientType
+    pub gradient: Option<ColorRamp>
+    pub mode: GpMaterialMode
+    pub mix_factor: f32
+    pub mix_stroke_factor: f32
+    pub texture_angle: f32
+    pub texture_scale: [f32; 2]
+    pub texture_offset: [f32; 2]
+    pub texture_pixsize: f32
+    pub alignment_mode: i16
+    pub alignment_rotation: f32
+}
+
+pub fn GpMaterialStyle.default() -> GpMaterialStyle {
+    return GpMaterialStyle {
+        stroke_image: 0u64
+        fill_image: 0u64
+        stroke_rgba: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        fill_rgba: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        mix_rgba: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        flag: GP_MATERIAL_STROKE_SHOW
+        hide: false
+        show_stroke: true
+        show_fill: false
+        tex_clamp: false
+        disable_stencil: false
+        stroke_holdout: false
+        fill_holdout: false
+        pass_index: 0i16
+        stroke_style: GpStrokeStyle.Solid
+        fill_style: GpFillStyle.Solid
+        gradient_type: GpGradientType.Linear
+        gradient: .None
+        mode: GpMaterialMode.Line
+        mix_factor: 0.0f32
+        mix_stroke_factor: 0.0f32
+        texture_angle: 0.0f32
+        texture_scale: [1.0f32, 1.0f32]
+        texture_offset: [0.0f32, 0.0f32]
+        texture_pixsize: 100.0f32
+        alignment_mode: 0i16
+        alignment_rotation: 0.0f32
+    }
+}
+
+@derive(Eq, Show)
+pub struct GpInfluence {
+    pub flag: i32
+    pub layer_name: str
+    pub material: u64
+    pub layer_pass: i32
+    pub material_pass: i32
+    pub vertex_group_name: str
+}
+
+pub fn GpInfluence.default() -> GpInfluence {
+    return GpInfluence {
+        flag: 0i32
+        layer_name: ""
+        material: 0u64
+        layer_pass: 0i32
+        material_pass: 0i32
+        vertex_group_name: ""
+    }
+}
+
+pub fn GpInfluence.invert_layer(inf: GpInfluence) -> bool {
+    return (inf.flag & GP_INFLUENCE_INVERT_LAYER_FILTER) != 0i32
+}
+
+pub fn GpInfluence.use_layer_group(inf: GpInfluence) -> bool {
+    return (inf.flag & GP_INFLUENCE_USE_LAYER_GROUP_FILTER) != 0i32
+}
+
+pub fn GpInfluence.use_layer_pass(inf: GpInfluence) -> bool {
+    return (inf.flag & GP_INFLUENCE_USE_LAYER_PASS_FILTER) != 0i32
+}
+
+pub fn GpInfluence.invert_layer_pass(inf: GpInfluence) -> bool {
+    return (inf.flag & GP_INFLUENCE_INVERT_LAYER_PASS_FILTER) != 0i32
+}
+
+pub fn GpInfluence.invert_material(inf: GpInfluence) -> bool {
+    return (inf.flag & GP_INFLUENCE_INVERT_MATERIAL_FILTER) != 0i32
+}
+
+pub fn GpInfluence.use_material_pass(inf: GpInfluence) -> bool {
+    return (inf.flag & GP_INFLUENCE_USE_MATERIAL_PASS_FILTER) != 0i32
+}
+
+pub fn GpInfluence.invert_material_pass(inf: GpInfluence) -> bool {
+    return (inf.flag & GP_INFLUENCE_INVERT_MATERIAL_PASS_FILTER) != 0i32
+}
+
+pub fn GpInfluence.invert_vertex_group(inf: GpInfluence) -> bool {
+    return (inf.flag & GP_INFLUENCE_INVERT_VERTEX_GROUP) != 0i32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GpColorMode {
+    Stroke,
+    Fill,
+    Both,
+    Hardness,
+}
+
+pub fn GpColorMode.from_i64(v: i64) -> GpColorMode {
+    if v == 0i64 {
+        return GpColorMode.Stroke
+    }
+    if v == 1i64 {
+        return GpColorMode.Fill
+    }
+    if v == 3i64 {
+        return GpColorMode.Hardness
+    }
+    return GpColorMode.Both
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct GpTimeSegment {
+    pub start: i32
+    pub end: i32
+    pub mode: i32
+    pub repeat: i32
+}
+
+pub enum GpModifierKind {
+    Opacity {
+        use_weight_as_factor: bool,
+        use_uniform_opacity: bool,
+        color_mode: GpColorMode,
+        color_factor: f32,
+        hardness_factor: f32,
+    },
+    Thickness {
+        normalize: bool,
+        weight_factor: bool,
+        thickness_fac: f32,
+        thickness: f32,
+    },
+    Offset {
+        uniform_random_scale: bool,
+        offset_mode: i32,
+        loc: [f32; 3],
+        rot: [f32; 3],
+        scale: [f32; 3],
+        stroke_loc: [f32; 3],
+        stroke_rot: [f32; 3],
+        stroke_scale: [f32; 3],
+        seed: i32,
+        stroke_step: i32,
+        stroke_start_offset: i32,
+    },
+    Noise {
+        use_random: bool,
+        full_stroke: bool,
+        factor: f32,
+        factor_strength: f32,
+        factor_thickness: f32,
+        factor_uvs: f32,
+        noise_scale: f32,
+        noise_offset: f32,
+        noise_mode: i16,
+        step: i32,
+        seed: i32,
+    },
+    Subdiv {
+        simple: bool,
+        level: i32,
+    },
+    Smooth {
+        mod_location: bool,
+        mod_strength: bool,
+        mod_thickness: bool,
+        mod_uv: bool,
+        keep_shape: bool,
+        smooth_ends: bool,
+        factor: f32,
+        step: i32,
+    },
+    Array {
+        object: u64,
+        count: i32,
+        use_offset: bool,
+        use_relative: bool,
+        use_ob_offset: bool,
+        uniform_random_scale: bool,
+        offset: [f32; 3],
+        shift: [f32; 3],
+        rnd_offset: [f32; 3],
+        rnd_rot: [f32; 3],
+        rnd_scale: [f32; 3],
+        seed: i32,
+        mat_rpl: i32,
+    },
+    Mirror {
+        object: u64,
+        axes: [bool; 3],
+    },
+    Armature {
+        object: u64,
+        deformflag: i16,
+    },
+    Lattice {
+        object: u64,
+        strength: f32,
+    },
+    Tint {
+        use_weight_as_factor: bool,
+        color_mode: GpColorMode,
+        gradient_mode: bool,
+        factor: f32,
+        radius: f32,
+        color: [f32; 3],
+        object: u64,
+        color_ramp: Option<ColorRamp>,
+    },
+    Time {
+        keep_loop: bool,
+        custom_range: bool,
+        offset: i32,
+        frame_scale: f32,
+        mode: i32,
+        sfra: i32,
+        efra: i32,
+        segments: Vec<GpTimeSegment>,
+    },
+}
+
+pub struct GpModifier {
+    pub old: u64
+    pub name: str
+    pub show_render: bool
+    pub show_viewport: bool
+    pub influence: GpInfluence
+    pub kind: GpModifierKind
+}
+
+pub fn Blend.grease_pencil(f: Blend, old: u64) -> Option<GreasePencil> {
+    return read_grease_pencil(f, old)
+}
+
+pub fn Blend.grease_pencils(f: Blend) -> Vec<GreasePencil> {
+    let out = Vec.new<GreasePencil>()
+    let values = f.ids("GP")
+    for i in 0u64..values.len() {
+        let parsed = gp_read_grease_pencil_value(f, values[i])
+        if parsed is .Some(gp) {
+            out.push(gp)
+        }
+    }
+    return out
+}
+
+pub fn read_grease_pencil(blend: Blend, old: u64) -> Option<GreasePencil> {
+    let value_opt = blend.get(old)
+    if value_opt is .None {
+        return .None
+    }
+    let .Some(value) = value_opt else {
+        return .None
+    }
+    if value.ty != "GreasePencil" {
+        return .None
+    }
+    return gp_read_grease_pencil_value(blend, value)
+}
+
+priv fn gp_read_grease_pencil_value(blend: Blend, value: Value) -> Option<GreasePencil> {
+    if value.ty != "GreasePencil" {
+        return .None
+    }
+    let flag = value.int("flag").to_u32()
+    let stroke_order_3d = (flag & GREASE_PENCIL_STROKE_ORDER_3D) != 0u32
+
+    let drawing_num_raw = gp_int_any2(value, "drawing_array_num", "drawing_array_size")
+    let drawing_num = if drawing_num_raw > 0i64 { drawing_num_raw.to_u64() } else { 0u64 }
+    let drawing_ptrs = Vec.new<u64>()
+    if drawing_num > 0u64 {
+        let ptrs = value.pointers("drawing_array")
+        let limit = if drawing_num < ptrs.len() { drawing_num } else { ptrs.len() }
+        for i in 0u64..limit {
+            drawing_ptrs.push(ptrs[i])
+        }
+    }
+
+    let mat_num_raw = gp_int_any2(value, "material_array_num", "material_array_size")
+    let mat_num = if mat_num_raw > 0i64 { mat_num_raw.to_u64() } else { 0u64 }
+    let materials = Vec.new<u64>()
+    if mat_num > 0u64 {
+        let ptrs = value.pointers("material_array")
+        let limit = if mat_num < ptrs.len() { mat_num } else { ptrs.len() }
+        for i in 0u64..limit {
+            materials.push(ptrs[i])
+        }
+    }
+
+    let vertex_group_names = Vec.new<str>()
+    let vgroups = value.list("vertex_group_names")
+    for i in 0u64..vgroups.len() {
+        vertex_group_names.push(vgroups[i].string("name"))
+    }
+
+    let layers = Vec.new<GpLayer>()
+    let groups = Vec.new<GpLayerGroup>()
+    let visited = Set.new<u64>()
+    let root_opt = gp_follow_from(blend, value, "root_group_ptr")
+    if root_opt is .Some(root) {
+        visited.insert(root.old)
+        gp_walk_layer_group(blend, root, .None, true, mut groups, mut layers, mut visited)
+    }
+
+    if !layers.is_empty() {
+        let storage_opt = value.field("attribute_storage")
+        if storage_opt is .Some(storage) {
+            let attrs = gp_read_storage_attrs(blend, storage)
+            let endian = blend.header.endian
+            let n = layers.len()
+            let pi_idx_opt = gp_find_attr(attrs, "pass_index", GP_DOMAIN_LAYER)
+            if pi_idx_opt is .Some(pi_idx) {
+                let vals_opt = gp_decode_i32(attrs[pi_idx], n, endian)
+                if vals_opt is .Some(vals) {
+                    let limit = if n < vals.len() { n } else { vals.len() }
+                    for i in 0u64..limit {
+                        layers[i].pass_index = vals[i]
+                    }
+                }
+            }
+            let ro_idx_opt = gp_find_attr(attrs, "radius_offset", GP_DOMAIN_LAYER)
+            if ro_idx_opt is .Some(ro_idx) {
+                let vals_opt = gp_decode_f32(attrs[ro_idx], n, endian)
+                if vals_opt is .Some(vals) {
+                    let limit = if n < vals.len() { n } else { vals.len() }
+                    for i in 0u64..limit {
+                        layers[i].radius_offset = vals[i]
+                    }
+                }
+            }
+            let tc_idx_opt = gp_find_attr(attrs, "tint_color", GP_DOMAIN_LAYER)
+            if tc_idx_opt is .Some(tc_idx) {
+                let vals_opt = gp_decode_color4(attrs[tc_idx], n, endian)
+                if vals_opt is .Some(vals) {
+                    let limit = if n < vals.len() { n } else { vals.len() }
+                    for i in 0u64..limit {
+                        layers[i].tint_color = vals[i]
+                    }
+                }
+            }
+        }
+    }
+
+    let subversion = 0i64
+    let globs = blend.ids("GLOB")
+    if globs.len() > 0u64 {
+        subversion = globs[0].int("subversion")
+    }
+    let file_version: (u32, i64) = (blend.header.version.to_u32(), subversion)
+
+    return .Some(GreasePencil {
+        old: value.old
+        name: value.id_name()
+        flag: flag
+        stroke_order_3d: stroke_order_3d
+        layers: layers
+        groups: groups
+        drawing_ptrs: drawing_ptrs
+        materials: materials
+        vertex_group_names: vertex_group_names
+        file_version: file_version
+    })
+}
+
+priv fn gp_walk_layer_group(blend: Blend, group: Value, parent_group: Option<u64>, parent_visible: bool, mut groups: Vec<GpLayerGroup>, mut layers: Vec<GpLayer>, mut visited: Set<u64>) {
+    let children = group.list("children")
+    for ci in 0u64..children.len() {
+        let child = children[ci]
+        if !visited.insert(child.old) {
+            continue
+        }
+        let is_group = child.ty == "GreasePencilLayerTreeGroup" || (child.ty != "GreasePencilLayer" && child.int("base.type") == 1i64)
+        if is_group {
+            let flag = child.int("base.flag").to_u32()
+            let hidden = (flag & GP_LAYER_TREE_NODE_HIDE) != 0u32
+            let visible = parent_visible && !hidden
+            let idx = groups.len()
+            groups.push(GpLayerGroup {
+                old: child.old
+                name: child.string("base.name")
+                parent: parent_group
+                flag: flag
+                hidden: hidden
+                visible: visible
+                color_tag: child.int("color_tag").to_i8()
+            })
+            gp_walk_layer_group(blend, child, .Some(idx), visible, mut groups, mut layers, mut visited)
+        } else if child.ty == "GreasePencilLayer" {
+            let index = layers.len()
+            let layer = gp_read_layer(blend, child, index, parent_group, parent_visible)
+            layers.push(layer)
+        }
+    }
+}
+
+priv fn gp_read_layer(blend: Blend, value: Value, index: u64, parent_group: Option<u64>, parent_visible: bool) -> GpLayer {
+    let flag = value.int("base.flag").to_u32()
+    let hidden = (flag & GP_LAYER_TREE_NODE_HIDE) != 0u32
+    let visible = parent_visible && !hidden
+    let use_lights = (flag & GP_LAYER_TREE_NODE_USE_LIGHTS) != 0u32
+    let use_masks = (flag & GP_LAYER_TREE_NODE_HIDE_MASKS) == 0u32
+    let opacity_raw = value.float("opacity")
+    let opacity = if std.f32.is_finite(opacity_raw) {
+        std.f32.clamp(opacity_raw, 0.0f32, 1.0f32)
+    } else {
+        1.0f32
+    }
+    let blend_mode = GpBlendMode.from_i64(value.int("blend_mode"))
+
+    let masks = Vec.new<GpLayerMask>()
+    let mask_vals = value.list("masks")
+    for i in 0u64..mask_vals.len() {
+        let m = mask_vals[i]
+        let mflag = m.int("flag").to_u16()
+        masks.push(GpLayerMask {
+            layer_name: m.string("layer_name")
+            hide: (mflag & GP_LAYER_MASK_HIDE) != 0u16
+            invert: (mflag & GP_LAYER_MASK_INVERT) != 0u16
+        })
+    }
+
+    let parent = value.ptr("parent")
+    let parent_bone = value.string("parsubstr")
+    let pinv_flat = value.floats16("parentinv")
+    let pinv_ok = gp_vec16_finite_nonzero(pinv_flat)
+    let parent_inv: [[f32; 4]; 4] = [
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    ]
+    if pinv_ok {
+        parent_inv = [
+            [pinv_flat[0], pinv_flat[1], pinv_flat[2], pinv_flat[3]],
+            [pinv_flat[4], pinv_flat[5], pinv_flat[6], pinv_flat[7]],
+            [pinv_flat[8], pinv_flat[9], pinv_flat[10], pinv_flat[11]],
+            [pinv_flat[12], pinv_flat[13], pinv_flat[14], pinv_flat[15]]
+        ]
+    }
+
+    let translation = gp_sanitize_vec3(value.floats3("translation"), [0.0f32, 0.0f32, 0.0f32])
+    let rotation = gp_sanitize_vec3(value.floats3("rotation"), [0.0f32, 0.0f32, 0.0f32])
+    let scale: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let scale_field = value.field("scale")
+    if scale_field is .Some(_) {
+        scale = gp_sanitize_vec3(value.floats3("scale"), [1.0f32, 1.0f32, 1.0f32])
+    }
+
+    let frames = gp_read_layer_frames(blend, value)
+
+    return GpLayer {
+        old: value.old
+        index: index
+        name: value.string("base.name")
+        parent_group: parent_group
+        flag: flag
+        hidden: hidden
+        visible: visible
+        use_lights: use_lights
+        use_masks: use_masks
+        opacity: opacity
+        blend_mode: blend_mode
+        masks: masks
+        parent: parent
+        parent_bone: parent_bone
+        parent_inv: parent_inv
+        translation: translation
+        rotation: rotation
+        scale: scale
+        view_layer_name: value.string("viewlayername")
+        pass_index: 0i32
+        radius_offset: 0.0f32
+        tint_color: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        frames: frames
+    }
+}
+
+priv fn gp_read_layer_frames(blend: Blend, layer: Value) -> Vec<(i32, GpFrame)> {
+    let frames = Vec.new<(i32, GpFrame)>()
+    let storage_opt = layer.field("frames_storage")
+    if storage_opt is .None {
+        return frames
+    }
+    let .Some(storage) = storage_opt else {
+        return frames
+    }
+    let num_raw = gp_int_any2(storage, "num", "size")
+    let num = if num_raw > 0i64 { num_raw.to_u64() } else { 0u64 }
+    if num == 0u64 {
+        return frames
+    }
+    let keys_opt = gp_data_from(blend, storage, "keys")
+    if keys_opt is .None {
+        return frames
+    }
+    let .Some(keys_bytes) = keys_opt else {
+        return frames
+    }
+    let endian = blend.header.endian
+    let key_chunks = keys_bytes.len() / 4u64
+    let count = if num < key_chunks { num } else { key_chunks }
+    let values = storage.array("values")
+    let vcount = if count < values.len() { count } else { values.len() }
+    if vcount == count {
+        for i in 0u64..count {
+            let key = gp_load_u32_endian(keys_bytes, i * 4u64, endian).to_i32()
+            let fv = values[i]
+            let drawing_index = fv.int("drawing_index").to_i32()
+            let flag = fv.int("flag").to_u32()
+            let key_type = fv.int("type").to_i8()
+            frames.push((key, GpFrame {
+                drawing_index: drawing_index
+                flag: flag
+                implicit_hold: (flag & GP_FRAME_IMPLICIT_HOLD) != 0u32
+                key_type: key_type
+            }))
+        }
+    } else {
+        let val_opt = gp_data_from(blend, storage, "values")
+        if val_opt is .Some(val_bytes) {
+            let stride = gp_frame_stride(blend)
+            if stride >= 9u64 {
+                let avail = val_bytes.len() / stride
+                let vlim = if count < avail { count } else { avail }
+                for i in 0u64..vlim {
+                    let base = i * stride
+                    let raw = val_bytes[base..base + stride]
+                    let key = gp_load_u32_endian(keys_bytes, i * 4u64, endian).to_i32()
+                    let drawing_index = gp_load_u32_endian(raw, 0u64, endian).to_i32()
+                    let flag = gp_load_u32_endian(raw, 4u64, endian)
+                    let key_type = raw[8u64].to_i8()
+                    frames.push((key, GpFrame {
+                        drawing_index: drawing_index
+                        flag: flag
+                        implicit_hold: (flag & GP_FRAME_IMPLICIT_HOLD) != 0u32
+                        key_type: key_type
+                    }))
+                }
+            }
+        }
+    }
+    frames.sort_by { a, b => gp_cmp_i32(a.0, b.0) }
+    return frames
+}
+
+priv fn gp_frame_stride(blend: Blend) -> u64 {
+    let id_opt = blend.dna.find("GreasePencilFrame")
+    if id_opt is .None {
+        return 12u64
+    }
+    let .Some(id) = id_opt else {
+        return 12u64
+    }
+    let st_opt = blend.dna.structure(id)
+    if st_opt is .None {
+        return 12u64
+    }
+    let .Some(st) = st_opt else {
+        return 12u64
+    }
+    return st.size
+}
+
+priv fn gp_read_drawing_from_owner(blend: Blend, owner: Value, ptr: u64, mut visited_ids: Set<u64>) -> Option<GpDrawing> {
+    let val_opt = owner.get(ptr)
+    if val_opt is .None {
+        return .None
+    }
+    let .Some(val) = val_opt else {
+        return .None
+    }
+    let is_ref = val.ty == "GreasePencilDrawingReference" || (val.ty != "GreasePencilDrawing" && val.int("base.type") == 1i64)
+    if is_ref {
+        let ref_id = val.ptr("id_reference")
+        if ref_id == 0u64 {
+            return .Some(gp_drawing_default())
+        }
+        if !visited_ids.insert(ref_id) {
+            return .Some(gp_drawing_default())
+        }
+        let ref_gp_opt = blend.get(ref_id)
+        if ref_gp_opt is .None {
+            return .None
+        }
+        let .Some(ref_gp) = ref_gp_opt else {
+            return .None
+        }
+        if ref_gp.ty != "GreasePencil" {
+            return .Some(gp_drawing_default())
+        }
+        let ref_ptrs = ref_gp.pointers("drawing_array")
+        let first_ptr = if ref_ptrs.len() > 0u64 { ref_ptrs[0] } else { 0u64 }
+        if first_ptr == 0u64 {
+            return .Some(gp_drawing_default())
+        }
+        return gp_read_drawing_from_owner(blend, ref_gp, first_ptr, mut visited_ids)
+    }
+    if val.ty != "GreasePencilDrawing" {
+        return .None
+    }
+    let geom_opt = val.field("geometry")
+    if geom_opt is .None {
+        return .None
+    }
+    let .Some(geom) = geom_opt else {
+        return .None
+    }
+    return gp_read_curves_geometry(blend, val.old, geom)
+}
+
+priv fn gp_read_curves_geometry(blend: Blend, old: u64, geom: Value) -> Option<GpDrawing> {
+    let point_raw = gp_int_any2(geom, "point_num", "point_size")
+    let curve_raw = gp_int_any2(geom, "curve_num", "curve_size")
+    if point_raw < 0i64 || curve_raw < 0i64 {
+        return .None
+    }
+    let point_num = point_raw.to_u64()
+    let curve_num = curve_raw.to_u64()
+    if curve_num == 0u64 || point_num == 0u64 {
+        let empty = gp_drawing_default()
+        empty.old = old
+        return .Some(empty)
+    }
+
+    let endian = blend.header.endian
+    let offsets_opt = gp_data_from(blend, geom, "curve_offsets")
+    if offsets_opt is .None {
+        return .None
+    }
+    let .Some(offsets_bytes) = offsets_opt else {
+        return .None
+    }
+    let needed_opt = bl_checked_add(curve_num, 1u64)
+    if needed_opt is .None {
+        return .None
+    }
+    let .Some(needed) = needed_opt else {
+        return .None
+    }
+    let need_bytes_opt = bl_checked_mul(needed, 4u64)
+    if need_bytes_opt is .None {
+        return .None
+    }
+    let .Some(need_bytes) = need_bytes_opt else {
+        return .None
+    }
+    if offsets_bytes.len() < need_bytes {
+        return .None
+    }
+    let curve_offsets = Vec.with_capacity<u64>(needed)
+    let prev = 0u64
+    for i in 0u64..needed {
+        let raw = gp_load_u32_endian(offsets_bytes, i * 4u64, endian).to_i32()
+        if raw < 0i32 {
+            return .None
+        }
+        let off = raw.to_u64()
+        if (i == 0u64 && off != 0u64) || off < prev || off > point_num {
+            return .None
+        }
+        prev = off
+        curve_offsets.push(off)
+    }
+    if curve_offsets.len() == 0u64 {
+        return .None
+    }
+    if curve_offsets[curve_offsets.len() - 1u64] != point_num {
+        return .None
+    }
+
+    let attrs = Vec.new<GpNamedAttr>()
+    let storage_opt = geom.field("attribute_storage")
+    if storage_opt is .Some(storage) {
+        attrs = gp_read_storage_attrs(blend, storage)
+    }
+    let pd_opt = geom.field("point_data")
+    if pd_opt is .Some(pd) {
+        gp_append_custom_data_attrs(blend, pd, GP_DOMAIN_POINT, point_num, mut attrs)
+    }
+    let cd_opt = geom.field("curve_data_legacy")
+    if cd_opt is .None {
+        cd_opt = geom.field("curve_data")
+    }
+    if cd_opt is .Some(cd) {
+        gp_append_custom_data_attrs(blend, cd, GP_DOMAIN_CURVE, curve_num, mut attrs)
+    }
+
+    let positions_opt = gp_attr_f32x3(attrs, "position", GP_DOMAIN_POINT, point_num, endian)
+    if positions_opt is .None {
+        return .None
+    }
+    let .Some(positions) = positions_opt else {
+        return .None
+    }
+    let radii = Vec.filled<f32>(point_num, 0.01f32)
+    let radii_opt = gp_attr_f32(attrs, "radius", GP_DOMAIN_POINT, point_num, endian)
+    if radii_opt is .Some(rv) {
+        radii = rv
+    }
+    let opacities = Vec.filled<f32>(point_num, 1.0f32)
+    let opacities_opt = gp_attr_f32(attrs, "opacity", GP_DOMAIN_POINT, point_num, endian)
+    if opacities_opt is .Some(ov) {
+        opacities = ov
+    }
+    let vertex_colors = Vec.filled<[f32; 4]>(point_num, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let vc_opt = gp_attr_color4(attrs, "vertex_color", GP_DOMAIN_POINT, point_num, endian)
+    if vc_opt is .Some(vcv) {
+        vertex_colors = vcv
+    }
+    let rotations = Vec.filled<f32>(point_num, 0.0f32)
+    let rot_opt = gp_attr_f32(attrs, "rotation", GP_DOMAIN_POINT, point_num, endian)
+    if rot_opt is .Some(rv) {
+        rotations = rv
+    }
+    let miter_angles = Vec.filled<f32>(point_num, 0.0f32)
+    let mit_opt = gp_attr_f32(attrs, "miter_angle", GP_DOMAIN_POINT, point_num, endian)
+    if mit_opt is .Some(mv) {
+        miter_angles = mv
+    }
+    let handle_left = gp_attr_f32x3(attrs, "handle_left", GP_DOMAIN_POINT, point_num, endian)
+    let handle_right = gp_attr_f32x3(attrs, "handle_right", GP_DOMAIN_POINT, point_num, endian)
+
+    let weights = Vec.new<Vec<(u32, f32)>>()
+    if pd_opt is .Some(pd2) {
+        let ws_opt = gp_read_deform_verts(pd2, point_num)
+        if ws_opt is .Some(ws) {
+            weights = ws
+        }
+    }
+
+    let curve_types = Vec.filled<i8>(curve_num, CURVE_TYPE_CATMULL_ROM)
+    let ct_opt = gp_attr_i8(attrs, "curve_type", GP_DOMAIN_CURVE, curve_num)
+    if ct_opt is .Some(cv) {
+        curve_types = cv
+    }
+    let resolutions = Vec.filled<i32>(curve_num, 12i32)
+    let res_opt = gp_attr_i32(attrs, "resolution", GP_DOMAIN_CURVE, curve_num, endian)
+    if res_opt is .Some(rv) {
+        resolutions = rv
+    }
+    let cyclic = Vec.filled<bool>(curve_num, false)
+    let cyc_opt = gp_attr_bool(attrs, "cyclic", GP_DOMAIN_CURVE, curve_num)
+    if cyc_opt is .Some(cv) {
+        cyclic = cv
+    }
+    let material_indices = Vec.filled<i32>(curve_num, 0i32)
+    let mi_opt = gp_attr_i32(attrs, "material_index", GP_DOMAIN_CURVE, curve_num, endian)
+    if mi_opt is .Some(mv) {
+        material_indices = mv
+    }
+    let fill_colors = Vec.filled<[f32; 4]>(curve_num, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let fc_opt = gp_attr_color4(attrs, "fill_color", GP_DOMAIN_CURVE, curve_num, endian)
+    if fc_opt is .Some(fcv) {
+        fill_colors = fcv
+    }
+    let fill_opacities = Vec.filled<f32>(curve_num, 1.0f32)
+    let fo_opt = gp_attr_f32(attrs, "fill_opacity", GP_DOMAIN_CURVE, curve_num, endian)
+    if fo_opt is .Some(fov) {
+        fill_opacities = fov
+    }
+
+    let fill_ids = Vec.filled<i32>(curve_num, 0i32)
+    let has_fill_id_attr = false
+    let fill_id_opt = gp_attr_i32(attrs, "fill_id", GP_DOMAIN_CURVE, curve_num, endian)
+    if fill_id_opt is .Some(fids) {
+        fill_ids = fids
+        has_fill_id_attr = true
+    }
+
+    let hide_stroke = Vec.filled<bool>(curve_num, false)
+    let has_hide_stroke_attr = false
+    let hide_stroke_opt = gp_attr_bool(attrs, "hide_stroke", GP_DOMAIN_CURVE, curve_num)
+    if hide_stroke_opt is .Some(hsv) {
+        hide_stroke = hsv
+        has_hide_stroke_attr = true
+    }
+
+    let is_fill_guide = Vec.filled<bool>(curve_num, false)
+    let fg_opt = gp_attr_bool(attrs, ".is_fill_guide", GP_DOMAIN_CURVE, curve_num)
+    if fg_opt is .Some(fgv) {
+        is_fill_guide = fgv
+    }
+    let init_times = Vec.filled<f32>(curve_num, 0.0f32)
+    let it_opt = gp_attr_f32(attrs, "init_time", GP_DOMAIN_CURVE, curve_num, endian)
+    if it_opt is .Some(itv) {
+        init_times = itv
+    }
+    let start_caps = Vec.filled<GpCapType>(curve_num, GpCapType.Round)
+    let sc_opt = gp_attr_i8(attrs, "start_cap", GP_DOMAIN_CURVE, curve_num)
+    if sc_opt is .Some(scv) {
+        let caps = Vec.with_capacity<GpCapType>(scv.len())
+        for i in 0u64..scv.len() {
+            caps.push(GpCapType.from_i8(scv[i]))
+        }
+        start_caps = caps
+    }
+    let end_caps = Vec.filled<GpCapType>(curve_num, GpCapType.Round)
+    let ec_opt = gp_attr_i8(attrs, "end_cap", GP_DOMAIN_CURVE, curve_num)
+    if ec_opt is .Some(ecv) {
+        let caps = Vec.with_capacity<GpCapType>(ecv.len())
+        for i in 0u64..ecv.len() {
+            caps.push(GpCapType.from_i8(ecv[i]))
+        }
+        end_caps = caps
+    }
+    let aspect_ratios = Vec.filled<f32>(curve_num, 1.0f32)
+    let ar_opt = gp_attr_f32(attrs, "aspect_ratio", GP_DOMAIN_CURVE, curve_num, endian)
+    if ar_opt is .Some(arv) {
+        aspect_ratios = arv
+    }
+    let softness = Vec.filled<f32>(curve_num, 0.0f32)
+    let soft_opt = gp_attr_f32(attrs, "softness", GP_DOMAIN_CURVE, curve_num, endian)
+    if soft_opt is .Some(sov) {
+        softness = sov
+    }
+    let u_scales = Vec.filled<f32>(curve_num, 1.0f32)
+    let us_opt = gp_attr_f32(attrs, "u_scale", GP_DOMAIN_CURVE, curve_num, endian)
+    if us_opt is .Some(usv) {
+        u_scales = usv
+    }
+    let u_translations = Vec.filled<f32>(curve_num, 0.0f32)
+    let ut_opt = gp_attr_f32(attrs, "u_translation", GP_DOMAIN_CURVE, curve_num, endian)
+    if ut_opt is .Some(utv) {
+        u_translations = utv
+    }
+    let uv_rotations = Vec.filled<f32>(curve_num, 0.0f32)
+    let uvr_opt = gp_attr_f32(attrs, "uv_rotation", GP_DOMAIN_CURVE, curve_num, endian)
+    if uvr_opt is .Some(uvrv) {
+        uv_rotations = uvrv
+    }
+    let uv_translations = Vec.filled<[f32; 2]>(curve_num, [0.0f32, 0.0f32])
+    let uvt_opt = gp_attr_f32x2(attrs, "uv_translation", GP_DOMAIN_CURVE, curve_num, endian)
+    if uvt_opt is .Some(uvtv) {
+        uv_translations = uvtv
+    }
+    let uv_scales = Vec.filled<[f32; 2]>(curve_num, [1.0f32, 1.0f32])
+    let uvs_opt = gp_attr_f32x2(attrs, "uv_scale", GP_DOMAIN_CURVE, curve_num, endian)
+    if uvs_opt is .Some(uvsv) {
+        uv_scales = uvsv
+    }
+
+    return .Some(GpDrawing {
+        old: old
+        curve_offsets: curve_offsets
+        positions: positions
+        radii: radii
+        opacities: opacities
+        vertex_colors: vertex_colors
+        rotations: rotations
+        miter_angles: miter_angles
+        weights: weights
+        handle_left: handle_left
+        handle_right: handle_right
+        curve_types: curve_types
+        resolutions: resolutions
+        cyclic: cyclic
+        material_indices: material_indices
+        fill_colors: fill_colors
+        fill_opacities: fill_opacities
+        fill_ids: fill_ids
+        has_fill_id_attr: has_fill_id_attr
+        hide_stroke: hide_stroke
+        has_hide_stroke_attr: has_hide_stroke_attr
+        is_fill_guide: is_fill_guide
+        init_times: init_times
+        start_caps: start_caps
+        end_caps: end_caps
+        aspect_ratios: aspect_ratios
+        softness: softness
+        u_scales: u_scales
+        u_translations: u_translations
+        uv_rotations: uv_rotations
+        uv_translations: uv_translations
+        uv_scales: uv_scales
+    })
+}
+
+pub fn read_material_gp_style(blend: Blend, mat_old: u64) -> Option<GpMaterialStyle> {
+    if mat_old == 0u64 {
+        return .None
+    }
+    let mat_opt = blend.get(mat_old)
+    if mat_opt is .None {
+        return .None
+    }
+    let .Some(mat) = mat_opt else {
+        return .None
+    }
+    if mat.ty != "Material" {
+        return .None
+    }
+    let style_opt = gp_follow_from(blend, mat, "gp_style")
+    if style_opt is .None {
+        return .None
+    }
+    let .Some(style) = style_opt else {
+        return .None
+    }
+    if style.ty != "MaterialGPencilStyle" {
+        return .None
+    }
+    let flag = style.int("flag").to_i32()
+    let stroke_style_int = style.int("stroke_style")
+    let stroke_style = if stroke_style_int == 1i64 {
+        GpStrokeStyle.Texture
+    } else {
+        GpStrokeStyle.Solid
+    }
+    let fill_style_int = style.int("fill_style")
+    let fill_style = if fill_style_int == 1i64 {
+        GpFillStyle.Gradient
+    } else if fill_style_int == 2i64 {
+        GpFillStyle.Checker
+    } else if fill_style_int == 3i64 {
+        GpFillStyle.Texture
+    } else {
+        GpFillStyle.Solid
+    }
+    let gradient_type_int = style.int("gradient_type")
+    let gradient_type = if gradient_type_int == 1i64 {
+        GpGradientType.Radial
+    } else {
+        GpGradientType.Linear
+    }
+    let mode_int = style.int("mode")
+    let mode = if mode_int == 1i64 {
+        GpMaterialMode.Dot
+    } else if mode_int == 2i64 {
+        GpMaterialMode.Square
+    } else {
+        GpMaterialMode.Line
+    }
+    let gradient: Option<ColorRamp> = .None
+    let grad_opt = gp_follow_from(blend, style, "gradient")
+    if grad_opt is .Some(cb) {
+        if cb.ty == "ColorBand" {
+            gradient = .Some(gp_read_color_band(cb, style.old))
+        }
+    }
+    let tex_scale_raw = style.floats2("texture_scale")
+    let tex0 = if std.f32.is_finite(tex_scale_raw[0]) && tex_scale_raw[0] != 0.0f32 { tex_scale_raw[0] } else { 1.0f32 }
+    let tex1 = if std.f32.is_finite(tex_scale_raw[1]) && tex_scale_raw[1] != 0.0f32 { tex_scale_raw[1] } else { 1.0f32 }
+    let texture_scale: [f32; 2] = [tex0, tex1]
+    let pix = style.float("texture_pixsize")
+    let texture_pixsize = if std.f32.is_finite(pix) && pix > 0.0f32 { pix } else { 100.0f32 }
+    let stroke_rgba = gp_sanitize_vec4(style.floats4("stroke_rgba"), [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let fill_rgba = gp_sanitize_vec4(style.floats4("fill_rgba"), [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let mix_rgba = gp_sanitize_vec4(style.floats4("mix_rgba"), [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let mix_factor = std.f32.clamp(gp_sanitize_f32(style.float("mix_factor"), 0.0f32), 0.0f32, 1.0f32)
+    let mix_stroke_factor = std.f32.clamp(gp_sanitize_f32(style.float("mix_stroke_factor"), 0.0f32), 0.0f32, 1.0f32)
+    return .Some(GpMaterialStyle {
+        stroke_image: style.ptr("sima")
+        fill_image: style.ptr("ima")
+        stroke_rgba: stroke_rgba
+        fill_rgba: fill_rgba
+        mix_rgba: mix_rgba
+        flag: flag
+        hide: (flag & GP_MATERIAL_HIDE) != 0i32
+        show_stroke: (flag & GP_MATERIAL_STROKE_SHOW) != 0i32
+        show_fill: (flag & GP_MATERIAL_FILL_SHOW) != 0i32
+        tex_clamp: (flag & GP_MATERIAL_TEX_CLAMP) != 0i32
+        disable_stencil: (flag & GP_MATERIAL_DISABLE_STENCIL) != 0i32
+        stroke_holdout: (flag & GP_MATERIAL_IS_STROKE_HOLDOUT) != 0i32
+        fill_holdout: (flag & GP_MATERIAL_IS_FILL_HOLDOUT) != 0i32
+        pass_index: style.int("index").to_i16()
+        stroke_style: stroke_style
+        fill_style: fill_style
+        gradient_type: gradient_type
+        gradient: gradient
+        mode: mode
+        mix_factor: mix_factor
+        mix_stroke_factor: mix_stroke_factor
+        texture_angle: gp_sanitize_f32(style.float("texture_angle"), 0.0f32)
+        texture_scale: texture_scale
+        texture_offset: gp_sanitize_vec2(style.floats2("texture_offset"), [0.0f32, 0.0f32])
+        texture_pixsize: texture_pixsize
+        alignment_mode: style.int("alignment_mode").to_i16()
+        alignment_rotation: gp_sanitize_f32(style.float("alignment_rotation"), 0.0f32)
+    })
+}
+
+priv fn gp_read_color_band(cb: Value, owner_old: u64) -> ColorRamp {
+    let total = gp_clamp_i64(cb.int("tot"), 0i64, 32i64).to_u64()
+    let active = gp_clamp_i64(cb.int("cur"), 0i64, 31i64).to_u64()
+    let stops = Vec.with_capacity<RampStop>(total)
+    let data_opt = cb.field("data")
+    if data_opt is .Some(data) {
+        for index in 0u64..total {
+            let stop_opt = data.at(index)
+            if stop_opt is .None {
+                break
+            }
+            let .Some(stop) = stop_opt else {
+                break
+            }
+            let position = gp_sanitize_f32(stop.float("pos"), 0.0f32)
+            let r = gp_sanitize_f32(stop.float("r"), 0.0f32)
+            let g = gp_sanitize_f32(stop.float("g"), 0.0f32)
+            let b = gp_sanitize_f32(stop.float("b"), 0.0f32)
+            let a = gp_sanitize_f32(stop.float("a"), 1.0f32)
+            stops.push(RampStop {
+                position: position
+                pos: position
+                color: [r, g, b, a]
+            })
+        }
+    }
+    return ColorRamp {
+        old: owner_old
+        name: ""
+        storage_old: cb.old
+        interpolation: gp_clamp_i64(cb.int("ipotype"), 0i64, 255i64).to_u8()
+        hue_interpolation: gp_clamp_i64(cb.int("ipotype_hue"), 0i64, 255i64).to_u8()
+        color_mode: gp_clamp_i64(cb.int("color_mode"), 0i64, 255i64).to_u8()
+        active: active
+        stops: stops
+    }
+}
+
+pub fn read_gp_modifiers(blend: Blend, ob_old: u64) -> Vec<GpModifier> {
+    let out = Vec.new<GpModifier>()
+    let ob_opt = blend.get(ob_old)
+    if ob_opt is .None {
+        return out
+    }
+    let .Some(ob) = ob_opt else {
+        return out
+    }
+    let mods = ob.list("modifiers")
+    for i in 0u64..mods.len() {
+        let parsed = gp_parse_modifier(mods[i])
+        if parsed is .Some(parsed_mod) {
+            out.push(parsed_mod)
+        }
+    }
+    return out
+}
+
+priv fn gp_read_influence(m: Value) -> GpInfluence {
+    let inf_opt = m.field("influence")
+    if inf_opt is .None {
+        return GpInfluence.default()
+    }
+    let .Some(inf) = inf_opt else {
+        return GpInfluence.default()
+    }
+    return GpInfluence {
+        flag: inf.int("flag").to_i32()
+        layer_name: inf.string("layer_name")
+        material: inf.ptr("material")
+        layer_pass: inf.int("layer_pass").to_i32()
+        material_pass: inf.int("material_pass").to_i32()
+        vertex_group_name: inf.string("vertex_group_name")
+    }
+}
+
+priv fn gp_parse_modifier(m: Value) -> Option<GpModifier> {
+    let type_id = m.int("modifier.type")
+    let mode = m.int("modifier.mode").to_u32()
+    let show_viewport = (mode & (1u32 << 0u32)) != 0u32
+    let show_render = (mode & (1u32 << 1u32)) != 0u32
+    let name = m.string("modifier.name")
+    let influence = gp_read_influence(m)
+
+    let kind_opt: Option<GpModifierKind> = .None
+    if type_id == 61i64 {
+        let flag = m.int("flag")
+        let cf = gp_sanitize_f32(m.float("color_factor"), 1.0f32)
+        let hf = gp_sanitize_f32(m.float("hardness_factor"), 1.0f32)
+        kind_opt = .Some(GpModifierKind.Opacity {
+            use_weight_as_factor: (flag & 1i64) != 0i64,
+            use_uniform_opacity: (flag & 2i64) != 0i64,
+            color_mode: GpColorMode.from_i64(m.int("color_mode")),
+            color_factor: cf,
+            hardness_factor: hf,
+        })
+    } else if type_id == 62i64 {
+        kind_opt = .Some(GpModifierKind.Subdiv {
+            simple: m.int("type") == 1i64,
+            level: m.int("level").to_i32(),
+        })
+    } else if type_id == 64i64 {
+        let flag = m.int("flag")
+        let color_ramp: Option<ColorRamp> = .None
+        let cr_opt = m.follow("color_ramp")
+        if cr_opt is .Some(cb) {
+            if cb.ty == "ColorBand" {
+                color_ramp = .Some(gp_read_color_band(cb, m.old))
+            }
+        }
+        let factor = gp_sanitize_f32(m.float("factor"), 0.5f32)
+        let radius = gp_sanitize_f32(m.float("radius"), 1.0f32)
+        let color = gp_sanitize_vec3(m.floats3("color"), [1.0f32, 1.0f32, 1.0f32])
+        kind_opt = .Some(GpModifierKind.Tint {
+            use_weight_as_factor: (flag & 1i64) != 0i64,
+            color_mode: GpColorMode.from_i64(m.int("color_mode")),
+            gradient_mode: m.int("tint_mode") == 1i64,
+            factor: factor,
+            radius: radius,
+            color: color,
+            object: m.ptr("object"),
+            color_ramp: color_ramp,
+        })
+    } else if type_id == 65i64 {
+        let flag = m.int("flag")
+        kind_opt = .Some(GpModifierKind.Smooth {
+            mod_location: (flag & 1i64) != 0i64,
+            mod_strength: (flag & 2i64) != 0i64,
+            mod_thickness: (flag & 4i64) != 0i64,
+            mod_uv: (flag & 8i64) != 0i64,
+            keep_shape: (flag & 16i64) != 0i64,
+            smooth_ends: (flag & 32i64) != 0i64,
+            factor: gp_sanitize_f32(m.float("factor"), 1.0f32),
+            step: m.int("step").to_i32(),
+        })
+    } else if type_id == 66i64 {
+        let flag = m.int("flag")
+        let stroke_step_raw = m.int("stroke_step").to_i32()
+        let stroke_step = if stroke_step_raw < 1i32 { 1i32 } else { stroke_step_raw }
+        kind_opt = .Some(GpModifierKind.Offset {
+            uniform_random_scale: (flag & 1i64) != 0i64,
+            offset_mode: m.int("offset_mode").to_i32(),
+            loc: gp_sanitize_vec3(m.floats3("loc"), [0.0f32, 0.0f32, 0.0f32]),
+            rot: gp_sanitize_vec3(m.floats3("rot"), [0.0f32, 0.0f32, 0.0f32]),
+            scale: gp_sanitize_vec3(m.floats3("scale"), [0.0f32, 0.0f32, 0.0f32]),
+            stroke_loc: gp_sanitize_vec3(m.floats3("stroke_loc"), [0.0f32, 0.0f32, 0.0f32]),
+            stroke_rot: gp_sanitize_vec3(m.floats3("stroke_rot"), [0.0f32, 0.0f32, 0.0f32]),
+            stroke_scale: gp_sanitize_vec3(m.floats3("stroke_scale"), [0.0f32, 0.0f32, 0.0f32]),
+            seed: m.int("seed").to_i32(),
+            stroke_step: stroke_step,
+            stroke_start_offset: m.int("stroke_start_offset").to_i32(),
+        })
+    } else if type_id == 67i64 {
+        let flag = m.int("flag")
+        let step_raw = m.int("step").to_i32()
+        let step = if step_raw < 1i32 { 1i32 } else { step_raw }
+        kind_opt = .Some(GpModifierKind.Noise {
+            use_random: (flag & 1i64) != 0i64,
+            full_stroke: (flag & 16i64) != 0i64,
+            factor: gp_sanitize_f32(m.float("factor"), 0.0f32),
+            factor_strength: gp_sanitize_f32(m.float("factor_strength"), 0.0f32),
+            factor_thickness: gp_sanitize_f32(m.float("factor_thickness"), 0.0f32),
+            factor_uvs: gp_sanitize_f32(m.float("factor_uvs"), 0.0f32),
+            noise_scale: gp_sanitize_f32(m.float("noise_scale"), 0.0f32),
+            noise_offset: gp_sanitize_f32(m.float("noise_offset"), 0.0f32),
+            noise_mode: m.int("noise_mode").to_i16(),
+            step: step,
+            seed: m.int("seed").to_i32(),
+        })
+    } else if type_id == 68i64 {
+        let flag = m.int("flag")
+        kind_opt = .Some(GpModifierKind.Mirror {
+            object: m.ptr("object"),
+            axes: [(flag & 1i64) != 0i64, (flag & 2i64) != 0i64, (flag & 4i64) != 0i64],
+        })
+    } else if type_id == 69i64 {
+        let flag = m.int("flag")
+        kind_opt = .Some(GpModifierKind.Thickness {
+            normalize: (flag & 1i64) != 0i64,
+            weight_factor: (flag & 2i64) != 0i64,
+            thickness_fac: gp_sanitize_f32(m.float("thickness_fac"), 1.0f32),
+            thickness: gp_sanitize_f32(m.float("thickness"), 0.02f32),
+        })
+    } else if type_id == 70i64 {
+        kind_opt = .Some(GpModifierKind.Lattice {
+            object: m.ptr("object"),
+            strength: gp_sanitize_f32(m.float("strength"), 1.0f32),
+        })
+    } else if type_id == 75i64 {
+        let flag = m.int("flag")
+        kind_opt = .Some(GpModifierKind.Array {
+            object: m.ptr("object"),
+            count: m.int("count").to_i32(),
+            use_offset: (flag & 128i64) != 0i64,
+            use_relative: (flag & 256i64) != 0i64,
+            use_ob_offset: (flag & 512i64) != 0i64,
+            uniform_random_scale: (flag & 1024i64) != 0i64,
+            offset: gp_sanitize_vec3(m.floats3("offset"), [0.0f32, 0.0f32, 0.0f32]),
+            shift: gp_sanitize_vec3(m.floats3("shift"), [1.0f32, 0.0f32, 0.0f32]),
+            rnd_offset: gp_sanitize_vec3(m.floats3("rnd_offset"), [0.0f32, 0.0f32, 0.0f32]),
+            rnd_rot: gp_sanitize_vec3(m.floats3("rnd_rot"), [0.0f32, 0.0f32, 0.0f32]),
+            rnd_scale: gp_sanitize_vec3(m.floats3("rnd_scale"), [0.0f32, 0.0f32, 0.0f32]),
+            seed: m.int("seed").to_i32(),
+            mat_rpl: m.int("mat_rpl").to_i32(),
+        })
+    } else if type_id == 79i64 {
+        kind_opt = .Some(GpModifierKind.Armature {
+            object: m.ptr("object"),
+            deformflag: m.int("deformflag").to_i16(),
+        })
+    } else if type_id == 80i64 {
+        let flag = m.int("flag")
+        let seg_raw = gp_max_i64(m.int("segments_num"), 0i64)
+        let seg_num = seg_raw.to_u64()
+        let segments = Vec.new<GpTimeSegment>()
+        if seg_num > 0u64 {
+            let segs = m.array("segments_array")
+            let limit = if seg_num < segs.len() { seg_num } else { segs.len() }
+            for i in 0u64..limit {
+                let s = segs[i]
+                let rep_raw = s.int("segment_repeat").to_i32()
+                let rep = if rep_raw < 1i32 { 1i32 } else { rep_raw }
+                segments.push(GpTimeSegment {
+                    start: s.int("segment_start").to_i32()
+                    end: s.int("segment_end").to_i32()
+                    mode: s.int("segment_mode").to_i32()
+                    repeat: rep
+                })
+            }
+        }
+        let fs_raw = gp_sanitize_f32(m.float("frame_scale"), 1.0f32)
+        let fs = if std.f32.abs(fs_raw) < 0.000001f32 { 1.0f32 } else { fs_raw }
+        kind_opt = .Some(GpModifierKind.Time {
+            keep_loop: (flag & 1i64) != 0i64,
+            custom_range: (flag & 2i64) != 0i64,
+            offset: m.int("offset").to_i32(),
+            frame_scale: fs,
+            mode: m.int("mode").to_i32(),
+            sfra: m.int("sfra").to_i32(),
+            efra: m.int("efra").to_i32(),
+            segments: segments,
+        })
+    } else {
+        return .None
+    }
+
+    if kind_opt is .None {
+        return .None
+    }
+    let .Some(kind) = kind_opt else {
+        return .None
+    }
+    return .Some(GpModifier {
+        old: m.old
+        name: name
+        show_render: show_render
+        show_viewport: show_viewport
+        influence: influence
+        kind: kind
+    })
+}
+
+// --- Attribute decoding helpers ---
+
+priv struct GpNamedAttr {
+    name: str
+    domain: i8
+    dtype: i16
+    bytes: [u8]
+    count: u64
+    single: bool
+}
+
+priv fn gp_member_offset(blend: Blend, structure: str, member: str) -> Option<u64> {
+    let id_opt = blend.dna.find(structure)
+    if id_opt is .None {
+        return .None
+    }
+    let .Some(id) = id_opt else {
+        return .None
+    }
+    let f_opt = blend.dna.field(id, member)
+    if f_opt is .None {
+        return .None
+    }
+    let .Some(f) = f_opt else {
+        return .None
+    }
+    return .Some(f.offset)
+}
+
+priv fn gp_read_ptr_raw(bytes: [u8], at: u64, width: u64, endian: Endian) -> Option<u64> {
+    let end_opt = bl_checked_add(at, width)
+    if end_opt is .None {
+        return .None
+    }
+    let .Some(end) = end_opt else {
+        return .None
+    }
+    if end > bytes.len() {
+        return .None
+    }
+    let slice = bytes[at..end]
+    if width == 4u64 {
+        return .Some(gp_load_u32_endian(slice, 0u64, endian).to_u64())
+    }
+    if width == 8u64 {
+        return .Some(gp_load_u64_endian(slice, 0u64, endian))
+    }
+    return .None
+}
+
+priv fn gp_read_i64_raw(bytes: [u8], at: u64, endian: Endian) -> Option<i64> {
+    let end_opt = bl_checked_add(at, 8u64)
+    if end_opt is .None {
+        return .None
+    }
+    let .Some(end) = end_opt else {
+        return .None
+    }
+    if end > bytes.len() {
+        return .None
+    }
+    let slice = bytes[at..end]
+    return .Some(gp_load_u64_endian(slice, 0u64, endian).to_i64())
+}
+
+priv fn gp_get_from(file: Blend, from_raw: u64, old: u64) -> Option<Value> from { file } {
+    let b_opt = file.resolve_raw(from_raw, old)
+    if b_opt is .None {
+        return .None
+    }
+    let .Some(b) = b_opt else {
+        return .None
+    }
+    return Value.from_raw(file, b, 0u64)
+}
+
+priv fn gp_follow_from(file: Blend, v: Value, name: str) -> Option<Value> from { file } {
+    let f_opt = v.field(name)
+    if f_opt is .None {
+        return .None
+    }
+    let .Some(field) = f_opt else {
+        return .None
+    }
+    let old = field.ptr("")
+    let gb_opt = file.global_raw(old)
+    if gb_opt is .Some(b) {
+        let target = Value.from_raw(file, b, 0u64)
+        if target is .Some(t) {
+            if t.ty == field.ty || field.ty == "ID" || t.ty == "ID" {
+                return .Some(t)
+            }
+        }
+    }
+    return gp_get_from(file, v.start, old)
+}
+
+priv fn gp_data_from(file: Blend, v: Value, name: str) -> Option<[u8]> from { file } {
+    let old = v.ptr(name)
+    let b_opt = file.local_data_raw(v.start, old)
+    if b_opt is .None {
+        return .None
+    }
+    let .Some(b) = b_opt else {
+        return .None
+    }
+    return .Some(file.payload_raw(b))
+}
+
+priv fn gp_read_storage_attrs(blend: Blend, storage: Value) -> Vec<GpNamedAttr> from { blend } {
+    let out = Vec.new<GpNamedAttr>()
+    let count_raw = storage.int("dna_attributes_num")
+    if count_raw <= 0i64 {
+        return out
+    }
+    let count = count_raw.to_u64()
+    if storage.ptr("dna_attributes") == 0u64 {
+        return out
+    }
+    let endian = blend.header.endian
+    let pointer_size = blend.header.pointer_size
+    let attrs = storage.array("dna_attributes")
+    let limit = if count < attrs.len() { count } else { attrs.len() }
+    for ai in 0u64..limit {
+        let attr = attrs[ai]
+        let dtype_raw = attr.int("data_type")
+        let domain_raw = attr.int("domain")
+        let storage_type_raw = attr.int("storage_type")
+        if dtype_raw < -32768i64 || dtype_raw > 32767i64 {
+            continue
+        }
+        if domain_raw < -128i64 || domain_raw > 127i64 {
+            continue
+        }
+        if storage_type_raw < -128i64 || storage_type_raw > 127i64 {
+            continue
+        }
+        let dtype = dtype_raw.to_i16()
+        let domain = domain_raw.to_i8()
+        let storage_type = storage_type_raw.to_i8()
+        let name = attr.string("name")
+        let data_ptr = attr.ptr("data")
+        if name.is_empty() || data_ptr == 0u64 {
+            continue
+        }
+        let found = false
+        let r_bytes: [u8] = []
+        let r_count = 0u64
+        let r_single = false
+        if storage_type == 0i8 {
+            let ab_opt = blend.local_data_raw(attr.start, data_ptr)
+            if ab_opt is .None {
+                continue
+            }
+            let .Some(array_block) = ab_opt else {
+                continue
+            }
+            let arr_opt = gp_get_from(blend, attr.start, data_ptr)
+            if arr_opt is .Some(array) {
+                let size_raw = array.int("size")
+                if size_raw < 0i64 {
+                    continue
+                }
+                let size = size_raw.to_u64()
+                let single = array.int("is_single") != 0i64
+                if size == 0u64 {
+                    found = true
+                    r_count = 0u64
+                    r_single = false
+                } else {
+                    let d_opt = gp_data_from(blend, array, "data")
+                    if d_opt is .Some(d) {
+                        r_bytes = d
+                        r_count = size
+                        r_single = single
+                        found = true
+                    }
+                }
+            } else {
+                let raw = blend.payload_raw(array_block)
+                let inner_opt = gp_read_ptr_raw(raw, 0u64, pointer_size, endian)
+                if inner_opt is .None {
+                    continue
+                }
+                let .Some(inner_ptr) = inner_opt else {
+                    continue
+                }
+                let size_off_opt = gp_member_offset(blend, "AttributeArray", "size")
+                if size_off_opt is .None {
+                    continue
+                }
+                let .Some(size_off) = size_off_opt else {
+                    continue
+                }
+                let size_val_opt = gp_read_i64_raw(raw, size_off, endian)
+                if size_val_opt is .None {
+                    continue
+                }
+                let .Some(size_val) = size_val_opt else {
+                    continue
+                }
+                if size_val < 0i64 {
+                    continue
+                }
+                let size = size_val.to_u64()
+                let single_off_opt = gp_member_offset(blend, "AttributeArray", "is_single")
+                let single = false
+                if single_off_opt is .Some(single_off) {
+                    if single_off < raw.len() {
+                        single = raw[single_off] != 0u8
+                    }
+                }
+                if size == 0u64 {
+                    found = true
+                    r_count = 0u64
+                    r_single = false
+                } else if inner_ptr == 0u64 {
+                    continue
+                } else {
+                    let b_opt = blend.local_data_raw(attr.start, inner_ptr)
+                    if b_opt is .Some(b) {
+                        r_bytes = blend.payload_raw(b)
+                        r_count = size
+                        r_single = single
+                        found = true
+                    }
+                }
+            }
+        } else if storage_type == 1i8 {
+            let sb_opt = blend.local_data_raw(attr.start, data_ptr)
+            if sb_opt is .None {
+                continue
+            }
+            let .Some(single_block) = sb_opt else {
+                continue
+            }
+            let s_opt = gp_get_from(blend, attr.start, data_ptr)
+            if s_opt is .Some(single_v) {
+                let d_opt = gp_data_from(blend, single_v, "data")
+                if d_opt is .Some(d) {
+                    r_bytes = d
+                    r_count = 1u64
+                    r_single = true
+                    found = true
+                }
+            } else {
+                let raw = blend.payload_raw(single_block)
+                let p_opt = gp_read_ptr_raw(raw, 0u64, pointer_size, endian)
+                if p_opt is .Some(p) {
+                    if p != 0u64 {
+                        let b_opt = blend.local_data_raw(attr.start, p)
+                        if b_opt is .Some(b) {
+                            r_bytes = blend.payload_raw(b)
+                            r_count = 1u64
+                            r_single = true
+                            found = true
+                        }
+                    }
+                }
+            }
+        }
+        if found {
+            out.push(GpNamedAttr {
+                name: name
+                domain: domain
+                dtype: dtype
+                bytes: r_bytes
+                count: r_count
+                single: r_single
+            })
+        }
+    }
+    return out
+}
+
+priv fn gp_append_custom_data_attrs(blend: Blend, cd: Value, domain: i8, elem_count: u64, mut out: Vec<GpNamedAttr>) {
+    let totlayer_raw = cd.int("totlayer")
+    if totlayer_raw <= 0i64 {
+        return
+    }
+    let totlayer = totlayer_raw.to_u64()
+    if cd.ptr("layers") == 0u64 {
+        return
+    }
+    let layers = cd.array("layers")
+    let limit = if totlayer < layers.len() { totlayer } else { layers.len() }
+    for li in 0u64..limit {
+        let layer = layers[li]
+        let lt = layer.int("type")
+        let dtype = 0i16
+        let mapped = true
+        if lt == GP_CD_PROP_BOOL {
+            dtype = GP_DT_BOOL
+        } else if lt == GP_CD_PROP_INT8 {
+            dtype = GP_DT_INT8
+        } else if lt == GP_CD_PROP_INT32 {
+            dtype = GP_DT_INT32
+        } else if lt == GP_CD_PROP_FLOAT {
+            dtype = GP_DT_FLOAT
+        } else if lt == GP_CD_PROP_FLOAT2 {
+            dtype = GP_DT_FLOAT2
+        } else if lt == GP_CD_PROP_FLOAT3 {
+            dtype = GP_DT_FLOAT3
+        } else if lt == GP_CD_PROP_BYTE_COLOR {
+            dtype = GP_DT_COLOR_BYTE
+        } else if lt == GP_CD_PROP_COLOR {
+            dtype = GP_DT_COLOR_FLOAT
+        } else if lt == GP_CD_PROP_FLOAT4 {
+            dtype = GP_DT_FLOAT4
+        } else {
+            mapped = false
+        }
+        if !mapped {
+            continue
+        }
+        let name = layer.string("name")
+        if name.is_empty() {
+            continue
+        }
+        if gp_attr_duplicate(out, domain, name) {
+            continue
+        }
+        let d_opt = gp_data_from(blend, layer, "data")
+        if d_opt is .None {
+            continue
+        }
+        let .Some(bytes) = d_opt else {
+            continue
+        }
+        out.push(GpNamedAttr {
+            name: name
+            domain: domain
+            dtype: dtype
+            bytes: bytes
+            count: elem_count
+            single: false
+        })
+    }
+}
+
+priv fn gp_read_deform_verts(cd: Value, point_num: u64) -> Option<Vec<Vec<(u32, f32)>>> {
+    let totlayer_raw = cd.int("totlayer")
+    if totlayer_raw < 0i64 {
+        return .None
+    }
+    let totlayer = totlayer_raw.to_u64()
+    if totlayer == 0u64 || cd.ptr("layers") == 0u64 {
+        return .None
+    }
+    let layers = cd.array("layers")
+    let limit = if totlayer < layers.len() { totlayer } else { layers.len() }
+    let layer_opt: Option<Value> = .None
+    for li in 0u64..limit {
+        if layers[li].int("type") == GP_CD_MDEFORMVERT && layers[li].ptr("data") != 0u64 {
+            layer_opt = .Some(layers[li])
+            break
+        }
+    }
+    if layer_opt is .None {
+        return .None
+    }
+    let .Some(layer) = layer_opt else {
+        return .None
+    }
+    let out = Vec.with_capacity<Vec<(u32, f32)>>(point_num)
+    let dvs = layer.array("data")
+    let dv_limit = if point_num < dvs.len() { point_num } else { dvs.len() }
+    for di in 0u64..dv_limit {
+        let dv = dvs[di]
+        if dv.ty != "MDeformVert" {
+            return .None
+        }
+        let tw_raw = dv.int("totweight")
+        let totweight = if tw_raw < 0i64 { 0u64 } else { tw_raw.to_u64() }
+        let weight_cap = if totweight < 16u64 { totweight } else { 16u64 }
+        let weights = Vec.with_capacity<(u32, f32)>(weight_cap)
+        if totweight > 0u64 && dv.ptr("dw") != 0u64 {
+            let dws = dv.array("dw")
+            let dw_limit = if totweight < dws.len() { totweight } else { dws.len() }
+            for wi in 0u64..dw_limit {
+                let dw = dws[wi]
+                let def_raw = dw.int("def_nr")
+                let def_nr_opt = gp_u32_try(def_raw)
+                let def_nr = if def_nr_opt is .Some(v) { v } else { std.u32.MAX }
+                let w = dw.float("weight")
+                if def_nr != std.u32.MAX && std.f32.is_finite(w) {
+                    weights.push((def_nr, w))
+                }
+            }
+        }
+        out.push(weights)
+    }
+    if out.len() != point_num {
+        return .None
+    }
+    return .Some(out)
+}
+
+priv fn gp_attr_duplicate(attrs: [GpNamedAttr], domain: i8, name: str) -> bool {
+    for i in 0u64..attrs.len() {
+        if attrs[i].domain == domain && attrs[i].name == name {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn gp_find_attr(attrs: [GpNamedAttr], name: str, domain: i8) -> Option<u64> {
+    for i in 0u64..attrs.len() {
+        if attrs[i].name == name && (attrs[i].domain == domain || attrs[i].domain < 0i8) {
+            return .Some(i)
+        }
+    }
+    return .None
+}
+
+priv fn gp_attr_bool(attrs: [GpNamedAttr], name: str, domain: i8, expected: u64) -> Option<Vec<bool>> {
+    let idx_opt = gp_find_attr(attrs, name, domain)
+    if idx_opt is .None {
+        return .None
+    }
+    let .Some(idx) = idx_opt else {
+        return .None
+    }
+    return gp_decode_bool(attrs[idx], expected)
+}
+
+priv fn gp_attr_i8(attrs: [GpNamedAttr], name: str, domain: i8, expected: u64) -> Option<Vec<i8>> {
+    let idx_opt = gp_find_attr(attrs, name, domain)
+    if idx_opt is .None {
+        return .None
+    }
+    let .Some(idx) = idx_opt else {
+        return .None
+    }
+    return gp_decode_i8(attrs[idx], expected)
+}
+
+priv fn gp_attr_i32(attrs: [GpNamedAttr], name: str, domain: i8, expected: u64, endian: Endian) -> Option<Vec<i32>> {
+    let idx_opt = gp_find_attr(attrs, name, domain)
+    if idx_opt is .None {
+        return .None
+    }
+    let .Some(idx) = idx_opt else {
+        return .None
+    }
+    return gp_decode_i32(attrs[idx], expected, endian)
+}
+
+priv fn gp_attr_f32(attrs: [GpNamedAttr], name: str, domain: i8, expected: u64, endian: Endian) -> Option<Vec<f32>> {
+    let idx_opt = gp_find_attr(attrs, name, domain)
+    if idx_opt is .None {
+        return .None
+    }
+    let .Some(idx) = idx_opt else {
+        return .None
+    }
+    return gp_decode_f32(attrs[idx], expected, endian)
+}
+
+priv fn gp_attr_f32x2(attrs: [GpNamedAttr], name: str, domain: i8, expected: u64, endian: Endian) -> Option<Vec<[f32; 2]>> {
+    let idx_opt = gp_find_attr(attrs, name, domain)
+    if idx_opt is .None {
+        return .None
+    }
+    let .Some(idx) = idx_opt else {
+        return .None
+    }
+    return gp_decode_f32x2(attrs[idx], expected, endian)
+}
+
+priv fn gp_attr_f32x3(attrs: [GpNamedAttr], name: str, domain: i8, expected: u64, endian: Endian) -> Option<Vec<[f32; 3]>> {
+    let idx_opt = gp_find_attr(attrs, name, domain)
+    if idx_opt is .None {
+        return .None
+    }
+    let .Some(idx) = idx_opt else {
+        return .None
+    }
+    return gp_decode_f32x3(attrs[idx], expected, endian)
+}
+
+priv fn gp_attr_color4(attrs: [GpNamedAttr], name: str, domain: i8, expected: u64, endian: Endian) -> Option<Vec<[f32; 4]>> {
+    let idx_opt = gp_find_attr(attrs, name, domain)
+    if idx_opt is .None {
+        return .None
+    }
+    let .Some(idx) = idx_opt else {
+        return .None
+    }
+    return gp_decode_color4(attrs[idx], expected, endian)
+}
+
+priv fn gp_decode_bool(attr: GpNamedAttr, expected: u64) -> Option<Vec<bool>> {
+    if attr.dtype != GP_DT_BOOL && attr.dtype != GP_DT_INT8 {
+        return .None
+    }
+    if attr.bytes.is_empty() {
+        return .None
+    }
+    if attr.single {
+        let v = attr.bytes[0u64] != 0u8
+        return .Some(Vec.filled<bool>(expected, v))
+    }
+    if attr.count < expected || attr.bytes.len() < expected {
+        return .None
+    }
+    let out = Vec.with_capacity<bool>(expected)
+    for i in 0u64..expected {
+        out.push(attr.bytes[i] != 0u8)
+    }
+    return .Some(out)
+}
+
+priv fn gp_decode_i8(attr: GpNamedAttr, expected: u64) -> Option<Vec<i8>> {
+    if attr.dtype != GP_DT_INT8 && attr.dtype != GP_DT_BOOL {
+        return .None
+    }
+    if attr.bytes.is_empty() {
+        return .None
+    }
+    if attr.single {
+        let v = attr.bytes[0u64].to_i8()
+        return .Some(Vec.filled<i8>(expected, v))
+    }
+    if attr.count < expected || attr.bytes.len() < expected {
+        return .None
+    }
+    let out = Vec.with_capacity<i8>(expected)
+    for i in 0u64..expected {
+        out.push(attr.bytes[i].to_i8())
+    }
+    return .Some(out)
+}
+
+priv fn gp_decode_i32(attr: GpNamedAttr, expected: u64, endian: Endian) -> Option<Vec<i32>> {
+    if attr.dtype != GP_DT_INT32 {
+        return .None
+    }
+    if attr.bytes.len() < 4u64 {
+        return .None
+    }
+    if attr.single {
+        let v = gp_load_u32_endian(attr.bytes, 0u64, endian).to_i32()
+        return .Some(Vec.filled<i32>(expected, v))
+    }
+    if attr.count < expected {
+        return .None
+    }
+    let need_opt = bl_checked_mul(expected, 4u64)
+    if need_opt is .None {
+        return .None
+    }
+    let .Some(need) = need_opt else {
+        return .None
+    }
+    if attr.bytes.len() < need {
+        return .None
+    }
+    let out = Vec.with_capacity<i32>(expected)
+    for i in 0u64..expected {
+        out.push(gp_load_u32_endian(attr.bytes, i * 4u64, endian).to_i32())
+    }
+    return .Some(out)
+}
+
+priv fn gp_decode_f32(attr: GpNamedAttr, expected: u64, endian: Endian) -> Option<Vec<f32>> {
+    if attr.dtype != GP_DT_FLOAT {
+        return .None
+    }
+    if attr.bytes.len() < 4u64 {
+        return .None
+    }
+    if attr.single {
+        let v = gp_load_f32_endian(attr.bytes, 0u64, endian)
+        if !std.f32.is_finite(v) {
+            return .None
+        }
+        return .Some(Vec.filled<f32>(expected, v))
+    }
+    if attr.count < expected {
+        return .None
+    }
+    let need_opt = bl_checked_mul(expected, 4u64)
+    if need_opt is .None {
+        return .None
+    }
+    let .Some(need) = need_opt else {
+        return .None
+    }
+    if attr.bytes.len() < need {
+        return .None
+    }
+    let out = Vec.with_capacity<f32>(expected)
+    for i in 0u64..expected {
+        let v = gp_load_f32_endian(attr.bytes, i * 4u64, endian)
+        if std.f32.is_finite(v) {
+            out.push(v)
+        } else {
+            out.push(0.0f32)
+        }
+    }
+    return .Some(out)
+}
+
+priv fn gp_decode_f32x2(attr: GpNamedAttr, expected: u64, endian: Endian) -> Option<Vec<[f32; 2]>> {
+    if attr.dtype != GP_DT_FLOAT2 {
+        return .None
+    }
+    if attr.bytes.len() < 8u64 {
+        return .None
+    }
+    if attr.single {
+        let a = gp_sanitize_f32(gp_load_f32_endian(attr.bytes, 0u64, endian), 0.0f32)
+        let b = gp_sanitize_f32(gp_load_f32_endian(attr.bytes, 4u64, endian), 0.0f32)
+        let pair: [f32; 2] = [a, b]
+        return .Some(Vec.filled<[f32; 2]>(expected, pair))
+    }
+    if attr.count < expected {
+        return .None
+    }
+    let need_opt = bl_checked_mul(expected, 8u64)
+    if need_opt is .None {
+        return .None
+    }
+    let .Some(need) = need_opt else {
+        return .None
+    }
+    if attr.bytes.len() < need {
+        return .None
+    }
+    let out = Vec.with_capacity<[f32; 2]>(expected)
+    for i in 0u64..expected {
+        let base = i * 8u64
+        let a = gp_sanitize_f32(gp_load_f32_endian(attr.bytes, base, endian), 0.0f32)
+        let b = gp_sanitize_f32(gp_load_f32_endian(attr.bytes, base + 4u64, endian), 0.0f32)
+        out.push([a, b])
+    }
+    return .Some(out)
+}
+
+priv fn gp_decode_f32x3(attr: GpNamedAttr, expected: u64, endian: Endian) -> Option<Vec<[f32; 3]>> {
+    if attr.dtype != GP_DT_FLOAT3 {
+        return .None
+    }
+    if attr.bytes.len() < 12u64 {
+        return .None
+    }
+    if attr.single {
+        let v0 = gp_load_f32_endian(attr.bytes, 0u64, endian)
+        let v1 = gp_load_f32_endian(attr.bytes, 4u64, endian)
+        let v2 = gp_load_f32_endian(attr.bytes, 8u64, endian)
+        if !std.f32.is_finite(v0) || !std.f32.is_finite(v1) || !std.f32.is_finite(v2) {
+            return .None
+        }
+        let vecv: [f32; 3] = [v0, v1, v2]
+        return .Some(Vec.filled<[f32; 3]>(expected, vecv))
+    }
+    if attr.count < expected {
+        return .None
+    }
+    let need_opt = bl_checked_mul(expected, 12u64)
+    if need_opt is .None {
+        return .None
+    }
+    let .Some(need) = need_opt else {
+        return .None
+    }
+    if attr.bytes.len() < need {
+        return .None
+    }
+    let out = Vec.with_capacity<[f32; 3]>(expected)
+    for i in 0u64..expected {
+        let base = i * 12u64
+        let v0 = gp_load_f32_endian(attr.bytes, base, endian)
+        let v1 = gp_load_f32_endian(attr.bytes, base + 4u64, endian)
+        let v2 = gp_load_f32_endian(attr.bytes, base + 8u64, endian)
+        if !std.f32.is_finite(v0) || !std.f32.is_finite(v1) || !std.f32.is_finite(v2) {
+            return .None
+        }
+        out.push([v0, v1, v2])
+    }
+    return .Some(out)
+}
+
+priv fn gp_srgb_u8_to_linear(b: u8) -> f32 {
+    let c = b.to_f32() / 255.0f32
+    if c <= 0.04045f32 {
+        return c / 12.92f32
+    }
+    return std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32)
+}
+
+priv fn gp_decode_color4(attr: GpNamedAttr, expected: u64, endian: Endian) -> Option<Vec<[f32; 4]>> {
+    if attr.dtype == GP_DT_COLOR_FLOAT || attr.dtype == GP_DT_FLOAT4 {
+        if attr.bytes.len() < 16u64 {
+            return .None
+        }
+        if attr.single {
+            let r = gp_sanitize_color_comp(attr.bytes, 0u64, endian)
+            let g = gp_sanitize_f32(gp_load_f32_endian(attr.bytes, 4u64, endian), 0.0f32)
+            let b = gp_sanitize_f32(gp_load_f32_endian(attr.bytes, 8u64, endian), 0.0f32)
+            let a = gp_sanitize_f32(gp_load_f32_endian(attr.bytes, 12u64, endian), 0.0f32)
+            let col: [f32; 4] = [r, g, b, a]
+            return .Some(Vec.filled<[f32; 4]>(expected, col))
+        }
+        if attr.count < expected {
+            return .None
+        }
+        let need_opt = bl_checked_mul(expected, 16u64)
+        if need_opt is .None {
+            return .None
+        }
+        let .Some(need) = need_opt else {
+            return .None
+        }
+        if attr.bytes.len() < need {
+            return .None
+        }
+        let out = Vec.with_capacity<[f32; 4]>(expected)
+        for i in 0u64..expected {
+            let base = i * 16u64
+            let r = gp_sanitize_f32(gp_load_f32_endian(attr.bytes, base, endian), 0.0f32)
+            let g = gp_sanitize_f32(gp_load_f32_endian(attr.bytes, base + 4u64, endian), 0.0f32)
+            let b = gp_sanitize_f32(gp_load_f32_endian(attr.bytes, base + 8u64, endian), 0.0f32)
+            let a = gp_sanitize_f32(gp_load_f32_endian(attr.bytes, base + 12u64, endian), 0.0f32)
+            out.push([r, g, b, a])
+        }
+        return .Some(out)
+    }
+    if attr.dtype == GP_DT_COLOR_BYTE {
+        if attr.bytes.len() < 4u64 {
+            return .None
+        }
+        if attr.single {
+            let r = gp_srgb_u8_to_linear(attr.bytes[0u64])
+            let g = gp_srgb_u8_to_linear(attr.bytes[1u64])
+            let b = gp_srgb_u8_to_linear(attr.bytes[2u64])
+            let a = attr.bytes[3u64].to_f32() / 255.0f32
+            let col: [f32; 4] = [r, g, b, a]
+            return .Some(Vec.filled<[f32; 4]>(expected, col))
+        }
+        if attr.count < expected {
+            return .None
+        }
+        let need_opt = bl_checked_mul(expected, 4u64)
+        if need_opt is .None {
+            return .None
+        }
+        let .Some(need) = need_opt else {
+            return .None
+        }
+        if attr.bytes.len() < need {
+            return .None
+        }
+        let out = Vec.with_capacity<[f32; 4]>(expected)
+        for i in 0u64..expected {
+            let base = i * 4u64
+            let r = gp_srgb_u8_to_linear(attr.bytes[base])
+            let g = gp_srgb_u8_to_linear(attr.bytes[base + 1u64])
+            let b = gp_srgb_u8_to_linear(attr.bytes[base + 2u64])
+            let a = attr.bytes[base + 3u64].to_f32() / 255.0f32
+            out.push([r, g, b, a])
+        }
+        return .Some(out)
+    }
+    return .None
+}
+
+priv fn gp_sanitize_color_comp(bs: [u8], at: u64, endian: Endian) -> f32 {
+    return gp_sanitize_f32(gp_load_f32_endian(bs, at, endian), 0.0f32)
+}
+
+priv fn gp_int_any2(v: Value, name_a: str, name_b: str) -> i64 {
+    if v.field(name_a) is .Some(_) {
+        return v.int(name_a)
+    }
+    if v.field(name_b) is .Some(_) {
+        return v.int(name_b)
+    }
+    return 0i64
+}
+
+priv fn gp_max_i64(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+priv fn gp_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+priv fn gp_u32_try(v: i64) -> Option<u32> {
+    if v < 0i64 || v > 4294967295i64 {
+        return .None
+    }
+    return .Some(v.to_u32())
+}
+
+priv fn gp_cmp_i32(a: i32, b: i32) -> std.Ordering {
+    if a < b {
+        return std.Ordering.Less
+    }
+    if a > b {
+        return std.Ordering.Greater
+    }
+    return std.Ordering.Equal
+}
+
+priv fn gp_load_u32_endian(bs: [u8], at: u64, endian: Endian) -> u32 {
+    match endian {
+        .Little => {
+            return std.bytes.load_u32_le(bs, at)
+        }
+        .Big => {
+            return std.bytes.load_u32_be(bs, at)
+        }
+    }
+}
+
+priv fn gp_load_u64_endian(bs: [u8], at: u64, endian: Endian) -> u64 {
+    match endian {
+        .Little => {
+            return std.bytes.load_u64_le(bs, at)
+        }
+        .Big => {
+            return std.bytes.load_u64_be(bs, at)
+        }
+    }
+}
+
+priv fn gp_load_f32_endian(bs: [u8], at: u64, endian: Endian) -> f32 {
+    match endian {
+        .Little => {
+            return bl_load_f32_le(bs, at)
+        }
+        .Big => {
+            return bl_load_f32_be(bs, at)
+        }
+    }
+}
+
+priv fn gp_sanitize_f32(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) {
+        return v
+    }
+    return fallback
+}
+
+priv fn gp_sanitize_vec2(v: [f32; 2], fallback: [f32; 2]) -> [f32; 2] {
+    if std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) {
+        return v
+    }
+    return fallback
+}
+
+priv fn gp_sanitize_vec3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2]) {
+        return v
+    }
+    return fallback
+}
+
+priv fn gp_sanitize_vec4(v: [f32; 4], fallback: [f32; 4]) -> [f32; 4] {
+    if std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2]) && std.f32.is_finite(v[3]) {
+        return v
+    }
+    return fallback
+}
+
+priv fn gp_vec16_finite_nonzero(v: [f32; 16]) -> bool {
+    let any_nonzero = false
+    for i in 0u64..16u64 {
+        if !std.f32.is_finite(v[i]) {
+            return false
+        }
+        if v[i] != 0.0f32 {
+            any_nonzero = true
+        }
+    }
+    return any_nonzero
+}
+
+priv fn gp_drawing_default() -> GpDrawing {
+    return GpDrawing {
+        old: 0u64
+        curve_offsets: Vec.new<u64>()
+        positions: Vec.new<[f32; 3]>()
+        radii: Vec.new<f32>()
+        opacities: Vec.new<f32>()
+        vertex_colors: Vec.new<[f32; 4]>()
+        rotations: Vec.new<f32>()
+        miter_angles: Vec.new<f32>()
+        weights: Vec.new<Vec<(u32, f32)>>()
+        handle_left: .None
+        handle_right: .None
+        curve_types: Vec.new<i8>()
+        resolutions: Vec.new<i32>()
+        cyclic: Vec.new<bool>()
+        material_indices: Vec.new<i32>()
+        fill_colors: Vec.new<[f32; 4]>()
+        fill_opacities: Vec.new<f32>()
+        fill_ids: Vec.new<i32>()
+        has_fill_id_attr: false
+        hide_stroke: Vec.new<bool>()
+        has_hide_stroke_attr: false
+        is_fill_guide: Vec.new<bool>()
+        init_times: Vec.new<f32>()
+        start_caps: Vec.new<GpCapType>()
+        end_caps: Vec.new<GpCapType>()
+        aspect_ratios: Vec.new<f32>()
+        softness: Vec.new<f32>()
+        u_scales: Vec.new<f32>()
+        u_translations: Vec.new<f32>()
+        uv_rotations: Vec.new<f32>()
+        uv_translations: Vec.new<[f32; 2]>()
+        uv_scales: Vec.new<[f32; 2]>()
+    }
+}

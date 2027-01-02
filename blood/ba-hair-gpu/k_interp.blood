@@ -1,0 +1,199 @@
+namespace ba_hair_gpu
+
+// GPU multi-layer fur & hair child strand evaluator. One thread per child
+// strand (flat 1D dispatch, zero strand-count cap). Mirrors ChildBinding::eval_cpu
+// in src/interp.rs.
+//
+// Word layouts:
+//   InterpParams (4 words): 0 child_count, 1 dispatch_x, 2 pad0, 3 pad1.
+//   GpuLayer (12 words): rad_clump 0..3 (root_radius, tip_radius, taper_power,
+//     clump), curl_kink 4..7 (clump_power, curl_amp, curl_freq, kink_amp),
+//     extra 8..11 (kink_freq, frizz, exact_whisker, pad).
+//   GpuChild (20 words): root_len 0..3 (root xyz, length_mult), guides 4..7,
+//     weights 8..11, info 12..15 (out_offset, out_len, layer_idx, seed_u32),
+//     attr 16..19 (clump_mult, rand0, rand1, pad).
+// Slots: guide_offsets RO_U32(0), children RO_U32(1), guide_points RO_F32(0),
+// layers RO_F32(1), out_points RW_F32(0).
+
+pub const PW_INTERP_EVAL: u32 = 4u32
+
+priv const ki_tau: f32 = 6.283185307179586f32
+priv const ki_unused_guide: u32 = 0xffffffffu32
+
+@overflow(wrap)
+priv fn ki_hash_u32(x_in: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let h0 = x_in.bit_xor(x_in.shr(su(16u32)))
+    let h1 = h0.mul(su(0x7feb352du32))
+    let h2 = h1.bit_xor(h1.shr(su(15u32)))
+    let h3 = h2.mul(su(0x846ca68bu32))
+    h3.bit_xor(h3.shr(su(16u32)))
+}
+
+priv fn ki_rand_signed(seed: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    let bits = ki_hash_u32(seed).bit_and(su(0x00ffffffu32))
+    bits.to_f32().div(sf(8388608.0f32)).sub(sf(1.0f32))
+}
+
+priv fn ki_sample_guide(gid: graphics.shaders.Uint, u: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.Build } {
+    let start = ro_u(0u32, gid)
+    let end = ro_u(0u32, gid.add(su(1u32)))
+    let segs = end.sub(start).sub(su(1u32))
+    let f = s_clamp(u, sf(0.0f32), sf(1.0f32)).mul(segs.to_f32())
+    let seg = s_to_u32_safe(f.floor()).min(segs.sub(su(1u32)))
+    let t = f.sub(seg.to_f32())
+    let a = ro_s3(0u32, start.add(seg).mul(su(4u32)))
+    let b = ro_s3(0u32, start.add(seg).add(su(1u32)).mul(su(4u32)))
+    s3_mix(a, b, t)
+}
+
+priv fn ki_safe_unit(v: S3, alt: S3) -> S3 needs { graphics.shaders.Build } {
+    let d2 = s3_dot(v, v)
+    s3_select(d2.gt(sf(1.0e-18f32)), s3_times(v, s_rsqrt(d2)), alt)
+}
+
+priv fn ki_l3_s3(a: L3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    s3(l3_get(a, su(0u32)), l3_get(a, su(1u32)), l3_get(a, su(2u32)))
+}
+
+priv fn ki_l3_put(a: L3, v: S3) needs { graphics.shaders.ComputeBuild } {
+    l3_set(a, su(0u32), v.x)
+    l3_set(a, su(1u32), v.y)
+    l3_set(a, su(2u32), v.z)
+}
+
+@overflow(wrap)
+pub fn prog_interp_eval() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let cid = gid_flat().mul(su(64u32)).add(graphics.shaders.local_index())
+        graphics.shaders.return_if(cid.ge(p_u(0u32)))
+
+        let ch_base = cid.mul(su(20u32))
+        let root = ro_us3(1u32, ch_base)
+        let len_mult = ro_uf(1u32, ch_base.add(su(3u32)))
+
+        let weights = graphics.shaders.local_array_f32(4u32)
+        let guides = graphics.shaders.local_array_u32(4u32)
+        let kk0 = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+            weights.store(kk0, ro_uf(1u32, ch_base.add(su(8u32)).add(kk0)))
+            guides.store(kk0, ro_u(1u32, ch_base.add(su(4u32)).add(kk0)))
+        graphics.shaders.end_for()
+
+        let out_off = ro_u(1u32, ch_base.add(su(12u32)))
+        let out_len = ro_u(1u32, ch_base.add(su(13u32)))
+        let layer_idx = ro_u(1u32, ch_base.add(su(14u32)))
+        let seed = ro_u(1u32, ch_base.add(su(15u32)))
+
+        let ly_base = layer_idx.mul(su(12u32))
+        let root_radius = ro_f(1u32, ly_base)
+        let tip_radius = ro_f(1u32, ly_base.add(su(1u32)))
+        let taper_power = ro_f(1u32, ly_base.add(su(2u32)))
+        let layer_clump = ro_f(1u32, ly_base.add(su(3u32)))
+        let clump_pow = ro_f(1u32, ly_base.add(su(4u32))).max(sf(0.05f32))
+        let curl_amp = ro_f(1u32, ly_base.add(su(5u32)))
+        let curl_freq = ro_f(1u32, ly_base.add(su(6u32)))
+        let kink_amp = ro_f(1u32, ly_base.add(su(7u32)))
+        let kink_freq = ro_f(1u32, ly_base.add(su(8u32)))
+        let frizz = ro_f(1u32, ly_base.add(su(9u32)))
+        let exact = ro_f(1u32, ly_base.add(su(10u32))).gt(sf(0.5f32))
+
+        let clump = s_clamp(layer_clump.mul(ro_uf(1u32, ch_base.add(su(16u32)))), sf(0.0f32), sf(1.0f32))
+        let phase = ro_uf(1u32, ch_base.add(su(17u32))).mul(sf(ki_tau))
+        let kink_phase = ro_uf(1u32, ch_base.add(su(18u32))).mul(sf(ki_tau))
+
+        let g0 = ro_u(1u32, ch_base.add(su(4u32)))
+        let g0_root = ro_s3(0u32, ro_u(0u32, g0).mul(su(4u32)))
+
+        let prev_base = l3_new()
+        let prev_n = l3_new()
+        ki_l3_put(prev_base, root)
+        ki_l3_put(prev_n, s3(sf(1.0f32), sf(0.0f32), sf(0.0f32)))
+
+        let i = graphics.shaders.begin_for_hint(su(0u32), out_len, std.u32.MAX, .Loop)
+            let u = i.to_f32().div(out_len.sub(su(1u32)).to_f32())
+            let gu = s_clamp(u.mul(len_mult), sf(0.0f32), sf(1.0f32))
+            let disp_scale = s_select(len_mult.gt(sf(1.0f32)), len_mult, sf(1.0f32))
+
+            let disp = l3_new()
+            ki_l3_put(disp, s3_splat(sf(0.0f32)))
+            let kk = graphics.shaders.begin_for_hint(su(0u32), su(4u32), 4u32, .Loop)
+                let w = weights.load(kk)
+                let gid = guides.load(kk)
+                let active = w.gt(sf(0.0f32)).and(gid.eq(su(ki_unused_guide)).not())
+                graphics.shaders.begin_if(active)
+                    let gr = ro_s3(0u32, ro_u(0u32, gid).mul(su(4u32)))
+                    let gp = ki_sample_guide(gid, gu)
+                    let term = s3_times(s3_sub(gp, gr), w.mul(disp_scale))
+                    ki_l3_put(disp, s3_add(ki_l3_s3(disp), term))
+                graphics.shaders.end_if()
+            graphics.shaders.end_for()
+
+            let p = l3_new()
+            ki_l3_put(p, s3_add(root, ki_l3_s3(disp)))
+
+            graphics.shaders.begin_if(exact.not().and(i.gt(su(0u32))))
+                graphics.shaders.begin_if(clump.gt(sf(0.0f32)))
+                    let clump_pos = s3_add(g0_root, s3_times(s3_sub(ki_sample_guide(g0, gu), g0_root), disp_scale))
+                    let cf = clump.mul(u.pow(clump_pow))
+                    ki_l3_put(p, s3_mix(ki_l3_s3(p), clump_pos, cf))
+                graphics.shaders.end_if()
+                let base_p = l3_new()
+                ki_l3_put(base_p, ki_l3_s3(p))
+                let tang = ki_safe_unit(s3_sub(ki_l3_s3(base_p), ki_l3_s3(prev_base)), s3(sf(0.0f32), sf(0.0f32), sf(1.0f32)))
+                let n_cur = l3_new()
+                let prev_nv = ki_l3_s3(prev_n)
+                ki_l3_put(n_cur, s3_sub(prev_nv, s3_times(tang, s3_dot(prev_nv, tang))))
+                graphics.shaders.begin_if(s3_dot(ki_l3_s3(n_cur), ki_l3_s3(n_cur)).lt(sf(1.0e-10f32)))
+                    let alt = s3_select(
+                        tang.x.abs().lt(sf(0.9f32)),
+                        s3(sf(1.0f32), sf(0.0f32), sf(0.0f32)),
+                        s3(sf(0.0f32), sf(1.0f32), sf(0.0f32)),
+                    )
+                    ki_l3_put(n_cur, s3_cross(tang, alt))
+                graphics.shaders.end_if()
+                let n_unit = ki_safe_unit(ki_l3_s3(n_cur), s3(sf(1.0f32), sf(0.0f32), sf(0.0f32)))
+                let b_vec = ki_safe_unit(s3_cross(tang, n_unit), s3(sf(0.0f32), sf(1.0f32), sf(0.0f32)))
+                ki_l3_put(prev_n, n_unit)
+                ki_l3_put(prev_base, ki_l3_s3(base_p))
+
+                let env = s_smoothstep(sf(0.0f32), sf(0.15f32), u)
+                graphics.shaders.begin_if(curl_amp.gt(sf(0.0f32)))
+                    let a = u.mul(curl_freq).mul(sf(ki_tau)).add(phase)
+                    let curl_off = s3_add(
+                        s3_times(n_unit, a.cos()),
+                        s3_times(b_vec, a.sin()),
+                    )
+                    ki_l3_put(p, s3_add(ki_l3_s3(p), s3_times(curl_off, curl_amp.mul(env))))
+                graphics.shaders.end_if()
+                graphics.shaders.begin_if(kink_amp.gt(sf(0.0f32)))
+                    let ka = u.mul(kink_freq).mul(sf(ki_tau)).add(kink_phase)
+                    let kink_off = s3_add(
+                        s3_times(n_unit, ka.sin()),
+                        s3_times(b_vec, ka.mul(sf(1.7f32)).add(sf(1.1f32)).sin().mul(sf(0.5f32))),
+                    )
+                    ki_l3_put(p, s3_add(ki_l3_s3(p), s3_times(kink_off, kink_amp.mul(env))))
+                graphics.shaders.end_if()
+                graphics.shaders.begin_if(frizz.gt(sf(0.0f32)))
+                    let fi = i.mul(su(0x9e3779b1u32))
+                    let fx = ki_rand_signed(seed.bit_xor(fi).bit_xor(su(1u32)))
+                    let fy = ki_rand_signed(seed.bit_xor(fi).bit_xor(su(2u32)))
+                    let fz = ki_rand_signed(seed.bit_xor(fi).bit_xor(su(3u32)))
+                    let fuzz = s3(fx, fy, fz)
+                    ki_l3_put(p, s3_add(ki_l3_s3(p), s3_times(fuzz, frizz.mul(u))))
+                graphics.shaders.end_if()
+            graphics.shaders.begin_else()
+                ki_l3_put(prev_base, ki_l3_s3(p))
+            graphics.shaders.end_if()
+
+            let t_rad = u.pow(taper_power.max(sf(0.05f32)))
+            let radius = root_radius.mix(tip_radius, t_rad).max(sf(1.0e-7f32))
+            let out_idx = out_off.add(i).mul(su(4u32))
+            let pv = ki_l3_s3(p)
+            rw_f_store(0u32, out_idx, pv.x)
+            rw_f_store(0u32, out_idx.add(su(1u32)), pv.y)
+            rw_f_store(0u32, out_idx.add(su(2u32)), pv.z)
+            rw_f_store(0u32, out_idx.add(su(3u32)), radius)
+        graphics.shaders.end_for()
+
+        finish_precise(64u32, 1u32, 1u32)
+    }
+}

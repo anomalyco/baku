@@ -1,0 +1,415 @@
+namespace ba_core
+
+pub fn j_null() -> std.json.Value {
+    std.json.Value.Null
+}
+
+pub fn j_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+pub fn j_i64(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn j_i32(n: i32) -> std.json.Value {
+    std.json.Value.from_i64(n.to_i64())
+}
+
+pub fn j_u64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn j_u32(n: u32) -> std.json.Value {
+    std.json.Value.from_u64(n.to_u64())
+}
+
+pub fn j_f64(x: f64) -> std.json.Value {
+    if !std.f64.is_finite(x) {
+        return std.json.Value.Null
+    }
+    std.json.Value.from_f64(x)
+}
+
+pub fn j_f32(x: f32) -> std.json.Value {
+    if !std.f32.is_finite(x) {
+        return std.json.Value.Null
+    }
+    std.json.Value.from_f64(x.to_f64())
+}
+
+pub fn j_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn j_arr(move items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for item in move items {
+        std.buf.push(mut b, item)
+    }
+    std.json.Value.List { items: b }
+}
+
+pub fn j_arr_empty() -> std.json.Value {
+    std.json.Value.List { items: std.buf.new<std.json.Value>() }
+}
+
+pub fn j_obj_empty() -> std.json.Value {
+    std.json.object().finish()
+}
+
+pub fn j_obj(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let vals = std.buf.new<std.json.Value>()
+    for pair in move pairs {
+        let k: str = pair.0
+        let v: std.json.Value = pair.1
+        std.buf.push(mut keys, k)
+        std.buf.push(mut vals, v)
+    }
+    std.json.Value.Object { keys: keys, values: vals }
+}
+
+pub fn j_f32_arr(xs: [f32]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        std.buf.push(mut b, j_f32(xs[i]))
+        i = i + 1u64
+    }
+    std.json.Value.List { items: b }
+}
+
+pub fn j_f64_arr(xs: [f64]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        std.buf.push(mut b, j_f64(xs[i]))
+        i = i + 1u64
+    }
+    std.json.Value.List { items: b }
+}
+
+pub fn j_i64_arr(xs: [i64]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        std.buf.push(mut b, j_i64(xs[i]))
+        i = i + 1u64
+    }
+    std.json.Value.List { items: b }
+}
+
+pub fn j_u64_arr(xs: [u64]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        std.buf.push(mut b, j_u64(xs[i]))
+        i = i + 1u64
+    }
+    std.json.Value.List { items: b }
+}
+
+pub fn j_str_arr(xs: [str]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        std.buf.push(mut b, j_str(xs[i]))
+        i = i + 1u64
+    }
+    std.json.Value.List { items: b }
+}
+
+pub fn j_f32_2(v: [f32; 2]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    std.buf.push(mut b, j_f32(v[0u64]))
+    std.buf.push(mut b, j_f32(v[1u64]))
+    std.json.Value.List { items: b }
+}
+
+pub fn j_f32_3(v: [f32; 3]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    std.buf.push(mut b, j_f32(v[0u64]))
+    std.buf.push(mut b, j_f32(v[1u64]))
+    std.buf.push(mut b, j_f32(v[2u64]))
+    std.json.Value.List { items: b }
+}
+
+pub fn j_f32_4(v: [f32; 4]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    std.buf.push(mut b, j_f32(v[0u64]))
+    std.buf.push(mut b, j_f32(v[1u64]))
+    std.buf.push(mut b, j_f32(v[2u64]))
+    std.buf.push(mut b, j_f32(v[3u64]))
+    std.json.Value.List { items: b }
+}
+
+pub fn j_f64_3(v: [f64; 3]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    std.buf.push(mut b, j_f64(v[0u64]))
+    std.buf.push(mut b, j_f64(v[1u64]))
+    std.buf.push(mut b, j_f64(v[2u64]))
+    std.json.Value.List { items: b }
+}
+
+pub fn j_f64_4(v: [f64; 4]) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    std.buf.push(mut b, j_f64(v[0u64]))
+    std.buf.push(mut b, j_f64(v[1u64]))
+    std.buf.push(mut b, j_f64(v[2u64]))
+    std.buf.push(mut b, j_f64(v[3u64]))
+    std.json.Value.List { items: b }
+}
+
+pub fn j_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+pub fn j_get_str(v: std.json.Value, key: str) -> Option<str> {
+    match j_get(v, key) {
+        .Some(x) => x.as_str()
+        .None => .None
+    }
+}
+
+pub fn j_get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match j_get(v, key) {
+        .Some(x) => x.as_bool()
+        .None => .None
+    }
+}
+
+pub fn j_get_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match j_get(v, key) {
+        .Some(x) => x.as_i64()
+        .None => .None
+    }
+}
+
+pub fn j_get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match j_get(v, key) {
+        .Some(x) => x.as_u64()
+        .None => .None
+    }
+}
+
+pub fn j_get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match j_get(v, key) {
+        .Some(x) => x.as_f64()
+        .None => .None
+    }
+}
+
+pub fn j_at(v: std.json.Value, index: u64) -> Option<std.json.Value> {
+    if v.at_view(index) is .Some(found) {
+        return .Some(found.to_owned())
+    }
+    .None
+}
+
+pub fn j_as_vec(v: std.json.Value) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    if v is .List { items } {
+        let i: u64 = 0u64
+        while i < items.len() {
+            out.push(items[i].clone())
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn j_as_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out = Vec.new<(str, std.json.Value)>()
+    if v is .Object { keys, values } {
+        let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+        let i: u64 = 0u64
+        while i < n {
+            out.push((keys[i].clone(), values[i].clone()))
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn j_keys(v: std.json.Value) -> Vec<str> {
+    let out = Vec.new<str>()
+    if v is .Object { keys, .. } {
+        let i: u64 = 0u64
+        while i < keys.len() {
+            out.push(keys[i].clone())
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn j_has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+pub fn j_set(mut v: std.json.Value, key: str, move val: std.json.Value) {
+    let nk = std.buf.new<str>()
+    let nv = std.buf.new<std.json.Value>()
+    if v is .Object { keys, values } {
+        let found: bool = false
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if keys[i] == key {
+                std.buf.push(mut nv, val.clone())
+                found = true
+            } else {
+                std.buf.push(mut nv, values[i].clone())
+            }
+            std.buf.push(mut nk, keys[i].clone())
+            i = i + 1u64
+        }
+        if !found {
+            std.buf.push(mut nk, key.clone())
+            std.buf.push(mut nv, val)
+        }
+        v = std.json.Value.Object { keys: nk, values: nv }
+        return
+    }
+    std.buf.push(mut nk, key.clone())
+    std.buf.push(mut nv, val)
+    v = std.json.Value.Object { keys: nk, values: nv }
+}
+
+pub fn j_remove(mut v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let removed: Option<std.json.Value> = .None
+    if v is .Object { keys, values } {
+        let nk = std.buf.new<str>()
+        let nv = std.buf.new<std.json.Value>()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if keys[i] == key {
+                removed = .Some(values[i].clone())
+            } else {
+                std.buf.push(mut nk, keys[i].clone())
+                std.buf.push(mut nv, values[i].clone())
+            }
+            i = i + 1u64
+        }
+        v = std.json.Value.Object { keys: nk, values: nv }
+    }
+    removed
+}
+
+pub fn j_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => {
+            b is .Null
+        }
+        .Bool { value: av } => {
+            if b is .Bool { value: bv } {
+                av == bv
+            } else {
+                false
+            }
+        }
+        .Number { value: av } => {
+            if b is .Number { value: bv } {
+                if av.text == bv.text {
+                    return true
+                }
+                let af = try {
+                    std.num.parse_f64(av.text)?
+                } catch {
+                    std.Malformed { .. } => return false
+                }
+                let bf = try {
+                    std.num.parse_f64(bv.text)?
+                } catch {
+                    std.Malformed { .. } => return false
+                }
+                return af == bf
+            }
+            false
+        }
+        .Str { value: av } => {
+            if b is .Str { value: bv } {
+                av == bv
+            } else {
+                false
+            }
+        }
+        .List { items: aitems } => {
+            if b is .List { items: bitems } {
+                if aitems.len() != bitems.len() {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < aitems.len() {
+                    if !j_eq(aitems[i], bitems[i]) {
+                        return false
+                    }
+                    i = i + 1u64
+                }
+                return true
+            }
+            false
+        }
+        .Object { keys: akeys, values: avals } => {
+            if b is .Object { keys: bkeys, values: bvals } {
+                if akeys.len() != bkeys.len() || avals.len() != bvals.len() {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < akeys.len() {
+                    let found: bool = false
+                    let q: u64 = 0u64
+                    while q < bkeys.len() {
+                        if akeys[i] == bkeys[q] {
+                            if !j_eq(avals[i], bvals[q]) {
+                                return false
+                            }
+                            found = true
+                            q = bkeys.len()
+                        } else {
+                            q = q + 1u64
+                        }
+                    }
+                    if !found {
+                        return false
+                    }
+                    i = i + 1u64
+                }
+                return true
+            }
+            false
+        }
+    }
+}
+
+pub fn j_parse(s: str) -> Result<std.json.Value, Error> {
+    try {
+        .Ok(std.json.Value.parse(s)?)
+    } catch {
+        e => .Err(from_json(e))
+    }
+}
+
+pub fn j_parse_bytes(bs: [u8]) -> Result<std.json.Value, Error> {
+    try {
+        .Ok(std.json.Value.parse_bytes(bs)?)
+    } catch {
+        e => .Err(from_json(e))
+    }
+}
+
+pub fn j_encode(v: std.json.Value) -> str {
+    std.json.encode(v)
+}
+
+pub fn j_encode_pretty(v: std.json.Value) -> str {
+    std.json.encode_pretty(v)
+}
+
+pub fn j_escape_str(s: str) -> str {
+    let sv: std.json.Value = std.json.Value.Str { value: s.clone() }
+    std.json.encode(sv)
+}

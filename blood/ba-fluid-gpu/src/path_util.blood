@@ -1,0 +1,67 @@
+namespace ba_fluid_gpu
+
+// Host-native path helpers. Always delegate to `std.path.*_in(std.path.host_flavor(), ...)`
+// so Windows drive letters, UNC prefixes, and backslashes work identically to POSIX paths.
+
+pub fn path_join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+pub fn path_parent(p: str) -> Option<str> {
+    let r = try std.path.parent_in(std.path.host_flavor(), p)
+    match r {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+pub fn path_file_name(p: str) -> Option<str> {
+    let r = try std.path.file_name_in(std.path.host_flavor(), p)
+    match r {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+pub fn path_extension(p: str) -> Option<str> {
+    let r = try std.path.extension_in(std.path.host_flavor(), p)
+    match r {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+pub fn path_normalize(p: str) -> str {
+    std.path.normalize_in(std.path.host_flavor(), p)
+}
+
+pub fn path_is_abs(p: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), p)
+}
+
+pub fn path_is_under(path: str, dir: str) -> bool {
+    std.path.is_under_in(std.path.host_flavor(), path, dir)
+}
+
+pub fn path_relative(base: str, path: str) -> str {
+    std.path.relative_in(std.path.host_flavor(), base, path)
+}
+
+pub fn path_is_sep(c: u8) -> bool {
+    std.path.is_sep_in(std.path.host_flavor(), c)
+}
+
+/// Returns true when `name` is a single plain filename (no separators, not empty, not `.`/`..`, no NUL, no `:`).
+pub fn path_is_plain_file_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    let bs: [u8] = name
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c == 0u8 || c == 47u8 || c == 92u8 || c == 58u8 {
+            return false
+        }
+    }
+    true
+}

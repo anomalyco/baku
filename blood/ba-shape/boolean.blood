@@ -1,0 +1,1201 @@
+// Pure-Blood manifold CSG for shape booleans, primitives, copy grouping and cleanup.
+namespace ba_shape.boolean
+
+@derive(Copy, Eq, Hash)
+priv struct bl_cell {
+    priv x: i64 = 0
+    priv y: i64 = 0
+    priv z: i64 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv struct bl_bits_key {
+    priv a: u32 = 0
+    priv b: u32 = 0
+    priv c: u32 = 0
+}
+
+@derive(Copy)
+priv enum bl_primitive {
+    Sphere { center: [f64; 3], radius: f64, segments: u64, rings: u64 }
+    Box { center: [f64; 3], size: [f64; 3] }
+    Cylinder { center: [f64; 3], radius: f64, height: f64, segments: u64 }
+}
+
+priv enum bl_shape {
+    Mesh { geometry: ba_shape.Geometry, matrix: math.Mat4, reflected: bool }
+    Primitive(bl_primitive)
+}
+
+priv struct bl_operand {
+    priv shape: bl_shape
+    priv triangles: u64
+    priv bounds: ba_shape.csg.Bounds
+}
+
+@derive(Eq)
+pub struct Groups {
+    pub disjoint: bool = false
+    priv order: Vec<u64> = []
+    priv roots: Vec<u64> = []
+}
+
+pub fn Groups.groups(g: Groups) -> Vec<Vec<u64>> {
+    let out = Vec.new<Vec<u64>>()
+    let i = 0u64
+    while i < g.order.len() {
+        let root = g.roots[i]
+        let grp = Vec.new<u64>()
+        while i < g.order.len() && g.roots[i] == root {
+            grp.push(g.order[i])
+            i += 1u64
+        }
+        out.push(grp)
+    }
+    out
+}
+
+priv fn bl_cmp_group(a_root: u64, a_idx: u64, b_root: u64, b_idx: u64) -> std.Ordering {
+    if a_root < b_root {
+        return std.Ordering.Less
+    }
+    if a_root > b_root {
+        return std.Ordering.Greater
+    }
+    if a_idx < b_idx {
+        return std.Ordering.Less
+    }
+    if a_idx > b_idx {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn bl_cmp_triple(a: [u32; 3], b: [u32; 3]) -> std.Ordering {
+    let i = 0u64
+    while i < 3u64 {
+        if a[i] < b[i] {
+            return std.Ordering.Less
+        }
+        if a[i] > b[i] {
+            return std.Ordering.Greater
+        }
+        i += 1u64
+    }
+    std.Ordering.Equal
+}
+
+priv fn bl_csg_message(e: ba_shape.csg.CsgError) -> str {
+    match e {
+        .NonFinite => "Non-Finite Vertex"
+        .InvalidIndex { .. } => "Vertex Out of Bounds"
+        .DegenerateTriangle { .. } => "Not Manifold"
+        .DuplicateTriangle { .. } => "Not Manifold"
+        .OpenMesh => "Not Manifold"
+        .NotManifold => "Not Manifold"
+        .InvalidTransform => "Invalid Construction"
+        .InvalidPrimitive => "Invalid Construction"
+        .InvalidPolygon => "Invalid Construction"
+        .TriangulationFailed => "Not Manifold"
+        .CorefinementFailed => "Not Manifold"
+    }
+}
+
+priv fn bl_solid_failure(e: ba_shape.csg.CsgError) -> ba_shape.ShapeError {
+    ba_shape.err("mesh.boolean: ${bl_csg_message(e)}. Use closed, consistently wound solids")
+}
+
+priv fn bl_input_solid(move mesh: ba_shape.csg.Mesh) -> ba_shape.csg.Mesh fails { ba_shape.ShapeError } {
+    ba_shape.csg.Mesh.validate(mesh) catch {
+        e => fail bl_solid_failure(e)
+    }
+    let volume = ba_shape.csg.Mesh.signed_volume(mesh)
+    if !std.f64.is_finite(volume) || volume <= 0.0 {
+        fail ba_shape.err("mesh.boolean: expected a closed solid with outward facing normals and positive volume")
+    }
+    mesh
+}
+
+priv fn bl_mesh_solid(
+    g: ba_shape.Geometry,
+    matrix: math.Mat4,
+    reflected: bool,
+) -> ba_shape.csg.Mesh fails { ba_shape.ShapeError } {
+    let vertex_count = g.positions.len()
+    let positions = Vec.with_capacity<ba_shape.csg.Vec3>(vertex_count)
+    let i = 0u64
+    while i < vertex_count {
+        let v = math.Mat4.transform_point3(matrix, ba_shape.v3_from_arr(g.positions[i]))
+        if !math.Vec3.is_finite(v) {
+            fail ba_shape.err("mesh.boolean: coordinate exceeds mesh precision")
+        }
+        positions.push(ba_shape.csg.Vec3.new(v.x.to_f64(), v.y.to_f64(), v.z.to_f64()))
+        i += 1u64
+    }
+    let triangles = Vec.with_capacity<[u32; 3]>(g.indices.len())
+    let t = 0u64
+    while t < g.indices.len() {
+        let tri = g.indices[t]
+        if tri[0].to_u64() >= vertex_count || tri[1].to_u64() >= vertex_count || tri[2].to_u64() >= vertex_count {
+            fail ba_shape.err("mesh.boolean: triangle index out of range")
+        }
+        if reflected {
+            triangles.push([tri[0], tri[2], tri[1]])
+        } else {
+            triangles.push([tri[0], tri[1], tri[2]])
+        }
+        t += 1u64
+    }
+    let mesh = ba_shape.csg.Mesh { positions, triangles }
+    bl_input_solid(move mesh)?
+}
+
+priv fn bl_geometry_from_mesh(mesh: ba_shape.csg.Mesh) -> ba_shape.Geometry {
+    let positions = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    let i = 0u64
+    while i < mesh.positions.len() {
+        let p = mesh.positions[i]
+        positions.push([p.x.to_f32(), p.y.to_f32(), p.z.to_f32()])
+        i += 1u64
+    }
+    let indices = Vec.with_capacity<[u32; 3]>(mesh.triangles.len())
+    let t = 0u64
+    while t < mesh.triangles.len() {
+        let tri = mesh.triangles[t]
+        indices.push([tri[0], tri[1], tri[2]])
+        t += 1u64
+    }
+    indices.sort_by { a, b => bl_cmp_triple(a, b) }
+    let out = ba_shape.Geometry.new()
+    out.positions = positions
+    out.indices = indices
+    out
+}
+
+priv fn bl_checked_boolean(
+    a: ba_shape.csg.Mesh,
+    b: ba_shape.csg.Mesh,
+    op: ba_shape.csg.BooleanOp,
+) -> ba_shape.csg.Mesh fails { ba_shape.ShapeError } {
+    ba_shape.csg.boolean(a, b, op) catch {
+        e => fail bl_solid_failure(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive parsing and mesh builders
+// ---------------------------------------------------------------------------
+
+priv fn bl_vec3(p: ba_shape.Value, key: str) -> Option<[f64; 3]> fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(p, key) {
+        .None => .None
+        .Some(value) => {
+            if ba_shape.Value.is_null(value) {
+                return .None
+            }
+            if !ba_shape.Value.is_array(value) || ba_shape.Value.len(value) != 3u64 {
+                fail ba_shape.err("mesh.boolean: '${key}' must be [x, y, z]")
+            }
+            let out: [f64; 3] = [0.0, 0.0, 0.0]
+            let i = 0u64
+            while i < 3u64 {
+                match ba_shape.Value.as_f64(ba_shape.Value.at_or_null(value, i)) {
+                    .Some(x) => out[i] = x
+                    .None => fail ba_shape.err("mesh.boolean: '${key}' must be [x, y, z]")
+                }
+                i += 1u64
+            }
+            .Some(out)
+        }
+    }
+}
+
+priv fn bl_point(v: [f64; 3]) -> [f64; 3] fails { ba_shape.ShapeError } {
+    let i = 0u64
+    while i < 3u64 {
+        if !std.f32.is_finite(v[i].to_f32()) {
+            fail ba_shape.err("mesh.boolean: coordinate exceeds mesh precision")
+        }
+        i += 1u64
+    }
+    v
+}
+
+priv fn bl_center(p: ba_shape.Value) -> [f64; 3] fails { ba_shape.ShapeError } {
+    match bl_vec3(p, "center")? {
+        .Some(v) => bl_point(v)?
+        .None => [0.0, 0.0, 0.0]
+    }
+}
+
+priv fn bl_positive(p: ba_shape.Value, key: str) -> f64 fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(p, key) {
+        .Some(value) => {
+            match ba_shape.Value.as_f64(value) {
+                .Some(x) => {
+                    if x > 0.0 && std.f32.is_finite(x.to_f32()) {
+                        return x
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    fail ba_shape.err("mesh.boolean: expected positive ${key}")
+}
+
+priv fn bl_count(p: ba_shape.Value, key: str, default: u64, min: u64) -> u64 fails { ba_shape.ShapeError } {
+    match ba_shape.Value.get(p, key) {
+        .None => default
+        .Some(value) => {
+            match ba_shape.Value.as_u64(value) {
+                .Some(n) => {
+                    if n >= min {
+                        return n
+                    }
+                }
+                .None => {}
+            }
+            fail ba_shape.err("mesh.boolean: ${key} must be at least ${min}")
+        }
+    }
+}
+
+priv fn bl_deny_unknown(p: ba_shape.Value, allowed: [str]) fails { ba_shape.ShapeError } {
+    if ba_shape.Value.is_object(p) {
+        match ba_shape.Value.as_object_view(p) {
+            .Some(entries) => {
+                for entry in entries {
+                    let ok = for name in allowed {
+                        if entry.key == name {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !ok {
+                        fail ba_shape.err("mesh.boolean: unknown parameter '${entry.key}'")
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn bl_primitive_parse(p: ba_shape.Value) -> bl_primitive fails { ba_shape.ShapeError } {
+    let kind: str = match ba_shape.Value.get(p, "type") {
+        .Some(v) => match ba_shape.Value.as_str(v) {
+            .Some(s) => s
+            .None => fail ba_shape.err("mesh.boolean: expected a mesh name, sphere, box or cylinder")
+        }
+        .None => fail ba_shape.err("mesh.boolean: expected a mesh name, sphere, box or cylinder")
+    }
+    if kind == "sphere" {
+        bl_deny_unknown(p, ["type", "radius", "center", "segments", "rings"])?
+        let center = bl_center(p)?
+        let radius = bl_positive(p, "radius")?
+        let segments = bl_count(p, "segments", 32u64, 3u64)?
+        let rings = bl_count(p, "rings", 16u64, 2u64)?
+        return bl_primitive.Sphere { center, radius, segments, rings }
+    }
+    if kind == "box" {
+        bl_deny_unknown(p, ["type", "size", "center"])?
+        let center = bl_center(p)?
+        let size: [f64; 3] = match bl_vec3(p, "size")? {
+            .Some(v) => {
+                if !(v[0] > 0.0 && v[1] > 0.0 && v[2] > 0.0) {
+                    fail ba_shape.err("mesh.boolean: expected three positive dimensions")
+                }
+                bl_point(v)?
+            }
+            .None => fail ba_shape.err("mesh.boolean: expected three positive dimensions")
+        }
+        return bl_primitive.Box { center, size }
+    }
+    if kind == "cylinder" {
+        bl_deny_unknown(p, ["type", "radius", "height", "center", "segments"])?
+        let center = bl_center(p)?
+        let radius = bl_positive(p, "radius")?
+        let height = bl_positive(p, "height")?
+        let segments = bl_count(p, "segments", 32u64, 3u64)?
+        if segments > std.i32.MAX.to_u64() {
+            fail ba_shape.err("mesh.boolean: cylinder segments exceed i32 range")
+        }
+        return bl_primitive.Cylinder { center, radius, height, segments }
+    }
+    fail ba_shape.err("mesh.boolean: expected a mesh name, sphere, box or cylinder")
+}
+
+priv fn bl_primitive_triangles(p: bl_primitive) -> u64 fails { ba_shape.ShapeError } {
+    match p {
+        .Sphere { segments, rings, .. } => {
+            let rings_minus_one = rings.checked_sub(1u64) ?? fail ba_shape.err("mesh.boolean: sphere ring count underflow")
+            let band_verts = segments.checked_mul(rings_minus_one) ?? fail ba_shape.err("mesh.boolean: sphere resolution overflow")
+            let verts = band_verts.checked_add(2u64) ?? fail ba_shape.err("mesh.boolean: sphere vertex count exceeds u32 range")
+            if verts > std.u32.MAX.to_u64() {
+                fail ba_shape.err("mesh.boolean: sphere vertex count exceeds u32 range")
+            }
+            band_verts.checked_mul(2u64) ?? fail ba_shape.err("mesh.boolean: sphere triangle count overflow")
+        }
+        .Box { .. } => 12u64
+        .Cylinder { segments, .. } => {
+            let side = segments.checked_mul(4u64) ?? fail ba_shape.err("mesh.boolean: cylinder triangle count overflow")
+            side.checked_sub(4u64) ?? fail ba_shape.err("mesh.boolean: cylinder triangle count overflow")
+        }
+    }
+}
+
+priv fn bl_centered_bounds(center: [f64; 3], half: [f64; 3]) -> ba_shape.csg.Bounds {
+    ba_shape.csg.Bounds.new(
+        ba_shape.csg.Vec3.new(center[0] - half[0], center[1] - half[1], center[2] - half[2]),
+        ba_shape.csg.Vec3.new(center[0] + half[0], center[1] + half[1], center[2] + half[2]),
+    )
+}
+
+priv fn bl_primitive_bounds(p: bl_primitive) -> ba_shape.csg.Bounds {
+    match p {
+        .Sphere { center, radius, .. } => bl_centered_bounds(center, [radius, radius, radius])
+        .Box { center, size } => bl_centered_bounds(center, [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5])
+        .Cylinder { center, radius, height, .. } => bl_centered_bounds(center, [radius, radius, height * 0.5])
+    }
+}
+
+// Matches the quantized cube vertex order and face diagonals of the reference kernel.
+priv fn bl_box_mesh(center: [f64; 3], size: [f64; 3]) -> ba_shape.csg.Mesh {
+    let hx = size[0] * 0.5
+    let hy = size[1] * 0.5
+    let hz = size[2] * 0.5
+    let positions = Vec.with_capacity<ba_shape.csg.Vec3>(8u64)
+    positions.push(ba_shape.csg.Vec3.new(center[0] - hx, center[1] - hy, center[2] - hz))
+    positions.push(ba_shape.csg.Vec3.new(center[0] - hx, center[1] - hy, center[2] + hz))
+    positions.push(ba_shape.csg.Vec3.new(center[0] - hx, center[1] + hy, center[2] - hz))
+    positions.push(ba_shape.csg.Vec3.new(center[0] - hx, center[1] + hy, center[2] + hz))
+    positions.push(ba_shape.csg.Vec3.new(center[0] + hx, center[1] - hy, center[2] - hz))
+    positions.push(ba_shape.csg.Vec3.new(center[0] + hx, center[1] - hy, center[2] + hz))
+    positions.push(ba_shape.csg.Vec3.new(center[0] + hx, center[1] + hy, center[2] - hz))
+    positions.push(ba_shape.csg.Vec3.new(center[0] + hx, center[1] + hy, center[2] + hz))
+    let triangles = Vec.with_capacity<[u32; 3]>(12u64)
+    triangles.push([1u32, 0u32, 4u32])
+    triangles.push([2u32, 4u32, 0u32])
+    triangles.push([1u32, 3u32, 0u32])
+    triangles.push([3u32, 1u32, 5u32])
+    triangles.push([3u32, 2u32, 0u32])
+    triangles.push([3u32, 7u32, 2u32])
+    triangles.push([5u32, 4u32, 6u32])
+    triangles.push([5u32, 1u32, 4u32])
+    triangles.push([6u32, 4u32, 2u32])
+    triangles.push([7u32, 6u32, 2u32])
+    triangles.push([7u32, 3u32, 5u32])
+    triangles.push([7u32, 5u32, 6u32])
+    ba_shape.csg.Mesh { positions, triangles }
+}
+
+// Ring/fan cylinder with 2*segments vertices and 4*segments-4 triangles.
+priv fn bl_cylinder_mesh(
+    center: [f64; 3],
+    radius: f64,
+    height: f64,
+    segments: u64,
+) -> ba_shape.csg.Mesh fails { ba_shape.ShapeError } {
+    if segments < 3u64 || segments > std.i32.MAX.to_u64() {
+        fail ba_shape.err("mesh.boolean: cylinder segments exceed i32 range")
+    }
+    let tau = 6.283_185_307_179_586
+    let half = height * 0.5
+    let n = segments
+    let positions = Vec.with_capacity<ba_shape.csg.Vec3>(n * 2u64)
+    let i = 0u64
+    while i < n {
+        let theta = tau * i.to_f64() / n.to_f64()
+        let x = std.f64.cos(theta)
+        let y = std.f64.sin(theta)
+        positions.push(ba_shape.csg.Vec3.new(
+            center[0] + radius * x,
+            center[1] + radius * y,
+            center[2] + half,
+        ))
+        i += 1u64
+    }
+    let i2 = 0u64
+    while i2 < n {
+        let theta = tau * i2.to_f64() / n.to_f64()
+        let x = std.f64.cos(theta)
+        let y = std.f64.sin(theta)
+        positions.push(ba_shape.csg.Vec3.new(
+            center[0] + radius * x,
+            center[1] + radius * y,
+            center[2] - half,
+        ))
+        i2 += 1u64
+    }
+    let triangles = Vec.with_capacity<[u32; 3]>(n * 4u64 - 4u64)
+    let k = 0u64
+    while k < n {
+        let kn = (k + 1u64) % n
+        let ti = k.to_u32()
+        let tj = kn.to_u32()
+        let bi = (n + k).to_u32()
+        let bj = (n + kn).to_u32()
+        triangles.push([ti, bi, bj])
+        triangles.push([ti, bj, tj])
+        k += 1u64
+    }
+    let c = 1u64
+    while c < n - 1u64 {
+        let c1 = (c + 1u64).to_u32()
+        triangles.push([0u32, c.to_u32(), c1])
+        triangles.push([n.to_u32(), (n + c + 1u64).to_u32(), (n + c).to_u32()])
+        c += 1u64
+    }
+    ba_shape.csg.Mesh { positions, triangles }
+}
+
+priv fn bl_primitive_solid(p: bl_primitive) -> ba_shape.csg.Mesh fails { ba_shape.ShapeError } {
+    let solid = match p {
+        .Sphere { center, radius, segments, rings } => {
+            if segments > std.u32.MAX.to_u64() || rings > std.u32.MAX.to_u64() {
+                fail ba_shape.err("mesh.boolean: sphere vertex count exceeds u32 range")
+            }
+            ba_shape.csg.make_sphere(
+                ba_shape.csg.Vec3.new(center[0], center[1], center[2]),
+                radius,
+                segments.to_u32(),
+                rings.to_u32(),
+            ) catch {
+                e => fail bl_solid_failure(e)
+            }
+        }
+        .Box { center, size } => bl_box_mesh(center, size)
+        .Cylinder { center, radius, height, segments } => bl_cylinder_mesh(center, radius, height, segments)?
+    }
+    bl_input_solid(move solid)?
+}
+
+// ---------------------------------------------------------------------------
+// Bounds, grouping and balanced reduction
+// ---------------------------------------------------------------------------
+
+priv fn bl_mesh_bounds(g: ba_shape.Geometry, matrix: math.Mat4) -> ba_shape.csg.Bounds {
+    if g.positions.len() == 0u64 {
+        return ba_shape.csg.Bounds.new(ba_shape.csg.Vec3.ZERO, ba_shape.csg.Vec3.ZERO)
+    }
+    let start = math.Mat4.transform_point3(matrix, ba_shape.v3_from_arr(g.positions[0]))
+    let mut_min_x = start.x.to_f64()
+    let mut_min_y = start.y.to_f64()
+    let mut_min_z = start.z.to_f64()
+    let mut_max_x = mut_min_x
+    let mut_max_y = mut_min_y
+    let mut_max_z = mut_min_z
+    let i = 1u64
+    while i < g.positions.len() {
+        let v = math.Mat4.transform_point3(matrix, ba_shape.v3_from_arr(g.positions[i]))
+        let vx = v.x.to_f64()
+        let vy = v.y.to_f64()
+        let vz = v.z.to_f64()
+        mut_min_x = std.f64.min(mut_min_x, vx)
+        mut_min_y = std.f64.min(mut_min_y, vy)
+        mut_min_z = std.f64.min(mut_min_z, vz)
+        mut_max_x = std.f64.max(mut_max_x, vx)
+        mut_max_y = std.f64.max(mut_max_y, vy)
+        mut_max_z = std.f64.max(mut_max_z, vz)
+        i += 1u64
+    }
+    ba_shape.csg.Bounds.new(
+        ba_shape.csg.Vec3.new(mut_min_x, mut_min_y, mut_min_z),
+        ba_shape.csg.Vec3.new(mut_max_x, mut_max_y, mut_max_z),
+    )
+}
+
+priv fn bl_groups(boxes: Vec<ba_shape.csg.Bounds>) -> Groups fails { ba_shape.ShapeError } {
+    let n = boxes.len()
+    if n > std.u32.MAX.to_u64() {
+        fail ba_shape.err("mesh.boolean: copy count exceeds 32-bit range")
+    }
+    let collider = ba_shape.csg.AabbCollider.new(boxes)
+    let sets = ba_shape.csg.DisjointSets.new(n)
+    let overlapping = false
+    let i = 0u64
+    while i < n {
+        let hits = Vec.new<u32>()
+        ba_shape.csg.AabbCollider.query_overlaps(collider, boxes[i], mut hits)
+        let k = 0u64
+        while k < hits.len() {
+            let j = hits[k].to_u64()
+            if i < j {
+                ba_shape.csg.DisjointSets.union(mut sets, i.to_u32(), j.to_u32())
+                overlapping = true
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    let roots = Vec.with_capacity<u64>(n)
+    let r = 0u64
+    while r < n {
+        roots.push(ba_shape.csg.DisjointSets.find(mut sets, r.to_u32()).to_u64())
+        r += 1u64
+    }
+    let order = Vec.with_capacity<u64>(n)
+    let o = 0u64
+    while o < n {
+        order.push(o)
+        o += 1u64
+    }
+    if overlapping {
+        order.sort_by { a, b => bl_cmp_group(roots[a], a, roots[b], b) }
+    }
+    let ordered_roots = Vec.with_capacity<u64>(n)
+    let q = 0u64
+    while q < order.len() {
+        ordered_roots.push(roots[order[q]])
+        q += 1u64
+    }
+    Groups { disjoint: !overlapping, order, roots: ordered_roots }
+}
+
+pub fn copy_groups(g: ba_shape.Geometry, transforms: [math.Mat4]) -> Groups fails { ba_shape.ShapeError } {
+    let boxes = Vec.with_capacity<ba_shape.csg.Bounds>(transforms.len())
+    let i = 0u64
+    while i < transforms.len() {
+        boxes.push(bl_mesh_bounds(g, transforms[i]))
+        i += 1u64
+    }
+    bl_groups(boxes)?
+}
+
+priv fn bl_reduce(
+    parts: [ba_shape.csg.Mesh],
+    start: u64,
+    n: u64,
+    op: ba_shape.csg.BooleanOp,
+) -> ba_shape.csg.Mesh fails { ba_shape.ShapeError } {
+    if n <= 1u64 {
+        if n == 0u64 {
+            fail ba_shape.err("mesh.boolean: empty operand set")
+        }
+        return parts[start].clone()
+    }
+    let left = bl_reduce(parts, start, n / 2u64, op)?
+    let right = bl_reduce(parts, start + n / 2u64, n - n / 2u64, op)?
+    bl_checked_boolean(left, right, op)?
+}
+
+pub fn union_all(parts: [ba_shape.csg.Mesh]) -> ba_shape.csg.Mesh fails { ba_shape.ShapeError } {
+    bl_reduce(parts, 0u64, parts.len(), ba_shape.csg.BooleanOp.Union)?
+}
+
+priv fn bl_solid_bounds(mesh: ba_shape.csg.Mesh) -> ba_shape.csg.Bounds {
+    match ba_shape.csg.Mesh.bounds(mesh) {
+        .Some(b) => b
+        .None => ba_shape.csg.Bounds.EMPTY
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mesh simplification / cleanup
+// ---------------------------------------------------------------------------
+
+priv fn bl_cell_of(p: ba_shape.csg.Vec3, tol: f64) -> Option<bl_cell> {
+    if !p.is_finite() || !(tol > 0.0) {
+        return .None
+    }
+    let qx = std.f64.floor(p.x / tol)
+    let qy = std.f64.floor(p.y / tol)
+    let qz = std.f64.floor(p.z / tol)
+    if !std.f64.is_finite(qx) || !std.f64.is_finite(qy) || !std.f64.is_finite(qz) {
+        return .None
+    }
+    if qx < -1.0e18 || qx > 1.0e18 || qy < -1.0e18 || qy > 1.0e18 || qz < -1.0e18 || qz > 1.0e18 {
+        return .None
+    }
+    .Some(bl_cell { x: qx.to_i64(), y: qy.to_i64(), z: qz.to_i64() })
+}
+
+priv fn bl_simplify_mesh(solid: ba_shape.csg.Mesh, tol: f64) -> Option<ba_shape.csg.Mesh> {
+    if !(tol > 0.0) || !std.f64.is_finite(tol) {
+        return .None
+    }
+    let tol_sq = tol * tol
+    let cells: Map<bl_cell, Vec<u64>> = Map.new()
+    let new_positions = Vec.with_capacity<ba_shape.csg.Vec3>(solid.positions.len())
+    let remap = Vec.with_capacity<u32>(solid.positions.len())
+    let i = 0u64
+    while i < solid.positions.len() {
+        let p = solid.positions[i]
+        let base = match bl_cell_of(p, tol) {
+            .Some(c) => c
+            .None => return .None,
+        }
+        let found: Option<u64> = bl_find_cluster(cells, new_positions, base, p, tol_sq)
+        if found is .Some(rep) {
+            remap.push(rep.to_u32())
+        } else {
+            let id = new_positions.len()
+            if id > std.u32.MAX.to_u64() {
+                return .None
+            }
+            new_positions.push(p)
+            remap.push(id.to_u32())
+            let list = cells.lookup(base) ?? Vec.new<u64>()
+            list.push(id)
+            cells.insert(base, move list)
+        }
+        i += 1u64
+    }
+    let triangles = Vec.with_capacity<[u32; 3]>(solid.triangles.len())
+    let t = 0u64
+    while t < solid.triangles.len() {
+        let tri = solid.triangles[t]
+        if tri[0].to_u64() >= remap.len() || tri[1].to_u64() >= remap.len() || tri[2].to_u64() >= remap.len() {
+            return .None
+        }
+        let a = remap[tri[0].to_u64()]
+        let b = remap[tri[1].to_u64()]
+        let c = remap[tri[2].to_u64()]
+        if a != b && b != c && c != a {
+            let pa = new_positions[a.to_u64()]
+            let pb = new_positions[b.to_u64()]
+            let pc = new_positions[c.to_u64()]
+            let normal = pb.sub(pa).cross(pc.sub(pa))
+            if normal.x != 0.0 || normal.y != 0.0 || normal.z != 0.0 {
+                triangles.push([a, b, c])
+            }
+        }
+        t += 1u64
+    }
+    if triangles.len() == 0u64 {
+        return .None
+    }
+    // Compact away vertices whose incident triangles collapsed.
+    let used = Vec.filled<bool>(new_positions.len(), false)
+    let u = 0u64
+    while u < triangles.len() {
+        let tri = triangles[u]
+        used[tri[0].to_u64()] = true
+        used[tri[1].to_u64()] = true
+        used[tri[2].to_u64()] = true
+        u += 1u64
+    }
+    let compact = Vec.filled<u32>(new_positions.len(), 0u32)
+    let positions = Vec.with_capacity<ba_shape.csg.Vec3>(new_positions.len())
+    let v = 0u64
+    while v < new_positions.len() {
+        if used[v] {
+            compact[v] = positions.len().to_u32()
+            positions.push(new_positions[v])
+        }
+        v += 1u64
+    }
+    let out = Vec.with_capacity<[u32; 3]>(triangles.len())
+    let w = 0u64
+    while w < triangles.len() {
+        let tri = triangles[w]
+        out.push([compact[tri[0].to_u64()], compact[tri[1].to_u64()], compact[tri[2].to_u64()]])
+        w += 1u64
+    }
+    let candidate = ba_shape.csg.Mesh { positions, triangles: out }
+    match try ba_shape.csg.Mesh.validate(candidate) {
+        .Ok(_) => .Some(candidate)
+        .Err(_) => .None
+    }
+}
+
+priv fn bl_find_cluster(
+    cells: Map<bl_cell, Vec<u64>>,
+    positions: Vec<ba_shape.csg.Vec3>,
+    base: bl_cell,
+    p: ba_shape.csg.Vec3,
+    tol_sq: f64,
+) -> Option<u64> {
+    let dx: i64 = -1i64
+    while dx <= 1i64 {
+        let dy: i64 = -1i64
+        while dy <= 1i64 {
+            let dz: i64 = -1i64
+            while dz <= 1i64 {
+                let key = bl_cell { x: base.x + dx, y: base.y + dy, z: base.z + dz }
+                if cells.lookup(key) is .Some(list) {
+                    let k = 0u64
+                    while k < list.len() {
+                        let rep = list[k]
+                        let q = positions[rep]
+                        if p.sub(q).length_sq() <= tol_sq {
+                            return .Some(rep)
+                        }
+                        k += 1u64
+                    }
+                }
+                dz += 1i64
+            }
+            dy += 1i64
+        }
+        dx += 1i64
+    }
+    .None
+}
+
+priv fn bl_clean_solid(move mesh: ba_shape.csg.Mesh) -> ba_shape.csg.Mesh {
+    let b = bl_solid_bounds(mesh)
+    if ba_shape.csg.Bounds.is_empty(b) || !ba_shape.csg.Bounds.is_finite(b) {
+        return mesh
+    }
+    let ext = ba_shape.csg.Bounds.extents(b)
+    let span = std.f64.max(std.f64.max(ext.x, ext.y), ext.z)
+    if !(span > 0.0) || !std.f64.is_finite(span) {
+        return mesh
+    }
+    let tol = std.f64.max(span * 1.0e-5, 1.0e-7)
+    match bl_simplify_mesh(mesh, tol) {
+        .Some(cleaned) => cleaned
+        .None => mesh
+    }
+}
+
+pub fn clean_solid(move mesh: ba_shape.csg.Mesh) -> ba_shape.csg.Mesh {
+    bl_clean_solid(move mesh)
+}
+
+pub fn union_copies(
+    g: ba_shape.Geometry,
+    transforms: [math.Mat4],
+    group: [u64],
+) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let parts = Vec.with_capacity<ba_shape.csg.Mesh>(group.len())
+    let i = 0u64
+    while i < group.len() {
+        let gid = group[i]
+        if gid >= transforms.len() {
+            fail ba_shape.err("mesh.boolean: copy group index is out of range")
+        }
+        parts.push(bl_mesh_solid(g, transforms[gid], false)?)
+        i += 1u64
+    }
+    let solid = bl_reduce(parts, 0u64, group.len(), ba_shape.csg.BooleanOp.Union)?
+    let cleaned = bl_clean_solid(move solid)
+    bl_geometry_from_mesh(cleaned)
+}
+
+pub fn repair_degenerates(g: ba_shape.Geometry) -> Option<ba_shape.Geometry> {
+    let max_coord: f64 = 1.0
+    let pi = 0u64
+    while pi < g.positions.len() {
+        let p = g.positions[pi]
+        let ax = std.f64.abs(p[0].to_f64())
+        let ay = std.f64.abs(p[1].to_f64())
+        let az = std.f64.abs(p[2].to_f64())
+        if ax > max_coord { max_coord = ax }
+        if ay > max_coord { max_coord = ay }
+        if az > max_coord { max_coord = az }
+        pi += 1u64
+    }
+    let pos_map: Map<bl_bits_key, u32> = Map.new()
+    let remap = Vec.with_capacity<u32>(g.positions.len())
+    let new_pos = Vec.with_capacity<[f32; 3]>(g.positions.len())
+    let i = 0u64
+    while i < g.positions.len() {
+        let p = g.positions[i]
+        let key = bl_bits_key {
+            a: bl_f32_key(p[0])
+            b: bl_f32_key(p[1])
+            c: bl_f32_key(p[2])
+        }
+        match pos_map.lookup(key) {
+            .Some(id) => remap.push(id)
+            .None => {
+                if new_pos.len() > std.u32.MAX.to_u64() {
+                    return .None
+                }
+                let id = new_pos.len().to_u32()
+                new_pos.push(p)
+                pos_map.insert(key, id)
+                remap.push(id)
+            }
+        }
+        i += 1u64
+    }
+    let welded = Vec.with_capacity<[u32; 3]>(g.indices.len())
+    let t = 0u64
+    while t < g.indices.len() {
+        let tri = g.indices[t]
+        if tri[0].to_u64() >= remap.len() || tri[1].to_u64() >= remap.len() || tri[2].to_u64() >= remap.len() {
+            return .None
+        }
+        let a = remap[tri[0].to_u64()]
+        let b = remap[tri[1].to_u64()]
+        let c = remap[tri[2].to_u64()]
+        if a != b && b != c && c != a {
+            welded.push([a, b, c])
+        }
+        t += 1u64
+    }
+    let cand = ba_shape.Geometry.new()
+    cand.positions = new_pos
+    cand.indices = welded
+    let solid = bl_mesh_solid(cand, math.Mat4.IDENTITY, false) catch {
+        ba_shape.ShapeError.Invalid { .. } => return .Some(cand),
+        ba_shape.ShapeError.Fallback { .. } => return .Some(cand),
+    }
+    let tol = std.f64.max(max_coord * std.f32.EPSILON.to_f64() * 64.0, 1.0e-6)
+    match bl_simplify_mesh(solid, tol) {
+        .Some(simplified) => .Some(bl_geometry_from_mesh(simplified))
+        .None => .Some(cand),
+    }
+}
+
+priv fn bl_f32_key(v: f32) -> u32 {
+    if v == 0.0 {
+        0u32
+    } else {
+        std.f32.to_bits(v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive evaluation
+// ---------------------------------------------------------------------------
+
+pub fn primitive(p: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let shape = bl_primitive_parse(p)?
+    let _ = bl_primitive_triangles(shape)?
+    match shape {
+        .Sphere { center, radius, segments, rings } => {
+            if segments > std.u32.MAX.to_u64() || rings > std.u32.MAX.to_u64() {
+                fail ba_shape.err("mesh.boolean: sphere vertex count exceeds u32 range")
+            }
+            let mesh = ba_shape.csg.make_sphere(
+                ba_shape.csg.Vec3.new(center[0], center[1], center[2]),
+                radius,
+                segments.to_u32(),
+                rings.to_u32(),
+            ) catch {
+                e => fail bl_solid_failure(e)
+            }
+            bl_geometry_from_mesh(mesh)
+        }
+        _ => {
+            let solid = bl_primitive_solid(shape)?
+            bl_geometry_from_mesh(solid)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operand parsing and boolean evaluation
+// ---------------------------------------------------------------------------
+
+priv fn bl_operand_parse(doc: ba_shape.Document, p: ba_shape.Value) -> bl_operand fails { ba_shape.ShapeError } {
+    let name: Option<str> = ba_shape.Value.as_str(p)
+    if name is .Some(mesh_name) {
+        if mesh_name.len() == 0u64 {
+            fail ba_shape.err("mesh.boolean: expected a mesh name, sphere, box or cylinder")
+        }
+        let found = false
+        let i = 0u64
+        while i < doc.meshes.len() {
+            if doc.meshes[i].name == mesh_name {
+                found = true
+                break
+            }
+            i += 1u64
+        }
+        if !found {
+            fail ba_shape.err("mesh.boolean: mesh '${mesh_name}' not found")
+        }
+        let obj = doc.meshes[i]
+        let matrix = ba_shape.Transform.matrix(obj.transform)
+        let geometry = obj.geometry.clone()
+        let bounds = bl_mesh_bounds(geometry, matrix)
+        let div3 = geometry.positions.len() / 3u64
+        let ceil3 = if geometry.positions.len() % 3u64 != 0u64 { div3 + 1u64 } else { div3 }
+        let triangles = if geometry.indices.len() >= ceil3 { geometry.indices.len() } else { ceil3 }
+        let reflected = math.Mat4.determinant(matrix) < 0.0f32
+        return bl_operand {
+            shape: bl_shape.Mesh { geometry, matrix, reflected }
+            triangles
+            bounds
+        }
+    }
+    let primitive = bl_primitive_parse(p)?
+    let bounds = bl_primitive_bounds(primitive)
+    let triangles = bl_primitive_triangles(primitive)?
+    bl_operand {
+        shape: bl_shape.Primitive(primitive)
+        triangles
+        bounds
+    }
+}
+
+priv fn bl_operand_solid(op: bl_operand) -> ba_shape.csg.Mesh fails { ba_shape.ShapeError } {
+    match op.shape {
+        .Mesh { geometry, matrix, reflected } => bl_mesh_solid(geometry, matrix, reflected)?
+        .Primitive(primitive) => bl_primitive_solid(primitive)?
+    }
+}
+
+priv fn bl_union_cutters(
+    operands: [bl_operand],
+    start: u64,
+    end: u64,
+    base: Option<ba_shape.csg.Bounds>,
+) -> Option<ba_shape.csg.Mesh> fails { ba_shape.ShapeError } {
+    let count = end - start
+    let boxes = Vec.with_capacity<ba_shape.csg.Bounds>(count)
+    let k = 0u64
+    while k < count {
+        boxes.push(operands[start + k].bounds)
+        k += 1u64
+    }
+    let groups = Groups.groups(bl_groups(boxes)?)
+    let parts = Vec.new<ba_shape.csg.Mesh>()
+    let gi = 0u64
+    while gi < groups.len() {
+        let group = groups[gi]
+        let solids = Vec.with_capacity<ba_shape.csg.Mesh>(group.len())
+        let m = 0u64
+        while m < group.len() {
+            let index = group[m]
+            let solid = bl_operand_solid(operands[start + index])?
+            if base is .Some(b) {
+                if ba_shape.csg.Bounds.intersects(bl_solid_bounds(solid), b) {
+                    solids.push(solid)
+                }
+            } else {
+                solids.push(solid)
+            }
+            m += 1u64
+        }
+        if solids.len() > 0u64 {
+            parts.push(bl_reduce(solids, 0u64, solids.len(), ba_shape.csg.BooleanOp.Union)?)
+        }
+        gi += 1u64
+    }
+    match parts.len() {
+        0u64 => .None
+        1u64 => .Some(parts[0].clone())
+        _ => {
+            let composed = ba_shape.csg.Mesh.compose(parts) catch {
+                e => fail bl_solid_failure(e)
+            }
+            ba_shape.csg.Mesh.validate(composed) catch {
+                e => fail bl_solid_failure(e)
+            }
+            .Some(composed)
+        }
+    }
+}
+
+pub fn boolean(doc: ba_shape.Document, p: ba_shape.Value) -> Option<ba_shape.Geometry> fails { ba_shape.ShapeError } {
+    if !ba_shape.Value.is_object(p) {
+        fail ba_shape.err("mesh.boolean: expected parameters object")
+    }
+    if ba_shape.Value.contains_key(p, "op")
+        || ba_shape.Value.contains_key(p, "a")
+        || ba_shape.Value.contains_key(p, "b")
+        || ba_shape.Value.contains_key(p, "voxel_size_mm")
+        || ba_shape.Value.contains_key(p, "smooth_radius_mm")
+    {
+        fail ba_shape.fallback("mesh.boolean voxel CSG requires Blender")
+    }
+    match ba_shape.Value.as_object_view(p) {
+        .Some(entries) => {
+            for entry in entries {
+                if !(entry.key == "operation" || entry.key == "base" || entry.key == "cutters" || entry.key == "name") {
+                    fail ba_shape.err("mesh.boolean: unknown parameter '${entry.key}'")
+                }
+            }
+        }
+        .None => {}
+    }
+    let op_name: str = match ba_shape.Value.get(p, "operation") {
+        .Some(v) => match ba_shape.Value.as_str(v) {
+            .Some(s) => s
+            .None => fail ba_shape.err("mesh.boolean: expected union, difference or intersect")
+        }
+        .None => fail ba_shape.err("mesh.boolean: expected union, difference or intersect")
+    }
+    let op: ba_shape.csg.BooleanOp = if op_name == "union" {
+        ba_shape.csg.BooleanOp.Union
+    } else if op_name == "difference" {
+        ba_shape.csg.BooleanOp.Difference
+    } else if op_name == "intersect" {
+        ba_shape.csg.BooleanOp.Intersection
+    } else if op_name == "smooth_union" || op_name == "smooth_difference" {
+        fail ba_shape.fallback("mesh.boolean smooth CSG requires Blender")
+    } else {
+        fail ba_shape.err("mesh.boolean: expected union, difference or intersect")
+    }
+    match ba_shape.Value.get(p, "name") {
+        .Some(nv) => {
+            let ok = match ba_shape.Value.as_str(nv) {
+                .Some(s) => s.len() > 0u64
+                .None => false
+            }
+            if !ok {
+                fail ba_shape.err("mesh.boolean: 'name' must be a non-empty string")
+            }
+        }
+        .None => {}
+    }
+    let base_value = match ba_shape.Value.get(p, "base") {
+        .Some(v) => v
+        .None => fail ba_shape.err("mesh.boolean: expected a mesh name, sphere, box or cylinder")
+    }
+    let base = bl_operand_parse(doc, base_value)?
+    let cutters = Vec.new<bl_operand>()
+    match ba_shape.Value.get(p, "cutters") {
+        .Some(cv) => {
+            if ba_shape.Value.is_array(cv) {
+                let len = ba_shape.Value.len(cv)
+                if len == 0u64 {
+                    fail ba_shape.err("mesh.boolean: expected at least 1 cutter")
+                }
+                let ci = 0u64
+                while ci < len {
+                    cutters.push(bl_operand_parse(doc, ba_shape.Value.at_or_null(cv, ci))?)
+                    ci += 1u64
+                }
+            } else {
+                cutters.push(bl_operand_parse(doc, cv)?)
+            }
+        }
+        .None => fail ba_shape.err("mesh.boolean: expected at least 1 cutter")
+    }
+    let base_solid = bl_operand_solid(base)?
+    let result = match op {
+        .Union => {
+            let cuts = match bl_union_cutters(cutters, 0u64, cutters.len(), .None)? {
+                .Some(c) => c
+                .None => fail ba_shape.err("mesh.boolean: empty cutter set")
+            }
+            bl_checked_boolean(base_solid, cuts, ba_shape.csg.BooleanOp.Union)?
+        }
+        .Difference => {
+            let solid = base_solid
+            let start = 0u64
+            while start < cutters.len() {
+                let mut_size = cutters[start].triangles
+                let mut_n = 1u64
+                while start + mut_n < cutters.len() {
+                    let next_tris = cutters[start + mut_n].triangles
+                    let sum = mut_size.checked_add(next_tris) ?? std.u64.MAX
+                    if sum > 75_000u64 {
+                        break
+                    }
+                    mut_size = sum
+                    mut_n += 1u64
+                }
+                let cuts = bl_union_cutters(cutters, start, start + mut_n, .Some(bl_solid_bounds(solid)))?
+                if cuts is .Some(c) {
+                    solid = bl_checked_boolean(solid, c, ba_shape.csg.BooleanOp.Difference)?
+                }
+                start += mut_n
+            }
+            solid
+        }
+        .Intersection => {
+            let parts = Vec.with_capacity<ba_shape.csg.Mesh>(cutters.len() + 1u64)
+            parts.push(base_solid)
+            let ci = 0u64
+            while ci < cutters.len() {
+                parts.push(bl_operand_solid(cutters[ci])?)
+                ci += 1u64
+            }
+            bl_reduce(parts, 0u64, parts.len(), ba_shape.csg.BooleanOp.Intersection)?
+        }
+    }
+    if result.triangles.len() == 0u64 {
+        return .None
+    }
+    .Some(bl_geometry_from_mesh(result))
+}
+
+// ---------------------------------------------------------------------------
+// Plane trimming and direct pair combines
+// ---------------------------------------------------------------------------
+
+priv fn bl_halfspace_mesh(
+    bounds: ba_shape.csg.Bounds,
+    n: ba_shape.csg.Vec3,
+    offset: f64,
+) -> ba_shape.csg.Mesh fails { ba_shape.ShapeError } {
+    let center = bounds.center()
+    let size = bounds.extents()
+    let size_len = std.f64.sqrt(size.x * size.x + size.y * size.y + size.z * size.z)
+    let dx = center.x - n.x * offset
+    let dy = center.y - n.y * offset
+    let dz = center.z - n.z * offset
+    let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz) + 0.5 * size_len
+    if !(dist > 0.0) || !std.f64.is_finite(dist) {
+        fail ba_shape.err("mesh.boolean: invalid trim plane")
+    }
+    let local_center = ba_shape.csg.Vec3.new(dist, 0.0, 0.0)
+    let local_size = ba_shape.csg.Vec3.splat(dist * 2.0)
+    let local = ba_shape.csg.make_box(local_center, local_size) catch {
+        e => fail bl_solid_failure(e)
+    }
+    let helper = if std.f64.abs(n.x) < 0.9 { ba_shape.csg.Vec3.X } else { ba_shape.csg.Vec3.Y }
+    let ay = match n.cross(helper).try_normalize() {
+        .Some(v) => v
+        .None => fail ba_shape.err("mesh.boolean: invalid trim plane")
+    }
+    let az = n.cross(ay)
+    let linear = ba_shape.csg.Mat3.new(
+        [n.x, ay.x, az.x],
+        [n.y, ay.y, az.y],
+        [n.z, ay.z, az.z],
+    )
+    let translation = ba_shape.csg.Vec3.new(n.x * offset, n.y * offset, n.z * offset)
+    ba_shape.csg.Mesh.transform(local, linear, translation) catch {
+        e => fail bl_solid_failure(e)
+    }
+}
+
+pub fn trim_plane(
+    g: ba_shape.Geometry,
+    normal: math.Vec3,
+    offset: f32,
+    keep_plus: bool,
+) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let raw = if keep_plus { normal } else { math.Vec3.neg(normal) }
+    let unit = match math.Vec3.try_normalize(raw) {
+        .Some(v) => v
+        .None => fail ba_shape.err("mesh.boolean: invalid trim plane")
+    }
+    let d = if keep_plus { offset } else { 0.0f32 - offset }
+    let n = ba_shape.csg.Vec3.new(unit.x.to_f64(), unit.y.to_f64(), unit.z.to_f64())
+    let offset64 = d.to_f64()
+    let solid = bl_mesh_solid(g, math.Mat4.IDENTITY, false)?
+    let halfspace = bl_halfspace_mesh(bl_solid_bounds(solid), n, offset64)?
+    let result = bl_checked_boolean(solid, halfspace, ba_shape.csg.BooleanOp.Intersection)?
+    if result.triangles.len() == 0u64 {
+        fail ba_shape.err("the cut leaves nothing on the kept side | fix: move the plane inside the shape, or keep the other side")
+    }
+    let cleaned = bl_clean_solid(move result)
+    bl_geometry_from_mesh(cleaned)
+}
+
+pub fn combine(
+    a: ba_shape.Geometry,
+    b: ba_shape.Geometry,
+    kind: str,
+) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let op: ba_shape.csg.BooleanOp = if kind == "add" {
+        ba_shape.csg.BooleanOp.Union
+    } else if kind == "cut" {
+        ba_shape.csg.BooleanOp.Difference
+    } else if kind == "intersect" {
+        ba_shape.csg.BooleanOp.Intersection
+    } else {
+        fail ba_shape.err("use add, cut or intersect")
+    }
+    let left = bl_mesh_solid(a, math.Mat4.IDENTITY, false)?
+    let right = bl_mesh_solid(b, math.Mat4.IDENTITY, false)?
+    let result = bl_checked_boolean(left, right, op)?
+    if result.triangles.len() == 0u64 {
+        fail ba_shape.err("empty result; check overlap or cutter size")
+    }
+    let cleaned = bl_clean_solid(move result)
+    bl_geometry_from_mesh(cleaned)
+}

@@ -1,0 +1,2203 @@
+namespace ba_blend
+
+// Native Hair/Curves (`CV`) and PointCloud (`PT`) readers that tessellate
+// stored geometry into renderable surfaces.
+//
+// Curves are read from Blender 5.0+ AttributeStorage (position, radius,
+// curve_type, cyclic, resolution). Poly curves keep their control points;
+// Catmull-Rom curves use Blender's basis and per-curve resolution. Bezier and
+// NURBS curves fall back to their stored control-point polyline (handles,
+// knots and orders are not evaluated).
+//
+// Every curve is swept as a fixed six-sided, uncapped tube around its
+// evaluated centerline using per-point radii (default 0.01). PointCloud
+// Points are emitted as radius-sized octahedra; GSplat clouds, missing
+// positions, empty/degenerate data and malformed counts return None rather
+// than placeholder geometry. All faces use material slot 0 (Curves and
+// PointCloud have a single material slot in Blender).
+
+priv const STR_TUBE_SIDES: u64 = 6u64
+priv const STR_DEFAULT_RADIUS: f32 = 0.01f32
+
+priv const STR_DT_BOOL: i16 = 0i16
+priv const STR_DT_INT8: i16 = 1i16
+priv const STR_DT_INT32: i16 = 3i16
+priv const STR_DT_FLOAT: i16 = 5i16
+priv const STR_DT_FLOAT3: i16 = 7i16
+priv const STR_DT_FLOAT_COLOR: i16 = 10i16
+
+priv const STR_DOMAIN_POINT: i8 = 0i8
+priv const STR_DOMAIN_CURVE: i8 = 4i8
+
+priv struct str_named_attr {
+    name: str,
+    domain: i8,
+    dtype: i16,
+    bytes: [u8],
+    count: u64,
+    single: bool,
+}
+
+@derive(Copy)
+priv struct str_curve_counts {
+    verts: u64,
+    corners: u64,
+    edges: u64,
+}
+
+/// Per-point values of one native PointCloud attribute.
+pub enum PointAttrValues {
+    Float(Vec<f32>)
+    Float3(Vec<[f32; 3]>)
+    Float4(Vec<[f32; 4]>)
+    Int(Vec<i32>)
+}
+
+/// Zero-tessellation view of a native PointCloud datablock: point positions,
+/// radii (defaulting to 0.01 when absent) and every supported non-geometry
+/// point attribute.
+pub struct PointCloudData {
+    pub count: u64,
+    pub positions: Vec<[f32; 3]>,
+    pub radii: Vec<f32>,
+    pub attrs: Vec<(str, PointAttrValues)>,
+}
+
+/// One named attribute of a Curves ID, widened to floats.
+pub struct StrandAttribute {
+    pub name: str,
+    /// One tuple per strand when set, otherwise one per control point.
+    pub per_strand: bool,
+    pub width: u8,
+    pub values: Vec<f32>,
+}
+
+priv fn str_f32_3_all_finite(p: [f32; 3]) -> bool {
+    return std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])
+}
+
+priv fn str_i32_add(a: i32, b: i32) -> Option<i32> {
+    let s = a.to_i64() + b.to_i64()
+    if s < -2147483648i64 || s > 2147483647i64 {
+        return .None
+    }
+    return .Some(s.to_i32())
+}
+
+priv fn str_read_f32(bytes: [u8], at: u64) -> Option<f32> {
+    let .Some(end) = bl_checked_add(at, 4u64) else {
+        return .None
+    }
+    if at > bytes.len() || end > bytes.len() {
+        return .None
+    }
+    return .Some(bl_load_f32_le(bytes, at))
+}
+
+priv fn str_read_i32(bytes: [u8], at: u64) -> Option<i32> {
+    let .Some(end) = bl_checked_add(at, 4u64) else {
+        return .None
+    }
+    if at > bytes.len() || end > bytes.len() {
+        return .None
+    }
+    return .Some(std.bytes.load_i32_le(bytes, at))
+}
+
+priv fn str_int_field2(value: Value, name0: str, name1: str) -> Option<i64> {
+    if value.field(name0) is .Some(_) {
+        return .Some(value.int(name0))
+    }
+    if value.field(name1) is .Some(_) {
+        return .Some(value.int(name1))
+    }
+    return .None
+}
+
+priv fn str_read_storage_attrs(file: Blend, storage: Value) -> Option<Vec<str_named_attr>> from { file, storage } {
+    let count_i = storage.int("dna_attributes_num")
+    if count_i == 0i64 {
+        let empty: Vec<str_named_attr> = Vec.new<str_named_attr>()
+        return .Some(empty)
+    }
+    if count_i < 0i64 {
+        return .None
+    }
+    let count = count_i.to_u64()
+    let ptr = storage.ptr("dna_attributes")
+    if ptr == 0u64 {
+        return .None
+    }
+    let .Some(block) = file.local_data_raw(storage.start, ptr) else {
+        return .None
+    }
+    if block.sdna != 0u64 && count > block.count {
+        return .None
+    }
+    let out: Vec<str_named_attr> = Vec.new<str_named_attr>()
+    let attrs = storage.array("dna_attributes")
+    let limit = if count < attrs.len() { count } else { attrs.len() }
+    for ai in 0u64..limit {
+        let attr = attrs[ai]
+        let dtype_i = attr.int("data_type")
+        if dtype_i < -32768i64 || dtype_i > 32767i64 {
+            return .None
+        }
+        let dtype = dtype_i.to_i16()
+        let domain_i = attr.int("domain")
+        if domain_i < -128i64 || domain_i > 127i64 {
+            return .None
+        }
+        let domain = domain_i.to_i8()
+        let storage_type_i = attr.int("storage_type")
+        if storage_type_i < -128i64 || storage_type_i > 127i64 {
+            return .None
+        }
+        let storage_type = storage_type_i.to_i8()
+        let name = attr.string("name")
+        let data_ptr = attr.ptr("data")
+        if name.is_empty() || data_ptr == 0u64 {
+            continue
+        }
+        let bytes: [u8] = []
+        let attr_count: u64 = 0u64
+        let single: bool = false
+        if storage_type == 0i8 {
+            let .Some(array_block) = file.local_data_raw(attr.start, data_ptr) else {
+                return .None
+            }
+            if attr.get(data_ptr) is .Some(array) {
+                let size_i = array.int("size")
+                if size_i < 0i64 {
+                    return .None
+                }
+                let size = size_i.to_u64()
+                let single_v = array.int("is_single") != 0i64
+                let inner_ptr = array.ptr("data")
+                if size == 0u64 {
+                    bytes = []
+                    attr_count = 0u64
+                    single = false
+                } else if inner_ptr == 0u64 {
+                    return .None
+                } else {
+                    let .Some(data_block) = file.local_data_raw(attr.start, inner_ptr) else {
+                        return .None
+                    }
+                    bytes = file.payload_raw(data_block)
+                    attr_count = size
+                    single = single_v
+                }
+            } else {
+                let raw = file.payload_raw(array_block)
+                if raw.len() < 8u64 {
+                    return .None
+                }
+                let inner_ptr = std.bytes.load_u64_le(raw, 0u64)
+                let .Some(sdna) = file.dna.find("AttributeArray") else {
+                    return .None
+                }
+                let .Some(size_field) = file.dna.field(sdna, "size") else {
+                    return .None
+                }
+                let size_off = size_field.offset
+                if size_off > raw.len() || raw.len() - size_off < 8u64 {
+                    return .None
+                }
+                let size_i = std.bytes.load_i64_le(raw, size_off)
+                if size_i < 0i64 {
+                    return .None
+                }
+                let size = size_i.to_u64()
+                let .Some(single_field) = file.dna.field(sdna, "is_single") else {
+                    return .None
+                }
+                let single_off = single_field.offset
+                let single_v = false
+                if single_off < raw.len() {
+                    if raw[single_off] != 0u8 {
+                        single_v = true
+                    }
+                }
+                if size == 0u64 {
+                    bytes = []
+                    attr_count = 0u64
+                    single = false
+                } else if inner_ptr == 0u64 {
+                    return .None
+                } else {
+                    let .Some(data_block) = file.local_data_raw(attr.start, inner_ptr) else {
+                        return .None
+                    }
+                    bytes = file.payload_raw(data_block)
+                    attr_count = size
+                    single = single_v
+                }
+            }
+        } else if storage_type == 1i8 {
+            let .Some(single_block) = file.local_data_raw(attr.start, data_ptr) else {
+                return .None
+            }
+            if attr.get(data_ptr) is .Some(single_v) {
+                let inner_ptr = single_v.ptr("data")
+                if inner_ptr == 0u64 {
+                    return .None
+                }
+                let .Some(data_block) = file.local_data_raw(attr.start, inner_ptr) else {
+                    return .None
+                }
+                bytes = file.payload_raw(data_block)
+                attr_count = 1u64
+                single = true
+            } else {
+                let raw = file.payload_raw(single_block)
+                if raw.len() < 8u64 {
+                    return .None
+                }
+                let inner_ptr = std.bytes.load_u64_le(raw, 0u64)
+                if inner_ptr == 0u64 {
+                    return .None
+                }
+                let .Some(data_block) = file.local_data_raw(attr.start, inner_ptr) else {
+                    return .None
+                }
+                bytes = file.payload_raw(data_block)
+                attr_count = 1u64
+                single = true
+            }
+        } else {
+            continue
+        }
+        out.push(str_named_attr {
+            name: name,
+            domain: domain,
+            dtype: dtype,
+            bytes: bytes,
+            count: attr_count,
+            single: single,
+        })
+    }
+    if out.len() != count {
+        return .None
+    }
+    return .Some(out)
+}
+
+priv fn str_find_attr(storage: Vec<str_named_attr>, name: str, domain: i8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < storage.len() {
+        if storage[i].name == name && (storage[i].domain == domain || storage[i].domain < 0i8) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+priv fn str_validate_attr(storage: Vec<str_named_attr>, idx: u64, expected: u64, stride: u64) -> Option<()> {
+    if storage[idx].single {
+        if storage[idx].bytes.len() >= stride {
+            return .Some(())
+        }
+        return .None
+    }
+    if storage[idx].count < expected {
+        return .None
+    }
+    let .Some(need) = bl_checked_mul(expected, stride) else {
+        return .None
+    }
+    if storage[idx].bytes.len() >= need {
+        return .Some(())
+    }
+    return .None
+}
+
+priv fn str_decode_f32(storage: Vec<str_named_attr>, idx: u64, expected: u64) -> Option<Vec<f32>> {
+    if storage[idx].dtype != STR_DT_FLOAT {
+        return .None
+    }
+    if !storage[idx].single {
+        if storage[idx].count < expected {
+            return .None
+        }
+        let .Some(need) = bl_checked_mul(expected, 4u64) else {
+            return .None
+        }
+        if storage[idx].bytes.len() < need {
+            return .None
+        }
+    }
+    if storage[idx].bytes.len() < 4u64 {
+        return .None
+    }
+    if storage[idx].single {
+        let first = bl_load_f32_le(storage[idx].bytes, 0u64)
+        return .Some(Vec.filled<f32>(expected, first))
+    }
+    let out: Vec<f32> = Vec.with_capacity<f32>(expected)
+    let i: u64 = 0u64
+    while i < expected {
+        let v = bl_load_f32_le(storage[idx].bytes, i * 4u64)
+        if !std.f32.is_finite(v) {
+            return .None
+        }
+        out.push(v)
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn str_decode_f32x3(storage: Vec<str_named_attr>, idx: u64, expected: u64) -> Option<Vec<[f32; 3]>> {
+    if storage[idx].dtype != STR_DT_FLOAT3 {
+        return .None
+    }
+    if !storage[idx].single {
+        if storage[idx].count < expected {
+            return .None
+        }
+        let .Some(need) = bl_checked_mul(expected, 12u64) else {
+            return .None
+        }
+        if storage[idx].bytes.len() < need {
+            return .None
+        }
+    }
+    if storage[idx].bytes.len() < 12u64 {
+        return .None
+    }
+    let f0 = bl_load_f32_le(storage[idx].bytes, 0u64)
+    let f1 = bl_load_f32_le(storage[idx].bytes, 4u64)
+    let f2 = bl_load_f32_le(storage[idx].bytes, 8u64)
+    if !str_f32_3_all_finite([f0, f1, f2]) {
+        return .None
+    }
+    if storage[idx].single {
+        return .Some(Vec.filled<[f32; 3]>(expected, [f0, f1, f2]))
+    }
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(expected)
+    let i: u64 = 0u64
+    while i < expected {
+        let base = i * 12u64
+        let a = bl_load_f32_le(storage[idx].bytes, base)
+        let b = bl_load_f32_le(storage[idx].bytes, base + 4u64)
+        let c = bl_load_f32_le(storage[idx].bytes, base + 8u64)
+        let p = [a, b, c]
+        if !str_f32_3_all_finite(p) {
+            return .None
+        }
+        out.push(p)
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn str_decode_i32(storage: Vec<str_named_attr>, idx: u64, expected: u64) -> Option<Vec<i32>> {
+    if storage[idx].dtype != STR_DT_INT32 {
+        return .None
+    }
+    if !storage[idx].single {
+        if storage[idx].count < expected {
+            return .None
+        }
+        let .Some(need) = bl_checked_mul(expected, 4u64) else {
+            return .None
+        }
+        if storage[idx].bytes.len() < need {
+            return .None
+        }
+    }
+    if storage[idx].bytes.len() < 4u64 {
+        return .None
+    }
+    if storage[idx].single {
+        let first = std.bytes.load_i32_le(storage[idx].bytes, 0u64)
+        return .Some(Vec.filled<i32>(expected, first))
+    }
+    let out: Vec<i32> = Vec.with_capacity<i32>(expected)
+    let i: u64 = 0u64
+    while i < expected {
+        out.push(std.bytes.load_i32_le(storage[idx].bytes, i * 4u64))
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn str_decode_i8(storage: Vec<str_named_attr>, idx: u64, expected: u64) -> Option<Vec<i8>> {
+    if storage[idx].dtype != STR_DT_INT8 {
+        return .None
+    }
+    if !storage[idx].single {
+        if storage[idx].count < expected {
+            return .None
+        }
+        if storage[idx].bytes.len() < expected {
+            return .None
+        }
+    }
+    if storage[idx].bytes.is_empty() {
+        return .None
+    }
+    if storage[idx].single {
+        let first = storage[idx].bytes[0u64].to_i8()
+        return .Some(Vec.filled<i8>(expected, first))
+    }
+    let out: Vec<i8> = Vec.with_capacity<i8>(expected)
+    let i: u64 = 0u64
+    while i < expected {
+        out.push(storage[idx].bytes[i].to_i8())
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn str_decode_bool(storage: Vec<str_named_attr>, idx: u64, expected: u64) -> Option<Vec<bool>> {
+    if storage[idx].dtype != STR_DT_BOOL && storage[idx].dtype != STR_DT_INT8 {
+        return .None
+    }
+    if !storage[idx].single {
+        if storage[idx].count < expected {
+            return .None
+        }
+        if storage[idx].bytes.len() < expected {
+            return .None
+        }
+    }
+    if storage[idx].bytes.is_empty() {
+        return .None
+    }
+    if storage[idx].single {
+        let first = storage[idx].bytes[0u64] != 0u8
+        return .Some(Vec.filled<bool>(expected, first))
+    }
+    let out: Vec<bool> = Vec.with_capacity<bool>(expected)
+    let i: u64 = 0u64
+    while i < expected {
+        out.push(storage[idx].bytes[i] != 0u8)
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn str_decode_finite_f32(storage: Vec<str_named_attr>, idx: u64, expected: u64) -> Option<Vec<f32>> {
+    if storage[idx].dtype != STR_DT_FLOAT {
+        return .None
+    }
+    if str_validate_attr(storage, idx, expected, 4u64) is .None {
+        return .None
+    }
+    if storage[idx].bytes.len() < 4u64 {
+        return .None
+    }
+    let first = bl_load_f32_le(storage[idx].bytes, 0u64)
+    if !std.f32.is_finite(first) {
+        return .None
+    }
+    if storage[idx].single {
+        return .Some(Vec.filled<f32>(expected, first))
+    }
+    let out: Vec<f32> = Vec.with_capacity<f32>(expected)
+    let i: u64 = 0u64
+    while i < expected {
+        let v = bl_load_f32_le(storage[idx].bytes, i * 4u64)
+        if !std.f32.is_finite(v) {
+            return .None
+        }
+        out.push(v)
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn str_decode_f32x4(storage: Vec<str_named_attr>, idx: u64, expected: u64) -> Option<Vec<[f32; 4]>> {
+    if storage[idx].dtype != STR_DT_FLOAT_COLOR {
+        return .None
+    }
+    if str_validate_attr(storage, idx, expected, 16u64) is .None {
+        return .None
+    }
+    if storage[idx].bytes.len() < 16u64 {
+        return .None
+    }
+    let a = bl_load_f32_le(storage[idx].bytes, 0u64)
+    let b = bl_load_f32_le(storage[idx].bytes, 4u64)
+    let c = bl_load_f32_le(storage[idx].bytes, 8u64)
+    let d = bl_load_f32_le(storage[idx].bytes, 12u64)
+    if !std.f32.is_finite(a) || !std.f32.is_finite(b) || !std.f32.is_finite(c) || !std.f32.is_finite(d) {
+        return .None
+    }
+    if storage[idx].single {
+        return .Some(Vec.filled<[f32; 4]>(expected, [a, b, c, d]))
+    }
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(expected)
+    let i: u64 = 0u64
+    while i < expected {
+        let base = i * 16u64
+        let v0 = bl_load_f32_le(storage[idx].bytes, base)
+        let v1 = bl_load_f32_le(storage[idx].bytes, base + 4u64)
+        let v2 = bl_load_f32_le(storage[idx].bytes, base + 8u64)
+        let v3 = bl_load_f32_le(storage[idx].bytes, base + 12u64)
+        if !std.f32.is_finite(v0) || !std.f32.is_finite(v1) || !std.f32.is_finite(v2) || !std.f32.is_finite(v3) {
+            return .None
+        }
+        out.push([v0, v1, v2, v3])
+        i += 1u64
+    }
+    return .Some(out)
+}
+
+priv fn str_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn str_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn str_mul(a: [f32; 3], s: f32) -> [f32; 3] {
+    return [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn str_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn str_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn str_normalize(v: [f32; 3]) -> Option<[f32; 3]> {
+    let len = std.f32.sqrt(str_dot(v, v))
+    if !std.f32.is_finite(len) || len <= 1e-20f32 {
+        return .None
+    }
+    return .Some(str_mul(v, 1.0f32 / len))
+}
+
+priv fn str_perpendicular(tangent: [f32; 3]) -> [f32; 3] {
+    let axis = if std.f32.abs(tangent[2]) < 0.9f32 {
+        [0.0f32, 0.0f32, 1.0f32]
+    } else {
+        [1.0f32, 0.0f32, 0.0f32]
+    }
+    if str_normalize(str_cross(tangent, axis)) is .Some(v) {
+        return v
+    }
+    return [1.0f32, 0.0f32, 0.0f32]
+}
+
+priv struct str_builder {
+    positions: Vec<[f32; 3]>,
+    faces: Vec<[i32; 3]>,
+}
+
+priv fn str_builder_new() -> str_builder {
+    return str_builder {
+        positions: Vec.new<[f32; 3]>(),
+        faces: Vec.new<[i32; 3]>(),
+    }
+}
+
+priv fn str_builder_reserve_vertices(b: str_builder, add: u64) -> Option<()> {
+    let .Some(total) = bl_checked_add(b.positions.len(), add) else {
+        return .None
+    }
+    if total > 0x7fffffffu64 {
+        return .None
+    }
+    return .Some(())
+}
+
+priv fn str_builder_reserve_faces(b: str_builder, add: u64) -> Option<()> {
+    let .Some(total) = bl_checked_add(b.faces.len(), add) else {
+        return .None
+    }
+    let .Some(corners) = bl_checked_mul(total, 3u64) else {
+        return .None
+    }
+    if corners > 0x7fffffffu64 {
+        return .None
+    }
+    return .Some(())
+}
+
+priv fn str_builder_add_vertex(mut b: str_builder, p: [f32; 3]) -> Option<i32> {
+    if !str_f32_3_all_finite(p) {
+        return .None
+    }
+    if b.positions.len() > 0x7fffffffu64 {
+        return .None
+    }
+    let index = b.positions.len().to_i32()
+    b.positions.push(p)
+    return .Some(index)
+}
+
+priv fn str_builder_add_face(mut b: str_builder, v0: i32, v1: i32, v2: i32) -> Option<()> {
+    b.faces.push([v0, v1, v2])
+    return .Some(())
+}
+
+priv fn str_builder_finish(move b: str_builder) -> Option<Mesh> {
+    if b.positions.is_empty() || b.faces.is_empty() {
+        return .None
+    }
+    let face_count = b.faces.len()
+    let .Some(corner_cap) = bl_checked_mul(face_count, 3u64) else {
+        return .None
+    }
+    let .Some(offset_cap) = bl_checked_add(face_count, 1u64) else {
+        return .None
+    }
+    let corner_verts: Vec<i32> = Vec.with_capacity<i32>(corner_cap)
+    let corner_edges: Vec<i32> = Vec.with_capacity<i32>(corner_cap)
+    let face_offsets: Vec<i32> = Vec.with_capacity<i32>(offset_cap)
+    face_offsets.push(0i32)
+    let edges: Vec<[i32; 2]> = Vec.new<[i32; 2]>()
+    let edge_map: Map<u64, i32> = Map.new<u64, i32>()
+    for fi in 0u64..face_count {
+        let face = b.faces[fi]
+        for k in 0u64..3u64 {
+            let va = face[k]
+            let k1 = (k + 1u64) % 3u64
+            let vb = face[k1]
+            corner_verts.push(va)
+            let lo = if va < vb { va } else { vb }
+            let hi = if va < vb { vb } else { va }
+            let key = (lo.to_u32().to_u64() << 32u64) | hi.to_u32().to_u64()
+            let edge: i32 = 0i32
+            let found = false
+            if edge_map.lookup(key) is .Some(e) {
+                edge = e
+                found = true
+            }
+            if !found {
+                if edges.len() > 0x7fffffffu64 {
+                    return .None
+                }
+                let e = edges.len().to_i32()
+                edges.push([lo, hi])
+                edge_map.insert(key, e)
+                edge = e
+            }
+            corner_edges.push(edge)
+        }
+        if corner_verts.len() > 0x7fffffffu64 {
+            return .None
+        }
+        let cv_len = corner_verts.len()
+        face_offsets.push(cv_len.to_i32())
+    }
+    let normals: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(b.positions.len(), [0.0f32, 0.0f32, 0.0f32])
+    for fi in 0u64..face_count {
+        let face = b.faces[fi]
+        if face[0] < 0i32 || face[1] < 0i32 || face[2] < 0i32 {
+            return .None
+        }
+        let ia = face[0].to_u64()
+        let ib = face[1].to_u64()
+        let ic = face[2].to_u64()
+        if ia >= b.positions.len() || ib >= b.positions.len() || ic >= b.positions.len() {
+            return .None
+        }
+        let pa = b.positions[ia]
+        let pb = b.positions[ib]
+        let pc = b.positions[ic]
+        let n = str_cross(str_sub(pb, pa), str_sub(pc, pa))
+        if str_f32_3_all_finite(n) {
+            for q in 0u64..3u64 {
+                let idx = face[q]
+                if idx < 0i32 {
+                    return .None
+                }
+                let iu = idx.to_u64()
+                if iu >= normals.len() {
+                    return .None
+                }
+                let cur = normals[iu]
+                normals[iu] = [cur[0] + n[0], cur[1] + n[1], cur[2] + n[2]]
+            }
+        }
+    }
+    let ni: u64 = 0u64
+    while ni < normals.len() {
+        let cur = normals[ni]
+        if str_normalize(cur) is .Some(nv) {
+            normals[ni] = nv
+        } else {
+            normals[ni] = [0.0f32, 0.0f32, 1.0f32]
+        }
+        ni += 1u64
+    }
+    let material_indices = Vec.filled<i32>(face_count, 0i32)
+    let sharp_face = Vec.filled<bool>(face_count, false)
+    let m = Mesh.empty()
+    m.positions = b.positions
+    m.edges = edges
+    m.corner_verts = corner_verts
+    m.corner_edges = corner_edges
+    m.face_offsets = face_offsets
+    m.material_indices = material_indices
+    m.sharp_face = sharp_face
+    m.normals = normals
+    return .Some(m)
+}
+
+priv fn str_catmull_point(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3], t: f32) -> [f32; 3] {
+    let s = 1.0f32 - t
+    let w0 = -t * s * s
+    let w1 = 2.0f32 + t * t * (3.0f32 * t - 5.0f32)
+    let w2 = 2.0f32 + s * s * (3.0f32 * s - 5.0f32)
+    let w3 = -s * t * t
+    return [
+        0.5f32 * (w0 * a[0] + w1 * b[0] + w2 * c[0] + w3 * d[0]),
+        0.5f32 * (w0 * a[1] + w1 * b[1] + w2 * c[1] + w3 * d[1]),
+        0.5f32 * (w0 * a[2] + w1 * b[2] + w2 * c[2] + w3 * d[2]),
+    ]
+}
+
+priv fn str_catmull_scalar(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let s = 1.0f32 - t
+    let w0 = -t * s * s
+    let w1 = 2.0f32 + t * t * (3.0f32 * t - 5.0f32)
+    let w2 = 2.0f32 + s * s * (3.0f32 * s - 5.0f32)
+    let w3 = -s * t * t
+    return 0.5f32 * (w0 * a + w1 * b + w2 * c + w3 * d)
+}
+
+priv fn str_push_catmull_segment(mut out_p: Vec<[f32; 3]>, mut out_r: Vec<f32>,
+    a0: [f32; 3], a1: f32, b0: [f32; 3], b1: f32,
+    c0: [f32; 3], c1: f32, d0: [f32; 3], d1: f32, resolution: u64) -> Option<()> {
+    let i: u64 = 0u64
+    while i < resolution {
+        let t = i.to_f32() / resolution.to_f32()
+        let p = str_catmull_point(a0, b0, c0, d0, t)
+        let r = str_catmull_scalar(a1, b1, c1, d1, t)
+        if !str_f32_3_all_finite(p) || !std.f32.is_finite(r) {
+            return .None
+        }
+        out_p.push(p)
+        out_r.push(r)
+        i += 1u64
+    }
+    return .Some(())
+}
+
+priv fn str_evaluate_curve(points: [[f32; 3]], radii: [f32], curve_type: i8, resolution: i32, cyclic: bool) -> Option<(Vec<[f32; 3]>, Vec<f32>)> {
+    if points.is_empty() || points.len() != radii.len() {
+        return .None
+    }
+    let res_i = if resolution < 1i32 { 1i32 } else { resolution }
+    let resolution_u = res_i.to_u64()
+    if curve_type != 0i8 && curve_type != 1i8 {
+        return .Some((points.to_vec(), radii.to_vec()))
+    }
+    if curve_type == 1i8 || points.len() == 1u64 {
+        return .Some((points.to_vec(), radii.to_vec()))
+    }
+    let n = points.len()
+    let tail: u64 = if cyclic { 0u64 } else { 1u64 }
+    let .Some(span_base) = bl_checked_sub(n, tail) else {
+        return .None
+    }
+    let .Some(mul_v) = bl_checked_mul(span_base, resolution_u) else {
+        return .None
+    }
+    let .Some(samples) = bl_checked_add(mul_v, tail) else {
+        return .None
+    }
+    let .Some(sample_verts) = bl_checked_mul(samples, STR_TUBE_SIDES) else {
+        return .None
+    }
+    if sample_verts > 0x7fffffffu64 {
+        return .None
+    }
+    let out_p: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(samples)
+    let out_r: Vec<f32> = Vec.with_capacity<f32>(samples)
+    if n == 2u64 {
+        let p0 = points[0u64]
+        let r0 = radii[0u64]
+        let p1 = points[1u64]
+        let r1 = radii[1u64]
+        str_push_catmull_segment(mut out_p, mut out_r, p0, r0, p0, r0, p1, r1, p1, r1, resolution_u)?
+        if cyclic {
+            str_push_catmull_segment(mut out_p, mut out_r, p1, r1, p1, r1, p0, r0, p0, r0, resolution_u)?
+        } else {
+            out_p.push(p1)
+            out_r.push(r1)
+        }
+        return .Some((out_p, out_r))
+    }
+    if cyclic {
+        for j in 0u64..n {
+            let ia = (j + n - 1u64) % n
+            let ib = j
+            let ic = (j + 1u64) % n
+            let id = (j + 2u64) % n
+            str_push_catmull_segment(mut out_p, mut out_r, points[ia], radii[ia], points[ib], radii[ib], points[ic], radii[ic], points[id], radii[id], resolution_u)?
+        }
+    } else {
+        for j in 0u64..n - 1u64 {
+            let ia = if j == 0u64 { 0u64 } else { j - 1u64 }
+            let ib = j
+            let ic = j + 1u64
+            let id = if j + 2u64 < n { j + 2u64 } else { n - 1u64 }
+            str_push_catmull_segment(mut out_p, mut out_r, points[ia], radii[ia], points[ib], radii[ib], points[ic], radii[ic], points[id], radii[id], resolution_u)?
+        }
+        out_p.push(points[n - 1u64])
+        out_r.push(radii[n - 1u64])
+    }
+    return .Some((out_p, out_r))
+}
+
+priv fn str_add_tube(mut builder: str_builder, points: [[f32; 3]], radii: [f32], cyclic: bool) -> Option<()> {
+    let count = points.len()
+    if count < 2u64 || count != radii.len() {
+        return .None
+    }
+    let all_nonpos = true
+    let ri: u64 = 0u64
+    while ri < count {
+        if !(radii[ri] <= 0.0f32) {
+            all_nonpos = false
+            break
+        }
+        ri += 1u64
+    }
+    if all_nonpos {
+        return .Some(())
+    }
+    let .Some(verts_add) = bl_checked_mul(count, STR_TUBE_SIDES) else {
+        return .None
+    }
+    str_builder_reserve_vertices(builder, verts_add)?
+    let spans = if cyclic { count } else { count - 1u64 }
+    let .Some(spans_sides) = bl_checked_mul(spans, STR_TUBE_SIDES * 2u64) else {
+        return .None
+    }
+    str_builder_reserve_faces(builder, spans_sides)?
+    let normal = [0.0f32, 0.0f32, 0.0f32]
+    if builder.positions.len() > 0x7fffffffu64 {
+        return .None
+    }
+    let base = builder.positions.len().to_i32()
+    let i: u64 = 0u64
+    while i < count {
+        let prev = if i == 0u64 {
+            if cyclic { points[count - 1u64] } else { points[0u64] }
+        } else {
+            points[i - 1u64]
+        }
+        let next = if i + 1u64 == count {
+            if cyclic { points[0u64] } else { points[count - 1u64] }
+        } else {
+            points[i + 1u64]
+        }
+        let tangent = [1.0f32, 0.0f32, 0.0f32]
+        let n1 = str_normalize(str_sub(next, prev))
+        if n1 is .Some(t1) {
+            tangent = t1
+        } else {
+            let n2 = str_normalize(str_sub(points[i], prev))
+            if n2 is .Some(t2) {
+                tangent = t2
+            } else {
+                let n3 = str_normalize(str_sub(next, points[i]))
+                if n3 is .Some(t3) {
+                    tangent = t3
+                }
+            }
+        }
+        if !str_f32_3_all_finite(tangent) {
+            tangent = [1.0f32, 0.0f32, 0.0f32]
+        }
+        if i == 0u64 {
+            normal = str_perpendicular(tangent)
+        } else {
+            let projected = str_sub(normal, str_mul(tangent, str_dot(normal, tangent)))
+            if str_normalize(projected) is .Some(nv) {
+                normal = nv
+            } else {
+                normal = str_perpendicular(tangent)
+            }
+        }
+        let binormal = [0.0f32, 1.0f32, 0.0f32]
+        if str_normalize(str_cross(tangent, normal)) is .Some(bv) {
+            binormal = bv
+        }
+        let radius = std.f32.max(radii[i], 0.0f32)
+        let k: u64 = 0u64
+        while k < STR_TUBE_SIDES {
+            let angle = std.f32.TAU * k.to_f32() / STR_TUBE_SIDES.to_f32()
+            let sin_a = std.f32.sin(angle)
+            let cos_a = std.f32.cos(angle)
+            let offset = str_add(str_mul(normal, cos_a), str_mul(binormal, sin_a))
+            let vert = str_add(points[i], str_mul(offset, radius))
+            str_builder_add_vertex(mut builder, vert)?
+            k += 1u64
+        }
+        i += 1u64
+    }
+    let first = base
+    let si: u64 = 0u64
+    while si < spans {
+        let ring_a = base
+        let ring_b: i32 = 0i32
+        if si + 1u64 == count {
+            ring_b = first
+        } else {
+            let .Some(rb) = str_i32_add(base, 6i32) else {
+                return .None
+            }
+            ring_b = rb
+        }
+        let k: u64 = 0u64
+        while k < STR_TUBE_SIDES {
+            let k1 = (k + 1u64) % STR_TUBE_SIDES
+            let .Some(a0) = str_i32_add(ring_a, k.to_i32()) else {
+                return .None
+            }
+            let .Some(a1) = str_i32_add(ring_a, k1.to_i32()) else {
+                return .None
+            }
+            let .Some(b0) = str_i32_add(ring_b, k.to_i32()) else {
+                return .None
+            }
+            let .Some(b1) = str_i32_add(ring_b, k1.to_i32()) else {
+                return .None
+            }
+            str_builder_add_face(mut builder, a0, a1, b0)?
+            str_builder_add_face(mut builder, a1, b1, b0)?
+            k += 1u64
+        }
+        base = ring_b
+        si += 1u64
+    }
+    return .Some(())
+}
+
+priv fn str_tessellate_strands(positions: [[f32; 3]], radii: [f32], offsets: [i32], curve_types: [i8], resolutions: [i32], cyclic: [bool]) -> Option<Mesh> {
+    if positions.is_empty() || offsets.len() < 2u64 || positions.len() != radii.len() {
+        return .None
+    }
+    let curves = offsets.len() - 1u64
+    if curve_types.len() != curves || resolutions.len() != curves || cyclic.len() != curves {
+        return .None
+    }
+    if offsets[0u64] != 0i32 {
+        return .None
+    }
+    let last_off = offsets[curves]
+    if last_off < 0i32 || last_off.to_u64() != positions.len() {
+        return .None
+    }
+    let pi: u64 = 0u64
+    while pi < curves {
+        if offsets[pi + 1u64] <= offsets[pi] {
+            return .None
+        }
+        pi += 1u64
+    }
+    let builder = str_builder_new()
+    for curve in 0u64..curves {
+        let start_i = offsets[curve]
+        let end_i = offsets[curve + 1u64]
+        if start_i < 0i32 || end_i < 0i32 {
+            return .None
+        }
+        let start = start_i.to_u64()
+        let end = end_i.to_u64()
+        if start > end || end > positions.len() {
+            return .None
+        }
+        let slice = positions[start..end]
+        let rslice = radii[start..end]
+        if slice.len() < 2u64 {
+            continue
+        }
+        let cyl = cyclic[curve]
+        let tail: u64 = if cyl { 0u64 } else { 1u64 }
+        let .Some(segments) = bl_checked_sub(slice.len(), tail) else {
+            return .None
+        }
+        let steps: u64 = if curve_types[curve] == 0i8 {
+            let rr = if resolutions[curve] < 1i32 { 1i32 } else { resolutions[curve] }
+            rr.to_u64()
+        } else {
+            1u64
+        }
+        let .Some(s1) = bl_checked_mul(segments, steps) else {
+            return .None
+        }
+        let .Some(s2) = bl_checked_mul(s1, 12u64) else {
+            return .None
+        }
+        str_builder_reserve_faces(builder, s2)?
+        if curve_types[curve] != 0i8 {
+            str_add_tube(mut builder, slice, rslice, cyl)?
+            continue
+        }
+        let all_zero = true
+        let rj: u64 = 0u64
+        while rj < rslice.len() {
+            if rslice[rj] != 0.0f32 {
+                all_zero = false
+                break
+            }
+            rj += 1u64
+        }
+        if all_zero {
+            continue
+        }
+        let eval_opt = str_evaluate_curve(slice, rslice, curve_types[curve], resolutions[curve], cyl)
+        if eval_opt is .None {
+            return .None
+        }
+        let .Some(pair) = eval_opt else {
+            return .None
+        }
+        let eval_p = pair.0
+        let eval_r = pair.1
+        if eval_p.len() < 2u64 {
+            continue
+        }
+        str_add_tube(mut builder, eval_p.view_of(), eval_r.view_of(), cyl)?
+    }
+    return str_builder_finish(move builder)
+}
+
+priv fn str_tessellate_points(positions: [[f32; 3]], radii: [f32]) -> Option<Mesh> {
+    if positions.is_empty() || positions.len() != radii.len() {
+        return .None
+    }
+    let builder = str_builder_new()
+    let i: u64 = 0u64
+    while i < positions.len() {
+        let point = positions[i]
+        let radius = radii[i]
+        if !str_f32_3_all_finite(point) || !std.f32.is_finite(radius) {
+            return .None
+        }
+        if radius <= 0.0f32 {
+            i += 1u64
+            continue
+        }
+        if builder.positions.len() > 0x7fffffffu64 {
+            return .None
+        }
+        let base = builder.positions.len().to_i32()
+        let offsets: [[f32; 3]; 6] = [
+            [radius, 0.0f32, 0.0f32],
+            [-radius, 0.0f32, 0.0f32],
+            [0.0f32, radius, 0.0f32],
+            [0.0f32, -radius, 0.0f32],
+            [0.0f32, 0.0f32, radius],
+            [0.0f32, 0.0f32, -radius],
+        ]
+        for oi in 0u64..6u64 {
+            str_builder_add_vertex(mut builder, str_add(point, offsets[oi]))?
+        }
+        let faces: [[i32; 3]; 8] = [
+            [0i32, 2i32, 4i32],
+            [2i32, 1i32, 4i32],
+            [1i32, 3i32, 4i32],
+            [3i32, 0i32, 4i32],
+            [2i32, 0i32, 5i32],
+            [1i32, 2i32, 5i32],
+            [3i32, 1i32, 5i32],
+            [0i32, 3i32, 5i32],
+        ]
+        for fi in 0u64..8u64 {
+            let f = faces[fi]
+            let .Some(a) = str_i32_add(base, f[0]) else {
+                return .None
+            }
+            let .Some(b) = str_i32_add(base, f[1]) else {
+                return .None
+            }
+            let .Some(c) = str_i32_add(base, f[2]) else {
+                return .None
+            }
+            str_builder_add_face(mut builder, a, b, c)?
+        }
+        i += 1u64
+    }
+    return str_builder_finish(move builder)
+}
+
+priv fn str_curve_has_radius(rad_idx: Option<u64>, storage: Vec<str_named_attr>, start: u64, end: u64, catmull_rom: bool) -> Option<bool> {
+    if rad_idx is .None {
+        return .Some(STR_DEFAULT_RADIUS > 0.0f32)
+    }
+    let .Some(ai) = rad_idx else {
+        return .None
+    }
+    if storage[ai].single {
+        let .Some(value) = str_read_f32(storage[ai].bytes, 0u64) else {
+            return .None
+        }
+        return .Some(std.f32.is_finite(value) && value > 0.0f32)
+    }
+    let index = start
+    while index < end {
+        let .Some(off) = bl_checked_mul(index, 4u64) else {
+            return .None
+        }
+        let .Some(value) = str_read_f32(storage[ai].bytes, off) else {
+            return .None
+        }
+        if !std.f32.is_finite(value) {
+            return .None
+        }
+        if value > 0.0f32 || (catmull_rom && value < 0.0f32) {
+            return .Some(true)
+        }
+        index += 1u64
+    }
+    return .Some(false)
+}
+
+priv fn str_check_curves_limit(offset_bytes: [u8], points: u64, curves: u64,
+    rad_idx: Option<u64>, type_idx: Option<u64>, cyc_idx: Option<u64>, res_idx: Option<u64>,
+    storage: Vec<str_named_attr>, max_work: u64, proxy: bool) -> Result<Option<str_curve_counts>, BlendError> {
+    let .Some(first) = str_read_i32(offset_bytes, 0u64) else {
+        return .Err(err_invalid("truncated curve offsets"))
+    }
+    let .Some(last_off) = bl_checked_mul(curves, 4u64) else {
+        return .Err(err_invalid("curve offset overflow"))
+    }
+    let .Some(last) = str_read_i32(offset_bytes, last_off) else {
+        return .Err(err_invalid("truncated curve offsets"))
+    }
+    if first != 0i32 || last < 0i32 || last.to_u64() != points {
+        return .Err(err_invalid("curve offsets do not span point count"))
+    }
+    let prev: u64 = 0u64
+    let total_verts: u64 = 0u64
+    let total_corners: u64 = 0u64
+    let total_edges: u64 = 0u64
+    let curve: u64 = 0u64
+    while curve < curves {
+        let .Some(curve_plus1) = bl_checked_add(curve, 1u64) else {
+            return .Err(err_invalid("invalid curve offset"))
+        }
+        let .Some(off_idx) = bl_checked_mul(curve_plus1, 4u64) else {
+            return .Err(err_invalid("invalid curve offset"))
+        }
+        let .Some(next_i) = str_read_i32(offset_bytes, off_idx) else {
+            return .Err(err_invalid("invalid curve offset"))
+        }
+        if next_i < 0i32 {
+            return .Err(err_invalid("invalid curve offset"))
+        }
+        let next = next_i.to_u64()
+        if next <= prev || next > points {
+            return .Err(err_invalid("curve offsets must be strictly increasing"))
+        }
+        let n = next - prev
+        if n >= 2u64 {
+            let is_cyclic = if cyc_idx is .Some(ci) {
+                let idx = if storage[ci].single { 0u64 } else { curve }
+                storage[ci].bytes[idx] != 0u8
+            } else {
+                false
+            }
+            let tail: u64 = if is_cyclic { 0u64 } else { 1u64 }
+            let .Some(segments) = bl_checked_sub(n, tail) else {
+                return .Err(err_invalid("curve offsets must be strictly increasing"))
+            }
+            if proxy {
+                let active_opt = str_curve_has_radius(rad_idx, storage, prev, next, false)
+                let .Some(active) = active_opt else {
+                    return .Err(err_invalid("non-finite or truncated curve radius"))
+                }
+                if active {
+                    let .Some(verts) = bl_checked_mul(n, 2u64) else {
+                        return .Err(err_invalid("curves render proxy vertex count overflow"))
+                    }
+                    let .Some(corners) = bl_checked_mul(segments, 6u64) else {
+                        return .Err(err_invalid("curves render proxy corner count overflow"))
+                    }
+                    let edges: u64 = if is_cyclic && n == 2u64 {
+                        6u64
+                    } else {
+                        let .Some(s3) = bl_checked_mul(segments, 3u64) else {
+                            return .Err(err_invalid("curves render proxy edge count overflow"))
+                        }
+                        let .Some(e_add) = bl_checked_add(s3, n) else {
+                            return .Err(err_invalid("curves render proxy edge count overflow"))
+                        }
+                        e_add
+                    }
+                    let .Some(tv) = bl_checked_add(total_verts, verts) else {
+                        return .Err(err_invalid("curves render proxy exceeds 32-bit vertex index limit"))
+                    }
+                    if tv > 0x7fffffffu64 {
+                        return .Err(err_invalid("curves render proxy exceeds 32-bit vertex index limit"))
+                    }
+                    total_verts = tv
+                    let .Some(tc) = bl_checked_add(total_corners, corners) else {
+                        return .Err(err_invalid("curves render proxy exceeds 32-bit corner index limit"))
+                    }
+                    if tc > 0x7fffffffu64 {
+                        return .Err(err_invalid("curves render proxy exceeds 32-bit corner index limit"))
+                    }
+                    total_corners = tc
+                    let .Some(te) = bl_checked_add(total_edges, edges) else {
+                        return .Err(err_invalid("curves render proxy exceeds 32-bit edge index limit"))
+                    }
+                    if te > 0x7fffffffu64 {
+                        return .Err(err_invalid("curves render proxy exceeds 32-bit edge index limit"))
+                    }
+                    total_edges = te
+                    let peak = if total_corners > total_verts { total_corners } else { total_verts }
+                    if peak > max_work {
+                        return .Err(err_invalid("curves render proxy exceeds work limit"))
+                    }
+                }
+            } else {
+                let raw_type = if type_idx is .Some(ti) {
+                    let idx = if storage[ti].single { 0u64 } else { curve }
+                    storage[ti].bytes[idx].to_i8()
+                } else {
+                    0i8
+                }
+                let ty = if raw_type >= 0i8 && raw_type <= 3i8 { raw_type } else { 0i8 }
+                let active_opt = str_curve_has_radius(rad_idx, storage, prev, next, ty == 0i8)
+                let .Some(active) = active_opt else {
+                    return .Err(err_invalid("non-finite or truncated curve radius"))
+                }
+                if active {
+                    let steps: u64 = if ty == 0i8 {
+                        let raw_res: i32 = if res_idx is .Some(ri) {
+                            let idx = if storage[ri].single { 0u64 } else { curve }
+                            let .Some(roff) = bl_checked_mul(idx, 4u64) else {
+                                return .Err(err_invalid("truncated curve resolution"))
+                            }
+                            let .Some(rv) = str_read_i32(storage[ri].bytes, roff) else {
+                                return .Err(err_invalid("truncated curve resolution"))
+                            }
+                            rv
+                        } else {
+                            12i32
+                        }
+                        let rm = if raw_res < 1i32 { 1i32 } else { raw_res }
+                        rm.to_u64()
+                    } else {
+                        1u64
+                    }
+                    let .Some(eval_spans) = bl_checked_mul(segments, steps) else {
+                        return .Err(err_invalid("curves tessellation span overflow"))
+                    }
+                    let .Some(sides2) = bl_checked_mul(eval_spans, 12u64) else {
+                        return .Err(err_invalid("curves tessellation corner overflow"))
+                    }
+                    let .Some(corners) = bl_checked_mul(sides2, 3u64) else {
+                        return .Err(err_invalid("curves tessellation corner overflow"))
+                    }
+                    let tail2: u64 = if is_cyclic { 0u64 } else { 1u64 }
+                    let .Some(vspans) = bl_checked_add(eval_spans, tail2) else {
+                        return .Err(err_invalid("curves tessellation vertex overflow"))
+                    }
+                    let .Some(verts) = bl_checked_mul(vspans, STR_TUBE_SIDES) else {
+                        return .Err(err_invalid("curves tessellation vertex overflow"))
+                    }
+                    let .Some(tc) = bl_checked_add(total_corners, corners) else {
+                        return .Err(err_invalid("curves tessellation exceeds 32-bit corner index limit"))
+                    }
+                    if tc > 0x7fffffffu64 {
+                        return .Err(err_invalid("curves tessellation exceeds 32-bit corner index limit"))
+                    }
+                    total_corners = tc
+                    let .Some(tv) = bl_checked_add(total_verts, verts) else {
+                        return .Err(err_invalid("curves tessellation exceeds 32-bit vertex index limit"))
+                    }
+                    if tv > 0x7fffffffu64 {
+                        return .Err(err_invalid("curves tessellation exceeds 32-bit vertex index limit"))
+                    }
+                    total_verts = tv
+                    let peak = if total_corners > total_verts { total_corners } else { total_verts }
+                    if peak > max_work {
+                        return .Err(err_invalid("curves tessellation exceeds work limit"))
+                    }
+                }
+            }
+        }
+        prev = next
+        curve += 1u64
+    }
+    if prev != points {
+        return .Err(err_invalid("curve offsets do not reach final point"))
+    }
+    if total_corners == 0u64 {
+        return .Ok(.None)
+    }
+    return .Ok(.Some(str_curve_counts {
+        verts: total_verts,
+        corners: total_corners,
+        edges: total_edges,
+    }))
+}
+
+priv fn str_read_curves(id: Value, max_work: u64, proxy: bool) -> Result<Option<Mesh>, BlendError> {
+    let blend = id.file
+    let .Some(point_i) = str_int_field2(id, "geometry.point_num", "geometry.point_size") else {
+        return .Err(err_invalid("missing curves point count"))
+    }
+    let .Some(curve_i) = str_int_field2(id, "geometry.curve_num", "geometry.curve_size") else {
+        return .Err(err_invalid("missing curves curve count"))
+    }
+    if point_i < 0i64 {
+        return .Err(err_invalid("negative curves point count"))
+    }
+    if curve_i < 0i64 {
+        return .Err(err_invalid("negative curves curve count"))
+    }
+    let points = point_i.to_u64()
+    let curves = curve_i.to_u64()
+    if points == 0u64 && curves == 0u64 {
+        return .Ok(.None)
+    }
+    if points == 0u64 || curves == 0u64 || points < curves {
+        return .Err(err_invalid("invalid curves point or curve count"))
+    }
+    let offset_ptr = id.ptr("geometry.curve_offsets")
+    if offset_ptr == 0u64 {
+        return .Err(err_invalid("missing curve_offsets buffer"))
+    }
+    let .Some(offset_bytes) = id.data_bytes("geometry.curve_offsets") else {
+        return .Err(err_invalid("unreadable curve_offsets buffer"))
+    }
+    let .Some(curves_plus1) = bl_checked_add(curves, 1u64) else {
+        return .Err(err_invalid("curve_offsets size overflow"))
+    }
+    let .Some(need) = bl_checked_mul(curves_plus1, 4u64) else {
+        return .Err(err_invalid("curve_offsets size overflow"))
+    }
+    if offset_bytes.len() < need {
+        return .Err(err_invalid("truncated curve_offsets buffer"))
+    }
+    let storage: Vec<str_named_attr> = Vec.new<str_named_attr>()
+    if id.field("geometry.attribute_storage") is .Some(storage_v) {
+        let .Some(s) = str_read_storage_attrs(blend, storage_v) else {
+            return .Err(err_invalid("malformed curves attribute storage"))
+        }
+        storage = s
+    }
+    let .Some(pos_idx) = str_find_attr(storage, "position", STR_DOMAIN_POINT) else {
+        return .Err(err_invalid("missing curves position attribute"))
+    }
+    if storage[pos_idx].dtype != STR_DT_FLOAT3 {
+        return .Err(err_invalid("curves position attribute must be float3"))
+    }
+    if str_validate_attr(storage, pos_idx, points, 12u64) is .None {
+        return .Err(err_invalid("truncated curves position attribute"))
+    }
+    let rad_idx = str_find_attr(storage, "radius", STR_DOMAIN_POINT)
+    if rad_idx is .Some(ri) {
+        if storage[ri].dtype != STR_DT_FLOAT {
+            return .Err(err_invalid("curves radius attribute must be float"))
+        }
+        if str_validate_attr(storage, ri, points, 4u64) is .None {
+            return .Err(err_invalid("truncated curves radius attribute"))
+        }
+    }
+    let type_idx = str_find_attr(storage, "curve_type", STR_DOMAIN_CURVE)
+    if type_idx is .Some(ti) {
+        if storage[ti].dtype != STR_DT_INT8 {
+            return .Err(err_invalid("curves curve_type attribute must be int8"))
+        }
+        if str_validate_attr(storage, ti, curves, 1u64) is .None {
+            return .Err(err_invalid("truncated curves curve_type attribute"))
+        }
+    }
+    let cyc_idx = str_find_attr(storage, "cyclic", STR_DOMAIN_CURVE)
+    if cyc_idx is .Some(ci) {
+        if storage[ci].dtype != STR_DT_BOOL && storage[ci].dtype != STR_DT_INT8 {
+            return .Err(err_invalid("curves cyclic attribute must be bool or int8"))
+        }
+        if str_validate_attr(storage, ci, curves, 1u64) is .None {
+            return .Err(err_invalid("truncated curves cyclic attribute"))
+        }
+    }
+    let res_idx = str_find_attr(storage, "resolution", STR_DOMAIN_CURVE)
+    if res_idx is .Some(ri2) {
+        if storage[ri2].dtype != STR_DT_INT32 {
+            return .Err(err_invalid("curves resolution attribute must be int32"))
+        }
+        if str_validate_attr(storage, ri2, curves, 4u64) is .None {
+            return .Err(err_invalid("truncated curves resolution attribute"))
+        }
+    }
+    let counts_opt = str_check_curves_limit(offset_bytes, points, curves, rad_idx, type_idx, cyc_idx, res_idx, storage, max_work, proxy)?
+    let .Some(counts) = counts_opt else {
+        return .Ok(.None)
+    }
+    let offsets: Vec<i32> = Vec.with_capacity<i32>(curves_plus1)
+    let oi: u64 = 0u64
+    while oi <= curves {
+        let .Some(off) = bl_checked_mul(oi, 4u64) else {
+            return .Err(err_invalid("truncated curve offsets"))
+        }
+        let .Some(v) = str_read_i32(offset_bytes, off) else {
+            return .Err(err_invalid("truncated curve offsets"))
+        }
+        offsets.push(v)
+        oi += 1u64
+    }
+    let .Some(positions) = str_decode_f32x3(storage, pos_idx, points) else {
+        return .Err(err_invalid("non-finite or truncated curves position attribute"))
+    }
+    let radii: Vec<f32> = Vec.new<f32>()
+    if rad_idx is .Some(ri) {
+        let .Some(r) = str_decode_f32(storage, ri, points) else {
+            return .Err(err_invalid("non-finite or truncated curves radius attribute"))
+        }
+        radii = r
+    } else {
+        radii = Vec.filled<f32>(points, STR_DEFAULT_RADIUS)
+    }
+    let rj: u64 = 0u64
+    while rj < radii.len() {
+        if !std.f32.is_finite(radii[rj]) {
+            return .Err(err_invalid("non-finite curves radius"))
+        }
+        rj += 1u64
+    }
+    let cyclic: Vec<bool> = Vec.new<bool>()
+    if cyc_idx is .Some(ci) {
+        let .Some(c) = str_decode_bool(storage, ci, curves) else {
+            return .Err(err_invalid("truncated curves cyclic attribute"))
+        }
+        cyclic = c
+    } else {
+        cyclic = Vec.filled<bool>(curves, false)
+    }
+    if proxy {
+        return str_tessellate_ribbon(positions.view_of(), radii.view_of(), offsets.view_of(), cyclic.view_of(), counts)
+    }
+    let curve_types: Vec<i8> = Vec.new<i8>()
+    if type_idx is .Some(ti) {
+        let .Some(t) = str_decode_i8(storage, ti, curves) else {
+            return .Err(err_invalid("truncated curves curve_type attribute"))
+        }
+        curve_types = t
+    } else {
+        curve_types = Vec.filled<i8>(curves, 0i8)
+    }
+    let resolutions: Vec<i32> = Vec.new<i32>()
+    if res_idx is .Some(ri) {
+        let .Some(r) = str_decode_i32(storage, ri, curves) else {
+            return .Err(err_invalid("truncated curves resolution attribute"))
+        }
+        resolutions = r
+    } else {
+        resolutions = Vec.filled<i32>(curves, 12i32)
+    }
+    let mi: u64 = 0u64
+    while mi < resolutions.len() {
+        if resolutions[mi] < 1i32 {
+            resolutions[mi] = 1i32
+        }
+        mi += 1u64
+    }
+    let ti2: u64 = 0u64
+    while ti2 < curve_types.len() {
+        let t = curve_types[ti2]
+        if t < 0i8 || t > 3i8 {
+            curve_types[ti2] = 0i8
+        }
+        ti2 += 1u64
+    }
+    let mesh_opt = str_tessellate_strands(positions.view_of(), radii.view_of(), offsets.view_of(), curve_types.view_of(), resolutions.view_of(), cyclic.view_of())
+    return .Ok(mesh_opt)
+}
+
+priv struct str_ribbon {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    edges: Vec<[i32; 2]>,
+    corner_verts: Vec<i32>,
+    corner_edges: Vec<i32>,
+    face_offsets: Vec<i32>,
+}
+
+priv fn str_ribbon_push_edge(mut rb: str_ribbon, a: i32, b: i32) -> i32 {
+    let idx = rb.edges.len().to_i32()
+    if a < b {
+        rb.edges.push([a, b])
+    } else {
+        rb.edges.push([b, a])
+    }
+    return idx
+}
+
+priv fn str_ribbon_emit_tri(mut rb: str_ribbon, a: i32, b: i32, c: i32, eab: i32, ebc: i32, eca: i32) {
+    rb.corner_verts.push(a)
+    rb.corner_verts.push(b)
+    rb.corner_verts.push(c)
+    rb.corner_edges.push(eab)
+    rb.corner_edges.push(ebc)
+    rb.corner_edges.push(eca)
+    let cv_len = rb.corner_verts.len()
+    rb.face_offsets.push(cv_len.to_i32())
+    let pa = rb.positions[a.to_u64()]
+    let pb = rb.positions[b.to_u64()]
+    let pc = rb.positions[c.to_u64()]
+    let n = str_cross(str_sub(pb, pa), str_sub(pc, pa))
+    if str_f32_3_all_finite(n) {
+        let idxs: [i32; 3] = [a, b, c]
+        for q in 0u64..3u64 {
+            let ni = idxs[q]
+            if ni >= 0i32 {
+                let nu = ni.to_u64()
+                let cur = rb.normals[nu]
+                rb.normals[nu] = [cur[0] + n[0], cur[1] + n[1], cur[2] + n[2]]
+            }
+        }
+    }
+}
+
+priv fn str_tessellate_ribbon(positions: [[f32; 3]], radii: [f32], offsets: [i32], cyclic: [bool], counts: str_curve_counts) -> Result<Option<Mesh>, BlendError> {
+    if positions.is_empty() || offsets.len() < 2u64 || positions.len() != radii.len() {
+        return .Err(err_invalid("invalid curves ribbon inputs"))
+    }
+    let curves = offsets.len() - 1u64
+    if cyclic.len() != curves {
+        return .Err(err_invalid("curves cyclic length mismatch"))
+    }
+    if counts.verts == 0u64 || counts.corners == 0u64 {
+        return .Ok(.None)
+    }
+    let face_count = counts.corners / 3u64
+    let .Some(face_cap) = bl_checked_add(face_count, 1u64) else {
+        return .Err(err_invalid("invalid curves ribbon inputs"))
+    }
+    let rb = str_ribbon {
+        positions: Vec.with_capacity<[f32; 3]>(counts.verts),
+        normals: Vec.with_capacity<[f32; 3]>(counts.verts),
+        edges: Vec.with_capacity<[i32; 2]>(counts.edges),
+        corner_verts: Vec.with_capacity<i32>(counts.corners),
+        corner_edges: Vec.with_capacity<i32>(counts.corners),
+        face_offsets: Vec.with_capacity<i32>(face_cap),
+    }
+    rb.face_offsets.push(0i32)
+    for curve in 0u64..curves {
+        let start_i = offsets[curve]
+        let end_i = offsets[curve + 1u64]
+        if start_i < 0i32 || end_i < start_i {
+            return .Err(err_invalid("invalid curves ribbon inputs"))
+        }
+        let start = start_i.to_u64()
+        let end = end_i.to_u64()
+        if end > positions.len() {
+            return .Err(err_invalid("invalid curves ribbon inputs"))
+        }
+        let slice = positions[start..end]
+        let rslice = radii[start..end]
+        let count = slice.len()
+        let all_nonpos = true
+        let rj: u64 = 0u64
+        while rj < count {
+            if !(rslice[rj] <= 0.0f32) {
+                all_nonpos = false
+                break
+            }
+            rj += 1u64
+        }
+        if count < 2u64 || all_nonpos {
+            continue
+        }
+        let is_cyclic = cyclic[curve]
+        let spans = if is_cyclic { count } else { count - 1u64 }
+        let base_usize = rb.positions.len()
+        let base = base_usize.to_i32()
+        let side = [0.0f32, 0.0f32, 0.0f32]
+        let i: u64 = 0u64
+        while i < count {
+            let prev = if i == 0u64 {
+                if is_cyclic { slice[count - 1u64] } else { slice[0u64] }
+            } else {
+                slice[i - 1u64]
+            }
+            let next = if i + 1u64 == count {
+                if is_cyclic { slice[0u64] } else { slice[count - 1u64] }
+            } else {
+                slice[i + 1u64]
+            }
+            let tangent = [1.0f32, 0.0f32, 0.0f32]
+            if str_normalize(str_sub(next, prev)) is .Some(t1) {
+                tangent = t1
+            } else if str_normalize(str_sub(slice[i], prev)) is .Some(t2) {
+                tangent = t2
+            } else if str_normalize(str_sub(next, slice[i])) is .Some(t3) {
+                tangent = t3
+            }
+            if !str_f32_3_all_finite(tangent) {
+                tangent = [1.0f32, 0.0f32, 0.0f32]
+            }
+            if i == 0u64 {
+                side = str_perpendicular(tangent)
+            } else {
+                let projected = str_sub(side, str_mul(tangent, str_dot(side, tangent)))
+                if str_normalize(projected) is .Some(sv) {
+                    side = sv
+                } else {
+                    side = str_perpendicular(tangent)
+                }
+            }
+            let offset = str_mul(side, std.f32.max(rslice[i], 0.0f32))
+            let p0 = str_add(slice[i], offset)
+            let p1 = str_sub(slice[i], offset)
+            if !str_f32_3_all_finite(p0) || !str_f32_3_all_finite(p1) {
+                return .Err(err_invalid("non-finite curves render proxy vertex"))
+            }
+            rb.positions.push(p0)
+            rb.positions.push(p1)
+            rb.normals.push([0.0f32, 0.0f32, 0.0f32])
+            rb.normals.push([0.0f32, 0.0f32, 0.0f32])
+            i += 1u64
+        }
+        let rung_base = rb.edges.len().to_i32()
+        let ri: u64 = 0u64
+        while ri < count {
+            let a0 = (base_usize + 2u64 * ri).to_i32()
+            rb.edges.push([a0, a0 + 1i32])
+            ri += 1u64
+        }
+        if is_cyclic && count == 2u64 {
+            let a0 = base
+            let a1 = base + 1i32
+            let b0 = base + 2i32
+            let b1 = base + 3i32
+            let e_r0 = rung_base
+            let e_r1 = rung_base + 1i32
+            let e_left = str_ribbon_push_edge(mut rb, a0, b0)
+            let e_right = str_ribbon_push_edge(mut rb, a1, b1)
+            let e_d0 = str_ribbon_push_edge(mut rb, a1, b0)
+            let e_d1 = str_ribbon_push_edge(mut rb, b1, a0)
+            str_ribbon_emit_tri(mut rb, a0, a1, b0, e_r0, e_d0, e_left)
+            str_ribbon_emit_tri(mut rb, a1, b1, b0, e_right, e_r1, e_d0)
+            str_ribbon_emit_tri(mut rb, b0, b1, a0, e_r1, e_d1, e_left)
+            str_ribbon_emit_tri(mut rb, b1, a1, a0, e_right, e_r0, e_d1)
+        } else {
+            let si: u64 = 0u64
+            while si < spans {
+                let j = if si + 1u64 == count { 0u64 } else { si + 1u64 }
+                let a0 = (base_usize + 2u64 * si).to_i32()
+                let a1 = a0 + 1i32
+                let b0 = (base_usize + 2u64 * j).to_i32()
+                let b1 = b0 + 1i32
+                let e_ra = rung_base + si.to_i32()
+                let e_rb = rung_base + j.to_i32()
+                let e_left = str_ribbon_push_edge(mut rb, a0, b0)
+                let e_right = str_ribbon_push_edge(mut rb, a1, b1)
+                let e_diag = str_ribbon_push_edge(mut rb, a1, b0)
+                str_ribbon_emit_tri(mut rb, a0, a1, b0, e_ra, e_diag, e_left)
+                str_ribbon_emit_tri(mut rb, a1, b1, b0, e_right, e_rb, e_diag)
+                si += 1u64
+            }
+        }
+        let ni = base_usize
+        while ni < rb.normals.len() {
+            let cur = rb.normals[ni]
+            if str_normalize(cur) is .Some(nv) {
+                rb.normals[ni] = nv
+            } else {
+                rb.normals[ni] = [0.0f32, 0.0f32, 1.0f32]
+            }
+            ni += 1u64
+        }
+    }
+    let material_indices = Vec.filled<i32>(face_count, 0i32)
+    let sharp_face = Vec.filled<bool>(face_count, false)
+    let m = Mesh.empty()
+    m.positions = rb.positions
+    m.edges = rb.edges
+    m.corner_verts = rb.corner_verts
+    m.corner_edges = rb.corner_edges
+    m.face_offsets = rb.face_offsets
+    m.material_indices = material_indices
+    m.sharp_face = sharp_face
+    m.normals = rb.normals
+    return .Ok(.Some(m))
+}
+
+/// Decode a native PointCloud (`PT`) datablock into raw point arrays and
+/// attributes without tessellating it into a mesh.
+pub fn read_pointcloud_data(blend: Blend, old: u64) -> Option<PointCloudData> {
+    let .Some(id) = blend.get(old) else {
+        return .None
+    }
+    if id.ty != "PointCloud" {
+        return .None
+    }
+    if id.field("type") is .Some(_) && id.int("type") != 0i64 {
+        return .None
+    }
+    if id.field("totpoint") is .None {
+        return .None
+    }
+    let count_i = id.int("totpoint")
+    if count_i < 0i64 {
+        return .None
+    }
+    let count = count_i.to_u64()
+    if count == 0u64 {
+        return .None
+    }
+    let storage: Vec<str_named_attr> = Vec.new<str_named_attr>()
+    if id.field("attribute_storage") is .Some(storage_v) {
+        let .Some(s) = str_read_storage_attrs(blend, storage_v) else {
+            return .None
+        }
+        storage = s
+    }
+    let .Some(pos_idx) = str_find_attr(storage, "position", STR_DOMAIN_POINT) else {
+        return .None
+    }
+    if storage[pos_idx].dtype != STR_DT_FLOAT3 {
+        return .None
+    }
+    if str_validate_attr(storage, pos_idx, count, 12u64) is .None {
+        return .None
+    }
+    let .Some(positions) = str_decode_f32x3(storage, pos_idx, count) else {
+        return .None
+    }
+    let rad_idx = str_find_attr(storage, "radius", STR_DOMAIN_POINT)
+    if rad_idx is .Some(ri) {
+        if storage[ri].dtype != STR_DT_FLOAT {
+            return .None
+        }
+        if str_validate_attr(storage, ri, count, 4u64) is .None {
+            return .None
+        }
+    }
+    let radii: Vec<f32> = Vec.new<f32>()
+    if rad_idx is .Some(ri) {
+        let .Some(r) = str_decode_finite_f32(storage, ri, count) else {
+            return .None
+        }
+        radii = r
+    } else {
+        radii = Vec.filled<f32>(count, STR_DEFAULT_RADIUS)
+    }
+    let attrs: Vec<(str, PointAttrValues)> = Vec.new<(str, PointAttrValues)>()
+    for ai in 0u64..storage.len() {
+        let aname = storage[ai].name.clone()
+        if aname == "position" || aname == "radius" {
+            continue
+        }
+        if storage[ai].domain != STR_DOMAIN_POINT && storage[ai].domain >= 0i8 {
+            continue
+        }
+        let dtype = storage[ai].dtype
+        if dtype == STR_DT_FLOAT {
+            let .Some(vals) = str_decode_finite_f32(storage, ai, count) else {
+                return .None
+            }
+            attrs.push((aname, PointAttrValues.Float(vals)))
+        } else if dtype == STR_DT_FLOAT3 {
+            if str_validate_attr(storage, ai, count, 12u64) is .None {
+                return .None
+            }
+            let .Some(vals) = str_decode_f32x3(storage, ai, count) else {
+                return .None
+            }
+            attrs.push((aname, PointAttrValues.Float3(vals)))
+        } else if dtype == STR_DT_FLOAT_COLOR {
+            let .Some(vals) = str_decode_f32x4(storage, ai, count) else {
+                return .None
+            }
+            attrs.push((aname, PointAttrValues.Float4(vals)))
+        } else if dtype == STR_DT_INT32 {
+            if str_validate_attr(storage, ai, count, 4u64) is .None {
+                return .None
+            }
+            let .Some(vals) = str_decode_i32(storage, ai, count) else {
+                return .None
+            }
+            attrs.push((aname, PointAttrValues.Int(vals)))
+        } else {
+            continue
+        }
+    }
+    return .Some(PointCloudData {
+        count: count,
+        positions: positions,
+        radii: radii,
+        attrs: attrs,
+    })
+}
+
+priv fn str_read_pointcloud(id: Value, max_work: u64) -> Option<Mesh> {
+    let blend = id.file
+    if id.field("type") is .Some(_) && id.int("type") != 0i64 {
+        return .None
+    }
+    if id.field("totpoint") is .None {
+        return .None
+    }
+    let count_i = id.int("totpoint")
+    if count_i < 0i64 {
+        return .None
+    }
+    let count = count_i.to_u64()
+    if count == 0u64 {
+        return .None
+    }
+    let storage: Vec<str_named_attr> = Vec.new<str_named_attr>()
+    if id.field("attribute_storage") is .Some(storage_v) {
+        let .Some(s) = str_read_storage_attrs(blend, storage_v) else {
+            return .None
+        }
+        storage = s
+    }
+    let .Some(pos_idx) = str_find_attr(storage, "position", STR_DOMAIN_POINT) else {
+        return .None
+    }
+    if storage[pos_idx].dtype != STR_DT_FLOAT3 {
+        return .None
+    }
+    if str_validate_attr(storage, pos_idx, count, 12u64) is .None {
+        return .None
+    }
+    let rad_idx = str_find_attr(storage, "radius", STR_DOMAIN_POINT)
+    if rad_idx is .Some(ri) {
+        if storage[ri].dtype != STR_DT_FLOAT {
+            return .None
+        }
+        if str_validate_attr(storage, ri, count, 4u64) is .None {
+            return .None
+        }
+    }
+    // Each positive-radius point emits 6 vertices and 8 triangles (24 corners).
+    let decoded_radii: Option<Vec<f32>> = .None
+    let active: u64 = 0u64
+    if rad_idx is .None {
+        if STR_DEFAULT_RADIUS > 0.0f32 {
+            active = count
+        } else {
+            active = 0u64
+        }
+    } else {
+        let .Some(ri) = rad_idx else {
+            return .None
+        }
+        if storage[ri].single {
+            let .Some(value) = str_read_f32(storage[ri].bytes, 0u64) else {
+                return .None
+            }
+            if !std.f32.is_finite(value) {
+                return .None
+            }
+            decoded_radii = .Some(Vec.filled<f32>(count, value))
+            if value > 0.0f32 {
+                active = count
+            } else {
+                active = 0u64
+            }
+        } else {
+            let worst = bl_checked_mul(count, 24u64)
+            let worst_fits = false
+            if worst is .Some(w) {
+                if w <= max_work && w <= 0x7fffffffu64 {
+                    worst_fits = true
+                }
+            }
+            if worst_fits {
+                let .Some(radii_dec) = str_decode_finite_f32(storage, ri, count) else {
+                    return .None
+                }
+                let act: u64 = 0u64
+                let k: u64 = 0u64
+                while k < count {
+                    if radii_dec[k] > 0.0f32 {
+                        act += 1u64
+                    }
+                    k += 1u64
+                }
+                decoded_radii = .Some(radii_dec)
+                active = act
+            } else {
+                let act: u64 = 0u64
+                let index: u64 = 0u64
+                while index < count {
+                    let .Some(off) = bl_checked_mul(index, 4u64) else {
+                        return .None
+                    }
+                    let .Some(value) = str_read_f32(storage[ri].bytes, off) else {
+                        return .None
+                    }
+                    if !std.f32.is_finite(value) {
+                        return .None
+                    }
+                    if value > 0.0f32 {
+                        act += 1u64
+                        let .Some(c) = bl_checked_mul(act, 24u64) else {
+                            return .None
+                        }
+                        if c > 0x7fffffffu64 {
+                            return .None
+                        }
+                        if c > max_work {
+                            return .None
+                        }
+                    }
+                    index += 1u64
+                }
+                active = act
+            }
+        }
+    }
+    if active == 0u64 {
+        return .None
+    }
+    let .Some(corners) = bl_checked_mul(active, 24u64) else {
+        return .None
+    }
+    if corners > 0x7fffffffu64 {
+        return .None
+    }
+    if corners > max_work {
+        return .None
+    }
+    let .Some(positions) = str_decode_f32x3(storage, pos_idx, count) else {
+        return .None
+    }
+    let radii: Vec<f32> = Vec.new<f32>()
+    if decoded_radii is .Some(dr) {
+        radii = dr
+    } else if rad_idx is .Some(ri) {
+        let .Some(r) = str_decode_f32(storage, ri, count) else {
+            return .None
+        }
+        radii = r
+    } else {
+        radii = Vec.filled<f32>(count, STR_DEFAULT_RADIUS)
+    }
+    return str_tessellate_points(positions.view_of(), radii.view_of())
+}
+
+/// Compact triangle proxy for the native Curves (`CV`) ID at `old`, retaining
+/// the control points for binding while the renderer evaluates the strands.
+pub fn strands_try_render_proxy(file: Blend, old: u64) -> Result<Option<Mesh>, BlendError> {
+    let .Some(id) = file.get(old) else {
+        return .Ok(.None)
+    }
+    if id.ty == "Curves" {
+        return str_read_curves(id, std.u64.MAX, true)
+    }
+    return .Ok(.None)
+}
+
+/// Compact triangle proxy for the native Curves (`CV`) ID at `old`, retaining
+/// the control points for binding while the renderer evaluates the strands.
+pub fn strands_render_proxy(file: Blend, old: u64) -> Option<Mesh> {
+    match strands_try_render_proxy(file, old) {
+        .Ok(o) => o,
+        .Err(_) => .None,
+    }
+}
+
+/// Control point and strand counts with every numeric attribute of a Curves ID
+/// that is not part of its geometry, reporting malformed or non-finite
+/// attribute payloads as an error instead of dropping them.
+pub fn strands_try_attributes(id: Value) -> Result<Option<(u64, u64, Vec<StrandAttribute>)>, BlendError> {
+    if id.ty != "Curves" {
+        return .Ok(.None)
+    }
+    let .Some(points_i) = str_int_field2(id, "geometry.point_num", "geometry.point_size") else {
+        return .Err(err_invalid("invalid curves point count"))
+    }
+    if points_i < 0i64 {
+        return .Err(err_invalid("invalid curves point count"))
+    }
+    let .Some(strands_i) = str_int_field2(id, "geometry.curve_num", "geometry.curve_size") else {
+        return .Err(err_invalid("invalid curves curve count"))
+    }
+    if strands_i < 0i64 {
+        return .Err(err_invalid("invalid curves curve count"))
+    }
+    let points = points_i.to_u64()
+    let strands = strands_i.to_u64()
+    let blend = id.file
+    let storage: Vec<str_named_attr> = Vec.new<str_named_attr>()
+    if id.field("geometry.attribute_storage") is .Some(storage_v) {
+        let .Some(s) = str_read_storage_attrs(blend, storage_v) else {
+            return .Err(err_invalid("malformed curves attribute storage"))
+        }
+        storage = s
+    }
+    let out: Vec<StrandAttribute> = Vec.new<StrandAttribute>()
+    for ai in 0u64..storage.len() {
+        let aname = storage[ai].name.clone()
+        if aname == "position" || aname == "radius" || aname == "curve_type" || aname == "cyclic" || aname == "resolution" {
+            continue
+        }
+        let per_strand = false
+        if storage[ai].domain == STR_DOMAIN_POINT {
+            per_strand = false
+        } else if storage[ai].domain == STR_DOMAIN_CURVE {
+            per_strand = true
+        } else {
+            continue
+        }
+        let count = if per_strand { strands } else { points }
+        let dtype = storage[ai].dtype
+        let width: u8 = 0u8
+        let stride: u64 = 0u64
+        if dtype == STR_DT_BOOL || dtype == STR_DT_INT8 {
+            width = 1u8
+            stride = 1u64
+        } else if dtype == STR_DT_INT32 || dtype == STR_DT_FLOAT {
+            width = 1u8
+            stride = 4u64
+        } else if dtype == 6i16 {
+            width = 2u8
+            stride = 8u64
+        } else if dtype == STR_DT_FLOAT3 {
+            width = 3u8
+            stride = 12u64
+        } else if dtype == 10i16 || dtype == 11i16 {
+            width = 4u8
+            stride = 16u64
+        } else {
+            continue
+        }
+        if str_validate_attr(storage, ai, count, stride) is .None {
+            return .Err(err_invalid("truncated curves attribute"))
+        }
+        let .Some(total) = bl_checked_mul(count, width.to_u64()) else {
+            return .Err(err_invalid("curves attribute size overflow"))
+        }
+        let values: Vec<f32> = Vec.with_capacity<f32>(total)
+        if storage[ai].single {
+            if storage[ai].bytes.len() < stride {
+                return .Err(err_invalid("truncated curves attribute"))
+            }
+            let item = storage[ai].bytes[0u64..stride]
+            let single: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            let w = width.to_u64()
+            if dtype == STR_DT_BOOL {
+                if item[0u64] != 0u8 {
+                    single[0] = 1.0f32
+                } else {
+                    single[0] = 0.0f32
+                }
+            } else if dtype == STR_DT_INT8 {
+                single[0] = item[0u64].to_i8().to_f32()
+            } else if dtype == STR_DT_INT32 {
+                single[0] = std.bytes.load_i32_le(item, 0u64).to_f32()
+            } else {
+                let k: u64 = 0u64
+                while k < w {
+                    let v = bl_load_f32_le(item, k * 4u64)
+                    if !std.f32.is_finite(v) {
+                        return .Err(err_invalid("non-finite curves attribute value"))
+                    }
+                    single[k] = v
+                    k += 1u64
+                }
+            }
+            let c: u64 = 0u64
+            while c < count {
+                let k2: u64 = 0u64
+                while k2 < w {
+                    values.push(single[k2])
+                    k2 += 1u64
+                }
+                c += 1u64
+            }
+        } else {
+            let .Some(need) = bl_checked_mul(count, stride) else {
+                return .Err(err_invalid("curves attribute byte size overflow"))
+            }
+            if storage[ai].bytes.len() < need {
+                return .Err(err_invalid("truncated curves attribute"))
+            }
+            let raw = storage[ai].bytes[0u64..need]
+            if dtype == STR_DT_BOOL {
+                let bi: u64 = 0u64
+                while bi < raw.len() {
+                    if raw[bi] != 0u8 {
+                        values.push(1.0f32)
+                    } else {
+                        values.push(0.0f32)
+                    }
+                    bi += 1u64
+                }
+            } else if dtype == STR_DT_INT8 {
+                let bi: u64 = 0u64
+                while bi < raw.len() {
+                    values.push(raw[bi].to_i8().to_f32())
+                    bi += 1u64
+                }
+            } else if dtype == STR_DT_INT32 {
+                let chunks = raw.len() / 4u64
+                let ci: u64 = 0u64
+                while ci < chunks {
+                    values.push(std.bytes.load_i32_le(raw, ci * 4u64).to_f32())
+                    ci += 1u64
+                }
+            } else {
+                let chunks = raw.len() / 4u64
+                let ci: u64 = 0u64
+                while ci < chunks {
+                    let v = bl_load_f32_le(raw, ci * 4u64)
+                    if !std.f32.is_finite(v) {
+                        return .Err(err_invalid("non-finite curves attribute value"))
+                    }
+                    values.push(v)
+                    ci += 1u64
+                }
+            }
+        }
+        out.push(StrandAttribute {
+            name: aname,
+            per_strand: per_strand,
+            width: width,
+            values: values,
+        })
+    }
+    return .Ok(.Some((points, strands, out)))
+}
+
+/// Control point and strand counts with every numeric attribute of a Curves ID
+/// that is not part of its geometry.
+pub fn strands_attributes(id: Value) -> Option<(u64, u64, Vec<StrandAttribute>)> {
+    match strands_try_attributes(id) {
+        .Ok(o) => o,
+        .Err(_) => .None,
+    }
+}
+
+/// Tessellate the native Curves (`CV`) or PointCloud (`PT`) ID at `old`
+/// without a caller-imposed work limit.
+pub fn strands_tessellate(file: Blend, old: u64) -> Option<Mesh> {
+    return strands_tessellate_with_limit(file, old, std.u64.MAX)
+}
+
+/// Tessellate the native Curves (`CV`) or PointCloud (`PT`) ID at `old`,
+/// returning None before decoding position arrays or allocating mesh buffers
+/// when the emitted vertex/corner count would exceed `max_work`.
+pub fn strands_tessellate_with_limit(file: Blend, old: u64, max_work: u64) -> Option<Mesh> {
+    let .Some(id) = file.get(old) else {
+        return .None
+    }
+    if id.ty == "Curves" {
+        match str_read_curves(id, max_work, false) {
+            .Ok(o) => return o,
+            .Err(_) => return .None,
+        }
+    }
+    if id.ty == "PointCloud" {
+        return str_read_pointcloud(id, max_work)
+    }
+    return .None
+}

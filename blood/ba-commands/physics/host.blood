@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.host
+
+pub struct DirectHost {
+    pub root: Option<str>,
+    pub cycles_worker: Option<str>
+}
+
+pub fn DirectHost.new() -> DirectHost {
+    DirectHost { root: .None, cycles_worker: .None }
+}
+
+pub fn DirectHost.rooted(root: str) -> DirectHost {
+    DirectHost { root: .Some(root.clone()), cycles_worker: .None }
+}
+
+pub fn DirectHost.resolve(h: DirectHost, path: str, write: bool) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let root_opt: Option<str> = h.root.clone()
+    match root_opt {
+        .None => {
+            let abs = match ba_commands.path.absolutize(path) {
+                .Ok(p) => p,
+                .Err(message) => return .Err(ba_commands.jv.err_val_hint("Invalid path '${path}': ${message}", "Pass a readable path."))
+            }
+            .Ok(ba_commands.path.normalize(abs))
+        },
+        .Some(root) => {
+            let root_abs = match ba_commands.path.absolutize(root) {
+                .Ok(p) => p,
+                .Err(message) => return .Err(ba_commands.jv.err_val_hint("Invalid root: ${message}", "Pass a path inside the command's root directory."))
+            }
+            match ba_commands.path.confine_to_root(root_abs, path) {
+                .Ok(out) => .Ok(out),
+                .Err(_) => .Err(ba_commands.jv.err_val_hint("'${path}' is outside the root '${root_abs}'", "Pass a path inside the command's root directory."))
+            }
+        }
+    }
+}
+
+pub fn all_command_names() -> Vec<str> {
+    let names: Vec<str> = Vec.new<str>()
+    names.push("bake")
+    names.push("bake.clear")
+    names.push("bake.cycles")
+    names.push("bake.maps")
+    names.push("bake.physics")
+    names.push("bake.snow")
+    names.push("cloth.presets")
+    names.push("cloth.solve")
+    names.push("fluid.import_sequence")
+    names.push("fluid.load_sequence_frame")
+    names.push("fluid.presets")
+    names.push("fluid.solve")
+    names.push("hair.solve")
+    names.push("rigid.presets")
+    names.push("rigid.solve")
+    names.push("snow.solve")
+    names.push("softbody.presets")
+    names.push("softbody.solve")
+    names
+}
+
+pub fn session_command_names() -> Vec<str> {
+    let names: Vec<str> = Vec.new<str>()
+    names.push("bake.clear")
+    names.push("bake.cycles")
+    names.push("bake.maps")
+    names.push("bake.physics")
+    names.push("bake.snow")
+    names.push("rigid.presets")
+    names.push("rigid.solve")
+    names.push("snow.solve")
+    names
+}
+
+pub fn script_function_names() -> Vec<str> {
+    let names: Vec<str> = Vec.new<str>()
+    names.push("cloth.presets")
+    names.push("cloth.solve")
+    names.push("fluid.import_sequence")
+    names.push("fluid.load_sequence_frame")
+    names.push("fluid.presets")
+    names.push("fluid.solve")
+    names.push("hair.solve")
+    names.push("softbody.presets")
+    names.push("softbody.solve")
+    names
+}
+
+pub fn handles(cmd: str) -> bool {
+    match cmd {
+        "bake" | "bake.clear" | "bake.cycles" | "bake.maps" | "bake.physics" | "bake.snow" | "cloth.presets" | "cloth.solve" | "fluid.import_sequence" | "fluid.load_sequence_frame" | "fluid.presets" | "fluid.solve" | "hair.solve" | "rigid.presets" | "rigid.solve" | "snow.solve" | "softbody.presets" | "softbody.solve" => true,
+        _ => false
+    }
+}
+
+pub fn handles_session(cmd: str) -> bool {
+    match cmd {
+        "bake.clear" | "bake.cycles" | "bake.maps" | "bake.physics" | "bake.snow" | "rigid.presets" | "rigid.solve" | "snow.solve" => true,
+        _ => false
+    }
+}
+
+pub fn invalid(message: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(message, hint)
+}
+
+pub fn state(message: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state_hint(message, hint)
+}
+
+pub fn round_ms(ms: f64) -> f64 {
+    ba_commands.jv.round3(ms)
+}
+
+pub fn dispatch(mut ctx: ba_commands.state.CommandContext, cmd: str, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if !handles(cmd) {
+        return .Err(ba_commands.jv.err(ba_protocol.ErrorCode.UnknownCommand, "'${cmd}' is not a native bake or physics command"))
+    }
+    let physics_gpu = physics_gpu_enabled(ctx)
+    if command_needs_gpu(cmd) && physics_gpu {
+        let slot = match ba_commands.handlers.gpu.solver_slot(mut ctx.state, ctx.config, physics_gpu) {
+            .Ok(s) => s,
+            .Err(error) => return .Err(error)
+        }
+        let result = dispatch_work(mut ctx, cmd, params)
+        ba_commands.handlers.gpu.release_slot(mut ctx.state, mut slot)
+        return result
+    }
+    dispatch_work(mut ctx, cmd, params)
+}
+
+priv fn is_snow_overlay(params: std.json.Value) -> bool {
+    ba_commands.jv.has(params, "snow_index") && !ba_commands.jv.has(params, "cache_dir")
+}
+
+priv fn command_needs_gpu(cmd: str) -> bool {
+    match cmd {
+        "bake.maps" | "cloth.solve" | "fluid.solve" | "hair.solve" | "rigid.solve" | "snow.solve" | "softbody.solve" => true,
+        _ => false
+    }
+}
+
+/// True when physics may use the GPU: not disabled by config, and the engine or a lazy
+/// GPU renderer state has it enabled.
+pub fn physics_gpu_enabled(ctx: ba_commands.state.CommandContext) -> bool {
+    match ctx.config.gpu {
+        .Off => false,
+        _ => {
+            if ctx.engine.gpu_enabled() {
+                return true
+            }
+            match ctx.state.gpu_renderer_state {
+                .Some(rs) => match ba_commands.jv.bool_at(rs, "enabled") {
+                    .Some(b) => b,
+                    .None => false
+                },
+                .None => false
+            }
+        }
+    }
+}
+
+priv fn gpu_allowed(ctx: ba_commands.state.CommandContext) -> bool {
+    physics_gpu_enabled(ctx)
+}
+
+priv fn call_handler(mut ctx: ba_commands.state.CommandContext, cmd: str, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    match cmd {
+        "bake" => ba_commands.physics.cycles_bake.handle(mut ctx, params),
+        "bake.clear" => ba_commands.physics.bake.handle_clear(mut ctx, params),
+        "bake.cycles" => ba_commands.physics.cycles_bake.handle(mut ctx, params),
+        "bake.maps" => ba_commands.physics.bake_maps.handle(mut ctx, params),
+        "bake.physics" => ba_commands.physics.bake.handle_physics(mut ctx, params),
+        "bake.snow" => {
+            if is_snow_overlay(params) {
+                ba_commands.physics.snow_bake.handle_with_overlay(mut ctx, params)
+            } else {
+                ba_commands.physics.snow_bake.handle(mut ctx, params)
+            }
+        },
+        "cloth.presets" => ba_commands.physics.cloth.handle_presets(mut ctx, params),
+        "cloth.solve" => ba_commands.physics.cloth.handle_solve(mut ctx, params),
+        "fluid.import_sequence" => ba_commands.physics.fluid.handle_import_sequence(mut ctx, params),
+        "fluid.load_sequence_frame" => ba_commands.physics.fluid.handle_load_sequence_frame(mut ctx, params),
+        "fluid.presets" => ba_commands.physics.fluid.handle_presets(mut ctx, params),
+        "fluid.solve" => ba_commands.physics.fluid.handle_solve(mut ctx, params),
+        "hair.solve" => ba_commands.physics.hair.handle_solve(mut ctx, params),
+        "rigid.presets" => ba_commands.physics.rigid.handle_presets(mut ctx, params),
+        "rigid.solve" => ba_commands.physics.rigid.handle_solve(mut ctx, params),
+        "snow.solve" => ba_commands.physics.snow.handle_solve(mut ctx, params),
+        "softbody.presets" => ba_commands.physics.softbody.handle_presets(mut ctx, params),
+        "softbody.solve" => ba_commands.physics.softbody.handle_solve(mut ctx, params),
+        _ => .Err(ba_commands.jv.err_unknown_cmd(cmd))
+    }
+}
+
+priv fn dispatch_work(mut ctx: ba_commands.state.CommandContext, cmd: str, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let use_overlay = cmd == "bake.snow" && is_snow_overlay(params)
+    if use_overlay {
+        if ctx.state.blood_scene is .None {
+            return .Err(ba_commands.jv.err_state_hint("bake.snow with snow_index needs a Blood snow scene overlay in this session", "Run a Blood program that solves snow in this session, or pass cache_dir to bake cached snow frames."))
+        }
+    }
+    let engine_checkpoint = ctx.engine.checkpoint()
+    let hooks_checkpoint = ctx.state.gpu_hooks.clone()
+    let position = ctx.state.files.next_seq()
+    let blood_checkpoint: Option<ba_commands.state.BloodSceneState> = if use_overlay { ctx.state.blood_scene.clone() } else { .None }
+    let result = call_handler(mut ctx, cmd, params)
+    match result {
+        .Ok(value) => .Ok(value),
+        .Err(error) => {
+            let rollback_error: Option<str> = .None
+            if ctx.engine.restore(engine_checkpoint) is .Err(se) {
+                rollback_error = .Some(ba_commands.dom.ShimError.to_str(se))
+            }
+            ctx.state.gpu_hooks = hooks_checkpoint
+            if use_overlay {
+                ctx.state.blood_scene = blood_checkpoint
+            }
+            ctx.state.abandon_files_since(position)
+            match rollback_error {
+                .Some(text) => .Err(ba_commands.jv.with_rollback_error(move error, "restoring the document failed: ${text}")),
+                .None => .Err(error)
+            }
+        }
+    }
+}

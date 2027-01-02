@@ -1,0 +1,882 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Faithful port of crates/ba-chaos/src/scenarios/mod.rs and jobs.rs:
+// endurance/parity (F10), crash/restart (F8/F9), PSNR and partial-commit audit
+// helpers, and the background job cancel/repair scenarios (F7/F11).
+
+pub fn scen_psnr(a: str, b: str, frames: u32) -> f64 needs { std.sys.Fs } fails { ChaosError } {
+    let sum: f64 = 0.0
+    let n: u64 = 0u64
+    let i: u32 = 1u32
+    while i <= frames {
+        let name = "frame_${fmt_u64_pad(i.to_u64(), 4u64)}.png"
+        let a_data = fs_read(path_join(a, name))?
+        let b_data = fs_read(path_join(b, name))?
+        let img_a = png_decode_rgba(a_data.view_of())?
+        let img_b = png_decode_rgba(b_data.view_of())?
+        ensure_ok(img_a.w == img_b.w && img_a.h == img_b.h, "mismatched frame geometry")?
+        let pixels: u64 = img_a.w.to_u64() * img_a.h.to_u64()
+        let pi: u64 = 0u64
+        while pi < pixels {
+            let base = pi * 4u64
+            let ch: u64 = 0u64
+            while ch < 3u64 {
+                let x = img_a.pixels[base + ch]
+                let y = img_b.pixels[base + ch]
+                let diff: u8 = if x >= y { x - y } else { y - x }
+                let d = diff.to_f64()
+                sum = sum + d * d
+                n = n + 1u64
+                ch = ch + 1u64
+            }
+            pi = pi + 1u64
+        }
+        i = i + 1u32
+    }
+    10.0 * (255.0 * 255.0 * n.to_f64() / sum).log10()
+}
+
+pub fn scen_audit_partial_commit(dir: str, w: Workload) -> u64 needs { std.sys.Fs } fails { ChaosError } {
+    if !fs_exists(dir) {
+        return 0u64
+    }
+    let pngs: u64 = 0u64
+    let has_sidecar = false
+    let entries = fs_list(dir)?
+    for entry in entries {
+        let path = path_join(dir, entry.name)
+        ensure_ok(!std.text.ends_with(entry.name, ".part"), "partial output leaked uncommitted temp file ${path}")?
+        if entry.name == ".baku-farm-resume.bin" {
+            let raw = fs_read(path)?
+            let ok = raw.len() >= 44u64
+            if ok {
+                let magic: [u8; 8] = [0x42u8, 0x41u8, 0x52u8, 0x53u8, 0x30u8, 0x30u8, 0x30u8, 0x31u8]
+                let mi: u64 = 0u64
+                while mi < 8u64 {
+                    if raw[mi] != magic[mi] {
+                        ok = false
+                        break
+                    }
+                    mi = mi + 1u64
+                }
+            }
+            ensure_ok(ok, "invalid BARS0001 resume sidecar at ${path}")?
+            has_sidecar = true
+        } else {
+            let is_png = false
+            match path_ext(entry.name) {
+                .Some(ext) => {
+                    if ext == "png" {
+                        is_png = true
+                    }
+                }
+                .None => {}
+            }
+            if is_png {
+                let data = fs_read(path)?
+                let img = try {
+                    png_decode_rgba(data.view_of())?
+                } catch {
+                    e => fail cerr_ctx("corrupt partial PNG ${path}", e)
+                }
+                ensure_ok(img.w == w.width && img.h == w.height, "partial PNG ${path} wrong dimensions")?
+                pngs = pngs + 1u64
+            } else {
+                fail cerr("unexpected file in partial output: ${path}")
+            }
+        }
+    }
+    ensure_ok(pngs < w.frames.to_u64(), "partial output committed all ${pngs}/${w.frames} frames")?
+    if pngs > 0u64 {
+        ensure_ok(has_sidecar, "partial output committed ${pngs} PNGs without BARS0001 resume sidecar")?
+    }
+    pngs
+}
+
+priv fn sc_ba_spec(h: Harness, argv: Vec<str>) -> CmdSpec {
+    let spec = proc_isolated(h, h.cfg.home.ba_bin)
+    spec = spec.arg("--session").arg("chaos")
+    spec = spec.args(argv)
+    spec
+}
+
+priv fn sc_argv2(a: str, b: str, c: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(c.clone())
+    v
+}
+
+priv fn sc_argv3(a: str, b: str, c: str, d: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push(a.clone())
+    v.push(b.clone())
+    v.push(c.clone())
+    v.push(d.clone())
+    v
+}
+
+priv fn sc_render_args(h: Harness, w: Workload, out: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("render.sequence")
+    v.push("--out_dir")
+    v.push(out.clone())
+    v.push("--frame_start")
+    v.push("1")
+    v.push("--frame_end")
+    v.push("${w.frames}")
+    v.push("--width")
+    v.push("${w.width}")
+    v.push("--height")
+    v.push("${w.height}")
+    v.push("--samples")
+    v.push("${w.samples}")
+    let device = if h.cfg.home.device == "CPU" { "CPU" } else { "GPU" }
+    v.push("--device")
+    v.push(device)
+    v.push("--farm_calibration")
+    v.push(w.calibration.clone())
+    v.push("--detail")
+    v
+}
+
+priv struct sc_Render {
+    pub proc: Process
+    pub deadline_ns: u64
+}
+
+priv fn sc_render_start(h: Harness, w: Workload, out: str, flags: [str]) -> sc_Render needs { ChaosOs } fails { ChaosError } {
+    check_until(h.deadline_ns)?
+    let args = sc_render_args(h, w, out)
+    for f in flags {
+        args.push(f.clone())
+    }
+    let p = Process.spawn(sc_ba_spec(h, args))?
+    sc_Render { proc: p, deadline_ns: h.deadline_ns }
+}
+
+priv fn sc_Render.finished(mut r: sc_Render) -> bool needs { ChaosOs } fails { ChaosError } {
+    check_until(r.deadline_ns)?
+    match r.proc.try_wait()? {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn sc_Render.close(mut r: sc_Render) needs { ChaosOs } {
+    r.proc.close()
+}
+
+priv fn sc_Render.wait(mut r: sc_Render) -> std.json.Value needs { ChaosOs } fails { ChaosError } {
+    let text = r.proc.wait(r.deadline_ns)?
+    try {
+        j_parse(text)?
+    } catch {
+        e => fail cerr_ctx("invalid render receipt", e)
+    }
+}
+
+priv fn sc_audit(h: Harness, w: Workload, out: str) -> Vec<str> needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let entries = fs_list(out)?
+    let count = 0u64
+    for e in entries {
+        let is_png = false
+        match path_ext(e.name) {
+            .Some(ext) => {
+                if ext == "png" {
+                    is_png = true
+                }
+            }
+            .None => {}
+        }
+        if is_png {
+            count = count + 1u64
+        }
+    }
+    ensure_ok(count == w.frames.to_u64(), "expected ${w.frames} PNGs at publication, found ${count}")?
+    let out_hashes = Vec.new<str>()
+    let i: u32 = 1u32
+    while i <= w.frames {
+        check_until(h.deadline_ns)?
+        let data = fs_read(path_join(out, "frame_${fmt_u64_pad(i.to_u64(), 4u64)}.png"))?
+        let img = png_decode_rgba(data.view_of())?
+        ensure_ok(img.w == w.width && img.h == w.height, "frame ${i} dimensions")?
+        out_hashes.push(sha256_bytes_hex(data.view_of()))
+        i = i + 1u32
+    }
+    out_hashes
+}
+
+priv fn sc_job_id(receipt: std.json.Value) -> str fails { ChaosError } {
+    match j_str_at(receipt, "job_id") {
+        .Some(s) => s.clone()
+        .None => fail cerr("missing job id")
+    }
+}
+
+priv fn sc_submit(h: Harness, w: Workload, out: str) -> Process needs { ChaosOs } fails { ChaosError } {
+    let args = sc_render_args(h, w, out)
+    args.push("--background")
+    args.push("true")
+    Process.spawn(sc_ba_spec(h, args))?
+}
+
+priv fn sc_wait_state(h: Harness, id: str, state: str) -> std.json.Value needs { ChaosOs } fails { ChaosError } {
+    loop {
+        let argv = sc_argv3("job.wait", "--job_id", id, "--timeout_ms")
+        argv.push("3000")
+        let text = proc_capture(sc_ba_spec(h, argv), h.deadline_ns)?
+        let done = j_parse(text)?
+        let timed_out = j_bool_at(done, "timed_out") ?? false
+        if timed_out {
+            continue
+        }
+        let got = j_str_at(done, "state") ?? ""
+        if got != state {
+            fail cerr("job ${id} expected ${state}, got ${got}: ${j_encode(done.clone())}")
+        }
+        return done
+    }
+}
+
+priv fn sc_cancel_submitted_best_effort(h: Harness, ids: [str]) needs { ChaosOs } {
+    let budget = now_mono_ns() + 10000000000u64
+    for id in ids {
+        let argv = sc_argv2("job.cancel", "--job_id", id)
+        let _ = try {
+            proc_capture(sc_ba_spec(h, argv), budget)?
+            true
+        } catch {
+            ChaosError { .. } => false
+        }
+    }
+    for id in ids {
+        let cont = true
+        while cont && now_mono_ns() < budget {
+            let argv = sc_argv3("job.wait", "--job_id", id, "--timeout_ms")
+            argv.push("2000")
+            let val = try {
+                let text = proc_capture(sc_ba_spec(h, argv), budget)?
+                j_parse(text)?
+            } catch {
+                ChaosError { .. } => {
+                    cont = false
+                    j_null()
+                }
+            }
+            if cont {
+                let timed_out = j_bool_at(val, "timed_out") ?? false
+                if !timed_out {
+                    cont = false
+                }
+            }
+        }
+    }
+}
+
+priv fn sc_check_background_job_alive(h: Harness, id: str) needs { ChaosOs } fails { ChaosError } {
+    let text = proc_capture(sc_ba_spec(h, sc_argv2("job.status", "--job_id", id)), h.deadline_ns)?
+    let status = try {
+        j_parse(text)?
+    } catch {
+        _ => fail cerr("invalid job.status reply")
+    }
+    let state = j_str_at(status, "state") ?? ""
+    if state == "succeeded" || state == "failed" || state == "cancelled" {
+        let inelig: Option<std.json.Value> = .None
+        match j_ptr(status, "/result/farm_ineligibility") {
+            .Some(v) => { inelig = .Some(v) }
+            .None => {
+                match j_get(status, "farm_ineligibility") {
+                    .Some(v) => { inelig = .Some(v) }
+                    .None => {}
+                }
+            }
+        }
+        let err: Option<std.json.Value> = .None
+        match j_get(status, "error") {
+            .Some(v) => {
+                if !(v is .Null) {
+                    err = .Some(v)
+                }
+            }
+            .None => {}
+        }
+        let inelig_s = match inelig {
+            .Some(v) => "Some(${j_encode(v)})"
+            .None => "None"
+        }
+        let err_s = match err {
+            .Some(v) => "Some(${j_encode(v)})"
+            .None => "None"
+        }
+        fail cerr("job ${id} exited with state=${state} before appearing on farm watch (farm_ineligibility=${inelig_s}, error=${err_s})")
+    }
+}
+
+priv fn sc_find_pid(pid: u32, pids: [u32]) -> bool {
+    for p in pids {
+        if p == pid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sc_old_survived(old: [u32], current: [u32]) -> bool {
+    for pid in old {
+        if sc_find_pid(pid, current) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sc_job_id_matches(v: std.json.Value, id: str) -> bool {
+    match j_str_at(v, "job_id") {
+        .Some(jid) => jid == id
+        .None => false
+    }
+}
+
+priv fn sc_receipt_frames_ok(done: std.json.Value, frames: u32) -> bool {
+    match j_get(done, "result") {
+        .Some(r) => {
+            match j_u64_at(r, "frame_count") {
+                .Some(n) => n == frames.to_u64()
+                .None => false
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn sc_vec_str_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn sc_fmt_opt_u64(v: Option<u64>) -> str {
+    match v {
+        .Some(n) => "Some(${n})"
+        .None => "None"
+    }
+}
+
+priv fn sc_inelig_text(receipt: std.json.Value) -> str {
+    match j_get(receipt, "farm_ineligibility") {
+        .Some(v) => "Some(${j_encode(v)})"
+        .None => "None"
+    }
+}
+
+pub fn scen_endurance(mut h: Harness, w: Workload, flags: [str]) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let full = w.clone()
+    match h.cfg.run.profile {
+        .Nightmare => {
+            full.width = std.num.max(full.width, 1920u32)
+            full.height = std.num.max(full.height, 1080u32)
+            full.samples = std.num.max(full.samples, 256u32)
+        }
+        _ => {}
+    }
+    let out = path_join(h.root, "endurance-${full.name}")
+    let sub = watch_subscribe_poll(h.rt, 5000u64)?
+    defer { WatchSub.close(mut sub) }
+    watch_next(mut sub.r, mut sub.w)?
+    let _initial = Watch.snapshot(sub.w)
+    let render = sc_render_start(h, full, out, flags)?
+    defer { render.close() }
+    let live = false
+    let has_exit = false
+    let exited_ms = 0u64
+    let audit_opt: Option<Vec<str>> = .None
+    loop {
+        check_until(h.deadline_ns)?
+        let update = sub.next_snapshot()?
+        if update is .Some(snapshot) {
+            if snapshot.jobs.len() > 0u64 {
+                let job = snapshot.jobs[0u64].clone()
+                if job.session == "chaos" && job.total == full.frames {
+                    if job.stage == "render" || job.stage == "publishing" {
+                        live = true
+                    }
+                    if live && job.stage == "complete" {
+                        ensure_ok(job.verified == job.total && job.in_flight == 0u32, "invalid completion counters")?
+                        audit_opt = .Some(sc_audit(h, full, out)?)
+                        break
+                    }
+                }
+            }
+        }
+        if render.finished()? {
+            if !has_exit {
+                exited_ms = now_mono_ms()
+                has_exit = true
+            }
+            if (now_mono_ms() - exited_ms) > 3000u64 {
+                break
+            }
+        }
+    }
+    let receipt = render.wait()?
+    let hashes = match audit_opt {
+        .Some(hs) => hs
+        .None => fail cerr("missing live BKU1 completion (${sc_inelig_text(receipt)})")
+    }
+    let parity = j_arr()
+    let parity_count = 0u64
+    if h.cfg.run.strict_parity_db > 0.0 && h.workers.len() > 0u64 {
+        let pair = full.clone()
+        pair.frames = std.num.min(pair.frames, 4u32)
+        let reference = path_join(h.root, "ref-${full.name}")
+        let home_flags = Vec.new<str>()
+        home_flags.push("--worker")
+        home_flags.push("home")
+        let ref_proc = sc_render_start(h, pair, reference, home_flags.view_of())?
+        defer { ref_proc.close() }
+        let _ = ref_proc.wait()?
+        let _ = sc_audit(h, pair, reference)?
+        let li = 0u64
+        while li < h.workers.len() {
+            let lane_name = h.workers[li].worker.name.clone()
+            let lane_id = h.workers[li].id.clone()
+            let cmp_dir = path_join(h.root, "compare-${full.name}-${lane_name}")
+            let lane_flags = Vec.new<str>()
+            lane_flags.push("--worker")
+            lane_flags.push(lane_id)
+            let cmp_proc = sc_render_start(h, pair, cmp_dir, lane_flags.view_of())?
+            defer { cmp_proc.close() }
+            let _ = cmp_proc.wait()?
+            let _ = sc_audit(h, pair, cmp_dir)?
+            let db = scen_psnr(reference, cmp_dir, pair.frames)?
+            ensure_ok(db >= h.cfg.run.strict_parity_db, "${lane_name} parity ${fmt_f64(db, 2u8)} dB")?
+            let item = j_obj()
+            j_set(mut item, "worker", j_str(lane_name))
+            j_set(mut item, "db", j_f64(std.f64.min(db, 200.0)))
+            j_push(mut parity, item)
+            parity_count = parity_count + 1u64
+            li = li + 1u64
+        }
+        ensure_ok(parity_count > 0u64, "parity needs a comparison worker")?
+    }
+    let res = j_obj()
+    j_set(mut res, "published", j_u64(hashes.len()))
+    j_set(mut res, "width", j_u64(full.width.to_u64()))
+    j_set(mut res, "height", j_u64(full.height.to_u64()))
+    j_set(mut res, "samples", j_u64(full.samples.to_u64()))
+    j_set(mut res, "sha256", j_str_vec(hashes.view_of()))
+    j_set(mut res, "parity", parity)
+    res
+}
+
+pub fn scen_crash(mut h: Harness, w: Workload, flags: [str]) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let first = path_join(h.root, "interrupted")
+    let long = w.clone()
+    long.frames = std.num.max(long.frames, 64u32)
+    let sub = watch_subscribe_poll(h.rt, 5000u64)?
+    defer { WatchSub.close(mut sub) }
+    watch_next(mut sub.r, mut sub.w)?
+    let _initial = Watch.snapshot(sub.w)
+    let render = sc_render_start(h, long, first, flags)?
+    defer { render.close() }
+    loop {
+        check_until(h.deadline_ns)?
+        let state_opt = sub.next_snapshot()?
+        if state_opt is .Some(state) {
+            let lease = false
+            if state.jobs.len() > 0u64 {
+                let j = state.jobs[0u64].clone()
+                if j.total == long.frames && j.stage == "render" && j.in_flight > 0u32 && j.verified > 0u32 {
+                    lease = true
+                }
+            }
+            if lease {
+                let cloud_ok = flags.len() == 0u64
+                if !cloud_ok {
+                    for n in state.nodes {
+                        if n.role == "cloud" && n.leased_frames.len() > 0u64 {
+                            cloud_ok = true
+                            break
+                        }
+                    }
+                }
+                if cloud_ok {
+                    break
+                }
+            }
+        }
+        if render.finished()? {
+            let wait_res: Result<std.json.Value, ChaosError> = try render.wait()
+            match wait_res {
+                .Ok(receipt) => fail cerr("no live lease for Home crash (render exited early; farm_ineligibility=${sc_inelig_text(receipt)})")
+                .Err(err) => fail cerr("no live lease for Home crash: ${err.message}")
+            }
+        }
+    }
+    proc_stop_broker(h.rt, "KILL")?
+    let render_res: Result<std.json.Value, ChaosError> = try render.wait()
+    let start_ns = now_mono_ns()
+    let snapshot = h.resume_home_broker()?
+    h.ready()?
+    let render_failed = match render_res {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+    ensure_ok(render_failed, "interrupted render reported success")?
+    let _partial = scen_audit_partial_commit(first, long)?
+    ensure_ok(snapshot.active_pods == 0u32, "cloud capacity remained after restart")?
+    for v in mut h.viewers {
+        ensure_ok(v.is_alive(), "native viewer exited")?
+    }
+    let rejoined = (now_mono_ns() - start_ns).to_f64() / 1000000000.0
+    let need_routes = false
+    for v in h.cfg.watchers {
+        if v.kind == "p2p" || v.kind == "baku_ui" {
+            need_routes = true
+            break
+        }
+    }
+    if need_routes {
+        watch_verify_routes(mut h)?
+    }
+    let retry = path_join(h.root, "recovered")
+    let no_flags = Vec.new<str>()
+    let retry_proc = sc_render_start(h, w, retry, no_flags.view_of())?
+    defer { retry_proc.close() }
+    let _ = retry_proc.wait()?
+    let _ = sc_audit(h, w, retry)?
+    let out = j_obj()
+    j_set(mut out, "rejoined_s", j_f64(rejoined))
+    j_set(mut out, "recovered", j_u64(w.frames.to_u64()))
+    j_set(mut out, "viewers_alive", j_u64(h.viewers.len()))
+    out
+}
+
+pub fn scen_jobs_cancel(mut h: Harness, w: Workload, flags: [str]) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    if flags.len() != 0u64 {
+        return sc_cancel_cloud(h, w, flags)?
+    }
+    let submitted = Vec.new<str>()
+    let result = try {
+        sc_cancel_inner(h, w, mut submitted)?
+    } catch {
+        e => {
+            if submitted.len() > 0u64 {
+                sc_cancel_submitted_best_effort(h, submitted.view_of())
+            }
+            fail e
+        }
+    }
+    result
+}
+
+priv fn sc_cancel_inner(h: Harness, w: Workload, mut submitted: Vec<str>) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let a = path_join(h.root, "cancelled")
+    let b = path_join(h.root, "queued")
+    let c = path_join(h.root, "replacement")
+    let long = w.clone()
+    long.frames = std.num.max(long.frames, 64u32)
+    let sub = watch_subscribe_poll(h.rt, 5000u64)?
+    defer { WatchSub.close(mut sub) }
+    watch_next(mut sub.r, mut sub.w)?
+    let _initial = Watch.snapshot(sub.w)
+    let first_proc = sc_submit(h, long, a)?
+    defer { first_proc.close() }
+    let first_text = first_proc.wait(h.deadline_ns)?
+    let first_val = j_parse(first_text)?
+    let id = sc_job_id(first_val)?
+    submitted.push(id.clone())
+    let last_status_check = now_mono_ms()
+    loop {
+        check_until(h.deadline_ns)?
+        let update = sub.next_snapshot()?
+        let is_heartbeat = update is .None
+        if update is .Some(sample) {
+            if sample.jobs.len() > 0u64 {
+                let j = sample.jobs[0u64].clone()
+                if j.total == long.frames && j.stage == "render" && j.verified > 0u32 && j.in_flight > 0u32 {
+                    break
+                }
+                if j.total == long.frames && j.stage == "complete" {
+                    fail cerr("could not cancel before completion")
+                }
+            }
+        }
+        if is_heartbeat || (now_mono_ms() - last_status_check) >= 500u64 {
+            sc_check_background_job_alive(h, id)?
+            last_status_check = now_mono_ms()
+        }
+    }
+    let old = proc_renderer_pids(h.rt, h.private_dir)?
+    let second_proc = sc_submit(h, w, b)?
+    defer { second_proc.close() }
+    let second_text = second_proc.wait(h.deadline_ns)?
+    let queued = j_parse(second_text)?
+    let second_state = j_str_at(queued, "state") ?? ""
+    let second_is_queued = second_state == "queued"
+    let second = sc_job_id(queued)?
+    submitted.push(second.clone())
+    ensure_ok(second_is_queued, "second submission did not overlap")?
+    let cancel_argv1 = sc_argv2("job.cancel", "--job_id", id)
+    let cancel_argv2 = sc_argv2("job.cancel", "--job_id", id)
+    let start_ns = now_mono_ns()
+    let cancel1 = Process.spawn(sc_ba_spec(h, cancel_argv1))?
+    defer { cancel1.close() }
+    let cancel2 = Process.spawn(sc_ba_spec(h, cancel_argv2))?
+    defer { cancel2.close() }
+    let third_proc = sc_submit(h, w, c)?
+    defer { third_proc.close() }
+    let delay_ns = now_mono_ns() - start_ns
+    let third_res: Result<str, ChaosError> = try {
+        let text = third_proc.wait(h.deadline_ns)?
+        let v = j_parse(text)?
+        sc_job_id(v)?
+    }
+    if third_res is .Ok(tid) {
+        submitted.push(tid.clone())
+    }
+    ensure_ok(delay_ns < 100000000u64, "cancel to resubmit took ${fmt_f64(delay_ns.to_f64() / 1000000.0, 3u8)}ms")?
+    let accepted = false
+    let ctext1 = cancel1.wait(h.deadline_ns)?
+    let cval1 = j_parse(ctext1)?
+    ensure_ok(sc_job_id_matches(cval1, id), "unexpected cancellation target")?
+    let c1_accepted = j_bool_at(cval1, "cancelled") ?? false
+    if c1_accepted {
+        accepted = true
+    }
+    let ctext2 = cancel2.wait(h.deadline_ns)?
+    let cval2 = j_parse(ctext2)?
+    ensure_ok(sc_job_id_matches(cval2, id), "unexpected cancellation target")?
+    let c2_accepted = j_bool_at(cval2, "cancelled") ?? false
+    if c2_accepted {
+        accepted = true
+    }
+    ensure_ok(accepted, "no cancellation acknowledged")?
+    let third = match move third_res {
+        .Ok(tid) => tid
+        .Err(e) => fail e
+    }
+    ensure_ok(id != second && second != third && third != id, "job id collision")?
+    let _ = sc_wait_state(h, id, "cancelled")?
+    let done2 = sc_wait_state(h, second, "succeeded")?
+    ensure_ok(sc_receipt_frames_ok(done2, w.frames), "incomplete job receipt")?
+    let _ = sc_audit(h, w, b)?
+    let done3 = sc_wait_state(h, third, "succeeded")?
+    ensure_ok(sc_receipt_frames_ok(done3, w.frames), "incomplete job receipt")?
+    let _ = sc_audit(h, w, c)?
+    let partial_committed = scen_audit_partial_commit(a, long)?
+    let current = proc_renderer_pids(h.rt, h.private_dir)?
+    ensure_ok(!sc_old_survived(old.view_of(), current.view_of()), "old renderer survived cancel")?
+    let out = j_obj()
+    j_set(mut out, "resubmit_ms", j_f64(delay_ns.to_f64() / 1000000.0))
+    let jobs = j_arr()
+    j_push(mut jobs, j_str(id))
+    j_push(mut jobs, j_str(second))
+    j_push(mut jobs, j_str(third))
+    j_set(mut out, "jobs", jobs)
+    j_set(mut out, "frames", j_u64(w.frames.to_u64() * 2u64))
+    j_set(mut out, "partial_committed", j_u64(partial_committed))
+    j_set(mut out, "pre_cancel_renderers", j_u64(old.len()))
+    out
+}
+
+priv fn sc_cancel_cloud(h: Harness, w: Workload, flags: [str]) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let a = path_join(h.root, "cancelled")
+    let c = path_join(h.root, "replacement")
+    let long = w.clone()
+    long.frames = std.num.max(long.frames, 64u32)
+    let sub = watch_subscribe_poll(h.rt, 5000u64)?
+    defer { WatchSub.close(mut sub) }
+    watch_next(mut sub.r, mut sub.w)?
+    let _initial = Watch.snapshot(sub.w)
+    let render = sc_render_start(h, long, a, flags)?
+    defer { render.close() }
+    loop {
+        check_until(h.deadline_ns)?
+        let sample_opt = sub.next_snapshot()?
+        if sample_opt is .Some(sample) {
+            if sample.jobs.len() > 0u64 {
+                let j = sample.jobs[0u64].clone()
+                if j.total == long.frames && j.stage == "render" && j.verified > 0u32 && j.in_flight > 0u32 {
+                    break
+                }
+                if j.total == long.frames && j.stage == "complete" {
+                    fail cerr("could not cancel before completion")
+                }
+            }
+        }
+        if render.finished()? {
+            let wr: Result<std.json.Value, ChaosError> = try render.wait()
+            match wr {
+                .Ok(receipt) => fail cerr("cloud render exited before cancel (farm_ineligibility=${sc_inelig_text(receipt)})")
+                .Err(err) => fail cerr("cloud render failed before cancel: ${err.message}")
+            }
+        }
+    }
+    let old = proc_renderer_pids(h.rt, h.private_dir)?
+    let cancel_start_ns = now_mono_ns()
+    render.close()
+    let drain_until = now_mono_ms() + 60000u64
+    loop {
+        check_until(h.deadline_ns)?
+        let sample_opt = sub.next_snapshot()?
+        if sample_opt is .Some(sample) {
+            let active = false
+            let completed = false
+            if sample.jobs.len() > 0u64 {
+                let j = sample.jobs[0u64].clone()
+                if j.total == long.frames {
+                    if j.stage == "render" || j.stage == "publishing" {
+                        active = true
+                    }
+                    if j.stage == "complete" {
+                        completed = true
+                    }
+                }
+            }
+            if !active {
+                ensure_ok(!completed, "cancelled cloud job completed instead of stopping")?
+                break
+            }
+        }
+        ensure_ok(now_mono_ms() < drain_until, "cancelled cloud job did not stop within 60s")?
+    }
+    let cancel_s = (now_mono_ns() - cancel_start_ns).to_f64() / 1000000000.0
+    let resubmit_start_ns = now_mono_ns()
+    let replacement = sc_render_start(h, w, c, flags)?
+    defer { replacement.close() }
+    let delay_ns = now_mono_ns() - resubmit_start_ns
+    let done = replacement.wait()?
+    let field: Option<std.json.Value> = .None
+    match j_get(done, "frame_count") {
+        .Some(v) => { field = .Some(v) }
+        .None => {
+            match j_get(done, "frames_rendered") {
+                .Some(v) => { field = .Some(v) }
+                .None => {
+                    match j_get(done, "detail") {
+                        .Some(detail) => {
+                            match j_get(detail, "frames_rendered") {
+                                .Some(v) => { field = .Some(v) }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+    let rendered: Option<u64> = match field {
+        .Some(v) => v.as_u64()
+        .None => .None
+    }
+    let rendered_msg = sc_fmt_opt_u64(rendered)
+    let rendered_ok = match rendered {
+        .Some(n) => n == w.frames.to_u64()
+        .None => false
+    }
+    ensure_ok(rendered_ok, "incomplete replacement job receipt (expected ${w.frames}, got ${rendered_msg})")?
+    let _ = sc_audit(h, w, c)?
+    let partial_committed = scen_audit_partial_commit(a, long)?
+    let current = proc_renderer_pids(h.rt, h.private_dir)?
+    ensure_ok(!sc_old_survived(old.view_of(), current.view_of()), "old renderer survived cancel")?
+    let out = j_obj()
+    j_set(mut out, "mode", j_str("cloud_foreground"))
+    j_set(mut out, "partial_committed", j_u64(partial_committed))
+    j_set(mut out, "cancel_s", j_f64(cancel_s))
+    j_set(mut out, "resubmit_ms", j_f64(delay_ns.to_f64() / 1000000.0))
+    j_set(mut out, "frames", j_u64(w.frames.to_u64()))
+    j_set(mut out, "pre_cancel_renderers", j_u64(old.len()))
+    out
+}
+
+pub fn scen_jobs_repair(mut h: Harness, w: Workload, _flags: [str]) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let src = path_join(h.root, "prime")
+    let dst = path_join(h.root, "corrupt")
+    let no_flags = Vec.new<str>()
+    let prime_proc = sc_render_start(h, w, src, no_flags.view_of())?
+    defer { prime_proc.close() }
+    let receipt = prime_proc.wait()?
+    let fr = j_get(receipt, "frame_reuse")
+    let fr_enabled = match fr {
+        .Some(v) => match j_bool_at(v, "enabled") {
+            .Some(b) => b
+            .None => false
+        }
+        .None => false
+    }
+    if !fr_enabled {
+        let fr_text = match fr {
+            .Some(v) => j_encode(v)
+            .None => "null"
+        }
+        fail cerr("verified store unavailable: ${fr_text}")
+    }
+    let hashes = sc_audit(h, w, src)?
+    let wrong_idx: Option<u64> = .None
+    if hashes.len() > 0u64 {
+        let hi = 0u64
+        while hi < hashes.len() {
+            if hashes[hi] != hashes[0u64] {
+                wrong_idx = .Some(hi)
+                break
+            }
+            hi = hi + 1u64
+        }
+    }
+    let idx = match wrong_idx {
+        .Some(i) => i
+        .None => fail cerr("need two different frames")
+    }
+    let wrong = idx + 1u64
+    fs_mkdir_all(dst)?
+    fs_copy(path_join(src, "frame_${fmt_u64_pad(wrong, 4u64)}.png"), path_join(dst, "frame_0001.png"))?
+    let empty = Vec.new<u8>()
+    fs_write(path_join(dst, "frame_0002.png"), empty.view_of())?
+    let garbage = std.bytes.of_str("garbage")
+    fs_write(path_join(dst, "frame_0003.png"), garbage.view_of())?
+    let data = fs_read(path_join(src, "frame_0004.png"))?
+    let half = data.view_of()[0u64..data.len() / 2u64]
+    let names: [str; 2] = ["frame_0004.png", "frame_0004.png.tmp"]
+    for name in names {
+        fs_write(path_join(dst, name), half)?
+    }
+    let repair_proc = sc_render_start(h, w, dst, no_flags.view_of())?
+    defer { repair_proc.close() }
+    let _ = repair_proc.wait()?
+    let report_bytes = fs_read(path_join(dst, "frame-report.json"))?
+    let report = j_parse_bytes(report_bytes.view_of())?
+    let hit_ok = match j_u64_at(report, "hit_verified") {
+        .Some(n) => n == w.frames.to_u64()
+        .None => false
+    }
+    let remat_ok = match j_u64_at(report, "rematerialized") {
+        .Some(n) => n == w.frames.to_u64()
+        .None => false
+    }
+    let rendered_ok = match j_u64_at(report, "rendered") {
+        .Some(n) => n == 0u64
+        .None => false
+    }
+    let rejected_ok = match j_u64_at(report, "rejected") {
+        .Some(n) => n == 0u64
+        .None => false
+    }
+    ensure_ok(hit_ok && remat_ok && rendered_ok && rejected_ok, "failed rematerialization: ${j_encode(report)}")?
+    let after = sc_audit(h, w, dst)?
+    ensure_ok(sc_vec_str_eq(hashes.view_of(), after.view_of()), "cache restore changed frame bytes")?
+    report
+}

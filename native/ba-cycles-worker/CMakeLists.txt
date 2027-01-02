@@ -108,26 +108,8 @@ if(BA_CYCLES_SLIM)
   endif()
 endif()
 
-# Build the same pinned BLAKE3 implementation as Rust, offline after cargo fetch.
-set(home "$ENV{CARGO_HOME}")
-if(NOT home)
-  if(WIN32)
-    set(home "$ENV{USERPROFILE}/.cargo")
-  else()
-    set(home "$ENV{HOME}/.cargo")
-  endif()
-endif()
-file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../../Cargo.lock" lock REGEX "^name = |^version = ")
-list(FIND lock "name = \"blake3\"" index)
-math(EXPR index "${index}+1")
-list(GET lock ${index} version)
-string(REGEX REPLACE "version = \"(.*)\"" "\\1" version "${version}")
-file(GLOB candidates "${home}/registry/src/*/blake3-${version}/c")
-if(NOT candidates)
-  message(FATAL_ERROR "Run cargo fetch --locked to populate blake3-${version}")
-endif()
-list(GET candidates 0 b3)
-add_subdirectory("${b3}" blake3 EXCLUDE_FROM_ALL)
+# Build the vendored BLAKE3 C implementation (same version as the Rust crate).
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/vendor/blake3" blake3 EXCLUDE_FROM_ALL)
 
 add_executable(ba-cycles-worker main.cpp control.cpp live.cpp scene.cpp
   motion.cpp curves.cpp volume.cpp bake.cpp external.cpp shader.cpp output.cpp aovs.cpp

@@ -1,0 +1,428 @@
+// Armature (skin) deformation backend matching Blender's armature modifier.
+// Ports crates/ba-eval-gpu/src/armature.rs and the armature.wgsl word layout.
+namespace ba_eval_gpu
+
+priv const arm_HEADER_LEN: u64 = 6u64
+priv const arm_LINEAR_STRIDE: u64 = 12u64
+priv const arm_DQ_STRIDE: u64 = 8u64
+priv const arm_RIGID_TOL: f32 = 1e-4f32
+
+priv fn arm_normalize3(v: Vec3) -> Vec3 {
+    let len = std.f32.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    if len != 0.0f32 {
+        let s = 1.0f32 / len
+        Vec3.new(v.x * s, v.y * s, v.z * s)
+    } else {
+        v
+    }
+}
+
+// Blender's mat3_normalized_to_quat_fast / mat4_to_quat, including the
+// canonical quaternion sign selection used by dual-quaternion blending.
+priv fn arm_mat4_to_quat(m: Mat4) -> [f32; 4] {
+    let bx = arm_normalize3(Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z))
+    let by = arm_normalize3(Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z))
+    let bz = arm_normalize3(Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z))
+
+    let b0x = bx.x
+    let b0y = bx.y
+    let b0z = bx.z
+    let b1x = by.x
+    let b1y = by.y
+    let b1z = by.z
+    let b2x = bz.x
+    let b2y = bz.y
+    let b2z = bz.z
+
+    let det = b0x * (b1y * b2z - b1z * b2y)
+        - b0y * (b1x * b2z - b1z * b2x)
+        + b0z * (b1x * b2y - b1y * b2x)
+    if !std.f32.is_finite(det) {
+        b0x = 1.0f32
+        b0y = 0.0f32
+        b0z = 0.0f32
+        b1x = 0.0f32
+        b1y = 1.0f32
+        b1z = 0.0f32
+        b2x = 0.0f32
+        b2y = 0.0f32
+        b2z = 1.0f32
+    } else if det < 0.0f32 {
+        b0x = -b0x
+        b0y = -b0y
+        b0z = -b0z
+        b1x = -b1x
+        b1y = -b1y
+        b1z = -b1z
+        b2x = -b2x
+        b2y = -b2y
+        b2z = -b2z
+    }
+
+    let q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    if b2z < 0.0f32 {
+        if b0x > b1y {
+            let trace = 1.0f32 + b0x - b1y - b2z
+            let s = 2.0f32 * std.f32.sqrt(trace)
+            if b1z < b2y {
+                s = -s
+            }
+            q[1u64] = 0.25f32 * s
+            s = 1.0f32 / s
+            q[0u64] = (b1z - b2y) * s
+            q[2u64] = (b0y + b1x) * s
+            q[3u64] = (b2x + b0z) * s
+            if trace == 1.0f32 && q[0u64] == 0.0f32 && q[2u64] == 0.0f32 && q[3u64] == 0.0f32 {
+                q[1u64] = 1.0f32
+            }
+        } else {
+            let trace = 1.0f32 - b0x + b1y - b2z
+            let s = 2.0f32 * std.f32.sqrt(trace)
+            if b2x < b0z {
+                s = -s
+            }
+            q[2u64] = 0.25f32 * s
+            s = 1.0f32 / s
+            q[0u64] = (b2x - b0z) * s
+            q[1u64] = (b0y + b1x) * s
+            q[3u64] = (b1z + b2y) * s
+            if trace == 1.0f32 && q[0u64] == 0.0f32 && q[1u64] == 0.0f32 && q[3u64] == 0.0f32 {
+                q[2u64] = 1.0f32
+            }
+        }
+    } else if b0x < -b1y {
+        let trace = 1.0f32 - b0x - b1y + b2z
+        let s = 2.0f32 * std.f32.sqrt(trace)
+        if b0y < b1x {
+            s = -s
+        }
+        q[3u64] = 0.25f32 * s
+        s = 1.0f32 / s
+        q[0u64] = (b0y - b1x) * s
+        q[1u64] = (b2x + b0z) * s
+        q[2u64] = (b1z + b2y) * s
+        if trace == 1.0f32 && q[0u64] == 0.0f32 && q[1u64] == 0.0f32 && q[2u64] == 0.0f32 {
+            q[3u64] = 1.0f32
+        }
+    } else {
+        let trace = 1.0f32 + b0x + b1y + b2z
+        let s = 2.0f32 * std.f32.sqrt(trace)
+        q[0u64] = 0.25f32 * s
+        s = 1.0f32 / s
+        q[1u64] = (b1z - b2y) * s
+        q[2u64] = (b2x - b0z) * s
+        q[3u64] = (b0y - b1x) * s
+        if trace == 1.0f32 && q[1u64] == 0.0f32 && q[2u64] == 0.0f32 && q[3u64] == 0.0f32 {
+            q[0u64] = 1.0f32
+        }
+    }
+
+    let q_len_sq = q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
+    let threshold = 0.0002f32 * 3.0f32
+    if std.f32.abs(q_len_sq - 1.0f32) >= threshold {
+        let len = std.f32.sqrt(q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64])
+        if len != 0.0f32 {
+            let s = 1.0f32 / len
+            q[0u64] = q[0u64] * s
+            q[1u64] = q[1u64] * s
+            q[2u64] = q[2u64] * s
+            q[3u64] = q[3u64] * s
+        } else {
+            q[0u64] = 0.0f32
+            q[1u64] = 1.0f32
+            q[2u64] = 0.0f32
+            q[3u64] = 0.0f32
+        }
+    }
+    q
+}
+
+priv fn arm_validate_affine(m: Mat4, frame: u64, bone: u64) fails { Error } {
+    if !m.is_finite() {
+        fail err("armature: non-finite transform at frame ${frame} bone ${bone}")
+    }
+    if !(std.f32.abs(m.x_axis.w) <= 1e-6f32
+        && std.f32.abs(m.y_axis.w) <= 1e-6f32
+        && std.f32.abs(m.z_axis.w) <= 1e-6f32
+        && std.f32.abs(m.w_axis.w - 1.0f32) <= 1e-6f32) {
+        fail err("armature: non-affine transform at frame ${frame} bone ${bone}")
+    }
+}
+
+priv fn arm_validate_rigid(m: Mat4, frame: u64, bone: u64) fails { Error } {
+    arm_validate_affine(m, frame, bone)?
+    let c0 = Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+    let c1 = Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+    let c2 = Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+    let cols: [Vec3; 3] = [c0, c1, c2]
+    let i = 0u64
+    while i < 3u64 {
+        let col = cols[i]
+        if !(std.f32.abs(col.length_squared() - 1.0f32) <= arm_RIGID_TOL) {
+            fail err("armature: preserve_volume requires rigid bone transforms (scale at frame ${frame} bone ${bone}, axis ${i})")
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < 3u64 {
+        let j = 0u64
+        while j < i {
+            if !(std.f32.abs(cols[i].dot(cols[j])) <= arm_RIGID_TOL) {
+                fail err("armature: preserve_volume requires rigid bone transforms (shear at frame ${frame} bone ${bone})")
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let det = c0.dot(c1.cross(c2))
+    if !(det > 0.0f32 && std.f32.abs(det - 1.0f32) <= 2.0f32 * arm_RIGID_TOL) {
+        fail err("armature: preserve_volume requires rigid bone transforms (negative/improper rotation at frame ${frame} bone ${bone})")
+    }
+}
+
+priv fn arm_rigid_to_dq(m: Mat4) -> [f32; 8] {
+    let q = arm_mat4_to_quat(m)
+    let t0 = m.w_axis.x
+    let t1 = m.w_axis.y
+    let t2 = m.w_axis.z
+    let d0 = -0.5f32 * (t0 * q[1u64] + t1 * q[2u64] + t2 * q[3u64])
+    let d1 = 0.5f32 * (t0 * q[0u64] + t1 * q[3u64] - t2 * q[2u64])
+    let d2 = 0.5f32 * (-t0 * q[3u64] + t1 * q[0u64] + t2 * q[1u64])
+    let d3 = 0.5f32 * (t0 * q[2u64] - t1 * q[1u64] + t2 * q[0u64])
+    [q[0u64], q[1u64], q[2u64], q[3u64], d0, d1, d2, d3]
+}
+
+priv fn arm_pack_matrix(mut data: Vec<u32>, m: Mat4, frame: u64, bone: u64, preserve_volume: bool) fails { Error } {
+    if preserve_volume {
+        arm_validate_rigid(m, frame, bone)?
+        let dq = arm_rigid_to_dq(m)
+        let k = 0u64
+        while k < 8u64 {
+            data.push(std.f32.to_bits(dq[k]))
+            k = k + 1u64
+        }
+    } else {
+        arm_validate_affine(m, frame, bone)?
+        let x = m.x_axis
+        let y = m.y_axis
+        let z = m.z_axis
+        let t = m.w_axis
+        let rows: [f32; 12] = [x.x, y.x, z.x, t.x, x.y, y.y, z.y, t.y, x.z, y.z, z.z, t.z]
+        let k = 0u64
+        while k < 12u64 {
+            data.push(std.f32.to_bits(rows[k]))
+            k = k + 1u64
+        }
+    }
+}
+
+priv fn arm_pack_space(mut data: Vec<u32>, to_mesh: Mat4, frame: u64) fails { Error } {
+    let inv = Mat4.inverse(to_mesh)
+    arm_validate_affine(inv, frame, 0u64)?
+    let inv_cols = Mat4.to_cols_array(inv)
+    let i = 0u64
+    while i < 16u64 {
+        data.push(std.f32.to_bits(inv_cols[i]))
+        i = i + 1u64
+    }
+    arm_validate_affine(to_mesh, frame, 0u64)?
+    let cols = Mat4.to_cols_array(to_mesh)
+    let j = 0u64
+    while j < 16u64 {
+        data.push(std.f32.to_bits(cols[j]))
+        j = j + 1u64
+    }
+}
+
+priv fn armature_build(nverts: u64, weights: [Vec<(u32, f32)>], poses: [Vec<Mat4>], preserve_volume: bool) -> Pass fails { Error } {
+    if poses.is_empty() {
+        fail err("armature: poses must contain at least one frame")
+    }
+    if weights.len() != nverts {
+        fail err("armature: weights length (${weights.len()}) does not match mesh vertex count (${nverts})")
+    }
+    let num_bones = poses[0u64].len()
+    if num_bones == 0u64 {
+        fail err("armature: poses must contain at least one bone")
+    }
+    let frame_count = poses.len()
+    let fi = 0u64
+    while fi < frame_count {
+        if poses[fi].len() != num_bones {
+            fail err("armature: every pose frame must have the same bone count (${num_bones})")
+        }
+        fi = fi + 1u64
+    }
+    let vi = 0u64
+    while vi < weights.len() {
+        let ws = weights[vi]
+        let seen = Set.new<u32>()
+        let wi = 0u64
+        let wn = ws.len()
+        while wi < wn {
+            let entry = ws[wi]
+            let bone = entry.0
+            let w = entry.1
+            if bone.to_u64() >= num_bones {
+                fail err("armature: vertex ${vi} references bone ${bone}, but only ${num_bones} bones exist")
+            }
+            if !std.f32.is_finite(w) || w < 0.0f32 {
+                fail err("armature: invalid weight ${w} at vertex ${vi}")
+            }
+            if seen.contains(bone) {
+                fail err("armature: duplicate bone ${bone} at vertex ${vi}")
+            }
+            let _ = seen.insert(bone)
+            wi = wi + 1u64
+        }
+        vi = vi + 1u64
+    }
+
+    to_u32(nverts, "armature: vertex count")?
+    to_u32(frame_count, "armature: frame count")?
+    let n_bones_u32 = to_u32(num_bones, "armature: bone count")?
+
+    let vert_off = arm_HEADER_LEN
+    let data = Vec.filled<u32>(arm_HEADER_LEN + nverts, 0u32)
+    data[0u64] = n_bones_u32
+    data[1u64] = frame_count.to_u32()
+    data[2u64] = to_u32(vert_off, "armature: vertex table offset")?
+    data[4u64] = if preserve_volume { 1u32 } else { 0u32 }
+
+    let i = 0u64
+    while i < nverts {
+        let ws = weights[i]
+        let rec = data.len()
+        if rec > 0xffffffffu64 {
+            fail err("armature: weight data overflows u32")
+        }
+        data[vert_off + i] = rec.to_u32()
+        let count = 0u64
+        let k = 0u64
+        let wn = ws.len()
+        while k < wn {
+            if ws[k].1 != 0.0f32 {
+                count = count + 1u64
+            }
+            k = k + 1u64
+        }
+        data.push(to_u32(count, "armature: weight count")?)
+        k = 0u64
+        while k < wn {
+            let entry = ws[k]
+            let bone = entry.0
+            let w = entry.1
+            if w != 0.0f32 {
+                data.push(bone)
+                data.push(std.f32.to_bits(w))
+            }
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+
+    let bones_off = data.len()
+    data[3u64] = to_u32(bones_off, "armature: bone table offset")?
+    let stride = if preserve_volume { arm_DQ_STRIDE } else { arm_LINEAR_STRIDE }
+    if num_bones != 0u64 && frame_count > 0xffffffffffffffffu64 / num_bones {
+        fail err("armature: transform table size overflow")
+    }
+    let prod = frame_count * num_bones
+    if stride != 0u64 && prod > 0xffffffffffffffffu64 / stride {
+        fail err("armature: transform table size overflow")
+    }
+    let total_floats = prod * stride
+    if total_floats > 0xffffffffu64 - bones_off {
+        fail err("armature: transform data overflows u32")
+    }
+
+    fi = 0u64
+    while fi < frame_count {
+        let frame = poses[fi]
+        let bi = 0u64
+        let bn = frame.len()
+        while bi < bn {
+            arm_pack_matrix(mut data, frame[bi], fi, bi, preserve_volume)?
+            bi = bi + 1u64
+        }
+        fi = fi + 1u64
+    }
+
+    Pass {
+        kernel: .Armature
+        data: data
+        count: nverts
+        repeats: 1u64
+    }
+}
+
+// Optional per-pose bind spaces follow the bone table. Blend first in rig
+// space: conjugation before quaternion extraction breaks exact half turns
+// and makes a rigid channel appear sheared under nonuniform object scale.
+priv fn armature_bind_spaces(mut pass: Pass, spaces: [Mat4]) fails { Error } {
+    if pass.kernel != .Armature || pass.data.len() < 6u64 {
+        fail err("armature: invalid armature pass")
+    }
+    if spaces.is_empty() {
+        return
+    }
+    if spaces.len() != pass.data[1u64].to_u64() {
+        fail err("one bind space per pose required")
+    }
+    let bind_bytes = chk_mul_u64(spaces.len(), 32u64, "armature: bind table size overflow")?
+    let end = chk_add_u64(pass.data.len(), bind_bytes, "armature: bind table size overflow")?
+    let _ = to_u32(end, "armature: bind table offset")?
+    pass.data[5u64] = to_u32(pass.data.len(), "armature: bind table offset")?
+    let fi = 0u64
+    let fn_ = spaces.len()
+    while fi < fn_ {
+        arm_pack_space(mut pass.data, spaces[fi], fi)?
+        fi = fi + 1u64
+    }
+}
+
+priv fn armature_palette_new(mut pass: Pass, spaces: [Mat4]) -> ArmaturePalette fails { Error } {
+    if pass.kernel != .Armature || pass.data.len() < 6u64 {
+        fail err("armature: invalid armature pass")
+    }
+    let bind_count = if spaces.is_empty() { 1u64 } else { spaces.len() }
+    let bind_bytes = chk_mul_u64(bind_count, 32u64, "armature: bind table size overflow")?
+    let bind_end = chk_add_u64(pass.data.len(), bind_bytes, "armature: bind table size overflow")?
+    let _ = to_u32(bind_end, "armature: bind table offset")?
+    // A mesh-local initial palette can still switch spaces on later poses.
+    if spaces.is_empty() {
+        if pass.data[1u64].to_u64() != 1u64 {
+            fail err("one bind space per pose required")
+        }
+        pass.data[5u64] = to_u32(pass.data.len(), "armature: bind table offset")?
+        arm_pack_space(mut pass.data, Mat4.IDENTITY, 0u64)?
+    } else {
+        armature_bind_spaces(mut pass, spaces)?
+    }
+    let start = pass.data[3u64].to_u64()
+    ArmaturePalette {
+        bones: pass.data[0u64].to_u64()
+        preserve_volume: pass.data[4u64] != 0u32
+        pose_offset: 4u64 * start
+        space_offset: 4u64 * pass.data[5u64].to_u64()
+    }
+}
+
+priv fn armature_palette_pack(p: ArmaturePalette, bones: [Mat4], rig_to_mesh: Mat4) -> Vec<(u64, Vec<u32>)> fails { Error } {
+    if bones.len() != p.bones {
+        fail err("armature: expected ${p.bones} bones")
+    }
+    let stride = if p.preserve_volume { arm_DQ_STRIDE } else { arm_LINEAR_STRIDE }
+    let pose_words = Vec.with_capacity<u32>(p.bones * stride)
+    let bi = 0u64
+    while bi < bones.len() {
+        arm_pack_matrix(mut pose_words, bones[bi], 0u64, bi, p.preserve_volume)?
+        bi = bi + 1u64
+    }
+    let space_words = Vec.with_capacity<u32>(32u64)
+    arm_pack_space(mut space_words, rig_to_mesh, 0u64)?
+    let out = Vec.with_capacity<(u64, Vec<u32>)>(2u64)
+    out.push((p.pose_offset, move pose_words))
+    out.push((p.space_offset, move space_words))
+    out
+}

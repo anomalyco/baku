@@ -4,33 +4,35 @@ Package {
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
     test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
     deps: [
-        Dep { name: "ba_bridge", allow_ffi: true }
+        Dep { name: "ba_imaging", caps: [.Fs] }
         Dep { name: "ba_protocol", caps: [.Env, .Fs, .Clock] }
         Dep { name: "ba_spec" }
         Dep { name: "ba_ui_rpc" }
         Dep { name: "ba_supervisor", allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random] }
         Dep { name: "ba_remote_edit", allow_ffi: true, caps: [.Fs, .Clock, .Env, .Random, .Scheduler] }
+        Dep { name: "ba_edit", allow_ffi: true, caps: [.Fs, .Env, .Clock, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         Dep { name: "crypto", source: .Blood }
-        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
-        Dep { name: "p2p_core", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", tag: "v0.4.0", path: "pkg/p2p_core" }, caps: [.Fs] }
-        Dep { name: "p2p_conn", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", tag: "v0.4.0", path: "pkg/p2p_conn" }, caps: [.Fs] }
-        Dep { name: "p2p_ice", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", tag: "v0.4.0", path: "pkg/p2p_ice" }, caps: [.Fs] }
-        Dep { name: "p2p_stun", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", tag: "v0.4.0", path: "pkg/p2p_stun" }, caps: [.Fs] }
-        Dep { name: "p2p_relay", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", tag: "v0.4.0", path: "pkg/p2p_relay" }, caps: [.Fs] }
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
+        Dep { name: "p2p_core", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "754a609ac9b38d0950442add1b291683d66ff5c5", path: "pkg/p2p_core" }, caps: [.Fs] }
+        Dep { name: "p2p_conn", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "754a609ac9b38d0950442add1b291683d66ff5c5", path: "pkg/p2p_conn" }, caps: [.Fs] }
+        Dep { name: "p2p_ice", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "754a609ac9b38d0950442add1b291683d66ff5c5", path: "pkg/p2p_ice" }, caps: [.Fs] }
+        Dep { name: "p2p_stun", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "754a609ac9b38d0950442add1b291683d66ff5c5", path: "pkg/p2p_stun" }, caps: [.Fs] }
+        Dep { name: "p2p_relay", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "754a609ac9b38d0950442add1b291683d66ff5c5", path: "pkg/p2p_relay" }, caps: [.Fs] }
+        Dep { name: "p2p_endpoint", source: .Git { url: "https://github.com/anomalyco/blood-p2p.git", rev: "754a609ac9b38d0950442add1b291683d66ff5c5", path: "pkg/p2p_endpoint" }, allow_ffi: true, caps: [.Fs, .Random, .Clock, .Net] }
     ]
     ffi: Ffi {
-        symbols: ["ba_fos_*", "ba_sos_*", "ba_sup_*", "ba_eng_*"]
+        symbols: ["ba_fos_*", "ba_sos_*", "ba_sup_*"]
         common: Link {
             c_sources: ["farm_os.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
         }
         linux: Link {
-            libs: ["ba_ffi", "pthread", "dl", "m"]
+            libs: ["pthread", "dl", "m"]
         }
         macos: Link {
-            libs: ["ba_ffi", "objc", "pthread"]
+            libs: ["objc", "pthread"]
             frameworks: ["Security", "CoreFoundation", "SystemConfiguration", "Foundation"]
             ld_flags: [
                 "-Wl,-rpath,@executable_path/../lib"
@@ -38,7 +40,7 @@ Package {
             ]
         }
         windows: Link {
-            libs: ["ba_ffi.dll", "advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"]
+            libs: ["advapi32", "bcrypt", "crypt32", "iphlpapi", "kernel32", "ntdll", "ole32", "oleaut32", "propsys", "psapi", "rpcrt4", "user32", "ws2_32", "userenv", "ncrypt", "mswsock", "shell32"]
         }
     }
 }

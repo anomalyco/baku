@@ -1,0 +1,143 @@
+// Shared option parsing, bounds, orientation and solidity guards for shape builders.
+namespace ba_shape.shape
+
+priv fn sc_f32_str(x: f32) -> str {
+    let out: str = ""
+    out.push_f32_shortest(x)
+    out
+}
+
+pub fn num(v: ba_shape.Value, label: str) -> f32 fails { ba_shape.ShapeError } {
+    match ba_shape.Value.as_f64(v) {
+        .Some(x) => {
+            let f = x.to_f32()
+            if std.f32.is_finite(f) {
+                return f
+            }
+        }
+        .None => {}
+    }
+    fail ba_shape.diag.err(
+        "${label} must be a finite number",
+        .Some(ba_shape.Value.display(v)),
+        "pass a finite number",
+        .None,
+    )
+}
+
+pub fn positive(v: ba_shape.Value, label: str) -> f32 fails { ba_shape.ShapeError } {
+    let n = num(v, label)?
+    if n <= 0.0f32 {
+        fail ba_shape.diag.err(
+            "${label} must be a positive number",
+            .Some(sc_f32_str(n)),
+            "pass a number strictly greater than 0",
+            .None,
+        )
+    }
+    n
+}
+
+pub fn count(v: ba_shape.Value, default: u64, min: u64, max: u64, label: str) -> u64 fails { ba_shape.ShapeError } {
+    if ba_shape.Value.is_null(v) {
+        return default
+    }
+    let iu = ba_shape.Value.as_u64(v)
+    if iu is .Some(n) {
+        if n >= min && n <= max {
+            return n
+        }
+    } else if ba_shape.Value.as_i64(v) is .None {
+        if ba_shape.Value.as_f64(v) is .Some(x) {
+            if std.f64.is_finite(x)
+                && std.f64.fract(x) == 0.0f64
+                && x >= 0.0f64
+                && x < 18446744073709551616.0f64
+            {
+                let k = x.to_u64()
+                if k >= min && k <= max {
+                    return k
+                }
+            }
+        }
+    }
+    let range = if max == std.u64.MAX {
+        "an integer >= ${min}"
+    } else {
+        "an integer in ${min}..=${max}"
+    }
+    fail ba_shape.diag.err(
+        "${label} must be ${range}",
+        .Some(ba_shape.Value.display(v)),
+        "",
+        .None,
+    )
+}
+
+pub fn point(v: ba_shape.Value, label: str) -> math.Vec3 fails { ba_shape.ShapeError } {
+    if ba_shape.Value.is_object(v) {
+        match ba_shape.Value.get(v, "pos") {
+            .Some(pos) => return point(pos, label)?,
+            .None => {}
+        }
+    }
+    if ba_shape.Value.is_array(v) && ba_shape.Value.len(v) == 3u64 {
+        let p0 = ba_shape.Value.at_or_null(v, 0u64)
+        let p1 = ba_shape.Value.at_or_null(v, 1u64)
+        let p2 = ba_shape.Value.at_or_null(v, 2u64)
+        return math.Vec3.new(num(p0, label)?, num(p1, label)?, num(p2, label)?)
+    }
+    fail ba_shape.err("${label} must be [x, y, z], got ${ba_shape.Value.display(v)}")
+}
+
+pub fn flag(v: ba_shape.Value, default: bool, label: str) -> bool fails { ba_shape.ShapeError } {
+    if ba_shape.Value.is_null(v) {
+        return default
+    }
+    match ba_shape.Value.as_bool(v) {
+        .Some(b) => b,
+        .None => fail ba_shape.diag.err(
+            "${label} must be true or false",
+            .Some(ba_shape.Value.display(v)),
+            "",
+            .None,
+        ),
+    }
+}
+
+pub fn bounds(g: ba_shape.Geometry) -> (math.Vec3, math.Vec3) {
+    ba_shape.bounds(g)
+}
+
+/// Signed distance between two axis-aligned bounding boxes (negative when overlapping).
+pub fn aabb_gap(a0: math.Vec3, a1: math.Vec3, b0: math.Vec3, b1: math.Vec3) -> f32 {
+    ba_shape.aabb_gap(a0, a1, b0, b1)
+}
+
+/// Auto-orient a closed mesh outward: flip all triangles when signed volume is negative.
+pub fn orient(mut g: ba_shape.Geometry) {
+    ba_shape.orient(mut g)
+}
+
+/// Guard against real u32 vertex-index and byte-size integer overflow.
+pub fn check_size(verts: u64, tris: u64) fails { ba_shape.ShapeError } {
+    ba_shape.check_size(verts, tris)?
+}
+
+pub fn require_solid(geometry: ba_shape.Geometry, fix: str) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    check_size(geometry.positions.len(), geometry.indices.len())?
+    let report = ba_shape.topology.inspect_geometry(geometry)?
+    let positive_volume = match report.signed_volume {
+        .Some(v) => v > 0.0f64,
+        .None => false,
+    }
+    if !(report.watertight && positive_volume) {
+        fail ba_shape.diag.err(
+            "not a closed positive-volume solid at mesh precision",
+            .None,
+            fix,
+            .None,
+        )
+    }
+    geometry.clone()
+}

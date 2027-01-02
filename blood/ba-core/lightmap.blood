@@ -1,0 +1,1250 @@
+/// Bake an immutable projection. UV generation is opt-in and applies only
+/// to the worker's copy; authored per-corner coordinates always win.
+namespace ba_core.lightmap
+
+priv const LM_TYPES_JOINED: str = "COMBINED, DIFFUSE, GLOSSY, TRANSMISSION, EMIT, NORMAL, AO, ROUGHNESS, SHADOW, UV, ENVIRONMENT, POSITION"
+
+priv fn lm_debug_str(s: str) -> str {
+    let buf = Vec.new<u8>()
+    buf.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(34u8)
+        } else if b == 92u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(92u8)
+        } else if b == 10u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(110u8)
+        } else if b == 13u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(114u8)
+        } else if b == 9u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(116u8)
+        } else if b == 0u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(48u8)
+        } else if b < 32u8 || b == 127u8 {
+            buf.push_str("\\u{")
+            let digits = "0123456789abcdef"
+            if b >= 16u8 {
+                buf.push_byte(digits.byte((b >> 4u8).to_u64()))
+            }
+            buf.push_byte(digits.byte((b & 15u8).to_u64()))
+            buf.push_byte(125u8)
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    buf.push_byte(34u8)
+    std.Vec.into_str_lossy(move buf)
+}
+
+priv fn lm_color_bytes(value: f32) -> [u8; 4] {
+    let v: f32 = if value == 0.0f32 { 0.0f32 } else { value }
+    let bits = std.f32.to_bits(v)
+    [
+        (bits & 0xffu32).to_u8(),
+        ((bits >> 8u32) & 0xffu32).to_u8(),
+        ((bits >> 16u32) & 0xffu32).to_u8(),
+        ((bits >> 24u32) & 0xffu32).to_u8(),
+    ]
+}
+
+priv fn lm_cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { return Ordering.Less }
+    if a > b { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn lm_pass_token_valid(token: str) -> bool {
+    if token == "DIRECT" { return true }
+    if token == "INDIRECT" { return true }
+    if token == "COLOR" { return true }
+    if token == "DIFFUSE" { return true }
+    if token == "GLOSSY" { return true }
+    if token == "TRANSMISSION" { return true }
+    if token == "SUBSURFACE" { return true }
+    if token == "AO" { return true }
+    if token == "EMIT" { return true }
+    if token == "NONE" { return true }
+    false
+}
+
+priv fn lm_pass_filter(p: std.json.Value) -> Result<str, ba_core.Error> {
+    let direct = ba_core.j_get_bool(p, "pass_direct")
+    let indirect = ba_core.j_get_bool(p, "pass_indirect")
+    let color = ba_core.j_get_bool(p, "pass_color")
+    let has_flags = direct is .Some(_) || indirect is .Some(_) || color is .Some(_)
+    let raw_value: Option<std.json.Value> = .None
+    match ba_core.j_get(p, "pass_filter") {
+        .Some(v) => {
+            if !v.is_null() {
+                raw_value = .Some(v)
+            }
+        }
+        .None => {}
+    }
+    if raw_value is .None {
+        if !has_flags {
+            return .Ok("")
+        }
+        let out = Vec.new<str>()
+        let d = match direct { .Some(v) => v, .None => true }
+        let i = match indirect { .Some(v) => v, .None => true }
+        let c = match color { .Some(v) => v, .None => true }
+        if d { out.push("DIRECT") }
+        if i { out.push("INDIRECT") }
+        if c { out.push("COLOR") }
+        return .Ok(std.text.join(out, ","))
+    }
+    let raw = Vec.new<str>()
+    match raw_value {
+        .Some(value) => {
+            match value {
+                .Str { value: text } => {
+                    let parts = std.text.split(text, ",")
+                    for part in move parts {
+                        let trimmed = std.text.trim(part)
+                        if !trimmed.is_empty() {
+                            raw.push(trimmed.clone())
+                        }
+                    }
+                }
+                .List { items } => {
+                    let ii: u64 = 0u64
+                    while ii < items.len() {
+                        let item = items[ii].clone()
+                        match item.as_str() {
+                            .Some(s) => raw.push(s),
+                            .None => return .Err(ba_core.err("pass_filter entries must be strings")),
+                        }
+                        ii = ii + 1u64
+                    }
+                }
+                _ => return .Err(ba_core.err("pass_filter must be a string or array of strings")),
+            }
+        }
+        .None => {}
+    }
+    let seen = std.BTreeSet.new<str>()
+    let out = Vec.new<str>()
+    for token in move raw {
+        if !lm_pass_token_valid(token) {
+            return .Err(ba_core.err("invalid bake pass filter ${lm_debug_str(token)}"))
+        }
+        if !seen.contains(token) {
+            let _ = seen.insert(token.clone())
+            out.push(token)
+        }
+    }
+    if has_flags {
+        let set = std.BTreeSet.new<str>()
+        for token in move out {
+            let _ = set.insert(move token)
+        }
+        if direct is .Some(flag) {
+            if flag {
+                let _ = set.insert("DIRECT")
+            } else {
+                let _ = set.remove("DIRECT")
+            }
+        }
+        if indirect is .Some(flag) {
+            if flag {
+                let _ = set.insert("INDIRECT")
+            } else {
+                let _ = set.remove("INDIRECT")
+            }
+        }
+        if color is .Some(flag) {
+            if flag {
+                let _ = set.insert("COLOR")
+            } else {
+                let _ = set.remove("COLOR")
+            }
+        }
+        let final_out = Vec.new<str>()
+        if set.contains("DIRECT") { final_out.push("DIRECT") }
+        if set.contains("INDIRECT") { final_out.push("INDIRECT") }
+        if set.contains("COLOR") { final_out.push("COLOR") }
+        return .Ok(std.text.join(final_out, ","))
+    }
+    .Ok(std.text.join(out, ","))
+}
+
+priv fn lm_requested_uv_map(p: std.json.Value) -> Result<Option<str>, ba_core.Error> {
+    let chosen: Option<str> = .None
+    let ki: u64 = 0u64
+    while ki < 2u64 {
+        let key: str = if ki == 0u64 { "uv_map" } else { "uv_layer" }
+        let found: Option<std.json.Value> = .None
+        match ba_core.j_get(p, key) {
+            .Some(v) => {
+                if !v.is_null() {
+                    found = .Some(v)
+                }
+            }
+            .None => {}
+        }
+        if found is .Some(value) {
+            let name = match value.as_str() {
+                .Some(s) => s,
+                .None => return .Err(ba_core.err("${key} must be a string")),
+            }
+            if name.is_empty() {
+                return .Err(ba_core.err("${key} must not be empty"))
+            }
+            if chosen is .Some(previous) {
+                if previous.clone() != name {
+                    return .Err(ba_core.err("uv_map and uv_layer name different UV maps"))
+                }
+            }
+            chosen = .Some(name)
+        }
+        ki = ki + 1u64
+    }
+    .Ok(chosen)
+}
+
+priv fn lm_authored_corners(
+    authored: ba_blend.Mesh,
+    positions: [[f32; 3]],
+    triangles: [[u32; 3]],
+) -> Option<Vec<[u64; 3]>> {
+    if authored.positions.len() != positions.len() {
+        return .None
+    }
+    let corners = Vec.with_capacity<[u64; 3]>(triangles.len())
+    let tri_idx = 0u64
+    let face = 0u64
+    while face < authored.face_count() {
+        if face >= authored.face_offsets.len() {
+            return .None
+        }
+        let fo = authored.face_offsets[face]
+        if fo < 0i32 {
+            return .None
+        }
+        let start = fo.to_u64()
+        let verts = match authored.face_verts(face) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if verts.len() < 2u64 {
+            return .None
+        }
+        let ntri = verts.len() - 2u64
+        let t: u64 = 0u64
+        while t < ntri {
+            if tri_idx >= triangles.len() {
+                return .None
+            }
+            let triangle = triangles[tri_idx]
+            tri_idx = tri_idx + 1u64
+            let mapped: [u64; 3] = [0u64, 0u64, 0u64]
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let v = triangle[k]
+                if v > 2147483647u32 {
+                    return .None
+                }
+                let vi = v.to_i32()
+                let pos_opt: Option<u64> = .None
+                let j: u64 = 0u64
+                while j < verts.len() {
+                    if verts[j] == vi {
+                        pos_opt = .Some(j)
+                        break
+                    }
+                    j = j + 1u64
+                }
+                let pos = match pos_opt {
+                    .Some(x) => x,
+                    .None => return .None,
+                }
+                mapped[k] = start + pos
+                k = k + 1u64
+            }
+            corners.push(mapped)
+            t = t + 1u64
+        }
+        face = face + 1u64
+    }
+    if tri_idx != triangles.len() {
+        return .None
+    }
+    .Some(corners)
+}
+
+priv fn lm_layer_triangle_uvs(
+    object: str,
+    authored: ba_blend.Mesh,
+    positions: [[f32; 3]],
+    triangles: [[u32; 3]],
+    evaluated_uvs: [[f32; 2]],
+    layer_name: str,
+    carried_name: Option<str>,
+) -> Result<Vec<[f32; 2]>, ba_core.Error> {
+    let map = match authored.uv_map(layer_name) {
+        .Some(m) => m,
+        .None => return .Err(ba_core.err("UV map ${lm_debug_str(layer_name)} not found on object ${lm_debug_str(object)}")),
+    }
+    if map.values.len() != authored.corner_verts.len() {
+        return .Err(ba_core.err("UV map ${lm_debug_str(layer_name)} on object ${lm_debug_str(object)} does not match its face corners"))
+    }
+    let corners_opt = lm_authored_corners(authored, positions, triangles)
+    if corners_opt is .Some(corners) {
+        let out = Vec.with_capacity<[f32; 2]>(triangles.len() * 3u64)
+        for triangle in move corners {
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let idx = triangle[k]
+                out.push(map.values[idx])
+                k = k + 1u64
+            }
+        }
+        return .Ok(out)
+    }
+    let carried_same = match carried_name {
+        .Some(c) => c.clone() == layer_name,
+        .None => false,
+    }
+    if carried_same && evaluated_uvs.len() == triangles.len() * 3u64 {
+        return .Ok(evaluated_uvs.to_vec())
+    }
+    .Err(ba_core.err("UV map ${lm_debug_str(layer_name)} does not reach the evaluated mesh of object ${lm_debug_str(object)}"))
+}
+
+priv fn lm_graph_has_node(g: ba_scene_graph.MaterialGraph, id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < g.nodes.len() {
+        if g.nodes[i].0 == id {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn lm_rewrite_graph(graph: ba_scene_graph.MaterialGraph, render_uv: str) -> Option<ba_scene_graph.MaterialGraph> {
+    let out = graph.clone()
+    let texcoord = std.BTreeSet.new<u32>()
+    let default_uvmap = std.BTreeSet.new<u32>()
+    let ni: u64 = 0u64
+    while ni < out.nodes.len() {
+        let id = out.nodes[ni].0
+        let ty = out.nodes[ni].1.ty
+        if ty == "texture_coordinate" {
+            let _ = texcoord.insert(id)
+        }
+        if ty == "uvmap" {
+            let is_default = match out.nodes[ni].1.params.get_view("attribute") {
+                .None => true,
+                .Some(v) => {
+                    match v {
+                        .Str(s) => s.is_empty(),
+                        _ => false,
+                    }
+                }
+            }
+            if is_default {
+                let _ = default_uvmap.insert(id)
+            }
+        }
+        ni = ni + 1u64
+    }
+    let uv_links = false
+    let li: u64 = 0u64
+    while li < out.links.len() {
+        let out_name = out.links[li].out
+        let src = out.links[li].src
+        if (out_name == "UV" && texcoord.contains(src)) || default_uvmap.contains(src) {
+            uv_links = true
+        }
+        li = li + 1u64
+    }
+    let unlinked = Vec.new<u32>()
+    let ni2: u64 = 0u64
+    while ni2 < out.nodes.len() {
+        if out.nodes[ni2].1.ty == "image_texture" {
+            let id = out.nodes[ni2].0
+            let linked = false
+            let lj: u64 = 0u64
+            while lj < out.links.len() {
+                if out.links[lj].dst == id && out.links[lj].inlet == "vector" {
+                    linked = true
+                    break
+                }
+                lj = lj + 1u64
+            }
+            if !linked {
+                unlinked.push(id)
+            }
+        }
+        ni2 = ni2 + 1u64
+    }
+    unlinked.sort_by { a, b => lm_cmp_u32(a, b) }
+    if !uv_links && unlinked.is_empty() {
+        return .None
+    }
+    let max_id = 0u32
+    let ni3: u64 = 0u64
+    while ni3 < out.nodes.len() {
+        if out.nodes[ni3].0 > max_id {
+            max_id = out.nodes[ni3].0
+        }
+        ni3 = ni3 + 1u64
+    }
+    let attr_id = max_id + 1u32
+    let params = Map.new<str, ba_scene_graph.ShaderValue>()
+    params.insert("attribute", ba_scene_graph.ShaderValue.Str(".cycles.uv.${render_uv}"))
+    out.nodes.push(
+        (
+            attr_id,
+            ba_scene_graph.ShaderNode { ty: "attribute", params: params },
+        ),
+    )
+    let lk: u64 = 0u64
+    while lk < out.links.len() {
+        let out_name = out.links[lk].out
+        let src = out.links[lk].src
+        if (out_name == "UV" && texcoord.contains(src)) || default_uvmap.contains(src) {
+            out.links[lk].src = attr_id
+            out.links[lk].out = "vector"
+        }
+        lk = lk + 1u64
+    }
+    for target in move unlinked {
+        out.links.push(
+            ba_scene_graph.ShaderLink { src: attr_id, out: "vector", dst: target, inlet: "vector" },
+        )
+    }
+    let keep = std.BTreeSet.new<u32>()
+    let _ = keep.insert(0u32)
+    let changed = true
+    while changed {
+        changed = false
+        let kl: u64 = 0u64
+        while kl < out.links.len() {
+            let src = out.links[kl].src
+            let dst = out.links[kl].dst
+            if keep.contains(dst) && !keep.contains(src) && lm_graph_has_node(out, src) {
+                let _ = keep.insert(src)
+                changed = true
+            }
+            kl = kl + 1u64
+        }
+    }
+    let kept_nodes = Vec.new<(u32, ba_scene_graph.ShaderNode)>()
+    let kn: u64 = 0u64
+    while kn < out.nodes.len() {
+        let id = out.nodes[kn].0
+        if keep.contains(id) {
+            match out.nodes.get_cloned(kn) {
+                .Some(entry) => kept_nodes.push(move entry),
+                .None => {}
+            }
+        }
+        kn = kn + 1u64
+    }
+    kept_nodes.sort_by { a, b => lm_cmp_u32(a.0, b.0) }
+    let kept_links = Vec.new<ba_scene_graph.ShaderLink>()
+    let kl2: u64 = 0u64
+    while kl2 < out.links.len() {
+        let src = out.links[kl2].src
+        let dst = out.links[kl2].dst
+        if keep.contains(src) && keep.contains(dst) {
+            match out.links.get_cloned(kl2) {
+                .Some(link) => kept_links.push(move link),
+                .None => {}
+            }
+        }
+        kl2 = kl2 + 1u64
+    }
+    .Some(
+        ba_scene_graph.MaterialGraph { nodes: move kept_nodes, links: move kept_links },
+    )
+}
+
+priv fn lm_rewrite_materials(
+    mut scene: ba_scene_graph.Scene,
+    entity: [u8; 16],
+    geometry: [u8; 16],
+    render_uv: str,
+) -> bool {
+    let gkey = ba_scene_graph.id_to_key(geometry)
+    let slots: Vec<[u8; 16]> = match scene.meshes.get_view(gkey) {
+        .Some(mesh) => mesh.slots.clone(),
+        .None => return false,
+    }
+    let mapping = Map.new<ba_scene_graph.IdKey16, [u8; 16]>()
+    for old in move slots {
+        let old_key = ba_scene_graph.id_to_key(old)
+        if mapping.get_view(old_key) is .Some(_) {
+            continue
+        }
+        let graph = match scene.materials.get_cloned(old_key) {
+            .Some(g) => g,
+            .None => continue,
+        }
+        let rewritten = match lm_rewrite_graph(graph, render_uv) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let buf = Vec.new<u8>()
+        buf.push_str("bake target material")
+        buf.push_bytes(old)
+        buf.push_bytes(entity)
+        buf.push_bytes(geometry)
+        let private = ba_core.blake3_16(buf.view_of())
+        scene.materials.insert(ba_scene_graph.id_to_key(private), move rewritten)
+        mapping.insert(old_key, private)
+    }
+    if mapping.is_empty() {
+        return false
+    }
+    match scene.meshes.get_cloned(gkey) {
+        .Some(new_mesh) => {
+            let si: u64 = 0u64
+            while si < new_mesh.slots.len() {
+                let old = new_mesh.slots[si]
+                match mapping.get_cloned(ba_scene_graph.id_to_key(old)) {
+                    .Some(nw) => new_mesh.slots[si] = nw,
+                    .None => {}
+                }
+                si = si + 1u64
+            }
+            let _old = scene.meshes.replace(gkey, move new_mesh)
+        }
+        .None => {}
+    }
+    true
+}
+
+priv fn lm_emit_uv_attribute(
+    mut scene: ba_scene_graph.Scene,
+    geometry: [u8; 16],
+    owner: str,
+    label: str,
+    uvs: [[f32; 2]],
+) -> Result<(), ba_core.Error> {
+    let gkey = ba_scene_graph.id_to_key(geometry)
+    let mesh = match scene.meshes.get_cloned(gkey) {
+        .Some(m) => m,
+        .None => return .Err(ba_core.err("missing bake mesh")),
+    }
+    if uvs.len() != mesh.indices.len() * 3u64 {
+        return .Err(ba_core.err("UV attribute does not match bake triangles"))
+    }
+    let positions = Vec.new<u8>()
+    let pi: u64 = 0u64
+    while pi < mesh.positions.len() {
+        let p = mesh.positions[pi]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            positions.push_bytes(lm_color_bytes(p[k]))
+            k = k + 1u64
+        }
+        pi = pi + 1u64
+    }
+    let indices = Vec.new<u8>()
+    let ii: u64 = 0u64
+    while ii < mesh.indices.len() {
+        let t = mesh.indices[ii]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            indices.push_u32_le(t[k])
+            k = k + 1u64
+        }
+        ii = ii + 1u64
+    }
+    let data = Vec.new<u8>()
+    data.push_str("BAATTR01")
+    let h_pos = ba_scene_graph.slab_hash(13u16, 7u16, 12u32, mesh.positions.len(), positions.view_of())
+    data.push_bytes(h_pos)
+    let h_idx = ba_scene_graph.slab_hash(13u16, 9u16, 12u32, mesh.indices.len(), indices.view_of())
+    data.push_bytes(h_idx)
+    data.push_u32_le(owner.len().to_u32())
+    data.push_str(owner)
+    data.push_u32_le(label.len().to_u32())
+    data.push_str(label)
+    data.push_byte(1u8)
+    for uv in uvs {
+        let vals: [f32; 4] = [uv[0], uv[1], 0.0f32, 1.0f32]
+        let k: u64 = 0u64
+        while k < 4u64 {
+            data.push_bytes(lm_color_bytes(vals[k]))
+            k = k + 1u64
+        }
+    }
+    let hash = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, data.len(), data.view_of())
+    let id = ba_core.id_from_slice(hash, 0u64)
+    let akey = ba_scene_graph.id_to_key(id)
+    let exists = scene.assets.map.get_view(akey) is .Some(_)
+    if !exists {
+        scene.assets.insert(id, move data)
+    }
+    .Ok(())
+}
+
+priv fn lm_atlas_uvs(count: u64) -> Vec<[f32; 2]> {
+    let side = std.f64.ceil(std.f64.sqrt(count.to_f64())).to_u64()
+    let uv = Vec.with_capacity<[f32; 2]>(3u64 * count)
+    let i: u64 = 0u64
+    while i < count {
+        let x = (i % side).to_f32()
+        let y = (i / side).to_f32()
+        let n = side.to_f32()
+        uv.push([x / n, y / n])
+        uv.push([(x + 1.0f32) / n, y / n])
+        uv.push([(x + 0.5f32) / n, (y + 1.0f32) / n])
+        i = i + 1u64
+    }
+    uv
+}
+
+priv fn lm_axis(p: std.json.Value, key: str, resolution: u32) -> Result<u32, ba_core.Error> {
+    match ba_core.j_get(p, key) {
+        .None => .Ok(resolution),
+        .Some(value) => {
+            if value is .Null {
+                return .Ok(resolution)
+            }
+            let n = match value.as_u64() {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("bake ${key} must be an integer")),
+            }
+            if n > 4294967295u64 {
+                return .Err(ba_core.err("bake ${key} is out of range"))
+            }
+            let nu = n.to_u32()
+            if nu < 1u32 {
+                return .Err(ba_core.err("bake ${key} must be at least 1"))
+            }
+            .Ok(nu)
+        }
+    }
+}
+
+priv fn lm_render_uv_candidate(
+    authored: ba_blend.Mesh,
+    default_name: str,
+    active_name: str,
+    bake_name: str,
+) -> Option<str> {
+    let render_name: str = if !default_name.is_empty() {
+        default_name.clone()
+    } else if !active_name.is_empty() {
+        active_name.clone()
+    } else if authored.uv_maps.len() > 0u64 {
+        authored.uv_maps[0].name.clone()
+    } else {
+        ""
+    }
+    if !render_name.is_empty()
+        && render_name != bake_name
+        && authored.uv_map(render_name) is .Some(_)
+    {
+        return .Some(render_name)
+    }
+    .None
+}
+
+priv fn lm_json_f32(v: std.json.Value) -> Option<f32> {
+    match v.as_f64() {
+        .Some(f) => .Some(f.to_f32()),
+        .None => .None,
+    }
+}
+
+priv fn lm_parse_uvs(v: std.json.Value) -> Result<Vec<[f32; 2]>, ba_core.Error> {
+    match v {
+        .List { items } => {
+            let out = Vec.with_capacity<[f32; 2]>(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                let item = items[i].clone()
+                match item {
+                    .List { items: pair } => {
+                        if pair.len() != 2u64 {
+                            return .Err(ba_core.err("invalid UV pair"))
+                        }
+                        let p0 = pair[0u64].clone()
+                        let p1 = pair[1u64].clone()
+                        let a = match lm_json_f32(p0) {
+                            .Some(x) => x,
+                            .None => return .Err(ba_core.err("invalid UV coordinate")),
+                        }
+                        let b = match lm_json_f32(p1) {
+                            .Some(x) => x,
+                            .None => return .Err(ba_core.err("invalid UV coordinate")),
+                        }
+                        out.push([a, b])
+                    }
+                    _ => return .Err(ba_core.err("invalid UV pair")),
+                }
+                i = i + 1u64
+            }
+            .Ok(out)
+        }
+        _ => .Err(ba_core.err("invalid UV array")),
+    }
+}
+
+priv fn lm_absolute_path(path: str) -> Result<str, ba_core.Error> needs { std.sys.FsSys } {
+    let p: str = if path.is_empty() { "." } else { path.clone() }
+    if ba_core.path_is_abs(p) {
+        return .Ok(p)
+    }
+    let cwd = try {
+        std.sys.cwd()?
+    } catch {
+        e => return .Err(ba_core.from_io(e)),
+    }
+    .Ok(ba_core.path_join(cwd, p))
+}
+
+priv fn lm_temp_path(parent: str, suffix: str, pid: u64) -> Result<str, ba_core.Error> needs { std.sys.Fs } {
+    let n = std.sync.next_unique_id()
+    let done = false
+    let out: str = ""
+    while !done {
+        let candidate = ba_core.path_join(parent, ".tmp${pid}-${n}${suffix}")
+        match ba_core.fs_exists(candidate) {
+            .Ok(exists) => {
+                if !exists {
+                    out = candidate
+                    break
+                }
+            }
+            .Err(e) => return .Err(e),
+        }
+        n = n + 1u64
+    }
+    .Ok(out)
+}
+
+priv fn lm_cleanup_temp(path: str) needs { std.sys.Fs } {
+    match ba_core.fs_remove(path) {
+        .Ok(_) => {}
+        .Err(_e) => {}
+    }
+}
+
+priv fn lm_verify_image(path: str, exr: bool, width: u32, height: u32) -> Result<u64, ba_core.Error> needs { std.sys.Fs } {
+    let bytes = ba_core.fs_read(path)?
+    let info = ba_core.img_io.probe(bytes.view_of())?
+    if exr {
+        if !(info.format == ba_core.img_io.ImgFormat.Exr) {
+            return .Err(ba_core.err("invalid float lightmap"))
+        }
+        let img = ba_core.img_io.decode_rgba32f(bytes.view_of(), false)?
+        if img.width != width || img.height != height {
+            return .Err(ba_core.err("wrong lightmap dimensions"))
+        }
+        let finite = true
+        let pi: u64 = 0u64
+        while pi < img.pixels.len() {
+            let px = img.pixels[pi]
+            if !std.f32.is_finite(px[0])
+                || !std.f32.is_finite(px[1])
+                || !std.f32.is_finite(px[2])
+                || !std.f32.is_finite(px[3])
+            {
+                finite = false
+                break
+            }
+            pi = pi + 1u64
+        }
+        if !finite {
+            return .Err(ba_core.err("invalid float lightmap"))
+        }
+    } else {
+        if !(info.format == ba_core.img_io.ImgFormat.Png) {
+            return .Err(ba_core.err("expected raw RGBA16 lightmap"))
+        }
+        let img = ba_core.img_io.decode_rgba32f(bytes.view_of(), false)?
+        if img.width != width || img.height != height {
+            return .Err(ba_core.err("wrong lightmap dimensions"))
+        }
+        if bytes.len() < 26u64 {
+            return .Err(ba_core.err("expected raw RGBA16 lightmap"))
+        }
+        let bit_depth = bytes[24u64]
+        let color_type = bytes[25u64]
+        if bit_depth != 16u8 || color_type != 6u8 {
+            return .Err(ba_core.err("expected raw RGBA16 lightmap"))
+        }
+    }
+    let st = ba_core.fs_stat(path)?
+    .Ok(st.len)
+}
+
+pub fn bake(
+    binary: str,
+    blend: str,
+    p: std.json.Value,
+) -> Result<std.json.Value, ba_core.Error> needs { ba_core.CoreOs, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let object = match ba_core.j_get_str(p, "object") {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing bake object")),
+    }
+    let raw_path = match ba_core.j_get_str(p, "path") {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing bake path")),
+    }
+    let path = lm_absolute_path(raw_path)?
+    let exr = ba_core.path_has_ext_icase(path, "exr")
+    let png = ba_core.path_has_ext_icase(path, "png")
+    if !(exr || png) {
+        return .Err(ba_core.err("expected .png or .exr output"))
+    }
+    let res_u64 = match ba_core.j_get_u64(p, "resolution") {
+        .Some(n) => n,
+        .None => 1024u64,
+    }
+    if res_u64 > 4294967295u64 {
+        return .Err(ba_core.err("bake resolution is out of range"))
+    }
+    let resolution = res_u64.to_u32()
+    if resolution < 1u32 {
+        return .Err(ba_core.err("bake resolution must be at least 1"))
+    }
+    let width = lm_axis(p, "width", resolution)?
+    let height = lm_axis(p, "height", resolution)?
+    if ba_core.checked_mul_u32(width, height) is .None {
+        return .Err(ba_core.err("bake width * height overflows"))
+    }
+    let samples_u64 = match ba_core.j_get_u64(p, "samples") {
+        .Some(n) => n,
+        .None => 16u64,
+    }
+    if samples_u64 > 4294967295u64 {
+        return .Err(ba_core.err("bake samples is out of range"))
+    }
+    let samples = samples_u64.to_u32()
+    let device: str = match ba_core.j_get_str(p, "device") {
+        .Some(v) => v,
+        .None => "CPU",
+    }
+    let pass: str = match ba_core.j_get_str(p, "type") {
+        .Some(v) => v,
+        .None => "COMBINED",
+    }
+    let pass_valid = if pass == "COMBINED" || pass == "DIFFUSE" || pass == "GLOSSY"
+        || pass == "TRANSMISSION" || pass == "EMIT" || pass == "NORMAL"
+        || pass == "AO" || pass == "ROUGHNESS" || pass == "SHADOW"
+        || pass == "UV" || pass == "ENVIRONMENT" || pass == "POSITION" {
+        true
+    } else {
+        false
+    }
+    if !pass_valid {
+        return .Err(
+            ba_core.err("invalid bake type ${lm_debug_str(pass)}; expected one of ${LM_TYPES_JOINED}"),
+        )
+    }
+    let pass_filter = lm_pass_filter(p)?
+    let margin = match ba_core.j_get_u64(p, "margin") {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+    let empty_scene = ba_core.scene.default_scene()
+    let empty_snapshot = ba_core.lift_bsg(ba_scene_graph.Scene.build(empty_scene))?
+    let store = ba_core.store.SceneStore.new(empty_snapshot)
+    let loaded = match ba_core.blend_bridge.load_blend_to_store(blend, mut store) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let id = match loaded.sidecar.object_id(object) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("unknown bake target ${lm_debug_str(object)}")),
+    }
+    let scene = ba_core.scene.rebuild(store.head())?
+    let entity = ba_core.id_to_hex(id)
+    let blend_file = loaded.sidecar.blend()
+    let raw_old: Option<u64> = .None
+    for raw in blend_file.objects() {
+        if raw.name == object {
+            raw_old = .Some(raw.data)
+            break
+        }
+    }
+    let raw_data = match raw_old {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("unknown bake target ${lm_debug_str(object)}")),
+    }
+    let authored = match blend_file.mesh(raw_data) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(ba_core.ctx(ba_core.from_blend(e), "reading bake target ${lm_debug_str(object)}")),
+    }
+    let raw_mesh = match blend_file.get(raw_data) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("reading bake target ${lm_debug_str(object)}")),
+    }
+    let active_name = raw_mesh.string("active_uv_map_attribute")
+    let default_name = raw_mesh.string("default_uv_map_attribute")
+    let carried_name: Option<str> = .None
+    if !default_name.is_empty() {
+        for layer in authored.uv_maps {
+            if layer.name == default_name {
+                carried_name = .Some(layer.name.clone())
+                break
+            }
+        }
+    }
+    if carried_name is .None && !active_name.is_empty() {
+        for layer in authored.uv_maps {
+            if layer.name == active_name {
+                carried_name = .Some(layer.name.clone())
+                break
+            }
+        }
+    }
+    if carried_name is .None {
+        for layer in authored.uv_maps {
+            if layer.name == "UVMap" {
+                carried_name = .Some(layer.name.clone())
+                break
+            }
+        }
+    }
+    if carried_name is .None && authored.uv_maps.len() > 0u64 {
+        carried_name = .Some(authored.uv_maps[0].name.clone())
+    }
+    let geometry: [u8; 16] = match scene.entities.get_view(ba_scene_graph.id_to_key(id)) {
+        .Some(ent) => ent.geometry,
+        .None => return .Err(ba_core.err("missing bake entity")),
+    }
+    let mesh_clone = match scene.meshes.get_cloned(ba_scene_graph.id_to_key(geometry)) {
+        .Some(m) => m,
+        .None => return .Err(ba_core.err("bake target is not a mesh")),
+    }
+    if mesh_clone.indices.is_empty() {
+        return .Err(ba_core.err("bake wrote 0 texels: empty mesh"))
+    }
+    let positions = mesh_clone.positions.clone()
+    let triangles = mesh_clone.indices.clone()
+    let evaluated_uvs = mesh_clone.uv.clone()
+    let requested = lm_requested_uv_map(p)?
+    let new_uv: Option<Vec<[f32; 2]>> = .None
+    let generated = false
+    let render_uv_name: Option<str> = .None
+    if requested is .Some(name) {
+        let unwrap_bad = match ba_core.j_get_bool(p, "unwrap") {
+            .Some(v) => v,
+            .None => false,
+        }
+        let uv_present = match ba_core.j_get(p, "uv") {
+            .Some(v) => !v.is_null(),
+            .None => false,
+        }
+        if unwrap_bad || uv_present {
+            return .Err(ba_core.err("cannot combine uv_map/uv_layer with uv or unwrap"))
+        }
+        let uvs = lm_layer_triangle_uvs(
+            object,
+            authored,
+            positions.view_of(),
+            triangles.view_of(),
+            evaluated_uvs.view_of(),
+            name,
+            carried_name,
+        )?
+        new_uv = .Some(uvs)
+        render_uv_name = lm_render_uv_candidate(authored, default_name, active_name, name)
+    } else {
+        let uv_value: Option<std.json.Value> = .None
+        match ba_core.j_get(p, "uv") {
+            .Some(v) => {
+                if !v.is_null() {
+                    uv_value = .Some(v)
+                }
+            }
+            .None => {}
+        }
+        if uv_value is .Some(uvv) {
+            let unwrap_bad = match ba_core.j_get_bool(p, "unwrap") {
+                .Some(v) => v,
+                .None => false,
+            }
+            if unwrap_bad || !evaluated_uvs.is_empty() {
+                return .Err(ba_core.err("cannot replace authored UVs or combine --uv and --unwrap"))
+            }
+            let parsed = lm_parse_uvs(uvv)?
+            if parsed.len() != triangles.len() * 3u64 {
+                return .Err(ba_core.err("expected one UV pair per triangle corner"))
+            }
+            new_uv = .Some(parsed)
+        }
+        if new_uv is .None && evaluated_uvs.is_empty() {
+            let unwrap_true = match ba_core.j_get_bool(p, "unwrap") {
+                .Some(true) => true,
+                _ => false,
+            }
+            if !unwrap_true {
+                return .Err(
+                    ba_core.err("object ${lm_debug_str(object)} has no UV map; pass --unwrap true to generate an atlas"),
+                )
+            }
+            new_uv = .Some(lm_atlas_uvs(triangles.len()))
+            generated = true
+        }
+        if new_uv is .None && !generated {
+            let target_uv: Option<str> = if !active_name.is_empty() && authored.uv_map(active_name) is .Some(_) {
+                .Some(active_name.clone())
+            } else {
+                carried_name.clone()
+            }
+            if target_uv is .Some(bake_name) {
+                let same_carried = match carried_name {
+                    .Some(c) => c.clone() == bake_name,
+                    .None => false,
+                }
+                if !same_carried {
+                    let uvs = lm_layer_triangle_uvs(
+                        object,
+                        authored,
+                        positions.view_of(),
+                        triangles.view_of(),
+                        evaluated_uvs.view_of(),
+                        bake_name,
+                        carried_name,
+                    )?
+                    new_uv = .Some(uvs)
+                }
+                render_uv_name = lm_render_uv_candidate(authored, default_name, active_name, bake_name)
+            }
+        }
+    }
+    let geometry_final: [u8; 16] = geometry
+    if new_uv is .Some(uvs) {
+        let shared = false
+        for ent in scene.entities.entries() {
+            if ent.1.id != id && ent.1.geometry == geometry_final {
+                shared = true
+                break
+            }
+        }
+        if shared {
+            let copy = match scene.meshes.get_cloned(ba_scene_graph.id_to_key(geometry_final)) {
+                .Some(m) => m,
+                .None => return .Err(ba_core.err("bake target is not a mesh")),
+            }
+            copy.uv = uvs.clone()
+            let buf = Vec.new<u8>()
+            buf.push_str("bake target")
+            buf.push_bytes(geometry_final)
+            buf.push_bytes(id)
+            let private = ba_core.blake3_16(buf.view_of())
+            scene.meshes.insert(ba_scene_graph.id_to_key(private), move copy)
+            let ent_opt = scene.entities.get_cloned(ba_scene_graph.id_to_key(id))
+            match ent_opt {
+                .Some(ent) => {
+                    let upd = ent
+                    upd.geometry = private
+                    let _old = scene.entities.replace(ba_scene_graph.id_to_key(id), move upd)
+                }
+                .None => return .Err(ba_core.err("missing bake entity")),
+            }
+            geometry_final = private
+        } else {
+            let mesh_opt = scene.meshes.get_cloned(ba_scene_graph.id_to_key(geometry_final))
+            match mesh_opt {
+                .Some(mesh_upd) => {
+                    let upd = mesh_upd
+                    upd.uv = uvs.clone()
+                    let _old = scene.meshes.replace(ba_scene_graph.id_to_key(geometry_final), move upd)
+                }
+                .None => {}
+            }
+        }
+    }
+    let render_attribute: Option<(str, Vec<[f32; 2]>)> = .None
+    if render_uv_name is .Some(render_uv) {
+        let render_uvs = lm_layer_triangle_uvs(
+            object,
+            authored,
+            positions.view_of(),
+            triangles.view_of(),
+            evaluated_uvs.view_of(),
+            render_uv,
+            carried_name,
+        )?
+        if lm_rewrite_materials(mut scene, id, geometry_final, render_uv) {
+            render_attribute = .Some((render_uv.clone(), render_uvs))
+        }
+    }
+    if scene.cameras.is_empty() {
+        let candidate: [u8; 16] = [0u8; 16]
+        candidate[0] = 1u8
+        let found = false
+        while !found {
+            if !scene.cameras.contains(ba_scene_graph.id_to_key(candidate)) {
+                break
+            }
+            let carry = true
+            let bi: u64 = 0u64
+            while bi < 16u64 && carry {
+                let v = candidate[bi].to_u32() + 1u32
+                if v > 255u32 {
+                    candidate[bi] = 0u8
+                } else {
+                    candidate[bi] = v.to_u8()
+                    carry = false
+                }
+                bi = bi + 1u64
+            }
+        }
+        let cam_id: [u8; 16] = candidate
+        let cam_entity = ba_scene_graph.Entity.new(cam_id)
+        cam_entity.transform[11] = 10.0f32
+        scene.entities.insert(ba_scene_graph.id_to_key(cam_id), move cam_entity)
+        scene.cameras.insert(
+            ba_scene_graph.id_to_key(cam_id),
+            ba_scene_graph.Camera {
+                entity: cam_id,
+                projection: 1u32,
+                fit: 0u32,
+                lens_mm: 50.0f32,
+                sensor_x_mm: 36.0f32,
+                sensor_y_mm: 24.0f32,
+                shift_x: 0.0f32,
+                shift_y: 0.0f32,
+                ortho_scale: 1.0f32,
+                near: 0.1f32,
+                far: 1000.0f32,
+                focus_m: 10.0f32,
+                fstop: 0.0f32,
+                aperture_ratio: 1.0f32,
+                blade_rotation: 0.0f32,
+                blades: 0u32,
+                options: [0u8; 32],
+            },
+        )
+    }
+    if !scene.cameras.contains(ba_scene_graph.id_to_key(scene.render.camera)) && scene.cameras.len() > 0u64 {
+        let keys = scene.cameras.keys()
+        let best_index = 0u64
+        let oi: u64 = 1u64
+        while oi < keys.len() {
+            let best_id = ba_scene_graph.key_to_id(keys[best_index])
+            let cur_id = ba_scene_graph.key_to_id(keys[oi])
+            if ba_scene_graph.id_cmp(cur_id, best_id) < 0i32 {
+                best_index = oi
+            }
+            oi = oi + 1u64
+        }
+        scene.render.camera = ba_scene_graph.key_to_id(keys[best_index])
+    }
+    scene.render.width = width
+    scene.render.height = height
+    scene.render.samples = samples
+    scene.render.shutter = [0.0f32, 0.0f32]
+    if render_attribute is .Some(attr) {
+        let label = ".cycles.uv.${attr.0}"
+        let attr_uvs = attr.1.clone()
+        lm_emit_uv_attribute(mut scene, geometry_final, object, label, attr_uvs.view_of())?
+    }
+    let built_scene = ba_core.lift_bsg(scene.build())?
+    let input = ba_core.cycles_live.StagedInput.create(built_scene)?
+    let parent = match ba_core.path_parent(path) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing parent directory")),
+    }
+    ba_core.fs_mkdir_all(parent)?
+    let suffix: str = if exr { ".exr" } else { ".png" }
+    let pid = ba_core.os_pid()
+    let temp = lm_temp_path(parent, suffix, pid)?
+    let empty: [u8] = []
+    ba_core.fs_write(temp, empty)?
+    errdefer lm_cleanup_temp(temp)
+    let argv = Vec.new<str>()
+    argv.push("--scene")
+    argv.push(input.bsg.clone())
+    argv.push("--arena")
+    argv.push(input.arena.clone())
+    argv.push("--device")
+    argv.push(device.clone())
+    argv.push("--bake-object")
+    argv.push(entity.clone())
+    argv.push("--bake-type")
+    argv.push(pass.clone())
+    argv.push("--bake-margin")
+    argv.push("${margin}")
+    if !pass_filter.is_empty() {
+        argv.push("--bake-pass-filter")
+        argv.push(pass_filter.clone())
+    }
+    if exr {
+        argv.push("--out-exr")
+    } else {
+        argv.push("--out-png")
+    }
+    argv.push(temp.clone())
+    let no_env = Vec.new<str>()
+    let no_fds = Vec.new<i32>()
+    let cap = ba_core.os_proc_run_capture(binary, argv, no_env, "", no_fds)?
+    if cap.code != 0i32 {
+        let stderr_text = ba_core.str_from_utf8_lossy(cap.stderr.view_of())
+        return .Err(ba_core.err("ba-cycles-worker: ${std.text.trim(stderr_text)}"))
+    }
+    let stdout_text = ba_core.str_from_utf8_lossy(cap.stdout.view_of())
+    let lines = std.text.split(stdout_text, "\n")
+    let texels_opt: Option<u64> = .None
+    let idx = lines.len()
+    while idx > 0u64 && texels_opt is .None {
+        idx = idx - 1u64
+        let raw_line = lines[idx]
+        let line: str = if raw_line.ends_with("\r") {
+            raw_line[0u64..raw_line.len() - 1u64].clone()
+        } else {
+            raw_line.clone()
+        }
+        match ba_core.j_parse(line) {
+            .Ok(v) => {
+                match v.get_view("texels") {
+                    .Some(tv) => {
+                        match tv.as_u64() {
+                            .Some(n) => texels_opt = .Some(n),
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .Err(_e) => {}
+        }
+    }
+    let texels = match texels_opt {
+        .Some(n) => n,
+        .None => return .Err(ba_core.err("missing bake coverage")),
+    }
+    if texels == 0u64 {
+        return .Err(ba_core.err("bake wrote 0 texels"))
+    }
+    let bytes_count = lm_verify_image(temp, exr, width, height)?
+    ba_core.os_replace_file(temp, path)?
+    let resolution_out = if width > height { width } else { height }
+    let uv_kind: str = if generated { "generated" } else { "mesh" }
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("path", ba_core.j_str(path)))
+    fields.push(("object", ba_core.j_str(object)))
+    fields.push(("type", ba_core.j_str(pass)))
+    fields.push(("texels", ba_core.j_u64(texels)))
+    fields.push(("bytes", ba_core.j_u64(bytes_count)))
+    fields.push(("width", ba_core.j_u32(width)))
+    fields.push(("height", ba_core.j_u32(height)))
+    fields.push(("resolution", ba_core.j_u32(resolution_out)))
+    fields.push(("device", ba_core.j_str(device)))
+    fields.push(("samples", ba_core.j_u32(samples)))
+    fields.push(("margin", ba_core.j_u64(margin)))
+    fields.push(("uv", ba_core.j_str(uv_kind)))
+    .Ok(ba_core.j_obj(move fields))
+}

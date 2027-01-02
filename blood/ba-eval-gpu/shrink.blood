@@ -1,0 +1,281 @@
+// Shrinkwrap (Nearest Surface Point / On Surface) GPU evaluator.
+// Faithful port of crates/ba-eval-gpu/src/shrink.rs, resident target packing
+// and the packed BVH layout read by shrink.wgsl.
+namespace ba_eval_gpu
+
+@derive(Copy, Eq, Show)
+priv struct ShkNode {
+    min: [f32; 3]
+    max: [f32; 3]
+    a: u32
+    b: u32
+}
+
+priv fn shk_next_power_of_two(n: u64) -> u64 {
+    let p = 1u64
+    while p < n {
+        p = p * 2u64
+    }
+    p
+}
+
+priv fn shk_sort_range(mut leaves: Vec<ShkNode>, lo: u64, hi: u64, axis: u64) {
+    let i = lo + 1u64
+    while i < hi {
+        let key = leaves[i]
+        let j = i
+        while j > lo && leaves[j - 1u64].max[axis] > key.max[axis] {
+            leaves[j] = leaves[j - 1u64]
+            j = j - 1u64
+        }
+        leaves[j] = key
+        i = i + 1u64
+    }
+}
+
+// BLI_kdopbvh partitions by upper bound along the longest side. Equal keys
+// are common: the median-of-three partition's swaps decide which looptri
+// wins a tie. A full sort or select_nth_unstable changes the result.
+priv fn shk_partition(mut leaves: Vec<ShkNode>, lo_in: u64, hi_in: u64, nth: u64, axis: u64) {
+    let lo = lo_in
+    let hi = hi_in
+    while hi - lo > 3u64 {
+        let x = leaves[lo].max[axis]
+        let y = leaves[(lo + hi) / 2u64].max[axis]
+        let z = leaves[hi - 1u64].max[axis]
+        let xy_lo = std.f32.min(x, y)
+        let xy_hi = std.f32.max(x, y)
+        let pivot = std.f32.min(std.f32.max(z, xy_lo), xy_hi)
+        let i = lo
+        let j = hi - 1u64
+        let done = false
+        while !done {
+            while leaves[i].max[axis] < pivot {
+                i = i + 1u64
+            }
+            while leaves[j].max[axis] > pivot {
+                j = j - 1u64
+            }
+            if i >= j {
+                done = true
+            } else {
+                let tmp = leaves[i]
+                leaves[i] = leaves[j]
+                leaves[j] = tmp
+                i = i + 1u64
+                j = j - 1u64
+            }
+        }
+        if i <= nth {
+            lo = i
+        } else {
+            hi = i
+        }
+    }
+    shk_sort_range(mut leaves, lo, hi, axis)
+}
+
+priv fn shk_build_node(mut leaves: Vec<ShkNode>, mut nodes: Vec<ShkNode>, lo: u64, hi: u64, depth: u64, mut max_depth: Vec<u64>) -> u32 {
+    if depth > max_depth[0u64] {
+        max_depth[0u64] = depth
+    }
+    let index = nodes.len()
+    let node = leaves[lo]
+    nodes.push(node)
+    let len = hi - lo
+    if len > 1u64 {
+        let merged = leaves[lo]
+        let i = lo + 1u64
+        while i < hi {
+            let leaf = leaves[i]
+            merged.min[0u64] = std.f32.min(merged.min[0u64], leaf.min[0u64])
+            merged.min[1u64] = std.f32.min(merged.min[1u64], leaf.min[1u64])
+            merged.min[2u64] = std.f32.min(merged.min[2u64], leaf.min[2u64])
+            merged.max[0u64] = std.f32.max(merged.max[0u64], leaf.max[0u64])
+            merged.max[1u64] = std.f32.max(merged.max[1u64], leaf.max[1u64])
+            merged.max[2u64] = std.f32.max(merged.max[2u64], leaf.max[2u64])
+            i = i + 1u64
+        }
+        let ext0 = merged.max[0u64] - merged.min[0u64]
+        let ext1 = merged.max[1u64] - merged.min[1u64]
+        let ext2 = merged.max[2u64] - merged.min[2u64]
+        // Rust max_by returns the last element on equal maxima.
+        let axis = 0u64
+        let best_ext = ext0
+        if ext1 >= best_ext {
+            best_ext = ext1
+            axis = 1u64
+        }
+        if ext2 >= best_ext {
+            axis = 2u64
+        }
+        // Complete binary tree: populate the last level from the left.
+        let capacity = shk_next_power_of_two(len) / 2u64
+        let other = len - capacity / 2u64
+        let mid = if capacity < other { capacity } else { other }
+        shk_partition(mut leaves, lo, hi, lo + mid, axis)
+        let left_idx = shk_build_node(mut leaves, mut nodes, lo, lo + mid, depth + 1u64, mut max_depth)
+        let right_idx = shk_build_node(mut leaves, mut nodes, lo + mid, hi, depth + 1u64, mut max_depth)
+        merged.a = left_idx | (axis.to_u32() << 28u32)
+        merged.b = right_idx | 0x80000000u32
+        nodes[index] = merged
+    }
+    index.to_u32()
+}
+
+/// Build the single-pass shrinkwrap evaluation against triangles.
+///
+/// Output coordinates are nearest_vertex + offset * direction following Blender's
+/// On Surface snap rule. With offset == 0 the output is the exact nearest surface point.
+priv fn shrink_build(nverts: u64, triangles: [[[f32; 3]; 3]], offset: f32) -> Pass fails { Error } {
+    let tri_count = triangles.len()
+    if tri_count == 0u64 {
+        fail err("shrink: target has no triangles")
+    }
+    if !std.f32.is_finite(offset) {
+        fail err("shrink: offset must be finite")
+    }
+    let ti = 0u64
+    while ti < tri_count {
+        let vi = 0u64
+        while vi < 3u64 {
+            let p = triangles[ti][vi]
+            if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+                fail err("shrink: target triangle ${ti} vertex ${vi} is not finite")
+            }
+            vi = vi + 1u64
+        }
+        ti = ti + 1u64
+    }
+
+    if tri_count > 0xffffffffu64 {
+        fail err("shrink: too many target triangles")
+    }
+    if tri_count > 0x7fffffffffffffffu64 {
+        fail err("shrink: target triangle count overflow")
+    }
+    let max_nodes = tri_count * 2u64 - 1u64
+    if max_nodes >= 268435456u64 {
+        fail err("shrink: too many BVH nodes")
+    }
+    if tri_count > 18446744073709551615u64 / 9u64 {
+        fail err("shrink: target triangle data overflow")
+    }
+    let tri_words = tri_count * 9u64
+    if max_nodes > 18446744073709551615u64 / 8u64 {
+        fail err("shrink: BVH data overflow")
+    }
+    let node_words = max_nodes * 8u64
+    if tri_words > 18446744073709551615u64 - 4u64 {
+        fail err("shrink: BVH data overflow")
+    }
+    let total_words = 4u64 + tri_words
+    if node_words > 18446744073709551615u64 - total_words {
+        fail err("shrink: BVH data overflow")
+    }
+    let total_words = total_words + node_words
+    if total_words > 0xffffffffu64 {
+        fail err("shrink: BVH data exceeds u32 addressing")
+    }
+
+    let leaves = Vec.with_capacity<ShkNode>(tri_count)
+    let li = 0u64
+    while li < tri_count {
+        let min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let k = 0u64
+        while k < 3u64 {
+            let v0 = triangles[li][0u64][k]
+            let v1 = triangles[li][1u64][k]
+            let v2 = triangles[li][2u64][k]
+            min[k] = std.f32.min(std.f32.min(v0, v1), v2) - std.f32.EPSILON
+            max[k] = std.f32.max(std.f32.max(v0, v1), v2) + std.f32.EPSILON
+            k = k + 1u64
+        }
+        leaves.push(ShkNode { min, max, a: li.to_u32(), b: 1u32 })
+        li = li + 1u64
+    }
+    let nodes = Vec.with_capacity<ShkNode>(max_nodes)
+    let max_depth = Vec.with_capacity<u64>(1u64)
+    max_depth.push(0u64)
+    shk_build_node(mut leaves, mut nodes, 0u64, tri_count, 1u64, mut max_depth)
+    if max_depth[0u64] > 63u64 {
+        fail err("shrink: BVH depth exceeds stack")
+    }
+
+    let data = Vec.with_capacity<u32>(total_words)
+    data.push(tri_count.to_u32())
+    data.push(nodes.len().to_u32())
+    data.push(std.f32.to_bits(offset))
+    data.push(0u32)
+
+    let ti2 = 0u64
+    while ti2 < tri_count {
+        let vi = 0u64
+        while vi < 3u64 {
+            let p = triangles[ti2][vi]
+            data.push(std.f32.to_bits(p[0u64]))
+            data.push(std.f32.to_bits(p[1u64]))
+            data.push(std.f32.to_bits(p[2u64]))
+            vi = vi + 1u64
+        }
+        ti2 = ti2 + 1u64
+    }
+    let ni = 0u64
+    while ni < nodes.len() {
+        let node = nodes[ni]
+        data.push(std.f32.to_bits(node.min[0u64]))
+        data.push(std.f32.to_bits(node.min[1u64]))
+        data.push(std.f32.to_bits(node.min[2u64]))
+        data.push(std.f32.to_bits(node.max[0u64]))
+        data.push(std.f32.to_bits(node.max[1u64]))
+        data.push(std.f32.to_bits(node.max[2u64]))
+        data.push(node.a)
+        data.push(node.b)
+        ni = ni + 1u64
+    }
+
+    Pass {
+        kernel: .Shrink
+        data
+        count: nverts
+        repeats: 1u64
+    }
+}
+
+/// Append mesh-to-target and target-to-mesh matrices after the static BVH.
+priv fn shrink_add_transform(mut pass: Pass) -> u64 fails { Error } {
+    if pass.kernel != .Shrink || pass.data.len() < 4u64 {
+        fail err("shrink: invalid shrink pass")
+    }
+    let start = pass.data.len()
+    let end = chk_add_u64(start, 32u64, "shrink: transform offset exceeds u32 addressing")?
+    let _ = to_u32(end, "shrink: transform offset")?
+    pass.kernel = .ShrinkStream
+    pass.data[3u64] = start.to_u32()
+    let k = 0u64
+    while k < 32u64 {
+        pass.data.push(0u32)
+        k = k + 1u64
+    }
+    start * 4u64
+}
+
+/// Pack both directions of a shrinkwrap target's rigid space transform.
+priv fn shrink_pack_transform(space: TargetSpace) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(32u64)
+    let forward = Mat4.to_cols_array(space.to_target)
+    forward[15u64] = space.world_magnitude
+    let backward = Mat4.to_cols_array(space.to_mesh)
+    let i = 0u64
+    while i < 16u64 {
+        out.push(std.f32.to_bits(forward[i]))
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < 16u64 {
+        out.push(std.f32.to_bits(backward[j]))
+        j = j + 1u64
+    }
+    out
+}

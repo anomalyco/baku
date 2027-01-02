@@ -1,0 +1,466 @@
+namespace ba_core.blend_bridge.groups
+
+// Inline group *instances*, not datablocks. Socket addresses are local to
+// their owning node, so only node IDs need remapping. Keep original BHead
+// addresses for reading node-specific SDNA storage after inlining.
+
+pub struct Flat {
+    pub tree: ba_blend.NodeTree
+    pub original: Map<u64, u64>
+}
+
+priv fn gr_reachable(tree: ba_blend.NodeTree, roots: [u64]) -> Set<u64> {
+    let inputs = Map.new<u64, Vec<u64>>()
+    let i = 0u64
+    while i < tree.links.len() {
+        let muted = tree.links[i].muted
+        let to_node = tree.links[i].to_node
+        let from_node = tree.links[i].from_node
+        if !muted {
+            inputs.push_entry(to_node, from_node)
+        }
+        i = i + 1u64
+    }
+    let reachable = Set.new<u64>()
+    let pending = Vec.new<u64>()
+    for r in roots {
+        pending.push(r)
+    }
+    while pending.len() > 0u64 {
+        let id = pending.pop() ?? 0u64
+        if reachable.insert(id) {
+            match inputs.lookup(id) {
+                .Some(sources) => {
+                    for source in sources {
+                        pending.push(source)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    reachable
+}
+
+priv fn reachable_groups(file: ba_blend.Blend, tree: ba_blend.NodeTree, roots: [u64]) -> Vec<u64> {
+    let _ = file
+    let reachable = gr_reachable(tree, roots)
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].idname == "ShaderNodeGroup"
+            && (tree.nodes[i].flag & (1i32 << 9)) == 0i32
+            && tree.nodes[i].id != 0u64
+            && reachable.contains(tree.nodes[i].old) {
+            out.push(tree.nodes[i].id)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn gr_max_old(nodes: Vec<ba_blend.Node>) -> Option<u64> {
+    if nodes.is_empty() {
+        return .None
+    }
+    let best = 0u64
+    let i = 0u64
+    while i < nodes.len() {
+        if i == 0u64 || nodes[i].old > best {
+            best = nodes[i].old
+        }
+        i = i + 1u64
+    }
+    .Some(best)
+}
+
+priv fn gr_output_node(nodes: Vec<ba_blend.Node>) -> Option<ba_blend.Node> {
+    let found = false
+    let best_idx = 0u64
+    let best_key = 0i32
+    let i = 0u64
+    while i < nodes.len() {
+        if nodes[i].idname == "NodeGroupOutput" {
+            let key = nodes[i].flag & 0x40i32
+            if !found || key >= best_key {
+                found = true
+                best_key = key
+                best_idx = i
+            }
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return .None
+    }
+    nodes.get_cloned(best_idx)
+}
+
+priv fn has_group_cycle(file: ba_blend.Blend, tree: ba_blend.NodeTree, root: u64) -> bool {
+    let state = Map.new<u64, u8>()
+    let stack = Vec.new<(u64, bool)>()
+    let roots = [root]
+    let groups = reachable_groups(file, tree, roots)
+    for id in groups {
+        stack.push((id, false))
+    }
+    while stack.len() > 0u64 {
+        let top = stack.pop() ?? (0u64, false)
+        let id = top.0
+        let done = top.1
+        if done {
+            state.insert(id, 2u8)
+            continue
+        }
+        match state.lookup(id) {
+            .Some(st) => {
+                if st == 1u8 {
+                    return true
+                }
+                if st == 2u8 {
+                    continue
+                }
+            }
+            .None => {}
+        }
+        state.insert(id, 1u8)
+        stack.push((id, true))
+        let group_opt = Option<ba_blend.Value>.None
+        match file.get(id) {
+            .Some(v) => {
+                if v.ty == "bNodeTree" {
+                    group_opt = .Some(v)
+                }
+            }
+            .None => {}
+        }
+        if group_opt is .Some(group) {
+            let inner = ba_blend.NodeTree.from_value(group)
+            let out_opt = gr_output_node(inner.nodes)
+            if out_opt is .Some(output) {
+                let inner_roots = [output.old]
+                let group_ids = reachable_groups(file, inner, inner_roots)
+                for group_id in group_ids {
+                    stack.push((group_id, false))
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn flatten(file: ba_blend.Blend, tree: ba_blend.NodeTree, root: u64) -> Option<Flat> needs { ba_core.CoreOs } {
+    let has_group = false
+    let i = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].idname == "ShaderNodeGroup" {
+            has_group = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !has_group || has_group_cycle(file, tree, root) {
+        return .None
+    }
+    let flat = Flat {
+        tree: tree.clone(),
+        original: Map.new<u64, u64>(),
+    }
+    let .Some(next_start) = gr_max_old(tree.nodes) else {
+        return .None
+    }
+    let next = next_start
+    loop {
+        let roots = [root]
+        let reachable = gr_reachable(flat.tree, roots)
+        let index_opt = Option<u64>.None
+        let n = 0u64
+        while n < flat.tree.nodes.len() {
+            if flat.tree.nodes[n].idname == "ShaderNodeGroup"
+                && (flat.tree.nodes[n].flag & (1i32 << 9)) == 0i32
+                && reachable.contains(flat.tree.nodes[n].old) {
+                index_opt = .Some(n)
+                break
+            }
+            n = n + 1u64
+        }
+        let .Some(index) = index_opt else {
+            return .Some(flat)
+        }
+        let .Some(()) = inline(file, mut flat, index, mut next) else {
+            return .None
+        }
+    }
+}
+
+priv enum Source {
+    Link(u64, u64)
+    Default(ba_blend.Socket)
+}
+
+priv fn port(sockets: Vec<ba_blend.Socket>, identifier: str) -> Option<ba_blend.Socket> {
+    let i = 0u64
+    while i < sockets.len() {
+        if sockets[i].identifier == identifier {
+            return sockets.get_cloned(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn gr_find_socket_old(sockets: Vec<ba_blend.Socket>, old: u64) -> Option<ba_blend.Socket> {
+    let i = 0u64
+    while i < sockets.len() {
+        if sockets[i].old == old {
+            return sockets.get_cloned(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn gr_valid_link(l: ba_blend.Link) -> bool {
+    !l.muted && l.from_node != 0u64 && l.to_node != 0u64 && l.from_socket != 0u64 && l.to_socket != 0u64
+}
+
+priv fn gr_source(
+    l: ba_blend.Link,
+    remap: Map<u64, u64>,
+    inner: ba_blend.NodeTree,
+    group: ba_blend.Node,
+    into: Map<u64, ba_core.U64Pair>,
+) -> Option<Source> {
+    match remap.lookup(l.from_node) {
+        .Some(id) => {
+            return .Some(Source.Link(id, l.from_socket))
+        }
+        .None => {}
+    }
+    let found = false
+    let node_idx = 0u64
+    let i = 0u64
+    while i < inner.nodes.len() {
+        if inner.nodes[i].old == l.from_node && inner.nodes[i].idname == "NodeGroupInput" {
+            found = true
+            node_idx = i
+            break
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return .None
+    }
+    let .Some(node) = inner.nodes.get_cloned(node_idx) else {
+        return .None
+    }
+    let .Some(socket) = gr_find_socket_old(node.outputs, l.from_socket) else {
+        return .None
+    }
+    let .Some(input) = port(group.inputs, socket.identifier) else {
+        return .None
+    }
+    match into.lookup(input.old) {
+        .Some(pair) => .Some(Source.Link(pair.a, pair.b)),
+        .None => .Some(Source.Default(input.clone())),
+    }
+}
+
+priv fn scene_frame(file: ba_blend.Blend) -> f32 {
+    let globs = file.ids("GLOB")
+    let scenes = file.ids("SC")
+    let sc_opt = Option<ba_blend.Value>.None
+    if globs.len() > 0u64 {
+        if globs.get_cloned(0u64) is .Some(first) {
+            match first.follow("curscene") {
+                .Some(v) => {
+                    if v.ty == "Scene" {
+                        sc_opt = .Some(v)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    if sc_opt is .None && scenes.len() > 0u64 {
+        if scenes.get_cloned(0u64) is .Some(s) {
+            sc_opt = .Some(s)
+        }
+    }
+    match sc_opt {
+        .Some(s) => s.int("r.cfra").to_f32() + s.float("r.subframe"),
+        .None => 1.0f32,
+    }
+}
+
+priv fn inline(file: ba_blend.Blend, mut flat: Flat, index: u64, mut next: u64) -> Option<()> needs { ba_core.CoreOs } {
+    let group = try {
+        flat.tree.nodes.remove(index)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let group_val_opt = Option<ba_blend.Value>.None
+    match file.get(group.id) {
+        .Some(v) => {
+            if v.ty == "bNodeTree" {
+                group_val_opt = .Some(v)
+            }
+        }
+        .None => {}
+    }
+    let .Some(group_val) = group_val_opt else {
+        return .None
+    }
+    let inner = ba_blend.NodeTree.from_value(group_val)
+    ba_core.blend_bridge.animation.sample_node_tree(file, group_val, scene_frame(file), mut inner)
+    let output_opt = gr_output_node(inner.nodes)
+    let .Some(output) = output_opt else {
+        return .None
+    }
+    let remap = Map.new<u64, u64>()
+    for node in inner.nodes {
+        if !(node.idname == "NodeGroupInput" || node.idname == "NodeGroupOutput") {
+            let .Some(nx) = ba_core.checked_add_u64(next, 1u64) else {
+                return .None
+            }
+            next = nx
+            remap.insert(node.old, next)
+            flat.original.insert(next, node.old)
+        }
+    }
+    let into = Map.new<u64, ba_core.U64Pair>()
+    let outgoing = Vec.new<ba_blend.Link>()
+    let new_links = Vec.new<ba_blend.Link>()
+    let li = 0u64
+    while li < flat.tree.links.len() {
+        let .Some(link) = flat.tree.links.get_cloned(li) else {
+            return .None
+        }
+        if !link.muted {
+            if link.to_node == group.old {
+                into.insert(link.to_socket, ba_core.U64Pair { a: link.from_node, b: link.from_socket })
+            } else if link.from_node == group.old {
+                outgoing.push(move link)
+            } else {
+                new_links.push(move link)
+            }
+        }
+        li = li + 1u64
+    }
+    flat.tree.links = move new_links
+    let defaults = Vec.new<(ba_blend.Link, ba_blend.Socket)>()
+    let ili = 0u64
+    while ili < inner.links.len() {
+        let .Some(link) = inner.links.get_cloned(ili) else {
+            return .None
+        }
+        if gr_valid_link(link) {
+            if remap.lookup(link.to_node) is .Some(dst) {
+                let src_opt = gr_source(link, remap, inner, group, into)
+                let .Some(src) = src_opt else {
+                    return .None
+                }
+                let new_link = link.clone()
+                new_link.to_node = dst
+                match src {
+                    .Link(node, socket) => {
+                        new_link.from_node = node
+                        new_link.from_socket = socket
+                        flat.tree.links.push(move new_link)
+                    }
+                    .Default(value) => {
+                        defaults.push((move new_link, move value))
+                    }
+                }
+            }
+        }
+        ili = ili + 1u64
+    }
+    let oi = 0u64
+    while oi < outgoing.len() {
+        let .Some(link) = outgoing.get_cloned(oi) else {
+            return .None
+        }
+        let .Some(external) = gr_find_socket_old(group.outputs, link.from_socket) else {
+            return .None
+        }
+        let .Some(socket) = port(output.inputs, external.identifier) else {
+            return .None
+        }
+        let found_idx = Option<u64>.None
+        let j = 0u64
+        while j < inner.links.len() {
+            if inner.links.get_view(j) is .Some(cand) {
+                if gr_valid_link(cand) && cand.to_node == output.old && cand.to_socket == socket.old {
+                    found_idx = .Some(j)
+                    break
+                }
+            }
+            j = j + 1u64
+        }
+        let src = match found_idx {
+            .Some(idx) => {
+                let .Some(cand_link) = inner.links.get_cloned(idx) else {
+                    return .None
+                }
+                let src_inner = gr_source(cand_link, remap, inner, group, into)
+                let .Some(s) = src_inner else {
+                    return .None
+                }
+                s
+            }
+            .None => Source.Default(socket.clone()),
+        }
+        match src {
+            .Link(node, sock) => {
+                link.from_node = node
+                link.from_socket = sock
+                flat.tree.links.push(move link)
+            }
+            .Default(value) => {
+                defaults.push((move link, move value))
+            }
+        }
+        oi = oi + 1u64
+    }
+    for node in move inner.nodes {
+        if remap.lookup(node.old) is .Some(id) {
+            node.old = id
+            flat.tree.nodes.push(move node)
+        }
+    }
+    // Group defaults are real sources. Deleting the link would bypass
+    // reroutes, muted pass-throughs and numeric-to-emission conversion.
+    group.inputs.clear()
+    group.outputs.clear()
+    group.flag = 0i32
+    group.id = 0u64
+    for item in move defaults {
+        let link = item.0
+        let socket = item.1
+        let kind = match socket.default.clone() {
+            .Float(_) => "ShaderNodeValue"
+            .Int(_) => "ShaderNodeValue"
+            .Bool(_) => "ShaderNodeValue"
+            .Color(_) => "ShaderNodeRGB"
+            .Vector(_) => "ShaderNodeRGB"
+            _ => continue
+        }
+        let .Some(nx) = ba_core.checked_add_u64(next, 1u64) else {
+            return .None
+        }
+        next = nx
+        let constant = group.clone()
+        constant.idname = kind
+        constant.old = next
+        socket.is_input = false
+        socket.is_output = true
+        socket.linked = true
+        link.from_node = next
+        link.from_socket = socket.old
+        constant.outputs.push(move socket)
+        flat.tree.nodes.push(move constant)
+        flat.tree.links.push(move link)
+    }
+    .Some(())
+}

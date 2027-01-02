@@ -1,0 +1,146 @@
+namespace ba_core.blend_bridge.smooth_modifier
+
+// MOD_smooth.cc: repeated edge-midpoint averaging with optional vertex mask.
+
+priv const INVERT: i64 = 1i64
+priv const X: i64 = 2i64
+priv const Y: i64 = 4i64
+priv const Z: i64 = 8i64
+
+pub fn apply(raw: ba_blend.Value, _owner: ba_blend.Object, file: ba_blend.Blend, mesh: ba_blend.Mesh) -> Option<ba_blend.Mesh> {
+    if raw.ty != "SmoothModifierData" {
+        return .None
+    }
+    let flag = raw.int("flag")
+    if (flag & (~(INVERT | X | Y | Z))) != 0i64 {
+        return .None
+    }
+    let fac = raw.float("fac")
+    let repeat = raw.int("repeat")
+    if !std.f32.is_finite(fac) || repeat < 0i64 {
+        return .None
+    }
+    let output = mesh.clone()
+    if fac == 0.0f32 || (flag & (X | Y | Z)) == 0i64 {
+        return .Some(output)
+    }
+    match ba_core.blend_bridge.stack_geometry.edges(mut output) {
+        .Ok(_) => {}
+        .Err(_) => return .None,
+    }
+    let n = output.positions.len()
+    let group_name = raw.string("defgrp_name")
+    let group: Option<u64> = .None
+    if !group_name.is_empty() {
+        for gi in 0u64..output.vertex_groups.len() {
+            if output.vertex_groups[gi] == group_name {
+                group = .Some(gi)
+                break
+            }
+        }
+    }
+    let has_deform = false
+    if file.get(output.old) is .Some(m) {
+        if m.ptr("dvert") != 0u64 {
+            has_deform = true
+        } else {
+            let layers1 = m.array("vert_data.layers")
+            for li in 0u64..layers1.len() {
+                let l = layers1[li]
+                if l.int("type") == 2i64 && l.ptr("data") != 0u64 {
+                    has_deform = true
+                    break
+                }
+            }
+            if !has_deform {
+                let layers2 = m.array("vdata.layers")
+                for li in 0u64..layers2.len() {
+                    let l = layers2[li]
+                    if l.int("type") == 2i64 && l.ptr("data") != 0u64 {
+                        has_deform = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let use_dverts = group is .Some(_) && has_deform
+    if use_dverts && output.weights.len() != n {
+        return .None
+    }
+    let invert = (flag & INVERT) != 0i64
+    let edges: Vec<[i32; 2]> = output.edges.clone()
+    let accum = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let counts = Vec.filled<u32>(n, 0u32)
+    for _rep in 0u64..repeat.to_u64() {
+        for ri in 0u64..n {
+            accum[ri] = [0.0f32, 0.0f32, 0.0f32]
+            counts[ri] = 0u32
+        }
+        for ei in 0u64..edges.len() {
+            let a0 = edges[ei][0]
+            let b0 = edges[ei][1]
+            if a0 < 0i32 || b0 < 0i32 || a0.to_u64() >= n || b0.to_u64() >= n {
+                return .None
+            }
+            let a = a0.to_u64()
+            let b = b0.to_u64()
+            let pa = output.positions[a]
+            let pb = output.positions[b]
+            let m0 = (pa[0] + pb[0]) * 0.5f32
+            let m1 = (pa[1] + pb[1]) * 0.5f32
+            let m2 = (pa[2] + pb[2]) * 0.5f32
+            accum[a][0] = accum[a][0] + m0
+            accum[a][1] = accum[a][1] + m1
+            accum[a][2] = accum[a][2] + m2
+            accum[b][0] = accum[b][0] + m0
+            accum[b][1] = accum[b][1] + m1
+            accum[b][2] = accum[b][2] + m2
+            counts[a] = counts[a] + 1u32
+            counts[b] = counts[b] + 1u32
+        }
+        for v in 0u64..n {
+            let avg0 = 0.0f32
+            let avg1 = 0.0f32
+            let avg2 = 0.0f32
+            if counts[v] > 0u32 {
+                let inv = 1.0f32 / counts[v].to_f32()
+                avg0 = accum[v][0] * inv
+                avg1 = accum[v][1] * inv
+                avg2 = accum[v][2] * inv
+            }
+            let f_vgroup = 1.0f32
+            if use_dverts {
+                if group is .Some(g) {
+                    let w = 0.0f32
+                    let wi = 0u64
+                    while wi < output.weights[v].len() {
+                        if output.weights[v][wi].0.to_u64() == g {
+                            w = output.weights[v][wi].1
+                            break
+                        }
+                        wi += 1u64
+                    }
+                    if invert {
+                        f_vgroup = 1.0f32 - w
+                    } else {
+                        f_vgroup = w
+                    }
+                }
+            }
+            if f_vgroup <= 0.0f32 {
+                continue
+            }
+            let f_new = f_vgroup * fac
+            let f_orig = 1.0f32 - f_new
+            let p = output.positions[v]
+            let nx = if (flag & X) != 0i64 { f_orig * p[0] + f_new * avg0 } else { p[0] }
+            let ny = if (flag & Y) != 0i64 { f_orig * p[1] + f_new * avg1 } else { p[1] }
+            let nz = if (flag & Z) != 0i64 { f_orig * p[2] + f_new * avg2 } else { p[2] }
+            output.positions[v] = [nx, ny, nz]
+        }
+    }
+    output.normals.clear()
+    output.custom_normals = .None
+    .Some(output)
+}

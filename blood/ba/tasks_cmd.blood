@@ -441,7 +441,7 @@ priv fn tskc_run_inner(
     tokens: Vec<str>,
     config: ba_protocol.BaConfig,
 ) -> Result<std.json.Value, CliError>
-    needs { std.sys.Host, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, ba_supervisor.SupOs, std.sys.FsSys, ba_host.HostOs, ba_core.CoreOs } {
     let want_help = false
     for t in tokens.clone() {
         if t == "--help" || t == "-h" {
@@ -741,7 +741,7 @@ priv fn tskc_list_of_strings(items: Vec<str>) -> std.json.Value {
 }
 
 pub fn exec_tasks(g: Globals, cmd: str, args: Vec<str>) -> i32
-    needs { std.sys.Host, std.sys.Threads, ba_bridge.Bridge, ba_supervisor.SupOs } {
+    needs { std.sys.Host, std.sys.Threads, ba_supervisor.SupOs, std.sys.FsSys, ba_ext.ExtOs, ba_host.HostOs, ba_core.CoreOs } {
     let cfg_res = cli_load_config()
     let cfg = match cfg_res {
         .Ok(c) => c

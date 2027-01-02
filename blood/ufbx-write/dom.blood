@@ -1,0 +1,198 @@
+namespace ufbx_write
+
+// FBX 7.x DOM node/property model and binary header/footer hash helpers.
+
+pub enum FbxProp {
+    Bool(bool)
+    Char(u8)
+    ObjName { name: str, class_name: str }
+    I16(i16)
+    I32(i32)
+    I64(i64)
+    F32(f32)
+    F64(f64)
+    Str(str)
+    Raw(Vec<u8>)
+    BoolArr(Vec<bool>)
+    I32Arr(Vec<i32>)
+    I64Arr(Vec<i64>)
+    F32Arr(Vec<f32>)
+    F64Arr(Vec<f64>)
+}
+
+pub struct FbxNode {
+    pub name: str = ""
+    pub props: Vec<FbxProp> = []
+    pub children: Vec<FbxNode> = []
+    pub force_block: bool = false
+}
+
+pub fn FbxNode.new(name: str) -> FbxNode {
+    FbxNode { name: name.clone() }
+}
+
+pub fn FbxNode.push_prop(mut n: FbxNode, move prop: FbxProp) {
+    n.props.push(move prop)
+}
+
+pub fn FbxNode.push_child(mut n: FbxNode, move child: FbxNode) {
+    n.children.push(move child)
+}
+
+pub fn FbxNode.p_bool(mut n: FbxNode, v: bool) {
+    n.push_prop(FbxProp.Bool(v))
+}
+
+pub fn FbxNode.p_char(mut n: FbxNode, v: u8) {
+    n.push_prop(FbxProp.Char(v))
+}
+
+pub fn FbxNode.p_obj_name(mut n: FbxNode, name: str, class_name: str) {
+    n.push_prop(FbxProp.ObjName { name: name.clone(), class_name: class_name.clone() })
+}
+
+pub fn FbxNode.p_i16(mut n: FbxNode, v: i16) {
+    n.push_prop(FbxProp.I16(v))
+}
+
+pub fn FbxNode.p_i32(mut n: FbxNode, v: i32) {
+    n.push_prop(FbxProp.I32(v))
+}
+
+pub fn FbxNode.p_i64(mut n: FbxNode, v: i64) {
+    n.push_prop(FbxProp.I64(v))
+}
+
+pub fn FbxNode.p_f32(mut n: FbxNode, v: f32) {
+    n.push_prop(FbxProp.F32(v))
+}
+
+pub fn FbxNode.p_f64(mut n: FbxNode, v: f64) {
+    n.push_prop(FbxProp.F64(v))
+}
+
+pub fn FbxNode.p_str(mut n: FbxNode, s: str) {
+    n.push_prop(FbxProp.Str(s.clone()))
+}
+
+pub fn FbxNode.p_raw(mut n: FbxNode, move bytes: Vec<u8>) {
+    n.push_prop(FbxProp.Raw(move bytes))
+}
+
+pub fn FbxNode.p_bool_arr(mut n: FbxNode, move values: Vec<bool>) {
+    n.push_prop(FbxProp.BoolArr(move values))
+}
+
+pub fn FbxNode.p_i32_arr(mut n: FbxNode, move values: Vec<i32>) {
+    n.push_prop(FbxProp.I32Arr(move values))
+}
+
+pub fn FbxNode.p_i64_arr(mut n: FbxNode, move values: Vec<i64>) {
+    n.push_prop(FbxProp.I64Arr(move values))
+}
+
+pub fn FbxNode.p_f32_arr(mut n: FbxNode, move values: Vec<f32>) {
+    n.push_prop(FbxProp.F32Arr(move values))
+}
+
+pub fn FbxNode.p_f64_arr(mut n: FbxNode, move values: Vec<f64>) {
+    n.push_prop(FbxProp.F64Arr(move values))
+}
+
+pub struct FbxDoc {
+    pub version: u32 = 7400
+    pub nodes: Vec<FbxNode> = []
+}
+
+pub fn FbxDoc.new(version: u32) -> FbxDoc {
+    FbxDoc { version: version }
+}
+
+pub fn FbxDoc.push_node(mut d: FbxDoc, move node: FbxNode) {
+    d.nodes.push(move node)
+}
+
+// Binary object-name form: name followed by NUL, SOH, class name.
+pub fn fbx_object_name(name: str, class_name: str) -> str {
+    let out: str = ""
+    out.push(name)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push(class_name)
+    out
+}
+
+priv const DOM_MAGIC_ORDER: [u8; 16] = [
+    0x11u8, 0x12u8, 0x05u8, 0x06u8, 0x0bu8, 0x0cu8, 0x08u8, 0x09u8,
+    0x14u8, 0x15u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x0eu8, 0x0fu8,
+]
+
+priv const DOM_FILEID_KEY: [u8; 16] = [
+    0x18u8, 0xb3u8, 0x1au8, 0xeau8, 0x86u8, 0x24u8, 0xfcu8, 0xc3u8,
+    0x8eu8, 0xc9u8, 0x80u8, 0x23u8, 0x97u8, 0x25u8, 0xc2u8, 0xffu8,
+]
+
+priv const DOM_FOOTER_KEY: [u8; 16] = [
+    0xfau8, 0xbcu8, 0x9bu8, 0x09u8, 0xd0u8, 0xc9u8, 0xe4u8, 0x67u8,
+    0xb1u8, 0x76u8, 0xcau8, 0x82u8, 0x1du8, 0xffu8, 0x19u8, 0x78u8,
+]
+
+priv fn dom_time_byte(time_str: str, index: u8) -> u8 {
+    let at: u64 = index.to_u64()
+    if at < time_str.len() {
+        time_str.byte(at)
+    } else {
+        0u8
+    }
+}
+
+pub fn fbx_compute_file_id(time_str: str) -> [u8; 16] {
+    let magic: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        magic[i] = dom_time_byte(time_str, DOM_MAGIC_ORDER[i])
+        i += 1u64
+    }
+    i = 1u64
+    while i < 16u64 {
+        magic[i] = magic[i] ^ magic[i - 1u64]
+        i += 1u64
+    }
+    i = 0u64
+    while i < 16u64 {
+        magic[i] = magic[i] ^ DOM_FILEID_KEY[i]
+        i += 1u64
+    }
+    magic
+}
+
+pub fn fbx_compute_footer_code(file_id: [u8; 16], time_str: str) -> [u8; 16] {
+    let _ = file_id
+    let magic: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        magic[i] = dom_time_byte(time_str, DOM_MAGIC_ORDER[i])
+        i += 1u64
+    }
+    i = 2u64
+    while i < 16u64 {
+        magic[i] = magic[i] ^ magic[i - 2u64]
+        i += 1u64
+    }
+    i = 0u64
+    while i < 16u64 {
+        magic[i] = magic[i] ^ dom_time_byte(time_str, DOM_MAGIC_ORDER[i])
+        i += 1u64
+    }
+    i = 1u64
+    while i < 16u64 {
+        magic[i] = magic[i] ^ magic[i - 1u64]
+        i += 1u64
+    }
+    i = 0u64
+    while i < 16u64 {
+        magic[i] = magic[i] ^ DOM_FOOTER_KEY[i]
+        i += 1u64
+    }
+    magic
+}

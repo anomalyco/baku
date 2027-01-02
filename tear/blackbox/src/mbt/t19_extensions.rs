@@ -40,7 +40,7 @@ state_slots = ["demo.min.slot"]
 const DEMO_PACKAGE: &str = r#"Package {
     name: "demo_min"
     version: "1.0.0"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     ffi: Ffi { symbols: ["@indirect", "ba_ext_*", "mine_*"] }
 }
 "#;
@@ -416,7 +416,7 @@ fn build_fixture() -> Result<Fixtures, String> {
     let blood = bins
         .blood
         .clone()
-        .ok_or_else(|| "blood 0.0.28 compiler not found".to_owned())?;
+        .ok_or_else(|| "blood 0.0.30 compiler not found".to_owned())?;
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let cache = tmp.path().join("bcache");
     fs::create_dir_all(&cache).map_err(|e| e.to_string())?;

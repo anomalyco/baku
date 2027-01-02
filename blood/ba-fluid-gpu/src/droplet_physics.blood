@@ -1,0 +1,1292 @@
+namespace ba_fluid_gpu.droplet_physics
+
+// SOTA polydisperse droplet fragmentation, drag, deformation, and packing physics.
+// Pure Blood 0.0.30; all PRNG/hash arithmetic uses explicit wrapping operations.
+
+pub const RHO_AIR: f32 = 1.2f32
+pub const MU_AIR: f32 = 1.81e-5f32
+pub const BALLISTIC_DROPLET_BYTES: u64 = 48u64
+pub const BALLISTIC_DROPLET_EXACT_STRETCH_BYTES: u64 = 52u64
+
+pub const DROP_FLAG_EXACT_STRETCH: u8 = 1u8
+pub const DROP_FLAG_FRAGMENT: u8 = 2u8
+pub const DROP_FLAG_LIGAMENT_TAIL: u8 = 4u8
+pub const DROP_FLAG_IMPACT_WET: u8 = 8u8
+pub const DROP_FLAG_SUBMERGED: u8 = 16u8
+pub const DROP_FLAG_KNOWN_MASK: u8 = 31u8
+
+pub const ORIENT_IDENTITY: u32 = (512u32 << 2u32) | (512u32 << 12u32) | (512u32 << 22u32)
+
+priv const PI_F64: f64 = 3.14159265358979323846f64
+priv const SQRT2_F64: f64 = 1.41421356237309504880f64
+priv const INV_SQRT2_F64: f64 = 0.70710678118654752440f64
+priv const FOUR_THIRDS_PI_F64: f64 = 4.18879020478639098462f64
+
+// ---------------------------------------------------------------------------
+// f16 bit helpers
+// ---------------------------------------------------------------------------
+
+priv fn f32_to_f16_bits(v: f32) -> u16 {
+    let h: f16 = std.f32.to_f16(v)
+    std.f16.to_bits(h)
+}
+
+priv fn f16_bits_to_f32(b: u16) -> f32 {
+    let h: f16 = std.f16.from_bits(b)
+    std.f16.to_f32(h)
+}
+
+pub fn pack_osc_phase(rad: f32) -> u16 {
+    if !std.f32.is_finite(rad) {
+        return 0u16
+    }
+    let turns = rad.to_f64() / (2.0f64 * PI_F64)
+    let scaled = turns * 65536.0f64
+    let wrapped = scaled - std.f64.floor(scaled / 65536.0f64) * 65536.0f64
+    let rounded = std.f64.round(wrapped)
+    let m = rounded - std.f64.floor(rounded / 65536.0f64) * 65536.0f64
+    let code = m.to_i32() & 65535i32
+    code.to_u16()
+}
+
+pub fn unpack_osc_phase(code: u16) -> f32 {
+    let turns = code.to_f64() / 65536.0f64
+    (turns * 2.0f64 * PI_F64).to_f32()
+}
+
+// ---------------------------------------------------------------------------
+// Canonical BallisticDroplet (48 B packed LE AoS)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct BallisticDroplet {
+    pub centre: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub velocity: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub r_eq: f32 = 0.0f32
+    pub orientation: u32 = ORIENT_IDENTITY
+    pub stretch_qx: i16 = 0i16
+    pub stretch_qy: i16 = 0i16
+    pub archetype_id: u8 = 0u8
+    pub flags: u8 = 0u8
+    pub osc_phase: u16 = 0u16
+    pub osc_amp_f16: u16 = 0u16
+    pub age_f16: u16 = 0u16
+    pub id: u32 = 0u32
+}
+
+pub fn pack_quat_smallest3(q_xyzw: [f32; 4]) -> u32 {
+    let w = q_xyzw[3].to_f64()
+    let x = q_xyzw[0].to_f64()
+    let y = q_xyzw[1].to_f64()
+    let z = q_xyzw[2].to_f64()
+    let n2 = w * w + x * x + y * y + z * z
+    if !std.f64.is_finite(n2) || n2 <= 1.0e-30f64 {
+        return ORIENT_IDENTITY
+    }
+    let inv = 1.0f64 / std.f64.sqrt(n2)
+    let q: [f64; 4] = [w * inv, x * inv, y * inv, z * inv]
+    let k: u64 = 0u64
+    let max_abs = std.f64.abs(q[0])
+    let i: u64 = 1u64
+    while i < 4u64 {
+        let a = std.f64.abs(q[i])
+        if a > max_abs {
+            max_abs = a
+            k = i
+        }
+        i += 1u64
+    }
+    let sign = if q[k] < 0.0f64 { -1.0f64 } else { 1.0f64 }
+    let c: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let ci: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 4u64 {
+        if j != k {
+            c[ci] = q[j] * sign
+            ci += 1u64
+        }
+        j += 1u64
+    }
+    let u0 = pack_smallest3_coord(c[0])
+    let u1 = pack_smallest3_coord(c[1])
+    let u2 = pack_smallest3_coord(c[2])
+    k.to_u32() | (u0 << 2u32) | (u1 << 12u32) | (u2 << 22u32)
+}
+
+priv fn pack_smallest3_coord(c: f64) -> u32 {
+    let f = (c * SQRT2_F64 + 1.0f64) * 1023.0f64 / 2.0f64
+    let r = std.f64.round(f)
+    let cl = ba_fluid_gpu.clamp_f64(r, 0.0f64, 1023.0f64)
+    cl.to_i32().to_u32()
+}
+
+pub fn unpack_quat_smallest3(bits: u32) -> [f32; 4] {
+    let k = bits & 3u32
+    let c: [f64; 3] = [
+        decode_smallest3_coord((bits >> 2u32) & 1023u32),
+        decode_smallest3_coord((bits >> 12u32) & 1023u32),
+        decode_smallest3_coord((bits >> 22u32) & 1023u32),
+    ]
+    let sum_sq = c[0] * c[0] + c[1] * c[1] + c[2] * c[2]
+    let missing = std.f64.sqrt(std.f64.max(0.0f64, 1.0f64 - sum_sq))
+    let q: [f64; 4] = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    let ci: u64 = 0u64
+    let idx: u64 = 0u64
+    let k64 = k.to_u64()
+    while idx < 4u64 {
+        if idx == k64 {
+            q[idx] = missing
+        } else {
+            q[idx] = c[ci]
+            ci += 1u64
+        }
+        idx += 1u64
+    }
+    let n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+    if !std.f64.is_finite(n2) || n2 <= 1.0e-30f64 {
+        return [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    }
+    let inv = 1.0f64 / std.f64.sqrt(n2)
+    [
+        (q[1] * inv).to_f32(),
+        (q[2] * inv).to_f32(),
+        (q[3] * inv).to_f32(),
+        (q[0] * inv).to_f32(),
+    ]
+}
+
+priv fn decode_smallest3_coord(u: u32) -> f64 {
+    let f = (2.0f64 * u.to_f64() / 1023.0f64) - 1.0f64
+    f * INV_SQRT2_F64
+}
+
+pub fn try_pack_stretch_q10(sx: f32, sy: f32) -> Option<(i16, i16)> {
+    if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) || sx <= 0.0f32 || sy <= 0.0f32 {
+        return .None
+    }
+    let fx = std.f64.round(std.f64.log2(sx.to_f64()) * 1024.0f64)
+    let fy = std.f64.round(std.f64.log2(sy.to_f64()) * 1024.0f64)
+    if !std.f64.is_finite(fx) || !std.f64.is_finite(fy) {
+        return .None
+    }
+    if fx < -32768.0f64 || fx > 32767.0f64 || fy < -32768.0f64 || fy > 32767.0f64 {
+        return .None
+    }
+    let qx = fx.to_i32().to_i16()
+    let qy = fy.to_i32().to_i16()
+    let sxd = std.f64.exp2(qx.to_i32().to_f64() / 1024.0f64)
+    let syd = std.f64.exp2(qy.to_i32().to_f64() / 1024.0f64)
+    let szd = 1.0f64 / (sxd * syd)
+    let sxf = sxd.to_f32()
+    let syf = syd.to_f32()
+    let szf = szd.to_f32()
+    if !std.f32.is_finite(sxf) || !std.f32.is_finite(syf) || !std.f32.is_finite(szf) {
+        return .None
+    }
+    if sxf <= 0.0f32 || syf <= 0.0f32 || szf <= 0.0f32 {
+        return .None
+    }
+    .Some((qx, qy))
+}
+
+pub fn unpack_stretch_q10(qx: i16, qy: i16) -> [f32; 3] fails { ba_fluid_gpu.FluidError } {
+    let sxd = std.f64.exp2(qx.to_i32().to_f64() / 1024.0f64)
+    let syd = std.f64.exp2(qy.to_i32().to_f64() / 1024.0f64)
+    let szd = 1.0f64 / (sxd * syd)
+    let sxf = sxd.to_f32()
+    let syf = syd.to_f32()
+    let szf = szd.to_f32()
+    if !std.f32.is_finite(sxf) || !std.f32.is_finite(syf) || !std.f32.is_finite(szf) {
+        fail ba_fluid_gpu.err_config("stretch Q10 decode is non-finite")
+    }
+    if sxf <= 0.0f32 || syf <= 0.0f32 || szf <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("stretch Q10 decode is non-positive")
+    }
+    [sxf, syf, szf]
+}
+
+pub fn try_encode_radii_log2_q11(radii: [f32]) -> Option<(f32, Vec<u16>)> {
+    if radii.len() == 0u64 {
+        let empty: Vec<u16> = []
+        return .Some((1.0f32, empty))
+    }
+    let r_min = std.f32.MAX
+    for r in radii {
+        if !std.f32.is_finite(r) || r <= 0.0f32 {
+            return .None
+        }
+        if r < r_min {
+            r_min = r
+        }
+    }
+    let codes = Vec.with_capacity<u16>(radii.len())
+    for r in radii {
+        let ratio = r.to_f64() / r_min.to_f64()
+        let q = std.f64.round(std.f64.log2(ratio) * 2048.0f64)
+        if !std.f64.is_finite(q) || q < 0.0f64 || q > 65535.0f64 {
+            return .None
+        }
+        codes.push(q.to_i32().to_u16())
+    }
+    .Some((r_min, move codes))
+}
+
+pub fn decode_radii_log2_q11(r_min: f32, codes: [u16]) -> Vec<f32> fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(r_min) || r_min <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("log2 Q11 radius base must be finite and positive")
+    }
+    let out = Vec.with_capacity<f32>(codes.len())
+    for code in codes {
+        let exponent = code.to_f64() / 2048.0f64
+        let r = (r_min.to_f64() * std.f64.exp2(exponent)).to_f32()
+        if !std.f32.is_finite(r) || r <= 0.0f32 {
+            fail ba_fluid_gpu.err_config("log2 Q11 radius decode is non-finite or non-positive")
+        }
+        out.push(r)
+    }
+    move out
+}
+
+pub fn BallisticDroplet.osc_amp(d: BallisticDroplet) -> f32 {
+    f16_bits_to_f32(d.osc_amp_f16)
+}
+
+pub fn BallisticDroplet.age(d: BallisticDroplet) -> f32 {
+    f16_bits_to_f32(d.age_f16)
+}
+
+pub fn BallisticDroplet.set_osc_amp(mut d: BallisticDroplet, value: f32) {
+    d.osc_amp_f16 = f32_to_f16_bits(value)
+}
+
+pub fn BallisticDroplet.set_age(mut d: BallisticDroplet, seconds: f32) {
+    d.age_f16 = f32_to_f16_bits(seconds)
+}
+
+pub fn BallisticDroplet.from_sphere(s: ba_fluid_gpu.BallisticSphere, id: u32) -> BallisticDroplet {
+    BallisticDroplet {
+        centre: s.centre,
+        velocity: s.velocity,
+        r_eq: s.radius,
+        orientation: ORIENT_IDENTITY,
+        id: id,
+    }
+}
+
+pub fn BallisticDroplet.to_sphere(d: BallisticDroplet) -> ba_fluid_gpu.BallisticSphere {
+    ba_fluid_gpu.BallisticSphere {
+        centre: d.centre,
+        radius: d.r_eq,
+        velocity: d.velocity,
+    }
+}
+
+pub fn BallisticDroplet.volume(d: BallisticDroplet) -> f64 {
+    let r = d.r_eq.to_f64()
+    FOUR_THIRDS_PI_F64 * r * r * r
+}
+
+pub fn BallisticDroplet.max_radius(d: BallisticDroplet) -> f32 {
+    let s = unpack_stretch_q10(d.stretch_qx, d.stretch_qy) ?? [1.0f32, 1.0f32, 1.0f32]
+    let m = std.f32.max(s[0], std.f32.max(s[1], s[2]))
+    d.r_eq * m
+}
+
+pub fn BallisticDroplet.validate(d: BallisticDroplet) fails { ba_fluid_gpu.FluidError } {
+    if !ba_fluid_gpu.v3_finite(d.centre) {
+        fail ba_fluid_gpu.err_config("BallisticDroplet centre is non-finite")
+    }
+    if !ba_fluid_gpu.v3_finite(d.velocity) {
+        fail ba_fluid_gpu.err_config("BallisticDroplet velocity is non-finite")
+    }
+    if !std.f32.is_finite(d.r_eq) || d.r_eq < 0.0f32 {
+        fail ba_fluid_gpu.err_config("BallisticDroplet r_eq must be finite and non-negative")
+    }
+    if d.archetype_id.to_u32() >= ba_fluid_gpu.droplet_bank.ARCHETYPE_COUNT {
+        fail ba_fluid_gpu.err_config("BallisticDroplet archetype_id ${d.archetype_id} out of range 0..15")
+    }
+    if (d.flags & 224u8) != 0u8 {
+        fail ba_fluid_gpu.err_config("BallisticDroplet flags use reserved bits 5..7")
+    }
+    unpack_stretch_q10(d.stretch_qx, d.stretch_qy)?
+    let amp = f16_bits_to_f32(d.osc_amp_f16)
+    if !std.f32.is_finite(amp) {
+        fail ba_fluid_gpu.err_config("BallisticDroplet osc_amp is non-finite")
+    }
+    let age = f16_bits_to_f32(d.age_f16)
+    if !std.f32.is_finite(age) || age < 0.0f32 {
+        fail ba_fluid_gpu.err_config("BallisticDroplet age must be finite and non-negative")
+    }
+}
+
+pub fn BallisticDroplet.encode_le(d: BallisticDroplet, mut out: std.bytes.Bytes) {
+    out.push_u32_le(std.f32.to_bits(d.centre[0]))
+    out.push_u32_le(std.f32.to_bits(d.centre[1]))
+    out.push_u32_le(std.f32.to_bits(d.centre[2]))
+    out.push_u32_le(std.f32.to_bits(d.velocity[0]))
+    out.push_u32_le(std.f32.to_bits(d.velocity[1]))
+    out.push_u32_le(std.f32.to_bits(d.velocity[2]))
+    out.push_u32_le(std.f32.to_bits(d.r_eq))
+    out.push_u32_le(d.orientation)
+    out.push_u16_le((std.i32.cast_unsigned(d.stretch_qx.to_i32()) & 0xffffu32).to_u16())
+    out.push_u16_le((std.i32.cast_unsigned(d.stretch_qy.to_i32()) & 0xffffu32).to_u16())
+    out.push_byte(d.archetype_id)
+    out.push_byte(d.flags)
+    out.push_u16_le(d.osc_phase)
+    out.push_u16_le(d.osc_amp_f16)
+    out.push_u16_le(d.age_f16)
+    out.push_u32_le(d.id)
+}
+
+pub fn BallisticDroplet.decode_le(bytes: [u8], at: u64) -> BallisticDroplet fails { ba_fluid_gpu.FluidError } {
+    if at > bytes.len() || bytes.len() - at < BALLISTIC_DROPLET_BYTES {
+        fail ba_fluid_gpu.err_config("truncated 48-byte BallisticDroplet")
+    }
+    let d = BallisticDroplet {
+        centre: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, at)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 4u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 8u64)),
+        ],
+        velocity: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 12u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 16u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 20u64)),
+        ],
+        r_eq: std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 24u64)),
+        orientation: std.bytes.load_u32_le(bytes, at + 28u64),
+        stretch_qx: std.bytes.load_i16_le(bytes, at + 32u64),
+        stretch_qy: std.bytes.load_i16_le(bytes, at + 34u64),
+        archetype_id: bytes[at + 36u64],
+        flags: bytes[at + 37u64],
+        osc_phase: std.bytes.load_u16_le(bytes, at + 38u64),
+        osc_amp_f16: std.bytes.load_u16_le(bytes, at + 40u64),
+        age_f16: std.bytes.load_u16_le(bytes, at + 42u64),
+        id: std.bytes.load_u32_le(bytes, at + 44u64),
+    }
+    d.validate()?
+    d
+}
+
+pub fn encode_droplets_48(ds: [BallisticDroplet]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(ds.len() * BALLISTIC_DROPLET_BYTES)
+    for d in ds {
+        d.encode_le(mut out)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_droplets_48(bytes: [u8]) -> Vec<BallisticDroplet> fails { ba_fluid_gpu.FluidError } {
+    if bytes.len() % BALLISTIC_DROPLET_BYTES != 0u64 {
+        fail ba_fluid_gpu.err_config("48-byte droplet buffer length is not a multiple of 48")
+    }
+    let n = bytes.len() / BALLISTIC_DROPLET_BYTES
+    let out = Vec.with_capacity<BallisticDroplet>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let d = BallisticDroplet.decode_le(bytes, i * BALLISTIC_DROPLET_BYTES)?
+        out.push(d)
+        i += 1u64
+    }
+    move out
+}
+
+pub fn encode_droplet_52(d: BallisticDroplet, mut out: std.bytes.Bytes) {
+    let s = unpack_stretch_q10(d.stretch_qx, d.stretch_qy) ?? [1.0f32, 1.0f32, 1.0f32]
+    out.push_u32_le(std.f32.to_bits(d.centre[0]))
+    out.push_u32_le(std.f32.to_bits(d.centre[1]))
+    out.push_u32_le(std.f32.to_bits(d.centre[2]))
+    out.push_u32_le(std.f32.to_bits(d.velocity[0]))
+    out.push_u32_le(std.f32.to_bits(d.velocity[1]))
+    out.push_u32_le(std.f32.to_bits(d.velocity[2]))
+    out.push_u32_le(std.f32.to_bits(d.r_eq))
+    out.push_u32_le(d.orientation)
+    out.push_u32_le(std.f32.to_bits(s[0]))
+    out.push_u32_le(std.f32.to_bits(s[1]))
+    out.push_byte(d.archetype_id)
+    out.push_byte(d.flags | DROP_FLAG_EXACT_STRETCH)
+    out.push_u16_le(d.osc_phase)
+    out.push_u16_le(d.osc_amp_f16)
+    out.push_u16_le(d.age_f16)
+    out.push_u32_le(d.id)
+}
+
+pub fn decode_droplet_52(bytes: [u8], at: u64) -> BallisticDroplet fails { ba_fluid_gpu.FluidError } {
+    if at > bytes.len() || bytes.len() - at < BALLISTIC_DROPLET_EXACT_STRETCH_BYTES {
+        fail ba_fluid_gpu.err_config("truncated 52-byte BallisticDroplet")
+    }
+    let sx = std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 32u64))
+    let sy = std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 36u64))
+    if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) || sx <= 0.0f32 || sy <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("52-byte droplet exact stretch is invalid")
+    }
+    let sz = (1.0f64 / (sx.to_f64() * sy.to_f64())).to_f32()
+    if !std.f32.is_finite(sz) || sz <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("52-byte droplet exact stretch z is invalid")
+    }
+    let packed = try_pack_stretch_q10(sx, sy)
+    let pair = (0i16, 0i16)
+    if packed is .Some(pp) {
+        pair = pp
+    } else {
+        fail ba_fluid_gpu.err_config("52-byte droplet exact stretch exceeds Q10 range")
+    }
+    let d = BallisticDroplet {
+        centre: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, at)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 4u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 8u64)),
+        ],
+        velocity: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 12u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 16u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 20u64)),
+        ],
+        r_eq: std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 24u64)),
+        orientation: std.bytes.load_u32_le(bytes, at + 28u64),
+        stretch_qx: pair.0,
+        stretch_qy: pair.1,
+        archetype_id: bytes[at + 40u64],
+        flags: bytes[at + 41u64],
+        osc_phase: std.bytes.load_u16_le(bytes, at + 42u64),
+        osc_amp_f16: std.bytes.load_u16_le(bytes, at + 44u64),
+        age_f16: std.bytes.load_u16_le(bytes, at + 46u64),
+        id: std.bytes.load_u32_le(bytes, at + 48u64),
+    }
+    d.validate()?
+    d
+}
+
+// ---------------------------------------------------------------------------
+// Row-major 3x4 affine transforms & quaternion minimal rotation
+// ---------------------------------------------------------------------------
+
+priv fn to_transform_3x4_impl(d: BallisticDroplet, s: [f32; 3]) -> [f32; 12] fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(s[0]) || !std.f32.is_finite(s[1]) || !std.f32.is_finite(s[2]) || s[0] <= 0.0f32 || s[1] <= 0.0f32 || s[2] <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("transform: stretch must be finite and positive")
+    }
+    let q = unpack_quat_smallest3(d.orientation)
+    if !std.f32.is_finite(d.r_eq) || d.r_eq < 0.0f32 {
+        fail ba_fluid_gpu.err_config("transform: r_eq must be finite and non-negative")
+    }
+    let r = d.r_eq.to_f64()
+    let rx = (r * s[0].to_f64()).to_f32()
+    let ry = (r * s[1].to_f64()).to_f32()
+    let rz = (r * s[2].to_f64()).to_f32()
+    if !std.f32.is_finite(rx) || !std.f32.is_finite(ry) || !std.f32.is_finite(rz) {
+        fail ba_fluid_gpu.err_config("transform: scaled radius is non-finite")
+    }
+    let ax = ba_fluid_gpu.q_rotate(q, [rx, 0.0f32, 0.0f32])
+    let ay = ba_fluid_gpu.q_rotate(q, [0.0f32, ry, 0.0f32])
+    let az = ba_fluid_gpu.q_rotate(q, [0.0f32, 0.0f32, rz])
+    let det = ba_fluid_gpu.d3_dot(
+        ba_fluid_gpu.d3_from_f32(ax),
+        ba_fluid_gpu.d3_cross(
+            ba_fluid_gpu.d3_from_f32(ay),
+            ba_fluid_gpu.d3_from_f32(az),
+        ),
+    )
+    if !std.f64.is_finite(det) || det <= 0.0f64 {
+        fail ba_fluid_gpu.err_config("transform: non-positive or non-finite determinant")
+    }
+    let c = d.centre
+    let out: [f32; 12] = [
+        ax[0], ay[0], az[0], c[0],
+        ax[1], ay[1], az[1], c[1],
+        ax[2], ay[2], az[2], c[2],
+    ]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if !std.f32.is_finite(out[i]) {
+            fail ba_fluid_gpu.err_config("transform: non-finite matrix entry")
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn BallisticDroplet.to_transform_3x4(d: BallisticDroplet) -> [f32; 12] fails { ba_fluid_gpu.FluidError } {
+    let s = unpack_stretch_q10(d.stretch_qx, d.stretch_qy)?
+    to_transform_3x4_impl(d, s)?
+}
+
+pub fn BallisticDroplet.to_transform_3x4_with_stretch(d: BallisticDroplet, sx: f32, sy: f32) -> [f32; 12] fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) || sx <= 0.0f32 || sy <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("transform: stretch x,y must be finite and positive")
+    }
+    let sz = (1.0f64 / (sx.to_f64() * sy.to_f64())).to_f32()
+    if !std.f32.is_finite(sz) || sz <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("transform: stretch z is non-finite or non-positive")
+    }
+    to_transform_3x4_impl(d, [sx, sy, sz])?
+}
+
+pub fn transform_3x4_det(m: [f32; 12]) -> f64 {
+    let m0 = m[0].to_f64()
+    let m1 = m[1].to_f64()
+    let m2 = m[2].to_f64()
+    let m4 = m[4].to_f64()
+    let m5 = m[5].to_f64()
+    let m6 = m[6].to_f64()
+    let m8 = m[8].to_f64()
+    let m9 = m[9].to_f64()
+    let m10 = m[10].to_f64()
+    m0 * (m5 * m10 - m6 * m9) - m1 * (m4 * m10 - m6 * m8) + m2 * (m4 * m9 - m5 * m8)
+}
+
+pub fn quat_from_z_to_dir(dir: [f32; 3], fallback_xyzw: [f32; 4]) -> [f32; 4] {
+    let l2 = ba_fluid_gpu.v3_len_sq(dir)
+    if !std.f32.is_finite(l2) || l2 <= 1.0e-24f32 {
+        return ba_fluid_gpu.q_normalize(fallback_xyzw)
+    }
+    let inv = 1.0f32 / std.f32.sqrt(l2)
+    let ex = dir[0] * inv
+    let ey = dir[1] * inv
+    let ez = dir[2] * inv
+    if ez <= -0.999999f32 {
+        return [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    ba_fluid_gpu.q_normalize([-ey, ex, 0.0f32, 1.0f32 + ez])
+}
+
+// ---------------------------------------------------------------------------
+// Stateless Philox4x32-10 PRNG
+// ---------------------------------------------------------------------------
+
+priv const PHILOX_M0: u32 = 0xD2511F53u32
+priv const PHILOX_M1: u32 = 0xCD9E8D57u32
+priv const PHILOX_W0: u32 = 0x9E3779B9u32
+priv const PHILOX_W1: u32 = 0xBB67AE85u32
+
+priv fn mul_wide_u32(a: u32, b: u32) -> (u32, u32) {
+    let p = a.to_u64() * b.to_u64()
+    let lo = (p & 0xffffffffu64).to_u32()
+    let hi = (p >> 32u64).to_u32()
+    (hi, lo)
+}
+
+pub fn philox4x32_10(ctr: [u32; 4], key: [u32; 2]) -> [u32; 4] {
+    let c0 = ctr[0]
+    let c1 = ctr[1]
+    let c2 = ctr[2]
+    let c3 = ctr[3]
+    let rk0 = key[0]
+    let rk1 = key[1]
+    let r: u32 = 0u32
+    while r < 10u32 {
+        let p0 = mul_wide_u32(PHILOX_M0, c0)
+        let p1 = mul_wide_u32(PHILOX_M1, c2)
+        let hi0 = p0.0
+        let lo0 = p0.1
+        let hi1 = p1.0
+        let lo1 = p1.1
+        let n0 = hi1 ^ c1 ^ rk0
+        let n1 = lo1
+        let n2 = hi0 ^ c3 ^ rk1
+        let n3 = lo0
+        c0 = n0
+        c1 = n1
+        c2 = n2
+        c3 = n3
+        rk0 = std.u32.wrapping_add(rk0, PHILOX_W0)
+        rk1 = std.u32.wrapping_add(rk1, PHILOX_W1)
+        r += 1u32
+    }
+    [c0, c1, c2, c3]
+}
+
+@derive(Copy, Eq, Show)
+pub struct PhiloxRng {
+    priv ctr: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    priv key: [u32; 2] = [0u32, 0u32]
+    priv buf: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    priv idx: u32 = 4u32
+}
+
+pub fn PhiloxRng.new(parent_id: u32, detach_gen: u32, stream: u32, seed: u64) -> PhiloxRng {
+    let k0 = (seed & 0xffffffffu64).to_u32()
+    let k1 = (seed >> 32u64).to_u32()
+    PhiloxRng {
+        ctr: [parent_id, detach_gen, stream, 0u32],
+        key: [k0, k1],
+        buf: [0u32, 0u32, 0u32, 0u32],
+        idx: 4u32,
+    }
+}
+
+pub fn PhiloxRng.next_u32(mut r: PhiloxRng) -> u32 {
+    if r.idx >= 4u32 {
+        r.buf = philox4x32_10(r.ctr, r.key)
+        r.ctr[3] = std.u32.wrapping_add(r.ctr[3], 1u32)
+        r.idx = 0u32
+    }
+    let v = r.buf[r.idx]
+    r.idx += 1u32
+    v
+}
+
+pub fn PhiloxRng.next_f64_open(mut r: PhiloxRng) -> f64 {
+    let u = r.next_u32()
+    (u.to_f64() + 0.5f64) / 4294967296.0f64
+}
+
+pub fn PhiloxRng.next_normal_f64(mut r: PhiloxRng) -> f64 {
+    let u1 = r.next_f64_open()
+    let u2 = r.next_f64_open()
+    let rad = std.f64.sqrt(-2.0f64 * std.f64.ln(u1))
+    rad * std.f64.cos(2.0f64 * PI_F64 * u2)
+}
+
+pub fn PhiloxRng.next_unit_vec3(mut r: PhiloxRng) -> [f32; 3] {
+    let z = 2.0f64 * r.next_f64_open() - 1.0f64
+    let phi = 2.0f64 * PI_F64 * r.next_f64_open()
+    let rr = std.f64.sqrt(std.f64.max(0.0f64, 1.0f64 - z * z))
+    [
+        (rr * std.f64.cos(phi)).to_f32(),
+        (rr * std.f64.sin(phi)).to_f32(),
+        z.to_f32(),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Cluster-pooled Villermaux gamma fragmentation
+// ---------------------------------------------------------------------------
+
+priv fn sample_gamma_ge1(mut rng: PhiloxRng, n: f64) -> f64 {
+    let d = n - 1.0f64 / 3.0f64
+    let c = 1.0f64 / std.f64.sqrt(9.0f64 * d)
+    let result = 0.0f64
+    let done = false
+    while !done {
+        let x = rng.next_normal_f64()
+        let v0 = 1.0f64 + c * x
+        if v0 > 0.0f64 {
+            let v = v0 * v0 * v0
+            let u = rng.next_f64_open()
+            let x2 = x * x
+            let x4 = x2 * x2
+            if u < 1.0f64 - 0.0331f64 * x4 {
+                result = d * v
+                done = true
+            } else if std.f64.ln(u) < 0.5f64 * x2 + d * (1.0f64 - v + std.f64.ln(v)) {
+                result = d * v
+                done = true
+            }
+        }
+    }
+    result
+}
+
+pub fn sample_gamma(mut rng: PhiloxRng, shape_n: f64) -> f64 {
+    if !std.f64.is_finite(shape_n) || shape_n <= 0.0f64 {
+        return 0.0f64
+    }
+    if shape_n >= 1.0f64 {
+        return sample_gamma_ge1(mut rng, shape_n)
+    }
+    let g = sample_gamma_ge1(mut rng, shape_n + 1.0f64)
+    let u = rng.next_f64_open()
+    g * std.f64.pow(u, 1.0f64 / shape_n)
+}
+
+pub fn expected_daughter_count(r_parent: f64, r_mean: f64, shape_n: f64) -> f64 {
+    if r_mean <= 0.0f64 || !std.f64.is_finite(r_mean) || shape_n <= 0.0f64 || !std.f64.is_finite(shape_n) {
+        return 0.0f64
+    }
+    let ratio = r_parent / r_mean
+    let r3 = ratio * ratio * ratio
+    r3 * (shape_n * shape_n) / ((shape_n + 1.0f64) * (shape_n + 2.0f64))
+}
+
+pub fn checked_daughter_count(r_parent: f64, r_mean: f64, shape_n: f64) -> u64 fails { ba_fluid_gpu.FluidError } {
+    let kf = expected_daughter_count(r_parent, r_mean, shape_n)
+    if !std.f64.is_finite(kf) || kf < 0.0f64 {
+        fail ba_fluid_gpu.err_overflow("fragment daughter count", 0u64, 0u64)
+    }
+    let k_round = std.f64.round(kf)
+    if !std.f64.is_finite(k_round) || k_round >= 18446744073709551616.0f64 {
+        fail ba_fluid_gpu.err_overflow("fragment daughter count", 18446744073709551615u64, 0u64)
+    }
+    let k_count: u64 = if k_round < 1.0f64 { 1u64 } else { k_round.to_u64() }
+    let _ = ba_fluid_gpu.checked_mul_u64(k_count, 96u64, "fragment daughter scratch bytes")?
+    k_count
+}
+
+pub fn sauter_mean_diameter(d_mean: f64, shape_n: f64) -> f64 {
+    if shape_n <= 0.0f64 {
+        return 0.0f64
+    }
+    d_mean * (shape_n + 2.0f64) / shape_n
+}
+
+pub fn sample_villermaux_radii(mut rng: PhiloxRng, r_parent: f64, count: u64, shape_n: f64) -> Vec<f64> fails { ba_fluid_gpu.FluidError } {
+    if count == 0u64 || r_parent <= 0.0f64 {
+        let empty: Vec<f64> = []
+        return empty
+    }
+    if count == 1u64 {
+        let one = ba_fluid_gpu.codec.try_vec_with_capacity<f64>(1u64, "villermaux radii")?
+        one.push(r_parent)
+        return move one
+    }
+    let xs = ba_fluid_gpu.codec.try_vec_with_capacity<f64>(count, "villermaux radii scratch")?
+    let sum_cubes = 0.0f64
+    let i: u64 = 0u64
+    while i < count {
+        let x = sample_gamma(mut rng, shape_n) / shape_n
+        xs.push(x)
+        sum_cubes += x * x * x
+        i += 1u64
+    }
+    let out = ba_fluid_gpu.codec.try_vec_with_capacity<f64>(count, "villermaux radii")?
+    if !std.f64.is_finite(sum_cubes) || sum_cubes <= 0.0f64 {
+        let eq = r_parent / std.f64.cbrt(count.to_f64())
+        let j: u64 = 0u64
+        while j < count {
+            out.push(eq)
+            j += 1u64
+        }
+        return move out
+    }
+    let denom = std.f64.cbrt(sum_cubes)
+    for x in xs {
+        out.push(r_parent * x / denom)
+    }
+    move out
+}
+
+@derive(Copy, Eq, Show)
+pub struct DetachParcel {
+    pub pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub vel: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub volume: f64 = 0.0f64
+    pub mass: f64 = 0.0f64
+    pub id: u32 = 0u32
+    pub age: f32 = 0.0f32
+}
+
+@derive(Eq, Show)
+pub struct FragmentConfig {
+    pub shape_n: f32 = 5.0f32
+    pub mean_radius_ratio: f32 = 0.62f32
+    pub min_resolved_radius_m: f32 = 0.00005f32
+    pub pool_radius_m: f32 = 0.0f32
+    pub cv_tol: f32 = 0.05f32
+    pub detach_gen: u32 = 0u32
+    pub seed: u64 = 0xBA5EF100D00Du64
+    pub rho_l: f32 = 1000.0f32
+    pub mu_l: f32 = 0.001f32
+    pub sigma: f32 = 0.072f32
+    pub extensional_relaxation_s: f32 = 0.0f32
+    pub wind: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Optional caller-imposed allocation budget in bytes (0 = no caller budget).
+    pub max_alloc_bytes: u64 = 0u64
+}
+
+pub struct FragmentResult {
+    pub droplets: Vec<BallisticDroplet> = []
+    pub mist_volume_m3: f64 = 0.0f64
+    pub mist_mass_kg: f64 = 0.0f64
+    pub cluster_count: u64 = 0u64
+}
+
+priv fn cmp_parcel_ids(parcels: [DetachParcel], a: u64, b: u64) -> std.Ordering {
+    let ia = parcels[a].id
+    let ib = parcels[b].id
+    if ia < ib {
+        return std.Ordering.Less
+    }
+    if ia > ib {
+        return std.Ordering.Greater
+    }
+    if a < b {
+        return std.Ordering.Less
+    }
+    if a > b {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+pub fn select_archetype(we: f32, oh: f32) -> u8 {
+    let wc = brodkey_we_crit(oh)
+    if we < 0.25f32 * wc {
+        return 0u8
+    }
+    if we < wc {
+        return 1u8
+    }
+    if we < 2.0f32 * wc {
+        return 2u8
+    }
+    3u8
+}
+
+pub fn fragment_parcels_pooled(parcels: [DetachParcel], cfg: FragmentConfig) -> FragmentResult fails { ba_fluid_gpu.FluidError } {
+    let res = FragmentResult {}
+    let n_parcels = parcels.len()
+    if n_parcels == 0u64 {
+        return res
+    }
+    let shape_n = cfg.shape_n.to_f64()
+    let mean_ratio = cfg.mean_radius_ratio.to_f64()
+    let rho_l = cfg.rho_l.to_f64()
+    let sigma = cfg.sigma.to_f64()
+    let min_res = cfg.min_resolved_radius_m.to_f64()
+    if !std.f64.is_finite(shape_n) || shape_n <= 0.0f64 || !std.f64.is_finite(mean_ratio) || mean_ratio <= 0.0f64 || rho_l <= 0.0f64 {
+        return res
+    }
+    let cv = std.f64.max(cfg.cv_tol.to_f64(), 1.0e-3f64)
+    let k_tol = 0.72f64 / cv
+
+    let order = Vec.with_capacity<u64>(n_parcels)
+    let z: u64 = 0u64
+    while z < n_parcels {
+        order.push(z)
+        z += 1u64
+    }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => cmp_parcel_ids(parcels, a, b) }
+
+    let used = Vec.filled<bool>(n_parcels, false)
+    let initial_droplet_cap = ba_fluid_gpu.checked_mul_u64(n_parcels, 4u64, "fragment out_droplets capacity")?
+    let out_droplets = ba_fluid_gpu.codec.try_vec_with_capacity<BallisticDroplet>(initial_droplet_cap, "fragment out_droplets")?
+    let mist_vol = 0.0f64
+    let mist_mass = 0.0f64
+    let cluster_count = 0u64
+
+    let oi: u64 = 0u64
+    while oi < n_parcels {
+        let seed_idx = order[oi]
+        oi += 1u64
+        if used[seed_idx] {
+            continue
+        }
+        used[seed_idx] = true
+        let members = Vec.with_capacity<u64>(1u64)
+        members.push(seed_idx)
+        let v_seed = parcels[seed_idx].volume
+        if !std.f64.is_finite(v_seed) || v_seed <= 0.0f64 {
+            continue
+        }
+        let r_seed = std.f64.cbrt(3.0f64 * v_seed / (4.0f64 * PI_F64))
+        let k_single = expected_daughter_count(r_seed, mean_ratio * r_seed, shape_n)
+        if k_single < k_tol {
+            let pool_r = if cfg.pool_radius_m > 0.0f32 {
+                cfg.pool_radius_m.to_f64()
+            } else {
+                4.0f64 * r_seed
+            }
+            let oj: u64 = oi
+            while oj < n_parcels {
+                let cand = order[oj]
+                if !used[cand] {
+                    let vc = parcels[cand].volume
+                    if std.f64.is_finite(vc) && vc > 0.0f64 {
+                        let rc = std.f64.cbrt(3.0f64 * vc / (4.0f64 * PI_F64))
+                        let kc = expected_daughter_count(rc, mean_ratio * rc, shape_n)
+                        if kc < k_tol {
+                            let dist = ba_fluid_gpu.v3_dist(parcels[seed_idx].pos, parcels[cand].pos).to_f64()
+                            if std.f64.is_finite(dist) && dist <= pool_r {
+                                used[cand] = true
+                                members.push(cand)
+                            }
+                        }
+                    }
+                }
+                oj += 1u64
+            }
+        }
+
+        let n_m = members.len()
+        let first_id = parcels[members[0u64]].id
+        let v_pool = 0.0f64
+        let max_age = 0.0f32
+        let mom = [0.0f64, 0.0f64, 0.0f64]
+        let mi: u64 = 0u64
+        while mi < n_m {
+            let p = parcels[members[mi]]
+            v_pool += p.volume
+            if p.age > max_age {
+                max_age = p.age
+            }
+            let pm = if std.f64.is_finite(p.mass) && p.mass > 0.0f64 { p.mass } else { rho_l * p.volume }
+            mom[0] += pm * p.vel[0].to_f64()
+            mom[1] += pm * p.vel[1].to_f64()
+            mom[2] += pm * p.vel[2].to_f64()
+            mi += 1u64
+        }
+        if !std.f64.is_finite(v_pool) || v_pool <= 0.0f64 {
+            continue
+        }
+        let r_pool = std.f64.cbrt(3.0f64 * v_pool / (4.0f64 * PI_F64))
+        let r_mean = mean_ratio * r_pool
+        let k_count = checked_daughter_count(r_pool, r_mean, shape_n)?
+        let scratch_bytes = ba_fluid_gpu.checked_mul_u64(k_count, 96u64, "fragment daughter scratch bytes")?
+        if cfg.max_alloc_bytes > 0u64 && scratch_bytes > cfg.max_alloc_bytes {
+            fail ba_fluid_gpu.err_budget(scratch_bytes, cfg.max_alloc_bytes, "fragment_parcels_pooled daughter scratch")
+        }
+
+        let stream = (cluster_count & 0xffffffffu64).to_u32()
+        let mixed_seed = ba_fluid_gpu.hash_combine_u64(cfg.seed, first_id.to_u64())
+        let rng = PhiloxRng.new(first_id, cfg.detach_gen, stream, mixed_seed)
+        cluster_count += 1u64
+
+        let radii = sample_villermaux_radii(mut rng, r_pool, k_count, shape_n)?
+
+        let total_d_mass = rho_l * v_pool
+        let v_base = if total_d_mass > 0.0f64 {
+            [mom[0] / total_d_mass, mom[1] / total_d_mass, mom[2] / total_d_mass]
+        } else {
+            [0.0f64, 0.0f64, 0.0f64]
+        }
+        let recoil = if sigma > 0.0f64 && rho_l > 0.0f64 && r_pool > 0.0f64 {
+            0.5f64 * std.f64.sqrt(sigma / (rho_l * r_pool))
+        } else {
+            0.0f64
+        }
+        let volumes = ba_fluid_gpu.codec.try_vec_with_capacity<f64>(k_count, "fragment volumes")?
+        let masses = ba_fluid_gpu.codec.try_vec_with_capacity<f64>(k_count, "fragment masses")?
+        let perts = ba_fluid_gpu.codec.try_vec_with_capacity<[f64; 3]>(k_count, "fragment perts")?
+        let mean_num = [0.0f64, 0.0f64, 0.0f64]
+        let total_masses = 0.0f64
+        let j: u64 = 0u64
+        while j < k_count {
+            let r = radii[j]
+            let vol = FOUR_THIRDS_PI_F64 * r * r * r
+            let m = rho_l * vol
+            let dir = rng.next_unit_vec3()
+            let mag = recoil * (2.0f64 * rng.next_f64_open() - 1.0f64)
+            let pv = [dir[0].to_f64() * mag, dir[1].to_f64() * mag, dir[2].to_f64() * mag]
+            volumes.push(vol)
+            masses.push(m)
+            perts.push(pv)
+            total_masses += m
+            mean_num[0] += m * pv[0]
+            mean_num[1] += m * pv[1]
+            mean_num[2] += m * pv[2]
+            j += 1u64
+        }
+        let mean_pert = if total_masses > 0.0f64 {
+            [mean_num[0] / total_masses, mean_num[1] / total_masses, mean_num[2] / total_masses]
+        } else {
+            [0.0f64, 0.0f64, 0.0f64]
+        }
+
+        let d: u64 = 0u64
+        while d < k_count {
+            let r = radii[d]
+            let vol = volumes[d]
+            let m = masses[d]
+            if r < min_res {
+                mist_vol += vol
+                mist_mass += m
+                d += 1u64
+                continue
+            }
+            let r_eq = r.to_f32()
+            if !std.f32.is_finite(r_eq) || r_eq <= 0.0f32 {
+                mist_vol += vol
+                mist_mass += m
+                d += 1u64
+                continue
+            }
+            let pv = perts[d]
+            let vel = [
+                (v_base[0] + pv[0] - mean_pert[0]).to_f32(),
+                (v_base[1] + pv[1] - mean_pert[1]).to_f32(),
+                (v_base[2] + pv[2] - mean_pert[2]).to_f32(),
+            ]
+            let parent = parcels[members[d % n_m]]
+            let parent_r = std.f64.cbrt(3.0f64 * parent.volume / (4.0f64 * PI_F64))
+            let off_dir = rng.next_unit_vec3()
+            let off_u = rng.next_f64_open()
+            let off_mag = (parent_r * (0.5f64 + 0.5f64 * off_u) + r).to_f32()
+            let pos = [
+                parent.pos[0] + off_dir[0] * off_mag,
+                parent.pos[1] + off_dir[1] * off_mag,
+                parent.pos[2] + off_dir[2] * off_mag,
+            ]
+            let v_rel = [
+                vel[0] - cfg.wind[0],
+                vel[1] - cfg.wind[1],
+                vel[2] - cfg.wind[2],
+            ]
+            let quat = quat_from_z_to_dir(v_rel, [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            let speed = ba_fluid_gpu.v3_len(v_rel)
+            let diam = 2.0f32 * r_eq
+            let we = weber_number(speed, diam, cfg.sigma)
+            let oh = ohnesorge_number(cfg.rho_l, cfg.mu_l, cfg.sigma, diam)
+            let arch = select_archetype(we, oh)
+            let scales = if arch == 0u8 {
+                oblate_scales(beard_chuang_e_eq(we))
+            } else {
+                [1.0f32, 1.0f32, 1.0f32]
+            }
+            let qx = 0i16
+            let qy = 0i16
+            let packed = try_pack_stretch_q10(scales[0], scales[1])
+            if packed is .Some(pp) {
+                qx = pp.0
+                qy = pp.1
+            }
+            let phase_u = rng.next_f64_open().to_f32()
+            let phase = pack_osc_phase(phase_u * ba_fluid_gpu.TAU_F32)
+            let j_u32 = (d & 0xffffffffu64).to_u32()
+            let id_mix = std.u32.wrapping_add(first_id, std.u32.wrapping_mul(j_u32, 0x9E3779B9u32))
+            let id = ba_fluid_gpu.pcg_hash_u32(ba_fluid_gpu.pcg_hash_u32(id_mix) ^ rng.next_u32())
+            let drop = BallisticDroplet {
+                centre: pos,
+                velocity: vel,
+                r_eq: r_eq,
+                orientation: pack_quat_smallest3(quat),
+                stretch_qx: qx,
+                stretch_qy: qy,
+                archetype_id: arch,
+                flags: DROP_FLAG_FRAGMENT,
+                osc_phase: phase,
+                osc_amp_f16: f32_to_f16_bits(0.0f32),
+                age_f16: f32_to_f16_bits(max_age),
+                id: id,
+            }
+            out_droplets.push(drop)
+            d += 1u64
+        }
+    }
+
+    FragmentResult {
+        droplets: move out_droplets,
+        mist_volume_m3: mist_vol,
+        mist_mass_kg: mist_mass,
+        cluster_count: cluster_count,
+    }
+}
+
+pub fn brodkey_we_crit(oh: f32) -> f32 {
+    12.0f32 * (1.0f32 + 1.077f32 * std.f32.pow(oh, 1.6f32))
+}
+
+pub fn rayleigh_plateau_pinch(r_seg: f64, oh: f64, sat_count: u32, mut rng: PhiloxRng) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(sat_count.to_u64() + 1u64)
+    if !std.f64.is_finite(r_seg) || r_seg <= 0.0f64 {
+        return move out
+    }
+    let k_max_r0 = 1.0f64 / std.f64.sqrt(2.0f64 * (1.0f64 + 3.0f64 * oh))
+    let ratios = Vec.with_capacity<f64>(sat_count.to_u64())
+    let sum_sat_cubes = 0.0f64
+    let i: u32 = 0u32
+    while i < sat_count {
+        let u = rng.next_f64_open()
+        let s_raw = 0.5f64 * k_max_r0 * (0.6f64 + 0.8f64 * u)
+        let s = ba_fluid_gpu.clamp_f64(s_raw, 0.15f64, 0.45f64)
+        ratios.push(s)
+        sum_sat_cubes += s * s * s
+        i += 1u32
+    }
+    let r_p = r_seg / std.f64.cbrt(1.0f64 + sum_sat_cubes)
+    out.push(r_p)
+    for s in ratios {
+        out.push(s * r_p)
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Drag, deformation, and oscillation
+// ---------------------------------------------------------------------------
+
+pub fn weber_number(speed: f32, diameter: f32, sigma: f32) -> f32 {
+    if sigma <= 0.0f32 {
+        return 0.0f32
+    }
+    RHO_AIR * speed * speed * diameter / sigma
+}
+
+pub fn ohnesorge_number(rho_l: f32, mu_l: f32, sigma: f32, diameter: f32) -> f32 {
+    let denom = rho_l * sigma * diameter
+    if denom <= 0.0f32 {
+        return 0.0f32
+    }
+    mu_l / std.f32.sqrt(denom)
+}
+
+pub fn reynolds_air(speed: f32, diameter: f32) -> f32 {
+    RHO_AIR * speed * diameter / MU_AIR
+}
+
+pub fn schiller_naumann_cd(re: f32) -> f32 {
+    if re <= 0.0f32 {
+        return 0.0f32
+    }
+    if re <= 1000.0f32 {
+        return (24.0f32 / re) * (1.0f32 + 0.15f32 * std.f32.pow(re, 0.687f32))
+    }
+    0.44f32
+}
+
+pub fn beard_chuang_e_eq_raw(we: f32) -> f32 {
+    let w = std.f32.max(we, 0.0f32)
+    1.0f32 / (1.0f32 + 0.040f32 * std.f32.pow(w, 1.23f32))
+}
+
+pub fn beard_chuang_e_eq(we: f32) -> f32 {
+    beard_chuang_e_eq_raw(we)
+}
+
+pub fn liu_mather_reitz_cd(cd_sphere: f32, e_aspect: f32) -> f32 {
+    let denom = 1.0f32 + e_aspect
+    if denom <= 0.0f32 {
+        return cd_sphere
+    }
+    let y = ba_fluid_gpu.clamp_f32((1.0f32 - e_aspect) / denom, 0.0f32, 0.70f32)
+    cd_sphere * (1.0f32 + 2.632f32 * y)
+}
+
+pub fn oblate_scales(e_aspect: f32) -> [f32; 3] {
+    if !std.f32.is_finite(e_aspect) || e_aspect <= 0.0f32 {
+        return [1.0f32, 1.0f32, 1.0f32]
+    }
+    let c = std.f32.cbrt(e_aspect)
+    let inv = 1.0f32 / c
+    let sxy = inv
+    let sz = c * c
+    [sxy, sxy, sz]
+}
+
+pub fn step_aerodynamic_drag(
+    vel: [f32; 3],
+    gravity: [f32; 3],
+    wind: [f32; 3],
+    r_eq: f32,
+    rho_l: f32,
+    sigma: f32,
+    dt: f32,
+) -> [f32; 3] {
+    let u_base = [
+        vel[0] + gravity[0] * dt,
+        vel[1] + gravity[1] * dt,
+        vel[2] + gravity[2] * dt,
+    ]
+    let u_star = [
+        u_base[0] - wind[0],
+        u_base[1] - wind[1],
+        u_base[2] - wind[2],
+    ]
+    let speed = ba_fluid_gpu.v3_len(u_star)
+    if speed <= 0.0f32 || r_eq <= 0.0f32 || dt <= 0.0f32 || rho_l <= 0.0f32 {
+        return u_base
+    }
+    let d = 2.0f32 * r_eq
+    let re = RHO_AIR * speed * d / MU_AIR
+    let factor = 1.0f32
+    if re < 0.1f32 {
+        let tau_p = rho_l * d * d / (18.0f32 * MU_AIR)
+        factor = std.f32.exp(-dt / tau_p)
+    } else {
+        let cd = schiller_naumann_cd(re)
+        let we = weber_number(speed, d, sigma)
+        let e_eq = beard_chuang_e_eq(we)
+        let cd_d = liu_mather_reitz_cd(cd, e_eq)
+        let k = 0.75f32 * RHO_AIR * cd_d / (rho_l * d)
+        factor = 2.0f32 / (1.0f32 + std.f32.sqrt(1.0f32 + 4.0f32 * dt * k * speed))
+    }
+    [
+        u_star[0] * factor + wind[0],
+        u_star[1] * factor + wind[1],
+        u_star[2] * factor + wind[2],
+    ]
+}
+
+pub fn rayleigh_lamb_omega2(rho_l: f32, sigma: f32, r_eq: f32) -> f32 {
+    let denom = rho_l * r_eq * r_eq * r_eq
+    if denom <= 0.0f32 || sigma <= 0.0f32 {
+        return 0.0f32
+    }
+    std.f32.sqrt(8.0f32 * sigma / denom)
+}
+
+pub fn shutter_sinc_attenuation(freq_hz: f32, shutter_s: f32) -> f32 {
+    let x = ba_fluid_gpu.PI_F32 * freq_hz * shutter_s
+    if std.f32.abs(x) < 1.0e-4f32 {
+        return 1.0f32
+    }
+    std.f32.abs(std.f32.sin(x) / x)
+}
+
+pub fn step_l2_oscillator(e: f32, e_dot: f32, e_eq: f32, omega2: f32, gamma2: f32, dt: f32) -> (f32, f32) {
+    if dt <= 0.0f32 || !std.f32.is_finite(e) || !std.f32.is_finite(e_dot) {
+        return (e, e_dot)
+    }
+    let w2 = omega2.to_f64()
+    let g = gamma2.to_f64()
+    let x0 = (e - e_eq).to_f64()
+    let v0 = e_dot.to_f64()
+    let t = dt.to_f64()
+    let disc = g * g - 4.0f64 * w2
+    let scale = g * g + 4.0f64 * std.f64.abs(w2) + 1.0e-30f64
+    let x = x0
+    let v = v0
+    if disc < -1.0e-12f64 * scale {
+        let alpha = 0.5f64 * g
+        let wd = std.f64.sqrt(w2 - alpha * alpha)
+        let env = std.f64.exp(-alpha * t)
+        let cs = std.f64.cos(wd * t)
+        let sn = std.f64.sin(wd * t)
+        let bcoef = (v0 + alpha * x0) / wd
+        x = env * (x0 * cs + bcoef * sn)
+        v = env * (v0 * cs - ((alpha * v0 + w2 * x0) / wd) * sn)
+    } else if disc <= 1.0e-12f64 * scale {
+        let alpha = 0.5f64 * g
+        let env = std.f64.exp(-alpha * t)
+        let bcoef = v0 + alpha * x0
+        x = env * (x0 + bcoef * t)
+        v = env * (v0 - alpha * bcoef * t)
+    } else {
+        let sdisc = std.f64.sqrt(disc)
+        let r1 = 0.5f64 * (-g + sdisc)
+        let r2 = 0.5f64 * (-g - sdisc)
+        let c1 = (v0 - r2 * x0) / (r1 - r2)
+        let c2 = (r1 * x0 - v0) / (r1 - r2)
+        let e1 = std.f64.exp(r1 * t)
+        let e2 = std.f64.exp(r2 * t)
+        x = c1 * e1 + c2 * e2
+        v = c1 * r1 * e1 + c2 * r2 * e2
+    }
+    ((e_eq.to_f64() + x).to_f32(), v.to_f32())
+}
+
+// ---------------------------------------------------------------------------
+// Tight-gap squeeze helper
+// ---------------------------------------------------------------------------
+
+pub fn squeeze_into_gap(d: BallisticDroplet, gap_normal: [f32; 3], half_gap: f32) -> Option<BallisticDroplet> {
+    if !std.f32.is_finite(half_gap) || half_gap <= 0.0f32 {
+        return .None
+    }
+    if !std.f32.is_finite(d.r_eq) || d.r_eq <= 0.0f32 {
+        return .None
+    }
+    let l2 = ba_fluid_gpu.v3_len_sq(gap_normal)
+    if !std.f32.is_finite(l2) || l2 <= 1.0e-24f32 {
+        return .None
+    }
+    let sz = half_gap / d.r_eq
+    if !std.f32.is_finite(sz) || sz <= 0.0f32 {
+        return .None
+    }
+    let sxy = 1.0f32 / std.f32.sqrt(sz)
+    if !std.f32.is_finite(sxy) || sxy <= 0.0f32 {
+        return .None
+    }
+    let packed = try_pack_stretch_q10(sxy, sxy)
+    if packed is .Some(pp) {
+        let fallback = unpack_quat_smallest3(d.orientation)
+        let q = quat_from_z_to_dir(gap_normal, fallback)
+        return .Some(BallisticDroplet {
+            orientation: pack_quat_smallest3(q),
+            stretch_qx: pp.0,
+            stretch_qy: pp.1,
+            ..d
+        })
+    }
+    .None
+}

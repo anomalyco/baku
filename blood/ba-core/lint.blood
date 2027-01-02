@@ -1,0 +1,1206 @@
+/// Default native scene diagnostics over the evaluated BSG1 snapshot.
+///
+/// The result matches the default scene.lint contract: advisory findings,
+/// frame list, severity counts and ok=true. Checks use only data carried by
+/// the lowered blend scene (UVs, transforms, mesh topology and materials).
+namespace ba_core.lint
+
+priv const LINT_SQRT_2: f64 = 1.4142135623730951f64
+priv const LINT_SEG_EPS: f64 = 1e-9f64
+
+@derive(Eq)
+priv struct LintFindingKey {
+    objects: Vec<str>
+    kind: str
+}
+
+impl Ord for LintFindingKey {
+    fn cmp(a: LintFindingKey, b: LintFindingKey) -> Ordering {
+        let c = lint_cmp_str_slice(a.objects.view_of(), b.objects.view_of())
+        if c != Ordering.Equal {
+            return c
+        }
+        std.text.cmp(a.kind, b.kind)
+    }
+    fn unordered(_v: LintFindingKey) -> bool { false }
+}
+
+priv struct LintFinding {
+    severity: str
+    error: bool
+    value: f64
+    samples: u64
+    details: Vec<(str, std.json.Value)>
+}
+
+priv struct LintMeshData {
+    name: str
+    points: Vec<[f64; 3]>
+    tris: Vec<[u64; 3]>
+    bounds: ([f64; 3], [f64; 3])
+    slot_graphs: Vec<Option<ba_scene_graph.MaterialGraph>>
+    tri_material: Vec<u32>
+    uv: Option<Vec<[[f64; 2]; 3]>>
+}
+
+@derive(Copy)
+priv struct LintClosest {
+    distance: f64
+    a: [f64; 3]
+    b: [f64; 3]
+}
+
+priv fn lint_cmp_str_slice(a: [str], b: [str]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let c = std.text.cmp(a[i], b[i])
+        if c != Ordering.Equal {
+            return c
+        }
+        i = i + 1u64
+    }
+    if a.len() < b.len() {
+        return Ordering.Less
+    }
+    if a.len() > b.len() {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+priv fn lint_total_cmp_f64(a: f64, b: f64) -> Ordering {
+    let ab = std.f64.to_bits(a)
+    let bb = std.f64.to_bits(b)
+    let ak = if (ab & 0x8000_0000_0000_0000u64) != 0u64 { ab ^ 0xffff_ffff_ffff_ffffu64 } else { ab | 0x8000_0000_0000_0000u64 }
+    let bk = if (bb & 0x8000_0000_0000_0000u64) != 0u64 { bb ^ 0xffff_ffff_ffff_ffffu64 } else { bb | 0x8000_0000_0000_0000u64 }
+    if ak < bk {
+        return Ordering.Less
+    }
+    if ak > bk {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+priv fn lint_cmp_bool(a: bool, b: bool) -> Ordering {
+    if a == b {
+        return Ordering.Equal
+    }
+    if a {
+        return Ordering.Greater
+    }
+    Ordering.Less
+}
+
+priv fn lint_debug_str(s: str) -> str {
+    let buf = Vec.new<u8>()
+    buf.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(34u8)
+        } else if b == 92u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(92u8)
+        } else if b == 10u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(110u8)
+        } else if b == 13u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(114u8)
+        } else if b == 9u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(116u8)
+        } else if b == 0u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(48u8)
+        } else if b < 32u8 || b == 127u8 {
+            buf.push_str("\\u{")
+            let digits = "0123456789abcdef"
+            if b >= 16u8 {
+                buf.push_byte(digits.byte((b >> 4u8).to_u64()))
+            }
+            buf.push_byte(digits.byte((b & 15u8).to_u64()))
+            buf.push_byte(125u8)
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    buf.push_byte(34u8)
+    std.Vec.into_str_lossy(move buf)
+}
+
+pub fn lint(blend: str, options: std.json.Value) -> Result<std.json.Value, ba_core.Error> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let empty_scene = ba_core.scene.default_scene()
+    let empty_snapshot = match ba_scene_graph.Scene.build(empty_scene) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(ba_core.ctx(ba_core.from_bsg(e), "build empty native scene")),
+    }
+    let store = ba_core.store.SceneStore.new(empty_snapshot)
+    let loaded = match ba_core.blend_bridge.load_blend_to_store(blend, mut store) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.ctx(e, "load ${blend}")),
+    }
+    let snapshot = match store.pin(loaded.revision) {
+        .Some(s) => s,
+        .None => return .Err(ba_core.err("missing imported revision")),
+    }
+    .Ok(lint_analyze(snapshot, options))
+}
+
+priv fn lint_v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn lint_v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn lint_v3_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn lint_v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn lint_v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn lint_v3_length_sq(a: [f64; 3]) -> f64 {
+    lint_v3_dot(a, a)
+}
+
+priv fn lint_v3_length(a: [f64; 3]) -> f64 {
+    std.f64.sqrt(lint_v3_length_sq(a))
+}
+
+priv fn lint_v3_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    let dz = a[2] - b[2]
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn lint_v3_min(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        if a[0] < b[0] { a[0] } else { b[0] },
+        if a[1] < b[1] { a[1] } else { b[1] },
+        if a[2] < b[2] { a[2] } else { b[2] },
+    ]
+}
+
+priv fn lint_v3_max(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        if a[0] > b[0] { a[0] } else { b[0] },
+        if a[1] > b[1] { a[1] } else { b[1] },
+        if a[2] > b[2] { a[2] } else { b[2] },
+    ]
+}
+
+priv fn lint_v3_is_finite(a: [f64; 3]) -> bool {
+    std.f64.is_finite(a[0]) && std.f64.is_finite(a[1]) && std.f64.is_finite(a[2])
+}
+
+priv fn lint_v2_is_finite(a: [f64; 2]) -> bool {
+    std.f64.is_finite(a[0]) && std.f64.is_finite(a[1])
+}
+
+priv fn lint_v3_eq(a: [f64; 3], b: [f64; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn lint_transform(t: [f32; 12], p: [f32; 3]) -> [f64; 3] {
+    let x = p[0].to_f64()
+    let y = p[1].to_f64()
+    let z = p[2].to_f64()
+    [
+        t[0].to_f64() * x + t[1].to_f64() * y + t[2].to_f64() * z + t[3].to_f64(),
+        t[4].to_f64() * x + t[5].to_f64() * y + t[6].to_f64() * z + t[7].to_f64(),
+        t[8].to_f64() * x + t[9].to_f64() * y + t[10].to_f64() * z + t[11].to_f64(),
+    ]
+}
+
+priv fn lint_name(s: ba_scene_graph.Snapshot, e: ba_scene_graph.Entity) -> str {
+    if s.bytes(e.name) is .Some(b) {
+        if b.len() >= 8u64 {
+            let count = ba_core.load_u32_le(b, 0u64)
+            let len = ba_core.load_u32_le(b, 4u64).to_u64()
+            if count == 1u32 && len == b.len() - 8u64 {
+                let raw = b[8u64..b.len()]
+                match ba_core.str_from_utf8(raw) {
+                    .Ok(text) => {
+                        if !text.is_empty() {
+                            return text
+                        }
+                    }
+                    .Err(_e) => {}
+                }
+            }
+        }
+    }
+    "Mesh.${ba_core.id_to_hex(e.id)}"
+}
+
+priv fn lint_uv_nodes(graph: ba_scene_graph.MaterialGraph) -> (bool, bool) {
+    let checks = false
+    let texture = false
+    let i: u64 = 0u64
+    while i < graph.nodes.len() {
+        let ty = graph.nodes[i].1.ty
+        if ty == "image_texture" {
+            checks = true
+            texture = true
+        } else if ty == "noise_texture" {
+            checks = true
+        }
+        let keys = graph.nodes[i].1.params.keys_view()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let key = keys[ki].clone()
+            match graph.nodes[i].1.params.lookup(key) {
+                .Some(v) => {
+                    match v {
+                        .Asset(h) => {
+                            if h != [0u8; 32] {
+                                texture = true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                .None => {}
+            }
+            ki = ki + 1u64
+        }
+        i = i + 1u64
+    }
+    (checks, texture)
+}
+
+priv fn lint_effective_slots(
+    s: ba_scene_graph.Snapshot,
+    e: ba_scene_graph.Entity,
+    view_slots: [[u8; 16]],
+) -> Vec<[u8; 16]> {
+    if e.override_slots == [0u8; 32] {
+        return view_slots.to_vec()
+    }
+    match s.bytes(e.override_slots) {
+        .Some(b) => {
+            let n = b.len() / 16u64
+            let out = Vec.with_capacity<[u8; 16]>(n)
+            let i: u64 = 0u64
+            while i < n {
+                let row: [u8; 16] = [0u8; 16]
+                let j: u64 = 0u64
+                while j < 16u64 {
+                    row[j] = b[i * 16u64 + j]
+                    j = j + 1u64
+                }
+                out.push(row)
+                i = i + 1u64
+            }
+            out
+        }
+        .None => view_slots.to_vec(),
+    }
+}
+
+priv fn lint_triangle(mesh: LintMeshData, i: u64) -> [[f64; 3]; 3] {
+    let t = mesh.tris[i]
+    let out: [[f64; 3]; 3] = [[0.0f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, 0.0f64]]
+    let k: u64 = 0u64
+    while k < 3u64 {
+        let p = mesh.points[t[k]]
+        out[k] = [p[0], p[1], p[2]]
+        k = k + 1u64
+    }
+    out
+}
+
+priv fn lint_record(
+    mut findings: std.BTreeMap<LintFindingKey, LintFinding>,
+    objects: Vec<str>,
+    kind: str,
+    severity: str,
+    error: bool,
+    value: f64,
+    move details: Vec<(str, std.json.Value)>,
+) {
+    let lookup = LintFindingKey { objects: objects.clone(), kind: kind.clone() }
+    match findings.get_cloned(lookup) {
+        .Some(f) => {
+            let samples = f.samples + 1u64
+            if value > f.value || (error && !f.error) {
+                findings.insert(
+                    LintFindingKey { objects: objects.clone(), kind: kind.clone() },
+                    LintFinding { severity: severity.clone(), error: error, value: value, samples: samples, details: details },
+                )
+            } else {
+                findings.insert(
+                    LintFindingKey { objects: objects.clone(), kind: kind.clone() },
+                    LintFinding { severity: f.severity, error: f.error, value: f.value, samples: samples, details: f.details },
+                )
+            }
+        }
+        .None => {
+            findings.insert(
+                LintFindingKey { objects: objects.clone(), kind: kind.clone() },
+                LintFinding { severity: severity.clone(), error: error, value: value, samples: 1u64, details: details },
+            )
+        }
+    }
+}
+
+priv fn lint_above(value: f64, limit: f64) -> bool {
+    value - limit > 32.0f64 * std.f64.EPSILON
+}
+
+priv fn lint_uv_metric(tri: [[f64; 3]; 3], uv: [[f64; 2]; 3]) -> Option<(f64, f64)> {
+    let a = lint_v3_sub(tri[1], tri[0])
+    let b = lint_v3_sub(tri[2], tri[0])
+    let n = lint_v3_cross(a, b)
+    let area = lint_v3_length(n)
+    if !std.f64.is_finite(area) || area == 0.0f64 {
+        return .None
+    }
+    let du0 = uv[1][0] - uv[0][0]
+    let du1 = uv[1][1] - uv[0][1]
+    let eu0 = uv[2][0] - uv[0][0]
+    let eu1 = uv[2][1] - uv[0][1]
+    let len = lint_v3_length(a)
+    if !std.f64.is_finite(len) || len == 0.0f64 {
+        return .None
+    }
+    let dot = lint_v3_dot(a, b)
+    let x = du0 / len
+    let y = du1 / len
+    let s = (eu0 * len - x * dot) / area
+    let t = (eu1 * len - y * dot) / area
+    let det = (du0 * eu1 - du1 * eu0) / area
+    let trace = (x * x + y * y) + (s * s + t * t)
+    let disc = std.f64.sqrt(std.f64.max(trace * trace - 4.0f64 * det * det, 0.0f64))
+    let ratio = (trace + disc) * 0.5f64 / std.f64.abs(det)
+    let density = std.f64.copysign(std.f64.sqrt(std.f64.abs(det)), det)
+    if std.f64.is_finite(density) {
+        .Some((ratio, density))
+    } else {
+        .None
+    }
+}
+
+priv fn lint_uv_checked(mesh: LintMeshData, slot_check: [bool], i: u64) -> bool {
+    if i < mesh.tri_material.len() {
+        let m = mesh.tri_material[i].to_u64()
+        if m < slot_check.len() {
+            return slot_check[m]
+        }
+    }
+    true
+}
+
+priv fn lint_push_uv(
+    mut findings: std.BTreeMap<LintFindingKey, LintFinding>,
+    mesh_name: str,
+    tri: u64,
+    kind: str,
+    severity: str,
+    error: bool,
+    value: f64,
+    move extra: Vec<(str, std.json.Value)>,
+) {
+    let details = Vec.new<(str, std.json.Value)>()
+    details.push(("triangle", ba_core.j_u64(tri)))
+    for pair in move extra {
+        details.push(move pair)
+    }
+    let spaced = std.text.replace(kind, "_", " ")
+    details.push(
+        (
+            "message",
+            ba_core.j_str("Mesh ${lint_debug_str(mesh_name)}: ${spaced} on triangle ${tri}."),
+        ),
+    )
+    details.push(
+        (
+            "fix_hint",
+            ba_core.j_str("Inspect and repair the UV layout of ${mesh_name}."),
+        ),
+    )
+    let names = Vec.new<str>()
+    names.push(mesh_name.clone())
+    lint_record(mut findings, names, kind, severity, error, value, move details)
+}
+
+priv fn lint_check_uv(
+    mesh: LintMeshData,
+    mut findings: std.BTreeMap<LintFindingKey, LintFinding>,
+) {
+    let slot_check = Vec.with_capacity<bool>(mesh.slot_graphs.len())
+    let needs_uv = false
+    let si: u64 = 0u64
+    while si < mesh.slot_graphs.len() {
+        match mesh.slot_graphs[si] {
+            .Some(g) => {
+                let pair = lint_uv_nodes(g)
+                slot_check.push(pair.0)
+                if pair.1 {
+                    needs_uv = true
+                }
+            }
+            .None => slot_check.push(true),
+        }
+        si = si + 1u64
+    }
+    let uv_opt = mesh.uv
+    if uv_opt is .None {
+        if needs_uv {
+            let details = Vec.new<(str, std.json.Value)>()
+            details.push(
+                (
+                    "message",
+                    ba_core.j_str("Mesh ${lint_debug_str(mesh.name)} uses an image texture but has no UV map."),
+                ),
+            )
+            details.push(
+                (
+                    "fix_hint",
+                    ba_core.j_str("Unwrap ${mesh.name} or add the UV map its material reads."),
+                ),
+            )
+            let names = Vec.new<str>()
+            names.push(mesh.name.clone())
+            lint_record(mut findings, names, "uv_missing", "error", true, 1.0f64, move details)
+        }
+        return
+    }
+    let metrics = Vec.new<Option<(f64, f64)>>()
+    let mi: u64 = 0u64
+    while mi < mesh.tris.len() {
+        metrics.push(.None)
+        mi = mi + 1u64
+    }
+    let groups = std.BTreeMap.new<u32, Vec<f64>>()
+    if uv_opt is .Some(uv) {
+        let i: u64 = 0u64
+        while i < metrics.len() {
+            if lint_uv_checked(mesh, slot_check.view_of(), i) {
+                let tri = lint_triangle(mesh, i)
+                let corner_uv: [[f64; 2]; 3] = [[0.0f64, 0.0f64], [0.0f64, 0.0f64], [0.0f64, 0.0f64]]
+                if i < uv.len() {
+                    let row = uv[i]
+                    corner_uv[0] = [row[0][0], row[0][1]]
+                    corner_uv[1] = [row[1][0], row[1][1]]
+                    corner_uv[2] = [row[2][0], row[2][1]]
+                }
+                let bad = !lint_v3_is_finite(tri[0])
+                    || !lint_v3_is_finite(tri[1])
+                    || !lint_v3_is_finite(tri[2])
+                    || !lint_v2_is_finite(corner_uv[0])
+                    || !lint_v2_is_finite(corner_uv[1])
+                    || !lint_v2_is_finite(corner_uv[2])
+                if !bad {
+                    match lint_uv_metric(tri, corner_uv) {
+                        .Some(pair) => {
+                            metrics[i] = .Some(pair)
+                            let abs_signed = std.f64.abs(pair.1)
+                            if abs_signed > 0.0f64 {
+                                let slot = if i < mesh.tri_material.len() { mesh.tri_material[i] } else { 0u32 }
+                                let vals = match groups.remove(slot) {
+                                    .Some(v) => v,
+                                    .None => Vec.new<f64>(),
+                                }
+                                vals.push(abs_signed)
+                                groups.insert(slot, move vals)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    let medians = std.BTreeMap.new<u32, f64>()
+    let slots = groups.keys_cloned()
+    let gi: u64 = 0u64
+    while gi < slots.len() {
+        let slot = slots[gi]
+        match groups.remove(slot) {
+            .Some(vals) => {
+                let n = vals.len()
+                if n == 0u64 {
+                    medians.insert(slot, 0.0f64)
+                } else {
+                    vals.sort_by { a, b => lint_total_cmp_f64(a, b) }
+                    let mid_idx = n / 2u64
+                    let mid = vals[mid_idx]
+                    let left = if n % 2u64 == 0u64 { vals[mid_idx - 1u64] } else { mid }
+                    medians.insert(slot, (left + mid) * 0.5f64)
+                }
+            }
+            .None => {}
+        }
+        gi = gi + 1u64
+    }
+    let i: u64 = 0u64
+    while i < metrics.len() {
+        match metrics[i] {
+            .Some(m) => {
+                let ratio = m.0
+                let signed = m.1
+                if std.f64.abs(signed) == 0.0f64 {
+                    let extra = Vec.new<(str, std.json.Value)>()
+                    lint_push_uv(mut findings, mesh.name, i, "uv_collapsed", "error", true, 1.0f64, move extra)
+                    i = i + 1u64
+                    continue
+                }
+                if signed < 0.0f64 {
+                    let extra = Vec.new<(str, std.json.Value)>()
+                    lint_push_uv(mut findings, mesh.name, i, "uv_flipped", "warning", false, 1.0f64, move extra)
+                }
+                if lint_above(ratio, 1.5f64) {
+                    let error = lint_above(ratio, 2.5f64)
+                    let severity = if error { "error" } else { "warning" }
+                    let extra = Vec.new<(str, std.json.Value)>()
+                    extra.push(("ratio", ba_core.j_f64(ratio)))
+                    lint_push_uv(mut findings, mesh.name, i, "uv_anisotropy", severity, error, ratio, move extra)
+                }
+                let slot = if i < mesh.tri_material.len() { mesh.tri_material[i] } else { 0u32 }
+                let median = match medians.get_cloned(slot) {
+                    .Some(v) => v,
+                    .None => 0.0f64,
+                }
+                if median > 0.0f64 {
+                    let density = std.f64.abs(signed)
+                    let deviation = if density >= median { density / median } else { median / density }
+                    if lint_above(deviation, LINT_SQRT_2) {
+                        let error = lint_above(deviation, 2.0f64)
+                        let severity = if error { "error" } else { "warning" }
+                        let extra = Vec.new<(str, std.json.Value)>()
+                        extra.push(("ratio", ba_core.j_f64(deviation)))
+                        lint_push_uv(mut findings, mesh.name, i, "uv_density", severity, error, deviation, move extra)
+                    }
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn lint_min_max(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> bool {
+    a.0[0] <= b.1[0]
+        && a.1[0] >= b.0[0]
+        && a.0[1] <= b.1[1]
+        && a.1[1] >= b.0[1]
+        && a.0[2] <= b.1[2]
+        && a.1[2] >= b.0[2]
+}
+
+priv fn lint_overlap(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> Option<[f64; 3]> {
+    if !lint_min_max(a, b) {
+        return .None
+    }
+    let upper = lint_v3_min(a.1, b.1)
+    let lower = lint_v3_max(a.0, b.0)
+    .Some([upper[0] - lower[0], upper[1] - lower[1], upper[2] - lower[2]])
+}
+
+priv fn lint_axis_gap(upper: f64, lower: f64) -> f64 {
+    let d = upper - lower
+    if d > 0.0f64 { d } else { 0.0f64 }
+}
+
+priv fn lint_bounds_distance(a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])) -> f64 {
+    let max0 = if a.0[0] > b.0[0] { a.0[0] } else { b.0[0] }
+    let max1 = if a.0[1] > b.0[1] { a.0[1] } else { b.0[1] }
+    let max2 = if a.0[2] > b.0[2] { a.0[2] } else { b.0[2] }
+    let min0 = if a.1[0] < b.1[0] { a.1[0] } else { b.1[0] }
+    let min1 = if a.1[1] < b.1[1] { a.1[1] } else { b.1[1] }
+    let min2 = if a.1[2] < b.1[2] { a.1[2] } else { b.1[2] }
+    let d0 = lint_axis_gap(max0, min0)
+    let d1 = lint_axis_gap(max1, min1)
+    let d2 = lint_axis_gap(max2, min2)
+    std.f64.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+}
+
+priv fn lint_min_element(v: [f64; 3]) -> f64 {
+    let yz = if v[1] < v[2] { v[1] } else { v[2] }
+    if v[0] < yz { v[0] } else { yz }
+}
+
+priv fn lint_segment_triangle(p: [f64; 3], q: [f64; 3], tri: [[f64; 3]; 3]) -> bool {
+    let e1 = lint_v3_sub(tri[1], tri[0])
+    let e2 = lint_v3_sub(tri[2], tri[0])
+    let dir = lint_v3_sub(q, p)
+    let h = lint_v3_cross(dir, e2)
+    let det = lint_v3_dot(e1, h)
+    if std.f64.abs(det) < 1e-14f64 {
+        return false
+    }
+    let inv = 1.0f64 / det
+    let s = lint_v3_sub(p, tri[0])
+    let u = inv * lint_v3_dot(s, h)
+    if !(u >= -LINT_SEG_EPS && u <= 1.0f64 + LINT_SEG_EPS) {
+        return false
+    }
+    let qvec = lint_v3_cross(s, e1)
+    let v = inv * lint_v3_dot(dir, qvec)
+    if v < -LINT_SEG_EPS || u + v > 1.0f64 + LINT_SEG_EPS {
+        return false
+    }
+    let t = inv * lint_v3_dot(e2, qvec)
+    t > LINT_SEG_EPS && t < 1.0f64 - LINT_SEG_EPS
+}
+
+priv fn lint_triangles_intersect(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let ni = (i + 1u64) % 3u64
+        if lint_segment_triangle(a[i], a[ni], b) || lint_segment_triangle(b[i], b[ni], a) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn lint_point_in_mesh(p: [f64; 3], tris: [[[f64; 3]; 3]]) -> bool {
+    let angle = 0.0f64
+    let i: u64 = 0u64
+    while i < tris.len() {
+        let tri = tris[i]
+        let a = lint_v3_sub(tri[0], p)
+        let b = lint_v3_sub(tri[1], p)
+        let c = lint_v3_sub(tri[2], p)
+        let la = lint_v3_length(a)
+        let lb = lint_v3_length(b)
+        let lc = lint_v3_length(c)
+        if !(la == 0.0f64 || lb == 0.0f64 || lc == 0.0f64) {
+            let denom = la * lb * lc + lint_v3_dot(a, b) * lc + lint_v3_dot(b, c) * la + lint_v3_dot(c, a) * lb
+            let num = lint_v3_dot(a, lint_v3_cross(b, c))
+            angle = angle + 2.0f64 * std.f64.atan2(num, denom)
+        }
+        i = i + 1u64
+    }
+    std.f64.abs(angle) > 2.0f64 * std.f64.PI
+}
+
+priv fn lint_project_edge(x: [f64; 3], y: [f64; 3], q: [f64; 3], n: [f64; 3]) -> bool {
+    let c = lint_v3_cross(lint_v3_sub(y, x), lint_v3_sub(q, x))
+    lint_v3_dot(c, n) >= 0.0f64
+}
+
+priv fn lint_project(p: [f64; 3], tri: [[f64; 3]; 3]) -> Option<[f64; 3]> {
+    let a = tri[0]
+    let b = tri[1]
+    let c = tri[2]
+    let n_raw = lint_v3_cross(lint_v3_sub(b, a), lint_v3_sub(c, a))
+    let len = lint_v3_length(n_raw)
+    let rcp = 1.0f64 / len
+    if !std.f64.is_finite(rcp) || !(rcp > 0.0f64) {
+        return .None
+    }
+    let n = lint_v3_scale(n_raw, rcp)
+    let pa = lint_v3_sub(p, a)
+    let q = lint_v3_sub(p, lint_v3_scale(n, lint_v3_dot(pa, n)))
+    if !lint_project_edge(a, b, q, n) {
+        return .None
+    }
+    if !lint_project_edge(b, c, q, n) {
+        return .None
+    }
+    if !lint_project_edge(c, a, q, n) {
+        return .None
+    }
+    .Some([q[0], q[1], q[2]])
+}
+
+priv fn lint_closest_consider(c: LintClosest, a: [f64; 3], b: [f64; 3]) -> LintClosest {
+    let d = lint_v3_distance(a, b)
+    if d <= c.distance {
+        return LintClosest { distance: d, a: [a[0], a[1], a[2]], b: [b[0], b[1], b[2]] }
+    }
+    LintClosest { distance: c.distance, a: [c.a[0], c.a[1], c.a[2]], b: [c.b[0], c.b[1], c.b[2]] }
+}
+
+priv fn lint_closest_pair(c: LintClosest, a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> LintClosest {
+    let best = c
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let q_opt = lint_project(a[i], b)
+        if q_opt is .Some(q) {
+            best = lint_closest_consider(best, a[i], q)
+        }
+        let p_opt = lint_project(b[i], a)
+        if p_opt is .Some(p) {
+            best = lint_closest_consider(best, p, b[i])
+        }
+        let j: u64 = 0u64
+        while j < 3u64 {
+            let p = a[i]
+            let q = b[j]
+            let u = lint_v3_sub(a[(i + 1u64) % 3u64], p)
+            let v = lint_v3_sub(b[(j + 1u64) % 3u64], q)
+            let uu = lint_v3_dot(u, u)
+            let vv = lint_v3_dot(v, v)
+            let uvd = lint_v3_dot(u, v)
+            let pq = lint_v3_sub(p, q)
+            let ur = lint_v3_dot(u, pq)
+            let vr = lint_v3_dot(v, pq)
+            if uu > 0.0f64 {
+                let t = std.f64.clamp(-ur / uu, 0.0f64, 1.0f64)
+                best = lint_closest_consider(best, lint_v3_add(p, lint_v3_scale(u, t)), q)
+            }
+            if vv > 0.0f64 {
+                let s = std.f64.clamp(vr / vv, 0.0f64, 1.0f64)
+                best = lint_closest_consider(best, p, lint_v3_add(q, lint_v3_scale(v, s)))
+            }
+            let det = uu * vv - uvd * uvd
+            if det > 0.0f64 {
+                let t = (uvd * vr - vv * ur) / det
+                let s = (uu * vr - uvd * ur) / det
+                if t >= 0.0f64 && t <= 1.0f64 && s >= 0.0f64 && s <= 1.0f64 {
+                    best = lint_closest_consider(
+                        best,
+                        lint_v3_add(p, lint_v3_scale(u, t)),
+                        lint_v3_add(q, lint_v3_scale(v, s)),
+                    )
+                }
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+priv fn lint_bounds(tris: [[[f64; 3]; 3]]) -> ([f64; 3], [f64; 3]) {
+    let lo: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let hi: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    let i: u64 = 0u64
+    while i < tris.len() {
+        let tri = tris[i]
+        let j: u64 = 0u64
+        while j < 3u64 {
+            let p = tri[j]
+            lo[0] = if lo[0] < p[0] { lo[0] } else { p[0] }
+            lo[1] = if lo[1] < p[1] { lo[1] } else { p[1] }
+            lo[2] = if lo[2] < p[2] { lo[2] } else { p[2] }
+            hi[0] = if hi[0] > p[0] { hi[0] } else { p[0] }
+            hi[1] = if hi[1] > p[1] { hi[1] } else { p[1] }
+            hi[2] = if hi[2] > p[2] { hi[2] } else { p[2] }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    (lo, hi)
+}
+
+priv fn lint_tri_center(t: [[f64; 3]; 3], axis: u64) -> f64 {
+    t[0][axis] + t[1][axis] + t[2][axis]
+}
+
+priv fn lint_max_position(v: [f64; 3]) -> u64 {
+    let maxv = v[0]
+    let index = 0u64
+    if v[1] > maxv {
+        maxv = v[1]
+        index = 1u64
+    }
+    if v[2] > maxv {
+        index = 2u64
+    }
+    index
+}
+
+priv fn lint_split_tris(tris: [[[f64; 3]; 3]], extent: ([f64; 3], [f64; 3])) -> Vec<[[f64; 3]; 3]> {
+    let extent_vec = lint_v3_sub(extent.1, extent.0)
+    let axis = lint_max_position(extent_vec)
+    let sorted = tris.to_vec()
+    sorted.sort_by { x, y => lint_total_cmp_f64(lint_tri_center(x, axis), lint_tri_center(y, axis)) }
+    sorted
+}
+
+priv fn lint_crossings(a: [[[f64; 3]; 3]], b: [[[f64; 3]; 3]], best_in: LintClosest) -> (u64, LintClosest) {
+    let left = lint_bounds(a)
+    let right = lint_bounds(b)
+    if lint_bounds_distance(left, right) > best_in.distance {
+        return (0u64, LintClosest { distance: best_in.distance, a: [best_in.a[0], best_in.a[1], best_in.a[2]], b: [best_in.b[0], best_in.b[1], best_in.b[2]] })
+    }
+    let best = LintClosest { distance: best_in.distance, a: [best_in.a[0], best_in.a[1], best_in.a[2]], b: [best_in.b[0], best_in.b[1], best_in.b[2]] }
+    let max_len = if a.len() > b.len() { a.len() } else { b.len() }
+    if max_len <= 6u64 {
+        let count = 0u64
+        let ai: u64 = 0u64
+        while ai < a.len() {
+            let bi: u64 = 0u64
+            while bi < b.len() {
+                if lint_triangles_intersect(a[ai], b[bi]) {
+                    count = count + 1u64
+                    best.distance = 0.0f64
+                } else if best.distance > 0.0f64 {
+                    best = lint_closest_pair(best, a[ai], b[bi])
+                }
+                bi = bi + 1u64
+            }
+            ai = ai + 1u64
+        }
+        return (count, best)
+    }
+    if a.len() >= b.len() {
+        let sorted = lint_split_tris(a, left)
+        let mid = sorted.len() / 2u64
+        let lo = sorted[0u64..mid]
+        let hi = sorted[mid..sorted.len()]
+        let r1 = lint_crossings(lo, b, best)
+        let r2 = lint_crossings(hi, b, r1.1)
+        return (r1.0 + r2.0, r2.1)
+    }
+    let sorted = lint_split_tris(b, right)
+    let mid = sorted.len() / 2u64
+    let lo = sorted[0u64..mid]
+    let hi = sorted[mid..sorted.len()]
+    let r1 = lint_crossings(a, lo, best)
+    let r2 = lint_crossings(a, hi, r1.1)
+    (r1.0 + r2.0, r2.1)
+}
+
+priv fn lint_mesh_inside(small: LintMeshData, big: LintMeshData, tris: [[[f64; 3]; 3]]) -> bool {
+    let i: u64 = 0u64
+    while i < 3u64 {
+        if !(small.bounds.0[i] >= big.bounds.0[i]) {
+            return false
+        }
+        if !(small.bounds.1[i] <= big.bounds.1[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    let tri0 = lint_triangle(small, 0u64)
+    let p = tri0[0]
+    lint_point_in_mesh(p, tris)
+}
+
+priv fn lint_check_pair(
+    a: LintMeshData,
+    b: LintMeshData,
+    options: std.json.Value,
+    mut findings: std.BTreeMap<LintFindingKey, LintFinding>,
+) {
+    let gap_raw = match ba_core.j_get_f64(options, "near_gap_mm") {
+        .Some(v) => v,
+        .None => 10.0f64,
+    }
+    let gap = gap_raw / 1000.0f64
+    let extent = lint_overlap(a.bounds, b.bounds)
+    if extent is .None {
+        if lint_bounds_distance(a.bounds, b.bounds) > gap {
+            return
+        }
+    }
+    let overlap_extent: [f64; 3] = if extent is .Some(ev) {
+        [ev[0], ev[1], ev[2]]
+    } else {
+        [0.0f64, 0.0f64, 0.0f64]
+    }
+    let left = Vec.with_capacity<[[f64; 3]; 3]>(a.tris.len())
+    let li: u64 = 0u64
+    while li < a.tris.len() {
+        left.push(lint_triangle(a, li))
+        li = li + 1u64
+    }
+    let right = Vec.with_capacity<[[f64; 3]; 3]>(b.tris.len())
+    let ri: u64 = 0u64
+    while ri < b.tris.len() {
+        right.push(lint_triangle(b, ri))
+        ri = ri + 1u64
+    }
+    let start = LintClosest { distance: gap, a: [0.0f64, 0.0f64, 0.0f64], b: [0.0f64, 0.0f64, 0.0f64] }
+    let cr = lint_crossings(left.view_of(), right.view_of(), start)
+    let crossings = cr.0
+    let closest = cr.1
+    let names = Vec.new<str>()
+    names.push(a.name.clone())
+    names.push(b.name.clone())
+    if crossings == 0u64 && closest.distance > 0.0f64 && !lint_v3_eq(closest.a, closest.b) {
+        let mm = closest.distance * 1000.0f64
+        let mm_s = std.text.fmt_f64_fixed(mm, 4u64)
+        let details = Vec.new<(str, std.json.Value)>()
+        details.push(("gap_mm", ba_core.j_f64(mm)))
+        details.push(("a", ba_core.j_str(a.name)))
+        details.push(("b", ba_core.j_str(b.name)))
+        details.push(("closest_a", ba_core.j_f64_3(closest.a)))
+        details.push(("closest_b", ba_core.j_f64_3(closest.b)))
+        details.push(("message", ba_core.j_str("${a.name} and ${b.name} have a ${mm_s} mm gap.")))
+        details.push(("fix_hint", ba_core.j_str("Close the ${mm_s} mm gap between ${a.name} and ${b.name}, or allowlist this pair.")))
+        lint_record(mut findings, names, "near_gap", "warning", false, mm, move details)
+        return
+    }
+    let has_extent = if extent is .Some(_) { true } else { false }
+    let include_static = match ba_core.j_get_bool(options, "include_static") {
+        .Some(v) => v,
+        .None => false,
+    }
+    if !has_extent || !include_static {
+        return
+    }
+    if crossings > 0u64 {
+        let min_elem = lint_min_element(overlap_extent)
+        let details = Vec.new<(str, std.json.Value)>()
+        details.push(("intersecting_tris", ba_core.j_u64(crossings)))
+        details.push(("message", ba_core.j_str("Parts ${lint_debug_str(a.name)} and ${lint_debug_str(b.name)} intersect (${crossings} triangle crossings).")))
+        details.push(("fix_hint", ba_core.j_str("Move ${a.name} and ${b.name} apart or boolean union them.")))
+        lint_record(mut findings, names, "intersection", "error", true, min_elem, move details)
+        return
+    }
+    let a_in_b = lint_mesh_inside(a, b, right.view_of())
+    let b_in_a = lint_mesh_inside(b, a, left.view_of())
+    if a_in_b || b_in_a {
+        let min_elem = lint_min_element(overlap_extent)
+        let details = Vec.new<(str, std.json.Value)>()
+        details.push(("intersecting_tris", ba_core.j_u64(0u64)))
+        details.push(("a_in_b", ba_core.j_bool(a_in_b)))
+        details.push(("b_in_a", ba_core.j_bool(b_in_a)))
+        details.push(("message", ba_core.j_str("One of ${lint_debug_str(a.name)} and ${lint_debug_str(b.name)} encloses the other.")))
+        details.push(("fix_hint", ba_core.j_str("Separate the solids or cut out the inner object.")))
+        lint_record(mut findings, names, "containment", "error", true, min_elem, move details)
+    }
+}
+
+priv fn lint_want_cmp(
+    a: (bool, f64, Vec<str>, str, std.json.Value),
+    b: (bool, f64, Vec<str>, str, std.json.Value),
+) -> Ordering {
+    let c0 = lint_cmp_bool(b.0, a.0)
+    if c0 != Ordering.Equal {
+        return c0
+    }
+    let c1 = lint_total_cmp_f64(b.1, a.1)
+    if c1 != Ordering.Equal {
+        return c1
+    }
+    let c2 = lint_cmp_str_slice(a.2.view_of(), b.2.view_of())
+    if c2 != Ordering.Equal {
+        return c2
+    }
+    std.text.cmp(a.3, b.3)
+}
+
+priv fn lint_analyze(s: ba_scene_graph.Snapshot, options: std.json.Value) -> std.json.Value {
+    let frame = s.root_record().frame.to_i64()
+    let findings = std.BTreeMap.new<LintFindingKey, LintFinding>()
+    let meshes = Vec.new<LintMeshData>()
+    for e in ba_core.scene.entities(s) {
+        if e.visibility == 0u32 || e.geometry == [0u8; 16] {
+            continue
+        }
+        let view_opt = s.mesh_view(e.geometry)
+        if view_opt is .None {
+            continue
+        }
+        let view = match view_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let count = if view.positions.len() < view.indices.len() { view.positions.len() } else { view.indices.len() }
+        if count == 0u64 {
+            continue
+        }
+        let points = Vec.new<[f64; 3]>()
+        let pi: u64 = 0u64
+        while pi < view.positions.len() {
+            match view.position(pi) {
+                .Some(p) => points.push(lint_transform(e.transform, p)),
+                .None => {}
+            }
+            pi = pi + 1u64
+        }
+        let tris = Vec.with_capacity<[u64; 3]>(view.indices.len())
+        let ti: u64 = 0u64
+        while ti < view.indices.len() {
+            match view.triangle(ti) {
+                .Some(t) => {
+                    let t0 = t[0].to_u64()
+                    let t1 = t[1].to_u64()
+                    let t2 = t[2].to_u64()
+                    if t0 < points.len()
+                        && t1 < points.len()
+                        && t2 < points.len()
+                        && t0 != t1
+                        && t1 != t2
+                        && t0 != t2
+                    {
+                        tris.push([t0, t1, t2])
+                    }
+                }
+                .None => {}
+            }
+            ti = ti + 1u64
+        }
+        if tris.len() == 0u64 {
+            continue
+        }
+        let lo: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+        let hi: [f64; 3] = [std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+        let xi: u64 = 0u64
+        while xi < tris.len() {
+            let tri = tris[xi]
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let p = points[tri[k]]
+                lo[0] = if lo[0] < p[0] { lo[0] } else { p[0] }
+                lo[1] = if lo[1] < p[1] { lo[1] } else { p[1] }
+                lo[2] = if lo[2] < p[2] { lo[2] } else { p[2] }
+                hi[0] = if hi[0] > p[0] { hi[0] } else { p[0] }
+                hi[1] = if hi[1] > p[1] { hi[1] } else { p[1] }
+                hi[2] = if hi[2] > p[2] { hi[2] } else { p[2] }
+                k = k + 1u64
+            }
+            xi = xi + 1u64
+        }
+        let slots = lint_effective_slots(s, e, view.slots.view_of())
+        let slot_graphs = Vec.with_capacity<Option<ba_scene_graph.MaterialGraph>>(slots.len())
+        let sli: u64 = 0u64
+        while sli < slots.len() {
+            let sid: [u8; 16] = slots[sli]
+            slot_graphs.push(s.material(sid))
+            sli = sli + 1u64
+        }
+        let tri_material = Vec.with_capacity<u32>(view.tri_material.len())
+        let tmi: u64 = 0u64
+        while tmi < view.tri_material.len() {
+            let row: [u8; 4] = view.tri_material[tmi]
+            tri_material.push(ba_core.load_u32_le(row, 0u64))
+            tmi = tmi + 1u64
+        }
+        let uv_opt: Option<Vec<[[f64; 2]; 3]>> = .None
+        if view.uv is .Some(raw) {
+            if raw.len() == view.indices.len() * 3u64 {
+                let out = Vec.with_capacity<[[f64; 2]; 3]>(view.indices.len())
+                let tri_idx: u64 = 0u64
+                while tri_idx < view.indices.len() {
+                    let corners: [[f64; 2]; 3] = [[0.0f64, 0.0f64], [0.0f64, 0.0f64], [0.0f64, 0.0f64]]
+                    let k: u64 = 0u64
+                    while k < 3u64 {
+                        let row: [u8; 8] = raw[tri_idx * 3u64 + k]
+                        corners[k] = [
+                            ba_core.load_f32_le(row, 0u64).to_f64(),
+                            ba_core.load_f32_le(row, 4u64).to_f64(),
+                        ]
+                        k = k + 1u64
+                    }
+                    out.push(corners)
+                    tri_idx = tri_idx + 1u64
+                }
+                uv_opt = .Some(out)
+            }
+        }
+        let mesh = LintMeshData {
+            name: lint_name(s, e),
+            points: points,
+            tris: tris,
+            bounds: (lo, hi),
+            slot_graphs: slot_graphs,
+            tri_material: tri_material,
+            uv: uv_opt,
+        }
+        let geometry_only = match ba_core.j_get_str(options, "profile") {
+            .Some(v) => v == "geometry_only",
+            .None => false,
+        }
+        if !geometry_only {
+            lint_check_uv(mesh, mut findings)
+        }
+        meshes.push(move mesh)
+    }
+    let mi: u64 = 0u64
+    while mi < meshes.len() {
+        let mj = mi + 1u64
+        while mj < meshes.len() {
+            lint_check_pair(meshes[mi], meshes[mj], options, mut findings)
+            mj = mj + 1u64
+        }
+        mi = mi + 1u64
+    }
+    let want = Vec.new<(bool, f64, Vec<str>, str, std.json.Value)>()
+    let errors = 0u64
+    let total = findings.len()
+    while findings.len() > 0u64 {
+        let pair = match findings.pop_first() {
+            .Some(p) => p,
+            .None => break,
+        }
+        let key = pair.0
+        let f = pair.1
+        let objects = key.objects
+        let kind = key.kind
+        let row = Vec.new<(str, std.json.Value)>()
+        for d in move f.details {
+            row.push(move d)
+        }
+        let pair_flag = objects.len() == 2u64
+        let uv_kind = kind.starts_with("uv_")
+        row.push(("kind", ba_core.j_str(kind)))
+        row.push(("objects", ba_core.j_str_arr(objects.view_of())))
+        row.push(("severity", ba_core.j_str(f.severity)))
+        row.push(("frame", ba_core.j_i64(frame)))
+        row.push(("first_frame", ba_core.j_i64(frame)))
+        row.push(("last_frame", ba_core.j_i64(frame)))
+        row.push(("frames_affected", ba_core.j_u64(1u64)))
+        if pair_flag && !uv_kind {
+            row.push(("motion", ba_core.j_str("static")))
+        } else if uv_kind && kind != "uv_missing" {
+            row.push(("triangle_samples", ba_core.j_u64(f.samples)))
+        }
+        if f.severity == "error" {
+            errors = errors + 1u64
+        }
+        let row_val = ba_core.j_obj(move row)
+        want.push((f.error, f.value, objects, kind, row_val))
+    }
+    want.sort_by { a, b => lint_want_cmp(a, b) }
+    let rows = Vec.with_capacity<std.json.Value>(want.len())
+    for item in move want {
+        let row_val = item.4
+        rows.push(move row_val)
+    }
+    let warnings = total - errors
+    let top = match ba_core.j_get_u64(options, "top") {
+        .Some(n) => n,
+        .None => 20u64,
+    }
+    rows.truncate(top)
+    let ok = match ba_core.j_get_str(options, "fail_on") {
+        .Some(v) => {
+            if v == "warning" {
+                errors + warnings == 0u64
+            } else if v == "error" {
+                errors == 0u64
+            } else {
+                true
+            }
+        }
+        .None => true,
+    }
+    let frames_arr = Vec.new<std.json.Value>()
+    frames_arr.push(ba_core.j_i64(frame))
+    let fields = Vec.new<(str, std.json.Value)>()
+    fields.push(("ok", ba_core.j_bool(ok)))
+    fields.push(("errors", ba_core.j_u64(errors)))
+    fields.push(("warnings", ba_core.j_u64(warnings)))
+    fields.push(("frames", ba_core.j_arr(move frames_arr)))
+    fields.push(("findings", ba_core.j_arr(move rows)))
+    ba_core.j_obj(move fields)
+}

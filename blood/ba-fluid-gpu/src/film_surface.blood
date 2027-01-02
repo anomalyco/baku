@@ -1,0 +1,668 @@
+namespace ba_fluid_gpu.film_surface
+
+// Reconstruct the *contact line*, rather than extruding the union of touched
+// pixel rectangles. Shared by mobile thin film, receiver wetting and offline
+// cache playback. Filtering never feeds back into the conserved film state.
+
+priv const ISO: f32 = 0.05f32
+priv const EMPTY: u32 = 0xffffffffu32
+
+/// The exact `ThinFilmConfig` inputs read by contact-line surface extraction.
+///
+/// Phase 2B's `thin_film.blood` passes its patch geometry here directly, so
+/// `film_surface` never depends on `thin_film` (no circular dependency).
+/// When `has_capillary` is true the thin-film owner routes to the capillary
+/// sheet surface before calling `surface`.
+@derive(Copy, Eq, Show)
+pub struct FilmSurfaceParams {
+    /// Grid resolution `[nu, nv]` along `(tangent_u, tangent_v)`.
+    pub resolution: [u32; 2] = [8u32, 8u32]
+    /// World-space bottom-left corner `(u = 0, v = 0)` of the patch (m).
+    pub origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Unit vector along local horizontal wall axis U.
+    pub tangent_u: [f32; 3] = [0.0f32, -1.0f32, 0.0f32]
+    /// Unit vector along local vertical wall axis V (typically `[0, 0, 1]`).
+    pub tangent_v: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    /// Physical patch width along U in meters.
+    pub width_m: f32 = 1.0f32
+    /// Physical patch height along V in meters.
+    pub height_m: f32 = 1.0f32
+    /// True when the owning thin-film config carries a capillary bed sheet.
+    pub has_capillary: bool = false
+}
+
+pub fn FilmSurfaceParams.new(
+    resolution: [u32; 2],
+    origin: [f32; 3],
+    tangent_u: [f32; 3],
+    tangent_v: [f32; 3],
+    width_m: f32,
+    height_m: f32,
+) -> FilmSurfaceParams {
+    FilmSurfaceParams {
+        resolution,
+        origin,
+        tangent_u,
+        tangent_v,
+        width_m,
+        height_m,
+        has_capillary: false,
+    }
+}
+
+/// Calibrated geometry preset matching arterial blood on a vertical glass wall.
+pub fn FilmSurfaceParams.arterial_blood_wall() -> FilmSurfaceParams {
+    FilmSurfaceParams {
+        resolution: [512u32, 512u32],
+        origin: [0.55f32, 0.95f32, 0.0f32],
+        tangent_u: [0.0f32, -1.0f32, 0.0f32],
+        tangent_v: [0.0f32, 0.0f32, 1.0f32],
+        width_m: 1.9f32,
+        height_m: 2.0f32,
+        has_capillary: false,
+    }
+}
+
+priv fn thin_film_norm3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = ba_fluid_gpu.v3_dot(v, v)
+    if l2 > 1.0e-12f32 && std.f32.is_finite(l2) {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        fallback
+    }
+}
+
+priv fn film_normalize3_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = ba_fluid_gpu.v3_dot(v, v)
+    if l2 > 0.0f32 && std.f32.is_finite(l2) {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        fallback
+    }
+}
+
+priv fn normalize2_or_zero(v: [f32; 2]) -> [f32; 2] {
+    let l2 = v[0] * v[0] + v[1] * v[1]
+    if l2 > 0.0f32 && std.f32.is_finite(l2) {
+        let inv = 1.0f32 / std.f32.sqrt(l2)
+        [v[0] * inv, v[1] * inv]
+    } else {
+        [0.0f32, 0.0f32]
+    }
+}
+
+/// Outward unit wall normal `normalize(tangent_u x tangent_v)`.
+pub fn FilmSurfaceParams.normal(p: FilmSurfaceParams) -> [f32; 3] {
+    let u = thin_film_norm3(p.tangent_u, [1.0f32, 0.0f32, 0.0f32])
+    let v = thin_film_norm3(p.tangent_v, [0.0f32, 0.0f32, 1.0f32])
+    let n: [f32; 3] = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ]
+    thin_film_norm3(n, [-1.0f32, 0.0f32, 0.0f32])
+}
+
+/// Cell pitch `[du, dv]` in meters.
+pub fn FilmSurfaceParams.cell_size(p: FilmSurfaceParams) -> [f32; 2] {
+    let r0 = if p.resolution[0] > 1u32 { p.resolution[0] } else { 1u32 }
+    let r1 = if p.resolution[1] > 1u32 { p.resolution[1] } else { 1u32 }
+    [p.width_m / r0.to_f32(), p.height_m / r1.to_f32()]
+}
+
+@derive(Copy, Eq)
+priv struct Vertex {
+    priv uv: [f32; 2] = [0.0f32, 0.0f32]
+    priv id: u32 = 0u32
+    priv tangent: Option<[f32; 2]> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv struct Sample {
+    priv height: f32 = 0.0f32
+    priv mask: f32 = 0.0f32
+    priv thickness: f32 = 0.0f32
+    priv slope: [f32; 2] = [0.0f32, 0.0f32]
+    priv flow: [f32; 2] = [0.0f32, 0.0f32]
+}
+
+priv struct Film {
+    priv origin: [f32; 3]
+    priv u: [f32; 3]
+    priv v: [f32; 3]
+    priv normal: [f32; 3]
+    priv pitch: [f32; 2]
+    priv mesh: ba_fluid_gpu.FluidMesh
+    priv thickness: Vec<f32>
+    priv wet: Vec<f32>
+}
+
+priv fn v2_lerp(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+priv fn v2_clamp(p: [f32; 2], lo: [f32; 2], hi: [f32; 2]) -> [f32; 2] {
+    [
+        ba_fluid_gpu.clamp_f32(p[0], lo[0], hi[0]),
+        ba_fluid_gpu.clamp_f32(p[1], lo[1], hi[1]),
+    ]
+}
+
+priv fn perp_dot(a: [f32; 2], b: [f32; 2]) -> f32 {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+priv fn tangent_of(t: [f32; 2], d: [f32; 2]) -> [f32; 2] {
+    if ba_fluid_gpu.v2_dot(t, d) > 0.0f32 {
+        ba_fluid_gpu.v2_scale(t, ba_fluid_gpu.v2_len(d))
+    } else {
+        d
+    }
+}
+
+priv fn feather(x: f32) -> f32 {
+    let t = ba_fluid_gpu.clamp_f32((x - ISO) / 0.07f32, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn film_vertex(mut f: Film, uv: [f32; 2], s: Sample, tangent: Option<[f32; 2]>) -> Vertex {
+    let p = ba_fluid_gpu.v3_add(
+        ba_fluid_gpu.v3_add(f.origin, ba_fluid_gpu.v3_scale(f.u, uv[0] * f.pitch[0])),
+        ba_fluid_gpu.v3_scale(f.v, uv[1] * f.pitch[1]),
+    )
+    let n_raw = ba_fluid_gpu.v3_sub(
+        ba_fluid_gpu.v3_sub(f.normal, ba_fluid_gpu.v3_scale(f.u, s.slope[0])),
+        ba_fluid_gpu.v3_scale(f.v, s.slope[1]),
+    )
+    let n = film_normalize3_or(n_raw, f.normal)
+    let vel = ba_fluid_gpu.v3_add(
+        ba_fluid_gpu.v3_scale(f.u, s.flow[0]),
+        ba_fluid_gpu.v3_scale(f.v, s.flow[1]),
+    )
+    let id = f.mesh.positions.len().to_u32()
+    // A micron of separation keeps the paired rim non-degenerate. The
+    // optical/physical attributes reach exactly zero at the contact line.
+    let top = ba_fluid_gpu.v3_add(
+        p,
+        ba_fluid_gpu.v3_scale(f.normal, std.f32.max(s.height, 1.0e-6f32)),
+    )
+    f.mesh.positions.push(top)
+    f.mesh.positions.push(p)
+    f.mesh.normals.push(n)
+    f.mesh.normals.push(ba_fluid_gpu.v3_neg(f.normal))
+    f.mesh.velocities.push(vel)
+    f.mesh.velocities.push([0.0f32, 0.0f32, 0.0f32])
+    f.thickness.push(s.thickness)
+    f.thickness.push(s.thickness)
+    f.wet.push(s.mask)
+    f.wet.push(s.mask)
+    Vertex { uv, id, tangent }
+}
+
+priv fn film_cap(mut f: Film, a: u32, b: u32, c: u32) {
+    f.mesh.indices.push(a)
+    f.mesh.indices.push(b)
+    f.mesh.indices.push(c)
+    f.mesh.indices.push(a + 1u32)
+    f.mesh.indices.push(c + 1u32)
+    f.mesh.indices.push(b + 1u32)
+}
+
+priv fn film_skirt(mut f: Film, centre: u32, a: u32, b: u32) {
+    film_cap(mut f, centre, a, b)
+    f.mesh.indices.push(b)
+    f.mesh.indices.push(a)
+    f.mesh.indices.push(a + 1u32)
+    f.mesh.indices.push(b)
+    f.mesh.indices.push(a + 1u32)
+    f.mesh.indices.push(b + 1u32)
+}
+
+/// A cut cell has one or two contour arcs. The two cells sharing a
+/// crossing agree on both its position and its level-set tangent.
+priv fn film_polygon(
+    mut f: Film,
+    polygon: [Vertex],
+    start: u64,
+    count: u64,
+    lo: [f32; 2],
+    hi: [f32; 2],
+) {
+    let uv: [f32; 2] = [0.0f32, 0.0f32]
+    let s: Sample = Sample {}
+    let weight = 1.0f32 / count.to_f32()
+    let k: u64 = 0u64
+    while k < count {
+        let p = polygon[start + k]
+        uv = ba_fluid_gpu.v2_add(uv, ba_fluid_gpu.v2_scale(p.uv, weight))
+        let i = p.id.to_u64()
+        let top = f.mesh.positions[i]
+        let base = f.mesh.positions[i + 1u64]
+        s.height = s.height + weight * ba_fluid_gpu.v3_dot(ba_fluid_gpu.v3_sub(top, base), f.normal)
+        s.thickness = s.thickness + weight * f.thickness[i]
+        s.mask = s.mask + weight * f.wet[i]
+        let vv = f.mesh.velocities[i]
+        let flow_i: [f32; 2] = [ba_fluid_gpu.v3_dot(f.u, vv), ba_fluid_gpu.v3_dot(f.v, vv)]
+        s.flow = ba_fluid_gpu.v2_add(s.flow, ba_fluid_gpu.v2_scale(flow_i, weight))
+        let nn = f.mesh.normals[i]
+        let denom = std.f32.max(ba_fluid_gpu.v3_dot(nn, f.normal), 1.0e-6f32)
+        let u_dot_n = ba_fluid_gpu.v3_dot(f.u, nn)
+        let v_dot_n = ba_fluid_gpu.v3_dot(f.v, nn)
+        s.slope = [
+            s.slope[0] - (weight * u_dot_n) / denom,
+            s.slope[1] - (weight * v_dot_n) / denom,
+        ]
+        k += 1u64
+    }
+    let centre_v = film_vertex(mut f, uv, s, .None)
+    let centre = centre_v.id
+    let a = polygon[start + count - 1u64]
+    k = 0u64
+    while k < count {
+        let b = polygon[start + k]
+        let ta_opt = a.tangent
+        let tb_opt = b.tangent
+        if ta_opt is .Some(ta) {
+            if tb_opt is .Some(tb) {
+                // Cubic Hermite arc, kept inside this cell. Near a saddle,
+                // reject a fold instead of flipping a cap or crossing a seam.
+                let d = ba_fluid_gpu.v2_sub(b.uv, a.uv)
+                let ts: [f32; 3] = [0.25f32, 0.5f32, 0.75f32]
+                let points: [[f32; 2]; 3] = [
+                    [0.0f32, 0.0f32],
+                    [0.0f32, 0.0f32],
+                    [0.0f32, 0.0f32],
+                ]
+                let pi: u64 = 0u64
+                while pi < 3u64 {
+                    let t = ts[pi]
+                    let correction = ba_fluid_gpu.v2_sub(
+                        ba_fluid_gpu.v2_scale(
+                            ba_fluid_gpu.v2_sub(tangent_of(ta, d), d),
+                            1.0f32 - t,
+                        ),
+                        ba_fluid_gpu.v2_scale(
+                            ba_fluid_gpu.v2_sub(tangent_of(tb, d), d),
+                            t,
+                        ),
+                    )
+                    let raw = ba_fluid_gpu.v2_add(
+                        ba_fluid_gpu.v2_add(a.uv, ba_fluid_gpu.v2_scale(d, t)),
+                        ba_fluid_gpu.v2_scale(ba_fluid_gpu.v2_scale(correction, t), 1.0f32 - t),
+                    )
+                    points[pi] = v2_clamp(raw, lo, hi)
+                    pi += 1u64
+                }
+                let prev = a.uv
+                let valid = true
+                let pi2: u64 = 0u64
+                while pi2 < 3u64 {
+                    let p = points[pi2]
+                    let area = perp_dot(
+                        ba_fluid_gpu.v2_sub(prev, uv),
+                        ba_fluid_gpu.v2_sub(p, uv),
+                    )
+                    prev = p
+                    if !(area > 1.0e-8f32) {
+                        valid = false
+                    }
+                    pi2 += 1u64
+                }
+                let area_b = perp_dot(
+                    ba_fluid_gpu.v2_sub(prev, uv),
+                    ba_fluid_gpu.v2_sub(b.uv, uv),
+                )
+                if !(area_b > 1.0e-8f32) {
+                    valid = false
+                }
+                let id = a.id
+                if valid {
+                    let pi3: u64 = 0u64
+                    while pi3 < 3u64 {
+                        let p = points[pi3]
+                        let next_v = film_vertex(mut f, p, Sample {}, .None)
+                        let next = next_v.id
+                        film_skirt(mut f, centre, id, next)
+                        id = next
+                        pi3 += 1u64
+                    }
+                }
+                film_skirt(mut f, centre, id, b.id)
+            } else {
+                film_cap(mut f, centre, a.id, b.id)
+            }
+        } else {
+            film_cap(mut f, centre, a.id, b.id)
+        }
+        a = b
+        k += 1u64
+    }
+}
+
+/// A separable binomial prefilter gives the area, optical depth and
+/// mask a common, continuous footprint. The dry apron closes all four
+/// sides, including stains that reach the edge of a finite receiver.
+priv fn filter_field(
+    state: [[f32; 4]],
+    w: u64,
+    h: u64,
+    cutoff: f32,
+    scale: f32,
+) -> Vec<[f32; 3]> {
+    let stride = w + 2u64
+    let field = Vec.filled<[f32; 3]>(stride * (h + 2u64), [0.0f32, 0.0f32, 0.0f32])
+    let row = Vec.filled<[f32; 3]>(w + 4u64, [0.0f32, 0.0f32, 0.0f32])
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let cell = state[y * w + x]
+            let height = cell[0]
+            let mask = ba_fluid_gpu.clamp_f32(cell[3], 0.0f32, 1.0f32)
+            let signal = if height > cutoff || mask > 0.02f32 {
+                // Optical residue is independent of mobile liquid. Compress
+                // dynamic range so a thin rivulet can still form an island.
+                0.4f32
+                    + 0.6f32 * std.f32.sqrt(std.f32.min(
+                        std.f32.max(mask, height / 0.00045f32),
+                        1.0f32,
+                    ))
+            } else {
+                0.0f32
+            }
+            row[x + 2u64] = [
+                signal,
+                std.f32.max(height * scale, mask * 0.00042f32),
+                mask,
+            ]
+            x += 1u64
+        }
+        let x2: u64 = 0u64
+        while x2 < w {
+            let p0 = row[x2]
+            let p1 = row[x2 + 1u64]
+            let p2 = row[x2 + 2u64]
+            let p3 = row[x2 + 3u64]
+            let p4 = row[x2 + 4u64]
+            field[(y + 1u64) * stride + x2 + 1u64] = [
+                (p0[0] + 4.0f32 * p1[0] + 6.0f32 * p2[0] + 4.0f32 * p3[0] + p4[0]) / 16.0f32,
+                (p0[1] + 4.0f32 * p1[1] + 6.0f32 * p2[1] + 4.0f32 * p3[1] + p4[1]) / 16.0f32,
+                (p0[2] + 4.0f32 * p1[2] + 6.0f32 * p2[2] + 4.0f32 * p3[2] + p4[2]) / 16.0f32,
+            ]
+            x2 += 1u64
+        }
+        y += 1u64
+    }
+    // Only retain two preceding rows, not a second atlas.
+    let older = Vec.filled<[f32; 3]>(w, [0.0f32, 0.0f32, 0.0f32])
+    let old = Vec.filled<[f32; 3]>(w, [0.0f32, 0.0f32, 0.0f32])
+    let y2: u64 = 1u64
+    while y2 <= h {
+        let x: u64 = 0u64
+        while x < w {
+            let i = y2 * stride + x + 1u64
+            let next = field[i + stride]
+            let after = if y2 < h {
+                field[i + 2u64 * stride]
+            } else {
+                [0.0f32, 0.0f32, 0.0f32]
+            }
+            let here = field[i]
+            let ox = older[x]
+            let oldx = old[x]
+            field[i] = [
+                (ox[0] + 4.0f32 * oldx[0] + 6.0f32 * here[0] + 4.0f32 * next[0] + after[0]) / 16.0f32,
+                (ox[1] + 4.0f32 * oldx[1] + 6.0f32 * here[1] + 4.0f32 * next[1] + after[1]) / 16.0f32,
+                (ox[2] + 4.0f32 * oldx[2] + 6.0f32 * here[2] + 4.0f32 * next[2] + after[2]) / 16.0f32,
+            ]
+            older[x] = oldx
+            old[x] = here
+            x += 1u64
+        }
+        y2 += 1u64
+    }
+    field
+}
+
+priv fn point_of(i: u64, stride: u64, w: u64, h: u64) -> [f32; 2] {
+    let raw_x = (i % stride).to_f32() - 0.5f32
+    let raw_y = (i / stride).to_f32() - 0.5f32
+    [
+        ba_fluid_gpu.clamp_f32(raw_x, 0.0f32, w.to_f32()),
+        ba_fluid_gpu.clamp_f32(raw_y, 0.0f32, h.to_f32()),
+    ]
+}
+
+priv fn field_val(field: [[f32; 3]], j: u64, channel: u32) -> f32 {
+    if channel == 0u32 {
+        field[j][0]
+    } else {
+        field[j][1]
+    }
+}
+
+priv fn grad_of(field: [[f32; 3]], i: u64, channel: u32, stride: u64) -> [f32; 2] {
+    let inc_x = if (i % stride) + 1u64 < stride { 1u64 } else { 0u64 }
+    let dec_x = if i % stride != 0u64 { 1u64 } else { 0u64 }
+    let vx = field_val(field, i + inc_x, channel) - field_val(field, i - dec_x, channel)
+    let last = field.len() - 1u64
+    let iy = ba_fluid_gpu.min_u64(i + stride, last)
+    let iy0 = if i > stride { i - stride } else { 0u64 }
+    let vy = field_val(field, iy, channel) - field_val(field, iy0, channel)
+    [vx * 0.5f32, vy * 0.5f32]
+}
+
+/// One slot per grid sample and per +U/+V edge. Marching squares never
+/// duplicates a crossing along a cell boundary.
+priv fn surface_corner(
+    mut film: Film,
+    mut slots: Vec<[u32; 3]>,
+    state: [[f32; 4]],
+    field: [[f32; 3]],
+    i: u64,
+    dir: u32,
+    stride: u64,
+    w: u64,
+    h: u64,
+) -> Vertex {
+    let uv = point_of(i, stride, w, h)
+    if dir == 0u32 {
+        let sl = slots[i]
+        let cur = sl[0]
+        if cur == EMPTY {
+            let cell = state[(i / stride - 1u64) * w + (i % stride) - 1u64]
+            let height = cell[0]
+            let qu = cell[1]
+            let qv = cell[2]
+            let mask = cell[3]
+            let f = field[i]
+            let fade = feather(f[0])
+            let g = grad_of(field, i, 1u32, stride)
+            let hmax = std.f32.max(height, 1.0e-5f32)
+            let s = Sample {
+                height: f[1] * fade,
+                thickness: height,
+                mask: ba_fluid_gpu.clamp_f32(std.f32.max(mask, f[2]), 0.0f32, 1.0f32) * fade,
+                slope: [g[0] / film.pitch[0], g[1] / film.pitch[1]],
+                flow: [qu / hmax, qv / hmax],
+            }
+            let v = film_vertex(mut film, uv, s, .None)
+            cur = v.id
+            sl[0] = cur
+            slots[i] = sl
+        }
+        Vertex { uv, id: cur, tangent: .None }
+    } else {
+        let j = if dir == 1u32 { i + 1u64 } else { i + stride }
+        let f_i = field[i]
+        let f_j = field[j]
+        let t = ba_fluid_gpu.clamp_f32((ISO - f_i[0]) / (f_j[0] - f_i[0]), 0.01f32, 0.99f32)
+        let p = v2_lerp(uv, point_of(j, stride, w, h), t)
+        let n0 = grad_of(field, i, 0u32, stride)
+        let n1 = grad_of(field, j, 0u32, stride)
+        let n = v2_lerp(n0, n1, t)
+        let tangent = normalize2_or_zero([n[1], -n[0]])
+        let di = dir.to_u64()
+        let sl = slots[i]
+        let cur = sl[di]
+        if cur == EMPTY {
+            let v = film_vertex(mut film, p, Sample {}, .Some(tangent))
+            cur = v.id
+            sl[di] = cur
+            slots[i] = sl
+        }
+        Vertex { uv: p, id: cur, tangent: .Some(tangent) }
+    }
+}
+
+/// Extracts the contact-line surface mesh from a per-cell thin-film
+/// `[h, q_u, q_v, wet]` field. Filtering never mutates `state`.
+pub fn surface(
+    params: FilmSurfaceParams,
+    state: [[f32; 4]],
+    cutoff: f32,
+    scale: f32,
+) -> ba_fluid_gpu.Surface {
+    let started = std.perf.now_ns()
+    let w = params.resolution[0].to_u64()
+    let h = params.resolution[1].to_u64()
+    let stride = w + 2u64
+    let cs = params.cell_size()
+    let film = Film {
+        origin: params.origin,
+        u: film_normalize3_or(params.tangent_u, [1.0f32, 0.0f32, 0.0f32]),
+        v: film_normalize3_or(params.tangent_v, [0.0f32, 0.0f32, 1.0f32]),
+        normal: params.normal(),
+        pitch: cs,
+        mesh: ba_fluid_gpu.FluidMesh {},
+        thickness: [],
+        wet: [],
+    }
+    let any = false
+    let si: u64 = 0u64
+    while si < state.len() {
+        let v4 = state[si]
+        if v4[0] > cutoff || v4[3] > 0.02f32 {
+            any = true
+        }
+        si += 1u64
+    }
+    if any {
+        let fscale = if scale > 0.1f32 { scale } else { 0.1f32 }
+        let field = filter_field(state, w, h, cutoff, fscale)
+        let slots = Vec.filled<[u32; 3]>(field.len(), [EMPTY, EMPTY, EMPTY])
+        let y: u64 = 0u64
+        while y <= h {
+            let x: u64 = 0u64
+            while x <= w {
+                let i = y * stride + x
+                let ids: [u64; 4] = [i, i + 1u64, i + 1u64 + stride, i + stride]
+                let fi0 = field[ids[0]]
+                let fi1 = field[ids[1]]
+                let fi2 = field[ids[2]]
+                let fi3 = field[ids[3]]
+                let sv: [f32; 4] = [
+                    fi0[0] - ISO,
+                    fi1[0] - ISO,
+                    fi2[0] - ISO,
+                    fi3[0] - ISO,
+                ]
+                let inside: [bool; 4] = [
+                    sv[0] > 0.0f32,
+                    sv[1] > 0.0f32,
+                    sv[2] > 0.0f32,
+                    sv[3] > 0.0f32,
+                ]
+                let any_in = inside[0] || inside[1] || inside[2] || inside[3]
+                if any_in {
+                    film.mesh.active_cells += 1u32
+                    let all_in = inside[0] && inside[1] && inside[2] && inside[3]
+                    if all_in {
+                        let va = surface_corner(mut film, mut slots, state, field.view_of(), ids[0], 0u32, stride, w, h)
+                        let vb = surface_corner(mut film, mut slots, state, field.view_of(), ids[1], 0u32, stride, w, h)
+                        let vc = surface_corner(mut film, mut slots, state, field.view_of(), ids[2], 0u32, stride, w, h)
+                        let vd = surface_corner(mut film, mut slots, state, field.view_of(), ids[3], 0u32, stride, w, h)
+                        let ca = va.id
+                        let cb = vb.id
+                        let cc = vc.id
+                        let cd = vd.id
+                        film_cap(mut film, ca, cb, cc)
+                        film_cap(mut film, ca, cc, cd)
+                    } else {
+                        let lo = point_of(i, stride, w, h)
+                        let hi = point_of(ids[2], stride, w, h)
+                        let polygon: [Vertex; 8] = [
+                            Vertex {},
+                            Vertex {},
+                            Vertex {},
+                            Vertex {},
+                            Vertex {},
+                            Vertex {},
+                            Vertex {},
+                            Vertex {},
+                        ]
+                        let n: u64 = 0u64
+                        let edge_i: [u64; 4] = [i, i + 1u64, i + stride, i]
+                        let edge_dir: [u32; 4] = [1u32, 2u32, 1u32, 2u32]
+                        let j: u64 = 0u64
+                        while j < 4u64 {
+                            if inside[j] {
+                                let vtx = surface_corner(mut film, mut slots, state, field.view_of(), ids[j], 0u32, stride, w, h)
+                                polygon[n] = vtx
+                                n += 1u64
+                            }
+                            let jn = (j + 1u64) % 4u64
+                            if inside[j] != inside[jn] {
+                                let vtx2 = surface_corner(mut film, mut slots, state, field.view_of(), edge_i[j], edge_dir[j], stride, w, h)
+                                polygon[n] = vtx2
+                                n += 1u64
+                            }
+                            j += 1u64
+                        }
+                        // Bilinear asymptotic decider: split a dry saddle into
+                        // two independent caps; touching at one point isn't a bridge.
+                        let is_split = false
+                        if n == 6u64 {
+                            if inside[0] {
+                                if sv[0] * sv[2] <= sv[1] * sv[3] {
+                                    is_split = true
+                                }
+                            } else {
+                                if sv[1] * sv[3] <= sv[0] * sv[2] {
+                                    is_split = true
+                                }
+                            }
+                        }
+                        if is_split {
+                            if inside[0] {
+                                let last = polygon[n - 1u64]
+                                let k: u64 = n - 1u64
+                                while k > 0u64 {
+                                    polygon[k] = polygon[k - 1u64]
+                                    k -= 1u64
+                                }
+                                polygon[0] = last
+                            }
+                            film_polygon(mut film, polygon, 0u64, 3u64, lo, hi)
+                            film_polygon(mut film, polygon, 3u64, 3u64, lo, hi)
+                        } else {
+                            film_polygon(mut film, polygon, 0u64, n, lo, hi)
+                        }
+                    }
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+    }
+    film.mesh.extract_ms = (std.perf.now_ns() - started).to_f64() / 1000000.0f64
+    let mesh_out = std.mem.replace(mut film.mesh, ba_fluid_gpu.FluidMesh {})
+    let thickness_out = std.mem.replace(mut film.thickness, Vec.new<f32>())
+    let wet_out = std.mem.replace(mut film.wet, Vec.new<f32>())
+    let scalars: Vec<ba_fluid_gpu.PointField> = Vec.with_capacity<ba_fluid_gpu.PointField>(2u64)
+    scalars.push(ba_fluid_gpu.PointField { name: "thickness", values: thickness_out })
+    scalars.push(ba_fluid_gpu.PointField { name: "wet_mask", values: wet_out })
+    ba_fluid_gpu.Surface { mesh: mesh_out, scalars }
+}

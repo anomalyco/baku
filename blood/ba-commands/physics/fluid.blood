@@ -1,0 +1,1309 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.fluid
+
+// GPU fluid commands: fluid.solve, fluid.presets, fluid.import_sequence,
+// fluid.load_sequence_frame and bake.physics kind FLUID.
+//
+// v2-only cache: every frame writes BFLD v2 (fluid_XXXX.bfluid) and optional
+// BSAT v2 scalars (fluid_XXXX.scalars), plus optional spray layers
+// (spray_XXXX.bfluid / spray_XXXX.scalars). v1 caches are never produced.
+
+pub const DEFAULT_OUTPUT_OBJECT: str = "FluidGPU"
+pub const DEFAULT_CELL_SIZE: f32 = 0.025f32
+
+const LIQUID_MATERIAL_HINT: str =
+    "Use water, blood (arterial_blood), thick_blood, slime, goo (ooze), honey, oil, milk, mercury, custom, fire, smoke, explosion or steam."
+
+// ---------------------------------------------------------------------------
+// Small JSON predicates
+// ---------------------------------------------------------------------------
+
+priv fn is_null_val(v: std.json.Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn is_object_val(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys: _k, values: _v } => true,
+        _ => false,
+    }
+}
+
+priv fn is_gas_material(name: str) -> bool {
+    name == "fire" || name == "smoke" || name == "explosion" || name == "steam"
+}
+
+// ---------------------------------------------------------------------------
+// Preset catalogue
+// ---------------------------------------------------------------------------
+
+priv fn preset_entry(name: str, kind: str, description: str) -> std.json.Value {
+    let e = ba_commands.jv.obj()
+    ba_commands.jv.set(mut e, "name", move ba_commands.jv.str_v(name))
+    ba_commands.jv.set(mut e, "kind", move ba_commands.jv.str_v(kind))
+    ba_commands.jv.set(mut e, "description", move ba_commands.jv.str_v(description))
+    e
+}
+
+priv fn canonicalize_material(name: str) -> Option<str> {
+    if name == "water" {
+        return .Some("water")
+    }
+    if name == "blood" || name == "arterial_blood" || name == "Arterial Blood" || name == "arterial-blood" {
+        return .Some("arterial_blood")
+    }
+    if name == "thick_blood" || name == "thick-blood" {
+        return .Some("thick_blood")
+    }
+    if name == "slime" {
+        return .Some("slime")
+    }
+    if name == "goo" || name == "ooze" {
+        return .Some("goo")
+    }
+    if name == "honey" {
+        return .Some("honey")
+    }
+    if name == "oil" {
+        return .Some("oil")
+    }
+    if name == "milk" {
+        return .Some("milk")
+    }
+    if name == "mercury" {
+        return .Some("mercury")
+    }
+    if name == "custom" {
+        return .Some("custom")
+    }
+    if name == "fire" {
+        return .Some("fire")
+    }
+    if name == "smoke" {
+        return .Some("smoke")
+    }
+    if name == "explosion" {
+        return .Some("explosion")
+    }
+    if name == "steam" {
+        return .Some("steam")
+    }
+    .None
+}
+
+priv fn unknown_material_err(name: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint("Unknown fluid material preset '${name}'", LIQUID_MATERIAL_HINT)
+}
+
+pub fn shader_preset_json(name: str) -> Option<std.json.Value> {
+    match canonicalize_material(name) {
+        .None => .None,
+        .Some(c) => {
+            let kind: str = if is_gas_material(c) { "gas" } else { "liquid" }
+            let shader: str = if is_gas_material(c) { "volume_blackbody" } else { "beer_lambert" }
+            let e = ba_commands.jv.obj()
+            ba_commands.jv.set(mut e, "name", move ba_commands.jv.str_v(c))
+            ba_commands.jv.set(mut e, "kind", move ba_commands.jv.str_v(kind))
+            ba_commands.jv.set(mut e, "shader", move ba_commands.jv.str_v(shader))
+            .Some(e)
+        }
+    }
+}
+
+pub fn presets_json() -> std.json.Value {
+    let liquids = Vec.new<std.json.Value>()
+    liquids.push(preset_entry("water", "liquid", "Water: clear liquid."))
+    liquids.push(preset_entry("arterial_blood", "liquid", "Arterial blood (44-closure shader preset)."))
+    liquids.push(preset_entry("thick_blood", "liquid", "Thick blood."))
+    liquids.push(preset_entry("slime", "liquid", "Slime."))
+    liquids.push(preset_entry("goo", "liquid", "Goo (alias ooze)."))
+    liquids.push(preset_entry("honey", "liquid", "Honey."))
+    liquids.push(preset_entry("oil", "liquid", "Oil."))
+    liquids.push(preset_entry("milk", "liquid", "Milk."))
+    liquids.push(preset_entry("mercury", "liquid", "Mercury."))
+    liquids.push(preset_entry("custom", "liquid", "Custom liquid."))
+
+    let gases = Vec.new<std.json.Value>()
+    gases.push(preset_entry("fire", "gas", "Fire volume."))
+    gases.push(preset_entry("smoke", "gas", "Smoke volume."))
+    gases.push(preset_entry("explosion", "gas", "Explosion volume."))
+    gases.push(preset_entry("steam", "gas", "Steam volume."))
+
+    let materials = Vec.new<std.json.Value>()
+    materials.push(preset_entry("water", "liquid", "Water (Beer-Lambert)."))
+    materials.push(preset_entry("arterial_blood", "liquid", "Arterial blood (Beer-Lambert, 44 closures)."))
+    materials.push(preset_entry("thick_blood", "liquid", "Thick blood (Beer-Lambert)."))
+    materials.push(preset_entry("slime", "liquid", "Slime (Beer-Lambert)."))
+    materials.push(preset_entry("goo", "liquid", "Goo (Beer-Lambert)."))
+    materials.push(preset_entry("honey", "liquid", "Honey (Beer-Lambert)."))
+    materials.push(preset_entry("oil", "liquid", "Oil (Beer-Lambert)."))
+    materials.push(preset_entry("milk", "liquid", "Milk (Beer-Lambert)."))
+    materials.push(preset_entry("mercury", "liquid", "Mercury (Beer-Lambert)."))
+    materials.push(preset_entry("custom", "liquid", "Custom (Beer-Lambert)."))
+    materials.push(preset_entry("fire", "gas", "Fire (blackbody volume)."))
+    materials.push(preset_entry("smoke", "gas", "Smoke (blackbody volume)."))
+    materials.push(preset_entry("explosion", "gas", "Explosion (blackbody volume)."))
+    materials.push(preset_entry("steam", "gas", "Steam (blackbody volume)."))
+
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "liquids", move ba_commands.jv.list_v(move liquids))
+    ba_commands.jv.set(mut out, "gases", move ba_commands.jv.list_v(move gases))
+    ba_commands.jv.set(mut out, "materials", move ba_commands.jv.list_v(move materials))
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Meshing config
+// ---------------------------------------------------------------------------
+
+pub fn parse_meshing_config(params: std.json.Value) -> Result<ba_commands.svc.types.MeshingConfig, ba_protocol.CommandError> {
+    let src: std.json.Value = match ba_commands.jv.get(params, "meshing") {
+        .Some(v) => v,
+        .None => params.clone(),
+    }
+
+    let voxel_scale: f32 = match ba_commands.jv.opt_f32(src, "voxel_scale")? {
+        .Some(x) => x,
+        .None => 1.0f32,
+    }
+    let sdf_smoothing_iters: u32 = match ba_commands.jv.opt_u32(src, "sdf_smoothing_iters")? {
+        .Some(x) => x,
+        .None => 2u32,
+    }
+    let closing_iters: Option<u32> = ba_commands.jv.opt_u32(src, "closing_iters")?
+    let cull_interior_cavities: bool = ba_commands.jv.flag(src, "cull_interior_cavities", false)?
+    let simplify_error_voxels: f32 = match ba_commands.jv.opt_f32(src, "simplify_error_voxels")? {
+        .Some(x) => x,
+        .None => 0.0f32,
+    }
+    if !std.f32.is_finite(simplify_error_voxels) || simplify_error_voxels < 0.0f32 {
+        return .Err(ba_commands.jv.err_val_hint(
+            "'simplify_error_voxels' must be a finite number >= 0",
+            r#"Pass "meshing": {"simplify_error_voxels": 0.1}"#,
+        ))
+    }
+    let particle_radius_scale: f32 = match ba_commands.jv.opt_f32(src, "particle_radius_scale")? {
+        .Some(x) => x,
+        .None => 1.0f32,
+    }
+    let iso_level: f32 = match ba_commands.jv.opt_f32(src, "iso_level")? {
+        .Some(x) => x,
+        .None => 0.0f32,
+    }
+    let emit_ballistic_sph: bool = ba_commands.jv.flag(src, "emit_ballistic_spheres", true)?
+
+    .Ok(ba_commands.svc.types.MeshingConfig {
+        voxel_scale: voxel_scale,
+        sdf_smoothing_iters: sdf_smoothing_iters,
+        closing_iters: closing_iters,
+        cull_interior_cavities: cull_interior_cavities,
+        simplify_error_voxels: simplify_error_voxels,
+        particle_radius_scale: particle_radius_scale,
+        iso_level: iso_level,
+        emit_ballistic_spheres: emit_ballistic_sph,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Requests & parameters
+// ---------------------------------------------------------------------------
+
+priv fn overwrite_flag(map: std.json.Value, gf: std.json.Value) -> Result<bool, ba_protocol.CommandError> {
+    let top_has: bool = ba_commands.jv.has(map, "overwrite")
+    let inner_has: bool = ba_commands.jv.has(gf, "overwrite")
+    if top_has && inner_has {
+        let a: bool = ba_commands.jv.flag(map, "overwrite", false)?
+        let b: bool = ba_commands.jv.flag(gf, "overwrite", false)?
+        if a != b {
+            return .Err(ba_commands.jv.err_val("Conflicting 'overwrite'"))
+        }
+        return .Ok(a)
+    }
+    if top_has {
+        return .Ok(ba_commands.jv.flag(map, "overwrite", false)?)
+    }
+    if inner_has {
+        return .Ok(ba_commands.jv.flag(gf, "overwrite", false)?)
+    }
+    .Ok(false)
+}
+
+priv fn write_cache_bytes(
+    mut ctx: ba_commands.state.CommandContext,
+    path: str,
+    data: [u8],
+) -> Result<u64, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv } {
+    let cap: u64 = ctx.config.file_rollback_max_bytes
+    ba_commands.path.ensure_parent(path)?
+    let key_opt: Option<str> = ctx.state.before_file_write(path, cap)?
+    match ba_commands.path.write_bytes(path, data) {
+        .Ok(()) => {}
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_io("write fluid cache", path, e))
+        }
+    }
+    match key_opt {
+        .Some(k) => ctx.state.after_file_write(k),
+        .None => {}
+    }
+    .Ok(data.len())
+}
+
+// PRIVATE: resolve the cache directory we will write into.
+priv fn resolve_output_dir(
+    ctx: ba_commands.state.CommandContext,
+    gpu_fluid: std.json.Value,
+) -> Result<str, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv } {
+    let explicit: Option<str> = match ba_commands.jv.str_at(gpu_fluid, "output_dir") {
+        .Some(d) => .Some(d),
+        .None => match ba_commands.jv.str_at(gpu_fluid, "sequence_dir") {
+            .Some(d) => .Some(d),
+            .None => ba_commands.jv.str_at(gpu_fluid, "cache_dir"),
+        },
+    }
+    let raw: str = match explicit {
+        .Some(d) => d,
+        .None => ba_commands.path.join(ctx.state.scratch_dir, "fluids"),
+    }
+    let blend_file: str = ctx.engine.file_path()
+    ba_commands.path.expand_path(raw, blend_file)
+}
+
+priv fn resolve_fps(
+    ctx: ba_commands.state.CommandContext,
+    gpu_fluid: std.json.Value,
+) -> Result<f32, ba_protocol.CommandError> {
+    match ba_commands.jv.opt_f32(gpu_fluid, "fps")? {
+        .Some(v) => .Ok(v),
+        .None => {
+            match ctx.engine.active_scene_data() {
+                .Ok(sc) => .Ok(sc.render.fps.to_f32()),
+                .Err(_e) => .Ok(24.0f32),
+            }
+        }
+    }
+}
+
+// PRIVATE: binary 40-byte recipe stamp (BFR1 magic + version 1 + BLAKE3-256).
+priv fn fluid_recipe_stamp(
+    mode: str,
+    preset: str,
+    frame_start: i32,
+    frame_end: i32,
+    fps: f32,
+    cell_size: f32,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    meshing: ba_commands.svc.types.MeshingConfig,
+    seed: u64,
+    objects: [str],
+) -> Vec<u8> {
+    let w = ba_commands.jv.BinWriter.new()
+    w.put_raw(b"BFR1/recipe")
+    let _ = frame_start
+    let _ = frame_end
+    w.lp_str(mode)
+    w.lp_str(preset)
+    w.put_f32_le(fps)
+    w.put_f32_le(cell_size)
+    for i in 0..3u64 { w.put_f32_le(domain_min[i]) }
+    for i in 0..3u64 { w.put_f32_le(domain_max[i]) }
+    w.put_f32_le(meshing.voxel_scale)
+    w.put_u32_le(meshing.sdf_smoothing_iters)
+    match meshing.closing_iters {
+        .Some(ci) => { w.put_u8(1u8); w.put_u32_le(ci) },
+        .None => w.put_u8(0u8),
+    }
+    w.put_u8(if meshing.cull_interior_cavities { 1u8 } else { 0u8 })
+    w.put_f32_le(meshing.simplify_error_voxels)
+    w.put_f32_le(meshing.particle_radius_scale)
+    w.put_f32_le(meshing.iso_level)
+    w.put_u8(if meshing.emit_ballistic_spheres { 1u8 } else { 0u8 })
+    w.put_u64_le(seed)
+    w.put_u64_le(objects.len())
+    for i in 0..objects.len() { w.lp_str(objects[i]) }
+    let payload = ba_commands.jv.BinWriter.into_vec(move w)
+    let h = std.hash.Blake3.new()
+    h.update(payload.view_of())
+    let digest = h.finish()
+    let out = ba_commands.jv.BinWriter.new()
+    out.put_raw(b"BFR1")
+    out.put_u32_le(1u32)
+    out.put_raw(digest)
+    ba_commands.jv.BinWriter.into_vec(move out)
+}
+
+// PRIVATE: an existing cache frame is reusable only if it parses as a v2 BFLD.
+priv fn bfld_v2_cache_ready(path: str) -> bool
+    needs { ba_commands.svc.host.CmdEnv } {
+    let data: Vec<u8> = match ba_commands.path.read_bytes(path) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    match ba_commands.codec.sim.peek_bfld_v2_header(data.view_of()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+// PRIVATE: copy src[key] into dst only when dst has no such key.
+priv fn merge_missing_key(
+    mut dst: std.json.Value,
+    src: std.json.Value,
+    key: str,
+) {
+    match ba_commands.jv.get(dst, key) {
+        .Some(_) => {}
+        .None => {
+            match ba_commands.jv.get(src, key) {
+                .Some(v) => ba_commands.jv.set(mut dst, key, v),
+                .None => {}
+            }
+        }
+    }
+}
+
+// PRIVATE: unpack params.gpu_fluid as the base config and merge the outer
+// bake-level overrides that are not already present inside it.
+priv fn merge_gpu_fluid_params(params: std.json.Value) -> std.json.Value {
+    let base: std.json.Value = match ba_commands.jv.get(params, "gpu_fluid") {
+        .Some(g) => g,
+        .None => {
+            let flat: std.json.Value = params.clone()
+            ba_commands.jv.remove(mut flat, "kind")
+            ba_commands.jv.remove(mut flat, "objects")
+            ba_commands.jv.remove(mut flat, "frame_start")
+            ba_commands.jv.remove(mut flat, "frame_end")
+            ba_commands.jv.remove(mut flat, "frame_step")
+            ba_commands.jv.remove(mut flat, "solver")
+            ba_commands.jv.remove(mut flat, "to_keyframes")
+            ba_commands.jv.remove(mut flat, "gpu_cloth")
+            ba_commands.jv.remove(mut flat, "gpu_softbody")
+            ba_commands.jv.remove(mut flat, "gpu_snow")
+            ba_commands.jv.remove(mut flat, "rigid_preset")
+            ba_commands.jv.remove(mut flat, "gpu_fluid")
+            return flat
+        },
+    }
+    let merged = ba_commands.jv.obj()
+    let keys: Vec<str> = ba_commands.jv.keys(base)
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k: str = keys[ki]
+        match ba_commands.jv.get(base, k) {
+            .Some(val) => ba_commands.jv.set(mut merged, k, val),
+            .None => {}
+        }
+        ki = ki + 1u64
+    }
+    merge_missing_key(mut merged, params, "closing_iters")
+    merge_missing_key(mut merged, params, "cull_interior_cavities")
+    merge_missing_key(mut merged, params, "simplify_error_voxels")
+    merge_missing_key(mut merged, params, "sequence_dir")
+    merge_missing_key(mut merged, params, "output_dir")
+    merge_missing_key(mut merged, params, "cache_dir")
+    merged
+}
+
+priv fn vf_fluid_f64(v: std.json.Value) -> Option<f64> {
+    let o = ba_commands.jv.obj()
+    let vc = v.clone()
+    ba_commands.jv.set(mut o, "v", move vc)
+    ba_commands.jv.f64_at(o, "v")
+}
+
+priv fn vf_fluid_u32(v: std.json.Value) -> Option<u32> {
+    let o = ba_commands.jv.obj()
+    let vc = v.clone()
+    ba_commands.jv.set(mut o, "v", move vc)
+    ba_commands.jv.u32_at(o, "v")
+}
+
+priv fn vf_fluid_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None
+    }
+}
+
+priv fn vf_fluid_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None
+    }
+}
+
+priv fn fluid_top_key_allowed(k: str) -> bool {
+    if k == "mode" || k == "preset" || k == "output_object" || k == "output_dir" || k == "sequence_dir" || k == "cache_dir" || k == "cell_size" || k == "domain_min" || k == "domain_max" || k == "seed" || k == "fps" || k == "overwrite" || k == "meshing" {
+        return true
+    }
+    fluid_meshing_key_allowed(k)
+}
+
+priv fn fluid_meshing_key_allowed(k: str) -> bool {
+    if k == "voxel_scale" || k == "sdf_smoothing_iters" || k == "closing_iters" || k == "cull_interior_cavities" || k == "simplify_error_voxels" || k == "particle_radius_scale" || k == "iso_level" || k == "emit_ballistic_spheres" {
+        return true
+    }
+    false
+}
+
+priv fn fluid_validation_failure(errors: Vec<str>) -> ba_protocol.CommandError {
+    let joined: str = ""
+    for i in 0..errors.len() {
+        if i > 0u64 {
+            joined = "${joined}; "
+        }
+        joined = "${joined}${errors[i]}"
+    }
+    let det = ba_commands.jv.obj()
+    ba_commands.jv.set(mut det, "source", ba_commands.jv.str_v("ba-fluid-gpu"))
+    ba_commands.jv.set(mut det, "errors", ba_commands.jv.str_list_v(errors.view_of()))
+    ba_commands.jv.err_val_hint(joined, "Correct all listed fields and retry.").with_details(det)
+}
+
+priv fn validate_fluid_vec3(mut errors: Vec<str>, key: str, v: std.json.Value, mut out: Vec<f64>) -> bool {
+    match v {
+        .List { items } => {
+            if items.len() != 3u64 {
+                errors.push("gpu_fluid.${key} must be an array of 3 finite numbers")
+                return false
+            }
+            for ai in 0..3u64 {
+                match vf_fluid_f64(items[ai]) {
+                    .Some(n) => {
+                        if !std.f64.is_finite(n) {
+                            errors.push("gpu_fluid.${key} must be an array of 3 finite numbers")
+                            return false
+                        }
+                        out.push(n)
+                    },
+                    .None => {
+                        errors.push("gpu_fluid.${key} must be an array of 3 finite numbers")
+                        return false
+                    }
+                }
+            }
+            true
+        },
+        _ => {
+            errors.push("gpu_fluid.${key} must be an array of 3 finite numbers")
+            false
+        }
+    }
+}
+
+priv fn validate_fluid_meshing_fields(mut errors: Vec<str>, src: std.json.Value, prefix: str) {
+    match ba_commands.jv.get(src, "voxel_scale") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_f64(v) {
+                    .Some(n) => if !std.f64.is_finite(n) || n <= 0.0f64 {
+                        errors.push("gpu_fluid.${prefix}voxel_scale must be a positive number")
+                    },
+                    .None => errors.push("gpu_fluid.${prefix}voxel_scale must be a positive number")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(src, "sdf_smoothing_iters") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_u32(v.clone()) {
+                    .Some(_) => {},
+                    .None => errors.push("gpu_fluid.${prefix}sdf_smoothing_iters must be an integer in 0..=4294967295")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(src, "closing_iters") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_u32(v.clone()) {
+                    .Some(_) => {},
+                    .None => errors.push("gpu_fluid.${prefix}closing_iters must be an integer in 0..=4294967295")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(src, "cull_interior_cavities") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_bool(v.clone()) {
+                    .Some(_) => {},
+                    .None => errors.push("gpu_fluid.${prefix}cull_interior_cavities must be a boolean")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(src, "simplify_error_voxels") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_f64(v) {
+                    .Some(n) => if !std.f64.is_finite(n) || n < 0.0f64 {
+                        errors.push("gpu_fluid.${prefix}simplify_error_voxels must be a finite number >= 0")
+                    },
+                    .None => errors.push("gpu_fluid.${prefix}simplify_error_voxels must be a finite number >= 0")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(src, "particle_radius_scale") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_f64(v) {
+                    .Some(n) => if !std.f64.is_finite(n) || n <= 0.0f64 {
+                        errors.push("gpu_fluid.${prefix}particle_radius_scale must be a positive number")
+                    },
+                    .None => errors.push("gpu_fluid.${prefix}particle_radius_scale must be a positive number")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(src, "iso_level") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_f64(v) {
+                    .Some(n) => if !std.f64.is_finite(n) || n < 0.0f64 {
+                        errors.push("gpu_fluid.${prefix}iso_level must be a finite number >= 0")
+                    },
+                    .None => errors.push("gpu_fluid.${prefix}iso_level must be a finite number >= 0")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(src, "emit_ballistic_spheres") {
+        .Some(v) => {
+            if !is_null_val(v) {
+                match vf_fluid_bool(v.clone()) {
+                    .Some(_) => {},
+                    .None => errors.push("gpu_fluid.${prefix}emit_ballistic_spheres must be a boolean")
+                }
+            }
+        },
+        .None => {}
+    }
+}
+
+priv fn validate_gpu_fluid_cfg(gpu_fluid: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    let errors = Vec.new<str>()
+    if is_null_val(gpu_fluid) {
+        return .Ok(())
+    }
+    if !is_object_val(gpu_fluid) {
+        errors.push("'gpu_fluid' must be an object")
+        return .Err(fluid_validation_failure(errors))
+    }
+    let keys = ba_commands.jv.keys(gpu_fluid.clone())
+    for ki in 0..keys.len() {
+        let k = keys[ki]
+        if !fluid_top_key_allowed(k.clone()) {
+            errors.push("Unknown gpu_fluid.${k}")
+        }
+    }
+    match ba_commands.jv.get(gpu_fluid.clone(), "meshing") {
+        .Some(mv) => {
+            if !is_null_val(mv.clone()) {
+                if !is_object_val(mv.clone()) {
+                    errors.push("gpu_fluid.meshing must be an object")
+                } else {
+                    let mkeys = ba_commands.jv.keys(mv.clone())
+                    for mi in 0..mkeys.len() {
+                        let mk = mkeys[mi]
+                        if !fluid_meshing_key_allowed(mk.clone()) {
+                            errors.push("Unknown gpu_fluid.meshing.${mk}")
+                        }
+                    }
+                    validate_fluid_meshing_fields(mut errors, mv, "meshing.")
+                }
+            }
+        },
+        .None => validate_fluid_meshing_fields(mut errors, gpu_fluid.clone(), "")
+    }
+    for key in ["mode", "preset", "output_object", "output_dir", "sequence_dir", "cache_dir"] {
+        match ba_commands.jv.get(gpu_fluid.clone(), key) {
+            .Some(v) => {
+                if !is_null_val(v.clone()) {
+                    match vf_fluid_str(v.clone()) {
+                        .Some(s) => {
+                            let trimmed = std.text.trim(s.clone())
+                            if key == "mode" {
+                                let low = std.text.lower(trimmed)
+                                if low != "liquid" && low != "gas" && low != "coupled" {
+                                    errors.push("gpu_fluid.mode must be liquid, gas or coupled")
+                                }
+                            } else if key == "preset" {
+                                let low = std.text.lower(trimmed)
+                                match canonicalize_material(low) {
+                                    .Some(_) => {},
+                                    .None => errors.push("Unknown gpu_fluid.preset '${s}'")
+                                }
+                            } else if trimmed.len() == 0u64 {
+                                errors.push("gpu_fluid.${key} must be a non-empty string")
+                            }
+                        },
+                        .None => errors.push("gpu_fluid.${key} must be a string")
+                    }
+                }
+            },
+            .None => {}
+        }
+    }
+    match ba_commands.jv.get(gpu_fluid.clone(), "cell_size") {
+        .Some(v) => {
+            if !is_null_val(v.clone()) {
+                match vf_fluid_f64(v) {
+                    .Some(n) => if !std.f64.is_finite(n) || n <= 0.0f64 {
+                        errors.push("gpu_fluid.cell_size must be a positive number")
+                    },
+                    .None => errors.push("gpu_fluid.cell_size must be a positive number")
+                }
+            }
+        },
+        .None => {}
+    }
+    let min_ok = false
+    let max_ok = false
+    let min_arr = Vec.new<f64>()
+    let max_arr = Vec.new<f64>()
+    match ba_commands.jv.get(gpu_fluid.clone(), "domain_min") {
+        .Some(v) => {
+            if !is_null_val(v.clone()) {
+                min_ok = validate_fluid_vec3(mut errors, "domain_min", v, mut min_arr)
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(gpu_fluid.clone(), "domain_max") {
+        .Some(v) => {
+            if !is_null_val(v.clone()) {
+                max_ok = validate_fluid_vec3(mut errors, "domain_max", v, mut max_arr)
+            }
+        },
+        .None => {}
+    }
+    if min_ok && max_ok {
+        if !(max_arr[0] > min_arr[0] && max_arr[1] > min_arr[1] && max_arr[2] > min_arr[2]) {
+            errors.push("gpu_fluid.domain_max must be greater than domain_min on every axis")
+        }
+    }
+    match ba_commands.jv.get(gpu_fluid.clone(), "seed") {
+        .Some(v) => {
+            if !is_null_val(v.clone()) {
+                match vf_fluid_u32(v) {
+                    .Some(_) => {},
+                    .None => errors.push("gpu_fluid.seed must be an integer in 0..=4294967295")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(gpu_fluid.clone(), "fps") {
+        .Some(v) => {
+            if !is_null_val(v.clone()) {
+                match vf_fluid_f64(v) {
+                    .Some(n) => if !std.f64.is_finite(n) || n < 1.0f64 || n > 1000.0f64 {
+                        errors.push("gpu_fluid.fps must be a number in 1..=1000")
+                    },
+                    .None => errors.push("gpu_fluid.fps must be a number in 1..=1000")
+                }
+            }
+        },
+        .None => {}
+    }
+    match ba_commands.jv.get(gpu_fluid.clone(), "overwrite") {
+        .Some(v) => {
+            if !is_null_val(v.clone()) {
+                match vf_fluid_bool(v) {
+                    .Some(_) => {},
+                    .None => errors.push("gpu_fluid.overwrite must be a boolean")
+                }
+            }
+        },
+        .None => {}
+    }
+    if errors.len() > 0u64 {
+        return .Err(fluid_validation_failure(errors))
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The fluid bake / solve core
+// ---------------------------------------------------------------------------
+
+priv fn run_gpu_fluid_bake(
+    mut ctx: ba_commands.state.CommandContext,
+    objects: [str],
+    frame_start: i32,
+    frame_end: i32,
+    gpu_fluid: std.json.Value,
+    overwrite: bool,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv } {
+    validate_gpu_fluid_cfg(gpu_fluid.clone())?
+
+    let mode: str = match ba_commands.jv.str_at(gpu_fluid, "mode") {
+        .Some(m) => m,
+        .None => "liquid",
+    }
+    let preset: str = match ba_commands.jv.str_at(gpu_fluid, "preset") {
+        .Some(p) => p,
+        .None => if mode == "gas" { "fire" } else { "water" },
+    }
+    let output_object: str = match ba_commands.jv.str_at(gpu_fluid, "output_object") {
+        .Some(o) => o,
+        .None => DEFAULT_OUTPUT_OBJECT,
+    }
+    let output_dir: str = resolve_output_dir(ctx, gpu_fluid)?
+
+    let cell_size: f32 = match ba_commands.jv.opt_f32(gpu_fluid, "cell_size")? {
+        .Some(v) => v,
+        .None => DEFAULT_CELL_SIZE,
+    }
+    let domain_min: [f32; 3] = match ba_commands.jv.opt_f32_3(gpu_fluid, "domain_min")? {
+        .Some(v) => v,
+        .None => [-1.0f32, -1.0f32, 0.0f32],
+    }
+    let domain_max: [f32; 3] = match ba_commands.jv.opt_f32_3(gpu_fluid, "domain_max")? {
+        .Some(v) => v,
+        .None => [1.0f32, 1.0f32, 2.0f32],
+    }
+    let seed: u32 = match ba_commands.jv.u32_at(gpu_fluid, "seed") {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+    let fps: f32 = resolve_fps(ctx, gpu_fluid)?
+
+    let meshing: ba_commands.svc.types.MeshingConfig = parse_meshing_config(gpu_fluid)?
+    let closing_iters: u32 = meshing.effective_closing_iters()
+
+    let recipe_path: str = ba_commands.path.join(output_dir, "fluid.recipe")
+    let recipe_stamp: Vec<u8> = fluid_recipe_stamp(
+        mode, preset, frame_start, frame_end, fps, cell_size,
+        domain_min, domain_max, meshing, seed.to_u64(), objects,
+    )
+
+    // Honor overwrite: never silently replace or reuse a mismatched/corrupt fluid cache.
+    if !overwrite {
+        let existing: u64 = 0u64
+        let stray_sidecar: bool = false
+        let scan: i32 = frame_start
+        while scan <= frame_end {
+            let spad: str = ba_commands.jv.fmt_i32_pad(scan, 4u64)
+            let spath: str = ba_commands.path.join(output_dir, "fluid_${spad}.bfluid")
+            if ba_commands.path.exists(spath) {
+                if !bfld_v2_cache_ready(spath) {
+                    return .Err(ba_commands.jv.err_val_hint(
+                        "fluid bake: existing cache file '${spath}' is invalid or unreadable; refusing to overwrite",
+                        "Set overwrite: true to replace the existing fluid cache frames.",
+                    ))
+                }
+                existing = existing + 1u64
+            } else {
+                let sc_path: str = ba_commands.path.join(output_dir, "fluid_${spad}.scalars")
+                let sp_path: str = ba_commands.path.join(output_dir, "spray_${spad}.bfluid")
+                let sps_path: str = ba_commands.path.join(output_dir, "spray_${spad}.scalars")
+                if ba_commands.path.exists(sc_path) || ba_commands.path.exists(sp_path) || ba_commands.path.exists(sps_path) {
+                    stray_sidecar = true
+                }
+            }
+            scan = scan + 1i32
+        }
+        let wanted: u64 = if frame_end >= frame_start {
+            (frame_end - frame_start).to_u64() + 1u64
+        } else {
+            0u64
+        }
+        if stray_sidecar || (existing > 0u64 && existing < wanted) {
+            return .Err(ba_commands.jv.err_val_hint(
+                "fluid bake: partial fluid cache already exists in output_dir",
+                "Set overwrite: true to replace the existing fluid cache frames.",
+            ))
+        }
+        if ba_commands.path.exists(recipe_path) {
+            let dir_stamp_ok: bool = match ba_commands.path.read_bytes(recipe_path) {
+                .Ok(prev) => ba_commands.jv.bytes_eq(prev.view_of(), recipe_stamp.view_of()),
+                .Err(_) => false,
+            }
+            if !dir_stamp_ok {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "fluid bake: existing fluid cache in output_dir has a different or unverified recipe",
+                    "Set overwrite: true to replace the existing fluid cache, or choose a different output_dir.",
+                ))
+            }
+        }
+        if wanted > 0u64 && existing == wanted {
+            let stamp_ok: bool = match ba_commands.path.read_bytes(recipe_path) {
+                .Ok(prev) => ba_commands.jv.bytes_eq(prev.view_of(), recipe_stamp.view_of()),
+                .Err(_) => false,
+            }
+            if !stamp_ok {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "fluid bake: existing fluid cache in output_dir has a different or unverified recipe",
+                    "Set overwrite: true to replace the existing fluid cache, or choose a different output_dir.",
+                ))
+            }
+            let applied_reuse: u64 =
+                ba_commands.physics.fluid.playback.apply_frame_all(mut ctx.engine, frame_start)?
+            let reused = ba_commands.jv.obj()
+            ba_commands.jv.set(mut reused, "mode", move ba_commands.jv.str_v(mode.clone()))
+            ba_commands.jv.set(mut reused, "preset", move ba_commands.jv.str_v(preset.clone()))
+            ba_commands.jv.set(mut reused, "output_dir", move ba_commands.jv.str_v(output_dir.clone()))
+            ba_commands.jv.set(mut reused, "output_object", move ba_commands.jv.str_v(output_object.clone()))
+            ba_commands.jv.set(mut reused, "frame_start", move ba_commands.jv.i32_v(frame_start))
+            ba_commands.jv.set(mut reused, "frame_end", move ba_commands.jv.i32_v(frame_end))
+            ba_commands.jv.set(mut reused, "frames", move ba_commands.jv.u64_v(wanted))
+            ba_commands.jv.set(mut reused, "step", move ba_commands.jv.i32_v(1i32))
+            ba_commands.jv.set(mut reused, "bytes", move ba_commands.jv.u64_v(0u64))
+            ba_commands.jv.set(mut reused, "data_bytes", move ba_commands.jv.u64_v(0u64))
+            ba_commands.jv.set(mut reused, "scalar_bytes", move ba_commands.jv.u64_v(0u64))
+            ba_commands.jv.set(mut reused, "culled_cavities", move ba_commands.jv.u64_v(0u64))
+            ba_commands.jv.set(mut reused, "sphere_count", move ba_commands.jv.u64_v(0u64))
+            ba_commands.jv.set(mut reused, "closing_iters", move ba_commands.jv.u32_v(closing_iters))
+            ba_commands.jv.set(mut reused, "cull_interior_cavities", move ba_commands.jv.bool_v(meshing.cull_interior_cavities))
+            ba_commands.jv.set(mut reused, "simplify_error_voxels", move ba_commands.jv.f32_v(meshing.simplify_error_voxels))
+            ba_commands.jv.set(mut reused, "backend", move ba_commands.jv.str_v("cache"))
+            ba_commands.jv.set(mut reused, "elapsed_ms", move ba_commands.jv.f64_v(0.0f64))
+            ba_commands.jv.set(mut reused, "warnings", move ba_commands.jv.arr())
+            ba_commands.jv.set(mut reused, "skipped", move ba_commands.jv.bool_v(true))
+            ba_commands.jv.set(mut reused, "reused", move ba_commands.jv.bool_v(true))
+            ba_commands.jv.set(mut reused, "applied", move ba_commands.jv.u64_v(applied_reuse))
+            ba_commands.jv.set(mut reused, "objects", move ba_commands.jv.str_list_v(objects))
+            return .Ok(reused)
+        }
+    }
+
+    let req = ba_commands.svc.types.FluidSolveReq {
+        mode: mode.clone(),
+        preset: preset.clone(),
+        frame_start: frame_start,
+        frame_end: frame_end,
+        fps: fps,
+        cell_size: cell_size,
+        domain_min: domain_min,
+        domain_max: domain_max,
+        meshing: meshing,
+        output_dir: output_dir.clone(),
+        overwrite: overwrite,
+        seed: seed,
+    }
+
+    let resp: ba_commands.svc.types.FluidSolveResp = ba_commands.svc.gpu_sim.FluidGpuSvc.solve(req)?
+
+    let total_bytes: u64 = 0u64
+    let data_bytes: u64 = 0u64
+    let scalar_bytes: u64 = 0u64
+    let culled_total: u64 = 0u64
+    let sphere_total: u64 = 0u64
+
+    let frame_count: u64 = resp.frames.len()
+    let fi: u64 = 0u64
+    while fi < frame_count {
+        let fo = resp.frames[fi]
+        let pad: str = ba_commands.jv.fmt_i32_pad(fo.frame, 4u64)
+
+        let bfld_name: str = "fluid_${pad}.bfluid"
+        let bfld_path: str = ba_commands.path.join(output_dir, bfld_name)
+        let n_bfld: u64 = write_cache_bytes(mut ctx, bfld_path, fo.bfld_v2.view_of())?
+        total_bytes = total_bytes + n_bfld
+        data_bytes = data_bytes + n_bfld
+
+        let bsat_opt: Option<Vec<u8>> = fo.bsat_v2.clone()
+        match bsat_opt {
+            .Some(sb) => {
+                let sname: str = "fluid_${pad}.scalars"
+                let spath: str = ba_commands.path.join(output_dir, sname)
+                let n_bsat: u64 = write_cache_bytes(mut ctx, spath, sb.view_of())?
+                total_bytes = total_bytes + n_bsat
+                scalar_bytes = scalar_bytes + n_bsat
+            }
+            .None => {}
+        }
+
+        let sb_opt: Option<Vec<u8>> = fo.spray_bfld_v2.clone()
+        match sb_opt {
+            .Some(sb) => {
+                let sname: str = "spray_${pad}.bfluid"
+                let spath: str = ba_commands.path.join(output_dir, sname)
+                let n_sb: u64 = write_cache_bytes(mut ctx, spath, sb.view_of())?
+                total_bytes = total_bytes + n_sb
+                data_bytes = data_bytes + n_sb
+            }
+            .None => {}
+        }
+
+        let sbs_opt: Option<Vec<u8>> = fo.spray_bsat_v2.clone()
+        match sbs_opt {
+            .Some(sb) => {
+                let sname: str = "spray_${pad}.scalars"
+                let spath: str = ba_commands.path.join(output_dir, sname)
+                let n_sbs: u64 = write_cache_bytes(mut ctx, spath, sb.view_of())?
+                total_bytes = total_bytes + n_sbs
+                scalar_bytes = scalar_bytes + n_sbs
+            }
+            .None => {}
+        }
+
+        culled_total = culled_total + fo.culled_cavities
+        sphere_total = sphere_total + fo.sphere_count
+        fi = fi + 1u64
+    }
+    let _n_recipe: u64 = write_cache_bytes(mut ctx, recipe_path, recipe_stamp.view_of())?
+
+    let mat_name: Option<str> = if mode == "gas" {
+        let gas_res = ba_commands.physics.fluid.material.ensure_gas_material(
+            mut ctx.engine,
+            preset.clone(),
+            ba_commands.svc.types.VolumeFireShader {
+                name: preset.clone(),
+                smoke_color: [0.05f32, 0.05f32, 0.05f32],
+                density_scale: 1.0f32,
+                anisotropy: 0.0f32,
+                blackbody_intensity: 1.0f32,
+                blackbody_tint: [1.0f32, 0.9f32, 0.8f32],
+                temperature_scale: 1.0f32,
+                emission_strength: 1.0f32,
+                density_attribute: "density",
+                temperature_attribute: "temperature",
+                flame_attribute: "flame",
+            },
+        )
+        match gas_res {
+            .Ok(_h) => .Some(preset.clone()),
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        let liq_res = ba_commands.physics.fluid.material.ensure_liquid_preset_material(
+            mut ctx.engine,
+            output_object,
+            preset.clone(),
+            false,
+        )
+        match liq_res {
+            .Ok(_h) => .Some(preset.clone()),
+            .Err(e) => return .Err(e),
+        }
+    }
+
+    let proto_opt: Option<str> = if sphere_total > 0u64 {
+        .Some(ba_commands.physics.fluid.playback.ensure_ballistic_sphere_proto(mut ctx.engine)?)
+    } else {
+        .None
+    }
+
+    let applied: u64 = ba_commands.physics.fluid.playback.apply_frame_all(mut ctx.engine, frame_end)?
+
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "mode", move ba_commands.jv.str_v(mode))
+    ba_commands.jv.set(mut out, "preset", move ba_commands.jv.str_v(preset))
+    ba_commands.jv.set(mut out, "output_dir", move ba_commands.jv.str_v(output_dir))
+    ba_commands.jv.set(mut out, "output_object", move ba_commands.jv.str_v(output_object))
+    ba_commands.jv.set(mut out, "frame_start", move ba_commands.jv.i32_v(frame_start))
+    ba_commands.jv.set(mut out, "frame_end", move ba_commands.jv.i32_v(frame_end))
+    ba_commands.jv.set(mut out, "frames", move ba_commands.jv.u64_v(frame_count))
+    ba_commands.jv.set(mut out, "step", move ba_commands.jv.i32_v(1i32))
+    ba_commands.jv.set(mut out, "bytes", move ba_commands.jv.u64_v(total_bytes))
+    ba_commands.jv.set(mut out, "data_bytes", move ba_commands.jv.u64_v(data_bytes))
+    ba_commands.jv.set(mut out, "scalar_bytes", move ba_commands.jv.u64_v(scalar_bytes))
+    ba_commands.jv.set(mut out, "culled_cavities", move ba_commands.jv.u64_v(culled_total))
+    ba_commands.jv.set(mut out, "sphere_count", move ba_commands.jv.u64_v(sphere_total))
+    ba_commands.jv.set(mut out, "closing_iters", move ba_commands.jv.u32_v(closing_iters))
+    ba_commands.jv.set(mut out, "cull_interior_cavities", move ba_commands.jv.bool_v(meshing.cull_interior_cavities))
+    ba_commands.jv.set(mut out, "emit_ballistic_spheres", move ba_commands.jv.bool_v(meshing.emit_ballistic_spheres))
+    ba_commands.jv.set(mut out, "simplify_error_voxels", move ba_commands.jv.f32_v(meshing.simplify_error_voxels))
+    ba_commands.jv.set(mut out, "backend", move ba_commands.jv.str_v(resp.backend))
+    ba_commands.jv.set(mut out, "elapsed_ms", move ba_commands.jv.f64_v(resp.elapsed_ms))
+    ba_commands.jv.set(mut out, "warnings", move ba_commands.jv.str_list_v(resp.warnings.view_of()))
+    ba_commands.jv.set(mut out, "material", move ba_commands.jv.opt_str_v(mat_name))
+    ba_commands.jv.set(mut out, "ballistic_proto", move ba_commands.jv.opt_str_v(proto_opt))
+    ba_commands.jv.set(mut out, "applied", move ba_commands.jv.u64_v(applied))
+    ba_commands.jv.set(mut out, "objects", move ba_commands.jv.str_list_v(objects))
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Script boundary shared by presets/solve/playback
+// ---------------------------------------------------------------------------
+
+priv fn run_gpu_fluid_script(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+    forced: Option<str>,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv } {
+
+    if !is_null_val(params) && !is_object_val(params) {
+        return .Err(ba_commands.jv.err_val_hint(
+            "'params' must be an object",
+            r#"Pass {"action": "presets"}, {"action": "shader_preset", "name": "arterial_blood"} or {"action": "bake", "frame_start": 1, "frame_end": 24, "gpu_fluid": {...}}."#,
+        ))
+    }
+
+    let action: str = match forced {
+        .Some(a) => a,
+        .None => match ba_commands.jv.str_at(params, "action") {
+            .Some(a) => a,
+            .None => {
+                if ba_commands.jv.has_non_null(params, "action") {
+                    return .Err(ba_commands.jv.err_val_hint(
+                        "'action' must be a string",
+                        r#"Use action "presets", "shader_preset" or "bake"."#,
+                    ))
+                }
+                "solve"
+            }
+        }
+    }
+
+    if action == "presets" || action == "list_presets" {
+        return .Ok(presets_json())
+    }
+
+    if action == "shader_preset" || action == "preset" || action == "material" {
+        let name_opt: Option<str> = match ba_commands.jv.str_at(params, "name") {
+            .Some(n) => .Some(n),
+            .None => ba_commands.jv.str_at(params, "preset"),
+        }
+        match name_opt {
+            .Some(n) => {
+                match shader_preset_json(n) {
+                    .Some(v) => return .Ok(v),
+                    .None => return .Err(unknown_material_err(n)),
+                }
+            }
+            .None => {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "'name' is required for action \"shader_preset\"",
+                    r#"Pass {"action": "shader_preset", "name": "arterial_blood"}."#,
+                ))
+            }
+        }
+    }
+
+    if action == "load_sequence_frame" || action == "import_sequence" {
+        let raw_dir: str = match ba_commands.jv.str_at(params, "sequence_dir") {
+            .Some(d) => d,
+            .None => {
+                return .Err(ba_commands.jv.err_val_hint(
+                    "Missing sequence_dir",
+                    "Pass the directory containing sequence.json or rain.json.",
+                ))
+            }
+        }
+        let blend_file: str = ctx.engine.file_path()
+        let dir: str = ba_commands.path.expand_path(raw_dir, blend_file)?
+        let import_flag: bool = action == "import_sequence"
+        let target_obj: str = if import_flag {
+            match ba_commands.jv.str_at(params, "output_object") {
+                .Some(o) => o,
+                .None => match ba_commands.jv.str_at(params, "target_obj") {
+                    .Some(o) => o,
+                    .None => DEFAULT_OUTPUT_OBJECT,
+                },
+            }
+        } else {
+            match ba_commands.jv.str_at(params, "object") {
+                .Some(o) => o,
+                .None => match ba_commands.jv.str_at(params, "target_obj") {
+                    .Some(o) => o,
+                    .None => match ba_commands.jv.str_at(params, "output_object") {
+                        .Some(o) => o,
+                        .None => DEFAULT_OUTPUT_OBJECT,
+                    },
+                },
+            }
+        }
+        let frame: i32 = match ba_commands.jv.opt_i32(params, "frame")? {
+            .Some(f) => f,
+            .None => 1i32,
+        }
+        let emit_instances: bool = ba_commands.jv.bool_or(params, "emit_instances", true)
+        let loaded = ba_commands.physics.fluid.playback.load_sequence_frame(mut ctx.engine, dir, target_obj, frame, emit_instances)?
+        if import_flag {
+            let info = ba_commands.physics.fluid.playback.scan_sequence_dir(dir)?
+            let preset_name: str = ba_commands.jv.str_or(params, "preset", "water")
+            ba_commands.physics.fluid.playback.bind_sequence(mut ctx.engine, target_obj, dir, info.frame_start, info.frame_end, info.stride, preset_name)?
+        }
+        return .Ok(loaded)
+    }
+
+    if action == "bake" || action == "solve" {
+        let objects: Vec<str> = if ba_commands.jv.has(params, "objects") {
+            ba_commands.jv.names(params, "objects")?
+        } else {
+            Vec.new<str>()
+        }
+        let frame_start: i32 = if ba_commands.jv.has(params, "frame_start") {
+            match ba_commands.jv.opt_i32(params, "frame_start")? {
+                .Some(v) => v,
+                .None => 1i32,
+            }
+        } else {
+            1i32
+        }
+        let frame_end: i32 = if ba_commands.jv.has(params, "frame_end") {
+            match ba_commands.jv.opt_i32(params, "frame_end")? {
+                .Some(v) => v,
+                .None => frame_start,
+            }
+        } else {
+            if ba_commands.jv.has(params, "frames") {
+                match ba_commands.jv.opt_i32(params, "frames")? {
+                    .Some(count) => {
+                        if count < 1 {
+                            return .Err(ba_commands.jv.err_val_hint(
+                                "'frames' must be >= 1",
+                                "Pass frames >= 1.",
+                            ))
+                        }
+                        let fs64: i64 = frame_start.to_i64()
+                        let c64: i64 = count.to_i64()
+                        let end64: i64 = fs64 + (c64 - 1i64)
+                        end64.to_i32()
+                    }
+                    .None => frame_start,
+                }
+            } else {
+                frame_start
+            }
+        }
+
+        let gpu_fluid: std.json.Value = if ba_commands.jv.has(params, "gpu_fluid") {
+            match ba_commands.jv.get(params, "gpu_fluid") {
+                .Some(v) => v,
+                .None => ba_commands.jv.obj(),
+            }
+        } else {
+            let flat: std.json.Value = params.clone()
+            ba_commands.jv.remove(mut flat, "action")
+            ba_commands.jv.remove(mut flat, "objects")
+            ba_commands.jv.remove(mut flat, "frame_start")
+            ba_commands.jv.remove(mut flat, "frame_end")
+            ba_commands.jv.remove(mut flat, "frames")
+            ba_commands.jv.remove(mut flat, "overwrite")
+            flat
+        }
+
+        let overwrite: bool = overwrite_flag(params, gpu_fluid)?
+        return run_gpu_fluid_bake(mut ctx, objects.view_of(), frame_start, frame_end, gpu_fluid, overwrite)
+    }
+
+    .Err(ba_commands.jv.err_val_hint(
+        "Unknown fluid action '${action}'",
+        r#"Use action "presets", "shader_preset" or "bake"."#,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Exported handlers
+// ---------------------------------------------------------------------------
+
+pub fn handle_presets(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let hint: str = r#"Pass {"name": "arterial_blood"}, or no name for every preset."#
+    if is_null_val(params) {
+        return .Ok(presets_json())
+    }
+    if !is_object_val(params) {
+        return .Err(ba_commands.jv.err_val_hint("'params' must be an object", hint))
+    }
+    let name: Option<str> = .None
+    let keys: Vec<str> = ba_commands.jv.keys(params)
+    for k in keys {
+        if k == "name" || k == "preset" {
+            match ba_commands.jv.str_at(params, k) {
+                .Some(given) => {
+                    if name is .Some(earlier) {
+                        if earlier != given {
+                            return .Err(ba_commands.jv.err_val_hint("Conflicting 'name' and 'preset'", hint))
+                        }
+                    } else {
+                        name = .Some(given)
+                    }
+                }
+                .None => {
+                    if ba_commands.jv.has_non_null(params, k) {
+                        return .Err(ba_commands.jv.err_val_hint("'${k}' must be a string", hint))
+                    }
+                }
+            }
+        } else {
+            return .Err(ba_commands.jv.err_val_hint("Unknown fluid.presets.${k}", hint))
+        }
+    }
+    match name {
+        .None => .Ok(presets_json()),
+        .Some(n) => {
+            match shader_preset_json(n) {
+                .Some(v) => .Ok(v),
+                .None => .Err(unknown_material_err(n)),
+            }
+        }
+    }
+}
+
+pub fn handle_solve(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv } {
+    run_gpu_fluid_script(mut ctx, params, .None)
+}
+
+pub fn handle_import_sequence(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv } {
+    run_gpu_fluid_script(mut ctx, params, .Some("import_sequence"))
+}
+
+pub fn handle_load_sequence_frame(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv } {
+    run_gpu_fluid_script(mut ctx, params, .Some("load_sequence_frame"))
+}
+
+// ---------------------------------------------------------------------------
+// bake.physics hook (kind FLUID)
+// ---------------------------------------------------------------------------
+
+pub fn bake(
+    mut ctx: ba_commands.state.CommandContext,
+    objects: [str],
+    frame_start: i32,
+    frame_end: i32,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+    needs { ba_commands.svc.host.CmdEnv } {
+    let overwrite: bool = ba_commands.jv.flag(params, "overwrite", false)?
+    let cfg: std.json.Value = merge_gpu_fluid_params(params)
+    let result: std.json.Value = run_gpu_fluid_bake(mut ctx, objects, frame_start, frame_end, cfg, overwrite)?
+    ba_commands.jv.remove(mut result, "textures")
+    ba_commands.jv.remove(mut result, "bake_uv")
+    .Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// Scene presence probe
+// ---------------------------------------------------------------------------
+
+pub fn present(e: ba_commands.dom.NativeEngine) -> bool {
+    ba_commands.physics.fluid.playback.discover_bindings(e).len() > 0u64
+}

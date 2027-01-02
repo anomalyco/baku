@@ -1,0 +1,1096 @@
+namespace ba_anim.driver_vm
+
+// Unit tests for the driver expression compiler, bytecode VM, builtins,
+// noise mathutils, self paths, random RNG threading, and error semantics.
+
+priv fn dvt_names_xy() -> Vec<str> {
+    let v = Vec.with_capacity<str>(3u64)
+    v.push("frame")
+    v.push("x")
+    v.push("y")
+    v
+}
+
+priv fn dvt_names_xyzw() -> Vec<str> {
+    let v = Vec.with_capacity<str>(5u64)
+    v.push("frame")
+    v.push("x")
+    v.push("y")
+    v.push("z")
+    v.push("w")
+    v
+}
+
+priv fn dvt_compile_names(expression: str, names: [str]) -> CompiledExpr fails { CompileError } {
+    CompiledExpr.compile(expression, names)?
+}
+
+priv fn dvt_compile(expression: str) -> CompiledExpr fails { CompileError } {
+    let names = dvt_names_xy()
+    CompiledExpr.compile(expression, names.view_of())?
+}
+
+priv fn dvt_all_vars(frame: f64, vars: [f64]) -> Vec<f64> {
+    let all: Vec<f64> = Vec.with_capacity<f64>(1u64 + vars.len())
+    all.push(frame)
+    let i: u64 = 0u64
+    while i < vars.len() {
+        all.push(vars[i])
+        i += 1u64
+    }
+    all
+}
+
+priv fn dvt_eval_with(expression: str, frame: f64, vars: [f64]) -> f64 fails { CompileError, EvalError } {
+    let c = dvt_compile(expression)?
+    let all = dvt_all_vars(frame, vars)
+    c.eval(all.view_of())?
+}
+
+priv fn dvt_eval0(expression: str) -> f64 fails { CompileError, EvalError } {
+    let c = dvt_compile(expression)?
+    let empty: Vec<f64> = Vec.new<f64>()
+    c.eval(empty.view_of())?
+}
+
+priv fn dvt_eval_x(expression: str, x: f64) -> f64 fails { CompileError, EvalError } {
+    let c = dvt_compile(expression)?
+    let all: Vec<f64> = Vec.with_capacity<f64>(2u64)
+    all.push(0.0f64)
+    all.push(x)
+    c.eval(all.view_of())?
+}
+
+priv fn dvt_compile_result(expression: str) -> Result<CompiledExpr, CompileError> {
+    let names = dvt_names_xy()
+    try CompiledExpr.compile(expression, names.view_of())
+}
+
+priv fn dvt_near(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn dvt_eval_err_at(expression: str, x: f64) -> Option<EvalError> {
+    let c = match try dvt_compile(expression) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let all: Vec<f64> = Vec.with_capacity<f64>(2u64)
+    all.push(0.0f64)
+    all.push(x)
+    match try c.eval(all.view_of()) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+test "arithmetic_and_precedence_match_blender" {
+    assert dvt_eval0("0")? == 0.0f64
+    assert dvt_eval0("00")? == 0.0f64
+    assert dvt_eval0("1.")? == 1.0f64
+    assert dvt_eval0(".5")? == 0.5f64
+    assert dvt_eval0("1.e+1")? == 10.0f64
+    assert dvt_eval0("pi")? == std.f64.PI
+    assert dvt_eval0("True")? == 1.0f64
+    assert dvt_eval0("False")? == 0.0f64
+    assert dvt_eval0("1 + -2 * 3")? == -5.0f64
+    assert dvt_eval0("(1 + -2) * 3")? == -3.0f64
+    assert dvt_eval0("-1 + 2 * 3")? == 5.0f64
+    assert dvt_eval0("3 * (-2 + 1)")? == -3.0f64
+    assert dvt_eval0("+1")? == 1.0f64
+    assert dvt_eval_x("-x", 1.0f64)? == -1.0f64
+    assert dvt_eval_x("3/x", 2.0f64)? == 1.5f64
+    let v: [f64; 2] = [1.0f64, 2.0f64]
+    assert dvt_eval_with("x*10 + y", 0.0f64, v)? == 12.0f64
+}
+
+test "comparisons_boolean_logic_and_ternary" {
+    assert dvt_eval_x("1 == x", 1.0f64)? == 1.0f64
+    assert dvt_eval_x("1 == x", 2.0f64)? == 0.0f64
+    assert dvt_eval_x("1 != x", 2.0f64)? == 1.0f64
+    assert dvt_eval_x("1 < x", 2.0f64)? == 1.0f64
+    assert dvt_eval_x("1 <= x", 1.0f64)? == 1.0f64
+    assert dvt_eval_x("x > 1", 2.0f64)? == 1.0f64
+    assert dvt_eval_x("x >= 1", 1.0f64)? == 1.0f64
+    assert dvt_eval0("1 < 2 < 3")? == 1.0f64
+    assert dvt_eval0("1 < 2 == 2")? == 1.0f64
+    assert dvt_eval0("1 < 2 < 2 < 3")? == 0.0f64
+    assert dvt_eval0("1 < 2 <= 2 < 3")? == 1.0f64
+    assert dvt_eval_x("1 < x < 3", 2.0f64)? == 1.0f64
+    assert dvt_eval_x("1 < x < 3", 1.0f64)? == 0.0f64
+    assert dvt_eval0("not 2")? == 0.0f64
+    assert dvt_eval0("not 0")? == 1.0f64
+    assert dvt_eval0("not not 2")? == 1.0f64
+    assert dvt_eval0("2 and 3")? == 3.0f64
+    assert dvt_eval0("0 and 3")? == 0.0f64
+    assert dvt_eval0("2 or 3")? == 2.0f64
+    assert dvt_eval0("0 or 3")? == 3.0f64
+    assert dvt_eval0("2 or 3 and 4")? == 2.0f64
+    assert dvt_eval0("not 2 or 3 and 4")? == 4.0f64
+    let i: u64 = 0u64
+    while i <= 10u64 {
+        let x = i.to_f64()
+        let expected = if x < 4.0f64 {
+            x / 2.0f64
+        } else if x < 8.0f64 {
+            x - 2.0f64
+        } else {
+            x * 2.0f64 - 12.0f64
+        }
+        assert dvt_eval_x("x / 2 if x < 4 else x - 2 if x < 8 else x*2 - 12", x)? == expected
+        i += 1u64
+    }
+    assert dvt_eval0("0 > 1 > 1/0")? == 0.0f64
+    assert dvt_eval0("1.0 if 0 <= 0.5 < 1 else 0.0")? == 1.0f64
+}
+
+test "builtin_functions_match_blender" {
+    assert dvt_eval0("sqrt(4)")? == 2.0f64
+    assert dvt_eval_x("sqrt(x)", 4.0f64)? == 2.0f64
+    assert dvt_eval0("fmod(3.5, 2)")? == 1.5f64
+    assert dvt_eval0("pow(4, 0.5)")? == 2.0f64
+    assert dvt_eval0("log(4, 2)")? == 2.0f64
+    assert dvt_eval0("round(-0.5)")? == -1.0f64
+    assert dvt_eval0("round(-0.4)")? == 0.0f64
+    assert dvt_eval0("round(0.5)")? == 1.0f64
+    assert dvt_eval0("clamp(-0.1)")? == 0.0f64
+    assert dvt_eval0("clamp(0.5)")? == 0.5f64
+    assert dvt_eval0("clamp(1.5)")? == 1.0f64
+    assert dvt_eval0("clamp(0.5, 0.2, 0.3)")? == 0.3f64
+    assert dvt_eval0("clamp(0.0, 0.2, 0.3)")? == 0.2f64
+    assert dvt_eval0("lerp(-10, 10, 0.25)")? == -5.0f64
+    assert dvt_eval0("smoothstep(-10, 10, -5)")? == 0.15625f64
+    assert dvt_eval0("smoothstep(-10, 10, 5)")? == 0.84375f64
+    assert dvt_eval0("min(3, 1, 2)")? == 1.0f64
+    assert dvt_eval0("max(3, 1, 2)")? == 3.0f64
+    assert dvt_eval0("min(1, 1e999)")? == 1.0f64
+    assert dvt_eval0("abs(-3)")? == 3.0f64
+    assert dvt_eval0("floor(1.5)")? == 1.0f64
+    assert dvt_eval0("ceil(1.5)")? == 2.0f64
+    assert dvt_eval0("int(-1.5)")? == -1.0f64
+    assert dvt_near(dvt_eval0("radians(180)")?, std.f64.PI, 1e-12f64)
+    assert dvt_near(dvt_eval0("degrees(pi)")?, 180.0f64, 1e-12f64)
+    assert dvt_near(dvt_eval0("sin(0)")?, 0.0f64, 1e-12f64)
+    assert dvt_near(dvt_eval0("cos(0)")?, 1.0f64, 1e-12f64)
+    assert dvt_near(dvt_eval0("atan2(1, 1)")?, std.f64.PI / 4.0f64, 1e-12f64)
+    assert dvt_near(dvt_eval0("asinh(0.5)")?, 0.48121182505960347f64, 1e-12f64)
+    assert dvt_near(dvt_eval0("acosh(2.0)")?, 1.3169578969248166f64, 1e-12f64)
+    assert dvt_near(dvt_eval0("atanh(0.5)")?, 0.5493061443340549f64, 1e-12f64)
+    assert dvt_near(dvt_eval0("round(2.675, 1)")?, 2.7f64, 1e-9f64)
+    assert dvt_eval0("remainder(5.5, 2.0)")? == -0.5f64
+    assert dvt_eval0("hypot(3, 4)")? == 5.0f64
+    assert dvt_eval0("hypot(1, 2, 2)")? == 3.0f64
+    assert dvt_eval0("isfinite(1) + isinf(inf) + isnan(nan) + isfinite(inf)")? == 3.0f64
+}
+
+test "duplicate_parameters_resolve_to_last" {
+    let names = Vec.with_capacity<str>(4u64)
+    names.push("frame")
+    names.push("x")
+    names.push("y")
+    names.push("x")
+    let expr = CompiledExpr.compile("x*10 + y", names.view_of())?
+    let all: [f64; 4] = [0.0f64, 1.0f64, 2.0f64, 3.0f64]
+    assert expr.eval(all)? == 32.0f64
+}
+
+test "frame_and_variables_are_parameters" {
+    let vx: [f64; 1] = [2.0f64]
+    assert dvt_eval_with("frame*0.5 + x", 10.0f64, vx)? == 7.0f64
+    let vz: [f64; 1] = [0.0f64]
+    assert dvt_eval_with("1 + x if frame > 3 else 2", 4.0f64, vz)? == 1.0f64
+    assert dvt_eval_with("1 + x if frame > 3 else 2", 2.0f64, vz)? == 2.0f64
+}
+
+test "parse_failures_match_blender" {
+    let cases: [str; 26] = [
+        "",
+        "01",
+        "0 0",
+        "0.5e+",
+        "Pi",
+        "sqrt",
+        "sqrt()",
+        "sqrt(1,2)",
+        "pi()",
+        "max()",
+        "min()",
+        "(1+2",
+        "1 if 2",
+        "1 if 2 else",
+        "1 < 2 <",
+        "1 +",
+        "1 *",
+        "1 and",
+        "1 or",
+        "sqrt(1",
+        "fmod(1,",
+        "location",
+        "1 if 2 else 3 else 4",
+        "{1}",
+        "0x",
+        "self",
+    ]
+    for expression in cases {
+        let ok = match dvt_compile_result(expression) {
+            .Err(_) => true
+            .Ok(_) => false
+        }
+        assert ok
+    }
+}
+
+test "requires_python_fallbacks" {
+    let names = dvt_names_xy()
+    let cases: [str; 9] = [
+        "bpy.context.scene.frame_current",
+        "import math",
+        "__import__('os')",
+        "1; 2",
+        "lambda x: x",
+        "mathutils.Vector((1, 2))",
+        "(1, 2).q",
+        "open('x')",
+        "x; y",
+    ]
+    for expression in cases {
+        let ok = match try CompiledExpr.compile(expression, names.view_of()) {
+            .Err(CompileError.RequiresPython(_)) => true
+            _ => false
+        }
+        assert ok
+    }
+}
+
+test "limits_are_enforced" {
+    let long = std.text.repeat("1+", 200u64)
+    long.push("1")
+    assert long.len() > MAX_EXPRESSION_BYTES
+    let names = dvt_names_xy()
+    let refused = match try CompiledExpr.compile(long, names.view_of()) {
+        .Err(CompileError.Syntax(_)) => true
+        _ => false
+    }
+    assert refused
+    let nested = ""
+    let i: u64 = 0u64
+    while i < 200u64 {
+        nested.push("(")
+        i += 1u64
+    }
+    nested.push("1")
+    let j: u64 = 0u64
+    while j < 200u64 {
+        nested.push(")")
+        j += 1u64
+    }
+    assert nested.len() > MAX_EXPRESSION_BYTES
+    let refused_nested = match try CompiledExpr.compile(nested, names.view_of()) {
+        .Err(CompileError.Syntax(_)) => true
+        _ => false
+    }
+    assert refused_nested
+    let exact = std.text.repeat("1", 255u64)
+    assert exact.len() == MAX_EXPRESSION_BYTES
+    let exact_ok = match try CompiledExpr.compile(exact, names.view_of()) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    assert exact_ok
+    let over = std.text.repeat("1", 256u64)
+    assert over.len() == MAX_EXPRESSION_BYTES + 1u64
+    let refused_over = match try CompiledExpr.compile(over, names.view_of()) {
+        .Err(CompileError.Syntax(_)) => true
+        _ => false
+    }
+    assert refused_over
+    let big = std.text.repeat("1+", 200u64)
+    big.push("1")
+    let compiled = CompiledExpr.compile_with_options(big, names.view_of(), false, false)?
+    let all: [f64; 1] = [0.0f64]
+    assert compiled.eval(all)? == 201.0f64
+}
+
+test "math_errors_are_detected" {
+    let expressions: [str; 14] = [
+        "1/0",
+        "0/0",
+        "1/x",
+        "sqrt(-1)",
+        "sqrt(x)",
+        "pow(-1, 0.5)",
+        "pow(0, -1)",
+        "fmod(1, 0)",
+        "log(0)",
+        "log(-1)",
+        "asin(2)",
+        "1/0 + 1",
+        "atan(1/0)",
+        "min(3, 1/0)",
+    ]
+    let xs: [f64; 14] = [
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        -1.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+        0.0f64,
+    ]
+    let i: u64 = 0u64
+    while i < 14u64 {
+        match dvt_eval_err_at(expressions[i], xs[i]) {
+            .Some(EvalError.Math) => {}
+            _ => assert false
+        }
+        i += 1u64
+    }
+    let c = dvt_compile("sqrt(x) + 1 / max(0, x)")?
+    let a: [f64; 2] = [0.0f64, -1.0f64]
+    match try c.eval(a) {
+        .Err(EvalError.Math) => {}
+        _ => assert false
+    }
+    let b: [f64; 2] = [0.0f64, 0.0f64]
+    match try c.eval(b) {
+        .Err(EvalError.Math) => {}
+        _ => assert false
+    }
+    let d: [f64; 2] = [0.0f64, 1.0f64]
+    assert c.eval(d)? == 2.0f64
+}
+
+test "bitwise_floor_mod_pow_and_literal_semantics" {
+    assert dvt_eval0("7 // 2")? == 3.0f64
+    assert dvt_eval0("-7 // 2")? == -4.0f64
+    assert dvt_eval0("7 // -2")? == -4.0f64
+    assert dvt_eval0("-7 // -2")? == 3.0f64
+    assert dvt_eval0("7 % 3")? == 1.0f64
+    assert dvt_eval0("-7 % 3")? == 2.0f64
+    assert dvt_eval0("7 % -3")? == -2.0f64
+    assert dvt_eval0("3.5 % 1.5")? == 0.5f64
+    assert dvt_eval0("-2 ** 2")? == -4.0f64
+    assert dvt_eval0("(-2) ** 2")? == 4.0f64
+    assert dvt_eval0("2 ** -3")? == 0.125f64
+    assert dvt_eval0("2 ** 3 ** 2")? == 512.0f64
+    assert dvt_eval0("~5")? == -6.0f64
+    assert dvt_eval0("~(-3)")? == 2.0f64
+    assert dvt_eval0("(0b1101 & 0b1011) | (0x04 ^ 0x01)")? == 13.0f64
+    assert dvt_eval0("1 << 3")? == 8.0f64
+    assert dvt_eval0("16 >> 2")? == 4.0f64
+    assert dvt_eval0("0x10 + 0o10 + 0b10")? == 26.0f64
+    assert dvt_eval0("1 << 64")? == 0.0f64
+    assert dvt_eval0("1 << 200")? == 0.0f64
+    assert dvt_eval0("1 >> 64")? == 0.0f64
+    assert dvt_eval0("(-1) >> 200")? == -1.0f64
+    assert dvt_eval0("0x0")? == 0.0f64
+    assert dvt_eval0("1e999")? == std.f64.INFINITY
+    assert dvt_eval0("0o17")? == 15.0f64
+    assert dvt_eval0("0b1111_0000")? == 240.0f64
+    assert dvt_eval0("0x1_0000")? == 65536.0f64
+    match dvt_eval_err_at("x << -1", 1.0f64) {
+        .Some(EvalError.Math) => {}
+        _ => assert false
+    }
+    match dvt_eval_err_at("inf & 1", 0.0f64) {
+        .Some(EvalError.Math) => {}
+        _ => assert false
+    }
+    assert dvt_eval0("1.5 << 2")? == 4.0f64
+    assert dvt_eval0("~1.9")? == -2.0f64
+}
+
+test "tuples_lists_indexing_slicing_membership_and_sequences" {
+    assert dvt_eval0("(10, 20, 30, 40)[2]")? == 30.0f64
+    assert dvt_eval0("[10, 20, 30, 40][-1]")? == 40.0f64
+    assert dvt_eval0("sum([1, 2, 3, 4, 5][1:4])")? == 9.0f64
+    assert dvt_eval0("sum((1, 2, 3, 4, 5)[::2], 10)")? == 19.0f64
+    assert dvt_eval0("sum([1, 2, 3, 4][::-1][:2])")? == 7.0f64
+    assert dvt_eval0("len((1, 2, 3, 4))")? == 4.0f64
+    assert dvt_eval0("min([3, 1, 2])")? == 1.0f64
+    assert dvt_eval0("max((3, 1, 2))")? == 3.0f64
+    assert dvt_eval0("(1, 2) + (3, 4) == (1, 2, 3, 4)")? == 1.0f64
+    assert dvt_eval0("(1, 2) < (1, 3)")? == 1.0f64
+    assert dvt_eval0("(1, 2) == (1, 2)")? == 1.0f64
+    assert dvt_eval0("(1, 2) != (1, 3)")? == 1.0f64
+    assert dvt_eval0("(1, 2) < (1, 2, 0)")? == 1.0f64
+    assert dvt_eval0("1 in (1, 2, 3)")? == 1.0f64
+    assert dvt_eval0("4 not in [1, 3, 5]")? == 1.0f64
+    assert dvt_eval0("2 in [1, 2]")? == 1.0f64
+    assert dvt_eval0("1 if 2 in (1, 2, 3) else 0")? == 1.0f64
+    assert dvt_eval0("1 if 4 not in [1, 3, 5] else 0")? == 1.0f64
+    assert dvt_eval0("len([])")? == 0.0f64
+    assert dvt_eval0("len(())")? == 0.0f64
+    assert dvt_eval0("sum([], 3)")? == 3.0f64
+    assert dvt_eval0("sum([])")? == 0.0f64
+    assert dvt_eval0("fsum((1, 2, 3))")? == 6.0f64
+    assert dvt_eval0("min(1,)")? == 1.0f64
+    assert dvt_eval0("(1.5, 2.5, 3.5).y")? == 2.5f64
+    assert dvt_eval0("(10, 20, 30, 40).w")? == 40.0f64
+    assert dvt_eval0("[1, 2, 3][1:2][0]")? == 2.0f64
+    assert dvt_eval0("sum([1, 2, 3][::-1])")? == 6.0f64
+    assert dvt_eval0("sum([1, 2, 3, 4][3:0:-1])")? == 9.0f64
+    assert dvt_eval0("sum([1, 2, 3, 4][:-1])")? == 6.0f64
+    assert dvt_eval0("bool(())")? == 0.0f64
+    assert dvt_eval0("bool((1,))")? == 1.0f64
+    assert dvt_eval0("[1][0]")? == 1.0f64
+    let idx_err = match dvt_compile_result("[1, 2][5]") {
+        .Ok(c) => match try c.eval([0.0f64, 0.0f64]) {
+            .Err(EvalError.Index) => true
+            _ => false
+        }
+        .Err(_) => false
+    }
+    assert idx_err
+    let type_err = match dvt_compile_result("(1, 2) + 3") {
+        .Ok(c) => match try c.eval([0.0f64, 0.0f64]) {
+            .Err(EvalError.Type) => true
+            _ => false
+        }
+        .Err(_) => false
+    }
+    assert type_err
+    let nan_membership = match dvt_compile_result("nan in (nan,)") {
+        .Ok(c) => match try c.eval([0.0f64, 0.0f64]) {
+            .Ok(v) => v == 0.0f64
+            .Err(_) => false
+        }
+        .Err(_) => false
+    }
+    assert nan_membership
+}
+
+test "math_aliases_swizzles_random_and_python_fallback" {
+    let names = Vec.with_capacity<str>(2u64)
+    names.push("frame")
+    names.push("x")
+    let cases: [str; 13] = [
+        "math.sin(math.pi / 6.0) + math.cos(0.0)",
+        "math.sqrt(math.pow(3.0, 2.0) + 16.0)",
+        "math.tau - 2.0 * math.pi",
+        "math.log2(8.0) + math.log10(100.0) + math.floor(math.e)",
+        "math.copysign(2.0, -x) + math.isfinite(x) + math.isinf(math.inf) + math.isnan(math.nan)",
+        "1 if 0 <= noise.random() < 1 else 0",
+        "math.exp(0.0) + math.expm1(0.0) + math.log1p(0.0)",
+        "math.cbrt(27.0) + math.trunc(2.9) + math.abs(-4.0)",
+        "math.sinh(0.0) + math.cosh(0.0) + math.tanh(0.0)",
+        "math.asinh(0.0) + math.acosh(1.0) + math.atanh(0.0)",
+        "math.degrees(math.pi) + math.radians(0.0)",
+        "math.atan2(0.0, 1.0) + math.atan(0.0)",
+        "math.fmod(5.0, 2.0) + math.remainder(5.0, 2.0)",
+    ]
+    let expected: [f64; 13] = [
+        1.5f64,
+        5.0f64,
+        0.0f64,
+        7.0f64,
+        1.0f64,
+        1.0f64,
+        1.0f64,
+        9.0f64,
+        1.0f64,
+        0.0f64,
+        180.0f64,
+        0.0f64,
+        2.0f64,
+    ]
+    let vars: [f64; 2] = [1.0f64, 2.0f64]
+    let i: u64 = 0u64
+    while i < 13u64 {
+        let c = CompiledExpr.compile(cases[i], names.view_of())?
+        let got = c.eval(vars)?
+        assert dvt_near(got, expected[i], 1e-12f64)
+        i += 1u64
+    }
+}
+
+test "noise_mathutils_match_expected_values" {
+    let names = dvt_names_xyzw()
+    let exprs: [str; 9] = [
+        "noise.noise((1.25, -0.5, 2.75))",
+        "noise.noise((1.25, -0.5, 2.75), noise_basis=\"PERLIN_NEW\")",
+        "noise.noise((1.25, -0.5, 2.75), noise_basis=\"BLENDER\")",
+        "noise.noise((1.25, -0.5, 2.75), noise_basis=\"CELLNOISE\")",
+        "noise.turbulence((0.3, 1.7, -2.1), 3, False)",
+        "noise.turbulence((0.3, 1.7, -2.1), 4, True, noise_basis=\"PERLIN_NEW\", amplitude_scale=0.6, frequency_scale=2.1)",
+        "noise.fractal((0.8, -1.2, 0.4), 0.75, 2.0, 3.5)",
+        "noise.fractal((0.8, -1.2, 0.4), 1.0, 2.0, 3.0, noise_basis=\"PERLIN_NEW\")",
+        "noise.noise((1.25, -0.5, 2.75), noise_basis=\"PERLIN_ORIGINAL\")",
+    ]
+    let expected: [f64; 9] = [
+        ba_anim.driver_noise.noise([1.25f32, -0.5f32, 2.75f32], ba_anim.driver_noise.NoiseBasis.PerlinOriginal),
+        ba_anim.driver_noise.noise([1.25f32, -0.5f32, 2.75f32], ba_anim.driver_noise.NoiseBasis.PerlinNew),
+        ba_anim.driver_noise.noise([1.25f32, -0.5f32, 2.75f32], ba_anim.driver_noise.NoiseBasis.Blender),
+        ba_anim.driver_noise.noise([1.25f32, -0.5f32, 2.75f32], ba_anim.driver_noise.NoiseBasis.CellNoise),
+        ba_anim.driver_noise.turbulence([0.3f32, 1.7f32, -2.1f32], 3i32, false, ba_anim.driver_noise.NoiseBasis.PerlinOriginal, 0.5f32, 2.0f32),
+        ba_anim.driver_noise.turbulence([0.3f32, 1.7f32, -2.1f32], 4i32, true, ba_anim.driver_noise.NoiseBasis.PerlinNew, 0.6f32, 2.1f32),
+        ba_anim.driver_noise.fractal([0.8f32, -1.2f32, 0.4f32], 0.75f32, 2.0f32, 3.5f32, ba_anim.driver_noise.NoiseBasis.PerlinOriginal),
+        ba_anim.driver_noise.fractal([0.8f32, -1.2f32, 0.4f32], 1.0f32, 2.0f32, 3.0f32, ba_anim.driver_noise.NoiseBasis.PerlinNew),
+        ba_anim.driver_noise.noise([1.25f32, -0.5f32, 2.75f32], ba_anim.driver_noise.NoiseBasis.PerlinOriginal),
+    ]
+    let vars: [f64; 4] = [0.35f64, -1.25f64, 3.0f64, 2.0f64]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let c = CompiledExpr.compile(exprs[i], names.view_of())?
+        let got = c.eval(vars)?
+        assert dvt_near(got, expected[i], 1e-12f64)
+        i += 1u64
+    }
+    let ok3 = match try CompiledExpr.compile("noise.noise((1,2,3))", names.view_of()) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    assert ok3
+    let ok2 = match try CompiledExpr.compile("noise.noise((1,2))", names.view_of()) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    assert ok2
+    let wrong_args = match try CompiledExpr.compile("noise.random(1)", names.view_of()) {
+        .Err(CompileError.Syntax(_)) => true
+        _ => false
+    }
+    assert wrong_args
+    let bad_basis = match try CompiledExpr.compile("noise.noise((1,2,3), noise_basis=\"BOGUS\")", names.view_of()) {
+        .Err(CompileError.Syntax(_)) => true
+        _ => false
+    }
+    assert bad_basis
+}
+
+test "expression_oracle_matches_blender" {
+    let names = dvt_names_xyzw()
+    let exprs: Vec<str> = Vec.with_capacity<str>(78u64)
+    let expected: Vec<f64> = Vec.with_capacity<f64>(78u64)
+    exprs.push("x + y * z - 0.5"); expected.push(-3.9f64)
+    exprs.push("7 // 2"); expected.push(3.0f64)
+    exprs.push("-7 // 2"); expected.push(-4.0f64)
+    exprs.push("7 // -2"); expected.push(-4.0f64)
+    exprs.push("-7 // -2"); expected.push(3.0f64)
+    exprs.push("7 % 3"); expected.push(1.0f64)
+    exprs.push("-7 % 3"); expected.push(2.0f64)
+    exprs.push("7 % -3"); expected.push(-2.0f64)
+    exprs.push("3.5 % 1.5"); expected.push(0.5f64)
+    exprs.push("-2 ** 2"); expected.push(-4.0f64)
+    exprs.push("(-2) ** 2"); expected.push(4.0f64)
+    exprs.push("2 ** -3"); expected.push(0.125f64)
+    exprs.push("2 ** 3 ** 2"); expected.push(512.0f64)
+    exprs.push("x ** 2 + y ** 2"); expected.push(1.685f64)
+    exprs.push("~5"); expected.push(-6.0f64)
+    exprs.push("~(-3)"); expected.push(2.0f64)
+    exprs.push("(0b1101 & 0b1011) | (0x04 ^ 0x01)"); expected.push(13.0f64)
+    exprs.push("1 << 3"); expected.push(8.0f64)
+    exprs.push("16 >> 2"); expected.push(4.0f64)
+    exprs.push("0x10 + 0o10 + 0b10"); expected.push(26.0f64)
+    exprs.push("1.0 if 0 <= x < 1 else 0.0"); expected.push(1.0f64)
+    exprs.push("1.0 if -2 < y <= -1.25 < x < z else 0.0"); expected.push(1.0f64)
+    exprs.push("1.0 if 0 > 1 > 1/0 else 4.5"); expected.push(4.5f64)
+    exprs.push("1.0 if w in (1, 2, 3) else 0.0"); expected.push(1.0f64)
+    exprs.push("1.0 if w not in [1, 3, 5] else 0.0"); expected.push(1.0f64)
+    exprs.push("1.0 if z in [1, 2] else 7.0"); expected.push(7.0f64)
+    exprs.push("(x and z) + (0 or y)"); expected.push(1.75f64)
+    exprs.push("not 0 and 5.0"); expected.push(5.0f64)
+    exprs.push("x * 2 if x > 0.5 else (x + 1 if x > 0.2 else -1)"); expected.push(1.35f64)
+    exprs.push("(10, 20, 30, 40)[2]"); expected.push(30.0f64)
+    exprs.push("[10, 20, 30, 40][-1]"); expected.push(40.0f64)
+    exprs.push("sum([1, 2, 3, 4, 5][1:4])"); expected.push(9.0f64)
+    exprs.push("sum((1, 2, 3, 4, 5)[::2], 10)"); expected.push(19.0f64)
+    exprs.push("sum([1, 2, 3, 4][::-1][:2])"); expected.push(7.0f64)
+    exprs.push("len((x, y, z, w))"); expected.push(4.0f64)
+    exprs.push("min([z, x, y, w])"); expected.push(-1.25f64)
+    exprs.push("max((z, x, y, w))"); expected.push(3.0f64)
+    exprs.push("pi + e + tau"); expected.push(12.143059730529785f64)
+    exprs.push("abs(y) + fabs(y)"); expected.push(2.5f64)
+    exprs.push("round(3.14159, 3)"); expected.push(3.142f64)
+    exprs.push("round(2.675, 1)"); expected.push(2.7f64)
+    exprs.push("int(-3.9) + float(2) + bool(x) + bool(0)"); expected.push(0.0f64)
+    exprs.push("pow(2.5, 1.5)"); expected.push(3.9528470039367676f64)
+    exprs.push("clamp(x)"); expected.push(0.35f64)
+    exprs.push("clamp(1.7)"); expected.push(1.0f64)
+    exprs.push("clamp(-0.4, 0.1, 0.9)"); expected.push(0.1f64)
+    exprs.push("clamp(y, -0.5, 0.5)"); expected.push(-0.5f64)
+    exprs.push("lerp(-2.0, 6.0, x)"); expected.push(0.8f64)
+    exprs.push("smoothstep(0.1, 0.8, x)"); expected.push(0.29154515266418457f64)
+    exprs.push("radians(45.0) + degrees(pi / 6.0)"); expected.push(30.785398483276367f64)
+    exprs.push("sin(x) + cos(y) + tan(0.4)"); expected.push(1.0810134410858154f64)
+    exprs.push("asin(0.35) + acos(0.35) + atan(0.5) + atan2(1.0, -1.0)"); expected.push(4.39063835144043f64)
+    exprs.push("sinh(0.5) + cosh(0.5) + tanh(0.75)"); expected.push(2.283870220184326f64)
+    exprs.push("sqrt(z) + exp(x) + log(z) + log(8.0, 2.0) + log2(16.0) + log10(1000.0)"); expected.push(14.249731063842773f64)
+    exprs.push("floor(y) + ceil(y) + trunc(y) + fmod(-5.5, 2.0) + copysign(3.0, y)"); expected.push(-8.5f64)
+    exprs.push("isfinite(x) + isinf(inf) + isnan(nan) + isfinite(inf)"); expected.push(3.0f64)
+    exprs.push("hypot(3.0, 4.0) + hypot(1.0, 2.0, 2.0)"); expected.push(8.0f64)
+    exprs.push("1 - clamp(x * 2.0, 0, 1)"); expected.push(0.3f64)
+    exprs.push("max(0, min(1, (x - 0.1) / 0.6)) * (1 - max(0, y))"); expected.push(0.4166666567325592f64)
+    exprs.push("sin(frame * 0.25) * 0.5 + 0.5"); expected.push(0.5705599784851074f64)
+    exprs.push("clamp(0.5 * (1.0 - cos(pi * x)), 0.0, 1.0)"); expected.push(0.2730047404766083f64)
+    exprs.push("(1.0 / (1.0 + exp(-4.0 * (x - 0.5))))"); expected.push(0.3543436825275421f64)
+    exprs.push("smoothstep(0.0, 1.0, abs(y) - 0.5) * copysign(1.0, y)"); expected.push(-0.84375f64)
+    exprs.push("sin(0) + cos(0) + tan(0)"); expected.push(1.0f64)
+    exprs.push("asin(0) + acos(1) + atan(0)"); expected.push(0.0f64)
+    exprs.push("sinh(0) + cosh(0) + tanh(0)"); expected.push(1.0f64)
+    exprs.push("asinh(0) + acosh(1) + atanh(0)"); expected.push(0.0f64)
+    exprs.push("exp(0) + exp2(0) + expm1(0)"); expected.push(2.0f64)
+    exprs.push("log(1) + log2(1) + log10(1) + log1p(0)"); expected.push(0.0f64)
+    exprs.push("sqrt(4) + cbrt(8)"); expected.push(4.0f64)
+    exprs.push("isfinite(1) + isinf(1) + isnan(1)"); expected.push(1.0f64)
+    exprs.push("bool(0) + bool(1) + bool(-2)"); expected.push(2.0f64)
+    exprs.push("len([1, 2, 3]) + sum([1, 2, 3])"); expected.push(9.0f64)
+    assert exprs.len() == expected.len()
+    let vars: [f64; 5] = [12.0f64, 0.35f64, -1.25f64, 3.0f64, 2.0f64]
+    let i: u64 = 0u64
+    while i < exprs.len() {
+        let c = CompiledExpr.compile(exprs[i], names.view_of())?
+        let got = c.eval_f32(vars)?.to_f64()
+        let tol = 1e-6f64 * if expected[i] < 0.0f64 { -expected[i] } else { expected[i] }
+        let tol2 = if tol < 1e-6f64 { 1e-6f64 } else { tol }
+        assert dvt_near(got, expected[i], tol2)
+        i += 1u64
+    }
+}
+
+test "self_paths_and_self_evaluation" {
+    let names = Vec.with_capacity<str>(3u64)
+    names.push("frame")
+    names.push("x")
+    names.push("y")
+    let c = CompiledExpr.compile_with_self("self.foo + self.bar", names.view_of(), true)?
+    let paths = c.self_paths()
+    assert paths.len() == 2u64
+    assert paths[0] == "foo"
+    assert paths[1] == "bar"
+    let vars: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let sv: [f64; 2] = [3.0f64, 4.0f64]
+    assert c.eval_with_self(vars, sv)? == 7.0f64
+    let c2 = CompiledExpr.compile_with_self("self.location", names.view_of(), true)?
+    assert c2.self_paths().len() == 3u64
+    assert c2.self_paths()[0] == "location[0]"
+    assert c2.self_paths()[2] == "location[2]"
+    assert c2.is_scalar_only() == false
+    let sv3: [f64; 3] = [1.0f64, 2.0f64, 3.0f64]
+    match try c2.eval_with_self(vars, sv3) {
+        .Err(EvalError.Type) => {}
+        _ => assert false
+    }
+    let c3 = CompiledExpr.compile_with_self("self.location[0] + self.location[2]", names.view_of(), true)?
+    assert c3.self_paths().len() == 2u64
+    assert c3.self_paths()[0] == "location[0]"
+    assert c3.self_paths()[1] == "location[2]"
+    assert c3.eval_with_self(vars, [5.0f64, 7.0f64])? == 12.0f64
+    let c4 = CompiledExpr.compile_with_self("self.location.y + self.rotation_quaternion.w", names.view_of(), true)?
+    assert c4.self_paths().len() == 2u64
+    assert c4.self_paths()[0] == "location.y"
+    let c5 = CompiledExpr.compile_with_self("self[\"a b\"] + self[\"q\\\"uote\"]", names.view_of(), true)?
+    assert c5.self_paths().len() == 2u64
+    assert c5.self_paths()[0] == "[\"a b\"]"
+    assert c5.self_paths()[1] == "[\"q\\\"uote\"]"
+    assert c5.eval_with_self(vars, [1.0f64, 2.0f64])? == 3.0f64
+    let c6 = CompiledExpr.compile_with_self("self.location[0:2][1]", names.view_of(), true)?
+    assert c6.self_paths().len() == 3u64
+    let c7 = CompiledExpr.compile_with_self("self.location[0:2]", names.view_of(), true)?
+    match try c7.eval_with_self(vars, sv3) {
+        .Err(EvalError.Type) => {}
+        _ => assert false
+    }
+    let c8 = CompiledExpr.compile_with_self("sum(self.location[0:2])", names.view_of(), true)?
+    assert c8.eval_with_self(vars, sv3)? == 3.0f64
+    let r1 = match try CompiledExpr.compile_with_self("self.foo", names.view_of(), false) {
+        .Err(CompileError.Syntax(_)) => true
+        _ => false
+    }
+    assert r1
+    let r2 = match try CompiledExpr.compile_with_self("self", names.view_of(), true) {
+        .Err(CompileError.RequiresPython(_)) => true
+        _ => false
+    }
+    assert r2
+    let r3 = match try CompiledExpr.compile_with_self("self.foo()", names.view_of(), true) {
+        .Err(CompileError.RequiresPython(_)) => true
+        _ => false
+    }
+    assert r3
+    let r4 = match try CompiledExpr.compile_with_self("self.foo[0:2]", names.view_of(), true) {
+        .Err(CompileError.Syntax(_)) => true
+        _ => false
+    }
+    assert r4
+    let r5 = match try CompiledExpr.compile_with_self("self.location[0]", names.view_of(), true) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    assert r5
+    let r6 = match try CompiledExpr.compile_with_self("self.location", names.view_of(), true) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    assert r6
+}
+
+test "random_rng_is_deterministic_and_threaded" {
+    let c = dvt_compile("noise.random()")?
+    assert c.is_scalar_only()
+    let a: [f64; 1] = [0.0f64]
+    let first = c.eval(a)?
+    let second = c.eval(a)?
+    assert first == second
+    assert first >= 0.0f64 && first < 1.0f64
+    let seed = ba_anim.driver_noise.DEFAULT_RNG_SEED
+    let rng = seed
+    let all: [f64; 1] = [0.0f64]
+    let v1 = c.eval_with_rng(all, [0.0f64], mut rng)?
+    assert rng != seed
+    let v2 = c.eval_with_rng(all, [0.0f64], mut rng)?
+    assert v1 != v2
+    let mut_seed = seed
+    let expected1 = ba_anim.driver_noise.random_next(mut mut_seed)
+    let expected2 = ba_anim.driver_noise.random_next(mut mut_seed)
+    assert v1 == expected1
+    assert v2 == expected2
+    let fx: [f64; 1] = [0.0f64]
+    assert c.eval_f32(fx)? >= 0.0f32
+    assert CompiledExpr.op_count(c) >= 1u64
+    assert dvt_eval0("0 <= noise.random() < 1")? == 1.0f64
+}
+
+test "scalar_only_op_count_const_folding_and_eval_f32" {
+    let c = dvt_compile("1 + 2 * 3")?
+    assert c.is_scalar_only()
+    assert CompiledExpr.op_count(c) == 1u64
+    let empty: [f64; 1] = [0.0f64]
+    assert c.eval(empty)? == 7.0f64
+    let d = dvt_compile("x * 10 + y")?
+    assert d.is_scalar_only()
+    assert CompiledExpr.op_count(d) == 5u64
+    let t = dvt_compile("(1, 2)")?
+    assert !t.is_scalar_only()
+    let l = dvt_compile("[1, 2]")?
+    assert !l.is_scalar_only()
+    let m = dvt_compile("1 in (1, 2)")?
+    assert !m.is_scalar_only()
+    let s = dvt_compile("sum([1, 2])")?
+    assert !s.is_scalar_only()
+    let n = dvt_compile("noise.noise((1, 2, 3))")?
+    assert !n.is_scalar_only()
+    let r = dvt_compile("noise.random()")?
+    assert r.is_scalar_only()
+    let cases: [str; 10] = [
+        "clamp(a * 0.5 + b * 0.25, 0.0, 1.0)",
+        "1.0 - a",
+        "smoothstep(0.1, 0.9, a) * (1.0 - max(0.0, b))",
+        "lerp(-0.5, 0.5, clamp(a))",
+        "a * 2.0 if 0.0 <= a < 0.5 else 1.0 - (a - 0.5) * 0.5",
+        "sin(frame * 0.1 + c) * 0.25 + 0.5",
+        "max(0.0, min(1.0, (a - b) * 1.5))",
+        "sqrt(a * a + b * b) * 0.5",
+        "a ** 2 * (3.0 - 2.0 * a)",
+        "abs(a) + copysign(0.1, b)",
+    ]
+    let names = Vec.with_capacity<str>(4u64)
+    names.push("frame")
+    names.push("a")
+    names.push("b")
+    names.push("c")
+    let vars: [f64; 4] = [0.0f64, 0.42f64, -0.18f64, 1.3f64]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let e = CompiledExpr.compile(cases[i], names.view_of())?
+        assert e.is_scalar_only()
+        let got = e.eval_f32(vars)?
+        assert std.f32.is_finite(got)
+        i += 1u64
+    }
+    let neg = dvt_compile("sqrt(-1)")?
+    match try neg.eval_f32(empty) {
+        .Err(EvalError.Math) => {}
+        _ => assert false
+    }
+    let inf = dvt_compile("sqrt(4)")?
+    assert inf.eval_f32(empty)? == 2.0f32
+    let fvars: [f64; 2] = [0.0f64, 0.0f64]
+    let none: [f64; 0] = []
+    assert inf.eval_f32_frame(0.0f64, fvars, none) == 2.0f32
+    let bad = dvt_compile("sqrt(-1)")?
+    assert bad.eval_f32_frame(0.0f64, fvars, none) == 0.0f32
+}
+
+test "constant_folding_drops_unused_branch_and_preserves_errors" {
+    let c = dvt_compile("1 if True else (1, 2)")?
+    assert c.is_scalar_only()
+    assert c.eval([0.0f64])? == 1.0f64
+    let d = dvt_compile("(1, 2) if False else 5")?
+    assert d.is_scalar_only()
+    assert d.eval([0.0f64])? == 5.0f64
+    let e = dvt_compile("1/0")?
+    let ev_arr: [f64; 1] = [0.0f64]
+    match try e.eval(ev_arr) {
+        .Err(EvalError.Math) => {}
+        _ => assert false
+    }
+    let f = dvt_compile("0 > 1 > 1/0")?
+    assert f.eval([0.0f64])? == 0.0f64
+}
+
+test "noise_tables_match_splitmix64" {
+    assert ba_anim.driver_noise.verify_tables_match_splitmix64()
+}
+
+test "eval_frame_api_matches_frame_inclusive_api" {
+    let c = dvt_compile("frame*0.5 + x")?
+    let full: [f64; 3] = [10.0f64, 2.0f64, 0.0f64]
+    let vars: [f64; 2] = [2.0f64, 0.0f64]
+    assert c.eval(full)? == 7.0f64
+    assert c.eval_frame(10.0f64, vars)? == 7.0f64
+    let none: [f64; 0] = []
+    assert c.eval_f32_frame(10.0f64, vars, none) == 7.0f32
+    let names = dvt_names_xy()
+    let cs = CompiledExpr.compile_with_self("self.a + frame", names.view_of(), true)?
+    assert cs.eval_frame_with_self(2.0f64, [0.0f64, 0.0f64], [5.0f64])? == 7.0f64
+    let mut_rng = ba_anim.driver_noise.DEFAULT_RNG_SEED
+    let cr = dvt_compile("noise.random()")?
+    let nvars: [f64; 2] = [0.0f64, 0.0f64]
+    let none: [f64; 0] = []
+    let v = cr.eval_frame_with_rng(0.0f64, nvars, none, mut mut_rng)?
+    assert v >= 0.0f64 && v < 1.0f64
+}
+test "random_rng_threads_both_eval_paths" {
+    let seed = ba_anim.driver_noise.DEFAULT_RNG_SEED
+    let mut_a = seed
+    let a1 = ba_anim.driver_noise.random_next(mut mut_a)
+    let a2 = ba_anim.driver_noise.random_next(mut mut_a)
+    let cscalar = dvt_compile("noise.random() + noise.random()")?
+    assert cscalar.is_scalar_only()
+    let rng_s = seed
+    let all: [f64; 1] = [0.0f64]
+    let sum_s = cscalar.eval_with_rng(all, [], mut rng_s)?
+    assert dvt_near(sum_s, a1 + a2, 0.0f64)
+    let cvalue = dvt_compile("[noise.random(), noise.random()][0] + [noise.random(), noise.random()][1]")?
+    assert !cvalue.is_scalar_only()
+    let rng_v = seed
+    let mut_c = seed
+    let c1 = ba_anim.driver_noise.random_next(mut mut_c)
+    let _c2 = ba_anim.driver_noise.random_next(mut mut_c)
+    let _c3 = ba_anim.driver_noise.random_next(mut mut_c)
+    let c4 = ba_anim.driver_noise.random_next(mut mut_c)
+    let value = cvalue.eval_with_rng(all, [], mut rng_v)?
+    assert dvt_near(value, c1 + c4, 0.0f64)
+}
+
+test "extra_eval_helpers_and_frame_rng" {
+    let c = dvt_compile("frame + x")?
+    let vars: [f64; 3] = [1.5f64, 2.5f64, 0.0f64]
+    let fvars: [f64; 2] = [2.5f64, 0.0f64]
+    assert c.eval_f32(vars)? == 4.0f32
+    assert c.eval_f32_with_self(vars, []) == 4.0f32
+    assert c.eval_f32_full(1.5f64, fvars, []) == 4.0f32
+    let cs = CompiledExpr.compile_with_self("self.k + frame", ["frame", "x"], true)?
+    let sv: [f64; 1] = [3.0f64]
+    assert cs.eval_f32_with_self(vars, sv) == 4.5f32
+    let mut_rng = ba_anim.driver_noise.DEFAULT_RNG_SEED
+    let cr = dvt_compile("noise.random()")?
+    let f0 = cr.eval_frame_with_rng(0.0f64, fvars, [], mut mut_rng)?
+    let f1 = cr.eval_frame_with_rng(0.0f64, fvars, [], mut mut_rng)?
+    assert f0 != f1
+    let mut_r2 = ba_anim.driver_noise.DEFAULT_RNG_SEED
+    let f2 = cr.eval_f32_frame_rng(0.0f64, fvars, [], mut mut_r2)
+    assert f2 >= 0.0f32 && f2 < 1.0f32
+}
+test "slice_huge_or_min_steps_terminate_without_overflow" {
+    assert dvt_eval0("[2,3][1::1e100][0]")? == 3.0f64
+    assert dvt_eval0("[2,3][1::-1e100][0]")? == 3.0f64
+    assert dvt_eval0("[10,20,30,40][::1e100][0]")? == 10.0f64
+    assert dvt_eval0("[10,20,30,40][::-1e100][0]")? == 40.0f64
+    assert dvt_eval0("[10,20,30,40][2:-5:-1e100][0]")? == 30.0f64
+}
+
+test "wide_builtin_arity_and_minmax_zero_count_guard" {
+    let names = dvt_names_xy()
+    let min_args = std.text.repeat("1,", 65535u64)
+    let min_expr = "min("
+    min_expr.push(min_args)
+    min_expr.push("2)")
+    let cmin = CompiledExpr.compile_with_options(min_expr, names.view_of(), false, false)?
+    let all: [f64; 1] = [0.0f64]
+    assert cmin.eval(all)? == 1.0f64
+    let max_expr = "max("
+    max_expr.push(std.text.repeat("1,", 65535u64))
+    max_expr.push("2)")
+    let cmax = CompiledExpr.compile_with_options(max_expr, names.view_of(), false, false)?
+    assert cmax.eval(all)? == 2.0f64
+    let hypot_expr = "hypot(3,"
+    hypot_expr.push(std.text.repeat("0,", 65534u64))
+    hypot_expr.push("4)")
+    let chypot = CompiledExpr.compile_with_options(hypot_expr, names.view_of(), false, false)?
+    assert chypot.eval(all)? == 5.0f64
+    assert dvt_eval0("len(())")? == 0.0f64
+    let empty_min = match try CompiledExpr.compile("min()", names.view_of()) {
+        .Err(CompileError.Syntax(_)) => true
+        _ => false
+    }
+    assert empty_min
+    let empty_max = match try CompiledExpr.compile("max()", names.view_of()) {
+        .Err(CompileError.Syntax(_)) => true
+        _ => false
+    }
+    assert empty_max
+}
+
+test "deep_constant_and_nonconstant_ast_fold_and_emit_iteratively" {
+    let names = dvt_names_xy()
+    let const_expr = std.text.repeat("1+", 20000u64)
+    const_expr.push("2")
+    let cconst = CompiledExpr.compile_with_options(const_expr, names.view_of(), false, false)?
+    let all: [f64; 1] = [0.0f64]
+    assert cconst.eval(all)? == 20002.0f64
+    let var_expr = std.text.repeat("x+", 20000u64)
+    var_expr.push("1")
+    let cvar = CompiledExpr.compile_with_options(var_expr, names.view_of(), false, false)?
+    let vx: [f64; 2] = [0.0f64, 2.0f64]
+    assert cvar.eval(vx)? == 40001.0f64
+    let and_expr = std.text.repeat("x and ", 20000u64)
+    and_expr.push("1")
+    let cand = CompiledExpr.compile_with_options(and_expr, names.view_of(), false, false)?
+    let zero: [f64; 2] = [0.0f64, 0.0f64]
+    assert cand.eval(zero)? == 0.0f64
+    assert cand.eval(vx)? == 1.0f64
+}
+
+test "quoted_self_keys_preserve_utf8" {
+    let names = dvt_names_xy()
+    let c = CompiledExpr.compile_with_self("self['é']", names.view_of(), true)?
+    let paths = c.self_paths()
+    assert paths.len() == 1u64
+    assert paths[0] == "[\"é\"]"
+    let vars: [f64; 1] = [0.0f64]
+    assert c.eval_with_self(vars, [42.0f64])? == 42.0f64
+    let c2 = CompiledExpr.compile_with_self("self['日本語']", names.view_of(), true)?
+    assert c2.self_paths().len() == 1u64
+    assert c2.self_paths()[0] == "[\"日本語\"]"
+    assert c2.eval_with_self(vars, [7.0f64])? == 7.0f64
+}
+
+test "eval_context_persists_and_advances_rng_across_calls" {
+    let c = dvt_compile("noise.random()")?
+    let ctx = EvalContext.new()
+    let all: [f64; 1] = [0.0f64]
+    let first = c.eval_ctx(all, [], mut ctx)?
+    let second = c.eval_ctx(all, [], mut ctx)?
+    let seed_state = ba_anim.driver_noise.DEFAULT_RNG_SEED
+    let expected1 = ba_anim.driver_noise.random_next(mut seed_state)
+    let expected2 = ba_anim.driver_noise.random_next(mut seed_state)
+    assert first == expected1
+    assert second == expected2
+    assert first != second
+    assert ctx.rng == seed_state
+    let p1 = c.eval(all)?
+    let p2 = c.eval(all)?
+    assert p1 == p2
+    let summed = dvt_compile("noise.random() + noise.random()")?
+    let sctx = EvalContext.with_seed(12345u64)
+    let sum1 = summed.eval_ctx(all, [], mut sctx)?
+    let ref_state = 12345u64
+    let r1 = ba_anim.driver_noise.random_next(mut ref_state)
+    let r2 = ba_anim.driver_noise.random_next(mut ref_state)
+    assert sum1 == r1 + r2
+    assert sctx.rng == ref_state
+    let fctx = EvalContext.new()
+    let f1 = c.eval_frame_ctx(0.0f64, [], [], mut fctx)?
+    let f2 = c.eval_frame_ctx(1.0f64, [], [], mut fctx)?
+    assert f1 != f2
+}
+
+test "floor_division_rounding_correction" {
+    assert dvt_eval0("2.1 // 0.7")? == 3.0f64
+    assert dvt_eval0("7 // 2")? == 3.0f64
+    assert dvt_eval0("-7 // 2")? == -4.0f64
+}
+
+test "remainder_is_ieee_nearest_even" {
+    assert dvt_eval0("math.remainder(1e20, 3)")? == 1.0f64
+    assert dvt_eval0("remainder(5.5, 2.0)")? == -0.5f64
+    assert dvt_eval0("remainder(3.0, 2.0)")? == -1.0f64
+    assert dvt_eval0("remainder(1.0, 2.0)")? == 1.0f64
+    assert dvt_eval0("remainder(5.0, 2.0)")? == 1.0f64
+    assert dvt_eval0("remainder(-3.0, 2.0)")? == 1.0f64
+    assert dvt_eval0("remainder(3.0, -2.0)")? == -1.0f64
+    assert dvt_eval0("remainder(1.5, 2.0)")? == -0.5f64
+    assert dvt_eval0("copysign(1.0, remainder(-4.0, 2.0))")? == -1.0f64
+    assert dvt_eval0("[math.remainder(1e20, 3)][0]")? == 1.0f64
+}
+
+test "asinh_matches_stable_small_argument_formula" {
+    assert dvt_near(dvt_eval0("asinh(1e-20) * 1e20")?, 1.0f64, 1e-12f64)
+    assert dvt_near(dvt_eval0("math.asinh(-1e-20) * 1e20")?, -1.0f64, 1e-12f64)
+    assert dvt_near(dvt_eval0("[asinh(1e-20)][0] * 1e20")?, 1.0f64, 1e-12f64)
+    assert dvt_eval0("asinh(0.0)")? == 0.0f64
+    assert dvt_eval0("asinh(inf)")? == std.f64.INFINITY
+}
+
+test "oversized_shift_counts_use_checked_64_bit_policy" {
+    assert dvt_eval0("1 << 4294967296")? == 0.0f64
+    assert dvt_eval0("1 >> 4294967296")? == 0.0f64
+    assert dvt_eval0("(-1) >> 4294967296")? == -1.0f64
+    assert dvt_eval0("1 << 64")? == 0.0f64
+}
+
+test "noise_octave_early_exit_and_budget" {
+    let p = [0.3f32, 1.7f32, -2.1f32]
+    let basis = ba_anim.driver_noise.NoiseBasis.PerlinOriginal
+    let ta = ba_anim.driver_noise.turbulence(p, 150i32, false, basis, 0.5f32, 0.5f32)
+    let tb = ba_anim.driver_noise.turbulence(p, 2000000000i32, false, basis, 0.5f32, 0.5f32)
+    assert std.f64.to_bits(ta) == std.f64.to_bits(tb)
+    let zero_pos = [0.0f32, 0.0f32, 0.0f32]
+    let fa = ba_anim.driver_noise.fractal(zero_pos, 1.0f32, 2.0f32, 150.0f32, basis)
+    let fb = ba_anim.driver_noise.fractal(zero_pos, 1.0f32, 2.0f32, 2000000000.0f32, basis)
+    assert std.f64.to_bits(fa) == std.f64.to_bits(fb)
+    let names = dvt_names_xy()
+    let all: [f64; 1] = [0.0f64]
+    let ct = CompiledExpr.compile("noise.turbulence((0,0,0), 2147483647, False)", names.view_of())?
+    let v = ct.eval(all)?
+    assert std.f64.is_finite(v)
+    let dctx = EvalContext.new()
+    assert ct.eval_ctx(all, [], mut dctx)? == v
+    let c10 = CompiledExpr.compile("noise.turbulence((0,0,0), 10, False)", names.view_of())?
+    let low_ctx = EvalContext.with_noise_budget(9u64)
+    let low = match try c10.eval_ctx(all, [], mut low_ctx) {
+        .Err(EvalError.Limit) => true
+        _ => false
+    }
+    assert low
+    let ok_ctx = EvalContext.with_noise_budget(10u64)
+    let okv = c10.eval_ctx(all, [], mut ok_ctx)?
+    assert std.f64.is_finite(okv)
+    let cf = CompiledExpr.compile("noise.fractal((0,0,0), 1, 1, 2147483647)", names.view_of())?
+    let fctx = EvalContext.with_noise_budget(16u64)
+    let flowed = match try cf.eval_ctx(all, [], mut fctx) {
+        .Err(EvalError.Limit) => true
+        _ => false
+    }
+    assert flowed
+    let ctwo = CompiledExpr.compile("noise.turbulence((0,0,0), 3, False) + noise.turbulence((0,0,0), 3, False)", names.view_of())?
+    let share_ctx = EvalContext.with_noise_budget(5u64)
+    let shared = match try ctwo.eval_ctx(all, [], mut share_ctx) {
+        .Err(EvalError.Limit) => true
+        _ => false
+    }
+    assert shared
+    let ok_share = EvalContext.with_noise_budget(6u64)
+    let pairv = ctwo.eval_ctx(all, [], mut ok_share)?
+    assert std.f64.is_finite(pairv)
+}
+
+test "factored_generator_bounds_to_available_pairs" {
+    let empty: [f32; 0] = []
+    let m = ba_anim.driver.DriverModifiers.from_generator(1i64, 2147483647u64, empty, false)
+    let v = m.evaluate_driver_curve(0.5f32, .None)?
+    assert v == 1.0f32
+    let coeffs: [f32; 3] = [2.0f32, 3.0f32, 4.0f32]
+    let m2 = ba_anim.driver.DriverModifiers.from_generator(1i64, 7u64, coeffs, false)
+    let v2 = m2.evaluate_driver_curve(1.0f32, .None)?
+    assert v2 == 5.0f32
+}

@@ -3,8 +3,7 @@ namespace ba_daemon
 // Lightweight RSS diagnostics heartbeat and shutdown perf-ring flush
 // matching `crates/ba-daemon/src/lib.rs` (lines 748-776 and 982-1010).
 //
-// Zero JSON in Blood: `diag_write` sends the packed LE `RT_WRITE_DIAG` payload
-// to `ba_bridge.Bridge.eng_runtime`.
+// Zero JSON in Blood: `diag_write` writes diagnostics through `ba_supervisor`.
 
 /// Encode the exact `RT_WRITE_DIAG` payload:
 /// `BSL1 [runtime_root, session_id] + pid: u32 LE + last_rss: u64 LE + peak_rss: u64 LE + clean_exit: u8`.
@@ -35,14 +34,14 @@ pub fn diag_write(
     last_rss: u64,
     peak_rss: u64,
     clean_exit: bool,
-) needs { ba_supervisor.SupOs, std.sys.Fs } {
+) needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let _ = ba_supervisor.write_diag(runtime_root, session_id, pid, last_rss, peak_rss, clean_exit)
 }
 
 /// Background RSS heartbeat thread (`THREAD_DIAG`).
 /// Polls `ctx.diag_stop` every 100 ms; every 10th tick (1 s), samples RSS,
 /// updates `ctx.peak_rss`, and writes a non-clean-exit diagnostics record.
-pub fn diag_heartbeat_thread() needs { Os, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn diag_heartbeat_thread() needs { Os, ba_supervisor.SupOs, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let ctx = ctx_load()
     let meta = ctx_get_meta(ctx)
     let pid = os_getpid()
@@ -68,7 +67,6 @@ pub fn diag_heartbeat_thread() needs { Os, ba_supervisor.SupOs, std.sys.Fs, std.
 }
 
 /// Flush the daemon perf ring with trigger `0` (Shutdown).
-pub fn diag_perf_flush_shutdown() needs { ba_bridge.Bridge } {
-    let payload = ba_bridge.u32_le_bytes(0u32)
-    let _ = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_PERF_RING_FLUSH, payload)
+pub fn diag_perf_flush_shutdown() needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let _ = ba_host.perf_ring_flush(0u32)
 }

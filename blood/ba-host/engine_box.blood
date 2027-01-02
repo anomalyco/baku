@@ -1,0 +1,3325 @@
+// SPDX-License-Identifier: MIT
+// Pure-Blood port of crates/ba-host-bridge/src/{engine_ops,actor_support,support}.rs
+// eb_Box ownership, config/cache startup, command/job execution, BKU1/BKU2
+// engine RPC, observers, Blood plugin execution, tick and checkpoint parking.
+namespace ba_host
+
+// ---------------------------------------------------------------------------
+// Errors, reader and binary helpers
+// ---------------------------------------------------------------------------
+
+priv struct eb_Rdr {
+    pub data: [u8]
+    pub pos: u64
+}
+
+priv fn eb_reader(data: [u8]) -> eb_Rdr {
+    eb_Rdr { data: data, pos: 0u64 }
+}
+
+priv fn eb_Rdr.remaining(r: eb_Rdr) -> u64 {
+    if r.pos >= r.data.len() {
+        return 0u64
+    }
+    r.data.len() - r.pos
+}
+
+priv fn eb_Rdr.take(mut r: eb_Rdr, n: u64) -> Result<Vec<u8>, str> {
+    let end = r.pos + n
+    if end > r.data.len() {
+        return .Err("truncated binary payload: need ${n} bytes at offset ${r.pos}, have ${r.data.len()}")
+    }
+    let out = r.data[r.pos..end].to_vec()
+    r.pos = end
+    .Ok(out)
+}
+
+priv fn eb_Rdr.u8(mut r: eb_Rdr) -> Result<u8, str> {
+    let b = r.take(1u64)?
+    .Ok(b[0])
+}
+
+priv fn eb_Rdr.u16(mut r: eb_Rdr) -> Result<u16, str> {
+    let b = r.take(2u64)?
+    .Ok(std.bytes.load_u16_le(b.view_of(), 0u64))
+}
+
+priv fn eb_Rdr.u32(mut r: eb_Rdr) -> Result<u32, str> {
+    let b = r.take(4u64)?
+    .Ok(std.bytes.load_u32_le(b.view_of(), 0u64))
+}
+
+priv fn eb_Rdr.i32(mut r: eb_Rdr) -> Result<i32, str> {
+    let b = r.take(4u64)?
+    .Ok(std.bytes.load_i32_le(b.view_of(), 0u64))
+}
+
+priv fn eb_Rdr.u64(mut r: eb_Rdr) -> Result<u64, str> {
+    let b = r.take(8u64)?
+    .Ok(std.bytes.load_u64_le(b.view_of(), 0u64))
+}
+
+priv fn eb_Rdr.f32(mut r: eb_Rdr) -> Result<f32, str> {
+    let u = r.u32()?
+    .Ok(std.f32.from_bits(u))
+}
+
+priv fn eb_Rdr.f64(mut r: eb_Rdr) -> Result<f64, str> {
+    let u = r.u64()?
+    .Ok(std.f64.from_bits(u))
+}
+
+priv fn eb_Rdr.lp(mut r: eb_Rdr) -> Result<Vec<u8>, str> {
+    let n = r.u32()?.to_u64()
+    r.take(n)
+}
+
+priv fn eb_Rdr.lp_str(mut r: eb_Rdr) -> Result<str, str> {
+    let bytes = r.lp()?
+    let parsed: Result<str, std.Malformed> = try std.text.from_utf8(bytes)
+    match parsed {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err("invalid UTF-8"),
+    }
+}
+
+priv fn eb_Rdr.bsl(mut r: eb_Rdr) -> Result<Vec<str>, str> {
+    let count = r.u32()?.to_u64()
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < count {
+        out.push(r.lp_str()?)
+        i = i + 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn eb_push_lp(mut out: Vec<u8>, bytes: [u8]) {
+    out.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(bytes)
+}
+
+priv fn eb_push_str(mut out: Vec<u8>, s: str) {
+    eb_push_lp(mut out, std.bytes.of_str(s))
+}
+
+priv fn eb_json_bytes(v: std.json.Value) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode(v))
+}
+
+priv fn eb_json_sorted_bytes(v: std.json.Value) -> Vec<u8> {
+    std.bytes.of_str(ba_commands.jv.encode_sorted(v))
+}
+
+priv fn eb_config_bytes(cfg: ba_protocol.BaConfig) -> Vec<u8> {
+    eb_json_sorted_bytes(ba_protocol.BaConfig.to_json_value(cfg))
+}
+
+priv fn eb_params_parse(raw: [u8], what: str) -> Result<std.json.Value, str> {
+    if raw.len() == 0u64 {
+        return .Ok(ba_commands.jv.obj())
+    }
+    match ba_commands.jv.parse_bytes(raw) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err("invalid ${what}: ${e}"),
+    }
+}
+
+priv fn eb_parse_bool(raw: str) -> bool {
+    let t = raw.trim()
+    if !std.text.is_ascii(t) {
+        return false
+    }
+    let low = std.text.ascii_lower_str(t)
+    low == "1" || low == "true" || low == "yes" || low == "on"
+}
+
+priv fn eb_round3(value: f64) -> f64 {
+    std.f64.round(value * 1000.0f64) / 1000.0f64
+}
+
+priv fn eb_parse_error_blob(raw: [u8]) -> std.json.Value {
+    if raw.len() == 0u64 {
+        return .Null
+    }
+    match ba_commands.jv.parse_bytes(raw) {
+        .Ok(v) => return v
+        .Err(_) => {}
+    }
+    match ba_core.engine_abi.decode_bsl(raw) {
+        .Ok(items) => {
+            if items.len() > 0u64 {
+                let code = ba_protocol.ErrorCode.parse(items[0]) ?? ba_protocol.ErrorCode.InternalError
+                let msg = if items.len() > 1u64 { items[1].clone() } else { "" }
+                let err0 = ba_protocol.CommandError.new(code, msg)
+                let err1 = if items.len() > 2u64 && items[2].len() > 0u64 {
+                    err0.with_hint(items[2].clone())
+                } else {
+                    err0
+                }
+                return ba_protocol.ErrorBody.to_json_value(ba_protocol.CommandError.to_body(err1))
+            }
+        },
+        .Err(_) => {}
+    }
+    let msg = std.text.from_utf8_lossy(raw)
+    let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, msg)
+    ba_protocol.ErrorBody.to_json_value(ba_protocol.CommandError.to_body(move err))
+}
+
+// ---------------------------------------------------------------------------
+// Server options, shader cache, eb_Box types
+// ---------------------------------------------------------------------------
+
+priv struct eb_Opts {
+    pub socket_path: str
+    pub session_id: str
+    pub token: Option<str>
+    pub gpu: bool
+    pub idle_shutdown: Option<u64>
+    pub config_path: Option<str>
+    pub max_jobs_retained: u64
+    pub runtime_root: str
+    pub log_level: Option<str>
+    pub in_process_gpu: bool
+    pub gpu_flag_present: bool
+    pub gpu_flag_enabled: bool
+    pub gpu_flag_reason: str
+}
+
+priv struct eb_Cache {
+    pub root: str
+}
+
+priv struct eb_Cursor {
+    pub id: u64
+    pub cursor: ba_commands.handlers.watch.Cursor
+    pub seen: Option<u64>
+}
+
+priv struct eb_Box {
+    pub engine: ba_commands.dom.NativeEngine
+    pub state: ba_commands.state.SessionState
+    pub handlers: ba_commands.HandlerRegistry
+    pub specs: ba_commands.spec_abi.SpecRegistry
+    pub config: ba_protocol.BaConfig
+    pub config_generation: u64
+    pub cached_entities: Option<(u64, u64)>
+    pub registered_names: Vec<str>
+    pub playback: ba_commands.handlers.watch.Playback
+    pub observe_cursors: Vec<eb_Cursor>
+    pub bku2_cache: ActorBku2Cache
+    pub bku2_blobs: BlobCas
+    pub opts: eb_Opts
+    pub permit: Option<u64>
+    pub pending_restore: Option<(str, std.json.Value)>
+    pub shader_cache: Option<(eb_Cache, u64)>
+    pub log_quiet: bool
+}
+
+priv struct eb_Boxes {
+    pub boxes: Map<u64, eb_Box>
+    pub next_id: u64
+}
+
+priv fn eb_claim_boxes() -> Result<(u64, eb_Boxes), str> needs { HostOs } {
+    let cur0 = HostOs.slot_get_atomic(SLOT_ENGINE_BOXES)
+    if cur0 == 0u64 {
+        let cur = HostOs.slot_lock_get(SLOT_ENGINE_BOXES)
+        if cur == 0u64 {
+            let reg = eb_Boxes { boxes: Map.new<u64, eb_Box>(), next_id: 1u64 }
+            match move std.hot.try_box_new_shared<eb_Boxes>(move reg) {
+                .Ok(id) => {
+                    let _ = HostOs.slot_set_unlock(SLOT_ENGINE_BOXES, id)
+                },
+                .Err(_) => {
+                    let _ = HostOs.slot_set_unlock(SLOT_ENGINE_BOXES, 0u64)
+                    return .Err("failed to allocate engine box table")
+                },
+            }
+        } else {
+            let _ = HostOs.slot_set_unlock(SLOT_ENGINE_BOXES, cur)
+        }
+    }
+    let raw = HostOs.slot_get_atomic(SLOT_ENGINE_BOXES)
+    if raw == 0u64 {
+        return .Err("engine box table unavailable")
+    }
+    loop {
+        match std.hot.try_box_claim<eb_Boxes>(raw) {
+            .Claimed { value: boxes } => return .Ok((raw, boxes)),
+            .Busy => {}
+            .Invalid => return .Err("engine box table unavailable"),
+        }
+    }
+}
+
+priv fn eb_boxes_put(raw: u64, move boxes: eb_Boxes) needs { HostOs } {
+    std.hot.box_put<eb_Boxes>(raw, move boxes)
+}
+
+priv fn eb_with_box<R>(id: u64, f: (mut eb_Box) -> Result<R, str> from { f }) -> Result<R, str> needs { HostOs } {
+    if id == 0u64 {
+        return .Err("null EngineBox handle")
+    }
+    let got = eb_claim_boxes()?
+    let raw = got.0
+    let boxes = got.1
+    let opt = boxes.boxes.remove(id)
+    let out: Result<R, str> = match opt {
+        .Some(box) => {
+            let mut_box = box
+            let res = f(mut mut_box)
+            let _ = boxes.boxes.put(id, move mut_box)
+            res
+        },
+        .None => .Err("null EngineBox handle"),
+    }
+    eb_boxes_put(raw, move boxes)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Context and status helpers
+// ---------------------------------------------------------------------------
+
+priv fn eb_take_ctx(mut eb: eb_Box) -> ba_commands.state.CommandContext {
+    let engine = std.mem.replace(mut eb.engine, move ba_commands.dom.NativeEngine.empty())
+    let state = std.mem.replace(mut eb.state, move ba_commands.state.SessionState.new_in_path("", "", 0u64))
+    let config = std.mem.replace(mut eb.config, move ba_protocol.BaConfig.default())
+    ba_commands.state.CommandContext {
+        engine: move engine,
+        state: move state,
+        config: move config,
+        registry: eb.specs.clone(),
+        registered_commands: eb.registered_names.clone(),
+    }
+}
+
+priv fn eb_store_ctx(mut eb: eb_Box, mut ctx: ba_commands.state.CommandContext) {
+    let e = std.mem.replace(mut ctx.engine, move ba_commands.dom.NativeEngine.empty())
+    let s = std.mem.replace(mut ctx.state, move ba_commands.state.SessionState.new_in_path("", "", 0u64))
+    let c = std.mem.replace(mut ctx.config, move ba_protocol.BaConfig.default())
+    let _ = std.mem.replace(mut eb.engine, move e)
+    let _ = std.mem.replace(mut eb.state, move s)
+    let _ = std.mem.replace(mut eb.config, move c)
+}
+
+priv fn eb_base_flags(eb: eb_Box) -> u32 {
+    let flags: u32 = 0u32
+    if eb.state.dirty {
+        flags = flags | FLAG_DIRTY
+    }
+    if eb.state.shutdown_requested {
+        flags = flags | FLAG_SHUTDOWN_REQ
+    }
+    if eb.state.snapshots.len() > 0u64 {
+        flags = flags | FLAG_HAS_SNAPSHOTS
+    }
+    flags
+}
+
+priv fn eb_idle_tuple(eb: eb_Box) -> (u8, u64) {
+    let secs: u64 = match eb.opts.idle_shutdown {
+        .Some(d) => d
+        .None => eb.config.idle_shutdown_secs,
+    }
+    let has_idle: u8 = if secs > 0u64 { 1u8 } else { 0u8 }
+    (has_idle, secs)
+}
+
+priv fn eb_capture_status_blob(mut eb: eb_Box) -> Result<Vec<u8>, str> needs { ba_commands.svc.host.CmdEnv } {
+    let ctx = eb_take_ctx(mut eb)
+    let snapshot = ba_commands.handlers.session.capture_status_snapshot(ctx.clone())
+    eb_store_ctx(mut eb, mut ctx)
+    .Ok(eb_json_sorted_bytes(snapshot))
+}
+
+priv fn eb_log(quiet: bool, label: str) needs { std.sys.Stdio } {
+    if !quiet {
+        std.sys.Stdio.eprintln("[ba-daemon] ${label}")
+    }
+}
+
+priv fn eb_log_force(label: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[ba-daemon] ${label}")
+}
+
+priv fn eb_refresh_config(mut eb: eb_Box) -> bool needs { ba_commands.svc.host.CmdEnv } {
+    let state_view = eb.state.clone()
+    let next = match ba_commands.handlers.config.load_config(state_view) {
+        .Ok(v) => v
+        .Err(_) => return false,
+    }
+    if ba_protocol.BaConfig.equals(eb.config.clone(), next.clone()) {
+        return false
+    }
+    let prev = eb.config.clone()
+    eb.config = next.clone()
+    eb.config_generation = std.u64.wrapping_add(eb.config_generation, 1u64)
+    if next.cycles_device != prev.cycles_device && eb.engine.gpu_on {
+        let ctx = eb_take_ctx(mut eb)
+        let res = ba_commands.render.core.activate_cycles_device(mut ctx.engine, ctx.config.clone(), .Some(next.cycles_device.clone()))
+        eb_store_ctx(mut eb, mut ctx)
+        match res {
+            .Err(e) => eb_log(eb.log_quiet, "config: Cycles device '${next.cycles_device}' rejected (${e.message}); keeping '${prev.cycles_device}'"),
+            .Ok(_) => {}
+        }
+    }
+    eb.log_quiet = next.log_level == "error"
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Startup: options, shader cache, config, restore and engine creation
+// ---------------------------------------------------------------------------
+
+priv fn eb_parse_opts(opts_bsl: [u8]) -> Result<eb_Opts, str> needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs } {
+    let default_root = ba_commands.engine_os.resolve_runtime_root(.None)
+    let opts = eb_Opts {
+        socket_path: "",
+        session_id: "default",
+        token: .None,
+        gpu: false,
+        idle_shutdown: .None,
+        config_path: .None,
+        max_jobs_retained: 256u64,
+        runtime_root: default_root,
+        log_level: .None,
+        in_process_gpu: false,
+        gpu_flag_present: false,
+        gpu_flag_enabled: false,
+        gpu_flag_reason: "",
+    }
+    let mut_opts = opts
+    let socket_opt: Option<str> = .None
+    let gpu_set: Option<bool> = .None
+    let gpu_val: Option<bool> = .None
+    let gpu_reason: Option<str> = .None
+    let in_process_gpu = false
+    let has_idle_flag: Option<bool> = .None
+    let idle_secs_val: Option<u64> = .None
+    if opts_bsl.len() > 0u64 {
+        let items = match ba_core.engine_abi.decode_bsl(opts_bsl) {
+            .Ok(v) => v
+            .Err(e) => return .Err(ba_core.Error.format(e)),
+        }
+        if items.len() % 2u64 != 0u64 {
+            return .Err("BSL1 key/value map must have an even item count, got ${items.len()}")
+        }
+        let i: u64 = 0u64
+        while i + 1u64 < items.len() {
+            let k = items[i].clone()
+            let v = items[i + 1u64].clone()
+            i = i + 2u64
+            if k == "session" || k == "session_id" {
+                if v.len() > 0u64 { mut_opts.session_id = v.clone() }
+            } else if k == "socket" || k == "socket_path" {
+                if v.len() > 0u64 { socket_opt = .Some(v.clone()) }
+            } else if k == "runtime_root" {
+                if v.len() > 0u64 { mut_opts.runtime_root = v.clone() }
+            } else if k == "token" {
+                mut_opts.token = .Some(v.clone())
+            } else if k == "has_token" {
+                if eb_parse_bool(v) && mut_opts.token is .None {
+                    mut_opts.token = .Some("")
+                }
+            } else if k == "gpu_set" {
+                gpu_set = .Some(eb_parse_bool(v))
+            } else if k == "gpu" {
+                if v.trim().len() > 0u64 { gpu_val = .Some(eb_parse_bool(v)) }
+            } else if k == "gpu_reason" {
+                if v.trim().len() > 0u64 { gpu_reason = .Some(v.clone()) }
+            } else if k == "in_process_gpu" {
+                in_process_gpu = eb_parse_bool(v)
+            } else if k == "has_idle_shutdown" {
+                has_idle_flag = .Some(eb_parse_bool(v))
+            } else if k == "idle_shutdown_secs" {
+                if v.trim().len() > 0u64 {
+                    match ba_commands.jv.parse_u64_opt(v.trim()) {
+                        .Some(secs) => idle_secs_val = .Some(secs)
+                        .None => return .Err("invalid idle_shutdown_secs '${v}'"),
+                    }
+                }
+            } else if k == "config" || k == "config_path" {
+                if v.trim().len() > 0u64 { mut_opts.config_path = .Some(v.clone()) }
+            } else if k == "max_jobs" {
+                if v.trim().len() > 0u64 {
+                    match ba_commands.jv.parse_u64_opt(v.trim()) {
+                        .Some(n) => {
+                            if n > 8u64 { mut_opts.max_jobs_retained = n } else { mut_opts.max_jobs_retained = 8u64 }
+                        }
+                        .None => return .Err("invalid max_jobs '${v}'"),
+                    }
+                }
+            } else if k == "log_level" {
+                if v.trim().len() > 0u64 { mut_opts.log_level = .Some(v.clone()) }
+            }
+        }
+    }
+    let has_idle_false = match has_idle_flag {
+        .Some(b) => !b
+        .None => false,
+    }
+    if !has_idle_false && idle_secs_val is .Some(_) {
+        let secs = idle_secs_val ?? 0u64
+        mut_opts.idle_shutdown = .Some(secs)
+    }
+    let gpu_flag_present = false
+    let gpu_flag_enabled = false
+    let gpu_flag_reason = ""
+    if gpu_set != .Some(false) && gpu_val is .Some(_) {
+        gpu_flag_present = true
+        gpu_flag_enabled = gpu_val ?? false
+        gpu_flag_reason = match gpu_reason {
+            .Some(r) => r.clone()
+            .None => if gpu_flag_enabled { "--gpu" } else { "--no-gpu" },
+        }
+    }
+    if in_process_gpu {
+        if gpu_flag_present && !gpu_flag_enabled && gpu_flag_reason == "--no-gpu" {
+            return .Err("--in-process-gpu conflicts with --no-gpu")
+        }
+        gpu_flag_present = true
+        gpu_flag_enabled = true
+        gpu_flag_reason = "--in-process-gpu"
+    }
+    let sock: str = match socket_opt {
+        .Some(s) => s
+        .None => ba_commands.engine_os.socket_path_for(mut_opts.runtime_root, mut_opts.session_id),
+    }
+    mut_opts.socket_path = sock
+    match ba_commands.engine_os.check_socket_path(mut_opts.socket_path, mut_opts.runtime_root) {
+        .Ok(_) => {}
+        .Err(e) => return .Err("${e.message}. ${e.hint_text}"),
+    }
+    mut_opts.in_process_gpu = in_process_gpu
+    mut_opts.gpu_flag_present = gpu_flag_present
+    mut_opts.gpu_flag_enabled = gpu_flag_enabled
+    mut_opts.gpu_flag_reason = gpu_flag_reason
+    .Ok(move mut_opts)
+}
+
+priv fn eb_set_env(key: str, val: str) needs { HostOs } {
+    let _ = HostOs.setenv(key, val)
+}
+
+priv fn eb_configure_cache(
+    mut state: ba_commands.state.SessionState,
+    cfg: ba_protocol.BaConfig,
+    runtime_root: str,
+    scratch_path: str,
+) -> (str, Option<(eb_Cache, u64)>) needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    let cache = ba_supervisor.ShaderCache.resolve(cfg, runtime_root)
+    let cache_size = cfg.shader_cache_size
+    let failure: Option<str> = .None
+    if cache_size > 0u64 {
+        match cache.ensure() {
+            .Ok(_) => {
+                match cache.trim(cache_size) {
+                    .Ok(_) => {}
+                    .Err(e) => failure = .Some(e),
+                }
+            },
+            .Err(e) => failure = .Some(e),
+        }
+    }
+    let persistent = cache_size > 0u64 && failure is .None
+    let size = cache_size
+    let root = cache.root.clone()
+    let mut_reason = failure.clone()
+    let mut_size = size
+    let mut_root = root.clone()
+    if mut_size == 0u64 || mut_reason is .Some(_) {
+        let local_root = ba_commands.path.join(scratch_path, "shader-cache")
+        match ba_supervisor.shader_cache_trim(local_root.clone(), std.u64.MAX) {
+            .Ok(_) => {
+                mut_root = local_root.clone()
+            },
+            .Err(error) => {
+                let disabled = "session shader cache unavailable: ${error}; disk caching disabled"
+                mut_reason = match mut_reason {
+                    .Some(first) => .Some("${first}; ${disabled}")
+                    .None => .Some(disabled),
+                }
+                mut_size = 0u64
+                mut_root = scratch_path.clone()
+            },
+        }
+    }
+    let driver_paths = ba_supervisor.shader_cache_driver_paths(mut_root.clone())
+    match mut_reason {
+        .Some(r) => {
+            ba_commands.handlers.session.set_cache_fallback(mut state, .Some(r.clone()))
+            eb_log_force("shader cache: ${r}; using session scratch ${mut_root}")
+        },
+        .None => {}
+    }
+    let driver_override = false
+    for pair in driver_paths {
+        match std.sys.Env.var(pair.0.clone()) {
+            .Some(existing) => {
+                if existing != pair.1 { driver_override = true }
+            },
+            .None => {}
+        }
+    }
+    if driver_override && mut_reason is .None {
+        eb_log_force("shader cache: overriding launcher cache paths with ${mut_root}")
+    }
+    eb_set_env("XDG_CACHE_HOME", mut_root.clone())
+    for pair in ba_supervisor.shader_cache_driver_paths(mut_root.clone()) {
+        eb_set_env(pair.0.clone(), pair.1.clone())
+    }
+    let graphics = ba_supervisor.driver_budget(mut_size)
+    let kernel = ba_supervisor.kernel_budget(mut_size)
+    if mut_size == 0u64 {
+        eb_set_env("MESA_SHADER_CACHE_DISABLE", "true")
+    } else if std.sys.Env.var("MESA_SHADER_CACHE_MAX_SIZE") is .None {
+        let kbs = graphics / 1024u64
+        let kv = if kbs < 1u64 { 1u64 } else { kbs }
+        eb_set_env("MESA_SHADER_CACHE_MAX_SIZE", "${kv}K")
+    }
+    if ba_protocol.gpu_vendor_present(.Nvidia) {
+        if mut_size == 0u64 {
+            eb_set_env("__GL_SHADER_DISK_CACHE", "0")
+            eb_set_env("OPTIX_CACHE_MAXSIZE", "0")
+            eb_set_env("CUDA_CACHE_DISABLE", "1")
+        } else {
+            eb_set_env("__GL_SHADER_DISK_CACHE_SIZE", "${graphics}")
+            let kval = if kernel < 1u64 { 1u64 } else { kernel }
+            if std.sys.Env.var("OPTIX_CACHE_MAXSIZE") is .None {
+                eb_set_env("OPTIX_CACHE_MAXSIZE", "${kval}")
+            }
+            if std.sys.Env.var("CUDA_CACHE_MAXSIZE") is .None {
+                eb_set_env("CUDA_CACHE_MAXSIZE", "${kval}")
+            }
+        }
+    }
+    if std.os.macos() && mut_size == 0u64 {
+        eb_set_env("CYCLES_METAL_DISABLE_BINARY_ARCHIVES", "1")
+    }
+    if persistent {
+        return (mut_root.clone(), .Some((eb_Cache { root: mut_root }, cache_size)))
+    }
+    (mut_root, .None)
+}
+
+priv fn eb_dispose_box(move eb: eb_Box) needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    match eb.permit {
+        .Some(h) => {
+            ba_supervisor.res_release(h)
+        },
+        .None => {}
+    }
+    let mut_state = eb.state
+    let dir_opt = mut_state.scratch_owner.clone()
+    ba_commands.state.SessionState.close(mut mut_state)
+    match dir_opt {
+        .Some(d) => {
+            ba_commands.engine_os.OwnedDir.release(mut d)
+        },
+        .None => {}
+    }
+    match eb.shader_cache {
+        .Some(pair) => {
+            let cache = pair.0
+            let size = pair.1
+            if size != 0u64 {
+                match ba_supervisor.shader_cache_trim(cache.root.clone(), size) {
+                    .Err(error) => eb_log_force("shader cache ${cache.root}: ${error}"),
+                    .Ok(_) => {}
+                }
+            }
+        },
+        .None => {}
+    }
+}
+
+priv fn eb_new_abort(mut state: ba_commands.state.SessionState, permit: Option<u64>, cache: Option<(eb_Cache, u64)>) needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    match permit {
+        .Some(h) => {
+            ba_supervisor.res_release(h)
+        },
+        .None => {}
+    }
+    let dir_opt = state.scratch_owner.clone()
+    ba_commands.state.SessionState.close(mut state)
+    match dir_opt {
+        .Some(d) => {
+            ba_commands.engine_os.OwnedDir.release(mut d)
+        },
+        .None => {}
+    }
+    match cache {
+        .Some(pair) => {
+            if pair.1 != 0u64 {
+                match ba_supervisor.shader_cache_trim(pair.0.root.clone(), pair.1) {
+                    .Err(error) => eb_log_force("shader cache ${pair.0.root}: ${error}"),
+                    .Ok(_) => {}
+                }
+            }
+        },
+        .None => {}
+    }
+}
+
+pub fn direct_abi_info_bytes() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(20u64)
+    out.push_u32_le(1u32)
+    out.push_u32_le(ba_spec.HOST_ABI_VERSION)
+    out.push_u32_le(ba_spec.HOST_API_STRUCT_SIZE)
+    out.push_u64_le(ba_spec.direct_abi_tag())
+    out
+}
+
+pub fn eng_new(opts_bsl: [u8]) -> Result<(u64, Vec<u8>), str> needs { HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } {
+    let opts = eb_parse_opts(opts_bsl)?
+    ba_host.perf_ring_config(opts.runtime_root, opts.session_id)
+
+    let runtime_fs = ba_commands.engine_os.runtime_fs_network(opts.runtime_root)
+    let runtime_fs_str: str = match runtime_fs {
+        .Some(s) => s
+        .None => "",
+    }
+
+    let temp_state = ba_commands.state.SessionState.new_in_path(opts.session_id, "", 0u64)
+    ba_commands.handlers.config.set_config_path_override(mut temp_state, opts.config_path.clone())
+    let initial_cfg = match ba_commands.handlers.config.load_config(temp_state) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.message),
+    }
+
+    let gpu_enabled = false
+    let gpu_reason = ""
+    if opts.gpu_flag_present {
+        gpu_enabled = opts.gpu_flag_enabled
+        gpu_reason = opts.gpu_flag_reason.clone()
+    } else {
+        let dev = ba_protocol.usable_gpu_device()
+        let dec = ba_protocol.BaConfig.gpu_decision_from(initial_cfg.clone(), dev)
+        gpu_enabled = dec.0
+        gpu_reason = dec.1
+    }
+    let cli_override: bool = if opts.in_process_gpu {
+        true
+    } else if opts.gpu_flag_present {
+        if !opts.gpu_flag_enabled && opts.gpu_flag_reason == "--no-gpu" {
+            true
+        } else if opts.gpu_flag_enabled && opts.gpu_flag_reason == "--gpu" {
+            match std.sys.Env.var("BAKU_GPU") {
+                .Some(v) => v != "1"
+                .None => true,
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if !cli_override {
+        match std.sys.Env.var(ba_protocol.ENV_GPU_REASON) {
+            .Some(raw) => {
+                let trimmed = raw.trim()
+                if trimmed.len() > 0u64 { gpu_reason = trimmed.clone() }
+            },
+            .None => {}
+        }
+    }
+    opts.gpu = gpu_enabled
+
+    let scratch_path = ba_commands.state.session_dir(ba_protocol.scratch_dir_in(opts.runtime_root.clone()), opts.session_id.clone())
+    let scratch = match ba_commands.engine_os.OwnedDir.create(scratch_path.clone()) {
+        .Ok(d) => d
+        .Err(e) => return .Err("cannot create ${scratch_path}: ${e}. ${ba_protocol.runtime_dir_hint(std.os.windows())}"),
+    }
+    let scratch_real = scratch.path.clone()
+    eb_set_env("TMPDIR", scratch_real.clone())
+    if std.os.windows() {
+        eb_set_env("TMP", scratch_real.clone())
+        eb_set_env("TEMP", scratch_real.clone())
+    }
+
+    let state = ba_commands.state.SessionState.in_dir(opts.session_id.clone(), move scratch)
+    let mut_state = state
+    mut_state.build_info = ba_commands.state.BuildInfo {
+        version: ba_spec.BUILD_VERSION,
+        commit: ba_spec.BUILD_COMMIT,
+        date: ba_spec.BUILD_DATE,
+    }
+    ba_commands.handlers.config.set_config_path_override(mut mut_state, opts.config_path.clone())
+    let abi_tag_s = ""
+    std.text.push_u64(mut abi_tag_s, ba_spec.direct_abi_tag())
+    ba_commands.handlers.blood.set_direct_host_info(mut mut_state, true, abi_tag_s)
+    ba_commands.handlers.gpu.mark_daemon_process(mut mut_state, true)
+    ba_commands.handlers.gpu.set_reason(mut mut_state, gpu_reason.clone())
+    ba_commands.handlers.session.set_runtime_fs(mut mut_state, runtime_fs.clone())
+    mut_state.farm_runtime_root = .Some(opts.runtime_root.clone())
+
+    let cache_result = eb_configure_cache(mut mut_state, initial_cfg.clone(), opts.runtime_root.clone(), scratch_real.clone())
+    let persistent_cache = cache_result.1
+    let permit: Option<u64> = .None
+
+    let policy = match ba_commands.handlers.config.load_config(mut_state.clone()) {
+        .Ok(v) => v
+        .Err(e) => {
+            eb_new_abort(mut mut_state, permit, persistent_cache.clone())
+            return .Err(e.message)
+        },
+    }
+    match ba_protocol.BaConfig.validate_host_policy(policy.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            eb_new_abort(mut mut_state, permit, persistent_cache.clone())
+            return .Err(e)
+        },
+    }
+
+    let parked_gpu = match ba_supervisor.parking_worker_gpu(opts.runtime_root.clone(), opts.session_id.clone()) {
+        .Ok(v) => v
+        .Err(e) => {
+            eb_new_abort(mut mut_state, permit, persistent_cache.clone())
+            return .Err(e)
+        },
+    }
+    let restore = match ba_supervisor.parking_document(opts.runtime_root.clone(), opts.session_id.clone()) {
+        .Ok(v) => v
+        .Err(e) => {
+            eb_new_abort(mut mut_state, permit, persistent_cache.clone())
+            return .Err(e)
+        },
+    }
+    if restore is .None && std.sys.Env.var("BAKU_REQUIRE_CHECKPOINT") is .Some(_) {
+        eb_new_abort(mut mut_state, permit, persistent_cache.clone())
+        return .Err("SESSION_RESTORE_FAILED: the requested checkpoint is no longer available")
+    }
+    if restore is .Some(_) {
+        let pair = restore.clone() ?? ("", .Null)
+        let dir = pair.0.clone()
+        let meta = pair.1.clone()
+        let compatible = ba_supervisor.parking_build_compatible(meta.clone(), ba_spec.BUILD_COMMIT)
+        if !compatible {
+            let build_v = ba_commands.jv.get_or_null(meta.clone(), "build")
+            let old_opt = ba_commands.jv.str_at(build_v, "commit")
+            let old = old_opt ?? "unknown"
+            eb_new_abort(mut mut_state, permit, persistent_cache.clone())
+            return .Err("SESSION_RESTORE_FAILED: checkpoint needs the original daemon build (checkpoint ${old}, current ${ba_spec.BUILD_COMMIT}; retained at ${dir}/scene.blend; discard with 'ba --session ${opts.session_id} session.shutdown' after backing up)")
+        }
+        let probe_cfg = initial_cfg.clone()
+        let overrides_v = ba_commands.jv.get_or_null(meta.clone(), "overrides")
+        match ba_commands.handlers.config.restore_session_overrides(mut probe_cfg, mut mut_state, overrides_v) {
+            .Ok(_) => {}
+            .Err(e) => {
+                eb_new_abort(mut mut_state, permit, persistent_cache.clone())
+                return .Err(e)
+            },
+        }
+    }
+    if opts.log_level is .Some(_) {
+        let lv = opts.log_level ?? ""
+        let cur = mut_state.session_overrides.clone()
+        let ov_obj = if cur.is_object() { cur.clone() } else { ba_commands.jv.obj() }
+        ba_commands.jv.set(mut ov_obj, "log_level", ba_commands.jv.str_v(lv))
+        mut_state.session_overrides = ov_obj
+    }
+    let cfg = match ba_commands.handlers.config.load_config(mut_state.clone()) {
+        .Ok(v) => v
+        .Err(e) => {
+            eb_new_abort(mut mut_state, permit, persistent_cache.clone())
+            return .Err(e.message)
+        },
+    }
+    let quiet = cfg.log_level == "error"
+    let status_path = ba_commands.handlers.config.config_path(mut_state.clone())
+    let status = ba_commands.handlers.config.load_status(status_path)
+    for line in ba_commands.handlers.config.status_warnings(status) {
+        eb_log(quiet, line)
+    }
+
+    ba_supervisor.boot_enter(2u32)
+    let local_gpu = opts.in_process_gpu && opts.gpu
+    if local_gpu {
+        let prefix = ba_commands.engine_os.gpu_slot_prefix(policy.clone(), opts.runtime_root.clone())
+        let limit = policy.max_gpu_sessions.to_u32()
+        match ba_supervisor.res_acquire(false, limit, prefix, 0u64) {
+            .Ok(h) => permit = .Some(h)
+            .Err(e) => {
+                eb_new_abort(mut mut_state, permit, persistent_cache.clone())
+                return .Err(e)
+            },
+        }
+    }
+    let engine = match ba_commands.dom.NativeEngine.init_default(local_gpu) {
+        .Ok(e) => e
+        .Err(se) => {
+            eb_new_abort(mut mut_state, permit, persistent_cache.clone())
+            return .Err("ba_init failed: ${ba_commands.dom.ShimError.to_str(se)}")
+        },
+    }
+    let mut_engine = engine
+    if !local_gpu {
+        let rs = ba_commands.jv.obj()
+        ba_commands.jv.set(mut rs, "enabled", ba_commands.jv.bool_v(opts.gpu))
+        let backend = if opts.gpu { "lazy" } else { "NONE" }
+        ba_commands.jv.set(mut rs, "backend", ba_commands.jv.str_v(backend))
+        let cycles = if opts.gpu { policy.cycles_device.clone() } else { "CPU" }
+        ba_commands.jv.set(mut rs, "cycles_device", ba_commands.jv.str_v(cycles))
+        ba_commands.handlers.gpu.set_renderer_state(mut mut_state, .Some(rs))
+    }
+    let executor_wanted = opts.gpu && !local_gpu
+    if !executor_wanted {
+        let saved_job_cb = HostOs.atomic_get(ATOMIC_JOB_CB)
+        let saved_hook_ctx = HostOs.atomic_get(ATOMIC_HOOK_CTX)
+        ba_host.install_hooks(saved_job_cb, 0u64, saved_hook_ctx)
+    }
+    ba_supervisor.boot_enter(3u32)
+
+    if !mut_engine.gpu_enabled() {
+        let _ = ba_commands.render.core.activate_cycles_device(mut mut_engine, cfg.clone(), .Some("CPU"))
+    } else {
+        match ba_commands.render.core.activate_cycles_device(mut mut_engine, cfg.clone(), .None) {
+            .Ok(_) => {}
+            .Err(e) => {
+                mut_engine.cycles_device_active = "CPU"
+                eb_log(quiet, "config: Cycles device '${cfg.cycles_device}' rejected (${e.message})")
+            },
+        }
+    }
+    if restore is .None {
+        let active = mut_engine.cycles_device_active.clone()
+        let local_scene_gpu = mut_engine.gpu_on && active.len() > 0u64 && active != "CPU"
+        let mac_lazy = std.os.macos() && ba_commands.render_executor.enabled() && (cfg.cycles_device == "AUTO" || cfg.cycles_device == "METAL")
+        if local_scene_gpu || mac_lazy {
+            match mut_engine.rna_set_str("scene.cycles.device", "GPU") {
+                .Ok(_) => {}
+                .Err(se) => {
+                    eb_new_abort(mut mut_state, permit, persistent_cache.clone())
+                    return .Err(ba_commands.dom.ShimError.to_str(se))
+                },
+            }
+        }
+    }
+
+    let handlers_reg = ba_commands.HandlerRegistry.new()
+    let registered_names = handlers_reg.names()
+    let specs = ba_commands.spec_abi.SpecRegistry.load_all()
+    let blender_version = mut_engine.version()
+    let has_restore = restore is .Some(_)
+    let boxed = eb_Box {
+        engine: mut_engine,
+        state: mut_state,
+        handlers: handlers_reg,
+        specs: specs,
+        config: cfg,
+        config_generation: 0u64,
+        cached_entities: .None,
+        registered_names: registered_names,
+        playback: ba_commands.handlers.watch.Playback.new(),
+        observe_cursors: Vec.new<eb_Cursor>(),
+        bku2_cache: ActorBku2Cache.new(),
+        bku2_blobs: BlobCas.new(),
+        opts: opts,
+        permit: permit,
+        pending_restore: restore,
+        shader_cache: persistent_cache,
+        log_quiet: quiet,
+    }
+    let mut_boxed = boxed
+    ba_host.set_engine_ready(true)
+    let idle = eb_idle_tuple(mut_boxed)
+    let parked_gpu_u8: u8 = match parked_gpu {
+        .None => 0u8
+        .Some(false) => 1u8
+        .Some(true) => 2u8,
+    }
+    let config_path_s = ba_commands.handlers.config.config_path(mut_boxed.state.clone())
+    let config_blob = eb_config_bytes(mut_boxed.config.clone())
+    let status_blob = match eb_capture_status_blob(mut mut_boxed) {
+        .Ok(v) => v
+        .Err(e) => {
+            ba_host.set_engine_ready(false)
+            eb_dispose_box(move mut_boxed)
+            return .Err(e)
+        },
+    }
+    let producer_gen = mut_boxed.state.producer_generation
+    let out = Vec.with_capacity<u8>(128u64)
+    out.push_byte(if mut_boxed.opts.gpu { 1u8 } else { 0u8 })
+    out.push_byte(idle.0)
+    out.push_u64_le(idle.1)
+    out.push_byte(if has_restore { 1u8 } else { 0u8 })
+    out.push_byte(parked_gpu_u8)
+    out.push_byte(if mut_boxed.config.farm { 1u8 } else { 0u8 })
+    out.push_byte(if mut_boxed.config.tasks { 1u8 } else { 0u8 })
+    out.push_byte(if mut_boxed.state.dirty { 1u8 } else { 0u8 })
+    out.push_u64_le(producer_gen)
+    eb_push_str(mut out, blender_version)
+    eb_push_str(mut out, config_path_s)
+    eb_push_lp(mut out, config_blob.view_of())
+    eb_push_lp(mut out, status_blob.view_of())
+    eb_push_str(mut out, runtime_fs_str)
+    let got_res = eb_claim_boxes()
+    let got = match got_res {
+        .Ok(v) => v
+        .Err(e) => {
+            ba_host.set_engine_ready(false)
+            eb_dispose_box(move mut_boxed)
+            return .Err(e)
+        },
+    }
+    let raw = got.0
+    let boxes = got.1
+    let id = boxes.next_id
+    boxes.next_id = boxes.next_id + 1u64
+    let _ = boxes.boxes.put(id, move mut_boxed)
+    eb_boxes_put(raw, move boxes)
+    .Ok((id, out))
+}
+
+pub fn eng_free(eng: u64) needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    if eng == 0u64 {
+        return
+    }
+    ba_host.set_engine_ready(false)
+    match eb_claim_boxes() {
+        .Ok(got) => {
+            let raw = got.0
+            let boxes = got.1
+            let opt = boxes.boxes.remove(eng)
+            eb_boxes_put(raw, move boxes)
+            match opt {
+                .Some(b) => eb_dispose_box(move b),
+                .None => {}
+            }
+        },
+        .Err(_) => {}
+    }
+}
+
+pub fn eng_tick(eng: u64) -> (i32, Vec<u8>, str) needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    let res = eb_with_box<Vec<u8>>(eng, { mut eb =>
+        let ctx = eb_take_ctx(mut eb)
+        let tick_ctx = ctx.clone()
+        ba_commands.render_executor.tick_with_engine(mut tick_ctx)
+        eb_store_ctx(mut eb, mut ctx)
+        let config_changed = eb_refresh_config(mut eb)
+        let flags = eb_base_flags(eb) | FLAG_OK
+        let mut_flags = flags
+        let config_blob = Vec.new<u8>()
+        let status_blob = Vec.new<u8>()
+        if config_changed {
+            mut_flags = mut_flags | FLAG_CONFIG_CHANGED | FLAG_HAS_STATUS
+            config_blob = eb_config_bytes(eb.config.clone())
+            status_blob = eb_capture_status_blob(mut eb)?
+        }
+        let idle = eb_idle_tuple(eb)
+        let out = Vec.with_capacity<u8>(96u64)
+        out.push_u32_le(mut_flags)
+        out.push_byte(idle.0)
+        out.push_u64_le(idle.1)
+        out.push_byte(if eb.config.farm { 1u8 } else { 0u8 })
+        out.push_byte(if eb.config.tasks { 1u8 } else { 0u8 })
+        out.push_u64_le(eb.state.producer_generation)
+        eb_push_lp(mut out, config_blob.view_of())
+        eb_push_lp(mut out, status_blob.view_of())
+        .Ok(out)
+    })
+    match res {
+        .Ok(out) => (0i32, out, ""),
+        .Err(e) => (-1i32, Vec.new<u8>(), e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy command dispatch (eng_exec_cmd)
+// ---------------------------------------------------------------------------
+
+priv struct eb_CmdReq {
+    pub work_kind: u8
+    pub frame_i32: i32
+    pub pf_flags: u8
+    pub raw_req: Vec<u8>
+    pub warnings: Vec<u8>
+    pub caller_scene_rev: Option<u64>
+}
+
+priv fn eb_parse_cmd_req(req_bin: [u8]) -> Result<eb_CmdReq, str> {
+    let r = eb_reader(req_bin)
+    let work_kind = r.u8()?
+    let frame_i32 = r.i32()?
+    let pf_flags = r.u8()?
+    let raw_req = r.lp()?
+    let warnings = r.lp()?
+    let caller_scene_rev: Option<u64> = .None
+    if r.remaining() >= 8u64 {
+        caller_scene_rev = .Some(r.u64()?)
+    }
+    .Ok(eb_CmdReq {
+        work_kind: work_kind,
+        frame_i32: frame_i32,
+        pf_flags: pf_flags,
+        raw_req: raw_req,
+        warnings: warnings,
+        caller_scene_rev: caller_scene_rev,
+    })
+}
+
+priv fn eb_cancel_set(cancel_ptr: u64) -> (u64, u64) needs { HostOs } {
+    let prev_tls = HostOs.tls_set(TLS_CANCEL_PTR, cancel_ptr)
+    let prev_atomic = HostOs.atomic_set(ATOMIC_ACTIVE_CANCEL_PTR, cancel_ptr)
+    (prev_tls, prev_atomic)
+}
+
+priv fn eb_cancel_restore(prev_tls: u64, prev_atomic: u64) needs { HostOs } {
+    let _ = HostOs.tls_set(TLS_CANCEL_PTR, prev_tls)
+    let _ = HostOs.atomic_set(ATOMIC_ACTIVE_CANCEL_PTR, prev_atomic)
+}
+
+priv fn eb_cancelled(cancel_ptr: u64) -> bool needs { HostOs } {
+    if cancel_ptr != 0u64 && HostOs.read_cancel_u8(cancel_ptr) != 0u32 {
+        return true
+    }
+    eb_host_cancelled()
+}
+
+priv fn eb_host_cancelled() -> bool needs { HostOs } {
+    let tls = HostOs.tls_get(TLS_CANCEL_PTR)
+    if tls != 0u64 && HostOs.read_cancel_u8(tls) != 0u32 {
+        return true
+    }
+    let act = HostOs.atomic_get(ATOMIC_ACTIVE_CANCEL_PTR)
+    if act != 0u64 && HostOs.read_cancel_u8(act) != 0u32 {
+        return true
+    }
+    false
+}
+
+priv fn eb_dispatch(mut eb: eb_Box, req: ba_protocol.Request, admitted: ba_commands.Admitted) -> ba_protocol.Response needs { ba_commands.svc.host.CmdEnv } {
+    let started = std.sys.Clock.now()
+    let cmd = admitted.cmd_name.clone()
+    let params = admitted.params_val.clone()
+    let ctx = eb_take_ctx(mut eb)
+    let mut_ctx = ctx
+    let res: Result<std.json.Value, ba_protocol.CommandError> = if ba_commands.handlers.config.is_control(cmd.clone()) {
+        ba_commands.handlers.config.control(mut mut_ctx, cmd.clone(), params)
+    } else {
+        ba_commands.HandlerRegistry.run_ctx(eb.handlers.clone(), admitted, mut mut_ctx)
+    }
+    eb_store_ctx(mut eb, mut mut_ctx)
+    let elapsed_ns = std.sys.Clock.now() - started
+    let elapsed_ms = elapsed_ns.to_f64() / 1000000.0f64
+    let out2: Result<std.json.Value, ba_protocol.CommandError> = match move res {
+        .Err(e) => .Err(move e),
+        .Ok(v0) => {
+            let mut_v = v0.clone()
+            if cmd == "session.info" && mut_v.is_object() {
+                if eb.state.cache_fallback is .Some(cf) {
+                    let gpu_opt = ba_commands.jv.get(mut_v.clone(), "gpu")
+                    if gpu_opt is .Some(gv) {
+                        if gv.is_object() {
+                            let mut_g = gv.clone()
+                            if !ba_commands.jv.has(mut_g.clone(), "cache_fallback") {
+                                ba_commands.jv.set(mut mut_g, "cache_fallback", ba_commands.jv.str_v(cf.clone()))
+                                ba_commands.jv.set(mut mut_v, "gpu", move mut_g)
+                            }
+                        }
+                    }
+                }
+                if eb.state.runtime_fs is .Some(rf) {
+                    if !ba_commands.jv.has(mut_v.clone(), "runtime_fs") {
+                        ba_commands.jv.set(mut mut_v, "runtime_fs", ba_commands.jv.str_v(rf.clone()))
+                    }
+                }
+            }
+            .Ok(move mut_v)
+        },
+    }
+    match out2 {
+        .Ok(v) => ba_protocol.Response.ok_val(req.id.clone(), move v, elapsed_ms),
+        .Err(e) => ba_protocol.Response.err_body(req.id.clone(), ba_protocol.CommandError.to_body(move e), elapsed_ms),
+    }
+}
+
+priv fn eb_encode_cmd_reply(mut eb: eb_Box, resp: ba_protocol.Response, scene_changed: bool, config_changed: bool) -> Result<Vec<u8>, str> needs { ba_commands.svc.host.CmdEnv } {
+    let flags = eb_base_flags(eb) | FLAG_HAS_STATUS
+    let mut_flags = flags
+    if resp.ok {
+        mut_flags = mut_flags | FLAG_OK
+    }
+    if scene_changed {
+        mut_flags = mut_flags | FLAG_SCENE_CHANGED
+    }
+    if config_changed {
+        mut_flags = mut_flags | FLAG_CONFIG_CHANGED
+    }
+    let idle = eb_idle_tuple(eb)
+    let resp_bytes = eb_json_sorted_bytes(ba_protocol.Response.to_json_value(resp))
+    let status_blob = eb_capture_status_blob(mut eb)?
+    let config_blob = Vec.new<u8>()
+    if config_changed {
+        config_blob = eb_config_bytes(eb.config.clone())
+    }
+    let out = Vec.with_capacity<u8>(128u64 + resp_bytes.len() + status_blob.len() + config_blob.len())
+    out.push_u32_le(mut_flags)
+    out.push_byte(idle.0)
+    out.push_u64_le(idle.1)
+    out.push_byte(if eb.config.farm { 1u8 } else { 0u8 })
+    out.push_byte(if eb.config.tasks { 1u8 } else { 0u8 })
+    out.push_u64_le(eb.state.producer_generation)
+    eb_push_lp(mut out, resp_bytes.view_of())
+    eb_push_lp(mut out, status_blob.view_of())
+    eb_push_lp(mut out, config_blob.view_of())
+    .Ok(move out)
+}
+
+pub fn eng_exec_cmd(eng: u64, req_bin: [u8], cancel_ptr: u64) -> (i32, Vec<u8>, str) needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    let parsed = match eb_parse_cmd_req(req_bin) {
+        .Ok(v) => v
+        .Err(e) => return (-1i32, Vec.new<u8>(), e),
+    }
+    let res = eb_with_box<Vec<u8>>(eng, { mut eb =>
+        let mut_config_changed = eb_refresh_config(mut eb)
+        let before_cfg = eb_config_bytes(eb.config.clone())
+        let _ = eb.engine.flush_deferred_eval()
+        let before_gen = eb.state.producer_generation
+        let is_panel = parsed.work_kind == 1u8
+        let req_res: Result<ba_protocol.Request, str> = if parsed.raw_req.len() == 0u64 && parsed.work_kind == 3u8 {
+            let p = ba_commands.jv.obj()
+            ba_commands.jv.set(mut p, "frame", ba_commands.jv.i32_v(parsed.frame_i32))
+            .Ok(ba_protocol.Request.new("scene.set_frame", move p))
+        } else {
+            match ba_protocol.Request.decode(parsed.raw_req.view_of()) {
+                .Ok(r) => .Ok(r)
+                .Err(e) => .Err("invalid legacy request: ${e}"),
+            }
+        }
+        let req = match req_res {
+            .Ok(r) => r
+            .Err(e) => {
+                if !is_panel {
+                    ba_commands.handlers.session.work_finished(mut eb.state)
+                }
+                return .Err(e)
+            },
+        }
+        if !is_panel {
+            ba_commands.handlers.session.work_started(mut eb.state)
+        }
+        let prev_ext = eb.state.extensions_project.clone()
+        match req.extensions {
+            .Some(ext) => {
+                if ext.len() > 0u64 {
+                    eb.state.extensions_project = .Some(ext.clone())
+                } else {
+                    eb.state.extensions_project = .None
+                }
+            },
+            .None => {
+                eb.state.extensions_project = .None
+            },
+        }
+        let cancel_saved = eb_cancel_set(cancel_ptr)
+        let response = eb_update_cmd_response(mut eb, req, parsed, cancel_ptr)
+        eb_cancel_restore(cancel_saved.0, cancel_saved.1)
+        eb.state.extensions_project = prev_ext
+        let resp = response
+        let scene_changed = (resp.ok && (parsed.work_kind == 2u8 || parsed.work_kind == 3u8)) || (parsed.work_kind == 0u8 && before_gen != eb.state.producer_generation)
+        let mut_resp = resp
+        if scene_changed && (parsed.work_kind == 2u8 || parsed.work_kind == 3u8) && mut_resp.result is .Some(_) {
+            let res_opt = mut_resp.result.clone()
+            let rv = res_opt ?? .Null
+            if rv.is_object() {
+                let rev = match parsed.caller_scene_rev {
+                    .Some(r) => std.u64.saturating_add(r, 1u64)
+                    .None => eb.state.producer_generation,
+                }
+                ba_commands.jv.set(mut rv, "scene_revision", ba_commands.jv.u64_v(rev))
+                mut_resp.result = .Some(move rv)
+            }
+        }
+        if !mut_config_changed && !std.bytes.eq(eb_config_bytes(eb.config.clone()).view_of(), before_cfg.view_of()) {
+            mut_config_changed = true
+        }
+        let built = ba_protocol.Response.with_build(mut_resp, ba_spec.BUILD_COMMIT)
+        let enc = eb_encode_cmd_reply(mut eb, built, scene_changed, mut_config_changed)
+        if !is_panel {
+            ba_commands.handlers.session.work_finished(mut eb.state)
+        }
+        enc
+    })
+    match res {
+        .Ok(out) => (0i32, out, ""),
+        .Err(e) => (-1i32, Vec.new<u8>(), e),
+    }
+}
+
+priv fn eb_update_cmd_response(mut eb: eb_Box, req: ba_protocol.Request, parsed: eb_CmdReq, cancel_ptr: u64) -> ba_protocol.Response needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    if eb_cancelled(cancel_ptr) {
+        let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, "Cancelled before it ran: the client disconnected")
+        return ba_protocol.Response.err_body(req.id.clone(), ba_protocol.CommandError.to_body(move err), 0.0f64)
+    }
+    match parsed.work_kind {
+        0u8 | 1u8 | 2u8 => {
+            match eb.handlers.clone().admit(req.cmd.clone(), req.params.clone(), eb.specs) {
+                .Ok(adm) => {
+                    let admitted = adm.queued_now()
+                    let b_doc = eb.engine.doc_generation()
+                    let b_rev = eb.engine.snapshot().revision
+                    let b_touch = eb.state.script_touch_epoch
+                    let permit_opt: Option<str> = if parsed.work_kind == 0u8 {
+                        eb_cloud_permit_for_request(req.clone(), admitted.cmd_name.clone(), admitted.params_val.clone())
+                    } else {
+                        .None
+                    }
+                    let prev_permit = eb.state.active_cloud_permit.clone()
+                    let prev_skip = eb.state.active_cloud_skip_home
+                    eb.state.active_cloud_permit = permit_opt.clone()
+                    eb.state.active_cloud_skip_home = match permit_opt {
+                        .Some(p) => eb_cloud_permit_is_skip_home(p),
+                        .None => false,
+                    }
+                    let response = eb_dispatch(mut eb, req, admitted)
+                    eb.state.active_cloud_permit = prev_permit
+                    eb.state.active_cloud_skip_home = prev_skip
+                    if eb.engine.doc_generation() != b_doc || eb.engine.snapshot().revision != b_rev || eb.state.script_touch_epoch != b_touch {
+                        eb.playback.invalidate()
+                    }
+                    response
+                },
+                .Err(e) => ba_protocol.Response.err_body(req.id.clone(), ba_protocol.CommandError.to_body(move e), 0.0f64),
+            }
+        },
+        3u8 => {
+            let ctx = eb_take_ctx(mut eb)
+            let mut_ctx = ctx
+            let res = ba_commands.handlers.watch.set_frame(mut mut_ctx, parsed.frame_i32, 0.0f32)
+            eb_store_ctx(mut eb, mut mut_ctx)
+            match res {
+                .Ok(_) => {
+                    eb.playback.frame_changed()
+                    let v = ba_commands.jv.obj()
+                    ba_commands.jv.set(mut v, "frame", ba_commands.jv.i32_v(parsed.frame_i32))
+                    ba_protocol.Response.ok_val(req.id.clone(), move v, 0.0f64)
+                },
+                .Err(e) => {
+                    eb.playback.invalidate()
+                    ba_protocol.Response.err_body(req.id.clone(), ba_protocol.CommandError.to_body(move e), 0.0f64)
+                },
+            }
+        },
+        4u8 => {
+            let pair = ba_commands.handlers.jobs.extract_job_options(req.params.clone())
+            let pf_params = pair.1.clone()
+            let mut_pf = pf_params
+            let req_gpu_param = ba_commands.jv.bool_or(mut_pf.clone(), "_cloud_require_gpu", false)
+            let cloud_only_param = ba_commands.jv.bool_or(mut_pf.clone(), "_cloud_only", false)
+            let target_raw = ba_commands.jv.str_at(mut_pf.clone(), "_cloud_target")
+            ba_commands.jv.remove(mut mut_pf, "_cloud_require_gpu")
+            ba_commands.jv.remove(mut mut_pf, "_cloud_only")
+            ba_commands.jv.remove(mut mut_pf, "_cloud_target")
+            let _ = req_gpu_param
+            let _ = cloud_only_param
+            let _ = parsed.pf_flags
+            let targets = Vec.new<str>()
+            match target_raw {
+                .Some(t) => {
+                    let trimmed = t.trim()
+                    if trimmed.len() > 0u64 {
+                        targets.push(trimmed.clone())
+                    }
+                },
+                .None => {}
+            }
+            let check_req = ba_protocol.Request {
+                id: req.id.clone(),
+                cmd: "render.sequence",
+                params: mut_pf,
+                token: req.token.clone(),
+                protocol: req.protocol,
+                extensions: req.extensions.clone(),
+            }
+            match eb.handlers.clone().admit(check_req.cmd.clone(), check_req.params.clone(), eb.specs) {
+                .Ok(adm_check) => {
+                    let started = std.sys.Clock.now()
+                    let ctx = eb_take_ctx(mut eb)
+                    let mut_ctx = ctx
+                    let cparams = adm_check.params_val.clone()
+                    if cloud_only_param {
+                        ba_commands.jv.set(mut cparams, "_cloud_only", ba_commands.jv.bool_v(true))
+                    }
+                    if req_gpu_param {
+                        ba_commands.jv.set(mut cparams, "_cloud_require_gpu", ba_commands.jv.bool_v(true))
+                    }
+                    let res = ba_commands.render.sequence.preflight_farm_sequence_with_targets(mut mut_ctx, cparams, targets.view_of())
+                    eb_store_ctx(mut eb, mut mut_ctx)
+                    let elapsed_ms = (std.sys.Clock.now() - started).to_f64() / 1000000.0f64
+                    match res {
+                        .Ok(v) => ba_protocol.Response.ok_val(req.id.clone(), move v, elapsed_ms),
+                        .Err(e) => ba_protocol.Response.err_body(req.id.clone(), ba_protocol.CommandError.to_body(move e), elapsed_ms),
+                    }
+                },
+                .Err(e) => ba_protocol.Response.err_body(req.id.clone(), ba_protocol.CommandError.to_body(move e), 0.0f64),
+            }
+        },
+        other => {
+            let msg = "unknown work_kind ${other}"
+            let err = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, msg)
+            ba_protocol.Response.err_body(req.id.clone(), ba_protocol.CommandError.to_body(move err), 0.0f64)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background job execution (eng_exec_job)
+// ---------------------------------------------------------------------------
+
+priv struct eb_JobReq {
+    pub job_id: str
+    pub cmd: str
+    pub raw_params: Vec<u8>
+    pub req_id: str
+    pub ext: Option<str>
+    pub total_frames: i32
+    pub params: std.json.Value
+}
+
+priv fn eb_parse_job_req(job_bin: [u8]) -> Result<eb_JobReq, str> {
+    let r = eb_reader(job_bin)
+    let _kind = r.u8()?
+    let job_id = r.lp_str()?
+    let cmd = r.lp_str()?
+    let raw_params = r.lp()?
+    let req_id = r.lp_str()?
+    let ext_str = if r.remaining() >= 4u64 { r.lp_str()? } else { "" }
+    let ext: Option<str> = if ext_str.len() > 0u64 { .Some(ext_str.clone()) } else { .None }
+    let total_frames = if r.remaining() >= 4u64 { r.i32()? } else { 0i32 }
+    let params = eb_params_parse(raw_params.view_of(), "job params")?
+    .Ok(eb_JobReq {
+        job_id: job_id,
+        cmd: cmd,
+        raw_params: raw_params,
+        req_id: req_id,
+        ext: ext,
+        total_frames: total_frames,
+        params: params,
+    })
+}
+
+priv struct eb_Scope {
+    pub tls_cancel: u64
+    pub atom_cancel: u64
+    pub tls_prog_cb: u64
+    pub tls_prog_ctx: u64
+    pub tls_prog_seq: u64
+    pub atom_prog_cb: u64
+    pub atom_prog_ctx: u64
+}
+
+priv fn eb_job_scope_begin(cancel_ptr: u64, progress_cb: u64, progress_ctx: u64) -> eb_Scope needs { HostOs } {
+    let host_tramp = HostOs.progress_tramp_addr()
+    let leaf: u64 = 0u64
+    if progress_cb != 0u64 {
+        if progress_cb == host_tramp {
+            leaf = HostOs.atomic_get(ATOMIC_ACTIVE_PROGRESS_CB)
+        } else {
+            leaf = progress_cb
+        }
+    }
+    let saved = eb_Scope {
+        tls_cancel: HostOs.tls_set(TLS_CANCEL_PTR, cancel_ptr),
+        atom_cancel: HostOs.atomic_set(ATOMIC_ACTIVE_CANCEL_PTR, cancel_ptr),
+        tls_prog_cb: HostOs.tls_set(TLS_PROGRESS_CB, leaf),
+        tls_prog_ctx: HostOs.tls_set(TLS_PROGRESS_CTX, progress_ctx),
+        tls_prog_seq: HostOs.tls_set(TLS_PROGRESS_SEQ, 0u64),
+        atom_prog_cb: HostOs.atomic_set(ATOMIC_ACTIVE_PROGRESS_CB, leaf),
+        atom_prog_ctx: HostOs.atomic_set(ATOMIC_ACTIVE_PROGRESS_CTX, progress_ctx),
+    }
+    saved
+}
+
+priv fn eb_job_scope_end(saved: eb_Scope) needs { HostOs } {
+    let _ = HostOs.tls_set(TLS_CANCEL_PTR, saved.tls_cancel)
+    let _ = HostOs.atomic_set(ATOMIC_ACTIVE_CANCEL_PTR, saved.atom_cancel)
+    let _ = HostOs.tls_set(TLS_PROGRESS_CB, saved.tls_prog_cb)
+    let _ = HostOs.tls_set(TLS_PROGRESS_CTX, saved.tls_prog_ctx)
+    let _ = HostOs.tls_set(TLS_PROGRESS_SEQ, saved.tls_prog_seq)
+    let _ = HostOs.atomic_set(ATOMIC_ACTIVE_PROGRESS_CB, saved.atom_prog_cb)
+    let _ = HostOs.atomic_set(ATOMIC_ACTIVE_PROGRESS_CTX, saved.atom_prog_ctx)
+}
+
+priv fn eb_selftest(cancel_ptr: u64, steps: i32, step_ms: u64) -> Result<std.json.Value, ba_protocol.CommandError> needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    let total = if steps < 1i32 { 1i32 } else { steps }
+    let step_ns = step_ms * 1000000u64
+    let started = std.sys.Clock.now()
+    let step_i: i32 = 1i32
+    while step_i <= total {
+        let remaining = step_ns
+        let mut_remaining = remaining
+        loop {
+            if eb_cancelled(cancel_ptr) || ba_commands.svc.host.JobSvc.is_cancelled() {
+                let e = ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, "daemon.selftest cancelled")
+                return .Err(e)
+            }
+            if mut_remaining == 0u64 {
+                break
+            }
+            let slice_ns = if mut_remaining > 50000000u64 { 50000000u64 } else { mut_remaining }
+            std.sys.Clock.sleep(std.time.Duration { ns: slice_ns.to_i64() })
+            mut_remaining = mut_remaining - slice_ns
+        }
+        let prog: f32 = step_i.to_f32() / total.to_f32()
+        let job_prog = ba_commands.svc.types.JobProgress {
+            stage: "step",
+            frame: step_i,
+            frames_done: step_i,
+            total_frames: total,
+            done: step_i.to_u64(),
+            total: total.to_u64(),
+            progress: prog,
+        }
+        ba_commands.svc.host.JobSvc.emit_progress(job_prog)
+        step_i = step_i + 1i32
+    }
+    let elapsed_ms = eb_round3((std.sys.Clock.now() - started).to_f64() / 1000000.0f64)
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "steps", ba_commands.jv.i32_v(total))
+    ba_commands.jv.set(mut out, "step_ms", ba_commands.jv.u64_v(step_ms))
+    ba_commands.jv.set(mut out, "elapsed_ms", ba_commands.jv.f64_v(elapsed_ms))
+    ba_commands.jv.set(mut out, "gpu", ba_commands.jv.bool_v(false))
+    .Ok(move out)
+}
+
+priv fn eb_run_admitted(mut eb: eb_Box, admitted: ba_commands.Admitted) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let ctx = eb_take_ctx(mut eb)
+    let mut_ctx = ctx
+    let res = ba_commands.HandlerRegistry.run_ctx(eb.handlers.clone(), admitted, mut mut_ctx)
+    eb_store_ctx(mut eb, mut mut_ctx)
+    res
+}
+
+pub fn eng_exec_job(eng: u64, job_bin: [u8], cancel_ptr: u64, progress_cb: u64, progress_ctx: u64) -> (i32, Vec<u8>, str) needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    let parsed = match eb_parse_job_req(job_bin) {
+        .Ok(v) => v
+        .Err(e) => return (-1i32, Vec.new<u8>(), e),
+    }
+    let res = eb_with_box<Vec<u8>>(eng, { mut eb =>
+        let mut_config_changed = eb_refresh_config(mut eb)
+        let before_cfg = eb_config_bytes(eb.config.clone())
+        let before_gen = eb.state.producer_generation
+        eb.playback.invalidate()
+        let saved = eb_job_scope_begin(cancel_ptr, progress_cb, progress_ctx)
+        let started = std.sys.Clock.now()
+        ba_commands.handlers.session.work_started(mut eb.state)
+        let prev_job_id = eb.state.current_job_id.clone()
+        if parsed.job_id.len() > 0u64 {
+            eb.state.current_job_id = .Some(parsed.job_id.clone())
+        }
+        let prev_ext = eb.state.extensions_project.clone()
+        match parsed.ext {
+            .Some(dir) => {
+                eb.state.extensions_project = .Some(dir.clone())
+            },
+            .None => {}
+        }
+        let outcome: Result<std.json.Value, ba_protocol.CommandError> = if parsed.cmd == "daemon.selftest" {
+            let steps_i64 = ba_commands.jv.i64_or(parsed.params.clone(), "steps", 20i64)
+            let steps: i32 = if steps_i64 < 1i64 {
+                1i32
+            } else if steps_i64 > 2147483647i64 {
+                2147483647i32
+            } else {
+                steps_i64.to_i32()
+            }
+            let step_ms = ba_commands.jv.u64_at(parsed.params.clone(), "step_ms") ?? 25u64
+            eb_selftest(cancel_ptr, steps, step_ms)
+        } else {
+            let req = ba_protocol.Request.new(parsed.cmd.clone(), parsed.params.clone())
+            if parsed.req_id.len() > 0u64 {
+                req.id = .Some(parsed.req_id.clone())
+            }
+            req.extensions = parsed.ext.clone()
+            match eb.handlers.clone().admit(req.cmd.clone(), req.params.clone(), eb.specs) {
+                .Ok(adm) => eb_run_admitted(mut eb, adm.queued_now()),
+                .Err(e) => .Err(e),
+            }
+        }
+        eb.state.extensions_project = prev_ext
+        eb.state.current_job_id = prev_job_id
+        ba_commands.handlers.session.work_finished(mut eb.state)
+        let elapsed_ms = (std.sys.Clock.now() - started).to_f64() / 1000000.0f64
+        let cancelled = eb_host_cancelled()
+        eb_job_scope_end(saved)
+        let outcome_u8: u8 = 0u8
+        let payload_blob = Vec.new<u8>()
+        let label_str = "succeeded"
+        let mut_ou = outcome_u8
+        let mut_payload = payload_blob
+        let mut_label = label_str
+        match outcome {
+            .Ok(val) => {
+                mut_ou = 0u8
+                mut_payload = eb_json_bytes(val)
+                mut_label = "succeeded"
+            },
+            .Err(err) => {
+                if cancelled || err.code == ba_protocol.ErrorCode.JobCancelled {
+                    mut_ou = 2u8
+                    mut_payload = std.bytes.of_str(err.message.clone())
+                    mut_label = "cancelled"
+                } else {
+                    mut_ou = 1u8
+                    let body = ba_protocol.CommandError.to_body(err)
+                    let hint_s: str = match body.fix_hint.clone() {
+                        .Some(h) => h.clone()
+                        .None => "".clone(),
+                    }
+                    let items = Vec.new<str>()
+                    items.push(body.code.clone())
+                    items.push(body.message.clone())
+                    items.push(hint_s)
+                    let blob = encode_bsl(items)
+                    let body_json = ba_protocol.ErrorBody.to_json_value(body)
+                    eb_push_lp(mut blob, eb_json_bytes(body_json).view_of())
+                    mut_payload = blob
+                    mut_label = "failed"
+                }
+            },
+        }
+        eb_log(eb.log_quiet, "job ${parsed.job_id} ${mut_label} in ${elapsed_ms} ms")
+        if !mut_config_changed && !std.bytes.eq(eb_config_bytes(eb.config.clone()).view_of(), before_cfg.view_of()) {
+            mut_config_changed = true
+        }
+        let flags = eb_base_flags(eb) | FLAG_HAS_STATUS
+        let mut_flags = flags
+        if mut_ou == 0u8 {
+            mut_flags = mut_flags | FLAG_OK
+        }
+        if eb.state.producer_generation != before_gen {
+            mut_flags = mut_flags | FLAG_SCENE_CHANGED
+        }
+        if mut_config_changed {
+            mut_flags = mut_flags | FLAG_CONFIG_CHANGED
+        }
+        let status_blob = eb_capture_status_blob(mut eb)?
+        let config_blob = Vec.new<u8>()
+        if mut_config_changed {
+            config_blob = eb_config_bytes(eb.config.clone())
+        }
+        let out = Vec.with_capacity<u8>(96u64 + mut_payload.len() + status_blob.len() + config_blob.len())
+        out.push_byte(mut_ou)
+        out.push_u32_le(mut_flags)
+        out.push_u64_le(eb.state.producer_generation)
+        eb_push_lp(mut out, mut_payload.view_of())
+        eb_push_lp(mut out, status_blob.view_of())
+        eb_push_lp(mut out, config_blob.view_of())
+        .Ok(move out)
+    })
+    match res {
+        .Ok(out) => (0i32, out, ""),
+        .Err(e) => (-1i32, Vec.new<u8>(), e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BKU1 binary RPC (eng_exec_bku1)
+// ---------------------------------------------------------------------------
+
+priv fn eb_anim_edit_op(operation: str) -> bool {
+    operation == "anim.keys.set" || operation == "anim.keys.delete" || operation == "anim.track.add" || operation == "anim.clip.set_length" || operation == "anim.clip.set_loop"
+}
+
+priv fn eb_bku1_decode_request(op: u8, id: u32, body: [u8]) -> Result<ba_ui_rpc.Request, str> {
+    let inp = Vec.with_capacity<u8>(12u64 + body.len())
+    inp.push_byte(op)
+    inp.push_byte(0u8)
+    inp.push_byte(0u8)
+    inp.push_byte(0u8)
+    inp.push_u32_le(id)
+    inp.push_u32_le(body.len().to_u32())
+    inp.push_bytes(body)
+    match ba_ui_rpc.Request.decode(inp.view_of(), ba_ui_rpc.HEADER) {
+        .Ok(r) => .Ok(r)
+        .Err(e) => .Err(e.message),
+    }
+}
+
+priv fn eb_bku1_error_frame(id: u32, code: str, message: str, fix_hint: str) -> Vec<u8> {
+    ba_ui_rpc.encode_error_frame(id, code, message, fix_hint)
+}
+
+priv fn eb_bku1_header_frame(id: u32, hdr: std.json.Value) -> Result<Vec<u8>, str> {
+    match ba_ui_rpc.from_header(hdr) {
+        .Ok(resp) => {
+            let empty = Vec.new<u8>()
+            match ba_ui_rpc.Response.encode_frame(resp, id, empty.view_of()) {
+                .Ok(w) => .Ok(w)
+                .Err(e) => .Err(e.message),
+            }
+        },
+        .Err(e) => .Err(e.message),
+    }
+}
+
+priv fn eb_bku1_resp_frame(id: u32, resp: ba_ui_rpc.Response, raw: [u8]) -> Result<Vec<u8>, str> {
+    match ba_ui_rpc.Response.encode_frame(resp, id, raw) {
+        .Ok(w) => .Ok(w)
+        .Err(e) => .Err(e.message),
+    }
+}
+
+priv fn eb_bku1_err_from_command(id: u32, move e: ba_protocol.CommandError) -> Vec<u8> {
+    let body = ba_protocol.CommandError.to_body(move e)
+    let mut_code = body.code.clone()
+    match body.details.clone() {
+        .Some(d) => {
+            match ba_commands.jv.str_at(d, "blood_code") {
+                .Some(s) => mut_code = s.clone()
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    let hint_s: str = match body.fix_hint.clone() {
+        .Some(h) => h.clone()
+        .None => "".clone(),
+    }
+    eb_bku1_error_frame(id, mut_code, body.message.clone(), hint_s)
+}
+
+priv fn eb_bku1_err_value(id: u32, move e: ba_protocol.CommandError) -> std.json.Value {
+    let body = ba_protocol.CommandError.to_body(move e)
+    let err_v = ba_protocol.ErrorBody.to_json_value(body)
+    let hdr = ba_commands.jv.obj()
+    ba_commands.jv.set(mut hdr, "error", err_v)
+    hdr
+}
+
+priv fn eb_cloud_permit_hex32(raw: str) -> bool {
+    if raw.len() != 32u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = raw.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn eb_cloud_permit_for_request(
+    req: ba_protocol.Request,
+    admitted_cmd: str,
+    admitted_params: std.json.Value,
+) -> Option<str> {
+    let is_seq = req.cmd == "render.sequence"
+    let is_frame_farm = req.cmd == "render.frame" && ba_commands.jv.bool_or(admitted_params.clone(), "farm", false)
+    if (!is_seq && !is_frame_farm) || admitted_cmd != req.cmd {
+        return .None
+    }
+    if ba_commands.jv.has_non_null(admitted_params, "worker") {
+        return .None
+    }
+    let req_id: str = match req.id.clone() {
+        .Some(v) => v.clone(),
+        .None => return .None,
+    }
+    if std.text.starts_with(req_id.clone(), "cloud-forward:") {
+        let id = req_id[14u64..req_id.len()].clone()
+        if !eb_cloud_permit_hex32(id) {
+            return .None
+        }
+        return .Some("cloud-forward:${id}")
+    }
+    if std.text.starts_with(req_id.clone(), "cloud-only:") {
+        let id = req_id[11u64..req_id.len()].clone()
+        if !eb_cloud_permit_hex32(id) {
+            return .None
+        }
+        return .Some("cloud-only:${id}")
+    }
+    if std.text.starts_with(req_id.clone(), "cloud:") {
+        let id = req_id[6u64..req_id.len()].clone()
+        if !eb_cloud_permit_hex32(id) {
+            return .None
+        }
+        return .Some("cloud:${id}")
+    }
+    .None
+}
+
+priv fn eb_cloud_permit_is_skip_home(raw: str) -> bool {
+    std.text.starts_with(raw.clone(), "cloud-only:") || std.text.starts_with(raw.clone(), "cloud-forward:")
+}
+
+priv fn eb_parse_cloud_permit_ok(raw: str) -> bool {
+    if raw.len() == 0u64 {
+        return true
+    }
+    let rest: str = if std.text.starts_with(raw, "cloud-forward:") {
+        raw[14u64..raw.len()].clone()
+    } else if std.text.starts_with(raw, "cloud-only:") {
+        raw[11u64..raw.len()].clone()
+    } else if std.text.starts_with(raw, "cloud:") {
+        raw[6u64..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    if rest.len() != 32u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = rest.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn eb_hex32_fill(text: str) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    match ba_commands.jv.hex_decode(text) {
+        .Ok(bytes) => {
+            if bytes.len() == 32u64 {
+                let i: u64 = 0u64
+                while i < 32u64 {
+                    out[i] = bytes[i]
+                    i = i + 1u64
+                }
+            }
+        },
+        .Err(_) => {}
+    }
+    out
+}
+
+priv fn eb_minimal_pin(worker_hex: str, manifest_hex: str) -> ba_farm.RemoteScenePin {
+    let seeder_raw = eb_hex32_fill(worker_hex)
+    let manifest_raw = eb_hex32_fill(manifest_hex)
+    let meta = ba_commands.farm_abi.remote_run.default_scene_meta()
+    ba_farm.RemoteScenePin {
+        manifest_descriptor: Vec.new<u8>(),
+        manifest_sha256: ba_farm.Hash32 { raw: manifest_raw },
+        logical_bytes: 0u64,
+        seeder_id: ba_farm.Hash32 { raw: seeder_raw },
+        shared_volume: false,
+        volume_id: "",
+        provider: "",
+        preset: "",
+        meta: meta,
+        input_bytes_uploaded: 0u64,
+        input_cache_hit_bytes: 0u64,
+        cas_new_bytes: 0u64,
+        cas_reused_bytes: 0u64,
+        sim_slices: .None,
+    }
+}
+
+priv fn eb_bku1_remote_call(mut eb: eb_Box, call: ba_ui_rpc.Call, id: u32) -> Result<Vec<u8>, str> needs { ba_commands.svc.host.CmdEnv } {
+    match call {
+        .RemoteRun { permit, worker, bundle_path, result_path, .. } => {
+            if !eb.config.farm {
+                let e = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, "Remote Blood execution requires farm support enabled in host config (farm: true).")
+                return .Ok(eb_bku1_err_from_command(id, move e))
+            }
+            if !eb_parse_cloud_permit_ok(permit.clone()) {
+                let e = ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, "Invalid cloud permit on binary remote-run request")
+                return .Ok(eb_bku1_err_from_command(id, move e))
+            }
+            if permit.len() > 0u64 && worker.len() > 0u64 {
+                let e = ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, "Cannot combine --worker with a cloud permit.")
+                return .Ok(eb_bku1_err_from_command(id, move e))
+            }
+            let spec = match ba_commands.farm_abi.remote_run.read_input_bundle_spec(bundle_path.clone()) {
+                .Ok(s) => s
+                .Err(e) => {
+                    let msg = "Cannot read BRRB0001 input bundle ${bundle_path}: ${e}"
+                    let ce = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, msg)
+                    return .Ok(eb_bku1_err_from_command(id, move ce))
+                },
+            }
+            let spec_bytes = match ba_commands.farm_abi.remote_run.encode_spec_le(spec) {
+                .Ok(b) => b
+                .Err(e) => {
+                    let ce = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, "Failed to encode BRRB0001 input bundle: ${e}")
+                    return .Ok(eb_bku1_err_from_command(id, move ce))
+                },
+            }
+            let worker_opt: Option<str> = if worker.len() > 0u64 { .Some(worker.clone()) } else { .None }
+            let run_res = ba_commands.render_plan.run_remote_program(eb.opts.runtime_root.clone(), eb.state.session_id.clone(), permit.clone(), worker_opt, spec_bytes.view_of(), bundle_path.clone())
+            let outcome = match run_res {
+                .Ok(o) => o
+                .Err(e) => return .Ok(eb_bku1_err_from_command(id, move e)),
+            }
+            let pin = match outcome.pin.clone() {
+                .Some(p) => p,
+                .None => eb_minimal_pin(outcome.worker.clone(), outcome.scene_path.clone()),
+            }
+            let result = ba_commands.farm_abi.remote_run.RemoteRunResult.Ok {
+                ok: ba_farm.RemoteRunOk {
+                    pin: pin.clone(),
+                    stdout: outcome.stdout.clone(),
+                    artifact_hash: outcome.artifact_hash.clone(),
+                    cache_hit: outcome.cache_hit,
+                    compile_ms: outcome.compile_ms,
+                    exec_ms: outcome.exec_ms,
+                    pack_ms: outcome.pack_ms,
+                    qa_summary: outcome.qa_summary.clone(),
+                },
+            }
+            eb.state.set_remote_scene(eb.engine, pin)
+            eb.state.command_count = std.u64.wrapping_add(eb.state.command_count, 1u64)
+            let encoded = match ba_commands.farm_abi.remote_run.encode_result_le(result) {
+                .Ok(b) => b
+                .Err(e) => {
+                    let ce = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, "Failed to encode BRRR0001 result: ${e}")
+                    return .Ok(eb_bku1_err_from_command(id, move ce))
+                },
+            }
+            let wr_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(result_path.clone(), encoded.clone())
+            match wr_res {
+                .Ok(_) => {}
+                .Err(e) => {
+                    let ce = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, "Failed to write BRRR0001 result to ${result_path}: ${e}")
+                    return .Ok(eb_bku1_err_from_command(id, move ce))
+                },
+            }
+            let resp = ba_ui_rpc.Response.RemoteRun {
+                ok: true,
+                result_bytes: encoded.len(),
+            }
+            let empty = Vec.new<u8>()
+            .Ok(eb_bku1_resp_frame(id, resp, empty.view_of())?)
+        },
+        .PullScene { permit, dest_path, .. } => {
+            if !eb.config.farm {
+                let e = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, "Remote scene pull requires farm support enabled in host config (farm: true).")
+                return .Ok(eb_bku1_err_from_command(id, move e))
+            }
+            let pin_opt = eb.state.active_remote_scene(eb.engine)
+            let pin = match pin_opt {
+                .Some(p) => p
+                .None => {
+                    let msg = "Session '${eb.state.session_id}' has no active pinned remote scene to pull."
+                    let ce = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg)
+                    return .Ok(eb_bku1_err_from_command(id, move ce))
+                },
+            }
+            if !eb_parse_cloud_permit_ok(permit.clone()) {
+                let e = ba_protocol.CommandError.new(ba_protocol.ErrorCode.ValidationError, "Invalid cloud permit on binary remote-run request")
+                return .Ok(eb_bku1_err_from_command(id, move e))
+            }
+            let pin_bytes = match ba_commands.farm_abi.remote_run.encode_pin_le(pin) {
+                .Ok(b) => b
+                .Err(e) => {
+                    let ce = ba_protocol.CommandError.new(ba_protocol.ErrorCode.InternalError, "Failed to encode remote scene pin: ${e}")
+                    return .Ok(eb_bku1_err_from_command(id, move ce))
+                },
+            }
+            let pull_res = ba_commands.render_plan.pull_remote_scene(eb.opts.runtime_root.clone(), eb.state.session_id.clone(), permit.clone(), pin_bytes.view_of(), dest_path.clone())
+            match pull_res {
+                .Ok(pair) => {
+                    let bytes_n = pair.0
+                    let sha = pair.1
+                    let resp = ba_ui_rpc.Response.PullScene {
+                        bytes: bytes_n,
+                        sha256_hex: ba_commands.jv.hex_lower(sha),
+                    }
+                    let empty = Vec.new<u8>()
+                    .Ok(eb_bku1_resp_frame(id, resp, empty.view_of())?)
+                },
+                .Err(e) => .Ok(eb_bku1_err_from_command(id, move e)),
+            }
+        },
+        .RemoteSceneInfo { .. } => {
+            let pin_opt = eb.state.active_remote_scene(eb.engine)
+            let resp: ba_ui_rpc.Response = match pin_opt {
+                .Some(pin) => ba_ui_rpc.Response.RemoteSceneInfo {
+                    pinned: true,
+                    provider: pin.provider.clone(),
+                    preset: pin.preset.clone(),
+                    volume_id: pin.volume_id.clone(),
+                    seeder_hex: ba_commands.farm_abi.remote_run.seeder_hex(pin.clone()),
+                    manifest_hex: ba_commands.farm_abi.remote_run.manifest_hex(pin.clone()),
+                    logical_bytes: pin.logical_bytes,
+                },
+                .None => ba_ui_rpc.Response.RemoteSceneInfo {
+                    pinned: false,
+                    provider: "",
+                    preset: "",
+                    volume_id: "",
+                    seeder_hex: "",
+                    manifest_hex: "",
+                    logical_bytes: 0u64,
+                },
+            }
+            let empty = Vec.new<u8>()
+            .Ok(eb_bku1_resp_frame(id, resp, empty.view_of())?)
+        },
+        _ => .Ok(eb_bku1_error_frame(id, "VALIDATION_ERROR", "Unsupported binary RPC opcode", "")),
+    }
+}
+
+pub fn eng_exec_bku1(eng: u64, op: u8, id: u32, body: [u8], cancel_ptr: u64) -> (i32, Vec<u8>, str) needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    if body.len() < 8u64 {
+        return (-1i32, Vec.new<u8>(), "truncated eng_exec_bku1 body (missing caller_scene_rev)")
+    }
+    let caller_scene_rev = std.bytes.load_u64_le(body, 0u64)
+    let req_body = body[8u64..body.len()]
+    let res = eb_with_box<Vec<u8>>(eng, { mut eb =>
+        let req = match eb_bku1_decode_request(op, id, req_body.to_vec().view_of()) {
+            .Ok(r) => r
+            .Err(msg) => {
+                let hdr = ba_commands.jv.obj()
+                ba_commands.jv.set(mut hdr, "error", ba_commands.jv.str_v(msg))
+                let frame = eb_bku1_header_frame(0u32, hdr)?
+                let out = Vec.with_capacity<u8>(64u64 + frame.len())
+                out.push_u32_le(eb_base_flags(eb))
+                out.push_u64_le(eb.state.producer_generation)
+                eb_push_lp(mut out, frame.view_of())
+                eb_push_lp(mut out, Vec.new<u8>().view_of())
+                return .Ok(move out)
+            },
+        }
+        let before_gen = eb.state.producer_generation
+        let scene_changed = false
+        let ok = false
+        let _ = eb.engine.flush_deferred_eval()
+        let cancel_saved = eb_cancel_set(cancel_ptr)
+        let call_res: Result<(Vec<u8>, bool, bool), str> = eb_bku1_exec_call(mut eb, move req.call, id, caller_scene_rev, cancel_ptr)
+        eb_cancel_restore(cancel_saved.0, cancel_saved.1)
+        let wire_res = call_res
+        let mut_ok = ok
+        let mut_scene = scene_changed
+        let mut_wire = Vec.new<u8>()
+        match wire_res {
+            .Ok(tri) => {
+                mut_wire = tri.0
+                mut_ok = tri.1
+                mut_scene = tri.2
+            },
+            .Err(e) => return .Err(e),
+        }
+        if eb.state.producer_generation != before_gen {
+            mut_scene = true
+        }
+        let flags = eb_base_flags(eb) | FLAG_HAS_STATUS
+        let mut_flags = flags
+        if mut_ok {
+            mut_flags = mut_flags | FLAG_OK
+        }
+        if mut_scene {
+            mut_flags = mut_flags | FLAG_SCENE_CHANGED
+        }
+        let status_blob = eb_capture_status_blob(mut eb)?
+        let out = Vec.with_capacity<u8>(64u64 + mut_wire.len() + status_blob.len())
+        out.push_u32_le(mut_flags)
+        out.push_u64_le(eb.state.producer_generation)
+        eb_push_lp(mut out, mut_wire.view_of())
+        eb_push_lp(mut out, status_blob.view_of())
+        .Ok(move out)
+    })
+    match res {
+        .Ok(out) => (0i32, out, ""),
+        .Err(e) => (-1i32, Vec.new<u8>(), e),
+    }
+}
+
+priv fn eb_bku1_exec_call(mut eb: eb_Box, move call: ba_ui_rpc.Call, id: u32, caller_scene_rev: u64, cancel_ptr: u64) -> Result<(Vec<u8>, bool, bool), str> needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    match call {
+        .RemoteRun { permit, worker, bundle_path, result_path, .. } => {
+            let orig = ba_ui_rpc.Call.RemoteRun { session: "", permit: permit, worker: worker, bundle_path: bundle_path, result_path: result_path }
+            let wire = eb_bku1_remote_call(mut eb, orig, id)?
+            .Ok((wire, true, false))
+        },
+        .PullScene { permit, dest_path, .. } => {
+            let orig = ba_ui_rpc.Call.PullScene { session: "", permit: permit, dest_path: dest_path }
+            let wire = eb_bku1_remote_call(mut eb, orig, id)?
+            .Ok((wire, true, false))
+        },
+        .RemoteSceneInfo { .. } => {
+            let orig = ba_ui_rpc.Call.RemoteSceneInfo { session: "" }
+            let wire = eb_bku1_remote_call(mut eb, orig, id)?
+            .Ok((wire, true, false))
+        },
+        .SessionInfo { want_digest, camera, .. } => {
+            if eb_cancelled(cancel_ptr) {
+                let e = ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, "Cancelled before it ran: the client disconnected")
+                return .Ok((eb_bku1_err_from_command(id, move e), false, false))
+            }
+            let ctx = eb_take_ctx(mut eb)
+            let mut_ctx = ctx
+            let info = ba_commands.core.session.session_info_binary(mut mut_ctx)
+            eb_store_ctx(mut eb, mut mut_ctx)
+            let seq: Option<str> = if want_digest { info.sequence_digest.clone() } else { .None }
+            let _ = camera
+            let resp = ba_ui_rpc.Response.SessionInfo {
+                session_id: info.session_id.clone(),
+                pid: info.pid,
+                producer_generation: info.producer_generation,
+                scene: info.scene.clone(),
+                filepath: info.filepath.clone(),
+                dirty: info.dirty,
+                sequence_digest: seq,
+            }
+            let empty = Vec.new<u8>()
+            let wire = eb_bku1_resp_frame(id, resp, empty.view_of())?
+            .Ok((wire, true, false))
+        },
+        .RenderFrame { frame, width, height, percentage, samples, engine, device, file_format, film_transparent, camera, scene, passes, path, use_cache, .. } => {
+            let _ = passes
+            ba_commands.handlers.session.work_started(mut eb.state)
+            if eb_cancelled(cancel_ptr) {
+                ba_commands.handlers.session.work_finished(mut eb.state)
+                let e = ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, "Cancelled before it ran: the client disconnected")
+                return .Ok((eb_bku1_err_from_command(id, move e), false, false))
+            }
+            let path_s: str = match path.clone() { .Some(p) => p.clone(), .None => "".clone() }
+            let cam_s: str = match camera.clone() { .Some(c) => c.clone(), .None => "".clone() }
+            let scene_s: str = match scene.clone() { .Some(s) => s.clone(), .None => "".clone() }
+            let rf = ba_commands.render.sequence.BinaryRenderFrameReq {
+                frame: frame,
+                width: width,
+                height: height,
+                percentage: percentage,
+                samples: samples,
+                engine_tag: engine,
+                device_tag: device,
+                format_tag: file_format,
+                denoise: true,
+                film_transparent: film_transparent,
+                path: path_s,
+                camera: cam_s,
+                preset: "",
+                use_cache: use_cache,
+                scene: scene_s,
+            }
+            let ctx = eb_take_ctx(mut eb)
+            let mut_ctx = ctx
+            let res = ba_commands.render.sequence.render_frame_binary(mut mut_ctx, rf)
+            eb_store_ctx(mut eb, mut mut_ctx)
+            ba_commands.handlers.session.work_finished(mut eb.state)
+            match res {
+                .Ok(rep) => {
+                    let resp = ba_ui_rpc.Response.RenderFrame {
+                        path: rep.path.clone(),
+                        frame: rep.frame,
+                        width: rep.width,
+                        height: rep.height,
+                        file_format: file_format,
+                        bytes: rep.bytes,
+                        producer_generation: rep.producer_generation,
+                        cached: rep.cached,
+                    }
+                    let empty = Vec.new<u8>()
+                    let wire = eb_bku1_resp_frame(id, resp, empty.view_of())?
+                    .Ok((wire, true, false))
+                },
+                .Err(e) => .Ok((eb_bku1_err_from_command(id, move e), false, false)),
+            }
+        },
+        .RenderSequence { start, end, step, frames, width, height, percentage, samples, engine, device, file_format, film_transparent, camera, scene, passes, output_dir, use_cache, .. } => {
+            let _ = (percentage, passes, use_cache)
+            ba_commands.handlers.session.work_started(mut eb.state)
+            if eb_cancelled(cancel_ptr) {
+                ba_commands.handlers.session.work_finished(mut eb.state)
+                let e = ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, "Cancelled before it ran: the client disconnected")
+                return .Ok((eb_bku1_err_from_command(id, move e), false, false))
+            }
+            let out_dir_s: str = match output_dir.clone() { .Some(d) => d.clone(), .None => "".clone() }
+            let cam_s: str = match camera.clone() { .Some(c) => c.clone(), .None => "".clone() }
+            let scene_s: str = match scene.clone() { .Some(s) => s.clone(), .None => "".clone() }
+            let sr = ba_commands.render.sequence.BinaryRenderSequenceReq {
+                out_dir: out_dir_s,
+                frames: frames.clone(),
+                frame_start: match start { .Some(v) => v, .None => 0i32 },
+                frame_end: match end { .Some(v) => v, .None => 0i32 },
+                frame_step: match step { .Some(v) => v, .None => 0i32 },
+                width: width,
+                height: height,
+                samples: samples,
+                engine_tag: engine,
+                device_tag: device,
+                format_tag: file_format,
+                denoise: true,
+                film_transparent: film_transparent,
+                camera: cam_s,
+                encode_mp4: "",
+                audio: "",
+                scene: scene_s,
+            }
+            let ctx = eb_take_ctx(mut eb)
+            let mut_ctx = ctx
+            let res = ba_commands.render.sequence.render_sequence_binary(mut mut_ctx, sr)
+            eb_store_ctx(mut eb, mut mut_ctx)
+            ba_commands.handlers.session.work_finished(mut eb.state)
+            match res {
+                .Ok(rep) => {
+                    let digest = rep.sequence_digest.clone()
+                    let out_frames = Vec.new<ba_ui_rpc.RenderedFrame>()
+                    for f in rep.frames.clone() {
+                        out_frames.push(ba_ui_rpc.RenderedFrame {
+                            frame: f.frame,
+                            path: f.path.clone(),
+                            cached: false,
+                        })
+                    }
+                    let frame_count = rep.frame_count
+                    let rendered = rep.frames_rendered
+                    let cached_n = if frame_count > rendered { frame_count - rendered } else { 0u64 }
+                    let resp = ba_ui_rpc.Response.RenderSequence {
+                        sequence_digest: digest,
+                        producer_generation: eb.state.producer_generation,
+                        cached_count: cached_n.to_u32(),
+                        rendered_count: rendered.to_u32(),
+                        frames: out_frames,
+                    }
+                    let empty = Vec.new<u8>()
+                    let wire = eb_bku1_resp_frame(id, resp, empty.view_of())?
+                    .Ok((wire, true, false))
+                },
+                .Err(e) => .Ok((eb_bku1_err_from_command(id, move e), false, false)),
+            }
+        },
+        .ProgramRun { mode, program, cwd, inputs, args, denoise, include_qa, .. } => {
+            ba_commands.handlers.session.work_started(mut eb.state)
+            if eb_cancelled(cancel_ptr) {
+                ba_commands.handlers.session.work_finished(mut eb.state)
+                let e = ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, "Cancelled before it ran: the client disconnected")
+                return .Ok((eb_bku1_err_from_command(id, move e), false, false))
+            }
+            let arg_pairs = Vec.new<(str, str)>()
+            for a in args.clone() {
+                arg_pairs.push((a.key.clone(), a.value.clone()))
+            }
+            let preq = ba_commands.handlers.blood.BinaryProgramRunReq {
+                mode: mode,
+                program: program.clone(),
+                cwd: cwd.clone(),
+                inputs: inputs.clone(),
+                args: arg_pairs,
+                denoise: denoise,
+                include_qa: include_qa,
+            }
+            let b_doc = eb.engine.doc_generation()
+            let b_rev = eb.engine.snapshot().revision
+            let b_touch = eb.state.script_touch_epoch
+            let ctx = eb_take_ctx(mut eb)
+            let mut_ctx = ctx
+            let res = ba_commands.handlers.blood.program_run_binary(mut mut_ctx, preq)
+            if res is .Ok(_) {
+                mut_ctx.state.command_count = std.u64.wrapping_add(mut_ctx.state.command_count, 1u64)
+            }
+            eb_store_ctx(mut eb, mut mut_ctx)
+            if eb.engine.doc_generation() != b_doc || eb.engine.snapshot().revision != b_rev || eb.state.script_touch_epoch != b_touch {
+                eb.playback.invalidate()
+            }
+            ba_commands.handlers.session.work_finished(mut eb.state)
+            match res {
+                .Ok(rep) => {
+                    let resp = ba_ui_rpc.Response.ProgramRun {
+                        cache_hit: rep.cache_hit,
+                        compile_ms: rep.compile_ms,
+                        dlopen_exec_ms: rep.dlopen_exec_ms,
+                        sync_ms: rep.sync_ms,
+                        flush_ms: rep.flush_ms,
+                        worker_render_ms: rep.worker_render_ms,
+                        worker_pid: rep.worker_pid,
+                        artifact_hash: rep.artifact_hash.clone(),
+                    }
+                    let empty = Vec.new<u8>()
+                    let wire = eb_bku1_resp_frame(id, resp, empty.view_of())?
+                    .Ok((wire, true, false))
+                },
+                .Err(e) => .Ok((eb_bku1_err_from_command(id, move e), false, false)),
+            }
+        },
+        .SetFrame { frame, .. } => {
+            ba_commands.handlers.session.work_started(mut eb.state)
+            let ctx = eb_take_ctx(mut eb)
+            let mut_ctx = ctx
+            let res = ba_commands.handlers.watch.set_frame(mut mut_ctx, frame, 0.0f32)
+            eb_store_ctx(mut eb, mut mut_ctx)
+            ba_commands.handlers.session.work_finished(mut eb.state)
+            match res {
+                .Ok(_) => {
+                    eb.playback.frame_changed()
+                    let hdr = ba_commands.jv.obj()
+                    ba_commands.jv.set(mut hdr, "frame", ba_commands.jv.i32_v(frame))
+                    ba_commands.jv.set(mut hdr, "scene_revision", ba_commands.jv.u64_v(std.u64.saturating_add(caller_scene_rev, 1u64)))
+                    let wire = eb_bku1_header_frame(id, hdr)?
+                    .Ok((wire, true, true))
+                },
+                .Err(e) => {
+                    eb.playback.invalidate()
+                    let hdr = eb_bku1_err_value(id, e)
+                    let wire = eb_bku1_header_frame(id, hdr)?
+                    .Ok((wire, false, false))
+                },
+            }
+        },
+        .AnimKeysList { .. } => {
+            let p = ba_commands.jv.obj()
+            let lreq = ba_protocol.Request.new("anim.keys.list", move p)
+            match eb.handlers.clone().admit(lreq.cmd.clone(), lreq.params.clone(), eb.specs) {
+                .Ok(adm) => {
+                    let resp = eb_dispatch(mut eb, lreq, adm)
+                    let hdr = ba_commands.jv.obj()
+                    let is_ok_resp = resp.ok
+                    match resp.error.clone() {
+                        .Some(err) => {
+                            ba_commands.jv.set(mut hdr, "error", ba_protocol.ErrorBody.to_json_value(err))
+                            let wire = eb_bku1_header_frame(id, hdr)?
+                            .Ok((wire, false, false))
+                        },
+                        .None => {
+                            let result_v = match resp.result.clone() { .Some(v) => v.clone(), .None => ba_commands.jv.null_v() }
+                            let _ = is_ok_resp
+                            let wire = eb_bku1_header_frame(id, result_v)?
+                            .Ok((wire, true, false))
+                        },
+                    }
+                },
+                .Err(e) => {
+                    let hdr = eb_bku1_err_value(id, e)
+                    let wire = eb_bku1_header_frame(id, hdr)?
+                    .Ok((wire, false, false))
+                },
+            }
+        },
+        .AnimKeysEdit { operation, input, .. } => {
+            if !eb_anim_edit_op(operation.clone()) {
+                let hdr = ba_commands.jv.obj()
+                ba_commands.jv.set(mut hdr, "error", ba_commands.jv.str_v("unknown anim.keys.edit operation"))
+                let wire = eb_bku1_header_frame(id, hdr)?
+                return .Ok((wire, false, false))
+            }
+            let params = input.to_json()
+            let lreq = ba_protocol.Request.new(operation.clone(), move params)
+            match eb.handlers.clone().admit(lreq.cmd.clone(), lreq.params.clone(), eb.specs) {
+                .Ok(adm) => {
+                    ba_commands.handlers.session.work_started(mut eb.state)
+                    let resp = eb_dispatch(mut eb, lreq, adm)
+                    ba_commands.handlers.session.work_finished(mut eb.state)
+                    match resp.error.clone() {
+                        .Some(err) => {
+                            let hdr = ba_commands.jv.obj()
+                            ba_commands.jv.set(mut hdr, "error", ba_protocol.ErrorBody.to_json_value(err))
+                            let wire = eb_bku1_header_frame(id, hdr)?
+                            .Ok((wire, false, false))
+                        },
+                        .None => {
+                            eb.playback.invalidate()
+                            let result_v = match resp.result.clone() { .Some(v) => v.clone(), .None => ba_commands.jv.null_v() }
+                            if result_v.is_object() {
+                                ba_commands.jv.remove(mut result_v, "scene_revision")
+                            }
+                            let hdr = ba_commands.jv.obj()
+                            ba_commands.jv.set(mut hdr, "anim_edit", ba_commands.jv.bool_v(true))
+                            ba_commands.jv.set(mut hdr, "result", result_v)
+                            ba_commands.jv.set(mut hdr, "scene_revision", ba_commands.jv.u64_v(std.u64.saturating_add(caller_scene_rev, 1u64)))
+                            let wire = eb_bku1_header_frame(id, hdr)?
+                            .Ok((wire, true, true))
+                        },
+                    }
+                },
+                .Err(e) => {
+                    let hdr = eb_bku1_err_value(id, e)
+                    let wire = eb_bku1_header_frame(id, hdr)?
+                    .Ok((wire, false, false))
+                },
+            }
+        },
+        .ExtList { .. } => {
+            let hdr = ba_commands.jv.obj()
+            let arr = ba_commands.jv.arr()
+            ba_commands.jv.set(mut hdr, "extensions", arr)
+            let wire = eb_bku1_header_frame(id, hdr)?
+            .Ok((wire, true, false))
+        },
+        .ExtPanel { .. } | .ExtOverlay { .. } | .ExtInvoke { .. } => {
+            let hdr = ba_commands.jv.obj()
+            ba_commands.jv.set(mut hdr, "error", ba_commands.jv.str_v("v1 JavaScript extensions have been removed; use ba-ext v2 native Blood extensions"))
+            let wire = eb_bku1_header_frame(id, hdr)?
+            .Ok((wire, false, false))
+        },
+        _ => .Ok((eb_bku1_error_frame(id, "VALIDATION_ERROR", "Unsupported binary RPC opcode", ""), false, false)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Observer sampling (eng_observe)
+// ---------------------------------------------------------------------------
+
+priv fn eb_observe_cursor_remove(mut eb: eb_Box, cursor_id: u64) {
+    let out = Vec.new<eb_Cursor>()
+    for c in eb.observe_cursors.clone() {
+        if c.id != cursor_id {
+            out.push(c.clone())
+        }
+    }
+    eb.observe_cursors = out
+}
+
+priv fn eb_observe_cursor_advance(mut eb: eb_Box, cursor_id: u64, next: ba_commands.handlers.watch.Snapshot, revision: u64) -> Result<Option<std.json.Value>, str> {
+    let idx: i64 = -1i64
+    let i: u64 = 0u64
+    while i < eb.observe_cursors.len() {
+        if eb.observe_cursors[i].id == cursor_id {
+            idx = i.to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    let cursor = ba_commands.handlers.watch.Cursor.new()
+    let seen: Option<u64> = .None
+    let mut_cursor = cursor
+    let mut_seen = seen
+    if idx >= 0i64 {
+        let rec = eb.observe_cursors[idx.to_u64()].clone()
+        mut_cursor = rec.cursor.clone()
+        mut_seen = rec.seen.clone()
+    }
+    let committed = match mut_seen {
+        .Some(prev) => prev != revision
+        .None => true,
+    }
+    let delta_res = mut_cursor.advance_after(next.clone(), committed)
+    let delta = match delta_res {
+        .Ok(d) => d
+        .Err(e) => return .Err(e),
+    }
+    if idx >= 0i64 {
+        eb.observe_cursors[idx.to_u64()] = eb_Cursor {
+            id: cursor_id,
+            cursor: mut_cursor,
+            seen: .Some(revision),
+        }
+    } else {
+        eb.observe_cursors.push(eb_Cursor {
+            id: cursor_id,
+            cursor: mut_cursor,
+            seen: .Some(revision),
+        })
+    }
+    .Ok(delta)
+}
+
+pub fn eng_observe(eng: u64, read_bin: [u8], revision: u64, cancel_ptr: u64) -> (i32, Vec<u8>, str) needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    let res = eb_with_box<Vec<u8>>(eng, { mut eb =>
+        let r = eb_reader(read_bin)
+        let kind = r.u8()?
+        let args = r.lp()?
+        if kind == 4u8 {
+            if args.len() != 8u64 {
+                return .Err("invalid ReleaseCursor args length ${args.len()}")
+            }
+            let cursor_id = std.bytes.load_u64_le(args.view_of(), 0u64)
+            eb_observe_cursor_remove(mut eb, cursor_id)
+            return .Ok(Vec.new<u8>())
+        }
+        if eb_cancelled(cancel_ptr) {
+            return .Err("observer cancelled")
+        }
+        let cancel_saved = eb_cancel_set(cancel_ptr)
+        defer { eb_cancel_restore(cancel_saved.0, cancel_saved.1) }
+        let flush_res = eb.engine.flush_deferred_eval()
+        match flush_res {
+            .Ok(_) => {}
+            .Err(e) => return .Err(ba_commands.dom.ShimError.to_str(e)),
+        }
+        let header_bytes = Vec.new<u8>()
+        let payload_bytes = Vec.new<u8>()
+        let mut_header = header_bytes
+        let mut_payload = payload_bytes
+        if kind == 0u8 {
+            let cursor_id: u64 = 0u64
+            if args.len() == 8u64 {
+                cursor_id = std.bytes.load_u64_le(args.view_of(), 0u64)
+            } else if args.len() == 0u64 {
+                cursor_id = 0u64
+            } else {
+                return .Err("invalid Scene observe args length ${args.len()}")
+            }
+            let next_res = eb.playback.sample(eb.engine)
+            let next = match next_res {
+                .Ok(s) => s
+                .Err(e) => return .Err(e),
+            }
+            let delta: Option<std.json.Value> = .None
+            if cursor_id == 0u64 {
+                let cur = ba_commands.handlers.watch.Cursor.new()
+                let dres = cur.advance_after(next.clone(), true)
+                match dres {
+                    .Ok(d) => delta = d
+                    .Err(e) => return .Err(e),
+                }
+            } else {
+                let dres = eb_observe_cursor_advance(mut eb, cursor_id, next.clone(), revision)
+                match dres {
+                    .Ok(d) => delta = d
+                    .Err(e) => return .Err(e),
+                }
+            }
+            match delta {
+                .Some(header0) => {
+                    let hdr = header0.clone()
+                    let mut_hdr = hdr
+                    ba_commands.jv.set(mut mut_hdr, "scene_revision", ba_commands.jv.u64_v(revision))
+                    let cam_v = ba_commands.jv.get_or_null(mut_hdr.clone(), "camera")
+                    if !cam_v.is_null() && !ba_commands.jv.has(mut_hdr.clone(), "cameras") {
+                        let cams = ba_commands.jv.get_or_null(next.scene.clone(), "cameras")
+                        ba_commands.jv.set(mut mut_hdr, "_bku1_cameras", cams)
+                    }
+                    let meshes_v = ba_commands.jv.get_or_null(mut_hdr.clone(), "meshes")
+                    let meshes = ba_commands.jv.items(meshes_v)
+                    mut_payload.push_u32_le(meshes.len().to_u32())
+                    for desc in meshes {
+                        let hash_res = ba_ui_rpc.hash(ba_commands.jv.get_or_null(desc.clone(), "mesh_hash"))
+                        let hash = match hash_res {
+                            .Ok(h) => h
+                            .Err(e) => return .Err(e.message),
+                        }
+                        let key = ba_commands.jv.str_at(desc.clone(), "mesh_hash") ?? ""
+                        let bytes_opt = next.meshes.get_cloned(key.clone())
+                        let bytes = match bytes_opt {
+                            .Some(b) => b
+                            .None => return .Err("missing mesh blob ${key}"),
+                        }
+                        mut_payload.push_bytes(hash)
+                        eb_push_lp(mut mut_payload, bytes.view_of())
+                    }
+                    mut_header = eb_json_bytes(mut_hdr)
+                },
+                .None => {},
+            }
+        } else if kind == 1u8 {
+            let range = ba_protocol.Range.default()
+            let mut_range = range
+            if args.len() == 0u64 {
+                // defaults: all None
+            } else if args.len() == 12u64 {
+                let ar = eb_reader(args.view_of())
+                let hs = ar.u8()? != 0u8
+                let s = ar.i32()?
+                let he = ar.u8()? != 0u8
+                let e = ar.i32()?
+                let hk = ar.u8()? != 0u8
+                let k = ar.u8()? != 0u8
+                mut_range = ba_protocol.Range {
+                    frame_start: if hs { .Some(s) } else { .None },
+                    frame_end: if he { .Some(e) } else { .None },
+                    include_skin: if hk { .Some(k) } else { .None },
+                }
+            } else {
+                return .Err("invalid PlaybackPack args length ${args.len()}")
+            }
+            let ctx = eb_take_ctx(mut eb)
+            let mut_ctx = ctx
+            let pack_res = ba_commands.handlers.playback.capture(mut mut_ctx.engine, mut_range)
+            eb_store_ctx(mut eb, mut mut_ctx)
+            let pack = match pack_res {
+                .Ok(p) => p
+                .Err(e) => return .Err(e.message),
+            }
+            let mut_hdr = pack.header.clone()
+            ba_commands.jv.set(mut mut_hdr, "scene_revision", ba_commands.jv.u64_v(revision))
+            mut_header = eb_json_bytes(mut_hdr)
+            mut_payload = pack.bytes.clone()
+        } else if kind == 2u8 {
+            let params: std.json.Value = if args.len() == 0u64 {
+                ba_commands.jv.obj()
+            } else {
+                match ba_commands.jv.parse_bytes(args.view_of()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let ctx = eb_take_ctx(mut eb)
+            let mut_ctx = ctx
+            let res = ba_commands.HandlerRegistry.dispatch_ctx(eb.handlers.clone(), "scene.lint", params, mut mut_ctx)
+            eb_store_ctx(mut eb, mut mut_ctx)
+            match res {
+                .Ok(val) => {
+                    mut_header = eb_json_bytes(val)
+                },
+                .Err(e) => return .Err(e.message),
+            }
+        } else if kind == 3u8 {
+            let params: std.json.Value = if args.len() == 0u64 {
+                ba_commands.jv.obj()
+            } else {
+                match ba_commands.jv.parse_bytes(args.view_of()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let png = Vec.new<u8>()
+            let mut_png = png
+            if eb.engine.gpu_enabled() && !ba_commands.render_executor.enabled() {
+                let settings = ba_commands.render.dispatch.watch_preview_options(params)
+                let ctx = eb_take_ctx(mut eb)
+                let mut_ctx = ctx
+                let res = ba_commands.render.dispatch.watch_preview_rgba8(mut mut_ctx, settings)
+                eb_store_ctx(mut eb, mut mut_ctx)
+                let rgba_pair = match res {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e.message),
+                }
+                let enc_res: Result<Vec<u8>, ba_imaging.Error> = try ba_imaging.encode_png_rgba8(rgba_pair.0, rgba_pair.1, rgba_pair.2.view_of(), ba_imaging.PngChannels.Rgba)
+                match enc_res {
+                    .Ok(b) => mut_png = b
+                    .Err(e) => return .Err(std.text.show(e)),
+                }
+            } else {
+                let ctx = eb_take_ctx(mut eb)
+                let mut_ctx = ctx
+                let res = ba_commands.render_executor.dispatch(mut mut_ctx, ba_commands.svc.types.RenderOp.Preview, params, .None)
+                eb_store_ctx(mut eb, mut mut_ctx)
+                let result = match res {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e.message),
+                }
+                let png_b64 = match ba_commands.jv.str_at(result, "png") {
+                    .Some(s) => s.clone()
+                    .None => return .Err("no preview"),
+                }
+                match ba_commands.jv.base64_decode(png_b64) {
+                    .Ok(b) => mut_png = b
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let hdr = ba_commands.jv.obj()
+            ba_commands.jv.set(mut hdr, "png_bytes", ba_commands.jv.u64_v(mut_png.len()))
+            mut_header = eb_json_bytes(hdr)
+            mut_payload = mut_png
+        } else {
+            return .Err("unknown observe kind ${kind}")
+        }
+        let out = Vec.with_capacity<u8>(24u64 + mut_header.len() + mut_payload.len())
+        out.push_byte(kind)
+        out.push_u64_le(revision)
+        eb_push_lp(mut out, mut_header.view_of())
+        eb_push_lp(mut out, mut_payload.view_of())
+        .Ok(move out)
+    })
+    match res {
+        .Ok(out) => (0i32, out, ""),
+        .Err(e) => (1i32, Vec.new<u8>(), e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preloaded Blood plugin execution (eng_run_blood)
+// ---------------------------------------------------------------------------
+
+pub fn eng_run_blood(eng: u64, plugin_bin: [u8]) -> (i32, Vec<u8>, str) needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    let res = eb_with_box<Vec<u8>>(eng, { mut eb =>
+        let r = eb_reader(plugin_bin)
+        let is_direct = r.u8()? != 0u8
+        let entry_fn = r.u64()?
+        let thread_enter_fn = r.u64()?
+        let thread_leave_fn = r.u64()?
+        let cdylib_trap_fn = r.u64()?
+        let last_trap_code_fn = r.u64()?
+        let last_trap_msg_fn = r.u64()?
+        let plugin_path = r.lp_str()?
+        let raw_req = r.lp()?
+        let cancel_ptr: u64 = if r.remaining() >= 8u64 { r.u64()? } else { 0u64 }
+        let req_res: Result<ba_protocol.Request, str> = if raw_req.len() == 0u64 {
+            let p = ba_commands.jv.obj()
+            ba_commands.jv.set(mut p, "plugin", ba_commands.jv.str_v(plugin_path.clone()))
+            .Ok(ba_protocol.Request.new("program.run", move p))
+        } else {
+            match ba_protocol.Request.decode(raw_req.view_of()) {
+                .Ok(v) => .Ok(v)
+                .Err(e) => .Err("invalid legacy request: ${e}"),
+            }
+        }
+        let req = match req_res {
+            .Ok(v) => v
+            .Err(e) => return .Err(e),
+        }
+        let mut_req = req
+        if plugin_path.len() > 0u64 && mut_req.params.is_object() {
+            let cur_plugin = ba_commands.jv.str_at(mut_req.params.clone(), "plugin")
+            let missing = match cur_plugin {
+                .Some(s) => s.len() == 0u64
+                .None => true,
+            }
+            if missing {
+                ba_commands.jv.set(mut mut_req.params, "plugin", ba_commands.jv.str_v(plugin_path.clone()))
+            }
+        }
+        let preloaded = ba_commands.state.PreloadedBloodPlugin {
+            is_direct: is_direct,
+            entry_fn: entry_fn,
+            thread_enter_fn: thread_enter_fn,
+            thread_leave_fn: thread_leave_fn,
+            cdylib_trap_fn: cdylib_trap_fn,
+            last_trap_code_fn: last_trap_code_fn,
+            last_trap_msg_fn: last_trap_msg_fn,
+        }
+        ba_commands.handlers.blood.set_preloaded_plugin(mut eb.state, plugin_path.clone(), preloaded)
+        let mut_config_changed = eb_refresh_config(mut eb)
+        let before_cfg = eb_config_bytes(eb.config.clone())
+        let _ = eb.engine.flush_deferred_eval()
+        let before_gen = eb.state.producer_generation
+        let b_doc = eb.engine.doc_generation()
+        let b_rev = eb.engine.snapshot().revision
+        let b_touch = eb.state.script_touch_epoch
+        ba_commands.handlers.session.work_started(mut eb.state)
+        let cancel_saved = eb_cancel_set(cancel_ptr)
+        let response = if eb_cancelled(cancel_ptr) {
+            let e = ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, "Cancelled before it ran: the client disconnected")
+            ba_protocol.Response.err_body(mut_req.id.clone(), ba_protocol.CommandError.to_body(move e), 0.0f64)
+        } else {
+            match eb.handlers.clone().admit(mut_req.cmd.clone(), mut_req.params.clone(), eb.specs) {
+                .Ok(adm) => eb_dispatch(mut eb, mut_req.clone(), adm.queued_now()),
+                .Err(e) => ba_protocol.Response.err_body(mut_req.id.clone(), ba_protocol.CommandError.to_body(move e), 0.0f64),
+            }
+        }
+        eb_cancel_restore(cancel_saved.0, cancel_saved.1)
+        eb.state.preloaded_plugin = .None
+        ba_commands.handlers.session.work_finished(mut eb.state)
+        if eb.engine.doc_generation() != b_doc || eb.engine.snapshot().revision != b_rev || eb.state.script_touch_epoch != b_touch {
+            eb.playback.invalidate()
+        }
+        let scene_changed = before_gen != eb.state.producer_generation
+        if !mut_config_changed && !std.bytes.eq(eb_config_bytes(eb.config.clone()).view_of(), before_cfg.view_of()) {
+            mut_config_changed = true
+        }
+        let built = ba_protocol.Response.with_build(response, ba_spec.BUILD_COMMIT)
+        eb_encode_cmd_reply(mut eb, built, scene_changed, mut_config_changed)
+    })
+    match res {
+        .Ok(out) => (0i32, out, ""),
+        .Err(e) => (-1i32, Vec.new<u8>(), e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packed job history (BJHB v1/v2) and checkpoint parking (eng_checkpoint)
+// ---------------------------------------------------------------------------
+
+priv const eb_HISTORY_FORMAT: str = "ba-jobs/1"
+
+priv fn eb_now_secs() -> f64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    if now.ns > 0i64 {
+        return now.ns.to_f64() / 1000000000.0f64
+    }
+    std.sys.Clock.now().to_f64() / 1000000000.0f64
+}
+
+priv fn eb_job_state_str(state: u8) -> str {
+    if state == 0u8 { return "queued" }
+    if state == 1u8 { return "running" }
+    if state == 2u8 { return "succeeded" }
+    if state == 3u8 { return "failed" }
+    if state == 4u8 { return "cancelled" }
+    "failed"
+}
+
+priv fn eb_job_kind_str(kind: u8) -> str {
+    if kind == 1u8 { return "selftest" }
+    "command"
+}
+
+priv fn eb_job_state_u8(id: str, raw: str) -> Result<u8, str> {
+    let norm = ba_commands.handlers.jobs.normalize_state(raw)
+    if norm == "queued" { return .Ok(0u8) }
+    if norm == "running" { return .Ok(1u8) }
+    if norm == "succeeded" { return .Ok(2u8) }
+    if norm == "failed" { return .Ok(3u8) }
+    if norm == "cancelled" || norm == "canceled" { return .Ok(4u8) }
+    .Err("job history: job '${id}' has unknown state '${raw}'")
+}
+
+priv fn eb_job_kind_u8(id: str, raw: str) -> Result<u8, str> {
+    if raw == "command" { return .Ok(0u8) }
+    if raw == "selftest" { return .Ok(1u8) }
+    .Err("job history: job '${id}' has unknown kind '${raw}'")
+}
+
+priv fn eb_i64_to_i32(v: i64) -> i32 {
+    if v > 2147483647i64 { 2147483647i32 }
+    else if v < -2147483648i64 { -2147483648i32 }
+    else { v.to_i32() }
+}
+
+priv fn eb_encode_bjhb(meta: std.json.Value) -> Result<Vec<u8>, str> needs { std.sys.Clock } {
+    let inner = ba_commands.jv.get(meta.clone(), "job_history")
+    let history: std.json.Value = match inner {
+        .Some(v) => v.clone()
+        .None => meta.clone(),
+    }
+    match ba_commands.jv.str_at(history.clone(), "format") {
+        .Some(f) => {
+            if f != eb_HISTORY_FORMAT {
+                return .Err("job history: unsupported format '${f}' (this build writes '${eb_HISTORY_FORMAT}')")
+            }
+        },
+        .None => return .Err("job history: expected a '${eb_HISTORY_FORMAT}' checkpoint or 'job_history'"),
+    }
+    let jobs_opt = ba_commands.jv.get(history.clone(), "jobs")
+    let jobs: Vec<std.json.Value> = match jobs_opt {
+        .Some(v) => match v.clone() {
+            .List { .. } => ba_commands.jv.items(v),
+            _ => return .Err("job history: missing 'jobs' array"),
+        },
+        .None => return .Err("job history: missing 'jobs' array"),
+    }
+    let next_id = ba_commands.jv.u64_at(history.clone(), "next_id") ?? 0u64
+    let next_seq_raw = ba_commands.jv.u64_at(history.clone(), "next_seq") ?? jobs.len()
+    let next_seq = if next_seq_raw < next_id { next_id } else { next_seq_raw }
+    let out = Vec.with_capacity<u8>(64u64 + jobs.len() * 64u64)
+    out.push_byte(66u8)
+    out.push_byte(74u8)
+    out.push_byte(72u8)
+    out.push_byte(66u8)
+    out.push_u32_le(2u32)
+    out.push_u64_le(next_seq)
+    out.push_u32_le(jobs.len().to_u32())
+    for row in jobs {
+        let id = ba_commands.jv.str_at(row.clone(), "id") ?? ""
+        let cmd = ba_commands.jv.str_at(row.clone(), "cmd") ?? ""
+        let state_s = match ba_commands.jv.str_at(row.clone(), "state") {
+            .Some(s) => s.clone()
+            .None => return .Err("job history: job '${id}' is missing 'state'"),
+        }
+        let state = eb_job_state_u8(id.clone(), state_s.clone())?
+        let kind_s = match ba_commands.jv.str_at(row.clone(), "kind") {
+            .Some(s) => s.clone()
+            .None => return .Err("job history: job '${id}' is missing 'kind'"),
+        }
+        let kind = eb_job_kind_u8(id.clone(), kind_s.clone())?
+        let created_f = ba_commands.jv.f64_at(row.clone(), "created_at") ?? 0.0f64
+        let created_ms = std.f64.round(created_f * 1000.0f64).to_u64()
+        let started_ms = match ba_commands.jv.f64_at(row.clone(), "started_at") {
+            .Some(s) => std.f64.round(s * 1000.0f64).to_u64()
+            .None => 0u64,
+        }
+        let finished_ms = match ba_commands.jv.f64_at(row.clone(), "finished_at") {
+            .Some(s) => std.f64.round(s * 1000.0f64).to_u64()
+            .None => 0u64,
+        }
+        let progress = ba_commands.jv.f64_at(row.clone(), "progress") ?? 0.0f64
+        let stage = ba_commands.jv.str_at(row.clone(), "stage") ?? ""
+        let name = ba_commands.jv.str_at(row.clone(), "name") ?? ""
+        let res_v = ba_commands.jv.get_or_null(row.clone(), "result")
+        let raw_result = Vec.new<u8>()
+        if !res_v.is_null() {
+            raw_result = eb_json_bytes(res_v)
+        }
+        let err_v = ba_commands.jv.get_or_null(row.clone(), "error")
+        let raw_error = Vec.new<u8>()
+        if !err_v.is_null() {
+            raw_error = eb_json_bytes(err_v)
+        }
+        let par_v = ba_commands.jv.get_or_null(row.clone(), "params")
+        let raw_params = Vec.new<u8>()
+        if !par_v.is_null() {
+            raw_params = eb_json_bytes(par_v)
+        }
+        eb_push_str(mut out, id.clone())
+        eb_push_str(mut out, cmd.clone())
+        out.push_byte(state)
+        out.push_byte(kind)
+        out.push_u64_le(created_ms)
+        out.push_u64_le(started_ms)
+        out.push_u64_le(finished_ms)
+        out.push_u64_le(std.f64.to_bits(progress))
+        eb_push_str(mut out, stage.clone())
+        eb_push_str(mut out, name.clone())
+        eb_push_lp(mut out, raw_result.view_of())
+        eb_push_lp(mut out, raw_error.view_of())
+        eb_push_lp(mut out, raw_params.view_of())
+        let ev_v = ba_commands.jv.get_or_null(row.clone(), "events")
+        let ev_items = ba_commands.jv.items(ev_v)
+        out.push_u32_le(ev_items.len().to_u32())
+        for ev in ev_items {
+            eb_push_lp(mut out, eb_json_bytes(ev).view_of())
+        }
+        let frames_done = eb_i64_to_i32(ba_commands.jv.i64_at(row.clone(), "frames_done") ?? 0i64)
+        let total_frames = eb_i64_to_i32(ba_commands.jv.i64_at(row.clone(), "total_frames") ?? 0i64)
+        let last_frame = eb_i64_to_i32(ba_commands.jv.i64_at(row.clone(), "last_frame") ?? 0i64)
+        let cancel_req = match ba_commands.jv.bool_at(row.clone(), "cancel_requested") {
+            .Some(b) => b
+            .None => state == 4u8,
+        }
+        eb_push_str(mut out, name.clone())
+        out.push_u32_le(frames_done.to_u32())
+        out.push_u32_le(total_frames.to_u32())
+        out.push_u32_le(last_frame.to_u32())
+        out.push_byte(if cancel_req { 1u8 } else { 0u8 })
+    }
+    .Ok(move out)
+}
+
+priv fn eb_decode_bjhb(data: [u8], session_id: str) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    if data.len() == 0u64 {
+        let now = eb_round3(eb_now_secs())
+        let o = ba_commands.jv.obj()
+        ba_commands.jv.set(mut o, "format", ba_commands.jv.str_v(eb_HISTORY_FORMAT))
+        ba_commands.jv.set(mut o, "saved_at", ba_commands.jv.f64_v(now))
+        ba_commands.jv.set(mut o, "session", ba_commands.jv.str_v(session_id))
+        ba_commands.jv.set(mut o, "next_id", ba_commands.jv.u64_v(0u64))
+        ba_commands.jv.set(mut o, "next_seq", ba_commands.jv.u64_v(0u64))
+        ba_commands.jv.set(mut o, "jobs", ba_commands.jv.arr())
+        ba_commands.jv.set(mut o, "views", ba_commands.jv.arr())
+        return .Ok(move o)
+    }
+    let r = eb_reader(data)
+    let magic = r.take(4u64)?
+    if magic[0] != 66u8 || magic[1] != 74u8 || magic[2] != 72u8 || magic[3] != 66u8 {
+        return .Err("job history: invalid BJHB magic")
+    }
+    let version = r.u32()?
+    if version != 1u32 && version != 2u32 {
+        return .Err("job history: unsupported BJHB version ${version}")
+    }
+    let next_seq_saved = r.u64()?
+    let count = r.u32()?.to_u64()
+    let jobs = Vec.new<std.json.Value>()
+    let views = Vec.new<std.json.Value>()
+    let next_id = 0u64
+    let now = eb_now_secs()
+    let idx: u64 = 0u64
+    while idx < count {
+        let id = r.lp_str()?
+        let cmd = r.lp_str()?
+        let state = r.u8()?
+        let kind = r.u8()?
+        let created_ms = r.u64()?
+        let started_ms = r.u64()?
+        let finished_ms = r.u64()?
+        let progress = r.f64()?
+        let stage = r.lp_str()?
+        let message = r.lp_str()?
+        let raw_result = r.lp()?
+        let raw_error = r.lp()?
+        let raw_params = r.lp()?
+        let ev_count = r.u32()?.to_u64()
+        let events = Vec.new<std.json.Value>()
+        let ei: u64 = 0u64
+        while ei < ev_count {
+            let ev_bytes = r.lp()?
+            if ev_bytes.len() > 0u64 {
+                match ba_commands.jv.parse_bytes(ev_bytes.view_of()) {
+                    .Ok(ev) => events.push(ev),
+                    .Err(_) => {}
+                }
+            }
+            ei = ei + 1u64
+        }
+        let mut_name = message.clone()
+        let mut_fd = 0i32
+        let mut_tf = 0i32
+        let mut_lf = 0i32
+        let mut_cancel = state == 4u8
+        if version == 2u32 {
+            let v2_name = r.lp_str()?
+            let fd = r.i32()?
+            let tf = r.i32()?
+            let lf = r.i32()?
+            let cr = r.u8()? != 0u8
+            let resolved_name: str = if v2_name.len() > 0u64 {
+                v2_name.clone()
+            } else if message.len() > 0u64 {
+                message.clone()
+            } else {
+                cmd.clone()
+            }
+            mut_name = resolved_name
+            mut_fd = fd
+            mut_tf = tf
+            mut_lf = lf
+            mut_cancel = cr
+        } else {
+            let resolved_name: str = if message.len() == 0u64 { cmd.clone() } else { message.clone() }
+            mut_name = resolved_name
+            if events.len() > 0u64 {
+                let last_ev = events[events.len() - 1u64].clone()
+                mut_fd = ba_commands.jv.i32_at(last_ev.clone(), "frames_done") ?? 0i32
+                mut_tf = ba_commands.jv.i32_at(last_ev.clone(), "total_frames") ?? 0i32
+                mut_lf = ba_commands.jv.i32_at(last_ev.clone(), "frame") ?? 0i32
+            }
+        }
+        if state < 2u8 {
+            return .Err("job history: '${id}' (${cmd}) is ${eb_job_state_str(state)}; a session with active work cannot be parked")
+        }
+        if std.text.starts_with(id.clone(), "job-") {
+            let rest = id[4u64..id.len()]
+            match ba_commands.jv.parse_u64_opt(rest) {
+                .Some(n) => {
+                    if n > next_id { next_id = n }
+                },
+                .None => {}
+            }
+        }
+        let created_at = created_ms.to_f64() / 1000.0f64
+        let started_at_opt: Option<f64> = if started_ms != 0u64 { .Some(started_ms.to_f64() / 1000.0f64) } else { .None }
+        let finished_at_opt: Option<f64> = if finished_ms != 0u64 { .Some(finished_ms.to_f64() / 1000.0f64) } else { .None }
+        let total_ms: Option<f64> = match (started_at_opt.clone(), finished_at_opt.clone()) {
+            (.Some(s), .Some(f)) => .Some(eb_round3(std.f64.max(f - s, 0.0f64) * 1000.0f64)),
+            _ => .None,
+        }
+        let params_v: std.json.Value = if raw_params.len() == 0u64 {
+            ba_commands.jv.obj()
+        } else {
+            match ba_commands.jv.parse_bytes(raw_params.view_of()) {
+                .Ok(v) => v
+                .Err(_) => ba_commands.jv.obj(),
+            }
+        }
+        let result_opt: Option<std.json.Value> = if raw_result.len() == 0u64 {
+            .None
+        } else {
+            match ba_commands.jv.parse_bytes(raw_result.view_of()) {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None,
+            }
+        }
+        let error_val = eb_parse_error_blob(raw_error.view_of())
+        let error_body_opt: Option<ba_protocol.ErrorBody> = if error_val.is_null() {
+            .None
+        } else {
+            match ba_protocol.error_body_from_value(error_val.clone()) {
+                .Ok(eb) => .Some(eb)
+                .Err(_) => .None,
+            }
+        }
+        let seq = idx + 1u64
+        let view = ba_commands.jv.obj()
+        ba_commands.jv.set(mut view, "job_id", ba_commands.jv.str_v(id.clone()))
+        let view_name: str = if mut_name.len() == 0u64 { cmd.clone() } else { mut_name.clone() }
+        ba_commands.jv.set(mut view, "name", ba_commands.jv.str_v(view_name.clone()))
+        ba_commands.jv.set(mut view, "cmd", ba_commands.jv.str_v(cmd.clone()))
+        ba_commands.jv.set(mut view, "kind", ba_commands.jv.str_v(eb_job_kind_str(kind)))
+        ba_commands.jv.set(mut view, "state", ba_commands.jv.str_v(eb_job_state_str(state)))
+        ba_commands.jv.set(mut view, "queue_position", ba_commands.jv.null_v())
+        ba_commands.jv.set(mut view, "progress", ba_commands.jv.f64_v(eb_round3(progress)))
+        ba_commands.jv.set(mut view, "frames_done", ba_commands.jv.i32_v(mut_fd))
+        ba_commands.jv.set(mut view, "total_frames", ba_commands.jv.i32_v(mut_tf))
+        ba_commands.jv.set(mut view, "frame", ba_commands.jv.i32_v(mut_lf))
+        ba_commands.jv.set(mut view, "stage", ba_commands.jv.str_v(stage.clone()))
+        ba_commands.jv.set(mut view, "cancel_requested", ba_commands.jv.bool_v(mut_cancel))
+        ba_commands.jv.set(mut view, "session_id", ba_commands.jv.str_v(session_id.clone()))
+        ba_commands.jv.set(mut view, "created_at", ba_commands.jv.f64_v(eb_round3(created_at)))
+        let view_started: Option<f64> = match started_at_opt.clone() {
+            .Some(s) => .Some(eb_round3(s))
+            .None => .None,
+        }
+        let view_finished: Option<f64> = match finished_at_opt.clone() {
+            .Some(f) => .Some(eb_round3(f))
+            .None => .None,
+        }
+        ba_commands.jv.set(mut view, "started_at", ba_commands.jv.opt_f64_v(view_started))
+        ba_commands.jv.set(mut view, "finished_at", ba_commands.jv.opt_f64_v(view_finished))
+        let duration_ms = match (started_at_opt.clone(), finished_at_opt.clone()) {
+            (.Some(s), .Some(f)) => eb_round3(std.f64.max(f - s, 0.0f64) * 1000.0f64),
+            (.Some(s), .None) => eb_round3(std.f64.max(now - s, 0.0f64) * 1000.0f64),
+            _ => 0.0f64,
+        }
+        let queued_ms = match started_at_opt.clone() {
+            .Some(s) => eb_round3(std.f64.max(s - created_at, 0.0f64) * 1000.0f64),
+            .None => eb_round3(std.f64.max(now - created_at, 0.0f64) * 1000.0f64),
+        }
+        ba_commands.jv.set(mut view, "elapsed_ms", ba_commands.jv.f64_v(duration_ms))
+        ba_commands.jv.set(mut view, "queued_ms", ba_commands.jv.f64_v(queued_ms))
+        ba_commands.jv.set(mut view, "params", params_v.clone())
+        match result_opt.clone() {
+            .Some(rv) => ba_commands.jv.set(mut view, "result", rv)
+            .None => ba_commands.jv.set(mut view, "result", ba_commands.jv.null_v()),
+        }
+        ba_commands.jv.set(mut view, "error", error_val.clone())
+        views.push(move view)
+        let job = ba_commands.jv.obj()
+        ba_commands.jv.set(mut job, "id", ba_commands.jv.str_v(id.clone()))
+        ba_commands.jv.set(mut job, "seq", ba_commands.jv.u64_v(seq))
+        ba_commands.jv.set(mut job, "name", ba_commands.jv.str_v(mut_name.clone()))
+        ba_commands.jv.set(mut job, "cmd", ba_commands.jv.str_v(cmd.clone()))
+        ba_commands.jv.set(mut job, "kind", ba_commands.jv.str_v(eb_job_kind_str(kind)))
+        ba_commands.jv.set(mut job, "session_id", ba_commands.jv.str_v(session_id.clone()))
+        ba_commands.jv.set(mut job, "state", ba_commands.jv.str_v(eb_job_state_str(state)))
+        ba_commands.jv.set(mut job, "params", params_v)
+        ba_commands.jv.set(mut job, "created_at", ba_commands.jv.f64_v(created_at))
+        ba_commands.jv.set(mut job, "started_at", ba_commands.jv.opt_f64_v(started_at_opt.clone()))
+        ba_commands.jv.set(mut job, "finished_at", ba_commands.jv.opt_f64_v(finished_at_opt.clone()))
+        ba_commands.jv.set(mut job, "progress", ba_commands.jv.f32_v(progress.to_f32()))
+        ba_commands.jv.set(mut job, "frames_done", ba_commands.jv.i32_v(mut_fd))
+        ba_commands.jv.set(mut job, "total_frames", ba_commands.jv.i32_v(mut_tf))
+        ba_commands.jv.set(mut job, "last_frame", ba_commands.jv.i32_v(mut_lf))
+        ba_commands.jv.set(mut job, "stage", ba_commands.jv.str_v(stage.clone()))
+        ba_commands.jv.set(mut job, "cancel_requested", ba_commands.jv.bool_v(mut_cancel))
+        ba_commands.jv.set(mut job, "total_ms", ba_commands.jv.opt_f64_v(total_ms))
+        match result_opt {
+            .Some(rv) => ba_commands.jv.set(mut job, "result", rv)
+            .None => ba_commands.jv.set(mut job, "result", ba_commands.jv.null_v()),
+        }
+        match error_body_opt {
+            .Some(eb) => ba_commands.jv.set(mut job, "error", ba_protocol.ErrorBody.to_json_value(eb))
+            .None => ba_commands.jv.set(mut job, "error", ba_commands.jv.null_v()),
+        }
+        ba_commands.jv.set(mut job, "events", ba_commands.jv.list_v(events))
+        jobs.push(move job)
+        idx = idx + 1u64
+    }
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "format", ba_commands.jv.str_v(eb_HISTORY_FORMAT))
+    ba_commands.jv.set(mut out, "saved_at", ba_commands.jv.f64_v(eb_round3(now)))
+    ba_commands.jv.set(mut out, "session", ba_commands.jv.str_v(session_id.clone()))
+    let final_next_id = if next_id > next_seq_saved { next_id } else { next_seq_saved }
+    let final_next_seq = if next_seq_saved > count { next_seq_saved } else { count }
+    ba_commands.jv.set(mut out, "next_id", ba_commands.jv.u64_v(final_next_id))
+    ba_commands.jv.set(mut out, "next_seq", ba_commands.jv.u64_v(final_next_seq))
+    ba_commands.jv.set(mut out, "jobs", ba_commands.jv.list_v(move jobs))
+    ba_commands.jv.set(mut out, "views", ba_commands.jv.list_v(move views))
+    .Ok(move out)
+}
+
+priv fn eb_checkpoint_retained(dir: str, msg: str) -> str {
+    "SESSION_RESTORE_FAILED: ${msg}; checkpoint retained at ${dir}/scene.blend"
+}
+
+priv fn eb_snapshot_path_hit(entries: Vec<(str, ba_commands.state.SnapshotMeta)>, full: str) -> bool {
+    for pair in entries {
+        let sp = pair.1.path.clone()
+        if sp == full {
+            return true
+        }
+        match ba_commands.path.with_extension(sp, "blrc") {
+            .Some(alt) => {
+                if alt == full {
+                    return true
+                }
+            },
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn eb_checkpoint_restore(mut eb: eb_Box, dir_in: str, meta_in: std.json.Value) -> Result<Vec<u8>, str> needs { ba_commands.svc.host.CmdEnv } {
+    let dir = dir_in.clone()
+    let meta = meta_in.clone()
+    let history_opt = ba_commands.jv.get(meta.clone(), "job_history")
+    let history = match history_opt {
+        .Some(h) => h.clone()
+        .None => return .Err(eb_checkpoint_retained(dir.clone(), "missing job records")),
+    }
+    let jobs_opt = ba_commands.jv.get(history.clone(), "jobs")
+    let jobs_items: Vec<std.json.Value> = match jobs_opt {
+        .Some(v) => match v.clone() {
+            .List { .. } => ba_commands.jv.items(v),
+            _ => return .Err(eb_checkpoint_retained(dir.clone(), "missing job records")),
+        },
+        .None => return .Err(eb_checkpoint_retained(dir.clone(), "missing job records")),
+    }
+    let scratch_dir = eb.state.scratch_dir.clone()
+    let new_rows = Vec.new<std.json.Value>()
+    for row in jobs_items {
+        match ba_supervisor.parking_resolve_previews(scratch_dir.clone(), dir.clone(), row) {
+            .Ok(updated) => new_rows.push(updated),
+            .Err(e) => return .Err(eb_checkpoint_retained(dir.clone(), e)),
+        }
+    }
+    let mut_history = history
+    ba_commands.jv.set(mut mut_history, "jobs", ba_commands.jv.list_v(new_rows))
+    let mut_meta = meta
+    ba_commands.jv.set(mut mut_meta, "job_history", move mut_history)
+    let ctx = eb_take_ctx(mut eb)
+    let mut_ctx = ctx
+    let restore_res = ba_commands.core.checkpoint.restore(mut mut_ctx, dir.clone(), mut_meta.clone())
+    match restore_res {
+        .Err(e) => {
+            eb_store_ctx(mut eb, mut mut_ctx)
+            return .Err(eb_checkpoint_retained(dir.clone(), e.message))
+        },
+        .Ok(_) => {}
+    }
+    let imp_res = mut_ctx.state.inputs.imported(mut_ctx.engine)
+    eb_store_ctx(mut eb, mut mut_ctx)
+    match imp_res {
+        .Ok(_) => {}
+        .Err(e) => return .Err(eb_checkpoint_retained(dir.clone(), e.message)),
+    }
+    eb.cached_entities = .None
+    let hist_for_enc = ba_commands.jv.get_or_null(mut_meta.clone(), "job_history")
+    let bjhb = match eb_encode_bjhb(hist_for_enc) {
+        .Ok(b) => b
+        .Err(e) => return .Err(eb_checkpoint_retained(dir.clone(), e)),
+    }
+    let status = eb_capture_status_blob(mut eb)?
+    let out = Vec.with_capacity<u8>(32u64 + bjhb.len() + status.len())
+    eb_push_lp(mut out, bjhb.view_of())
+    eb_push_lp(mut out, status.view_of())
+    out.push_byte(if eb.state.dirty { 1u8 } else { 0u8 })
+    out.push_u64_le(eb.state.producer_generation)
+    .Ok(move out)
+}
+
+priv fn eb_checkpoint_prepare(
+    mut eb: eb_Box,
+    stage_dir: str,
+    has_upgrade: bool,
+    upgrade_to: str,
+    gpu: bool,
+    job_history_bin: [u8],
+    session: str,
+) -> Result<std.json.Value, str> needs { ba_commands.svc.host.CmdEnv } {
+    let history0 = eb_decode_bjhb(job_history_bin, session.clone())?
+    let scratch_dir = eb.state.scratch_dir.clone()
+    let mut_history = match ba_supervisor.parking_stage_previews(scratch_dir.clone(), stage_dir.clone(), history0) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e),
+    }
+    let listed_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(scratch_dir.clone())
+    let listed = match listed_res {
+        .Ok(v) => v
+        .Err(e) => return .Err("${e}"),
+    }
+    let snap_entries = eb.state.snapshots.entries_cloned()
+    for ent in listed {
+        let name = ent.name.clone()
+        let full = ba_commands.path.join(scratch_dir.clone(), name.clone())
+        if ba_commands.path.is_file(full.clone()) {
+            let hidden = std.text.starts_with(name.clone(), ".")
+            if !hidden && !ba_supervisor.parking_is_preview_cache(name.clone()) && !eb_snapshot_path_hit(snap_entries.clone(), full.clone()) {
+                return .Err("live session scratch output cannot be relocated")
+            }
+        }
+    }
+    let _ = eb.engine.flush_deferred_eval()
+    let ctx = eb_take_ctx(mut eb)
+    let mut_ctx = ctx
+    let save_res = ba_commands.core.checkpoint.save(mut mut_ctx, stage_dir.clone())
+    eb_store_ctx(mut eb, mut mut_ctx)
+    let meta = match save_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.message),
+    }
+    let mut_meta = meta
+    if has_upgrade && upgrade_to.len() > 0u64 {
+        ba_commands.jv.set(mut mut_meta, "upgrade_to", ba_commands.jv.str_v(upgrade_to.clone()))
+    }
+    ba_commands.jv.set(mut mut_meta, "gpu_capable", ba_commands.jv.bool_v(gpu))
+    let overrides = ba_commands.handlers.config.session_overrides(eb.state.clone())
+    ba_commands.jv.set(mut mut_meta, "overrides", overrides)
+    ba_commands.jv.set(mut mut_meta, "job_history", move mut_history)
+    let state_path = ba_commands.path.join(stage_dir.clone(), "state.json")
+    let wr_res = ba_commands.path.write_atomic(state_path.clone(), eb_json_bytes(mut_meta.clone()).view_of(), "checkpoint-state")
+    match wr_res {
+        .Ok(_) => {}
+        .Err(e) => return .Err("${e}"),
+    }
+    let small = ba_commands.jv.obj()
+    ba_commands.jv.set(mut small, "file", ba_commands.jv.get_or_null(mut_meta.clone(), "file"))
+    ba_commands.jv.set(mut small, "dirty", ba_commands.jv.get_or_null(mut_meta.clone(), "dirty"))
+    ba_commands.jv.set(mut small, "gpu_capable", ba_commands.jv.get_or_null(mut_meta.clone(), "gpu_capable"))
+    .Ok(move small)
+}
+
+pub fn eng_checkpoint(eng: u64, op: u32, args_bin: [u8]) -> (i32, Vec<u8>, str) needs { HostOs, ba_commands.svc.host.CmdEnv } {
+    if op == CKPT_RESTORE {
+        let res = eb_with_box<Vec<u8>>(eng, { mut eb =>
+            if eb.pending_restore is .None {
+                let status = eb_capture_status_blob(mut eb)?
+                let empty_meta = ba_commands.jv.obj()
+                ba_commands.jv.set(mut empty_meta, "format", ba_commands.jv.str_v(eb_HISTORY_FORMAT))
+                ba_commands.jv.set(mut empty_meta, "next_seq", ba_commands.jv.u64_v(0u64))
+                ba_commands.jv.set(mut empty_meta, "jobs", ba_commands.jv.arr())
+                let bjhb = eb_encode_bjhb(empty_meta)?
+                let out = Vec.with_capacity<u8>(32u64 + bjhb.len() + status.len())
+                eb_push_lp(mut out, bjhb.view_of())
+                eb_push_lp(mut out, status.view_of())
+                out.push_byte(if eb.state.dirty { 1u8 } else { 0u8 })
+                out.push_u64_le(eb.state.producer_generation)
+                return .Ok(move out)
+            }
+            let pair = eb.pending_restore.clone() ?? ("", ba_commands.jv.null_v())
+            eb.pending_restore = .None
+            let dir = pair.0.clone()
+            let meta = pair.1.clone()
+            eb_checkpoint_restore(mut eb, dir, meta)
+        })
+        return match res {
+            .Ok(out) => (0i32, out, ""),
+            .Err(e) => (-1i32, Vec.new<u8>(), e),
+        }
+    }
+    if op == CKPT_SAVE_COMMIT {
+        let res = eb_with_box<Vec<u8>>(eng, { mut eb =>
+            let r = eb_reader(args_bin)
+            let root = r.lp_str()?
+            let session = r.lp_str()?
+            let has_upgrade = r.u8()? != 0u8
+            let upgrade_to = r.lp_str()?
+            let gpu = r.u8()? != 0u8
+            let job_history_bin = r.lp()?
+            let protected = eb.state.dirty || eb.state.snapshots.len() > 0u64
+            let begin = ba_supervisor.parking_begin(root, session.clone(), eb.config.clone(), protected)
+            let pair = match begin {
+                .Ok(v) => v
+                .Err(e) => return .Err(e),
+            }
+            let park_handle = pair.0
+            let stage_dir = pair.1
+            let prepared = eb_checkpoint_prepare(mut eb, stage_dir, has_upgrade, upgrade_to, gpu, job_history_bin.view_of(), session.clone())
+            match prepared {
+                .Ok(metadata) => {
+                    match ba_supervisor.parking_finish(park_handle, metadata) {
+                        .Ok(_) => .Ok(Vec.new<u8>()),
+                        .Err(e) => .Err(e),
+                    }
+                },
+                .Err(err) => {
+                    ba_supervisor.parking_abort(park_handle)
+                    .Err(err)
+                },
+            }
+        })
+        return match res {
+            .Ok(out) => (0i32, out, ""),
+            .Err(e) => (-1i32, Vec.new<u8>(), e),
+        }
+    }
+    let msg = "unknown checkpoint op ${op}"
+    (-1i32, Vec.new<u8>(), msg)
+}
+
+// ---------------------------------------------------------------------------
+// BKU2 engine-side execution (eng_exec_bku2)
+// ---------------------------------------------------------------------------
+
+pub fn eng_exec_bku2(eng: u64, kind: u32, payload: [u8]) -> (i32, Vec<u8>, str) needs { HostOs, ba_ext.ExtOs, ba_commands.svc.host.CmdEnv } {
+    let res = eb_with_box<(i32, Vec<u8>, str)>(eng, { mut eb =>
+        let ctx = eb_take_ctx(mut eb)
+        let mut_ctx = ctx
+        let cache = eb.bku2_cache.clone()
+        let blobs = eb.bku2_blobs.clone()
+        let mut_cache = cache
+        let mut_blobs = blobs
+        let triple = ba_host.bku2_exec(mut mut_ctx, mut mut_cache, mut mut_blobs, kind, payload)
+        eb.bku2_cache = mut_cache
+        eb.bku2_blobs = mut_blobs
+        eb_store_ctx(mut eb, mut mut_ctx)
+        .Ok(triple)
+    })
+    match res {
+        .Ok(triple) => {
+            if triple.2.len() > 0u64 {
+                (-1i32, Vec.new<u8>(), triple.2)
+            } else {
+                (triple.0, triple.1, "")
+            }
+        },
+        .Err(e) => (-1i32, Vec.new<u8>(), e),
+    }
+}

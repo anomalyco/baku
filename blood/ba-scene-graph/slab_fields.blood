@@ -1,0 +1,622 @@
+namespace ba_scene_graph
+
+// Explicit write sets. Keyframes are authoring hints in reserved instance
+// attributes, not shutter-relative motion blur samples. Mirrors slab/fields.rs.
+
+@derive(Eq, Show)
+pub enum FieldEdit {
+    Transform { id: [u8; 16], transform: [f32; 12] }
+    Mesh { id: [u8; 16], mesh: [u8; 16] }
+    Visibility { id: [u8; 16], visibility: u32 }
+    Material { id: [u8; 16], material: [u8; 16] }
+    Lens { id: [u8; 16], lens: f32 }
+    Energy { id: [u8; 16], energy: f32 }
+    Attribute { id: [u8; 16], name: str, value: f32 }
+    Keyframe { id: [u8; 16], frame: i32, transform: [f32; 12] }
+    AddMaterial { id: [u8; 16], color: [f32; 3] }
+    Name { id: [u8; 16], name: str }
+}
+
+pub fn FieldEdit.id(e: FieldEdit) -> [u8; 16] {
+    match e {
+        .Transform { id, .. } => id,
+        .Mesh { id, .. } => id,
+        .Visibility { id, .. } => id,
+        .Material { id, .. } => id,
+        .Lens { id, .. } => id,
+        .Energy { id, .. } => id,
+        .Attribute { id, .. } => id,
+        .Keyframe { id, .. } => id,
+        .AddMaterial { id, .. } => id,
+        .Name { id, .. } => id,
+    }
+}
+
+pub fn FieldEdit.field(e: FieldEdit) -> str {
+    match e {
+        .Transform { .. } => "transform",
+        .Mesh { .. } => "mesh",
+        .Visibility { .. } => "visibility",
+        .Material { .. } => "material",
+        .Lens { .. } => "lens",
+        .Energy { .. } => "energy",
+        .Attribute { name, .. } => "attributes.${name}",
+        .Keyframe { frame, .. } => "keyframe.${frame}",
+        .AddMaterial { .. } => "material_add",
+        .Name { .. } => "name",
+    }
+}
+
+priv const fld_KEY: str = "baku.keyframe."
+
+priv fn fld_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn fld_decode_f32(bs: [u8]) -> Option<f32> {
+    if bs.len() != 4u64 {
+        return .None
+    }
+    let bits = std.bytes.load_u32_le(bs, 0u64)
+    if bits == 0x80000000u32 {
+        return .None
+    }
+    let f = std.f32.from_bits(bits)
+    if !std.f32.is_finite(f) {
+        return .None
+    }
+    .Some(f)
+}
+
+priv fn fld_decode_affine(bs: [u8]) -> Option<[f32; 12]> {
+    if bs.len() != 48u64 {
+        return .None
+    }
+    let out: [f32; 12] = [0.0f32; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let f = match fld_decode_f32(bs[i * 4u64..i * 4u64 + 4u64]) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        out[i] = f
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+priv fn fld_pack_f32(v: f32) -> Vec<u8> {
+    let bits = if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+    let out = Vec.with_capacity<u8>(4u64)
+    out.push((bits & 0xffu32).to_u8())
+    out.push(((bits >> 8u32) & 0xffu32).to_u8())
+    out.push(((bits >> 16u32) & 0xffu32).to_u8())
+    out.push((bits >> 24u32).to_u8())
+    out
+}
+
+priv fn fld_pack_affine(a: [f32; 12]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(48u64)
+    let i: u64 = 0u64
+    while i < 12u64 {
+        out.push_bytes(fld_pack_f32(a[i]))
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn fld_str_payload(s: Snapshot, h: [u8; 32]) -> Option<Vec<u8>> {
+    if h_is_null(h) {
+        return .None
+    }
+    let bs = match s.bytes(h) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if bs.len() < 8u64 {
+        return .None
+    }
+    .Some(bs[8u64..bs.len()].to_vec())
+}
+
+pub fn Snapshot.attr(s: Snapshot, id: [u8; 16], name: str, format: u16) -> Option<Vec<u8>> {
+    let e = match s.entity(id) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let attrs_h = e.attrs
+    if h_is_null(attrs_h) {
+        return .None
+    }
+    let data = match s.bytes(attrs_h) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let nb = std.bytes.of_str(name)
+    let pos: u64 = 0u64
+    while pos + 80u64 <= data.len() {
+        let a = match Attribute.decode(data[pos..pos + 80u64]) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if a.format == format {
+            match fld_str_payload(s, a.name) {
+                .Some(sb) => {
+                    if fld_bytes_eq(sb.view_of(), nb.view_of()) {
+                        return s.bytes(a.data)
+                    }
+                }
+                .None => {},
+            }
+        }
+        pos = pos + 80u64
+    }
+    .None
+}
+
+pub fn Snapshot.attribute_value(s: Snapshot, id: [u8; 16], name: str) -> Option<f32> {
+    match s.attr(id, name, 5u16) {
+        .Some(bs) => fld_decode_f32(bs.view_of()),
+        .None => .None,
+    }
+}
+
+pub fn Snapshot.keyframe(s: Snapshot, id: [u8; 16], frame: i32) -> Option<[f32; 12]> {
+    let nm = "${fld_KEY}${frame}"
+    match s.attr(id, nm, 10u16) {
+        .Some(bs) => fld_decode_affine(bs.view_of()),
+        .None => .None,
+    }
+}
+
+pub fn Snapshot.material_binding(s: Snapshot, id: [u8; 16]) -> Option<[u8; 16]> {
+    let e = match s.entity(id) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let slots_h = if h_is_null(e.override_slots) {
+        match s.mesh(e.geometry) {
+            .Some(m) => m.slots,
+            .None => return .None,
+        }
+    } else {
+        e.override_slots
+    }
+    let bytes = match s.bytes(slots_h) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if bytes.len() < 16u64 || bytes.len() % 16u64 != 0u64 {
+        return .None
+    }
+    let first: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        first[i] = bytes[i]
+        i = i + 1u64
+    }
+    let rows = bytes.len() / 16u64
+    let r: u64 = 1u64
+    while r < rows {
+        let j: u64 = 0u64
+        while j < 16u64 {
+            if bytes[r * 16u64 + j] != first[j] {
+                return .None
+            }
+            j = j + 1u64
+        }
+        r = r + 1u64
+    }
+    .Some(first)
+}
+
+priv fn fld_bind_camera(s: Snapshot, dir_h: [u8; 32], id: [u8; 16]) -> Result<([u8; 16], Camera), BsgError> {
+    let dbytes = match s.bytes(dir_h) {
+        .Some(v) => v,
+        .None => return .Err(BsgError.Reference),
+    }
+    let dir = slb_decode_directory(dbytes.view_of())?
+    let keys = slb_sorted_dir_ids(dir)
+    let found_key: [u8; 16] = [0u8; 16]
+    let has_found = false
+    let out = Camera {}
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        if dir.get_view(id_to_key(k)) is .Some(h) {
+            let cb = match s.bytes(h.clone()) {
+                .Some(v) => v,
+                .None => return .Err(BsgError.Reference),
+            }
+            let c = Camera.decode(cb.view_of())?
+            if id_eq(c.entity, id) {
+                if has_found {
+                    return .Err(BsgError.Invalid { msg: "ambiguous binding" })
+                }
+                found_key = k
+                out = c
+                has_found = true
+            }
+        }
+        i = i + 1u64
+    }
+    if !has_found {
+        return .Err(BsgError.Invalid { msg: "missing binding" })
+    }
+    .Ok((found_key, out))
+}
+
+priv fn fld_bind_light(s: Snapshot, dir_h: [u8; 32], id: [u8; 16]) -> Result<([u8; 16], Light), BsgError> {
+    let dbytes = match s.bytes(dir_h) {
+        .Some(v) => v,
+        .None => return .Err(BsgError.Reference),
+    }
+    let dir = slb_decode_directory(dbytes.view_of())?
+    let keys = slb_sorted_dir_ids(dir)
+    let found_key: [u8; 16] = [0u8; 16]
+    let has_found = false
+    let out = Light {}
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        if dir.get_view(id_to_key(k)) is .Some(h) {
+            let lb = match s.bytes(h.clone()) {
+                .Some(v) => v,
+                .None => return .Err(BsgError.Reference),
+            }
+            let l = Light.decode(lb.view_of())?
+            if id_eq(l.entity, id) {
+                if has_found {
+                    return .Err(BsgError.Invalid { msg: "ambiguous binding" })
+                }
+                found_key = k
+                out = l
+                has_found = true
+            }
+        }
+        i = i + 1u64
+    }
+    if !has_found {
+        return .Err(BsgError.Invalid { msg: "missing binding" })
+    }
+    .Ok((found_key, out))
+}
+
+pub fn Snapshot.lens(s: Snapshot, id: [u8; 16]) -> Option<f32> {
+    let root = s.root_record()
+    if h_is_null(root.cameras) {
+        return .None
+    }
+    match fld_bind_camera(s, root.cameras, id) {
+        .Ok(pair) => .Some(pair.1.lens_mm),
+        .Err(_) => .None,
+    }
+}
+
+pub fn Snapshot.energy(s: Snapshot, id: [u8; 16]) -> Option<f32> {
+    let root = s.root_record()
+    if h_is_null(root.lights) {
+        return .None
+    }
+    match fld_bind_light(s, root.lights, id) {
+        .Ok(pair) => .Some(pair.1.energy),
+        .Err(_) => .None,
+    }
+}
+
+pub fn Snapshot.matches_edit(s: Snapshot, edit: FieldEdit) -> bool {
+    let id = edit.id()
+    let e = match s.entity(id) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    match edit {
+        .Transform { transform, .. } => e.transform == transform,
+        .Mesh { mesh, .. } => id_eq(e.geometry, mesh),
+        .Visibility { visibility, .. } => e.visibility == visibility,
+        .Material { material, .. } => !h_is_null(e.override_slots) && s.material_binding(id) == .Some(material),
+        .Lens { lens, .. } => match s.lens(id) {
+            .Some(v) => v == lens,
+            .None => false,
+        },
+        .Energy { energy, .. } => match s.energy(id) {
+            .Some(v) => v == energy,
+            .None => false,
+        },
+        .Attribute { name, value, .. } => match s.attribute_value(id, name) {
+            .Some(v) => v == value,
+            .None => false,
+        },
+        .Keyframe { frame, transform, .. } => match s.keyframe(id, frame) {
+            .Some(v) => v == transform,
+            .None => false,
+        },
+        .Name { name, .. } => match fld_str_payload(s, e.name) {
+            .Some(sb) => fld_bytes_eq(sb.view_of(), std.bytes.of_str(name).view_of()),
+            .None => false,
+        },
+        .AddMaterial { .. } => false,
+    }
+}
+
+priv fn fld_put_attr(mut attrs: Map<IdKey16, Map<HashKey32, Attribute>>, s: Snapshot, entities: Map<IdKey16, Entity>, id: [u8; 16], name_h: [u8; 32], format: u16, raw_h: [u8; 32]) -> Result<(), BsgError> {
+    let idk = id_to_key(id)
+    let table = match attrs.lookup(idk) {
+        .Some(t) => t,
+        .None => {
+            let e = match entities.lookup(idk) {
+                .Some(v) => v,
+                .None => return .Err(BsgError.Invalid { msg: "unknown entity" }),
+            }
+            let t2 = Map.new<HashKey32, Attribute>()
+            if !h_is_null(e.attrs) {
+                let data = match s.bytes(e.attrs) {
+                    .Some(v) => v,
+                    .None => return .Err(BsgError.Reference),
+                }
+                if data.len() % 80u64 != 0u64 {
+                    return .Err(BsgError.Size)
+                }
+                let pos: u64 = 0u64
+                while pos < data.len() {
+                    let a = Attribute.decode(data[pos..pos + 80u64])?
+                    t2.insert(h_to_key(a.name), a)
+                    pos = pos + 80u64
+                }
+            }
+            t2
+        },
+    }
+    let nk = h_to_key(name_h)
+    match table.get_view(nk) {
+        .Some(a) => {
+            if !(a.format == format && a.semantic == 0u16) {
+                return .Err(BsgError.Invalid { msg: "attribute type" })
+            }
+        }
+        .None => {},
+    }
+    table.insert(nk, Attribute { name: name_h, domain: 9u16, format: format, semantic: 0u16, flags: 0u16, count: 1u64, data: raw_h })
+    attrs.insert(idk, table)
+    .Ok(())
+}
+pub fn Snapshot.apply_fields(s: Snapshot, revision: u64, ops: [SceneOp], fields: [FieldEdit]) -> Result<(Snapshot, Vec<[u8; 32]>, u64), BsgError> {
+    try {
+        .Ok(fld_apply_fields_inner(s, revision, ops, fields)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn fld_apply_fields_inner(s: Snapshot, revision: u64, ops: [SceneOp], fields: [FieldEdit]) -> (Snapshot, Vec<[u8; 32]>, u64) fails { BsgError } {
+    if fields.len() == 0u64 {
+        return s.apply(revision, ops)?
+    }
+    let draft = s.clone()
+    let root = s.root_record()
+    let r = Resources { slabs: draft.slabs.clone(), reuse: .None }
+    let entities = Map.new<IdKey16, Entity>()
+    let edits = Vec.new<SceneOp>()
+    let oi: u64 = 0u64
+    while oi < ops.len() {
+        match ops[oi] {
+            .Put { entity } => {
+                entities.insert(id_to_key(entity.id), entity.clone())
+            }
+            .Delete { .. } => {
+                edits.push(ops[oi].clone())
+            }
+        }
+        oi = oi + 1u64
+    }
+    let resources = false
+    let materials = Map.new<IdKey16, [u8; 32]>()
+    let materials_loaded = false
+    let cameras = Map.new<IdKey16, [u8; 32]>()
+    let cameras_loaded = false
+    let lights = Map.new<IdKey16, [u8; 32]>()
+    let lights_loaded = false
+    let attrs = Map.new<IdKey16, Map<HashKey32, Attribute>>()
+    let fi: u64 = 0u64
+    while fi < fields.len() {
+        let f = fields[fi].clone()
+        let id = f.id()
+        let is_add = match f {
+            .AddMaterial { .. } => true,
+            _ => false,
+        }
+        if is_add {
+            match f {
+                .AddMaterial { id: mid, color } => {
+                    if !materials_loaded {
+                        materials = slb_decode_directory(r.get(root.materials).view_of())?
+                        materials_loaded = true
+                    }
+                    let hash = r.material(MaterialGraph.principled(color))?
+                    if materials.contains(id_to_key(mid)) {
+                        bsg_require(false, "existing material")?
+                    }
+                    materials.insert(id_to_key(mid), hash)
+                }
+                _ => {},
+            }
+        } else {
+            let e = match entities.lookup(id_to_key(id)) {
+                .Some(x) => x,
+                .None => match s.entity(id) {
+                    .Some(x) => x,
+                    .None => fail BsgError.Invalid { msg: "unknown entity" },
+                },
+            }
+            entities.insert(id_to_key(id), e.clone())
+            match f {
+                .Transform { transform, .. } => {
+                    e.transform = transform
+                }
+                .Mesh { mesh, .. } => {
+                    e.geometry = mesh
+                }
+                .Visibility { visibility, .. } => {
+                    e.visibility = visibility
+                }
+                .Material { .. } => {},
+                .Lens { lens, .. } => {
+                    let pair = fld_bind_camera(s, root.cameras, id)?
+                    let c = pair.1
+                    c.lens_mm = lens
+                    let ch = r.record(7u16, Camera.encode(c))?
+                    if !cameras_loaded {
+                        cameras = slb_decode_directory(r.get(root.cameras).view_of())?
+                        cameras_loaded = true
+                    }
+                    cameras.insert(id_to_key(pair.0), ch)
+                }
+                .Energy { energy, .. } => {
+                    let pair = fld_bind_light(s, root.lights, id)?
+                    let l = pair.1
+                    l.energy = energy
+                    let lh = r.record(8u16, Light.encode(l))?
+                    if !lights_loaded {
+                        lights = slb_decode_directory(r.get(root.lights).view_of())?
+                        lights_loaded = true
+                    }
+                    lights.insert(id_to_key(pair.0), lh)
+                }
+                .Name { name, .. } => {
+                    e.name = r.string(name)?
+                    resources = true
+                }
+                .Attribute { name, value, .. } => {
+                    if name.starts_with(fld_KEY) || name.is_empty() {
+                        bsg_require(false, "reserved or empty attribute")?
+                    }
+                    let name_h = r.string(name)?
+                    let raw_h = r.raw(5u16, fld_pack_f32(value))?
+                    fld_put_attr(mut attrs, s, entities, id, name_h, 5u16, raw_h)?
+                }
+                .Keyframe { frame, transform, .. } => {
+                    let temp = Entity.new(id)
+                    temp.transform = transform
+                    slb_checked_entity_fields(temp)?
+                    let nm = "${fld_KEY}${frame}"
+                    let name_h = r.string(nm)?
+                    let raw_h = r.raw(10u16, fld_pack_affine(transform))?
+                    fld_put_attr(mut attrs, s, entities, id, name_h, 10u16, raw_h)?
+                }
+                .AddMaterial { .. } => {},
+            }
+            entities.insert(id_to_key(id), e)
+        }
+        fi = fi + 1u64
+    }
+    let mfi: u64 = 0u64
+    while mfi < fields.len() {
+        match fields[mfi] {
+            .Material { id, material } => {
+                let e = match entities.lookup(id_to_key(id)) {
+                    .Some(x) => x,
+                    .None => fail BsgError.Invalid { msg: "unknown entity" },
+                }
+                let n = match s.mesh_view(e.geometry) {
+                    .Some(mv) => mv.slots.len(),
+                    .None => fail BsgError.Invalid { msg: "missing mesh" },
+                }
+                bsg_require(n > 0u64, "missing slots")?
+                let sb = Vec.with_capacity<u8>(n * 16u64)
+                let k: u64 = 0u64
+                while k < n {
+                    sb.push_bytes(material)
+                    k = k + 1u64
+                }
+                e.override_slots = r.raw(1u16, move sb)?
+                entities.insert(id_to_key(id), e)
+                resources = true
+            }
+            _ => {},
+        }
+        mfi = mfi + 1u64
+    }
+    let akeys = attrs.keys_view()
+    let ai: u64 = 0u64
+    while ai < akeys.len() {
+        let idk = akeys[ai]
+        if attrs.get_view(idk) is .Some(table) {
+            let vals = Vec.new<Attribute>()
+            let tkeys = table.keys_view()
+            let ti: u64 = 0u64
+            while ti < tkeys.len() {
+                if table.get_view(tkeys[ti]) is .Some(a) {
+                    vals.push(a.to_owned())
+                }
+                ti = ti + 1u64
+            }
+            let ah = r.attributes(mut vals)?
+            if entities.get_view(idk) is .Some(e) {
+                let ne = e.to_owned()
+                ne.attrs = ah
+                entities.insert(idk, ne)
+            }
+        }
+        resources = true
+        ai = ai + 1u64
+    }
+    if materials_loaded {
+        root.materials = r.directory(materials)?
+        resources = true
+    }
+    if cameras_loaded {
+        root.cameras = r.directory(cameras)?
+        resources = true
+    }
+    if lights_loaded {
+        root.lights = r.directory(lights)?
+        resources = true
+    }
+    if resources {
+        draft.root = r.record(1u16, Root.encode(root))?
+    }
+    let ekeys = entities.keys_view()
+    let eids = Vec.with_capacity<[u8; 16]>(ekeys.len())
+    let eki: u64 = 0u64
+    while eki < ekeys.len() {
+        eids.push(key_to_id(ekeys[eki]))
+        eki = eki + 1u64
+    }
+    slb_sort_ids(mut eids)
+    let ei: u64 = 0u64
+    while ei < eids.len() {
+        if entities.get_view(id_to_key(eids[ei])) is .Some(e) {
+            edits.push(SceneOp.Put { entity: e.to_owned() })
+        }
+        ei = ei + 1u64
+    }
+    draft.slabs = r.slabs
+    let triple = draft.apply(revision, edits.view_of())?
+    let next = triple.0
+    let delta = triple.1
+    let n = triple.2
+    if !resources {
+        return (next, delta, n)
+    }
+    let validated = next.prune_and_validate()?
+    let changed = validated.diff(s)
+    let total: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < changed.len() {
+        if validated.slabs.get_view(h_to_key(changed[ci])) is .Some(sl) {
+            total = total + sl.entry.byte_len
+        }
+        ci = ci + 1u64
+    }
+    (validated, changed, total)
+}

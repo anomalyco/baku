@@ -23,11 +23,18 @@ case "${PLATFORM:?set PLATFORM}:$(uname -sm)" in
 esac
 mkdir -p "${1:?usage: release-build-lib.sh <out>}"
 out=$(cd "$1" && pwd)
-cd "$(dirname "$0")/.."
-root=$PWD
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
 name=baku-lib-$version-$PLATFORM
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+cc_wrap_dir=""
+cleanup() {
+  rm -rf "$work"
+  if [ -n "${cc_wrap_dir:-}" ]; then
+    rm -rf "$cc_wrap_dir"
+  fi
+}
+trap cleanup EXIT
 pkg=$work/$name
 cycles=
 if [ -n "${BAKU_NATIVE_DIR:-}" ] && [ -d "$BAKU_NATIVE_DIR/lib/cycles" ]; then
@@ -38,14 +45,122 @@ elif [ "${BAKU_BUNDLE_CYCLES:-}" = 1 ]; then
   die "BAKU_BUNDLE_CYCLES=1 needs lib/cycles/ or cycles/ in BAKU_NATIVE_DIR"
 fi
 
-CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=thin \
-  CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_STRIP=symbols \
-  cargo build --locked --release -p ba-ffi
+pinned_blood_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/tools/blood-toolchain.toml" 2>/dev/null | head -n 1)"
+pinned_blood_ver="${pinned_blood_ver:-0.0.30}"
+blood_bin="${BLOOD:-${BA_BLOOD_BIN:-}}"
+if [ -z "$blood_bin" ]; then
+  if [ -x "$HOME/.local/share/blood-$pinned_blood_ver/blood" ]; then
+    blood_bin="$HOME/.local/share/blood-$pinned_blood_ver/blood"
+  elif [ -x "$HOME/.blood/toolchains/v$pinned_blood_ver/blood" ]; then
+    blood_bin="$HOME/.blood/toolchains/v$pinned_blood_ver/blood"
+  elif [ -x /opt/blood/blood ]; then
+    blood_bin="/opt/blood/blood"
+  elif [ -n "${RUNNER_TEMP:-}" ] && [ -x "$RUNNER_TEMP/blood/blood" ]; then
+    blood_bin="$RUNNER_TEMP/blood/blood"
+  elif command -v blood >/dev/null 2>&1; then
+    blood_bin="$(command -v blood)"
+  else
+    die "blood compiler not found (set BLOOD or install it at /opt/blood/blood)"
+  fi
+fi
+[ -x "$blood_bin" ] || die "blood compiler is not executable: $blood_bin"
+
+if [ "$PLATFORM" = linux-x64 ]; then
+  real_cc="${BLOOD_CC:-}"
+  if [ -z "$real_cc" ]; then
+    for cand in clang clang-21 clang-20 clang-19 clang-18 clang-17 clang-16; do
+      if command -v "$cand" >/dev/null 2>&1; then
+        real_cc="$(command -v "$cand")"
+        break
+      fi
+    done
+  fi
+  [ -n "$real_cc" ] || die "no clang compiler found for the BLOOD_CC wrapper"
+  cc_wrap_dir="$(mktemp -d "${TMPDIR:-/tmp}/baku-blood-cc.XXXXXX")"
+  cat > "$cc_wrap_dir/cc" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+real_cc="${BAKU_BLOOD_REAL_CC:?}"
+has_out=0
+non_link=0
+is_shared=0
+out=""
+prev_out=0
+for arg in "$@"; do
+  if [[ "$prev_out" -eq 1 ]]; then
+    out="$arg"
+    prev_out=0
+    continue
+  fi
+  case "$arg" in
+    -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dumpmachine|-dumpversion|-print-*)
+      non_link=1
+      ;;
+    -shared)
+      is_shared=1
+      ;;
+    -o)
+      has_out=1
+      prev_out=1
+      ;;
+    -o*)
+      has_out=1
+      out="${arg#-o}"
+      ;;
+  esac
+done
+if [[ "$is_shared" -eq 1 ]]; then
+  soname="${BAKU_LINK_SONAME:-}"
+  if [[ -z "$soname" && "$(basename -- "$out")" == "libba_ffi.so" ]]; then
+    soname="libba_ffi.so"
+  fi
+  if [[ -n "$soname" ]]; then
+    # shellcheck disable=SC2016
+    exec "$real_cc" "-Wl,-soname,$soname" -Wl,--enable-new-dtags '-Wl,-rpath,$ORIGIN' "$@"
+  fi
+  exec "$real_cc" "$@"
+fi
+if [[ "$has_out" -eq 1 && "$non_link" -eq 0 ]]; then
+  # shellcheck disable=SC2016
+  exec "$real_cc" -Wl,--enable-new-dtags '-Wl,-rpath,$ORIGIN/../lib:$ORIGIN/lib:$ORIGIN' "$@"
+fi
+exec "$real_cc" "$@"
+EOF
+  chmod +x "$cc_wrap_dir/cc"
+  export BAKU_BLOOD_REAL_CC="$real_cc"
+  export BLOOD_CC="$cc_wrap_dir/cc"
+fi
+
+blood_args=(--no-color)
+if [ "${BLOOD_OFFLINE:-}" = "1" ] || [ "${BLOOD_OFFLINE:-}" = "true" ] || [ "${BLOOD_FROZEN:-}" = "1" ]; then
+  blood_args+=(--frozen)
+fi
+if [ -f "$root/package.lock" ] && [ "${BLOOD_OFFLINE:-}" != "1" ] && [ "${BLOOD_OFFLINE:-}" != "true" ]; then
+  echo "[release-build-lib] fetching locked Blood packages"
+  (
+    cd "$root"
+    "$blood_bin" --no-color pkg fetch
+  ) || die "blood pkg fetch failed"
+fi
+
 mkdir -p "$pkg/lib/pkgconfig" "$pkg/include" "$pkg/bindings/blood"
-cp "${CARGO_TARGET_DIR:-target}/release/$lib" "$pkg/lib/"
-cp crates/ba-ffi/include/baku.h "$pkg/include/"
-cp bindings/blood/{baku,package,smoke}.blood "$pkg/bindings/blood/"
-cp LICENSE "$pkg/"
+echo "[release-build-lib] building blood/ba-ffi -> $pkg/lib/$lib"
+(
+  cd "$root"
+  BAKU_LINK_SONAME=libba_ffi.so "$blood_bin" "${blood_args[@]}" build blood/ba-ffi --emit cdylib --release -o "$pkg/lib/$lib"
+)
+[ -f "$pkg/lib/$lib" ] || die "missing built library: $pkg/lib/$lib"
+if [ "$PLATFORM" = darwin-arm64 ]; then
+  if command -v install_name_tool >/dev/null 2>&1; then
+    install_name_tool -id "@rpath/$lib" "$pkg/lib/$lib"
+  fi
+  codesign --force --sign - "$pkg/lib/$lib"
+fi
+cp "$root/blood/ba-ffi/include/baku.h" "$pkg/include/"
+cp "$root/bindings/blood/"{baku,package,smoke}.blood "$pkg/bindings/blood/"
+cp "$root/LICENSE" "$pkg/"
+cp "$root/THIRD_PARTY_NOTICES.md" "$pkg/"
+cp "$root/blood/ba-blend/LICENSE-DejaVu.txt" "$pkg/"
 if [ -n "$cycles" ]; then
   cp -R "$cycles" "$pkg/lib/cycles"
   if [ -n "${BAKU_BLOOD_CYCLES_WORKER:-}" ]; then
@@ -220,10 +335,10 @@ fi
 # one beside it, and the program checks every pixel it gets back.
 # The rpath comes from baku.pc alone, so the program runs from an empty environment.
 if command -v pkg-config >/dev/null; then
-  cc -std=c11 "$root/crates/ba-ffi/tests/sdk_smoke.c" \
+  cc -std=c11 "$root/blood/ba-ffi/tests/sdk_smoke.c" \
     $(PKG_CONFIG_PATH="$sdk/lib/pkgconfig" pkg-config --cflags --libs baku) -lm -o smoke
 else
-  cc -std=c11 -I"$sdk/include" "$root/crates/ba-ffi/tests/sdk_smoke.c" -L"$sdk/lib" -lba_ffi \
+  cc -std=c11 -I"$sdk/include" "$root/blood/ba-ffi/tests/sdk_smoke.c" -L"$sdk/lib" -lba_ffi \
     -Wl,-rpath,"$sdk/lib" -lm -o smoke
 fi
 env -i PATH=/usr/bin:/bin HOME="$PWD" ./smoke ${cycles:+render}

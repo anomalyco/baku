@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.uv_layout.svg
+
+pub const BLENDER_VERSION: str = "5.3.0"
+
+/// Build the SVG document bytes for the given UV faces.
+pub fn render(
+    faces: [(Vec<[f64; 2]>, [f32; 4])],
+    width: u32,
+    height: u32,
+    opacity: f64,
+) -> Vec<u8> {
+    return render_layout([0i32, 0i32], faces, width, height, opacity, "")
+}
+
+/// Build the SVG document bytes, including tile origin and blend file label.
+pub fn render_layout(
+    tile: [i32; 2],
+    faces: [(Vec<[f64; 2]>, [f32; 4])],
+    width: u32,
+    height: u32,
+    opacity: f64,
+    blend_filepath: str,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    header(mut out, width, height, blend_filepath)
+    draw_polygons(mut out, tile, faces, width, height, opacity)
+    footer(mut out)
+    return out
+}
+
+/// Export the SVG file atomically, matching export_uv_svg.export.
+pub fn write(
+    path: str,
+    tile: [i32; 2],
+    faces: [(Vec<[f64; 2]>, [f32; 4])],
+    width: u32,
+    height: u32,
+    opacity: f64,
+    blend_filepath: str,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let data: Vec<u8> = render_layout(tile, faces, width, height, opacity, blend_filepath)
+    let r: Result<(), std.sys.IoError> = ba_commands.path.write_atomic(path, data.view_of(), "uv_svg")
+    let res: Result<(), ba_protocol.CommandError> = match r {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(ba_commands.jv.err_io("write UV SVG", path, e))
+    }
+    return res
+}
+
+priv fn header(mut out: Vec<u8>, width: u32, height: u32, blend_filepath: str) {
+    push_str(mut out, "<?xml version=\"1.0\" standalone=\"no\"?>\n")
+    push_str(mut out, "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \n")
+    push_str(mut out, "  \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n")
+    push_str(mut out, "<svg width=\"")
+    push_str(mut out, "${width}")
+    push_str(mut out, "\" height=\"")
+    push_str(mut out, "${height}")
+    push_str(mut out, "\" viewBox=\"0 0 ")
+    push_str(mut out, "${width}")
+    push_str(mut out, " ")
+    push_str(mut out, "${height}")
+    push_str(mut out, "\"\n")
+    push_str(mut out, "     xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\">\n")
+    let name: str = match ba_commands.path.file_name(blend_filepath) {
+        .Some(n) => n,
+        .None => ""
+    }
+    let desc: str = "${name}, (Blender ${BLENDER_VERSION})"
+    push_str(mut out, "<desc>")
+    push_escaped_xml(mut out, desc)
+    push_str(mut out, "</desc>\n")
+}
+
+priv fn draw_polygons(
+    mut out: Vec<u8>,
+    tile: [i32; 2],
+    faces: [(Vec<[f64; 2]>, [f32; 4])],
+    width: u32,
+    height: u32,
+    opacity: f64,
+) {
+    let tile_x: f64 = tile[0].to_f64()
+    let tile_y: f64 = tile[1].to_f64()
+    let width_f: f64 = width.to_f64()
+    let height_f: f64 = height.to_f64()
+    let opacity_s: str = py_g(opacity, 2u64)
+    for face in faces {
+        push_str(mut out, "<polygon stroke=\"black\" stroke-width=\"1\"")
+        push_str(mut out, " fill=\"")
+        push_color(mut out, face.1)
+        push_str(mut out, "\" fill-opacity=\"")
+        push_str(mut out, opacity_s)
+        push_str(mut out, "\"")
+        push_str(mut out, " points=\"")
+        for uv in face.0 {
+            let x: f64 = uv[0] - tile_x
+            let y: f64 = 1.0 - uv[1] + tile_y
+            push_fixed(mut out, x * width_f, 3u64)
+            push_str(mut out, ",")
+            push_fixed(mut out, y * height_f, 3u64)
+            push_str(mut out, " ")
+        }
+        push_str(mut out, "\" />\n")
+    }
+}
+
+priv fn footer(mut out: Vec<u8>) {
+    push_str(mut out, "\n</svg>\n")
+}
+
+priv fn push_str(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0u64
+    let n: u64 = s.len
+    while i < n {
+        out.push(s.byte(i))
+        i = i + 1u64
+    }
+}
+
+priv fn push_slice(mut out: Vec<u8>, s: str, start: u64, end: u64) {
+    let i: u64 = start
+    while i < end {
+        out.push(s.byte(i))
+        i = i + 1u64
+    }
+}
+
+priv fn push_escaped_xml(mut out: Vec<u8>, s: str) {
+    let n: u64 = s.len
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 38u8 {
+            push_slice(mut out, s, start, i)
+            push_str(mut out, "&amp;")
+            start = i + 1u64
+        } else if b == 60u8 {
+            push_slice(mut out, s, start, i)
+            push_str(mut out, "&lt;")
+            start = i + 1u64
+        } else if b == 62u8 {
+            push_slice(mut out, s, start, i)
+            push_str(mut out, "&gt;")
+            start = i + 1u64
+        } else if b == 34u8 {
+            push_slice(mut out, s, start, i)
+            push_str(mut out, "&quot;")
+            start = i + 1u64
+        } else if b == 39u8 {
+            push_slice(mut out, s, start, i)
+            push_str(mut out, "&apos;")
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < n {
+        push_slice(mut out, s, start, n)
+    }
+}
+
+priv fn push_color(mut out: Vec<u8>, color: [f32; 4]) {
+    push_str(mut out, "rgb(")
+    push_i64(mut out, py_round(color[0].to_f64() * 255.0))
+    push_str(mut out, ", ")
+    push_i64(mut out, py_round(color[1].to_f64() * 255.0))
+    push_str(mut out, ", ")
+    push_i64(mut out, py_round(color[2].to_f64() * 255.0))
+    push_str(mut out, ")")
+}
+
+priv fn push_i64(mut out: Vec<u8>, n: i64) {
+    push_str(mut out, "${n}")
+}
+
+priv fn push_fixed(mut out: Vec<u8>, x: f64, decimals: u64) {
+    push_str(mut out, ba_commands.jv.fmt_f64_fixed(x, decimals))
+}
+
+/// Python-style round-half-to-even to integer.
+priv fn py_round(x: f64) -> i64 {
+    if !std.f64.is_finite(x) {
+        return 0i64
+    }
+    let f: f64 = std.f64.floor(x)
+    let diff: f64 = x - f
+    let fi: i64 = f.to_i64()
+    if diff < 0.5 {
+        return fi
+    }
+    if diff > 0.5 {
+        return fi + 1i64
+    }
+    if fi % 2i64 == 0i64 {
+        return fi
+    }
+    return fi + 1i64
+}
+
+/// Python-style format with `prec` significant digits, trailing zeros stripped.
+priv fn py_g(x: f64, prec: u64) -> str {
+    if x == 0.0 {
+        if std.f64.to_bits(x) >= 0x8000000000000000u64 {
+            return "-0"
+        }
+        return "0"
+    }
+    if std.f64.is_nan(x) {
+        return "nan"
+    }
+    if std.f64.is_infinite(x) {
+        if x < 0.0 {
+            return "-inf"
+        }
+        return "inf"
+    }
+    let p: i64 = prec.to_i64()
+    let abs_x: f64 = std.f64.abs(x)
+    let exp_f: f64 = std.f64.floor(std.f64.log10(abs_x))
+    let exp: i64 = exp_f.to_i64()
+    if exp < -4i64 || exp >= p {
+        let scale: f64 = std.f64.pow(10.0, 0.0 - exp_f)
+        let mant: f64 = x * scale
+        let dec: u64 = (p - 1i64).to_u64()
+        let mstr: str = ba_commands.jv.fmt_f64_fixed(mant, dec)
+        let trimmed: str = trim_trailing_zeros(mstr)
+        let sign: str = if exp < 0i64 { "-" } else { "+" }
+        let aexp_i64: i64 = if exp < 0i64 { 0i64 - exp } else { exp }
+        let aexp: i32 = aexp_i64.to_i32()
+        let padded: str = if aexp < 10i32 { "0${aexp}" } else { "${aexp}" }
+        return "${trimmed}e${sign}${padded}"
+    }
+    let decimals: i64 = p - 1i64 - exp
+    let dec_u: u64 = if decimals < 0i64 { 0u64 } else { decimals.to_u64() }
+    let s: str = ba_commands.jv.fmt_f64_fixed(x, dec_u)
+    return trim_trailing_zeros(s)
+}
+
+priv fn trim_trailing_zeros(s: str) -> str {
+    let n: u64 = s.len
+    if n == 0u64 {
+        return s.clone()
+    }
+    let dot: i64 = -1i64
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 46u8 {
+            dot = i.to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    if dot < 0i64 {
+        return s.clone()
+    }
+    let end: u64 = n
+    while end > 0u64 {
+        if s.byte(end - 1u64) == 48u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    if end > 0u64 && s.byte(end - 1u64) == 46u8 {
+        end = end - 1u64
+    }
+    if end == n {
+        return s.clone()
+    }
+    return s[0u64..end].clone()
+}

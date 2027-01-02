@@ -1,0 +1,1681 @@
+// SPDX-License-Identifier: MIT
+// Live Wave 3 MediaBackend and ExtBackend layers for ba_ffi.
+// MediaBackendLive wires ba_imaging and ba_edit (FFmpeg 8 sequence/audio mix).
+// ExtBackendLive wires the process-wide ba_ext.NativeExtRegistry stored in the
+// ba_host global slot, keeping the registry out of the slot only for metadata
+// lookups so native extensions can safely re-enter ba_* callbacks.
+namespace ba_ffi
+
+// ============================================================================
+// Media helpers
+// ============================================================================
+
+priv fn lm_image_alpha_ok(a: str) -> bool {
+    a == "straight" || a == "premul" || a == "none" || a == "auto"
+}
+
+priv fn lm_image_count(width: u32, height: u32) -> u64 fails { FfiError } {
+    if width == 0u32 || height == 0u32 {
+        fail err_invalid("empty image")
+    }
+    let pixels = checked_mul_u64(width.to_u64(), height.to_u64())?
+    checked_mul_u64(pixels, 4u64)?
+}
+
+priv fn lm_write_file(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { FfiError } {
+    ba_imaging.ensure_parent_dir(path.clone()) catch {
+        e => fail err_invalid(e.message)
+    }
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_sys(e),
+    }
+}
+
+priv fn lm_save_exr_bytes(width: u32, height: u32, linear_rgba: [[f32; 4]], path: str) needs { std.sys.Fs } fails { FfiError } {
+    if width == 0u32 || height == 0u32 {
+        fail err_invalid("empty image")
+    }
+    let window = ba_imaging.exr_io.ExrWindow.full(width, height)
+    let bytes = ba_imaging.exr_io.encode_exr_beauty(linear_rgba, .Float, .Zip, window) catch {
+        e => fail err_invalid(e.message)
+    }
+    lm_write_file(path, move bytes)?
+}
+
+priv fn lm_img_err(e: ba_imaging.Error) -> FfiError {
+    err_invalid(e.message)
+}
+
+priv fn lm_image_pixels_rgba8(pixels: ImagePixels, need: u64) -> Vec<u8> fails { FfiError } {
+    match pixels {
+        .Rgba8 { data } => {
+            if data.len() != need {
+                fail err_invalid("malformed image pixel buffer")
+            }
+            data.clone()
+        },
+        .Rgba32f { data } => {
+            if data.len() != need {
+                fail err_invalid("malformed image pixel buffer")
+            }
+            let out = Vec.with_capacity<u8>(need)
+            for v in data {
+                let c = std.f32.clamp(v, 0.0f32, 1.0f32)
+                out.push(std.f32.round(c * 255.0f32).to_u8())
+            }
+            out
+        },
+        _ => fail err_invalid("expected RGBA8 or RGBA32F pixel data"),
+    }
+}
+
+priv fn lm_image_pixels_rgba32f(pixels: ImagePixels, need: u64) -> Vec<f32> fails { FfiError } {
+    match pixels {
+        .Rgba32f { data } => {
+            if data.len() != need {
+                fail err_invalid("malformed image pixel buffer")
+            }
+            data.clone()
+        },
+        .Rgba8 { data } => {
+            if data.len() != need {
+                fail err_invalid("malformed image pixel buffer")
+            }
+            let out = Vec.with_capacity<f32>(need)
+            for v in data {
+                out.push(v.to_f32() / 255.0f32)
+            }
+            out
+        },
+        _ => fail err_invalid("expected RGBA8 or RGBA32F pixel data"),
+    }
+}
+
+priv fn lm_parse_video_options(opts: BaVideoOptions) -> ba_edit.codec.SequenceEncodeOptions fails { FfiError } {
+    let fps_num = if opts.fps_num == 0u32 { 24u32 } else { opts.fps_num }
+    let fps_den = if opts.fps_den == 0u32 { 1u32 } else { opts.fps_den }
+    let rate = ba_edit.time.Rate.new(fps_num, fps_den) catch {
+        e => fail err_invalid(e.message)
+    }
+    let preset = match opts.preset {
+        BA_VIDEO_PREVIEW => ba_edit.codec.EncodePreset.Preview,
+        BA_VIDEO_MASTER => ba_edit.codec.EncodePreset.Master,
+        BA_VIDEO_SOCIAL => ba_edit.codec.EncodePreset.Social,
+        BA_VIDEO_PRORES => ba_edit.codec.EncodePreset.ProRes,
+        _ => fail err_invalid("unknown video preset (expected BA_VIDEO_PREVIEW..BA_VIDEO_PRORES)"),
+    }
+    let crf_override: Option<u8> = if opts.crf == 0u32 {
+        .None
+    } else if opts.crf <= 51u32 {
+        .Some(opts.crf.to_u8())
+    } else {
+        fail err_invalid("CRF must be 0 (preset default) or 1..=51")
+    }
+    ba_edit.codec.SequenceEncodeOptions {
+        rate: rate
+        preset: preset
+        crf_override: crf_override
+        audio_tracks: Vec.new<ba_edit.codec.AudioTrack>()
+    }
+}
+
+priv fn lm_encode_video_inner(
+    frame_paths: [str],
+    audio: [BaAudioTrack],
+    opts: BaVideoOptions,
+    out_path: str,
+) needs { FfiOs, std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { FfiError } {
+    let base = lm_parse_video_options(opts)?
+    let tracks = Vec.with_capacity<ba_edit.codec.AudioTrack>(audio.len())
+    for i in 0u64..audio.len() {
+        let t = audio[i]
+        let p = read_path_text(t.path)?
+        if !std.f64.is_finite(t.start_seconds) || !std.f32.is_finite(t.gain_db) {
+            fail err_invalid("non-finite audio track timing or gain")
+        }
+        tracks.push(ba_edit.codec.AudioTrack {
+            path: p
+            start_seconds: t.start_seconds
+            gain_db: t.gain_db
+        })
+    }
+    let options = ba_edit.codec.SequenceEncodeOptions {
+        rate: base.rate
+        preset: base.preset
+        crf_override: base.crf_override
+        audio_tracks: move tracks
+    }
+    ba_edit.codec.encode_frame_paths(frame_paths, options, out_path) catch {
+        e => fail err_engine(e.message)
+    }
+}
+
+priv fn lm_parse_dec_digits(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if v > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        v = v * 10u64 + d
+        i += 1u64
+    }
+    .Some(v)
+}
+
+priv fn lm_format_frame_pattern(pattern: str, frame: u32) -> str fails { FfiError } {
+    if pattern.is_empty() {
+        fail err_invalid("frame pattern must not be empty")
+    }
+    let pct = pattern.len()
+    let i: u64 = 0u64
+    while i < pattern.len() {
+        if pattern.byte(i) == 37u8 {
+            pct = i
+            break
+        }
+        i += 1u64
+    }
+    if pct < pattern.len() {
+        let rest = pattern[pct + 1u64..pattern.len()].clone()
+        let zero_pad = false
+        let width_str = ""
+        let end_off: u64 = 0u64
+        let found = false
+        let j: u64 = 0u64
+        while j < rest.len() {
+            let b = rest.byte(j)
+            if j == 0u64 && b == 48u8 {
+                zero_pad = true
+                j += 1u64
+                continue
+            }
+            if b >= 48u8 && b <= 57u8 {
+                width_str.push(rest[j..j + 1u64].clone())
+                j += 1u64
+                continue
+            }
+            if b == 100u8 || b == 117u8 {
+                end_off = j + 1u64
+                found = true
+            }
+            break
+        }
+        if !found {
+            fail err_invalid("unsupported format specifier in frame pattern (use %d, %04d, or %06d)")
+        }
+        let suffix = rest[end_off..rest.len()].clone()
+        if suffix.contains("%") {
+            fail err_invalid("frame pattern may contain at most one % specifier")
+        }
+        let width: u64 = if width_str.is_empty() {
+            0u64
+        } else {
+            match lm_parse_dec_digits(width_str) {
+                .Some(w) => w,
+                .None => fail err_invalid("invalid width in frame pattern"),
+            }
+        }
+        let fstr = "${frame}"
+        let out = ""
+        out.push(pattern[0u64..pct].clone())
+        if width > fstr.len() {
+            let pad = width - fstr.len()
+            let k: u64 = 0u64
+            while k < pad {
+                out.push_byte(if zero_pad { 48u8 } else { 32u8 })
+                k += 1u64
+            }
+        }
+        out.push(fstr)
+        out.push(suffix)
+        return out
+    }
+    let open = pattern.len()
+    let i2: u64 = 0u64
+    while i2 + 6u64 <= pattern.len() {
+        if pattern.byte(i2) == 123u8
+            && pattern.byte(i2 + 1u64) == 102u8
+            && pattern.byte(i2 + 2u64) == 114u8
+            && pattern.byte(i2 + 3u64) == 97u8
+            && pattern.byte(i2 + 4u64) == 109u8
+            && pattern.byte(i2 + 5u64) == 101u8
+        {
+            open = i2
+            break
+        }
+        i2 += 1u64
+    }
+    if open < pattern.len() {
+        let rest = pattern[open + 6u64..pattern.len()].clone()
+        let close = rest.len()
+        let j: u64 = 0u64
+        while j < rest.len() {
+            if rest.byte(j) == 125u8 {
+                close = j
+            }
+            j += 1u64
+        }
+        if close >= rest.len() {
+            fail err_invalid("unclosed {frame} placeholder in pattern")
+        }
+        let spec = rest[0u64..close].clone()
+        let width: u64 = if spec.is_empty() {
+            0u64
+        } else {
+            if !spec.starts_with(":0") || spec.len() <= 2u64 {
+                fail err_invalid("unsupported {frame} format (use {frame} or {frame:04})")
+            }
+            match lm_parse_dec_digits(spec[2u64..spec.len()].clone()) {
+                .Some(w) => w,
+                .None => fail err_invalid("invalid {frame:0N} width"),
+            }
+        }
+        let fstr = "${frame}"
+        let out = ""
+        out.push(pattern[0u64..open].clone())
+        if width > fstr.len() {
+            let pad = width - fstr.len()
+            let k: u64 = 0u64
+            while k < pad {
+                out.push_byte(48u8)
+                k += 1u64
+            }
+        }
+        out.push(fstr)
+        out.push(pattern[open + 6u64 + close + 1u64..pattern.len()].clone())
+        return out
+    }
+    pattern.clone()
+}
+
+// ============================================================================
+// Texture projection helpers
+// ============================================================================
+
+priv fn lm_texture_mesh_uv(mesh: MeshData, uv_name: str) -> Vec<[f32; 2]> fails { FfiError } {
+    let corners = mesh.indices.len()
+    if uv_name == "UVMap" {
+        let active = mesh.active_uv.to_u64()
+        if active < mesh.uv_layers.len() && !mesh.uv_layers[active].uvs.is_empty() {
+            let uv = mesh.uv_layers[active].uvs.clone()
+            if uv.len() != corners {
+                fail err_invalid("UV topology changed")
+            }
+            return uv
+        }
+        let li: u64 = 0u64
+        while li < mesh.uv_layers.len() {
+            if mesh.uv_layers[li].name == "UVMap" && !mesh.uv_layers[li].uvs.is_empty() {
+                let uv = mesh.uv_layers[li].uvs.clone()
+                if uv.len() != corners {
+                    fail err_invalid("UV topology changed")
+                }
+                return uv
+            }
+            li += 1u64
+        }
+    }
+    let li: u64 = 0u64
+    while li < mesh.uv_layers.len() {
+        if mesh.uv_layers[li].name == uv_name {
+            let uv = mesh.uv_layers[li].uvs.clone()
+            if uv.len() != corners {
+                fail err_invalid("UV topology changed")
+            }
+            return uv
+        }
+        li += 1u64
+    }
+    let key = ".cycles.uv.${uv_name}"
+    let ai: u64 = 0u64
+    while ai < mesh.attrs.len() {
+        if mesh.attrs[ai].name == key {
+            let width = mesh.attrs[ai].width.to_u64()
+            if width != 2u64 && width != 4u64 {
+                fail err_invalid("missing UV layer")
+            }
+            let vals = mesh.attrs[ai].floats.clone()
+            if vals.len() != corners * width {
+                fail err_invalid("UV topology changed")
+            }
+            let uv = Vec.with_capacity<[f32; 2]>(corners)
+            let c: u64 = 0u64
+            while c < corners {
+                let base = c * width
+                uv.push([vals[base], vals[base + 1u64]])
+                c += 1u64
+            }
+            return uv
+        }
+        ai += 1u64
+    }
+    fail err_invalid("missing UV layer")
+}
+
+priv fn lm_texture_project_bake(req: TextureProjectRequest) -> ImageData fails { FfiError } {
+    if req.width == 0u32 || req.height == 0u32 {
+        fail err_invalid("invalid atlas dimensions")
+    }
+    if req.width != req.height {
+        fail err_invalid("texture projection requires a square atlas")
+    }
+    let size = req.width
+    let corners = req.mesh.indices.len()
+    if (corners % 3u64) != 0u64 {
+        fail err_invalid("incomplete triangle")
+    }
+    let uv = lm_texture_mesh_uv(req.mesh.clone(), req.uv_name.clone())?
+    for p in uv {
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) {
+            fail err_invalid("non-finite mesh")
+        }
+    }
+    let positions = Vec.with_capacity<[f32; 3]>(req.mesh.positions.len())
+    let uvs = Vec.with_capacity<[f32; 2]>(corners)
+    let triangles = Vec.with_capacity<[u64; 3]>(corners / 3u64)
+    let lookup: Map<(u64, u64, u64), u64> = Map.new<(u64, u64, u64), u64>()
+    let t: u64 = 0u64
+    while t < corners / 3u64 {
+        let tri: [u64; 3] = [0u64, 0u64, 0u64]
+        let j: u64 = 0u64
+        while j < 3u64 {
+            let corner = t * 3u64 + j
+            let vi = req.mesh.indices[corner].to_u64()
+            if vi >= req.mesh.positions.len() {
+                fail err_invalid("triangle index outside positions")
+            }
+            let uv2 = uv[corner]
+            let key: (u64, u64, u64) = (
+                vi,
+                std.f32.to_bits(uv2[0]).to_u64(),
+                std.f32.to_bits(uv2[1]).to_u64(),
+            )
+            match lookup.lookup(key) {
+                .Some(idx) => {
+                    tri[j] = idx
+                },
+                .None => {
+                    let idx = positions.len()
+                    lookup.insert(key, idx)
+                    positions.push(req.mesh.positions[vi])
+                    uvs.push(uv2)
+                    tri[j] = idx
+                },
+            }
+            j += 1u64
+        }
+        triangles.push(tri)
+        t += 1u64
+    }
+    let mesh = ba_imaging.texture.Mesh.from_buffers(positions, uvs, triangles) catch {
+        e => fail err_invalid(e.message)
+    }
+    if req.photos.len() == 0u64 {
+        fail err_invalid("empty view list")
+    }
+    if req.photo_images.len() < req.photos.len() {
+        fail err_invalid("missing photo image data")
+    }
+    let photos = Vec.with_capacity<ba_imaging.texture.Photo>(req.photos.len())
+    let pi: u64 = 0u64
+    while pi < req.photos.len() {
+        let bp = req.photos[pi]
+        let im = req.photo_images[pi].clone()
+        let need = lm_image_count(im.width, im.height)?
+        let img_name = im.name.clone()
+        let data = match im.pixels {
+            .Rgba8 { data } => {
+                if data.len() != need {
+                    fail err_invalid("malformed image pixel buffer")
+                }
+                data
+            },
+            _ => fail err_invalid("${img_name}: expected an RGBA8 photo"),
+        }
+        let rgba = ba_imaging.RgbaImage.from_raw(im.width, im.height, move data) catch {
+            e => fail err_invalid(e.message)
+        }
+        let center_opt: Option<[f32; 2]> = if bp.custom_center != 0u32 { .Some(bp.center) } else { .None }
+        let focal_opt: Option<[f32; 2]> = if bp.ortho_width == 0.0f32 { .Some(bp.focal) } else { .None }
+        let ortho_opt: Option<f32> = if bp.ortho_width != 0.0f32 { .Some(bp.ortho_width) } else { .None }
+        photos.push(ba_imaging.texture.Photo {
+            image: rgba
+            eye: bp.eye
+            target: bp.target
+            up: bp.up
+            focal: focal_opt
+            center: center_opt
+            ortho_width: ortho_opt
+        })
+        pi += 1u64
+    }
+    let projection = ba_imaging.texture.project_pixels(mesh, move photos, size, req.gutter) catch {
+        e => fail err_invalid(e.message)
+    }
+    let albedo = projection.albedo
+    ImageData {
+        id: 0u32
+        name: "Albedo"
+        width: albedo.width
+        height: albedo.height
+        color_space: "sRGB"
+        alpha_mode: "straight"
+        source_path: .None
+        packed: false
+        pixels: ImagePixels.Rgba8 { data: albedo.data }
+    }
+}
+
+// ============================================================================
+// Extension helpers
+// ============================================================================
+
+priv fn lm_ext_error_text(e: ba_ext.NativeExtError) -> str {
+    ba_ext.NativeExtError.format(e)
+}
+
+priv fn lm_reg_reentrant_err() -> FfiError {
+    err_invalid("re-entrant extension registry access during extension initialization is not supported")
+}
+
+priv fn lm_reg_take() -> Option<ba_ext.NativeExtRegistry> needs { ba_host.HostOs, FfiOs, ba_ext.ExtOs } {
+    let reg = match ba_host.ext_reg_try_take() {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let lookup = FfiOs.host_lookup_fn_addr()
+    reg.set_host_lookup(lookup)
+    ba_ext.set_default_host_lookup(lookup)
+    .Some(reg)
+}
+
+priv fn lm_reg_put(move reg: ba_ext.NativeExtRegistry) needs { ba_host.HostOs, ba_ext.ExtOs } {
+    ba_host.ext_reg_put(move reg)
+}
+
+priv fn lm_is_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    let op = std.path.OsPath.from_str(path.clone())
+    let st = try { std.sys.Fs.stat_follow_os(op)? } catch {
+        _ => return false
+    }
+    st.kind is std.sys.FileKind.File
+}
+
+priv fn lm_ext_info(info: ba_ext.NativeExtInfo) -> ExtInfo needs { std.sys.Fs } {
+    let root = info.root_dir.clone()
+    let manifest = std.path.join_in(std.path.host_flavor(), root.clone(), "extension.toml")
+    let chosen = if !root.is_empty() && lm_is_file(manifest) {
+        root
+    } else if !info.library_path.is_empty() {
+        info.library_path.clone()
+    } else {
+        root
+    }
+    ExtInfo {
+        id: info.ext_id.clone()
+        version: info.version.clone()
+        path: chosen
+        abi_version: ba_ext.BA_EXT_BLOOD_ABI_VERSION
+        flags: 0u32
+        loaded: true
+    }
+}
+
+priv fn lm_payload_u64(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(data, at)
+}
+
+priv fn lm_decode_eval_payload(payload: [u8]) -> (Vec<u8>, f32, Vec<u8>) fails { FfiError } {
+    if payload.len() < 8u64 {
+        fail err_invalid("malformed evaluator payload")
+    }
+    let slot_len = lm_payload_u64(payload, 0u64)
+    if slot_len > payload.len() - 8u64 {
+        fail err_invalid("malformed evaluator payload")
+    }
+    let p1 = 8u64 + slot_len
+    if payload.len() < p1 + 12u64 {
+        fail err_invalid("malformed evaluator payload")
+    }
+    let slot = payload[8u64..p1].to_vec()
+    let frame = std.f32.from_bits(std.bytes.load_u32_le(payload, p1))
+    let inputs_len = lm_payload_u64(payload, p1 + 4u64)
+    let p2 = p1 + 12u64
+    if inputs_len > payload.len() - p2 || p2 + inputs_len != payload.len() {
+        fail err_invalid("malformed evaluator payload")
+    }
+    let inputs = payload[p2..p2 + inputs_len].to_vec()
+    (slot, frame, inputs)
+}
+
+priv fn lm_decode_panel_payload(payload: [u8]) -> Vec<u8> fails { FfiError } {
+    if payload.len() < 8u64 {
+        fail err_invalid("malformed panel payload")
+    }
+    let slot_len = lm_payload_u64(payload, 0u64)
+    if slot_len > payload.len() - 8u64 || 8u64 + slot_len != payload.len() {
+        fail err_invalid("malformed panel payload")
+    }
+    payload[8u64..8u64 + slot_len].to_vec()
+}
+
+priv fn lm_decode_overlay_payload(payload: [u8]) -> (Vec<u8>, f32) fails { FfiError } {
+    if payload.len() < 8u64 {
+        fail err_invalid("malformed overlay payload")
+    }
+    let slot_len = lm_payload_u64(payload, 0u64)
+    if slot_len > payload.len() - 8u64 {
+        fail err_invalid("malformed overlay payload")
+    }
+    let p1 = 8u64 + slot_len
+    if p1 + 4u64 != payload.len() {
+        fail err_invalid("malformed overlay payload")
+    }
+    let slot = payload[8u64..p1].to_vec()
+    let frame = std.f32.from_bits(std.bytes.load_u32_le(payload, p1))
+    (slot, frame)
+}
+
+priv fn lm_act_kind_width(kind: u32) -> u64 {
+    if kind == 1u32 { return 3u64 }
+    if kind == 2u32 || kind == 4u32 { return 4u64 }
+    1u64
+}
+
+priv fn lm_act_default_value(kind: u32) -> [f32; 4] {
+    if kind == 2u32 { return [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    if kind == 4u32 { return [0.0f32, 0.0f32, 1.0f32, 0.0f32] }
+    [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn lm_act_pad_width(vals: [f32], width: u64) -> [f32; 4] {
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let n = if vals.len() < width { vals.len() } else { width }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = vals[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn lm_act_vec_from4(v: [f32; 4], width: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(width)
+    let i: u64 = 0u64
+    while i < width {
+        out.push(v[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn lm_act_f32_to_u32_id(v: f32) -> u32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 { return 0u32 }
+    if v >= 4294967295.0f32 { return std.u32.MAX }
+    v.to_u32()
+}
+
+priv fn lm_act_unit_quat(v: [f32; 4]) -> Option<[f32; 4]> {
+    let l2 = v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64] + v[3u64] * v[3u64]
+    if !std.f32.is_finite(l2) || l2 <= 1e-12f32 { return .None }
+    let len = std.f32.sqrt(l2)
+    if !std.f32.is_finite(len) || len <= 0.0f32 { return .None }
+    .Some([v[0u64] / len, v[1u64] / len, v[2u64] / len, v[3u64] / len])
+}
+
+priv fn lm_act_clip_time(key: ActorChannelKey, frame: f32, fps: f32) -> f32 {
+    let kv = lm_act_pad_width(key.value.view_of(), 4u64)
+    let safe_fps = std.f32.max(fps, 1e-6f32)
+    kv[1u64] + (frame - key.frame) / safe_fps * kv[2u64]
+}
+
+priv fn lm_act_sample_clip(keys: [ActorChannelKey], fallback: [f32; 4], frame: f32, fps: f32) -> act_channel_sample {
+    let n = keys.len()
+    let safe_fps = std.f32.max(fps, 1e-6f32)
+    let at: u64 = 0u64
+    for i in 0u64..n {
+        if keys[i].frame <= frame {
+            at = i + 1u64
+        } else {
+            break
+        }
+    }
+    if at == 0u64 {
+        let kid = fallback[0u64]
+        let koff = fallback[1u64]
+        let kspeed = fallback[2u64]
+        let time = koff + (frame - 0.0f32) / safe_fps * kspeed
+        if n > 0u64 {
+            let kv = lm_act_pad_width(keys[0u64].value.view_of(), 4u64)
+            kid = kv[0u64]
+            koff = kv[1u64]
+            kspeed = kv[2u64]
+            time = koff
+        }
+        return act_channel_sample { v: [time, 0.0f32, 1.0f32, kspeed], id: lm_act_f32_to_u32_id(kid), previous_id: act_no_clip }
+    }
+    let current = keys[at - 1u64]
+    let cv = lm_act_pad_width(current.value.view_of(), 4u64)
+    let time = cv[1u64] + (frame - current.frame) / safe_fps * cv[2u64]
+    let elapsed = (frame - current.frame) / safe_fps
+    let blend = cv[3u64]
+    if at >= 2u64 && elapsed < blend {
+        let prev = keys[at - 2u64]
+        let pv = lm_act_pad_width(prev.value.view_of(), 4u64)
+        let prev_time = pv[1u64] + (frame - prev.frame) / safe_fps * pv[2u64]
+        return act_channel_sample {
+            v: [time, prev_time, elapsed / blend, cv[2u64]],
+            id: lm_act_f32_to_u32_id(cv[0u64]),
+            previous_id: lm_act_f32_to_u32_id(pv[0u64]),
+        }
+    }
+    act_channel_sample { v: [time, 0.0f32, 1.0f32, cv[2u64]], id: lm_act_f32_to_u32_id(cv[0u64]), previous_id: act_no_clip }
+}
+
+priv fn lm_act_sample_channel(ch: ActorChannel, frame: f32, fps: f32) -> act_channel_sample {
+    let kind = ch.kind
+    let width = lm_act_kind_width(kind)
+    let default = lm_act_default_value(kind)
+    let rest = if ch.value.len() > 0u64 { lm_act_pad_width(ch.value.view_of(), width) } else { default }
+    if kind == 4u32 {
+        return lm_act_sample_clip(ch.keys.view_of(), rest, frame, fps)
+    }
+    let out = act_channel_sample { v: rest, id: 0u32, previous_id: act_no_clip }
+    let n = ch.keys.len()
+    if n > 0u64 {
+        let first_v = lm_act_pad_width(ch.keys[0u64].value.view_of(), width)
+        let last_v = lm_act_pad_width(ch.keys[n - 1u64].value.view_of(), width)
+        if frame <= ch.keys[0u64].frame {
+            out.v = first_v
+        } else if frame >= ch.keys[n - 1u64].frame {
+            out.v = last_v
+        } else {
+            let li: u64 = 0u64
+            for i in 0u64..n {
+                if ch.keys[i].frame <= frame {
+                    li = i
+                } else {
+                    break
+                }
+            }
+            let left = ch.keys[li]
+            let right = ch.keys[li + 1u64]
+            let denom = right.frame - left.frame
+            let t = if denom > 0.0f32 { (frame - left.frame) / denom } else { 0.0f32 }
+            let lv = lm_act_pad_width(left.value.view_of(), width)
+            let rv = lm_act_pad_width(right.value.view_of(), width)
+            if left.interp == 0u32 {
+                out.v = lv
+            } else if left.interp == 2u32 {
+                let fm1 = if li > 0u64 { ch.keys[li - 1u64].frame } else { left.frame - denom }
+                let fp2 = if li + 2u64 < n { ch.keys[li + 2u64].frame } else { right.frame + denom }
+                let vm1 = if li > 0u64 { lm_act_pad_width(ch.keys[li - 1u64].value.view_of(), width) } else { lv }
+                let vp2 = if li + 2u64 < n { lm_act_pad_width(ch.keys[li + 2u64].value.view_of(), width) } else { rv }
+                let t2 = t * t
+                let t3 = t2 * t
+                let h00 = 2.0f32 * t3 - 3.0f32 * t2 + 1.0f32
+                let h10 = t3 - 2.0f32 * t2 + t
+                let h01 = -2.0f32 * t3 + 3.0f32 * t2
+                let h11 = t3 - t2
+                let j: u64 = 0u64
+                while j < width {
+                    let m0 = if right.frame > fm1 { (rv[j] - vm1[j]) / (right.frame - fm1) } else { 0.0f32 } * denom
+                    let m1 = if fp2 > left.frame { (vp2[j] - lv[j]) / (fp2 - left.frame) } else { 0.0f32 } * denom
+                    let val = h00 * lv[j] + h10 * m0 + h01 * rv[j] + h11 * m1
+                    out.v[j] = val
+                    j += 1u64
+                }
+            } else {
+                let j: u64 = 0u64
+                while j < width {
+                    out.v[j] = lv[j] + (rv[j] - lv[j]) * t
+                    j += 1u64
+                }
+            }
+        }
+    }
+    if kind == 2u32 {
+        if lm_act_unit_quat(out.v) is .Some(q) {
+            out.v = q
+        } else {
+            out.v = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        }
+    }
+    if kind == 3u32 {
+        let rounded = std.f32.round(out.v[0u64])
+        out.id = lm_act_f32_to_u32_id(rounded)
+    }
+    out
+}
+
+pub struct lm_ActorCtxBone {
+    pub name: str
+    pub kind: u32
+    pub v: [f32; 4]
+}
+
+pub struct lm_ActorCtxStored {
+    pub name: str
+    pub width: u32
+    pub v: [f32; 4]
+}
+
+pub struct lm_ActorEvalCtx {
+    pub fps: f32
+    pub has_world: bool
+    pub world: [f32; 12]
+    pub hidden: Vec<str>
+    pub bones: Vec<lm_ActorCtxBone>
+    pub stored: Vec<lm_ActorCtxStored>
+}
+
+pub fn lm_actor_ctx_empty() -> lm_ActorEvalCtx {
+    lm_ActorEvalCtx {
+        fps: 24.0f32
+        has_world: false
+        world: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        hidden: Vec.new<str>()
+        bones: Vec.new<lm_ActorCtxBone>()
+        stored: Vec.new<lm_ActorCtxStored>()
+    }
+}
+
+priv const lm_TLS_ACTOR_CTX: u32 = 6u32
+
+pub fn lm_actor_ctx_push(move ctx: lm_ActorEvalCtx) needs { FfiOs } {
+    match std.hot.try_box_new<lm_ActorEvalCtx>(move ctx) {
+        .Ok(id) => {
+            let prev = FfiOs.tls_slot_swap(lm_TLS_ACTOR_CTX, id)
+            if prev != 0u64 {
+                let _ = std.hot.try_box_drop<lm_ActorEvalCtx>(prev)
+            }
+        },
+        .Err(_) => {},
+    }
+}
+
+pub fn lm_actor_ctx_pop() needs { FfiOs } {
+    let prev = FfiOs.tls_slot_swap(lm_TLS_ACTOR_CTX, 0u64)
+    if prev != 0u64 {
+        let _ = std.hot.try_box_drop<lm_ActorEvalCtx>(prev)
+    }
+}
+
+priv fn lm_actor_ctx_get() -> Option<lm_ActorEvalCtx> needs { FfiOs } {
+    let id = FfiOs.tls_slot_get(lm_TLS_ACTOR_CTX)
+    if id == 0u64 {
+        return .None
+    }
+    let got = std.hot.try_with_box<lm_ActorEvalCtx, Option<lm_ActorEvalCtx>>(id) { c =>
+        Option<lm_ActorEvalCtx>.Some(lm_ActorEvalCtx {
+            fps: c.fps
+            has_world: c.has_world
+            world: c.world
+            hidden: c.hidden.clone()
+            bones: c.bones.clone()
+            stored: c.stored.clone()
+        })
+    }
+    match got {
+        .Some(v) => v,
+        .None => .None,
+    }
+}
+
+priv fn lm_ctx_stored_get(ctx: lm_ActorEvalCtx, name: str, width: u64) -> Option<[f32; 4]> {
+    for i in 0u64..ctx.stored.len() {
+        let s = ctx.stored[i]
+        if s.name == name && s.width.to_u64() == width {
+            return .Some(s.v)
+        }
+    }
+    .None
+}
+
+priv fn lm_binding_channel(binding: ActorBinding, name: str) -> Option<ActorChannel> {
+    for i in 0u64..binding.channels.len() {
+        if binding.channels[i].name == name {
+            return .Some(binding.channels[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn lm_decl_has(decls: [ba_ext.NativeChannelInfo], name: str) -> bool {
+    for i in 0u64..decls.len() {
+        if decls[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lm_actor_inputs(
+    actor_opt: Option<ba_ext.NativeActorInfo>,
+    binding: ActorBinding,
+    frame: f32,
+    flags: u32,
+    ctx_opt: Option<lm_ActorEvalCtx>,
+) -> Vec<ba_ext.ChannelValue> fails { FfiError } {
+    let channels = Vec.new<ba_ext.ChannelValue>()
+    let has_ctx = match ctx_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+    let ctx = match ctx_opt.clone() {
+        .Some(c) => c.clone(),
+        .None => lm_actor_ctx_empty(),
+    }
+    let fps = ctx.fps
+    if !(std.f32.is_finite(fps) && fps > 0.0f32) {
+        fps = 24.0f32
+    }
+    let no_clip = act_no_clip
+    if actor_opt is .Some(actor) {
+        for dc in actor.channels {
+            let code = ba_ext.ChannelKind.code(dc.kind)
+            let width = lm_act_kind_width(code)
+            let bopt = lm_binding_channel(binding.clone(), dc.name.clone())
+            let rest = match bopt.clone() {
+                .Some(ch) => {
+                    if ch.value.len() > 0u64 {
+                        lm_act_pad_width(ch.value.view_of(), width)
+                    } else {
+                        match lm_ctx_stored_get(ctx, dc.name.clone(), width) {
+                            .Some(sv) => sv,
+                            .None => dc.value,
+                        }
+                    }
+                },
+                .None => match lm_ctx_stored_get(ctx, dc.name.clone(), width) {
+                    .Some(sv) => sv,
+                    .None => dc.value,
+                },
+            }
+            let ch_value = match bopt.clone() {
+                .Some(ch) => {
+                    if ch.value.len() > 0u64 {
+                        ch.value
+                    } else {
+                        lm_act_vec_from4(rest, width)
+                    }
+                },
+                .None => lm_act_vec_from4(rest, width),
+            }
+            let keys = match bopt {
+                .Some(ch) => ch.keys,
+                .None => Vec.new<ActorChannelKey>(),
+            }
+            let sample = lm_act_sample_channel(ActorChannel {
+                name: dc.name.clone()
+                kind: code
+                value: ch_value
+                text: ""
+                keys: keys
+            }, frame, fps)
+            let kind = match ba_ext.ChannelKind.from_code(code) {
+                .Some(k) => k,
+                .None => fail err_invalid("unknown channel kind ${code}"),
+            }
+            channels.push(ba_ext.ChannelValue {
+                name_hash: ba_ext.channel_hash(dc.name.clone())
+                kind: kind
+                v: sample.v
+                id: sample.id
+                previous_id: sample.previous_id
+            })
+        }
+    }
+    let decls: Vec<ba_ext.NativeChannelInfo> = match actor_opt {
+        .Some(a) => a.channels.clone(),
+        .None => Vec.new<ba_ext.NativeChannelInfo>(),
+    }
+    let binding_channels = binding.channels.clone()
+    for bi in 0u64..binding_channels.len() {
+        let bc = binding_channels[bi]
+        if lm_decl_has(decls.view_of(), bc.name.clone()) {
+            continue
+        }
+        let kind = match ba_ext.ChannelKind.from_code(bc.kind) {
+            .Some(k) => k,
+            .None => fail err_invalid("unknown channel kind ${bc.kind}"),
+        }
+        let width = lm_act_kind_width(bc.kind)
+        let rest = match lm_ctx_stored_get(ctx, bc.name.clone(), width) {
+            .Some(sv) => sv,
+            .None => lm_act_default_value(bc.kind),
+        }
+        let ch_value = if bc.value.len() > 0u64 {
+            bc.value.clone()
+        } else {
+            lm_act_vec_from4(rest, width)
+        }
+        let sample = lm_act_sample_channel(ActorChannel {
+            name: bc.name.clone()
+            kind: bc.kind
+            value: ch_value
+            text: bc.text.clone()
+            keys: bc.keys.clone()
+        }, frame, fps)
+        channels.push(ba_ext.ChannelValue {
+            name_hash: ba_ext.channel_hash(bc.name.clone())
+            kind: kind
+            v: sample.v
+            id: sample.id
+            previous_id: sample.previous_id
+        })
+    }
+    if (flags & ba_ext.BA_EXT_ACTOR_HEARS_HIDDEN) != 0u32 {
+        let seen = Vec.new<str>()
+        if has_ctx {
+            for name in ctx.hidden.clone() {
+                let full = "hidden:${name}"
+                let known = for s in seen { if s == full { break true } } else { false }
+                if !known {
+                    seen.push(full.clone())
+                    channels.push(ba_ext.ChannelValue {
+                        name_hash: ba_ext.channel_hash(full)
+                        kind: ba_ext.ChannelKind.Float
+                        v: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+                        id: 0u32
+                        previous_id: no_clip
+                    })
+                }
+            }
+        } else {
+            for name in binding.deleted_parts {
+                let full = "hidden:${name}"
+                let known = for s in seen { if s == full { break true } } else { false }
+                if !known {
+                    seen.push(full.clone())
+                    channels.push(ba_ext.ChannelValue {
+                        name_hash: ba_ext.channel_hash(full)
+                        kind: ba_ext.ChannelKind.Float
+                        v: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+                        id: 0u32
+                        previous_id: no_clip
+                    })
+                }
+            }
+            for rec in binding.deleted_records {
+                let full = "hidden:${rec.0}"
+                let known = for s in seen { if s == full { break true } } else { false }
+                if !known {
+                    seen.push(full.clone())
+                    channels.push(ba_ext.ChannelValue {
+                        name_hash: ba_ext.channel_hash(full)
+                        kind: ba_ext.ChannelKind.Float
+                        v: [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+                        id: 0u32
+                        previous_id: no_clip
+                    })
+                }
+            }
+        }
+    }
+    if (flags & ba_ext.BA_EXT_ACTOR_RIG) != 0u32 {
+        for bone in ctx.bones.clone() {
+            let kind = match ba_ext.ChannelKind.from_code(bone.kind) {
+                .Some(k) => k,
+                .None => continue,
+            }
+            channels.push(ba_ext.ChannelValue {
+                name_hash: ba_ext.channel_hash(bone.name.clone())
+                kind: kind
+                v: bone.v
+                id: 0u32
+                previous_id: no_clip
+            })
+        }
+    }
+    channels
+}
+
+// ============================================================================
+// MediaBackendLive
+// ============================================================================
+
+pub layer MediaBackendLive: MediaBackend needs {
+    FfiOs,
+    std.sys.Fs,
+    ba_edit.EditOs,
+    ba_edit.codec.EditMedia,
+} {
+    fn load_image(path: str, space: str, alpha: str) -> ImageData fails { FfiError } {
+        if !lm_image_alpha_ok(alpha) {
+            fail err_invalid("expected straight, premul, none or auto")
+        }
+        let data = match (try std.sys.Fs.read(path.clone())) {
+            .Ok(v) => v,
+            .Err(e) => fail err_io_sys(e),
+        }
+        let fmt = ba_imaging.guess_image_format(data.view_of())
+        if fmt is .Exr {
+            let meta = ba_imaging.exr_io.parse_exr_meta(data.view_of()) catch {
+                e => fail lm_img_err(e)
+            }
+            let headers = meta.headers
+            if headers.len() == 0u64 {
+                fail err_invalid("failed to decode image: EXR contains no headers")
+            }
+            let sel: u64 = headers.len()
+            let hi: u64 = 0u64
+            while hi < headers.len() {
+                let hdr = headers[hi].clone()
+                let deep = match hdr.part_type {
+                    .Some(t) => t == "deepscanline" || t == "deeptile",
+                    .None => false,
+                }
+                if !deep {
+                    let has_r = false
+                    let has_g = false
+                    let has_b = false
+                    let c: u64 = 0u64
+                    while c < hdr.channels.len() {
+                        let nm = hdr.channels[c].name
+                        if nm == "R" { has_r = true }
+                        if nm == "G" { has_g = true }
+                        if nm == "B" { has_b = true }
+                        c += 1u64
+                    }
+                    if has_r && has_g && has_b {
+                        sel = hi
+                        break
+                    }
+                }
+                hi += 1u64
+            }
+            if sel == headers.len() { sel = 0u64 }
+            let hdr = headers[sel].clone()
+            let disp = hdr.display_window
+            let dwin = hdr.data_window
+            if disp.max_x < disp.min_x || disp.max_y < disp.min_y
+                || dwin.max_x < dwin.min_x || dwin.max_y < dwin.min_y {
+                fail err_invalid("failed to decode image: invalid EXR window")
+            }
+            let disp_w64 = disp.max_x.to_i64() - disp.min_x.to_i64() + 1i64
+            let disp_h64 = disp.max_y.to_i64() - disp.min_y.to_i64() + 1i64
+            let data_w64 = dwin.max_x.to_i64() - dwin.min_x.to_i64() + 1i64
+            let data_h64 = dwin.max_y.to_i64() - dwin.min_y.to_i64() + 1i64
+            if disp_w64 <= 0i64 || disp_h64 <= 0i64
+                || disp_w64 > 4294967295i64 || disp_h64 > 4294967295i64
+                || data_w64 <= 0i64 || data_h64 <= 0i64
+                || data_w64 > 4294967295i64 || data_h64 > 4294967295i64 {
+                fail err_invalid("failed to decode image: invalid EXR window")
+            }
+            let disp_w = disp_w64.to_u32()
+            let disp_h = disp_h64.to_u32()
+            let dec = ba_imaging.exr_io.read_exr_rgba_from_bytes(data.view_of(), hdr.name.clone()) catch {
+                e => fail lm_img_err(e)
+            }
+            if dec.width.to_i64() != data_w64 || dec.height.to_i64() != data_h64 {
+                fail err_invalid("failed to decode image: EXR layer dimensions mismatch")
+            }
+            let need = lm_image_count(disp_w, disp_h)?
+            let flat = Vec.filled<f32>(need, 0.0f32)
+            let off_x = dwin.min_x.to_i64() - disp.min_x.to_i64()
+            let off_y = dwin.min_y.to_i64() - disp.min_y.to_i64()
+            let src = dec.pixels
+            let src_w = data_w64.to_u32().to_u64()
+            let si: u64 = 0u64
+            while si < src.len() {
+                let dx = (si % src_w).to_i64()
+                let dy = (si / src_w).to_i64()
+                let tx = dx + off_x
+                let ty = dy + off_y
+                if tx >= 0i64 && ty >= 0i64 && tx < disp_w.to_i64() && ty < disp_h.to_i64() {
+                    let px = src[si]
+                    let di = (ty.to_u64() * disp_w.to_u64() + tx.to_u64()) * 4u64
+                    flat[di] = px[0u64]
+                    flat[di + 1u64] = px[1u64]
+                    flat[di + 2u64] = px[2u64]
+                    flat[di + 3u64] = px[3u64]
+                }
+                si += 1u64
+            }
+            return ImageData {
+                id: 0u32
+                name: path.clone()
+                width: disp_w
+                height: disp_h
+                color_space: space.clone()
+                alpha_mode: alpha.clone()
+                source_path: .Some(path.clone())
+                packed: false
+                pixels: ImagePixels.Rgba32f { data: flat }
+            }
+        }
+        let dec = ba_imaging.decode_image(data.view_of()) catch {
+            e => fail lm_img_err(e)
+        }
+        let w = dec.width
+        let h = dec.height
+        let need = lm_image_count(w, h)?
+        let rgba16_opt = dec.rgba16.clone()
+        let rgba8 = dec.rgba8
+        if rgba16_opt is .Some(list) {
+            if list.len() != need {
+                fail err_invalid("malformed 16-bit image pixel buffer")
+            }
+            let flat = Vec.with_capacity<f32>(need)
+            for v in list {
+                flat.push(v.to_f32() / 65535.0f32)
+            }
+            return ImageData {
+                id: 0u32
+                name: path.clone()
+                width: w
+                height: h
+                color_space: space.clone()
+                alpha_mode: alpha.clone()
+                source_path: .Some(path.clone())
+                packed: false
+                pixels: ImagePixels.Rgba32f { data: flat }
+            }
+        }
+        if rgba8.len() != need {
+            fail err_invalid("malformed image pixel buffer")
+        }
+        ImageData {
+            id: 0u32
+            name: path.clone()
+            width: w
+            height: h
+            color_space: space.clone()
+            alpha_mode: alpha.clone()
+            source_path: .Some(path.clone())
+            packed: false
+            pixels: ImagePixels.Rgba8 { data: rgba8 }
+        }
+    }
+
+    fn save_png(img: ImageData, path: str) -> () fails { FfiError } {
+        standalone_save_png(img, path)?
+    }
+
+    fn save_exr(width: u32, height: u32, linear_rgba: [[f32; 4]], path: str) -> () fails { FfiError } {
+        lm_save_exr_bytes(width, height, linear_rgba, path)?
+    }
+
+    fn save_image_ex(img: ImageData, path: str, format: str, quality: u32) -> () fails { FfiError } {
+        if img.width == 0u32 || img.height == 0u32 {
+            fail err_invalid("empty image")
+        }
+        let fmt = if !format.is_empty() {
+            ascii_upper(format.clone())
+        } else {
+            match ba_imaging.path_ext(path.clone()) {
+                .Some(ext) => ascii_upper(ext),
+                .None => fail err_invalid("image format is empty and path has no extension"),
+            }
+        }
+        let width = img.width
+        let height = img.height
+        let need = lm_image_count(width, height)?
+        if fmt == "PNG" {
+            let data = lm_image_pixels_rgba8(img.pixels, need)?
+            let png = ba_imaging.encode_png_rgba8(width, height, data.view_of(), ba_imaging.PngChannels.Rgba) catch {
+                e => fail lm_img_err(e)
+            }
+            lm_write_file(path, move png)?
+            return
+        }
+        if fmt == "JPEG" || fmt == "JPG" {
+            let rgba = lm_image_pixels_rgba8(img.pixels, need)?
+            let pixels = width.to_u64() * height.to_u64()
+            let rgb = Vec.with_capacity<u8>(pixels * 3u64)
+            let i: u64 = 0u64
+            while i < pixels {
+                let base = i * 4u64
+                rgb.push(rgba[base])
+                rgb.push(rgba[base + 1u64])
+                rgb.push(rgba[base + 2u64])
+                i += 1u64
+            }
+            let q: u8 = if quality == 0u32 {
+                85u8
+            } else if quality <= 100u32 {
+                quality.to_u8()
+            } else {
+                fail err_invalid("JPEG quality must be 1..=100")
+            }
+            let image = ba_imaging.RgbImage.from_raw(width, height, move rgb) catch {
+                e => fail lm_img_err(e)
+            }
+            let out = ba_imaging.encode_jpeg_rgb8(image, q) catch {
+                e => fail lm_img_err(e)
+            }
+            lm_write_file(path, move out)?
+            return
+        }
+        if fmt == "WEBP" || fmt == "QOI" || fmt == "TIFF" || fmt == "TIF" {
+            let data = lm_image_pixels_rgba8(img.pixels, need)?
+            let image = ba_imaging.RgbaImage.from_raw(width, height, move data) catch {
+                e => fail lm_img_err(e)
+            }
+            let out = if fmt == "WEBP" {
+                ba_imaging.encode_webp_rgba8(image) catch { e => fail lm_img_err(e) }
+            } else if fmt == "QOI" {
+                ba_imaging.encode_qoi_rgba8(image) catch { e => fail lm_img_err(e) }
+            } else {
+                ba_imaging.encode_tiff_rgba8(image) catch { e => fail lm_img_err(e) }
+            }
+            lm_write_file(path, move out)?
+            return
+        }
+        if fmt == "EXR" || fmt == "OPEN_EXR" {
+            let flat = lm_image_pixels_rgba32f(img.pixels, need)?
+            let count = need / 4u64
+            let px = Vec.with_capacity<[f32; 4]>(count)
+            let i: u64 = 0u64
+            while i < count {
+                let base = i * 4u64
+                px.push([flat[base], flat[base + 1u64], flat[base + 2u64], flat[base + 3u64]])
+                i += 1u64
+            }
+            lm_save_exr_bytes(width, height, px.view_of(), path)?
+            return
+        }
+        fail err_invalid("unsupported image format '${format}'")
+    }
+
+    fn encode_video(frame_paths: [str], audio: [BaAudioTrack], opts: BaVideoOptions, out_path: str) -> () fails { FfiError } {
+        lm_encode_video_inner(frame_paths, audio, opts, out_path)?
+    }
+
+    fn encode_sequence(pattern: str, start: u32, end_frame: u32, opts: BaVideoOptions, out_path: str) -> () fails { FfiError } {
+        if end_frame < start {
+            fail err_invalid("the frames run from ${start} to ${end_frame} | fix: set end_frame at or after start_frame")
+        }
+        let paths = Vec.new<str>()
+        let multi = end_frame > start
+        let first = lm_format_frame_pattern(pattern.clone(), start)?
+        if multi {
+            let second = lm_format_frame_pattern(pattern.clone(), start + 1u32)?
+            if first == second {
+                fail err_invalid("frame pattern must include a frame number placeholder (e.g. frame_%04d.png) for multi-frame sequences")
+            }
+        }
+        let cur = start
+        while true {
+            paths.push(lm_format_frame_pattern(pattern.clone(), cur)?)
+            if cur >= end_frame {
+                break
+            }
+            cur = cur + 1u32
+        }
+        let audio = Vec.new<BaAudioTrack>()
+        lm_encode_video_inner(paths.view_of(), audio.view_of(), opts, out_path)?
+    }
+
+    fn texture_project(mesh: MeshData, uv_name: str, photos: [BaPhoto], width: u32, height: u32) -> ImageData fails { FfiError } {
+        let _ = mesh
+        let _ = uv_name
+        let _ = photos
+        let _ = width
+        let _ = height
+        fail err_invalid("texture_project requires loaded photo image data; call texture_project_ex")
+    }
+
+    fn texture_project_ex(req: TextureProjectRequest) -> ImageData fails { FfiError } {
+        lm_texture_project_bake(req)?
+    }
+}
+
+// ============================================================================
+// ExtBackendLive
+// ============================================================================
+
+pub layer ExtBackendLive: ExtBackend needs {
+    ba_host.HostOs,
+    FfiOs,
+    ba_ext.ExtOs,
+    std.sys.Fs,
+    std.sys.Env,
+} {
+    fn discover(root: str) -> Vec<ExtInfo> fails { FfiError } {
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
+        let extra = Vec.new<str>()
+        if !root.is_empty() {
+            extra.push(root.clone())
+        }
+        let disc = reg.discover_and_load(extra.view_of(), .None)
+        lm_reg_put(move reg)
+        let infos = disc.0
+        let errors = disc.1
+        let out = Vec.with_capacity<ExtInfo>(infos.len())
+        for info in infos {
+            out.push(lm_ext_info(info))
+        }
+        if errors.len() > 0u64 {
+            fail err_engine(lm_ext_error_text(errors[0u64].clone()))
+        }
+        out
+    }
+
+    fn load(path: str) -> ExtInfo fails { FfiError } {
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
+        let res = reg.load_path(path)
+        lm_reg_put(move reg)
+        match res {
+            .Ok(info) => lm_ext_info(info),
+            .Err(e) => fail err_engine(lm_ext_error_text(e)),
+        }
+    }
+
+    fn call(ext_id: str, op: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = ext_id
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
+        let tgt = reg.lookup_op(op.clone())
+        lm_reg_put(move reg)
+        match tgt {
+            .Some(t) => match t.call_op(scene_handle, payload) {
+                .Ok(v) => v,
+                .Err(e) => fail err_engine(lm_ext_error_text(e)),
+            },
+            .None => fail err_engine("op '${op}' not found"),
+        }
+    }
+
+    fn eval(ext_id: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = scene_handle
+        let decoded = lm_decode_eval_payload(payload)?
+        let slot = decoded.0
+        let frame = decoded.1
+        let inputs = decoded.2
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
+        let tgt = reg.lookup_eval(ext_id.clone())
+        if tgt is .None {
+            let empty_dirs = Vec.new<str>()
+            let disc = reg.discover_and_load(empty_dirs.view_of(), .None)
+            let _ = disc
+            tgt = reg.lookup_eval(ext_id.clone())
+        }
+        if tgt is .None {
+            if reg.get_extension(ext_id.clone()) is .Some(info) {
+                if info.evaluators.len() > 0u64 {
+                    tgt = reg.lookup_eval(info.evaluators[0u64].eval_id.clone())
+                }
+            }
+        }
+        lm_reg_put(move reg)
+        match tgt {
+            .Some(t) => match t.eval(slot.view_of(), frame, inputs.view_of()) {
+                .Ok(v) => v,
+                .Err(e) => fail err_engine(lm_ext_error_text(e)),
+            },
+            .None => fail err_engine("evaluator '${ext_id}' not found"),
+        }
+    }
+
+    fn panel(ext_id: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = scene_handle
+        let slot = lm_decode_panel_payload(payload)?
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
+        let tgt = reg.lookup_panel(ext_id.clone())
+        if tgt is .None {
+            if reg.get_extension(ext_id.clone()) is .Some(info) {
+                if info.panels.len() > 0u64 {
+                    tgt = reg.lookup_panel(info.panels[0u64].panel_id.clone())
+                }
+            }
+        }
+        lm_reg_put(move reg)
+        match tgt {
+            .Some(t) => match t.panel_build(slot.view_of()) {
+                .Ok(v) => v,
+                .Err(e) => fail err_engine(lm_ext_error_text(e)),
+            },
+            .None => fail err_engine("panel '${ext_id}' not found"),
+        }
+    }
+
+    fn overlay(ext_id: str, scene_handle: u64, payload: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = scene_handle
+        let decoded = lm_decode_overlay_payload(payload)?
+        let slot = decoded.0
+        let frame = decoded.1
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
+        let tgt = reg.lookup_overlay_build(ext_id.clone())
+        if tgt is .None {
+            if reg.get_extension(ext_id.clone()) is .Some(info) {
+                if info.overlays.len() > 0u64 {
+                    tgt = reg.lookup_overlay_build(info.overlays[0u64].overlay_id.clone())
+                }
+            }
+        }
+        lm_reg_put(move reg)
+        match tgt {
+            .Some(t) => match t.overlay_build(slot.view_of(), frame) {
+                .Ok(v) => v,
+                .Err(e) => fail err_engine(lm_ext_error_text(e)),
+            },
+            .None => fail err_engine("overlay '${ext_id}' not found"),
+        }
+    }
+
+    fn validate_slot(slot_id: str, bytes: [u8]) -> () fails { FfiError } {
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
+        let tgt = reg.lookup_slot_validate(slot_id.clone())
+        lm_reg_put(move reg)
+        match tgt {
+            .None => {},
+            .Some(t) => match t.slot_validate(bytes) {
+                .Ok(_) => {},
+                .Err(e) => fail err_engine(lm_ext_error_text(e)),
+            },
+        }
+    }
+
+    fn describe_evaluator(eval_id: str) -> EvaluatorDesc fails { FfiError } {
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
+        let slot_opt = reg.slot_id_for_evaluator(eval_id.clone())
+        let missing = slot_opt.is_none()
+        let disc_detail = ""
+        if missing {
+            let empty_dirs = Vec.new<str>()
+            let disc = reg.discover_and_load(empty_dirs.view_of(), .None)
+            let errors = disc.1
+            if errors.len() > 0u64 {
+                disc_detail = " (${lm_ext_error_text(errors[0u64].clone())})"
+            }
+        }
+        let slot_final = if slot_opt.is_none() {
+            reg.slot_id_for_evaluator(eval_id.clone())
+        } else {
+            slot_opt
+        }
+        if slot_final.is_none() {
+            lm_reg_put(move reg)
+            fail err_invalid("evaluator '${eval_id}' is not loaded: install its extension or unbind the actor${disc_detail}")
+        }
+        let slot_id = match slot_final {
+            .Some(v) => v,
+            .None => "",
+        }
+        let ext_id = match reg.extension_id_for_evaluator(eval_id.clone()) {
+            .Some(v) => v,
+            .None => eval_id.clone(),
+        }
+        let ext_version = match reg.manifest_for_extension(ext_id.clone()) {
+            .Some(m) => m.version,
+            .None => "",
+        }
+        let flags = 0u32
+        let channels = Vec.new<ba_ext.NativeChannelInfo>()
+        match reg.actor(eval_id.clone()) {
+            .Some(a) => {
+                flags = a.flags
+                channels = a.channels.clone()
+            },
+            .None => {},
+        }
+        let default_tgt: Option<ba_ext.ExrInvokeTarget> = if slot_id.is_empty() {
+            .None
+        } else {
+            reg.lookup_slot_default(slot_id.clone())
+        }
+        lm_reg_put(move reg)
+        let default_state = match default_tgt {
+            .Some(t) => match t.slot_default() {
+                .Ok(bytes) => bytes,
+                .Err(e) => fail err_invalid(lm_ext_error_text(e)),
+            },
+            .None => Vec.new<u8>(),
+        }
+        EvaluatorDesc {
+            eval_id: eval_id.clone()
+            ext_id: ext_id
+            ext_version: ext_version
+            slot_id: slot_id
+            default_state: default_state
+            flags: flags
+            channels: channels
+        }
+    }
+
+    fn library(ext_id: str, query: [u8]) -> Vec<u8> fails { FfiError } {
+        let _ = query
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
+        let tgt = reg.lookup_library_list(ext_id.clone())
+        lm_reg_put(move reg)
+        match tgt {
+            .Some(t) => match t.library_list() {
+                .Ok(v) => v,
+                .Err(e) => fail err_engine(lm_ext_error_text(e)),
+            },
+            .None => fail err_engine("library '${ext_id}' not found"),
+        }
+    }
+
+    fn actor_eval_v3(ext_id: str, binding: ActorBinding, frame: f32, flags: u32) -> Vec<u8> fails { FfiError } {
+        if !std.f32.is_finite(frame) {
+            fail err_invalid("frame must be finite")
+        }
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
+        let actor_opt = reg.actor(ext_id.clone())
+        let tgt = reg.lookup_eval(ext_id.clone())
+        if tgt is .None {
+            let empty_dirs = Vec.new<str>()
+            let disc = reg.discover_and_load(empty_dirs.view_of(), .None)
+            let _ = disc
+            tgt = reg.lookup_eval(ext_id.clone())
+        }
+        lm_reg_put(move reg)
+        let target = match tgt {
+            .Some(t) => t,
+            .None => fail err_invalid("evaluator '${ext_id}' not found"),
+        }
+        let ctx_opt = lm_actor_ctx_get()
+        let fps = match ctx_opt {
+            .Some(c) => if std.f32.is_finite(c.fps) && c.fps > 0.0f32 { c.fps } else { 24.0f32 },
+            .None => 24.0f32,
+        }
+        let world: Option<[f32; 12]> = match ctx_opt {
+            .Some(c) => if c.has_world { .Some(c.world) } else { .None },
+            .None => .None,
+        }
+        let channels = lm_actor_inputs(actor_opt, binding.clone(), frame, flags, ctx_opt)?
+        let resident = Vec.new<u64>()
+        let inputs = ba_ext.encode_inputs_ex(frame, fps, channels.view_of(), resident.view_of(), world)
+        match target.eval(binding.state.view_of(), frame, inputs.view_of()) {
+            .Ok(v) => v,
+            .Err(e) => fail err_invalid(lm_ext_error_text(e)),
+        }
+    }
+
+    fn actor_apply(ext_id: str, binding: ActorBinding, payload: [u8], flags: u32) -> Vec<u8> fails { FfiError } {
+        let _ = flags
+        let item = match (try std.text.from_utf8_slice(payload)) {
+            .Ok(s) => s,
+            .Err(_) => fail err_invalid("library item id must be UTF-8"),
+        }
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
+        let info_res = reg.library_info(ext_id.clone())
+        let tgt = reg.lookup_library_apply(ext_id.clone())
+        lm_reg_put(move reg)
+        match info_res {
+            .Ok(info) => {
+                if !info.slot_id.is_empty() && info.slot_id != binding.slot_id {
+                    fail err_invalid("library '${ext_id}' edits '${info.slot_id}', but '${binding.entity}' uses '${binding.slot_id}'")
+                }
+            },
+            .Err(e) => fail err_invalid(lm_ext_error_text(e)),
+        }
+        match tgt {
+            .Some(t) => match t.library_apply_raw(item, binding.state.view_of()) {
+                .Ok(v) => v,
+                .Err(e) => fail err_invalid(lm_ext_error_text(e)),
+            },
+            .None => fail err_invalid("library '${ext_id}' not found"),
+        }
+    }
+
+    fn actor_setup(eval_id: str, scene_handle: u64, entity: str, state: [u8]) -> () fails { FfiError } {
+        let reg = match lm_reg_take() {
+            .Some(r) => r,
+            .None => fail lm_reg_reentrant_err(),
+        }
+        let tgt = reg.lookup_actor_setup(eval_id.clone())
+        if tgt is .None {
+            let empty_dirs = Vec.new<str>()
+            let disc = reg.discover_and_load(empty_dirs.view_of(), .None)
+            let _ = disc
+            tgt = reg.lookup_actor_setup(eval_id.clone())
+        }
+        lm_reg_put(move reg)
+        match tgt {
+            .Some(t) => match t.actor_setup(scene_handle, entity, state) {
+                .Ok(_) => {},
+                .Err(e) => fail err_engine(lm_ext_error_text(e)),
+            },
+            .None => {},
+        }
+    }
+}

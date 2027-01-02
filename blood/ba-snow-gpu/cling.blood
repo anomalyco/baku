@@ -1,0 +1,542 @@
+namespace ba_snow_gpu
+
+// ---------------------------------------------------------------------------
+// Barycentric-bound adherent snow micro-clumps carried by deforming and
+// rigid triangle-mesh colliders.
+//
+// Every clump is locked to a fixed triangle and barycentric coordinate of
+// the collider's rest topology, so as contact feedback grows or the mesh
+// deforms the existing clumps stay put instead of sliding around. A slot is
+// only emitted once local snow_pack exceeds CLING_PACK_THRESHOLD, and grows
+// from nothing past it. The lattice of candidate slots is deterministic per
+// collider/triangle/index, so a clump never pops into a different location
+// between frames.
+// ---------------------------------------------------------------------------
+
+/// Minimum local packed-snow coverage before any clump may appear.
+pub const CLING_PACK_THRESHOLD: f32 = 0.08f32
+
+/// Share of the keep margin over which a clump grows to full size, so it
+/// settles in and melts away instead of appearing whole between two frames.
+priv const cl_CLING_GROWTH: f32 = 0.35f32
+
+/// Clumps below this radius (metres) are far smaller than a pixel.
+priv const cl_CLING_MIN_RADIUS: f32 = 0.00005f32
+
+/// Candidate clump slots per square metre of rest surface at cling = 1.
+pub const CLING_DENSITY_PER_M2: f32 = 48000.0f32
+
+/// Triangle slot data captured once at construction.
+@derive(Copy, Eq)
+priv struct cl_TriSlot {
+    pub tri_index: u32
+    pub indices: [u32; 3]
+    pub rest: [[f32; 3]; 3]
+    pub slot_count: u32
+}
+
+@derive(Copy, Eq)
+priv enum cl_TrackShape {
+    Triangle
+    Deforming
+}
+
+priv struct cl_TrackedCollider {
+    pub collider_index: u32
+    pub shape: cl_TrackShape
+    pub vertex_count: u64
+    pub triangles: Vec<cl_TriSlot>
+}
+
+/// Precomputed clump lattice for every enabled collider with cling > 0.
+pub struct ClingTracker {
+    priv colliders: Vec<cl_TrackedCollider>
+}
+
+/// Barycentric point on triangle (a, b, c).
+pub fn barycentric_point(
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+    u: f32,
+    v: f32,
+) -> [f32; 3] {
+    let w: f32 = 1.0f32 - u - v
+    [
+        w * a[0] + u * b[0] + v * c[0],
+        w * a[1] + u * b[1] + v * c[1],
+        w * a[2] + u * b[2] + v * c[2],
+    ]
+}
+
+@overflow(wrap)
+priv fn cl_splitmix64(x: u64) -> u64 {
+    let x0: u64 = x.wrapping_add(11400714819323198485u64)
+    let z1: u64 = (x0 ^ (x0 >> 30u64)).wrapping_mul(13787848793156543929u64)
+    let z2: u64 = (z1 ^ (z1 >> 27u64)).wrapping_mul(10723151780598845931u64)
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Deterministic 64-bit hash of a slot identity and salt.
+priv fn cl_slot_hash(collider: u32, tri: u32, k: u32, salt: u64) -> u64 {
+    let x0: u64 = (collider.to_u64() << 32u64) ^ tri.to_u64()
+    let x1: u64 = cl_splitmix64(x0)
+    cl_splitmix64(x1 ^ ((k.to_u64() << 8u64) | salt))
+}
+
+priv fn cl_unit_f32(h: u64) -> f32 {
+    (h >> 11u64).to_f32() * (1.0f32 / (1u64 << 53u64).to_f32())
+}
+
+/// Stochastic rounding of value using a deterministic slot hash.
+priv fn cl_slot_count_for(collider: u32, tri: u32, value: f32) -> u32 {
+    if !std.f32.is_finite(value) || value <= 0.0f32 {
+        return 0u32
+    }
+    // u32::MAX as f32 rounds up to 2^32.
+    let capped: f32 = if value < 4294967296.0f32 { value } else { 4294967296.0f32 }
+    let whole: f32 = std.f32.floor(capped)
+    let frac: f32 = capped - whole
+    let round_up: bool = cl_unit_f32(cl_slot_hash(collider, tri, 0u32, 99u64)) < frac
+    let bump: f32 = if round_up { 1.0f32 } else { 0.0f32 }
+    let count: f32 = whole + bump
+    if !std.f32.is_finite(count) || count <= 0.0f32 {
+        return 0u32
+    }
+    let cu: u64 = count.to_u64()
+    if cu < 4294967295u64 {
+        cu.to_u32()
+    } else {
+        4294967295u32
+    }
+}
+
+priv fn cl_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t: f32 = std.f32.clamp((x - edge0) / (edge1 - edge0), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn cl_lattice_value(x: i32, y: i32, z: i32) -> f32 {
+    let h0: u64 = x.to_u32().to_u64()
+        | (y.to_u32().to_u64() << 21u64)
+        | (z.to_u32().to_u64() << 42u64)
+    let h1: u64 = cl_splitmix64(h0 ^ 0xC11D5EED5A7E11u64)
+    cl_unit_f32(h1)
+}
+
+/// Smooth 3D value noise in [0, 1].
+priv fn cl_value_noise_3d(p: [f32; 3]) -> f32 {
+    let i0: i32 = std.f32.floor(p[0]).to_i32()
+    let i1: i32 = std.f32.floor(p[1]).to_i32()
+    let i2: i32 = std.f32.floor(p[2]).to_i32()
+    let f0: f32 = p[0] - i0.to_f32()
+    let f1: f32 = p[1] - i1.to_f32()
+    let f2: f32 = p[2] - i2.to_f32()
+    let s0: f32 = cl_smoothstep(0.0f32, 1.0f32, f0)
+    let s1: f32 = cl_smoothstep(0.0f32, 1.0f32, f1)
+    let s2: f32 = cl_smoothstep(0.0f32, 1.0f32, f2)
+    let acc: f32 = 0.0f32
+    for dz in 0u64..=1u64 {
+        let wz: f32 = if dz == 0u64 { 1.0f32 - s2 } else { s2 }
+        for dy in 0u64..=1u64 {
+            let wy: f32 = if dy == 0u64 { 1.0f32 - s1 } else { s1 }
+            for dx in 0u64..=1u64 {
+                let wx: f32 = if dx == 0u64 { 1.0f32 - s0 } else { s0 }
+                let w: f32 = wx * wy * wz
+                acc += w * cl_lattice_value(i0 + dx.to_i32(), i1 + dy.to_i32(), i2 + dz.to_i32())
+            }
+        }
+    }
+    std.f32.clamp(acc, 0.0f32, 1.0f32)
+}
+
+priv fn cl_build_triangle_slots(
+    collider_index: u32,
+    cling: f32,
+    vertices: [[f32; 3]],
+    triangles: [[u32; 3]],
+) -> Vec<cl_TriSlot> {
+    let slots: Vec<cl_TriSlot> = Vec.with_capacity<cl_TriSlot>(triangles.len())
+    let ti: u64 = 0u64
+    while ti < triangles.len() {
+        let tri: [u32; 3] = triangles[ti]
+        let ia: u64 = tri[0].to_u64()
+        let ib: u64 = tri[1].to_u64()
+        let ic: u64 = tri[2].to_u64()
+        if ia < vertices.len() && ib < vertices.len() && ic < vertices.len() {
+            let a: [f32; 3] = vertices[ia]
+            let b: [f32; 3] = vertices[ib]
+            let c: [f32; 3] = vertices[ic]
+            let area: f32 = 0.5f32 * v3_len(v3_cross(v3_sub(b, a), v3_sub(c, a)))
+            if std.f32.is_finite(area) && area > 1e-10f32 {
+                let count: u32 = cl_slot_count_for(
+                    collider_index,
+                    ti.to_u32(),
+                    area * CLING_DENSITY_PER_M2 * cling,
+                )
+                if count != 0u32 {
+                    slots.push(cl_TriSlot {
+                        tri_index: ti.to_u32()
+                        indices: tri
+                        rest: [a, b, c]
+                        slot_count: count
+                    })
+                }
+            }
+        }
+        ti += 1u64
+    }
+    slots
+}
+
+/// Samples current and previous world-space vertex positions for a tracked
+/// collider shape. Returns false when the configured shape no longer matches
+/// the tracked shape or the sampled vertex count changed.
+priv fn cl_sample_collider_frame(
+    config: SnowConfig,
+    col_idx: u64,
+    shape_kind: cl_TrackShape,
+    vertex_count: u64,
+    frame_dt: f32,
+    t_cur: f64,
+    t_prev: f64,
+    mut pos_cur: Vec<[f32; 3]>,
+    mut pos_prev: Vec<[f32; 3]>,
+) -> bool {
+    match config.colliders[col_idx].solid.shape {
+        .DeformingMesh(mesh) => {
+            if shape_kind != cl_TrackShape.Deforming {
+                return false
+            }
+            mesh.sample_positions_into(t_cur, mut pos_cur)
+            mesh.sample_positions_into(t_prev, mut pos_prev)
+            pos_cur.len() == vertex_count && pos_prev.len() == vertex_count
+        }
+        .TriangleMesh(mesh) => {
+            if shape_kind != cl_TrackShape.Triangle {
+                return false
+            }
+            let pose_cur: ColliderPose = config.colliders[col_idx].pose(t_cur, frame_dt)
+            let pose_prev: ColliderPose = config.colliders[col_idx].pose(t_prev, frame_dt)
+            pos_cur.clear()
+            pos_prev.clear()
+            pos_cur.reserve(vertex_count)
+            pos_prev.reserve(vertex_count)
+            let vi: u64 = 0u64
+            while vi < mesh.vertices.len() {
+                let local: [f32; 3] = mesh.vertices[vi]
+                pos_cur.push(pose_cur.world(local))
+                pos_prev.push(pose_prev.world(local))
+                vi += 1u64
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// True when the configured collider still carries the tracked triangle at
+/// the same index with identical vertex indices.
+priv fn cl_triangle_matches(
+    config: SnowConfig,
+    col_idx: u64,
+    shape_kind: cl_TrackShape,
+    tri_index: u32,
+    indices: [u32; 3],
+) -> bool {
+    match config.colliders[col_idx].solid.shape {
+        .DeformingMesh(mesh) => {
+            if shape_kind != cl_TrackShape.Deforming {
+                return false
+            }
+            let ti: u64 = tri_index.to_u64()
+            if ti >= mesh.triangles.len() {
+                return false
+            }
+            let mt: [u32; 3] = mesh.triangles[ti]
+            mt[0] == indices[0] && mt[1] == indices[1] && mt[2] == indices[2]
+        }
+        .TriangleMesh(mesh) => {
+            if shape_kind != cl_TrackShape.Triangle {
+                return false
+            }
+            let ti: u64 = tri_index.to_u64()
+            if ti >= mesh.triangles.len() {
+                return false
+            }
+            let mt: [u32; 3] = mesh.triangles[ti]
+            mt[0] == indices[0] && mt[1] == indices[1] && mt[2] == indices[2]
+        }
+        _ => false
+    }
+}
+
+/// Builds the clump lattice from a configuration's enabled colliders.
+pub fn ClingTracker.new(config: SnowConfig) -> ClingTracker {
+    let colliders: Vec<cl_TrackedCollider> =
+        Vec.with_capacity<cl_TrackedCollider>(config.colliders.len())
+    let ci: u64 = 0u64
+    while ci < config.colliders.len() {
+        let col_cling: f32 = config.colliders[ci].cling
+        let col_enabled: bool = config.colliders[ci].solid.enabled
+        if col_enabled && std.f32.is_finite(col_cling) && col_cling > 0.0f32 {
+            let collider_index: u32 = ci.to_u32()
+            match config.colliders[ci].solid.shape {
+                .DeformingMesh(mesh) => {
+                    if !mesh.frames.is_empty() {
+                        let slots: Vec<cl_TriSlot> = cl_build_triangle_slots(
+                            collider_index,
+                            col_cling,
+                            mesh.frames[0u64].vertices.view_of(),
+                            mesh.triangles.view_of(),
+                        )
+                        let vertex_count: u64 = mesh.frames[0u64].vertices.len()
+                        if !slots.is_empty() {
+                            colliders.push(cl_TrackedCollider {
+                                collider_index: collider_index
+                                shape: cl_TrackShape.Deforming
+                                vertex_count: vertex_count
+                                triangles: slots
+                            })
+                        }
+                    }
+                }
+                .TriangleMesh(mesh) => {
+                    let slots: Vec<cl_TriSlot> = cl_build_triangle_slots(
+                        collider_index,
+                        col_cling,
+                        mesh.vertices.view_of(),
+                        mesh.triangles.view_of(),
+                    )
+                    let vertex_count: u64 = mesh.vertices.len()
+                    if !slots.is_empty() {
+                        colliders.push(cl_TrackedCollider {
+                            collider_index: collider_index
+                            shape: cl_TrackShape.Triangle
+                            vertex_count: vertex_count
+                            triangles: slots
+                        })
+                    }
+                }
+                _ => {}
+            }
+        }
+        ci += 1u64
+    }
+    ClingTracker {
+        colliders: colliders
+    }
+}
+
+/// True when no collider can emit clumps.
+pub fn ClingTracker.is_empty(t: ClingTracker) -> bool {
+    t.colliders.is_empty()
+}
+
+/// Evaluates the current frame's clumps from contact feedback.
+pub fn ClingTracker.evaluate(
+    t: ClingTracker,
+    config: SnowConfig,
+    frame: u32,
+    contacts: [SolidContactFrame],
+) -> Vec<ClingPoint> {
+    if t.colliders.is_empty() {
+        return Vec.new<ClingPoint>()
+    }
+    let frame_dt: f32 = 1.0f32 / config.fps
+    let t_cur: f64 = frame.to_f64()
+    let t_prev: f64 = frame.saturating_sub(1u32).to_f64()
+
+    let out: Vec<ClingPoint> = Vec.new<ClingPoint>()
+    let pos_cur: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let pos_prev: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let fps: f32 = config.fps
+
+    for tracked in t.colliders {
+        let cidx: u64 = contacts.len()
+        let scan: u64 = 0u64
+        while scan < contacts.len() {
+            if contacts[scan].collider_index == tracked.collider_index {
+                cidx = scan
+                break
+            }
+            scan += 1u64
+        }
+        if cidx >= contacts.len() {
+            continue
+        }
+        let vertices_len: u64 = contacts[cidx].vertices.len()
+        if vertices_len == 0u64 || vertices_len != tracked.vertex_count {
+            continue
+        }
+        let col_idx: u64 = tracked.collider_index.to_u64()
+        if col_idx >= config.colliders.len() {
+            continue
+        }
+        let sampled: bool = cl_sample_collider_frame(
+            config,
+            col_idx,
+            tracked.shape,
+            tracked.vertex_count,
+            frame_dt,
+            t_cur,
+            t_prev,
+            mut pos_cur,
+            mut pos_prev,
+        )
+        if !sampled {
+            continue
+        }
+
+        for slot in tracked.triangles {
+            let ia: u64 = slot.indices[0].to_u64()
+            let ib: u64 = slot.indices[1].to_u64()
+            let ic: u64 = slot.indices[2].to_u64()
+            if ia >= vertices_len || ib >= vertices_len || ic >= vertices_len {
+                continue
+            }
+            let ca: SolidVertexContact = contacts[cidx].vertices[ia]
+            let cb: SolidVertexContact = contacts[cidx].vertices[ib]
+            let cc: SolidVertexContact = contacts[cidx].vertices[ic]
+            let max_pack: f32 = std.f32.max(
+                std.f32.max(ca.snow_pack, cb.snow_pack),
+                cc.snow_pack,
+            )
+            if max_pack <= CLING_PACK_THRESHOLD {
+                continue
+            }
+            if ia >= pos_cur.len() || ib >= pos_cur.len() || ic >= pos_cur.len() {
+                continue
+            }
+            if ia >= pos_prev.len() || ib >= pos_prev.len() || ic >= pos_prev.len() {
+                continue
+            }
+            let a_arr: [f32; 3] = pos_cur[ia]
+            let b_arr: [f32; 3] = pos_cur[ib]
+            let c_arr: [f32; 3] = pos_cur[ic]
+            let pa: [f32; 3] = pos_prev[ia]
+            let pb: [f32; 3] = pos_prev[ib]
+            let pc: [f32; 3] = pos_prev[ic]
+            if !cl_triangle_matches(
+                config,
+                col_idx,
+                tracked.shape,
+                slot.tri_index,
+                slot.indices,
+            ) {
+                continue
+            }
+            let cross: [f32; 3] = v3_cross(v3_sub(b_arr, a_arr), v3_sub(c_arr, a_arr))
+            let len: f32 = v3_len(cross)
+            if !std.f32.is_finite(len) || len <= 1e-12f32 {
+                continue
+            }
+            let n_face: [f32; 3] = v3_div(cross, len)
+            // Judged in the rest pose: a limb turning over must not
+            // drop and regrow its snow.
+            let ra: [f32; 3] = slot.rest[0]
+            let rb: [f32; 3] = slot.rest[1]
+            let rc: [f32; 3] = slot.rest[2]
+            let n_rest: [f32; 3] = v3_norm_or_zero(v3_cross(v3_sub(rb, ra), v3_sub(rc, ra)))
+            let up_bias: f32 = 0.72f32 + 0.45f32 * cl_smoothstep(-0.5f32, 0.5f32, n_rest[2])
+
+            let cap: u64 = if slot.slot_count.to_u64() < 64u64 { slot.slot_count.to_u64() } else { 64u64 }
+            let points: Vec<ClingPoint> = Vec.with_capacity<ClingPoint>(cap)
+            for k in 0u32..slot.slot_count {
+                let r1: f32 = cl_unit_f32(cl_slot_hash(tracked.collider_index, slot.tri_index, k, 1u64))
+                let r2: f32 = cl_unit_f32(cl_slot_hash(tracked.collider_index, slot.tri_index, k, 2u64))
+                let su: f32 = std.f32.sqrt(r1)
+                let u: f32 = su * (1.0f32 - r2)
+                let v: f32 = su * r2
+                let w: f32 = 1.0f32 - u - v
+
+                let pack: f32 = std.f32.clamp(
+                    w * ca.snow_pack + u * cb.snow_pack + v * cc.snow_pack,
+                    0.0f32,
+                    1.0f32,
+                )
+                let wet: f32 = std.f32.clamp(
+                    w * ca.snow_wet + u * cb.snow_wet + v * cc.snow_wet,
+                    0.0f32,
+                    1.0f32,
+                )
+
+                let rest_p: [f32; 3] = barycentric_point(slot.rest[0], slot.rest[1], slot.rest[2], u, v)
+                let n_macro: f32 = cl_value_noise_3d(v3_scale(rest_p, 22.0f32))
+                let n_meso: f32 = cl_value_noise_3d(
+                    v3_add(v3_scale(rest_p, 68.0f32), v3_splat(17.3f32)),
+                )
+                let patch_raw: f32 = 0.65f32 * n_macro + 0.35f32 * n_meso
+                let patch: f32 = cl_smoothstep(0.36f32, 0.66f32, patch_raw)
+                let edge: f32 = cl_smoothstep(CLING_PACK_THRESHOLD, 0.60f32, pack)
+                let keep_prob: f32 = std.f32.clamp(
+                    edge * (0.08f32 + 1.25f32 * patch) * up_bias,
+                    0.0f32,
+                    1.0f32,
+                )
+                let r_keep: f32 = cl_unit_f32(cl_slot_hash(tracked.collider_index, slot.tri_index, k, 3u64))
+                if r_keep >= keep_prob {
+                    continue
+                }
+                let grown: f32 = cl_smoothstep(0.0f32, cl_CLING_GROWTH, keep_prob - r_keep)
+                let r_size: f32 = cl_unit_f32(cl_slot_hash(tracked.collider_index, slot.tri_index, k, 4u64))
+                let r_off: f32 = cl_unit_f32(cl_slot_hash(tracked.collider_index, slot.tri_index, k, 5u64))
+                let r_rand: f32 = cl_unit_f32(cl_slot_hash(tracked.collider_index, slot.tri_index, k, 6u64))
+                let size_t: f32 = std.f32.pow(r_size, 2.6f32)
+                let max_r: f32 = 0.0014f32 + 0.0014f32 * (0.45f32 * edge + 0.55f32 * patch)
+                let base_r: f32 = 0.00055f32 + (max_r - 0.00055f32) * size_t
+                let taper: f32 = 0.50f32 + 0.50f32 * (0.5f32 * edge + 0.5f32 * patch)
+                let radius: f32 = std.f32.clamp(base_r * taper, 0.0005f32, 0.0030f32) * grown
+                if radius < cl_CLING_MIN_RADIUS {
+                    continue
+                }
+                let normal_offset: f32 = std.f32.max(
+                    (-radius) * (0.22f32 + 0.25f32 * r_off),
+                    -0.0008f32,
+                )
+                let p_bary: [f32; 3] = barycentric_point(a_arr, b_arr, c_arr, u, v)
+                let p_pos: [f32; 3] = v3_add(p_bary, v3_scale(n_face, normal_offset))
+                let vel: [f32; 3] = if frame == 0u32 {
+                    [0.0f32, 0.0f32, 0.0f32]
+                } else {
+                    let p_prev: [f32; 3] = barycentric_point(pa, pb, pc, u, v)
+                    [
+                        (p_bary[0] - p_prev[0]) * fps,
+                        (p_bary[1] - p_prev[1]) * fps,
+                        (p_bary[2] - p_prev[2]) * fps,
+                    ]
+                }
+                if !v3_is_finite(p_pos)
+                    || !v3_is_finite(vel)
+                    || !std.f32.is_finite(radius)
+                    || !std.f32.is_finite(normal_offset)
+                {
+                    continue
+                }
+                let id_hash: u64 = cl_slot_hash(tracked.collider_index, slot.tri_index, k, 7u64)
+                let id: u32 = (id_hash & 4294967295u64).to_u32()
+                points.push(ClingPoint {
+                    position: p_pos
+                    radius: radius
+                    velocity: vel
+                    collider_index: tracked.collider_index
+                    tri_index: slot.tri_index
+                    bary_u: u
+                    bary_v: v
+                    normal_offset: normal_offset
+                    pack: pack
+                    wet: wet
+                    random: r_rand
+                    id: id
+                })
+            }
+            out.reserve(points.len())
+            let pi: u64 = 0u64
+            while pi < points.len() {
+                out.push(points[pi])
+                pi += 1u64
+            }
+        }
+    }
+    out
+}

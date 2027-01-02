@@ -1,0 +1,678 @@
+namespace ba_core.blend_bridge.image
+
+// Only bytes in the document or beside it may enter a renderer lease.
+
+priv fn encode_png_flat(pixels: [u8], width: u32, height: u32) -> Result<Vec<u8>, ba_core.Error> {
+    return ba_core.img_io.encode_png_rgba8(width, height, pixels)
+}
+
+priv fn tga_decode_pixel(
+    p: [u8],
+    gray: bool,
+    image_type: u8,
+    cmap_len: u64,
+    cmap_entry: u64,
+    bytes: [u8],
+    id_len: u64,
+    depth: u64,
+) -> Result<[u8; 4], ba_core.Error> {
+    if gray {
+        return .Ok([p[0], p[0], p[0], 255u8])
+    }
+    if image_type == 1u8 || image_type == 9u8 {
+        let index = p[0].to_u64()
+        ba_core.ensure(index < cmap_len, "TGA palette index")?
+        let start = 18u64 + id_len + index * cmap_entry
+        let c: [u8] = bytes[start..start + cmap_entry]
+        if cmap_entry == 3u64 {
+            return .Ok([c[2], c[1], c[0], 255u8])
+        }
+        if cmap_entry == 4u64 {
+            return .Ok([c[2], c[1], c[0], c[3]])
+        }
+        return .Err(ba_core.err("unsupported TGA palette depth"))
+    }
+    if depth == 16u64 {
+        let v = p[0].to_u32() | (p[1].to_u32() << 8u32)
+        let r = (v >> 10u32) & 31u32
+        let g = (v >> 5u32) & 31u32
+        let b = v & 31u32
+        return .Ok([
+            ((r * 255u32 + 15u32) / 31u32).to_u8(),
+            ((g * 255u32 + 15u32) / 31u32).to_u8(),
+            ((b * 255u32 + 15u32) / 31u32).to_u8(),
+            255u8,
+        ])
+    }
+    if depth == 24u64 {
+        return .Ok([p[2], p[1], p[0], 255u8])
+    }
+    return .Ok([p[2], p[1], p[0], p[3]])
+}
+
+priv fn tga_to_png(bytes: [u8]) -> Result<Vec<u8>, ba_core.Error> {
+    ba_core.ensure(bytes.len() >= 18u64, "short TGA header")?
+    let id_len = bytes[0].to_u64()
+    let cmap_type = bytes[1]
+    let image_type = bytes[2]
+    let cmap_len = std.bytes.load_u16_le(bytes, 5u64).to_u64()
+    let cmap_depth = bytes[7].to_u64()
+    let width = std.bytes.load_u16_le(bytes, 12u64).to_u64()
+    let height = std.bytes.load_u16_le(bytes, 14u64).to_u64()
+    let depth = bytes[16].to_u64()
+    let descriptor = bytes[17]
+    ba_core.ensure(
+        width > 0u64 && height > 0u64 && (depth == 8u64 || depth == 16u64 || depth == 24u64 || depth == 32u64),
+        "invalid TGA geometry",
+    )?
+    ba_core.ensure(cmap_type <= 1u8, "invalid TGA palette")?
+    let cmap_entry = (cmap_depth + 7u64) / 8u64
+    let cmap_bytes = match ba_core.checked_mul_u64(cmap_len, cmap_entry) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("TGA palette overflow")),
+    }
+    let header_a = match ba_core.checked_add_u64(18u64, id_len) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("TGA header overflow")),
+    }
+    let header = match ba_core.checked_add_u64(header_a, cmap_bytes) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("TGA header overflow")),
+    }
+    ba_core.ensure(header <= bytes.len(), "truncated TGA header")?
+    let pos: u64 = header
+    let pixel_bytes = depth / 8u64
+    let count = match ba_core.checked_mul_u64(width, height) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("TGA size overflow")),
+    }
+    let rle = image_type == 9u8 || image_type == 10u8 || image_type == 11u8
+    let color = image_type == 1u8 || image_type == 2u8 || image_type == 9u8 || image_type == 10u8
+    let gray = image_type == 3u8 || image_type == 11u8
+    ba_core.ensure(
+        (color && (image_type == 1u8 || image_type == 9u8) && cmap_type == 1u8)
+            || (color && (image_type == 2u8 || image_type == 10u8) && cmap_type == 0u8 && depth >= 16u64)
+            || (gray && (image_type == 3u8 || image_type == 11u8) && cmap_type == 0u8 && depth == 8u64),
+        "unsupported TGA type",
+    )?
+    let raw_cap = match ba_core.checked_mul_u64(count, 4u64) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("TGA size overflow")),
+    }
+    let raw = Vec.with_capacity<u8>(raw_cap)
+    if rle {
+        while raw.len() / 4u64 < count {
+            ba_core.ensure(pos < bytes.len(), "truncated TGA RLE")?
+            let packet = bytes[pos]
+            pos = pos + 1u64
+            let n = (packet & 127u8).to_u64() + 1u64
+            ba_core.ensure(raw.len() / 4u64 + n <= count, "TGA RLE overflow")?
+            if (packet & 128u8) != 0u8 {
+                ba_core.ensure(bytes.len() - pos >= pixel_bytes, "truncated TGA pixel")?
+                let px = tga_decode_pixel(
+                    bytes[pos..pos + pixel_bytes],
+                    gray,
+                    image_type,
+                    cmap_len,
+                    cmap_entry,
+                    bytes,
+                    id_len,
+                    depth,
+                )?
+                pos = pos + pixel_bytes
+                let rep: u64 = 0u64
+                while rep < n {
+                    raw.push(px[0])
+                    raw.push(px[1])
+                    raw.push(px[2])
+                    raw.push(px[3])
+                    rep = rep + 1u64
+                }
+            } else {
+                let need = match ba_core.checked_mul_u64(n, pixel_bytes) {
+                    .Some(v) => v,
+                    .None => return .Err(ba_core.err("TGA size overflow")),
+                }
+                ba_core.ensure(bytes.len() - pos >= need, "truncated TGA pixels")?
+                let k: u64 = 0u64
+                while k < n {
+                    let off = pos + k * pixel_bytes
+                    let px = tga_decode_pixel(
+                        bytes[off..off + pixel_bytes],
+                        gray,
+                        image_type,
+                        cmap_len,
+                        cmap_entry,
+                        bytes,
+                        id_len,
+                        depth,
+                    )?
+                    raw.push(px[0])
+                    raw.push(px[1])
+                    raw.push(px[2])
+                    raw.push(px[3])
+                    k = k + 1u64
+                }
+                pos = pos + need
+            }
+        }
+    } else {
+        let need = match ba_core.checked_mul_u64(count, pixel_bytes) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("TGA size overflow")),
+        }
+        ba_core.ensure(bytes.len() - pos >= need, "truncated TGA pixels")?
+        let k: u64 = 0u64
+        while k < count {
+            let off = pos + k * pixel_bytes
+            let px = tga_decode_pixel(
+                bytes[off..off + pixel_bytes],
+                gray,
+                image_type,
+                cmap_len,
+                cmap_entry,
+                bytes,
+                id_len,
+                depth,
+            )?
+            raw.push(px[0])
+            raw.push(px[1])
+            raw.push(px[2])
+            raw.push(px[3])
+            k = k + 1u64
+        }
+    }
+    let top = (descriptor & 32u8) != 0u8
+    let right = (descriptor & 16u8) != 0u8
+    let row = width * 4u64
+    let pixels = Vec.zeroed_u8(raw.len())
+    let y: u64 = 0u64
+    while y < height {
+        let src_y = if top { y } else { height - 1u64 - y }
+        let src_row = src_y * row
+        let dst_row = y * row
+        if right {
+            let x: u64 = 0u64
+            while x < width {
+                let s = src_row + (width - 1u64 - x) * 4u64
+                let d = dst_row + x * 4u64
+                pixels[d] = raw[s]
+                pixels[d + 1u64] = raw[s + 1u64]
+                pixels[d + 2u64] = raw[s + 2u64]
+                pixels[d + 3u64] = raw[s + 3u64]
+                x = x + 1u64
+            }
+        } else {
+            let k: u64 = 0u64
+            while k < row {
+                pixels[dst_row + k] = raw[src_row + k]
+                k = k + 1u64
+            }
+        }
+        y = y + 1u64
+    }
+    return encode_png_flat(pixels.view_of(), width.to_u32(), height.to_u32())
+}
+
+/// Preserve the encoded bytes. Transcoding a JPEG to PNG on every
+/// import duplicated the worker's decode and inflated large leases.
+pub fn normalized(bytes: [u8]) -> Result<Vec<u8>, ba_core.Error> {
+    let png_magic: [u8] = [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let radiance_magic: [u8] = b"#?RADIANCE\n"
+    let rgbe_magic: [u8] = b"#?RGBE\n"
+    let exr_magic: [u8] = [0x76u8, 0x2fu8, 0x31u8, 1u8]
+    let jpeg_magic: [u8] = [0xffu8, 0xd8u8, 0xffu8]
+    ba_core.ensure(!bytes.is_empty(), "empty image")?
+    if bytes.len() >= 33u64
+        && (std.bytes.starts_with(bytes, png_magic) || std.bytes.starts_with(bytes, radiance_magic))
+    {
+        return .Ok(bytes.to_vec())
+    }
+    if bytes.len() >= 29u64 && std.bytes.starts_with(bytes, rgbe_magic) {
+        let out = Vec.with_capacity<u8>(bytes.len() + 4u64)
+        out.push_bytes(b"#?RADIANCE\n")
+        out.push_bytes(bytes[7u64..])
+        return .Ok(out)
+    }
+    if std.bytes.starts_with(bytes, exr_magic) {
+        let lay = ba_core.blend_bridge.texture_exr.layout(bytes)
+        ba_core.ensure(lay is .Some(_), "unsupported EXR texture layout")?
+        return .Ok(bytes.to_vec())
+    }
+    if bytes.len() >= 3u64 && std.bytes.starts_with(bytes, jpeg_magic) {
+        let info = ba_core.img_io.probe(bytes)?
+        ba_core.ensure(info.width > 0u32 && info.height > 0u32, "unsupported image dimensions")?
+        return .Ok(bytes.to_vec())
+    }
+    let guessed = ba_core.img_io.guess_format(bytes)
+    let convert = false
+    match guessed {
+        .Some(ba_core.img_io.ImgFormat.Tiff) => { convert = true }
+        .Some(ba_core.img_io.ImgFormat.Bmp) => { convert = true }
+        .Some(ba_core.img_io.ImgFormat.Webp) => { convert = true }
+        _ => {}
+    }
+    if convert {
+        let info = ba_core.img_io.probe(bytes)?
+        ba_core.ensure(info.width > 0u32 && info.height > 0u32, "unsupported image dimensions")?
+        let decoded = ba_core.img_io.decode_rgba8(bytes)?
+        let w = decoded.width
+        let h = decoded.height
+        return encode_png_flat(decoded.pixels.view_of(), w, h)
+    }
+    let tga_res = tga_to_png(bytes)
+    match tga_res {
+        .Ok(png) => return .Ok(png),
+        .Err(_) => {}
+    }
+    .Err(ba_core.err("expected packed or relative PNG, Radiance, EXR, JPEG, TIFF, BMP, WebP or TGA image"))
+}
+
+priv fn relative(base: str, name: str, bound: Option<str>) -> Result<Vec<u8>, ba_core.Error> needs { std.sys.Fs } {
+    // Blender normalizes both separators on every platform.
+    let path = std.text.replace_ascii_byte(name, 92u8, 47u8)
+    let blender_relative = std.text.starts_with(path, "//")
+    let rel_prefix = ba_core.str_strip_prefix(path, "//")
+    let relative = match rel_prefix {
+        .Some(rest) => rest,
+        .None => path.clone(),
+    }
+    let absolute = !blender_relative && ba_core.path_is_abs(relative)
+    let rel_ok = true
+    if !absolute {
+        match std.path.host_flavor() {
+            std.path.PathFlavor.Windows => {
+                if relative.len() >= 2u64 && relative.byte(1u64) == 58u8 && !ba_core.path_is_abs(relative) {
+                    rel_ok = false
+                }
+            }
+            std.path.PathFlavor.Posix => {}
+        }
+    }
+    ba_core.ensure(absolute || rel_ok, "expected a document-relative image path")?
+    let base_canon = ba_core.fs_resolve(base)?
+    let root = match bound {
+        .Some(b) => b.clone(),
+        .None => base_canon.clone(),
+    }
+    let joined = if absolute {
+        relative
+    } else {
+        ba_core.path_join(base_canon, relative)
+    }
+    let resolved = ba_core.fs_resolve(joined)?
+    let is_file = ba_core.fs_is_file(resolved)?
+    ba_core.ensure(
+        ba_core.path_is_under(resolved, root) && is_file,
+        "image outside document",
+    )?
+    let bytes = ba_core.fs_read(resolved)?
+    .Ok(bytes)
+}
+
+priv fn hsv_to_rgb(h: f32) -> [u8; 3] {
+    let s = 0.9f32
+    let v = 0.9f32
+    let nr = std.f32.clamp(std.f32.abs(h * 6.0f32 - 3.0f32) - 1.0f32, 0.0f32, 1.0f32)
+    let ng = std.f32.clamp(2.0f32 - std.f32.abs(h * 6.0f32 - 2.0f32), 0.0f32, 1.0f32)
+    let nb = std.f32.clamp(2.0f32 - std.f32.abs(h * 6.0f32 - 4.0f32), 0.0f32, 1.0f32)
+    let r = ((nr - 1.0f32) * s + 1.0f32) * v
+    let g = ((ng - 1.0f32) * s + 1.0f32) * v
+    let b = ((nb - 1.0f32) * s + 1.0f32) * v
+    return [(r * 255.0f32).to_u8(), (g * 255.0f32).to_u8(), (b * 255.0f32).to_u8()]
+}
+
+priv fn generated_grid(width: u64, height: u64) -> Vec<u8> {
+    let pixels = Vec.zeroed_u8(width * height * 4u64)
+    let y: u64 = 0u64
+    while y < height {
+        let hoffs = 0.125f32 * std.f32.floor(y.to_f32() / 32.0f32)
+        let x: u64 = 0u64
+        while x < width {
+            let light = ((x / 32u64) + (y / 32u64)) % 2u64 == 0u64
+            let c: u8 = if light { 150u8 } else { 64u8 }
+            let at = (y * width + x) * 4u64
+            pixels[at] = c
+            pixels[at + 1u64] = c
+            pixels[at + 2u64] = c
+            pixels[at + 3u64] = 255u8
+            let tx = x % 32u64
+            let ty = y % 32u64
+            let test_x = if tx >= 16u64 { tx - 16u64 } else { 16u64 - tx }
+            let test_y = if ty >= 16u64 { ty - 16u64 } else { 16u64 - ty }
+            if test_x < 4u64 && test_y < 4u64 && (test_x < 1u64 || test_y < 1u64) {
+                let h = std.f32.abs(0.125f32 * std.f32.floor(x.to_f32() / 32.0f32) - hoffs) % 1.0f32
+                let rgb = hsv_to_rgb(h)
+                pixels[at] = rgb[0]
+                pixels[at + 1u64] = rgb[1]
+                pixels[at + 2u64] = rgb[2]
+                pixels[at + 3u64] = 255u8
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    return pixels
+}
+
+priv fn generated_color_grid(width: u64, height: u64) -> Vec<u8> {
+    let pixels = Vec.zeroed_u8(width * height * 4u64)
+    let tile = 32u64
+    let block = 128u64
+    let y: u64 = 0u64
+    while y < height {
+        let x: u64 = 0u64
+        while x < width {
+            let bx = x / block
+            let by = y / block
+            let h = ((bx * 3u64 + by * 5u64) % 12u64).to_f32() / 12.0f32
+            let base_rgb = hsv_to_rgb(h)
+            let checker = ((x / tile) + (y / tile)) % 2u64 == 0u64
+            let sub = ((x / 8u64) + (y / 8u64)) % 2u64 == 0u64
+            let scale: f32 = if checker && sub {
+                0.85f32
+            } else if checker && !sub {
+                0.72f32
+            } else if !checker && sub {
+                0.55f32
+            } else {
+                0.42f32
+            }
+            let is_line = x % tile == 0u64 || y % tile == 0u64
+            let rgb: [u8; 3] = if is_line {
+                [220u8, 220u8, 220u8]
+            } else {
+                [
+                    (base_rgb[0].to_f32() * scale).to_u8(),
+                    (base_rgb[1].to_f32() * scale).to_u8(),
+                    (base_rgb[2].to_f32() * scale).to_u8(),
+                ]
+            }
+            let at = (y * width + x) * 4u64
+            pixels[at] = rgb[0]
+            pixels[at + 1u64] = rgb[1]
+            pixels[at + 2u64] = rgb[2]
+            pixels[at + 3u64] = 255u8
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    return pixels
+}
+
+priv fn generated(blend: ba_blend.Blend, image: ba_blend.Image) -> Result<Vec<u8>, ba_core.Error> {
+    let raw = match ba_blend.Blend.get(blend, image.old) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing generated image")),
+    }
+    let width_i = match raw.field("gen_x") {
+        .Some(v) => v.int(""),
+        .None => 0i64,
+    }
+    let height_i = match raw.field("gen_y") {
+        .Some(v) => v.int(""),
+        .None => 0i64,
+    }
+    ba_core.ensure(width_i > 0i64 && height_i > 0i64, "invalid generated image size")?
+    let width = width_i.to_u64()
+    let height = height_i.to_u64()
+    if width > 4294967295u64 || height > 4294967295u64 {
+        return .Err(ba_core.err("generated image size overflow"))
+    }
+    let pixel_count = match ba_core.checked_mul_u64(width, height) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("generated image size overflow")),
+    }
+    let byte_count = match ba_core.checked_mul_u64(pixel_count, 4u64) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("generated image size overflow")),
+    }
+    let w32 = width.to_u32()
+    let h32 = height.to_u32()
+    let gen_type = match raw.field("gen_type") {
+        .Some(v) => v.int(""),
+        .None => 0i64,
+    }
+    if gen_type == 0i64 {
+        let c: [f32; 4] = if raw.field("gen_color").is_some() {
+            raw.floats4("gen_color")
+        } else {
+            [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        }
+        let px: [u8; 4] = [0u8; 4]
+        let ci: u64 = 0u64
+        while ci < 4u64 {
+            let clamped = std.f32.clamp(c[ci], 0.0f32, 1.0f32)
+            px[ci] = std.f32.round(clamped * 255.0f32).to_u8()
+            ci = ci + 1u64
+        }
+        let count = pixel_count
+        let pixels = Vec.with_capacity<u8>(byte_count)
+        let pi: u64 = 0u64
+        while pi < count {
+            pixels.push(px[0])
+            pixels.push(px[1])
+            pixels.push(px[2])
+            pixels.push(px[3])
+            pi = pi + 1u64
+        }
+        return encode_png_flat(pixels.view_of(), w32, h32)
+    }
+    if gen_type == 1i64 {
+        let pixels = generated_grid(width, height)
+        return encode_png_flat(pixels.view_of(), w32, h32)
+    }
+    if gen_type == 2i64 {
+        let pixels = generated_color_grid(width, height)
+        return encode_png_flat(pixels.view_of(), w32, h32)
+    }
+    return .Err(ba_core.err("unsupported generated image type"))
+}
+
+pub fn missing(mut assets: ba_scene_graph.AssetIndex) -> Result<[u8; 32], ba_core.Error> {
+    let px: [u8] = [255u8, 0u8, 255u8]
+    let png = ba_core.img_io.encode_png_rgb8(1u32, 1u32, px)?
+    let parts: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    parts.push(move png)
+    return ba_core.lift_bsg(ba_scene_graph.AssetIndex.intern_encoded(mut assets, parts))
+}
+
+priv fn blend_root_bound(blend: ba_blend.Blend) -> Option<str> {
+    if blend.has_root_bound {
+        return .Some(blend.root_bound.to_owned())
+    }
+    .None
+}
+
+/// A single content-addressed asset carries the tile list and encoded pixels.
+/// No filename or directory from the document crosses the renderer boundary.
+priv fn tiled(blend: ba_blend.Blend, base: str, image: ba_blend.Image) -> Result<Vec<Vec<u8>>, ba_core.Error> needs { std.sys.Fs } {
+    let raw = match ba_blend.Blend.get(blend, image.old) {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing tiled image")),
+    }
+    let tile_vals = raw.list("tiles")
+    let tiles = Vec.new<i64>()
+    let ti: u64 = 0u64
+    while ti < tile_vals.len() {
+        tiles.push(tile_vals[ti].int("tile_number"))
+        ti = ti + 1u64
+    }
+    ba_core.ensure(!tiles.is_empty(), "unsupported tile count")?
+    tiles.sort_unstable()
+    let di: u64 = 1u64
+    while di < tiles.len() {
+        if tiles[di] == tiles[di - 1u64] {
+            return .Err(ba_core.err("duplicate tile"))
+        }
+        di = di + 1u64
+    }
+    if tiles.len() > 4294967295u64 {
+        return .Err(ba_core.err("UDIM tile count overflow"))
+    }
+    let data = Vec.new<u8>()
+    data.push_bytes(b"BAUDIM01")
+    data.push_u32_le(tiles.len().to_u32())
+    let len: u64 = data.len()
+    let parts: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    parts.push(move data)
+    let extension: Option<str> = .None
+    let png_magic: [u8] = [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let jpeg_magic: [u8] = [0xffu8, 0xd8u8, 0xffu8]
+    let exr_magic: [u8] = [0x76u8, 0x2fu8, 0x31u8, 1u8]
+    let t: u64 = 0u64
+    while t < tiles.len() {
+        let tile = tiles[t]
+        if tile < 1001i64 || tile > 2147483647i64 {
+            return .Err(ba_core.err("invalid UDIM number"))
+        }
+        let found_packed: Option<u64> = .None
+        let pi: u64 = 0u64
+        while pi < image.packed_files.len() {
+            if image.packed_files[pi].r#view == 0i32 && image.packed_files[pi].tile_number.to_i64() == tile {
+                found_packed = .Some(pi)
+                break
+            }
+            pi = pi + 1u64
+        }
+        let tile_bytes = Vec.new<u8>()
+        match found_packed {
+            .Some(idx) => {
+                let pb = image.packed_files[idx].bytes(blend)
+                match pb {
+                    .Some(b) => { tile_bytes = b.to_vec() }
+                    .None => return .Err(ba_core.err("invalid packed tile")),
+                }
+            }
+            .None => {
+                if !(std.text.contains(image.path, "<UDIM>") || std.text.contains(image.path, "<UVTILE>")) {
+                    return .Err(ba_core.err("missing UDIM token"))
+                }
+                let tile_idx = tile - 1001i64
+                let u = (tile_idx % 10i64) + 1i64
+                let v = (tile_idx / 10i64) + 1i64
+                let uv = "u${u}_v${v}"
+                let tile_text = "${tile}"
+                let with_udim = std.text.replace(image.path, "<UDIM>", tile_text)
+                let name = std.text.replace(with_udim, "<UVTILE>", uv)
+                let rel = relative(base, name, blend_root_bound(blend))?
+                tile_bytes = rel
+            }
+        }
+        let bytes = normalized(tile_bytes.view_of())?
+        let bview = bytes.view_of()
+        let kind: str = if std.bytes.starts_with(bview, png_magic) {
+            "png"
+        } else if std.bytes.starts_with(bview, jpeg_magic) {
+            "jpg"
+        } else if std.bytes.starts_with(bview, exr_magic) {
+            "exr"
+        } else {
+            ba_core.ensure(std.bytes.starts_with(bview, b"#?RADIANCE\n"), "unsupported UDIM tile format")?
+            "hdr"
+        }
+        if extension is .Some(prev) {
+            ba_core.ensure(kind == prev, "mixed UDIM tile formats")?
+        } else {
+            extension = .Some(kind.clone())
+        }
+        let h1 = match ba_core.checked_add_u64(len, 8u64) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("UDIM length overflow")),
+        }
+        let h2 = match ba_core.checked_add_u64(h1, bytes.len()) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("UDIM length overflow")),
+        }
+        len = h2
+        if bytes.len() > 4294967295u64 {
+            return .Err(ba_core.err("UDIM tile too large"))
+        }
+        let header = Vec.with_capacity<u8>(8u64)
+        header.push_u32_le(tile.to_u32())
+        header.push_u32_le(bytes.len().to_u32())
+        parts.push(move header)
+        parts.push(move bytes)
+        t = t + 1u64
+    }
+    return .Ok(parts)
+}
+
+/// The compact graph distinguishes straight and premultiplied alpha.
+/// Channel-packed and ignored alpha require a different image loader mode.
+priv fn tag_alpha(mut parts: Vec<Vec<u8>>, alpha: i64) -> Result<(), ba_core.Error> {
+    let jpeg_magic: [u8] = [0xffu8, 0xd8u8, 0xffu8]
+    if !(alpha == 2i64 || alpha == 3i64) || std.bytes.starts_with(parts[0].view_of(), jpeg_magic) {
+        return .Ok(())
+    }
+    let _total: u64 = 12u64
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let plen = parts[i].len()
+        let next = match ba_core.checked_add_u64(_total, plen) {
+            .Some(v) => v,
+            .None => return .Err(ba_core.err("image length overflow")),
+        }
+        _total = next
+        i = i + 1u64
+    }
+    let tag = Vec.new<u8>()
+    tag.push_bytes(b"BAALPH01")
+    tag.push_u32_le(alpha.to_u32())
+    parts.push(move tag)
+    let j = parts.len() - 1u64
+    while j > 0u64 {
+        parts.swap(j, j - 1u64)
+        j -= 1u64
+    }
+    .Ok(())
+}
+
+/// Resolve a packed or document-relative image into a BSG1 asset.
+pub fn texture(
+    blend: ba_blend.Blend,
+    base: str,
+    old: u64,
+    mut assets: ba_scene_graph.AssetIndex,
+) -> Result<[u8; 32], ba_core.Error> needs { std.sys.Fs } {
+    let images = ba_blend.Blend.images(blend)
+    let found_img: Option<ba_blend.Image> = .None
+    let ii: u64 = 0u64
+    while ii < images.len() {
+        if images[ii].old == old {
+            found_img = .Some(images[ii].clone())
+            break
+        }
+        ii = ii + 1u64
+    }
+    let image = match found_img {
+        .Some(v) => v,
+        .None => return .Err(ba_core.err("missing image ID")),
+    }
+    let parts: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    if image.source == 6i16 {
+        parts = tiled(blend, base, image)?
+    } else if image.source == 4i16 {
+        let gen_bytes = generated(blend, image)?
+        parts.push(move gen_bytes)
+    } else {
+        let packed = image.packed_bytes(blend)
+        match packed {
+            .Some(p) => {
+                let norm = normalized(p)?
+                parts.push(move norm)
+            }
+            .None => {
+                let rel = relative(base, image.path, blend_root_bound(blend))?
+                let norm = normalized(rel.view_of())?
+                parts.push(move norm)
+            }
+        }
+    }
+    let alpha = match ba_blend.Blend.get(blend, old) {
+        .Some(v) => v.int("alpha_mode"),
+        .None => 0i64,
+    }
+    tag_alpha(mut parts, alpha)?
+    return ba_core.lift_bsg(ba_scene_graph.AssetIndex.intern_encoded(mut assets, parts))
+}

@@ -1,0 +1,903 @@
+/// Boolean operations on closed manifold meshes: generalized winding-number classification,
+/// corefinement-driven union, difference and intersection, stitching and cleanup.
+namespace ba_shape.csg
+
+@derive(Copy, Eq, Hash)
+priv struct CbTriKey {
+    priv a: u32 = 0
+    priv b: u32 = 0
+    priv c: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv struct CbEdgeKey {
+    priv a: u32 = 0
+    priv b: u32 = 0
+}
+
+@derive(Copy)
+priv struct CbEdgeInfo {
+    priv count: u32 = 0
+    priv first: u32 = 0
+    priv second: u32 = 0
+}
+
+@derive(Copy, Eq, Hash)
+priv struct CbVertComp {
+    priv vert: u32 = 0
+    priv comp: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv enum CbSource {
+    A
+    B
+}
+
+priv struct CbAccel {
+    priv collider: AabbCollider
+    priv bounds: Bounds
+    priv scale: f64
+    priv eps: f64
+}
+
+@derive(Copy, Eq)
+priv enum CbRayHit {
+    Miss
+    Hit
+    Ambiguous
+}
+
+priv fn cb_build_accel(mesh: Mesh) -> CbAccel {
+    let boxes: Vec<Bounds> = Vec.with_capacity(mesh.triangles.len())
+    for i in 0..mesh.triangles.len() {
+        let tri = mesh.triangles[i]
+        boxes.push(Bounds.from_triangle(
+            mesh.positions[tri[0].to_u64()],
+            mesh.positions[tri[1].to_u64()],
+            mesh.positions[tri[2].to_u64()],
+        ))
+    }
+    let collider = AabbCollider.new(boxes.view_of())
+    let bounds = mesh.bounds() ?? Bounds.EMPTY
+    let scale = cb_mesh_scale(mesh)
+    let eps = 1.0e-9 * scale
+    CbAccel { collider, bounds, scale, eps }
+}
+
+priv fn cb_point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return ap.length_sq() }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return bp.length_sq() }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return p.sub(a.add(ab.scale(v))).length_sq()
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return cp.length_sq() }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return p.sub(a.add(ac.scale(w))).length_sq()
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return p.sub(b.add(c.sub(b).scale(w))).length_sq()
+    }
+    let denom = va + vb + vc
+    if denom == 0.0 { return ap.length_sq() }
+    let v = vb / denom
+    let w = vc / denom
+    let closest = a.add(ab.scale(v)).add(ac.scale(w))
+    p.sub(closest).length_sq()
+}
+
+priv fn cb_point_near_surface(p: Vec3, mesh: Mesh, accel: CbAccel) -> bool {
+    let query = Bounds.from_point(p).grow(accel.eps * 4.0)
+    let candidates: Vec<u32> = []
+    accel.collider.query_overlaps(query, mut candidates)
+    let limit = accel.eps * 4.0
+    let limit_sq = limit * limit
+    for ci in 0..candidates.len() {
+        let idx = candidates[ci].to_u64()
+        if idx >= mesh.triangles.len() { continue }
+        let tri = mesh.triangles[idx]
+        let a = mesh.positions[tri[0].to_u64()]
+        let b = mesh.positions[tri[1].to_u64()]
+        let c = mesh.positions[tri[2].to_u64()]
+        if cb_point_triangle_dist_sq(p, a, b, c) <= limit_sq { return true }
+    }
+    false
+}
+
+priv fn cb_ray_triangle(
+    o: Vec3,
+    d: Vec3,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    eps: f64,
+) -> CbRayHit {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let pvec = d.cross(e2)
+    let det = e1.dot(pvec)
+    let det_scale = e1.length() * e2.length()
+    if det_scale == 0.0 { return .Miss }
+    if det.abs() <= 1.0e-14 * det_scale { return .Miss }
+    let inv = 1.0 / det
+    let tvec = o.sub(a)
+    let u = tvec.dot(pvec) * inv
+    let bary_eps = 1.0e-9
+    if u < -bary_eps || u > 1.0 + bary_eps { return .Miss }
+    let qvec = tvec.cross(e1)
+    let v = d.dot(qvec) * inv
+    if v < -bary_eps || u + v > 1.0 + bary_eps { return .Miss }
+    let t = e2.dot(qvec) * inv
+    if t <= eps { return .Miss }
+    if u <= bary_eps || v <= bary_eps || u + v >= 1.0 - bary_eps {
+        return .Ambiguous
+    }
+    .Hit
+}
+
+priv fn cb_ray_parity(
+    p: Vec3,
+    dir: Vec3,
+    mesh: Mesh,
+    accel: CbAccel,
+) -> Option<bool> {
+    let .Some(d) = dir.try_normalize() else { return .None }
+    if accel.bounds.is_empty() { return .Some(false) }
+    let center = accel.bounds.center()
+    let diag = accel.bounds.extents().length()
+    let far = p.sub(center).length() + diag * 2.0 + 1.0
+    if !std.f64.is_finite(far) || far <= 0.0 { return .None }
+    let q = Bounds.from_point(p).expand(p.add(d.scale(far))).grow(accel.eps * 4.0)
+    let candidates: Vec<u32> = []
+    accel.collider.query_overlaps(q, mut candidates)
+    let hits: u64 = 0
+    for ci in 0..candidates.len() {
+        let idx = candidates[ci].to_u64()
+        if idx >= mesh.triangles.len() { continue }
+        let tri = mesh.triangles[idx]
+        let a = mesh.positions[tri[0].to_u64()]
+        let b = mesh.positions[tri[1].to_u64()]
+        let c = mesh.positions[tri[2].to_u64()]
+        match cb_ray_triangle(p, d, a, b, c, accel.eps) {
+            .Miss => {}
+            .Hit => hits += 1
+            .Ambiguous => return .None,
+        }
+    }
+    .Some((hits % 2u64) == 1u64)
+}
+
+priv fn cb_point_inside(p: Vec3, mesh: Mesh, accel: CbAccel) -> bool {
+    if mesh.triangles.len() == 0 { return false }
+    if cb_point_near_surface(p, mesh, accel) {
+        return cb_winding_valid(p, mesh) > 0.5
+    }
+    let dirs: [Vec3; 3] = [
+        Vec3.new(1.0, 1.0, 1.0)
+        Vec3.new(1.0, -2.0, 3.0)
+        Vec3.new(-2.0, 1.0, 1.0)
+    ]
+    let r0 = cb_ray_parity(p, dirs[0], mesh, accel)
+    let r1 = cb_ray_parity(p, dirs[1], mesh, accel)
+    let r2 = cb_ray_parity(p, dirs[2], mesh, accel)
+    if r0 is .Some(a) && r1 is .Some(b) && r2 is .Some(c) {
+        if a == b && b == c { return a }
+    }
+    cb_winding_valid(p, mesh) > 0.5
+}
+
+/// Generalized winding number of `point` around the closed outward mesh `mesh`.
+/// Returns about `1.0` inside, `0.0` outside, about `0.5` on the surface and `0.0` for an empty mesh.
+pub fn winding_number(point: Vec3, mesh: Mesh) -> f64 fails { CsgError } {
+    if !point.is_finite() { fail CsgError.NonFinite }
+    mesh.validate()?
+    cb_winding_valid(point, mesh)
+}
+
+priv fn cb_bounds_edge_or_point_contact(a: Bounds, b: Bounds) -> bool {
+    let ox = std.f64.min(a.max.x, b.max.x) - std.f64.max(a.min.x, b.min.x)
+    let oy = std.f64.min(a.max.y, b.max.y) - std.f64.max(a.min.y, b.min.y)
+    let oz = std.f64.min(a.max.z, b.max.z) - std.f64.max(a.min.z, b.min.z)
+    let positive = (if ox > 0.0 { 1u64 } else { 0u64 })
+        + (if oy > 0.0 { 1u64 } else { 0u64 })
+        + (if oz > 0.0 { 1u64 } else { 0u64 })
+    positive <= 1u64
+}
+
+/// Boolean operation `op` on two closed manifold meshes, returning a validated closed manifold mesh.
+/// Returns an empty mesh when the result has no surface (disjoint intersection or `a \\ a`).
+pub fn boolean(a: Mesh, b: Mesh, op: BooleanOp) -> Mesh fails { CsgError } {
+    a.validate()?
+    b.validate()?
+    if a.triangles.len() == 0 && b.triangles.len() == 0 { return Mesh.new() }
+    if a.triangles.len() == 0 {
+        match op {
+            .Union => return cb_clone_mesh(b)
+            .Difference => return Mesh.new()
+            .Intersection => return Mesh.new()
+        }
+    }
+    if b.triangles.len() == 0 {
+        match op {
+            .Union => return cb_clone_mesh(a)
+            .Difference => return cb_clone_mesh(a)
+            .Intersection => return Mesh.new()
+        }
+    }
+    if cb_meshes_identical(a, b) {
+        match op {
+            .Union => return cb_clone_mesh(a)
+            .Intersection => return cb_clone_mesh(a)
+            .Difference => return Mesh.new()
+        }
+    }
+    let .Some(ab) = a.bounds() else { return Mesh.new() }
+    let .Some(bb) = b.bounds() else { return Mesh.new() }
+    if !ab.intersects(bb) || cb_bounds_edge_or_point_contact(ab, bb) {
+        match op {
+            .Union => return Mesh.compose([a.clone(), b.clone()])?
+            .Difference => return cb_clone_mesh(a)
+            .Intersection => return Mesh.new()
+        }
+    }
+    let coref = corefine(a, b)?
+    let accel_a = cb_build_accel(a)
+    let accel_b = cb_build_accel(b)
+    let raw: Vec<[u32; 3]> = []
+    cb_process_splits(coref.pool, coref.a_splits, b, accel_b, op, .A, mut raw)?
+    cb_process_splits(coref.pool, coref.b_splits, a, accel_a, op, .B, mut raw)?
+    cb_stitch(coref.pool, raw)?
+}
+
+/// Boolean operation permitting an empty result mesh (same behavior as `boolean`).
+pub fn boolean_allow_empty(a: Mesh, b: Mesh, op: BooleanOp) -> Mesh fails { CsgError } {
+    boolean(a, b, op)?
+}
+
+priv fn cb_meshes_identical(a: Mesh, b: Mesh) -> bool {
+    if a.positions.len() != b.positions.len() { return false }
+    if a.triangles.len() != b.triangles.len() { return false }
+    for i in 0..a.positions.len() {
+        let p = a.positions[i]
+        let q = b.positions[i]
+        if p.x != q.x || p.y != q.y || p.z != q.z { return false }
+    }
+    for i in 0..a.triangles.len() {
+        let t = a.triangles[i]
+        let u = b.triangles[i]
+        if t[0] != u[0] || t[1] != u[1] || t[2] != u[2] { return false }
+    }
+    true
+}
+
+/// Union of two closed manifold meshes.
+pub fn union(a: Mesh, b: Mesh) -> Mesh fails { CsgError } {
+    boolean(a, b, .Union)?
+}
+
+/// Difference `a \ b` of two closed manifold meshes.
+pub fn difference(a: Mesh, b: Mesh) -> Mesh fails { CsgError } {
+    boolean(a, b, .Difference)?
+}
+
+/// Intersection of two closed manifold meshes.
+pub fn intersection(a: Mesh, b: Mesh) -> Mesh fails { CsgError } {
+    boolean(a, b, .Intersection)?
+}
+
+priv fn cb_clone_mesh(mesh: Mesh) -> Mesh {
+    Mesh { positions: mesh.positions.clone(), triangles: mesh.triangles.clone() }
+}
+
+priv fn cb_winding_valid(point: Vec3, mesh: Mesh) -> f64 {
+    if mesh.triangles.len() == 0 { return 0.0 }
+    let total = 0.0
+    for i in 0..mesh.triangles.len() {
+        let tri = mesh.triangles[i]
+        let a = mesh.positions[tri[0].to_u64()]
+        let b = mesh.positions[tri[1].to_u64()]
+        let c = mesh.positions[tri[2].to_u64()]
+        let va = a.sub(point)
+        let vb = b.sub(point)
+        let vc = c.sub(point)
+        let la = va.length()
+        let lb = vb.length()
+        let lc = vc.length()
+        let num = va.dot(vb.cross(vc))
+        let den = la * lb * lc + va.dot(vb) * lc + vb.dot(vc) * la + vc.dot(va) * lb
+        total += 2.0 * std.f64.atan2(num, den)
+    }
+    total / (4.0 * std.f64.PI)
+}
+
+priv fn cb_process_splits(
+    pool: VertexPool,
+    splits: Vec<SplitTriangle>,
+    other: Mesh,
+    other_accel: CbAccel,
+    op: BooleanOp,
+    source: CbSource,
+    mut out: Vec<[u32; 3]>,
+) fails { CsgError } {
+    for split in splits {
+        cb_retriangulate_split(pool, split, other, other_accel, op, source, mut out)?
+    }
+}
+
+priv fn cb_retriangulate_split(
+    pool: VertexPool,
+    split: SplitTriangle,
+    other: Mesh,
+    other_accel: CbAccel,
+    op: BooleanOp,
+    source: CbSource,
+    mut out: Vec<[u32; 3]>,
+) fails { CsgError } {
+    let count = split.points.len()
+    if count < 3 { fail CsgError.CorefinementFailed }
+    let pts3d: Vec<Vec3> = []
+    for id in split.points {
+        let p = pool.point(id)?
+        pts3d.push(p)
+    }
+    let p0 = pts3d[0]
+    let p1 = pts3d[1]
+    let p2 = pts3d[2]
+    let normal = p1.sub(p0).cross(p2.sub(p0))
+    if !(normal.length_sq() > 0.0) { return }
+    let axis = cb_dominant_axis(normal)
+    let pts2d: Vec<Vec2> = []
+    for p in pts3d { pts2d.push(cb_project_axis(p, axis)) }
+    let constraints: Vec<(u32, u32)> = []
+    for edge in split.constraints {
+        let ia = cb_local_index(split.points, edge.0)
+        let ib = cb_local_index(split.points, edge.1)
+        if ia is .Some(a) && ib is .Some(b) {
+            if a != b { constraints.push((a, b)) }
+        }
+    }
+    let usable = cb_constraints_clean(pts2d, constraints)
+    let local_tris = triangulate_convex(pts2d, usable)?
+    for tri in local_tris {
+        let i0 = tri[0].to_u64()
+        let i1 = tri[1].to_u64()
+        let i2 = tri[2].to_u64()
+        if i0 >= count || i1 >= count || i2 >= count { fail CsgError.CorefinementFailed }
+        let qa = pts3d[i0]
+        let qb = pts3d[i1]
+        let qc = pts3d[i2]
+        if !cb_triangle_area_ok(qa, qb, qc) { continue }
+        let cross = qb.sub(qa).cross(qc.sub(qa))
+        let ida = split.points[i0]
+        let idb = split.points[i1]
+        let idc = split.points[i2]
+        let flip = cross.dot(normal) < 0.0
+        let oa = ida
+        let ob = if flip { idc } else { idb }
+        let oc = if flip { idb } else { idc }
+        let oriented_normal = if flip { cross.neg() } else { cross }
+        let centroid = qa.add(qb).add(qc).scale(1.0 / 3.0)
+        let kind = if split.coplanar is .Absent {
+            CoplanarKind.Absent
+        } else {
+            cb_subtriangle_coplanar(centroid, oriented_normal, other, other_accel)
+        }
+        let inside = if kind is .Absent {
+            cb_point_inside(centroid, other, other_accel)
+        } else {
+            false
+        }
+        match source {
+            .A => {
+                if cb_keep_a(op, inside, kind) { out.push([oa, ob, oc]) }
+            }
+            .B => {
+                if cb_keep_b(op, inside, kind) {
+                    if op is .Difference {
+                        out.push([oa, oc, ob])
+                    } else {
+                        out.push([oa, ob, oc])
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn cb_keep_a(op: BooleanOp, inside: bool, kind: CoplanarKind) -> bool {
+    match kind {
+        .SameNormal => match op {
+            .Union => true
+            .Intersection => true
+            .Difference => false
+        }
+        .OppositeNormal => match op {
+            .Union => false
+            .Intersection => false
+            .Difference => true
+        }
+        .Absent => match op {
+            .Union => !inside
+            .Intersection => inside
+            .Difference => !inside
+        }
+    }
+}
+
+priv fn cb_keep_b(op: BooleanOp, inside: bool, kind: CoplanarKind) -> bool {
+    match kind {
+        .SameNormal => false
+        .OppositeNormal => false
+        .Absent => match op {
+            .Union => !inside
+            .Intersection => inside
+            .Difference => inside
+        }
+    }
+}
+
+priv fn cb_points_scale(points: Vec<Vec2>) -> f64 {
+    let m = 1.0
+    for p in points {
+        let ax = p.x.abs()
+        if ax > m { m = ax }
+        let ay = p.y.abs()
+        if ay > m { m = ay }
+    }
+    m
+}
+
+/// Drops redundant constraints already covered by earlier collinear constraints, tolerating
+/// the small floating-point deviations produced when corefinement clips coplanar polygons.
+priv fn cb_constraint_covered(
+    points: Vec<Vec2>,
+    accepted: Vec<(u32, u32)>,
+    a: u32,
+    b: u32,
+    tol: f64,
+) -> bool {
+    let pa = points[a.to_u64()]
+    let pb = points[b.to_u64()]
+    let d = pb.sub(pa)
+    let len_sq = d.length_sq()
+    if !(len_sq > 0.0) { return true }
+    let tol_sq = tol * tol
+    let los: Vec<f64> = []
+    let his: Vec<f64> = []
+    for edge in accepted {
+        let pu = points[edge.0.to_u64()]
+        let pv = points[edge.1.to_u64()]
+        let cu = d.cross(pu.sub(pa))
+        let cv = d.cross(pv.sub(pa))
+        if cu * cu > tol_sq * len_sq || cv * cv > tol_sq * len_sq { continue }
+        let tu = pu.sub(pa).dot(d) / len_sq
+        let tv = pv.sub(pa).dot(d) / len_sq
+        let lo = std.f64.min(tu, tv)
+        let hi = std.f64.max(tu, tv)
+        let clo = std.f64.max(0.0, lo)
+        let chi = std.f64.min(1.0, hi)
+        if chi > clo {
+            los.push(clo)
+            his.push(chi)
+        }
+    }
+    if los.len() == 0 { return false }
+    for i in 1..los.len() {
+        let cl = los[i]
+        let ch = his[i]
+        let j = i
+        while j > 0 && los[j - 1] > cl {
+            los[j] = los[j - 1]
+            his[j] = his[j - 1]
+            j -= 1
+        }
+        los[j] = cl
+        his[j] = ch
+    }
+    let gap_tol = tol / std.f64.sqrt(len_sq)
+    if los[0] > gap_tol { return false }
+    let covered_to = his[0]
+    if covered_to >= 1.0 - gap_tol { return true }
+    let covered = covered_to
+    for i in 1..los.len() {
+        if los[i] > covered + gap_tol { return false }
+        if his[i] > covered { covered = his[i] }
+        if covered >= 1.0 - gap_tol { return true }
+    }
+    false
+}
+
+priv fn cb_constraints_clean(points: Vec<Vec2>, constraints: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let tol = 1.0e-9 * cb_points_scale(points)
+    let out: Vec<(u32, u32)> = []
+    for edge in constraints {
+        if edge.0 == edge.1 { continue }
+        if cb_constraint_covered(points, out, edge.0, edge.1, tol) { continue }
+        out.push(edge)
+    }
+    out
+}
+
+priv fn cb_dominant_axis(n: Vec3) -> u64 {
+    let ax = n.x.abs()
+    let ay = n.y.abs()
+    let az = n.z.abs()
+    if ax >= ay && ax >= az {
+        0
+    } else if ay >= az {
+        1
+    } else {
+        2
+    }
+}
+
+priv fn cb_project_axis(p: Vec3, axis: u64) -> Vec2 {
+    if axis == 0 {
+        Vec2.new(p.y, p.z)
+    } else if axis == 1 {
+        Vec2.new(p.z, p.x)
+    } else {
+        Vec2.new(p.x, p.y)
+    }
+}
+
+priv fn cb_local_index(ids: Vec<u32>, id: u32) -> Option<u32> {
+    for i in 0..ids.len() {
+        if ids[i] == id { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn cb_mesh_scale(mesh: Mesh) -> f64 {
+    let m = 1.0
+    for p in mesh.positions {
+        let ax = p.x.abs()
+        if ax > m { m = ax }
+        let ay = p.y.abs()
+        if ay > m { m = ay }
+        let az = p.z.abs()
+        if az > m { m = az }
+    }
+    m
+}
+
+priv fn cb_positions_scale(positions: Vec<Vec3>) -> f64 {
+    let m = 1.0
+    for p in positions {
+        let ax = p.x.abs()
+        if ax > m { m = ax }
+        let ay = p.y.abs()
+        if ay > m { m = ay }
+        let az = p.z.abs()
+        if az > m { m = az }
+    }
+    m
+}
+
+priv fn cb_subtriangle_coplanar(
+    centroid: Vec3,
+    normal: Vec3,
+    other: Mesh,
+    other_accel: CbAccel,
+) -> CoplanarKind {
+    let .Some(unit) = normal.try_normalize() else { return .Absent }
+    let axis = cb_dominant_axis(unit)
+    let cp = cb_project_axis(centroid, axis)
+    let tol = other_accel.eps
+    let query = Bounds.from_point(centroid).grow(tol * 4.0)
+    let candidates: Vec<u32> = []
+    other_accel.collider.query_overlaps(query, mut candidates)
+    let found_opposite = false
+    for ci in 0..candidates.len() {
+        let idx = candidates[ci].to_u64()
+        if idx >= other.triangles.len() { continue }
+        let tri = other.triangles[idx]
+        let q0 = other.positions[tri[0].to_u64()]
+        let q1 = other.positions[tri[1].to_u64()]
+        let q2 = other.positions[tri[2].to_u64()]
+        let n2 = q1.sub(q0).cross(q2.sub(q0))
+        let .Some(u2) = n2.try_normalize() else { continue }
+        let align = unit.dot(u2)
+        if align.abs() < 1.0 - 1.0e-9 { continue }
+        if unit.dot(q0.sub(centroid)).abs() > tol { continue }
+        if unit.dot(q1.sub(centroid)).abs() > tol { continue }
+        if unit.dot(q2.sub(centroid)).abs() > tol { continue }
+        let q0p = cb_project_axis(q0, axis)
+        let q1p = cb_project_axis(q1, axis)
+        let q2p = cb_project_axis(q2, axis)
+        let orient = orient2d_sign(q0p, q1p, q2p)
+        if orient == 0 { continue }
+        let o0 = orient2d_sign(q0p, q1p, cp)
+        let o1 = orient2d_sign(q1p, q2p, cp)
+        let o2 = orient2d_sign(q2p, q0p, cp)
+        let contained = if orient > 0 {
+            o0 >= 0 && o1 >= 0 && o2 >= 0
+        } else {
+            o0 <= 0 && o1 <= 0 && o2 <= 0
+        }
+        if contained {
+            if align > 0.0 { return .SameNormal }
+            found_opposite = true
+        }
+    }
+    if found_opposite { .OppositeNormal } else { .Absent }
+}
+
+priv fn cb_triangle_area_ok(a: Vec3, b: Vec3, c: Vec3) -> bool {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let n2 = ab.cross(ac).length_sq()
+    if !(n2 > 0.0) || !std.f64.is_finite(n2) { return false }
+    let e2 = ab.length_sq()
+    let f2 = c.sub(b).length_sq()
+    let g2 = a.sub(c).length_sq()
+    let max_e = std.f64.max(e2, std.f64.max(f2, g2))
+    if !(max_e > 0.0) { return false }
+    n2 > 1.0e-24 * max_e * max_e
+}
+
+priv fn cb_sorted_key(a: u32, b: u32, c: u32) -> CbTriKey {
+    let x = a
+    let y = b
+    let z = c
+    if x > y {
+        let t = x
+        x = y
+        y = t
+    }
+    if y > z {
+        let t = y
+        y = z
+        z = t
+    }
+    if x > y {
+        let t = x
+        x = y
+        y = t
+    }
+    CbTriKey { a: x, b: y, c: z }
+}
+
+priv fn cb_edge_key(u: u32, v: u32) -> CbEdgeKey {
+    if u <= v { CbEdgeKey { a: u, b: v } } else { CbEdgeKey { a: v, b: u } }
+}
+
+priv fn cb_uf_find(mut parent: Vec<u32>, x_in: u32) -> u32 {
+    let x = x_in
+    let root = x
+    while parent[root.to_u64()] != root {
+        root = parent[root.to_u64()]
+    }
+    let cur = x
+    while parent[cur.to_u64()] != root {
+        let next = parent[cur.to_u64()]
+        parent[cur.to_u64()] = root
+        cur = next
+    }
+    root
+}
+
+/// Splits vertices shared by independent contact fans (edge or point contacts) into
+/// separate indices so each touching closed shell keeps its own manifold vertices.
+priv fn cb_split_contact_fans(
+    positions: Vec<Vec3>,
+    triangles: Vec<[u32; 3]>,
+) -> (Vec<Vec3>, Vec<[u32; 3]>) fails { CsgError } {
+    let tri_count = triangles.len()
+    if tri_count == 0u64 { return (positions.clone(), triangles.clone()) }
+    let edge_info = Map.new<CbEdgeKey, CbEdgeInfo>()
+    for ti in 0..tri_count {
+        let tri = triangles[ti]
+        let ti32 = ti.to_u32()
+        for e in 0..3u64 {
+            let u = tri[e]
+            let v = tri[(e + 1u64) % 3u64]
+            let key = cb_edge_key(u, v)
+            let info = edge_info.lookup(key) ?? CbEdgeInfo { count: 0u32, first: 0u32, second: 0u32 }
+            if info.count == 0u32 {
+                edge_info.insert(move key, CbEdgeInfo { count: 1u32, first: ti32, second: 0u32 })
+            } else if info.count == 1u32 {
+                edge_info.insert(move key, CbEdgeInfo { count: 2u32, first: info.first, second: ti32 })
+            } else {
+                edge_info.insert(move key, CbEdgeInfo { count: 3u32, first: info.first, second: info.second })
+            }
+        }
+    }
+    let parent: Vec<u32> = Vec.with_capacity(tri_count)
+    for i in 0..tri_count { parent.push(i.to_u32()) }
+    for ti in 0..tri_count {
+        let tri = triangles[ti]
+        let ti32 = ti.to_u32()
+        for e in 0..3u64 {
+            let key = cb_edge_key(tri[e], tri[(e + 1u64) % 3u64])
+            if edge_info.lookup(key) is .Some(info) {
+                if info.count == 2u32 {
+                    let other = if info.first == ti32 { info.second } else { info.first }
+                    if other != ti32 {
+                        let ra = cb_uf_find(mut parent, ti32)
+                        let rb = cb_uf_find(mut parent, other)
+                        if ra != rb { parent[ra.to_u64()] = rb }
+                    }
+                }
+            }
+        }
+    }
+    let seen_comp = Map.new<u32, u32>()
+    let id_map = Map.new<CbVertComp, u32>()
+    let new_positions: Vec<Vec3> = []
+    for p in positions { new_positions.push(p) }
+    let new_triangles: Vec<[u32; 3]> = Vec.with_capacity(tri_count)
+    let changed = false
+    for ti in 0..tri_count {
+        let comp = cb_uf_find(mut parent, ti.to_u32())
+        let tri = triangles[ti]
+        let out: [u32; 3] = [0u32, 0u32, 0u32]
+        for k in 0..3u64 {
+            let old = tri[k]
+            if seen_comp.lookup(old) is .Some(prev_comp) {
+                if prev_comp == comp {
+                    out[k] = old
+                } else {
+                    let vkey = CbVertComp { vert: old, comp }
+                    if id_map.lookup(vkey) is .Some(existing) {
+                        out[k] = existing
+                    } else {
+                        if new_positions.len() >= std.u32.MAX.to_u64() {
+                            fail CsgError.CorefinementFailed
+                        }
+                        let id = new_positions.len().to_u32()
+                        new_positions.push(positions[old.to_u64()])
+                        id_map.insert(vkey, id)
+                        out[k] = id
+                        changed = true
+                    }
+                }
+            } else {
+                seen_comp.insert(old, comp)
+                out[k] = old
+            }
+        }
+        new_triangles.push(out)
+    }
+    if !changed { return (positions.clone(), triangles.clone()) }
+    (new_positions, new_triangles)
+}
+
+priv fn cb_stitch(pool: VertexPool, raw: Vec<[u32; 3]>) -> Mesh fails { CsgError } {
+    let pool_len = pool.len()
+    let kept: Vec<[u32; 3]> = []
+    let seen = Set.new<CbTriKey>()
+    for tri in raw {
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        if a == b || b == c || a == c { continue }
+        let pa = pool.point(a)?
+        let pb = pool.point(b)?
+        let pc = pool.point(c)?
+        if !cb_triangle_area_ok(pa, pb, pc) { continue }
+        let key = cb_sorted_key(a, b, c)
+        if seen.contains(key) { continue }
+        let _ = seen.insert(move key)
+        kept.push(tri)
+    }
+    if kept.len() == 0 { return Mesh.new() }
+    let used = Vec.filled(pool_len, 0u8)
+    for tri in kept {
+        used[tri[0].to_u64()] = 1
+        used[tri[1].to_u64()] = 1
+        used[tri[2].to_u64()] = 1
+    }
+    let mapping = Vec.filled(pool_len, 0u32)
+    let positions: Vec<Vec3> = []
+    for id in 0..pool_len {
+        if used[id] != 0 {
+            mapping[id] = positions.len().to_u32()
+            positions.push(pool.point(id.to_u32())?)
+        }
+    }
+    let compact: Vec<[u32; 3]> = []
+    for tri in kept {
+        let a = mapping[tri[0].to_u64()]
+        let b = mapping[tri[1].to_u64()]
+        let c = mapping[tri[2].to_u64()]
+        if a == b || b == c || a == c { continue }
+        compact.push([a, b, c])
+    }
+    let cleaned = cb_split_t_junctions(positions, compact)
+    let (split_positions, split_triangles) = cb_split_contact_fans(positions, cleaned)?
+    let mesh = Mesh { positions: split_positions, triangles: split_triangles }
+    mesh.validate()?
+    mesh
+}
+
+priv fn cb_split_t_junctions(positions: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
+    let current: Vec<[u32; 3]> = []
+    for tri in triangles { current.push(tri) }
+    let vcount = positions.len()
+    let tol = 1.0e-9 * cb_positions_scale(positions)
+    let tol_sq = tol * tol
+    loop {
+        let next: Vec<[u32; 3]> = []
+        let changed = false
+        for tri in current {
+            let split = cb_find_split_vertex(positions, tri, vcount, tol_sq)
+            if split is .Some(info) {
+                let edge = info.0
+                let k = info.1
+                let e0 = tri[edge]
+                let e1 = tri[(edge + 1) % 3]
+                let e2 = tri[(edge + 2) % 3]
+                next.push([e0, k, e2])
+                next.push([k, e1, e2])
+                changed = true
+            } else {
+                next.push(tri)
+            }
+        }
+        if !changed { break next }
+        current = next
+    }
+}
+
+priv fn cb_find_split_vertex(
+    positions: Vec<Vec3>,
+    tri: [u32; 3],
+    vcount: u64,
+    tol_sq: f64,
+) -> Option<(u64, u32)> {
+    let best: u32 = std.u32.MAX
+    let best_edge: u64 = 0
+    for k in 0..vcount {
+        let kid = k.to_u32()
+        if kid == tri[0] || kid == tri[1] || kid == tri[2] { continue }
+        if kid >= best { continue }
+        for e in 0..3 {
+            let u = tri[e]
+            let v = tri[(e + 1) % 3]
+            if cb_point_on_segment(positions, kid, u, v, tol_sq) {
+                best = kid
+                best_edge = e
+                break
+            }
+        }
+    }
+    if best == std.u32.MAX { .None } else { .Some((best_edge, best)) }
+}
+
+priv fn cb_point_on_segment(
+    positions: Vec<Vec3>,
+    k: u32,
+    u: u32,
+    v: u32,
+    tol_sq: f64,
+) -> bool {
+    let p = positions[k.to_u64()]
+    let a = positions[u.to_u64()]
+    let b = positions[v.to_u64()]
+    let d = b.sub(a)
+    let len_sq = d.length_sq()
+    if !(len_sq > 0.0) { return false }
+    let ap = p.sub(a)
+    let t = ap.dot(d) / len_sq
+    if !(t > 1.0e-12 && t < 1.0 - 1.0e-12) { return false }
+    let perp = ap.cross(d)
+    perp.length_sq() <= tol_sq * len_sq
+}

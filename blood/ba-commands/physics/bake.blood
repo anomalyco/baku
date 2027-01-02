@@ -1,0 +1,1349 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.bake
+
+// Physics bakes and cache clearing: `bake.physics` and `bake.clear`.
+//
+// `bake.physics` validates the request and dispatches each simulation family to its solver.
+// `bake.clear` frees point caches: restores disabled modifier visibility, deletes plain-named
+// frame files inside the document cache folder, clears matching records, and journals deletes.
+
+priv const CACHE_TYPES: [str; 6] = [
+    "point_cache",
+    "cloth",
+    "softbody",
+    "rigidbody",
+    "particle",
+    "geometry_nodes",
+]
+
+pub const SCENE_FRAME_LIMIT: i64 = 1048574i64
+
+pub struct PhysicsRequest {
+    pub objects: Vec<str>
+    pub frame_start: i64
+    pub frame_end: i64
+    pub frame_step: i64
+    pub overwrite: bool
+}
+
+pub fn PhysicsRequest.frames(r: PhysicsRequest) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let step = if r.frame_step < 1i64 { 1i64 } else { r.frame_step }
+    let f = r.frame_start
+    while f <= r.frame_end {
+        out.push(f)
+        f = f + step
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum RigidSolver {
+    Auto
+    Bullet
+    Gpu
+}
+
+priv fn type_hint() -> str {
+    "Use kind: \"AUTO\", \"FLUID\" or a cache family: point_cache, cloth, softbody, rigidbody, particle, geometry_nodes."
+}
+
+priv fn json_is_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => keys.len() == values.len(),
+        _ => false,
+    }
+}
+
+priv fn list_len(v: std.json.Value) -> Option<u64> {
+    match v {
+        .List { items } => .Some(items.len()),
+        _ => .None,
+    }
+}
+
+priv fn json_is_list(v: std.json.Value) -> bool {
+    match list_len(v) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn value_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn norm_key(raw: str) -> str {
+    let parts = ba_commands.jv.split_ws(raw)
+    let token = if parts.len() > 0 { parts[0] } else { "" }
+    let lowered = ba_commands.jv.lower(token)
+    let out = ""
+    for i in 0..lowered.len() {
+        let b = lowered.byte(i)
+        if b < 128u8 {
+            if b == 45u8 {
+                std.text.push_byte(mut out, 95u8)
+            } else {
+                std.text.push_byte(mut out, b & 127u8)
+            }
+        }
+    }
+    out
+}
+
+priv fn canonical_bake_type(raw: str) -> Option<str> {
+    let normalized = norm_key(raw)
+    match normalized {
+        "point_cache" | "pointcache" | "cache" | "caches" | "dynamic_paint" => .Some("point_cache"),
+        "particle" | "particles" => .Some("particle"),
+        "cloth" => .Some("cloth"),
+        "softbody" | "soft_body" => .Some("softbody"),
+        "rigidbody" | "rigid_body" | "rb" => .Some("rigidbody"),
+        "fluid" | "liquid" | "smoke" | "gas" => .Some("fluid"),
+        "snow" => .Some("snow"),
+        "hair" => .Some("hair"),
+        "geometry_nodes" | "geonodes" | "geometry_node" | "simulation" | "simulation_zone" => .Some("geometry_nodes"),
+        "all" | "everything" | "auto" => .Some("all"),
+        _ => .None,
+    }
+}
+
+priv fn types_contains(types: Vec<str>, needle: str) -> bool {
+    ba_commands.jv.contains_str(types.view_of(), needle)
+}
+
+priv fn types_is(types: Vec<str>, name: str) -> bool {
+    types.len() == 1u64 && types[0u64] == name
+}
+
+priv fn starts_with(s: str, p: str) -> bool {
+    match ba_commands.jv.strip_prefix(s, p) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn ends_with(s: str, p: str) -> bool {
+    match ba_commands.jv.strip_suffix(s, p) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn join_strs(xs: Vec<str>) -> str {
+    let out = ""
+    for i in 0..xs.len() {
+        if i > 0u64 {
+            out = "${out}, "
+        }
+        out = "${out}${xs[i]}"
+    }
+    out
+}
+
+priv fn fix_details(param: str, accepted: [str]) -> std.json.Value {
+    let fix = ba_commands.jv.obj()
+    ba_commands.jv.set(mut fix, "param", ba_commands.jv.str_v(param))
+    ba_commands.jv.set(mut fix, "accepted", ba_commands.jv.str_list_v(accepted))
+    let root = ba_commands.jv.obj()
+    ba_commands.jv.set(mut root, "fix", move fix)
+    root
+}
+
+priv fn fix_bool_details(param: str, value: bool) -> std.json.Value {
+    let fix = ba_commands.jv.obj()
+    ba_commands.jv.set(mut fix, "param", ba_commands.jv.str_v(param))
+    ba_commands.jv.set(mut fix, "value", ba_commands.jv.bool_v(value))
+    let root = ba_commands.jv.obj()
+    ba_commands.jv.set(mut root, "fix", move fix)
+    root
+}
+
+priv fn rigid_no_body_details(req_objects: Vec<str>, world: Vec<str>) -> std.json.Value {
+    let det = ba_commands.jv.obj()
+    ba_commands.jv.set(mut det, "requested_objects", ba_commands.jv.str_list_v(req_objects.view_of()))
+    ba_commands.jv.set(mut det, "rigidbody_world_objects", ba_commands.jv.str_list_v(world.view_of()))
+    det
+}
+
+priv fn rigid_no_gpu_details(engine_gpu: bool) -> std.json.Value {
+    let det = ba_commands.jv.obj()
+    ba_commands.jv.set(mut det, "solver", ba_commands.jv.str_v("GPU"))
+    ba_commands.jv.set(mut det, "engine_gpu", ba_commands.jv.bool_v(engine_gpu))
+    det
+}
+
+priv fn nothing_baked_details(errors: Vec<str>, fs: i64, fe: i64) -> std.json.Value {
+    let det = ba_commands.jv.obj()
+    ba_commands.jv.set(mut det, "errors", ba_commands.jv.str_list_v(errors.view_of()))
+    ba_commands.jv.set(mut det, "frame_start", ba_commands.jv.i64_v(fs))
+    ba_commands.jv.set(mut det, "frame_end", ba_commands.jv.i64_v(fe))
+    det
+}
+
+priv fn gpu_family_details(types: Vec<str>) -> std.json.Value {
+    let fix = ba_commands.jv.obj()
+    ba_commands.jv.set(mut fix, "param", ba_commands.jv.str_v("kind"))
+    ba_commands.jv.set(mut fix, "accepted", ba_commands.jv.str_list_v(["FLUID", "CLOTH", "SOFT_BODY", "RIGIDBODY"]))
+    let det = ba_commands.jv.obj()
+    ba_commands.jv.set(mut det, "fix", move fix)
+    ba_commands.jv.set(mut det, "selected", ba_commands.jv.str_list_v(types.view_of()))
+    det
+}
+
+priv fn single_str_list(s: str) -> std.json.Value {
+    let items = Vec.new<str>()
+    items.push(s.clone())
+    ba_commands.jv.str_list_v(items.view_of())
+}
+
+priv fn fields(params: std.json.Value, allowed: [str]) -> Result<(), ba_protocol.CommandError> {
+    if params is .Null {
+        return .Ok(())
+    }
+    if !json_is_object(params) {
+        return .Err(ba_commands.physics.scene.invalid(
+            "Expected an object of bake parameters",
+            "Pass named parameters.",
+        ))
+    }
+    let ks = ba_commands.jv.keys(params)
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if !ba_commands.jv.contains_str(allowed, k) {
+            return .Err(ba_commands.physics.scene.invalid(
+                "Unknown bake parameter '${k}'",
+                "Check the command's named parameters.",
+            ))
+        }
+    }
+    .Ok(())
+}
+
+pub fn boolean(params: std.json.Value, key: str, default: bool) -> Result<bool, ba_protocol.CommandError> {
+    if !ba_commands.jv.has_non_null(params, key) {
+        return .Ok(default)
+    }
+    match ba_commands.jv.bool_at(params, key) {
+        .Some(flag) => .Ok(flag),
+        .None => .Err(ba_commands.physics.scene.invalid(
+            "'${key}' must be a boolean",
+            "Use true or false.",
+        )),
+    }
+}
+
+priv fn string_list(params: std.json.Value, key: str) -> Result<Vec<str>, ba_protocol.CommandError> {
+    if !ba_commands.jv.has_non_null(params, key) {
+        return .Ok(Vec.new<str>())
+    }
+    let value = match ba_commands.jv.get(params, key) {
+        .Some(v) => v,
+        .None => return .Ok(Vec.new<str>()),
+    }
+    if value is .Null {
+        return .Ok(Vec.new<str>())
+    }
+    if !json_is_list(value) {
+        return .Err(ba_commands.physics.scene.invalid(
+            "'${key}' must be an array of object names",
+            "Pass '${key}': [\"Cloth\", \"Flag\"] or omit it to target every object.",
+        ))
+    }
+    let items = ba_commands.jv.items(value)
+    let out = Vec.new<str>()
+    for i in 0..items.len() {
+        let name = match value_str(items[i]) {
+            .Some(s) => s,
+            .None => return .Err(ba_commands.physics.scene.invalid(
+                "'${key}' must contain only strings",
+                "Object names are exact Blender object names, e.g. \"Cube\".",
+            )),
+        }
+        if ba_commands.jv.split_ws(name).len() == 0u64 {
+            return .Err(ba_commands.physics.scene.invalid(
+                "'${key}' contains an empty object name",
+                "Use exact non-empty object names, or omit the filter.",
+            ))
+        }
+        out.push(name)
+    }
+    .Ok(out)
+}
+
+priv fn int_param(params: std.json.Value, key: str, default: i64) -> Result<i64, ba_protocol.CommandError> {
+    if !ba_commands.jv.has_non_null(params, key) {
+        return .Ok(default)
+    }
+    match ba_commands.jv.i64_at(params, key) {
+        .Some(n) => .Ok(n),
+        .None => .Err(ba_commands.physics.scene.invalid(
+            "'${key}' must be an integer",
+            "Frames and steps are whole numbers (e.g. frame_start: 1).",
+        )),
+    }
+}
+
+priv fn resolve_types(params: std.json.Value) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let requested = Vec.new<str>()
+    if ba_commands.jv.bool_or(params, "all", false) {
+        requested.push("all")
+    } else if ba_commands.jv.has_non_null(params, "kind") {
+        match ba_commands.jv.str_at(params, "kind") {
+            .Some(name) => requested.push(name),
+            .None => return .Err(ba_commands.physics.scene.invalid("'kind' must be a string", type_hint())),
+        }
+    }
+    if requested.len() == 0u64 && ba_commands.jv.has_non_null(params, "types") {
+        let value = ba_commands.jv.get_or_null(params, "types")
+        if !json_is_list(value) {
+            return .Err(ba_commands.physics.scene.invalid("'types' must be an array of bake types", type_hint()))
+        }
+        let items = ba_commands.jv.items(value)
+        for i in 0..items.len() {
+            match value_str(items[i]) {
+                .Some(name) => requested.push(name),
+                .None => return .Err(ba_commands.physics.scene.invalid("'types' must contain only strings", type_hint())),
+            }
+        }
+    }
+    if requested.len() == 0u64 {
+        if ba_commands.jv.has_non_null(params, "type") {
+            match ba_commands.jv.str_at(params, "type") {
+                .Some(name) => requested.push(name),
+                .None => return .Err(ba_commands.physics.scene.invalid("'type' must be a string", type_hint())),
+            }
+        } else {
+            requested.push("all")
+        }
+    }
+    let out = Vec.new<str>()
+    for ri in 0..requested.len() {
+        let raw = requested[ri]
+        let canonical = match canonical_bake_type(raw) {
+            .Some(c) => c,
+            .None => return .Err(ba_commands.physics.scene.invalid(
+                "Unknown bake type '${raw}'",
+                type_hint(),
+            )),
+        }
+        if canonical == "all" {
+            for ci in 0..6u64 {
+                let ty = CACHE_TYPES[ci]
+                if !ba_commands.jv.contains_str(out.view_of(), ty) {
+                    out.push(ty.clone())
+                }
+            }
+        } else if !ba_commands.jv.contains_str(out.view_of(), canonical) {
+            out.push(canonical)
+        }
+    }
+    let has_fluid = ba_commands.jv.contains_str(out.view_of(), "fluid")
+    let has_snow = ba_commands.jv.contains_str(out.view_of(), "snow")
+    if (has_fluid || has_snow) && out.len() != 1u64 {
+        let name = "SNOW"
+        if has_fluid {
+            name = "FLUID"
+        }
+        return .Err(ba_commands.physics.scene.invalid(
+            "${name} cannot be combined with other cache types",
+            "Request kind: \"FLUID\" or \"SNOW\" separately.",
+        ))
+    }
+    .Ok(out)
+}
+
+priv fn bake_solver(params: std.json.Value) -> Result<str, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "solver") {
+        .None => .Ok("AUTO"),
+        .Some(v) => {
+            if v is .Null {
+                return .Ok("AUTO")
+            }
+            match v {
+                .Str { value } => {
+                    let solver = ba_commands.jv.upper(value)
+                    match solver {
+                        "AUTO" => .Ok("AUTO"),
+                        "BLENDER" => .Ok("BLENDER"),
+                        "GPU" => .Ok("GPU"),
+                        "MANTAFLOW" => .Err(ba_commands.jv.err_state_hint(
+                            "MANTAFLOW is no longer available",
+                            "Use kind: \"FLUID\" with solver: \"GPU\" and gpu_fluid settings.",
+                        )),
+                        other => .Err(ba_commands.physics.scene.invalid(
+                            "Unknown bake solver '${other}'",
+                            "Use AUTO, BLENDER for cloth and soft body, or GPU for cloth, soft body, fluid and rigid bodies.",
+                        ).with_details(fix_details("solver", ["AUTO", "BLENDER", "GPU"]))),
+                    }
+                }
+                other => {
+                    let got = ba_commands.jv.encode(other)
+                    .Err(ba_commands.physics.scene.invalid(
+                        "'solver' must be a string, got ${got}",
+                        "Use AUTO, BLENDER or GPU.",
+                    ))
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_rigid_solver(params: std.json.Value) -> Result<RigidSolver, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, "solver") {
+        .None => .Ok(RigidSolver.Auto),
+        .Some(v) => {
+            if v is .Null {
+                return .Ok(RigidSolver.Auto)
+            }
+            match v {
+                .Str { value } => {
+                    let raw = ba_commands.jv.upper(value)
+                    match raw {
+                        "AUTO" => .Ok(RigidSolver.Auto),
+                        "BULLET" => .Ok(RigidSolver.Bullet),
+                        "GPU" => .Ok(RigidSolver.Gpu),
+                        other => .Err(ba_commands.physics.scene.invalid(
+                            "Unknown rigid-body solver '${other}'",
+                            "Use solver: \"AUTO\" (GPU when available, else Blender Bullet), \"BULLET\" for Blender's Bullet cache, or \"GPU\" to require the GPU solver.",
+                        ).with_details(fix_details("solver", ["AUTO", "BULLET", "GPU"]))),
+                    }
+                }
+                other => {
+                    let got = ba_commands.jv.encode(other)
+                    .Err(ba_commands.physics.scene.invalid(
+                        "'solver' must be a string, got ${got}",
+                        "Use solver: \"AUTO\" (GPU when available, else Blender Bullet), \"BULLET\" or \"GPU\".",
+                    ).with_details(fix_details("solver", ["AUTO", "BULLET", "GPU"])))
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_rigid_preset(params: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    if ba_commands.jv.has_non_null(params, "rigid_preset") {
+        let ok = match ba_commands.jv.str_at(params, "rigid_preset") {
+            .Some(_) => true,
+            .None => false,
+        }
+        if !ok {
+            return .Err(ba_commands.physics.scene.invalid(
+                "'rigid_preset' must be a string",
+                "Use a rigid-body preset name.",
+            ))
+        }
+    }
+    .Ok(())
+}
+
+priv fn frame_range(engine: ba_commands.dom.NativeEngine, params: std.json.Value) -> Result<(i64, i64, i64), ba_protocol.CommandError> {
+    let scene_range = ba_commands.physics.scene.frame_range(engine)
+    let scene_start = scene_range.0
+    let scene_end = scene_range.1
+    let frame_start = int_param(params, "frame_start", scene_start)?
+    let frame_end = int_param(params, "frame_end", scene_end)?
+    let frame_step = int_param(params, "frame_step", 1i64)?
+    if frame_start < -SCENE_FRAME_LIMIT || frame_start > SCENE_FRAME_LIMIT {
+        return .Err(ba_commands.physics.scene.invalid(
+            "frame_start (${frame_start}) is outside the scene's frame limits",
+            "Use frames from -${SCENE_FRAME_LIMIT} to ${SCENE_FRAME_LIMIT}.",
+        ))
+    }
+    if frame_end < -SCENE_FRAME_LIMIT || frame_end > SCENE_FRAME_LIMIT {
+        return .Err(ba_commands.physics.scene.invalid(
+            "frame_end (${frame_end}) is outside the scene's frame limits",
+            "Use frames from -${SCENE_FRAME_LIMIT} to ${SCENE_FRAME_LIMIT}.",
+        ))
+    }
+    if frame_end < frame_start {
+        return .Err(ba_commands.physics.scene.invalid(
+            "frame_end (${frame_end}) must be greater than or equal to frame_start (${frame_start})",
+            "For a single-frame bake pass frame_start: 12, frame_end: 12.",
+        ))
+    }
+    if frame_step > 1000i64 {
+        return .Err(ba_commands.physics.scene.invalid(
+            "frame_step exceeds 1000",
+            "Use frame_step: 1..1000.",
+        ))
+    }
+    if frame_step < 1i64 {
+        return .Err(ba_commands.physics.scene.invalid(
+            "frame_step must be >= 1, got ${frame_step}",
+            "Use frame_step: 1 for every frame, or e.g. 2 to cache every second frame.",
+        ))
+    }
+    .Ok((frame_start, frame_end, frame_step))
+}
+
+priv fn has_i64(xs: Vec<i64>, needle: i64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pt_types(types: Vec<str>) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    if ba_commands.jv.contains_str(types.view_of(), "point_cache") {
+        out.push(0i64)
+        out.push(1i64)
+        out.push(2i64)
+        out.push(5i64)
+        out.push(6i64)
+        out.push(7i64)
+        return out
+    }
+    for i in 0..types.len() {
+        let ty = types[i]
+        if ty == "softbody" {
+            out.push(0i64)
+        } else if ty == "cloth" {
+            out.push(2i64)
+        } else if ty == "rigidbody" {
+            out.push(6i64)
+        } else if ty == "particle" {
+            out.push(1i64)
+            out.push(7i64)
+        }
+    }
+    out
+}
+
+priv fn gpu_ready(ctx: ba_commands.state.CommandContext) -> bool needs { ba_commands.svc.gpu_geom.BakeGpuSvc } {
+    ba_commands.physics.host.physics_gpu_enabled(ctx) && ba_commands.svc.gpu_geom.BakeGpuSvc.available_gpu()
+}
+
+priv fn no_cpu_solver(family: str) -> ba_protocol.CommandError {
+    ba_commands.physics.scene.state(
+        "solver BLENDER is not available: this build has no CPU ${family} solver",
+        "Use solver: \"GPU\" or \"AUTO\".",
+    )
+}
+
+priv fn objects_with_modifier(
+    engine: ba_commands.dom.NativeEngine,
+    filter: Vec<str>,
+    kind: str,
+) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let objs = ba_commands.physics.scene.scene_objects(engine)?
+    let found = Vec.new<str>()
+    for i in 0..objs.len() {
+        let name = objs[i].0.clone()
+        if filter.len() > 0u64 && !ba_commands.jv.contains_str(filter.view_of(), name) {
+            continue
+        }
+        if engine.object_data(name) is .Some(objd) {
+            let has = _modifier_kind_present(objd, kind)
+            if has {
+                found.push(name)
+            }
+        }
+    }
+    if filter.len() == 0u64 {
+        return .Ok(found)
+    }
+    let ordered = Vec.new<str>()
+    for fi in 0..filter.len() {
+        let want = filter[fi]
+        for j in 0..found.len() {
+            if found[j] == want {
+                ordered.push(found[j].clone())
+                break
+            }
+        }
+    }
+    .Ok(ordered)
+}
+
+priv fn _modifier_kind_present(objd: ba_commands.dom.ObjectData, kind: str) -> bool {
+    for mi in 0..objd.modifiers.len() {
+        if objd.modifiers[mi].kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn particle_objects(
+    engine: ba_commands.dom.NativeEngine,
+    filter: Vec<str>,
+) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let objs = ba_commands.physics.scene.scene_objects(engine)?
+    let out = Vec.new<str>()
+    for i in 0..objs.len() {
+        let name = objs[i].0.clone()
+        if filter.len() > 0u64 && !ba_commands.jv.contains_str(filter.view_of(), name) {
+            continue
+        }
+        if engine.object_data(name) is .Some(objd) {
+            let has = objd.props.contains("particlesystem")
+                || objd.props.contains("particle_system")
+                || objd.idprops.contains("particlesystem")
+            if has {
+                out.push(name)
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn modifier_node_group(m: ba_commands.dom.ModifierData) -> Option<str> {
+    match m.props.get_cloned("node_group") {
+        .Some(v) => value_str(v),
+        .None => match m.object.clone() {
+            .Some(name) => .Some(name),
+            .None => .None,
+        },
+    }
+}
+
+priv fn tree_has_simulation(e: ba_commands.dom.NativeEngine, root: str) -> bool {
+    let seen = Vec.new<str>()
+    let pending = Vec.new<str>()
+    pending.push(root.clone())
+    while pending.len() > 0u64 {
+        let tree_name = pending[pending.len() - 1].clone()
+        pending.truncate(pending.len() - 1)
+        if ba_commands.jv.contains_str(seen.view_of(), tree_name) {
+            continue
+        }
+        seen.push(tree_name.clone())
+        for gi in 0..e.doc.node_groups.len() {
+            if e.doc.node_groups[gi].name == tree_name {
+                for ni in 0..e.doc.node_groups[gi].nodes.len() {
+                    let bl = e.doc.node_groups[gi].nodes[ni].bl_idname
+                    if bl == "GeometryNodeSimulationOutput" || bl == "GeometryNodeBake" {
+                        return true
+                    }
+                    if bl == "GeometryNodeGroup" {
+                        let child_opt = e.doc.node_groups[gi].nodes[ni].node_tree.clone()
+                        if child_opt is .Some(child) {
+                            pending.push(child)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn simulation_zone_objects(
+    e: ba_commands.dom.NativeEngine,
+    filter: Vec<str>,
+) -> Result<Vec<str>, ba_protocol.CommandError> {
+    let objs = ba_commands.physics.scene.scene_objects(e)?
+    let out = Vec.new<str>()
+    for i in 0..objs.len() {
+        let name = objs[i].0.clone()
+        if filter.len() > 0u64 && !ba_commands.jv.contains_str(filter.view_of(), name) {
+            continue
+        }
+        let hit = false
+        if e.object_data(name) is .Some(objd) {
+            for mi in 0..objd.modifiers.len() {
+                if hit {
+                    break
+                }
+                let m = objd.modifiers[mi]
+                let kind_ok = m.kind == "NODES"
+                    || m.kind == "NODES_MODIFIER"
+                    || m.kind == "GEOMETRY_NODES"
+                    || m.kind == "NodesModifierData"
+                if !kind_ok {
+                    continue
+                }
+                if m.props.contains("bakes_num") {
+                    hit = true
+                    break
+                }
+                match modifier_node_group(m) {
+                    .Some(ng) => {
+                        if tree_has_simulation(e, ng) {
+                            hit = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        if hit {
+            out.push(name)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn wants(types: Vec<str>, family: str) -> bool {
+    ba_commands.jv.contains_str(types.view_of(), family)
+        || ba_commands.jv.contains_str(types.view_of(), "point_cache")
+}
+
+priv fn bake_deformable(
+    mut ctx: ba_commands.state.CommandContext,
+    request: PhysicsRequest,
+    params: std.json.Value,
+    cloth_family: bool,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let label = "GPU soft body"
+    let family = "soft-body"
+    if cloth_family {
+        label = "GPU cloth"
+        family = "cloth"
+    }
+    if bake_solver(params)? == "BLENDER" {
+        return .Err(no_cpu_solver(family))
+    }
+    let reason = Option<str>.None
+    if request.frame_step != 1i64 {
+        reason = .Some("${label} requires frame_step: 1")
+    } else if !gpu_ready(ctx) {
+        reason = .Some("${label} needs a GPU, and this session has none")
+    }
+    if reason is .Some(msg) {
+        return .Err(ba_commands.jv.err_state_hint(
+            msg,
+            "The native engine bakes ${family} on the GPU only; change the scene or the request so the GPU solver supports it.",
+        ))
+    }
+    let objs = request.objects.view_of()
+    if cloth_family {
+        ba_commands.physics.cloth.bake(mut ctx, objs, request.frame_start.to_i32(), request.frame_end.to_i32(), params)
+    } else {
+        ba_commands.physics.softbody.bake(mut ctx, objs, request.frame_start.to_i32(), request.frame_end.to_i32(), params)
+    }
+}
+
+priv fn bake_rigid(
+    mut ctx: ba_commands.state.CommandContext,
+    request: PhysicsRequest,
+    params: std.json.Value,
+    to_keyframes: bool,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let preset = ba_commands.physics.rigid.parse_preset(params)?
+    let solver = parse_rigid_solver(params)?
+    if solver == RigidSolver.Bullet {
+        return .Err(ba_commands.physics.scene.state(
+            "solver BULLET is not available: this build has no Bullet rigid-body engine",
+            "Use solver: \"GPU\" or \"AUTO\" with to_keyframes: true.",
+        ).with_details(fix_details("solver", ["AUTO", "GPU"])))
+    }
+    if !to_keyframes {
+        return .Err(ba_commands.physics.scene.state(
+            "Rigid-body bakes write keyframes and require to_keyframes: true",
+            "Pass to_keyframes: true, or use rigid.solve.",
+        ).with_details(fix_bool_details("to_keyframes", true)))
+    }
+    let keyed = ba_commands.physics.rigid.active_bodies(ctx.engine, request.objects.view_of())
+    if keyed.len() == 0u64 {
+        let world = ba_commands.physics.rigid.world_objects(ctx.engine)
+        return .Err(ba_commands.physics.scene.state(
+            "to_keyframes found no ACTIVE rigid body to key",
+            "Add the objects to the scene's rigid-body world with an ACTIVE body (a PASSIVE body keeps its own animation), or omit objects to key every ACTIVE body.",
+        ).with_details(rigid_no_body_details(request.objects, world)))
+    }
+    if !gpu_ready(ctx) {
+        return .Err(ba_commands.physics.scene.state(
+            "This session has no usable GPU for the rigid-body solver",
+            "Enable the GPU for this session and make sure a wgpu adapter is available.",
+        ).with_details(rigid_no_gpu_details(ba_commands.physics.host.physics_gpu_enabled(ctx))))
+    }
+    ba_commands.physics.rigid.run_bake(mut ctx, request.frame_start.to_i32(), request.frame_end.to_i32(), .Some(preset))
+}
+
+priv fn append_values(mut dst: Vec<std.json.Value>, src: std.json.Value) {
+    if json_is_list(src) {
+        let items = ba_commands.jv.items(src)
+        for i in 0..items.len() {
+            dst.push(items[i].clone())
+        }
+    }
+}
+
+priv fn append_errors(mut dst: Vec<str>, src: std.json.Value) {
+    if json_is_list(src) {
+        let items = ba_commands.jv.items(src)
+        for i in 0..items.len() {
+            match value_str(items[i]) {
+                .Some(s) => dst.push(s),
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn bake_selected(
+    mut ctx: ba_commands.state.CommandContext,
+    request: PhysicsRequest,
+    types: Vec<str>,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let baked = Vec.new<std.json.Value>()
+    let skipped = Vec.new<std.json.Value>()
+    let errors = Vec.new<str>()
+    let diagnostics = Vec.new<(str, std.json.Value)>()
+    let fam_names = ["cloth", "softbody"]
+    let kind_names = ["CLOTH", "SOFT_BODY"]
+    let mod_kinds = ["CLOTH", "SOFT_BODY"]
+    let opt_keys = ["gpu_cloth", "gpu_softbody"]
+    for idx in 0..2u64 {
+        let family = fam_names[idx]
+        let kind = kind_names[idx]
+        let modifier = mod_kinds[idx]
+        let key = opt_keys[idx]
+        if !wants(types, family) {
+            continue
+        }
+        let objects = objects_with_modifier(ctx.engine, request.objects, modifier)?
+        if objects.len() == 0u64 {
+            continue
+        }
+        if ctx.is_cancelled() {
+            return .Err(ba_commands.jv.err_cancelled("The bake was cancelled"))
+        }
+        let checkpoint = ctx.engine.checkpoint()
+        let outcome_val = Option<std.json.Value>.None
+        let outcome_err = Option<str>.None
+        if request.frame_step != 1i64 {
+            outcome_err = .Some("GPU ${kind} bakes require frame_step: 1")
+        } else if !gpu_ready(ctx) {
+            outcome_err = .Some("this session has no usable GPU")
+        } else {
+            let objs = objects.view_of()
+            let solved = if family == "cloth" {
+                ba_commands.physics.cloth.bake(mut ctx, objs, request.frame_start.to_i32(), request.frame_end.to_i32(), params)
+            } else {
+                ba_commands.physics.softbody.bake(mut ctx, objs, request.frame_start.to_i32(), request.frame_end.to_i32(), params)
+            }
+            match solved {
+                .Ok(v) => outcome_val = .Some(v),
+                .Err(e) => {
+                    let cancelled = match e.code {
+                        .JobCancelled => true,
+                        _ => false,
+                    }
+                    if cancelled {
+                        return .Err(e)
+                    }
+                    outcome_err = .Some(e.message.clone())
+                }
+            }
+        }
+        if outcome_val is .Some(result_val) {
+            if ba_commands.jv.get(result_val, "baked") is .Some(v) {
+                append_values(mut baked, v)
+            }
+            if ba_commands.jv.get(result_val, "skipped") is .Some(v) {
+                append_values(mut skipped, v)
+            }
+            if ba_commands.jv.get(result_val, "errors") is .Some(v) {
+                append_errors(mut errors, v)
+            }
+            if ba_commands.jv.get(result_val, key) is .Some(v) {
+                diagnostics.push((key.clone(), v))
+            }
+        } else {
+            let reason = match outcome_err {
+                .Some(s) => s,
+                .None => "",
+            }
+            match ctx.engine.restore(checkpoint) {
+                .Ok(_) => {}
+                .Err(shim_err) => {
+                    return .Err(ba_commands.physics.scene.shim(
+                        "restoring the scene after a failed bake",
+                        shim_err,
+                    ))
+                }
+            }
+            let obj_join = join_strs(objects)
+            errors.push("${obj_join}: ${kind} cache did not bake: ${reason}")
+        }
+    }
+    if wants(types, "rigidbody") && ba_commands.physics.rigid.present(ctx.engine) {
+        let owners = ba_commands.physics.rigid.world_objects(ctx.engine)
+        let any = request.objects.len() == 0u64
+            || _any_owner_selected(owners, request.objects)
+        if any {
+            errors.push("RIGIDBODY: the rigid-body world bakes to keyframes; request kind: \"RIGIDBODY\" with to_keyframes: true")
+        }
+    }
+    if wants(types, "particle") {
+        let plist = particle_objects(ctx.engine, request.objects)?
+        for i in 0..plist.len() {
+            errors.push("${plist[i]}: PARTICLE caches have no native solver and did not bake")
+        }
+    }
+    if ba_commands.jv.contains_str(types.view_of(), "geometry_nodes") {
+        let slist = simulation_zone_objects(ctx.engine, request.objects)?
+        for i in 0..slist.len() {
+            errors.push("${slist[i]}: GEONODES simulation zones have no native solver and did not bake")
+        }
+    }
+    if wants(types, "hair") && ba_commands.physics.hair.present(ctx.engine) {
+        errors.push("HAIR: hair caches have no native solver and did not bake")
+    }
+    if baked.len() == 0u64 && skipped.len() == 0u64 && errors.len() > 0u64 {
+        let msg = "Nothing baked: ${join_semicolon(errors)}"
+        return .Err(ba_commands.jv.err_blender_hint(
+            msg,
+            "Every matching simulation failed to bake; bake cloth and soft bodies with kind CLOTH or SOFT_BODY, rigid bodies with kind RIGIDBODY and to_keyframes: true, fluids with kind FLUID.",
+        ).with_details(nothing_baked_details(errors, request.frame_start, request.frame_end)))
+    }
+    let total_frames: i64 = 0i64
+    for i in 0..baked.len() {
+        match ba_commands.jv.i64_at(baked[i], "frame_count") {
+            .Some(fc) => total_frames = total_frames + fc,
+            .None => {}
+        }
+    }
+    let result = ba_commands.jv.obj()
+    ba_commands.jv.set(mut result, "count", ba_commands.jv.u64_v(baked.len()))
+    ba_commands.jv.set(mut result, "baked", ba_commands.jv.list_v(move baked))
+    ba_commands.jv.set(mut result, "skipped", ba_commands.jv.list_v(move skipped))
+    ba_commands.jv.set(mut result, "errors", ba_commands.jv.str_list_v(errors.view_of()))
+    ba_commands.jv.set(mut result, "frame_start", ba_commands.jv.i64_v(request.frame_start))
+    ba_commands.jv.set(mut result, "frame_end", ba_commands.jv.i64_v(request.frame_end))
+    ba_commands.jv.set(mut result, "frame_step", ba_commands.jv.i64_v(request.frame_step))
+    ba_commands.jv.set(mut result, "total_frames", ba_commands.jv.i64_v(total_frames))
+    for i in 0..diagnostics.len() {
+        let dk = diagnostics[i].0.clone()
+        let dv = diagnostics[i].1.clone()
+        ba_commands.jv.set(mut result, dk, move dv)
+    }
+    .Ok(result)
+}
+
+priv fn _any_owner_selected(owners: Vec<str>, filter: Vec<str>) -> bool {
+    for i in 0..owners.len() {
+        if ba_commands.jv.contains_str(filter.view_of(), owners[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_semicolon(xs: Vec<str>) -> str {
+    let out = ""
+    for i in 0..xs.len() {
+        if i > 0u64 {
+            out = "${out}; "
+        }
+        out = "${out}${xs[i]}"
+    }
+    out
+}
+
+priv fn bake_families(
+    mut ctx: ba_commands.state.CommandContext,
+    request: PhysicsRequest,
+    types: Vec<str>,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let result = bake_selected(mut ctx, request, types, params)?
+    if ctx.is_cancelled() {
+        return .Err(ba_commands.jv.err_cancelled("The bake was cancelled"))
+    }
+    .Ok(result)
+}
+
+priv fn finish(
+    mut result: std.json.Value,
+    types: Vec<str>,
+    objects: Vec<str>,
+    started: u64,
+) -> std.json.Value needs { std.sys.Clock } {
+    if json_is_object(result) {
+        if !ba_commands.jv.has(result, "types") {
+            ba_commands.jv.set(mut result, "types", ba_commands.jv.str_list_v(types.view_of()))
+        }
+        ba_commands.jv.set(mut result, "requested_objects", ba_commands.jv.str_list_v(objects.view_of()))
+        let deformable = types.len() == 1u64 && (types[0u64] == "cloth" || types[0u64] == "softbody")
+        if deformable && !ba_commands.jv.has(result, "solver_used") {
+            ba_commands.jv.set(mut result, "solver_used", ba_commands.jv.str_v("GPU"))
+        }
+        let now = std.sys.Clock.now()
+        let ms = ba_commands.jv.ns_to_ms_round2(ba_commands.jv.elapsed_ns(started, now))
+        ba_commands.jv.set(mut result, "elapsed_ms", ba_commands.jv.f64_v(ms))
+    }
+    result.clone()
+}
+
+priv fn family_of_record(rec: ba_commands.physics.registry.BakeRecord) -> Option<i64> {
+    match rec.kind {
+        "SOFT_BODY" => .Some(0i64),
+        "CLOTH" => .Some(2i64),
+        _ => .None,
+    }
+}
+
+priv fn record_selected(rec: ba_commands.physics.registry.BakeRecord, objects: Vec<str>) -> bool {
+    objects.len() == 0u64 || ba_commands.jv.contains_str(objects.view_of(), rec.object)
+}
+
+priv fn cache_folder_path(e: ba_commands.dom.NativeEngine) -> Option<str> needs { ba_commands.svc.host.CmdEnv } {
+    match ba_commands.physics.cloth.cache.Folder.beside(e) {
+        .Ok(folder) => .Some(ba_commands.physics.cloth.cache.Folder.path(folder)),
+        .Err(_) => .None,
+    }
+}
+
+// `bake.physics`: bake simulations over a frame range.
+pub fn handle_physics(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    fields(params, [
+        "kind",
+        "objects",
+        "frame_start",
+        "frame_end",
+        "frame_step",
+        "overwrite",
+        "to_keyframes",
+        "solver",
+        "gpu_cloth",
+        "gpu_softbody",
+        "gpu_fluid",
+        "gpu_snow",
+        "rigid_preset",
+        "closing_iters",
+        "cull_interior_cavities",
+        "simplify_error_voxels",
+    ])?
+    let started = std.sys.Clock.now()
+    let types = resolve_types(params)?
+    let objects = string_list(params, "objects")?
+    let range = frame_range(ctx.engine, params)?
+    let frame_start = range.0
+    let frame_end = range.1
+    let frame_step = range.2
+    let to_keyframes = boolean(params, "to_keyframes", false)?
+    let overwrite = boolean(params, "overwrite", true)?
+    let request = PhysicsRequest {
+        objects: objects.clone(),
+        frame_start: frame_start,
+        frame_end: frame_end,
+        frame_step: frame_step,
+        overwrite: overwrite,
+    }
+    if to_keyframes && !types_is(types, "rigidbody") {
+        return .Err(ba_commands.physics.scene.invalid(
+            "to_keyframes bakes rigid bodies only",
+            "Pass kind: \"RIGIDBODY\" with to_keyframes, or drop to_keyframes to bake caches.",
+        ).with_details(fix_details("kind", ["RIGIDBODY"])))
+    }
+    let rigid_only = types_is(types, "rigidbody")
+    let cloth_only = types_is(types, "cloth")
+    let softbody_only = types_is(types, "softbody")
+    validate_rigid_preset(params)?
+    if ba_commands.jv.has(params, "gpu_fluid") && !types_is(types, "fluid") {
+        return .Err(ba_commands.physics.scene.invalid(
+            "gpu_fluid requires kind: \"FLUID\"",
+            "Request the GPU fluid bake separately.",
+        ))
+    }
+    if ba_commands.jv.has(params, "gpu_snow") && !types_is(types, "snow") {
+        return .Err(ba_commands.physics.scene.invalid(
+            "gpu_snow requires kind: \"SNOW\"",
+            "Request the GPU snow bake separately.",
+        ))
+    }
+    if ba_commands.jv.has(params, "gpu_cloth") && !cloth_only {
+        return .Err(ba_commands.physics.scene.invalid(
+            "gpu_cloth needs GPU cloth",
+            "Use kind: \"CLOTH\", solver: \"AUTO\" or \"GPU\".",
+        ))
+    }
+    if ba_commands.jv.has(params, "gpu_softbody") && !softbody_only {
+        return .Err(ba_commands.physics.scene.invalid(
+            "gpu_softbody needs GPU soft body",
+            "Use kind: \"SOFT_BODY\", solver: \"AUTO\" or \"GPU\".",
+        ))
+    }
+    let result = if rigid_only {
+        bake_rigid(mut ctx, request, params, to_keyframes)?
+    } else {
+        let solver = bake_solver(params)?
+        if solver == "BLENDER" && !cloth_only && !softbody_only {
+            return .Err(ba_commands.physics.scene.invalid(
+                "BLENDER selects native cloth or soft body",
+                "Use kind: \"CLOTH\" or \"SOFT_BODY\".",
+            ))
+        }
+        if cloth_only || softbody_only {
+            bake_deformable(mut ctx, request, params, cloth_only)?
+        } else if types_is(types, "fluid") {
+            let objs = request.objects.view_of()
+            let frame_start_i32 = request.frame_start.to_i32()
+            let frame_end_i32 = request.frame_end.to_i32()
+            let frame_step_i32 = request.frame_step.to_i32()
+            let inner = ba_commands.physics.fluid.bake(mut ctx, objs, frame_start_i32, frame_end_i32, params)?
+            let total_frames = if frame_step_i32 > 0i32 && frame_end_i32 >= frame_start_i32 {
+                ((frame_end_i32 - frame_start_i32) / frame_step_i32).to_u64() + 1u64
+            } else {
+                0u64
+            }
+            let now = std.sys.Clock.now()
+            let ms = ba_commands.jv.ns_to_ms_round2(ba_commands.jv.elapsed_ns(started, now))
+            let was_skipped = match ba_commands.jv.bool_at(inner, "skipped") {
+                .Some(flag) => flag,
+                .None => false,
+            }
+            let obj_name = if objects.len() > 0u64 {
+                objects[0u64].clone()
+            } else {
+                "fluid"
+            }
+            let baked = ba_commands.jv.arr()
+            let skipped = ba_commands.jv.arr()
+            if was_skipped {
+                let sk = ba_commands.jv.obj()
+                ba_commands.jv.set(mut sk, "object", ba_commands.jv.str_v(obj_name))
+                ba_commands.jv.set(mut sk, "kind", ba_commands.jv.str_v("FLUID"))
+                ba_commands.jv.set(mut sk, "reason", ba_commands.jv.str_v("already_baked"))
+                ba_commands.jv.push(mut skipped, sk)
+            } else {
+                let entry = ba_commands.jv.obj()
+                ba_commands.jv.set(mut entry, "object", ba_commands.jv.str_v(obj_name))
+                ba_commands.jv.set(mut entry, "objects", ba_commands.jv.str_list_v(objects.view_of()))
+                ba_commands.jv.set(mut entry, "kind", ba_commands.jv.str_v("FLUID"))
+                ba_commands.jv.set(mut entry, "frame_start", ba_commands.jv.i64_v(frame_start_i32.to_i64()))
+                ba_commands.jv.set(mut entry, "frame_end", ba_commands.jv.i64_v(frame_end_i32.to_i64()))
+                ba_commands.jv.set(mut entry, "frame_count", ba_commands.jv.u64_v(total_frames))
+                ba_commands.jv.set(mut entry, "elapsed_ms", ba_commands.jv.f64_v(ms))
+                ba_commands.jv.push(mut baked, entry)
+            }
+            let errors = ba_commands.jv.arr()
+            let fluid_types = Vec.new<str>()
+            fluid_types.push("FLUID")
+            let baked_count = if was_skipped { 0u64 } else { 1u64 }
+            let baked_frames = if was_skipped { 0u64 } else { total_frames }
+            let out = ba_commands.jv.obj()
+            ba_commands.jv.set(mut out, "count", ba_commands.jv.u64_v(baked_count))
+            ba_commands.jv.set(mut out, "baked", baked)
+            ba_commands.jv.set(mut out, "skipped", skipped)
+            ba_commands.jv.set(mut out, "errors", errors)
+            ba_commands.jv.set(mut out, "frame_start", ba_commands.jv.i64_v(frame_start_i32.to_i64()))
+            ba_commands.jv.set(mut out, "frame_end", ba_commands.jv.i64_v(frame_end_i32.to_i64()))
+            ba_commands.jv.set(mut out, "frame_step", ba_commands.jv.i64_v(frame_step_i32.to_i64()))
+            ba_commands.jv.set(mut out, "total_frames", ba_commands.jv.u64_v(baked_frames))
+            ba_commands.jv.set(mut out, "elapsed_ms", ba_commands.jv.f64_v(ms))
+            ba_commands.jv.set(mut out, "types", ba_commands.jv.str_list_v(fluid_types.view_of()))
+            ba_commands.jv.set(mut out, "requested_objects", ba_commands.jv.str_list_v(objects.view_of()))
+            ba_commands.jv.set(mut out, "gpu_fluid", inner)
+            ba_commands.jv.set(mut out, "solver", ba_commands.jv.str_v(solver.clone()))
+            ba_commands.jv.set(mut out, "solver_used", ba_commands.jv.str_v("GPU"))
+            out
+        } else if types_is(types, "snow") {
+            let objs = request.objects.view_of()
+            let gpu_snow: std.json.Value = match ba_commands.jv.get(params, "gpu_snow") {
+                .Some(v) => v.clone(),
+                .None => ba_commands.jv.obj()
+            }
+            ba_commands.physics.snow.bake(mut ctx, objs, request.frame_start.to_i32(), request.frame_end.to_i32(), request.frame_step.to_i32(), gpu_snow)?
+        } else if solver == "GPU" {
+            return .Err(ba_commands.physics.scene.invalid(
+                "solver=GPU requires a single supported simulation family: this request selects ${join_strs(types)}",
+                "Pass kind: \"FLUID\", \"CLOTH\", \"SOFT_BODY\" or \"RIGIDBODY\" with solver: \"GPU\", or omit solver for every cache.",
+            ).with_details(gpu_family_details(types)))
+        } else {
+            bake_families(mut ctx, request, types, params)?
+        }
+    }
+    .Ok(finish(mut result, types, objects, started))
+}
+
+// `bake.clear`: free baked simulation caches.
+pub fn handle_clear(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    fields(params, ["kind", "objects", "all"])?
+    let all_flag = boolean(params, "all", false)?
+    let started = std.sys.Clock.now()
+    let types = resolve_types(params)?
+    if types_contains(types, "fluid") {
+        return .Err(ba_commands.jv.err_state_hint(
+            "bake.clear cannot clear GPU fluid sequences",
+            "Rebake kind: \"FLUID\" with overwrite: true to replace a sequence.",
+        ))
+    }
+    let objects = if all_flag {
+        Vec.new<str>()
+    } else {
+        string_list(params, "objects")?
+    }
+    for i in 0..objects.len() {
+        let _h = ba_commands.physics.scene.object(ctx.engine, objects[i])?
+    }
+    let wanted = pt_types(types)
+    let recs = ba_commands.physics.registry.records(ctx.engine)
+    let undone = Vec.new<ba_commands.physics.registry.BakeRecord>()
+    let kept = Vec.new<ba_commands.physics.registry.BakeRecord>()
+    for i in 0..recs.len() {
+        let rec = recs[i]
+        let fam = family_of_record(rec)
+        let matched = false
+        if fam is .Some(pt) {
+            if has_i64(wanted, pt) && record_selected(rec, objects) {
+                matched = true
+            }
+        }
+        if matched {
+            undone.push(rec.clone())
+        } else {
+            kept.push(rec.clone())
+        }
+    }
+    let rows = Vec.new<std.json.Value>()
+    let errors = Vec.new<str>()
+    for i in 0..undone.len() {
+        let rec = undone[i]
+        let row = ba_commands.jv.obj()
+        ba_commands.jv.set(mut row, "object", ba_commands.jv.str_v(rec.object))
+        ba_commands.jv.set(mut row, "objects", single_str_list(rec.object))
+        let pt = match family_of_record(rec) {
+            .Some(t) => t,
+            .None => 0i64,
+        }
+        ba_commands.jv.set(mut row, "type", ba_commands.jv.i64_v(pt))
+        ba_commands.jv.set(mut row, "cleared", ba_commands.jv.bool_v(true))
+        rows.push(row)
+    }
+    for i in 0..undone.len() {
+        let rec = undone[i]
+        for j in 0..rec.disabled.len() {
+            let slot = rec.disabled[j]
+            if slot.object != rec.object {
+                continue
+            }
+            let obj_h = match ctx.engine.find(ba_commands.dom.Kind.Object, slot.object) {
+                .Ok(h) => h,
+                .Err(e) => {
+                    errors.push("${slot.object}: modifier '${slot.modifier}' was not restored: ${ba_commands.dom.ShimError.to_str(e)}")
+                    continue
+                }
+            }
+            let mod_h = match ctx.engine.find_modifier(obj_h, slot.modifier) {
+                .Ok(h) => h,
+                .Err(e) => {
+                    errors.push("${slot.object}: modifier '${slot.modifier}' was not restored: ${ba_commands.dom.ShimError.to_str(e)}")
+                    continue
+                }
+            }
+            let r1 = ctx.engine.set_bool(mod_h, "show_viewport", slot.show_viewport)
+            if r1 is .Err(e) {
+                errors.push("${slot.object}: modifier '${slot.modifier}' was not restored: ${ba_commands.dom.ShimError.to_str(e)}")
+                continue
+            }
+            let r2 = ctx.engine.set_bool(mod_h, "show_render", slot.show_render)
+            if r2 is .Err(e) {
+                errors.push("${slot.object}: modifier '${slot.modifier}' was not restored: ${ba_commands.dom.ShimError.to_str(e)}")
+            }
+        }
+    }
+    if ba_commands.jv.contains_str(types.view_of(), "geometry_nodes") {
+        let slist = simulation_zone_objects(ctx.engine, objects)?
+        for i in 0..slist.len() {
+            errors.push("${slist[i]}: Geometry Nodes simulation caches have no native support and were not freed")
+        }
+    }
+    if undone.len() > 0u64 {
+        ba_commands.physics.registry.store(mut ctx.engine, kept.view_of())?
+    }
+    let files = Vec.new<str>()
+    let folder_opt = cache_folder_path(ctx.engine)
+    let folder_path = ""
+    let names = Vec.new<str>()
+    if folder_opt is .Some(fp) {
+        folder_path = fp.clone()
+        let entries = match ba_commands.path.list_dir(fp) {
+            .Ok(es) => es,
+            .Err(_) => Vec.new<std.sys.DirEntry>(),
+        }
+        for i in 0..entries.len() {
+            names.push(entries[i].name.clone())
+        }
+    }
+    if folder_path.len() > 0u64 {
+        for i in 0..undone.len() {
+            let rec = undone[i]
+            let pt = match family_of_record(rec) {
+                .Some(t) => t,
+                .None => continue,
+            }
+            let stem = if pt == 0i64 {
+                ba_commands.physics.cloth.cache.cache_name(rec.object, ba_commands.physics.cloth.cache.Family.soft_body())
+            } else {
+                ba_commands.physics.cloth.cache.cache_name(rec.object, ba_commands.physics.cloth.cache.Family.cloth())
+            }
+            let prefix = "${stem}_"
+            for ni in 0..names.len() {
+                let name = names[ni]
+                if !ba_commands.path.plain_file_name(name) {
+                    continue
+                }
+                if !starts_with(name, prefix) || !ends_with(name, ".bphys") {
+                    continue
+                }
+                let path = ba_commands.path.join(folder_path, name)
+                if ba_commands.path.is_symlink(path) {
+                    continue
+                }
+                if !ba_commands.path.is_file(path) {
+                    continue
+                }
+                files.push(path)
+            }
+        }
+    }
+    ba_commands.jv.sort_strs(mut files)
+    ba_commands.jv.dedup_sorted_strs(mut files)
+    let cap = ctx.config.file_rollback_max_bytes
+    let keys = Vec.new<Option<str>>()
+    for i in 0..files.len() {
+        match ctx.state.before_file_write(files[i], cap) {
+            .Ok(k) => keys.push(k),
+            .Err(e) => {
+                for j in 0..keys.len() {
+                    if keys[j] is .Some(kk) {
+                        ctx.state.after_file_write(kk)
+                    }
+                }
+                return .Err(e)
+            }
+        }
+    }
+    for i in 0..files.len() {
+        ba_commands.path.remove_quiet(files[i])
+        if ba_commands.path.exists(files[i]) {
+            errors.push("Could not delete cache file '${files[i]}'")
+        }
+    }
+    for i in 0..keys.len() {
+        if keys[i] is .Some(kk) {
+            ctx.state.after_file_write(kk)
+        }
+    }
+    let remaining = kept.len()
+    let out = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "caches", ba_commands.jv.list_v(move rows))
+    ba_commands.jv.set(mut out, "cleared_count", ba_commands.jv.u64_v(undone.len()))
+    ba_commands.jv.set(mut out, "remaining_baked_point_caches", ba_commands.jv.u64_v(remaining))
+    ba_commands.jv.set(mut out, "error_count", ba_commands.jv.u64_v(errors.len()))
+    ba_commands.jv.set(mut out, "errors", ba_commands.jv.str_list_v(errors.view_of()))
+    ba_commands.jv.set(mut out, "types", ba_commands.jv.str_list_v(types.view_of()))
+    ba_commands.jv.set(mut out, "requested_objects", ba_commands.jv.str_list_v(objects.view_of()))
+    let now = std.sys.Clock.now()
+    let ms = ba_commands.jv.ns_to_ms_round2(ba_commands.jv.elapsed_ns(started, now))
+    ba_commands.jv.set(mut out, "elapsed_ms", ba_commands.jv.f64_v(ms))
+    .Ok(out)
+}

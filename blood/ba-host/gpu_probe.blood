@@ -1,0 +1,1527 @@
+// SPDX-License-Identifier: MIT
+// Stateless OS/driver GPU, cohort and Cycles/OCIO probe (opcode 43).
+// Pure-Blood port of crates/ba-host-bridge/src/gpu_probe.rs.
+
+namespace ba_host
+
+priv const gp_GP_DEVICES: u8 = 1u8
+priv const gp_GP_COHORT: u8 = 2u8
+priv const gp_GP_INFO: u8 = 3u8
+priv const gp_GP_MIXED_GPU_ABI: u8 = 4u8
+
+priv const gp_UNKNOWN_GPU: [u8; 32] = [0xffu8; 32]
+
+priv const gp_DEV_CPU: u8 = 0u8
+priv const gp_DEV_OPTIX: u8 = 1u8
+priv const gp_DEV_CUDA: u8 = 2u8
+priv const gp_DEV_HIP: u8 = 3u8
+priv const gp_DEV_ONEAPI: u8 = 4u8
+priv const gp_DEV_METAL: u8 = 5u8
+
+priv const gp_RUNTIMES: [str; 13] = [
+    "libcuda.so",
+    "libnvoptix.so",
+    "libnvidia-",
+    "libamdhip64.so",
+    "libhsa-runtime64.so",
+    "libamd_comgr.so",
+    "libze_",
+    "libsycl.so",
+    "libEGL_mesa.so",
+    "libGLX_mesa.so",
+    "libgallium",
+    "libvulkan",
+    "libLLVM",
+]
+
+priv fn gp_io_msg(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Denied => "Permission denied (os error 13)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .Invalid => "Invalid argument (os error 22)",
+        .NotEmpty => "Directory not empty (os error 39)",
+        .TimedOut => "Timed out",
+        .BrokenPipe => "Broken pipe (os error 32)",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "Resource temporarily unavailable (os error 11)",
+        .NotPermitted => "Operation not permitted (os error 1)",
+        .Other { code } => "Operation failed (os error ${code})",
+    }
+}
+
+priv fn gp_read_text_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let res = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(gp_io_msg(kind)) },
+        std.Malformed { .. } => { return .Err("stream did not contain valid UTF-8") },
+    }
+    .Ok(res)
+}
+
+priv fn gp_list_dir(path: str) -> Result<Vec<std.sys.DirEntry>, str> needs { std.sys.Fs } {
+    let res = try {
+        std.sys.Fs.list(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(gp_io_msg(kind)) },
+    }
+    .Ok(res)
+}
+
+priv fn gp_stat_path(path: str) -> Result<std.sys.Stat, str> needs { std.sys.Fs } {
+    let res = try {
+        std.sys.Fs.stat(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(gp_io_msg(kind)) },
+    }
+    .Ok(res)
+}
+
+priv fn gp_lstat_path(path: str) -> Result<std.sys.Stat, str> needs { std.sys.Fs } {
+    let res = try {
+        std.sys.Fs.lstat(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(gp_io_msg(kind)) },
+    }
+    .Ok(res)
+}
+
+priv fn gp_stat_fd(fd: std.os.Fd) -> Result<std.sys.Stat, str> needs { std.sys.Fs } {
+    let res = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(gp_io_msg(kind)) },
+    }
+    .Ok(res)
+}
+
+priv fn gp_open_read(path: str) -> Result<std.os.Fd, str> needs { std.sys.Fs } {
+    let res = try {
+        std.sys.Fs.open(path.clone(), .Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(gp_io_msg(kind)) },
+    }
+    .Ok(res)
+}
+
+priv fn gp_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn gp_file_is_file(path: str) -> bool needs { std.sys.Fs } {
+    match gp_stat_path(path) {
+        .Ok(st) => st.kind is std.sys.FileKind.File,
+        .Err(_) => false,
+    }
+}
+
+priv fn gp_canonicalize(path: str) -> Option<str> needs { HostOs } {
+    ba_host.canonicalize(path)
+}
+
+priv fn gp_is_executable(path: str) -> bool needs { HostOs } {
+    ba_host.is_executable(path)
+}
+
+priv fn gp_current_exe() -> Option<str> needs { HostOs } {
+    ba_host.current_exe()
+}
+
+priv fn gp_read_some_into(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Result<u64, str> needs { std.sys.Fs } {
+    let res = try {
+        std.sys.Fs.read_some(fd, mut buf)?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err(gp_io_msg(kind)) },
+    }
+    .Ok(res)
+}
+
+priv fn gp_sha256_file(path: str) -> Result<[u8; 32], str> needs { std.sys.Fs } {
+    let fd = match gp_open_read(path.clone()) {
+        .Ok(f) => f,
+        .Err(e) => return .Err("${path}: ${e}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        buf.clear()
+        let n = match gp_read_some_into(fd, mut buf) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("${path}: ${e}"),
+        }
+        if n == 0u64 {
+            break
+        }
+        h.update(buf.view_of())
+    }
+    .Ok(h.finish())
+}
+
+priv fn gp_fingerprint(mut h: std.crypto.Sha256, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let fd = match gp_open_read(path.clone()) {
+        .Ok(f) => f,
+        .Err(e) => return .Err("${path}: ${e}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = match gp_stat_fd(fd) {
+        .Ok(m) => m,
+        .Err(e) => return .Err("${path}: ${e}"),
+    }
+    if !(meta.kind is std.sys.FileKind.File) || meta.len == 0u64 {
+        return .Err("missing runtime resource: ${path}")
+    }
+    let len_be = std.bytes.Bytes.with_capacity(8u64)
+    len_be.push_u64_be(meta.len)
+    h.update(len_be.view_of())
+    let buf = std.bytes.Bytes.with_capacity(262144u64)
+    loop {
+        buf.clear()
+        let n = match gp_read_some_into(fd, mut buf) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("${path}: ${e}"),
+        }
+        if n == 0u64 {
+            break
+        }
+        h.update(buf.view_of())
+    }
+    .Ok(())
+}
+
+priv fn gp_is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn gp_known_release() -> bool {
+    let commit = ba_spec.FARM_COMMIT.clone()
+    if commit.len() != 40u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 40u64 {
+        if !gp_is_hex_digit(commit.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    !std.text.ends_with(ba_spec.BUILD_COMMIT.clone(), "-dirty")
+}
+
+priv fn gp_base_abi_hasher(ocio: str) -> Result<std.crypto.Sha256, str> needs { std.sys.Fs } {
+    let h = std.crypto.Sha256.new()
+    h.update(b"baku/render/2:bundle/2:")
+    let farm = std.bytes.of_str(ba_spec.FARM_COMMIT)
+    h.update(farm.view_of())
+    let ver = std.bytes.of_str(ba_spec.BUILD_VERSION)
+    h.update(ver.view_of())
+    h.update([0u8])
+    gp_fingerprint(mut h, ocio.clone())?
+    .Ok(h)
+}
+
+priv fn gp_decode_device(code: u8) -> Result<ba_farm.Device, str> {
+    match ba_farm.Device.from_u8(code) {
+        .Some(d) => .Ok(d),
+        .None => .Err("unknown GPU probe device code ${code.to_u64()}"),
+    }
+}
+
+priv fn gp_encode_device(device: ba_farm.Device) -> u8 {
+    ba_farm.Device.to_u8(device)
+}
+
+priv fn gp_cycle_exe_name() -> str {
+    if std.os.windows() {
+        "ba-cycles-worker.exe"
+    } else {
+        "ba-cycles-worker"
+    }
+}
+
+priv fn gp_cycle_blood_name() -> str {
+    if std.os.windows() {
+        "ba-blood-cycles-worker.exe"
+    } else {
+        "ba-blood-cycles-worker"
+    }
+}
+
+priv fn gp_is_blood_worker_selector(value: str) -> bool {
+    let trimmed = std.text.trim(value)
+    std.text.eq_ignore_ascii_case(trimmed.clone(), "blood")
+        || std.text.eq_ignore_ascii_case(trimmed, "blood-cycles")
+}
+
+priv fn gp_is_env_truthy(value: str) -> bool {
+    let trimmed = std.text.trim(value)
+    std.text.eq_ignore_ascii_case(trimmed.clone(), "1")
+        || std.text.eq_ignore_ascii_case(trimmed.clone(), "true")
+        || std.text.eq_ignore_ascii_case(trimmed.clone(), "yes")
+        || std.text.eq_ignore_ascii_case(trimmed, "on")
+}
+
+priv fn gp_home_cycles_dir() -> Option<str> needs { std.sys.Env } {
+    let home_opt: Option<str> = match std.sys.Env.var("HOME") {
+        .Some(h) => .Some(h),
+        .None => std.sys.Env.var("USERPROFILE"),
+    }
+    match home_opt {
+        .Some(home) => {
+            if home.len() == 0u64 {
+                return .None
+            }
+            let a = ba_core.path_join(home, ".local")
+            let b = ba_core.path_join(a, "share")
+            let c = ba_core.path_join(b, "baku")
+            let d = ba_core.path_join(c, "current")
+            let e = ba_core.path_join(d, "lib")
+            let f = ba_core.path_join(e, "cycles")
+            .Some(f)
+        }
+        .None => .None,
+    }
+}
+
+priv fn gp_find_worker_on_path(path_var: Option<str>, name: str) -> Option<str> needs { HostOs } {
+    match path_var {
+        .Some(raw) => {
+            let dirs = ba_core.path_split_paths(raw)
+            let i: u64 = 0u64
+            while i < dirs.len() {
+                let dir = dirs[i].clone()
+                let candidate = if dir.len() == 0u64 {
+                    name.clone()
+                } else {
+                    ba_core.path_join(dir, name.clone())
+                }
+                if gp_is_executable(candidate.clone()) {
+                    return .Some(candidate)
+                }
+                i = i + 1u64
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+priv fn gp_find_worker_on_path_env(name: str) -> Option<str> needs { HostOs, std.sys.Env } {
+    match std.sys.Env.var("PATH") {
+        .Some(raw) => gp_find_worker_on_path(.Some(raw), name),
+        .None => .None,
+    }
+}
+
+priv fn gp_validate_worker_path(worker: str) -> Option<str> needs { HostOs } {
+    match gp_canonicalize(worker) {
+        .Some(resolved) => {
+            if gp_is_executable(resolved.clone()) {
+                .Some(resolved)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn gp_ocio_config_in_dir(dir: str) -> Option<(str, str)> needs { HostOs, std.sys.Fs } {
+    let cm = ba_core.path_join(dir.clone(), "colormanagement")
+    let ocio = ba_core.path_join(cm, "config.ocio")
+    if !gp_file_is_file(ocio.clone()) {
+        return .None
+    }
+    let dir_canon = match gp_canonicalize(dir.clone()) {
+        .Some(c) => c,
+        .None => dir,
+    }
+    let ocio_canon = match gp_canonicalize(ocio.clone()) {
+        .Some(c) => c,
+        .None => ocio,
+    }
+    .Some((move dir_canon, move ocio_canon))
+}
+
+priv fn gp_is_cycles_runtime_dir(dir: str) -> bool needs { HostOs, std.sys.Fs } {
+    let worker = ba_core.path_join(dir.clone(), gp_cycle_exe_name())
+    let cm = ba_core.path_join(dir, "colormanagement")
+    let ocio = ba_core.path_join(cm, "config.ocio")
+    gp_file_is_file(ocio) && gp_is_executable(worker)
+}
+
+priv fn gp_bundled_cycles_dirs() -> Vec<str> needs { HostOs } {
+    let dirs = Vec.new<str>()
+    match gp_current_exe() {
+        .Some(exe_raw) => {
+            let exe = match gp_canonicalize(exe_raw.clone()) {
+                .Some(c) => c,
+                .None => exe_raw,
+            }
+            match ba_core.path_parent(exe) {
+                .Some(exe_dir) => {
+                    match ba_core.path_parent(exe_dir.clone()) {
+                        .Some(prefix) => {
+                            let lib = ba_core.path_join(prefix, "lib")
+                            let lib_cycles = ba_core.path_join(lib, "cycles")
+                            dirs.push(lib_cycles)
+                        }
+                        .None => {}
+                    }
+                    dirs.push(exe_dir)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    dirs
+}
+
+priv fn gp_discovery_candidates() -> Vec<str> needs { HostOs, std.sys.Env } {
+    let name = gp_cycle_exe_name()
+    let roots = Vec.new<str>()
+    match gp_current_exe() {
+        .Some(exe_raw) => {
+            let exe = match gp_canonicalize(exe_raw.clone()) {
+                .Some(c) => c,
+                .None => exe_raw,
+            }
+            let mut_cur: Option<str> = ba_core.path_parent(exe)
+            let mut_k: u64 = 0u64
+            let mut_stop = false
+            while mut_k < 6u64 && !mut_stop {
+                match mut_cur {
+                    .Some(dir) => {
+                        let d = dir.clone()
+                        roots.push(d.clone())
+                        mut_cur = ba_core.path_parent(d)
+                    }
+                    .None => {
+                        mut_stop = true
+                    }
+                }
+                mut_k = mut_k + 1u64
+            }
+        }
+        .None => {}
+    }
+    match gp_home_cycles_dir() {
+        .Some(home_cycles) => roots.push(home_cycles),
+        .None => {}
+    }
+    match gp_canonicalize(".") {
+        .Some(cwd) => roots.push(cwd),
+        .None => {}
+    }
+    let suffixes = Vec.with_capacity<str>(6u64)
+    suffixes.push(name.clone())
+    let lc = ba_core.path_join("lib", "cycles")
+    suffixes.push(ba_core.path_join(lc, name.clone()))
+    let cyc = ba_core.path_join("cycles", name.clone())
+    suffixes.push(cyc)
+    let b1 = ba_core.path_join("build", "ba-cycles-worker")
+    let b2 = ba_core.path_join(b1, "package")
+    suffixes.push(ba_core.path_join(b2, name.clone()))
+    let tr = ba_core.path_join("target", "release")
+    suffixes.push(ba_core.path_join(tr, name.clone()))
+    let td = ba_core.path_join("target", "debug")
+    suffixes.push(ba_core.path_join(td, name.clone()))
+    let candidates = Vec.new<str>()
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let root = roots[ri].clone()
+        let si: u64 = 0u64
+        while si < suffixes.len() {
+            let suffix = suffixes[si].clone()
+            let candidate = ba_core.path_join(root.clone(), suffix)
+            if !candidates.contains(candidate.clone()) {
+                candidates.push(candidate)
+            }
+            si = si + 1u64
+        }
+        ri = ri + 1u64
+    }
+    candidates
+}
+
+priv fn gp_with_exe_bundled_dirs(bundled: Vec<str>) -> Vec<str> needs { HostOs, std.sys.Env } {
+    let dirs = bundled.clone()
+    match gp_current_exe() {
+        .Some(exe_raw) => {
+            let exe = match gp_canonicalize(exe_raw.clone()) {
+                .Some(c) => c,
+                .None => exe_raw,
+            }
+            match ba_core.path_parent(exe) {
+                .Some(bin_dir) => {
+                    match ba_core.path_parent(bin_dir.clone()) {
+                        .Some(prefix) => {
+                            let lib = ba_core.path_join(prefix, "lib")
+                            let lib_cycles = ba_core.path_join(lib, "cycles")
+                            if !dirs.contains(lib_cycles.clone()) {
+                                dirs.push(lib_cycles)
+                            }
+                        }
+                        .None => {}
+                    }
+                    if !dirs.contains(bin_dir.clone()) {
+                        dirs.push(bin_dir)
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let hc = gp_home_cycles_dir()
+    match hc {
+        .Some(home_cycles) => {
+            if !dirs.contains(home_cycles.clone()) {
+                dirs.push(home_cycles)
+            }
+        }
+        .None => {}
+    }
+    dirs
+}
+
+priv fn gp_discover_installed_worker(bundled: Vec<str>) -> Result<str, str> needs { HostOs, std.sys.Env, std.sys.Fs } {
+    let dirs = gp_with_exe_bundled_dirs(bundled)
+    let candidates = gp_discovery_candidates()
+    let name = gp_cycle_exe_name()
+    let bi: u64 = 0u64
+    while bi < dirs.len() {
+        let dir = dirs[bi].clone()
+        let candidate = ba_core.path_join(dir, name.clone())
+        if gp_is_executable(candidate.clone()) {
+            return .Ok(candidate)
+        }
+        bi = bi + 1u64
+    }
+    match gp_find_worker_on_path_env(name.clone()) {
+        .Some(found) => return .Ok(found),
+        .None => {}
+    }
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        let candidate = candidates[ci].clone()
+        if gp_is_executable(candidate.clone()) {
+            return .Ok(candidate)
+        }
+        ci = ci + 1u64
+    }
+    .Err("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path")
+}
+
+priv fn gp_resolve_ocio_fallback(bundled: Vec<str>) -> Option<(str, str)> needs { HostOs, std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("OCIO") {
+        .Some(value) => {
+            if value.len() != 0u64 {
+                match gp_canonicalize(value.clone()) {
+                    .Some(ocio_canon) => {
+                        if gp_file_is_file(ocio_canon.clone()) {
+                            match ba_core.path_parent(ocio_canon.clone()) {
+                                .Some(parent) => {
+                                    let runtime_dir: Option<str> = match ba_core.path_file_name(parent.clone()) {
+                                        .Some(name) => {
+                                            if name == "colormanagement" {
+                                                match ba_core.path_parent(parent.clone()) {
+                                                    .Some(up) => .Some(up),
+                                                    .None => .Some(parent.clone()),
+                                                }
+                                            } else {
+                                                .Some(parent.clone())
+                                            }
+                                        }
+                                        .None => .Some(parent.clone()),
+                                    }
+                                    match runtime_dir {
+                                        .Some(rd) => return .Some((move rd, move ocio_canon)),
+                                        .None => return .Some((move parent, move ocio_canon)),
+                                    }
+                                }
+                                .None => return .None,
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let bi: u64 = 0u64
+    while bi < bundled.len() {
+        let dir = bundled[bi].clone()
+        match gp_ocio_config_in_dir(dir) {
+            .Some(found) => return .Some(found),
+            .None => {}
+        }
+        bi = bi + 1u64
+    }
+    match gp_discover_installed_worker(bundled) {
+        .Ok(installed_worker) => {
+            match gp_canonicalize(installed_worker) {
+                .Some(resolved) => {
+                    match ba_core.path_parent(resolved) {
+                        .Some(parent) => {
+                            match gp_ocio_config_in_dir(parent) {
+                                .Some(found) => return .Some(found),
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    match gp_home_cycles_dir() {
+        .Some(home_dir) => return gp_ocio_config_in_dir(home_dir),
+        .None => {}
+    }
+    .None
+}
+
+priv fn gp_sibling_blood_worker(worker: str) -> Option<str> needs { HostOs } {
+    let blood_name = gp_cycle_blood_name()
+    match ba_core.path_parent(worker.clone()) {
+        .Some(parent) => {
+            let candidate = ba_core.path_join(parent, blood_name.clone())
+            match gp_validate_worker_path(candidate) {
+                .Some(found) => return .Some(found),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let canon = match gp_canonicalize(worker) {
+        .Some(c) => c,
+        .None => worker,
+    }
+    match ba_core.path_parent(canon) {
+        .Some(parent) => {
+            let candidate = ba_core.path_join(parent, blood_name)
+            match gp_validate_worker_path(candidate) {
+                .Some(found) => return .Some(found),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+priv fn gp_resolve_blood_runtime(bundled: Vec<str>, requested_by: str) -> Result<(str, str), str> needs { HostOs, std.sys.Env, std.sys.Fs } {
+    let blood_name = gp_cycle_blood_name()
+    let found_worker: Option<str> = .None
+    let bi: u64 = 0u64
+    while bi < bundled.len() {
+        let dir = bundled[bi].clone()
+        let candidate = ba_core.path_join(dir, blood_name.clone())
+        match gp_validate_worker_path(candidate) {
+            .Some(found) => {
+                found_worker = .Some(found)
+                break
+            }
+            .None => {}
+        }
+        bi = bi + 1u64
+    }
+    if found_worker is .None {
+        match gp_discover_installed_worker(bundled.clone()) {
+            .Ok(stock) => {
+                match gp_sibling_blood_worker(stock) {
+                    .Some(found) => found_worker = .Some(found),
+                    .None => {}
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    if found_worker is .None {
+        match gp_find_worker_on_path_env(blood_name.clone()) {
+            .Some(on_path) => {
+                match gp_validate_worker_path(on_path) {
+                    .Some(found) => found_worker = .Some(found),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if found_worker is .None {
+        match gp_home_cycles_dir() {
+            .Some(home_dir) => {
+                let candidate = ba_core.path_join(home_dir, blood_name.clone())
+                match gp_validate_worker_path(candidate) {
+                    .Some(found) => found_worker = .Some(found),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    match found_worker {
+        .Some(worker) => {
+            match ba_core.path_parent(worker.clone()) {
+                .Some(parent) => {
+                    match gp_ocio_config_in_dir(parent) {
+                        .Some(found) => return .Ok((worker.clone(), found.1.clone())),
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            match gp_resolve_ocio_fallback(bundled) {
+                .Some(found) => return .Ok((worker.clone(), found.1.clone())),
+                .None => return .Err("${requested_by} resolved Blood Cycles worker '${worker}', which has no colocated colormanagement/config.ocio and no fallback OCIO config was found (set OCIO or install lib/cycles/colormanagement/config.ocio)"),
+            }
+        }
+        .None => {
+            .Err("${requested_by} requested the Blood Cycles worker, but ${blood_name} was not found or is not executable in the discovered lib/cycles directory (install a Baku release with ${blood_name} or set BA_CYCLES_WORKER=/path/to/${blood_name})")
+        }
+    }
+}
+
+priv fn gp_is_sep(b: u8) -> bool {
+    b == 47u8 || (std.os.windows() && b == 92u8)
+}
+
+priv fn gp_single_component(path: str) -> bool {
+    if path.len() == 0u64 || ba_core.path_is_abs(path.clone()) {
+        return false
+    }
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < path.len() {
+        while i < path.len() && gp_is_sep(path.byte(i)) {
+            i = i + 1u64
+        }
+        if i >= path.len() {
+            break
+        }
+        n = n + 1u64
+        while i < path.len() && !gp_is_sep(path.byte(i)) {
+            i = i + 1u64
+        }
+    }
+    n == 1u64
+}
+
+priv fn gp_cycles_runtime() -> Result<(str, str), str> needs { HostOs, std.sys.Env, std.sys.Fs } {
+    let bundled = gp_bundled_cycles_dirs()
+    let keys: [str; 3] = ["BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"]
+    for key in keys {
+        match std.sys.Env.var(key.clone()) {
+            .Some(value) => {
+                if value.len() != 0u64 {
+                    if gp_is_blood_worker_selector(value.clone()) {
+                        let requested_by = "${key}='${value}'"
+                        return gp_resolve_blood_runtime(bundled.clone(), requested_by)
+                    }
+                    let raw = value.clone()
+                    let candidate = if gp_single_component(raw.clone()) && !gp_path_exists(raw.clone()) {
+                        match gp_find_worker_on_path_env(raw.clone()) {
+                            .Some(found) => found,
+                            .None => raw.clone(),
+                        }
+                    } else {
+                        raw.clone()
+                    }
+                    let worker = match gp_validate_worker_path(candidate) {
+                        .Some(w) => w,
+                        .None => return .Err("${key} points to '${raw}', which does not exist or is not an executable file"),
+                    }
+                    match ba_core.path_parent(worker.clone()) {
+                        .Some(parent) => {
+                            match gp_ocio_config_in_dir(parent) {
+                                .Some(found) => return .Ok((worker.clone(), found.1.clone())),
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                    match gp_resolve_ocio_fallback(bundled.clone()) {
+                        .Some(found) => return .Ok((worker.clone(), found.1.clone())),
+                        .None => return .Err("${key} points to '${raw}', which has no colocated colormanagement/config.ocio and no fallback OCIO config was found (set OCIO or install lib/cycles/colormanagement/config.ocio)"),
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let blood_env_var = "BA_BLOOD_CYCLES"
+    match std.sys.Env.var(blood_env_var) {
+        .Some(raw) => {
+            if gp_is_env_truthy(raw) {
+                return gp_resolve_blood_runtime(bundled.clone(), blood_env_var)
+            }
+        }
+        .None => {}
+    }
+    match gp_discover_installed_worker(bundled.clone()) {
+        .Ok(discovered) => {
+            let worker = match gp_validate_worker_path(discovered.clone()) {
+                .Some(w) => w,
+                .None => return .Err("discovered Cycles worker at '${discovered}', which does not exist or is not an executable file"),
+            }
+            match ba_core.path_parent(worker.clone()) {
+                .Some(parent) => {
+                    match gp_ocio_config_in_dir(parent) {
+                        .Some(found) => return .Ok((worker.clone(), found.1.clone())),
+                        .None => return .Err("discovered Cycles worker at '${discovered}', but its directory is missing colormanagement/config.ocio"),
+                    }
+                }
+                .None => return .Err("discovered Cycles worker at '${discovered}' has no parent directory"),
+            }
+        }
+        .Err(_) => {}
+    }
+    match gp_home_cycles_dir() {
+        .Some(home_dir) => {
+            if gp_is_cycles_runtime_dir(home_dir.clone()) {
+                let runtime_dir = match gp_canonicalize(home_dir.clone()) {
+                    .Some(c) => c,
+                    .None => home_dir.clone(),
+                }
+                let exe_join = ba_core.path_join(runtime_dir.clone(), gp_cycle_exe_name())
+                let worker = match gp_canonicalize(exe_join.clone()) {
+                    .Some(c) => c,
+                    .None => exe_join,
+                }
+                let cm = ba_core.path_join(runtime_dir, "colormanagement")
+                let ocio = ba_core.path_join(cm, "config.ocio")
+                return .Ok((move worker, move ocio))
+            }
+        }
+        .None => {}
+    }
+    let exe_name = gp_cycle_exe_name()
+    .Err("Cycles runtime directory not found (expected ${exe_name} and colormanagement/config.ocio); set BA_CYCLES_WORKER")
+}
+
+priv fn gp_assigned_gpu() -> bool needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var(ba_core.engine_abi.ENV_GPU_DEVICE_PROBE) {
+        .Some(value) => {
+            if std.text.trim(value) == "none" {
+                return false
+            }
+        }
+        .None => {}
+    }
+    let cards = ba_core.engine_abi.nvidia_cards("/dev")
+    cards.len() > 0u64
+}
+
+priv fn gp_platform_devices() -> Vec<u8> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<u8>()
+    if std.os.linux() {
+        if gp_assigned_gpu() {
+            out.push(gp_DEV_OPTIX)
+            out.push(gp_DEV_CUDA)
+        }
+        return out
+    }
+    if std.os.macos() {
+        match ba_core.engine_abi.usable_gpu_device() {
+            .Some(_) => out.push(gp_DEV_METAL),
+            .None => {}
+        }
+        return out
+    }
+    if std.os.windows() {
+        if ba_core.engine_abi.nvidia_driver_present() {
+            out.push(gp_DEV_OPTIX)
+            out.push(gp_DEV_CUDA)
+            out.push(gp_DEV_HIP)
+            out.push(gp_DEV_ONEAPI)
+        } else {
+            out.push(gp_DEV_HIP)
+            out.push(gp_DEV_ONEAPI)
+        }
+        return out
+    }
+    out
+}
+
+priv fn gp_gpu_devices() -> Result<Vec<u8>, str> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let devices = gp_platform_devices()
+    if devices.len() > 255u64 {
+        return .Err("too many GPU devices")
+    }
+    let out = Vec.with_capacity<u8>(1u64 + devices.len())
+    out.push_byte(devices.len().to_u8())
+    out.push_bytes(devices)
+    .Ok(out)
+}
+
+priv fn gp_nvidia_models() -> Result<Vec<str>, str> needs { ba_core.CoreOs, std.sys.Fs } {
+    let cards = ba_core.engine_abi.nvidia_cards("/dev")
+    if cards.len() == 0u64 {
+        return .Err("no accessible NVIDIA GPU")
+    }
+    let gpus = "/proc/driver/nvidia/gpus"
+    let entries = match gp_list_dir(gpus) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("read ${gpus}: ${e}"),
+    }
+    let models = Vec.new<(u32, str)>()
+    for entry in entries {
+        let path = ba_core.path_join(gpus, entry.name.clone())
+        let kindst = match gp_lstat_path(path.clone()) {
+            .Ok(s) => s,
+            .Err(e) => return .Err("${path}: ${e}"),
+        }
+        if !(kindst.kind is std.sys.FileKind.Dir) {
+            continue
+        }
+        let info_path = ba_core.path_join(path.clone(), "information")
+        let info = match gp_read_text_file(info_path) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        let lines = std.text.lines(info)
+        let minor_field: Option<str> = .None
+        let minor_lines: u64 = 0u64
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let line = lines[i].clone()
+            if std.text.starts_with(line.clone(), "Device Minor:") {
+                if minor_field is .None {
+                    let rest = line[13u64..line.len()].clone()
+                    minor_field = .Some(std.text.trim(rest))
+                }
+                minor_lines = minor_lines + 1u64
+            }
+            i = i + 1u64
+        }
+        let .Some(field) = minor_field else {
+            continue
+        }
+        let parsed: Option<u64> = try {
+            let v = std.text.parse_u64(field.clone())?
+            Option.Some(v)
+        } catch {
+            _ => Option.None,
+        }
+        let .Some(raw_minor) = parsed else {
+            continue
+        }
+        if raw_minor > std.u32.MAX.to_u64() {
+            continue
+        }
+        let minor = raw_minor.to_u32()
+        if !cards.contains(minor) {
+            continue
+        }
+        if field != std.text.show(minor) || minor_lines > 1u64 {
+            return .Err("invalid NVIDIA minor")
+        }
+        let model_line: Option<str> = .None
+        let j: u64 = 0u64
+        while j < lines.len() {
+            let line = lines[j].clone()
+            if model_line is .None && std.text.starts_with(line.clone(), "Model:") {
+                model_line = .Some(line)
+            }
+            j = j + 1u64
+        }
+        let .Some(model) = model_line else {
+            return .Err("unknown NVIDIA device")
+        }
+        let dup = false
+        let k: u64 = 0u64
+        while k < models.len() {
+            if models[k].0 == minor {
+                dup = true
+            }
+            k = k + 1u64
+        }
+        if dup {
+            return .Err("duplicate NVIDIA minor")
+        }
+        models.push((minor, model))
+    }
+    if models.len() != cards.len() {
+        return .Err("missing NVIDIA card information")
+    }
+    let names = Vec.new<str>()
+    for pair in models {
+        names.push(pair.1.clone())
+    }
+    names.sort()
+    .Ok(names)
+}
+
+priv fn gp_apple_sysctl_raw(key: str) -> Option<Vec<u8>> needs { HostOs } {
+    if !std.os.macos() {
+        return .None
+    }
+    let argv = Vec.with_capacity<str>(3u64)
+    argv.push("/usr/sbin/sysctl")
+    argv.push("-n")
+    argv.push(key.clone())
+    let empty_env = Vec.new<str>()
+    let rc = ba_host.run_process(argv, "", empty_env)
+    if rc != 0i32 {
+        return .None
+    }
+    let out = ba_host.out_bytes()
+    let n = out.len()
+    if n > 0u64 && out[n - 1u64] == 10u8 {
+        out.truncate(n - 1u64)
+    }
+    if out.len() + 1u64 > 256u64 {
+        return .None
+    }
+    out.push_byte(0u8)
+    .Some(out)
+}
+
+priv fn gp_apple_sysctl(key: str) -> Option<str> needs { HostOs } {
+    match gp_apple_sysctl_raw(key) {
+        .Some(raw) => {
+            let n = raw.len()
+            if n > 0u64 && raw[n - 1u64] == 0u8 {
+                raw.truncate(n - 1u64)
+            }
+            let s = std.Vec.into_str_lossy(raw)
+            .Some(std.text.trim(s))
+        }
+        .None => .None,
+    }
+}
+
+priv fn gp_apple_profile(mut hash: std.crypto.Sha256) -> Result<(), str> needs { HostOs } {
+    let keys: [str; 2] = ["machdep.cpu.brand_string", "kern.osversion"]
+    for key in keys {
+        match gp_apple_sysctl_raw(key) {
+            .Some(raw) => hash.update(raw.view_of()),
+            .None => return .Err("unknown Apple GPU profile"),
+        }
+    }
+    .Ok(())
+}
+
+priv fn gp_windows_adapters() -> Vec<(str, str, str)> {
+    Vec.new<(str, str, str)>()
+}
+
+priv fn gp_windows_profile(
+    mut hash: std.crypto.Sha256,
+    device: ba_farm.Device,
+    adapters: Vec<(str, str, str)>,
+) -> [u8; 32] {
+    let vendor = match device {
+        .Cuda => "PCI\\VEN_10DE&DEV_",
+        .Optix => "PCI\\VEN_10DE&DEV_",
+        .Hip => "PCI\\VEN_1002&DEV_",
+        .Oneapi => "PCI\\VEN_8086&DEV_",
+        _ => return gp_UNKNOWN_GPU,
+    }
+    let found: Option<(str, str, str)> = .None
+    let count: u64 = 0u64
+    for a in adapters {
+        if std.text.starts_with(a.0.clone(), vendor) {
+            if count == 0u64 {
+                found = .Some(a.clone())
+            }
+            count = count + 1u64
+        }
+    }
+    let .Some(adapter) = found else {
+        return gp_UNKNOWN_GPU
+    }
+    if count > 1u64 || adapter.0.len() < vendor.len() + 4u64 || std.text.trim(adapter.1.clone()).len() == 0u64 {
+        return gp_UNKNOWN_GPU
+    }
+    let idb = std.bytes.of_str(adapter.0.clone())
+    hash.update(idb.view_of())
+    hash.update([0u8])
+    let drb = std.bytes.of_str(adapter.1.clone())
+    hash.update(drb.view_of())
+    hash.finish()
+}
+
+priv fn gp_cohort(device: ba_farm.Device, mixed: bool) -> Result<([u8; 32], [u8; 32], ba_farm.Device), str>
+    needs { HostOs, std.sys.Env, std.sys.Fs, ba_core.CoreOs } {
+    let runtime = gp_cycles_runtime()?
+    let worker = runtime.0.clone()
+    let ocio = runtime.1.clone()
+    let common: [u8; 32] = [0u8; 32]
+    let h = if mixed {
+        let hc = gp_base_abi_hasher(ocio.clone())?
+        if !gp_known_release() {
+            return .Err("unknown release identity")
+        }
+        let marker = if device == ba_farm.Device.Cpu {
+            "mixed-cpu/1"
+        } else {
+            "mixed-gpu/1"
+        }
+        let mb = std.bytes.of_str(marker)
+        hc.update(mb.view_of())
+        common = hc.finish()
+        let hn = gp_base_abi_hasher(ocio.clone())?
+        hn.update(mb.view_of())
+        hn
+    } else {
+        gp_base_abi_hasher(ocio.clone())?
+    }
+    let os_name = ba_host.os_name()
+    let arch = ba_host.arch()
+    let os_b = std.bytes.of_str(os_name)
+    h.update(os_b.view_of())
+    let arch_b = std.bytes.of_str(arch)
+    h.update(arch_b.view_of())
+    let exe = match ba_host.current_exe() {
+        .Some(p) => p,
+        .None => return .Err("current executable: failed to determine current executable path"),
+    }
+    gp_fingerprint(mut h, exe)?
+    gp_fingerprint(mut h, worker.clone())?
+    let native = h.finish()
+    let abi = if mixed {
+        common
+    } else {
+        native
+    }
+    let profile = std.crypto.Sha256.new()
+    profile.update(native)
+    let backend = ba_farm.Device.to_str(device)
+    let bb = std.bytes.of_str(backend)
+    profile.update(bb.view_of())
+    if std.os.macos() {
+        gp_apple_profile(mut profile)?
+    }
+    if std.os.linux() {
+        if device == ba_farm.Device.Cpu {
+            let info = match gp_read_text_file("/proc/cpuinfo") {
+                .Ok(s) => s,
+                .Err(e) => return .Err("read /proc/cpuinfo: ${e}"),
+            }
+            let lines = std.text.lines(info)
+            let i: u64 = 0u64
+            while i < lines.len() {
+                let line = lines[i].clone()
+                if line.len() == 0u64 {
+                    break
+                }
+                if std.text.starts_with(line.clone(), "model name")
+                    || std.text.starts_with(line.clone(), "flags")
+                    || std.text.starts_with(line.clone(), "Features") {
+                    let lb = std.bytes.of_str(line)
+                    profile.update(lb.view_of())
+                }
+                i = i + 1u64
+            }
+        } else if device == ba_farm.Device.Optix || device == ba_farm.Device.Cuda {
+            let proc_gpus = "/proc/driver/nvidia/gpus"
+            let proc_version = "/proc/driver/nvidia/version"
+            if !gp_path_exists(proc_gpus) || !gp_path_exists(proc_version) {
+                let cards = ba_core.engine_abi.nvidia_cards("/dev")
+                if cards.len() == 0u64 {
+                    return .Err("no accessible NVIDIA GPU")
+                }
+                return .Ok((abi, gp_UNKNOWN_GPU, device))
+            }
+            let version = match gp_read_text_file(proc_version) {
+                .Ok(s) => s,
+                .Err(e) => return .Err("read ${proc_version}: ${e}"),
+            }
+            let vb = std.bytes.of_str(version)
+            profile.update(vb.view_of())
+            let models = gp_nvidia_models()?
+            for model in models {
+                let mbd = std.bytes.of_str(model)
+                profile.update(mbd.view_of())
+            }
+        }
+    }
+    if std.os.windows() && device != ba_farm.Device.Cpu {
+        let adapters = gp_windows_adapters()
+        let p = gp_windows_profile(mut profile, device, adapters)
+        return .Ok((abi, p, device))
+    }
+    let prof = profile.finish()
+    .Ok((abi, prof, device))
+}
+
+priv fn gp_mixed_gpu_abi_op() -> Result<Vec<u8>, str> needs { HostOs, std.sys.Env, std.sys.Fs } {
+    if !gp_known_release() {
+        return .Err("unknown release identity")
+    }
+    let runtime = gp_cycles_runtime()?
+    let _worker = runtime.0.clone()
+    let h = gp_base_abi_hasher(runtime.1.clone())?
+    h.update(b"mixed-gpu/1")
+    let abi = h.finish()
+    let out = Vec.with_capacity<u8>(32u64)
+    out.push_bytes(abi)
+    .Ok(out)
+}
+
+priv fn gp_gpu_cohort_op(device_code: u8, mixed: u8) -> Result<Vec<u8>, str>
+    needs { HostOs, std.sys.Env, std.sys.Fs, ba_core.CoreOs } {
+    let device = gp_decode_device(device_code)?
+    let mixed_bool = match mixed {
+        0u8 => false,
+        1u8 => true,
+        other => return .Err("invalid GPU cohort mixed flag ${other.to_u64()}"),
+    }
+    let cohort = gp_cohort(device, mixed_bool)?
+    let abi = cohort.0.clone()
+    let profile = cohort.1.clone()
+    let dev = cohort.2
+    let known = gp_known_release()
+    let out = Vec.with_capacity<u8>(66u64)
+    out.push_bytes(abi)
+    out.push_bytes(profile)
+    out.push_byte(gp_encode_device(dev))
+    out.push_byte(if known { 1u8 } else { 0u8 })
+    .Ok(out)
+}
+
+priv fn gp_push_lp(mut out: Vec<u8>, s: str) -> Result<(), str> {
+    if s.len() > std.u32.MAX.to_u64() {
+        return .Err("probe string too long")
+    }
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+    .Ok(())
+}
+
+priv fn gp_nvidia_kernel_module() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    if !ba_core.engine_abi.nvidia_driver_present() {
+        return .Ok("")
+    }
+    if std.os.linux() {
+        let path = "/proc/driver/nvidia/version"
+        let text = match gp_read_text_file(path) {
+            .Ok(s) => s,
+            .Err(e) => return .Err("read ${path}: ${e}"),
+        }
+        let lines = std.text.lines(text)
+        if lines.len() == 0u64 {
+            return .Err("empty NVIDIA kernel module version")
+        }
+        let line = std.text.trim(lines[0].clone())
+        if line.len() == 0u64 {
+            return .Err("empty NVIDIA kernel module version")
+        }
+        return .Ok(line)
+    }
+    if std.os.windows() {
+        let root = match std.sys.Env.var("SystemRoot") {
+            .Some(v) => v,
+            .None => "C:\\Windows",
+        }
+        let sys32 = ba_core.path_join(root, "System32")
+        let path = ba_core.path_join(sys32, "nvapi64.dll")
+        let digest = gp_sha256_file(path)?
+        return .Ok(std.enc.hex_32(digest))
+    }
+    .Ok("")
+}
+
+priv fn gp_os_build() -> Result<str, str> needs { std.sys.Fs } {
+    if std.os.macos() {
+        let path = "/System/Library/CoreServices/SystemVersion.plist"
+        match gp_read_text_file(path) {
+            .Ok(s) => .Ok(s),
+            .Err(e) => .Err("read ${path}: ${e}"),
+        }
+    } else {
+        .Ok("")
+    }
+}
+
+priv fn gp_runtime_entries() -> Result<Vec<(str, u64, u64)>, str> needs { std.sys.Fs } {
+    let out = Vec.new<(str, u64, u64)>()
+    if !std.os.linux() {
+        return .Ok(out)
+    }
+    let maps = match gp_read_text_file("/proc/self/maps") {
+        .Ok(s) => s,
+        .Err(e) => return .Err("read /proc/self/maps: ${e}"),
+    }
+    let paths = Vec.new<str>()
+    for line in std.text.lines(maps) {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() <= 5u64 {
+            continue
+        }
+        let path = fields[5].clone()
+        if path.len() == 0u64 || !ba_core.path_is_abs(path.clone()) {
+            continue
+        }
+        let name = match ba_core.path_file_name(path.clone()) {
+            .Some(n) => n,
+            .None => continue,
+        }
+        let matched = std.text.ends_with(name.clone(), "_dri.so")
+        if !matched {
+            for prefix in gp_RUNTIMES {
+                if std.text.starts_with(name.clone(), prefix) {
+                    matched = true
+                    break
+                }
+            }
+        }
+        if matched {
+            paths.push(path)
+        }
+    }
+    paths.sort()
+    paths.dedup()
+    for p in paths {
+        let st = match gp_stat_path(p.clone()) {
+            .Ok(s) => s,
+            .Err(e) => return .Err("${p}: ${e}"),
+        }
+        if st.modified.ns < 0i64 {
+            return .Err("${p}: second time provided was later than self")
+        }
+        let mtime = st.modified.ns.to_u64()
+        out.push((p.clone(), st.len, mtime))
+    }
+    .Ok(out)
+}
+
+priv fn gp_ocio_hash(ocio_config: str) -> Result<[u8; 32], str> needs { std.sys.Fs } {
+    let root = match ba_core.path_parent(ocio_config) {
+        .Some(p) => p,
+        .None => return .Err("missing OCIO config directory"),
+    }
+    let root_ocio = ba_core.path_join(root.clone(), "config.ocio")
+    if !gp_file_is_file(root_ocio) {
+        return .Err("missing config.ocio")
+    }
+    let hash = std.crypto.Sha256.new()
+    hash.update(b"baku/ocio/1")
+    let dirs = Vec.new<str>()
+    dirs.push(root.clone())
+    let files = Vec.new<(str, str)>()
+    while dirs.len() > 0u64 {
+        let last = dirs.len() - 1u64
+        let dir = dirs[last].clone()
+        dirs.truncate(last)
+        let entries = match gp_list_dir(dir.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("${dir}: ${e}"),
+        }
+        for entry in entries {
+            let path = ba_core.path_join(dir.clone(), entry.name.clone())
+            let st = match gp_lstat_path(path.clone()) {
+                .Ok(s) => s,
+                .Err(e) => return .Err("${path}: ${e}"),
+            }
+            if st.kind is std.sys.FileKind.Dir {
+                dirs.push(path)
+            } else if st.kind is std.sys.FileKind.File {
+                let rel = ba_core.path_relative(root.clone(), path.clone())
+                let name = std.text.replace_ascii_byte(rel, 92u8, 47u8)
+                files.push((move name, move path))
+            } else {
+                return .Err("unexpected OCIO entry")
+            }
+        }
+    }
+    files.sort_by { (a: (str, str), b: (str, str)) -> std.Ordering => std.text.cmp(a.0.clone(), b.0.clone()) }
+    for pair in files {
+        let name = pair.0.clone()
+        let path = pair.1.clone()
+        let nb = std.bytes.of_str(name.clone())
+        let len8 = std.bytes.Bytes.with_capacity(8u64)
+        len8.push_u64_le(nb.len())
+        hash.update(len8.view_of())
+        hash.update(nb.view_of())
+        let fh = gp_sha256_file(path)?
+        hash.update(fh)
+    }
+    .Ok(hash.finish())
+}
+
+priv fn gp_info_gpus() -> Vec<(u8, str)> needs { HostOs, ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<(u8, str)>()
+    if std.os.linux() {
+        if ba_core.engine_abi.nvidia_driver_present() {
+            match gp_nvidia_models() {
+                .Ok(models) => {
+                    for model in models {
+                        out.push((gp_DEV_OPTIX, model.clone()))
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        return out
+    }
+    if std.os.macos() {
+        match ba_core.engine_abi.usable_gpu_device() {
+            .Some(_) => {
+                match gp_apple_sysctl("machdep.cpu.brand_string") {
+                    .Some(brand) => {
+                        if brand.len() > 0u64 {
+                            out.push((gp_DEV_METAL, brand))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        return out
+    }
+    if std.os.windows() {
+        let adapters = gp_windows_adapters()
+        for adapter in adapters {
+            let id = adapter.0.clone()
+            let name = adapter.2.clone()
+            let code = if std.text.starts_with(id.clone(), "PCI\\VEN_10DE&DEV_") {
+                gp_DEV_OPTIX
+            } else if std.text.starts_with(id.clone(), "PCI\\VEN_1002&DEV_") {
+                gp_DEV_HIP
+            } else if std.text.starts_with(id.clone(), "PCI\\VEN_8086&DEV_") {
+                gp_DEV_ONEAPI
+            } else {
+                gp_DEV_CPU
+            }
+            out.push((code, name))
+        }
+        return out
+    }
+    out
+}
+
+priv fn gp_gpu_info() -> Result<Vec<u8>, str>
+    needs { HostOs, std.sys.Env, std.sys.Fs, ba_core.CoreOs, ba_supervisor.SupOs } {
+    let runtime = gp_cycles_runtime()?
+    let worker = runtime.0.clone()
+    let ocio_config = runtime.1.clone()
+    let worker_meta = match gp_stat_path(worker.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("${worker}: ${e}"),
+    }
+    let worker_len = worker_meta.len
+    if worker_meta.modified.ns < 0i64 {
+        return .Err("${worker}: second time provided was later than self")
+    }
+    let worker_mtime_ns = worker_meta.modified.ns.to_u64()
+    let worker_sha = gp_sha256_file(worker.clone())?
+    let ocio_digest = gp_ocio_hash(ocio_config.clone())?
+    let nvidia_driver = ""
+    let cuda_driver_version = 0i32
+    if ba_core.engine_abi.nvidia_driver_present() {
+        match ba_supervisor.vram_nvidia_driver() {
+            .Some(pair) => {
+                let dv = match pair.0 {
+                    .Some(s) => s,
+                    .None => "".clone(),
+                }
+                let cv = match pair.1 {
+                    .Some(v) => v,
+                    .None => 0i32,
+                }
+                nvidia_driver = dv
+                cuda_driver_version = cv
+            }
+            .None => {}
+        }
+    }
+    let kernel_module = gp_nvidia_kernel_module()?
+    let os_build = gp_os_build()?
+    let runtimes = gp_runtime_entries()?
+    let gpus = gp_info_gpus()
+    let os_name = ba_host.os_name()
+    let arch = ba_host.arch()
+    let out = Vec.new<u8>()
+    out.push_byte(1u8)
+    gp_push_lp(mut out, os_name)?
+    gp_push_lp(mut out, arch)?
+    gp_push_lp(mut out, ba_spec.BUILD_VERSION.clone())?
+    gp_push_lp(mut out, ba_spec.BUILD_COMMIT.clone())?
+    gp_push_lp(mut out, ba_spec.BUILD_DATE.clone())?
+    gp_push_lp(mut out, worker.clone())?
+    out.push_u64_le(worker_len)
+    out.push_u64_le(worker_mtime_ns)
+    out.push_bytes(worker_sha)
+    gp_push_lp(mut out, ocio_config.clone())?
+    out.push_bytes(ocio_digest)
+    out.push_u32_le(1u32)
+    gp_push_lp(mut out, kernel_module)?
+    gp_push_lp(mut out, nvidia_driver)?
+    out.push_u32_le(cuda_driver_version.to_u32())
+    gp_push_lp(mut out, os_build)?
+    if runtimes.len() > std.u32.MAX.to_u64() {
+        return .Err("too many mapped GPU runtimes")
+    }
+    out.push_u32_le(runtimes.len().to_u32())
+    for item in runtimes {
+        gp_push_lp(mut out, item.0.clone())?
+        out.push_u64_le(item.1)
+        out.push_u64_le(item.2)
+    }
+    if gpus.len() > std.u32.MAX.to_u64() {
+        return .Err("too many GPU adapters")
+    }
+    out.push_u32_le(gpus.len().to_u32())
+    for gpu in gpus {
+        out.push_byte(gpu.0)
+        gp_push_lp(mut out, gpu.1.clone())?
+    }
+    .Ok(out)
+}
+
+priv fn gp_run_gpu_probe(payload: [u8]) -> Result<Vec<u8>, str>
+    needs { HostOs, std.sys.Env, std.sys.Fs, ba_core.CoreOs, ba_supervisor.SupOs } {
+    if payload.len() == 0u64 {
+        return .Err("GPU probe payload is missing its subopcode")
+    }
+    let sub = payload[0u64]
+    let rest_len = payload.len() - 1u64
+    if sub == gp_GP_DEVICES {
+        if rest_len != 0u64 {
+            return .Err("GPU device probe takes no fields")
+        }
+        return gp_gpu_devices()
+    }
+    if sub == gp_GP_COHORT {
+        if rest_len != 2u64 {
+            return .Err("GPU cohort payload must carry device and mixed flags")
+        }
+        return gp_gpu_cohort_op(payload[1u64], payload[2u64])
+    }
+    if sub == gp_GP_INFO {
+        if rest_len != 0u64 {
+            return .Err("GPU info probe takes no fields")
+        }
+        return gp_gpu_info()
+    }
+    if sub == gp_GP_MIXED_GPU_ABI {
+        if rest_len != 0u64 {
+            return .Err("mixed GPU ABI probe takes no fields")
+        }
+        return gp_mixed_gpu_abi_op()
+    }
+    .Err("unknown GPU probe subopcode ${sub.to_u64()}")
+}
+
+pub fn gpu_probe_op(payload: [u8]) -> (i32, Vec<u8>, str)
+    needs { HostOs, std.sys.Env, std.sys.Fs, ba_core.CoreOs, ba_supervisor.SupOs } {
+    match gp_run_gpu_probe(payload) {
+        .Ok(out) => (0i32, out, ""),
+        .Err(msg) => (-1i32, Vec.new<u8>(), msg),
+    }
+}

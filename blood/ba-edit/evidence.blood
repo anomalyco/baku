@@ -1,0 +1,677 @@
+namespace ba_edit.evidence
+
+// QA evidence sheets, a stereo peak pyramid and a paged thumbnail atlas.
+// Files go only into dir; metadata paths are relative with exact frame numbers.
+
+pub const SHEET_CELL: (u32, u32) = (320u32, 180u32)
+pub const ATLAS_TILE: (u32, u32) = (160u32, 90u32)
+pub const ATLAS_COLS: u64 = 6u64
+pub const ATLAS_TILES: u64 = 36u64
+pub const CONTACT_FRAMES: u64 = 16u64
+pub const SEAM_RADIUS: u32 = 2u32
+pub const BEATS_PER_PAGE: u64 = 8u64
+pub const PEAK_BIN_SAMPLES: u32 = 256u32
+pub const PEAK_CHANNELS: u64 = 2u64
+
+priv const EV_BORDER: u32 = 2u32
+priv const EV_LABEL_SCALE: u32 = 2u32
+
+pub struct Page {
+    pub file: str
+    pub frames: Vec<u32>
+}
+
+pub struct Sheets {
+    pub frames: u32
+    pub contact: Page
+    pub seams: Vec<Page>
+    pub beats: Vec<Page>
+}
+
+pub struct ThumbPage {
+    pub file: str
+    pub blake3: str
+    pub width: u32
+    pub height: u32
+    pub cols: u32
+    pub rows: u32
+    pub tile: [u32; 2]
+    pub step: u32
+    pub frames: Vec<u32>
+}
+
+pub struct PeakLevel {
+    pub samples_per_bin: u32
+    pub bins: u32
+    pub channels: Vec<Vec<[f32; 3]>>
+}
+
+priv fn ev_div_ceil_u64(a: u64, b: u64) -> u64 {
+    let q = a / b
+    if a % b != 0u64 { q + 1u64 } else { q }
+}
+
+priv fn ev_sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a > b { a - b } else { 0u32 }
+}
+
+priv fn ev_sat_add_u32(a: u32, b: u32) -> u32 {
+    let sum = a.to_u64() + b.to_u64()
+    if sum > std.u32.MAX.to_u64() { std.u32.MAX } else { sum.to_u32() }
+}
+
+priv fn ev_pad_u64(v: u64, width: u64) -> str {
+    let digits = std.text.show(v)
+    if digits.len() >= width {
+        return digits
+    }
+    let out = ""
+    let zeros = width - digits.len()
+    let i: u64 = 0u64
+    while i < zeros {
+        out.push("0")
+        i += 1u64
+    }
+    out.push(digits)
+    out
+}
+
+priv fn ev_dedup_u32(xs: Vec<u32>) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let v = xs[i]
+        if out.is_empty() || out[out.len() - 1u64] != v {
+            out.push(v)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn ev_u32_vec_to_json(xs: [u32]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(ba_edit.j_u32(xs[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn ev_u32_vec_from_json(v: std.json.Value) -> Vec<u32> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<u32>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(ba_edit.j_as_u32(arr[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn ev_pages_to_json(pages: [Page]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(pages.len())
+    let i: u64 = 0u64
+    while i < pages.len() {
+        items.push(Page.to_json(pages[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn ev_pages_from_json(v: std.json.Value) -> Vec<Page> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<Page>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        out.push(Page.from_json(arr[i].clone())?)
+        i += 1u64
+    }
+    out
+}
+
+pub fn Page.to_json(p: Page) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("file", ba_edit.j_str(p.file)))
+    pairs.push(("frames", ev_u32_vec_to_json(p.frames.view_of())))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Page.from_json(v: std.json.Value) -> Page fails { ba_edit.Error } {
+    let file = ba_edit.j_req_str(v, "file")?
+    let frames = ev_u32_vec_from_json(ba_edit.j_req(v, "frames")?)?
+    Page { file: file, frames: frames }
+}
+
+pub fn Sheets.to_json(s: Sheets) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push(("frames", ba_edit.j_u32(s.frames)))
+    pairs.push(("contact", Page.to_json(s.contact)))
+    pairs.push(("seams", ev_pages_to_json(s.seams.view_of())))
+    pairs.push(("beats", ev_pages_to_json(s.beats.view_of())))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Sheets.from_json(v: std.json.Value) -> Sheets fails { ba_edit.Error } {
+    let frames = ba_edit.j_req_u32(v, "frames")?
+    let contact = Page.from_json(ba_edit.j_req(v, "contact")?)?
+    let seams = ev_pages_from_json(ba_edit.j_req(v, "seams")?)?
+    let beats = ev_pages_from_json(ba_edit.j_req(v, "beats")?)?
+    Sheets { frames: frames, contact: contact, seams: seams, beats: beats }
+}
+
+pub fn ThumbPage.to_json(t: ThumbPage) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(9u64)
+    pairs.push(("file", ba_edit.j_str(t.file)))
+    pairs.push(("blake3", ba_edit.j_str(t.blake3)))
+    pairs.push(("width", ba_edit.j_u32(t.width)))
+    pairs.push(("height", ba_edit.j_u32(t.height)))
+    pairs.push(("cols", ba_edit.j_u32(t.cols)))
+    pairs.push(("rows", ba_edit.j_u32(t.rows)))
+    pairs.push(("tile", ba_edit.j_u32_pair(t.tile)))
+    pairs.push(("step", ba_edit.j_u32(t.step)))
+    pairs.push(("frames", ev_u32_vec_to_json(t.frames.view_of())))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn ThumbPage.from_json(v: std.json.Value) -> ThumbPage fails { ba_edit.Error } {
+    let file = ba_edit.j_req_str(v, "file")?
+    let blake3 = ba_edit.j_req_str(v, "blake3")?
+    let width = ba_edit.j_req_u32(v, "width")?
+    let height = ba_edit.j_req_u32(v, "height")?
+    let cols = ba_edit.j_req_u32(v, "cols")?
+    let rows = ba_edit.j_req_u32(v, "rows")?
+    let tile = ba_edit.j_as_u32_pair(ba_edit.j_req(v, "tile")?)?
+    let step = ba_edit.j_req_u32(v, "step")?
+    let frames = ev_u32_vec_from_json(ba_edit.j_req(v, "frames")?)?
+    ThumbPage {
+        file: file,
+        blake3: blake3,
+        width: width,
+        height: height,
+        cols: cols,
+        rows: rows,
+        tile: tile,
+        step: step,
+        frames: frames
+    }
+}
+
+pub fn PeakLevel.to_json(l: PeakLevel) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    pairs.push(("samples_per_bin", ba_edit.j_u32(l.samples_per_bin)))
+    pairs.push(("bins", ba_edit.j_u32(l.bins)))
+    let chans = Vec.with_capacity<std.json.Value>(l.channels.len())
+    let ci: u64 = 0u64
+    while ci < l.channels.len() {
+        let channel = l.channels[ci].view_of()
+        let bins = Vec.with_capacity<std.json.Value>(channel.len())
+        let bi: u64 = 0u64
+        while bi < channel.len() {
+            bins.push(ba_edit.j_f32_triple(channel[bi]))
+            bi += 1u64
+        }
+        chans.push(ba_edit.j_arr(move bins))
+        ci += 1u64
+    }
+    pairs.push(("channels", ba_edit.j_arr(move chans)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn PeakLevel.from_json(v: std.json.Value) -> PeakLevel fails { ba_edit.Error } {
+    let samples_per_bin = ba_edit.j_req_u32(v, "samples_per_bin")?
+    let bins = ba_edit.j_req_u32(v, "bins")?
+    let chan_vals = ba_edit.j_as_arr(ba_edit.j_req(v, "channels")?)?
+    let channels = Vec.with_capacity<Vec<[f32; 3]>>(chan_vals.len())
+    let ci: u64 = 0u64
+    while ci < chan_vals.len() {
+        let bin_vals = ba_edit.j_as_arr(chan_vals[ci].clone())?
+        let data = Vec.with_capacity<[f32; 3]>(bin_vals.len())
+        let bi: u64 = 0u64
+        while bi < bin_vals.len() {
+            data.push(ba_edit.j_as_f32_triple(bin_vals[bi].clone())?)
+            bi += 1u64
+        }
+        channels.push(data)
+        ci += 1u64
+    }
+    PeakLevel { samples_per_bin: samples_per_bin, bins: bins, channels: channels }
+}
+
+priv fn ev_create_dir(dir: str) -> () needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    std.sys.Fs.make_dir_all(dir) catch {
+        e => fail ba_edit.io_err_ctx("failed to create ${dir}", e)
+    }
+}
+
+priv fn ev_fit(move image: ba_imaging.RgbImage, frame: u32, cell: (u32, u32)) -> ba_imaging.RgbTile fails { ba_edit.Error } {
+    let width = image.width
+    let height = image.height
+    if width == 0u32 || height == 0u32 {
+        fail ba_edit.err("frame ${frame} is empty")
+    }
+    if width <= cell.0 && height <= cell.1 {
+        return ba_imaging.RgbTile {
+            width: width,
+            height: height,
+            rgb: image.data,
+            frame: frame.to_i64(),
+            label: .None,
+            alpha: .None
+        }
+    }
+    let resized = ba_imaging.fit_image_rgb8(image, cell.0, cell.1) catch {
+        e => fail ba_edit.img_err(e)
+    }
+    let rw = resized.width
+    let rh = resized.height
+    ba_imaging.RgbTile {
+        width: rw,
+        height: rh,
+        rgb: resized.data,
+        frame: frame.to_i64(),
+        label: .None,
+        alpha: .None
+    }
+}
+
+priv fn ev_tile(
+    read: (u32) -> Result<ba_imaging.RgbImage, ba_edit.Error>,
+    frame: u32,
+    cell: (u32, u32)
+) -> ba_imaging.RgbTile fails { ba_edit.Error } {
+    let res = read(frame)
+    let image = match res {
+        .Ok(v) => v,
+        .Err(e) => fail ba_edit.err_ctx("failed to read frame ${frame}", e)
+    }
+    ev_fit(move image, frame, cell)?
+}
+
+priv fn ev_write_page(
+    dir: str,
+    name: str,
+    cols: u64,
+    move tiles: Vec<ba_imaging.RgbTile>,
+    cell: (u32, u32),
+    title: str
+) -> (u32, u32) needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let options = ba_imaging.ContactSheetOptions.default()
+    options.cols = cols
+    options.border = EV_BORDER
+    options.label_scale = EV_LABEL_SCALE
+    options.cell = .Some(cell)
+    options.title = .Some(title.clone())
+    options.label_position = ba_imaging.LabelPosition.Above
+    let image = ba_imaging.compose_contact_sheet_image(move tiles, options) catch {
+        e => fail ba_edit.err("failed to write ${name}: ${e.message}")
+    }
+    let bytes = ba_imaging.encode_png_rgb8(image) catch {
+        e => fail ba_edit.img_err(e)
+    }
+    let path = ba_edit.path_join(dir, name)
+    ba_edit.os_atomic_write(path, bytes.view_of(), true)?
+    (image.width, image.height)
+}
+
+priv fn ev_render_page(
+    dir: str,
+    name: str,
+    cols: u64,
+    list: [u32],
+    title: str,
+    read: (u32) -> Result<ba_imaging.RgbImage, ba_edit.Error>
+) -> Page needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let tiles = Vec.with_capacity<ba_imaging.RgbTile>(list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        let frame = list[i]
+        let t = ev_tile(read, frame, SHEET_CELL)?
+        tiles.push(t)
+        i += 1u64
+    }
+    let _dims = ev_write_page(dir, name, cols, move tiles, SHEET_CELL, title)?
+    Page { file: name.clone(), frames: list.to_vec() }
+}
+
+/// Write the contact, one seam page per cut and paged beat strips into dir.
+pub fn sheets(
+    dir: str,
+    frames: u32,
+    cuts: [u32],
+    beats: [u32],
+    read: (u32) -> Result<ba_imaging.RgbImage, ba_edit.Error>
+) -> Sheets needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    if frames == 0u32 {
+        fail ba_edit.err("QA sheets need at least one frame")
+    }
+    let cut_sorted = cuts.to_vec()
+    cut_sorted.sort()
+    let cut_list = ev_dedup_u32(cut_sorted)
+    let beat_sorted = beats.to_vec()
+    beat_sorted.sort()
+    let beat_list = ev_dedup_u32(beat_sorted)
+    let ci: u64 = 0u64
+    while ci < cut_list.len() {
+        let frame = cut_list[ci]
+        if frame >= frames {
+            fail ba_edit.err("frame ${frame} is outside 0..${frames}")
+        }
+        ci += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < beat_list.len() {
+        let frame = beat_list[bi]
+        if frame >= frames {
+            fail ba_edit.err("frame ${frame} is outside 0..${frames}")
+        }
+        bi += 1u64
+    }
+    ev_create_dir(dir)?
+    let overview = sampled(frames)
+    let last = frames - 1u32
+    let contact = ev_render_page(dir, "contact.png", 4u64, overview.view_of(), "contact 0-${last}", read)?
+    let seams = Vec.with_capacity<Page>(cut_list.len())
+    let si: u64 = 0u64
+    while si < cut_list.len() {
+        let cut = cut_list[si]
+        let window = seam(cut, frames)
+        let name = "seam-${ev_pad_u64(cut.to_u64(), 5u64)}.png"
+        let page = ev_render_page(dir, name, window.len(), window.view_of(), "cut ${cut}", read)?
+        seams.push(page)
+        si += 1u64
+    }
+    let pages = ev_div_ceil_u64(beat_list.len(), BEATS_PER_PAGE)
+    let beat_pages = Vec.with_capacity<Page>(pages)
+    let index: u64 = 0u64
+    while index < pages {
+        let page_num = index + 1u64
+        let window = Vec.new<u32>()
+        let start_i = index * BEATS_PER_PAGE
+        let end_i = std.num.min(start_i + BEATS_PER_PAGE, beat_list.len())
+        let wi: u64 = start_i
+        while wi < end_i {
+            let added = beat_frames(beat_list[wi], frames)
+            let fi: u64 = 0u64
+            while fi < added.len() {
+                window.push(added[fi])
+                fi += 1u64
+            }
+            wi += 1u64
+        }
+        let name = "beats-${ev_pad_u64(page_num, 3u64)}.png"
+        let page = ev_render_page(dir, name, 3u64, window.view_of(), "beats ${page_num}/${pages}", read)?
+        beat_pages.push(page)
+        index += 1u64
+    }
+    Sheets {
+        frames: frames,
+        contact: contact,
+        seams: seams,
+        beats: beat_pages
+    }
+}
+
+pub struct Atlas {
+    priv dir: str
+    priv step: u32
+    priv tiles: Vec<ba_imaging.RgbTile>
+    priv pages: Vec<ThumbPage>
+}
+
+pub fn Atlas.new(dir: str, step: u32) -> Atlas {
+    Atlas {
+        dir: dir.clone(),
+        step: step,
+        tiles: Vec.new<ba_imaging.RgbTile>(),
+        pages: Vec.new<ThumbPage>()
+    }
+}
+
+priv fn ev_atlas_flush(mut a: Atlas) -> () needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    if a.tiles.is_empty() {
+        return
+    }
+    let tile_count = a.tiles.len()
+    let frames = Vec.with_capacity<u32>(tile_count)
+    let ti: u64 = 0u64
+    while ti < tile_count {
+        frames.push(a.tiles[ti].frame.to_u32())
+        ti += 1u64
+    }
+    let cols = std.num.min(ATLAS_COLS, tile_count)
+    let rows = ev_div_ceil_u64(tile_count, cols)
+    let file = "thumbs-${ev_pad_u64(a.pages.len() + 1u64, 3u64)}.png"
+    let opts = ba_imaging.ContactSheetOptions.default()
+    opts.cols = cols
+    opts.border = 0u32
+    opts.cell = .Some(ATLAS_TILE)
+    opts.label_position = ba_imaging.LabelPosition.None
+    let tiles: Vec<ba_imaging.RgbTile> = std.mem.replace(mut a.tiles, Vec.new<ba_imaging.RgbTile>())
+    let image = ba_imaging.compose_contact_sheet_image(move tiles, opts) catch {
+        e => fail ba_edit.img_err(e)
+    }
+    let bytes = ba_imaging.encode_png_rgb8(image) catch {
+        e => fail ba_edit.img_err(e)
+    }
+    let path = ba_edit.path_join(a.dir, file)
+    ba_edit.os_atomic_write(path, bytes.view_of(), true)?
+    let at = ATLAS_TILE
+    let step = a.step
+    let blake = ba_edit.blake3_hex(bytes.view_of())
+    let page = ThumbPage {
+        file: file,
+        blake3: blake,
+        width: image.width,
+        height: image.height,
+        cols: cols.to_u32(),
+        rows: rows.to_u32(),
+        tile: [at.0, at.1],
+        step: step,
+        frames: frames
+    }
+    a.pages.push(page)
+}
+
+/// Accumulate at most one page, so indexing a long movie does not hold a
+/// filmstrip of full-resolution frames. The atlas is a tight, unlabelled grid:
+/// Rune computes the exact texture offset from tile size and ordinal.
+pub fn Atlas.push(
+    mut a: Atlas,
+    frame: u32,
+    move image: ba_imaging.RgbImage
+) -> () needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let tile = ev_fit(move image, frame, ATLAS_TILE)?
+    a.tiles.push(tile)
+    if a.tiles.len() == ATLAS_TILES {
+        ev_atlas_flush(mut a)?
+    }
+}
+
+pub fn Atlas.finish(move a: Atlas) -> Vec<ThumbPage> needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    ev_atlas_flush(mut a)?
+    a.pages
+}
+
+/// Write a paged thumbnail atlas, one frame every step.
+pub fn atlas(
+    dir: str,
+    frames: u32,
+    step: u32,
+    read: (u32) -> Result<ba_imaging.RgbImage, ba_edit.Error>
+) -> Vec<ThumbPage> needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    if frames == 0u32 {
+        fail ba_edit.err("an atlas needs at least one frame")
+    }
+    if step == 0u32 {
+        fail ba_edit.err("atlas step must be greater than 0")
+    }
+    ev_create_dir(dir)?
+    let book = Atlas.new(dir, step)
+    let total = frames.to_u64()
+    let stride = step.to_u64()
+    let f: u64 = 0u64
+    while f < total {
+        let frame = f.to_u32()
+        let image = read(frame)?
+        book.push(frame, move image)?
+        f += stride
+    }
+    book.finish()?
+}
+
+priv fn ev_level(pcm: [f32], frames: u64, width: u64, bins: u64) -> PeakLevel {
+    let channels = Vec.with_capacity<Vec<[f32; 3]>>(PEAK_CHANNELS)
+    let ch: u64 = 0u64
+    while ch < PEAK_CHANNELS {
+        let data = Vec.with_capacity<[f32; 3]>(bins)
+        let bin: u64 = 0u64
+        while bin < bins {
+            let start = bin * width
+            let end = std.num.min(start + width, frames)
+            let lo_v: f32 = std.f32.INFINITY
+            let hi_v: f32 = std.f32.NEG_INFINITY
+            let sum: f64 = 0.0f64
+            let frame = start
+            while frame < end {
+                let sample = pcm[frame * PEAK_CHANNELS + ch]
+                lo_v = std.f32.min(lo_v, sample)
+                hi_v = std.f32.max(hi_v, sample)
+                let s = sample.to_f64()
+                sum += s * s
+                frame += 1u64
+            }
+            data.push([lo_v, hi_v, std.f64.sqrt(sum / (end - start).to_f64()).to_f32()])
+            bin += 1u64
+        }
+        channels.push(data)
+        ch += 1u64
+    }
+    PeakLevel { samples_per_bin: width.to_u32(), bins: bins.to_u32(), channels: channels }
+}
+
+/// Min/max/rms pyramid of interleaved 48 kHz stereo PCM; bins double from 256 to the whole input.
+pub fn peaks(pcm: [f32]) -> Vec<PeakLevel> fails { ba_edit.Error } {
+    if pcm.len() % PEAK_CHANNELS != 0u64 {
+        fail ba_edit.err("stereo PCM needs an even sample count")
+    }
+    let frames = pcm.len() / PEAK_CHANNELS
+    if frames == 0u64 {
+        return Vec.new<PeakLevel>()
+    }
+    if frames > std.u32.MAX.to_u64() {
+        fail ba_edit.err("PCM is too long for u32 bins")
+    }
+    let si: u64 = 0u64
+    while si < pcm.len() {
+        if !std.f32.is_finite(pcm[si]) {
+            fail ba_edit.err("PCM contains a non-finite sample")
+        }
+        si += 1u64
+    }
+    let width: u64 = PEAK_BIN_SAMPLES.to_u64()
+    let bins: u64 = ev_div_ceil_u64(frames, width)
+    let levels = Vec.new<PeakLevel>()
+    levels.push(ev_level(pcm, frames, width, bins))
+    while bins > 1u64 {
+        let child = levels[levels.len() - 1u64]
+        let child_bins = child.bins.to_u64()
+        let child_width = child.samples_per_bin.to_u64()
+        if width > std.u32.MAX.to_u64() / 2u64 {
+            fail ba_edit.err("peak pyramid level overflows u32")
+        }
+        width = width * 2u64
+        bins = ev_div_ceil_u64(bins, 2u64)
+        let channels = Vec.with_capacity<Vec<[f32; 3]>>(PEAK_CHANNELS)
+        let ch: u64 = 0u64
+        while ch < child.channels.len() {
+            let source = child.channels[ch].view_of()
+            let data = Vec.with_capacity<[f32; 3]>(bins)
+            let bin: u64 = 0u64
+            while bin < bins {
+                let lo_v: f32 = std.f32.INFINITY
+                let hi_v: f32 = std.f32.NEG_INFINITY
+                let sum: f64 = 0.0f64
+                let count: u64 = 0u64
+                let base = bin * 2u64
+                let k: u64 = 0u64
+                while k < 2u64 {
+                    let index = base + k
+                    if index >= child_bins {
+                        break
+                    }
+                    let triple = source[index]
+                    let start = index * child_width
+                    let end = std.num.min(start + child_width, frames)
+                    let samples = end - start
+                    lo_v = std.f32.min(lo_v, triple[0])
+                    hi_v = std.f32.max(hi_v, triple[1])
+                    let r = triple[2].to_f64()
+                    sum += (r * r) * samples.to_f64()
+                    count += samples
+                    k += 1u64
+                }
+                data.push([lo_v, hi_v, std.f64.sqrt(sum / count.to_f64()).to_f32()])
+                bin += 1u64
+            }
+            channels.push(data)
+            ch += 1u64
+        }
+        levels.push(PeakLevel {
+            samples_per_bin: width.to_u32(),
+            bins: bins.to_u32(),
+            channels: channels
+        })
+    }
+    levels
+}
+
+pub fn sampled(frames: u32) -> Vec<u32> {
+    if frames.to_u64() <= CONTACT_FRAMES {
+        let out = Vec.with_capacity<u32>(frames.to_u64())
+        let i: u32 = 0u32
+        while i < frames {
+            out.push(i)
+            i += 1u32
+        }
+        return out
+    }
+    let last = (frames - 1u32).to_u64()
+    let out = Vec.with_capacity<u32>(CONTACT_FRAMES)
+    let index: u64 = 0u64
+    while index < CONTACT_FRAMES {
+        let value = last * index / (CONTACT_FRAMES - 1u64)
+        out.push(value.to_u32())
+        index += 1u64
+    }
+    out
+}
+
+pub fn seam(cut: u32, frames: u32) -> Vec<u32> {
+    let start = ev_sat_sub_u32(cut, SEAM_RADIUS)
+    let last = frames - 1u32
+    let end0 = ev_sat_add_u32(cut, SEAM_RADIUS)
+    let end = if end0 < last { end0 } else { last }
+    let out = Vec.new<u32>()
+    let f: u64 = start.to_u64()
+    let hi = end.to_u64()
+    while f <= hi {
+        out.push(f.to_u32())
+        f += 1u64
+    }
+    out
+}
+
+pub fn beat_frames(beat: u32, frames: u32) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(3u64)
+    if beat > 0u32 {
+        out.push(beat - 1u32)
+    }
+    out.push(beat)
+    let next = beat.to_u64() + 1u64
+    if next < frames.to_u64() {
+        out.push(next.to_u32())
+    }
+    out
+}

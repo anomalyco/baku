@@ -1,0 +1,935 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.mesh.remesh_shared
+
+// Shared mesh-target lookup, validation, MeshGeometry <-> TriMesh conversion, world/local
+// transform, modifier/shape-key/linked guards and result JSON for mesh.remesh, mesh.decimate
+// and voxel mesh.boolean.
+
+pub struct Operand {
+    pub mesh: ba_commands.svc.types.TriMesh
+    pub object: ba_commands.dom.Handle
+    pub data: ba_commands.dom.Handle
+    pub slots: Vec<Option<ba_commands.dom.Handle>>
+    pub uv_name: Option<str>
+    pub inverse: ba_commands.math.Mat4
+}
+
+pub fn validation(cmd: str, message: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err(ba_protocol.ErrorCode.ValidationError, "$cmd: $message")
+}
+
+pub fn state_error(cmd: str, message: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err(ba_protocol.ErrorCode.InvalidState, "$cmd: $message")
+}
+
+pub fn internal_error(cmd: str, message: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err(ba_protocol.ErrorCode.InternalError, "$cmd: $message")
+}
+
+priv fn engine_error(cmd: str, what: str, error: ba_commands.dom.ShimError) -> ba_protocol.CommandError {
+    ba_commands.dom.ShimError.to_command_error(error, "$cmd: $what")
+}
+
+pub fn params_map(params: std.json.Value, cmd: str) -> Result<(), ba_protocol.CommandError> {
+    match params {
+        .Object { keys, values } => {
+            if keys.len() == values.len() {
+                .Ok(())
+            } else {
+                .Err(validation(cmd, "parameters must be an object"))
+            }
+        }
+        _ => .Err(validation(cmd, "parameters must be an object"))
+    }
+}
+
+pub fn required_object_name(params: std.json.Value, key: str, cmd: str) -> Result<str, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, key) {
+        .None => .Err(validation(cmd, "'$key' is required and must be a non-empty object name"))
+        .Some(v) => match v {
+            .Null => .Err(validation(cmd, "'$key' is required and must be a non-empty object name"))
+            .Str { value } => {
+                if value.is_empty() {
+                    .Err(validation(cmd, "'$key' is required and must be a non-empty object name"))
+                } else {
+                    .Ok(value.clone())
+                }
+            }
+            other => .Err(validation(cmd, "'$key' must be an object name string, got ${ba_commands.jv.encode(other)}"))
+        }
+    }
+}
+
+pub fn optional_bool(params: std.json.Value, key: str, default: bool, cmd: str) -> Result<bool, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, key) {
+        .None => .Ok(default)
+        .Some(v) => match v {
+            .Null => .Ok(default)
+            .Bool { value } => .Ok(value)
+            other => .Err(validation(cmd, "'$key' must be a boolean, got ${ba_commands.jv.encode(other)}"))
+        }
+    }
+}
+
+pub fn optional_number(params: std.json.Value, key: str, default: Option<f64>, cmd: str) -> Result<Option<f64>, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, key) {
+        .None => .Ok(default)
+        .Some(v) => match v {
+            .Null => .Ok(default)
+            _ => match ba_commands.jv.f64_at(params, key) {
+                .Some(x) => {
+                    if std.f64.is_finite(x) {
+                        .Ok(.Some(x))
+                    } else {
+                        .Err(validation(cmd, "'$key' must be a finite number"))
+                    }
+                }
+                .None => .Err(validation(cmd, "'$key' must be a finite number"))
+            }
+        }
+    }
+}
+
+pub fn positive_mm(params: std.json.Value, key: str, default: Option<f64>, cmd: str) -> Result<f64, ba_protocol.CommandError> {
+    let maybe = optional_number(params, key, default, cmd)?
+    let value = match maybe {
+        .Some(v) => v
+        .None => return .Err(validation(cmd, "'$key' is required"))
+    }
+    if value <= 0.0 {
+        return .Err(validation(cmd, "'$key' must be greater than 0 mm"))
+    }
+    .Ok(value)
+}
+
+pub fn nonnegative_mm(params: std.json.Value, key: str, default: f64, cmd: str) -> Result<f64, ba_protocol.CommandError> {
+    let maybe = optional_number(params, key, .Some(default), cmd)?
+    let value = match maybe {
+        .Some(v) => v
+        .None => default
+    }
+    if value < 0.0 {
+        return .Err(validation(cmd, "'$key' must be at least 0 mm"))
+    }
+    .Ok(value)
+}
+
+priv fn mm_per_unit(system: i64, scale_length: f64) -> f64 {
+    if system == 0i64 || !std.f64.is_finite(scale_length) || scale_length <= 0.0 {
+        1000.0
+    } else {
+        1000.0 * scale_length
+    }
+}
+
+pub fn scene_mm_per_bu(e: ba_commands.dom.NativeEngine, cmd: str) -> Result<f64, ba_protocol.CommandError> {
+    let scene = match e.active_scene_data() {
+        .Ok(sc) => sc
+        .Err(err) => return .Err(engine_error(cmd, "active scene", err))
+    }
+    let system: i64 = if scene.unit_system.is_empty() || ba_commands.jv.eq_ci(scene.unit_system, "NONE") {
+        0i64
+    } else {
+        1i64
+    }
+    let mm_per_bu = mm_per_unit(system, scene.unit_scale.to_f64())
+    if !std.f64.is_finite(mm_per_bu) || mm_per_bu <= 0.0 {
+        return .Err(state_error(cmd, "Scene unit scale is invalid"))
+    }
+    .Ok(mm_per_bu)
+}
+
+priv fn json_string(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        _ => ""
+    }
+}
+
+priv fn json_is_true(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value
+        _ => false
+    }
+}
+
+priv fn object_type_details(name: str, ty: str) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    let nv = ba_commands.jv.str_v(name)
+    ba_commands.jv.set(mut out, "object", move nv)
+    let tv = ba_commands.jv.str_v(ty)
+    ba_commands.jv.set(mut out, "type", move tv)
+    out
+}
+
+priv fn finite3(p: [f32; 3]) -> bool {
+    std.f64.is_finite(p[0].to_f64()) && std.f64.is_finite(p[1].to_f64()) && std.f64.is_finite(p[2].to_f64())
+}
+
+priv fn checked_i32(value: u64, what: str, cmd: str) -> Result<i32, ba_protocol.CommandError> {
+    if value > 2147483647u64 {
+        return .Err(internal_error(cmd, "$what does not fit in i32"))
+    }
+    .Ok(value.to_i32())
+}
+
+priv fn mesh_datablock(e: ba_commands.dom.NativeEngine, name: str, cmd: str) -> Result<(ba_commands.dom.Handle, ba_commands.dom.Handle), ba_protocol.CommandError> {
+    let object = ba_commands.core.geom.author.object_handle(e, name)?
+    let object_type: str = ""
+    match e.get_json(object, "type") {
+        .Ok(v) => {
+            object_type = json_string(v)
+        }
+        .Err(_) => { }
+    }
+    let data_opt: Option<ba_commands.dom.Handle> = match e.ptr(object, "data") {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+    if object_type == "MESH" {
+        match data_opt {
+            .Some(mesh) => {
+                match e.kind_of(mesh) {
+                    .Ok(k) => {
+                        if k == ba_commands.dom.Kind.Mesh {
+                            return .Ok((object, mesh))
+                        }
+                    }
+                    .Err(_) => { }
+                }
+            }
+            .None => { }
+        }
+        let details = object_type_details(name, object_type)
+        return .Err(state_error(cmd, "Object '$name' has no mesh data").with_details(details))
+    }
+    let details = object_type_details(name, object_type)
+    .Err(state_error(cmd, "Object '$name' is a $object_type object, not a mesh")
+        .with_hint("Use a mesh object, or build geometry from script.run.")
+        .with_details(details))
+}
+
+priv fn is_linked_or_override(e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle) -> bool {
+    if e.is_linked(h) {
+        return true
+    }
+    let a: Option<ba_commands.dom.Handle> = match e.ptr(h, "id.lib") {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+    match a {
+        .Some(x) => {
+            if !ba_commands.dom.Handle.is_null(x) {
+                return true
+            }
+        }
+        .None => { }
+    }
+    let b: Option<ba_commands.dom.Handle> = match e.ptr(h, "id.override_library") {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+    match b {
+        .Some(x) => !ba_commands.dom.Handle.is_null(x)
+        .None => false
+    }
+}
+
+pub fn editable_target(e: ba_commands.dom.NativeEngine, name: str, cmd: str) -> Result<(ba_commands.dom.Handle, ba_commands.dom.Handle), ba_protocol.CommandError> {
+    let pair = mesh_datablock(e, name, cmd)?
+    let object = pair.0
+    let mesh = pair.1
+    let objs = e.items(ba_commands.dom.Kind.Object)
+    let users: u64 = 0u64
+    for i in 0..objs.len() {
+        let oh = objs[i]
+        match e.ptr(oh, "data") {
+            .Ok(opt) => match opt {
+                .Some(m) => {
+                    if m == mesh {
+                        users += 1u64
+                    }
+                }
+                .None => { }
+            }
+            .Err(_) => { }
+        }
+    }
+    if users > 1u64 {
+        return .Err(state_error(cmd, "make the target mesh single-user before replacing geometry"))
+    }
+    match e.ptr(mesh, "key") {
+        .Ok(opt) => match opt {
+            .Some(k) => {
+                if !ba_commands.dom.Handle.is_null(k) {
+                    return .Err(state_error(cmd, "Mesh '$name' has shape keys that would be overwritten")
+                        .with_hint("Apply or remove shape keys before replacing the mesh topology."))
+                }
+            }
+            .None => { }
+        }
+        .Err(_) => { }
+    }
+    if is_linked_or_override(e, object) || is_linked_or_override(e, mesh) {
+        return .Err(state_error(cmd, "'$name' uses linked, overridden or read-only data")
+            .with_hint("Make both the object and its mesh local and editable first."))
+    }
+    .Ok((object, mesh))
+}
+
+pub fn readable_operand(e: ba_commands.dom.NativeEngine, name: str, cmd: str) -> Result<(ba_commands.dom.Handle, ba_commands.dom.Handle), ba_protocol.CommandError> {
+    mesh_datablock(e, name, cmd)
+}
+
+priv fn cross2(a: ba_commands.math.Vec2, b: ba_commands.math.Vec2) -> f64 {
+    ba_commands.math.Vec2.cross(a, b)
+}
+
+priv fn point_in_tri_oriented(a: ba_commands.math.Vec2, b: ba_commands.math.Vec2, c: ba_commands.math.Vec2, p: ba_commands.math.Vec2, sign: f64) -> bool {
+    if ba_commands.math.Vec2.dist_sq(p, a) == 0.0 || ba_commands.math.Vec2.dist_sq(p, b) == 0.0 || ba_commands.math.Vec2.dist_sq(p, c) == 0.0 {
+        return false
+    }
+    let c1 = cross2(ba_commands.math.Vec2.sub(b, a), ba_commands.math.Vec2.sub(p, a)) * sign
+    let c2 = cross2(ba_commands.math.Vec2.sub(c, b), ba_commands.math.Vec2.sub(p, b)) * sign
+    let c3 = cross2(ba_commands.math.Vec2.sub(a, c), ba_commands.math.Vec2.sub(p, c)) * sign
+    c1 >= 0.0 && c2 >= 0.0 && c3 >= 0.0
+}
+
+priv fn find_ear(flat: [ba_commands.math.Vec2], ring: [u64], sign: f64, start: u64) -> Option<u64> {
+    let n = ring.len()
+    if n < 3u64 {
+        return .None
+    }
+    let step: u64 = 0u64
+    while step < n {
+        let pos = (start + step) % n
+        let prev_pos = if pos == 0u64 { n - 1u64 } else { pos - 1u64 }
+        let next_pos = if pos + 1u64 == n { 0u64 } else { pos + 1u64 }
+        let ip = ring[prev_pos]
+        let ic = ring[pos]
+        let inx = ring[next_pos]
+        let p = flat[ip]
+        let c = flat[ic]
+        let x = flat[inx]
+        let turn = cross2(ba_commands.math.Vec2.sub(c, p), ba_commands.math.Vec2.sub(x, c))
+        if turn * sign > 0.0 {
+            let contains: bool = false
+            let k: u64 = 0u64
+            while k < n {
+                if k != pos && k != prev_pos && k != next_pos {
+                    let idx = ring[k]
+                    let q = flat[idx]
+                    if point_in_tri_oriented(p, c, x, q, sign) {
+                        contains = true
+                        break
+                    }
+                }
+                k += 1u64
+            }
+            if !contains {
+                return .Some(pos)
+            }
+        }
+        step += 1u64
+    }
+    .None
+}
+
+priv fn clip_ears(points: [ba_commands.math.Vec3], mut out: Vec<[u64; 3]>) {
+    let n = points.len()
+    if n < 3u64 {
+        return
+    }
+    let origin = points[0]
+    let normal: ba_commands.math.Vec3 = ba_commands.math.Vec3.zero()
+    let i: u64 = 1u64
+    while i + 1u64 < n {
+        let a = ba_commands.math.Vec3.sub(points[i], origin)
+        let b = ba_commands.math.Vec3.sub(points[i + 1u64], origin)
+        normal = ba_commands.math.Vec3.add(normal, ba_commands.math.Vec3.cross(a, b))
+        i += 1u64
+    }
+    let nabs = ba_commands.math.Vec3.abs(normal)
+    let nabs_arr = ba_commands.math.Vec3.to_arr(nabs)
+    let axis: u64 = if nabs_arr[0] >= nabs_arr[1] && nabs_arr[0] >= nabs_arr[2] {
+        0u64
+    } else if nabs_arr[1] >= nabs_arr[2] {
+        1u64
+    } else {
+        2u64
+    }
+    let flat: Vec<ba_commands.math.Vec2> = Vec.with_capacity<ba_commands.math.Vec2>(n)
+    for j in 0..n {
+        let p_arr = ba_commands.math.Vec3.to_arr(points[j])
+        if axis == 0u64 {
+            flat.push(ba_commands.math.Vec2.new(p_arr[1], p_arr[2]))
+        } else if axis == 1u64 {
+            flat.push(ba_commands.math.Vec2.new(p_arr[2], p_arr[0]))
+        } else {
+            flat.push(ba_commands.math.Vec2.new(p_arr[0], p_arr[1]))
+        }
+    }
+    let normal_arr = ba_commands.math.Vec3.to_arr(normal)
+    if normal_arr[axis] != 0.0 {
+        let sign = std.f64.signum(normal_arr[axis])
+        let ring: Vec<u64> = Vec.with_capacity<u64>(n)
+        for j in 0..n {
+            ring.push(j)
+        }
+        let at: u64 = 0u64
+        while ring.len() > 3u64 {
+            let ear = find_ear(flat.view_of(), ring.view_of(), sign, at)
+            match ear {
+                .Some(pos) => {
+                    let rlen = ring.len()
+                    let prev_pos = if pos == 0u64 { rlen - 1u64 } else { pos - 1u64 }
+                    let next_pos = if pos + 1u64 == rlen { 0u64 } else { pos + 1u64 }
+                    let prev = ring[prev_pos]
+                    let cur = ring[pos]
+                    let next = ring[next_pos]
+                    out.push([prev, cur, next])
+                    let new_ring: Vec<u64> = Vec.with_capacity<u64>(rlen - 1u64)
+                    let k: u64 = 0u64
+                    while k < rlen {
+                        if k != pos {
+                            new_ring.push(ring[k])
+                        }
+                        k += 1u64
+                    }
+                    ring = new_ring
+                    let new_len = ring.len()
+                    if pos == 0u64 {
+                        at = new_len - 1u64
+                    } else {
+                        at = pos - 1u64
+                    }
+                }
+                .None => break
+            }
+        }
+        if ring.len() >= 3u64 {
+            let r0 = ring[0]
+            let k: u64 = 1u64
+            while k + 1u64 < ring.len() {
+                out.push([r0, ring[k], ring[k + 1u64]])
+                k += 1u64
+            }
+        }
+    } else {
+        if n >= 3u64 {
+            let r0 = 0u64
+            let k: u64 = 1u64
+            while k + 1u64 < n {
+                out.push([r0, k, k + 1u64])
+                k += 1u64
+            }
+        }
+    }
+}
+
+priv fn polygon_triangles(points: [ba_commands.math.Vec3], mut out: Vec<[u64; 3]>) {
+    out.clear()
+    let n = points.len()
+    if n < 3u64 {
+        return
+    }
+    if n == 3u64 {
+        out.push([0u64, 1u64, 2u64])
+        return
+    }
+    if n == 4u64 {
+        let p0 = points[0]
+        let b = ba_commands.math.Vec3.sub(points[1], p0)
+        let c = ba_commands.math.Vec3.sub(points[2], p0)
+        let d = ba_commands.math.Vec3.sub(points[3], p0)
+        let left = ba_commands.math.Vec3.cross(b, c)
+        let right = ba_commands.math.Vec3.cross(c, d)
+        let zero_left = ba_commands.math.Vec3.len_sq(left) == 0.0
+        let zero_right = ba_commands.math.Vec3.len_sq(right) == 0.0
+        let flip: bool = ba_commands.math.Vec3.dot(left, right) < 0.0
+        if !flip && (zero_left || zero_right) {
+            let bd = ba_commands.math.Vec3.cross(b, d)
+            let c_b = ba_commands.math.Vec3.sub(c, b)
+            let d_b = ba_commands.math.Vec3.sub(d, b)
+            if ba_commands.math.Vec3.dot(bd, ba_commands.math.Vec3.cross(c_b, d_b)) > 0.0 {
+                flip = true
+            }
+        }
+        if flip {
+            out.push([0u64, 1u64, 3u64])
+            out.push([1u64, 2u64, 3u64])
+        } else {
+            out.push([0u64, 1u64, 2u64])
+            out.push([0u64, 2u64, 3u64])
+        }
+        return
+    }
+    clip_ears(points, mut out)
+}
+
+priv fn read_uv_map(layers: [ba_commands.dom.UvLayer], active: str) -> Option<str> {
+    let n = layers.len()
+    if !active.is_empty() {
+        for i in 0..n {
+            if layers[i].name == active {
+                return .Some(layers[i].name.clone())
+            }
+        }
+    }
+    for i in 0..n {
+        if layers[i].name == "UVMap" {
+            return .Some(layers[i].name.clone())
+        }
+    }
+    if n > 0u64 {
+        return .Some(layers[0].name.clone())
+    }
+    .None
+}
+
+pub fn read_operand(e: ba_commands.dom.NativeEngine, object: ba_commands.dom.Handle, mesh: ba_commands.dom.Handle, name: str, mm_per_bu: f64, allow_empty: bool, cmd: str) -> Result<Operand, ba_protocol.CommandError> {
+    let _info = ba_commands.core.geom.capture.object_info(e, name)?
+    let world = e.world_matrix_of(name)
+    if !ba_commands.math.Mat4.is_finite(world) || ba_commands.math.Mat4.det(world) == 0.0 {
+        return .Err(state_error(cmd, "Object '$name' has a singular or non-finite world transform"))
+    }
+    let inv_opt = ba_commands.math.Mat4.inv(world)
+    let inv_world = match inv_opt {
+        .Some(m) => m
+        .None => return .Err(state_error(cmd, "Object '$name' has a singular or non-finite world transform"))
+    }
+    let inv_scale = 1.0 / mm_per_bu
+    let scale_m = ba_commands.math.Mat4.from_scale(ba_commands.math.Vec3.new(inv_scale, inv_scale, inv_scale))
+    let inverse = ba_commands.math.Mat4.mul(inv_world, scale_m)
+    if !ba_commands.math.Mat4.is_finite(inverse) {
+        return .Err(state_error(cmd, "inverse transform is non-finite"))
+    }
+    let geometry = match ba_commands.dom.mesh_geometry(e, mesh) {
+        .Ok(g) => g
+        .Err(err) => return .Err(engine_error(cmd, "reading mesh '${name}'", err))
+    }
+    let vertex_count = geometry.positions.len()
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vertex_count)
+    for i in 0..vertex_count {
+        let local = geometry.positions[i]
+        let lp = ba_commands.math.Vec3.from_f32(local)
+        let wp = ba_commands.math.Vec3.scale(ba_commands.math.Mat4.transform_point(world, lp), mm_per_bu)
+        let arr = ba_commands.math.Vec3.to_f32(wp)
+        if !finite3(arr) {
+            return .Err(validation(cmd, "Object '$name' has non-finite world-space coordinates"))
+        }
+        positions.push(arr)
+    }
+    let slots = match e.material_slots(object) {
+        .Ok(s) => s
+        .Err(err) => return .Err(engine_error(cmd, "material slots", err))
+    }
+    let corner_count = geometry.corner_verts.len()
+    let has_uv = geometry.uvs.len() > 0u64
+    if has_uv && geometry.uvs.len() != corner_count {
+        return .Err(internal_error(cmd, "Object '$name' has inconsistent triangulation arrays"))
+    }
+    let uv_name: Option<str> = .None
+    if has_uv {
+        let active = match e.get_json(mesh, "active_uv_map_attribute") {
+            .Ok(v) => json_string(v)
+            .Err(err) => return .Err(engine_error(cmd, "mesh data", err))
+        }
+        let md = match ba_commands.dom.mesh_data(e, mesh) {
+            .Ok(x) => x
+            .Err(err) => return .Err(engine_error(cmd, "mesh data", err))
+        }
+        uv_name = read_uv_map(md.uv_layers.view_of(), active)
+    }
+    let face_count = std.u64.saturating_sub(geometry.face_offsets.len(), 1u64)
+    let face_slots_opt: Option<Vec<i32>> = match ba_commands.dom.foreach_get_ints(e, mesh, "polygons", "material_index", 1u64) {
+        .Ok(v) => {
+            if v.len() == face_count {
+                .Some(v)
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None
+    }
+    let face_slots: Vec<i32> = match face_slots_opt {
+        .Some(v) => v
+        .None => geometry.material_indices.clone()
+    }
+    let last_slot: u64 = if slots.len() == 0u64 {
+        0u64
+    } else {
+        slots.len() - 1u64
+    }
+    let triangles: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let materials: Vec<u32> = Vec.new<u32>()
+    let uvs: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    let corners: Vec<ba_commands.math.Vec3> = Vec.new<ba_commands.math.Vec3>()
+    let local_tris: Vec<[u64; 3]> = Vec.new<[u64; 3]>()
+    for face in 0..face_count {
+        let s_raw = geometry.face_offsets[face]
+        let e_raw = geometry.face_offsets[face + 1u64]
+        let s_i: i32 = if s_raw < 0i32 { 0i32 } else { s_raw }
+        let e_i: i32 = if e_raw < 0i32 { 0i32 } else { e_raw }
+        let start = s_i.to_u64()
+        let end = e_i.to_u64()
+        if start > end || end > corner_count {
+            return .Err(internal_error(cmd, "Object '$name' has inconsistent triangulation arrays"))
+        }
+        corners.clear()
+        for ci in start..end {
+            let vertex = geometry.corner_verts[ci]
+            if vertex < 0i32 {
+                return .Err(internal_error(cmd, "Object '$name' has an out-of-range triangle vertex $vertex"))
+            }
+            let vu = vertex.to_u64()
+            if vu >= vertex_count {
+                return .Err(internal_error(cmd, "Object '$name' has an out-of-range triangle vertex $vertex"))
+            }
+            corners.push(ba_commands.math.Vec3.from_f32(geometry.positions[vu]))
+        }
+        polygon_triangles(corners.view_of(), mut local_tris)
+        let m_i: i32 = 0i32
+        if face < face_slots.len() {
+            m_i = face_slots[face]
+        }
+        let m_u: u64 = if m_i < 0i32 { 0u64 } else { m_i.to_u64() }
+        if m_u > last_slot {
+            m_u = last_slot
+        }
+        let m_u32 = m_u.to_u32()
+        for li in 0..local_tris.len() {
+            let lt = local_tris[li]
+            let c0 = start + lt[0]
+            let c1 = start + lt[1]
+            let c2 = start + lt[2]
+            let v0 = geometry.corner_verts[c0]
+            let v1 = geometry.corner_verts[c1]
+            let v2 = geometry.corner_verts[c2]
+            triangles.push([v0.to_u32(), v1.to_u32(), v2.to_u32()])
+            materials.push(m_u32)
+            if has_uv {
+                uvs.push(geometry.uvs[c0])
+                uvs.push(geometry.uvs[c1])
+                uvs.push(geometry.uvs[c2])
+            }
+        }
+    }
+    if triangles.len() == 0u64 && !allow_empty {
+        return .Err(validation(cmd, "Object '$name' has no faces"))
+    }
+    if ba_commands.math.Mat4.det(inverse) < 0.0 {
+        let tn = triangles.len()
+        for ti in 0..tn {
+            let t = triangles[ti]
+            triangles[ti] = [t[0], t[2], t[1]]
+        }
+        if has_uv {
+            for ti in 0..tn {
+                let base = ti * 3u64
+                let u1 = uvs[base + 1u64]
+                let u2 = uvs[base + 2u64]
+                uvs[base + 1u64] = u2
+                uvs[base + 2u64] = u1
+            }
+        }
+    }
+    let normals: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let tri_mesh = ba_commands.svc.types.TriMesh {
+        positions: positions
+        triangles: triangles
+        normals: normals
+        uvs: uvs
+        material_indices: materials
+    }
+    .Ok(Operand {
+        mesh: tri_mesh
+        object: object
+        data: mesh
+        slots: slots
+        uv_name: uv_name
+        inverse: inverse
+    })
+}
+
+pub fn validate_result(result: ba_commands.svc.types.TriMesh, slot_count: u64, cmd: str) -> Result<(), ba_protocol.CommandError> {
+    let tri_count = result.triangles.len()
+    if tri_count == 0u64 {
+        return .Ok(())
+    }
+    let vertex_count = result.positions.len()
+    for i in 0..vertex_count {
+        let p = result.positions[i]
+        if !finite3(p) {
+            return .Err(validation(cmd, "result validation failed: non-finite position"))
+        }
+    }
+    for i in 0..tri_count {
+        let t = result.triangles[i]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            if t[k].to_u64() >= vertex_count {
+                return .Err(validation(cmd, "result validation failed: triangle vertex index out of range"))
+            }
+            k += 1u64
+        }
+    }
+    if result.material_indices.len() > 0u64 && result.material_indices.len() != tri_count {
+        return .Err(validation(cmd, "result validation failed: material count does not match triangle count"))
+    }
+    if result.uvs.len() > 0u64 {
+        let expected_corner: u64 = match ba_commands.jv.mul_u64(tri_count, 3u64) {
+            .Some(v) => v
+            .None => 0u64
+        }
+        let per_corner = expected_corner > 0u64 && result.uvs.len() == expected_corner
+        let per_vertex = result.uvs.len() == vertex_count
+        if !per_corner && !per_vertex {
+            return .Err(validation(cmd, "result validation failed: UV count does not match geometry"))
+        }
+        for i in 0..result.uvs.len() {
+            let uv = result.uvs[i]
+            if !std.f64.is_finite(uv[0].to_f64()) || !std.f64.is_finite(uv[1].to_f64()) {
+                return .Err(validation(cmd, "result validation failed: non-finite UV"))
+            }
+        }
+    }
+    if slot_count == 0u64 {
+        for i in 0..result.material_indices.len() {
+            let material = result.material_indices[i]
+            if material != 0u32 {
+                return .Err(internal_error(cmd, "result references material $material but the mesh has no material slots"))
+            }
+        }
+    } else {
+        for i in 0..result.material_indices.len() {
+            let material = result.material_indices[i]
+            if material.to_u64() >= slot_count {
+                return .Err(internal_error(cmd, "result material index $material exceeds $slot_count material slots"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn append_slot(mut e: ba_commands.dom.NativeEngine, mesh: ba_commands.dom.Handle, slot: Option<ba_commands.dom.Handle>) -> Result<(), ba_commands.dom.ShimError> {
+    match slot {
+        .Some(material) => {
+            e.append_material(mesh, material)
+        }
+        .None => {
+            let mats = e.items(ba_commands.dom.Kind.Material)
+            let existing: Option<ba_commands.dom.Handle> = if mats.len() > 0u64 {
+                .Some(mats[0])
+            } else {
+                .None
+            }
+            let filler = match existing {
+                .Some(m) => m
+                .None => e.create(ba_commands.dom.Kind.Material, "Material")?
+            }
+            e.append_material(mesh, filler)?
+            let slots = e.material_slots(mesh)?
+            let index = std.u64.saturating_sub(slots.len(), 1u64)
+            e.set_material_slot(mesh, index, .None)?
+            if existing is .None {
+                e.remove(filler)?
+            }
+            .Ok(())
+        }
+    }
+}
+
+pub fn swap_mesh(mut staged: ba_commands.dom.NativeEngine, object: ba_commands.dom.Handle, mesh: ba_commands.dom.Handle, geometry: ba_commands.dom.MeshGeometry, uvs: [f32], uv_name: str, append_slots: [Option<ba_commands.dom.Handle>]) -> Result<(), ba_commands.dom.ShimError> {
+    let name = staged.name_of(mesh)?
+    let shown = staged.material_slots(object)?.len()
+    let own = staged.material_slots(mesh)?
+    let fake_user = staged.get_json(mesh, "use_fake_user")?
+    let keys = staged.idprop_keys(mesh)?
+    let properties: Vec<(str, std.json.Value)> = Vec.new<(str, std.json.Value)>()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let got = staged.idprop_get(mesh, key)
+        match got {
+            .Ok(v) => {
+                properties.push((key, v))
+            }
+            .Err(_) => { }
+        }
+    }
+    let fresh_name: str = if name.is_empty() {
+        "Mesh"
+    } else {
+        name.clone()
+    }
+    let fresh = staged.create(ba_commands.dom.Kind.Mesh, fresh_name)?
+    for slot in 0..shown {
+        let own_slot: Option<ba_commands.dom.Handle> = if slot < own.len() {
+            own[slot]
+        } else {
+            .None
+        }
+        append_slot(mut staged, fresh, own_slot)?
+    }
+    for i in 0..append_slots.len() {
+        let sopt = append_slots[i]
+        append_slot(mut staged, fresh, sopt)?
+    }
+    ba_commands.dom.mesh_replace(mut staged, fresh, geometry)?
+    if uvs.len() > 0u64 {
+        ba_commands.dom.foreach_set_floats(mut staged, fresh, "uv_layers", "${uv_name}.uv", uvs)?
+    }
+    for i in 0..properties.len() {
+        let key = properties[i].0.clone()
+        let val = properties[i].1.clone()
+        let res = staged.idprop_set(fresh, key, move val)
+        match res {
+            .Ok(_) => { }
+            .Err(_) => { }
+        }
+    }
+    if json_is_true(fake_user) {
+        staged.set_json(fresh, "use_fake_user", fake_user)?
+    }
+    staged.set_ptr(object, "data", .Some(fresh))?
+    staged.remove(mesh)?
+    if !name.is_empty() {
+        let nv = ba_commands.jv.str_v(name)
+        staged.set_json(fresh, "name", nv)?
+    }
+    .Ok(())
+}
+
+pub fn commit_result(mut e: ba_commands.dom.NativeEngine, name: str, target: Operand, result: ba_commands.svc.types.TriMesh, append_slots: [Option<ba_commands.dom.Handle>], uv_name: str, cmd: str) -> Result<(u64, u64), ba_protocol.CommandError> {
+    let object = target.object
+    let mesh = target.data
+    let inverse = target.inverse
+    let empty = result.triangles.len() == 0u64
+    let order: [u64; 3] = if ba_commands.math.Mat4.det(inverse) < 0.0 {
+        [0u64, 2u64, 1u64]
+    } else {
+        [0u64, 1u64, 2u64]
+    }
+    let geometry = ba_commands.dom.MeshGeometry.empty()
+    let uvs: Vec<f32> = Vec.new<f32>()
+    if !empty {
+        for i in 0..result.positions.len() {
+            let p = result.positions[i]
+            let lp = ba_commands.math.Vec3.from_f32(p)
+            let local = ba_commands.math.Mat4.transform_point(inverse, lp)
+            let arr = ba_commands.math.Vec3.to_f32(local)
+            if !finite3(arr) {
+                return .Err(validation(cmd, "result coordinates cannot be represented in the object's local space"))
+            }
+            geometry.positions.push(arr)
+        }
+        geometry.face_offsets.push(0i32)
+        for ti in 0..result.triangles.len() {
+            let tri = result.triangles[ti]
+            let k: u64 = 0u64
+            while k < 3u64 {
+                let corner = tri[order[k]]
+                let idx_i32 = checked_i32(corner.to_u64(), "vertex index", cmd)?
+                geometry.corner_verts.push(idx_i32)
+                k += 1u64
+            }
+            let count_i32 = checked_i32(geometry.corner_verts.len(), "corner count", cmd)?
+            geometry.face_offsets.push(count_i32)
+        }
+        geometry.sharp_face = Vec.filled<bool>(result.triangles.len(), false)
+        for i in 0..result.material_indices.len() {
+            let mi = checked_i32(result.material_indices[i].to_u64(), "material index", cmd)?
+            geometry.material_indices.push(mi)
+        }
+        let tri_n = result.triangles.len()
+        let uv_n = result.uvs.len()
+        let expected_corner: u64 = match ba_commands.jv.mul_u64(tri_n, 3u64) {
+            .Some(v) => v
+            .None => 0u64
+        }
+        let per_corner = expected_corner > 0u64 && uv_n == expected_corner
+        let per_vertex = uv_n > 0u64 && uv_n == result.positions.len()
+        if per_corner {
+            for ti in 0..tri_n {
+                let base = ti * 3u64
+                let k: u64 = 0u64
+                while k < 3u64 {
+                    let uv = result.uvs[base + order[k]]
+                    uvs.push(uv[0])
+                    uvs.push(uv[1])
+                    k += 1u64
+                }
+            }
+        } else if per_vertex {
+            for ti in 0..tri_n {
+                let tri = result.triangles[ti]
+                let k: u64 = 0u64
+                while k < 3u64 {
+                    let vi = tri[order[k]].to_u64()
+                    if vi < uv_n {
+                        let uv = result.uvs[vi]
+                        uvs.push(uv[0])
+                        uvs.push(uv[1])
+                    } else {
+                        uvs.push(0.0)
+                        uvs.push(0.0)
+                    }
+                    k += 1u64
+                }
+            }
+        }
+    }
+    let final_uv_name: str = if uv_name.is_empty() {
+        "UVMap"
+    } else {
+        uv_name.clone()
+    }
+    let cp: ba_commands.dom.Checkpoint = e.checkpoint()
+    let swap_res = swap_mesh(mut e, object, mesh, geometry, uvs.view_of(), final_uv_name, append_slots)
+    match swap_res {
+        .Ok(_) => { }
+        .Err(err) => {
+            let restore_res = e.restore(cp)
+            match restore_res {
+                .Ok(_) => { }
+                .Err(_) => { }
+            }
+            return .Err(state_error(cmd, "replacing mesh '$name': ${err.message}")
+                .with_hint("The mesh must be local and used by this object alone."))
+        }
+    }
+    .Ok((geometry.positions.len(), result.triangles.len()))
+}
+
+pub fn on_gpu<T>(config: ba_protocol.BaConfig, cmd: str, what: str, compute: () -> Result<T, ba_protocol.CommandError>) -> Result<(T, std.json.Value), ba_protocol.CommandError> {
+    // GPU admission is owned by the service layer (RemeshGpuSvc); this helper executes the
+    // compute closure and returns an empty admission report.
+    let out: T = compute()?
+    let report: std.json.Value = ba_commands.jv.obj()
+    .Ok((out, report))
+}
+
+pub fn voxel_mm(value: f64, key: str, cmd: str) -> Result<f32, ba_protocol.CommandError> {
+    let single = value.to_f32()
+    if !std.f64.is_finite(single.to_f64()) || (value > 0.0 && single == 0.0) {
+        return .Err(validation(cmd, "'$key' is outside the range of sizes in millimetres"))
+    }
+    .Ok(single)
+}
+
+pub fn response_with(name: str, vertices: u64, triangles: u64, extra: std.json.Value) -> std.json.Value {
+    let out = response(name, vertices, triangles)
+    ba_commands.jv.deep_merge(mut out, extra)
+    out
+}
+
+pub fn response(name: str, vertices: u64, triangles: u64) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    let nv = ba_commands.jv.str_v(name)
+    ba_commands.jv.set(mut out, "object", move nv)
+    let vv = ba_commands.jv.u64_v(vertices)
+    ba_commands.jv.set(mut out, "vertices", move vv)
+    let tv = ba_commands.jv.u64_v(triangles)
+    ba_commands.jv.set(mut out, "triangles", move tv)
+    out
+}

@@ -1,0 +1,709 @@
+namespace ba_anim.blend
+
+// Typed .blend snapshots decoded through ba_blend and converted to the
+// ba_anim.blend snapshot types.
+
+priv fn bdc_attribute_values_from_blend(move b: ba_blend.AttributeValues) -> AttributeValues {
+    match move b {
+        .Bool{ values: p0 } => AttributeValues.Bool { values: p0 },
+        .Int{ values: p0 } => AttributeValues.Int { values: p0 },
+        .Float{ values: p0 } => AttributeValues.Float { values: p0 },
+        .Vector{ values: p0 } => AttributeValues.Vector { values: p0 },
+    }
+}
+
+priv fn bdc_custom_normals_from_blend(move b: ba_blend.CustomNormals) -> CustomNormals {
+    match move b {
+        .Float{ domain: p0, values: p1 } => CustomNormals.Float { domain: bdc_mesh_domain_from_blend(p0), values: p1 },
+        .Encoded{ domain: p0, values: p1 } => CustomNormals.Encoded { domain: bdc_mesh_domain_from_blend(p0), values: p1 },
+    }
+}
+
+priv fn bdc_light_type_from_blend(b: ba_blend.LightType) -> LightType {
+    match b {
+        .Point => LightType.Point,
+        .Sun => LightType.Sun,
+        .Spot => LightType.Spot,
+        .Area => LightType.Area,
+        .Other(x) => LightType.Other(x),
+    }
+}
+
+priv fn bdc_mesh_domain_from_blend(b: ba_blend.MeshDomain) -> MeshDomain {
+    match b {
+        .Point => MeshDomain.Point,
+        .Edge => MeshDomain.Edge,
+        .Face => MeshDomain.Face,
+        .Corner => MeshDomain.Corner,
+        .Other => MeshDomain.Other,
+    }
+}
+
+priv fn bdc_sensor_fit_from_blend(b: ba_blend.SensorFit) -> SensorFit {
+    match b {
+        .Auto => SensorFit.Auto,
+        .Horizontal => SensorFit.Horizontal,
+        .Vertical => SensorFit.Vertical,
+    }
+}
+
+priv fn bdc_socket_value_from_blend(move b: ba_blend.SocketValue) -> SocketValue {
+    match move b {
+        .None => SocketValue.None,
+        .Float(x) => SocketValue.Float(x),
+        .Vector(x) => SocketValue.Vector(x),
+        .Color(x) => SocketValue.Color(x),
+        .Int(x) => SocketValue.Int(x),
+        .Bool(x) => SocketValue.Bool(x),
+        .String(x) => SocketValue.String(x),
+        .Image(x) => SocketValue.Image(x),
+        .Object(x) => SocketValue.Object(x),
+        .Material(x) => SocketValue.Material(x),
+        .Texture(x) => SocketValue.Texture(x),
+        .Menu(x) => SocketValue.Menu(x),
+    }
+}
+
+priv fn bdc_action_from_blend(move b: ba_blend.Action) -> Action {
+    let xs_fcurves = Vec.with_capacity(b.fcurves.len())
+    for x in move b.fcurves {
+        xs_fcurves.push(bdc_fcurve_from_blend(x))
+    }
+    let xs_slots = Vec.with_capacity(b.slots.len())
+    for x in move b.slots {
+        xs_slots.push(bdc_action_slot_from_blend(x))
+    }
+    let xs_layers = Vec.with_capacity(b.layers.len())
+    for x in move b.layers {
+        xs_layers.push(bdc_action_layer_from_blend(x))
+    }
+    return Action {
+        old: b.old, name: b.name, frame_start: b.frame_start, frame_end: b.frame_end, idroot: b.idroot, fcurves: xs_fcurves, slots: xs_slots, layers: xs_layers
+    }
+}
+
+priv fn bdc_action_channel_bag_from_blend(move b: ba_blend.ActionChannelBag) -> ActionChannelBag {
+    let xs_groups = Vec.with_capacity(b.groups.len())
+    for x in move b.groups {
+        xs_groups.push(bdc_action_group_from_blend(x))
+    }
+    let xs_fcurves = Vec.with_capacity(b.fcurves.len())
+    for x in move b.fcurves {
+        xs_fcurves.push(bdc_fcurve_from_blend(x))
+    }
+    return ActionChannelBag {
+        old: b.old, name: b.name, slot_handle: b.slot_handle, groups: xs_groups, fcurves: xs_fcurves
+    }
+}
+
+priv fn bdc_action_group_from_blend(move b: ba_blend.ActionGroup) -> ActionGroup {
+    return ActionGroup {
+        old: b.old, name: b.name, fcurve_range_start: b.fcurve_range_start, fcurve_range_length: b.fcurve_range_length
+    }
+}
+
+priv fn bdc_action_layer_from_blend(move b: ba_blend.ActionLayer) -> ActionLayer {
+    let xs_strips = Vec.with_capacity(b.strips.len())
+    for x in move b.strips {
+        xs_strips.push(bdc_action_strip_from_blend(x))
+    }
+    return ActionLayer {
+        old: b.old, name: b.name, influence: b.influence, flags: b.flags, mix_mode: b.mix_mode, strips: xs_strips
+    }
+}
+
+priv fn bdc_action_slot_from_blend(move b: ba_blend.ActionSlot) -> ActionSlot {
+    return ActionSlot {
+        old: b.old, name: b.name, idtype: b.idtype, handle: b.handle, flag: b.flag
+    }
+}
+
+priv fn bdc_action_strip_from_blend(move b: ba_blend.ActionStrip) -> ActionStrip {
+    let xs_channelbags = Vec.with_capacity(b.channelbags.len())
+    for x in move b.channelbags {
+        xs_channelbags.push(bdc_action_channel_bag_from_blend(x))
+    }
+    return ActionStrip {
+        old: b.old, strip_type: b.strip_type, data_index: b.data_index, frame_start: b.frame_start, frame_end: b.frame_end, frame_offset: b.frame_offset, channelbags: xs_channelbags
+    }
+}
+
+priv fn bdc_anim_data_from_blend(move b: ba_blend.AnimData) -> AnimData {
+    let xs_tracks = Vec.with_capacity(b.tracks.len())
+    for x in move b.tracks {
+        xs_tracks.push(bdc_nla_track_from_blend(x))
+    }
+    return AnimData {
+        action: b.action, slot_handle: b.slot_handle, influence: b.influence, blend_mode: b.blend_mode, extend_mode: b.extend_mode, flags: b.flags, tracks: xs_tracks
+    }
+}
+
+priv fn bdc_armature_from_blend(move b: ba_blend.Armature) -> Armature {
+    let xs_bones = Vec.with_capacity(b.bones.len())
+    for x in move b.bones {
+        xs_bones.push(bdc_bone_from_blend(x))
+    }
+    return Armature {
+        old: b.old, name: b.name, flag: b.flag, bones: xs_bones, roots: b.roots
+    }
+}
+
+priv fn bdc_bone_from_blend(move b: ba_blend.Bone) -> Bone {
+    return Bone {
+        old: b.old, name: b.name, parent: b.parent, parent_old: b.parent_old, children: b.children, head: b.head, tail: b.tail, roll: b.roll, arm_head: b.arm_head, arm_tail: b.arm_tail, arm_roll: b.arm_roll, rest: b.rest, bone_mat: b.bone_mat, length: b.length, flag: b.flag, segments: b.segments, inherit_scale_mode: b.inherit_scale_mode
+    }
+}
+
+priv fn bdc_bump_from_blend(move b: ba_blend.Bump) -> Bump {
+    return Bump {
+        old: b.old, name: b.name, invert: b.invert, strength: b.strength, distance: b.distance, filter_width: b.filter_width, height: b.height, normal: b.normal
+    }
+}
+
+priv fn bdc_camera_from_blend(move b: ba_blend.Camera) -> Camera {
+    return Camera {
+        old: b.old, name: b.name, kind: b.kind, ty: b.ty, camera_type: b.camera_type, lens: b.lens, sensor_x: b.sensor_x, sensor_y: b.sensor_y, sensor_width: b.sensor_width, sensor_height: b.sensor_height, sensor_fit: bdc_sensor_fit_from_blend(b.sensor_fit), shift_x: b.shift_x, shift_y: b.shift_y, shiftx: b.shiftx, shifty: b.shifty, clip_start: b.clip_start, clip_end: b.clip_end, clipsta: b.clipsta, clipend: b.clipend, ortho_scale: b.ortho_scale, use_dof: b.use_dof, focus_object: b.focus_object, focus_object_name: b.focus_object_name, focus_subtarget: b.focus_subtarget, focus_distance: b.focus_distance, aperture_fstop: b.aperture_fstop, aperture_rotation: b.aperture_rotation, aperture_ratio: b.aperture_ratio, aperture_blades: b.aperture_blades, dof: bdc_dof_settings_from_blend(b.dof)
+    }
+}
+
+priv fn bdc_color_attribute_from_blend(move b: ba_blend.ColorAttribute) -> ColorAttribute {
+    return ColorAttribute {
+        name: b.name, domain: bdc_mesh_domain_from_blend(b.domain), values: b.values
+    }
+}
+
+priv fn bdc_color_ramp_from_blend(move b: ba_blend.ColorRamp) -> ColorRamp {
+    let xs_stops = Vec.with_capacity(b.stops.len())
+    for x in move b.stops {
+        xs_stops.push(bdc_ramp_stop_from_blend(x))
+    }
+    return ColorRamp {
+        old: b.old, name: b.name, storage_old: b.storage_old, interpolation: b.interpolation, hue_interpolation: b.hue_interpolation, color_mode: b.color_mode, active: b.active, stops: xs_stops
+    }
+}
+
+priv fn bdc_constraint_from_blend(move b: ba_blend.Constraint) -> Constraint {
+    return Constraint {
+        name: b.name, kind: b.kind, flags: b.flags, influence: b.influence, owner_space: b.owner_space, target_space: b.target_space, target: b.target, subtarget: b.subtarget, head_tail: b.head_tail, data_flags: b.data_flags, inverse: b.inverse, min: b.min, max: b.max, track_axis: b.track_axis, up_axis: b.up_axis, pole_target: b.pole_target, pole_subtarget: b.pole_subtarget, pole_angle: b.pole_angle, chain_length: b.chain_length, iterations: b.iterations, mix_mode: b.mix_mode, euler_order: b.euler_order, power: b.power
+    }
+}
+
+priv fn bdc_cycles_from_blend(move b: ba_blend.Cycles) -> Cycles {
+    return Cycles {
+        before_mode: b.before_mode, after_mode: b.after_mode, before_cycles: b.before_cycles, after_cycles: b.after_cycles, flag: b.flag, influence: b.influence, sfra: b.sfra, efra: b.efra, blendin: b.blendin, blendout: b.blendout
+    }
+}
+
+priv fn bdc_dof_settings_from_blend(move b: ba_blend.DofSettings) -> DofSettings {
+    return DofSettings {
+        enabled: b.enabled, focus_object: b.focus_object, focus_object_name: b.focus_object_name, focus_subtarget: b.focus_subtarget, focus_distance: b.focus_distance, aperture_fstop: b.aperture_fstop, aperture_rotation: b.aperture_rotation, aperture_ratio: b.aperture_ratio, aperture_blades: b.aperture_blades
+    }
+}
+
+priv fn bdc_fcurve_from_blend(move b: ba_blend.FCurve) -> FCurve {
+    let opt_cycles: Option<Cycles> = match b.cycles {
+        .Some(x) => .Some(bdc_cycles_from_blend(x))
+        .None => .None,
+    }
+    let xs_keyframes = Vec.with_capacity(b.keyframes.len())
+    for x in move b.keyframes {
+        xs_keyframes.push(bdc_keyframe_from_blend(x))
+    }
+    return FCurve {
+        old: b.old, rna_path: b.rna_path, array_index: b.array_index, group: b.group, flag: b.flag, extend: b.extend, cycles: opt_cycles, keyframes: xs_keyframes
+    }
+}
+
+priv fn bdc_float2_attribute_from_blend(move b: ba_blend.Float2Attribute) -> Float2Attribute {
+    return Float2Attribute {
+        name: b.name, domain: bdc_mesh_domain_from_blend(b.domain), values: b.values
+    }
+}
+
+priv fn bdc_generic_attribute_from_blend(move b: ba_blend.GenericAttribute) -> GenericAttribute {
+    return GenericAttribute {
+        name: b.name, domain: bdc_mesh_domain_from_blend(b.domain), values: bdc_attribute_values_from_blend(b.values), single: b.single
+    }
+}
+
+priv fn bdc_image_texture_from_blend(move b: ba_blend.ImageTexture) -> ImageTexture {
+    return ImageTexture {
+        old: b.old, name: b.name, image_name: b.image_name, image: b.image, image_old: b.image_old, projection: b.projection, interpolation: b.interpolation, extension: b.extension, projection_blend: b.projection_blend, color_space: b.color_space
+    }
+}
+
+priv fn bdc_key_block_from_blend(move b: ba_blend.KeyBlock) -> KeyBlock {
+    return KeyBlock {
+        name: b.name, positions: b.positions, relative: b.relative, value: b.value, slider_min: b.slider_min, slider_max: b.slider_max, position: b.position, interpolation: b.interpolation, muted: b.muted, vertex_group: b.vertex_group
+    }
+}
+
+priv fn bdc_keyframe_from_blend(move b: ba_blend.Keyframe) -> Keyframe {
+    return Keyframe {
+        frame: b.frame, value: b.value, co: b.co, handle_left: b.handle_left, handle_right: b.handle_right, interpolation: b.interpolation, handle_left_type: b.handle_left_type, handle_right_type: b.handle_right_type, easing: b.easing, back: b.back, amplitude: b.amplitude, period: b.period, sampled: b.sampled
+    }
+}
+
+priv fn bdc_light_from_blend(move b: ba_blend.Light) -> Light {
+    return Light {
+        old: b.old, name: b.name, kind: b.kind, ty: bdc_light_type_from_blend(b.ty), light_type: b.light_type, energy: b.energy, exposure: b.exposure, temperature: b.temperature, color: b.color, rgb: b.rgb, r: b.r, g: b.g, b: b.b, radius: b.radius, spot_size: b.spot_size, spot_blend: b.spot_blend, spotsize: b.spotsize, spotblend: b.spotblend, sun_angle: b.sun_angle, area_shape: b.area_shape, area_shape_id: b.area_shape_id, area_size: b.area_size, area_size_x: b.area_size_x, area_size_y: b.area_size_y, area_size_z: b.area_size_z, area_spread: b.area_spread, use_shadow: b.use_shadow, use_soft_falloff: b.use_soft_falloff, use_temperature: b.use_temperature, normalized: b.normalized, use_nodes: b.use_nodes, mode: b.mode
+    }
+}
+
+priv fn bdc_link_from_blend(move b: ba_blend.Link) -> Link {
+    return Link {
+        old: b.old, from_node: b.from_node, to_node: b.to_node, from_socket: b.from_socket, to_socket: b.to_socket, from_node_name: b.from_node_name, to_node_name: b.to_node_name, from_socket_name: b.from_socket_name, to_socket_name: b.to_socket_name, from_socket_identifier: b.from_socket_identifier, to_socket_identifier: b.to_socket_identifier, flag: b.flag, multi_input_index: b.multi_input_index, muted: b.muted
+    }
+}
+
+priv fn bdc_mapping_from_blend(move b: ba_blend.Mapping) -> Mapping {
+    return Mapping {
+        old: b.old, name: b.name, mapping_type: b.mapping_type, vector: b.vector, location: b.location, rotation: b.rotation, scale: b.scale
+    }
+}
+
+priv fn bdc_material_from_blend(move b: ba_blend.Material) -> Material {
+    let opt_node_tree: Option<NodeTree> = match b.node_tree {
+        .Some(x) => .Some(bdc_node_tree_from_blend(x))
+        .None => .None,
+    }
+    return Material {
+        old: b.old, name: b.name, r: b.r, g: b.g, b: b.b, a: b.a, base_color: b.base_color, metallic: b.metallic, roughness: b.roughness, use_nodes: b.use_nodes, node_tree: opt_node_tree
+    }
+}
+
+priv fn bdc_mesh_from_blend(move b: ba_blend.Mesh) -> Mesh {
+    let xs_uv_maps = Vec.with_capacity(b.uv_maps.len())
+    for x in move b.uv_maps {
+        xs_uv_maps.push(bdc_float2_attribute_from_blend(x))
+    }
+    let xs_float2_attributes = Vec.with_capacity(b.float2_attributes.len())
+    for x in move b.float2_attributes {
+        xs_float2_attributes.push(bdc_float2_attribute_from_blend(x))
+    }
+    let opt_custom_normals: Option<CustomNormals> = match b.custom_normals {
+        .Some(x) => .Some(bdc_custom_normals_from_blend(x))
+        .None => .None,
+    }
+    let xs_colors = Vec.with_capacity(b.colors.len())
+    for x in move b.colors {
+        xs_colors.push(bdc_color_attribute_from_blend(x))
+    }
+    return Mesh {
+        old: b.old, name: b.name, positions: b.positions, edges: b.edges, corner_verts: b.corner_verts, corner_edges: b.corner_edges, face_offsets: b.face_offsets, uvs: b.uvs, active_uv_index: b.active_uv_index, uv_maps: xs_uv_maps, float2_attributes: xs_float2_attributes, material_indices: b.material_indices, sharp_face: b.sharp_face, sharp_edge: b.sharp_edge, vertex_groups: b.vertex_groups, weights: b.weights, custom_normals: opt_custom_normals, normals: b.normals, colors: xs_colors
+    }
+}
+
+priv fn bdc_mix_from_blend(move b: ba_blend.Mix) -> Mix {
+    return Mix {
+        old: b.old, name: b.name, data_type: b.data_type, factor_mode: b.factor_mode, clamp_factor: b.clamp_factor, clamp_result: b.clamp_result, blend_type: b.blend_type, factor: b.factor, factor_vector: b.factor_vector, a_float: b.a_float, b_float: b.b_float, a_vector: b.a_vector, b_vector: b.b_vector, a_color: b.a_color, b_color: b.b_color
+    }
+}
+
+priv fn bdc_nla_strip_from_blend(move b: ba_blend.NlaStrip) -> NlaStrip {
+    return NlaStrip {
+        action: b.action, slot_handle: b.slot_handle, start: b.start, end: b.end, actstart: b.actstart, actend: b.actend, repeat: b.repeat, scale: b.scale, influence: b.influence, blend_mode: b.blend_mode, extend_mode: b.extend_mode, flags: b.flags, blend_in: b.blend_in, blend_out: b.blend_out
+    }
+}
+
+priv fn bdc_nla_track_from_blend(move b: ba_blend.NlaTrack) -> NlaTrack {
+    let xs_strips = Vec.with_capacity(b.strips.len())
+    for x in move b.strips {
+        xs_strips.push(bdc_nla_strip_from_blend(x))
+    }
+    return NlaTrack {
+        flags: b.flags, strips: xs_strips
+    }
+}
+
+priv fn bdc_node_from_blend(move b: ba_blend.Node) -> Node {
+    let xs_inputs = Vec.with_capacity(b.inputs.len())
+    for x in move b.inputs {
+        xs_inputs.push(bdc_socket_from_blend(x))
+    }
+    let xs_outputs = Vec.with_capacity(b.outputs.len())
+    for x in move b.outputs {
+        xs_outputs.push(bdc_socket_from_blend(x))
+    }
+    let opt_principled: Option<PrincipledBsdf> = match b.principled {
+        .Some(x) => .Some(bdc_principled_bsdf_from_blend(x))
+        .None => .None,
+    }
+    let opt_noise: Option<Noise> = match b.noise {
+        .Some(x) => .Some(bdc_noise_from_blend(x))
+        .None => .None,
+    }
+    let opt_wave: Option<Wave> = match b.wave {
+        .Some(x) => .Some(bdc_wave_from_blend(x))
+        .None => .None,
+    }
+    let opt_image: Option<ImageTexture> = match b.image {
+        .Some(x) => .Some(bdc_image_texture_from_blend(x))
+        .None => .None,
+    }
+    let opt_color_ramp: Option<ColorRamp> = match b.color_ramp {
+        .Some(x) => .Some(bdc_color_ramp_from_blend(x))
+        .None => .None,
+    }
+    let opt_bump: Option<Bump> = match b.bump {
+        .Some(x) => .Some(bdc_bump_from_blend(x))
+        .None => .None,
+    }
+    let opt_mix: Option<Mix> = match b.mix {
+        .Some(x) => .Some(bdc_mix_from_blend(x))
+        .None => .None,
+    }
+    let opt_mapping: Option<Mapping> = match b.mapping {
+        .Some(x) => .Some(bdc_mapping_from_blend(x))
+        .None => .None,
+    }
+    let opt_tex_coord: Option<TexCoord> = match b.tex_coord {
+        .Some(x) => .Some(bdc_tex_coord_from_blend(x))
+        .None => .None,
+    }
+    return Node {
+        old: b.old, name: b.name, idname: b.idname, label: b.label, node_type: b.node_type, identifier: b.identifier, flag: b.flag, location: b.location, width: b.width, height: b.height, custom1: b.custom1, custom2: b.custom2, custom3: b.custom3, custom4: b.custom4, id: b.id, inputs: xs_inputs, outputs: xs_outputs, principled: opt_principled, noise: opt_noise, wave: opt_wave, image: opt_image, color_ramp: opt_color_ramp, bump: opt_bump, mix: opt_mix, mapping: opt_mapping, tex_coord: opt_tex_coord
+    }
+}
+
+priv fn bdc_node_tree_from_blend(move b: ba_blend.NodeTree) -> NodeTree {
+    let xs_nodes = Vec.with_capacity(b.nodes.len())
+    for x in move b.nodes {
+        xs_nodes.push(bdc_node_from_blend(x))
+    }
+    let xs_links = Vec.with_capacity(b.links.len())
+    for x in move b.links {
+        xs_links.push(bdc_link_from_blend(x))
+    }
+    return NodeTree {
+        old: b.old, name: b.name, idname: b.idname, description: b.description, tree_type: b.tree_type, owner_id: b.owner_id, nodes: xs_nodes, links: xs_links
+    }
+}
+
+priv fn bdc_noise_from_blend(move b: ba_blend.Noise) -> Noise {
+    return Noise {
+        old: b.old, name: b.name, dimensions: b.dimensions, noise_type: b.noise_type, normalize: b.normalize, vector: b.vector, scale: b.scale, detail: b.detail, roughness: b.roughness, lacunarity: b.lacunarity, offset: b.offset, gain: b.gain, distortion: b.distortion
+    }
+}
+
+priv fn bdc_pose_from_blend(move b: ba_blend.Pose) -> Pose {
+    let xs_channels = Vec.with_capacity(b.channels.len())
+    for x in move b.channels {
+        xs_channels.push(bdc_pose_channel_from_blend(x))
+    }
+    return Pose {
+        channels: xs_channels
+    }
+}
+
+priv fn bdc_pose_channel_from_blend(move b: ba_blend.PoseChannel) -> PoseChannel {
+    let xs_constraints = Vec.with_capacity(b.constraints.len())
+    for x in move b.constraints {
+        xs_constraints.push(bdc_constraint_from_blend(x))
+    }
+    return PoseChannel {
+        name: b.name, location: b.location, rotation_euler: b.rotation_euler, rotation_quaternion: b.rotation_quaternion, axis: b.axis, angle: b.angle, rotation_mode: b.rotation_mode, scale: b.scale, constraints: xs_constraints
+    }
+}
+
+priv fn bdc_principled_bsdf_from_blend(move b: ba_blend.PrincipledBsdf) -> PrincipledBsdf {
+    let xs_inputs = Vec.with_capacity(b.inputs.len())
+    for x in move b.inputs {
+        xs_inputs.push(bdc_socket_from_blend(x))
+    }
+    return PrincipledBsdf {
+        old: b.old, name: b.name, base_color: b.base_color, metallic: b.metallic, roughness: b.roughness, ior: b.ior, alpha: b.alpha, normal: b.normal, weight: b.weight, diffuse_roughness: b.diffuse_roughness, subsurface_weight: b.subsurface_weight, subsurface_radius: b.subsurface_radius, subsurface_scale: b.subsurface_scale, subsurface_ior: b.subsurface_ior, subsurface_anisotropy: b.subsurface_anisotropy, specular_ior_level: b.specular_ior_level, specular_tint: b.specular_tint, anisotropic: b.anisotropic, anisotropic_rotation: b.anisotropic_rotation, tangent: b.tangent, transmission_weight: b.transmission_weight, transmission_dispersion: b.transmission_dispersion, transmission_dispersion_scale: b.transmission_dispersion_scale, transmission_dispersion_abbe_number: b.transmission_dispersion_abbe_number, coat_weight: b.coat_weight, coat_roughness: b.coat_roughness, coat_ior: b.coat_ior, coat_tint: b.coat_tint, coat_normal: b.coat_normal, sheen_weight: b.sheen_weight, sheen_roughness: b.sheen_roughness, sheen_tint: b.sheen_tint, emission_color: b.emission_color, emission_strength: b.emission_strength, thin_wall: b.thin_wall, thin_film_thickness: b.thin_film_thickness, thin_film_ior: b.thin_film_ior, inputs: xs_inputs
+    }
+}
+
+priv fn bdc_ramp_stop_from_blend(move b: ba_blend.RampStop) -> RampStop {
+    return RampStop {
+        position: b.position, pos: b.pos, color: b.color
+    }
+}
+
+priv fn bdc_shape_keys_from_blend(move b: ba_blend.ShapeKeys) -> ShapeKeys {
+    let xs_blocks = Vec.with_capacity(b.blocks.len())
+    for x in move b.blocks {
+        xs_blocks.push(bdc_key_block_from_blend(x))
+    }
+    return ShapeKeys {
+        old: b.old, name: b.name, relative: b.relative, time: b.time, basis: b.basis, blocks: xs_blocks
+    }
+}
+
+priv fn bdc_socket_from_blend(move b: ba_blend.Socket) -> Socket {
+    return Socket {
+        old: b.old, identifier: b.identifier, name: b.name, idname: b.idname, type_code: b.type_code, flag: b.flag, in_out: b.in_out, is_input: b.is_input, is_output: b.is_output, linked: b.linked, default: bdc_socket_value_from_blend(b.default)
+    }
+}
+
+priv fn bdc_tex_coord_from_blend(move b: ba_blend.TexCoord) -> TexCoord {
+    return TexCoord {
+        old: b.old, name: b.name, object: b.object, object_name: b.object_name, from_instancer: b.from_instancer
+    }
+}
+
+priv fn bdc_wave_from_blend(move b: ba_blend.Wave) -> Wave {
+    return Wave {
+        old: b.old, name: b.name, wave_type: b.wave_type, bands_direction: b.bands_direction, rings_direction: b.rings_direction, wave_profile: b.wave_profile, scale: b.scale, distortion: b.distortion, detail: b.detail, detail_scale: b.detail_scale, detail_roughness: b.detail_roughness, phase_offset: b.phase_offset
+    }
+}
+
+priv fn bdc_mesh_to_blend(move b: Mesh) -> ba_blend.Mesh {
+    let xs_uv_maps = Vec.with_capacity(b.uv_maps.len())
+    for x in move b.uv_maps {
+        xs_uv_maps.push(bdc_float2_attribute_to_blend(x))
+    }
+    let xs_float2_attributes = Vec.with_capacity(b.float2_attributes.len())
+    for x in move b.float2_attributes {
+        xs_float2_attributes.push(bdc_float2_attribute_to_blend(x))
+    }
+    let opt_custom_normals: Option<ba_blend.CustomNormals> = match b.custom_normals {
+        .Some(x) => .Some(bdc_custom_normals_to_blend(x))
+        .None => .None,
+    }
+    let xs_colors = Vec.with_capacity(b.colors.len())
+    for x in move b.colors {
+        xs_colors.push(bdc_color_attribute_to_blend(x))
+    }
+    return ba_blend.Mesh {
+        old: b.old, name: b.name, positions: b.positions, edges: b.edges, corner_verts: b.corner_verts, corner_edges: b.corner_edges, face_offsets: b.face_offsets, uvs: b.uvs, active_uv_index: b.active_uv_index, uv_maps: xs_uv_maps, float2_attributes: xs_float2_attributes, material_indices: b.material_indices, sharp_face: b.sharp_face, sharp_edge: b.sharp_edge, vertex_groups: b.vertex_groups, weights: b.weights, custom_normals: opt_custom_normals, normals: b.normals, colors: xs_colors
+    }
+}
+
+priv fn bdc_float2_attribute_to_blend(move b: Float2Attribute) -> ba_blend.Float2Attribute {
+    return ba_blend.Float2Attribute {
+        name: b.name, domain: bdc_mesh_domain_to_blend(b.domain), values: b.values
+    }
+}
+
+priv fn bdc_color_attribute_to_blend(move b: ColorAttribute) -> ba_blend.ColorAttribute {
+    return ba_blend.ColorAttribute {
+        name: b.name, domain: bdc_mesh_domain_to_blend(b.domain), values: b.values
+    }
+}
+
+priv fn bdc_custom_normals_to_blend(move b: CustomNormals) -> ba_blend.CustomNormals {
+    match move b {
+        .Float{ domain: p0, values: p1 } => ba_blend.CustomNormals.Float { domain: bdc_mesh_domain_to_blend(p0), values: p1 },
+        .Encoded{ domain: p0, values: p1 } => ba_blend.CustomNormals.Encoded { domain: bdc_mesh_domain_to_blend(p0), values: p1 },
+    }
+}
+
+priv fn bdc_mesh_domain_to_blend(b: MeshDomain) -> ba_blend.MeshDomain {
+    match b {
+        .Point => ba_blend.MeshDomain.Point,
+        .Edge => ba_blend.MeshDomain.Edge,
+        .Face => ba_blend.MeshDomain.Face,
+        .Corner => ba_blend.MeshDomain.Corner,
+        .Other => ba_blend.MeshDomain.Other,
+    }
+}
+
+pub fn rig_driver_curve(value: Value) -> Option<FCurve> {
+    match ba_blend.rig_driver_curve(value.raw) {
+        .Some(c) => .Some(bdc_fcurve_from_blend(move c)),
+        .None => .None,
+    }
+}
+
+pub fn rig_action(value: Value) -> Option<Action> {
+    match ba_blend.rig_action(value.raw) {
+        .Some(a) => .Some(bdc_action_from_blend(move a)),
+        .None => .None,
+    }
+}
+
+pub fn rig_anim_data(owner: Value) -> Option<AnimData> {
+    match ba_blend.rig_anim_data(owner.raw) {
+        .Some(a) => .Some(bdc_anim_data_from_blend(move a)),
+        .None => .None,
+    }
+}
+
+pub fn rig_armature(v: Value) -> Armature {
+    let list = ba_blend.Blend.armatures(v.file.raw)
+    for a in move list {
+        if a.old == v.old {
+            return bdc_armature_from_blend(move a)
+        }
+    }
+    let out = Armature {}
+    out.old = v.old
+    out.name = v.id_name()
+    return out
+}
+
+pub fn blend_armatures(f: Blend) -> Vec<Armature> {
+    let out = Vec.new<Armature>()
+    let list = ba_blend.Blend.armatures(f.raw)
+    for a in move list {
+        out.push(bdc_armature_from_blend(move a))
+    }
+    return out
+}
+
+pub fn blend_actions(f: Blend) -> Vec<Action> {
+    let out = Vec.new<Action>()
+    let list = ba_blend.Blend.actions(f.raw)
+    for a in move list {
+        out.push(bdc_action_from_blend(move a))
+    }
+    return out
+}
+
+pub fn Blend.armatures(f: Blend) -> Vec<Armature> {
+    return blend_armatures(f)
+}
+
+pub fn Blend.actions(f: Blend) -> Vec<Action> {
+    return blend_actions(f)
+}
+
+pub fn pose_read(object: Value) -> Result<Option<Pose>, BlendError> {
+    match ba_blend.pose_read(object.raw) {
+        .Ok(opt) => {
+            let mapped: Option<Pose> = match opt {
+                .Some(p) => .Some(bdc_pose_from_blend(move p)),
+                .None => .None,
+            }
+            return .Ok(mapped)
+        }
+        .Err(e) => return .Err(blend_err_from(e)),
+    }
+}
+
+pub fn pose_constraints(owner: Value) -> Result<Vec<Constraint>, BlendError> {
+    match ba_blend.pose_constraints(owner.raw) {
+        .Ok(list) => {
+            let out = Vec.with_capacity<Constraint>(list.len())
+            for c in move list {
+                out.push(bdc_constraint_from_blend(move c))
+            }
+            return .Ok(out)
+        }
+        .Err(e) => return .Err(blend_err_from(e)),
+    }
+}
+
+pub fn shape_keys_read(mesh: Value) -> Result<Option<ShapeKeys>, BlendError> {
+    match ba_blend.shape_keys_read(mesh.raw) {
+        .Ok(opt) => {
+            let mapped: Option<ShapeKeys> = match opt {
+                .Some(s) => .Some(bdc_shape_keys_from_blend(move s)),
+                .None => .None,
+            }
+            return .Ok(mapped)
+        }
+        .Err(e) => return .Err(blend_err_from(e)),
+    }
+}
+
+pub fn node_tree_from_value(value: Value) -> NodeTree {
+    return bdc_node_tree_from_blend(ba_blend.NodeTree.from_value(value.raw))
+}
+
+pub fn NodeTree.from_value(value: Value) -> NodeTree {
+    return node_tree_from_value(value)
+}
+
+pub fn material_from_value(value: Value) -> Material {
+    return bdc_material_from_blend(ba_blend.Material.from_value(value.raw))
+}
+
+pub fn Material.from_value(value: Value) -> Material {
+    return material_from_value(value)
+}
+
+pub fn Blend.materials(f: Blend) -> Vec<Material> {
+    let out = Vec.new<Material>()
+    let list = ba_blend.Blend.materials(f.raw)
+    for m in move list {
+        out.push(bdc_material_from_blend(move m))
+    }
+    return out
+}
+
+pub fn camera_from_value(blend: Blend, v: Value) -> Camera {
+    return bdc_camera_from_blend(ba_blend.Camera.from_value(blend.raw, v.raw))
+}
+
+pub fn Camera.from_value(blend: Blend, v: Value) -> Camera {
+    return camera_from_value(blend, v)
+}
+
+pub fn light_from_value(v: Value) -> Light {
+    return bdc_light_from_blend(ba_blend.Light.from_value(v.raw))
+}
+
+pub fn Light.from_value(v: Value) -> Light {
+    return light_from_value(v)
+}
+
+pub fn mesh_from_value(id: Value) -> Result<Mesh, BlendError> {
+    if id.ty != "Mesh" {
+        return .Err(err_invalid("missing mesh ID"))
+    }
+    match ba_blend.Blend.mesh(id.file.raw, id.old) {
+        .Ok(m) => return .Ok(bdc_mesh_from_blend(move m)),
+        .Err(e) => return .Err(blend_err_from(e)),
+    }
+}
+
+pub fn mesh_read(f: Blend, old: u64) -> Result<Mesh, BlendError> {
+    match ba_blend.Blend.mesh(f.raw, old) {
+        .Ok(m) => return .Ok(bdc_mesh_from_blend(move m)),
+        .Err(e) => return .Err(blend_err_from(e)),
+    }
+}
+
+pub fn blend_meshes(f: Blend) -> Vec<Result<Mesh, BlendError>> {
+    let out = Vec.new<Result<Mesh, BlendError>>()
+    let list = ba_blend.Blend.meshes(f.raw)
+    for item in move list {
+        match item {
+            .Ok(m) => out.push(.Ok(bdc_mesh_from_blend(move m))),
+            .Err(e) => out.push(.Err(blend_err_from(e))),
+        }
+    }
+    return out
+}
+
+pub fn Blend.mesh(f: Blend, old: u64) -> Result<Mesh, BlendError> {
+    return mesh_read(f, old)
+}
+
+pub fn Blend.meshes(f: Blend) -> Vec<Result<Mesh, BlendError>> {
+    return blend_meshes(f)
+}
+
+pub fn Blend.generic_attributes(f: Blend, mesh: Mesh) -> Result<(Vec<GenericAttribute>, bool), BlendError> {
+    let bm = bdc_mesh_to_blend(mesh.clone())
+    match ba_blend.Blend.generic_attributes(f.raw, bm) {
+        .Ok(pair) => {
+            let out = Vec.with_capacity<GenericAttribute>(pair.0.len())
+            for a in move pair.0 {
+                out.push(bdc_generic_attribute_from_blend(move a))
+            }
+            return .Ok((out, pair.1))
+        }
+        .Err(e) => return .Err(blend_err_from(e)),
+    }
+}
+
+pub fn Blend.bevel_weights(f: Blend, mesh: Mesh, name: str) -> Result<Option<Vec<f32>>, BlendError> {
+    let bm = bdc_mesh_to_blend(mesh.clone())
+    match ba_blend.Blend.bevel_weights(f.raw, bm, name) {
+        .Ok(v) => return .Ok(v),
+        .Err(e) => return .Err(blend_err_from(e)),
+    }
+}
+
+pub fn Blend.selected_faces(f: Blend, mesh: Mesh) -> Result<Option<Vec<bool>>, BlendError> {
+    let bm = bdc_mesh_to_blend(mesh.clone())
+    match ba_blend.Blend.selected_faces(f.raw, bm) {
+        .Ok(v) => return .Ok(v),
+        .Err(e) => return .Err(blend_err_from(e)),
+    }
+}

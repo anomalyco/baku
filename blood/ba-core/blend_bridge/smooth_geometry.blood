@@ -1,0 +1,237 @@
+namespace ba_core.blend_bridge.smooth_geometry
+
+// Geometry Nodes' legacy auto-smooth conversion. Match the connected
+// fields rather than a translated node group name or a modifier label.
+
+priv fn sg_node_index_by_idname(tree: ba_blend.NodeTree, idname: str) -> Option<u64> {
+    let i = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].idname == idname {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sg_source_index(tree: ba_blend.NodeTree, dest_idx: u64, input: str, kind: str, output: str) -> Option<u64> {
+    if dest_idx >= tree.nodes.len() {
+        return .None
+    }
+    let dest_old = tree.nodes[dest_idx].old
+    let socket_old = 0u64
+    let has_socket = false
+    let si = 0u64
+    while si < tree.nodes[dest_idx].inputs.len() {
+        if tree.nodes[dest_idx].inputs[si].identifier == input {
+            socket_old = tree.nodes[dest_idx].inputs[si].old
+            has_socket = true
+            break
+        }
+        si += 1u64
+    }
+    if !has_socket {
+        return .None
+    }
+    let link_from_node = 0u64
+    let link_from_socket = 0u64
+    let has_link = false
+    let li = 0u64
+    while li < tree.links.len() {
+        if tree.links[li].to_node == dest_old && tree.links[li].to_socket == socket_old {
+            link_from_node = tree.links[li].from_node
+            link_from_socket = tree.links[li].from_socket
+            has_link = true
+            break
+        }
+        li += 1u64
+    }
+    if !has_link {
+        return .None
+    }
+    let ni = 0u64
+    while ni < tree.nodes.len() {
+        if tree.nodes[ni].old == link_from_node && tree.nodes[ni].idname == kind {
+            let oi = 0u64
+            while oi < tree.nodes[ni].outputs.len() {
+                if tree.nodes[ni].outputs[oi].identifier == output && tree.nodes[ni].outputs[oi].old == link_from_socket {
+                    return .Some(ni)
+                }
+                oi += 1u64
+            }
+        }
+        ni += 1u64
+    }
+    .None
+}
+
+priv fn sg_input_bool(tree: ba_blend.NodeTree, node_idx: u64, name: str) -> Option<bool> {
+    if node_idx >= tree.nodes.len() {
+        return .None
+    }
+    let .Some(s) = tree.nodes[node_idx].input(name) else {
+        return .None
+    }
+    .Some(ba_blend.Socket.bool_value(s))
+}
+
+pub fn decode(file: ba_blend.Blend, old: u64) -> Option<f32> {
+    let .Some(modifier) = file.get(old) else {
+        return .None
+    }
+    let .Some(group) = modifier.follow("node_group") else {
+        return .None
+    }
+    if group.ty != "bNodeTree" || group.ptr("adt") != 0u64 {
+        return .None
+    }
+    let tree = ba_blend.NodeTree.from_value(group)
+    if tree.nodes.len() != 10u64 || tree.links.len() != 9u64 {
+        return .None
+    }
+    for li in 0u64..tree.links.len() {
+        if tree.links[li].muted {
+            return .None
+        }
+    }
+    for ni in 0u64..tree.nodes.len() {
+        if (tree.nodes[ni].flag & 512i32) != 0i32 {
+            return .None
+        }
+    }
+    let .Some(output_idx) = sg_node_index_by_idname(tree, "NodeGroupOutput") else {
+        return .None
+    }
+    let .Some(face_idx) = sg_source_index(tree, output_idx, "Socket_0", "GeometryNodeSetShadeSmooth", "Geometry") else {
+        return .None
+    }
+    let .Some(edge_idx) = sg_source_index(tree, face_idx, "Geometry", "GeometryNodeSetShadeSmooth", "Geometry") else {
+        return .None
+    }
+    if sg_source_index(tree, edge_idx, "Geometry", "NodeGroupInput", "Socket_1") is .None {
+        return .None
+    }
+    if sg_source_index(tree, edge_idx, "Selection", "GeometryNodeInputEdgeSmooth", "Smooth") is .None {
+        return .None
+    }
+    let .Some(and_idx) = sg_source_index(tree, edge_idx, "Shade Smooth", "FunctionNodeBooleanMath", "Boolean") else {
+        return .None
+    }
+    if sg_source_index(tree, and_idx, "Boolean_001", "GeometryNodeInputShadeSmooth", "Smooth") is .None {
+        return .None
+    }
+    let .Some(cmp_idx) = sg_source_index(tree, and_idx, "Boolean", "FunctionNodeCompare", "Result") else {
+        return .None
+    }
+    if sg_source_index(tree, cmp_idx, "A", "GeometryNodeInputMeshEdgeAngle", "Unsigned Angle") is .None {
+        return .None
+    }
+    if sg_source_index(tree, cmp_idx, "B", "NodeGroupInput", "Socket_2") is .None {
+        return .None
+    }
+    let .Some(cmp_val) = file.get(tree.nodes[cmp_idx].old) else {
+        return .None
+    }
+    let .Some(storage) = cmp_val.follow("storage") else {
+        return .None
+    }
+    let .Some(and_val) = file.get(tree.nodes[and_idx].old) else {
+        return .None
+    }
+    let .Some(face_val) = file.get(tree.nodes[face_idx].old) else {
+        return .None
+    }
+    let .Some(edge_val) = file.get(tree.nodes[edge_idx].old) else {
+        return .None
+    }
+    if storage.ty != "NodeFunctionCompare"
+        || storage.int("operation") != 1i64
+        || storage.int("data_type") != 0i64
+        || and_val.int("custom1") != 0i64
+        || face_val.int("custom1") != 2i64
+        || edge_val.int("custom1") != 1i64
+    {
+        return .None
+    }
+    let .Some(face_sel) = sg_input_bool(tree, face_idx, "Selection") else {
+        return .None
+    }
+    let .Some(face_shade) = sg_input_bool(tree, face_idx, "Shade Smooth") else {
+        return .None
+    }
+    if !face_sel || !face_shade {
+        return .None
+    }
+    let angle: Option<f32> = .None
+    let .Some(settings) = modifier.field("settings") else {
+        return .None
+    }
+    let .Some(properties) = settings.follow("properties") else {
+        return .None
+    }
+    let group_items = properties.list("data.group")
+    for pi in 0u64..group_items.len() {
+        let property = group_items[pi]
+        let pname = property.string("name")
+        if pname == "Socket_2" {
+            if property.int("type") == 2i64 {
+                angle = .Some(property.float("data.val"))
+            }
+        } else if pname == "Socket_2_use_attribute" {
+            if property.int("data.val") != 0i64 {
+                return .None
+            }
+        }
+    }
+    let .Some(a) = angle else {
+        return .None
+    }
+    if a >= 0.0f32 && a <= std.f32.PI {
+        return .Some(a)
+    }
+    .None
+}
+
+pub fn apply(mut mesh: ba_blend.Mesh, angle: f32) -> Result<(), ba_core.Error> {
+    ba_core.blend_bridge.stack_geometry.edges(mut mesh)?
+    ba_core.ensure(
+        mesh.sharp_edge.is_empty() || mesh.sharp_edge.len() == mesh.edges.len(),
+        "invalid sharp edge domain"
+    )?
+    let edge_count = mesh.edges.len()
+    while mesh.sharp_edge.len() < edge_count {
+        mesh.sharp_edge.push(false)
+    }
+    let normals = ba_core.blend_bridge.geometry.face_normals(mesh, 1u64)
+    let threshold = std.f32.cos(angle)
+    let first = Vec.filled<u64>(mesh.edges.len(), std.u64.MAX)
+    let fi = 0u64
+    while fi + 1u64 < mesh.face_offsets.len() {
+        let start = mesh.face_offsets[fi].to_u64()
+        let end = mesh.face_offsets[fi + 1u64].to_u64()
+        let k = start
+        while k < end {
+            let e = mesh.corner_edges[k].to_u64()
+            ba_core.ensure(e < first.len(), "invalid smooth edge")?
+            let sharp_face = if fi < mesh.sharp_face.len() { mesh.sharp_face[fi] } else { false }
+            if sharp_face {
+                mesh.sharp_edge[e] = true
+            }
+            let previous = first[e]
+            first[e] = fi
+            if previous != std.u64.MAX {
+                let nprev = normals[previous]
+                let ncur = normals[fi]
+                let dot = math.Vec3.new(nprev[0], nprev[1], nprev[2]).dot(math.Vec3.new(ncur[0], ncur[1], ncur[2]))
+                if dot < threshold {
+                    mesh.sharp_edge[e] = true
+                }
+            }
+            k += 1u64
+        }
+        fi += 1u64
+    }
+    mesh.sharp_face.clear()
+    mesh.normals.clear()
+    .Ok(())
+}

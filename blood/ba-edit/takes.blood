@@ -1,0 +1,1227 @@
+namespace ba_edit
+
+// Disk observations are hints, never project state. Recheck paths during
+// import and seal the selected bytes into ordinary, immutable edit reels.
+
+@derive(Eq, Show)
+pub enum PathOp {
+    Add { shot: str, take: Option<str>, path: str },
+    Pick { shot: str, take: Option<str>, path: str },
+    Set { shot: str, path: str }
+}
+
+pub struct DiskTake {
+    pub shot: str
+    pub take: str
+    pub path: str
+    pub available: [i32; 2]
+    pub frames: u32
+    pub contiguous: bool
+    pub complete: bool
+    pub registered: bool
+    pub mtime_ms: u64
+    pub files: Vec<str>
+    pub movie: bool
+}
+
+pub fn PathOp.to_json(op: PathOp) -> std.json.Value {
+    match op {
+        .Add { shot, take, path } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("op", ba_edit.j_str("take.add")))
+            pairs.push(("shot", ba_edit.j_str(shot.clone())))
+            match take {
+                .Some(t) => pairs.push(("take", ba_edit.j_str(t.clone()))),
+                .None => pairs.push(("take", ba_edit.j_null()))
+            }
+            pairs.push(("path", ba_edit.j_str(path.clone())))
+            ba_edit.j_obj(move pairs)
+        },
+        .Pick { shot, take, path } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("op", ba_edit.j_str("take.pick")))
+            pairs.push(("shot", ba_edit.j_str(shot.clone())))
+            match take {
+                .Some(t) => pairs.push(("take", ba_edit.j_str(t.clone()))),
+                .None => pairs.push(("take", ba_edit.j_null()))
+            }
+            pairs.push(("path", ba_edit.j_str(path.clone())))
+            ba_edit.j_obj(move pairs)
+        },
+        .Set { shot, path } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("op", ba_edit.j_str("media.set")))
+            pairs.push(("shot", ba_edit.j_str(shot.clone())))
+            pairs.push(("path", ba_edit.j_str(path.clone())))
+            ba_edit.j_obj(move pairs)
+        }
+    }
+}
+
+pub fn PathOp.from_json(v: std.json.Value) -> PathOp fails { ba_edit.Error } {
+    let op = ba_edit.j_req_str(v, "op")?
+    if op == "take.add" {
+        ba_edit.j_deny_unknown(v, ["op", "shot", "take", "path"], "take.add")?
+        let shot = ba_edit.j_req_str(v, "shot")?
+        let take = ba_edit.j_opt_str(v, "take")?
+        let path = ba_edit.j_req_str(v, "path")?
+        PathOp.Add { shot: shot, take: take, path: path }
+    } else if op == "take.pick" {
+        ba_edit.j_deny_unknown(v, ["op", "shot", "take", "path"], "take.pick")?
+        let shot = ba_edit.j_req_str(v, "shot")?
+        let take = ba_edit.j_opt_str(v, "take")?
+        let path = ba_edit.j_req_str(v, "path")?
+        PathOp.Pick { shot: shot, take: take, path: path }
+    } else if op == "media.set" {
+        ba_edit.j_deny_unknown(v, ["op", "shot", "path"], "media.set")?
+        let shot = ba_edit.j_req_str(v, "shot")?
+        let path = ba_edit.j_req_str(v, "path")?
+        PathOp.Set { shot: shot, path: path }
+    } else {
+        fail ba_edit.err("unknown path op")
+    }
+}
+
+/// Parse a path operation object by its tag, returning None for other ops.
+pub fn resolve_path_op(v: std.json.Value) -> Option<PathOp> fails { ba_edit.Error } {
+    let tag = ba_edit.j_opt_str(v, "op")?
+    match tag {
+        .None => .None,
+        .Some(t) => {
+            if t == "take.add" || t == "take.pick" || t == "media.set" {
+                .Some(PathOp.from_json(v)?)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+pub fn path_op_parts(op: PathOp) -> (str, Option<str>, str) {
+    match op {
+        .Add { shot, take, path } => (shot.clone(), take.clone(), path.clone()),
+        .Pick { shot, take, path } => (shot.clone(), take.clone(), path.clone()),
+        .Set { shot, path } => (shot.clone(), .None, path.clone())
+    }
+}
+
+pub fn DiskTake.to_json(d: DiskTake) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(9u64)
+    pairs.push(("shot", ba_edit.j_str(d.shot.clone())))
+    pairs.push(("take", ba_edit.j_str(d.take.clone())))
+    pairs.push(("path", ba_edit.j_str(d.path.clone())))
+    pairs.push(("available", ba_edit.j_i32_pair(d.available)))
+    pairs.push(("frames", ba_edit.j_u32(d.frames)))
+    pairs.push(("contiguous", ba_edit.j_bool(d.contiguous)))
+    pairs.push(("complete", ba_edit.j_bool(d.complete)))
+    pairs.push(("registered", ba_edit.j_bool(d.registered)))
+    pairs.push(("mtime_ms", ba_edit.j_u64(d.mtime_ms)))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn tk_id_ok(id: str) -> bool {
+    if std.text.trim(id).is_empty() || id.len() > 256u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < id.len() {
+        let b = id.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        if b == 194u8 && i + 1u64 < id.len() {
+            let nb = id.byte(i + 1u64)
+            if nb >= 128u8 && nb <= 159u8 {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn takes_component(name: str) -> bool {
+    if !tk_id_ok(name) {
+        return false
+    }
+    if name == "." || name == ".." {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let c = name.byte(i)
+        if c == 0x2fu8 || c == 0x5cu8 || c == 0x3au8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn takes_relative(path: str) -> str {
+    if std.path.host_flavor() is .Posix {
+        path.clone()
+    } else {
+        std.text.replace(path, "\\", "/")
+    }
+}
+
+pub fn takes_extension(name: str) -> str {
+    let n = name.len()
+    let dot: u64 = 0u64
+    let has_dot = false
+    let i: u64 = 0u64
+    while i < n {
+        if name.byte(i) == 46u8 {
+            dot = i
+            has_dot = true
+        }
+        i += 1u64
+    }
+    if !has_dot {
+        return ""
+    }
+    let ext = name[dot + 1u64..]
+    if std.text.eq_ignore_ascii_case(ext, "png") {
+        "png"
+    } else if std.text.eq_ignore_ascii_case(ext, "jpg") {
+        "jpg"
+    } else if std.text.eq_ignore_ascii_case(ext, "jpeg") {
+        "jpeg"
+    } else if std.text.eq_ignore_ascii_case(ext, "webp") {
+        "webp"
+    } else if std.text.eq_ignore_ascii_case(ext, "exr") {
+        "exr"
+    } else if std.text.eq_ignore_ascii_case(ext, "mp4") {
+        "mp4"
+    } else if std.text.eq_ignore_ascii_case(ext, "mov") {
+        "mov"
+    } else {
+        ""
+    }
+}
+
+priv fn tk_parse_i32(s: str) -> Option<i32> {
+    let n = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let neg = s.byte(0u64) == 45u8
+    let pos = s.byte(0u64) == 43u8
+    let start: u64 = if neg || pos { 1u64 } else { 0u64 }
+    if start >= n {
+        return .None
+    }
+    let limit: u64 = if neg { 2147483648u64 } else { 2147483647u64 }
+    let mag: u64 = 0u64
+    let i: u64 = start
+    while i < n {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        let d = (c - 48u8).to_u64()
+        if mag > limit / 10u64 {
+            return .None
+        }
+        mag = mag * 10u64 + d
+        if mag > limit {
+            return .None
+        }
+        i += 1u64
+    }
+    if neg {
+        if mag == 2147483648u64 {
+            return .Some(std.i32.MIN)
+        }
+        .Some(0i32 - mag.to_i32())
+    } else {
+        .Some(mag.to_i32())
+    }
+}
+
+pub fn takes_numbered(name: str) -> Option<(str, i32)> {
+    let n = name.len()
+    let dot: u64 = 0u64
+    let has_dot = false
+    let i: u64 = 0u64
+    while i < n {
+        if name.byte(i) == 46u8 {
+            dot = i
+            has_dot = true
+        }
+        i += 1u64
+    }
+    if !has_dot {
+        return .None
+    }
+    let stem = name[0u64..dot]
+    let sl = stem.len()
+    let pl = sl
+    while pl > 0u64 {
+        let c = stem.byte(pl - 1u64)
+        if c >= 48u8 && c <= 57u8 {
+            pl -= 1u64
+        } else {
+            break
+        }
+    }
+    if pl > 0u64 && stem.byte(pl - 1u64) == 45u8 {
+        let candidate = stem[0u64..pl - 1u64]
+        if candidate == "frame_" {
+            pl -= 1u64
+        }
+    }
+    let prefix = stem[0u64..pl].clone()
+    let value = match tk_parse_i32(stem[pl..]) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    .Some((prefix, value))
+}
+
+priv fn tk_trim_end_slash(p: str) -> str {
+    let end = p.len()
+    while end > 0u64 && p.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == p.len() {
+        p.clone()
+    } else {
+        p[0u64..end].clone()
+    }
+}
+
+priv fn tk_child_path(path: str, directory: bool, name: str) -> str {
+    if directory {
+        "${tk_trim_end_slash(path)}/${name}"
+    } else {
+        path.clone()
+    }
+}
+
+priv fn tk_abs_diff_i32(a: i32, b: i32) -> u32 {
+    let d: i64 = a.to_i64() - b.to_i64()
+    let ad: i64 = if d < 0i64 { 0i64 - d } else { d }
+    ad.to_u32()
+}
+
+priv fn tk_u32_to_i32(v: u32) -> i32 fails { ba_edit.Error } {
+    if v > std.i32.MAX.to_u32() {
+        fail ba_edit.err("out of range integral value")
+    }
+    v.to_i32()
+}
+
+priv fn tk_len_to_u32(v: u64) -> u32 fails { ba_edit.Error } {
+    if v > std.u32.MAX.to_u64() {
+        fail ba_edit.err("out of range integral value")
+    }
+    v.to_u32()
+}
+
+priv fn tk_pad_i32(v: i32, width: u64) -> str {
+    let neg = v < 0i32
+    let absv: u64 = if neg {
+        (0i64 - v.to_i64()).to_u64()
+    } else {
+        v.to_i64().to_u64()
+    }
+    let digits = ""
+    std.text.push_u64(mut digits, absv)
+    let sign = if neg { "-" } else { "" }
+    let used = sign.len() + digits.len()
+    let pad: u64 = if width > used { width - used } else { 0u64 }
+    let out = ""
+    out.push(sign)
+    let z: u64 = 0u64
+    while z < pad {
+        out.push("0")
+        z += 1u64
+    }
+    out.push(digits)
+    out
+}
+
+pub fn takes_frame_name(frame: i32) -> str {
+    "frame_${tk_pad_i32(frame, 4u64)}.png"
+}
+
+priv fn tk_mtime_ms(id: FileId) -> u64 fails { ba_edit.Error } {
+    if id.mtime_sec < 0i64 {
+        return 0u64
+    }
+    let sec = id.mtime_sec.to_u64()
+    let ms = ba_edit.checked_mul_u64(sec, 1000u64)?
+    let frac = (id.mtime_nsec / 1000000u32).to_u64()
+    ba_edit.checked_add_u64(ms, frac)?
+}
+
+priv fn tk_time_gt(a: FileId, b: FileId) -> bool {
+    if a.mtime_sec > b.mtime_sec {
+        true
+    } else if a.mtime_sec < b.mtime_sec {
+        false
+    } else {
+        a.mtime_nsec > b.mtime_nsec
+    }
+}
+
+priv fn tk_list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { ba_edit.Error } {
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail ba_edit.io_err(e)
+    }
+}
+
+priv fn tk_exists(path: str) -> bool needs { std.sys.Fs } fails { ba_edit.Error } {
+    let r: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail ba_edit.io_err(e)
+    }
+}
+
+priv fn tk_filter_match(filter: Option<str>, id: str) -> bool {
+    match filter {
+        .Some(f) => f == id,
+        .None => true
+    }
+}
+
+priv fn tk_selected_opt(t: Timeline, shot: str) -> Option<Take> {
+    match t.shots.lookup_str(shot) {
+        .Some(s) => s.takes.lookup_str(s.pick.clone()),
+        .None => .None
+    }
+}
+
+priv fn tk_required(t: Timeline, shot: str) -> Option<[i32; 2]> fails { ba_edit.Error } {
+    let result: Option<[i32; 2]> = .None
+    let i: u64 = 0u64
+    while i < t.clips.len() {
+        if t.clips[i].shot == shot {
+            let bounds = t.source_bounds(i)?
+            let next: Option<[i32; 2]> = match result {
+                .Some(prev) => {
+                    let lo: i32 = if prev[0] < bounds[0] { prev[0] } else { bounds[0] }
+                    let hi: i32 = if prev[1] > bounds[1] { prev[1] } else { bounds[1] }
+                    .Some([lo, hi])
+                },
+                .None => .Some(bounds)
+            }
+            result = next
+        }
+        i += 1u64
+    }
+    result
+}
+
+priv fn tk_alignment(
+    ab: [i32; 2],
+    need: Option<[i32; 2]>,
+    old: Option<Take>,
+) -> Option<i32> {
+    let a = ab[0]
+    let b = ab[1]
+    let need_range: [i32; 2] = match need {
+        .Some(v) => v,
+        .None => return .Some(0)
+    }
+    let lo = need_range[0]
+    let hi = need_range[1]
+    if a <= lo && hi <= b {
+        return .Some(0)
+    }
+    let old_avail: [i32; 2] = match old {
+        .Some(v) => v.available,
+        .None => return .None
+    }
+    let delta64: i64 = a.to_i64() - old_avail[0].to_i64()
+    if delta64 < -2147483648i64 || delta64 > 2147483647i64 {
+        return .None
+    }
+    let delta: i32 = delta64.to_i32()
+    let lo_sum: i64 = lo.to_i64() + delta64
+    let hi_sum: i64 = hi.to_i64() + delta64
+    if lo_sum < -2147483648i64 || lo_sum > 2147483647i64 {
+        return .None
+    }
+    if hi_sum < -2147483648i64 || hi_sum > 2147483647i64 {
+        return .None
+    }
+    let lo2 = lo_sum.to_i32()
+    let hi2 = hi_sum.to_i32()
+    if delta != 0i32 && a <= lo2 && hi2 <= b {
+        .Some(delta)
+    } else {
+        .None
+    }
+}
+
+priv fn tk_checked_add_i32(a: i32, b: i32, ctx: str) -> i32 fails { ba_edit.Error } {
+    let v: i64 = a.to_i64() + b.to_i64()
+    if v < -2147483648i64 || v > 2147483647i64 {
+        fail ba_edit.err(ctx)
+    }
+    v.to_i32()
+}
+
+pub fn takes_pick(
+    mut t: Timeline,
+    shot: str,
+    take: str,
+    slot: Shot,
+    mut ops: Vec<Op>,
+) -> () fails { ba_edit.Error } {
+    let pick_name: str = match t.picks.get_view_str(shot) {
+        .Some(v) => v.to_owned(),
+        .None => slot.pick.clone()
+    }
+    let old: Option<Take> = slot.takes.lookup_str(pick_name)
+    let available: [i32; 2] = match slot.takes.lookup_str(take) {
+        .Some(tk) => tk.available,
+        .None => fail ba_edit.err("unknown take")
+    }
+    let need = tk_required(t.clone(), shot)?
+    let aligned = tk_alignment(available, need, old)
+    match aligned {
+        .Some(delta) => {
+            if delta != 0i32 {
+                let i: u64 = 0u64
+                while i < t.clips.len() {
+                    if t.clips[i].shot == shot {
+                        let source_in = t.clips[i].source_in
+                        t.clips[i].source_in = tk_checked_add_i32(source_in, delta, "take origin overflow")?
+                        let k: u64 = 0u64
+                        while k < t.clips[i].ramp.len() {
+                            let knot = t.clips[i].ramp[k][1]
+                            t.clips[i].ramp[k][1] = tk_checked_add_i32(knot, delta, "take origin overflow")?
+                            k += 1u64
+                        }
+                        ops.push(Op.Slip { clip: t.clips[i].id.clone(), delta: delta })
+                    }
+                    i += 1u64
+                }
+            }
+        },
+        .None => {}
+    }
+    t.picks.insert(shot.clone(), take.clone())
+}
+
+// Alias matching the Rust module function name.
+pub fn pick(
+    mut t: Timeline,
+    shot: str,
+    take: str,
+    slot: Shot,
+    mut ops: Vec<Op>,
+) -> () fails { ba_edit.Error } {
+    takes_pick(mut t, shot, take, slot, mut ops)?
+}
+
+pub fn Project.find_take(
+    p: Project,
+    shot: str,
+    take: str,
+) -> str needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    if !(takes_component(shot) && takes_component(take)) {
+        fail ba_edit.err("invalid shot or take path")
+    }
+    let parents = Vec.with_capacity<str>(2u64)
+    parents.push("shots/${shot}/frames")
+    parents.push("shots/${shot}")
+    let pi: u64 = 0u64
+    while pi < parents.len() {
+        let parent = parents[pi].clone()
+        let path = "${parent}/${take}"
+        let media_path: Result<str, Error> = try p.media(path.clone())
+        match media_path {
+            .Ok(_) => return path,
+            .Err(_) => {}
+        }
+        let dir_res: Result<str, Error> = try p.media(parent.clone())
+        match dir_res {
+            .Ok(dir) => {
+                let entries = tk_list(dir)?
+                let ei: u64 = 0u64
+                while ei < entries.len() {
+                    let entry = entries[ei].clone()
+                    let file = ba_edit.path_join(dir, entry.name.clone())
+                    let stem_match: bool = match ba_edit.path_file_stem(file.clone()) {
+                        .Some(st) => st == take,
+                        .None => false
+                    }
+                    if stem_match && entry.kind is .File {
+                        let rel = ba_edit.path_relative(p.root.clone(), file)
+                        return takes_relative(rel)
+                    }
+                    ei += 1u64
+                }
+            },
+            .Err(_) => {}
+        }
+        pi += 1u64
+    }
+    fail ba_edit.err("no take on disk")
+}
+
+pub fn Project.probe(
+    p: Project,
+    t: Timeline,
+    shot: str,
+    name: Option<str>,
+    path: str,
+    discovery: bool,
+) -> DiskTake needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    ba_edit.valid_id(shot)?
+    let file = p.media(path.clone())?
+    let hint = path.clone()
+    let meta = ba_edit.os_stat(file.clone())?
+    let directory: bool = meta.is_dir
+    let stem: Option<str> = if directory {
+        ba_edit.path_file_name(hint.clone())
+    } else {
+        ba_edit.path_file_stem(hint.clone())
+    }
+    let take_name: str = match name {
+        .Some(n) => n.clone(),
+        .None => match stem {
+            .Some(s) => s,
+            .None => fail ba_edit.err("missing take name")
+        }
+    }
+    ba_edit.valid_id(take_name.clone())?
+    let registered: Option<Take> = match t.shots.lookup_str(shot.clone()) {
+        .Some(s) => s.takes.lookup_str(take_name.clone()),
+        .None => .None
+    }
+    let is_registered: bool = registered is .Some(_)
+    let images = Vec.new<str>()
+    let movies = Vec.new<str>()
+    if directory {
+        let entries = tk_list(file.clone())?
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let entry = entries[ei].clone()
+            let name_s = entry.name.clone()
+            if name_s.len() > 0u64 && name_s.byte(0u64) == 46u8 {
+                ei += 1u64
+                continue
+            }
+            if entry.kind is .Dir {
+                ei += 1u64
+                continue
+            }
+            if !(entry.kind is .File && takes_component(name_s.clone())) {
+                fail ba_edit.err("unexpected file in take: ${name_s}")
+            }
+            let ext = takes_extension(name_s.clone())
+            if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" || ext == "exr" {
+                images.push(name_s)
+            } else if ext == "mp4" || ext == "mov" {
+                movies.push(name_s)
+            }
+            ei += 1u64
+        }
+    } else {
+        if !meta.is_file {
+            fail ba_edit.err("expected a media file")
+        }
+        let fname: str = match ba_edit.path_file_name(hint.clone()) {
+            .Some(v) => v,
+            .None => fail ba_edit.err("missing filename")
+        }
+        let ext = takes_extension(fname.clone())
+        if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp" || ext == "exr" {
+            images.push(fname)
+        } else if ext == "mp4" || ext == "mov" {
+            movies.push(fname)
+        }
+    }
+    let need = tk_required(t.clone(), shot.clone())?
+    let movie: bool = images.is_empty()
+    let files = Vec.new<str>()
+    let frames: u32 = 0u32
+    let available: [i32; 2] = [0i32, 1i32]
+    let contiguous: bool = true
+    if movie {
+        if movies.len() != 1u64 {
+            fail ba_edit.err("expected one movie or an image sequence")
+        }
+        let source = tk_child_path(path.clone(), directory, movies[0].clone())
+        let source_path = p.media(source.clone())?
+        let n: u32 = if discovery {
+            match registered.clone() {
+                .Some(tk) => tk_abs_diff_i32(tk.available[0], tk.available[1]),
+                .None => ba_edit.codec.probe_movie(source_path.clone())?
+            }
+        } else {
+            ba_edit.codec.probe_movie(source_path.clone())?
+        }
+        files.push(source)
+        frames = n
+        available = [0i32, tk_u32_to_i32(n)?]
+        contiguous = true
+    } else if images.len() == 1u64 && (!directory || takes_numbered(images[0].clone()) is .None) {
+        files.push(tk_child_path(path.clone(), directory, images[0].clone()))
+        frames = 1u32
+        available = match need {
+            .Some(v) => v,
+            .None => [0i32, 1i32]
+        }
+        contiguous = true
+    } else {
+        let rows = Vec.with_capacity<(i32, str)>(images.len())
+        let pattern: Option<(str, str)> = .None
+        let ii: u64 = 0u64
+        while ii < images.len() {
+            let image = images[ii].clone()
+            let (prefix, f) = match takes_numbered(image.clone()) {
+                .Some(v) => v,
+                .None => fail ba_edit.err("ambiguous unnumbered images")
+            }
+            let ext = takes_extension(image.clone())
+            let same: bool = match pattern.clone() {
+                .None => {
+                    pattern = .Some((prefix.clone(), ext.clone()))
+                    true
+                },
+                .Some(k) => k.0 == prefix && k.1 == ext
+            }
+            if !same {
+                fail ba_edit.err("mixed image sequences")
+            }
+            rows.push((f, image))
+            ii += 1u64
+        }
+        rows.sort_by({ x, y => tk_cmp_i32(x.0, y.0) })
+        let a = rows[0u64].0
+        let last = rows[rows.len() - 1u64].0
+        let b64: i64 = last.to_i64() + 1i64
+        if b64 > 2147483647i64 {
+            fail ba_edit.err("frame overflow")
+        }
+        let b = b64.to_i32()
+        let is_contiguous = true
+        let ci: u64 = 1u64
+        while ci < rows.len() {
+            if rows[ci].0.to_i64() != rows[ci - 1u64].0.to_i64() + 1i64 {
+                is_contiguous = false
+            }
+            ci += 1u64
+        }
+        frames = tk_len_to_u32(rows.len())?
+        let fi: u64 = 0u64
+        while fi < rows.len() {
+            let name_s = rows[fi].1.clone()
+            files.push(tk_child_path(path, directory, name_s))
+            fi += 1u64
+        }
+        available = [a, b]
+        contiguous = is_contiguous
+    }
+    if frames == 0u32 {
+        fail ba_edit.err("take has no frames")
+    }
+    let modified: FileId = meta
+    if directory && files.len() > 0u64 {
+        let last_hint = files[files.len() - 1u64].clone()
+        let last_abs = ba_edit.path_join(p.root.clone(), last_hint)
+        let last_meta = ba_edit.os_lstat(last_abs)?
+        if !last_meta.is_file {
+            fail ba_edit.err("expected regular frame")
+        }
+        if tk_time_gt(last_meta, modified) {
+            modified = last_meta
+        }
+    }
+    let old = tk_selected_opt(t.clone(), shot.clone())
+    let complete: bool = contiguous && (match tk_alignment(available, need, old) {
+        .Some(_) => true,
+        .None => false
+    })
+    let mtime_ms = tk_mtime_ms(modified)?
+    DiskTake {
+        shot: shot.clone(),
+        take: take_name,
+        path: path.clone(),
+        available: available,
+        frames: frames,
+        contiguous: contiguous,
+        complete: complete,
+        registered: is_registered,
+        mtime_ms: mtime_ms,
+        files: files,
+        movie: movie
+    }
+}
+
+priv fn tk_cmp_i32(a: i32, b: i32) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn Project.candidates(
+    p: Project,
+    t: Timeline,
+    shot: str,
+) -> Vec<DiskTake> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let out = Vec.new<DiskTake>()
+    if !takes_component(shot) {
+        return out
+    }
+    let found = Map.new<str, DiskTake>()
+    let base = "shots/${shot}"
+    let parents = Vec.with_capacity<str>(2u64)
+    parents.push("${base}/frames")
+    parents.push(base)
+    let pi: u64 = 0u64
+    while pi < parents.len() {
+        let parent = parents[pi].clone()
+        let dir_res: Result<str, Error> = try p.media(parent.clone())
+        let dir: str = ""
+        let have_dir = false
+        match dir_res {
+            .Ok(v) => {
+                dir = v
+                have_dir = true
+            },
+            .Err(_) => {}
+        }
+        if have_dir {
+            let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir.clone())
+            match listed {
+                .Ok(entries) => {
+                    let paths = Vec.new<str>()
+                    let ei: u64 = 0u64
+                    while ei < entries.len() {
+                        let entry = entries[ei].clone()
+                        let name_s = entry.name.clone()
+                        let hidden: bool = name_s.len() > 0u64 && name_s.byte(0u64) == 46u8
+                        if !hidden && name_s != "frames" && takes_component(name_s.clone()) {
+                            let ext = takes_extension(name_s.clone())
+                            let is_dir = entry.kind is .Dir
+                            if is_dir || !ext.is_empty() {
+                                paths.push("${parent}/${name_s}")
+                            }
+                        }
+                        ei += 1u64
+                    }
+                    paths.sort_by({ x, y => std.text.cmp(x.clone(), y.clone()) })
+                    let xi: u64 = 0u64
+                    while xi < paths.len() {
+                        let path = paths[xi].clone()
+                        let probe_res: Result<DiskTake, Error> = try p.probe(t, shot, .None, path, true)
+                        match probe_res {
+                            .Ok(d) => {
+                                let key = d.take.clone()
+                                if !found.contains_str(key.clone()) {
+                                    found.insert(key, d)
+                                }
+                            },
+                            .Err(_) => {}
+                        }
+                        xi += 1u64
+                    }
+                },
+                .Err(_) => {}
+            }
+        }
+        pi += 1u64
+    }
+    let names = Vec.new<str>()
+    let ks = found.keys_view()
+    let ki: u64 = 0u64
+    while ki < ks.len() {
+        names.push(ks[ki].clone())
+        ki += 1u64
+    }
+    names.sort_by({ x, y => std.text.cmp(x.clone(), y.clone()) })
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        match found.lookup_str(names[ni].clone()) {
+            .Some(d) => out.push(d),
+            .None => {}
+        }
+        ni += 1u64
+    }
+    out
+}
+
+pub fn Project.disk(
+    p: Project,
+    t: Timeline,
+    filter: Option<str>,
+) -> Vec<DiskTake> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    match filter {
+        .Some(id) => {
+            let rows = p.candidates(t.clone(), id.clone())?
+            return rows
+        },
+        .None => {}
+    }
+    let dir_res: Result<str, Error> = try p.media("shots")
+    let dir: str = match dir_res {
+        .Ok(v) => v,
+        .Err(_) => return Vec.new<DiskTake>()
+    }
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let entries: Vec<std.sys.DirEntry> = match listed {
+        .Ok(v) => v,
+        .Err(_) => return Vec.new<DiskTake>()
+    }
+    let ids = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = entries[i].clone()
+        let id = entry.name.clone()
+        let hidden: bool = id.len() > 0u64 && id.byte(0u64) == 46u8
+        if !hidden && takes_component(id.clone()) && entry.kind is .Dir {
+            ids.push(id)
+        }
+        i += 1u64
+    }
+    ids.sort_by({ x, y => std.text.cmp(x.clone(), y.clone()) })
+    let out = Vec.new<DiskTake>()
+    let ii: u64 = 0u64
+    while ii < ids.len() {
+        let rows = p.candidates(t, ids[ii].clone())?
+        let ri: u64 = 0u64
+        while ri < rows.len() {
+            out.push(rows[ri].clone())
+            ri += 1u64
+        }
+        ii += 1u64
+    }
+    out
+}
+
+pub fn Project.awareness(
+    p: Project,
+    t: Timeline,
+    filter: Option<str>,
+) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let disk = p.disk(t.clone(), filter.clone())?
+    let unreg = Map.new<str, Map<str, DiskTake>>()
+    let reg_ms = Map.new<str, Map<str, u64>>()
+    let di: u64 = 0u64
+    while di < disk.len() {
+        let d = disk[di].clone()
+        if d.registered {
+            let m: Map<str, u64> = match reg_ms.lookup_str(d.shot.clone()) {
+                .Some(x) => x,
+                .None => Map.new<str, u64>()
+            }
+            m.insert(d.take.clone(), d.mtime_ms)
+            reg_ms.insert(d.shot.clone(), m)
+        } else {
+            let m: Map<str, DiskTake> = match unreg.lookup_str(d.shot.clone()) {
+                .Some(x) => x,
+                .None => Map.new<str, DiskTake>()
+            }
+            let d_shot = d.shot.clone()
+            let d_take = d.take.clone()
+            m.insert(d_take, d)
+            unreg.insert(d_shot, m)
+        }
+        di += 1u64
+    }
+    let ids = Set.new<str>()
+    let skeys = t.shots.keys_view()
+    let si: u64 = 0u64
+    while si < skeys.len() {
+        let id = skeys[si].clone()
+        if tk_filter_match(filter, id.clone()) {
+            ids.insert(id)
+        }
+        si += 1u64
+    }
+    let dk: u64 = 0u64
+    while dk < disk.len() {
+        ids.insert(disk[dk].shot.clone())
+        dk += 1u64
+    }
+    let id_list = Vec.new<str>()
+    let items = ids.items_view()
+    let ik: u64 = 0u64
+    while ik < items.len() {
+        id_list.push(items[ik].clone())
+        ik += 1u64
+    }
+    id_list.sort_by({ x, y => std.text.cmp(x.clone(), y.clone()) })
+    let rows = Vec.new<(str, std.json.Value)>()
+    let ri: u64 = 0u64
+    while ri < id_list.len() {
+        let id = id_list[ri].clone()
+        let row_pairs = Vec.new<(str, std.json.Value)>()
+        let shot_opt = t.shots.lookup_str(id.clone())
+        match shot_opt {
+            .Some(s) => {
+                let need = tk_required(t, id.clone())?
+                let take_names = Vec.new<str>()
+                let tks = s.takes.keys_view()
+                let ti: u64 = 0u64
+                while ti < tks.len() {
+                    take_names.push(tks[ti].clone())
+                    ti += 1u64
+                }
+                take_names.sort_by({ x, y => std.text.cmp(x.clone(), y.clone()) })
+                let old_opt = s.takes.lookup_str(s.pick.clone())
+                let take_pairs = Vec.new<(str, std.json.Value)>()
+                let tj: u64 = 0u64
+                while tj < take_names.len() {
+                    let name = take_names[tj].clone()
+                    let take = match s.takes.lookup_str(name.clone()) {
+                        .Some(v) => v,
+                        .None => fail ba_edit.err("missing take")
+                    }
+                    let a = take.available[0]
+                    let b = take.available[1]
+                    let complete: bool = match tk_alignment([a, b], need, old_opt) {
+                        .Some(_) => true,
+                        .None => false
+                    }
+                    let tp = Vec.new<(str, std.json.Value)>()
+                    tp.push(("available", ba_edit.j_i32_pair([a, b])))
+                    tp.push(("complete", ba_edit.j_bool(complete)))
+                    tp.push(("frames", ba_edit.j_u32(tk_abs_diff_i32(a, b))))
+                    let mtime_opt: Option<u64> = match reg_ms.lookup_str(id) {
+                        .Some(m) => m.lookup_str(name.clone()),
+                        .None => .None
+                    }
+                    match mtime_opt {
+                        .Some(mt) => tp.push(("mtime_ms", ba_edit.j_u64(mt))),
+                        .None => {}
+                    }
+                    take_pairs.push((name, ba_edit.j_obj_sorted(move tp)))
+                    tj += 1u64
+                }
+                row_pairs.push(("pick", ba_edit.j_str(s.pick.clone())))
+                row_pairs.push(("takes", ba_edit.j_obj_sorted(move take_pairs)))
+            },
+            .None => {
+                row_pairs.push(("pick", ba_edit.j_null()))
+                let empty = Vec.new<(str, std.json.Value)>()
+                row_pairs.push(("takes", ba_edit.j_obj_sorted(move empty)))
+            }
+        }
+        let unreg_opt = unreg.lookup_str(id.clone())
+        match unreg_opt {
+            .Some(um) => {
+                if !um.is_empty() {
+                    let names = Vec.new<str>()
+                    let uks = um.keys_view()
+                    let ui: u64 = 0u64
+                    while ui < uks.len() {
+                        names.push(uks[ui].clone())
+                        ui += 1u64
+                    }
+                    names.sort_by({ x, y => std.text.cmp(x.clone(), y.clone()) })
+                    let entries = Vec.new<(str, std.json.Value)>()
+                    let ni: u64 = 0u64
+                    while ni < names.len() {
+                        let name = names[ni].clone()
+                        let d = match um.lookup_str(name.clone()) {
+                            .Some(v) => v,
+                            .None => fail ba_edit.err("missing disk take")
+                        }
+                        let up = Vec.new<(str, std.json.Value)>()
+                        up.push(("available", ba_edit.j_i32_pair(d.available)))
+                        up.push(("complete", ba_edit.j_bool(d.complete)))
+                        up.push(("contiguous", ba_edit.j_bool(d.contiguous)))
+                        up.push(("frames", ba_edit.j_u32(d.frames)))
+                        up.push(("mtime_ms", ba_edit.j_u64(d.mtime_ms)))
+                        entries.push((name, ba_edit.j_obj_sorted(move up)))
+                        ni += 1u64
+                    }
+                    row_pairs.push(("unregistered", ba_edit.j_obj_sorted(move entries)))
+                }
+            },
+            .None => {}
+        }
+        rows.push((id, ba_edit.j_obj_sorted(move row_pairs)))
+        ri += 1u64
+    }
+    ba_edit.j_obj_sorted(move rows)
+}
+
+pub fn discover_takes(
+    project_root: str,
+    project: Timeline,
+) -> Vec<DiskTake> needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let p = Project.open(project_root)?
+    let filter: Option<str> = .None
+    p.disk(project, filter)?
+}
+
+priv fn tk_seal_one(
+    p: Project,
+    t: Timeline,
+    d: DiskTake,
+) -> Take needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let delivery = p.read_delivery(d.path.clone())?
+    defer ba_edit.os_lock_release(mut delivery)
+    let marker = p.degraded_marker(d.path.clone())?
+    if tk_exists(marker)? {
+        fail ba_edit.err("stale source; render the canonical shot before syncing")
+    }
+    let current = p.probe(t.clone(), d.shot.clone(), .None, d.path.clone(), false)?
+    if !(current.complete && current.available == d.available) {
+        fail ba_edit.err("delivery changed")
+    }
+    p.seal_disk(current, t.canvas)?
+}
+
+pub fn Project.sync_takes(
+    p: Project,
+    latest: bool,
+    expected: Option<u64>,
+) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs, std.sys.Env, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    loop {
+        let t = p.snapshot()?
+        match expected {
+            .Some(v) => {
+                if v != t.revision {
+                    fail ba_edit.err("REV_CONFLICT: current ${t.revision}")
+                }
+            },
+            .None => {}
+        }
+        let disk = discover_takes(p.root, t.clone())?
+        let winners = Map.new<str, DiskTake>()
+        if latest {
+            let di: u64 = 0u64
+            while di < disk.len() {
+                let d = disk[di].clone()
+                if d.complete {
+                    let existing_opt = winners.lookup_str(d.shot.clone())
+                    let replace = false
+                    match existing_opt {
+                        .Some(w) => {
+                            if d.mtime_ms > w.mtime_ms {
+                                replace = true
+                            } else if d.mtime_ms == w.mtime_ms {
+                                if std.text.cmp(d.take.clone(), w.take.clone()) == .Greater {
+                                    replace = true
+                                }
+                            }
+                        },
+                        .None => {
+                            replace = true
+                        }
+                    }
+                    if replace {
+                        winners.insert(d.shot.clone(), d)
+                    }
+                }
+                di += 1u64
+            }
+        }
+        let new = Vec.new<DiskTake>()
+        let ni: u64 = 0u64
+        while ni < disk.len() {
+            let d = disk[ni].clone()
+            let chosen: bool = match winners.lookup_str(d.shot.clone()) {
+                .Some(w) => w.path == d.path,
+                .None => false
+            }
+            if d.complete && (!d.registered || chosen) {
+                new.push(d)
+            }
+            ni += 1u64
+        }
+        let sealed = Vec.new<Result<Take, Error>>()
+        let si: u64 = 0u64
+        while si < new.len() {
+            let d = new[si].clone()
+            let item: Result<Take, Error> = try tk_seal_one(p, t, d)
+            sealed.push(item)
+            si += 1u64
+        }
+        let ops = Vec.new<Op>()
+        let skipped = Vec.new<std.json.Value>()
+        let registered: u64 = 0u64
+        let shots = t.shots.clone()
+        let xi: u64 = 0u64
+        while xi < new.len() {
+            let d = new[xi].clone()
+            let media_opt: Option<Take> = .None
+            match sealed[xi] {
+                .Ok(m) => {
+                    media_opt = .Some(m.clone())
+                },
+                .Err(e) => {
+                    let sp = Vec.new<(str, std.json.Value)>()
+                    sp.push(("path", ba_edit.j_str(d.path.clone())))
+                    sp.push(("error", ba_edit.j_str(e.message.clone())))
+                    skipped.push(ba_edit.j_obj_sorted(move sp))
+                }
+            }
+            match media_opt {
+                .Some(media) => {
+                    let slot_before = shots.lookup_str(d.shot.clone())
+                    let (take, add) = takes_version(slot_before, .Some(d.take.clone()), media.clone())?
+                    let slot: Shot = match shots.lookup_str(d.shot.clone()) {
+                        .Some(s) => s,
+                        .None => Shot { pick: take.clone(), takes: Map.new<str, Take>() }
+                    }
+                    if add {
+                        slot.takes.insert(take.clone(), media.clone())
+                        registered += 1u64
+                        ops.push(Op.Add { shot: d.shot.clone(), take: take.clone(), media: media })
+                    }
+                    let chosen_now: bool = match winners.lookup_str(d.shot.clone()) {
+                        .Some(w) => w.path == d.path,
+                        .None => false
+                    }
+                    if chosen_now && slot.pick != take {
+                        ops.push(Op.Pick { shot: d.shot.clone(), take: take })
+                    }
+                    shots.insert(d.shot.clone(), slot)
+                },
+                .None => {}
+            }
+            xi += 1u64
+        }
+        let changes: u64 = ops.len()
+        let applied: bool = false
+        if changes == 0u64 {
+            applied = true
+        } else if p.auto_apply(t.revision, ops.clone())? {
+            applied = true
+        }
+        if applied {
+            let incomplete: u64 = 0u64
+            let di2: u64 = 0u64
+            while di2 < disk.len() {
+                if !disk[di2].complete {
+                    incomplete += 1u64
+                }
+                di2 += 1u64
+            }
+            let rev: u64 = if changes > 0u64 {
+                ba_edit.checked_add_u64(t.revision, 1u64)?
+            } else {
+                t.revision
+            }
+            let picked: u64 = changes - registered
+            let pairs = Vec.new<(str, std.json.Value)>()
+            pairs.push(("revision", ba_edit.j_u64(rev)))
+            pairs.push(("changes", ba_edit.j_u64(changes)))
+            pairs.push(("discovered", ba_edit.j_u64(disk.len())))
+            pairs.push(("registered", ba_edit.j_u64(registered)))
+            pairs.push(("picked", ba_edit.j_u64(picked)))
+            pairs.push(("incomplete", ba_edit.j_u64(incomplete)))
+            pairs.push(("skipped", ba_edit.j_arr(move skipped)))
+            return ba_edit.j_obj_sorted(move pairs)
+        }
+    }
+}

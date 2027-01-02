@@ -1,0 +1,4321 @@
+// SPDX-License-Identifier: MIT
+// Pure-Blood port of crates/ba-ffi liquid.rs + smoke.rs + coupling.rs +
+// crates/ba-fluid-gpu/src/export.rs (BFLD v2 cache, milestone #764 culling,
+// unclamped smooth droplets, and the 11 liquid/smoke/coupling C ABI exports).
+namespace ba_ffi
+
+// ---- ABI constants mirrored from liquid.rs / export.rs ----
+
+pub const BA_EMITTER_JET: u32 = 0u32
+pub const BA_EMITTER_BOX: u32 = 1u32
+pub const BA_EMITTER_SPHERE: u32 = 2u32
+pub const BA_EMITTER_CYLINDER: u32 = 3u32
+pub const BA_EMITTER_MESH_VOLUME: u32 = 4u32
+pub const BA_EMITTER_MESH_SURFACE: u32 = 5u32
+pub const BA_EMITTER_CROWN_RING: u32 = 6u32
+pub const BA_EMITTER_WALL_SPLAT: u32 = 7u32
+
+pub const BFLUID_MAGIC: str = "BFLD"
+pub const BFLUID_VERSION_V1: u32 = 1u32
+pub const BFLUID_VERSION_V2: u32 = 2u32
+pub const BFLUID_HEADER_LEN: u64 = 24u64
+pub const BFLUID_V2_HEADER_PREFIX_LEN: u64 = 64u64
+pub const BFLUID_V2_CHECKSUM_LEN: u64 = 32u64
+pub const BFLUID_V2_HEADER_LEN: u64 = 96u64
+pub const BFLUID_V2_VERT_CHUNK: u64 = 16384u64
+
+// ---- Private helpers (all prefixed liquid_) ----
+
+@derive(Copy)
+priv enum liquid_Preset {
+    Water,
+    ArterialBlood,
+    ThickBlood,
+    Slime,
+    Ooze,
+    Honey,
+    Oil,
+    Milk,
+    Mercury,
+    Custom,
+}
+
+@derive(Copy)
+priv struct liquid_EdgeUse {
+    pub count: u32,
+    pub forward: u32,
+    pub backward: u32,
+}
+
+priv fn liquid_preset_parse(raw: str) -> Option<liquid_Preset> {
+    let trimmed = raw.trim()
+    let low = ascii_lower(trimmed)
+    let b = std.bytes.Bytes.with_capacity(low.len())
+    for i in 0u64..low.len() {
+        let c = low.byte(i)
+        if c == 32u8 || c == 95u8 || c == 45u8 { continue }
+        b.push_byte(c)
+    }
+    let key = b.to_str() ?? low.clone()
+    match key {
+        "blood" | "arterialblood" => .Some(.ArterialBlood),
+        "thickblood" => .Some(.ThickBlood),
+        "water" => .Some(.Water),
+        "goo" | "ooze" => .Some(.Ooze),
+        "slime" => .Some(.Slime),
+        "honey" => .Some(.Honey),
+        "oil" => .Some(.Oil),
+        "milk" => .Some(.Milk),
+        "mercury" => .Some(.Mercury),
+        "custom" => .Some(.Custom),
+        _ => .None,
+    }
+}
+
+priv fn liquid_preset_name(p: liquid_Preset) -> str {
+    match p {
+        .Water => "water",
+        .ArterialBlood => "blood",
+        .ThickBlood => "thick_blood",
+        .Slime => "slime",
+        .Ooze => "ooze",
+        .Honey => "honey",
+        .Oil => "oil",
+        .Milk => "milk",
+        .Mercury => "mercury",
+        .Custom => "custom",
+    }
+}
+
+priv fn liquid_preset_code(p: liquid_Preset) -> u32 {
+    match p {
+        .Water => 0u32,
+        .ArterialBlood => 1u32,
+        .ThickBlood => 2u32,
+        .Slime => 3u32,
+        .Ooze => 4u32,
+        .Honey => 5u32,
+        .Oil => 6u32,
+        .Milk => 7u32,
+        .Mercury => 8u32,
+        .Custom => 9u32,
+    }
+}
+
+priv fn liquid_default_look() -> BaLiquidLook {
+    BaLiquidLook {
+        custom: 0u32,
+        ior: 0.0f32,
+        roughness: 0.0f32,
+        transmission: 0.0f32,
+        sss: 0.0f32,
+        base_color: [0.0f32, 0.0f32, 0.0f32],
+        absorption_color: [0.0f32, 0.0f32, 0.0f32],
+        absorption_density: 0.0f32,
+        scatter_color: [0.0f32, 0.0f32, 0.0f32],
+        scatter_density: 0.0f32,
+        anisotropy: 0.0f32,
+        coat: 0.0f32,
+        coat_roughness: 0.0f32,
+    }
+}
+
+priv fn liquid_check_range(what: str, value: f32, lo: f32, hi: f32) fails { FfiError } {
+    if !std.f32.is_finite(value) || value < lo || value > hi {
+        fail err_invalid("$what=$value must be finite and within [$lo, $hi]")
+    }
+}
+
+priv fn liquid_look_validate(look: BaLiquidLook) fails { FfiError } {
+    if look.custom == 0u32 { return }
+    for i in 0u64..3u64 {
+        liquid_check_range("liquid.base_color", look.base_color[i], 0.0f32, 1.0f32)?
+        liquid_check_range("liquid.volume_absorption_color", look.absorption_color[i], 0.0f32, 1.0f32)?
+        liquid_check_range("liquid.volume_scatter_color", look.scatter_color[i], 0.0f32, 1.0f32)?
+    }
+    liquid_check_range("liquid.ior", look.ior, 1.0f32, 2.5f32)?
+    liquid_check_range("liquid.roughness", look.roughness, 0.0f32, 1.0f32)?
+    liquid_check_range("liquid.transmission_weight", look.transmission, 0.0f32, 1.0f32)?
+    liquid_check_range("liquid.subsurface", look.sss, 0.0f32, 1.0f32)?
+    liquid_check_range("liquid.volume_absorption_density", look.absorption_density, 0.0f32, 100000.0f32)?
+    liquid_check_range("liquid.volume_scatter_density", look.scatter_density, 0.0f32, 100000.0f32)?
+    liquid_check_range("liquid.volume_anisotropy", look.anisotropy, -1.0f32, 1.0f32)?
+    liquid_check_range("liquid.coat_weight", look.coat, 0.0f32, 1.0f32)?
+    liquid_check_range("liquid.coat_roughness", look.coat_roughness, 0.0f32, 1.0f32)?
+}
+
+// ---- BaLiquidOptions validate + exact Blake3 hash order ----
+
+priv fn liquid_options_transform_quat(o: BaLiquidOptions) -> [f32; 4] fails { FfiError } {
+    if (o.flags & BA_LIQUID_HAS_TRANSFORM) == 0u32 {
+        return o.rotation_xyzw
+    }
+    for a in 0u64..3u64 {
+        if !std.f32.is_finite(o.origin[a]) {
+            fail err_invalid("transform.origin must be finite")
+        }
+    }
+    for i in 0u64..4u64 {
+        if !std.f32.is_finite(o.rotation_xyzw[i]) {
+            fail err_invalid("transform.rotation must be finite")
+        }
+    }
+    let x = o.rotation_xyzw[0u64]
+    let y = o.rotation_xyzw[1u64]
+    let z = o.rotation_xyzw[2u64]
+    let w = o.rotation_xyzw[3u64]
+    let norm = std.f32.sqrt(x * x + y * y + z * z + w * w)
+    if !std.f32.is_finite(norm) || norm <= 0.0f32 {
+        fail err_invalid("transform.rotation must be a unit quaternion")
+    }
+    if std.f32.abs(norm - 1.0f32) > 1e-3f32 {
+        fail err_invalid("transform.rotation must be unit length within 1e-3 (got norm=$norm)")
+    }
+    let inv = 1.0f32 / norm
+    [x * inv, y * inv, z * inv, w * inv]
+}
+
+priv fn liquid_options_normalize_transform(o: BaLiquidOptions) -> BaLiquidOptions fails { FfiError } {
+    let quat = liquid_options_transform_quat(o)?
+    let out = o.clone()
+    if (o.flags & BA_LIQUID_HAS_TRANSFORM) != 0u32 {
+        out.rotation_xyzw = quat
+    }
+    out
+}
+
+pub fn BaLiquidOptions.validate(o: BaLiquidOptions) fails { FfiError } {
+    if o.abi_size != 92u32 {
+        fail err_invalid("BaLiquidOptions.abi_size must be 92")
+    }
+    if o.version != 1u32 {
+        fail err_invalid("BaLiquidOptions.version must be 1")
+    }
+    if (o.flags & BA_LIQUID_KNOWN_FLAGS) != o.flags {
+        fail err_invalid("BaLiquidOptions.flags has unknown bits")
+    }
+    let _ = liquid_options_transform_quat(o)?
+}
+
+pub fn BaLiquidOptions.hash_into(o: BaLiquidOptions, mut h: std.hash.Blake3) {
+    hash_u32(mut h, o.abi_size)
+    hash_u32(mut h, o.version)
+    hash_u32(mut h, o.flags)
+    hash_u32(mut h, o.boundary_closed_mask)
+    hash_f32(mut h, o.origin[0u64])
+    hash_f32(mut h, o.origin[1u64])
+    hash_f32(mut h, o.origin[2u64])
+    hash_f32(mut h, o.rotation_xyzw[0u64])
+    hash_f32(mut h, o.rotation_xyzw[1u64])
+    hash_f32(mut h, o.rotation_xyzw[2u64])
+    hash_f32(mut h, o.rotation_xyzw[3u64])
+    hash_u32(mut h, o.sparse_ghost_bricks)
+    hash_u32(mut h, o.sparse_sleep_frames)
+    hash_f32(mut h, o.sparse_sleep_speed)
+    hash_f32(mut h, o.window_anchor_offset[0u64])
+    hash_f32(mut h, o.window_anchor_offset[1u64])
+    hash_f32(mut h, o.window_anchor_offset[2u64])
+    hash_u32(mut h, o.window_sponge_cells)
+    hash_f32(mut h, o.window_sponge_strength)
+    hash_u32(mut h, o.nested_band_cells)
+    hash_f32(mut h, o.nested_relax_rate)
+    hash_u32(mut h, o.nested_ppc)
+    hash_u32(mut h, o.reserved)
+}
+
+pub fn apply_liquid_options(o: BaLiquidOptions, mut src: LiquidSource) fails { FfiError } {
+    o.validate()?
+    let norm = liquid_options_normalize_transform(o)?
+    src.options = norm.clone()
+    if (o.flags & BA_LIQUID_HAS_CLOSING_ITERS) != 0u32 {
+        src.closing_iters = .Some(o.reserved)
+    }
+    if (o.flags & BA_LIQUID_CULL_INTERIOR_CAVITIES) != 0u32 {
+        src.cull_interior_cavities = true
+    }
+}
+
+// ---- Smooth spray droplets (NO 1.2 mm clamp; NO 12,000 cap; exact fine icosphere) ----
+
+@derive(Copy)
+pub struct GpuWhitewater {
+    pub pos_life: [f32; 4],
+    pub vel_kind: [f32; 4],
+    pub meta: [f32; 4],
+}
+
+priv fn liquid_fine_icosphere() -> (Vec<Vec3>, Vec<u32>) {
+    let t = (1.0f32 + std.f32.sqrt(5.0f32)) * 0.5f32
+    let verts = Vec.with_capacity<Vec3>(42u64)
+    for a in [-1.0f32, 1.0f32] {
+        for b in [-t, t] {
+            verts.push(Vec3.new(0.0f32, a, b).normalize_or(Vec3.unit_z()))
+            verts.push(Vec3.new(b, 0.0f32, a).normalize_or(Vec3.unit_z()))
+            verts.push(Vec3.new(a, b, 0.0f32).normalize_or(Vec3.unit_z()))
+        }
+    }
+    let mid = Vec.filled<u32>(144u64, 0u32)
+    for i in 0u64..12u64 {
+        for j in 0u64..i {
+            if verts[i].dot(verts[j]) > 0.0f32 {
+                let idx = verts.len().to_u32()
+                mid[i * 12u64 + j] = idx
+                verts.push(verts[i].add(verts[j]).normalize_or(Vec3.unit_z()))
+            }
+        }
+    }
+    let indices = Vec.with_capacity<u32>(240u64)
+    for i in 0u64..12u64 {
+        for j in 0u64..i {
+            for k in 0u64..j {
+                let a = mid[i * 12u64 + j]
+                let b = mid[j * 12u64 + k]
+                let c = mid[i * 12u64 + k]
+                if a == 0u32 || b == 0u32 || c == 0u32 { continue }
+                let pi = i.to_u32()
+                let pj = j.to_u32()
+                let pk = k.to_u32()
+                for tri in [[pi, a, c], [pj, b, a], [pk, c, b], [a, b, c]] {
+                    let p = tri[0u64]
+                    let q = tri[1u64]
+                    let r = tri[2u64]
+                    let v = verts[p.to_u64()].dot(verts[q.to_u64()].cross(verts[r.to_u64()]))
+                    if v > 0.0f32 {
+                        indices.push(p)
+                        indices.push(q)
+                        indices.push(r)
+                    } else {
+                        indices.push(p)
+                        indices.push(r)
+                        indices.push(q)
+                    }
+                }
+            }
+        }
+    }
+    (verts, indices)
+}
+
+pub fn smooth_droplets(points: [GpuWhitewater], fps: f32, ballistic_only: bool) -> FluidMesh fails { FfiError } {
+    let _ = fps
+    let live = Vec.with_capacity<GpuWhitewater>(points.len())
+    for w in points {
+        let radius = w.meta[0u64]
+        if !std.f32.is_finite(radius) || radius <= 0.0f32 { continue }
+        let life = w.pos_life[3u64]
+        if life <= 0.0f32 || life > w.meta[1u64] + 1e-5f32 { continue }
+        if ballistic_only && !(w.vel_kind[3u64] < 0.5f32) { continue }
+        live.push(w)
+    }
+    if live.is_empty() { return FluidMesh.empty() }
+    let v_total = checked_mul_u64(live.len(), 42u64)?
+    let i_total = checked_mul_u64(live.len(), 240u64)?
+    if live.len() > (std.u32.MAX.to_u64() / 42u64) {
+        fail err_invalid("spray droplet vertex index overflow")
+    }
+    if v_total > ISIZE_MAX || i_total > ISIZE_MAX {
+        fail err_invalid("spray droplet mesh size overflow")
+    }
+    let (template_verts, template_indices) = liquid_fine_icosphere()
+    let positions = Vec.with_capacity<[f32; 3]>(v_total)
+    let normals = Vec.with_capacity<[f32; 3]>(v_total)
+    let velocities = Vec.with_capacity<[f32; 3]>(v_total)
+    let indices = Vec.with_capacity<u32>(i_total)
+    for w in live {
+        let radius = w.meta[0u64]
+        let vx = w.vel_kind[0u64]
+        let vy = w.vel_kind[1u64]
+        let vz = w.vel_kind[2u64]
+        let velocity = Vec3.new(vx, vy, vz)
+        let speed = velocity.length()
+        let dir = match velocity.try_normalize() {
+            .Some(d) => d,
+            .None => Vec3.unit_z(),
+        }
+        let aspect = std.f32.clamp(1.0f32 + 0.08f32 * std.f32.max(speed - 0.5f32, 0.0f32), 1.0f32, 1.45f32)
+        let stretch = std.f32.pow(aspect, 2.0f32 / 3.0f32)
+        let r_axial = radius * stretch
+        let r_perp = radius / std.f32.sqrt(stretch)
+        let helper = if std.f32.abs(dir.z) < 0.9f32 { Vec3.unit_z() } else { Vec3.unit_x() }
+        let across = dir.cross(helper).normalize_or(Vec3.unit_z())
+        let side = dir.cross(across)
+        let center = Vec3.new(w.pos_life[0u64], w.pos_life[1u64], w.pos_life[2u64])
+        let inv_perp = 1.0f32 / r_perp
+        let inv_axial = 1.0f32 / r_axial
+        let base = positions.len().to_u32()
+        for u in template_verts {
+            let p = center.add(across.scale(u.x * r_perp)).add(side.scale(u.y * r_perp)).add(dir.scale(u.z * r_axial))
+            let n = across.scale(u.x * inv_perp).add(side.scale(u.y * inv_perp)).add(dir.scale(u.z * inv_axial))
+            let nn = match n.try_normalize() {
+                .Some(v) => v,
+                .None => Vec3.zero(),
+            }
+            positions.push([p.x, p.y, p.z])
+            normals.push([nn.x, nn.y, nn.z])
+            velocities.push([vx, vy, vz])
+        }
+        for idx in template_indices {
+            indices.push(base + idx)
+        }
+    }
+    FluidMesh { positions: positions, normals: normals, velocities: velocities, indices: indices }
+}
+
+// ---- Interior air cavity culling (#764) ----
+
+pub fn cull_interior_cavities(mesh: FluidMesh) -> FluidMesh {
+    let vcount = mesh.positions.len()
+    let icount = mesh.indices.len()
+    if vcount == 0u64 || icount < 3u64 || (icount % 3u64) != 0u64 {
+        return mesh.clone()
+    }
+    let tri_count = icount / 3u64
+    let parent = Vec.with_capacity<u32>(vcount)
+    let rank = Vec.filled<u32>(vcount, 0u32)
+    for i in 0u64..vcount {
+        parent.push(i.to_u32())
+    }
+    for t in 0u64..tri_count {
+        let a = mesh.indices[t * 3u64]
+        let b = mesh.indices[t * 3u64 + 1u64]
+        let c = mesh.indices[t * 3u64 + 2u64]
+        if a.to_u64() >= vcount || b.to_u64() >= vcount || c.to_u64() >= vcount {
+            return mesh.clone()
+        }
+        let pairs = [[a, b], [b, c], [a, c]]
+        for pair in pairs {
+            let x = pair[0u64]
+            let y = pair[1u64]
+            let rx = x
+            while parent[rx.to_u64()] != rx {
+                rx = parent[rx.to_u64()]
+            }
+            let ry = y
+            while parent[ry.to_u64()] != ry {
+                ry = parent[ry.to_u64()]
+            }
+            if rx == ry { continue }
+            if rank[rx.to_u64()] < rank[ry.to_u64()] {
+                parent[rx.to_u64()] = ry
+            } else if rank[rx.to_u64()] > rank[ry.to_u64()] {
+                parent[ry.to_u64()] = rx
+            } else {
+                parent[ry.to_u64()] = rx
+                rank[rx.to_u64()] = rank[rx.to_u64()] + 1u32
+            }
+        }
+    }
+    let vroot = Vec.with_capacity<u32>(vcount)
+    for i in 0u64..vcount {
+        let r = i.to_u32()
+        while parent[r.to_u64()] != r {
+            r = parent[r.to_u64()]
+        }
+        vroot.push(r)
+    }
+    let bad = Vec.filled<bool>(vcount, false)
+    let edge_map = Map.new<u64, liquid_EdgeUse>()
+    for t in 0u64..tri_count {
+        let a = mesh.indices[t * 3u64]
+        let b = mesh.indices[t * 3u64 + 1u64]
+        let c = mesh.indices[t * 3u64 + 2u64]
+        let root = vroot[a.to_u64()]
+        if a == b || b == c || c == a {
+            bad[root.to_u64()] = true
+        }
+        let edges = [[a, b], [b, c], [c, a]]
+        for ed in edges {
+            let u = ed[0u64]
+            let v = ed[1u64]
+            let lo = if u < v { u } else { v }
+            let hi = if u < v { v } else { u }
+            let key = (lo.to_u64() << 32u64) | hi.to_u64()
+            let cur = match edge_map.lookup(key) {
+                .Some(e) => e,
+                .None => liquid_EdgeUse { count: 0u32, forward: 0u32, backward: 0u32 },
+            }
+            let fwd = cur.forward
+            let bwd = cur.backward
+            if u < v {
+                edge_map.insert(key, liquid_EdgeUse { count: cur.count + 1u32, forward: fwd + 1u32, backward: bwd })
+            } else {
+                edge_map.insert(key, liquid_EdgeUse { count: cur.count + 1u32, forward: fwd, backward: bwd + 1u32 })
+            }
+        }
+    }
+    for t in 0u64..tri_count {
+        let a = mesh.indices[t * 3u64]
+        let b = mesh.indices[t * 3u64 + 1u64]
+        let c = mesh.indices[t * 3u64 + 2u64]
+        let root = vroot[a.to_u64()]
+        let edges = [[a, b], [b, c], [c, a]]
+        for ed in edges {
+            let u = ed[0u64]
+            let v = ed[1u64]
+            let lo = if u < v { u } else { v }
+            let hi = if u < v { v } else { u }
+            let key = (lo.to_u64() << 32u64) | hi.to_u64()
+            let ok = match edge_map.lookup(key) {
+                .Some(e) => e.count == 2u32 && e.forward == 1u32 && e.backward == 1u32,
+                .None => false,
+            }
+            if !ok {
+                bad[root.to_u64()] = true
+            }
+        }
+    }
+    let has_origin = Vec.filled<bool>(vcount, false)
+    let org_x = Vec.filled<f64>(vcount, 0.0f64)
+    let org_y = Vec.filled<f64>(vcount, 0.0f64)
+    let org_z = Vec.filled<f64>(vcount, 0.0f64)
+    let vol = Vec.filled<f64>(vcount, 0.0f64)
+    for t in 0u64..tri_count {
+        let a = mesh.indices[t * 3u64]
+        let b = mesh.indices[t * 3u64 + 1u64]
+        let c = mesh.indices[t * 3u64 + 2u64]
+        let root = vroot[a.to_u64()]
+        if bad[root.to_u64()] { continue }
+        if !has_origin[root.to_u64()] {
+            let p = mesh.positions[a.to_u64()]
+            org_x[root.to_u64()] = p[0u64].to_f64()
+            org_y[root.to_u64()] = p[1u64].to_f64()
+            org_z[root.to_u64()] = p[2u64].to_f64()
+            has_origin[root.to_u64()] = true
+        }
+        let ox = org_x[root.to_u64()]
+        let oy = org_y[root.to_u64()]
+        let oz = org_z[root.to_u64()]
+        let pa = mesh.positions[a.to_u64()]
+        let pb = mesh.positions[b.to_u64()]
+        let pc = mesh.positions[c.to_u64()]
+        let ax = pa[0u64].to_f64() - ox
+        let ay = pa[1u64].to_f64() - oy
+        let az = pa[2u64].to_f64() - oz
+        let bx = pb[0u64].to_f64() - ox
+        let by = pb[1u64].to_f64() - oy
+        let bz = pb[2u64].to_f64() - oz
+        let cx = pc[0u64].to_f64() - ox
+        let cy = pc[1u64].to_f64() - oy
+        let cz = pc[2u64].to_f64() - oz
+        let cross_x = by * cz - bz * cy
+        let cross_y = bz * cx - bx * cz
+        let cross_z = bx * cy - by * cx
+        vol[root.to_u64()] = vol[root.to_u64()] + (ax * cross_x + ay * cross_y + az * cross_z)
+    }
+    let drop = Vec.filled<bool>(vcount, false)
+    let any_drop = false
+    for i in 0u64..vcount {
+        if has_origin[i] && !bad[i] && vol[i] < 0.0f64 {
+            drop[i] = true
+            any_drop = true
+        }
+    }
+    if !any_drop { return mesh.clone() }
+    let remap = Vec.filled<u32>(vcount, 0xFFFFFFFFu32)
+    let new_pos = Vec.with_capacity<[f32; 3]>(vcount)
+    let new_norm = Vec.with_capacity<[f32; 3]>(vcount)
+    let new_vel = Vec.with_capacity<[f32; 3]>(vcount)
+    let have_norm = mesh.normals.len() == vcount
+    let have_vel = mesh.velocities.len() == vcount
+    for i in 0u64..vcount {
+        let root = vroot[i]
+        if drop[root.to_u64()] { continue }
+        remap[i] = new_pos.len().to_u32()
+        new_pos.push(mesh.positions[i])
+        if have_norm {
+            new_norm.push(mesh.normals[i])
+        } else {
+            new_norm.push([0.0f32, 0.0f32, 0.0f32])
+        }
+        if have_vel {
+            new_vel.push(mesh.velocities[i])
+        } else {
+            new_vel.push([0.0f32, 0.0f32, 0.0f32])
+        }
+    }
+    let new_idx = Vec.with_capacity<u32>(icount)
+    for t in 0u64..tri_count {
+        let a = mesh.indices[t * 3u64]
+        let b = mesh.indices[t * 3u64 + 1u64]
+        let c = mesh.indices[t * 3u64 + 2u64]
+        let root = vroot[a.to_u64()]
+        if drop[root.to_u64()] { continue }
+        new_idx.push(remap[a.to_u64()])
+        new_idx.push(remap[b.to_u64()])
+        new_idx.push(remap[c.to_u64()])
+    }
+    FluidMesh { positions: new_pos, normals: new_norm, velocities: new_vel, indices: new_idx }
+}
+
+priv fn liquid_validate_mesh_parts(
+    positions: [[f32; 3]],
+    normals: [[f32; 3]],
+    velocities: [[f32; 3]],
+    indices: [u32],
+    label: str,
+) fails { FfiError } {
+    let vcount = positions.len()
+    if normals.len() != vcount {
+        fail err_invalid("$label has $vcount positions but ${normals.len()} normals")
+    }
+    if velocities.len() != vcount {
+        fail err_invalid("$label has $vcount positions but ${velocities.len()} velocities")
+    }
+    if (indices.len() % 3u64) != 0u64 {
+        fail err_invalid("$label indices are not a multiple of 3")
+    }
+    for p in positions {
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            fail err_invalid("$label contains a non-finite position")
+        }
+    }
+    for n in normals {
+        if !std.f32.is_finite(n[0u64]) || !std.f32.is_finite(n[1u64]) || !std.f32.is_finite(n[2u64]) {
+            fail err_invalid("$label contains a non-finite normal")
+        }
+    }
+    for v in velocities {
+        if !std.f32.is_finite(v[0u64]) || !std.f32.is_finite(v[1u64]) || !std.f32.is_finite(v[2u64]) {
+            fail err_invalid("$label contains a non-finite velocity")
+        }
+    }
+    for idx in indices {
+        if idx.to_u64() >= vcount {
+            fail err_invalid("$label triangle index out of range")
+        }
+    }
+}
+
+// ---- BFLD v2 codec (canonical wire format + BFLS multi-layer envelope) ----
+
+priv const liquid_BFLD_F_POS_QUANTIZED: u32 = 1u32
+priv const liquid_BFLD_F_RECOMPUTE_NORMALS: u32 = 2u32
+priv const liquid_BFLD_F_NORMALS_OCT16: u32 = 4u32
+priv const liquid_BFLD_F_VEL_F16: u32 = 8u32
+priv const liquid_BFLD_F_INDEX_ROTATIONS: u32 = 16u32
+priv const liquid_BFLD_F_SPHERES_QUANTIZED: u32 = 32u32
+priv const liquid_BFLD_F_WW_POS_QUANTIZED: u32 = 64u32
+priv const liquid_BFLD_F_WW_VEL_F16: u32 = 128u32
+priv const liquid_BFLD_F_WW_RADIUS_U16: u32 = 256u32
+priv const liquid_BFLD_F_WW_LIFETIME_F16: u32 = 512u32
+priv const liquid_BFLD_F_WW_DERIVE_LIFE: u32 = 1024u32
+priv const liquid_BFLD_F_WW_SLOT_U32: u32 = 2048u32
+priv const liquid_BFLD_F_NORMAL_OVERRIDES: u32 = 4096u32
+priv const liquid_BFLD_KNOWN_FLAGS: u32 = 8191u32
+priv const liquid_BFLD_WW_FLAGS: u32 = 4032u32
+priv const liquid_BFLD_MC_VERTEX_FLAGS: u32 = 4111u32
+priv const liquid_BFLD_CHUNK_RAW: u8 = 0u8
+priv const liquid_BFLD_CHUNK_ZSTD: u8 = 1u8
+priv const liquid_BFLD_TABLE: [u8; 16] = [
+    0x00u8, 0x76u8, 0x87u8, 0x56u8, 0x67u8, 0x78u8, 0xA9u8, 0x86u8,
+    0x65u8, 0x89u8, 0x68u8, 0x98u8, 0x01u8, 0x69u8, 0x00u8, 0x00u8,
+]
+priv const liquid_BFLD_ROTATIONS: [u64; 5] = [0u64, 1u64, 2u64, 0u64, 1u64]
+priv const liquid_BFLS_HEADER_PREFIX: u64 = 16u64
+priv const liquid_BFLS_HEADER_LEN: u64 = 48u64
+priv const liquid_BFLD_STREAM_CHUNK: u64 = 65536u64
+priv const liquid_BFLD_ZSTD_MAX_WINDOW: u64 = 2147483648u64
+
+@derive(Copy)
+priv struct liquid_BfldChunk {
+    pub codec: u8,
+    pub start: u64,
+    pub stored_len: u64,
+    pub expected: u64,
+}
+
+@derive(Copy)
+priv struct liquid_QuantMeta {
+    pub origin: [f32; 3],
+    pub step: f32,
+}
+
+@overflow(wrap)
+priv fn liquid_bfld_wrap_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn liquid_bfld_wrap_add_i32(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn liquid_bfld_wrap_add_i16(a: i16, b: i16) -> i16 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn liquid_bfld_wrap_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn liquid_bfld_unzigzag_u16(v: u16) -> i16 {
+    let lo = v >> 1u16
+    let mask = if (v & 1u16) != 0u16 { 0xFFFFu16 } else { 0u16 }
+    (lo ^ mask).to_i16()
+}
+
+priv fn liquid_bfld_check_mul(count: u64, stride: u64, label: str) -> u64 fails { FfiError } {
+    let bytes = checked_mul_u64(count, stride)?
+    if bytes > ISIZE_MAX {
+        fail err_invalid("$label: byte length overflow")
+    }
+    bytes
+}
+
+priv fn liquid_bfld_parse_chunk(
+    bytes: [u8],
+    mut r: BinReader,
+    expected: u64,
+    label: str,
+    mut chunks: Vec<liquid_BfldChunk>,
+) fails { FfiError } {
+    let codec = r.read_u8(bytes, label)?
+    if codec != liquid_BFLD_CHUNK_RAW && codec != liquid_BFLD_CHUNK_ZSTD {
+        fail err_invalid("$label: unknown chunk codec $codec")
+    }
+    let stored_len = r.read_u64(bytes, label)?
+    if stored_len > ISIZE_MAX {
+        fail err_invalid("$label: chunk length overflow")
+    }
+    if r.pos > bytes.len() || stored_len > bytes.len() - r.pos {
+        fail err_invalid("$label: truncated chunk")
+    }
+    if codec == liquid_BFLD_CHUNK_RAW && stored_len != expected {
+        fail err_invalid("$label: raw chunk length $stored_len != expected $expected")
+    }
+    if codec == liquid_BFLD_CHUNK_ZSTD && stored_len == 0u64 {
+        fail err_invalid("$label: empty zstd chunk")
+    }
+    let start = r.pos
+    r.pos = checked_add_u64(r.pos, stored_len)?
+    chunks.push(liquid_BfldChunk { codec: codec, start: start, stored_len: stored_len, expected: expected })
+}
+
+priv fn liquid_bfld_decode_chunk(bytes: [u8], c: liquid_BfldChunk, label: str) -> Vec<u8> fails { FfiError } {
+    if c.start > bytes.len() || c.stored_len > bytes.len() - c.start {
+        fail err_invalid("$label: truncated chunk")
+    }
+    let stored = bytes[c.start..(c.start + c.stored_len)]
+    if c.codec == liquid_BFLD_CHUNK_RAW {
+        if stored.len() != c.expected {
+            fail err_invalid("$label: raw chunk length mismatch")
+        }
+        let out = Vec.with_capacity<u8>(c.expected)
+        out.push_bytes(stored)
+        return out
+    }
+    if stored.len() == 0u64 {
+        fail err_invalid("$label: empty zstd chunk")
+    }
+    if c.expected > ISIZE_MAX {
+        fail err_invalid("$label: zstd expected length overflow")
+    }
+    let out = Vec.new<u8>()
+    let opts = std.compress.zstd.DecodeOptions {
+        max_out: c.expected,
+        max_window: liquid_BFLD_ZSTD_MAX_WINDOW,
+        reject_large_window: false,
+    }
+    let dec = std.compress.zstd.Decoder.with_options(opts)
+    let pos: u64 = 0u64
+    while pos < stored.len() {
+        let end = if pos + liquid_BFLD_STREAM_CHUNK < stored.len() { pos + liquid_BFLD_STREAM_CHUNK } else { stored.len() }
+        let piece = stored[pos..end]
+        let pushed: Result<(), std.compress.zstd.Error> = try std.compress.zstd.Decoder.push(mut dec, piece, mut out)
+        match pushed {
+            .Ok(_) => {},
+            .Err(_) => fail err_invalid("$label: corrupt zstd stream"),
+        }
+        if out.len() > c.expected {
+            fail err_invalid("$label: zstd stream exceeds expected ${c.expected} bytes")
+        }
+        pos = end
+    }
+    let finished: Result<u64, std.compress.zstd.Error> = try std.compress.zstd.Decoder.finish(move dec, mut out)
+    match finished {
+        .Ok(n) => {
+            if n != c.expected || out.len() != c.expected {
+                fail err_invalid("$label: zstd stream length mismatch")
+            }
+        },
+        .Err(_) => fail err_invalid("$label: corrupt zstd stream"),
+    }
+    out
+}
+
+priv fn liquid_bfld_decode_f32_plane(src: [u8], n: u64, label: str) -> Vec<f32> fails { FfiError } {
+    let expected = liquid_bfld_check_mul(n, 4u64, label)?
+    if src.len() != expected {
+        fail err_invalid("$label: expected $expected bytes, got ${src.len()}")
+    }
+    let out = Vec.with_capacity<f32>(n)
+    let prev: u32 = 0u32
+    for i in 0u64..n {
+        let b0 = src[i].to_u32()
+        let b1 = src[n + i].to_u32()
+        let b2 = src[n * 2u64 + i].to_u32()
+        let b3 = src[n * 3u64 + i].to_u32()
+        let bits = prev ^ (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+        prev = bits
+        let v = std.f32.from_bits(bits)
+        if !std.f32.is_finite(v) {
+            fail err_invalid("$label: non-finite f32 at index $i")
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn liquid_bfld_decode_f16_plane(src: [u8], n: u64, label: str) -> Vec<f32> fails { FfiError } {
+    let expected = liquid_bfld_check_mul(n, 2u64, label)?
+    if src.len() != expected {
+        fail err_invalid("$label: expected $expected bytes, got ${src.len()}")
+    }
+    let out = Vec.with_capacity<f32>(n)
+    let prev: u16 = 0u16
+    for i in 0u64..n {
+        let bits = prev ^ (src[i].to_u16() | (src[n + i].to_u16() << 8u16))
+        prev = bits
+        let v = f16_to_f32(bits)
+        if !std.f32.is_finite(v) {
+            fail err_invalid("$label: non-finite f16 at index $i")
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn liquid_bfld_decode_i32_delta_plane(src: [u8], n: u64, label: str) -> Vec<i32> fails { FfiError } {
+    let expected = liquid_bfld_check_mul(n, 4u64, label)?
+    if src.len() != expected {
+        fail err_invalid("$label: expected $expected bytes, got ${src.len()}")
+    }
+    let out = Vec.with_capacity<i32>(n)
+    let prev: i32 = 0i32
+    for i in 0u64..n {
+        let b0 = src[i].to_u32()
+        let b1 = src[n + i].to_u32()
+        let b2 = src[n * 2u64 + i].to_u32()
+        let b3 = src[n * 3u64 + i].to_u32()
+        let zz = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+        let d = zigzag_decode_u32(zz)
+        let v = liquid_bfld_wrap_add_i32(prev, d)
+        prev = v
+        out.push(v)
+    }
+    out
+}
+
+priv fn liquid_bfld_decode_i16_delta_plane(src: [u8], n: u64, label: str) -> Vec<i16> fails { FfiError } {
+    let expected = liquid_bfld_check_mul(n, 2u64, label)?
+    if src.len() != expected {
+        fail err_invalid("$label: expected $expected bytes, got ${src.len()}")
+    }
+    let out = Vec.with_capacity<i16>(n)
+    let prev: i16 = 0i16
+    for i in 0u64..n {
+        let z = src[i].to_u16() | (src[n + i].to_u16() << 8u16)
+        let d = liquid_bfld_unzigzag_u16(z)
+        let v = liquid_bfld_wrap_add_i16(prev, d)
+        prev = v
+        out.push(v)
+    }
+    out
+}
+
+priv fn liquid_bfld_decode_u32_delta_plane(src: [u8], n: u64, label: str) -> Vec<u32> fails { FfiError } {
+    let expected = liquid_bfld_check_mul(n, 4u64, label)?
+    if src.len() != expected {
+        fail err_invalid("$label: expected $expected bytes, got ${src.len()}")
+    }
+    let out = Vec.with_capacity<u32>(n)
+    let prev: u32 = 0u32
+    for i in 0u64..n {
+        let b0 = src[i].to_u32()
+        let b1 = src[n + i].to_u32()
+        let b2 = src[n * 2u64 + i].to_u32()
+        let b3 = src[n * 3u64 + i].to_u32()
+        let zz = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+        let d = zigzag_decode_u32(zz).to_u32()
+        let v = liquid_bfld_wrap_add_u32(prev, d)
+        prev = v
+        out.push(v)
+    }
+    out
+}
+
+priv fn liquid_bfld_decode_u16_xor_plane(src: [u8], n: u64, label: str) -> Vec<u16> fails { FfiError } {
+    let expected = liquid_bfld_check_mul(n, 2u64, label)?
+    if src.len() != expected {
+        fail err_invalid("$label: expected $expected bytes, got ${src.len()}")
+    }
+    let out = Vec.with_capacity<u16>(n)
+    let prev: u16 = 0u16
+    for i in 0u64..n {
+        let bits = prev ^ (src[i].to_u16() | (src[n + i].to_u16() << 8u16))
+        prev = bits
+        out.push(bits)
+    }
+    out
+}
+
+priv fn liquid_bfld_unshuffle_u16(src: [u8], n: u64, label: str) -> Vec<u16> fails { FfiError } {
+    let expected = liquid_bfld_check_mul(n, 2u64, label)?
+    if src.len() != expected {
+        fail err_invalid("$label: expected $expected bytes, got ${src.len()}")
+    }
+    let out = Vec.with_capacity<u16>(n)
+    for i in 0u64..n {
+        out.push(src[i].to_u16() | (src[n + i].to_u16() << 8u16))
+    }
+    out
+}
+
+priv fn liquid_bfld_decode_quantized_axis(
+    src: [u8],
+    n: u64,
+    origin: f32,
+    step: f32,
+    label: str,
+) -> Vec<f32> fails { FfiError } {
+    if !std.f32.is_finite(origin) || !std.f32.is_finite(step) || step <= 0.0f32 {
+        fail err_invalid("$label: invalid quantization origin or step")
+    }
+    let qs = liquid_bfld_decode_i32_delta_plane(src, n, label)?
+    let out = Vec.with_capacity<f32>(n)
+    let orig_d = origin.to_f64()
+    let step_d = step.to_f64()
+    for i in 0u64..n {
+        let v = (orig_d + qs[i].to_f64() * step_d).to_f32()
+        if !std.f32.is_finite(v) {
+            fail err_invalid("$label: decoded position at index $i is not finite")
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn liquid_bfld_assemble_vec3(
+    x: [f32],
+    y: [f32],
+    z: [f32],
+    label: str,
+) -> Vec<[f32; 3]> fails { FfiError } {
+    if y.len() != x.len() || z.len() != x.len() {
+        fail err_invalid("$label: mismatched decoded column lengths")
+    }
+    let out = Vec.with_capacity<[f32; 3]>(x.len())
+    for i in 0u64..x.len() {
+        out.push([x[i], y[i], z[i]])
+    }
+    out
+}
+
+priv fn liquid_bfld_encode_vec3_plane(vals: [[f32; 3]], axis: u64) -> Vec<u8> {
+    let n = vals.len()
+    let out = Vec.filled<u8>(n * 4u64, 0u8)
+    let prev: u32 = 0u32
+    for i in 0u64..n {
+        let bits = std.f32.to_bits(vals[i][axis])
+        let x = bits ^ prev
+        prev = bits
+        out[i] = (x & 0xFFu32).to_u8()
+        out[n + i] = ((x >> 8u32) & 0xFFu32).to_u8()
+        out[n * 2u64 + i] = ((x >> 16u32) & 0xFFu32).to_u8()
+        out[n * 3u64 + i] = ((x >> 24u32) & 0xFFu32).to_u8()
+    }
+    out
+}
+
+priv fn liquid_bfld_encode_f32_plane(vals: [f32]) -> Vec<u8> {
+    let n = vals.len()
+    let out = Vec.filled<u8>(n * 4u64, 0u8)
+    let prev: u32 = 0u32
+    for i in 0u64..n {
+        let bits = std.f32.to_bits(vals[i])
+        let x = bits ^ prev
+        prev = bits
+        out[i] = (x & 0xFFu32).to_u8()
+        out[n + i] = ((x >> 8u32) & 0xFFu32).to_u8()
+        out[n * 2u64 + i] = ((x >> 16u32) & 0xFFu32).to_u8()
+        out[n * 3u64 + i] = ((x >> 24u32) & 0xFFu32).to_u8()
+    }
+    out
+}
+
+priv fn liquid_bfld_chunk_encode(raw: [u8]) -> (u8, Vec<u8>) {
+    if raw.len() < 64u64 {
+        return (liquid_BFLD_CHUNK_RAW, raw.to_vec())
+    }
+    let compressed = std.compress.zstd.compress(raw)
+    if compressed.len() < raw.len() {
+        (liquid_BFLD_CHUNK_ZSTD, compressed)
+    } else {
+        (liquid_BFLD_CHUNK_RAW, raw.to_vec())
+    }
+}
+
+priv fn liquid_bfld_push_chunk(mut out: std.bytes.Bytes, raw: [u8]) {
+    let pair = liquid_bfld_chunk_encode(raw)
+    let codec = pair.0
+    let data = pair.1
+    out.push_byte(codec)
+    out.push_u64_le(data.len())
+    out.push_bytes(data.view_of())
+}
+
+// ---- meshoptimizer index buffer codec (v1) ----
+
+priv fn liquid_bfld_vbyte_read(data: [u8], pos_in: u64) -> (u64, u32) fails { FfiError } {
+    let pos = pos_in
+    if pos >= data.len() {
+        fail err_invalid("truncated meshopt varint")
+    }
+    let lead = data[pos]
+    pos += 1u64
+    if lead < 128u8 {
+        return (pos, lead.to_u32())
+    }
+    let result = (lead & 127u8).to_u32()
+    let shift: u32 = 7u32
+    for _ in 0u64..4u64 {
+        if pos >= data.len() {
+            fail err_invalid("truncated meshopt varint")
+        }
+        let group = data[pos]
+        pos += 1u64
+        result = result | ((group & 127u8).to_u32() << shift)
+        shift += 7u32
+        if group < 128u8 {
+            break
+        }
+    }
+    (pos, result)
+}
+
+priv fn liquid_bfld_meshopt_decode_codes(data: [u8], pos_in: u64, last: u32) -> (u64, u32) fails { FfiError } {
+    let vbyte = liquid_bfld_vbyte_read(data, pos_in)?
+    let pos = vbyte.0
+    let zz = vbyte.1
+    let d = zigzag_decode_u32(zz)
+    let idx = liquid_bfld_wrap_add_u32(last, d.to_u32())
+    (pos, idx)
+}
+
+priv fn liquid_bfld_push_vertex_fifo(mut fifo: Vec<u32>, v: u32, mut offset: u64, cond: bool) {
+    fifo[offset & 15u64] = v
+    if cond {
+        offset = (offset + 1u64) & 15u64
+    }
+}
+
+priv fn liquid_bfld_push_edge_fifo(mut fifo: Vec<[u32; 2]>, a: u32, b: u32, mut offset: u64) {
+    fifo[offset & 15u64] = [a, b]
+    offset = (offset + 1u64) & 15u64
+}
+
+priv fn liquid_bfld_meshopt_decode(buffer: [u8], m: u64) -> Vec<u32> fails { FfiError } {
+    if (m % 3u64) != 0u64 {
+        fail err_invalid("meshopt index count is not a multiple of 3")
+    }
+    let tri_count = m / 3u64
+    let min_len = checked_add_u64(tri_count, 17u64)?
+    if buffer.len() < min_len {
+        fail err_invalid("truncated meshopt index buffer")
+    }
+    let header = buffer[0u64] & 0xF0u8
+    if header != 0xE0u8 {
+        fail err_invalid("invalid meshopt index header")
+    }
+    let version = buffer[0u64] & 0x0Fu8
+    if version > 1u8 {
+        fail err_invalid("unsupported meshopt index version $version")
+    }
+    let fecmax: u32 = if version >= 1u8 { 13u32 } else { 15u32 }
+    let code_end = checked_add_u64(1u64, tri_count)?
+    let data_safe_end = buffer.len() - 16u64
+    let table = buffer[data_safe_end..buffer.len()]
+    let edgefifo = Vec.filled<[u32; 2]>(16u64, [4294967295u32, 4294967295u32])
+    let vertexfifo = Vec.filled<u32>(16u64, 4294967295u32)
+    let edgefifooffset: u64 = 0u64
+    let vertexfifooffset: u64 = 0u64
+    let next: u32 = 0u32
+    let last: u32 = 0u32
+    let data: u64 = code_end
+    let out = Vec.with_capacity<u32>(m)
+    for ti in 0u64..tri_count {
+        let codetri = buffer[1u64 + ti]
+        if codetri < 0xF0u8 {
+            let fe = (codetri >> 4u8).to_u64()
+            let edge_idx = (edgefifooffset + 15u64 - fe) & 15u64
+            let a = edgefifo[edge_idx][0u64]
+            let b = edgefifo[edge_idx][1u64]
+            let fec = (codetri & 15u8).to_u64()
+            let c: u32 = 0u32
+            if fec < fecmax.to_u64() {
+                let cf_idx = (vertexfifooffset + 15u64 - fec) & 15u64
+                let cf = vertexfifo[cf_idx]
+                if fec == 0u64 {
+                    c = next
+                    next = liquid_bfld_wrap_add_u32(next, 1u32)
+                } else {
+                    c = cf
+                }
+                liquid_bfld_push_vertex_fifo(mut vertexfifo, c, mut vertexfifooffset, fec == 0u64)
+            } else {
+                if data > data_safe_end {
+                    fail err_invalid("truncated meshopt index stream")
+                }
+                if fec != 15u64 {
+                    let delta = fec.to_i32() * 2i32 - 27i32
+                    c = liquid_bfld_wrap_add_i32(last.to_i32(), delta).to_u32()
+                } else {
+                    let pair = liquid_bfld_meshopt_decode_codes(buffer, data, last)?
+                    data = pair.0
+                    c = pair.1
+                }
+                last = c
+                liquid_bfld_push_vertex_fifo(mut vertexfifo, c, mut vertexfifooffset, true)
+            }
+            liquid_bfld_push_edge_fifo(mut edgefifo, c, b, mut edgefifooffset)
+            liquid_bfld_push_edge_fifo(mut edgefifo, a, c, mut edgefifooffset)
+            out.push(a)
+            out.push(b)
+            out.push(c)
+        } else if codetri < 0xFEu8 {
+            let codeaux = table[(codetri & 15u8).to_u64()]
+            let feb = (codeaux >> 4u8).to_u64()
+            let fec = (codeaux & 15u8).to_u64()
+            let a = next
+            next = liquid_bfld_wrap_add_u32(next, 1u32)
+            let bf_idx = (vertexfifooffset + 16u64 - feb) & 15u64
+            let bf = vertexfifo[bf_idx]
+            let b: u32 = 0u32
+            if feb == 0u64 {
+                b = next
+                next = liquid_bfld_wrap_add_u32(next, 1u32)
+            } else {
+                b = bf
+            }
+            let cf_idx = (vertexfifooffset + 16u64 - fec) & 15u64
+            let cf = vertexfifo[cf_idx]
+            let c: u32 = 0u32
+            if fec == 0u64 {
+                c = next
+                next = liquid_bfld_wrap_add_u32(next, 1u32)
+            } else {
+                c = cf
+            }
+            out.push(a)
+            out.push(b)
+            out.push(c)
+            liquid_bfld_push_vertex_fifo(mut vertexfifo, a, mut vertexfifooffset, true)
+            liquid_bfld_push_vertex_fifo(mut vertexfifo, b, mut vertexfifooffset, feb == 0u64)
+            liquid_bfld_push_vertex_fifo(mut vertexfifo, c, mut vertexfifooffset, fec == 0u64)
+            liquid_bfld_push_edge_fifo(mut edgefifo, b, a, mut edgefifooffset)
+            liquid_bfld_push_edge_fifo(mut edgefifo, c, b, mut edgefifooffset)
+            liquid_bfld_push_edge_fifo(mut edgefifo, a, c, mut edgefifooffset)
+        } else {
+            if data > data_safe_end {
+                fail err_invalid("truncated meshopt index stream")
+            }
+            let codeaux = buffer[data]
+            data += 1u64
+            let fea: u64 = if codetri == 0xFEu8 { 0u64 } else { 15u64 }
+            let feb = (codeaux >> 4u8).to_u64()
+            let fec = (codeaux & 15u8).to_u64()
+            if codeaux == 0u8 {
+                next = 0u32
+            }
+            let a: u32 = if fea == 0u64 {
+                let v = next
+                next = liquid_bfld_wrap_add_u32(next, 1u32)
+                v
+            } else {
+                0u32
+            }
+            let b: u32 = if feb == 0u64 {
+                let v = next
+                next = liquid_bfld_wrap_add_u32(next, 1u32)
+                v
+            } else {
+                vertexfifo[(vertexfifooffset + 16u64 - feb) & 15u64]
+            }
+            let c: u32 = if fec == 0u64 {
+                let v = next
+                next = liquid_bfld_wrap_add_u32(next, 1u32)
+                v
+            } else {
+                vertexfifo[(vertexfifooffset + 16u64 - fec) & 15u64]
+            }
+            let av = a
+            let bv = b
+            let cv = c
+            if fea == 15u64 {
+                let pair = liquid_bfld_meshopt_decode_codes(buffer, data, last)?
+                data = pair.0
+                av = pair.1
+                last = av
+            }
+            if feb == 15u64 {
+                let pair = liquid_bfld_meshopt_decode_codes(buffer, data, last)?
+                data = pair.0
+                bv = pair.1
+                last = bv
+            }
+            if fec == 15u64 {
+                let pair = liquid_bfld_meshopt_decode_codes(buffer, data, last)?
+                data = pair.0
+                cv = pair.1
+                last = cv
+            }
+            out.push(av)
+            out.push(bv)
+            out.push(cv)
+            liquid_bfld_push_vertex_fifo(mut vertexfifo, av, mut vertexfifooffset, true)
+            liquid_bfld_push_vertex_fifo(mut vertexfifo, bv, mut vertexfifooffset, feb == 0u64 || feb == 15u64)
+            liquid_bfld_push_vertex_fifo(mut vertexfifo, cv, mut vertexfifooffset, fec == 0u64 || fec == 15u64)
+            liquid_bfld_push_edge_fifo(mut edgefifo, bv, av, mut edgefifooffset)
+            liquid_bfld_push_edge_fifo(mut edgefifo, cv, bv, mut edgefifooffset)
+            liquid_bfld_push_edge_fifo(mut edgefifo, av, cv, mut edgefifooffset)
+        }
+    }
+    if data != data_safe_end {
+        fail err_invalid("meshopt index stream did not end at the codeaux table")
+    }
+    out
+}
+// ---- meshoptimizer index encoder (v1) ----
+
+priv fn liquid_bfld_get_edge_fifo(edgefifo: Vec<[u32; 2]>, a: u32, b: u32, c: u32, offset: u64) -> i64 {
+    for i in 0u64..16u64 {
+        let index = (offset + 15u64 - i) & 15u64
+        let e0 = edgefifo[index][0u64]
+        let e1 = edgefifo[index][1u64]
+        if e0 == a && e1 == b {
+            return (i.to_i64() << 2i64)
+        }
+        if e0 == b && e1 == c {
+            return (i.to_i64() << 2i64) | 1i64
+        }
+        if e0 == c && e1 == a {
+            return (i.to_i64() << 2i64) | 2i64
+        }
+    }
+    -1i64
+}
+
+priv fn liquid_bfld_get_vertex_fifo(fifo: Vec<u32>, v: u32, offset: u64) -> i64 {
+    for i in 0u64..16u64 {
+        let index = (offset + 15u64 - i) & 15u64
+        if fifo[index] == v {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn liquid_bfld_get_code_aux_index(v: u8) -> i64 {
+    for i in 0u64..16u64 {
+        if liquid_BFLD_TABLE[i] == v {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn liquid_bfld_vbyte_put(mut buf: Vec<u8>, pos_in: u64, v_in: u32) -> u64 {
+    let pos = pos_in
+    let v = v_in
+    let done = false
+    while !done {
+        let cont = if v > 127u32 { 128u32 } else { 0u32 }
+        buf[pos] = ((v & 127u32) | cont).to_u8()
+        pos += 1u64
+        v = v >> 7u32
+        if v == 0u32 {
+            done = true
+        }
+    }
+    pos
+}
+
+priv fn liquid_bfld_encode_index_to(mut buf: Vec<u8>, pos: u64, index: u32, last: u32) -> u64 {
+    let d = liquid_bfld_wrap_sub_u32(index, last)
+    let v = zigzag_encode_i32(d.to_i32())
+    liquid_bfld_vbyte_put(mut buf, pos, v)
+}
+
+priv fn liquid_bfld_meshopt_bound(m: u64, vertex_count: u64) -> u64 fails { FfiError } {
+    if (m % 3u64) != 0u64 {
+        fail err_invalid("meshopt index count is not a multiple of 3")
+    }
+    let vertex_bits: u32 = 1u32
+    while vertex_bits < 32u32 && vertex_count > (1u64 << vertex_bits) {
+        vertex_bits += 1u32
+    }
+    let groups = ((vertex_bits + 7u32) / 7u32).to_u64()
+    let per_tri = checked_add_u64(2u64, checked_mul_u64(3u64, groups)?)?
+    let tri = m / 3u64
+    let body = checked_mul_u64(tri, per_tri)?
+    let total = checked_add_u64(checked_add_u64(1u64, body)?, 16u64)?
+    total
+}
+
+priv fn liquid_bfld_meshopt_encode(indices: [u32], vertex_count: u64) -> Vec<u8> fails { FfiError } {
+    let m = indices.len()
+    let bound = liquid_bfld_meshopt_bound(m, vertex_count)?
+    let buf = Vec.filled<u8>(bound, 0u8)
+    buf[0u64] = 0xE1u8
+    let edgefifo = Vec.filled<[u32; 2]>(16u64, [4294967295u32, 4294967295u32])
+    let vertexfifo = Vec.filled<u32>(16u64, 4294967295u32)
+    let edgefifooffset: u64 = 0u64
+    let vertexfifooffset: u64 = 0u64
+    let next: u32 = 0u32
+    let last: u32 = 0u32
+    let tri_count = m / 3u64
+    let code: u64 = 1u64
+    let data: u64 = code + tri_count
+    let data_safe_end = bound - 16u64
+    for t in 0u64..tri_count {
+        if data > data_safe_end {
+            fail err_invalid("meshopt index buffer bound overflow")
+        }
+        let tri0 = indices[t * 3u64]
+        let tri1 = indices[t * 3u64 + 1u64]
+        let tri2 = indices[t * 3u64 + 2u64]
+        let fer = liquid_bfld_get_edge_fifo(edgefifo, tri0, tri1, tri2, edgefifooffset)
+        if fer >= 0i64 && (fer >> 2i64) < 15i64 {
+            let ord_start = (fer & 3i64).to_u64()
+            let a = if liquid_BFLD_ROTATIONS[ord_start] == 0u64 { tri0 } else if liquid_BFLD_ROTATIONS[ord_start] == 1u64 { tri1 } else { tri2 }
+            let b = if liquid_BFLD_ROTATIONS[ord_start + 1u64] == 0u64 { tri0 } else if liquid_BFLD_ROTATIONS[ord_start + 1u64] == 1u64 { tri1 } else { tri2 }
+            let c = if liquid_BFLD_ROTATIONS[ord_start + 2u64] == 0u64 { tri0 } else if liquid_BFLD_ROTATIONS[ord_start + 2u64] == 1u64 { tri1 } else { tri2 }
+            let fe = (fer >> 2i64).to_u64()
+            let fc = liquid_bfld_get_vertex_fifo(vertexfifo, c, vertexfifooffset)
+            let fec: u64 = 0u64
+            if fc >= 1i64 && fc < 13i64 {
+                fec = fc.to_u64()
+            } else if c == next {
+                next = liquid_bfld_wrap_add_u32(next, 1u32)
+                fec = 0u64
+            } else {
+                fec = 15u64
+            }
+            if fec == 15u64 {
+                if liquid_bfld_wrap_add_u32(c, 1u32) == last {
+                    fec = 13u64
+                    last = c
+                }
+                if c == liquid_bfld_wrap_add_u32(last, 1u32) {
+                    fec = 14u64
+                    last = c
+                }
+            }
+            buf[code] = ((fe << 4u64) | fec).to_u8()
+            code += 1u64
+            if fec == 15u64 {
+                data = liquid_bfld_encode_index_to(mut buf, data, c, last)
+                last = c
+            }
+            if fec == 0u64 || fec >= 13u64 {
+                liquid_bfld_push_vertex_fifo(mut vertexfifo, c, mut vertexfifooffset, true)
+            }
+            liquid_bfld_push_edge_fifo(mut edgefifo, c, b, mut edgefifooffset)
+            liquid_bfld_push_edge_fifo(mut edgefifo, a, c, mut edgefifooffset)
+        } else {
+            let rotation: u64 = if tri1 == next { 1u64 } else if tri2 == next { 2u64 } else { 0u64 }
+            let a = if liquid_BFLD_ROTATIONS[rotation] == 0u64 { tri0 } else if liquid_BFLD_ROTATIONS[rotation] == 1u64 { tri1 } else { tri2 }
+            let b = if liquid_BFLD_ROTATIONS[rotation + 1u64] == 0u64 { tri0 } else if liquid_BFLD_ROTATIONS[rotation + 1u64] == 1u64 { tri1 } else { tri2 }
+            let c = if liquid_BFLD_ROTATIONS[rotation + 2u64] == 0u64 { tri0 } else if liquid_BFLD_ROTATIONS[rotation + 2u64] == 1u64 { tri1 } else { tri2 }
+            let reset = false
+            if a == 0u32 && b == 1u32 && c == 2u32 && next > 0u32 {
+                reset = true
+                next = 0u32
+                for i in 0u64..16u64 {
+                    vertexfifo[i] = 4294967295u32
+                }
+            }
+            let fb = liquid_bfld_get_vertex_fifo(vertexfifo, b, vertexfifooffset)
+            let fc = liquid_bfld_get_vertex_fifo(vertexfifo, c, vertexfifooffset)
+            let fea: u64 = 0u64
+            if a == next {
+                next = liquid_bfld_wrap_add_u32(next, 1u32)
+                fea = 0u64
+            } else {
+                fea = 15u64
+            }
+            let feb: u64 = 0u64
+            if fb >= 0i64 && fb < 14i64 {
+                feb = (fb + 1i64).to_u64()
+            } else if b == next {
+                next = liquid_bfld_wrap_add_u32(next, 1u32)
+                feb = 0u64
+            } else {
+                feb = 15u64
+            }
+            let fec: u64 = 0u64
+            if fc >= 0i64 && fc < 14i64 {
+                fec = (fc + 1i64).to_u64()
+            } else if c == next {
+                next = liquid_bfld_wrap_add_u32(next, 1u32)
+                fec = 0u64
+            } else {
+                fec = 15u64
+            }
+            let codeaux = ((feb << 4u64) | fec).to_u8()
+            let codeauxindex = liquid_bfld_get_code_aux_index(codeaux)
+            if fea == 0u64 && codeauxindex >= 0i64 && codeauxindex < 14i64 && !reset {
+                buf[code] = ((15u64 << 4u64) | codeauxindex.to_u64()).to_u8()
+                code += 1u64
+            } else {
+                buf[code] = ((15u64 << 4u64) | 14u64 | fea).to_u8()
+                code += 1u64
+                buf[data] = codeaux
+                data += 1u64
+            }
+            if fea == 15u64 {
+                data = liquid_bfld_encode_index_to(mut buf, data, a, last)
+                last = a
+            }
+            if feb == 15u64 {
+                data = liquid_bfld_encode_index_to(mut buf, data, b, last)
+                last = b
+            }
+            if fec == 15u64 {
+                data = liquid_bfld_encode_index_to(mut buf, data, c, last)
+                last = c
+            }
+            if fea == 0u64 || fea == 15u64 {
+                liquid_bfld_push_vertex_fifo(mut vertexfifo, a, mut vertexfifooffset, true)
+            }
+            if feb == 0u64 || feb == 15u64 {
+                liquid_bfld_push_vertex_fifo(mut vertexfifo, b, mut vertexfifooffset, true)
+            }
+            if fec == 0u64 || fec == 15u64 {
+                liquid_bfld_push_vertex_fifo(mut vertexfifo, c, mut vertexfifooffset, true)
+            }
+            liquid_bfld_push_edge_fifo(mut edgefifo, b, a, mut edgefifooffset)
+            liquid_bfld_push_edge_fifo(mut edgefifo, c, b, mut edgefifooffset)
+            liquid_bfld_push_edge_fifo(mut edgefifo, a, c, mut edgefifooffset)
+        }
+    }
+    if data > data_safe_end {
+        fail err_invalid("meshopt index buffer bound overflow")
+    }
+    for i in 0u64..16u64 {
+        buf[data + i] = liquid_BFLD_TABLE[i]
+    }
+    data += 16u64
+    buf.truncate(data)
+    buf
+}
+
+priv fn liquid_bfld_rotations_of(original: [u32], decoded: [u32]) -> Option<Vec<u8>> fails { FfiError } {
+    if original.len() != decoded.len() || (original.len() % 3u64) != 0u64 {
+        fail err_invalid("meshopt decoded index count mismatch")
+    }
+    let tri_count = original.len() / 3u64
+    let rot_len = (tri_count + 3u64) / 4u64
+    let rotations = Vec.filled<u8>(rot_len, 0u8)
+    let any = false
+    for t in 0u64..tri_count {
+        let base = t * 3u64
+        let o0 = original[base]
+        let o1 = original[base + 1u64]
+        let o2 = original[base + 2u64]
+        let d0 = decoded[base]
+        let d1 = decoded[base + 1u64]
+        let d2 = decoded[base + 2u64]
+        let rotation: u32 = if d0 == o0 && d1 == o1 && d2 == o2 {
+            0u32
+        } else if d1 == o0 && d2 == o1 && d0 == o2 {
+            1u32
+        } else if d2 == o0 && d0 == o1 && d1 == o2 {
+            2u32
+        } else {
+            fail err_invalid("meshopt index rotation mismatch")
+        }
+        if rotation != 0u32 {
+            any = true
+            let shift = ((t % 4u64) * 2u64).to_u32()
+            let idx = t / 4u64
+            rotations[idx] = (rotations[idx].to_u32() | (rotation << shift)).to_u8()
+        }
+    }
+    if any {
+        Option<Vec<u8>>.Some(rotations)
+    } else {
+        Option<Vec<u8>>.None
+    }
+}
+
+// ---- canonical BFLD v2 helpers ----
+
+priv fn liquid_bfld_read_quant_meta(mut r: BinReader, bytes: [u8], label: str) -> liquid_QuantMeta fails { FfiError } {
+    let origin = [r.read_f32(bytes, label)?, r.read_f32(bytes, label)?, r.read_f32(bytes, label)?]
+    let step = r.read_f32(bytes, label)?
+    for a in 0u64..3u64 {
+        if !std.f32.is_finite(origin[a]) {
+            fail err_invalid("$label: quantization origin must be finite")
+        }
+    }
+    if !std.f32.is_finite(step) || step <= 0.0f32 {
+        fail err_invalid("$label: quantization step must be finite and > 0")
+    }
+    liquid_QuantMeta { origin: origin, step: step }
+}
+
+priv fn liquid_bfld_dequantize_scaled_f16(bits: u16, scale: f32, label: str, index: u64) -> f32 fails { FfiError } {
+    let h = f16_to_f32(bits)
+    if !std.f32.is_finite(h) {
+        fail err_invalid("$label: non-finite f16 at index $index")
+    }
+    let v = (h.to_f64() * scale.to_f64()).to_f32()
+    if !std.f32.is_finite(v) {
+        fail err_invalid("$label: scaled f16 overflow at index $index")
+    }
+    v
+}
+
+priv fn liquid_bfld_normal_fallback(quat: [f32; 4]) -> [f32; 3] {
+    if quat[0u64] == 0.0f32 && quat[1u64] == 0.0f32 && quat[2u64] == 0.0f32 && quat[3u64] == 1.0f32 {
+        return [0.0f32, 0.0f32, 1.0f32]
+    }
+    let norm = std.f32.sqrt(quat[0u64] * quat[0u64] + quat[1u64] * quat[1u64] + quat[2u64] * quat[2u64] + quat[3u64] * quat[3u64])
+    if !std.f32.is_finite(norm) || norm <= 0.0f32 {
+        return [0.0f32, 0.0f32, 1.0f32]
+    }
+    let inv = 1.0f32 / norm
+    let x = quat[0u64] * inv
+    let y = quat[1u64] * inv
+    let z = quat[2u64] * inv
+    let w = quat[3u64] * inv
+    [2.0f32 * (x * z + w * y), 2.0f32 * (y * z - w * x), 1.0f32 - 2.0f32 * (x * x + y * y)]
+}
+
+priv fn liquid_bfld_compute_normals(positions: [[f32; 3]], indices: [u32], fallback: [f32; 3]) -> Vec<[f32; 3]> {
+    let normals = Vec.filled<[f32; 3]>(positions.len(), [0.0f32, 0.0f32, 0.0f32])
+    let tri_count = indices.len() / 3u64
+    for t in 0u64..tri_count {
+        let a = indices[t * 3u64].to_u64()
+        let b = indices[t * 3u64 + 1u64].to_u64()
+        let c = indices[t * 3u64 + 2u64].to_u64()
+        if a >= positions.len() || b >= positions.len() || c >= positions.len() {
+            continue
+        }
+        let pa = positions[a]
+        let pb = positions[b]
+        let pc = positions[c]
+        let ux = pb[0u64] - pa[0u64]
+        let uy = pb[1u64] - pa[1u64]
+        let uz = pb[2u64] - pa[2u64]
+        let vx = pc[0u64] - pa[0u64]
+        let vy = pc[1u64] - pa[1u64]
+        let vz = pc[2u64] - pa[2u64]
+        let fx = uy * vz - uz * vy
+        let fy = uz * vx - ux * vz
+        let fz = ux * vy - uy * vx
+        for corner in [a, b, c] {
+            normals[corner][0u64] = normals[corner][0u64] + fx
+            normals[corner][1u64] = normals[corner][1u64] + fy
+            normals[corner][2u64] = normals[corner][2u64] + fz
+        }
+    }
+    for i in 0u64..normals.len() {
+        let nx = normals[i][0u64]
+        let ny = normals[i][1u64]
+        let nz = normals[i][2u64]
+        let length = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+        if length > 1e-20f32 && std.f32.is_finite(length) {
+            normals[i] = [nx / length, ny / length, nz / length]
+        } else {
+            normals[i] = fallback
+        }
+    }
+    normals
+}
+
+priv fn liquid_bfld_sphere_ok(s: BallisticSphere) -> bool {
+    for a in 0u64..3u64 {
+        if !std.f32.is_finite(s.centre[a]) || !std.f32.is_finite(s.velocity[a]) {
+            return false
+        }
+    }
+    if !std.f32.is_finite(s.radius) || s.radius < 0.0f32 {
+        return false
+    }
+    for a in 0u64..3u64 {
+        if std.f32.abs(s.centre[a]) > 1e37f32 || s.radius > 1e37f32 {
+            if !std.f32.is_finite(s.centre[a] + s.radius) || !std.f32.is_finite(s.centre[a] - s.radius) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn liquid_bfld_take_chunk(
+    bytes: [u8],
+    chunks: [liquid_BfldChunk],
+    ci: u64,
+    label: str,
+) -> (u64, Vec<u8>) fails { FfiError } {
+    if ci >= chunks.len() {
+        fail err_invalid("BFLD v2 missing decoded chunk: $label")
+    }
+    let raw = liquid_bfld_decode_chunk(bytes, chunks[ci], label)?
+    (ci + 1u64, raw)
+}
+
+priv fn liquid_bfld_decode_parts(bytes: [u8]) -> (u32, FluidMesh, Vec<BallisticSphere>) fails { FfiError } {
+    if bytes.len() >= 8u64
+        && bytes[0u64] == 66u8 && bytes[1u64] == 70u8 && bytes[2u64] == 76u8 && bytes[3u64] == 85u8
+        && bytes[4u64] == 73u8 && bytes[5u64] == 68u8 && bytes[6u64] == 48u8 && bytes[7u64] == 49u8 {
+        fail err_invalid("legacy BFLUID01 cache format is not supported; BFLD v2 required")
+    }
+    if bytes.len() < 8u64 {
+        fail err_invalid("truncated .bfluid header")
+    }
+    if !(bytes[0u64] == 66u8 && bytes[1u64] == 70u8 && bytes[2u64] == 76u8 && bytes[3u64] == 68u8) {
+        fail err_invalid("bad .bfluid magic; expected BFLD")
+    }
+    let version = load_u32_le(bytes, 4u64)
+    if version == BFLUID_VERSION_V1 {
+        fail err_invalid("unsupported .bfluid version 1; BFLD v2 required")
+    }
+    if version != BFLUID_VERSION_V2 {
+        fail err_invalid("unsupported .bfluid version $version; BFLD v2 required")
+    }
+    if bytes.len() < BFLUID_V2_HEADER_LEN {
+        fail err_invalid("truncated BFLD v2 header")
+    }
+    let frame = load_u32_le(bytes, 8u64)
+    let n = load_u32_le(bytes, 12u64).to_u64()
+    let m = load_u32_le(bytes, 16u64).to_u64()
+    let w = load_u32_le(bytes, 20u64).to_u64()
+    let s = load_u32_le(bytes, 24u64).to_u64()
+    let flags = load_u32_le(bytes, 28u64)
+    if (flags & 0xFFFFE000u32) != 0u32 {
+        fail err_invalid("BFLD v2 frame $frame has unknown flags $flags")
+    }
+    let recompute_normals = (flags & liquid_BFLD_F_RECOMPUTE_NORMALS) != 0u32
+    let normals_oct16 = (flags & liquid_BFLD_F_NORMALS_OCT16) != 0u32
+    let normal_overrides = (flags & liquid_BFLD_F_NORMAL_OVERRIDES) != 0u32
+    if recompute_normals && normals_oct16 {
+        fail err_invalid("BFLD v2 frame $frame sets both recompute-normals and oct16-normals flags")
+    }
+    if normal_overrides && !recompute_normals {
+        fail err_invalid("BFLD v2 frame $frame sets normal-overrides flag without recompute-normals")
+    }
+    if n == 0u64 && (flags & liquid_BFLD_MC_VERTEX_FLAGS) != 0u32 {
+        fail err_invalid("BFLD v2 frame $frame sets vertex flags with zero vertices")
+    }
+    if m == 0u64 && (flags & liquid_BFLD_F_INDEX_ROTATIONS) != 0u32 {
+        fail err_invalid("BFLD v2 frame $frame sets index-rotation flags with zero indices")
+    }
+    if s == 0u64 && (flags & liquid_BFLD_F_SPHERES_QUANTIZED) != 0u32 {
+        fail err_invalid("BFLD v2 frame $frame sets sphere-quantization flags with zero spheres")
+    }
+    if w == 0u64 && (flags & liquid_BFLD_WW_FLAGS) != 0u32 {
+        fail err_invalid("BFLD v2 frame $frame sets whitewater flags with zero particles")
+    }
+    let origin = [liquid_bfld_load_f32_at(bytes, 32u64), liquid_bfld_load_f32_at(bytes, 36u64), liquid_bfld_load_f32_at(bytes, 40u64)]
+    let quat = [
+        liquid_bfld_load_f32_at(bytes, 44u64),
+        liquid_bfld_load_f32_at(bytes, 48u64),
+        liquid_bfld_load_f32_at(bytes, 52u64),
+        liquid_bfld_load_f32_at(bytes, 56u64),
+    ]
+    for a in 0u64..3u64 {
+        if !std.f32.is_finite(origin[a]) {
+            fail err_invalid("BFLD v2 frame $frame transform origin must be finite")
+        }
+    }
+    for a in 0u64..4u64 {
+        if !std.f32.is_finite(quat[a]) {
+            fail err_invalid("BFLD v2 frame $frame transform rotation must be finite")
+        }
+    }
+    let qnorm = std.f32.sqrt(quat[0u64] * quat[0u64] + quat[1u64] * quat[1u64] + quat[2u64] * quat[2u64] + quat[3u64] * quat[3u64])
+    if !std.f32.is_finite(qnorm) || qnorm <= 0.0f32 || std.f32.abs(qnorm - 1.0f32) > 1e-3f32 {
+        fail err_invalid("BFLD v2 frame $frame transform rotation must be unit length within 1e-3 (got norm=$qnorm)")
+    }
+    let reserved = load_u32_le(bytes, 60u64)
+    if reserved != 0u32 {
+        fail err_invalid("BFLD v2 frame $frame reserved field must be 0, found $reserved")
+    }
+    if (m % 3u64) != 0u64 {
+        fail err_invalid("BFLD v2 frame $frame declares $m indices, which is not a multiple of 3")
+    }
+    if m > 0u64 && n == 0u64 {
+        fail err_invalid("BFLD v2 frame $frame declares $m indices but no vertices")
+    }
+    let expanded_v = checked_add_u64(n, checked_mul_u64(s, 42u64)?)?
+    if expanded_v > std.u32.MAX.to_u64() {
+        fail err_invalid("BFLD v2 frame $frame expanded vertex count exceeds u32")
+    }
+    let expanded_i = checked_add_u64(m, checked_mul_u64(s, 240u64)?)?
+    if expanded_i > ISIZE_MAX {
+        fail err_invalid("BFLD v2 frame $frame expanded index count overflows usize")
+    }
+    let h = std.hash.Blake3.new()
+    h.update(bytes[0u64..BFLUID_V2_HEADER_PREFIX_LEN])
+    h.update(bytes[BFLUID_V2_HEADER_LEN..bytes.len()])
+    let digest = h.finish()
+    for i in 0u64..32u64 {
+        if bytes[BFLUID_V2_HEADER_PREFIX_LEN + i] != digest[i] {
+            fail err_invalid("BFLD v2 frame $frame BLAKE3 checksum mismatch")
+        }
+    }
+
+    let r = BinReader.new()
+    r.pos = BFLUID_V2_HEADER_LEN
+    let chunks = Vec.with_capacity<liquid_BfldChunk>(48u64)
+    let pos_quantized = (flags & liquid_BFLD_F_POS_QUANTIZED) != 0u32
+    let vel_f16 = (flags & liquid_BFLD_F_VEL_F16) != 0u32
+    let index_rotations = (flags & liquid_BFLD_F_INDEX_ROTATIONS) != 0u32
+    let spheres_quantized = (flags & liquid_BFLD_F_SPHERES_QUANTIZED) != 0u32
+    let ww_pos_quantized = (flags & liquid_BFLD_F_WW_POS_QUANTIZED) != 0u32
+    let ww_vel_f16 = (flags & liquid_BFLD_F_WW_VEL_F16) != 0u32
+    let ww_radius_u16 = (flags & liquid_BFLD_F_WW_RADIUS_U16) != 0u32
+    let ww_lifetime_f16 = (flags & liquid_BFLD_F_WW_LIFETIME_F16) != 0u32
+    let ww_derive_life = (flags & liquid_BFLD_F_WW_DERIVE_LIFE) != 0u32
+    let ww_slot_u32 = (flags & liquid_BFLD_F_WW_SLOT_U32) != 0u32
+
+    let pos_meta: Option<liquid_QuantMeta> = Option<liquid_QuantMeta>.None
+    if n > 0u64 {
+        if pos_quantized {
+            let meta = liquid_bfld_read_quant_meta(mut r, bytes, "BFLD v2 mc positions")?
+            pos_meta = Option<liquid_QuantMeta>.Some(meta)
+        }
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(n, 4u64, "BFLD v2 mc positions x")?, "BFLD v2 mc positions x", mut chunks)?
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(n, 4u64, "BFLD v2 mc positions y")?, "BFLD v2 mc positions y", mut chunks)?
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(n, 4u64, "BFLD v2 mc positions z")?, "BFLD v2 mc positions z", mut chunks)?
+    }
+    let override_count: u64 = 0u64
+    if n > 0u64 && recompute_normals && normal_overrides {
+        let count = r.read_u32(bytes, "BFLD v2 normal override count")?.to_u64()
+        if count == 0u64 || count > n {
+            fail err_invalid("BFLD v2 frame $frame normal override count $count out of range 1..=$n")
+        }
+        override_count = count
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(count, 4u64, "BFLD v2 normal override indices")?, "BFLD v2 normal override indices", mut chunks)?
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(count, 2u64, "BFLD v2 normal override oct x")?, "BFLD v2 normal override oct x", mut chunks)?
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(count, 2u64, "BFLD v2 normal override oct y")?, "BFLD v2 normal override oct y", mut chunks)?
+    } else if n > 0u64 && !recompute_normals {
+        if normals_oct16 {
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(n, 2u64, "BFLD v2 mc normals oct x")?, "BFLD v2 mc normals oct x", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(n, 2u64, "BFLD v2 mc normals oct y")?, "BFLD v2 mc normals oct y", mut chunks)?
+        } else {
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(n, 4u64, "BFLD v2 mc normals x")?, "BFLD v2 mc normals x", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(n, 4u64, "BFLD v2 mc normals y")?, "BFLD v2 mc normals y", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(n, 4u64, "BFLD v2 mc normals z")?, "BFLD v2 mc normals z", mut chunks)?
+        }
+    }
+    if n > 0u64 {
+        let stride: u64 = if vel_f16 { 2u64 } else { 4u64 }
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(n, stride, "BFLD v2 mc velocities x")?, "BFLD v2 mc velocities x", mut chunks)?
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(n, stride, "BFLD v2 mc velocities y")?, "BFLD v2 mc velocities y", mut chunks)?
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(n, stride, "BFLD v2 mc velocities z")?, "BFLD v2 mc velocities z", mut chunks)?
+    }
+    let meshopt_len: u64 = 0u64
+    if m > 0u64 {
+        meshopt_len = r.read_u64(bytes, "BFLD v2 meshopt length")?
+        if meshopt_len > ISIZE_MAX {
+            fail err_invalid("BFLD v2 frame $frame meshopt length overflows usize")
+        }
+        let min_len = checked_add_u64(m / 3u64, 17u64)?
+        let bound = liquid_bfld_meshopt_bound(m, n)?
+        if meshopt_len < min_len || meshopt_len > bound {
+            fail err_invalid("BFLD v2 frame $frame meshopt length $meshopt_len is outside [$min_len, $bound]")
+        }
+        liquid_bfld_parse_chunk(bytes, mut r, meshopt_len, "BFLD v2 mc indices meshopt", mut chunks)?
+        if index_rotations {
+            let tri = m / 3u64
+            let rot_len = (checked_add_u64(tri, 3u64)?) / 4u64
+            liquid_bfld_parse_chunk(bytes, mut r, rot_len, "BFLD v2 mc index rotations", mut chunks)?
+        }
+    }
+    let sphere_meta: Option<liquid_QuantMeta> = Option<liquid_QuantMeta>.None
+    let sphere_radius_scale: f32 = 1.0f32
+    if s > 0u64 {
+        if spheres_quantized {
+            let meta = liquid_bfld_read_quant_meta(mut r, bytes, "BFLD v2 sphere centres")?
+            sphere_meta = Option<liquid_QuantMeta>.Some(meta)
+            let scale = r.read_f32(bytes, "BFLD v2 sphere radii")?
+            if !std.f32.is_finite(scale) || scale <= 0.0f32 {
+                fail err_invalid("BFLD v2 frame $frame sphere radius_scale must be finite and > 0")
+            }
+            sphere_radius_scale = scale
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(s, 4u64, "BFLD v2 sphere centres x")?, "BFLD v2 sphere centres x", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(s, 4u64, "BFLD v2 sphere centres y")?, "BFLD v2 sphere centres y", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(s, 4u64, "BFLD v2 sphere centres z")?, "BFLD v2 sphere centres z", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(s, 2u64, "BFLD v2 sphere radii")?, "BFLD v2 sphere radii", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(s, 2u64, "BFLD v2 sphere velocities x")?, "BFLD v2 sphere velocities x", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(s, 2u64, "BFLD v2 sphere velocities y")?, "BFLD v2 sphere velocities y", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(s, 2u64, "BFLD v2 sphere velocities z")?, "BFLD v2 sphere velocities z", mut chunks)?
+        } else {
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(s, 4u64, "BFLD v2 sphere centres x")?, "BFLD v2 sphere centres x", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(s, 4u64, "BFLD v2 sphere centres y")?, "BFLD v2 sphere centres y", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(s, 4u64, "BFLD v2 sphere centres z")?, "BFLD v2 sphere centres z", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(s, 4u64, "BFLD v2 sphere radii")?, "BFLD v2 sphere radii", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(s, 4u64, "BFLD v2 sphere velocities x")?, "BFLD v2 sphere velocities x", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(s, 4u64, "BFLD v2 sphere velocities y")?, "BFLD v2 sphere velocities y", mut chunks)?
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(s, 4u64, "BFLD v2 sphere velocities z")?, "BFLD v2 sphere velocities z", mut chunks)?
+        }
+    }
+    let ww_pos_meta: Option<liquid_QuantMeta> = Option<liquid_QuantMeta>.None
+    let ww_radius_step: Option<f32> = Option<f32>.None
+    let ww_lifetime_cap: Option<f32> = Option<f32>.None
+    let ww_drop_time: Option<f32> = Option<f32>.None
+    if w > 0u64 {
+        if ww_pos_quantized {
+            let meta = liquid_bfld_read_quant_meta(mut r, bytes, "BFLD v2 whitewater positions")?
+            ww_pos_meta = Option<liquid_QuantMeta>.Some(meta)
+        }
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(w, 4u64, "BFLD v2 whitewater positions x")?, "BFLD v2 whitewater positions x", mut chunks)?
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(w, 4u64, "BFLD v2 whitewater positions y")?, "BFLD v2 whitewater positions y", mut chunks)?
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(w, 4u64, "BFLD v2 whitewater positions z")?, "BFLD v2 whitewater positions z", mut chunks)?
+        let vstride: u64 = if ww_vel_f16 { 2u64 } else { 4u64 }
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(w, vstride, "BFLD v2 whitewater velocities x")?, "BFLD v2 whitewater velocities x", mut chunks)?
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(w, vstride, "BFLD v2 whitewater velocities y")?, "BFLD v2 whitewater velocities y", mut chunks)?
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(w, vstride, "BFLD v2 whitewater velocities z")?, "BFLD v2 whitewater velocities z", mut chunks)?
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(w, 1u64, "BFLD v2 whitewater kinds")?, "BFLD v2 whitewater kinds", mut chunks)?
+        if ww_radius_u16 {
+            let step = r.read_f32(bytes, "BFLD v2 whitewater radius_step")?
+            if !std.f32.is_finite(step) || step <= 0.0f32 {
+                fail err_invalid("BFLD v2 frame $frame whitewater radius_step must be finite and > 0")
+            }
+            ww_radius_step = Option<f32>.Some(step)
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(w, 2u64, "BFLD v2 whitewater radii")?, "BFLD v2 whitewater radii", mut chunks)?
+        } else {
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(w, 4u64, "BFLD v2 whitewater radii")?, "BFLD v2 whitewater radii", mut chunks)?
+        }
+        if ww_lifetime_f16 {
+            let cap = r.read_f32(bytes, "BFLD v2 whitewater lifetime_cap")?
+            if !std.f32.is_finite(cap) {
+                fail err_invalid("BFLD v2 frame $frame whitewater lifetime_cap must be finite")
+            }
+            ww_lifetime_cap = Option<f32>.Some(cap)
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(w, 2u64, "BFLD v2 whitewater lifetimes")?, "BFLD v2 whitewater lifetimes", mut chunks)?
+        } else {
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(w, 4u64, "BFLD v2 whitewater lifetimes")?, "BFLD v2 whitewater lifetimes", mut chunks)?
+        }
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(w, 4u64, "BFLD v2 whitewater birth")?, "BFLD v2 whitewater birth", mut chunks)?
+        if ww_derive_life {
+            let drop_time = r.read_f32(bytes, "BFLD v2 whitewater drop_time")?
+            if !std.f32.is_finite(drop_time) {
+                fail err_invalid("BFLD v2 frame $frame whitewater drop_time must be finite")
+            }
+            ww_drop_time = Option<f32>.Some(drop_time)
+        } else {
+            liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(w, 4u64, "BFLD v2 whitewater life")?, "BFLD v2 whitewater life", mut chunks)?
+        }
+        liquid_bfld_parse_chunk(bytes, mut r, liquid_bfld_check_mul(w, 4u64, "BFLD v2 whitewater slots")?, "BFLD v2 whitewater slots", mut chunks)?
+    }
+    if r.pos != bytes.len() {
+        fail err_invalid("BFLD v2 frame $frame has trailing bytes: payload ended at byte ${r.pos}, file has ${bytes.len()}")
+    }
+
+    let ci: u64 = 0u64
+    let positions = Vec.new<[f32; 3]>()
+    if n > 0u64 {
+        if pos_meta is .Some(meta) {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc positions x")?
+            ci = t1.0
+            let t2 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc positions y")?
+            ci = t2.0
+            let t3 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc positions z")?
+            ci = t3.0
+            let x = liquid_bfld_decode_quantized_axis(t1.1.view_of(), n, meta.origin[0u64], meta.step, "BFLD v2 mc positions x")?
+            let y = liquid_bfld_decode_quantized_axis(t2.1.view_of(), n, meta.origin[1u64], meta.step, "BFLD v2 mc positions y")?
+            let z = liquid_bfld_decode_quantized_axis(t3.1.view_of(), n, meta.origin[2u64], meta.step, "BFLD v2 mc positions z")?
+            positions = liquid_bfld_assemble_vec3(x.view_of(), y.view_of(), z.view_of(), "BFLD v2 mc positions")?
+        } else {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc positions x")?
+            ci = t1.0
+            let t2 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc positions y")?
+            ci = t2.0
+            let t3 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc positions z")?
+            ci = t3.0
+            let x = liquid_bfld_decode_f32_plane(t1.1.view_of(), n, "BFLD v2 mc positions x")?
+            let y = liquid_bfld_decode_f32_plane(t2.1.view_of(), n, "BFLD v2 mc positions y")?
+            let z = liquid_bfld_decode_f32_plane(t3.1.view_of(), n, "BFLD v2 mc positions z")?
+            positions = liquid_bfld_assemble_vec3(x.view_of(), y.view_of(), z.view_of(), "BFLD v2 mc positions")?
+        }
+    }
+    let normals = Vec.new<[f32; 3]>()
+    let ov_idx = Vec.new<u32>()
+    let ov_x = Vec.new<i16>()
+    let ov_y = Vec.new<i16>()
+    if n > 0u64 {
+        if recompute_normals && normal_overrides {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 normal override indices")?
+            ci = t1.0
+            let t2 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 normal override oct x")?
+            ci = t2.0
+            let t3 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 normal override oct y")?
+            ci = t3.0
+            let idxs = liquid_bfld_decode_u32_delta_plane(t1.1.view_of(), override_count, "BFLD v2 normal override indices")?
+            let ox = liquid_bfld_decode_i16_delta_plane(t2.1.view_of(), override_count, "BFLD v2 normal override oct x")?
+            let oy = liquid_bfld_decode_i16_delta_plane(t3.1.view_of(), override_count, "BFLD v2 normal override oct y")?
+            let has_prev = false
+            let prev: u32 = 0u32
+            for pos in 0u64..idxs.len() {
+                let idx = idxs[pos]
+                if idx.to_u64() >= n || (has_prev && idx <= prev) {
+                    fail err_invalid("BFLD v2 frame $frame invalid normal override index $idx")
+                }
+                has_prev = true
+                prev = idx
+            }
+            ov_idx = idxs
+            ov_x = ox
+            ov_y = oy
+        } else if !recompute_normals {
+            if normals_oct16 {
+                let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc normals oct x")?
+                ci = t1.0
+                let t2 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc normals oct y")?
+                ci = t2.0
+                let ox = liquid_bfld_decode_i16_delta_plane(t1.1.view_of(), n, "BFLD v2 mc normals oct x")?
+                let oy = liquid_bfld_decode_i16_delta_plane(t2.1.view_of(), n, "BFLD v2 mc normals oct y")?
+                if ox.len() != n || oy.len() != n {
+                    fail err_invalid("BFLD v2 oct16 normals column length mismatch")
+                }
+                let out = Vec.with_capacity<[f32; 3]>(n)
+                for i in 0u64..n {
+                    out.push(oct16_decode(ox[i], oy[i]))
+                }
+                normals = out
+            } else {
+                let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc normals x")?
+                ci = t1.0
+                let t2 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc normals y")?
+                ci = t2.0
+                let t3 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc normals z")?
+                ci = t3.0
+                let x = liquid_bfld_decode_f32_plane(t1.1.view_of(), n, "BFLD v2 mc normals x")?
+                let y = liquid_bfld_decode_f32_plane(t2.1.view_of(), n, "BFLD v2 mc normals y")?
+                let z = liquid_bfld_decode_f32_plane(t3.1.view_of(), n, "BFLD v2 mc normals z")?
+                normals = liquid_bfld_assemble_vec3(x.view_of(), y.view_of(), z.view_of(), "BFLD v2 mc normals")?
+            }
+        }
+    }
+    let velocities = Vec.new<[f32; 3]>()
+    if n > 0u64 {
+        if vel_f16 {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc velocities x")?
+            ci = t1.0
+            let t2 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc velocities y")?
+            ci = t2.0
+            let t3 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc velocities z")?
+            ci = t3.0
+            let x = liquid_bfld_decode_f16_plane(t1.1.view_of(), n, "BFLD v2 mc velocities x")?
+            let y = liquid_bfld_decode_f16_plane(t2.1.view_of(), n, "BFLD v2 mc velocities y")?
+            let z = liquid_bfld_decode_f16_plane(t3.1.view_of(), n, "BFLD v2 mc velocities z")?
+            velocities = liquid_bfld_assemble_vec3(x.view_of(), y.view_of(), z.view_of(), "BFLD v2 mc velocities")?
+        } else {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc velocities x")?
+            ci = t1.0
+            let t2 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc velocities y")?
+            ci = t2.0
+            let t3 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc velocities z")?
+            ci = t3.0
+            let x = liquid_bfld_decode_f32_plane(t1.1.view_of(), n, "BFLD v2 mc velocities x")?
+            let y = liquid_bfld_decode_f32_plane(t2.1.view_of(), n, "BFLD v2 mc velocities y")?
+            let z = liquid_bfld_decode_f32_plane(t3.1.view_of(), n, "BFLD v2 mc velocities z")?
+            velocities = liquid_bfld_assemble_vec3(x.view_of(), y.view_of(), z.view_of(), "BFLD v2 mc velocities")?
+        }
+    }
+    let indices = Vec.new<u32>()
+    if m > 0u64 {
+        let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc indices meshopt")?
+        ci = t1.0
+        if t1.1.len() != meshopt_len {
+            fail err_invalid("BFLD v2 frame $frame meshopt chunk has ${t1.1.len()} bytes, expected $meshopt_len")
+        }
+        let decoded = liquid_bfld_meshopt_decode(t1.1.view_of(), m)?
+        if index_rotations {
+            let t2 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 mc index rotations")?
+            ci = t2.0
+            let rotations = t2.1
+            let tri_count = m / 3u64
+            let rem = tri_count % 4u64
+            if rem != 0u64 {
+                if rotations.is_empty() {
+                    fail err_invalid("BFLD v2 frame $frame index rotations chunk is empty")
+                }
+                let last_byte = rotations[rotations.len() - 1u64].to_u32()
+                let used_bits = (rem * 2u64).to_u32()
+                let padding_mask = 0xFFFFFFFFu32 ^ ((1u32 << used_bits) - 1u32)
+                if (last_byte & padding_mask) != 0u32 {
+                    fail err_invalid("BFLD v2 frame $frame index rotation padding bits are nonzero")
+                }
+            }
+            for tri in 0u64..tri_count {
+                let shift = ((tri % 4u64) * 2u64).to_u32()
+                let rot = (rotations[tri / 4u64].to_u32() >> shift) & 3u32
+                let base = tri * 3u64
+                if rot == 1u32 {
+                    let d0 = decoded[base]
+                    let d1 = decoded[base + 1u64]
+                    let d2 = decoded[base + 2u64]
+                    decoded[base] = d1
+                    decoded[base + 1u64] = d2
+                    decoded[base + 2u64] = d0
+                } else if rot == 2u32 {
+                    let d0 = decoded[base]
+                    let d1 = decoded[base + 1u64]
+                    let d2 = decoded[base + 2u64]
+                    decoded[base] = d2
+                    decoded[base + 1u64] = d0
+                    decoded[base + 2u64] = d1
+                } else if rot == 3u32 {
+                    fail err_invalid("BFLD v2 frame $frame triangle $tri has invalid index rotation 3")
+                }
+            }
+        }
+        for pos in 0u64..decoded.len() {
+            if decoded[pos].to_u64() >= n {
+                fail err_invalid("BFLD v2 frame $frame index $pos references vertex ${decoded[pos]} of $n")
+            }
+        }
+        indices = decoded
+    }
+    let spheres = Vec.new<BallisticSphere>()
+    if s > 0u64 {
+        if sphere_meta is .Some(meta) {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 sphere centres x")?
+            ci = t1.0
+            let t2 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 sphere centres y")?
+            ci = t2.0
+            let t3 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 sphere centres z")?
+            ci = t3.0
+            let cx = liquid_bfld_decode_quantized_axis(t1.1.view_of(), s, meta.origin[0u64], meta.step, "BFLD v2 sphere centres x")?
+            let cy = liquid_bfld_decode_quantized_axis(t2.1.view_of(), s, meta.origin[1u64], meta.step, "BFLD v2 sphere centres y")?
+            let cz = liquid_bfld_decode_quantized_axis(t3.1.view_of(), s, meta.origin[2u64], meta.step, "BFLD v2 sphere centres z")?
+            let tr = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 sphere radii")?
+            ci = tr.0
+            let rbits = liquid_bfld_decode_u16_xor_plane(tr.1.view_of(), s, "BFLD v2 sphere radii")?
+            let radii = Vec.with_capacity<f32>(s)
+            for i in 0u64..s {
+                radii.push(liquid_bfld_dequantize_scaled_f16(rbits[i], sphere_radius_scale, "BFLD v2 sphere radii", i)?)
+            }
+            let tvx = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 sphere velocities x")?
+            ci = tvx.0
+            let tvy = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 sphere velocities y")?
+            ci = tvy.0
+            let tvz = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 sphere velocities z")?
+            ci = tvz.0
+            let vx = liquid_bfld_decode_f16_plane(tvx.1.view_of(), s, "BFLD v2 sphere velocities x")?
+            let vy = liquid_bfld_decode_f16_plane(tvy.1.view_of(), s, "BFLD v2 sphere velocities y")?
+            let vz = liquid_bfld_decode_f16_plane(tvz.1.view_of(), s, "BFLD v2 sphere velocities z")?
+            let out = Vec.with_capacity<BallisticSphere>(s)
+            for i in 0u64..s {
+                let sp = BallisticSphere { centre: [cx[i], cy[i], cz[i]], radius: radii[i], velocity: [vx[i], vy[i], vz[i]] }
+                if !liquid_bfld_sphere_ok(sp) {
+                    fail err_invalid("BFLD v2 frame $frame ballistic sphere $i is invalid")
+                }
+                out.push(sp)
+            }
+            spheres = out
+        } else {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 sphere centres x")?
+            ci = t1.0
+            let t2 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 sphere centres y")?
+            ci = t2.0
+            let t3 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 sphere centres z")?
+            ci = t3.0
+            let t4 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 sphere radii")?
+            ci = t4.0
+            let t5 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 sphere velocities x")?
+            ci = t5.0
+            let t6 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 sphere velocities y")?
+            ci = t6.0
+            let t7 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 sphere velocities z")?
+            ci = t7.0
+            let cx = liquid_bfld_decode_f32_plane(t1.1.view_of(), s, "BFLD v2 sphere centres x")?
+            let cy = liquid_bfld_decode_f32_plane(t2.1.view_of(), s, "BFLD v2 sphere centres y")?
+            let cz = liquid_bfld_decode_f32_plane(t3.1.view_of(), s, "BFLD v2 sphere centres z")?
+            let radii = liquid_bfld_decode_f32_plane(t4.1.view_of(), s, "BFLD v2 sphere radii")?
+            let vx = liquid_bfld_decode_f32_plane(t5.1.view_of(), s, "BFLD v2 sphere velocities x")?
+            let vy = liquid_bfld_decode_f32_plane(t6.1.view_of(), s, "BFLD v2 sphere velocities y")?
+            let vz = liquid_bfld_decode_f32_plane(t7.1.view_of(), s, "BFLD v2 sphere velocities z")?
+            let out = Vec.with_capacity<BallisticSphere>(s)
+            for i in 0u64..s {
+                let sp = BallisticSphere { centre: [cx[i], cy[i], cz[i]], radius: radii[i], velocity: [vx[i], vy[i], vz[i]] }
+                if !liquid_bfld_sphere_ok(sp) {
+                    fail err_invalid("BFLD v2 frame $frame ballistic sphere $i is invalid")
+                }
+                out.push(sp)
+            }
+            spheres = out
+        }
+    }
+    if w > 0u64 {
+        let px = Vec.new<f32>()
+        let py = Vec.new<f32>()
+        let pz = Vec.new<f32>()
+        if ww_pos_meta is .Some(meta) {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater positions x")?
+            ci = t1.0
+            let t2 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater positions y")?
+            ci = t2.0
+            let t3 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater positions z")?
+            ci = t3.0
+            px = liquid_bfld_decode_quantized_axis(t1.1.view_of(), w, meta.origin[0u64], meta.step, "BFLD v2 whitewater positions x")?
+            py = liquid_bfld_decode_quantized_axis(t2.1.view_of(), w, meta.origin[1u64], meta.step, "BFLD v2 whitewater positions y")?
+            pz = liquid_bfld_decode_quantized_axis(t3.1.view_of(), w, meta.origin[2u64], meta.step, "BFLD v2 whitewater positions z")?
+        } else {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater positions x")?
+            ci = t1.0
+            let t2 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater positions y")?
+            ci = t2.0
+            let t3 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater positions z")?
+            ci = t3.0
+            px = liquid_bfld_decode_f32_plane(t1.1.view_of(), w, "BFLD v2 whitewater positions x")?
+            py = liquid_bfld_decode_f32_plane(t2.1.view_of(), w, "BFLD v2 whitewater positions y")?
+            pz = liquid_bfld_decode_f32_plane(t3.1.view_of(), w, "BFLD v2 whitewater positions z")?
+        }
+        let vx = Vec.new<f32>()
+        let vy = Vec.new<f32>()
+        let vz = Vec.new<f32>()
+        if ww_vel_f16 {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater velocities x")?
+            ci = t1.0
+            let t2 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater velocities y")?
+            ci = t2.0
+            let t3 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater velocities z")?
+            ci = t3.0
+            vx = liquid_bfld_decode_f16_plane(t1.1.view_of(), w, "BFLD v2 whitewater velocities x")?
+            vy = liquid_bfld_decode_f16_plane(t2.1.view_of(), w, "BFLD v2 whitewater velocities y")?
+            vz = liquid_bfld_decode_f16_plane(t3.1.view_of(), w, "BFLD v2 whitewater velocities z")?
+        } else {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater velocities x")?
+            ci = t1.0
+            let t2 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater velocities y")?
+            ci = t2.0
+            let t3 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater velocities z")?
+            ci = t3.0
+            vx = liquid_bfld_decode_f32_plane(t1.1.view_of(), w, "BFLD v2 whitewater velocities x")?
+            vy = liquid_bfld_decode_f32_plane(t2.1.view_of(), w, "BFLD v2 whitewater velocities y")?
+            vz = liquid_bfld_decode_f32_plane(t3.1.view_of(), w, "BFLD v2 whitewater velocities z")?
+        }
+        let tk = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater kinds")?
+        ci = tk.0
+        let kinds = tk.1
+        if kinds.len() != w {
+            fail err_invalid("BFLD v2 whitewater kind column length mismatch")
+        }
+        for i in 0u64..w {
+            if kinds[i] > 2u8 {
+                fail err_invalid("BFLD v2 frame $frame whitewater particle $i has kind code ${kinds[i]}")
+            }
+        }
+        let radii = Vec.new<f32>()
+        if ww_radius_step is .Some(step) {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater radii")?
+            ci = t1.0
+            let codes = liquid_bfld_unshuffle_u16(t1.1.view_of(), w, "BFLD v2 whitewater radii")?
+            let out = Vec.with_capacity<f32>(w)
+            for i in 0u64..w {
+                let radius = codes[i].to_f32() * step
+                if !std.f32.is_finite(radius) {
+                    fail err_invalid("BFLD v2 frame $frame whitewater radius is not finite")
+                }
+                out.push(radius)
+            }
+            radii = out
+        } else {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater radii")?
+            ci = t1.0
+            radii = liquid_bfld_decode_f32_plane(t1.1.view_of(), w, "BFLD v2 whitewater radii")?
+        }
+        let lifetimes = Vec.new<f32>()
+        if ww_lifetime_cap is .Some(cap) {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater lifetimes")?
+            ci = t1.0
+            let codes = liquid_bfld_unshuffle_u16(t1.1.view_of(), w, "BFLD v2 whitewater lifetimes")?
+            let out = Vec.with_capacity<f32>(w)
+            for i in 0u64..w {
+                let lifetime: f32 = 0.0f32
+                if codes[i] == 0xFFFFu16 {
+                    lifetime = cap
+                } else {
+                    let h = f16_to_f32(codes[i])
+                    if !std.f32.is_finite(h) {
+                        fail err_invalid("BFLD v2 whitewater lifetimes: non-finite f16 at index $i")
+                    }
+                    lifetime = h
+                }
+                out.push(lifetime)
+            }
+            lifetimes = out
+        } else {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater lifetimes")?
+            ci = t1.0
+            lifetimes = liquid_bfld_decode_f32_plane(t1.1.view_of(), w, "BFLD v2 whitewater lifetimes")?
+        }
+        let tb = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater birth")?
+        ci = tb.0
+        let birth = liquid_bfld_decode_f32_plane(tb.1.view_of(), w, "BFLD v2 whitewater birth")?
+        let life = Vec.new<f32>()
+        if ww_drop_time is .Some(drop_time) {
+            let out = Vec.with_capacity<f32>(w)
+            for i in 0u64..w {
+                let age = drop_time - birth[i]
+                let elapsed = if age > 0.0f32 { age } else { 0.0f32 }
+                let remaining = lifetimes[i] - elapsed
+                if !std.f32.is_finite(remaining) {
+                    fail err_invalid("BFLD v2 frame $frame whitewater particle $i derived life is not finite")
+                }
+                out.push(remaining)
+            }
+            life = out
+        } else {
+            let t1 = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater life")?
+            ci = t1.0
+            life = liquid_bfld_decode_f32_plane(t1.1.view_of(), w, "BFLD v2 whitewater life")?
+        }
+        let ts = liquid_bfld_take_chunk(bytes, chunks.view_of(), ci, "BFLD v2 whitewater slots")?
+        ci = ts.0
+        let slots = Vec.new<f32>()
+        if ww_slot_u32 {
+            let values = liquid_bfld_decode_u32_delta_plane(ts.1.view_of(), w, "BFLD v2 whitewater slots")?
+            let out = Vec.with_capacity<f32>(w)
+            for i in 0u64..w {
+                out.push(values[i].to_f32())
+            }
+            slots = out
+        } else {
+            slots = liquid_bfld_decode_f32_plane(ts.1.view_of(), w, "BFLD v2 whitewater slots")?
+        }
+        let _ = px.len() + py.len() + pz.len() + vx.len() + vy.len() + vz.len()
+        let _ = radii.len() + lifetimes.len() + birth.len() + life.len() + slots.len()
+    }
+    if ci != chunks.len() {
+        fail err_invalid("BFLD v2 frame $frame has unconsumed decoded chunks")
+    }
+    if n > 0u64 && recompute_normals {
+        let fallback = liquid_bfld_normal_fallback(quat)
+        let recomputed = liquid_bfld_compute_normals(positions.view_of(), indices.view_of(), fallback)
+        if recomputed.len() != n {
+            fail err_invalid("BFLD v2 frame $frame normal recomputation produced ${recomputed.len()} normals for $n vertices")
+        }
+        if normal_overrides {
+            for k in 0u64..ov_idx.len() {
+                recomputed[ov_idx[k].to_u64()] = oct16_decode(ov_x[k], ov_y[k])
+            }
+        }
+        for i in 0u64..recomputed.len() {
+            if !std.f32.is_finite(recomputed[i][0u64]) || !std.f32.is_finite(recomputed[i][1u64]) || !std.f32.is_finite(recomputed[i][2u64]) {
+                fail err_invalid("BFLD v2 frame $frame recomputed normals contain non-finite values")
+            }
+        }
+        normals = recomputed
+    }
+    liquid_validate_mesh_parts(positions.view_of(), normals.view_of(), velocities.view_of(), indices.view_of(), "BFLD v2 frame $frame")?
+    (frame, FluidMesh { positions: positions, normals: normals, velocities: velocities, indices: indices }, spheres)
+}
+priv fn liquid_bfld_load_f32_at(bytes: [u8], offset: u64) -> f32 {
+    std.f32.from_bits(load_u32_le(bytes, offset))
+}
+
+pub fn encode_bfluid_v2_frame(frame: u32, mesh: FluidMesh, spheres: [BallisticSphere]) -> Vec<u8> fails { FfiError } {
+    liquid_validate_mesh_parts(mesh.positions.view_of(), mesh.normals.view_of(), mesh.velocities.view_of(), mesh.indices.view_of(), "BFLD v2 mesh")?
+    for i in 0u64..spheres.len() {
+        if !liquid_bfld_sphere_ok(spheres[i]) {
+            fail err_invalid("BFLD v2 ballistic sphere $i is invalid")
+        }
+    }
+    let n = mesh.positions.len()
+    let m = mesh.indices.len()
+    let s = spheres.len()
+    if n > std.u32.MAX.to_u64() {
+        fail err_invalid("mesh has $n vertices, more than the .bfluid header can address")
+    }
+    if m > std.u32.MAX.to_u64() {
+        fail err_invalid("mesh has $m indices, more than the .bfluid header can address")
+    }
+    if s > std.u32.MAX.to_u64() {
+        fail err_invalid("frame has $s ballistic spheres, more than the .bfluid header can address")
+    }
+    let expanded_v = checked_add_u64(n, checked_mul_u64(s, 42u64)?)?
+    if expanded_v > std.u32.MAX.to_u64() {
+        fail err_invalid(".bfluid v2 frame $frame expanded vertex count exceeds u32")
+    }
+    let expanded_i = checked_add_u64(m, checked_mul_u64(s, 240u64)?)?
+    if expanded_i > ISIZE_MAX {
+        fail err_invalid(".bfluid v2 frame $frame expanded index count overflows usize")
+    }
+    let body = std.bytes.Bytes.new()
+    if n > 0u64 {
+        for axis in 0u64..3u64 {
+            let raw = liquid_bfld_encode_vec3_plane(mesh.positions.view_of(), axis)
+            liquid_bfld_push_chunk(mut body, raw.view_of())
+        }
+        for axis in 0u64..3u64 {
+            let raw = liquid_bfld_encode_vec3_plane(mesh.normals.view_of(), axis)
+            liquid_bfld_push_chunk(mut body, raw.view_of())
+        }
+        for axis in 0u64..3u64 {
+            let raw = liquid_bfld_encode_vec3_plane(mesh.velocities.view_of(), axis)
+            liquid_bfld_push_chunk(mut body, raw.view_of())
+        }
+    }
+    let flags: u32 = 0u32
+    if m > 0u64 {
+        let encoded = liquid_bfld_meshopt_encode(mesh.indices.view_of(), n)?
+        body.push_u64_le(encoded.len())
+        liquid_bfld_push_chunk(mut body, encoded.view_of())
+        let decoded = liquid_bfld_meshopt_decode(encoded.view_of(), m)?
+        let rots = liquid_bfld_rotations_of(mesh.indices.view_of(), decoded.view_of())?
+        if rots is .Some(r) {
+            flags = flags | liquid_BFLD_F_INDEX_ROTATIONS
+            liquid_bfld_push_chunk(mut body, r.view_of())
+        }
+    }
+    if s > 0u64 {
+        for axis in 0u64..3u64 {
+            let vals = Vec.with_capacity<f32>(s)
+            for sp in spheres {
+                vals.push(sp.centre[axis])
+            }
+            let raw = liquid_bfld_encode_f32_plane(vals.view_of())
+            liquid_bfld_push_chunk(mut body, raw.view_of())
+        }
+        let radii = Vec.with_capacity<f32>(s)
+        for sp in spheres {
+            radii.push(sp.radius)
+        }
+        let raw_r = liquid_bfld_encode_f32_plane(radii.view_of())
+        liquid_bfld_push_chunk(mut body, raw_r.view_of())
+        for axis in 0u64..3u64 {
+            let vals = Vec.with_capacity<f32>(s)
+            for sp in spheres {
+                vals.push(sp.velocity[axis])
+            }
+            let raw = liquid_bfld_encode_f32_plane(vals.view_of())
+            liquid_bfld_push_chunk(mut body, raw.view_of())
+        }
+    }
+    let prefix = std.bytes.Bytes.with_capacity(64u64)
+    prefix.push_str("BFLD")
+    prefix.push_u32_le(BFLUID_VERSION_V2)
+    prefix.push_u32_le(frame)
+    prefix.push_u32_le(n.to_u32())
+    prefix.push_u32_le(m.to_u32())
+    prefix.push_u32_le(0u32)
+    prefix.push_u32_le(s.to_u32())
+    prefix.push_u32_le(flags)
+    bin_push_f32(mut prefix, 0.0f32)
+    bin_push_f32(mut prefix, 0.0f32)
+    bin_push_f32(mut prefix, 0.0f32)
+    bin_push_f32(mut prefix, 0.0f32)
+    bin_push_f32(mut prefix, 0.0f32)
+    bin_push_f32(mut prefix, 0.0f32)
+    bin_push_f32(mut prefix, 1.0f32)
+    prefix.push_u32_le(0u32)
+    let h = std.hash.Blake3.new()
+    h.update(prefix.view_of())
+    h.update(body.view_of())
+    let digest = h.finish()
+    let out = std.bytes.Bytes.with_capacity(BFLUID_V2_HEADER_LEN + body.len())
+    out.push_bytes(prefix.view_of())
+    out.push_bytes(digest)
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn liquid_bfls_push_subframe(
+    mut body: std.bytes.Bytes,
+    frame: u32,
+    mesh: FluidMesh,
+    spheres: [BallisticSphere],
+) fails { FfiError } {
+    let bytes = encode_bfluid_v2_frame(frame, mesh, spheres)?
+    body.push_u64_le(bytes.len())
+    body.push_bytes(bytes.view_of())
+}
+
+pub fn encode_bfluid_v2(frame: u32, surface: CachedJetSurface) -> Vec<u8> fails { FfiError } {
+    let liquid = surface.liquid
+    let spray = surface.spray
+    let wetting_mesh = surface.wetting_mesh
+    let wetting_mask = surface.wetting_mask
+    let spheres = surface.spheres
+    let has_spray = spray is .Some(_)
+    let has_wetting = wetting_mesh is .Some(_)
+    if !has_wetting && wetting_mask.len() > 0u64 {
+        fail err_invalid("BFLD v2 wetting mask requires a wetting mesh")
+    }
+    if !has_spray && !has_wetting {
+        return encode_bfluid_v2_frame(frame, liquid, spheres.view_of())?
+    }
+    for i in 0u64..wetting_mask.len() {
+        if !std.f32.is_finite(wetting_mask[i]) {
+            fail err_invalid("BFLD v2 wet mask contains a non-finite value")
+        }
+    }
+    if wetting_mask.len() > std.u32.MAX.to_u64() {
+        fail err_invalid("BFLD v2 wet mask count overflow")
+    }
+    let presence: u32 = (if has_spray { 1u32 } else { 0u32 }) | (if has_wetting { 2u32 } else { 0u32 })
+    let body = std.bytes.Bytes.new()
+    liquid_bfls_push_subframe(mut body, frame, liquid, spheres.view_of())?
+    if has_spray {
+        let .Some(sp) = spray else { fail err_invalid("BFLD v2 spray presence mismatch") }
+        let empty = Vec.new<BallisticSphere>()
+        liquid_bfls_push_subframe(mut body, frame, sp, empty.view_of())?
+    }
+    if has_wetting {
+        let .Some(wm) = wetting_mesh else { fail err_invalid("BFLD v2 wetting presence mismatch") }
+        let empty = Vec.new<BallisticSphere>()
+        liquid_bfls_push_subframe(mut body, frame, wm, empty.view_of())?
+        body.push_u32_le(wetting_mask.len().to_u32())
+        for i in 0u64..wetting_mask.len() {
+            body.push_u32_le(std.f32.to_bits(wetting_mask[i]))
+        }
+    }
+    let prefix = std.bytes.Bytes.with_capacity(16u64)
+    prefix.push_str("BFLS")
+    prefix.push_u32_le(2u32)
+    prefix.push_u32_le(frame)
+    prefix.push_u32_le(presence)
+    let h = std.hash.Blake3.new()
+    h.update(prefix.view_of())
+    h.update(body.view_of())
+    let digest = h.finish()
+    let out = std.bytes.Bytes.with_capacity(liquid_BFLS_HEADER_LEN + body.len())
+    out.push_bytes(prefix.view_of())
+    out.push_bytes(digest)
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_bfls(bytes: [u8], expected_frame: u32) -> CachedJetSurface fails { FfiError } {
+    if bytes.len() < liquid_BFLS_HEADER_LEN {
+        fail err_invalid("truncated BFLS header")
+    }
+    if !(bytes[0u64] == 66u8 && bytes[1u64] == 70u8 && bytes[2u64] == 76u8 && bytes[3u64] == 83u8) {
+        fail err_invalid("bad BFLS magic")
+    }
+    let version = load_u32_le(bytes, 4u64)
+    if version != 2u32 {
+        fail err_invalid("unsupported BFLS version $version")
+    }
+    let frame = load_u32_le(bytes, 8u64)
+    if frame != expected_frame {
+        fail err_invalid("BFLS frame $frame != expected $expected_frame")
+    }
+    let presence = load_u32_le(bytes, 12u64)
+    if (presence & 0xFFFFFFFCu32) != 0u32 {
+        fail err_invalid("BFLS unknown presence bits $presence")
+    }
+    let h = std.hash.Blake3.new()
+    h.update(bytes[0u64..liquid_BFLS_HEADER_PREFIX])
+    h.update(bytes[liquid_BFLS_HEADER_LEN..bytes.len()])
+    let digest = h.finish()
+    for i in 0u64..32u64 {
+        if bytes[liquid_BFLS_HEADER_PREFIX + i] != digest[i] {
+            fail err_invalid("BFLS checksum mismatch")
+        }
+    }
+    let pos: u64 = liquid_BFLS_HEADER_LEN
+    if pos > bytes.len() || bytes.len() - pos < 8u64 {
+        fail err_invalid("truncated BFLS liquid frame length")
+    }
+    let len1 = load_u64_le(bytes, pos)
+    pos += 8u64
+    if len1 > ISIZE_MAX || len1 > bytes.len() - pos {
+        fail err_invalid("truncated BFLS liquid frame")
+    }
+    let slice1 = bytes[pos..(pos + len1)]
+    pos += len1
+    let dec1 = decode_bfluid_v2_frame(slice1)?
+    if dec1.0 != frame {
+        fail err_invalid("BFLS sub-frame frame ${dec1.0} != expected $frame")
+    }
+    let liquid = dec1.1
+    let spheres = dec1.2
+    let spray_out = Option<FluidMesh>.None
+    if (presence & 1u32) != 0u32 {
+        if pos > bytes.len() || bytes.len() - pos < 8u64 {
+            fail err_invalid("truncated BFLS spray frame length")
+        }
+        let len2 = load_u64_le(bytes, pos)
+        pos += 8u64
+        if len2 > ISIZE_MAX || len2 > bytes.len() - pos {
+            fail err_invalid("truncated BFLS spray frame")
+        }
+        let slice2 = bytes[pos..(pos + len2)]
+        pos += len2
+        let dec2 = decode_bfluid_v2_frame(slice2)?
+        if dec2.0 != frame {
+            fail err_invalid("BFLS sub-frame frame ${dec2.0} != expected $frame")
+        }
+        if dec2.2.len() != 0u64 {
+            fail err_invalid("BFLS spray sub-frame must not contain ballistic spheres")
+        }
+        spray_out = Option<FluidMesh>.Some(dec2.1)
+    }
+    let wetting_out = Option<FluidMesh>.None
+    let wetting_mask = Vec.new<f32>()
+    if (presence & 2u32) != 0u32 {
+        if pos > bytes.len() || bytes.len() - pos < 8u64 {
+            fail err_invalid("truncated BFLS wetting frame length")
+        }
+        let len3 = load_u64_le(bytes, pos)
+        pos += 8u64
+        if len3 > ISIZE_MAX || len3 > bytes.len() - pos {
+            fail err_invalid("truncated BFLS wetting frame")
+        }
+        let slice3 = bytes[pos..(pos + len3)]
+        pos += len3
+        let dec3 = decode_bfluid_v2_frame(slice3)?
+        if dec3.0 != frame {
+            fail err_invalid("BFLS sub-frame frame ${dec3.0} != expected $frame")
+        }
+        if dec3.2.len() != 0u64 {
+            fail err_invalid("BFLS wetting sub-frame must not contain ballistic spheres")
+        }
+        wetting_out = Option<FluidMesh>.Some(dec3.1)
+        if pos > bytes.len() || bytes.len() - pos < 4u64 {
+            fail err_invalid("truncated BFLS wetting mask count")
+        }
+        let count = load_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if count > (bytes.len() - pos) / 4u64 {
+            fail err_invalid("truncated BFLS wetting mask")
+        }
+        for _ in 0u64..count {
+            let v = std.f32.from_bits(load_u32_le(bytes, pos))
+            pos += 4u64
+            if !std.f32.is_finite(v) {
+                fail err_invalid("BFLS wetting mask contains a non-finite value")
+            }
+            wetting_mask.push(v)
+        }
+    }
+    if pos != bytes.len() {
+        fail err_invalid("trailing bytes in BFLS envelope")
+    }
+    CachedJetSurface {
+        liquid: liquid,
+        spray: spray_out,
+        wetting_mesh: wetting_out,
+        wetting_mask: wetting_mask,
+        spheres: spheres,
+    }
+}
+
+pub fn decode_bfluid_v2_frame(bytes: [u8]) -> (u32, FluidMesh, Vec<BallisticSphere>) fails { FfiError } {
+    if bytes.len() >= 4u64 && bytes[0u64] == 66u8 && bytes[1u64] == 70u8 && bytes[2u64] == 76u8 && bytes[3u64] == 83u8 {
+        fail err_invalid("BFLS envelope is not a canonical single-layer BFLD v2 frame")
+    }
+    let (frame, mesh, spheres) = liquid_bfld_decode_parts(bytes)?
+    (frame, mesh, spheres)
+}
+
+pub fn decode_bfluid_v2(bytes: [u8], expected_frame: u32) -> CachedJetSurface fails { FfiError } {
+    if bytes.len() >= 4u64 && bytes[0u64] == 66u8 && bytes[1u64] == 70u8 && bytes[2u64] == 76u8 && bytes[3u64] == 83u8 {
+        return decode_bfls(bytes, expected_frame)?
+    }
+    if bytes.len() >= 4u64 && bytes[0u64] == 66u8 && bytes[1u64] == 70u8 && bytes[2u64] == 76u8 && bytes[3u64] == 68u8 {
+        let dec = decode_bfluid_v2_frame(bytes)?
+        if dec.0 != expected_frame {
+            fail err_invalid("cached BFLD frame ${dec.0} != expected $expected_frame")
+        }
+        return CachedJetSurface {
+            liquid: dec.1,
+            spray: Option<FluidMesh>.None,
+            wetting_mesh: Option<FluidMesh>.None,
+            wetting_mask: Vec.new<f32>(),
+            spheres: dec.2,
+        }
+    }
+    let _ = decode_bfluid_v2_frame(bytes)?
+    fail err_invalid("bad .bfluid magic; expected BFLD")
+}
+
+@derive(Copy)
+pub struct BfluidV2Codec {}
+
+impl FluidCacheCodec for BfluidV2Codec {
+    fn encode_frame(c: Self, frame: u32, surface: CachedJetSurface) -> Vec<u8> fails { FfiError } {
+        let _ = c
+        encode_bfluid_v2(frame, surface)?
+    }
+    fn decode_frame(c: Self, bytes: [u8], expected_frame: u32) -> CachedJetSurface fails { FfiError } {
+        let _ = c
+        decode_bfluid_v2(bytes, expected_frame)?
+    }
+}
+// ---- Liquid domain validation, hashing and source install ----
+
+priv fn liquid_default_domain() -> BaLiquidDomain {
+    BaLiquidDomain {
+        min: [-1.0f32, -1.0f32, 0.0f32],
+        max: [1.0f32, 1.0f32, 2.0f32],
+        grid: [96u32, 96u32, 96u32],
+        fps: 24.0f32,
+        particles_per_cell: 8u32,
+        jitter: 0.7f32,
+        rate: 0.0f32,
+        weber: 3.0f32,
+        eject: 0.2f32,
+        custom_adhesion: 0u32,
+        adhesion_strength: 18.0f32,
+        contact_angle_deg: 28.0f32,
+        wall_friction: 0.85f32,
+        yield_stress: 4.5f32,
+        detach_velocity: 1.4f32,
+        band_voxels: 2.5f32,
+        pin_noise: 0.25f32,
+        custom_splash: 0u32,
+        splash_enabled: 1u32,
+        velocity_threshold: 1.25f32,
+        crest_threshold: 0.085f32,
+        radius_min_m: 0.0012f32,
+        radius_max_m: 0.0045f32,
+        lifetime_s: 2.0f32,
+        air_drag: 0.25f32,
+        max_particles: 0u32,
+        max_whitewater: 0u32,
+        viscosity: -1.0f32,
+        surface_tension: -1.0f32,
+    }
+}
+
+priv fn liquid_domain_validate(cfg: BaLiquidDomain, sparse_enabled: bool) fails { FfiError } {
+    let cells = checked_mul_u64(checked_mul_u64(cfg.grid[0].to_u64(), cfg.grid[1].to_u64())?, cfg.grid[2].to_u64())?
+    for i in 0u64..3u64 {
+        if sparse_enabled {
+            if cfg.grid[i] < 8u32 {
+                fail err_invalid("resolution[$i]=${cfg.grid[i]} must be >= 8 in sparse mode")
+            }
+        } else {
+            if cfg.grid[i] < 8u32 || cfg.grid[i] > 512u32 {
+                fail err_invalid("resolution[$i]=${cfg.grid[i]} must be in 8..=512")
+            }
+        }
+    }
+    if !sparse_enabled && cells > 134217728u64 {
+        fail err_invalid("total cells $cells exceeds 512^3 limit")
+    }
+    for i in 0u64..3u64 {
+        let lo = cfg.min[i]
+        let hi = cfg.max[i]
+        if !std.f32.is_finite(lo) || !std.f32.is_finite(hi) {
+            fail err_invalid("domain bounds along axis $i must be finite")
+        }
+        let span = hi - lo
+        if span <= 1e-4f32 {
+            fail err_invalid("domain extent along axis $i must be > 1e-4 m")
+        }
+        if span > 10000.0f32 {
+            fail err_invalid("domain extent along axis $i exceeds 10,000 m")
+        }
+    }
+    liquid_check_range("fps", cfg.fps, 1.0f32, 1000.0f32)?
+    if cfg.viscosity >= 0.0f32 {
+        liquid_check_range("liquid.viscosity", cfg.viscosity, 0.0f32, 10000.0f32)?
+    }
+    if cfg.surface_tension >= 0.0f32 {
+        liquid_check_range("liquid.surface_tension", cfg.surface_tension, 0.0f32, 10.0f32)?
+    }
+    if cfg.rate != 0.0f32 {
+        liquid_check_range("whitewater.air_shear.rate", cfg.rate, 0.0f32, 512.0f32)?
+        liquid_check_range("whitewater.air_shear.weber", cfg.weber, 0.01f32, 1000000.0f32)?
+        liquid_check_range("whitewater.air_shear.eject", cfg.eject, 0.0f32, 2.0f32)?
+    }
+    if cfg.custom_adhesion != 0u32 {
+        liquid_check_range("adhesion.strength", cfg.adhesion_strength, 0.0f32, 10000.0f32)?
+        liquid_check_range("adhesion.contact_angle_deg", cfg.contact_angle_deg, 0.0f32, 180.0f32)?
+        liquid_check_range("adhesion.wall_friction", cfg.wall_friction, 0.0f32, 100.0f32)?
+        liquid_check_range("adhesion.yield_stress", cfg.yield_stress, 0.0f32, 100000.0f32)?
+        liquid_check_range("adhesion.detach_velocity", cfg.detach_velocity, 0.0001f32, 10000.0f32)?
+        liquid_check_range("adhesion.band_voxels", cfg.band_voxels, 0.25f32, 16.0f32)?
+        liquid_check_range("adhesion.pin_noise", cfg.pin_noise, 0.0f32, 1.0f32)?
+    }
+    if cfg.custom_splash != 0u32 {
+        liquid_check_range("whitewater.radius_min_m", cfg.radius_min_m, 0.000001f32, 0.1f32)?
+        if !std.f32.is_finite(cfg.radius_max_m) || cfg.radius_max_m < cfg.radius_min_m || cfg.radius_max_m > 0.1f32 {
+            fail err_invalid("whitewater.radius_max_m=${cfg.radius_max_m} must be finite and within [${cfg.radius_min_m}, 0.1]")
+        }
+        liquid_check_range("whitewater.velocity_threshold", cfg.velocity_threshold, 0.0f32, 10000.0f32)?
+        liquid_check_range("whitewater.crest_threshold", cfg.crest_threshold, 0.0f32, 100.0f32)?
+        liquid_check_range("whitewater.air_drag", cfg.air_drag, 0.0f32, 100.0f32)?
+        liquid_check_range("whitewater.lifetime_s", cfg.lifetime_s, 0.01f32, 600.0f32)?
+    }
+}
+
+priv fn liquid_validate_options_context(o: BaLiquidOptions, keys: [BaWindowKey], nested_requested: bool) fails { FfiError } {
+    if (o.flags & BA_LIQUID_WINDOW_ENABLED) != 0u32 {
+        for i in 0u64..3u64 {
+            if !std.f32.is_finite(o.window_anchor_offset[i]) {
+                fail err_invalid("window.anchor_offset must be finite")
+            }
+        }
+        let sponge = if o.window_sponge_cells == 0u32 { 4u32 } else { o.window_sponge_cells }
+        let _ = sponge
+        let strength = if o.window_sponge_strength == 0.0f32 { 0.35f32 } else { o.window_sponge_strength }
+        if !std.f32.is_finite(strength) || strength < 0.0f32 {
+            fail err_invalid("window.sponge_strength must be finite and >= 0")
+        }
+        let has_prev = false
+        let prev: i32 = 0i32
+        for i in 0u64..keys.len() {
+            let key = keys[i]
+            if has_prev && key.frame <= prev {
+                fail err_invalid("window.keyframes[$i].frame=${key.frame} must be strictly greater than $prev")
+            }
+            for a in 0u64..3u64 {
+                if !std.f32.is_finite(key.center[a]) {
+                    fail err_invalid("window.keyframes[$i].center must be finite")
+                }
+            }
+            has_prev = true
+            prev = key.frame
+        }
+    }
+    if nested_requested {
+        let band = if o.nested_band_cells == 0u32 { 4u32 } else { o.nested_band_cells }
+        if band == 0u32 {
+            fail err_invalid("nested.band_cells must be >= 1")
+        }
+        let relax = if o.nested_relax_rate <= 0.0f32 { 0.65f32 } else { o.nested_relax_rate }
+        if !std.f32.is_finite(relax) || relax < 0.0f32 || relax > 1.0f32 {
+            fail err_invalid("nested.relax_rate must be finite and within [0, 1]")
+        }
+        let ppc = if o.nested_ppc == 0u32 { 8u32 } else { o.nested_ppc }
+        if ppc == 0u32 {
+            fail err_invalid("nested.particles_per_cell must be >= 1")
+        }
+    }
+}
+
+priv fn liquid_mesh_ref_exists(st: SceneState, id: u32) -> bool {
+    if st.find_mesh_idx(id) is .Some(_) { return true }
+    if st.find_object_idx(id) is .Some(_) { return true }
+    false
+}
+
+priv fn liquid_preset_optics(p: liquid_Preset) -> LiquidPreset {
+    match p {
+        .Water => .Water,
+        .ArterialBlood => .ArterialBlood,
+        .ThickBlood => .ThickBlood,
+        .Slime => .Slime,
+        .Ooze => .Ooze,
+        .Honey => .Honey,
+        .Oil => .Oil,
+        .Milk => .Milk,
+        .Mercury => .Mercury,
+        .Custom => .Custom,
+    }
+}
+
+priv fn liquid_push_liquid_source(
+    mut st: SceneState,
+    scene: u64,
+    preset: liquid_Preset,
+    material: u32,
+    cfg: BaLiquidDomain,
+    look: BaLiquidLook,
+    emitters: [BaEmitter],
+    obstacles: [BaObstacle],
+    options: BaLiquidOptions,
+    keys: [BaWindowKey],
+    nested_parent: Option<str>,
+    nested_export: Option<str>,
+    jet: Option<BaJet>,
+    rain: Option<BaRain>,
+    weather: Option<BaWeather>,
+) needs { FfiOs, std.sys.Env } fails { FfiError } {
+    options.validate()?
+    let norm_options = liquid_options_normalize_transform(options)?
+    liquid_look_validate(look)?
+    let sparse_enabled = (norm_options.flags & BA_LIQUID_SPARSE_ENABLED) != 0u32
+    let nested_requested = (norm_options.flags & BA_LIQUID_NESTED_ENABLED) != 0u32 || nested_parent is .Some(_) || nested_export is .Some(_)
+    liquid_validate_options_context(norm_options, keys, nested_requested)?
+    liquid_domain_validate(cfg, sparse_enabled)?
+    let has_prefill = false
+    let has_actor_collider = false
+    for em in emitters {
+        if em.kind > BA_EMITTER_WALL_SPLAT {
+            fail err_invalid("unknown liquid emitter kind")
+        }
+        if em.kind == BA_EMITTER_MESH_VOLUME || em.kind == BA_EMITTER_MESH_SURFACE {
+            if em.scene != scene {
+                fail err_handle()
+            }
+            if !liquid_mesh_ref_exists(st, em.id) {
+                fail err_invalid("mesh index")
+            }
+        }
+        if em.continuous == 0u32 && em.start_frame == 0u32 {
+            has_prefill = true
+        }
+    }
+    for ob in obstacles {
+        let kind = ob.sticky & BA_OBSTACLE_KIND_MASK
+        if kind != BA_OBSTACLE_STATIC && kind != BA_OBSTACLE_DEFORMING_MESH && kind != BA_OBSTACLE_ACTOR {
+            fail err_invalid("unknown fluid collider kind")
+        }
+        if ob.scene != 0u64 {
+            if ob.scene != scene {
+                fail err_handle()
+            }
+            if kind == BA_OBSTACLE_ACTOR {
+                has_actor_collider = true
+            } else if !liquid_mesh_ref_exists(st, ob.id) {
+                fail err_invalid("mesh index")
+            }
+        } else if kind != BA_OBSTACLE_STATIC {
+            fail err_invalid("deforming/actor fluid collider requires a scene handle")
+        }
+    }
+    if has_actor_collider && !st.is_engine {
+        fail err_invalid("actor fluid colliders require an engine-backed scene")
+    }
+    let whitewater_enabled = if cfg.custom_splash != 0u32 { cfg.splash_enabled != 0u32 } else { true }
+    let max_whitewater = if cfg.max_whitewater > 0u32 { cfg.max_whitewater } else { 80000u32 }
+    let ballistic_only = whitewater_enabled && max_whitewater > 0u32
+    let non_default = norm_options.flags != 0u32 || norm_options.boundary_closed_mask != 0u32 || keys.len() > 0u64 || nested_parent is .Some(_) || nested_export is .Some(_)
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("ba_scene_liquid_v2"))
+    h.update([if ballistic_only { 1u8 } else { 0u8 }])
+    hash_u32(mut h, liquid_preset_code(preset))
+    for a in 0u64..3u64 {
+        hash_f32(mut h, cfg.min[a])
+        hash_f32(mut h, cfg.max[a])
+        hash_u32(mut h, cfg.grid[a])
+    }
+    hash_f32(mut h, cfg.fps)
+    hash_u32(mut h, cfg.particles_per_cell)
+    hash_f32(mut h, cfg.jitter)
+    hash_f32(mut h, cfg.rate)
+    hash_f32(mut h, cfg.weber)
+    hash_f32(mut h, cfg.eject)
+    hash_u32(mut h, cfg.custom_adhesion)
+    hash_f32(mut h, cfg.adhesion_strength)
+    hash_f32(mut h, cfg.contact_angle_deg)
+    hash_f32(mut h, cfg.wall_friction)
+    hash_f32(mut h, cfg.yield_stress)
+    hash_f32(mut h, cfg.detach_velocity)
+    hash_f32(mut h, cfg.band_voxels)
+    hash_f32(mut h, cfg.pin_noise)
+    hash_u32(mut h, cfg.custom_splash)
+    hash_u32(mut h, cfg.splash_enabled)
+    hash_f32(mut h, cfg.velocity_threshold)
+    hash_f32(mut h, cfg.crest_threshold)
+    hash_f32(mut h, cfg.radius_min_m)
+    hash_f32(mut h, cfg.radius_max_m)
+    hash_f32(mut h, cfg.lifetime_s)
+    hash_f32(mut h, cfg.air_drag)
+    hash_u32(mut h, cfg.max_particles)
+    hash_u32(mut h, cfg.max_whitewater)
+    hash_f32(mut h, cfg.viscosity)
+    hash_f32(mut h, cfg.surface_tension)
+    hash_u64(mut h, emitters.len())
+    for em in emitters {
+        hash_u64(mut h, em.scene)
+        hash_u32(mut h, em.kind)
+        hash_u32(mut h, em.id)
+        hash_u32(mut h, em.continuous)
+        hash_u32(mut h, em.start_frame)
+        hash_u32(mut h, em.end_frame)
+        hash_u32(mut h, em.particles_per_cell)
+        for a in 0u64..3u64 {
+            hash_f32(mut h, em.p0[a])
+            hash_f32(mut h, em.p1[a])
+            hash_f32(mut h, em.velocity[a])
+        }
+        hash_f32(mut h, em.r0)
+        hash_f32(mut h, em.r1)
+        hash_f32(mut h, em.spread)
+        hash_f32(mut h, em.turbulence)
+        hash_f32(mut h, em.jitter)
+    }
+    hash_u64(mut h, obstacles.len())
+    for ob in obstacles {
+        hash_u64(mut h, ob.scene)
+        hash_u32(mut h, ob.id)
+        hash_u32(mut h, ob.sticky)
+        for a in 0u64..3u64 {
+            hash_f32(mut h, ob.center[a])
+            hash_f32(mut h, ob.half_extents[a])
+        }
+        hash_f32(mut h, ob.adhesion)
+        hash_f32(mut h, ob.friction)
+    }
+    if non_default {
+        h.update(std.bytes.of_str("ba_liquid_options_v1"))
+        norm_options.hash_into(mut h)
+        hash_u64(mut h, keys.len())
+        for key in keys {
+            hash_u32(mut h, key.frame.to_u32())
+            for a in 0u64..3u64 {
+                hash_f32(mut h, key.center[a])
+            }
+        }
+        match nested_parent {
+            .Some(s) => {
+                h.update([1u8])
+                hash_u64(mut h, s.len())
+                h.update(std.bytes.of_str(s))
+            },
+            .None => h.update([0u8]),
+        }
+        match nested_export {
+            .Some(s) => {
+                h.update([1u8])
+                hash_u64(mut h, s.len())
+                h.update(std.bytes.of_str(s))
+            },
+            .None => h.update([0u8]),
+        }
+    }
+    h.update([if has_prefill { 1u8 } else { 0u8 }])
+    let digest = h.finish()
+    let cache_dir = match std.sys.Env.var("BAKU_LIQUID_CACHE_DIR") {
+        .Some(v) => if v.is_empty() { Option<str>.None } else { Option<str>.Some(v) },
+        .None => Option<str>.None,
+    }
+    let resolved_mat = install_liquid_materials(mut st, liquid_preset_optics(preset), Option<BaLiquidLook>.Some(look.clone()), material)?
+    let body_mat = resolved_mat.0
+    let spray_mat = resolved_mat.1
+    let id = st.alloc_id()?
+    let spec_emitters = Vec.with_capacity<BaEmitter>(emitters.len())
+    for em in emitters {
+        spec_emitters.push(em.clone())
+    }
+    let spec_obstacles = Vec.with_capacity<BaObstacle>(obstacles.len())
+    for ob in obstacles {
+        spec_obstacles.push(ob)
+    }
+    let spec_keys = Vec.with_capacity<BaWindowKey>(keys.len())
+    for key in keys {
+        spec_keys.push(key)
+    }
+    let spec = LiquidSpec {
+        domain: Option<BaLiquidDomain>.Some(cfg.clone()),
+        jet: jet.clone(),
+        rain: rain.clone(),
+        weather: weather.clone(),
+        look: Option<BaLiquidLook>.Some(look.clone()),
+        emitters: spec_emitters,
+        obstacles: spec_obstacles,
+        window_keys: spec_keys,
+        nested_parent_dir: nested_parent.clone(),
+        nested_export_dir: nested_export.clone(),
+        coupling: Option<BaSnowLiquidCoupling>.None,
+    }
+    let src = LiquidSource {
+        id: id,
+        kind: "jet",
+        preset: liquid_preset_name(preset),
+        material: body_mat,
+        spray_material: spray_mat,
+        fps: cfg.fps,
+        fps_base: 1.0f32,
+        cache_dir: cache_dir,
+        config_hash: digest,
+        options: norm_options.clone(),
+        closing_iters: Option<u32>.None,
+        cull_interior_cavities: false,
+        frames: Map.new<u32, CachedJetSurface>(),
+        mixed: ballistic_only,
+        has_foam: false,
+        spec: Option<LiquidSpec>.Some(spec),
+    }
+    apply_liquid_options(norm_options, mut src)?
+    st.liquids.push(src)
+    st.edited = true
+}
+
+priv fn liquid_do_liquid_ex(
+    mut st: SceneState,
+    scene: u64,
+    preset: u64,
+    material: u32,
+    domain_cfg: u64,
+    look: u64,
+    emitters: u64,
+    emitter_count: u64,
+    obstacles: u64,
+    obstacle_count: u64,
+    options: u64,
+    window_keys: u64,
+    window_key_count: u64,
+    nested_parent_dir: u64,
+    nested_export_dir: u64,
+) needs { FfiOs, std.Unsafe, std.sys.Env } fails { FfiError } {
+    let cfg = read_BaLiquidDomain(domain_cfg)?
+    let p = match liquid_preset_parse(read_text(preset)?) {
+        .Some(v) => v,
+        .None => fail err_invalid("liquid preset"),
+    }
+    let look_raw = read_BaLiquidLook(look)?
+    liquid_look_validate(look_raw)?
+    let raw_options = if options == 0u64 { BaLiquidOptions.standard() } else { read_BaLiquidOptions(options)? }
+    let keys = read_BaWindowKey_slice(window_keys, window_key_count)?
+    let nested_parent = if nested_parent_dir == 0u64 { Option<str>.None } else { Option<str>.Some(read_path_text(nested_parent_dir)?) }
+    let nested_export = if nested_export_dir == 0u64 { Option<str>.None } else { Option<str>.Some(read_path_text(nested_export_dir)?) }
+    raw_options.validate()?
+    if emitter_count == 0u64 && nested_parent is .None {
+        fail err_invalid("fluid requires at least one emitter")
+    }
+    if emitter_count > ISIZE_MAX / 88u64 {
+        fail err_invalid("fluid requires at least one emitter")
+    }
+    if obstacle_count > ISIZE_MAX / 48u64 {
+        fail err_invalid("collider count")
+    }
+    let emit_list = read_BaEmitter_slice(emitters, emitter_count)?
+    let obstacle_list = read_BaObstacle_slice(obstacles, obstacle_count)?
+    liquid_push_liquid_source(
+        mut st,
+        scene,
+        p,
+        material,
+        cfg,
+        look_raw,
+        emit_list,
+        obstacle_list,
+        raw_options,
+        keys,
+        nested_parent,
+        nested_export,
+        Option<BaJet>.None,
+        Option<BaRain>.None,
+        Option<BaWeather>.None,
+    )?
+}
+
+pub fn impl_ba_scene_liquid_ex(
+    scene: u64,
+    preset: u64,
+    material: u32,
+    domain: u64,
+    look: u64,
+    emitters: u64,
+    emitter_count: u64,
+    obstacles: u64,
+    obstacle_count: u64,
+    options: u64,
+    window_keys: u64,
+    window_key_count: u64,
+    nested_parent_dir: u64,
+    nested_export_dir: u64,
+) needs { FfiOs, std.Unsafe, std.sys.Env } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try liquid_do_liquid_ex(
+        mut st,
+        scene,
+        preset,
+        material,
+        domain,
+        look,
+        emitters,
+        emitter_count,
+        obstacles,
+        obstacle_count,
+        options,
+        window_keys,
+        window_key_count,
+        nested_parent_dir,
+        nested_export_dir,
+    )
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_liquid(
+    p0: u64,
+    preset: u64,
+    material: u32,
+    p3: u64,
+    p4: u64,
+    emitters: u64,
+    emitter_count: u64,
+    obstacles: u64,
+    obstacle_count: u64,
+) needs { FfiOs, std.Unsafe, std.sys.Env } fails { FfiError } {
+    impl_ba_scene_liquid_ex(
+        p0,
+        preset,
+        material,
+        p3,
+        p4,
+        emitters,
+        emitter_count,
+        obstacles,
+        obstacle_count,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+    )?
+}
+
+pub fn impl_ba_scene_jet(
+    scene: u64,
+    preset: u64,
+    material: u32,
+    jet: u64,
+) needs { FfiOs, std.Unsafe, std.sys.Env } fails { FfiError } {
+    if jet == 0u64 {
+        fail err_invalid("null pointer")
+    }
+    let j = read_BaJet(jet)?
+    let p = match liquid_preset_parse(read_text(preset)?) {
+        .Some(v) => v,
+        .None => fail err_invalid("liquid preset"),
+    }
+    let domain = liquid_default_domain()
+    let cfg = BaLiquidDomain {
+        min: j.min,
+        max: j.max,
+        grid: j.grid,
+        fps: j.fps,
+        particles_per_cell: 8u32,
+        jitter: 0.7f32,
+        rate: j.rate,
+        weber: j.weber,
+        eject: j.eject,
+        ..domain
+    }
+    let emitter = BaEmitter {
+        scene: 0u64,
+        kind: BA_EMITTER_JET,
+        id: 0u32,
+        continuous: 1u32,
+        start_frame: j.first,
+        end_frame: j.last,
+        particles_per_cell: 8u32,
+        p0: j.origin,
+        p1: j.velocity,
+        velocity: j.velocity,
+        r0: j.radius,
+        r1: 0.0f32,
+        spread: j.spread,
+        turbulence: j.turbulence,
+        jitter: 0.7f32,
+    }
+    let emit_list = Vec.with_capacity<BaEmitter>(1u64)
+    emit_list.push(emitter)
+    let obs = Vec.new<BaObstacle>()
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try liquid_push_liquid_source(
+        mut st,
+        scene,
+        p,
+        material,
+        cfg,
+        liquid_default_look(),
+        emit_list.view_of(),
+        obs.view_of(),
+        BaLiquidOptions.standard(),
+        Vec.new<BaWindowKey>().view_of(),
+        Option<str>.None,
+        Option<str>.None,
+        Option<BaJet>.Some(j.clone()),
+        Option<BaRain>.None,
+        Option<BaWeather>.None,
+    )
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_fluid(
+    p0: u64,
+    preset: u64,
+    material: u32,
+    p3: u64,
+    p4: u64,
+    obstacles: u64,
+    count: u64,
+    particles_per_cell: u32,
+    jitter: f32,
+) needs { FfiOs, std.Unsafe, std.sys.Env } fails { FfiError } {
+    if p3 == 0u64 || p4 == 0u64 || count > ISIZE_MAX / 40u64 {
+        fail err_invalid("invalid fluid argument")
+    }
+    let j = read_BaJet(p3)?
+    let look = read_BaLiquidLook(p4)?
+    liquid_look_validate(look)?
+    let p = match liquid_preset_parse(read_text(preset)?) {
+        .Some(v) => v,
+        .None => fail err_invalid("liquid preset"),
+    }
+    let domain = liquid_default_domain()
+    let cfg = BaLiquidDomain {
+        min: j.min,
+        max: j.max,
+        grid: j.grid,
+        fps: j.fps,
+        particles_per_cell: particles_per_cell,
+        jitter: jitter,
+        rate: j.rate,
+        weber: j.weber,
+        eject: j.eject,
+        ..domain
+    }
+    let emitter = BaEmitter {
+        scene: 0u64,
+        kind: BA_EMITTER_JET,
+        id: 0u32,
+        continuous: 1u32,
+        start_frame: j.first,
+        end_frame: j.last,
+        particles_per_cell: particles_per_cell,
+        p0: j.origin,
+        p1: j.velocity,
+        velocity: j.velocity,
+        r0: j.radius,
+        r1: 0.0f32,
+        spread: j.spread,
+        turbulence: j.turbulence,
+        jitter: jitter,
+    }
+    let emit_list = Vec.with_capacity<BaEmitter>(1u64)
+    emit_list.push(emitter)
+    let obs = Vec.with_capacity<BaObstacle>(count)
+    if count > 0u64 {
+        if obstacles == 0u64 {
+            fail err_invalid("null pointer")
+        }
+        let cols = read_BaCollider_slice(obstacles, count)?
+        for c in cols {
+            obs.push(BaObstacle {
+                scene: c.scene,
+                id: c.id,
+                sticky: c.sticky,
+                center: c.center,
+                half_extents: c.half_extents,
+                adhesion: -1.0f32,
+                friction: -1.0f32,
+            })
+        }
+    }
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try liquid_push_liquid_source(
+        mut st,
+        p0,
+        p,
+        material,
+        cfg,
+        look,
+        emit_list.view_of(),
+        obs.view_of(),
+        BaLiquidOptions.standard(),
+        Vec.new<BaWindowKey>().view_of(),
+        Option<str>.None,
+        Option<str>.None,
+        Option<BaJet>.Some(j.clone()),
+        Option<BaRain>.None,
+        Option<BaWeather>.None,
+    )
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+// ---- Weather / rain source ----
+
+priv fn liquid_zero_weather() -> BaWeather {
+    BaWeather {
+        tint: [0.0f32, 0.0f32, 0.0f32],
+        width: 0.0f32,
+        opacity: 0.0f32,
+        roughness: 0.0f32,
+        glint: 0.0f32,
+        show_streaks: 0u32,
+        override_optics: 0u32,
+        shutter_angle: 0.0f32,
+        min_mm: 0.0f32,
+        max_mm: 0.0f32,
+        gust: 0.0f32,
+        shear: 0.0f32,
+        splash: 0.0f32,
+        depth_mm: 0.0f32,
+        resolution: 0u32,
+        shape_noise: 0.0f32,
+        wet_rim_m: 0.0f32,
+        preroll: 0u32,
+        water_grid: [0u32, 0u32],
+        water_origin: [0.0f32, 0.0f32],
+        water_size: [0.0f32, 0.0f32],
+        water_depth: 0.0f32,
+        water_z: 0.0f32,
+        drag: 0.0f32,
+        film_grid: [0u32, 0u32],
+        film_origin: [0.0f32, 0.0f32, 0.0f32],
+        film_u: [0.0f32, 0.0f32, 0.0f32],
+        film_v: [0.0f32, 0.0f32, 0.0f32],
+        film_size: [0.0f32, 0.0f32],
+        viscosity: 0.0f32,
+        tension: 0.0f32,
+        surface_origin: [0.0f32, 0.0f32, 0.0f32],
+        surface_u: [0.0f32, 0.0f32, 0.0f32],
+        surface_v: [0.0f32, 0.0f32, 0.0f32],
+        surface_size: [0.0f32, 0.0f32],
+        count: 0u32,
+        sliding: 0u32,
+        mist: 0.0f32,
+    }
+}
+
+priv fn liquid_vec3_bounded(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64]) && std.f32.is_finite(v[2u64])
+        && std.f32.abs(v[0u64]) <= 10000.0f32 && std.f32.abs(v[1u64]) <= 10000.0f32 && std.f32.abs(v[2u64]) <= 10000.0f32
+}
+
+priv fn liquid_vec3_orthonormal(a: [f32; 3], b: [f32; 3]) -> bool {
+    let va = Vec3.from_arr(a)
+    let vb = Vec3.from_arr(b)
+    let la = va.length()
+    let lb = vb.length()
+    if !std.f32.is_finite(la) || !std.f32.is_finite(lb) { return false }
+    if std.f32.abs(la - 1.0f32) > 1e-4f32 || std.f32.abs(lb - 1.0f32) > 1e-4f32 { return false }
+    std.f32.abs(va.dot(vb)) <= 1e-4f32
+}
+
+priv fn liquid_push_rain_source(
+    mut st: SceneState,
+    preset: liquid_Preset,
+    material: u32,
+    look: BaLiquidLook,
+    rain: BaRain,
+    weather: Option<BaWeather>,
+    fps: f32,
+    digest: [u8; 32],
+) fails { FfiError } {
+    let resolved_mat = install_liquid_materials(mut st, liquid_preset_optics(preset), Option<BaLiquidLook>.Some(look.clone()), material)?
+    let body_mat = resolved_mat.0
+    let spray_mat = resolved_mat.1
+    let spec = LiquidSpec {
+        domain: Option<BaLiquidDomain>.None,
+        jet: Option<BaJet>.None,
+        rain: Option<BaRain>.Some(rain.clone()),
+        weather: weather.clone(),
+        look: Option<BaLiquidLook>.Some(look.clone()),
+        emitters: Vec.new<BaEmitter>(),
+        obstacles: Vec.new<BaObstacle>(),
+        window_keys: Vec.new<BaWindowKey>(),
+        nested_parent_dir: Option<str>.None,
+        nested_export_dir: Option<str>.None,
+        coupling: Option<BaSnowLiquidCoupling>.None,
+    }
+    let id = st.alloc_id()?
+    let src = LiquidSource {
+        id: id,
+        kind: "rain",
+        preset: liquid_preset_name(preset),
+        material: body_mat,
+        spray_material: spray_mat,
+        fps: fps,
+        fps_base: 1.0f32,
+        cache_dir: Option<str>.None,
+        config_hash: digest,
+        options: BaLiquidOptions.standard(),
+        closing_iters: Option<u32>.None,
+        cull_interior_cavities: false,
+        frames: Map.new<u32, CachedJetSurface>(),
+        mixed: false,
+        has_foam: false,
+        spec: Option<LiquidSpec>.Some(spec),
+    }
+    st.liquids.push(src)
+    st.edited = true
+}
+
+priv fn liquid_weather_apply(
+    mut st: SceneState,
+    p: liquid_Preset,
+    material: u32,
+    r: BaRain,
+    look: BaLiquidLook,
+    weather_on: bool,
+    w: BaWeather,
+    puddle_name: str,
+    surface_name: str,
+) fails { FfiError } {
+    liquid_look_validate(look)?
+    let is_blood = p is .ArterialBlood || p is .ThickBlood
+    let min_mm = if is_blood { 1.35f32 } else { 0.6f32 }
+    let max_mm = if is_blood { 4.2f32 } else { 2.8f32 }
+    let shutter_angle = if is_blood { 145.0f32 } else { 180.0f32 }
+    let gust = if is_blood { 0.4f32 } else { 0.65f32 }
+    let shear = 0.2f32
+    let splash = if is_blood { 0.26f32 } else { 0.35f32 }
+    let sleet = 0.0f32
+    let tint = if is_blood { [1.0f32, 0.035f32, 0.018f32] } else { [0.75f32, 0.87f32, 1.0f32] }
+    let glint = if is_blood { 21.0f32 } else { 7.5f32 }
+    let width = if is_blood { 2.65f32 } else { 1.85f32 }
+    let opacity = if is_blood { 0.90f32 } else { 0.62f32 }
+    let roughness = if is_blood { 0.15f32 } else { 0.09f32 }
+    let has_puddle = r.radius[0u64] != 0.0f32 || r.radius[1u64] != 0.0f32
+    let p_shape_noise = 0.18f32
+    let p_depth_mm = 3.0f32
+    let p_resolution = 256u32
+    let p_wet_rim = 0.018f32
+    let p_preroll = 32u32
+    if has_puddle {
+        let code: u32 = match puddle_name {
+            "blood_pool" => 0u32,
+            "asphalt_puddle" => 1u32,
+            "cobblestone_puddle" => 2u32,
+            _ => fail err_invalid("unknown puddle preset"),
+        }
+        if code == 1u32 {
+            p_shape_noise = 0.13f32
+            p_depth_mm = 5.0f32
+            p_wet_rim = 0.065f32
+        } else if code == 2u32 {
+            p_shape_noise = 0.24f32
+            p_depth_mm = 9.0f32
+            p_wet_rim = 0.1f32
+        }
+    }
+    if weather_on {
+        if w.override_optics != 0u32 {
+            tint = w.tint
+            width = w.width
+            opacity = w.opacity
+            roughness = w.roughness
+            glint = w.glint
+        }
+        shutter_angle = w.shutter_angle
+        min_mm = w.min_mm
+        max_mm = w.max_mm
+        gust = w.gust
+        shear = w.shear
+        splash = w.splash
+        if has_puddle {
+            p_shape_noise = w.shape_noise
+            p_depth_mm = w.depth_mm
+            p_resolution = w.resolution
+            p_wet_rim = w.wet_rim_m
+            p_preroll = w.preroll
+        }
+    }
+    if r.drops < 1u32 || r.drops > 250000u32 {
+        fail err_invalid("drops must be in 1..=250000")
+    }
+    if !std.f32.is_finite(r.fps) || r.fps < 12.0f32 || r.fps > 240.0f32 {
+        fail err_invalid("fps must be in 12..=240")
+    }
+    if !std.f32.is_finite(r.rate_mm_hr) || r.rate_mm_hr <= 0.0f32 || r.rate_mm_hr > 1000.0f32 {
+        fail err_invalid("rate_mm_hr must be in (0, 1000]")
+    }
+    if !std.f32.is_finite(min_mm) || !std.f32.is_finite(max_mm) || min_mm < 0.5f32 || max_mm > 5.0f32 || min_mm > max_mm {
+        fail err_invalid("diameters must satisfy 0.5 <= min_mm <= max_mm <= 5")
+    }
+    if !std.f32.is_finite(shutter_angle) || shutter_angle <= 0.0f32 || shutter_angle > 360.0f32 {
+        fail err_invalid("shutter_angle must be in (0, 360]")
+    }
+    if !std.f32.is_finite(r.wind[0u64]) || !std.f32.is_finite(r.wind[1u64]) || std.f32.abs(r.wind[0u64]) > 50.0f32 || std.f32.abs(r.wind[1u64]) > 50.0f32
+        || !std.f32.is_finite(gust) || gust < 0.0f32 || gust > 50.0f32
+        || !std.f32.is_finite(shear) || std.f32.abs(shear) > 2.0f32 {
+        fail err_invalid("wind must be within +/-50 m/s, gust 0..=50, shear within +/-2")
+    }
+    if !std.f32.is_finite(splash) || splash < 0.0f32 || splash > 1.0f32 || !std.f32.is_finite(sleet) || sleet < 0.0f32 || sleet > 1.0f32 {
+        fail err_invalid("splash and sleet must be in 0..=1")
+    }
+    for a in 0u64..3u64 {
+        if !std.f32.is_finite(tint[a]) || tint[a] < 0.0f32 || tint[a] > 1.0f32 {
+            fail err_invalid("optics needs unit tint, opacity and roughness, glint 0..=100 and width 0.01..=16")
+        }
+    }
+    if !std.f32.is_finite(glint) || glint < 0.0f32 || glint > 100.0f32
+        || !std.f32.is_finite(width) || width < 0.01f32 || width > 16.0f32
+        || !std.f32.is_finite(opacity) || opacity < 0.0f32 || opacity > 1.0f32
+        || !std.f32.is_finite(roughness) || roughness < 0.0f32 || roughness > 1.0f32 {
+        fail err_invalid("optics invalid")
+    }
+    for a in 0u64..3u64 {
+        if !std.f32.is_finite(r.min[a]) || !std.f32.is_finite(r.max[a]) || std.f32.abs(r.min[a]) > 10000.0f32 || std.f32.abs(r.max[a]) > 10000.0f32 {
+            fail err_invalid("domain_min and domain_max need coordinates within +/-10000 m and positive finite spans")
+        }
+        let span = r.max[a] - r.min[a]
+        if !std.f32.is_finite(span) || span <= 0.0f32 {
+            fail err_invalid("domain_min and domain_max need coordinates within +/-10000 m and positive finite spans")
+        }
+    }
+    if has_puddle {
+        if !std.f32.is_finite(p_shape_noise) || p_shape_noise < 0.0f32 || p_shape_noise > 0.3f32
+            || !std.f32.is_finite(p_depth_mm) || p_depth_mm < 1.0f32 || p_depth_mm > 30.0f32
+            || !std.f32.is_finite(p_wet_rim) || p_wet_rim < 0.0f32 || p_wet_rim > 2.0f32 {
+            fail err_invalid("puddle needs shape_noise 0..=0.3, depth_mm 1..=30 and wet_rim_m 0..=2")
+        }
+        if !std.f32.is_finite(r.road_z) || std.f32.abs(r.road_z) > 10000.0f32 {
+            fail err_invalid("puddle needs radii of at least 0.01 m, spans up to 500 m and coordinates within +/-10000 m")
+        }
+        for a in 0u64..2u64 {
+            if !std.f32.is_finite(r.radius[a]) || r.radius[a] < 0.01f32 || !std.f32.is_finite(r.center[a]) {
+                fail err_invalid("puddle needs radii of at least 0.01 m, spans up to 500 m and coordinates within +/-10000 m")
+            }
+            let reach = r.radius[a] * (1.0f32 + p_shape_noise) + p_wet_rim
+            if reach > 250.0f32 || std.f32.abs(r.center[a]) + reach > 10000.0f32 {
+                fail err_invalid("puddle needs radii of at least 0.01 m, spans up to 500 m and coordinates within +/-10000 m")
+            }
+        }
+        if p_resolution < 32u32 || p_resolution > 1024u32 {
+            fail err_invalid("puddle.resolution must be in 32..=1024")
+        }
+        if p_preroll < 1u32 {
+            fail err_invalid("puddle needs preroll_frames >= 1 and loop_frames 0 or >= 8")
+        }
+        let surface_z = r.road_z + p_depth_mm * 0.001f32
+        if r.road_z < r.min[2u64] || surface_z >= r.max[2u64] {
+            fail err_invalid("puddle needs road_z at or above the floor and water below the ceiling")
+        }
+        for a in 0u64..2u64 {
+            let reach = r.radius[a] * (1.0f32 + p_shape_noise)
+            if r.center[a] - reach < r.min[a] || r.center[a] + reach > r.max[a] {
+                fail err_invalid("puddle extends outside rain domain XY; expand domain_min and domain_max")
+            }
+        }
+    }
+    if weather_on {
+        if w.water_grid[0u64] != 0u32 || w.water_grid[1u64] != 0u32 {
+            for i in 0u64..2u64 {
+                if w.water_grid[i] < 8u32 {
+                    fail err_invalid("shallow_water.resolution[$i] must be at least 8")
+                }
+                if !std.f32.is_finite(w.water_size[i]) || w.water_size[i] <= 0.001f32 || w.water_size[i] > 500.0f32 {
+                    fail err_invalid("shallow_water.size_xy[$i] must exceed 1e-3")
+                }
+                if !std.f32.is_finite(w.water_origin[i]) || std.f32.abs(w.water_origin[i]) > 10000.0f32 {
+                    fail err_invalid("shallow_water.origin_xy[$i] must be finite")
+                }
+            }
+            if !std.f32.is_finite(w.drag) || w.drag < 0.0f32 || w.drag > 10000.0f32 {
+                fail err_invalid("shallow_water.drag_rate must be in 0..=10000")
+            }
+            if !std.f32.is_finite(w.water_depth) || w.water_depth < 0.0f32 || w.water_depth > 500.0f32 {
+                fail err_invalid("shallow_water.base_depth_m must be finite and nonnegative")
+            }
+            if !std.f32.is_finite(w.water_z) || w.water_z < r.min[2u64] || w.water_z >= r.max[2u64] {
+                fail err_invalid("shallow_water needs a bounded patch below the ceiling and at or above the floor")
+            }
+        }
+        if w.film_grid[0u64] != 0u32 || w.film_grid[1u64] != 0u32 {
+            for i in 0u64..2u64 {
+                if w.film_grid[i] < 8u32 {
+                    fail err_invalid("thin_film.resolution[$i] must be at least 8")
+                }
+                if !std.f32.is_finite(w.film_size[i]) || w.film_size[i] <= 0.0001f32 || w.film_size[i] > 500.0f32 {
+                    fail err_invalid("thin_film dimensions must be positive and at most 500 m")
+                }
+            }
+            if !liquid_vec3_bounded(w.film_origin) || !liquid_vec3_orthonormal(w.film_u, w.film_v) {
+                fail err_invalid("thin_film needs orthonormal tangents and dimensions at most 500 m")
+            }
+            if !std.f32.is_finite(w.viscosity) || w.viscosity <= 0.000001f32 || w.viscosity > 1000.0f32 {
+                fail err_invalid("thin_film.viscosity must be > 1e-6")
+            }
+            if !std.f32.is_finite(w.tension) || w.tension < 0.0f32 || w.tension > 2.0f32 {
+                fail err_invalid("thin_film.surface_tension must be finite and nonnegative")
+            }
+            let origin = Vec3.from_arr(w.film_origin)
+            let u = Vec3.from_arr(w.film_u).scale(w.film_size[0u64])
+            let v = Vec3.from_arr(w.film_v).scale(w.film_size[1u64])
+            for corner in [origin, origin.add(u), origin.add(v), origin.add(u).add(v)] {
+                if !std.f32.is_finite(corner.x) || !std.f32.is_finite(corner.y) || !std.f32.is_finite(corner.z)
+                    || std.f32.abs(corner.x) > 10000.0f32 || std.f32.abs(corner.y) > 10000.0f32 || std.f32.abs(corner.z) > 10000.0f32
+                    || corner.z < r.min[2u64] || corner.z > r.max[2u64] {
+                    fail err_invalid("thin_film corners must be bounded and within the vertical domain")
+                }
+            }
+        }
+    }
+    let surf_code = 0u32
+    let surf_count = 0u32
+    let surf_sliding = 0u32
+    if weather_on && w.count != 0u32 {
+        let lname = ascii_lower(surface_name)
+        let code = match lname {
+            "glass_rain" => 0u32,
+            "heavy_windshield" => 1u32,
+            "condensation_mist" => 2u32,
+            "blood_on_glass" => 3u32,
+            "oil_beads" => 4u32,
+            _ => fail err_invalid("surface drop preset"),
+        }
+        surf_code = code
+        surf_count = w.count
+        surf_sliding = w.sliding
+        if surf_count < 1u32 || surf_count > 1073741824u32 || surf_sliding > surf_count {
+            fail err_invalid("surface_drops needs count >= 1, sliding <= count and a u32-addressable hash table")
+        }
+        if !std.f32.is_finite(w.mist) || w.mist < 0.0f32 || w.mist > 1.0f32 {
+            fail err_invalid("surface_drops needs roughness 0.001..=0.5 and mist 0..=1")
+        }
+        if !liquid_vec3_bounded(w.surface_origin) || !liquid_vec3_orthonormal(w.surface_u, w.surface_v) {
+            fail err_invalid("surface_drops needs a bounded origin, orthonormal tangents and dimensions 0.001..=500 m")
+        }
+        if !std.f32.is_finite(w.surface_size[0u64]) || w.surface_size[0u64] < 0.001f32 || w.surface_size[0u64] > 500.0f32
+            || !std.f32.is_finite(w.surface_size[1u64]) || w.surface_size[1u64] < 0.001f32 || w.surface_size[1u64] > 500.0f32 {
+            fail err_invalid("surface_drops needs a bounded origin, orthonormal tangents and dimensions 0.001..=500 m")
+        }
+        let origin = Vec3.from_arr(w.surface_origin)
+        let u = Vec3.from_arr(w.surface_u).scale(w.surface_size[0u64])
+        let v = Vec3.from_arr(w.surface_v).scale(w.surface_size[1u64])
+        for corner in [origin, origin.add(u), origin.add(v), origin.add(u).add(v)] {
+            if corner.x < r.min[0u64] || corner.x > r.max[0u64]
+                || corner.y < r.min[1u64] || corner.y > r.max[1u64]
+                || corner.z < r.min[2u64] || corner.z > r.max[2u64] {
+                fail err_invalid("surface_drops extends outside rain; expand domain_min and domain_max")
+            }
+        }
+    }
+    let hb = std.bytes.Bytes.new()
+    hb.push_str("ba_scene_rain_v1")
+    hb.push_u32_le(liquid_preset_code(p))
+    hb.push_u32_le(r.drops)
+    hb.push_u32_le(r.seed)
+    bin_push_f32(mut hb, r.fps)
+    bin_push_f32(mut hb, r.rate_mm_hr)
+    for a in 0u64..3u64 {
+        bin_push_f32(mut hb, r.min[a])
+        bin_push_f32(mut hb, r.max[a])
+        bin_push_f32(mut hb, tint[a])
+    }
+    bin_push_f32(mut hb, r.wind[0u64])
+    bin_push_f32(mut hb, r.wind[1u64])
+    bin_push_f32(mut hb, min_mm)
+    bin_push_f32(mut hb, max_mm)
+    bin_push_f32(mut hb, shutter_angle)
+    bin_push_f32(mut hb, gust)
+    bin_push_f32(mut hb, shear)
+    bin_push_f32(mut hb, splash)
+    bin_push_f32(mut hb, width)
+    bin_push_f32(mut hb, opacity)
+    bin_push_f32(mut hb, roughness)
+    bin_push_f32(mut hb, glint)
+    hb.push_u32_le(if has_puddle { 1u32 } else { 0u32 })
+    if has_puddle {
+        bin_push_f32(mut hb, r.center[0u64])
+        bin_push_f32(mut hb, r.center[1u64])
+        bin_push_f32(mut hb, r.radius[0u64])
+        bin_push_f32(mut hb, r.radius[1u64])
+        bin_push_f32(mut hb, r.road_z)
+        bin_push_f32(mut hb, p_shape_noise)
+        bin_push_f32(mut hb, p_depth_mm)
+        hb.push_u32_le(p_resolution)
+        bin_push_f32(mut hb, p_wet_rim)
+        hb.push_u32_le(p_preroll)
+    }
+    hb.push_u32_le(surf_code)
+    hb.push_u32_le(surf_count)
+    hb.push_u32_le(surf_sliding)
+    if weather_on {
+        hb.push_u32_le(w.water_grid[0u64])
+        hb.push_u32_le(w.water_grid[1u64])
+        hb.push_u32_le(w.film_grid[0u64])
+        hb.push_u32_le(w.film_grid[1u64])
+        bin_push_f32(mut hb, w.water_depth)
+        bin_push_f32(mut hb, w.water_z)
+        bin_push_f32(mut hb, w.drag)
+        bin_push_f32(mut hb, w.viscosity)
+        bin_push_f32(mut hb, w.tension)
+    }
+    let digest = std.hash.blake3(hb.view_of())
+    let weather_opt = if weather_on { Option<BaWeather>.Some(w.clone()) } else { Option<BaWeather>.None }
+    liquid_push_rain_source(mut st, p, material, look.clone(), r.clone(), weather_opt, r.fps, digest)?
+}
+
+priv fn liquid_do_weather(
+    mut st: SceneState,
+    scene: u64,
+    preset_ptr: u64,
+    material: u32,
+    rain_ptr: u64,
+    look_ptr: u64,
+    weather_ptr: u64,
+    puddle_ptr: u64,
+    surface_ptr: u64,
+) needs { FfiOs, std.Unsafe } fails { FfiError } {
+    let _ = scene
+    let r = read_BaRain(rain_ptr)?
+    let p = match liquid_preset_parse(read_text(preset_ptr)?) {
+        .Some(v) => v,
+        .None => fail err_invalid("rain look"),
+    }
+    let look = read_BaLiquidLook(look_ptr)?
+    let has_weather = weather_ptr != 0u64
+    let w = if has_weather { read_BaWeather(weather_ptr)? } else { liquid_zero_weather() }
+    let has_puddle = r.radius[0u64] != 0.0f32 || r.radius[1u64] != 0.0f32
+    let puddle_name = if has_puddle { read_text(puddle_ptr)? } else { "" }
+    let surface_name = if has_weather && w.count != 0u32 { read_text(surface_ptr)? } else { "" }
+    liquid_weather_apply(mut st, p, material, r, look, has_weather, w, puddle_name, surface_name)?
+}
+pub fn impl_ba_scene_weather(
+    p0: u64,
+    preset: u64,
+    material: u32,
+    p3: u64,
+    p4: u64,
+    p5: u64,
+    puddle_preset: u64,
+    surface_preset: u64,
+) needs { FfiOs, std.Unsafe } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try liquid_do_weather(mut st, p0, preset, material, p3, p4, p5, puddle_preset, surface_preset)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+pub fn impl_ba_scene_rain(
+    scene: u64,
+    material: u32,
+    rain: u64,
+) needs { FfiOs, std.Unsafe } fails { FfiError } {
+    let r = read_BaRain(rain)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try liquid_weather_publish(mut st, material, r)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn liquid_weather_publish(mut st: SceneState, material: u32, r: BaRain) fails { FfiError } {
+    liquid_weather_apply(mut st, .ArterialBlood, material, r, liquid_default_look(), false, liquid_zero_weather(), "blood_pool", "")?
+}
+
+// ---- v2-only .bfluid sequence directory ----
+
+priv fn liquid_seq_merge(mut frames: Vec<(u32, CachedJetSurface)>, frame: u32, move decoded: CachedJetSurface, is_spray: bool) {
+    let found: Option<u64> = .None
+    for i in 0u64..frames.len() {
+        if frames[i].0 == frame {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(fi) {
+        let i = fi
+        if is_spray {
+            frames[i].1.spray = Option<FluidMesh>.Some(decoded.liquid)
+            for s in decoded.spheres {
+                frames[i].1.spheres.push(s)
+            }
+        } else {
+            frames[i].1.liquid = decoded.liquid
+            frames[i].1.wetting_mesh = decoded.wetting_mesh
+            frames[i].1.wetting_mask = decoded.wetting_mask
+            if frames[i].1.spray is .None {
+                frames[i].1.spray = decoded.spray
+            }
+            for s in decoded.spheres {
+                frames[i].1.spheres.push(s)
+            }
+        }
+        return
+    }
+    if is_spray {
+        let surf = CachedJetSurface {
+            liquid: FluidMesh.empty(),
+            spray: Option<FluidMesh>.Some(decoded.liquid),
+            wetting_mesh: decoded.wetting_mesh,
+            wetting_mask: decoded.wetting_mask,
+            spheres: decoded.spheres,
+        }
+        frames.push((frame, surf))
+    } else {
+        frames.push((frame, decoded))
+    }
+}
+
+priv fn liquid_do_sequence(
+    mut st: SceneState,
+    scene: u64,
+    material: u32,
+    directory: u64,
+) needs { FfiOs, std.sys.Fs } fails { FfiError } {
+    let _ = scene
+    let path = read_path_text(directory)?
+    let seq = ba_fluid_gpu.sequence.Sequence.open(path.clone()) catch {
+        e => fail err_invalid(e.message()),
+    }
+    let has_liquid = false
+    let has_spray = false
+    for i in 0u64..seq.layers.len() {
+        let ly = seq.layers[i].0
+        if ly == ba_fluid_gpu.sequence.Layer.Liquid { has_liquid = true }
+        if ly == ba_fluid_gpu.sequence.Layer.Spray { has_spray = true }
+    }
+    if !has_liquid && !has_spray {
+        fail err_invalid("no liquid or spray in sequence")
+    }
+    let hb = std.bytes.Bytes.new()
+    hb.push_str("ba_scene_sequence_v2")
+    hb.push_str(path.clone())
+    hb.push_u32_le(seq.frame_start)
+    hb.push_u32_le(seq.frame_end)
+    hb.push_u32_le(seq.output.stride)
+    let digest = std.hash.blake3(hb.view_of())
+    let resolved_mat = install_liquid_materials(mut st, .Water, Option<BaLiquidLook>.None, material)?
+    let body_mat = resolved_mat.0
+    let spray_mat = resolved_mat.1
+    let spec = LiquidSpec {
+        domain: Option<BaLiquidDomain>.None,
+        jet: Option<BaJet>.None,
+        rain: Option<BaRain>.None,
+        weather: Option<BaWeather>.None,
+        look: Option<BaLiquidLook>.None,
+        emitters: Vec.new<BaEmitter>(),
+        obstacles: Vec.new<BaObstacle>(),
+        window_keys: Vec.new<BaWindowKey>(),
+        nested_parent_dir: Option<str>.None,
+        nested_export_dir: Option<str>.None,
+        coupling: Option<BaSnowLiquidCoupling>.None,
+    }
+    let id = st.alloc_id()?
+    let src = LiquidSource {
+        id: id,
+        kind: "sequence",
+        preset: "water",
+        material: body_mat,
+        spray_material: spray_mat,
+        fps: seq.fps,
+        fps_base: 1.0f32,
+        cache_dir: Option<str>.Some(path),
+        config_hash: digest,
+        options: BaLiquidOptions.standard(),
+        closing_iters: Option<u32>.None,
+        cull_interior_cavities: false,
+        frames: Map.new<u32, CachedJetSurface>(),
+        mixed: seq.mixed,
+        has_foam: seq.foam is .Some(_),
+        spec: Option<LiquidSpec>.Some(spec),
+    }
+    st.liquids.push(src)
+    st.edited = true
+}
+
+pub fn impl_ba_scene_sequence(
+    scene: u64,
+    material: u32,
+    directory: u64,
+) needs { FfiOs, std.sys.Fs } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try liquid_do_sequence(mut st, scene, material, directory)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+// ---- Smoke / gas volume sources and minimal OpenVDB export ----
+
+priv fn liquid_gas_domain_validate(min: [f32; 3], max: [f32; 3], grid: [u32; 3], fps: f32) fails { FfiError } {
+    for i in 0u64..3u64 {
+        if grid[i] < 8u32 || grid[i] > 512u32 {
+            fail err_engine("resolution[$i]=${grid[i]} must be in 8..=512")
+        }
+    }
+    let cells = checked_mul_u64(checked_mul_u64(grid[0].to_u64(), grid[1].to_u64())?, grid[2].to_u64())?
+    if cells > 134217728u64 {
+        fail err_engine("total cells $cells exceeds 512^3 limit")
+    }
+    for i in 0u64..3u64 {
+        if !std.f32.is_finite(min[i]) || !std.f32.is_finite(max[i]) {
+            fail err_engine("domain bounds along axis $i must be finite")
+        }
+        let span = max[i] - min[i]
+        if span <= 0.0001f32 {
+            fail err_engine("domain extent along axis $i must be > 1e-4 m")
+        }
+        if span > 10000.0f32 {
+            fail err_engine("domain extent along axis $i exceeds 10,000 m")
+        }
+    }
+    if !std.f32.is_finite(fps) || fps < 1.0f32 || fps > 1000.0f32 {
+        fail err_engine("fps must be finite and within [1, 1000]")
+    }
+}
+
+priv fn liquid_smoke_optics_ok(cfg: BaSmoke) -> bool {
+    for i in 0u64..3u64 {
+        if !std.f32.is_finite(cfg.color[i]) || cfg.color[i] < 0.0f32 { return false }
+    }
+    if !std.f32.is_finite(cfg.density_scale) || cfg.density_scale < 0.0f32 { return false }
+    if !std.f32.is_finite(cfg.threshold) || cfg.threshold < 0.0f32 { return false }
+    if !std.f32.is_finite(cfg.anisotropy) || cfg.anisotropy < -1.0f32 || cfg.anisotropy > 1.0f32 { return false }
+    true
+}
+
+pub fn impl_ba_scene_smoke(
+    p0: u64,
+    p1: u64,
+    source: u64,
+) needs { FfiOs, std.Unsafe } fails { FfiError } {
+    let c = read_BaSmoke(p1)?
+    check_ptr(source, 4u64)?
+    if !liquid_smoke_optics_ok(c) {
+        fail err_invalid("invalid volume optics")
+    }
+    liquid_gas_domain_validate(c.min, c.max, c.grid, c.fps)?
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try liquid_do_smoke_simple(mut st, c, source)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn liquid_do_smoke_simple(mut st: SceneState, c: BaSmoke, out_addr: u64) needs { std.Unsafe } fails { FfiError } {
+    let idx = st.smokes.len().to_u32()
+    let emitter = BaGasEmitter {
+        shape: 0u32,
+        center: c.center,
+        size: [c.radius, c.radius, c.radius],
+        density: c.density,
+        temperature_k: c.temperature_k,
+        fuel: 0.0f32,
+        speed: c.speed,
+        emission_rate: c.emission_rate,
+        start_frame: c.first,
+        end_frame: c.last,
+    }
+    let emitters = Vec.with_capacity<BaGasEmitter>(1u64)
+    emitters.push(emitter)
+    write_out_u32(out_addr, idx)?
+    let id = st.alloc_id()?
+    let src = SmokeSource {
+        id: id,
+        name: "Smoke.$idx",
+        config: c.clone(),
+        vdb_frames: Map.new<u32, str>(),
+        emitters: emitters,
+    }
+    st.smokes.push(src)
+    st.edited = true
+}
+
+priv fn liquid_smoke_ex_optics_ok(c: BaSmokeEx) -> bool {
+    let vals = [
+        c.color[0u64], c.color[1u64], c.color[2u64],
+        c.emission_color[0u64], c.emission_color[1u64], c.emission_color[2u64],
+        c.blackbody_tint[0u64], c.blackbody_tint[1u64], c.blackbody_tint[2u64],
+        c.density_scale, c.threshold, c.emission_strength, c.blackbody_intensity, c.temperature_scale,
+    ]
+    for i in 0u64..vals.len() {
+        let v = vals[i]
+        if !std.f32.is_finite(v) || v < 0.0f32 { return false }
+    }
+    if !std.f32.is_finite(c.anisotropy) || c.anisotropy < -1.0f32 || c.anisotropy > 1.0f32 { return false }
+    true
+}
+
+pub fn impl_ba_scene_smoke_ex(
+    scene: u64,
+    cfg: u64,
+    emitters: u64,
+    emitter_count: u64,
+    colliders: u64,
+    collider_count: u64,
+    out_id: u64,
+) needs { FfiOs, std.Unsafe } fails { FfiError } {
+    let c = read_BaSmokeEx(cfg)?
+    if emitter_count == 0u64 {
+        fail err_invalid("smoke_ex requires at least one gas emitter")
+    }
+    if emitter_count > ISIZE_MAX / 56u64 {
+        fail err_invalid("slice size overflow")
+    }
+    if collider_count > ISIZE_MAX / 4u64 {
+        fail err_invalid("slice size overflow")
+    }
+    let emit_list = read_BaGasEmitter_slice(emitters, emitter_count)?
+    let col_list = read_u32_slice(colliders, collider_count)?
+    check_ptr(out_id, 4u64)?
+    if !liquid_smoke_ex_optics_ok(c) {
+        fail err_invalid("invalid smoke_ex volume/blackbody optics")
+    }
+    if c.preset > 4u32 {
+        fail err_invalid("unknown gas preset (0=Smoke,1=Fire,2=Explosion,3=Steam,4=Custom)")
+    }
+    let min_first = std.u32.MAX
+    let max_end = 0u32
+    for e in emit_list {
+        if e.shape > 2u32 {
+            fail err_invalid("gas emitter shape must be 0=Sphere, 1=Box, 2=Cylinder")
+        }
+        if e.start_frame < min_first { min_first = e.start_frame }
+        if e.end_frame != std.u32.MAX && e.end_frame > max_end { max_end = e.end_frame }
+    }
+    let first = if min_first == std.u32.MAX { 0u32 } else { min_first }
+    let e0 = emit_list[0u64]
+    let sm = BaSmoke {
+        min: c.min,
+        max: c.max,
+        grid: c.grid,
+        fps: c.fps,
+        center: e0.center,
+        radius: e0.size[0u64],
+        first: first,
+        last: max_end,
+        density: e0.density,
+        temperature_k: e0.temperature_k,
+        speed: e0.speed,
+        emission_rate: e0.emission_rate,
+        color: c.color,
+        density_scale: c.density_scale,
+        anisotropy: c.anisotropy,
+        threshold: c.threshold,
+    }
+    liquid_gas_domain_validate(c.min, c.max, c.grid, c.fps)?
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try liquid_do_smoke_ex(mut st, sm, emit_list, col_list, out_id)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn liquid_do_smoke_ex(
+    mut st: SceneState,
+    sm: BaSmoke,
+    emit_list: [BaGasEmitter],
+    col_list: [u32],
+    out_addr: u64,
+) needs { std.Unsafe } fails { FfiError } {
+    for mid in col_list {
+        if st.find_mesh_idx(mid) is .None && st.find_object_idx(mid) is .None {
+            fail err_invalid("mesh index")
+        }
+    }
+    let idx = st.smokes.len().to_u32()
+    write_out_u32(out_addr, idx)?
+    let id = st.alloc_id()?
+    let stored = Vec.with_capacity<BaGasEmitter>(emit_list.len())
+    for e in emit_list {
+        stored.push(e)
+    }
+    let src = SmokeSource {
+        id: id,
+        name: "Smoke.$idx",
+        config: sm.clone(),
+        vdb_frames: Map.new<u32, str>(),
+        emitters: stored,
+    }
+    st.smokes.push(src)
+    st.edited = true
+}
+
+pub fn impl_ba_scene_vdb(
+    p0: u64,
+    source: u32,
+    frame: u32,
+    path: u64,
+) needs { FfiOs, std.sys.Fs, SimBackend } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(p0)?
+    let res = try liquid_do_vdb(mut st, source, frame, path)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn liquid_do_vdb(mut st: SceneState, source: u32, frame: u32, path_ptr: u64) needs { FfiOs, std.sys.Fs, SimBackend } fails { FfiError } {
+    let path = read_path_text(path_ptr)?
+    if source.to_u64() >= st.smokes.len() {
+        fail err_invalid("smoke index")
+    }
+    let src = st.smokes[source.to_u64()].clone()
+    let bytes = SimBackend.export_smoke_vdb(src, frame)?
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_at(path, e),
+    }
+    st.smokes[source.to_u64()].vdb_frames.insert(frame, path.clone())
+}
+
+// ---- Two-way snow-liquid coupling ----
+
+priv fn liquid_coupling_validate(c: BaSnowLiquidCoupling) fails { FfiError } {
+    if !std.f32.is_finite(c.momentum_transfer) || c.momentum_transfer < 0.0f32 {
+        fail err_invalid("coupling.momentum_transfer must be finite and >= 0, got ${c.momentum_transfer}")
+    }
+    if !std.f32.is_finite(c.wet_rate) || c.wet_rate < 0.0f32 {
+        fail err_invalid("coupling.wet_rate must be finite and >= 0, got ${c.wet_rate}")
+    }
+    if !std.f32.is_finite(c.melt_rate) || c.melt_rate < 0.0f32 {
+        fail err_invalid("coupling.melt_rate must be finite and >= 0, got ${c.melt_rate}")
+    }
+    if !std.f32.is_finite(c.porosity_drag) || c.porosity_drag < 0.0f32 {
+        fail err_invalid("coupling.porosity_drag must be finite and >= 0, got ${c.porosity_drag}")
+    }
+    if !std.f32.is_finite(c.stain_absorption) || c.stain_absorption < 0.0f32 {
+        fail err_invalid("coupling.stain_absorption must be finite and >= 0, got ${c.stain_absorption}")
+    }
+    if !std.f32.is_finite(c.stain_wicking) || c.stain_wicking < 0.0f32 {
+        fail err_invalid("coupling.stain_wicking must be finite and >= 0, got ${c.stain_wicking}")
+    }
+    if !std.f32.is_finite(c.thermal_conductance) || c.thermal_conductance < 0.0f32 {
+        fail err_invalid("coupling.thermal_conductance must be finite and >= 0, got ${c.thermal_conductance}")
+    }
+    if !std.f32.is_finite(c.solid_threshold) || c.solid_threshold < 0.05f32 || c.solid_threshold > 0.95f32 {
+        fail err_invalid("coupling.solid_threshold must be in [0.05, 0.95], got ${c.solid_threshold}")
+    }
+    if !std.f32.is_finite(c.liquid_temp_c) || !std.f32.is_finite(c.snow_temp_c) {
+        fail err_invalid("coupling temperatures must be finite")
+    }
+    if c.snow_temp_c < -273.15f32 || c.snow_temp_c > 0.0f32 {
+        fail err_invalid("coupling.snow_temp_c must be in [-273.15, 0.0], got ${c.snow_temp_c}")
+    }
+    if c.stain_color[0u64] >= 0.0f32 {
+        for i in 0u64..3u64 {
+            let v = c.stain_color[i]
+            if !std.f32.is_finite(v) || v < 0.0f32 || v > 1.0f32 {
+                fail err_invalid("coupling.stain_color[$i] must be in [0, 1], got $v")
+            }
+        }
+    }
+}
+
+priv fn liquid_zero_coupling() -> BaSnowLiquidCoupling {
+    BaSnowLiquidCoupling {
+        enabled: 0u32,
+        momentum_transfer: 0.0f32,
+        wet_rate: 0.0f32,
+        melt_rate: 0.0f32,
+        porosity_drag: 0.0f32,
+        stain_absorption: 0.0f32,
+        stain_wicking: 0.0f32,
+        stain_color: [0.0f32, 0.0f32, 0.0f32],
+        solid_threshold: 0.0f32,
+        liquid_temp_c: 0.0f32,
+        snow_temp_c: 0.0f32,
+        thermal_conductance: 0.0f32,
+    }
+}
+
+priv fn liquid_mix_coupling_hash(base: [u8; 32], has_cfg: bool, c: BaSnowLiquidCoupling) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(base)
+    h.update(std.bytes.of_str("ba_snow_liquid_coupling_v1"))
+    h.update([if has_cfg { 1u8 } else { 0u8 }])
+    if has_cfg {
+        hash_u32(mut h, c.enabled)
+        hash_f32(mut h, c.momentum_transfer)
+        hash_f32(mut h, c.wet_rate)
+        hash_f32(mut h, c.melt_rate)
+        hash_f32(mut h, c.porosity_drag)
+        hash_f32(mut h, c.stain_absorption)
+        hash_f32(mut h, c.stain_wicking)
+        for i in 0u64..3u64 {
+            hash_f32(mut h, c.stain_color[i])
+        }
+        hash_f32(mut h, c.solid_threshold)
+        hash_f32(mut h, c.liquid_temp_c)
+        hash_f32(mut h, c.snow_temp_c)
+        hash_f32(mut h, c.thermal_conductance)
+    }
+    h.finish()
+}
+
+pub fn impl_ba_scene_couple_snow_liquid(
+    scene: u64,
+    cfg: u64,
+) needs { FfiOs, std.Unsafe } fails { FfiError } {
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try liquid_do_couple(mut st, cfg)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn liquid_do_couple(mut st: SceneState, cfg: u64) needs { std.Unsafe } fails { FfiError } {
+    let next = Vec.new<SnowLiquidCoupling>()
+    let has_cfg = cfg != 0u64
+    let raw = liquid_zero_coupling()
+    if has_cfg {
+        let parsed = read_BaSnowLiquidCoupling(cfg)?
+        liquid_coupling_validate(parsed)?
+        raw = parsed
+        next.push(SnowLiquidCoupling { spec: parsed })
+    }
+    st.couplings = next
+    // A disabled coupling keeps persisted cache hashes untouched so existing
+    // uncoupled .bsnow/.bfluid frames keep resolving to their recorded dirs.
+    let mutate_hashes = !has_cfg || raw.enabled != 0u32
+    for i in 0u64..st.liquids.len() {
+        if mutate_hashes {
+            st.liquids[i].config_hash = liquid_mix_coupling_hash(st.liquids[i].config_hash, has_cfg, raw)
+        }
+        let cur_spec = st.liquids[i].spec.clone()
+        if cur_spec is .Some(ls0) {
+            let ls = ls0.clone()
+            if has_cfg {
+                ls.coupling = Option<BaSnowLiquidCoupling>.Some(raw)
+            } else {
+                ls.coupling = Option<BaSnowLiquidCoupling>.None
+            }
+            st.liquids[i].spec = Option<LiquidSpec>.Some(ls)
+        }
+    }
+    for i in 0u64..st.snows.len() {
+        let cur_spec = st.snows[i].spec.clone()
+        if cur_spec is .Some(ss0) {
+            let ss = ss0.clone()
+            if mutate_hashes {
+                ss.config_hash = liquid_mix_coupling_hash(ss.config_hash, has_cfg, raw)
+            }
+            if has_cfg {
+                ss.coupling = Option<BaSnowLiquidCoupling>.Some(raw)
+            } else {
+                ss.coupling = Option<BaSnowLiquidCoupling>.None
+            }
+            st.snows[i].spec = Option<SnowSpec>.Some(ss)
+        }
+    }
+    st.edited = true
+    if st.is_engine {
+        st.overlay.dirty = true
+    }
+}
+
+/// Reconcile persisted BASIMSRC material names against the loaded SceneState.
+/// Existing materials are matched by name; missing body/spray materials are
+/// reconstructed from the liquid's preset/look so reopened fluid overlays keep
+/// their Beer-Lambert shading instead of failing with "missing fluid material".
+pub fn liquid_reconcile_materials_by_name(
+    mut st: SceneState,
+    idx: u64,
+    body_name: str,
+    spray_name: str,
+) {
+    if idx >= st.liquids.len() { return }
+    let body_opt: Option<u32> = if body_name.is_empty() {
+        Option<u32>.None
+    } else {
+        match st.find_material_by_name(body_name.clone()) {
+            .Some(mi) => Option<u32>.Some(st.materials[mi].id),
+            .None => Option<u32>.None,
+        }
+    }
+    let spray_opt: Option<u32> = if spray_name.is_empty() {
+        Option<u32>.None
+    } else {
+        match st.find_material_by_name(spray_name.clone()) {
+            .Some(mi) => Option<u32>.Some(st.materials[mi].id),
+            .None => Option<u32>.None,
+        }
+    }
+    let body_id = match body_opt {
+        .Some(v) => v,
+        .None => st.liquids[idx].material,
+    }
+    let spray_id = match spray_opt {
+        .Some(v) => v,
+        .None => st.liquids[idx].spray_material,
+    }
+    let out_body = body_id
+    let out_spray = spray_id
+    if body_opt is .None || spray_opt is .None {
+        let old_len = st.materials.len()
+        let preset = match liquid_preset_parse(st.liquids[idx].preset.clone()) {
+            .Some(p) => p,
+            .None => liquid_Preset.Water,
+        }
+        let look_opt: Option<BaLiquidLook> = match st.liquids[idx].spec.clone() {
+            .Some(sp) => sp.look,
+            .None => Option<BaLiquidLook>.None,
+        }
+        let res: Result<(u32, u32), FfiError> = try install_liquid_materials(
+            mut st,
+            liquid_preset_optics(preset),
+            look_opt,
+            BA_NATIVE_OPTICS,
+        )
+        match res {
+            .Ok(pair) => {
+                let new_body = pair.0
+                let new_spray = pair.1
+                let new_wet = if st.materials.len() >= old_len + 3u64 { st.materials[old_len + 2u64].id } else { std.u32.MAX }
+                if body_opt is .None {
+                    match st.find_material_idx(new_body) {
+                        .Some(mi) => {
+                            if !body_name.is_empty() { st.materials[mi].name = body_name.clone() }
+                            st.materials[mi].users = 1u32
+                            st.edited = true
+                        },
+                        .None => {},
+                    }
+                    out_body = new_body
+                }
+                if spray_opt is .None {
+                    match st.find_material_idx(new_spray) {
+                        .Some(mi) => {
+                            if !spray_name.is_empty() { st.materials[mi].name = spray_name.clone() }
+                            st.materials[mi].users = 1u32
+                            st.edited = true
+                        },
+                        .None => {},
+                    }
+                    out_spray = new_spray
+                }
+                let drop_body = body_opt is .Some(_)
+                let drop_spray = spray_opt is .Some(_)
+                let drop_wet = body_opt is .Some(_) || spray_opt is .Some(_)
+                let keep = Vec.with_capacity<MaterialData>(st.materials.len())
+                for i in 0u64..st.materials.len() {
+                    let mid = st.materials[i].id
+                    let drop = (mid == new_body && drop_body)
+                        || (mid == new_spray && drop_spray)
+                        || (new_wet != std.u32.MAX && mid == new_wet && drop_wet)
+                    if !drop {
+                        keep.push(st.materials[i].clone())
+                    }
+                }
+                st.materials = keep
+            },
+            .Err(_) => {},
+        }
+    } else {
+        match st.find_material_idx(out_body) {
+            .Some(mi) => { if st.materials[mi].users == 0u32 { st.materials[mi].users = 1u32; st.edited = true } },
+            .None => {},
+        }
+        match st.find_material_idx(out_spray) {
+            .Some(mi) => { if st.materials[mi].users == 0u32 { st.materials[mi].users = 1u32; st.edited = true } },
+            .None => {},
+        }
+    }
+    if st.liquids[idx].material != out_body || st.liquids[idx].spray_material != out_spray {
+        st.liquids[idx].material = out_body
+        st.liquids[idx].spray_material = out_spray
+        st.edited = true
+    }
+}

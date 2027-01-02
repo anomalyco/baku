@@ -1,0 +1,333 @@
+//! Owned references for `D` / `C` host bindings. Unlike the old FFI values,
+//! these can be kept across calls; records are checked against the document
+//! each time the caller dereferences them.
+
+namespace ba_core.dom
+
+@derive(Eq)
+pub enum RnaRef {
+    Data
+    Context
+    Record(Handle)
+    Ids(Kind)
+    Children(Handle, str)
+    Selected
+}
+
+impl Show for RnaRef {
+    fn show(r: RnaRef, mut s: str) {
+        match r {
+            .Data => s.push("Data")
+            .Context => s.push("Context")
+            .Record(h) => {
+                s.push("Record(")
+                std.text.push_u64(mut s, h.old())
+                s.push(")")
+            }
+            .Ids(k) => {
+                s.push("Ids(")
+                s.push(k.code())
+                s.push(")")
+            }
+            .Children(h, key) => {
+                s.push("Children(")
+                std.text.push_u64(mut s, h.old())
+                s.push(", ")
+                s.push(key)
+                s.push(")")
+            }
+            .Selected => s.push("Selected")
+        }
+    }
+}
+
+@derive(Show)
+pub enum RnaValue {
+    Ref(RnaRef)
+    Value(std.json.Value)
+}
+
+impl Eq for RnaValue {
+    fn eq(a: RnaValue, b: RnaValue) -> bool {
+        return match (a, b) {
+            (.Ref(ra), .Ref(rb)) => ra == rb,
+            (.Value(va), .Value(vb)) => ba_core.j_eq(va, vb),
+            _ => false,
+        }
+    }
+}
+
+priv fn drn_ptr_opt(h: Option<Handle>) -> RnaValue {
+    return match h {
+        .Some(handle) => RnaValue.Ref(RnaRef.Record(handle)),
+        .None => RnaValue.Value(std.json.Value.Null),
+    }
+}
+
+pub fn RnaRef.root(index: i32) -> Result<RnaRef, ShimError> {
+    return match index {
+        0i32 => .Ok(RnaRef.Data),
+        1i32 => .Ok(RnaRef.Context),
+        _ => .Err(ShimError.invalid("expected data or context")),
+    }
+}
+
+pub fn RnaRef.items(r: RnaRef, eng: NativeEngine) -> Result<Vec<Handle>, ShimError> {
+    return match r {
+        .Ids(k) => .Ok(eng.items(k)),
+        .Children(h, key) => eng.collection_items(h, key),
+        .Selected => eng.selected_objects(),
+        _ => .Err(ShimError.invalid("not an RNA collection")),
+    }
+}
+
+pub fn RnaRef.at(r: RnaRef, eng: NativeEngine, index: u64) -> Result<Handle, ShimError> {
+    let items = r.items(eng)?
+    if index >= items.len() {
+        return .Err(ShimError.range("collection index out of bounds"))
+    }
+    return .Ok(items[index])
+}
+
+pub fn RnaRef.named(r: RnaRef, eng: NativeEngine, name: str) -> Result<Option<Handle>, ShimError> {
+    let linked: Option<Handle> = .None
+    let items = r.items(eng)?
+    let ii = 0u64
+    while ii < items.len() {
+        let h = items[ii]
+        ii += 1u64
+        let v = eng.value(h)?
+        let is_id = v.field("id.name") is .Some(_)
+        let label: str = if v.ty == "LayerCollection" {
+            match v.follow("collection") {
+                .Some(c) => c.id_name(),
+                .None => "",
+            }
+        } else if is_id {
+            v.id_name()
+        } else {
+            v.string("name")
+        }
+        if label == name {
+            if !is_id || v.ptr("id.lib") == 0u64 {
+                return .Ok(.Some(h))
+            }
+            if linked is .None {
+                linked = .Some(h)
+            }
+        }
+    }
+    return .Ok(linked)
+}
+
+pub fn RnaRef.get(r: RnaRef, eng: NativeEngine, key: str) -> Result<RnaValue, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    match r {
+        .Data => {
+            if key == "filepath" {
+                return .Ok(RnaValue.Value(ba_core.j_str(eng.file_path())))
+            }
+            let kind: Kind = match key {
+                "scenes" => Kind.Scene,
+                "objects" => Kind.Object,
+                "meshes" => Kind.Mesh,
+                "materials" => Kind.Material,
+                "node_groups" => Kind.ShaderNodeTree,
+                "cameras" => Kind.Camera,
+                "lights" => Kind.Light,
+                "collections" => Kind.Collection,
+                "armatures" => Kind.Armature,
+                "actions" => Kind.Action,
+                "images" => Kind.Image,
+                "worlds" => Kind.World,
+                "texts" => Kind.Text,
+                "fonts" => Kind.Font,
+                "volumes" => Kind.Volume,
+                "hair_curves" => Kind.Curves,
+                "shape_keys" => Kind.ShapeKey,
+                "libraries" => Kind.Library,
+                _ => return .Err(ShimError.missing(key)),
+            }
+            return .Ok(RnaValue.Ref(RnaRef.Ids(kind)))
+        }
+        .Context => {
+            match key {
+                "scene" => {
+                    let handle = eng.active_scene()?
+                    return .Ok(drn_ptr_opt(.Some(handle)))
+                }
+                "view_layer" => {
+                    let handle = eng.view_layer()?
+                    return .Ok(drn_ptr_opt(.Some(handle)))
+                }
+                "tool_settings" => {
+                    let scene = eng.active_scene()?
+                    let target = eng.ptr(scene, "tool_settings")?
+                    return .Ok(drn_ptr_opt(target))
+                }
+                "object" | "active_object" => {
+                    return .Ok(drn_ptr_opt(eng.active_object()))
+                }
+                "selected_objects" => {
+                    return .Ok(RnaValue.Ref(RnaRef.Selected))
+                }
+                "collection" => {
+                    let scene = eng.active_scene()?
+                    let target = eng.ptr(scene, "master_collection")?
+                    return .Ok(drn_ptr_opt(target))
+                }
+                "layer_collection" => {
+                    let view = eng.view_layer()?
+                    let target = eng.ptr(view, "active_layer_collection")?
+                    return .Ok(drn_ptr_opt(target))
+                }
+                _ => return .Err(ShimError.missing(key)),
+            }
+        }
+        .Record(h) => {
+            eng.value(h)?
+            match eng.ptr(h, key) {
+                .Ok(value) => return .Ok(drn_ptr_opt(value)),
+                .Err(_) => {}
+            }
+            match eng.collection_items(h, key) {
+                .Ok(_) => return .Ok(RnaValue.Ref(RnaRef.Children(h, key.clone()))),
+                .Err(_) => {}
+            }
+            return .Ok(RnaValue.Value(eng.get_json(h, key)?))
+        }
+        _ => return .Err(ShimError.invalid("expected an RNA record")),
+    }
+}
+
+pub fn RnaRef.set(
+    r: RnaRef,
+    mut eng: NativeEngine,
+    key: str,
+    move value: RnaValue,
+) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let owner = match r {
+        .Record(h) => h,
+        _ => return .Err(ShimError.read_only(key)),
+    }
+    return match value {
+        .Ref(inner) => match inner {
+            .Record(target) => eng.set_ptr(owner, key, .Some(target)),
+            _ => .Err(ShimError.value("expected a record pointer")),
+        },
+        .Value(v) => {
+            let ptr_ok = match eng.ptr(owner, key) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            if v is .Null && ptr_ok {
+                return eng.set_ptr(owner, key, .None)
+            }
+            return eng.set_json(owner, key, move v)
+        }
+    }
+}
+
+pub fn RnaRef.link(r: RnaRef, mut eng: NativeEngine, child: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    return match r {
+        .Children(parent, key) => {
+            if key == "objects" {
+                return eng.link_object(parent, child)
+            }
+            if key == "children" {
+                return eng.link_child(parent, child)
+            }
+            if key == "materials" {
+                return eng.append_material(parent, child)
+            }
+            .Err(ShimError.invalid("expected a linkable collection"))
+        }
+        _ => .Err(ShimError.invalid("expected a linkable collection")),
+    }
+}
+
+pub fn RnaRef.unlink(r: RnaRef, mut eng: NativeEngine, child: Handle) -> Result<(), ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    return match r {
+        .Children(parent, key) => {
+            if key == "objects" {
+                return eng.unlink_object(parent, child)
+            }
+            if key == "children" {
+                return eng.unlink_child(parent, child)
+            }
+            .Err(ShimError.invalid("expected a linkable collection"))
+        }
+        _ => .Err(ShimError.invalid("expected a linkable collection")),
+    }
+}
+
+/// Blender's column-major, OpenGL clip-space camera projection. `size`
+/// is the requested output resolution; pixel aspect is independent.
+pub fn NativeEngine.camera_projection(
+    mut eng: NativeEngine,
+    object: Handle,
+    size: [u32; 2],
+    aspect: [f32; 2],
+) -> Result<math.Mat4, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if eng.kind(object)? != Kind.Object {
+        return .Err(ShimError.value("expected a camera object"))
+    }
+    let bad_size = size[0u64] == 0u32 || size[1u64] == 0u32
+    let bad_aspect = !std.f32.is_finite(aspect[0u64]) || !(aspect[0u64] > 0.0f32)
+        || !std.f32.is_finite(aspect[1u64]) || !(aspect[1u64] > 0.0f32)
+    if bad_size || bad_aspect {
+        return .Err(ShimError.range("invalid camera viewport"))
+    }
+    let graph = eng.snapshot()?
+    let id_opt = if eng.doc.evaluated is .Some(sc) {
+        ba_core.blend_bridge.BlendSidecar.object_id_by_old(sc, object.old())
+    } else {
+        ba_core.blend_bridge.BlendSidecar.object_id_by_old(eng.doc.file, object.old())
+    }
+    let id = match id_opt {
+        .Some(v) => v,
+        .None => return .Err(ShimError.missing("camera outside scene")),
+    }
+    let c = match graph.camera(id) {
+        .Some(v) => v,
+        .None => return .Err(ShimError.missing("object has no evaluated camera")),
+    }
+    let ratio = (size[0u64].to_f32() * aspect[0u64]) / (size[1u64].to_f32() * aspect[1u64])
+    let horizontal = c.fit == 1u32 || (c.fit == 0u32 && ratio >= 1.0f32)
+    let near = c.near
+    let far = c.far
+    let span = match c.projection {
+        1u32 => {
+            if c.fit == 2u32 {
+                near * c.sensor_y_mm / c.lens_mm
+            } else {
+                near * c.sensor_x_mm / c.lens_mm
+            }
+        }
+        2u32 => c.ortho_scale,
+        _ => return .Err(ShimError.unsupported("nonlinear projection")),
+    }
+    let width = if horizontal { span } else { span * ratio }
+    let height = if horizontal { span / ratio } else { span }
+    let x = 2.0f32 * c.shift_x * span / width
+    let y = 2.0f32 * c.shift_y * span / height
+    let depth = far - near
+    let projection = if c.projection == 1u32 {
+        math.Mat4.from_cols(
+            math.Vec4.scale(math.Vec4.X, 2.0f32 * near / width),
+            math.Vec4.scale(math.Vec4.Y, 2.0f32 * near / height),
+            math.Vec4.new(x, y, -(far + near) / depth, -1.0f32),
+            math.Vec4.new(0.0f32, 0.0f32, -2.0f32 * far * near / depth, 0.0f32),
+        )
+    } else {
+        math.Mat4.from_cols(
+            math.Vec4.scale(math.Vec4.X, 2.0f32 / width),
+            math.Vec4.scale(math.Vec4.Y, 2.0f32 / height),
+            math.Vec4.scale(math.Vec4.Z, -2.0f32 / depth),
+            math.Vec4.new(-x, -y, -(far + near) / depth, 1.0f32),
+        )
+    }
+    if !math.Mat4.is_finite(projection) {
+        return .Err(ShimError.value("invalid camera optics"))
+    }
+    return .Ok(projection)
+}

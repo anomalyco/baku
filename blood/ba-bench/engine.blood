@@ -1,0 +1,1398 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Engine facade for the pure-Blood benchmark harness: wraps the pure-Blood
+// ba_host engine-box entrypoints and the subset of the ba_ffi exports
+// (ba_scene_*, ba_object_*, ba_camera_*, ba_light_*,
+// ba_mesh_*, ba_shader_*, ba_material_*, ba_ext_*) needed to
+// author native-engine-backed scenes, dispatch commands and jobs through an
+// isolated in-process engine, and build real `.blend` fixtures for tests.
+
+pub const PROTOCOL_VERSION: u32 = 6u32
+pub const BA_OK: i32 = 0i32
+pub const BA_BUFFER_TOO_SMALL: i32 = 3i32
+pub const BA_INVALID_ID: u32 = 4294967295u32
+
+pub const FLAG_OK: u32 = 1u32
+pub const FLAG_DIRTY: u32 = 2u32
+pub const FLAG_SHUTDOWN_REQ: u32 = 4u32
+pub const FLAG_SCENE_CHANGED: u32 = 8u32
+pub const FLAG_CONFIG_CHANGED: u32 = 16u32
+pub const FLAG_HAS_STATUS: u32 = 32u32
+pub const FLAG_HAS_SNAPSHOTS: u32 = 64u32
+
+// --- `@repr(C)` FFI structs (exact layouts from include/baku.h) ----------------------------
+
+@repr(C)
+pub struct BaSceneInfo {
+    pub object_count: u32 = 0u32
+    pub mesh_count: u32 = 0u32
+    pub material_count: u32 = 0u32
+    pub light_count: u32 = 0u32
+    pub camera_count: u32 = 0u32
+    pub collection_count: u32 = 0u32
+    pub frame_current: i32 = 0i32
+    pub frame_start: i32 = 0i32
+    pub frame_end: i32 = 0i32
+    pub fps: u32 = 0u32
+    pub fps_base: f32 = 0.0f32
+    pub has_active_camera: u32 = 0u32
+    pub active_camera_id: u32 = 0u32
+    pub has_bounds: u32 = 0u32
+    pub bounds_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub bounds_max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub total_vertices: u64 = 0u64
+    pub total_faces: u64 = 0u64
+    pub is_engine_backed: u32 = 0u32
+    pub _pad: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Camera {
+    pub eye: [f32; 3] = [0.0f32, -4.0f32, 1.0f32]
+    pub target: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub lens_mm: f32 = 50.0f32
+    pub focus_m: f32 = 0.0f32
+    pub fstop: f32 = 0.0f32
+    pub shutter: f32 = 0.0f32
+    pub shutter_open: f32 = 0.0f32
+    pub shutter_close: f32 = 0.0f32
+    pub continuous: u32 = 0u32
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Light {
+    pub kind: u32 = 1u32
+    pub eye: [f32; 3] = [0.0f32, 0.0f32, 3.0f32]
+    pub target: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub rgb: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub energy: f32 = 0.0f32
+    pub size: f32 = 0.0f32
+    pub kelvin: f32 = 0.0f32
+    pub angle: f32 = 1.0f32
+    pub blend: f32 = 0.25f32
+}
+
+@repr(C)
+pub struct Pbr {
+    pub base_color: [f32; 3] = [0.8f32, 0.8f32, 0.8f32]
+    pub metallic: f32 = 0.0f32
+    pub roughness: f32 = 0.5f32
+    pub ior: f32 = 1.5f32
+    pub specular: f32 = 0.5f32
+    pub coat: f32 = 0.0f32
+    pub coat_roughness: f32 = 0.03f32
+    pub transmission: f32 = 0.0f32
+    pub sss: f32 = 0.0f32
+    pub aniso: f32 = 0.0f32
+    pub emission: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub emission_strength: f32 = 0.0f32
+    pub volume_absorption_color: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub volume_absorption_density: f32 = 0.0f32
+    pub volume_scatter_color: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub volume_scatter_density: f32 = 0.0f32
+    pub volume_anisotropy: f32 = 0.0f32
+    pub thin_wall: u32 = 0u32
+    pub bump: f32 = 0.0f32
+    pub noise_scale: f32 = 5.0f32
+}
+
+// --- C ABI bindings (only the symbols used by ba_bench) -------------------------------------
+
+pub shareable extern service BenchFfi {
+    fn last_error() -> std.ffi.CStr = "ba_last_error"
+
+    fn scene_open_native(path: std.ffi.CStr, mut out: u64) -> i32 = "ba_scene_open_native"
+    fn scene_save_blend(scene: u64, path: std.ffi.CStr) -> i32 = "ba_scene_save_blend"
+    fn scene_free(scene: u64) -> i32 = "ba_scene_free"
+    fn scene_info(scene: u64, mut out: BaSceneInfo) -> i32 = "ba_scene_info"
+    fn scene_get_frame(scene: u64, mut out_frame: i32) -> i32 = "ba_scene_get_frame"
+    fn scene_set_frame_range(scene: u64, start: i32, end: i32) -> i32 = "ba_scene_set_frame_range"
+    fn scene_set_fps(scene: u64, fps: u32, fps_base: f32) -> i32 = "ba_scene_set_fps"
+    fn scene_frame(scene: u64, frame: u32) -> i32 = "ba_scene_frame"
+    fn scene_find_object(scene: u64, name: std.ffi.CStr, mut out_id: u32) -> i32 = "ba_scene_find_object"
+    fn scene_objects(scene: u64, pattern: std.ffi.CStr, mut out_ids: [u32], mut out_len: u64) -> i32 = "ba_scene_objects"
+    fn scene_materials(scene: u64, mut out_ids: [u32], mut out_len: u64) -> i32 = "ba_scene_materials"
+    fn scene_link_asset(scene: u64, blend_path: std.ffi.CStr, name: std.ffi.CStr, make_override: u32, mut out_ids: [u32], mut out_len: u64) -> i32 = "ba_scene_link_asset"
+    fn scene_set_render_engine(scene: u64, engine_name: std.ffi.CStr) -> i32 = "ba_scene_set_render_engine"
+    fn scene_add_mesh(scene: u64, name: std.ffi.CStr, @ptr xyz: [f32], vertex_count: std.ffi.CSize, @ptr indices: [u32], triangle_count: std.ffi.CSize, mut mesh_id: u32) -> i32 = "ba_scene_add_mesh"
+    fn scene_set_transform(scene: u64, mesh_id: u32, @ptr trs: [f32]) -> i32 = "ba_scene_set_transform"
+    fn scene_pose(scene: u64, id: u32, channel: u32, frame: u32, x: f32, y: f32, z: f32) -> i32 = "ba_scene_pose"
+    fn scene_parent(scene: u64, child: u32, parent: u32) -> i32 = "ba_scene_parent"
+    fn scene_shading(scene: u64, id: u32, degrees: f32) -> i32 = "ba_scene_shading"
+    fn scene_add_light(scene: u64, @ptr lamp: [Light], mut out_id: u32) -> i32 = "ba_scene_add_light"
+    fn scene_shot(scene: u64, frame: u32, name: std.ffi.CStr, @ptr cam: [Camera]) -> i32 = "ba_scene_shot"
+    fn scene_pbr(scene: u64, name: std.ffi.CStr, @ptr spec: [Pbr], mut id: u32) -> i32 = "ba_scene_pbr"
+    fn scene_assign(scene: u64, id: u32, mat: u32) -> i32 = "ba_scene_assign"
+    fn scene_snow_look(scene: u64, mut out: u32) -> i32 = "ba_scene_snow_look"
+    fn scene_instances_trs(scene: u64, name: std.ffi.CStr, prototype: u32, @ptr positions: [f32], @ptr rotations: Option<[f32]>, rot_mode: u32, @ptr scales: Option<[f32]>, scale_stride: u32, count: std.ffi.CSize, mut id: u32) -> i32 = "ba_scene_instances_trs"
+    fn scene_point_cloud(scene: u64, name: std.ffi.CStr, @ptr positions: [f32], @ptr radii: [f32], count: std.ffi.CSize, mut id: u32) -> i32 = "ba_scene_point_cloud"
+
+    fn camera_add(scene: u64, name: std.ffi.CStr, @ptr cam: [Camera], mut out_id: u32) -> i32 = "ba_camera_add"
+    fn camera_set_active(scene: u64, id: u32) -> i32 = "ba_camera_set_active"
+
+    fn object_name(scene: u64, id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_object_name"
+    fn object_set_hidden(scene: u64, id: u32, hidden: u32) -> i32 = "ba_object_set_hidden"
+    fn object_delete(scene: u64, id: u32) -> i32 = "ba_object_delete"
+    fn object_duplicate(scene: u64, id: u32, new_name: std.ffi.CStr, linked_data: u32, mut out_id: u32) -> i32 = "ba_object_duplicate"
+    fn light_as_object(scene: u64, id: u32, mut out_obj_id: u32) -> i32 = "ba_light_as_object"
+    fn light_find(scene: u64, name: std.ffi.CStr, mut out_id: u32) -> i32 = "ba_light_find"
+
+    fn material_name(scene: u64, mat_id: u32, mut out_buf: [u8], mut out_len: u64) -> i32 = "ba_material_name"
+
+    fn mesh_set_attribute(scene: u64, id: u32, name: std.ffi.CStr, domain: u32, components: u32, @ptr data: [f32], count: std.ffi.CSize) -> i32 = "ba_mesh_set_attribute"
+
+    fn ext_state_set(scene: u64, entity: std.ffi.CStr, slot: std.ffi.CStr, data: [u8]) -> i32 = "ba_ext_state_set"
+    fn ext_state_get(scene: u64, entity: std.ffi.CStr, slot: std.ffi.CStr, mut out: [u8], mut out_len: u64) -> i32 = "ba_ext_state_get"
+
+    fn shader_node_add(scene: u64, mat: u32, kind: std.ffi.CStr, mut id: u32) -> i32 = "ba_shader_node_add"
+    fn shader_set_float(scene: u64, mat: u32, id: u32, key: std.ffi.CStr, v: f32) -> i32 = "ba_shader_set_float"
+    fn shader_set_vec(scene: u64, mat: u32, id: u32, key: std.ffi.CStr, @ptr v: [f32]) -> i32 = "ba_shader_set_vec"
+    fn shader_set_str(scene: u64, mat: u32, id: u32, key: std.ffi.CStr, v: std.ffi.CStr) -> i32 = "ba_shader_set_str"
+    fn shader_set_image(scene: u64, mat: u32, id: u32, path: std.ffi.CStr) -> i32 = "ba_shader_set_image"
+    fn shader_link(scene: u64, mat: u32, src: u32, outlet: std.ffi.CStr, dst: u32, inlet: std.ffi.CStr) -> i32 = "ba_shader_link"
+    fn shader_output(scene: u64, mat: u32, slot: std.ffi.CStr, src: u32, outlet: std.ffi.CStr) -> i32 = "ba_shader_output"
+}
+
+// --- small pure helpers ---------------------------------------------------------------------
+
+priv fn eng_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { BenchError } {
+    try {
+        std.ffi.CStr.from_str(s)?
+    } catch {
+        std.Malformed { .. } => fail berr("text contains a NUL byte: '${s}'")
+    }
+}
+
+priv fn eng_last_err_text() -> str needs { BenchFfi } {
+    try {
+        BenchFfi.last_error().to_str()?
+    } catch {
+        std.Malformed { .. } => "unknown engine error"
+    }
+}
+
+priv fn eng_check(st: i32, op: str) needs { BenchFfi } fails { BenchError } {
+    if st != BA_OK {
+        let msg = eng_last_err_text()
+        if msg.is_empty() {
+            fail berr("${op} failed (status ${st})")
+        }
+        fail berr("${op}: ${msg}")
+    }
+}
+
+priv fn eng_bool_str(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+priv fn eng_find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.find(s, needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+priv fn eng_temp_base() -> str needs { std.sys.Env } {
+    // eng_new redirects process TMPDIR to <base>/bb-<id>/scratch/<session>.
+    // Strip only a nested /bb-<id>/scratch/ segment created by BenchEngine,
+    // leaving ordinary user paths like /home/user/scratch/... intact.
+    let t = fs_temp_dir()
+    let sep = if std.os.windows() { "\\" } else { "/" }
+    let scratch_m = "${sep}scratch${sep}"
+    let mark = "${sep}bb-"
+    let pos: u64 = 0u64
+    while pos < t.len() {
+        let mp_opt: Option<u64> = try { .Some(t.find_from(mark, pos)?) } catch { NotFound => .None }
+        let .Some(mp) = mp_opt else { return t }
+        let after_mark = mp + mark.len()
+        let sep_opt: Option<u64> = try { .Some(t.find_from(sep, after_mark)?) } catch { NotFound => .None }
+        if sep_opt is .Some(after_seg) {
+            if mp > 0u64 && after_seg + scratch_m.len() <= t.len() {
+                let rem: view str = t[after_seg..after_seg + scratch_m.len()]
+                if rem == scratch_m {
+                    return t[0u64..mp].clone()
+                }
+            }
+        }
+        pos = after_mark
+    }
+    t
+}
+
+priv fn eng_abs_path(p: str) -> str needs { BenchOs } {
+    if path_is_abs(p) {
+        return p.clone()
+    }
+    path_join(fs_cwd(), p)
+}
+
+priv fn eng_canonical_engine(name: str) -> str {
+    match name {
+        "EEVEE" => "BLENDER_EEVEE",
+        "WORKBENCH" => "BLENDER_WORKBENCH",
+        _ => name.clone(),
+    }
+}
+
+// --- low-level wire helpers (BSL1, lp, JSON response) ---------------------------------------
+
+priv fn eng_push_lp_str(mut out: Vec<u8>, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn eng_read_lp(data: [u8], at: u64) -> Option<([u8], u64)> {
+    if at + 4u64 > data.len() {
+        return .None
+    }
+    let n = std.bytes.load_u32_le(data, at).to_u64()
+    let start = at + 4u64
+    if start + n > data.len() {
+        return .None
+    }
+    .Some { value: (data[start..start + n], start + n) }
+}
+
+priv fn eng_parse_version(out: [u8]) -> str fails { BenchError } {
+    if out.len() < 27u64 {
+        fail berr("malformed eng_new output (too short)")
+    }
+    let n = std.bytes.load_u32_le(out, 23u64).to_u64()
+    let end = 27u64 + n
+    if end > out.len() {
+        fail berr("malformed eng_new output (truncated version)")
+    }
+    std.text.from_utf8_lossy(out[27u64..end])
+}
+
+priv fn eng_build_cmd_req(req_id: str, cmd: str, params: std.json.Value) -> Vec<u8> {
+    let ro = std.json.object()
+    ro.push("protocol", std.json.Value.from_u64(PROTOCOL_VERSION.to_u64()))
+    ro.push("id", j_str(req_id))
+    ro.push("cmd", j_str(cmd))
+    ro.push("params", params)
+    let raw = j_encode(ro.finish())
+    let raw_bytes = std.bytes.of_str(raw)
+    let warn = encode_bsl(Vec.new<str>())
+    let out = Vec.with_capacity<u8>(64u64 + raw_bytes.len() + warn.len())
+    out.push_byte(0u8)
+    out.push_u32_le(0u32)
+    out.push_byte(0u8)
+    out.push_u32_le(raw_bytes.len().to_u32())
+    out.push_bytes(raw_bytes.view_of())
+    out.push_u32_le(warn.len().to_u32())
+    out.push_bytes(warn.view_of())
+    out
+}
+
+priv fn eng_parse_cmd_reply(out: [u8]) -> std.json.Value fails { BenchError } {
+    if out.len() < 23u64 {
+        fail berr("malformed engine command reply")
+    }
+    let resp_bytes = match eng_read_lp(out, 23u64) {
+        .Some(pair) => pair.0,
+        .None => fail berr("malformed engine command reply (missing response)")
+    }
+    let resp = j_parse_bytes(resp_bytes)?
+    if j_bool_at(resp, "ok") ?? false {
+        return j_get(resp, "result") ?? std.json.Value.Null
+    }
+    let errv: std.json.Value = match j_get(resp, "error") {
+        .Some(v) => v,
+        .None => .Null
+    }
+    let ecode: str = match j_get(errv, "code") {
+        .Some(v) => v.as_str() ?? "ERROR",
+        .None => "ERROR"
+    }
+    let msg: str = match j_get(errv, "message") {
+        .Some(v) => v.as_str() ?? "command failed",
+        .None => "command failed"
+    }
+    let hint: str = match j_get(errv, "fix_hint") {
+        .Some(v) => v.as_str() ?? "",
+        .None => ""
+    }
+    if hint.is_empty() {
+        fail berr("${ecode}: ${msg}")
+    }
+    fail berr("${ecode}: ${msg} | fix: ${hint}")
+}
+
+priv fn eng_new_bridge(runtime_dir: str, gpu: bool, session: str) -> (u64, str) needs { ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, BenchOs } fails { BenchError } {
+    let items = Vec.new<str>()
+    items.push("session")
+    items.push(session.clone())
+    // eng_new never binds a socket; it only validates UTF-8 and sun_path length (<= 100 bytes).
+    // Use a relative placeholder when the caller's TMPDIR (e.g. a nested test cohort dir) is long.
+    let sock_cand = path_join(runtime_dir, "s.sock")
+    let sock_path = if sock_cand.len() <= 100u64 { sock_cand } else { "s.sock" }
+    items.push("socket")
+    items.push(sock_path)
+    items.push("runtime_root")
+    items.push(runtime_dir.clone())
+    items.push("gpu_set")
+    items.push("1")
+    items.push("gpu")
+    items.push(eng_bool_str(gpu))
+    items.push("in_process_gpu")
+    items.push(eng_bool_str(gpu))
+    let opts = encode_bsl(items.view_of())
+    os_tmp_env_lock_save()?
+    let new_res = ba_host.eng_new(opts)
+    os_tmp_env_restore_unlock()
+    let (eng, out) = match new_res {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            let detail: str = if err.is_empty() { "engine initialization failed" } else { err }
+            fail berr(detail)
+        }
+    }
+    let ver_res: Result<str, BenchError> = try { .Ok(eng_parse_version(out)?) } catch { e => .Err(e) }
+    let version = match ver_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            ba_host.eng_free(eng)
+            fail e
+        }
+    }
+    (eng, version)
+}
+
+priv fn eng_dispatch_raw(eng: u64, req_id: str, cmd: str, params: std.json.Value) -> std.json.Value needs { ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    if eng == 0u64 {
+        fail berr("engine handle is zero")
+    }
+    let req_bin = eng_build_cmd_req(req_id, cmd, params)
+    let (rc, out, err) = ba_host.eng_exec_cmd(eng, req_bin.view_of(), 0u64)
+    if rc != 0i32 {
+        let detail: str = if err.is_empty() { "${cmd} failed (eng_exec_cmd rc ${rc})" } else { err }
+        fail berr(detail)
+    }
+    eng_parse_cmd_reply(out)?
+}
+
+priv fn eng_dispatch_set_frame(eng: u64, frame: i32) -> std.json.Value needs { ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    if eng == 0u64 {
+        fail berr("engine handle is zero")
+    }
+    let req = Vec.with_capacity<u8>(16u64)
+    req.push_byte(3u8)
+    req.push_u32_le(frame.to_u32())
+    req.push_byte(0u8)
+    req.push_u32_le(0u32)
+    req.push_u32_le(0u32)
+    let (rc, out, err) = ba_host.eng_exec_cmd(eng, req.view_of(), 0u64)
+    if rc != 0i32 {
+        let detail: str = if err.is_empty() { "scene.set_frame failed (eng_exec_cmd rc ${rc})" } else { err }
+        fail berr(detail)
+    }
+    eng_parse_cmd_reply(out)?
+}
+
+priv fn eng_gpu_info(gpu: bool) -> std.json.Value {
+    let o = std.json.object()
+    o.push("enabled", j_bool(gpu))
+    o.push("backend", j_str(if gpu { "lazy" } else { "NONE" }))
+    o.push("device", .Null)
+    o.finish()
+}
+
+priv fn eng_build_job_bin(job_id: str, cmd: str, params: std.json.Value, req_id: str, ext: str, total_frames: i32) -> Vec<u8> {
+    let params_bytes = std.bytes.of_str(j_encode(params))
+    let out = Vec.with_capacity<u8>(64u64 + job_id.len() + cmd.len() + params_bytes.len() + req_id.len() + ext.len())
+    out.push_byte(0u8)
+    eng_push_lp_str(mut out, job_id)
+    eng_push_lp_str(mut out, cmd)
+    out.push_u32_le(params_bytes.len().to_u32())
+    out.push_bytes(params_bytes.view_of())
+    eng_push_lp_str(mut out, req_id)
+    eng_push_lp_str(mut out, ext)
+    out.push_u32_le(total_frames.to_u32())
+    out
+}
+
+priv fn eng_dispatch_job_raw(eng: u64, job_id: str, req_id: str, cmd: str, params: std.json.Value, counter_id: u64) -> std.json.Value needs { ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, BenchOs } fails { BenchError } {
+    if eng == 0u64 {
+        fail berr("engine handle is zero")
+    }
+    let job_bin = eng_build_job_bin(job_id, cmd, params, req_id, "", 0i32)
+    let (rc, out, err) = ba_host.eng_exec_job(eng, job_bin.view_of(), 0u64, BenchOs.progress_tramp_addr(), counter_id)
+    if rc != 0i32 {
+        let detail: str = if err.is_empty() { "${cmd} job failed (eng_exec_job rc ${rc})" } else { err }
+        fail berr(detail)
+    }
+    if out.len() < 13u64 {
+        fail berr("malformed engine job reply")
+    }
+    let outcome = out[0u64]
+    let payload = match eng_read_lp(out, 13u64) {
+        .Some(pair) => pair.0,
+        .None => fail berr("malformed engine job reply (missing payload)")
+    }
+    if outcome == 0u8 {
+        return j_parse_bytes(payload)?
+    }
+    if outcome == 2u8 {
+        let msg = std.text.from_utf8_lossy(payload)
+        fail berr("JOB_CANCELLED: ${msg}")
+    }
+    let items = decode_bsl(payload)
+    if items.len() >= 3u64 {
+        let code = items[0]
+        let msg = items[1]
+        let hint = items[2]
+        if hint.is_empty() {
+            fail berr("${code}: ${msg}")
+        }
+        fail berr("${code}: ${msg} | fix: ${hint}")
+    }
+    let raw = std.text.from_utf8_lossy(payload)
+    fail berr("job failed (outcome ${outcome}): ${raw}")
+}
+
+// --- scene FFI helpers ----------------------------------------------------------------------
+
+priv fn eng_scene_open_native(path: str) -> u64 needs { BenchFfi } fails { BenchError } {
+    let id: u64 = 0u64
+    let st = provide { std.mem.Arena } {
+        BenchFfi.scene_open_native(eng_cstr(path)?, mut id)
+    }
+    eng_check(st, "ba_scene_open_native")?
+    if id == 0u64 {
+        fail berr("ba_scene_open_native returned a zero handle")
+    }
+    id
+}
+
+priv fn eng_scene_save(sc: u64, path: str) -> () needs { BenchFfi } fails { BenchError } {
+    let st = provide { std.mem.Arena } {
+        BenchFfi.scene_save_blend(sc, eng_cstr(path)?)
+    }
+    eng_check(st, "ba_scene_save_blend")?
+}
+
+priv fn eng_scene_info(sc: u64) -> BaSceneInfo needs { BenchFfi } fails { BenchError } {
+    let info = BaSceneInfo {}
+    let st = BenchFfi.scene_info(sc, mut info)
+    eng_check(st, "ba_scene_info")?
+    info
+}
+
+priv fn eng_scene_add_mesh(sc: u64, name: str, verts_xyz: [f32], tris: [u32]) -> u32 needs { BenchFfi } fails { BenchError } {
+    if verts_xyz.len() % 3u64 != 0u64 {
+        fail berr("mesh '${name}' vertex array length ${verts_xyz.len()} is not a multiple of 3")
+    }
+    if tris.len() % 3u64 != 0u64 {
+        fail berr("mesh '${name}' triangle index array length ${tris.len()} is not a multiple of 3")
+    }
+    let vcount = verts_xyz.len() / 3u64
+    let tcount = tris.len() / 3u64
+    if vcount < 3u64 || tcount < 1u64 {
+        fail berr("mesh '${name}' needs at least 3 vertices and 1 triangle")
+    }
+    let id: u32 = 0u32
+    let st = provide { std.mem.Arena } {
+        BenchFfi.scene_add_mesh(sc, eng_cstr(name)?, verts_xyz, std.ffi.CSize.from_u64(vcount), tris, std.ffi.CSize.from_u64(tcount), mut id)
+    }
+    eng_check(st, "ba_scene_add_mesh")?
+    id
+}
+
+priv fn eng_scene_set_shading(sc: u64, id: u32, degrees: f32) -> () needs { BenchFfi } fails { BenchError } {
+    let st = BenchFfi.scene_shading(sc, id, degrees)
+    eng_check(st, "ba_scene_shading")?
+}
+
+priv fn eng_scene_set_transform(sc: u64, id: u32, loc: [f32; 3], rot: [f32; 3], scale: [f32; 3]) -> () needs { BenchFfi } fails { BenchError } {
+    let trs: [f32; 9] = [
+        loc[0], loc[1], loc[2],
+        rot[0], rot[1], rot[2],
+        scale[0], scale[1], scale[2],
+    ]
+    let st = BenchFfi.scene_set_transform(sc, id, trs)
+    eng_check(st, "ba_scene_set_transform")?
+}
+
+priv fn eng_scene_pose(sc: u64, id: u32, channel: u32, frame: u32, x: f32, y: f32, z: f32) -> () needs { BenchFfi } fails { BenchError } {
+    let st = BenchFfi.scene_pose(sc, id, channel, frame, x, y, z)
+    eng_check(st, "ba_scene_pose")?
+}
+
+priv fn eng_scene_add_camera(sc: u64, name: str, eye: [f32; 3], target: [f32; 3], lens_mm: f32, make_active: bool) -> u32 needs { BenchFfi } fails { BenchError } {
+    let cam = Camera { eye: eye, target: target, lens_mm: lens_mm }
+    let cams: [Camera; 1] = [cam]
+    let id: u32 = 0u32
+    let st = provide { std.mem.Arena } {
+        BenchFfi.camera_add(sc, eng_cstr(name)?, cams, mut id)
+    }
+    eng_check(st, "ba_camera_add")?
+    if make_active {
+        let st2 = BenchFfi.camera_set_active(sc, id)
+        eng_check(st2, "ba_camera_set_active")?
+    }
+    id
+}
+
+priv fn eng_scene_shot(sc: u64, frame: u32, name: str, eye: [f32; 3], target: [f32; 3], lens_mm: f32) -> () needs { BenchFfi } fails { BenchError } {
+    let cam = Camera { eye: eye, target: target, lens_mm: lens_mm }
+    let cams: [Camera; 1] = [cam]
+    let st = provide { std.mem.Arena } {
+        BenchFfi.scene_shot(sc, frame, eng_cstr(name)?, cams)
+    }
+    eng_check(st, "ba_scene_shot")?
+}
+
+priv fn eng_scene_add_light(sc: u64, pos: [f32; 3], energy: f32, size: f32) -> u32 needs { BenchFfi } fails { BenchError } {
+    let lamp = Light { kind: 1u32, eye: pos, energy: energy, size: size }
+    let lamps: [Light; 1] = [lamp]
+    let id: u32 = 0u32
+    let st = BenchFfi.scene_add_light(sc, lamps, mut id)
+    eng_check(st, "ba_scene_add_light")?
+    id
+}
+
+priv fn eng_scene_add_named_light(sc: u64, name: str, pos: [f32; 3], energy: f32, size: f32) -> u32 needs { BenchFfi } fails { BenchError } {
+    if name == "Light" {
+        return eng_scene_add_light(sc, pos, energy, size)?
+    }
+    let lid = eng_scene_add_light(sc, pos, energy, size)?
+    let obj_id: u32 = 0u32
+    let st0 = BenchFfi.light_as_object(sc, lid, mut obj_id)
+    eng_check(st0, "ba_light_as_object")?
+    let copied: u32 = 0u32
+    let st1 = provide { std.mem.Arena } {
+        BenchFfi.object_duplicate(sc, obj_id, eng_cstr(name)?, 1u32, mut copied)
+    }
+    eng_check(st1, "ba_object_duplicate")?
+    let st2 = BenchFfi.object_delete(sc, obj_id)
+    eng_check(st2, "ba_object_delete")?
+    let new_lid: u32 = 0u32
+    let st3 = provide { std.mem.Arena } {
+        BenchFfi.light_find(sc, eng_cstr(name)?, mut new_lid)
+    }
+    eng_check(st3, "ba_light_find")?
+    new_lid
+}
+
+priv fn eng_scene_add_material(sc: u64, name: str, r: f32, g: f32, b: f32) -> u32 needs { BenchFfi } fails { BenchError } {
+    let spec = Pbr { base_color: [r, g, b] }
+    let specs: [Pbr; 1] = [spec]
+    let id: u32 = 0u32
+    let st = provide { std.mem.Arena } {
+        BenchFfi.scene_pbr(sc, eng_cstr(name)?, specs, mut id)
+    }
+    eng_check(st, "ba_scene_pbr")?
+    id
+}
+
+priv fn eng_scene_object_ids(sc: u64) -> Vec<u32> needs { BenchFfi } fails { BenchError } {
+    let ids = Vec.filled(64u64, 0u32)
+    let n: u64 = 0u64
+    let st = provide { std.mem.Arena } {
+        BenchFfi.scene_objects(sc, eng_cstr("*")?, mut std.Vec.view_of_mut(mut ids), mut n)
+    }
+    if st == BA_BUFFER_TOO_SMALL {
+        let cap = if n < 1u64 { 1u64 } else { n }
+        ids = Vec.filled(cap, 0u32)
+        let st2 = provide { std.mem.Arena } {
+            BenchFfi.scene_objects(sc, eng_cstr("*")?, mut std.Vec.view_of_mut(mut ids), mut n)
+        }
+        eng_check(st2, "ba_scene_objects")?
+    } else {
+        eng_check(st, "ba_scene_objects")?
+    }
+    ids.truncate(n)
+    ids
+}
+
+priv fn eng_scene_material_ids(sc: u64) -> Vec<u32> needs { BenchFfi } fails { BenchError } {
+    let ids = Vec.filled(64u64, 0u32)
+    let n: u64 = 0u64
+    let st = BenchFfi.scene_materials(sc, mut std.Vec.view_of_mut(mut ids), mut n)
+    if st == BA_BUFFER_TOO_SMALL {
+        let cap = if n < 1u64 { 1u64 } else { n }
+        ids = Vec.filled(cap, 0u32)
+        let st2 = BenchFfi.scene_materials(sc, mut std.Vec.view_of_mut(mut ids), mut n)
+        eng_check(st2, "ba_scene_materials")?
+    } else {
+        eng_check(st, "ba_scene_materials")?
+    }
+    ids.truncate(n)
+    ids
+}
+
+priv fn eng_object_name(sc: u64, id: u32) -> str needs { BenchFfi } fails { BenchError } {
+    let buf = Vec.filled(64u64, 0u8)
+    let n: u64 = 0u64
+    let st = BenchFfi.object_name(sc, id, mut std.Vec.view_of_mut(mut buf), mut n)
+    if st == BA_BUFFER_TOO_SMALL {
+        let cap = if n < 1u64 { 1u64 } else { n }
+        buf = Vec.filled(cap, 0u8)
+        let st2 = BenchFfi.object_name(sc, id, mut std.Vec.view_of_mut(mut buf), mut n)
+        eng_check(st2, "ba_object_name")?
+    } else {
+        eng_check(st, "ba_object_name")?
+    }
+    buf.truncate(n)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn eng_material_name(sc: u64, id: u32) -> str needs { BenchFfi } fails { BenchError } {
+    let buf = Vec.filled(64u64, 0u8)
+    let n: u64 = 0u64
+    let st = BenchFfi.material_name(sc, id, mut std.Vec.view_of_mut(mut buf), mut n)
+    if st == BA_BUFFER_TOO_SMALL {
+        let cap = if n < 1u64 { 1u64 } else { n }
+        buf = Vec.filled(cap, 0u8)
+        let st2 = BenchFfi.material_name(sc, id, mut std.Vec.view_of_mut(mut buf), mut n)
+        eng_check(st2, "ba_material_name")?
+    } else {
+        eng_check(st, "ba_material_name")?
+    }
+    buf.truncate(n)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+// --- hooks ----------------------------------------------------------------------------------
+
+pub fn engine_init_hooks() needs { ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    ba_host.install_cp_hook(ba_supervisor.cp_hook_tramp_addr(), 0u64)
+}
+
+// --- BenchEngine ----------------------------------------------------------------------------
+
+pub struct BenchEngine {
+    pub eng_handle: u64
+    pub scene_handle: u64
+    pub gpu: bool
+    pub blender_version: str
+    pub runtime_dir: str
+    pub own_runtime: bool
+    pub scene_blend_path: str
+    pub scene_dirty: bool
+    pub req_seq: u64
+    pub current_render_engine: str
+}
+
+pub fn BenchEngine.init_default(gpu: bool) -> BenchEngine needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } fails { BenchError } {
+    engine_init_hooks()
+    let base = eng_temp_base()
+    let runtime_dir = fs_mkdtemp(base, "bb-")?
+    let scene_path = path_join(runtime_dir, "scene.blend")
+    let eng_handle: u64 = 0u64
+    let body_res: Result<(str, u64), BenchError> = try {
+        let (eng, version) = eng_new_bridge(runtime_dir, gpu, "bench")?
+        eng_handle = eng
+        let rp = std.json.object()
+        rp.push("width", j_i64(320i64))
+        rp.push("height", j_i64(180i64))
+        rp.push("samples", j_i64(4i64))
+        rp.push("fps", j_i64(24i64))
+        let _ = eng_dispatch_raw(eng, "b0", "session.reset", rp.finish())?
+        let sp = std.json.object()
+        sp.push("path", j_str(scene_path))
+        sp.push("compress", j_bool(false))
+        let _ = eng_dispatch_raw(eng, "b1", "session.save", sp.finish())?
+        let scene = eng_scene_open_native(scene_path)?
+        .Ok((version, scene))
+    } catch { e => .Err(e) }
+    match body_res {
+        .Ok((version, scene)) => BenchEngine {
+            eng_handle: eng_handle
+            scene_handle: scene
+            gpu: gpu
+            blender_version: version
+            runtime_dir: runtime_dir
+            own_runtime: true
+            scene_blend_path: scene_path
+            scene_dirty: false
+            req_seq: 0u64
+            current_render_engine: ""
+        },
+        .Err(e) => {
+            if eng_handle != 0u64 {
+                ba_host.eng_free(eng_handle)
+            }
+            fs_remove_tree(runtime_dir)
+            fail e
+        }
+    }
+}
+
+pub fn BenchEngine.probe_init_only(gpu: bool) -> (f64, str, std.json.Value) needs { BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    let base = eng_temp_base()
+    let runtime_dir = fs_mkdtemp(base, "bb-")?
+    let eng_handle: u64 = 0u64
+    let res: Result<(f64, str), BenchError> = try {
+        let t0 = now_mono_ns()
+        let (eng, version) = eng_new_bridge(runtime_dir, gpu, "probe")?
+        let init_ms = (now_mono_ns() - t0).to_f64() / 1_000_000.0f64
+        eng_handle = eng
+        .Ok((init_ms, version))
+    } catch { e => .Err(e) }
+    if eng_handle != 0u64 {
+        ba_host.eng_free(eng_handle)
+    }
+    fs_remove_tree(runtime_dir)
+    match res {
+        .Ok(pair) => (pair.0, pair.1, eng_gpu_info(gpu)),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn BenchEngine.close(mut e: BenchEngine) needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } {
+    if e.scene_handle != 0u64 {
+        let _ = BenchFfi.scene_free(e.scene_handle)
+        e.scene_handle = 0u64
+    }
+    if e.eng_handle != 0u64 {
+        ba_host.eng_free(e.eng_handle)
+        e.eng_handle = 0u64
+    }
+    if e.own_runtime && !e.runtime_dir.is_empty() {
+        fs_remove_tree(e.runtime_dir)
+    }
+}
+
+pub fn BenchEngine.version(e: BenchEngine) -> str {
+    e.blender_version.clone()
+}
+
+pub fn BenchEngine.gpu_info(e: BenchEngine) -> std.json.Value {
+    eng_gpu_info(e.gpu)
+}
+
+pub fn BenchEngine.sync_to_bridge(mut e: BenchEngine) needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    if !e.scene_dirty {
+        return
+    }
+    if e.scene_handle == 0u64 {
+        fail berr("sync_to_bridge: scene handle is zero")
+    }
+    eng_scene_save(e.scene_handle, e.scene_blend_path)?
+    let op = std.json.object()
+    op.push("path", j_str(e.scene_blend_path))
+    let id = "b-${e.req_seq}"
+    e.req_seq = e.req_seq + 1u64
+    let _ = eng_dispatch_raw(e.eng_handle, id, "session.open", op.finish())?
+    e.scene_dirty = false
+}
+
+pub fn BenchEngine.dispatch(mut e: BenchEngine, cmd: str, params: std.json.Value) -> std.json.Value needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    if e.scene_dirty {
+        e.sync_to_bridge()?
+    }
+    let id = "b-${e.req_seq}"
+    e.req_seq = e.req_seq + 1u64
+    eng_dispatch_raw(e.eng_handle, id, cmd, params)?
+}
+
+pub fn BenchEngine.dispatch_job(mut e: BenchEngine, job_id: str, cmd: str, params: std.json.Value, counter_id: u64) -> std.json.Value needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, BenchOs } fails { BenchError } {
+    if e.scene_dirty {
+        e.sync_to_bridge()?
+    }
+    let id = "b-${e.req_seq}"
+    e.req_seq = e.req_seq + 1u64
+    eng_dispatch_job_raw(e.eng_handle, job_id, id, cmd, params, counter_id)?
+}
+
+pub fn BenchEngine.file_reset(mut e: BenchEngine, width: i32, height: i32, samples: i32, fps: i32) -> () needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    let rp = std.json.object()
+    rp.push("width", j_i64(width.to_i64()))
+    rp.push("height", j_i64(height.to_i64()))
+    rp.push("samples", j_i64(samples.to_i64()))
+    rp.push("fps", j_i64(fps.to_i64()))
+    let id = "b-${e.req_seq}"
+    e.req_seq = e.req_seq + 1u64
+    let _ = eng_dispatch_raw(e.eng_handle, id, "session.reset", rp.finish())?
+    let sp = std.json.object()
+    sp.push("path", j_str(e.scene_blend_path))
+    sp.push("compress", j_bool(false))
+    let sid = "b-${e.req_seq}"
+    e.req_seq = e.req_seq + 1u64
+    let _ = eng_dispatch_raw(e.eng_handle, sid, "session.save", sp.finish())?
+    if e.scene_handle != 0u64 {
+        let _ = BenchFfi.scene_free(e.scene_handle)
+        e.scene_handle = 0u64
+    }
+    e.scene_handle = eng_scene_open_native(e.scene_blend_path)?
+    e.scene_dirty = false
+}
+
+pub fn BenchEngine.file_open(mut e: BenchEngine, path: str) -> i32 needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    let op = std.json.object()
+    op.push("path", j_str(path))
+    let id = "b-${e.req_seq}"
+    e.req_seq = e.req_seq + 1u64
+    let res = eng_dispatch_raw(e.eng_handle, id, "session.open", op.finish())?
+    let count = j_u64_at(res, "object_count") ?? 0u64
+    if e.scene_handle != 0u64 {
+        let _ = BenchFfi.scene_free(e.scene_handle)
+        e.scene_handle = 0u64
+    }
+    e.scene_handle = eng_scene_open_native(path)?
+    e.scene_dirty = false
+    count.to_i32()
+}
+
+pub fn BenchEngine.file_open_copy(mut e: BenchEngine, path: str) -> i32 needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    e.file_open(path)?
+}
+
+pub fn BenchEngine.file_save_exact(mut e: BenchEngine, path: str) -> u64 needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } fails { BenchError } {
+    if e.scene_dirty {
+        e.sync_to_bridge()?
+    }
+    let sp = std.json.object()
+    sp.push("path", j_str(path))
+    sp.push("compress", j_bool(false))
+    let id = "b-${e.req_seq}"
+    e.req_seq = e.req_seq + 1u64
+    let res = eng_dispatch_raw(e.eng_handle, id, "session.save", sp.finish())?
+    match j_u64_at(res, "bytes") {
+        .Some(n) => n,
+        .None => fs_file_len(path)?
+    }
+}
+
+pub fn BenchEngine.set_render_engine(mut e: BenchEngine, engine_name: str) -> () needs { BenchFfi } fails { BenchError } {
+    let st = provide { std.mem.Arena } {
+        BenchFfi.scene_set_render_engine(e.scene_handle, eng_cstr(engine_name)?)
+    }
+    eng_check(st, "ba_scene_set_render_engine")?
+    e.current_render_engine = eng_canonical_engine(engine_name)
+    e.scene_dirty = true
+}
+
+pub fn BenchEngine.depsgraph_update(mut e: BenchEngine) -> () needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    if e.scene_dirty {
+        e.sync_to_bridge()?
+    }
+    let info = eng_scene_info(e.scene_handle)?
+    if info.frame_current >= 0i32 {
+        let st = BenchFfi.scene_frame(e.scene_handle, info.frame_current.to_u32())
+        eng_check(st, "ba_scene_frame")?
+    } else {
+        let _ = eng_dispatch_set_frame(e.eng_handle, info.frame_current)?
+    }
+    let _ = eng_scene_info(e.scene_handle)?
+}
+
+pub fn BenchEngine.scene_inspect_json(mut e: BenchEngine) -> str needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    let p = std.json.object()
+    p.push("detail", j_bool(true))
+    let res = e.dispatch("scene.inspect", p.finish())?
+    j_encode(res)
+}
+
+pub fn BenchEngine.object_world_pos(mut e: BenchEngine, name: str, frame: i32) -> [f64; 3] needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    let p = std.json.object()
+    p.push("name", j_str(name))
+    p.push("frame", j_i64(frame.to_i64()))
+    let res = e.dispatch("scene.object_inspect", p.finish())?
+    let .Some(wm) = j_get(res, "world_matrix") else {
+        fail berr("scene.object_inspect returned no world_matrix for '${name}'")
+    }
+    let .Some(r0) = j_at(wm, 0u64) else { fail berr("world_matrix is missing row 0") }
+    let .Some(r1) = j_at(wm, 1u64) else { fail berr("world_matrix is missing row 1") }
+    let .Some(r2) = j_at(wm, 2u64) else { fail berr("world_matrix is missing row 2") }
+    let x = match j_at(r0, 3u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    let y = match j_at(r1, 3u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    let z = match j_at(r2, 3u64) { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    [x, y, z]
+}
+
+priv fn bench_engine_object_count(mut e: BenchEngine) -> u64 needs { BenchFfi } fails { BenchError } {
+    let info = eng_scene_info(e.scene_handle)?
+    info.object_count.to_u64()
+}
+
+pub fn BenchEngine.add_mesh_object(mut e: BenchEngine, name: str, verts_xyz: [f32], tri_indices: [u32], smooth: bool) -> u32 needs { BenchFfi } fails { BenchError } {
+    let id = eng_scene_add_mesh(e.scene_handle, name, verts_xyz, tri_indices)?
+    let deg: f32 = if smooth { 180.0f32 } else { -1.0f32 }
+    eng_scene_set_shading(e.scene_handle, id, deg)?
+    e.scene_dirty = true
+    id
+}
+
+pub fn BenchEngine.add_empty_object(mut e: BenchEngine, name: str) -> u32 needs { BenchFfi } fails { BenchError } {
+    let verts: [f32; 9] = [0.0f32, 0.0f32, 0.0f32, 0.001f32, 0.0f32, 0.0f32, 0.0f32, 0.001f32, 0.0f32]
+    let tris: [u32; 3] = [0u32, 1u32, 2u32]
+    let id = eng_scene_add_mesh(e.scene_handle, name, verts, tris)?
+    let st = BenchFfi.object_set_hidden(e.scene_handle, id, 1u32)
+    eng_check(st, "ba_object_set_hidden")?
+    e.scene_dirty = true
+    id
+}
+
+pub fn BenchEngine.set_transform(mut e: BenchEngine, obj_id: u32, loc: [f32; 3], rot: [f32; 3], scale: [f32; 3]) -> () needs { BenchFfi } fails { BenchError } {
+    eng_scene_set_transform(e.scene_handle, obj_id, loc, rot, scale)?
+    e.scene_dirty = true
+}
+
+pub fn BenchEngine.add_camera(mut e: BenchEngine, name: str, eye: [f32; 3], target: [f32; 3], lens_mm: f32, make_active: bool) -> u32 needs { BenchFfi } fails { BenchError } {
+    let id = eng_scene_add_camera(e.scene_handle, name, eye, target, lens_mm, make_active)?
+    e.scene_dirty = true
+    id
+}
+
+pub fn BenchEngine.add_point_light(mut e: BenchEngine, name: str, pos: [f32; 3], energy: f32, radius: f32) -> u32 needs { BenchFfi } fails { BenchError } {
+    let id = eng_scene_add_named_light(e.scene_handle, name, pos, energy, radius)?
+    e.scene_dirty = true
+    id
+}
+
+pub fn BenchEngine.set_custom_prop(mut e: BenchEngine, object: str, prop: str, value: f64) -> () needs { BenchFfi } fails { BenchError } {
+    let _ = native_scene_find_object(e.scene_handle, object)?
+    let data = Vec.with_capacity<u8>(8u64)
+    data.push_u64_le(std.f64.to_bits(value))
+    let st = provide { std.mem.Arena } {
+        let ent = eng_cstr(object)?
+        let slot = eng_cstr(prop)?
+        BenchFfi.ext_state_set(e.scene_handle, ent, slot, data.view_of())
+    }
+    eng_check(st, "ba_ext_state_set")?
+    e.scene_dirty = true
+}
+
+priv fn bench_engine_get_custom_prop(mut e: BenchEngine, object: str, prop: str) -> f64 needs { BenchFfi } fails { BenchError } {
+    let _ = native_scene_find_object(e.scene_handle, object)?
+    let buf = Vec.filled(8u64, 0u8)
+    let n: u64 = 0u64
+    let st = provide { std.mem.Arena } {
+        let ent = eng_cstr(object)?
+        let slot = eng_cstr(prop)?
+        BenchFfi.ext_state_get(e.scene_handle, ent, slot, mut std.Vec.view_of_mut(mut buf), mut n)
+    }
+    if st != BA_OK || n < 8u64 {
+        return 0.0f64
+    }
+    std.f64.from_bits(std.bytes.load_u64_le(buf.view_of(), 0u64))
+}
+
+pub fn BenchEngine.checkpoint(mut e: BenchEngine) -> str needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } fails { BenchError } {
+    let id = "b-${e.req_seq}"
+    e.req_seq = e.req_seq + 1u64
+    let path = path_join(e.runtime_dir, "ckpt-${id}.blend")
+    let _ = e.file_save_exact(path.clone())?
+    path
+}
+
+pub fn BenchEngine.restore(mut e: BenchEngine, ckpt: str) -> () needs { BenchFfi, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, std.sys.Fs } fails { BenchError } {
+    if !fs_exists(ckpt) {
+        fail berr("checkpoint '${ckpt}' does not exist")
+    }
+    let _ = e.file_open(ckpt)?
+}
+
+// --- Cycles device activation (port of ba_commands::handlers::render) -----------------------
+
+priv fn eng_cycles_candidates(device: str, gpu: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    if !gpu {
+        out.push("CPU")
+        return out
+    }
+    if device == "AUTO" {
+        out.push("OPTIX")
+        out.push("CUDA")
+        out.push("HIP")
+        out.push("ONEAPI")
+        out.push("METAL")
+        out.push("CPU")
+        return out
+    }
+    out.push(device.clone())
+    out
+}
+
+priv fn eng_probe_cycles_device(device: str, gpu: bool) -> Result<str, str> {
+    if device == "CPU" {
+        return .Ok("{\"compute_device_type\":\"NONE\",\"scene_device\":\"CPU\",\"gpu_devices_enabled\":0}")
+    }
+    if !gpu {
+        return .Err("GPU rendering is disabled for this session")
+    }
+    let supported: bool = if device == "METAL" {
+        std.os.macos()
+    } else if device == "OPTIX" || device == "CUDA" || device == "HIP" {
+        !std.os.macos()
+    } else {
+        return .Err("Unknown Cycles compute device '${device}'")
+    }
+    if !supported {
+        return .Err("No Cycles ${device} GPU devices available on this platform")
+    }
+    .Ok("{\"compute_device_type\":\"${device}\",\"scene_device\":\"GPU\",\"gpu_devices_enabled\":1}")
+}
+
+pub fn activate_cycles_device(gpu: bool, device: str) -> (str, str) fails { BenchError } {
+    let upper = std.text.upper(device)
+    let candidates = eng_cycles_candidates(upper, gpu)
+    let _refused = Vec.new<str>()
+    let last_err: str = ""
+    let chosen: str = ""
+    let raw: str = ""
+    let found: bool = for cand in candidates {
+        match eng_probe_cycles_device(cand, gpu) {
+            .Ok(r) => {
+                chosen = cand.clone()
+                raw = r
+                break true
+            },
+            .Err(e) => {
+                _refused.push("${cand}: ${e}")
+                last_err = e
+            }
+        }
+    } else {
+        false
+    }
+    if !found {
+        if last_err.is_empty() {
+            fail berr("no Cycles device candidate accepted")
+        }
+        fail berr(last_err)
+    }
+    (chosen, raw)
+}
+
+// --- deterministic factory .blend bytes ----------------------------------------------------
+
+priv fn make_factory_blend_bytes() -> Vec<u8> needs { ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, BenchOs, std.sys.Fs, std.sys.Env } fails { BenchError } {
+    let base = eng_temp_base()
+    let runtime_dir = fs_mkdtemp(base, "bb-")?
+    let blend_path = path_join(runtime_dir, "factory.blend")
+    let open_res: Result<(u64, str), BenchError> = try {
+        .Ok(eng_new_bridge(runtime_dir, false, "factory")?)
+    } catch { e => .Err(e) }
+    let eng = match open_res {
+        .Ok((h, _version)) => h,
+        .Err(e) => {
+            fs_remove_tree(runtime_dir)
+            fail e
+        }
+    }
+    let body_res: Result<Vec<u8>, BenchError> = try {
+        let rp = std.json.object()
+        rp.push("width", j_i64(256i64))
+        rp.push("height", j_i64(192i64))
+        rp.push("samples", j_i64(8i64))
+        rp.push("fps", j_i64(24i64))
+        let _ = eng_dispatch_raw(eng, "f0", "session.reset", rp.finish())?
+        let sp = std.json.object()
+        sp.push("path", j_str(blend_path))
+        sp.push("compress", j_bool(false))
+        let _ = eng_dispatch_raw(eng, "f1", "session.save", sp.finish())?
+        .Ok(fs_read(blend_path)?)
+    } catch { e => .Err(e) }
+    ba_host.eng_free(eng)
+    fs_remove_tree(runtime_dir)
+    let bytes = match body_res {
+        .Ok(b) => b,
+        .Err(e) => fail e,
+    }
+    let view = bytes.view_of()
+    if view.len() < 7u64
+        || view[0] != 66u8 || view[1] != 76u8 || view[2] != 69u8
+        || view[3] != 78u8 || view[4] != 68u8 || view[5] != 69u8
+        || view[6] != 82u8 {
+        fail berr("factory blend bytes do not start with BLENDER")
+    }
+    bytes
+}
+
+// --- native-scene helpers for building real .blend fixtures --------------------------------
+
+pub fn native_scene_new_blank(tmp_dir: str) -> u64 needs { BenchFfi, BenchOs, std.sys.Fs, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv } fails { BenchError } {
+    let base = eng_abs_path(tmp_dir)
+    let runtime_dir = fs_mkdtemp(base, "bb-")?
+    let blend_path = path_join(runtime_dir, "blank.blend")
+    let eng_handle: u64 = 0u64
+    let sc_res: Result<u64, BenchError> = try {
+        let (eng, _version) = eng_new_bridge(runtime_dir, false, "blank")?
+        eng_handle = eng
+        let rp = std.json.object()
+        rp.push("width", j_i64(320i64))
+        rp.push("height", j_i64(180i64))
+        rp.push("samples", j_i64(4i64))
+        rp.push("fps", j_i64(24i64))
+        let _ = eng_dispatch_raw(eng, "n0", "session.reset", rp.finish())?
+        let sp = std.json.object()
+        sp.push("path", j_str(blend_path))
+        sp.push("compress", j_bool(false))
+        let _ = eng_dispatch_raw(eng, "n1", "session.save", sp.finish())?
+        let sc = eng_scene_open_native(blend_path)?
+        .Ok(sc)
+    } catch { e => .Err(e) }
+    if eng_handle != 0u64 {
+        ba_host.eng_free(eng_handle)
+    }
+    let sc = match sc_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            fs_remove_tree(runtime_dir)
+            fail e
+        }
+    }
+    fs_remove_tree(runtime_dir)
+    sc
+}
+
+pub fn native_scene_open(path: str) -> u64 needs { BenchFfi } fails { BenchError } {
+    eng_scene_open_native(path)?
+}
+
+priv fn native_scene_save(sc: u64, path: str) -> () needs { BenchFfi } fails { BenchError } {
+    eng_scene_save(sc, path)?
+}
+
+pub fn native_scene_close(sc: u64) needs { BenchFfi } {
+    if sc != 0u64 {
+        let _ = BenchFfi.scene_free(sc)
+    }
+}
+
+priv fn native_scene_add_mesh(sc: u64, name: str, verts: [f32], tris: [u32]) -> u32 needs { BenchFfi } fails { BenchError } {
+    eng_scene_add_mesh(sc, name, verts, tris)?
+}
+
+priv fn native_scene_add_box(sc: u64, name: str, sx: f32, sy: f32, sz: f32) -> u32 needs { BenchFfi } fails { BenchError } {
+    let hx = sx * 0.5f32
+    let hy = sy * 0.5f32
+    let hz = sz * 0.5f32
+    let verts: [f32; 24] = [
+        0.0f32 - hx, 0.0f32 - hy, 0.0f32 - hz,
+        hx, 0.0f32 - hy, 0.0f32 - hz,
+        hx, hy, 0.0f32 - hz,
+        0.0f32 - hx, hy, 0.0f32 - hz,
+        0.0f32 - hx, 0.0f32 - hy, hz,
+        hx, 0.0f32 - hy, hz,
+        hx, hy, hz,
+        0.0f32 - hx, hy, hz,
+    ]
+    let tris: [u32; 36] = [
+        0u32, 2u32, 1u32, 0u32, 3u32, 2u32,
+        4u32, 5u32, 6u32, 4u32, 6u32, 7u32,
+        0u32, 1u32, 5u32, 0u32, 5u32, 4u32,
+        1u32, 2u32, 6u32, 1u32, 6u32, 5u32,
+        2u32, 3u32, 7u32, 2u32, 7u32, 6u32,
+        3u32, 0u32, 4u32, 3u32, 4u32, 7u32,
+    ]
+    eng_scene_add_mesh(sc, name, verts, tris)?
+}
+
+priv fn native_scene_parent(sc: u64, child: u32, parent: u32) -> () needs { BenchFfi } fails { BenchError } {
+    let st = BenchFfi.scene_parent(sc, child, parent)
+    eng_check(st, "ba_scene_parent")?
+}
+
+priv fn native_scene_link_asset(sc: u64, blend_path: str, name: str, make_override: bool) -> Vec<u32> needs { BenchFfi } fails { BenchError } {
+    let ids = Vec.filled(64u64, 0u32)
+    let n: u64 = 0u64
+    let flag: u32 = if make_override { 1u32 } else { 0u32 }
+    provide { std.mem.Arena } {
+        let bp = eng_cstr(blend_path)?
+        let nm = eng_cstr(name)?
+        let st = BenchFfi.scene_link_asset(sc, bp, nm, flag, mut std.Vec.view_of_mut(mut ids), mut n)
+        if st == BA_BUFFER_TOO_SMALL {
+            let cap = if n < 1u64 { 1u64 } else { n }
+            ids = Vec.filled(cap, 0u32)
+            let st2 = BenchFfi.scene_link_asset(sc, bp, nm, flag, mut std.Vec.view_of_mut(mut ids), mut n)
+            eng_check(st2, "ba_scene_link_asset")?
+        } else {
+            eng_check(st, "ba_scene_link_asset")?
+        }
+    }
+    ids.truncate(n)
+    ids
+}
+
+priv fn native_scene_key_loc(sc: u64, obj: u32, frame: u32, x: f32, y: f32, z: f32) -> () needs { BenchFfi } fails { BenchError } {
+    eng_scene_pose(sc, obj, 3u32, frame, x, y, z)?
+}
+
+pub fn native_scene_set_loc(sc: u64, obj: u32, x: f32, y: f32, z: f32) -> () needs { BenchFfi } fails { BenchError } {
+    eng_scene_pose(sc, obj, 0u32, 0u32, x, y, z)?
+}
+
+priv fn native_scene_shot(sc: u64, frame: u32, name: str, eye: [f32; 3], target: [f32; 3], lens_mm: f32) -> () needs { BenchFfi } fails { BenchError } {
+    eng_scene_shot(sc, frame, name, eye, target, lens_mm)?
+}
+
+priv fn native_scene_add_camera(sc: u64, name: str, eye: [f32; 3], target: [f32; 3], lens_mm: f32, active: bool) -> u32 needs { BenchFfi } fails { BenchError } {
+    eng_scene_add_camera(sc, name, eye, target, lens_mm, active)?
+}
+
+priv fn native_scene_add_light(sc: u64, pos: [f32; 3], energy: f32, size: f32) -> u32 needs { BenchFfi } fails { BenchError } {
+    eng_scene_add_light(sc, pos, energy, size)?
+}
+
+priv fn native_scene_add_material(sc: u64, name: str, r: f32, g: f32, b: f32) -> u32 needs { BenchFfi } fails { BenchError } {
+    eng_scene_add_material(sc, name, r, g, b)?
+}
+
+pub fn native_scene_snow_look(sc: u64) -> u32 needs { BenchFfi } fails { BenchError } {
+    let id: u32 = 0u32
+    let st = BenchFfi.scene_snow_look(sc, mut id)
+    eng_check(st, "ba_scene_snow_look")?
+    id
+}
+
+priv fn native_scene_instances_trs(sc: u64, name: str, proto: u32, positions: [f32], rotations: [f32], scales: [f32], count: u64) -> u32 needs { BenchFfi } fails { BenchError } {
+    if positions.len() != count * 3u64 {
+        fail berr("instances_trs: positions has ${positions.len()} numbers, expected ${count * 3u64}")
+    }
+    if !rotations.is_empty() && rotations.len() != count * 3u64 {
+        fail berr("instances_trs: rotations has ${rotations.len()} numbers, expected ${count * 3u64} or 0")
+    }
+    let scale_stride: u32 = if scales.is_empty() {
+        0u32
+    } else if scales.len() == count {
+        1u32
+    } else if scales.len() == count * 3u64 {
+        3u32
+    } else {
+        fail berr("instances_trs: scales has ${scales.len()} numbers, expected ${count} or ${count * 3u64} or 0")
+    }
+    let rotations_opt: Option<[f32]> = if rotations.is_empty() { .None } else { .Some { value: rotations } }
+    let scales_opt: Option<[f32]> = if scales.is_empty() { .None } else { .Some { value: scales } }
+    let id: u32 = 0u32
+    let st = provide { std.mem.Arena } {
+        BenchFfi.scene_instances_trs(sc, eng_cstr(name)?, proto, positions, rotations_opt, 0u32, scales_opt, scale_stride, std.ffi.CSize.from_u64(count), mut id)
+    }
+    eng_check(st, "ba_scene_instances_trs")?
+    id
+}
+
+priv fn native_scene_point_cloud(sc: u64, name: str, positions: [f32], radii: [f32], count: u64) -> u32 needs { BenchFfi } fails { BenchError } {
+    if positions.len() != count * 3u64 {
+        fail berr("point_cloud: positions has ${positions.len()} numbers, expected ${count * 3u64}")
+    }
+    if radii.len() != count {
+        fail berr("point_cloud: radii has ${radii.len()} numbers, expected ${count}")
+    }
+    let id: u32 = 0u32
+    let st = provide { std.mem.Arena } {
+        BenchFfi.scene_point_cloud(sc, eng_cstr(name)?, positions, radii, std.ffi.CSize.from_u64(count), mut id)
+    }
+    eng_check(st, "ba_scene_point_cloud")?
+    id
+}
+
+priv fn native_scene_set_attr_f32(sc: u64, obj: u32, name: str, domain: u32, vals: [f32]) -> () needs { BenchFfi } fails { BenchError } {
+    let st = provide { std.mem.Arena } {
+        BenchFfi.mesh_set_attribute(sc, obj, eng_cstr(name)?, domain, 1u32, vals, std.ffi.CSize.from_u64(vals.len()))
+    }
+    eng_check(st, "ba_mesh_set_attribute")?
+}
+
+pub fn native_scene_set_mesh_attr_f32(sc: u64, obj: u32, name: str, domain: u32, vals: [f32]) -> () needs { BenchFfi } fails { BenchError } {
+    native_scene_set_attr_f32(sc, obj, name, domain, vals)?
+}
+
+pub fn native_scene_assign_material(sc: u64, obj: u32, mat: u32) -> () needs { BenchFfi } fails { BenchError } {
+    let st = BenchFfi.scene_assign(sc, obj, mat)
+    eng_check(st, "ba_scene_assign")?
+}
+
+pub fn native_scene_find_object(sc: u64, name: str) -> u32 needs { BenchFfi } fails { BenchError } {
+    let id: u32 = 0u32
+    let st = provide { std.mem.Arena } {
+        BenchFfi.scene_find_object(sc, eng_cstr(name)?, mut id)
+    }
+    eng_check(st, "ba_scene_find_object")?
+    id
+}
+
+pub fn native_scene_set_frame_range(sc: u64, start: i32, end: i32) -> () needs { BenchFfi } fails { BenchError } {
+    let st = BenchFfi.scene_set_frame_range(sc, start, end)
+    eng_check(st, "ba_scene_set_frame_range")?
+}
+
+pub fn native_scene_delete_object(sc: u64, obj: u32) -> () needs { BenchFfi } fails { BenchError } {
+    let st = BenchFfi.object_delete(sc, obj)
+    eng_check(st, "ba_object_delete")?
+}
+
+pub fn native_scene_object_names(sc: u64) -> Vec<str> needs { BenchFfi } fails { BenchError } {
+    let ids = eng_scene_object_ids(sc)?
+    let out = Vec.new<str>()
+    for id in ids {
+        out.push(eng_object_name(sc, id)?)
+    }
+    out
+}
+
+pub fn native_scene_material_names(sc: u64) -> Vec<str> needs { BenchFfi } fails { BenchError } {
+    let ids = eng_scene_material_ids(sc)?
+    let out = Vec.new<str>()
+    for id in ids {
+        out.push(eng_material_name(sc, id)?)
+    }
+    out
+}
+
+priv fn native_scene_shader_node(sc: u64, mat: u32, kind: str) -> u32 needs { BenchFfi } fails { BenchError } {
+    let id: u32 = 0u32
+    let st = provide { std.mem.Arena } {
+        BenchFfi.shader_node_add(sc, mat, eng_cstr(kind)?, mut id)
+    }
+    eng_check(st, "ba_shader_node_add")?
+    id
+}
+
+pub fn native_scene_shader_float(sc: u64, mat: u32, node: u32, key: str, v: f32) -> () needs { BenchFfi } fails { BenchError } {
+    let st = provide { std.mem.Arena } {
+        let k = eng_cstr(key)?
+        BenchFfi.shader_set_float(sc, mat, node, k, v)
+    }
+    eng_check(st, "ba_shader_set_float")?
+}
+
+pub fn native_scene_shader_vec(sc: u64, mat: u32, node: u32, key: str, v: [f32; 3]) -> () needs { BenchFfi } fails { BenchError } {
+    let st = provide { std.mem.Arena } {
+        let k = eng_cstr(key)?
+        BenchFfi.shader_set_vec(sc, mat, node, k, v)
+    }
+    eng_check(st, "ba_shader_set_vec")?
+}
+
+pub fn native_scene_shader_str(sc: u64, mat: u32, node: u32, key: str, v: str) -> () needs { BenchFfi } fails { BenchError } {
+    let st = provide { std.mem.Arena } {
+        let k = eng_cstr(key)?
+        let val = eng_cstr(v)?
+        BenchFfi.shader_set_str(sc, mat, node, k, val)
+    }
+    eng_check(st, "ba_shader_set_str")?
+}
+
+pub fn native_scene_shader_image(sc: u64, mat: u32, node: u32, path: str) -> () needs { BenchFfi } fails { BenchError } {
+    let st = provide { std.mem.Arena } {
+        BenchFfi.shader_set_image(sc, mat, node, eng_cstr(path)?)
+    }
+    eng_check(st, "ba_shader_set_image")?
+}
+
+priv fn native_scene_shader_link(sc: u64, mat: u32, src: u32, outlet: str, dst: u32, inlet: str) -> () needs { BenchFfi } fails { BenchError } {
+    let st = provide { std.mem.Arena } {
+        let o = eng_cstr(outlet)?
+        let i = eng_cstr(inlet)?
+        BenchFfi.shader_link(sc, mat, src, o, dst, i)
+    }
+    eng_check(st, "ba_shader_link")?
+}
+
+priv fn native_scene_shader_output(sc: u64, mat: u32, slot: str, src: u32, outlet: str) -> () needs { BenchFfi } fails { BenchError } {
+    let st = provide { std.mem.Arena } {
+        let s = eng_cstr(slot)?
+        let o = eng_cstr(outlet)?
+        BenchFfi.shader_output(sc, mat, s, src, o)
+    }
+    eng_check(st, "ba_shader_output")?
+}

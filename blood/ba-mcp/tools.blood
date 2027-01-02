@@ -362,7 +362,7 @@ pub fn ToolIndex.resolve(index: ToolIndex, name: str) -> Option<ToolEntry> {
     .None
 }
 
-pub fn ToolIndex.definitions(index: ToolIndex) -> Vec<std.json.Value> needs { ba_bridge.Bridge } {
+pub fn ToolIndex.definitions(index: ToolIndex) -> Vec<std.json.Value> {
     let tools = Vec.with_capacity<std.json.Value>(index.entries.len() + 1u64)
     let i: u64 = 0
     while i < index.entries.len() {
@@ -1093,8 +1093,8 @@ pub struct GuideSection {
     pub guide: str
 }
 
-pub fn guide_md() -> str needs { ba_bridge.Bridge } {
-    ba_bridge.rt_static_str(1u8)
+pub fn guide_md() -> str {
+    ba_spec.guide_md()
 }
 
 pub fn guide_sections(guide_md: str) -> Vec<GuideSection> {
@@ -1140,7 +1140,7 @@ pub fn guide_topic(guide_md: str, topic: str) -> Option<str> {
     .None
 }
 
-pub fn describe_tool_definition() -> std.json.Value needs { ba_bridge.Bridge } {
+pub fn describe_tool_definition() -> std.json.Value {
     describe_tool_definition_for(guide_md())
 }
 
@@ -1466,7 +1466,7 @@ pub fn describe_definition(tool: std.json.Value, examples: std.json.Value) -> st
     o.finish()
 }
 
-pub fn server_tool_describe(name: str, modern: bool) -> Option<std.json.Value> needs { ba_bridge.Bridge } {
+pub fn server_tool_describe(name: str, modern: bool) -> Option<std.json.Value> {
     if name == DESCRIBE_TOOL {
         let examples = std.buf.new<std.json.Value>()
         let e1 = std.json.object()
@@ -1595,7 +1595,7 @@ pub fn instructions(guide_md: str) -> str {
     out
 }
 
-pub fn instructions_from_bridge() -> str needs { ba_bridge.Bridge } {
+pub fn instructions_from_bridge() -> str {
     instructions(guide_md())
 }
 
@@ -1603,7 +1603,7 @@ pub fn tool_count() -> u64 {
     ba_spec.SpecRegistry.load_all().mcp_commands().len()
 }
 
-pub fn tool_definitions() -> Vec<std.json.Value> needs { ba_bridge.Bridge } {
+pub fn tool_definitions() -> Vec<std.json.Value> {
     let registry = ba_spec.SpecRegistry.load_all()
     match ToolIndex.from_registry(registry) {
         .Ok(index) => index.definitions(),

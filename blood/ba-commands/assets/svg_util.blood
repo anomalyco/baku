@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.svg.util
+
+/// `svg_util.units`: one SVG user unit in Blender units at 90 DPI.
+pub fn units(unit: str) -> Option<f64> {
+    match unit {
+        "" => .Some(1.0),
+        "px" => .Some(1.0),
+        "in" => .Some(90.0),
+        "mm" => .Some(90.0 / 25.4),
+        "cm" => .Some(90.0 / 2.54),
+        "pt" => .Some(1.25),
+        "pc" => .Some(15.0),
+        "em" => .Some(1.0),
+        "ex" => .Some(1.0),
+        "INVALID" => .Some(1.0),
+        _ => .None,
+    }
+}
+
+/// `svg_util.srgb_to_linearrgb`: the sRGB transfer function's inverse.
+pub fn srgb_to_linearrgb(c: f64) -> f64 {
+    if c < 0.04045 {
+        if c < 0.0 {
+            0.0
+        } else {
+            c * (1.0 / 12.92)
+        }
+    } else {
+        std.f64.pow((c + 0.055) * (1.0 / 1.055), 2.4)
+    }
+}
+
+/// `svg_util.check_points_equal`: two points are the same within 1e-6 on both axes.
+pub fn check_points_equal(a: (f64, f64), b: (f64, f64)) -> bool {
+    let (ax, ay) = a
+    let (bx, by) = b
+    std.f64.abs(ax - bx) < 1e-6 && std.f64.abs(ay - by) < 1e-6
+}
+
+/// ASCII whitespace as `u8::is_ascii_whitespace` defines it (space, tab, LF, FF, CR).
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+}
+
+priv fn digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// The end of the number `-?\d+(\.\d*)?([eE][-+]?\d+)?` or `-?\.\d+([eE][-+]?\d+)?`
+/// starting at `start`, as `svg_util.read_float`'s regex matches it.
+priv fn number_end(text: str, start: u64) -> Option<u64> {
+    let n = text.len()
+    let i: u64 = start
+    if i < n && text.byte(i) == '-' {
+        i += 1u64
+    }
+    let int_digits: u64 = 0u64
+    while i < n && digit(text.byte(i)) {
+        i += 1u64
+        int_digits += 1u64
+    }
+    if int_digits == 0u64 {
+        // Only the ".92" spelling remains.
+        if i >= n || text.byte(i) != '.' {
+            return .None
+        }
+        i += 1u64
+        let begin = i
+        while i < n && digit(text.byte(i)) {
+            i += 1u64
+        }
+        if i == begin {
+            return .None
+        }
+    } else if i < n && text.byte(i) == '.' {
+        i += 1u64
+        while i < n && digit(text.byte(i)) {
+            i += 1u64
+        }
+    }
+    if i < n && (text.byte(i) == 'e' || text.byte(i) == 'E') {
+        let j: u64 = i + 1u64
+        if j < n && (text.byte(j) == '+' || text.byte(j) == '-') {
+            j += 1u64
+        }
+        let begin = j
+        while j < n && digit(text.byte(j)) {
+            j += 1u64
+        }
+        if j > begin {
+            i = j
+        }
+    }
+    .Some(i)
+}
+
+/// Up to `max_chars` characters of `text` from `start`, for error messages.
+priv fn tail_snippet(text: str, start: u64, max_chars: u64) -> str {
+    let n = text.len()
+    let base: u64 = if start < n { start } else { n }
+    let i: u64 = base
+    let chars: u64 = 0u64
+    while i < n && chars < max_chars {
+        let b = text.byte(i)
+        let step: u64 = if b < 0x80u8 {
+            1u64
+        } else if b >= 0xF0u8 {
+            4u64
+        } else if b >= 0xE0u8 {
+            3u64
+        } else if b >= 0xC0u8 {
+            2u64
+        } else {
+            1u64
+        }
+        i = std.u64.saturating_add(i, step)
+        if i > n {
+            i = n
+        }
+        chars += 1u64
+    }
+    let end: u64 = i
+    while end > base && !text.is_char_boundary(end) {
+        end -= 1u64
+    }
+    text[base..end].clone()
+}
+
+/// `svg_util.read_float`: skip whitespace and commas, then read one number. Returns the
+/// number's spelling and the index of the first character after it.
+pub fn read_float(text: str, start: u64) -> Result<(str, u64), str> {
+    read_float_span(text, start)
+}
+
+/// The same token as a slice of `text`, so a token table can borrow instead of allocating one
+/// string per number.
+pub fn read_float_span(text: str, start: u64) -> Result<(str, u64), str> {
+    let n = text.len()
+    let index: u64 = if start < n { start } else { n }
+    while index < n && (is_space(text.byte(index)) || text.byte(index) == ',') {
+        index += 1u64
+    }
+    if index == n {
+        return .Ok(("0", index))
+    }
+    let end: u64 = match number_end(text, index) {
+        .Some(e) => e,
+        .None => {
+            let tail = tail_snippet(text, index, 10u64)
+            return .Err("Invalid float value near $tail")
+        }
+    }
+    .Ok((text[index..end].clone(), end))
+}
+
+/// A plain decimal parser for spellings `jv.parse_f64_opt` may not accept (leading dot,
+/// trailing dot). Tokens come from `number_end`, so this only sees valid SVG number grammar.
+priv fn parse_decimal_naive(token: str) -> f64 {
+    let n = token.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let i: u64 = 0u64
+    let neg: bool = false
+    let b0 = token.byte(0u64)
+    if b0 == '-' {
+        neg = true
+        i = 1u64
+    } else if b0 == '+' {
+        i = 1u64
+    }
+    let mant: f64 = 0.0
+    let int_digits: u64 = 0u64
+    while i < n && digit(token.byte(i)) {
+        mant = mant * 10.0 + (token.byte(i) - '0').to_f64()
+        i += 1u64
+        int_digits += 1u64
+    }
+    let frac_digits: u64 = 0u64
+    if i < n && token.byte(i) == '.' {
+        i += 1u64
+        while i < n && digit(token.byte(i)) {
+            mant = mant * 10.0 + (token.byte(i) - '0').to_f64()
+            i += 1u64
+            frac_digits += 1u64
+        }
+    }
+    if int_digits == 0u64 && frac_digits == 0u64 {
+        return 0.0
+    }
+    let exp: i64 = 0i64
+    if i < n && (token.byte(i) == 'e' || token.byte(i) == 'E') {
+        i += 1u64
+        let eneg: bool = false
+        if i < n && (token.byte(i) == '+' || token.byte(i) == '-') {
+            if token.byte(i) == '-' {
+                eneg = true
+            }
+            i += 1u64
+        }
+        let e: i64 = 0i64
+        let edigits: u64 = 0u64
+        while i < n && digit(token.byte(i)) {
+            if e < 100000i64 {
+                e = e * 10i64 + (token.byte(i) - '0').to_i64()
+            }
+            i += 1u64
+            edigits += 1u64
+        }
+        if edigits > 0u64 {
+            exp = if eneg { -e } else { e }
+        }
+    }
+    let scale: i64 = exp - frac_digits.to_i64()
+    let v: f64 = mant
+    while scale >= 22i64 {
+        v = v * 1e22
+        scale -= 22i64
+    }
+    while scale <= -22i64 {
+        v = v / 1e22
+        scale += 22i64
+    }
+    while scale > 0i64 {
+        v = v * 10.0
+        scale -= 1i64
+    }
+    while scale < 0i64 {
+        v = v / 10.0
+        scale += 1i64
+    }
+    if neg { -v } else { v }
+}
+
+/// `svg_util.value_to_float`: an empty spelling is zero.
+pub fn value_to_float(token: str) -> f64 {
+    if token.len() == 0u64 {
+        return 0.0
+    }
+    match ba_commands.jv.parse_f64_opt(token) {
+        .Some(v) => v,
+        .None => parse_decimal_naive(token),
+    }
+}
+
+/// `svg_util.parse_array_of_floats`: numbers plus one zero per comma that does not
+/// separate a number, which is what the Python regex's `findall` yields for ",," and friends.
+/// (Since 3.7 a non-empty match may start where an empty one just did, so a leading comma
+/// yields both the empty value and the following comma's one.)
+pub fn parse_array_of_floats(text: str) -> Vec<f64> {
+    let n = text.len()
+    let out: Vec<f64> = Vec.new<f64>()
+    let i: u64 = 0u64
+    let first_comma_checked: bool = false
+    while i < n {
+        let maybe_end = number_end(text, i)
+        if maybe_end is .Some(end) {
+            out.push(value_to_float(text[i..end]))
+            i = end
+            continue
+        }
+        if i == 0u64 && !first_comma_checked {
+            // ^\s*(?=,): leading whitespace before a comma is one missing value.
+            first_comma_checked = true
+            let j: u64 = 0u64
+            while j < n && is_space(text.byte(j)) {
+                j += 1u64
+            }
+            if j < n && text.byte(j) == ',' {
+                out.push(0.0)
+                if j > i {
+                    i = j
+                    continue
+                }
+            }
+        }
+        if text.byte(i) == ',' {
+            let j: u64 = i + 1u64
+            while j < n && is_space(text.byte(j)) {
+                j += 1u64
+            }
+            // ,\s*(?=,) or ,\s*$
+            if j < n && text.byte(j) == ',' {
+                out.push(0.0)
+                i = j
+                continue
+            }
+            if j == n {
+                out.push(0.0)
+                i = j
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// `import_svg.SVGParseCoord`: one coordinate component in the document's units, with
+/// percentages resolved against `size`.
+///
+/// A coordinate that parses to a non-finite value (an overflowing exponent, for instance) is
+/// rejected: it would poison every matrix and curve coordinate derived from it.
+pub fn parse_coord(coord: str, size: f64) -> Result<f64, str> {
+    let (token, last_char) = read_float(coord, 0u64)?
+    let val = value_to_float(token)
+    if !std.f64.is_finite(val) {
+        return .Err("Non-finite coordinate '$token' in '$coord'")
+    }
+    let n = coord.len()
+    if last_char > n {
+        return .Err("Invalid float value near $coord")
+    }
+    let unit = coord[last_char..n].trim()
+    let value: f64 = if unit == "%" {
+        size / 100.0 * val
+    } else {
+        match units(unit) {
+            .Some(scale) => val * scale,
+            .None => {
+                return .Err("Invalid unit '$unit'")
+            }
+        }
+    }
+    if !std.f64.is_finite(value) {
+        return .Err("Non-finite coordinate in '$coord'")
+    }
+    .Ok(value)
+}

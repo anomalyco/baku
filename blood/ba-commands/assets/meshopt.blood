@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.meshopt
+
+/// `EXT_meshopt_compression`: meshopt v0 streams for vertex data and for index views whose
+/// topology allows it.
+///
+/// A view is compressed only when the primitive topology of every accessor that reads it is
+/// known: attribute views use the vertex codec, triangle index views (mode 4 with a multiple of
+/// three indices) use the triangle codec, and every other index stream (lines, line strips, line
+/// loops, points, triangle strips and fans) uses the order-preserving index codec, because the
+/// triangle codec is allowed to rotate index triples. A view whose stream would not be smaller
+/// than its bytes stays raw, an encoding failure is reported instead of replaced by an empty
+/// range, and the uncompressed layout stays described by a URI-less fallback buffer.
+pub const EXTENSION: str = "EXT_meshopt_compression"
+
+priv const ARRAY_BUFFER: u64 = 34962u64
+priv const ELEMENT_ARRAY_BUFFER: u64 = 34963u64
+priv const UNSIGNED_SHORT: u64 = 5123u64
+priv const UNSIGNED_INT: u64 = 5125u64
+priv const TRIANGLES: u64 = 4u64
+
+/// How the document's primitives use one accessor.
+@derive(Copy)
+pub struct Usage {
+    /// The accessor is an attribute of some primitive.
+    pub attribute: bool
+    /// The accessor is the index accessor of some primitive.
+    pub indices: bool
+    /// Every primitive that indexes through this accessor draws plain triangles.
+    pub triangles: bool
+}
+
+pub fn Usage.none_usage() -> Usage {
+    Usage { attribute: false, indices: false, triangles: false }
+}
+
+/// Every accessor a mesh primitive references, with the role it plays there.
+pub fn usage(root: std.json.Value) -> std.BTreeMap<u64, Usage> {
+    let uses: std.BTreeMap<u64, Usage> = std.BTreeMap.new<u64, Usage>()
+    let meshes_val = ba_commands.jv.get_or_null(root, "meshes")
+    let meshes = ba_commands.jv.items(meshes_val)
+    for mesh in meshes {
+        let prims_val = ba_commands.jv.get_or_null(mesh, "primitives")
+        let prims = ba_commands.jv.items(prims_val)
+        for prim in prims {
+            let mode_v: u64 = match ba_commands.jv.u64_at(prim, "mode") {
+                .Some(v) => v,
+                .None => TRIANGLES,
+            }
+            let is_tri: bool = mode_v == TRIANGLES
+            let attrs_val = ba_commands.jv.get_or_null(prim, "attributes")
+            let attr_keys = ba_commands.jv.keys(attrs_val)
+            for ak in attr_keys {
+                let aid_opt = ba_commands.jv.u64_at(attrs_val, ak)
+                if aid_opt is .Some(id) {
+                    let e0 = match uses.get_cloned(id) {
+                        .Some(v) => v,
+                        .None => Usage.none_usage(),
+                    }
+                    let e1 = Usage { attribute: true, indices: e0.indices, triangles: e0.triangles }
+                    uses.insert(move id, move e1)
+                }
+            }
+            let idx_opt = ba_commands.jv.u64_at(prim, "indices")
+            if idx_opt is .Some(id) {
+                let e0 = match uses.get_cloned(id) {
+                    .Some(v) => v,
+                    .None => Usage.none_usage(),
+                }
+                let new_tri: bool = if e0.indices { e0.triangles && is_tri } else { is_tri }
+                let e1 = Usage { attribute: e0.attribute, indices: true, triangles: new_tri }
+                uses.insert(move id, move e1)
+            }
+        }
+    }
+    uses
+}
+
+/// Index values of a little-endian index view, as the codec's 32-bit elements.
+pub fn index_values(raw: [u8], wide: bool) -> Vec<u32> {
+    let step: u64 = if wide { 4u64 } else { 2u64 }
+    let values: Vec<u32> = Vec.with_capacity<u32>(raw.len() / step)
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i + step <= n {
+        if wide {
+            let b0: u32 = raw[i].to_u32()
+            let b1: u32 = raw[i + 1u64].to_u32()
+            let b2: u32 = raw[i + 2u64].to_u32()
+            let b3: u32 = raw[i + 3u64].to_u32()
+            let v: u32 = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+            values.push(v)
+        } else {
+            let b0: u32 = raw[i].to_u32()
+            let b1: u32 = raw[i + 1u64].to_u32()
+            let v: u32 = b0 | (b1 << 8u32)
+            values.push(v)
+        }
+        i = i + step
+    }
+    values
+}
+
+/// Encode an index stream, keeping element order unless it is a triangle list.
+pub fn index_stream(raw: [u8], count: u64, wide: bool, triangles: bool) -> Result<Vec<u8>, str> {
+    let values = index_values(raw, wide)
+    if values.len() != count {
+        return .Err("index view holds a different value count than the accessor")
+    }
+    let vertices: u64 = 1u64
+    if values.len() > 0u64 {
+        let maxv: u32 = 0u32
+        let j: u64 = 0u64
+        while j < values.len() {
+            let v: u32 = values[j]
+            if v > maxv {
+                maxv = v
+            }
+            j = j + 1u64
+        }
+        vertices = maxv.to_u64() + 1u64
+    }
+    if triangles {
+        return ba_commands.codec.meshopt.encode_index_buffer(values.view_of(), 0u8)
+    }
+    return ba_commands.codec.meshopt.encode_index_sequence(values.view_of())
+}
+
+priv fn ensure_extension_list(mut root: std.json.Value, key: str) {
+    let cur_items: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let existing_opt = ba_commands.jv.get(root, key)
+    if existing_opt is .Some(ev) {
+        let existing = ba_commands.jv.items(ev)
+        for it in existing {
+            cur_items.push(it.clone())
+        }
+    }
+    let already: bool = false
+    let ci: u64 = 0u64
+    while ci < cur_items.len() {
+        if cur_items[ci] is .Str { value } {
+            if value == EXTENSION {
+                already = true
+            }
+        }
+        ci = ci + 1u64
+    }
+    if !already {
+        cur_items.push(ba_commands.jv.str_v(EXTENSION))
+    }
+    let cur_val = ba_commands.jv.list_v(move cur_items)
+    ba_commands.jv.set(mut root, key, move cur_val)
+}
+
+/// Replace compressible vertex and index views with meshopt streams.
+///
+/// `root.buffers[0]` holds `bin`; the uncompressed layout is described by a placeholder buffer
+/// appended after the last buffer when at least one view compresses.
+pub fn compress(mut root: std.json.Value, mut bin: Vec<u8>) -> Result<(), str> {
+    let used_opt = ba_commands.jv.get(root, "extensionsUsed")
+    if used_opt is .Some(u) {
+        let names = ba_commands.jv.items(u)
+        for nm in names {
+            if nm is .Str { value } {
+                if value == EXTENSION {
+                    return .Ok(())
+                }
+            }
+        }
+    }
+
+    let views = ba_commands.jv.items(ba_commands.jv.get_or_null(root, "bufferViews"))
+    let accessors = ba_commands.jv.items(ba_commands.jv.get_or_null(root, "accessors"))
+    let uses = usage(root)
+    let n_views: u64 = views.len()
+    let n_accessors: u64 = accessors.len()
+
+    let owner: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
+    let shared: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>()
+    for ai in 0..n_accessors {
+        let bv_opt = ba_commands.jv.u64_at(accessors[ai], "bufferView")
+        if bv_opt is .Some(view_id) {
+            if owner.contains(view_id) {
+                let tv: bool = true
+                shared.insert(move view_id, move tv)
+            } else {
+                owner.insert(move view_id, move ai)
+            }
+        }
+    }
+
+    let is_encoded: Vec<bool> = Vec.filled<bool>(n_views, false)
+    let modes: Vec<str> = Vec.new<str>()
+    let strides: Vec<u64> = Vec.filled<u64>(n_views, 0u64)
+    let counts: Vec<u64> = Vec.filled<u64>(n_views, 0u64)
+    let stream_bytes: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let init_i: u64 = 0u64
+    while init_i < n_views {
+        modes.push("")
+        stream_bytes.push(Vec.new<u8>())
+        init_i = init_i + 1u64
+    }
+
+    for index in 0..n_views {
+        if shared.contains(index) {
+            continue
+        }
+        let view = views[index]
+        let buf_id: u64 = match ba_commands.jv.u64_at(view, "buffer") {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        if buf_id != 0u64 {
+            continue
+        }
+        let aid: u64 = match owner.get_cloned(index) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let u: Usage = match uses.get_cloned(aid) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        // An accessor cannot be both vertex data and indices, and one no primitive
+        // references has no known topology: leave it raw instead of guessing.
+        if u.attribute == u.indices {
+            continue
+        }
+        let accessor = accessors[aid]
+        let ty_str: str = match ba_commands.jv.str_at(accessor, "type") {
+            .Some(s) => s,
+            .None => "",
+        }
+        let components: u64 = match ty_str {
+            "SCALAR" => 1u64,
+            "VEC2" => 2u64,
+            "VEC3" => 3u64,
+            "VEC4" => 4u64,
+            _ => continue,
+        }
+        let scalar: bool = ty_str == "SCALAR"
+        let ct: u64 = match ba_commands.jv.u64_at(accessor, "componentType") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let width: u64 = if ct == 5120u64 || ct == 5121u64 {
+            1u64
+        } else if ct == 5122u64 || ct == 5123u64 {
+            2u64
+        } else if ct == 5125u64 || ct == 5126u64 {
+            4u64
+        } else {
+            continue
+        }
+        let count: u64 = match ba_commands.jv.u64_at(accessor, "count") {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        let length: u64 = match ba_commands.jv.u64_at(view, "byteLength") {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        let stride: u64 = components * width
+        if count == 0u64 {
+            continue
+        }
+        let acc_off: u64 = match ba_commands.jv.u64_at(accessor, "byteOffset") {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        if acc_off != 0u64 {
+            continue
+        }
+        if ba_commands.jv.has(accessor, "sparse") {
+            continue
+        }
+        if stride == 0u64 {
+            continue
+        }
+        if count > length / stride {
+            continue
+        }
+        if stride * count != length {
+            continue
+        }
+        let target: u64 = match ba_commands.jv.u64_at(view, "target") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let chosen_mode: str = ""
+        if target == ARRAY_BUFFER {
+            if stride >= 4u64 && stride <= 256u64 && (stride % 4u64) == 0u64 {
+                chosen_mode = "ATTRIBUTES"
+            } else {
+                continue
+            }
+        } else if target == ELEMENT_ARRAY_BUFFER {
+            if scalar && (ct == UNSIGNED_SHORT || ct == UNSIGNED_INT) {
+                if u.triangles {
+                    if (count % 3u64) != 0u64 {
+                        continue
+                    }
+                    chosen_mode = "TRIANGLES"
+                } else {
+                    chosen_mode = "INDICES"
+                }
+            } else {
+                continue
+            }
+        } else {
+            continue
+        }
+        let offset: u64 = match ba_commands.jv.u64_at(view, "byteOffset") {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        if offset > bin.len() {
+            continue
+        }
+        if length > bin.len() - offset {
+            continue
+        }
+        let bin_view = bin.view_of()
+        let raw: [u8] = bin_view[offset..offset + length]
+        let stream_res: Result<Vec<u8>, str> = if chosen_mode == "ATTRIBUTES" {
+            ba_commands.codec.meshopt.encode_vertex_buffer(raw, count, stride)
+        } else {
+            index_stream(raw, count, stride == 4u64, chosen_mode == "TRIANGLES")
+        }
+        let stream: Vec<u8> = match stream_res {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        // Never pay for a stream that does not shrink the view.
+        if stream.len() >= length {
+            continue
+        }
+        stream_bytes[index] = stream
+        is_encoded[index] = true
+        modes[index] = chosen_mode
+        strides[index] = stride
+        counts[index] = count
+    }
+
+    let any_encoded: bool = false
+    for index in 0..n_views {
+        if is_encoded[index] {
+            any_encoded = true
+        }
+    }
+    if !any_encoded {
+        return .Ok(())
+    }
+
+    // Re-pack the buffer. Both the old and the new bytes are live while this runs, so peak
+    // memory is at most twice the buffer.
+    let original: u64 = bin.len()
+    let packed: Vec<u8> = Vec.with_capacity<u8>(original)
+    let positions: Vec<u64> = Vec.filled<u64>(n_views, 0u64)
+    for index in 0..n_views {
+        let view = views[index]
+        let offset: u64 = match ba_commands.jv.u64_at(view, "byteOffset") {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        let length: u64 = match ba_commands.jv.u64_at(view, "byteLength") {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        let pad: u64 = (4u64 - (packed.len() % 4u64)) % 4u64
+        let z: u64 = 0u64
+        while z < pad {
+            packed.push(0u8)
+            z = z + 1u64
+        }
+        positions[index] = packed.len()
+        if is_encoded[index] {
+            packed.append_copy(stream_bytes[index].view_of().to_vec())
+        } else {
+            if offset > bin.len() {
+                return .Err("bufferView range exceeds the buffer")
+            }
+            if length > bin.len() - offset {
+                return .Err("bufferView range exceeds the buffer")
+            }
+            let end: u64 = offset + length
+            let bv = bin.view_of()
+            packed.append_copy(bv[offset..end].to_vec())
+        }
+    }
+
+    let orig_buffers = ba_commands.jv.items(ba_commands.jv.get_or_null(root, "buffers"))
+    let orig_buffers_len: u64 = orig_buffers.len()
+    let placeholder: u64 = if orig_buffers_len < 1u64 { 1u64 } else { orig_buffers_len }
+
+    let new_views: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for index in 0..n_views {
+        let v = views[index].clone()
+        if is_encoded[index] {
+            let inner = ba_commands.jv.obj()
+            let vbuf = ba_commands.jv.u64_v(0u64)
+            ba_commands.jv.set(mut inner, "buffer", move vbuf)
+            let voff = ba_commands.jv.u64_v(positions[index])
+            ba_commands.jv.set(mut inner, "byteOffset", move voff)
+            let vblen = ba_commands.jv.u64_v(stream_bytes[index].len())
+            ba_commands.jv.set(mut inner, "byteLength", move vblen)
+            let vstride = ba_commands.jv.u64_v(strides[index])
+            ba_commands.jv.set(mut inner, "byteStride", move vstride)
+            let vcount = ba_commands.jv.u64_v(counts[index])
+            ba_commands.jv.set(mut inner, "count", move vcount)
+            let vmode = ba_commands.jv.str_v(modes[index])
+            ba_commands.jv.set(mut inner, "mode", move vmode)
+            let vfilter = ba_commands.jv.str_v("NONE")
+            ba_commands.jv.set(mut inner, "filter", move vfilter)
+            let ext_obj = ba_commands.jv.obj()
+            let existing_opt = ba_commands.jv.get(v, "extensions")
+            if existing_opt is .Some(e) {
+                ext_obj = e
+            }
+            ba_commands.jv.set(mut ext_obj, EXTENSION, move inner)
+            ba_commands.jv.set(mut v, "extensions", move ext_obj)
+            let vb = ba_commands.jv.u64_v(placeholder)
+            ba_commands.jv.set(mut v, "buffer", move vb)
+            if modes[index] == "ATTRIBUTES" {
+                let vbs = ba_commands.jv.u64_v(strides[index])
+                ba_commands.jv.set(mut v, "byteStride", move vbs)
+            }
+        } else {
+            let voff2 = ba_commands.jv.u64_v(positions[index])
+            ba_commands.jv.set(mut v, "byteOffset", move voff2)
+        }
+        new_views.push(v)
+    }
+    let nv_val = ba_commands.jv.list_v(move new_views)
+    ba_commands.jv.set(mut root, "bufferViews", move nv_val)
+
+    let plen: u64 = packed.len()
+    let new_buffers: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if orig_buffers_len == 0u64 {
+        let b0 = ba_commands.jv.obj()
+        let bl0 = ba_commands.jv.u64_v(plen)
+        ba_commands.jv.set(mut b0, "byteLength", move bl0)
+        new_buffers.push(b0)
+    } else {
+        for bi in 0..orig_buffers_len {
+            let b = orig_buffers[bi].clone()
+            if bi == 0u64 {
+                let bl1 = ba_commands.jv.u64_v(plen)
+                ba_commands.jv.set(mut b, "byteLength", move bl1)
+            }
+            new_buffers.push(b)
+        }
+    }
+    let ph = ba_commands.jv.obj()
+    let ph_bl = ba_commands.jv.u64_v(original)
+    ba_commands.jv.set(mut ph, "byteLength", move ph_bl)
+    let ph_ext = ba_commands.jv.obj()
+    let fb = ba_commands.jv.obj()
+    let fb_v = ba_commands.jv.bool_v(true)
+    ba_commands.jv.set(mut fb, "fallback", move fb_v)
+    ba_commands.jv.set(mut ph_ext, EXTENSION, move fb)
+    ba_commands.jv.set(mut ph, "extensions", move ph_ext)
+    new_buffers.push(ph)
+    let nb_val = ba_commands.jv.list_v(move new_buffers)
+    ba_commands.jv.set(mut root, "buffers", move nb_val)
+
+    ensure_extension_list(mut root, "extensionsUsed")
+    ensure_extension_list(mut root, "extensionsRequired")
+
+    bin.clear()
+    bin.append_move(move packed)
+    return .Ok(())
+}

@@ -1,0 +1,2778 @@
+// SPDX-License-Identifier: MIT
+// Clean-room pure-Blood 0.0.30 port of ba-ffi vision.rs + workbench.rs:
+// image inspection stats/diffs/contact sheets, canonical scene views,
+// warm sequence rendering, video encode bridges, and beat stills/sheets.
+namespace ba_ffi
+
+priv struct vw_tile {
+    priv width: u32
+    priv height: u32
+    priv rgba: Vec<u8>
+    priv label: str
+}
+
+priv struct vw_sheet_opts {
+    priv columns: u32
+    priv border: u32
+    priv title: Option<str>
+    priv hero_top: bool
+    priv label_plate: [u8; 3]
+    priv label_color: [u8; 3]
+}
+
+// ---- Basic value/text helpers ----
+
+priv fn vw_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn vw_sign_f32(v: f32) -> f32 {
+    if v > 0.0f32 { 1.0f32 } else if v < 0.0f32 { -1.0f32 } else { 1.0f32 }
+}
+
+priv fn vw_round_f64(x: f64) -> f64 {
+    if x >= 0.0f64 { std.f64.floor(x + 0.5f64) } else { -std.f64.floor(-x + 0.5f64) }
+}
+
+priv fn vw_pow10_u64(n: u32) -> u64 {
+    let v = 1u64
+    let i = 0u32
+    while i < n {
+        v *= 10u64
+        i += 1u32
+    }
+    v
+}
+
+priv fn vw_clamp_u8_f32(v: f32) -> u8 {
+    std.f32.clamp(v, 0.0f32, 255.0f32).to_u8()
+}
+
+priv fn vw_clamp_u8_f64(v: f64) -> u8 {
+    std.f32.clamp(v.to_f32(), 0.0f32, 255.0f32).to_u8()
+}
+
+priv fn vw_pad_u32(v: u32, width: u64) -> str {
+    let raw = "$v"
+    if raw.len() >= width { return raw }
+    let out = std.bytes.Bytes.with_capacity(width)
+    let n = width - raw.len()
+    let i = 0u64
+    while i < n {
+        out.push_byte(48u8)
+        i += 1u64
+    }
+    out.push_str(raw)
+    match (try out.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => raw,
+    }
+}
+
+priv fn vw_parse_u64_digits(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let v = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        let d = (b - 48u8).to_u64()
+        if v > (std.u64.MAX - d) / 10u64 { return .None }
+        v = v * 10u64 + d
+        i += 1u64
+    }
+    .Some(v)
+}
+
+priv fn vw_fmt_fixed(value: f64, decimals: u64) -> str {
+    let neg = value < 0.0f64
+    let mag = if neg { -value } else { value }
+    let scale = vw_pow10_u64(decimals.to_u32())
+    let scaled = vw_round_f64(mag * scale.to_f64()).to_i64()
+    let abs = if scaled < 0i64 { -scaled } else { scaled }
+    let scale_i = scale.to_i64()
+    let ip = abs / scale_i
+    let fp = abs % scale_i
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    if neg { out.push_byte(45u8) }
+    out.push_str("$ip")
+    if decimals > 0u64 {
+        out.push_byte(46u8)
+        let fs = "$fp"
+        let z = decimals - fs.len()
+        let i = 0u64
+        while i < z {
+            out.push_byte(48u8)
+            i += 1u64
+        }
+        out.push_str(fs)
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn vw_trim_decimal(s: str) -> str {
+    let dot = s.len()
+    let d = 0u64
+    while d < s.len() {
+        if s.byte(d) == 46u8 {
+            dot = d
+            break
+        }
+        d += 1u64
+    }
+    if dot >= s.len() { return s.clone() }
+    let end = s.len()
+    while end > dot && s.byte(end - 1u64) == 48u8 {
+        end -= 1u64
+    }
+    let cut = if end > dot && s.byte(end - 1u64) == 46u8 { end - 1u64 } else { end }
+    s[0u64..cut].clone()
+}
+
+priv fn vw_format_frame_pattern(pattern: str, frame: u32) -> str fails { FfiError } {
+    if pattern.is_empty()
+        || pattern.contains("/")
+        || pattern.contains("\\")
+        || pattern.contains("..")
+        || pattern.contains("\0")
+    {
+        fail err_invalid("frame pattern must be a plain filename without path separators")
+    }
+    let pct = pattern.len()
+    let i = 0u64
+    while i < pattern.len() {
+        if pattern.byte(i) == 37u8 {
+            pct = i
+            break
+        }
+        i += 1u64
+    }
+    if pct < pattern.len() {
+        let rest = pattern[pct + 1u64..pattern.len()].clone()
+        let zero_pad = false
+        let width_str = ""
+        let end_off = 0u64
+        let found = false
+        let j = 0u64
+        while j < rest.len() {
+            let b = rest.byte(j)
+            if j == 0u64 && b == 48u8 {
+                zero_pad = true
+                j += 1u64
+                continue
+            }
+            if b >= 48u8 && b <= 57u8 {
+                width_str.push(rest[j..j + 1u64].clone())
+                j += 1u64
+                continue
+            }
+            if b == 100u8 || b == 117u8 {
+                end_off = j + 1u64
+                found = true
+            }
+            break
+        }
+        if !found {
+            fail err_invalid("unsupported format specifier in frame pattern (use %d, %04d, or %06d)")
+        }
+        let suffix = rest[end_off..rest.len()].clone()
+        if suffix.contains("%") {
+            fail err_invalid("frame pattern may contain at most one % specifier")
+        }
+        let width = 0u64
+        if !width_str.is_empty() {
+            let parsed = vw_parse_u64_digits(width_str)
+            if parsed is .None {
+                fail err_invalid("invalid width in frame pattern")
+            }
+            let .Some(wv) = parsed else { fail err_invalid("invalid width in frame pattern") }
+            width = wv
+        }
+        let raw = "$frame"
+        let out = std.bytes.Bytes.with_capacity(raw.len() + width + 8u64)
+        out.push_str(pattern[0u64..pct].clone())
+        if zero_pad && width > 0u64 {
+            let z = if width > raw.len() { width - raw.len() } else { 0u64 }
+            let k = 0u64
+            while k < z {
+                out.push_byte(48u8)
+                k += 1u64
+            }
+            out.push_str(raw)
+        } else if width > 0u64 {
+            let z = if width > raw.len() { width - raw.len() } else { 0u64 }
+            let k = 0u64
+            while k < z {
+                out.push_byte(32u8)
+                k += 1u64
+            }
+            out.push_str(raw)
+        } else {
+            out.push_str(raw)
+        }
+        out.push_str(suffix)
+        let res = match (try out.to_str()) {
+            .Ok(s) => s,
+            .Err(_) => fail err_invalid("frame pattern is not valid UTF-8"),
+        }
+        return res
+    }
+    let open = pattern.len()
+    let i2 = 0u64
+    while i2 + 6u64 <= pattern.len() {
+        if pattern.byte(i2) == 123u8
+            && pattern.byte(i2 + 1u64) == 102u8
+            && pattern.byte(i2 + 2u64) == 114u8
+            && pattern.byte(i2 + 3u64) == 97u8
+            && pattern.byte(i2 + 4u64) == 109u8
+            && pattern.byte(i2 + 5u64) == 101u8
+        {
+            open = i2
+            break
+        }
+        i2 += 1u64
+    }
+    if open < pattern.len() {
+        let rest = pattern[open + 6u64..pattern.len()].clone()
+        let close = rest.len()
+        let j = 0u64
+        while j < rest.len() {
+            if rest.byte(j) == 125u8 {
+                close = j
+            }
+            j += 1u64
+        }
+        if close >= rest.len() {
+            fail err_invalid("unclosed {frame} placeholder in pattern")
+        }
+        let spec = rest[0u64..close].clone()
+        let formatted = "$frame"
+        if !spec.is_empty() {
+            if !spec.starts_with(":0") {
+                fail err_invalid("unsupported {frame} format (use {frame} or {frame:04})")
+            }
+            let w_str = spec[2u64..spec.len()].clone()
+            let parsed = vw_parse_u64_digits(w_str)
+            if parsed is .None {
+                fail err_invalid("invalid {frame:0N} width")
+            }
+            let .Some(w) = parsed else { fail err_invalid("invalid {frame:0N} width") }
+            let raw = formatted
+            let out = std.bytes.Bytes.with_capacity(w + 4u64)
+            if w > raw.len() {
+                let z = w - raw.len()
+                let k = 0u64
+                while k < z {
+                    out.push_byte(48u8)
+                    k += 1u64
+                }
+            }
+            out.push_str(raw)
+            let f = match (try out.to_str()) {
+                .Ok(s) => s,
+                .Err(_) => fail err_invalid("frame pattern is not valid UTF-8"),
+            }
+            let out2 = std.bytes.Bytes.with_capacity(pattern.len() + f.len())
+            out2.push_str(pattern[0u64..open].clone())
+            out2.push_str(f)
+            out2.push_str(pattern[open + 6u64 + close + 1u64..pattern.len()].clone())
+            let res = match (try out2.to_str()) {
+                .Ok(s) => s,
+                .Err(_) => fail err_invalid("frame pattern is not valid UTF-8"),
+            }
+            return res
+        }
+        let out2 = std.bytes.Bytes.with_capacity(pattern.len())
+        out2.push_str(pattern[0u64..open].clone())
+        out2.push_str(formatted)
+        out2.push_str(pattern[open + 6u64 + close + 1u64..pattern.len()].clone())
+        let res = match (try out2.to_str()) {
+            .Ok(s) => s,
+            .Err(_) => fail err_invalid("frame pattern is not valid UTF-8"),
+        }
+        return res
+    }
+    pattern.clone()
+}
+
+priv fn vw_resolve_frame_range(start: u32, end: u32, step_in: u32) -> Vec<u32> fails { FfiError } {
+    if end < start {
+        fail err_invalid("the frames run from $start to $end | fix: set end_frame at or after start_frame")
+    }
+    let step = if step_in == 0u32 { 1u32 } else { step_in }
+    let out = Vec.new<u32>()
+    let cur = start
+    while true {
+        out.push(cur)
+        if end - cur >= step {
+            cur += step
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn vw_default_pattern(format: u32) -> str fails { FfiError } {
+    match format {
+        BA_SEQ_PNG => "frame_%04d.png",
+        BA_SEQ_EXR => "frame_%04d.exr",
+        _ => fail err_invalid("unknown sequence format (expected BA_SEQ_PNG or BA_SEQ_EXR)"),
+    }
+}
+
+priv fn vw_sanitize_beat_slug(label: str) -> str {
+    let out = Vec.new<u8>()
+    let prev_sep = true
+    let i = 0u64
+    while i < label.len() {
+        let b = label.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push(b + 32u8)
+            prev_sep = false
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            out.push(b)
+            prev_sep = false
+        } else if !prev_sep && (b == 95u8 || b == 45u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8) {
+            out.push(95u8)
+            prev_sep = true
+        }
+        i += 1u64
+    }
+    while out.len() > 0u64 && out[out.len() - 1u64] == 95u8 {
+        out.truncate(out.len() - 1u64)
+    }
+    if out.is_empty() {
+        return "beat"
+    }
+    match (try std.text.from_utf8(out)) {
+        .Ok(s) => s,
+        .Err(_) => "beat",
+    }
+}
+
+// ---- Image data conversion, stats, and diffs ----
+
+priv fn vw_to_rgba8(img: ImageData) -> (u32, u32, Vec<u8>) fails { FfiError } {
+    let w = img.width
+    let h = img.height
+    if w == 0u32 || h == 0u32 {
+        fail err_invalid("empty image")
+    }
+    let px = checked_mul_u64(w.to_u64(), h.to_u64())?
+    let need = checked_mul_u64(px, 4u64)?
+    match img.pixels {
+        .Rgba8 { data } => {
+            if data.len() != need {
+                fail err_invalid("malformed RGBA8 image buffer")
+            }
+            (w, h, data.clone())
+        },
+        .Rgba32f { data } => {
+            if data.len() != need {
+                fail err_invalid("malformed RGBA32F image buffer")
+            }
+            let out = Vec.with_capacity<u8>(need)
+            let i = 0u64
+            while i < px {
+                let p = i * 4u64
+                out.push(linear_to_srgb_u8(data[p]))
+                out.push(linear_to_srgb_u8(data[p + 1u64]))
+                out.push(linear_to_srgb_u8(data[p + 2u64]))
+                let a = std.f32.clamp(data[p + 3u64], 0.0f32, 1.0f32)
+                out.push(std.f32.round(a * 255.0f32).to_u8())
+                i += 1u64
+            }
+            (w, h, out)
+        },
+        _ => fail err_invalid("image has no displayable pixel data"),
+    }
+}
+
+priv fn vw_luma(r: u8, g: u8, b: u8, a: u8) -> f64 {
+    (0.2126f64 * r.to_f64() + 0.7152f64 * g.to_f64() + 0.0722f64 * b.to_f64())
+        * a.to_f64() / (255.0f64 * 255.0f64)
+}
+
+pub fn compute_image_stats(img: ImageData) -> BaImageStats fails { FfiError } {
+    let conv = vw_to_rgba8(img)?
+    let w = conv.0
+    let h = conv.1
+    let data = conv.2
+    let npx = checked_mul_u64(w.to_u64(), h.to_u64())?
+    let lo = 1.0f64
+    let hi = 0.0f64
+    let mean = 0.0f64
+    let m2 = 0.0f64
+    let clipped = 0u64
+    let amin = 255u8
+    let amax = 0u8
+    let i = 0u64
+    while i < npx {
+        let p = i * 4u64
+        let r = data[p]
+        let g = data[p + 1u64]
+        let b = data[p + 2u64]
+        let a = data[p + 3u64]
+        let x = vw_luma(r, g, b, a)
+        if a < amin { amin = a }
+        if a > amax { amax = a }
+        if x < lo { lo = x }
+        if x > hi { hi = x }
+        let delta = x - mean
+        mean += delta / (i + 1u64).to_f64()
+        m2 += delta * (x - mean)
+        if x >= 0.995f64 { clipped += 1u64 }
+        i += 1u64
+    }
+    let n = npx.to_f64()
+    let std_luma = std.f64.sqrt(m2 / n)
+    let blank = ((hi < 0.002f64 || std_luma < 1e-5f64) && amin == amax)
+    BaImageStats {
+        width: w,
+        height: h,
+        mean_luma: mean,
+        min_luma: lo,
+        max_luma: hi,
+        std_luma: std_luma,
+        clipped_pct: 100.0f64 * clipped.to_f64() / n,
+        is_blank: if blank { 1u32 } else { 0u32 },
+    }
+}
+
+priv fn vw_ssim(a: [u8], b: [u8], w: u32, h: u32) -> f64 {
+    let total = 0.0f64
+    let y = 0u64
+    while y < h.to_u64() {
+        let x = 0u64
+        while x < w.to_u64() {
+            let y_end = if y + 8u64 < h.to_u64() { y + 8u64 } else { h.to_u64() }
+            let x_end = if x + 8u64 < w.to_u64() { x + 8u64 } else { w.to_u64() }
+            let u = 0.0f64
+            let v = 0.0f64
+            let uu = 0.0f64
+            let vv = 0.0f64
+            let uv = 0.0f64
+            let n = 0.0f64
+            let j = y
+            while j < y_end {
+                let i = x
+                while i < x_end {
+                    let idx = (j * w.to_u64() + i) * 4u64
+                    let p = vw_luma(a[idx], a[idx + 1u64], a[idx + 2u64], a[idx + 3u64])
+                    let q = vw_luma(b[idx], b[idx + 1u64], b[idx + 2u64], b[idx + 3u64])
+                    u += p
+                    v += q
+                    uu += p * p
+                    vv += q * q
+                    uv += p * q
+                    n += 1.0f64
+                    i += 1u64
+                }
+                j += 1u64
+            }
+            u /= n
+            v /= n
+            let var_u = uu / n - u * u
+            let var_v = vv / n - v * v
+            let cov = uv / n - u * v
+            let numerator = n * (2.0f64 * u * v + 0.0001f64) * (2.0f64 * cov + 0.0009f64)
+            let denominator = (u * u + v * v + 0.0001f64) * (var_u + var_v + 0.0009f64)
+            total += numerator / denominator
+            x += 8u64
+        }
+        y += 8u64
+    }
+    let res = total / (w.to_f64() * h.to_f64())
+    if res < -1.0f64 { -1.0f64 } else if res > 1.0f64 { 1.0f64 } else { res }
+}
+
+priv fn vw_diff_rgba(
+    aw: u32,
+    ah: u32,
+    a: [u8],
+    bw: u32,
+    bh: u32,
+    b: [u8],
+    threshold: f64,
+) -> (BaDiff, Vec<u8>) fails { FfiError } {
+    if aw != bw || ah != bh {
+        fail err_invalid("image dimensions differ")
+    }
+    let w = aw
+    let h = ah
+    let pixels = checked_mul_u64(w.to_u64(), h.to_u64())?
+    let need = checked_mul_u64(pixels, 4u64)?
+    if a.len() != need || b.len() != need {
+        fail err_invalid("malformed image pixel buffer")
+    }
+    let channels = 3u64
+    let k = 0u64
+    while k < pixels {
+        let p = k * 4u64
+        if a[p + 3u64] != 255u8 || b[p + 3u64] != 255u8 {
+            channels = 4u64
+            break
+        }
+        k += 1u64
+    }
+    let bounds = [w, h, 0u32, 0u32]
+    let abs = 0u64
+    let square = 0u64
+    let changed = 0u64
+    let max_abs = 0.0f64
+    let heat = Vec.with_capacity<u8>(need)
+    let idx = 0u64
+    while idx < pixels {
+        let p = idx * 4u64
+        let x = idx % w.to_u64()
+        let y = idx / w.to_u64()
+        let delta = 0u64
+        let c = 0u64
+        while c < channels {
+            let d0 = a[p + c]
+            let d1 = b[p + c]
+            let d = if d0 >= d1 { d0 - d1 } else { d1 - d0 }
+            let du = d.to_u64()
+            if du > delta { delta = du }
+            abs += du
+            square += du * du
+            c += 1u64
+        }
+        let md = delta.to_f64() / 255.0f64
+        let is_changed = if threshold > 0.0f64 { md > threshold } else { delta > 0u64 }
+        if is_changed {
+            changed += 1u64
+            if x < bounds[0].to_u64() { bounds[0] = x.to_u32() }
+            if y < bounds[1].to_u64() { bounds[1] = y.to_u32() }
+            if x > bounds[2].to_u64() { bounds[2] = x.to_u32() }
+            if y > bounds[3].to_u64() { bounds[3] = y.to_u32() }
+        }
+        if md > max_abs { max_abs = md }
+        let t = std.f32.sqrt(delta.to_f32() / 255.0f32)
+        let r = vw_clamp_u8_f32(12.0f32 + 450.0f32 * t)
+        let gm = if t - 0.37f32 > 0.0f32 { t - 0.37f32 } else { 0.0f32 }
+        let g = vw_clamp_u8_f32(18.0f32 + gm * 370.0f32)
+        let bm0 = std.f32.abs(t * 3.0f32 - 1.0f32)
+        let bm = if 1.0f32 - bm0 > 0.0f32 { 1.0f32 - bm0 } else { 0.0f32 }
+        let bl = vw_clamp_u8_f32(32.0f32 + 110.0f32 * bm)
+        heat.push(r)
+        heat.push(g)
+        heat.push(bl)
+        heat.push(255u8)
+        idx += 1u64
+    }
+    let pixels_f = pixels.to_f64()
+    let n = pixels_f * channels.to_f64()
+    let mse = square.to_f64() / (n * 255.0f64 * 255.0f64)
+    let psnr = if square == 0u64 {
+        std.f64.INFINITY
+    } else {
+        -10.0f64 * std.f64.log10(mse)
+    }
+    let ssim = vw_ssim(a, b, w, h)
+    if changed == 0u64 { ssim = 1.0f64 }
+    let has2d = changed > 0u64
+    let bbox2d = if has2d { bounds } else { [0u32, 0u32, 0u32, 0u32] }
+    let diff = BaDiff {
+        psnr_db: psnr,
+        ssim: ssim,
+        mse: mse,
+        mean_abs_diff: abs.to_f64() / (n * 255.0f64),
+        max_abs_diff: max_abs,
+        changed_pct: 100.0f64 * changed.to_f64() / pixels_f,
+        bbox_2d: bbox2d,
+        bbox_3d: [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        has_2d: if has2d { 1u32 } else { 0u32 },
+        has_3d: 0u32,
+    }
+    (diff, heat)
+}
+
+pub fn compute_image_diff(a: ImageData, b: ImageData, threshold: f32) -> BaDiff fails { FfiError } {
+    if !std.f32.is_finite(threshold) || threshold < 0.0f32 {
+        fail err_invalid("threshold must be finite and >= 0")
+    }
+    let ca = vw_to_rgba8(a)?
+    let cb = vw_to_rgba8(b)?
+    let res = vw_diff_rgba(ca.0, ca.1, ca.2.view_of(), cb.0, cb.1, cb.2.view_of(), threshold.to_f64())?
+    res.0
+}
+
+priv fn vw_ensure_dir(dir: str) needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    if dir.is_empty() { return }
+    match (try std.sys.Fs.make_dir_all(dir)) {
+        .Ok(_) => {},
+        .Err(e) => fail err_io_at(dir, e),
+    }
+}
+
+priv fn vw_ensure_parent(path: str) needs { std.sys.Fs, FfiOs } fails { FfiError } {
+    if path_parent(path) is .Some(parent) {
+        if !parent.is_empty() {
+            vw_ensure_dir(parent)?
+        }
+    }
+}
+
+priv fn vw_save_png_rgba(w: u32, h: u32, move rgba: Vec<u8>, path: str) needs { std.sys.Fs, FfiOs, MediaBackend } fails { FfiError } {
+    let need = checked_mul_u64(checked_mul_u64(w.to_u64(), h.to_u64())?, 4u64)?
+    if rgba.len() != need {
+        fail err_engine("malformed RGBA8 framebuffer from render backend")
+    }
+    vw_ensure_parent(path)?
+    let img = ImageData {
+        id: 0u32,
+        name: "",
+        width: w,
+        height: h,
+        color_space: "sRGB",
+        alpha_mode: "straight",
+        source_path: .None,
+        packed: false,
+        pixels: ImagePixels.Rgba8 { data: move rgba },
+    }
+    MediaBackend.save_png(img, path)?
+}
+
+priv fn vw_preview_rgba_to_linear(rgba: [u8]) -> Vec<[f32; 4]> {
+    let n = rgba.len() / 4u64
+    let out = Vec.with_capacity<[f32; 4]>(n)
+    let i = 0u64
+    while i < n {
+        let p = i * 4u64
+        let a = rgba[p + 3u64].to_f32() / 255.0f32
+        let r0 = srgb_to_linear_u8(rgba[p])
+        let g0 = srgb_to_linear_u8(rgba[p + 1u64])
+        let b0 = srgb_to_linear_u8(rgba[p + 2u64])
+        let r = if a < 1.0f32 { r0 * a } else { r0 }
+        let g = if a < 1.0f32 { g0 * a } else { g0 }
+        let b = if a < 1.0f32 { b0 * a } else { b0 }
+        out.push([r, g, b, a])
+        i += 1u64
+    }
+    out
+}
+
+priv fn vw_write_rendered_frame(path: str, format: u32, move rf: RenderedFrame) needs { std.sys.Fs, FfiOs, MediaBackend } fails { FfiError } {
+    let w = rf.width
+    let h = rf.height
+    if w == 0u32 || h == 0u32 {
+        fail err_engine("malformed empty rendered frame")
+    }
+    match format {
+        BA_SEQ_PNG => {
+            let rgba = rf.rgba8
+            vw_save_png_rgba(w, h, rgba, path)?
+        },
+        BA_SEQ_EXR => {
+            let expected = checked_mul_u64(w.to_u64(), h.to_u64())?
+            let lin = if rf.linear_rgba.len() == expected {
+                rf.linear_rgba
+            } else if rf.rgba8.len() == checked_mul_u64(expected, 4u64)? {
+                vw_preview_rgba_to_linear(rf.rgba8.view_of())
+            } else {
+                fail err_engine("linear framebuffer length ${rf.linear_rgba.len()} does not match ${w}x${h}")
+            }
+            vw_ensure_parent(path)?
+            MediaBackend.save_exr(w, h, lin.view_of(), path)?
+        },
+        _ => fail err_invalid("unknown sequence format"),
+    }
+}
+
+// ---- 5x7 glyphs and contact-sheet compositor ----
+
+priv fn vw_glyph(c: u8) -> Option<[u8; 7]> {
+    match c {
+        32u8 => .Some([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]),
+        33u8 => .Some([4u8, 4u8, 4u8, 4u8, 4u8, 0u8, 4u8]),
+        34u8 => .Some([10u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8]),
+        35u8 => .Some([10u8, 10u8, 31u8, 10u8, 31u8, 10u8, 10u8]),
+        37u8 => .Some([24u8, 25u8, 2u8, 4u8, 8u8, 19u8, 3u8]),
+        38u8 => .Some([12u8, 18u8, 20u8, 8u8, 21u8, 18u8, 13u8]),
+        39u8 => .Some([4u8, 4u8, 8u8, 0u8, 0u8, 0u8, 0u8]),
+        40u8 => .Some([2u8, 4u8, 8u8, 8u8, 8u8, 4u8, 2u8]),
+        41u8 => .Some([8u8, 4u8, 2u8, 2u8, 2u8, 4u8, 8u8]),
+        42u8 => .Some([0u8, 4u8, 21u8, 14u8, 21u8, 4u8, 0u8]),
+        43u8 => .Some([0u8, 4u8, 4u8, 31u8, 4u8, 4u8, 0u8]),
+        44u8 => .Some([0u8, 0u8, 0u8, 0u8, 12u8, 4u8, 8u8]),
+        45u8 => .Some([0u8, 0u8, 0u8, 31u8, 0u8, 0u8, 0u8]),
+        46u8 => .Some([0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 12u8]),
+        47u8 => .Some([1u8, 2u8, 2u8, 4u8, 8u8, 8u8, 16u8]),
+        48u8 => .Some([14u8, 17u8, 19u8, 21u8, 25u8, 17u8, 14u8]),
+        49u8 => .Some([4u8, 12u8, 4u8, 4u8, 4u8, 4u8, 14u8]),
+        50u8 => .Some([14u8, 17u8, 1u8, 2u8, 4u8, 8u8, 31u8]),
+        51u8 => .Some([30u8, 1u8, 1u8, 14u8, 1u8, 1u8, 30u8]),
+        52u8 => .Some([2u8, 6u8, 10u8, 18u8, 31u8, 2u8, 2u8]),
+        53u8 => .Some([31u8, 16u8, 30u8, 1u8, 1u8, 17u8, 14u8]),
+        54u8 => .Some([6u8, 8u8, 16u8, 30u8, 17u8, 17u8, 14u8]),
+        55u8 => .Some([31u8, 1u8, 2u8, 4u8, 8u8, 8u8, 8u8]),
+        56u8 => .Some([14u8, 17u8, 17u8, 14u8, 17u8, 17u8, 14u8]),
+        57u8 => .Some([14u8, 17u8, 17u8, 15u8, 1u8, 2u8, 12u8]),
+        58u8 => .Some([0u8, 12u8, 12u8, 0u8, 12u8, 12u8, 0u8]),
+        60u8 => .Some([2u8, 4u8, 8u8, 16u8, 8u8, 4u8, 2u8]),
+        61u8 => .Some([0u8, 0u8, 31u8, 0u8, 31u8, 0u8, 0u8]),
+        62u8 => .Some([8u8, 4u8, 2u8, 1u8, 2u8, 4u8, 8u8]),
+        63u8 => .Some([14u8, 17u8, 1u8, 2u8, 4u8, 0u8, 4u8]),
+        64u8 => .Some([14u8, 17u8, 23u8, 21u8, 23u8, 16u8, 14u8]),
+        65u8 => .Some([14u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8]),
+        66u8 => .Some([30u8, 17u8, 17u8, 30u8, 17u8, 17u8, 30u8]),
+        67u8 => .Some([14u8, 17u8, 16u8, 16u8, 16u8, 17u8, 14u8]),
+        68u8 => .Some([28u8, 18u8, 17u8, 17u8, 17u8, 18u8, 28u8]),
+        69u8 => .Some([31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 31u8]),
+        70u8 => .Some([31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 16u8]),
+        71u8 => .Some([14u8, 17u8, 16u8, 23u8, 17u8, 17u8, 15u8]),
+        72u8 => .Some([17u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8]),
+        73u8 => .Some([14u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8]),
+        74u8 => .Some([7u8, 2u8, 2u8, 2u8, 2u8, 18u8, 12u8]),
+        75u8 => .Some([17u8, 18u8, 20u8, 24u8, 20u8, 18u8, 17u8]),
+        76u8 => .Some([16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 31u8]),
+        77u8 => .Some([17u8, 27u8, 21u8, 21u8, 17u8, 17u8, 17u8]),
+        78u8 => .Some([17u8, 17u8, 25u8, 21u8, 19u8, 17u8, 17u8]),
+        79u8 => .Some([14u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8]),
+        80u8 => .Some([30u8, 17u8, 17u8, 30u8, 16u8, 16u8, 16u8]),
+        81u8 => .Some([14u8, 17u8, 17u8, 17u8, 21u8, 18u8, 13u8]),
+        82u8 => .Some([30u8, 17u8, 17u8, 30u8, 20u8, 18u8, 17u8]),
+        83u8 => .Some([15u8, 16u8, 16u8, 14u8, 1u8, 1u8, 30u8]),
+        84u8 => .Some([31u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8]),
+        85u8 => .Some([17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8]),
+        86u8 => .Some([17u8, 17u8, 17u8, 17u8, 17u8, 10u8, 4u8]),
+        87u8 => .Some([17u8, 17u8, 17u8, 21u8, 21u8, 21u8, 10u8]),
+        88u8 => .Some([17u8, 17u8, 10u8, 4u8, 10u8, 17u8, 17u8]),
+        89u8 => .Some([17u8, 17u8, 17u8, 10u8, 4u8, 4u8, 4u8]),
+        90u8 => .Some([31u8, 1u8, 2u8, 4u8, 8u8, 16u8, 31u8]),
+        91u8 => .Some([14u8, 8u8, 8u8, 8u8, 8u8, 8u8, 14u8]),
+        93u8 => .Some([14u8, 2u8, 2u8, 2u8, 2u8, 2u8, 14u8]),
+        95u8 => .Some([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 31u8]),
+        97u8 => .Some([0u8, 0u8, 14u8, 1u8, 15u8, 17u8, 15u8]),
+        98u8 => .Some([16u8, 16u8, 22u8, 25u8, 17u8, 17u8, 30u8]),
+        99u8 => .Some([0u8, 0u8, 14u8, 16u8, 16u8, 17u8, 14u8]),
+        100u8 => .Some([1u8, 1u8, 13u8, 19u8, 17u8, 17u8, 15u8]),
+        101u8 => .Some([0u8, 0u8, 14u8, 17u8, 31u8, 16u8, 14u8]),
+        102u8 => .Some([6u8, 9u8, 8u8, 28u8, 8u8, 8u8, 8u8]),
+        103u8 => .Some([0u8, 15u8, 17u8, 17u8, 15u8, 1u8, 14u8]),
+        104u8 => .Some([16u8, 16u8, 22u8, 25u8, 17u8, 17u8, 17u8]),
+        105u8 => .Some([4u8, 0u8, 12u8, 4u8, 4u8, 4u8, 14u8]),
+        106u8 => .Some([2u8, 0u8, 6u8, 2u8, 2u8, 18u8, 12u8]),
+        107u8 => .Some([16u8, 16u8, 18u8, 20u8, 24u8, 20u8, 18u8]),
+        108u8 => .Some([12u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8]),
+        109u8 => .Some([0u8, 0u8, 26u8, 21u8, 21u8, 17u8, 17u8]),
+        110u8 => .Some([0u8, 0u8, 22u8, 25u8, 17u8, 17u8, 17u8]),
+        111u8 => .Some([0u8, 0u8, 14u8, 17u8, 17u8, 17u8, 14u8]),
+        112u8 => .Some([0u8, 0u8, 30u8, 17u8, 30u8, 16u8, 16u8]),
+        113u8 => .Some([0u8, 0u8, 13u8, 19u8, 15u8, 1u8, 1u8]),
+        114u8 => .Some([0u8, 0u8, 22u8, 25u8, 16u8, 16u8, 16u8]),
+        115u8 => .Some([0u8, 0u8, 14u8, 16u8, 14u8, 1u8, 30u8]),
+        116u8 => .Some([8u8, 8u8, 28u8, 8u8, 8u8, 9u8, 6u8]),
+        117u8 => .Some([0u8, 0u8, 17u8, 17u8, 17u8, 19u8, 13u8]),
+        118u8 => .Some([0u8, 0u8, 17u8, 17u8, 17u8, 10u8, 4u8]),
+        119u8 => .Some([0u8, 0u8, 17u8, 17u8, 21u8, 21u8, 10u8]),
+        120u8 => .Some([0u8, 0u8, 17u8, 10u8, 4u8, 10u8, 17u8]),
+        121u8 => .Some([0u8, 0u8, 17u8, 17u8, 15u8, 1u8, 14u8]),
+        122u8 => .Some([0u8, 0u8, 31u8, 2u8, 4u8, 8u8, 31u8]),
+        124u8 => .Some([4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8]),
+        126u8 => .Some([0u8, 0u8, 8u8, 21u8, 2u8, 0u8, 0u8]),
+        _ => .None,
+    }
+}
+
+priv fn vw_auto_cols(n: u64) -> u32 {
+    if n == 0u64 { return 1u32 }
+    let cols = 1u64
+    while cols * cols < n {
+        cols += 1u64
+    }
+    cols.to_u32()
+}
+
+priv fn vw_auto_label_scale(cell_w: u32, cell_h: u32) -> u32 {
+    let a = cell_w / 160u32
+    let b = cell_h / 90u32
+    let s = if a < b { a } else { b }
+    if s < 1u32 { 1u32 } else { s }
+}
+
+priv fn vw_text_width(chars: u64, scale: i64) -> i64 {
+    let w = chars.to_i64() * 6i64 * scale - scale
+    if w > 0i64 { w } else { 0i64 }
+}
+
+priv fn vw_fill_rect(
+    mut rgba: Vec<u8>,
+    cw: u32,
+    ch: u32,
+    x0in: i64,
+    y0in: i64,
+    x1in: i64,
+    y1in: i64,
+    color: [u8; 3],
+) {
+    let w = cw.to_i64()
+    let h = ch.to_i64()
+    let x0 = if x0in < 0i64 { 0i64 } else if x0in > w { w } else { x0in }
+    let x1 = if x1in < 0i64 { 0i64 } else if x1in > w { w } else { x1in }
+    let y0 = if y0in < 0i64 { 0i64 } else if y0in > h { h } else { y0in }
+    let y1 = if y1in < 0i64 { 0i64 } else if y1in > h { h } else { y1in }
+    if x1 <= x0 || y1 <= y0 { return }
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let p = (y.to_u64() * cw.to_u64() + x.to_u64()) * 4u64
+            rgba[p] = color[0u64]
+            rgba[p + 1u64] = color[1u64]
+            rgba[p + 2u64] = color[2u64]
+            rgba[p + 3u64] = 255u8
+            x += 1i64
+        }
+        y += 1i64
+    }
+}
+
+priv fn vw_blit_rgba(
+    mut dst: Vec<u8>,
+    dw: u32,
+    dh: u32,
+    x0: i64,
+    y0: i64,
+    src: [u8],
+    sw: u32,
+    sh: u32,
+) {
+    let row = 0u32
+    while row < sh {
+        let col = 0u32
+        while col < sw {
+            let dx = x0 + col.to_i64()
+            let dy = y0 + row.to_i64()
+            if dx >= 0i64 && dy >= 0i64 && dx < dw.to_i64() && dy < dh.to_i64() {
+                let di = (dy.to_u64() * dw.to_u64() + dx.to_u64()) * 4u64
+                let si = (row.to_u64() * sw.to_u64() + col.to_u64()) * 4u64
+                if si + 3u64 < src.len() && di + 3u64 < dst.len() {
+                    dst[di] = src[si]
+                    dst[di + 1u64] = src[si + 1u64]
+                    dst[di + 2u64] = src[si + 2u64]
+                    dst[di + 3u64] = 255u8
+                }
+            }
+            col += 1u32
+        }
+        row += 1u32
+    }
+}
+
+priv fn vw_draw_glyphs(
+    mut canvas: Vec<u8>,
+    cw: u32,
+    ch: u32,
+    text: str,
+    left: i64,
+    top: i64,
+    scale: i64,
+    clip_x0: i64,
+    clip_y0: i64,
+    clip_x1: i64,
+    clip_y1: i64,
+    color: [u8; 3],
+) {
+    let adv = 6i64 * scale
+    let ci = 0u64
+    while ci < text.len() {
+        let code = text.byte(ci)
+        let gopt = vw_glyph(code)
+        let glyph = match gopt {
+            .Some(g) => g,
+            .None => match vw_glyph(63u8) {
+                .Some(g) => g,
+                .None => [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+            },
+        }
+        let gx = left + ci.to_i64() * adv
+        let row = 0u64
+        while row < 7u64 {
+            let bits = glyph[row]
+            let col = 0i64
+            while col < 5i64 {
+                let bit = 1u8 << (4i64 - col).to_u8()
+                if (bits & bit) != 0u8 {
+                    let px = gx + col * scale
+                    let py = top + row.to_i64() * scale
+                    let fx0 = if px < clip_x0 { clip_x0 } else { px }
+                    let fy0 = if py < clip_y0 { clip_y0 } else { py }
+                    let fx1 = if px + scale > clip_x1 { clip_x1 } else { px + scale }
+                    let fy1 = if py + scale > clip_y1 { clip_y1 } else { py + scale }
+                    if fx1 > fx0 && fy1 > fy0 {
+                        vw_fill_rect(mut canvas, cw, ch, fx0, fy0, fx1, fy1, color)
+                    }
+                }
+                col += 1i64
+            }
+            row += 1u64
+        }
+        ci += 1u64
+    }
+}
+
+priv fn vw_fit_text(text: str, max_w: i64, scale_in: u32) -> (str, u32) {
+    let min_scale = if scale_in / 2u32 > 1u32 { scale_in / 2u32 } else { 1u32 }
+    let s = if scale_in < 1u32 { 1u32 } else { scale_in }
+    while s > min_scale && vw_text_width(text.len(), s.to_i64()) > max_w {
+        s -= 1u32
+    }
+    if vw_text_width(text.len(), s.to_i64()) <= max_w {
+        return (text.clone(), s)
+    }
+    let fit = if max_w + s.to_i64() > 0i64 {
+        ((max_w + s.to_i64()) / (6i64 * s.to_i64()))
+    } else { 0i64 }
+    let fitn = if fit < 0i64 { 0u64 } else { fit.to_u64() }
+    if fitn >= 3u64 {
+        let take0 = fitn - 2u64
+        let take1 = if take0 > text.len() { text.len() } else { take0 }
+        let take = text.floor_char_boundary(take1)
+        let clipped = text[0u64..take].clone()
+        let b = std.bytes.Bytes.with_capacity(take + 2u64)
+        b.push_str(clipped)
+        b.push_str("..")
+        let out = match (try b.to_str()) {
+            .Ok(x) => x,
+            .Err(_) => text.clone(),
+        }
+        (out, s)
+    } else {
+        let take0 = if fitn > text.len() { text.len() } else { fitn }
+        let take = text.floor_char_boundary(take0)
+        (text[0u64..take].clone(), s)
+    }
+}
+
+priv fn vw_draw_title(
+    mut canvas: Vec<u8>,
+    cw: u32,
+    ch: u32,
+    header: u32,
+    title: str,
+    scale: u32,
+    color: [u8; 3],
+    plate: [u8; 3],
+) {
+    if header == 0u32 { return }
+    vw_fill_rect(mut canvas, cw, ch, 0i64, 0i64, cw.to_i64(), header.to_i64(), plate)
+    let pad = 2i64 * scale.to_i64()
+    let fitted = vw_fit_text(title, cw.to_i64() - 2i64 * pad, scale)
+    let text = fitted.0
+    let s = fitted.1.to_i64()
+    let tw = vw_text_width(text.len(), s)
+    let left = ((cw.to_i64() - tw) / 2i64)
+    let left_c = if left < pad { pad } else { left }
+    let top = (header.to_i64() - 7i64 * s) / 2i64
+    vw_draw_glyphs(mut canvas, cw, ch, text, left_c, top, s, 0i64, 0i64, cw.to_i64(), header.to_i64(), color)
+}
+
+priv fn vw_draw_label(
+    mut canvas: Vec<u8>,
+    cw: u32,
+    ch: u32,
+    cell_x: u32,
+    cell_y: u32,
+    cell_w: u32,
+    cell_h: u32,
+    text: str,
+    scale_in: u32,
+    color: [u8; 3],
+    plate: [u8; 3],
+) {
+    if text.is_empty() || scale_in == 0u32 { return }
+    let pad0 = 2u32 * scale_in
+    let pad_u = if pad0 > 2u32 { pad0 } else { 2u32 }
+    let fitted = vw_fit_text(text, cell_w.to_i64() - 2i64 * pad_u.to_i64(), scale_in)
+    let t = fitted.0
+    let scale = fitted.1.to_i64()
+    let pad = 2i64 * scale
+    let pad_c = if pad > 2i64 { pad } else { 2i64 }
+    let glyph_h = 7i64 * scale
+    let left = cell_x.to_i64() + pad_c
+    let top = cell_y.to_i64() + pad_c
+    let clip_x0 = cell_x.to_i64()
+    let clip_y0 = cell_y.to_i64()
+    let clip_x1 = cell_x.to_i64() + cell_w.to_i64()
+    let clip_y1 = cell_y.to_i64() + cell_h.to_i64()
+    let plate_y1 = top + glyph_h + pad_c
+    vw_fill_rect(mut canvas, cw, ch, clip_x0, clip_y0, clip_x1, plate_y1, plate)
+    vw_draw_glyphs(mut canvas, cw, ch, t, left, top, scale, clip_x0, clip_y0, clip_x1, clip_y1, color)
+}
+
+priv fn vw_resize_nearest(src: [u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(dw.to_u64() * dh.to_u64() * 4u64)
+    let y = 0u32
+    while y < dh {
+        let sy = (y.to_u64() * sh.to_u64()) / dh.to_u64()
+        let x = 0u32
+        while x < dw {
+            let sx = (x.to_u64() * sw.to_u64()) / dw.to_u64()
+            let si = (sy * sw.to_u64() + sx) * 4u64
+            out.push(src[si])
+            out.push(src[si + 1u64])
+            out.push(src[si + 2u64])
+            out.push(src[si + 3u64])
+            x += 1u32
+        }
+        y += 1u32
+    }
+    out
+}
+
+priv fn vw_compose_sheet(tiles: Vec<vw_tile>, opts: vw_sheet_opts, path: str) needs { std.sys.Fs, FfiOs, MediaBackend } fails { FfiError } {
+    let n = tiles.len()
+    if n == 0u64 {
+        fail err_invalid("contact sheet requires at least one tile")
+    }
+    let cell_w = 0u32
+    let cell_h = 0u32
+    let i = 0u64
+    while i < n {
+        let tw = tiles[i].width
+        let th = tiles[i].height
+        if tw == 0u32 || th == 0u32 {
+            fail err_invalid("contact sheet tile has empty size")
+        }
+        let need = checked_mul_u64(checked_mul_u64(tw.to_u64(), th.to_u64())?, 4u64)?
+        if tiles[i].rgba.len() != need {
+            fail err_invalid("contact sheet tile pixel buffer mismatch")
+        }
+        if tw > cell_w { cell_w = tw }
+        if th > cell_h { cell_h = th }
+        i += 1u64
+    }
+    let scale = vw_auto_label_scale(cell_w, cell_h)
+    let band = 11u32 * scale
+    let title = match opts.title {
+        .Some(t) => t.trim().clone(),
+        .None => "",
+    }
+    let header = if title.is_empty() { 0u32 } else { 11u32 * scale }
+    let border = opts.border
+    let hero = opts.hero_top && n >= 2u64
+    if hero {
+        let rest = n - 1u64
+        let cols = if opts.columns == 0u32 {
+            let c = if rest < 1u64 { 1u32 } else if rest > 4u64 { 4u32 } else { rest.to_u32() }
+            c
+        } else {
+            let c = opts.columns.to_u64()
+            let m = if c > rest { rest } else { c }
+            if m < 1u64 { 1u32 } else { m.to_u32() }
+        }
+        let grid_rows = (rest + cols.to_u64() - 1u64) / cols.to_u64()
+        let width64 = cols.to_u64() * cell_w.to_u64() + (cols.to_u64() + 1u64) * border.to_u64()
+        if width64 > std.u32.MAX.to_u64() { fail err_invalid("contact sheet width overflow") }
+        let width = width64.to_u32()
+        let span_w64 = width64 - 2u64 * border.to_u64()
+        let span_w = span_w64.to_u32()
+        let hero_orig = (tiles[0].height.to_u64() * span_w64) / tiles[0].width.to_u64()
+        let hero_max = cell_h.to_u64() * 2u64
+        let hero_h64 = if hero_orig < 1u64 { 1u64 } else if hero_orig > hero_max { hero_max } else { hero_orig }
+        let hero_h = hero_h64.to_u32()
+        let hero_w_orig = (tiles[0].width.to_u64() * hero_h64) / tiles[0].height.to_u64()
+        let hero_w64 = if hero_w_orig < 1u64 { 1u64 } else if hero_w_orig > span_w64 { span_w64 } else { hero_w_orig }
+        let hero_w = hero_w64.to_u32()
+        let height64 = header.to_u64()
+            + border.to_u64()
+            + band.to_u64()
+            + hero_h64
+            + border.to_u64()
+            + grid_rows * (band.to_u64() + cell_h.to_u64() + border.to_u64())
+        if height64 > std.u32.MAX.to_u64() { fail err_invalid("contact sheet height overflow") }
+        let height = height64.to_u32()
+        let total_bytes = checked_mul_u64(checked_mul_u64(width64, height64)?, 4u64)?
+        let canvas = Vec.filled<u8>(total_bytes, 0u8)
+        let bg = [12u8, 12u8, 14u8]
+        vw_fill_rect(mut canvas, width, height, 0i64, 0i64, width.to_i64(), height.to_i64(), bg)
+        if header > 0u32 {
+            vw_draw_title(mut canvas, width, height, header, title, scale, opts.label_color, opts.label_plate)
+        }
+        let hero_band_y = header + border
+        let hero_y = hero_band_y + band
+        let hero_x = border + ((span_w - hero_w) / 2u32)
+        let resized = vw_resize_nearest(tiles[0].rgba.view_of(), tiles[0].width, tiles[0].height, hero_w, hero_h)
+        vw_blit_rgba(mut canvas, width, height, hero_x.to_i64(), hero_y.to_i64(), resized.view_of(), hero_w, hero_h)
+        let lbl0 = tiles[0].label
+        vw_draw_label(mut canvas, width, height, border, hero_band_y, span_w, band, lbl0, scale, opts.label_color, opts.label_plate)
+        let grid_top = hero_y + hero_h + border
+        let idx = 1u64
+        while idx < n {
+            let r = idx - 1u64
+            let row = (r / cols.to_u64()).to_u32()
+            let col = (r % cols.to_u64()).to_u32()
+            let cell_x = border + col * (cell_w + border)
+            let band_y = grid_top + row * (band + cell_h + border)
+            let cell_y = band_y + band
+            let px = cell_x + (cell_w - tiles[idx].width) / 2u32
+            let py = cell_y + (cell_h - tiles[idx].height) / 2u32
+            let src = tiles[idx].rgba
+            vw_blit_rgba(mut canvas, width, height, px.to_i64(), py.to_i64(), src.view_of(), tiles[idx].width, tiles[idx].height)
+            let lbl = tiles[idx].label
+            vw_draw_label(mut canvas, width, height, cell_x, band_y, cell_w, band, lbl, scale, opts.label_color, opts.label_plate)
+            idx += 1u64
+        }
+        vw_save_png_rgba(width, height, canvas, path)?
+        return
+    }
+    let cols = if opts.columns == 0u32 {
+        vw_auto_cols(n)
+    } else {
+        let c = opts.columns.to_u64()
+        let m = if c > n { n } else { c }
+        if m < 1u64 { 1u32 } else { m.to_u32() }
+    }
+    let rows = (n + cols.to_u64() - 1u64) / cols.to_u64()
+    let width64 = cols.to_u64() * cell_w.to_u64() + (cols.to_u64() + 1u64) * border.to_u64()
+    let height64 = header.to_u64()
+        + rows * (band.to_u64() + cell_h.to_u64())
+        + (rows + 1u64) * border.to_u64()
+    if width64 > std.u32.MAX.to_u64() || height64 > std.u32.MAX.to_u64() {
+        fail err_invalid("contact sheet size overflow")
+    }
+    let width = width64.to_u32()
+    let height = height64.to_u32()
+    let total_bytes = checked_mul_u64(checked_mul_u64(width64, height64)?, 4u64)?
+    let canvas = Vec.filled<u8>(total_bytes, 0u8)
+    let bg = [12u8, 12u8, 14u8]
+    vw_fill_rect(mut canvas, width, height, 0i64, 0i64, width.to_i64(), height.to_i64(), bg)
+    if header > 0u32 {
+        vw_draw_title(mut canvas, width, height, header, title, scale, opts.label_color, opts.label_plate)
+    }
+    let idx = 0u64
+    while idx < n {
+        let row = (idx / cols.to_u64()).to_u32()
+        let col = (idx % cols.to_u64()).to_u32()
+        let cell_x = border + col * (cell_w + border)
+        let band_y = header + border + row * (band + cell_h + border)
+        let cell_y = band_y + band
+        let px = cell_x + (cell_w - tiles[idx].width) / 2u32
+        let py = cell_y + (cell_h - tiles[idx].height) / 2u32
+        let src = tiles[idx].rgba
+        vw_blit_rgba(mut canvas, width, height, px.to_i64(), py.to_i64(), src.view_of(), tiles[idx].width, tiles[idx].height)
+        let lbl = tiles[idx].label
+        vw_draw_label(mut canvas, width, height, cell_x, band_y, cell_w, band, lbl, scale, opts.label_color, opts.label_plate)
+        idx += 1u64
+    }
+    vw_save_png_rgba(width, height, canvas, path)?
+}
+
+priv fn vw_vision_sheet_opts(columns: u32) -> vw_sheet_opts {
+    vw_sheet_opts {
+        columns: columns,
+        border: 5u32,
+        title: .None,
+        hero_top: false,
+        label_plate: [28u8, 38u8, 51u8],
+        label_color: [224u8, 241u8, 255u8],
+    }
+}
+
+priv fn vw_beats_sheet_opts(columns: u32, title: Option<str>, hero_top: bool) -> vw_sheet_opts {
+    vw_sheet_opts {
+        columns: columns,
+        border: 6u32,
+        title: title.clone(),
+        hero_top: hero_top,
+        label_plate: [5u8, 5u8, 6u8],
+        label_color: [255u8, 237u8, 140u8],
+    }
+}
+
+// ---- Spatial helpers for views / scene diffs ----
+
+priv fn vw_selection(st: SceneState, ids: [u32]) -> Vec<u32> fails { FfiError } {
+    let out = Vec.new<u32>()
+    if ids.len() == 0u64 {
+        let i = 0u64
+        while i < st.objects.len() {
+            if st.objects[i].kind == BA_OBJ_MESH && !st.objects[i].hidden_viewport && !st.objects[i].hidden_render {
+                out.push(st.objects[i].id)
+            }
+            i += 1u64
+        }
+        return out
+    }
+    let k = 0u64
+    while k < ids.len() {
+        let id = ids[k]
+        let j = 0u64
+        while j < out.len() {
+            if out[j] == id {
+                fail err_invalid("unknown, hidden or duplicate target")
+            }
+            j += 1u64
+        }
+        let found = st.find_object_idx(id)
+        if found is .None {
+            fail err_invalid("unknown, hidden or duplicate target")
+        }
+        let .Some(oi) = found else { fail err_invalid("unknown, hidden or duplicate target") }
+        if st.objects[oi].kind != BA_OBJ_MESH || st.objects[oi].hidden_viewport || st.objects[oi].hidden_render {
+            fail err_invalid("unknown, hidden or duplicate target")
+        }
+        out.push(id)
+        k += 1u64
+    }
+    out
+}
+
+priv fn vw_mat4_finite(m: Mat4) -> bool {
+    let i = 0u64
+    while i < 16u64 {
+        if !std.f32.is_finite(m.m[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn vw_camera_points(st: SceneState, ids: [u32]) -> Vec<Vec3> fails { FfiError } {
+    let selected = vw_selection(st, ids)?
+    let pts = Vec.new<Vec3>()
+    let k = 0u64
+    while k < selected.len() {
+        let id = selected[k]
+        let resolved = st.resolve_mesh_obj(id)?
+        let mi = resolved.1
+        let wm = st.world_matrix(id)?
+        if !vw_mat4_finite(wm) {
+            fail err_engine("non-finite transform")
+        }
+        let n = st.meshes[mi].positions.len()
+        let j = 0u64
+        while j < n {
+            let wp = wm.transform_point(Vec3.from_arr(st.meshes[mi].positions[j]))
+            pts.push(wp)
+            j += 1u64
+        }
+        k += 1u64
+    }
+    if pts.is_empty() {
+        fail err_invalid("empty or invalid target")
+    }
+    let i = 0u64
+    while i < pts.len() {
+        if !pts[i].is_finite() {
+            fail err_invalid("empty or invalid target")
+        }
+        i += 1u64
+    }
+    pts
+}
+
+priv fn vw_orbit(az: f32, el: f32) -> Vec3 {
+    let sa = std.f32.sin(az)
+    let ca = std.f32.cos(az)
+    let se = std.f32.sin(el)
+    let ce = std.f32.cos(el)
+    let raw = Vec3.new(sa * ce, -ca * ce, se)
+    match raw.try_normalize() {
+        .Some(v) => v,
+        .None => raw,
+    }
+}
+
+priv fn vw_basis(back: Vec3) -> (Vec3, Vec3) {
+    let up = if std.f32.abs(back.z) > 0.99999f32 {
+        Vec3.unit_y()
+    } else {
+        Vec3.unit_z()
+    }
+    let right = up.cross(back).normalize_or(Vec3.unit_x())
+    (right, back.cross(right))
+}
+
+priv fn vw_points_bounds(points: [Vec3]) -> (Vec3, Vec3) {
+    let mn = Vec3.new(std.f32.MAX, std.f32.MAX, std.f32.MAX)
+    let mx = Vec3.new(std.f32.MIN, std.f32.MIN, std.f32.MIN)
+    let i = 0u64
+    while i < points.len() {
+        mn = mn.min(points[i])
+        mx = mx.max(points[i])
+        i += 1u64
+    }
+    (mn, mx)
+}
+
+priv fn vw_fit(
+    points: [Vec3],
+    back: Vec3,
+    fill: f32,
+    lens: f32,
+    width: f32,
+    height: f32,
+) -> BaCamera fails { FfiError } {
+    if !back.is_finite()
+        || !std.f32.is_finite(fill)
+        || fill <= 0.0f32
+        || fill > 1.0f32
+        || !std.f32.is_finite(lens)
+        || lens <= 0.0f32
+        || width <= 0.0f32
+        || height <= 0.0f32
+    {
+        fail err_invalid("invalid camera parameters")
+    }
+    let bounds = vw_points_bounds(points)
+    let lo = bounds.0
+    let hi = bounds.1
+    let center = lo.add(hi).scale(0.5f32)
+    let basis = vw_basis(back)
+    let u = basis.0
+    let v = basis.1
+    let max_dim = std.f32.max(width, height)
+    let multiplier = 2.0f32 * lens * max_dim / (36.0f32 * fill)
+    let min_depth = hi.sub(lo).length() * std.f32.sqrt(std.f32.EPSILON)
+    let distance = 0.0f32
+    let i = 0u64
+    while i < points.len() {
+        let q = points[i].sub(center)
+        let ex = std.f32.abs(q.dot(u)) / width
+        let ey = std.f32.abs(q.dot(v)) / height
+        let extent = std.f32.max(ex, ey)
+        let candidate = q.dot(back) + std.f32.max(extent * multiplier, min_depth)
+        distance = std.f32.max(distance, candidate)
+        i += 1u64
+    }
+    let eye = center.add(back.scale(distance))
+    if !eye.is_finite() || (eye.x == center.x && eye.y == center.y && eye.z == center.z) {
+        fail err_invalid("unrepresentable camera")
+    }
+    BaCamera {
+        eye: [eye.x, eye.y, eye.z],
+        target: [center.x, center.y, center.z],
+        lens_mm: lens,
+        focus_m: 0.0f32,
+        fstop: 0.0f32,
+        shutter: 0.0f32,
+        shutter_open: 0.0f32,
+        shutter_close: 0.0f32,
+        continuous: 0u32,
+    }
+}
+
+priv fn vw_aim(eye: [f32; 3], target: [f32; 3]) -> Transform fails { FfiError } {
+    let e = Vec3.from_arr(eye)
+    let t = Vec3.from_arr(target)
+    let d = match t.sub(e).try_normalize() {
+        .Some(v) => v,
+        .None => fail err_invalid("the look_at target is the position itself, so there is no direction to face | fix: move the position or the target"),
+    }
+    let up = if std.f32.abs(d.z) > 0.99999f32 { Vec3.unit_y() } else { Vec3.unit_z() }
+    let right = d.cross(up).normalize_or(Vec3.unit_x())
+    let up_cam = right.cross(d)
+    let rot_mat = Mat4.from_cols(
+        [right.x, right.y, right.z, 0.0f32],
+        [up_cam.x, up_cam.y, up_cam.z, 0.0f32],
+        [-d.x, -d.y, -d.z, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    )
+    Transform { location: eye, rotation: rot_mat.to_quat().to_euler_xyz(), scale: [1.0f32, 1.0f32, 1.0f32] }
+}
+
+priv fn vw_make_camera_data(id: u32, name: str, spec: BaCamera) -> CameraData {
+    let effective = if spec.shutter_open != 0.0f32 || spec.shutter_close != 0.0f32 {
+        spec.shutter_close - spec.shutter_open
+    } else {
+        spec.shutter
+    }
+    CameraData {
+        id: id,
+        name: name.clone(),
+        cam: spec,
+        ex: .None,
+        clip_start: 0.1f32,
+        clip_end: 1000.0f32,
+        sensor_width: 36.0f32,
+        shift_x: 0.0f32,
+        shift_y: 0.0f32,
+        ortho: false,
+        ortho_scale: 6.0f32,
+        dof_enabled: false,
+        dof_distance: 0.0f32,
+        dof_fstop: 0.0f32,
+        dof_blades: 0u32,
+        dof_ratio: 1.0f32,
+        dof_rotation: 0.0f32,
+        dof_target: .None,
+        shutter: effective,
+        keys_loc: Vec.new<(u32, [f32; 3])>(),
+        keys_target: Vec.new<(u32, [f32; 3])>(),
+        keys_lens: Vec.new<(u32, f32)>(),
+        keys_focus: Vec.new<(u32, f32)>(),
+        keys_fstop: Vec.new<(u32, f32)>(),
+    }
+}
+
+priv fn vw_apply_camera(mut snap: SceneState, camera: BaCamera, ortho: bool, ortho_scale: f32, selected: [u32]) fails { FfiError } {
+    let cam_id = 0u32
+    let found_cam = false
+    if snap.active_camera is .Some(raw) {
+        if snap.find_camera_idx(raw) is .Some(ci) {
+            cam_id = snap.cameras[ci].id
+            found_cam = true
+        } else if snap.find_object_idx(raw) is .Some(oi) {
+            if snap.objects[oi].kind == BA_OBJ_CAMERA {
+                if snap.objects[oi].data_id is .Some(did) {
+                    if snap.find_camera_idx(did) is .Some(ci) {
+                        cam_id = snap.cameras[ci].id
+                        found_cam = true
+                    }
+                }
+            }
+        }
+    }
+    if !found_cam {
+        if snap.cameras.is_empty() {
+            cam_id = snap.alloc_id()?
+            snap.cameras.push(vw_make_camera_data(cam_id, "Inspection Camera", camera))
+        } else {
+            cam_id = snap.cameras[0u64].id
+        }
+    }
+    let ci_res = snap.find_camera_idx(cam_id)
+    let ci = match ci_res {
+        .Some(i) => i,
+        .None => 0u64,
+    }
+    let e = Vec3.from_arr(camera.eye)
+    let t = Vec3.from_arr(camera.target)
+    let dist = t.sub(e).length()
+    let clip0 = if dist > 0.0f32 { dist * 0.001f32 } else { 0.01f32 }
+    let clip_s = if clip0 < 0.0001f32 { 0.0001f32 } else { clip0 }
+    let clip_e = dist * 1000.0f32 + 1000.0f32
+    snap.cameras[ci].cam = camera
+    snap.cameras[ci].ortho = ortho
+    snap.cameras[ci].ortho_scale = ortho_scale
+    snap.cameras[ci].dof_enabled = false
+    snap.cameras[ci].dof_distance = 0.0f32
+    snap.cameras[ci].dof_fstop = 0.0f32
+    snap.cameras[ci].clip_start = clip_s
+    snap.cameras[ci].clip_end = clip_e
+    snap.active_camera = .Some(cam_id)
+    let pose = vw_aim(camera.eye, camera.target)?
+    let found_obj = false
+    let oi = 0u64
+    while oi < snap.objects.len() {
+        if snap.objects[oi].kind == BA_OBJ_CAMERA {
+            if snap.objects[oi].data_id is .Some(did) {
+                if did == cam_id {
+                    snap.objects[oi].transform = pose
+                    found_obj = true
+                }
+            }
+        }
+        oi += 1u64
+    }
+    if !found_obj {
+        let oid = snap.alloc_obj_id()?
+        let obj = SceneObject.new(oid, "Inspection Camera", BA_OBJ_CAMERA, .Some(cam_id))
+        obj.transform = pose
+        snap.objects.push(move obj)
+    }
+    let i = 0u64
+    while i < snap.objects.len() {
+        if snap.objects[i].kind == BA_OBJ_LIGHT {
+            snap.objects[i].ray_visibility = snap.objects[i].ray_visibility & 4294967294u32
+        }
+        if selected.len() > 0u64 && snap.objects[i].kind != BA_OBJ_LIGHT && snap.objects[i].kind != BA_OBJ_CAMERA {
+            let id = snap.objects[i].id
+            let keep = false
+            let k = 0u64
+            while k < selected.len() {
+                if selected[k] == id { keep = true }
+                k += 1u64
+            }
+            if !keep {
+                snap.objects[i].hidden_render = true
+                snap.objects[i].hidden_viewport = true
+            }
+        }
+        i += 1u64
+    }
+    let li = 0u64
+    while li < snap.lights.len() {
+        snap.lights[li].ray_visibility = snap.lights[li].ray_visibility & 4294967294u32
+        li += 1u64
+    }
+}
+
+// ---- Lightweight object transform key evaluation ----
+
+priv fn vw_hermite(t_in: f32) -> f32 {
+    let t = std.f32.clamp(t_in, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn vw_key3_eval(keys: [Keyframe3], frame: u32, mode: u32) -> [f32; 3] {
+    let has_lo = false
+    let has_hi = false
+    let lo_i = 0u64
+    let hi_i = 0u64
+    let lo_f = 0u32
+    let hi_f = 0u32
+    let i = 0u64
+    while i < keys.len() {
+        let f = keys[i].frame
+        if f <= frame {
+            if !has_lo || f > lo_f {
+                has_lo = true
+                lo_i = i
+                lo_f = f
+            }
+        }
+        if f >= frame {
+            if !has_hi || f < hi_f {
+                has_hi = true
+                hi_i = i
+                hi_f = f
+            }
+        }
+        i += 1u64
+    }
+    if !has_lo {
+        if !has_hi { return [0.0f32, 0.0f32, 0.0f32] }
+        return keys[hi_i].value
+    }
+    if !has_hi { return keys[lo_i].value }
+    if lo_f == hi_f { return keys[lo_i].value }
+    let lo = keys[lo_i].value
+    let hi = keys[hi_i].value
+    let raw = (frame - lo_f).to_f32() / (hi_f - lo_f).to_f32()
+    let u = match mode {
+        BA_INTERP_STEP => 0.0f32,
+        BA_INTERP_BEZIER => vw_hermite(raw),
+        _ => raw,
+    }
+    Vec3.lerp(Vec3.from_arr(lo), Vec3.from_arr(hi), u).to_arr()
+}
+
+priv fn vw_eval_scene_at(mut st: SceneState, frame: u32) {
+    let oi = 0u64
+    while oi < st.objects.len() {
+        let d = st.objects[oi].default_interp
+        let mode = if d <= BA_INTERP_STEP { d } else { 0u32 }
+        let kl = st.objects[oi].keys_loc.clone()
+        if !kl.is_empty() {
+            st.objects[oi].transform.location = vw_key3_eval(kl.view_of(), frame, mode)
+        }
+        let kr = st.objects[oi].keys_rot.clone()
+        if !kr.is_empty() {
+            st.objects[oi].transform.rotation = vw_key3_eval(kr.view_of(), frame, mode)
+        }
+        let ks = st.objects[oi].keys_scale.clone()
+        if !ks.is_empty() {
+            st.objects[oi].transform.scale = vw_key3_eval(ks.view_of(), frame, mode)
+        }
+        oi += 1u64
+    }
+}
+
+// ---- Worker discovery, device normalization, render helper ----
+
+priv fn vw_worker_executable(path: str) -> bool needs { std.sys.Fs, FfiOs } {
+    if path.is_empty() { return false }
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => if st.kind is .File { is_executable_path(path) } else { false },
+        .Err(_) => false,
+    }
+}
+
+priv fn vw_resolve_worker() -> str needs { std.sys.Fs, std.sys.Env, FfiOs } fails { FfiError } {
+    let exe_name = if std.os.windows() { "ba-cycles-worker.exe" } else { "ba-cycles-worker" }
+    let env_keys: [str; 4] = ["BAKU_CYCLES_WORKER", "BA_CORE_CYCLES_WORKER", "BA_CYCLES_WORKER", "BA_CCL_WORKER"]
+    for key in env_keys {
+        if std.sys.Env.var(key) is .Some(raw) {
+            if !raw.is_empty() {
+                if vw_worker_executable(raw) { return raw }
+                if !raw.contains("/") && !raw.contains("\\") {
+                    if std.sys.Env.var("PATH") is .Some(path_env) {
+                        for dir in path_split_paths(path_env) {
+                            if dir.is_empty() { continue }
+                            let cand = path_join(dir, raw)
+                            if vw_worker_executable(cand) { return cand }
+                        }
+                    }
+                }
+                fail err_io("${key} points to '${raw}', which does not exist or is not an executable file")
+            }
+        }
+    }
+    if self_library_path() is .Some(library) {
+        if path_parent(library) is .Some(dir) {
+            let c1 = path_join(path_join(dir, "cycles"), exe_name)
+            if vw_worker_executable(c1) { return c1 }
+            if path_file_name(dir) is .Some(dir_name) {
+                if ascii_lower(dir_name) == "bin" {
+                    if path_parent(dir) is .Some(prefix) {
+                        let c2 = path_join(path_join(path_join(prefix, "lib"), "cycles"), exe_name)
+                        if vw_worker_executable(c2) { return c2 }
+                    }
+                }
+            }
+        }
+    }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_split_paths(path_env) {
+            if dir.is_empty() { continue }
+            let cand = path_join(dir, exe_name)
+            if vw_worker_executable(cand) { return cand }
+        }
+    }
+    let home: Option<str> = match std.sys.Env.var("HOME") {
+        .Some(h) => if h.is_empty() { .None } else { .Some(h) },
+        .None => match std.sys.Env.var("USERPROFILE") {
+            .Some(h) => if h.is_empty() { .None } else { .Some(h) },
+            .None => .None,
+        },
+    }
+    if home is .Some(home_dir) {
+        let base = path_join(home_dir.clone(), ".local")
+        let share = path_join(base.clone(), "share")
+        let baku = path_join(share.clone(), "baku")
+        let current = path_join(baku.clone(), "current")
+        let lib = path_join(current.clone(), "lib")
+        let cycles = path_join(lib.clone(), "cycles")
+        let cand = path_join(cycles, exe_name)
+        if vw_worker_executable(cand) { return cand }
+    }
+    fail err_io("ba-cycles-worker not found; set BA_CYCLES_WORKER or configure its path")
+}
+
+priv fn vw_parse_devices(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("devices=") {
+            if trimmed.len() > 8u64 {
+                let rest = trimmed[8u64..trimmed.len()].clone()
+                for part in rest.split(",") {
+                    let up = ascii_upper(part.trim())
+                    if !up.is_empty() { out.push(up) }
+                }
+            }
+            return out
+        }
+    }
+    out
+}
+
+priv fn vw_normalize_device(device: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, FfiOs } fails { FfiError } {
+    let up = ascii_upper(device.trim())
+    match up {
+        "CPU" => return "CPU",
+        "OPTIX" => return "OPTIX",
+        "METAL" => return "METAL",
+        "CUDA" => return "CUDA",
+        "HIP" => return "HIP",
+        "ONEAPI" => return "ONEAPI",
+        "GPU" => {},
+        "AUTO" => {},
+        _ => fail err_invalid("device \"$device\" does not exist | fix: pass \"CPU\", \"GPU\", \"AUTO\", \"OPTIX\", \"CUDA\", \"HIP\", \"METAL\" or \"ONEAPI\""),
+    }
+    if std.sys.Env.var("BAKU_GPU") is .Some(gpu) {
+        if gpu == "0" { return "CPU" }
+    }
+    let default_dev = if std.os.macos() { "METAL" } else { "OPTIX" }
+    let wr = try vw_resolve_worker()
+    let binary = match wr {
+        .Ok(b) => b,
+        .Err(_) => return default_dev,
+    }
+    let cmd = std.sys.command(binary)
+    std.sys.arg(mut cmd, "--list-devices")
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    let devices = match run_res {
+        .Ok(out) => match out.status {
+            .Code { code } => if code == 0u8 { vw_parse_devices(out.stdout) } else { Vec.new<str>() },
+            _ => Vec.new<str>(),
+        },
+        .Err(_) => Vec.new<str>(),
+    }
+    let prefs: [str; 5] = ["METAL", "OPTIX", "CUDA", "HIP", "ONEAPI"]
+    for want in prefs {
+        for found in devices.view_of() {
+            if found == want { return want.clone() }
+        }
+    }
+    "CPU"
+}
+
+priv fn vw_render_scene_frame(
+    scene_handle: u64,
+    mut st: SceneState,
+    frame: u32,
+    cfg: BaFilm,
+    preview: Option<PreviewPreset>,
+    pdev: Option<PreviewDevice>,
+    cycles_device: str,
+    denoise: bool,
+) -> RenderedFrame needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend, RenderBackend } fails { FfiError } {
+    let snap = st.clone()
+    snap.frame_current = frame.to_i32()
+    vw_eval_scene_at(mut snap, frame)
+    vw_render_prepared_frame(scene_handle, move snap, cfg, preview, pdev, cycles_device, denoise)?
+}
+
+// ---- Scene views ----
+
+priv fn vw_apply_grid(mut rgba: Vec<u8>, w: u32, h: u32, center: Vec3, back: Vec3, span: f32) {
+    let basis = vw_basis(back)
+    let u = basis.0
+    let v = basis.1
+    let min_dim = if w < h { w } else { h }
+    let max_dim = if w > h { w } else { h }
+    let sc0 = min_dim / 254u32
+    let scale = if sc0 < 1u32 { 1u32 } else { sc0 }
+    let ppm = max_dim.to_f64() / span.to_f64()
+    let wanted = 46.0f64 * scale.to_f64() / ppm
+    let unit = std.f64.pow(10.0f64, std.f64.floor(std.f64.log10(wanted)))
+    let cands: [f64; 5] = [1.0f64, 2.0f64, 2.5f64, 5.0f64, 10.0f64]
+    let step = 10.0f64 * unit
+    let ci = 0u64
+    while ci < 5u64 {
+        let s = cands[ci] * unit
+        if s >= wanted && step == 10.0f64 * unit {
+            step = s
+        }
+        ci += 1u64
+    }
+    let dec_f = 1.0f64 - std.f64.floor(std.f64.log10(step))
+    let decimals = if dec_f < 0.0f64 { 0u64 } else { dec_f.to_u64() }
+    let labels = Vec.new<(str, i64, i64)>()
+    let axis_i = 0u64
+    while axis_i < 2u64 {
+        let horizontal = axis_i == 0u64
+        let axis = if horizontal { u } else { v.neg() }
+        let length = if horizontal { w } else { h }
+        let cross = if horizontal { h } else { w }
+        let ax = std.f32.abs(axis.x)
+        let ay = std.f32.abs(axis.y)
+        let az = std.f32.abs(axis.z)
+        let idx = 0u64
+        if ay > ax && ay >= az { idx = 1u64 }
+        if az > ax && az > ay { idx = 2u64 }
+        let axis_val = if idx == 0u64 { axis.x } else if idx == 1u64 { axis.y } else { axis.z }
+        let center_val = if idx == 0u64 { center.x } else if idx == 1u64 { center.y } else { center.z }
+        let mid = center_val.to_f64()
+        let sign = vw_sign_f32(axis_val).to_f64()
+        let pitch = step / 5.0f64
+        let first = vw_round_f64(mid / pitch)
+        let r_raw = std.f64.floor(length.to_f64() * 0.5f64 / (ppm * pitch) + 0.5f64).to_i64() + 1i64
+        let r = if r_raw < 2i64 { 2i64 } else { r_raw }
+        let ii = -r
+        while ii <= r {
+            let tick = first + ii.to_f64()
+            let value = tick * pitch
+            let pos_f = vw_round_f64(length.to_f64() * 0.5f64 + (value - mid) * sign * ppm)
+            let pos = pos_f.to_i32()
+            if pos >= 0i32 && pos < length.to_i32() {
+                let q5 = std.f64.floor(tick / 5.0f64)
+                let major = tick - q5 * 5.0f64 == 0.0f64
+                let j = 0u32
+                while j < cross {
+                    let px = if horizontal { pos.to_u32() } else { j }
+                    let py = if horizontal { j } else { pos.to_u32() }
+                    let p = (py.to_u64() * w.to_u64() + px.to_u64()) * 4u64
+                    let major_ink = if major { 10u32 } else { 5u32 }
+                    let amount = if j < major_ink {
+                        0.95f32
+                    } else if tick == 0.0f64 {
+                        0.55f32
+                    } else if major {
+                        0.29f32
+                    } else {
+                        0.10f32
+                    }
+                    let is_major_zero = tick == 0.0f64
+                    let ink = if is_major_zero {
+                        [247.0f32, 152.0f32, 70.0f32]
+                    } else if rgba[p + 1u64] > 145u8 {
+                        [15.0f32, 53.0f32, 75.0f32]
+                    } else {
+                        [146.0f32, 219.0f32, 246.0f32]
+                    }
+                    let kk = 0u64
+                    while kk < 3u64 {
+                        let old = rgba[p + kk].to_f32()
+                        rgba[p + kk] = vw_clamp_u8_f32(old * (1.0f32 - amount) + ink[kk] * amount)
+                        kk += 1u64
+                    }
+                    j += 1u32
+                }
+                if major {
+                    let text = if value == 0.0f64 {
+                        "0"
+                    } else {
+                        vw_trim_decimal(vw_fmt_fixed(value, decimals))
+                    }
+                    let tw = text.len().to_i64() * 6i64 * scale.to_i64()
+                    let lx = if horizontal { pos.to_i64() - tw / 2i64 } else { 12i64 }
+                    let ly = if horizontal { 12i64 } else { pos.to_i64() - 3i64 * scale.to_i64() }
+                    let ok_x = lx >= 0i64 && lx + tw < w.to_i64()
+                    let ok_y = ly >= 0i64 && ly + 7i64 * scale.to_i64() < h.to_i64()
+                    let ok_vert = if horizontal { true } else { ly > 14i64 + 7i64 * scale.to_i64() }
+                    if ok_x && ok_y && ok_vert {
+                        labels.push((text.clone(), lx, ly))
+                    }
+                }
+            }
+            ii += 1i64
+        }
+        axis_i += 1u64
+    }
+    let li = 0u64
+    while li < labels.len() {
+        let text = labels[li].0.clone()
+        let lx = labels[li].1
+        let ly = labels[li].2
+        let sc = scale.to_i64()
+        let tw = text.len().to_i64() * 6i64 * sc
+        vw_fill_rect(mut rgba, w, h, lx - 3i64, ly - 3i64, lx + tw + 2i64, ly + 7i64 * sc + 3i64, [23u8, 37u8, 50u8])
+        vw_draw_glyphs(mut rgba, w, h, text, lx, ly, sc, 0i64, 0i64, w.to_i64(), h.to_i64(), [204u8, 239u8, 255u8])
+        li += 1u64
+    }
+}
+
+priv fn vw_scene_views_inner(
+    scene_handle: u64,
+    mut st: SceneState,
+    cfg: BaFilm,
+    preview: Option<PreviewPreset>,
+    pdev: Option<PreviewDevice>,
+    cycles_device: str,
+    frame: u32,
+    preset: str,
+    ids: [u32],
+    rulers: u32,
+    steps: u32,
+    path: str,
+) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+    let views = match preset {
+        "four_angles" => 4u32,
+        "six_angles" => 6u32,
+        "turntable" => if steps > 0u32 { steps } else { fail err_invalid("expected four_angles, six_angles or turntable with steps") },
+        _ => fail err_invalid("expected four_angles, six_angles or turntable with steps"),
+    }
+    let pts = vw_camera_points(st, ids)?
+    let bounds = vw_points_bounds(pts.view_of())
+    let lo = bounds.0
+    let hi = bounds.1
+    let center = lo.add(hi).scale(0.5f32)
+    let dimv = hi.sub(lo)
+    let size = dimv.x
+    if dimv.y > size { size = dimv.y }
+    if dimv.z > size { size = dimv.z }
+    if size <= 0.0f32 {
+        fail err_invalid("point target")
+    }
+    let wf = cfg.width.to_f32()
+    let hf = cfg.height.to_f32()
+    let maxd = if wf > hf { wf } else { hf }
+    let mind = if wf < hf { wf } else { hf }
+    let span = size * maxd / mind * if rulers == 1u32 { 1.0f32 / 0.72f32 } else { 1.0f32 / 0.86f32 }
+    let orbit_radius = 0.0f32
+    if preset == "turntable" {
+        let i = 0u32
+        while i < views {
+            let az = std.f32.PI * 2.0f32 * i.to_f32() / views.to_f32()
+            let cam = vw_fit(pts.view_of(), vw_orbit(az, 0.32f32), 0.83f32, 55.0f32, wf, hf)?
+            let dist = Vec3.from_arr(cam.eye).sub(center).length()
+            if dist > orbit_radius { orbit_radius = dist }
+            i += 1u32
+        }
+    }
+    let tiles = Vec.new<vw_tile>()
+    let i = 0u32
+    while i < views {
+        let back = Vec3.unit_y()
+        let title = ""
+        let ortho = false
+        if preset == "turntable" {
+            let az = std.f32.PI * 2.0f32 * i.to_f32() / views.to_f32()
+            back = vw_orbit(az, 0.32f32)
+            let deg = az * 180.0f32 / std.f32.PI
+            title = "${vw_fmt_fixed(deg.to_f64(), 1u64)} deg"
+        } else if preset == "four_angles" && i == 3u32 {
+            back = vw_orbit(0.69f32, 0.48f32)
+            title = "Three-quarter"
+        } else {
+            let dir = if i == 0u32 { Vec3.unit_y().neg() }
+                else if i == 1u32 { Vec3.unit_x() }
+                else if i == 2u32 { Vec3.unit_z() }
+                else if i == 3u32 { Vec3.unit_y() }
+                else if i == 4u32 { Vec3.unit_x().neg() }
+                else { Vec3.unit_z().neg() }
+            let name = if i == 0u32 { "Front" }
+                else if i == 1u32 { "Right" }
+                else if i == 2u32 { "Top" }
+                else if i == 3u32 { "Back" }
+                else if i == 4u32 { "Left" }
+                else { "Bottom" }
+            let axes = if i == 0u32 || i == 3u32 { "X, Z" }
+                else if i == 1u32 || i == 4u32 { "Y, Z" }
+                else { "X, Y" }
+            back = dir
+            title = if rulers == 1u32 { "$name   ($axes) m" } else { name }
+            ortho = true
+        }
+        let camera = vw_fit(pts.view_of(), back, 0.83f32, 55.0f32, wf, hf)?
+        if ortho {
+            let e = center.add(back.scale(size * 2.0f32 + 1.0f32))
+            camera.eye = [e.x, e.y, e.z]
+        } else if orbit_radius > 0.0f32 {
+            let e = center.add(back.scale(orbit_radius))
+            camera.eye = [e.x, e.y, e.z]
+        }
+        let snap = st.clone()
+        snap.frame_current = frame.to_i32()
+        vw_eval_scene_at(mut snap, frame)
+        vw_apply_camera(mut snap, camera, ortho, span, ids)?
+        let rf = vw_render_prepared_frame(scene_handle, move snap, cfg, preview, pdev, cycles_device, false)?
+        let rw = rf.width
+        let rh = rf.height
+        let need = checked_mul_u64(checked_mul_u64(rw.to_u64(), rh.to_u64())?, 4u64)?
+        if rf.rgba8.len() != need {
+            fail err_engine("malformed RGBA8 framebuffer from render backend")
+        }
+        let rgba = rf.rgba8
+        if ortho && rulers == 1u32 {
+            vw_apply_grid(mut rgba, rw, rh, center, back, span)
+        }
+        let lbl = title.clone()
+        tiles.push(vw_tile { width: rw, height: rh, rgba: move rgba, label: move lbl })
+        i += 1u32
+    }
+    vw_compose_sheet(tiles, vw_vision_sheet_opts(cfg.columns), path)?
+}
+
+priv fn vw_render_prepared_frame(
+    scene_handle: u64,
+    move snap: SceneState,
+    cfg: BaFilm,
+    preview: Option<PreviewPreset>,
+    pdev: Option<PreviewDevice>,
+    cycles_device: str,
+    denoise: bool,
+) -> RenderedFrame needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend, RenderBackend } fails { FfiError } {
+    if preview is .Some(preset) {
+        let dev = match pdev {
+            .Some(d) => d,
+            .None => PreviewDevice.Auto,
+        }
+        let rf = RenderBackend.render_preview(snap, preset, cfg.width, cfg.height, dev, PreviewFlags { transparent: false, need_depth: false })?
+        return rf
+    }
+    let pair_res: Result<(Vec<u8>, Vec<u8>), FfiError> = try CoreBackend.export_bsg1(snap, cfg.width, cfg.height, cfg.samples)
+    let pair = match pair_res {
+        .Ok(v) => v,
+        .Err(e) => fail e.clone(),
+    }
+    let desc = pair.0
+    let arena = pair.1
+    let binary = vw_resolve_worker()?
+    let (worker_id, meta_ok) = match warm_worker_get(scene_handle) {
+        .Some(e) => {
+            let ok = e.worker_id != 0u64 && e.binary == binary && e.device == cycles_device
+            (e.worker_id, ok)
+        },
+        .None => (0u64, false),
+    }
+    let wid = worker_id
+    if !meta_ok {
+        let spawned = RenderBackend.warm_spawn(binary, cycles_device)?
+        let prev = warm_worker_replace(scene_handle, WarmWorkerEntry {
+            worker_id: spawned,
+            binary: binary.clone(),
+            device: cycles_device.clone(),
+        })
+        wid = spawned
+        if prev != 0u64 && prev != spawned {
+            RenderBackend.warm_close(prev)
+        }
+    }
+    let target = if cfg.samples < 1u32 { 1u32 } else { cfg.samples }
+    let request_id = RenderBackend.warm_submit(wid, desc.view_of(), arena.view_of(), cfg.width, cfg.height, target, denoise)?
+    let out_rf = RenderedFrame { width: 0u32, height: 0u32, samples_done: 0u32, rgba8: Vec.new<u8>(), linear_rgba: Vec.new<[f32; 4]>(), depth: Vec.new<f32>() }
+    let done = false
+    while !done {
+        let recv_res: Result<RenderedFrame, FfiError> = try RenderBackend.warm_recv_request(wid, request_id)
+        match recv_res {
+            .Ok(rf) => {
+                if rf.samples_done >= target {
+                    out_rf = rf
+                    done = true
+                }
+            },
+            .Err(e) => {
+                let prev = warm_worker_replace(scene_handle, WarmWorkerEntry {
+                    worker_id: 0u64,
+                    binary: binary.clone(),
+                    device: cycles_device.clone(),
+                })
+                if prev != 0u64 && prev != wid {
+                    RenderBackend.warm_close(prev)
+                }
+                if wid != 0u64 {
+                    RenderBackend.warm_close(wid)
+                }
+                fail e.clone()
+            },
+        }
+    }
+    out_rf
+}
+
+pub fn impl_ba_scene_views(scene: u64, film: u64, device: u64, frame: u32, preset: u64, ids: u64, count: u64, rulers: u32, steps: u32, png: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+    let cfg = read_BaFilm(film)?
+    let preset_opt = active_preview_preset()
+    let raw_device: str = if preset_opt is .Some(_) { read_cstr(device)? } else { read_text(device)? }
+    let path = read_path_text(png)?
+    let preset_name = read_text(preset)?
+    if rulers > 1u32 || cfg.width == 0u32 || cfg.height == 0u32 {
+        fail err_invalid("invalid rulers or dimensions")
+    }
+    let id_list = read_u32_slice(ids, count)?
+    let preview_opt: Option<PreviewPreset> = .None
+    let pdev_opt: Option<PreviewDevice> = .None
+    let cycles_device = ""
+    if preset_opt is .Some(p) {
+        preview_opt = .Some(p)
+        pdev_opt = .Some(parse_preview_device(raw_device)?)
+    } else {
+        cycles_device = vw_normalize_device(raw_device)?
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let res = try vw_scene_views_inner(scene, mut st, cfg, preview_opt, pdev_opt, cycles_device, frame, preset_name, id_list.view_of(), rulers, steps, path)
+    scene_put(s_idx, s_bid, move st)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+// ---- Image stats / image diff / visual diff exports ----
+
+pub fn impl_ba_image_stats(path: u64, out: u64) needs { std.Unsafe, FfiOs, MediaBackend } fails { FfiError } {
+    check_ptr(out, 8u64)?
+    let p = read_path_text(path)?
+    let img = MediaBackend.load_image(p, "sRGB", "auto")?
+    let stats = compute_image_stats(img)?
+    write_BaImageStats(out, stats)?
+}
+
+pub fn impl_ba_image_diff(before: u64, after: u64, heatmap_png: u64, out: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, MediaBackend } fails { FfiError } {
+    check_ptr(out, 8u64)?
+    let pb = read_path_text(before)?
+    let pa = read_path_text(after)?
+    let ph = read_path_text(heatmap_png)?
+    let ib = MediaBackend.load_image(pb, "sRGB", "auto")?
+    let ia = MediaBackend.load_image(pa, "sRGB", "auto")?
+    let cb = vw_to_rgba8(ib)?
+    let ca = vw_to_rgba8(ia)?
+    let res = vw_diff_rgba(cb.0, cb.1, cb.2.view_of(), ca.0, ca.1, ca.2.view_of(), 0.0f64)?
+    vw_save_png_rgba(cb.0, cb.1, res.1, ph)?
+    write_BaDiff(out, res.0)?
+}
+
+pub fn impl_ba_visual_diff(before: u64, after: u64, sheet_png: u64, out: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, MediaBackend } fails { FfiError } {
+    check_ptr(out, 8u64)?
+    let pb = read_path_text(before)?
+    let pa = read_path_text(after)?
+    let ps = read_path_text(sheet_png)?
+    let ib = MediaBackend.load_image(pb, "sRGB", "auto")?
+    let ia = MediaBackend.load_image(pa, "sRGB", "auto")?
+    let cb = vw_to_rgba8(ib)?
+    let ca = vw_to_rgba8(ia)?
+    let res = vw_diff_rgba(cb.0, cb.1, cb.2.view_of(), ca.0, ca.1, ca.2.view_of(), 0.0f64)?
+    let diff = res.0
+    let tiles = Vec.new<vw_tile>()
+    tiles.push(vw_tile { width: cb.0, height: cb.1, rgba: cb.2, label: "Before" })
+    tiles.push(vw_tile { width: ca.0, height: ca.1, rgba: ca.2, label: "After" })
+    let heat_label = "Delta   ${vw_fmt_fixed(diff.changed_pct, 2u64)}% changed"
+    tiles.push(vw_tile { width: cb.0, height: cb.1, rgba: res.1, label: move heat_label })
+    vw_compose_sheet(tiles, vw_vision_sheet_opts(3u32), ps)?
+    write_BaDiff(out, diff)?
+}
+
+// ---- Scene triangle geometry diff for visual_diff_scenes ----
+
+priv fn vw_vertex_bits(v: Vec3) -> [u32; 3] {
+    [
+        std.f32.to_bits(v.x + 0.0f32),
+        std.f32.to_bits(v.y + 0.0f32),
+        std.f32.to_bits(v.z + 0.0f32),
+    ]
+}
+
+priv fn vw_vkey_lt(a: [u32; 3], b: [u32; 3]) -> bool {
+    if a[0u64] != b[0u64] { return a[0u64] < b[0u64] }
+    if a[1u64] != b[1u64] { return a[1u64] < b[1u64] }
+    a[2u64] < b[2u64]
+}
+
+priv fn vw_make_tri_key(a: [u32; 3], b: [u32; 3], c: [u32; 3]) -> [u32; 9] {
+    let v0 = a
+    let v1 = b
+    let v2 = c
+    if vw_vkey_lt(v1, v0) {
+        let t = v0
+        v0 = v1
+        v1 = t
+    }
+    if vw_vkey_lt(v2, v1) {
+        let t = v1
+        v1 = v2
+        v2 = t
+    }
+    if vw_vkey_lt(v1, v0) {
+        let t = v0
+        v0 = v1
+        v1 = t
+    }
+    [
+        v0[0u64], v0[1u64], v0[2u64],
+        v1[0u64], v1[1u64], v1[2u64],
+        v2[0u64], v2[1u64], v2[2u64],
+    ]
+}
+
+priv fn vw_collect_scene_triangles(
+    st: SceneState,
+    sign: i64,
+    mut out: Vec<([u32; 9], i64)>,
+) fails { FfiError } {
+    let oi = 0u64
+    while oi < st.objects.len() {
+        if st.objects[oi].kind == BA_OBJ_MESH && !st.objects[oi].hidden_render {
+            if st.objects[oi].data_id is .Some(did) {
+                if st.find_mesh_idx(did) is .Some(mi) {
+                    let oid = st.objects[oi].id
+                    let wm = st.world_matrix(oid)?
+                    let n = st.meshes[mi].positions.len()
+                    let keys = Vec.with_capacity<[u32; 3]>(n)
+                    let vi = 0u64
+                    while vi < n {
+                        let wp = wm.transform_point(Vec3.from_arr(st.meshes[mi].positions[vi]))
+                        keys.push(vw_vertex_bits(wp))
+                        vi += 1u64
+                    }
+                    let idx = st.meshes[mi].indices
+                    let nt = idx.len() / 3u64
+                    let ti = 0u64
+                    while ti < nt {
+                        let i0 = idx[ti * 3u64].to_u64()
+                        let i1 = idx[ti * 3u64 + 1u64].to_u64()
+                        let i2 = idx[ti * 3u64 + 2u64].to_u64()
+                        if i0 < n && i1 < n && i2 < n {
+                            let key = vw_make_tri_key(keys[i0], keys[i1], keys[i2])
+                            out.push((key, sign))
+                        }
+                        ti += 1u64
+                    }
+                }
+            }
+        }
+        oi += 1u64
+    }
+}
+
+priv fn vw_key_cmp(a: [u32; 9], b: [u32; 9]) -> std.Ordering {
+    let i = 0u64
+    while i < 9u64 {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+        i += 1u64
+    }
+    .Equal
+}
+
+priv fn vw_geometry_bbox(mut counts: Vec<([u32; 9], i64)>) -> (bool, [f32; 6]) {
+    let out = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    if counts.is_empty() { return (false, out) }
+    counts.sort_by { x, y => vw_key_cmp(x.0, y.0) }
+    let lo = Vec3.new(std.f32.MAX, std.f32.MAX, std.f32.MAX)
+    let hi = Vec3.new(std.f32.MIN, std.f32.MIN, std.f32.MIN)
+    let any = false
+    let i = 0u64
+    while i < counts.len() {
+        let key = counts[i].0
+        let sum = counts[i].1
+        let j = i + 1u64
+        while j < counts.len() && vw_key_cmp(counts[j].0, key) == .Equal {
+            sum += counts[j].1
+            j += 1u64
+        }
+        if sum != 0i64 {
+            any = true
+            let k = 0u64
+            while k < 3u64 {
+                let v = Vec3.new(
+                    std.f32.from_bits(key[k * 3u64]),
+                    std.f32.from_bits(key[k * 3u64 + 1u64]),
+                    std.f32.from_bits(key[k * 3u64 + 2u64]),
+                )
+                lo = lo.min(v)
+                hi = hi.max(v)
+                k += 1u64
+            }
+        }
+        i = j
+    }
+    if any {
+        ([true][0u64], [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z])
+    } else {
+        (false, out)
+    }
+}
+
+priv fn vw_scene_snapshot_rgba(
+    scene_handle: u64,
+    mut st: SceneState,
+    frame: u32,
+    cfg: BaFilm,
+    preview: Option<PreviewPreset>,
+    pdev: Option<PreviewDevice>,
+    cycles_device: str,
+) -> (u32, u32, Vec<u8>) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend, RenderBackend } fails { FfiError } {
+    let rf = vw_render_scene_frame(scene_handle, mut st, frame, cfg, preview, pdev, cycles_device, false)?
+    let w = rf.width
+    let h = rf.height
+    let need = checked_mul_u64(checked_mul_u64(w.to_u64(), h.to_u64())?, 4u64)?
+    if rf.rgba8.len() != need {
+        fail err_engine("malformed RGBA8 framebuffer from render backend")
+    }
+    (w, h, rf.rgba8)
+}
+
+pub fn impl_ba_visual_diff_scenes(before: u64, frame_a: u32, after: u64, frame_b: u32, film: u64, device: u64, sheet_png: u64, out: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+    check_ptr(out, 8u64)?
+    let cfg = read_BaFilm(film)?
+    let preset_opt = active_preview_preset()
+    let raw_device: str = if preset_opt is .Some(_) { read_cstr(device)? } else { read_text(device)? }
+    let preview_opt: Option<PreviewPreset> = .None
+    let pdev_opt: Option<PreviewDevice> = .None
+    let cycles_device = ""
+    if preset_opt is .Some(p) {
+        preview_opt = .Some(p)
+        pdev_opt = .Some(parse_preview_device(raw_device)?)
+    } else {
+        cycles_device = vw_normalize_device(raw_device)?
+    }
+    let path = read_path_text(sheet_png)?
+    let tri_counts = Vec.new<([u32; 9], i64)>()
+    let snap_a = (0u32, 0u32, Vec.new<u8>())
+    let snap_b = (0u32, 0u32, Vec.new<u8>())
+    if before == after {
+        let (s_idx, s_bid, st) = scene_take(before)?
+        let res = try vw_visual_diff_same_scene_inner(before, mut st, frame_a, frame_b, cfg, preview_opt, pdev_opt, cycles_device, mut tri_counts)
+        scene_put(s_idx, s_bid, move st)
+        match res {
+            .Ok(v) => {
+                snap_a = v.0
+                snap_b = v.1
+            },
+            .Err(e) => fail e.clone(),
+        }
+    } else {
+        let (s1_idx, s1_bid, st1) = scene_take(before)?
+        let r1 = try vw_visual_diff_one_scene_inner(before, mut st1, frame_a, cfg, preview_opt, pdev_opt, cycles_device, 1i64, mut tri_counts)
+        scene_put(s1_idx, s1_bid, move st1)
+        match r1 {
+            .Ok(v) => { snap_a = v },
+            .Err(e) => fail e.clone(),
+        }
+        let (s2_idx, s2_bid, st2) = scene_take(after)?
+        let r2 = try vw_visual_diff_one_scene_inner(after, mut st2, frame_b, cfg, preview_opt, pdev_opt, cycles_device, -1i64, mut tri_counts)
+        scene_put(s2_idx, s2_bid, move st2)
+        match r2 {
+            .Ok(v) => { snap_b = v },
+            .Err(e) => fail e.clone(),
+        }
+    }
+    let res = vw_diff_rgba(snap_a.0, snap_a.1, snap_a.2.view_of(), snap_b.0, snap_b.1, snap_b.2.view_of(), 0.0f64)?
+    let diff = res.0
+    let bbox = vw_geometry_bbox(mut tri_counts)
+    if bbox.0 {
+        diff.has_3d = 1u32
+        diff.bbox_3d = bbox.1
+    }
+    let tiles = Vec.new<vw_tile>()
+    tiles.push(vw_tile { width: snap_a.0, height: snap_a.1, rgba: snap_a.2, label: "Before" })
+    tiles.push(vw_tile { width: snap_b.0, height: snap_b.1, rgba: snap_b.2, label: "After" })
+    let heat_label = "Delta   ${vw_fmt_fixed(diff.changed_pct, 2u64)}% changed"
+    tiles.push(vw_tile { width: snap_a.0, height: snap_a.1, rgba: res.1, label: move heat_label })
+    vw_compose_sheet(tiles, vw_vision_sheet_opts(3u32), path)?
+    write_BaDiff(out, diff)?
+}
+
+priv fn vw_visual_diff_one_scene_inner(
+    scene_handle: u64,
+    mut st: SceneState,
+    frame: u32,
+    cfg: BaFilm,
+    preview: Option<PreviewPreset>,
+    pdev: Option<PreviewDevice>,
+    cycles_device: str,
+    sign: i64,
+    mut tri_counts: Vec<([u32; 9], i64)>,
+) -> (u32, u32, Vec<u8>) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend, RenderBackend } fails { FfiError } {
+    let geom = st.clone()
+    vw_eval_scene_at(mut geom, frame)
+    vw_collect_scene_triangles(geom, sign, mut tri_counts)?
+    vw_scene_snapshot_rgba(scene_handle, mut st, frame, cfg, preview, pdev, cycles_device)?
+}
+
+priv fn vw_visual_diff_same_scene_inner(
+    scene_handle: u64,
+    mut st: SceneState,
+    frame_a: u32,
+    frame_b: u32,
+    cfg: BaFilm,
+    preview: Option<PreviewPreset>,
+    pdev: Option<PreviewDevice>,
+    cycles_device: str,
+    mut tri_counts: Vec<([u32; 9], i64)>,
+) -> ((u32, u32, Vec<u8>), (u32, u32, Vec<u8>)) needs { std.sys.Fs, std.sys.Env, FfiOs, CoreBackend, RenderBackend } fails { FfiError } {
+    let ga = st.clone()
+    vw_eval_scene_at(mut ga, frame_a)
+    vw_collect_scene_triangles(ga, 1i64, mut tri_counts)?
+    let gb = st.clone()
+    vw_eval_scene_at(mut gb, frame_b)
+    vw_collect_scene_triangles(gb, -1i64, mut tri_counts)?
+    let a = vw_scene_snapshot_rgba(scene_handle, mut st, frame_a, cfg, preview, pdev, cycles_device)?
+    let b = vw_scene_snapshot_rgba(scene_handle, mut st, frame_b, cfg, preview, pdev, cycles_device)?
+    (a, b)
+}
+
+// ---- Workbench: sequence render, video encode, beats ----
+
+priv fn vw_invoke_progress(
+    cb: u64,
+    user_data: u64,
+    idx: u64,
+    total: u64,
+    frame: u32,
+    elapsed_ms: f64,
+    path: str,
+) needs { FfiOs } fails { FfiError } {
+    if cb == 0u64 { return }
+    let rc = invoke_progress_cb(cb, idx.to_u32(), total.to_u32(), frame, elapsed_ms, path, user_data)
+    if rc != 0i32 {
+        fail err_engine("cancelled by progress callback")
+    }
+}
+
+priv fn vw_resumed_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.kind is .File && st.len > 0u64,
+        .Err(_) => false,
+    }
+}
+
+priv fn vw_render_sequence_inner(
+    scene_handle: u64,
+    mut st: SceneState,
+    cfg: BaFilm,
+    preview: Option<PreviewPreset>,
+    pdev: Option<PreviewDevice>,
+    cycles_device: str,
+    out_dir: str,
+    pattern: str,
+    frames: [u32],
+    opts: BaSequenceOptions,
+    progress_cb: u64,
+    progress_user_data: u64,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, FfiOs, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+    if cfg.width == 0u32 || cfg.height == 0u32 || cfg.samples == 0u32 {
+        fail err_invalid("film width, height and samples must be positive")
+    }
+    if frames.len() == 0u64 {
+        fail err_invalid("sequence frame list is empty")
+    }
+    if frames.len() > 1u64 {
+        let f0 = vw_format_frame_pattern(pattern, frames[0u64])?
+        let f1 = vw_format_frame_pattern(pattern, frames[1u64])?
+        if f0 == f1 {
+            fail err_invalid("frame pattern must include a frame number placeholder (e.g. frame_%04d.png) for multi-frame sequences")
+        }
+    }
+    vw_ensure_dir(out_dir)?
+    let denoise = opts.denoise != 0u32
+    let overwrite = opts.overwrite != 0u32
+    let total = frames.len()
+    let out_paths = Vec.new<str>()
+    let idx = 0u64
+    while idx < total {
+        let frame = frames[idx]
+        let filename = vw_format_frame_pattern(pattern, frame)?
+        let out_path = path_join(out_dir, filename)
+        let resumed = !overwrite && vw_resumed_file(out_path)
+        let elapsed_ms = 0.0f64
+        if !resumed {
+            let t0 = std.perf.now_ns()
+            let rf = vw_render_scene_frame(scene_handle, mut st, frame, cfg, preview, pdev, cycles_device, denoise)?
+            vw_write_rendered_frame(out_path, opts.format, move rf)?
+            let t1 = std.perf.now_ns()
+            elapsed_ms = (t1 - t0).to_f64() / 1000000.0f64
+        }
+        if opts.log_progress != 0u32 {
+            let tag = if resumed { "resumed" } else { "rendered" }
+            let istr = vw_pad_u32((idx + 1u64).to_u32(), 4u64)
+            let fstr = vw_pad_u32(frame, 4u64)
+            std.sys.Stdio.eprintln("[$istr/${total}] frame $fstr ($tag, ${vw_fmt_fixed(elapsed_ms, 1u64)} ms) -> $out_path")
+        }
+        vw_invoke_progress(progress_cb, progress_user_data, idx, total, frame, elapsed_ms, out_path)?
+        out_paths.push(out_path)
+        idx += 1u64
+    }
+    out_paths
+}
+
+pub fn impl_ba_scene_render_sequence(scene: u64, film: u64, device: u64, out_dir: u64, pattern: u64, sparse_frames: u64, sparse_count: u64, options: u64, progress_cb: u64, progress_user_data: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+    let cfg = read_BaFilm(film)?
+    let opts = read_BaSequenceOptions(options)?
+    if opts.format > BA_SEQ_EXR || opts.overwrite > 1u32 || opts.denoise > 1u32 || opts.log_progress > 1u32 {
+        fail err_invalid("invalid sequence option flag")
+    }
+    let preset_opt = active_preview_preset()
+    let raw_device: str = if preset_opt is .Some(_) { read_cstr(device)? } else { read_text(device)? }
+    let out_dir_str = read_path_text(out_dir)?
+    let pat = match read_text_opt(pattern)? {
+        .Some(p) => p,
+        .None => vw_default_pattern(opts.format)?,
+    }
+    let frames = if sparse_count > 0u64 {
+        read_u32_slice(sparse_frames, sparse_count)?
+    } else {
+        vw_resolve_frame_range(opts.start_frame, opts.end_frame, opts.step)?
+    }
+    let preview_opt: Option<PreviewPreset> = .None
+    let pdev_opt: Option<PreviewDevice> = .None
+    let cycles_device = ""
+    if preset_opt is .Some(p) {
+        preview_opt = .Some(p)
+        pdev_opt = .Some(parse_preview_device(raw_device)?)
+    } else {
+        cycles_device = vw_normalize_device(raw_device)?
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let snap = st.clone()
+    scene_put(s_idx, s_bid, move st)
+    let res = try vw_render_sequence_inner(scene, mut snap, cfg, preview_opt, pdev_opt, cycles_device, out_dir_str, pat, frames.view_of(), opts, progress_cb, progress_user_data)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn vw_parse_video_options(
+    options: u64,
+    audio_tracks: u64,
+    audio_count: u64,
+) -> (BaVideoOptions, Vec<BaAudioTrack>) needs { std.Unsafe, FfiOs } fails { FfiError } {
+    let raw = if options == 0u64 {
+        BaVideoOptions { fps_num: 24u32, fps_den: 1u32, preset: BA_VIDEO_PREVIEW, crf: 0u32 }
+    } else {
+        read_BaVideoOptions(options)?
+    }
+    let fps_num = if raw.fps_num == 0u32 { 24u32 } else { raw.fps_num }
+    let fps_den = if raw.fps_den == 0u32 { 1u32 } else { raw.fps_den }
+    if raw.preset > BA_VIDEO_PRORES {
+        fail err_invalid("unknown video preset (expected BA_VIDEO_PREVIEW..BA_VIDEO_PRORES)")
+    }
+    if raw.crf > 51u32 {
+        fail err_invalid("CRF must be 0 (preset default) or 1..=51")
+    }
+    let tracks = read_BaAudioTrack_slice(audio_tracks, audio_count)?
+    let i = 0u64
+    while i < tracks.len() {
+        let p = read_path_text(tracks[i].path)?
+        let _ = p
+        if !std.f64.is_finite(tracks[i].start_seconds) || !std.f32.is_finite(tracks[i].gain_db) {
+            fail err_invalid("non-finite audio track timing or gain")
+        }
+        i += 1u64
+    }
+    let out = BaVideoOptions { fps_num: fps_num, fps_den: fps_den, preset: raw.preset, crf: raw.crf }
+    (out, tracks)
+}
+
+pub fn impl_ba_edit_encode_video(frame_paths: u64, frame_count: u64, audio_tracks: u64, audio_count: u64, options: u64, out_path: u64) needs { std.Unsafe, FfiOs, MediaBackend } fails { FfiError } {
+    if frame_count == 0u64 {
+        fail err_invalid("frame_count must be > 0")
+    }
+    let raw_paths = read_u64_slice(frame_paths, frame_count)?
+    let paths = Vec.with_capacity<str>(raw_paths.len())
+    let i = 0u64
+    while i < raw_paths.len() {
+        paths.push(read_path_text(raw_paths[i])?)
+        i += 1u64
+    }
+    let out = read_path_text(out_path)?
+    let parsed = vw_parse_video_options(options, audio_tracks, audio_count)?
+    let vopts = parsed.0
+    let tracks = parsed.1
+    MediaBackend.encode_video(paths.view_of(), tracks.view_of(), vopts, out)?
+}
+
+pub fn impl_ba_edit_encode_sequence(frames_dir: u64, pattern: u64, start_frame: u32, end_frame: u32, step: u32, audio_tracks: u64, audio_count: u64, options: u64, out_path: u64) needs { std.Unsafe, FfiOs, MediaBackend } fails { FfiError } {
+    let dir_str = read_path_text(frames_dir)?
+    let pat = match read_text_opt(pattern)? {
+        .Some(p) => p,
+        .None => "frame_%04d.png",
+    }
+    let out = read_path_text(out_path)?
+    if end_frame > start_frame {
+        let f0 = vw_format_frame_pattern(pat, start_frame)?
+        let f1 = vw_format_frame_pattern(pat, end_frame)?
+        if f0 == f1 {
+            fail err_invalid("frame pattern must include a frame number placeholder (e.g. frame_%04d.png) for multi-frame sequences")
+        }
+    }
+    let frames = vw_resolve_frame_range(start_frame, end_frame, step)?
+    let paths = Vec.with_capacity<str>(frames.len())
+    let i = 0u64
+    while i < frames.len() {
+        let name = vw_format_frame_pattern(pat, frames[i])?
+        paths.push(path_join(dir_str, name))
+        i += 1u64
+    }
+    let parsed = vw_parse_video_options(options, audio_tracks, audio_count)?
+    let vopts = parsed.0
+    let tracks = parsed.1
+    MediaBackend.encode_video(paths.view_of(), tracks.view_of(), vopts, out)?
+}
+
+priv fn vw_make_scratch_dir() -> str needs { std.sys.Env, std.sys.Fs, FfiOs } fails { FfiError } {
+    let base = host_temp_dir()
+    let pid = FfiOs.pid()
+    while true {
+        let id = FfiOs.next_id()
+        let dir = path_join(base, "baku-vw-$pid-$id")
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir.clone(), 448u32)
+        match made {
+            .Ok(_) => return dir,
+            .Err(e) => {
+                if e.kind is .Exists {
+                    continue
+                }
+                fail err_io_at(dir, e)
+            },
+        }
+    }
+    fail err_io("failed to create temporary scratch directory")
+}
+
+priv fn vw_cleanup_dir(dir: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.list(dir)) {
+        .Ok(entries) => {
+            let i = 0u64
+            while i < entries.len() {
+                let child = path_join(dir, entries[i].name.clone())
+                if entries[i].kind is .Dir {
+                    vw_cleanup_dir(child.clone())
+                    match (try std.sys.Fs.remove(child)) {
+                        .Ok(_) => {},
+                        .Err(_) => {},
+                    }
+                } else {
+                    match (try std.sys.Fs.remove(child)) {
+                        .Ok(_) => {},
+                        .Err(_) => {},
+                    }
+                }
+                i += 1u64
+            }
+        },
+        .Err(_) => {},
+    }
+    match (try std.sys.Fs.remove(dir)) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+pub fn impl_ba_scene_render_video(scene: u64, film: u64, device: u64, keep_frames_dir: u64, seq_options: u64, audio_tracks: u64, audio_count: u64, video_options: u64, out_path: u64, progress_cb: u64, progress_user_data: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+    let cfg = read_BaFilm(film)?
+    let s_opts = read_BaSequenceOptions(seq_options)?
+    if s_opts.format > BA_SEQ_EXR || s_opts.overwrite > 1u32 || s_opts.denoise > 1u32 || s_opts.log_progress > 1u32 {
+        fail err_invalid("invalid sequence option flag")
+    }
+    let preset_opt = active_preview_preset()
+    let raw_device: str = if preset_opt is .Some(_) { read_cstr(device)? } else { read_text(device)? }
+    let out = read_path_text(out_path)?
+    let keep_dir = read_path_opt(keep_frames_dir)?
+    let parsed = vw_parse_video_options(video_options, audio_tracks, audio_count)?
+    let vopts = parsed.0
+    let tracks = parsed.1
+    let frames = vw_resolve_frame_range(s_opts.start_frame, s_opts.end_frame, s_opts.step)?
+    let pat = vw_default_pattern(s_opts.format)?
+    let preview_opt: Option<PreviewPreset> = .None
+    let pdev_opt: Option<PreviewDevice> = .None
+    let cycles_device = ""
+    if preset_opt is .Some(p) {
+        preview_opt = .Some(p)
+        pdev_opt = .Some(parse_preview_device(raw_device)?)
+    } else {
+        cycles_device = vw_normalize_device(raw_device)?
+    }
+    let temp_dir = ""
+    let frames_dir = ""
+    if keep_dir is .Some(d) {
+        frames_dir = d.clone()
+    } else {
+        temp_dir = vw_make_scratch_dir()?
+        frames_dir = temp_dir.clone()
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let snap = st.clone()
+    scene_put(s_idx, s_bid, move st)
+    let res = try vw_render_sequence_inner(scene, mut snap, cfg, preview_opt, pdev_opt, cycles_device, frames_dir, pat, frames.view_of(), s_opts, progress_cb, progress_user_data)
+    let paths = match res {
+        .Ok(v) => v,
+        .Err(e) => {
+            if !temp_dir.is_empty() { vw_cleanup_dir(temp_dir) }
+            fail e.clone()
+        },
+    }
+    let enc_res = try MediaBackend.encode_video(paths.view_of(), tracks.view_of(), vopts, out)
+    if !temp_dir.is_empty() { vw_cleanup_dir(temp_dir) }
+    match enc_res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn vw_beats_inner(
+    scene_handle: u64,
+    mut st: SceneState,
+    cfg: BaFilm,
+    preview: Option<PreviewPreset>,
+    pdev: Option<PreviewDevice>,
+    cycles_device: str,
+    out_root: str,
+    beats_dir: str,
+    mut marks: Vec<(u32, str)>,
+    opts: BaBeatsOptions,
+    title: Option<str>,
+    progress_cb: u64,
+    progress_user_data: u64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, FfiOs, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+    if marks.is_empty() {
+        let b = 0u64
+        while b < st.beats.len() {
+            let frame = st.beats[b].frame
+            let name = st.beats[b].name.clone()
+            let lbl = if name.is_empty() { "F${vw_pad_u32(frame, 3u64)}" } else { name }
+            marks.push((frame, lbl))
+            b += 1u64
+        }
+        if marks.is_empty() {
+            fail err_invalid("no beats provided and no beats registered via ba_scene_beat")
+        }
+        marks.sort_by { x, y =>
+            if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal }
+        }
+    }
+    let denoise = opts.denoise != 0u32
+    let total = marks.len()
+    let tiles = Vec.new<vw_tile>()
+    let idx = 0u64
+    while idx < total {
+        let frame = marks[idx].0
+        let label = marks[idx].1.clone()
+        let t0 = std.perf.now_ns()
+        let rf = vw_render_scene_frame(scene_handle, mut st, frame, cfg, preview, pdev, cycles_device, denoise)?
+        let rw = rf.width
+        let rh = rf.height
+        let need = checked_mul_u64(checked_mul_u64(rw.to_u64(), rh.to_u64())?, 4u64)?
+        if rf.rgba8.len() != need {
+            fail err_engine("malformed RGBA8 framebuffer from Cycles worker")
+        }
+        let slug = vw_sanitize_beat_slug(label)
+        let still_name = "${vw_pad_u32((idx + 1u64).to_u32(), 2u64)}_$slug.png"
+        let still_path = path_join(beats_dir, still_name)
+        let rgba = rf.rgba8
+        vw_save_png_rgba(rw, rh, rgba.clone(), still_path)?
+        let t1 = std.perf.now_ns()
+        let elapsed_ms = (t1 - t0).to_f64() / 1000000.0f64
+        let tile_label = "F${vw_pad_u32(frame, 3u64)}  $label"
+        tiles.push(vw_tile { width: rw, height: rh, rgba: move rgba, label: move tile_label })
+        if opts.log_progress != 0u32 {
+            let istr = vw_pad_u32((idx + 1u64).to_u32(), 2u64)
+            let fstr = vw_pad_u32(frame, 3u64)
+            std.sys.Stdio.eprintln("[$istr/${total}] beat F$fstr '$label' (${vw_fmt_fixed(elapsed_ms, 1u64)} ms) -> $still_path")
+        }
+        vw_invoke_progress(progress_cb, progress_user_data, idx, total, frame, elapsed_ms, still_path)?
+        idx += 1u64
+    }
+    let sheet_path = path_join(out_root, "contact_sheet.png")
+    let hero = opts.layout == BA_SHEET_HERO_TOP
+    vw_compose_sheet(tiles, vw_beats_sheet_opts(opts.columns, title, hero), sheet_path)?
+}
+
+pub fn impl_ba_scene_render_beats(scene: u64, film: u64, device: u64, out_dir: u64, beats: u64, beat_count: u64, options: u64, progress_cb: u64, progress_user_data: u64) needs { std.Unsafe, FfiOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, CoreBackend, RenderBackend, MediaBackend } fails { FfiError } {
+    let cfg = read_BaFilm(film)?
+    if cfg.width == 0u32 || cfg.height == 0u32 || cfg.samples == 0u32 {
+        fail err_invalid("film width, height and samples must be positive")
+    }
+    let opts = if options == 0u64 {
+        BaBeatsOptions { layout: BA_SHEET_GRID, columns: 0u32, denoise: 0u32, log_progress: 0u32, title: 0u64 }
+    } else {
+        read_BaBeatsOptions(options)?
+    }
+    if opts.layout > BA_SHEET_HERO_TOP || opts.denoise > 1u32 || opts.log_progress > 1u32 {
+        fail err_invalid("invalid beats option flag")
+    }
+    let title = read_text_opt(opts.title)?
+    let preset_opt = active_preview_preset()
+    let raw_device: str = if preset_opt is .Some(_) { read_cstr(device)? } else { read_text(device)? }
+    let out_root = read_path_text(out_dir)?
+    let beats_dir = path_join(out_root, "beats")
+    vw_ensure_dir(beats_dir)?
+    let marks = Vec.new<(u32, str)>()
+    if beat_count > 0u64 {
+        let raw = read_BaBeatMark_slice(beats, beat_count)?
+        let i = 0u64
+        while i < raw.len() {
+            let frame = raw[i].frame
+            let lbl = match read_text_opt(raw[i].label)? {
+                .Some(l) => l,
+                .None => "F${vw_pad_u32(frame, 3u64)}",
+            }
+            marks.push((frame, lbl))
+            i += 1u64
+        }
+    }
+    let preview_opt: Option<PreviewPreset> = .None
+    let pdev_opt: Option<PreviewDevice> = .None
+    let cycles_device = ""
+    if preset_opt is .Some(p) {
+        preview_opt = .Some(p)
+        pdev_opt = .Some(parse_preview_device(raw_device)?)
+    } else {
+        cycles_device = vw_normalize_device(raw_device)?
+    }
+    let (s_idx, s_bid, st) = scene_take(scene)?
+    let snap = st.clone()
+    scene_put(s_idx, s_bid, move st)
+    let res = try vw_beats_inner(scene, mut snap, cfg, preview_opt, pdev_opt, cycles_device, out_root, beats_dir, mut marks, opts, title, progress_cb, progress_user_data)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e.clone(),
+    }
+}

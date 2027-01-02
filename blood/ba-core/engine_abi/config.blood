@@ -1,0 +1,765 @@
+/// Persistent daemon configuration.
+namespace ba_core.engine_abi
+
+/// Environment variable selecting an explicit config file.
+pub const ENV_CONFIG_PATH: str = "BAKU_CONFIG"
+
+/// All supported environment overrides, in documentation order.
+pub const ENV_OVERRIDES: [str; 14] = [
+    "BAKU_GPU",
+    "BAKU_DEFAULT_ENGINE",
+    "BAKU_CYCLES_DEVICE",
+    "BAKU_CACHE_DIR",
+    "BAKU_DEFAULT_TIMEOUT_MS",
+    "BAKU_IDLE_SHUTDOWN_SECS",
+    "BAKU_RENDER_STALL_SECS",
+    "BAKU_LOG_LEVEL",
+    "BAKU_SHADER_CACHE_SIZE",
+    "BAKU_GPU_SLOTS",
+    "BAKU_GPU_MIN_FREE_MIB",
+    "BAKU_GPU_SLOT_PREFIX",
+    "BAKU_GPU_SLOTS_FOR_CPU_RENDERS",
+    "BAKU_TASKS",
+]
+
+/// Default number of machine-wide GPU slots (config gpu_slots).
+pub const DEFAULT_GPU_SLOTS: u64 = 2u64
+
+/// Default cap on resident GPU-capable workers, machine-wide (config max_gpu_sessions).
+pub const DEFAULT_MAX_GPU_SESSIONS: u64 = 3u64
+/// Hard ceiling for config max_gpu_sessions.
+pub const MAX_GPU_SESSIONS_CEILING: u64 = 64u64
+
+/// Default disk budget for parked sessions, 4 GiB (config max_parked_bytes).
+pub const DEFAULT_MAX_PARKED_BYTES: u64 = 4294967296u64
+/// Hard ceiling for config max_parked_bytes (1 TiB).
+pub const MAX_PARKED_BYTES_CEILING: u64 = 1099511627776u64
+
+/// Default expiry of a parked session, 24 hours (config parked_ttl_secs).
+pub const DEFAULT_PARKED_TTL_SECS: u64 = 86400u64
+/// Hard ceiling for config parked_ttl_secs (7 days).
+pub const PARKED_TTL_SECS_CEILING: u64 = 604800u64
+
+/// Host policy keys: machine-wide limits read only from the host config file.
+pub const HOST_POLICY_KEYS: [str; 3] = ["max_gpu_sessions", "max_parked_bytes", "parked_ttl_secs"]
+
+/// Cycles device names accepted by config.cycles_device.
+pub const CYCLES_DEVICES: [str; 7] = ["AUTO", "CPU", "CUDA", "OPTIX", "HIP", "METAL", "ONEAPI"]
+
+/// The order AUTO tries Cycles backends in (GPU backends first, CPU last).
+pub const CYCLES_AUTO_ORDER: [str; 6] = ["OPTIX", "CUDA", "HIP", "ONEAPI", "METAL", "CPU"]
+
+/// Whether daemons initialise Blender's GPU backend (config gpu). JSON: "auto", true or false.
+@derive(Copy, Eq)
+pub enum GpuMode {
+    Auto,
+    On,
+    Off,
+}
+
+pub fn GpuMode.parse(raw: str) -> Option<GpuMode> {
+    let trimmed = std.text.trim(raw)
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower == "auto" { return .Some(.Auto) }
+    if lower == "1" || lower == "true" || lower == "yes" || lower == "on" { return .Some(.On) }
+    if lower == "0" || lower == "false" || lower == "no" || lower == "off" { return .Some(.Off) }
+    .None
+}
+
+/// The JSON value: "auto", true or false.
+pub fn GpuMode.to_json(mode: GpuMode) -> std.json.Value {
+    match mode {
+        .Auto => ba_core.j_str("auto"),
+        .On => ba_core.j_bool(true),
+        .Off => ba_core.j_bool(false),
+    }
+}
+
+/// Mode from a JSON value: "auto", a boolean, or a boolean word.
+pub fn GpuMode.from_json(value: std.json.Value) -> Option<GpuMode> {
+    if value.is_bool() {
+        let b = value.as_bool() ?? false
+        if b {
+            return .Some(.On)
+        }
+        return .Some(.Off)
+    }
+    if value.is_str() {
+        match value.as_str() {
+            .Some(raw) => return GpuMode.parse(raw),
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+pub fn GpuMode.format(mode: GpuMode) -> str {
+    match mode {
+        .Auto => "auto",
+        .On => "true",
+        .Off => "false",
+    }
+}
+
+impl Show for GpuMode {
+    fn show(mode: GpuMode, mut s: str) {
+        s.push(mode.format())
+    }
+}
+
+/// Whether a daemon gets the GPU, and why (reported as gpu.reason by session.info).
+@derive(Eq, Show)
+pub struct GpuDecision {
+    pub enabled: bool
+    pub reason: str
+}
+
+/// Default cap on bytes a session keeps to roll back written files, 4 GiB.
+pub const DEFAULT_FILE_ROLLBACK_MAX_BYTES: u64 = 4294967296u64
+/// Hard ceiling for config file_rollback_max_bytes (1 TiB).
+pub const FILE_ROLLBACK_MAX_BYTES_CEILING: u64 = 1099511627776u64
+
+/// Default config render_stall_secs: 0 disables the stall timeout (opt-in).
+pub const DEFAULT_RENDER_STALL_SECS: u64 = 0u64
+/// Default bound for the shared shader cache (4 GiB).
+pub const DEFAULT_SHADER_CACHE_SIZE: u64 = 4294967296u64
+/// Hard ceiling for config shader_cache_size (64 GiB).
+pub const SHADER_CACHE_SIZE_CEILING: u64 = 68719476736u64
+
+/// Persistent daemon configuration; every field has a default.
+pub struct BaConfig {
+    pub gpu: GpuMode = GpuMode.Auto
+    pub gpu_env: Option<str> = .None
+    pub default_engine: str = "BLENDER_EEVEE"
+    pub cycles_device: str = "AUTO"
+    pub cache_dir: Option<str> = .None
+    pub default_timeout_ms: u64 = 600000u64
+    pub idle_shutdown_secs: u64 = 600u64
+    pub render_stall_secs: u64 = 0u64
+    pub log_level: str = "info"
+    pub shader_cache_size: u64 = 4294967296u64
+    pub gpu_slots: u64 = 2u64
+    pub gpu_min_free_mib: u64 = 0u64
+    pub gpu_slot_prefix: Option<str> = .None
+    pub gpu_slots_for_cpu_renders: bool = false
+    pub gpu_priority: std.BTreeMap<str, i32> = std.BTreeMap.new<str, i32>()
+    pub file_rollback_max_bytes: u64 = 4294967296u64
+    pub tasks: bool = true
+    pub farm: bool = false
+    pub max_gpu_sessions: u64 = 3u64
+    pub max_parked_bytes: u64 = 4294967296u64
+    pub parked_ttl_secs: u64 = 86400u64
+}
+
+pub fn BaConfig.default() -> BaConfig {
+    BaConfig {}
+}
+
+/// Typed configuration failures.
+pub enum ConfigError {
+    Read { path: str, source: std.sys.IoError }
+    Write { path: str, source: str }
+    Parse { path: str, source: str }
+    Serialize { source: str }
+    InvalidEnv { var: str, value: str, reason: str }
+}
+
+pub fn ConfigError.format(e: ConfigError) -> str {
+    match e {
+        .Read { path, source } => "could not read config file ${path}: ${std.sys.IoKind.message(source.kind)}",
+        .Write { path, source } => "could not write config file ${path}: ${source}",
+        .Parse { path, source } => "invalid JSON in config file ${path}: ${source}",
+        .Serialize { source } => "could not serialize config: ${source}",
+        .InvalidEnv { var, value, reason } => "invalid environment override ${var}=${ba_core.j_escape_str(value)}: ${reason}",
+    }
+}
+
+impl Show for ConfigError {
+    fn show(e: ConfigError, mut s: str) {
+        s.push(e.format())
+    }
+}
+
+/// Check the host policy keys: max_gpu_sessions is positive, the byte and second budgets may be 0.
+pub fn BaConfig.validate_host_policy(cfg: BaConfig) -> Result<(), ba_core.Error> {
+    if cfg.max_gpu_sessions < 1u64 || cfg.max_gpu_sessions > MAX_GPU_SESSIONS_CEILING {
+        return .Err(ba_core.err("max_gpu_sessions must be 1..=${MAX_GPU_SESSIONS_CEILING} (got ${cfg.max_gpu_sessions})"))
+    }
+    if cfg.max_parked_bytes > MAX_PARKED_BYTES_CEILING {
+        return .Err(ba_core.err("max_parked_bytes must be 0..=${MAX_PARKED_BYTES_CEILING} (got ${cfg.max_parked_bytes})"))
+    }
+    if cfg.parked_ttl_secs > PARKED_TTL_SECS_CEILING {
+        return .Err(ba_core.err("parked_ttl_secs must be 0..=${PARKED_TTL_SECS_CEILING} (got ${cfg.parked_ttl_secs})"))
+    }
+    .Ok(())
+}
+
+/// Replace the host policy keys with their defaults.
+pub fn BaConfig.reset_host_policy(mut cfg: BaConfig) {
+    cfg.max_gpu_sessions = DEFAULT_MAX_GPU_SESSIONS
+    cfg.max_parked_bytes = DEFAULT_MAX_PARKED_BYTES
+    cfg.parked_ttl_secs = DEFAULT_PARKED_TTL_SECS
+}
+
+/// The GPU admission priority of session: exact name, else longest matching prefix*, else 0;
+/// clamped to -100..=100.
+pub fn BaConfig.gpu_priority_of(cfg: BaConfig, session: str) -> i32 {
+    let exact = cfg.gpu_priority.get_cloned(session)
+    let entries = cfg.gpu_priority.entries_cloned()
+    let found = false
+    let best_len: u64 = 0u64
+    let best_prio: i32 = 0i32
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let pattern: str = entries[i].0.clone()
+        let prio: i32 = entries[i].1
+        if pattern.len() > 0u64 && pattern.byte(pattern.len() - 1u64) == 42u8 {
+            let prefix: str = pattern[0u64..pattern.len() - 1u64].clone()
+            if std.text.starts_with(session, prefix) {
+                let plen: u64 = prefix.len()
+                if !found || plen >= best_len {
+                    found = true
+                    best_len = plen
+                    best_prio = prio
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let chosen: i32 = if exact is .Some(v) {
+        v
+    } else if found {
+        best_prio
+    } else {
+        0i32
+    }
+    if chosen < -100i32 { return -100i32 }
+    if chosen > 100i32 { return 100i32 }
+    chosen
+}
+
+/// Resolve the config file path: BAKU_CONFIG, then config.json in config_dir.
+pub fn BaConfig.config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var(ENV_CONFIG_PATH) is .Some(path) {
+        if path.len() > 0u64 {
+            return path.clone()
+        }
+    }
+    ba_core.path_join(config_dir(), "config.json")
+}
+
+/// Load the default config file and apply environment overrides.
+pub fn BaConfig.load() -> Result<BaConfig, ConfigError> needs { std.sys.Fs, std.sys.Env } {
+    BaConfig.load_from(BaConfig.config_path())
+}
+
+/// Load the given path and apply environment overrides.
+pub fn BaConfig.load_from(path: str) -> Result<BaConfig, ConfigError> needs { std.sys.Fs, std.sys.Env } {
+    let cfg = BaConfig.load_file(path)?
+    cfg.apply_env_overrides()?
+    .Ok(cfg)
+}
+
+/// Load only the JSON file, without environment overrides.
+pub fn BaConfig.load_file(path: str) -> Result<BaConfig, ConfigError> needs { std.sys.Fs } {
+    let text_res: Result<str, ConfigError> = try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is std.sys.IoKind.NotFound {
+                return .Ok(BaConfig.default())
+            }
+            .Err(ConfigError.Read { path: path.clone(), source: std.sys.io(kind, p) })
+        },
+        std.Malformed { .. } => .Err(ConfigError.Read { path: path.clone(), source: std.sys.io(std.sys.IoKind.Invalid, path) }),
+    }
+    let text = text_res?
+    if text.trim().len() == 0u64 {
+        return .Ok(BaConfig.default())
+    }
+    let parsed = match ba_core.j_parse(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ConfigError.Parse { path: path.clone(), source: e.message.clone() }),
+    }
+    match eac_config_from_json(parsed) {
+        .Ok(cfg) => .Ok(cfg),
+        .Err(e) => .Err(ConfigError.Parse { path: path.clone(), source: e.message.clone() }),
+    }
+}
+
+/// Save to the resolved default config path, returning the path written.
+pub fn BaConfig.save(cfg: BaConfig) -> Result<str, ConfigError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let path = BaConfig.config_path()
+    cfg.save_to(path)?
+    .Ok(path)
+}
+
+/// Atomically write pretty JSON with a trailing newline.
+pub fn BaConfig.save_to(cfg: BaConfig, path: str) -> Result<(), ConfigError> needs { ba_core.CoreOs, std.sys.Fs, std.os.Libc } {
+    let parent_raw = match ba_core.path_parent(path) {
+        .Some(p) => p,
+        .None => ".",
+    }
+    let parent: str = if parent_raw.len() == 0u64 { "." } else { parent_raw }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err(ConfigError.Write { path: path.clone(), source: std.sys.IoKind.message(kind) })
+        },
+    }
+    let json = ba_core.j_encode_pretty(cfg.to_json())
+    json.push("\n")
+    let nonce = std.sync.next_unique_id()
+    let pid = ba_core.os_pid()
+    let file_name_raw = match ba_core.path_file_name(path) {
+        .Some(n) => n,
+        .None => "config.json",
+    }
+    let file_name: str = if file_name_raw.len() == 0u64 { "config.json" } else { file_name_raw }
+    let tmp_leaf = ".${file_name}.tmp-${pid}-${nonce}"
+    let tmp = ba_core.path_join(parent, tmp_leaf)
+    let json_bytes = std.bytes.of_str(json)
+    match ba_core.os_write_owner_only(tmp, json_bytes.view_of()) {
+        .Ok(()) => {}
+        .Err(e) => {
+            let _ = try {
+                std.sys.Fs.remove(tmp)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            return .Err(ConfigError.Write { path: path.clone(), source: e.message.clone() })
+        },
+    }
+    match ba_core.os_replace_file(tmp, path) {
+        .Ok(()) => {}
+        .Err(e) => {
+            let _ = try {
+                std.sys.Fs.remove(tmp)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            return .Err(ConfigError.Write { path: path.clone(), source: e.message.clone() })
+        },
+    }
+    eac_restrict_permissions(path)
+    .Ok(())
+}
+
+/// Whether a daemon started with this config gets the GPU, and why.
+pub fn BaConfig.gpu_decision(cfg: BaConfig, probe: () -> Option<str>) -> GpuDecision {
+    let source: str = if cfg.gpu_env is .Some(env) {
+        "env ${env}"
+    } else {
+        "config gpu=${cfg.gpu}"
+    }
+    match cfg.gpu {
+        .On => GpuDecision { enabled: true, reason: source.clone() },
+        .Off => GpuDecision { enabled: false, reason: source.clone() },
+        .Auto => {
+            match probe() {
+                .Some(device) => GpuDecision { enabled: true, reason: "${source}: ${device}" },
+                .None => GpuDecision { enabled: false, reason: "${source}: no usable GPU device" },
+            }
+        },
+    }
+}
+
+/// Apply all BAKU_* overrides to this config.
+pub fn BaConfig.apply_env_overrides(mut cfg: BaConfig) -> Result<(), ConfigError> needs { std.sys.Env } {
+    cfg.apply_env_overrides_with { name => std.sys.Env.var(name) }
+}
+
+/// Apply overrides from a lookup function.
+pub fn BaConfig.apply_env_overrides_with(mut cfg: BaConfig, get: str -> Option<str>) -> Result<(), ConfigError> {
+    match get("BAKU_GPU") {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            cfg.gpu = eac_parse_gpu("BAKU_GPU", value)?
+            cfg.gpu_env = .Some("BAKU_GPU=${value}")
+        },
+        .None => {}
+    }
+    match get("BAKU_DEFAULT_ENGINE") {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            if value.len() == 0u64 {
+                return .Err(ConfigError.InvalidEnv { var: "BAKU_DEFAULT_ENGINE", value: value.clone(), reason: "must not be empty" })
+            }
+            cfg.default_engine = value
+        },
+        .None => {}
+    }
+    match get("BAKU_CYCLES_DEVICE") {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            if value.len() == 0u64 {
+                return .Err(ConfigError.InvalidEnv { var: "BAKU_CYCLES_DEVICE", value: value.clone(), reason: "must not be empty" })
+            }
+            cfg.cycles_device = value
+        },
+        .None => {}
+    }
+    match get("BAKU_CACHE_DIR") {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            if value.len() == 0u64 {
+                cfg.cache_dir = .None
+            } else {
+                cfg.cache_dir = .Some(value)
+            }
+        },
+        .None => {}
+    }
+    match get("BAKU_DEFAULT_TIMEOUT_MS") {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            cfg.default_timeout_ms = eac_parse_u64_env("BAKU_DEFAULT_TIMEOUT_MS", value, "u64")?
+        },
+        .None => {}
+    }
+    match get("BAKU_IDLE_SHUTDOWN_SECS") {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            cfg.idle_shutdown_secs = eac_parse_u64_env("BAKU_IDLE_SHUTDOWN_SECS", value, "u64")?
+        },
+        .None => {}
+    }
+    match get("BAKU_RENDER_STALL_SECS") {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            cfg.render_stall_secs = eac_parse_u64_env("BAKU_RENDER_STALL_SECS", value, "u64")?
+        },
+        .None => {}
+    }
+    match get("BAKU_LOG_LEVEL") {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            if value.len() == 0u64 {
+                return .Err(ConfigError.InvalidEnv { var: "BAKU_LOG_LEVEL", value: value.clone(), reason: "must not be empty" })
+            }
+            cfg.log_level = value
+        },
+        .None => {}
+    }
+    match get("BAKU_SHADER_CACHE_SIZE") {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            cfg.shader_cache_size = eac_parse_u64_env("BAKU_SHADER_CACHE_SIZE", value, "u64")?
+        },
+        .None => {}
+    }
+    match get("BAKU_GPU_SLOTS") {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            cfg.gpu_slots = eac_parse_u64_env("BAKU_GPU_SLOTS", value, "usize")?
+        },
+        .None => {}
+    }
+    match get("BAKU_GPU_MIN_FREE_MIB") {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            cfg.gpu_min_free_mib = eac_parse_u64_env("BAKU_GPU_MIN_FREE_MIB", value, "u64")?
+        },
+        .None => {}
+    }
+    match get("BAKU_GPU_SLOT_PREFIX") {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            if value.len() == 0u64 {
+                cfg.gpu_slot_prefix = .None
+            } else {
+                cfg.gpu_slot_prefix = .Some(value)
+            }
+        },
+        .None => {}
+    }
+    match get("BAKU_GPU_SLOTS_FOR_CPU_RENDERS") {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            cfg.gpu_slots_for_cpu_renders = eac_parse_bool("BAKU_GPU_SLOTS_FOR_CPU_RENDERS", value)?
+        },
+        .None => {}
+    }
+    match get("BAKU_TASKS") {
+        .Some(raw) => {
+            let value = std.text.trim(raw)
+            cfg.tasks = eac_parse_bool("BAKU_TASKS", value)?
+        },
+        .None => {}
+    }
+    .Ok(())
+}
+
+/// Consuming variant of apply_env_overrides.
+pub fn BaConfig.with_env_overrides(move cfg: BaConfig) -> Result<BaConfig, ConfigError> needs { std.sys.Env } {
+    cfg.apply_env_overrides()?
+    .Ok(cfg)
+}
+
+/// JSON encoding matching BaConfig's serde representation (gpu_env skipped, farm skipped when false).
+pub fn BaConfig.to_json(cfg: BaConfig) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("gpu", cfg.gpu.to_json()))
+    pairs.push(("default_engine", ba_core.j_str(cfg.default_engine)))
+    pairs.push(("cycles_device", ba_core.j_str(cfg.cycles_device)))
+    pairs.push(("cache_dir", eac_opt_str_value(cfg.cache_dir)))
+    pairs.push(("default_timeout_ms", ba_core.j_u64(cfg.default_timeout_ms)))
+    pairs.push(("idle_shutdown_secs", ba_core.j_u64(cfg.idle_shutdown_secs)))
+    pairs.push(("render_stall_secs", ba_core.j_u64(cfg.render_stall_secs)))
+    pairs.push(("log_level", ba_core.j_str(cfg.log_level)))
+    pairs.push(("shader_cache_size", ba_core.j_u64(cfg.shader_cache_size)))
+    pairs.push(("gpu_slots", ba_core.j_u64(cfg.gpu_slots)))
+    pairs.push(("gpu_min_free_mib", ba_core.j_u64(cfg.gpu_min_free_mib)))
+    pairs.push(("gpu_slot_prefix", eac_opt_str_value(cfg.gpu_slot_prefix)))
+    pairs.push(("gpu_slots_for_cpu_renders", ba_core.j_bool(cfg.gpu_slots_for_cpu_renders)))
+    let prio_entries = cfg.gpu_priority.entries_cloned()
+    let prio_pairs = Vec.with_capacity<(str, std.json.Value)>(prio_entries.len())
+    for entry in move prio_entries {
+        let k: str = entry.0
+        let pv: i32 = entry.1
+        prio_pairs.push((move k, ba_core.j_i32(pv)))
+    }
+    pairs.push(("gpu_priority", ba_core.j_obj(move prio_pairs)))
+    pairs.push(("file_rollback_max_bytes", ba_core.j_u64(cfg.file_rollback_max_bytes)))
+    pairs.push(("tasks", ba_core.j_bool(cfg.tasks)))
+    if cfg.farm {
+        pairs.push(("farm", ba_core.j_bool(true)))
+    }
+    pairs.push(("max_gpu_sessions", ba_core.j_u64(cfg.max_gpu_sessions)))
+    pairs.push(("max_parked_bytes", ba_core.j_u64(cfg.max_parked_bytes)))
+    pairs.push(("parked_ttl_secs", ba_core.j_u64(cfg.parked_ttl_secs)))
+    ba_core.j_obj(move pairs)
+}
+
+/// Parse a JSON object into a BaConfig, applying defaults for missing fields and ignoring unknown fields.
+pub fn BaConfig.from_json(v: std.json.Value) -> Result<BaConfig, ba_core.Error> {
+    eac_config_from_json(v)
+}
+
+priv fn eac_config_from_json(v: std.json.Value) -> Result<BaConfig, ba_core.Error> {
+    if !v.is_object() {
+        return .Err(ba_core.err("invalid config: expected a JSON object"))
+    }
+    let cfg = BaConfig.default()
+    if ba_core.j_has(v, "gpu") {
+        let raw = match ba_core.j_get(v, "gpu") {
+            .Some(x) => x,
+            .None => return .Err(ba_core.err("invalid config field `gpu`: missing")),
+        }
+        match GpuMode.from_json(raw) {
+            .Some(mode) => { cfg.gpu = mode }
+            .None => return .Err(ba_core.err("gpu must be \"auto\", true or false (got ${ba_core.j_encode(raw)})")),
+        }
+    }
+    match eac_field_str(v, "default_engine")? {
+        .Some(s) => { cfg.default_engine = s },
+        .None => {}
+    }
+    match eac_field_str(v, "cycles_device")? {
+        .Some(s) => { cfg.cycles_device = s },
+        .None => {}
+    }
+    match eac_field_opt_path(v, "cache_dir")? {
+        .Some(s) => { cfg.cache_dir = .Some(move s) },
+        .None => { cfg.cache_dir = .None }
+    }
+    match eac_field_u64(v, "default_timeout_ms")? {
+        .Some(n) => { cfg.default_timeout_ms = n },
+        .None => {}
+    }
+    match eac_field_u64(v, "idle_shutdown_secs")? {
+        .Some(n) => { cfg.idle_shutdown_secs = n },
+        .None => {}
+    }
+    match eac_field_u64(v, "render_stall_secs")? {
+        .Some(n) => { cfg.render_stall_secs = n },
+        .None => {}
+    }
+    match eac_field_str(v, "log_level")? {
+        .Some(s) => { cfg.log_level = s },
+        .None => {}
+    }
+    match eac_field_u64(v, "shader_cache_size")? {
+        .Some(n) => { cfg.shader_cache_size = n },
+        .None => {}
+    }
+    match eac_field_u64(v, "gpu_slots")? {
+        .Some(n) => { cfg.gpu_slots = n },
+        .None => {}
+    }
+    match eac_field_u64(v, "gpu_min_free_mib")? {
+        .Some(n) => { cfg.gpu_min_free_mib = n },
+        .None => {}
+    }
+    match eac_field_opt_path(v, "gpu_slot_prefix")? {
+        .Some(s) => { cfg.gpu_slot_prefix = .Some(move s) },
+        .None => { cfg.gpu_slot_prefix = .None }
+    }
+    match eac_field_bool(v, "gpu_slots_for_cpu_renders")? {
+        .Some(b) => { cfg.gpu_slots_for_cpu_renders = b },
+        .None => {}
+    }
+    if ba_core.j_has(v, "gpu_priority") {
+        let raw = match ba_core.j_get(v, "gpu_priority") {
+            .Some(x) => x,
+            .None => return .Err(ba_core.err("invalid config field `gpu_priority`: missing")),
+        }
+        if !raw.is_object() {
+            return .Err(ba_core.err("invalid config field `gpu_priority`: expected object"))
+        }
+        let entries = ba_core.j_as_entries(raw)
+        let priority = std.BTreeMap.new<str, i32>()
+        for pair in move entries {
+            let key: str = pair.0
+            let pv: std.json.Value = pair.1
+            let n = match pv.as_i64() {
+                .Some(x) => x,
+                .None => return .Err(ba_core.err("invalid config field `gpu_priority`: expected i32 value")),
+            }
+            if n < -2147483648i64 || n > 2147483647i64 {
+                return .Err(ba_core.err("invalid config field `gpu_priority`: value out of range"))
+            }
+            priority.insert(move key, n.to_i32())
+        }
+        cfg.gpu_priority = move priority
+    }
+    match eac_field_u64(v, "file_rollback_max_bytes")? {
+        .Some(n) => { cfg.file_rollback_max_bytes = n },
+        .None => {}
+    }
+    match eac_field_bool(v, "tasks")? {
+        .Some(b) => { cfg.tasks = b },
+        .None => {}
+    }
+    match eac_field_bool(v, "farm")? {
+        .Some(b) => { cfg.farm = b },
+        .None => {}
+    }
+    match eac_field_u64(v, "max_gpu_sessions")? {
+        .Some(n) => { cfg.max_gpu_sessions = n },
+        .None => {}
+    }
+    match eac_field_u64(v, "max_parked_bytes")? {
+        .Some(n) => { cfg.max_parked_bytes = n },
+        .None => {}
+    }
+    match eac_field_u64(v, "parked_ttl_secs")? {
+        .Some(n) => { cfg.parked_ttl_secs = n },
+        .None => {}
+    }
+    .Ok(cfg)
+}
+
+priv fn eac_field_str(v: std.json.Value, key: str) -> Result<Option<str>, ba_core.Error> {
+    match ba_core.j_get(v, key) {
+        .None => .Ok(.None),
+        .Some(raw) => match raw.as_str() {
+            .Some(s) => .Ok(.Some(s)),
+            .None => .Err(ba_core.err("invalid config field `${key}`: expected string")),
+        },
+    }
+}
+
+priv fn eac_field_opt_path(v: std.json.Value, key: str) -> Result<Option<str>, ba_core.Error> {
+    match ba_core.j_get(v, key) {
+        .None => .Ok(.None),
+        .Some(raw) => {
+            if raw.is_null() {
+                return .Ok(.None)
+            }
+            match raw.as_str() {
+                .Some(s) => .Ok(.Some(s)),
+                .None => .Err(ba_core.err("invalid config field `${key}`: expected string or null")),
+            }
+        },
+    }
+}
+
+priv fn eac_field_u64(v: std.json.Value, key: str) -> Result<Option<u64>, ba_core.Error> {
+    match ba_core.j_get(v, key) {
+        .None => .Ok(.None),
+        .Some(raw) => match raw.as_u64() {
+            .Some(n) => .Ok(.Some(n)),
+            .None => .Err(ba_core.err("invalid config field `${key}`: expected u64")),
+        },
+    }
+}
+
+priv fn eac_field_bool(v: std.json.Value, key: str) -> Result<Option<bool>, ba_core.Error> {
+    match ba_core.j_get(v, key) {
+        .None => .Ok(.None),
+        .Some(raw) => match raw.as_bool() {
+            .Some(b) => .Ok(.Some(b)),
+            .None => .Err(ba_core.err("invalid config field `${key}`: expected bool")),
+        },
+    }
+}
+
+priv fn eac_opt_str_value(v: Option<str>) -> std.json.Value {
+    if v is .Some(s) {
+        ba_core.j_str(s)
+    } else {
+        ba_core.j_null()
+    }
+}
+
+priv fn eac_parse_u64_env(var: str, value: str, type_name: str) -> Result<u64, ConfigError> {
+    match ba_core.parse_u64(value) {
+        .Ok(n) => .Ok(n),
+        .Err(_) => .Err(ConfigError.InvalidEnv {
+            var: var.clone(),
+            value: value.clone(),
+            reason: "expected a ${type_name}",
+        }),
+    }
+}
+
+priv fn eac_parse_gpu(var: str, value: str) -> Result<GpuMode, ConfigError> {
+    match GpuMode.parse(value) {
+        .Some(mode) => .Ok(mode),
+        .None => .Err(ConfigError.InvalidEnv {
+            var: var.clone(),
+            value: value.clone(),
+            reason: "expected auto or one of true/false, 1/0, yes/no, on/off",
+        }),
+    }
+}
+
+priv fn eac_parse_bool(var: str, value: str) -> Result<bool, ConfigError> {
+    let lower = std.text.ascii_lower_str(value)
+    if lower == "1" || lower == "true" || lower == "yes" || lower == "on" { return .Ok(true) }
+    if lower == "0" || lower == "false" || lower == "no" || lower == "off" { return .Ok(false) }
+    .Err(ConfigError.InvalidEnv {
+        var: var.clone(),
+        value: value.clone(),
+        reason: "expected one of true/false, 1/0, yes/no, on/off",
+    })
+}
+
+priv fn eac_restrict_permissions(path: str) needs { std.sys.Fs, std.os.Libc } {
+    if std.os.windows() {
+        return
+    }
+    let _ = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+        let raw = fd.borrow().raw_fd()
+        let _ = try {
+            let _ = std.os.fchmod(raw, 384u32)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        let _ = try {
+            std.sys.Fs.close(move fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

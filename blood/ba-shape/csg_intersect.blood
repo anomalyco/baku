@@ -1,0 +1,760 @@
+/// Shared vertex welding, AABB BVH broadphase, and triangle-triangle corefinement.
+/// Adapted for `ba_shape.csg` with `AabbCollider` broadphase and tagged helpers.
+namespace ba_shape.csg
+
+/// Coplanar overlap relation of a triangle with the other mesh during corefinement.
+@derive(Copy, Eq, Show)
+pub enum CoplanarKind {
+    Absent
+    SameNormal
+    OppositeNormal
+}
+
+/// Quantized grid cell key for spatial vertex welding.
+@derive(Copy, Eq, Hash)
+priv struct CiGridKey {
+    priv x: i64 = 0
+    priv y: i64 = 0
+    priv z: i64 = 0
+}
+
+/// Canonical welded vertex pool shared by both meshes during corefinement.
+pub struct VertexPool {
+    priv points: Vec<Vec3>
+    priv next: Vec<u32>
+    priv buckets: Map<CiGridKey, u32>
+    priv tolerance: f64
+    priv cell_size: f64
+}
+
+/// Per-triangle corefinement split: points to include and constrained edges to respect.
+pub struct SplitTriangle {
+    pub coplanar: CoplanarKind
+    pub points: Vec<u32>
+    pub constraints: Vec<(u32, u32)>
+}
+
+/// Result of corefining two closed manifold meshes into one shared split representation.
+pub struct Corefinement {
+    pub pool: VertexPool
+    pub a_vertex_ids: Vec<u32>
+    pub b_vertex_ids: Vec<u32>
+    pub a_splits: Vec<SplitTriangle>
+    pub b_splits: Vec<SplitTriangle>
+}
+
+priv struct CiPlaneFrame {
+    priv a: Vec3
+    priv b: Vec3
+    priv c: Vec3
+    priv normal: Vec3
+    priv inv_len: f64
+    priv axis: u64
+}
+
+/// Creates an empty vertex pool that welds points within `tolerance` of each other.
+pub fn VertexPool.new(tolerance: f64) -> VertexPool fails { CsgError } {
+    if !std.f64.is_finite(tolerance) { fail CsgError.NonFinite }
+    if !(tolerance > 0.0) { fail CsgError.InvalidPrimitive }
+    VertexPool {
+        points: []
+        next: []
+        buckets: Map.new<CiGridKey, u32>()
+        tolerance
+        cell_size: tolerance
+    }
+}
+
+priv fn ci_cell_offset(v: i64, d: i64) -> Option<i64> {
+    if d > 0i64 {
+        if v > std.i64.MAX - d { return .None }
+    } else if d < 0i64 {
+        if v < std.i64.MIN - d { return .None }
+    }
+    .Some(v + d)
+}
+
+/// Interns `p` and returns its pool id, welding to an existing point within tolerance.
+pub fn VertexPool.intern(mut pool: VertexPool, p: Vec3) -> u32 fails { CsgError } {
+    if !p.is_finite() { fail CsgError.NonFinite }
+    let cs = pool.cell_size
+    let gx = (p.x / cs).floor().to_i64()
+    let gy = (p.y / cs).floor().to_i64()
+    let gz = (p.z / cs).floor().to_i64()
+    let key = CiGridKey { x: gx, y: gy, z: gz }
+    let tol_sq = pool.tolerance * pool.tolerance
+    let offsets: [i64; 3] = [-1, 0, 1]
+    for dx in offsets {
+        let .Some(px) = ci_cell_offset(gx, dx) else { continue }
+        for dy in offsets {
+            let .Some(py) = ci_cell_offset(gy, dy) else { continue }
+            for dz in offsets {
+                let .Some(pz) = ci_cell_offset(gz, dz) else { continue }
+                let probe = CiGridKey { x: px, y: py, z: pz }
+                if pool.buckets.lookup(probe) is .Some(head) {
+                    let cur = head
+                    while cur != std.u32.MAX {
+                        let q = pool.points[cur.to_u64()]
+                        if p.sub(q).length_sq() <= tol_sq { return cur }
+                        cur = pool.next[cur.to_u64()]
+                    }
+                }
+            }
+        }
+    }
+    let id = pool.points.len().to_u32()
+    let old_head = pool.buckets.lookup(key) ?? std.u32.MAX
+    pool.points.push(p)
+    pool.next.push(old_head)
+    pool.buckets.insert(move key, id)
+    id
+}
+
+/// Returns the position of pool id `id`, or `InvalidIndex` when out of range.
+pub fn VertexPool.point(pool: VertexPool, id: u32) -> Vec3 fails { CsgError } {
+    if id.to_u64() >= pool.points.len() {
+        fail CsgError.InvalidIndex { at: 0, index: id }
+    }
+    pool.points[id.to_u64()]
+}
+
+pub fn VertexPool.len(pool: VertexPool) -> u64 { pool.points.len() }
+
+pub fn VertexPool.tolerance(pool: VertexPool) -> f64 { pool.tolerance }
+
+priv fn ci_cross2(a: Vec2, b: Vec2, p: Vec2) -> f64 {
+    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+}
+
+priv fn ci_dominant_axis(n: Vec3) -> u64 {
+    let ax = n.x.abs()
+    let ay = n.y.abs()
+    let az = n.z.abs()
+    if ax >= ay && ax >= az {
+        0
+    } else if ay >= az {
+        1
+    } else {
+        2
+    }
+}
+
+priv fn ci_project_axis(p: Vec3, axis: u64) -> Vec2 {
+    if axis == 0 {
+        Vec2.new(p.y, p.z)
+    } else if axis == 1 {
+        Vec2.new(p.z, p.x)
+    } else {
+        Vec2.new(p.x, p.y)
+    }
+}
+
+priv fn ci_plane_frame(a: Vec3, b: Vec3, c: Vec3) -> CiPlaneFrame {
+    let normal = b.sub(a).cross(c.sub(a))
+    let len = normal.length()
+    let inv_len = if len > 0.0 && std.f64.is_finite(len) { 1.0 / len } else { 0.0 }
+    CiPlaneFrame {
+        a
+        b
+        c
+        normal
+        inv_len
+        axis: ci_dominant_axis(normal)
+    }
+}
+
+priv fn ci_point_near_plane(
+    p: Vec3,
+    frame: CiPlaneFrame,
+    tolerance: f64,
+) -> bool {
+    if !p.is_finite() || frame.inv_len == 0.0 { return false }
+    frame.normal.dot(p.sub(frame.a)).abs() * frame.inv_len <= tolerance * 8.0
+}
+
+priv fn ci_point_on_triangle(
+    p: Vec3,
+    frame: CiPlaneFrame,
+    tolerance: f64,
+) -> bool {
+    if !p.is_finite() || frame.inv_len == 0.0 { return false }
+    let tol = tolerance * 8.0
+    let plane_dist = frame.normal.dot(p.sub(frame.a)).abs() * frame.inv_len
+    if plane_dist > tol { return false }
+    let pa = ci_project_axis(frame.a, frame.axis)
+    let pb = ci_project_axis(frame.b, frame.axis)
+    let pc = ci_project_axis(frame.c, frame.axis)
+    let pp = ci_project_axis(p, frame.axis)
+    let ori = orient2d_sign(pa, pb, pc)
+    if ori == 0 { return false }
+    let s = if ori > 0 { 1.0 } else { -1.0 }
+    let c0 = ci_cross2(pa, pb, pp)
+    let c1 = ci_cross2(pb, pc, pp)
+    let c2 = ci_cross2(pc, pa, pp)
+    let l0 = pb.sub(pa).length()
+    let l1 = pc.sub(pb).length()
+    let l2 = pa.sub(pc).length()
+    if l0 == 0.0 || l1 == 0.0 || l2 == 0.0 { return false }
+    s * c0 >= -tol * l0 && s * c1 >= -tol * l1 && s * c2 >= -tol * l2
+}
+
+priv fn ci_point_on_segment_param(
+    p: Vec3,
+    a: Vec3,
+    b: Vec3,
+    tolerance: f64,
+) -> Option<f64> {
+    let d = b.sub(a)
+    let len_sq = d.length_sq()
+    if !(len_sq > 0.0) { return .None }
+    let t = p.sub(a).dot(d) / len_sq
+    if !(t > 0.0) || !(t < 1.0) { return .None }
+    let proj = a.add(d.scale(t))
+    let tol = tolerance * 8.0
+    if p.sub(proj).length_sq() <= tol * tol { .Some(t) } else { .None }
+}
+
+priv fn ci_point_on_segment_2d(a: Vec2, b: Vec2, p: Vec2) -> bool {
+    if orient2d_sign(a, b, p) != 0 { return false }
+    let min_x = std.f64.min(a.x, b.x)
+    let max_x = std.f64.max(a.x, b.x)
+    let min_y = std.f64.min(a.y, b.y)
+    let max_y = std.f64.max(a.y, b.y)
+    p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y
+}
+
+priv fn ci_vec_has_id(ids: Vec<u32>, id: u32) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == id { return true }
+    }
+    false
+}
+
+priv fn ci_push_id(mut ids: Vec<u32>, id: u32) {
+    if !ci_vec_has_id(ids, id) { ids.push(id) }
+}
+
+priv fn ci_push_segment(mut segments: Vec<(u32, u32)>, a: u32, b: u32) {
+    if a == b { return }
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    for i in 0..segments.len() {
+        if segments[i].0 == lo && segments[i].1 == hi { return }
+    }
+    segments.push((lo, hi))
+}
+
+priv fn ci_mark_coplanar(
+    mut kinds: Vec<CoplanarKind>,
+    idx: u64,
+    kind: CoplanarKind,
+) {
+    let cur = kinds[idx]
+    let next = match kind {
+        .Absent => cur
+        .SameNormal => CoplanarKind.SameNormal
+        .OppositeNormal => match cur {
+            .SameNormal => CoplanarKind.SameNormal
+            .OppositeNormal => CoplanarKind.OppositeNormal
+            .Absent => CoplanarKind.OppositeNormal
+        }
+    }
+    kinds[idx] = next
+}
+
+priv fn ci_clip_inside(
+    p: Vec3,
+    up: Vec2,
+    vp: Vec2,
+    axis: u64,
+    bo: i32,
+) -> bool {
+    let pp = ci_project_axis(p, axis)
+    let o = orient2d_sign(up, vp, pp)
+    if bo > 0 { o >= 0 } else { o <= 0 }
+}
+
+priv fn ci_clip_intersection(
+    prev: Vec3,
+    cur: Vec3,
+    up: Vec2,
+    vp: Vec2,
+    axis: u64,
+) -> Vec3 {
+    let pp = ci_project_axis(prev, axis)
+    let cp = ci_project_axis(cur, axis)
+    let fp = ci_cross2(up, vp, pp)
+    let fc = ci_cross2(up, vp, cp)
+    if fp == 0.0 { return prev }
+    if fc == 0.0 { return cur }
+    let denom = fp - fc
+    if denom == 0.0 { return prev }
+    let t = fp / denom
+    let tt = std.f64.max(0.0, std.f64.min(1.0, t))
+    Vec3.lerp(prev, cur, tt)
+}
+
+priv fn ci_pair_max_edge(a0: Vec3, a1: Vec3, a2: Vec3, b0: Vec3, b1: Vec3, b2: Vec3) -> f64 {
+    let m = a0.sub(a1).length()
+    m = std.f64.max(m, a1.sub(a2).length())
+    m = std.f64.max(m, a2.sub(a0).length())
+    m = std.f64.max(m, b0.sub(b1).length())
+    m = std.f64.max(m, b1.sub(b2).length())
+    std.f64.max(m, b2.sub(b0).length())
+}
+
+priv fn ci_process_coplanar_pair(
+    mut pool: VertexPool,
+    mut segments: Vec<(u32, u32)>,
+    mut a_coplanar: Vec<CoplanarKind>,
+    mut b_coplanar: Vec<CoplanarKind>,
+    ai: u64,
+    bi: u64,
+    a0: Vec3,
+    a1: Vec3,
+    a2: Vec3,
+    b0: Vec3,
+    b1: Vec3,
+    b2: Vec3,
+    tolerance: f64,
+) fails { CsgError } {
+    let normal_a = a1.sub(a0).cross(a2.sub(a0))
+    let .Some(unit_a) = normal_a.try_normalize() else { fail CsgError.CorefinementFailed }
+    let normal_b = b1.sub(b0).cross(b2.sub(b0))
+    let .Some(unit_b) = normal_b.try_normalize() else { fail CsgError.CorefinementFailed }
+    let axis = ci_dominant_axis(normal_a)
+    let b0p = ci_project_axis(b0, axis)
+    let b1p = ci_project_axis(b1, axis)
+    let b2p = ci_project_axis(b2, axis)
+    let bo = orient2d_sign(b0p, b1p, b2p)
+    if bo == 0 { fail CsgError.CorefinementFailed }
+    let bverts: [Vec3; 3] = [b0, b1, b2]
+    let poly: Vec<Vec3> = [a0, a1, a2]
+    for e in 0..3 {
+        if poly.len() == 0 { break }
+        let u = bverts[e]
+        let v = bverts[(e + 1) % 3]
+        let up = ci_project_axis(u, axis)
+        let vp = ci_project_axis(v, axis)
+        let next: Vec<Vec3> = Vec.with_capacity(poly.len() + 1)
+        let prev = poly[poly.len() - 1]
+        let prev_in = ci_clip_inside(prev, up, vp, axis, bo)
+        for k in 0..poly.len() {
+            let cur = poly[k]
+            let cur_in = ci_clip_inside(cur, up, vp, axis, bo)
+            if cur_in {
+                if !prev_in {
+                    next.push(ci_clip_intersection(prev, cur, up, vp, axis))
+                }
+                next.push(cur)
+            } else if prev_in {
+                next.push(ci_clip_intersection(prev, cur, up, vp, axis))
+            }
+            prev = cur
+            prev_in = cur_in
+        }
+        poly = next
+    }
+    let raw_ids: Vec<u32> = []
+    for p in poly {
+        if !p.is_finite() { fail CsgError.CorefinementFailed }
+        let id = pool.intern(p)?
+        if raw_ids.len() == 0 || raw_ids[raw_ids.len() - 1] != id {
+            raw_ids.push(id)
+        }
+    }
+    if raw_ids.len() == 0 { return }
+    let limit = if raw_ids.len() > 1 && raw_ids[0] == raw_ids[raw_ids.len() - 1] {
+        raw_ids.len() - 1
+    } else {
+        raw_ids.len()
+    }
+    let ids: Vec<u32> = []
+    for k in 0..limit { ids.push(raw_ids[k]) }
+    let m = ids.len()
+    if m < 2 { return }
+    let area_origin = pool.point(ids[0])?
+    let area_vec = Vec3.ZERO
+    for k in 0..m {
+        let p = pool.point(ids[k])?.sub(area_origin)
+        let q = pool.point(ids[(k + 1) % m])?.sub(area_origin)
+        area_vec = area_vec.add(p.cross(q))
+    }
+    let area = area_vec.length() * 0.5
+    let max_edge = ci_pair_max_edge(a0, a1, a2, b0, b1, b2)
+    if m >= 3 && max_edge > 0.0 && area > tolerance * max_edge {
+        for k in 0..m {
+            ci_push_segment(mut segments, ids[k], ids[(k + 1) % m])
+        }
+        let align = unit_a.dot(unit_b)
+        let kind = if align > 0.0 { CoplanarKind.SameNormal } else { CoplanarKind.OppositeNormal }
+        ci_mark_coplanar(mut a_coplanar, ai, kind)
+        ci_mark_coplanar(mut b_coplanar, bi, kind)
+    } else if m == 2 {
+        ci_push_segment(mut segments, ids[0], ids[1])
+    } else {
+        for k in 0..(m - 1) {
+            ci_push_segment(mut segments, ids[k], ids[k + 1])
+        }
+    }
+}
+
+priv fn ci_edge_triangle_hits(
+    p: Vec3,
+    q: Vec3,
+    frame: CiPlaneFrame,
+    tolerance: f64,
+    mut out: Vec<Vec3>,
+) {
+    let s0 = orient3d_sign(frame.a, frame.b, frame.c, p)
+    let s1 = orient3d_sign(frame.a, frame.b, frame.c, q)
+    if s0 == 0 && s1 == 0 {
+        if ci_point_on_triangle(p, frame, tolerance) { out.push(p) }
+        if ci_point_on_triangle(q, frame, tolerance) { out.push(q) }
+        let pp = ci_project_axis(p, frame.axis)
+        let qp = ci_project_axis(q, frame.axis)
+        let verts: [Vec3; 3] = [frame.a, frame.b, frame.c]
+        for e in 0..3 {
+            let u = verts[e]
+            let v = verts[(e + 1) % 3]
+            let up = ci_project_axis(u, frame.axis)
+            let vp = ci_project_axis(v, frame.axis)
+            let o1 = orient2d_sign(pp, qp, up)
+            let o2 = orient2d_sign(pp, qp, vp)
+            let o3 = orient2d_sign(up, vp, pp)
+            let o4 = orient2d_sign(up, vp, qp)
+            let proper = ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) &&
+                ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))
+            if proper {
+                let fp = ci_cross2(up, vp, pp)
+                let fq = ci_cross2(up, vp, qp)
+                let denom = fp - fq
+                if denom != 0.0 {
+                    let t = fp / denom
+                    let tt = std.f64.max(0.0, std.f64.min(1.0, t))
+                    out.push(Vec3.lerp(p, q, tt))
+                }
+            } else {
+                if o1 == 0 && ci_point_on_segment_2d(pp, qp, up) { out.push(u) }
+                if o2 == 0 && ci_point_on_segment_2d(pp, qp, vp) { out.push(v) }
+            }
+        }
+    } else if s0 == 0 {
+        if ci_point_on_triangle(p, frame, tolerance) { out.push(p) }
+    } else if s1 == 0 {
+        if ci_point_on_triangle(q, frame, tolerance) { out.push(q) }
+    } else if (s0 > 0 && s1 < 0) || (s0 < 0 && s1 > 0) {
+        let d0 = frame.normal.dot(p.sub(frame.a))
+        let d1 = frame.normal.dot(q.sub(frame.a))
+        let denom = d0 - d1
+        if denom != 0.0 {
+            let t = d0 / denom
+            let tt = std.f64.max(0.0, std.f64.min(1.0, t))
+            let hit = Vec3.lerp(p, q, tt)
+            if ci_point_on_triangle(hit, frame, tolerance) { out.push(hit) }
+        }
+    }
+}
+
+priv fn ci_process_non_coplanar_pair(
+    mut pool: VertexPool,
+    mut segments: Vec<(u32, u32)>,
+    a0: Vec3,
+    a1: Vec3,
+    a2: Vec3,
+    b0: Vec3,
+    b1: Vec3,
+    b2: Vec3,
+    tolerance: f64,
+) fails { CsgError } {
+    let frame_a = ci_plane_frame(a0, a1, a2)
+    let frame_b = ci_plane_frame(b0, b1, b2)
+    if frame_a.inv_len == 0.0 || frame_b.inv_len == 0.0 { fail CsgError.CorefinementFailed }
+    let cand: Vec<Vec3> = []
+    let av: [Vec3; 3] = [a0, a1, a2]
+    let bv: [Vec3; 3] = [b0, b1, b2]
+    for i in 0..3 {
+        let p = av[i]
+        if orient3d_sign(b0, b1, b2, p) == 0 && ci_point_on_triangle(p, frame_b, tolerance) {
+            cand.push(p)
+        }
+    }
+    for i in 0..3 {
+        let p = bv[i]
+        if orient3d_sign(a0, a1, a2, p) == 0 && ci_point_on_triangle(p, frame_a, tolerance) {
+            cand.push(p)
+        }
+    }
+    for i in 0..3 {
+        let p = av[i]
+        let q = av[(i + 1) % 3]
+        ci_edge_triangle_hits(p, q, frame_b, tolerance, mut cand)
+    }
+    for i in 0..3 {
+        let p = bv[i]
+        let q = bv[(i + 1) % 3]
+        ci_edge_triangle_hits(p, q, frame_a, tolerance, mut cand)
+    }
+    let ids: Vec<u32> = []
+    for p in cand {
+        if !p.is_finite() { fail CsgError.CorefinementFailed }
+        let id = pool.intern(p)?
+        ci_push_id(mut ids, id)
+    }
+    if ids.len() >= 2 {
+        let best_i: u64 = 0
+        let best_j: u64 = 1
+        let best_d = -1.0
+        for i in 0..ids.len() {
+            let pi = pool.point(ids[i])?
+            for j in (i + 1)..ids.len() {
+                let pj = pool.point(ids[j])?
+                let d = pi.distance_sq(pj)
+                if d > best_d {
+                    best_d = d
+                    best_i = i
+                    best_j = j
+                }
+            }
+        }
+        if best_d > 0.0 {
+            ci_push_segment(mut segments, ids[best_i], ids[best_j])
+        }
+    }
+}
+
+priv fn ci_process_pair(
+    mut pool: VertexPool,
+    mut segments: Vec<(u32, u32)>,
+    mut a_coplanar: Vec<CoplanarKind>,
+    mut b_coplanar: Vec<CoplanarKind>,
+    a: Mesh,
+    b: Mesh,
+    ai: u64,
+    bi: u64,
+    tolerance: f64,
+) fails { CsgError } {
+    let ta = a.triangles[ai]
+    let tb = b.triangles[bi]
+    let a0 = a.positions[ta[0].to_u64()]
+    let a1 = a.positions[ta[1].to_u64()]
+    let a2 = a.positions[ta[2].to_u64()]
+    let b0 = b.positions[tb[0].to_u64()]
+    let b1 = b.positions[tb[1].to_u64()]
+    let b2 = b.positions[tb[2].to_u64()]
+    let frame_a = ci_plane_frame(a0, a1, a2)
+    let exact_coplanar = orient3d_sign(a0, a1, a2, b0) == 0 &&
+        orient3d_sign(a0, a1, a2, b1) == 0 &&
+        orient3d_sign(a0, a1, a2, b2) == 0
+    let coplanar = exact_coplanar ||
+        (ci_point_near_plane(b0, frame_a, tolerance) &&
+            ci_point_near_plane(b1, frame_a, tolerance) &&
+            ci_point_near_plane(b2, frame_a, tolerance))
+    if coplanar {
+        ci_process_coplanar_pair(
+            mut pool, mut segments, mut a_coplanar, mut b_coplanar,
+            ai, bi, a0, a1, a2, b0, b1, b2, tolerance,
+        )?
+    } else {
+        ci_process_non_coplanar_pair(
+            mut pool, mut segments, a0, a1, a2, b0, b1, b2, tolerance,
+        )?
+    }
+}
+
+priv fn ci_max_abs(a: Mesh, b: Mesh) -> f64 {
+    let max_abs = 0.0
+    let any = false
+    for p in a.positions {
+        any = true
+        let am = std.f64.max(std.f64.max(p.x.abs(), p.y.abs()), p.z.abs())
+        if am > max_abs { max_abs = am }
+    }
+    for p in b.positions {
+        any = true
+        let am = std.f64.max(std.f64.max(p.x.abs(), p.y.abs()), p.z.abs())
+        if am > max_abs { max_abs = am }
+    }
+    if any { max_abs } else { 1.0 }
+}
+
+priv fn ci_build_splits(
+    mesh: Mesh,
+    vertex_ids: Vec<u32>,
+    coplanar_kinds: Vec<CoplanarKind>,
+    segments: Vec<(u32, u32)>,
+    pool: VertexPool,
+    tolerance: f64,
+) -> Vec<SplitTriangle> fails { CsgError } {
+    let out: Vec<SplitTriangle> = Vec.with_capacity(mesh.triangles.len())
+    let point_boxes: Vec<Bounds> = Vec.with_capacity(pool.len())
+    for id in 0..pool.len() {
+        let p = pool.point(id.to_u32())?
+        point_boxes.push(Bounds.from_point(p))
+    }
+    let point_collider = AabbCollider.new(point_boxes.view_of())
+    let seg_boxes: Vec<Bounds> = Vec.with_capacity(segments.len())
+    for si in 0..segments.len() {
+        let seg = segments[si]
+        let pa = pool.point(seg.0)?
+        let pb = pool.point(seg.1)?
+        seg_boxes.push(Bounds.from_point(pa).expand(pb))
+    }
+    let seg_collider = AabbCollider.new(seg_boxes.view_of())
+    for ti in 0..mesh.triangles.len() {
+        let tri = mesh.triangles[ti]
+        let i0 = tri[0].to_u64()
+        let i1 = tri[1].to_u64()
+        let i2 = tri[2].to_u64()
+        let t0 = mesh.positions[i0]
+        let t1 = mesh.positions[i1]
+        let t2 = mesh.positions[i2]
+        let frame = ci_plane_frame(t0, t1, t2)
+        let c0 = vertex_ids[i0]
+        let c1 = vertex_ids[i1]
+        let c2 = vertex_ids[i2]
+        let ids: Vec<u32> = [c0, c1, c2]
+        let tb = Bounds.from_triangle(t0, t1, t2).grow(tolerance * 8.0)
+        let pcands: Vec<u32> = []
+        point_collider.query_overlaps(tb.grow(tolerance * 8.0), mut pcands)
+        pcands.sort()
+        for ci in 0..pcands.len() {
+            let pid = pcands[ci]
+            if ci_vec_has_id(ids, pid) { continue }
+            let p = pool.point(pid)?
+            if !tb.contains(p) { continue }
+            if ci_point_on_triangle(p, frame, tolerance) { ids.push(pid) }
+        }
+        let cons: Vec<(u32, u32)> = []
+        let cids: [u32; 3] = [c0, c1, c2]
+        let cpos: [Vec3; 3] = [t0, t1, t2]
+        for e in 0..3 {
+            let u = cids[e]
+            let v = cids[(e + 1) % 3]
+            if u == v { continue }
+            let ea = cpos[e]
+            let eb = cpos[(e + 1) % 3]
+            let cuts: Vec<(f64, u32)> = []
+            for k in 0..ids.len() {
+                let pid = ids[k]
+                if pid == u || pid == v { continue }
+                let p = pool.point(pid)?
+                if ci_point_on_segment_param(p, ea, eb, tolerance) is .Some(tt) {
+                    cuts.push((tt, pid))
+                }
+            }
+            for i in 1..cuts.len() {
+                let cur = cuts[i]
+                let j = i
+                while j > 0 {
+                    if cuts[j - 1].0 <= cur.0 { break }
+                    cuts[j] = cuts[j - 1]
+                    j -= 1
+                }
+                cuts[j] = cur
+            }
+            let prev = u
+            for k in 0..cuts.len() {
+                let pid = cuts[k].1
+                ci_push_segment(mut cons, prev, pid)
+                prev = pid
+            }
+            ci_push_segment(mut cons, prev, v)
+        }
+        let scands: Vec<u32> = []
+        seg_collider.query_overlaps(tb.grow(tolerance * 8.0), mut scands)
+        scands.sort()
+        for ci in 0..scands.len() {
+            let si = scands[ci].to_u64()
+            if si >= segments.len() { continue }
+            let seg = segments[si]
+            let sa = seg.0
+            let sb = seg.1
+            if sa == sb { continue }
+            let pa = pool.point(sa)?
+            let pb = pool.point(sb)?
+            if ci_point_on_triangle(pa, frame, tolerance) &&
+                ci_point_on_triangle(pb, frame, tolerance) {
+                ci_push_segment(mut cons, sa, sb)
+            }
+        }
+        out.push(SplitTriangle {
+            coplanar: coplanar_kinds[ti]
+            points: ids
+            constraints: cons
+        })
+    }
+    out
+}
+
+/// Corefines two closed manifold meshes into split triangles sharing one welded vertex pool.
+pub fn corefine(a: Mesh, b: Mesh) -> Corefinement fails { CsgError } {
+    a.validate()?
+    b.validate()?
+    let max_abs = ci_max_abs(a, b)
+    let tolerance = std.f64.max(1.0e-12, 1.0e-10 * max_abs)
+    let pool = VertexPool.new(tolerance)?
+    let a_vertex_ids: Vec<u32> = []
+    for p in a.positions {
+        a_vertex_ids.push(pool.intern(p)?)
+    }
+    let b_vertex_ids: Vec<u32> = []
+    for p in b.positions {
+        b_vertex_ids.push(pool.intern(p)?)
+    }
+    let na = a.triangles.len()
+    let nb = b.triangles.len()
+    let a_bounds: Vec<Bounds> = []
+    for i in 0..na {
+        let tri = a.triangles[i]
+        a_bounds.push(Bounds.from_triangle(
+            a.positions[tri[0].to_u64()],
+            a.positions[tri[1].to_u64()],
+            a.positions[tri[2].to_u64()],
+        ))
+    }
+    let b_bounds: Vec<Bounds> = []
+    for i in 0..nb {
+        let tri = b.triangles[i]
+        b_bounds.push(Bounds.from_triangle(
+            b.positions[tri[0].to_u64()],
+            b.positions[tri[1].to_u64()],
+            b.positions[tri[2].to_u64()],
+        ))
+    }
+    let a_coplanar: Vec<CoplanarKind> = []
+    for i in 0..na { a_coplanar.push(CoplanarKind.Absent) }
+    let b_coplanar: Vec<CoplanarKind> = []
+    for i in 0..nb { b_coplanar.push(CoplanarKind.Absent) }
+    let segments: Vec<(u32, u32)> = []
+    let collider = AabbCollider.new(b_bounds)
+    if na > 0 && nb > 0 {
+        for ai in 0..na {
+            let candidates: Vec<u32> = []
+            collider.query_overlaps(a_bounds[ai], mut candidates)
+            candidates.sort()
+            for ci in 0..candidates.len() {
+                let bi = candidates[ci].to_u64()
+                if bi >= nb { continue }
+                if !a_bounds[ai].intersects(b_bounds[bi]) { continue }
+                ci_process_pair(
+                    mut pool, mut segments, mut a_coplanar, mut b_coplanar,
+                    a, b, ai, bi, tolerance,
+                )?
+            }
+        }
+    }
+    let a_splits = ci_build_splits(
+        a, a_vertex_ids, a_coplanar, segments, pool, tolerance,
+    )?
+    let b_splits = ci_build_splits(
+        b, b_vertex_ids, b_coplanar, segments, pool, tolerance,
+    )?
+    Corefinement {
+        pool
+        a_vertex_ids
+        b_vertex_ids
+        a_splits
+        b_splits
+    }
+}

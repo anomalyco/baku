@@ -1,0 +1,3316 @@
+/// Native Blender 5.3 Curves and Hair Grooming Geometry Nodes.
+///
+/// Stores curves in Blender's `CurvesGeometry` layout (flat control-point
+/// arrays + `curve_offsets`, per-curve type/cyclic/resolution/normal_mode,
+/// per-point radius/tilt/handles/custom_normal, and generic point/curve
+/// attributes), and lowers cleanly to Baku's hair/strand render-proxy mesh.
+namespace ba_core.blend_bridge.gn_curves
+
+@derive(Copy, Eq, Show)
+pub enum CurveType {
+    CatmullRom
+    Poly
+    Bezier
+    Nurbs
+}
+
+pub fn CurveType.from_i64(v: i64) -> CurveType {
+    match v {
+        0i64 => CurveType.CatmullRom
+        2i64 => CurveType.Bezier
+        3i64 => CurveType.Nurbs
+        _ => CurveType.Poly
+    }
+}
+
+pub fn CurveType.default() -> CurveType {
+    return CurveType.Poly
+}
+
+@derive(Copy, Eq, Show)
+pub enum NormalMode {
+    MinimumTwist
+    ZUp
+    Free
+}
+
+pub fn NormalMode.from_i32(v: i32) -> NormalMode {
+    match v {
+        1i32 => NormalMode.ZUp
+        2i32 => NormalMode.Free
+        _ => NormalMode.MinimumTwist
+    }
+}
+
+pub fn NormalMode.default() -> NormalMode {
+    return NormalMode.MinimumTwist
+}
+
+/// Native `CurvesGeometry` component inside `Geo`.
+pub struct CurvesGeo {
+    pub positions: Vec<[f32; 3]> = []
+    /// Length is `curve_count + 1` (or empty when `curve_count == 0`).
+    pub curve_offsets: Vec<u64> = []
+    pub curve_types: Vec<CurveType> = []
+    pub cyclic: Vec<bool> = []
+    pub resolution: Vec<i32> = []
+    pub radii: Vec<f32> = []
+    pub tilts: Vec<f32> = []
+    /// Optional Bezier handles (same len as `positions` when non-empty).
+    pub handle_left: Vec<[f32; 3]> = []
+    pub handle_right: Vec<[f32; 3]> = []
+    pub normal_modes: Vec<NormalMode> = []
+    /// Optional per-point custom normal (used when `NormalMode::Free`).
+    pub custom_normals: Vec<[f32; 3]> = []
+    /// Optional per-curve root UV coordinate on `surface_object`.
+    pub surface_uv_coords: Vec<[f32; 2]> = []
+    pub surface_object: u64 = 0u64
+    pub surface_uv_map: str = ""
+    /// Generic attributes on `Domain::Point` and `Domain::Curve`.
+    pub attrs: Vec<ba_core.blend_bridge.mesh_nodes.Attr> = []
+}
+
+pub fn CurvesGeo.default() -> CurvesGeo {
+    return CurvesGeo {}
+}
+
+/// Evaluated polyline representation of a single spline.
+pub struct EvalSpline {
+    pub positions: Vec<math.Vec3>
+    pub radii: Vec<f32>
+    pub tilts: Vec<f32>
+    pub custom_normals: Vec<math.Vec3>
+    pub tangents: Vec<math.Vec3>
+    pub normals: Vec<math.Vec3>
+    /// Cumulative arc length at each evaluated point (plus closing segment if cyclic).
+    pub lengths: Vec<f32>
+    pub total_length: f32
+    pub cyclic: bool
+    /// For each evaluated point, `(src_a, src_b, t)` in control-point indices for attribute interpolation.
+    pub src_map: Vec<(u64, u64, f32)>
+}
+
+priv fn gnc_v3(a: [f32; 3]) -> math.Vec3 {
+    return math.Vec3.new(a[0u64], a[1u64], a[2u64])
+}
+
+priv fn gnc_arr(v: math.Vec3) -> [f32; 3] {
+    return [v.x, v.y, v.z]
+}
+
+priv fn gnc_norm_or(v: math.Vec3, fallback: math.Vec3) -> math.Vec3 {
+    match math.Vec3.try_normalize(v) {
+        .Some(n) => return n
+        .None => return fallback
+    }
+}
+
+priv fn gnc_imax(a: i32, b: i32) -> i32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+priv fn gnc_rem_euclid_i64(k: i64, n: i64) -> i64 {
+    let r = k % n
+    if r < 0i64 {
+        return r + n
+    }
+    return r
+}
+
+priv fn gnc_custom_normal(curves: CurvesGeo, has_cn: bool, idx: u64) -> math.Vec3 {
+    if has_cn {
+        return gnc_v3(curves.custom_normals[idx])
+    }
+    return math.Vec3.Z
+}
+
+pub fn CurvesGeo.curve_count(s: CurvesGeo) -> u64 {
+    if s.curve_offsets.len() == 0u64 {
+        return 0u64
+    }
+    return s.curve_offsets.len() - 1u64
+}
+
+pub fn CurvesGeo.point_count(s: CurvesGeo) -> u64 {
+    return s.positions.len()
+}
+
+pub fn CurvesGeo.is_empty(s: CurvesGeo) -> bool {
+    return s.curve_count() == 0u64 || s.positions.len() == 0u64
+}
+
+pub fn CurvesGeo.range(s: CurvesGeo, c: u64) -> (u64, u64) {
+    return (s.curve_offsets[c], s.curve_offsets[c + 1u64])
+}
+
+pub fn CurvesGeo.check(s: CurvesGeo) -> Result<(), ba_core.Error> {
+    let nc = s.curve_count()
+    let np = s.positions.len()
+    if nc == 0u64 {
+        ba_core.ensure(np == 0u64, "curve points without curve offsets")?
+        return .Ok(())
+    }
+    let last = if s.curve_offsets.len() > 0u64 { s.curve_offsets[s.curve_offsets.len() - 1u64] } else { 0u64 }
+    let monotonic = true
+    let i = 1u64
+    while i < s.curve_offsets.len() {
+        if s.curve_offsets[i - 1u64] > s.curve_offsets[i] {
+            monotonic = false
+        }
+        i += 1u64
+    }
+    ba_core.ensure(
+        s.curve_offsets.len() > 0u64 && s.curve_offsets[0u64] == 0u64 && last == np && monotonic,
+        "invalid curve offsets"
+    )?
+    ba_core.ensure(
+        s.curve_types.len() == nc
+            && s.cyclic.len() == nc
+            && s.resolution.len() == nc
+            && s.normal_modes.len() == nc,
+        "invalid per-curve array lengths"
+    )?
+    ba_core.ensure(
+        s.radii.len() == np
+            && s.tilts.len() == np
+            && (s.handle_left.len() == 0u64 || s.handle_left.len() == np)
+            && (s.handle_right.len() == 0u64 || s.handle_right.len() == np)
+            && (s.custom_normals.len() == 0u64 || s.custom_normals.len() == np)
+            && (s.surface_uv_coords.len() == 0u64 || s.surface_uv_coords.len() == nc),
+        "invalid per-point curve array lengths"
+    )?
+    let ai = 0u64
+    while ai < s.attrs.len() {
+        let a = s.attrs[ai]
+        let expected = match a.domain {
+            ba_core.blend_bridge.mesh_nodes.Domain.Point => np
+            ba_core.blend_bridge.mesh_nodes.Domain.Curve => nc
+            _ => return ba_core.bail("invalid curve attribute domain")
+        }
+        ba_core.ensure(a.data.len() == expected, "invalid curve attribute length")?
+        ai += 1u64
+    }
+    return .Ok(())
+}
+
+pub fn CurvesGeo.attr(s: CurvesGeo, name: str) -> Option<view ba_core.blend_bridge.mesh_nodes.Attr> from { s } {
+    let i = 0u64
+    while i < s.attrs.len() {
+        if s.attrs[i].name == name {
+            return s.attrs.get_view(i)
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+pub fn CurvesGeo.set_attr(
+    mut s: CurvesGeo,
+    name: str,
+    domain: ba_core.blend_bridge.mesh_nodes.Domain,
+    move data: ba_core.blend_bridge.mesh_nodes.Data,
+    storage: ba_core.blend_bridge.mesh_nodes.Storage
+) {
+    let i = 0u64
+    while i < s.attrs.len() {
+        if s.attrs[i].name == name {
+            s.attrs[i].domain = domain
+            s.attrs[i].data = move data
+            s.attrs[i].storage = storage
+            return
+        }
+        i += 1u64
+    }
+    s.attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+        name: name.clone()
+        domain: domain
+        data: data
+        storage: storage
+    })
+}
+
+pub fn CurvesGeo.ensure_handles(mut s: CurvesGeo) {
+    let np = s.positions.len()
+    if s.handle_left.len() == np && s.handle_right.len() == np {
+        return
+    }
+    s.handle_left = s.positions.clone()
+    s.handle_right = s.positions.clone()
+    let c = 0u64
+    while c < s.curve_count() {
+        let r = s.range(c)
+        let start = r.0
+        let end = r.1
+        let n = end - start
+        if n < 2u64 {
+            c += 1u64
+            continue
+        }
+        let cyc = s.cyclic[c]
+        let i = 0u64
+        while i < n {
+            let p = gnc_v3(s.positions[start + i])
+            let prev = if i > 0u64 {
+                gnc_v3(s.positions[start + i - 1u64])
+            } else if cyc {
+                gnc_v3(s.positions[end - 1u64])
+            } else {
+                let p1 = gnc_v3(s.positions[start + 1u64])
+                p.sub(p1.sub(p))
+            }
+            let next = if i + 1u64 < n {
+                gnc_v3(s.positions[start + i + 1u64])
+            } else if cyc {
+                gnc_v3(s.positions[start])
+            } else {
+                let pm = gnc_v3(s.positions[end - 2u64])
+                p.add(p.sub(pm))
+            }
+            // Auto handle: tangent parallel to (next - prev), scaled by 1/3 chord.
+            let dir = next.sub(prev).normalize_or_zero()
+            let dl = p.sub(prev).length() / 3.0f32
+            let dr = next.sub(p).length() / 3.0f32
+            s.handle_left[start + i] = gnc_arr(p.sub(dir.scale(dl)))
+            s.handle_right[start + i] = gnc_arr(p.add(dir.scale(dr)))
+            i += 1u64
+        }
+        c += 1u64
+    }
+}
+
+pub fn CurvesGeo.point_to_curve_map(s: CurvesGeo) -> Vec<(u64, u64)> {
+    let out = Vec.with_capacity<(u64, u64)>(s.positions.len())
+    let pi = 0u64
+    while pi < s.positions.len() {
+        out.push((0u64, 0u64))
+        pi += 1u64
+    }
+    let c = 0u64
+    while c < s.curve_count() {
+        let r = s.range(c)
+        let local = 0u64
+        let p = r.0
+        while p < r.1 {
+            out[p] = (c, local)
+            local += 1u64
+            p += 1u64
+        }
+        c += 1u64
+    }
+    return out
+}
+
+pub fn CurvesGeo.evaluate_all(s: CurvesGeo) -> Vec<EvalSpline> {
+    let nc = s.curve_count()
+    let out = Vec.with_capacity<EvalSpline>(nc)
+    let c = 0u64
+    while c < nc {
+        out.push(s.evaluate_spline(c))
+        c += 1u64
+    }
+    return out
+}
+
+priv fn gnc_catmull_pt(
+    curves: CurvesGeo,
+    r_start: u64,
+    r_end: u64,
+    n: u64,
+    cyc: bool,
+    k: i64
+) -> math.Vec3 {
+    if cyc {
+        let idx = gnc_rem_euclid_i64(k, n.to_i64()).to_u64()
+        return gnc_v3(curves.positions[r_start + idx])
+    }
+    if k < 0i64 {
+        let p0 = gnc_v3(curves.positions[r_start])
+        let p1 = gnc_v3(curves.positions[r_start + 1u64])
+        return p0.scale(2.0f32).sub(p1)
+    }
+    if k.to_u64() >= n {
+        let pn = gnc_v3(curves.positions[r_end - 1u64])
+        let pm = gnc_v3(curves.positions[r_end - 2u64])
+        return pn.scale(2.0f32).sub(pm)
+    }
+    return gnc_v3(curves.positions[r_start + k.to_u64()])
+}
+
+pub fn CurvesGeo.evaluate_spline(s: CurvesGeo, c: u64) -> EvalSpline {
+    let r = s.range(c)
+    let r_start = r.0
+    let r_end = r.1
+    let n = r_end - r_start
+    let cyc = s.cyclic[c] && n >= 3u64
+    let ty = s.curve_types[c]
+    let res = gnc_imax(s.resolution[c], 1i32).to_u64()
+    let has_cn = s.custom_normals.len() == s.positions.len()
+
+    let positions = Vec.new<math.Vec3>()
+    let radii = Vec.new<f32>()
+    let tilts = Vec.new<f32>()
+    let custom_normals = Vec.new<math.Vec3>()
+    let src_map = Vec.new<(u64, u64, f32)>()
+
+    if n == 0u64 {
+        return EvalSpline {
+            positions: positions
+            radii: radii
+            tilts: tilts
+            custom_normals: custom_normals
+            tangents: Vec.new<math.Vec3>()
+            normals: Vec.new<math.Vec3>()
+            lengths: Vec.new<f32>()
+            total_length: 0.0f32
+            cyclic: false
+            src_map: src_map
+        }
+    }
+    if n == 1u64 || ty == CurveType.Poly || res == 1u64 {
+        let i = r_start
+        while i < r_end {
+            positions.push(gnc_v3(s.positions[i]))
+            radii.push(s.radii[i])
+            tilts.push(s.tilts[i])
+            custom_normals.push(gnc_custom_normal(s, has_cn, i))
+            src_map.push((i, i, 0.0f32))
+            i += 1u64
+        }
+    } else {
+        let segs = if cyc { n } else { n - 1u64 }
+        match ty {
+            .CatmullRom => {
+                let seg = 0u64
+                while seg < segs {
+                    let p0 = gnc_catmull_pt(s, r_start, r_end, n, cyc, seg.to_i64() - 1i64)
+                    let p1 = gnc_catmull_pt(s, r_start, r_end, n, cyc, seg.to_i64())
+                    let p2 = gnc_catmull_pt(s, r_start, r_end, n, cyc, seg.to_i64() + 1i64)
+                    let p3 = gnc_catmull_pt(s, r_start, r_end, n, cyc, seg.to_i64() + 2i64)
+                    let ia = r_start + seg
+                    let ib = r_start + ((seg + 1u64) % n)
+                    let j = 0u64
+                    while j < res {
+                        let t = j.to_f32() / res.to_f32()
+                        let t2 = t * t
+                        let t3 = t2 * t
+                        let term1 = p1.scale(2.0f32)
+                        let term2 = p2.sub(p0).scale(t)
+                        let term3 = p0.scale(2.0f32)
+                            .sub(p1.scale(5.0f32))
+                            .add(p2.scale(4.0f32))
+                            .sub(p3)
+                            .scale(t2)
+                        let term4 = p1.scale(3.0f32)
+                            .sub(p2.scale(3.0f32))
+                            .add(p3)
+                            .sub(p0)
+                            .scale(t3)
+                        let pos = term1.add(term2).add(term3).add(term4).scale(0.5f32)
+                        positions.push(pos)
+                        radii.push(s.radii[ia] + (s.radii[ib] - s.radii[ia]) * t)
+                        tilts.push(s.tilts[ia] + (s.tilts[ib] - s.tilts[ia]) * t)
+                        custom_normals.push(gnc_custom_normal(s, has_cn, ia).lerp(gnc_custom_normal(s, has_cn, ib), t))
+                        src_map.push((ia, ib, t))
+                        j += 1u64
+                    }
+                    seg += 1u64
+                }
+                if !cyc {
+                    let last = r_end - 1u64
+                    positions.push(gnc_v3(s.positions[last]))
+                    radii.push(s.radii[last])
+                    tilts.push(s.tilts[last])
+                    custom_normals.push(gnc_custom_normal(s, has_cn, last))
+                    src_map.push((last, last, 0.0f32))
+                }
+            }
+            .Bezier => {
+                let has_h = s.handle_left.len() == s.positions.len()
+                    && s.handle_right.len() == s.positions.len()
+                let seg = 0u64
+                while seg < segs {
+                    let ia = r_start + seg
+                    let ib = r_start + ((seg + 1u64) % n)
+                    let p0 = gnc_v3(s.positions[ia])
+                    let p3 = gnc_v3(s.positions[ib])
+                    let p1 = if has_h {
+                        gnc_v3(s.handle_right[ia])
+                    } else {
+                        p0.lerp(p3, 1.0f32 / 3.0f32)
+                    }
+                    let p2 = if has_h {
+                        gnc_v3(s.handle_left[ib])
+                    } else {
+                        p0.lerp(p3, 2.0f32 / 3.0f32)
+                    }
+                    let j = 0u64
+                    while j < res {
+                        let t = j.to_f32() / res.to_f32()
+                        let mt = 1.0f32 - t
+                        let pos = p0.scale(mt * mt * mt)
+                            .add(p1.scale(3.0f32 * mt * mt * t))
+                            .add(p2.scale(3.0f32 * mt * t * t))
+                            .add(p3.scale(t * t * t))
+                        positions.push(pos)
+                        radii.push(s.radii[ia] + (s.radii[ib] - s.radii[ia]) * t)
+                        tilts.push(s.tilts[ia] + (s.tilts[ib] - s.tilts[ia]) * t)
+                        custom_normals.push(gnc_custom_normal(s, has_cn, ia).lerp(gnc_custom_normal(s, has_cn, ib), t))
+                        src_map.push((ia, ib, t))
+                        j += 1u64
+                    }
+                    seg += 1u64
+                }
+                if !cyc {
+                    let last = r_end - 1u64
+                    positions.push(gnc_v3(s.positions[last]))
+                    radii.push(s.radii[last])
+                    tilts.push(s.tilts[last])
+                    custom_normals.push(gnc_custom_normal(s, has_cn, last))
+                    src_map.push((last, last, 0.0f32))
+                }
+            }
+            .Nurbs => {
+                // Clamped uniform B-spline of order min(4, n) (or periodic if cyclic).
+                let order = if n < 4u64 { n } else { 4u64 }
+                let deg = order - 1u64
+                let total_samples = if cyc { n * res } else { (n - 1u64) * res + 1u64 }
+                let knots = Vec.new<f32>()
+                if cyc {
+                    let m = n + deg
+                    let k = 0u64
+                    while k <= m + order {
+                        knots.push(k.to_f32())
+                        k += 1u64
+                    }
+                    let u0 = deg.to_f32()
+                    let u1 = (n + deg).to_f32()
+                    let si = 0u64
+                    while si < total_samples {
+                        let u = u0 + (u1 - u0) * (si.to_f32() / total_samples.to_f32())
+                        let q = gnc_eval_bspline_point(s, r_start, n, deg, knots.view_of(), u, true)
+                        positions.push(q.0)
+                        radii.push(q.1)
+                        tilts.push(q.2)
+                        custom_normals.push(q.3)
+                        src_map.push((r_start + q.4, r_start + q.4, 0.0f32))
+                        si += 1u64
+                    }
+                } else {
+                    let k = 0u64
+                    while k < order {
+                        knots.push(0.0f32)
+                        k += 1u64
+                    }
+                    let inner = n - order
+                    let kk = 1u64
+                    while kk <= inner {
+                        knots.push(kk.to_f32())
+                        kk += 1u64
+                    }
+                    let max_k = (inner + 1u64).to_f32()
+                    let kt = 0u64
+                    while kt < order {
+                        knots.push(max_k)
+                        kt += 1u64
+                    }
+                    let si = 0u64
+                    while si < total_samples {
+                        let u = if total_samples == 1u64 {
+                            0.0f32
+                        } else {
+                            max_k * (si.to_f32() / (total_samples - 1u64).to_f32())
+                        }
+                        let q = gnc_eval_bspline_point(s, r_start, n, deg, knots.view_of(), u, false)
+                        positions.push(q.0)
+                        radii.push(q.1)
+                        tilts.push(q.2)
+                        custom_normals.push(q.3)
+                        src_map.push((r_start + q.4, r_start + q.4, 0.0f32))
+                        si += 1u64
+                    }
+                }
+            }
+            .Poly => {}
+        }
+    }
+
+    let lens = gnc_compute_lengths(positions.view_of(), cyc)
+    let lengths = lens.0
+    let total_length = lens.1
+    let tangents = gnc_compute_tangents(positions.view_of(), cyc)
+    let normals = gnc_compute_normals(
+        tangents.view_of(),
+        tilts.view_of(),
+        custom_normals.view_of(),
+        s.normal_modes[c],
+        cyc
+    )
+    return EvalSpline {
+        positions: positions
+        radii: radii
+        tilts: tilts
+        custom_normals: custom_normals
+        tangents: tangents
+        normals: normals
+        lengths: lengths
+        total_length: total_length
+        cyclic: cyc
+        src_map: src_map
+    }
+}
+
+/// Control-point-domain tangents (matching `GeometryNodeInputTangent`).
+pub fn CurvesGeo.point_tangents(s: CurvesGeo) -> Vec<[f32; 3]> {
+    let out = Vec.filled<[f32; 3]>(s.positions.len(), [0.0f32, 0.0f32, 1.0f32])
+    let c = 0u64
+    while c < s.curve_count() {
+        let r = s.range(c)
+        let pts = Vec.with_capacity<math.Vec3>(r.1 - r.0)
+        let i = r.0
+        while i < r.1 {
+            pts.push(gnc_v3(s.positions[i]))
+            i += 1u64
+        }
+        let ts = gnc_compute_tangents(pts.view_of(), s.cyclic[c] && pts.len() >= 3u64)
+        let local = 0u64
+        while local < ts.len() {
+            out[r.0 + local] = gnc_arr(ts[local])
+            local += 1u64
+        }
+        c += 1u64
+    }
+    return out
+}
+
+/// Control-point-domain normals (matching `GeometryNodeInputNormal` on curves).
+pub fn CurvesGeo.point_normals(s: CurvesGeo) -> Vec<[f32; 3]> {
+    let out = Vec.filled<[f32; 3]>(s.positions.len(), [0.0f32, 0.0f32, 1.0f32])
+    let has_cn = s.custom_normals.len() == s.positions.len()
+    let c = 0u64
+    while c < s.curve_count() {
+        let r = s.range(c)
+        let pts = Vec.with_capacity<math.Vec3>(r.1 - r.0)
+        let i = r.0
+        while i < r.1 {
+            pts.push(gnc_v3(s.positions[i]))
+            i += 1u64
+        }
+        let cyc = s.cyclic[c] && pts.len() >= 3u64
+        let ts = gnc_compute_tangents(pts.view_of(), cyc)
+        let cns = Vec.with_capacity<math.Vec3>(pts.len())
+        let j = 0u64
+        while j < pts.len() {
+            if has_cn {
+                cns.push(gnc_v3(s.custom_normals[r.0 + j]))
+            } else {
+                cns.push(math.Vec3.Z)
+            }
+            j += 1u64
+        }
+        let ns = gnc_compute_normals(
+            ts.view_of(),
+            s.tilts.view_of()[r.0..r.1],
+            cns.view_of(),
+            s.normal_modes[c],
+            cyc
+        )
+        let local = 0u64
+        while local < ns.len() {
+            out[r.0 + local] = gnc_arr(ns[local])
+            local += 1u64
+        }
+        c += 1u64
+    }
+    return out
+}
+
+/// `SplineParameter` on the point domain: `(factor, length, index_in_spline)`.
+pub fn CurvesGeo.spline_parameters(s: CurvesGeo) -> (Vec<f32>, Vec<f32>, Vec<i32>) {
+    let np = s.positions.len()
+    let factors = Vec.filled<f32>(np, 0.0f32)
+    let lengths = Vec.filled<f32>(np, 0.0f32)
+    let indices = Vec.filled<i32>(np, 0i32)
+    let c = 0u64
+    while c < s.curve_count() {
+        let r = s.range(c)
+        let n = r.1 - r.0
+        if n == 0u64 {
+            c += 1u64
+            continue
+        }
+        let cyc = s.cyclic[c] && n >= 3u64
+        let acc = 0.0f32
+        let i = 0u64
+        while i < n {
+            if i > 0u64 {
+                let a = gnc_v3(s.positions[r.0 + i - 1u64])
+                let b = gnc_v3(s.positions[r.0 + i])
+                acc += b.sub(a).length()
+            }
+            lengths[r.0 + i] = acc
+            indices[r.0 + i] = i.to_i32()
+            i += 1u64
+        }
+        let total = if cyc {
+            let a = gnc_v3(s.positions[r.1 - 1u64])
+            let b = gnc_v3(s.positions[r.0])
+            acc + b.sub(a).length()
+        } else {
+            acc
+        }
+        if total > 1.0e-12f32 {
+            let inv = 1.0f32 / total
+            let j = 0u64
+            while j < n {
+                factors[r.0 + j] = std.f32.clamp(lengths[r.0 + j] * inv, 0.0f32, 1.0f32)
+                j += 1u64
+            }
+        } else if n > 1u64 {
+            let denom = if cyc { n.to_f32() } else { (n - 1u64).to_f32() }
+            let j = 0u64
+            while j < n {
+                factors[r.0 + j] = j.to_f32() / denom
+                j += 1u64
+            }
+        }
+        c += 1u64
+    }
+    return (factors, lengths, indices)
+}
+
+/// `SplineLength` on the curve domain: `(length, point_count)`.
+pub fn CurvesGeo.spline_lengths(s: CurvesGeo) -> (Vec<f32>, Vec<i32>) {
+    let evals = s.evaluate_all()
+    let lengths = Vec.with_capacity<f32>(evals.len())
+    let counts = Vec.with_capacity<i32>(s.curve_count())
+    let c = 0u64
+    while c < evals.len() {
+        lengths.push(evals[c].total_length)
+        let r = s.range(c)
+        counts.push((r.1 - r.0).to_i32())
+        c += 1u64
+    }
+    return (lengths, counts)
+}
+
+/// `EndpointSelection` on the point domain.
+pub fn CurvesGeo.endpoint_selection(s: CurvesGeo, start_sizes: [i32], end_sizes: [i32]) -> Vec<bool> {
+    let out = Vec.filled<bool>(s.positions.len(), false)
+    let c = 0u64
+    while c < s.curve_count() {
+        let r = s.range(c)
+        let n = r.1 - r.0
+        let i = 0u64
+        while i < n {
+            let p = r.0 + i
+            let sv = if p < start_sizes.len() { start_sizes[p] } else { 1i32 }
+            let ev = if p < end_sizes.len() { end_sizes[p] } else { 1i32 }
+            let ss = gnc_imax(sv, 0i32).to_u64()
+            let ee = gnc_imax(ev, 0i32).to_u64()
+            if i < ss || i + ee >= n {
+                out[p] = true
+            }
+            i += 1u64
+        }
+        c += 1u64
+    }
+    return out
+}
+
+pub fn CurvesGeo.transform(mut s: CurvesGeo, mat: math.Mat4) {
+    let lin = math.Mat3.from_mat4(mat)
+    let nmat = if std.f32.abs(lin.determinant()) > 1.0e-12f32 {
+        match math.Mat3.try_inverse(lin) {
+            .Some(inv) => math.Mat3.transpose(inv)
+            .None => lin
+        }
+    } else {
+        lin
+    }
+    let i = 0u64
+    while i < s.positions.len() {
+        let p = gnc_v3(s.positions[i])
+        s.positions[i] = gnc_arr(mat.transform_point3(p))
+        i += 1u64
+    }
+    let j = 0u64
+    while j < s.handle_left.len() {
+        let h = gnc_v3(s.handle_left[j])
+        s.handle_left[j] = gnc_arr(mat.transform_point3(h))
+        j += 1u64
+    }
+    let k = 0u64
+    while k < s.handle_right.len() {
+        let h = gnc_v3(s.handle_right[k])
+        s.handle_right[k] = gnc_arr(mat.transform_point3(h))
+        k += 1u64
+    }
+    let m = 0u64
+    while m < s.custom_normals.len() {
+        let n = gnc_v3(s.custom_normals[m])
+        s.custom_normals[m] = gnc_arr(math.Mat3.mul_vec3(nmat, n).normalize_or_zero())
+        m += 1u64
+    }
+}
+
+pub fn CurvesGeo.extract_curves(s: CurvesGeo, keep: [bool]) -> CurvesGeo {
+    let out = CurvesGeo {
+        surface_object: s.surface_object
+        surface_uv_map: s.surface_uv_map.clone()
+    }
+    let has_h = s.handle_left.len() == s.positions.len()
+        && s.handle_right.len() == s.positions.len()
+    let has_cn = s.custom_normals.len() == s.positions.len()
+    let has_uv = s.surface_uv_coords.len() == s.curve_count()
+    let pt_idx = Vec.new<u64>()
+    let cv_idx = Vec.new<u64>()
+    out.curve_offsets.push(0u64)
+    let limit = if keep.len() < s.curve_count() { keep.len() } else { s.curve_count() }
+    let c = 0u64
+    while c < limit {
+        if !keep[c] {
+            c += 1u64
+            continue
+        }
+        cv_idx.push(c)
+        let r = s.range(c)
+        let p = r.0
+        while p < r.1 {
+            pt_idx.push(p)
+            out.positions.push(s.positions[p])
+            out.radii.push(s.radii[p])
+            out.tilts.push(s.tilts[p])
+            if has_h {
+                out.handle_left.push(s.handle_left[p])
+                out.handle_right.push(s.handle_right[p])
+            }
+            if has_cn {
+                out.custom_normals.push(s.custom_normals[p])
+            }
+            p += 1u64
+        }
+        out.curve_offsets.push(out.positions.len())
+        out.curve_types.push(s.curve_types[c])
+        out.cyclic.push(s.cyclic[c])
+        out.resolution.push(s.resolution[c])
+        out.normal_modes.push(s.normal_modes[c])
+        if has_uv {
+            out.surface_uv_coords.push(s.surface_uv_coords[c])
+        }
+        c += 1u64
+    }
+    if cv_idx.len() == 0u64 {
+        out.curve_offsets.clear()
+        return out
+    }
+    let ai = 0u64
+    while ai < s.attrs.len() {
+        let a = s.attrs[ai]
+        let keep_attr = match a.domain {
+            ba_core.blend_bridge.mesh_nodes.Domain.Point => true
+            ba_core.blend_bridge.mesh_nodes.Domain.Curve => true
+            _ => false
+        }
+        if keep_attr {
+            let data = match a.domain {
+                ba_core.blend_bridge.mesh_nodes.Domain.Point => a.data.gather(pt_idx.view_of())
+                _ => a.data.gather(cv_idx.view_of())
+            }
+            out.attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                name: a.name.clone()
+                domain: a.domain
+                data: data
+                storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+            })
+        }
+        ai += 1u64
+    }
+    return out
+}
+
+priv fn gnc_empty_geo() -> ba_core.blend_bridge.mesh_nodes.Geo {
+    return ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: Vec.new<[f32; 3]>()
+        edges: Vec.new<[i32; 2]>()
+        corner_verts: Vec.new<i32>()
+        corner_edges: Vec.new<i32>()
+        face_offsets: Vec.new<i32>()
+        attrs: Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+        groups: Vec.new<str>()
+        weights: Vec.new<Vec<(u32, f32)>>()
+        materials: Vec.new<u64>()
+        complete: false
+        unmodeled: Vec.new<str>()
+        active_uv: .None
+        source: false
+        custom_normals: false
+        cloud: false
+        instances: .None
+        curves: .None
+        volume: .None
+    }
+}
+
+priv fn gnc_kind_rank(k: ba_core.blend_bridge.mesh_nodes.Kind) -> u64 {
+    match k {
+        ba_core.blend_bridge.mesh_nodes.Kind.Bool => return 0u64
+        ba_core.blend_bridge.mesh_nodes.Kind.Int => return 1u64
+        ba_core.blend_bridge.mesh_nodes.Kind.Float => return 2u64
+        ba_core.blend_bridge.mesh_nodes.Kind.Vector => return 3u64
+        ba_core.blend_bridge.mesh_nodes.Kind.Color => return 4u64
+    }
+}
+
+priv fn gnc_kind_max(
+    a: ba_core.blend_bridge.mesh_nodes.Kind,
+    b: ba_core.blend_bridge.mesh_nodes.Kind
+) -> ba_core.blend_bridge.mesh_nodes.Kind {
+    if gnc_kind_rank(a) >= gnc_kind_rank(b) {
+        return a
+    }
+    return b
+}
+
+pub fn CurvesGeo.join(parts: [CurvesGeo]) -> CurvesGeo {
+    let non_empty = Vec.new<u64>()
+    let pi = 0u64
+    while pi < parts.len() {
+        if !parts[pi].is_empty() {
+            non_empty.push(pi)
+        }
+        pi += 1u64
+    }
+    if non_empty.len() == 0u64 {
+        return CurvesGeo {}
+    }
+    let any_h = false
+    let any_cn = false
+    let any_uv = false
+    let qi = 0u64
+    while qi < non_empty.len() {
+        let c = parts[non_empty[qi]]
+        if c.handle_left.len() > 0u64 {
+            any_h = true
+        }
+        if c.custom_normals.len() > 0u64 {
+            any_cn = true
+        }
+        if c.surface_uv_coords.len() > 0u64 {
+            any_uv = true
+        }
+        qi += 1u64
+    }
+    let surface_object = 0u64
+    let si = 0u64
+    while si < non_empty.len() {
+        let c = parts[non_empty[si]]
+        if c.surface_object != 0u64 {
+            surface_object = c.surface_object
+            break
+        }
+        si += 1u64
+    }
+    let surface_uv_map = ""
+    let mi = 0u64
+    while mi < non_empty.len() {
+        let c = parts[non_empty[mi]]
+        if c.surface_uv_map.len() > 0u64 {
+            surface_uv_map = c.surface_uv_map.clone()
+            break
+        }
+        mi += 1u64
+    }
+    let out = CurvesGeo {
+        surface_object: surface_object
+        surface_uv_map: surface_uv_map
+    }
+    out.curve_offsets.push(0u64)
+    let attr_specs = Vec.new<(str, ba_core.blend_bridge.mesh_nodes.Domain, ba_core.blend_bridge.mesh_nodes.Kind)>()
+    let qi2 = 0u64
+    while qi2 < non_empty.len() {
+        let c = parts[non_empty[qi2]]
+        let ai = 0u64
+        while ai < c.attrs.len() {
+            let a = c.attrs[ai]
+            let found = false
+            let si2 = 0u64
+            while si2 < attr_specs.len() {
+                if attr_specs[si2].0 == a.name {
+                    attr_specs[si2] = (
+                        attr_specs[si2].0.clone(),
+                        attr_specs[si2].1,
+                        gnc_kind_max(attr_specs[si2].2, a.data.kind())
+                    )
+                    found = true
+                    break
+                }
+                si2 += 1u64
+            }
+            if !found {
+                attr_specs.push((a.name.clone(), a.domain, a.data.kind()))
+            }
+            ai += 1u64
+        }
+        let base = out.positions.len()
+        let k = 0u64
+        while k < c.positions.len() {
+            out.positions.push(c.positions[k])
+            k += 1u64
+        }
+        let k2 = 0u64
+        while k2 < c.radii.len() {
+            out.radii.push(c.radii[k2])
+            k2 += 1u64
+        }
+        let k3 = 0u64
+        while k3 < c.tilts.len() {
+            out.tilts.push(c.tilts[k3])
+            k3 += 1u64
+        }
+        if any_h {
+            if c.handle_left.len() == c.positions.len() {
+                let h = 0u64
+                while h < c.handle_left.len() {
+                    out.handle_left.push(c.handle_left[h])
+                    out.handle_right.push(c.handle_right[h])
+                    h += 1u64
+                }
+            } else {
+                let h = 0u64
+                while h < c.positions.len() {
+                    out.handle_left.push(c.positions[h])
+                    out.handle_right.push(c.positions[h])
+                    h += 1u64
+                }
+            }
+        }
+        if any_cn {
+            if c.custom_normals.len() == c.positions.len() {
+                let h = 0u64
+                while h < c.custom_normals.len() {
+                    out.custom_normals.push(c.custom_normals[h])
+                    h += 1u64
+                }
+            } else {
+                let h = 0u64
+                while h < c.positions.len() {
+                    out.custom_normals.push([0.0f32, 0.0f32, 1.0f32])
+                    h += 1u64
+                }
+            }
+        }
+        let oi = 1u64
+        while oi < c.curve_offsets.len() {
+            out.curve_offsets.push(base + c.curve_offsets[oi])
+            oi += 1u64
+        }
+        let k4 = 0u64
+        while k4 < c.curve_types.len() {
+            out.curve_types.push(c.curve_types[k4])
+            k4 += 1u64
+        }
+        let k5 = 0u64
+        while k5 < c.cyclic.len() {
+            out.cyclic.push(c.cyclic[k5])
+            k5 += 1u64
+        }
+        let k6 = 0u64
+        while k6 < c.resolution.len() {
+            out.resolution.push(c.resolution[k6])
+            k6 += 1u64
+        }
+        let k7 = 0u64
+        while k7 < c.normal_modes.len() {
+            out.normal_modes.push(c.normal_modes[k7])
+            k7 += 1u64
+        }
+        if any_uv {
+            if c.surface_uv_coords.len() == c.curve_count() {
+                let h = 0u64
+                while h < c.surface_uv_coords.len() {
+                    out.surface_uv_coords.push(c.surface_uv_coords[h])
+                    h += 1u64
+                }
+            } else {
+                let h = 0u64
+                while h < c.curve_count() {
+                    out.surface_uv_coords.push([0.0f32, 0.0f32])
+                    h += 1u64
+                }
+            }
+        }
+        qi2 += 1u64
+    }
+    let asi = 0u64
+    while asi < attr_specs.len() {
+        let name = attr_specs[asi].0.clone()
+        let domain = attr_specs[asi].1
+        let kind = attr_specs[asi].2
+        let col = ba_core.blend_bridge.mesh_nodes.Data.zeros(kind, 0u64)
+        let qi3 = 0u64
+        while qi3 < non_empty.len() {
+            let c = parts[non_empty[qi3]]
+            let n = match domain {
+                ba_core.blend_bridge.mesh_nodes.Domain.Point => c.point_count()
+                _ => c.curve_count()
+            }
+            let chunk = match c.attr(name) {
+                .Some(a) => {
+                    if a.domain == domain {
+                        a.data.convert(kind)
+                    } else {
+                        ba_core.blend_bridge.mesh_nodes.Data.zeros(kind, n)
+                    }
+                }
+                .None => ba_core.blend_bridge.mesh_nodes.Data.zeros(kind, n)
+            }
+            col.extend_from(chunk)
+            qi3 += 1u64
+        }
+        out.attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+            name: name.clone()
+            domain: domain
+            data: col
+            storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+        })
+        asi += 1u64
+    }
+    return out
+}
+
+/// Lower to a 6-sided uncapped tube `BlendMesh` matching `ba_blend::strands::render_proxy`
+/// so GN-generated curves/hair render directly in Baku's pipeline.
+pub fn CurvesGeo.to_render_proxy_mesh(s: CurvesGeo) -> ba_blend.Mesh {
+    let sides = 6u64
+    let evals = s.evaluate_all()
+    let positions = Vec.new<[f32; 3]>()
+    let corner_verts = Vec.new<i32>()
+    let face_offsets = Vec.new<i32>()
+    face_offsets.push(0i32)
+    let ei = 0u64
+    while ei < evals.len() {
+        let sp = evals[ei]
+        let n = sp.positions.len()
+        if n < 2u64 {
+            ei += 1u64
+            continue
+        }
+        let base = positions.len().to_i32()
+        let i = 0u64
+        while i < n {
+            let p = sp.positions[i]
+            let t = sp.tangents[i]
+            let nrm = sp.normals[i]
+            let bin = t.cross(nrm).normalize_or_zero()
+            let rad = std.f32.max(sp.radii[i], 0.0f32)
+            let si = 0u64
+            while si < sides {
+                let ang = (si.to_f32() / sides.to_f32()) * ba_core.TAU_F32
+                let sc = std.f32.sin_cos(ang)
+                let sa = sc.0
+                let ca = sc.1
+                let v = p.add(nrm.scale(ca).add(bin.scale(sa)).scale(rad))
+                positions.push(gnc_arr(v))
+                si += 1u64
+            }
+            i += 1u64
+        }
+        let segs = if sp.cyclic { n } else { n - 1u64 }
+        let ii = 0u64
+        while ii < segs {
+            let r0 = base + (ii * sides).to_i32()
+            let r1 = base + (((ii + 1u64) % n) * sides).to_i32()
+            let si = 0u64
+            while si < sides {
+                let sn = (si + 1u64) % sides
+                corner_verts.push(r0 + si.to_i32())
+                corner_verts.push(r1 + si.to_i32())
+                corner_verts.push(r1 + sn.to_i32())
+                corner_verts.push(r0 + sn.to_i32())
+                face_offsets.push(corner_verts.len().to_i32())
+                si += 1u64
+            }
+            ii += 1u64
+        }
+        ei += 1u64
+    }
+    let edge_pair = ba_core.blend_bridge.gn_volume.build_edges_from_faces(
+        corner_verts.view_of(),
+        face_offsets.view_of()
+    )
+    let edges = edge_pair.0
+    let corner_edges = edge_pair.1
+    let faces = if face_offsets.len() > 0u64 { face_offsets.len() - 1u64 } else { 0u64 }
+    let empty = ba_blend.Mesh.empty()
+    return ba_blend.Mesh {
+        positions: positions
+        edges: edges
+        corner_verts: corner_verts
+        corner_edges: corner_edges
+        face_offsets: face_offsets
+        material_indices: Vec.filled<i32>(faces, 0i32)
+        sharp_face: Vec.filled<bool>(faces, false)
+        ..empty
+    }
+}
+
+priv fn gnc_read_f32(e: ba_blend.Endian, b: [u8], i: u64) -> f32 {
+    let o = i * 4u64
+    let bits = ba_blend.Endian.u32(e, [b[o], b[o + 1u64], b[o + 2u64], b[o + 3u64]])
+    return std.f32.from_bits(bits)
+}
+
+/// Read a Blender 5.0+ `Curves` (`CV`) datablock into `CurvesGeo`.
+pub fn CurvesGeo.from_blend_curves(file: ba_blend.Blend, cv_old: u64) -> Option<CurvesGeo> {
+    let .Some(cv) = file.get(cv_old) else { return .None }
+    if !cv.ty_eq("Curves") {
+        return .None
+    }
+    let .Some(geom) = cv.field("geometry") else { return .None }
+    let point_raw = geom.int("point_num")
+    let curve_raw = geom.int("curve_num")
+    if point_raw < 0i64 || curve_raw < 0i64 {
+        return .None
+    }
+    let point_num = point_raw.to_u64()
+    let curve_num = curve_raw.to_u64()
+    if point_num == 0u64 || curve_num == 0u64 {
+        return .Some(CurvesGeo.default())
+    }
+    let endian = file.header.endian
+    let .Some(off_bytes) = geom.data_bytes("curve_offsets") else { return .None }
+    let need = match ba_core.checked_mul_u64(curve_num, 4u64) {
+        .Some(v) => match ba_core.checked_add_u64(v, 4u64) {
+            .Some(x) => x
+            .None => return .None
+        }
+        .None => return .None
+    }
+    if off_bytes.len() < need {
+        return .None
+    }
+    let curve_offsets = Vec.with_capacity<u64>(curve_num + 1u64)
+    let i = 0u64
+    while i <= curve_num {
+        let o = i * 4u64
+        let raw = ba_blend.Endian.u32(endian, [off_bytes[o], off_bytes[o + 1u64], off_bytes[o + 2u64], off_bytes[o + 3u64]]).to_i32()
+        if raw < 0i32 {
+            return .None
+        }
+        curve_offsets.push(raw.to_u64())
+        i += 1u64
+    }
+    let positions = Vec.filled<[f32; 3]>(point_num, [0.0f32, 0.0f32, 0.0f32])
+    let radii = Vec.filled<f32>(point_num, 0.01f32)
+    let tilts = Vec.filled<f32>(point_num, 0.0f32)
+    let curve_types = Vec.filled<CurveType>(curve_num, CurveType.CatmullRom)
+    let cyclic = Vec.filled<bool>(curve_num, false)
+    let resolution = Vec.filled<i32>(curve_num, 12i32)
+    let normal_modes = Vec.filled<NormalMode>(curve_num, NormalMode.MinimumTwist)
+    let handle_left = Vec.new<[f32; 3]>()
+    let handle_right = Vec.new<[f32; 3]>()
+    let custom_normals = Vec.new<[f32; 3]>()
+    let surface_uv_coords = Vec.new<[f32; 2]>()
+
+    if geom.field("attribute_storage") is .Some(storage) {
+        let count_raw = storage.int("dna_attributes_num")
+        let count = if count_raw > 0i64 { count_raw.to_u64() } else { 0u64 }
+        let dna = storage.array("dna_attributes")
+        let limit = if count < dna.len() { count } else { dna.len() }
+        let ai = 0u64
+        while ai < limit {
+            let attr = dna[ai]
+            let name = attr.string("name")
+            let st = attr.int("storage_type")
+            if st == 0i64 {
+                let .Some(arr) = attr.follow("data") else {
+                    ai += 1u64
+                    continue
+                }
+                let .Some(bytes) = arr.data_bytes("data") else {
+                    ai += 1u64
+                    continue
+                }
+                match name {
+                    "position" => {
+                        if bytes.len() >= point_num * 12u64 {
+                            let pidx = 0u64
+                            while pidx < point_num {
+                                positions[pidx] = [
+                                    gnc_read_f32(endian, bytes, pidx * 3u64),
+                                    gnc_read_f32(endian, bytes, pidx * 3u64 + 1u64),
+                                    gnc_read_f32(endian, bytes, pidx * 3u64 + 2u64)
+                                ]
+                                pidx += 1u64
+                            }
+                        }
+                    }
+                    "radius" => {
+                        if bytes.len() >= point_num * 4u64 {
+                            let pidx = 0u64
+                            while pidx < point_num {
+                                radii[pidx] = gnc_read_f32(endian, bytes, pidx)
+                                pidx += 1u64
+                            }
+                        }
+                    }
+                    "tilt" => {
+                        if bytes.len() >= point_num * 4u64 {
+                            let pidx = 0u64
+                            while pidx < point_num {
+                                tilts[pidx] = gnc_read_f32(endian, bytes, pidx)
+                                pidx += 1u64
+                            }
+                        }
+                    }
+                    "handle_left" => {
+                        if bytes.len() >= point_num * 12u64 {
+                            let pidx = 0u64
+                            while pidx < point_num {
+                                handle_left.push([
+                                    gnc_read_f32(endian, bytes, pidx * 3u64),
+                                    gnc_read_f32(endian, bytes, pidx * 3u64 + 1u64),
+                                    gnc_read_f32(endian, bytes, pidx * 3u64 + 2u64)
+                                ])
+                                pidx += 1u64
+                            }
+                        }
+                    }
+                    "handle_right" => {
+                        if bytes.len() >= point_num * 12u64 {
+                            let pidx = 0u64
+                            while pidx < point_num {
+                                handle_right.push([
+                                    gnc_read_f32(endian, bytes, pidx * 3u64),
+                                    gnc_read_f32(endian, bytes, pidx * 3u64 + 1u64),
+                                    gnc_read_f32(endian, bytes, pidx * 3u64 + 2u64)
+                                ])
+                                pidx += 1u64
+                            }
+                        }
+                    }
+                    "custom_normal" => {
+                        if bytes.len() >= point_num * 12u64 {
+                            let pidx = 0u64
+                            while pidx < point_num {
+                                custom_normals.push([
+                                    gnc_read_f32(endian, bytes, pidx * 3u64),
+                                    gnc_read_f32(endian, bytes, pidx * 3u64 + 1u64),
+                                    gnc_read_f32(endian, bytes, pidx * 3u64 + 2u64)
+                                ])
+                                pidx += 1u64
+                            }
+                        }
+                    }
+                    "curve_type" => {
+                        if bytes.len() >= curve_num {
+                            let cidx = 0u64
+                            while cidx < curve_num {
+                                curve_types[cidx] = CurveType.from_i64(bytes[cidx].to_i64())
+                                cidx += 1u64
+                            }
+                        }
+                    }
+                    "cyclic" => {
+                        if bytes.len() >= curve_num {
+                            let cidx = 0u64
+                            while cidx < curve_num {
+                                cyclic[cidx] = bytes[cidx] != 0u8
+                                cidx += 1u64
+                            }
+                        }
+                    }
+                    "resolution" => {
+                        if bytes.len() >= curve_num * 4u64 {
+                            let cidx = 0u64
+                            while cidx < curve_num {
+                                let o = cidx * 4u64
+                                let v = ba_blend.Endian.u32(endian, [bytes[o], bytes[o + 1u64], bytes[o + 2u64], bytes[o + 3u64]]).to_i32()
+                                resolution[cidx] = gnc_imax(v, 1i32)
+                                cidx += 1u64
+                            }
+                        }
+                    }
+                    "normal_mode" => {
+                        if bytes.len() >= curve_num {
+                            let cidx = 0u64
+                            while cidx < curve_num {
+                                normal_modes[cidx] = NormalMode.from_i32(bytes[cidx].to_i32())
+                                cidx += 1u64
+                            }
+                        }
+                    }
+                    "surface_uv_coordinate" => {
+                        if bytes.len() >= curve_num * 8u64 {
+                            let cidx = 0u64
+                            while cidx < curve_num {
+                                surface_uv_coords.push([
+                                    gnc_read_f32(endian, bytes, cidx * 2u64),
+                                    gnc_read_f32(endian, bytes, cidx * 2u64 + 1u64)
+                                ])
+                                cidx += 1u64
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ai += 1u64
+        }
+    }
+    let surface_object = cv.ptr("surface")
+    let surface_uv_map = cv.string("surface_uv_map").clone()
+    let out = CurvesGeo {
+        positions: positions
+        curve_offsets: curve_offsets
+        curve_types: curve_types
+        cyclic: cyclic
+        resolution: resolution
+        radii: radii
+        tilts: tilts
+        handle_left: handle_left
+        handle_right: handle_right
+        normal_modes: normal_modes
+        custom_normals: custom_normals
+        surface_uv_coords: surface_uv_coords
+        surface_object: surface_object
+        surface_uv_map: surface_uv_map
+        attrs: Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+    }
+    match out.check() {
+        .Ok(_) => return .Some(out)
+        .Err(_) => return .None
+    }
+}
+
+priv fn gnc_eval_bspline_point(
+    curves: CurvesGeo,
+    base: u64,
+    n: u64,
+    deg: u64,
+    knots: [f32],
+    u: f32,
+    cyclic: bool
+) -> (math.Vec3, f32, f32, math.Vec3, u64) {
+    let count = if cyclic { n + deg } else { n }
+    // Cox-de Boor basis
+    let b = Vec.filled<f32>(count, 0.0f32)
+    let last_u = knots[count]
+    if !cyclic && u >= last_u {
+        b[count - 1u64] = 1.0f32
+    } else {
+        let i = 0u64
+        while i < count {
+            if u >= knots[i] && u < knots[i + 1u64] {
+                b[i] = 1.0f32
+            }
+            i += 1u64
+        }
+        let d = 1u64
+        while d <= deg {
+            let next = Vec.filled<f32>(count, 0.0f32)
+            let ii = 0u64
+            while ii < count {
+                let d1 = knots[ii + d] - knots[ii]
+                let d2 = knots[ii + d + 1u64] - knots[ii + 1u64]
+                let t1 = if d1 > 1.0e-12f32 {
+                    (u - knots[ii]) / d1 * b[ii]
+                } else {
+                    0.0f32
+                }
+                let t2 = if d2 > 1.0e-12f32 && ii + 1u64 < count {
+                    (knots[ii + d + 1u64] - u) / d2 * b[ii + 1u64]
+                } else {
+                    0.0f32
+                }
+                next[ii] = t1 + t2
+                ii += 1u64
+            }
+            b = next
+            d += 1u64
+        }
+    }
+    let pos = math.Vec3.ZERO
+    let rad = 0.0f32
+    let tlt = 0.0f32
+    let cn = math.Vec3.ZERO
+    let best_w = -1.0f32
+    let best_i = 0u64
+    let has_cn = curves.custom_normals.len() == curves.positions.len()
+    let bi = 0u64
+    while bi < b.len() {
+        let w = b[bi]
+        if w <= 0.0f32 {
+            bi += 1u64
+            continue
+        }
+        let ci = bi % n
+        let idx = base + ci
+        pos = pos.add(gnc_v3(curves.positions[idx]).scale(w))
+        rad += curves.radii[idx] * w
+        tlt += curves.tilts[idx] * w
+        cn = cn.add(gnc_custom_normal(curves, has_cn, idx).scale(w))
+        if w > best_w {
+            best_w = w
+            best_i = ci
+        }
+        bi += 1u64
+    }
+    return (pos, rad, tlt, cn, best_i)
+}
+
+priv fn gnc_compute_lengths(pts: [math.Vec3], cyclic: bool) -> (Vec<f32>, f32) {
+    let n = pts.len()
+    if n == 0u64 {
+        return (Vec.new<f32>(), 0.0f32)
+    }
+    let extra = if cyclic { 1u64 } else { 0u64 }
+    let lengths = Vec.with_capacity<f32>(n + extra)
+    lengths.push(0.0f32)
+    let acc = 0.0f32
+    let i = 1u64
+    while i < n {
+        acc += pts[i].sub(pts[i - 1u64]).length()
+        lengths.push(acc)
+        i += 1u64
+    }
+    if cyclic && n >= 2u64 {
+        acc += pts[0u64].sub(pts[n - 1u64]).length()
+        lengths.push(acc)
+    }
+    return (lengths, acc)
+}
+
+priv fn gnc_compute_tangents(pts: [math.Vec3], cyclic: bool) -> Vec<math.Vec3> {
+    let n = pts.len()
+    if n == 0u64 {
+        return Vec.new<math.Vec3>()
+    }
+    if n == 1u64 {
+        let one = Vec.with_capacity<math.Vec3>(1u64)
+        one.push(math.Vec3.Z)
+        return one
+    }
+    let out = Vec.with_capacity<math.Vec3>(n)
+    let i = 0u64
+    while i < n {
+        let t = if i == 0u64 && !cyclic {
+            pts[1u64].sub(pts[0u64]).normalize_or_zero()
+        } else if i + 1u64 == n && !cyclic {
+            pts[n - 1u64].sub(pts[n - 2u64]).normalize_or_zero()
+        } else {
+            let prev = pts[(i + n - 1u64) % n]
+            let next = pts[(i + 1u64) % n]
+            let d0 = pts[i].sub(prev).normalize_or_zero()
+            let d1 = next.sub(pts[i]).normalize_or_zero()
+            let sum = d0.add(d1)
+            if sum.length_sq() > 1.0e-12f32 {
+                sum.normalize_or_zero()
+            } else {
+                d1
+            }
+        }
+        if t.length_sq() > 1.0e-12f32 {
+            out.push(t)
+        } else {
+            out.push(math.Vec3.Z)
+        }
+        i += 1u64
+    }
+    return out
+}
+
+priv fn gnc_initial_normal(t: math.Vec3) -> math.Vec3 {
+    let q = math.Quat.from_rotation_arc(math.Vec3.Z, gnc_norm_or(t, math.Vec3.Z))
+    let n = math.Quat.mul_vec3(q, math.Vec3.X)
+    if n.length_sq() > 1.0e-12f32 {
+        return n.normalize_or_zero()
+    }
+    return math.Vec3.X
+}
+
+/// Blender's `vec_to_quat` / `calculate_normals_minimum_twist`, `z_up`, and `free`.
+priv fn gnc_compute_normals(
+    tangents: [math.Vec3],
+    tilts: [f32],
+    custom_normals: [math.Vec3],
+    mode: NormalMode,
+    cyclic: bool
+) -> Vec<math.Vec3> {
+    let n = tangents.len()
+    if n == 0u64 {
+        return Vec.new<math.Vec3>()
+    }
+    let normals = Vec.with_capacity<math.Vec3>(n)
+    match mode {
+        .ZUp => {
+            let i = 0u64
+            while i < n {
+                let t = tangents[i]
+                // Blender's Z-up: normalize(cross(Z, t)) projected to XY
+                let nrm0 = math.Vec3.new(-t.y, t.x, 0.0f32)
+                let nrm = if nrm0.length_sq() < 1.0e-12f32 {
+                    math.Vec3.X
+                } else {
+                    nrm0.normalize_or_zero()
+                }
+                normals.push(nrm)
+                i += 1u64
+            }
+        }
+        .Free => {
+            let i = 0u64
+            while i < n {
+                let t = tangents[i]
+                let cn = if i < custom_normals.len() { custom_normals[i] } else { math.Vec3.Z }
+                let proj = cn.sub(t.scale(cn.dot(t)))
+                let nrm = if proj.length_sq() > 1.0e-12f32 {
+                    proj.normalize_or_zero()
+                } else {
+                    gnc_initial_normal(t)
+                }
+                normals.push(nrm)
+                i += 1u64
+            }
+        }
+        .MinimumTwist => {
+            let cur = gnc_initial_normal(tangents[0u64])
+            normals.push(cur)
+            let i = 1u64
+            while i < n {
+                let q = math.Quat.from_rotation_arc(tangents[i - 1u64], tangents[i])
+                cur = math.Quat.mul_vec3(q, cur).normalize_or_zero()
+                if cur.length_sq() < 1.0e-12f32 {
+                    cur = gnc_initial_normal(tangents[i])
+                }
+                normals.push(cur)
+                i += 1u64
+            }
+            if cyclic && n >= 3u64 {
+                // Distribute closing twist evenly around the loop (Blender `calculate_normals_minimum_twist`).
+                let q_close = math.Quat.from_rotation_arc(tangents[n - 1u64], tangents[0u64])
+                let last_on_first = math.Quat.mul_vec3(q_close, normals[n - 1u64]).normalize_or_zero()
+                let first = normals[0u64]
+                let cos_a = std.f32.clamp(first.dot(last_on_first), -1.0f32, 1.0f32)
+                let sin_a = last_on_first.cross(first).dot(tangents[0u64])
+                let angle = std.f32.atan2(sin_a, cos_a)
+                if std.f32.abs(angle) > 1.0e-6f32 {
+                    let j = 1u64
+                    while j < n {
+                        let frac = j.to_f32() / n.to_f32()
+                        normals[j] = math.Quat.mul_vec3(math.Quat.from_axis_angle(tangents[j], angle * frac), normals[j])
+                        j += 1u64
+                    }
+                }
+            }
+        }
+    }
+    let i = 0u64
+    while i < n {
+        let tilt = if i < tilts.len() { tilts[i] } else { 0.0f32 }
+        if tilt != 0.0f32 {
+            normals[i] = math.Quat.mul_vec3(math.Quat.from_axis_angle(tangents[i], tilt), normals[i]).normalize_or_zero()
+        }
+        i += 1u64
+    }
+    return normals
+}
+
+priv fn gnc_single_poly(move positions: Vec<[f32; 3]>, cyclic: bool) -> CurvesGeo {
+    let n = positions.len()
+    if n == 0u64 {
+        return CurvesGeo {}
+    }
+    return CurvesGeo {
+        positions: positions
+        curve_offsets: [0u64, n].to_vec()
+        curve_types: [CurveType.Poly].to_vec()
+        cyclic: [cyclic].to_vec()
+        resolution: [12i32].to_vec()
+        radii: Vec.filled<f32>(n, 1.0f32)
+        tilts: Vec.filled<f32>(n, 0.0f32)
+        normal_modes: [NormalMode.MinimumTwist].to_vec()
+    }
+}
+
+/// `GeometryNodeCurvePrimitiveLine`. `mode`: 0 = POINTS, 1 = DIRECTION.
+pub fn curve_line(
+    mode: i64,
+    start: [f32; 3],
+    end: [f32; 3],
+    direction: [f32; 3],
+    length: f32
+) -> CurvesGeo {
+    let p1 = if mode == 1i64 {
+        let d = gnc_v3(direction).normalize_or_zero()
+        gnc_arr(gnc_v3(start).add(d.scale(length)))
+    } else {
+        end
+    }
+    let pts = Vec.with_capacity<[f32; 3]>(2u64)
+    pts.push(start)
+    pts.push(p1)
+    return gnc_single_poly(move pts, false)
+}
+
+/// `GeometryNodeCurvePrimitiveCircle`. `mode`: 0 = POINTS, 1 = RADIUS.
+pub fn curve_circle(
+    mode: i64,
+    resolution: i32,
+    radius: f32,
+    p1: [f32; 3],
+    p2: [f32; 3],
+    p3: [f32; 3]
+) -> (CurvesGeo, [f32; 3]) {
+    let res = gnc_imax(resolution, 3i32).to_u64()
+    if mode == 0i64 {
+        let a = gnc_v3(p1)
+        let b = gnc_v3(p2)
+        let c = gnc_v3(p3)
+        let ab = b.sub(a)
+        let ac = c.sub(a)
+        let n = ab.cross(ac)
+        let n2 = n.length_sq()
+        if n2 < 1.0e-12f32 {
+            return (CurvesGeo {}, [0.0f32, 0.0f32, 0.0f32])
+        }
+        let center = a.add(
+            n.cross(ab).scale(ac.length_sq())
+                .add(ac.cross(n).scale(ab.length_sq()))
+                .scale(1.0f32 / (2.0f32 * n2))
+        )
+        let r_vec = a.sub(center)
+        let rad = r_vec.length()
+        let u = gnc_norm_or(r_vec, math.Vec3.X)
+        let v = gnc_norm_or(n.normalize_or_zero().cross(u), math.Vec3.Y)
+        let pts = Vec.with_capacity<[f32; 3]>(res)
+        let i = 0u64
+        while i < res {
+            let ang = (i.to_f32() / res.to_f32()) * ba_core.TAU_F32
+            let sc = std.f32.sin_cos(ang)
+            let sa = sc.0
+            let ca = sc.1
+            pts.push(gnc_arr(center.add(u.scale(ca).add(v.scale(sa)).scale(rad))))
+            i += 1u64
+        }
+        return (gnc_single_poly(move pts, true), gnc_arr(center))
+    } else {
+        let pts = Vec.with_capacity<[f32; 3]>(res)
+        let i = 0u64
+        while i < res {
+            let ang = (i.to_f32() / res.to_f32()) * ba_core.TAU_F32
+            let sc = std.f32.sin_cos(ang)
+            let sa = sc.0
+            let ca = sc.1
+            pts.push([ca * radius, sa * radius, 0.0f32])
+            i += 1u64
+        }
+        return (gnc_single_poly(move pts, true), [0.0f32, 0.0f32, 0.0f32])
+    }
+}
+
+/// `GeometryNodeCurvePrimitiveBezierSegment`. `mode`: 0 = POSITION, 1 = OFFSET.
+pub fn curve_bezier_segment(
+    mode: i64,
+    resolution: i32,
+    start: [f32; 3],
+    start_handle: [f32; 3],
+    end_handle: [f32; 3],
+    end: [f32; 3]
+) -> CurvesGeo {
+    let s = gnc_v3(start)
+    let e = gnc_v3(end)
+    let sh = if mode == 1i64 {
+        gnc_arr(s.add(gnc_v3(start_handle)))
+    } else {
+        start_handle
+    }
+    let eh = if mode == 1i64 {
+        gnc_arr(e.add(gnc_v3(end_handle)))
+    } else {
+        end_handle
+    }
+    let s_left = gnc_arr(s.scale(2.0f32).sub(gnc_v3(sh)))
+    let e_right = gnc_arr(e.scale(2.0f32).sub(gnc_v3(eh)))
+    return CurvesGeo {
+        positions: [start, end].to_vec()
+        curve_offsets: [0u64, 2u64].to_vec()
+        curve_types: [CurveType.Bezier].to_vec()
+        cyclic: [false].to_vec()
+        resolution: [gnc_imax(resolution, 1i32)].to_vec()
+        radii: [1.0f32, 1.0f32].to_vec()
+        tilts: [0.0f32, 0.0f32].to_vec()
+        handle_left: [s_left, eh].to_vec()
+        handle_right: [sh, e_right].to_vec()
+        normal_modes: [NormalMode.MinimumTwist].to_vec()
+    }
+}
+
+/// `GeometryNodeCurveQuadraticBezier`.
+pub fn curve_quadratic_bezier(
+    resolution: i32,
+    start: [f32; 3],
+    middle: [f32; 3],
+    end: [f32; 3]
+) -> CurvesGeo {
+    let res = gnc_imax(resolution, 3i32).to_u64()
+    let p0 = gnc_v3(start)
+    let p1 = gnc_v3(middle)
+    let p2 = gnc_v3(end)
+    let pts = Vec.with_capacity<[f32; 3]>(res + 1u64)
+    let i = 0u64
+    while i <= res {
+        let t = i.to_f32() / res.to_f32()
+        let mt = 1.0f32 - t
+        let pos = p0.scale(mt * mt).add(p1.scale(2.0f32 * mt * t)).add(p2.scale(t * t))
+        pts.push(gnc_arr(pos))
+        i += 1u64
+    }
+    return gnc_single_poly(move pts, false)
+}
+
+priv fn gnc_lerp_data_samples(src: ba_core.blend_bridge.mesh_nodes.Data, samples: [(u64, u64, f32)]) -> ba_core.blend_bridge.mesh_nodes.Data {
+    match src {
+        .Bool(v) => {
+            let out = Vec.with_capacity<bool>(samples.len())
+            let i = 0u64
+            while i < samples.len() {
+                let s = samples[i]
+                if s.2 < 0.5f32 {
+                    out.push(v[s.0])
+                } else {
+                    out.push(v[s.1])
+                }
+                i += 1u64
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Bool(out)
+        }
+        .Int(v) => {
+            let out = Vec.with_capacity<i32>(samples.len())
+            let i = 0u64
+            while i < samples.len() {
+                let s = samples[i]
+                let va = v[s.0].to_f32()
+                let vb = v[s.1].to_f32()
+                out.push((va + (vb - va) * s.2).round().to_i32())
+                i += 1u64
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Int(out)
+        }
+        .Float(v) => {
+            let out = Vec.with_capacity<f32>(samples.len())
+            let i = 0u64
+            while i < samples.len() {
+                let s = samples[i]
+                out.push(v[s.0] + (v[s.1] - v[s.0]) * s.2)
+                i += 1u64
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Float(out)
+        }
+        .Vector(v) => {
+            let out = Vec.with_capacity<[f32; 3]>(samples.len())
+            let i = 0u64
+            while i < samples.len() {
+                let s = samples[i]
+                let a = v[s.0]
+                let b = v[s.1]
+                out.push([
+                    a[0u64] + (b[0u64] - a[0u64]) * s.2,
+                    a[1u64] + (b[1u64] - a[1u64]) * s.2,
+                    a[2u64] + (b[2u64] - a[2u64]) * s.2
+                ])
+                i += 1u64
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Vector(out)
+        }
+        .Color(v) => {
+            let out = Vec.with_capacity<[f32; 4]>(samples.len())
+            let i = 0u64
+            while i < samples.len() {
+                let s = samples[i]
+                let a = v[s.0]
+                let b = v[s.1]
+                out.push([
+                    a[0u64] + (b[0u64] - a[0u64]) * s.2,
+                    a[1u64] + (b[1u64] - a[1u64]) * s.2,
+                    a[2u64] + (b[2u64] - a[2u64]) * s.2,
+                    a[3u64] + (b[3u64] - a[3u64]) * s.2
+                ])
+                i += 1u64
+            }
+            return ba_core.blend_bridge.mesh_nodes.Data.Color(out)
+        }
+    }
+}
+
+priv fn gnc_partition_point_lt(xs: [f32], s: f32) -> u64 {
+    let lo = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] < s {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+/// Sample an `EvalSpline` at arc length `s` in `[0, total_length]`.
+/// Returns `(pos, radius, tilt, tangent, normal, custom_normal, (src_a, src_b, t))`.
+pub fn sample_eval_at_length(
+    sp: EvalSpline,
+    s: f32
+) -> (math.Vec3, f32, f32, math.Vec3, math.Vec3, math.Vec3, (u64, u64, f32)) {
+    let n = sp.positions.len()
+    if n == 0u64 {
+        return (math.Vec3.ZERO, 0.0f32, 0.0f32, math.Vec3.Z, math.Vec3.X, math.Vec3.Z, (0u64, 0u64, 0.0f32))
+    }
+    if n == 1u64 || sp.total_length <= 1.0e-12f32 {
+        return (
+            sp.positions[0u64],
+            sp.radii[0u64],
+            sp.tilts[0u64],
+            sp.tangents[0u64],
+            sp.normals[0u64],
+            sp.custom_normals[0u64],
+            sp.src_map[0u64]
+        )
+    }
+    let ss = std.f32.clamp(s, 0.0f32, sp.total_length)
+    let seg_count = if sp.cyclic { n } else { n - 1u64 }
+    let pp = gnc_partition_point_lt(sp.lengths.view_of(), ss)
+    let idx0 = if pp > 0u64 { pp - 1u64 } else { 0u64 }
+    let idx = if idx0 > seg_count - 1u64 { seg_count - 1u64 } else { idx0 }
+    let l0 = sp.lengths[idx]
+    let l1 = sp.lengths[idx + 1u64]
+    let t = if l1 > l0 + 1.0e-12f32 {
+        std.f32.clamp((ss - l0) / (l1 - l0), 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let i0 = idx
+    let i1 = (idx + 1u64) % n
+    let pos = sp.positions[i0].lerp(sp.positions[i1], t)
+    let rad = sp.radii[i0] + (sp.radii[i1] - sp.radii[i0]) * t
+    let tlt = sp.tilts[i0] + (sp.tilts[i1] - sp.tilts[i0]) * t
+    let tan = gnc_norm_or(sp.tangents[i0].lerp(sp.tangents[i1], t), sp.tangents[i0])
+    let nrm = gnc_norm_or(sp.normals[i0].lerp(sp.normals[i1], t), sp.normals[i0])
+    let cn = sp.custom_normals[i0].lerp(sp.custom_normals[i1], t)
+    let sm = (sp.src_map[i0].0, sp.src_map[i1].0, t)
+    return (pos, rad, tlt, tan, nrm, cn, sm)
+}
+
+/// `GeometryNodeResampleCurve`. `mode`: 0 = COUNT, 1 = LENGTH, 2 = EVALUATED.
+pub fn resample_curve(
+    curves: CurvesGeo,
+    selection: [bool],
+    mode: i32,
+    counts: [i32],
+    lengths: [f32],
+    keep_last_segment: bool
+) -> CurvesGeo {
+    if curves.is_empty() {
+        return CurvesGeo {}
+    }
+    let evals = curves.evaluate_all()
+    let has_cn = curves.custom_normals.len() > 0u64
+    let out = CurvesGeo {
+        surface_object: curves.surface_object
+        surface_uv_map: curves.surface_uv_map.clone()
+        surface_uv_coords: curves.surface_uv_coords.clone()
+    }
+    out.curve_offsets.push(0u64)
+    let all_samples = Vec.new<(u64, u64, f32)>()
+    let c = 0u64
+    while c < evals.len() {
+        let sp = evals[c]
+        let sel = if c < selection.len() { selection[c] } else { true }
+        if !sel {
+            let r = curves.range(c)
+            let p = r.0
+            while p < r.1 {
+                out.positions.push(curves.positions[p])
+                out.radii.push(curves.radii[p])
+                out.tilts.push(curves.tilts[p])
+                if has_cn {
+                    out.custom_normals.push(curves.custom_normals[p])
+                }
+                all_samples.push((p, p, 0.0f32))
+                p += 1u64
+            }
+            out.curve_offsets.push(out.positions.len())
+            out.curve_types.push(curves.curve_types[c])
+            out.cyclic.push(curves.cyclic[c])
+            out.resolution.push(curves.resolution[c])
+            out.normal_modes.push(curves.normal_modes[c])
+            c += 1u64
+            continue
+        }
+        match mode {
+            // EVALUATED
+            2i32 => {
+                let i = 0u64
+                while i < sp.positions.len() {
+                    out.positions.push(gnc_arr(sp.positions[i]))
+                    out.radii.push(sp.radii[i])
+                    out.tilts.push(sp.tilts[i])
+                    if has_cn {
+                        out.custom_normals.push(gnc_arr(sp.custom_normals[i]))
+                    }
+                    all_samples.push(sp.src_map[i])
+                    i += 1u64
+                }
+            }
+            // COUNT (0) or LENGTH (1)
+            _ => {
+                let target_n = if mode == 0i32 {
+                    let cv = if c < counts.len() { counts[c] } else { 10i32 }
+                    gnc_imax(cv, 1i32).to_u64()
+                } else {
+                    let seg_len = std.f32.max(if c < lengths.len() { lengths[c] } else { 0.1f32 }, 1.0e-5f32)
+                    if sp.total_length <= 1.0e-8f32 {
+                        1u64
+                    } else if sp.cyclic {
+                        std.f32.max(std.f32.round(sp.total_length / seg_len), 3.0f32).to_u64()
+                    } else if keep_last_segment {
+                        std.f32.floor(sp.total_length / seg_len).to_u64() + 2u64
+                    } else {
+                        std.f32.max(std.f32.round(sp.total_length / seg_len), 1.0f32).to_u64() + 1u64
+                    }
+                }
+                if mode == 1i32 && !sp.cyclic && keep_last_segment && sp.total_length > 1.0e-8f32 {
+                    let seg_len = std.f32.max(if c < lengths.len() { lengths[c] } else { 0.1f32 }, 1.0e-5f32)
+                    let s = 0.0f32
+                    while s < sp.total_length - 1.0e-6f32 {
+                        let q = sample_eval_at_length(sp, s)
+                        out.positions.push(gnc_arr(q.0))
+                        out.radii.push(q.1)
+                        out.tilts.push(q.2)
+                        if has_cn {
+                            out.custom_normals.push(gnc_arr(q.5))
+                        }
+                        all_samples.push(q.6)
+                        s += seg_len
+                    }
+                    let q = sample_eval_at_length(sp, sp.total_length)
+                    out.positions.push(gnc_arr(q.0))
+                    out.radii.push(q.1)
+                    out.tilts.push(q.2)
+                    if has_cn {
+                        out.custom_normals.push(gnc_arr(q.5))
+                    }
+                    all_samples.push(q.6)
+                } else {
+                    let denom = if sp.cyclic {
+                        target_n.to_f32()
+                    } else {
+                        let d0 = if target_n > 0u64 { target_n - 1u64 } else { 0u64 }
+                        let d1 = if d0 > 1u64 { d0 } else { 1u64 }
+                        d1.to_f32()
+                    }
+                    let i = 0u64
+                    while i < target_n {
+                        let s = if target_n == 1u64 {
+                            0.0f32
+                        } else {
+                            sp.total_length * (i.to_f32() / denom)
+                        }
+                        let q = sample_eval_at_length(sp, s)
+                        out.positions.push(gnc_arr(q.0))
+                        out.radii.push(q.1)
+                        out.tilts.push(q.2)
+                        if has_cn {
+                            out.custom_normals.push(gnc_arr(q.5))
+                        }
+                        all_samples.push(q.6)
+                        i += 1u64
+                    }
+                }
+            }
+        }
+        out.curve_offsets.push(out.positions.len())
+        out.curve_types.push(CurveType.Poly)
+        out.cyclic.push(sp.cyclic)
+        out.resolution.push(curves.resolution[c])
+        out.normal_modes.push(curves.normal_modes[c])
+        c += 1u64
+    }
+    let ai = 0u64
+    while ai < curves.attrs.len() {
+        let a = curves.attrs[ai]
+        match a.domain {
+            ba_core.blend_bridge.mesh_nodes.Domain.Point => {
+                out.attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                    name: a.name.clone()
+                    domain: a.domain
+                    data: gnc_lerp_data_samples(a.data, all_samples.view_of())
+                    storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+                })
+            }
+            ba_core.blend_bridge.mesh_nodes.Domain.Curve => {
+                out.attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                    name: a.name.clone()
+                    domain: a.domain
+                    data: a.data.clone()
+                    storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+                })
+            }
+            _ => {}
+        }
+        ai += 1u64
+    }
+    return out
+}
+
+/// `GeometryNodeTrimCurve`. `mode`: 0 = FACTOR, 1 = LENGTH.
+pub fn trim_curve(
+    curves: CurvesGeo,
+    selection: [bool],
+    mode: i64,
+    starts: [f32],
+    ends: [f32]
+) -> CurvesGeo {
+    if curves.is_empty() {
+        return CurvesGeo {}
+    }
+    let evals = curves.evaluate_all()
+    let has_cn = curves.custom_normals.len() > 0u64
+    let out = CurvesGeo {
+        surface_object: curves.surface_object
+        surface_uv_map: curves.surface_uv_map.clone()
+        surface_uv_coords: curves.surface_uv_coords.clone()
+    }
+    out.curve_offsets.push(0u64)
+    let all_samples = Vec.new<(u64, u64, f32)>()
+    let c = 0u64
+    while c < evals.len() {
+        let sp = evals[c]
+        let sel = if c < selection.len() { selection[c] } else { true }
+        if !sel || sp.positions.len() == 0u64 {
+            let r = curves.range(c)
+            let p = r.0
+            while p < r.1 {
+                out.positions.push(curves.positions[p])
+                out.radii.push(curves.radii[p])
+                out.tilts.push(curves.tilts[p])
+                if has_cn {
+                    out.custom_normals.push(curves.custom_normals[p])
+                }
+                all_samples.push((p, p, 0.0f32))
+                p += 1u64
+            }
+            out.curve_offsets.push(out.positions.len())
+            out.curve_types.push(curves.curve_types[c])
+            out.cyclic.push(curves.cyclic[c])
+            out.resolution.push(curves.resolution[c])
+            out.normal_modes.push(curves.normal_modes[c])
+            c += 1u64
+            continue
+        }
+        let raw_s = if c < starts.len() { starts[c] } else { 0.0f32 }
+        let raw_e = if c < ends.len() { ends[c] } else { 1.0f32 }
+        let a = if mode == 0i64 {
+            std.f32.clamp(raw_s, 0.0f32, 1.0f32) * sp.total_length
+        } else {
+            std.f32.clamp(raw_s, 0.0f32, sp.total_length)
+        }
+        let b = if mode == 0i64 {
+            std.f32.clamp(raw_e, 0.0f32, 1.0f32) * sp.total_length
+        } else {
+            std.f32.clamp(raw_e, 0.0f32, sp.total_length)
+        }
+        let s0 = std.f32.min(a, b)
+        let s1 = b
+        if (s1 - s0) <= 1.0e-7f32 {
+            let q = sample_eval_at_length(sp, s0)
+            out.positions.push(gnc_arr(q.0))
+            out.radii.push(q.1)
+            out.tilts.push(q.2)
+            if has_cn {
+                out.custom_normals.push(gnc_arr(q.5))
+            }
+            all_samples.push(q.6)
+        } else {
+            let q0 = sample_eval_at_length(sp, s0)
+            out.positions.push(gnc_arr(q0.0))
+            out.radii.push(q0.1)
+            out.tilts.push(q0.2)
+            if has_cn {
+                out.custom_normals.push(gnc_arr(q0.5))
+            }
+            all_samples.push(q0.6)
+            let i = 1u64
+            while i < sp.positions.len() {
+                let l = sp.lengths[i]
+                if l > s0 + 1.0e-6f32 && l < s1 - 1.0e-6f32 {
+                    out.positions.push(gnc_arr(sp.positions[i]))
+                    out.radii.push(sp.radii[i])
+                    out.tilts.push(sp.tilts[i])
+                    if has_cn {
+                        out.custom_normals.push(gnc_arr(sp.custom_normals[i]))
+                    }
+                    all_samples.push(sp.src_map[i])
+                }
+                i += 1u64
+            }
+            let q1 = sample_eval_at_length(sp, s1)
+            out.positions.push(gnc_arr(q1.0))
+            out.radii.push(q1.1)
+            out.tilts.push(q1.2)
+            if has_cn {
+                out.custom_normals.push(gnc_arr(q1.5))
+            }
+            all_samples.push(q1.6)
+        }
+        out.curve_offsets.push(out.positions.len())
+        out.curve_types.push(CurveType.Poly)
+        out.cyclic.push(false)
+        out.resolution.push(curves.resolution[c])
+        out.normal_modes.push(curves.normal_modes[c])
+        c += 1u64
+    }
+    let ai = 0u64
+    while ai < curves.attrs.len() {
+        let a = curves.attrs[ai]
+        match a.domain {
+            ba_core.blend_bridge.mesh_nodes.Domain.Point => {
+                out.attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                    name: a.name.clone()
+                    domain: a.domain
+                    data: gnc_lerp_data_samples(a.data, all_samples.view_of())
+                    storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+                })
+            }
+            ba_core.blend_bridge.mesh_nodes.Domain.Curve => {
+                out.attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                    name: a.name.clone()
+                    domain: a.domain
+                    data: a.data.clone()
+                    storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+                })
+            }
+            _ => {}
+        }
+        ai += 1u64
+    }
+    return out
+}
+
+/// `GeometryNodeReverseCurve`.
+pub fn reverse_curve(mut curves: CurvesGeo, selection: [bool]) {
+    let has_h = curves.handle_left.len() == curves.positions.len()
+        && curves.handle_right.len() == curves.positions.len()
+    let has_cn = curves.custom_normals.len() == curves.positions.len()
+    let order = Vec.with_capacity<u64>(curves.positions.len())
+    let oi = 0u64
+    while oi < curves.positions.len() {
+        order.push(oi)
+        oi += 1u64
+    }
+    let c = 0u64
+    while c < curves.curve_count() {
+        let sel = if c < selection.len() { selection[c] } else { true }
+        if sel {
+            let r = curves.range(c)
+            let a = r.0
+            let b = r.1
+            while a < b {
+                let j = b - 1u64
+                if a >= j {
+                    break
+                }
+                std.Vec.swap(mut curves.positions, a, j)
+                std.Vec.swap(mut curves.radii, a, j)
+                std.Vec.swap(mut curves.tilts, a, j)
+                if has_cn {
+                    std.Vec.swap(mut curves.custom_normals, a, j)
+                }
+                if has_h {
+                    std.Vec.swap(mut curves.handle_left, a, j)
+                    std.Vec.swap(mut curves.handle_right, a, j)
+                }
+                std.Vec.swap(mut order, a, j)
+                a += 1u64
+                b = j
+            }
+            if has_h {
+                let i = r.0
+                while i < r.1 {
+                    let tmp = curves.handle_left[i]
+                    curves.handle_left[i] = curves.handle_right[i]
+                    curves.handle_right[i] = tmp
+                    i += 1u64
+                }
+            }
+        }
+        c += 1u64
+    }
+    let ai = 0u64
+    while ai < curves.attrs.len() {
+        if curves.attrs[ai].domain == ba_core.blend_bridge.mesh_nodes.Domain.Point {
+            let g = curves.attrs[ai].data.gather(order.view_of())
+            curves.attrs[ai].data = move g
+        }
+        ai += 1u64
+    }
+}
+
+/// `GeometryNodeSubdivideCurve`.
+pub fn subdivide_curve(curves: CurvesGeo, cuts: [i32]) -> CurvesGeo {
+    if curves.is_empty() {
+        return CurvesGeo {}
+    }
+    let has_cn = curves.custom_normals.len() > 0u64
+    let out = CurvesGeo {
+        surface_object: curves.surface_object
+        surface_uv_map: curves.surface_uv_map.clone()
+        surface_uv_coords: curves.surface_uv_coords.clone()
+    }
+    out.curve_offsets.push(0u64)
+    let samples = Vec.new<(u64, u64, f32)>()
+    let c = 0u64
+    while c < curves.curve_count() {
+        let r = curves.range(c)
+        let n = r.1 - r.0
+        let cyc = curves.cyclic[c] && n >= 2u64
+        if n < 2u64 {
+            let p = r.0
+            while p < r.1 {
+                out.positions.push(curves.positions[p])
+                out.radii.push(curves.radii[p])
+                out.tilts.push(curves.tilts[p])
+                if has_cn {
+                    out.custom_normals.push(curves.custom_normals[p])
+                }
+                samples.push((p, p, 0.0f32))
+                p += 1u64
+            }
+        } else {
+            let segs = if cyc { n } else { n - 1u64 }
+            let s = 0u64
+            while s < segs {
+                let ia = r.0 + s
+                let ib = r.0 + ((s + 1u64) % n)
+                let k = if ia < cuts.len() { cuts[ia] } else { 1i32 }
+                let steps = gnc_imax(k, 0i32).to_u64() + 1u64
+                let pa = gnc_v3(curves.positions[ia])
+                let pb = gnc_v3(curves.positions[ib])
+                let j = 0u64
+                while j < steps {
+                    let t = j.to_f32() / steps.to_f32()
+                    out.positions.push(gnc_arr(pa.lerp(pb, t)))
+                    out.radii.push(curves.radii[ia] + (curves.radii[ib] - curves.radii[ia]) * t)
+                    out.tilts.push(curves.tilts[ia] + (curves.tilts[ib] - curves.tilts[ia]) * t)
+                    if has_cn {
+                        let ca = gnc_v3(curves.custom_normals[ia])
+                        let cb = gnc_v3(curves.custom_normals[ib])
+                        out.custom_normals.push(gnc_arr(ca.lerp(cb, t)))
+                    }
+                    samples.push((ia, ib, t))
+                    j += 1u64
+                }
+                s += 1u64
+            }
+            if !cyc {
+                let last = r.1 - 1u64
+                out.positions.push(curves.positions[last])
+                out.radii.push(curves.radii[last])
+                out.tilts.push(curves.tilts[last])
+                if has_cn {
+                    out.custom_normals.push(curves.custom_normals[last])
+                }
+                samples.push((last, last, 0.0f32))
+            }
+        }
+        out.curve_offsets.push(out.positions.len())
+        out.curve_types.push(CurveType.Poly)
+        out.cyclic.push(curves.cyclic[c])
+        out.resolution.push(curves.resolution[c])
+        out.normal_modes.push(curves.normal_modes[c])
+        c += 1u64
+    }
+    let ai = 0u64
+    while ai < curves.attrs.len() {
+        let a = curves.attrs[ai]
+        match a.domain {
+            ba_core.blend_bridge.mesh_nodes.Domain.Point => {
+                out.attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                    name: a.name.clone()
+                    domain: a.domain
+                    data: gnc_lerp_data_samples(a.data, samples.view_of())
+                    storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+                })
+            }
+            ba_core.blend_bridge.mesh_nodes.Domain.Curve => {
+                out.attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                    name: a.name.clone()
+                    domain: a.domain
+                    data: a.data.clone()
+                    storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+                })
+            }
+            _ => {}
+        }
+        ai += 1u64
+    }
+    return out
+}
+
+/// `GeometryNodeCurveToMesh` (Blender 5.3).
+///
+/// Without a profile curve, converts evaluated splines into an edge-only mesh.
+/// With a profile curve, sweeps every profile spline along every main spline,
+/// scaling by `scales` (evaluated per main control point), optionally filling
+/// caps on open main splines with cyclic profile splines, and optionally
+/// applying miter scaling.
+pub fn curve_to_mesh(
+    main: CurvesGeo,
+    profile: Option<CurvesGeo>,
+    scales: [f32],
+    fill_caps: bool,
+    miter_scale: bool,
+    miter_limit: f32,
+    mut budget: u64
+) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    if main.is_empty() {
+        return .Ok(gnc_empty_geo())
+    }
+    let main_evals = main.evaluate_all()
+    let prof_opt: Option<CurvesGeo> = match profile {
+        .Some(p) => {
+            if !p.is_empty() {
+                Option.Some(p.clone())
+            } else {
+                Option.None
+            }
+        }
+        .None => Option.None
+    }
+    match prof_opt {
+        .None => {
+            // Edge-only mesh.
+            let positions = Vec.new<[f32; 3]>()
+            let edges = Vec.new<[i32; 2]>()
+            let src_samples = Vec.new<(u64, u64, f32)>()
+            let ei = 0u64
+            while ei < main_evals.len() {
+                let sp = main_evals[ei]
+                let n = sp.positions.len()
+                if n > 0u64 {
+                    let base = positions.len().to_i32()
+                    let i = 0u64
+                    while i < n {
+                        positions.push(gnc_arr(sp.positions[i]))
+                        src_samples.push(sp.src_map[i])
+                        i += 1u64
+                    }
+                    let segs = if sp.cyclic { n } else { n - 1u64 }
+                    let ii = 0u64
+                    while ii < segs {
+                        edges.push([base + ii.to_i32(), base + ((ii + 1u64) % n).to_i32()])
+                        ii += 1u64
+                    }
+                }
+                ei += 1u64
+            }
+            let work = if positions.len() > edges.len() { positions.len() } else { edges.len() }
+            ba_core.blend_bridge.eval.charge(mut budget, work)?
+            let attrs = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+            let ai = 0u64
+            while ai < main.attrs.len() {
+                let a = main.attrs[ai]
+                if a.domain == ba_core.blend_bridge.mesh_nodes.Domain.Point {
+                    attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                        name: a.name.clone()
+                        domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+                        data: gnc_lerp_data_samples(a.data, src_samples.view_of())
+                        storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+                    })
+                }
+                ai += 1u64
+            }
+            let geo = ba_core.blend_bridge.mesh_nodes.Geo {
+                positions: positions
+                edges: edges
+                attrs: attrs
+                complete: true
+                ..gnc_empty_geo()
+            }
+            geo.check()?
+            return .Ok(geo)
+        }
+        .Some(prof) => {
+            let prof_evals = prof.evaluate_all()
+            let positions = Vec.new<[f32; 3]>()
+            let corner_verts = Vec.new<i32>()
+            let face_offsets = Vec.new<i32>()
+            face_offsets.push(0i32)
+            let loose_edges = Vec.new<[i32; 2]>()
+            let main_samples = Vec.new<(u64, u64, f32)>()
+            let main_curve_of_vert = Vec.new<u64>()
+            let mc = 0u64
+            while mc < main_evals.len() {
+                let msp = main_evals[mc]
+                let mn = msp.positions.len()
+                if mn > 0u64 {
+                    let pi = 0u64
+                    while pi < prof_evals.len() {
+                        let psp = prof_evals[pi]
+                        let pn = psp.positions.len()
+                        if pn > 0u64 {
+                            ba_core.blend_bridge.eval.charge(mut budget, mn * pn)?
+                            let base = positions.len().to_i32()
+                            let i = 0u64
+                            while i < mn {
+                                let mp = msp.positions[i]
+                                let tan = msp.tangents[i]
+                                let nrm = msp.normals[i]
+                                let bin = tan.cross(nrm).normalize_or_zero()
+                                let sa = msp.src_map[i].0
+                                let sb = msp.src_map[i].1
+                                let st = msp.src_map[i].2
+                                let s0 = if sa < scales.len() { scales[sa] } else { 1.0f32 }
+                                let s1 = if sb < scales.len() { scales[sb] } else { 1.0f32 }
+                                let sc0 = s0 + (s1 - s0) * st
+                                let sc = if miter_scale && mn >= 3u64 && (msp.cyclic || (i > 0u64 && i + 1u64 < mn)) {
+                                    let prev = msp.positions[(i + mn - 1u64) % mn]
+                                    let next = msp.positions[(i + 1u64) % mn]
+                                    let d0 = mp.sub(prev).normalize_or_zero()
+                                    let d1 = next.sub(mp).normalize_or_zero()
+                                    let dot = std.f32.clamp(d0.dot(d1), -1.0f32, 1.0f32)
+                                    let cos_half = std.f32.sqrt((1.0f32 + dot) * 0.5f32)
+                                    let angle = std.f32.acos(dot)
+                                    if angle <= miter_limit && cos_half > 0.1f32 {
+                                        sc0 / cos_half
+                                    } else {
+                                        sc0
+                                    }
+                                } else {
+                                    sc0
+                                }
+                                let pj = 0u64
+                                while pj < psp.positions.len() {
+                                    let pp = psp.positions[pj].scale(sc)
+                                    // Blender's curve_to_mesh frame: x -> normal, y -> -binormal (or cross(tangent, normal)), z -> tangent
+                                    let wp = mp.add(nrm.scale(pp.x)).add(bin.scale(pp.y)).add(tan.scale(pp.z))
+                                    positions.push(gnc_arr(wp))
+                                    main_samples.push((sa, sb, st))
+                                    main_curve_of_vert.push(mc)
+                                    pj += 1u64
+                                }
+                                i += 1u64
+                            }
+                            if mn == 1u64 || pn == 1u64 {
+                                if pn == 1u64 && mn >= 2u64 {
+                                    let msegs = if msp.cyclic { mn } else { mn - 1u64 }
+                                    let ii = 0u64
+                                    while ii < msegs {
+                                        loose_edges.push([base + ii.to_i32(), base + ((ii + 1u64) % mn).to_i32()])
+                                        ii += 1u64
+                                    }
+                                } else if mn == 1u64 && pn >= 2u64 {
+                                    let psegs = if psp.cyclic { pn } else { pn - 1u64 }
+                                    let jj = 0u64
+                                    while jj < psegs {
+                                        loose_edges.push([base + jj.to_i32(), base + ((jj + 1u64) % pn).to_i32()])
+                                        jj += 1u64
+                                    }
+                                }
+                                pi += 1u64
+                                continue
+                            }
+                            let msegs = if msp.cyclic { mn } else { mn - 1u64 }
+                            let psegs = if psp.cyclic { pn } else { pn - 1u64 }
+                            let ii = 0u64
+                            while ii < msegs {
+                                let r0 = base + (ii * pn).to_i32()
+                                let r1 = base + (((ii + 1u64) % mn) * pn).to_i32()
+                                let jj = 0u64
+                                while jj < psegs {
+                                    let jn = (jj + 1u64) % pn
+                                    corner_verts.push(r0 + jj.to_i32())
+                                    corner_verts.push(r0 + jn.to_i32())
+                                    corner_verts.push(r1 + jn.to_i32())
+                                    corner_verts.push(r1 + jj.to_i32())
+                                    face_offsets.push(corner_verts.len().to_i32())
+                                    jj += 1u64
+                                }
+                                ii += 1u64
+                            }
+                            if fill_caps && !msp.cyclic && psp.cyclic && pn >= 3u64 {
+                                // Start cap (reversed winding to face -tangent)
+                                let jj = pn
+                                while jj > 0u64 {
+                                    jj -= 1u64
+                                    corner_verts.push(base + jj.to_i32())
+                                }
+                                face_offsets.push(corner_verts.len().to_i32())
+                                // End cap (forward winding to face +tangent)
+                                let last_r = base + ((mn - 1u64) * pn).to_i32()
+                                let jj2 = 0u64
+                                while jj2 < pn {
+                                    corner_verts.push(last_r + jj2.to_i32())
+                                    jj2 += 1u64
+                                }
+                                face_offsets.push(corner_verts.len().to_i32())
+                            }
+                        }
+                        pi += 1u64
+                    }
+                }
+                mc += 1u64
+            }
+            let edge_pair = if corner_verts.is_empty() {
+                (Vec.new<[i32; 2]>(), Vec.new<i32>())
+            } else {
+                ba_core.blend_bridge.gn_volume.build_edges_from_faces(
+                    corner_verts.view_of(),
+                    face_offsets.view_of()
+                )
+            }
+            let edges = edge_pair.0
+            let corner_edges = edge_pair.1
+            let le = 0u64
+            while le < loose_edges.len() {
+                edges.push(loose_edges[le])
+                le += 1u64
+            }
+            let attrs = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+            let ai = 0u64
+            while ai < main.attrs.len() {
+                let a = main.attrs[ai]
+                match a.domain {
+                    ba_core.blend_bridge.mesh_nodes.Domain.Point => {
+                        attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                            name: a.name.clone()
+                            domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+                            data: gnc_lerp_data_samples(a.data, main_samples.view_of())
+                            storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+                        })
+                    }
+                    ba_core.blend_bridge.mesh_nodes.Domain.Curve => {
+                        attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                            name: a.name.clone()
+                            domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+                            data: a.data.gather(main_curve_of_vert.view_of())
+                            storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+                        })
+                    }
+                    _ => {}
+                }
+                ai += 1u64
+            }
+            let has_corners = !corner_verts.is_empty()
+            let final_face_offsets = if has_corners { face_offsets } else { Vec.new<i32>() }
+            let geo = ba_core.blend_bridge.mesh_nodes.Geo {
+                positions: positions
+                edges: edges
+                corner_verts: corner_verts.clone()
+                corner_edges: corner_edges
+                face_offsets: final_face_offsets
+                attrs: attrs
+                complete: true
+                ..gnc_empty_geo()
+            }
+            geo.check()?
+            return .Ok(geo)
+        }
+    }
+}
+
+/// `GeometryNodeMeshToCurve`. `mode`: 0 = EDGES, 1 = FACES.
+pub fn mesh_to_curve(
+    geo: ba_core.blend_bridge.mesh_nodes.Geo,
+    mode: i32,
+    selection: [bool]
+) -> CurvesGeo {
+    if geo.positions.len() == 0u64 {
+        return CurvesGeo {}
+    }
+    let out = CurvesGeo {}
+    let src_verts = Vec.new<u64>()
+    out.curve_offsets.push(0u64)
+
+    if mode == 1i32 {
+        // FACES: each selected face becomes a cyclic poly spline.
+        let f = 0u64
+        while f < geo.face_count() {
+            let sel = if f < selection.len() { selection[f] } else { true }
+            if !sel {
+                f += 1u64
+                continue
+            }
+            let start = geo.face_offsets[f].to_u64()
+            let end = geo.face_offsets[f + 1u64].to_u64()
+            if end - start < 3u64 {
+                f += 1u64
+                continue
+            }
+            let c = start
+            while c < end {
+                let v = geo.corner_verts[c].to_u64()
+                out.positions.push(geo.positions[v])
+                src_verts.push(v)
+                c += 1u64
+            }
+            out.curve_offsets.push(out.positions.len())
+            out.curve_types.push(CurveType.Poly)
+            out.cyclic.push(true)
+            out.resolution.push(12i32)
+            out.normal_modes.push(NormalMode.MinimumTwist)
+            f += 1u64
+        }
+    } else {
+        // EDGES: chain selected edges into maximal open/cyclic polylines.
+        let nv = geo.positions.len()
+        let adj = Vec.with_capacity<Vec<(u64, u64)>>(nv)
+        let vi = 0u64
+        while vi < nv {
+            adj.push(Vec.new<(u64, u64)>())
+            vi += 1u64
+        }
+        let used = Vec.filled<bool>(geo.edges.len(), true)
+        let e = 0u64
+        while e < geo.edges.len() {
+            let sel = if e < selection.len() { selection[e] } else { true }
+            let edge = geo.edges[e]
+            let a = edge[0]
+            let b = edge[1]
+            if sel && a != b {
+                used[e] = false
+                adj[a.to_u64()].push((e, b.to_u64()))
+                adj[b.to_u64()].push((e, a.to_u64()))
+            }
+            e += 1u64
+        }
+        // First start from endpoints / junctions (degree != 2).
+        let v = 0u64
+        while v < nv {
+            if adj[v].len() != 2u64 {
+                let list = adj[v]
+                let li = 0u64
+                while li < list.len() {
+                    let ee = list[li].0
+                    let other = list[li].1
+                    if !used[ee] {
+                        let walked = gnc_walk(v, ee, other, mut used, adj)
+                        let chain = walked.0
+                        let cyc = walked.1
+                        let ci = 0u64
+                        while ci < chain.len() {
+                            let vi2 = chain[ci]
+                            out.positions.push(geo.positions[vi2])
+                            src_verts.push(vi2)
+                            ci += 1u64
+                        }
+                        out.curve_offsets.push(out.positions.len())
+                        out.curve_types.push(CurveType.Poly)
+                        out.cyclic.push(cyc)
+                        out.resolution.push(12i32)
+                        out.normal_modes.push(NormalMode.MinimumTwist)
+                    }
+                    li += 1u64
+                }
+            }
+            v += 1u64
+        }
+        // Remaining unused edges form closed loops (all degree 2).
+        let e2 = 0u64
+        while e2 < geo.edges.len() {
+            if !used[e2] {
+                let edge = geo.edges[e2]
+                let a = edge[0].to_u64()
+                let b = edge[1].to_u64()
+                let walked = gnc_walk(a, e2, b, mut used, adj)
+                let chain = walked.0
+                let cyc = walked.1
+                let ci = 0u64
+                while ci < chain.len() {
+                    let vi2 = chain[ci]
+                    out.positions.push(geo.positions[vi2])
+                    src_verts.push(vi2)
+                    ci += 1u64
+                }
+                out.curve_offsets.push(out.positions.len())
+                out.curve_types.push(CurveType.Poly)
+                out.cyclic.push(cyc)
+                out.resolution.push(12i32)
+                out.normal_modes.push(NormalMode.MinimumTwist)
+            }
+            e2 += 1u64
+        }
+    }
+
+    if out.positions.len() == 0u64 {
+        return CurvesGeo {}
+    }
+    let np = out.positions.len()
+    out.radii = Vec.filled<f32>(np, 1.0f32)
+    out.tilts = Vec.filled<f32>(np, 0.0f32)
+    let ai = 0u64
+    while ai < geo.attrs.len() {
+        let a = geo.attrs[ai]
+        if a.domain == ba_core.blend_bridge.mesh_nodes.Domain.Point
+            && !std.text.starts_with(a.name, ".ba_custom_normal")
+        {
+            out.attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+                name: a.name.clone()
+                domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+                data: a.data.gather(src_verts.view_of())
+                storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+            })
+        }
+        ai += 1u64
+    }
+    return out
+}
+
+priv fn gnc_walk(
+    start_v: u64,
+    first_e: u64,
+    next_v: u64,
+    mut used: Vec<bool>,
+    adj: Vec<Vec<(u64, u64)>>
+) -> (Vec<u64>, bool) {
+    used[first_e] = true
+    let chain = Vec.with_capacity<u64>(4u64)
+    chain.push(start_v)
+    chain.push(next_v)
+    let cur = next_v
+    while true {
+        if cur == start_v {
+            let _ = chain.pop() ?? 0u64
+            return (chain, true)
+        }
+        if adj[cur].len() != 2u64 {
+            return (chain, false)
+        }
+        let list = adj[cur]
+        let found = false
+        let ne = 0u64
+        let nv_idx = 0u64
+        let ci = 0u64
+        while ci < list.len() {
+            let e = list[ci].0
+            if !used[e] {
+                ne = e
+                nv_idx = list[ci].1
+                found = true
+                break
+            }
+            ci += 1u64
+        }
+        if !found {
+            return (chain, false)
+        }
+        used[ne] = true
+        chain.push(nv_idx)
+        cur = nv_idx
+    }
+    return (chain, false)
+}
+
+/// `GeometryNodeCurveToPoints`. `mode`: 0 = COUNT, 1 = LENGTH, 2 = EVALUATED.
+pub fn curve_to_points(
+    curves: CurvesGeo,
+    mode: i32,
+    counts: [i32],
+    lengths: [f32],
+    anon_prefix: str
+) -> ba_core.blend_bridge.mesh_nodes.Geo {
+    let sel = Vec.filled<bool>(curves.curve_count(), true)
+    let resampled = resample_curve(curves, sel.view_of(), mode, counts, lengths, true)
+    if resampled.is_empty() {
+        return gnc_empty_geo()
+    }
+    let tangents = resampled.point_tangents()
+    let normals = resampled.point_normals()
+    let attrs = Vec.new<ba_core.blend_bridge.mesh_nodes.Attr>()
+    let ai = 0u64
+    while ai < resampled.attrs.len() {
+        if resampled.attrs[ai].domain == ba_core.blend_bridge.mesh_nodes.Domain.Point {
+            attrs.push(resampled.attrs[ai].clone())
+        }
+        ai += 1u64
+    }
+    attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+        name: "radius"
+        domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+        data: ba_core.blend_bridge.mesh_nodes.Data.Float(resampled.radii.clone())
+        storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+    })
+    attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+        name: "${anon_prefix}Tangent"
+        domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+        data: ba_core.blend_bridge.mesh_nodes.Data.Vector(tangents)
+        storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+    })
+    attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+        name: "${anon_prefix}Normal"
+        domain: ba_core.blend_bridge.mesh_nodes.Domain.Point
+        data: ba_core.blend_bridge.mesh_nodes.Data.Vector(normals)
+        storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+    })
+    return ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: resampled.positions.clone()
+        cloud: true
+        attrs: attrs
+        complete: true
+        ..gnc_empty_geo()
+    }
+}
+
+/// `GeometryNodeFillCurve` (2D XY projection; `mode`: 0 = Triangles, 1 = N-gons).
+pub fn fill_curve(curves: CurvesGeo, mode: i32) -> Result<ba_core.blend_bridge.mesh_nodes.Geo, ba_core.Error> {
+    if curves.is_empty() {
+        return .Ok(gnc_empty_geo())
+    }
+    let evals = curves.evaluate_all()
+    let positions = Vec.new<[f32; 3]>()
+    let corner_verts = Vec.new<i32>()
+    let face_offsets = Vec.new<i32>()
+    face_offsets.push(0i32)
+    let tris = Vec.new<[u64; 3]>()
+    let ei = 0u64
+    while ei < evals.len() {
+        let sp = evals[ei]
+        let n = sp.positions.len()
+        if n < 3u64 {
+            ei += 1u64
+            continue
+        }
+        let base = positions.len().to_i32()
+        let pi = 0u64
+        while pi < n {
+            let p = sp.positions[pi]
+            positions.push([p.x, p.y, 0.0f32])
+            pi += 1u64
+        }
+        if mode == 1i32 {
+            let i = 0u64
+            while i < n {
+                corner_verts.push(base + i.to_i32())
+                i += 1u64
+            }
+            face_offsets.push(corner_verts.len().to_i32())
+        } else {
+            let tris_res: Result<(), ba_core.Error> = ba_core.triangulate.triangles(n, { i => {
+                let p = sp.positions[i]
+                [p.x, p.y, 0.0f32]
+            } }, mut tris)
+            tris_res?
+            let ti = 0u64
+            while ti < tris.len() {
+                let tri = tris[ti]
+                corner_verts.push(base + tri[0u64].to_i32())
+                corner_verts.push(base + tri[1u64].to_i32())
+                corner_verts.push(base + tri[2u64].to_i32())
+                face_offsets.push(corner_verts.len().to_i32())
+                ti += 1u64
+            }
+        }
+        ei += 1u64
+    }
+    if corner_verts.len() == 0u64 {
+        return .Ok(gnc_empty_geo())
+    }
+    let edge_pair = ba_core.blend_bridge.gn_volume.build_edges_from_faces(
+        corner_verts.view_of(),
+        face_offsets.view_of()
+    )
+    let edges = edge_pair.0
+    let corner_edges = edge_pair.1
+    let geo = ba_core.blend_bridge.mesh_nodes.Geo {
+        positions: positions
+        edges: edges
+        corner_verts: corner_verts
+        corner_edges: corner_edges
+        face_offsets: face_offsets
+        complete: true
+        ..gnc_empty_geo()
+    }
+    geo.check()?
+    return .Ok(geo)
+}
+
+/// `GeometryNodePointsToCurves`.
+pub fn points_to_curves(
+    positions: [[f32; 3]],
+    group_ids: [i32],
+    weights: [f32]
+) -> CurvesGeo {
+    if positions.len() == 0u64 {
+        return CurvesGeo {}
+    }
+    let gids = Vec.new<i32>()
+    let groups = Vec.new<Vec<u64>>()
+    let i = 0u64
+    while i < positions.len() {
+        let g = if i < group_ids.len() { group_ids[i] } else { 0i32 }
+        let found = false
+        let gi = 0u64
+        while gi < gids.len() {
+            if gids[gi] == g {
+                groups[gi].push(i)
+                found = true
+                break
+            }
+            gi += 1u64
+        }
+        if !found {
+            gids.push(g)
+            let ng = Vec.with_capacity<u64>(1u64)
+            ng.push(i)
+            groups.push(move ng)
+        }
+        i += 1u64
+    }
+    let order = Vec.with_capacity<u64>(gids.len())
+    let oi = 0u64
+    while oi < gids.len() {
+        order.push(oi)
+        oi += 1u64
+    }
+    order.sort_by { a, b => gids[a].cmp(gids[b]) }
+    let out = CurvesGeo {}
+    out.curve_offsets.push(0u64)
+    let ord = 0u64
+    while ord < order.len() {
+        let gidx = order[ord]
+        let idxs = groups[gidx].clone()
+        idxs.sort_by { a, b =>
+            let wa = if a < weights.len() { weights[a] } else { 0.0f32 }
+            let wb = if b < weights.len() { weights[b] } else { 0.0f32 }
+            ba_core.cmp_f32(wa, wb).then(a.cmp(b))
+        }
+        let ii = 0u64
+        while ii < idxs.len() {
+            let pidx = idxs[ii]
+            out.positions.push(positions[pidx])
+            ii += 1u64
+        }
+        out.curve_offsets.push(out.positions.len())
+        out.curve_types.push(CurveType.Poly)
+        out.cyclic.push(false)
+        out.resolution.push(12i32)
+        out.normal_modes.push(NormalMode.MinimumTwist)
+        ord += 1u64
+    }
+    let np = out.positions.len()
+    out.radii = Vec.filled<f32>(np, 0.01f32)
+    out.tilts = Vec.filled<f32>(np, 0.0f32)
+    return out
+}
+
+/// `GeometryNodeInterpolateCurves` (hair grooming).
+///
+/// Interpolates new curves rooted at `points` from the `max_neighbors` closest
+/// guide-curve roots sharing the same group ID, rotating guide offsets from
+/// `guide_up` to `point_up`.
+pub fn interpolate_curves(
+    guides: CurvesGeo,
+    guide_up: [[f32; 3]],
+    guide_groups: [i32],
+    points: [[f32; 3]],
+    point_up: [[f32; 3]],
+    point_groups: [i32],
+    max_neighbors: i32,
+    closest_index_name: str,
+    closest_weight_name: str
+) -> CurvesGeo {
+    let ng = guides.curve_count()
+    let np_out = points.len()
+    if ng == 0u64 || np_out == 0u64 || max_neighbors <= 0i32 {
+        return CurvesGeo {}
+    }
+    let k = if max_neighbors.to_u64() < ng { max_neighbors.to_u64() } else { ng }
+    let guide_evals = guides.evaluate_all()
+    let guide_roots = Vec.with_capacity<math.Vec3>(ng)
+    let c = 0u64
+    while c < ng {
+        let r = guides.range(c)
+        if r.1 <= r.0 {
+            guide_roots.push(math.Vec3.ZERO)
+        } else {
+            guide_roots.push(gnc_v3(guides.positions[r.0]))
+        }
+        c += 1u64
+    }
+    let by_group = Map.new<i32, Vec<u64>>()
+    let gi = 0u64
+    while gi < ng {
+        let g = if gi < guide_groups.len() { guide_groups[gi] } else { 0i32 }
+        std.Map.push_entry(mut by_group, g, gi)
+        gi += 1u64
+    }
+
+    let out = CurvesGeo {
+        surface_object: guides.surface_object
+        surface_uv_map: guides.surface_uv_map.clone()
+    }
+    out.curve_offsets.push(0u64)
+    let closest_idx = Vec.new<i32>()
+    let closest_wt = Vec.new<f32>()
+    let pi = 0u64
+    while pi < np_out {
+        match gnc_interp_strand(
+            guides,
+            guide_evals.view_of(),
+            guide_roots.view_of(),
+            by_group,
+            guide_up,
+            points,
+            point_up,
+            point_groups,
+            pi,
+            k
+        ) {
+            .Some(res) => {
+                let pts = res.0
+                let rads = res.1
+                let tlts = res.2
+                let ii = 0u64
+                while ii < pts.len() {
+                    out.positions.push(pts[ii])
+                    out.radii.push(rads[ii])
+                    out.tilts.push(tlts[ii])
+                    ii += 1u64
+                }
+                out.curve_offsets.push(out.positions.len())
+                out.curve_types.push(CurveType.CatmullRom)
+                out.cyclic.push(false)
+                out.resolution.push(12i32)
+                out.normal_modes.push(NormalMode.MinimumTwist)
+                closest_idx.push(res.3)
+                closest_wt.push(res.4)
+            }
+            .None => {}
+        }
+        pi += 1u64
+    }
+    if out.curve_count() == 0u64 {
+        return CurvesGeo {}
+    }
+    out.attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+        name: closest_index_name.clone()
+        domain: ba_core.blend_bridge.mesh_nodes.Domain.Curve
+        data: ba_core.blend_bridge.mesh_nodes.Data.Int(closest_idx)
+        storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+    })
+    out.attrs.push(ba_core.blend_bridge.mesh_nodes.Attr {
+        name: closest_weight_name.clone()
+        domain: ba_core.blend_bridge.mesh_nodes.Domain.Curve
+        data: ba_core.blend_bridge.mesh_nodes.Data.Float(closest_wt)
+        storage: ba_core.blend_bridge.mesh_nodes.Storage.Array
+    })
+    return out
+}
+
+priv fn gnc_interp_strand(
+    guides: CurvesGeo,
+    guide_evals: [EvalSpline],
+    guide_roots: [math.Vec3],
+    by_group: Map<i32, Vec<u64>>,
+    guide_up: [[f32; 3]],
+    points: [[f32; 3]],
+    point_up: [[f32; 3]],
+    point_groups: [i32],
+    pi: u64,
+    k: u64
+) -> Option<(Vec<[f32; 3]>, Vec<f32>, Vec<f32>, i32, f32)> {
+    let grp = if pi < point_groups.len() { point_groups[pi] } else { 0i32 }
+    let .Some(candidates) = by_group.get_view(grp) else { return .None }
+    if candidates.len() == 0u64 {
+        return .None
+    }
+    let root = gnc_v3(points[pi])
+    let pu = if pi < point_up.len() { gnc_v3(point_up[pi]) } else { math.Vec3.new(0.0f32, 0.0f32, 1.0f32) }
+    let p_up = gnc_norm_or(pu, math.Vec3.Z)
+    let dists = Vec.with_capacity<(f32, u64)>(candidates.len())
+    let ci = 0u64
+    while ci < candidates.len() {
+        let gc = candidates[ci]
+        let d2 = guide_roots[gc].sub(root).length_sq()
+        dists.push((d2, gc))
+        ci += 1u64
+    }
+    let take = if k < dists.len() { k } else { dists.len() }
+    dists.sort_by { a, b => ba_core.cmp_f32(a.0, b.0) }
+    if take < dists.len() {
+        dists.truncate(take)
+    }
+    let closest_gc = dists[0u64].1
+    let r = guides.range(closest_gc)
+    let rn = r.1 - r.0
+    let sample_count = if rn > 2u64 { rn } else { 2u64 }
+    let weights = Vec.with_capacity<(u64, f32)>(take)
+    if dists[0u64].0 <= 1.0e-12f32 {
+        weights.push((closest_gc, 1.0f32))
+    } else {
+        let wsum = 0.0f32
+        let di = 0u64
+        while di < dists.len() {
+            let d2 = dists[di].0
+            let w = 1.0f32 / std.f32.max(d2, 1.0e-12f32)
+            weights.push((dists[di].1, w))
+            wsum += w
+            di += 1u64
+        }
+        let inv = 1.0f32 / std.f32.max(wsum, 1.0e-12f32)
+        let wi = 0u64
+        while wi < weights.len() {
+            let gc = weights[wi].0
+            let w = weights[wi].1 * inv
+            weights[wi] = (gc, w)
+            wi += 1u64
+        }
+    }
+    let closest_w = weights[0u64].1
+    let rots = Vec.with_capacity<math.Quat>(weights.len())
+    let wi2 = 0u64
+    while wi2 < weights.len() {
+        let gc = weights[wi2].0
+        let gup_arr = if gc < guide_up.len() { guide_up[gc] } else { [0.0f32, 0.0f32, 1.0f32] }
+        let g_up = gnc_norm_or(gnc_v3(gup_arr), math.Vec3.Z)
+        rots.push(math.Quat.from_rotation_arc(g_up, p_up))
+        wi2 += 1u64
+    }
+    let pts = Vec.with_capacity<[f32; 3]>(sample_count)
+    let rads = Vec.with_capacity<f32>(sample_count)
+    let tlts = Vec.with_capacity<f32>(sample_count)
+    let s = 0u64
+    while s < sample_count {
+        let frac = s.to_f32() / (sample_count - 1u64).to_f32()
+        let offset = math.Vec3.ZERO
+        let rad = 0.0f32
+        let tlt = 0.0f32
+        let wi3 = 0u64
+        while wi3 < weights.len() {
+            let gc = weights[wi3].0
+            let w = weights[wi3].1
+            let sp = guide_evals[gc]
+            let q = sample_eval_at_length(sp, frac * sp.total_length)
+            offset = offset.add(math.Quat.mul_vec3(rots[wi3], q.0.sub(guide_roots[gc])).scale(w))
+            rad += q.1 * w
+            tlt += q.2 * w
+            wi3 += 1u64
+        }
+        pts.push(gnc_arr(root.add(offset)))
+        rads.push(rad)
+        tlts.push(tlt)
+        s += 1u64
+    }
+    return .Some((pts, rads, tlts, closest_gc.to_i32(), closest_w))
+}
+
+priv fn gnc_tri_frame(
+    pos: [[f32; 3]],
+    corner_verts: [i32],
+    cs: [u64; 3],
+    bary: [f32; 3]
+) -> (math.Vec3, math.Mat3) {
+    let p0 = gnc_v3(pos[corner_verts[cs[0u64]].to_u64()])
+    let p1 = gnc_v3(pos[corner_verts[cs[1u64]].to_u64()])
+    let p2 = gnc_v3(pos[corner_verts[cs[2u64]].to_u64()])
+    let origin = p0.scale(bary[0u64]).add(p1.scale(bary[1u64])).add(p2.scale(bary[2u64]))
+    let e1 = p1.sub(p0)
+    let e2 = p2.sub(p0)
+    let n = gnc_norm_or(e1.cross(e2), math.Vec3.Z)
+    let t = gnc_norm_or(e1, math.Vec3.X)
+    let b = gnc_norm_or(n.cross(t), math.Vec3.Y)
+    return (origin, math.Mat3.from_cols(t, b, n))
+}
+
+/// `GeometryNodeDeformCurvesOnSurface`: transports each curve from the rest
+/// surface triangle frame (looked up by `surface_uv_coordinate` in `uv_map`)
+/// to the deformed surface triangle frame.
+pub fn deform_curves_on_surface(
+    mut curves: CurvesGeo,
+    rest_positions: [[f32; 3]],
+    deformed_positions: [[f32; 3]],
+    corner_verts: [i32],
+    face_offsets: [i32],
+    corner_uvs: [[f32; 2]]
+) {
+    if curves.is_empty()
+        || curves.surface_uv_coords.len() != curves.curve_count()
+        || rest_positions.len() != deformed_positions.len()
+        || corner_uvs.len() != corner_verts.len()
+    {
+        return
+    }
+    // Collect UV triangles (fan triangulation of each face).
+    let tris = Vec.with_capacity<[u64; 3]>(face_offsets.len() * 2u64)
+    let wi = 0u64
+    while wi + 1u64 < face_offsets.len() {
+        let s = face_offsets[wi].to_u64()
+        let e = face_offsets[wi + 1u64].to_u64()
+        let hi = if e > 0u64 { e - 1u64 } else { 0u64 }
+        let i = s + 1u64
+        while i < hi {
+            tris.push([s, i, i + 1u64])
+            i += 1u64
+        }
+        wi += 1u64
+    }
+    if tris.len() == 0u64 {
+        return
+    }
+    let has_h = curves.handle_left.len() == curves.positions.len()
+        && curves.handle_right.len() == curves.positions.len()
+    let c = 0u64
+    while c < curves.curve_count() {
+        let uv = curves.surface_uv_coords[c]
+        let found_cs: [u64; 3] = [0u64, 0u64, 0u64]
+        let found_bary: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let found = false
+        let ti = 0u64
+        while ti < tris.len() {
+            let cs = tris[ti]
+            let a = corner_uvs[cs[0u64]]
+            let b = corner_uvs[cs[1u64]]
+            let d = corner_uvs[cs[2u64]]
+            let v0 = [b[0u64] - a[0u64], b[1u64] - a[1u64]]
+            let v1 = [d[0u64] - a[0u64], d[1u64] - a[1u64]]
+            let v2 = [uv[0u64] - a[0u64], uv[1u64] - a[1u64]]
+            let denom = v0[0u64] * v1[1u64] - v1[0u64] * v0[1u64]
+            if std.f32.abs(denom) >= 1.0e-12f32 {
+                let inv = 1.0f32 / denom
+                let uu = (v2[0u64] * v1[1u64] - v1[0u64] * v2[1u64]) * inv
+                let vv = (v0[0u64] * v2[1u64] - v2[0u64] * v0[1u64]) * inv
+                let ww = 1.0f32 - uu - vv
+                if uu >= -1.0e-4f32 && vv >= -1.0e-4f32 && ww >= -1.0e-4f32 {
+                    found_cs = cs
+                    found_bary = [ww, uu, vv]
+                    found = true
+                    break
+                }
+            }
+            ti += 1u64
+        }
+        if found {
+            let rf = gnc_tri_frame(rest_positions, corner_verts, found_cs, found_bary)
+            let df = gnc_tri_frame(deformed_positions, corner_verts, found_cs, found_bary)
+            let rot = math.Mat3.mul(df.1, math.Mat3.transpose(rf.1))
+            let r = curves.range(c)
+            let p = r.0
+            while p < r.1 {
+                let wp = gnc_v3(curves.positions[p])
+                curves.positions[p] = gnc_arr(df.0.add(math.Mat3.mul_vec3(rot, wp.sub(rf.0))))
+                if has_h {
+                    let hl = gnc_v3(curves.handle_left[p])
+                    let hr = gnc_v3(curves.handle_right[p])
+                    curves.handle_left[p] = gnc_arr(df.0.add(math.Mat3.mul_vec3(rot, hl.sub(rf.0))))
+                    curves.handle_right[p] = gnc_arr(df.0.add(math.Mat3.mul_vec3(rot, hr.sub(rf.0))))
+                }
+                p += 1u64
+            }
+        }
+        c += 1u64
+    }
+}

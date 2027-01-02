@@ -12,7 +12,7 @@ relocatable prefix:
   lib/edit/ba_media.dll           private FFmpeg 8 export-forwarder DLL loaded by ba edit
   lib/license/                    third-party attribution, including the vendored ufbx license
   skills/baku/                    the Blood SDK agent skill (bindings/blood/SKILL.md + references/)
-  bindings/blood/                 the bundled Blood 0.0.28 SDK (*.blood, references/, examples/)
+  bindings/blood/                 the bundled Blood 0.0.30 SDK (*.blood, references/, examples/)
 
 into <out>/baku-<version>-windows-x64.zip.
 
@@ -306,11 +306,25 @@ function Test-Package([string] $Package, [string] $Version) {
     # Both -StageOnly and -Pack must reject an absent, stale or invalid edit DLL.
     Test-EditCodecs $Package
 
-    foreach ($relative in @('LICENSE', 'bin/ba.exe', 'bin/ba-daemon.exe',
-            'lib/edit/ba_media.dll', 'lib/license/ufbx-write-LICENSE.txt', 'skills/baku/SKILL.md',
-            'bindings/blood/film.blood')) {
+    foreach ($relative in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'bin/ba.exe', 'bin/ba-daemon.exe',
+            'bin/ba_ffi.dll', 'lib/edit/ba_media.dll', 'lib/license/ufbx-write-LICENSE.txt',
+            'lib/license/LICENSE-DejaVu.txt', 'lib/license/THIRD_PARTY_NOTICES.md',
+            'skills/baku/SKILL.md', 'bindings/blood/film.blood')) {
         if (-not (Test-Path -LiteralPath ([IO.Path]::Combine($Package, $relative)) -PathType Leaf)) {
             $bad.Add("no $relative")
+        }
+    }
+    $ffiDll = [IO.Path]::Combine($bin, 'ba_ffi.dll')
+    if (Test-Path -LiteralPath $ffiDll -PathType Leaf) {
+        $ffiExports = & dumpbin.exe /nologo /exports $ffiDll
+        if ($LASTEXITCODE -ne 0) {
+            $bad.Add('dumpbin /exports failed on bin/ba_ffi.dll')
+        } else {
+            foreach ($symbol in 'ba_last_error', 'ba_scene_new', 'ba_host_api', 'ba_host_lookup') {
+                if (!($ffiExports -cmatch "^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+$symbol(\s+=\s+$symbol)?\s*$")) {
+                    $bad.Add("bin/ba_ffi.dll is missing export $symbol")
+                }
+            }
         }
     }
     foreach ($relative in @('lib/cycles', 'lib/edit')) {
@@ -375,7 +389,7 @@ function Test-Package([string] $Package, [string] $Version) {
     Write-Output ("Checked {0} PE files in bin/: x64, imports resolve to bin/ or Windows, none absolute." -f $checked)
     Write-Output ("Cycles kernels: {0} files in lib/cycles/lib." -f $kernelCount)
     Write-Output ("No CPython: {0} PE files inspected in the package; lib/cycles and lib/edit/ba_media.dll verified; no python3*.dll import, no CPython/boost::python export, no .py/.pyc/.pyo/python/__pycache__." -f $peChecked)
-    Write-Output "Vendored licenses: lib/license/ufbx-write-LICENSE.txt."
+    Write-Output "Vendored licenses: lib/license/ufbx-write-LICENSE.txt, lib/license/LICENSE-DejaVu.txt, lib/license/THIRD_PARTY_NOTICES.md."
 
     # The packed binaries, with only the system directories on PATH: ba, ba-daemon and
     # ba-cycles-worker must resolve all runtime DLLs from the package itself.
@@ -678,9 +692,17 @@ try {
             Stop-Build "no bindings/blood/film.blood in $root"
         }
         # Vendored third-party attribution ships with every archive.
-        $ufbxLicense = [IO.Path]::Combine($root, 'crates', 'ufbx-write', 'vendor', 'LICENSE')
+        $ufbxLicense = [IO.Path]::Combine($root, 'blood', 'ufbx-write', 'LICENSE-ufbx.txt')
         if (-not (Test-Path -LiteralPath $ufbxLicense -PathType Leaf)) {
-            Stop-Build 'vendored ufbx license missing: crates/ufbx-write/vendor/LICENSE'
+            Stop-Build 'vendored ufbx license missing: blood/ufbx-write/LICENSE-ufbx.txt'
+        }
+        $dejaVuLicense = [IO.Path]::Combine($root, 'blood', 'ba-blend', 'LICENSE-DejaVu.txt')
+        if (-not (Test-Path -LiteralPath $dejaVuLicense -PathType Leaf)) {
+            Stop-Build 'vendored DejaVu license missing: blood/ba-blend/LICENSE-DejaVu.txt'
+        }
+        $noticesFile = [IO.Path]::Combine($root, 'THIRD_PARTY_NOTICES.md')
+        if (-not (Test-Path -LiteralPath $noticesFile -PathType Leaf)) {
+            Stop-Build 'third-party notices missing: THIRD_PARTY_NOTICES.md'
         }
 
         $stageParent = if ($StageOnly) { [IO.Path]::Combine($Out, 'stage') } else {
@@ -709,15 +731,15 @@ try {
                 }
             }
             $hostOut = [IO.Path]::Combine($bloodTmp, 'host')
-            $savedLocked = $env:CARGO_LOCKED
+            $savedFrozen = $env:BLOOD_FROZEN
             try {
-                $env:CARGO_LOCKED = 'true'
+                $env:BLOOD_FROZEN = '1'
                 & ([IO.Path]::Combine($PSScriptRoot, 'build-blood-host.ps1')) -Out $hostOut -Blood $bloodBin
                 if ($LASTEXITCODE -ne 0) {
                     Stop-Build "build-blood-host.ps1 failed (exit $LASTEXITCODE)"
                 }
             } finally {
-                $env:CARGO_LOCKED = $savedLocked
+                $env:BLOOD_FROZEN = $savedFrozen
             }
             foreach ($file in @('ba.exe', 'ba-daemon.exe', 'ba_ffi.dll')) {
                 $src = [IO.Path]::Combine($hostOut, 'bin', $file)
@@ -771,6 +793,9 @@ try {
         $licenseDir = [IO.Path]::Combine($package, 'lib', 'license')
         New-Item -ItemType Directory -Force -Path $licenseDir | Out-Null
         Copy-Item -LiteralPath $ufbxLicense -Destination ([IO.Path]::Combine($licenseDir, 'ufbx-write-LICENSE.txt')) -Force
+        Copy-Item -LiteralPath $dejaVuLicense -Destination ([IO.Path]::Combine($licenseDir, 'LICENSE-DejaVu.txt')) -Force
+        Copy-Item -LiteralPath $noticesFile -Destination ([IO.Path]::Combine($licenseDir, 'THIRD_PARTY_NOTICES.md')) -Force
+        Copy-Item -LiteralPath $noticesFile -Destination ([IO.Path]::Combine($package, 'THIRD_PARTY_NOTICES.md')) -Force
 
         Test-Package $package $Version
         if ($StageOnly) {

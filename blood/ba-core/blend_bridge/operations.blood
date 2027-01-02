@@ -1,0 +1,414 @@
+namespace ba_core.blend_bridge.operations
+
+// Value and color operations: mix, math, map range, channel splits and combines.
+
+// Blender's eCustomDataType value stored in NodeMapRange::data_type.
+pub const CD_PROP_FLOAT3: i64 = 48i64
+
+priv fn blend_type(value: i32) -> Option<str> {
+    match value {
+        0i32 => .Some("mix")
+        1i32 => .Some("add")
+        2i32 => .Some("multiply")
+        3i32 => .Some("subtract")
+        4i32 => .Some("screen")
+        5i32 => .Some("divide")
+        6i32 => .Some("difference")
+        7i32 => .Some("darken")
+        8i32 => .Some("lighten")
+        9i32 => .Some("overlay")
+        10i32 => .Some("dodge")
+        11i32 => .Some("burn")
+        12i32 => .Some("hue")
+        13i32 => .Some("saturation")
+        14i32 => .Some("value")
+        15i32 => .Some("color")
+        16i32 => .Some("soft_light")
+        17i32 => .Some("linear_light")
+        18i32 => .Some("exclusion")
+        _ => .None
+    }
+}
+
+priv fn math_type(value: i32) -> Option<str> {
+    match value {
+        0i32 => .Some("add")
+        1i32 => .Some("subtract")
+        2i32 => .Some("multiply")
+        3i32 => .Some("divide")
+        4i32 => .Some("sine")
+        5i32 => .Some("cosine")
+        6i32 => .Some("tangent")
+        7i32 => .Some("arcsine")
+        8i32 => .Some("arccosine")
+        9i32 => .Some("arctangent")
+        10i32 => .Some("power")
+        11i32 => .Some("logarithm")
+        12i32 => .Some("minimum")
+        13i32 => .Some("maximum")
+        14i32 => .Some("round")
+        15i32 => .Some("less_than")
+        16i32 => .Some("greater_than")
+        17i32 => .Some("modulo")
+        18i32 => .Some("absolute")
+        19i32 => .Some("arctan2")
+        20i32 => .Some("floor")
+        21i32 => .Some("ceil")
+        22i32 => .Some("fraction")
+        23i32 => .Some("sqrt")
+        24i32 => .Some("inversesqrt")
+        25i32 => .Some("sign")
+        26i32 => .Some("exponent")
+        27i32 => .Some("radians")
+        28i32 => .Some("degrees")
+        29i32 => .Some("sinh")
+        30i32 => .Some("cosh")
+        31i32 => .Some("tanh")
+        32i32 => .Some("trunc")
+        33i32 => .Some("snap")
+        34i32 => .Some("wrap")
+        35i32 => .Some("compare")
+        36i32 => .Some("multiply_add")
+        37i32 => .Some("pingpong")
+        38i32 => .Some("smoothmin")
+        39i32 => .Some("smoothmax")
+        40i32 => .Some("floored_modulo")
+        _ => .None
+    }
+}
+
+priv fn vector_math_type(value: i32) -> Option<str> {
+    match value {
+        0i32 => .Some("add")
+        1i32 => .Some("subtract")
+        2i32 => .Some("multiply")
+        3i32 => .Some("divide")
+        4i32 => .Some("cross_product")
+        5i32 => .Some("project")
+        6i32 => .Some("reflect")
+        7i32 => .Some("dot_product")
+        8i32 => .Some("distance")
+        9i32 => .Some("length")
+        10i32 => .Some("scale")
+        11i32 => .Some("normalize")
+        12i32 => .Some("snap")
+        13i32 => .Some("floor")
+        14i32 => .Some("ceil")
+        15i32 => .Some("modulo")
+        16i32 => .Some("fraction")
+        17i32 => .Some("absolute")
+        18i32 => .Some("minimum")
+        19i32 => .Some("maximum")
+        20i32 => .Some("wrap")
+        21i32 => .Some("sine")
+        22i32 => .Some("cosine")
+        23i32 => .Some("tangent")
+        24i32 => .Some("refract")
+        25i32 => .Some("faceforward")
+        26i32 => .Some("multiply_add")
+        27i32 => .Some("power")
+        28i32 => .Some("sign")
+        29i32 => .Some("round")
+        _ => .None
+    }
+}
+
+priv fn range_type(value: i64) -> Option<str> {
+    match value {
+        0i64 => .Some("linear")
+        1i64 => .Some("stepped")
+        2i64 => .Some("smoothstep")
+        3i64 => .Some("smootherstep")
+        _ => .None
+    }
+}
+
+priv fn color_type(value: i64) -> Option<str> {
+    match value {
+        0i64 => .Some("rgb")
+        1i64 => .Some("hsv")
+        2i64 => .Some("hsl")
+        _ => .None
+    }
+}
+
+priv fn mix(n: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let .Some(data) = ba_blend.Node.get_mix(n) else {
+        return .None
+    }
+    if n.idname == "ShaderNodeMixRGB" {
+        let .Some(mix_type) = blend_type(data.blend_type) else {
+            return .None
+        }
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("mix")
+                .at(0u64, "fac")
+                .at(1u64, "color1")
+                .at(2u64, "color2")
+                .param("mix_type", ba_scene_graph.ShaderValue.Enum(mix_type))
+                .param("use_clamp", ba_scene_graph.ShaderValue.Bool(data.clamp_result))
+                .output_at(0u64, "color"),
+        )
+    }
+    if data.data_type == ba_blend.SOCK_FLOAT {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("mix_float")
+                .at(0u64, "fac")
+                .at(2u64, "a")
+                .at(3u64, "b")
+                .param("use_clamp", ba_scene_graph.ShaderValue.Bool(data.clamp_factor))
+                .output_at(0u64, "result"),
+        )
+    }
+    if data.data_type == ba_blend.SOCK_VECTOR {
+        if data.factor_mode == 0i32 {
+            return .Some(
+                ba_core.blend_bridge.surface.Definition.new("mix_vector")
+                    .at(0u64, "fac")
+                    .at(4u64, "a")
+                    .at(5u64, "b")
+                    .param("use_clamp", ba_scene_graph.ShaderValue.Bool(data.clamp_factor))
+                    .output_at(1u64, "result"),
+            )
+        }
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("mix_vector_non_uniform")
+                .at(1u64, "fac")
+                .at(4u64, "a")
+                .at(5u64, "b")
+                .param("use_clamp", ba_scene_graph.ShaderValue.Bool(data.clamp_factor))
+                .output_at(1u64, "result"),
+        )
+    }
+    if data.data_type == ba_blend.SOCK_RGBA {
+        let .Some(blend) = blend_type(data.blend_type) else {
+            return .None
+        }
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("mix_color")
+                .at(0u64, "fac")
+                .at(6u64, "a")
+                .at(7u64, "b")
+                .param("blend_type", ba_scene_graph.ShaderValue.Enum(blend))
+                .param("use_clamp", ba_scene_graph.ShaderValue.Bool(data.clamp_factor))
+                .param("use_clamp_result", ba_scene_graph.ShaderValue.Bool(data.clamp_result))
+                .output_at(2u64, "result"),
+        )
+    }
+    .None
+}
+
+priv fn math(n: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let .Some(operation) = math_type(n.custom1.to_i32()) else {
+        return .None
+    }
+    .Some(
+        ba_core.blend_bridge.surface.Definition.new("math")
+            .at(0u64, "value1")
+            .at(1u64, "value2")
+            .at(2u64, "value3")
+            .param("math_type", ba_scene_graph.ShaderValue.Enum(operation))
+            .param("use_clamp", ba_scene_graph.ShaderValue.Bool(n.custom2 != 0i16))
+            .output_at(0u64, "value"),
+    )
+}
+
+priv fn vector_math(n: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let .Some(operation) = vector_math_type(n.custom1.to_i32()) else {
+        return .None
+    }
+    .Some(
+        ba_core.blend_bridge.surface.Definition.new("vector_math")
+            .at(0u64, "vector1")
+            .at(1u64, "vector2")
+            .at(2u64, "vector3")
+            .at(3u64, "scale")
+            .param("math_type", ba_scene_graph.ShaderValue.Enum(operation))
+            .output_at(0u64, "vector")
+            .output_at(1u64, "value"),
+    )
+}
+
+priv fn op_storage_int(file: ba_blend.Blend, old: u64, name: str, default: i64) -> i64 {
+    let .Some(value) = file.get(old) else {
+        return default
+    }
+    let .Some(storage) = value.follow("storage") else {
+        return default
+    }
+    storage.int(name)
+}
+
+priv fn map_range(file: ba_blend.Blend, n: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let interp = op_storage_int(file, n.old, "interpolation_type", 0i64)
+    let .Some(range) = range_type(interp) else {
+        return .None
+    }
+    // NodeMapRange::init defaults clamp to true; Cycles defaults its socket to
+    // false, so supply the Blender default when storage is absent.
+    let clamp = op_storage_int(file, n.old, "clamp", 1i64) != 0i64
+    let data_type = op_storage_int(file, n.old, "data_type", 0i64)
+    if data_type == CD_PROP_FLOAT3 {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("vector_map_range")
+                .at(6u64, "vector")
+                .at(7u64, "from_min")
+                .at(8u64, "from_max")
+                .at(9u64, "to_min")
+                .at(10u64, "to_max")
+                .at(11u64, "steps")
+                .param("range_type", ba_scene_graph.ShaderValue.Enum(range))
+                .param("use_clamp", ba_scene_graph.ShaderValue.Bool(clamp))
+                .output_at(1u64, "vector"),
+        )
+    }
+    .Some(
+        ba_core.blend_bridge.surface.Definition.new("map_range")
+            .at(0u64, "value")
+            .at(1u64, "from_min")
+            .at(2u64, "from_max")
+            .at(3u64, "to_min")
+            .at(4u64, "to_max")
+            .at(5u64, "steps")
+            .param("range_type", ba_scene_graph.ShaderValue.Enum(range))
+            .param("clamp", ba_scene_graph.ShaderValue.Bool(clamp))
+            .output_at(0u64, "result"),
+    )
+}
+
+priv fn op_storage_mode(file: ba_blend.Blend, old: u64) -> i64 {
+    let .Some(value) = file.get(old) else {
+        return 0i64
+    }
+    let .Some(storage) = value.follow("storage") else {
+        return 0i64
+    }
+    storage.int("mode")
+}
+
+priv fn combine_color(file: ba_blend.Blend, n: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let mode = op_storage_mode(file, n.old)
+    let .Some(cty) = color_type(mode) else {
+        return .None
+    }
+    .Some(
+        ba_core.blend_bridge.surface.Definition.new("combine_color")
+            .at(0u64, "r")
+            .at(1u64, "g")
+            .at(2u64, "b")
+            .param("color_type", ba_scene_graph.ShaderValue.Enum(cty))
+            .output_at(0u64, "color"),
+    )
+}
+
+priv fn separate_color(file: ba_blend.Blend, n: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let mode = op_storage_mode(file, n.old)
+    let .Some(cty) = color_type(mode) else {
+        return .None
+    }
+    .Some(
+        ba_core.blend_bridge.surface.Definition.new("separate_color")
+            .at(0u64, "color")
+            .param("color_type", ba_scene_graph.ShaderValue.Enum(cty))
+            .output_at(0u64, "r")
+            .output_at(1u64, "g")
+            .output_at(2u64, "b"),
+    )
+}
+
+priv fn canonical_idname(idname: str) -> str {
+    if idname == "ShaderNodeCombineRGB" {
+        return "ShaderNodeCombineColor"
+    }
+    if idname == "ShaderNodeSeparateRGB" {
+        return "ShaderNodeSeparateColor"
+    }
+    idname.clone()
+}
+
+pub fn describe(file: ba_blend.Blend, n: ba_blend.Node) -> Option<ba_core.blend_bridge.surface.Definition> {
+    let name = canonical_idname(n.idname)
+    if name == "ShaderNodeMix" || name == "ShaderNodeMixRGB" {
+        return mix(n)
+    }
+    if name == "ShaderNodeMath" {
+        return math(n)
+    }
+    if name == "ShaderNodeVectorMath" {
+        return vector_math(n)
+    }
+    if name == "ShaderNodeMapRange" {
+        return map_range(file, n)
+    }
+    if name == "ShaderNodeCombineXYZ" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("combine_xyz")
+                .at(0u64, "x")
+                .at(1u64, "y")
+                .at(2u64, "z")
+                .output_at(0u64, "vector"),
+        )
+    }
+    if name == "ShaderNodeSeparateXYZ" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("separate_xyz")
+                .at(0u64, "vector")
+                .output_at(0u64, "x")
+                .output_at(1u64, "y")
+                .output_at(2u64, "z"),
+        )
+    }
+    if name == "ShaderNodeLightFalloff" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("light_falloff")
+                .at(0u64, "strength")
+                .at(1u64, "smooth")
+                .output_at(0u64, "quadratic")
+                .output_at(1u64, "linear")
+                .output_at(2u64, "constant"),
+        )
+    }
+    if name == "ShaderNodeBrightContrast" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("brightness_contrast")
+                .at(0u64, "color")
+                .at(1u64, "bright")
+                .at(2u64, "contrast")
+                .output_at(0u64, "color"),
+        )
+    }
+    if name == "ShaderNodeHueSaturation" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("hsv")
+                .at(0u64, "hue")
+                .at(1u64, "saturation")
+                .at(2u64, "value")
+                .at(3u64, "fac")
+                .at(4u64, "color")
+                .output_at(0u64, "color"),
+        )
+    }
+    if name == "ShaderNodeCombineColor" {
+        return combine_color(file, n)
+    }
+    if name == "ShaderNodeSeparateColor" {
+        return separate_color(file, n)
+    }
+    if name == "ShaderNodeGamma" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("gamma")
+                .at(0u64, "color")
+                .at(1u64, "gamma")
+                .output_at(0u64, "color"),
+        )
+    }
+    if name == "ShaderNodeInvert" {
+        return .Some(
+            ba_core.blend_bridge.surface.Definition.new("invert")
+                .at(0u64, "fac")
+                .at(1u64, "color")
+                .output_at(0u64, "color"),
+        )
+    }
+    .None
+}

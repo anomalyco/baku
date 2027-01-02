@@ -1,0 +1,1276 @@
+namespace ba_fluid_gpu.nested
+
+// Nested coarse-to-fine fluid coupling and the versioned `BNST` binary format.
+//
+// A coarse run exports one snapshot per frame as packed little-endian records;
+// a fine child run reads the parent snapshot, relaxes particles in the
+// boundary band toward the coarse world velocity and seeds cells that the
+// coarse stream indicates should be occupied more densely. No JSON, no
+// arbitrary limits: every length is derived from the header with checked
+// arithmetic and verified against a BLAKE3 checksum. `BNST` v2 stores
+// independently compressed index, velocity, and occupancy chunks.
+
+/// Magic bytes at offset 0 of every `BNST` file.
+pub const BNST_MAGIC: [u8; 4] = [66u8, 78u8, 83u8, 84u8]
+/// Compressed `BNST` v2 container version.
+pub const BNST_VERSION_V2: u32 = 2u32
+/// Container version written by default.
+pub const BNST_VERSION: u32 = BNST_VERSION_V2
+/// Bytes of header preceding the payload checksum.
+pub const BNST_HEADER_PREFIX_LEN: u64 = 92u64
+/// Size of the BLAKE3 checksum field.
+pub const BNST_CHECKSUM_LEN: u64 = 32u64
+/// Total fixed header length (prefix + checksum).
+pub const BNST_HEADER_LEN: u64 = 124u64
+
+/// Allowed slack above 1.0 for occupancy read from disk; values in
+/// `(1.0, 1.0 + 1e-4]` are clamped to 1.0.
+priv const OCCUPANCY_EPS: f32 = 1.0e-4f32
+
+priv const IDX_MODE_MASK: u32 = 3u32
+priv const IDX_LINEAR_U32: u32 = 0u32
+priv const IDX_LINEAR_U64: u32 = 1u32
+priv const IDX_IJK_U32: u32 = 2u32
+priv const IDX_MODE_INVALID: u32 = 3u32
+priv const FLAG_VEL_F16: u32 = 4u32
+priv const OCC_SHIFT: u32 = 3u32
+priv const OCC_MODE_MASK: u32 = 24u32
+priv const OCC_MODE_F32: u32 = 0u32
+priv const OCC_MODE_PALETTE_U8: u32 = 1u32
+priv const OCC_MODE_QUANT_U8: u32 = 2u32
+priv const OCC_MODE_INVALID: u32 = 3u32
+priv const KNOWN_FLAGS: u32 = 31u32
+priv const NOT_KNOWN_FLAGS: u32 = 4294967264u32
+
+/// Compression mode for `BNST` v2 coarse nested-domain snapshots.
+@derive(Copy, Eq, Show)
+pub enum BnstCompression {
+    /// Bit-exact `f32` velocities and exact occupancy (via `u8` palette when
+    /// at most 256 distinct values exist, otherwise lossless `f32`).
+    Lossless
+    /// `f16` velocities (falling back to `f32` if any `|v| > 65504`) and
+    /// `u8` occupancy (exact palette when at most 256 distinct values exist,
+    /// otherwise `u8 / 255.0`).
+    Compact
+}
+
+pub fn BnstCompression.default() -> BnstCompression {
+    .Lossless
+}
+
+/// One coarse grid cell sample: world-space velocity and fluid occupancy.
+@derive(Copy, Eq, Show)
+pub struct CoarseCell {
+    /// Grid coordinate `(i, j, k)` within the coarse domain.
+    pub ijk: [u32; 3] = [0u32, 0u32, 0u32]
+    /// Mean particle velocity in world space (m/s).
+    pub vel_world: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Fluid occupancy in `[0, 1]`.
+    pub occupancy: f32 = 0.0f32
+}
+
+/// One complete coarse frame ready to be written as `BNST` v2.
+@derive(Eq, Show)
+pub struct CoarseSnapshot {
+    /// Simulation frame index.
+    pub frame: u32 = 0u32
+    /// Simulation time (s).
+    pub time_s: f64 = 0.0f64
+    /// Frame or step duration (s).
+    pub dt: f32 = 0.0f32
+    /// Coarse voxel size (m).
+    pub dx: f32 = 0.0f32
+    /// Grid dimensions `[nx, ny, nz]`.
+    pub dims: [u32; 3] = [0u32, 0u32, 0u32]
+    /// Local-space minimum corner of the coarse domain (m).
+    pub local_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Transform mapping coarse local space to world space.
+    pub transform: ba_fluid_gpu.transform.DomainTransform = ba_fluid_gpu.transform.DomainTransform {}
+    /// Sparse occupied cells.
+    pub cells: Vec<CoarseCell> = []
+}
+
+/// Indexed coarse field for spatial sampling and coarse-to-fine coupling.
+pub struct CoarseField {
+    /// Simulation frame index this field was built from.
+    pub frame: u32 = 0u32
+    /// Simulation time (s).
+    pub time_s: f64 = 0.0f64
+    /// Frame or step duration (s).
+    pub dt: f32 = 0.0f32
+    /// Coarse voxel size (m).
+    pub dx: f32 = 0.0f32
+    /// Grid dimensions `[nx, ny, nz]`.
+    pub dims: [u32; 3] = [0u32, 0u32, 0u32]
+    /// Local-space minimum corner (m).
+    pub local_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// Coarse local-to-world transform.
+    pub transform: ba_fluid_gpu.transform.DomainTransform = ba_fluid_gpu.transform.DomainTransform {}
+    /// Occupied cells indexed by `[i, j, k]`, storing `(vel_world, occupancy)`.
+    pub cells: Map<(u32, u32, u32), ([f32; 3], f32)>
+}
+
+/// Counts of particles touched by `apply_boundary_feed`.
+@derive(Copy, Eq, Show)
+pub struct NestedFeedStats {
+    /// Live particles whose velocity was blended toward the coarse field.
+    pub relaxed_particles: u64 = 0u64
+    /// New live particles seeded into under-filled boundary shell cells.
+    pub seeded_particles: u64 = 0u64
+}
+
+pub fn NestedFeedStats.default() -> NestedFeedStats {
+    NestedFeedStats {}
+}
+
+/// Index a snapshot's sparse cells for fast lookup and interpolation.
+pub fn CoarseField.from_snapshot(snap: CoarseSnapshot) -> CoarseField {
+    let cells = Map.new<(u32, u32, u32), ([f32; 3], f32)>()
+    for cell in snap.cells {
+        cells.insert((cell.ijk[0], cell.ijk[1], cell.ijk[2]), (cell.vel_world, cell.occupancy))
+    }
+    CoarseField {
+        frame: snap.frame,
+        time_s: snap.time_s,
+        dt: snap.dt,
+        dx: snap.dx,
+        dims: snap.dims,
+        local_min: snap.local_min,
+        transform: snap.transform,
+        cells: cells,
+    }
+}
+
+/// Trilinearly sample occupancy and occupancy-weighted world velocity at a
+/// world-space point. Sample values live at cell centers `(i + 0.5)`.
+pub fn CoarseField.sample_world(f: CoarseField, pos_world: [f32; 3]) -> ([f32; 3], f32) {
+    let local = f.transform.point_world_to_local(pos_world)
+    if !std.f32.is_finite(local[0]) || !std.f32.is_finite(local[1]) || !std.f32.is_finite(local[2]) || f.dx <= 0.0f32 {
+        return ([0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    }
+    let base = [0i64, 0i64, 0i64]
+    let frac = [0.0f32, 0.0f32, 0.0f32]
+    let axis: u32 = 0u32
+    while axis < 3u32 {
+        let a = axis.to_u64()
+        let g = (local[a] - f.local_min[a]) / f.dx - 0.5f32
+        if !std.f32.is_finite(g) {
+            return ([0.0f32, 0.0f32, 0.0f32], 0.0f32)
+        }
+        let fl = std.f32.floor(g)
+        base[a] = bnst_f32_to_i64(fl)
+        frac[a] = g - fl
+        axis += 1u32
+    }
+    let sum_occ = 0.0f32
+    let sum_vel = [0.0f32, 0.0f32, 0.0f32]
+    let dz: u32 = 0u32
+    while dz < 2u32 {
+        let wz = if dz == 0u32 { 1.0f32 - frac[2] } else { frac[2] }
+        let k = base[2] + dz.to_i64()
+        if k >= 0i64 && k < f.dims[2].to_i64() {
+            let dy: u32 = 0u32
+            while dy < 2u32 {
+                let wy = if dy == 0u32 { 1.0f32 - frac[1] } else { frac[1] }
+                let j = base[1] + dy.to_i64()
+                if j >= 0i64 && j < f.dims[1].to_i64() {
+                    let dx: u32 = 0u32
+                    while dx < 2u32 {
+                        let wx = if dx == 0u32 { 1.0f32 - frac[0] } else { frac[0] }
+                        let i = base[0] + dx.to_i64()
+                        if i >= 0i64 && i < f.dims[0].to_i64() {
+                            let w = wx * wy * wz
+                            if w != 0.0f32 {
+                                let key = (i.to_u32(), j.to_u32(), k.to_u32())
+                                if f.cells.lookup(key) is .Some(pair) {
+                                    let vel = pair.0
+                                    let occ = pair.1
+                                    let weighted = occ * w
+                                    sum_occ += weighted
+                                    sum_vel[0] += vel[0] * weighted
+                                    sum_vel[1] += vel[1] * weighted
+                                    sum_vel[2] += vel[2] * weighted
+                                }
+                            }
+                        }
+                        dx += 1u32
+                    }
+                }
+                dy += 1u32
+            }
+        }
+        dz += 1u32
+    }
+    if sum_occ > 0.0f32 {
+        let inv = 1.0f32 / sum_occ
+        return (
+            [sum_vel[0] * inv, sum_vel[1] * inv, sum_vel[2] * inv],
+            ba_fluid_gpu.clamp_f32(sum_occ, 0.0f32, 1.0f32),
+        )
+    }
+    ([0.0f32, 0.0f32, 0.0f32], 0.0f32)
+}
+
+/// Sample two coarse fields at the same world point and blend with `alpha`.
+pub fn CoarseField.sample_interpolated(a: CoarseField, b: CoarseField, alpha: f32, pos_world: [f32; 3]) -> ([f32; 3], f32) {
+    let alpha2 = if std.f32.is_finite(alpha) {
+        ba_fluid_gpu.clamp_f32(alpha, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let sa = a.sample_world(pos_world)
+    let sb = b.sample_world(pos_world)
+    let va = sa.0
+    let oa = sa.1
+    let vb = sb.0
+    let ob = sb.1
+    let v0 = va[0] + (vb[0] - va[0]) * alpha2
+    let v1 = va[1] + (vb[1] - va[1]) * alpha2
+    let v2 = va[2] + (vb[2] - va[2]) * alpha2
+    let occ = oa + (ob - oa) * alpha2
+    ([v0, v1, v2], ba_fluid_gpu.clamp_f32(occ, 0.0f32, 1.0f32))
+}
+
+/// Canonical file name for a coarse snapshot frame.
+pub fn snapshot_filename(frame: u32) -> str {
+    let body = "${frame}"
+    let out = "nested_"
+    let pad = 4u64
+    if body.len() < pad {
+        let i = body.len()
+        while i < pad {
+            out.push("0")
+            i += 1u64
+        }
+    }
+    out.push(body)
+    out.push(".bnst")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+priv fn bnst_finite3(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2])
+}
+
+priv fn bnst_f32_to_i64(v: f32) -> i64 {
+    if v >= 9223372036854775808.0f32 {
+        return std.i64.MAX
+    }
+    if v <= -9223372036854775808.0f32 {
+        return std.i64.MIN
+    }
+    std.f32.to_i64(v)
+}
+
+priv fn bnst_checked_add_u64(a: u64, b: u64, msg: str) -> u64 fails { ba_fluid_gpu.FluidError } {
+    std.u64.checked_add(a, b) catch {
+        _ => fail ba_fluid_gpu.err_geom(msg)
+    }
+}
+
+priv fn bnst_checked_mul_u64(a: u64, b: u64, msg: str) -> u64 fails { ba_fluid_gpu.FluidError } {
+    std.u64.checked_mul(a, b) catch {
+        _ => fail ba_fluid_gpu.err_geom(msg)
+    }
+}
+
+priv fn bnst_push_u16_le(mut out: Vec<u8>, value: u16) {
+    let v = value.to_u32()
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+}
+
+priv fn bnst_push_u32_le(mut out: Vec<u8>, value: u32) {
+    out.push((value & 255u32).to_u8())
+    out.push(((value >> 8u32) & 255u32).to_u8())
+    out.push(((value >> 16u32) & 255u32).to_u8())
+    out.push(((value >> 24u32) & 255u32).to_u8())
+}
+
+priv fn bnst_push_u64_le(mut out: Vec<u8>, value: u64) {
+    out.push((value & 255u64).to_u8())
+    out.push(((value >> 8u64) & 255u64).to_u8())
+    out.push(((value >> 16u64) & 255u64).to_u8())
+    out.push(((value >> 24u64) & 255u64).to_u8())
+    out.push(((value >> 32u64) & 255u64).to_u8())
+    out.push(((value >> 40u64) & 255u64).to_u8())
+    out.push(((value >> 48u64) & 255u64).to_u8())
+    out.push(((value >> 56u64) & 255u64).to_u8())
+}
+
+priv fn bnst_push_f32_le(mut out: Vec<u8>, value: f32) {
+    bnst_push_u32_le(mut out, std.f32.to_bits(value))
+}
+
+priv fn bnst_push_f64_le(mut out: Vec<u8>, value: f64) {
+    bnst_push_u64_le(mut out, std.f64.to_bits(value))
+}
+
+priv fn bnst_read_u32(bytes: [u8], offset: u64) -> u32 fails { ba_fluid_gpu.FluidError } {
+    let end = bnst_checked_add_u64(offset, 4u64, "BNST header offset overflow")?
+    if end > bytes.len() {
+        fail ba_fluid_gpu.err_geom("BNST header truncated at byte $offset")
+    }
+    std.bytes.load_u32_le(bytes, offset)
+}
+
+priv fn bnst_read_u64(bytes: [u8], offset: u64) -> u64 fails { ba_fluid_gpu.FluidError } {
+    let end = bnst_checked_add_u64(offset, 8u64, "BNST header offset overflow")?
+    if end > bytes.len() {
+        fail ba_fluid_gpu.err_geom("BNST header truncated at byte $offset")
+    }
+    std.bytes.load_u64_le(bytes, offset)
+}
+
+priv fn bnst_read_f32(bytes: [u8], offset: u64) -> f32 fails { ba_fluid_gpu.FluidError } {
+    std.f32.from_bits(bnst_read_u32(bytes, offset)?)
+}
+
+priv fn bnst_read_f64(bytes: [u8], offset: u64) -> f64 fails { ba_fluid_gpu.FluidError } {
+    std.f64.from_bits(bnst_read_u64(bytes, offset)?)
+}
+
+priv fn bnst_checksum_of(bytes: [u8]) -> [u8; 32] {
+    ba_fluid_gpu.codec.checksum_split(
+        bytes[0u64..BNST_HEADER_PREFIX_LEN],
+        bytes[BNST_HEADER_LEN..bytes.len()],
+    )
+}
+
+priv fn bnst_checksum_matches(bytes: [u8]) -> bool {
+    let computed = bnst_checksum_of(bytes)
+    let i: u64 = 0u64
+    while i < BNST_CHECKSUM_LEN {
+        if computed[i] != bytes[BNST_HEADER_PREFIX_LEN + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bnst_write_checksum(mut out: Vec<u8>, checksum: [u8; 32]) {
+    let i: u64 = 0u64
+    while i < BNST_CHECKSUM_LEN {
+        out[BNST_HEADER_PREFIX_LEN + i] = checksum[i]
+        i += 1u64
+    }
+}
+
+priv fn bnst_reserve_checksum(mut out: Vec<u8>) {
+    let i: u64 = 0u64
+    while i < BNST_CHECKSUM_LEN {
+        out.push(0u8)
+        i += 1u64
+    }
+}
+
+priv fn validate_header(
+    frame: u32,
+    time_s: f64,
+    dt: f32,
+    dx: f32,
+    dims: [u32; 3],
+    local_min: [f32; 3],
+    transform: ba_fluid_gpu.transform.DomainTransform,
+) fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(dx) || dx <= 0.0f32 {
+        fail ba_fluid_gpu.err_geom("BNST frame $frame has invalid dx $dx (must be finite and > 0)")
+    }
+    if !std.f32.is_finite(dt) {
+        fail ba_fluid_gpu.err_geom("BNST frame $frame has non-finite dt $dt")
+    }
+    if !std.f64.is_finite(time_s) {
+        fail ba_fluid_gpu.err_geom("BNST frame $frame has non-finite time_s $time_s")
+    }
+    if dims[0] == 0u32 || dims[1] == 0u32 || dims[2] == 0u32 {
+        fail ba_fluid_gpu.err_geom("BNST frame $frame has zero grid dimension (${dims[0]}, ${dims[1]}, ${dims[2]})")
+    }
+    if !bnst_finite3(local_min) {
+        fail ba_fluid_gpu.err_geom("BNST frame $frame has non-finite local_min")
+    }
+    let _ = transform.validate() catch {
+        e => fail ba_fluid_gpu.err_geom("BNST frame $frame has invalid transform: ${e.message()}")
+    }
+}
+
+priv fn validate_cell(frame: u32, index: u64, cell: CoarseCell, dims: [u32; 3]) fails { ba_fluid_gpu.FluidError } {
+    let axis: u32 = 0u32
+    while axis < 3u32 {
+        let a = axis.to_u64()
+        if cell.ijk[a] >= dims[a] {
+            fail ba_fluid_gpu.err_geom("BNST frame $frame cell $index ijk (${cell.ijk[0]}, ${cell.ijk[1]}, ${cell.ijk[2]}) is out of bounds for dims (${dims[0]}, ${dims[1]}, ${dims[2]})")
+        }
+        axis += 1u32
+    }
+    if !bnst_finite3(cell.vel_world) {
+        fail ba_fluid_gpu.err_geom("BNST frame $frame cell $index has non-finite velocity")
+    }
+    if !std.f32.is_finite(cell.occupancy) {
+        fail ba_fluid_gpu.err_geom("BNST frame $frame cell $index has non-finite occupancy ${cell.occupancy}")
+    }
+    if cell.occupancy < 0.0f32 || cell.occupancy > 1.0f32 + OCCUPANCY_EPS {
+        fail ba_fluid_gpu.err_geom("BNST frame $frame cell $index occupancy ${cell.occupancy} is outside [0, 1]")
+    }
+}
+
+priv fn validate_snapshot(snap: CoarseSnapshot) fails { ba_fluid_gpu.FluidError } {
+    validate_header(snap.frame, snap.time_s, snap.dt, snap.dx, snap.dims, snap.local_min, snap.transform)?
+    let index: u64 = 0u64
+    while index < snap.cells.len() {
+        validate_cell(snap.frame, index, snap.cells[index], snap.dims)?
+        index += 1u64
+    }
+}
+
+priv fn write_header_prefix(mut out: Vec<u8>, snap: CoarseSnapshot, version: u32, flags: u32) {
+    let mi: u64 = 0u64
+    while mi < 4u64 {
+        out.push(BNST_MAGIC[mi])
+        mi += 1u64
+    }
+    bnst_push_u32_le(mut out, version)
+    bnst_push_u32_le(mut out, flags)
+    bnst_push_u32_le(mut out, snap.frame)
+    bnst_push_f64_le(mut out, snap.time_s)
+    bnst_push_f32_le(mut out, snap.dt)
+    bnst_push_f32_le(mut out, snap.dx)
+    let di: u64 = 0u64
+    while di < 3u64 {
+        bnst_push_u32_le(mut out, snap.dims[di])
+        di += 1u64
+    }
+    let li: u64 = 0u64
+    while li < 3u64 {
+        bnst_push_f32_le(mut out, snap.local_min[li])
+        li += 1u64
+    }
+    let tb = snap.transform.to_le_bytes()
+    let ti: u64 = 0u64
+    while ti < 28u64 {
+        out.push(tb[ti])
+        ti += 1u64
+    }
+    bnst_push_u64_le(mut out, snap.cells.len())
+}
+
+@derive(Copy, Eq, Show)
+priv enum BnstTotalCells {
+    Fits { total: u64 }
+    Twice64
+    Huge
+}
+
+priv fn bnst_total_cells(dims: [u32; 3]) -> BnstTotalCells {
+    let ab = dims[0].to_u64() * dims[1].to_u64()
+    let c = dims[2].to_u64()
+    if ab == 0u64 || c == 0u64 {
+        return .Fits { total: 0u64 }
+    }
+    let is_pow2 = (ab & (ab - 1u64)) == 0u64
+    let is_twice64 = is_pow2 && c == std.u64.wrapping_add(std.u64.MAX / ab, 1u64)
+    let product = std.u64.checked_mul(ab, c) catch {
+        std.Overflow => {
+            if is_twice64 {
+                return .Twice64
+            }
+            return .Huge
+        }
+    }
+    .Fits { total: product }
+}
+
+priv fn bnst_encode_linear_u32(cells: [CoarseCell], dims: [u32; 3], n: u64) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    let values = ba_fluid_gpu.codec.try_vec_with_capacity<u32>(n, "BNST v2 linear indices")?
+    let nx = dims[0].to_u64()
+    let ny = dims[1].to_u64()
+    for cell in cells {
+        let lin = cell.ijk[0].to_u64() + nx * (cell.ijk[1].to_u64() + ny * cell.ijk[2].to_u64())
+        values.push(lin.to_u32())
+    }
+    ba_fluid_gpu.codec.encode_u32_delta_shuf(values.view_of())
+}
+
+priv fn bnst_encode_linear_u64(cells: [CoarseCell], dims: [u32; 3], n: u64) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    let values = ba_fluid_gpu.codec.try_vec_with_capacity<u64>(n, "BNST v2 linear indices")?
+    let nx = dims[0].to_u64()
+    let ny = dims[1].to_u64()
+    for cell in cells {
+        let lin = cell.ijk[0].to_u64() + nx * (cell.ijk[1].to_u64() + ny * cell.ijk[2].to_u64())
+        values.push(lin)
+    }
+    ba_fluid_gpu.codec.encode_u64_delta_shuf(values.view_of())
+}
+
+priv fn bnst_encode_ijk_axis(cells: [CoarseCell], axis: u64, n: u64) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    let values = ba_fluid_gpu.codec.try_vec_with_capacity<u32>(n, "BNST v2 index axis")?
+    for cell in cells {
+        values.push(cell.ijk[axis])
+    }
+    ba_fluid_gpu.codec.encode_u32_delta_shuf(values.view_of())
+}
+
+priv fn bnst_velocity_column(cells: [CoarseCell], axis: u64, n: u64) -> Vec<f32> {
+    let col = Vec.with_capacity<f32>(n)
+    for cell in cells {
+        col.push(cell.vel_world[axis])
+    }
+    col
+}
+
+priv fn bnst_occupancy_column(cells: [CoarseCell], n: u64) -> Vec<f32> {
+    let col = Vec.with_capacity<f32>(n)
+    for cell in cells {
+        col.push(ba_fluid_gpu.clamp_f32(cell.occupancy, 0.0f32, 1.0f32))
+    }
+    col
+}
+
+/// Serialize one coarse snapshot into compressed `BNST` v2 bytes with a
+/// BLAKE3 checksum.
+pub fn write_bnst_v2_bytes(snap: CoarseSnapshot, compression: BnstCompression) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    validate_snapshot(snap)?
+    let n = snap.cells.len()
+    if n == 0u64 {
+        let out = ba_fluid_gpu.codec.try_vec_with_capacity<u8>(BNST_HEADER_LEN, "BNST v2 bytes")?
+        write_header_prefix(mut out, snap, BNST_VERSION_V2, 0u32)
+        bnst_reserve_checksum(mut out)
+        let checksum = bnst_checksum_of(out.view_of())
+        bnst_write_checksum(mut out, checksum)
+        return out
+    }
+
+    let raw_chunks: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(7u64)
+    let idx_mode: u32 = 0u32
+    let total = bnst_total_cells(snap.dims)
+    match total {
+        .Fits { total: tc } => {
+            if tc <= 4294967296u64 {
+                idx_mode = IDX_LINEAR_U32
+                raw_chunks.push(bnst_encode_linear_u32(snap.cells.view_of(), snap.dims, n)?)
+            } else {
+                idx_mode = IDX_LINEAR_U64
+                raw_chunks.push(bnst_encode_linear_u64(snap.cells.view_of(), snap.dims, n)?)
+            }
+        }
+        .Twice64 => {
+            idx_mode = IDX_LINEAR_U64
+            raw_chunks.push(bnst_encode_linear_u64(snap.cells.view_of(), snap.dims, n)?)
+        }
+        .Huge => {
+            idx_mode = IDX_IJK_U32
+            raw_chunks.push(bnst_encode_ijk_axis(snap.cells.view_of(), 0u64, n)?)
+            raw_chunks.push(bnst_encode_ijk_axis(snap.cells.view_of(), 1u64, n)?)
+            raw_chunks.push(bnst_encode_ijk_axis(snap.cells.view_of(), 2u64, n)?)
+        }
+    }
+
+    let flags = idx_mode
+    let vel_chunks: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(3u64)
+    let used_f16 = false
+    if compression == BnstCompression.Compact {
+        let f16_chunks: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(3u64)
+        let all_f16 = true
+        let f16_axis: u64 = 0u64
+        while f16_axis < 3u64 && all_f16 {
+            let col = bnst_velocity_column(snap.cells.view_of(), f16_axis, n)
+            match ba_fluid_gpu.codec.try_encode_f16_xor_shuf(col.view_of()) {
+                .Some(chunk) => f16_chunks.push(move chunk)
+                .None => all_f16 = false
+            }
+            f16_axis += 1u64
+        }
+        if all_f16 {
+            flags = flags | FLAG_VEL_F16
+            used_f16 = true
+            vel_chunks = move f16_chunks
+        }
+    }
+    if !used_f16 {
+        let face_axis: u64 = 0u64
+        while face_axis < 3u64 {
+            let col = bnst_velocity_column(snap.cells.view_of(), face_axis, n)
+            vel_chunks.push(ba_fluid_gpu.codec.encode_f32_xor_shuf(col.view_of()))
+            face_axis += 1u64
+        }
+    }
+    for chunk in move vel_chunks {
+        raw_chunks.push(move chunk)
+    }
+
+    let palette_map = Map.new<u32, u8>()
+    let palette_values: Vec<f32> = Vec.new<f32>()
+    let palette_overflow = false
+    for cell in snap.cells {
+        if !palette_overflow {
+            let occ = ba_fluid_gpu.clamp_f32(cell.occupancy, 0.0f32, 1.0f32)
+            let bits = std.f32.to_bits(occ)
+            if !palette_map.contains(bits) {
+                if palette_values.len() == 256u64 {
+                    palette_overflow = true
+                } else {
+                    let idx = palette_values.len().to_u8()
+                    palette_map.insert(bits, idx)
+                    palette_values.push(std.f32.from_bits(bits))
+                }
+            }
+        }
+    }
+    let occ_mode: u32 = 0u32
+    let palette_prefix: Vec<u8> = Vec.new<u8>()
+    if !palette_overflow {
+        occ_mode = OCC_MODE_PALETTE_U8
+        bnst_push_u16_le(mut palette_prefix, palette_values.len().to_u16())
+        for value in palette_values {
+            bnst_push_f32_le(mut palette_prefix, value)
+        }
+        let indices = ba_fluid_gpu.codec.try_vec_with_capacity<u8>(n, "BNST v2 palette indices")?
+        for cell in snap.cells {
+            let bits = std.f32.to_bits(ba_fluid_gpu.clamp_f32(cell.occupancy, 0.0f32, 1.0f32))
+            match palette_map.lookup(bits) {
+                .Some(v) => indices.push(v)
+                .None => fail ba_fluid_gpu.err_geom("BNST v2 palette lookup failed")
+            }
+        }
+        raw_chunks.push(indices)
+    } else if compression == BnstCompression.Compact {
+        occ_mode = OCC_MODE_QUANT_U8
+        let bytes = ba_fluid_gpu.codec.try_vec_with_capacity<u8>(n, "BNST v2 quantized occupancy")?
+        for cell in snap.cells {
+            let occ = ba_fluid_gpu.clamp_f32(cell.occupancy, 0.0f32, 1.0f32)
+            let q = std.f32.to_u8(std.f32.round(occ * 255.0f32))
+            bytes.push(q)
+        }
+        raw_chunks.push(bytes)
+    } else {
+        occ_mode = OCC_MODE_F32
+        let col = bnst_occupancy_column(snap.cells.view_of(), n)
+        raw_chunks.push(ba_fluid_gpu.codec.encode_f32_xor_shuf(col.view_of()))
+    }
+    flags = flags | (occ_mode << OCC_SHIFT)
+
+    let encoded: Vec<(u8, Vec<u8>)> = Vec.with_capacity<(u8, Vec<u8>)>(raw_chunks.len())
+    for raw in move raw_chunks {
+        let pair = ba_fluid_gpu.codec.encode_chunk(raw.view_of())
+        encoded.push(move pair)
+    }
+    let payload_len = palette_prefix.len()
+    for pair in encoded {
+        payload_len = bnst_checked_add_u64(payload_len, 1u64, "BNST v2 payload size overflows usize")?
+        payload_len = bnst_checked_add_u64(payload_len, 8u64, "BNST v2 payload size overflows usize")?
+        payload_len = bnst_checked_add_u64(payload_len, pair.1.len(), "BNST v2 payload size overflows usize")?
+    }
+    let total_len = bnst_checked_add_u64(BNST_HEADER_LEN, payload_len, "BNST v2 frame size overflows usize")?
+    let out = ba_fluid_gpu.codec.try_vec_with_capacity<u8>(total_len, "BNST v2 bytes")?
+    write_header_prefix(mut out, snap, BNST_VERSION_V2, flags)
+    bnst_reserve_checksum(mut out)
+    if encoded.is_empty() {
+        fail ba_fluid_gpu.err_geom("BNST v2 missing occupancy chunk")
+    }
+    let last_idx = encoded.len() - 1u64
+    let ci: u64 = 0u64
+    while ci < last_idx {
+        ba_fluid_gpu.codec.write_encoded_chunk(mut out, encoded[ci].0, encoded[ci].1.view_of())
+        ci += 1u64
+    }
+    out.push_bytes(palette_prefix.view_of())
+    ba_fluid_gpu.codec.write_encoded_chunk(mut out, encoded[last_idx].0, encoded[last_idx].1.view_of())
+    let checksum = bnst_checksum_of(out.view_of())
+    bnst_write_checksum(mut out, checksum)
+    out
+}
+
+/// Serialize one coarse snapshot into `BNST` v2 bytes in lossless mode.
+pub fn write_bnst_bytes(snap: CoarseSnapshot) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    write_bnst_v2_bytes(snap, BnstCompression.Lossless)?
+}
+
+/// Parse and strictly validate one `BNST` v2 snapshot.
+pub fn read_bnst_bytes(bytes: [u8]) -> CoarseSnapshot fails { ba_fluid_gpu.FluidError } {
+    if bytes.len() < BNST_HEADER_LEN {
+        fail ba_fluid_gpu.err_geom("BNST header truncated: need $BNST_HEADER_LEN bytes, found ${bytes.len()}")
+    }
+    if bytes[0] != 66u8 || bytes[1] != 78u8 || bytes[2] != 83u8 || bytes[3] != 84u8 {
+        fail ba_fluid_gpu.err_geom("not a BNST file: bad magic")
+    }
+    let version = bnst_read_u32(bytes, 4u64)?
+    if version != BNST_VERSION_V2 {
+        fail ba_fluid_gpu.err_geom("unsupported BNST version $version (only v2 is supported)")
+    }
+    read_bnst_v2_bytes(bytes)?
+}
+
+priv fn bnst_parse_transform(bytes: [u8]) -> ba_fluid_gpu.transform.DomainTransform {
+    ba_fluid_gpu.transform.DomainTransform {
+        origin: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, 56u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, 60u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, 64u64)),
+        ],
+        rotation: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, 68u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, 72u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, 76u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, 80u64)),
+        ],
+    }
+}
+
+priv fn bnst_linear_to_ijk(lin: u64, dims: [u32; 3], total: BnstTotalCells, frame: u32, index: u64) -> [u32; 3] fails { ba_fluid_gpu.FluidError } {
+    match total {
+        .Fits { total: tc } => {
+            if lin >= tc {
+                fail ba_fluid_gpu.err_geom("BNST v2 frame $frame cell $index linear index $lin is out of bounds for dims (${dims[0]}, ${dims[1]}, ${dims[2]})")
+            }
+        }
+        .Twice64 => {}
+        .Huge => {}
+    }
+    let nx = dims[0].to_u64()
+    let ny = dims[1].to_u64()
+    let i = lin % nx
+    let rem = lin / nx
+    let j = rem % ny
+    let k = rem / ny
+    [i.to_u32(), j.to_u32(), k.to_u32()]
+}
+
+priv fn bnst_decode_velocity(chunk: [u8], n: u64, vel_f16: bool, label: str) -> Vec<f32> fails { ba_fluid_gpu.FluidError } {
+    if vel_f16 {
+        return ba_fluid_gpu.codec.decode_f16_xor_shuf(chunk, n, label)?
+    }
+    ba_fluid_gpu.codec.decode_f32_xor_shuf(chunk, n, label)?
+}
+
+priv fn read_bnst_v2_bytes(bytes: [u8]) -> CoarseSnapshot fails { ba_fluid_gpu.FluidError } {
+    let flags = bnst_read_u32(bytes, 8u64)?
+    if (flags & NOT_KNOWN_FLAGS) != 0u32 {
+        fail ba_fluid_gpu.err_geom("unsupported BNST v2 flags $flags: unknown bits ${flags & NOT_KNOWN_FLAGS}")
+    }
+    let idx_mode = flags & IDX_MODE_MASK
+    if idx_mode == IDX_MODE_INVALID {
+        fail ba_fluid_gpu.err_geom("invalid BNST v2 index mode $idx_mode")
+    }
+    let occ_mode = (flags & OCC_MODE_MASK) >> OCC_SHIFT
+    if occ_mode == OCC_MODE_INVALID {
+        fail ba_fluid_gpu.err_geom("invalid BNST v2 occupancy mode $occ_mode")
+    }
+    let vel_f16 = (flags & FLAG_VEL_F16) != 0u32
+
+    let frame = bnst_read_u32(bytes, 12u64)?
+    let time_s = bnst_read_f64(bytes, 16u64)?
+    let dt = bnst_read_f32(bytes, 24u64)?
+    let dx = bnst_read_f32(bytes, 28u64)?
+    let dims = [
+        bnst_read_u32(bytes, 32u64)?,
+        bnst_read_u32(bytes, 36u64)?,
+        bnst_read_u32(bytes, 40u64)?,
+    ]
+    let local_min = [
+        bnst_read_f32(bytes, 44u64)?,
+        bnst_read_f32(bytes, 48u64)?,
+        bnst_read_f32(bytes, 52u64)?,
+    ]
+    let transform = bnst_parse_transform(bytes)
+    let cell_count = bnst_read_u64(bytes, 84u64)?
+
+    validate_header(frame, time_s, dt, dx, dims, local_min, transform)?
+
+    if cell_count == 0u64 {
+        if flags != 0u32 {
+            fail ba_fluid_gpu.err_geom("BNST v2 frame $frame has zero cells but nonzero flags $flags")
+        }
+        if bytes.len() != BNST_HEADER_LEN {
+            if bytes.len() < BNST_HEADER_LEN {
+                fail ba_fluid_gpu.err_geom("BNST v2 frame $frame truncated: empty snapshot requires $BNST_HEADER_LEN bytes, found ${bytes.len()}")
+            }
+            fail ba_fluid_gpu.err_geom("BNST v2 frame $frame has trailing bytes: empty snapshot requires $BNST_HEADER_LEN bytes, found ${bytes.len()}")
+        }
+        if !bnst_checksum_matches(bytes) {
+            fail ba_fluid_gpu.err_geom("BNST v2 frame $frame checksum mismatch")
+        }
+        return CoarseSnapshot {
+            frame: frame,
+            time_s: time_s,
+            dt: dt,
+            dx: dx,
+            dims: dims,
+            local_min: local_min,
+            transform: transform,
+            cells: Vec.new<CoarseCell>(),
+        }
+    }
+
+    if !bnst_checksum_matches(bytes) {
+        fail ba_fluid_gpu.err_geom("BNST v2 frame $frame checksum mismatch")
+    }
+
+    let n = cell_count
+    let total_cells = bnst_total_cells(dims)
+    let idx_chunk_count: u64 = if idx_mode == IDX_IJK_U32 { 3u64 } else { 1u64 }
+    let idx_elem_len: u64 = if idx_mode == IDX_LINEAR_U64 { 8u64 } else { 4u64 }
+    let idx_expected = bnst_checked_mul_u64(n, idx_elem_len, "BNST v2 frame $frame index chunk size overflows usize")?
+    let vel_elem_len: u64 = if vel_f16 { 2u64 } else { 4u64 }
+    let vel_expected = bnst_checked_mul_u64(n, vel_elem_len, "BNST v2 frame $frame velocity chunk size overflows usize")?
+    let occ_expected: u64 = 0u64
+    if occ_mode == OCC_MODE_PALETTE_U8 || occ_mode == OCC_MODE_QUANT_U8 {
+        occ_expected = n
+    } else if occ_mode == OCC_MODE_F32 {
+        occ_expected = bnst_checked_mul_u64(n, 4u64, "BNST v2 frame $frame occupancy chunk size overflows usize")?
+    } else {
+        fail ba_fluid_gpu.err_geom("invalid BNST v2 occupancy mode $occ_mode")
+    }
+
+    let offset: u64 = BNST_HEADER_LEN
+    let index_chunks: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(idx_chunk_count)
+    let ci: u64 = 0u64
+    while ci < idx_chunk_count {
+        let chunk = ba_fluid_gpu.codec.read_chunk_slice(bytes, mut offset, "BNST index chunk")?
+        let decoded = ba_fluid_gpu.codec.decode_chunk_exact(chunk.0, chunk.1, idx_expected, "BNST index chunk")?
+        index_chunks.push(move decoded)
+        ci += 1u64
+    }
+    let vel_chunks: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(3u64)
+    let vi: u64 = 0u64
+    while vi < 3u64 {
+        let chunk = ba_fluid_gpu.codec.read_chunk_slice(bytes, mut offset, "BNST velocity chunk")?
+        let decoded = ba_fluid_gpu.codec.decode_chunk_exact(chunk.0, chunk.1, vel_expected, "BNST velocity chunk")?
+        vel_chunks.push(move decoded)
+        vi += 1u64
+    }
+    let palette_entries: Vec<f32> = Vec.new<f32>()
+    if occ_mode == OCC_MODE_PALETTE_U8 {
+        let palette_len = ba_fluid_gpu.codec.read_u16_le(bytes, mut offset, "BNST palette length")?.to_u64()
+        if palette_len < 1u64 || palette_len > 256u64 {
+            fail ba_fluid_gpu.err_geom("BNST v2 frame $frame has invalid palette length $palette_len (must be 1..=256)")
+        }
+        let pi: u64 = 0u64
+        while pi < palette_len {
+            let value = ba_fluid_gpu.codec.read_f32_le(bytes, mut offset, "BNST palette entry")?
+            if !std.f32.is_finite(value) || value < 0.0f32 || value > 1.0f32 + OCCUPANCY_EPS {
+                fail ba_fluid_gpu.err_geom("BNST v2 frame $frame palette entry $pi value $value is outside [0, 1]")
+            }
+            palette_entries.push(ba_fluid_gpu.clamp_f32(value, 0.0f32, 1.0f32))
+            pi += 1u64
+        }
+    }
+    let occ_chunk = ba_fluid_gpu.codec.read_chunk_slice(bytes, mut offset, "BNST occupancy chunk")?
+    if offset != bytes.len() {
+        let extra = if bytes.len() > offset { bytes.len() - offset } else { 0u64 }
+        fail ba_fluid_gpu.err_geom("BNST v2 frame $frame has $extra trailing bytes")
+    }
+    let occ_decoded = ba_fluid_gpu.codec.decode_chunk_exact(occ_chunk.0, occ_chunk.1, occ_expected, "BNST occupancy chunk")?
+
+    let idx_u32: Vec<u32> = Vec.new<u32>()
+    let idx_u64: Vec<u64> = Vec.new<u64>()
+    let xs: Vec<u32> = Vec.new<u32>()
+    let ys: Vec<u32> = Vec.new<u32>()
+    let zs: Vec<u32> = Vec.new<u32>()
+    if idx_mode == IDX_LINEAR_U32 {
+        idx_u32 = ba_fluid_gpu.codec.decode_u32_delta_shuf(index_chunks[0].view_of(), n, "BNST index")?
+    } else if idx_mode == IDX_LINEAR_U64 {
+        idx_u64 = ba_fluid_gpu.codec.decode_u64_delta_shuf(index_chunks[0].view_of(), n, "BNST index")?
+    } else if idx_mode == IDX_IJK_U32 {
+        xs = ba_fluid_gpu.codec.decode_u32_delta_shuf(index_chunks[0].view_of(), n, "BNST index i")?
+        ys = ba_fluid_gpu.codec.decode_u32_delta_shuf(index_chunks[1].view_of(), n, "BNST index j")?
+        zs = ba_fluid_gpu.codec.decode_u32_delta_shuf(index_chunks[2].view_of(), n, "BNST index k")?
+    } else {
+        fail ba_fluid_gpu.err_geom("invalid BNST v2 index mode $idx_mode")
+    }
+
+    let vel_x = bnst_decode_velocity(vel_chunks[0].view_of(), n, vel_f16, "BNST velocity x")?
+    let vel_y = bnst_decode_velocity(vel_chunks[1].view_of(), n, vel_f16, "BNST velocity y")?
+    let vel_z = bnst_decode_velocity(vel_chunks[2].view_of(), n, vel_f16, "BNST velocity z")?
+
+    let occ_f32: Vec<f32> = Vec.new<f32>()
+    let occ_u8: Vec<u8> = Vec.new<u8>()
+    if occ_mode == OCC_MODE_PALETTE_U8 {
+        let oi: u64 = 0u64
+        while oi < occ_decoded.len() {
+            let palette_index = occ_decoded[oi]
+            if palette_index.to_u64() >= palette_entries.len() {
+                fail ba_fluid_gpu.err_geom("BNST v2 frame $frame cell $oi palette index $palette_index is out of bounds for palette length ${palette_entries.len()}")
+            }
+            oi += 1u64
+        }
+        occ_u8 = move occ_decoded
+    } else if occ_mode == OCC_MODE_QUANT_U8 {
+        occ_u8 = move occ_decoded
+    } else {
+        occ_f32 = ba_fluid_gpu.codec.decode_f32_xor_shuf(occ_decoded.view_of(), n, "BNST occupancy")?
+    }
+
+    let cells = ba_fluid_gpu.codec.try_vec_with_capacity<CoarseCell>(n, "BNST cells")?
+    let index: u64 = 0u64
+    while index < n {
+        let ijk: [u32; 3] = [0u32, 0u32, 0u32]
+        if idx_mode == IDX_LINEAR_U32 {
+            ijk = bnst_linear_to_ijk(idx_u32[index].to_u64(), dims, total_cells, frame, index)?
+        } else if idx_mode == IDX_LINEAR_U64 {
+            ijk = bnst_linear_to_ijk(idx_u64[index], dims, total_cells, frame, index)?
+        } else {
+            ijk = [xs[index], ys[index], zs[index]]
+        }
+        let vel_world = [vel_x[index], vel_y[index], vel_z[index]]
+        let occupancy: f32 = 0.0f32
+        if occ_mode == OCC_MODE_PALETTE_U8 {
+            occupancy = palette_entries[occ_u8[index].to_u64()]
+        } else if occ_mode == OCC_MODE_QUANT_U8 {
+            occupancy = occ_u8[index].to_f32() / 255.0f32
+        } else {
+            occupancy = occ_f32[index]
+        }
+        let cell = CoarseCell {
+            ijk: ijk,
+            vel_world: vel_world,
+            occupancy: occupancy,
+        }
+        validate_cell(frame, index, cell, dims)?
+        cell.occupancy = ba_fluid_gpu.clamp_f32(cell.occupancy, 0.0f32, 1.0f32)
+        cells.push(cell)
+        index += 1u64
+    }
+
+    CoarseSnapshot {
+        frame: frame,
+        time_s: time_s,
+        dt: dt,
+        dx: dx,
+        dims: dims,
+        local_min: local_min,
+        transform: transform,
+        cells: cells,
+    }
+}
+
+/// Write a coarse snapshot to disk as `BNST` v2 in lossless mode.
+pub fn write_bnst_file(path: str, snap: CoarseSnapshot) -> () needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let bytes = write_bnst_bytes(snap)?
+    let _ = std.sys.Fs.write(path, bytes) catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+}
+
+/// Write a coarse snapshot to disk as `BNST` v2 with the given compression mode.
+pub fn write_bnst_v2_file(path: str, snap: CoarseSnapshot, compression: BnstCompression) -> () needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let bytes = write_bnst_v2_bytes(snap, compression)?
+    let _ = std.sys.Fs.write(path, bytes) catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+}
+
+/// Read and validate a coarse snapshot from disk.
+pub fn read_bnst_file(path: str) -> CoarseSnapshot needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    read_bnst_bytes(bytes.view_of())?
+}
+
+priv fn bnst_splitmix64(seed: u64) -> u64 {
+    let state = std.u64.wrapping_add(seed, 0x9E3779B97F4A7C15u64)
+    let z1 = std.u64.wrapping_mul(state ^ (state >> 30u64), 0xBF58476D1CE4E5B9u64)
+    let z2 = std.u64.wrapping_mul(z1 ^ (z1 >> 27u64), 0x94D049BB133111EBu64)
+    z2 ^ (z2 >> 31u64)
+}
+
+priv fn bnst_unit_from_bits(bits: u64) -> f32 {
+    (bits >> 40u64).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+/// Build a coarse snapshot from local-space particles, skipping dead ones.
+/// Cells store mean world-space velocity and occupancy `min(count / ppc, 1)`,
+/// sorted by `(k, j, i)` for byte-deterministic output.
+pub fn build_from_particles(
+    frame: u32,
+    time_s: f64,
+    dt: f32,
+    dx: f32,
+    dims: [u32; 3],
+    local_min: [f32; 3],
+    transform: ba_fluid_gpu.transform.DomainTransform,
+    particles_local: [ba_fluid_gpu.GpuParticle],
+    ppc: u32,
+) -> CoarseSnapshot {
+    let inv_dx = if std.f32.is_finite(dx) && dx > 0.0f32 {
+        1.0f32 / dx
+    } else {
+        0.0f32
+    }
+    let ppc_eff: u32 = if ppc > 1u32 { ppc } else { 1u32 }
+    let ppc_f = ppc_eff.to_f32()
+    let accum = Map.new<(u32, u32, u32), (u32, [f64; 3])>()
+    if inv_dx > 0.0f32 {
+        for particle in particles_local {
+            if (std.f32.to_bits(particle.c2_flags[3]) & 1u32) == 0u32 {
+                continue
+            }
+            let p = [particle.pos_mass[0], particle.pos_mass[1], particle.pos_mass[2]]
+            if !bnst_finite3(p) {
+                continue
+            }
+            let cell = [0u32, 0u32, 0u32]
+            let inside = true
+            let axis: u32 = 0u32
+            while axis < 3u32 {
+                let a = axis.to_u64()
+                let g = std.f32.floor((p[a] - local_min[a]) * inv_dx)
+                if !std.f32.is_finite(g) || g < 0.0f32 || g >= dims[a].to_f32() {
+                    inside = false
+                    axis = 3u32
+                } else {
+                    cell[a] = std.f32.to_u32(g)
+                    axis += 1u32
+                }
+            }
+            if !inside {
+                continue
+            }
+            let key = (cell[0], cell[1], cell[2])
+            let entry = accum.lookup(key) ?? (0u32, [0.0f64, 0.0f64, 0.0f64])
+            let count = entry.0 + 1u32
+            let sum = entry.1
+            let va: u32 = 0u32
+            while va < 3u32 {
+                let a = va.to_u64()
+                let v = particle.vel_vol[a]
+                if std.f32.is_finite(v) {
+                    sum[a] += v.to_f64()
+                }
+                va += 1u32
+            }
+            accum.insert(key, (count, sum))
+        }
+    }
+
+    let cells: Vec<CoarseCell> = Vec.with_capacity<CoarseCell>(accum.len())
+    for pair in accum.into_entries() {
+        let ijk_key = pair.0
+        let entry = pair.1
+        let count = entry.0
+        let vel_sum = entry.1
+        let denom: u32 = if count > 1u32 { count } else { 1u32 }
+        let inv_count = 1.0f64 / denom.to_f64()
+        let vel_local = [
+            (vel_sum[0] * inv_count).to_f32(),
+            (vel_sum[1] * inv_count).to_f32(),
+            (vel_sum[2] * inv_count).to_f32(),
+        ]
+        cells.push(CoarseCell {
+            ijk: [ijk_key.0, ijk_key.1, ijk_key.2],
+            vel_world: transform.dir_local_to_world(vel_local),
+            occupancy: ba_fluid_gpu.clamp_f32(count.to_f32() / ppc_f, 0.0f32, 1.0f32),
+        })
+    }
+    cells.sort_by { a, b => (a.ijk[2], a.ijk[1], a.ijk[0]).cmp((b.ijk[2], b.ijk[1], b.ijk[0])) }
+
+    CoarseSnapshot {
+        frame: frame,
+        time_s: time_s,
+        dt: dt,
+        dx: dx,
+        dims: dims,
+        local_min: local_min,
+        transform: transform,
+        cells: cells,
+    }
+}
+
+/// Relax boundary-band particle velocities toward the coarse field and seed
+/// under-filled cells in the outer shell of the child domain. Only the outer
+/// `min(band_cells, 2)` shell is visited so cost scales with surface area.
+pub fn apply_boundary_feed(
+    coarse: CoarseField,
+    child_local_min: [f32; 3],
+    child_dims: [u32; 3],
+    child_dx: f32,
+    child_transform: ba_fluid_gpu.transform.DomainTransform,
+    band_cells: u32,
+    relax_rate: f32,
+    ppc: u32,
+    mut particles_local: Vec<ba_fluid_gpu.GpuParticle>,
+    seed: u64,
+    frame: u32,
+    rest_density: f32,
+) -> (Vec<ba_fluid_gpu.GpuParticle>, NestedFeedStats) {
+    let stats = NestedFeedStats.default()
+    let seeded: Vec<ba_fluid_gpu.GpuParticle> = Vec.new<ba_fluid_gpu.GpuParticle>()
+    if !std.f32.is_finite(child_dx) || child_dx <= 0.0f32 {
+        return (move seeded, stats)
+    }
+    let band = band_cells.to_f32()
+
+    if band_cells > 0u32 {
+        let relax = if std.f32.is_finite(relax_rate) {
+            ba_fluid_gpu.clamp_f32(relax_rate, 0.0f32, 1.0f32)
+        } else {
+            0.0f32
+        }
+        for particle in mut particles_local {
+            if (std.f32.to_bits(particle.c2_flags[3]) & 1u32) == 0u32 {
+                continue
+            }
+            let p = [particle.pos_mass[0], particle.pos_mass[1], particle.pos_mass[2]]
+            if !bnst_finite3(p) {
+                continue
+            }
+            let nearest = std.f32.INFINITY
+            let axis: u32 = 0u32
+            while axis < 3u32 {
+                let a = axis.to_u64()
+                let min_face = (p[a] - child_local_min[a]) / child_dx
+                let max_face = ((child_local_min[a] + child_dims[a].to_f32() * child_dx) - p[a]) / child_dx
+                nearest = std.f32.min(nearest, std.f32.min(min_face, max_face))
+                axis += 1u32
+            }
+            if nearest >= band {
+                continue
+            }
+            let d = std.f32.max(nearest, 0.0f32)
+            let pos_world = child_transform.point_local_to_world(p)
+            let sampled = coarse.sample_world(pos_world)
+            let vel_world = sampled.0
+            let occ = sampled.1
+            if occ <= 0.05f32 {
+                continue
+            }
+            let t = ba_fluid_gpu.clamp_f32((band - d) / band, 0.0f32, 1.0f32)
+            let w = relax * t * t * (3.0f32 - 2.0f32 * t)
+            if w <= 0.0f32 {
+                continue
+            }
+            let target = child_transform.dir_world_to_local(vel_world)
+            let va: u32 = 0u32
+            while va < 3u32 {
+                let a = va.to_u64()
+                let current = particle.vel_vol[a]
+                if std.f32.is_finite(current) {
+                    particle.vel_vol[a] = current + (target[a] - current) * w
+                } else {
+                    particle.vel_vol[a] = target[a] * w
+                }
+                va += 1u32
+            }
+            stats.relaxed_particles += 1u64
+        }
+    }
+
+    let shell: u32 = if band_cells < 2u32 { band_cells } else { 2u32 }
+    if shell == 0u32 || child_dims[0] == 0u32 || child_dims[1] == 0u32 || child_dims[2] == 0u32 {
+        return (move seeded, stats)
+    }
+
+    let counts = Map.new<(u32, u32, u32), u64>()
+    for particle in particles_local {
+        if (std.f32.to_bits(particle.c2_flags[3]) & 1u32) == 0u32 {
+            continue
+        }
+        let p = [particle.pos_mass[0], particle.pos_mass[1], particle.pos_mass[2]]
+        if !bnst_finite3(p) {
+            continue
+        }
+        let cell = [0u32, 0u32, 0u32]
+        let inside = true
+        let axis: u32 = 0u32
+        while axis < 3u32 {
+            let a = axis.to_u64()
+            let g = std.f32.floor((p[a] - child_local_min[a]) / child_dx)
+            if !std.f32.is_finite(g) || g < 0.0f32 || g >= child_dims[a].to_f32() {
+                inside = false
+                axis = 3u32
+            } else {
+                cell[a] = std.f32.to_u32(g)
+                axis += 1u32
+            }
+        }
+        if inside {
+            let key = (cell[0], cell[1], cell[2])
+            let cur = counts.lookup(key) ?? 0u64
+            counts.insert(key, cur + 1u64)
+        }
+    }
+
+    let ppc_eff: u32 = if ppc > 1u32 { ppc } else { 1u32 }
+    let ppc_f = ppc_eff.to_f32()
+    let dx64 = child_dx.to_f64()
+    let cube = dx64 * dx64 * dx64
+    let ppc64 = ppc_eff.to_f64()
+    let mass = if std.f32.is_finite(rest_density) && rest_density > 0.0f32 {
+        (rest_density.to_f64() * cube / ppc64).to_f32()
+    } else {
+        0.0f32
+    }
+    let rest_volume = (cube / ppc64).to_f32()
+    let seed_frame = seed ^ std.u64.wrapping_mul(frame.to_u64(), 0x9E3779B97F4A7C15u64)
+
+    for k in 0u32..child_dims[2] {
+        for j in 0u32..child_dims[1] {
+            for i in 0u32..child_dims[0] {
+                let interior = i >= shell
+                    && i < std.u32.saturating_sub(child_dims[0], shell)
+                    && j >= shell
+                    && j < std.u32.saturating_sub(child_dims[1], shell)
+                    && k >= shell
+                    && k < std.u32.saturating_sub(child_dims[2], shell)
+                if interior {
+                    continue
+                }
+                let ijk = (i, j, k)
+                let cell_center = [
+                    child_local_min[0] + (i.to_f32() + 0.5f32) * child_dx,
+                    child_local_min[1] + (j.to_f32() + 0.5f32) * child_dx,
+                    child_local_min[2] + (k.to_f32() + 0.5f32) * child_dx,
+                ]
+                let world = child_transform.point_local_to_world(cell_center)
+                let sampled = coarse.sample_world(world)
+                let vel_world = sampled.0
+                let occ = sampled.1
+                if occ <= 0.15f32 {
+                    continue
+                }
+                let target = std.f32.to_u64(std.f32.round(occ * ppc_f))
+                let current = counts.lookup(ijk) ?? 0u64
+                if current >= target {
+                    continue
+                }
+                let deficit = target - current
+                let vel_local = child_transform.dir_world_to_local(vel_world)
+                let cell_base = (seed_frame
+                    ^ std.u64.wrapping_mul(i.to_u64(), 0xD1B54A32D192ED03u64))
+                    ^ (std.u64.wrapping_mul(j.to_u64(), 0x94D049BB133111EBu64)
+                    ^ std.u64.wrapping_mul(k.to_u64(), 0xBF58476D1CE4E5B9u64))
+                let cell_min = [
+                    child_local_min[0] + i.to_f32() * child_dx,
+                    child_local_min[1] + j.to_f32() * child_dx,
+                    child_local_min[2] + k.to_f32() * child_dx,
+                ]
+                let ordinal: u64 = 0u64
+                while ordinal < deficit {
+                    let key_ord = cell_base ^ std.u64.wrapping_mul(ordinal, 0x9E3779B97F4A7C15u64)
+                    let pos = [0.0f32, 0.0f32, 0.0f32]
+                    let ia: u64 = 0u64
+                    while ia < 3u64 {
+                        let key = key_ord ^ std.u64.wrapping_mul(ia + 1u64, 0x165667B19E3779F9u64)
+                        let frac = bnst_unit_from_bits(bnst_splitmix64(key))
+                        pos[ia] = cell_min[ia] + frac * child_dx
+                        ia += 1u64
+                    }
+                    seeded.push(ba_fluid_gpu.GpuParticle {
+                        pos_mass: [pos[0], pos[1], pos[2], mass],
+                        vel_vol: [vel_local[0], vel_local[1], vel_local[2], rest_volume],
+                        c0_wet: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                        c1_age: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                        c2_flags: [0.0f32, 0.0f32, 0.0f32, std.f32.from_bits(1u32)],
+                    })
+                    ordinal += 1u64
+                }
+                stats.seeded_particles += deficit
+            }
+        }
+    }
+    (move seeded, stats)
+}

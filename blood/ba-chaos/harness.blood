@@ -1,0 +1,1449 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Faithful port of crates/ba-chaos/src/lib.rs: out-of-process render-farm fault
+// runner harness, scenario dispatch, report writer and harness entry point.
+
+priv const HN_HOLD_INVITE_SESSION: str = "chaos-hold"
+priv const HN_HOLD_INVITE_RENEW_AFTER_NS: u64 = 120000000000u64
+priv const HN_MAX_INVITE_LIFETIME_S: u64 = 86400u64
+
+pub fn hold_invite_ttl_s(timeout_s: u64) -> u64 {
+    if timeout_s < 60u64 {
+        60u64
+    } else if timeout_s > HN_MAX_INVITE_LIFETIME_S {
+        HN_MAX_INVITE_LIFETIME_S
+    } else {
+        timeout_s
+    }
+}
+
+pub fn status_published_at_ms(rt: str) -> Option<u64> needs { std.sys.Fs } {
+    let path = path_join2(rt, "farm", "status.json")
+    let bytes_res: Result<Vec<u8>, ChaosError> = try { .Ok(fs_read(path)?) } catch { e => .Err(e) }
+    let bytes = match bytes_res {
+        .Ok(b) => b
+        .Err(_) => { return .None }
+    }
+    let doc_res: Result<std.json.Value, ChaosError> = try { .Ok(j_parse_bytes(bytes)?) } catch { e => .Err(e) }
+    let doc = match doc_res {
+        .Ok(v) => v
+        .Err(_) => { return .None }
+    }
+    match j_get(doc, "snapshot") {
+        .Some(sv) => {
+            match j_str_at(sv, "role") {
+                .Some(r) => {
+                    if r != "home" {
+                        return .None
+                    }
+                }
+                .None => { return .None }
+            }
+        }
+        .None => { return .None }
+    }
+    j_u64_at(doc, "published_at_ms")
+}
+
+pub fn is_transient_watch_error(err: ChaosError) -> bool {
+    match err.io_kind {
+        .ConnectionRefused => true
+        .NotFound => true
+        .ConnectionReset => true
+        .UnexpectedEof => true
+        .BrokenPipe => true
+        _ => false
+    }
+}
+
+pub fn check_until(deadline_ns: u64) -> () needs { ChaosOs } fails { ChaosError } {
+    if os_is_interrupted() {
+        fail cerr("interrupted")
+    }
+    if now_mono_ns() >= deadline_ns {
+        fail cerr("run deadline reached")
+    }
+}
+
+pub fn ready_status(s: std.json.Value, expected_ids: [str]) -> bool fails { ChaosError } {
+    let workers_is_arr = false
+    let arr = Vec.new<std.json.Value>()
+    let workers_opt = j_get(s, "workers")
+    if workers_opt is .Some(wv) {
+        if wv is .List { items, .. } {
+            workers_is_arr = true
+            let i = 0u64
+            while i < items.len() {
+                arr.push(items[i].clone())
+                i = i + 1u64
+            }
+        }
+    }
+    if workers_is_arr {
+        let all_idle = true
+        for id in expected_ids {
+            let found = false
+            let j = 0u64
+            while j < arr.len() {
+                let w = arr[j].clone()
+                let wid = j_str_at(w, "id")
+                let wstate = j_str_at(w, "state")
+                if wid is .Some(a) && wstate is .Some(b) {
+                    if a == id && b == "idle" {
+                        found = true
+                    }
+                }
+                j = j + 1u64
+            }
+            if !found {
+                all_idle = false
+            }
+        }
+        if all_idle {
+            return true
+        }
+    }
+    if j_str_at(s, "reason") is .Some(reason) {
+        if reason == "abi_mismatch" || reason == "no_sandbox" || reason == "revoked" {
+            fail cerr("Home refused worker registration (${reason}): ${j_encode(s)}")
+        }
+    }
+    if workers_is_arr {
+        for w in arr {
+            let wid_opt = j_str_at(w, "id")
+            if wid_opt is .Some(wid) {
+                let expected = false
+                for id in expected_ids {
+                    if id == wid {
+                        expected = true
+                    }
+                }
+                if expected {
+                    if j_str_at(w, "reason") is .Some(reason) {
+                        if reason == "abi_mismatch" || reason == "no_sandbox" || reason == "revoked" {
+                            fail cerr("worker ${wid} refused (${reason}): ${j_encode(w)}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub struct Render {
+    pub proc: Process
+    pub deadline_ns: u64
+}
+
+pub fn Render.finished(mut r: Render) -> bool needs { ChaosOs } fails { ChaosError } {
+    check_until(r.deadline_ns)?
+    match Process.try_wait(mut r.proc)? {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+pub fn Render.wait(mut r: Render, deadline_ns: u64) -> std.json.Value needs { ChaosOs } fails { ChaosError } {
+    let text = Process.wait(mut r.proc, deadline_ns)?
+    let parsed = try {
+        j_parse(text)?
+    } catch {
+        e => fail cerr_ctx("invalid render receipt", e)
+    }
+    parsed
+}
+
+pub fn Render.close(mut r: Render) needs { ChaosOs } {
+    if r.proc.child.handle < 0i64 {
+        return
+    }
+    let p = r.proc
+    p.kill()
+    let res: Result<bool, ChaosError> = try {
+        let _ = p.child.wait()?
+        Result.Ok(true)
+    } catch {
+        ChaosError { .. } => Result.Ok(false)
+    }
+    let _ = res
+    p.close()
+    r.proc = p
+}
+
+pub struct Harness {
+    pub cfg: Config
+    pub root: str
+    pub private_dir: str
+    pub rt: str
+    pub state_dir: str
+    pub daemon: str
+    pub home_id: str
+    pub deadline_ns: u64
+    pub store: bool
+    pub workers: Vec<Lane>
+    pub viewers: Vec<Viewer>
+    pub hold_invite: Option<str>
+    pub hold_issued_ns: u64
+    pub keep_private: bool
+    pub cleaned: bool
+    pub closed: bool
+    pub home_broker: Option<ChildProc>
+    pub cloud_pending: bool
+}
+
+pub struct ChaosReport {
+    pub checks: Vec<std.json.Value>
+    pub failures: u64
+}
+
+pub fn ChaosReport.new() -> ChaosReport {
+    ChaosReport { checks: Vec.new<std.json.Value>(), failures: 0u64 }
+}
+
+pub fn ChaosReport.record(mut r: ChaosReport, name: str, result: Result<std.json.Value, ChaosError>) needs { std.sys.Stdio } {
+    let row = j_obj()
+    j_set(mut row, "scenario", j_str(name))
+    match result {
+        .Ok(measurements) => {
+            j_set(mut row, "status", j_str("pass"))
+            j_set(mut row, "measurements", measurements.clone())
+        }
+        .Err(e) => {
+            r.failures = r.failures + 1u64
+            std.sys.Stdio.eprintln("${name}: ${e.message}")
+            j_set(mut row, "status", j_str("fail"))
+            j_set(mut row, "error", j_str(e.message))
+        }
+    }
+    r.checks.push(row)
+}
+
+pub fn ChaosReport.write(r: ChaosReport, root: str) -> () needs { std.sys.Fs } fails { ChaosError } {
+    let report = j_obj()
+    let checks_arr = j_arr()
+    for row in r.checks {
+        j_push(mut checks_arr, row.clone())
+    }
+    j_set(mut report, "checks", checks_arr)
+    j_set(mut report, "failures", j_u64(r.failures))
+    fs_write_text(path_join(root.clone(), "report.json"), j_encode_pretty(report))?
+    let md = "# Farm fault report\n\n|Scenario|Result|Evidence|\n|---|---|---|\n"
+    for row in r.checks {
+        let scenario = j_str_at(row, "scenario") ?? ""
+        let status = j_str_at(row, "status") ?? ""
+        let data_val: std.json.Value = match j_get(row, "error") {
+            .Some(v) => v
+            .None => match j_get(row, "measurements") {
+                .Some(v) => v
+                .None => j_null()
+            }
+        }
+        let data = j_encode(data_val)
+        let a = std.text.replace(data, "|", r#"\|"#)
+        let b = std.text.replace(a, "\n", " ")
+        md.push("|${scenario}|${status}|${b}|\n")
+    }
+    fs_write_text(path_join(root, "report.md"), md)?
+}
+
+priv fn hn_find_lane(h: Harness, host: str) -> u64 fails { ChaosError } {
+    let i = 0u64
+    while i < h.workers.len() {
+        if h.workers[i].worker.host == host {
+            return i
+        }
+        i = i + 1u64
+    }
+    fail cerr("no paired UI route")
+}
+
+priv fn hn_opt_str_debug(v: Option<str>) -> str {
+    match v {
+        .None => "None"
+        .Some(s) => "Some(${s})"
+    }
+}
+
+pub fn Harness.new(cfg: Config, root: str) -> Harness needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let timeout_ns = if cfg.run.timeout_s > std.u64.MAX / 1000000000u64 { std.u64.MAX } else { cfg.run.timeout_s * 1000000000u64 }
+    let now = now_mono_ns()
+    let deadline_ns = if now > std.u64.MAX - timeout_ns { std.u64.MAX } else { now + timeout_ns }
+    let raw_private = fs_mkdtemp(cfg.home.workdir, "ba-cm-")?
+    let base = try {
+        path_canonical(raw_private)?
+    } catch {
+        ChaosError { .. } => raw_private.clone()
+    }
+    let rt = path_join(base.clone(), "rt")
+    let state_dir = path_join(base.clone(), "state")
+    let dirs = Vec.new<str>()
+    dirs.push("rt")
+    dirs.push("state")
+    dirs.push("baku")
+    dirs.push("tmp")
+    for sub in dirs {
+        fs_mkdir_all(path_join(base, sub))?
+    }
+    let loopback = cfg.providers.len() == 0u64
+    if loopback {
+        for w in cfg.workers {
+            if w.transport != "local" {
+                loopback = false
+            }
+        }
+    }
+    let workers = Vec.new<Lane>()
+    for w in cfg.workers {
+        let lane_res: Result<Lane, ChaosError> = try {
+            Result.Ok(Lane.prepare(w, loopback, deadline_ns)?)
+        } catch {
+            e => .Err(e)
+        }
+        match lane_res {
+            .Ok(lane) => { workers.push(lane) }
+            .Err(e) => {
+                for l in mut workers {
+                    let _ = try { Lane.cleanup(l)?; true } catch { ChaosError { .. } => false }
+                }
+                fs_remove_tree(base.clone())
+                fail e
+            }
+        }
+    }
+    let grants = j_obj()
+    let wi: u64 = 0u64
+    while wi < workers.len() {
+        let lane_host = workers[wi].worker.host.clone()
+        let lane_id = workers[wi].id.clone()
+        let need = false
+        for w in cfg.watchers {
+            if w.kind != "unix" && w.host == lane_host {
+                need = true
+            }
+        }
+        if need {
+            j_set(mut grants, lane_id, j_str("watch"))
+        }
+        wi = wi + 1u64
+    }
+    let prep_res: Result<bool, ChaosError> = try {
+        let policy = j_obj()
+        j_set(mut policy, "device", j_str(cfg.home.device.clone()))
+        j_set(mut policy, "loopback", j_bool(loopback))
+        j_set(mut policy, "relay", j_bool(cfg.providers.len() > 0u64))
+        j_set(mut policy, "farm_peers", grants)
+        fs_write_text(path_join2(base.clone(), "baku", "farm-policy.json"), j_encode(policy))?
+        let cfg_doc = j_obj()
+        j_set(mut cfg_doc, "farm", j_bool(true))
+        j_set(mut cfg_doc, "cycles_device", j_str(cfg.home.device.clone()))
+        fs_write_text(path_join2(base.clone(), "baku", "config.json"), j_encode(cfg_doc))?
+        Result.Ok(true)
+    } catch {
+        e => .Err(e)
+    }
+    match prep_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            for l in mut workers {
+                let _ = try { Lane.cleanup(l)?; true } catch { ChaosError { .. } => false }
+            }
+            fs_remove_tree(base.clone())
+            fail e
+        }
+    }
+    let daemon = resolve_local_daemon(cfg.home.ba_bin)?
+    let h = Harness {
+        cfg: cfg.clone(),
+        root: root.clone(),
+        private_dir: base.clone(),
+        rt: rt,
+        state_dir: state_dir,
+        daemon: daemon,
+        home_id: "",
+        deadline_ns: deadline_ns,
+        store: false,
+        workers: workers,
+        viewers: Vec.new<Viewer>(),
+        hold_invite: .None,
+        hold_issued_ns: 0u64,
+        keep_private: false,
+        cleaned: false,
+        closed: false,
+        home_broker: .None,
+        cloud_pending: false,
+    }
+    let init_res: Result<bool, ChaosError> = try {
+        hn_init(mut h)?
+        Result.Ok(true)
+    } catch {
+        e => .Err(e)
+    }
+    match init_res {
+        .Ok(_) => h
+        .Err(e) => {
+            let _ = try { let _ = h.cleanup()?; true } catch { ChaosError { .. } => false }
+            fail e
+        }
+    }
+}
+
+priv fn hn_init(mut h: Harness) -> () needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let i = 0u64
+    while i < h.workers.len() {
+        let id = h.workers[i].id.clone()
+        let argv = Vec.new<str>()
+        argv.push("worker")
+        argv.push("host")
+        argv.push(id)
+        let ticket_res: Result<str, ChaosError> = try {
+            Result.Ok(h.ba(argv)?)
+        } catch {
+            e => .Err(e)
+        }
+        let ticket = match ticket_res {
+            .Ok(t) => t
+            .Err(e) => { fail cerr_ctx("authorizing private worker", e) }
+        }
+        let trimmed = std.text.trim(ticket).clone()
+        let join_res: Result<bool, ChaosError> = try {
+            Lane.join(h.workers[i], trimmed)?
+            Result.Ok(true)
+        } catch {
+            e => .Err(e)
+        }
+        match join_res {
+            .Ok(_) => {}
+            .Err(e) => {
+                let name = h.workers[i].worker.name.clone()
+                fail cerr_ctx("pairing ${name}", e)
+            }
+        }
+        i = i + 1u64
+    }
+    if h.workers.len() > 0u64 {
+        let trust_path = path_join2(h.private_dir.clone(), "baku", "workers.json")
+        let trust = j_parse_bytes(fs_read(trust_path)?)?
+        match j_str_at(trust, "self_id") {
+            .Some(id) => { h.home_id = id }
+            .None => { fail cerr("missing Home identity") }
+        }
+        h.ready()?
+    } else if h.cfg.providers.len() > 0u64 {
+        let started_ms = now_unix_ms()
+        h.issue_hold_invite(false)?
+        h.wait_home_broker_ready(started_ms, false)?
+        let trust_path = path_join2(h.private_dir.clone(), "baku", "workers.json")
+        let read_res: Result<Vec<u8>, ChaosError> = try { .Ok(fs_read(trust_path)?) } catch { e => .Err(e) }
+        if read_res is .Ok(bytes) {
+            let parse_res: Result<std.json.Value, ChaosError> = try { .Ok(j_parse_bytes(bytes)?) } catch { e => .Err(e) }
+            if parse_res is .Ok(trust) {
+                if j_str_at(trust, "self_id") is .Some(id) {
+                    h.home_id = id
+                }
+            }
+        }
+    }
+    let watchers = h.cfg.watchers.clone()
+    for w in watchers {
+        if w.kind == "baku_ui" {
+            let lane_idx = hn_find_lane(h, w.host.clone())?
+            let args = Vec.new<str>()
+            args.push("--farm-mode")
+            args.push("--peer")
+            args.push(h.home_id.clone())
+            let c = 0u64
+            while c < w.count {
+                let viewer = h.workers[lane_idx].viewer(w.binary, args, IO_NULL)?
+                h.viewers.push(viewer)
+                c = c + 1u64
+            }
+        }
+    }
+}
+
+pub fn Harness.check(h: Harness) -> () needs { ChaosOs } fails { ChaosError } {
+    check_until(h.deadline_ns)?
+}
+
+pub fn Harness.pause(mut h: Harness, duration_ms: u64) -> () needs { ChaosOs } fails { ChaosError } {
+    let dur_ns = if duration_ms > std.u64.MAX / 1000000u64 { std.u64.MAX } else { duration_ms * 1000000u64 }
+    let start = now_mono_ns()
+    let until = if start > std.u64.MAX - dur_ns { std.u64.MAX } else { start + dur_ns }
+    while now_mono_ns() < until {
+        h.check()?
+        let now = now_mono_ns()
+        if now >= until {
+            break
+        }
+        let left = until - now
+        let wait_ns = if left > 100000000u64 { 100000000u64 } else { left }
+        let wait_us = if wait_ns >= 1000u64 { wait_ns / 1000u64 } else { 1u64 }
+        sleep_us(wait_us)
+    }
+    h.check()?
+}
+
+pub fn Harness.pause_ms(mut h: Harness, duration_ms: u64) -> () needs { ChaosOs } fails { ChaosError } {
+    h.pause(duration_ms)?
+}
+
+pub fn Harness.ready(mut h: Harness) -> () needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    if h.workers.len() == 0u64 {
+        return
+    }
+    let expected = Vec.new<str>()
+    let ei = 0u64
+    while ei < h.workers.len() {
+        expected.push(h.workers[ei].id.clone())
+        ei = ei + 1u64
+    }
+    loop {
+        let status_res: Result<std.json.Value, ChaosError> = try { .Ok(h.status()?) } catch { e => .Err(e) }
+        if status_res is .Ok(s) {
+            let rs = try {
+                ready_status(s, expected.view_of())?
+            } catch {
+                e => { fail e }
+            }
+            if rs {
+                return
+            }
+        }
+        try {
+            h.pause(150u64)?
+        } catch {
+            e => { fail cerr_ctx("waiting for idle workers", e) }
+        }
+    }
+}
+
+pub fn Harness.is_cloud_only(h: Harness) -> bool {
+    h.workers.len() == 0u64 && h.cfg.providers.len() > 0u64
+}
+
+pub fn Harness.issue_hold_invite(mut h: Harness, revoke_previous: bool) -> str needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let ttl = "${hold_invite_ttl_s(h.cfg.run.timeout_s)}"
+    let spec = proc_isolated(h, h.daemon.clone())
+    spec.args.push("--farm-admin")
+    spec.args.push("invite")
+    spec.args.push(HN_HOLD_INVITE_SESSION.clone())
+    spec.args.push(ttl)
+    spec.stdout_mode = IO_TEMPFILE
+    spec.stderr_mode = IO_TEMPFILE
+    spec.stdin_mode = IO_NULL
+    let proc_res: Result<Process, ChaosError> = try { .Ok(Process.spawn(spec)?) } catch { e => .Err(e) }
+    let child = match proc_res {
+        .Ok(p) => p
+        .Err(e) => { fail cerr_ctx("bootstrapping cloud-only Home broker", e) }
+    }
+    let wait_res: Result<(i32, Vec<u8>, Vec<u8>), ChaosError> = try { .Ok(child.wait_output(h.deadline_ns)?) } catch { e => .Err(e) }
+    let replied = match wait_res {
+        .Ok(v) => v
+        .Err(e) => { fail cerr_ctx("bootstrapping cloud-only Home broker", e) }
+    }
+    let code = replied.0
+    let out = replied.1
+    if code != 0i32 {
+        fail cerr("failed to bootstrap Home broker")
+    }
+    let text_res: Result<str, ChaosError> = try {
+        Result.Ok(std.text.from_utf8(out)?)
+    } catch {
+        std.Malformed { .. } => .Err(cerr("invalid hold invite reply"))
+    }
+    let text = match text_res {
+        .Ok(t) => t
+        .Err(e) => { fail e }
+    }
+    let parsed_res: Result<std.json.Value, ChaosError> = try { .Ok(j_parse(text)?) } catch { e => .Err(e) }
+    let parsed = match parsed_res {
+        .Ok(v) => v
+        .Err(e) => { fail cerr_ctx("invalid hold invite reply", e) }
+    }
+    let id = match j_str_at(parsed, "id") {
+        .Some(s) => s
+        .None => { fail cerr("hold invite reply missing id") }
+    }
+    let prev = h.hold_invite.clone()
+    h.hold_invite = .Some(id.clone())
+    h.hold_issued_ns = now_mono_ns()
+    if revoke_previous {
+        match prev {
+            .Some(old_id) => { h.revoke_hold_invite(old_id) }
+            .None => {}
+        }
+    }
+    id
+}
+
+pub fn Harness.revoke_hold_invite(h: Harness, id: str) -> () needs { ChaosOs, std.sys.Env, std.sys.Fs } {
+    let spec = proc_isolated(h, h.daemon.clone())
+    spec.args.push("--farm-admin")
+    spec.args.push("revoke")
+    spec.args.push(id.clone())
+    spec.stdout_mode = IO_NULL
+    spec.stderr_mode = IO_NULL
+    let spawn_res: Result<ChildProc, ChaosError> = try { .Ok(os_spawn(spec)?) } catch { e => .Err(e) }
+    let child = match spawn_res {
+        .Ok(c) => c
+        .Err(_) => { return }
+    }
+    let end = now_mono_ns() + 5000000000u64
+    while now_mono_ns() < end {
+        let tw_res: Result<Option<i32>, ChaosError> = try { .Ok(child.try_wait()?) } catch { e => .Err(e) }
+        match tw_res {
+            .Ok(tw) => {
+                match tw {
+                    .Some(_) => { child.close(); return }
+                    .None => {}
+                }
+            }
+            .Err(_) => { child.close(); return }
+        }
+        sleep_ms(50u64)
+    }
+    child.kill()
+    let _ = try { child.wait()?; 0i32 } catch { ChaosError { .. } => 0i32 }
+    child.close()
+}
+
+pub fn Harness.wait_home_broker_ready(mut h: Harness, started_ms: u64, check_resumed_child: bool) -> FarmSnapshot needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let wait_until = now_mono_ns() + 60000000000u64
+    let last_err: Option<str> = .None
+    loop {
+        h.check()?
+        if check_resumed_child {
+            let hb = h.home_broker
+            match hb {
+                .Some(c) => {
+                    let cc = c
+                    let tw = try {
+                        cc.try_wait()?
+                    } catch {
+                        e => {
+                            h.home_broker = .Some(cc)
+                            fail e
+                        }
+                    }
+                    h.home_broker = .Some(cc)
+                    match tw {
+                        .Some(status) => { fail cerr("Home broker restart exited early (exit status: ${status})") }
+                        .None => {}
+                    }
+                }
+                .None => { fail cerr("missing resumed Home broker handle") }
+            }
+        }
+        let ts_opt = status_published_at_ms(h.rt.clone())
+        let status_fresh = match ts_opt {
+            .Some(ts) => ts >= started_ms
+            .None => false
+        }
+        let fds_res: Result<u64, ChaosError> = try { .Ok(h.home_fds()?) } catch { e => .Err(e) }
+        if fds_res is .Ok(_) && status_fresh {
+            let probe_res: Result<FarmSnapshot, ChaosError> = try { .Ok(watch_probe_snapshot(h.rt.clone())?) } catch { e => .Err(e) }
+            match probe_res {
+                .Ok(snapshot) => { return snapshot }
+                .Err(e) => {
+                    if is_transient_watch_error(e) {
+                        last_err = .Some(e.message)
+                    } else {
+                        fail e
+                    }
+                }
+            }
+        }
+        if now_mono_ns() >= wait_until {
+            fail cerr("Home broker did not become ready within 60s (status_fresh=${status_fresh}, last_watch_err=${hn_opt_str_debug(last_err)})")
+        }
+        h.pause(80u64)?
+    }
+}
+
+pub fn Harness.resume_home_broker(mut h: Harness) -> FarmSnapshot needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let old = h.home_broker
+    match old {
+        .Some(c) => {
+            let cc = c
+            cc.kill()
+            let _ = try { cc.wait()?; 0i32 } catch { ChaosError { .. } => 0i32 }
+            cc.close()
+            h.home_broker = .None
+        }
+        .None => {}
+    }
+    let restart_started_ms = now_unix_ms()
+    let loop_status = true
+    while loop_status {
+        match status_published_at_ms(h.rt) {
+            .Some(ts) => {
+                if ts >= restart_started_ms {
+                    sleep_ms(1u64)
+                    restart_started_ms = now_unix_ms()
+                } else {
+                    loop_status = false
+                }
+            }
+            .None => { loop_status = false }
+        }
+    }
+    if h.is_cloud_only() {
+        h.issue_hold_invite(false)?
+        return h.wait_home_broker_ready(restart_started_ms, false)?
+    }
+    let spec = proc_isolated(h, h.daemon.clone())
+    spec.args.push("--farm-home")
+    spec.args.push("--resume")
+    spec.stdout_mode = IO_NULL
+    spec.stderr_mode = IO_NULL
+    let spawn_res: Result<ChildProc, ChaosError> = try { .Ok(os_spawn(spec)?) } catch { e => .Err(e) }
+    match spawn_res {
+        .Ok(child) => { h.home_broker = .Some(child) }
+        .Err(e) => { fail cerr_ctx("restart Home broker", e) }
+    }
+    h.wait_home_broker_ready(restart_started_ms, true)?
+}
+
+pub fn Harness.restart_home_broker(mut h: Harness) -> (f64, FarmSnapshot) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let start = now_mono_ns()
+    proc_stop_broker(h.rt.clone(), "KILL")?
+    let snapshot = h.resume_home_broker()?
+    let now = now_mono_ns()
+    let elapsed_ns = if now >= start { now - start } else { 0u64 }
+    let secs = elapsed_ns.to_f64() / 1000000000.0
+    (secs, snapshot)
+}
+
+pub fn Harness.ensure_home_broker_alive(mut h: Harness) -> () needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let fds_res: Result<u64, ChaosError> = try { .Ok(h.home_fds()?) } catch { e => .Err(e) }
+    let probe_res: Result<FarmSnapshot, ChaosError> = try { .Ok(watch_probe_snapshot(h.rt.clone())?) } catch { e => .Err(e) }
+    let alive = fds_res is .Ok(_) && probe_res is .Ok(_)
+    if alive {
+        if h.is_cloud_only() {
+            let needs_renew = match h.hold_invite {
+                .None => true
+                .Some(_) => {
+                    let now = now_mono_ns()
+                    let issued = h.hold_issued_ns
+                    now >= issued && now - issued >= HN_HOLD_INVITE_RENEW_AFTER_NS
+                }
+            }
+            if needs_renew {
+                h.issue_hold_invite(true)?
+            }
+        }
+        return
+    }
+    h.resume_home_broker()?
+    h.ready()?
+}
+
+pub fn Harness.status(h: Harness) -> std.json.Value needs { std.sys.Fs } fails { ChaosError } {
+    let path = path_join2(h.rt.clone(), "farm", "status.json")
+    let doc = j_parse_bytes(fs_read(path)?)?
+    let snap = match j_get(doc, "snapshot") {
+        .Some(v) => v
+        .None => { fail cerr("missing Home snapshot") }
+    }
+    let role = j_str_at(snap, "role") ?? ""
+    if role != "home" {
+        fail cerr("missing Home snapshot")
+    }
+    snap
+}
+
+pub fn Harness.command(h: Harness) -> CmdSpec needs { std.sys.Env, std.sys.Fs } {
+    let cmd = proc_isolated(h, h.cfg.home.ba_bin.clone())
+    cmd.args.push("--session")
+    cmd.args.push("chaos")
+    cmd
+}
+
+pub fn Harness.ba(h: Harness, args: [str]) -> str needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    h.check()?
+    let spec = h.command()
+    for a in args {
+        spec.args.push(a.clone())
+    }
+    let label = if args.len() > 0u64 { args[0].clone() } else { "ba" }
+    let res: Result<str, ChaosError> = try { .Ok(proc_capture(spec, h.deadline_ns)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(s) => s
+        .Err(e) => { fail cerr_ctx(label, e) }
+    }
+}
+
+pub fn Harness.ba_ok(h: Harness, args: [str]) -> bool needs { ChaosOs, std.sys.Env, std.sys.Fs } {
+    let r: Result<bool, ChaosError> = try {
+        let _ = h.ba(args)?
+        Result.Ok(true)
+    } catch {
+        ChaosError { .. } => .Ok(false)
+    }
+    match r {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+}
+
+pub fn Harness.run_blood(h: Harness, script: str) -> str needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    h.check()?
+    let spec = h.command()
+    match path_parent(script) {
+        .Some(parent) => { spec.cwd = parent }
+        .None => {}
+    }
+    spec.args.push("run")
+    spec.args.push(script.clone())
+    spec.args.push("--no-qa")
+    let res: Result<str, ChaosError> = try { .Ok(proc_capture_diag(spec, h.deadline_ns)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(s) => s
+        .Err(e) => { fail cerr_ctx("ba run ${script}", e) }
+    }
+}
+
+pub fn Harness.open(mut h: Harness, w: Workload) -> () needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let scripts = path_join2(h.private_dir.clone(), "tmp", "workloads")
+    fs_mkdir_all(scripts.clone())?
+    if w.scene == "synthetic" {
+        let reset = Vec.new<str>()
+        reset.push("session.reset")
+        let _ = h.ba(reset)?
+        let script = path_join(scripts, "synthetic_${w.frames}.blood")
+        fs_write_text(script.clone(), synthetic_blood(w.frames))?
+        let _ = h.run_blood(script)?
+    } else if w.scene == "physics" {
+        let reset = Vec.new<str>()
+        reset.push("session.reset")
+        let _ = h.ba(reset)?
+        let blend = path_join(scripts.clone(), "physics_${w.frames}.blend")
+        let script = path_join(scripts, "physics_${w.frames}.blood")
+        fs_write_text(script.clone(), physics_blood(w.frames, false, false, .Some(blend.clone()), .None))?
+        let _ = h.run_blood(script)?
+        let open_args = Vec.new<str>()
+        open_args.push("session.open")
+        open_args.push("--path")
+        open_args.push(blend)
+        let _ = h.ba(open_args)?
+    } else if std.text.ends_with(w.scene, ".blood") {
+        let reset = Vec.new<str>()
+        reset.push("session.reset")
+        let _ = h.ba(reset)?
+        let _ = h.run_blood(w.scene.clone())?
+    } else {
+        let open_args = Vec.new<str>()
+        open_args.push("session.open")
+        open_args.push("--path")
+        open_args.push(w.scene.clone())
+        let _ = h.ba(open_args)?
+    }
+}
+
+pub fn Harness.render_args(h: Harness, w: Workload, out: str) -> Vec<str> {
+    let a = Vec.new<str>()
+    a.push("render.sequence")
+    a.push("--out_dir")
+    a.push(out.clone())
+    a.push("--frame_start")
+    a.push("1")
+    a.push("--frame_end")
+    a.push("${w.frames}")
+    a.push("--width")
+    a.push("${w.width}")
+    a.push("--height")
+    a.push("${w.height}")
+    a.push("--samples")
+    a.push("${w.samples}")
+    a.push("--device")
+    if h.cfg.home.device == "CPU" {
+        a.push("CPU")
+    } else {
+        a.push("GPU")
+    }
+    a.push("--farm_calibration")
+    a.push(w.calibration.clone())
+    a.push("--detail")
+    a
+}
+
+pub fn Harness.render(mut h: Harness, w: Workload, out: str, extra: [str]) -> Render needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    h.check()?
+    let spec = h.command()
+    let args = h.render_args(w, out)
+    for a in args {
+        spec.args.push(a.clone())
+    }
+    for a in extra {
+        spec.args.push(a.clone())
+    }
+    let proc = Process.spawn(spec)?
+    Render { proc: proc, deadline_ns: h.deadline_ns }
+}
+
+pub fn Harness.audit(h: Harness, w: Workload, out: str) -> Vec<str> needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let entries = fs_list(out.clone())?
+    let count = 0u64
+    for e in entries {
+        match path_ext(e.name) {
+            .Some(ext) => {
+                if ext == "png" {
+                    count = count + 1u64
+                }
+            }
+            .None => {}
+        }
+    }
+    if count != w.frames.to_u64() {
+        fail cerr("expected ${w.frames} PNGs at publication, found ${count}")
+    }
+    let out_hashes = Vec.new<str>()
+    let i = 1u64
+    let total = w.frames.to_u64()
+    while i <= total {
+        h.check()?
+        let name = "frame_${fmt_u64_pad(i, 4u64)}.png"
+        let path = path_join(out, name)
+        let data = fs_read(path)?
+        let img = png_decode_rgba(data)?
+        if img.w != w.width || img.h != w.height {
+            fail cerr("frame ${i} dimensions")
+        }
+        out_hashes.push(sha256_bytes_hex(data))
+        i = i + 1u64
+    }
+    out_hashes
+}
+
+pub fn Harness.home_fds(h: Harness) -> u64 needs { ChaosOs } fails { ChaosError } {
+    proc_home_fds(h.rt)?
+}
+
+pub fn Harness.renderers(h: Harness) -> Vec<u32> needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    proc_renderer_pids(h.rt, h.private_dir)?
+}
+
+pub fn Harness.renderer_pids(h: Harness) -> Vec<u32> needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    proc_renderer_pids(h.rt, h.private_dir)?
+}
+
+pub fn Harness.home_pid(h: Harness) -> u32 needs { ChaosOs } fails { ChaosError } {
+    match proc_broker_for(h.rt, "broker.lock", "--farm-home")? {
+        .Some(p) => p
+        .None => { fail cerr("no live Home broker") }
+    }
+}
+
+pub fn Harness.viewers_alive(mut h: Harness) -> bool needs { ChaosOs } {
+    let ok = true
+    for v in mut h.viewers {
+        if !v.is_alive() {
+            ok = false
+        }
+    }
+    ok
+}
+
+pub fn Harness.viewers_alive_count(mut h: Harness) -> u64 needs { ChaosOs } {
+    let n = 0u64
+    for v in mut h.viewers {
+        if v.is_alive() {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+pub fn Harness.cleanup(mut h: Harness) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    if h.closed {
+        return j_obj()
+    }
+    let failures = Vec.new<str>()
+    for v in mut h.viewers {
+        v.close()
+    }
+    h.viewers.clear()
+    for l in mut h.workers {
+        let wname = l.worker.name.clone()
+        let r: Result<bool, ChaosError> = try {
+            l.cleanup()?
+            Result.Ok(true)
+        } catch {
+            e => .Err(e)
+        }
+        match r {
+            .Ok(_) => {}
+            .Err(e) => { failures.push("${wname}: ${e.message}") }
+        }
+    }
+    let shut: Result<bool, ChaosError> = try { proc_shutdown(h)?; .Ok(true) } catch { e => .Err(e) }
+    match shut {
+        .Ok(_) => {}
+        .Err(e) => { failures.push(e.message) }
+    }
+    let hi = h.hold_invite.clone()
+    match hi {
+        .Some(id) => {
+            h.hold_invite = .None
+            h.hold_issued_ns = 0u64
+            h.revoke_hold_invite(id)
+        }
+        .None => {}
+    }
+    let stopb: Result<bool, ChaosError> = try { proc_stop_broker(h.rt.clone(), "TERM")?; .Ok(true) } catch { e => .Err(e) }
+    match stopb {
+        .Ok(_) => {}
+        .Err(e) => { failures.push(e.message) }
+    }
+    let hb = h.home_broker
+    match hb {
+        .Some(c) => {
+            let cc = c
+            cc.kill()
+            let _ = try { cc.wait()?; 0i32 } catch { ChaosError { .. } => 0i32 }
+            cc.close()
+            h.home_broker = .None
+        }
+        .None => {}
+    }
+    if h.cloud_pending {
+        failures.push("provider ledger needs reconciliation")
+    }
+    if failures.len() > 0u64 {
+        h.keep_private = true
+        let joined = hn_join_failures(failures)
+        fail cerr("teardown: ${joined}; retained private state at ${h.private_dir}")
+    }
+    h.cleaned = true
+    h.closed = true
+    if !h.keep_private {
+        fs_remove_tree(h.private_dir.clone())
+    }
+    let out = j_obj()
+    j_set(mut out, "workers_released", j_u64(h.workers.len()))
+    j_set(mut out, "home_stopped", j_bool(true))
+    out
+}
+
+priv fn hn_join_failures(failures: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for f in failures {
+        if !first {
+            out.push("; ")
+        }
+        out.push(f.clone())
+        first = false
+    }
+    out
+}
+
+priv fn hn_selected(selection: [str], id: str) -> bool {
+    if selection.len() == 0u64 {
+        return true
+    }
+    for s in selection {
+        match canonical_scenario(s) {
+            .Some(cid) => {
+                if cid == id {
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn hn_empty_flags() -> Vec<str> {
+    Vec.new<str>()
+}
+
+priv fn suite(mut h: Harness, mut r: ChaosReport) needs { ChaosOs, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Tty, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } fails { ChaosError } {
+    let selection = h.cfg.run.scenarios.clone()
+    let workloads = h.cfg.workloads.clone()
+    let w = workloads[0u64].clone()
+    h.open(w.clone())?
+    if hn_selected(selection.view_of(), "F5") {
+        let res: Result<std.json.Value, ChaosError> = try {
+            h.ensure_home_broker_alive()?
+            Result.Ok(scen_watch_storm(mut h)?)
+        } catch {
+            e => .Err(e)
+        }
+        r.record("F5", res)
+    }
+    let lane_idx = 0u64
+    while lane_idx < h.workers.len() {
+        let lane_name = h.workers[lane_idx].worker.name.clone()
+        let faults = h.workers[lane_idx].worker.faults.clone()
+        for fault in faults {
+            h.check()?
+            let id_opt = fault_id(fault.clone())
+            if id_opt is .Some(id) {
+                if hn_selected(selection.view_of(), id.clone()) {
+                    h.ready()?
+                    let label = "${id}-${lane_name}-${fault}"
+                    let res: Result<std.json.Value, ChaosError> = try {
+                        Result.Ok(scen_lan_exercise(mut h, w, lane_idx, fault)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    r.record(label, res)
+                }
+            }
+        }
+        lane_idx = lane_idx + 1u64
+    }
+    let cloud_only = h.is_cloud_only()
+    let crashed = false
+    let cancelled = false
+    let endurance_ran = false
+    let physics_ran = false
+    let providers = h.cfg.providers.clone()
+    for p in providers {
+        let want_provider = hn_selected(selection.view_of(), "F9")
+            || hn_selected(selection.view_of(), "F6")
+            || hn_selected(selection.view_of(), "G8")
+            || hn_selected(selection.view_of(), "H3")
+            || (hn_selected(selection.view_of(), "F4") && p.count >= 3u32)
+            || (cloud_only && (hn_selected(selection.view_of(), "F7") || hn_selected(selection.view_of(), "F10")))
+        if want_provider {
+            let setup_res: Result<Cloud, ChaosError> = try {
+                Result.Ok(Cloud.setup(mut h, p.clone())?)
+            } catch {
+                e => .Err(e)
+            }
+            let cloud = match setup_res {
+                .Ok(c) => c
+                .Err(e) => { fail e }
+            }
+            let body_res: Result<bool, ChaosError> = try {
+                if p.count >= 3u32 && hn_selected(selection.view_of(), "F4") {
+                    let res: Result<std.json.Value, ChaosError> = try {
+                        Result.Ok(scen_cloud_loss(mut h, w, p, mut cloud)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    r.record("F4-${p.name}", res)
+                }
+                h.check()?
+                if hn_selected(selection.view_of(), "F6") {
+                    let res: Result<std.json.Value, ChaosError> = try {
+                        h.ensure_home_broker_alive()?
+                        Result.Ok(scen_cloud_reuse(mut h, w, p, mut cloud)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    r.record("F6-${p.name}", res)
+                }
+                if hn_selected(selection.view_of(), "G8") {
+                    let res: Result<std.json.Value, ChaosError> = try {
+                        h.ensure_home_broker_alive()?
+                        Result.Ok(scen_reconcile_null_id_wedge(mut h, w, p, mut cloud)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    r.record("G8-reconcile_null_id_wedge_chaos-${p.name}", res)
+                }
+                if hn_selected(selection.view_of(), "H3") {
+                    h.ready()?
+                    let flags = Cloud.render_flags(cloud)
+                    let res: Result<std.json.Value, ChaosError> = try {
+                        Result.Ok(scen_physics(mut h, w, flags.view_of(), p.name)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    r.record("H3-physics_farm_chaos-${p.name}", res)
+                    physics_ran = true
+                    h.open(w)?
+                }
+                if cloud_only && hn_selected(selection.view_of(), "F7") && !cancelled {
+                    h.ready()?
+                    let flags = Cloud.render_flags(cloud)
+                    let res: Result<std.json.Value, ChaosError> = try {
+                        h.ensure_home_broker_alive()?
+                        Result.Ok(scen_jobs_cancel(mut h, w, flags.view_of())?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    r.record("F7", res)
+                    cancelled = true
+                }
+                if cloud_only && hn_selected(selection.view_of(), "F10") && !endurance_ran {
+                    let flags = Cloud.render_flags(cloud)
+                    for ew in workloads {
+                        h.ready()?
+                        h.open(ew.clone())?
+                        let res: Result<std.json.Value, ChaosError> = try {
+                            h.ensure_home_broker_alive()?
+                            Result.Ok(scen_endurance(mut h, ew.clone(), flags.view_of())?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                        r.record("F10-${ew.name}", res)
+                    }
+                    endurance_ran = true
+                    h.open(w)?
+                }
+                if hn_selected(selection.view_of(), "F9") && !crashed {
+                    h.ready()?
+                    let flags = Cloud.render_flags(cloud)
+                    let res: Result<std.json.Value, ChaosError> = try {
+                        h.ensure_home_broker_alive()?
+                        Result.Ok(scen_crash(mut h, w, flags.view_of())?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    r.record("F9", res)
+                    crashed = true
+                }
+                Result.Ok(true)
+            } catch {
+                e => .Err(e)
+            }
+            let audit_res: Result<std.json.Value, ChaosError> = try {
+                Result.Ok(cloud.cleanup(mut h)?)
+            } catch {
+                e => .Err(e)
+            }
+            let final_audit: Result<std.json.Value, ChaosError> = match audit_res {
+                .Ok(v) => .Ok(v)
+                .Err(_) => try {
+                    Result.Ok(cloud.cleanup(mut h)?)
+                } catch {
+                    e => .Err(e)
+                }
+            }
+            let clean = final_audit is .Ok(_)
+            r.record("F11-${p.name}", final_audit)
+            if body_res is .Err(e) {
+                fail e
+            }
+            if !clean {
+                fail cerr("provider cleanup incomplete")
+            }
+        }
+    }
+    let empty_flags = hn_empty_flags()
+    if hn_selected(selection.view_of(), "F7") && !cancelled {
+        h.ready()?
+        let res: Result<std.json.Value, ChaosError> = try {
+            h.ensure_home_broker_alive()?
+            Result.Ok(scen_jobs_cancel(mut h, w.clone(), empty_flags.view_of())?)
+        } catch {
+            e => .Err(e)
+        }
+        r.record("F7", res)
+    }
+    if hn_selected(selection.view_of(), "F9") && !crashed {
+        h.ready()?
+        let res: Result<std.json.Value, ChaosError> = try {
+            h.ensure_home_broker_alive()?
+            Result.Ok(scen_crash(mut h, w.clone(), empty_flags.view_of())?)
+        } catch {
+            e => .Err(e)
+        }
+        r.record("F9", res)
+    }
+    if hn_selected(selection.view_of(), "F10") && !endurance_ran {
+        for ew in workloads {
+            h.ready()?
+            h.open(ew.clone())?
+            let res: Result<std.json.Value, ChaosError> = try {
+                h.ensure_home_broker_alive()?
+                Result.Ok(scen_endurance(mut h, ew.clone(), empty_flags.view_of())?)
+            } catch {
+                e => .Err(e)
+            }
+            r.record("F10-${ew.name}", res)
+        }
+    }
+    if hn_selected(selection.view_of(), "G1") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_async_late_join_p2p_swarm(mut h)?) } catch { e => .Err(e) }
+        r.record("G1-async_late_join_p2p_swarm", res)
+    }
+    if hn_selected(selection.view_of(), "G2") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_cloud_only_and_crosscheck_fault(mut h)?) } catch { e => .Err(e) }
+        r.record("G2-cloud_only_and_crosscheck_fault", res)
+    }
+    if hn_selected(selection.view_of(), "G3") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_high_rtt_bdp_and_ttl_renewal(mut h)?) } catch { e => .Err(e) }
+        r.record("G3-high_rtt_bdp_and_ttl_renewal", res)
+    }
+    if hn_selected(selection.view_of(), "G4") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_nonblocking_status_storm(mut h)?) } catch { e => .Err(e) }
+        r.record("G4-nonblocking_status_storm", res)
+    }
+    if hn_selected(selection.view_of(), "G5") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_short_job_upload_eta_guard(mut h)?) } catch { e => .Err(e) }
+        r.record("G5-short_job_upload_eta_guard", res)
+    }
+    if hn_selected(selection.view_of(), "G6") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_runpod_region_and_volume_wiring(mut h)?) } catch { e => .Err(e) }
+        r.record("G6-runpod_region_and_volume_wiring", res)
+    }
+    if hn_selected(selection.view_of(), "G7") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_portable_ext_p2p(mut h)?) } catch { e => .Err(e) }
+        r.record("G7-portable_ext_p2p_chaos", res)
+    }
+    if hn_selected(selection.view_of(), "G9") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_lan_peer_cloud_broker(mut h)?) } catch { e => .Err(e) }
+        r.record("G9-lan_peer_cloud_broker", res)
+    }
+    if hn_selected(selection.view_of(), "G10") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_cloud_in_dc_remote_run(mut h)?) } catch { e => .Err(e) }
+        r.record("G10-cloud_in_dc_remote_run", res)
+    }
+    if hn_selected(selection.view_of(), "G11") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_remote_run_p2p_kill_telemetry(mut h)?) } catch { e => .Err(e) }
+        r.record("G11-remote_run_p2p_kill_telemetry", res)
+    }
+    if hn_selected(selection.view_of(), "G12") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_url_ext_and_multi_cluster_p2p(mut h)?) } catch { e => .Err(e) }
+        r.record("G12-url_ext_and_multi_cluster_p2p", res)
+    }
+    if hn_selected(selection.view_of(), "G13") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_udp_loss_jitter_and_cut_chaos(mut h)?) } catch { e => .Err(e) }
+        r.record("G13-udp_loss_jitter_and_cut_chaos", res)
+    }
+    if hn_selected(selection.view_of(), "H1") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_warm_exr(mut h, w.clone())?) } catch { e => .Err(e) }
+        r.record("H1-warm_exr_chaos", res)
+    }
+    if hn_selected(selection.view_of(), "H2") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try {
+            h.ensure_home_broker_alive()?
+            Result.Ok(scen_preview_bku1(mut h, w.clone())?)
+        } catch {
+            e => .Err(e)
+        }
+        r.record("H2-preview_bku1_chaos", res)
+    }
+    if hn_selected(selection.view_of(), "H3") && !physics_ran {
+        h.check()?
+        h.ready()?
+        let res: Result<std.json.Value, ChaosError> = try {
+            Result.Ok(scen_physics(mut h, w.clone(), empty_flags.view_of(), "local")?)
+        } catch {
+            e => .Err(e)
+        }
+        r.record("H3-physics_farm_chaos", res)
+    }
+    if hn_selected(selection.view_of(), "H4") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_dual_role(mut h)?) } catch { e => .Err(e) }
+        r.record("H4-dual_role_frame_chaos", res)
+    }
+    if hn_selected(selection.view_of(), "I1") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_i_relay_upgrade(mut h)?) } catch { e => .Err(e) }
+        r.record("I1-relay_direct_upgrade_ice_restart", res)
+    }
+    if hn_selected(selection.view_of(), "I2") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_i_relay_backpressure(mut h)?) } catch { e => .Err(e) }
+        r.record("I2-relay_backpressure_limit_negotiation", res)
+    }
+    if hn_selected(selection.view_of(), "I3") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_i_straggler(mut h)?) } catch { e => .Err(e) }
+        r.record("I3-straggler_work_stealing_rebalance", res)
+    }
+    if hn_selected(selection.view_of(), "I4") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_i_cycles_faults(mut h)?) } catch { e => .Err(e) }
+        r.record("I4-cycles_exit89_sigkill_recovery", res)
+    }
+    if hn_selected(selection.view_of(), "I5") {
+        h.check()?
+        let res: Result<std.json.Value, ChaosError> = try { .Ok(scen_i_cloud_mock(mut h)?) } catch { e => .Err(e) }
+        r.record("I5-cloud_mock_outage_lease_rollover", res)
+    }
+    if !hn_selected(selection.view_of(), "F8") {
+        return
+    }
+    let sd = Vec.new<str>()
+    sd.push("session.shutdown")
+    let _ = h.ba(sd)?
+    h.store = true
+    let repair = w.clone()
+    repair.scene = "synthetic"
+    if repair.frames < 4u32 {
+        repair.frames = 4u32
+    } else if repair.frames > 12u32 {
+        repair.frames = 12u32
+    }
+    h.open(repair.clone())?
+    let res: Result<std.json.Value, ChaosError> = try {
+        Result.Ok(scen_jobs_repair(mut h, repair.clone(), empty_flags.view_of())?)
+    } catch {
+        e => .Err(e)
+    }
+    r.record("F8", res)
+}
+
+pub fn run_chaos(cfg: Config) -> str needs { ChaosOs, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Tty, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks } fails { ChaosError } {
+    let c = cfg.clone()
+    Config.validate(c)?
+    if c.home.host != "local" {
+        fail cerr("remote Home must be invoked through the CLI")
+    }
+    fs_mkdir_all(c.home.workdir.clone())?
+    c.home.workdir = path_canonical(c.home.workdir.clone())?
+    fs_mkdir_all(c.run.output_dir.clone())?
+    let out_dir = path_canonical(c.run.output_dir.clone())?
+    let root = fs_mkdtemp(out_dir, "run-")?
+    std.sys.Stdio.eprintln("Report directory: ${root}")
+    let r = ChaosReport.new()
+    let new_res: Result<Harness, ChaosError> = try {
+        Result.Ok(Harness.new(c, root.clone())?)
+    } catch {
+        e => .Err(e)
+    }
+    match move new_res {
+        .Ok(hv) => {
+            let h = hv
+            let suite_res: Result<bool, ChaosError> = try {
+                suite(mut h, mut r)?
+                Result.Ok(true)
+            } catch {
+                e => .Err(e)
+            }
+            match suite_res {
+                .Ok(_) => {}
+                .Err(e) => { r.record("suite", .Err(e)) }
+            }
+            let cleanup_res: Result<std.json.Value, ChaosError> = try {
+                Result.Ok(h.cleanup()?)
+            } catch {
+                e => .Err(e)
+            }
+            r.record("F11", cleanup_res)
+        }
+        .Err(e) => {
+            r.record("setup", .Err(e))
+        }
+    }
+    r.write(root.clone())?
+    if r.failures != 0u64 {
+        fail cerr("${r.failures} failed checks; see ${path_join(root.clone(), "report.json")}")
+    }
+    root
+}

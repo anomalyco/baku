@@ -1,0 +1,795 @@
+//! Removing an object with what points at it.
+
+namespace ba_core.dom
+
+priv fn diu_supported_kind(kind: Kind) -> bool {
+    return kind == Kind.Scene
+        || kind == Kind.Object
+        || kind == Kind.Mesh
+        || kind == Kind.Material
+        || kind == Kind.ShaderNodeTree
+        || kind == Kind.Camera
+        || kind == Kind.Light
+        || kind == Kind.Collection
+        || kind == Kind.Armature
+        || kind == Kind.Action
+        || kind == Kind.Image
+        || kind == Kind.World
+        || kind == Kind.Text
+        || kind == Kind.Font
+        || kind == Kind.Volume
+        || kind == Kind.CacheFile
+        || kind == Kind.Curves
+        || kind == Kind.PointCloud
+        || kind == Kind.Library
+}
+
+priv fn diu_read_pointer(
+    endian: ba_blend.Endian,
+    pointer_size: u64,
+    bytes: [u8],
+    at: u64,
+) -> Option<u64> {
+    if pointer_size == 4u64 {
+        let end_opt = ba_core.checked_add_u64(at, 4u64)
+        if end_opt is .None {
+            return .None
+        }
+        let .Some(end) = end_opt else {
+            return .None
+        }
+        if end > bytes.len() {
+            return .None
+        }
+        let raw = [bytes[at], bytes[at + 1u64], bytes[at + 2u64], bytes[at + 3u64]]
+        return .Some(ba_blend.Endian.u32(endian, raw).to_u64())
+    }
+    if pointer_size != 8u64 {
+        return .None
+    }
+    let end_opt = ba_core.checked_add_u64(at, 8u64)
+    if end_opt is .None {
+        return .None
+    }
+    let .Some(end) = end_opt else {
+        return .None
+    }
+    if end > bytes.len() {
+        return .None
+    }
+    let raw = [
+        bytes[at],
+        bytes[at + 1u64],
+        bytes[at + 2u64],
+        bytes[at + 3u64],
+        bytes[at + 4u64],
+        bytes[at + 5u64],
+        bytes[at + 6u64],
+        bytes[at + 7u64],
+    ]
+    return .Some(ba_blend.Endian.u64(endian, raw))
+}
+
+/// The offsets in one struct of the pointers that hold `target`. An ID's place in its list
+/// (`ID.next`, `ID.prev`) is not a use of its neighbour.
+priv fn diu_pointer_offsets(
+    dna: view ba_blend.Dna,
+    endian: ba_blend.Endian,
+    pointer_size: u64,
+    bytes: [u8],
+    sdna: u64,
+    base: u64,
+    target: u64,
+    depth: u64,
+    mut out: Vec<u64>,
+) {
+    if depth > 24u64 {
+        return
+    }
+    let structure_opt = dna.structure(sdna)
+    if structure_opt is .None {
+        return
+    }
+    let .Some(structure) = structure_opt else {
+        return
+    }
+    let in_id = structure.name == "ID"
+    let fi = 0u64
+    while fi < structure.fields.len() {
+        let field = structure.fields[fi]
+        fi += 1u64
+        if field.pointer {
+            let fname = dna.member_name(field.name)
+            if in_id && (fname == "*next" || fname == "*prev") {
+                continue
+            }
+            let index = 0u64
+            while index < field.count {
+                let off_opt = ba_blend.bl_checked_mul(index, pointer_size)
+                if off_opt is .None {
+                    break
+                }
+                let .Some(off) = off_opt else {
+                    break
+                }
+                let at_opt = ba_blend.bl_checked_add(field.offset, off)
+                if at_opt is .None {
+                    break
+                }
+                let .Some(at) = at_opt else {
+                    break
+                }
+                let ptr_opt = diu_read_pointer(endian, pointer_size, bytes, at)
+                if ptr_opt is .None {
+                    break
+                }
+                let .Some(pointer) = ptr_opt else {
+                    break
+                }
+                if pointer == target {
+                    let sum_opt = ba_core.checked_add_u64(base, at)
+                    if sum_opt is .Some(sum) {
+                        out.push(sum)
+                    }
+                }
+                index += 1u64
+            }
+            continue
+        }
+        let type_name = dna.type_name(field.ty)
+        let child_opt = dna.find(type_name)
+        if child_opt is .None {
+            continue
+        }
+        let .Some(child) = child_opt else {
+            continue
+        }
+        let size = {
+            let st_opt = dna.structure(child)
+            if st_opt is .Some(child_struct) {
+                child_struct.size
+            } else {
+                0u64
+            }
+        }
+        if size == 0u64 {
+            continue
+        }
+        let index = 0u64
+        while index < field.count {
+            let off_opt = ba_blend.bl_checked_mul(index, size)
+            if off_opt is .None {
+                break
+            }
+            let .Some(off) = off_opt else {
+                break
+            }
+            let at_opt = ba_blend.bl_checked_add(field.offset, off)
+            if at_opt is .None {
+                break
+            }
+            let .Some(at) = at_opt else {
+                break
+            }
+            let end_opt = ba_blend.bl_checked_add(at, size)
+            if end_opt is .None {
+                break
+            }
+            let .Some(end) = end_opt else {
+                break
+            }
+            if end > bytes.len() {
+                break
+            }
+            let slice = bytes[at..end]
+            let new_base_opt = ba_core.checked_add_u64(base, at)
+            if new_base_opt is .None {
+                break
+            }
+            let .Some(new_base) = new_base_opt else {
+                break
+            }
+            diu_pointer_offsets(
+                dna,
+                endian,
+                pointer_size,
+                slice,
+                child,
+                new_base,
+                target,
+                depth + 1u64,
+                mut out,
+            )
+            index += 1u64
+        }
+    }
+}
+
+/// Clears every pointer to the data-block at `target` outside that data-block and the
+/// records in `skip`, which are already gone. Returns how many were cleared.
+pub fn clear_pointers(
+    mut e: Edit,
+    target: u64,
+    skip: Set<(u64, u64)>,
+) -> Result<u64, ShimError> {
+    let file = e.file()
+    let dna = file.dna
+    let header = file.header
+    let found = Vec.new<(Key, Vec<u64>)>()
+    let owner = 0u64
+    for block in file.blocks_vec() {
+        let is_data = ba_blend.bl_code_eq(block.code, 'D', 'A', 'T', 'A')
+        let key: Key = if is_data {
+            Key.data(owner, block.old)
+        } else {
+            owner = block.old
+            Key.id(block.old)
+        }
+        if owner == target
+            || skip.contains((owner, block.old))
+            || block.sdna == 0u64
+        {
+            continue
+        }
+        let structure_opt = dna.structure(block.sdna)
+        if structure_opt is .None {
+            continue
+        }
+        let .Some(structure) = structure_opt else {
+            continue
+        }
+        let struct_size = structure.size
+        if struct_size == 0u64 {
+            continue
+        }
+        let payload = file.payload_raw(block)
+        let offsets = Vec.new<u64>()
+        let index = 0u64
+        while index < block.count {
+            let start_opt = ba_blend.bl_checked_mul(index, struct_size)
+            if start_opt is .None {
+                break
+            }
+            let .Some(start) = start_opt else {
+                break
+            }
+            let end_opt = ba_blend.bl_checked_add(start, struct_size)
+            if end_opt is .None {
+                break
+            }
+            let .Some(end) = end_opt else {
+                break
+            }
+            if end > payload.len() {
+                break
+            }
+            let element = payload[start..end]
+            diu_pointer_offsets(
+                dna,
+                header.endian,
+                header.pointer_size,
+                element,
+                block.sdna,
+                start,
+                target,
+                0u64,
+                mut offsets,
+            )
+            index += 1u64
+        }
+        // A record of this owner at the same address is what its pointers mean.
+        if offsets.len() > 0u64 {
+            let owner_target_res = e.bytes(Key.data(owner, target))
+            if owner_target_res is .Err(_) {
+                found.push((key, offsets))
+            }
+        }
+    }
+    let cleared = 0u64
+    for entry in found {
+        let key = entry.0
+        let offsets = entry.1
+        let bytes = e.bytes_mut(key)?
+        let oi = 0u64
+        while oi < offsets.len() {
+            let at = offsets[oi]
+            let end_opt = ba_blend.bl_checked_add(at, header.pointer_size)
+            if end_opt is .None {
+                return .Err(ShimError.range("pointer outside its block"))
+            }
+            let .Some(end) = end_opt else {
+                return .Err(ShimError.range("pointer outside its block"))
+            }
+            if at > bytes.len() || end > bytes.len() {
+                return .Err(ShimError.range("pointer outside its block"))
+            }
+            let k = at
+            while k < end {
+                bytes[k] = 0u8
+                k += 1u64
+            }
+            cleared += 1u64
+            oi += 1u64
+        }
+    }
+    return .Ok(cleared)
+}
+
+/// Clears raw `Material **mat` pointer slots on Objects and Meshes pointing at `target`.
+priv fn diu_clear_material_slots(mut e: Edit, target: u64) -> Result<u64, ShimError> {
+    let header = e.owned.header
+    let pointer_size = header.pointer_size
+    let hits = Vec.new<(Key, Vec<u64>)>()
+    let codes: [str; 6] = ["OB", "ME", "CU", "CV", "VO", "MB"]
+    for code in codes {
+        for value in e.file().ids(code) {
+            let count = value.int("totcol")
+            if count <= 0i64 {
+                continue
+            }
+            let mat_old = value.ptr("mat")
+            if mat_old == 0u64 {
+                continue
+            }
+            let mat_opt = value.data_bytes("mat")
+            if mat_opt is .None {
+                continue
+            }
+            let .Some(bytes) = mat_opt else {
+                continue
+            }
+            let count_u = count.to_u64()
+            let div = pointer_size
+            if div == 0u64 {
+                continue
+            }
+            let max_slots = bytes.len() / div
+            let slots = if count_u < max_slots {
+                count_u
+            } else {
+                max_slots
+            }
+            let offsets = Vec.new<u64>()
+            let index = 0u64
+            while index < slots {
+                let at = index * pointer_size
+                let ptr_opt = diu_read_pointer(header.endian, pointer_size, bytes, at)
+                if ptr_opt is .None {
+                    index += 1u64
+                    continue
+                }
+                let .Some(pointer) = ptr_opt else {
+                    index += 1u64
+                    continue
+                }
+                if pointer == target {
+                    offsets.push(at)
+                }
+                index += 1u64
+            }
+            if offsets.len() > 0u64 {
+                hits.push((Key.data(value.old, mat_old), offsets))
+            }
+        }
+    }
+    let cleared = 0u64
+    for entry in hits {
+        let key = entry.0
+        let offsets = entry.1
+        let bytes = e.bytes_mut(key)?
+        let oi = 0u64
+        while oi < offsets.len() {
+            let at = offsets[oi]
+            let end_opt = ba_blend.bl_checked_add(at, pointer_size)
+            if end_opt is .Some(end) {
+                if at <= bytes.len() && end <= bytes.len() {
+                    let k = at
+                    while k < end {
+                        bytes[k] = 0u8
+                        k += 1u64
+                    }
+                    cleared += 1u64
+                }
+            }
+            oi += 1u64
+        }
+    }
+    return .Ok(cleared)
+}
+
+/// Removes an object as Blender deletes one. It leaves every collection and scene, and
+/// what still points at it lets go: a child's parent, a constraint's target, a modifier's
+/// object, a camera slot, a driver variable and any other pointer to it is cleared, as
+/// unlinking a data-block clears its users. Returns how many pointers were cleared.
+pub fn NativeEngine.remove_object_unlinking(
+    mut eng: NativeEngine,
+    handle: Handle,
+) -> Result<u64, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.writable(handle)?
+    if eng.kind(handle)? != Kind.Object {
+        return .Err(ShimError.value("expected an object"))
+    }
+    return eng.remove_unlinking(handle)
+}
+
+/// Removes any removable ID data-block with Blender's `do_unlink=True` semantics
+/// (`BKE_id_delete`): clears all references to it across the document (e.g., `bNode.id`
+/// pointing to a removed Image, material slots, object data pointers, collection links,
+/// camera/world slots, constraints, modifiers) before deleting the data-block.
+/// Returns how many pointers were cleared.
+pub fn NativeEngine.remove_unlinking(
+    mut eng: NativeEngine,
+    handle: Handle,
+) -> Result<u64, ShimError> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    eng.writable(handle)?
+    let kind = eng.kind(handle)?
+    if handle.key.owner != handle.key.old {
+        return .Err(ShimError.unsupported("cannot remove embedded ${kind.sdna()} data"))
+    }
+    if !diu_supported_kind(kind) {
+        return .Err(ShimError.unsupported("cannot remove ${kind.sdna()}"))
+    }
+    let key = handle.key
+    let old = handle.old()
+    let replacement_scene = 0u64
+    if kind == Kind.Scene {
+        let other: Option<u64> = {
+            let found_other: Option<u64> = .None
+            let file = eng.document()
+            for sc in file.ids("SC") {
+                if sc.old != old {
+                    found_other = .Some(sc.old)
+                    break
+                }
+            }
+            found_other
+        }
+        if other is .Some(next_sc) {
+            let active_is_old = match eng.active_scene() {
+                .Ok(active) => active.old() == old
+                .Err(_) => false
+            }
+            if active_is_old {
+                replacement_scene = next_sc
+            }
+        } else {
+            return .Err(ShimError.invalid("cannot remove the last scene"))
+        }
+    }
+    // In Blender 5.3, removing an object-data ID with do_unlink=True also
+    // removes every Object whose data points to it (non-Empty objects
+    // cannot exist with data = NULL).
+    let removed_owner_refs = 0u64
+    if kind == Kind.Mesh
+        || kind == Kind.Camera
+        || kind == Kind.Light
+        || kind == Kind.Armature
+        || kind == Kind.Volume
+        || kind == Kind.Curves
+        || kind == Kind.PointCloud
+    {
+        let owners = {
+            let out = Vec.new<u64>()
+            let file = eng.document()
+            for ob in file.ids("OB") {
+                if ob.ptr("data") == old {
+                    out.push(ob.old)
+                }
+            }
+            out
+        }
+        let oi = 0u64
+        while oi < owners.len() {
+            let ob_old = owners[oi]
+            let ob_h_res = eng.handle(Key.id(ob_old))
+            if ob_h_res is .Ok(ob_h) {
+                let refs = eng.remove_unlinking(ob_h)?
+                removed_owner_refs = std.u64.saturating_add(removed_owner_refs, refs)
+            }
+            oi += 1u64
+        }
+    }
+    if kind == Kind.Collection {
+        let is_master = {
+            let found_master = false
+            let file = eng.document()
+            for scene in file.ids("SC") {
+                if scene.ptr("master_collection") == old {
+                    found_master = true
+                    break
+                }
+            }
+            found_master
+        }
+        if is_master {
+            return .Err(ShimError.unsupported("cannot remove a scene master collection"))
+        }
+    }
+    return eng.edit({ mut e => {
+        let gone = Set.new<(u64, u64)>()
+        let cleared = 0u64
+        if kind == Kind.Mesh {
+            let key_ptr = {
+                let mesh_res = e.value(key)
+                if mesh_res is .Ok(mesh_val) {
+                    mesh_val.ptr("key")
+                } else {
+                    0u64
+                }
+            }
+            if key_ptr != 0u64 {
+                let _ = gone.insert((key_ptr, key_ptr))
+            }
+        } else if kind == Kind.Object {
+            let data_ptr = {
+                let obj_res = e.value(key)
+                if obj_res is .Ok(obj_val) {
+                    obj_val.ptr("data")
+                } else {
+                    0u64
+                }
+            }
+            if data_ptr != 0u64 {
+                let data_key = Key.id(data_ptr)
+                let next_us_opt: Option<i64> = {
+                    let data_res = e.value(data_key)
+                    if data_res is .Ok(data_val) {
+                        if data_val.field("id.us") is .Some(_) {
+                            let min_us = if (data_val.int("id.flag") & 512i64) != 0i64 {
+                                1i64
+                            } else {
+                                0i64
+                            }
+                            let sub = std.i64.saturating_sub(data_val.int("id.us"), 1i64)
+                            if sub > min_us {
+                                .Some(sub)
+                            } else {
+                                .Some(min_us)
+                            }
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                if next_us_opt is .Some(next_us) {
+                    e.int(data_key, "id.us", next_us)?
+                }
+            }
+            let collections = did_all_collection_keys(e)?
+            let links = Vec.new<(Key, Key)>()
+            let ci = 0u64
+            while ci < collections.len() {
+                let collection = collections[ci]
+                let found = did_collection_object_links(e, collection, old)?
+                let li2 = 0u64
+                while li2 < found.len() {
+                    links.push((collection, found[li2]))
+                    li2 += 1u64
+                }
+                ci += 1u64
+            }
+            let li = 0u64
+            while li < links.len() {
+                let pair = links[li]
+                let collection = pair.0
+                let link = pair.1
+                e.unlink(collection, "gobject", link)?
+                e.delete(link)?
+                e.note_collection_link_removed(collection, link.old, old)
+                let _ = gone.insert((link.owner, link.old))
+                li += 1u64
+            }
+            let objects = Set.new<u64>()
+            let _ = objects.insert(old)
+            let scenes = did_scene_infos(e)?
+            let si = 0u64
+            while si < scenes.len() {
+                let bases = did_remove_bases_from_scene(
+                    mut e,
+                    scenes[si].scene,
+                    scenes[si].view_layers.view_of(),
+                    objects,
+                )?
+                let bi = 0u64
+                while bi < bases.len() {
+                    let base = bases[bi]
+                    let _ = gone.insert((base.owner, base.old))
+                    bi += 1u64
+                }
+                si += 1u64
+            }
+            e.note_object_deleted(old)
+        } else if kind == Kind.Collection {
+            let collections = did_all_collection_keys(e)?
+            let parent_links = Vec.new<(Key, Key)>()
+            let ci = 0u64
+            while ci < collections.len() {
+                let parent = collections[ci]
+                if parent == key {
+                    ci += 1u64
+                    continue
+                }
+                let found = did_collection_child_links(e, parent, old)?
+                let li2 = 0u64
+                while li2 < found.len() {
+                    parent_links.push((parent, found[li2]))
+                    li2 += 1u64
+                }
+                ci += 1u64
+            }
+            let scenes = did_scene_infos(e)?
+            let lc_arena = Vec.new<did_LcInfo>()
+            let lc_removals = Vec.new<did_LcRemove>()
+            let si = 0u64
+            while si < scenes.len() {
+                if scenes[si].master is .Some(master) {
+                    let empty_links = Set.new<Key>()
+                    let empty_removed = Set.new<u64>()
+                    let reach_res = did_scene_reachable(
+                        e,
+                        master,
+                        empty_links,
+                        empty_removed,
+                    )?
+                    let reachable = reach_res.0
+                    if reachable.contains(old) {
+                        let info_arena = Vec.new<did_CollInfo>()
+                        let path = Vec.new<Key>()
+                        let info_root = did_collect_coll_info(
+                            e,
+                            key,
+                            mut path,
+                            mut info_arena,
+                        )?
+                        let objects = Set.new<u64>()
+                        did_coll_info_objects(
+                            info_arena.view_of(),
+                            info_root,
+                            mut objects,
+                        )
+                        let removed = Set.new<u64>()
+                        let _ = removed.insert(old)
+                        let remaining_res = did_scene_reachable(
+                            e,
+                            master,
+                            empty_links,
+                            removed,
+                        )?
+                        let remaining = remaining_res.1
+                        let drop = Set.new<u64>()
+                        for object in objects.items_view() {
+                            if !remaining.contains(object) {
+                                let _ = drop.insert(object)
+                            }
+                        }
+                        if drop.len() > 0u64 {
+                            let _ = did_remove_bases_from_scene(
+                                mut e,
+                                scenes[si].scene,
+                                scenes[si].view_layers.view_of(),
+                                drop,
+                            )?
+                        }
+                    }
+                }
+                let vl_i = 0u64
+                while vl_i < scenes[si].view_layers.len() {
+                    let view_layer = scenes[si].view_layers[vl_i]
+                    let seen = Set.new<Key>()
+                    let roots = did_lc_tree_from_list(
+                        e,
+                        view_layer,
+                        "layer_collections",
+                        mut seen,
+                        mut lc_arena,
+                    )?
+                    did_collect_lc_removals(
+                        lc_arena.view_of(),
+                        roots.view_of(),
+                        old,
+                        view_layer,
+                        mut lc_removals,
+                    )
+                    vl_i += 1u64
+                }
+                si += 1u64
+            }
+            let pi = 0u64
+            while pi < parent_links.len() {
+                let pair = parent_links[pi]
+                let parent = pair.0
+                let link = pair.1
+                e.unlink(parent, "children", link)?
+                e.delete(link)?
+                e.note_collection_child_removed(parent, link.old, old)
+                let _ = gone.insert((link.owner, link.old))
+                pi += 1u64
+            }
+            let removed_lcs = Set.new<Key>()
+            did_remove_lc_removals(
+                mut e,
+                lc_arena.view_of(),
+                lc_removals.view_of(),
+                mut removed_lcs,
+            )?
+            did_clear_removed_active_collections(
+                mut e,
+                scenes.view_of(),
+                removed_lcs,
+            )?
+            for lc in removed_lcs.items_view() {
+                let _ = gone.insert((lc.owner, lc.old))
+            }
+        } else if kind == Kind.Material {
+            cleared += diu_clear_material_slots(mut e, old)?
+        }
+        if replacement_scene != 0u64 {
+            let glob_old_opt: Option<u64> = {
+                let globs = e.file().ids("GLOB")
+                if globs.len() > 0u64 {
+                    .Some(globs[0].old)
+                } else {
+                    .None
+                }
+            }
+            if glob_old_opt is .Some(g_old) {
+                e.ptr(Key.id(g_old), "curscene", replacement_scene)?
+                let next_vl = {
+                    let rep_opt = e.file().get(replacement_scene)
+                    if rep_opt is .Some(rep) {
+                        let layers = rep.list("view_layers")
+                        if layers.len() > 0u64 {
+                            layers[0].old
+                        } else {
+                            0u64
+                        }
+                    } else {
+                        0u64
+                    }
+                }
+                let has_cur_view_layer = {
+                    let g_res = e.value(Key.id(g_old))
+                    if g_res is .Ok(g_val) {
+                        g_val.field("cur_view_layer") is .Some(_)
+                    } else {
+                        false
+                    }
+                }
+                if has_cur_view_layer {
+                    e.ptr(Key.id(g_old), "cur_view_layer", next_vl)?
+                }
+                let _ = gone.insert((g_old, g_old))
+            }
+        }
+        let cleared_ptrs = clear_pointers(mut e, old, gone)?
+        cleared += cleared_ptrs
+        cleared += removed_owner_refs
+        if kind == Kind.Mesh {
+            let key_ptr = {
+                let mesh_res = e.value(key)
+                if mesh_res is .Ok(mesh_val) {
+                    mesh_val.ptr("key")
+                } else {
+                    0u64
+                }
+            }
+            if key_ptr != 0u64 {
+                let shape_key = Key.id(key_ptr)
+                let exists = {
+                    let sk_res = e.value(shape_key)
+                    sk_res is .Ok(_)
+                }
+                if exists {
+                    e.delete(shape_key)?
+                }
+            }
+        }
+        if kind == Kind.Collection {
+            e.note_collection_deleted(key)
+        }
+        e.delete(key)?
+        return .Ok(cleared)
+    }})
+}

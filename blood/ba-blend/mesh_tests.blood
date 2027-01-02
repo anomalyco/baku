@@ -1,0 +1,2044 @@
+namespace ba_blend
+
+// Native Blood tests for mesh splitting, shape keys, multires grids,
+// metaball tessellation, synthetic shuffled SDNA AttributeStorage parity,
+// and real Blender 5.3 mesh fixtures.
+
+// ---------------------------------------------------------------------------
+// shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn tbm_header_503() -> Header {
+    Header {
+        endian: Endian.Little
+        pointer_size: 8u64
+        version: 503u16
+        large: true
+    }
+}
+
+priv fn tbm_vec3_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn tbm_vec2_eq(a: [f32; 2], b: [f32; 2]) -> bool {
+    a[0] == b[0] && a[1] == b[1]
+}
+
+priv fn tbm_pos_slice_eq(actual: [[f32; 3]], expected: [[f32; 3]]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0u64..actual.len() {
+        if !tbm_vec3_eq(actual[i], expected[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tbm_f32x2_slice_eq(actual: [[f32; 2]], expected: [[f32; 2]]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0u64..actual.len() {
+        if !tbm_vec2_eq(actual[i], expected[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tbm_i32_slice_eq(actual: [i32], expected: [i32]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0u64..actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tbm_i32x2_slice_eq(actual: [[i32; 2]], expected: [[i32; 2]]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0u64..actual.len() {
+        let a = actual[i]
+        let b = expected[i]
+        if a[0] != b[0] || a[1] != b[1] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tbm_put_uint(mut buf: Vec<u8>, at: u64, size: u64, value: u64) {
+    let bytes = Vec.with_capacity<u8>(8u64)
+    bytes.push_u64_le(value)
+    buf.copy_from_slice(at, bytes.view_of(), 0u64, size)
+}
+
+priv fn tbm_put_ptr(mut buf: Vec<u8>, at: u64, value: u64) {
+    tbm_put_uint(mut buf, at, 8u64, value)
+}
+
+priv fn tbm_put_i16(mut buf: Vec<u8>, at: u64, value: i16) {
+    tbm_put_uint(mut buf, at, 2u64, value.to_u16().to_u64())
+}
+
+priv fn tbm_put_i32(mut buf: Vec<u8>, at: u64, value: i32) {
+    tbm_put_uint(mut buf, at, 4u64, value.to_u32().to_u64())
+}
+
+priv fn tbm_put_i64(mut buf: Vec<u8>, at: u64, value: i64) {
+    tbm_put_uint(mut buf, at, 8u64, value.to_u64())
+}
+
+priv fn tbm_put_cstr(mut buf: Vec<u8>, at: u64, capacity: u64, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let limit = if capacity > 0u64 { capacity - 1u64 } else { 0u64 }
+    let len = if bytes.len() < limit { bytes.len() } else { limit }
+    for i in 0u64..len {
+        buf[at + i] = bytes[i]
+    }
+    if capacity > 0u64 {
+        buf[at + len] = 0u8
+    }
+}
+
+priv fn tbm_pad4(mut out: Vec<u8>) {
+    let pad = (4u64 - (out.len() & 3u64)) & 3u64
+    for _ in 0u64..pad {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn tbm_push_block(mut out: Vec<u8>, header: Header, code: [u8; 4], old: u64, sdna: u64, count: u64, payload: [u8]) -> Result<(), BlendError> {
+    let b = Block {
+        code: code
+        old: old
+        sdna: sdna
+        count: count
+        len: payload.len()
+        start: 0u64
+    }
+    let encoded = Block.encode(b, header)?
+    out.push_bytes(encoded.view_of())
+    out.push_bytes(payload)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// mesh_split.blood tests (ports crates/ba-blend/src/mesh/split.rs)
+// ---------------------------------------------------------------------------
+
+test "tbm split corners without faces are invalid" {
+    let positions = Vec.filled<[f32; 3]>(3u64, [0.0f32, 0.0f32, 0.0f32])
+    let edges = Vec.with_capacity<[i32; 2]>(3u64)
+    edges.push([0i32, 1i32])
+    edges.push([1i32, 2i32])
+    edges.push([2i32, 0i32])
+    let corner_verts = Vec.with_capacity<i32>(3u64)
+    corner_verts.push(0i32)
+    corner_verts.push(1i32)
+    corner_verts.push(2i32)
+    let corner_edges = Vec.with_capacity<i32>(3u64)
+    corner_edges.push(0i32)
+    corner_edges.push(1i32)
+    corner_edges.push(2i32)
+    let pairs = Vec.filled<[i16; 2]>(3u64, [1000i16, 0i16])
+    let mesh = Mesh {
+        positions: positions
+        edges: edges
+        corner_verts: corner_verts
+        corner_edges: corner_edges
+        custom_normals: .Some(CustomNormals.Encoded { domain: MeshDomain.Corner, values: pairs })
+        ..Mesh.empty()
+    }
+    let res = msp_resolve(mut mesh)
+    assert res.is_err()
+}
+
+test "tbm split terminating sharp edge is counted once" {
+    let positions = Vec.with_capacity<[f32; 3]>(5u64)
+    positions.push([0.0f32, 0.0f32, 0.4f32])
+    positions.push([1.0f32, 0.0f32, 0.4f32])
+    positions.push([0.0f32, 1.0f32, -0.5f32])
+    positions.push([-1.0f32, 0.0f32, -0.5f32])
+    positions.push([0.0f32, -1.0f32, -0.5f32])
+    let face_offsets = Vec.with_capacity<i32>(5u64)
+    face_offsets.push(0i32)
+    face_offsets.push(3i32)
+    face_offsets.push(6i32)
+    face_offsets.push(9i32)
+    face_offsets.push(12i32)
+    let corner_verts = Vec.with_capacity<i32>(12u64)
+    corner_verts.push(0i32)
+    corner_verts.push(1i32)
+    corner_verts.push(2i32)
+    corner_verts.push(0i32)
+    corner_verts.push(2i32)
+    corner_verts.push(3i32)
+    corner_verts.push(0i32)
+    corner_verts.push(3i32)
+    corner_verts.push(4i32)
+    corner_verts.push(0i32)
+    corner_verts.push(4i32)
+    corner_verts.push(1i32)
+    let edges = Vec.with_capacity<[i32; 2]>(8u64)
+    edges.push([0i32, 2i32])
+    edges.push([0i32, 1i32])
+    edges.push([1i32, 2i32])
+    edges.push([0i32, 3i32])
+    edges.push([2i32, 3i32])
+    edges.push([0i32, 4i32])
+    edges.push([3i32, 4i32])
+    edges.push([1i32, 4i32])
+    let corner_edges = Vec.with_capacity<i32>(12u64)
+    corner_edges.push(1i32)
+    corner_edges.push(2i32)
+    corner_edges.push(0i32)
+    corner_edges.push(0i32)
+    corner_edges.push(4i32)
+    corner_edges.push(3i32)
+    corner_edges.push(3i32)
+    corner_edges.push(6i32)
+    corner_edges.push(5i32)
+    corner_edges.push(5i32)
+    corner_edges.push(7i32)
+    corner_edges.push(1i32)
+    let sharp_edge = Vec.with_capacity<bool>(8u64)
+    sharp_edge.push(false)
+    sharp_edge.push(true)
+    sharp_edge.push(false)
+    sharp_edge.push(false)
+    sharp_edge.push(false)
+    sharp_edge.push(false)
+    sharp_edge.push(false)
+    sharp_edge.push(false)
+    let pairs = Vec.with_capacity<[i16; 2]>(12u64)
+    for _ in 0u64..4u64 {
+        pairs.push([11395i16, 30757i16])
+        pairs.push([0i16, 0i16])
+        pairs.push([0i16, 0i16])
+    }
+    let mesh = Mesh {
+        positions: positions
+        face_offsets: face_offsets
+        corner_verts: corner_verts
+        edges: edges
+        corner_edges: corner_edges
+        sharp_edge: sharp_edge
+        custom_normals: .Some(CustomNormals.Encoded { domain: MeshDomain.Corner, values: pairs })
+        ..Mesh.empty()
+    }
+    let .Ok(_) = msp_resolve(mut mesh) else {
+        assert false
+        return
+    }
+    let cn_opt = mesh.custom_normals.clone()
+    let .Some(cn) = cn_opt else {
+        assert false
+        return
+    }
+    match cn {
+        .Float { domain, values } => {
+            assert domain == MeshDomain.Corner
+            assert values.len() == 12u64
+            let expected: [f32; 3] = [0.3509629f32, -0.25058722f32, 0.9022367f32]
+            let i = 0u64
+            while i < values.len() {
+                let v = values[i]
+                for k in 0u64..3u64 {
+                    assert std.f32.abs(v[k] - expected[k]) < 1e-6f32
+                }
+                i += 3u64
+            }
+        }
+        _ => {
+            assert false
+            return
+        }
+    }
+}
+
+test "tbm split right angle fan" {
+    let positions = Vec.with_capacity<[f32; 3]>(4u64)
+    positions.push([0.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 0.0f32, 0.0f32])
+    positions.push([1.0f32, 1.0f32, 0.0f32])
+    positions.push([0.0f32, 1.0f32, 0.0f32])
+    let face_offsets = Vec.with_capacity<i32>(3u64)
+    face_offsets.push(0i32)
+    face_offsets.push(3i32)
+    face_offsets.push(6i32)
+    let corner_verts = Vec.with_capacity<i32>(6u64)
+    corner_verts.push(0i32)
+    corner_verts.push(1i32)
+    corner_verts.push(2i32)
+    corner_verts.push(0i32)
+    corner_verts.push(2i32)
+    corner_verts.push(3i32)
+    let edges = Vec.with_capacity<[i32; 2]>(5u64)
+    edges.push([0i32, 1i32])
+    edges.push([1i32, 2i32])
+    edges.push([2i32, 0i32])
+    edges.push([2i32, 3i32])
+    edges.push([3i32, 0i32])
+    let corner_edges = Vec.with_capacity<i32>(6u64)
+    corner_edges.push(0i32)
+    corner_edges.push(1i32)
+    corner_edges.push(2i32)
+    corner_edges.push(2i32)
+    corner_edges.push(3i32)
+    corner_edges.push(4i32)
+    let pairs = Vec.with_capacity<[i16; 2]>(6u64)
+    pairs.push([32767i16, 32767i16])
+    pairs.push([0i16, 0i16])
+    pairs.push([0i16, 0i16])
+    pairs.push([32767i16, 32767i16])
+    pairs.push([0i16, 0i16])
+    pairs.push([0i16, 0i16])
+    let mesh = Mesh {
+        positions: positions
+        face_offsets: face_offsets
+        corner_verts: corner_verts
+        edges: edges
+        corner_edges: corner_edges
+        custom_normals: .Some(CustomNormals.Encoded { domain: MeshDomain.Corner, values: pairs })
+        ..Mesh.empty()
+    }
+    let .Ok(_) = msp_resolve(mut mesh) else {
+        assert false
+        return
+    }
+    let cn_opt = mesh.custom_normals.clone()
+    let .Some(cn) = cn_opt else {
+        assert false
+        return
+    }
+    match cn {
+        .Float { domain, values } => {
+            assert domain == MeshDomain.Corner
+            assert values.len() == 6u64
+            assert tbm_vec3_eq(values[0], values[3])
+            assert values[0][1] > 0.99999f32
+            assert tbm_vec3_eq(values[1], [0.0f32, 0.0f32, 1.0f32])
+        }
+        _ => {
+            assert false
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// shape.blood tests (ports crates/ba-blend/src/shape.rs)
+// ---------------------------------------------------------------------------
+
+priv struct tbm_BlockSpec {
+    name: str
+    positions: Vec<[f32; 3]>
+    relative: i64
+    value: f32
+    slider_min: f32
+    slider_max: f32
+    position: f32
+    interpolation: i16
+    muted: bool
+    vertex_group: str
+}
+
+priv fn tbm_spec_new(name: str, positions: Vec<[f32; 3]>) -> tbm_BlockSpec {
+    tbm_BlockSpec {
+        name: name.clone()
+        positions: positions.clone()
+        relative: 0i64
+        value: 0.0f32
+        slider_min: 0.0f32
+        slider_max: 1.0f32
+        position: 0.0f32
+        interpolation: 0i16
+        muted: false
+        vertex_group: ""
+    }
+}
+
+@derive(Copy)
+priv struct tbm_FieldLoc {
+    offset: u64
+    size: u64
+}
+
+priv struct tbm_BuiltShape {
+    raw: Vec<u8>
+    mesh_old: u64
+    key_old: u64
+    block_olds: Vec<u64>
+}
+
+priv fn tbm_shape_baseline() -> Result<Vec<u8>, BlendError> {
+    let mesh_obj = WriterMeshObject {
+        name: "ShapeMesh"
+        geometry: WriterGeometry {
+            positions: Vec.filled<[f32; 3]>(3u64, [0.0f32, 0.0f32, 0.0f32])
+            ..WriterGeometry.default()
+        }
+        ..WriterMeshObject.default()
+    }
+    let meshes = Vec.new<WriterMeshObject>()
+    meshes.push(mesh_obj)
+    let scene = WriterScene {
+        meshes: meshes
+        ..WriterScene.default()
+    }
+    WriterScene.encode(scene, Compression.Raw)
+}
+
+priv fn tbm_struct_field(dna: Dna, sty: str, path: str) -> Option<tbm_FieldLoc> {
+    let .Some(first_index) = dna.find(sty) else {
+        return .None
+    }
+    let index = first_index
+    let offset = 0u64
+    let parts = path.split(".")
+    for i in 0u64..parts.len() {
+        let .Some(field) = dna.field(index, parts[i]) else {
+            return .None
+        }
+        offset += field.offset
+        if i + 1u64 == parts.len() {
+            return .Some(tbm_FieldLoc { offset: offset, size: field.size })
+        }
+        let .Some(next_index) = dna.find(dna.type_name(field.ty)) else {
+            return .None
+        }
+        index = next_index
+    }
+    .None
+}
+
+priv fn tbm_set_ptr(mut buf: Vec<u8>, dna: Dna, sty: str, field: str, value: u64) -> Result<(), BlendError> {
+    let .Some(loc) = tbm_struct_field(dna, sty, field) else {
+        return .Err(err_invalid("missing struct field"))
+    }
+    if loc.size != 8u64 {
+        return .Err(err_invalid("pointer field width"))
+    }
+    tbm_put_ptr(mut buf, loc.offset, value)
+    .Ok(())
+}
+
+priv fn tbm_set_int(mut buf: Vec<u8>, dna: Dna, sty: str, field: str, value: i64) -> Result<(), BlendError> {
+    let .Some(loc) = tbm_struct_field(dna, sty, field) else {
+        return .Err(err_invalid("missing struct field"))
+    }
+    if loc.size < 1u64 || loc.size > 8u64 {
+        return .Err(err_invalid("integer field width"))
+    }
+    tbm_put_uint(mut buf, loc.offset, loc.size, value.to_u64())
+    .Ok(())
+}
+
+priv fn tbm_set_float(mut buf: Vec<u8>, dna: Dna, sty: str, field: str, value: f32) -> Result<(), BlendError> {
+    let .Some(loc) = tbm_struct_field(dna, sty, field) else {
+        return .Err(err_invalid("missing struct field"))
+    }
+    if loc.size != 4u64 {
+        return .Err(err_invalid("float field width"))
+    }
+    tbm_put_uint(mut buf, loc.offset, loc.size, std.f32.to_bits(value).to_u64())
+    .Ok(())
+}
+
+priv fn tbm_set_str(mut buf: Vec<u8>, dna: Dna, sty: str, field: str, value: str) -> Result<(), BlendError> {
+    let .Some(loc) = tbm_struct_field(dna, sty, field) else {
+        return .Err(err_invalid("missing struct field"))
+    }
+    for i in 0u64..loc.size {
+        buf[loc.offset + i] = 0u8
+    }
+    let bytes = std.bytes.of_str(value)
+    let limit = if loc.size > 0u64 { loc.size - 1u64 } else { 0u64 }
+    let len = if bytes.len() < limit { bytes.len() } else { limit }
+    for i in 0u64..len {
+        buf[loc.offset + i] = bytes[i]
+    }
+    .Ok(())
+}
+
+priv fn tbm_alloc_old(mut next_old: u64, mut used: Set<u64>) -> u64 {
+    let out = 0u64
+    while true {
+        let old = next_old
+        next_old = std.u64.wrapping_add(next_old, 0x1000u64)
+        if used.insert(old) {
+            out = old
+            break
+        }
+    }
+    out
+}
+
+priv fn tbm_value_field_loc(v: Value, field: str) -> Option<tbm_FieldLoc> {
+    let .Some(f) = v.field(field) else {
+        return .None
+    }
+    let base = Value.block_start(v)
+    let .Some(offset) = bl_checked_add(base, f.offset) else {
+        return .None
+    }
+    .Some(tbm_FieldLoc { offset: offset, size: f.data.len() })
+}
+
+priv fn tbm_field_location(raw: [u8], old: u64, sty: str, field: str) -> Option<tbm_FieldLoc> {
+    let owned = match BlendOwned.parse(raw) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    let file = BlendOwned.as_view(owned)
+    if file.dna.find(sty) is .None {
+        return .None
+    }
+    let .Some(id) = Blend.get(file, old) else {
+        return .None
+    }
+    if id.ty != sty {
+        return .None
+    }
+    tbm_value_field_loc(id, field)
+}
+
+priv fn tbm_patch_uint(mut raw: Vec<u8>, old: u64, sty: str, field: str, value: u64) {
+    let loc_opt = tbm_field_location(raw.view_of(), old, sty, field)
+    let .Some(loc) = loc_opt else {
+        assert false
+        return
+    }
+    tbm_put_uint(mut raw, loc.offset, loc.size, value)
+}
+
+priv fn tbm_build_shape(relative: bool, time: f32, specs: [tbm_BlockSpec], refkey: Option<u64>) -> Result<tbm_BuiltShape, BlendError> {
+    let raw0 = tbm_shape_baseline()?
+    let owned0 = BlendOwned.parse(raw0.view_of())?
+    let file0 = BlendOwned.as_view(owned0)
+    let dna = file0.dna
+    let header = file0.header
+    let mesh_ids = file0.ids("ME")
+    if mesh_ids.len() == 0u64 {
+        return .Err(err_invalid("missing baseline mesh"))
+    }
+    let mesh_old = mesh_ids[0].old
+    let blocks = file0.blocks_vec()
+    if blocks.len() == 0u64 {
+        return .Err(err_invalid("missing baseline end block"))
+    }
+    let end_block = blocks[blocks.len() - 1u64]
+    let insert_at = end_block.start - Header.block_size(header)
+    let used = Set.new<u64>()
+    for i in 0u64..blocks.len() {
+        let _ = used.insert(blocks[i].old)
+    }
+    let next_old = 0x4000_0000_0000u64
+    let key_old = tbm_alloc_old(mut next_old, mut used)
+    let block_olds = Vec.with_capacity<u64>(specs.len())
+    for i in 0u64..specs.len() {
+        block_olds.push(tbm_alloc_old(mut next_old, mut used))
+    }
+    let data_olds = Vec.with_capacity<u64>(specs.len())
+    for i in 0u64..specs.len() {
+        if specs[i].positions.is_empty() {
+            data_olds.push(0u64)
+        } else {
+            data_olds.push(tbm_alloc_old(mut next_old, mut used))
+        }
+    }
+
+    let .Some(key_index) = dna.find("Key") else {
+        return .Err(err_invalid("missing Key struct"))
+    }
+    let .Some(key_st) = dna.structure(key_index) else {
+        return .Err(err_invalid("missing Key structure"))
+    }
+    let key = Vec.filled<u8>(key_st.size, 0u8)
+    tbm_set_str(mut key, dna, "Key", "id.name", "KEShapeKeys")?
+    tbm_set_int(mut key, dna, "Key", "elemsize", 12i64)?
+    tbm_set_int(mut key, dna, "Key", "totkey", specs.len().to_i64())?
+    let rel_flag: i64 = if relative { 1i64 } else { 0i64 }
+    tbm_set_int(mut key, dna, "Key", "type", rel_flag)?
+    tbm_set_float(mut key, dna, "Key", "ctime", time)?
+    let ref_ptr: u64 = 0u64
+    if refkey is .Some(idx) {
+        ref_ptr = block_olds[idx]
+    }
+    tbm_set_ptr(mut key, dna, "Key", "refkey", ref_ptr)?
+    let first_ptr: u64 = 0u64
+    if block_olds.len() > 0u64 {
+        first_ptr = block_olds[0]
+    }
+    let last_ptr: u64 = 0u64
+    if block_olds.len() > 0u64 {
+        last_ptr = block_olds[block_olds.len() - 1u64]
+    }
+    tbm_set_ptr(mut key, dna, "Key", "block.first", first_ptr)?
+    tbm_set_ptr(mut key, dna, "Key", "block.last", last_ptr)?
+
+    let .Some(kb_index) = dna.find("KeyBlock") else {
+        return .Err(err_invalid("missing KeyBlock struct"))
+    }
+    let .Some(kb_st) = dna.structure(kb_index) else {
+        return .Err(err_invalid("missing KeyBlock structure"))
+    }
+    let chunk = Vec.new<u8>()
+    tbm_push_block(mut chunk, header, [75u8, 69u8, 0u8, 0u8], key_old, key_index, 1u64, key.view_of())?
+    for i in 0u64..specs.len() {
+        let kb = Vec.filled<u8>(kb_st.size, 0u8)
+        let next_ptr: u64 = if i + 1u64 < specs.len() { block_olds[i + 1u64] } else { 0u64 }
+        let prev_ptr: u64 = if i > 0u64 { block_olds[i - 1u64] } else { 0u64 }
+        tbm_set_ptr(mut kb, dna, "KeyBlock", "next", next_ptr)?
+        tbm_set_ptr(mut kb, dna, "KeyBlock", "prev", prev_ptr)?
+        tbm_set_float(mut kb, dna, "KeyBlock", "pos", specs[i].position)?
+        tbm_set_float(mut kb, dna, "KeyBlock", "curval", specs[i].value)?
+        tbm_set_int(mut kb, dna, "KeyBlock", "type", specs[i].interpolation.to_i64())?
+        tbm_set_int(mut kb, dna, "KeyBlock", "relative", specs[i].relative)?
+        let muted_i: i64 = if specs[i].muted { 1i64 } else { 0i64 }
+        tbm_set_int(mut kb, dna, "KeyBlock", "flag", muted_i)?
+        tbm_set_int(mut kb, dna, "KeyBlock", "totelem", specs[i].positions.len().to_i64())?
+        tbm_set_int(mut kb, dna, "KeyBlock", "uid", (i + 1u64).to_i64())?
+        tbm_set_ptr(mut kb, dna, "KeyBlock", "data", data_olds[i])?
+        tbm_set_str(mut kb, dna, "KeyBlock", "name", specs[i].name)?
+        tbm_set_str(mut kb, dna, "KeyBlock", "vgroup", specs[i].vertex_group)?
+        tbm_set_float(mut kb, dna, "KeyBlock", "slidermin", specs[i].slider_min)?
+        tbm_set_float(mut kb, dna, "KeyBlock", "slidermax", specs[i].slider_max)?
+        tbm_push_block(mut chunk, header, [68u8, 65u8, 84u8, 65u8], block_olds[i], kb_index, 1u64, kb.view_of())?
+        if !specs[i].positions.is_empty() {
+            let data = Vec.with_capacity<u8>(specs[i].positions.len() * 12u64)
+            for j in 0u64..specs[i].positions.len() {
+                let p = specs[i].positions[j]
+                data.push_u32_le(std.f32.to_bits(p[0]))
+                data.push_u32_le(std.f32.to_bits(p[1]))
+                data.push_u32_le(std.f32.to_bits(p[2]))
+            }
+            tbm_push_block(mut chunk, header, [68u8, 65u8, 84u8, 65u8], data_olds[i], 0u64, 1u64, data.view_of())?
+        }
+    }
+    let raw = Vec.with_capacity<u8>(raw0.len() + chunk.len())
+    raw.push_bytes(raw0[0u64..insert_at])
+    raw.push_bytes(chunk.view_of())
+    raw.push_bytes(raw0[insert_at..raw0.len()])
+
+    let owned1 = BlendOwned.parse(raw.view_of())?
+    let file1 = BlendOwned.as_view(owned1)
+    let .Some(mesh_v) = Blend.get(file1, mesh_old) else {
+        return .Err(err_invalid("missing baseline mesh value"))
+    }
+    let .Some(loc) = tbm_value_field_loc(mesh_v, "key") else {
+        return .Err(err_invalid("missing mesh key field"))
+    }
+    if loc.size != 8u64 {
+        return .Err(err_invalid("mesh key pointer width"))
+    }
+    tbm_put_uint(mut raw, loc.offset, loc.size, key_old)
+    .Ok(tbm_BuiltShape {
+        raw: raw
+        mesh_old: mesh_old
+        key_old: key_old
+        block_olds: block_olds
+    })
+}
+
+priv fn tbm_shape_of_first_mesh(raw: [u8]) -> Result<Option<ShapeKeys>, BlendError> {
+    let owned = BlendOwned.parse(raw)?
+    let file = BlendOwned.as_view(owned)
+    let ids = file.ids("ME")
+    if ids.len() == 0u64 {
+        return .Err(err_invalid("missing ME id"))
+    }
+    shape_keys_read(ids[0])
+}
+
+priv fn tbm_shape_error(raw: [u8]) -> bool {
+    let owned = match BlendOwned.parse(raw) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    let file = BlendOwned.as_view(owned)
+    let ids = file.ids("ME")
+    if ids.len() == 0u64 {
+        return false
+    }
+    match shape_keys_read(ids[0]) {
+        .Err(e) => match e {
+            .Invalid { .. } => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+test "tbm shape missing key pointer is none" {
+    let .Ok(raw) = tbm_shape_baseline() else {
+        assert false
+        return
+    }
+    let .Ok(keys_opt) = tbm_shape_of_first_mesh(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert keys_opt.is_none()
+}
+
+test "tbm shape reads relative shape keys" {
+    let basis = Vec.with_capacity<[f32; 3]>(3u64)
+    basis.push([0.0f32, 0.0f32, 0.0f32])
+    basis.push([1.0f32, 0.0f32, 0.0f32])
+    basis.push([0.0f32, 1.0f32, 0.0f32])
+    let smile = Vec.with_capacity<[f32; 3]>(3u64)
+    smile.push([0.0f32, 0.0f32, 0.0f32])
+    smile.push([1.0f32, 0.5f32, -0.25f32])
+    smile.push([0.0f32, 1.0f32, 2.0f32])
+    let first = tbm_spec_new("Basis", basis.clone())
+    first.slider_max = 1.5f32
+    let second = tbm_spec_new("Smile", smile.clone())
+    second.relative = 0i64
+    second.value = 0.75f32
+    second.slider_min = -1.0f32
+    second.slider_max = 2.5f32
+    second.position = 0.5f32
+    second.interpolation = 3i16
+    second.muted = true
+    second.vertex_group = "Mouth"
+    let specs = Vec.new<tbm_BlockSpec>()
+    specs.push(first)
+    specs.push(second)
+    let .Ok(built) = tbm_build_shape(true, 1.25f32, specs.view_of(), .Some(0u64)) else {
+        assert false
+        return
+    }
+    let .Ok(keys_opt) = tbm_shape_of_first_mesh(built.raw.view_of()) else {
+        assert false
+        return
+    }
+    let .Some(keys) = keys_opt else {
+        assert false
+        return
+    }
+    assert keys.old == built.key_old
+    assert keys.name == "ShapeKeys"
+    assert keys.relative
+    assert keys.time == 1.25f32
+    assert keys.basis == 0u64
+    assert keys.blocks.len() == 2u64
+    assert keys.blocks[0].name == "Basis"
+    assert tbm_pos_slice_eq(keys.blocks[0].positions.view_of(), basis.view_of())
+    assert keys.blocks[0].slider_max == 1.5f32
+    assert !keys.blocks[0].muted
+    assert keys.blocks[1].name == "Smile"
+    assert tbm_pos_slice_eq(keys.blocks[1].positions.view_of(), smile.view_of())
+    assert keys.blocks[1].relative == 0u64
+    assert keys.blocks[1].value == 0.75f32
+    assert keys.blocks[1].slider_min == -1.0f32
+    assert keys.blocks[1].slider_max == 2.5f32
+    assert keys.blocks[1].position == 0.5f32
+    assert keys.blocks[1].interpolation == 3i32
+    assert keys.blocks[1].muted
+    assert keys.blocks[1].vertex_group == "Mouth"
+}
+
+test "tbm shape absolute key and second basis" {
+    let empty = Vec.new<[f32; 3]>()
+    let only = Vec.with_capacity<[f32; 3]>(1u64)
+    only.push([1.0f32, 2.0f32, 3.0f32])
+    let first = tbm_spec_new("Empty", empty.clone())
+    first.position = 1.0f32
+    let second = tbm_spec_new("Only", only.clone())
+    second.position = 2.0f32
+    let specs = Vec.new<tbm_BlockSpec>()
+    specs.push(first)
+    specs.push(second)
+    let .Ok(built) = tbm_build_shape(false, 0.5f32, specs.view_of(), .Some(1u64)) else {
+        assert false
+        return
+    }
+    let .Ok(keys_opt) = tbm_shape_of_first_mesh(built.raw.view_of()) else {
+        assert false
+        return
+    }
+    let .Some(keys) = keys_opt else {
+        assert false
+        return
+    }
+    assert !keys.relative
+    assert keys.time == 0.5f32
+    assert keys.basis == 1u64
+    assert keys.blocks[0].positions.is_empty()
+    assert tbm_pos_slice_eq(keys.blocks[1].positions.view_of(), only.view_of())
+    assert keys.blocks[1].position == 2.0f32
+}
+
+test "tbm shape rejects malformed shape keys" {
+    let positions = Vec.with_capacity<[f32; 3]>(1u64)
+    positions.push([1.0f32, 2.0f32, 3.0f32])
+    let spec = tbm_spec_new("Basis", positions)
+    let specs = Vec.new<tbm_BlockSpec>()
+    specs.push(spec)
+    let .Ok(built) = tbm_build_shape(true, 0.0f32, specs.view_of(), .Some(0u64)) else {
+        assert false
+        return
+    }
+    let raw0 = built.raw.clone()
+    tbm_patch_uint(mut raw0, built.key_old, "Key", "totkey", 0u64)
+    assert tbm_shape_error(raw0.view_of())
+
+    let raw1 = built.raw.clone()
+    tbm_patch_uint(mut raw1, built.key_old, "Key", "totkey", 2u64)
+    assert tbm_shape_error(raw1.view_of())
+
+    let raw2 = built.raw.clone()
+    tbm_patch_uint(mut raw2, built.key_old, "Key", "totkey", (-1i32).to_u32().to_u64())
+    assert tbm_shape_error(raw2.view_of())
+
+    let raw3 = built.raw.clone()
+    tbm_patch_uint(mut raw3, built.block_olds[0], "KeyBlock", "totelem", 2u64)
+    assert tbm_shape_error(raw3.view_of())
+
+    let raw4 = built.raw.clone()
+    tbm_patch_uint(mut raw4, built.block_olds[0], "KeyBlock", "data", 0u64)
+    assert tbm_shape_error(raw4.view_of())
+
+    let raw5 = built.raw.clone()
+    tbm_patch_uint(mut raw5, built.key_old, "Key", "elemsize", 16u64)
+    assert tbm_shape_error(raw5.view_of())
+
+    let raw6 = built.raw.clone()
+    tbm_patch_uint(mut raw6, built.mesh_old, "Mesh", "key", 0xdead_beefu64)
+    assert tbm_shape_error(raw6.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// multires.blood tests (ports crates/ba-blend/src/multires.rs)
+// ---------------------------------------------------------------------------
+
+test "tbm multires grid side matches blender totdisp table" {
+    assert DisplacementGrids.side_for_level(0u32).is_none()
+    let .Some(v1) = DisplacementGrids.side_for_level(1u32) else { assert false; return }
+    assert v1 == 2u64
+    let .Some(v2) = DisplacementGrids.side_for_level(2u32) else { assert false; return }
+    assert v2 == 3u64
+    let .Some(v3) = DisplacementGrids.side_for_level(3u32) else { assert false; return }
+    assert v3 == 5u64
+    let .Some(v4) = DisplacementGrids.side_for_level(4u32) else { assert false; return }
+    assert v4 == 9u64
+    let .Some(v13) = DisplacementGrids.side_for_level(13u32) else { assert false; return }
+    assert v13 == 4097u64
+    assert DisplacementGrids.side_for_level(14u32).is_none()
+}
+
+test "tbm multires sample returns zero for missing grids" {
+    let grids = Vec.with_capacity<Option<Vec<[f32; 3]>>>(2u64)
+    grids.push(.None)
+    let g = Vec.with_capacity<[f32; 3]>(4u64)
+    g.push([0.0f32, 0.0f32, 0.0f32])
+    g.push([1.0f32, 2.0f32, 3.0f32])
+    g.push([4.0f32, 5.0f32, 6.0f32])
+    g.push([7.0f32, 8.0f32, 9.0f32])
+    grids.push(.Some(g))
+    let dg = DisplacementGrids {
+        grid_size: 2u64
+        grids: grids
+    }
+    assert tbm_vec3_eq(DisplacementGrids.sample(dg, 0u64, 1u64, 1u64), [0.0f32, 0.0f32, 0.0f32])
+    assert tbm_vec3_eq(DisplacementGrids.sample(dg, 1u64, 1u64, 0u64), [1.0f32, 2.0f32, 3.0f32])
+    assert tbm_vec3_eq(DisplacementGrids.sample(dg, 1u64, 0u64, 1u64), [4.0f32, 5.0f32, 6.0f32])
+    assert tbm_vec3_eq(DisplacementGrids.sample(dg, 1u64, 1u64, 1u64), [7.0f32, 8.0f32, 9.0f32])
+    assert tbm_vec3_eq(DisplacementGrids.sample(dg, 1u64, 2u64, 0u64), [0.0f32, 0.0f32, 0.0f32])
+    assert tbm_vec3_eq(DisplacementGrids.sample(dg, 2u64, 0u64, 0u64), [0.0f32, 0.0f32, 0.0f32])
+    assert DisplacementGrids.len(dg) == 2u64
+    assert !DisplacementGrids.is_empty(dg)
+}
+
+// ---------------------------------------------------------------------------
+// metaballs.blood tests (ports crates/ba-blend/src/metaballs.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct tbm_EdgeKey {
+    a: i32
+    b: i32
+}
+
+priv fn tbm_ball(center: [f32; 3], rad: f32, s: f32) -> mb_Ball {
+    let rad2 = 1.0f32 / (rad * rad)
+    mb_Ball {
+        center: center
+        rad2: rad2
+        s: s
+    }
+}
+
+priv fn tbm_check_watertight(mesh: Mesh) {
+    assert !mesh.positions.is_empty()
+    for i in 0u64..mesh.positions.len() {
+        let p = mesh.positions[i]
+        assert std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])
+    }
+    assert mesh.normals.len() == mesh.positions.len()
+    assert Mesh.face_count(mesh) + 1u64 == mesh.face_offsets.len()
+    assert mesh.corner_verts.len() == mesh.corner_edges.len()
+    let directed = Map.new<tbm_EdgeKey, u64>()
+    let undirected = Map.new<tbm_EdgeKey, u64>()
+    let faces = Mesh.face_count(mesh)
+    for f in 0u64..faces {
+        let .Some(vs) = Mesh.face_verts(mesh, f) else {
+            assert false
+            return
+        }
+        assert vs.len() == 3u64 || vs.len() == 4u64
+        for vi in 0u64..vs.len() {
+            let v = vs[vi]
+            assert v >= 0i32
+            assert v.to_u64() < mesh.positions.len()
+        }
+        for k in 0u64..vs.len() {
+            let a = vs[k]
+            let b = vs[(k + 1u64) % vs.len()]
+            let dk = tbm_EdgeKey { a: a, b: b }
+            let prev = directed.lookup(dk) ?? 0u64
+            directed.insert(dk, prev + 1u64)
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            let uk = tbm_EdgeKey { a: lo, b: hi }
+            let uprev = undirected.lookup(uk) ?? 0u64
+            undirected.insert(uk, uprev + 1u64)
+        }
+    }
+    let keys = undirected.keys_view()
+    assert keys.len() == undirected.len()
+    for ki in 0u64..keys.len() {
+        let edge = keys[ki]
+        let count = undirected.lookup(edge) ?? 0u64
+        assert count == 2u64
+        let forward = directed.lookup(edge) ?? 0u64
+        let reverse = directed.lookup(tbm_EdgeKey { a: edge.b, b: edge.a }) ?? 0u64
+        assert forward == 1u64
+        assert reverse == 1u64
+    }
+    let used = Vec.filled<bool>(mesh.positions.len(), false)
+    for ci in 0u64..mesh.corner_verts.len() {
+        let v = mesh.corner_verts[ci]
+        assert v >= 0i32
+        used[v.to_u64()] = true
+    }
+    for ui in 0u64..used.len() {
+        assert used[ui]
+    }
+}
+
+priv fn tbm_metaball_volume(mesh: Mesh) -> f64 {
+    let sum = 0.0f64
+    let faces = Mesh.face_count(mesh)
+    for f in 0u64..faces {
+        let .Some(vs) = Mesh.face_verts(mesh, f) else {
+            return 0.0f64
+        }
+        let p0 = mesh.positions[vs[0].to_u64()]
+        let i = 1u64
+        while i + 1u64 < vs.len() {
+            let a = mesh.positions[vs[i].to_u64()]
+            let b = mesh.positions[vs[i + 1u64].to_u64()]
+            let ax = a[0].to_f64() - p0[0].to_f64()
+            let ay = a[1].to_f64() - p0[1].to_f64()
+            let az = a[2].to_f64() - p0[2].to_f64()
+            let bx = b[0].to_f64() - p0[0].to_f64()
+            let by = b[1].to_f64() - p0[1].to_f64()
+            let bz = b[2].to_f64() - p0[2].to_f64()
+            let cx = ay * bz - az * by
+            let cy = az * bx - ax * bz
+            let cz = ax * by - ay * bx
+            sum += p0[0].to_f64() * cx + p0[1].to_f64() * cy + p0[2].to_f64() * cz
+            i += 1u64
+        }
+    }
+    sum / 6.0f64
+}
+
+test "tbm metaball single ball is closed and deduplicated" {
+    let balls = Vec.with_capacity<mb_Ball>(1u64)
+    balls.push(tbm_ball([0.0f32, 0.0f32, 0.0f32], 1.0f32, 2.0f32))
+    let .Some(mesh) = mb_tessellate_balls(7u64, "mb", balls.view_of(), 0.6f32, 0.25f32) else {
+        assert false
+        return
+    }
+    assert mesh.old == 7u64
+    tbm_check_watertight(mesh)
+    let r = std.f64.sqrt(1.0f64 - std.f64.pow(0.6f64 / 2.0f64, 1.0f64 / 3.0f64))
+    let expected = 4.0f64 / 3.0f64 * std.f64.PI * r * r * r
+    let got = tbm_metaball_volume(mesh)
+    assert got > 0.0f64
+    assert std.f64.abs(got - expected) < expected * 0.15f64
+    let bounds: [f32; 3] = [std.f32.MAX, std.f32.MAX, std.f32.MAX]
+    for i in 0u64..mesh.positions.len() {
+        let p = mesh.positions[i]
+        for k in 0u64..3u64 {
+            if p[k] < bounds[k] {
+                bounds[k] = p[k]
+            }
+        }
+    }
+    assert bounds[0] < -0.4f32 && bounds[0] > -0.8f32
+}
+
+test "tbm metaball negative ball reduces surface" {
+    let positive = Vec.with_capacity<mb_Ball>(1u64)
+    positive.push(tbm_ball([0.0f32, 0.0f32, 0.0f32], 1.0f32, 2.0f32))
+    let carved = Vec.with_capacity<mb_Ball>(2u64)
+    carved.push(tbm_ball([0.0f32, 0.0f32, 0.0f32], 1.0f32, 2.0f32))
+    carved.push(tbm_ball([0.0f32, 0.0f32, 0.0f32], 1.0f32, -1.0f32))
+    let .Some(a) = mb_tessellate_balls(1u64, "a", positive.view_of(), 0.6f32, 0.25f32) else {
+        assert false
+        return
+    }
+    let .Some(b) = mb_tessellate_balls(2u64, "b", carved.view_of(), 0.6f32, 0.25f32) else {
+        assert false
+        return
+    }
+    tbm_check_watertight(b)
+    let va = tbm_metaball_volume(a)
+    let vb = tbm_metaball_volume(b)
+    assert vb > 0.0f64 && vb < va * 0.65f64
+}
+
+test "tbm metaball resolution controls vertex count" {
+    let balls = Vec.with_capacity<mb_Ball>(1u64)
+    balls.push(tbm_ball([0.0f32, 0.0f32, 0.0f32], 1.0f32, 2.0f32))
+    let .Some(coarse) = mb_tessellate_balls(1u64, "c", balls.view_of(), 0.6f32, 0.4f32) else {
+        assert false
+        return
+    }
+    let .Some(fine) = mb_tessellate_balls(1u64, "f", balls.view_of(), 0.6f32, 0.15f32) else {
+        assert false
+        return
+    }
+    tbm_check_watertight(coarse)
+    tbm_check_watertight(fine)
+    assert fine.positions.len() > coarse.positions.len()
+    let vc = tbm_metaball_volume(coarse)
+    let vf = tbm_metaball_volume(fine)
+    assert std.f64.abs(vf - vc) < vc * 0.5f64
+}
+
+test "tbm metaball misses and empty shapes return none" {
+    let empty = Vec.new<mb_Ball>()
+    assert mb_tessellate_balls(1u64, "e", empty.view_of(), 0.6f32, 0.2f32).is_none()
+    let negative_only = Vec.with_capacity<mb_Ball>(1u64)
+    negative_only.push(tbm_ball([0.0f32, 0.0f32, 0.0f32], 1.0f32, -1.0f32))
+    assert mb_tessellate_balls(1u64, "n", negative_only.view_of(), 0.6f32, 0.2f32).is_none()
+    let too_thick = Vec.with_capacity<mb_Ball>(1u64)
+    too_thick.push(tbm_ball([0.0f32, 0.0f32, 0.0f32], 1.0f32, 0.1f32))
+    assert mb_tessellate_balls(1u64, "t", too_thick.view_of(), 0.6f32, 0.2f32).is_none()
+}
+
+test "tbm metaball multiple balls form connected or separate closed surface" {
+    let balls = Vec.with_capacity<mb_Ball>(3u64)
+    balls.push(tbm_ball([0.0f32, 0.0f32, 0.0f32], 1.0f32, 2.0f32))
+    balls.push(tbm_ball([1.1f32, 0.0f32, 0.0f32], 1.0f32, 2.0f32))
+    balls.push(tbm_ball([-3.0f32, 0.0f32, 0.0f32], 1.0f32, 2.0f32))
+    let .Some(mesh) = mb_tessellate_balls(3u64, "m", balls.view_of(), 0.6f32, 0.25f32) else {
+        assert false
+        return
+    }
+    tbm_check_watertight(mesh)
+    assert tbm_metaball_volume(mesh) > 0.0f64
+}
+
+// ---------------------------------------------------------------------------
+// parity_sdna.rs tests (shuffled/padded synthetic SDNA + AttributeStorage)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct tbm_Rng {
+    state: u64
+}
+
+priv fn tbm_rng_new(seed: u32) -> tbm_Rng {
+    let state = std.u64.wrapping_add(
+        std.u64.wrapping_mul(seed.to_u64(), 0x9E37_79B9_7F4A_7C15u64),
+        0xA076_1D64_78BD_642Fu64
+    )
+    tbm_Rng { state: state }
+}
+
+priv fn tbm_rng_next(mut r: tbm_Rng) -> u64 {
+    r.state = std.u64.wrapping_add(
+        std.u64.wrapping_mul(r.state, 6_364_136_223_846_793_005u64),
+        1_442_695_040_888_963_407u64
+    )
+    r.state ^ (r.state >> 29u64)
+}
+
+priv fn tbm_rng_below(mut r: tbm_Rng, upper: u64) -> u64 {
+    tbm_rng_next(mut r) % upper
+}
+
+priv struct tbm_Sf {
+    ty: str
+    member: str
+}
+
+priv fn tbm_sf(ty: str, member: str) -> tbm_Sf {
+    tbm_Sf {
+        ty: ty.clone()
+        member: member.clone()
+    }
+}
+
+priv struct tbm_LayoutField {
+    ty: str
+    member: str
+    offset: u64
+}
+
+priv struct tbm_LayoutStruct {
+    name: str
+    size: u64
+    fields: Vec<tbm_LayoutField>
+}
+
+priv struct tbm_DnaBuilder {
+    pointer_size: u64
+    sizes: Map<str, u64>
+    structs: Vec<tbm_LayoutStruct>
+}
+
+priv fn tbm_parse_dim(s: str) -> u64 {
+    let out = 0u64
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 {
+            break
+        }
+        out = out * 10u64 + (c - 48u8).to_u64()
+    }
+    out
+}
+
+priv fn tbm_field_size(b: tbm_DnaBuilder, ty: str, member: str) -> u64 {
+    let pointer = member.starts_with("*") || member.starts_with("(*")
+    let unit: u64 = 0u64
+    if pointer {
+        unit = b.pointer_size
+    } else {
+        let size_opt = b.sizes.lookup(ty)
+        let .Some(size) = size_opt else {
+            assert false
+            return 0u64
+        }
+        unit = size
+    }
+    let count = 1u64
+    let parts = member.split("[")
+    for pi in 1u64..parts.len() {
+        let dim = tbm_parse_dim(parts[pi])
+        count = count * dim
+    }
+    unit * count
+}
+
+priv fn tbm_dna_add(mut b: tbm_DnaBuilder, name: str, fields: [tbm_Sf]) -> u64 {
+    let offset = 0u64
+    let layout_fields = Vec.with_capacity<tbm_LayoutField>(fields.len())
+    for i in 0u64..fields.len() {
+        let size = tbm_field_size(b, fields[i].ty, fields[i].member)
+        layout_fields.push(tbm_LayoutField {
+            ty: fields[i].ty.clone()
+            member: fields[i].member.clone()
+            offset: offset
+        })
+        offset += size
+    }
+    let index = b.structs.len()
+    b.sizes.insert(name.clone(), offset)
+    b.structs.push(tbm_LayoutStruct {
+        name: name.clone()
+        size: offset
+        fields: layout_fields
+    })
+    index
+}
+
+priv fn tbm_shuffled_layout(mut rng: tbm_Rng, semantic: [tbm_Sf]) -> Vec<tbm_Sf> {
+    let order = Vec.with_capacity<u64>(semantic.len())
+    for i in 0u64..semantic.len() {
+        order.push(i)
+    }
+    let index = order.len()
+    while index > 1u64 {
+        index -= 1u64
+        let swap_i = tbm_rng_below(mut rng, index + 1u64)
+        let tmp = order[index]
+        order[index] = order[swap_i]
+        order[swap_i] = tmp
+    }
+    let identity = order.len() > 1u64
+    if identity {
+        for i in 0u64..order.len() {
+            if order[i] != i {
+                identity = false
+                break
+            }
+        }
+    }
+    if identity {
+        let first = order[0]
+        for i in 1u64..order.len() {
+            order[i - 1u64] = order[i]
+        }
+        order[order.len() - 1u64] = first
+    }
+    let layout = Vec.new<tbm_Sf>()
+    let pad_id = 0u64
+    for oi in 0u64..order.len() {
+        let idx = order[oi]
+        let padding = 1u64 + tbm_rng_below(mut rng, 7u64)
+        let member = if padding == 1u64 {
+            "_pad${pad_id}"
+        } else {
+            "_pad${pad_id}[${padding}]"
+        }
+        layout.push(tbm_sf("char", member))
+        pad_id += 1u64
+        layout.push(tbm_sf(semantic[idx].ty, semantic[idx].member))
+    }
+    let tail = tbm_rng_below(mut rng, 8u64)
+    if tail > 0u64 {
+        let member = if tail == 1u64 {
+            "_pad${pad_id}"
+        } else {
+            "_pad${pad_id}[${tail}]"
+        }
+        layout.push(tbm_sf("char", member))
+    }
+    layout
+}
+
+priv fn tbm_dna_new(pointer_size: u64) -> tbm_DnaBuilder {
+    let sizes = Map.new<str, u64>()
+    sizes.insert("char", 1u64)
+    sizes.insert("uchar", 1u64)
+    sizes.insert("short", 2u64)
+    sizes.insert("ushort", 2u64)
+    sizes.insert("int", 4u64)
+    sizes.insert("uint", 4u64)
+    sizes.insert("float", 4u64)
+    sizes.insert("double", 8u64)
+    sizes.insert("int8_t", 1u64)
+    sizes.insert("int64_t", 8u64)
+    sizes.insert("void", 0u64)
+    tbm_DnaBuilder {
+        pointer_size: pointer_size
+        sizes: sizes
+        structs: Vec.new<tbm_LayoutStruct>()
+    }
+}
+
+priv fn tbm_build_dna(seed: u32) -> tbm_DnaBuilder {
+    let rng = tbm_rng_new(seed)
+    let dna = tbm_dna_new(8u64)
+    let link_fields = Vec.new<tbm_Sf>()
+    link_fields.push(tbm_sf("void", "*next"))
+    link_fields.push(tbm_sf("void", "*prev"))
+    tbm_dna_add(mut dna, "Link", link_fields.view_of())
+
+    let array_sem = Vec.new<tbm_Sf>()
+    array_sem.push(tbm_sf("void", "*data"))
+    array_sem.push(tbm_sf("void", "*sharing_info"))
+    array_sem.push(tbm_sf("int64_t", "size"))
+    array_sem.push(tbm_sf("int8_t", "is_single"))
+    array_sem.push(tbm_sf("char", "_pad[7]"))
+    let array_layout = tbm_shuffled_layout(mut rng, array_sem.view_of())
+    tbm_dna_add(mut dna, "AttributeArray", array_layout.view_of())
+
+    let attr_sem = Vec.new<tbm_Sf>()
+    attr_sem.push(tbm_sf("char", "*name"))
+    attr_sem.push(tbm_sf("short", "data_type"))
+    attr_sem.push(tbm_sf("int8_t", "domain"))
+    attr_sem.push(tbm_sf("int8_t", "storage_type"))
+    attr_sem.push(tbm_sf("char", "_pad[4]"))
+    attr_sem.push(tbm_sf("void", "*data"))
+    let attr_layout = tbm_shuffled_layout(mut rng, attr_sem.view_of())
+    tbm_dna_add(mut dna, "Attribute", attr_layout.view_of())
+
+    let storage_sem = Vec.new<tbm_Sf>()
+    storage_sem.push(tbm_sf("Attribute", "*dna_attributes"))
+    storage_sem.push(tbm_sf("int", "dna_attributes_num"))
+    storage_sem.push(tbm_sf("char", "_pad[4]"))
+    storage_sem.push(tbm_sf("void", "*runtime"))
+    let storage_layout = tbm_shuffled_layout(mut rng, storage_sem.view_of())
+    tbm_dna_add(mut dna, "AttributeStorage", storage_layout.view_of())
+
+    let id_fields = Vec.new<tbm_Sf>()
+    id_fields.push(tbm_sf("char", "name[258]"))
+    tbm_dna_add(mut dna, "ID", id_fields.view_of())
+
+    let mesh_sem = Vec.new<tbm_Sf>()
+    mesh_sem.push(tbm_sf("ID", "id"))
+    mesh_sem.push(tbm_sf("int", "totvert"))
+    mesh_sem.push(tbm_sf("int", "totedge"))
+    mesh_sem.push(tbm_sf("int", "totpoly"))
+    mesh_sem.push(tbm_sf("int", "totloop"))
+    mesh_sem.push(tbm_sf("int", "*poly_offset_indices"))
+    mesh_sem.push(tbm_sf("AttributeStorage", "attribute_storage"))
+    mesh_sem.push(tbm_sf("char", "*active_uv_map_attribute"))
+    mesh_sem.push(tbm_sf("short", "totcol"))
+    let mesh_layout = tbm_shuffled_layout(mut rng, mesh_sem.view_of())
+    tbm_dna_add(mut dna, "Mesh", mesh_layout.view_of())
+    dna
+}
+
+priv fn tbm_encode_strings(mut out: Vec<u8>, tag: str, values: [str]) {
+    out.push_str(tag)
+    out.push_u32_le(values.len().to_u32())
+    for i in 0..values.len() {
+        out.push_str(values[i])
+        out.push_byte(0u8)
+    }
+    tbm_pad4(mut out)
+}
+
+priv fn tbm_dna_index(b: tbm_DnaBuilder, name: str) -> u64 {
+    for i in 0u64..b.structs.len() {
+        if b.structs[i].name == name {
+            return i
+        }
+    }
+    assert false
+    0u64
+}
+
+priv fn tbm_struct_size(b: tbm_DnaBuilder, name: str) -> u64 {
+    for i in 0u64..b.structs.len() {
+        if b.structs[i].name == name {
+            return b.structs[i].size
+        }
+    }
+    assert false
+    0u64
+}
+
+priv fn tbm_member_bare_eq(member: str, target: str) -> bool {
+    let start = 0u64
+    while start < member.len() && member.byte(start) == 42u8 {
+        start += 1u64
+    }
+    let end = start
+    while end < member.len() && member.byte(end) != 91u8 {
+        end += 1u64
+    }
+    if end - start != target.len() {
+        return false
+    }
+    for i in 0u64..target.len() {
+        if member.byte(start + i) != target.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tbm_struct_offset(b: tbm_DnaBuilder, name: str, field: str) -> u64 {
+    for i in 0u64..b.structs.len() {
+        if b.structs[i].name == name {
+            let st = b.structs[i]
+            for j in 0u64..st.fields.len() {
+                if tbm_member_bare_eq(st.fields[j].member, field) {
+                    return st.fields[j].offset
+                }
+            }
+        }
+    }
+    assert false
+    0u64
+}
+
+priv fn tbm_encode_dna(b: tbm_DnaBuilder) -> Vec<u8> {
+    let primitives: Vec<str> = ["char", "uchar", "short", "ushort", "int", "uint", "float", "double", "int8_t", "int64_t", "void"]
+    let types = Vec.new<str>()
+    for i in 0u64..primitives.len() {
+        types.push(primitives[i].clone())
+    }
+    for i in 0u64..b.structs.len() {
+        types.push(b.structs[i].name.clone())
+    }
+    let type_index = Map.new<str, u64>()
+    for i in 0u64..types.len() {
+        type_index.insert(types[i].clone(), i)
+    }
+    let names = Vec.new<str>()
+    let name_index = Map.new<str, u64>()
+    for si in 0u64..b.structs.len() {
+        for fi in 0u64..b.structs[si].fields.len() {
+            let member = b.structs[si].fields[fi].member.clone()
+            if !name_index.contains(member) {
+                name_index.insert(member.clone(), names.len())
+                names.push(member)
+            }
+        }
+    }
+    let out = Vec.new<u8>()
+    out.push_str("SDNA")
+    tbm_encode_strings(mut out, "NAME", names.view_of())
+    tbm_encode_strings(mut out, "TYPE", types.view_of())
+    out.push_str("TLEN")
+    for ti in 0u64..types.len() {
+        let size_opt = b.sizes.lookup(types[ti])
+        let .Some(size) = size_opt else {
+            assert false
+            return out
+        }
+        out.push_u16_le(size.to_u16())
+    }
+    tbm_pad4(mut out)
+    out.push_str("STRC")
+    out.push_u32_le(b.structs.len().to_u32())
+    for si in 0u64..b.structs.len() {
+        let st_name = b.structs[si].name.clone()
+        let ty_idx = type_index.lookup(st_name) ?? 0u64
+        out.push_u16_le(ty_idx.to_u16())
+        out.push_u16_le(b.structs[si].fields.len().to_u16())
+        for fi in 0u64..b.structs[si].fields.len() {
+            let fty_name = b.structs[si].fields[fi].ty.clone()
+            let fname_member = b.structs[si].fields[fi].member.clone()
+            let fty = type_index.lookup(fty_name) ?? 0u64
+            let fname = name_index.lookup(fname_member) ?? 0u64
+            out.push_u16_le(fty.to_u16())
+            out.push_u16_le(fname.to_u16())
+        }
+    }
+    out
+}
+
+priv fn tbm_float3_bytes(values: [[f32; 3]]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(values.len() * 12u64)
+    for i in 0u64..values.len() {
+        let v = values[i]
+        out.push_u32_le(std.f32.to_bits(v[0]))
+        out.push_u32_le(std.f32.to_bits(v[1]))
+        out.push_u32_le(std.f32.to_bits(v[2]))
+    }
+    out
+}
+
+priv fn tbm_float2_bytes(values: [[f32; 2]]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(values.len() * 8u64)
+    for i in 0u64..values.len() {
+        let v = values[i]
+        out.push_u32_le(std.f32.to_bits(v[0]))
+        out.push_u32_le(std.f32.to_bits(v[1]))
+    }
+    out
+}
+
+priv fn tbm_i32_bytes(values: [i32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(values.len() * 4u64)
+    for i in 0u64..values.len() {
+        out.push_u32_le(values[i].to_u32())
+    }
+    out
+}
+
+priv fn tbm_i32_pairs_bytes(values: [[i32; 2]]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(values.len() * 8u64)
+    for i in 0u64..values.len() {
+        let pair = values[i]
+        out.push_u32_le(pair[0].to_u32())
+        out.push_u32_le(pair[1].to_u32())
+    }
+    out
+}
+
+priv const tbm_POSITIONS: [[f32; 3]; 5] = [
+    [0.125f32, -1.5f32, 2.25f32],
+    [1.0f32, 0.0f32, 0.5f32],
+    [2.5f32, 1.75f32, -0.25f32],
+    [-0.5f32, 3.0f32, 1.0f32],
+    [0.75f32, -2.25f32, 4.0f32]
+]
+
+priv const tbm_NEW_POSITIONS: [[f32; 3]; 5] = [
+    [10.5f32, -20.25f32, 30.75f32],
+    [-11.0f32, 21.5f32, -31.25f32],
+    [12.75f32, 22.0f32, 32.5f32],
+    [-13.5f32, 23.25f32, -33.0f32],
+    [14.0f32, -24.5f32, 34.125f32]
+]
+
+priv const tbm_EDGES: [[i32; 2]; 6] = [
+    [0i32, 1i32],
+    [1i32, 2i32],
+    [2i32, 0i32],
+    [0i32, 3i32],
+    [3i32, 4i32],
+    [4i32, 2i32]
+]
+
+priv const tbm_CORNER_VERTS: [i32; 7] = [0i32, 1i32, 2i32, 0i32, 2i32, 4i32, 3i32]
+priv const tbm_CORNER_EDGES: [i32; 7] = [0i32, 1i32, 2i32, 2i32, 5i32, 4i32, 3i32]
+priv const tbm_FACE_OFFSETS: [i32; 3] = [0i32, 3i32, 7i32]
+priv const tbm_MATERIALS: [i32; 2] = [2i32, 5i32]
+
+priv const tbm_UVS: [[f32; 2]; 7] = [
+    [0.0f32, 0.0f32],
+    [1.0f32, 0.0f32],
+    [0.5f32, 1.0f32],
+    [0.25f32, 0.75f32],
+    [0.75f32, 0.25f32],
+    [0.125f32, 0.875f32],
+    [0.875f32, 0.125f32]
+]
+
+priv fn tbm_positions_vec() -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(5u64)
+    for i in 0u64..5u64 {
+        out.push(tbm_POSITIONS[i])
+    }
+    out
+}
+
+priv fn tbm_new_positions_vec() -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(5u64)
+    for i in 0u64..5u64 {
+        out.push(tbm_NEW_POSITIONS[i])
+    }
+    out
+}
+
+priv fn tbm_edges_vec() -> Vec<[i32; 2]> {
+    let out = Vec.with_capacity<[i32; 2]>(6u64)
+    for i in 0u64..6u64 {
+        out.push(tbm_EDGES[i])
+    }
+    out
+}
+
+priv fn tbm_corners_vec() -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(7u64)
+    for i in 0u64..7u64 {
+        out.push(tbm_CORNER_VERTS[i])
+    }
+    out
+}
+
+priv fn tbm_corner_edges_vec() -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(7u64)
+    for i in 0u64..7u64 {
+        out.push(tbm_CORNER_EDGES[i])
+    }
+    out
+}
+
+priv fn tbm_face_offsets_vec() -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(3u64)
+    for i in 0u64..3u64 {
+        out.push(tbm_FACE_OFFSETS[i])
+    }
+    out
+}
+
+priv fn tbm_materials_vec() -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(2u64)
+    for i in 0u64..2u64 {
+        out.push(tbm_MATERIALS[i])
+    }
+    out
+}
+
+priv fn tbm_uvs_vec() -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(7u64)
+    for i in 0u64..7u64 {
+        out.push(tbm_UVS[i])
+    }
+    out
+}
+
+priv struct tbm_Pending {
+    old: u64
+    sdna: u64
+    count: u64
+    bytes: Vec<u8>
+}
+
+priv struct tbm_FileBuilder {
+    header: Header
+    blocks: Vec<u8>
+    next_old: u64
+}
+
+priv fn tbm_fb_new(header: Header) -> tbm_FileBuilder {
+    tbm_FileBuilder {
+        header: header
+        blocks: Vec.new<u8>()
+        next_old: 1000u64
+    }
+}
+
+priv fn tbm_fb_alloc(mut f: tbm_FileBuilder) -> u64 {
+    let old = f.next_old
+    f.next_old += 1u64
+    old
+}
+
+priv fn tbm_fb_push(mut f: tbm_FileBuilder, code: [u8; 4], old: u64, sdna: u64, count: u64, bytes: [u8]) -> Result<(), BlendError> {
+    let block = Block {
+        code: code
+        old: old
+        sdna: sdna
+        count: count
+        len: bytes.len()
+        start: 0u64
+    }
+    let encoded = Block.encode(block, f.header)?
+    f.blocks.push_bytes(encoded.view_of())
+    f.blocks.push_bytes(bytes)
+    .Ok(())
+}
+
+priv fn tbm_fb_finish(mut f: tbm_FileBuilder, dna: tbm_DnaBuilder) -> Result<Vec<u8>, BlendError> {
+    let dna_old = f.next_old
+    f.next_old += 1u64
+    let dna_bytes = tbm_encode_dna(dna)
+    tbm_fb_push(mut f, [68u8, 78u8, 65u8, 49u8], dna_old, 0u64, 1u64, dna_bytes.view_of())?
+    let empty: [u8] = []
+    tbm_fb_push(mut f, [69u8, 78u8, 68u8, 66u8], 0u64, 0u64, 0u64, empty)?
+    let header_bytes = Header.encode(f.header)?
+    let out = Vec.with_capacity<u8>(header_bytes.len() + f.blocks.len())
+    out.push_bytes(header_bytes.view_of())
+    out.push_bytes(f.blocks.view_of())
+    .Ok(out)
+}
+
+priv struct tbm_SceneBuilder {
+    file: tbm_FileBuilder
+    pending: Vec<tbm_Pending>
+}
+
+priv fn tbm_sb_alloc(mut sb: tbm_SceneBuilder) -> u64 {
+    let old = sb.file.next_old
+    sb.file.next_old += 1u64
+    old
+}
+
+priv fn tbm_sb_raw(mut sb: tbm_SceneBuilder, move bytes: Vec<u8>) -> u64 {
+    let old = tbm_sb_alloc(mut sb)
+    sb.pending.push(tbm_Pending {
+        old: old
+        sdna: 0u64
+        count: 1u64
+        bytes: bytes
+    })
+    old
+}
+
+priv fn tbm_sb_typed(mut sb: tbm_SceneBuilder, sdna: u64, count: u64, move bytes: Vec<u8>) -> u64 {
+    let old = tbm_sb_alloc(mut sb)
+    sb.pending.push(tbm_Pending {
+        old: old
+        sdna: sdna
+        count: count
+        bytes: bytes
+    })
+    old
+}
+
+priv fn tbm_sb_finish(mut sb: tbm_SceneBuilder, dna: tbm_DnaBuilder, mesh_old: u64, mesh_bytes: [u8]) -> Result<Vec<u8>, BlendError> {
+    let mesh_sdna = tbm_dna_index(dna, "Mesh")
+    tbm_fb_push(mut sb.file, [77u8, 69u8, 0u8, 0u8], mesh_old, mesh_sdna, 1u64, mesh_bytes)?
+    let pending_len = sb.pending.len()
+    for i in 0u64..pending_len {
+        let old = sb.pending[i].old
+        let sdna = sb.pending[i].sdna
+        let count = sb.pending[i].count
+        let bytes = sb.pending[i].bytes.clone()
+        tbm_fb_push(mut sb.file, [68u8, 65u8, 84u8, 65u8], old, sdna, count, bytes.view_of())?
+    }
+    tbm_fb_finish(mut sb.file, dna)
+}
+
+priv struct tbm_AttrData {
+    name: str
+    data_type: i16
+    domain: u8
+    data: Vec<u8>
+    count: u64
+}
+
+priv struct tbm_AttrRow {
+    name_old: u64
+    data_type: i16
+    domain: u8
+    array_old: u64
+}
+
+priv struct tbm_BuiltAttrs {
+    raw: Vec<u8>
+    mesh_old: u64
+    positions_old: u64
+}
+
+priv fn tbm_write_counts(dna: tbm_DnaBuilder, mut mesh: Vec<u8>) {
+    tbm_put_i16(mut mesh, tbm_struct_offset(dna, "Mesh", "totcol"), 6i16)
+    tbm_put_i32(mut mesh, tbm_struct_offset(dna, "Mesh", "totvert"), 5i32)
+    tbm_put_i32(mut mesh, tbm_struct_offset(dna, "Mesh", "totedge"), 6i32)
+    tbm_put_i32(mut mesh, tbm_struct_offset(dna, "Mesh", "totpoly"), 2i32)
+    tbm_put_i32(mut mesh, tbm_struct_offset(dna, "Mesh", "totloop"), 7i32)
+}
+
+priv fn tbm_build_attributes(dna: tbm_DnaBuilder, header: Header) -> Result<tbm_BuiltAttrs, BlendError> {
+    let sb = tbm_SceneBuilder {
+        file: tbm_fb_new(header)
+        pending: Vec.new<tbm_Pending>()
+    }
+    let mesh_old = tbm_sb_alloc(mut sb)
+    let pos_vals = tbm_positions_vec()
+    let edge_vals = tbm_edges_vec()
+    let corner_vals = tbm_corners_vec()
+    let corner_edge_vals = tbm_corner_edges_vec()
+    let face_offset_vals = tbm_face_offsets_vec()
+    let material_vals = tbm_materials_vec()
+    let uv_vals = tbm_uvs_vec()
+    let attrs = Vec.with_capacity<tbm_AttrData>(6u64)
+    attrs.push(tbm_AttrData {
+        name: "position"
+        data_type: 7i16
+        domain: 0u8
+        data: tbm_float3_bytes(pos_vals.view_of())
+        count: 5u64
+    })
+    attrs.push(tbm_AttrData {
+        name: ".edge_verts"
+        data_type: 4i16
+        domain: 1u8
+        data: tbm_i32_pairs_bytes(edge_vals.view_of())
+        count: 6u64
+    })
+    attrs.push(tbm_AttrData {
+        name: ".corner_vert"
+        data_type: 3i16
+        domain: 3u8
+        data: tbm_i32_bytes(corner_vals.view_of())
+        count: 7u64
+    })
+    attrs.push(tbm_AttrData {
+        name: ".corner_edge"
+        data_type: 3i16
+        domain: 3u8
+        data: tbm_i32_bytes(corner_edge_vals.view_of())
+        count: 7u64
+    })
+    attrs.push(tbm_AttrData {
+        name: "UVMap"
+        data_type: 6i16
+        domain: 3u8
+        data: tbm_float2_bytes(uv_vals.view_of())
+        count: 7u64
+    })
+    attrs.push(tbm_AttrData {
+        name: "material_index"
+        data_type: 3i16
+        domain: 2u8
+        data: tbm_i32_bytes(material_vals.view_of())
+        count: 2u64
+    })
+
+    let array_sdna = tbm_dna_index(dna, "AttributeArray")
+    let array_size = tbm_struct_size(dna, "AttributeArray")
+    let array_data_off = tbm_struct_offset(dna, "AttributeArray", "data")
+    let array_size_off = tbm_struct_offset(dna, "AttributeArray", "size")
+    let array_single_off = tbm_struct_offset(dna, "AttributeArray", "is_single")
+    let rows = Vec.with_capacity<tbm_AttrRow>(attrs.len())
+    let positions_old = 0u64
+    for ai in 0u64..attrs.len() {
+        let name = attrs[ai].name.clone()
+        let data_type = attrs[ai].data_type
+        let domain = attrs[ai].domain
+        let count = attrs[ai].count
+        let data = attrs[ai].data.clone()
+        let data_old = tbm_sb_raw(mut sb, move data)
+        if name == "position" {
+            positions_old = data_old
+        }
+        let array = Vec.filled<u8>(array_size, 0u8)
+        tbm_put_ptr(mut array, array_data_off, data_old)
+        tbm_put_i64(mut array, array_size_off, count.to_i64())
+        array[array_single_off] = 0u8
+        let array_old = tbm_sb_typed(mut sb, array_sdna, 1u64, move array)
+        let name_bytes = std.bytes.of_str(name)
+        name_bytes.push_byte(0u8)
+        let name_old = tbm_sb_raw(mut sb, move name_bytes)
+        rows.push(tbm_AttrRow {
+            name_old: name_old
+            data_type: data_type
+            domain: domain
+            array_old: array_old
+        })
+    }
+
+    let attr_sdna = tbm_dna_index(dna, "Attribute")
+    let attr_size = tbm_struct_size(dna, "Attribute")
+    let attr_name_off = tbm_struct_offset(dna, "Attribute", "name")
+    let attr_dtype_off = tbm_struct_offset(dna, "Attribute", "data_type")
+    let attr_domain_off = tbm_struct_offset(dna, "Attribute", "domain")
+    let attr_storage_off = tbm_struct_offset(dna, "Attribute", "storage_type")
+    let attr_data_off = tbm_struct_offset(dna, "Attribute", "data")
+    let attr_bytes = Vec.filled<u8>(attr_size * rows.len(), 0u8)
+    for index in 0u64..rows.len() {
+        let base = index * attr_size
+        tbm_put_ptr(mut attr_bytes, base + attr_name_off, rows[index].name_old)
+        tbm_put_i16(mut attr_bytes, base + attr_dtype_off, rows[index].data_type)
+        attr_bytes[base + attr_domain_off] = rows[index].domain
+        attr_bytes[base + attr_storage_off] = 0u8
+        tbm_put_ptr(mut attr_bytes, base + attr_data_off, rows[index].array_old)
+    }
+    let attributes_old = tbm_sb_typed(mut sb, attr_sdna, rows.len(), move attr_bytes)
+
+    let offsets_bytes = tbm_i32_bytes(face_offset_vals.view_of())
+    let offsets_old = tbm_sb_raw(mut sb, move offsets_bytes)
+    let active_uv_bytes = std.bytes.of_str("UVMap")
+    active_uv_bytes.push_byte(0u8)
+    let active_uv_old = tbm_sb_raw(mut sb, move active_uv_bytes)
+
+    let mesh_size = tbm_struct_size(dna, "Mesh")
+    let mesh = Vec.filled<u8>(mesh_size, 0u8)
+    let id_off = tbm_struct_offset(dna, "Mesh", "id")
+    let id_name_off = tbm_struct_offset(dna, "ID", "name")
+    tbm_put_cstr(mut mesh, id_off + id_name_off, 258u64, "MEAttrs")
+    tbm_write_counts(dna, mut mesh)
+    let storage_base = tbm_struct_offset(dna, "Mesh", "attribute_storage")
+    let storage_dna_off = tbm_struct_offset(dna, "AttributeStorage", "dna_attributes")
+    let storage_num_off = tbm_struct_offset(dna, "AttributeStorage", "dna_attributes_num")
+    tbm_put_ptr(mut mesh, tbm_struct_offset(dna, "Mesh", "poly_offset_indices"), offsets_old)
+    tbm_put_ptr(mut mesh, storage_base + storage_dna_off, attributes_old)
+    tbm_put_i32(mut mesh, storage_base + storage_num_off, rows.len().to_i32())
+    tbm_put_ptr(mut mesh, tbm_struct_offset(dna, "Mesh", "active_uv_map_attribute"), active_uv_old)
+    let raw = tbm_sb_finish(mut sb, dna, mesh_old, mesh.view_of())?
+    .Ok(tbm_BuiltAttrs {
+        raw: raw
+        mesh_old: mesh_old
+        positions_old: positions_old
+    })
+}
+
+test "tbm parity sdna shuffled layouts and set positions" {
+    let seeds: [u32; 5] = [42u32, 0u32, 1u32, 7u32, 123456u32]
+    let expected_pos = tbm_positions_vec()
+    let new_pos = tbm_new_positions_vec()
+    let expected_edges = tbm_edges_vec()
+    let expected_corners = tbm_corners_vec()
+    let expected_corner_edges = tbm_corner_edges_vec()
+    let expected_face_offsets = tbm_face_offsets_vec()
+    let expected_materials = tbm_materials_vec()
+    let expected_uvs = tbm_uvs_vec()
+    let new_bytes = tbm_float3_bytes(new_pos.view_of())
+    for si in 0u64..5u64 {
+        let seed = seeds[si]
+        let dna = tbm_build_dna(seed)
+        let built = match tbm_build_attributes(dna, tbm_header_503()) {
+            .Ok(b) => b
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let owned1 = match BlendOwned.parse(built.raw.view_of()) {
+            .Ok(v) => v
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let view1 = BlendOwned.as_view(owned1)
+        let results = Blend.meshes(view1)
+        assert results.len() == 1u64
+        let extracted = 0u64
+        for r in results {
+            match r {
+                .Ok(mesh) => {
+                    extracted += 1u64
+                    assert tbm_pos_slice_eq(mesh.positions.view_of(), expected_pos.view_of())
+                    assert tbm_i32x2_slice_eq(mesh.edges.view_of(), expected_edges.view_of())
+                    assert tbm_i32_slice_eq(mesh.corner_verts.view_of(), expected_corners.view_of())
+                    assert tbm_i32_slice_eq(mesh.corner_edges.view_of(), expected_corner_edges.view_of())
+                    assert tbm_i32_slice_eq(mesh.face_offsets.view_of(), expected_face_offsets.view_of())
+                    assert tbm_f32x2_slice_eq(mesh.uvs.view_of(), expected_uvs.view_of())
+                    assert tbm_i32_slice_eq(mesh.material_indices.view_of(), expected_materials.view_of())
+                }
+                .Err(_) => {
+                    assert false
+                    return
+                }
+            }
+        }
+        assert extracted == 1u64
+
+        let owned2 = match BlendOwned.parse(built.raw.view_of()) {
+            .Ok(v) => v
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let set_res = BlendOwned.set_positions(mut owned2, built.mesh_old, new_pos.view_of())
+        if set_res is .Err(_) {
+            assert false
+            return
+        }
+        let view2 = BlendOwned.as_view(owned2)
+        let edited_opt = Blend.data(view2, built.positions_old)
+        let .Some(edited) = edited_opt else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(edited, new_bytes.view_of())
+        let mesh_after = match Blend.mesh(view2, built.mesh_old) {
+            .Ok(m) => m
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert tbm_pos_slice_eq(mesh_after.positions.view_of(), new_pos.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// real Blender 5.3 fixture mesh extraction
+// ---------------------------------------------------------------------------
+
+priv fn tbm_attr_value_len(v: AttributeValues) -> u64 {
+    match v {
+        .Bool { values } => values.len()
+        .Int { values } => values.len()
+        .Float { values } => values.len()
+        .Vector { values } => values.len()
+    }
+}
+
+test "tbm real blender fixtures mesh attributes bevel and selection" {
+    provide { std.sys.Host } {
+        let names: Vec<str> = ["cloth", "geometry", "instances", "surfaces"]
+        let total_meshes = 0u64
+        for ni in 0u64..names.len() {
+            let path = "blood/ba-blend/testdata/${names[ni]}.blend"
+            let raw = std.sys.Fs.read(path)?
+            assert raw.len() > 17u64
+            let .Ok(owned) = BlendOwned.parse(raw.view_of()) else {
+                assert false
+                return
+            }
+            let view = BlendOwned.as_view(owned)
+            let results = Blend.meshes(view)
+            assert results.len() > 0u64
+            for r in results {
+                match r {
+                    .Ok(mesh) => {
+                        total_meshes += 1u64
+                        assert !mesh.name.is_empty()
+                        assert mesh.corner_verts.len() == mesh.corner_edges.len()
+                        if !mesh.face_offsets.is_empty() {
+                            assert Mesh.face_count(mesh) + 1u64 == mesh.face_offsets.len()
+                            let last_off = mesh.face_offsets[mesh.face_offsets.len() - 1u64]
+                            assert last_off >= 0i32
+                            assert last_off.to_u64() == mesh.corner_verts.len()
+                            for fi in 0u64..Mesh.face_count(mesh) {
+                                let .Some(vs) = Mesh.face_verts(mesh, fi) else {
+                                    assert false
+                                    return
+                                }
+                                assert vs.len() >= 3u64
+                                for vi in 0u64..vs.len() {
+                                    let v = vs[vi]
+                                    assert v >= 0i32
+                                    assert v.to_u64() < mesh.positions.len()
+                                }
+                            }
+                        }
+                        let ga = match Blend.generic_attributes(view, mesh) {
+                            .Ok(v) => v
+                            .Err(_) => {
+                                assert false
+                                return
+                            }
+                        }
+                        let complete = ga.1
+                        let attrs = ga.0.clone()
+                        let _ = complete
+                        for ai in 0u64..attrs.len() {
+                            assert !attrs[ai].name.is_empty()
+                            let count = tbm_attr_value_len(attrs[ai].values.clone())
+                            let domain = attrs[ai].domain
+                            if domain == MeshDomain.Point {
+                                assert count == mesh.positions.len()
+                            } else if domain == MeshDomain.Edge {
+                                assert count == mesh.edges.len()
+                            } else if domain == MeshDomain.Face {
+                                assert count == Mesh.face_count(mesh)
+                            } else if domain == MeshDomain.Corner {
+                                assert count == mesh.corner_verts.len()
+                            } else {
+                                assert false
+                                return
+                            }
+                        }
+                        let bw_res = Blend.bevel_weights(view, mesh, "")
+                        let .Ok(bw_opt) = bw_res else {
+                            assert false
+                            return
+                        }
+                        if bw_opt is .Some(weights) {
+                            assert weights.len() == mesh.edges.len()
+                            for wi in 0u64..weights.len() {
+                                assert std.f32.is_finite(weights[wi])
+                            }
+                        }
+                        let bw_named_res = Blend.bevel_weights(view, mesh, "bevel_weight_edge")
+                        let .Ok(_) = bw_named_res else {
+                            assert false
+                            return
+                        }
+                        let sf_res = Blend.selected_faces(view, mesh)
+                        let .Ok(sf_opt) = sf_res else {
+                            assert false
+                            return
+                        }
+                        if sf_opt is .Some(flags) {
+                            assert flags.len() == Mesh.face_count(mesh)
+                            let any = false
+                            for fi in 0u64..flags.len() {
+                                if flags[fi] {
+                                    any = true
+                                    break
+                                }
+                            }
+                            assert any
+                        }
+                        let mr_res = Blend.multires_displacements(view, mesh)
+                        let .Ok(mr_opt) = mr_res else {
+                            assert false
+                            return
+                        }
+                        if mr_opt is .Some(dg) {
+                            assert DisplacementGrids.len(dg) == mesh.corner_verts.len()
+                        }
+                    }
+                    .Err(_) => {
+                        assert false
+                        return
+                    }
+                }
+            }
+        }
+        assert total_meshes > 0u64
+    }
+}

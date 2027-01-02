@@ -1,0 +1,1472 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.mesh.boolean_csg
+
+priv const MAX_NAME_BYTES: u64 = 63u64
+priv const DEFAULT_SOLVER: str = "EXACT"
+priv const DEFAULT_PRIMITIVE_SEGMENTS: u32 = 32u32
+priv const DEFAULT_SPHERE_RINGS: u32 = 16u32
+
+@derive(Copy, Eq)
+priv enum SolverKind {
+    Exact
+    Manifold
+    Fast
+    Voxel
+}
+
+priv enum InputSpec {
+    Named { name: str }
+    Sphere { center: [f64; 3], radius: f64, segments: u32, rings: u32 }
+    Box { center: [f64; 3], size: [f64; 3] }
+    Cylinder { center: [f64; 3], radius: f64, height: f64, segments: u32 }
+}
+
+priv struct OperandSolid {
+    priv mesh: ba_commands.svc.types.TriMesh
+    priv materials: Vec<str>
+}
+
+@derive(Copy)
+priv struct MetricsData {
+    priv vertices: u64
+    priv triangles: u64
+    priv watertight: bool
+    priv boundary_edges: u64
+    priv non_manifold_edges: u64
+    priv connected_components: u64
+    priv genus: Option<u64>
+    priv signed_volume: f64
+    priv bbox_min: Option<[f64; 3]>
+    priv bbox_max: Option<[f64; 3]>
+}
+
+priv struct Welder {
+    priv positions: Vec<[f32; 3]>
+    priv keys: Vec<[u32; 3]>
+    priv buckets: std.BTreeMap<u64, Vec<u32>>
+}
+
+priv fn validation(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val(msg)
+}
+
+priv fn validation_hint(msg: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(msg, hint)
+}
+
+priv fn invalid_state(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state(msg)
+}
+
+priv fn invalid_state_hint(msg: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state_hint(msg, hint)
+}
+
+priv fn shim_validation(prefix: str, err: ba_commands.dom.ShimError) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val("${prefix}: ${err.message}")
+}
+
+priv fn shim_internal(prefix: str, err: ba_commands.dom.ShimError) -> ba_protocol.CommandError {
+    ba_commands.jv.err_internal("${prefix}: ${err.message}")
+}
+
+priv fn SolverKind.parse(raw: str) -> Result<SolverKind, ba_protocol.CommandError> {
+    let up = ba_commands.jv.upper(raw)
+    match up {
+        "EXACT" => .Ok(SolverKind.Exact),
+        "MANIFOLD" => .Ok(SolverKind.Manifold),
+        "FAST" => .Ok(SolverKind.Fast),
+        "VOXEL" => .Ok(SolverKind.Voxel),
+        _ => .Err(validation("mesh.boolean: solver must be EXACT, MANIFOLD, FAST or VOXEL")),
+    }
+}
+
+priv fn SolverKind.as_str(k: SolverKind) -> str {
+    match k {
+        .Exact => "EXACT",
+        .Manifold => "MANIFOLD",
+        .Fast => "FAST",
+        .Voxel => "VOXEL",
+    }
+}
+
+priv fn SolverKind.is_exact(k: SolverKind) -> bool {
+    match k {
+        .Exact => true,
+        _ => false,
+    }
+}
+
+priv fn is_json_list(v: std.json.Value) -> bool {
+    match v {
+        .List { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_blank(s: str) -> bool {
+    if s.len() == 0u64 {
+        return true
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_name(name: str) -> Result<(), ba_protocol.CommandError> {
+    if name.len() > MAX_NAME_BYTES || is_blank(name) || has_nul(name) {
+        return .Err(validation("expected a name of 1..63 bytes without NUL"))
+    }
+    .Ok(())
+}
+
+priv fn check_point(v: [f64; 3]) -> Result<[f32; 3], ba_protocol.CommandError> {
+    let x = v[0].to_f32()
+    let y = v[1].to_f32()
+    let z = v[2].to_f32()
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return .Err(validation("mesh.boolean: coordinate exceeds mesh precision"))
+    }
+    .Ok([x, y, z])
+}
+
+priv fn positive_param(p: std.json.Value, key: str) -> Result<f64, ba_protocol.CommandError> {
+    match ba_commands.jv.opt_f64(p, key)? {
+        .Some(v) => {
+            if v > 0.0f64 && v.to_f32().is_finite() {
+                .Ok(v)
+            } else {
+                .Err(validation("mesh.boolean: expected positive ${key}"))
+            }
+        }
+        .None => .Err(validation("mesh.boolean: expected positive ${key}")),
+    }
+}
+
+priv fn count_param(p: std.json.Value, key: str, fallback: u32, min: u32, max: u32) -> Result<u32, ba_protocol.CommandError> {
+    match ba_commands.jv.opt_i64(p, key)? {
+        .None => .Ok(fallback),
+        .Some(n) => {
+            if n >= min.to_i64() && n <= max.to_i64() {
+                .Ok(n.to_u32())
+            } else {
+                .Err(validation("mesh.boolean: ${key} must be ${min}..${max}"))
+            }
+        }
+    }
+}
+
+priv fn InputSpec.parse(p: std.json.Value) -> Result<InputSpec, ba_protocol.CommandError> {
+    match p {
+        .Str { value: name } => .Ok(InputSpec.Named { name: name.clone() }),
+        .Object { .. } => {
+            let center_opt = ba_commands.jv.opt_f64_3(p, "center")?
+            let center: [f64; 3] = match center_opt {
+                .Some(c) => c,
+                .None => [0.0f64, 0.0f64, 0.0f64],
+            }
+            check_point(center)?
+            let segments = count_param(p, "segments", DEFAULT_PRIMITIVE_SEGMENTS, 3u32, 2048u32)?
+            let kind = match ba_commands.jv.str_at(p, "type") {
+                .Some(s) => s,
+                .None => "",
+            }
+            match kind {
+                "sphere" => {
+                    let rings = count_param(p, "rings", DEFAULT_SPHERE_RINGS, 2u32, 1024u32)?
+                    let radius = positive_param(p, "radius")?
+                    check_point([
+                        std.f64.abs(center[0]) + radius,
+                        std.f64.abs(center[1]) + radius,
+                        std.f64.abs(center[2]) + radius,
+                    ])?
+                    .Ok(InputSpec.Sphere {
+                        center: center,
+                        radius: radius,
+                        segments: segments,
+                        rings: rings,
+                    })
+                }
+                "box" => {
+                    let size = match ba_commands.jv.opt_f64_3(p, "size")? {
+                        .Some(v) => v,
+                        .None => return .Err(validation("mesh.boolean: expected three positive dimensions")),
+                    }
+                    if !(size[0] > 0.0f64 && size[1] > 0.0f64 && size[2] > 0.0f64) {
+                        return .Err(validation("mesh.boolean: expected three positive dimensions"))
+                    }
+                    check_point(size)?
+                    check_point([
+                        std.f64.abs(center[0]) + size[0] / 2.0f64,
+                        std.f64.abs(center[1]) + size[1] / 2.0f64,
+                        std.f64.abs(center[2]) + size[2] / 2.0f64,
+                    ])?
+                    .Ok(InputSpec.Box { center: center, size: size })
+                }
+                "cylinder" => {
+                    let radius = positive_param(p, "radius")?
+                    let height = positive_param(p, "height")?
+                    check_point([
+                        std.f64.abs(center[0]) + radius,
+                        std.f64.abs(center[1]) + radius,
+                        std.f64.abs(center[2]) + height / 2.0f64,
+                    ])?
+                    .Ok(InputSpec.Cylinder {
+                        center: center,
+                        radius: radius,
+                        height: height,
+                        segments: segments,
+                    })
+                }
+                _ => .Err(validation("mesh.boolean: expected a mesh name, sphere, box or cylinder")),
+            }
+        }
+        _ => .Err(validation("mesh.boolean: expected a mesh name, sphere, box or cylinder")),
+    }
+}
+
+priv fn InputSpec.named_name(s: InputSpec) -> Option<str> {
+    match s {
+        .Named { name } => .Some(name.clone()),
+        _ => .None,
+    }
+}
+
+priv fn charge(remaining: u64, n: u64) -> Result<u64, ba_protocol.CommandError> {
+    match ba_commands.jv.add_u64(remaining, n) {
+        .Some(v) => .Ok(v),
+        .None => .Err(validation("mesh.boolean: input triangle count overflows")),
+    }
+}
+
+priv fn make_trimesh(move positions: Vec<[f32; 3]>, move triangles: Vec<[u32; 3]>) -> ba_commands.svc.types.TriMesh {
+    let n = triangles.len()
+    ba_commands.svc.types.TriMesh {
+        positions: positions,
+        triangles: triangles,
+        normals: Vec.new<[f32; 3]>(),
+        uvs: Vec.new<[f32; 2]>(),
+        material_indices: Vec.filled<u32>(n, 0u32),
+    }
+}
+
+priv fn build_box(center: [f64; 3], size: [f64; 3]) -> ba_commands.svc.types.TriMesh {
+    let cx = center[0]
+    let cy = center[1]
+    let cz = center[2]
+    let hx = size[0] / 2.0f64
+    let hy = size[1] / 2.0f64
+    let hz = size[2] / 2.0f64
+    let x0 = cx - hx
+    let x1 = cx + hx
+    let y0 = cy - hy
+    let y1 = cy + hy
+    let z0 = cz - hz
+    let z1 = cz + hz
+    let positions: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(8u64, [0.0f32, 0.0f32, 0.0f32])
+    positions[0] = [x0.to_f32(), y0.to_f32(), z0.to_f32()]
+    positions[1] = [x1.to_f32(), y0.to_f32(), z0.to_f32()]
+    positions[2] = [x1.to_f32(), y1.to_f32(), z0.to_f32()]
+    positions[3] = [x0.to_f32(), y1.to_f32(), z0.to_f32()]
+    positions[4] = [x0.to_f32(), y0.to_f32(), z1.to_f32()]
+    positions[5] = [x1.to_f32(), y0.to_f32(), z1.to_f32()]
+    positions[6] = [x1.to_f32(), y1.to_f32(), z1.to_f32()]
+    positions[7] = [x0.to_f32(), y1.to_f32(), z1.to_f32()]
+    let triangles: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(12u64)
+    triangles.push([0u32, 2u32, 1u32])
+    triangles.push([0u32, 3u32, 2u32])
+    triangles.push([4u32, 5u32, 6u32])
+    triangles.push([4u32, 6u32, 7u32])
+    triangles.push([0u32, 1u32, 5u32])
+    triangles.push([0u32, 5u32, 4u32])
+    triangles.push([3u32, 7u32, 6u32])
+    triangles.push([3u32, 6u32, 2u32])
+    triangles.push([0u32, 4u32, 7u32])
+    triangles.push([0u32, 7u32, 3u32])
+    triangles.push([1u32, 2u32, 6u32])
+    triangles.push([1u32, 6u32, 5u32])
+    make_trimesh(move positions, move triangles)
+}
+
+priv fn build_sphere(center: [f64; 3], radius: f64, segments: u32, rings: u32) -> ba_commands.svc.types.TriMesh {
+    let n = segments.to_u64()
+    let ring_n = rings.to_u64()
+    let ring_verts = n * (ring_n - 1u64)
+    let total_verts = ring_verts + 2u64
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(total_verts)
+    let triangles: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(2u64 * n * (ring_n - 1u64))
+    positions.push([center[0].to_f32(), center[1].to_f32(), (center[2] + radius).to_f32()])
+    for j in 1u64..ring_n {
+        let phi = std.f64.PI * j.to_f64() / ring_n.to_f64()
+        let sp = std.f64.sin(phi)
+        let cp = std.f64.cos(phi)
+        for i in 0..n {
+            let theta = std.f64.TAU * i.to_f64() / n.to_f64()
+            let x = std.f64.cos(theta)
+            let y = std.f64.sin(theta)
+            positions.push([
+                (center[0] + radius * sp * x).to_f32(),
+                (center[1] + radius * sp * y).to_f32(),
+                (center[2] + radius * cp).to_f32(),
+            ])
+            let a = (1u64 + (j - 1u64) * n + i).to_u32()
+            let b = (1u64 + (j - 1u64) * n + ((i + 1u64) % n)).to_u32()
+            if j == 1u64 {
+                triangles.push([0u32, a, b])
+            } else {
+                let prev = a - segments
+                triangles.push([prev, a, b])
+                triangles.push([prev, b, b - segments])
+            }
+            if j == ring_n - 1u64 {
+                let bottom = (ring_verts + 1u64).to_u32()
+                triangles.push([a, bottom, b])
+            }
+        }
+    }
+    positions.push([center[0].to_f32(), center[1].to_f32(), (center[2] - radius).to_f32()])
+    make_trimesh(move positions, move triangles)
+}
+
+priv fn build_cylinder(center: [f64; 3], radius: f64, height: f64, segments: u32) -> ba_commands.svc.types.TriMesh {
+    let n = segments.to_u64()
+    let half_h = height / 2.0f64
+    let total_verts = 2u64 * n + 2u64
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(total_verts)
+    let triangles: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(4u64 * n)
+    for i in 0..n {
+        let theta = std.f64.TAU * i.to_f64() / n.to_f64()
+        let x = std.f64.cos(theta)
+        let y = std.f64.sin(theta)
+        positions.push([
+            (center[0] + radius * x).to_f32(),
+            (center[1] + radius * y).to_f32(),
+            (center[2] - half_h).to_f32(),
+        ])
+    }
+    for i in 0..n {
+        let theta = std.f64.TAU * i.to_f64() / n.to_f64()
+        let x = std.f64.cos(theta)
+        let y = std.f64.sin(theta)
+        positions.push([
+            (center[0] + radius * x).to_f32(),
+            (center[1] + radius * y).to_f32(),
+            (center[2] + half_h).to_f32(),
+        ])
+    }
+    let bottom_center = (2u64 * n).to_u32()
+    let top_center = (2u64 * n + 1u64).to_u32()
+    positions.push([center[0].to_f32(), center[1].to_f32(), (center[2] - half_h).to_f32()])
+    positions.push([center[0].to_f32(), center[1].to_f32(), (center[2] + half_h).to_f32()])
+    for i in 0..n {
+        let i0 = i.to_u32()
+        let i1 = ((i + 1u64) % n).to_u32()
+        let t0 = segments + i0
+        let t1 = segments + i1
+        triangles.push([i0, i1, t1])
+        triangles.push([i0, t1, t0])
+        triangles.push([bottom_center, i1, i0])
+        triangles.push([top_center, t0, t1])
+    }
+    make_trimesh(move positions, move triangles)
+}
+
+priv fn Welder.new() -> Welder {
+    Welder {
+        positions: Vec.new<[f32; 3]>(),
+        keys: Vec.new<[u32; 3]>(),
+        buckets: std.BTreeMap.new<u64, Vec<u32>>(),
+    }
+}
+
+priv fn hash_bits(x: u32, y: u32, z: u32) -> u64 {
+    let h0 = ba_commands.jv.fnv1a64_u64(1469598103934665603u64, x.to_u64())
+    let h1 = ba_commands.jv.fnv1a64_u64(h0, y.to_u64())
+    ba_commands.jv.fnv1a64_u64(h1, z.to_u64())
+}
+
+priv fn Welder.intern(mut w: Welder, p: [f32; 3]) -> u32 {
+    let x = p[0] + 0.0f32
+    let y = p[1] + 0.0f32
+    let z = p[2] + 0.0f32
+    let bits: [u32; 3] = [x.to_bits(), y.to_bits(), z.to_bits()]
+    let h = hash_bits(bits[0], bits[1], bits[2])
+    let cand = match w.buckets.get_cloned(h) {
+        .Some(v) => v,
+        .None => Vec.new<u32>(),
+    }
+    for ci in 0..cand.len() {
+        let idx = match cand.get_cloned(ci) {
+            .Some(v) => v,
+            .None => 0u32,
+        }
+        let k = match w.keys.get_cloned(idx.to_u64()) {
+            .Some(v) => v,
+            .None => [0u32, 0u32, 0u32],
+        }
+        if k[0] == bits[0] && k[1] == bits[1] && k[2] == bits[2] {
+            return idx
+        }
+    }
+    let new_idx = w.positions.len().to_u32()
+    w.positions.push([x, y, z])
+    w.keys.push(bits)
+    let cand_out = cand
+    cand_out.push(new_idx)
+    w.buckets.insert(move h, move cand_out)
+    new_idx
+}
+
+priv fn object_in_scene(e: ba_commands.dom.NativeEngine, name: str) -> bool {
+    let handles = e.scene_objects()
+    for i in 0..handles.len() {
+        if handles.get_cloned(i) is .Some(h) {
+            if e.name_of(h) is .Ok(n) {
+                if n == name {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn transform_vertex(m: ba_commands.math.Mat4, p: [f32; 3]) -> Option<[f32; 3]> {
+    if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+        return .None
+    }
+    let v = ba_commands.math.Mat4.transform_point(m, ba_commands.math.Vec3.from_f32(p))
+    let a = ba_commands.math.Vec3.to_f32(v)
+    if a[0].is_finite() && a[1].is_finite() && a[2].is_finite() {
+        .Some(a)
+    } else {
+        .None
+    }
+}
+
+priv fn evaluated_solid(e: ba_commands.dom.NativeEngine, name: str) -> Result<OperandSolid, ba_protocol.CommandError> {
+    let obj = match e.object_data(name) {
+        .Some(o) => o,
+        .None => return .Err(validation_hint("Unknown object: ${name}", "Use a mesh object name listed by `scene.inspect`.")),
+    }
+    if !object_in_scene(e, name) {
+        return .Err(validation_hint("Unknown object: ${name}", "Use a mesh object name listed by `scene.inspect`."))
+    }
+    if obj.obj_type != "MESH" {
+        let has_inst_coll = match obj.instance_collection {
+            .Some(_) => true,
+            .None => false,
+        }
+        let instancer = obj.obj_type == "EMPTY" && has_inst_coll
+        if instancer {
+            return .Err(invalid_state_hint(
+                "mesh.boolean: collection instance '${name}' cannot be an operand yet",
+                "Name the collection's mesh objects as base or cutters instead.",
+            ))
+        }
+        return .Err(validation("${name}: Expected a mesh or collection instance"))
+    }
+    let em = match e.evaluated_mesh_named(name) {
+        .Ok(m) => m,
+        .Err(err) => return .Err(shim_validation(name, err)),
+    }
+    if em.positions.len() == 0u64 || em.triangles.len() == 0u64 {
+        return .Err(validation("${name}: expected a nonempty finite triangle mesh"))
+    }
+    let mat = e.world_matrix_of(name)
+    let mirrored = mat.det() < 0.0f64
+    let welder = Welder.new()
+    let triangles: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(em.triangles.len())
+    let mis: Vec<u32> = Vec.with_capacity<u32>(em.triangles.len())
+    for ti in 0..em.triangles.len() {
+        let tri = match em.triangles.get_cloned(ti) {
+            .Some(t) => t,
+            .None => [0u32, 0u32, 0u32],
+        }
+        let v0 = tri[0]
+        let v1 = if mirrored { tri[2] } else { tri[1] }
+        let v2 = if mirrored { tri[1] } else { tri[2] }
+        let p0 = match em.positions.get_cloned(v0.to_u64()) {
+            .Some(p) => p,
+            .None => return .Err(validation("${name}: triangle index out of range")),
+        }
+        let p1 = match em.positions.get_cloned(v1.to_u64()) {
+            .Some(p) => p,
+            .None => return .Err(validation("${name}: triangle index out of range")),
+        }
+        let p2 = match em.positions.get_cloned(v2.to_u64()) {
+            .Some(p) => p,
+            .None => return .Err(validation("${name}: triangle index out of range")),
+        }
+        let t0 = match transform_vertex(mat, p0) {
+            .Some(v) => v,
+            .None => return .Err(validation("${name}: expected a nonempty finite triangle mesh")),
+        }
+        let t1 = match transform_vertex(mat, p1) {
+            .Some(v) => v,
+            .None => return .Err(validation("${name}: expected a nonempty finite triangle mesh")),
+        }
+        let t2 = match transform_vertex(mat, p2) {
+            .Some(v) => v,
+            .None => return .Err(validation("${name}: expected a nonempty finite triangle mesh")),
+        }
+        let i0 = welder.intern(t0)
+        let i1 = welder.intern(t1)
+        let i2 = welder.intern(t2)
+        triangles.push([i0, i1, i2])
+        let mi = match em.material_indices.get_cloned(ti) {
+            .Some(v) => v,
+            .None => 0u32,
+        }
+        mis.push(mi)
+    }
+    let positions = welder.positions
+    let mesh = ba_commands.svc.types.TriMesh {
+        positions: positions,
+        triangles: triangles,
+        normals: Vec.new<[f32; 3]>(),
+        uvs: Vec.new<[f32; 2]>(),
+        material_indices: mis,
+    }
+    let materials: Vec<str> = Vec.with_capacity<str>(em.materials.len())
+    for i in 0..em.materials.len() {
+        materials.push(em.materials[i].clone())
+    }
+    .Ok(OperandSolid { mesh: mesh, materials: materials })
+}
+
+priv fn build_operand(
+    e: ba_commands.dom.NativeEngine,
+    spec: InputSpec,
+    remaining: u64,
+) -> Result<(OperandSolid, u64), ba_protocol.CommandError> {
+    match spec {
+        .Named { name } => {
+            let solid = evaluated_solid(e, name)?
+            let rem = charge(remaining, solid.mesh.triangles.len())?
+            check_solid(solid.mesh)?
+            .Ok((solid, rem))
+        }
+        .Sphere { center: center_val, radius: radius_val, segments: segments_val, rings: rings_val } => {
+            let tri_n = 2u64 * segments_val.to_u64() * (rings_val.to_u64() - 1u64)
+            let rem = charge(remaining, tri_n)?
+            let mesh = build_sphere(center_val, radius_val, segments_val, rings_val)
+            let solid = OperandSolid { mesh: mesh, materials: Vec.new<str>() }
+            check_solid(solid.mesh)?
+            .Ok((solid, rem))
+        }
+        .Box { center: center_val, size: size_val } => {
+            let rem = charge(remaining, 12u64)?
+            let mesh = build_box(center_val, size_val)
+            let solid = OperandSolid { mesh: mesh, materials: Vec.new<str>() }
+            check_solid(solid.mesh)?
+            .Ok((solid, rem))
+        }
+        .Cylinder { center: center_val, radius: radius_val, height: height_val, segments: segments_val } => {
+            let tri_n = segments_val.to_u64() * 4u64 - 4u64
+            let rem = charge(remaining, tri_n)?
+            let mesh = build_cylinder(center_val, radius_val, height_val, segments_val)
+            let solid = OperandSolid { mesh: mesh, materials: Vec.new<str>() }
+            check_solid(solid.mesh)?
+            .Ok((solid, rem))
+        }
+    }
+}
+
+priv fn read_all(
+    e: ba_commands.dom.NativeEngine,
+    base_spec: InputSpec,
+    specs: Vec<InputSpec>,
+) -> Result<(OperandSolid, Vec<OperandSolid>), ba_protocol.CommandError> {
+    let remaining = 0u64
+    let (base_solid, rem1) = build_operand(e, base_spec, remaining)?
+    let remaining_after_base = rem1
+    let cutters: Vec<OperandSolid> = Vec.with_capacity<OperandSolid>(specs.len())
+    let mut_remaining = remaining_after_base
+    for i in 0..specs.len() {
+        let (cs, rem2) = build_operand(e, specs[i], mut_remaining)?
+        cutters.push(move cs)
+        mut_remaining = rem2
+    }
+    .Ok((base_solid, cutters))
+}
+
+priv fn restore_hidden(
+    mut e: ba_commands.dom.NativeEngine,
+    changed: Vec<(ba_commands.dom.Handle, bool, bool)>,
+) {
+    for i in 0..changed.len() {
+        if changed.get_cloned(i) is .Some(entry) {
+            let h = entry.0
+            let vp = entry.1
+            let ren = entry.2
+            match e.object_data_by_handle(h) {
+                .Ok(od) => {
+                    od.hide_viewport = vp
+                    od.hide_render = ren
+                    match e.set_object_data(move od) {
+                        .Ok(_) => {},
+                        .Err(_) => {
+                            e.push_warning("mesh.boolean: could not restore operand visibility")
+                        },
+                    }
+                }
+                .Err(_) => {
+                    e.push_warning("mesh.boolean: could not restore operand visibility")
+                },
+            }
+        }
+    }
+}
+
+priv fn read_inputs(
+    mut e: ba_commands.dom.NativeEngine,
+    base_val: std.json.Value,
+    cutters_vals: Vec<std.json.Value>,
+) -> Result<(OperandSolid, Vec<OperandSolid>), ba_protocol.CommandError> {
+    let base_spec = InputSpec.parse(base_val)?
+    let specs: Vec<InputSpec> = Vec.with_capacity<InputSpec>(cutters_vals.len())
+    for i in 0..cutters_vals.len() {
+        let cv = match cutters_vals.get_cloned(i) {
+            .Some(v) => v,
+            .None => ba_commands.jv.null_v(),
+        }
+        specs.push(InputSpec.parse(cv)?)
+    }
+    let names: Vec<str> = Vec.new<str>()
+    if InputSpec.named_name(base_spec) is .Some(n) {
+        names.push(move n)
+    }
+    for i in 0..specs.len() {
+        if InputSpec.named_name(specs[i]) is .Some(n) {
+            names.push(move n)
+        }
+    }
+    let changed: Vec<(ba_commands.dom.Handle, bool, bool)> = Vec.new<(ba_commands.dom.Handle, bool, bool)>()
+    for i in 0..names.len() {
+        if names.get_cloned(i) is .Some(nm) {
+            if e.object_data(nm) is .Some(obj) {
+                if obj.hide_viewport && obj.hide_render {
+                    let h = match e.find(ba_commands.dom.Kind.Object, nm) {
+                        .Ok(h) => h,
+                        .Err(err) => {
+                            restore_hidden(mut e, changed)
+                            return .Err(shim_validation(nm, err))
+                        },
+                    }
+                    match e.object_data_by_handle(h) {
+                        .Ok(od) => {
+                            let old_vp = od.hide_viewport
+                            let old_ren = od.hide_render
+                            od.hide_viewport = false
+                            od.hide_render = false
+                            match e.set_object_data(move od) {
+                                .Ok(_) => {
+                                    changed.push((h, old_vp, old_ren))
+                                }
+                                .Err(err) => {
+                                    restore_hidden(mut e, changed)
+                                    return .Err(shim_validation(nm, err))
+                                },
+                            }
+                        }
+                        .Err(err) => {
+                            restore_hidden(mut e, changed)
+                            return .Err(shim_validation(nm, err))
+                        },
+                    }
+                }
+            }
+        }
+    }
+    let res = read_all(e, base_spec, specs)
+    restore_hidden(mut e, changed)
+    res
+}
+
+priv fn dsu_find(mut parent: Vec<u32>, x_in: u32) -> u32 {
+    let x = x_in
+    while parent[x.to_u64()] != x {
+        let p = parent[x.to_u64()]
+        let gp = parent[p.to_u64()]
+        parent[x.to_u64()] = gp
+        x = parent[x.to_u64()]
+    }
+    x
+}
+
+priv fn dsu_union(mut parent: Vec<u32>, a: u32, b: u32) {
+    let ra = dsu_find(mut parent, a)
+    let rb = dsu_find(mut parent, b)
+    if ra != rb {
+        if ra < rb {
+            parent[rb.to_u64()] = ra
+        } else {
+            parent[ra.to_u64()] = rb
+        }
+    }
+}
+
+priv fn edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    lo.to_u64() * 4294967296u64 + hi.to_u64()
+}
+
+priv fn dir_key(a: u32, b: u32) -> u64 {
+    a.to_u64() * 4294967296u64 + b.to_u64()
+}
+
+priv fn bump_map(mut m: std.BTreeMap<u64, u32>, key: u64) {
+    let cur = match m.get_cloned(key) {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+    let next = cur + 1u32
+    m.insert(move key, move next)
+}
+
+priv fn compute_metrics(mesh: ba_commands.svc.types.TriMesh) -> MetricsData {
+    let vcount = mesh.positions.len()
+    let fcount = mesh.triangles.len()
+    let und: std.BTreeMap<u64, u32> = std.BTreeMap.new<u64, u32>()
+    let dir: std.BTreeMap<u64, u32> = std.BTreeMap.new<u64, u32>()
+    let invalid_tri = false
+    let parent: Vec<u32> = Vec.filled<u32>(vcount, 0u32)
+    for i in 0..vcount {
+        parent[i] = i.to_u32()
+    }
+    let vol6 = 0.0f64
+    let min_v: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let max_v: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let has_bbox = false
+    for i in 0..vcount {
+        if mesh.positions.get_cloned(i) is .Some(p) {
+            let x = p[0].to_f64()
+            let y = p[1].to_f64()
+            let z = p[2].to_f64()
+            if !has_bbox {
+                min_v[0] = x
+                min_v[1] = y
+                min_v[2] = z
+                max_v[0] = x
+                max_v[1] = y
+                max_v[2] = z
+                has_bbox = true
+            } else {
+                if x < min_v[0] { min_v[0] = x }
+                if y < min_v[1] { min_v[1] = y }
+                if z < min_v[2] { min_v[2] = z }
+                if x > max_v[0] { max_v[0] = x }
+                if y > max_v[1] { max_v[1] = y }
+                if z > max_v[2] { max_v[2] = z }
+            }
+        }
+    }
+    for ti in 0..fcount {
+        let tri = match mesh.triangles.get_cloned(ti) {
+            .Some(t) => t,
+            .None => {
+                invalid_tri = true
+                [0u32, 0u32, 0u32]
+            },
+        }
+        let ia = tri[0]
+        let ib = tri[1]
+        let ic = tri[2]
+        if ia.to_u64() >= vcount || ib.to_u64() >= vcount || ic.to_u64() >= vcount
+            || ia == ib || ib == ic || ia == ic
+        {
+            invalid_tri = true
+            continue
+        }
+        bump_map(mut und, edge_key(ia, ib))
+        bump_map(mut und, edge_key(ib, ic))
+        bump_map(mut und, edge_key(ic, ia))
+        bump_map(mut dir, dir_key(ia, ib))
+        bump_map(mut dir, dir_key(ib, ic))
+        bump_map(mut dir, dir_key(ic, ia))
+        dsu_union(mut parent, ia, ib)
+        dsu_union(mut parent, ib, ic)
+        let pa = match mesh.positions.get_cloned(ia.to_u64()) {
+            .Some(p) => p,
+            .None => [0.0f32, 0.0f32, 0.0f32],
+        }
+        let pb = match mesh.positions.get_cloned(ib.to_u64()) {
+            .Some(p) => p,
+            .None => [0.0f32, 0.0f32, 0.0f32],
+        }
+        let pc = match mesh.positions.get_cloned(ic.to_u64()) {
+            .Some(p) => p,
+            .None => [0.0f32, 0.0f32, 0.0f32],
+        }
+        let ax = pa[0].to_f64()
+        let ay = pa[1].to_f64()
+        let az = pa[2].to_f64()
+        let bx = pb[0].to_f64()
+        let by = pb[1].to_f64()
+        let bz = pb[2].to_f64()
+        let cx = pc[0].to_f64()
+        let cy = pc[1].to_f64()
+        let cz = pc[2].to_f64()
+        let term = ax * (by * cz - bz * cy)
+            - ay * (bx * cz - bz * cx)
+            + az * (bx * cy - by * cx)
+        vol6 = vol6 + term
+    }
+    let edge_count = und.len()
+    let boundary = 0u64
+    let non_manifold = 0u64
+    let und_entries = und.entries_cloned()
+    for i in 0..und_entries.len() {
+        let cnt = und_entries[i].1
+        if cnt == 1u32 {
+            boundary = boundary + 1u64
+        } else {
+            if cnt > 2u32 {
+                non_manifold = non_manifold + 1u64
+            }
+        }
+    }
+    let orientation_ok = true
+    let dir_entries = dir.entries_cloned()
+    for i in 0..dir_entries.len() {
+        if dir_entries[i].1 != 1u32 {
+            orientation_ok = false
+        }
+    }
+    let comps = 0u64
+    for i in 0..vcount {
+        let r = dsu_find(mut parent, i.to_u32())
+        if r.to_u64() == i {
+            comps = comps + 1u64
+        }
+    }
+    let watertight = fcount > 0u64
+        && boundary == 0u64
+        && non_manifold == 0u64
+        && orientation_ok
+        && !invalid_tri
+    let genus: Option<u64> = if watertight && vcount > 0u64 {
+        let chi = vcount.to_i64() - edge_count.to_i64() + fcount.to_i64()
+        let g2 = 2i64 * comps.to_i64() - chi
+        if g2 >= 0i64 && g2 % 2i64 == 0i64 {
+            .Some((g2 / 2i64).to_u64())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let signed_volume = vol6 / 6.0f64
+    MetricsData {
+        vertices: vcount,
+        triangles: fcount,
+        watertight: watertight,
+        boundary_edges: boundary,
+        non_manifold_edges: non_manifold,
+        connected_components: comps,
+        genus: genus,
+        signed_volume: signed_volume,
+        bbox_min: if has_bbox { .Some(min_v) } else { .None },
+        bbox_max: if has_bbox { .Some(max_v) } else { .None },
+    }
+}
+
+priv fn check_solid(mesh: ba_commands.svc.types.TriMesh) -> Result<(), ba_protocol.CommandError> {
+    let m = compute_metrics(mesh)
+    if !m.watertight {
+        return .Err(validation("mesh.boolean: not manifold. Use closed, consistently wound solids"))
+    }
+    if !m.signed_volume.is_finite() || m.signed_volume <= 0.0f64 {
+        return .Err(validation("mesh.boolean: expected a closed solid with outward facing normals and positive volume"))
+    }
+    .Ok(())
+}
+
+priv fn bbox_of(mesh: ba_commands.svc.types.TriMesh) -> Option<([f64; 3], [f64; 3])> {
+    if mesh.positions.len() == 0u64 {
+        return .None
+    }
+    let p0 = match mesh.positions.get_cloned(0u64) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let minv: [f64; 3] = [p0[0].to_f64(), p0[1].to_f64(), p0[2].to_f64()]
+    let maxv: [f64; 3] = [p0[0].to_f64(), p0[1].to_f64(), p0[2].to_f64()]
+    for i in 1u64..mesh.positions.len() {
+        if mesh.positions.get_cloned(i) is .Some(p) {
+            let x = p[0].to_f64()
+            let y = p[1].to_f64()
+            let z = p[2].to_f64()
+            if x < minv[0] { minv[0] = x }
+            if y < minv[1] { minv[1] = y }
+            if z < minv[2] { minv[2] = z }
+            if x > maxv[0] { maxv[0] = x }
+            if y > maxv[1] { maxv[1] = y }
+            if z > maxv[2] { maxv[2] = z }
+        }
+    }
+    .Some((minv, maxv))
+}
+
+priv fn bounds_overlap(a: ba_commands.svc.types.TriMesh, b: ba_commands.svc.types.TriMesh) -> bool {
+    let ab = match bbox_of(a) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let bb = match bbox_of(b) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let amin = ab.0
+    let amax = ab.1
+    let bmin = bb.0
+    let bmax = bb.1
+    amin[0] <= bmax[0] && amax[0] >= bmin[0]
+        && amin[1] <= bmax[1] && amax[1] >= bmin[1]
+        && amin[2] <= bmax[2] && amax[2] >= bmin[2]
+}
+
+priv fn empty_solid() -> OperandSolid {
+    OperandSolid {
+        mesh: ba_commands.svc.types.TriMesh {
+            positions: Vec.new<[f32; 3]>(),
+            triangles: Vec.new<[u32; 3]>(),
+            normals: Vec.new<[f32; 3]>(),
+            uvs: Vec.new<[f32; 2]>(),
+            material_indices: Vec.new<u32>(),
+        },
+        materials: Vec.new<str>(),
+    }
+}
+
+priv fn concat_solids(
+    move a: OperandSolid,
+    move b: OperandSolid,
+) -> Result<OperandSolid, ba_protocol.CommandError> {
+    let a_pos_n = a.mesh.positions.len()
+    let b_pos_n = b.mesh.positions.len()
+    let a_tri_n = a.mesh.triangles.len()
+    let b_tri_n = b.mesh.triangles.len()
+    let total_v = match ba_commands.jv.add_u64(a_pos_n, b_pos_n) {
+        .Some(v) => v,
+        .None => return .Err(validation("mesh.boolean: vertex count overflows")),
+    }
+    if total_v > std.u32.MAX.to_u64() {
+        return .Err(validation("mesh.boolean: vertex count exceeds 32-bit index range"))
+    }
+    let a_slots = a.materials.len()
+    let b_slots = b.materials.len()
+    let total_slots = match ba_commands.jv.add_u64(a_slots, b_slots) {
+        .Some(v) => v,
+        .None => return .Err(validation("mesh.boolean: material slot index overflows")),
+    }
+    if total_slots > std.u32.MAX.to_u64() {
+        return .Err(validation("mesh.boolean: material slot index overflows"))
+    }
+    let base_v = a_pos_n.to_u32()
+    let slot_off = a_slots.to_u32()
+    let positions: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(total_v)
+    for i in 0..a_pos_n {
+        if a.mesh.positions.get_cloned(i) is .Some(p) {
+            positions.push(p)
+        }
+    }
+    for i in 0..b_pos_n {
+        if b.mesh.positions.get_cloned(i) is .Some(p) {
+            positions.push(p)
+        }
+    }
+    let total_t = match ba_commands.jv.add_u64(a_tri_n, b_tri_n) {
+        .Some(v) => v,
+        .None => return .Err(validation("mesh.boolean: result triangle count overflows")),
+    }
+    let triangles: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(total_t)
+    for i in 0..a_tri_n {
+        if a.mesh.triangles.get_cloned(i) is .Some(t) {
+            triangles.push(t)
+        }
+    }
+    for i in 0..b_tri_n {
+        if b.mesh.triangles.get_cloned(i) is .Some(t) {
+            let v0 = t[0] + base_v
+            let v1 = t[1] + base_v
+            let v2 = t[2] + base_v
+            triangles.push([v0, v1, v2])
+        }
+    }
+    let mis: Vec<u32> = Vec.with_capacity<u32>(total_t)
+    for i in 0..a_tri_n {
+        let mi = match a.mesh.material_indices.get_cloned(i) {
+            .Some(v) => v,
+            .None => 0u32,
+        }
+        mis.push(mi)
+    }
+    for i in 0..b_tri_n {
+        let old = match b.mesh.material_indices.get_cloned(i) {
+            .Some(v) => v,
+            .None => 0u32,
+        }
+        let sum = match ba_commands.jv.add_u64(old.to_u64(), slot_off.to_u64()) {
+            .Some(v) => v,
+            .None => return .Err(validation("mesh.boolean: material slot index overflows")),
+        }
+        if sum > std.u32.MAX.to_u64() {
+            return .Err(validation("mesh.boolean: material slot index overflows"))
+        }
+        mis.push(sum.to_u32())
+    }
+    let materials: Vec<str> = Vec.with_capacity<str>(total_slots)
+    for i in 0..a_slots {
+        materials.push(a.materials[i].clone())
+    }
+    for i in 0..b_slots {
+        materials.push(b.materials[i].clone())
+    }
+    let mesh = ba_commands.svc.types.TriMesh {
+        positions: positions,
+        triangles: triangles,
+        normals: Vec.new<[f32; 3]>(),
+        uvs: Vec.new<[f32; 2]>(),
+        material_indices: mis,
+    }
+    .Ok(OperandSolid { mesh: mesh, materials: materials })
+}
+
+priv fn boolean_pair(
+    move a: OperandSolid,
+    move b: OperandSolid,
+    op: ba_commands.svc.types.BoolOp,
+    solver: SolverKind,
+    voxel_size: f32,
+) -> Result<OperandSolid, ba_protocol.CommandError> needs { ba_commands.svc.rig.ShapeSvc } {
+    let a_slots = a.materials.len()
+    let b_slots = b.materials.len()
+    let materials: Vec<str> = Vec.with_capacity<str>(a_slots + b_slots)
+    for i in 0..a_slots {
+        materials.push(a.materials[i].clone())
+    }
+    for i in 0..b_slots {
+        materials.push(b.materials[i].clone())
+    }
+    let a_mesh = a.mesh
+    let b_mesh = b.mesh
+    let a_tri_n = a_mesh.triangles.len()
+    if a_mesh.material_indices.len() != a_tri_n {
+        let new_a_mi: Vec<u32> = Vec.with_capacity<u32>(a_tri_n)
+        for i in 0..a_tri_n {
+            let mi = match a_mesh.material_indices.get_cloned(i) {
+                .Some(v) => v,
+                .None => 0u32,
+            }
+            new_a_mi.push(mi)
+        }
+        a_mesh.material_indices = new_a_mi
+    }
+    let b_tri_n = b_mesh.triangles.len()
+    let new_b_mi: Vec<u32> = Vec.with_capacity<u32>(b_tri_n)
+    for i in 0..b_tri_n {
+        let old = match b_mesh.material_indices.get_cloned(i) {
+            .Some(v) => v,
+            .None => 0u32,
+        }
+        let sum = match ba_commands.jv.add_u64(old.to_u64(), a_slots) {
+            .Some(v) => v,
+            .None => return .Err(validation("mesh.boolean: material slot index overflows")),
+        }
+        if sum > std.u32.MAX.to_u64() {
+            return .Err(validation("mesh.boolean: material slot index overflows"))
+        }
+        new_b_mi.push(sum.to_u32())
+    }
+    b_mesh.material_indices = new_b_mi
+    let req = ba_commands.svc.types.BooleanReq {
+        op: op,
+        a: a_mesh,
+        b: b_mesh,
+        solver: SolverKind.as_str(solver),
+        voxel_size: voxel_size,
+        exact: SolverKind.is_exact(solver),
+    }
+    let resp = ba_commands.svc.rig.ShapeSvc.boolean_csg(req)?
+    let manifold = resp.manifold
+    let resp_mesh = resp.mesh
+    if resp_mesh.triangles.len() == 0u64 {
+        return .Ok(empty_solid())
+    }
+    if !manifold {
+        return .Err(validation("mesh.boolean: result is not watertight at Blender mesh precision"))
+    }
+    .Ok(OperandSolid { mesh: resp_mesh, materials: materials })
+}
+
+priv fn combine_pair(
+    move a: OperandSolid,
+    move b: OperandSolid,
+    op: ba_commands.svc.types.BoolOp,
+    solver: SolverKind,
+    voxel_size: f32,
+) -> Result<OperandSolid, ba_protocol.CommandError> needs { ba_commands.svc.rig.ShapeSvc } {
+    let a_empty = a.mesh.triangles.len() == 0u64
+    let b_empty = b.mesh.triangles.len() == 0u64
+    match op {
+        .Union => {
+            if a_empty {
+                return .Ok(b)
+            }
+            if b_empty {
+                return .Ok(a)
+            }
+            boolean_pair(move a, move b, op, solver, voxel_size)
+        },
+        .Intersect => {
+            if a_empty || b_empty {
+                return .Ok(empty_solid())
+            }
+            boolean_pair(move a, move b, op, solver, voxel_size)
+        },
+        .Difference => {
+            if a_empty {
+                return .Ok(empty_solid())
+            }
+            if b_empty {
+                return .Ok(a)
+            }
+            boolean_pair(move a, move b, op, solver, voxel_size)
+        },
+    }
+}
+
+priv fn reduce_balanced(
+    move parts: Vec<OperandSolid>,
+    op: ba_commands.svc.types.BoolOp,
+    solver: SolverKind,
+    voxel_size: f32,
+) -> Result<OperandSolid, ba_protocol.CommandError> needs { ba_commands.svc.rig.ShapeSvc } {
+    let n = parts.len()
+    if n == 0u64 {
+        return .Err(validation("mesh.boolean: expected 1..4096 cutters"))
+    }
+    if n == 1u64 {
+        let p = parts
+        if p.len() > 0u64 {
+            let one = p[p.len() - 1].clone()
+            return .Ok(one)
+        }
+        return .Err(validation("mesh.boolean: expected 1..4096 cutters"))
+    }
+    let mid = n / 2u64
+    let left: Vec<OperandSolid> = Vec.with_capacity<OperandSolid>(mid)
+    let right: Vec<OperandSolid> = Vec.with_capacity<OperandSolid>(n - mid)
+    let p = parts
+    while p.len() > 0u64 {
+        let last = p.len() - 1
+        let item = p[last].clone()
+        p.truncate(last)
+        if left.len() < mid {
+            left.push(move item)
+        } else {
+            right.push(move item)
+        }
+    }
+    let l = reduce_balanced(move left, op, solver, voxel_size)?
+    let r = reduce_balanced(move right, op, solver, voxel_size)?
+    let is_union = match op {
+        .Union => true,
+        _ => false,
+    }
+    if is_union {
+        if !bounds_overlap(l.mesh, r.mesh) {
+            return concat_solids(move l, move r)
+        }
+    }
+    combine_pair(move l, move r, op, solver, voxel_size)
+}
+
+priv fn solve(
+    move base: OperandSolid,
+    move cutters: Vec<OperandSolid>,
+    op: ba_commands.svc.types.BoolOp,
+    solver: SolverKind,
+    voxel_size: f32,
+) -> Result<OperandSolid, ba_protocol.CommandError> needs { ba_commands.svc.rig.ShapeSvc } {
+    match op {
+        .Union => {
+            let total = match ba_commands.jv.add_u64(cutters.len(), 1u64) {
+                .Some(v) => v,
+                .None => return .Err(validation("mesh.boolean: operand count overflows")),
+            }
+            let all: Vec<OperandSolid> = Vec.with_capacity<OperandSolid>(total)
+            all.push(move base)
+            let q = cutters
+            while q.len() > 0u64 {
+                let last = q.len() - 1
+                let item = q[last].clone()
+                q.truncate(last)
+                all.push(move item)
+            }
+            reduce_balanced(move all, .Union, solver, voxel_size)
+        },
+        .Intersect => {
+            let total = match ba_commands.jv.add_u64(cutters.len(), 1u64) {
+                .Some(v) => v,
+                .None => return .Err(validation("mesh.boolean: operand count overflows")),
+            }
+            let all: Vec<OperandSolid> = Vec.with_capacity<OperandSolid>(total)
+            all.push(move base)
+            let q = cutters
+            while q.len() > 0u64 {
+                let last = q.len() - 1
+                let item = q[last].clone()
+                q.truncate(last)
+                all.push(move item)
+            }
+            reduce_balanced(move all, .Intersect, solver, voxel_size)
+        },
+        .Difference => {
+            let relevant: Vec<OperandSolid> = Vec.with_capacity<OperandSolid>(cutters.len())
+            let q = cutters
+            while q.len() > 0u64 {
+                let last = q.len() - 1
+                let item = q[last].clone()
+                q.truncate(last)
+                if bounds_overlap(base.mesh, item.mesh) {
+                    relevant.push(move item)
+                }
+            }
+            if relevant.len() == 0u64 {
+                return .Ok(base)
+            }
+            let cut_union = reduce_balanced(move relevant, .Union, solver, voxel_size)?
+            if !bounds_overlap(base.mesh, cut_union.mesh) {
+                return .Ok(base)
+            }
+            combine_pair(move base, move cut_union, .Difference, solver, voxel_size)
+        },
+    }
+}
+
+priv fn push_f64(mut a: std.json.Value, x: f64) {
+    let v = ba_commands.jv.f64_v(x)
+    ba_commands.jv.push(mut a, move v)
+}
+
+priv fn empty_result_json() -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    let v_object = ba_commands.jv.null_v()
+    ba_commands.jv.set(mut out, "object", move v_object)
+    let v_vertices = ba_commands.jv.u64_v(0u64)
+    ba_commands.jv.set(mut out, "vertices", move v_vertices)
+    let v_triangles = ba_commands.jv.u64_v(0u64)
+    ba_commands.jv.set(mut out, "triangles", move v_triangles)
+    let v_watertight = ba_commands.jv.bool_v(false)
+    ba_commands.jv.set(mut out, "watertight", move v_watertight)
+    let v_boundary = ba_commands.jv.u64_v(0u64)
+    ba_commands.jv.set(mut out, "boundary_edges", move v_boundary)
+    let v_nonman = ba_commands.jv.u64_v(0u64)
+    ba_commands.jv.set(mut out, "non_manifold_edges", move v_nonman)
+    let v_comps = ba_commands.jv.u64_v(0u64)
+    ba_commands.jv.set(mut out, "connected_components", move v_comps)
+    let v_genus = ba_commands.jv.null_v()
+    ba_commands.jv.set(mut out, "genus", move v_genus)
+    let v_volume = ba_commands.jv.f64_v(0.0f64)
+    ba_commands.jv.set(mut out, "signed_volume", move v_volume)
+    let v_bbox = ba_commands.jv.null_v()
+    ba_commands.jv.set(mut out, "bbox", move v_bbox)
+    out
+}
+
+priv fn metrics_to_json(m: MetricsData, obj_name: Option<str>) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    let v_object = match obj_name {
+        .Some(s) => ba_commands.jv.str_v(s),
+        .None => ba_commands.jv.null_v(),
+    }
+    ba_commands.jv.set(mut out, "object", move v_object)
+    let v_vertices = ba_commands.jv.u64_v(m.vertices)
+    ba_commands.jv.set(mut out, "vertices", move v_vertices)
+    let v_triangles = ba_commands.jv.u64_v(m.triangles)
+    ba_commands.jv.set(mut out, "triangles", move v_triangles)
+    let v_watertight = ba_commands.jv.bool_v(m.watertight)
+    ba_commands.jv.set(mut out, "watertight", move v_watertight)
+    let v_boundary = ba_commands.jv.u64_v(m.boundary_edges)
+    ba_commands.jv.set(mut out, "boundary_edges", move v_boundary)
+    let v_nonman = ba_commands.jv.u64_v(m.non_manifold_edges)
+    ba_commands.jv.set(mut out, "non_manifold_edges", move v_nonman)
+    let v_comps = ba_commands.jv.u64_v(m.connected_components)
+    ba_commands.jv.set(mut out, "connected_components", move v_comps)
+    let v_genus = match m.genus {
+        .Some(g) => ba_commands.jv.u64_v(g),
+        .None => ba_commands.jv.null_v(),
+    }
+    ba_commands.jv.set(mut out, "genus", move v_genus)
+    let v_volume = ba_commands.jv.f64_v(m.signed_volume)
+    ba_commands.jv.set(mut out, "signed_volume", move v_volume)
+    let v_bbox = match m.bbox_min {
+        .Some(mn) => match m.bbox_max {
+            .Some(mx) => {
+                let bb = ba_commands.jv.obj()
+                ba_commands.jv.set(mut bb, "min", move ba_commands.jv.f64_3_v(mn))
+                ba_commands.jv.set(mut bb, "max", move ba_commands.jv.f64_3_v(mx))
+                bb
+            },
+            .None => ba_commands.jv.null_v(),
+        },
+        .None => ba_commands.jv.null_v(),
+    }
+    ba_commands.jv.set(mut out, "bbox", move v_bbox)
+    out
+}
+
+priv fn create_result_object(
+    mut e: ba_commands.dom.NativeEngine,
+    name: str,
+    solid: OperandSolid,
+) -> Result<str, ba_protocol.CommandError> {
+    let geometry = ba_commands.core.geom.author.from_triangles(
+        solid.mesh.positions.view_of(),
+        solid.mesh.triangles.view_of(),
+    )
+    let face_count = geometry.face_count()
+    geometry.sharp_face = Vec.filled<bool>(face_count, false)
+    let mi: Vec<i32> = Vec.with_capacity<i32>(face_count)
+    for fi in 0..face_count {
+        let idx = match solid.mesh.material_indices.get_cloned(fi) {
+            .Some(v) => v,
+            .None => 0u32,
+        }
+        mi.push(idx.to_i32())
+    }
+    geometry.material_indices = mi
+    let obj_name = e.unique_name(ba_commands.dom.Kind.Object, name)
+    let mesh_name = e.unique_name(ba_commands.dom.Kind.Mesh, obj_name)
+    let mesh_h = match e.create(ba_commands.dom.Kind.Mesh, mesh_name) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(shim_internal("mesh.boolean", err)),
+    }
+    match e.mesh_replace(mesh_h, geometry) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(shim_internal("mesh.boolean", err)),
+    }
+    let obj_h = match e.create_object(obj_name, .Some(mesh_h)) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(shim_internal("mesh.boolean", err)),
+    }
+    if e.object_collections(obj_name).len() == 0u64 {
+        let sc = match e.active_scene_data() {
+            .Ok(s) => s,
+            .Err(err) => return .Err(shim_internal("mesh.boolean", err)),
+        }
+        let coll_h = match e.find(ba_commands.dom.Kind.Collection, sc.master_collection) {
+            .Ok(h) => h,
+            .Err(err) => return .Err(shim_internal("mesh.boolean", err)),
+        }
+        match e.link_object(coll_h, obj_h) {
+            .Ok(_) => {},
+            .Err(err) => return .Err(shim_internal("mesh.boolean", err)),
+        }
+    }
+    for i in 0..solid.materials.len() {
+        let mat_name = solid.materials[i].clone()
+        if mat_name.len() == 0u64 {
+            continue
+        }
+        let mat_h = match e.find(ba_commands.dom.Kind.Material, mat_name) {
+            .Ok(h) => h,
+            .Err(_) => match e.create(ba_commands.dom.Kind.Material, mat_name) {
+                .Ok(h) => h,
+                .Err(err) => return .Err(shim_internal("mesh.boolean", err)),
+            },
+        }
+        match e.append_material(obj_h, mat_h) {
+            .Ok(_) => {},
+            .Err(err) => return .Err(shim_internal("mesh.boolean", err)),
+        }
+    }
+    .Ok(obj_name)
+}
+
+pub fn handle(
+    mut e: ba_commands.dom.NativeEngine,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.rig.ShapeSvc } {
+    let op_str = match ba_commands.jv.str_at(params, "operation") {
+        .Some(s) => s,
+        .None => return .Err(validation("mesh.boolean: expected union, difference or intersect")),
+    }
+    let op = match op_str {
+        "union" => ba_commands.svc.types.BoolOp.Union,
+        "difference" => ba_commands.svc.types.BoolOp.Difference,
+        "intersect" => ba_commands.svc.types.BoolOp.Intersect,
+        _ => return .Err(validation("mesh.boolean: expected union, difference or intersect")),
+    }
+    let name = match ba_commands.jv.str_at(params, "name") {
+        .Some(s) => s,
+        .None => "Boolean",
+    }
+    check_name(name)?
+    let solver_raw = match ba_commands.jv.str_at(params, "solver") {
+        .Some(s) => s,
+        .None => DEFAULT_SOLVER,
+    }
+    let solver = SolverKind.parse(solver_raw)?
+    let voxel_size = match ba_commands.jv.opt_f64(params, "voxel_size")? {
+        .Some(x) => x.to_f32(),
+        .None => 0.0f32,
+    }
+    let voxel_size_eff = match solver {
+        .Voxel => {
+            if !voxel_size.is_finite() || voxel_size <= 0.0f32 {
+                return .Err(validation("mesh.boolean: VOXEL solver requires positive voxel_size"))
+            }
+            voxel_size
+        }
+        _ => 0.0f32,
+    }
+    let cutters_raw = match ba_commands.jv.get(params, "cutters") {
+        .Some(v) => v,
+        .None => ba_commands.jv.null_v(),
+    }
+    let cutters_vals = if is_json_list(cutters_raw) {
+        ba_commands.jv.items(cutters_raw)
+    } else {
+        let single: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        let item = cutters_raw
+        single.push(move item)
+        single
+    }
+    if cutters_vals.len() < 1u64 {
+        return .Err(validation("mesh.boolean: expected at least 1 cutter"))
+    }
+    let base_val = match ba_commands.jv.get(params, "base") {
+        .Some(v) => v,
+        .None => ba_commands.jv.null_v(),
+    }
+    let (base_solid, cutter_solids) = read_inputs(mut e, base_val, cutters_vals)?
+    let solid = solve(move base_solid, move cutter_solids, op, solver, voxel_size_eff)?
+    if solid.mesh.positions.len() == 0u64 || solid.mesh.triangles.len() == 0u64 {
+        return .Ok(empty_result_json())
+    }
+    let mdata = compute_metrics(solid.mesh)
+    if !mdata.watertight {
+        return .Err(validation("mesh.boolean: result is not watertight at Blender mesh precision"))
+    }
+    let obj_name = create_result_object(mut e, name, solid)?
+    let out = metrics_to_json(mdata, .Some(obj_name))
+    .Ok(out)
+}

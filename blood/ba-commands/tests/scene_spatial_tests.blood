@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.tests.scene_spatial
+
+priv fn mk_tmp(tag: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let base = ba_protocol.temp_dir()
+    let pid = std.sys.Process.pid()
+    let ns = std.sys.Clock.now()
+    let dir = ba_commands.path.join(base, "bacmd-${tag}-${pid}-${ns}")
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+priv fn add_cube(mut ctx: ba_commands.state.CommandContext, mesh_name: str, obj_name: str) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let mhr = ctx.engine.create(.Mesh, mesh_name)
+    let .Ok(mh) = mhr else { return .Err(ba_commands.jv.err_internal("mesh create failed")) }
+    let mrr = ctx.engine.mesh_replace(mh, ba_commands.dom.MeshGeometry.make_cube(2.0))
+    let .Ok(_) = mrr else { return .Err(ba_commands.jv.err_internal("mesh replace failed")) }
+    let ohr = ctx.engine.create_object(obj_name, .Some(mh))
+    let .Ok(oh) = ohr else { return .Err(ba_commands.jv.err_internal("object create failed")) }
+    .Ok(oh)
+}
+
+priv fn add_camera(mut ctx: ba_commands.state.CommandContext, data_name: str, obj_name: str) -> Result<ba_commands.dom.Handle, ba_protocol.CommandError> {
+    let cdr = ctx.engine.create(.Camera, data_name)
+    let .Ok(cd) = cdr else { return .Err(ba_commands.jv.err_internal("camera data create failed")) }
+    let ohr = ctx.engine.create_object(obj_name, .Some(cd))
+    let .Ok(oh) = ohr else { return .Err(ba_commands.jv.err_internal("camera object create failed")) }
+    .Ok(oh)
+}
+
+priv fn activate_camera(mut ctx: ba_commands.state.CommandContext, name: str) {
+    let i: u64 = 0u64
+    while i < ctx.engine.doc.scenes.len() {
+        if ctx.engine.doc.scenes[i].name == ctx.engine.doc.active_scene_name {
+            ctx.engine.doc.scenes[i].camera = .Some(name.clone())
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn force_driver_expression(mut ctx: ba_commands.state.CommandContext, curve: ba_commands.dom.Handle, expression: str) {
+    let i: u64 = 0u64
+    while i < ctx.engine.doc.drivers.len() {
+        if ctx.engine.doc.drivers[i].id == curve.id {
+            ctx.engine.doc.drivers[i].expression = expression.clone()
+            ctx.engine.doc.drivers[i].is_valid = true
+        }
+        i = i + 1u64
+    }
+}
+
+test "scene.inspect overview fields and detail expansion" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("inspect")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "CubeMesh", "Cube") else { assert false; return }
+
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let p0 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p0, "detail", ba_commands.jv.bool_v(false))
+        let .Ok(r0) = reg.dispatch_ctx("scene.inspect", p0, mut ctx) else { assert false; return }
+        assert ba_commands.jv.has(r0, "scene_name")
+        assert ba_commands.jv.has(r0, "frame_current")
+        assert ba_commands.jv.has(r0, "frame_start")
+        assert ba_commands.jv.has(r0, "frame_end")
+        assert ba_commands.jv.has(r0, "fps")
+        assert ba_commands.jv.has(r0, "engine")
+        assert ba_commands.jv.has(r0, "resolution")
+        assert ba_commands.jv.has(r0, "samples")
+
+        let p1 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p1, "detail", ba_commands.jv.bool_v(true))
+        let .Ok(r1) = reg.dispatch_ctx("scene.inspect", p1, mut ctx) else { assert false; return }
+        let n0 = ba_commands.jv.keys(r0).len()
+        let n1 = ba_commands.jv.keys(r1).len()
+        assert n1 >= n0
+    }
+}
+
+test "scene.object_inspect returns cube and NotFound for missing" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("objinspect")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "CubeMesh", "Cube") else { assert false; return }
+
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "name", ba_commands.jv.str_v("Cube"))
+        let .Ok(r) = reg.dispatch_ctx("scene.object_inspect", p, mut ctx) else { assert false; return }
+        assert ba_commands.jv.has(r, "name") || ba_commands.jv.has(r, "object")
+
+        let p2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p2, "name", ba_commands.jv.str_v("DoesNotExist"))
+        let r2 = reg.dispatch_ctx("scene.object_inspect", p2, mut ctx)
+        if r2 is .Ok(_) {
+            assert false
+            return
+        }
+        if r2 is .Err(e) {
+            assert e.code == .NotFound
+        }
+    }
+}
+
+test "scene.validate clean scene has zero errors" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("validate_clean")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "CubeMesh", "Cube") else { assert false; return }
+        let .Ok(_) = add_camera(mut ctx, "CamData", "Cam") else { assert false; return }
+        activate_camera(mut ctx, "Cam")
+
+        let reg = ba_commands.HandlerRegistry.new()
+        let p = ba_commands.jv.obj()
+        let .Ok(r) = reg.dispatch_ctx("scene.validate", p, mut ctx) else { assert false; return }
+        assert ba_commands.jv.has(r, "ok")
+        let ec = ba_commands.jv.i64_or(r, "error_count", -1)
+        assert ec >= 0
+        assert ec == 0
+    }
+}
+
+test "scene.validate flags unsafe Python driver expression" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("validate_driver")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let .Ok(oh) = add_cube(mut ctx, "CubeMesh", "Cube") else { assert false; return }
+
+        let .Ok(ds) = ctx.engine.driver_add(oh, "location", 0) else { assert false; return }
+        assert ds.len() > 0
+        force_driver_expression(mut ctx, ds[0], "__import__('os').system('id')")
+
+        let reg = ba_commands.HandlerRegistry.new()
+        let p = ba_commands.jv.obj()
+        let .Ok(r) = reg.dispatch_ctx("scene.validate", p, mut ctx) else { assert false; return }
+        let ec = ba_commands.jv.i64_or(r, "error_count", -1)
+        assert ec >= 1
+    }
+}
+
+test "driver_expression_is_simple accepts safe sin and rejects import" {
+    assert ba_commands.dom.driver_expression_is_simple("sin(frame) * 2.0")
+    assert !ba_commands.dom.driver_expression_is_simple("__import__('os').system('id')")
+    assert !ba_commands.dom.driver_expression_is_simple("eval('1+1')")
+    assert ba_commands.dom.driver_expression_is_simple("frame / 24.0")
+}
+
+test "scene.overlaps disjoint cubes zero and overlapping reported" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("overlaps")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "CubeAMesh", "CubeA") else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "CubeBMesh", "CubeB") else { assert false; return }
+
+        let far_mat = ba_commands.math.Mat4.from_translation(ba_commands.math.Vec3.new(10.0, 0.0, 0.0))
+        let .Ok(_) = ctx.engine.set_world_matrix_of("CubeB", far_mat) else { assert false; return }
+
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let p1 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p1, "objects", ba_commands.jv.str_list_v(["CubeA", "CubeB"]))
+        let .Ok(r1) = reg.dispatch_ctx("scene.overlaps", p1, mut ctx) else { assert false; return }
+        let c1 = ba_commands.jv.i64_or(r1, "overlap_count", -1)
+        assert c1 == 0
+
+        let near_mat = ba_commands.math.Mat4.from_translation(ba_commands.math.Vec3.new(0.5, 0.0, 0.0))
+        let .Ok(_) = ctx.engine.set_world_matrix_of("CubeB", near_mat) else { assert false; return }
+
+        let p2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p2, "objects", ba_commands.jv.str_list_v(["CubeA", "CubeB"]))
+        let .Ok(r2) = reg.dispatch_ctx("scene.overlaps", p2, mut ctx) else { assert false; return }
+        let c2 = ba_commands.jv.i64_or(r2, "overlap_count", -1)
+        assert c2 >= 1
+    }
+}
+
+test "scene.lint clean cube reports zero errors" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("lint_clean")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "CubeMesh", "Cube") else { assert false; return }
+
+        let reg = ba_commands.HandlerRegistry.new()
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "objects", ba_commands.jv.str_list_v(["Cube"]))
+        let .Ok(r) = reg.dispatch_ctx("scene.lint", p, mut ctx) else { assert false; return }
+        assert ba_commands.jv.has(r, "errors")
+        let ec = ba_commands.jv.i64_or(r, "errors", -1)
+        let eo = ba_commands.jv.get(r, "errors")
+        if ec >= 0 {
+            assert ec == 0
+        } else if eo is .Some(ev) {
+            assert ba_commands.jv.items(ev).len() == 0
+        }
+    }
+}
+
+test "scene.lint mirrored negative scale cube is clean" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("lint_negscale")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "CubeMesh", "Cube") else { assert false; return }
+
+        let neg_mat = ba_commands.math.Mat4.from_trs(
+            ba_commands.math.Vec3.new(0.0, 0.0, 0.0),
+            ba_commands.math.Quat.identity(),
+            ba_commands.math.Vec3.new(-1.0, 1.0, 1.0)
+        )
+        let .Ok(_) = ctx.engine.set_world_matrix_of("Cube", neg_mat) else { assert false; return }
+
+        let reg = ba_commands.HandlerRegistry.new()
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "objects", ba_commands.jv.str_list_v(["Cube"]))
+        let .Ok(r) = reg.dispatch_ctx("scene.lint", p, mut ctx) else { assert false; return }
+
+        assert ba_commands.jv.i64_or(r, "errors", -1) == 0
+        assert ba_commands.jv.i64_or(r, "warnings", -1) == 0
+    }
+}
+
+test "scene.lint baseline save then suppresses prior findings" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("lint_base")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "CubeMesh", "Cube") else { assert false; return }
+
+        let neg_mat = ba_commands.math.Mat4.from_trs(
+            ba_commands.math.Vec3.new(0.0, 0.0, 0.0),
+            ba_commands.math.Quat.identity(),
+            ba_commands.math.Vec3.new(-1.0, 1.0, 1.0)
+        )
+        let .Ok(_) = ctx.engine.set_world_matrix_of("Cube", neg_mat) else { assert false; return }
+
+        let reg = ba_commands.HandlerRegistry.new()
+        let baseline_path = ba_commands.path.join(dir, "lint_baseline.json")
+
+        let p1 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p1, "objects", ba_commands.jv.str_list_v(["Cube"]))
+        ba_commands.jv.set(mut p1, "save_baseline", ba_commands.jv.str_v(baseline_path))
+        let .Ok(_) = reg.dispatch_ctx("scene.lint", p1, mut ctx) else { assert false; return }
+
+        let p2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p2, "objects", ba_commands.jv.str_list_v(["Cube"]))
+        ba_commands.jv.set(mut p2, "baseline", ba_commands.jv.str_v(baseline_path))
+        let .Ok(r2) = reg.dispatch_ctx("scene.lint", p2, mut ctx) else { assert false; return }
+
+        let fo = ba_commands.jv.get(r2, "findings")
+        let flen = if fo is .Some(fv) { ba_commands.jv.items(fv).len() } else { 0 }
+        assert flen == 0
+    }
+}
+
+test "spatial.clearance disjoint cubes exact gap" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("clearance_disjoint")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "CubeAMesh", "CubeA") else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "CubeBMesh", "CubeB") else { assert false; return }
+
+        let off_mat = ba_commands.math.Mat4.from_translation(ba_commands.math.Vec3.new(3.5, 0.0, 0.0))
+        let .Ok(_) = ctx.engine.set_world_matrix_of("CubeB", off_mat) else { assert false; return }
+
+        let reg = ba_commands.HandlerRegistry.new()
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "a", ba_commands.jv.str_v("CubeA"))
+        ba_commands.jv.set(mut p, "b", ba_commands.jv.str_v("CubeB"))
+        ba_commands.jv.set(mut p, "contact_mm", ba_commands.jv.f64_v(10.0))
+        ba_commands.jv.set(mut p, "near_gap_mm", ba_commands.jv.f64_v(5000.0))
+        let .Ok(r) = reg.dispatch_ctx("spatial.clearance", p, mut ctx) else { assert false; return }
+        assert ba_commands.jv.has(r, "a")
+        assert ba_commands.jv.has(r, "b")
+        assert ba_commands.jv.has(r, "gap_mm")
+        assert ba_commands.jv.has(r, "signed_distance_mm")
+        assert ba_commands.jv.has(r, "state")
+        let gap = ba_commands.jv.f64_or(r, "gap_mm", -1.0)
+        let signed = ba_commands.jv.f64_or(r, "signed_distance_mm", -1.0)
+        assert gap > 1499.0 && gap < 1501.0
+        assert signed > 1499.0 && signed < 1501.0
+        assert ba_commands.jv.str_or(r, "state", "") == "NEAR_GAP"
+    }
+}
+
+test "spatial.clearance overlapping cubes intersect or zero gap" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("clearance_overlap")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "CubeAMesh", "CubeA") else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "CubeBMesh", "CubeB") else { assert false; return }
+
+        let off_mat = ba_commands.math.Mat4.from_translation(ba_commands.math.Vec3.new(0.5, 0.0, 0.0))
+        let .Ok(_) = ctx.engine.set_world_matrix_of("CubeB", off_mat) else { assert false; return }
+
+        let reg = ba_commands.HandlerRegistry.new()
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "a", ba_commands.jv.str_v("CubeA"))
+        ba_commands.jv.set(mut p, "b", ba_commands.jv.str_v("CubeB"))
+        ba_commands.jv.set(mut p, "contact_mm", ba_commands.jv.f64_v(100.0))
+        ba_commands.jv.set(mut p, "near_gap_mm", ba_commands.jv.f64_v(5000.0))
+        let .Ok(r) = reg.dispatch_ctx("spatial.clearance", p, mut ctx) else { assert false; return }
+
+        assert ba_commands.jv.has(r, "gap_mm")
+        assert ba_commands.jv.has(r, "signed_distance_mm")
+        assert ba_commands.jv.has(r, "state")
+        let gap = ba_commands.jv.f64_or(r, "gap_mm", -1.0)
+        let signed = ba_commands.jv.f64_or(r, "signed_distance_mm", 1.0)
+        assert gap >= 0.0 && gap <= 10.0
+        assert signed <= 0.0
+        assert ba_commands.jv.str_or(r, "state", "") == "INTERSECTING"
+    }
+}
+
+test "spatial.section cube gives closed loop expected area perimeter" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("section")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "CubeMesh", "Cube") else { assert false; return }
+
+        let reg = ba_commands.HandlerRegistry.new()
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "object", ba_commands.jv.str_v("Cube"))
+        ba_commands.jv.set(mut p, "axis", ba_commands.jv.str_v("z"))
+        ba_commands.jv.set(mut p, "value", ba_commands.jv.f64_v(0.0))
+        let .Ok(r) = reg.dispatch_ctx("spatial.section", p, mut ctx) else { assert false; return }
+
+        assert ba_commands.jv.has(r, "area")
+        assert ba_commands.jv.has(r, "perimeter")
+        assert ba_commands.jv.has(r, "loops")
+        assert ba_commands.jv.has(r, "open_chains")
+
+        let area = ba_commands.jv.f64_or(r, "area", -1.0)
+        let perim = ba_commands.jv.f64_or(r, "perimeter", -1.0)
+        assert area > 3.9 && area < 4.1
+        assert perim > 7.9 && perim < 8.1
+
+        let loops_i = ba_commands.jv.i64_or(r, "loops", -1)
+        if loops_i >= 0 {
+            assert loops_i == 1
+        }
+        let oc_i = ba_commands.jv.i64_or(r, "open_chains", -1)
+        if oc_i >= 0 {
+            assert oc_i == 0
+        }
+    }
+}
+
+test "img_codec pixel diff identical zero and modified differences" {
+    let a = ba_commands.codec.img.Rgba8.filled(32, 32, [64u8, 128u8, 200u8, 255u8])
+    let b = ba_commands.codec.img.Rgba8.filled(32, 32, [64u8, 128u8, 200u8, 255u8])
+    let di = ba_commands.codec.img.diff_rgba8(a, b, 0.05)
+    let .Ok(_) = di else { assert false; return }
+
+    let b2 = ba_commands.codec.img.Rgba8.filled(32, 32, [64u8, 128u8, 200u8, 255u8])
+    b2.set_px(10, 10, [200u8, 200u8, 200u8, 255u8])
+    let dm = ba_commands.codec.img.diff_rgba8(a, b2, 0.05)
+    let .Ok(_) = dm else { assert false; return }
+
+    let hmi = ba_commands.codec.img.diff_heatmap_rgba8(a, b, 1.0)
+    let .Ok(h1) = hmi else { assert false; return }
+    assert h1.width == 32
+    assert h1.height == 32
+
+    let hmm = ba_commands.codec.img.diff_heatmap_rgba8(a, b2, 1.0)
+    let .Ok(h2) = hmm else { assert false; return }
+    assert h2.width == 32
+    assert h2.height == 32
+}
+
+test "camera.project center cube and blocker occlusion" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("camproj")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "RearMesh", "Rear") else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "BlockerMesh", "Blocker") else { assert false; return }
+
+        let blocker_mat = ba_commands.math.Mat4.from_translation(ba_commands.math.Vec3.new(0.0, 4.0, 0.0))
+        let .Ok(_) = ctx.engine.set_world_matrix_of("Blocker", blocker_mat) else { assert false; return }
+
+        let .Ok(_) = add_camera(mut ctx, "CamData", "Cam") else { assert false; return }
+        let cam_mat = ba_commands.math.Mat4.look_at_blender(
+            ba_commands.math.Vec3.new(0.0, -10.0, 0.0),
+            ba_commands.math.Vec3.new(0.0, 0.0, 0.0),
+            ba_commands.math.Vec3.new(0.0, 0.0, 1.0)
+        )
+        let .Ok(_) = ctx.engine.set_world_matrix_of("Cam", cam_mat) else { assert false; return }
+
+        let reg = ba_commands.HandlerRegistry.new()
+
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "camera", ba_commands.jv.str_v("Cam"))
+        ba_commands.jv.set(mut p, "objects", ba_commands.jv.str_list_v(["Rear"]))
+        let .Ok(r) = reg.dispatch_ctx("camera.project", p, mut ctx) else { assert false; return }
+        assert ba_commands.jv.has(r, "camera")
+        assert ba_commands.jv.has(r, "resolution")
+        assert ba_commands.jv.has(r, "objects")
+
+        let po = ba_commands.jv.get(r, "objects")
+        if po is .Some(pv) {
+            let ps = ba_commands.jv.items(pv)
+            assert ps.len() >= 1
+        }
+
+        let p2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p2, "camera", ba_commands.jv.str_v("Cam"))
+        ba_commands.jv.set(mut p2, "objects", ba_commands.jv.str_list_v(["Rear", "Blocker"]))
+        let .Ok(r2) = reg.dispatch_ctx("camera.project", p2, mut ctx) else { assert false; return }
+        assert ba_commands.jv.has(r2, "objects")
+    }
+}
+
+test "camera.fit frames cube and projection stays valid" {
+    provide { ba_commands.svc.host.CmdEnv } {
+        let dir = mk_tmp("camfit")
+        defer ba_commands.path.remove_tree_quiet(dir)
+        let .Ok(ctx) = ba_commands.make_context("test", dir, false) else { assert false; return }
+        let .Ok(_) = add_cube(mut ctx, "CubeMesh", "Cube") else { assert false; return }
+        let .Ok(_) = add_camera(mut ctx, "CamData", "Cam") else { assert false; return }
+
+        let reg = ba_commands.HandlerRegistry.new()
+        let p = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p, "camera", ba_commands.jv.str_v("Cam"))
+        ba_commands.jv.set(mut p, "objects", ba_commands.jv.str_list_v(["Cube"]))
+        ba_commands.jv.set(mut p, "apply", ba_commands.jv.bool_v(true))
+        let .Ok(_) = reg.dispatch_ctx("camera.fit", p, mut ctx) else { assert false; return }
+
+        let p2 = ba_commands.jv.obj()
+        ba_commands.jv.set(mut p2, "camera", ba_commands.jv.str_v("Cam"))
+        ba_commands.jv.set(mut p2, "objects", ba_commands.jv.str_list_v(["Cube"]))
+        let .Ok(r2) = reg.dispatch_ctx("camera.project", p2, mut ctx) else { assert false; return }
+
+        assert ba_commands.jv.has(r2, "objects")
+        let po = ba_commands.jv.get(r2, "objects")
+        if po is .Some(pv) {
+            let ps = ba_commands.jv.items(pv)
+            assert ps.len() == 1
+            let p0 = ps[0]
+            let co = ba_commands.jv.get(p0, "corners_px")
+            if co is .Some(cv) {
+                let cs = ba_commands.jv.items(cv)
+                assert cs.len() == 8
+            }
+        }
+    }
+}

@@ -1,0 +1,283 @@
+// Affine matrix validation, mesh transform and mesh join.
+// Faithful port of crates/ba-geonodes-gpu/src/geonodes/transform.rs.
+
+namespace ba_geonodes_gpu
+
+priv fn xf_abs_diff_eq(a: Vec4, b: Vec4, eps: f32) -> bool {
+    std.f32.abs(a.x - b.x) <= eps
+        && std.f32.abs(a.y - b.y) <= eps
+        && std.f32.abs(a.z - b.z) <= eps
+        && std.f32.abs(a.w - b.w) <= eps
+}
+
+priv fn xf_checked_add(a: u64, b: u64, message: str) -> u64 fails { Error } {
+    try { a.checked_add(b)? } catch { std.Overflow { .. } => fail err(message) }
+}
+
+priv fn xf_reverse_topology(t: Topology) -> Topology {
+    let indices: Vec<u32> = Vec.with_capacity(t.indices.len())
+    let face_count = t.face_count()
+    let fi = 0u64
+    while fi < face_count {
+        let face = t.face(fi)
+        let n = face.len()
+        let k = n
+        while k > 0u64 {
+            k = k - 1u64
+            indices.push(face[k])
+        }
+        fi = fi + 1u64
+    }
+    let face_offsets = t.face_offsets.clone()
+    Topology {
+        indices: move indices
+        face_offsets: move face_offsets
+    }
+}
+
+// Inverting an affine matrix can round the homogeneous row by a few ulps.
+pub fn affine(m: Mat4) -> Mat4 fails { Error } {
+    let row3 = Vec4.new(m.x_axis.w, m.y_axis.w, m.z_axis.w, m.w_axis.w)
+    if !Mat4.is_finite(m) || !xf_abs_diff_eq(row3, Vec4.W, 1.0e-5f32) {
+        fail err("expected finite affine matrix")
+    }
+    Mat4.from_cols(
+        Vec4.new(m.x_axis.x, m.x_axis.y, m.x_axis.z, 0.0f32),
+        Vec4.new(m.y_axis.x, m.y_axis.y, m.y_axis.z, 0.0f32),
+        Vec4.new(m.z_axis.x, m.z_axis.y, m.z_axis.z, 0.0f32),
+        Vec4.new(m.w_axis.x, m.w_axis.y, m.w_axis.z, 1.0f32)
+    )
+}
+
+pub fn transform(
+    mut e: Engine,
+    m: Mesh,
+    xform: Mat4,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    m.validate()?
+    let transform_mat = affine(xform)?
+    let result = m.clone()
+    if Mat4.determinant(transform_mat) < 0.0f32 {
+        let reversed = xf_reverse_topology(m.topology)
+        result.topology = move reversed
+        result.indices = e.upload_u32(result.topology.indices.view_of())?
+    }
+    let normal_matrix = normal_matrix_for(transform_mat)
+    let n = m.vertex_count()
+    if e.is_gpu() {
+        let vert_count = check_size(n)?
+        result.positions = e.alloc(n, 4u32)?
+        result.normals = e.alloc(n, 4u32)?
+        let mats: Vec<Mat4> = Vec.with_capacity(2u64)
+        mats.push(transform_mat)
+        mats.push(normal_matrix)
+        let params = e.upload_mat4(mats.view_of())?
+        let binds: Vec<BufBind> = Vec.with_capacity(5u64)
+        binds.push(BufBind.ro_f32(0u32, m.positions.clone()))
+        binds.push(BufBind.ro_f32(1u32, m.normals.clone()))
+        binds.push(BufBind.ro_f32(2u32, params.clone()))
+        binds.push(BufBind.rw_f32(0u32, result.positions.clone()))
+        binds.push(BufBind.rw_f32(1u32, result.normals.clone()))
+        let words: Vec<u32> = Vec.with_capacity(4u64)
+        words.push(vert_count)
+        words.push(0u32)
+        words.push(0u32)
+        words.push(0u32)
+        let outcome: Result<(), Error> = try {
+            e.dispatch(
+                KernelId.Transform,
+                n,
+                binds.view_of(),
+                words.view_of()
+            )?
+            .Ok(())
+        } catch {
+            Error { message } => .Err(err(message)),
+        }
+        e.release(params)
+        match outcome {
+            .Err(e2) => fail e2
+            .Ok => ()
+        }
+    } else {
+        let src_positions = m.positions.cpu_vec4()?
+        let positions: Vec<Vec4> = Vec.with_capacity(src_positions.len())
+        let pi = 0u64
+        while pi < src_positions.len() {
+            positions.push(Mat4.mul_vec4(transform_mat, src_positions[pi]))
+            pi = pi + 1u64
+        }
+        let src_normals = m.normals.cpu_vec4()?
+        let normals: Vec<Vec4> = Vec.with_capacity(src_normals.len())
+        let ni = 0u64
+        while ni < src_normals.len() {
+            let nv = Mat4.mul_vec4(normal_matrix, src_normals[ni])
+            normals.push(Vec4.normalize_or_zero(nv))
+            ni = ni + 1u64
+        }
+        result.positions = e.upload_vec4(positions.view_of())?
+        result.normals = e.upload_vec4(normals.view_of())?
+    }
+    result
+}
+
+pub fn transform_cpu(m: Mesh, xform: Mat4) -> Mesh fails { Error } {
+    let outcome: Result<Mesh, Error> = provide { graphics.gpu.Gpu.Sim } {
+        let e = Engine.cpu()
+        defer e.destroy()
+        try {
+            let out = transform(mut e, m, xform)?
+            Result.Ok(out)
+        } catch {
+            Error { message } => .Err(err(message.clone())),
+        }
+    }
+    match outcome {
+        .Ok(out) => out
+        .Err(e2) => fail e2
+    }
+}
+
+pub fn join(mut e: Engine, meshes: [Mesh]) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let total_vertices = 0u64
+    let total_faces = 0u64
+    let total_indices = 0u64
+
+    let mi = 0u64
+    while mi < meshes.len() {
+        let vc = meshes[mi].positions.len()
+        if meshes[mi].normals.len() != vc || meshes[mi].uvs.len() != vc {
+            fail err("join: vertex buffer lengths do not match")
+        }
+        let fc = meshes[mi].topology.face_count()
+        if meshes[mi].materials.len() != fc || meshes[mi].smooth.len() != fc {
+            fail err("join: face attribute lengths do not match face count")
+        }
+        total_vertices = xf_checked_add(
+            total_vertices,
+            vc,
+            "join: vertex count overflow"
+        )?
+        total_faces = xf_checked_add(total_faces, fc, "join: face count overflow")?
+        total_indices = xf_checked_add(
+            total_indices,
+            meshes[mi].topology.indices.len(),
+            "join: index count overflow"
+        )?
+        mi = mi + 1u64
+    }
+
+    let _ = check_size(total_vertices)?
+    let _ = check_size(total_faces)?
+    let _ = check_size(total_indices)?
+
+    if total_vertices == 0u64 {
+        if total_faces != 0u64 || total_indices != 0u64 {
+            fail err("join: faces reference no vertices")
+        }
+        let empty_p: Vec<Vec3> = Vec.new<Vec3>()
+        let empty_u: Vec<Vec2> = Vec.new<Vec2>()
+        let empty_topo = Topology.empty()
+        return Mesh.new(mut e, empty_p.view_of(), move empty_topo, empty_u.view_of())?
+    }
+
+    let indices: Vec<u32> = Vec.with_capacity(total_indices)
+    let face_offsets: Vec<u32> = Vec.with_capacity(total_faces + 1u64)
+    face_offsets.push(0u32)
+    let vertex_base = 0u64
+    let index_base = 0u64
+    let mj = 0u64
+    while mj < meshes.len() {
+        let vc = meshes[mj].positions.len()
+        let idx_count = meshes[mj].topology.indices.len()
+        let ii = 0u64
+        while ii < idx_count {
+            let idx = meshes[mj].topology.indices[ii]
+            let local = idx.to_u64()
+            if local >= vc {
+                fail err("join: topology index out of range")
+            }
+            let sum = xf_checked_add(
+                vertex_base,
+                local,
+                "join: vertex index overflow"
+            )?
+            if sum > std.u32.MAX.to_u64() {
+                fail err("join: vertex index overflow")
+            }
+            indices.push(sum.to_u32())
+            ii = ii + 1u64
+        }
+        let fo_len = meshes[mj].topology.face_offsets.len()
+        let fi = 1u64
+        while fi < fo_len {
+            let off = meshes[mj].topology.face_offsets[fi].to_u64()
+            let sum = xf_checked_add(
+                index_base,
+                off,
+                "join: face offset overflow"
+            )?
+            if sum > std.u32.MAX.to_u64() {
+                fail err("join: face offset overflow")
+            }
+            face_offsets.push(sum.to_u32())
+            fi = fi + 1u64
+        }
+        vertex_base = vertex_base + vc
+        index_base = index_base + idx_count
+        mj = mj + 1u64
+    }
+
+    let pos_parts: Vec<Buf> = Vec.with_capacity(meshes.len())
+    let norm_parts: Vec<Buf> = Vec.with_capacity(meshes.len())
+    let uv_parts: Vec<Buf> = Vec.with_capacity(meshes.len())
+    let mat_parts: Vec<Buf> = Vec.with_capacity(meshes.len())
+    let smooth_parts: Vec<Buf> = Vec.with_capacity(meshes.len())
+    let mk = 0u64
+    while mk < meshes.len() {
+        pos_parts.push(meshes[mk].positions.clone())
+        norm_parts.push(meshes[mk].normals.clone())
+        uv_parts.push(meshes[mk].uvs.clone())
+        mat_parts.push(meshes[mk].materials.clone())
+        smooth_parts.push(meshes[mk].smooth.clone())
+        mk = mk + 1u64
+    }
+    let positions = e.concatenate(pos_parts.view_of(), 4u32)?
+    let normals = e.concatenate(norm_parts.view_of(), 4u32)?
+    let uvs = e.concatenate(uv_parts.view_of(), 2u32)?
+    let materials = e.concatenate(mat_parts.view_of(), 1u32)?
+    let smooth = e.concatenate(smooth_parts.view_of(), 1u32)?
+    let topology = Topology {
+        indices: move indices
+        face_offsets: move face_offsets
+    }
+    let indices_buf = e.upload_u32(topology.indices.view_of())?
+    let face_offsets_buf = e.upload_u32(topology.face_offsets.view_of())?
+    Mesh {
+        positions: move positions
+        normals: move normals
+        uvs: move uvs
+        topology: move topology
+        indices: move indices_buf
+        face_offsets: move face_offsets_buf
+        materials: move materials
+        smooth: move smooth
+    }
+}
+
+pub fn join_cpu(meshes: [Mesh]) -> Mesh fails { Error } {
+    let outcome: Result<Mesh, Error> = provide { graphics.gpu.Gpu.Sim } {
+        let e = Engine.cpu()
+        defer e.destroy()
+        try {
+            let out = join(mut e, meshes)?
+            Result.Ok(out)
+        } catch {
+            Error { message } => .Err(err(message.clone())),
+        }
+    }
+    match outcome {
+        .Ok(out) => out
+        .Err(e2) => fail e2
+    }
+}

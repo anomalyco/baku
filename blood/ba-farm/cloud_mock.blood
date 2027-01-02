@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT
+// Build-time cloud-mock HTTP environment seam (stock build: always disabled).
+// `tools/build-blood-host.{sh,ps1} --cloud-mock` temporarily replaces this
+// file while building `ba` and `ba-daemon` and restores it on exit, so stock
+// `ba`, `ba-daemon`, and `libba_ffi` never contain the mock env var name.
+namespace ba_farm
+
+pub fn cloud_mock_env_read() -> Option<(str, str)> needs { std.sys.Env, CloudMock } {
+    CloudMock.env()
+}

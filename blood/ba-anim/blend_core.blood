@@ -1,0 +1,1426 @@
+namespace ba_anim.blend
+
+// Thin adapter over the shared ba_blend package. Core .blend parsing, SDNA
+// decoding, compression and value access delegate to ba_blend; this namespace
+// keeps the existing ba_anim.blend surface and the per-file source identity.
+
+@derive(Eq, Show)
+pub enum BlendError {
+    Invalid { msg: str },
+    Io { msg: str },
+}
+
+pub fn err_invalid(msg: str) -> BlendError {
+    BlendError.Invalid { msg: msg.clone() }
+}
+
+pub fn err_io(msg: str) -> BlendError {
+    BlendError.Io { msg: msg.clone() }
+}
+
+pub fn BlendError.format(e: BlendError) -> str {
+    match e {
+        .Invalid { msg } => "invalid blend: ${msg}",
+        .Io { msg } => msg.clone(),
+    }
+}
+
+priv fn blend_err_from(move e: ba_blend.BlendError) -> BlendError {
+    match e {
+        .Invalid { msg } => BlendError.Invalid { msg: msg },
+        .Io { msg } => BlendError.Io { msg: msg },
+    }
+}
+
+pub fn bl_checked_add(a: u64, b: u64) -> Option<u64> {
+    return ba_blend.bl_checked_add(a, b)
+}
+
+pub fn bl_checked_mul(a: u64, b: u64) -> Option<u64> {
+    return ba_blend.bl_checked_mul(a, b)
+}
+
+pub fn bl_checked_sub(a: u64, b: u64) -> Option<u64> {
+    return ba_blend.bl_checked_sub(a, b)
+}
+
+pub fn bl_load_f32_le(bs: [u8], at: u64) -> f32 {
+    return ba_blend.bl_load_f32_le(bs, at)
+}
+
+pub fn bl_load_f64_le(bs: [u8], at: u64) -> f64 {
+    return ba_blend.bl_load_f64_le(bs, at)
+}
+
+pub fn bl_load_f32_be(bs: [u8], at: u64) -> f32 {
+    return ba_blend.bl_load_f32_be(bs, at)
+}
+
+pub fn bl_load_f64_be(bs: [u8], at: u64) -> f64 {
+    return ba_blend.bl_load_f64_be(bs, at)
+}
+
+pub fn bl_push_f32_le(mut out: Vec<u8>, v: f32) {
+    ba_blend.bl_push_f32_le(mut out, v)
+}
+
+pub fn bl_push_u16_le(mut out: Vec<u8>, v: u16) {
+    ba_blend.bl_push_u16_le(mut out, v)
+}
+
+pub fn bl_push_u32_le(mut out: Vec<u8>, v: u32) {
+    ba_blend.bl_push_u32_le(mut out, v)
+}
+
+pub fn bl_push_u64_le(mut out: Vec<u8>, v: u64) {
+    ba_blend.bl_push_u64_le(mut out, v)
+}
+
+pub fn bl_push_i32_le(mut out: Vec<u8>, v: i32) {
+    ba_blend.bl_push_i32_le(mut out, v)
+}
+
+pub fn bl_push_i64_le(mut out: Vec<u8>, v: i64) {
+    ba_blend.bl_push_i64_le(mut out, v)
+}
+
+pub fn bl_store_f32_le(mut dst: [u8], at: u64, v: f32) {
+    ba_blend.bl_store_f32_le(mut dst, at, v)
+}
+
+pub fn bl_code_eq(a: [u8; 4], b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    return ba_blend.bl_code_eq(a, b0, b1, b2, b3)
+}
+
+pub fn bl_code_from_str(s: str) -> Option<[u8; 4]> {
+    return ba_blend.bl_code_from_str(s)
+}
+
+pub fn bl_code_key(c: [u8; 4]) -> u32 {
+    return ba_blend.bl_code_key(c)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct U64Pair {
+    pub a: u64,
+    pub b: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct U32Pair {
+    pub a: u32,
+    pub b: u32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Code4 {
+    pub b0: u8,
+    pub b1: u8,
+    pub b2: u8,
+    pub b3: u8,
+}
+
+@derive(Copy, Eq, Show)
+pub enum InstanceMode {
+    Render,
+    Viewport,
+}
+
+priv fn instance_mode_to_blend(m: InstanceMode) -> ba_blend.InstanceMode {
+    match m {
+        .Render => ba_blend.InstanceMode.Render,
+        .Viewport => ba_blend.InstanceMode.Viewport,
+    }
+}
+
+priv fn instance_mode_from_blend(m: ba_blend.InstanceMode) -> InstanceMode {
+    match m {
+        .Render => InstanceMode.Render,
+        .Viewport => InstanceMode.Viewport,
+    }
+}
+
+namespace ba_anim.blend
+
+/// User-facing error returned for pre-Blender 5.0 .blend files.
+pub const LEGACY_BLEND_UNSUPPORTED: str = "Blender < 5.0 .blend files are unsupported; please re-save in Blender 5.0+"
+
+/// Byte order of multi-byte values in a blend file.
+@derive(Copy, Eq, Hash, Show)
+pub enum Endian {
+    Little,
+    Big,
+}
+
+priv fn endian_to_blend(e: Endian) -> ba_blend.Endian {
+    match e {
+        .Little => ba_blend.Endian.Little,
+        .Big => ba_blend.Endian.Big,
+    }
+}
+
+priv fn endian_from_blend(e: ba_blend.Endian) -> Endian {
+    match e {
+        .Little => Endian.Little,
+        .Big => Endian.Big,
+    }
+}
+
+pub fn Endian.u16(e: Endian, b: [u8; 2]) -> u16 {
+    return ba_blend.Endian.u16(endian_to_blend(e), b)
+}
+
+pub fn Endian.u32(e: Endian, b: [u8; 4]) -> u32 {
+    return ba_blend.Endian.u32(endian_to_blend(e), b)
+}
+
+pub fn Endian.u64(e: Endian, b: [u8; 8]) -> u64 {
+    return ba_blend.Endian.u64(endian_to_blend(e), b)
+}
+
+pub fn Endian.f32(e: Endian, b: [u8; 4]) -> f32 {
+    return ba_blend.Endian.f32(endian_to_blend(e), b)
+}
+
+pub fn Endian.f64(e: Endian, b: [u8; 8]) -> f64 {
+    std.f64.from_bits(Endian.u64(e, b))
+}
+
+/// Parsed .blend file header.
+@derive(Copy, Eq, Hash, Show)
+pub struct Header {
+    pub endian: Endian,
+    pub pointer_size: u64,
+    pub version: u16,
+    pub large: bool,
+}
+
+priv fn header_to_blend(h: Header) -> ba_blend.Header {
+    return ba_blend.Header {
+        endian: endian_to_blend(h.endian),
+        pointer_size: h.pointer_size,
+        version: h.version,
+        large: h.large,
+    }
+}
+
+priv fn header_from_blend(h: ba_blend.Header) -> Header {
+    return Header {
+        endian: endian_from_blend(h.endian),
+        pointer_size: h.pointer_size,
+        version: h.version,
+        large: h.large,
+    }
+}
+
+pub fn Header.parse(bytes: [u8]) -> Result<Header, BlendError> {
+    match ba_blend.Header.parse(bytes) {
+        .Ok(h) => .Ok(header_from_blend(h)),
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+pub fn Header.validate(h: Header) -> Result<(), BlendError> {
+    match ba_blend.Header.validate(header_to_blend(h)) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+pub fn Header.encode(h: Header) -> Result<Vec<u8>, BlendError> {
+    match ba_blend.Header.encode(header_to_blend(h)) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+pub fn Header.len_bytes(h: Header) -> u64 {
+    return ba_blend.Header.len_bytes(header_to_blend(h))
+}
+
+pub fn Header.block_size(h: Header) -> u64 {
+    return ba_blend.Header.block_size(header_to_blend(h))
+}
+
+/// Parsed block header and payload location.
+@derive(Copy, Eq, Show)
+pub struct Block {
+    pub code: [u8; 4],
+    pub old: u64,
+    pub sdna: u64,
+    pub count: u64,
+    pub len: u64,
+    pub start: u64,
+}
+
+priv fn block_to_blend(b: Block) -> ba_blend.Block {
+    return ba_blend.Block {
+        code: b.code,
+        old: b.old,
+        sdna: b.sdna,
+        count: b.count,
+        len: b.len,
+        start: b.start,
+    }
+}
+
+priv fn block_from_blend(b: ba_blend.Block) -> Block {
+    return Block {
+        code: b.code,
+        old: b.old,
+        sdna: b.sdna,
+        count: b.count,
+        len: b.len,
+        start: b.start,
+    }
+}
+
+pub fn Block.parse(bytes: [u8], offset: u64, header: Header) -> Result<Block, BlendError> {
+    match ba_blend.Block.parse(bytes, offset, header_to_blend(header)) {
+        .Ok(b) => .Ok(block_from_blend(b)),
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+pub fn Block.validate_header(b: Block, header: Header) -> Result<(), BlendError> {
+    match ba_blend.Block.validate_header(block_to_blend(b), header_to_blend(header)) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+pub fn Block.encode_into(b: Block, header: Header, mut out: Vec<u8>) -> Result<(), BlendError> {
+    match ba_blend.Block.encode_into(block_to_blend(b), header_to_blend(header), mut out) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+pub fn Block.encode(b: Block, header: Header) -> Result<Vec<u8>, BlendError> {
+    match ba_blend.Block.encode(block_to_blend(b), header_to_blend(header)) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+namespace ba_anim.blend
+
+// Compression codec for Blender .blend streams: raw, gzip and concatenated
+// zstd frames (including Blender's skippable seek table).
+
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    Raw,
+    Zstd,
+}
+
+priv fn compression_to_blend(c: Compression) -> ba_blend.Compression {
+    match c {
+        .Raw => ba_blend.Compression.Raw,
+        .Zstd => ba_blend.Compression.Zstd,
+    }
+}
+
+pub fn comp_is_compressed(input: [u8]) -> bool {
+    return ba_blend.comp_is_compressed(input)
+}
+
+pub fn comp_decode(input: [u8], limit: u64) -> Result<Option<Vec<u8>>, BlendError> {
+    match ba_blend.comp_decode(input, limit) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+pub fn comp_decode_owned(input: [u8], limit: u64) -> Result<Vec<u8>, BlendError> {
+    match ba_blend.comp_decode_owned(input, limit) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+pub fn comp_encode(raw: [u8], mode: Compression) -> Result<Vec<u8>, BlendError> {
+    match ba_blend.comp_encode(raw, compression_to_blend(mode)) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+namespace ba_anim.blend
+
+// Blender 5.0+ DNA (SDNA) schema. Parsing and encoding delegate to ba_blend.
+
+@derive(Copy, Eq, Show)
+pub struct Field {
+    pub name: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub count: u64,
+    pub pointer: bool,
+    pub ty: u64,
+}
+
+pub struct Structure {
+    pub name: str,
+    pub size: u64,
+    pub ty: u64,
+    pub fields: Vec<Field>,
+    pub field_index: Map<str, u64>,
+}
+
+pub struct Dna {
+    pub names: Vec<str>,
+    pub bare_names: Vec<str>,
+    pub types: Vec<str>,
+    pub type_sizes: Vec<u64>,
+    pub structures: Vec<Structure>,
+    pub by_name: Map<str, u64>,
+    pub pointer_size: u64,
+    pub endian: Endian,
+}
+
+priv fn field_from_blend(f: ba_blend.Field) -> Field {
+    return Field {
+        name: f.name,
+        offset: f.offset,
+        size: f.size,
+        count: f.count,
+        pointer: f.pointer,
+        ty: f.ty,
+    }
+}
+
+priv fn field_to_blend(f: Field) -> ba_blend.Field {
+    return ba_blend.Field {
+        name: f.name,
+        offset: f.offset,
+        size: f.size,
+        count: f.count,
+        pointer: f.pointer,
+        ty: f.ty,
+    }
+}
+
+priv fn structure_from_blend(move s: ba_blend.Structure) -> Structure {
+    let fields = Vec.with_capacity<Field>(s.fields.len())
+    for f in move s.fields {
+        fields.push(field_from_blend(f))
+    }
+    return Structure {
+        name: s.name,
+        size: s.size,
+        ty: s.ty,
+        fields: fields,
+        field_index: s.field_index,
+    }
+}
+
+priv fn structure_to_blend(s: Structure) -> ba_blend.Structure {
+    let fields = Vec.with_capacity<ba_blend.Field>(s.fields.len())
+    for f in s.fields {
+        fields.push(field_to_blend(f))
+    }
+    return ba_blend.Structure {
+        name: s.name.clone(),
+        size: s.size,
+        ty: s.ty,
+        fields: fields,
+        field_index: s.field_index.clone(),
+    }
+}
+
+priv fn dna_from_blend(move d: ba_blend.Dna) -> Dna {
+    let structures = Vec.with_capacity<Structure>(d.structures.len())
+    for s in move d.structures {
+        structures.push(structure_from_blend(move s))
+    }
+    return Dna {
+        names: d.names,
+        bare_names: d.bare_names,
+        types: d.types,
+        type_sizes: d.type_sizes,
+        structures: structures,
+        by_name: d.by_name,
+        pointer_size: d.pointer_size,
+        endian: endian_from_blend(d.endian),
+    }
+}
+
+priv fn dna_to_blend(d: Dna) -> ba_blend.Dna {
+    let structures = Vec.with_capacity<ba_blend.Structure>(d.structures.len())
+    for s in d.structures {
+        structures.push(structure_to_blend(s))
+    }
+    return ba_blend.Dna {
+        names: d.names.clone(),
+        bare_names: d.bare_names.clone(),
+        types: d.types.clone(),
+        type_sizes: d.type_sizes.clone(),
+        structures: structures,
+        by_name: d.by_name.clone(),
+        pointer_size: d.pointer_size,
+        endian: endian_to_blend(d.endian),
+    }
+}
+
+pub fn Dna.parse(bytes: [u8], header: Header) -> Result<Dna, BlendError> {
+    match ba_blend.Dna.parse(bytes, header_to_blend(header)) {
+        .Ok(d) => .Ok(dna_from_blend(move d)),
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+pub fn Dna.encode(d: Dna) -> Result<Vec<u8>, BlendError> {
+    match ba_blend.Dna.encode(dna_to_blend(d)) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+pub fn Dna.structure(d: Dna, sdna: u64) -> Option<view Structure> from { d } {
+    d.structures.get_view(sdna)
+}
+
+pub fn Dna.find(d: Dna, name: str) -> Option<u64> {
+    d.by_name.lookup(name)
+}
+
+pub fn Dna.field(d: Dna, sdna: u64, name: str) -> Option<Field> {
+    if name.is_empty() {
+        return .None
+    }
+    let st = match d.structure(sdna) {
+        .Some(s) => s,
+        .None => { return .None }
+    }
+    let idx = match st.field_index.lookup(name) {
+        .Some(i) => i,
+        .None => { return .None }
+    }
+    st.fields.get_cloned(idx)
+}
+
+pub fn Dna.type_name(d: Dna, ty: u64) -> view str from { d } {
+    match d.types.get_view(ty) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+pub fn Dna.type_size(d: Dna, ty: u64) -> u64 {
+    match d.type_sizes.get_cloned(ty) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+pub fn Dna.member_name(d: Dna, index: u64) -> view str from { d } {
+    match d.names.get_view(index) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+pub fn Dna.field_name(d: Dna, f: Field) -> view str from { d } {
+    d.member_name(f.name)
+}
+
+namespace ba_anim.blend
+
+// Checked, borrowed SDNA field views for Blender 5.0+ files (little-endian).
+
+@derive(Copy)
+pub struct Value {
+    pub raw: ba_blend.Value,
+    pub file: Blend,
+    pub old: u64,
+    pub start: u64,
+    pub offset: u64,
+    pub data: [u8],
+    pub ty: view str,
+    pub count: u64,
+    pub pointer: bool,
+}
+
+/// Construct a view from an internal block whose start is already a raw token.
+pub fn Value.from_raw(file: Blend, b: Block, i: u64) -> Option<Value> from { file } {
+    let .Some(rv) = ba_blend.Value.from_raw(file.raw, block_to_blend(b), i) else {
+        return .None
+    }
+    return .Some(Value {
+        raw: rv,
+        file: file,
+        old: rv.old,
+        start: rv.start,
+        offset: rv.offset,
+        data: rv.data,
+        ty: rv.ty,
+        count: rv.count,
+        pointer: rv.pointer,
+    })
+}
+
+/// Serialized start offset of this value's owning block.
+pub fn Value.block_start(v: Value) -> u64 {
+    return ba_blend.Value.block_start(v.raw)
+}
+
+/// Dotted field lookup descending inline structs. Empty name returns self.
+pub fn Value.field(v: Value, name: str) -> Option<Value> from { v } {
+    let .Some(rv) = ba_blend.Value.field(v.raw, name) else {
+        return .None
+    }
+    return .Some(Value {
+        raw: rv,
+        file: v.file,
+        old: rv.old,
+        start: rv.start,
+        offset: rv.offset,
+        data: rv.data,
+        ty: rv.ty,
+        count: rv.count,
+        pointer: rv.pointer,
+    })
+}
+
+/// Array element view; index must be within count.
+pub fn Value.at(v: Value, index: u64) -> Option<Value> from { v } {
+    let .Some(rv) = ba_blend.Value.at(v.raw, index) else {
+        return .None
+    }
+    return .Some(Value {
+        raw: rv,
+        file: v.file,
+        old: rv.old,
+        start: rv.start,
+        offset: rv.offset,
+        data: rv.data,
+        ty: rv.ty,
+        count: rv.count,
+        pointer: rv.pointer,
+    })
+}
+
+/// Pointer field address, or zero for a non-pointer or absent field.
+pub fn Value.ptr(v: Value, name: str) -> u64 {
+    return ba_blend.Value.ptr(v.raw, name)
+}
+
+/// Scalar accessor; defaults to zero for fields absent in this file version.
+pub fn Value.int(v: Value, name: str) -> i64 {
+    return ba_blend.Value.int(v.raw, name)
+}
+
+pub fn Value.float(v: Value, name: str) -> f32 {
+    return ba_blend.Value.float(v.raw, name)
+}
+
+/// Read a scalar f64 field, defaulting to zero for absent, pointer, or short fields.
+pub fn Value.double(v: Value, name: str) -> f64 {
+    let .Some(f) = v.field(name) else {
+        return 0.0f64
+    }
+    if f.pointer {
+        return 0.0f64
+    }
+    if f.data.len() < 8u64 {
+        return 0.0f64
+    }
+    let b: [u8; 8] = [
+        f.data[0u64], f.data[1u64], f.data[2u64], f.data[3u64],
+        f.data[4u64], f.data[5u64], f.data[6u64], f.data[7u64],
+    ]
+    return Endian.f64(endian_from_blend(v.file.raw.header.endian), b)
+}
+
+pub fn Value.floats_vec(v: Value, name: str, n: u64) -> Vec<f32> {
+    return ba_blend.Value.floats_vec(v.raw, name, n)
+}
+
+pub fn Value.floats2(v: Value, name: str) -> [f32; 2] {
+    return ba_blend.Value.floats2(v.raw, name)
+}
+
+pub fn Value.floats3(v: Value, name: str) -> [f32; 3] {
+    return ba_blend.Value.floats3(v.raw, name)
+}
+
+pub fn Value.floats4(v: Value, name: str) -> [f32; 4] {
+    return ba_blend.Value.floats4(v.raw, name)
+}
+
+pub fn Value.floats9(v: Value, name: str) -> [f32; 9] {
+    return ba_blend.Value.floats9(v.raw, name)
+}
+
+pub fn Value.floats16(v: Value, name: str) -> [f32; 16] {
+    return ba_blend.Value.floats16(v.raw, name)
+}
+
+pub fn Value.mat4(v: Value, name: str) -> [[f32; 4]; 4] {
+    return ba_blend.Value.mat4(v.raw, name)
+}
+
+pub fn Value.string(v: Value, name: str) -> str {
+    return ba_blend.Value.string(v.raw, name)
+}
+
+pub fn Value.id_name(v: Value) -> str {
+    return ba_blend.Value.id_name(v.raw)
+}
+
+pub fn Value.local_block_meta(v: Value, old: u64) -> Option<BlockMeta> {
+    match ba_blend.Value.local_block_meta(v.raw, old) {
+        .Some(m) => .Some(block_meta_from_blend(m)),
+        .None => .None,
+    }
+}
+
+pub fn Value.has_local_block(v: Value, old: u64) -> bool {
+    return ba_blend.Value.has_local_block(v.raw, old)
+}
+
+pub fn Value.local_get(v: Value, old: u64) -> Option<Value> from { v } {
+    let .Some(rv) = ba_blend.Value.local_get(v.raw, old) else {
+        return .None
+    }
+    return .Some(Value {
+        raw: rv,
+        file: v.file,
+        old: rv.old,
+        start: rv.start,
+        offset: rv.offset,
+        data: rv.data,
+        ty: rv.ty,
+        count: rv.count,
+        pointer: rv.pointer,
+    })
+}
+
+pub fn Value.get(v: Value, old: u64) -> Option<Value> from { v } {
+    let .Some(rv) = ba_blend.Value.get(v.raw, old) else {
+        return .None
+    }
+    return .Some(Value {
+        raw: rv,
+        file: v.file,
+        old: rv.old,
+        start: rv.start,
+        offset: rv.offset,
+        data: rv.data,
+        ty: rv.ty,
+        count: rv.count,
+        pointer: rv.pointer,
+    })
+}
+
+pub fn Value.follow(v: Value, name: str) -> Option<Value> from { v } {
+    let .Some(rv) = ba_blend.Value.follow(v.raw, name) else {
+        return .None
+    }
+    return .Some(Value {
+        raw: rv,
+        file: v.file,
+        old: rv.old,
+        start: rv.start,
+        offset: rv.offset,
+        data: rv.data,
+        ty: rv.ty,
+        count: rv.count,
+        pointer: rv.pointer,
+    })
+}
+
+pub fn Value.data_bytes(v: Value, name: str) -> Option<[u8]> from { v } {
+    return ba_blend.Value.data_bytes(v.raw, name)
+}
+
+pub fn Value.array(v: Value, name: str) -> Vec<Value> from { v } {
+    let out = Vec.new<Value>()
+    let raws = ba_blend.Value.array(v.raw, name)
+    for rv in move raws {
+        out.push(Value {
+            raw: rv,
+            file: v.file,
+            old: rv.old,
+            start: rv.start,
+            offset: rv.offset,
+            data: rv.data,
+            ty: rv.ty,
+            count: rv.count,
+            pointer: rv.pointer,
+        })
+    }
+    return out
+}
+
+pub fn Value.pointers(v: Value, name: str) -> Vec<u64> {
+    return ba_blend.Value.pointers(v.raw, name)
+}
+
+pub fn Value.list(v: Value, name: str) -> Vec<Value> from { v } {
+    let out = Vec.new<Value>()
+    let raws = ba_blend.Value.list(v.raw, name)
+    for rv in move raws {
+        out.push(Value {
+            raw: rv,
+            file: v.file,
+            old: rv.old,
+            start: rv.start,
+            offset: rv.offset,
+            data: rv.data,
+            ty: rv.ty,
+            count: rv.count,
+            pointer: rv.pointer,
+        })
+    }
+    return out
+}
+
+pub fn Value.ty_str(v: Value) -> str {
+    return v.ty.to_owned()
+}
+
+pub fn Value.ty_eq(v: Value, s: str) -> bool {
+    return v.ty == s
+}
+
+/// Byte order of the owning file.
+pub fn Value.file_endian(v: Value) -> Endian {
+    return endian_from_blend(v.file.raw.header.endian)
+}
+
+/// Borrow the raw field bytes of this value.
+pub fn Value.raw_bytes(v: Value) -> [u8] from { v } {
+    return v.data
+}
+
+/// Alias for raw_bytes.
+pub fn Value.bytes(v: Value) -> [u8] from { v } {
+    return v.data
+}
+
+/// Owning file header.
+pub fn Value.header(v: Value) -> Header {
+    return header_from_blend(v.file.raw.header)
+}
+
+/// True when the named field exists in this value's DNA type.
+pub fn Value.has_field(v: Value, name: str) -> bool {
+    if ba_blend.Value.field(v.raw, name) is .Some(_) {
+        return true
+    }
+    return false
+}
+
+/// Byte length of the named field, or zero when absent.
+pub fn Value.field_len(v: Value, name: str) -> u64 {
+    let .Some(f) = v.field(name) else {
+        return 0u64
+    }
+    return f.data.len()
+}
+
+/// Element count of the block owning this value.
+pub fn Value.block_count(v: Value) -> u64 {
+    let bs = v.raw.file.layout.blocks
+    let i = 0u64
+    while i < bs.len() {
+        if bs[i].start == v.start {
+            return bs[i].count
+        }
+        i = i + 1u64
+    }
+    return v.count
+}
+
+/// Payload byte length of the block owning this value.
+pub fn Value.block_len(v: Value) -> u64 {
+    let bs = v.raw.file.layout.blocks
+    let i = 0u64
+    while i < bs.len() {
+        if bs[i].start == v.start {
+            return bs[i].len
+        }
+        i = i + 1u64
+    }
+    return v.data.len()
+}
+
+// Reader index over raw file bytes: block index, DATA namespaces and ID lookup.
+
+pub const OVERLAY_START_BIT: u64 = 0x8000_0000_0000_0000u64
+
+@derive(Copy, Eq, Show)
+pub struct BlockMeta {
+    pub code: [u8; 4]
+    pub old: u64
+    pub sdna: u64
+    pub count: u64
+    pub len: u64
+}
+
+priv fn block_meta_from_blend(m: ba_blend.BlockMeta) -> BlockMeta {
+    return BlockMeta {
+        code: m.code,
+        old: m.old,
+        sdna: m.sdna,
+        count: m.count,
+        len: m.len,
+    }
+}
+
+pub fn BlockMeta.from_block(b: Block) -> BlockMeta {
+    return BlockMeta {
+        code: b.code,
+        old: b.old,
+        sdna: b.sdna,
+        count: b.count,
+        len: b.len,
+    }
+}
+
+@derive(Copy)
+pub struct BlockOverlay {
+    pub structural: bool
+    pub has_any: bool
+}
+
+pub fn BlockOverlay.empty() -> BlockOverlay {
+    BlockOverlay {
+        structural: false
+        has_any: false
+    }
+}
+
+pub struct BlockLayout {
+    pub blocks: Vec<Block>
+    pub index: Map<u64, u64>
+    pub unique_data: Map<u64, u64>
+    pub scoped: Map<U64Pair, u64>
+    pub owners: Vec<u64>
+    pub owner_olds: Vec<u64>
+    pub dna_block_idx: u64
+}
+
+priv fn block_layout_from_blend(move l: ba_blend.BlockLayout) -> BlockLayout {
+    let blocks = Vec.with_capacity<Block>(l.blocks.len())
+    for b in move l.blocks {
+        blocks.push(block_from_blend(b))
+    }
+    let scoped = Map.new<U64Pair, u64>()
+    let old_scoped = l.scoped
+    for key in old_scoped.keys_view() {
+        if old_scoped.lookup(key) is .Some(v) {
+            scoped.insert(U64Pair { a: key.a, b: key.b }, v)
+        }
+    }
+    return BlockLayout {
+        blocks: blocks,
+        index: l.index,
+        unique_data: l.unique_data,
+        scoped: scoped,
+        owners: l.owners,
+        owner_olds: l.owner_olds,
+        dna_block_idx: l.dna_block_idx,
+    }
+}
+
+priv fn block_layout_to_blend(l: BlockLayout) -> ba_blend.BlockLayout {
+    let blocks = Vec.with_capacity<ba_blend.Block>(l.blocks.len())
+    for b in l.blocks {
+        blocks.push(block_to_blend(b))
+    }
+    let scoped = Map.new<ba_blend.U64Pair, u64>()
+    for key in l.scoped.keys_view() {
+        if l.scoped.lookup(key) is .Some(v) {
+            scoped.insert(ba_blend.U64Pair { a: key.a, b: key.b }, v)
+        }
+    }
+    return ba_blend.BlockLayout {
+        blocks: blocks,
+        index: l.index.clone(),
+        unique_data: l.unique_data.clone(),
+        scoped: scoped,
+        owners: l.owners.clone(),
+        owner_olds: l.owner_olds.clone(),
+        dna_block_idx: l.dna_block_idx,
+    }
+}
+
+@derive(Copy)
+pub struct Blend {
+    pub raw: ba_blend.Blend,
+    pub source_id: u64,
+}
+
+pub struct BlendOwned {
+    pub raw: ba_blend.BlendOwned,
+    pub source_id: u64,
+}
+
+pub fn BlockLayout.owner_pos(layout: BlockLayout, from: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = layout.owners.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if layout.owners[mid] <= from {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return .None
+    }
+    .Some(lo - 1u64)
+}
+
+pub fn BlockLayout.owner_start(layout: BlockLayout, from: u64) -> Option<u64> {
+    let .Some(pos) = BlockLayout.owner_pos(layout, from) else {
+        return .None
+    }
+    .Some(layout.owners[pos])
+}
+
+pub fn BlockLayout.owner_old(layout: BlockLayout, from: u64) -> Option<u64> {
+    let .Some(pos) = BlockLayout.owner_pos(layout, from) else {
+        return .None
+    }
+    .Some(layout.owner_olds[pos])
+}
+
+pub fn BlockLayout.local_data(layout: BlockLayout, from: u64, old: u64) -> Option<Block> {
+    let .Some(i) = layout.unique_data.lookup(old) else {
+        return .None
+    }
+    let .Some(owner) = BlockLayout.owner_start(layout, from) else {
+        return .None
+    }
+    if i == std.u64.MAX {
+        let key = U64Pair { a: owner, b: old }
+        let .Some(idx) = layout.scoped.lookup(key) else {
+            return .None
+        }
+        if idx >= layout.blocks.len() {
+            return .None
+        }
+        return .Some(layout.blocks[idx])
+    }
+    if i >= layout.blocks.len() {
+        return .None
+    }
+    let b = layout.blocks[i]
+    if BlockLayout.owner_start(layout, b.start) == .Some(owner) {
+        return .Some(b)
+    }
+    .None
+}
+
+pub fn blend_parse_layout(raw: [u8], prev_dna: Option<view Dna>) -> Result<(Header, BlockLayout, Option<Dna>), BlendError> {
+    let prev_blend: Option<ba_blend.Dna> = match prev_dna {
+        .Some(pd) => .Some(dna_to_blend(pd)),
+        .None => .None,
+    }
+    let prev_view: Option<view ba_blend.Dna> = match prev_blend {
+        .Some(pb) => .Some(pb),
+        .None => .None,
+    }
+    match ba_blend.blend_parse_layout(raw, prev_view) {
+        .Ok(pair) => {
+            let h = header_from_blend(pair.0)
+            let layout = block_layout_from_blend(move pair.1)
+            let dna_opt: Option<Dna> = match pair.2 {
+                .Some(d) => .Some(dna_from_blend(move d)),
+                .None => .None,
+            }
+            return .Ok((h, layout, dna_opt))
+        }
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+priv fn BlendOwned.from_raw(move raw: ba_blend.BlendOwned) -> BlendOwned {
+    return BlendOwned { raw: raw, source_id: std.sync.next_unique_id() }
+}
+
+pub fn BlendOwned.parse(input: [u8]) -> Result<BlendOwned, BlendError> {
+    match ba_blend.BlendOwned.parse(input) {
+        .Ok(raw) => .Ok(BlendOwned.from_raw(raw)),
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+pub fn BlendOwned.parse_with_limit(input: [u8], max_inflated: u64) -> Result<BlendOwned, BlendError> {
+    match ba_blend.BlendOwned.parse_with_limit(input, max_inflated) {
+        .Ok(raw) => .Ok(BlendOwned.from_raw(raw)),
+        .Err(e) => .Err(blend_err_from(e)),
+    }
+}
+
+pub fn Blend.parse(input: [u8]) -> Result<BlendOwned, BlendError> {
+    return BlendOwned.parse(input)
+}
+
+pub fn BlendOwned.open(path: str) -> Result<BlendOwned, BlendError> needs { std.sys.Fs } {
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let raw = match read_res {
+        .Ok(v) => v,
+        .Err(_) => return .Err(err_io("failed to read blend file")),
+    }
+    return BlendOwned.parse(raw.view_of())
+}
+
+pub fn Blend.open(path: str) -> Result<BlendOwned, BlendError> needs { std.sys.Fs } {
+    return BlendOwned.open(path)
+}
+
+pub fn BlendOwned.parse_file(path: str) -> Result<BlendOwned, BlendError> needs { std.sys.Fs } {
+    return BlendOwned.open(path)
+}
+
+pub fn BlendOwned.as_view(b: BlendOwned) -> Blend from { b } {
+    let raw_view = ba_blend.BlendOwned.as_view(b.raw)
+    return Blend { raw: raw_view, source_id: b.source_id }
+}
+
+pub fn Blend.is_structural(f: Blend) -> bool {
+    return ba_blend.Blend.is_structural(f.raw)
+}
+
+pub fn Blend.has_overlay(f: Blend) -> bool {
+    return ba_blend.Blend.has_overlay(f.raw)
+}
+
+pub fn Blend.blocks(f: Blend) -> Vec<Block> {
+    return Blend.blocks_vec(f)
+}
+
+pub fn Blend.blocks_vec(f: Blend) -> Vec<Block> {
+    let bought = ba_blend.Blend.blocks_vec(f.raw)
+    let out = Vec.with_capacity<Block>(bought.len())
+    for b in move bought {
+        out.push(block_from_blend(b))
+    }
+    return out
+}
+
+pub fn Blend.raw_blocks_vec(f: Blend) -> Vec<Block> {
+    let bought = ba_blend.Blend.raw_blocks_vec(f.raw)
+    let out = Vec.with_capacity<Block>(bought.len())
+    for b in move bought {
+        out.push(block_from_blend(b))
+    }
+    return out
+}
+
+pub fn Blend.real_start(f: Blend, raw_start: u64) -> u64 {
+    return ba_blend.Blend.real_start(f.raw, raw_start)
+}
+
+pub fn Blend.raw_start_of_real(f: Blend, real_start: u64) -> Option<u64> {
+    return ba_blend.Blend.raw_start_of_real(f.raw, real_start)
+}
+
+pub fn Blend.global_raw(f: Blend, old: u64) -> Option<Block> {
+    match ba_blend.Blend.global_raw(f.raw, old) {
+        .Some(b) => .Some(block_from_blend(b)),
+        .None => .None,
+    }
+}
+
+pub fn Blend.local_data_raw(f: Blend, from_raw: u64, old: u64) -> Option<Block> {
+    match ba_blend.Blend.local_data_raw(f.raw, from_raw, old) {
+        .Some(b) => .Some(block_from_blend(b)),
+        .None => .None,
+    }
+}
+
+pub fn Blend.block_raw(f: Blend, old: u64) -> Option<Block> {
+    match ba_blend.Blend.block_raw(f.raw, old) {
+        .Some(b) => .Some(block_from_blend(b)),
+        .None => .None,
+    }
+}
+
+pub fn Blend.resolve_raw(f: Blend, from_raw: u64, old: u64) -> Option<Block> {
+    match ba_blend.Blend.resolve_raw(f.raw, from_raw, old) {
+        .Some(b) => .Some(block_from_blend(b)),
+        .None => .None,
+    }
+}
+
+pub fn Blend.payload_by_raw_start(f: Blend, raw_start: u64, len: u64) -> [u8] from { f } {
+    return ba_blend.Blend.payload_by_raw_start(f.raw, raw_start, len)
+}
+
+pub fn Blend.payload_raw(f: Blend, b: Block) -> [u8] from { f } {
+    return ba_blend.Blend.payload_raw(f.raw, block_to_blend(b))
+}
+
+pub fn Blend.payload(f: Blend, b: Block) -> [u8] from { f } {
+    return Blend.payload_raw(f, b)
+}
+
+pub fn Blend.block_meta(f: Blend, old: u64) -> Option<BlockMeta> {
+    match ba_blend.Blend.block_meta(f.raw, old) {
+        .Some(m) => .Some(block_meta_from_blend(m)),
+        .None => .None,
+    }
+}
+
+pub fn Blend.id_block_meta(f: Blend, old: u64) -> Option<BlockMeta> {
+    match ba_blend.Blend.id_block_meta(f.raw, old) {
+        .Some(m) => .Some(block_meta_from_blend(m)),
+        .None => .None,
+    }
+}
+
+pub fn Blend.id_payload(f: Blend, old: u64) -> Option<[u8]> from { f } {
+    return ba_blend.Blend.id_payload(f.raw, old)
+}
+
+pub fn Blend.local_block_meta(f: Blend, owner: u64, old: u64) -> Option<BlockMeta> {
+    match ba_blend.Blend.local_block_meta(f.raw, owner, old) {
+        .Some(m) => .Some(block_meta_from_blend(m)),
+        .None => .None,
+    }
+}
+
+pub fn Blend.local_payload(f: Blend, owner: u64, old: u64) -> Option<[u8]> from { f } {
+    return ba_blend.Blend.local_payload(f.raw, owner, old)
+}
+
+pub fn Blend.owned_data_olds(f: Blend, owner: u64) -> Vec<u64> {
+    return ba_blend.Blend.owned_data_olds(f.raw, owner)
+}
+
+pub fn Blend.data(f: Blend, old: u64) -> Option<[u8]> from { f } {
+    return ba_blend.Blend.data(f.raw, old)
+}
+
+pub fn Blend.get(f: Blend, old: u64) -> Option<Value> from { f } {
+    let .Some(rv) = ba_blend.Blend.get(f.raw, old) else {
+        return .None
+    }
+    return .Some(Value {
+        raw: rv,
+        file: f,
+        old: rv.old,
+        start: rv.start,
+        offset: rv.offset,
+        data: rv.data,
+        ty: rv.ty,
+        count: rv.count,
+        pointer: rv.pointer,
+    })
+}
+
+pub fn Blend.find_old(f: Blend, old: u64) -> Option<Value> from { f } {
+    return Blend.get(f, old)
+}
+
+priv fn bc_code_key_for(code: str) -> Option<[u8; 4]> {
+    let len = code.len()
+    if len == 0u64 || len > 4u64 {
+        return .None
+    }
+    let key: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let ki = 0u64
+    while ki < len {
+        key[ki] = code.byte(ki)
+        ki += 1u64
+    }
+    .Some(key)
+}
+
+priv fn bc_code_eq_key(a: [u8; 4], key: [u8; 4]) -> bool {
+    a[0] == key[0] && a[1] == key[1] && a[2] == key[2] && a[3] == key[3]
+}
+
+pub fn Blend.id_olds(f: Blend, code: str) -> Vec<u64> {
+    return ba_blend.Blend.id_olds(f.raw, code)
+}
+
+pub fn Blend.ids(f: Blend, code: str) -> Vec<Value> from { f } {
+    let out = Vec.new<Value>()
+    let raws = ba_blend.Blend.ids(f.raw, code)
+    for rv in move raws {
+        out.push(Value {
+            raw: rv,
+            file: f,
+            old: rv.old,
+            start: rv.start,
+            offset: rv.offset,
+            data: rv.data,
+            ty: rv.ty,
+            count: rv.count,
+            pointer: rv.pointer,
+        })
+    }
+    return out
+}
+
+pub fn Blend.blocks_of_code(f: Blend, code: str) -> Vec<Value> from { f } {
+    let out = Vec.new<Value>()
+    let .Some(key) = bc_code_key_for(code) else {
+        return out
+    }
+    let blocks = Blend.raw_blocks_vec(f)
+    let bi = 0u64
+    while bi < blocks.len() {
+        if bc_code_eq_key(blocks[bi].code, key) {
+            if Value.from_raw(f, blocks[bi], 0u64) is .Some(v) {
+                out.push(v)
+            }
+        }
+        bi += 1u64
+    }
+    return out
+}
+
+pub fn Blend.by_code(f: Blend, code: str) -> Vec<Value> from { f } {
+    return Blend.blocks_of_code(f, code)
+}
+
+pub fn Blend.blocks_of_type(f: Blend, ty: str) -> Vec<Value> from { f } {
+    let out = Vec.new<Value>()
+    let blocks = Blend.raw_blocks_vec(f)
+    let bi = 0u64
+    while bi < blocks.len() {
+        if blocks[bi].sdna != 0u64 {
+            if f.raw.dna.structure(blocks[bi].sdna) is .Some(st) {
+                if st.name == ty {
+                    if Value.from_raw(f, blocks[bi], 0u64) is .Some(v) {
+                        out.push(v)
+                    }
+                }
+            }
+        }
+        bi += 1u64
+    }
+    return out
+}
+
+pub fn Blend.by_type(f: Blend, ty: str) -> Vec<Value> from { f } {
+    return Blend.blocks_of_type(f, ty)
+}
+
+priv fn bc_value_has_name(v: Value, name: str) -> bool {
+    if v.id_name() == name {
+        return true
+    }
+    if v.string("name") == name {
+        return true
+    }
+    false
+}
+
+pub fn Blend.find(f: Blend, ty: str, name: str) -> Option<Value> from { f } {
+    let tlen = ty.len()
+    if tlen > 0u64 && tlen <= 4u64 {
+        let vals = Blend.blocks_of_code(f, ty)
+        let i = 0u64
+        while i < vals.len() {
+            if bc_value_has_name(vals[i], name) {
+                return .Some(vals[i])
+            }
+            i += 1u64
+        }
+    }
+    let typed = Blend.blocks_of_type(f, ty)
+    let j = 0u64
+    while j < typed.len() {
+        if bc_value_has_name(typed[j], name) {
+            return .Some(typed[j])
+        }
+        j += 1u64
+    }
+    .None
+}
+
+pub fn Blend.objects(f: Blend) -> Vec<Value> from { f } {
+    return Blend.ids(f, "OB")
+}
+
+pub fn Blend.scenes(f: Blend) -> Vec<Value> from { f } {
+    return Blend.ids(f, "SC")
+}
+
+pub fn Blend.endian(f: Blend) -> Endian {
+    return endian_from_blend(f.raw.header.endian)
+}
+
+pub fn Blend.version(f: Blend) -> u16 {
+    return f.raw.header.version
+}
+
+pub fn Blend.pointer_size(f: Blend) -> u64 {
+    return f.raw.header.pointer_size
+}
+
+pub fn Blend.array(f: Blend, old: u64) -> Vec<Value> from { f } {
+    let out = Vec.new<Value>()
+    let raws = ba_blend.Blend.array(f.raw, old)
+    for rv in move raws {
+        out.push(Value {
+            raw: rv,
+            file: f,
+            old: rv.old,
+            start: rv.start,
+            offset: rv.offset,
+            data: rv.data,
+            ty: rv.ty,
+            count: rv.count,
+            pointer: rv.pointer,
+        })
+    }
+    return out
+}
+
+pub fn Blend.serialized_len(f: Blend) -> u64 {
+    return ba_blend.Blend.serialized_len(f.raw)
+}
+
+pub fn BlendOwned.blocks(b: BlendOwned) -> Vec<Block> {
+    return BlendOwned.blocks_vec(b)
+}
+
+pub fn BlendOwned.blocks_vec(b: BlendOwned) -> Vec<Block> {
+    let out = Vec.with_capacity<Block>(b.raw.layout.blocks.len())
+    for blk in b.raw.layout.blocks {
+        out.push(block_from_blend(blk))
+    }
+    return out
+}
+
+pub fn BlendOwned.endian(b: BlendOwned) -> Endian {
+    return endian_from_blend(b.raw.header.endian)
+}
+
+pub fn BlendOwned.version(b: BlendOwned) -> u16 {
+    return b.raw.header.version
+}
+
+pub fn BlendOwned.pointer_size(b: BlendOwned) -> u64 {
+    return b.raw.header.pointer_size
+}
+
+pub fn Blend.source_id(f: Blend) -> u64 {
+    f.source_id
+}
+
+pub fn Blend.with_source_id(f: Blend, id: u64) -> Blend {
+    return Blend { raw: f.raw, source_id: id }
+}
+
+pub fn Value.source_id(v: Value) -> u64 {
+    return v.file.source_id
+}
+
+pub fn BlendOwned.clone_distinct(b: BlendOwned) -> BlendOwned {
+    return BlendOwned {
+        raw: b.raw.clone(),
+        source_id: std.sync.next_unique_id(),
+    }
+}

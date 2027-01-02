@@ -1,0 +1,1427 @@
+namespace ufbx_write
+
+// Property values, FBX property type table, schema/default/template property sets,
+// Properties70 merge/filter/flag rules, and Properties70 FbxNode emission matching
+// crates/ufbx-write/vendor/ufbx_write.c.
+
+pub const PR_FLAG_ANIMATABLE: u32 = 0x1u32
+pub const PR_FLAG_ANIMATED: u32 = 0x2u32
+pub const PR_FLAG_USER_DEFINED: u32 = 0x4u32
+pub const PR_FLAG_HIDDEN: u32 = 0x8u32
+pub const PR_FLAG_LOCK_X: u32 = 0x10u32
+pub const PR_FLAG_LOCK_Y: u32 = 0x20u32
+pub const PR_FLAG_LOCK_Z: u32 = 0x40u32
+pub const PR_FLAG_MUTE_X: u32 = 0x100u32
+pub const PR_FLAG_MUTE_Y: u32 = 0x200u32
+pub const PR_FLAG_MUTE_Z: u32 = 0x400u32
+priv const PR_FORCE_EMIT: u32 = 0x8000_0000u32
+
+@derive(Eq, Show)
+pub enum PropVal {
+    Bool(bool)
+    Int(i32)
+    Int64(i64)
+    Real(f64)
+    Vec2(Vec2)
+    Vec3(Vec3)
+    Vec4(Vec4)
+    Str(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PropAddStatus {
+    Ok
+    Conflict
+    ConvertFailed
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PropDataType {
+    None
+    Bool
+    Int32
+    Int64
+    Real
+    Vec2
+    Vec3
+    Vec4
+    Str
+    Id
+    RealString
+    Blob
+    UserInt
+    UserReal
+    UserEnum
+}
+
+@derive(Eq, Show)
+pub struct PropEntry {
+    pub name: str
+    pub type_name: str
+    pub subtype: str
+    pub flags: u32
+    pub value: PropVal
+    pub prop_type: PropType
+    pub is_user: bool
+    pub animatable: bool
+}
+
+pub struct PropList {
+    pub entries: Vec<PropEntry> = []
+}
+
+pub fn PropList.new() -> PropList {
+    PropList { entries: [] }
+}
+
+pub fn PropList.find(list: PropList, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    let n = list.entries.len()
+    while i < n {
+        if list.entries[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn PropList.get(list: PropList, name: str) -> Option<PropEntry> {
+    match list.find(name) {
+        .Some(i) => .Some(list.entries[i].clone()),
+        .None => .None,
+    }
+}
+
+priv fn pr_v3(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+priv fn pr_make(
+    name: str,
+    type_name: str,
+    subtype: str,
+    prop_type: PropType,
+    flags: u32,
+    value: PropVal,
+) -> PropEntry {
+    PropEntry {
+        name: name.clone(),
+        type_name: type_name.clone(),
+        subtype: subtype.clone(),
+        flags: flags,
+        value: value.clone(),
+        prop_type: prop_type,
+        is_user: (flags & PR_FLAG_USER_DEFINED) != 0u32,
+        animatable: (flags & PR_FLAG_ANIMATABLE) != 0u32,
+    }
+}
+
+priv fn pr_bool(name: str, v: bool, flags: u32) -> PropEntry {
+    pr_make(name, "bool", "", .Bool, flags, PropVal.Bool(v))
+}
+
+priv fn pr_enum(name: str, v: i32, flags: u32) -> PropEntry {
+    pr_make(name, "enum", "", .Enum, flags, PropVal.Int(v))
+}
+
+priv fn pr_int(name: str, v: i32, flags: u32) -> PropEntry {
+    pr_make(name, "int", "Integer", .Int, flags, PropVal.Int(v))
+}
+
+priv fn pr_time(name: str, v: i64, flags: u32) -> PropEntry {
+    pr_make(name, "KTime", "Time", .Time, flags, PropVal.Int64(v))
+}
+
+priv fn pr_ulonglong(name: str, v: i64, flags: u32) -> PropEntry {
+    pr_make(name, "ULongLong", "", .ULongLong, flags, PropVal.Int64(v))
+}
+
+priv fn pr_double(name: str, v: f64, flags: u32) -> PropEntry {
+    pr_make(name, "double", "Number", .Double, flags, PropVal.Real(v))
+}
+
+priv fn pr_number(name: str, v: f64, flags: u32) -> PropEntry {
+    pr_make(name, "Number", "", .Number, flags, PropVal.Real(v))
+}
+
+priv fn pr_float(name: str, v: f64, flags: u32) -> PropEntry {
+    pr_make(name, "Float", "", .Float, flags, PropVal.Real(v))
+}
+
+priv fn pr_vec2(name: str, v: Vec2, flags: u32) -> PropEntry {
+    pr_make(name, "Vector2D", "Vector2", .Vector2D, flags, PropVal.Vec2(v))
+}
+
+priv fn pr_vector(name: str, v: Vec3, flags: u32) -> PropEntry {
+    pr_make(name, "Vector", "", .Vector, flags, PropVal.Vec3(v))
+}
+
+priv fn pr_vector3d(name: str, v: Vec3, flags: u32) -> PropEntry {
+    pr_make(name, "Vector3D", "Vector", .Vector3D, flags, PropVal.Vec3(v))
+}
+
+priv fn pr_named_vec3(
+    name: str,
+    type_name: str,
+    subtype: str,
+    prop_type: PropType,
+    v: Vec3,
+    flags: u32,
+) -> PropEntry {
+    pr_make(name, type_name, subtype, prop_type, flags, PropVal.Vec3(v))
+}
+
+priv fn pr_color(name: str, v: Vec3, flags: u32) -> PropEntry {
+    pr_make(name, "Color", "", .Color, flags, PropVal.Vec3(v))
+}
+
+priv fn pr_color_rgb(name: str, v: Vec3, flags: u32) -> PropEntry {
+    pr_make(name, "ColorRGB", "Color", .ColorRgb, flags, PropVal.Vec3(v))
+}
+
+priv fn pr_string(name: str, v: str, flags: u32) -> PropEntry {
+    pr_make(name, "KString", "", .String, flags, PropVal.Str(v.clone()))
+}
+
+priv fn pr_url(name: str, v: str, flags: u32) -> PropEntry {
+    pr_make(name, "KString", "Url", .Url, flags, PropVal.Str(v.clone()))
+}
+
+priv fn pr_xrefurl(name: str, v: str, flags: u32) -> PropEntry {
+    pr_make(name, "KString", "XRefUrl", .XRefUrl, flags, PropVal.Str(v.clone()))
+}
+
+priv fn pr_datetime(name: str, v: str, flags: u32) -> PropEntry {
+    pr_make(name, "DateTime", "", .String, flags, PropVal.Str(v.clone()))
+}
+
+priv fn pr_visibility(name: str, v: f64, flags: u32) -> PropEntry {
+    pr_make(name, "Visibility", "", .Double, flags, PropVal.Real(v))
+}
+
+priv fn pr_visibility_inheritance(name: str, v: bool, flags: u32) -> PropEntry {
+    pr_make(name, "Visibility Inheritance", "", .Bool, flags, PropVal.Bool(v))
+}
+
+priv fn pr_object(name: str) -> PropEntry {
+    pr_make(name, "object", "", .None, 0u32, PropVal.Bool(false))
+}
+
+priv fn pr_compound(name: str) -> PropEntry {
+    pr_make(name, "Compound", "", .Compound, 0u32, PropVal.Bool(false))
+}
+
+pub fn prop_type_desc(kind: PropType) -> (str, str) {
+    match kind {
+        .None => ("", "")
+        .Compound => ("Compound", "")
+        .Bool => ("bool", "")
+        .Enum => ("enum", "")
+        .Int => ("int", "Integer")
+        .Time => ("KTime", "Time")
+        .UByte => ("UByte", "")
+        .ULongLong => ("ULongLong", "")
+        .Float => ("Float", "")
+        .Double => ("double", "Number")
+        .Number => ("Number", "")
+        .Vector2D => ("Vector2D", "Vector2")
+        .Vector => ("Vector", "")
+        .Vector3D => ("Vector3D", "Vector")
+        .Color => ("Color", "")
+        .ColorRgb => ("ColorRGB", "Color")
+        .ColorRgba => ("ColorAndAlpha", "")
+        .String => ("KString", "")
+        .Url => ("KString", "Url")
+        .XRefUrl => ("KString", "XRefUrl")
+    }
+}
+
+pub fn prop_entry_data_type(entry: PropEntry) -> PropDataType {
+    if entry.prop_type == .Compound {
+        return .None
+    }
+    if entry.prop_type == .None {
+        if entry.type_name == "object" {
+            return .Id
+        }
+        return .None
+    }
+    match entry.prop_type {
+        .Bool => .Bool
+        .Enum => .Int32
+        .Int => .Int32
+        .Time => .Int64
+        .UByte => .Int64
+        .ULongLong => .Int64
+        .Float => .Real
+        .Double => .Real
+        .Number => .Real
+        .Vector2D => .Vec2
+        .Vector => .Vec3
+        .Vector3D => .Vec3
+        .Color => .Vec3
+        .ColorRgb => .Vec3
+        .ColorRgba => .Vec4
+        .String => .Str
+        .Url => .Str
+        .XRefUrl => .Str
+        .None => .None
+        .Compound => .None
+    }
+}
+
+priv fn pr_cast_value(src: PropVal, dtype: PropDataType) -> Option<PropVal> {
+    match dtype {
+        .Bool => {
+            match src {
+                .Bool(v) => .Some(PropVal.Bool(v))
+                .Int(v) => .Some(PropVal.Bool(v != 0i32))
+                .Int64(v) => .Some(PropVal.Bool(v != 0i64))
+                _ => .None
+            }
+        }
+        .Int32 => {
+            match src {
+                .Bool(v) => .Some(PropVal.Int(if v { 1i32 } else { 0i32 }))
+                .Int(v) => .Some(PropVal.Int(v))
+                .Int64(v) => .Some(PropVal.Int(v.to_i32()))
+                _ => .None
+            }
+        }
+        .Int64 => {
+            match src {
+                .Bool(v) => .Some(PropVal.Int64(if v { 1i64 } else { 0i64 }))
+                .Int(v) => .Some(PropVal.Int64(v.to_i64()))
+                .Int64(v) => .Some(PropVal.Int64(v))
+                _ => .None
+            }
+        }
+        .Real => {
+            match src {
+                .Real(v) => .Some(PropVal.Real(v))
+                _ => .None
+            }
+        }
+        .Vec2 => {
+            match src {
+                .Vec2(v) => .Some(PropVal.Vec2(v))
+                _ => .None
+            }
+        }
+        .Vec3 => {
+            match src {
+                .Vec3(v) => .Some(PropVal.Vec3(v))
+                _ => .None
+            }
+        }
+        .Vec4 => {
+            match src {
+                .Vec4(v) => .Some(PropVal.Vec4(v))
+                _ => .None
+            }
+        }
+        .Str => {
+            match src {
+                .Str(v) => .Some(PropVal.Str(v.clone()))
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn pr_set_value(mut list: PropList, name: str, src: PropVal) -> bool {
+    match list.find(name) {
+        .Some(i) => {
+            let dtype = prop_entry_data_type(list.entries[i].clone())
+            match pr_cast_value(src, dtype) {
+                .Some(v) => {
+                    list.entries[i].value = v
+                    true
+                }
+                .None => false
+            }
+        }
+        .None => false
+    }
+}
+
+pub fn PropList.set_bool(mut list: PropList, name: str, value: bool) -> bool {
+    pr_set_value(mut list, name, PropVal.Bool(value))
+}
+
+pub fn PropList.set_int(mut list: PropList, name: str, value: i32) -> bool {
+    pr_set_value(mut list, name, PropVal.Int(value))
+}
+
+pub fn PropList.set_int64(mut list: PropList, name: str, value: i64) -> bool {
+    pr_set_value(mut list, name, PropVal.Int64(value))
+}
+
+pub fn PropList.set_real(mut list: PropList, name: str, value: f64) -> bool {
+    pr_set_value(mut list, name, PropVal.Real(value))
+}
+
+pub fn PropList.set_vec2(mut list: PropList, name: str, value: Vec2) -> bool {
+    pr_set_value(mut list, name, PropVal.Vec2(value))
+}
+
+pub fn PropList.set_vec3(mut list: PropList, name: str, value: Vec3) -> bool {
+    pr_set_value(mut list, name, PropVal.Vec3(value))
+}
+
+pub fn PropList.set_vec4(mut list: PropList, name: str, value: Vec4) -> bool {
+    pr_set_value(mut list, name, PropVal.Vec4(value))
+}
+
+pub fn PropList.set_string(mut list: PropList, name: str, value: str) -> bool {
+    pr_set_value(mut list, name, PropVal.Str(value.clone()))
+}
+
+pub fn prop_type_data_type(kind: PropType) -> PropDataType {
+    pr_kind_data_type(kind)
+}
+
+priv fn pr_kind_data_type(kind: PropType) -> PropDataType {
+    match kind {
+        .Bool => .Bool
+        .Enum => .Int32
+        .Int => .Int32
+        .Time => .Int64
+        .UByte => .Int64
+        .ULongLong => .Int64
+        .Float => .Real
+        .Double => .Real
+        .Number => .Real
+        .Vector2D => .Vec2
+        .Vector => .Vec3
+        .Vector3D => .Vec3
+        .Color => .Vec3
+        .ColorRgb => .Vec3
+        .ColorRgba => .Vec4
+        .String => .Str
+        .Url => .Str
+        .XRefUrl => .Str
+        .None => .None
+        .Compound => .None
+    }
+}
+
+priv fn pr_default_val(dtype: PropDataType) -> PropVal {
+    match dtype {
+        .Bool => PropVal.Bool(false)
+        .Int32 => PropVal.Int(0i32)
+        .Int64 => PropVal.Int64(0i64)
+        .Real => PropVal.Real(0.0f64)
+        .Vec2 => PropVal.Vec2(Vec2.new(0.0, 0.0))
+        .Vec3 => PropVal.Vec3(Vec3.new(0.0, 0.0, 0.0))
+        .Vec4 => PropVal.Vec4(Vec4.new(0.0, 0.0, 0.0, 0.0))
+        .Str => PropVal.Str("")
+        .Id => PropVal.Int64(0i64)
+        .RealString => PropVal.Str("")
+        .Blob => PropVal.Str("")
+        .UserInt => PropVal.Int(0i32)
+        .UserReal => PropVal.Real(0.0f64)
+        .UserEnum => PropVal.Int(0i32)
+        .None => PropVal.Bool(false)
+    }
+}
+
+priv fn pr_add_value(mut list: PropList, name: str, kind: PropType, src: PropVal) -> PropAddStatus {
+    let dtype = pr_kind_data_type(kind)
+    match list.find(name) {
+        .Some(i) => {
+            let existing = prop_entry_data_type(list.entries[i].clone())
+            if existing != dtype {
+                return .Conflict
+            }
+            match pr_cast_value(src, existing) {
+                .Some(v) => {
+                    list.entries[i].value = v
+                    .Ok
+                }
+                .None => .ConvertFailed,
+            }
+        }
+        .None => {
+            let desc = prop_type_desc(kind)
+            match pr_cast_value(src, dtype) {
+                .Some(v) => {
+                    list.entries.push(pr_make(name, desc.0, desc.1, kind, 0u32, v))
+                    .Ok
+                }
+                .None => {
+                    let fallback = pr_default_val(dtype)
+                    list.entries.push(pr_make(name, desc.0, desc.1, kind, 0u32, fallback))
+                    .ConvertFailed
+                }
+            }
+        }
+    }
+}
+
+pub fn PropList.add_bool(mut list: PropList, name: str, kind: PropType, value: bool) -> PropAddStatus {
+    pr_add_value(mut list, name, kind, PropVal.Bool(value))
+}
+
+pub fn PropList.add_int(mut list: PropList, name: str, kind: PropType, value: i32) -> PropAddStatus {
+    pr_add_value(mut list, name, kind, PropVal.Int(value))
+}
+
+pub fn PropList.add_int64(mut list: PropList, name: str, kind: PropType, value: i64) -> PropAddStatus {
+    pr_add_value(mut list, name, kind, PropVal.Int64(value))
+}
+
+pub fn PropList.add_real(mut list: PropList, name: str, kind: PropType, value: f64) -> PropAddStatus {
+    pr_add_value(mut list, name, kind, PropVal.Real(value))
+}
+
+pub fn PropList.add_vec2(mut list: PropList, name: str, kind: PropType, value: Vec2) -> PropAddStatus {
+    pr_add_value(mut list, name, kind, PropVal.Vec2(value))
+}
+
+pub fn PropList.add_vec3(mut list: PropList, name: str, kind: PropType, value: Vec3) -> PropAddStatus {
+    pr_add_value(mut list, name, kind, PropVal.Vec3(value))
+}
+
+pub fn PropList.add_vec4(mut list: PropList, name: str, kind: PropType, value: Vec4) -> PropAddStatus {
+    pr_add_value(mut list, name, kind, PropVal.Vec4(value))
+}
+
+pub fn PropList.add_string(mut list: PropList, name: str, kind: PropType, value: str) -> PropAddStatus {
+    pr_add_value(mut list, name, kind, PropVal.Str(value.clone()))
+}
+
+pub fn prop_props_add_curve_prop(mut props: PropList, name: str, value: f64) {
+    match props.find(name) {
+        .Some(i) => {
+            props.entries[i].value = PropVal.Real(value)
+        }
+        .None => {
+            props.entries.push(pr_number(name, value, PR_FLAG_ANIMATABLE))
+        }
+    }
+}
+
+priv fn pr_f64_eq(a: f64, b: f64) -> bool {
+    std.f64.to_bits(a) == std.f64.to_bits(b)
+}
+
+priv fn pr_vec3_eq(a: Vec3, b: Vec3) -> bool {
+    pr_f64_eq(a.x, b.x) && pr_f64_eq(a.y, b.y) && pr_f64_eq(a.z, b.z)
+}
+
+priv fn pr_vec4_eq(a: Vec4, b: Vec4) -> bool {
+    pr_f64_eq(a.x, b.x) && pr_f64_eq(a.y, b.y) && pr_f64_eq(a.z, b.z) && pr_f64_eq(a.w, b.w)
+}
+
+priv fn pr_val_eq(a: PropVal, b: PropVal) -> bool {
+    match a {
+        .Bool(av) => {
+            match b {
+                .Bool(bv) => av == bv
+                _ => false
+            }
+        }
+        .Int(av) => {
+            match b {
+                .Int(bv) => av == bv
+                _ => false
+            }
+        }
+        .Int64(av) => {
+            match b {
+                .Int64(bv) => av == bv
+                _ => false
+            }
+        }
+        .Real(av) => {
+            match b {
+                .Real(bv) => pr_f64_eq(av, bv)
+                _ => false
+            }
+        }
+        .Vec2(av) => {
+            match b {
+                .Vec2(bv) => pr_f64_eq(av.x, bv.x) && pr_f64_eq(av.y, bv.y)
+                _ => false
+            }
+        }
+        .Vec3(av) => {
+            match b {
+                .Vec3(bv) => pr_vec3_eq(av, bv)
+                _ => false
+            }
+        }
+        .Vec4(av) => {
+            match b {
+                .Vec4(bv) => pr_vec4_eq(av, bv)
+                _ => false
+            }
+        }
+        .Str(av) => {
+            match b {
+                .Str(bv) => av == bv
+                _ => false
+            }
+        }
+    }
+}
+
+pub fn prop_entries_equal(a: PropEntry, b: PropEntry) -> bool {
+    if a.prop_type != b.prop_type {
+        return false
+    }
+    if a.type_name != b.type_name || a.subtype != b.subtype {
+        return false
+    }
+    if a.flags != b.flags {
+        return false
+    }
+    let dt = prop_entry_data_type(a)
+    if dt == .None || dt == .Id {
+        return true
+    }
+    pr_val_eq(a.value, b.value)
+}
+
+priv fn pr_find_template(template_props: Vec<PropEntry>, name: str) -> Option<PropEntry> {
+    let i: u64 = 0u64
+    let n = template_props.len()
+    while i < n {
+        if template_props[i].name == name {
+            return .Some(template_props[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pr_is_animated(animated: Vec<str>, name: str) -> bool {
+    let i: u64 = 0u64
+    let n = animated.len()
+    while i < n {
+        if animated[i] == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn prop_props_merge(
+    props: PropList,
+    template_props: Vec<PropEntry>,
+    animated: Vec<str>,
+) -> Vec<PropEntry> {
+    let out = Vec.with_capacity<PropEntry>(props.entries.len())
+    let i: u64 = 0u64
+    let n = props.entries.len()
+    while i < n {
+        let cur = props.entries[i].clone()
+        let is_anim = pr_is_animated(animated, cur.name)
+        let include = true
+        match pr_find_template(template_props, cur.name) {
+            .Some(tmpl) => {
+                let cur_for_cmp = cur.clone()
+                if is_anim {
+                    cur_for_cmp.flags = cur_for_cmp.flags | PR_FLAG_ANIMATED
+                }
+                if prop_entries_equal(cur_for_cmp, tmpl) {
+                    include = false
+                }
+            }
+            .None => {}
+        }
+        if include {
+            let entry = cur.clone()
+            if is_anim {
+                entry.flags = entry.flags | PR_FLAG_ANIMATED
+            }
+            entry.is_user = (entry.flags & PR_FLAG_USER_DEFINED) != 0u32
+            entry.animatable = (entry.flags & PR_FLAG_ANIMATABLE) != 0u32
+            out.push(entry)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn pr_flags_string(flags: u32) -> str {
+    let s: str = ""
+    if (flags & (PR_FLAG_ANIMATABLE | PR_FLAG_ANIMATED)) != 0u32 {
+        s.push("A")
+    }
+    if (flags & PR_FLAG_ANIMATED) != 0u32 {
+        s.push("+")
+    }
+    if (flags & PR_FLAG_USER_DEFINED) != 0u32 {
+        s.push("U")
+    }
+    if (flags & PR_FLAG_HIDDEN) != 0u32 {
+        s.push("H")
+    }
+    if (flags & (PR_FLAG_MUTE_X | PR_FLAG_MUTE_Y | PR_FLAG_MUTE_Z)) != 0u32 {
+        let digit = (flags >> 8u32) & 7u32
+        s.push("M")
+        s.push("${digit}")
+    }
+    if (flags & (PR_FLAG_LOCK_X | PR_FLAG_LOCK_Y | PR_FLAG_LOCK_Z)) != 0u32 {
+        let digit = (flags >> 4u32) & 7u32
+        s.push("L")
+        s.push("${digit}")
+    }
+    s
+}
+
+priv fn pr_emit_p(mut node: FbxNode, entry: PropEntry) {
+    let p = FbxNode.new("P")
+    p.p_str(entry.name)
+    p.p_str(entry.type_name)
+    p.p_str(entry.subtype)
+    p.p_str(pr_flags_string(entry.flags))
+    if entry.prop_type != .None && entry.prop_type != .Compound {
+        match entry.value {
+            .Bool(v) => p.p_i32(if v { 1i32 } else { 0i32 })
+            .Int(v) => p.p_i32(v)
+            .Int64(v) => p.p_i64(v)
+            .Real(v) => p.p_f64(v)
+            .Vec2(v) => {
+                p.p_f64(v.x)
+                p.p_f64(v.y)
+            }
+            .Vec3(v) => {
+                p.p_f64(v.x)
+                p.p_f64(v.y)
+                p.p_f64(v.z)
+            }
+            .Vec4(v) => {
+                p.p_f64(v.x)
+                p.p_f64(v.y)
+                p.p_f64(v.z)
+                p.p_f64(v.w)
+            }
+            .Str(v) => p.p_str(v)
+        }
+    }
+    node.push_child(move p)
+}
+
+pub fn prop_props_set_force(mut list: PropList, name: str, force: bool) {
+    match list.find(name) {
+        .Some(i) => {
+            let flags = list.entries[i].flags
+            if force {
+                list.entries[i].flags = flags | PR_FORCE_EMIT
+            } else if (flags & PR_FORCE_EMIT) != 0u32 {
+                list.entries[i].flags = flags ^ PR_FORCE_EMIT
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn prop_props70_from_entries(entries: Vec<PropEntry>, animated: Vec<str>) -> Option<FbxNode> {
+    if entries.len() == 0u64 {
+        return .None
+    }
+    let parent = FbxNode.new("Properties70")
+    let i: u64 = 0u64
+    let n = entries.len()
+    while i < n {
+        let entry = entries[i].clone()
+        if pr_is_animated(animated, entry.name) {
+            entry.flags = entry.flags | PR_FLAG_ANIMATED
+        }
+        pr_emit_p(mut parent, entry)
+        i += 1u64
+    }
+    .Some(parent)
+}
+
+pub fn prop_props70_node(
+    props: PropList,
+    template_props: Vec<PropEntry>,
+    animated: Vec<str>,
+) -> Option<FbxNode> {
+    let merged = prop_props_merge(props, template_props, animated)
+    prop_props70_from_entries(merged, animated)
+}
+
+pub fn prop_template_node(template_name: str, template_props: Vec<PropEntry>) -> FbxNode {
+    let node = FbxNode.new("PropertyTemplate")
+    node.p_str(template_name)
+    if prop_props70_from_entries(template_props, []) is .Some(p70) {
+        node.push_child(move p70)
+    }
+    node
+}
+
+priv fn pr_zero3() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+priv fn pr_one3() -> Vec3 {
+    Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+priv fn pr_schema_node() -> Vec<PropEntry> {
+    let a = PR_FLAG_ANIMATABLE
+    let v = Vec.with_capacity<PropEntry>(71u64)
+    v.push(pr_enum("QuaternionInterpolate", 0i32, 0u32))
+    v.push(pr_vector3d("RotationOffset", pr_zero3(), 0u32))
+    v.push(pr_vector3d("RotationPivot", pr_zero3(), 0u32))
+    v.push(pr_vector3d("ScalingOffset", pr_zero3(), 0u32))
+    v.push(pr_vector3d("ScalingPivot", pr_zero3(), 0u32))
+    v.push(pr_bool("TranslationActive", false, 0u32))
+    v.push(pr_vector3d("TranslationMin", pr_zero3(), 0u32))
+    v.push(pr_vector3d("TranslationMax", pr_zero3(), 0u32))
+    v.push(pr_bool("TranslationMinX", false, 0u32))
+    v.push(pr_bool("TranslationMinY", false, 0u32))
+    v.push(pr_bool("TranslationMinZ", false, 0u32))
+    v.push(pr_bool("TranslationMaxX", false, 0u32))
+    v.push(pr_bool("TranslationMaxY", false, 0u32))
+    v.push(pr_bool("TranslationMaxZ", false, 0u32))
+    v.push(pr_enum("RotationOrder", 0i32, 0u32))
+    v.push(pr_bool("RotationSpaceForLimitOnly", false, 0u32))
+    v.push(pr_double("RotationStiffnessX", 0.0, 0u32))
+    v.push(pr_double("RotationStiffnessY", 0.0, 0u32))
+    v.push(pr_double("RotationStiffnessZ", 0.0, 0u32))
+    v.push(pr_double("AxisLen", 10.0, 0u32))
+    v.push(pr_vector3d("PreRotation", pr_zero3(), 0u32))
+    v.push(pr_vector3d("PostRotation", pr_zero3(), 0u32))
+    v.push(pr_bool("RotationActive", false, 0u32))
+    v.push(pr_vector3d("RotationMin", pr_zero3(), 0u32))
+    v.push(pr_vector3d("RotationMax", pr_zero3(), 0u32))
+    v.push(pr_bool("RotationMinX", false, 0u32))
+    v.push(pr_bool("RotationMinY", false, 0u32))
+    v.push(pr_bool("RotationMinZ", false, 0u32))
+    v.push(pr_bool("RotationMaxX", false, 0u32))
+    v.push(pr_bool("RotationMaxY", false, 0u32))
+    v.push(pr_bool("RotationMaxZ", false, 0u32))
+    v.push(pr_enum("InheritType", 0i32, 0u32))
+    v.push(pr_bool("ScalingActive", false, 0u32))
+    v.push(pr_vector3d("ScalingMin", pr_zero3(), 0u32))
+    v.push(pr_vector3d("ScalingMax", pr_one3(), 0u32))
+    v.push(pr_bool("ScalingMinX", false, 0u32))
+    v.push(pr_bool("ScalingMinY", false, 0u32))
+    v.push(pr_bool("ScalingMinZ", false, 0u32))
+    v.push(pr_bool("ScalingMaxX", false, 0u32))
+    v.push(pr_bool("ScalingMaxY", false, 0u32))
+    v.push(pr_bool("ScalingMaxZ", false, 0u32))
+    v.push(pr_vector3d("GeometricTranslation", pr_zero3(), 0u32))
+    v.push(pr_vector3d("GeometricRotation", pr_zero3(), 0u32))
+    v.push(pr_vector3d("GeometricScaling", pr_one3(), 0u32))
+    v.push(pr_double("MinDampRangeX", 0.0, 0u32))
+    v.push(pr_double("MinDampRangeY", 0.0, 0u32))
+    v.push(pr_double("MinDampRangeZ", 0.0, 0u32))
+    v.push(pr_double("MaxDampRangeX", 0.0, 0u32))
+    v.push(pr_double("MaxDampRangeY", 0.0, 0u32))
+    v.push(pr_double("MaxDampRangeZ", 0.0, 0u32))
+    v.push(pr_double("MinDampStrengthX", 0.0, 0u32))
+    v.push(pr_double("MinDampStrengthY", 0.0, 0u32))
+    v.push(pr_double("MinDampStrengthZ", 0.0, 0u32))
+    v.push(pr_double("MaxDampStrengthX", 0.0, 0u32))
+    v.push(pr_double("MaxDampStrengthY", 0.0, 0u32))
+    v.push(pr_double("MaxDampStrengthZ", 0.0, 0u32))
+    v.push(pr_double("PreferedAngleX", 0.0, 0u32))
+    v.push(pr_double("PreferedAngleY", 0.0, 0u32))
+    v.push(pr_double("PreferedAngleZ", 0.0, 0u32))
+    v.push(pr_object("LookAtProperty"))
+    v.push(pr_object("UpVectorProperty"))
+    v.push(pr_bool("Show", true, 0u32))
+    v.push(pr_bool("NegativePercentShapeSupport", true, 0u32))
+    v.push(pr_int("DefaultAttributeIndex", -1i32, 0u32))
+    v.push(pr_bool("Freeze", false, 0u32))
+    v.push(pr_bool("LODBox", false, 0u32))
+    v.push(pr_named_vec3("Lcl Translation", "Lcl Translation", "", .Vector3D, pr_zero3(), a))
+    v.push(pr_named_vec3("Lcl Rotation", "Lcl Rotation", "", .Vector3D, pr_zero3(), a))
+    v.push(pr_named_vec3("Lcl Scaling", "Lcl Scaling", "", .Vector3D, pr_one3(), a))
+    v.push(pr_visibility("Visibility", 1.0, a))
+    v.push(pr_visibility_inheritance("Visibility Inheritance", true, 0u32))
+    v
+}
+
+priv fn pr_schema_mesh() -> Vec<PropEntry> {
+    let v = Vec.with_capacity<PropEntry>(6u64)
+    v.push(pr_color_rgb("Color", pr_v3(0.8, 0.8, 0.8), 0u32))
+    v.push(pr_vector3d("BBoxMin", pr_zero3(), 0u32))
+    v.push(pr_vector3d("BBoxMax", pr_zero3(), 0u32))
+    v.push(pr_bool("Primary Visibility", true, 0u32))
+    v.push(pr_bool("Casts Shadows", true, 0u32))
+    v.push(pr_bool("Receive Shadows", true, 0u32))
+    v
+}
+
+priv fn pr_schema_light() -> Vec<PropEntry> {
+    let a = PR_FLAG_ANIMATABLE
+    let v = Vec.with_capacity<PropEntry>(28u64)
+    v.push(pr_color("Color", pr_one3(), a))
+    v.push(pr_enum("LightType", 0i32, 0u32))
+    v.push(pr_bool("CastLightOnObject", true, 0u32))
+    v.push(pr_bool("DrawVolumetricLight", true, 0u32))
+    v.push(pr_bool("DrawGroundProjection", true, 0u32))
+    v.push(pr_bool("DrawFrontFacingVolumetricLight", false, 0u32))
+    v.push(pr_number("Intensity", 100.0, a))
+    v.push(pr_number("InnerAngle", 0.0, a))
+    v.push(pr_number("OuterAngle", 45.0, a))
+    v.push(pr_number("Fog", 50.0, a))
+    v.push(pr_enum("DecayType", 0i32, 0u32))
+    v.push(pr_number("DecayStart", 0.0, a))
+    v.push(pr_string("FileName", "", 0u32))
+    v.push(pr_bool("EnableNearAttenuation", false, 0u32))
+    v.push(pr_number("NearAttenuationStart", 0.0, a))
+    v.push(pr_number("NearAttenuationEnd", 0.0, a))
+    v.push(pr_bool("EnableFarAttenuation", false, 0u32))
+    v.push(pr_number("FarAttenuationStart", 0.0, a))
+    v.push(pr_number("FarAttenuationEnd", 0.0, a))
+    v.push(pr_bool("CastShadows", true, 0u32))
+    v.push(pr_color("ShadowColor", pr_zero3(), a))
+    v.push(pr_enum("AreaLightShape", 0i32, 0u32))
+    v.push(pr_float("LeftBarnDoor", 20.0, a))
+    v.push(pr_float("RightBarnDoor", 20.0, a))
+    v.push(pr_float("TopBarnDoor", 20.0, a))
+    v.push(pr_float("BottomBarnDoor", 20.0, a))
+    v.push(pr_make("EnableBarnDoor", "Bool", "", .Bool, a, PropVal.Bool(false)))
+    v
+}
+
+priv fn pr_real_named(name: str, type_name: str, v: f64, flags: u32) -> PropEntry {
+    pr_make(name, type_name, "", .Double, flags, PropVal.Real(v))
+}
+
+priv fn pr_schema_camera() -> Vec<PropEntry> {
+    let a = PR_FLAG_ANIMATABLE
+    let v = Vec.with_capacity<PropEntry>(106u64)
+    v.push(pr_color_rgb("Color", pr_v3(0.8, 0.8, 0.8), 0u32))
+    v.push(pr_vector("Position", pr_zero3(), a))
+    v.push(pr_vector("UpVector", pr_v3(0.0, 1.0, 0.0), a))
+    v.push(pr_vector("InterestPosition", pr_zero3(), a))
+    v.push(pr_real_named("Roll", "Roll", 0.0, a))
+    v.push(pr_real_named("OpticalCenterX", "OpticalCenterX", 0.0, a))
+    v.push(pr_real_named("OpticalCenterY", "OpticalCenterY", 0.0, a))
+    v.push(pr_color("BackgroundColor", pr_v3(0.63, 0.63, 0.63), a))
+    v.push(pr_number("TurnTable", 0.0, a))
+    v.push(pr_bool("DisplayTurnTableIcon", false, 0u32))
+    v.push(pr_bool("UseMotionBlur", false, 0u32))
+    v.push(pr_bool("UseRealTimeMotionBlur", true, 0u32))
+    v.push(pr_number("Motion Blur Intensity", 1.0, a))
+    v.push(pr_enum("AspectRatioMode", 0i32, 0u32))
+    v.push(pr_double("AspectWidth", 320.0, 0u32))
+    v.push(pr_double("AspectHeight", 200.0, 0u32))
+    v.push(pr_double("PixelAspectRatio", 1.0, 0u32))
+    v.push(pr_number("FilmOffsetX", 0.0, a))
+    v.push(pr_number("FilmOffsetY", 0.0, a))
+    v.push(pr_double("FilmWidth", 0.816, 0u32))
+    v.push(pr_double("FilmHeight", 0.612, 0u32))
+    v.push(pr_double("FilmAspectRatio", 1.33333333333333, 0u32))
+    v.push(pr_double("FilmSqueezeRatio", 1.0, 0u32))
+    v.push(pr_enum("FilmFormatIndex", 0i32, 0u32))
+    v.push(pr_number("PreScale", 1.0, a))
+    v.push(pr_number("FilmTranslateX", 0.0, a))
+    v.push(pr_number("FilmTranslateY", 0.0, a))
+    v.push(pr_number("FilmRollPivotX", 0.0, a))
+    v.push(pr_number("FilmRollPivotY", 0.0, a))
+    v.push(pr_number("FilmRollValue", 0.0, a))
+    v.push(pr_enum("FilmRollOrder", 0i32, 0u32))
+    v.push(pr_enum("ApertureMode", 2i32, 0u32))
+    v.push(pr_enum("GateFit", 0i32, 0u32))
+    v.push(pr_real_named("FieldOfView", "FieldOfView", 45.0, 0u32))
+    v.push(pr_real_named("FieldOfViewX", "FieldOfViewX", 45.0, 0u32))
+    v.push(pr_real_named("FieldOfViewY", "FieldOfViewY", 45.0, 0u32))
+    v.push(pr_number("FocalLength", 45.0, a))
+    v.push(pr_enum("CameraFormat", 0i32, 0u32))
+    v.push(pr_bool("UseFrameColor", false, 0u32))
+    v.push(pr_color_rgb("FrameColor", pr_v3(0.3, 0.3, 0.3), 0u32))
+    v.push(pr_bool("ShowName", true, 0u32))
+    v.push(pr_bool("ShowInfoOnMoving", true, 0u32))
+    v.push(pr_bool("ShowGrid", true, 0u32))
+    v.push(pr_bool("ShowOpticalCenter", true, 0u32))
+    v.push(pr_bool("ShowAzimut", true, 0u32))
+    v.push(pr_bool("ShowTimeCode", false, 0u32))
+    v.push(pr_bool("ShowAudio", false, 0u32))
+    v.push(pr_vector("AudioColor", pr_v3(0.0, 1.0, 0.0), 0u32))
+    v.push(pr_double("NearPlane", 10.0, 0u32))
+    v.push(pr_double("FarPlane", 4000.0, 0u32))
+    v.push(pr_bool("AutoComputeClipPanes", false, 0u32))
+    v.push(pr_bool("ViewCameraToLookAt", true, 0u32))
+    v.push(pr_bool("ViewFrustumNearFarPlane", false, 0u32))
+    v.push(pr_enum("ViewFrustumBackPlaneMode", 2i32, 0u32))
+    v.push(pr_number("BackPlaneDistance", 4000.0, a))
+    v.push(pr_enum("BackPlaneDistanceMode", 1i32, 0u32))
+    v.push(pr_enum("ViewFrustumFrontPlaneMode", 2i32, 0u32))
+    v.push(pr_number("FrontPlaneDistance", 10.0, a))
+    v.push(pr_enum("FrontPlaneDistanceMode", 1i32, 0u32))
+    v.push(pr_bool("LockMode", false, 0u32))
+    v.push(pr_bool("LockInterestNavigation", false, 0u32))
+    v.push(pr_bool("BackPlateFitImage", false, 0u32))
+    v.push(pr_bool("BackPlateCrop", false, 0u32))
+    v.push(pr_bool("BackPlateCenter", true, 0u32))
+    v.push(pr_bool("BackPlateKeepRatio", true, 0u32))
+    v.push(pr_double("BackgroundAlphaTreshold", 0.5, 0u32))
+    v.push(pr_bool("ShowBackplate", true, 0u32))
+    v.push(pr_number("BackPlaneOffsetX", 0.0, a))
+    v.push(pr_number("BackPlaneOffsetY", 0.0, a))
+    v.push(pr_number("BackPlaneRotation", 0.0, a))
+    v.push(pr_number("BackPlaneScaleX", 1.0, a))
+    v.push(pr_number("BackPlaneScaleY", 1.0, a))
+    v.push(pr_object("Background Texture"))
+    v.push(pr_bool("FrontPlateFitImage", true, 0u32))
+    v.push(pr_bool("FrontPlateCrop", false, 0u32))
+    v.push(pr_bool("FrontPlateCenter", true, 0u32))
+    v.push(pr_bool("FrontPlateKeepRatio", true, 0u32))
+    v.push(pr_double("Foreground Opacity", 0.0, 0u32))
+    v.push(pr_bool("ShowFrontplate", true, 0u32))
+    v.push(pr_number("FrontPlaneOffsetX", 0.0, a))
+    v.push(pr_number("FrontPlaneOffsetY", 0.0, a))
+    v.push(pr_number("FrontPlaneRotation", 0.0, a))
+    v.push(pr_number("FrontPlaneScaleX", 1.0, a))
+    v.push(pr_number("FrontPlaneScaleY", 1.0, a))
+    v.push(pr_object("Foreground Texture"))
+    v.push(pr_bool("DisplaySafeArea", false, 0u32))
+    v.push(pr_bool("DisplaySafeAreaOnRender", false, 0u32))
+    v.push(pr_enum("SafeAreaDisplayStyle", 1i32, 0u32))
+    v.push(pr_double("SafeAreaAspectRatio", 1.33333333333333, 0u32))
+    v.push(pr_bool("Use2DMagnifierZoom", false, 0u32))
+    v.push(pr_number("2D Magnifier Zoom", 100.0, a))
+    v.push(pr_number("2D Magnifier X", 50.0, a))
+    v.push(pr_number("2D Magnifier Y", 50.0, a))
+    v.push(pr_enum("CameraProjectionType", 0i32, 0u32))
+    v.push(pr_double("OrthoZoom", 1.0, 0u32))
+    v.push(pr_bool("UseRealTimeDOFAndAA", false, 0u32))
+    v.push(pr_bool("UseDepthOfField", false, 0u32))
+    v.push(pr_enum("FocusSource", 0i32, 0u32))
+    v.push(pr_double("FocusAngle", 3.5, 0u32))
+    v.push(pr_double("FocusDistance", 200.0, 0u32))
+    v.push(pr_bool("UseAntialiasing", false, 0u32))
+    v.push(pr_double("AntialiasingIntensity", 0.77777, 0u32))
+    v.push(pr_enum("AntialiasingMethod", 0i32, 0u32))
+    v.push(pr_bool("UseAccumulationBuffer", false, 0u32))
+    v.push(pr_int("FrameSamplingCount", 7i32, 0u32))
+    v.push(pr_enum("FrameSamplingType", 1i32, 0u32))
+    v
+}
+
+priv fn pr_schema_skeleton() -> Vec<PropEntry> {
+    let v = Vec.with_capacity<PropEntry>(3u64)
+    v.push(pr_color("Color", pr_v3(0.8, 0.8, 0.8), 0u32))
+    v.push(pr_double("Size", 100.0, 0u32))
+    v.push(pr_double("LimbLength", 1.0, 0u32))
+    v
+}
+
+priv fn pr_schema_scene_info() -> Vec<PropEntry> {
+    let v = Vec.with_capacity<PropEntry>(13u64)
+    v.push(pr_url("DocumentUrl", "", 0u32))
+    v.push(pr_url("SrcDocumentUrl", "", 0u32))
+    v.push(pr_compound("Original"))
+    v.push(pr_string("Original|ApplicationVendor", "", 0u32))
+    v.push(pr_string("Original|ApplicationName", "", 0u32))
+    v.push(pr_string("Original|ApplicationVersion", "", 0u32))
+    v.push(pr_datetime("Original|DateTime_GMT", "", 0u32))
+    v.push(pr_string("Original|FileName", "", 0u32))
+    v.push(pr_compound("LastSaved"))
+    v.push(pr_string("LastSaved|ApplicationVendor", "", 0u32))
+    v.push(pr_string("LastSaved|ApplicationName", "", 0u32))
+    v.push(pr_string("LastSaved|ApplicationVersion", "", 0u32))
+    v.push(pr_datetime("LastSaved|DateTime_GMT", "", 0u32))
+    v
+}
+
+priv fn pr_schema_global_settings() -> Vec<PropEntry> {
+    let v = Vec.with_capacity<PropEntry>(20u64)
+    v.push(pr_int("UpAxis", 1i32, 0u32))
+    v.push(pr_int("UpAxisSign", 1i32, 0u32))
+    v.push(pr_int("FrontAxis", 2i32, 0u32))
+    v.push(pr_int("FrontAxisSign", 1i32, 0u32))
+    v.push(pr_int("CoordAxis", 0i32, 0u32))
+    v.push(pr_int("CoordAxisSign", 1i32, 0u32))
+    v.push(pr_int("OriginalUpAxis", 0i32, 0u32))
+    v.push(pr_int("OriginalUpAxisSign", 0i32, 0u32))
+    v.push(pr_double("UnitScaleFactor", 1.0, 0u32))
+    v.push(pr_double("OriginalUnitScaleFactor", 0.0, 0u32))
+    v.push(pr_color_rgb("AmbientColor", pr_zero3(), 0u32))
+    v.push(pr_string("DefaultCamera", "Producer Perspective", 0u32))
+    v.push(pr_enum("TimeMode", 11i32, 0u32))
+    v.push(pr_enum("TimeProtocol", 2i32, 0u32))
+    v.push(pr_enum("SnapOnFrameMode", 0i32, 0u32))
+    v.push(pr_time("TimeSpanStart", 0i64, 0u32))
+    v.push(pr_time("TimeSpanStop", 0i64, 0u32))
+    v.push(pr_double("CustomFrameRate", -1.0, 0u32))
+    v.push(pr_compound("TimeMarker"))
+    v.push(pr_int("CurrentTimeMarker", -1i32, 0u32))
+    v
+}
+
+priv fn pr_schema_material_surface() -> Vec<PropEntry> {
+    let v = Vec.with_capacity<PropEntry>(2u64)
+    v.push(pr_string("ShadingModel", "Unknown", 0u32))
+    v.push(pr_bool("MultiLayer", false, 0u32))
+    v
+}
+
+priv fn pr_schema_lambert_base(shading: str) -> Vec<PropEntry> {
+    let v = Vec.with_capacity<PropEntry>(17u64)
+    v.push(pr_string("ShadingModel", shading, 0u32))
+    v.push(pr_bool("MultiLayer", false, 0u32))
+    v.push(pr_color("EmissiveColor", pr_zero3(), 0u32))
+    v.push(pr_number("EmissiveFactor", 0.0, 0u32))
+    v.push(pr_color("AmbientColor", pr_zero3(), 0u32))
+    v.push(pr_number("AmbientFactor", 0.0, 0u32))
+    v.push(pr_color("DiffuseColor", pr_v3(0.8, 0.8, 0.8), 0u32))
+    v.push(pr_number("DiffuseFactor", 1.0, 0u32))
+    v.push(pr_vector3d("Bump", pr_zero3(), 0u32))
+    v.push(pr_vector3d("NormalMap", pr_zero3(), 0u32))
+    v.push(pr_double("BumpFactor", 0.0, 0u32))
+    v.push(pr_color("TransparentColor", pr_zero3(), 0u32))
+    v.push(pr_number("TransparencyFactor", 0.0, 0u32))
+    v.push(pr_color_rgb("DisplacementColor", pr_zero3(), 0u32))
+    v.push(pr_double("DisplacementFactor", 0.0, 0u32))
+    v.push(pr_color_rgb("VectorDisplacementColor", pr_zero3(), 0u32))
+    v.push(pr_double("VectorDisplacementFactor", 0.0, 0u32))
+    v
+}
+
+priv fn pr_schema_lambert() -> Vec<PropEntry> {
+    pr_schema_lambert_base("Lambert")
+}
+
+priv fn pr_schema_phong() -> Vec<PropEntry> {
+    let v = pr_schema_lambert_base("Phong")
+    v.push(pr_color("SpecularColor", pr_v3(0.2, 0.2, 0.2), 0u32))
+    v.push(pr_number("SpecularFactor", 1.0, 0u32))
+    v.push(pr_number("ShininessExponent", 20.0, 0u32))
+    v.push(pr_color("ReflectionColor", pr_zero3(), 0u32))
+    v.push(pr_number("ReflectionFactor", 1.0, 0u32))
+    v
+}
+
+priv fn pr_schema_texture() -> Vec<PropEntry> {
+    let a = PR_FLAG_ANIMATABLE
+    let v = Vec.with_capacity<PropEntry>(16u64)
+    v.push(pr_enum("TextureTypeUse", 0i32, 0u32))
+    v.push(pr_number("Texture alpha", 1.0, a))
+    v.push(pr_enum("CurrentMappingType", 0i32, 0u32))
+    v.push(pr_enum("WrapModeU", 0i32, 0u32))
+    v.push(pr_enum("WrapModeV", 0i32, 0u32))
+    v.push(pr_bool("UVSwap", false, 0u32))
+    v.push(pr_bool("PremultiplyAlpha", true, 0u32))
+    v.push(pr_vector("Translation", pr_zero3(), a))
+    v.push(pr_vector("Rotation", pr_zero3(), a))
+    v.push(pr_vector("Scaling", pr_one3(), a))
+    v.push(pr_vector3d("TextureRotationPivot", pr_zero3(), 0u32))
+    v.push(pr_vector3d("TextureScalingPivot", pr_zero3(), 0u32))
+    v.push(pr_enum("CurrentTextureBlendMode", 1i32, 0u32))
+    v.push(pr_string("UVSet", "default", 0u32))
+    v.push(pr_bool("UseMaterial", false, 0u32))
+    v.push(pr_bool("UseMipMap", false, 0u32))
+    v
+}
+
+priv fn pr_schema_video() -> Vec<PropEntry> {
+    let v = Vec.with_capacity<PropEntry>(20u64)
+    v.push(pr_xrefurl("Path", "", 0u32))
+    v.push(pr_xrefurl("RelPath", "", 0u32))
+    v.push(pr_color_rgb("Color", pr_v3(0.8, 0.8, 0.8), 0u32))
+    v.push(pr_time("ClipIn", 0i64, 0u32))
+    v.push(pr_time("ClipOut", 0i64, 0u32))
+    v.push(pr_time("Offset", 0i64, 0u32))
+    v.push(pr_double("PlaySpeed", 0.0, 0u32))
+    v.push(pr_bool("FreeRunning", false, 0u32))
+    v.push(pr_bool("Loop", false, 0u32))
+    v.push(pr_bool("Mute", false, 0u32))
+    v.push(pr_enum("AccessMode", 0i32, 0u32))
+    v.push(pr_bool("ImageSequence", false, 0u32))
+    v.push(pr_int("ImageSequenceOffset", 0i32, 0u32))
+    v.push(pr_double("FrameRate", 0.0, 0u32))
+    v.push(pr_int("LastFrame", 0i32, 0u32))
+    v.push(pr_int("Width", 0i32, 0u32))
+    v.push(pr_int("Height", 0i32, 0u32))
+    v.push(pr_int("StartFrame", 0i32, 0u32))
+    v.push(pr_int("StopFrame", 0i32, 0u32))
+    v.push(pr_enum("InterlaceMode", 0i32, 0u32))
+    v
+}
+
+priv fn pr_schema_anim_prop() -> Vec<PropEntry> {
+    let v = Vec.with_capacity<PropEntry>(1u64)
+    v.push(pr_compound("d"))
+    v
+}
+
+priv fn pr_schema_anim_layer() -> Vec<PropEntry> {
+    let a = PR_FLAG_ANIMATABLE
+    let v = Vec.with_capacity<PropEntry>(9u64)
+    v.push(pr_number("Weight", 100.0, a))
+    v.push(pr_bool("Mute", false, 0u32))
+    v.push(pr_bool("Solo", false, 0u32))
+    v.push(pr_bool("Lock", false, 0u32))
+    v.push(pr_color_rgb("Color", pr_v3(0.8, 0.8, 0.8), 0u32))
+    v.push(pr_enum("BlendMode", 0i32, 0u32))
+    v.push(pr_enum("RotationAccumulationMode", 0i32, 0u32))
+    v.push(pr_enum("ScaleAccumulationMode", 0i32, 0u32))
+    v.push(pr_ulonglong("BlendModeBypass", 0i64, 0u32))
+    v
+}
+
+priv fn pr_schema_anim_stack() -> Vec<PropEntry> {
+    let v = Vec.with_capacity<PropEntry>(5u64)
+    v.push(pr_string("Description", "", 0u32))
+    v.push(pr_time("LocalStart", 0i64, 0u32))
+    v.push(pr_time("LocalStop", 0i64, 0u32))
+    v.push(pr_time("ReferenceStart", 0i64, 0u32))
+    v.push(pr_time("ReferenceStop", 0i64, 0u32))
+    v
+}
+
+priv fn pr_schema_document() -> Vec<PropEntry> {
+    let v = Vec.with_capacity<PropEntry>(2u64)
+    v.push(pr_object("SourceObject"))
+    v.push(pr_string("ActiveAnimStackName", "", 0u32))
+    v
+}
+
+priv fn pr_schema_blend_channel() -> Vec<PropEntry> {
+    let v = Vec.with_capacity<PropEntry>(1u64)
+    v.push(pr_number("DeformPercent", 0.0, PR_FLAG_ANIMATABLE))
+    v
+}
+
+pub fn prop_template_name(kind: ElementKind, class_name: str) -> str {
+    match kind {
+        .Node => "FbxNode"
+        .Mesh => "FbxMesh"
+        .Light => "FbxLight"
+        .Camera => "FbxCamera"
+        .Bone => "FbxSkeleton"
+        .Material => {
+            if class_name == "FbxSurfaceLambert" {
+                "FbxSurfaceLambert"
+            } else if class_name == "FbxSurfacePhong" {
+                "FbxSurfacePhong"
+            } else {
+                "FbxSurfaceMaterial"
+            }
+        }
+        .Texture => "FbxFileTexture"
+        .Video => "FbxVideo"
+        .AnimProp => "FbxAnimCurveNode"
+        .AnimLayer => "FbxAnimLayer"
+        .AnimStack => "FbxAnimStack"
+        _ => ""
+    }
+}
+
+pub fn prop_template_props(kind: ElementKind, class_name: str) -> Vec<PropEntry> {
+    match kind {
+        .Node => pr_schema_node()
+        .Mesh => pr_schema_mesh()
+        .Light => pr_schema_light()
+        .Camera => pr_schema_camera()
+        .Bone => pr_schema_skeleton()
+        .Material => {
+            if class_name == "FbxSurfaceLambert" {
+                pr_schema_lambert()
+            } else if class_name == "FbxSurfacePhong" {
+                pr_schema_phong()
+            } else {
+                pr_schema_material_surface()
+            }
+        }
+        .Texture => pr_schema_texture()
+        .Video => pr_schema_video()
+        .AnimProp => pr_schema_anim_prop()
+        .AnimLayer => pr_schema_anim_layer()
+        .AnimStack => pr_schema_anim_stack()
+        _ => []
+    }
+}
+
+priv fn pr_patch_val(mut entries: Vec<PropEntry>, name: str, value: PropVal) -> Vec<PropEntry> {
+    let i: u64 = 0u64
+    let n = entries.len()
+    while i < n {
+        if entries[i].name == name {
+            entries[i].value = value.clone()
+        }
+        i += 1u64
+    }
+    entries.clone()
+}
+
+priv fn pr_patch_flag(mut entries: Vec<PropEntry>, name: str, flag: u32) -> Vec<PropEntry> {
+    let i: u64 = 0u64
+    let n = entries.len()
+    while i < n {
+        if entries[i].name == name {
+            entries[i].flags = entries[i].flags | flag
+        }
+        i += 1u64
+    }
+    entries.clone()
+}
+
+pub fn prop_element_props(kind: ElementKind, class_name: str) -> PropList {
+    match kind {
+        .GlobalSettings => PropList { entries: pr_schema_global_settings() }
+        .SceneInfo => PropList { entries: pr_schema_scene_info() }
+        .Document => PropList { entries: pr_schema_document() }
+        .BlendChannel => PropList { entries: pr_schema_blend_channel() }
+        .Video => {
+            let e = pr_schema_video()
+            let e = pr_patch_flag(mut e, "Path", PR_FORCE_EMIT)
+            let e = pr_patch_flag(mut e, "RelPath", PR_FORCE_EMIT)
+            PropList { entries: e }
+        }
+        .Node => {
+            let e0 = pr_schema_node()
+            let e1 = pr_patch_val(mut e0, "InheritType", PropVal.Int(1i32))
+            let e2 = pr_patch_val(mut e1, "DefaultAttributeIndex", PropVal.Int(0i32))
+            PropList { entries: e2 }
+        }
+        _ => PropList { entries: prop_template_props(kind, class_name) }
+    }
+}
+priv fn pr_push_names(mut out: Vec<str>, entries: Vec<PropEntry>) {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        out.push(entries[i].name.clone())
+        i += 1u64
+    }
+}
+
+pub fn prop_all_prop_names() -> Vec<str> {
+    let out = Vec.new<str>()
+    pr_push_names(mut out, pr_schema_node())
+    pr_push_names(mut out, pr_schema_mesh())
+    pr_push_names(mut out, pr_schema_light())
+    pr_push_names(mut out, pr_schema_camera())
+    pr_push_names(mut out, pr_schema_skeleton())
+    pr_push_names(mut out, pr_schema_scene_info())
+    pr_push_names(mut out, pr_schema_global_settings())
+    pr_push_names(mut out, pr_schema_material_surface())
+    pr_push_names(mut out, pr_schema_lambert())
+    pr_push_names(mut out, pr_schema_phong())
+    pr_push_names(mut out, pr_schema_texture())
+    pr_push_names(mut out, pr_schema_video())
+    pr_push_names(mut out, pr_schema_anim_prop())
+    pr_push_names(mut out, pr_schema_anim_layer())
+    pr_push_names(mut out, pr_schema_anim_stack())
+    pr_push_names(mut out, pr_schema_document())
+    pr_push_names(mut out, pr_schema_blend_channel())
+    out.push("")
+    out.push("Active")
+    out.push("AnimCurve")
+    out.push("AnimCurveNode")
+    out.push("AnimLayer")
+    out.push("AnimStack")
+    out.push("AnimationCurve")
+    out.push("AnimationCurveNode")
+    out.push("AnimationLayer")
+    out.push("AnimationStack")
+    out.push("BindPose")
+    out.push("BindingTable")
+    out.push("BlendShape")
+    out.push("BlendShapeChannel")
+    out.push("Cache")
+    out.push("CacheAbsoluteFileName")
+    out.push("CacheFileName")
+    out.push("CacheFileType")
+    out.push("CacheSet")
+    out.push("Camera")
+    out.push("ChannelName")
+    out.push("ChannelType")
+    out.push("Cluster")
+    out.push("CodeAbsoluteURL")
+    out.push("CodeRelativeURL")
+    out.push("CodeTAG")
+    out.push("Collection")
+    out.push("CollectionExclusive")
+    out.push("Constants")
+    out.push("Deformer")
+    out.push("DescAbsoluteURL")
+    out.push("DescRelativeURL")
+    out.push("DescTAG")
+    out.push("DisplayLayer")
+    out.push("Document")
+    out.push("FbxAnimCurveNode")
+    out.push("FbxAnimLayer")
+    out.push("FbxAnimStack")
+    out.push("FbxBindingTable")
+    out.push("FbxCache")
+    out.push("FbxCamera")
+    out.push("FbxDisplayLayer")
+    out.push("FbxFileTexture")
+    out.push("FbxImplementation")
+    out.push("FbxLight")
+    out.push("FbxMesh")
+    out.push("FbxNode")
+    out.push("FbxSelectionSet")
+    out.push("FbxSkeleton")
+    out.push("FbxSurfaceLambert")
+    out.push("FbxSurfaceMaterial")
+    out.push("FbxSurfacePhong")
+    out.push("FbxVertexCacheDeformer")
+    out.push("FbxVideo")
+    out.push("Geometry")
+    out.push("GlobalSettings")
+    out.push("Implementation")
+    out.push("Light")
+    out.push("LimbNode")
+    out.push("Material")
+    out.push("Mesh")
+    out.push("Model")
+    out.push("NodeAttribute")
+    out.push("Null")
+    out.push("NurbsCurve")
+    out.push("NurbsSurface")
+    out.push("Pose")
+    out.push("RenderAPI")
+    out.push("RenderAPIVersion")
+    out.push("Root")
+    out.push("RootBindingName")
+    out.push("SceneInfo")
+    out.push("SelectionNode")
+    out.push("SelectionSet")
+    out.push("SelectionSetAnnotation")
+    out.push("ShaderLanguage")
+    out.push("ShaderLanguageVersion")
+    out.push("Shape")
+    out.push("Skin")
+    out.push("SubDeformer")
+    out.push("TargetName")
+    out.push("TargetType")
+    out.push("Texture")
+    out.push("UserData")
+    out.push("VertexCacheDeformer")
+    out.push("Video")
+    out.push("d")
+    out.push("d|X")
+    out.push("d|Y")
+    out.push("d|Z")
+    out.push("d|W")
+    out
+}
+
+pub fn prop_template_key(kind: ElementKind, class_name: str) -> str {
+    match kind {
+        .Bone => {
+            if class_name == "Root" {
+                "BoneRoot"
+            } else {
+                "BoneLimb"
+            }
+        }
+        .Material => {
+            if class_name == "FbxSurfaceLambert" {
+                "MatLambert"
+            } else if class_name == "FbxSurfacePhong" {
+                "MatPhong"
+            } else {
+                "MatSurface"
+            }
+        }
+        _ => prop_template_name(kind, class_name)
+    }
+}

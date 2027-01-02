@@ -1,0 +1,1131 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.obj
+
+pub struct Written {
+    pub obj: Vec<u8>
+    pub mtl: Option<Vec<u8>>
+    pub textures: Vec<(str, Vec<u8>)>
+}
+
+priv const MAT_NONE: u64 = 18446744073709551615u64
+
+pub fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+}
+
+priv fn slice_owned(s: str, a: u64, b: u64) -> str {
+    let out = ""
+    if a < b {
+        out.push(s[a..b])
+    }
+    out
+}
+
+priv fn trim_ws(s: str) -> str {
+    let n = s.len()
+    let a: u64 = 0u64
+    while a < n && is_ws_byte(s.byte(a)) {
+        a = a + 1u64
+    }
+    let b: u64 = n
+    while b > a && is_ws_byte(s.byte(b - 1u64)) {
+        b = b - 1u64
+    }
+    slice_owned(s, a, b)
+}
+
+priv fn trim_end_ws(s: str) -> str {
+    let n = s.len()
+    let b: u64 = n
+    let end: u64 = 0u64
+    if b > 0u64 {
+        let mut_pos: u64 = b
+        while mut_pos > 0u64 && is_ws_byte(s.byte(mut_pos - 1u64)) {
+            mut_pos = mut_pos - 1u64
+        }
+        end = mut_pos
+    } else {
+        end = 0u64
+    }
+    slice_owned(s, 0u64, end)
+}
+
+priv fn prefix_before_hash(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 35u8 {
+            return slice_owned(s, 0u64, i)
+        }
+        i = i + 1u64
+    }
+    slice_owned(s, 0u64, n)
+}
+
+priv fn lines_of(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 10u8 {
+            let end: u64 = i
+            if end > start && s.byte(end - 1u64) == 13u8 {
+                end = end - 1u64
+            }
+            let piece = slice_owned(s, start, end)
+            out.push(move piece)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < n {
+        let end: u64 = n
+        if end > start && s.byte(end - 1u64) == 13u8 {
+            end = end - 1u64
+        }
+        let piece = slice_owned(s, start, end)
+        out.push(move piece)
+    }
+    out
+}
+
+priv fn split_key_rest(line: str) -> (str, str) {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n && !is_ws_byte(line.byte(i)) {
+        i = i + 1u64
+    }
+    if i >= n {
+        return (line.clone(), "")
+    }
+    let key = slice_owned(line, 0u64, i)
+    let j: u64 = i
+    let pos: u64 = j
+    while pos < n && is_ws_byte(line.byte(pos)) {
+        pos = pos + 1u64
+    }
+    let rest = slice_owned(line, pos, n)
+    (key, rest)
+}
+
+priv fn skip_word(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0u64
+    let pos: u64 = i
+    while pos < n && is_ws_byte(s.byte(pos)) {
+        pos = pos + 1u64
+    }
+    while pos < n && !is_ws_byte(s.byte(pos)) {
+        pos = pos + 1u64
+    }
+    while pos < n && is_ws_byte(s.byte(pos)) {
+        pos = pos + 1u64
+    }
+    slice_owned(s, pos, n)
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let byte: u8 = s.byte(i)
+        out.push(byte)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn bytes_to_str_lossy(data: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    let n = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        let byte: u8 = data[i]
+        b.push_byte(byte)
+        i = i + 1u64
+    }
+    b.into_str_lossy()
+}
+
+pub fn line_name(name: str) -> str {
+    let out = ""
+    let n = name.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = name.byte(i)
+        if b < 32u8 || b == 127u8 || b == 35u8 || b == 92u8 {
+            if start < i {
+                out.push(name[start..i])
+            }
+            out.push("_")
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < n {
+        out.push(name[start..n])
+    }
+    let cleaned = trim_ws(out)
+    if cleaned.len() == 0u64 {
+        return "unnamed"
+    }
+    cleaned
+}
+
+pub fn representable(name: str) -> bool {
+    line_name(name) == name
+}
+
+pub fn material_name(name: str) -> str {
+    let cleaned = line_name(name)
+    if cleaned == "None" || cleaned == "(null)" {
+        return "${cleaned}_"
+    }
+    cleaned
+}
+
+priv fn replace_file_chars(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 47u8 || b == 92u8 || b == 32u8 {
+            if start < i {
+                out.push(s[start..i])
+            }
+            out.push("_")
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < n {
+        out.push(s[start..n])
+    }
+    out
+}
+
+priv fn parse_f32_finite(s: str) -> Option<f32> {
+    match ba_commands.jv.parse_f64_opt(s) {
+        .Some(v) => {
+            let x = v.to_f32()
+            if x.is_finite() {
+                .Some(x)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn parse_f32_any(s: str) -> Option<f32> {
+    match ba_commands.jv.parse_f64_opt(s) {
+        .Some(v) => .Some(v.to_f32()),
+        .None => .None,
+    }
+}
+
+priv fn numbers3(fields: [str], line: u64) -> Result<[f32; 3], str> {
+    let out: [f32; 3] = [0.0f32; 3]
+    let n = fields.len()
+    let count: u64 = if n < 3u64 { n } else { 3u64 }
+    let i: u64 = 0u64
+    while i < count {
+        let .Some(v) = parse_f32_finite(fields[i]) else {
+            return .Err("OBJ line ${line}: '${fields[i]}' is not a finite number")
+        }
+        out[i] = v
+        i = i + 1u64
+    }
+    if n < 3u64 {
+        return .Err("OBJ line ${line}: expected 3 numbers")
+    }
+    .Ok(out)
+}
+
+priv fn numbers2(fields: [str], line: u64) -> Result<[f32; 2], str> {
+    let out: [f32; 2] = [0.0f32; 2]
+    let n = fields.len()
+    let count: u64 = if n < 2u64 { n } else { 2u64 }
+    let i: u64 = 0u64
+    while i < count {
+        let .Some(v) = parse_f32_finite(fields[i]) else {
+            return .Err("OBJ line ${line}: '${fields[i]}' is not a finite number")
+        }
+        out[i] = v
+        i = i + 1u64
+    }
+    if n < 2u64 {
+        return .Err("OBJ line ${line}: expected 2 numbers")
+    }
+    .Ok(out)
+}
+
+priv fn obj_index(field: str, len: u64, line: u64) -> Result<u64, str> {
+    let .Some(n) = ba_commands.jv.parse_i64_opt(field) else {
+        return .Err("OBJ line ${line}: '${field}' is not an index")
+    }
+    let at_i: i64 = if n < 0i64 {
+        len.to_i64() + n
+    } else {
+        n - 1i64
+    }
+    if at_i < 0i64 {
+        return .Err("OBJ line ${line}: index ${n} is outside 1..=${len}")
+    }
+    let at = at_i.to_u64()
+    if at >= len {
+        return .Err("OBJ line ${line}: index ${n} is outside 1..=${len}")
+    }
+    .Ok(at)
+}
+
+priv fn slash_parts(field: str) -> (str, str, str) {
+    let n = field.len()
+    let _p1: u64 = n
+    let pos: u64 = 0u64
+    while pos < n {
+        if field.byte(pos) == 47u8 {
+            break
+        }
+        pos = pos + 1u64
+    }
+    let first_slash: u64 = if pos < n { pos } else { n }
+    if first_slash == n {
+        let only = slice_owned(field, 0u64, n)
+        return (only, "", "")
+    }
+    let v = slice_owned(field, 0u64, first_slash)
+    let start2 = first_slash + 1u64
+    pos = start2
+    while pos < n {
+        if field.byte(pos) == 47u8 {
+            break
+        }
+        pos = pos + 1u64
+    }
+    let second_slash: u64 = if pos < n { pos } else { n }
+    if second_slash == n {
+        let t = slice_owned(field, start2, n)
+        return (v, t, "")
+    }
+    let t = slice_owned(field, start2, second_slash)
+    let start3 = second_slash + 1u64
+    pos = start3
+    while pos < n {
+        if field.byte(pos) == 47u8 {
+            break
+        }
+        pos = pos + 1u64
+    }
+    let third_slash: u64 = if pos < n { pos } else { n }
+    let nn = slice_owned(field, start3, third_slash)
+    (v, t, nn)
+}
+
+priv fn is_supported_image(b: [u8]) -> bool {
+    match ba_commands.codec.img.detect_format(b) {
+        .Some(fmt) => {
+            ba_commands.jv.eq_ci(fmt, "png") || ba_commands.jv.eq_ci(fmt, "jpeg") || ba_commands.jv.eq_ci(fmt, "jpg") || ba_commands.jv.eq_ci(fmt, "webp")
+        }
+        .None => false,
+    }
+}
+
+priv fn parse_map_target(rest: str) -> (str, Option<f32>) {
+    let words = slice_owned(rest, 0u64, rest.len())
+    let bump_scale: Option<f32> = .None
+    loop {
+        let head = ba_commands.jv.split_ws(words)
+        if head.len() == 0u64 {
+            break
+        }
+        let option = head[0].clone()
+        if option.len() == 0u64 || option.byte(0u64) != 45u8 {
+            break
+        }
+        let is_bm = option == "-bm"
+        let numbers: u64 = match option {
+            "-s" | "-o" | "-t" => 3u64,
+            "-mm" => 2u64,
+            "-bm" => 1u64,
+            _ => 0u64,
+        }
+        words = skip_word(words)
+        if is_bm {
+            let nw = ba_commands.jv.split_ws(words)
+            if nw.len() > 0u64 {
+                bump_scale = parse_f32_any(nw[0])
+            } else {
+                bump_scale = .None
+            }
+        }
+        if numbers == 0u64 {
+            words = skip_word(words)
+        }
+        let k: u64 = 0u64
+        let counted: u64 = k
+        while counted < numbers {
+            let fw = ba_commands.jv.split_ws(words)
+            if fw.len() == 0u64 {
+                break
+            }
+            if parse_f32_any(fw[0]) is .None {
+                break
+            }
+            words = skip_word(words)
+            counted = counted + 1u64
+        }
+    }
+    let file = trim_ws(words)
+    (file, bump_scale)
+}
+
+priv fn is_parse_map_key(key: str) -> bool {
+    match key {
+        "map_Kd" | "map_Bump" | "bump" | "norm" | "map_Ke" | "map_Pr" | "map_Pm" | "map_d" | "map_Ns" => true,
+        _ => false,
+    }
+}
+
+priv fn is_ref_map_key(key: str) -> bool {
+    match key {
+        "map_Kd" | "map_Bump" | "bump" | "norm" | "map_Ke" | "map_Pr" | "map_Pm" | "map_d" | "map_Ns" => true,
+        _ => false,
+    }
+}
+
+priv fn parse_mtl(text: str, mut model: ba_commands.assets.model.Model, load: (str -> Option<Vec<u8>>)) {
+    let current: Option<u64> = .None
+    let lines = lines_of(text)
+    for raw in lines {
+        let part = prefix_before_hash(raw)
+        let line = trim_ws(part)
+        let (key, rest) = split_key_rest(line)
+        let fields = ba_commands.jv.split_ws(rest)
+        if key == "newmtl" {
+            current = .Some(model.material(rest))
+            continue
+        }
+        let .Some(index) = current else {
+            continue
+        }
+        if key == "Kd" {
+            let kd = numbers3(fields.view_of(), 0u64)
+            if kd is .Ok(rgb) {
+                model.materials[index].base_color[0] = rgb[0]
+                model.materials[index].base_color[1] = rgb[1]
+                model.materials[index].base_color[2] = rgb[2]
+            }
+        } else if key == "Ke" {
+            let ke = numbers3(fields.view_of(), 0u64)
+            if ke is .Ok(rgb) {
+                model.materials[index].emissive = rgb
+            }
+        } else if key == "Ks" {
+            let ks = numbers3(fields.view_of(), 0u64)
+            if ks is .Ok(rgb) {
+                model.materials[index].specular_color = .Some(rgb)
+            }
+        } else if key == "Ni" {
+            if fields.len() > 0u64 {
+                if parse_f32_any(fields[0]) is .Some(v) {
+                    model.materials[index].ior = .Some(v)
+                }
+            }
+        } else if key == "d" {
+            if fields.len() > 0u64 {
+                if parse_f32_any(fields[0]) is .Some(v) {
+                    model.materials[index].base_color[3] = v
+                }
+            }
+        } else if key == "Tr" {
+            if fields.len() > 0u64 {
+                if parse_f32_any(fields[0]) is .Some(v) {
+                    model.materials[index].base_color[3] = 1.0f32 - v
+                }
+            }
+        } else if key == "Pr" {
+            if fields.len() > 0u64 {
+                if parse_f32_any(fields[0]) is .Some(v) {
+                    model.materials[index].roughness = v
+                }
+            }
+        } else if key == "Pm" {
+            if fields.len() > 0u64 {
+                if parse_f32_any(fields[0]) is .Some(v) {
+                    model.materials[index].metallic = v
+                }
+            }
+        } else if key == "Ps" {
+            if fields.len() > 0u64 {
+                if parse_f32_any(fields[0]) is .Some(v) {
+                    model.materials[index].sheen_color = .Some([v, v, v])
+                }
+            }
+        } else if key == "Pc" {
+            if fields.len() > 0u64 {
+                if parse_f32_any(fields[0]) is .Some(v) {
+                    model.materials[index].clearcoat_factor = .Some(v)
+                }
+            }
+        } else if key == "Pcr" {
+            if fields.len() > 0u64 {
+                if parse_f32_any(fields[0]) is .Some(v) {
+                    model.materials[index].clearcoat_roughness = .Some(v)
+                }
+            }
+        } else if is_parse_map_key(key) {
+            let (file, bump_scale) = parse_map_target(rest)
+            let texture: Option<u64> = .None
+            let ti: u64 = 0u64
+            let scan: u64 = ti
+            while scan < model.textures.len() {
+                if model.textures[scan].name == file {
+                    texture = .Some(scan)
+                    break
+                }
+                scan = scan + 1u64
+            }
+            if texture is .None {
+                let loaded = load(file)
+                if loaded is .Some(data) {
+                    if is_supported_image(data.view_of()) {
+                        let new_idx = model.textures.len()
+                        let tex = ba_commands.assets.model.Texture { name: file.clone(), bytes: data }
+                        model.textures.push(move tex)
+                        texture = .Some(new_idx)
+                    }
+                }
+            }
+            if texture is .None {
+                let warning = "texture '${file}' not imported: not a readable PNG, JPEG or WebP"
+                model.warnings.push(move warning)
+            }
+            if key == "map_Kd" {
+                model.materials[index].texture = texture
+            } else if key == "norm" || key == "map_Bump" || key == "bump" {
+                model.materials[index].normal_texture = texture
+                if bump_scale is .Some(bm) {
+                    model.materials[index].normal_scale = bm
+                }
+            } else if key == "map_Ke" {
+                model.materials[index].emissive_texture = texture
+                if texture is .Some(_) {
+                    let er: f32 = model.materials[index].emissive[0]
+                    let eg: f32 = model.materials[index].emissive[1]
+                    let eb: f32 = model.materials[index].emissive[2]
+                    if er == 0.0f32 && eg == 0.0f32 && eb == 0.0f32 {
+                        model.materials[index].emissive = [1.0f32; 3]
+                    }
+                }
+            } else if key == "map_Pr" {
+                model.materials[index].roughness_texture = texture
+            } else if key == "map_Pm" {
+                model.materials[index].metallic_texture = texture
+            } else if key == "map_d" {
+                model.materials[index].alpha_map_texture = texture
+            } else if key == "map_Ns" {
+                model.materials[index].specular_texture = texture
+            }
+        }
+    }
+}
+
+priv struct Pending {
+    pub mesh: ba_commands.assets.model.Mesh
+    pub local: Map<u64, u32>
+    pub slot_of: Map<u64, u32>
+    pub slot: u32
+    pub normals: u64
+    pub uvs: u64
+    pub has_material: bool
+}
+
+priv fn Pending.new(name: str) -> Pending {
+    Pending {
+        mesh: ba_commands.assets.model.Mesh.new(name),
+        local: Map.new<u64, u32>(),
+        slot_of: Map.new<u64, u32>(),
+        slot: 0u32,
+        normals: 0u64,
+        uvs: 0u64,
+        has_material: false
+    }
+}
+
+priv fn Pending.use_material(mut p: Pending, material: u64) {
+    if p.slot_of.contains(material) {
+        let found = p.slot_of.get_cloned(material)
+        if found is .Some(s) {
+            p.slot = s
+            return
+        }
+    }
+    let next: u32 = p.mesh.slots.len().to_u32()
+    if material != MAT_NONE {
+        p.has_material = true
+        p.mesh.slots.push(.Some(material))
+    } else {
+        p.mesh.slots.push(.None)
+    }
+    p.slot_of.insert(material, next)
+    p.slot = next
+}
+
+priv fn finish_pending(p: Pending, mut out: ba_commands.assets.model.Model) {
+    if p.mesh.face_count() == 0u64 {
+        return
+    }
+    let mesh = p.mesh.clone()
+    if p.normals != mesh.corners.len() {
+        mesh.normals.clear()
+    }
+    if p.uvs != mesh.corners.len() {
+        mesh.uvs.clear()
+    }
+    if !p.has_material {
+        mesh.slots.clear()
+        mesh.face_slots.clear()
+    }
+    mesh.apply(ba_commands.assets.model.y_up_to_z_up())
+    out.meshes.push(move mesh)
+}
+
+priv fn read_core(
+    bytes: [u8],
+    stem: str,
+    load: (str -> Option<Vec<u8>>),
+) -> Result<ba_commands.assets.model.Model, str> {
+    let text = bytes_to_str_lossy(bytes)
+    let model = ba_commands.assets.model.Model.new()
+    let positions = Vec.new<[f32; 3]>()
+    let uvs = Vec.new<[f32; 2]>()
+    let normals = Vec.new<[f32; 3]>()
+    let pending = Pending.new(stem)
+    let material: Option<u64> = .None
+    let named = false
+    let skipped: u64 = 0u64
+    let joined = ""
+    let lines = lines_of(text)
+    let number: u64 = 0u64
+    let line_number: u64 = number
+    for raw in lines {
+        line_number = line_number + 1u64
+        let part = prefix_before_hash(raw)
+        let pe = trim_end_ws(part)
+        let pn = pe.len()
+        if pn > 0u64 && pe.byte(pn - 1u64) == 92u8 {
+            joined.push(slice_owned(pe, 0u64, pn - 1u64))
+            joined.push(" ")
+            continue
+        }
+        joined.push(part)
+        let full = joined
+        joined = ""
+        let line = trim_ws(full)
+        let (key, rest) = split_key_rest(line)
+        let fields = ba_commands.jv.split_ws(rest)
+        if key == "v" {
+            let p = numbers3(fields.view_of(), line_number)?
+            positions.push(p)
+        } else if key == "vt" {
+            let uv = numbers2(fields.view_of(), line_number)?
+            uvs.push(uv)
+        } else if key == "vn" {
+            let n = numbers3(fields.view_of(), line_number)?
+            normals.push(n)
+        } else if key == "o" {
+            named = true
+            if pending.mesh.face_count() == 0u64 {
+                pending.mesh.name = line_name(rest)
+            } else {
+                finish_pending(pending, mut model)
+                pending = Pending.new(line_name(rest))
+            }
+        } else if key == "g" {
+            if !named && rest.len() > 0u64 && pending.mesh.face_count() == 0u64 {
+                pending.mesh.name = line_name(rest)
+            }
+        } else if key == "usemtl" {
+            if rest == "" || rest == "None" || rest == "(null)" {
+                material = .None
+            } else {
+                material = .Some(model.material(rest))
+            }
+        } else if key == "mtllib" {
+            let loaded = load(rest)
+            if loaded is .Some(data) {
+                let mtl_text = bytes_to_str_lossy(data.view_of())
+                parse_mtl(mtl_text, mut model, load)
+            } else {
+                let warning = "material library '${rest}' not found"
+                model.warnings.push(move warning)
+            }
+        } else if key == "f" {
+            let mat_key: u64 = match material {
+                .Some(m) => m,
+                .None => MAT_NONE,
+            }
+            pending.use_material(mat_key)
+            let ring = Vec.with_capacity<u32>(fields.len())
+            for field in fields {
+                let (vpart, tpart, npart) = slash_parts(field)
+                let vi = obj_index(vpart, positions.len(), line_number)?
+                let vertex: u32 = match pending.local.get_cloned(vi) {
+                    .Some(existing) => existing,
+                    .None => {
+                        let next: u32 = pending.mesh.positions.len().to_u32()
+                        let .Some(pos) = positions.get_cloned(vi) else {
+                            return .Err("OBJ vertex index out of range")
+                        }
+                        pending.mesh.positions.push(pos)
+                        pending.local.insert(vi, next)
+                        next
+                    }
+                }
+                ring.push(vertex)
+                let uv_val: [f32; 2] = if tpart.len() == 0u64 {
+                    [0.0f32; 2]
+                } else {
+                    pending.uvs = pending.uvs + 1u64
+                    let ui = obj_index(tpart, uvs.len(), line_number)?
+                    let .Some(uv) = uvs.get_cloned(ui) else {
+                        return .Err("OBJ UV index out of range")
+                    }
+                    uv
+                }
+                pending.mesh.uvs.push(uv_val)
+                let normal_val: [f32; 3] = if npart.len() == 0u64 {
+                    [0.0f32; 3]
+                } else {
+                    pending.normals = pending.normals + 1u64
+                    let ni = obj_index(npart, normals.len(), line_number)?
+                    let .Some(nrm) = normals.get_cloned(ni) else {
+                        return .Err("OBJ normal index out of range")
+                    }
+                    nrm
+                }
+                pending.mesh.normals.push(normal_val)
+            }
+            pending.mesh.push_face(ring.view_of())
+            let face_slot: u32 = pending.slot
+            pending.mesh.face_slots.push(face_slot)
+        } else if key == "l" || key == "p" {
+            skipped = skipped + 1u64
+        }
+    }
+    finish_pending(pending, mut model)
+    if skipped > 0u64 {
+        let warning = "${skipped} line and point element(s) were not imported"
+        model.warnings.push(move warning)
+    }
+    model.sanitize()?
+    let kept = Vec.new<ba_commands.assets.model.Mesh>()
+    for mesh in model.meshes {
+        if mesh.face_count() > 0u64 {
+            let m = mesh.clone()
+            kept.push(move m)
+        }
+    }
+    model.meshes = kept
+    if model.meshes.len() == 0u64 {
+        return .Err("the OBJ file has no faces")
+    }
+    .Ok(model)
+}
+
+pub fn read_with_loader(
+    bytes: [u8],
+    stem: str,
+    load: (str -> Option<Vec<u8>>),
+) -> Result<ba_commands.assets.model.Model, ba_protocol.CommandError> {
+    match read_core(bytes, stem, load) {
+        .Ok(m) => .Ok(m),
+        .Err(msg) => .Err(ba_commands.jv.err_blender_hint(msg, "Nothing was added to the scene.")),
+    }
+}
+
+priv fn find_file(files: [(str, Vec<u8>)], name: str) -> Option<Vec<u8>> {
+    let i: u64 = 0u64
+    while i < files.len() {
+        if files[i].0 == name {
+            return .Some(files[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn read(
+    bytes: [u8],
+    stem: str,
+    mtl_files: [(str, Vec<u8>)],
+    tex_files: [(str, Vec<u8>)],
+) -> Result<ba_commands.assets.model.Model, ba_protocol.CommandError> {
+    read_with_loader(bytes, stem, { name =>
+        match find_file(mtl_files, name) {
+            .Some(data) => .Some(data),
+            .None => find_file(tex_files, name),
+        }
+    })
+}
+
+pub fn referenced_mtls(obj_bytes: [u8]) -> Vec<str> {
+    let text = bytes_to_str_lossy(obj_bytes)
+    let lines = lines_of(text)
+    let out = Vec.new<str>()
+    let joined = ""
+    for raw in lines {
+        let part = prefix_before_hash(raw)
+        let pe = trim_end_ws(part)
+        let pn = pe.len()
+        if pn > 0u64 && pe.byte(pn - 1u64) == 92u8 {
+            joined.push(slice_owned(pe, 0u64, pn - 1u64))
+            joined.push(" ")
+            continue
+        }
+        joined.push(part)
+        let full = joined
+        joined = ""
+        let line = trim_ws(full)
+        let (key, rest) = split_key_rest(line)
+        if key == "mtllib" && rest.len() > 0u64 {
+            let seen = ba_commands.jv.contains_str(out.view_of(), rest)
+            if !seen {
+                out.push(move rest)
+            }
+        }
+    }
+    out
+}
+
+pub fn referenced_textures(mtl_bytes: [u8]) -> Vec<str> {
+    let text = bytes_to_str_lossy(mtl_bytes)
+    let lines = lines_of(text)
+    let out = Vec.new<str>()
+    for raw in lines {
+        let part = prefix_before_hash(raw)
+        let line = trim_ws(part)
+        let (key, rest) = split_key_rest(line)
+        if is_ref_map_key(key) {
+            let (file, _) = parse_map_target(rest)
+            if file.len() > 0u64 {
+                let seen = ba_commands.jv.contains_str(out.view_of(), file)
+                if !seen {
+                    out.push(move file)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn register_texture(
+    mut textures: Vec<(str, Vec<u8>)>,
+    mut names: Map<u64, str>,
+    model: ba_commands.assets.model.Model,
+    idx: u64,
+) -> Option<str> {
+    if names.contains(idx) {
+        return names.get_cloned(idx)
+    }
+    if idx >= model.textures.len() {
+        return .None
+    }
+    let tex_bytes = model.textures[idx].bytes.clone()
+    let clean = replace_file_chars(line_name(model.textures[idx].name))
+    let lower = ba_commands.jv.lower(clean)
+    let ext: str = match ba_commands.codec.img.detect_format(tex_bytes.view_of()) {
+        .Some(fmt) => {
+            if ba_commands.jv.eq_ci(fmt, "jpeg") || ba_commands.jv.eq_ci(fmt, "jpg") {
+                "jpg"
+            } else if ba_commands.jv.eq_ci(fmt, "webp") {
+                "webp"
+            } else {
+                "png"
+            }
+        }
+        .None => "png",
+    }
+    let suffix = ".${ext}"
+    let has_ext = match ba_commands.jv.strip_suffix(lower, suffix) {
+        .Some(_) => true,
+        .None => false,
+    }
+    let fname: str = if has_ext {
+        clean
+    } else {
+        "${clean}.${ext}"
+    }
+    let exists = false
+    let ti: u64 = 0u64
+    let scan: u64 = ti
+    while scan < textures.len() {
+        if textures[scan].0 == fname {
+            exists = true
+            break
+        }
+        scan = scan + 1u64
+    }
+    let unique: str = if exists {
+        "${idx}_${fname}"
+    } else {
+        fname
+    }
+    let entry = (unique.clone(), tex_bytes)
+    textures.push(move entry)
+    let name_copy = unique.clone()
+    names.insert(idx, move name_copy)
+    .Some(unique)
+}
+
+priv fn opt_u64_eq(a: Option<u64>, b: Option<u64>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y,
+            .None => false,
+        },
+        .None => match b {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+}
+
+priv fn face_range(mesh: ba_commands.assets.model.Mesh, fi: u64) -> (u64, u64) {
+    let len = mesh.face_offsets.len()
+    if len == 0u64 {
+        return (0u64, 0u64)
+    }
+    let first: u64 = match mesh.face_offsets.get_cloned(0u64) {
+        .Some(x) => x.to_u64(),
+        .None => 0u64,
+    }
+    if first == 0u64 {
+        let start: u64 = match mesh.face_offsets.get_cloned(fi) {
+            .Some(x) => x.to_u64(),
+            .None => 0u64,
+        }
+        let end: u64 = if fi + 1u64 < len {
+            match mesh.face_offsets.get_cloned(fi + 1u64) {
+                .Some(x) => x.to_u64(),
+                .None => mesh.corners.len(),
+            }
+        } else {
+            mesh.corners.len()
+        }
+        (start, end)
+    } else {
+        let end: u64 = match mesh.face_offsets.get_cloned(fi) {
+            .Some(x) => x.to_u64(),
+            .None => 0u64,
+        }
+        let start: u64 = if fi == 0u64 {
+            0u64
+        } else {
+            match mesh.face_offsets.get_cloned(fi - 1u64) {
+                .Some(x) => x.to_u64(),
+                .None => 0u64,
+            }
+        }
+        (start, end)
+    }
+}
+
+pub fn write(model: ba_commands.assets.model.Model, mtl_name: str) -> Written {
+    let out = "# Baku OBJ\n"
+    let used = false
+    let mi: u64 = 0u64
+    let mesh_scan: u64 = mi
+    while mesh_scan < model.meshes.len() {
+        if used {
+            break
+        }
+        let slots_len = model.meshes[mesh_scan].slots.len()
+        let si: u64 = 0u64
+        let slot_scan: u64 = si
+        while slot_scan < slots_len {
+            let slot_val: Option<u64> = match model.meshes[mesh_scan].slots.get_cloned(slot_scan) {
+                .Some(x) => x,
+                .None => .None,
+            }
+            if slot_val is .Some(_) {
+                used = true
+                break
+            }
+            slot_scan = slot_scan + 1u64
+        }
+        mesh_scan = mesh_scan + 1u64
+    }
+    if used {
+        out.push("mtllib ")
+        out.push(line_name(mtl_name))
+        out.push("\n")
+    }
+    let v0: u64 = 1u64
+    let vt0: u64 = 1u64
+    let vn0: u64 = 1u64
+    let cv0: u64 = v0
+    let cvt0: u64 = vt0
+    let cvn0: u64 = vn0
+    let current: Option<u64> = .None
+    for source in model.meshes {
+        let mesh = source.clone()
+        mesh.bake()
+        mesh.apply(ba_commands.assets.model.z_up_to_y_up())
+        out.push("o ")
+        out.push(line_name(mesh.name))
+        out.push("\n")
+        let pi: u64 = 0u64
+        let pscan: u64 = pi
+        while pscan < mesh.positions.len() {
+            let .Some(p) = mesh.positions.get_cloned(pscan) else {
+                break
+            }
+            out.push("v ${p[0]} ${p[1]} ${p[2]}\n")
+            pscan = pscan + 1u64
+        }
+        let ti: u64 = 0u64
+        let tscan: u64 = ti
+        while tscan < mesh.uvs.len() {
+            let .Some(uv) = mesh.uvs.get_cloned(tscan) else {
+                break
+            }
+            out.push("vt ${uv[0]} ${uv[1]}\n")
+            tscan = tscan + 1u64
+        }
+        let ni: u64 = 0u64
+        let nscan: u64 = ni
+        while nscan < mesh.normals.len() {
+            let .Some(nrm) = mesh.normals.get_cloned(nscan) else {
+                break
+            }
+            out.push("vn ${nrm[0]} ${nrm[1]} ${nrm[2]}\n")
+            nscan = nscan + 1u64
+        }
+        let has_uv = mesh.uvs.len() > 0u64
+        let has_normals = mesh.normals.len() > 0u64
+        let fc = mesh.face_count()
+        let fi: u64 = 0u64
+        let fscan: u64 = fi
+        while fscan < fc {
+            let (start, end) = face_range(mesh, fscan)
+            let sidx: u64 = mesh.slot_of(fscan).to_u64()
+            let material: Option<u64> = match mesh.slots.get_cloned(sidx) {
+                .Some(x) => x,
+                .None => .None,
+            }
+            if !opt_u64_eq(material, current) {
+                if material is .Some(midx) {
+                    out.push("usemtl ")
+                    out.push(material_name(model.materials[midx].name))
+                    out.push("\n")
+                } else {
+                    out.push("usemtl None\n")
+                }
+                current = material
+            }
+            out.push("f")
+            let corner: u64 = start
+            let cscan: u64 = corner
+            while cscan < end {
+                let .Some(cidx) = mesh.corners.get_cloned(cscan) else {
+                    break
+                }
+                let v = cidx.to_u64() + cv0
+                let vt_index = cscan + cvt0
+                let vn_index = cscan + cvn0
+                if !has_uv {
+                    if !has_normals {
+                        out.push(" ${v}")
+                    } else {
+                        out.push(" ${v}//${vn_index}")
+                    }
+                } else if !has_normals {
+                    out.push(" ${v}/${vt_index}")
+                } else {
+                    out.push(" ${v}/${vt_index}/${vn_index}")
+                }
+                cscan = cscan + 1u64
+            }
+            out.push("\n")
+            fscan = fscan + 1u64
+        }
+        cv0 = cv0 + mesh.positions.len()
+        cvt0 = cvt0 + mesh.uvs.len()
+        cvn0 = cvn0 + mesh.normals.len()
+    }
+    let textures = Vec.new<(str, Vec<u8>)>()
+    let names = Map.new<u64, str>()
+    let mtl: Option<Vec<u8>> = .None
+    if used {
+        let text = "# Baku MTL\n"
+        for material in model.materials {
+            text.push("newmtl ")
+            text.push(material_name(material.name))
+            text.push("\nKd ${material.base_color[0]} ${material.base_color[1]} ${material.base_color[2]}\nd ${material.base_color[3]}\nPr ${material.roughness}\nPm ${material.metallic}\nKe ${material.emissive[0]} ${material.emissive[1]} ${material.emissive[2]}\nillum 2\n")
+            if material.texture is .Some(idx) {
+                let file_opt = register_texture(mut textures, mut names, model, idx)
+                if file_opt is .Some(file) {
+                    text.push("map_Kd ${file}\n")
+                    if material.alpha_texture {
+                        text.push("map_d ${file}\n")
+                    }
+                }
+            }
+            let wrote_bump = false
+            let bump_done = wrote_bump
+            if material.normal_texture is .Some(idx) {
+                let file_opt = register_texture(mut textures, mut names, model, idx)
+                if file_opt is .Some(file) {
+                    text.push("map_Bump -bm ${material.normal_scale} ${file}\n")
+                    bump_done = true
+                }
+            }
+            if !bump_done {
+                if material.bump_texture is .Some(idx) {
+                    let file_opt = register_texture(mut textures, mut names, model, idx)
+                    if file_opt is .Some(file) {
+                        text.push("map_Bump ${file}\n")
+                    }
+                }
+            }
+            if material.emissive_texture is .Some(idx) {
+                let file_opt = register_texture(mut textures, mut names, model, idx)
+                if file_opt is .Some(file) {
+                    text.push("map_Ke ${file}\n")
+                }
+            }
+            if material.roughness_texture is .Some(idx) {
+                let file_opt = register_texture(mut textures, mut names, model, idx)
+                if file_opt is .Some(file) {
+                    text.push("map_Pr ${file}\n")
+                }
+            }
+            if material.metallic_texture is .Some(idx) {
+                let file_opt = register_texture(mut textures, mut names, model, idx)
+                if file_opt is .Some(file) {
+                    text.push("map_Pm ${file}\n")
+                }
+            }
+            if material.alpha_map_texture is .Some(idx) {
+                let file_opt = register_texture(mut textures, mut names, model, idx)
+                if file_opt is .Some(file) {
+                    text.push("map_d ${file}\n")
+                }
+            }
+        }
+        mtl = .Some(str_bytes(text))
+    }
+    Written {
+        obj: str_bytes(out),
+        mtl: mtl,
+        textures: textures
+    }
+}

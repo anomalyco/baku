@@ -1,0 +1,1819 @@
+namespace ba_edit.ingest
+
+// One source clock for the bin, conform, inspection, mixing and export.
+// Blobs have no extension. Sniff bytes, and bind derived PCM to exactly
+// the bytes decoded, never to a path, timestamp or mutable media ID.
+
+priv fn ing_tag4(bytes: [u8], at: u64, tag: str) -> bool {
+    if tag.len() != 4u64 {
+        return false
+    }
+    if at > bytes.len() || bytes.len() - at < 4u64 {
+        return false
+    }
+    if bytes[at] != tag.byte(0u64) {
+        return false
+    }
+    if bytes[at + 1u64] != tag.byte(1u64) {
+        return false
+    }
+    if bytes[at + 2u64] != tag.byte(2u64) {
+        return false
+    }
+    if bytes[at + 3u64] != tag.byte(3u64) {
+        return false
+    }
+    true
+}
+
+priv fn ing_tag3(bytes: [u8], at: u64, tag: str) -> bool {
+    if tag.len() != 3u64 {
+        return false
+    }
+    if at > bytes.len() || bytes.len() - at < 3u64 {
+        return false
+    }
+    if bytes[at] != tag.byte(0u64) {
+        return false
+    }
+    if bytes[at + 1u64] != tag.byte(1u64) {
+        return false
+    }
+    if bytes[at + 2u64] != tag.byte(2u64) {
+        return false
+    }
+    true
+}
+
+priv fn ing_ends_with(bytes: [u8], start: u64, end: u64, tail: [u8]) -> bool {
+    if end < start || end > bytes.len() {
+        return false
+    }
+    let span: u64 = end - start
+    let tlen: u64 = tail.len()
+    if span < tlen {
+        return false
+    }
+    let off: u64 = end - tlen
+    let i: u64 = 0u64
+    while i < tlen {
+        if bytes[start + off + i] != tail[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ing_proof_eq(sig: str, proof: [u8]) -> bool {
+    if sig.len() != proof.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < proof.len() {
+        if sig.byte(i) != proof[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ing_wave_from_wav(move d: ba_edit.WavDecoded) -> ba_edit.Wave {
+    let ba_edit.WavDecoded { rate, channels, codec, pcm, support } = move d
+    ba_edit.Wave {
+        rate: rate,
+        codec: codec,
+        pcm: pcm,
+        channels: channels,
+        support: support
+    }
+}
+
+priv fn ing_wave_pcm(move w: ba_edit.Wave) -> Vec<f32> {
+    let ba_edit.Wave { pcm, .. } = move w
+    pcm
+}
+
+priv fn ing_budget_of(p: ba_edit.Project) -> Option<u64> {
+    if p.meter_budget is .Some(v) {
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct ing_Meter {
+    id: u64
+    budget: Option<u64>
+}
+
+priv fn ing_meter_new(p: ba_edit.Project, budget: Option<u64>) -> ing_Meter {
+    if p.meter_budget_id != 0u64 {
+        ing_Meter { id: p.meter_budget_id, budget: .None }
+    } else {
+        ing_Meter { id: 0u64, budget: budget }
+    }
+}
+
+priv fn ing_meter_charge(mut meter: ing_Meter, frames: u64) -> () needs { ba_edit.EditOs } fails { ba_edit.Error } {
+    if meter.id != 0u64 {
+        if !ba_edit.os_budget_charge(meter.id, frames) {
+            fail ba_edit.err("meter decode budget exceeded")
+        }
+        return
+    }
+    if meter.budget is .Some(rem) {
+        if frames > rem {
+            fail ba_edit.err("meter decode budget exceeded")
+        }
+        meter.budget = .Some(rem - frames)
+    }
+}
+
+priv fn ing_meter_remaining(meter: ing_Meter) -> Option<u64> needs { ba_edit.EditOs } {
+    if meter.id != 0u64 {
+        return .Some(ba_edit.os_budget_remaining(meter.id))
+    }
+    meter.budget
+}
+
+pub fn validate(rate: u32, channels: u32) fails { ba_edit.Error } {
+    if rate < 8000u32 || rate > 192000u32 {
+        fail ba_edit.err("unsupported audio rate ${rate} Hz (expected 8000..192000)")
+    }
+    if channels < 1u32 || channels > 2u32 {
+        fail ba_edit.err("expected mono or stereo audio, got ${channels} channels")
+    }
+}
+
+pub fn charge(mut budget: Option<u64>, frames: u64) fails { ba_edit.Error } {
+    if budget is .Some(rem) {
+        if frames > rem {
+            fail ba_edit.err("meter decode budget exceeded")
+        }
+        budget = .Some(rem - frames)
+    }
+}
+
+// ---- Wave cache payload ----
+
+priv fn ing_wave_pack(w: ba_edit.Wave) -> Vec<u8> fails { ba_edit.Error } {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(ba_edit.j_u32(w.rate))
+    items.push(ba_edit.j_u32(w.channels))
+    items.push(ba_edit.j_str(w.codec.clone()))
+    let meta: Vec<u8> = ba_edit.j_encode_bytes(ba_edit.j_arr(move items))
+    let out = Vec.new<u8>()
+    ba_edit.cache.append(mut out, meta.view_of())?
+    let i: u64 = 0u64
+    while i < w.pcm.len() {
+        ba_edit.push_f32_le(mut out, w.pcm[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn ing_wave_unpack(payload: [u8]) -> ba_edit.Wave fails { ba_edit.Error } {
+    let (block, at) = ba_edit.cache.take(payload, 0u64)?
+    let v = ba_edit.j_parse_bytes(block.view_of())?
+    let arr = ba_edit.j_as_arr(v)?
+    if arr.len() != 3u64 {
+        fail ba_edit.err("invalid cached audio")
+    }
+    let rate: u32 = ba_edit.j_as_u32(arr[0u64].clone())?
+    let channels: u32 = ba_edit.j_as_u32(arr[1u64].clone())?
+    let codec: str = ba_edit.j_as_str(arr[2u64].clone())?
+    validate(rate, channels)?
+    if at >= payload.len() || ((payload.len() - at) % 8u64) != 0u64 {
+        fail ba_edit.err("truncated cached audio")
+    }
+    let rest: [u8] = payload[at..]
+    let count: u64 = rest.len() / 4u64
+    let pcm = Vec.with_capacity<f32>(count)
+    let i: u64 = 0u64
+    while i < count {
+        pcm.push(ba_edit.read_f32_le(rest, i * 4u64))
+        i += 1u64
+    }
+    let frames: u64 = rest.len() / 8u64
+    ba_edit.Wave {
+        rate: rate,
+        codec: codec,
+        pcm: pcm,
+        channels: channels,
+        support: ba_edit.WavSupport { start: 0u64, end: frames }
+    }
+}
+
+impl ba_edit.cache.Payload for ba_edit.Wave {
+    fn pack(x: Self) -> Vec<u8> fails { ba_edit.Error } {
+        ing_wave_pack(x)?
+    }
+
+    fn unpack(bytes: [u8]) -> Self fails { ba_edit.Error } {
+        ing_wave_unpack(bytes)?
+    }
+}
+
+// ---- Header-only native WAV inspection ----
+
+priv fn ing_fd_read(fd: std.os.Fd, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { ba_edit.Error } {
+    std.sys.Fs.read_exact_at(fd, at, n) catch {
+        e => fail ba_edit.io_err(e)
+    }
+}
+
+priv fn ing_wav_guid_is(bytes: [u8], at: u64, is_float: bool) -> bool {
+    if at > bytes.len() || bytes.len() - at < 16u64 {
+        return false
+    }
+    let tag: u8 = if is_float { 3u8 } else { 1u8 }
+    if bytes[at] != tag {
+        return false
+    }
+    if bytes[at + 1u64] != 0u8 {
+        return false
+    }
+    if bytes[at + 2u64] != 0u8 {
+        return false
+    }
+    if bytes[at + 3u64] != 0u8 {
+        return false
+    }
+    if bytes[at + 4u64] != 0u8 {
+        return false
+    }
+    if bytes[at + 5u64] != 0u8 {
+        return false
+    }
+    if bytes[at + 6u64] != 0x10u8 {
+        return false
+    }
+    if bytes[at + 7u64] != 0u8 {
+        return false
+    }
+    if bytes[at + 8u64] != 0x80u8 {
+        return false
+    }
+    if bytes[at + 9u64] != 0u8 {
+        return false
+    }
+    if bytes[at + 10u64] != 0u8 {
+        return false
+    }
+    if bytes[at + 11u64] != 0xaau8 {
+        return false
+    }
+    if bytes[at + 12u64] != 0u8 {
+        return false
+    }
+    if bytes[at + 13u64] != 0x38u8 {
+        return false
+    }
+    if bytes[at + 14u64] != 0x9bu8 {
+        return false
+    }
+    if bytes[at + 15u64] != 0x71u8 {
+        return false
+    }
+    true
+}
+
+priv fn ing_wav_header_file(fd: std.os.Fd, file_len: u64) -> ba_edit.WavHeader needs { std.sys.Fs } fails { ba_edit.Error } {
+    if file_len < 12u64 {
+        fail ba_edit.err("unexpected end of file")
+    }
+    let head: Vec<u8> = ing_fd_read(fd, 0u64, 12u64)?
+    if !ing_tag4(head.view_of(), 0u64, "RIFF") {
+        fail ba_edit.err("no RIFF tag found")
+    }
+    if !ing_tag4(head.view_of(), 8u64, "WAVE") {
+        fail ba_edit.err("no WAVE tag found")
+    }
+    let pos: u64 = 12u64
+    let have_fmt: bool = false
+    let sample_rate: u32 = 0u32
+    let channels16: u16 = 0u16
+    let bits_final: u16 = 0u16
+    let bytes_per_sample: u16 = 0u16
+    let is_float: bool = false
+    let data_start: u64 = 0u64
+    let data_len: u64 = 0u64
+    while true {
+        if pos > file_len || file_len - pos < 8u64 {
+            fail ba_edit.err("unexpected end of file")
+        }
+        let ch: Vec<u8> = ing_fd_read(fd, pos, 8u64)?
+        let is_fmt: bool = ing_tag4(ch.view_of(), 0u64, "fmt ")
+        let is_fact: bool = ing_tag4(ch.view_of(), 0u64, "fact")
+        let is_data: bool = ing_tag4(ch.view_of(), 0u64, "data")
+        let chunk_len: u64 = ba_edit.read_u32_le(ch.view_of(), 4u64).to_u64()
+        let body: u64 = pos + 8u64
+        if is_data {
+            if !have_fmt {
+                fail ba_edit.err("missing fmt chunk")
+            }
+            data_start = body
+            data_len = chunk_len
+            break
+        }
+        if is_fact {
+            if file_len - body < 4u64 {
+                fail ba_edit.err("unexpected end of file")
+            }
+            pos = body + 4u64
+        } else if is_fmt {
+            if chunk_len < 16u64 {
+                fail ba_edit.err("invalid fmt chunk size")
+            }
+            if file_len - body < 16u64 {
+                fail ba_edit.err("unexpected end of file")
+            }
+            let fb: Vec<u8> = ing_fd_read(fd, body, 16u64)?
+            let format_tag: u16 = ba_edit.read_u16_le(fb.view_of(), 0u64)
+            let n_channels: u16 = ba_edit.read_u16_le(fb.view_of(), 2u64)
+            let n_rate: u32 = ba_edit.read_u32_le(fb.view_of(), 4u64)
+            let n_avg: u32 = ba_edit.read_u32_le(fb.view_of(), 8u64)
+            let block_align: u16 = ba_edit.read_u16_le(fb.view_of(), 12u64)
+            let bits: u16 = ba_edit.read_u16_le(fb.view_of(), 14u64)
+            if n_channels == 0u16 {
+                fail ba_edit.err("file contains zero channels")
+            }
+            let bps: u16 = block_align / n_channels
+            if bits.to_u64() > bps.to_u64() * 8u64 {
+                fail ba_edit.err("sample bits exceeds size of sample")
+            }
+            let avg_check: u64 = block_align.to_u64() * n_rate.to_u64()
+            if avg_check > std.u32.MAX.to_u64() || avg_check != n_avg.to_u64() {
+                fail ba_edit.err("inconsistent fmt chunk")
+            }
+            if bits % 8u16 != 0u16 {
+                fail ba_edit.err("bits per sample is not a multiple of 8")
+            }
+            if bits == 0u16 {
+                fail ba_edit.err("bits per sample is 0")
+            }
+            let consumed: u64 = 0u64
+            if format_tag == 1u16 {
+                if chunk_len == 16u64 {
+                    consumed = 16u64
+                } else if chunk_len == 18u64 {
+                    if file_len - body < 18u64 {
+                        fail ba_edit.err("unexpected end of file")
+                    }
+                    if bits != 8u16 && bits != 16u16 && bits != 24u16 {
+                        fail ba_edit.err("bits per sample is not 8 or 16")
+                    }
+                    consumed = 18u64
+                } else if chunk_len == 40u64 {
+                    if file_len - body < 18u64 {
+                        fail ba_edit.err("unexpected end of file")
+                    }
+                    if bits != 8u16 && bits != 16u16 && bits != 24u16 {
+                        fail ba_edit.err("bits per sample is not 8 or 16")
+                    }
+                    if file_len - body < 40u64 {
+                        fail ba_edit.err("unexpected end of file")
+                    }
+                    consumed = 40u64
+                } else {
+                    fail ba_edit.err("unexpected fmt chunk size")
+                }
+                is_float = false
+                bits_final = bits
+            } else if format_tag == 3u16 {
+                if chunk_len != 16u64 && chunk_len != 18u64 {
+                    fail ba_edit.err("unexpected fmt chunk size")
+                }
+                if chunk_len == 18u64 {
+                    if file_len - body < 18u64 {
+                        fail ba_edit.err("unexpected end of file")
+                    }
+                    let cb: Vec<u8> = ing_fd_read(fd, body + 16u64, 2u64)?
+                    if ba_edit.read_u16_le(cb.view_of(), 0u64) != 0u16 {
+                        fail ba_edit.err("unexpected WAVEFORMATEX size")
+                    }
+                }
+                if bits != 32u16 {
+                    fail ba_edit.err("bits per sample is not 32")
+                }
+                consumed = chunk_len
+                is_float = true
+                bits_final = bits
+            } else if format_tag == 0xfffeu16 {
+                if chunk_len < 40u64 {
+                    fail ba_edit.err("unexpected fmt chunk size")
+                }
+                if file_len - body < 40u64 {
+                    fail ba_edit.err("unexpected end of file")
+                }
+                let ext: Vec<u8> = ing_fd_read(fd, body, 40u64)?
+                let cb: u16 = ba_edit.read_u16_le(ext.view_of(), 16u64)
+                if cb != 22u16 {
+                    fail ba_edit.err("unexpected WAVEFORMATEXTENSIBLE size")
+                }
+                let valid_bits: u16 = ba_edit.read_u16_le(ext.view_of(), 18u64)
+                if ing_wav_guid_is(ext.view_of(), 24u64, false) {
+                    is_float = false
+                } else if ing_wav_guid_is(ext.view_of(), 24u64, true) {
+                    is_float = true
+                } else {
+                    fail ba_edit.err("The wave format of the file is not supported.")
+                }
+                if valid_bits > 0u16 {
+                    bits_final = valid_bits
+                } else {
+                    bits_final = bits
+                }
+                consumed = 40u64
+            } else {
+                fail ba_edit.err("The wave format of the file is not supported.")
+            }
+            sample_rate = n_rate
+            channels16 = n_channels
+            bytes_per_sample = bps
+            have_fmt = true
+            pos = body + consumed
+        } else {
+            if chunk_len > file_len - body {
+                fail ba_edit.err("unexpected end of file")
+            }
+            pos = body + chunk_len
+        }
+    }
+    if bytes_per_sample == 0u16 {
+        fail ba_edit.err("invalid PCM")
+    }
+    if data_len % bytes_per_sample.to_u64() != 0u64 {
+        fail ba_edit.err("data chunk length is not a multiple of sample size")
+    }
+    let num_samples: u64 = data_len / bytes_per_sample.to_u64()
+    if num_samples % channels16.to_u64() != 0u64 {
+        fail ba_edit.err("invalid data chunk length")
+    }
+    if sample_rate < 8000u32 || sample_rate > 192000u32 {
+        fail ba_edit.err("unsupported audio rate ${sample_rate} Hz (expected 8000..192000)")
+    }
+    if channels16 < 1u16 || channels16 > 2u16 {
+        fail ba_edit.err("expected mono or stereo audio, got ${channels16} channels")
+    }
+    let frames: u64 = num_samples / channels16.to_u64()
+    if frames == 0u64 {
+        fail ba_edit.err("invalid PCM")
+    }
+    if data_len > file_len - data_start {
+        fail ba_edit.err("truncated WAV data")
+    }
+    let stride: u64 = data_len / frames
+    let width: u64 = stride / channels16.to_u64()
+    let depth_ok: bool = (is_float && bits_final == 32u16 && width == 4u64)
+        || (!is_float && bits_final == 16u16 && width == 2u64)
+        || (!is_float && bits_final == 24u16 && (width == 3u64 || width == 4u64))
+        || (!is_float && bits_final == 32u16 && width == 4u64)
+    if !depth_ok {
+        fail ba_edit.err("unsupported WAV depth; expected PCM16/24/32 or float32")
+    }
+    if width > std.u16.MAX.to_u64() {
+        fail ba_edit.err("invalid PCM")
+    }
+    ba_edit.WavHeader {
+        sample_rate: sample_rate,
+        channels: channels16.to_u32(),
+        bits_per_sample: bits_final,
+        bytes_per_sample: width.to_u16(),
+        is_float: is_float,
+        frames: frames,
+        data_start: data_start,
+        data_len: data_len
+    }
+}
+
+priv fn ing_wav_header_opt_file(file: str) -> Option<ba_edit.WavHeader> needs { std.sys.Fs } fails { ba_edit.Error } {
+    let fd = std.sys.Fs.open(file, std.sys.OpenHow.Read) catch {
+        e => fail ba_edit.io_err(e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let file_len = std.sys.Fs.size(fd) catch {
+        e => fail ba_edit.io_err(e)
+    }
+    if file_len < 4u64 {
+        return .None
+    }
+    let head: Vec<u8> = ing_fd_read(fd, 0u64, 4u64)?
+    if !ing_tag4(head.view_of(), 0u64, "RIFF") {
+        return .None
+    }
+    let parsed: Result<ba_edit.WavHeader, ba_edit.Error> = try ing_wav_header_file(fd, file_len)
+    match move parsed {
+        .Ok(h) => .Some(h),
+        .Err(e) => fail ba_edit.err_ctx("invalid WAV header", e)
+    }
+}
+
+priv fn ing_native_wav_frames(file: str) -> Option<u64> needs { std.sys.Fs } fails { ba_edit.Error } {
+    let h_opt = ing_wav_header_opt_file(file)?
+    match move h_opt {
+        .Some(h) => {
+            if h.sample_rate == 48000u32 {
+                .Some(h.frames)
+            } else {
+                .None
+            }
+        },
+        .None => .None
+    }
+}
+
+// ---- Pure-Blood FLAC ----
+
+priv fn ing_flac_err(e: flac.Error) -> ba_edit.Error {
+    let msg: str = match e {
+        .Truncated => "truncated FLAC stream",
+        .Malformed => "malformed FLAC stream",
+        .ChecksumMismatch => "audio checksum mismatch",
+        .Unsupported => "unsupported FLAC stream",
+        .OutputTooLarge => "FLAC output too large",
+        .InvalidInput => "invalid FLAC input"
+    }
+    ba_edit.err(msg)
+}
+
+priv fn ing_flac_too_large(e: flac.Error) -> bool {
+    match e {
+        .OutputTooLarge => true,
+        _ => false
+    }
+}
+
+priv fn ing_skip_id3v2(bytes: [u8]) -> Option<u64> {
+    let at: u64 = 0u64
+    while bytes.len() - at >= 10u64 && ing_tag3(bytes, at, "ID3") {
+        let b6: u64 = bytes[at + 6u64].to_u64()
+        let b7: u64 = bytes[at + 7u64].to_u64()
+        let b8: u64 = bytes[at + 8u64].to_u64()
+        let b9: u64 = bytes[at + 9u64].to_u64()
+        let size: u64 = (b6 << 21u64) | (b7 << 14u64) | (b8 << 7u64) | b9
+        let footer: u64 = if (bytes[at + 5u64] & 0x10u8) != 0u8 { 10u64 } else { 0u64 }
+        let next: u64 = at + 10u64 + size + footer
+        if next > bytes.len() || next < at {
+            return .None
+        }
+        at = next
+    }
+    .Some(at)
+}
+
+priv fn ing_flac_range(bytes: [u8]) -> Option<(u64, u64)> {
+    let start_opt = ing_skip_id3v2(bytes)
+    let start: u64 = match move start_opt {
+        .Some(v) => v,
+        .None => return .None
+    }
+    if start + 4u64 > bytes.len() {
+        return .None
+    }
+    if !ing_tag4(bytes, start, "fLaC") {
+        return .None
+    }
+    let end: u64 = bytes.len()
+    if end - start >= 128u64 && ing_tag3(bytes, end - 128u64, "TAG") {
+        end = end - 128u64
+    }
+    if end < start + 4u64 {
+        return .None
+    }
+    .Some((start, end))
+}
+
+priv fn ing_flac_sample(le: [u8], at: u64, width: u64, denom: f64) -> f32 {
+    let v: u64 = 0u64
+    let i: u64 = width
+    while i > 0u64 {
+        i -= 1u64
+        v = (v << 8u64) | le[at + i].to_u64()
+    }
+    let total_bits: u64 = width * 8u64
+    let sign_bit: u64 = 1u64 << (total_bits - 1u64)
+    let val: i64 = v.to_i64()
+    if (v & sign_bit) != 0u64 {
+        val = val - (1i64 << total_bits.to_i64())
+    }
+    (val.to_f64() / denom).to_f32()
+}
+
+priv fn ing_flac_decode(mut meter: ing_Meter, data: [u8]) -> ba_edit.Wave needs { ba_edit.EditOs } fails { ba_edit.Error } {
+    let info = flac.probe(data) catch {
+        e => fail ing_flac_err(e)
+    }
+    let rate: u32 = info.format.sample_rate
+    let ch_u8: u8 = info.format.channels
+    let channels32: u32 = ch_u8.to_u32()
+    validate(rate, channels32)?
+    let stride = flac.Format.frame_bytes(info.format) catch {
+        e => fail ing_flac_err(e)
+    }
+    let remaining: Option<u64> = ing_meter_remaining(meter)
+    let max_bytes: u64 = if remaining is .Some(rem) {
+        if info.samples_per_channel > 0u64 {
+            if info.samples_per_channel > rem {
+                fail ba_edit.err("meter decode budget exceeded")
+            }
+            ba_edit.checked_mul_u64(info.samples_per_channel, stride)?
+        } else {
+            if stride == 0u64 || rem > std.u64.MAX / stride {
+                std.u64.MAX
+            } else {
+                rem * stride
+            }
+        }
+    } else {
+        if info.samples_per_channel > 0u64 {
+            ba_edit.checked_mul_u64(info.samples_per_channel, stride)?
+        } else {
+            std.u64.MAX
+        }
+    }
+    let audio = flac.decode(data, max_bytes) catch {
+        e => {
+            if remaining is .Some(_) && ing_flac_too_large(e) {
+                fail ba_edit.err("meter decode budget exceeded")
+            }
+            fail ing_flac_err(e)
+        }
+    }
+    let fmt = audio.format
+    let pcm_le: Vec<u8> = audio.pcm_le
+    let bits: u64 = fmt.bits_per_sample.to_u64()
+    let channels: u64 = fmt.channels.to_u64()
+    if bits < 4u64 || bits > 32u64 || channels < 1u64 || channels > 2u64 {
+        fail ba_edit.err("unsupported FLAC stream")
+    }
+    let width: u64 = (bits + 7u64) / 8u64
+    if width == 0u64 {
+        fail ba_edit.err("unsupported FLAC stream")
+    }
+    let total_samples: u64 = pcm_le.len() / width
+    if total_samples % channels != 0u64 {
+        fail ba_edit.err("invalid FLAC PCM")
+    }
+    let frames: u64 = total_samples / channels
+    if frames == 0u64 {
+        fail ba_edit.err("empty or invalid decoded audio")
+    }
+    ing_meter_charge(mut meter, frames)?
+    let denom: f64 = ((1u64 << (bits - 1u64)).to_f64())
+    let cap: u64 = if channels == 1u64 { total_samples * 2u64 } else { total_samples }
+    let pcm = Vec.with_capacity<f32>(cap)
+    let f: u64 = 0u64
+    while f < frames {
+        if channels == 1u64 {
+            let s: f32 = ing_flac_sample(pcm_le.view_of(), f * width, width, denom)
+            pcm.push(s)
+            pcm.push(s)
+        } else {
+            let base: u64 = f * 2u64 * width
+            let l: f32 = ing_flac_sample(pcm_le.view_of(), base, width, denom)
+            let r: f32 = ing_flac_sample(pcm_le.view_of(), base + width, width, denom)
+            pcm.push(l)
+            pcm.push(r)
+        }
+        f += 1u64
+    }
+    ba_edit.Wave {
+        rate: fmt.sample_rate,
+        codec: "flac",
+        pcm: pcm,
+        channels: fmt.channels.to_u32(),
+        support: ba_edit.WavSupport { start: 0u64, end: frames }
+    }
+}
+
+// ---- Ogg page pre-validation (whole checksummed pages + explicit EOS) ----
+
+@overflow(wrap)
+priv fn ing_ogg_crc_byte(crc: u32, byte: u8) -> u32 {
+    let c: u32 = crc ^ (byte.to_u32() << 24u32)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if (c & 0x80000000u32) != 0u32 {
+            c = (c << 1u32) ^ 0x04c11db7u32
+        } else {
+            c = c << 1u32
+        }
+        i += 1u64
+    }
+    c
+}
+
+priv fn ing_ogg_crc_range(crc: u32, bytes: [u8], from: u64, to: u64) -> u32 {
+    let c: u32 = crc
+    let i: u64 = from
+    while i < to {
+        c = ing_ogg_crc_byte(c, bytes[i])
+        i += 1u64
+    }
+    c
+}
+
+@derive(Copy, Eq, Show)
+priv struct ing_OggSerial {
+    serial: u32
+    ended: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct ing_OggInfo {
+    eos_gran: i64
+    multi: bool
+    first_gran: i64
+    first_packets_end: u64
+}
+
+priv fn ing_ogg_vorbis_ident(bytes: [u8], body: u64, avail: u64) -> bool {
+    if avail < 7u64 {
+        return false
+    }
+    if body > bytes.len() || bytes.len() - body < 7u64 {
+        return false
+    }
+    if bytes[body] != 1u8 {
+        return false
+    }
+    let sig: str = "vorbis"
+    let i: u64 = 0u64
+    while i < 6u64 {
+        if bytes[body + 1u64 + i] != sig.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ing_ogg_find(streams: [ing_OggSerial], serial: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < streams.len() {
+        if streams[i].serial == serial {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ing_check_ogg(bytes: [u8]) -> ing_OggInfo fails { ba_edit.Error } {
+    let at: u64 = 0u64
+    let streams = Vec.with_capacity<ing_OggSerial>(4u64)
+    let selected: bool = false
+    let sel_serial: u32 = 0u32
+    let sel_pkt_done: u64 = 0u64
+    let sel_pages: u64 = 0u64
+    let sel_first_found: bool = false
+    let sel_first_gran: i64 = -1i64
+    let sel_first_end: u64 = 0u64
+    let sel_eos_gran: i64 = -1i64
+    let any_ended: bool = false
+    while at < bytes.len() {
+        let rem: u64 = bytes.len() - at
+        if rem < 27u64 {
+            fail ba_edit.err("truncated Ogg header")
+        }
+        if !ing_tag4(bytes, at, "OggS") {
+            fail ba_edit.err("invalid Ogg page")
+        }
+        let nseg: u64 = bytes[at + 26u64].to_u64()
+        if nseg > rem - 27u64 {
+            fail ba_edit.err("truncated Ogg lacing")
+        }
+        let table_end: u64 = at + 27u64 + nseg
+        let size: u64 = table_end
+        let i: u64 = 0u64
+        while i < nseg {
+            size += bytes[at + 27u64 + i].to_u64()
+            i += 1u64
+        }
+        if size > bytes.len() {
+            fail ba_edit.err("truncated Ogg page")
+        }
+        let crc: u32 = 0u32
+        crc = ing_ogg_crc_range(crc, bytes, at, at + 22u64)
+        let z: u64 = 0u64
+        while z < 4u64 {
+            crc = ing_ogg_crc_byte(crc, 0u8)
+            z += 1u64
+        }
+        crc = ing_ogg_crc_range(crc, bytes, at + 26u64, size)
+        let stored: u32 = ba_edit.read_u32_le(bytes, at + 22u64)
+        if crc != stored {
+            fail ba_edit.err("damaged Ogg page")
+        }
+        let flags: u8 = bytes[at + 5u64]
+        let gran: i64 = ba_edit.read_u64_le(bytes, at + 6u64).to_i64()
+        let serial: u32 = ba_edit.read_u32_le(bytes, at + 14u64)
+        let bos: bool = (flags & 2u8) != 0u8
+        let eos: bool = (flags & 4u8) != 0u8
+        let idx_opt = ing_ogg_find(streams.view_of(), serial)
+        match move idx_opt {
+            .Some(idx) => {
+                let st = streams[idx]
+                if st.ended {
+                    fail ba_edit.err("decoder needs to be reset")
+                }
+                if bos {
+                    fail ba_edit.err("decoder needs to be reset")
+                }
+                if eos {
+                    st.ended = true
+                    streams[idx] = st
+                    any_ended = true
+                }
+            },
+            .None => {
+                if any_ended {
+                    fail ba_edit.err("decoder needs to be reset")
+                }
+                if !bos {
+                    fail ba_edit.err("invalid Ogg page")
+                }
+                streams.push(ing_OggSerial { serial: serial, ended: eos })
+                if eos {
+                    any_ended = true
+                }
+                if !selected && nseg > 0u64 {
+                    let l0: u64 = bytes[at + 27u64].to_u64()
+                    let body: u64 = at + 27u64 + nseg
+                    if ing_ogg_vorbis_ident(bytes, body, l0) {
+                        selected = true
+                        sel_serial = serial
+                    }
+                }
+            }
+        }
+        if selected && serial == sel_serial {
+            let completed: u64 = 0u64
+            let si: u64 = 0u64
+            while si < nseg {
+                if bytes[at + 27u64 + si] < 255u8 {
+                    completed += 1u64
+                }
+                si += 1u64
+            }
+            let before: u64 = sel_pkt_done
+            let after: u64 = before + completed
+            let audio_before: u64 = if before > 3u64 { before - 3u64 } else { 0u64 }
+            let audio_after: u64 = if after > 3u64 { after - 3u64 } else { 0u64 }
+            let audio_on_page: u64 = audio_after - audio_before
+            sel_pkt_done = after
+            if audio_on_page > 0u64 {
+                sel_pages += 1u64
+                if !sel_first_found && gran >= 0i64 && !eos {
+                    sel_first_found = true
+                    sel_first_gran = gran
+                    sel_first_end = audio_after
+                }
+            }
+            if eos {
+                sel_eos_gran = gran
+            }
+        }
+        at = size
+    }
+    if streams.is_empty() || !any_ended {
+        fail ba_edit.err("missing Ogg end marker")
+    }
+    let all_ended: bool = true
+    let ei: u64 = 0u64
+    while ei < streams.len() {
+        if !streams[ei].ended {
+            all_ended = false
+        }
+        ei += 1u64
+    }
+    if !all_ended {
+        fail ba_edit.err("missing Ogg end marker")
+    }
+    if !selected || sel_pages == 0u64 {
+        ing_OggInfo {
+            eos_gran: -1i64,
+            multi: false,
+            first_gran: -1i64,
+            first_packets_end: 0u64
+        }
+    } else {
+        ing_OggInfo {
+            eos_gran: sel_eos_gran,
+            multi: sel_first_found,
+            first_gran: sel_first_gran,
+            first_packets_end: sel_first_end
+        }
+    }
+}
+
+// ---- MPEG audio frame validation + Xing/LAME expected sample count ----
+
+priv fn ing_mp3_frame_len_at(d: [u8], at: u64) -> u64 {
+    if at > d.len() || d.len() - at < 4u64 {
+        return 0u64
+    }
+    let h1: u64 = d[at + 1u64].to_u64()
+    let h2: u64 = d[at + 2u64].to_u64()
+    if d[at] != 0xFFu8 || (h1 & 0xE0u64) != 0xE0u64 {
+        return 0u64
+    }
+    let ver: u64 = (h1 >> 3u64) & 3u64
+    let layer: u64 = (h1 >> 1u64) & 3u64
+    let br_idx: u64 = (h2 >> 4u64) & 15u64
+    let sr_idx: u64 = (h2 >> 2u64) & 3u64
+    let pad: u64 = (h2 >> 1u64) & 1u64
+    if ver == 1u64 || layer == 0u64 || br_idx == 0u64 || br_idx == 15u64 || sr_idx == 3u64 {
+        return 0u64
+    }
+    let br_kbps: u64 = 0u64
+    if ver == 3u64 {
+        if layer == 3u64 {
+            let t: [u64; 15] = [0u64, 32u64, 64u64, 96u64, 128u64, 160u64, 192u64, 224u64, 256u64, 288u64, 320u64, 352u64, 384u64, 416u64, 448u64]
+            br_kbps = t[br_idx]
+        } else if layer == 2u64 {
+            let t: [u64; 15] = [0u64, 32u64, 48u64, 56u64, 64u64, 80u64, 96u64, 112u64, 128u64, 160u64, 192u64, 224u64, 256u64, 320u64, 384u64]
+            br_kbps = t[br_idx]
+        } else {
+            let t: [u64; 15] = [0u64, 32u64, 40u64, 48u64, 56u64, 64u64, 80u64, 96u64, 112u64, 128u64, 160u64, 192u64, 224u64, 256u64, 320u64]
+            br_kbps = t[br_idx]
+        }
+    } else {
+        if layer == 3u64 {
+            let t: [u64; 15] = [0u64, 32u64, 48u64, 56u64, 64u64, 80u64, 96u64, 112u64, 128u64, 144u64, 160u64, 176u64, 192u64, 224u64, 256u64]
+            br_kbps = t[br_idx]
+        } else {
+            let t: [u64; 15] = [0u64, 8u64, 16u64, 24u64, 32u64, 40u64, 48u64, 56u64, 64u64, 80u64, 96u64, 112u64, 128u64, 144u64, 160u64]
+            br_kbps = t[br_idx]
+        }
+    }
+    if br_kbps == 0u64 {
+        return 0u64
+    }
+    let sr0: u64 = if sr_idx == 0u64 { 44100u64 } else if sr_idx == 1u64 { 48000u64 } else { 32000u64 }
+    let sr: u64 = if ver == 3u64 { sr0 } else if ver == 2u64 { sr0 / 2u64 } else { sr0 / 4u64 }
+    let bitrate: u64 = br_kbps * 1000u64
+    let flen: u64 = if layer == 3u64 {
+        ((12u64 * bitrate) / sr + pad) * 4u64
+    } else if layer == 2u64 {
+        (144u64 * bitrate) / sr + pad
+    } else if ver == 3u64 {
+        (144u64 * bitrate) / sr + pad
+    } else {
+        (72u64 * bitrate) / sr + pad
+    }
+    if flen < 4u64 {
+        return 0u64
+    }
+    flen
+}
+
+priv fn ing_mp3_frame_complete(frame: [u8]) -> bool {
+    let flen: u64 = ing_mp3_frame_len_at(frame, 0u64)
+    flen != 0u64 && flen == frame.len()
+}
+
+priv fn ing_aac_frame_complete(frame: [u8]) -> bool {
+    if frame.len() < 7u64 {
+        return false
+    }
+    if frame[0u64] != 0xFFu8 || (frame[1u64] & 0xF0u8) != 0xF0u8 {
+        return false
+    }
+    if (frame[1u64] & 0x06u8) != 0u8 {
+        return false
+    }
+    let flen: u64 = ((frame[3u64] & 0x03u8).to_u64() << 11u64)
+        | (frame[4u64].to_u64() << 3u64)
+        | (frame[5u64].to_u64() >> 5u64)
+    flen == frame.len()
+}
+
+priv fn ing_need(at: u64, n: u64, end: u64) -> () fails { ba_edit.Error } {
+    if end < at || end - at < n {
+        fail ba_edit.err("truncated tag")
+    }
+}
+
+priv fn ing_be32_at(d: [u8], at: u64, end: u64) -> u32 fails { ba_edit.Error } {
+    ing_need(at, 4u64, end)?
+    ba_edit.read_u32_be(d, at)
+}
+
+priv fn ing_mp3_info_expected(bytes: [u8], frame_start: u64, frame_len: u64) -> Option<u64> fails { ba_edit.Error } {
+    let h1: u64 = bytes[frame_start + 1u64].to_u64()
+    let layer: u64 = (h1 >> 1u64) & 3u64
+    if layer != 1u64 {
+        return .None
+    }
+    let ver: u64 = (h1 >> 3u64) & 3u64
+    let mono: bool = ((bytes[frame_start + 3u64] >> 6u8) & 3u8) == 3u8
+    let side: u64 = if ver == 3u64 {
+        if mono { 17u64 } else { 32u64 }
+    } else {
+        if mono { 9u64 } else { 17u64 }
+    }
+    let frame_end: u64 = frame_start + frame_len
+    let offset: u64 = frame_start + 4u64 + side
+    ing_need(offset, 8u64, frame_end)?
+    if !ing_tag4(bytes, offset, "Xing") && !ing_tag4(bytes, offset, "Info") {
+        return .None
+    }
+    let has_crc: bool = (bytes[frame_start + 1u64] & 1u8) == 0u8
+    let zi: u64 = frame_start + 4u64 + (if has_crc { 2u64 } else { 0u64 })
+    while zi < offset {
+        if bytes[zi] != 0u8 {
+            return .None
+        }
+        zi += 1u64
+    }
+    let flags: u32 = ing_be32_at(bytes, offset + 4u64, frame_end)?
+    let pos: u64 = offset + 8u64
+    let num_frames: Option<u32> = .None
+    if (flags & 1u32) != 0u32 {
+        let nf: u32 = ing_be32_at(bytes, pos, frame_end)?
+        num_frames = .Some(nf)
+        pos += 4u64
+    }
+    if (flags & 2u32) != 0u32 {
+        ing_need(pos, 4u64, frame_end)?
+        pos += 4u64
+    }
+    if (flags & 4u32) != 0u32 {
+        ing_need(pos, 100u64, frame_end)?
+        pos += 100u64
+    }
+    if (flags & 8u32) != 0u32 {
+        ing_need(pos, 4u64, frame_end)?
+        pos += 4u64
+    }
+    if frame_end - pos < 24u64 {
+        return .None
+    }
+    let is_lame: bool = ing_tag4(bytes, pos, "LAME") || ing_tag4(bytes, pos, "Lavf") || ing_tag4(bytes, pos, "Lavc")
+    let trim_at: u64 = pos + 21u64
+    let trim: u32 = (bytes[trim_at].to_u32() << 16u32)
+        | (bytes[trim_at + 1u64].to_u32() << 8u32)
+        | bytes[trim_at + 2u64].to_u32()
+    let delay: u64 = 0u64
+    let padding: u64 = 0u64
+    if is_lame {
+        delay = 529u64 + (trim >> 12u32).to_u64()
+        let raw_pad: u64 = (trim & 0xfffu32).to_u64()
+        if raw_pad > 529u64 {
+            padding = raw_pad - 529u64
+        }
+    }
+    match num_frames {
+        .Some(nf) => {
+            let per_frame: u64 = if ver == 3u64 { 1152u64 } else { 576u64 }
+            let total: u64 = nf.to_u64() * per_frame
+            let discard: u64 = delay + padding
+            if total >= discard {
+                .Some(total - discard)
+            } else {
+                .Some(0u64)
+            }
+        },
+        .None => .None
+    }
+}
+
+priv fn ing_mp3_expected_inner(bytes: [u8]) -> Option<u64> fails { ba_edit.Error } {
+    let start_opt = ing_skip_id3v2(bytes)
+    let start: u64 = match move start_opt {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let p: u64 = start
+    while p + 4u64 <= bytes.len() {
+        let flen: u64 = ing_mp3_frame_len_at(bytes, p)
+        if flen != 0u64 && p + flen <= bytes.len() {
+            return ing_mp3_info_expected(bytes, p, flen)?
+        }
+        p += 1u64
+    }
+    .None
+}
+
+priv fn ing_mp3_expected(bytes: [u8]) -> Option<u64> {
+    let r: Result<Option<u64>, ba_edit.Error> = try ing_mp3_expected_inner(bytes)
+    match move r {
+        .Ok(v) => v,
+        .Err(_) => .None
+    }
+}
+
+priv fn ing_trailing_ok(bytes: [u8], codec: str, frame: [u8]) -> bool {
+    if codec == "mp3" {
+        if !ing_mp3_frame_complete(frame) {
+            return false
+        }
+    } else if codec == "aac" {
+        if !ing_aac_frame_complete(frame) {
+            return false
+        }
+    }
+    let end: u64 = bytes.len()
+    if end >= 128u64 && ing_tag3(bytes, end - 128u64, "TAG") {
+        end = end - 128u64
+    }
+    ing_ends_with(bytes, 0u64, end, frame)
+}
+
+// ---- Minimal ISOBMFF track lookup for M4A edit lists ----
+
+priv fn ing_mp4_box_at(d: [u8], pos: u64, to: u64) -> (u64, u64, u64) fails { ba_edit.Error } {
+    if pos >= to || to - pos < 8u64 {
+        fail ba_edit.err("truncated box header")
+    }
+    let s32: u32 = ba_edit.read_u32_be(d, pos)
+    let size: u64 = 0u64
+    let head: u64 = 8u64
+    if s32 == 1u32 {
+        if to - pos < 16u64 {
+            fail ba_edit.err("truncated box header")
+        }
+        size = ba_edit.read_u64_be(d, pos + 8u64)
+        head = 16u64
+    } else if s32 == 0u32 {
+        size = to - pos
+    } else if s32 >= 8u32 {
+        size = s32.to_u64()
+    } else {
+        fail ba_edit.err("bad box size ${s32}")
+    }
+    if size < head || size > to - pos {
+        fail ba_edit.err("box runs past its parent")
+    }
+    (pos + 4u64, pos + head, pos + size)
+}
+
+priv fn ing_mp4_find(d: [u8], from: u64, to: u64, tag: str) -> Option<(u64, u64)> fails { ba_edit.Error } {
+    if from > to || to > d.len() {
+        fail ba_edit.err("box runs past its parent")
+    }
+    let pos: u64 = from
+    while pos < to {
+        let bx = ing_mp4_box_at(d, pos, to)?
+        if ing_tag4(d, bx.0, tag) {
+            return .Some((bx.1, bx.2))
+        }
+        pos = bx.2
+    }
+    .None
+}
+
+priv fn ing_m4a_track_info(bytes: [u8]) -> (u32, u64) fails { ba_edit.Error } {
+    let moov_opt = ing_mp4_find(bytes, 0u64, bytes.len(), "moov")?
+    let moov_body: u64 = 0u64
+    let moov_end: u64 = 0u64
+    match move moov_opt {
+        .Some(r) => {
+            moov_body = r.0
+            moov_end = r.1
+        },
+        .None => fail ba_edit.err("missing moov")
+    }
+    let pos: u64 = moov_body
+    while pos < moov_end {
+        let bx = ing_mp4_box_at(bytes, pos, moov_end)?
+        if ing_tag4(bytes, bx.0, "trak") {
+            let tkhd_opt = ing_mp4_find(bytes, bx.1, bx.2, "tkhd")?
+            let th_start: u64 = 0u64
+            let th_end: u64 = 0u64
+            match move tkhd_opt {
+                .Some(r) => {
+                    th_start = r.0
+                    th_end = r.1
+                },
+                .None => fail ba_edit.err("missing tkhd")
+            }
+            let th_len: u64 = th_end - th_start
+            if th_len == 0u64 {
+                fail ba_edit.err("empty tkhd")
+            }
+            let version: u8 = bytes[th_start]
+            if version > 1u8 {
+                fail ba_edit.err("bad tkhd version")
+            }
+            let id_off: u64 = 12u64 + version.to_u64() * 8u64
+            if th_len < id_off + 4u64 {
+                fail ba_edit.err("truncated at ${th_start}")
+            }
+            let track_id: u32 = ba_edit.read_u32_be(bytes, th_start + id_off)
+            let mdia_opt = ing_mp4_find(bytes, bx.1, bx.2, "mdia")?
+            let mdia_start: u64 = 0u64
+            let mdia_end: u64 = 0u64
+            match move mdia_opt {
+                .Some(r) => {
+                    mdia_start = r.0
+                    mdia_end = r.1
+                },
+                .None => fail ba_edit.err("missing mdia")
+            }
+            let hdlr_opt = ing_mp4_find(bytes, mdia_start, mdia_end, "hdlr")?
+            let hb_start: u64 = 0u64
+            let hb_end: u64 = 0u64
+            match move hdlr_opt {
+                .Some(r) => {
+                    hb_start = r.0
+                    hb_end = r.1
+                },
+                .None => fail ba_edit.err("missing hdlr")
+            }
+            if hb_end - hb_start >= 12u64 && ing_tag4(bytes, hb_start + 8u64, "soun") {
+                let minf_opt = ing_mp4_find(bytes, mdia_start, mdia_end, "minf")?
+                let minf_start: u64 = 0u64
+                let minf_end: u64 = 0u64
+                match move minf_opt {
+                    .Some(r) => {
+                        minf_start = r.0
+                        minf_end = r.1
+                    },
+                    .None => fail ba_edit.err("missing minf")
+                }
+                let stbl_opt = ing_mp4_find(bytes, minf_start, minf_end, "stbl")?
+                let stbl_start: u64 = 0u64
+                let stbl_end: u64 = 0u64
+                match move stbl_opt {
+                    .Some(r) => {
+                        stbl_start = r.0
+                        stbl_end = r.1
+                    },
+                    .None => fail ba_edit.err("missing stbl")
+                }
+                let stts_opt = ing_mp4_find(bytes, stbl_start, stbl_end, "stts")?
+                let stts_start: u64 = 0u64
+                let stts_end: u64 = 0u64
+                match move stts_opt {
+                    .Some(r) => {
+                        stts_start = r.0
+                        stts_end = r.1
+                    },
+                    .None => fail ba_edit.err("missing stts")
+                }
+                let stts_len: u64 = stts_end - stts_start
+                if stts_len < 8u64 {
+                    fail ba_edit.err("truncated stts")
+                }
+                let entries: u32 = ba_edit.read_u32_be(bytes, stts_start + 4u64)
+                let need: u64 = 8u64 + entries.to_u64() * 8u64
+                if need > stts_len {
+                    fail ba_edit.err("truncated stts")
+                }
+                let total: u64 = 0u64
+                let i: u64 = 0u64
+                while i < entries.to_u64() {
+                    let ebase: u64 = stts_start + 8u64 + i * 8u64
+                    let count: u32 = ba_edit.read_u32_be(bytes, ebase)
+                    let delta: u32 = ba_edit.read_u32_be(bytes, ebase + 4u64)
+                    let prod: u64 = ba_edit.checked_mul_u64(count.to_u64(), delta.to_u64())?
+                    total = ba_edit.checked_add_u64(total, prod)?
+                    i += 1u64
+                }
+                return (track_id, total)
+            }
+        }
+        pos = bx.2
+    }
+    fail ba_edit.err("missing M4A audio track")
+}
+
+// ---- Compressed audio via libba_media (MP3, AAC, M4A, Ogg Vorbis) ----
+
+priv struct ing_VorbisState {
+    multi: bool
+    eos_gran: i64
+    first_gran: i64
+    first_end: u64
+    packets_done: u64
+    resolved: bool
+    target_known: bool
+    target: u64
+    retained: u64
+    pending: Vec<f32>
+}
+
+priv fn ing_vorbis_init(info: ing_OggInfo) -> ing_VorbisState {
+    let st = ing_VorbisState {
+        multi: info.multi,
+        eos_gran: info.eos_gran,
+        first_gran: info.first_gran,
+        first_end: info.first_packets_end,
+        packets_done: 0u64,
+        resolved: false,
+        target_known: false,
+        target: 0u64,
+        retained: 0u64,
+        pending: Vec.new<f32>()
+    }
+    if !info.multi {
+        st.resolved = true
+        if info.eos_gran >= 0i64 {
+            st.target_known = true
+            st.target = info.eos_gran.to_u64()
+        }
+    }
+    st
+}
+
+priv fn ing_push_frames(mut dst: Vec<f32>, src: [f32], channels: u64, frames: u64) {
+    if channels == 1u64 {
+        let j: u64 = 0u64
+        while j < frames {
+            let s: f32 = src[j]
+            dst.push(s)
+            dst.push(s)
+            j += 1u64
+        }
+    } else {
+        let total: u64 = frames * 2u64
+        let j: u64 = 0u64
+        while j < total {
+            dst.push(src[j])
+            j += 1u64
+        }
+    }
+}
+
+priv fn ing_vorbis_emit(
+    mut st: ing_VorbisState,
+    mut meter: ing_Meter,
+    mut pcm: Vec<f32>,
+    src: [f32],
+    channels: u64,
+    frames: u64
+) -> () needs { ba_edit.EditOs } fails { ba_edit.Error } {
+    let keep: u64 = if st.target_known {
+        if st.retained >= st.target {
+            0u64
+        } else {
+            let room: u64 = st.target - st.retained
+            if frames < room { frames } else { room }
+        }
+    } else {
+        frames
+    }
+    if keep == 0u64 {
+        return
+    }
+    ing_meter_charge(mut meter, keep)?
+    ing_push_frames(mut pcm, src, channels, keep)
+    st.retained += keep
+}
+
+priv fn ing_vorbis_resolve(
+    mut st: ing_VorbisState,
+    mut meter: ing_Meter,
+    mut pcm: Vec<f32>
+) -> () needs { ba_edit.EditOs } fails { ba_edit.Error } {
+    let first_samples: u64 = st.pending.len() / 2u64
+    let fg: u64 = if st.first_gran >= 0i64 { st.first_gran.to_u64() } else { 0u64 }
+    let origin: u64 = 0u64
+    let lead: u64 = 0u64
+    if fg > first_samples {
+        origin = fg - first_samples
+    } else {
+        lead = first_samples - fg
+    }
+    let target: u64 = if st.eos_gran >= 0i64 && st.eos_gran.to_u64() >= origin {
+        st.eos_gran.to_u64() - origin
+    } else {
+        0u64
+    }
+    st.target_known = true
+    st.target = target
+    st.resolved = true
+    let avail: u64 = first_samples - lead
+    let keep: u64 = if avail < target { avail } else { target }
+    if keep > 0u64 {
+        ing_meter_charge(mut meter, keep)?
+        let off: u64 = lead * 2u64
+        let count: u64 = keep * 2u64
+        {
+            let src = st.pending.view_of()
+            let j: u64 = 0u64
+            while j < count {
+                pcm.push(src[off + j])
+                j += 1u64
+            }
+        }
+    }
+    st.retained = keep
+    st.pending.clear()
+}
+
+priv fn ing_audio_run(
+    mut dec: ba_edit.codec.AudioDecoder,
+    mut meter: ing_Meter,
+    bytes: [u8],
+    m4a: bool,
+    info: ing_OggInfo
+) -> ba_edit.Wave needs { ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let codec: str = if dec.codec_id == ba_edit.codec.MEDIA_CODEC_ID_MP3 {
+        "mp3"
+    } else if dec.codec_id == ba_edit.codec.MEDIA_CODEC_ID_AAC {
+        "aac"
+    } else if dec.codec_id == ba_edit.codec.MEDIA_CODEC_ID_FLAC {
+        "flac"
+    } else if dec.codec_id == ba_edit.codec.MEDIA_CODEC_ID_VORBIS {
+        "vorbis"
+    } else {
+        fail ba_edit.err("unsupported audio codec")
+    }
+    let vorbis: bool = codec == "vorbis"
+    let expected: Option<u64> = if codec == "mp3" {
+        ing_mp3_expected(bytes)
+    } else {
+        .None
+    }
+    let cap_hint: u64 = if expected is .Some(n) {
+        if n < 8000000u64 { n } else { 8000000u64 }
+    } else {
+        0u64
+    }
+    let pcm = Vec.with_capacity<f32>(2u64 * cap_hint)
+    let spec_rate: u32 = 0u32
+    let spec_channels: u32 = 0u32
+    let have_spec: bool = false
+    let vorbis_skip_first: bool = vorbis
+    let vst = ing_vorbis_init(info)
+    let last: Option<Vec<u8>> = .None
+    loop {
+        let next_opt = ba_edit.codec.AudioDecoder.next(mut dec)?
+        match move next_opt {
+            .Some(a) => {
+                if (a.flags & 1i32) != 0i32 || a.decode_errors != 0i32 {
+                    fail ba_edit.err("corrupt ${codec} packet")
+                }
+                let rate: u32 = a.sample_rate.to_u32()
+                let channels: u32 = a.channels.to_u32()
+                validate(rate, channels)?
+                if !have_spec {
+                    have_spec = true
+                    spec_rate = rate
+                    spec_channels = channels
+                } else if spec_rate != rate || spec_channels != channels {
+                    fail ba_edit.err("audio format changed mid-stream")
+                }
+                let ch: u64 = channels.to_u64()
+                let frames: u64 = a.pcm.len() / ch
+                if vorbis {
+                    vst.packets_done += 1u64
+                    if vorbis_skip_first {
+                        vorbis_skip_first = false
+                    } else if vst.multi && !vst.resolved {
+                        ing_push_frames(mut vst.pending, a.pcm.view_of(), ch, frames)
+                    } else {
+                        ing_vorbis_emit(mut vst, mut meter, mut pcm, a.pcm.view_of(), ch, frames)?
+                    }
+                    if vst.multi && !vst.resolved && vst.packets_done >= vst.first_end {
+                        ing_vorbis_resolve(mut vst, mut meter, mut pcm)?
+                    }
+                } else {
+                    ing_meter_charge(mut meter, frames)?
+                    ing_push_frames(mut pcm, a.pcm.view_of(), ch, frames)
+                }
+                if !m4a && (codec == "mp3" || codec == "aac") {
+                    if !a.last_pkt.is_empty() {
+                        last = .Some(a.last_pkt.clone())
+                    }
+                }
+            },
+            .None => break
+        }
+    }
+    if !have_spec {
+        fail ba_edit.err("no audio packets")
+    }
+    if vorbis && vst.multi && !vst.resolved {
+        ing_vorbis_resolve(mut vst, mut meter, mut pcm)?
+    }
+    if pcm.is_empty() {
+        fail ba_edit.err("empty or invalid decoded audio")
+    }
+    let fi: u64 = 0u64
+    while fi < pcm.len() {
+        if !std.f32.is_finite(pcm[fi]) {
+            fail ba_edit.err("empty or invalid decoded audio")
+        }
+        fi += 1u64
+    }
+    let rate: u32 = spec_rate
+    if expected is .Some(n0) {
+        if n0 > 0u64 {
+            let frames: u64 = pcm.len() / 2u64
+            if frames < n0 {
+                fail ba_edit.err("truncated ${codec} audio")
+            }
+            pcm.truncate(n0 * 2u64)
+        }
+    }
+    if m4a {
+        let track = ing_m4a_track_info(bytes)?
+        let id: u32 = track.0
+        let track_frames: u64 = track.1
+        if track_frames > 0u64 {
+            let frames: u64 = pcm.len() / 2u64
+            if frames < track_frames {
+                fail ba_edit.err("truncated aac audio")
+            }
+            pcm.truncate(track_frames * 2u64)
+        }
+        let edit_opt = ba_edit.mp4.audio_edit(bytes, id, rate)?
+        match move edit_opt {
+            .Some(e) => {
+                let start: u64 = e.0
+                let len: u64 = e.1
+                let frames: u64 = pcm.len() / 2u64
+                if !(start < frames && len > 0u64) {
+                    fail ba_edit.err("empty M4A edit")
+                }
+                if start > 0u64 {
+                    let from: u64 = start * 2u64
+                    let shifted = Vec.with_capacity<f32>(pcm.len() - from)
+                    let pi: u64 = from
+                    while pi < pcm.len() {
+                        shifted.push(pcm[pi])
+                        pi += 1u64
+                    }
+                    pcm = shifted
+                }
+                let avail: u64 = pcm.len() / 2u64
+                if avail > len {
+                    pcm.truncate(len * 2u64)
+                }
+            },
+            .None => {}
+        }
+    }
+    if !m4a && (codec == "mp3" || codec == "aac") {
+        match move last {
+            .Some(frame) => {
+                if !ing_trailing_ok(bytes, codec, frame.view_of()) {
+                    fail ba_edit.err("truncated ${codec} frame or unexpected trailing data")
+                }
+            },
+            .None => {}
+        }
+    }
+    if vorbis && vst.target_known {
+        let cur: u64 = pcm.len() / 2u64
+        if cur > vst.target {
+            pcm.truncate(vst.target * 2u64)
+        }
+    }
+    if pcm.is_empty() {
+        fail ba_edit.err("empty or invalid decoded audio")
+    }
+    let out_frames: u64 = pcm.len() / 2u64
+    ba_edit.Wave {
+        rate: rate,
+        codec: codec,
+        pcm: pcm,
+        channels: spec_channels,
+        support: ba_edit.WavSupport { start: 0u64, end: out_frames }
+    }
+}
+
+priv fn ing_tmp_cleanup(dir: str, file: str) needs { ba_edit.EditOs } {
+    let r1 = try ba_edit.os_remove_file_if_exists(file)
+    match move r1 {
+        .Ok(_) => {},
+        .Err(_) => {}
+    }
+    let r2 = try ba_edit.os_remove_dir_all(dir)
+    match move r2 {
+        .Ok(_) => {},
+        .Err(_) => {}
+    }
+}
+
+priv fn ing_compressed(
+    mut meter: ing_Meter,
+    bytes: [u8]
+) -> ba_edit.Wave needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let info: ing_OggInfo = if bytes.len() >= 4u64 && ing_tag4(bytes, 0u64, "OggS") {
+        ing_check_ogg(bytes)?
+    } else {
+        ing_OggInfo {
+            eos_gran: -1i64,
+            multi: false,
+            first_gran: -1i64,
+            first_packets_end: 0u64
+        }
+    }
+    let flac_opt = ing_flac_range(bytes)
+    match move flac_opt {
+        .Some(r) => {
+            let data: [u8] = bytes[r.0..r.1]
+            return ing_flac_decode(mut meter, data)?
+        },
+        .None => {}
+    }
+    let m4a: bool = bytes.len() >= 8u64 && ing_tag4(bytes, 4u64, "ftyp")
+    let tmp_dir: str = ba_edit.os_mkdtemp(ba_edit.os_temp_dir(), "baku-ingest-")?
+    let tmp_file: str = ba_edit.path_join(tmp_dir.clone(), "audio.bin")
+    defer {
+        ing_tmp_cleanup(tmp_dir.clone(), tmp_file.clone())
+    }
+    std.sys.Fs.write(tmp_file.clone(), bytes.to_vec()) catch {
+        e => fail ba_edit.io_err(e)
+    }
+    let dec = ba_edit.codec.AudioDecoder.open(tmp_file.clone())?
+    let r: Result<ba_edit.Wave, ba_edit.Error> = try ing_audio_run(mut dec, mut meter, bytes, m4a, info)
+    ba_edit.codec.AudioDecoder.close(mut dec)
+    r?
+}
+
+priv fn ing_decode(mut meter: ing_Meter, bytes: [u8]) -> ba_edit.Wave needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let wave: ba_edit.Wave = if bytes.len() >= 4u64 && ing_tag4(bytes, 0u64, "RIFF") {
+        let h = ba_edit.wav_probe_header(bytes)?
+        ing_meter_charge(mut meter, h.frames)?
+        let d = ba_edit.wav_decode(bytes)?
+        ing_wave_from_wav(move d)
+    } else {
+        let r: Result<ba_edit.Wave, ba_edit.Error> = try ing_compressed(mut meter, bytes)
+        match move r {
+            .Ok(w) => w,
+            .Err(e) => fail ba_edit.err_ctx(
+                "invalid or unsupported audio (expected WAV, MP3, AAC/M4A, FLAC or Ogg Vorbis)",
+                e
+            )
+        }
+    }
+    if wave.rate != 48000u32 {
+        let frames_src: u64 = wave.pcm.len() / 2u64
+        let extra: u64 = ba_edit.u128_mul_div_ceil(frames_src, 48000u64, wave.rate.to_u64())?
+        ing_meter_charge(mut meter, extra)?
+        let out = ba_edit.resample.to_48k(wave.pcm.view_of(), wave.rate)?
+        wave.pcm = out
+    }
+    let frames_out: u64 = wave.pcm.len() / 2u64
+    wave.support = ba_edit.WavSupport { start: 0u64, end: frames_out }
+    wave
+}
+
+priv fn ing_cache_unpack(id: str, data: [u8]) -> Option<ba_edit.Wave> {
+    if data.len() < 64u64 {
+        return .None
+    }
+    let proof: [u8] = data[0u64..64u64]
+    let payload: [u8] = data[64u64..]
+    let digest: str = ba_edit.sha256_hex(payload)
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(ba_edit.j_str(id.clone()))
+    items.push(ba_edit.j_str(digest.clone()))
+    let sig: str = ba_edit.j_key("cache:v1", ba_edit.j_arr(move items))
+    if !ing_proof_eq(sig, proof) {
+        return .None
+    }
+    let r: Result<ba_edit.Wave, ba_edit.Error> = try ing_wave_unpack(payload)
+    match move r {
+        .Ok(w) => .Some(w),
+        .Err(_) => .None
+    }
+}
+
+priv fn ing_normalized(
+    p: ba_edit.Project,
+    bytes: [u8],
+    hash: str
+) -> ba_edit.Wave needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let id: str = ba_edit.j_key("audio:stereo48:v1", ba_edit.j_str(hash.clone()))
+    let dir: str = ba_edit.path_join(p.state.clone(), "objects")
+    let file: str = ba_edit.path_join(dir.clone(), id.clone())
+    let _ = p.local(file.clone())?
+    let cached_opt: Option<Vec<u8>> = {
+        let r = try std.sys.Fs.read(file.clone())
+        r.ok()
+    }
+    match move cached_opt {
+        .Some(data) => {
+            let hit: Option<ba_edit.Wave> = ing_cache_unpack(id.clone(), data.view_of())
+            match move hit {
+                .Some(w) => return w,
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    let m = ing_Meter { id: 0u64, budget: .None }
+    let w = ing_decode(mut m, bytes)?
+    let payload: Vec<u8> = ing_wave_pack(w)?
+    let digest: str = ba_edit.sha256_hex(payload.view_of())
+    ba_edit.cache.put(p.state.clone(), id.clone(), digest, payload.view_of())?
+    w
+}
+
+pub fn length(
+    p: ba_edit.Project,
+    file: str,
+    hash: str
+) -> u64 needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let native_opt = ing_native_wav_frames(file)?
+    match move native_opt {
+        .Some(frames) => frames,
+        .None => {
+            let pcm: Vec<f32> = pinned(p, file, hash)?
+            pcm.len() / 2u64
+        }
+    }
+}
+
+pub fn inspect_with_budget(
+    p: ba_edit.Project,
+    file: str,
+    mut budget: Option<u64>
+) -> ba_edit.Wave needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let metered: bool = budget.is_some() || p.meter_budget_id != 0u64
+    let meter = ing_meter_new(p, budget)
+    if metered {
+        let bytes: Vec<u8> = p.read_local(file, std.u64.MAX)?
+        let w = ing_decode(mut meter, bytes.view_of())?
+        if meter.id == 0u64 {
+            budget = meter.budget
+        }
+        return w
+    }
+    let hdr_opt = ing_wav_header_opt_file(file)?
+    match move hdr_opt {
+        .Some(h) => {
+            if h.sample_rate == 48000u32 {
+                let d = ba_edit.wav_decode_streamed(file, h)?
+                return ing_wave_from_wav(move d)
+            }
+        },
+        .None => {}
+    }
+    let bytes: Vec<u8> = std.sys.Fs.read(file) catch {
+        e => fail ba_edit.io_err(e)
+    }
+    let hash: str = ba_edit.sha256_hex(bytes.view_of())
+    ing_normalized(p, bytes.view_of(), hash)?
+}
+
+pub fn inspect(p: ba_edit.Project, file: str) -> ba_edit.Wave needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let budget: Option<u64> = if p.meter_budget_id != 0u64 { .None } else { ing_budget_of(p) }
+    inspect_with_budget(p, file, mut budget)?
+}
+
+pub fn pinned_with_budget(
+    p: ba_edit.Project,
+    file: str,
+    hash: str,
+    mut budget: Option<u64>
+) -> Vec<f32> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let bytes: Vec<u8> = p.read_local(file, std.u64.MAX)?
+    let actual: str = ba_edit.sha256_hex(bytes.view_of())
+    if actual != hash {
+        fail ba_edit.err("changed audio: ${file}")
+    }
+    let metered: bool = budget.is_some() || p.meter_budget_id != 0u64
+    if metered {
+        let meter = ing_meter_new(p, budget)
+        let w = ing_decode(mut meter, bytes.view_of())?
+        if meter.id == 0u64 {
+            budget = meter.budget
+        }
+        return ing_wave_pcm(move w)
+    }
+    if bytes.len() >= 4u64 && ing_tag4(bytes.view_of(), 0u64, "RIFF") {
+        let h = ba_edit.wav_probe_header(bytes.view_of()) catch {
+            e => fail ba_edit.err_ctx("invalid WAV header", e)
+        }
+        if h.sample_rate == 48000u32 {
+            let d = ba_edit.wav_decode(bytes.view_of())?
+            let w = ing_wave_from_wav(move d)
+            return ing_wave_pcm(move w)
+        }
+    }
+    let w = ing_normalized(p, bytes.view_of(), hash)?
+    ing_wave_pcm(move w)
+}
+
+pub fn pinned(p: ba_edit.Project, file: str, hash: str) -> Vec<f32> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let budget: Option<u64> = if p.meter_budget_id != 0u64 { .None } else { ing_budget_of(p) }
+    pinned_with_budget(p, file, hash, mut budget)?
+}
+
+pub fn decode_audio_48k_stereo_path(path: str) -> Vec<f32> needs { std.sys.Fs, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { ba_edit.Error } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch {
+        e => fail ba_edit.err_ctx("read ${path}", ba_edit.io_err(e))
+    }
+    let meter = ing_Meter { id: 0u64, budget: .None }
+    let w = ing_decode(mut meter, bytes.view_of())?
+    ing_wave_pcm(move w)
+}
+
+namespace ba_edit
+
+pub fn decode_audio_48k_stereo(path: str) -> Vec<f32> needs { std.sys.Fs, EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    ba_edit.ingest.decode_audio_48k_stereo_path(path)?
+}
+

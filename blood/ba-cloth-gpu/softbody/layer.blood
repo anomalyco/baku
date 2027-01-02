@@ -1,0 +1,728 @@
+namespace ba_cloth_gpu.softbody.layer
+
+// First thickness mode of a bonded incompressible layer. A material cell
+// deforms by F = [s 0 u; 0 s v; 0 0 l], s = l^(-1/2). Thus det F = 1 and
+// the Neo-Hookean energy density is G/2 (u^2 + v^2 + l^2 + 2/l - 3).
+// Extra in-plane restraint is orthotropic; a tension-only fibre family
+// recruits in negative y. All coordinates are in the moving anchor frame.
+// Unlike the general tet solver this reduction can replay each cell's
+// entire load history in one invocation, with no inter-cell barriers.
+
+@derive(Copy, Show)
+pub struct Layer {
+    /// Effective shear length in m, shear modulus Pa, density kg/m^3, damping ratio.
+    pub material: [f32; 4]
+    /// Additional x/y linear modulus, symmetric cubic envelope modulus and
+    /// negative-y cubic fibre modulus, all as multiples of shear modulus.
+    pub envelope: [f32; 4]
+    /// Acceleration in the modelled pose (m/s^2), parallel support / tangent stiffness.
+    pub reference: [f32; 4]
+    /// Support's target offset (m) from that pose, and maximum outward
+    /// displacement (m) at contact; use f32.MAX for free space.
+    pub support: [f32; 4]
+}
+
+@derive(Copy, Show)
+pub struct Response {
+    /// Translation of outer face (m), in-plane stretch relative to measured pose.
+    pub motion: [f32; 4]
+    /// Add xyz to recover unloaded point (m); w is unloaded in-plane stretch.
+    pub unload: [f32; 4]
+    /// Relative velocity (m/s); w = current normal stretch relative to unloaded.
+    pub velocity: [f32; 4]
+}
+
+/// Backend mode values shared with the FFI raw entry points.
+/// 0 prefers the GPU and falls back to the CPU; 1 forces the CPU;
+/// 2 requires the GPU and never falls back.
+pub const BA_SOFT_AUTO: u32 = 0u32
+pub const BA_SOFT_FORCE_CPU: u32 = 1u32
+pub const BA_SOFT_REQUIRE_GPU: u32 = 2u32
+
+// Smallest binary32 normal stretch strictly above the compression pole at -1
+// (-1 + EPSILON * 0.5). A physical layer cannot have negative thickness, so
+// contact limits are clamped here to keep an extreme load from driving through
+// the singularity.
+priv const sbl_MIN_STRAIN: f32 = -0.99999994f32
+
+// Guarded Newton/bisection is strictly bounded so a shader or worker can never
+// spin on degenerate coefficients or an extreme impulse.
+priv const sbl_MAX_ROOT_ITERS: u64 = 64u64
+
+// Solve the monotone scalar constitutive law in strain coordinates, including
+// Newmark's effective stiffness. The safeguarded Newton iteration is bounded
+// and falls back to bisection inside the monotone bracket, so it always
+// terminates with a finite value. The linear term alone brackets the root;
+// compression has a pole at -1. The normal and shear paths preserve the exact
+// IEEE-754 operation order of the shader and reference implementation.
+priv fn sbl_root_done(normal: bool, x: f32) -> f32 {
+    if normal && x <= -1.0f32 {
+        sbl_MIN_STRAIN
+    } else {
+        x
+    }
+}
+
+priv fn sbl_root(rhs: f32, linear: f32, shear: f32, cubic: f32, normal: bool) -> f32 {
+    if rhs == 0.0f32 {
+        return 0.0f32
+    }
+    let bound = rhs / linear
+    if !std.f32.is_finite(bound) {
+        if normal && bound == std.f32.NEG_INFINITY {
+            return sbl_MIN_STRAIN
+        }
+        return bound
+    }
+    if !normal && cubic == 0.0f32 {
+        return bound
+    }
+    let lo = if normal {
+        std.f32.max(std.f32.min(bound, 0.0f32), -1.0f32)
+    } else {
+        std.f32.min(bound, 0.0f32)
+    }
+    let hi = std.f32.max(bound, 0.0f32)
+    let x0 = if normal {
+        rhs / (linear + 2.0f32 * shear)
+    } else {
+        rhs / linear
+    }
+    let x = x0
+    if !(x > lo && x < hi) {
+        x = lo + (hi - lo) * 0.5f32
+        if !(x > lo && x < hi) {
+            return sbl_root_done(normal, x)
+        }
+    }
+    for _ in 0u64..sbl_MAX_ROOT_ITERS {
+        let l = 1.0f32 + x
+        // l - 1/l^2 = x + x(l+1)/l^2, avoids cancellation near zero.
+        let n = if normal {
+            shear / (l * l)
+        } else {
+            0.0f32
+        }
+        let k = cubic * x * x
+        let error = if normal {
+            (linear + k + n * (l + 1.0f32)) * x - rhs
+        } else {
+            (linear + k) * x - rhs
+        }
+        if !std.f32.is_finite(error) {
+            let mid = lo + (hi - lo) * 0.5f32
+            if !(mid > lo && mid < hi) {
+                return sbl_root_done(normal, x)
+            }
+            x = mid
+            continue
+        }
+        if std.f32.abs(error) <= 2.0f32 * std.f32.EPSILON * std.f32.abs(rhs) {
+            return sbl_root_done(normal, x)
+        }
+        if error < 0.0f32 {
+            lo = x
+        } else {
+            hi = x
+        }
+        let derivative = if normal {
+            linear + 3.0f32 * k + 2.0f32 * n / l
+        } else {
+            linear + 3.0f32 * k
+        }
+        let next = x - error / derivative
+        x = if next > lo && next < hi {
+            next
+        } else {
+            lo + (hi - lo) * 0.5f32
+        }
+        if !(x > lo && x < hi) {
+            return sbl_root_done(normal, x)
+        }
+    }
+    let mid = lo + (hi - lo) * 0.5f32
+    let chosen = if mid > lo && mid < hi && std.f32.is_finite(mid) {
+        mid
+    } else if std.f32.is_finite(x) {
+        x
+    } else {
+        lo
+    }
+    sbl_root_done(normal, chosen)
+}
+
+priv fn sbl_cubic(axis: u64, rhs: f32, cub_sym: f32, cub_neg: f32) -> f32 {
+    if axis == 1u64 && rhs < 0.0f32 {
+        cub_neg
+    } else {
+        cub_sym
+    }
+}
+
+priv fn sbl_stiffness(
+    x: f32,
+    axis: u64,
+    normal: bool,
+    eff: f32,
+    g: f32,
+    cub_sym: f32,
+    cub_neg: f32,
+) -> f32 {
+    if !std.f32.is_finite(x) || std.f32.abs(x) > 8.0f32 || (normal && 1.0f32 + x <= 0.05f32) {
+        return std.f32.INFINITY
+    }
+    let l = 1.0f32 + x
+    let k = 3.0f32 * sbl_cubic(axis, x, cub_sym, cub_neg) * x * x
+    let n = if normal {
+        2.0f32 * g / (l * l * l)
+    } else {
+        0.0f32
+    }
+    let small = eff + (if normal {
+        2.0f32 * g
+    } else {
+        0.0f32
+    })
+    (eff + k + n) / small
+}
+
+priv fn sbl_solve_axis(
+    axis: u64,
+    normal: bool,
+    p: Layer,
+    h: f32,
+    g: f32,
+    zeta: f32,
+    loads: [[f32; 4]],
+    mut out: Response,
+) {
+    let linear = if normal {
+        g
+    } else {
+        g * (1.0f32 + p.envelope[axis])
+    }
+    let tangent = if normal { 3.0f32 * g } else { linear }
+    let cub_sym = g * p.envelope[2u64]
+    let cub_neg = g * (p.envelope[2u64] + p.envelope[3u64])
+    let ref_load = p.reference[axis] / h
+    let measured = sbl_root(
+        ref_load,
+        linear,
+        g,
+        sbl_cubic(axis, ref_load, cub_sym, cub_neg),
+        normal,
+    )
+    let support = tangent * p.reference[3u64]
+    let bias = support * (measured + p.support[axis] / h)
+    let damping = 2.0f32 * zeta * std.f32.sqrt(tangent + support)
+    let eff = linear + support
+    // A contact limit may only stop outward motion; never let it push the
+    // normal strain through the incompressibility pole at -1.
+    let limit = if normal {
+        std.f32.max(measured + p.support[3u64] / h, sbl_MIN_STRAIN)
+    } else {
+        std.f32.INFINITY
+    }
+    let first = loads[0u64][axis]
+    let strain = 0.0f32
+    let speed = 0.0f32
+    let acceleration = 0.0f32
+    let settled = true
+    for i in 0u64..loads.len() {
+        let load = loads[i]
+        if load[axis] != first {
+            settled = false
+        }
+        if settled && load[3u64] > 0.0f32 {
+            continue
+        }
+        let dt = load[3u64]
+        // First sample is settled. Thereafter average acceleration
+        // (Newmark beta=1/4, gamma=1/2); dt belongs to the load, not display fps.
+        let predicted_normal = strain + dt * (speed + 0.25f32 * dt * acceleration)
+        let v_normal = speed + 0.5f32 * dt * acceleration
+        // Far outside the physical operating regime the nonlinear stiffness
+        // can make the explicit-frequency range of average acceleration
+        // unstable at a coarse dt. Fall back to L-stable backward Euler only
+        // when the local tangent exceeds the small-strain tangent by a wide
+        // margin (or the strain leaves its finite physical envelope); normal
+        // and published loads keep the exact bitwise average-acceleration path.
+        let stiff_strain = sbl_stiffness(strain, axis, normal, eff, g, cub_sym, cub_neg)
+        let stiff_pred = sbl_stiffness(predicted_normal, axis, normal, eff, g, cub_sym, cub_neg)
+        let use_be = dt > 0.0f32
+            && (stiff_strain > 4096.0f32
+                || stiff_pred > 4096.0f32
+                || ((std.f32.abs(predicted_normal - strain) > 1.0f32)
+                    && (stiff_strain > 16.0f32 || stiff_pred > 16.0f32)))
+        let rate = if dt > 0.0f32 {
+            if use_be {
+                1.0f32 / dt
+            } else {
+                2.0f32 / dt
+            }
+        } else {
+            0.0f32
+        }
+        let predicted = if use_be { strain + dt * speed } else { predicted_normal }
+        let v = if use_be { speed } else { v_normal }
+        let k = rate * (rate + damping)
+        let rhs = load[axis] / h + bias + k * predicted - damping * v
+        let next0 = sbl_root(rhs, eff + k, g, sbl_cubic(axis, rhs, cub_sym, cub_neg), normal)
+        let next = if normal { std.f32.min(next0, limit) } else { next0 }
+        acceleration = rate * rate * (next - predicted)
+        speed = v + rate * (next - predicted)
+        if normal && next >= limit && speed > 0.0f32 {
+            speed = 0.0f32
+            acceleration = 0.0f32
+        }
+        strain = next
+    }
+    out.motion[axis] = h * (strain - measured)
+    out.unload[axis] = (-h) * measured
+    out.velocity[axis] = h * speed
+    if normal {
+        out.motion[3u64] = std.f32.sqrt((1.0f32 + measured) / (1.0f32 + strain))
+        out.unload[3u64] = std.f32.sqrt(1.0f32 + measured)
+        out.velocity[3u64] = 1.0f32 + strain
+    }
+}
+
+priv fn sbl_cpu(p: Layer, loads: [[f32; 4]]) -> Response {
+    let h = p.material[0u64]
+    let mu = p.material[1u64]
+    let rho = p.material[2u64]
+    let zeta = p.material[3u64]
+    let g = mu / (rho * h * h)
+    let out = Response {
+        motion: [0.0f32; 4],
+        unload: [0.0f32; 4],
+        velocity: [0.0f32; 4],
+    }
+    sbl_solve_axis(0u64, false, p, h, g, zeta, loads, mut out)
+    sbl_solve_axis(1u64, false, p, h, g, zeta, loads, mut out)
+    sbl_solve_axis(2u64, true, p, h, g, zeta, loads, mut out)
+    out
+}
+
+priv fn sbl_valid_cell(c: Layer, row: [[f32; 4]]) -> bool {
+    if row.len() == 0u64 {
+        return false
+    }
+    let h = c.material[0u64]
+    let mu = c.material[1u64]
+    let rho = c.material[2u64]
+    let zeta = c.material[3u64]
+    if !(std.f32.is_finite(h)
+        && std.f32.is_finite(mu)
+        && std.f32.is_finite(rho)
+        && std.f32.is_finite(zeta)
+        && h > 0.0f32
+        && mu > 0.0f32
+        && rho > 0.0f32
+        && zeta >= 0.0f32)
+    {
+        return false
+    }
+    let g = mu / (rho * h * h)
+    if !(std.f32.is_finite(g) && g > 0.0f32) {
+        return false
+    }
+    if !(std.f32.is_finite(c.envelope[0u64])
+        && std.f32.is_finite(c.envelope[1u64])
+        && std.f32.is_finite(c.envelope[2u64])
+        && std.f32.is_finite(c.envelope[3u64])
+        && c.envelope[0u64] >= 0.0f32
+        && c.envelope[1u64] >= 0.0f32
+        && c.envelope[2u64] >= 0.0f32
+        && c.envelope[3u64] >= 0.0f32
+        && std.f32.is_finite(c.reference[0u64])
+        && std.f32.is_finite(c.reference[1u64])
+        && std.f32.is_finite(c.reference[2u64])
+        && std.f32.is_finite(c.reference[3u64])
+        && c.reference[3u64] >= 0.0f32
+        && std.f32.is_finite(c.support[0u64])
+        && std.f32.is_finite(c.support[1u64])
+        && std.f32.is_finite(c.support[2u64])
+        && std.f32.is_finite(c.support[3u64]))
+    {
+        return false
+    }
+    let first = row[0u64]
+    if !(std.f32.is_finite(first[0u64])
+        && std.f32.is_finite(first[1u64])
+        && std.f32.is_finite(first[2u64])
+        && first[3u64] == 0.0f32)
+    {
+        return false
+    }
+    for i in 1u64..row.len() {
+        let v = row[i]
+        if !(std.f32.is_finite(v[0u64])
+            && std.f32.is_finite(v[1u64])
+            && std.f32.is_finite(v[2u64])
+            && std.f32.is_finite(v[3u64])
+            && v[3u64] > 0.0f32)
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sbl_valid_response(r: Response) -> bool {
+    if !(r.velocity[3u64] > 0.0f32 && r.unload[3u64] > 0.0f32) {
+        return false
+    }
+    for i in 0u64..4u64 {
+        if !std.f32.is_finite(r.motion[i])
+            || !std.f32.is_finite(r.unload[i])
+            || !std.f32.is_finite(r.velocity[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sbl_all_valid(responses: [Response]) -> bool {
+    for i in 0u64..responses.len() {
+        if !sbl_valid_response(responses[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sbl_validate_all(cells: [Layer], loads: [[f32; 4]], stride: u64) -> bool {
+    if stride == 0u64 {
+        return false
+    }
+    for i in 0u64..cells.len() {
+        let start = i * stride
+        if start + stride > loads.len() {
+            return false
+        }
+        let row = loads[start..start + stride]
+        if !sbl_valid_cell(cells[i], row) {
+            return false
+        }
+    }
+    true
+}
+
+// Deterministic sequential evaluation in input order reproduces the reference
+// worker output and first-error ordering without requiring a task runtime.
+priv fn sbl_solve_cpu_rows(
+    cells: [Layer],
+    loads: [[f32; 4]],
+    stride: u64,
+) -> Vec<Response> fails { LayerError } {
+    let out = Vec.with_capacity<Response>(cells.len())
+    for i in 0u64..cells.len() {
+        let start = i * stride
+        let row = loads[start..start + stride]
+        let c = cells[i]
+        if !sbl_valid_cell(c, row) {
+            fail LayerError.InvalidInput("invalid layer material or load history")
+        }
+        let r = sbl_cpu(c, row)
+        if !sbl_valid_response(r) {
+            fail LayerError.InvalidInput("layer collapsed or load outside numeric range")
+        }
+        out.push(r)
+    }
+    out
+}
+
+/// Typed failure for `solve_checked`, distinguishing caller input errors from
+/// GPU or runtime failures so FFI callers can report accurate status codes.
+@derive(Eq, Show)
+pub enum LayerError {
+    /// Empty or non-rectangular history, invalid material/load values, or a
+    /// load that collapses the layer outside numeric range.
+    InvalidInput(str)
+    /// GPU device acquisition, allocation/OOM, read-back, or worker failure.
+    Runtime(str)
+}
+
+priv fn sbl_error_message(e: LayerError) -> str {
+    match e {
+        .InvalidInput(msg) => "${msg}"
+        .Runtime(msg) => "${msg}"
+    }
+}
+
+/// CPU-only solve of a rectangular cell-major history with a precomputed stride.
+pub fn solve_cpu(
+    cells: [Layer],
+    loads: [[f32; 4]],
+    stride: u64,
+) -> Vec<Response> fails { LayerError } {
+    if cells.len() == 0u64 || loads.len() == 0u64 || stride == 0u64 {
+        fail LayerError.InvalidInput("expected a nonempty rectangular layer history")
+    }
+    if cells.len() > std.u64.MAX / stride {
+        fail LayerError.InvalidInput("expected a nonempty rectangular layer history")
+    }
+    if loads.len() != cells.len() * stride {
+        fail LayerError.InvalidInput("expected a nonempty rectangular layer history")
+    }
+    sbl_solve_cpu_rows(cells, loads, stride)?
+}
+
+/// CPU-only solve of a rectangular cell-major history without a GPU effect.
+pub fn solve_checked_cpu(
+    cells: [Layer],
+    loads: [[f32; 4]],
+) -> Vec<Response> fails { LayerError } {
+    if cells.len() == 0u64 || loads.len() == 0u64 {
+        fail LayerError.InvalidInput("expected a nonempty rectangular layer history")
+    }
+    if loads.len() % cells.len() != 0u64 {
+        fail LayerError.InvalidInput("expected a nonempty rectangular layer history")
+    }
+    let stride = loads.len() / cells.len()
+    sbl_solve_cpu_rows(cells, loads, stride)?
+}
+
+priv fn sbl_pack_layers(cells: [Layer], start: u64, count: u64) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(count * 16u64)
+    for j in 0u64..count {
+        let c = cells[start + j]
+        for axis in 0u64..4u64 {
+            out.push(std.f32.to_bits(c.material[axis]))
+        }
+        for axis in 0u64..4u64 {
+            out.push(std.f32.to_bits(c.envelope[axis]))
+        }
+        for axis in 0u64..4u64 {
+            out.push(std.f32.to_bits(c.reference[axis]))
+        }
+        for axis in 0u64..4u64 {
+            out.push(std.f32.to_bits(c.support[axis]))
+        }
+    }
+    out
+}
+
+priv fn sbl_pack_loads(loads: [[f32; 4]], start: u64, count: u64) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(count * 4u64)
+    for j in 0u64..count {
+        let load = loads[start + j]
+        out.push(std.f32.to_bits(load[0u64]))
+        out.push(std.f32.to_bits(load[1u64]))
+        out.push(std.f32.to_bits(load[2u64]))
+        out.push(std.f32.to_bits(load[3u64]))
+    }
+    out
+}
+
+priv fn sbl_append_responses(mut out: Vec<Response>, words: [u32], count: u64) {
+    for i in 0u64..count {
+        let base = i * 12u64
+        out.push(Response {
+            motion: [
+                std.f32.from_bits(words[base]),
+                std.f32.from_bits(words[base + 1u64]),
+                std.f32.from_bits(words[base + 2u64]),
+                std.f32.from_bits(words[base + 3u64]),
+            ],
+            unload: [
+                std.f32.from_bits(words[base + 4u64]),
+                std.f32.from_bits(words[base + 5u64]),
+                std.f32.from_bits(words[base + 6u64]),
+                std.f32.from_bits(words[base + 7u64]),
+            ],
+            velocity: [
+                std.f32.from_bits(words[base + 8u64]),
+                std.f32.from_bits(words[base + 9u64]),
+                std.f32.from_bits(words[base + 10u64]),
+                std.f32.from_bits(words[base + 11u64]),
+            ],
+        })
+    }
+}
+
+// Each cell receives the same number of local specific force samples
+// (gravity minus carrier acceleration, xyz m/s^2, elapsed seconds w).
+// Cell-major. The first sample has zero dt. No scene or previous call needed.
+pub fn solve(
+    cells: [Layer],
+    loads: [[f32; 4]],
+    force_cpu: bool,
+) -> Vec<Response> needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let result = try { solve_checked(cells, loads, force_cpu)? } catch {
+        e => fail ba_cloth_gpu.err(sbl_error_message(e))
+    }
+    result
+}
+
+/// Like `solve`, returning a typed `LayerError` separating invalid inputs
+/// from GPU/runtime failures. In auto mode (`!force_cpu`), GPU acquisition,
+/// allocation/OOM, adapter-limit, and read-back errors fall back to CPU after
+/// inputs have been validated.
+pub fn solve_checked(
+    cells: [Layer],
+    loads: [[f32; 4]],
+    force_cpu: bool,
+) -> Vec<Response> needs { graphics.gpu.Gpu } fails { LayerError } {
+    let mode = if force_cpu { BA_SOFT_FORCE_CPU } else { BA_SOFT_AUTO }
+    solve_checked_mode(cells, loads, mode)?
+}
+
+/// Like `solve_checked` with an explicit backend mode:
+/// `BA_SOFT_AUTO` prefers the GPU and falls back on failure,
+/// `BA_SOFT_FORCE_CPU` skips the GPU entirely, and
+/// `BA_SOFT_REQUIRE_GPU` never falls back: an unavailable GPU or any GPU
+/// error is returned as `LayerError.Runtime`.
+pub fn solve_checked_mode(
+    cells: [Layer],
+    loads: [[f32; 4]],
+    mode: u32,
+) -> Vec<Response> needs { graphics.gpu.Gpu } fails { LayerError } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_cloth_gpu.KernelCache.new()
+    solve_checked_mode_with(mut runner, mut cache, cells, loads, mode)?
+}
+
+/// Explicit-backend entry point using a caller-owned runner and kernel cache.
+pub fn solve_checked_mode_with(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    cells: [Layer],
+    loads: [[f32; 4]],
+    mode: u32,
+) -> Vec<Response> needs { graphics.gpu.Gpu } fails { LayerError } {
+    if cells.len() == 0u64 || loads.len() == 0u64 {
+        fail LayerError.InvalidInput("expected a nonempty rectangular layer history")
+    }
+    if loads.len() % cells.len() != 0u64 {
+        fail LayerError.InvalidInput("expected a nonempty rectangular layer history")
+    }
+    let stride = loads.len() / cells.len()
+    if mode == BA_SOFT_AUTO {
+        if !sbl_validate_all(cells, loads, stride) {
+            fail LayerError.InvalidInput("invalid layer material or load history")
+        }
+        let output = try { sbl_gpu(mut runner, mut cache, cells, loads, stride)? } catch {
+            _ => sbl_solve_cpu_rows(cells, loads, stride)?
+        }
+        if !sbl_all_valid(output.view_of()) {
+            fail LayerError.InvalidInput("layer collapsed or load outside numeric range")
+        }
+        return output
+    }
+    if mode == BA_SOFT_FORCE_CPU {
+        return sbl_solve_cpu_rows(cells, loads, stride)?
+    }
+    if mode == BA_SOFT_REQUIRE_GPU {
+        if !sbl_validate_all(cells, loads, stride) {
+            fail LayerError.InvalidInput("invalid layer material or load history")
+        }
+        let output = try { sbl_gpu(mut runner, mut cache, cells, loads, stride)? } catch {
+            e => fail LayerError.Runtime("GPU layer backend failed: ${e.message}")
+        }
+        if !sbl_all_valid(output.view_of()) {
+            fail LayerError.InvalidInput("layer collapsed or load outside numeric range")
+        }
+        return output
+    }
+    fail LayerError.InvalidInput("invalid layer backend mode")
+}
+
+priv fn sbl_gpu(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    cells: [Layer],
+    loads: [[f32; 4]],
+    stride: u64,
+) -> Vec<Response> needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let sig = cache.ensure_prog(
+        mut runner,
+        "cloth.layer.solve",
+        ba_cloth_gpu.prog_layer_solve(),
+        ba_cloth_gpu.PW_LAYER_SOLVE,
+        ba_cloth_gpu.MSL_LAYER_SOLVE,
+        ba_cloth_gpu.SPV_LAYER_SOLVE_B64,
+    )?
+    let scope = cache.alloc_scope("softlayer")
+    defer { let _ = runner.remove_prefix(scope.clone()) }
+    let params_name = "${scope}params"
+    let loads_name = "${scope}loads"
+    let output_name = "${scope}output"
+    let caps = graphics.gpu.Gpu.capabilities()
+    let max_binding = ba_cloth_gpu.storage_limit(caps)
+    let raw_wg = caps.max_compute_workgroups_per_dim
+    if raw_wg == 0u32 || stride == 0u64 || stride > std.u32.MAX.to_u64() {
+        fail ba_cloth_gpu.err("layer batch exceeds adapter limits")
+    }
+    let max_wg = if raw_wg > graphics.dispatch.MAX_GROUPS {
+        graphics.dispatch.MAX_GROUPS.to_u64()
+    } else {
+        raw_wg.to_u64()
+    }
+    let stride_u32 = stride.to_u32()
+    let row_bytes = if stride > std.u64.MAX / 16u64 {
+        std.u64.MAX
+    } else {
+        stride * 16u64
+    }
+    if max_wg == 0u64 || row_bytes > max_binding || 64u64 > max_binding || 48u64 > max_binding {
+        fail ba_cloth_gpu.err("layer batch exceeds adapter limits")
+    }
+    let max_cells_by_buf = std.num.min(
+        max_binding / row_bytes,
+        std.num.min(max_binding / 64u64, max_binding / 48u64),
+    )
+    let max_cells_by_idx = std.u32.MAX.to_u64() / stride
+    let max_cells_by_wg = max_wg * max_wg * 64u64
+    let chunk_cells = std.num.min(
+        std.num.min(max_cells_by_buf, max_cells_by_idx),
+        std.num.min(max_cells_by_wg, cells.len()),
+    )
+    if chunk_cells == 0u64 {
+        fail ba_cloth_gpu.err("layer batch exceeds adapter limits")
+    }
+    let result = Vec.with_capacity<Response>(cells.len())
+    let cell_start = 0u64
+    while cell_start < cells.len() {
+        let count = std.num.min(chunk_cells, cells.len() - cell_start)
+        let load_start = cell_start * stride
+        let load_count = count * stride
+        let params_bytes = count * 64u64
+        let input_bytes = load_count * 16u64
+        let output_bytes = count * 48u64
+        ba_cloth_gpu.check_u32_words(params_bytes, "layer params buffer")?
+        ba_cloth_gpu.check_u32_words(input_bytes, "layer loads buffer")?
+        ba_cloth_gpu.check_u32_words(output_bytes, "layer output buffer")?
+        let params_words = sbl_pack_layers(cells, cell_start, count)
+        let load_words = sbl_pack_loads(loads, load_start, load_count)
+        ba_cloth_gpu.runner_write_ungenerated(mut runner, params_name, params_words.view_of())
+        ba_cloth_gpu.runner_write_ungenerated(mut runner, loads_name, load_words.view_of())
+        let list = graphics.dispatch.List {}
+        let params_id = ba_cloth_gpu.push_input(mut list, params_name, params_bytes)
+        let loads_id = ba_cloth_gpu.push_input(mut list, loads_name, input_bytes)
+        let output_id = ba_cloth_gpu.push_output(mut list, output_name, output_bytes)
+        let groups = ba_cloth_gpu.div_ceil_u64(count, 64u64)
+        let gx = std.num.min(groups, max_wg)
+        let gy = ba_cloth_gpu.div_ceil_u64(groups, gx)
+        let meta_words: Vec<u32> = [
+            count.to_u32(),
+            stride_u32,
+            (gx * 64u64).to_u32(),
+            0u32,
+        ]
+        let extent = graphics.dispatch.Extent.Groups { x: gx.to_u32(), y: gy.to_u32(), z: 1u32 }
+        let slots: Vec<ba_cloth_gpu.SlotBind> = [
+            ba_cloth_gpu.sb_ro_f(0u32, params_id),
+            ba_cloth_gpu.sb_ro_f(1u32, loads_id),
+            ba_cloth_gpu.sb_rw_f_out(0u32, output_id),
+        ]
+        ba_cloth_gpu.push_dispatch(mut list, sig, extent, meta_words.view_of(), slots.view_of())?
+        ba_cloth_gpu.runner_run(mut runner, list)?
+        let out_words = ba_cloth_gpu.runner_read(runner, output_name)?
+        sbl_append_responses(mut result, out_words.view_of(), count)
+        cell_start = cell_start + count
+    }
+    result
+}

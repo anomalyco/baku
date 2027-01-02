@@ -1,6 +1,6 @@
 namespace ba_cli
 
-// Direct (zero-BaHostApi, zero-hotload_shim.c) Blood 0.0.28 script compiler and
+// Direct (zero-BaHostApi, zero-hotload_shim.c) Blood 0.0.30 script compiler and
 // BLAKE3 artifact cache.
 //
 // Compiles `.blood` scripts (`pub fn run(s: baku.Scene) ...`) into C-ABI shared
@@ -9,13 +9,13 @@ namespace ba_cli
 // Warm cache hits verify the `.verified-blood` stamp and return with zero
 // subprocess spawns.
 
-pub const EXPECTED_BLOOD_VERSION: str = "0.0.28"
+pub const EXPECTED_BLOOD_VERSION: str = "0.0.30"
 pub const BLOOD_CACHE_SUBDIR: str = "blood-cache"
 pub const BLOOD_COMPILE_CACHE_SUBDIR: str = "blood-compile-cache"
 
 pub const MISSING_EXT_FIX_HINT: str = "Install the missing extension into ~/.local/share/baku/extensions/ or <project>/.baku/extensions/, or set BA_EXTENSIONS_DIR to its directory. Run `ba guide --list` to inspect installed extensions (or `ba farm ext add <id> --source <path|url>` for farm workers)."
 
-/// Produce a concise, actionable `fix_hint` for a Blood 0.0.28 compile diagnostic.
+/// Produce a concise, actionable `fix_hint` for a Blood 0.0.30 compile diagnostic.
 pub fn blood_compile_fix_hint(diagnostics: str) -> str {
     let lower = std.text.ascii_lower_str(diagnostics)
     if lower.contains("is not installed") && lower.contains("extension") {
@@ -67,7 +67,7 @@ pub fn blood_compile_fix_hint(diagnostics: str) -> str {
     {
         return "Type mismatch: Blood requires explicit numeric suffixes (`0u32`, `1.0`) and conversions (`.to_f32()`, `.to_u32()`) with no implicit int/float coercion. See `ba guide blood` or the `blood` skill."
     }
-    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood 0.0.28 syntax and SDK signatures."
+    "Fix the Blood compile error at the reported line and column; run `ba guide blood` or consult the `blood` skill for Blood 0.0.30 syntax and SDK signatures."
 }
 pub const DIRECT_WS_SUBDIR: str = "ws-direct"
 pub const DIRECT_LOCK_NAME: str = "compiler-direct.lock"
@@ -207,7 +207,7 @@ pub fn generate_direct_entry(ns: str, abi_tag: u64) -> str {
 }
 
 pub fn decode_os_arch_bsl(raw: [u8]) -> str {
-    let items = ba_bridge.decode_bsl(raw)
+    let items = ba_host.decode_bsl(raw)
     if items.len() >= 2 && !items[0].is_empty() && !items[1].is_empty() {
         "${items[0]}-${items[1]}"
     } else {
@@ -452,7 +452,7 @@ fn push_unique_dir(mut dirs: Vec<str>, dir: str) {
 /// Mirror `ba_ext::native_v2::default_search_dirs(&[], project_cwd)` without
 /// adding a new host-bridge FFI entry point.
 fn default_ext_search_dirs(project_cwd: str) -> Vec<str>
-    needs { ba_bridge.Bridge, std.sys.Env }
+    needs { ba_host.HostOs, std.sys.Env }
 {
     let dirs = Vec.new<str>()
     let sep = if std.os.windows() { ";" } else { ":" }
@@ -470,10 +470,11 @@ fn default_ext_search_dirs(project_cwd: str) -> Vec<str>
     }
     let cwd = if !project_cwd.is_empty() {
         project_cwd.clone()
-    } else if rt_current_dir() == 0 {
-        ba_bridge.take_out_str()
     } else {
-        ""
+        match ba_host.current_dir() {
+            .Some(d) => d
+            .None => "".clone()
+        }
     }
     if !cwd.is_empty() {
         push_unique_dir(mut dirs, std.path.join(std.path.join(cwd, ".baku"), "extensions"))
@@ -807,7 +808,7 @@ fn write_text_checked(path: str, content: str) needs { std.sys.Fs } fails { Comp
     }
 }
 
-fn write_stamp_atomic(target_path: str, content: str) needs { ba_bridge.Bridge, std.sys.Fs } {
+fn write_stamp_atomic(target_path: str, content: str) needs { ba_host.HostOs, std.sys.Fs } {
     let seed = std.sys.Fs.temp_seed("stamp")
     let tmp_path = "${target_path}.tmp."
     std.text.push_i64(mut tmp_path, seed.0.to_i64())
@@ -826,15 +827,15 @@ fn write_stamp_atomic(target_path: str, content: str) needs { ba_bridge.Bridge, 
 }
 
 fn write_stamp_atomic_locked(cache_dir: str, target_path: str, content: str)
-    needs { ba_bridge.Bridge, std.sys.Fs }
+    needs { ba_host.HostOs, std.sys.Fs }
 {
     let lock_path = std.path.join(cache_dir, DIRECT_LOCK_NAME)
-    let lock_handle = rt_file_lock_acquire(std.bytes.of_str(lock_path))
-    if lock_handle < 0 {
-        return
+    let lock_handle = match ba_host.file_lock_acquire(lock_path.clone()) {
+        .Ok(h) => h
+        .Err(_) => return
     }
     write_stamp_atomic(target_path, content)
-    rt_file_lock_release(lock_handle)
+    let _ = ba_host.file_lock_release(lock_handle)
 }
 
 fn mkdir_all_checked(path: str) needs { std.sys.Fs } fails { CompileFailure } {
@@ -858,26 +859,32 @@ fn strip_win_verbatim(p: str) -> str {
     p.clone()
 }
 
-fn canonicalize_or(path: str) -> str needs { ba_bridge.Bridge } {
-    if rt_canonicalize(std.bytes.of_str(path)) == 0 {
-        let c = ba_bridge.take_out_str()
-        if !c.is_empty() {
-            return strip_win_verbatim(c)
+fn canonicalize_or(path: str) -> str needs { ba_host.HostOs } {
+    match ba_host.canonicalize(path.clone()) {
+        .Some(c) => {
+            if !c.is_empty() {
+                return strip_win_verbatim(c)
+            }
         }
+        .None => {}
     }
     strip_win_verbatim(path)
 }
 
-fn is_exec_file(path: str) -> bool needs { ba_bridge.Bridge } {
-    rt_is_executable(std.bytes.of_str(path)) > 0
+fn is_exec_file(path: str) -> bool needs { ba_host.HostOs } {
+    ba_host.is_executable(path)
 }
 
-fn file_stamp_of(path: str) -> str needs { ba_bridge.Bridge, std.sys.Fs } {
-    if rt_file_stamp(std.bytes.of_str(path)) == 0 {
-        let s = ba_bridge.take_out_str()
-        if !s.is_empty() {
+fn file_stamp_of(path: str) -> str needs { ba_host.HostOs, std.sys.Fs } {
+    match ba_host.file_stamp(path.clone()) {
+        .Some(st) => {
+            let s = ""
+            std.text.push_u64(mut s, st.0)
+            s.push("|")
+            std.text.push_u64(mut s, st.1)
             return s
         }
+        .None => {}
     }
     try {
         let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
@@ -924,7 +931,7 @@ fn home_dir_env() -> Option<str> needs { std.sys.Env } {
     .None
 }
 
-fn blood_version_fix_hint() -> str needs { ba_bridge.Bridge, std.sys.Env } {
+fn blood_version_fix_hint() -> str needs { ba_host.HostOs, std.sys.Env } {
     let exe_name = "blood${std.os.EXE_SUFFIX}"
     let default_dir = "~/.local/share/blood-${EXPECTED_BLOOD_VERSION}"
     if home_dir_env() is .Some(home) {
@@ -937,7 +944,7 @@ fn blood_version_fix_hint() -> str needs { ba_bridge.Bridge, std.sys.Env } {
     "Expected blood ${EXPECTED_BLOOD_VERSION}. Set BLOOD=/path/to/${exe_name} (or BA_BLOOD_BIN=/path/to/${exe_name}), or prepend ${default_dir} to PATH."
 }
 
-pub fn discover_blood() -> str needs { ba_bridge.Bridge, std.sys.Env } fails { CompileFailure } {
+pub fn discover_blood() -> str needs { ba_host.HostOs, std.sys.Env } fails { CompileFailure } {
     let exe_name = "blood${std.os.EXE_SUFFIX}"
     let env_keys = Vec.new<str>()
     env_keys.push("BAKU_BLOOD")
@@ -956,14 +963,17 @@ pub fn discover_blood() -> str needs { ba_bridge.Bridge, std.sys.Env } fails { C
         }
     }
 
-    if rt_current_exe() == 0 {
-        let cur = canonicalize_or(ba_bridge.take_out_str())
-        if parent_dir_opt(cur) is .Some(dir) {
-            let cand = std.path.join(dir, exe_name)
-            if is_exec_file(cand) {
-                return canonicalize_or(cand)
+    match ba_host.current_exe() {
+        .Some(exe_raw) => {
+            let cur = canonicalize_or(exe_raw)
+            if parent_dir_opt(cur) is .Some(dir) {
+                let cand = std.path.join(dir, exe_name)
+                if is_exec_file(cand) {
+                    return canonicalize_or(cand)
+                }
             }
         }
+        .None => {}
     }
 
     if std.os.windows() {
@@ -1011,7 +1021,7 @@ pub fn discover_blood() -> str needs { ba_bridge.Bridge, std.sys.Env } fails { C
 }
 
 pub fn discover_libba_ffi(dll_ext: str) -> (str, str)
-    needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env }
+    needs { ba_host.HostOs, std.sys.Fs, std.sys.Env }
     fails { CompileFailure }
 {
     let lib_name = if std.os.windows() { "ba_ffi.dll.lib" } else { "libba_ffi.${dll_ext}" }
@@ -1030,15 +1040,18 @@ pub fn discover_libba_ffi(dll_ext: str) -> (str, str)
     }
 
     let cands = Vec.new<str>()
-    if rt_current_exe() == 0 {
-        let cur = canonicalize_or(ba_bridge.take_out_str())
-        if parent_dir_opt(cur) is .Some(exe_dir) {
-            if parent_dir_opt(exe_dir) is .Some(prefix) {
-                cands.push(std.path.join(prefix, "lib"))
+    match ba_host.current_exe() {
+        .Some(exe_raw) => {
+            let cur = canonicalize_or(exe_raw)
+            if parent_dir_opt(cur) is .Some(exe_dir) {
+                if parent_dir_opt(exe_dir) is .Some(prefix) {
+                    cands.push(std.path.join(prefix, "lib"))
+                }
+                cands.push(std.path.join(exe_dir, "lib"))
+                cands.push(exe_dir)
             }
-            cands.push(std.path.join(exe_dir, "lib"))
-            cands.push(exe_dir)
         }
+        .None => {}
     }
 
     for dir in cands {
@@ -1057,15 +1070,15 @@ pub fn discover_libba_ffi(dll_ext: str) -> (str, str)
     }
 }
 
-fn verify_blood_version(blood_bin: str) needs { ba_bridge.Bridge, std.sys.Env } fails { CompileFailure } {
+fn verify_blood_version(blood_bin: str) needs { ba_host.HostOs, std.sys.Env } fails { CompileFailure } {
     let argv = Vec.new<str>()
     argv.push(blood_bin.clone())
     argv.push("--version")
-    let argv_bsl = ba_bridge.encode_bsl(argv)
-    let empty_env = ba_bridge.encode_bsl(Vec.new<str>())
-    let rc = rt_run_process(argv_bsl, std.bytes.of_str(""), empty_env)
-    let out_str = ba_bridge.take_out_str()
-    let err_str = ba_bridge.take_err_str()
+    let argv_bsl = ba_host.encode_bsl(argv)
+    let empty_env = ba_host.encode_bsl(Vec.new<str>())
+    let rc = ba_host.run_process_raw(argv_bsl, "".clone(), empty_env)
+    let out_str = ba_host.out_str()
+    let err_str = ba_host.err_str()
     if rc < 0 {
         fail CompileFailure {
             message: "failed to execute '${blood_bin} --version': ${err_str}",
@@ -1095,17 +1108,9 @@ fn verify_blood_version(blood_bin: str) needs { ba_bridge.Bridge, std.sys.Env } 
     }
 }
 
-fn load_sdk_files() -> Vec<SdkFile> needs { ba_bridge.Bridge } fails { CompileFailure } {
-    if rt_sdk_files_pack() != 0 {
-        let err = ba_bridge.take_err_str()
-        fail CompileFailure {
-            message: "failed to load embedded Blood SDK files from libba_ffi: ${err}",
-            fix_hint: "",
-            is_toolchain: false,
-        }
-    }
-    let raw = ba_bridge.take_out_bytes()
-    let items = ba_bridge.decode_bsl(raw)
+fn load_sdk_files() -> Vec<SdkFile> fails { CompileFailure } {
+    let raw = ba_host.sdk_files_pack()
+    let items = ba_host.decode_bsl(raw)
     let out = Vec.new<SdkFile>()
     let i: u64 = 0
     while i + 1 < items.len() {
@@ -1124,13 +1129,9 @@ fn load_sdk_files() -> Vec<SdkFile> needs { ba_bridge.Bridge } fails { CompileFa
     out
 }
 
-fn load_ext_packages(project_cwd: str) -> Vec<ExtPkg> needs { ba_bridge.Bridge } {
+fn load_ext_packages(project_cwd: str) -> Vec<ExtPkg> needs { std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
     let out = Vec.new<ExtPkg>()
-    if rt_discover_blood_exts_in(project_cwd) != 0 {
-        return out
-    }
-    let raw = ba_bridge.take_out_bytes()
-    let items = ba_bridge.decode_bsl(raw)
+    let items = ba_host.discover_blood_exts(project_cwd)
     let i: u64 = 0
     while i + 1 < items.len() {
         let name = items[i].clone()
@@ -1438,7 +1439,7 @@ fn walk_blood_files(dir: str, rel_prefix: str, mut out: Vec<(str, str)>)
 /// is true, every `.blood` file is included; otherwise siblings declaring their
 /// own `pub fn run(` are skipped so folders of standalone scripts never collide.
 pub fn collect_local_modules(entry_path: str, is_dir_entry: bool) -> Vec<LocalModule>
-    needs { ba_bridge.Bridge, std.sys.Fs }
+    needs { ba_host.HostOs, std.sys.Fs }
     fails { CompileFailure }
 {
     let canonical_entry = canonicalize_or(entry_path)
@@ -1496,7 +1497,7 @@ fn compile_under_lock(
     prepared_modules: Vec<LocalModule>,
     display_name: str,
 ) -> CompiledBlood
-    needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env }
+    needs { ba_host.HostOs, std.sys.Fs, std.sys.Env }
     fails { CompileFailure }
 {
     // Re-check after acquiring the lock in case a concurrent invocation just built it.
@@ -1574,28 +1575,28 @@ fn compile_under_lock(
     // A caller's BLOOD_DB is bound to a single workspace path; clear it so
     // ws-direct keeps its own store under BLOOD_CACHE_DIR and never collides
     // with daemon-staged workspaces or the caller's project store.
-    ba_bridge.push_kv(mut env_kv, "BLOOD_DB", "")
-    ba_bridge.push_kv(mut env_kv, "LIBRARY_PATH", lib_path_val)
+    ba_host.push_kv(mut env_kv, "BLOOD_DB", "")
+    ba_host.push_kv(mut env_kv, "LIBRARY_PATH", lib_path_val)
     if env_nonempty("BLOOD_CACHE_DIR") is .None {
         let compile_cache_dir = std.path.join(runtime_root, BLOOD_COMPILE_CACHE_SUBDIR)
         mkdir_all_checked(compile_cache_dir)?
-        ba_bridge.push_kv(mut env_kv, "BLOOD_CACHE_DIR", compile_cache_dir)
+        ba_host.push_kv(mut env_kv, "BLOOD_CACHE_DIR", compile_cache_dir)
     }
     if std.os.windows() {
         let msvc_lib_val = match env_nonempty("LIB") {
             .Some(existing) => "${lib_dir};${existing}",
             .None => lib_dir.clone(),
         }
-        ba_bridge.push_kv(mut env_kv, "LIB", msvc_lib_val)
+        ba_host.push_kv(mut env_kv, "LIB", msvc_lib_val)
     }
 
-    let rc = rt_run_process(
-        ba_bridge.encode_bsl(argv),
-        std.bytes.of_str(ws_dir),
-        ba_bridge.encode_bsl(env_kv),
+    let rc = ba_host.run_process_raw(
+        ba_host.encode_bsl(argv),
+        ws_dir.clone(),
+        ba_host.encode_bsl(env_kv),
     )
-    let out_str = ba_bridge.take_out_str()
-    let err_str = ba_bridge.take_err_str()
+    let out_str = ba_host.out_str()
+    let err_str = ba_host.err_str()
 
     if rc != 0 || !is_file_path(tmp_so) {
         let _: bool = try { std.sys.Fs.remove_tree(tmp_dir)?; true } catch { std.sys.IoError { .. } => false }
@@ -1656,7 +1657,7 @@ pub fn compile_or_cached_direct(
     modules: Vec<LocalModule>,
     project_cwd: str,
 ) -> CompiledBlood
-    needs { ba_bridge.Bridge, std.sys.Fs, std.sys.Env }
+    needs { ba_host.HostOs, std.sys.Fs, std.sys.Env, ba_ext.ExtOs }
     fails { CompileFailure }
 {
     let t0 = rt_monotonic_ns()
@@ -1679,8 +1680,9 @@ pub fn compile_or_cached_direct(
         write_stamp_atomic_locked(cache_dir, ver_stamp_path, expected_stamp)
     }
 
-    let os_arch = if rt_os_arch() == 0 {
-        decode_os_arch_bsl(ba_bridge.take_out_bytes())
+    let os_tuple = ba_host.os_arch()
+    let os_arch = if !os_tuple.0.is_empty() && !os_tuple.1.is_empty() {
+        "${os_tuple.0}-${os_tuple.1}"
     } else {
         "linux-unknown"
     }
@@ -1847,11 +1849,10 @@ pub fn compile_or_cached_direct(
     }
 
     let lock_path = std.path.join(cache_dir, DIRECT_LOCK_NAME)
-    let lock_handle = rt_file_lock_acquire(std.bytes.of_str(lock_path))
-    if lock_handle < 0 {
-        let err = ba_bridge.take_err_str()
-        fail CompileFailure {
-            message: "failed to acquire compiler lock '${lock_path}': ${err}",
+    let lock_handle = match ba_host.file_lock_acquire(lock_path.clone()) {
+        .Ok(h) => h
+        .Err(e) => fail CompileFailure {
+            message: "failed to acquire compiler lock '${lock_path}': ${e}",
             fix_hint: "",
             is_toolchain: false,
         }
@@ -1885,7 +1886,7 @@ pub fn compile_or_cached_direct(
             Result.Err(CompileFailure { message, fix_hint, is_toolchain })
         }
     }
-    rt_file_lock_release(lock_handle)
+    let _ = ba_host.file_lock_release(lock_handle)
     match res {
         .Ok(c) => c,
         .Err(e) => fail e,

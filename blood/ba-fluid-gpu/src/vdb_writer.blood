@@ -1,0 +1,1101 @@
+namespace ba_fluid_gpu.vdb_writer
+
+// Pure-Blood OpenVDB (.vdb) writer for extracted gas volume frames.
+//
+// Emits the exact OpenVDB 224 binary wire format understood by Blender 5.3
+// (OpenVDB 13) and every OpenVDB release from 11 onwards:
+//   magic (u64 " BDV\0\0\0\0"), file version u32 (224),
+//   library major/minor u32, hasGridOffsets u8, 36-byte ASCII UUID,
+//   file MetaMap, grid count i32,
+//   per grid: GridDescriptor { name, type, instance parent, 3 x i64 offsets },
+//   per grid body: compression u32, MetaMap, AffineMap,
+//                  tree topology (buffer count, RootNode, InternalNode<5>,
+//                  InternalNode<4>, LeafNode<3>), node buffers.
+//
+// Every extracted GasBrickData maps 1:1 to one OpenVDB LeafNode<3> (8x8x8
+// voxels). The gas brick stores voxels in x + 8*y + 64*z order (x fastest)
+// while OpenVDB stores leaf voxels in x*64 + 8*y + z order (z fastest); the
+// transposition is performed here so a value written to local gas coordinate
+// (x, y, z) is read back from the same local coordinate.
+
+/// OpenVDB magic number, written as a little-endian u64 (bytes " BDV").
+priv const VDB_MAGIC: u64 = 0x0000000056444220u64
+/// OpenVDB file format version emitted by this writer (OPENVDB_FILE_VERSION_MULTIPASS_IO).
+priv const VDB_FILE_VERSION: u32 = 224u32
+/// OpenVDB library major version advertised in the header.
+priv const VDB_LIBRARY_MAJOR_VERSION: u32 = 11u32
+/// OpenVDB library minor version advertised in the header.
+priv const VDB_LIBRARY_MINOR_VERSION: u32 = 0u32
+/// hasGridOffsets: the file is seekable and every descriptor carries offsets.
+priv const VDB_HAS_GRID_OFFSETS: u8 = 1u8
+/// COMPRESS_ACTIVE_MASK: store only active voxels, reconstruct inactive ones.
+priv const COMPRESS_ACTIVE_MASK: u32 = 2u32
+
+/// Leaf node edge length in voxels.
+priv const LEAF_DIM: i32 = 8i32
+/// Index span covered by an InternalNode<4> in voxels (128).
+priv const INTERNAL4_SPAN: i32 = 128i32
+/// Index span covered by an InternalNode<5> in voxels (4096).
+priv const INTERNAL5_SPAN: i32 = 4096i32
+
+/// Voxels per leaf node.
+priv const LEAF_VOXELS: u64 = 512u64
+/// 64-bit words in a leaf node value mask (512 bits).
+priv const LEAF_MASK_WORDS: u64 = 8u64
+/// 64-bit words in an InternalNode<4> mask (16^3 bits).
+priv const INTERNAL4_MASK_WORDS: u64 = 64u64
+/// 64-bit words in an InternalNode<5> mask (32^3 bits).
+priv const INTERNAL5_MASK_WORDS: u64 = 512u64
+
+/// Grid value layout: one f32 per voxel, or three (Vec3f) per voxel.
+@derive(Copy, Eq, Show)
+priv enum GridKind {
+    Float
+    Vec3
+}
+
+priv fn GridKind.type_name(kind: GridKind) -> str {
+    match kind {
+        .Float => "Tree_float_5_4_3"
+        .Vec3 => "Tree_vec3s_5_4_3"
+    }
+}
+
+/// Number of f32 components per voxel.
+priv fn GridKind.components(kind: GridKind) -> u64 {
+    match kind {
+        .Float => 1u64
+        .Vec3 => 3u64
+    }
+}
+
+/// Writes the grid's background value (all zeros).
+priv fn GridKind.write_background(kind: GridKind, mut writer: ByteWriter) {
+    let count = kind.components()
+    let i = 0u64
+    while i < count {
+        writer.f32(0.0f32)
+        i += 1u64
+    }
+}
+
+/// The four scalar/vector channels exported to a .vdb file.
+@derive(Copy, Eq, Show)
+priv enum Field {
+    Density
+    Temperature
+    Flame
+    Velocity
+}
+
+/// Grid name used by Blender's volume importer.
+priv fn Field.name(field: Field) -> str {
+    match field {
+        .Density => "density"
+        .Temperature => "temperature"
+        .Flame => "flame"
+        .Velocity => "velocity"
+    }
+}
+
+/// OpenVDB grid class (fog volume for the scalars, unknown for velocity).
+priv fn Field.grid_class(field: Field) -> str {
+    match field {
+        .Velocity => "unknown"
+        _ => "fog volume"
+    }
+}
+
+/// Value layout of the grid.
+priv fn Field.kind(field: Field) -> GridKind {
+    match field {
+        .Velocity => GridKind.Vec3
+        _ => GridKind.Float
+    }
+}
+
+/// Reads one gas voxel as [x, y, z] (scalar fields fill only x).
+priv fn Field.read(field: Field, brick: ba_fluid_gpu.GasBrickData, index: u64) -> [f32; 3] {
+    match field {
+        .Density => [sanitize(brick.density[index]), 0.0f32, 0.0f32]
+        .Temperature => [sanitize(brick.temperature[index]), 0.0f32, 0.0f32]
+        .Flame => [sanitize(brick.flame[index]), 0.0f32, 0.0f32]
+        .Velocity => {
+            let velocity = brick.velocity[index]
+            [sanitize(velocity[0]), sanitize(velocity[1]), sanitize(velocity[2])]
+        }
+    }
+}
+
+/// A voxel is active when it carries signal above background (and above 305 K ambient for temperature).
+priv fn Field.is_active(field: Field, value: [f32; 3]) -> bool {
+    match field {
+        .Velocity => value[0] != 0.0f32 || value[1] != 0.0f32 || value[2] != 0.0f32
+        .Temperature => value[0] > 305.0f32 || (value[0] > 0.0f32 && value[0] < 295.0f32)
+        _ => std.f32.abs(value[0]) > 1e-4f32
+    }
+}
+
+/// Replaces non-finite samples (NaN, +/-Inf) with the grid background of zero.
+priv fn sanitize(value: f32) -> f32 {
+    if std.f32.is_finite(value) { value } else { 0.0f32 }
+}
+
+/// One OpenVDB LeafNode<3>: origin in index space, active mask and values.
+priv struct LeafNodeData {
+    priv origin: [i32; 3]
+    priv mask: [u64; 8]
+    priv values: Vec<f32>
+}
+
+/// Number of active voxels in this leaf.
+priv fn LeafNodeData.active_count(leaf: LeafNodeData) -> u32 {
+    let total: u32 = 0u32
+    for index in 0u64..LEAF_MASK_WORDS {
+        total += std.u64.popcount(leaf.mask[index]).to_u32()
+    }
+    total
+}
+
+/// Inclusive index-space bounds of the active voxels in this leaf.
+priv fn LeafNodeData.active_bounds(leaf: LeafNodeData) -> Option<([i32; 3], [i32; 3])> {
+    let minimum = [std.i32.MAX; 3]
+    let maximum = [std.i32.MIN; 3]
+    let any = false
+    for index in 0u64..LEAF_MASK_WORDS {
+        let word = leaf.mask[index]
+        for bit in 0u64..64u64 {
+            if word & (1u64 << bit) == 0u64 {
+                continue
+            }
+            let offset = index * 64u64 + bit
+            let x = (offset >> 6u64).to_i32()
+            let y = ((offset >> 3u64) & 7u64).to_i32()
+            let z = (offset & 7u64).to_i32()
+            let local = [x, y, z]
+            for axis in 0u64..3u64 {
+                let coord = leaf.origin[axis] + local[axis]
+                if coord < minimum[axis] {
+                    minimum[axis] = coord
+                }
+                if coord > maximum[axis] {
+                    maximum[axis] = coord
+                }
+                any = true
+            }
+        }
+    }
+    if any {
+        .Some((minimum, maximum))
+    } else {
+        .None
+    }
+}
+
+/// One OpenVDB InternalNode<4> (16^3 child slots, each slot an 8^3 leaf).
+priv struct Internal4Node {
+    priv origin: [i32; 3]
+    priv leaves: Vec<LeafNodeData>
+}
+
+/// One OpenVDB InternalNode<5> (32^3 child slots, each slot an InternalNode<4>).
+priv struct Internal5Node {
+    priv origin: [i32; 3]
+    priv children: Vec<Internal4Node>
+}
+
+/// A complete sparse tree for one grid.
+priv struct GridTree {
+    priv roots: Vec<Internal5Node>
+    priv active_voxels: u64
+    priv bbox: Option<([i32; 3], [i32; 3])>
+}
+
+/// Options controlling the OpenVDB wire encoding of a gas volume frame.
+///
+/// The default options reproduce the legacy write_vdb_bytes output byte for
+/// byte: density, temperature and flame grids with a
+/// UniformScaleTranslateMap and no velocity.
+pub struct VdbWriteOptions {
+    /// Emit the collocated velocity vector grid.
+    pub include_velocity: bool = false
+    /// Optional OpenVDB AffineMap matrix (row-vector convention,
+    /// p_world = p_index * M with translation in row 3). When None, a
+    /// UniformScaleTranslateMap derived from the frame is written.
+    pub affine_row_vector: Option<[[f64; 4]; 4]> = .None
+}
+
+/// Writes frame as a complete OpenVDB file into memory using default options.
+pub fn write_vdb_bytes(frame: ba_fluid_gpu.GasVolumeFrame, include_velocity: bool) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    let opts = VdbWriteOptions { include_velocity: include_velocity }
+    write_vdb_bytes_with_options(frame, opts)?
+}
+
+/// Writes frame as a complete OpenVDB file into memory with explicit options.
+pub fn write_vdb_bytes_with_options(frame: ba_fluid_gpu.GasVolumeFrame, opts: VdbWriteOptions) -> Vec<u8> fails { ba_fluid_gpu.FluidError } {
+    validate_frame(frame)?
+    validate_options(opts)?
+
+    let fields: Vec<Field> = []
+    if opts.include_velocity {
+        fields.push(Field.Density)
+        fields.push(Field.Temperature)
+        fields.push(Field.Flame)
+        fields.push(Field.Velocity)
+    } else {
+        fields.push(Field.Density)
+        fields.push(Field.Temperature)
+        fields.push(Field.Flame)
+    }
+
+    let trees: Vec<GridTree> = []
+    for index in 0u64..fields.len() {
+        trees.push(build_tree(frame, fields[index])?)
+    }
+
+    let writer = ByteWriter.with_capacity(estimate_size(opts.include_velocity, trees))
+
+    // --- File header -----------------------------------------------------
+    writer.u64(VDB_MAGIC)
+    writer.u32(VDB_FILE_VERSION)
+    writer.u32(VDB_LIBRARY_MAJOR_VERSION)
+    writer.u32(VDB_LIBRARY_MINOR_VERSION)
+    writer.u8(VDB_HAS_GRID_OFFSETS)
+    let uuid = uuid_bytes_with_options(frame, opts)
+    writer.str(uuid)
+
+    // File-level MetaMap (empty) and the number of non-null grids.
+    writer.u32(0u32)
+    writer.i32(clamp_i32_from_u64(fields.len()))
+
+    // --- Grids: descriptor immediately followed by its grid body ----------
+    for index in 0u64..fields.len() {
+        let field = fields[index]
+        let tree = trees[index]
+        writer.name(field.name())
+        writer.name(field.kind().type_name())
+        writer.name("")
+        let offset_position = writer.len()
+        writer.i64(0i64)
+        writer.i64(0i64)
+        writer.i64(0i64)
+
+        let grid_position = writer.len()
+        writer.u32(COMPRESS_ACTIVE_MASK)
+        write_grid_metadata(mut writer, frame, field, tree)
+        write_transform_with_options(mut writer, frame, opts)
+        write_tree_topology(mut writer, field.kind(), tree)?
+        let block_position = writer.len()
+        write_tree_buffers(mut writer, tree)
+        let end_position = writer.len()
+
+        writer.patch_i64(offset_position, position_i64(grid_position))
+        writer.patch_i64(offset_position + 8u64, position_i64(block_position))
+        writer.patch_i64(offset_position + 16u64, position_i64(end_position))
+    }
+
+    writer.into_bytes()
+}
+
+/// Writes frame to path as an OpenVDB file and returns the number of bytes.
+pub fn write_vdb_file(path: str, frame: ba_fluid_gpu.GasVolumeFrame, include_velocity: bool) -> u64 needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let opts = VdbWriteOptions { include_velocity: include_velocity }
+    write_vdb_file_with_options(path, frame, opts)?
+}
+
+/// Writes frame to path as an OpenVDB file with explicit options and returns
+/// the number of bytes written.
+pub fn write_vdb_file_with_options(path: str, frame: ba_fluid_gpu.GasVolumeFrame, opts: VdbWriteOptions) -> u64 needs { std.sys.Fs } fails { ba_fluid_gpu.FluidError } {
+    let bytes = write_vdb_bytes_with_options(frame, opts)?
+    let written = bytes.len()
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        e => fail ba_fluid_gpu.err_from_io(e)
+    }
+    written
+}
+
+/// Validates every invariant the writer relies on before touching the header.
+priv fn validate_frame(frame: ba_fluid_gpu.GasVolumeFrame) fails { ba_fluid_gpu.FluidError } {
+    for axis in 0u64..3u64 {
+        let resolution = frame.resolution[axis]
+        if resolution == 0u32 || resolution > 2147483647u32 {
+            fail ba_fluid_gpu.err_config("vdb export resolution[$axis]=$resolution must be in 1..=2147483647")
+        }
+    }
+    if !std.f32.is_finite(frame.voxel_size) || frame.voxel_size <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("vdb export voxel_size=${frame.voxel_size} must be finite and > 0")
+    }
+    for axis in 0u64..3u64 {
+        let minimum = frame.domain_min[axis]
+        if !std.f32.is_finite(minimum) {
+            fail ba_fluid_gpu.err_config("vdb export domain_min[$axis]=$minimum must be finite")
+        }
+    }
+
+    let brick_dims = [
+        ba_fluid_gpu.div_ceil_u32(frame.resolution[0], ba_fluid_gpu.BRICK_DIM),
+        ba_fluid_gpu.div_ceil_u32(frame.resolution[1], ba_fluid_gpu.BRICK_DIM),
+        ba_fluid_gpu.div_ceil_u32(frame.resolution[2], ba_fluid_gpu.BRICK_DIM),
+    ]
+    let seen: Vec<[u32; 3]> = []
+    for brick in frame.active_bricks {
+        for axis in 0u64..3u64 {
+            let coord = brick.brick_coord[axis]
+            if coord >= brick_dims[axis] {
+                fail ba_fluid_gpu.err_config("vdb export brick ${coord3_str(brick.brick_coord)} lies outside resolution ${coord3_str(frame.resolution)}")
+            }
+        }
+        let expected = ba_fluid_gpu.BRICK_VOXELS.to_u64()
+        if brick.density.len() != expected || brick.temperature.len() != expected || brick.flame.len() != expected || brick.velocity.len() != expected {
+            fail ba_fluid_gpu.err_state("vdb export brick ${coord3_str(brick.brick_coord)} payloads must each hold $expected voxels (density=${brick.density.len()}, temperature=${brick.temperature.len()}, flame=${brick.flame.len()}, velocity=${brick.velocity.len()})")
+        }
+        seen.push(brick.brick_coord)
+    }
+
+    seen.sort_by { (a: [u32; 3], b: [u32; 3]) -> std.Ordering => cmp_coord3_u32(a, b) }
+    let index = 1u64
+    while index < seen.len() {
+        if coord3_u32_eq(seen[index], seen[index - 1u64]) {
+            fail ba_fluid_gpu.err_config("vdb export contains duplicate brick ${coord3_str(seen[index])}")
+        }
+        index += 1u64
+    }
+
+    if frame.active_bricks.len() > 2147483647u64 {
+        fail ba_fluid_gpu.err_config("vdb export brick count exceeds i32::MAX")
+    }
+}
+
+/// Validates writer options before any bytes are produced.
+priv fn validate_options(opts: VdbWriteOptions) fails { ba_fluid_gpu.FluidError } {
+    if opts.affine_row_vector is .Some(matrix) {
+        validate_affine_matrix(matrix)?
+    }
+}
+
+/// Validates an OpenVDB row-vector affine matrix: finite entries, affine last
+/// column [0, 0, 0, 1], and a right-handed non-singular 3x3 linear block.
+priv fn validate_affine_matrix(matrix: [[f64; 4]; 4]) fails { ba_fluid_gpu.FluidError } {
+    for row in 0u64..4u64 {
+        for column in 0u64..4u64 {
+            let value = matrix[row][column]
+            if !std.f64.is_finite(value) {
+                fail ba_fluid_gpu.err_config("vdb export affine[$row][$column]=$value must be finite")
+            }
+        }
+    }
+    let expected_column = [0.0f64, 0.0f64, 0.0f64, 1.0f64]
+    for row in 0u64..4u64 {
+        let expected = expected_column[row]
+        let value = matrix[row][3]
+        if std.f64.abs(value - expected) > 1e-9f64 {
+            fail ba_fluid_gpu.err_config("vdb export affine[$row][3]=$value must be $expected (affine last column)")
+        }
+    }
+    let determinant = matrix[0][0] * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1])
+        - matrix[0][1] * (matrix[1][0] * matrix[2][2] - matrix[1][2] * matrix[2][0])
+        + matrix[0][2] * (matrix[1][0] * matrix[2][1] - matrix[1][1] * matrix[2][0])
+    if !std.f64.is_finite(determinant) || determinant <= 1e-18f64 {
+        fail ba_fluid_gpu.err_config("vdb export affine determinant=$determinant must be finite, > 1e-18 and right-handed")
+    }
+}
+
+/// One leaf plus its InternalNode<4> and InternalNode<5> parent origins.
+priv struct LeafEntry {
+    priv i5: [i32; 3]
+    priv i4: [i32; 3]
+    priv origin: [i32; 3]
+    priv leaf: LeafNodeData
+}
+
+/// Builds the sparse OpenVDB tree for one channel.
+priv fn build_tree(frame: ba_fluid_gpu.GasVolumeFrame, field: Field) -> GridTree fails { ba_fluid_gpu.FluidError } {
+    let entries: Vec<LeafEntry> = []
+    let active_voxels: u64 = 0u64
+    let bbox_min = [std.i32.MAX; 3]
+    let bbox_max = [std.i32.MIN; 3]
+
+    for brick in frame.active_bricks {
+        let origin = [0i32; 3]
+        for axis in 0u64..3u64 {
+            let coord = brick.brick_coord[axis]
+            let cell = std.u32.checked_mul(coord, ba_fluid_gpu.BRICK_DIM) catch {
+                _ => fail ba_fluid_gpu.err_config("vdb export brick ${coord3_str(brick.brick_coord)} origin overflows u32")
+            }
+            if cell > 2147483647u32 {
+                fail ba_fluid_gpu.err_config("vdb export brick ${coord3_str(brick.brick_coord)} origin overflows i32")
+            }
+            origin[axis] = cell.to_i32()
+        }
+
+        let leaf = build_leaf(field, brick, origin, frame.resolution)
+        let leaf_active = leaf.active_count()
+        if leaf_active == 0u32 {
+            continue
+        }
+        active_voxels += leaf_active.to_u64()
+
+        if leaf.active_bounds() is .Some(bounds) {
+            let leaf_min = bounds.0
+            let leaf_max = bounds.1
+            for axis in 0u64..3u64 {
+                if leaf_min[axis] < bbox_min[axis] {
+                    bbox_min[axis] = leaf_min[axis]
+                }
+                if leaf_max[axis] > bbox_max[axis] {
+                    bbox_max[axis] = leaf_max[axis]
+                }
+            }
+        }
+
+        let internal4_origin = [
+            align_down(origin[0], INTERNAL4_SPAN),
+            align_down(origin[1], INTERNAL4_SPAN),
+            align_down(origin[2], INTERNAL4_SPAN),
+        ]
+        let internal5_origin = [
+            align_down(origin[0], INTERNAL5_SPAN),
+            align_down(origin[1], INTERNAL5_SPAN),
+            align_down(origin[2], INTERNAL5_SPAN),
+        ]
+        entries.push(LeafEntry {
+            i5: internal5_origin,
+            i4: internal4_origin,
+            origin: origin,
+            leaf: move leaf,
+        })
+    }
+
+    let bbox: Option<([i32; 3], [i32; 3])> = if active_voxels == 0u64 {
+        .None
+    } else {
+        .Some((bbox_min, bbox_max))
+    }
+
+    entries.sort_by { (a: LeafEntry, b: LeafEntry) -> std.Ordering => cmp_leaf_entry(a, b) }
+
+    let roots: Vec<Internal5Node> = []
+    let cur_i5 = [0i32; 3]
+    let cur_i4 = [0i32; 3]
+    let cur_children: Vec<Internal4Node> = []
+    let cur_leaves: Vec<LeafNodeData> = []
+    let have_root = false
+    let have_child = false
+
+    for entry in move entries {
+        let new_root = !have_root || !coord3_i32_eq(entry.i5, cur_i5)
+        if new_root {
+            if have_root {
+                if have_child {
+                    let done_leaves = std.mem.replace(mut cur_leaves, Vec.new<LeafNodeData>())
+                    cur_children.push(Internal4Node { origin: cur_i4, leaves: move done_leaves })
+                    have_child = false
+                }
+                let done_children = std.mem.replace(mut cur_children, Vec.new<Internal4Node>())
+                roots.push(Internal5Node { origin: cur_i5, children: move done_children })
+            }
+            cur_i5 = entry.i5
+            have_root = true
+        }
+        let new_child = !have_child || !coord3_i32_eq(entry.i4, cur_i4)
+        if new_child {
+            if have_child {
+                let done_leaves = std.mem.replace(mut cur_leaves, Vec.new<LeafNodeData>())
+                cur_children.push(Internal4Node { origin: cur_i4, leaves: move done_leaves })
+            }
+            cur_i4 = entry.i4
+            have_child = true
+        }
+        cur_leaves.push(move entry.leaf)
+    }
+    if have_root {
+        if have_child {
+            let done_leaves = std.mem.replace(mut cur_leaves, Vec.new<LeafNodeData>())
+            cur_children.push(Internal4Node { origin: cur_i4, leaves: move done_leaves })
+        }
+        let done_children = std.mem.replace(mut cur_children, Vec.new<Internal4Node>())
+        roots.push(Internal5Node { origin: cur_i5, children: move done_children })
+    }
+
+    GridTree {
+        roots: move roots,
+        active_voxels: active_voxels,
+        bbox: bbox,
+    }
+}
+
+/// Builds one leaf, transposing gas-brick order (x + 8*y + 64*z) into OpenVDB
+/// leaf order (x*64 + 8*y + z) and clipping against the grid resolution.
+priv fn build_leaf(field: Field, brick: ba_fluid_gpu.GasBrickData, origin: [i32; 3], resolution: [u32; 3]) -> LeafNodeData {
+    let mask = [0u64; 8]
+    let values: Vec<f32> = []
+
+    for offset in 0u64..LEAF_VOXELS {
+        let x = offset >> 6u64
+        let y = (offset >> 3u64) & 7u64
+        let z = offset & 7u64
+        let cell_x = origin[0].to_u64() + x
+        let cell_y = origin[1].to_u64() + y
+        let cell_z = origin[2].to_u64() + z
+        if cell_x >= resolution[0].to_u64() || cell_y >= resolution[1].to_u64() || cell_z >= resolution[2].to_u64() {
+            continue
+        }
+        let gas_index = x + (y << 3u64) + (z << 6u64)
+        let value = field.read(brick, gas_index)
+        if !field.is_active(value) {
+            continue
+        }
+        let word_index = offset >> 6u64
+        let bit = offset & 63u64
+        mask[word_index] = mask[word_index] | (1u64 << bit)
+        values.push(value[0])
+        if field.kind() is .Vec3 {
+            values.push(value[1])
+            values.push(value[2])
+        }
+    }
+
+    LeafNodeData { origin: origin, mask: mask, values: move values }
+}
+
+/// Rounds an index coordinate down to a multiple of span (non-negative input).
+priv fn align_down(value: i32, span: i32) -> i32 {
+    let remainder = value % span
+    if remainder < 0i32 {
+        value - (remainder + span)
+    } else {
+        value - remainder
+    }
+}
+
+/// Writes the per-grid MetaMap (alphabetically ordered, as OpenVDB does).
+priv fn write_grid_metadata(mut writer: ByteWriter, frame: ba_fluid_gpu.GasVolumeFrame, field: Field, tree: GridTree) {
+    let count: u32 = if tree.bbox is .Some(_) { 9u32 } else { 7u32 }
+    writer.u32(count)
+    write_meta_string(mut writer, "class", field.grid_class())
+    write_meta_vec3i(mut writer, "file_base_resolution", [
+        resolution_i32(frame.resolution[0]),
+        resolution_i32(frame.resolution[1]),
+        resolution_i32(frame.resolution[2]),
+    ])
+    if tree.bbox is .Some(bounds) {
+        write_meta_vec3i(mut writer, "file_bbox_max", bounds.1)
+        write_meta_vec3i(mut writer, "file_bbox_min", bounds.0)
+    }
+    write_meta_string(mut writer, "file_compression", "active values")
+    write_meta_i64(mut writer, "file_voxel_count", clamp_i64_from_u64(tree.active_voxels))
+    write_meta_f32(mut writer, "file_voxel_size", frame.voxel_size)
+    write_meta_bool(mut writer, "is_saved_as_half_float", false)
+    write_meta_string(mut writer, "name", field.name())
+}
+
+priv fn write_meta_string(mut writer: ByteWriter, name: str, text: str) {
+    writer.name(name)
+    writer.name("string")
+    writer.u32(clamp_u32_from_u64(text.len()))
+    writer.str(text)
+}
+
+priv fn write_meta_bool(mut writer: ByteWriter, name: str, flag: bool) {
+    writer.name(name)
+    writer.name("bool")
+    writer.u32(1u32)
+    if flag {
+        writer.u8(1u8)
+    } else {
+        writer.u8(0u8)
+    }
+}
+
+priv fn write_meta_i64(mut writer: ByteWriter, name: str, number: i64) {
+    writer.name(name)
+    writer.name("int64")
+    writer.u32(8u32)
+    writer.i64(number)
+}
+
+priv fn write_meta_f32(mut writer: ByteWriter, name: str, number: f32) {
+    writer.name(name)
+    writer.name("float")
+    writer.u32(4u32)
+    writer.f32(number)
+}
+
+priv fn write_meta_vec3i(mut writer: ByteWriter, name: str, vector: [i32; 3]) {
+    writer.name(name)
+    writer.name("vec3i")
+    writer.u32(12u32)
+    writer.i32(vector[0])
+    writer.i32(vector[1])
+    writer.i32(vector[2])
+}
+
+/// Writes the grid transform: an explicit OpenVDB AffineMap when configured,
+/// otherwise the frame-derived UniformScaleTranslateMap.
+priv fn write_transform_with_options(mut writer: ByteWriter, frame: ba_fluid_gpu.GasVolumeFrame, opts: VdbWriteOptions) {
+    if opts.affine_row_vector is .Some(matrix) {
+        writer.name("AffineMap")
+        for row in 0u64..4u64 {
+            for column in 0u64..4u64 {
+                writer.f64(matrix[row][column])
+            }
+        }
+        return
+    }
+    write_transform(mut writer, frame)
+}
+
+/// Writes an OpenVDB UniformScaleTranslateMap (index -> world).
+priv fn write_transform(mut writer: ByteWriter, frame: ba_fluid_gpu.GasVolumeFrame) {
+    writer.name("UniformScaleTranslateMap")
+
+    let scale = frame.voxel_size.to_f64()
+    let inverse = 1.0f64 / scale
+    let inverse_squared = inverse * inverse
+    let inverse_twice = inverse / 2.0f64
+    let translation = [
+        frame.domain_min[0].to_f64() + 0.5f64 * scale,
+        frame.domain_min[1].to_f64() + 0.5f64 * scale,
+        frame.domain_min[2].to_f64() + 0.5f64 * scale,
+    ]
+
+    // ScaleTranslateMap::write order: translation, scale, voxel size,
+    // inverse scale, inverse scale squared, inverse twice scale.
+    write_f64_triple(mut writer, [translation[0], translation[1], translation[2]])
+    write_f64_triple(mut writer, [scale, scale, scale])
+    write_f64_triple(mut writer, [std.f64.abs(scale), std.f64.abs(scale), std.f64.abs(scale)])
+    write_f64_triple(mut writer, [inverse, inverse, inverse])
+    write_f64_triple(mut writer, [inverse_squared, inverse_squared, inverse_squared])
+    write_f64_triple(mut writer, [inverse_twice, inverse_twice, inverse_twice])
+}
+
+priv fn write_f64_triple(mut writer: ByteWriter, values: [f64; 3]) {
+    writer.f64(values[0])
+    writer.f64(values[1])
+    writer.f64(values[2])
+}
+
+/// Writes the tree topology (Tree::writeTopology + RootNode::writeTopology).
+priv fn write_tree_topology(mut writer: ByteWriter, kind: GridKind, tree: GridTree) fails { ba_fluid_gpu.FluidError } {
+    writer.i32(1i32)
+    kind.write_background(mut writer)
+    writer.u32(0u32)
+    writer.u32(clamp_u32_from_u64(tree.roots.len()))
+
+    for root in tree.roots {
+        write_coord(mut writer, root.origin)
+        write_internal5_topology(mut writer, root)?
+    }
+}
+
+/// Writes one InternalNode<5> topology followed by its InternalNode<4> children.
+priv fn write_internal5_topology(mut writer: ByteWriter, node: Internal5Node) fails { ba_fluid_gpu.FluidError } {
+    let child_mask = Vec.filled<u64>(INTERNAL5_MASK_WORDS, 0u64)
+    for child in node.children {
+        let local = local_slot(node.origin, child.origin, INTERNAL4_SPAN, 32i32)?
+        let offset = (local[0].to_u64() << 10u64) | (local[1].to_u64() << 5u64) | local[2].to_u64()
+        let word_index = offset >> 6u64
+        let bit = offset & 63u64
+        child_mask[word_index] = child_mask[word_index] | (1u64 << bit)
+    }
+
+    write_mask(mut writer, child_mask.view_of())
+    writer.zero(INTERNAL5_MASK_WORDS * 8u64)
+    writer.u8(0u8)
+
+    for child in node.children {
+        write_internal4_topology(mut writer, child)?
+    }
+}
+
+/// Writes one InternalNode<4> topology followed by its leaf children.
+priv fn write_internal4_topology(mut writer: ByteWriter, node: Internal4Node) fails { ba_fluid_gpu.FluidError } {
+    let child_mask = Vec.filled<u64>(INTERNAL4_MASK_WORDS, 0u64)
+    for leaf in node.leaves {
+        let local = local_slot(node.origin, leaf.origin, LEAF_DIM, 16i32)?
+        let offset = (local[0].to_u64() << 8u64) | (local[1].to_u64() << 4u64) | local[2].to_u64()
+        let word_index = offset >> 6u64
+        let bit = offset & 63u64
+        child_mask[word_index] = child_mask[word_index] | (1u64 << bit)
+    }
+
+    write_mask(mut writer, child_mask.view_of())
+    writer.zero(INTERNAL4_MASK_WORDS * 8u64)
+    writer.u8(0u8)
+
+    for leaf in node.leaves {
+        write_mask(mut writer, leaf.mask)
+    }
+}
+
+/// Writes all node buffers: RootNode::writeBuffers -> leaves -> node buffers.
+priv fn write_tree_buffers(mut writer: ByteWriter, tree: GridTree) {
+    for root in tree.roots {
+        for internal in root.children {
+            for leaf in internal.leaves {
+                write_mask(mut writer, leaf.mask)
+                writer.u8(0u8)
+                for value in leaf.values {
+                    writer.f32(value)
+                }
+            }
+        }
+    }
+}
+
+/// Computes and validates the child slot of child inside parent.
+priv fn local_slot(parent: [i32; 3], child: [i32; 3], child_span: i32, limit: i32) -> [i32; 3] fails { ba_fluid_gpu.FluidError } {
+    let slot = [0i32; 3]
+    for axis in 0u64..3u64 {
+        let delta = child[axis] - parent[axis]
+        if delta < 0i32 || delta % child_span != 0i32 {
+            fail ba_fluid_gpu.err_state("vdb export child origin ${coord3i_str(child)} is not aligned inside parent ${coord3i_str(parent)}")
+        }
+        let index = delta / child_span
+        if index >= limit {
+            fail ba_fluid_gpu.err_state("vdb export child origin ${coord3i_str(child)} exceeds parent ${coord3i_str(parent)}")
+        }
+        slot[axis] = index
+    }
+    slot
+}
+
+/// Writes 64-bit mask words in little-endian order.
+priv fn write_mask(mut writer: ByteWriter, mask: [u64]) {
+    for word in mask {
+        writer.u64(word)
+    }
+}
+
+/// Writes a signed index coordinate (openvdb::Coord, three i32).
+priv fn write_coord(mut writer: ByteWriter, coord: [i32; 3]) {
+    writer.i32(coord[0])
+    writer.i32(coord[1])
+    writer.i32(coord[2])
+}
+
+/// Converts a validated grid resolution to i32.
+priv fn resolution_i32(value: u32) -> i32 {
+    clamp_i32_from_u32(value)
+}
+
+/// Converts a byte position to the i64 stored in grid descriptors.
+priv fn position_i64(position: u64) -> i64 {
+    clamp_i64_from_u64(position)
+}
+
+/// Conservative output size estimate, used only to avoid reallocations.
+priv fn estimate_size(include_velocity: bool, trees: Vec<GridTree>) -> u64 {
+    let grids = trees.len()
+    let leaves: u64 = 0u64
+    for tree in trees {
+        for root in tree.roots {
+            for node in root.children {
+                leaves += node.leaves.len()
+            }
+        }
+    }
+    let components: u64 = if include_velocity { 4u64 } else { 3u64 }
+    1024u64 + grids * 512u64 + leaves * (128u64 + LEAF_VOXELS * 4u64 * components)
+}
+
+/// Builds the header UUID including the non-default writer options.
+///
+/// Default options hash exactly the same bytes as the legacy UUID helper, so
+/// legacy exports stay byte-identical; affine transforms get their own identifier.
+priv fn uuid_bytes_with_options(frame: ba_fluid_gpu.GasVolumeFrame, opts: VdbWriteOptions) -> str {
+    let hash = frame_content_hash(frame, opts.include_velocity)
+    if opts.affine_row_vector is .Some(matrix) {
+        hash.push_u32(1u32)
+        for row in 0u64..4u64 {
+            for column in 0u64..4u64 {
+                hash.push_u64(std.f64.to_bits(matrix[row][column]))
+            }
+        }
+    }
+    render_uuid(hash)
+}
+
+/// Hashes the frame header fields and voxel payload shared by every export.
+priv fn frame_content_hash(frame: ba_fluid_gpu.GasVolumeFrame, include_velocity: bool) -> ContentHash {
+    let hash = ContentHash.new()
+    hash.push_u32(frame.frame)
+    if include_velocity {
+        hash.push_u32(1u32)
+    } else {
+        hash.push_u32(0u32)
+    }
+    for axis in 0u64..3u64 {
+        hash.push_u32(frame.resolution[axis])
+    }
+    for axis in 0u64..3u64 {
+        hash.push_u32(std.f32.to_bits(frame.domain_min[axis]))
+    }
+    hash.push_u32(std.f32.to_bits(frame.voxel_size))
+    hash.push_u32(clamp_u32_from_u64(frame.active_bricks.len()))
+    for brick in frame.active_bricks {
+        for axis in 0u64..3u64 {
+            hash.push_u32(brick.brick_coord[axis])
+        }
+        for value in brick.density {
+            hash.push_u32(std.f32.to_bits(value))
+        }
+        for value in brick.temperature {
+            hash.push_u32(std.f32.to_bits(value))
+        }
+        for value in brick.flame {
+            hash.push_u32(std.f32.to_bits(value))
+        }
+        for velocity in brick.velocity {
+            hash.push_u32(std.f32.to_bits(velocity[0]))
+            hash.push_u32(std.f32.to_bits(velocity[1]))
+            hash.push_u32(std.f32.to_bits(velocity[2]))
+        }
+    }
+    hash
+}
+
+/// Formats a content hash as the 36-character ASCII UUID in the VDB header.
+priv fn render_uuid(hash: ContentHash) -> str {
+    let (high, low) = hash.finish()
+    let first = std.text.fmt_hex_u64_upper(high >> 32u64, 8u64)
+    let second = std.text.fmt_hex_u64_upper((high >> 16u64) & 0xFFFFu64, 4u64)
+    let third = std.text.fmt_hex_u64_upper(high & 0xFFFFu64, 4u64)
+    let fourth = std.text.fmt_hex_u64_upper(low >> 48u64, 4u64)
+    let fifth = std.text.fmt_hex_u64_upper(low & 0x0000FFFFFFFFFFFFu64, 12u64)
+    "$first-$second-$third-$fourth-$fifth"
+}
+
+/// Small deterministic 128-bit content hash (two independent FNV-1a lanes).
+@derive(Copy)
+priv struct ContentHash {
+    priv first: u64
+    priv second: u64
+}
+
+/// FNV-1a offset basis for both lanes.
+priv fn ContentHash.new() -> ContentHash {
+    ContentHash { first: 0xcbf29ce484222325u64, second: 0x84222325cbf29ce4u64 }
+}
+
+/// Mixes four little-endian bytes into both lanes.
+priv fn ContentHash.push_u32(mut hash: ContentHash, value: u32) {
+    let v = value.to_u64()
+    for index in 0u64..4u64 {
+        let byte = (v >> (index * 8u64)) & 0xFFu64
+        hash.first = std.u64.wrapping_mul(hash.first ^ byte, 0x00000100000001b3u64)
+        hash.second = std.u64.wrapping_mul(hash.second ^ byte, 0x9e3779b185ebca87u64)
+    }
+}
+
+/// Mixes eight little-endian bytes into both lanes.
+priv fn ContentHash.push_u64(mut hash: ContentHash, value: u64) {
+    for index in 0u64..8u64 {
+        let byte = (value >> (index * 8u64)) & 0xFFu64
+        hash.first = std.u64.wrapping_mul(hash.first ^ byte, 0x00000100000001b3u64)
+        hash.second = std.u64.wrapping_mul(hash.second ^ byte, 0x9e3779b185ebca87u64)
+    }
+}
+
+/// Returns the two hash lanes.
+priv fn ContentHash.finish(hash: ContentHash) -> (u64, u64) {
+    (hash.first, hash.second)
+}
+
+/// Little-endian byte sink for the OpenVDB wire format.
+priv struct ByteWriter {
+    priv bytes: std.bytes.Bytes
+}
+
+/// Creates an empty writer with the given capacity hint.
+priv fn ByteWriter.with_capacity(capacity: u64) -> ByteWriter {
+    ByteWriter { bytes: std.bytes.Bytes.with_capacity(capacity) }
+}
+
+/// Current length in bytes (also the file position).
+priv fn ByteWriter.len(writer: ByteWriter) -> u64 {
+    writer.bytes.len()
+}
+
+/// Appends one byte.
+priv fn ByteWriter.u8(mut writer: ByteWriter, value: u8) {
+    writer.bytes.push_byte(value)
+}
+
+/// Appends a little-endian u32.
+priv fn ByteWriter.u32(mut writer: ByteWriter, value: u32) {
+    writer.bytes.push_u32_le(value)
+}
+
+/// Appends a little-endian i32.
+priv fn ByteWriter.i32(mut writer: ByteWriter, value: i32) {
+    writer.bytes.push_u32_le(std.i32.cast_unsigned(value))
+}
+
+/// Appends a little-endian u64.
+priv fn ByteWriter.u64(mut writer: ByteWriter, value: u64) {
+    writer.bytes.push_u64_le(value)
+}
+
+/// Appends a little-endian i64.
+priv fn ByteWriter.i64(mut writer: ByteWriter, value: i64) {
+    writer.bytes.push_u64_le(std.i64.cast_unsigned(value))
+}
+
+/// Appends a little-endian f32.
+priv fn ByteWriter.f32(mut writer: ByteWriter, value: f32) {
+    writer.bytes.push_u32_le(std.f32.to_bits(value))
+}
+
+/// Appends a little-endian f64.
+priv fn ByteWriter.f64(mut writer: ByteWriter, value: f64) {
+    writer.bytes.push_u64_le(std.f64.to_bits(value))
+}
+
+/// Appends UTF-8 text bytes.
+priv fn ByteWriter.str(mut writer: ByteWriter, text: str) {
+    writer.bytes.push_str(text)
+}
+
+/// Appends count zero bytes.
+priv fn ByteWriter.zero(mut writer: ByteWriter, count: u64) {
+    let current = writer.bytes.len()
+    writer.bytes.resize(current + count, 0u8)
+}
+
+/// Appends an OpenVDB string (u32 length followed by raw bytes).
+priv fn ByteWriter.name(mut writer: ByteWriter, text: str) {
+    writer.u32(clamp_u32_from_u64(text.len()))
+    writer.bytes.push_str(text)
+}
+
+/// Overwrites a previously written little-endian i64 at position.
+priv fn ByteWriter.patch_i64(mut writer: ByteWriter, position: u64, value: i64) {
+    writer.bytes.put_u64_le(position, std.i64.cast_unsigned(value))
+}
+
+/// Consumes the writer and returns the bytes.
+priv fn ByteWriter.into_bytes(move writer: ByteWriter) -> Vec<u8> {
+    let ByteWriter { bytes } = move writer
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Small conversion and comparison helpers
+// ---------------------------------------------------------------------------
+
+priv fn clamp_u32_from_u64(value: u64) -> u32 {
+    if value > 4294967295u64 {
+        4294967295u32
+    } else {
+        value.to_u32()
+    }
+}
+
+priv fn clamp_i32_from_u64(value: u64) -> i32 {
+    if value > 2147483647u64 {
+        2147483647i32
+    } else {
+        value.to_i32()
+    }
+}
+
+priv fn clamp_i32_from_u32(value: u32) -> i32 {
+    if value > 2147483647u32 {
+        2147483647i32
+    } else {
+        value.to_i32()
+    }
+}
+
+priv fn clamp_i64_from_u64(value: u64) -> i64 {
+    if value > 9223372036854775807u64 {
+        9223372036854775807i64
+    } else {
+        value.to_i64()
+    }
+}
+
+priv fn cmp_i32(a: i32, b: i32) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_coord3_i32(a: [i32; 3], b: [i32; 3]) -> std.Ordering {
+    let c0 = cmp_i32(a[0], b[0])
+    if c0 is .Equal {
+        let c1 = cmp_i32(a[1], b[1])
+        if c1 is .Equal {
+            cmp_i32(a[2], b[2])
+        } else {
+            c1
+        }
+    } else {
+        c0
+    }
+}
+
+priv fn cmp_coord3_u32(a: [u32; 3], b: [u32; 3]) -> std.Ordering {
+    let c0 = cmp_u32(a[0], b[0])
+    if c0 is .Equal {
+        let c1 = cmp_u32(a[1], b[1])
+        if c1 is .Equal {
+            cmp_u32(a[2], b[2])
+        } else {
+            c1
+        }
+    } else {
+        c0
+    }
+}
+
+priv fn coord3_i32_eq(a: [i32; 3], b: [i32; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn coord3_u32_eq(a: [u32; 3], b: [u32; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn cmp_leaf_entry(a: LeafEntry, b: LeafEntry) -> std.Ordering {
+    let c5 = cmp_coord3_i32(a.i5, b.i5)
+    if c5 is .Equal {
+        let c4 = cmp_coord3_i32(a.i4, b.i4)
+        if c4 is .Equal {
+            cmp_coord3_i32(a.origin, b.origin)
+        } else {
+            c4
+        }
+    } else {
+        c5
+    }
+}
+
+priv fn coord3_str(coord: [u32; 3]) -> str {
+    let x = coord[0]
+    let y = coord[1]
+    let z = coord[2]
+    "[$x, $y, $z]"
+}
+
+priv fn coord3i_str(coord: [i32; 3]) -> str {
+    let x = coord[0]
+    let y = coord[1]
+    let z = coord[2]
+    "[$x, $y, $z]"
+}

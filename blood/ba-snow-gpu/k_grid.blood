@@ -1,0 +1,260 @@
+namespace ba_snow_gpu
+
+// Bit-for-bit port of crates/ba-snow-gpu/shaders/grid.wgsl.
+//
+// UBO A (SOLVER_UBO_WORDS = 40, dynamic):
+//   words  0..3   frame.pages     (pages.xyz, collider_count in .w)
+//   words  4..7   frame.origin_dx (origin .xyz, cell size dx in .w)
+//   words  8..11  frame.gravity   (gravity .xyz)
+//   words 12..15  frame.unit      (dt, dx_per_dt in .y, adh_scale in .z, ref_mass in .w)
+//   words 16..19  frame.control   (mask_words in .z, grid_cap in .w)
+//   words 28..31  now             (step_idx in .x, record_load in .y)
+//
+// Binding map for grid_settle (workgroup_size 64, 1, 1):
+//   RO: 8=keys, 9=touch, 13=shapes, 14=poses, 15=lattice
+//   RW: 16=grid
+//   AT: 24=counters (u32 atomic), 25=sums (i32 plain load/store), 26=load (u32 atomic)
+//
+// 64-bit fixed point: a frame of contact impulses spans too many magnitudes for
+// 32 bits, so add_wide() accumulates rounded f32 impulses into two 32-bit words
+// with carry propagation through the atomic load buffer.
+
+// ---------------------------------------------------------------------------
+// add_wide helper (64-bit fixed-point atomic accumulation on load[at..at+1])
+// ---------------------------------------------------------------------------
+
+priv fn kg_define_add_wide(load_buf: graphics.shaders.RWBufferU32) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let fb = graphics.shaders.begin_fn("kg_add_wide", [
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.in_f32(),
+    ], .Default)
+    let at = fb.arg_u32(0u32)
+    let value = fb.arg_f32(1u32)
+    let q = value.round().to_int()
+    let low = q.to_uint()
+    let old = load_buf.atomic_add(at, low)
+    let carry = k_sel_u(old.add(low).lt(old), ku(1u32), ku(0u32))
+    let high = k_sel_u(q.lt(ki(0i32)), ku(0xffffffffu32), ku(0u32)).add(carry)
+    graphics.shaders.begin_if(high.eq(ku(0u32)).not())
+        load_buf.atomic_add(at.add(ku(1u32)), high)
+    graphics.shaders.end_if()
+    graphics.shaders.end_fn([])
+}
+
+priv fn kg_call_add_wide(
+    h: graphics.shaders.ComputeFn,
+    at: graphics.shaders.Uint,
+    value: graphics.shaders.Scalar,
+) needs { graphics.shaders.ComputeBuild } {
+    let _ = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_u32(at),
+        graphics.shaders.arg_f32(value),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// grid_settle
+// ---------------------------------------------------------------------------
+
+pub fn prog_grid_settle() -> graphics.shaders.ComputeProgram fails { SnowError } {
+    provide { graphics.shaders.ComputeRecord } {
+        let keys = ro_buf(8u32)
+        let touch = ro_buf(9u32)
+        let grid = rw_buf(16u32)
+        let counters = rw_atom_u(24u32)
+        let sums = rw_atom_i(25u32)
+        let load_buf = rw_atom_u(26u32)
+        let h_collide = kcol_define_collide()
+        let h_add_wide = kg_define_add_wide(load_buf)
+
+        let frame = k_load_frame()
+        let now = k_load_now()
+        let now_x = now.x
+        let now_y = now.y
+
+        let wg = graphics.shaders.group_id()
+        let li = graphics.shaders.local_index()
+        let slot = wg.x.add(wg.y.mul(ku(K_ROW)))
+        let limit = counters.atomic_load(ku(3u32)).min(frame.control.w)
+        graphics.shaders.uniform_return_if(slot.ge(limit))
+
+        let at = slot.mul(ku(64u32)).add(li)
+        let base = at.mul(ku(4u32))
+        let area = frame.control.w.mul(ku(256u32)).add(at)
+
+        // Load the node momentum/mass words before clearing them in sums.
+        let s0 = graphics.shaders.local_i32(sums.load(base))
+        let s1 = graphics.shaders.local_i32(sums.load(base.add(ku(1u32))))
+        let s2 = graphics.shaders.local_i32(sums.load(base.add(ku(2u32))))
+        let s3 = graphics.shaders.local_i32(sums.load(base.add(ku(3u32))))
+        let failed = graphics.shaders.local_i32(sums.load(area))
+        sums.store(area, ki(0i32))
+
+        let sw3 = s3.get()
+        graphics.shaders.begin_if(sw3.le(ki(0i32)))
+            let any_nz = s0.get().eq(ki(0i32)).not()
+                .or(s1.get().eq(ki(0i32)).not())
+                .or(s2.get().eq(ki(0i32)).not())
+                .or(sw3.eq(ki(0i32)).not())
+            graphics.shaders.begin_if(any_nz)
+                let iz = graphics.shaders.begin_for(ku(0u32), ku(4u32), 4u32)
+                sums.store(base.add(iz), ki(0i32))
+                graphics.shaders.end_for()
+            graphics.shaders.end_if()
+            grid.set_f4_at(at, kv4s(kf(0.0f32)))
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        let ic = graphics.shaders.begin_for(ku(0u32), ku(4u32), 4u32)
+        sums.store(base.add(ic), ki(0i32))
+        graphics.shaders.end_for()
+
+        let mass = sw3.to_f32().div(kf(K_MASS_FX))
+        let v_init = kv3(s0.get().to_f32(), s1.get().to_f32(), s2.get().to_f32())
+            .div(kv3s(kf(K_MOMENTUM_FX).mul(mass)))
+            .add(frame.gravity.xyz())
+        let v = LVec3.new(v_init)
+
+        let words = frame.control.z
+        let node_u = k_u3_shl(
+            k_unpage(keys.u(slot), k_u4_xyz(frame.pages)),
+            2u32,
+        ).add(ku3(
+            li.bit_and(ku(3u32)),
+            li.shr(ku(2u32)).bit_and(ku(3u32)),
+            li.shr(ku(4u32)),
+        ))
+        let node = node_u.to_vec3()
+        let x = frame.origin_dx.xyz().add(node.times(frame.origin_dx.w))
+
+        let solids_l = graphics.shaders.local_u32(ku(0u32))
+        let sw = graphics.shaders.begin_for(ku(0u32), words, K_UNBOUNDED_ITERS)
+        let tw = touch.u(slot.mul(words).add(sw))
+        solids_l.set(solids_l.get().add(tw.count_bits()))
+        graphics.shaders.end_for()
+        let solids = solids_l.get()
+
+        // A second sweep settles nodes wedged between two solids.
+        let sweeps = k_sel_u(solids.gt(ku(1u32)), ku(2u32), ku(1u32))
+
+        let cache_idx0 = graphics.shaders.local_u32(ku(K_NONE))
+        let cache_h0_n = LVec3.new(kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)))
+        let cache_h0_phi = graphics.shaders.local_f32(kf(1.0e9f32))
+        let cache_h0_v = LVec3.new(kv3s(kf(0.0f32)))
+        let cache_h1_n = LVec3.new(kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)))
+        let cache_h1_phi = graphics.shaders.local_f32(kf(1.0e9f32))
+        let cache_h1_v = LVec3.new(kv3s(kf(0.0f32)))
+        let h_n = LVec3.new(kv3(kf(0.0f32), kf(0.0f32), kf(1.0f32)))
+        let h_phi = graphics.shaders.local_f32(kf(0.0f32))
+        let h_v = LVec3.new(kv3s(kf(0.0f32)))
+        let slip = LVec3.new(kv3s(kf(0.0f32)))
+        let bits_l = graphics.shaders.local_u32(ku(0u32))
+
+        let visit = graphics.shaders.begin_for(ku(0u32), sweeps.mul(words), K_UNBOUNDED_ITERS)
+            let word = visit.rem(words)
+            bits_l.set(touch.u(slot.mul(words).add(word)))
+            graphics.shaders.begin_while(|| { bits_l.get().eq(ku(0u32)).not() }, K_UNBOUNDED_ITERS)
+                let bits_now = bits_l.get()
+                let index = word.mul(ku(32u32)).add(bits_now.first_trailing_bit())
+                bits_l.set(bits_now.bit_and(bits_now.sub(ku(1u32))))
+
+                let use_cache = solids.eq(ku(2u32)).and(visit.ge(words))
+                graphics.shaders.begin_if(use_cache)
+                    graphics.shaders.begin_if(index.eq(cache_idx0.get()))
+                        h_n.set(cache_h0_n.get())
+                        h_phi.set(cache_h0_phi.get())
+                        h_v.set(cache_h0_v.get())
+                    graphics.shaders.begin_else()
+                        h_n.set(cache_h1_n.get())
+                        h_phi.set(cache_h1_phi.get())
+                        h_v.set(cache_h1_v.get())
+                    graphics.shaders.end_if()
+                graphics.shaders.begin_else()
+                    let hit = kcol_call_collide(h_collide, index, now_x, x)
+                    h_n.set(hit.normal)
+                    h_phi.set(hit.phi)
+                    h_v.set(hit.velocity)
+                    graphics.shaders.begin_if(solids.eq(ku(2u32)))
+                        graphics.shaders.begin_if(cache_idx0.get().eq(ku(K_NONE)))
+                            cache_idx0.set(index)
+                            cache_h0_n.set(hit.normal)
+                            cache_h0_phi.set(hit.phi)
+                            cache_h0_v.set(hit.velocity)
+                        graphics.shaders.begin_else()
+                            cache_h1_n.set(hit.normal)
+                            cache_h1_phi.set(hit.phi)
+                            cache_h1_v.set(hit.velocity)
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+
+                // Half a cell early, so contact strains the snow instead of projecting it.
+                graphics.shaders.continue_if(h_phi.get().ge(kf(0.5f32).mul(frame.origin_dx.w)))
+
+                let pose_adh = kcol_pose_adhesion(index, now_x, frame.pages.w)
+                let pose_fric = kcol_pose_friction(index, now_x, frame.pages.w)
+                let h_normal = h_n.get()
+                let wall = h_v.get().div(kv3s(frame.unit.y))
+                let rel = v.get().sub(wall)
+                let away = rel.dot(h_normal)
+                slip.set(rel.sub(h_normal.times(away)))
+                let speed = slip.get().length()
+
+                // The bond is a traction limit. Only shear beyond Coulomb friction loads
+                // it; what exceeds the bond is real sliding and weakens it, so a slab
+                // that lets go keeps going.
+                // Adhesion needs surviving bonds and contact area. A receding
+                // wall cannot tow a whole face by one unsupported fragment.
+                let intact = kf(1.0f32)
+                    .sub(failed.get().to_f32().div(sw3.to_f32()))
+                    .clamp(kf(0.0f32), kf(1.0f32))
+                let wall_still = wall.dot(wall).eq(kf(0.0f32))
+                let contact_cond = k_coupled().or(away.le(kf(0.0f32)).and(wall_still))
+                let contact_low = intact.mul(kf(1.0f32).min(mass))
+                let contact = k_sel_f(contact_cond, kf(1.0f32), contact_low)
+                let bond = pose_adh.mul(frame.unit.z).mul(contact).div(mass)
+                let coulomb = pose_fric.mul(away.neg().max(kf(0.0f32)))
+                let shear = speed.sub(coulomb).max(kf(0.0f32))
+                let loose = kv2(shear, away.max(kf(0.0f32))).length().sub(bond).max(kf(0.0f32))
+                let hold = bond.mul(loose.neg().mul(frame.unit.y).mul(kf(4.0f32)).exp())
+                // Pull and shear share one bond.
+                let pull = away.clamp(kf(0.0f32), hold)
+                let grip = coulomb.add(
+                    hold.mul(hold).sub(pull.mul(pull)).max(kf(0.0f32)).sqrt(),
+                )
+                let slip_scale = kf(1.0f32)
+                    .sub(grip.div(speed.max(kf(1.0e-12f32))))
+                    .max(kf(0.0f32))
+                slip.set(slip.get().times(slip_scale))
+                let next = wall
+                    .add(slip.get())
+                    .add(h_normal.times(away.sub(hold).max(kf(0.0f32))))
+                graphics.shaders.begin_if(now_y.eq(ku(0u32)).not())
+                    let impulse = v.get().sub(next)
+                        .times(mass)
+                        .times(frame.unit.w)
+                        .times(frame.unit.y)
+                        .times(kf(67108864.0f32))
+                    let twist = x.cross(impulse)
+                    let ibase = index.mul(ku(12u32))
+                    kg_call_add_wide(h_add_wide, ibase, impulse.x)
+                    kg_call_add_wide(h_add_wide, ibase.add(ku(6u32)), twist.x)
+                    kg_call_add_wide(h_add_wide, ibase.add(ku(2u32)), impulse.y)
+                    kg_call_add_wide(h_add_wide, ibase.add(ku(8u32)), twist.y)
+                    kg_call_add_wide(h_add_wide, ibase.add(ku(4u32)), impulse.z)
+                    kg_call_add_wide(h_add_wide, ibase.add(ku(10u32)), twist.z)
+                graphics.shaders.end_if()
+                v.set(next)
+            graphics.shaders.end_while()
+        graphics.shaders.end_for()
+
+        let vv = v.get()
+        let fastest = vv.x.abs().max(vv.y.abs().max(vv.z.abs()))
+        graphics.shaders.begin_if(fastest.gt(kf(0.5f32)))
+            counters.atomic_add(ku(13u32), ku(1u32))
+            v.set(vv.times(kf(0.5f32).div(fastest)))
+        graphics.shaders.end_if()
+        let v_final = v.get()
+        grid.set_f4_at(at, kv4(v_final.x, v_final.y, v_final.z, mass))
+        kc_finish(64u32, 1u32, 1u32)?
+    }
+}

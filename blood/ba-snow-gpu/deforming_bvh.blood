@@ -1,0 +1,1705 @@
+namespace ba_snow_gpu
+
+// Fixed-topology deforming triangle-mesh BVH, exact swept-AABB refitting,
+// angle-weighted vertex/edge pseudonormals, and compact snow-slot packing.
+// Mirrors the DeformingBvh half of crates/ba-fluid-gpu/src/collider/deforming.rs
+// and the preorder SAH builder in crates/ba-fluid-gpu/src/collider.rs.
+
+/// Float count per compact endpoint-AABB record in pack_snow_slot.
+pub const SNOW_DEFORM_BOUNDS_FLOATS: u64 = 16u64
+/// Float count per triangle payload record in pack_snow_slot.
+pub const SNOW_DEFORM_TRI_FLOATS: u64 = 32u64
+
+// ---------------------------------------------------------------------------
+// Preorder SAH BVH construction (bit-exact with mesh_bvh + std select)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct dbvh_Node {
+    pub tri: u32
+    pub lo: [f32; 3]
+    pub hi: [f32; 3]
+    pub end: u32
+}
+
+/// Monotonic unsigned key matching f32.total_cmp ordering.
+priv fn dbvh_total_key(x: f32) -> u32 {
+    let b: u32 = std.f32.to_bits(x)
+    if (b & 0x80000000u32) != 0u32 {
+        b ^ 0xffffffffu32
+    } else {
+        b | 0x80000000u32
+    }
+}
+
+/// f32.total_cmp(a.lo[axis] + a.hi[axis], b.lo[axis] + b.hi[axis]) < 0.
+priv fn dbvh_node_lt(a: dbvh_Node, b: dbvh_Node, axis: u64) -> bool {
+    let ka: u32 = dbvh_total_key(a.lo[axis] + a.hi[axis])
+    let kb: u32 = dbvh_total_key(b.lo[axis] + b.hi[axis])
+    ka < kb
+}
+
+/// Partition predicate: normal is_less(a, b), or inverted !is_less(b, a).
+priv fn dbvh_cmp_closure(a: dbvh_Node, b: dbvh_Node, axis: u64, inverted: bool) -> bool {
+    if inverted {
+        !dbvh_node_lt(b, a, axis)
+    } else {
+        dbvh_node_lt(a, b, axis)
+    }
+}
+
+priv fn dbvh_min_index(nodes: Vec<dbvh_Node>, base: u64, len: u64, axis: u64) -> u64 {
+    let best: u64 = 0u64
+    let i: u64 = 1u64
+    while i < len {
+        if dbvh_node_lt(nodes[base + i], nodes[base + best], axis) {
+            best = i
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn dbvh_max_index(nodes: Vec<dbvh_Node>, base: u64, len: u64, axis: u64) -> u64 {
+    let best: u64 = 0u64
+    let i: u64 = 1u64
+    while i < len {
+        if dbvh_node_lt(nodes[base + best], nodes[base + i], axis) {
+            best = i
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn dbvh_insertion_pass(mut nodes: Vec<dbvh_Node>, base: u64, tail: u64, axis: u64) {
+    if !dbvh_node_lt(nodes[base + tail], nodes[base + tail - 1u64], axis) {
+        return
+    }
+    let tmp: dbvh_Node = nodes[base + tail]
+    let gap: u64 = tail
+    let sift: u64 = tail - 1u64
+    loop {
+        nodes[base + gap] = nodes[base + sift]
+        gap = sift
+        if sift == 0u64 {
+            break
+        }
+        sift -= 1u64
+        if !dbvh_node_lt(tmp, nodes[base + sift], axis) {
+            break
+        }
+    }
+    nodes[base + gap] = tmp
+}
+
+priv fn dbvh_insertion_sort(mut nodes: Vec<dbvh_Node>, base: u64, len: u64, axis: u64) {
+    let tail: u64 = 1u64
+    while tail < len {
+        dbvh_insertion_pass(mut nodes, base, tail, axis)
+        tail += 1u64
+    }
+}
+
+/// Lomuto branchless cyclic partition matching Rust 1.100 select.rs for 32-byte types.
+priv fn dbvh_partition(
+    mut nodes: Vec<dbvh_Node>,
+    base: u64,
+    len: u64,
+    pivot_rel: u64,
+    axis: u64,
+    inverted: bool,
+) -> u64 {
+    if len == 0u64 {
+        return 0u64
+    }
+    if pivot_rel != 0u64 {
+        nodes.swap(base, base + pivot_rel)
+    }
+    let pivot: dbvh_Node = nodes[base]
+    let m: u64 = len - 1u64
+    if m == 0u64 {
+        return 0u64
+    }
+    let gap_value: dbvh_Node = nodes[base + 1u64]
+    let gap_pos: u64 = 0u64
+    let num_lt: u64 = 0u64
+    let right: u64 = 1u64
+    while right < m {
+        let right_lt: bool = dbvh_cmp_closure(nodes[base + 1u64 + right], pivot, axis, inverted)
+        let left: u64 = num_lt
+        nodes[base + 1u64 + gap_pos] = nodes[base + 1u64 + left]
+        nodes[base + 1u64 + left] = nodes[base + 1u64 + right]
+        gap_pos = right
+        if right_lt {
+            num_lt += 1u64
+        }
+        right += 1u64
+    }
+    let last_lt: bool = dbvh_cmp_closure(gap_value, pivot, axis, inverted)
+    let left2: u64 = num_lt
+    nodes[base + 1u64 + gap_pos] = nodes[base + 1u64 + left2]
+    nodes[base + 1u64 + left2] = gap_value
+    if last_lt {
+        num_lt += 1u64
+    }
+    if num_lt != 0u64 {
+        nodes.swap(base, base + num_lt)
+    }
+    num_lt
+}
+
+priv fn dbvh_median3_abs(
+    nodes: Vec<dbvh_Node>,
+    base: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    axis: u64,
+) -> u64 {
+    let x: bool = dbvh_node_lt(nodes[base + a], nodes[base + b], axis)
+    let y: bool = dbvh_node_lt(nodes[base + a], nodes[base + c], axis)
+    if x == y {
+        let z: bool = dbvh_node_lt(nodes[base + b], nodes[base + c], axis)
+        if z != x {
+            return c
+        }
+        return b
+    }
+    a
+}
+
+priv fn dbvh_median3_rec(
+    nodes: Vec<dbvh_Node>,
+    base: u64,
+    a_in: u64,
+    b_in: u64,
+    c_in: u64,
+    n: u64,
+    axis: u64,
+) -> u64 {
+    let a: u64 = a_in
+    let b: u64 = b_in
+    let c: u64 = c_in
+    if n * 8u64 >= 64u64 {
+        let n8: u64 = n / 8u64
+        a = dbvh_median3_rec(nodes, base, a, a + n8 * 4u64, a + n8 * 7u64, n8, axis)
+        b = dbvh_median3_rec(nodes, base, b, b + n8 * 4u64, b + n8 * 7u64, n8, axis)
+        c = dbvh_median3_rec(nodes, base, c, c + n8 * 4u64, c + n8 * 7u64, n8, axis)
+    }
+    dbvh_median3_abs(nodes, base, a, b, c, axis)
+}
+
+priv fn dbvh_choose_pivot(
+    nodes: Vec<dbvh_Node>,
+    base: u64,
+    len: u64,
+    axis: u64,
+) -> u64 {
+    let len_div_8: u64 = len / 8u64
+    let a: u64 = 0u64
+    let b: u64 = len_div_8 * 4u64
+    let c: u64 = len_div_8 * 7u64
+    if len < 64u64 {
+        dbvh_median3_abs(nodes, base, a, b, c, axis)
+    } else {
+        dbvh_median3_rec(nodes, base, a, b, c, len_div_8, axis)
+    }
+}
+
+priv fn dbvh_median_idx(
+    nodes: Vec<dbvh_Node>,
+    base: u64,
+    a_in: u64,
+    b: u64,
+    c_in: u64,
+    axis: u64,
+) -> u64 {
+    let a: u64 = a_in
+    let c: u64 = c_in
+    if dbvh_node_lt(nodes[base + c], nodes[base + a], axis) {
+        let tmp: u64 = a
+        a = c
+        c = tmp
+    }
+    if dbvh_node_lt(nodes[base + c], nodes[base + b], axis) {
+        return c
+    }
+    if dbvh_node_lt(nodes[base + b], nodes[base + a], axis) {
+        return a
+    }
+    b
+}
+
+priv fn dbvh_ninther(
+    mut nodes: Vec<dbvh_Node>,
+    base: u64,
+    a_in: u64,
+    b_in: u64,
+    c_in: u64,
+    d_in: u64,
+    e: u64,
+    f_in: u64,
+    g: u64,
+    h_in: u64,
+    i_in: u64,
+    axis: u64,
+) {
+    let a: u64 = a_in
+    let b2: u64 = dbvh_median_idx(nodes, base, a, b_in, c_in, axis)
+    let h2: u64 = dbvh_median_idx(nodes, base, g, h_in, i_in, axis)
+    if dbvh_node_lt(nodes[base + h2], nodes[base + b2], axis) {
+        let tmp: u64 = b2
+        b2 = h2
+        h2 = tmp
+    }
+    let dd: u64 = d_in
+    let ff: u64 = f_in
+    if dbvh_node_lt(nodes[base + ff], nodes[base + dd], axis) {
+        let tmp: u64 = dd
+        dd = ff
+        ff = tmp
+    }
+    if dbvh_node_lt(nodes[base + e], nodes[base + dd], axis) {
+        // keep dd
+    } else if dbvh_node_lt(nodes[base + ff], nodes[base + e], axis) {
+        dd = ff
+    } else {
+        if dbvh_node_lt(nodes[base + e], nodes[base + b2], axis) {
+            nodes.swap(base + e, base + b2)
+        } else if dbvh_node_lt(nodes[base + h2], nodes[base + e], axis) {
+            nodes.swap(base + e, base + h2)
+        }
+        return
+    }
+    if dbvh_node_lt(nodes[base + dd], nodes[base + b2], axis) {
+        dd = b2
+    } else if dbvh_node_lt(nodes[base + h2], nodes[base + dd], axis) {
+        dd = h2
+    }
+    nodes.swap(base + dd, base + e)
+}
+
+priv fn dbvh_median_of_medians(
+    mut nodes: Vec<dbvh_Node>,
+    base_in: u64,
+    len_in: u64,
+    k_in: u64,
+    axis: u64,
+) {
+    let base: u64 = base_in
+    let len: u64 = len_in
+    let k: u64 = k_in
+    loop {
+        if len <= 16u64 {
+            if len >= 2u64 {
+                dbvh_insertion_sort(mut nodes, base, len, axis)
+            }
+            return
+        }
+        if k == len - 1u64 {
+            let max_idx: u64 = dbvh_max_index(nodes, base, len, axis)
+            if max_idx != k {
+                nodes.swap(base + max_idx, base + k)
+            }
+            return
+        } else if k == 0u64 {
+            let min_idx: u64 = dbvh_min_index(nodes, base, len, axis)
+            if min_idx != k {
+                nodes.swap(base + min_idx, base + k)
+            }
+            return
+        }
+        let p: u64 = dbvh_median_of_ninthers(mut nodes, base, len, axis)
+        if p == k {
+            return
+        } else if p > k {
+            len = p
+        } else {
+            base = base + p + 1u64
+            len = len - p - 1u64
+            k = k - p - 1u64
+        }
+    }
+}
+
+priv fn dbvh_median_of_ninthers(
+    mut nodes: Vec<dbvh_Node>,
+    base: u64,
+    len: u64,
+    axis: u64,
+) -> u64 {
+    let frac: u64 = if len <= 1024u64 {
+        len / 12u64
+    } else if len <= 131072u64 {
+        len / 64u64
+    } else {
+        len / 1024u64
+    }
+    let pivot: u64 = frac / 2u64
+    let lo: u64 = len / 2u64 - pivot
+    let hi: u64 = frac + lo
+    let gap: u64 = (len - 9u64 * frac) / 4u64
+    let a: u64 = lo - 4u64 * frac - gap
+    let b: u64 = hi + gap
+    let i: u64 = lo
+    while i < hi {
+        dbvh_ninther(
+            mut nodes,
+            base,
+            a,
+            i - frac,
+            b,
+            a + 1u64,
+            i,
+            b + 1u64,
+            a + 2u64,
+            i + frac,
+            b + 2u64,
+            axis,
+        )
+        a += 3u64
+        b += 3u64
+        i += 1u64
+    }
+    dbvh_median_of_medians(mut nodes, base + lo, frac, pivot, axis)
+    dbvh_partition(mut nodes, base, len, lo + pivot, axis, false)
+}
+
+priv fn dbvh_partition_at_index_loop(
+    mut nodes: Vec<dbvh_Node>,
+    base_in: u64,
+    len_in: u64,
+    index_in: u64,
+    has_ancestor_in: bool,
+    ancestor_in: dbvh_Node,
+    axis: u64,
+) {
+    let base: u64 = base_in
+    let len: u64 = len_in
+    let index: u64 = index_in
+    let has_ancestor: bool = has_ancestor_in
+    let ancestor: dbvh_Node = ancestor_in
+    let limit: i32 = 16i32
+    loop {
+        if len <= 16u64 {
+            if len >= 2u64 {
+                dbvh_insertion_sort(mut nodes, base, len, axis)
+            }
+            return
+        }
+        if limit == 0i32 {
+            dbvh_median_of_medians(mut nodes, base, len, index, axis)
+            return
+        }
+        limit -= 1i32
+        let pivot_pos: u64 = dbvh_choose_pivot(nodes, base, len, axis)
+        if has_ancestor {
+            let pivot_node: dbvh_Node = nodes[base + pivot_pos]
+            if !dbvh_node_lt(ancestor, pivot_node, axis) {
+                let num_lt: u64 = dbvh_partition(mut nodes, base, len, pivot_pos, axis, true)
+                let mid: u64 = num_lt + 1u64
+                if mid > index {
+                    return
+                }
+                base = base + mid
+                len = len - mid
+                index = index - mid
+                has_ancestor = false
+                continue
+            }
+        }
+        let mid2: u64 = dbvh_partition(mut nodes, base, len, pivot_pos, axis, false)
+        if mid2 < index {
+            let pivot_next: dbvh_Node = nodes[base + mid2]
+            base = base + mid2 + 1u64
+            len = len - mid2 - 1u64
+            index = index - mid2 - 1u64
+            has_ancestor = true
+            ancestor = pivot_next
+        } else if mid2 > index {
+            len = mid2
+        } else {
+            return
+        }
+    }
+}
+
+priv fn dbvh_select_nth_unstable_by(
+    mut nodes: Vec<dbvh_Node>,
+    base: u64,
+    len: u64,
+    index: u64,
+    axis: u64,
+) {
+    if len == 0u64 || index >= len {
+        return
+    }
+    if index == len - 1u64 {
+        let max_idx: u64 = dbvh_max_index(nodes, base, len, axis)
+        if max_idx != index {
+            nodes.swap(base + max_idx, base + index)
+        }
+    } else if index == 0u64 {
+        let min_idx: u64 = dbvh_min_index(nodes, base, len, axis)
+        if min_idx != index {
+            nodes.swap(base + min_idx, base + index)
+        }
+    } else {
+        let dummy: dbvh_Node = dbvh_Node {
+            tri: 0u32
+            lo: [0.0f32, 0.0f32, 0.0f32]
+            hi: [0.0f32, 0.0f32, 0.0f32]
+            end: 0u32
+        }
+        dbvh_partition_at_index_loop(mut nodes, base, len, index, false, dummy, axis)
+    }
+}
+
+priv fn dbvh_pinf3() -> [f32; 3] {
+    [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+}
+
+priv fn dbvh_ninf3() -> [f32; 3] {
+    [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+}
+
+priv fn dbvh_area(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let d: [f32; 3] = v3_max(v3_sub(b, a), v3_zero())
+    d[0] * d[1] + d[1] * d[2] + d[2] * d[0]
+}
+
+priv fn dbvh_index(mut nodes: Vec<dbvh_Node>, base: u64, len: u64) {
+    if len == 0u64 {
+        return
+    }
+    let lo: [f32; 3] = dbvh_pinf3()
+    let hi: [f32; 3] = dbvh_ninf3()
+    let clo: [f32; 3] = dbvh_pinf3()
+    let chi: [f32; 3] = dbvh_ninf3()
+    let i: u64 = 0u64
+    while i < len {
+        let n: dbvh_Node = nodes[base + i]
+        lo = v3_min(lo, n.lo)
+        hi = v3_max(hi, n.hi)
+        let c: [f32; 3] = v3_add(n.lo, n.hi)
+        clo = v3_min(clo, c)
+        chi = v3_max(chi, c)
+        i += 1u64
+    }
+    let cext: [f32; 3] = v3_sub(chi, clo)
+    let extent: [f32; 3] = if v3_max_elem(cext) > 0.0f32 {
+        cext
+    } else {
+        v3_sub(hi, lo)
+    }
+    let axis: u64 = if extent[0] >= col_fmax(extent[1], extent[2]) {
+        0u64
+    } else if extent[1] >= extent[2] {
+        1u64
+    } else {
+        2u64
+    }
+    let middle: u64 = len / 2u64
+    if len >= 16u64 && v3_max_elem(cext) > 0.0f32 {
+        let min_side: u64 = if len / 16u64 > 1u64 { len / 16u64 } else { 1u64 }
+        let best_cost: f32 = std.f32.INFINITY
+        let best_left: u64 = 0u64
+        let best_axis: u64 = axis
+        let ax: u64 = 0u64
+        while ax < 3u64 {
+            if cext[ax] > 0.0f32 {
+                let count: [u32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+                let blo: [[f32; 3]; 8] = [dbvh_pinf3(), dbvh_pinf3(), dbvh_pinf3(), dbvh_pinf3(), dbvh_pinf3(), dbvh_pinf3(), dbvh_pinf3(), dbvh_pinf3()]
+                let bhi: [[f32; 3]; 8] = [dbvh_ninf3(), dbvh_ninf3(), dbvh_ninf3(), dbvh_ninf3(), dbvh_ninf3(), dbvh_ninf3(), dbvh_ninf3(), dbvh_ninf3()]
+                let scale: f32 = 8.0f32 / cext[ax]
+                let cmin: f32 = clo[ax]
+                let ni: u64 = 0u64
+                while ni < len {
+                    let nd: dbvh_Node = nodes[base + ni]
+                    let raw: f32 = (nd.lo[ax] + nd.hi[ax] - cmin) * scale
+                    let rawb: u64 = raw.to_u64()
+                    let b: u64 = if rawb >= 7u64 { 7u64 } else { rawb }
+                    count[b] += 1u32
+                    blo[b] = v3_min(blo[b], nd.lo)
+                    bhi[b] = v3_max(bhi[b], nd.hi)
+                    ni += 1u64
+                }
+                let r_lo: [[f32; 3]; 8] = [dbvh_pinf3(), dbvh_pinf3(), dbvh_pinf3(), dbvh_pinf3(), dbvh_pinf3(), dbvh_pinf3(), dbvh_pinf3(), dbvh_pinf3()]
+                let r_hi: [[f32; 3]; 8] = [dbvh_ninf3(), dbvh_ninf3(), dbvh_ninf3(), dbvh_ninf3(), dbvh_ninf3(), dbvh_ninf3(), dbvh_ninf3(), dbvh_ninf3()]
+                let r_cnt: [u32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+                let acc_lo: [f32; 3] = dbvh_pinf3()
+                let acc_hi: [f32; 3] = dbvh_ninf3()
+                let acc_c: u32 = 0u32
+                let b: u64 = 8u64
+                while b > 1u64 {
+                    b -= 1u64
+                    acc_lo = v3_min(acc_lo, blo[b])
+                    acc_hi = v3_max(acc_hi, bhi[b])
+                    acc_c += count[b]
+                    r_lo[b] = acc_lo
+                    r_hi[b] = acc_hi
+                    r_cnt[b] = acc_c
+                }
+                let l_lo: [f32; 3] = dbvh_pinf3()
+                let l_hi: [f32; 3] = dbvh_ninf3()
+                let l_cnt: u32 = 0u32
+                let bb: u64 = 0u64
+                while bb < 7u64 {
+                    l_lo = v3_min(l_lo, blo[bb])
+                    l_hi = v3_max(l_hi, bhi[bb])
+                    l_cnt += count[bb]
+                    let lc: u64 = l_cnt.to_u64()
+                    let rc: u64 = r_cnt[bb + 1u64].to_u64()
+                    if !(lc < min_side || rc < min_side) {
+                        let cost: f32 = l_cnt.to_f32() * dbvh_area(l_lo, l_hi)
+                            + r_cnt[bb + 1u64].to_f32() * dbvh_area(r_lo[bb + 1u64], r_hi[bb + 1u64])
+                        if cost < best_cost {
+                            best_cost = cost
+                            best_left = lc
+                            best_axis = ax
+                        }
+                    }
+                    bb += 1u64
+                }
+            }
+            ax += 1u64
+        }
+        if best_left > 0u64 && best_left < len {
+            middle = best_left
+            axis = best_axis
+        }
+    }
+    dbvh_select_nth_unstable_by(mut nodes, base, len, middle, axis)
+    if middle != 0u64 {
+        nodes.swap(base, base + middle)
+    }
+    dbvh_index(mut nodes, base + 1u64, middle)
+    dbvh_index(mut nodes, base + 1u64 + middle, len - 1u64 - middle)
+    nodes[base].lo = lo
+    nodes[base].hi = hi
+    nodes[base].end = (base + len).to_u32()
+}
+
+priv fn dbvh_mesh_bvh(vertices: [[f32; 3]], triangles: [[u32; 3]]) -> Vec<dbvh_Node> {
+    let dense: Vec<dbvh_Node> = Vec.with_capacity<dbvh_Node>(triangles.len())
+    let i: u64 = 0u64
+    while i < triangles.len() {
+        let t: [u32; 3] = triangles[i]
+        let a: [f32; 3] = vertices[t[0].to_u64()]
+        let b: [f32; 3] = vertices[t[1].to_u64()]
+        let c: [f32; 3] = vertices[t[2].to_u64()]
+        dense.push(dbvh_Node {
+            tri: i.to_u32()
+            lo: v3_min(v3_min(a, b), c)
+            hi: v3_max(v3_max(a, b), c)
+            end: 0u32
+        })
+        i += 1u64
+    }
+    let dense_len: u64 = dense.len()
+    dbvh_index(mut dense, 0u64, dense_len)
+    dense
+}
+
+// ---------------------------------------------------------------------------
+// DeformingBvh
+// ---------------------------------------------------------------------------
+
+pub struct DeformingBvh {
+    priv tri_verts: Vec<[u32; 3]>
+    priv tri_orig: Vec<u32>
+    priv node_end: Vec<u32>
+    priv tri_edges: Vec<[u32; 3]>
+    priv active_verts: Vec<u32>
+    priv has_active_verts: bool
+    priv edge_count: u64
+    priv is_open_flag: bool
+    priv x0: Vec<[f32; 3]>
+    priv x1: Vec<[f32; 3]>
+    priv lo0: Vec<[f32; 3]>
+    priv hi0: Vec<[f32; 3]>
+    priv lo1: Vec<[f32; 3]>
+    priv hi1: Vec<[f32; 3]>
+    priv face_n0: Vec<[f32; 3]>
+    priv face_n1: Vec<[f32; 3]>
+    priv vert_n0: Vec<[f32; 3]>
+    priv vert_n1: Vec<[f32; 3]>
+    priv edge_n0: Vec<[f32; 3]>
+    priv edge_n1: Vec<[f32; 3]>
+    priv degen: Vec<u8>
+    priv ok0: Vec<u8>
+    priv ok1: Vec<u8>
+    priv has_last_end_frame: bool
+    priv last_end_frame: u32
+    priv has_last_interval: bool
+    priv interval_i0: u64
+    priv interval_i1: u64
+    priv inv_frame_dt: f32
+    priv max_disp: f32
+    priv max_speed_val: f32
+    priv swept_lo: [f32; 3]
+    priv swept_hi: [f32; 3]
+}
+
+priv fn dbvh_mesh_is_open_fast(triangles: [[u32; 3]]) -> bool {
+    let keys: Vec<u64> = Vec.with_capacity<u64>(triangles.len() * 3u64)
+    let ti: u64 = 0u64
+    while ti < triangles.len() {
+        let tri: [u32; 3] = triangles[ti]
+        if !(tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2]) {
+            keys.push(col_edge_key(tri[0], tri[1]))
+            keys.push(col_edge_key(tri[1], tri[2]))
+            keys.push(col_edge_key(tri[2], tri[0]))
+        }
+        ti += 1u64
+    }
+    if keys.is_empty() {
+        return true
+    }
+    keys.sort()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k: u64 = keys[i]
+        let j: u64 = i + 1u64
+        while j < keys.len() && keys[j] == k {
+            j += 1u64
+        }
+        if j - i != 2u64 {
+            return true
+        }
+        i = j
+    }
+    false
+}
+
+priv fn dbvh_empty_bvh(is_open: bool) -> DeformingBvh {
+    DeformingBvh {
+        tri_verts: Vec.new<[u32; 3]>()
+        tri_orig: Vec.new<u32>()
+        node_end: Vec.new<u32>()
+        tri_edges: Vec.new<[u32; 3]>()
+        active_verts: Vec.new<u32>()
+        has_active_verts: true
+        edge_count: 0u64
+        is_open_flag: is_open
+        x0: Vec.new<[f32; 3]>()
+        x1: Vec.new<[f32; 3]>()
+        lo0: Vec.new<[f32; 3]>()
+        hi0: Vec.new<[f32; 3]>()
+        lo1: Vec.new<[f32; 3]>()
+        hi1: Vec.new<[f32; 3]>()
+        face_n0: Vec.new<[f32; 3]>()
+        face_n1: Vec.new<[f32; 3]>()
+        vert_n0: Vec.new<[f32; 3]>()
+        vert_n1: Vec.new<[f32; 3]>()
+        edge_n0: Vec.new<[f32; 3]>()
+        edge_n1: Vec.new<[f32; 3]>()
+        degen: Vec.new<u8>()
+        ok0: Vec.new<u8>()
+        ok1: Vec.new<u8>()
+        has_last_end_frame: false
+        last_end_frame: 0u32
+        has_last_interval: false
+        interval_i0: 0u64
+        interval_i1: 0u64
+        inv_frame_dt: 0.0f32
+        max_disp: 0.0f32
+        max_speed_val: 0.0f32
+        swept_lo: [0.0f32, 0.0f32, 0.0f32]
+        swept_hi: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+pub fn DeformingBvh.new(m: DeformingMeshData) -> DeformingBvh fails { SnowError } {
+    DeformingBvh.new_in_domain(m, .None)?
+}
+
+pub fn DeformingBvh.new_in_domain(
+    m: DeformingMeshData,
+    domain: Option<([f32; 3], [f32; 3], f32)>,
+) -> DeformingBvh fails { SnowError } {
+    m.validate()?
+    let vcount: u64 = m.vertex_count()
+    let tris_view: [[u32; 3]] = m.triangles.view_of()
+    let is_open_flag: bool = dbvh_mesh_is_open_fast(tris_view)
+
+    let kept_tris: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let kept_orig: Vec<u32> = Vec.new<u32>()
+    let active_vec: Vec<u32> = Vec.new<u32>()
+    let has_active: bool = false
+    let bvh_verts: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+
+    if domain is .Some(dom) {
+        let dmin: [f32; 3] = dom.0
+        let dmax: [f32; 3] = dom.1
+        let pad: f32 = dom.2
+        let padv: f32 = col_fmax(pad, 0.0f32)
+        let dlo: [f32; 3] = v3_sub(dmin, v3_splat(padv))
+        let dhi: [f32; 3] = v3_add(dmax, v3_splat(padv))
+        let v_lo: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(
+            vcount,
+            [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY],
+        )
+        let v_hi: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(
+            vcount,
+            [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY],
+        )
+        let fi: u64 = 0u64
+        while fi < m.frames.len() {
+            let nverts: u64 = m.frames[fi].vertices.len()
+            let vi: u64 = 0u64
+            while vi < nverts {
+                let p: [f32; 3] = m.frames[fi].vertices[vi]
+                v_lo[vi] = v3_min(v_lo[vi], p)
+                v_hi[vi] = v3_max(v_hi[vi], p)
+                vi += 1u64
+            }
+            fi += 1u64
+        }
+        let primary_vert: Vec<u8> = Vec.filled<u8>(vcount, 0u8)
+        let tri_primary: Vec<u8> = Vec.filled<u8>(m.triangles.len(), 0u8)
+        let any_primary: bool = false
+        let ti: u64 = 0u64
+        while ti < m.triangles.len() {
+            let tri: [u32; 3] = m.triangles[ti]
+            if !(tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2]) {
+                let ia: u64 = tri[0].to_u64()
+                let ib: u64 = tri[1].to_u64()
+                let ic: u64 = tri[2].to_u64()
+                let tlo: [f32; 3] = v3_min(v3_min(v_lo[ia], v_lo[ib]), v_lo[ic])
+                let thi: [f32; 3] = v3_max(v3_max(v_hi[ia], v_hi[ib]), v_hi[ic])
+                if !(col_any_lt(thi, dlo) || col_any_gt(tlo, dhi)) {
+                    tri_primary[ti] = 1u8
+                    primary_vert[ia] = 1u8
+                    primary_vert[ib] = 1u8
+                    primary_vert[ic] = 1u8
+                    any_primary = true
+                }
+            }
+            ti += 1u64
+        }
+        if !any_primary {
+            return dbvh_empty_bvh(is_open_flag)
+        }
+        let remap: Vec<u32> = Vec.filled<u32>(vcount, std.u32.MAX)
+        let active: Vec<u32> = Vec.with_capacity<u32>(vcount)
+        let ktris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(m.triangles.len())
+        let korig: Vec<u32> = Vec.with_capacity<u32>(m.triangles.len())
+        let ti2: u64 = 0u64
+        while ti2 < m.triangles.len() {
+            let tri: [u32; 3] = m.triangles[ti2]
+            if !(tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2]) {
+                let ia: u64 = tri[0].to_u64()
+                let ib: u64 = tri[1].to_u64()
+                let ic: u64 = tri[2].to_u64()
+                if tri_primary[ti2] != 0u8
+                    || primary_vert[ia] != 0u8
+                    || primary_vert[ib] != 0u8
+                    || primary_vert[ic] != 0u8 {
+                    let rtri: [u32; 3] = [0u32, 0u32, 0u32]
+                    let k: u64 = 0u64
+                    while k < 3u64 {
+                        let vi: u32 = tri[k]
+                        let vu: u64 = vi.to_u64()
+                        let slot: u32 = remap[vu]
+                        if slot == std.u32.MAX {
+                            let new_slot: u32 = active.len().to_u32()
+                            remap[vu] = new_slot
+                            active.push(vi)
+                            rtri[k] = new_slot
+                        } else {
+                            rtri[k] = slot
+                        }
+                        k += 1u64
+                    }
+                    ktris.push(rtri)
+                    korig.push(ti2.to_u32())
+                }
+            }
+            ti2 += 1u64
+        }
+        if active.len() == vcount && ktris.len() == m.triangles.len() {
+            ktris.clear()
+            let oi: u64 = 0u64
+            while oi < korig.len() {
+                ktris.push(m.triangles[korig[oi].to_u64()])
+                oi += 1u64
+            }
+            kept_tris = ktris
+            kept_orig = korig
+        } else {
+            let bv: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(active.len())
+            let ai: u64 = 0u64
+            while ai < active.len() {
+                let vi0: u64 = active[ai].to_u64()
+                let p0: [f32; 3] = m.frames[0u64].vertices[vi0]
+                bv.push(p0)
+                ai += 1u64
+            }
+            kept_tris = ktris
+            kept_orig = korig
+            active_vec = active
+            has_active = true
+            bvh_verts = bv
+        }
+    } else {
+        let ktris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(m.triangles.len())
+        let korig: Vec<u32> = Vec.with_capacity<u32>(m.triangles.len())
+        let ti: u64 = 0u64
+        while ti < m.triangles.len() {
+            let tri: [u32; 3] = m.triangles[ti]
+            if !(tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2]) {
+                ktris.push(tri)
+                korig.push(ti.to_u32())
+            }
+            ti += 1u64
+        }
+        if ktris.is_empty() {
+            fail err_geom("deforming mesh has no valid triangles")
+        }
+        kept_tris = ktris
+        kept_orig = korig
+    }
+
+    let init_verts: Vec<[f32; 3]> = if bvh_verts.is_empty() {
+        m.frames[0u64].vertices.clone()
+    } else {
+        bvh_verts.clone()
+    }
+    let active_vcount: u64 = init_verts.len()
+    let init_view: [[f32; 3]] = init_verts.view_of()
+    let kept_view: [[u32; 3]] = kept_tris.view_of()
+    let nodes: Vec<dbvh_Node> = dbvh_mesh_bvh(init_view, kept_view)
+    let n: u64 = nodes.len()
+
+    let tri_verts: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(n)
+    let tri_orig: Vec<u32> = Vec.with_capacity<u32>(n)
+    let node_end: Vec<u32> = Vec.with_capacity<u32>(n)
+    let ni: u64 = 0u64
+    while ni < n {
+        let node: dbvh_Node = nodes[ni]
+        let k: u64 = node.tri.to_u64()
+        tri_verts.push(kept_tris[k])
+        tri_orig.push(kept_orig[k])
+        node_end.push(node.end)
+        ni += 1u64
+    }
+
+    let keys: Vec<u64> = Vec.with_capacity<u64>(n * 3u64)
+    let ki: u64 = 0u64
+    while ki < n {
+        let tri: [u32; 3] = tri_verts[ki]
+        keys.push(col_edge_key(tri[0], tri[1]))
+        keys.push(col_edge_key(tri[1], tri[2]))
+        keys.push(col_edge_key(tri[2], tri[0]))
+        ki += 1u64
+    }
+    let uniq: Vec<u64> = keys.clone()
+    uniq.sort()
+    uniq.dedup()
+    let edge_count: u64 = uniq.len()
+    let emap: Map<u64, u64> = Map.with_capacity<u64, u64>(edge_count)
+    let ei: u64 = 0u64
+    while ei < edge_count {
+        emap.insert(uniq[ei], ei)
+        ei += 1u64
+    }
+    let tri_edges: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(n)
+    let ti3: u64 = 0u64
+    while ti3 < n {
+        let tri: [u32; 3] = tri_verts[ti3]
+        let e0: u64 = match emap.lookup(col_edge_key(tri[0], tri[1])) {
+            .Some(v) => v
+            .None => 0u64
+        }
+        let e1: u64 = match emap.lookup(col_edge_key(tri[1], tri[2])) {
+            .Some(v) => v
+            .None => 0u64
+        }
+        let e2: u64 = match emap.lookup(col_edge_key(tri[2], tri[0])) {
+            .Some(v) => v
+            .None => 0u64
+        }
+        tri_edges.push([e0.to_u32(), e1.to_u32(), e2.to_u32()])
+        ti3 += 1u64
+    }
+
+    DeformingBvh {
+        tri_verts: move tri_verts
+        tri_orig: move tri_orig
+        node_end: move node_end
+        tri_edges: move tri_edges
+        active_verts: move active_vec
+        has_active_verts: has_active
+        edge_count: edge_count
+        is_open_flag: is_open_flag
+        x0: Vec.with_capacity<[f32; 3]>(active_vcount)
+        x1: Vec.with_capacity<[f32; 3]>(active_vcount)
+        lo0: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        hi0: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        lo1: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        hi1: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        face_n0: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        face_n1: Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+        vert_n0: Vec.filled<[f32; 3]>(active_vcount, [0.0f32, 0.0f32, 0.0f32])
+        vert_n1: Vec.filled<[f32; 3]>(active_vcount, [0.0f32, 0.0f32, 0.0f32])
+        edge_n0: Vec.filled<[f32; 3]>(edge_count, [0.0f32, 0.0f32, 0.0f32])
+        edge_n1: Vec.filled<[f32; 3]>(edge_count, [0.0f32, 0.0f32, 0.0f32])
+        degen: Vec.filled<u8>(n, 0u8)
+        ok0: Vec.filled<u8>(n, 0u8)
+        ok1: Vec.filled<u8>(n, 0u8)
+        has_last_end_frame: false
+        last_end_frame: 0u32
+        has_last_interval: false
+        interval_i0: 0u64
+        interval_i1: 0u64
+        inv_frame_dt: 0.0f32
+        max_disp: 0.0f32
+        max_speed_val: 0.0f32
+        swept_lo: [0.0f32, 0.0f32, 0.0f32]
+        swept_hi: [0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+pub fn DeformingBvh.is_empty(bvh: DeformingBvh) -> bool {
+    bvh.tri_verts.is_empty()
+}
+
+pub fn DeformingBvh.node_count(bvh: DeformingBvh) -> u64 {
+    bvh.tri_verts.len()
+}
+
+pub fn DeformingBvh.triangle_count(bvh: DeformingBvh) -> u64 {
+    bvh.tri_verts.len()
+}
+
+pub fn DeformingBvh.is_open(bvh: DeformingBvh) -> bool {
+    bvh.is_open_flag
+}
+
+pub fn DeformingBvh.swept_bounds(bvh: DeformingBvh) -> ([f32; 3], [f32; 3]) {
+    (bvh.swept_lo, bvh.swept_hi)
+}
+
+pub fn DeformingBvh.max_displacement(bvh: DeformingBvh) -> f32 {
+    bvh.max_disp
+}
+
+pub fn DeformingBvh.max_speed(bvh: DeformingBvh) -> f32 {
+    bvh.max_speed_val
+}
+
+pub fn DeformingBvh.x0(bvh: DeformingBvh) -> [[f32; 3]] from { bvh } {
+    bvh.x0.view_of()
+}
+
+pub fn DeformingBvh.x1(bvh: DeformingBvh) -> [[f32; 3]] from { bvh } {
+    bvh.x1.view_of()
+}
+
+pub fn DeformingBvh.snow_slot_floats(bvh: DeformingBvh) -> u64 {
+    SNOW_DEFORM_HEADER_FLOATS + bvh.tri_verts.len() * SNOW_DEFORM_NODE_FLOATS
+}
+
+// ---------------------------------------------------------------------------
+// Refit and pseudonormal accumulation
+// ---------------------------------------------------------------------------
+
+priv fn DeformingBvh.dbvh_swap_frame_buffers(mut bvh: DeformingBvh) {
+    let x0_old = std.mem.replace(mut bvh.x0, Vec.new<[f32; 3]>())
+    let x1_old = std.mem.replace(mut bvh.x1, move x0_old)
+    let _r0 = std.mem.replace(mut bvh.x0, move x1_old)
+
+    let lo0_old = std.mem.replace(mut bvh.lo0, Vec.new<[f32; 3]>())
+    let lo1_old = std.mem.replace(mut bvh.lo1, move lo0_old)
+    let _r1 = std.mem.replace(mut bvh.lo0, move lo1_old)
+
+    let hi0_old = std.mem.replace(mut bvh.hi0, Vec.new<[f32; 3]>())
+    let hi1_old = std.mem.replace(mut bvh.hi1, move hi0_old)
+    let _r2 = std.mem.replace(mut bvh.hi0, move hi1_old)
+
+    let fn0_old = std.mem.replace(mut bvh.face_n0, Vec.new<[f32; 3]>())
+    let fn1_old = std.mem.replace(mut bvh.face_n1, move fn0_old)
+    let _r3 = std.mem.replace(mut bvh.face_n0, move fn1_old)
+
+    let vn0_old = std.mem.replace(mut bvh.vert_n0, Vec.new<[f32; 3]>())
+    let vn1_old = std.mem.replace(mut bvh.vert_n1, move vn0_old)
+    let _r4 = std.mem.replace(mut bvh.vert_n0, move vn1_old)
+
+    let en0_old = std.mem.replace(mut bvh.edge_n0, Vec.new<[f32; 3]>())
+    let en1_old = std.mem.replace(mut bvh.edge_n1, move en0_old)
+    let _r5 = std.mem.replace(mut bvh.edge_n0, move en1_old)
+
+    let ok0_old = std.mem.replace(mut bvh.ok0, Vec.new<u8>())
+    let ok1_old = std.mem.replace(mut bvh.ok1, move ok0_old)
+    let _r6 = std.mem.replace(mut bvh.ok0, move ok1_old)
+}
+
+priv fn DeformingBvh.dbvh_gather_snapshot(
+    mut bvh: DeformingBvh,
+    mesh: DeformingMeshData,
+    snap_idx: u64,
+    to_x1: bool,
+) {
+    let has_act: bool = bvh.has_active_verts
+    let count: u64 = if has_act {
+        bvh.active_verts.len()
+    } else {
+        mesh.frames[snap_idx].vertices.len()
+    }
+    if to_x1 {
+        bvh.x1.clear()
+        bvh.x1.reserve(count)
+        let i: u64 = 0u64
+        while i < count {
+            let vi: u64 = if has_act {
+                bvh.active_verts[i].to_u64()
+            } else {
+                i
+            }
+            let p: [f32; 3] = mesh.frames[snap_idx].vertices[vi]
+            bvh.x1.push(p)
+            i += 1u64
+        }
+    } else {
+        bvh.x0.clear()
+        bvh.x0.reserve(count)
+        let i: u64 = 0u64
+        while i < count {
+            let vi: u64 = if has_act {
+                bvh.active_verts[i].to_u64()
+            } else {
+                i
+            }
+            let p: [f32; 3] = mesh.frames[snap_idx].vertices[vi]
+            bvh.x0.push(p)
+            i += 1u64
+        }
+    }
+}
+
+priv fn DeformingBvh.dbvh_gather_positions_at(
+    mut bvh: DeformingBvh,
+    mesh: DeformingMeshData,
+    frame: f64,
+    to_x1: bool,
+) {
+    if !bvh.has_active_verts {
+        if to_x1 {
+            mesh.sample_positions_into(frame, mut bvh.x1)
+        } else {
+            mesh.sample_positions_into(frame, mut bvh.x0)
+        }
+        return
+    }
+    let active_n: u64 = bvh.active_verts.len()
+    if to_x1 {
+        bvh.x1.clear()
+        bvh.x1.reserve(active_n)
+    } else {
+        bvh.x0.clear()
+        bvh.x0.reserve(active_n)
+    }
+    if mesh.frames.is_empty() || active_n == 0u64 {
+        return
+    }
+    let iv = mesh.interval(frame)
+    let i0: u64 = iv.0
+    let i1: u64 = iv.1
+    let alpha: f32 = iv.2
+    if i0 == i1 || alpha <= 0.0f32 {
+        let i: u64 = 0u64
+        while i < active_n {
+            let vi: u64 = bvh.active_verts[i].to_u64()
+            let p: [f32; 3] = mesh.frames[i0].vertices[vi]
+            if to_x1 {
+                bvh.x1.push(p)
+            } else {
+                bvh.x0.push(p)
+            }
+            i += 1u64
+        }
+        return
+    }
+    if alpha >= 1.0f32 {
+        let i: u64 = 0u64
+        while i < active_n {
+            let vi: u64 = bvh.active_verts[i].to_u64()
+            let p: [f32; 3] = mesh.frames[i1].vertices[vi]
+            if to_x1 {
+                bvh.x1.push(p)
+            } else {
+                bvh.x0.push(p)
+            }
+            i += 1u64
+        }
+        return
+    }
+    let w0: f32 = 1.0f32 - alpha
+    let i: u64 = 0u64
+    while i < active_n {
+        let vi: u64 = bvh.active_verts[i].to_u64()
+        let a: [f32; 3] = mesh.frames[i0].vertices[vi]
+        let b: [f32; 3] = mesh.frames[i1].vertices[vi]
+        let p: [f32; 3] = [
+            w0 * a[0] + alpha * b[0],
+            w0 * a[1] + alpha * b[1],
+            w0 * a[2] + alpha * b[2],
+        ]
+        if to_x1 {
+            bvh.x1.push(p)
+        } else {
+            bvh.x0.push(p)
+        }
+        i += 1u64
+    }
+}
+
+pub fn DeformingBvh.refit_interval(
+    mut bvh: DeformingBvh,
+    mesh: DeformingMeshData,
+    i0: u64,
+    i1: u64,
+    interval_dt: f32,
+) {
+    if bvh.tri_verts.is_empty() {
+        bvh.has_last_interval = true
+        bvh.interval_i0 = i0
+        bvh.interval_i1 = i1
+        bvh.has_last_end_frame = false
+        return
+    }
+    if bvh.has_last_interval && bvh.interval_i0 == i0 && bvh.interval_i1 == i1 {
+        return
+    }
+    let sequential: bool = bvh.has_last_interval && bvh.interval_i1 == i0
+    if sequential {
+        bvh.dbvh_swap_frame_buffers()
+        bvh.dbvh_gather_snapshot(mesh, i1, true)
+    } else {
+        bvh.dbvh_gather_snapshot(mesh, i0, false)
+        bvh.dbvh_gather_snapshot(mesh, i1, true)
+    }
+    bvh.has_last_interval = true
+    bvh.interval_i0 = i0
+    bvh.interval_i1 = i1
+    bvh.has_last_end_frame = false
+    bvh.refit_loaded(sequential, interval_dt)
+}
+
+pub fn DeformingBvh.refit_step(
+    mut bvh: DeformingBvh,
+    mesh: DeformingMeshData,
+    end_frame: u32,
+    frame_dt: f32,
+) {
+    if bvh.tri_verts.is_empty() {
+        bvh.has_last_end_frame = true
+        bvh.last_end_frame = end_frame
+        bvh.has_last_interval = false
+        return
+    }
+    let sequential: bool = end_frame > 0u32
+        && bvh.has_last_end_frame
+        && bvh.last_end_frame == end_frame - 1u32
+    if sequential {
+        bvh.dbvh_swap_frame_buffers()
+        bvh.dbvh_gather_positions_at(mesh, end_frame.to_f64(), true)
+    } else {
+        let f1: f64 = end_frame.to_f64()
+        let f0: f64 = if end_frame == 0u32 { 0.0f64 } else { f1 - 1.0f64 }
+        bvh.dbvh_gather_positions_at(mesh, f0, false)
+        bvh.dbvh_gather_positions_at(mesh, f1, true)
+    }
+    bvh.has_last_end_frame = true
+    bvh.last_end_frame = end_frame
+    bvh.has_last_interval = false
+    bvh.refit_loaded(sequential, frame_dt)
+}
+
+priv fn dbvh_zero_vec3(mut v: Vec<[f32; 3]>) {
+    let i: u64 = 0u64
+    while i < v.len() {
+        v[i] = [0.0f32, 0.0f32, 0.0f32]
+        i += 1u64
+    }
+}
+
+priv fn dbvh_face_and_angles(
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+) -> (bool, [f32; 3], [f32; 3]) {
+    let ab: [f32; 3] = col_sub(b, a)
+    let ac: [f32; 3] = col_sub(c, a)
+    let raw: [f32; 3] = col_cross(ab, ac)
+    let area2: f32 = col_len(raw)
+    let scale2: f32 = col_fmax(
+        col_fmax(col_len_sq(ab), col_len_sq(ac)),
+        col_len_sq(col_sub(c, b)),
+    )
+    if !std.f32.is_finite(area2) || area2 <= col_MIN_TRI_AREA2_REL * scale2 {
+        return (false, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32])
+    }
+    let n: [f32; 3] = col_scale(raw, 1.0f32 / area2)
+    let ang_a: f32 = col_angle_between(ab, ac)
+    let ang_b: f32 = col_angle_between(col_sub(a, b), col_sub(c, b))
+    let ang_c: f32 = col_angle_between(col_sub(a, c), col_sub(b, c))
+    (true, n, [ang_a, ang_b, ang_c])
+}
+
+pub fn DeformingBvh.refit_loaded(
+    mut bvh: DeformingBvh,
+    sequential: bool,
+    frame_dt: f32,
+) {
+    let inv_dt: f32 = if std.f32.is_finite(frame_dt) && frame_dt > 0.0f32 {
+        1.0f32 / frame_dt
+    } else {
+        0.0f32
+    }
+    bvh.inv_frame_dt = inv_dt
+
+    let max_d2: f32 = 0.0f32
+    let xlen: u64 = dbvh_len_min(bvh.x0.len(), bvh.x1.len())
+    let zi: u64 = 0u64
+    while zi < xlen {
+        let d: [f32; 3] = col_sub(bvh.x1[zi], bvh.x0[zi])
+        let d2: f32 = col_len_sq(d)
+        if d2 > max_d2 {
+            max_d2 = d2
+        }
+        zi += 1u64
+    }
+    bvh.max_disp = std.f32.sqrt(max_d2)
+    bvh.max_speed_val = bvh.max_disp * inv_dt
+
+    if !sequential {
+        dbvh_zero_vec3(mut bvh.vert_n0)
+        dbvh_zero_vec3(mut bvh.edge_n0)
+    }
+    dbvh_zero_vec3(mut bvh.vert_n1)
+    dbvh_zero_vec3(mut bvh.edge_n1)
+
+    let n: u64 = bvh.tri_verts.len()
+    let i: u64 = 0u64
+    while i < n {
+        let tri: [u32; 3] = bvh.tri_verts[i]
+        let eids: [u32; 3] = bvh.tri_edges[i]
+        let ia: u64 = tri[0].to_u64()
+        let ib: u64 = tri[1].to_u64()
+        let ic: u64 = tri[2].to_u64()
+        let a0: [f32; 3] = bvh.x0[ia]
+        let b0: [f32; 3] = bvh.x0[ib]
+        let c0: [f32; 3] = bvh.x0[ic]
+        let a1: [f32; 3] = bvh.x1[ia]
+        let b1: [f32; 3] = bvh.x1[ib]
+        let c1: [f32; 3] = bvh.x1[ic]
+
+        bvh.lo1[i] = v3_min(v3_min(a1, b1), c1)
+        bvh.hi1[i] = v3_max(v3_max(a1, b1), c1)
+        if !sequential {
+            bvh.lo0[i] = v3_min(v3_min(a0, b0), c0)
+            bvh.hi0[i] = v3_max(v3_max(a0, b0), c0)
+        }
+
+        let ok0: bool = if sequential {
+            bvh.ok0[i] != 0u8
+        } else {
+            let fa0 = dbvh_face_and_angles(a0, b0, c0)
+            if fa0.0 {
+                let n0: [f32; 3] = fa0.1
+                let ang0: [f32; 3] = fa0.2
+                bvh.face_n0[i] = n0
+                bvh.vert_n0[ia] = col_add(bvh.vert_n0[ia], col_scale(n0, ang0[0]))
+                bvh.vert_n0[ib] = col_add(bvh.vert_n0[ib], col_scale(n0, ang0[1]))
+                bvh.vert_n0[ic] = col_add(bvh.vert_n0[ic], col_scale(n0, ang0[2]))
+                let e0i: u64 = eids[0].to_u64()
+                let e1i: u64 = eids[1].to_u64()
+                let e2i: u64 = eids[2].to_u64()
+                bvh.edge_n0[e0i] = col_add(bvh.edge_n0[e0i], n0)
+                bvh.edge_n0[e1i] = col_add(bvh.edge_n0[e1i], n0)
+                bvh.edge_n0[e2i] = col_add(bvh.edge_n0[e2i], n0)
+                true
+            } else {
+                bvh.face_n0[i] = [0.0f32, 0.0f32, 0.0f32]
+                false
+            }
+        }
+        bvh.ok0[i] = if ok0 { 1u8 } else { 0u8 }
+
+        let fa1 = dbvh_face_and_angles(a1, b1, c1)
+        let ok1: bool = if fa1.0 {
+            let n1: [f32; 3] = fa1.1
+            let ang1: [f32; 3] = fa1.2
+            bvh.face_n1[i] = n1
+            bvh.vert_n1[ia] = col_add(bvh.vert_n1[ia], col_scale(n1, ang1[0]))
+            bvh.vert_n1[ib] = col_add(bvh.vert_n1[ib], col_scale(n1, ang1[1]))
+            bvh.vert_n1[ic] = col_add(bvh.vert_n1[ic], col_scale(n1, ang1[2]))
+            let e0j: u64 = eids[0].to_u64()
+            let e1j: u64 = eids[1].to_u64()
+            let e2j: u64 = eids[2].to_u64()
+            bvh.edge_n1[e0j] = col_add(bvh.edge_n1[e0j], n1)
+            bvh.edge_n1[e1j] = col_add(bvh.edge_n1[e1j], n1)
+            bvh.edge_n1[e2j] = col_add(bvh.edge_n1[e2j], n1)
+            true
+        } else {
+            bvh.face_n1[i] = [0.0f32, 0.0f32, 0.0f32]
+            false
+        }
+        bvh.ok1[i] = if ok1 { 1u8 } else { 0u8 }
+
+        if !ok0 && ok1 {
+            bvh.face_n0[i] = bvh.face_n1[i]
+        } else if ok0 && !ok1 {
+            bvh.face_n1[i] = bvh.face_n0[i]
+        }
+        bvh.degen[i] = if !ok0 && !ok1 { 1u8 } else { 0u8 }
+        i += 1u64
+    }
+
+    if !sequential {
+        let idx: u64 = n
+        while idx > 0u64 {
+            idx -= 1u64
+            let end: u64 = bvh.node_end[idx].to_u64()
+            let left: u64 = idx + 1u64
+            if left < end {
+                bvh.lo0[idx] = v3_min(bvh.lo0[idx], bvh.lo0[left])
+                bvh.hi0[idx] = v3_max(bvh.hi0[idx], bvh.hi0[left])
+                bvh.lo1[idx] = v3_min(bvh.lo1[idx], bvh.lo1[left])
+                bvh.hi1[idx] = v3_max(bvh.hi1[idx], bvh.hi1[left])
+                let right: u64 = bvh.node_end[left].to_u64()
+                if right < end {
+                    bvh.lo0[idx] = v3_min(bvh.lo0[idx], bvh.lo0[right])
+                    bvh.hi0[idx] = v3_max(bvh.hi0[idx], bvh.hi0[right])
+                    bvh.lo1[idx] = v3_min(bvh.lo1[idx], bvh.lo1[right])
+                    bvh.hi1[idx] = v3_max(bvh.hi1[idx], bvh.hi1[right])
+                }
+            }
+        }
+    } else {
+        let idx: u64 = n
+        while idx > 0u64 {
+            idx -= 1u64
+            let end: u64 = bvh.node_end[idx].to_u64()
+            let left: u64 = idx + 1u64
+            if left < end {
+                bvh.lo1[idx] = v3_min(bvh.lo1[idx], bvh.lo1[left])
+                bvh.hi1[idx] = v3_max(bvh.hi1[idx], bvh.hi1[left])
+                let right: u64 = bvh.node_end[left].to_u64()
+                if right < end {
+                    bvh.lo1[idx] = v3_min(bvh.lo1[idx], bvh.lo1[right])
+                    bvh.hi1[idx] = v3_max(bvh.hi1[idx], bvh.hi1[right])
+                }
+            }
+        }
+    }
+    bvh.swept_lo = v3_min(bvh.lo0[0u64], bvh.lo1[0u64])
+    bvh.swept_hi = v3_max(bvh.hi0[0u64], bvh.hi1[0u64])
+}
+
+priv fn dbvh_len_min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// ---------------------------------------------------------------------------
+// BVH-accelerated SDF query
+// ---------------------------------------------------------------------------
+
+priv fn dbvh_glam_lerp(a: [f32; 3], b: [f32; 3], s: f32) -> [f32; 3] {
+    let w: f32 = 1.0f32 - s
+    [
+        a[0] * w + b[0] * s,
+        a[1] * w + b[1] * s,
+        a[2] * w + b[2] * s,
+    ]
+}
+
+priv fn dbvh_lerp3(a: [f32; 3], b: [f32; 3], w0: f32, w1: f32) -> [f32; 3] {
+    [
+        w0 * a[0] + w1 * b[0],
+        w0 * a[1] + w1 * b[1],
+        w0 * a[2] + w1 * b[2],
+    ]
+}
+
+pub fn DeformingBvh.evaluate_sdf_at(
+    bvh: DeformingBvh,
+    p: [f32; 3],
+    alpha: f32,
+) -> ([f32; 3], f32) {
+    let n: u64 = bvh.tri_verts.len()
+    if n == 0u64 {
+        return ([0.0f32, 0.0f32, 1.0f32], SDF_FAR)
+    }
+    let a_clamped: f32 = std.f32.clamp(alpha, 0.0f32, 1.0f32)
+    let w0: f32 = 1.0f32 - a_clamped
+    let pv: [f32; 3] = p
+
+    let uk: u64 = 0u64
+    loop {
+        let uend: u64 = bvh.node_end[uk].to_u64()
+        let left: u64 = uk + 1u64
+        if left >= uend {
+            break
+        }
+        uk = left
+        let right: u64 = bvh.node_end[left].to_u64()
+        if right < uend {
+            let l_lo: [f32; 3] = dbvh_glam_lerp(bvh.lo0[left], bvh.lo1[left], a_clamped)
+            let l_hi: [f32; 3] = dbvh_glam_lerp(bvh.hi0[left], bvh.hi1[left], a_clamped)
+            let r_lo: [f32; 3] = dbvh_glam_lerp(bvh.lo0[right], bvh.lo1[right], a_clamped)
+            let r_hi: [f32; 3] = dbvh_glam_lerp(bvh.hi0[right], bvh.hi1[right], a_clamped)
+            let da: [f32; 3] = col_sub(pv, v3_clamp(pv, l_lo, l_hi))
+            let db: [f32; 3] = col_sub(pv, v3_clamp(pv, r_lo, r_hi))
+            if col_len_sq(db) < col_len_sq(da) {
+                uk = right
+            }
+        }
+    }
+    let best2: f32 = std.f32.INFINITY
+    if bvh.degen[uk] == 0u8 {
+        let ia: u64 = bvh.tri_verts[uk][0].to_u64()
+        let va0: [f32; 3] = bvh.x0[ia]
+        let va1: [f32; 3] = bvh.x1[ia]
+        let ua: [f32; 3] = [
+            w0 * va0[0] + a_clamped * va1[0],
+            w0 * va0[1] + a_clamped * va1[1],
+            w0 * va0[2] + a_clamped * va1[2],
+        ]
+        best2 = col_len_sq(col_sub(p, ua)) * 1.0001f32 + 1.0e-12f32
+    }
+
+    let best_i: u64 = std.u64.MAX
+    let best_delta: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let best_feat: col_Feature = col_Feature.Face
+    let k: u64 = 0u64
+    while k < n {
+        let lo: [f32; 3] = dbvh_glam_lerp(bvh.lo0[k], bvh.lo1[k], a_clamped)
+        let hi: [f32; 3] = dbvh_glam_lerp(bvh.hi0[k], bvh.hi1[k], a_clamped)
+        let alo: [f32; 3] = v3_abs(lo)
+        let ahi: [f32; 3] = v3_abs(hi)
+        let eps: [f32; 3] = v3_scale(
+            v3_add([1.0f32, 1.0f32, 1.0f32], v3_max(alo, ahi)),
+            1.0e-6f32,
+        )
+        let dbox: [f32; 3] = col_sub(
+            pv,
+            v3_clamp(pv, v3_sub(lo, eps), v3_add(hi, eps)),
+        )
+        if col_len_sq(dbox) >= best2 {
+            k = bvh.node_end[k].to_u64()
+            continue
+        }
+        let cur: u64 = k
+        k += 1u64
+        if bvh.degen[cur] != 0u8 {
+            continue
+        }
+        let tri: [u32; 3] = bvh.tri_verts[cur]
+        let ia: u64 = tri[0].to_u64()
+        let ib: u64 = tri[1].to_u64()
+        let ic: u64 = tri[2].to_u64()
+        let a: [f32; 3] = dbvh_lerp3(bvh.x0[ia], bvh.x1[ia], w0, a_clamped)
+        let b: [f32; 3] = dbvh_lerp3(bvh.x0[ib], bvh.x1[ib], w0, a_clamped)
+        let c: [f32; 3] = dbvh_lerp3(bvh.x0[ic], bvh.x1[ic], w0, a_clamped)
+        let res = col_closest_point_barycentric(p, a, b, c)
+        let q: [f32; 3] = res.0
+        let feat: col_Feature = res.2
+        let d: [f32; 3] = col_sub(p, q)
+        let d2: f32 = col_len_sq(d)
+        if d2 < best2 {
+            best2 = d2
+            best_i = cur
+            best_delta = d
+            best_feat = feat
+        }
+    }
+    if best_i == std.u64.MAX {
+        return ([0.0f32, 0.0f32, 1.0f32], SDF_FAR)
+    }
+    let tri: [u32; 3] = bvh.tri_verts[best_i]
+    let ia: u64 = tri[0].to_u64()
+    let ib: u64 = tri[1].to_u64()
+    let ic: u64 = tri[2].to_u64()
+    let a: [f32; 3] = dbvh_lerp3(bvh.x0[ia], bvh.x1[ia], w0, a_clamped)
+    let b: [f32; 3] = dbvh_lerp3(bvh.x0[ib], bvh.x1[ib], w0, a_clamped)
+    let c: [f32; 3] = dbvh_lerp3(bvh.x0[ic], bvh.x1[ic], w0, a_clamped)
+    let face_n: [f32; 3] = col_normalize_or(
+        col_cross(col_sub(b, a), col_sub(c, a)),
+        [0.0f32, 0.0f32, 1.0f32],
+    )
+    let fn0: [f32; 3] = bvh.face_n0[best_i]
+    let fn1: [f32; 3] = bvh.face_n1[best_i]
+    let pseudo: [f32; 3] = match best_feat {
+        .Face => face_n
+        .Vertex(slot) => {
+            let kk: u64 = if slot < 2u64 { slot } else { 2u64 }
+            let vi: u64 = tri[kk].to_u64()
+            let p0: [f32; 3] = col_normalize_or(bvh.vert_n0[vi], fn0)
+            let p1: [f32; 3] = col_normalize_or(bvh.vert_n1[vi], fn1)
+            col_normalize_or(dbvh_lerp3(p0, p1, w0, a_clamped), face_n)
+        }
+        .Edge(slot) => {
+            let kk: u64 = if slot < 2u64 { slot } else { 2u64 }
+            let eid: u64 = bvh.tri_edges[best_i][kk].to_u64()
+            let e0: [f32; 3] = col_normalize_or(bvh.edge_n0[eid], fn0)
+            let e1: [f32; 3] = col_normalize_or(bvh.edge_n1[eid], fn1)
+            col_normalize_or(dbvh_lerp3(e0, e1, w0, a_clamped), face_n)
+        }
+    }
+    let dist: f32 = std.f32.sqrt(best2)
+    let side: f32 = if col_dot(best_delta, pseudo) < 0.0f32 {
+        -1.0f32
+    } else {
+        1.0f32
+    }
+    let normal: [f32; 3] = if dist > 1.0e-7f32 {
+        col_normalize_or(col_scale(best_delta, side), pseudo)
+    } else {
+        col_normalize_or(pseudo, [0.0f32, 0.0f32, 1.0f32])
+    }
+    (normal, side * dist)
+}
+
+// ---------------------------------------------------------------------------
+// Snow slot packing (16 + n * 48 SoA floats)
+// ---------------------------------------------------------------------------
+
+pub fn DeformingBvh.pack_snow_slot(
+    bvh: DeformingBvh,
+    shell: f32,
+    sdf_offset: u32,
+    sdf_dims: [u32; 3],
+    sdf_voxel: f32,
+    mut out: Vec<f32>,
+) {
+    let n: u64 = bvh.tri_verts.len()
+    let total: u64 = SNOW_DEFORM_HEADER_FLOATS + n * SNOW_DEFORM_NODE_FLOATS
+    out.clear()
+    out.reserve(total)
+    let zi: u64 = 0u64
+    while zi < total {
+        out.push(0.0f32)
+        zi += 1u64
+    }
+    let flags: u32 = if bvh.is_open_flag { 1u32 } else { 0u32 }
+    out[0u64] = bvh.swept_lo[0]
+    out[1u64] = bvh.swept_lo[1]
+    out[2u64] = bvh.swept_lo[2]
+    out[3u64] = bvh.inv_frame_dt
+    out[4u64] = bvh.swept_hi[0]
+    out[5u64] = bvh.swept_hi[1]
+    out[6u64] = bvh.swept_hi[2]
+    out[7u64] = bvh.max_speed_val
+    out[8u64] = std.f32.from_bits(n.to_u32())
+    out[9u64] = std.f32.from_bits(flags)
+    out[10u64] = shell
+    out[11u64] = std.f32.from_bits(sdf_offset)
+    out[12u64] = std.f32.from_bits(sdf_dims[0])
+    out[13u64] = std.f32.from_bits(sdf_dims[1])
+    out[14u64] = std.f32.from_bits(sdf_dims[2])
+    out[15u64] = sdf_voxel
+
+    let bounds_base: u64 = SNOW_DEFORM_HEADER_FLOATS
+    let tri_base: u64 = bounds_base + n * SNOW_DEFORM_BOUNDS_FLOATS
+    let i: u64 = 0u64
+    while i < n {
+        let tri: [u32; 3] = bvh.tri_verts[i]
+        let eids: [u32; 3] = bvh.tri_edges[i]
+        let ia: u64 = tri[0].to_u64()
+        let ib: u64 = tri[1].to_u64()
+        let ic: u64 = tri[2].to_u64()
+        let fn0: [f32; 3] = bvh.face_n0[i]
+        let fn1: [f32; 3] = bvh.face_n1[i]
+        let a0: [f32; 3] = bvh.x0[ia]
+        let b0: [f32; 3] = bvh.x0[ib]
+        let c0: [f32; 3] = bvh.x0[ic]
+        let a1: [f32; 3] = bvh.x1[ia]
+        let b1: [f32; 3] = bvh.x1[ib]
+        let c1: [f32; 3] = bvh.x1[ic]
+        let lo0: [f32; 3] = bvh.lo0[i]
+        let hi0: [f32; 3] = bvh.hi0[i]
+        let lo1: [f32; 3] = bvh.lo1[i]
+        let hi1: [f32; 3] = bvh.hi1[i]
+        let vp0_0: u32 = pack_normal_10(col_normalize_or(bvh.vert_n0[ia], fn0))
+        let vp1_0: u32 = pack_normal_10(col_normalize_or(bvh.vert_n0[ib], fn0))
+        let vp2_0: u32 = pack_normal_10(col_normalize_or(bvh.vert_n0[ic], fn0))
+        let vp0_1: u32 = pack_normal_10(col_normalize_or(bvh.vert_n1[ia], fn1))
+        let vp1_1: u32 = pack_normal_10(col_normalize_or(bvh.vert_n1[ib], fn1))
+        let vp2_1: u32 = pack_normal_10(col_normalize_or(bvh.vert_n1[ic], fn1))
+        let ep0_0: u32 = pack_normal_10(
+            col_normalize_or(bvh.edge_n0[eids[0].to_u64()], fn0),
+        )
+        let ep1_0: u32 = pack_normal_10(
+            col_normalize_or(bvh.edge_n0[eids[1].to_u64()], fn0),
+        )
+        let ep2_0: u32 = pack_normal_10(
+            col_normalize_or(bvh.edge_n0[eids[2].to_u64()], fn0),
+        )
+        let ep0_1: u32 = pack_normal_10(
+            col_normalize_or(bvh.edge_n1[eids[0].to_u64()], fn1),
+        )
+        let ep1_1: u32 = pack_normal_10(
+            col_normalize_or(bvh.edge_n1[eids[1].to_u64()], fn1),
+        )
+        let ep2_1: u32 = pack_normal_10(
+            col_normalize_or(bvh.edge_n1[eids[2].to_u64()], fn1),
+        )
+
+        let bo: u64 = bounds_base + i * SNOW_DEFORM_BOUNDS_FLOATS
+        out[bo + 0u64] = lo0[0]
+        out[bo + 1u64] = lo0[1]
+        out[bo + 2u64] = lo0[2]
+        out[bo + 3u64] = std.f32.from_bits(bvh.node_end[i])
+        out[bo + 4u64] = hi0[0]
+        out[bo + 5u64] = hi0[1]
+        out[bo + 6u64] = hi0[2]
+        out[bo + 7u64] = std.f32.from_bits(bvh.degen[i].to_u32())
+        out[bo + 8u64] = lo1[0]
+        out[bo + 9u64] = lo1[1]
+        out[bo + 10u64] = lo1[2]
+        out[bo + 11u64] = 0.0f32
+        out[bo + 12u64] = hi1[0]
+        out[bo + 13u64] = hi1[1]
+        out[bo + 14u64] = hi1[2]
+        out[bo + 15u64] = 0.0f32
+
+        let to: u64 = tri_base + i * SNOW_DEFORM_TRI_FLOATS
+        out[to + 0u64] = a0[0]
+        out[to + 1u64] = a0[1]
+        out[to + 2u64] = a0[2]
+        out[to + 3u64] = std.f32.from_bits(vp0_0)
+        out[to + 4u64] = b0[0]
+        out[to + 5u64] = b0[1]
+        out[to + 6u64] = b0[2]
+        out[to + 7u64] = std.f32.from_bits(vp1_0)
+        out[to + 8u64] = c0[0]
+        out[to + 9u64] = c0[1]
+        out[to + 10u64] = c0[2]
+        out[to + 11u64] = std.f32.from_bits(vp2_0)
+        out[to + 12u64] = a1[0]
+        out[to + 13u64] = a1[1]
+        out[to + 14u64] = a1[2]
+        out[to + 15u64] = std.f32.from_bits(vp0_1)
+        out[to + 16u64] = b1[0]
+        out[to + 17u64] = b1[1]
+        out[to + 18u64] = b1[2]
+        out[to + 19u64] = std.f32.from_bits(vp1_1)
+        out[to + 20u64] = c1[0]
+        out[to + 21u64] = c1[1]
+        out[to + 22u64] = c1[2]
+        out[to + 23u64] = std.f32.from_bits(vp2_1)
+        out[to + 24u64] = std.f32.from_bits(ep0_0)
+        out[to + 25u64] = std.f32.from_bits(ep1_0)
+        out[to + 26u64] = std.f32.from_bits(ep2_0)
+        out[to + 27u64] = std.f32.from_bits(ep0_1)
+        out[to + 28u64] = std.f32.from_bits(ep1_1)
+        out[to + 29u64] = std.f32.from_bits(ep2_1)
+        out[to + 30u64] = std.f32.from_bits(bvh.tri_orig[i])
+        out[to + 31u64] = bvh.max_disp
+        i += 1u64
+    }
+}

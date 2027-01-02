@@ -1,0 +1,363 @@
+namespace ba_fluid_gpu
+
+// Top-level catalog/manifest surface of ba-fluid-gpu (port of lib.rs catalog
+// and preset introspection). Built from the Blood kernel registry; no GPU init.
+
+pub const SHADER_GROUP_COUNT: u64 = 34u64
+pub const FLUID_KERNEL_COUNT: u64 = 174u64
+
+@derive(Eq)
+pub struct ShaderGroupInfo {
+    pub group: str
+    pub entry_points: Vec<str>
+}
+
+@derive(Eq)
+pub struct PresetCatalog {
+    pub version: str
+    pub liquid_presets: Vec<str>
+    pub gas_presets: Vec<str>
+    pub adhesion_presets: Vec<str>
+    pub scenarios: Vec<str>
+    pub rain_presets: Vec<str>
+    pub shader_groups: Vec<ShaderGroupInfo>
+}
+
+/// Fluid shader groups and their entry point names, derived from the kernel
+/// registry (the substrate "smoke" probes are excluded).
+pub fn shader_entry_points() -> Vec<ShaderGroupInfo> {
+    let out: Vec<ShaderGroupInfo> = []
+    let ids = ba_fluid_gpu.k.all_kernel_ids()
+    for id in ids {
+        let (group, name) = id
+        if group == "smoke" { continue }
+        let found = false
+        let found_idx: u64 = 0u64
+        let i: u64 = 0u64
+        while i < out.len() {
+            if out[i].group == group {
+                found = true
+                found_idx = i
+            }
+            i += 1u64
+        }
+        if found {
+            out[found_idx].entry_points.push(name.clone())
+        } else {
+            let eps: Vec<str> = []
+            eps.push(name.clone())
+            out.push(ShaderGroupInfo { group: group.clone(), entry_points: move eps })
+        }
+    }
+    move out
+}
+
+/// All fluid kernel id pairs (group, entry point), excluding the substrate
+/// "smoke" probes.
+pub fn fluid_kernel_ids() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let ids = ba_fluid_gpu.k.all_kernel_ids()
+    for id in ids {
+        let (group, name) = id
+        if group == "smoke" { continue }
+        out.push((group.clone(), name.clone()))
+    }
+    move out
+}
+
+/// Wrapped Slang source for one kernel entry point.
+pub fn shader_slang_source(group: str, name: str) -> str fails { ba_fluid_gpu.FluidError } {
+    let opt = ba_fluid_gpu.k.build_kernel(group, name)?
+    match opt {
+        .Some(spec) => {
+            let wrapped = try ba_fluid_gpu.wrap_slang_ubo(spec.program, spec.param_words)
+            match wrapped {
+                .Ok(slang) => slang
+                .Err(me) => fail ba_fluid_gpu.err_config("shader '${group}.${name}' missing input lane ${me.index}")
+            }
+        }
+        .None => fail ba_fluid_gpu.err_config("unknown shader kernel '${group}.${name}'")
+    }
+}
+
+pub fn preset_catalog() -> PresetCatalog {
+    let liquid: Vec<str> = []
+    for p in ba_fluid_gpu.config.all_liquid_presets() {
+        liquid.push(p.name())
+    }
+    let gas: Vec<str> = []
+    for g in ba_fluid_gpu.config.all_gas_presets() {
+        gas.push(g.name())
+    }
+    let adhesion: Vec<str> = []
+    let anames: [str; 5] = ["water", "arterial_blood", "thick_blood", "ooze", "honey"]
+    let ai: u64 = 0u64
+    while ai < 5u64 {
+        adhesion.push(anames[ai].clone())
+        ai += 1u64
+    }
+    let scenarios: Vec<str> = []
+    let snames: [str; 6] = [
+        "wall_splat_rivulets",
+        "lake_splash",
+        "swamp_plunge",
+        "blood_spray",
+        "fireball",
+        "smoke_plume",
+    ]
+    let si: u64 = 0u64
+    while si < 6u64 {
+        scenarios.push(snames[si].clone())
+        si += 1u64
+    }
+    let rain: Vec<str> = []
+    for rp in ba_fluid_gpu.precipitation.all_rain_presets() {
+        rain.push(rp.as_str())
+    }
+    PresetCatalog {
+        version: VERSION,
+        liquid_presets: move liquid,
+        gas_presets: move gas,
+        adhesion_presets: move adhesion,
+        scenarios: move scenarios,
+        rain_presets: move rain,
+        shader_groups: shader_entry_points(),
+    }
+}
+
+priv fn lib_json_obj_field(v: std.json.Value, key: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if keys[i] == key {
+                    return values[i].clone()
+                }
+                i += 1u64
+            }
+            std.json.Value.Null
+        }
+        _ => std.json.Value.Null,
+    }
+}
+
+priv fn lib_json_obj_nested(v: std.json.Value, key1: str, key2: str) -> std.json.Value {
+    lib_json_obj_field(lib_json_obj_field(v, key1), key2)
+}
+
+priv fn lib_write_gas_config(mut w: std.json.Writer, c: ba_fluid_gpu.config.GasConfig) {
+    w.begin_object()
+    w.field_str("preset", c.preset.name())
+    w.field_f32("buoyancy_alpha", c.buoyancy_alpha)
+    w.field_f32("buoyancy_beta", c.buoyancy_beta)
+    w.field_f32("ambient_temp_k", c.ambient_temp_k)
+    w.field_f32("vorticity", c.vorticity)
+    w.field_f32("density_dissipation", c.density_dissipation)
+    w.field_f32("temp_cooling", c.temp_cooling)
+    w.field_f32("radiative_cooling", c.radiative_cooling)
+    w.field_f32("fuel_dissipation", c.fuel_dissipation)
+    w.field_f32("flame_dissipation", c.flame_dissipation)
+    w.field_f32("ignition_temp_k", c.ignition_temp_k)
+    w.field_f32("burn_rate", c.burn_rate)
+    w.field_f32("heat_release_k", c.heat_release_k)
+    w.field_f32("soot_rate", c.soot_rate)
+    w.field_f32("expansion_rate", c.expansion_rate)
+    w.field_f32("velocity_damping", c.velocity_damping)
+    w.field_u64("pressure_iters", c.pressure_iters.to_u64())
+    w.field_f32("sor_omega", c.sor_omega)
+    w.field_bool("maccormack", c.maccormack)
+    w.end_object()
+}
+
+priv fn lib_write_adhesion_config(mut w: std.json.Writer, a: ba_fluid_gpu.config.AdhesionConfig) {
+    w.begin_object()
+    w.field_bool("enabled", a.enabled)
+    w.field_f32("strength", a.strength)
+    w.field_f32("contact_angle_deg", a.contact_angle_deg)
+    w.field_f32("wall_friction", a.wall_friction)
+    w.field_f32("kinetic_friction_ratio", a.kinetic_friction_ratio)
+    w.field_f32("yield_stress", a.yield_stress)
+    w.field_f32("detach_velocity", a.detach_velocity)
+    w.field_f32("rivulet_anisotropy", a.rivulet_anisotropy)
+    w.field_f32("band_voxels", a.band_voxels)
+    w.field_f32("pin_noise", a.pin_noise)
+    w.end_object()
+}
+
+priv struct ScenarioMeta {
+    scenario: str
+    stack: str
+    desc: str
+    cli: str
+}
+
+priv fn lib_write_scenario(mut w: std.json.Writer, meta: ScenarioMeta) {
+    w.begin_object()
+    w.field_str("scenario", meta.scenario)
+    w.field_str("solver_stack", meta.stack)
+    w.field_str("description", meta.desc)
+    w.field_str("example_cli", meta.cli)
+    w.end_object()
+}
+
+/// Every built-in preset and the kernel-group manifest as one JSON payload
+/// (legacy CLI surface of `ba fluid presets`). Never touches the GPU.
+pub fn list_presets_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schema_version", 1u64)
+    w.field_str("crate", "ba-fluid-gpu")
+    w.field_str("version", VERSION)
+
+    w.key("modes")
+    w.begin_array()
+    w.str("liquid")
+    w.str("gas")
+    w.str("coupled")
+    w.end_array()
+
+    w.key("liquid_presets")
+    w.begin_array()
+    let lps = ba_fluid_gpu.config.all_liquid_presets()
+    let li: u64 = 0u64
+    while li < lps.len() {
+        let p = lps[li]
+        w.begin_object()
+        w.field_str("preset", p.name())
+        w.key("aliases")
+        w.begin_array()
+        let al = p.aliases()
+        let aj: u64 = 0u64
+        while aj < al.len() {
+            w.str(al[aj])
+            aj += 1u64
+        }
+        w.end_array()
+        let rv = ba_fluid_gpu.recipe.LiquidRecipe.to_json_value(ba_fluid_gpu.recipe.LiquidRecipe.from_preset(p))
+        w.key("config")
+        w.value(lib_json_obj_field(rv, "physics"))
+        w.key("meshing")
+        w.value(lib_json_obj_field(rv, "meshing"))
+        w.key("optics")
+        w.value(lib_json_obj_field(rv, "optics"))
+        w.end_object()
+        li += 1u64
+    }
+    w.end_array()
+
+    w.key("rain_presets")
+    w.value(ba_fluid_gpu.precipitation.presets_json())
+    w.key("receiver_presets")
+    w.value(ba_fluid_gpu.precipitation.receiver_presets_json())
+
+    w.key("gas_presets")
+    w.begin_array()
+    let gps = ba_fluid_gpu.config.all_gas_presets()
+    let gi: u64 = 0u64
+    while gi < gps.len() {
+        let gp = gps[gi]
+        let cfg = ba_fluid_gpu.config.GasConfig.from_preset(gp)
+        w.begin_object()
+        w.field_str("preset", gp.name())
+        w.key("config")
+        lib_write_gas_config(mut w, cfg)
+        w.end_object()
+        gi += 1u64
+    }
+    w.end_array()
+
+    w.key("adhesion_presets")
+    w.begin_array()
+    let anames: [str; 5] = ["water", "arterial_blood", "thick_blood", "ooze", "honey"]
+    let acfgs: [ba_fluid_gpu.config.AdhesionConfig; 5] = [
+        ba_fluid_gpu.config.AdhesionConfig.water(),
+        ba_fluid_gpu.config.AdhesionConfig.arterial_blood(),
+        ba_fluid_gpu.config.AdhesionConfig.thick_blood(),
+        ba_fluid_gpu.config.AdhesionConfig.ooze(),
+        ba_fluid_gpu.config.AdhesionConfig.honey(),
+    ]
+    let ai: u64 = 0u64
+    while ai < 5u64 {
+        w.begin_object()
+        w.field_str("preset", anames[ai])
+        w.key("config")
+        lib_write_adhesion_config(mut w, acfgs[ai])
+        w.end_object()
+        ai += 1u64
+    }
+    w.end_array()
+
+    w.key("scenarios")
+    w.begin_array()
+    lib_write_scenario(mut w, ScenarioMeta { scenario: "wall_splat_rivulets", stack: "3d_apic_mac + 2d_thin_film_rivulets", desc: "1 clean arterial blood impact onto a sticky vertical wall + 2D GPU thin-film solver for glossy trailing stain & organic gravity rivulets.", cli: "ba fluid solve --scene wall_splat_rivulets --frames 48" })
+    lib_write_scenario(mut w, ScenarioMeta { scenario: "lake_splash", stack: "3d_apic_mac + 2d_shallow_water_waves", desc: "1 clean water plunge + 2D GPU shallow-water heightfield for traveling concentric waves & wakes.", cli: "ba fluid solve --scene lake_splash --frames 48" })
+    lib_write_scenario(mut w, ScenarioMeta { scenario: "swamp_plunge", stack: "3d_apic_mac + 2d_shallow_water_waves", desc: "1 viscous murky olive plunge + 2D GPU shallow-water damped wake ripples (no rigid clods).", cli: "ba fluid solve --scene swamp_plunge --frames 48" })
+    lib_write_scenario(mut w, ScenarioMeta { scenario: "blood_spray", stack: "3d_apic_mac + whitewater_spray + spatial_pca_meshing", desc: "1 directional arterial blood spray burst + secondary mist + Spatial PCA thin-sheet reconstruction.", cli: "ba fluid solve --scene blood_spray --frames 48" })
+    lib_write_scenario(mut w, ScenarioMeta { scenario: "fireball", stack: "3d_sparse_gas_8x8x8 + openvdb", desc: "EmberGen-class sparse 8^3-brick combustion fireball + billowing smoke exported to OpenVDB (.vdb).", cli: "ba fluid solve --scene fireball --frames 48" })
+    lib_write_scenario(mut w, ScenarioMeta { scenario: "smoke_plume", stack: "3d_sparse_gas_8x8x8 + openvdb", desc: "Rising turbulent smoke plume with vorticity confinement exported to OpenVDB (.vdb).", cli: "ba fluid solve --scene smoke_plume --frames 48" })
+    w.end_array()
+
+    w.key("surface_scale")
+    w.begin_array()
+    w.value(std.json.Value.from_u64(1u64))
+    w.value(std.json.Value.from_u64(2u64))
+    w.end_array()
+
+    w.key("playable_layers")
+    w.begin_array()
+    w.str("liquid")
+    w.str("spray")
+    w.str("thin_film")
+    w.str("shallow_water")
+    w.str("wetting")
+    w.end_array()
+
+    w.field_bool("auto_material", true)
+
+    w.key("usage_rules")
+    w.begin_array()
+    w.str("Start from a liquid preset, then override individual physics, meshing or optics fields. Use custom for raw settings.")
+    w.str("Use <=25 mm voxels, meshing.surface_scale:2 for sparse half-pitch sheets. Set sticky:true on wettable colliders. receivers:\"auto\" (default) catches wet trails on every face; [] disables.")
+    w.str("Collider keyframes: source frame, translation in metres from rest and optional rotation [x,y,z,w]. Inspect the hold, opening, impact and retreat; use dry_witness and scene.overlaps exact:true.")
+    w.str("Prefer a high-level scenario preset (wall_splat_rivulets, lake_splash, swamp_plunge, blood_spray, fireball, smoke_plume) with 1 clean emitter instead of stacking many overlapping spheres.")
+    w.str("Every emitter must start strictly OUTSIDE solid colliders; overlapping colliders or stacking overlapping emitters fails closed with a fix_hint.")
+    w.end_array()
+
+    w.key("defaults")
+    w.begin_object()
+    let cv = ba_fluid_gpu.recipe.LiquidRecipe.to_json_value(ba_fluid_gpu.recipe.LiquidRecipe.from_preset(ba_fluid_gpu.config.LiquidPreset.Custom))
+    w.key("domain")
+    w.begin_object()
+    w.key("liquid")
+    w.value(lib_json_obj_field(cv, "physics"))
+    w.key("gas")
+    lib_write_gas_config(mut w, ba_fluid_gpu.config.GasConfig.from_preset(ba_fluid_gpu.config.GasPreset.Fire))
+    w.key("meshing")
+    w.value(lib_json_obj_field(cv, "meshing"))
+    w.end_object()
+    w.key("meshing")
+    w.value(lib_json_obj_field(cv, "meshing"))
+    w.key("memory_budget")
+    w.begin_object()
+    w.field_u64("max_vram_bytes", ba_fluid_gpu.config.AUTO_VRAM_BYTES)
+    w.field_u64("max_sparse_bricks", 0u64)
+    w.end_object()
+    w.key("whitewater")
+    w.value(lib_json_obj_nested(cv, "physics", "whitewater"))
+    w.key("foam")
+    w.value(lib_json_obj_nested(cv, "physics", "foam"))
+    w.end_object()
+
+    w.key("shaders")
+    w.begin_array()
+    let groups = shader_entry_points()
+    let si: u64 = 0u64
+    while si < groups.len() {
+        w.str(groups[si].group)
+        si += 1u64
+    }
+    w.end_array()
+
+    w.end_object()
+    w.finish()
+}

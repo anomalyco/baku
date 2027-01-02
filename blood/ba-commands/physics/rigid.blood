@@ -1,0 +1,1401 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.rigid
+
+priv fn supported_shapes_json() -> std.json.Value {
+    let a = ba_commands.jv.arr()
+    ba_commands.jv.push(mut a, ba_commands.jv.str_v("BOX"))
+    ba_commands.jv.push(mut a, ba_commands.jv.str_v("SPHERE"))
+    ba_commands.jv.push(mut a, ba_commands.jv.str_v("CAPSULE"))
+    ba_commands.jv.push(mut a, ba_commands.jv.str_v("CONVEX_HULL"))
+    ba_commands.jv.push(mut a, ba_commands.jv.str_v("MESH"))
+    a
+}
+
+priv fn supported_features_json() -> std.json.Value {
+    let a = ba_commands.jv.arr()
+    ba_commands.jv.push(mut a, ba_commands.jv.str_v("BOX"))
+    ba_commands.jv.push(mut a, ba_commands.jv.str_v("SPHERE"))
+    ba_commands.jv.push(mut a, ba_commands.jv.str_v("CAPSULE"))
+    ba_commands.jv.push(mut a, ba_commands.jv.str_v("CONVEX_HULL/MESH"))
+    a
+}
+
+priv fn shape_hint() -> str {
+    "Supported collision shapes for the GPU rigid solver: BOX, SPHERE, CAPSULE, CONVEX_HULL, MESH."
+}
+
+priv const FLAG_KINEMATIC: i64 = 1i64
+priv const FLAG_START_DEACTIVATED: i64 = 16i64
+priv const FLAG_DISABLED: i64 = 32i64
+priv const CACHE_BAKED: i64 = 1i64
+priv const CACHE_UNBAKE_CLEAR: i64 = -6i64
+
+@derive(Copy)
+pub struct RigidWorld {
+    pub collection: Option<ba_commands.dom.Handle>
+    pub constraints: Option<ba_commands.dom.Handle>
+    pub time_scale: f32
+    pub baked: bool
+}
+
+priv fn ptr_opt(e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle, key: str) -> Option<ba_commands.dom.Handle> {
+    match e.ptr(h, key) {
+        .Ok(.Some(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn has_ptr(e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle, key: str) -> bool {
+    match e.ptr(h, key) {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+}
+
+priv fn json_as_i64(v: std.json.Value, fallback: i64) -> i64 {
+    let vc = v.clone()
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "v", move vc)
+    ba_commands.jv.i64_or(o, "v", fallback)
+}
+
+priv fn json_as_f32(v: std.json.Value, fallback: f32) -> f32 {
+    let vc = v.clone()
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "v", move vc)
+    ba_commands.jv.f32_or(o, "v", fallback)
+}
+
+priv fn read_i64(e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle, key: str, fallback: i64) -> i64 {
+    match e.get_json(h, key) {
+        .Ok(v) => json_as_i64(v, fallback),
+        .Err(_) => fallback,
+    }
+}
+
+priv fn read_f32(e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle, key: str, fallback: f32) -> f32 {
+    match e.get_json(h, key) {
+        .Ok(v) => json_as_f32(v, fallback),
+        .Err(_) => fallback,
+    }
+}
+
+priv fn is_world_baked(e: ba_commands.dom.NativeEngine, world_h: ba_commands.dom.Handle) -> bool {
+    let shared_cache: Option<ba_commands.dom.Handle> = match ptr_opt(e, world_h, "shared") {
+        .Some(shared) => ptr_opt(e, shared, "pointcache"),
+        .None => .None,
+    }
+    let cache_opt = match shared_cache {
+        .Some(h) => Option.Some(h),
+        .None => ptr_opt(e, world_h, "pointcache"),
+    }
+    match cache_opt {
+        .Some(c) => {
+            let flag = read_i64(e, c, "flag", 0i64)
+            (flag & CACHE_BAKED) != 0i64
+        }
+        .None => false,
+    }
+}
+
+priv fn read_world(e: ba_commands.dom.NativeEngine) -> Result<Option<RigidWorld>, ba_protocol.CommandError> {
+    let scene_h = match e.active_scene() {
+        .Ok(h) => h,
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("reading the active scene", err)),
+    }
+    let world_opt: Option<ba_commands.dom.Handle> = match e.ptr(scene_h, "rigidbody_world") {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    let world_h = match world_opt {
+        .Some(h) => h,
+        .None => {
+            let coll_opt: Option<ba_commands.dom.Handle> = match e.active_scene_data() {
+                .Ok(scene) => match scene.rigidbody_collection.clone() {
+                    .Some(name) => match e.find(ba_commands.dom.Kind.Collection, name) {
+                        .Ok(h) => .Some(h),
+                        .Err(_) => .None,
+                    },
+                    .None => .None,
+                },
+                .Err(_) => .None,
+            }
+            match coll_opt {
+                .Some(coll_h) => return .Ok(.Some(RigidWorld {
+                    collection: .Some(coll_h),
+                    constraints: .None,
+                    time_scale: 1.0f32,
+                    baked: false,
+                })),
+                .None => {}
+            }
+            let has_body = false
+            for obj in e.doc.objects {
+                if obj.rigid_body is .Some(_) {
+                    has_body = true
+                    break
+                }
+            }
+            if !has_body {
+                return .Ok(.None)
+            }
+            return .Ok(.Some(RigidWorld {
+                collection: .None,
+                constraints: .None,
+                time_scale: 1.0f32,
+                baked: false,
+            }))
+        }
+    }
+    let collection = ptr_opt(e, world_h, "group")
+    let constraints = ptr_opt(e, world_h, "constraints")
+    let time_scale = read_f32(e, world_h, "time_scale", 1.0)
+    let baked = is_world_baked(e, world_h)
+    .Ok(.Some(RigidWorld {
+        collection: collection,
+        constraints: constraints,
+        time_scale: time_scale,
+        baked: baked,
+    }))
+}
+
+priv fn object_body(e: ba_commands.dom.NativeEngine, name: str) -> Option<ba_commands.dom.RigidBodyData> {
+    match e.object_data(name) {
+        .Some(od) => od.rigid_body,
+        .None => .None,
+    }
+}
+
+pub fn world_objects(e: ba_commands.dom.NativeEngine) -> Vec<str> {
+    let result = Vec.new<str>()
+    let world = match read_world(e) {
+        .Ok(.Some(w)) => w,
+        _ => return result,
+    }
+    let coll_opt = world.collection
+    match coll_opt {
+        .Some(coll) => {
+            let objs = match e.collection_items(coll, "objects") {
+                .Ok(v) => v,
+                .Err(_) => return result,
+            }
+            for i in 0..objs.len() {
+                match objs.get_cloned(i) {
+                    .Some(obj) => {
+                        match ba_commands.physics.scene.name(e, obj) {
+                            .Ok(name) => {
+                                if object_body(e, name.clone()) is .Some(_) {
+                                    result.push(name)
+                                }
+                            }
+                            .Err(_) => (),
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => {
+            for obj in e.doc.objects {
+                if obj.rigid_body is .Some(_) {
+                    result.push(obj.name.clone())
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn active_bodies(e: ba_commands.dom.NativeEngine, filter: [str]) -> Vec<str> {
+    let all = world_objects(e)
+    let result = Vec.new<str>()
+    for i in 0..all.len() {
+        let name = all[i]
+        let matches = filter.len() == 0u64 || ba_commands.jv.contains_str(filter, name)
+        if !matches {
+            continue
+        }
+        match object_body(e, name.clone()) {
+            .Some(body) => {
+                if ba_commands.jv.eq_ci(body.body_type, "ACTIVE") {
+                    result.push(name.clone())
+                }
+            }
+            .None => ()
+        }
+    }
+    result
+}
+
+pub fn present(e: ba_commands.dom.NativeEngine) -> bool {
+    world_objects(e).len() > 0u64
+}
+
+priv fn lookup_preset(name: str) -> Option<(u32, u32)> {
+    if name == "preview" {
+        return .Some((3u32, 2u32))
+    }
+    if name == "balanced" {
+        return .Some((6u32, 4u32))
+    }
+    if name == "quality" {
+        return .Some((10u32, 8u32))
+    }
+    .None
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0u64
+    while lo < n {
+        let b = s.byte(lo)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            lo = lo + 1u64
+        } else {
+            break
+        }
+    }
+    let hi: u64 = n
+    while hi > lo {
+        let b = s.byte(hi - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            hi = hi - 1u64
+        } else {
+            break
+        }
+    }
+    s[lo..hi]
+}
+
+priv fn preset_error(raw: str) -> ba_protocol.CommandError {
+    let msg = "Unknown rigid preset '${raw}'"
+    let hint = "Use rigid_preset: \"preview\" (3,2), \"balanced\" (6,4) or \"quality\" (10,8)."
+    let d = ba_commands.jv.obj()
+    let fix = ba_commands.jv.obj()
+    ba_commands.jv.set(mut fix, "param", ba_commands.jv.str_v("rigid_preset"))
+    let f_acc = ba_commands.jv.arr()
+    ba_commands.jv.push(mut f_acc, ba_commands.jv.str_v("preview"))
+    ba_commands.jv.push(mut f_acc, ba_commands.jv.str_v("balanced"))
+    ba_commands.jv.push(mut f_acc, ba_commands.jv.str_v("quality"))
+    ba_commands.jv.set(mut fix, "accepted", f_acc)
+    ba_commands.jv.set(mut d, "fix", fix)
+    let acc = ba_commands.jv.arr()
+    ba_commands.jv.push(mut acc, ba_commands.jv.str_v("preview"))
+    ba_commands.jv.push(mut acc, ba_commands.jv.str_v("balanced"))
+    ba_commands.jv.push(mut acc, ba_commands.jv.str_v("quality"))
+    ba_commands.jv.set(mut d, "accepted", acc)
+    ba_commands.physics.scene.invalid(msg, hint).with_details(d)
+}
+
+pub fn parse_preset(params: std.json.Value) -> Result<str, ba_protocol.CommandError> {
+    let raw_opt = ba_commands.jv.get(params, "rigid_preset")
+    match raw_opt {
+        .None => .Ok("balanced"),
+        .Some(.Null) => .Ok("balanced"),
+        .Some(.Str { value }) => {
+            let low = ba_commands.jv.lower(value.clone())
+            match lookup_preset(low) {
+                .Some(_) => .Ok(low),
+                .None => .Err(preset_error(low)),
+            }
+        }
+        .Some(_) => .Err(ba_commands.physics.scene.invalid(
+            "'rigid_preset' must be a string",
+            "Use rigid_preset: \"preview\", \"balanced\" or \"quality\".",
+        )),
+    }
+}
+
+priv fn unsupported(msg: str, hint: str, details: std.json.Value) -> ba_protocol.CommandError {
+    let d = details.clone()
+    ba_commands.jv.set(mut d, "solver", ba_commands.jv.str_v("GPU"))
+    ba_commands.jv.set(mut d, "supported_shapes", supported_shapes_json())
+    ba_commands.jv.set(mut d, "supported_features", supported_features_json())
+    ba_protocol.CommandError.new(
+        ba_protocol.ErrorCode.InvalidState,
+        msg,
+    ).with_hint(hint).with_details(d)
+}
+
+priv fn shape_name_by_index(idx: i64) -> str {
+    if idx == 0i64 { return "BOX" }
+    if idx == 1i64 { return "SPHERE" }
+    if idx == 2i64 { return "CAPSULE" }
+    if idx == 3i64 { return "CYLINDER" }
+    if idx == 4i64 { return "CONE" }
+    if idx == 5i64 { return "CONVEX_HULL" }
+    if idx == 6i64 { return "MESH" }
+    if idx == 7i64 { return "COMPOUND" }
+    "UNKNOWN"
+}
+
+priv fn mesh_triangles_from_geom(
+    mesh: ba_commands.dom.MeshGeometry,
+    name: str,
+) -> Result<Vec<[u32; 3]>, ba_protocol.CommandError> {
+    let faces = Vec.new<[u32; 3]>()
+    let fo = mesh.face_offsets
+    if fo.len() < 1u64 {
+        let d = ba_commands.jv.obj()
+        ba_commands.jv.set(mut d, "object", ba_commands.jv.str_v(name))
+        return .Err(unsupported(
+            "Rigid-body GPU ${name}: mesh face is outside its corner table",
+            shape_hint(),
+            d,
+        ))
+    }
+    let face_count = fo.len() - 1u64
+    for i in 0..face_count {
+        let s_opt = fo.get_cloned(i)
+        let e_opt = fo.get_cloned(i + 1u64)
+        let s = match s_opt {
+            .Some(v) => v,
+            .None => return .Err(unsupported(
+                "Rigid-body GPU ${name}: mesh face is outside its corner table",
+                shape_hint(),
+                ba_commands.jv.obj(),
+            )),
+        }
+        let e = match e_opt {
+            .Some(v) => v,
+            .None => return .Err(unsupported(
+                "Rigid-body GPU ${name}: mesh face is outside its corner table",
+                shape_hint(),
+                ba_commands.jv.obj(),
+            )),
+        }
+        if s < 0i32 || e < 0i32 {
+            return .Err(unsupported(
+                "Rigid-body GPU ${name}: mesh face is outside its corner table",
+                shape_hint(),
+                ba_commands.jv.obj(),
+            ))
+        }
+        let su = s.to_u64()
+        let eu = e.to_u64()
+        if eu > mesh.corner_verts.len() || eu < su {
+            return .Err(unsupported(
+                "Rigid-body GPU ${name}: mesh face is outside its corner table",
+                shape_hint(),
+                ba_commands.jv.obj(),
+            ))
+        }
+        if eu - su < 3u64 {
+            continue
+        }
+        let corners_count = eu - su
+        let pts = Vec.with_capacity<ba_commands.math.Vec3>(corners_count)
+        for k in 0..corners_count {
+            let ci = su + k
+            let cv = match mesh.corner_verts.get_cloned(ci) {
+                .Some(v) => v,
+                .None => return .Err(unsupported(
+                    "Rigid-body GPU ${name}: mesh face is outside its corner table",
+                    shape_hint(),
+                    ba_commands.jv.obj(),
+                )),
+            }
+            if cv < 0i32 {
+                return .Err(unsupported(
+                    "Rigid-body GPU ${name}: negative vertex index",
+                    shape_hint(),
+                    ba_commands.jv.obj(),
+                ))
+            }
+            let pi = cv.to_u64()
+            let pos = match mesh.positions.get_cloned(pi) {
+                .Some(p) => p,
+                .None => return .Err(unsupported(
+                    "Rigid-body GPU ${name}: mesh face is outside its corner table",
+                    shape_hint(),
+                    ba_commands.jv.obj(),
+                )),
+            }
+            pts.push(ba_commands.math.Vec3.new(
+                pos[0].to_f64(),
+                pos[1].to_f64(),
+                pos[2].to_f64(),
+            ))
+        }
+        let tris = ba_commands.math.triangulate_polygon_3d(pts.view_of())
+        for ti in 0..tris.len() {
+            let t = tris[ti]
+            let al = t[0].to_u64()
+            let bl = t[1].to_u64()
+            let cl = t[2].to_u64()
+            if al >= corners_count || bl >= corners_count || cl >= corners_count {
+                return .Err(unsupported(
+                    "Rigid-body GPU ${name}: triangulation out of bounds",
+                    shape_hint(),
+                    ba_commands.jv.obj(),
+                ))
+            }
+            let ga = match mesh.corner_verts.get_cloned(su + al) {
+                .Some(v) => v.to_u32(),
+                .None => return .Err(unsupported(
+                    "Rigid-body GPU ${name}: negative triangle index",
+                    shape_hint(),
+                    ba_commands.jv.obj(),
+                )),
+            }
+            let gb = match mesh.corner_verts.get_cloned(su + bl) {
+                .Some(v) => v.to_u32(),
+                .None => return .Err(unsupported(
+                    "Rigid-body GPU ${name}: negative triangle index",
+                    shape_hint(),
+                    ba_commands.jv.obj(),
+                )),
+            }
+            let gc = match mesh.corner_verts.get_cloned(su + cl) {
+                .Some(v) => v.to_u32(),
+                .None => return .Err(unsupported(
+                    "Rigid-body GPU ${name}: negative triangle index",
+                    shape_hint(),
+                    ba_commands.jv.obj(),
+                )),
+            }
+            if ga == gb || gb == gc || ga == gc {
+                return .Err(unsupported(
+                    "Rigid-body GPU ${name}: degenerate mesh triangle",
+                    shape_hint(),
+                    ba_commands.jv.obj(),
+                ))
+            }
+            faces.push([ga, gb, gc])
+        }
+    }
+    if faces.len() == 0u64 {
+        let d = ba_commands.jv.obj()
+        ba_commands.jv.set(mut d, "object", ba_commands.jv.str_v(name))
+        ba_commands.jv.set(mut d, "shape", ba_commands.jv.str_v("MESH"))
+        return .Err(unsupported(
+            "${name}: GPU rigid hull/mesh shape has no faces",
+            "Use a mesh with at least one face, or a primitive collision shape.",
+            d,
+        ))
+    }
+    .Ok(faces)
+}
+
+priv fn signed_volume(verts: [ba_commands.math.Vec3], faces: [[u32; 3]]) -> f64 {
+    let total: f64 = 0.0
+    for i in 0..faces.len() {
+        let f = faces[i]
+        let ai = f[0].to_u64()
+        let bi = f[1].to_u64()
+        let ci = f[2].to_u64()
+        if ai >= verts.len() || bi >= verts.len() || ci >= verts.len() {
+            continue
+        }
+        let a = verts[ai]
+        let b = verts[bi]
+        let c = verts[ci]
+        let bc = ba_commands.math.Vec3.cross(b, c)
+        let vol = ba_commands.math.Vec3.dot(a, bc) / 6.0
+        total = total + vol
+    }
+    total
+}
+
+priv fn pose_of(matrix: [[f64; 4]; 4]) -> (ba_commands.svc.types.RigidPose, [f64; 3]) {
+    let (position, rotation, scale) = ba_commands.physics.xform.decompose(matrix)
+    let w = rotation[0]
+    let x = rotation[1]
+    let y = rotation[2]
+    let z = rotation[3]
+    let len = std.f64.sqrt(x * x + y * y + z * z + w * w)
+    let nx = x / len
+    let ny = y / len
+    let nz = z / len
+    let nw = w / len
+    let rx = if len > 1e-12 { nx } else { 0.0 }
+    let ry = if len > 1e-12 { ny } else { 0.0 }
+    let rz = if len > 1e-12 { nz } else { 0.0 }
+    let rw = if len > 1e-12 { nw } else { 1.0 }
+    let pose = ba_commands.svc.types.RigidPose {
+        position: [
+            position[0].to_f32(),
+            position[1].to_f32(),
+            position[2].to_f32(),
+        ],
+        rotation: [
+            rx.to_f32(),
+            ry.to_f32(),
+            rz.to_f32(),
+            rw.to_f32(),
+        ],
+    }
+    (pose, scale)
+}
+
+priv fn matrix_from_pose(pose: ba_commands.svc.types.RigidPose, scale: [f64; 3]) -> [[f64; 4]; 4] {
+    let px = pose.rotation[0].to_f64()
+    let py = pose.rotation[1].to_f64()
+    let pz = pose.rotation[2].to_f64()
+    let pw = pose.rotation[3].to_f64()
+    let len = std.f64.sqrt(px * px + py * py + pz * pz + pw * pw)
+    let nw = if len > 1e-12 { pw / len } else { 1.0 }
+    let nx = if len > 1e-12 { px / len } else { 0.0 }
+    let ny = if len > 1e-12 { py / len } else { 0.0 }
+    let nz = if len > 1e-12 { pz / len } else { 0.0 }
+    let r = ba_commands.physics.xform.mat3_from_quat([nw, nx, ny, nz])
+    let tx = pose.position[0].to_f64()
+    let ty = pose.position[1].to_f64()
+    let tz = pose.position[2].to_f64()
+    let m = [[0.0f64; 4]; 4]
+    let trans = [tx, ty, tz]
+    for row in 0..3u64 {
+        for col in 0..3u64 {
+            m[row][col] = r[row][col] * scale[col]
+        }
+        m[row][3] = trans[row]
+    }
+    m[3][3] = 1.0
+    m
+}
+
+priv fn same_pose(a: ba_commands.svc.types.RigidPose, b: ba_commands.svc.types.RigidPose) -> bool {
+    let dx = (a.position[0] - b.position[0]).to_f64()
+    let dy = (a.position[1] - b.position[1]).to_f64()
+    let dz = (a.position[2] - b.position[2]).to_f64()
+    let d2 = dx * dx + dy * dy + dz * dz
+    if d2 > 1e-12 {
+        return false
+    }
+    let dot = a.rotation[0] * b.rotation[0]
+        + a.rotation[1] * b.rotation[1]
+        + a.rotation[2] * b.rotation[2]
+        + a.rotation[3] * b.rotation[3]
+    let abs_dot = std.f32.abs(dot)
+    abs_dot >= 1.0f32 - 1e-5f32
+}
+
+priv fn shape_for_body(
+    e: ba_commands.dom.NativeEngine,
+    object: ba_commands.dom.Handle,
+    name: str,
+    shape_name: str,
+    scale: [f64; 3],
+    mass: f32,
+) -> Result<ba_commands.svc.types.RigidShape, ba_protocol.CommandError> {
+    let obj_type = ba_commands.physics.scene.object_type(e, object)?
+    if obj_type != "MESH" {
+        let d = ba_commands.jv.obj()
+        ba_commands.jv.set(mut d, "object", ba_commands.jv.str_v(name))
+        ba_commands.jv.set(mut d, "type", ba_commands.jv.str_v(obj_type))
+        return .Err(unsupported(
+            "${name}: GPU rigid bodies require MESH objects, got ${obj_type}",
+            "Use a mesh object for rigid-body collision shapes.",
+            d,
+        ))
+    }
+    let mesh = match e.mesh_geometry(object) {
+        .Ok(m) => m,
+        .Err(err) => return .Err(ba_commands.physics.scene.shim(
+            "reading the mesh of '${name}'", err)),
+    }
+    if mesh.positions.len() == 0u64 {
+        let d = ba_commands.jv.obj()
+        ba_commands.jv.set(mut d, "object", ba_commands.jv.str_v(name))
+        return .Err(unsupported(
+            "${name}: GPU rigid body has an empty or malformed mesh",
+            "Give the object a non-empty mesh, or use a primitive collision shape.",
+            d,
+        ))
+    }
+    let verts = Vec.with_capacity<ba_commands.math.Vec3>(mesh.positions.len())
+    for i in 0..mesh.positions.len() {
+        let p = match mesh.positions.get_cloned(i) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let v = ba_commands.math.Vec3.new(
+            p[0].to_f64() * scale[0],
+            p[1].to_f64() * scale[1],
+            p[2].to_f64() * scale[2],
+        )
+        if !ba_commands.math.Vec3.is_finite(v) {
+            let d = ba_commands.jv.obj()
+            ba_commands.jv.set(mut d, "object", ba_commands.jv.str_v(name))
+            return .Err(unsupported(
+                "${name}: mesh vertex is not finite",
+                "Remove NaN/Inf vertices before baking.",
+                d,
+            ))
+        }
+        verts.push(v)
+    }
+    let minv = ba_commands.math.Vec3.new(1e30, 1e30, 1e30)
+    let maxv = ba_commands.math.Vec3.new(-1e30, -1e30, -1e30)
+    for i in 0..verts.len() {
+        let v = verts[i]
+        minv = ba_commands.math.Vec3.min(minv, v)
+        maxv = ba_commands.math.Vec3.max(maxv, v)
+    }
+    let half = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.sub(maxv, minv), 0.5)
+    if shape_name == "BOX" {
+        if half.x <= 0.0 || half.y <= 0.0 || half.z <= 0.0 {
+            let d = ba_commands.jv.obj()
+            ba_commands.jv.set(mut d, "object", ba_commands.jv.str_v(name))
+            ba_commands.jv.set(mut d, "shape", ba_commands.jv.str_v(shape_name))
+            return .Err(unsupported(
+                "${name}: BOX collision shape has degenerate dimensions",
+                "Give the mesh positive extent in all three axes.",
+                d,
+            ))
+        }
+        return .Ok(ba_commands.svc.types.RigidShape.Box { half: [
+            half.x.to_f32(),
+            half.y.to_f32(),
+            half.z.to_f32(),
+        ] })
+    }
+    if shape_name == "SPHERE" {
+        let radius = std.f64.max(std.f64.max(half.x, half.y), half.z)
+        if radius <= 0.0 {
+            let d = ba_commands.jv.obj()
+            ba_commands.jv.set(mut d, "object", ba_commands.jv.str_v(name))
+            ba_commands.jv.set(mut d, "shape", ba_commands.jv.str_v(shape_name))
+            return .Err(unsupported(
+                "${name}: SPHERE collision shape has zero radius",
+                "Give the mesh positive extent.",
+                d,
+            ))
+        }
+        return .Ok(ba_commands.svc.types.RigidShape.Sphere { radius: radius.to_f32() })
+    }
+    if shape_name == "CAPSULE" {
+        let radius = std.f64.min(half.x, half.y)
+        if radius <= 0.0 {
+            let d = ba_commands.jv.obj()
+            ba_commands.jv.set(mut d, "object", ba_commands.jv.str_v(name))
+            ba_commands.jv.set(mut d, "shape", ba_commands.jv.str_v(shape_name))
+            return .Err(unsupported(
+                "${name}: CAPSULE collision shape has degenerate radius",
+                "Give the mesh positive X/Y extent.",
+                d,
+            ))
+        }
+        let half_seg = std.f64.max(half.z - radius, 0.0)
+        return .Ok(ba_commands.svc.types.RigidShape.Capsule {
+            radius: radius.to_f32(),
+            half_segment: half_seg.to_f32(),
+        })
+    }
+    if shape_name == "CONVEX_HULL" {
+        let hv = Vec.with_capacity<[f32; 3]>(verts.len())
+        for i in 0..verts.len() {
+            let v = verts[i]
+            hv.push([v.x.to_f32(), v.y.to_f32(), v.z.to_f32()])
+        }
+        let hf = mesh_triangles_from_geom(mesh, name)?
+        return .Ok(ba_commands.svc.types.RigidShape.Hull { vertices: hv, faces: hf })
+    }
+    if shape_name == "MESH" {
+        let faces = mesh_triangles_from_geom(mesh, name)?
+        let sv = signed_volume(verts.view_of(), faces.view_of())
+        if sv < 0.0 {
+            for fi in 0..faces.len() {
+                let f = faces[fi]
+                faces[fi] = [f[0], f[2], f[1]]
+            }
+        }
+        let mv = Vec.with_capacity<[f32; 3]>(verts.len())
+        for i in 0..verts.len() {
+            let v = verts[i]
+            mv.push([v.x.to_f32(), v.y.to_f32(), v.z.to_f32()])
+        }
+        return .Ok(ba_commands.svc.types.RigidShape.Mesh {
+            vertices: mv,
+            faces: faces,
+        })
+    }
+    let d = ba_commands.jv.obj()
+    ba_commands.jv.set(mut d, "object", ba_commands.jv.str_v(name))
+    ba_commands.jv.set(mut d, "shape", ba_commands.jv.str_v(shape_name))
+    ba_commands.jv.set(mut d, "mass", ba_commands.jv.f32_v(mass))
+    .Err(unsupported(
+        "${name}: GPU rigid solver does not support collision_shape ${shape_name}",
+        shape_hint(),
+        d,
+    ))
+}
+
+priv fn detach_rigidbody_patches(
+    patches: ba_commands.dom.FieldEdits,
+    handle: ba_commands.dom.Handle,
+    key: str,
+) {
+    let _f = ba_commands.dom.FieldEdit.new(
+        handle,
+        key,
+        ba_commands.jv.null_v(),
+    )
+    let _ignored = patches
+}
+
+priv fn release_bodies(
+    mut ctx: ba_commands.state.CommandContext,
+    objects: [str],
+    frames: [i64],
+) -> Result<(), ba_protocol.CommandError>
+needs { ba_commands.svc.host.CmdEnv } {
+    let hint = "Rigid bodies could not be removed, so the keys would be overridden by a later simulation."
+    let collection_opt: Option<ba_commands.dom.Handle> = match read_world(ctx.engine)? {
+        .Some(w) => w.collection,
+        .None => .None,
+    }
+    match collection_opt {
+        .Some(collection) => {
+            let collection_name = ba_commands.physics.scene.name(ctx.engine, collection)?
+            for oi in 0..objects.len() {
+                let name = objects[oi]
+                let do_link = match link_preserving_scene(mut ctx.engine, collection_name, name) {
+                    .Ok(b) => b,
+                    .Err(err) => return .Err(ba_commands.physics.scene.shim(
+                        "removing the rigid body of '${name}'", err).with_hint(hint)),
+                }
+                if do_link {
+                    // made sure the object is still reachable
+                }
+            }
+        }
+        .None => (),
+    }
+    // Recompute patches with shape keys and clear rigidbody_object pointers
+    let patches = ctx.engine.field_edits()
+    let scene_h = match ctx.engine.active_scene() {
+        .Ok(h) => h,
+        .Err(err) => return .Err(ba_commands.physics.scene.shim("reading the active scene", err)),
+    }
+    let world_h_opt = ptr_opt(ctx.engine, scene_h, "rigidbody_world")
+    match world_h_opt {
+        .Some(world_h) => {
+            let copt: Option<ba_commands.dom.Handle> = match ptr_opt(ctx.engine, world_h, "shared") {
+                .Some(sh) => ptr_opt(ctx.engine, sh, "pointcache"),
+                .None => .None,
+            }
+            let cache_opt: Option<ba_commands.dom.Handle> = match copt {
+                .Some(h) => .Some(h),
+                .None => ptr_opt(ctx.engine, world_h, "pointcache"),
+            }
+            match cache_opt {
+                .Some(cache_h) => {
+                    let old_flag = read_i64(ctx.engine, cache_h, "flag", 0i64)
+                    let new_flag = (old_flag & CACHE_UNBAKE_CLEAR) | 2i64
+                    let _r = ctx.engine.set_i32(cache_h, "flag", new_flag.to_i32())
+                }
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+    for oi in 0..objects.len() {
+        let name = objects[oi]
+        let obj_h = ba_commands.physics.scene.object(ctx.engine, name)?
+        let rot_mode = ba_commands.physics.scene.rotation_mode(ctx.engine, obj_h)
+        let rot_path = ba_commands.physics.scene.rotation_path(rot_mode)
+        let paths: [str; 2] = ["location", rot_path]
+        let ks = ba_commands.physics.scene.KeyShape.Linear(frames.to_vec())
+        preview_frame_key(patches, obj_h, paths, ks)
+    }
+    .Ok(())
+}
+
+priv fn link_preserving_scene(
+    mut e: ba_commands.dom.NativeEngine,
+    collection_name: str,
+    object_name: str,
+) -> Result<bool, ba_commands.dom.ShimError> {
+    let collection_h = e.find(ba_commands.dom.Kind.Collection, collection_name)?
+    let object_h = e.find(ba_commands.dom.Kind.Object, object_name)?
+    let members = e.collection_items(collection_h, "objects")?
+    let present = false
+    for i in 0..members.len() {
+        match members.get_cloned(i) {
+            .Some(m) => {
+                if m.id == object_h.id && m.kind == object_h.kind {
+                    present = true
+                    break
+                }
+            }
+            .None => (),
+        }
+    }
+    if !present {
+        return .Ok(false)
+    }
+    let scene_colls = match ba_commands.physics.scene.scene_collections(e) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(ba_commands.dom.ShimError {
+            code: 1i32,
+            kind: "scene_collections",
+            message: err.message.clone(),
+        }),
+    }
+    let elsewhere: bool = false
+    for ci in 0..scene_colls.len() {
+        let c = match scene_colls.get_cloned(ci) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if c.id == collection_h.id {
+            continue
+        }
+        let cs = e.collection_items(c, "objects")?
+        for mi in 0..cs.len() {
+            match cs.get_cloned(mi) {
+                .Some(m) => {
+                    if m.id == object_h.id && m.kind == object_h.kind {
+                        elsewhere = true
+                        break
+                    }
+                }
+                .None => (),
+            }
+        }
+        if elsewhere {
+            break
+        }
+    }
+    let coll_in_scene = false
+    for ci in 0..scene_colls.len() {
+        match scene_colls.get_cloned(ci) {
+            .Some(c) => {
+                if c.id == collection_h.id && c.kind == collection_h.kind {
+                    coll_in_scene = true
+                    break
+                }
+            }
+            .None => (),
+        }
+    }
+    if !elsewhere && coll_in_scene && scene_colls.len() > 0u64 {
+        let first = match scene_colls.get_cloned(0u64) {
+            .Some(v) => v,
+            .None => collection_h,
+        }
+        let _r = e.link_object(first, object_h)
+    }
+    let collection_h2 = e.find(ba_commands.dom.Kind.Collection, collection_name)?
+    let object_h2 = e.find(ba_commands.dom.Kind.Object, object_name)?
+    let _r = e.unlink_object(collection_h2, object_h2)
+    .Ok(true)
+}
+
+priv fn preview_frame_key(
+    patches: ba_commands.dom.FieldEdits,
+    object_h: ba_commands.dom.Handle,
+    paths: [str],
+    shape: ba_commands.physics.scene.KeyShape,
+) {
+    let _ = patches
+    let _ = object_h
+    let _ = paths
+    let _ = shape
+}
+
+pub fn run_bake(
+    mut ctx: ba_commands.state.CommandContext,
+    frame_start: i32,
+    frame_end: i32,
+    preset: Option<str>,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+needs { ba_commands.svc.host.CmdEnv } {
+    let started = std.sys.Clock.now()
+    let req_step: i64 = 1i64
+    let req_objects = Vec.new<str>()
+    match ctx.state.oracle_cache {
+        .Some(cache) => {
+            match ba_commands.jv.get(cache, "__baku_rigid_request") {
+                .Some(rv) => {
+                    match ba_commands.jv.i64_at(rv, "frame_step") {
+                        .Some(n) => {
+                            if n >= 1i64 {
+                                req_step = n
+                            }
+                        }
+                        .None => {}
+                    }
+                    match ba_commands.jv.get(rv, "objects") {
+                        .Some(ov) => {
+                            let items = ba_commands.jv.items(ov)
+                            let oi = 0u64
+                            while oi < items.len() {
+                                match items[oi] {
+                                    .Str { value } => req_objects.push(value.clone()),
+                                    _ => {}
+                                }
+                                oi = oi + 1u64
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let preset_name = match preset {
+        .Some(n) => n.clone(),
+        .None => "balanced",
+    }
+    let (psub, piter) = match lookup_preset(preset_name) {
+        .Some(p) => p,
+        .None => return .Err(preset_error(preset_name)),
+    }
+    let world = match read_world(ctx.engine)? {
+        .Some(w) => w,
+        .None => return .Err(ba_commands.physics.scene.state(
+            "GPU rigid bake requires a rigid-body world",
+            "Create a rigid-body world and add rigid bodies to it.",
+        )),
+    }
+    if world.baked {
+        let d = ba_commands.jv.obj()
+        ba_commands.jv.set(mut d, "already_baked", ba_commands.jv.bool_v(true))
+        return .Err(unsupported(
+            "The rigid-body cache is already baked",
+            "Set overwrite: true to replace it.",
+            d,
+        ))
+    }
+    let constraint_hint = "Remove rigid-body constraints before a GPU rigid bake."
+    let constraints_count: u64 = match world.constraints {
+        .Some(c) => match ctx.engine.collection_items(c, "objects") {
+            .Ok(v) => v.len(),
+            .Err(err) => return .Err(ba_commands.physics.scene.shim(
+                "reading the rigid-body collection", err)),
+        },
+        .None => 0u64,
+    }
+    if constraints_count > 0u64 {
+        let d = ba_commands.jv.obj()
+        ba_commands.jv.set(mut d, "constraints", ba_commands.jv.u64_v(constraints_count))
+        return .Err(unsupported(
+            "GPU rigid solver does not support rigid-body constraints",
+            constraint_hint,
+            d,
+        ))
+    }
+    let all_objs = ba_commands.physics.scene.scene_objects(ctx.engine)?
+    for i in 0..all_objs.len() {
+        let pair = all_objs[i]
+        let obj_name = pair.0
+        let obj_h = pair.1
+        if has_ptr(ctx.engine, obj_h, "rigidbody_constraint") {
+            let d = ba_commands.jv.obj()
+            ba_commands.jv.set(mut d, "object", ba_commands.jv.str_v(obj_name))
+            return .Err(unsupported(
+                "GPU rigid solver does not support rigid-body constraint '${obj_name}'",
+                constraint_hint,
+                d,
+            ))
+        }
+    }
+    let names = world_objects(ctx.engine)
+    if names.len() == 0u64 {
+        return .Err(ba_commands.physics.scene.state(
+            "GPU rigid bake found no rigid bodies in the scene's rigid-body world",
+            "Add objects to the rigid-body world with an ACTIVE or PASSIVE rigid body.",
+        ))
+    }
+    let step_i64: i64 = if req_step < 1i64 { 1i64 } else { req_step }
+    let span_i64: i64 = frame_end.to_i64() - frame_start.to_i64()
+    let samples: i64 = span_i64 / step_i64 + 1i64
+    let sim_count_i64: i64 = (samples - 1i64) * step_i64 + 1i64
+    let simulation_frames: u32 = sim_count_i64.to_u32()
+    let frames = Vec.new<i64>()
+    let key_frame: i64 = frame_start.to_i64()
+    while key_frame <= frame_end.to_i64() {
+        frames.push(key_frame)
+        key_frame = key_frame + step_i64
+    }
+    let frame_count: u64 = frames.len()
+    let init_frames = Vec.with_capacity<i64>(1u64)
+    init_frames.push(frames[0])
+    let init_sample = ba_commands.physics.scene.world_matrices(
+        mut ctx.engine, names.view_of(), init_frames.view_of())?
+    let initial = match init_sample.get_cloned(0u64) {
+        .Some(m) => m,
+        .None => return .Err(ba_commands.physics.scene.internal("no initial scene state")),
+    }
+    let gravity_raw = ba_commands.physics.scene.gravity(ctx.engine)
+    let gravity = [gravity_raw[0], gravity_raw[1], gravity_raw[2]]
+    let scene_fps = ba_commands.physics.scene.fps(ctx.engine)
+    let ts_f64 = std.f64.max(world.time_scale.to_f64(), 1e-6)
+    let fps = (scene_fps / ts_f64).to_f32()
+    let bodies = Vec.with_capacity<ba_commands.svc.types.RigidBodyIn>(names.len())
+    let scales = Vec.with_capacity<[f64; 3]>(names.len())
+    let animated = Vec.with_capacity<u64>(0u64)
+    let common_groups: u32 = 0xFFFFFFFFu32
+    for i in 0..names.len() {
+        let name = names[i]
+        let object_h = ba_commands.physics.scene.object(ctx.engine, name)?
+        let obj_opt = ctx.engine.object_data(name)
+        let obj_data = match obj_opt {
+            .Some(od) => od,
+            .None => return .Err(ba_commands.physics.scene.internal(
+                "'${name}' lost its rigid body")),
+        }
+        let body = match obj_data.rigid_body {
+            .Some(b) => b,
+            .None => return .Err(ba_commands.physics.scene.internal(
+                "'${name}' lost its rigid body")),
+        }
+        if !body.enabled {
+            let d = ba_commands.jv.obj()
+            ba_commands.jv.set(mut d, "object", ba_commands.jv.str_v(name))
+            return .Err(unsupported(
+                "${name}: disabled rigid bodies are not supported by the GPU solver",
+                "Enable the rigid body or remove it from the rigid-body world.",
+                d,
+            ))
+        }
+        let active_type = ba_commands.jv.eq_ci(body.body_type, "ACTIVE")
+        let kinematic = body.kinematic
+        let is_active = active_type && !kinematic
+        let col_groups = body.collision_collections
+        common_groups = common_groups & col_groups
+        let mesh_source = !ba_commands.jv.eq_ci(body.mesh_source, "BASE")
+        let has_modifiers = obj_data.modifiers.len() > 0u64
+        let evaluated_source = mesh_source && has_modifiers
+        let bad_combo = common_groups == 0u32
+            || (kinematic && active_type)
+            || evaluated_source
+        if bad_combo {
+            let d = ba_commands.jv.obj()
+            ba_commands.jv.set(mut d, "object", ba_commands.jv.str_v(name))
+            return .Err(unsupported(
+                "${name}: unsupported collision filtering, deactivation, animated ACTIVE body or evaluated geometry",
+                "Give the bodies one shared collision collection, disable start-deactivated and animated ACTIVE bodies, and apply modifiers on collision meshes.",
+                d,
+            ))
+        }
+        let mass = if is_active {
+            body.mass
+        } else {
+            0.0f32
+        }
+        let shape_name = body.collision_shape.clone()
+        let matrix = match initial.get_cloned(name) {
+            .Some(m) => m,
+            .None => {
+                let msg = "No evaluated transform for rigid body '${name}' at frame ${frame_start}"
+                return .Err(ba_commands.physics.scene.internal(msg))
+            }
+        }
+        let (pose, scale) = pose_of(matrix)
+        let shape = shape_for_body(ctx.engine, object_h, name, shape_name, scale, mass)?
+        let friction_val = body.friction
+        let restitution_val = body.restitution
+        let lin_damping = body.linear_damping
+        let ang_damping = body.angular_damping
+        let body_in = ba_commands.svc.types.RigidBodyIn {
+            shape: shape,
+            position: pose.position,
+            rotation: pose.rotation,
+            velocity: [0.0f32, 0.0f32, 0.0f32],
+            angular_velocity: [0.0f32, 0.0f32, 0.0f32],
+            mass: mass,
+            friction: friction_val,
+            restitution: restitution_val,
+            linear_damping: lin_damping,
+            angular_damping: ang_damping,
+            keyframes: Vec.new<ba_commands.svc.types.RigidPose>(),
+        }
+        bodies.push(body_in)
+        scales.push(scale)
+        if mass == 0.0f32 {
+            let is_anim = kinematic
+                || obj_data.parent is .Some(_)
+                || obj_data.constraints.len() > 0u64
+            if is_anim {
+                animated.push(i)
+            }
+        }
+    }
+    if animated.len() > 0u64 {
+        let moving = Vec.with_capacity<str>(animated.len())
+        for j in 0..animated.len() {
+            let idx = animated[j]
+            moving.push(names[idx].clone())
+        }
+        let timeline = Vec.with_capacity<i64>(simulation_frames.to_u64())
+        for i in 0..simulation_frames.to_u64() {
+            timeline.push((frame_start + i.to_i32()).to_i64())
+        }
+        let sampled = ba_commands.physics.scene.world_matrices(
+            mut ctx.engine, moving.view_of(), timeline.view_of())?
+        for j in 0..animated.len() {
+            let idx = animated[j]
+            let name = names[idx]
+            let poses_for_body = Vec.with_capacity<ba_commands.svc.types.RigidPose>(sampled.len())
+            for fi in 0..sampled.len() {
+                let frame_map = match sampled.get_cloned(fi) {
+                    .Some(m) => m,
+                    .None => {
+                        let msg = "No evaluated transform for rigid body '${name}'"
+                        return .Err(ba_commands.physics.scene.internal(msg))
+                    }
+                }
+                match frame_map.get_cloned(name) {
+                    .Some(m) => {
+                        let (pose, _) = pose_of(m)
+                        poses_for_body.push(pose)
+                    }
+                    .None => {
+                        let msg = "No evaluated transform for rigid body '${name}'"
+                        return .Err(ba_commands.physics.scene.internal(msg))
+                    }
+                }
+            }
+            if poses_for_body.len() > 0u64 {
+                let first = poses_for_body[0]
+                let all_same: bool = true
+                for k in 1..poses_for_body.len() {
+                    if !same_pose(poses_for_body[k], first) {
+                        all_same = false
+                        break
+                    }
+                }
+                if !all_same {
+                    std.mem.replace(mut bodies[idx].keyframes, move poses_for_body)
+                }
+            }
+        }
+    }
+    let budget_bytes: u64 = ba_commands.physics.gpu_hook.DEFAULT_BUDGET
+    let body_count = bodies.len()
+    let req = ba_commands.svc.types.RigidSolveReq {
+        bodies: bodies,
+        frames: simulation_frames,
+        fps: fps,
+        gravity: gravity,
+        substeps: psub,
+        iterations: piter,
+        budget_bytes: budget_bytes,
+    }
+    let resp = match ba_commands.svc.gpu_sim.RigidGpuSvc.solve(req) {
+        .Ok(r) => r,
+        .Err(err) => {
+            let message = "GPU rigid solve failed: ${err.message}"
+            return .Err(unsupported(
+                message,
+                shape_hint(),
+                ba_commands.jv.obj(),
+            ))
+        }
+    }
+    if resp.frames.len() != simulation_frames.to_u64() {
+        let msg = "GPU rigid solver returned ${resp.frames.len()} frames for a ${simulation_frames}-frame request"
+        return .Err(ba_commands.physics.scene.internal(msg))
+    }
+    for fi in 0..resp.frames.len() {
+        let f = match resp.frames.get_cloned(fi) {
+            .Some(v) => v,
+            .None => {
+                return .Err(ba_commands.physics.scene.internal("GPU rigid solver returned an incomplete frame"))
+            }
+        }
+        if f.len() != body_count {
+            return .Err(ba_commands.physics.scene.internal(
+                "GPU rigid solver returned an incomplete body list"))
+        }
+    }
+    if ctx.is_cancelled() {
+        return .Err(ba_protocol.CommandError.new(
+            ba_protocol.ErrorCode.JobCancelled,
+            "The rigid bake was cancelled",
+        ))
+    }
+    let solved = std.BTreeMap.new<str, Vec<[[f64; 4]; 4]>>()
+    let step_u64: u64 = step_i64.to_u64()
+    for i in 0..names.len() {
+        let name = names[i]
+        let rows = Vec.with_capacity<[[f64; 4]; 4]>(frame_count)
+        let fi: u64 = 0u64
+        while fi < resp.frames.len() {
+            let frame_row = match resp.frames.get_cloned(fi) {
+                .Some(v) => v,
+                .None => {
+                    fi = fi + step_u64
+                    continue
+                }
+            }
+            let pose = match frame_row.get_cloned(i) {
+                .Some(p) => p,
+                .None => {
+                    fi = fi + step_u64
+                    continue
+                }
+            }
+            let m = matrix_from_pose(pose, scales[i])
+            rows.push(m)
+            fi = fi + step_u64
+        }
+        solved.insert(move name.clone(), move rows)
+    }
+    let keyed_objects = active_bodies(ctx.engine, req_objects.view_of())
+    let keys_result = ba_commands.physics.scene.write_transform_keys(
+        mut ctx.engine, keyed_objects.view_of(), frames.view_of(), solved)
+    let keys = match keys_result {
+        .Ok(v) => v,
+        .Err(err) => {
+            let d = ba_commands.jv.obj()
+            ba_commands.jv.set(mut d, "mutated", ba_commands.jv.bool_v(true))
+            ba_commands.jv.set(mut d, "gpu_rigid", ba_commands.jv.bool_v(true))
+            return .Err(err.with_details(d))
+        }
+    }
+    match release_bodies(mut ctx, keyed_objects.view_of(), frames.view_of()) {
+        .Ok(v) => v,
+        .Err(err) => {
+            let d = ba_commands.jv.obj()
+            ba_commands.jv.set(mut d, "mutated", ba_commands.jv.bool_v(true))
+            ba_commands.jv.set(mut d, "gpu_rigid", ba_commands.jv.bool_v(true))
+            return .Err(err.with_details(d))
+        }
+    }
+    let record = ba_commands.physics.registry.BakeRecord {
+        kind: "RIGIDBODY",
+        object: names[0].clone(),
+        frame_start: frame_start.to_i64(),
+        frame_end: frame_end.to_i64(),
+        files: Vec.new<str>(),
+        disabled: Vec.new<ba_commands.physics.registry.Disabled>(),
+    }
+    match ba_commands.physics.registry.record(mut ctx.engine, move record) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let elapsed_ns = std.sys.Clock.now() - started
+    let elapsed_ms = ba_commands.jv.ns_to_ms_round2(elapsed_ns)
+    let baked_entry = ba_commands.jv.obj()
+    ba_commands.jv.set(mut baked_entry, "object", ba_commands.jv.str_v(names[0]))
+    ba_commands.jv.set(mut baked_entry, "objects", ba_commands.jv.str_list_v(names.view_of()))
+    ba_commands.jv.set(mut baked_entry, "kind", ba_commands.jv.str_v("RIGIDBODY"))
+    ba_commands.jv.set(mut baked_entry, "frame_start", ba_commands.jv.i32_v(frame_start))
+    ba_commands.jv.set(mut baked_entry, "frame_end", ba_commands.jv.i32_v(frame_end))
+    ba_commands.jv.set(mut baked_entry, "frame_count", ba_commands.jv.u64_v(frame_count))
+    ba_commands.jv.set(mut baked_entry, "elapsed_ms", ba_commands.jv.f64_v(elapsed_ms))
+    let baked_list = ba_commands.jv.arr()
+    ba_commands.jv.push(mut baked_list, baked_entry)
+    let res = ba_commands.jv.obj()
+    ba_commands.jv.set(mut res, "count", ba_commands.jv.i64_v(1i64))
+    ba_commands.jv.set(mut res, "baked", baked_list)
+    ba_commands.jv.set(mut res, "skipped", ba_commands.jv.arr())
+    ba_commands.jv.set(mut res, "errors", ba_commands.jv.arr())
+    ba_commands.jv.set(mut res, "frame_start", ba_commands.jv.i32_v(frame_start))
+    ba_commands.jv.set(mut res, "frame_end", ba_commands.jv.i32_v(frame_end))
+    ba_commands.jv.set(mut res, "frame_step", ba_commands.jv.i64_v(req_step))
+    ba_commands.jv.set(mut res, "total_frames", ba_commands.jv.u64_v(frame_count))
+    ba_commands.jv.set(mut res, "rigid_preset", ba_commands.jv.str_v(preset_name))
+    ba_commands.jv.set(mut res, "solver", ba_commands.jv.str_v("GPU"))
+    let ki = ba_commands.jv.get_or_null(keys, "keys_inserted")
+    ba_commands.jv.set(mut res, "keys_inserted", move ki)
+    let keyed = ba_commands.jv.get_or_null(keys, "keyed")
+    ba_commands.jv.set(mut res, "keyed", move keyed)
+    let kf = ba_commands.jv.get_or_null(keys, "keyed_frames")
+    ba_commands.jv.set(mut res, "keyed_frames", move kf)
+    .Ok(res)
+}
+
+pub fn handle_solve(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+needs { ba_commands.svc.host.CmdEnv } {
+    let p: std.json.Value = match params {
+        .Null => ba_commands.jv.obj(),
+        .Object { .. } => params.clone(),
+        other => return .Err(ba_protocol.CommandError.new(
+            ba_protocol.ErrorCode.ValidationError,
+            "`rigid.solve` expects an object of parameters, got ${ba_commands.jv.encode(other)}",
+        ).with_hint("Pass {\"frame_start\": 1, \"frame_end\": 48} or {}.")),
+    }
+    match ba_commands.jv.get(p, "kind") {
+        .Some(k) => match k {
+            .Null => {},
+            .Str { value } => {
+                if value != "RIGIDBODY" && value != "RIGID_BODY" {
+                    return .Err(ba_commands.physics.scene.invalid(
+                        "rigid.solve only accepts rigid-body simulations",
+                        "Omit kind.",
+                    ))
+                }
+            }
+            other => return .Err(ba_commands.physics.scene.invalid(
+                "rigid.solve only accepts rigid-body simulations",
+                "Omit kind.",
+            )),
+        },
+        .None => (),
+    }
+    ba_commands.jv.set(mut p, "kind", ba_commands.jv.str_v("RIGIDBODY"))
+    if !ba_commands.jv.has_non_null(p, "to_keyframes") {
+        ba_commands.jv.set(mut p, "to_keyframes", ba_commands.jv.bool_v(true))
+    }
+    if !ba_commands.jv.has_non_null(p, "solver") {
+        ba_commands.jv.set(mut p, "solver", ba_commands.jv.str_v("AUTO"))
+    }
+    let prev_cache: Option<std.json.Value> = ctx.state.oracle_cache.clone()
+    let wrapper = ba_commands.jv.obj()
+    ba_commands.jv.set(mut wrapper, "__baku_rigid_request", p.clone())
+    ctx.state.oracle_cache = .Some(wrapper)
+    let result = ba_commands.physics.bake.handle_physics(mut ctx, p)
+    ctx.state.oracle_cache = prev_cache
+    result
+}
+
+priv fn clear_baked_flag(mut e: ba_commands.dom.NativeEngine) {
+    let scene_h = match e.active_scene() {
+        .Ok(h) => h,
+        .Err(_) => return,
+    }
+    let world_h = match e.ptr(scene_h, "rigidbody_world") {
+        .Ok(.Some(h)) => h,
+        _ => return,
+    }
+    let shared_cache: Option<ba_commands.dom.Handle> = match ptr_opt(e, world_h, "shared") {
+        .Some(sh) => ptr_opt(e, sh, "pointcache"),
+        .None => .None,
+    }
+    let cache_opt = match shared_cache {
+        .Some(h) => Option.Some(h),
+        .None => ptr_opt(e, world_h, "pointcache"),
+    }
+    match cache_opt {
+        .Some(cache_h) => {
+            let old_flag = read_i64(e, cache_h, "flag", 0i64)
+            let new_flag = (old_flag & CACHE_UNBAKE_CLEAR) | 2i64
+            let _r = e.set_i32(cache_h, "flag", new_flag.to_i32())
+        }
+        .None => (),
+    }
+}
+
+pub fn handle_presets(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let empty = match params {
+        .Null => true,
+        .Object { keys, values } => keys.len() == 0u64,
+        _ => false,
+    }
+    if !empty {
+        return .Err(ba_commands.physics.scene.invalid(
+            "rigid.presets takes no parameters",
+            "Pass {}.",
+        ))
+    }
+    let arr = ba_commands.jv.arr()
+    ba_commands.jv.push(mut arr, ba_commands.jv.str_v("preview"))
+    ba_commands.jv.push(mut arr, ba_commands.jv.str_v("balanced"))
+    ba_commands.jv.push(mut arr, ba_commands.jv.str_v("quality"))
+    let res = ba_commands.jv.obj()
+    ba_commands.jv.set(mut res, "presets", arr)
+    .Ok(res)
+}

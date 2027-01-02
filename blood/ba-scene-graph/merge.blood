@@ -1,0 +1,515 @@
+namespace ba_scene_graph
+
+// Three-way field-level rebase and conflict planning for the MVCC scene store.
+// Every retry derives the write set from the original base and applies it to
+// the winning HEAD. Per-field stamps live in the same state as HEAD.
+
+@derive(Copy, Eq, Show)
+pub enum ActorRole {
+    Agent,
+    Ui,
+    Extension,
+    Other,
+}
+
+@derive(Copy, Eq, Show)
+pub struct mrg_Stamp {
+    pub revision: u64,
+    pub protected: u64,
+}
+
+pub struct mrg_Plan {
+    pub created: Set<IdKey16>,
+    pub ops: Vec<SceneOp>,
+    pub fields: Vec<FieldEdit>,
+    pub changes: Vec<([u8; 16], str)>,
+    pub confirmed: Vec<([u8; 16], str)>,
+    pub superseded: Vec<([u8; 16], str)>,
+}
+
+@derive(Copy, Eq, Show)
+priv enum mrg_Overlap {
+    Protected,
+    Interactive,
+}
+
+priv fn mrg_keyed(s: str) -> bool {
+    s.starts_with("attributes.") || s.starts_with("keyframe.")
+}
+
+priv fn mrg_overlap(fields: Map<IdKey16, Map<str, mrg_Stamp>>, id: [u8; 16], field: str, base: u64) -> Option<mrg_Overlap> {
+    let .Some(stamps) = fields.get_view(id_to_key(id)) else {
+        return .None
+    }
+    if field == "attributes" {
+        for k in stamps.keys_view() {
+            if mrg_keyed(k) {
+                if stamps.get_view(k) is .Some(st) {
+                    if st.revision > base {
+                        return .Some(mrg_Overlap.Protected)
+                    }
+                }
+            }
+        }
+    }
+    if mrg_keyed(field) {
+        if stamps.get_view("attributes") is .Some(st) {
+            if st.revision > base {
+                return .Some(mrg_Overlap.Protected)
+            }
+        }
+    }
+    if stamps.get_view(field) is .Some(st) {
+        if st.revision > base {
+            if st.protected > base {
+                return .Some(mrg_Overlap.Protected)
+            }
+            return .Some(mrg_Overlap.Interactive)
+        }
+    }
+    .None
+}
+
+priv fn mrg_confirm(mut plan: mrg_Plan, s: SceneStoreState, id: [u8; 16], field: str, base: u64, role: ActorRole) {
+    if role != ActorRole.Agent && role != ActorRole.Other {
+        return
+    }
+    if mrg_overlap(s.fields, id, field, base) is .Some(ov) {
+        match ov {
+            .Interactive => {
+                plan.confirmed.push((id, field.clone()))
+            }
+            .Protected => {}
+        }
+    }
+}
+
+priv fn mrg_supersede(mut plan: mrg_Plan, s: SceneStoreState, id: [u8; 16], field: str, base: u64, role: ActorRole) -> bool {
+    let ov = mrg_overlap(s.fields, id, field, base)
+    match ov {
+        .None => true,
+        .Some(kind) => match kind {
+            .Interactive => {
+                if role == ActorRole.Agent {
+                    plan.superseded.push((id, field.clone()))
+                    return true
+                }
+                false
+            }
+            .Protected => false,
+        },
+    }
+}
+
+priv fn mrg_has_material(snap: Snapshot, id: [u8; 16]) -> bool {
+    snap.material(id).is_some()
+}
+
+priv fn mrg_barrier(s: SceneStoreState, id: [u8; 16], edit: Option<FieldEdit>, base: u64) -> bool {
+    let i: u64 = s.checkouts.len()
+    while i > 0u64 {
+        i -= 1u64
+        let r = s.checkouts[i]
+        if r <= base {
+            break
+        }
+        let .Some(a) = s.snapshots.get_view(r - 1u64) else {
+            continue
+        }
+        let .Some(b) = s.snapshots.get_view(r) else {
+            continue
+        }
+        if a.entity(id) != b.entity(id) {
+            return true
+        }
+        match edit {
+            .None => {}
+            .Some(ed) => match ed {
+                .Lens { .. } => {
+                    if a.lens(id) != b.lens(id) {
+                        return true
+                    }
+                }
+                .Energy { .. } => {
+                    if a.energy(id) != b.energy(id) {
+                        return true
+                    }
+                }
+                .Material { material, .. } => {
+                    if mrg_has_material(a, material) != mrg_has_material(b, material) {
+                        return true
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    false
+}
+
+priv fn mrg_invalid(base: u64, head: u64, why: str, id: [u8; 16]) -> ConflictError {
+    let ids: Vec<[u8; 16]> = []
+    ids.push(id)
+    ConflictError {
+        base_revision: base,
+        head_revision: head,
+        conflicting_entities: ids,
+        cause: ConflictCause.Invalid { reason: why.clone() },
+    }
+}
+
+pub fn mrg_plan(s: SceneStoreState, base: u64, role: ActorRole, ops: [SceneOp], fields: [FieldEdit]) -> Result<mrg_Plan, ConflictError> {
+    try {
+        .Ok(mrg_plan_inner(s, base, role, ops, fields)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn mrg_plan_inner(s: SceneStoreState, base: u64, role: ActorRole, ops: [SceneOp], fields: [FieldEdit]) -> mrg_Plan fails { ConflictError } {
+    let old_opt = s.snapshots.get_view(base)
+    let .Some(old_snap) = old_opt else {
+        let ids: Vec<[u8; 16]> = []
+        for op in ops {
+            ids.push(op.id())
+        }
+        for edit in fields {
+            ids.push(edit.id())
+        }
+        let err = ConflictError {
+            base_revision: base,
+            head_revision: s.head_rev,
+            conflicting_entities: ids,
+            cause: ConflictCause.StaleBase,
+        }
+        fail err
+    }
+    let head_opt = s.snapshots.get_view(s.head_rev)
+    let .Some(head_snap) = head_opt else {
+        let ids: Vec<[u8; 16]> = []
+        let err = ConflictError {
+            base_revision: base,
+            head_revision: s.head_rev,
+            conflicting_entities: ids,
+            cause: ConflictCause.Invalid { reason: "head snapshot missing".clone() },
+        }
+        fail err
+    }
+    let conflicts: Set<IdKey16> = Set.new<IdKey16>()
+    let cause: ConflictCause = ConflictCause.StaleBase
+    let plan = mrg_Plan {
+        created: Set.new<IdKey16>(),
+        ops: [],
+        fields: [],
+        changes: [],
+        confirmed: [],
+        superseded: [],
+    }
+    let seen: Set<IdKey16> = Set.new<IdKey16>()
+    for op in ops {
+        let id = op.id()
+        if !seen.insert(move id_to_key(id)) {
+            fail mrg_invalid(base, s.head_rev, "multiple operations on one ID", id)
+        }
+        let stamp_opt = s.last_modified.lookup(id_to_key(id))
+        let after_opt = head_snap.entity(id)
+        let old_entity = old_snap.entity(id)
+        let is_put = match op {
+            .Put { .. } => true,
+            .Delete { .. } => false,
+        }
+        if is_put && stamp_opt.is_some() && after_opt.is_none() && old_entity.is_none() {
+            cause = ConflictCause.DeletedIdReuse
+            conflicts.insert(move id_to_key(id))
+            continue
+        }
+        let no_edit: Option<FieldEdit> = .None
+        if mrg_barrier(s, id, no_edit, base) {
+            conflicts.insert(move id_to_key(id))
+            continue
+        }
+        let before_opt = if base == s.head_rev {
+            after_opt.clone()
+        } else {
+            old_entity.clone()
+        }
+        match (op, before_opt, after_opt) {
+            (.Put { entity: want }, .Some(before), .Some(current)) => {
+                let cur = current.clone()
+                let start = plan.changes.len()
+                if want.parent != before.parent {
+                    if want.parent == cur.parent {
+                        mrg_confirm(mut plan, s, id, "parent", base, role)
+                    } else if mrg_supersede(mut plan, s, id, "parent", base, role) {
+                        cur.parent = want.parent
+                        plan.changes.push((id, "parent".clone()))
+                    } else {
+                        conflicts.insert(move id_to_key(id))
+                    }
+                }
+                if want.geometry != before.geometry {
+                    if want.geometry == cur.geometry {
+                        mrg_confirm(mut plan, s, id, "mesh", base, role)
+                    } else if mrg_supersede(mut plan, s, id, "mesh", base, role) {
+                        cur.geometry = want.geometry
+                        plan.changes.push((id, "mesh".clone()))
+                    } else {
+                        conflicts.insert(move id_to_key(id))
+                    }
+                }
+                if want.override_slots != before.override_slots {
+                    if want.override_slots == cur.override_slots {
+                        mrg_confirm(mut plan, s, id, "material", base, role)
+                    } else if mrg_supersede(mut plan, s, id, "material", base, role) {
+                        cur.override_slots = want.override_slots
+                        plan.changes.push((id, "material".clone()))
+                    } else {
+                        conflicts.insert(move id_to_key(id))
+                    }
+                }
+                if want.visibility != before.visibility {
+                    if want.visibility == cur.visibility {
+                        mrg_confirm(mut plan, s, id, "visibility", base, role)
+                    } else if mrg_supersede(mut plan, s, id, "visibility", base, role) {
+                        cur.visibility = want.visibility
+                        plan.changes.push((id, "visibility".clone()))
+                    } else {
+                        conflicts.insert(move id_to_key(id))
+                    }
+                }
+                if want.flags != before.flags {
+                    if want.flags == cur.flags {
+                        mrg_confirm(mut plan, s, id, "flags", base, role)
+                    } else if mrg_supersede(mut plan, s, id, "flags", base, role) {
+                        cur.flags = want.flags
+                        plan.changes.push((id, "flags".clone()))
+                    } else {
+                        conflicts.insert(move id_to_key(id))
+                    }
+                }
+                if want.transform != before.transform {
+                    if want.transform == cur.transform {
+                        mrg_confirm(mut plan, s, id, "transform", base, role)
+                    } else if mrg_supersede(mut plan, s, id, "transform", base, role) {
+                        cur.transform = want.transform
+                        plan.changes.push((id, "transform".clone()))
+                    } else {
+                        conflicts.insert(move id_to_key(id))
+                    }
+                }
+                if want.motion != before.motion {
+                    if want.motion == cur.motion {
+                        mrg_confirm(mut plan, s, id, "motion", base, role)
+                    } else if mrg_supersede(mut plan, s, id, "motion", base, role) {
+                        cur.motion = want.motion
+                        plan.changes.push((id, "motion".clone()))
+                    } else {
+                        conflicts.insert(move id_to_key(id))
+                    }
+                }
+                if want.attrs != before.attrs {
+                    if want.attrs == cur.attrs {
+                        mrg_confirm(mut plan, s, id, "attributes", base, role)
+                    } else if mrg_supersede(mut plan, s, id, "attributes", base, role) {
+                        cur.attrs = want.attrs
+                        plan.changes.push((id, "attributes".clone()))
+                    } else {
+                        conflicts.insert(move id_to_key(id))
+                    }
+                }
+                if want.name != before.name {
+                    if want.name == cur.name {
+                        mrg_confirm(mut plan, s, id, "name", base, role)
+                    } else if mrg_supersede(mut plan, s, id, "name", base, role) {
+                        cur.name = want.name
+                        plan.changes.push((id, "name".clone()))
+                    } else {
+                        conflicts.insert(move id_to_key(id))
+                    }
+                }
+                if plan.changes.len() > start {
+                    plan.ops.push(SceneOp.Put { entity: cur })
+                }
+            }
+            (.Put { .. }, .None, .None) => {
+                plan.created.insert(move id_to_key(id))
+                plan.ops.push(op.clone())
+                plan.changes.push((id, "added".clone()))
+            }
+            (.Delete { .. }, .Some(_), .Some(_)) => {
+                let ok = match stamp_opt {
+                    .None => true,
+                    .Some(r) => r <= base,
+                }
+                if ok {
+                    plan.ops.push(op.clone())
+                    plan.changes.push((id, "removed".clone()))
+                } else {
+                    conflicts.insert(move id_to_key(id))
+                }
+            }
+            (.Delete { .. }, .None, .None) => {
+                fail mrg_invalid(base, s.head_rev, "delete missing entity", id)
+            }
+            _ => {
+                conflicts.insert(move id_to_key(id))
+            }
+        }
+    }
+    let rebound: Set<IdKey16> = Set.new<IdKey16>()
+    for edit in fields {
+        match edit {
+            .Mesh { id, .. } => {
+                rebound.insert(move id_to_key(id))
+            }
+            _ => {}
+        }
+    }
+    let seen_fields: Map<IdKey16, Vec<str>> = Map.new<IdKey16, Vec<str>>()
+    for edit in fields {
+        let id = edit.id()
+        let field = edit.field()
+        let key = id_to_key(id)
+        if seen_fields.get_view(key) is .Some(xs) {
+            for f in xs {
+                if f == field {
+                    fail mrg_invalid(base, s.head_rev, "duplicate field", id)
+                }
+            }
+        }
+        let cur_list: Vec<str> = match seen_fields.lookup(key) {
+            .Some(v) => v,
+            .None => [],
+        }
+        cur_list.push(field.clone())
+        seen_fields.insert(move key, move cur_list)
+        let is_add_material = match edit {
+            .AddMaterial { .. } => true,
+            _ => false,
+        }
+        if is_add_material {
+            if old_snap.material(id).is_some() {
+                fail mrg_invalid(base, s.head_rev, "material already exists", id)
+            }
+            if s.fields.get_view(key) is .Some(stamps) {
+                if stamps.get_view("material_add") is .Some(st) {
+                    if st.revision <= base && head_snap.material(id).is_none() {
+                        cause = ConflictCause.DeletedIdReuse
+                    }
+                    conflicts.insert(move key)
+                    continue
+                }
+            }
+        } else {
+            if conflicts.contains(key) {
+                continue
+            }
+            if seen.contains(key) && !plan.created.contains(key) {
+                fail mrg_invalid(base, s.head_rev, "ambiguous entity edit", id)
+            }
+            if !plan.created.contains(key) {
+                if old_snap.entity(id).is_none() {
+                    fail mrg_invalid(base, s.head_rev, "unknown entity", id)
+                }
+                let has_edit_barrier = mrg_barrier(s, id, .Some(edit.clone()), base)
+                if head_snap.entity(id).is_none() || has_edit_barrier {
+                    conflicts.insert(move key)
+                    continue
+                }
+                if head_snap.matches_edit(edit) {
+                    mrg_confirm(mut plan, s, id, field, base, role)
+                    let is_material = match edit {
+                        .Material { .. } => true,
+                        _ => false,
+                    }
+                    if is_material && rebound.contains(key) {
+                        plan.fields.push(edit.clone())
+                    }
+                    continue
+                }
+                if !mrg_supersede(mut plan, s, id, field, base, role) {
+                    conflicts.insert(move key)
+                    continue
+                }
+            }
+        }
+        plan.fields.push(edit.clone())
+        plan.changes.push((id, field.clone()))
+    }
+    if !conflicts.is_empty() {
+        let ids: Vec<[u8; 16]> = []
+        for k in conflicts.items_view() {
+            ids.push(key_to_id(k))
+        }
+        let sorted = mrg_sort_ids(ids)
+        let err = ConflictError {
+            base_revision: base,
+            head_revision: s.head_rev,
+            conflicting_entities: sorted,
+            cause: cause.clone(),
+        }
+        fail err
+    }
+    let assigned: Set<IdKey16> = Set.new<IdKey16>()
+    for edit in plan.fields {
+        match edit {
+            .Material { id, .. } => {
+                assigned.insert(move id_to_key(id))
+            }
+            _ => {}
+        }
+    }
+    for (id, f) in plan.changes {
+        if f == "material" {
+            assigned.insert(move id_to_key(id))
+        }
+    }
+    for (id, f) in plan.changes {
+        if f == "mesh" && !assigned.contains(id_to_key(id)) {
+            if head_snap.entity(id) is .Some(previous) {
+                if !h_is_null(previous.override_slots) {
+                    if head_snap.material_binding(id) is .Some(mat) {
+                        plan.fields.push(FieldEdit.Material { id: id, material: mat })
+                    }
+                }
+            }
+        }
+    }
+    plan
+}
+
+priv fn mrg_sort_ids(ids: Vec<[u8; 16]>) -> Vec<[u8; 16]> {
+    let out = ids.clone()
+    out.sort_by({ a, b => if id_cmp(a, b) < 0i32 { .Less } else if id_cmp(a, b) > 0i32 { .Greater } else { .Equal } })
+    out
+}
+
+pub fn mrg_stamped(s: SceneStoreState, plan: mrg_Plan, revision: u64, role: ActorRole) -> Map<IdKey16, Map<str, mrg_Stamp>> {
+    let fields = s.fields.clone()
+    for (id, field) in plan.changes {
+        mrg_stamp_one(mut fields, id, field, revision, role)
+    }
+    for (id, field) in plan.confirmed {
+        mrg_stamp_one(mut fields, id, field, revision, role)
+    }
+    fields
+}
+
+priv fn mrg_stamp_one(mut fields: Map<IdKey16, Map<str, mrg_Stamp>>, id: [u8; 16], field: str, revision: u64, role: ActorRole) {
+    let key = id_to_key(id)
+    let stamps: Map<str, mrg_Stamp> = match fields.lookup(key) {
+        .Some(v) => v,
+        .None => Map.new<str, mrg_Stamp>(),
+    }
+    let prev_protected: u64 = match stamps.get_view(field) {
+        .Some(st) => st.protected,
+        .None => 0u64,
+    }
+    let protected: u64 = if role == ActorRole.Agent || role == ActorRole.Other {
+        revision
+    } else {
+        prev_protected
+    }
+    stamps.insert(field.clone(), mrg_Stamp { revision: revision, protected: protected })
+    fields.insert(move key, move stamps)
+}

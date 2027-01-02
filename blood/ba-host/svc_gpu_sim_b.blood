@@ -1,0 +1,1548 @@
+// SPDX-License-Identifier: MIT
+// Live GPU simulation service layers for ba_host: FluidGpuSvcLive (BFLD/BSAT/BNST v2 ONLY)
+// backed by ba_fluid_gpu.FluidSession, and SnowGpuSvcLive backed by ba_snow_gpu.SnowSession.
+namespace ba_host
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn sgb_io_err(what: str, path: str, e: std.sys.IoError) -> ba_protocol.CommandError {
+    ba_commands.jv.err_internal("${what} '${path}': ${std.text.show(e)}")
+}
+
+priv fn sgb_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let present: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    present
+}
+
+priv fn sgb_write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        e => fail sgb_io_err("writing", path, e)
+    }
+}
+
+priv fn sgb_ensure_dir(path: str) needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    std.sys.Fs.make_dir_all(path) catch {
+        e => fail sgb_io_err("creating directory", path, e)
+    }
+}
+
+priv fn sgb_join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+// ---------------------------------------------------------------------------
+// Fluid GPU: error mapping, presets, shaders
+// ---------------------------------------------------------------------------
+
+priv fn sgb_fluid_err(what: str, e: ba_fluid_gpu.FluidError) -> ba_protocol.CommandError {
+    match e {
+        .InvalidConfig(m) => ba_commands.jv.err_val("${what}: ${m}")
+        .InvalidState(m) => ba_commands.jv.err_state("${what}: ${m}")
+        .MemoryBudgetExceeded { requested_bytes, budget_bytes, context } => ba_commands.jv.err_state("${what}: memory budget exceeded: requested ${requested_bytes} bytes, budget ${budget_bytes} bytes (${context})")
+        .GpuUnavailable(m) => ba_commands.jv.err_state_hint("${what}: GPU device unavailable: ${m}", "Run on a machine with a Metal or Vulkan 1.3 GPU and ensure BAKU_GPU is not disabled.")
+        .GpuExecution(m) => ba_commands.jv.err_internal("${what}: GPU execution error: ${m}")
+        .BufferOverflow { kind, needed, capacity } => ba_commands.jv.err_internal("${what}: GPU buffer capacity exceeded (${kind}): needed ${needed}, capacity ${capacity}")
+        .InvalidGeometry(m) => ba_commands.jv.err_val("${what}: invalid geometry: ${m}")
+        .Cancelled => ba_commands.jv.err_cancelled("${what}: fluid simulation cancelled")
+        .Io(m) => ba_commands.jv.err_internal("${what}: I/O error: ${m}")
+    }
+}
+
+priv fn sgb_convert_liquid_shader(s: ba_fluid_gpu.materials.BeerLambertLiquidShader) -> ba_commands.svc.types.BeerLambertShader {
+    ba_commands.svc.types.BeerLambertShader {
+        name: s.name.clone()
+        base_color: s.base_color
+        metallic: s.metallic
+        ior: s.ior
+        roughness: s.roughness
+        transmission_weight: s.transmission_weight
+        coat_weight: s.coat_weight
+        coat_roughness: s.coat_roughness
+        volume_absorption_color: s.volume_absorption_color
+        volume_absorption_density: s.volume_absorption_density
+        volume_scatter_color: s.volume_scatter_color
+        volume_scatter_density: s.volume_scatter_density
+        volume_anisotropy: s.volume_anisotropy
+        specular: s.specular
+        subsurface: s.subsurface
+        micro_ripple_scale: s.micro_ripple_scale
+        micro_ripple_strength: s.micro_ripple_strength
+        foam_strength: s.foam_strength
+        clear_fraction: s.clear_fraction
+        clear_tint: s.clear_tint
+        clear_ior: s.clear_ior.clone()
+        subsurface_radius: s.subsurface_radius
+        subsurface_scale_m: s.subsurface_scale_m
+        subsurface_anisotropy: s.subsurface_anisotropy
+        coat_ior: s.coat_ior
+        coat_tint: s.coat_tint
+        coat_ripple_scale: s.coat_ripple_scale
+        coat_ripple_strength: s.coat_ripple_strength
+        heterogeneity_strength: s.heterogeneity_strength
+        heterogeneity_scale_m: s.heterogeneity_scale_m
+        color_deep: s.color_deep
+        color_thin: s.color_thin
+    }
+}
+
+priv fn sgb_convert_volume_shader(s: ba_fluid_gpu.materials.VolumeFireShader) -> ba_commands.svc.types.VolumeFireShader {
+    ba_commands.svc.types.VolumeFireShader {
+        name: s.name.clone()
+        smoke_color: s.smoke_color
+        density_scale: s.density_scale
+        anisotropy: s.anisotropy
+        blackbody_intensity: s.blackbody_intensity
+        blackbody_tint: s.blackbody_tint
+        temperature_scale: s.temperature_scale
+        emission_strength: s.emission_strength
+        density_attribute: s.density_attribute.clone()
+        temperature_attribute: s.temperature_attribute.clone()
+        flame_attribute: s.flame_attribute.clone()
+    }
+}
+
+priv fn sgb_liquid_preset_aliases(name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if name == "blood" {
+        out.push("arterial_blood")
+    } else if name == "goo" {
+        out.push("ooze")
+    }
+    out
+}
+
+priv fn sgb_gas_preset_aliases(name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if name == "fire" {
+        out.push("flame")
+        out.push("combustion")
+    } else if name == "smoke" {
+        out.push("soot")
+    } else if name == "explosion" {
+        out.push("blast")
+    } else if name == "steam" {
+        out.push("vapor")
+        out.push("vapour")
+        out.push("mist")
+    }
+    out
+}
+
+priv fn sgb_preset_description(name: str, kind: str) -> str {
+    if kind == "gas" {
+        if name == "fire" {
+            return "Wood/kerosene flame: ~1800 K soot, orange tint, dense blackbody core."
+        }
+        if name == "smoke" {
+            return "Cool soot plume: grey absorbing/scattering volume, no emission."
+        }
+        if name == "explosion" {
+            return "Detonation: hotter, sootier, brighter near-isotropic core."
+        }
+        if name == "steam" {
+            return "Steam: bright white condensate, strong forward scatter, low emission."
+        }
+        return "Custom gas preset."
+    }
+    if name == "water" {
+        return "Pure water: n = 1.333, neutral absorption, faint blue-green scatter."
+    }
+    if name == "blood" {
+        return "Arterial blood: n = 1.38, red Beer-Lambert extinction, forward scatter."
+    }
+    if name == "thick_blood" {
+        return "Thick coagulated blood: denser extinction and heavier wet film."
+    }
+    if name == "slime" {
+        return "Slime: green gelatinous liquid with strong subsurface scattering."
+    }
+    if name == "goo" {
+        return "Viscous ooze: n = 1.42, green absorption, dense scatter, wet gel coat."
+    }
+    if name == "honey" {
+        return "Honey: n = 1.49, amber Beer-Lambert tail, low scatter."
+    }
+    if name == "oil" {
+        return "Oil: n = 1.465, amber absorption, low scatter."
+    }
+    if name == "milk" {
+        return "Milk: high scattering density and soft subsurface response."
+    }
+    if name == "mercury" {
+        return "Liquid mercury: metallic surface, opaque, no volume scattering."
+    }
+    return "Custom liquid: water-like calibrated fallback."
+}
+
+priv fn sgb_fluid_presets_vec() -> Vec<ba_commands.svc.types.FluidPresetInfo> {
+    let out = Vec.new<ba_commands.svc.types.FluidPresetInfo>()
+    let liquid_presets = ba_fluid_gpu.config.all_liquid_presets()
+    let li: u64 = 0u64
+    while li < liquid_presets.len() {
+        let p = liquid_presets[li]
+        let name = p.name()
+        out.push(ba_commands.svc.types.FluidPresetInfo {
+            name: name.clone()
+            kind: "liquid"
+            aliases: sgb_liquid_preset_aliases(name.clone())
+            description: sgb_preset_description(name.clone(), "liquid")
+        })
+        li += 1u64
+    }
+    let gas_presets = ba_fluid_gpu.config.all_gas_presets()
+    let gi: u64 = 0u64
+    while gi < gas_presets.len() {
+        let g = gas_presets[gi]
+        let name = g.name()
+        out.push(ba_commands.svc.types.FluidPresetInfo {
+            name: name.clone()
+            kind: "gas"
+            aliases: sgb_gas_preset_aliases(name.clone())
+            description: sgb_preset_description(name.clone(), "gas")
+        })
+        gi += 1u64
+    }
+    out
+}
+
+priv fn sgb_fluid_liquid_shader(preset: str) -> Option<ba_commands.svc.types.BeerLambertShader> {
+    match ba_fluid_gpu.materials.material_preset_by_name(preset) {
+        .Some(mp) => {
+            match mp {
+                .Liquid(sh) => .Some(sgb_convert_liquid_shader(sh))
+                .Volume(_) => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn sgb_fluid_gas_shader(preset: str) -> Option<ba_commands.svc.types.VolumeFireShader> {
+    match ba_fluid_gpu.materials.material_preset_by_name(preset) {
+        .Some(mp) => {
+            match mp {
+                .Liquid(_) => .None
+                .Volume(sh) => .Some(sgb_convert_volume_shader(sh))
+            }
+        }
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fluid GPU: domain validation and solve
+// ---------------------------------------------------------------------------
+
+priv fn sgb_axis_cells(extent: f32, cell: f32) -> Result<u32, ba_protocol.CommandError> {
+    let raw = std.f32.ceil(extent / cell)
+    if !std.f32.is_finite(raw) || raw <= 0.0f32 {
+        return .Err(ba_commands.jv.err_val("fluid domain resolution is not finite"))
+    }
+    let r64 = raw.to_f64()
+    if r64 > 4294967295.0f64 {
+        return .Err(ba_commands.jv.err_val("fluid domain resolution overflows u32"))
+    }
+    let cells_raw = raw.to_u32()
+    let cells = if cells_raw < ba_fluid_gpu.MIN_GRID_RES { ba_fluid_gpu.MIN_GRID_RES } else { cells_raw }
+    .Ok(cells)
+}
+
+priv fn sgb_fluid_domain(req: ba_commands.svc.types.FluidSolveReq) -> Result<ba_fluid_gpu.config.DomainConfig, ba_protocol.CommandError> {
+    let min_b = req.domain_min
+    let max_b = req.domain_max
+    if !std.f32.is_finite(min_b[0]) || !std.f32.is_finite(min_b[1]) || !std.f32.is_finite(min_b[2]) || !std.f32.is_finite(max_b[0]) || !std.f32.is_finite(max_b[1]) || !std.f32.is_finite(max_b[2]) {
+        return .Err(ba_commands.jv.err_val("fluid domain bounds must be finite"))
+    }
+    if max_b[0] <= min_b[0] || max_b[1] <= min_b[1] || max_b[2] <= min_b[2] {
+        return .Err(ba_commands.jv.err_val("fluid domain_max must be greater than domain_min on every axis"))
+    }
+    if !std.f32.is_finite(req.cell_size) || req.cell_size <= 0.0f32 {
+        return .Err(ba_commands.jv.err_val("fluid cell_size must be positive"))
+    }
+    if req.frame_end < req.frame_start {
+        return .Err(ba_commands.jv.err_val("fluid frame_end must be >= frame_start"))
+    }
+    if req.frame_start < 0i32 {
+        return .Err(ba_commands.jv.err_val("fluid frame_start must be >= 0"))
+    }
+    let fps = if req.fps > 0.0f32 && std.f32.is_finite(req.fps) { req.fps } else { 24.0f32 }
+    let sx = max_b[0] - min_b[0]
+    let sy = max_b[1] - min_b[1]
+    let sz = max_b[2] - min_b[2]
+    let rx = match sgb_axis_cells(sx, req.cell_size) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let ry = match sgb_axis_cells(sy, req.cell_size) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let rz = match sgb_axis_cells(sz, req.cell_size) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let mode_key = std.text.ascii_lower_str(req.mode.trim())
+    let mode = if mode_key == "gas" {
+        ba_fluid_gpu.config.SolverMode.Gas
+    } else if mode_key == "coupled" {
+        ba_fluid_gpu.config.SolverMode.Coupled
+    } else {
+        ba_fluid_gpu.config.SolverMode.Liquid
+    }
+    let d = ba_fluid_gpu.config.DomainConfig.default()
+    d.mode = mode
+    d.resolution = [rx, ry, rz]
+    d.domain_min = min_b
+    d.domain_max = max_b
+    d.fps = fps
+    d.seed = req.seed.to_u64()
+    let is_gas_only = match mode { .Gas => true, _ => false }
+    if !is_gas_only {
+        let lp = match ba_fluid_gpu.recipe.parse_preset(req.preset) {
+            .Some(p) => p
+            .None => ba_fluid_gpu.config.LiquidPreset.Water
+        }
+        let recipe = ba_fluid_gpu.recipe.LiquidRecipe.from_preset(lp)
+        ba_fluid_gpu.recipe.LiquidRecipe.apply_to_domain(recipe, mut d)
+    }
+    if is_gas_only {
+        let gp = match ba_fluid_gpu.config.GasPreset.from_name(req.preset) {
+            .Some(g) => g
+            .None => ba_fluid_gpu.config.GasPreset.Fire
+        }
+        d.gas = ba_fluid_gpu.config.GasConfig.from_preset(gp)
+    }
+    let m = d.meshing
+    m.surface_scale = if req.meshing.voxel_scale >= 2.0f32 { 2u32 } else { 1u32 }
+    m.sdf_smoothing_iters = req.meshing.sdf_smoothing_iters
+    m.closing_iters = ba_commands.svc.types.MeshingConfig.effective_closing_iters(req.meshing)
+    m.cull_interior_cavities = req.meshing.cull_interior_cavities
+    m.simplify_error_voxels = req.meshing.simplify_error_voxels
+    if req.meshing.particle_radius_scale > 0.0f32 && std.f32.is_finite(req.meshing.particle_radius_scale) {
+        m.particle_radius_voxels = m.particle_radius_voxels * req.meshing.particle_radius_scale
+    }
+    if req.meshing.iso_level > 0.0f32 && std.f32.is_finite(req.meshing.iso_level) {
+        m.iso_level = req.meshing.iso_level
+    }
+    m.fragment_droplets = req.meshing.emit_ballistic_spheres
+    d.meshing = m
+    d.validate() catch {
+        e => return .Err(sgb_fluid_err("validating fluid domain", e))
+    }
+    .Ok(d)
+}
+
+priv fn sgb_fluid_cache_present(dir: str, frame_start: i32, frame_end: i32) -> bool needs { std.sys.Fs } {
+    let fi = frame_start.to_i64()
+    let end = frame_end.to_i64()
+    while fi <= end {
+        let frame_i32 = fi.to_i32()
+        let pad = ba_commands.jv.fmt_i32_pad(frame_i32, 4u64)
+        if sgb_file_exists(sgb_join(dir.clone(), "fluid_${pad}.bfluid")) {
+            return true
+        }
+        if sgb_file_exists(sgb_join(dir.clone(), "fluid_${pad}.scalars")) {
+            return true
+        }
+        if sgb_file_exists(sgb_join(dir.clone(), "spray_${pad}.bfluid")) {
+            return true
+        }
+        if sgb_file_exists(sgb_join(dir.clone(), "spray_${pad}.scalars")) {
+            return true
+        }
+        fi += 1i64
+    }
+    false
+}
+
+priv fn sgb_fluid_solve_impl(req: ba_commands.svc.types.FluidSolveReq) -> ba_commands.svc.types.FluidSolveResp needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ba_protocol.CommandError } {
+    let domain = match sgb_fluid_domain(req) {
+        .Ok(d) => d
+        .Err(e) => fail e
+    }
+    if !ba_host.gpu_available() {
+        fail ba_commands.jv.err_state_hint("GPU fluid simulation needs a GPU, and this host has none enabled", "Enable Metal or Vulkan 1.3 for this session, or run on a GPU-capable host.")
+    }
+    if req.output_dir.len() > 0u64 && !req.overwrite {
+        if sgb_fluid_cache_present(req.output_dir.clone(), req.frame_start, req.frame_end) {
+            fail ba_commands.jv.err_val_hint("fluid bake: existing cache frames already exist in output_dir", "Set overwrite: true to replace the existing fluid cache frames.")
+        }
+    }
+    let started = std.sys.Clock.now()
+    let ctx = ba_fluid_gpu.GpuContext.new() catch {
+        e => fail sgb_fluid_err("creating fluid GPU context", e)
+    }
+    defer ctx.destroy()
+    let session = ba_fluid_gpu.session.FluidSession.new()
+    session.init_domain(domain.clone()) catch {
+        e => fail sgb_fluid_err("initializing fluid domain", e)
+    }
+    let min_b = domain.domain_min
+    let max_b = domain.domain_max
+    let sx = max_b[0] - min_b[0]
+    let sy = max_b[1] - min_b[1]
+    let sz = max_b[2] - min_b[2]
+    let cx = (min_b[0] + max_b[0]) * 0.5f32
+    let cy = (min_b[1] + max_b[1]) * 0.5f32
+    let mode = domain.mode
+    let want_liquid = match mode { .Gas => false, _ => true }
+    let want_gas = match mode { .Liquid => false, _ => true }
+    if want_liquid {
+        let box_min = [cx - sx * 0.18f32, cy - sy * 0.18f32, min_b[2] + sz * 0.30f32]
+        let box_max = [cx + sx * 0.18f32, cy + sy * 0.18f32, min_b[2] + sz * 0.62f32]
+        let emitter = ba_fluid_gpu.emitter.LiquidEmitter {
+            id: "sgb_liquid"
+            shape: .Box { min: box_min, max: box_max }
+            initial_velocity: [0.0f32, 0.0f32, -0.25f32]
+            continuous: false
+            particles_per_cell: 4u32
+            start_frame: 0u32
+            end_frame: .None
+            jitter: 0.5f32
+            enabled: true
+        }
+        session.add_emitter(emitter) catch {
+            e => fail sgb_fluid_err("adding liquid emitter", e)
+        }
+    }
+    if want_gas {
+        let r_min = std.f32.min(sx, std.f32.min(sy, sz))
+        let radius = std.f32.max(r_min * 0.15f32, 0.0001f32)
+        let center = [cx, cy, min_b[2] + sz * 0.20f32]
+        let emitter = ba_fluid_gpu.emitter.GasEmitter {
+            id: "sgb_gas"
+            shape: .Sphere { center: center, radius: radius }
+            density: 1.0f32
+            temperature_k: 1800.0f32
+            fuel: 0.6f32
+            speed: 1.0f32
+            emission_rate: 2.0f32
+            start_frame: 0u32
+            end_frame: .None
+            enabled: true
+        }
+        session.add_gas_emitter(emitter) catch {
+            e => fail sgb_fluid_err("adding gas emitter", e)
+        }
+    }
+    let warnings = Vec.new<str>()
+    let frames_out = Vec.new<ba_commands.svc.types.FluidFrameOut>()
+    let frame_total_i64 = req.frame_end.to_i64() - req.frame_start.to_i64() + 1i64
+    let frame_total = frame_total_i64.to_u64()
+    let out_dir = req.output_dir.clone()
+    let fi = 0u64
+    while fi < frame_total {
+        let frame_i64 = req.frame_start.to_i64() + fi.to_i64()
+        let frame_i32 = frame_i64.to_i32()
+        let frame_u32 = frame_i64.to_u32()
+        let _tel = session.step_frame(mut ctx) catch {
+            e => fail sgb_fluid_err("stepping fluid frame ${frame_i32}", e)
+        }
+        let mesh = ba_fluid_gpu.FluidMesh {}
+        let spheres = Vec.new<ba_fluid_gpu.BallisticSphere>()
+        let whitewater = Vec.new<ba_fluid_gpu.GpuWhitewater>()
+        let scalars = Vec.new<ba_fluid_gpu.PointField>()
+        if want_liquid {
+            let parts = session.extract_ordered_mesh_parts(mut ctx, false) catch {
+                e => fail sgb_fluid_err("extracting fluid mesh at frame ${frame_i32}", e)
+            }
+            mesh = std.mem.replace(mut parts.mesh, ba_fluid_gpu.FluidMesh {})
+            let extra_spheres = std.mem.replace(mut parts.spheres, Vec.new<ba_fluid_gpu.BallisticSphere>())
+            let extra_droplets = std.mem.replace(mut parts.droplets, Vec.new<ba_fluid_gpu.droplet_physics.BallisticDroplet>())
+            if req.meshing.emit_ballistic_spheres {
+                let si = 0u64
+                while si < extra_spheres.len() {
+                    spheres.push(extra_spheres[si])
+                    si += 1u64
+                }
+                let di = 0u64
+                while di < extra_droplets.len() {
+                    let d = extra_droplets[di]
+                    if std.f32.is_finite(d.r_eq) && d.r_eq >= 0.0f32 {
+                        spheres.push(ba_fluid_gpu.BallisticSphere {
+                            centre: d.centre
+                            radius: d.r_eq
+                            velocity: d.velocity
+                        })
+                    }
+                    di += 1u64
+                }
+            }
+            whitewater = session.read_whitewater(mut ctx) catch {
+                e => fail sgb_fluid_err("reading fluid whitewater at frame ${frame_i32}", e)
+            }
+            scalars = session.surface_attributes(mut ctx, mesh.clone()) catch {
+                e => fail sgb_fluid_err("reading fluid surface attributes at frame ${frame_i32}", e)
+            }
+        }
+        let vert_count = mesh.positions.len()
+        let tri_count = mesh.indices.len() / 3u64
+        let whitewater_count = whitewater.len()
+        let sphere_count = spheres.len()
+        let bfld_frame = ba_fluid_gpu.export.BfluidFrame {
+            frame: frame_u32
+            mesh: move mesh
+            whitewater: move whitewater
+        }
+        let writer_opts = ba_fluid_gpu.export.BfluidWriteOptions.default()
+        let bfld_bytes = ba_fluid_gpu.export.write_bfluid_v2_bytes(bfld_frame, spheres.view_of(), writer_opts) catch {
+            e => fail sgb_fluid_err("encoding BFLD v2 frame ${frame_i32}", e)
+        }
+        let bsat_opt: Option<Vec<u8>> = .None
+        if scalars.len() > 0u64 {
+            let sb = ba_fluid_gpu.scalars.encode_scalars_v2(frame_u32, vert_count, scalars, ba_fluid_gpu.config.CacheCompression.VisuallyLossless) catch {
+                e => fail sgb_fluid_err("encoding BSAT v2 frame ${frame_i32}", e)
+            }
+            bsat_opt = .Some(sb)
+        }
+        if out_dir.len() > 0u64 {
+            sgb_ensure_dir(out_dir.clone())?
+            let pad = ba_commands.jv.fmt_i32_pad(frame_i32, 4u64)
+            let bfld_path = sgb_join(out_dir.clone(), "fluid_${pad}.bfluid")
+            sgb_write_file(bfld_path, bfld_bytes.view_of())?
+            match bsat_opt {
+                .Some(sb_bytes) => {
+                    let sp = sgb_join(out_dir.clone(), "fluid_${pad}.scalars")
+                    sgb_write_file(sp, sb_bytes.view_of())?
+                }
+                .None => {}
+            }
+        }
+        frames_out.push(ba_commands.svc.types.FluidFrameOut {
+            frame: frame_i32
+            bfld_v2: move bfld_bytes
+            bsat_v2: move bsat_opt
+            spray_bfld_v2: .None
+            spray_bsat_v2: .None
+            vert_count: vert_count
+            tri_count: tri_count
+            sphere_count: sphere_count
+            whitewater_count: whitewater_count
+            culled_cavities: 0u64
+        })
+        fi += 1u64
+    }
+    let elapsed_ns = std.sys.Clock.now() - started
+    let elapsed_ms = elapsed_ns.to_f64() / 1000000.0f64
+    ba_commands.svc.types.FluidSolveResp {
+        frames: move frames_out
+        backend: "gpu"
+        warnings: move warnings
+        elapsed_ms: elapsed_ms
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snow GPU: errors, cache reads, scene defaults, solve
+// ---------------------------------------------------------------------------
+
+priv fn sgb_snow_err_msg(e: ba_snow_gpu.SnowError) -> str {
+    ba_snow_gpu.SnowError.message(e)
+}
+
+priv fn sgb_snow_err(what: str, e: ba_snow_gpu.SnowError) -> ba_protocol.CommandError {
+    match e {
+        .InvalidConfig { message } => ba_commands.jv.err_val("${what}: invalid snow configuration: ${message}")
+        .InvalidGeometry { message } => ba_commands.jv.err_val("${what}: invalid snow geometry: ${message}")
+        .Overflow { kind, needed, capacity } => ba_commands.jv.err_internal("${what}: snow GPU buffer '${kind}' needs ${needed} entries, has ${capacity}")
+        .Corrupt { message } => ba_commands.jv.err_internal("${what}: corrupt .bsnow data: ${message}")
+        .Gpu { message } => ba_commands.jv.err_internal("${what}: ${message}")
+        .Io { error } => ba_commands.jv.err_internal("${what}: snow I/O: ${std.text.show(error)}")
+    }
+}
+
+priv fn sgb_snow_bake_err(e: ba_snow_gpu.SnowError) -> ba_protocol.CommandError {
+    match e {
+        .InvalidConfig { message } => ba_commands.jv.err_val_hint("Invalid bake.snow params: ${message}", "Check width, height, region_min/region_max, target and uv_map.")
+        other => ba_commands.jv.err_internal("Baking snow maps: ${sgb_snow_err_msg(other)}")
+    }
+}
+
+priv fn sgb_snow_read_frame(dir: str, frame: u32, label: str, required: bool) -> Option<ba_snow_gpu.SnowFrame> needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    let res: Result<ba_snow_gpu.SnowFrame, ba_snow_gpu.SnowError> = try ba_snow_gpu.cache_read_frame(dir, frame)
+    match res {
+        .Ok(fr) => {
+            if fr.frame != frame {
+                fail ba_commands.jv.err_state("Snow frame file for frame ${frame} holds frame ${fr.frame}")
+            }
+            .Some(fr)
+        }
+        .Err(e) => {
+            if ba_snow_gpu.SnowError.is_not_found(e.clone()) {
+                if required {
+                    fail ba_commands.jv.err_not_found_hint("The ${label} ${frame} is missing from the snow cache", "Check cache_dir and the frame number.")
+                }
+                return .None
+            }
+            fail sgb_snow_err("Reading snow ${label} ${frame}", e)
+        }
+    }
+}
+
+priv fn sgb_snow_json_f32(obj: std.json.Value, key: str, fallback: f32) -> f32 {
+    match ba_commands.jv.f32_at(obj, key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn sgb_snow_json_u32(obj: std.json.Value, key: str, fallback: u32) -> u32 {
+    match ba_commands.jv.u32_at(obj, key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn sgb_snow_val_f32(v: std.json.Value) -> Option<f32> {
+    let o = ba_commands.jv.obj()
+    let vc = v.clone()
+    ba_commands.jv.set(mut o, "v", move vc)
+    ba_commands.jv.f32_at(o, "v")
+}
+
+priv fn sgb_snow_sub(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    if !ba_commands.jv.has_non_null(obj, key) {
+        return .None
+    }
+    ba_commands.jv.get(obj, key)
+}
+
+priv fn sgb_snow_f32_2(obj: std.json.Value, key: str) -> Option<[f32; 2]> {
+    let v = match sgb_snow_sub(obj, key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let items = ba_commands.jv.items(v)
+    if items.len() != 2u64 {
+        return .None
+    }
+    let a = match sgb_snow_val_f32(items[0]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let b = match sgb_snow_val_f32(items[1]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    .Some([a, b])
+}
+
+priv fn sgb_snow_f32_3(obj: std.json.Value, key: str) -> Option<[f32; 3]> {
+    let v = match sgb_snow_sub(obj, key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let items = ba_commands.jv.items(v)
+    if items.len() != 3u64 {
+        return .None
+    }
+    let a = match sgb_snow_val_f32(items[0]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let b = match sgb_snow_val_f32(items[1]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let c = match sgb_snow_val_f32(items[2]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    .Some([a, b, c])
+}
+
+priv fn sgb_snow_f32_4(obj: std.json.Value, key: str) -> Option<[f32; 4]> {
+    let v = match sgb_snow_sub(obj, key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let items = ba_commands.jv.items(v)
+    if items.len() != 4u64 {
+        return .None
+    }
+    let a = match sgb_snow_val_f32(items[0]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let b = match sgb_snow_val_f32(items[1]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let c = match sgb_snow_val_f32(items[2]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let d = match sgb_snow_val_f32(items[3]) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    .Some([a, b, c, d])
+}
+
+priv fn sgb_snow_parse_cover(params: std.json.Value, depth_m: f32, seed: u32) -> ba_snow_gpu.CoverConfig {
+    let cc = ba_snow_gpu.CoverConfig.default()
+    if depth_m > 0.0f32 {
+        cc.depth_m = depth_m
+    }
+    cc.seed = seed
+    match sgb_snow_sub(params, "cover") {
+        .Some(cov) => {
+            cc.max_slope_deg = sgb_snow_json_f32(cov, "max_slope_deg", cc.max_slope_deg)
+            cc.edge_rounding_m = sgb_snow_json_f32(cov, "edge_rounding_m", cc.edge_rounding_m)
+            cc.overhang_m = sgb_snow_json_f32(cov, "overhang_m", cc.overhang_m)
+            cc.undulation = sgb_snow_json_f32(cov, "undulation", cc.undulation)
+            cc.undulation_scale_m = sgb_snow_json_f32(cov, "undulation_scale_m", cc.undulation_scale_m)
+            cc.grain = sgb_snow_json_f32(cov, "grain", cc.grain)
+            cc.clearance_m = sgb_snow_json_f32(cov, "clearance_m", cc.clearance_m)
+            cc.sky_exposure = sgb_snow_json_f32(cov, "sky_exposure", cc.sky_exposure)
+            match sgb_snow_f32_2(cov, "wind") {
+                .Some(w) => cc.wind = w,
+                .None => {}
+            }
+            cc.seed = sgb_snow_json_u32(cov, "seed", cc.seed)
+        },
+        .None => {}
+    }
+    cc
+}
+
+priv fn sgb_snow_parse_wind(params: std.json.Value) -> Option<ba_snow_gpu.WindConfig> {
+    let obj = match sgb_snow_sub(params, "wind") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let wc = ba_snow_gpu.WindConfig.default()
+    match sgb_snow_f32_3(obj, "velocity") {
+        .Some(v) => wc.velocity = v,
+        .None => {}
+    }
+    wc.gust = sgb_snow_json_f32(obj, "gust", wc.gust)
+    wc.turbulence = sgb_snow_json_f32(obj, "turbulence", wc.turbulence)
+    wc.eddy = sgb_snow_json_f32(obj, "eddy", wc.eddy)
+    wc.cell = sgb_snow_json_f32(obj, "cell", wc.cell)
+    wc.seed = sgb_snow_json_u32(obj, "seed", wc.seed)
+    .Some(wc)
+}
+
+priv fn sgb_snow_parse_fall(params: std.json.Value) -> Option<ba_snow_gpu.SnowfallConfig> {
+    let obj = match sgb_snow_sub(params, "fall") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let fc = ba_snow_gpu.SnowfallConfig.default()
+    fc.flakes = sgb_snow_json_u32(obj, "flakes", fc.flakes)
+    match sgb_snow_f32_2(obj, "size") {
+        .Some(v) => fc.size = v,
+        .None => {}
+    }
+    match sgb_snow_f32_4(obj, "mix") {
+        .Some(v) => fc.mix = v,
+        .None => {}
+    }
+    fc.accumulation = sgb_snow_json_f32(obj, "accumulation", fc.accumulation)
+    fc.material = sgb_snow_json_u32(obj, "material", fc.material)
+    fc.seed = sgb_snow_json_u32(obj, "seed", fc.seed)
+    .Some(fc)
+}
+
+priv fn sgb_snow_parse_powder(params: std.json.Value) -> Option<ba_snow_gpu.PowderConfig> {
+    let obj = match sgb_snow_sub(params, "powder") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let pc = ba_snow_gpu.PowderConfig.default()
+    pc.capacity = sgb_snow_json_u32(obj, "capacity", pc.capacity)
+    pc.threshold = sgb_snow_json_f32(obj, "threshold", pc.threshold)
+    pc.rate = sgb_snow_json_f32(obj, "rate", pc.rate)
+    match sgb_snow_f32_2(obj, "radius") {
+        .Some(v) => pc.radius = v,
+        .None => {}
+    }
+    pc.seed = sgb_snow_json_u32(obj, "seed", pc.seed)
+    .Some(pc)
+}
+
+priv fn sgb_snow_scene(req: ba_commands.svc.types.SnowSolveReq) -> Result<ba_snow_gpu.SnowSceneConfig, ba_protocol.CommandError> {
+    let min_b = req.bounds_min
+    let max_b = req.bounds_max
+    if !std.f32.is_finite(min_b[0]) || !std.f32.is_finite(min_b[1]) || !std.f32.is_finite(min_b[2]) || !std.f32.is_finite(max_b[0]) || !std.f32.is_finite(max_b[1]) || !std.f32.is_finite(max_b[2]) {
+        return .Err(ba_commands.jv.err_val("snow bounds must be finite"))
+    }
+    if max_b[0] <= min_b[0] || max_b[1] <= min_b[1] || max_b[2] <= min_b[2] {
+        return .Err(ba_commands.jv.err_val("snow bounds_max must be greater than bounds_min on every axis"))
+    }
+    if !std.f32.is_finite(req.cell) || req.cell <= 0.0f32 {
+        return .Err(ba_commands.jv.err_val("snow cell must be positive"))
+    }
+    if req.frame_end < req.frame_start {
+        return .Err(ba_commands.jv.err_val("snow frame_end must be >= frame_start"))
+    }
+    if req.frame_start < 0i32 {
+        return .Err(ba_commands.jv.err_val("snow frame_start must be >= 0"))
+    }
+    let fps = if req.fps > 0.0f32 && std.f32.is_finite(req.fps) { req.fps } else { 24.0f32 }
+    let params = match req.params_json {
+        .Object { .. } => req.params_json.clone(),
+        _ => ba_commands.jv.obj(),
+    }
+    let material_res: Result<ba_snow_gpu.SnowMaterial, ba_snow_gpu.SnowError> = try ba_snow_gpu.SnowMaterial.named(req.material)
+    let material = match material_res {
+        .Ok(m) => m,
+        .Err(e) => return .Err(sgb_snow_err("preparing snow material", e)),
+    }
+    match sgb_snow_sub(params, "material_overrides") {
+        .Some(ov) => {
+            let entries = ba_commands.jv.entries(ov)
+            for i in 0..entries.len() {
+                let key = entries[i].0
+                let val = entries[i].1
+                if key == "sinter_time" && val is .Null {
+                    material.sinter_time = std.f32.INFINITY
+                    continue
+                }
+                let num = match sgb_snow_val_f32(val) {
+                    .Some(x) => x,
+                    .None => continue,
+                }
+                if key == "density" {
+                    material.density = num
+                } else if key == "youngs" {
+                    material.youngs = num
+                } else if key == "poisson" {
+                    material.poisson = num
+                } else if key == "stiffening" {
+                    material.stiffening = num
+                } else if key == "crush" {
+                    material.crush = num
+                } else if key == "crush_hardening" {
+                    material.crush_hardening = num
+                } else if key == "tensile" {
+                    material.tensile = num
+                } else if key == "cohesion" {
+                    material.cohesion = num
+                } else if key == "strength_hardening" {
+                    material.strength_hardening = num
+                } else if key == "friction_deg" {
+                    material.friction_deg = num
+                } else if key == "crack_opening" {
+                    material.crack_opening = num
+                } else if key == "crack_slip" {
+                    material.crack_slip = num
+                } else if key == "healing" {
+                    material.healing = num
+                } else if key == "sinter_time" {
+                    material.sinter_time = num
+                } else if key == "residual" {
+                    material.residual = num
+                } else if key == "displacement" {
+                    material.displacement = num
+                } else if key == "damping" {
+                    material.damping = num
+                } else if key == "variation" {
+                    material.variation = num
+                } else if key == "wetness" {
+                    material.wetness = num
+                }
+            }
+        },
+        .None => {}
+    }
+    let sc = ba_snow_gpu.SnowSceneConfig.default()
+    let solver = ba_snow_gpu.SnowConfig.default()
+    solver.cell = req.cell
+    solver.fps = fps
+    solver.min = min_b
+    solver.max = max_b
+    solver.substeps = req.substeps
+    if req.has_gravity {
+        solver.gravity = req.gravity
+    }
+    let mats = Vec.new<ba_snow_gpu.SnowMaterial>()
+    mats.push(material)
+    solver.materials = mats
+    let colliders = Vec.new<ba_snow_gpu.SnowCollider>()
+    for i in 0..req.solid_meshes.len() {
+        let mesh = req.solid_meshes[i].clone()
+        let name = if i < req.solid_names.len() {
+            req.solid_names[i].clone()
+        } else {
+            "SnowSolid.${i}"
+        }
+        let shape: ba_snow_gpu.ColliderShape = .TriangleMesh(ba_snow_gpu.TriangleMeshData {
+            vertices: mesh.positions,
+            triangles: mesh.triangles,
+        })
+        colliders.push(ba_snow_gpu.SnowCollider.new(name, move shape))
+    }
+    solver.colliders = colliders
+    sc.solver = solver
+    let covers = Vec.new<ba_snow_gpu.Cover>()
+    let volumes = Vec.new<ba_snow_gpu.Volume>()
+    if req.receiver_meshes.len() > 0u64 {
+        let surfaces = Vec.new<ba_snow_gpu.Surface>()
+        for i in 0..req.receiver_meshes.len() {
+            let mesh = req.receiver_meshes[i].clone()
+            surfaces.push(ba_snow_gpu.Surface {
+                vertices: mesh.positions,
+                triangles: mesh.triangles,
+                holds_snow: true,
+            })
+        }
+        let ccfg = sgb_snow_parse_cover(params, req.depth_m, req.seed)
+        covers.push(ba_snow_gpu.Cover {
+            surfaces: surfaces,
+            config: ccfg,
+        })
+    }
+    for i in 0..req.volume_meshes.len() {
+        let mesh = req.volume_meshes[i].clone()
+        let surf = ba_snow_gpu.Surface {
+            vertices: mesh.positions,
+            triangles: mesh.triangles,
+            holds_snow: true,
+        }
+        volumes.push(ba_snow_gpu.Volume {
+            shape: .Mesh(surf),
+            velocity: [0.0f32, 0.0f32, 0.0f32],
+            material: 0u32,
+            at_rest: false,
+        })
+    }
+    if covers.len() == 0u64 && volumes.len() == 0u64 {
+        let sz = max_b[2] - min_b[2]
+        let z = min_b[2] + sz * 0.25f32
+        let verts = Vec.new<[f32; 3]>()
+        verts.push([min_b[0], min_b[1], z])
+        verts.push([max_b[0], min_b[1], z])
+        verts.push([max_b[0], max_b[1], z])
+        verts.push([min_b[0], max_b[1], z])
+        let tris = Vec.new<[u32; 3]>()
+        tris.push([0u32, 1u32, 2u32])
+        tris.push([0u32, 2u32, 3u32])
+        let surf = ba_snow_gpu.Surface {
+            vertices: verts,
+            triangles: tris,
+            holds_snow: true,
+        }
+        let surfaces = Vec.new<ba_snow_gpu.Surface>()
+        surfaces.push(surf)
+        let ccfg = sgb_snow_parse_cover(params, req.depth_m, req.seed)
+        if req.depth_m <= 0.0f32 {
+            ccfg.depth_m = std.f32.max(req.cell, std.f32.min(0.05f32, sz * 0.2f32))
+        }
+        covers.push(ba_snow_gpu.Cover {
+            surfaces: surfaces,
+            config: ccfg,
+        })
+    }
+    sc.covers = covers
+    sc.volumes = volumes
+    sc.wind = sgb_snow_parse_wind(params)
+    sc.fall = sgb_snow_parse_fall(params)
+    sc.powder = sgb_snow_parse_powder(params)
+    .Ok(sc)
+}
+
+priv fn sgb_snow_solve_impl(req: ba_commands.svc.types.SnowSolveReq) -> ba_commands.svc.types.SnowSolveResp needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ba_protocol.CommandError } {
+    let scene = match sgb_snow_scene(req) {
+        .Ok(sc) => sc
+        .Err(e) => fail e
+    }
+    if !ba_host.gpu_available() {
+        fail ba_commands.jv.err_state_hint("GPU snow needs a GPU, and this host has none enabled", "Enable the GPU for this session, then run the bake again.")
+    }
+    let out_dir = req.output_dir.clone()
+    let frame_total_i64 = req.frame_end.to_i64() - req.frame_start.to_i64() + 1i64
+    let frame_total = frame_total_i64.to_u64()
+    if out_dir.len() > 0u64 && !req.overwrite {
+        let fi = 0u64
+        while fi < frame_total {
+            let frame_i64 = req.frame_start.to_i64() + fi.to_i64()
+            let frame_u32 = frame_i64.to_u32()
+            if ba_snow_gpu.cache_has_frame(out_dir.clone(), frame_u32) {
+                fail ba_commands.jv.err_val_hint("Snow cache already contains frame ${frame_u32}", "Set overwrite: true to replace the existing snow frames.")
+            }
+            fi += 1u64
+        }
+    }
+    let started = std.sys.Clock.now()
+    let session = ba_snow_gpu.SnowSession.new(move scene) catch {
+        e => fail sgb_snow_err("creating snow session", e)
+    }
+    defer session.destroy()
+    let warnings = Vec.new<str>()
+    let frames_out = Vec.new<ba_commands.svc.types.SnowFrameOut>()
+    let peak_particles = 0u32
+    let peak_active = 0u32
+    let max_substeps = 0u32
+    let max_speed = 0.0f32
+    let escaped = 0u32
+    let fi = 0u64
+    while fi < frame_total {
+        let frame_i64 = req.frame_start.to_i64() + fi.to_i64()
+        let frame_i32 = frame_i64.to_i32()
+        let frame_u32 = frame_i64.to_u32()
+        let stats = session.step() catch {
+            e => fail sgb_snow_err("stepping snow frame ${frame_i32}", e)
+        }
+        if stats.particles > peak_particles {
+            peak_particles = stats.particles
+        }
+        if stats.active > peak_active {
+            peak_active = stats.active
+        }
+        if stats.substeps > max_substeps {
+            max_substeps = stats.substeps
+        }
+        if stats.escaped > escaped {
+            escaped = stats.escaped
+        }
+        if std.f32.is_finite(stats.max_speed) && stats.max_speed > max_speed {
+            max_speed = stats.max_speed
+        }
+        let frame = session.frame() catch {
+            e => fail sgb_snow_err("reading snow frame ${frame_i32}", e)
+        }
+        frame.frame = frame_u32
+        let vert_count = frame.mesh.positions.len()
+        let tri_count = frame.mesh.indices.len() / 3u64
+        let air_count: u64 = if stats.particles.to_u64() > frame.air.len() {
+            stats.particles.to_u64()
+        } else {
+            frame.air.len()
+        }
+        let bsnow_bytes = ba_snow_gpu.cache_encode_v2(frame) catch {
+            e => fail sgb_snow_err("encoding BSNOW002 frame ${frame_i32}", e)
+        }
+        if out_dir.len() > 0u64 {
+            sgb_ensure_dir(out_dir.clone())?
+            let name = ba_snow_gpu.cache_frame_name(frame_u32)
+            let path = sgb_join(out_dir.clone(), name)
+            sgb_write_file(path, bsnow_bytes.view_of())?
+        }
+        frames_out.push(ba_commands.svc.types.SnowFrameOut {
+            frame: frame_i32
+            bsnow_v2: move bsnow_bytes
+            vert_count: vert_count
+            tri_count: tri_count
+            air_count: air_count
+            bounds_min: req.bounds_min
+            bounds_max: req.bounds_max
+        })
+        fi += 1u64
+    }
+    let elapsed_ns = std.sys.Clock.now() - started
+    let elapsed_ms = elapsed_ns.to_f64() / 1000000.0f64
+    ba_commands.svc.types.SnowSolveResp {
+        frames: move frames_out
+        backend: "gpu"
+        warnings: move warnings
+        elapsed_ms: elapsed_ms
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snow GPU: map baking via ba_snow_gpu.bake_maps + ba_imaging
+// ---------------------------------------------------------------------------
+
+priv fn sgb_clone_snow_mesh(m: ba_snow_gpu.SnowMesh) -> ba_snow_gpu.SnowMesh {
+    ba_snow_gpu.SnowMesh {
+        positions: m.positions.clone()
+        normals: m.normals.clone()
+        indices: m.indices.clone()
+        surface: m.surface.clone()
+        velocities: m.velocities.clone()
+        stain: m.stain.clone()
+        glaze: m.glaze.clone()
+    }
+}
+
+priv fn sgb_bake_mesh_bounds(current: ba_snow_gpu.SnowMesh, initial: Option<ba_snow_gpu.SnowMesh>) -> Result<([f32; 3], [f32; 3]), ba_protocol.CommandError> {
+    let min = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let max = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let any = false
+    let pi = 0u64
+    while pi < current.positions.len() {
+        let p = current.positions[pi]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .Err(ba_commands.jv.err_internal("snow mesh has a non-finite position; pass region_min and region_max"))
+        }
+        any = true
+        let ax = 0u64
+        while ax < 3u64 {
+            if p[ax] < min[ax] { min[ax] = p[ax] }
+            if p[ax] > max[ax] { max[ax] = p[ax] }
+            ax += 1u64
+        }
+        pi += 1u64
+    }
+    match initial {
+        .Some(im) => {
+            let ii = 0u64
+            while ii < im.positions.len() {
+                let p = im.positions[ii]
+                if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+                    return .Err(ba_commands.jv.err_internal("snow mesh has a non-finite position; pass region_min and region_max"))
+                }
+                any = true
+                let ax = 0u64
+                while ax < 3u64 {
+                    if p[ax] < min[ax] { min[ax] = p[ax] }
+                    if p[ax] > max[ax] { max[ax] = p[ax] }
+                    ax += 1u64
+                }
+                ii += 1u64
+            }
+        }
+        .None => {}
+    }
+    if !any {
+        return .Err(ba_commands.jv.err_internal("cannot derive snow bake region from an empty mesh; pass region_min and region_max"))
+    }
+    if max[0] <= min[0] || max[1] <= min[1] {
+        return .Err(ba_commands.jv.err_internal("snow bake region derived from the mesh has zero XY area; pass region_min and region_max"))
+    }
+    .Ok((min, max))
+}
+
+priv fn sgb_unit_clamped(v: f32) -> f64 {
+    if !std.f32.is_finite(v) {
+        return 0.0f64
+    }
+    let x = v.to_f64()
+    if x <= 0.0f64 {
+        return 0.0f64
+    }
+    if x >= 1.0f64 {
+        return 1.0f64
+    }
+    x
+}
+
+priv fn sgb_q8(v: f32) -> u8 {
+    let x = sgb_unit_clamped(v)
+    (std.f64.round(x * 255.0f64)).to_u64().to_u8()
+}
+
+priv fn sgb_q16(v: f32) -> u16 {
+    let x = sgb_unit_clamped(v)
+    (std.f64.round(x * 65535.0f64)).to_u64().to_u16()
+}
+
+priv fn sgb_push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 255u16).to_u8())
+    out.push((v & 255u16).to_u8())
+}
+
+priv fn sgb_encode_snow_map(baked: ba_snow_gpu.BakedSnowMaps, map: str, fmt: str) -> Vec<u8> fails { ba_protocol.CommandError } {
+    if fmt == "exr32" {
+        let pixels = Vec.with_capacity<[f32; 4]>(baked.height_m.len())
+        let i = 0u64
+        while i < baked.height_m.len() {
+            if map == "height" {
+                let h = baked.height_m[i]
+                pixels.push([h, h, h, 1.0f32])
+            } else if map == "normal" {
+                let n = baked.normal[i]
+                pixels.push([n[0], n[1], n[2], 1.0f32])
+            } else if map == "delta" {
+                let d = baked.delta[i]
+                pixels.push([d[0], d[1], d[2], d[3]])
+            } else if map == "stain" {
+                let s = baked.stain[i]
+                pixels.push([s[0], s[1], s[2], s[3]])
+            } else if map == "soak" {
+                let s = baked.soak[i]
+                pixels.push([s[0], s[1], s[2], s[3]])
+            } else {
+                fail ba_commands.jv.err_internal("unknown snow bake map '${map}'")
+            }
+            i += 1u64
+        }
+        let channels = if map == "height" {
+            ba_imaging.exr_io.ExrChannels.Grey
+        } else {
+            ba_imaging.exr_io.ExrChannels.Rgba
+        }
+        let opts = ba_imaging.exr_io.ExrOptions {
+            depth: ba_imaging.exr_io.ExrDepth.Float
+            channels: channels
+            codec: ba_imaging.exr_io.ExrCodec.Zip
+            window: ba_imaging.exr_io.ExrWindow.full(baked.width, baked.height)
+        }
+        let bytes = ba_imaging.encode_exr_single(pixels.view_of(), opts) catch {
+            e => fail ba_commands.jv.err_internal("Encoding snow ${map} EXR: ${e.message}")
+        }
+        return bytes
+    }
+    if fmt == "png8" {
+        let rgba = Vec.with_capacity<u8>(baked.height_m.len() * 4u64)
+        let i = 0u64
+        while i < baked.height_m.len() {
+            if map == "height" {
+                rgba.push(sgb_q8(baked.height_m[i]))
+                rgba.push(0u8)
+                rgba.push(0u8)
+                rgba.push(255u8)
+            } else if map == "normal" {
+                let n = baked.normal[i]
+                rgba.push(sgb_q8(n[0]))
+                rgba.push(sgb_q8(n[1]))
+                rgba.push(sgb_q8(n[2]))
+                rgba.push(255u8)
+            } else if map == "delta" {
+                let d = baked.delta[i]
+                rgba.push(sgb_q8(d[0]))
+                rgba.push(sgb_q8(d[1]))
+                rgba.push(sgb_q8(d[2]))
+                rgba.push(sgb_q8(d[3]))
+            } else if map == "stain" {
+                let s = baked.stain[i]
+                rgba.push(sgb_q8(s[0]))
+                rgba.push(sgb_q8(s[1]))
+                rgba.push(sgb_q8(s[2]))
+                rgba.push(sgb_q8(s[3]))
+            } else if map == "soak" {
+                let s = baked.soak[i]
+                rgba.push(sgb_q8(s[0]))
+                rgba.push(sgb_q8(s[1]))
+                rgba.push(sgb_q8(s[2]))
+                rgba.push(sgb_q8(s[3]))
+            } else {
+                fail ba_commands.jv.err_internal("unknown snow bake map '${map}'")
+            }
+            i += 1u64
+        }
+        let channels = if map == "height" {
+            ba_imaging.PngChannels.Grey
+        } else {
+            ba_imaging.PngChannels.Rgba
+        }
+        let bytes = ba_imaging.encode_png_rgba8(baked.width, baked.height, rgba.view_of(), channels) catch {
+            e => fail ba_commands.jv.err_internal("Encoding snow ${map} PNG8: ${e.message}")
+        }
+        return bytes
+    }
+    if fmt == "png16" {
+        let samples = Vec.new<u8>()
+        let i = 0u64
+        while i < baked.height_m.len() {
+            if map == "height" {
+                sgb_push_u16_be(mut samples, sgb_q16(baked.height_m[i]))
+            } else if map == "normal" {
+                let n = baked.normal[i]
+                sgb_push_u16_be(mut samples, sgb_q16(n[0]))
+                sgb_push_u16_be(mut samples, sgb_q16(n[1]))
+                sgb_push_u16_be(mut samples, sgb_q16(n[2]))
+                sgb_push_u16_be(mut samples, 65535u16)
+            } else if map == "delta" {
+                let d = baked.delta[i]
+                sgb_push_u16_be(mut samples, sgb_q16(d[0]))
+                sgb_push_u16_be(mut samples, sgb_q16(d[1]))
+                sgb_push_u16_be(mut samples, sgb_q16(d[2]))
+                sgb_push_u16_be(mut samples, sgb_q16(d[3]))
+            } else if map == "stain" {
+                let s = baked.stain[i]
+                sgb_push_u16_be(mut samples, sgb_q16(s[0]))
+                sgb_push_u16_be(mut samples, sgb_q16(s[1]))
+                sgb_push_u16_be(mut samples, sgb_q16(s[2]))
+                sgb_push_u16_be(mut samples, sgb_q16(s[3]))
+            } else if map == "soak" {
+                let s = baked.soak[i]
+                sgb_push_u16_be(mut samples, sgb_q16(s[0]))
+                sgb_push_u16_be(mut samples, sgb_q16(s[1]))
+                sgb_push_u16_be(mut samples, sgb_q16(s[2]))
+                sgb_push_u16_be(mut samples, sgb_q16(s[3]))
+            } else {
+                fail ba_commands.jv.err_internal("unknown snow bake map '${map}'")
+            }
+            i += 1u64
+        }
+        let color_type = if map == "height" {
+            ba_imaging.PngColorType.Grey
+        } else {
+            ba_imaging.PngColorType.Rgba
+        }
+        let bytes = ba_imaging.png_encode_raw(baked.width, baked.height, 16u8, color_type, samples.view_of(), ba_imaging.PngFilter.Adaptive, ba_imaging.PngCompression.Default, false) catch {
+            e => fail ba_commands.jv.err_internal("Encoding snow ${map} PNG16: ${e.message}")
+        }
+        return bytes
+    }
+    fail ba_commands.jv.err_val("Unknown snow bake format '${fmt}'")
+}
+
+priv fn sgb_v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+priv fn sgb_v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0u64] + b[0u64], a[1u64] + b[1u64], a[2u64] + b[2u64]]
+}
+
+priv fn sgb_v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64]
+    ]
+}
+
+priv fn sgb_v3_norm_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len = std.f32.sqrt(v[0u64] * v[0u64] + v[1u64] * v[1u64] + v[2u64] * v[2u64])
+    if std.f32.is_finite(len) && len > 1.0e-20f32 {
+        return [v[0u64] / len, v[1u64] / len, v[2u64] / len]
+    }
+    fallback
+}
+
+priv fn sgb_maps_has_name(names: Vec<str>, want: str) -> bool {
+    let i = 0u64
+    while i < names.len() {
+        if names[i] == want {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sgb_snow_bake_single_impl(req: ba_commands.svc.types.SnowMapsReq) -> ba_commands.svc.types.SnowMapsResp needs { std.sys.Fs } fails { ba_protocol.CommandError } {
+    if req.width == 0u32 || req.height == 0u32 {
+        fail ba_commands.jv.err_val("snow map width and height must be positive")
+    }
+    let frame_i = req.frame_start
+    if frame_i < 0i32 {
+        fail ba_commands.jv.err_val("snow bake frame must be >= 0")
+    }
+    let frame_u32 = frame_i.to_u32()
+    let current_opt = sgb_snow_read_frame(req.output_dir.clone(), frame_u32, "frame", true)?
+    let current = match current_opt {
+        .Some(f) => f
+        .None => fail ba_commands.jv.err_internal("The frame ${frame_u32} is missing from the snow cache")
+    }
+    let current_mesh = std.mem.replace(mut current.mesh, ba_snow_gpu.SnowMesh.default())
+    let initial_frame = req.initial_frame
+    let initial_mesh_opt: Option<ba_snow_gpu.SnowMesh> = .None
+    if initial_frame == frame_u32 {
+        initial_mesh_opt = .Some(sgb_clone_snow_mesh(current_mesh))
+    } else {
+        let init_required = initial_frame != 0u32
+        let init_opt = sgb_snow_read_frame(req.output_dir.clone(), initial_frame, "initial frame", init_required)?
+        match init_opt {
+            .Some(init_frame) => {
+                let im = std.mem.replace(mut init_frame.mesh, ba_snow_gpu.SnowMesh.default())
+                initial_mesh_opt = .Some(im)
+            }
+            .None => {}
+        }
+    }
+    let projection: ba_snow_gpu.SnowProjection = match req.target.clone() {
+        .Some(tname) => {
+            let ntri = req.target_tris.len()
+            if ntri == 0u64 {
+                fail ba_commands.jv.err_internal("snow bake target '${tname}' has no triangles")
+            }
+            if req.target_uv_tris.len() != ntri {
+                fail ba_commands.jv.err_internal("snow bake target '${tname}' has mismatched UV triangle count")
+            }
+            let vert_count = req.target_verts.len()
+            if vert_count == 0u64 {
+                fail ba_commands.jv.err_internal("snow bake target '${tname}' has no vertices")
+            }
+            let accum = Vec.filled<[f32; 3]>(vert_count, [0.0f32, 0.0f32, 0.0f32])
+            for ti in 0..ntri {
+                let t = req.target_tris[ti]
+                for k in 0..3u64 {
+                    let vi = t[k].to_u64()
+                    if vi >= vert_count {
+                        fail ba_commands.jv.err_internal("snow bake target '${tname}' corner index ${vi} is outside ${vert_count} vertices")
+                    }
+                    let p = req.target_verts[vi]
+                    if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+                        fail ba_commands.jv.err_internal("snow bake target '${tname}' has a non-finite position")
+                    }
+                }
+                let p0 = req.target_verts[t[0u64].to_u64()]
+                let p1 = req.target_verts[t[1u64].to_u64()]
+                let p2 = req.target_verts[t[2u64].to_u64()]
+                let n = sgb_v3_cross(sgb_v3_sub(p1, p0), sgb_v3_sub(p2, p0))
+                accum[t[0u64].to_u64()] = sgb_v3_add(accum[t[0u64].to_u64()], n)
+                accum[t[1u64].to_u64()] = sgb_v3_add(accum[t[1u64].to_u64()], n)
+                accum[t[2u64].to_u64()] = sgb_v3_add(accum[t[2u64].to_u64()], n)
+            }
+            let vnormals = Vec.with_capacity<[f32; 3]>(vert_count)
+            for vi in 0..vert_count {
+                vnormals.push(sgb_v3_norm_or(accum[vi], [0.0f32, 0.0f32, 1.0f32]))
+            }
+            let triangles = Vec.with_capacity<ba_snow_gpu.UvTargetTri>(ntri)
+            for ti in 0..ntri {
+                let t = req.target_tris[ti]
+                let ut = req.target_uv_tris[ti]
+                let pos: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+                let normal: [[f32; 3]; 3] = [[0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32]]
+                let uv: [[f32; 2]; 3] = [[0.0f32, 0.0f32], [0.0f32, 0.0f32], [0.0f32, 0.0f32]]
+                for k in 0..3u64 {
+                    let vi = t[k].to_u64()
+                    if vi >= vert_count {
+                        fail ba_commands.jv.err_internal("snow bake target '${tname}' corner index ${vi} is outside ${vert_count} vertices")
+                    }
+                    let ui = ut[k].to_u64()
+                    if ui >= req.target_uvs.len() {
+                        fail ba_commands.jv.err_internal("snow bake target '${tname}' UV corner index ${ui} is outside ${req.target_uvs.len()} UVs")
+                    }
+                    let p = req.target_verts[vi]
+                    if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+                        fail ba_commands.jv.err_internal("snow bake target '${tname}' has a non-finite position")
+                    }
+                    let cuv = req.target_uvs[ui]
+                    if !std.f32.is_finite(cuv[0u64]) || !std.f32.is_finite(cuv[1u64]) {
+                        fail ba_commands.jv.err_internal("snow bake target '${tname}' has a non-finite UV")
+                    }
+                    pos[k] = p
+                    normal[k] = vnormals[vi]
+                    uv[k] = cuv
+                }
+                triangles.push(ba_snow_gpu.UvTargetTri { pos: pos, normal: normal, uv: uv })
+            }
+            ba_snow_gpu.SnowProjection.TargetUv { triangles: move triangles }
+        },
+        .None => {
+            let region_opt: Option<([f32; 3], [f32; 3])> = match req.region_min.clone() {
+                .Some(mn) => {
+                    match req.region_max.clone() {
+                        .Some(mx) => Option.Some((mn, mx))
+                        .None => fail ba_commands.jv.err_val_hint("'region_min' and 'region_max' must be provided together", "Pass both region_min and region_max as [x, y, z] arrays, or omit both.")
+                    }
+                }
+                .None => {
+                    match req.region_max.clone() {
+                        .Some(_) => fail ba_commands.jv.err_val_hint("'region_min' and 'region_max' must be provided together", "Pass both region_min and region_max as [x, y, z] arrays, or omit both.")
+                        .None => Option.None
+                    }
+                }
+            }
+            match region_opt {
+                .Some(pair) => {
+                    let mn = pair.0
+                    let mx = pair.1
+                    if !std.f32.is_finite(mn[0]) || !std.f32.is_finite(mn[1]) || !std.f32.is_finite(mn[2]) || !std.f32.is_finite(mx[0]) || !std.f32.is_finite(mx[1]) || !std.f32.is_finite(mx[2]) {
+                        fail ba_commands.jv.err_val("snow bake region bounds must be finite")
+                    }
+                    if !(mx[0] > mn[0] && mx[1] > mn[1]) {
+                        fail ba_commands.jv.err_val_hint("'region_min' and 'region_max' need max.x > min.x and max.y > min.y", "Pass region_min and region_max with max.x > min.x and max.y > min.y.")
+                    }
+                    if mx[2] < mn[2] {
+                        fail ba_commands.jv.err_val_hint("'region_min' and 'region_max' need max.z >= min.z", "Pass region_min and region_max with max.z >= min.z (equal Z is allowed for flat snow).")
+                    }
+                    ba_snow_gpu.SnowProjection.WorldRegion { min: mn, max: mx }
+                },
+                .None => {
+                    let bb = match sgb_bake_mesh_bounds(sgb_clone_snow_mesh(current_mesh), initial_mesh_opt) {
+                        .Ok(v) => v
+                        .Err(e) => fail e
+                    }
+                    ba_snow_gpu.SnowProjection.WorldRegion { min: bb.0, max: bb.1 }
+                }
+            }
+        }
+    }
+    let ns_key = std.text.ascii_lower_str(req.normal_space.trim())
+    let normal_space = if ns_key == "world" {
+        ba_snow_gpu.SnowNormalSpace.World
+    } else if ns_key == "tangent" || ns_key.len() == 0u64 {
+        ba_snow_gpu.SnowNormalSpace.Tangent
+    } else {
+        fail ba_commands.jv.err_val_hint("Unknown 'normal_space' '${req.normal_space}'", "Use tangent or world.")
+    }
+    let params = ba_snow_gpu.SnowBakeParams {
+        width: req.width
+        height: req.height
+        projection: move projection
+        normal_space: normal_space
+        margin_px: req.margin
+    }
+    let baked = ba_snow_gpu.bake_maps(current_mesh, initial_mesh_opt, params) catch {
+        e => fail sgb_snow_bake_err(e)
+    }
+    let fmt_key = std.text.ascii_lower_str(req.format.trim())
+    let format_kind = if fmt_key.len() == 0u64 {
+        "exr32"
+    } else if fmt_key == "exr32" || fmt_key == "exr" {
+        "exr32"
+    } else if fmt_key == "png16" {
+        "png16"
+    } else if fmt_key == "png8" || fmt_key == "png" {
+        "png8"
+    } else {
+        fail ba_commands.jv.err_val_hint("Unknown snow bake format '${req.format}'", "Use exr32, png16 or png8.")
+    }
+    let maps = Vec.new<str>()
+    if req.maps.len() == 0u64 {
+        maps.push("height")
+        maps.push("normal")
+        maps.push("delta")
+        maps.push("stain")
+        maps.push("soak")
+    } else {
+        let mi = 0u64
+        while mi < req.maps.len() {
+            let nm = std.text.ascii_lower_str(req.maps[mi].trim())
+            if nm != "height" && nm != "normal" && nm != "delta" && nm != "stain" && nm != "soak" {
+                fail ba_commands.jv.err_val_hint("Unknown snow bake map '${req.maps[mi]}'", "Use height, normal, delta, stain and soak.")
+            }
+            if sgb_maps_has_name(maps, nm.clone()) {
+                fail ba_commands.jv.err_val_hint("Duplicate snow bake map '${nm}'", "List each map once.")
+            }
+            maps.push(move nm)
+            mi += 1u64
+        }
+    }
+    let warnings = Vec.new<str>()
+    let files = Vec.new<(str, str)>()
+    let fi = 0u64
+    while fi < maps.len() {
+        let map_name = maps[fi].clone()
+        let bytes = sgb_encode_snow_map(baked.clone(), map_name.clone(), format_kind.clone())?
+        files.push((map_name, ba_commands.jv.base64_encode(bytes.view_of())))
+        fi += 1u64
+    }
+    let metrics = ba_commands.jv.obj()
+    ba_commands.jv.set(mut metrics, "covered", ba_commands.jv.u64_v(baked.covered_count))
+    ba_commands.jv.set(mut metrics, "height_min", ba_commands.jv.f64_v(baked.height_min.to_f64()))
+    ba_commands.jv.set(mut metrics, "height_max", ba_commands.jv.f64_v(baked.height_max.to_f64()))
+    ba_commands.jv.set(mut metrics, "delta_max_abs", ba_commands.jv.f64_v(baked.delta_max_abs.to_f64()))
+    ba_commands.jv.set(mut metrics, "melt_max", ba_commands.jv.f64_v(baked.melt_max.to_f64()))
+    files.push(("__metrics", ba_commands.jv.encode_sorted(metrics)))
+    ba_commands.svc.types.SnowMapsResp {
+        files: move files
+        width: req.width
+        height: req.height
+        warnings: move warnings
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live service layers
+// ---------------------------------------------------------------------------
+
+pub layer FluidGpuSvcLive: ba_commands.svc.gpu_sim.FluidGpuSvc needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    fn presets() -> Vec<ba_commands.svc.types.FluidPresetInfo> {
+        sgb_fluid_presets_vec()
+    }
+    fn liquid_shader(preset: str) -> Option<ba_commands.svc.types.BeerLambertShader> {
+        sgb_fluid_liquid_shader(preset)
+    }
+    fn gas_shader(preset: str) -> Option<ba_commands.svc.types.VolumeFireShader> {
+        sgb_fluid_gas_shader(preset)
+    }
+    fn solve(req: ba_commands.svc.types.FluidSolveReq) -> Result<ba_commands.svc.types.FluidSolveResp, ba_protocol.CommandError> {
+        try sgb_fluid_solve_impl(req)
+    }
+}
+
+pub layer SnowGpuSvcLive: ba_commands.svc.gpu_sim.SnowGpuSvc needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    fn solve(req: ba_commands.svc.types.SnowSolveReq) -> Result<ba_commands.svc.types.SnowSolveResp, ba_protocol.CommandError> {
+        try sgb_snow_solve_impl(req)
+    }
+    fn bake_maps(req: ba_commands.svc.types.SnowMapsReq) -> Result<ba_commands.svc.types.SnowMapsResp, ba_protocol.CommandError> {
+        try sgb_snow_bake_single_impl(req)
+    }
+}

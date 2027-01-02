@@ -1,0 +1,688 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.handlers.source
+
+pub struct SourceFluid {
+    pub path: str,
+    pub frames: Vec<i32>,
+    pub spray: bool,
+}
+
+pub struct SourceInputs {
+    pub libraries: Vec<str>,
+    pub caches: Vec<SourceFluid>,
+}
+
+pub struct SourceScene {
+    pub strict: bool,
+    pub shot: str,
+    pub path: str,
+}
+
+@derive(Copy, Eq)
+pub enum BakePolicy {
+    Automatic,
+    Blocking,
+    Disabled,
+}
+
+pub struct Render {
+    pub read_only: bool,
+    pub policy: BakePolicy,
+    pub scene: SourceScene,
+    pub inputs: SourceInputs,
+    pub report: std.json.Value,
+    pub receipts: Vec<(str, Option<str>)>,
+    pub stale: Option<str>,
+}
+
+priv fn cache_path_key(i: u64) -> str {
+    match i {
+        0u64 => "baku_fluid_sequence_dir",
+        1u64 => "baku_fluid_path",
+        2u64 => "baku_fluid_bfluid_dir",
+        3u64 => "baku_fluid_dir",
+        4u64 => "baku_fluid_sequence_path",
+        _ => "",
+    }
+}
+
+pub fn error(msg: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state_hint(
+        "Edit source: $msg",
+        "Use session.open --path SHOT_ID or ba edit verify to check the project's sources.",
+    )
+}
+
+priv fn set_value(mut obj: std.json.Value, key: str, move val: std.json.Value) {
+    ba_commands.jv.set(mut obj, key, move val)
+}
+
+priv fn set_str(mut obj: std.json.Value, key: str, val: str) {
+    let v: std.json.Value = ba_commands.jv.str_v(val)
+    set_value(mut obj, key, move v)
+}
+
+priv fn set_bool_v(mut obj: std.json.Value, key: str, b: bool) {
+    let v: std.json.Value = ba_commands.jv.bool_v(b)
+    set_value(mut obj, key, move v)
+}
+
+priv fn set_u64_v(mut obj: std.json.Value, key: str, n: u64) {
+    let v: std.json.Value = ba_commands.jv.u64_v(n)
+    set_value(mut obj, key, move v)
+}
+
+priv fn has_sub(s: str, needle: str) -> bool {
+    match ba_commands.jv.split_once(s, needle) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn sim_only_local(
+    e: ba_commands.dom.NativeEngine,
+) -> Result<Option<ba_commands.render_export.fluids.Local>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let no_frames: Vec<i32> = Vec.new<i32>()
+    match ba_commands.render_export.fluids.discover_local(e, no_frames.view_of()) {
+        .Ok(v) => .Ok(v),
+        .Err(err) => .Err(ba_commands.jv.err_state(
+            "Baku simulation playback: ${err.message}",
+        )),
+    }
+}
+
+pub fn local(
+    e: ba_commands.dom.NativeEngine,
+    params: std.json.Value,
+) -> Result<Option<ba_commands.render_export.fluids.Local>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let policy: BakePolicy = BakePolicy.from_params(params)
+    if policy == BakePolicy.Blocking {
+        return sim_only_local(e)
+    }
+    let no_frames: Vec<i32> = Vec.new<i32>()
+    match ba_commands.render_export.fluids.discover_local(e, no_frames.view_of()) {
+        .Ok(found) => match found {
+            .Some(l) => .Ok(.Some(l)),
+            .None => sim_only_local(e),
+        },
+        .Err(err) => .Err(err),
+    }
+}
+
+pub fn refuse_unplayable_sims(
+    e: ba_commands.dom.NativeEngine,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    match sim_only_local(e) {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(err),
+    }
+}
+
+priv fn overlay_has_uncacheable(o: ba_commands.state.EngineOverlay) -> bool {
+    for i in 0..o.liquids.len() {
+        let p: str = ba_commands.jv.lower(o.liquids[i].preset.clone())
+        if p == "sequence" || p == "replayed" || p == "rain" || p == "smoke" || p == "take" || p == "smoke_ex" || p == "vdb_smoke" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn refuse_unplayable_overlay(
+    ctx: ba_commands.state.CommandContext,
+) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let what: str = match ctx.state.blood_scene {
+        .Some(bs) => {
+            if overlay_has_uncacheable(bs.overlay) {
+                "rain, smoke or replayed fluid"
+            } else {
+                ""
+            }
+        },
+        .None => ""
+    }
+    if what.len() > 0u64 {
+        return .Err(ba_commands.jv.err_state_hint(
+            "render.sequence and farm renders cannot see the ${what} of the session's Blood script",
+            "Render on this machine with ba run --frames, or s.render_sequence in the script.",
+        ))
+    }
+    refuse_unplayable_sims(ctx.engine)
+}
+
+pub fn BakePolicy.from_params(params: std.json.Value) -> BakePolicy {
+    let preset: Option<str> = ba_commands.jv.str_at(params, "preset")
+    let auto_opt: Option<bool> = ba_commands.jv.bool_at(params, "auto_bake")
+    let blocking_preset: bool = match preset {
+        .Some(p) => p == "wireframe" || p == "workbench",
+        .None => false,
+    }
+    match auto_opt {
+        .Some(false) => if blocking_preset { BakePolicy.Blocking } else { BakePolicy.Disabled },
+        .Some(true) => BakePolicy.Automatic,
+        .None => if blocking_preset { BakePolicy.Blocking } else { BakePolicy.Automatic },
+    }
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\r' || b == '\t'
+}
+
+priv fn skip_ws(s: str, mut i: u64, n: u64) -> u64 {
+    while i < n {
+        if !is_ws_byte(s.byte(i)) {
+            break
+        }
+        i = i + 1u64
+    }
+    i
+}
+
+pub fn parse_i32_list_json(text: str) -> Result<Vec<i32>, str> {
+    let n: u64 = text.len()
+    let i0: u64 = 0u64
+    let i: u64 = skip_ws(text, mut i0, n)
+    if i >= n || text.byte(i) != '[' {
+        return .Err("expected '['")
+    }
+    i = i + 1u64
+    let out: Vec<i32> = Vec.new<i32>()
+    i = skip_ws(text, mut i, n)
+    if i < n && text.byte(i) == ']' {
+        i = i + 1u64
+        i = skip_ws(text, mut i, n)
+        if i != n {
+            return .Err("trailing characters")
+        }
+        return .Ok(out)
+    }
+    loop {
+        i = skip_ws(text, mut i, n)
+        if i >= n {
+            return .Err("unexpected end of array")
+        }
+        let neg: bool = false
+        if text.byte(i) == '-' {
+            neg = true
+            i = i + 1u64
+        }
+        if i >= n {
+            return .Err("missing digits")
+        }
+        let mag: u64 = 0u64
+        let digits: u64 = 0u64
+        while i < n {
+            let b: u8 = text.byte(i)
+            if b < '0' || b > '9' {
+                break
+            }
+            let d: u64 = (b - '0').to_u64()
+            digits = digits + 1u64
+            if mag > 214748364u64 {
+                return .Err("integer out of range")
+            }
+            mag = mag * 10u64 + d
+            if mag > 2147483648u64 {
+                return .Err("integer out of range")
+            }
+            i = i + 1u64
+        }
+        if digits == 0u64 {
+            return .Err("missing digits")
+        }
+        if neg {
+            if mag == 2147483648u64 {
+                let min_i: i32 = 0i32 - 2147483647i32 - 1i32
+                out.push(min_i)
+            } else {
+                let val_i: i32 = 0i32 - mag.to_i32()
+                out.push(val_i)
+            }
+        } else {
+            if mag > 2147483647u64 {
+                return .Err("integer out of range")
+            }
+            out.push(mag.to_i32())
+        }
+        i = skip_ws(text, mut i, n)
+        if i >= n {
+            return .Err("unterminated array")
+        }
+        let sep: u8 = text.byte(i)
+        if sep == ',' {
+            i = i + 1u64
+            continue
+        }
+        if sep == ']' {
+            i = i + 1u64
+            break
+        }
+        return .Err("expected ',' or ']'")
+    }
+    i = skip_ws(text, mut i, n)
+    if i != n {
+        return .Err("trailing characters")
+    }
+    .Ok(out)
+}
+
+priv fn idprop_str(
+    e: ba_commands.dom.NativeEngine,
+    h: ba_commands.dom.Handle,
+    key: str,
+) -> Option<str> {
+    match e.idprop_get(h, key) {
+        .Ok(v) => match v {
+            .Str { value } => if value.len() > 0u64 { .Some(value) } else { .None },
+            _ => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn resolve_relative(base: str, raw: str) -> str {
+    match ba_commands.jv.strip_prefix(raw, "//") {
+        .Some(rel) => ba_commands.path.normalize(ba_commands.path.join(base, rel)),
+        .None => ba_commands.path.join(base, raw),
+    }
+}
+
+priv fn clone_requested(req: Option<Vec<i32>>) -> Option<Vec<i32>> {
+    req.clone()
+}
+
+pub fn inputs(
+    e: ba_commands.dom.NativeEngine,
+    path: str,
+    requested: Option<Vec<i32>>,
+) -> Result<SourceInputs, str> {
+    let base: str = match ba_commands.path.parent(path) {
+        .Some(p) => p,
+        .None => return .Err("missing scene directory"),
+    }
+    let live: str = e.file_path()
+    let owner: str = if live.len() == 0u64 { path } else { live }
+    let owner_base: str = match ba_commands.path.parent(owner) {
+        .Some(p) => p,
+        .None => base.clone(),
+    }
+    let out: SourceInputs = SourceInputs {
+        libraries: Vec.new<str>(),
+        caches: Vec.new<SourceFluid>(),
+    }
+    for lib in e.doc.libraries {
+        if lib.packed {
+            continue
+        }
+        let raw: str = if lib.filepath.len() > 0u64 { lib.filepath } else { lib.name }
+        if raw.len() == 0u64 {
+            continue
+        }
+        let resolved: str = match ba_commands.jv.strip_prefix(raw, "//") {
+            .Some(rel) => ba_commands.path.normalize(ba_commands.path.join(owner_base, rel)),
+            .None => ba_commands.path.normalize(raw),
+        }
+        out.libraries.push(resolved)
+    }
+    let scene_range: (i32, i32) = match e.active_scene_data() {
+        .Ok(sc) => (sc.frame_start, sc.frame_end),
+        .Err(_) => (1i32, 250i32),
+    }
+    let req_opt: Option<Vec<i32>> = requested.clone()
+    let handles: Vec<ba_commands.dom.Handle> = e.items(ba_commands.dom.Kind.Object)
+    for h in handles {
+        let ob: ba_commands.dom.ObjectData = match e.object_data_by_handle(h) {
+            .Ok(o) => o,
+            .Err(_) => continue,
+        }
+        let eligible: bool = ob.obj_type == "MESH"
+            || ob.obj_type == "POINTCLOUD"
+            || ob.obj_type == "CURVES"
+            || ob.obj_type == "VOLUME"
+        if !eligible {
+            continue
+        }
+        let raw_cache: Option<str> = .None
+        for i in 0..5u64 {
+            let key: str = cache_path_key(i)
+            match idprop_str(e, h, key) {
+                .Some(v) => {
+                    raw_cache = .Some(v)
+                    break
+                }
+                .None => {}
+            }
+        }
+        let .Some(raw_path) = raw_cache else {
+            continue
+        }
+        let layer: Option<str> = idprop_str(e, h, "baku_fluid_layer")
+        let layer_spray: bool = match layer {
+            .Some(s) => s == "spray" || s == "foam" || s == "pointcloud",
+            .None => false,
+        }
+        let spray: bool = ob.obj_type == "POINTCLOUD"
+            || ob.obj_type == "CURVES"
+            || layer_spray
+        let frames_prop: Option<str> = idprop_str(e, h, "baku_fluid_frames")
+        let frames: Vec<i32> = match frames_prop {
+            .Some(raw_map) => {
+                let map: Vec<i32> = match parse_i32_list_json(raw_map) {
+                    .Ok(m) => m,
+                    .Err(detail) => return .Err("baku_fluid_frames: $detail"),
+                }
+                match clone_requested(req_opt) {
+                    .Some(req) => {
+                        let picked: Vec<i32> = Vec.new<i32>()
+                        for f in req {
+                            if f <= 0i32 {
+                                return .Err("frame outside baku_fluid_frames")
+                            }
+                            let idx_i: i64 = (f - 1i32).to_i64()
+                            if idx_i < 0i64 {
+                                return .Err("frame outside baku_fluid_frames")
+                            }
+                            let idx: u64 = idx_i.to_u64()
+                            if idx >= map.len() {
+                                return .Err("frame outside baku_fluid_frames")
+                            }
+                            match map.get_cloned(idx) {
+                                .Some(v) => picked.push(v),
+                                .None => return .Err("frame outside baku_fluid_frames"),
+                            }
+                        }
+                        picked
+                    }
+                    .None => map,
+                }
+            }
+            .None => match clone_requested(req_opt) {
+                .Some(req) => req,
+                .None => {
+                    let seq: Vec<i32> = Vec.new<i32>()
+                    let f: i32 = scene_range.0
+                    while f <= scene_range.1 {
+                        seq.push(f)
+                        if f == 2147483647i32 {
+                            break
+                        }
+                        f = f + 1i32
+                    }
+                    seq
+                }
+            },
+        }
+        let cache_path: str = if ba_commands.path.is_abs(raw_path) {
+            ba_commands.path.normalize(raw_path)
+        } else {
+            resolve_relative(base, raw_path)
+        }
+        out.caches.push(SourceFluid {
+            path: cache_path,
+            frames: frames,
+            spray: spray,
+        })
+    }
+    .Ok(out)
+}
+
+pub fn auto_bake_needed(report: std.json.Value) -> bool {
+    let warnings: Vec<std.json.Value> = ba_commands.jv.items(
+        ba_commands.jv.get_or_null(report, "source_warnings"),
+    )
+    for w in warnings {
+        if ba_commands.jv.bool_or(w, "auto_bake", false) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn warnings_have_bfluid(warnings_value: std.json.Value) -> bool {
+    let warnings: Vec<std.json.Value> = ba_commands.jv.items(warnings_value)
+    for w in warnings {
+        let reason: str = ba_commands.jv.str_or(w, "reason", "")
+        if has_sub(reason, "bfluid") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn apply_policy(policy: BakePolicy, mut report: std.json.Value) {
+    if policy == BakePolicy.Disabled {
+        let old_warnings: Vec<std.json.Value> = ba_commands.jv.items(
+            ba_commands.jv.get_or_null(report, "source_warnings"),
+        )
+        let updated: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        for w in old_warnings {
+            let w2: std.json.Value = w.clone()
+            if ba_commands.jv.bool_or(w2, "auto_bake", false) {
+                set_bool_v(mut w2, "auto_bake", false)
+                set_str(
+                    mut w2,
+                    "fix_hint",
+                    "Auto-bake is paused for this render. Restore the frames or enable auto_bake.",
+                )
+            }
+            updated.push(w2)
+        }
+        let lv: std.json.Value = ba_commands.jv.list_v(move updated)
+        set_value(mut report, "source_warnings", move lv)
+    }
+    if policy == BakePolicy.Blocking {
+        let warnings_value: std.json.Value = ba_commands.jv.get_or_null(report, "source_warnings")
+        if warnings_have_bfluid(warnings_value) {
+            set_str(mut report, "auto_bake_skipped", "blocking_preset")
+            let deps: std.json.Value = ba_commands.jv.get_or_null(report, "source_warnings")
+            set_value(mut report, "stale_dependencies", move deps)
+        }
+    }
+}
+
+pub fn check_source_policy(
+    scene: SourceScene,
+    report: std.json.Value,
+    render: Option<BakePolicy>,
+) -> Result<(), ba_protocol.CommandError> {
+    if scene.strict {
+        match ba_commands.jv.get(report, "stale_scene") {
+            .Some(stale) => {
+                let canonical: str = ba_commands.jv.str_or(stale, "canonical", "")
+                let msg: str = "stale scene ${scene.path}. Reopen ${canonical} with session.open --path ${scene.shot}"
+                return .Err(error(msg).with_details(report))
+            }
+            .None => {}
+        }
+    }
+    match render {
+        .Some(policy) => {
+            let warnings: Vec<std.json.Value> = ba_commands.jv.items(
+                ba_commands.jv.get_or_null(report, "source_warnings"),
+            )
+            for issue in warnings {
+                let reason: str = ba_commands.jv.str_or(issue, "reason", "")
+                let auto_bake: bool = ba_commands.jv.bool_or(issue, "auto_bake", false)
+                let report_issue: bool = true
+                if reason == "changed_bfluid_cache" && !scene.strict && !auto_bake {
+                    report_issue = false
+                } else if has_sub(reason, "bfluid") {
+                    report_issue = policy != BakePolicy.Blocking
+                }
+                if report_issue {
+                    let path: str = ba_commands.jv.str_or(issue, "path", "")
+                    let fix_hint: str = ba_commands.jv.str_or(issue, "fix_hint", "")
+                    let msg: str = "${scene.shot}: ${reason} at ${path}. ${fix_hint}"
+                    return .Err(error(msg).with_details(report))
+                }
+            }
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+pub fn attach(mut result: std.json.Value, report: std.json.Value) {
+    let entries: Vec<(str, std.json.Value)> = ba_commands.jv.entries(report)
+    for kv in entries {
+        let (k, v) = kv.clone()
+        set_value(mut result, k, move v)
+    }
+}
+
+pub fn source_summary(inputs: SourceInputs) -> std.json.Value {
+    let root: std.json.Value = ba_commands.jv.obj()
+    let libs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for lib in inputs.libraries {
+        libs.push(ba_commands.jv.str_v(lib))
+    }
+    let lv: std.json.Value = ba_commands.jv.list_v(move libs)
+    set_value(mut root, "libraries", move lv)
+    let caches: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for c in inputs.caches {
+        let cache_obj: std.json.Value = ba_commands.jv.obj()
+        set_str(mut cache_obj, "path", c.path)
+        let fr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        for f in c.frames {
+            fr.push(ba_commands.jv.i32_v(f))
+        }
+        let fv: std.json.Value = ba_commands.jv.list_v(move fr)
+        set_value(mut cache_obj, "frames", move fv)
+        set_bool_v(mut cache_obj, "spray", c.spray)
+        set_u64_v(mut cache_obj, "frame_count", c.frames.len())
+        caches.push(cache_obj)
+    }
+    set_u64_v(mut root, "cache_count", inputs.caches.len())
+    set_u64_v(mut root, "library_count", inputs.libraries.len())
+    let cv: std.json.Value = ba_commands.jv.list_v(move caches)
+    set_value(mut root, "caches", move cv)
+    root
+}
+
+priv fn active(ctx: ba_commands.state.CommandContext) -> (str, Option<str>) {
+    let file: str = ctx.engine.file_path()
+    let loaded: Option<ba_commands.state.LoadedSource> = ctx.state.loaded_source.clone()
+    match loaded {
+        .Some(src) => if src.file == file {
+            (src.source, .Some(src.hash))
+        } else {
+            (file, .None)
+        },
+        .None => (file, .None),
+    }
+}
+
+pub fn build_report(
+    scene: SourceScene,
+    hash: Option<str>,
+    inputs: SourceInputs,
+    stale: Option<str>,
+) -> std.json.Value needs { std.sys.Fs } {
+    let report: std.json.Value = ba_commands.jv.obj()
+    match hash {
+        .Some(h) => set_str(mut report, "blake3", h),
+        .None => {}
+    }
+    match stale {
+        .Some(s) => {
+            let stale_obj: std.json.Value = ba_commands.jv.obj()
+            set_str(mut stale_obj, "canonical", s)
+            set_str(mut stale_obj, "path", scene.path)
+            set_value(mut report, "stale_scene", move stale_obj)
+        }
+        .None => {}
+    }
+    let warnings: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for c in inputs.caches {
+        if !ba_commands.path.exists(c.path) {
+            let w: std.json.Value = ba_commands.jv.obj()
+            set_str(mut w, "reason", "missing_bfluid_cache")
+            set_str(mut w, "path", c.path)
+            set_str(
+                mut w,
+                "fix_hint",
+                "Bake the simulation cache before rendering or enable auto_bake.",
+            )
+            set_bool_v(mut w, "auto_bake", true)
+            warnings.push(w)
+        }
+    }
+    let wv: std.json.Value = ba_commands.jv.list_v(move warnings)
+    set_value(mut report, "source_warnings", move wv)
+    report
+}
+
+pub fn Render.before(
+    ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+    requested: Vec<i32>,
+) -> Result<Option<Render>, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let loaded: Option<ba_commands.state.LoadedSource> = ctx.state.loaded_source.clone()
+    let has_loaded: bool = match loaded {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_loaded {
+        return .Ok(.None)
+    }
+    let (path, hash) = active(ctx)
+    let shot: str = match ctx.state.loaded_source.clone() {
+        .Some(src) => src.source,
+        .None => ctx.state.session_id.clone(),
+    }
+    let scene: SourceScene = SourceScene {
+        strict: false,
+        shot: shot,
+        path: path,
+    }
+    let requested_inputs: Option<Vec<i32>> = .Some(requested.clone())
+    let src_inputs: SourceInputs = match inputs(ctx.engine, scene.path, requested_inputs) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(error(msg)),
+    }
+    let receipt_bytes: Vec<u8> = ba_commands.render_inputs.library_receipts_encode(ctx.state.inputs)
+    let receipts: Vec<(str, Option<str>)> = match ba_commands.render_inputs.library_receipts_decode(receipt_bytes.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<(str, Option<str>)>(),
+    }
+    let stale: Option<str> = ctx.state.access.stale.clone()
+    let report: std.json.Value = build_report(scene, hash, src_inputs, stale)
+    let policy: BakePolicy = BakePolicy.from_params(params)
+    apply_policy(policy, mut report)
+    check_source_policy(scene, report, .Some(policy))?
+    .Ok(.Some(Render {
+        read_only: ctx.state.access.read_only,
+        policy: policy,
+        scene: scene,
+        inputs: src_inputs,
+        report: report,
+        receipts: receipts,
+        stale: stale,
+    }))
+}
+
+pub fn Render.finish(
+    r: Render,
+    mut result: std.json.Value,
+    complete: bool,
+) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let hash: str = ba_commands.jv.str_or(r.report, "blake3", "")
+    let current: std.json.Value = build_report(r.scene, .Some(hash.clone()), r.inputs, r.stale)
+    let current_report: std.json.Value = current
+    check_source_policy(r.scene, current_report, .Some(r.policy))?
+    let report_has_stale: bool = match ba_commands.jv.get(r.report, "stale_scene") {
+        .Some(_) => true,
+        .None => false,
+    }
+    let current_has_stale: bool = match ba_commands.jv.get(current_report, "stale_scene") {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !r.read_only && !report_has_stale && !current_has_stale {
+        let _ = complete
+    }
+    let out: std.json.Value = result.clone()
+    attach(mut out, r.report)
+    attach(mut out, current_report)
+    .Ok(out)
+}

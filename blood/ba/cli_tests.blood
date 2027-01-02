@@ -395,7 +395,7 @@ test "globals_to_bsl: roundtrip of all fields, repeatable disable_ext, and extra
     extra_kv_set(mut g, "idle_shutdown_secs", "300")
 
     let encoded = globals_to_bsl(g)
-    let items = ba_bridge.decode_bsl(encoded)
+    let items = ba_host.decode_bsl(encoded)
     assert items.len() % 2 == 0
     assert ct_kv_find(items, "session") == .Some("shot04")
     assert ct_kv_find(items, "runtime_dir") == .Some("/tmp/rt")
@@ -419,7 +419,7 @@ test "globals_to_bsl: roundtrip of all fields, repeatable disable_ext, and extra
     assert disabled[1] == "ext.two"
 
     // Default globals omit unset optional keys.
-    let d_items = ba_bridge.decode_bsl(globals_to_bsl(default_globals()))
+    let d_items = ba_host.decode_bsl(globals_to_bsl(default_globals()))
     assert ct_kv_find(d_items, "session").is_none()
     assert ct_kv_find(d_items, "runtime_dir").is_none()
     assert ct_kv_find(d_items, "socket").is_none()
@@ -430,7 +430,7 @@ test "globals_to_bsl: roundtrip of all fields, repeatable disable_ext, and extra
 
     // Explicit empty --token "" is preserved via has_token.
     let .Ok(pe) = ct_parse(["--token", "", "session.ping"]) else { assert false; return }
-    let e_items = ba_bridge.decode_bsl(globals_to_bsl(pe.globals))
+    let e_items = ba_host.decode_bsl(globals_to_bsl(pe.globals))
     assert ct_kv_find(e_items, "token") == .Some("")
     assert ct_kv_find(e_items, "has_token") == .Some("1")
 }

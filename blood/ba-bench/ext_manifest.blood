@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Pure-Blood port of ba_ext::native_v2 manifest parsing, extension.toml
+// discovery, and target-aware native library resolution.
+
+pub const BA_EXT_BLOOD_ABI_VERSION: u32 = 3u32
+pub const ENV_BA_EXTENSIONS_DIR: str = "BA_EXTENSIONS_DIR"
+
+pub struct ExtCapabilities {
+    pub ops: Vec<str>
+    pub state_slots: Vec<str>
+    pub evaluators: Vec<str>
+    pub panels: Vec<str>
+    pub overlays: Vec<str>
+}
+
+pub struct BloodPackageSpec {
+    pub package_name: str
+    pub package_dir: str
+}
+
+pub struct NativeExtManifest {
+    pub id: str
+    pub version: str
+    pub name: str
+    pub summary: str
+    pub abi_version: u32
+    pub library_name: str
+    pub entry: Option<str>
+    pub repository: Option<str>
+    pub homepage: Option<str>
+    pub source: Option<str>
+    pub commit: Option<str>
+    pub releases: Map<str, str>
+    pub manifest_path: str
+    pub root_dir: str
+    pub library_path: Option<str>
+    pub blood_package: Option<BloodPackageSpec>
+    pub capabilities: ExtCapabilities
+}
+
+priv fn extm_get(v: toml.Value, key: str) -> Option<toml.Value> {
+    match v {
+        .Table { entries } => {
+            for e in entries {
+                if e.key == key {
+                    return .Some(e.value.clone())
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn extm_is_table(v: toml.Value) -> bool {
+    match v {
+        .Table { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn extm_is_array(v: toml.Value) -> bool {
+    match v {
+        .Array { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn extm_get_str(obj: toml.Value, key: str) -> Option<str> {
+    match extm_get(obj, key) {
+        .Some(tv) => match tv {
+            .Str { v } => .Some(v),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn extm_get_int(obj: toml.Value, key: str) -> Option<i64> {
+    match extm_get(obj, key) {
+        .Some(tv) => match tv {
+            .Int { v } => .Some(v),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn extm_str_array(obj: toml.Value, key: str) -> Vec<str> fails { BenchError } {
+    let out = Vec.new<str>()
+    match extm_get(obj, key) {
+        .Some(tv) => match tv {
+            .Array { items } => {
+                for item in items {
+                    match item {
+                        .Str { v } => out.push(v.clone()),
+                        _ => fail berr("TOML manifest parse error: ~${key}~ must contain only strings"),
+                    }
+                }
+            }
+            _ => fail berr("TOML manifest parse error: ~${key}~ must be an array of strings"),
+        },
+        .None => {}
+    }
+    out
+}
+
+priv fn extm_map_into(obj: toml.Value, key: str, mut out: Map<str, str>) {
+    match extm_get(obj, key) {
+        .Some(tv) => match tv {
+            .Table { entries } => {
+                for e in entries {
+                    match e.value {
+                        .Str { v } => out.put(e.key.clone(), v.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        },
+        .None => {}
+    }
+}
+
+priv fn extm_clean_opt(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => {
+            let t = std.text.trim(s)
+            if t.len() == 0u64 {
+                .None
+            } else {
+                .Some(t)
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn extm_canonical_fallback(path: str) -> str needs { std.sys.Fs } {
+    try { path_canonical(path)? } catch {
+        BenchError { .. } => path.clone()
+    }
+}
+
+priv fn extm_confine_relative(root: str, rel: str) -> str fails { BenchError } {
+    if path_is_abs(rel) {
+        fail berr("path confinement violation: manifest path '${rel}' must be relative")
+    }
+    if rel.starts_with("/") || rel.starts_with("\\") {
+        fail berr("path confinement violation: manifest path '${rel}' must be relative")
+    }
+    if rel.len() >= 2u64 && rel.byte(1u64) == 58u8 {
+        fail berr("path confinement violation: manifest path '${rel}' must be relative")
+    }
+    let n = rel.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || rel.byte(i) == 47u8 || rel.byte(i) == 92u8 {
+            let seg = rel[seg_start..i]
+            if seg == ".." {
+                fail berr("path confinement violation: manifest path '${rel}' escapes extension root")
+            }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    path_join(root, rel)
+}
+
+pub fn host_target_triple() -> str {
+    let os_part = if std.os.windows() {
+        "windows"
+    } else if std.os.macos() {
+        "macos"
+    } else if std.os.linux() {
+        "linux"
+    } else {
+        "unknown"
+    }
+    let arch_part = match std.os.host_cpu() {
+        .X86_64 => "x86_64",
+        .Aarch64 => "aarch64",
+    }
+    "${os_part}-${arch_part}"
+}
+
+pub fn target_dll_affixes(target: str) -> Option<(str, str)> {
+    let os_part = try {
+        let dash = std.text.find(target, "-")?
+        target[0u64..dash].clone()
+    } catch {
+        std.NotFound { .. } => target.clone()
+    }
+    match os_part {
+        "linux" | "freebsd" | "netbsd" | "openbsd" | "android" => .Some(("lib", "so")),
+        "macos" | "darwin" | "ios" => .Some(("lib", "dylib")),
+        "windows" => .Some(("", "dll")),
+        _ => .None,
+    }
+}
+
+pub fn target_lib_filenames(lib_name: str, target: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let aff = match target_dll_affixes(target) {
+        .Some(p) => p,
+        .None => return out,
+    }
+    let prefix = aff.0
+    let ext = aff.1
+    let suffix = ".${ext}"
+    if lib_name.ends_with(suffix) {
+        out.push(lib_name.clone())
+        return out
+    }
+    let bare: str = if prefix.len() > 0u64 && lib_name.starts_with(prefix) {
+        lib_name[prefix.len()..].clone()
+    } else {
+        lib_name.clone()
+    }
+    let first = "${prefix}${bare}.${ext}"
+    out.push(first)
+    if prefix.len() == 0u64 {
+        let stripped: str = if bare.starts_with("lib") {
+            bare[3u64..].clone()
+        } else {
+            bare.clone()
+        }
+        let alt = "${stripped}.${ext}"
+        if alt != out[0] {
+            out.push(alt)
+        }
+    }
+    out
+}
+
+pub fn resolve_library_path_for_target(
+    root: str,
+    lib_name: str,
+    target: str,
+    allow_generic: bool,
+) -> Option<str> needs { std.sys.Fs } fails { BenchError } {
+    let ext = match target_dll_affixes(target) {
+        .Some(p) => p.1,
+        .None => return .None,
+    }
+    let is_host = target == host_target_triple()
+    if std.text.contains(lib_name, "/") || std.text.contains(lib_name, "\\") {
+        let p = extm_confine_relative(root, lib_name)?
+        let matches_ext = match path_ext(p) {
+            .Some(e) => std.text.eq_ignore_ascii_case(e, ext),
+            .None => false,
+        }
+        if fs_is_file(p.clone()) && matches_ext && (is_host || allow_generic) {
+            return .Some(p)
+        }
+        return .None
+    }
+    let names = target_lib_filenames(lib_name, target)
+    let subdirs = Vec.new<str>()
+    subdirs.push(path_join("lib", target))
+    subdirs.push(path_join("bin", target))
+    subdirs.push(target.clone())
+    if is_host || allow_generic {
+        subdirs.push("")
+        subdirs.push("lib")
+        subdirs.push("bin")
+        subdirs.push(path_join(".blood", "out"))
+        subdirs.push(path_join("target", "release"))
+        subdirs.push(path_join("target", "debug"))
+    }
+    for sub in subdirs {
+        for fname in names {
+            let cand: str = if sub.len() == 0u64 {
+                path_join(root, fname)
+            } else {
+                path_join(path_join(root, sub), fname)
+            }
+            if fs_is_file(cand.clone()) {
+                return .Some(extm_canonical_fallback(cand))
+            }
+        }
+    }
+    .None
+}
+
+pub fn parse_manifest_toml(path: str) -> NativeExtManifest needs { std.sys.Fs } fails { BenchError } {
+    let text = try { fs_read_text(path)? } catch {
+        e => fail berr("I/O error at ${path}: ${e.message}")
+    }
+    let root = try { toml.parse(text)? } catch {
+        e => fail berr("TOML manifest parse error in ${path}: line ${e.line} col ${e.col}: ${e.msg}")
+    }
+    let ext_val = match extm_get(root, "extension") {
+        .Some(v) => {
+            if extm_is_table(v) {
+                v
+            } else {
+                fail berr("TOML manifest parse error in ${path}: extension must be a table")
+            }
+        }
+        .None => fail berr("TOML manifest parse error in ${path}: missing field ~extension~"),
+    }
+    let ext_id = match extm_get_str(ext_val, "id") {
+        .Some(s) => s,
+        .None => fail berr("TOML manifest parse error in ${path}: missing field ~extension.id~"),
+    }
+    if std.text.trim(ext_id).len() == 0u64 {
+        fail berr("invalid manifest ${path}: extension.id must not be empty")
+    }
+    let version = match extm_get_str(ext_val, "version") {
+        .Some(s) => s,
+        .None => fail berr("TOML manifest parse error in ${path}: missing field ~extension.version~"),
+    }
+    let name = match extm_get_str(ext_val, "name") {
+        .Some(s) => s,
+        .None => ext_id.clone(),
+    }
+    let summary = match extm_get_str(ext_val, "summary") {
+        .Some(s) => s,
+        .None => "",
+    }
+
+    let native_opt = extm_get(root, "native")
+    let runtime_opt = extm_get(root, "runtime")
+    let native_sec = match native_opt {
+        .Some(v) => {
+            if extm_is_table(v) {
+                v
+            } else {
+                fail berr("TOML manifest parse error in ${path}: native must be a table")
+            }
+        }
+        .None => match runtime_opt {
+            .Some(rv) => {
+                if extm_is_table(rv) {
+                    rv
+                } else {
+                    fail berr("TOML manifest parse error in ${path}: runtime must be a table")
+                }
+            }
+            .None => fail berr("invalid manifest ${path}: missing [native] or [runtime] section"),
+        },
+    }
+
+    let abi_val: Option<toml.Value> = extm_get(native_sec, "abi_version")
+    if abi_val is .None {
+        abi_val = extm_get(native_sec, "abi")
+    }
+    let abi_version: u32 = match abi_val {
+        .Some(tv) => match tv {
+            .Int { v } => {
+                if v < 0i64 || v > 4294967295i64 {
+                    fail berr("TOML manifest parse error in ${path}: invalid abi_version")
+                }
+                v.to_u32()
+            }
+            _ => fail berr("TOML manifest parse error in ${path}: abi_version must be an integer"),
+        },
+        .None => 0u32,
+    }
+    if abi_version != BA_EXT_BLOOD_ABI_VERSION {
+        fail berr("ABI mismatch in ${path}: expected abi_version=${BA_EXT_BLOOD_ABI_VERSION}, got ${abi_version}")
+    }
+
+    let lib_opt: Option<str> = extm_get_str(native_sec, "library")
+    if lib_opt is .None {
+        lib_opt = extm_get_str(native_sec, "library_name")
+    }
+    if lib_opt is .None {
+        match extm_get(root, "runtime") {
+            .Some(rv) => {
+                lib_opt = extm_get_str(rv, "library")
+                if lib_opt is .None {
+                    lib_opt = extm_get_str(rv, "library_name")
+                }
+            }
+            .None => {}
+        }
+    }
+    let lib_name = match lib_opt {
+        .Some(s) => {
+            let t = std.text.trim(s)
+            if t.len() == 0u64 {
+                fail berr("invalid manifest ${path}: missing native.library / runtime.library_name")
+            } else {
+                t
+            }
+        }
+        .None => fail berr("invalid manifest ${path}: missing native.library / runtime.library_name"),
+    }
+
+    let canonical_manifest = extm_canonical_fallback(path)
+    let root_dir = match path_parent(canonical_manifest) {
+        .Some(p) => p,
+        .None => ".",
+    }
+    let library_path = resolve_library_path_for_target(root_dir, lib_name, host_target_triple(), true)?
+
+    let blood_package: Option<BloodPackageSpec> = match extm_get(root, "blood") {
+        .Some(bv) => {
+            if !extm_is_table(bv) {
+                fail berr("TOML manifest parse error in ${path}: blood must be a table")
+            }
+            let pkg_raw: Option<str> = extm_get_str(bv, "package")
+            if pkg_raw is .None {
+                pkg_raw = extm_get_str(bv, "package_name")
+            }
+            match pkg_raw {
+                .Some(s) => {
+                    let pkg = std.text.trim(s)
+                    if pkg.len() == 0u64 {
+                        .None
+                    } else {
+                        let rel = match extm_get_str(bv, "path") {
+                            .Some(p) => p,
+                            .None => "blood",
+                        }
+                        let pkg_dir = extm_confine_relative(root_dir, rel)?
+                        if fs_is_file(path_join(pkg_dir, "package.blood")) {
+                            .Some(BloodPackageSpec {
+                                package_name: pkg,
+                                package_dir: extm_canonical_fallback(pkg_dir),
+                            })
+                        } else {
+                            .None
+                        }
+                    }
+                }
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+
+    let releases = Map.new<str, str>()
+    extm_map_into(root, "releases", mut releases)
+    extm_map_into(ext_val, "releases", mut releases)
+    let _tags: Vec<str> = extm_str_array(ext_val, "tags")?
+
+    let capabilities: ExtCapabilities = match extm_get(root, "capabilities") {
+        .Some(cv) => {
+            if !extm_is_table(cv) {
+                fail berr("TOML manifest parse error in ${path}: capabilities must be a table")
+            }
+            ExtCapabilities {
+                ops: extm_str_array(cv, "ops")?,
+                state_slots: extm_str_array(cv, "state_slots")?,
+                evaluators: extm_str_array(cv, "evaluators")?,
+                panels: extm_str_array(cv, "panels")?,
+                overlays: extm_str_array(cv, "overlays")?,
+            }
+        }
+        .None => ExtCapabilities {
+            ops: Vec.new<str>(),
+            state_slots: Vec.new<str>(),
+            evaluators: Vec.new<str>(),
+            panels: Vec.new<str>(),
+            overlays: Vec.new<str>(),
+        },
+    }
+
+    NativeExtManifest {
+        id: ext_id,
+        version: version,
+        name: name,
+        summary: summary,
+        abi_version: abi_version,
+        library_name: lib_name,
+        entry: extm_clean_opt(extm_get_str(native_sec, "entry")),
+        repository: extm_clean_opt(extm_get_str(ext_val, "repository")),
+        homepage: extm_clean_opt(extm_get_str(ext_val, "homepage")),
+        source: extm_clean_opt(extm_get_str(ext_val, "source")),
+        commit: extm_clean_opt(extm_get_str(ext_val, "commit")),
+        releases: releases,
+        manifest_path: canonical_manifest,
+        root_dir: root_dir,
+        library_path: library_path,
+        blood_package: blood_package,
+        capabilities: capabilities,
+    }
+}
+
+priv fn extm_push_unique(mut dirs: Vec<str>, p: str) {
+    if p.len() == 0u64 {
+        return
+    }
+    if !dirs.contains(p) {
+        dirs.push(p.clone())
+    }
+}
+
+pub fn default_search_dirs(extra_dirs: [str], project_dir: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let dirs = Vec.new<str>()
+    for d in extra_dirs {
+        extm_push_unique(mut dirs, d)
+    }
+    match std.sys.Env.var_non_empty(ENV_BA_EXTENSIONS_DIR) {
+        .Some(val) => {
+            for p in path_split_list(val) {
+                extm_push_unique(mut dirs, p)
+            }
+        }
+        .None => {}
+    }
+    let env_keys = ["BAKU_EXTENSIONS", "BAKU_SESSION_EXTENSIONS"]
+    for key in env_keys {
+        match std.sys.Env.var_non_empty(key) {
+            .Some(val) => {
+                for p in path_split_list(val) {
+                    extm_push_unique(mut dirs, p)
+                }
+            }
+            .None => {}
+        }
+    }
+    match project_dir {
+        .Some(proj) => {
+            extm_push_unique(mut dirs, path_join(path_join(proj, ".baku"), "extensions"))
+        }
+        .None => {}
+    }
+    match std.sys.Env.var_non_empty("XDG_DATA_HOME") {
+        .Some(xdg) => {
+            extm_push_unique(mut dirs, path_join(path_join(xdg, "baku"), "extensions"))
+        }
+        .None => match std.sys.Env.var_non_empty("HOME") {
+            .Some(home) => {
+                let p = path_join(path_join(path_join(home, ".local"), "share"), path_join("baku", "extensions"))
+                extm_push_unique(mut dirs, p)
+            }
+            .None => {}
+        },
+    }
+    dirs
+}
+
+pub fn discover_manifests(
+    extra_dirs: [str],
+    project_dir: Option<str>,
+) -> (Vec<NativeExtManifest>, Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let dirs = default_search_dirs(extra_dirs, project_dir)
+    let found = Vec.new<NativeExtManifest>()
+    let errors = Vec.new<str>()
+    let seen_ids = Map.new<str, bool>()
+    for dir in dirs {
+        if !fs_is_dir(dir) {
+            continue
+        }
+        let direct = path_join(dir, "extension.toml")
+        if fs_is_file(direct) {
+            try {
+                let m = parse_manifest_toml(direct)?
+                if !seen_ids.contains_str(m.id) {
+                    seen_ids.put(m.id.clone(), true)
+                    found.push(m)
+                }
+            } catch {
+                e => errors.push(e.message)
+            }
+            continue
+        }
+        let listed = true
+        let entries = Vec.new<std.sys.DirEntry>()
+        try {
+            entries = fs_list(dir)?
+        } catch {
+            BenchError { .. } => { listed = false }
+        }
+        if !listed {
+            continue
+        }
+        let children = Vec.new<str>()
+        for e in entries {
+            children.push(path_join(dir, e.name))
+        }
+        children.sort()
+        for child in children {
+            if fs_is_dir(child) {
+                let sub = path_join(child, "extension.toml")
+                if fs_is_file(sub) {
+                    try {
+                        let m = parse_manifest_toml(sub)?
+                        if !seen_ids.contains_str(m.id) {
+                            seen_ids.put(m.id.clone(), true)
+                            found.push(m)
+                        }
+                    } catch {
+                        e => errors.push(e.message)
+                    }
+                }
+            }
+        }
+    }
+    (found, errors)
+}

@@ -1,0 +1,1859 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.file_rollback
+
+// Rollback of the files Baku itself writes, as a failed atomic script.run and
+// snapshot.restore roll back the scene. Kept states are stored by BLAKE3 hash in
+// scratch_dir/file-preimages; a restore writes back only files still holding what
+// Baku last wrote there.
+
+pub const STORE_DIR: str = "file-preimages"
+
+@derive(Eq)
+pub enum Before {
+    Absent { dirs: Vec<str> },
+    Blob { hash: str, size: u64 },
+}
+
+@derive(Eq)
+pub enum Stamp {
+    Absent,
+    File { size: u64, mtime_ns: i64, hash: str },
+}
+
+@derive(Eq)
+pub struct Restored {
+    pub restored: Vec<str>,
+    pub removed: Vec<str>,
+    pub kept_new: Vec<str>,
+    pub changed_outside: Vec<str>,
+    pub not_restored: Vec<(str, str, Vec<str>)>,
+}
+
+@derive(Eq)
+pub struct JournalEntry {
+    pub seq: u64,
+    pub path: str,
+    pub before: Before,
+}
+
+@derive(Eq)
+pub struct Unkept {
+    pub seq: u64,
+    pub path: str,
+    pub reason: str,
+}
+
+pub struct Stuck {
+    pub path: str,
+    pub before: Before,
+    pub left: Option<Stamp>,
+    pub sibling: Option<str>,
+    pub live: bool,
+}
+
+pub struct FileJournal {
+    pub next_seq: u64,
+    pub events: Vec<JournalEntry>,
+    pub written: std.BTreeMap<str, Stamp>,
+    pub unkept: Vec<Unkept>,
+    pub stuck: Vec<Stuck>,
+    pub stored_bytes: u64,
+}
+
+priv struct Step {
+    priv path: str,
+    priv before: Before,
+    priv now: Stamp,
+}
+
+priv struct Failure {
+    priv path: str,
+    priv reason: str,
+    priv copies: Vec<str>,
+}
+
+// ---------------------------------------------------------------------------
+// Low-level file state and hashing
+// ---------------------------------------------------------------------------
+
+priv fn fr_io_msg(context: str, path: str, e: std.sys.IoError) -> str {
+    "${context} ${path}: ${e}"
+}
+
+priv fn fr_stamp_same(a: Stamp, b: Stamp) -> bool {
+    match a {
+        .Absent => match b {
+            .Absent => true,
+            _ => false,
+        },
+        .File { size: sa, hash: ha, .. } => match b {
+            .File { size: sb, hash: hb, .. } => sa == sb && ha == hb,
+            _ => false,
+        },
+    }
+}
+
+priv fn fr_stamp_is_absent(s: Stamp) -> bool {
+    match s {
+        .Absent => true,
+        _ => false,
+    }
+}
+
+priv fn fr_stamp_is_regular_file(s: Stamp) -> bool {
+    match s {
+        .File { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn fr_push_unique(mut xs: Vec<str>, value: str) {
+    if !ba_commands.jv.contains_str(xs.view_of(), value.clone()) {
+        xs.push(value.clone())
+    }
+}
+
+priv fn fr_hash_file_io(path: str) -> Result<str, std.sys.IoError> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path.clone(), .Read)
+    let fd: std.os.Fd = match opened {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let hasher = std.hash.Blake3.new()
+    loop {
+        buf.clear()
+        let read_res: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut buf)
+        let n: u64 = match read_res {
+            .Ok(got) => got,
+            .Err(e) => return .Err(e),
+        }
+        if n == 0u64 {
+            break
+        }
+        hasher.update(buf.view_of())
+    }
+    .Ok(std.enc.hex_32(hasher.finish()))
+}
+
+pub fn file_stamp(path: str) -> Result<Stamp, std.sys.IoError> needs { std.sys.Fs } {
+    let st_res = ba_commands.path.stat_nofollow(path.clone())
+    let st: std.sys.Stat = match st_res {
+        .Ok(got) => got,
+        .Err(e) => match e.kind {
+            .NotFound => return .Ok(.Absent),
+            _ => return .Err(e),
+        },
+    }
+    if !(st.kind is .File) {
+        return .Err(std.sys.IoError { kind: .Invalid, path: path.clone() })
+    }
+    let hash_res = fr_hash_file_io(path.clone())
+    let hash: str = match hash_res {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let raw_mtime: i64 = st.modified.ns
+    let mtime_ns: i64 = if raw_mtime < 0i64 { 0i64 } else { raw_mtime }
+    .Ok(.File { size: st.len, mtime_ns: mtime_ns, hash: hash })
+}
+
+priv fn fr_stamp_opt(path: str) -> Option<Stamp> needs { std.sys.Fs } {
+    match file_stamp(path) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+priv fn fr_identity_parts(path: str) -> Option<(u64, u64, u64, u64)> needs { std.sys.Fs } {
+    match ba_commands.path.stat_nofollow(path) {
+        .Ok(st) => {
+            if st.kind is .File {
+                return .Some((st.dev, st.inode, st.inode_hi, st.nlink))
+            }
+            .None
+        }
+        .Err(_) => .None,
+    }
+}
+
+pub fn file_identity(path: str) -> Option<(u64, u64, u64)> needs { std.sys.Fs } {
+    match fr_identity_parts(path) {
+        .Some(parts) => {
+            let high: u64 = std.u64.wrapping_mul(parts.2, 4294967296u64)
+            let ino: u64 = std.u64.wrapping_add(parts.1, high)
+            .Some((parts.0, ino, parts.3))
+        }
+        .None => .None,
+    }
+}
+
+pub fn in_place(path: str) -> bool needs { std.sys.Fs } {
+    match ba_commands.path.stat_nofollow(path.clone()) {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                return false
+            }
+        }
+        .Err(_) => return false,
+    }
+    match fr_identity_parts(path) {
+        .Some(parts) => parts.3 > 1u64,
+        .None => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths and temporary siblings
+// ---------------------------------------------------------------------------
+
+pub fn canonical_key(path: str) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let phys = ba_commands.path.physical(path.clone())
+    let got: str = match phys {
+        .Ok(p) => p,
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_state("resolve ${path}: ${e}").with_hint("Write to a path that resolves, or pass script.run atomic: false."))
+        }
+    }
+    if ba_commands.path.flavor() is .Windows {
+        if std.text.starts_with(got.clone(), "\\\\?\\UNC\\") {
+            let rest = got[8..].clone()
+            return .Ok("\\\\${rest}")
+        }
+        if std.text.starts_with(got.clone(), "\\\\?\\") {
+            let rest = got[4..].clone()
+            if rest.len() >= 2u64 && rest.byte(1u64) == 58u8 {
+                return .Ok(rest)
+            }
+        }
+    }
+    .Ok(got)
+}
+
+pub fn replace_file(src: str, dst: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.rename(src, dst)
+    r
+}
+
+priv fn fr_temp_beside(path: str, what: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let name_opt = ba_commands.path.file_name(path.clone())
+    let name: str = match name_opt {
+        .Some(n) => n.clone(),
+        .None => "file",
+    }
+    let par: str = ba_commands.path.parent_or_empty(path.clone())
+    let seq: u64 = std.sys.Clock.now()
+    let n: u64 = seq
+    loop {
+        let tname: str = ba_commands.path.temp_file_name(name, what, n)
+        let full: str = ba_commands.path.join(par, tname)
+        if !ba_commands.path.exists(full.clone()) {
+            return full
+        }
+        n = std.u64.wrapping_add(n, 1u64)
+    }
+}
+
+priv fn fr_missing_dirs(dir: Option<str>) -> Vec<str> needs { std.sys.Fs } {
+    let missing = Vec.new<str>()
+    let at: str = match dir {
+        .Some(d) => d.clone(),
+        .None => "",
+    }
+    loop {
+        if at.len() == 0u64 {
+            break
+        }
+        match ba_commands.path.stat_nofollow(at) {
+            .Ok(_) => break,
+            .Err(_) => {}
+        }
+        missing.push(at.clone())
+        match ba_commands.path.parent(at.clone()) {
+            .Some(p) => {
+                at = p
+            }
+            .None => break,
+        }
+    }
+    missing.reverse()
+    missing
+}
+
+// ---------------------------------------------------------------------------
+// Sibling staging and in-place copies
+// ---------------------------------------------------------------------------
+
+priv fn fr_drop_sibling_if_redundant(path: str, sibling: str) -> bool needs { std.sys.Fs } {
+    match ba_commands.path.stat_nofollow(sibling.clone()) {
+        .Ok(_) => {}
+        .Err(_) => return true,
+    }
+    let sib_opt: Option<Stamp> = fr_stamp_opt(sibling.clone())
+    let file_opt: Option<Stamp> = fr_stamp_opt(path.clone())
+    let redundant: bool = false
+    match sib_opt {
+        .Some(copy_stamp) => {
+            if fr_stamp_is_regular_file(copy_stamp.clone()) {
+                match file_opt {
+                    .Some(file_st) => {
+                        if fr_stamp_same(copy_stamp, file_st) {
+                            redundant = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    if !redundant {
+        return false
+    }
+    let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(sibling)
+    match rm {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn fr_stage_from(path: str, from: str) -> Result<str, (str, Option<str>)> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let src_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(from.clone(), .Read)
+    let src: std.os.Fd = match src_res {
+        .Ok(f) => f,
+        .Err(e) => return .Err((fr_io_msg("open kept copy of", path.clone(), e), .None)),
+    }
+    defer std.sys.Fs.close_quiet(move src)
+    let name_opt = ba_commands.path.file_name(path.clone())
+    let name: str = match name_opt {
+        .Some(n) => n.clone(),
+        .None => "file",
+    }
+    let par: str = ba_commands.path.parent_or_empty(path.clone())
+    let attempt: u64 = std.sys.Clock.now()
+    loop {
+        let raw: [u8; 8] = [0u8; 8]
+        let bit: u64 = 0u64
+        let shift: u64 = 0u64
+        while bit < 8u64 {
+            raw[bit] = ((attempt >> shift) & 255u64).to_u8()
+            shift = shift + 8u64
+            bit = bit + 1u64
+        }
+        let suffix: str = ""
+        std.enc.push_hex(mut suffix, raw, 8u64)
+        let sib_name: str = ".${name}.baku-${suffix}.tmp"
+        let sibling: str = ba_commands.path.join(par, sib_name)
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(sibling.clone(), .ReadWriteCreateNew)
+        match opened {
+            .Ok(stage_fd) => {
+                let buf = std.bytes.Bytes.with_capacity(65536u64)
+                let stage_err: Option<std.sys.IoError> = .None
+                loop {
+                    buf.clear()
+                    let rr: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(src, mut buf)
+                    let got: u64 = match rr {
+                        .Ok(n) => n,
+                        .Err(e) => {
+                            stage_err = .Some(e)
+                            break
+                        }
+                    }
+                    if got == 0u64 {
+                        break
+                    }
+                    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(stage_fd, buf.view_of())
+                    match wr {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            stage_err = .Some(e)
+                            break
+                        }
+                    }
+                }
+                if stage_err is .None {
+                    let sy: Result<(), std.sys.IoError> = try std.sys.Fs.sync(stage_fd, .Stable)
+                    match sy {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            stage_err = .Some(e)
+                        }
+                    }
+                }
+                std.sys.Fs.close_quiet(move stage_fd)
+                match stage_err {
+                    .Some(e) => {
+                        ba_commands.path.remove_quiet(sibling.clone())
+                        return .Err((fr_io_msg("stage beside", path.clone(), e), .None))
+                    }
+                    .None => {}
+                }
+                return .Ok(sibling)
+            }
+            .Err(e) => {
+                if e.kind is .Exists {
+                    attempt = std.u64.wrapping_add(attempt, 1u64)
+                } else {
+                    return .Err((fr_io_msg("stage beside", path.clone(), e), .None))
+                }
+            }
+        }
+    }
+}
+
+priv fn fr_write_in_place_copy(path: str, staged: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let src_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(staged, .Read)
+    let src: std.os.Fd = match src_res {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    defer std.sys.Fs.close_quiet(move src)
+    let dst_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .Truncate)
+    let dst: std.os.Fd = match dst_res {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    defer std.sys.Fs.close_quiet(move dst)
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        buf.clear()
+        let rr: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(src, mut buf)
+        let got: u64 = match rr {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
+        if got == 0u64 {
+            break
+        }
+        let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(dst, buf.view_of())
+        match wr {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+    }
+    let sy: Result<(), std.sys.IoError> = try std.sys.Fs.sync(dst, .Stable)
+    match sy {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn fr_copy_in_place(path: str, from: str) -> Result<(), (str, Option<str>)> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let staged_res = fr_stage_from(path.clone(), from.clone())
+    let staged: str = match staged_res {
+        .Ok(s) => s,
+        .Err(bad) => return .Err(bad),
+    }
+    let wr = fr_write_in_place_copy(path.clone(), staged.clone())
+    match wr {
+        .Ok(_) => {
+            let _: bool = fr_drop_sibling_if_redundant(path.clone(), staged.clone())
+            .Ok(())
+        }
+        .Err(e) => .Err((fr_io_msg("restore", path.clone(), e), .Some(staged))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FileJournal state
+// ---------------------------------------------------------------------------
+
+priv fn fr_new() -> FileJournal {
+    FileJournal {
+        next_seq: 0u64,
+        events: Vec.new<JournalEntry>(),
+        written: std.BTreeMap.new<str, Stamp>(),
+        unkept: Vec.new<Unkept>(),
+        stuck: Vec.new<Stuck>(),
+        stored_bytes: 0u64,
+    }
+}
+
+priv fn fr_next_seq(j: FileJournal) -> u64 {
+    j.next_seq
+}
+
+priv fn fr_stored_bytes(j: FileJournal) -> u64 {
+    j.stored_bytes
+}
+
+priv fn fr_touched_since(j: FileJournal, point: u64) -> bool {
+    j.next_seq > point
+}
+
+priv fn fr_journaled_as(j: FileJournal, key: str, point: u64) -> Option<str> needs { std.sys.Fs } {
+    let id_opt = fr_identity_parts(key.clone())
+    let id: (u64, u64, u64, u64) = match id_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let i: u64 = 0u64
+    while i < j.events.len() {
+        let p: str = j.events[i].path.clone()
+        if j.events[i].seq >= point && p != key {
+            match fr_identity_parts(p.clone()) {
+                .Some(o) => {
+                    if o.0 == id.0 && o.1 == id.1 && o.2 == id.2 {
+                        return .Some(p)
+                    }
+                }
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+    let k: u64 = 0u64
+    while k < j.unkept.len() {
+        let p: str = j.unkept[k].path.clone()
+        if j.unkept[k].seq >= point && p != key {
+            match fr_identity_parts(p.clone()) {
+                .Some(o) => {
+                    if o.0 == id.0 && o.1 == id.1 && o.2 == id.2 {
+                        return .Some(p)
+                    }
+                }
+                .None => {}
+            }
+        }
+        k = k + 1u64
+    }
+    .None
+}
+
+priv fn fr_keep(mut j: FileJournal, store: str, key: str, cap: u64) -> Result<Before, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let st_res = ba_commands.path.stat_nofollow(key.clone())
+    let size: u64 = match st_res {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                return .Err("${key} is not a regular file")
+            }
+            st.len
+        }
+        .Err(e) => {
+            if e.kind is .NotFound {
+                let par_opt = ba_commands.path.parent(key.clone())
+                return .Ok(.Absent { dirs: fr_missing_dirs(par_opt) })
+            }
+            return .Err(fr_io_msg("stat", key.clone(), e))
+        }
+    }
+    let would: u64 = std.u64.saturating_add(j.stored_bytes, size)
+    if would > cap {
+        return .Err("${size} bytes would take the session's kept files past config file_rollback_max_bytes (${cap}); ${j.stored_bytes} are kept")
+    }
+    let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(store.clone())
+    match mk {
+        .Ok(_) => {}
+        .Err(e) => return .Err(fr_io_msg("create", store.clone(), e)),
+    }
+    let blob_target: str = ba_commands.path.join(store.clone(), "blob")
+    let tmp: str = fr_temp_beside(blob_target, "keep")
+    let cp: Result<u64, std.sys.IoError> = try std.sys.Fs.copy_file(key.clone(), tmp.clone())
+    match cp {
+        .Ok(_) => {}
+        .Err(e) => {
+            ba_commands.path.remove_quiet(tmp.clone())
+            return .Err(fr_io_msg("copy", key.clone(), e))
+        }
+    }
+    let h_res = fr_hash_file_io(tmp.clone())
+    let hash: str = match h_res {
+        .Ok(h) => h,
+        .Err(e) => {
+            ba_commands.path.remove_quiet(tmp.clone())
+            return .Err(fr_io_msg("hash", tmp.clone(), e))
+        }
+    }
+    let blob: str = ba_commands.path.join(store.clone(), hash.clone())
+    if ba_commands.path.is_file(blob.clone()) {
+        ba_commands.path.remove_quiet(tmp.clone())
+    } else {
+        let rp = replace_file(tmp.clone(), blob.clone())
+        match rp {
+            .Ok(_) => {}
+            .Err(e) => {
+                ba_commands.path.remove_quiet(tmp.clone())
+                return .Err(fr_io_msg("store", blob.clone(), e))
+            }
+        }
+        j.stored_bytes = std.u64.saturating_add(j.stored_bytes, size)
+    }
+    .Ok(.Blob { hash: hash, size: size })
+}
+
+priv fn fr_before_write(mut j: FileJournal, store: str, path: str, point: u64, refuse: bool, cap: u64) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let key_res = canonical_key(path.clone())
+    let key: str = match key_res {
+        .Ok(k) => k,
+        .Err(e) => return .Err(e),
+    }
+    let covered: bool = false
+    let i: u64 = 0u64
+    while i < j.events.len() {
+        if j.events[i].seq >= point && j.events[i].path == key {
+            covered = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !covered {
+        let k: u64 = 0u64
+        while k < j.unkept.len() {
+            if j.unkept[k].seq >= point && j.unkept[k].path == key {
+                covered = true
+                break
+            }
+            k = k + 1u64
+        }
+    }
+    if covered {
+        return .Ok(key)
+    }
+    let journaled_opt = fr_journaled_as(j, key.clone(), point)
+    match journaled_opt {
+        .Some(existing) => return .Ok(existing),
+        .None => {}
+    }
+    let seq: u64 = j.next_seq
+    let kept = fr_keep(mut j, store.clone(), key.clone(), cap)
+    match kept {
+        .Ok(before) => {
+            j.events.push(JournalEntry { seq: seq, path: key.clone(), before: before })
+        }
+        .Err(reason) => {
+            if refuse {
+                let details = ba_commands.jv.obj()
+                ba_commands.jv.set(mut details, "path", ba_commands.jv.str_v(key.clone()))
+                ba_commands.jv.set(mut details, "reason", ba_commands.jv.str_v(reason.clone()))
+                let msg: str = "Did not write '${key}': the atomic run could not keep its current bytes to put back if the run fails (${reason})"
+                let hint: str = "Free space in ${store} or raise config file_rollback_max_bytes so program.run can keep a rollback copy."
+                return .Err(ba_protocol.CommandError.new(ba_protocol.ErrorCode.InvalidState, msg).with_hint(hint).with_details(details))
+            }
+            j.unkept.push(Unkept { seq: seq, path: key.clone(), reason: reason })
+        }
+    }
+    j.next_seq = std.u64.wrapping_add(j.next_seq, 1u64)
+    .Ok(key)
+}
+
+priv fn fr_after_write(mut j: FileJournal, key: str) needs { std.sys.Fs } {
+    let st_opt: Option<Stamp> = fr_stamp_opt(key.clone())
+    match st_opt {
+        .Some(st) => {
+            j.written.insert(key.clone(), st)
+        }
+        .None => {
+            let _: Option<Stamp> = j.written.remove(key.clone())
+        }
+    }
+}
+
+priv fn fr_collect_unreferenced(mut j: FileJournal, store: str) needs { std.sys.Fs } {
+    let paths = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < j.events.len() {
+        fr_push_unique(mut paths, j.events[i].path.clone())
+        i = i + 1u64
+    }
+    let k: u64 = 0u64
+    while k < j.unkept.len() {
+        fr_push_unique(mut paths, j.unkept[k].path.clone())
+        k = k + 1u64
+    }
+    let old_written = j.written.entries_cloned()
+    let new_written: std.BTreeMap<str, Stamp> = std.BTreeMap.new<str, Stamp>()
+    let wi: u64 = 0u64
+    while wi < old_written.len() {
+        let path: str = old_written[wi].0.clone()
+        let st: Stamp = old_written[wi].1.clone()
+        if ba_commands.jv.contains_str(paths.view_of(), path.clone()) {
+            new_written.insert(path, st)
+        }
+        wi = wi + 1u64
+    }
+    j.written = new_written
+    let named = Vec.new<str>()
+    let ei: u64 = 0u64
+    while ei < j.events.len() {
+        match j.events[ei].before.clone() {
+            .Blob { hash, .. } => fr_push_unique(mut named, hash),
+            .Absent { .. } => {}
+        }
+        ei = ei + 1u64
+    }
+    let si: u64 = 0u64
+    while si < j.stuck.len() {
+        match j.stuck[si].before.clone() {
+            .Blob { hash, .. } => fr_push_unique(mut named, hash),
+            .Absent { .. } => {}
+        }
+        si = si + 1u64
+    }
+    let ls = ba_commands.path.list_dir(store.clone())
+    let entries: Vec<std.sys.DirEntry> = match ls {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let kept: u64 = 0u64
+    let n: u64 = 0u64
+    while n < entries.len() {
+        let name: str = entries[n].name.clone()
+        let full: str = ba_commands.path.join(store, name.clone())
+        if ba_commands.jv.contains_str(named.view_of(), name.clone()) {
+            match ba_commands.path.stat_nofollow(full) {
+                .Ok(st) => {
+                    kept = std.u64.saturating_add(kept, st.len)
+                }
+                .Err(_) => {}
+            }
+        } else {
+            ba_commands.path.remove_quiet(full)
+        }
+        n = n + 1u64
+    }
+    j.stored_bytes = kept
+    if named.len() == 0u64 {
+        ba_commands.path.remove_quiet(store.clone())
+    }
+}
+
+priv fn fr_abandon_since(mut j: FileJournal, store: str, point: u64) needs { std.sys.Fs } {
+    let old = j.events.clone()
+    let earlier = Vec.new<JournalEntry>()
+    let attempted = Vec.new<JournalEntry>()
+    let i: u64 = 0u64
+    while i < old.len() {
+        let ev = old[i].clone()
+        if ev.seq >= point {
+            attempted.push(ev)
+        } else {
+            earlier.push(ev)
+        }
+        i = i + 1u64
+    }
+    j.events = earlier
+    let a: u64 = 0u64
+    while a < attempted.len() {
+        let ev = attempted[a].clone()
+        let untouched: bool = match ev.before.clone() {
+            .Absent { .. } => match ba_commands.path.stat_nofollow(ev.path.clone()) {
+                .Err(e) => e.kind is .NotFound,
+                .Ok(_) => false,
+            },
+            .Blob { hash, size } => {
+                let ok_stat: bool = match ba_commands.path.stat_nofollow(ev.path.clone()) {
+                    .Ok(st) => (st.kind is .File) && st.len == size,
+                    .Err(_) => false,
+                }
+                let ok_hash: bool = if ok_stat {
+                    match fr_hash_file_io(ev.path.clone()) {
+                        .Ok(now) => now == hash,
+                        .Err(_) => false,
+                    }
+                } else {
+                    false
+                }
+                ok_stat && ok_hash
+            }
+        }
+        if !untouched {
+            let path: str = ev.path.clone()
+            j.events.push(ev)
+            fr_after_write(mut j, path)
+        }
+        a = a + 1u64
+    }
+    fr_collect_unreferenced(mut j, store)
+}
+
+priv fn fr_live_stuck(j: FileJournal, path: str) -> Option<Stuck> {
+    let i: u64 = 0u64
+    while i < j.stuck.len() {
+        if j.stuck[i].live && j.stuck[i].path == path {
+            return .Some(j.stuck[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn fr_settle_stuck(st: Stuck) -> (Stuck, bool) needs { std.sys.Fs } {
+    match st.sibling.clone() {
+        .Some(sib) => {
+            if fr_drop_sibling_if_redundant(st.path.clone(), sib.clone()) {
+                let updated = st.clone()
+                updated.sibling = .None
+                (updated, true)
+            } else {
+                (st.clone(), false)
+            }
+        }
+        .None => (st.clone(), true),
+    }
+}
+
+priv fn fr_retire(mut j: FileJournal, path: str) needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < j.stuck.len() {
+        if j.stuck[i].path == path {
+            let cur = j.stuck[i].clone()
+            cur.live = false
+            let settled = fr_settle_stuck(cur)
+            j.stuck[i] = settled.0
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn fr_copies(j: FileJournal, path: str, first: Option<str>) -> Vec<str> needs { std.sys.Fs } {
+    let copies = Vec.new<str>()
+    match first {
+        .Some(f) => copies.push(f.clone()),
+        .None => {}
+    }
+    let i: u64 = 0u64
+    while i < j.stuck.len() {
+        if j.stuck[i].path == path {
+            match j.stuck[i].sibling.clone() {
+                .Some(sib) => {
+                    if !ba_commands.jv.contains_str(copies.view_of(), sib.clone()) {
+                        match ba_commands.path.stat_nofollow(sib.clone()) {
+                            .Ok(_) => copies.push(sib),
+                            .Err(_) => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+    copies
+}
+
+priv fn fr_path_depth(p: str) -> u64 {
+    let n: u64 = p.len()
+    let depth: u64 = 0u64
+    let in_seg: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        if ba_commands.path.is_sep(p.byte(i)) {
+            if in_seg {
+                depth = depth + 1u64
+                in_seg = false
+            }
+        } else {
+            in_seg = true
+        }
+        i = i + 1u64
+    }
+    if in_seg {
+        depth = depth + 1u64
+    }
+    depth
+}
+
+priv fn fr_sort_dirs(mut dirs: Vec<str>) {
+    let n: u64 = dirs.len()
+    let k: u64 = 1u64
+    while k < n {
+        let key: str = dirs[k].clone()
+        let kd: u64 = fr_path_depth(key.clone())
+        let j: u64 = k
+        let go: bool = true
+        while j > 0u64 && go {
+            let pd: u64 = fr_path_depth(dirs[j - 1u64].clone())
+            if pd < kd {
+                dirs[j] = dirs[j - 1u64].clone()
+                j = j - 1u64
+            } else {
+                go = false
+            }
+        }
+        dirs[j] = key
+        k = k + 1u64
+    }
+}
+
+priv fn fr_restore_to(mut j: FileJournal, store: str, point: u64, force: bool, remove_new: bool) -> Result<Restored, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let entries = Vec.new<(u64, str, Result<Before, str>)>()
+    let ei: u64 = 0u64
+    while ei < j.events.len() {
+        let ev = j.events[ei].clone()
+        if ev.seq >= point {
+            let ev_res: Result<Before, str> = .Ok(ev.before.clone())
+            entries.push((ev.seq, ev.path.clone(), ev_res))
+        }
+        ei = ei + 1u64
+    }
+    let ui: u64 = 0u64
+    while ui < j.unkept.len() {
+        let un = j.unkept[ui].clone()
+        if un.seq >= point {
+            let un_res: Result<Before, str> = .Err(un.reason.clone())
+            entries.push((un.seq, un.path.clone(), un_res))
+        }
+        ui = ui + 1u64
+    }
+    entries.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } }
+    let seen = Vec.new<str>()
+    let targets = Vec.new<(str, Result<Before, str>, bool)>()
+    let ti: u64 = 0u64
+    while ti < entries.len() {
+        let path: str = entries[ti].1.clone()
+        if !ba_commands.jv.contains_str(seen.view_of(), path.clone()) {
+            seen.push(path.clone())
+            targets.push((path, entries[ti].2.clone(), false))
+        }
+        ti = ti + 1u64
+    }
+    let si: u64 = 0u64
+    while si < j.stuck.len() {
+        if j.stuck[si].live {
+            let path: str = j.stuck[si].path.clone()
+            if !ba_commands.jv.contains_str(seen.view_of(), path.clone()) {
+                seen.push(path.clone())
+                let stuck_res: Result<Before, str> = .Ok(j.stuck[si].before.clone())
+                targets.push((path, stuck_res, true))
+            }
+        }
+        si = si + 1u64
+    }
+    let report = Restored {
+        restored: Vec.new<str>(),
+        removed: Vec.new<str>(),
+        kept_new: Vec.new<str>(),
+        changed_outside: Vec.new<str>(),
+        not_restored: Vec.new<(str, str, Vec<str>)>(),
+    }
+    let steps = Vec.new<Step>()
+    let plan_dirs = Vec.new<str>()
+    let failures = Vec.new<Failure>()
+    let refuse: bool = false
+    let cap: u64 = std.u64.MAX
+    let latest_point: u64 = point
+    let p: u64 = 0u64
+    while p < targets.len() {
+        let path: str = targets[p].0.clone()
+        let before_res = targets[p].1.clone()
+        let stuck_only: bool = targets[p].2
+        let before: Before = match before_res {
+            .Ok(b) => b,
+            .Err(reason) => {
+                failures.push(Failure {
+                    path: path.clone(),
+                    reason: "its previous bytes were not kept: ${reason}",
+                    copies: Vec.new<str>(),
+                })
+                p = p + 1u64
+                continue
+            }
+        }
+        let live_opt = fr_live_stuck(j, path.clone())
+        let left_opt: Option<Stamp> = match live_opt {
+            .Some(st) => st.left.clone(),
+            .None => .None,
+        }
+        let now_opt: Option<Stamp> = fr_stamp_opt(path.clone())
+        if now_opt is .None {
+            if stuck_only {
+                p = p + 1u64
+                continue
+            }
+            if !force {
+                report.changed_outside.push(path.clone())
+                p = p + 1u64
+                continue
+            }
+        }
+        let now_candidate: Stamp = match now_opt {
+            .Some(v) => v,
+            .None => .Absent,
+        }
+        let left_same: bool = false
+        match left_opt {
+            .Some(lv) => {
+                if fr_stamp_same(now_candidate.clone(), lv) {
+                    left_same = true
+                }
+            }
+            .None => {}
+        }
+        let written_same: bool = false
+        if !stuck_only {
+            match j.written.get_cloned(path.clone()) {
+                .Some(last) => {
+                    if fr_stamp_same(now_candidate.clone(), last) {
+                        written_same = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !(left_same || written_same) {
+            if stuck_only {
+                p = p + 1u64
+                continue
+            }
+            if !force {
+                report.changed_outside.push(path.clone())
+                p = p + 1u64
+                continue
+            }
+        }
+        let now: Stamp = now_candidate
+        let before_absent: bool = match before.clone() {
+            .Absent { .. } => true,
+            _ => false,
+        }
+        if before_absent {
+            if !remove_new {
+                if !fr_stamp_is_absent(now.clone()) {
+                    report.kept_new.push(path.clone())
+                }
+                p = p + 1u64
+                continue
+            }
+            match before.clone() {
+                .Absent { dirs } => {
+                    let di: u64 = 0u64
+                    while di < dirs.len() {
+                        plan_dirs.push(dirs[di].clone())
+                        di = di + 1u64
+                    }
+                }
+                _ => {}
+            }
+            if fr_stamp_is_absent(now.clone()) {
+                p = p + 1u64
+                continue
+            }
+        }
+        let already_matches: bool = match before.clone() {
+            .Blob { hash, size } => {
+                let synthetic = Stamp.File { size: size, mtime_ns: 0i64, hash: hash }
+                fr_stamp_same(now.clone(), synthetic)
+            }
+            .Absent { .. } => false,
+        }
+        if already_matches {
+            p = p + 1u64
+            continue
+        }
+        let bw = fr_before_write(mut j, store, path.clone(), latest_point, refuse, cap)
+        match bw {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+        steps.push(Step { path: path.clone(), before: before.clone(), now: now.clone() })
+        p = p + 1u64
+    }
+    let st_i: u64 = 0u64
+    while st_i < steps.len() {
+        let step = steps[st_i].clone()
+        let path: str = step.path.clone()
+        let before: Before = step.before.clone()
+        let now: Stamp = step.now.clone()
+        let again_opt: Option<Stamp> = fr_stamp_opt(path.clone())
+        let still_same: bool = false
+        match again_opt {
+            .Some(again) => {
+                if fr_stamp_same(again, now.clone()) {
+                    still_same = true
+                }
+            }
+            .None => {
+                if fr_stamp_is_absent(now.clone()) {
+                    still_same = true
+                }
+            }
+        }
+        if !still_same {
+            report.changed_outside.push(path.clone())
+            st_i = st_i + 1u64
+            continue
+        }
+        let sibling: Option<str> = .None
+        let failed: bool = false
+        let fail_msg: str = ""
+        let before_kind_absent: bool = match before.clone() {
+            .Absent { .. } => true,
+            _ => false,
+        }
+        if before_kind_absent {
+            let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path.clone())
+            match rm {
+                .Ok(_) => {}
+                .Err(e) => {
+                    failed = true
+                    fail_msg = fr_io_msg("remove", path.clone(), e)
+                }
+            }
+        } else {
+            let hash_val: str = match before.clone() {
+                .Blob { hash, .. } => hash,
+                _ => "",
+            }
+            if in_place(path.clone()) {
+                let src_blob: str = ba_commands.path.join(store, hash_val.clone())
+                let cp = fr_copy_in_place(path.clone(), src_blob)
+                match cp {
+                    .Ok(_) => {}
+                    .Err(pair) => {
+                        failed = true
+                        fail_msg = pair.0.clone()
+                        sibling = pair.1.clone()
+                    }
+                }
+            } else {
+                let tmp: str = fr_temp_beside(path.clone(), "restore")
+                let io_err: Option<std.sys.IoError> = .None
+                match ba_commands.path.parent(path.clone()) {
+                    .Some(par) => {
+                        if par.len() > 0u64 {
+                            let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(par)
+                            match mk {
+                                .Ok(_) => {}
+                                .Err(e) => {
+                                    io_err = .Some(e)
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                if io_err is .None {
+                    let src_blob: str = ba_commands.path.join(store, hash_val.clone())
+                    let cp: Result<u64, std.sys.IoError> = try std.sys.Fs.copy_file(src_blob, tmp.clone())
+                    match cp {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            io_err = .Some(e)
+                        }
+                    }
+                }
+                if io_err is .None {
+                    let rp = replace_file(tmp.clone(), path.clone())
+                    match rp {
+                        .Ok(_) => {}
+                        .Err(e) => {
+                            io_err = .Some(e)
+                        }
+                    }
+                }
+                match io_err {
+                    .Some(e) => {
+                        ba_commands.path.remove_quiet(tmp.clone())
+                        failed = true
+                        fail_msg = fr_io_msg("restore", path.clone(), e)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        if !failed {
+            fr_after_write(mut j, path.clone())
+            fr_retire(mut j, path.clone())
+            match before.clone() {
+                .Absent { .. } => report.removed.push(path.clone()),
+                .Blob { .. } => report.restored.push(path.clone()),
+            }
+        } else {
+            let kept_opt: Option<str> = match sibling.clone() {
+                .Some(s) => .Some(s),
+                .None => match before.clone() {
+                    .Blob { hash, .. } => .Some(ba_commands.path.join(store, hash)),
+                    .Absent { .. } => .None,
+                },
+            }
+            fr_retire(mut j, path.clone())
+            let copies = fr_copies(j, path.clone(), kept_opt)
+            failures.push(Failure {
+                path: path.clone(),
+                reason: fail_msg.clone(),
+                copies: copies,
+            })
+            let left_opt: Option<Stamp> = fr_stamp_opt(path.clone())
+            j.stuck.push(Stuck {
+                path: path.clone(),
+                before: before.clone(),
+                left: left_opt,
+                sibling: sibling.clone(),
+                live: true,
+            })
+        }
+        st_i = st_i + 1u64
+    }
+    fr_sort_dirs(mut plan_dirs)
+    let di: u64 = 0u64
+    while di < plan_dirs.len() {
+        if di == 0u64 || plan_dirs[di] != plan_dirs[di - 1u64] {
+            ba_commands.path.remove_quiet(plan_dirs[di].clone())
+        }
+        di = di + 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < failures.len() {
+        let fl = failures[fi].clone()
+        report.not_restored.push((fl.path.clone(), fl.reason.clone(), fl.copies.clone()))
+        fi = fi + 1u64
+    }
+    .Ok(report)
+}
+
+priv fn fr_prune_before(mut j: FileJournal, store: str, oldest: Option<u64>) needs { std.sys.Fs } {
+    let point_opt: Option<u64> = match oldest {
+        .Some(p) => .Some(p),
+        .None => if !j.stuck.is_empty() { .Some(std.u64.MAX) } else { .None },
+    }
+    let point: u64 = match point_opt {
+        .Some(p) => p,
+        .None => {
+            if !j.events.is_empty() || !j.unkept.is_empty() || j.stored_bytes > 0u64 {
+                ba_commands.path.remove_tree_quiet(store.clone())
+            }
+            j.events = Vec.new<JournalEntry>()
+            j.written = std.BTreeMap.new<str, Stamp>()
+            j.unkept = Vec.new<Unkept>()
+            j.stuck = Vec.new<Stuck>()
+            j.stored_bytes = 0u64
+            return
+        }
+    }
+    let before: u64 = j.events.len() + j.unkept.len()
+    let kept_events = Vec.new<JournalEntry>()
+    let ei: u64 = 0u64
+    while ei < j.events.len() {
+        let ev = j.events[ei].clone()
+        if ev.seq >= point {
+            kept_events.push(ev)
+        }
+        ei = ei + 1u64
+    }
+    j.events = kept_events
+    let kept_unkept = Vec.new<Unkept>()
+    let ui: u64 = 0u64
+    while ui < j.unkept.len() {
+        let un = j.unkept[ui].clone()
+        if un.seq >= point {
+            kept_unkept.push(un)
+        }
+        ui = ui + 1u64
+    }
+    j.unkept = kept_unkept
+    if j.events.len() + j.unkept.len() == before {
+        return
+    }
+    fr_collect_unreferenced(mut j, store)
+}
+
+priv fn fr_clear(mut j: FileJournal, store: str) needs { std.sys.Fs } {
+    ba_commands.path.remove_tree_quiet(store.clone())
+    j.events = Vec.new<JournalEntry>()
+    j.written = std.BTreeMap.new<str, Stamp>()
+    j.unkept = Vec.new<Unkept>()
+    j.stuck = Vec.new<Stuck>()
+    j.stored_bytes = 0u64
+}
+
+pub fn FileJournal.blobs(j: FileJournal) -> Vec<str> {
+    let named = Vec.new<str>()
+    let ei: u64 = 0u64
+    while ei < j.events.len() {
+        match j.events[ei].before.clone() {
+            .Blob { hash, .. } => fr_push_unique(mut named, hash),
+            .Absent { .. } => {}
+        }
+        ei = ei + 1u64
+    }
+    let si: u64 = 0u64
+    while si < j.stuck.len() {
+        match j.stuck[si].before.clone() {
+            .Blob { hash, .. } => fr_push_unique(mut named, hash),
+            .Absent { .. } => {}
+        }
+        si = si + 1u64
+    }
+    ba_commands.jv.sort_strs(mut named)
+    named
+}
+
+pub fn FileJournal.is_empty(j: FileJournal) -> bool {
+    j.events.is_empty() && j.unkept.is_empty() && j.stuck.is_empty()
+}
+
+pub fn FileJournal.has_stuck(j: FileJournal) -> bool {
+    let i: u64 = 0u64
+    while i < j.stuck.len() {
+        if j.stuck[i].live {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn FileJournal.end_session(mut j: FileJournal) needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < j.stuck.len() {
+        let cur = j.stuck[i].clone()
+        let settled = fr_settle_stuck(cur)
+        j.stuck[i] = settled.0
+        i = i + 1u64
+    }
+}
+
+priv fn fr_copy_store(j: FileJournal, src_store: str, dst_store: str) -> Result<(), str> needs { std.sys.Fs } {
+    let hashes = FileJournal.blobs(j)
+    let i: u64 = 0u64
+    while i < hashes.len() {
+        let hash: str = hashes[i].clone()
+        let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dst_store)
+        match mk {
+            .Ok(_) => {}
+            .Err(e) => return .Err("create ${dst_store}: ${e}"),
+        }
+        let src: str = ba_commands.path.join(src_store, hash.clone())
+        let dst: str = ba_commands.path.join(dst_store, hash.clone())
+        let cp: Result<u64, std.sys.IoError> = try std.sys.Fs.copy_file(src, dst)
+        match cp {
+            .Ok(_) => {}
+            .Err(e) => return .Err("copy kept file state ${hash}: ${e}"),
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// JSON serialization (snapshot manifest "files" entry)
+// ---------------------------------------------------------------------------
+
+priv fn fr_before_to_json(before: Before) -> std.json.Value {
+    match before {
+        .Absent { dirs } => {
+            let arr = ba_commands.jv.arr()
+            let i: u64 = 0u64
+            while i < dirs.len() {
+                ba_commands.jv.push(mut arr, ba_commands.jv.str_v(dirs[i].clone()))
+                i = i + 1u64
+            }
+            let inner = ba_commands.jv.obj()
+            ba_commands.jv.set(mut inner, "dirs", arr)
+            let out = ba_commands.jv.obj()
+            ba_commands.jv.set(mut out, "Absent", inner)
+            out
+        }
+        .Blob { hash, size } => {
+            let inner = ba_commands.jv.obj()
+            ba_commands.jv.set(mut inner, "hash", ba_commands.jv.str_v(hash.clone()))
+            ba_commands.jv.set(mut inner, "size", ba_commands.jv.u64_v(size))
+            let out = ba_commands.jv.obj()
+            ba_commands.jv.set(mut out, "Blob", inner)
+            out
+        }
+    }
+}
+
+priv fn fr_stamp_to_json(stamp: Stamp) -> std.json.Value {
+    match stamp {
+        .Absent => .Str { value: "Absent" },
+        .File { size, mtime_ns, hash } => {
+            let inner = ba_commands.jv.obj()
+            ba_commands.jv.set(mut inner, "size", ba_commands.jv.u64_v(size))
+            ba_commands.jv.set(mut inner, "mtime_ns", ba_commands.jv.i64_v(mtime_ns))
+            ba_commands.jv.set(mut inner, "hash", ba_commands.jv.str_v(hash.clone()))
+            let out = ba_commands.jv.obj()
+            ba_commands.jv.set(mut out, "File", inner)
+            out
+        }
+    }
+}
+
+priv fn fr_opt_stamp_to_json(s: Option<Stamp>) -> std.json.Value {
+    match s {
+        .Some(v) => fr_stamp_to_json(v),
+        .None => .Null,
+    }
+}
+
+priv fn fr_opt_str_json(s: Option<str>) -> std.json.Value {
+    match s {
+        .Some(v) => ba_commands.jv.str_v(v),
+        .None => .Null,
+    }
+}
+
+priv fn fr_to_json(j: FileJournal) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "next_seq", ba_commands.jv.u64_v(j.next_seq))
+    let ev_list = ba_commands.jv.arr()
+    let ei: u64 = 0u64
+    while ei < j.events.len() {
+        let e = j.events[ei].clone()
+        let eo = ba_commands.jv.obj()
+        ba_commands.jv.set(mut eo, "seq", ba_commands.jv.u64_v(e.seq))
+        ba_commands.jv.set(mut eo, "path", ba_commands.jv.str_v(e.path.clone()))
+        ba_commands.jv.set(mut eo, "before", fr_before_to_json(e.before.clone()))
+        ba_commands.jv.push(mut ev_list, eo)
+        ei = ei + 1u64
+    }
+    ba_commands.jv.set(mut o, "events", ev_list)
+    let wo = ba_commands.jv.obj()
+    let w_pairs = j.written.entries_cloned()
+    let wi: u64 = 0u64
+    while wi < w_pairs.len() {
+        let key: str = w_pairs[wi].0.clone()
+        let st: Stamp = w_pairs[wi].1.clone()
+        ba_commands.jv.set(mut wo, key, fr_stamp_to_json(st))
+        wi = wi + 1u64
+    }
+    ba_commands.jv.set(mut o, "written", wo)
+    let un_list = ba_commands.jv.arr()
+    let ui: u64 = 0u64
+    while ui < j.unkept.len() {
+        let un = j.unkept[ui].clone()
+        let uo = ba_commands.jv.obj()
+        ba_commands.jv.set(mut uo, "seq", ba_commands.jv.u64_v(un.seq))
+        ba_commands.jv.set(mut uo, "path", ba_commands.jv.str_v(un.path.clone()))
+        ba_commands.jv.set(mut uo, "reason", ba_commands.jv.str_v(un.reason.clone()))
+        ba_commands.jv.push(mut un_list, uo)
+        ui = ui + 1u64
+    }
+    ba_commands.jv.set(mut o, "unkept", un_list)
+    let st_list = ba_commands.jv.arr()
+    let si: u64 = 0u64
+    while si < j.stuck.len() {
+        let sk = j.stuck[si].clone()
+        let so = ba_commands.jv.obj()
+        ba_commands.jv.set(mut so, "path", ba_commands.jv.str_v(sk.path.clone()))
+        ba_commands.jv.set(mut so, "before", fr_before_to_json(sk.before.clone()))
+        ba_commands.jv.set(mut so, "left", fr_opt_stamp_to_json(sk.left.clone()))
+        ba_commands.jv.set(mut so, "sibling", fr_opt_str_json(sk.sibling.clone()))
+        ba_commands.jv.set(mut so, "live", ba_commands.jv.bool_v(sk.live))
+        ba_commands.jv.push(mut st_list, so)
+        si = si + 1u64
+    }
+    ba_commands.jv.set(mut o, "stuck", st_list)
+    ba_commands.jv.set(mut o, "stored_bytes", ba_commands.jv.u64_v(j.stored_bytes))
+    o
+}
+
+priv fn fr_parse_before(v: std.json.Value) -> Result<Before, str> {
+    if !v.is_object() {
+        return .Err("Before must be a JSON object")
+    }
+    match ba_commands.jv.get(v.clone(), "Absent") {
+        .Some(inner) => {
+            let dirs_val = match ba_commands.jv.get(inner.clone(), "dirs") {
+                .Some(d) => d,
+                .None => return .Err("Before.Absent missing dirs"),
+            }
+            if !dirs_val.is_array() {
+                return .Err("Before.Absent.dirs must be a list")
+            }
+            let items = ba_commands.jv.items(dirs_val)
+            let dirs = Vec.new<str>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].as_str() {
+                    .Some(s) => dirs.push(s),
+                    .None => return .Err("Before.Absent.dirs must contain strings"),
+                }
+                i = i + 1u64
+            }
+            return .Ok(.Absent { dirs: dirs })
+        }
+        .None => {}
+    }
+    match ba_commands.jv.get(v.clone(), "Blob") {
+        .Some(inner) => {
+            let hash: str = match ba_commands.jv.str_at(inner.clone(), "hash") {
+                .Some(h) => h,
+                .None => return .Err("Before.Blob missing hash"),
+            }
+            let size: u64 = match ba_commands.jv.u64_at(inner.clone(), "size") {
+                .Some(s) => s,
+                .None => return .Err("Before.Blob missing size"),
+            }
+            return .Ok(.Blob { hash: hash, size: size })
+        }
+        .None => {}
+    }
+    .Err("unknown Before variant")
+}
+
+priv fn fr_parse_stamp(v: std.json.Value) -> Result<Stamp, str> {
+    if v.is_str() {
+        match v.clone().as_str() {
+            .Some(s) => {
+                if s == "Absent" {
+                    return .Ok(.Absent)
+                }
+                return .Err("unknown Stamp variant")
+            }
+            .None => return .Err("invalid Stamp value"),
+        }
+    }
+    match ba_commands.jv.get(v.clone(), "File") {
+        .Some(inner) => {
+            let size: u64 = match ba_commands.jv.u64_at(inner.clone(), "size") {
+                .Some(s) => s,
+                .None => return .Err("Stamp.File missing size"),
+            }
+            let mtime_ns: i64 = match ba_commands.jv.i64_at(inner.clone(), "mtime_ns") {
+                .Some(m) => m,
+                .None => return .Err("Stamp.File missing mtime_ns"),
+            }
+            let hash: str = match ba_commands.jv.str_at(inner.clone(), "hash") {
+                .Some(h) => h,
+                .None => return .Err("Stamp.File missing hash"),
+            }
+            return .Ok(.File { size: size, mtime_ns: mtime_ns, hash: hash })
+        }
+        .None => {}
+    }
+    .Err("unknown Stamp variant")
+}
+priv fn fr_parse_entry(v: std.json.Value) -> Result<JournalEntry, str> {
+    let seq: u64 = match ba_commands.jv.u64_at(v.clone(), "seq") {
+        .Some(n) => n,
+        .None => return .Err("file journal event missing seq"),
+    }
+    let path: str = match ba_commands.jv.str_at(v.clone(), "path") {
+        .Some(p) => p,
+        .None => return .Err("file journal event missing path"),
+    }
+    let before_val = match ba_commands.jv.get(v.clone(), "before") {
+        .Some(b) => b,
+        .None => return .Err("file journal event missing before"),
+    }
+    let before_res = fr_parse_before(before_val)
+    let before: Before = match before_res {
+        .Ok(b) => b,
+        .Err(msg) => return .Err(msg),
+    }
+    .Ok(JournalEntry { seq: seq, path: path, before: before })
+}
+
+priv fn fr_parse_unkept(v: std.json.Value) -> Result<Unkept, str> {
+    let seq: u64 = match ba_commands.jv.u64_at(v.clone(), "seq") {
+        .Some(n) => n,
+        .None => return .Err("file journal unkept missing seq"),
+    }
+    let path: str = match ba_commands.jv.str_at(v.clone(), "path") {
+        .Some(p) => p,
+        .None => return .Err("file journal unkept missing path"),
+    }
+    let reason: str = match ba_commands.jv.str_at(v.clone(), "reason") {
+        .Some(r) => r,
+        .None => return .Err("file journal unkept missing reason"),
+    }
+    .Ok(Unkept { seq: seq, path: path, reason: reason })
+}
+
+priv fn fr_parse_stuck(v: std.json.Value) -> Result<Stuck, str> {
+    let path: str = match ba_commands.jv.str_at(v.clone(), "path") {
+        .Some(p) => p,
+        .None => return .Err("file journal stuck missing path"),
+    }
+    let before_val = match ba_commands.jv.get(v.clone(), "before") {
+        .Some(b) => b,
+        .None => return .Err("file journal stuck missing before"),
+    }
+    let before: Before = match fr_parse_before(before_val) {
+        .Ok(b) => b,
+        .Err(msg) => return .Err(msg),
+    }
+    let left: Option<Stamp> = match ba_commands.jv.get(v.clone(), "left") {
+        .Some(lv) => {
+            if lv.is_null() {
+                .None
+            } else {
+                match fr_parse_stamp(lv) {
+                    .Ok(s) => .Some(s),
+                    .Err(msg) => return .Err(msg),
+                }
+            }
+        }
+        .None => .None,
+    }
+    let sibling: Option<str> = match ba_commands.jv.get(v.clone(), "sibling") {
+        .Some(sv) => {
+            if sv.is_null() {
+                .None
+            } else {
+                match sv.as_str() {
+                    .Some(s) => .Some(s),
+                    .None => return .Err("file journal stuck sibling must be a string or null"),
+                }
+            }
+        }
+        .None => .None,
+    }
+    let live: bool = match ba_commands.jv.bool_at(v.clone(), "live") {
+        .Some(b) => b,
+        .None => return .Err("file journal stuck missing live"),
+    }
+    .Ok(Stuck { path: path, before: before, left: left, sibling: sibling, live: live })
+}
+
+priv fn fr_from_json(v: std.json.Value) -> Result<FileJournal, str> {
+    if !v.is_object() {
+        return .Err("file journal must be a JSON object")
+    }
+    let j = fr_new()
+    match ba_commands.jv.u64_at(v.clone(), "next_seq") {
+        .Some(n) => j.next_seq = n,
+        .None => {}
+    }
+    match ba_commands.jv.get(v.clone(), "events") {
+        .Some(ev) => {
+            if !ev.is_array() {
+                return .Err("file journal events must be a list")
+            }
+            let items = ba_commands.jv.items(ev)
+            let i: u64 = 0u64
+            while i < items.len() {
+                match fr_parse_entry(items[i].clone()) {
+                    .Ok(e) => j.events.push(e),
+                    .Err(msg) => return .Err(msg),
+                }
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    match ba_commands.jv.get(v.clone(), "written") {
+        .Some(wv) => {
+            if !wv.is_object() {
+                return .Err("file journal written must be an object")
+            }
+            let pairs = ba_commands.jv.entries(wv)
+            let i: u64 = 0u64
+            while i < pairs.len() {
+                let st_res = fr_parse_stamp(pairs[i].1.clone())
+                let st: Stamp = match st_res {
+                    .Ok(s) => s,
+                    .Err(msg) => return .Err(msg),
+                }
+                j.written.insert(pairs[i].0.clone(), st)
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    match ba_commands.jv.get(v.clone(), "unkept") {
+        .Some(uv) => {
+            if !uv.is_array() {
+                return .Err("file journal unkept must be a list")
+            }
+            let items = ba_commands.jv.items(uv)
+            let i: u64 = 0u64
+            while i < items.len() {
+                match fr_parse_unkept(items[i].clone()) {
+                    .Ok(u) => j.unkept.push(u),
+                    .Err(msg) => return .Err(msg),
+                }
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    match ba_commands.jv.get(v.clone(), "stuck") {
+        .Some(sv) => {
+            if !sv.is_array() {
+                return .Err("file journal stuck must be a list")
+            }
+            let items = ba_commands.jv.items(sv)
+            let i: u64 = 0u64
+            while i < items.len() {
+                match fr_parse_stuck(items[i].clone()) {
+                    .Ok(s) => j.stuck.push(s),
+                    .Err(msg) => return .Err(msg),
+                }
+                i = i + 1u64
+            }
+        }
+        .None => {}
+    }
+    match ba_commands.jv.u64_at(v.clone(), "stored_bytes") {
+        .Some(n) => j.stored_bytes = n,
+        .None => {}
+    }
+    .Ok(j)
+}
+
+priv fn fr_restored_to_json(r: Restored) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    if r.restored.len() > 0u64 {
+        ba_commands.jv.set(mut o, "restored", ba_commands.jv.str_list_v(r.restored.view_of()))
+    }
+    if r.removed.len() > 0u64 {
+        ba_commands.jv.set(mut o, "removed", ba_commands.jv.str_list_v(r.removed.view_of()))
+    }
+    if r.kept_new.len() > 0u64 {
+        ba_commands.jv.set(mut o, "kept_new", ba_commands.jv.str_list_v(r.kept_new.view_of()))
+    }
+    if r.changed_outside.len() > 0u64 {
+        ba_commands.jv.set(mut o, "changed_outside", ba_commands.jv.str_list_v(r.changed_outside.view_of()))
+    }
+    if r.not_restored.len() > 0u64 {
+        let nlist = ba_commands.jv.arr()
+        for i in 0..r.not_restored.len() {
+            let entry = r.not_restored[i].clone()
+            let row = ba_commands.jv.obj()
+            ba_commands.jv.set(mut row, "path", ba_commands.jv.str_v(entry.0.clone()))
+            ba_commands.jv.set(mut row, "reason", ba_commands.jv.str_v(entry.1.clone()))
+            if entry.2.len() > 0u64 {
+                ba_commands.jv.set(mut row, "kept", ba_commands.jv.str_v(entry.2[0].clone()))
+                if entry.2.len() > 1u64 {
+                    ba_commands.jv.set(mut row, "copies", ba_commands.jv.str_list_v(entry.2.view_of()))
+                }
+            }
+            ba_commands.jv.push(mut nlist, row)
+        }
+        ba_commands.jv.set(mut o, "not_restored", nlist)
+    }
+    o
+}
+
+// ---------------------------------------------------------------------------
+// Public companion methods and free-function aliases
+// ---------------------------------------------------------------------------
+
+pub fn FileJournal.new() -> FileJournal {
+    fr_new()
+}
+
+pub fn new() -> FileJournal {
+    fr_new()
+}
+
+pub fn FileJournal.next_seq(j: FileJournal) -> u64 {
+    fr_next_seq(j)
+}
+
+pub fn next_seq(j: FileJournal) -> u64 {
+    fr_next_seq(j)
+}
+
+pub fn FileJournal.stored_bytes(j: FileJournal) -> u64 {
+    fr_stored_bytes(j)
+}
+
+pub fn stored_bytes(j: FileJournal) -> u64 {
+    fr_stored_bytes(j)
+}
+
+pub fn FileJournal.touched_since(j: FileJournal, point: u64) -> bool {
+    fr_touched_since(j, point)
+}
+
+pub fn touched_since(j: FileJournal, point: u64) -> bool {
+    fr_touched_since(j, point)
+}
+
+pub fn FileJournal.before_write(mut j: FileJournal, store: str, path: str, point: u64, refuse: bool, cap: u64) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fr_before_write(mut j, store, path, point, refuse, cap)
+}
+
+pub fn before_write(mut j: FileJournal, store: str, path: str, point: u64, refuse: bool, cap: u64) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fr_before_write(mut j, store, path, point, refuse, cap)
+}
+
+pub fn FileJournal.after_write(mut j: FileJournal, key: str) needs { std.sys.Fs } {
+    fr_after_write(mut j, key)
+}
+
+pub fn after_write(mut j: FileJournal, key: str) needs { std.sys.Fs } {
+    fr_after_write(mut j, key)
+}
+
+pub fn FileJournal.abandon_since(mut j: FileJournal, store: str, point: u64) needs { std.sys.Fs } {
+    fr_abandon_since(mut j, store, point)
+}
+
+pub fn abandon_since(mut j: FileJournal, store: str, point: u64) needs { std.sys.Fs } {
+    fr_abandon_since(mut j, store, point)
+}
+
+pub fn FileJournal.restore_to(mut j: FileJournal, store: str, point: u64, force: bool) -> Result<Restored, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fr_restore_to(mut j, store, point, force, false)
+}
+
+pub fn restore_to(mut j: FileJournal, store: str, point: u64, force: bool) -> Result<Restored, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fr_restore_to(mut j, store, point, force, false)
+}
+
+pub fn FileJournal.restore_to_with(mut j: FileJournal, store: str, point: u64, force: bool, remove_new: bool) -> Result<Restored, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fr_restore_to(mut j, store, point, force, remove_new)
+}
+
+pub fn restore_to_with(mut j: FileJournal, store: str, point: u64, force: bool, remove_new: bool) -> Result<Restored, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fr_restore_to(mut j, store, point, force, remove_new)
+}
+
+pub fn FileJournal.prune_before(mut j: FileJournal, store: str, oldest: Option<u64>) needs { std.sys.Fs } {
+    fr_prune_before(mut j, store, oldest)
+}
+
+pub fn prune_before(mut j: FileJournal, store: str, oldest: Option<u64>) needs { std.sys.Fs } {
+    fr_prune_before(mut j, store, oldest)
+}
+
+pub fn FileJournal.clear(mut j: FileJournal, store: str) needs { std.sys.Fs } {
+    fr_clear(mut j, store)
+}
+
+pub fn clear(mut j: FileJournal, store: str) needs { std.sys.Fs } {
+    fr_clear(mut j, store)
+}
+
+pub fn FileJournal.copy_store(j: FileJournal, src_store: str, dst_store: str) -> Result<(), str> needs { std.sys.Fs } {
+    fr_copy_store(j, src_store, dst_store)
+}
+
+pub fn copy_store(j: FileJournal, src_store: str, dst_store: str) -> Result<(), str> needs { std.sys.Fs } {
+    fr_copy_store(j, src_store, dst_store)
+}
+
+pub fn FileJournal.to_json(j: FileJournal) -> std.json.Value {
+    fr_to_json(j)
+}
+
+pub fn to_json(j: FileJournal) -> std.json.Value {
+    fr_to_json(j)
+}
+
+pub fn FileJournal.from_json(v: std.json.Value) -> Result<FileJournal, str> {
+    fr_from_json(v)
+}
+
+pub fn from_json(v: std.json.Value) -> Result<FileJournal, str> {
+    fr_from_json(v)
+}
+
+pub fn Restored.to_json(r: Restored) -> std.json.Value {
+    fr_restored_to_json(r)
+}
+
+pub fn Restored.is_empty(r: Restored) -> bool {
+    r.restored.is_empty() && r.removed.is_empty() && r.kept_new.is_empty() && r.changed_outside.is_empty() && r.not_restored.is_empty()
+}
+
+pub fn Restored.changed_paths(r: Restored) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < r.restored.len() {
+        out.push(r.restored[i].clone())
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < r.removed.len() {
+        out.push(r.removed[j].clone())
+        j = j + 1u64
+    }
+    out
+}

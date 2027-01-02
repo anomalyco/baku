@@ -1,0 +1,672 @@
+namespace ba_blend
+
+// Build the procedural material node graph for Blender 5.3.
+//
+// The graph wires Noise Texture Fac through Color Ramp and Bump into the
+// Principled BSDF Normal input, then connects the BSDF to the Material Output.
+
+/// Procedural material parameters.
+pub struct WriterShader {
+    /// Material ID name.
+    pub name: str = "Material"
+    /// Linear RGBA base color of the Principled BSDF.
+    pub base_color: [f32; 4] = [0.8f32, 0.8f32, 0.8f32, 1.0f32]
+    /// Principled BSDF roughness factor.
+    pub roughness: f32 = 0.5f32
+    /// Principled BSDF metallic factor.
+    pub metallic: f32 = 0.0f32
+    /// Linear RGB and multiplier of the Principled emission sockets.
+    pub emission_color: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    pub emission_strength: f32 = 0.0f32
+    /// Principled transmission weight.
+    pub transmission: f32 = 0.0f32
+    /// Bump node strength.
+    pub bump_strength: f32 = 1.0f32
+    /// Noise Texture scale.
+    pub noise_scale: f32 = 5.0f32
+}
+
+pub fn WriterShader.default() -> WriterShader {
+    WriterShader {
+        name: "Material"
+        base_color: [0.8f32, 0.8f32, 0.8f32, 1.0f32]
+        roughness: 0.5f32
+        metallic: 0.0f32
+        emission_color: [1.0f32, 1.0f32, 1.0f32]
+        emission_strength: 0.0f32
+        transmission: 0.0f32
+        bump_strength: 1.0f32
+        noise_scale: 5.0f32
+    }
+}
+
+priv const wrs_NODE_OUTPUT: u64 = 0u64
+priv const wrs_NODE_PRINCIPLED: u64 = 1u64
+priv const wrs_NODE_NOISE: u64 = 2u64
+priv const wrs_NODE_RAMP: u64 = 3u64
+priv const wrs_NODE_BUMP: u64 = 4u64
+
+priv const wrs_SOCK_COLLAPSED: i32 = 64i32
+priv const wrs_SOCK_IS_LINKED: i32 = 4i32
+priv const wrs_SOCK_HIDE_VALUE: i32 = 128i32
+
+priv const wrs_SV_FLOAT: i32 = 1i32
+priv const wrs_SV_COLOR: i32 = 2i32
+priv const wrs_SV_VECTOR: i32 = 3i32
+
+@derive(Copy, Show)
+priv struct wrs_SocketValue {
+    kind: i32 = 0i32
+    subtype: i32 = 0i32
+    value: f32 = 0.0f32
+    min: f32 = 0.0f32
+    max: f32 = 0.0f32
+    color: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn wrs_SocketValue.default() -> wrs_SocketValue {
+    wrs_SocketValue {}
+}
+
+priv fn wrs_sv_float(subtype: i32, value: f32, min: f32, max: f32) -> wrs_SocketValue {
+    wrs_SocketValue {
+        kind: wrs_SV_FLOAT
+        subtype: subtype
+        value: value
+        min: min
+        max: max
+        color: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv fn wrs_sv_factor(value: f32) -> wrs_SocketValue {
+    wrs_sv_float(15i32, value, 0.0f32, 1.0f32)
+}
+
+priv fn wrs_sv_color(value: [f32; 4]) -> wrs_SocketValue {
+    wrs_SocketValue {
+        kind: wrs_SV_COLOR
+        subtype: 0i32
+        value: 0.0f32
+        min: 0.0f32
+        max: 0.0f32
+        color: value
+    }
+}
+
+priv fn wrs_sv_vector() -> wrs_SocketValue {
+    wrs_SocketValue {
+        kind: wrs_SV_VECTOR
+        subtype: 0i32
+        value: 0.0f32
+        min: 0.0f32
+        max: 0.0f32
+        color: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+priv struct wrs_SocketSpec {
+    identifier: str = ""
+    name: str = ""
+    ty: i32 = 0i32
+    flag: i32 = 0i32
+    limit: i32 = 0i32
+    in_out: i32 = 0i32
+    idname: str = ""
+    has_value: bool = false
+    value: wrs_SocketValue = wrs_SocketValue.default()
+    has_link: bool = false
+    link: u64 = 0u64
+}
+
+priv fn wrs_socket_input(identifier: str, name: str, ty: i32, idname: str) -> wrs_SocketSpec {
+    wrs_SocketSpec {
+        identifier: identifier.clone()
+        name: name.clone()
+        ty: ty
+        flag: wrs_SOCK_COLLAPSED
+        limit: 1i32
+        in_out: 1i32
+        idname: idname.clone()
+    }
+}
+
+priv fn wrs_socket_output(identifier: str, name: str, ty: i32, idname: str) -> wrs_SocketSpec {
+    wrs_SocketSpec {
+        identifier: identifier.clone()
+        name: name.clone()
+        ty: ty
+        flag: wrs_SOCK_COLLAPSED
+        limit: 4095i32
+        in_out: 2i32
+        idname: idname.clone()
+    }
+}
+
+priv fn wrs_SocketSpec.hide(mut s: wrs_SocketSpec) {
+    s.flag = s.flag | wrs_SOCK_HIDE_VALUE
+}
+
+priv fn wrs_SocketSpec.link_to(mut s: wrs_SocketSpec, link_id: u64) {
+    s.flag = s.flag | wrs_SOCK_IS_LINKED
+    s.has_link = true
+    s.link = link_id
+}
+
+priv fn wrs_SocketSpec.link_none(mut s: wrs_SocketSpec) {
+    s.flag = s.flag | wrs_SOCK_IS_LINKED
+    s.has_link = false
+}
+
+priv fn wrs_SocketSpec.set_value(mut s: wrs_SocketSpec, value: wrs_SocketValue) {
+    s.has_value = true
+    s.value = value
+}
+
+priv fn wrs_in_value(identifier: str, name: str, ty: i32, idname: str, value: wrs_SocketValue) -> wrs_SocketSpec {
+    let s = wrs_socket_input(identifier, name, ty, idname)
+    s.set_value(value)
+    s
+}
+
+priv fn wrs_out_value(identifier: str, name: str, ty: i32, idname: str, value: wrs_SocketValue) -> wrs_SocketSpec {
+    let s = wrs_socket_output(identifier, name, ty, idname)
+    s.set_value(value)
+    s
+}
+
+priv fn wrs_out_linked(identifier: str, name: str, ty: i32, idname: str) -> wrs_SocketSpec {
+    let s = wrs_socket_output(identifier, name, ty, idname)
+    s.link_none()
+    s
+}
+
+priv fn wrs_scalar_spec(name: str, value: f32) -> wrs_SocketSpec {
+    wrs_in_value(name, name, 0i32, "NodeSocketFloat", wrs_sv_float(0i32, value, 0.0f32, std.f32.MAX))
+}
+
+priv fn wrs_factor_spec(name: str, value: f32) -> wrs_SocketSpec {
+    wrs_in_value(name, name, 0i32, "NodeSocketFloatFactor", wrs_sv_factor(value))
+}
+
+priv struct wrs_NodeSpec {
+    name: str = ""
+    idname: str = ""
+    ty: i32 = 0i32
+    flag: i32 = 0i32
+    identifier: i32 = 0i32
+    ui_order: i32 = 0i32
+    custom1: i32 = 0i32
+    custom2: i32 = 0i32
+    location: [f32; 2] = [0.0f32, 0.0f32]
+    width: f32 = 0.0f32
+    height: f32 = 0.0f32
+}
+
+priv fn wrs_node_spec(index: u64) -> wrs_NodeSpec {
+    let s = wrs_NodeSpec {}
+    if index == wrs_NODE_OUTPUT {
+        s.name = "Material Output"
+        s.idname = "ShaderNodeOutputMaterial"
+        s.ty = 124i32
+        s.flag = 65603i32
+        s.identifier = 156502014i32
+        s.ui_order = 0i32
+        s.custom1 = 0i32
+        s.custom2 = 0i32
+        s.location = [200.0f32, 100.0f32]
+        s.width = 140.0f32
+        s.height = 100.0f32
+    } else if index == wrs_NODE_PRINCIPLED {
+        s.name = "Principled BSDF"
+        s.idname = "ShaderNodeBsdfPrincipled"
+        s.ty = 193i32
+        s.flag = 65555i32
+        s.identifier = 132449552i32
+        s.ui_order = 0i32
+        s.custom1 = 4i32
+        s.custom2 = 6i32
+        s.location = [-200.0f32, 100.0f32]
+        s.width = 240.0f32
+        s.height = 100.0f32
+    } else if index == wrs_NODE_NOISE {
+        s.name = "Noise Texture"
+        s.idname = "ShaderNodeTexNoise"
+        s.ty = 150i32
+        s.flag = 65539i32
+        s.identifier = 366850414i32
+        s.ui_order = 3i32
+        s.custom1 = 0i32
+        s.custom2 = 0i32
+        s.location = [-900.0f32, 100.0f32]
+        s.width = 160.0f32
+        s.height = 100.0f32
+    } else if index == wrs_NODE_RAMP {
+        s.name = "Color Ramp"
+        s.idname = "ShaderNodeValToRGB"
+        s.ty = 104i32
+        s.flag = 65539i32
+        s.identifier = 89400484i32
+        s.ui_order = 4i32
+        s.custom1 = 0i32
+        s.custom2 = 0i32
+        s.location = [-600.0f32, 100.0f32]
+        s.width = 240.0f32
+        s.height = 100.0f32
+    } else if index == wrs_NODE_BUMP {
+        s.name = "Bump"
+        s.idname = "ShaderNodeBump"
+        s.ty = 170i32
+        s.flag = 65539i32
+        s.identifier = 1959434203i32
+        s.ui_order = 5i32
+        s.custom1 = 0i32
+        s.custom2 = 0i32
+        s.location = [-300.0f32, 100.0f32]
+        s.width = 140.0f32
+        s.height = 100.0f32
+    }
+    s
+}
+
+priv fn wrs_validate(shader: WriterShader) -> Result<(), BlendError> {
+    let has_nul = false
+    let ni: u64 = 0u64
+    while ni < shader.name.len() {
+        if shader.name.byte(ni) == 0u8 {
+            has_nul = true
+        }
+        ni += 1u64
+    }
+    if shader.name.is_empty() || has_nul {
+        return .Err(err_invalid("invalid shader name"))
+    }
+    let values: [f32; 13] = [
+        shader.base_color[0],
+        shader.base_color[1],
+        shader.base_color[2],
+        shader.base_color[3],
+        shader.roughness,
+        shader.metallic,
+        shader.bump_strength,
+        shader.noise_scale,
+        shader.emission_color[0],
+        shader.emission_color[1],
+        shader.emission_color[2],
+        shader.emission_strength,
+        shader.transmission,
+    ]
+    let vi: u64 = 0u64
+    while vi < 13u64 {
+        if !std.f32.is_finite(values[vi]) {
+            return .Err(err_invalid("non-finite shader value"))
+        }
+        vi += 1u64
+    }
+    .Ok(())
+}
+
+priv fn wrs_socket_value_record(w: wrt_Writer, value: wrs_SocketValue) -> Result<wrt_Record, BlendError> {
+    if value.kind == wrs_SV_FLOAT {
+        let record = w.record("bNodeSocketValueFloat")?
+        record.int(w.dna, "subtype", value.subtype)?
+        record.floats(w.dna, "value", [value.value])?
+        record.floats(w.dna, "min", [value.min])?
+        record.floats(w.dna, "max", [value.max])?
+        return .Ok(record)
+    }
+    if value.kind == wrs_SV_COLOR {
+        let record = w.record("bNodeSocketValueRGBA")?
+        record.floats(w.dna, "value", [value.color[0], value.color[1], value.color[2], value.color[3]])?
+        return .Ok(record)
+    }
+    let record = w.record("bNodeSocketValueVector")?
+    record.int(w.dna, "subtype", 0i32)?
+    record.floats(w.dna, "value", [0.0f32, 0.0f32, 0.0f32, 0.0f32])?
+    record.floats(w.dna, "min", [std.f32.MIN])?
+    record.floats(w.dna, "max", [std.f32.MAX])?
+    record.int(w.dna, "dimensions", 3i32)?
+    .Ok(record)
+}
+
+priv fn wrs_emit_sockets(mut w: wrt_Writer, specs: [wrs_SocketSpec], ids: [u64]) -> Result<(), BlendError> {
+    if specs.len() != ids.len() {
+        return .Err(err_invalid("shader socket count mismatch"))
+    }
+    let index: u64 = 0u64
+    while index < specs.len() {
+        let value_old: u64 = 0u64
+        let value_opt: Option<wrt_Record> = .None
+        if specs[index].has_value {
+            value_old = w.alloc()
+            let value_record = wrs_socket_value_record(w, specs[index].value)?
+            value_opt = .Some(value_record)
+        }
+        let socket = w.record("bNodeSocket")?
+        socket.link(w.dna, ids, index)?
+        socket.text(w.dna, "identifier", specs[index].identifier)?
+        socket.text(w.dna, "name", specs[index].name)?
+        socket.int(w.dna, "type", specs[index].ty)?
+        socket.int(w.dna, "flag", specs[index].flag)?
+        socket.int(w.dna, "limit", specs[index].limit)?
+        socket.int(w.dna, "in_out", specs[index].in_out)?
+        socket.text(w.dna, "idname", specs[index].idname)?
+        if specs[index].has_value {
+            socket.ptr(w.dna, "default_value", value_old)?
+        }
+        if specs[index].has_link {
+            socket.ptr(w.dna, "link", specs[index].link)?
+        }
+        w.emit("DATA", ids[index], move socket)
+        match value_opt {
+            .Some(value_record) => {
+                w.emit("DATA", value_old, move value_record)
+            }
+            .None => {}
+        }
+        index += 1u64
+    }
+    .Ok(())
+}
+
+priv fn wrs_node_record(w: wrt_Writer, spec: wrs_NodeSpec, inputs: [u64], outputs: [u64], storage: u64, ids: [u64], index: u64) -> Result<wrt_Record, BlendError> {
+    let record = w.record("bNode")?
+    record.link(w.dna, ids, index)?
+    record.text(w.dna, "name", spec.name)?
+    record.text(w.dna, "idname", spec.idname)?
+    record.int(w.dna, "type", spec.ty)?
+    record.int(w.dna, "identifier", spec.identifier)?
+    record.int(w.dna, "flag", spec.flag)?
+    record.int(w.dna, "ui_order", spec.ui_order)?
+    record.int(w.dna, "custom1", spec.custom1)?
+    record.int(w.dna, "custom2", spec.custom2)?
+    record.floats(w.dna, "location", [spec.location[0], spec.location[1]])?
+    record.floats(w.dna, "locx", [spec.location[0]])?
+    record.floats(w.dna, "locy", [spec.location[1]])?
+    record.floats(w.dna, "width", [spec.width])?
+    record.floats(w.dna, "height", [spec.height])?
+    record.floats(w.dna, "color", [0.608f32, 0.608f32, 0.608f32])?
+    record.list(w.dna, "inputs", inputs)?
+    record.list(w.dna, "outputs", outputs)?
+    if storage != 0u64 {
+        record.ptr(w.dna, "storage", storage)?
+    }
+    .Ok(record)
+}
+
+/// Emit a Material ID and its complete shader node tree DATA blocks.
+///
+/// The material is reserved first so its MA block precedes all generated
+/// DATA; missing unlinked sockets are restored by Blender on load.
+pub fn wrs_emit(mut w: wrt_Writer, id: u64, shader: WriterShader) -> Result<(), BlendError> {
+    wrs_validate(shader)?
+    let slot = w.reserve("MA", id, "Material")?
+
+    let tree = w.alloc()
+    let nodes: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let ni: u64 = 0u64
+    while ni < 5u64 {
+        nodes[ni] = w.alloc()
+        ni += 1u64
+    }
+    let links: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let li: u64 = 0u64
+    while li < 4u64 {
+        links[li] = w.alloc()
+        li += 1u64
+    }
+    let noise_storage = w.alloc()
+    let ramp_storage = w.alloc()
+
+    let tree_record = w.record("bNodeTree")?
+    tree_record.id(w.dna, "NT", "Shader Nodetree")?
+    tree_record.ptr(w.dna, "owner_id", id)?
+    tree_record.list(w.dna, "nodes", nodes)?
+    tree_record.list(w.dna, "links", links)?
+    w.emit("DATA", tree, move tree_record)
+
+    let output_inputs = Vec.with_capacity<u64>(1u64)
+    output_inputs.push(w.alloc())
+    // Native session.open checks byte-for-byte round trips. Keep the original
+    // socket layout (including all later block IDs) for existing materials.
+    let optical = shader.emission_color[0] != 0.0f32
+        || shader.emission_color[1] != 0.0f32
+        || shader.emission_color[2] != 0.0f32
+        || shader.emission_strength != 0.0f32
+        || shader.transmission != 0.0f32
+    let principled_count: u64 = 15u64
+    if optical {
+        principled_count = 18u64
+    }
+    let principled_inputs = w.ids(principled_count)
+    let principled_outputs = Vec.with_capacity<u64>(1u64)
+    principled_outputs.push(w.alloc())
+    let noise_inputs = w.ids(5u64)
+    let noise_outputs = Vec.with_capacity<u64>(1u64)
+    noise_outputs.push(w.alloc())
+    let ramp_inputs = Vec.with_capacity<u64>(1u64)
+    ramp_inputs.push(w.alloc())
+    let ramp_outputs = Vec.with_capacity<u64>(1u64)
+    ramp_outputs.push(w.alloc())
+    let bump_inputs = w.ids(4u64)
+    let bump_outputs = Vec.with_capacity<u64>(1u64)
+    bump_outputs.push(w.alloc())
+
+    let empty_ids: [u64] = []
+
+    let out_spec = wrs_node_spec(wrs_NODE_OUTPUT)
+    let output = wrs_node_record(w, out_spec, output_inputs, empty_ids, 0u64, nodes, wrs_NODE_OUTPUT)?
+    w.emit("DATA", nodes[wrs_NODE_OUTPUT], move output)
+    let output_input_specs = Vec.with_capacity<wrs_SocketSpec>(1u64)
+    let surface_spec = wrs_socket_input("Surface", "Surface", 3i32, "NodeSocketShader")
+    surface_spec.link_to(links[0u64])
+    output_input_specs.push(surface_spec)
+    wrs_emit_sockets(mut w, output_input_specs, output_inputs)?
+
+    let princ_spec = wrs_node_spec(wrs_NODE_PRINCIPLED)
+    let principled = wrs_node_record(w, princ_spec, principled_inputs, principled_outputs, 0u64, nodes, wrs_NODE_PRINCIPLED)?
+    w.emit("DATA", nodes[wrs_NODE_PRINCIPLED], move principled)
+    let principled_input_specs = Vec.with_capacity<wrs_SocketSpec>(principled_count)
+    principled_input_specs.push(wrs_in_value("Base Color", "Base Color", 2i32, "NodeSocketColor", wrs_sv_color(shader.base_color)))
+    principled_input_specs.push(wrs_factor_spec("Metallic", shader.metallic))
+    principled_input_specs.push(wrs_factor_spec("Roughness", shader.roughness))
+    let normal_spec = wrs_in_value("Normal", "Normal", 1i32, "NodeSocketVector", wrs_sv_vector())
+    normal_spec.hide()
+    normal_spec.link_to(links[3u64])
+    principled_input_specs.push(normal_spec)
+    principled_input_specs.push(wrs_scalar_spec("IOR", 1.5f32))
+    principled_input_specs.push(wrs_factor_spec("Alpha", 1.0f32))
+    principled_input_specs.push(wrs_factor_spec("Specular IOR Level", 0.5f32))
+    principled_input_specs.push(wrs_scalar_spec("Subsurface Scale", 0.005f32))
+    principled_input_specs.push(wrs_scalar_spec("Subsurface IOR", 1.4f32))
+    principled_input_specs.push(wrs_scalar_spec("Transmission Dispersion Abbe Number", 20.0f32))
+    principled_input_specs.push(wrs_factor_spec("Coat Roughness", 0.03f32))
+    principled_input_specs.push(wrs_scalar_spec("Coat IOR", 1.5f32))
+    principled_input_specs.push(wrs_factor_spec("Sheen Roughness", 0.5f32))
+    principled_input_specs.push(wrs_scalar_spec("Thin Film IOR", 1.33f32))
+    principled_input_specs.push(wrs_factor_spec("Weight", 0.0f32))
+    if optical {
+        let emission: [f32; 4] = [
+            shader.emission_color[0],
+            shader.emission_color[1],
+            shader.emission_color[2],
+            1.0f32,
+        ]
+        principled_input_specs.push(wrs_in_value("Emission Color", "Emission Color", 2i32, "NodeSocketColor", wrs_sv_color(emission)))
+        principled_input_specs.push(wrs_scalar_spec("Emission Strength", shader.emission_strength))
+        principled_input_specs.push(wrs_factor_spec("Transmission Weight", shader.transmission))
+    }
+    wrs_emit_sockets(mut w, principled_input_specs, principled_inputs)?
+    let principled_output_specs = Vec.with_capacity<wrs_SocketSpec>(1u64)
+    principled_output_specs.push(wrs_out_linked("BSDF", "BSDF", 3i32, "NodeSocketShader"))
+    wrs_emit_sockets(mut w, principled_output_specs, principled_outputs)?
+
+    let noise_spec = wrs_node_spec(wrs_NODE_NOISE)
+    let noise = wrs_node_record(w, noise_spec, noise_inputs, noise_outputs, noise_storage, nodes, wrs_NODE_NOISE)?
+    w.emit("DATA", nodes[wrs_NODE_NOISE], move noise)
+    let noise_input_specs = Vec.with_capacity<wrs_SocketSpec>(5u64)
+    noise_input_specs.push(wrs_in_value("Scale", "Scale", 0i32, "NodeSocketFloat", wrs_sv_float(0i32, shader.noise_scale, -1000.0f32, 1000.0f32)))
+    noise_input_specs.push(wrs_scalar_spec("Detail", 2.0f32))
+    noise_input_specs.push(wrs_factor_spec("Roughness", 0.5f32))
+    noise_input_specs.push(wrs_scalar_spec("Lacunarity", 2.0f32))
+    noise_input_specs.push(wrs_scalar_spec("Gain", 1.0f32))
+    wrs_emit_sockets(mut w, noise_input_specs, noise_inputs)?
+    let noise_output_specs = Vec.with_capacity<wrs_SocketSpec>(1u64)
+    let fac_spec = wrs_out_value("Fac", "Factor", 0i32, "NodeSocketFloat", wrs_sv_float(0i32, 0.0f32, std.f32.MIN, std.f32.MAX))
+    fac_spec.link_none()
+    noise_output_specs.push(fac_spec)
+    wrs_emit_sockets(mut w, noise_output_specs, noise_outputs)?
+    let noise_storage_record = w.record("NodeTexNoise")?
+    w.emit("DATA", noise_storage, move noise_storage_record)
+
+    let ramp_spec = wrs_node_spec(wrs_NODE_RAMP)
+    let ramp = wrs_node_record(w, ramp_spec, ramp_inputs, ramp_outputs, ramp_storage, nodes, wrs_NODE_RAMP)?
+    w.emit("DATA", nodes[wrs_NODE_RAMP], move ramp)
+    let ramp_color: [f32; 4] = [0.8f32, 0.8f32, 0.8f32, 1.0f32]
+    let ramp_input_specs = Vec.with_capacity<wrs_SocketSpec>(1u64)
+    let ramp_fac = wrs_in_value("Fac", "Factor", 0i32, "NodeSocketFloatFactor", wrs_sv_factor(0.5f32))
+    ramp_fac.link_to(links[1u64])
+    ramp_input_specs.push(ramp_fac)
+    wrs_emit_sockets(mut w, ramp_input_specs, ramp_inputs)?
+    let ramp_output_specs = Vec.with_capacity<wrs_SocketSpec>(1u64)
+    let ramp_col_spec = wrs_out_value("Color", "Color", 2i32, "NodeSocketColor", wrs_sv_color(ramp_color))
+    ramp_col_spec.link_none()
+    ramp_output_specs.push(ramp_col_spec)
+    wrs_emit_sockets(mut w, ramp_output_specs, ramp_outputs)?
+    let ramp_storage_record = w.record("ColorBand")?
+    w.emit("DATA", ramp_storage, move ramp_storage_record)
+
+    let bump_spec = wrs_node_spec(wrs_NODE_BUMP)
+    let bump = wrs_node_record(w, bump_spec, bump_inputs, bump_outputs, 0u64, nodes, wrs_NODE_BUMP)?
+    w.emit("DATA", nodes[wrs_NODE_BUMP], move bump)
+    let bump_input_specs = Vec.with_capacity<wrs_SocketSpec>(4u64)
+    bump_input_specs.push(wrs_factor_spec("Strength", shader.bump_strength))
+    let height_spec = wrs_in_value("Height", "Height", 0i32, "NodeSocketFloat", wrs_sv_float(0i32, 1.0f32, -1000.0f32, 1000.0f32))
+    height_spec.hide()
+    height_spec.link_to(links[2u64])
+    bump_input_specs.push(height_spec)
+    bump_input_specs.push(wrs_scalar_spec("Distance", 0.001f32))
+    bump_input_specs.push(wrs_scalar_spec("Filter Width", 0.1f32))
+    wrs_emit_sockets(mut w, bump_input_specs, bump_inputs)?
+    let bump_output_specs = Vec.with_capacity<wrs_SocketSpec>(1u64)
+    let bump_out_spec = wrs_out_value("Normal", "Normal", 1i32, "NodeSocketVector", wrs_sv_vector())
+    bump_out_spec.link_none()
+    bump_output_specs.push(bump_out_spec)
+    wrs_emit_sockets(mut w, bump_output_specs, bump_outputs)?
+
+    let from_nodes: [u64; 4] = [
+        wrs_NODE_PRINCIPLED,
+        wrs_NODE_NOISE,
+        wrs_NODE_RAMP,
+        wrs_NODE_BUMP,
+    ]
+    let to_nodes: [u64; 4] = [
+        wrs_NODE_OUTPUT,
+        wrs_NODE_RAMP,
+        wrs_NODE_BUMP,
+        wrs_NODE_PRINCIPLED,
+    ]
+    let from_sockets: [u64; 4] = [
+        principled_outputs[0u64],
+        noise_outputs[0u64],
+        ramp_outputs[0u64],
+        bump_outputs[0u64],
+    ]
+    let to_sockets: [u64; 4] = [
+        output_inputs[0u64],
+        ramp_inputs[0u64],
+        bump_inputs[1u64],
+        principled_inputs[3u64],
+    ]
+    let link_index: u64 = 0u64
+    while link_index < 4u64 {
+        let link_rec = w.record("bNodeLink")?
+        link_rec.link(w.dna, links, link_index)?
+        link_rec.ptr(w.dna, "fromnode", nodes[from_nodes[link_index]])?
+        link_rec.ptr(w.dna, "tonode", nodes[to_nodes[link_index]])?
+        link_rec.ptr(w.dna, "fromsock", from_sockets[link_index])?
+        link_rec.ptr(w.dna, "tosock", to_sockets[link_index])?
+        link_rec.int(w.dna, "flag", 2i32)?
+        w.emit("DATA", links[link_index], move link_rec)
+        link_index += 1u64
+    }
+
+    let material = w.record("Material")?
+    material.id(w.dna, "MA", shader.name)?
+    material.ptr(w.dna, "nodetree", tree)?
+    material.int(w.dna, "use_nodes", 1i32)?
+    material.floats(w.dna, "r", [shader.base_color[0]])?
+    material.floats(w.dna, "g", [shader.base_color[1]])?
+    material.floats(w.dna, "b", [shader.base_color[2]])?
+    material.floats(w.dna, "a", [shader.base_color[3]])?
+    material.floats(w.dna, "roughness", [shader.roughness])?
+    material.floats(w.dna, "metallic", [shader.metallic])?
+    w.fill(slot, move material)
+    .Ok(())
+}
+
+/// 5.3 uses the node tree as the render background, independently of the
+/// legacy World.hor* viewport color.
+pub fn wrs_world(mut w: wrt_Writer, id: u64, color: [f32; 3]) -> Result<(), BlendError> {
+    let tree = w.alloc()
+    let wo = w.record("World")?
+    wo.id(w.dna, "WO", "World")?
+    wo.floats(w.dna, "horr", [color[0u64]])?
+    wo.floats(w.dna, "horg", [color[1u64]])?
+    wo.floats(w.dna, "horb", [color[2u64]])?
+    wo.ptr(w.dna, "nodetree", tree)?
+    wo.int(w.dna, "use_nodes", 1i32)?
+    w.emit("WO", id, move wo)
+    let nodes: [u64; 2] = [w.alloc(), w.alloc()]
+    let link = w.alloc()
+    let nt = w.record("bNodeTree")?
+    nt.id(w.dna, "NT", "Shader Nodetree")?
+    nt.ptr(w.dna, "owner_id", id)?
+    nt.list(w.dna, "nodes", nodes)?
+    nt.ptr(w.dna, "links.first", link)?
+    nt.ptr(w.dna, "links.last", link)?
+    w.emit("DATA", tree, move nt)
+    let surface = Vec.with_capacity<u64>(1u64)
+    surface.push(w.alloc())
+    let out_spec = wrs_node_spec(wrs_NODE_OUTPUT)
+    out_spec.name = "World Output"
+    out_spec.idname = "ShaderNodeOutputWorld"
+    out_spec.ty = 125i32
+    let empty_ids: [u64] = []
+    let output = wrs_node_record(w, out_spec, surface, empty_ids, 0u64, nodes, 0u64)?
+    w.emit("DATA", nodes[0u64], move output)
+    let surface_specs = Vec.with_capacity<wrs_SocketSpec>(1u64)
+    let surface_spec = wrs_socket_input("Surface", "Surface", 3i32, "NodeSocketShader")
+    surface_spec.link_to(link)
+    surface_specs.push(surface_spec)
+    wrs_emit_sockets(mut w, surface_specs, surface)?
+    let inputs = Vec.with_capacity<u64>(2u64)
+    inputs.push(w.alloc())
+    inputs.push(w.alloc())
+    let shader_out = Vec.with_capacity<u64>(1u64)
+    shader_out.push(w.alloc())
+    let bg_spec = wrs_node_spec(wrs_NODE_PRINCIPLED)
+    bg_spec.name = "Background"
+    bg_spec.idname = "ShaderNodeBackground"
+    bg_spec.ty = 130i32
+    bg_spec.custom1 = 0i32
+    bg_spec.custom2 = 0i32
+    let background = wrs_node_record(w, bg_spec, inputs, shader_out, 0u64, nodes, 1u64)?
+    w.emit("DATA", nodes[1u64], move background)
+    let rgba: [f32; 4] = [color[0u64], color[1u64], color[2u64], 1.0f32]
+    let bg_input_specs = Vec.with_capacity<wrs_SocketSpec>(2u64)
+    bg_input_specs.push(wrs_in_value("Color", "Color", 2i32, "NodeSocketColor", wrs_sv_color(rgba)))
+    bg_input_specs.push(wrs_in_value("Strength", "Strength", 0i32, "NodeSocketFloat", wrs_sv_float(0i32, 1.0f32, 0.0f32, std.f32.MAX)))
+    wrs_emit_sockets(mut w, bg_input_specs, inputs)?
+    let bg_output_specs = Vec.with_capacity<wrs_SocketSpec>(1u64)
+    bg_output_specs.push(wrs_out_linked("Background", "Background", 3i32, "NodeSocketShader"))
+    wrs_emit_sockets(mut w, bg_output_specs, shader_out)?
+    let edge = w.record("bNodeLink")?
+    edge.int(w.dna, "flag", 2i32)?
+    edge.ptr(w.dna, "fromnode", nodes[1u64])?
+    edge.ptr(w.dna, "tonode", nodes[0u64])?
+    edge.ptr(w.dna, "fromsock", shader_out[0u64])?
+    edge.ptr(w.dna, "tosock", surface[0u64])?
+    w.emit("DATA", link, move edge)
+    .Ok(())
+}

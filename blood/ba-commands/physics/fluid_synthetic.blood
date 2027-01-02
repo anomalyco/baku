@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.physics.fluid.synthetic
+
+@derive(Copy, Eq)
+pub enum Layer {
+    Liquid,
+    Spray,
+}
+
+pub fn Layer.name(l: Layer) -> str {
+    match l {
+        .Liquid => "liquid",
+        .Spray => "spray",
+    }
+}
+
+pub fn Layer.file(l: Layer, frame: u32) -> str {
+    let name: str = Layer.name(l)
+    let num: str = ba_commands.jv.fmt_u64_pad(frame.to_u64(), 4u64)
+    "${name}_${num}.bfluid"
+}
+
+pub struct Frame {
+    pub frame: u32,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+}
+
+pub fn Frame.empty() -> Frame {
+    Frame.empty_at(0u32)
+}
+
+pub fn Frame.empty_at(frame: u32) -> Frame {
+    Frame {
+        frame: frame,
+        positions: Vec.new<[f32; 3]>(),
+        normals: Vec.new<[f32; 3]>(),
+        triangles: Vec.new<[u32; 3]>(),
+    }
+}
+
+pub struct Take {
+    pub frame_start: u32,
+    pub frame_end: u32,
+    pub stride: u32,
+    pub liquid: Vec<Frame>,
+    pub spray: Vec<Frame>,
+}
+
+pub fn Take.empty() -> Take {
+    Take {
+        frame_start: 0u32,
+        frame_end: 0u32,
+        stride: 1u32,
+        liquid: Vec.new<Frame>(),
+        spray: Vec.new<Frame>(),
+    }
+}
+
+pub fn Take.track(take: Take, layer: Layer) -> Vec<Frame> {
+    match layer {
+        .Liquid => take.liquid.clone(),
+        .Spray => take.spray.clone(),
+    }
+}
+
+pub fn Take.sample(take: Take, layer: Layer, frame: u32) -> Option<Frame> {
+    if frame < take.frame_start || frame > take.frame_end {
+        return .None
+    }
+    if take.stride == 0u32 {
+        return .None
+    }
+    let rel: u32 = frame - take.frame_start
+    let index: u64 = (rel / take.stride).to_u64()
+    match layer {
+        .Liquid => take.liquid.get_cloned(index),
+        .Spray => take.spray.get_cloned(index),
+    }
+}
+
+pub fn sample_frame(take: Take, layer: Layer, frame: u32) -> Option<Frame> {
+    take.sample(layer, frame)
+}
+
+pub fn write_take(dir: str, take: Take) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let liquid_count: u64 = take.liquid.len()
+    for i in 0..liquid_count {
+        write_frame(dir, Layer.Liquid, take.liquid[i])?
+    }
+    let spray_count: u64 = take.spray.len()
+    for i in 0..spray_count {
+        write_frame(dir, Layer.Spray, take.spray[i])?
+    }
+    .Ok(())
+}
+
+pub fn write(dir: str, seed: u64) -> Result<Take, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let rng: ba_commands.jv.Rng = ba_commands.jv.Rng.new(seed)
+    let stride: u32 = 1u32 + rng_below(mut rng, 3u32)
+    let samples: u32 = 1u32 + rng_below(mut rng, 5u32)
+    let frame_start: u32 = rng_below(mut rng, 21u32)
+    let tail: u32 = rng_below(mut rng, stride)
+    let frame_end: u32 = frame_start + (samples - 1u32) * stride + tail
+    let take: Take = Take {
+        frame_start: frame_start,
+        frame_end: frame_end,
+        stride: stride,
+        liquid: Vec.new<Frame>(),
+        spray: Vec.new<Frame>(),
+    }
+    for index in 0..samples {
+        let frame: u32 = frame_start + index * stride
+        let liquid_frame: Frame = match sheet(mut rng) {
+            .Some(s) => Frame {
+                frame: frame,
+                positions: s.positions,
+                normals: s.normals,
+                triangles: s.triangles,
+            },
+            .None => Frame.empty_at(frame),
+        }
+        take.liquid.push(liquid_frame)
+        let drop_count: u32 = rng_below(mut rng, 7u32)
+        let drops: Vec<ba_commands.codec.sim.WhitewaterParticle> = Vec.new<ba_commands.codec.sim.WhitewaterParticle>()
+        for slot in 0..drop_count {
+            let px: f32 = rng_unit(mut rng) * 4.0f32
+            let py: f32 = rng_unit(mut rng) * 4.0f32
+            let pz: f32 = rng_unit(mut rng)
+            let kind: f32 = rng_below(mut rng, 3u32).to_f32()
+            let radius: f32 = 0.004f32 + 0.01f32 * rng_unit(mut rng)
+            let drop: ba_commands.codec.sim.WhitewaterParticle = ba_commands.codec.sim.WhitewaterParticle {
+                pos_life: [px, py, pz, 0.5f32],
+                vel_kind: [0.0f32, 1.0f32, 0.0f32, kind],
+                meta: [radius, 2.0f32, 0.0f32, slot.to_f32()],
+            }
+            drops.push(drop)
+        }
+        let spray_frame: Frame = droplets_frame(frame, drops)
+        take.spray.push(spray_frame)
+    }
+    write_take(dir, take)?
+    .Ok(take)
+}
+
+pub fn encode_bsat_file(file: ba_commands.codec.sim.BsatFile, quantize: bool) -> Result<Vec<u8>, str> {
+    ba_commands.codec.sim.encode_bsat_v2(file, quantize)
+}
+
+pub fn write_bsat_file(path: str, file: ba_commands.codec.sim.BsatFile) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let encoded = encode_bsat_file(file, false)
+    let bytes: Vec<u8> = match encoded {
+        .Ok(b) => b,
+        .Err(msg) => return .Err(ba_commands.jv.err_internal("encode BSAT v2 failed: ${msg}")),
+    }
+    ba_commands.path.ensure_parent(path)?
+    let written = ba_commands.path.write_bytes(path, bytes.view_of())
+    match written {
+        .Ok => .Ok(()),
+        .Err(e) => .Err(ba_commands.jv.err_io("write BSAT v2 scalar file", path, e)),
+    }
+}
+
+priv const OCTA_DIRS: [[f32; 3]; 6] = [
+    [1.0f32, 0.0f32, 0.0f32],
+    [-1.0f32, 0.0f32, 0.0f32],
+    [0.0f32, 1.0f32, 0.0f32],
+    [0.0f32, -1.0f32, 0.0f32],
+    [0.0f32, 0.0f32, 1.0f32],
+    [0.0f32, 0.0f32, -1.0f32],
+]
+
+priv const OCTA_TRIS: [[u32; 3]; 8] = [
+    [0u32, 2u32, 4u32],
+    [2u32, 1u32, 4u32],
+    [1u32, 3u32, 4u32],
+    [3u32, 0u32, 4u32],
+    [2u32, 0u32, 5u32],
+    [1u32, 2u32, 5u32],
+    [3u32, 1u32, 5u32],
+    [0u32, 3u32, 5u32],
+]
+
+priv fn rng_below(mut rng: ba_commands.jv.Rng, bound: u32) -> u32 {
+    let safe: u32 = if bound == 0u32 { 1u32 } else { bound }
+    let v: u64 = rng.next_u64() % safe.to_u64()
+    v.to_u32()
+}
+
+priv fn rng_unit(mut rng: ba_commands.jv.Rng) -> f32 {
+    let v: u64 = rng.next_u64() >> 40
+    v.to_f32() / 16777216.0f32
+}
+
+priv fn number_in(order: Vec<u32>, vertex: u32) -> u32 {
+    let n: u64 = order.len()
+    for i in 0..n {
+        if order[i] == vertex {
+            return i.to_u32()
+        }
+    }
+    0u32
+}
+
+priv fn sheet(mut rng: ba_commands.jv.Rng) -> Option<Frame> {
+    if rng_below(mut rng, 5u32) == 0u32 {
+        return .None
+    }
+    let nx: u64 = 2u64 + rng_below(mut rng, 5u32).to_u64()
+    let ny: u64 = 2u64 + rng_below(mut rng, 5u32).to_u64()
+    let grid: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    for y in 0..ny {
+        for x in 0..nx {
+            let jx: f32 = 0.35f32 * (rng_unit(mut rng) - 0.5f32)
+            let jy: f32 = 0.35f32 * (rng_unit(mut rng) - 0.5f32)
+            let z: f32 = rng_unit(mut rng) * 0.5f32 - 2.0f32
+            grid.push([x.to_f32() + jx, y.to_f32() + jy, z])
+        }
+    }
+    let cells: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let nxm: u64 = nx - 1u64
+    let nym: u64 = ny - 1u64
+    for y in 0..nym {
+        for x in 0..nxm {
+            if rng_below(mut rng, 5u32) == 0u32 {
+                continue
+            }
+            let a: u32 = (y * nx + x).to_u32()
+            let b: u32 = (y * nx + x + 1u64).to_u32()
+            let c: u32 = ((y + 1u64) * nx + x + 1u64).to_u32()
+            let d: u32 = ((y + 1u64) * nx + x).to_u32()
+            if rng_below(mut rng, 2u32) == 0u32 {
+                cells.push([a, b, c])
+                cells.push([a, c, d])
+            } else {
+                cells.push([a, b, d])
+                cells.push([b, c, d])
+            }
+        }
+    }
+    if cells.is_empty() {
+        cells.push([0u32, 1u32, nx.to_u32()])
+    }
+    let order: Vec<u32> = Vec.new<u32>()
+    let cell_count: u64 = cells.len()
+    for ci in 0..cell_count {
+        let tri: [u32; 3] = cells[ci]
+        order.push(tri[0])
+        order.push(tri[1])
+        order.push(tri[2])
+    }
+    ba_commands.jv.sort_u32(mut order)
+    ba_commands.jv.dedup_sorted_u32(mut order)
+    let olen: u64 = order.len()
+    let i: u64 = olen
+    while i > 1u64 {
+        i = i - 1u64
+        let bound: u32 = i.to_u32() + 1u32
+        let j: u64 = rng_below(mut rng, bound).to_u64()
+        let tmp: u32 = order[i]
+        order[i] = order[j]
+        order[j] = tmp
+    }
+    let positions: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let normals: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    for oi in 0..order.len() {
+        let v: u32 = order[oi]
+        let vi: u64 = v.to_u64()
+        positions.push(grid[vi])
+        let ax: f32 = rng_unit(mut rng) - 0.5f32
+        let ay: f32 = rng_unit(mut rng) - 0.5f32
+        let len: f32 = std.f32.sqrt(ax * ax + ay * ay + 1.0f32)
+        let inv: f32 = 1.0f32 / len
+        normals.push([ax * inv, ay * inv, inv])
+    }
+    let triangles: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    for ci in 0..cell_count {
+        let tri: [u32; 3] = cells[ci]
+        let t0: u32 = number_in(order, tri[0])
+        let t1: u32 = number_in(order, tri[1])
+        let t2: u32 = number_in(order, tri[2])
+        triangles.push([t0, t1, t2])
+    }
+    .Some(Frame {
+        frame: 0u32,
+        positions: positions,
+        normals: normals,
+        triangles: triangles,
+    })
+}
+
+priv fn droplets_frame(frame: u32, drops: Vec<ba_commands.codec.sim.WhitewaterParticle>) -> Frame {
+    let positions: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let normals: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let triangles: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let drop_count: u64 = drops.len()
+    for di in 0..drop_count {
+        let d: ba_commands.codec.sim.WhitewaterParticle = drops[di]
+        let cx: f32 = d.pos_life[0]
+        let cy: f32 = d.pos_life[1]
+        let cz: f32 = d.pos_life[2]
+        let radius: f32 = d.meta[0]
+        let base: u32 = positions.len().to_u32()
+        for vi in 0..6u64 {
+            let dir: [f32; 3] = OCTA_DIRS[vi]
+            positions.push([
+                cx + dir[0] * radius,
+                cy + dir[1] * radius,
+                cz + dir[2] * radius,
+            ])
+            normals.push(dir)
+        }
+        for ti in 0..8u64 {
+            let tri: [u32; 3] = OCTA_TRIS[ti]
+            triangles.push([base + tri[0], base + tri[1], base + tri[2]])
+        }
+    }
+    Frame {
+        frame: frame,
+        positions: positions,
+        normals: normals,
+        triangles: triangles,
+    }
+}
+
+priv fn write_frame(dir: str, layer: Layer, f: Frame) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let velocity: [f32; 3] = match layer {
+        .Liquid => [0.25f32, 0.0f32, -1.0f32],
+        .Spray => [0.0f32, 0.0f32, 0.0f32],
+    }
+    let velocities: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let vertex_count: u64 = f.positions.len()
+    for _ in 0..vertex_count {
+        velocities.push(velocity)
+    }
+    let indices: Vec<u32> = Vec.new<u32>()
+    let tri_count: u64 = f.triangles.len()
+    for ti in 0..tri_count {
+        let tri: [u32; 3] = f.triangles[ti]
+        indices.push(tri[0])
+        indices.push(tri[1])
+        indices.push(tri[2])
+    }
+    let mesh: ba_commands.codec.sim.FluidMesh = ba_commands.codec.sim.FluidMesh {
+        positions: f.positions.clone(),
+        normals: f.normals.clone(),
+        velocities: velocities,
+        indices: indices,
+        spheres: Vec.new<ba_commands.codec.sim.BallisticSphere>(),
+    }
+    let bf: ba_commands.codec.sim.BfldFrame = ba_commands.codec.sim.BfldFrame {
+        frame: f.frame,
+        mesh: mesh,
+        whitewater: Vec.new<ba_commands.codec.sim.WhitewaterParticle>(),
+        transform: ba_commands.codec.sim.DomainTransform.identity(),
+    }
+    let encoded = ba_commands.codec.sim.encode_bfld_v2(bf, false)
+    let bytes: Vec<u8> = match encoded {
+        .Ok(b) => b,
+        .Err(msg) => return .Err(ba_commands.jv.err_internal("encode BFLD v2 failed: ${msg}")),
+    }
+    let name: str = Layer.file(layer, f.frame)
+    let path: str = ba_commands.path.join(dir, name)
+    ba_commands.path.ensure_parent(path)?
+    let written = ba_commands.path.write_bytes(path, bytes.view_of())
+    match written {
+        .Ok => .Ok(()),
+        .Err(e) => .Err(ba_commands.jv.err_io("write BFLD v2 cache file", path, e)),
+    }
+}

@@ -1,0 +1,300 @@
+namespace ba_fluid_gpu.liquid_solver
+
+// Narrow-band hybrid liquid solver passes (port of liquid_solver/band.rs).
+//
+// A grid owns the deep interior, particles own the free surface and the
+// four-cell collar of solid boundaries. Rebalance at frame boundaries; the
+// matched MAC projection and conservative grid advection run every CFL step.
+
+/// Per-frame narrow-band rebalance statistics.
+@derive(Copy, Eq, Show)
+pub struct BandStats {
+    pub retired: u32 = 0u32,
+    pub reseeded: u32 = 0u32,
+    pub refined: u32 = 0u32,
+    pub grid_cells: u32 = 0u32,
+    pub grid_volume_m3: f64 = 0.0f64,
+    pub particle_volume_m3: f64 = 0.0f64,
+    pub deferred_seeds: u32 = 0u32,
+    pub deferred_splits: u32 = 0u32,
+}
+
+/// Bytes of the narrow-band statistics buffer (16 u32 words).
+pub const BAND_STATS_BYTES: u64 = 64u64
+
+priv const nb_PARAM_WORDS: u32 = 16u32
+priv const nb_WORKGROUP: u32 = 128u32
+
+/// Estimated persistent VRAM of one narrow-band grid for `n` cells and a
+/// `cap`-particle capacity: cell volumes, slot ranks, block counts and stats.
+pub fn band_bytes(n: u64, cap: u64) -> u64 {
+    let cells = std.u64.saturating_mul(n, 16u64)
+    let slots = std.u64.saturating_mul(cap, 8u64)
+    let blocks = ba_fluid_gpu.div_ceil_u64(ba_fluid_gpu.max_u64(n, cap), 128u64)
+    let prefix = std.u64.saturating_mul(blocks, 16u64)
+    let a = std.u64.saturating_add(cells, slots)
+    let b = std.u64.saturating_add(prefix, BAND_STATS_BYTES)
+    std.u64.saturating_add(a, b)
+}
+
+/// Narrow-band grid buffers and dispatch parameters.
+pub struct Band {
+    pub scope: str,
+    pub allocated_bytes: u64,
+    /// Cell volumes: four u32 words per grid cell.
+    pub cells: ba_fluid_gpu.GpuBuf,
+    /// Block counts: four u32 words per 128-entry block.
+    pub prefix: ba_fluid_gpu.GpuBuf,
+    /// Slot ranks: two u32 words per particle slot.
+    pub slots: ba_fluid_gpu.GpuBuf,
+    /// Sixteen u32 stats words.
+    pub stats: ba_fluid_gpu.GpuBuf,
+    pub count: u32,
+    pub cap: u32,
+    pub mixed: bool,
+    priv vel: ba_fluid_gpu.GpuBuf,
+    priv obs_sdf: ba_fluid_gpu.GpuBuf,
+    priv fixed: ba_fluid_gpu.GpuBuf,
+    priv particles: ba_fluid_gpu.GpuBuf,
+    priv params: Vec<u32>,
+}
+
+pub fn Band.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    vel: ba_fluid_gpu.GpuBuf,
+    obs_sdf: ba_fluid_gpu.GpuBuf,
+    fixed: ba_fluid_gpu.GpuBuf,
+    particles: ba_fluid_gpu.GpuBuf,
+    count: u32,
+    cap: u32,
+    mixed: bool,
+) -> Band fails { ba_fluid_gpu.FluidError } {
+    let scope = ctx.alloc_scope("liquid_band")
+    let cells_bytes = std.u64.saturating_mul(count.to_u64(), 16u64)
+    let slots_bytes = std.u64.saturating_mul(cap.to_u64(), 8u64)
+    let blocks = ba_fluid_gpu.div_ceil_u64(ba_fluid_gpu.max_u64(count.to_u64(), cap.to_u64()), 128u64)
+    let prefix_bytes = std.u64.saturating_mul(blocks, 16u64)
+    let cells = ctx.alloc_buf(scope, "cells", cells_bytes)?
+    let slots = ctx.alloc_buf(scope, "slots", slots_bytes)?
+    let prefix = ctx.alloc_buf(scope, "prefix", prefix_bytes)?
+    let stats = ctx.alloc_buf(scope, "stats", BAND_STATS_BYTES)?
+    let a = std.u64.saturating_add(cells.bytes, slots.bytes)
+    let b = std.u64.saturating_add(prefix.bytes, stats.bytes)
+    let allocated_bytes = std.u64.saturating_add(a, b)
+    let params = Vec.filled<u32>(nb_PARAM_WORDS.to_u64(), 0u32)
+    Band {
+        scope: scope,
+        allocated_bytes: allocated_bytes,
+        cells: move cells,
+        prefix: move prefix,
+        slots: move slots,
+        stats: move stats,
+        count: count,
+        cap: cap,
+        mixed: mixed,
+        vel: vel.clone(),
+        obs_sdf: obs_sdf.clone(),
+        fixed: fixed.clone(),
+        particles: particles.clone(),
+        params: move params,
+    }
+}
+
+/// Build the 16-word `narrow_band` parameter block for one frame.
+pub fn Band.prepare(
+    mut b: Band,
+    dims: [u32; 3],
+    origin: [f32; 3],
+    dx: f32,
+    dt: f32,
+    particle_count: u32,
+    rest_density: f32,
+    surface_particles_per_cell: u32,
+    max_speed: f32,
+) {
+    b.params[0u64] = dims[0]
+    b.params[1u64] = dims[1]
+    b.params[2u64] = dims[2]
+    b.params[3u64] = particle_count
+    b.params[4u64] = std.f32.to_bits(origin[0])
+    b.params[5u64] = std.f32.to_bits(origin[1])
+    b.params[6u64] = std.f32.to_bits(origin[2])
+    b.params[7u64] = std.f32.to_bits(dx)
+    b.params[8u64] = std.f32.to_bits(dt / dx)
+    let dx3 = dx * dx * dx
+    b.params[9u64] = std.f32.to_bits(rest_density * dx3)
+    b.params[10u64] = std.f32.to_bits(surface_particles_per_cell.to_f32())
+    b.params[11u64] = std.f32.to_bits(max_speed)
+    b.params[12u64] = if b.mixed { 1u32 } else { 0u32 }
+    b.params[13u64] = b.count
+    b.params[14u64] = b.cap
+    b.params[15u64] = 0u32
+}
+
+pub fn Band.destroy(s: Band, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ctx.free_scope(s.scope)
+}
+
+/// Dispatch `couple_grid`: particle-to-grid coupling with solid fractions.
+pub fn Band.couple(
+    b: Band,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let sig = ctx.ensure_kernel("narrow_band", "couple_grid")?
+    let groups = ba_fluid_gpu.dispatch_1d(b.count.to_u64(), nb_WORKGROUP)?
+    let p = b.params.clone()
+    batch.dispatch(mut ctx, sig, groups, [
+        ba_fluid_gpu.bind_ro_f(0u32, b.vel),
+        ba_fluid_gpu.bind_rw_i(1u32, b.fixed),
+        ba_fluid_gpu.bind_rw_u(2u32, b.cells),
+    ], move p)?
+}
+
+/// Dispatch conservative grid advection; `last` commits volume on the final substep.
+pub fn Band.advect(
+    b: Band,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    last: bool,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let groups = ba_fluid_gpu.dispatch_1d(b.count.to_u64(), nb_WORKGROUP)?
+    let sig_t = ctx.ensure_kernel("narrow_band", "transport_grid")?
+    let pt = b.params.clone()
+    batch.dispatch(mut ctx, sig_t, groups, [
+        ba_fluid_gpu.bind_ro_f(0u32, b.vel),
+        ba_fluid_gpu.bind_ro_f(1u32, b.obs_sdf),
+        ba_fluid_gpu.bind_rw_u(2u32, b.cells),
+    ], move pt)?
+    if last {
+        let sig_f = ctx.ensure_kernel("narrow_band", "finish_transport")?
+        let pf = b.params.clone()
+        batch.dispatch(mut ctx, sig_f, groups, [
+            ba_fluid_gpu.bind_ro_f(0u32, b.vel),
+            ba_fluid_gpu.bind_ro_f(1u32, b.obs_sdf),
+            ba_fluid_gpu.bind_rw_u(2u32, b.cells),
+        ], move pf)?
+    } else {
+        let sig_c = ctx.ensure_kernel("narrow_band", "commit_transport")?
+        let pc = b.params.clone()
+        batch.dispatch(mut ctx, sig_c, groups, [
+            ba_fluid_gpu.bind_rw_u(2u32, b.cells),
+        ], move pc)?
+    }
+}
+
+/// Dispatch the frame-boundary band rebalance for `n` particles.
+pub fn Band.rebalance(
+    b: Band,
+    mut batch: ba_fluid_gpu.CmdBatch,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    n: u32,
+) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let cells_groups = ba_fluid_gpu.dispatch_1d(b.count.to_u64(), nb_WORKGROUP)?
+    let sig_even = ctx.ensure_kernel("narrow_band", "depth_even")?
+    let sig_odd = ctx.ensure_kernel("narrow_band", "depth_odd")?
+    let pass: u32 = 0u32
+    while pass < 2u32 {
+        let pe = b.params.clone()
+        batch.dispatch(mut ctx, sig_even, cells_groups, [
+            ba_fluid_gpu.bind_ro_f(1u32, b.obs_sdf),
+            ba_fluid_gpu.bind_rw_u(2u32, b.cells),
+        ], move pe)?
+        let po = b.params.clone()
+        batch.dispatch(mut ctx, sig_odd, cells_groups, [
+            ba_fluid_gpu.bind_ro_f(1u32, b.obs_sdf),
+            ba_fluid_gpu.bind_rw_u(2u32, b.cells),
+        ], move po)?
+        pass += 1u32
+    }
+    let combined = ba_fluid_gpu.dispatch_1d(
+        ba_fluid_gpu.max_u64(b.count.to_u64(), n.to_u64()),
+        nb_WORKGROUP,
+    )?
+    let n_groups = ba_fluid_gpu.dispatch_1d(n.to_u64(), nb_WORKGROUP)?
+    let sig_merge = ctx.ensure_kernel("narrow_band", "merge_candidates")?
+    let pm = b.params.clone()
+    batch.dispatch(mut ctx, sig_merge, n_groups, [
+        ba_fluid_gpu.bind_rw_u(0u32, b.particles),
+        ba_fluid_gpu.bind_rw_u(2u32, b.cells),
+    ], move pm)?
+    let sig_class = ctx.ensure_kernel("narrow_band", "classify_markers")?
+    let pcl = b.params.clone()
+    batch.dispatch(mut ctx, sig_class, combined, [
+        ba_fluid_gpu.bind_ro_f(1u32, b.obs_sdf),
+        ba_fluid_gpu.bind_rw_u(0u32, b.particles),
+        ba_fluid_gpu.bind_rw_u(2u32, b.cells),
+        ba_fluid_gpu.bind_rw_u(3u32, b.prefix),
+        ba_fluid_gpu.bind_rw_u(5u32, b.stats),
+    ], move pcl)?
+    let sig_scan = ctx.ensure_kernel("narrow_band", "scan_counts")?
+    let ps = b.params.clone()
+    batch.dispatch(mut ctx, sig_scan, (1u32, 1u32, 1u32), [
+        ba_fluid_gpu.bind_rw_u(3u32, b.prefix),
+        ba_fluid_gpu.bind_rw_u(5u32, b.stats),
+    ], move ps)?
+    let sig_rank = ctx.ensure_kernel("narrow_band", "rank_markers")?
+    let pr = b.params.clone()
+    batch.dispatch(mut ctx, sig_rank, combined, [
+        ba_fluid_gpu.bind_ro_f(1u32, b.obs_sdf),
+        ba_fluid_gpu.bind_rw_u(0u32, b.particles),
+        ba_fluid_gpu.bind_rw_u(2u32, b.cells),
+        ba_fluid_gpu.bind_rw_u(3u32, b.prefix),
+        ba_fluid_gpu.bind_rw_u(4u32, b.slots),
+        ba_fluid_gpu.bind_rw_u(5u32, b.stats),
+    ], move pr)?
+    let sig_pack = ctx.ensure_kernel("narrow_band", "pack_markers")?
+    let pp = b.params.clone()
+    batch.dispatch(mut ctx, sig_pack, n_groups, [
+        ba_fluid_gpu.bind_rw_u(0u32, b.particles),
+        ba_fluid_gpu.bind_rw_u(4u32, b.slots),
+        ba_fluid_gpu.bind_rw_u(5u32, b.stats),
+    ], move pp)?
+    let sig_seed = ctx.ensure_kernel("narrow_band", "seed_band")?
+    let psd = b.params.clone()
+    batch.dispatch(mut ctx, sig_seed, combined, [
+        ba_fluid_gpu.bind_ro_f(0u32, b.vel),
+        ba_fluid_gpu.bind_ro_f(1u32, b.obs_sdf),
+        ba_fluid_gpu.bind_rw_u(0u32, b.particles),
+        ba_fluid_gpu.bind_rw_u(2u32, b.cells),
+        ba_fluid_gpu.bind_rw_u(4u32, b.slots),
+        ba_fluid_gpu.bind_rw_u(5u32, b.stats),
+    ], move psd)?
+}
+
+/// Read and decode the narrow-band stats buffer.
+pub fn Band.read_stats(
+    b: Band,
+    ctx: ba_fluid_gpu.GpuContext,
+    dx: f32,
+) -> (u32, BandStats) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let words = ctx.read_buf(b.stats)?
+    BandStats.read(words.view_of(), dx)
+}
+
+priv fn nb_stats_volume(words: [u32], i: u64, dx: f32) -> f64 {
+    let lo = words[i].to_u64()
+    let hi = words[i + 1u64].to_u64()
+    let raw = (hi << 32u32) | lo
+    let dxf = dx.to_f64()
+    let dx3 = dxf * dxf * dxf
+    raw.to_f64() * dx3 / 196608.0f64
+}
+
+pub fn BandStats.read(s: [u32], dx: f32) -> (u32, BandStats) {
+    let active = std.u32.wrapping_add(
+        std.u32.wrapping_add(s[0u64], s[1u64]),
+        s[2u64],
+    )
+    let stats = BandStats {
+        retired: s[3u64],
+        reseeded: s[1u64],
+        refined: s[2u64],
+        grid_cells: s[10u64],
+        grid_volume_m3: nb_stats_volume(s, 6u64, dx),
+        particle_volume_m3: nb_stats_volume(s, 8u64, dx),
+        deferred_seeds: std.u32.wrapping_sub(s[4u64], s[1u64]),
+        deferred_splits: std.u32.wrapping_sub(s[5u64], s[2u64]),
+    }
+    (active, stats)
+}

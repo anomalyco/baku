@@ -1,0 +1,368 @@
+//! Convert the extra drawable components used by viewport glTF export.
+//! Keep the direct MESH inspection API on its original object domain.
+namespace ba_core.glb
+
+priv fn glbv_any_show_render(o: ba_blend.Object) -> bool {
+    let i: u64 = 0u64
+    while i < o.modifiers.len() {
+        if o.modifiers[i].show_render {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn glbv_is_surface_type(ty: ba_blend.ObjectType) -> bool {
+    match ty {
+        .Font => true
+        .Curve => true
+        .Metaball => true
+        _ => false
+    }
+}
+
+pub fn glbv_append(
+    file: ba_blend.Blend,
+    path: str,
+    glb_ns: [u8; 16],
+    mut scene: ba_scene_graph.Scene,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    let objects = ba_blend.Blend.objects(file)
+    let _ = ba_core.blend_bridge.animation.sample(
+        file, mut objects, scene.frame.to_f32() + scene.subframe,
+    )
+    let roots = Set.new<u64>()
+    let budget: u64 = std.u64.MAX
+    let surfaces = Map.new<u64, u64>()
+    let tessellated = Vec.new<ba_blend.Mesh>()
+    let oi: u64 = 0u64
+    while oi < objects.len() {
+        let o = objects[oi]
+        oi = oi + 1u64
+        let id = ba_core.blend_bridge.key(glb_ns, b"OB", o.old)
+        let entity_opt = scene.entities.get_cloned(ba_core.id_key(id))
+        let .Some(entity0) = entity_opt else {
+            continue
+        }
+        let ent = entity0
+        if ba_blend.Object.is_collection_instance(o) && o.visible {
+            let _ = roots.insert(o.old)
+        }
+        if !ba_scene_graph.id_eq(ent.geometry, [0u8; 16])
+            || glbv_any_show_render(o)
+            || !glbv_is_surface_type(o.ty)
+        {
+            continue
+        }
+        // Tessellate a shared datablock only once. A second object may
+        // override individual slots, so the binding is per object.
+        let geometry = ba_core.blend_bridge.key(glb_ns, b"viewport surface", o.old)
+        let present = surfaces.contains(o.data)
+        if !present {
+            if budget == 0u64 {
+                surfaces.insert(o.data, std.u64.MAX)
+            } else {
+                let mesh_opt: Option<ba_blend.Mesh> = match o.ty {
+                    .Font => ba_blend.font_tessellate(file, o.data)
+                    .Curve => ba_blend.curves_tessellate(file, o.data)
+                    _ => ba_blend.metaballs_tessellate(file, o.data)
+                }
+                if mesh_opt is .Some(candidate) {
+                    let cc = candidate.corner_verts.len()
+                    let pc = candidate.positions.len()
+                    let cost = if cc > pc { cc } else { pc }
+                    if candidate.corner_verts.len() == 0u64 || cost > budget {
+                        surfaces.insert(o.data, std.u64.MAX)
+                    } else {
+                        let idx = tessellated.len()
+                        tessellated.push(candidate)
+                        surfaces.insert(o.data, idx)
+                    }
+                } else {
+                    surfaces.insert(o.data, std.u64.MAX)
+                }
+            }
+        }
+        let mesh_idx = match surfaces.get_cloned(o.data) {
+            .Some(v) => v
+            .None => std.u64.MAX
+        }
+        if mesh_idx == std.u64.MAX {
+            continue
+        }
+        let mesh_view = tessellated.get_view(mesh_idx)
+        let .Some(mesh) = mesh_view else {
+            continue
+        }
+        let cc = mesh.corner_verts.len()
+        let pc = mesh.positions.len()
+        let cost = if cc > pc { cc } else { pc }
+        let left_opt = ba_core.checked_sub_u64(budget, cost)
+        let .Some(left) = left_opt else {
+            continue
+        }
+        budget = left
+        let slots = Vec.new<[u8; 16]>()
+        let si: u64 = 0u64
+        while si < o.material_slots.len() {
+            slots.push(ba_core.blend_bridge.key(
+                glb_ns, b"MA", o.material_slots[si].material,
+            ))
+            si = si + 1u64
+        }
+        if slots.is_empty() {
+            slots.push(ba_core.blend_bridge.key(glb_ns, b"MA", 0u64))
+        }
+        let sl: u64 = 0u64
+        while sl < slots.len() {
+            let slot_key = ba_core.id_key(slots[sl])
+            if !scene.materials.contains(slot_key) {
+                scene.materials.insert(
+                    slot_key,
+                    ba_scene_graph.MaterialGraph.principled(
+                        [0.8f32, 0.8f32, 0.8f32],
+                    ),
+                )
+            }
+            sl = sl + 1u64
+        }
+        let lowered = ba_core.blend_bridge.geometry.lower(mesh, move slots)?
+        scene.meshes.insert(ba_core.id_key(geometry), lowered)
+        ent.geometry = geometry
+        scene.entities.insert(ba_core.id_key(id), ent)
+    }
+    if roots.is_empty() {
+        return .Ok(())
+    }
+    // The instance path, not the name or the shared mesh, identifies a
+    // drawn occurrence. Reuse the already evaluated prototype and slots.
+    let limits = ba_blend.InstanceLimits {
+        max_instances: std.u64.MAX,
+        max_depth: 8u64,
+        max_work: std.u64.MAX,
+    }
+    let files = ba_blend.Blend.open_linked_files(file, path)
+    let found_res = ba_blend.LinkedFiles.collection_instances_with(
+        files,
+        file,
+        objects,
+        roots,
+        ba_blend.InstanceMode.Viewport,
+        limits,
+    )
+    let instances = ba_core.lift_blend(found_res)?
+    let prototypes = Map.new<(u64, u64), [u8; 16]>()
+    let ii: u64 = 0u64
+    while ii < instances.len() {
+        let instance = instances[ii]
+        ii = ii + 1u64
+        let object_old = instance.object.old
+        let source_key = (instance.file, object_old)
+        let ob_key = ba_core.blend_bridge.key(glb_ns, b"OB", object_old)
+        let ent = ba_scene_graph.Entity.new([0u8; 16])
+        let src_opt: Option<ba_scene_graph.Entity> = if instance.file == 0u64 {
+            scene.entities.get_cloned(ba_core.id_key(ob_key))
+        } else {
+            Option<ba_scene_graph.Entity>.None
+        }
+        if src_opt is .Some(source) {
+            if ba_scene_graph.id_eq(source.geometry, [0u8; 16]) {
+                continue
+            }
+            ent.name = source.name
+            ent.geometry = source.geometry
+            ent.override_slots = source.override_slots
+        } else {
+            // Off-scene collection members have no direct BSG1 entity.
+            // Resolve the object and its mesh in their own address spaces.
+            if instance.object.ty != ba_blend.ObjectType.Mesh {
+                continue
+            }
+            let cached = prototypes.get_cloned(source_key)
+            if cached is .Some(gid) {
+                ent.geometry = gid
+            } else {
+                // The sampled direct-mesh view can use an OB address
+                // as a synthetic binding for a split n-gon. Off-scene
+                // prototypes must start from the original ID pointer.
+                let doc0_opt = ba_blend.LinkedFiles.blend(files, file, instance.file)
+                let data_opt: Option<u64> = match doc0_opt {
+                    .Some(doc0) => match ba_blend.Blend.get(doc0, object_old) {
+                        .Some(raw) => .Some(raw.ptr("data"))
+                        .None => .None
+                    }
+                    .None => .None
+                }
+                let .Some(data) = data_opt else {
+                    continue
+                }
+                let resolved_opt = ba_blend.LinkedFiles.resolve(
+                    files, file, instance.file, data,
+                )
+                let .Some(resolved) = resolved_opt else {
+                    continue
+                }
+                let owner = resolved.0
+                let addr = resolved.1
+                let doc_opt = ba_blend.LinkedFiles.blend(files, file, owner)
+                let .Some(doc) = doc_opt else {
+                    continue
+                }
+                let raw_opt = ba_blend.Blend.get(doc, addr)
+                let .Some(raw_mesh) = raw_opt else {
+                    continue
+                }
+                if raw_mesh.ty != "Mesh" {
+                    continue
+                }
+                let cost = raw_mesh.int("verts_num")
+                let c1 = raw_mesh.int("totvert")
+                if c1 > cost { cost = c1 }
+                let c2 = raw_mesh.int("corners_num")
+                if c2 > cost { cost = c2 }
+                let c3 = raw_mesh.int("totloop")
+                if c3 > cost { cost = c3 }
+                if cost <= 0i64 || cost.to_u64() > budget {
+                    continue
+                }
+                budget = budget - cost.to_u64()
+                let mesh_res = ba_blend.Blend.mesh(doc, addr)
+                let .Ok(mesh0) = mesh_res else {
+                    continue
+                }
+                let mesh = mesh0
+                let slots = Vec.new<[u8; 16]>()
+                let msi: u64 = 0u64
+                while msi < instance.object.material_slots.len() {
+                    let slot_material = instance.object.material_slots[msi].material
+                    let pair_opt = ba_blend.LinkedFiles.resolve(
+                        files, file, instance.file, slot_material,
+                    )
+                    let pair = match pair_opt {
+                        .Some(p) => p
+                        .None => (instance.file, slot_material)
+                    }
+                    let f = pair.0
+                    let old = pair.1
+                    let ns = if f == 0u64 {
+                        glb_ns
+                    } else {
+                        ba_core.blend_bridge.key(glb_ns, b"library", f)
+                    }
+                    slots.push(ba_core.blend_bridge.key(ns, b"MA", old))
+                    msi = msi + 1u64
+                }
+                if slots.is_empty() {
+                    slots.push(ba_core.blend_bridge.key(glb_ns, b"MA", 0u64))
+                }
+                let sl: u64 = 0u64
+                while sl < slots.len() {
+                    let slot_key = ba_core.id_key(slots[sl])
+                    if !scene.materials.contains(slot_key) {
+                        scene.materials.insert(
+                            slot_key,
+                            ba_scene_graph.MaterialGraph.principled(
+                                [0.8f32, 0.8f32, 0.8f32],
+                            ),
+                        )
+                    }
+                    sl = sl + 1u64
+                }
+                let user = instance.object.clone()
+                user.data = data
+                ba_core.blend_bridge.animation.viewport_stack(mut user)
+                let evaluated: Option<ba_scene_graph.Mesh> = .None
+                if instance.file == owner && glbv_any_show_render(user) {
+                    let lowered_res = ba_core.blend_bridge.eval.lower(
+                        doc,
+                        mut mesh,
+                        user,
+                        slots.view_of(),
+                        Option<Vec<[f32; 3]>>.None,
+                        mut budget,
+                    )
+                    evaluated = lowered_res.ok()
+                }
+                let geometry = match evaluated {
+                    .Some(m) => m
+                    .None => ba_core.blend_bridge.geometry.lower_owned(
+                        mut mesh, move slots,
+                    )?
+                }
+                let gid = ba_core.blend_bridge.key(
+                    ba_core.blend_bridge.key(glb_ns, b"library", instance.file),
+                    b"prototype",
+                    object_old,
+                )
+                scene.meshes.insert(ba_core.id_key(gid), geometry)
+                prototypes.insert(source_key, gid)
+                ent.geometry = gid
+            }
+            ent.name = ba_core.lift_bsg(
+                scene.resources.string(instance.object.name),
+            )?
+        }
+        let id = glb_ns
+        let pn = if instance.path.len() < instance.path_files.len() {
+            instance.path.len()
+        } else {
+            instance.path_files.len()
+        }
+        let pi: u64 = 0u64
+        while pi < pn {
+            id = ba_core.blend_bridge.key(
+                ba_core.blend_bridge.key(
+                    id, b"source", instance.path_files[pi],
+                ),
+                b"instance",
+                instance.path[pi],
+            )
+            pi = pi + 1u64
+        }
+        ent.id = id
+        ent.transform = ba_core.blend_bridge.world_transform(instance.object)
+        let transform = ba_core.blend_bridge.matrix(ent.transform)
+        if !math.Mat4.is_finite(transform)
+            || math.Mat4.determinant(transform) == 0.0f32
+        {
+            continue
+        }
+        let prev = scene.entities.replace(ba_core.id_key(id), ent)
+        if prev is .Some(_) {
+            return .Err(ba_core.err("duplicate viewport instance"))
+        }
+    }
+    .Ok(())
+}
+
+/// Blender's glTF exporter rounds corner normals to four decimals and
+/// renormalizes them before it merges equal corners into one vertex.
+pub fn round_normals(mut scene: ba_scene_graph.Scene) {
+    let meshes = scene.meshes.values_view_mut()
+    for mesh in mut meshes {
+        let ni: u64 = 0u64
+        while ni < mesh.normals.len() {
+            let normal = mesh.normals[ni]
+            let rx = std.f32.round_ties_even(normal[0u64] * 1e4f32) / 1e4f32
+            let ry = std.f32.round_ties_even(normal[1u64] * 1e4f32) / 1e4f32
+            let rz = std.f32.round_ties_even(normal[2u64] * 1e4f32) / 1e4f32
+            let length = std.f32.sqrt(rx * rx + ry * ry + rz * rz)
+            if length == 0.0f32 {
+                mesh.normals[ni] = [0.0f32, 0.0f32, 1.0f32]
+            } else {
+                mesh.normals[ni] = [rx / length, ry / length, rz / length]
+            }
+            ni = ni + 1u64
+        }
+    }
+}
+
+pub fn viewport_append(
+    file: ba_blend.Blend,
+    path: str,
+    glb_ns: [u8; 16],
+    mut scene: ba_scene_graph.Scene,
+) -> Result<(), ba_core.Error> needs { std.sys.Fs, ba_core.CoreOs } {
+    glbv_append(file, path, glb_ns, mut scene)
+}

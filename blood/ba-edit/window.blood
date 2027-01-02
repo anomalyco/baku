@@ -1,0 +1,581 @@
+namespace ba_edit
+
+// A single read barrier for all the tracks in a viewport. The opaque
+// continuation is bound to both the revision and the query.
+
+priv const win_MAX_PAGE: u64 = 256u64
+
+pub struct Window {
+    pub revision: u64
+    pub timeline: str
+    pub end: u32
+    pub rate: ba_edit.time.Rate
+    pub canvas: [u32; 2]
+    pub range: [u32; 2]
+    pub items: Vec<Item>
+    pub next: Option<str>
+}
+
+pub enum Item {
+    Overlay { overlay: Overlay }
+    Clip { clip: Clip, pick: str, take_hash: str, available: [i32; 2] }
+    Take {
+        shot: str,
+        take: str,
+        selected: bool,
+        hash: str,
+        scene: Option<str>,
+        scene_hash: Option<str>,
+        available: [i32; 2]
+    }
+    Chapter { chapter: Chapter }
+    Beat { beat: ba_edit.time.Beat, frame: i64, residual: i64 }
+    Stem {
+        id: str,
+        media: Option<str>,
+        role: ba_edit.mix.Role,
+        at: i64,
+        samples: u64,
+        gain_ratio: [u32; 2]
+    }
+    Note { note: Note }
+}
+
+pub fn Item.to_json(item: Item) -> std.json.Value {
+    match item {
+        .Overlay { overlay } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("type", ba_edit.j_str("overlay")))
+            pairs.push(("overlay", Overlay.to_json(overlay)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Clip { clip, pick, take_hash, available } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+            pairs.push(("type", ba_edit.j_str("clip")))
+            pairs.push(("clip", Clip.to_json(clip)))
+            pairs.push(("pick", ba_edit.j_str(pick)))
+            pairs.push(("take_hash", ba_edit.j_str(take_hash)))
+            pairs.push(("available", ba_edit.j_i32_pair(available)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Take {
+            shot,
+            take,
+            selected,
+            hash,
+            scene,
+            scene_hash,
+            available
+        } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+            pairs.push(("type", ba_edit.j_str("take")))
+            pairs.push(("shot", ba_edit.j_str(shot)))
+            pairs.push(("take", ba_edit.j_str(take)))
+            pairs.push(("selected", ba_edit.j_bool(selected)))
+            pairs.push(("hash", ba_edit.j_str(hash)))
+            let scene_v = if scene is .Some(v) {
+                ba_edit.j_str(v)
+            } else {
+                ba_edit.j_null()
+            }
+            pairs.push(("scene", scene_v))
+            let scene_hash_v = if scene_hash is .Some(v) {
+                ba_edit.j_str(v)
+            } else {
+                ba_edit.j_null()
+            }
+            pairs.push(("scene_hash", scene_hash_v))
+            pairs.push(("available", ba_edit.j_i32_pair(available)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Chapter { chapter } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("type", ba_edit.j_str("chapter")))
+            pairs.push(("chapter", Chapter.to_json(chapter)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Beat { beat, frame, residual } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("type", ba_edit.j_str("beat")))
+            pairs.push(("beat", ba_edit.time.Beat.to_json(beat)))
+            pairs.push(("frame", ba_edit.j_i64(frame)))
+            pairs.push(("residual", ba_edit.j_i64(residual)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Stem { id, media, role, at, samples, gain_ratio } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+            pairs.push(("type", ba_edit.j_str("stem")))
+            pairs.push(("id", ba_edit.j_str(id)))
+            let media_v = if media is .Some(v) {
+                ba_edit.j_str(v)
+            } else {
+                ba_edit.j_null()
+            }
+            pairs.push(("media", media_v))
+            pairs.push(("role", ba_edit.mix.Role.to_json(role)))
+            pairs.push(("at", ba_edit.j_i64(at)))
+            pairs.push(("samples", ba_edit.j_u64(samples)))
+            pairs.push(("gain_ratio", ba_edit.j_u32_pair(gain_ratio)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Note { note } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("type", ba_edit.j_str("note")))
+            pairs.push(("note", Note.to_json(note)))
+            ba_edit.j_obj(move pairs)
+        }
+    }
+}
+
+pub fn Window.to_json(w: Window) -> std.json.Value {
+    let item_vals = Vec.with_capacity<std.json.Value>(w.items.len())
+    let i: u64 = 0u64
+    while i < w.items.len() {
+        item_vals.push(Item.to_json(w.items[i]))
+        i += 1u64
+    }
+    let next_v = if w.next is .Some(s) {
+        ba_edit.j_str(s)
+    } else {
+        ba_edit.j_null()
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+    pairs.push(("revision", ba_edit.j_u64(w.revision)))
+    pairs.push(("timeline", ba_edit.j_str(w.timeline)))
+    pairs.push(("end", ba_edit.j_u32(w.end)))
+    pairs.push(("rate", ba_edit.time.Rate.to_json(w.rate)))
+    pairs.push(("canvas", ba_edit.j_u32_pair(w.canvas)))
+    pairs.push(("range", ba_edit.j_u32_pair(w.range)))
+    pairs.push(("items", ba_edit.j_arr(move item_vals)))
+    pairs.push(("next", next_v))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn win_item_value(item: Item) -> std.json.Value {
+    match item {
+        .Overlay { overlay } => {
+            let opairs = Vec.with_capacity<(str, std.json.Value)>(11u64)
+            opairs.push(("id", ba_edit.j_str(overlay.id)))
+            opairs.push(("path", ba_edit.j_str(overlay.path)))
+            opairs.push(("at", ba_edit.j_u32_pair(overlay.at)))
+            opairs.push(("first", ba_edit.j_i32(overlay.first)))
+            opairs.push(("x", ba_edit.j_i32(overlay.x)))
+            opairs.push(("y", ba_edit.j_i32(overlay.y)))
+            opairs.push(("scale", ba_edit.j_f64(overlay.scale.to_f64())))
+            opairs.push(("opacity", ba_edit.j_f64(overlay.opacity.to_f64())))
+            opairs.push(("fade_in", ba_edit.j_u32(overlay.fade_in)))
+            opairs.push(("fade_out", ba_edit.j_u32(overlay.fade_out)))
+            opairs.push(("z", ba_edit.j_i32(overlay.z)))
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("type", ba_edit.j_str("overlay")))
+            pairs.push(("overlay", ba_edit.j_obj(move opairs)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Clip { clip, pick, take_hash, available } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+            pairs.push(("type", ba_edit.j_str("clip")))
+            pairs.push(("clip", Clip.to_json(clip)))
+            pairs.push(("pick", ba_edit.j_str(pick)))
+            pairs.push(("take_hash", ba_edit.j_str(take_hash)))
+            pairs.push(("available", ba_edit.j_i32_pair(available)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Take {
+            shot,
+            take,
+            selected,
+            hash,
+            scene,
+            scene_hash,
+            available
+        } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+            pairs.push(("type", ba_edit.j_str("take")))
+            pairs.push(("shot", ba_edit.j_str(shot)))
+            pairs.push(("take", ba_edit.j_str(take)))
+            pairs.push(("selected", ba_edit.j_bool(selected)))
+            pairs.push(("hash", ba_edit.j_str(hash)))
+            let scene_v = if scene is .Some(v) {
+                ba_edit.j_str(v)
+            } else {
+                ba_edit.j_null()
+            }
+            pairs.push(("scene", scene_v))
+            let scene_hash_v = if scene_hash is .Some(v) {
+                ba_edit.j_str(v)
+            } else {
+                ba_edit.j_null()
+            }
+            pairs.push(("scene_hash", scene_hash_v))
+            pairs.push(("available", ba_edit.j_i32_pair(available)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Chapter { chapter } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("type", ba_edit.j_str("chapter")))
+            pairs.push(("chapter", Chapter.to_json(chapter)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Beat { beat, frame, residual } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+            pairs.push(("type", ba_edit.j_str("beat")))
+            pairs.push(("beat", ba_edit.time.Beat.to_json(beat)))
+            pairs.push(("frame", ba_edit.j_i64(frame)))
+            pairs.push(("residual", ba_edit.j_i64(residual)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Stem { id, media, role, at, samples, gain_ratio } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+            pairs.push(("type", ba_edit.j_str("stem")))
+            pairs.push(("id", ba_edit.j_str(id)))
+            let media_v = if media is .Some(v) {
+                ba_edit.j_str(v)
+            } else {
+                ba_edit.j_null()
+            }
+            pairs.push(("media", media_v))
+            pairs.push(("role", ba_edit.mix.Role.to_json(role)))
+            pairs.push(("at", ba_edit.j_i64(at)))
+            pairs.push(("samples", ba_edit.j_u64(samples)))
+            pairs.push(("gain_ratio", ba_edit.j_u32_pair(gain_ratio)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Note { note } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("type", ba_edit.j_str("note")))
+            pairs.push(("note", Note.to_json(note)))
+            ba_edit.j_obj(move pairs)
+        }
+    }
+}
+
+pub fn Window.to_value_json(w: Window) -> std.json.Value {
+    let item_vals = Vec.with_capacity<std.json.Value>(w.items.len())
+    let i: u64 = 0u64
+    while i < w.items.len() {
+        item_vals.push(win_item_value(w.items[i]))
+        i += 1u64
+    }
+    let next_v = if w.next is .Some(s) {
+        ba_edit.j_str(s)
+    } else {
+        ba_edit.j_null()
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+    pairs.push(("revision", ba_edit.j_u64(w.revision)))
+    pairs.push(("timeline", ba_edit.j_str(w.timeline)))
+    pairs.push(("end", ba_edit.j_u32(w.end)))
+    pairs.push(("rate", ba_edit.time.Rate.to_json(w.rate)))
+    pairs.push(("canvas", ba_edit.j_u32_pair(w.canvas)))
+    pairs.push(("range", ba_edit.j_u32_pair(w.range)))
+    pairs.push(("items", ba_edit.j_arr(move item_vals)))
+    pairs.push(("next", next_v))
+    ba_edit.j_sort_recursive(ba_edit.j_obj(move pairs))
+}
+
+pub fn Project.edit_get(
+    p: Project,
+    range: Option<[u32; 2]>,
+    cursor: Option<str>,
+    limit: u64
+) -> Window needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let t = p.snapshot()?
+    Timeline.window(t, range, .None, cursor, limit)?
+}
+
+pub fn Timeline.window(
+    t: Timeline,
+    range: Option<[u32; 2]>,
+    shot: Option<str>,
+    cursor: Option<str>,
+    limit: u64
+) -> Window fails { ba_edit.Error } {
+    let (a, b) = match range {
+        .Some(r) => (r[0], r[1]),
+        .None => (0u32, Timeline.end(t)),
+    }
+    if !(limit >= 1u64 && limit <= win_MAX_PAGE) {
+        fail ba_edit.err("edit get --limit must be 1..=256 (got ${limit}); pass the returned next token as --cursor to continue")
+    }
+    let total_end = Timeline.end(t)
+    let viewport_ok = (a < b || (a == 0u32 && b == 0u32 && total_end == 0u32)) && b <= total_end
+    if !viewport_ok {
+        fail ba_edit.err("invalid viewport ${a}:${b}: expected 0 <= start < end <= ${total_end}")
+    }
+    let shot_present: bool = shot.is_some()
+    let shot_name: str = if shot is .Some(name) {
+        name.clone()
+    } else {
+        ""
+    }
+    let key_items = Vec.with_capacity<std.json.Value>(5u64)
+    key_items.push(ba_edit.j_u64(t.revision))
+    key_items.push(ba_edit.j_str(t.name.clone()))
+    key_items.push(ba_edit.j_u32(a))
+    key_items.push(ba_edit.j_u32(b))
+    let shot_val = if shot_present {
+        ba_edit.j_str(shot_name.clone())
+    } else {
+        ba_edit.j_null()
+    }
+    key_items.push(shot_val)
+    let token = ba_edit.j_key("view:v2", ba_edit.j_arr(move key_items))
+    let offset: u64 = if cursor is .Some(c) {
+        let colon = std.text.find(c, ":") catch {
+            _ => fail ba_edit.err("invalid cursor")
+        }
+        let guard = c[0u64 .. colon].clone()
+        if !(std.text.cmp(guard, token.clone()) == .Equal) {
+            fail ba_edit.err("REV_CONFLICT: stale viewport cursor")
+        }
+        win_parse_usize(c[colon + 1u64 .. c.len()].clone())?
+    } else {
+        0u64
+    }
+    let pager = win_Pager {
+        token: token.clone(),
+        offset: offset,
+        limit: limit,
+        n: 0u64,
+        items: Vec.new<Item>(),
+        next: .None,
+        stopped: false
+    }
+    if shot_present {
+        let shot_opt = t.shots.lookup_str(shot_name.clone())
+        let s = match shot_opt {
+            .Some(v) => v,
+            .None => fail ba_edit.err("unknown shot"),
+        }
+        let take_keys = Vec.new<str>()
+        let tkv = s.takes.keys_view()
+        let tki: u64 = 0u64
+        while tki < tkv.len() {
+            take_keys.push(tkv[tki].clone())
+            tki += 1u64
+        }
+        take_keys.sort_by { x, y => std.text.cmp(x.clone(), y.clone()) }
+        let ti: u64 = 0u64
+        while ti < take_keys.len() && !pager.stopped {
+            let take_id = take_keys[ti].clone()
+            let take_opt = s.takes.lookup_str(take_id.clone())
+            let tk = match take_opt {
+                .Some(v) => v,
+                .None => fail ba_edit.err("unknown take"),
+            }
+            let hash = tk.digest()?
+            let selected = std.text.cmp(take_id.clone(), s.pick) == .Equal
+            pager.win_push(Item.Take {
+                shot: shot_name.clone(),
+                take: take_id,
+                selected: selected,
+                hash: hash,
+                scene: tk.scene.clone(),
+                scene_hash: tk.scene_hash.clone(),
+                available: tk.available
+            })
+            ti += 1u64
+        }
+    }
+    // A join at c reads both clips on [c-left,c+right). Widen candidates
+    // before pagination; joins cannot overlap.
+    let lo: u64 = 0u64
+    let hi: u64 = t.clips.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if t.clips[mid].at[1] <= a {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let start0: u64 = lo
+    let start: u64 = if start0 < t.clips.len() {
+        let c0 = t.clips[start0]
+        let widen: bool = if c0.transition is .Some(tr) {
+            c0.at[0].saturating_add(tr.right) > a
+        } else {
+            false
+        }
+        if widen {
+            start0.saturating_sub(1u64)
+        } else {
+            start0
+        }
+    } else {
+        start0
+    }
+    let ci: u64 = start
+    while ci < t.clips.len() && !pager.stopped {
+        let c = t.clips[ci]
+        let left: u32 = if c.transition is .Some(tr) {
+            tr.left
+        } else {
+            0u32
+        }
+        if c.at[0].saturating_sub(left) >= b {
+            break
+        }
+        let shot_ok: bool = !shot_present || std.text.cmp(shot_name, c.shot.clone()) == .Equal
+        if shot_ok {
+            let take = t.selected(c.shot.clone())?
+            let pick: str = match t.shots.lookup_str(c.shot.clone()) {
+                .Some(rec) => rec.pick,
+                .None => fail ba_edit.err("unknown shot ${c.shot}"),
+            }
+            let take_hash = take.digest()?
+            pager.win_push(Item.Clip {
+                clip: c.clone(),
+                pick: pick,
+                take_hash: take_hash,
+                available: take.available
+            })
+        }
+        ci += 1u64
+    }
+    if !pager.stopped {
+        let ni: u64 = 0u64
+        while ni < t.notes.len() && !pager.stopped {
+            let note = t.notes[ni]
+            let in_range = note.record_frame >= a && note.record_frame < b
+            let shot_ok: bool = !shot_present || std.text.cmp(shot_name, note.shot.clone()) == .Equal
+            if in_range && shot_ok {
+                pager.win_push(Item.Note { note: note.clone() })
+            }
+            ni += 1u64
+        }
+    }
+    if !pager.stopped && !shot_present {
+        let oi: u64 = 0u64
+        while oi < t.overlays.len() && !pager.stopped {
+            let o = t.overlays[oi]
+            if o.at[0] < b && o.at[1] > a {
+                pager.win_push(Item.Overlay { overlay: o.clone() })
+            }
+            oi += 1u64
+        }
+    }
+    if !pager.stopped && !shot_present {
+        let chi: u64 = 0u64
+        while chi < t.chapters.len() && !pager.stopped {
+            let c = t.chapters[chi]
+            if c.at[0] < b && c.at[1] > a {
+                pager.win_push(Item.Chapter { chapter: c.clone() })
+            }
+            chi += 1u64
+        }
+    }
+    if !pager.stopped && !shot_present {
+        let x: i64 = t.rate.sample(a.to_i64())?
+        let y: i64 = t.rate.sample(b.to_i64())?
+        let x_i = ba_edit.I128.from_i64(x)
+        let si: u64 = 0u64
+        while si < t.stems.len() && !pager.stopped {
+            let s = t.stems[si]
+            if s.at < y {
+                let s_end = ba_edit.I128.add(
+                    ba_edit.I128.from_i64(s.at),
+                    ba_edit.I128.from_u64(s.samples)
+                )
+                if ba_edit.I128.cmp(s_end, x_i) == .Greater {
+                    pager.win_push(Item.Stem {
+                        id: s.id.clone(),
+                        media: s.media.clone(),
+                        role: s.role,
+                        at: s.at,
+                        samples: s.samples,
+                        gain_ratio: s.gain_ratio
+                    })
+                }
+            }
+            si += 1u64
+        }
+        // Partition point for beat.sample < x.
+        let bsearch_lo: u64 = 0u64
+        let bsearch_hi: u64 = t.beats.len()
+        while bsearch_lo < bsearch_hi {
+            let mid = bsearch_lo + (bsearch_hi - bsearch_lo) / 2u64
+            if t.beats[mid].sample < x {
+                bsearch_lo = mid + 1u64
+            } else {
+                bsearch_hi = mid
+            }
+        }
+        let bi: u64 = bsearch_lo
+        while bi < t.beats.len() && !pager.stopped {
+            let beat = t.beats[bi]
+            if beat.sample >= y {
+                break
+            }
+            let frame = t.rate.nearest_frame(beat.sample)?
+            let residual = t.rate.sample(frame)? - beat.sample
+            pager.win_push(Item.Beat {
+                beat: beat.clone(),
+                frame: frame,
+                residual: residual
+            })
+            bi += 1u64
+        }
+    }
+    Window {
+        revision: t.revision,
+        timeline: t.name.clone(),
+        end: total_end,
+        rate: t.rate,
+        canvas: t.canvas,
+        range: [a, b],
+        items: pager.items,
+        next: pager.next
+    }
+}
+
+priv struct win_Pager {
+    priv token: str
+    priv offset: u64
+    priv limit: u64
+    priv n: u64
+    priv items: Vec<Item>
+    priv next: Option<str>
+    priv stopped: bool
+}
+
+priv fn win_Pager.win_push(mut p: win_Pager, item: Item) -> () {
+    if p.n >= p.offset && p.items.len() < p.limit {
+        p.items.push(item.clone())
+    } else if p.items.len() == p.limit {
+        p.next = .Some("${p.token}:${p.n}")
+        p.stopped = true
+        return
+    }
+    p.n += 1u64
+}
+
+priv fn win_parse_usize(s: str) -> u64 fails { ba_edit.Error } {
+    let len = s.len()
+    if len == 0u64 {
+        fail ba_edit.err("cannot parse integer from empty string")
+    }
+    let start: u64 = if s.byte(0u64) == 43u8 {
+        1u64
+    } else {
+        0u64
+    }
+    if start == len {
+        fail ba_edit.err("invalid digit found in string")
+    }
+    let acc: u64 = 0u64
+    let i: u64 = start
+    while i < len {
+        let ch = s.byte(i)
+        if ch < 48u8 || ch > 57u8 {
+            fail ba_edit.err("invalid digit found in string")
+        }
+        let d: u64 = (ch - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail ba_edit.err("number too large to fit in target type")
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    acc
+}

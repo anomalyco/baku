@@ -1,0 +1,2363 @@
+namespace ba_blend
+
+// Native Blood geometry tests for Curve, Font/Bfont, Curves/PointCloud
+// tessellation, hair evaluation helpers and Grease Pencil v3 fixtures.
+
+// ---------------------------------------------------------------------------
+// shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn tbg_header_503() -> Header {
+    Header {
+        endian: Endian.Little,
+        pointer_size: 8u64,
+        version: 503u16,
+        large: true,
+    }
+}
+
+priv fn tbg_approx3(a: [f32; 3], b: [f32; 3], eps: f32) -> bool {
+    std.f32.abs(a[0] - b[0]) <= eps && std.f32.abs(a[1] - b[1]) <= eps && std.f32.abs(a[2] - b[2]) <= eps
+}
+
+priv fn tbg_len3(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+}
+
+priv fn tbg_edge_key(a: i32, b: i32) -> u64 {
+    (a.to_u32().to_u64() << 32u64) | b.to_u32().to_u64()
+}
+
+priv fn tbg_edge_reverse(k: u64) -> u64 {
+    ((k & 0xffffffffu64) << 32u64) | (k >> 32u64)
+}
+
+priv fn tbg_i32_eq(actual: [i32], expected: [i32]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0u64..actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// synthetic blend builder (embedded DNA)
+// ---------------------------------------------------------------------------
+
+priv struct tbg_RawBlock {
+    code: [u8; 4],
+    old: u64,
+    sdna: u64,
+    count: u64,
+    payload: Vec<u8>,
+}
+
+priv struct tbg_MiniBlend {
+    header: Header,
+    dna: Dna,
+    dna_bytes: Vec<u8>,
+    blocks: Vec<tbg_RawBlock>,
+}
+
+priv fn tbg_mb_new() -> Option<tbg_MiniBlend> {
+    let header = tbg_header_503()
+    let .Ok(dna_bytes) = dna_embed_raw() else {
+        return .None
+    }
+    let .Ok(dna) = Dna.parse(dna_bytes.view_of(), header) else {
+        return .None
+    }
+    let blocks: Vec<tbg_RawBlock> = Vec.new<tbg_RawBlock>()
+    .Some(tbg_MiniBlend {
+        header: header,
+        dna: dna,
+        dna_bytes: dna_bytes,
+        blocks: blocks,
+    })
+}
+
+priv fn tbg_mb_add_struct(mut b: tbg_MiniBlend, code: [u8; 4], old: u64, ty: str, count: u64) -> Option<u64> {
+    let .Some(sdna) = Dna.find(b.dna, ty) else {
+        return .None
+    }
+    let .Some(st) = Dna.structure(b.dna, sdna) else {
+        return .None
+    }
+    let size = st.size
+    let .Some(total) = bl_checked_mul(size, count) else {
+        return .None
+    }
+    let payload = Vec.filled<u8>(total, 0u8)
+    let idx = b.blocks.len()
+    b.blocks.push(tbg_RawBlock {
+        code: code,
+        old: old,
+        sdna: sdna,
+        count: count,
+        payload: payload,
+    })
+    .Some(idx)
+}
+
+priv fn tbg_mb_add_raw(mut b: tbg_MiniBlend, old: u64, bytes: [u8]) -> u64 {
+    let payload = Vec.with_capacity<u8>(bytes.len())
+    payload.push_bytes(bytes)
+    let idx = b.blocks.len()
+    b.blocks.push(tbg_RawBlock {
+        code: [68u8, 65u8, 84u8, 65u8],
+        old: old,
+        sdna: 0u64,
+        count: 1u64,
+        payload: payload,
+    })
+    idx
+}
+
+priv fn tbg_mb_field_loc(b: tbg_MiniBlend, elem: u64, ty: str, path: str) -> Option<(u64, u64)> {
+    let .Some(sdna) = Dna.find(b.dna, ty) else {
+        return .None
+    }
+    let .Some(st) = Dna.structure(b.dna, sdna) else {
+        return .None
+    }
+    let .Some(offset) = bl_checked_mul(elem, st.size) else {
+        return .None
+    }
+    let parts = path.split(".")
+    if parts.len() == 0u64 {
+        return .None
+    }
+    let size: u64 = 0u64
+    let found: u64 = 0u64
+    for idx in 0u64..parts.len() {
+        let .Some(field) = Dna.field(b.dna, sdna, parts[idx]) else {
+            return .None
+        }
+        offset = offset + field.offset
+        if idx + 1u64 == parts.len() {
+            size = field.size
+            found = 1u64
+            break
+        }
+        let next_ty = Dna.type_name(b.dna, field.ty)
+        let .Some(next) = Dna.find(b.dna, next_ty) else {
+            return .None
+        }
+        sdna = next
+    }
+    if found == 0u64 {
+        return .None
+    }
+    .Some((offset, size))
+}
+
+priv fn tbg_mb_set_bits(mut b: tbg_MiniBlend, block_idx: u64, elem: u64, ty: str, path: str, value: u64) -> bool {
+    if block_idx >= b.blocks.len() {
+        return false
+    }
+    let .Some(loc) = tbg_mb_field_loc(b, elem, ty, path) else {
+        return false
+    }
+    let offset = loc.0
+    let size = loc.1
+    if size == 0u64 || size > 8u64 {
+        return false
+    }
+    let .Some(end) = bl_checked_add(offset, size) else {
+        return false
+    }
+    if end > b.blocks[block_idx].payload.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < size {
+        let byte = ((value >> (i * 8u64)) & 255u64).to_u8()
+        b.blocks[block_idx].payload[offset + i] = byte
+        i += 1u64
+    }
+    true
+}
+
+priv fn tbg_mb_set_u64(mut b: tbg_MiniBlend, block_idx: u64, elem: u64, ty: str, path: str, value: u64) -> bool {
+    tbg_mb_set_bits(mut b, block_idx, elem, ty, path, value)
+}
+
+priv fn tbg_mb_set_f32(mut b: tbg_MiniBlend, block_idx: u64, elem: u64, ty: str, path: str, value: f32) -> bool {
+    tbg_mb_set_bits(mut b, block_idx, elem, ty, path, std.f32.to_bits(value).to_u64())
+}
+
+priv fn tbg_mb_set_array_f32(mut b: tbg_MiniBlend, block_idx: u64, elem: u64, ty: str, field_name: str, comp: u64, value: f32) -> bool {
+    if block_idx >= b.blocks.len() {
+        return false
+    }
+    let .Some(sdna) = Dna.find(b.dna, ty) else {
+        return false
+    }
+    let .Some(st) = Dna.structure(b.dna, sdna) else {
+        return false
+    }
+    let .Some(base) = bl_checked_mul(elem, st.size) else {
+        return false
+    }
+    let .Some(field) = Dna.field(b.dna, sdna, field_name) else {
+        return false
+    }
+    let .Some(pos) = bl_checked_add(base, field.offset) else {
+        return false
+    }
+    let .Some(at) = bl_checked_add(pos, comp * 4u64) else {
+        return false
+    }
+    let .Some(end) = bl_checked_add(at, 4u64) else {
+        return false
+    }
+    if end > b.blocks[block_idx].payload.len() {
+        return false
+    }
+    let bits = std.f32.to_bits(value)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let byte = ((bits.to_u64() >> (i * 8u64)) & 255u64).to_u8()
+        b.blocks[block_idx].payload[at + i] = byte
+        i += 1u64
+    }
+    true
+}
+
+priv fn tbg_mb_push_attr(mut b: tbg_MiniBlend, attrs_block: u64, slot: u64, base_old: u64, name: str, dtype: i16, domain: i8, size: u64, single: bool, bytes: [u8]) -> bool {
+    let name_buf = Vec.with_capacity<u8>(name.len() + 1u64)
+    let ni: u64 = 0u64
+    while ni < name.len() {
+        name_buf.push_byte(name.byte(ni))
+        ni += 1u64
+    }
+    name_buf.push_byte(0u8)
+    let _ = tbg_mb_add_raw(mut b, base_old, name_buf.view_of())
+    let .Some(arr) = tbg_mb_add_struct(mut b, [68u8, 65u8, 84u8, 65u8], base_old + 1u64, "AttributeArray", 1u64) else {
+        return false
+    }
+    let _ = tbg_mb_add_raw(mut b, base_old + 2u64, bytes)
+    let single_u = if single { 1u64 } else { 0u64 }
+    let ok0 = tbg_mb_set_u64(mut b, arr, 0u64, "AttributeArray", "data", base_old + 2u64)
+    let ok1 = tbg_mb_set_u64(mut b, arr, 0u64, "AttributeArray", "size", size)
+    let ok2 = tbg_mb_set_u64(mut b, arr, 0u64, "AttributeArray", "is_single", single_u)
+    let ok3 = tbg_mb_set_u64(mut b, attrs_block, slot, "Attribute", "name", base_old)
+    let ok4 = tbg_mb_set_u64(mut b, attrs_block, slot, "Attribute", "data_type", dtype.to_u64())
+    let ok5 = tbg_mb_set_u64(mut b, attrs_block, slot, "Attribute", "domain", domain.to_i64().to_u64())
+    let ok6 = tbg_mb_set_u64(mut b, attrs_block, slot, "Attribute", "data", base_old + 1u64)
+    ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6
+}
+
+priv fn tbg_mb_finish(b: tbg_MiniBlend) -> Option<BlendOwned> {
+    let .Ok(out) = Header.encode(b.header) else {
+        return .None
+    }
+    for i in 0u64..b.blocks.len() {
+        let payload_len = b.blocks[i].payload.len()
+        let blk = Block {
+            code: b.blocks[i].code,
+            old: b.blocks[i].old,
+            sdna: b.blocks[i].sdna,
+            count: b.blocks[i].count,
+            len: payload_len,
+            start: 0u64,
+        }
+        let .Ok(head) = Block.encode(blk, b.header) else {
+            return .None
+        }
+        out.push_bytes(head.view_of())
+        out.push_bytes(b.blocks[i].payload.view_of())
+    }
+    let dna_blk = Block {
+        code: [68u8, 78u8, 65u8, 49u8],
+        old: 0xffff0000u64,
+        sdna: 0u64,
+        count: 1u64,
+        len: b.dna_bytes.len(),
+        start: 0u64,
+    }
+    let .Ok(dna_head) = Block.encode(dna_blk, b.header) else {
+        return .None
+    }
+    out.push_bytes(dna_head.view_of())
+    out.push_bytes(b.dna_bytes.view_of())
+    let end_blk = Block {
+        code: [69u8, 78u8, 68u8, 66u8],
+        old: 0u64,
+        sdna: 0u64,
+        count: 0u64,
+        len: 0u64,
+        start: 0u64,
+    }
+    let .Ok(end_head) = Block.encode(end_blk, b.header) else {
+        return .None
+    }
+    out.push_bytes(end_head.view_of())
+    let .Ok(owned) = BlendOwned.parse(out.view_of()) else {
+        return .None
+    }
+    .Some(owned)
+}
+
+priv fn tbg_mb_curves_base(mut b: tbg_MiniBlend, attrs_count: u64) -> Option<(u64, u64)> {
+    let .Some(cv) = tbg_mb_add_struct(mut b, [67u8, 86u8, 0u8, 0u8], 1u64, "Curves", 1u64) else {
+        return .None
+    }
+    if attrs_count == 0u64 {
+        return .Some((cv, 0u64))
+    }
+    let .Some(attrs) = tbg_mb_add_struct(mut b, [68u8, 65u8, 84u8, 65u8], 2u64, "Attribute", attrs_count) else {
+        return .None
+    }
+    if !tbg_mb_set_u64(mut b, cv, 0u64, "Curves", "geometry.attribute_storage.dna_attributes", 2u64) {
+        return .None
+    }
+    if !tbg_mb_set_u64(mut b, cv, 0u64, "Curves", "geometry.attribute_storage.dna_attributes_num", attrs_count) {
+        return .None
+    }
+    .Some((cv, attrs))
+}
+
+priv fn tbg_mb_pointcloud_base(mut b: tbg_MiniBlend, attrs_count: u64) -> Option<(u64, u64)> {
+    let .Some(pt) = tbg_mb_add_struct(mut b, [80u8, 84u8, 0u8, 0u8], 1u64, "PointCloud", 1u64) else {
+        return .None
+    }
+    if attrs_count == 0u64 {
+        return .Some((pt, 0u64))
+    }
+    let .Some(attrs) = tbg_mb_add_struct(mut b, [68u8, 65u8, 84u8, 65u8], 2u64, "Attribute", attrs_count) else {
+        return .None
+    }
+    if !tbg_mb_set_u64(mut b, pt, 0u64, "PointCloud", "attribute_storage.dna_attributes", 2u64) {
+        return .None
+    }
+    if !tbg_mb_set_u64(mut b, pt, 0u64, "PointCloud", "attribute_storage.dna_attributes_num", attrs_count) {
+        return .None
+    }
+    .Some((pt, attrs))
+}
+
+priv fn tbg_mb_curve_geom(mut b: tbg_MiniBlend, cv: u64, points: u64, curves: u64, offsets_old: u64) -> bool {
+    let ok0 = tbg_mb_set_u64(mut b, cv, 0u64, "Curves", "geometry.point_size", points)
+    let ok1 = tbg_mb_set_u64(mut b, cv, 0u64, "Curves", "geometry.curve_size", curves)
+    let ok2 = tbg_mb_set_u64(mut b, cv, 0u64, "Curves", "geometry.curve_offsets", offsets_old)
+    ok0 && ok1 && ok2
+}
+
+priv fn tbg_mb_curve_link_nurb(mut b: tbg_MiniBlend, cv: u64, nurb_old: u64) -> bool {
+    let ok0 = tbg_mb_set_u64(mut b, cv, 0u64, "Curve", "nurb.first", nurb_old)
+    let ok1 = tbg_mb_set_u64(mut b, cv, 0u64, "Curve", "nurb.last", nurb_old)
+    ok0 && ok1
+}
+
+priv fn tbg_push_bpoint_array(mut b: tbg_MiniBlend, old: u64, pts: [[f32; 4]]) -> bool {
+    let .Some(bp) = tbg_mb_add_struct(mut b, [68u8, 65u8, 84u8, 65u8], old, "BPoint", pts.len()) else {
+        return false
+    }
+    for i in 0u64..pts.len() {
+        for c in 0u64..4u64 {
+            if !tbg_mb_set_array_f32(mut b, bp, i, "BPoint", "vec", c, pts[i][c]) {
+                return false
+            }
+        }
+        if !tbg_mb_set_f32(mut b, bp, i, "BPoint", "radius", 1.0f32) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// curves_tessellate fixture and synthetic tests
+// ---------------------------------------------------------------------------
+
+test "curves tilt rotates one end and closed bisectors follow ring" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("blood/ba-blend/testdata/instances.blend")?
+        let .Ok(owned_a) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+        let view_a = BlendOwned.as_view(owned_a)
+        let ids = Blend.ids(view_a, "CU")
+        assert ids.len() == 1u64
+        let cu = ids[0u64]
+        let id = cu.old
+        let nurbs = cu.list("nurb")
+        assert nurbs.len() >= 1u64
+        let bps = nurbs[0u64].array("bp")
+        assert bps.len() == 2u64
+        let p = bps[0u64]
+        let addr = p.old
+        let tilt_opt = if p.field("alfa") is .Some(_) { p.field("alfa") } else { p.field("tilt") }
+        let .Some(tilt_field) = tilt_opt else { assert false; return }
+        let tilt = tilt_field.offset
+        let original_opt = curves_tessellate(view_a, id)
+        let .Some(original) = original_opt else { assert false; return }
+        let .Ok(owned_b) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+        let .Ok(_) = BlendOwned.patch_in(mut owned_b, id, addr, tilt, [std.f32.HALF_PI]) else { assert false; return }
+        let view2 = BlendOwned.as_view(owned_b)
+        let rotated_opt = curves_tessellate(view2, id)
+        let .Some(rotated) = rotated_opt else { assert false; return }
+        assert original.positions.len() == rotated.positions.len()
+        let half = original.positions.len() / 2u64
+        assert half > 0u64
+        for i in 0u64..half {
+            let a = original.positions[i]
+            let b = rotated.positions[i]
+            let q: [f32; 3] = [-a[1], a[0], a[2]]
+            let d: [f32; 3] = [q[0] - b[0], q[1] - b[1], q[2] - b[2]]
+            assert tbg_len3(d) < 1e-5f32
+        }
+        for i in half..original.positions.len() {
+            assert original.positions[i] == rotated.positions[i]
+        }
+
+        // Closed cyclic square: the generated tube rings close and stay finite.
+        let .Some(mb) = tbg_mb_new() else { assert false; return }
+        let .Some(cv) = tbg_mb_add_struct(mut mb, [67u8, 85u8, 0u8, 0u8], 1u64, "Curve", 1u64) else { assert false; return }
+        assert tbg_mb_set_f32(mut mb, cv, 0u64, "Curve", "width", 1.0f32)
+        assert tbg_mb_set_f32(mut mb, cv, 0u64, "Curve", "ext2", 0.25f32)
+        assert tbg_mb_set_u64(mut mb, cv, 0u64, "Curve", "flag", 1u64)
+        assert tbg_mb_set_u64(mut mb, cv, 0u64, "Curve", "bevresol", 2u64)
+        let square: [[f32; 4]; 4] = [
+            [1.0f32, 1.0f32, 0.0f32, 1.0f32],
+            [-1.0f32, 1.0f32, 0.0f32, 1.0f32],
+            [-1.0f32, -1.0f32, 0.0f32, 1.0f32],
+            [1.0f32, -1.0f32, 0.0f32, 1.0f32],
+        ]
+        assert tbg_push_bpoint_array(mut mb, 0x300u64, square)
+        let .Some(nurb) = tbg_mb_add_struct(mut mb, [68u8, 65u8, 84u8, 65u8], 0x200u64, "Nurb", 1u64) else { assert false; return }
+        assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "type", 0u64)
+        assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "pntsu", 4u64)
+        assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "pntsv", 1u64)
+        assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "resolu", 12u64)
+        assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "flagu", 1u64)
+        assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "bp", 0x300u64)
+        assert tbg_mb_curve_link_nurb(mut mb, cv, 0x200u64)
+        let .Some(owned2) = tbg_mb_finish(mb) else { assert false; return }
+        let view3 = BlendOwned.as_view(owned2)
+        let .Some(closed) = curves_tessellate(view3, 1u64) else { assert false; return }
+        assert closed.positions.len() > 0u64
+        for i in 0u64..closed.positions.len() {
+            let q = closed.positions[i]
+            assert std.f32.is_finite(q[0]) && std.f32.is_finite(q[1]) && std.f32.is_finite(q[2])
+        }
+    }
+}
+
+test "curves extruded front and back faces point outward" {
+    let .Some(mb) = tbg_mb_new() else { assert false; return }
+    let .Some(cv) = tbg_mb_add_struct(mut mb, [67u8, 85u8, 0u8, 0u8], 1u64, "Curve", 1u64) else { assert false; return }
+    assert tbg_mb_set_f32(mut mb, cv, 0u64, "Curve", "width", 1.0f32)
+    assert tbg_mb_set_f32(mut mb, cv, 0u64, "Curve", "ext1", 0.2f32)
+    assert tbg_mb_set_f32(mut mb, cv, 0u64, "Curve", "ext2", 0.0f32)
+    assert tbg_mb_set_u64(mut mb, cv, 0u64, "Curve", "flag", 6u64)
+    let pts: [[f32; 4]; 4] = [
+        [0.0f32, 1.0f32, 0.0f32, 1.0f32],
+        [1.0f32, 1.0f32, 0.0f32, 1.0f32],
+        [1.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    ]
+    assert tbg_push_bpoint_array(mut mb, 0x300u64, pts)
+    let .Some(nurb) = tbg_mb_add_struct(mut mb, [68u8, 65u8, 84u8, 65u8], 0x200u64, "Nurb", 1u64) else { assert false; return }
+    assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "type", 0u64)
+    assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "pntsu", 4u64)
+    assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "pntsv", 1u64)
+    assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "resolu", 12u64)
+    assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "flagu", 1u64)
+    assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "bp", 0x300u64)
+    assert tbg_mb_curve_link_nurb(mut mb, cv, 0x200u64)
+    let .Some(owned) = tbg_mb_finish(mb) else { assert false; return }
+    let view = BlendOwned.as_view(owned)
+    let .Some(mesh) = curves_tessellate(view, 1u64) else { assert false; return }
+    assert mesh.face_count() == 8u64
+    assert mesh.positions[0u64][2u64] > 0.0f32
+    for f in 0u64..mesh.face_count() {
+        let .Some(face) = mesh.face_verts(f) else { assert false; return }
+        assert face.len() >= 3u64
+        let a = mesh.positions[face[0u64].to_u64()]
+        let b = mesh.positions[face[1u64].to_u64()]
+        let c = mesh.positions[face[2u64].to_u64()]
+        let ab: [f32; 3] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+        let ac: [f32; 3] = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+        let n: [f32; 3] = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ]
+        let out: [f32; 3] = [a[0] - 0.5f32, a[1] - 0.5f32, a[2]]
+        let d = n[0] * out[0] + n[1] * out[1] + n[2] * out[2]
+        assert d > 0.0f32
+    }
+}
+
+test "curves closed profile reuses rings and preserves winding" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("blood/ba-blend/testdata/instances.blend")?
+        let .Ok(owned_a) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+        let view_a = BlendOwned.as_view(owned_a)
+        let ids = Blend.ids(view_a, "CU")
+        assert ids.len() == 1u64
+        let cu = ids[0u64]
+        let old = cu.old
+        let flag_opt = cu.field("flag")
+        let .Some(flag_field) = flag_opt else { assert false; return }
+        let offset = flag_field.offset
+        let size = flag_field.data.len()
+        assert size > 0u64 && size <= 4u64
+        let bits = cu.int("flag") | 0x4000i64
+        let patch = Vec.with_capacity<u8>(size)
+        let bi: u64 = 0u64
+        while bi < size {
+            patch.push_byte(((bits.to_u64() >> (bi * 8u64)) & 255u64).to_u8())
+            bi += 1u64
+        }
+        let .Ok(owned_b) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+        let .Ok(_) = BlendOwned.patch_bytes_in(mut owned_b, 0u64, old, offset, patch.view_of()) else { assert false; return }
+        let view2 = BlendOwned.as_view(owned_b)
+        let .Some(mesh) = curves_tessellate(view2, old) else { assert false; return }
+        let directed = Set.new<u64>()
+        let volume: f32 = 0.0f32
+        let fc = mesh.face_count()
+        for f in 0u64..fc {
+            let .Some(face) = mesh.face_verts(f) else { assert false; return }
+            let n = face.len()
+            assert n >= 3u64
+            for k in 0u64..n {
+                let a = face[k]
+                let b = face[(k + 1u64) % n]
+                let key = tbg_edge_key(a, b)
+                assert directed.insert(key)
+            }
+            let a = mesh.positions[face[0u64].to_u64()]
+            let j: u64 = 1u64
+            while j + 1u64 < n {
+                let b = mesh.positions[face[j].to_u64()]
+                let c = mesh.positions[face[j + 1u64].to_u64()]
+                let cross: [f32; 3] = [
+                    b[1] * c[2] - b[2] * c[1],
+                    b[2] * c[0] - b[0] * c[2],
+                    b[0] * c[1] - b[1] * c[0],
+                ]
+                volume += (a[0] * cross[0] + a[1] * cross[1] + a[2] * cross[2]) / 6.0f32
+                j += 1u64
+            }
+        }
+        let keys = directed.items_view()
+        for i in 0u64..keys.len() {
+            assert directed.contains(tbg_edge_reverse(keys[i]))
+        }
+        assert volume > 0.3f32 && volume < 0.4f32
+    }
+}
+
+test "curves rational quadratic quarter circle and bezier endpoint" {
+    // Rational quadratic quarter circle, NURBS endpoint order 3.
+    let inv_sqrt2 = 1.0f32 / std.f32.sqrt(2.0f32)
+    let .Some(mb) = tbg_mb_new() else { assert false; return }
+    let .Some(cv) = tbg_mb_add_struct(mut mb, [67u8, 85u8, 0u8, 0u8], 1u64, "Curve", 1u64) else { assert false; return }
+    assert tbg_mb_set_f32(mut mb, cv, 0u64, "Curve", "width", 1.0f32)
+    let pts: [[f32; 4]; 3] = [
+        [1.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [1.0f32, 1.0f32, 0.0f32, inv_sqrt2],
+        [0.0f32, 1.0f32, 0.0f32, 1.0f32],
+    ]
+    assert tbg_push_bpoint_array(mut mb, 0x300u64, pts)
+    let .Some(nurb) = tbg_mb_add_struct(mut mb, [68u8, 65u8, 84u8, 65u8], 0x200u64, "Nurb", 1u64) else { assert false; return }
+    assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "type", 4u64)
+    assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "pntsu", 3u64)
+    assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "pntsv", 1u64)
+    assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "resolu", 16u64)
+    assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "orderu", 3u64)
+    assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "flagu", 2u64)
+    assert tbg_mb_set_u64(mut mb, nurb, 0u64, "Nurb", "bp", 0x300u64)
+    assert tbg_mb_curve_link_nurb(mut mb, cv, 0x200u64)
+    let .Some(owned) = tbg_mb_finish(mb) else { assert false; return }
+    let view = BlendOwned.as_view(owned)
+    let .Some(circle) = curves_tessellate(view, 1u64) else { assert false; return }
+    assert circle.positions.len() == 32u64
+    let mid: [f32; 3] = [inv_sqrt2, inv_sqrt2, 0.0f32]
+    let near_mid: f32 = 10.0f32
+    for i in 0u64..circle.positions.len() {
+        let p = circle.positions[i]
+        let len = tbg_len3(p)
+        assert std.f32.abs(len - 1.0f32) < 1e-5f32
+        let d = tbg_len3([p[0] - mid[0], p[1] - mid[1], p[2] - mid[2]])
+        if d < near_mid {
+            near_mid = d
+        }
+    }
+    // 32 samples span [0, 1] in 31 steps; the midpoint lies between two samples.
+    assert near_mid < 3e-2f32
+
+    // Bezier endpoint with forward differences matches the quarter point.
+    let .Some(mb2) = tbg_mb_new() else { assert false; return }
+    let .Some(cv2) = tbg_mb_add_struct(mut mb2, [67u8, 85u8, 0u8, 0u8], 1u64, "Curve", 1u64) else { assert false; return }
+    assert tbg_mb_set_f32(mut mb2, cv2, 0u64, "Curve", "width", 1.0f32)
+    let .Some(bezt) = tbg_mb_add_struct(mut mb2, [68u8, 65u8, 84u8, 65u8], 0x300u64, "BezTriple", 2u64) else { assert false; return }
+    let vals: [f32; 18] = [
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    for i in 0u64..2u64 {
+        for c in 0u64..9u64 {
+            assert tbg_mb_set_array_f32(mut mb2, bezt, i, "BezTriple", "vec", c, vals[i * 9u64 + c])
+        }
+    }
+    let .Some(nurb2) = tbg_mb_add_struct(mut mb2, [68u8, 65u8, 84u8, 65u8], 0x200u64, "Nurb", 1u64) else { assert false; return }
+    assert tbg_mb_set_u64(mut mb2, nurb2, 0u64, "Nurb", "type", 1u64)
+    assert tbg_mb_set_u64(mut mb2, nurb2, 0u64, "Nurb", "pntsu", 2u64)
+    assert tbg_mb_set_u64(mut mb2, nurb2, 0u64, "Nurb", "pntsv", 1u64)
+    assert tbg_mb_set_u64(mut mb2, nurb2, 0u64, "Nurb", "resolu", 16u64)
+    assert tbg_mb_set_u64(mut mb2, nurb2, 0u64, "Nurb", "bezt", 0x300u64)
+    assert tbg_mb_curve_link_nurb(mut mb2, cv2, 0x200u64)
+    let .Some(owned2) = tbg_mb_finish(mb2) else { assert false; return }
+    let view2 = BlendOwned.as_view(owned2)
+    let .Some(curve_mesh) = curves_tessellate(view2, 1u64) else { assert false; return }
+    assert curve_mesh.positions.len() == 17u64
+    let q = curve_mesh.positions[8u64]
+    assert tbg_approx3(q, [0.75f32, 0.5f32, 0.0f32], 1e-5f32)
+}
+
+// ---------------------------------------------------------------------------
+// DejaVu Sans clean-room Bfont tests
+// ---------------------------------------------------------------------------
+
+priv fn tbg_bf_label() -> BfLayout {
+    BfLayout {
+        size: 1.0f32,
+        extrude: 0.02f32,
+        widfac: 0.0f32,
+        resolu: 12u64,
+        spacing: 1.0f32,
+        wordspace: 1.0f32,
+        spacemode: 0i64,
+        align_y: 0i64,
+        xof: 0.0f32,
+        yof: 0.0f32,
+        flag: 6i64,
+    }
+}
+
+priv fn tbg_bf_text(cp: u32) -> str {
+    let buf = Vec.with_capacity<u8>(1u64)
+    buf.push_byte(cp.to_u8())
+    let s: str = std.text.from_utf8_slice(buf.view_of()) ?? ""
+    s
+}
+
+priv fn tbg_bf_samples(glyphs: [BfGlyph], cp: u32, resolu: u64) -> u64 {
+    let .Some(glyph) = bfont_glyph(glyphs, cp) else {
+        return 0u64
+    }
+    let total: u64 = 0u64
+    for si in 0u64..glyph.splines.len() {
+        let plen = glyph.splines[si].points.len()
+        for i in 0u64..plen {
+            let next = glyph.splines[si].points[(i + 1u64) % plen]
+            if glyph.splines[si].points[i].vr && next.vl {
+                total += 1u64
+            } else {
+                total += resolu
+            }
+        }
+    }
+    total
+}
+
+priv fn tbg_mesh_xy_area(mesh: Mesh) -> f32 {
+    let area: f32 = 0.0f32
+    for t in 0u64..mesh.face_count() {
+        let a = mesh.positions[mesh.corner_verts[3u64 * t].to_u64()]
+        let b = mesh.positions[mesh.corner_verts[3u64 * t + 1u64].to_u64()]
+        let c = mesh.positions[mesh.corner_verts[3u64 * t + 2u64].to_u64()]
+        area += 0.5f32 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+    }
+    area
+}
+
+priv fn tbg_bf_area(cp: u32, resolu: u64, widfac: f32) -> Option<f32> {
+    let layout = BfLayout {
+        size: 1.0f32,
+        extrude: 0.0f32,
+        widfac: widfac,
+        resolu: resolu,
+        spacing: 1.0f32,
+        wordspace: 1.0f32,
+        spacemode: 0i64,
+        align_y: 0i64,
+        xof: 0.0f32,
+        yof: 0.0f32,
+        flag: 2i64,
+    }
+    let text = tbg_bf_text(cp)
+    let .Some(mesh) = bfont_build(text, layout) else {
+        return .None
+    }
+    .Some(tbg_mesh_xy_area(mesh))
+}
+
+test "bfont tracking does not add a trailing space and walls bisect the corner" {
+    let .Some(glyphs) = bfont_load_glyphs() else { assert false; return }
+    let .Some(glyph_l) = bfont_glyph(glyphs.view_of(), 76u32) else { assert false; return }
+    let width = glyph_l.advance
+    let .Some(base_mesh) = bfont_build("L", tbg_bf_label()) else { assert false; return }
+    let left = base_mesh.positions[0u64][0u64]
+    let cases: [[f32; 4]; 4] = [
+        [1.0f32, 1.5f32, -0.5f32 * width, 0.0f32],
+        [2.0f32, 1.5f32, -width, 0.0f32],
+        [1.0f32, 0.8f32, -0.4f32 * width, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+    ]
+    for ci in 0u64..4u64 {
+        let layout = BfLayout {
+            size: 1.0f32,
+            extrude: 0.02f32,
+            widfac: 0.0f32,
+            resolu: 12u64,
+            spacing: cases[ci][1u64],
+            wordspace: 1.0f32,
+            spacemode: cases[ci][0u64].to_i64(),
+            align_y: 0i64,
+            xof: 0.0f32,
+            yof: 0.0f32,
+            flag: 6i64,
+        }
+        let .Some(mesh) = bfont_build("L", layout) else { assert false; return }
+        let shift = cases[ci][2u64]
+        assert std.f32.abs(mesh.positions[0u64][0u64] - left - shift) < 1e-6f32
+        let caps = 2u64 * tbg_bf_samples(glyphs.view_of(), 76u32, 12u64)
+        assert mesh.positions.len() == 2u64 * caps
+        assert mesh.normals.len() == mesh.positions.len()
+        for i in caps..mesh.normals.len() {
+            let n = mesh.normals[i]
+            assert std.f32.abs(std.f32.abs(n[0]) - inv_sqrt2_const()) < 1e-6f32
+            assert std.f32.abs(std.f32.abs(n[0]) - std.f32.abs(n[1])) < 1e-6f32 && n[2] == 0.0f32
+        }
+    }
+}
+
+priv fn inv_sqrt2_const() -> f32 {
+    1.0f32 / std.f32.sqrt(2.0f32)
+}
+
+test "bfont fine side walls keep every sample" {
+    let .Some(glyphs) = bfont_load_glyphs() else { assert false; return }
+    let layout = BfLayout {
+        size: 1.0f32,
+        extrude: 0.02f32,
+        widfac: 0.0f32,
+        resolu: 1025u64,
+        spacing: 1.0f32,
+        wordspace: 1.0f32,
+        spacemode: 0i64,
+        align_y: 0i64,
+        xof: 0.0f32,
+        yof: 0.0f32,
+        flag: 0i64,
+    }
+    let .Some(mesh) = bfont_build("O", layout) else { assert false; return }
+    let rows = tbg_bf_samples(glyphs.view_of(), 79u32, 1025u64)
+    assert rows >= 16u64 * 1025u64
+    assert mesh.positions.len() == 2u64 * rows
+    assert mesh.face_count() == rows
+    assert mesh.corner_verts.len() == mesh.uvs.len()
+}
+
+test "bfont small and finely sampled curves keep both caps" {
+    let .Some(glyphs) = bfont_load_glyphs() else { assert false; return }
+    let cps: [u32; 7] = [46u32, 33u32, 105u32, 106u32, 83u32, 56u32, 83u32]
+    let sizes: [f32; 7] = [0.01f32, 0.01f32, 0.01f32, 0.01f32, 0.01f32, 0.01f32, 1.0f32]
+    let resolus: [u64; 7] = [12u64, 12u64, 12u64, 12u64, 12u64, 12u64, 64u64]
+    let contours: [u64; 7] = [1u64, 2u64, 2u64, 2u64, 1u64, 3u64, 1u64]
+    let holes: [u64; 7] = [0u64, 0u64, 0u64, 0u64, 0u64, 2u64, 0u64]
+    for ci in 0u64..7u64 {
+        let layout = BfLayout {
+            size: sizes[ci],
+            extrude: 0.02f32,
+            widfac: 0.0f32,
+            resolu: resolus[ci],
+            spacing: 1.0f32,
+            wordspace: 1.0f32,
+            spacemode: 0i64,
+            align_y: 0i64,
+            xof: 0.0f32,
+            yof: 0.0f32,
+            flag: 6i64,
+        }
+        let text = tbg_bf_text(cps[ci])
+        let .Some(mesh) = bfont_build(text, layout) else { assert false; return }
+        let n = tbg_bf_samples(glyphs.view_of(), cps[ci], resolus[ci])
+        assert mesh.positions.len() == 4u64 * n
+        let cap = n - (2u64 * (contours[ci] - holes[ci])) + (2u64 * holes[ci])
+        let triangles = mesh.corner_verts.len() - 2u64 * mesh.face_count()
+        assert triangles == 2u64 * cap + 2u64 * n
+    }
+}
+
+test "bfont every printable character fills its outline" {
+    let .Some(glyphs) = bfont_load_glyphs() else { assert false; return }
+    assert bfont_glyph(glyphs.view_of(), 31u32).is_none()
+    assert bfont_glyph(glyphs.view_of(), 127u32).is_none()
+    let .Some(space) = bfont_glyph(glyphs.view_of(), 32u32) else { assert false; return }
+    assert space.splines.is_empty() && space.advance > 0.0f32
+    for cp in 33u32..=126u32 {
+        let .Some(glyph) = bfont_glyph(glyphs.view_of(), cp) else { assert false; return }
+        let advance = glyph.advance
+        assert advance > 0.2f32 && advance < 1.1f32
+        let layout = BfLayout {
+            size: 1.0f32,
+            extrude: 0.0f32,
+            widfac: 0.0f32,
+            resolu: 12u64,
+            spacing: 1.0f32,
+            wordspace: 1.0f32,
+            spacemode: 0i64,
+            align_y: 0i64,
+            xof: 0.0f32,
+            yof: 0.0f32,
+            flag: 2i64,
+        }
+        let text = tbg_bf_text(cp)
+        let .Some(mesh) = bfont_build(text, layout) else { assert false; return }
+        for pi in 0u64..mesh.positions.len() {
+            let p = mesh.positions[pi]
+            assert p[0] >= -0.1f32 && p[0] < 1.1f32
+            assert p[1] >= -0.3f32 && p[1] < 0.9f32
+        }
+        let mut_filled: f32 = 0.0f32
+        let fc = mesh.face_count()
+        for t in 0u64..fc {
+            let ia = mesh.corner_verts[3u64 * t].to_u64()
+            let ib = mesh.corner_verts[3u64 * t + 1u64].to_u64()
+            let ic = mesh.corner_verts[3u64 * t + 2u64].to_u64()
+            let a = mesh.positions[ia]
+            let b = mesh.positions[ib]
+            let c = mesh.positions[ic]
+            let area = 0.5f32 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+            assert area > -1e-6f32
+            mut_filled += area
+        }
+        let sides = Map.new<u64, u64>()
+        for t in 0u64..fc {
+            for k in 0u64..3u64 {
+                let a = mesh.corner_verts[3u64 * t + k]
+                let b = mesh.corner_verts[3u64 * t + (k + 1u64) % 3u64]
+                let key = tbg_edge_key(a, b)
+                let prev = sides.lookup(key) ?? 0u64
+                sides.insert(key, prev + 1u64)
+            }
+        }
+        let mut_outline: f32 = 0.0f32
+        let mut_open: u64 = 0u64
+        let keys = sides.keys_view()
+        for ki in 0u64..keys.len() {
+            let k = keys[ki]
+            let count = sides.lookup(k) ?? 0u64
+            assert count == 1u64
+            if !sides.contains(tbg_edge_reverse(k)) {
+                let au = k >> 32u64
+                let bu = k & 0xffffffffu64
+                let p = mesh.positions[au]
+                let q = mesh.positions[bu]
+                mut_outline += 0.5f32 * (p[0] * q[1] - q[0] * p[1])
+                mut_open += 1u64
+            }
+        }
+        assert mut_open == tbg_bf_samples(glyphs.view_of(), cp, 12u64)
+        assert mut_filled > 0.003f32 && mut_filled < 0.5f32
+        assert std.f32.abs(mut_filled - mut_outline) < 1e-4f32
+    }
+}
+
+test "bfont thickened characters gain area at every resolution" {
+    let resolutions: [u64; 3] = [1u64, 12u64, 64u64]
+    for cp in 33u32..=126u32 {
+        for ri in 0u64..3u64 {
+            let resolu = resolutions[ri]
+            let .Some(plain) = tbg_bf_area(cp, resolu, 0.0f32) else { assert false; return }
+            let .Some(thick) = tbg_bf_area(cp, resolu, 0.003f32) else { assert false; return }
+            assert thick > plain
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// font.blood public tests
+// ---------------------------------------------------------------------------
+
+test "font unrepresentable glyph curves stop before subdivision" {
+    let bads: [f32; 3] = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY]
+    for i in 0u64..3u64 {
+        let bad = bads[i]
+        let l_size = BfLayout {
+            size: bad,
+            extrude: 0.0f32,
+            widfac: 0.0f32,
+            resolu: 12u64,
+            spacing: 1.0f32,
+            wordspace: 1.0f32,
+            spacemode: 0i64,
+            align_y: 0i64,
+            xof: 0.0f32,
+            yof: 0.0f32,
+            flag: 2i64,
+        }
+        assert bfont_build("O", l_size) is .None
+        let l_spacing = BfLayout {
+            size: 1.0f32,
+            extrude: 0.0f32,
+            widfac: 0.0f32,
+            resolu: 12u64,
+            spacing: bad,
+            wordspace: 1.0f32,
+            spacemode: 0i64,
+            align_y: 0i64,
+            xof: 0.0f32,
+            yof: 0.0f32,
+            flag: 2i64,
+        }
+        assert bfont_build("O", l_spacing) is .None
+        let l_xof = BfLayout {
+            size: 1.0f32,
+            extrude: 0.0f32,
+            widfac: 0.0f32,
+            resolu: 12u64,
+            spacing: 1.0f32,
+            wordspace: 1.0f32,
+            spacemode: 0i64,
+            align_y: 0i64,
+            xof: bad,
+            yof: 0.0f32,
+            flag: 2i64,
+        }
+        assert bfont_build("O", l_xof) is .None
+    }
+}
+
+test "font steep glyph curves end at the derived depth" {
+    let .Some(glyphs) = bfont_load_glyphs() else { assert false; return }
+    for resolu in [12u64, 64u64] {
+        let layout = BfLayout {
+            size: 1.0f32,
+            extrude: 0.0f32,
+            widfac: 0.0f32,
+            resolu: resolu,
+            spacing: 1.0f32,
+            wordspace: 1.0f32,
+            spacemode: 0i64,
+            align_y: 0i64,
+            xof: 0.0f32,
+            yof: 0.0f32,
+            flag: 2i64,
+        }
+        let .Some(mesh) = bfont_build("2", layout) else { assert false; return }
+        let n = tbg_bf_samples(glyphs.view_of(), 50u32, resolu)
+        assert mesh.positions.len() == n
+        for i in 0u64..mesh.positions.len() {
+            let p = mesh.positions[i]
+            assert std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && p[2] == 0.0f32
+        }
+    }
+}
+
+test "font counter remains open after outline tessellation" {
+    let layout = BfLayout {
+        size: 1.0f32,
+        extrude: 0.0f32,
+        widfac: 0.0f32,
+        resolu: 12u64,
+        spacing: 1.0f32,
+        wordspace: 1.0f32,
+        spacemode: 0i64,
+        align_y: 0i64,
+        xof: 0.0f32,
+        yof: 0.0f32,
+        flag: 2i64,
+    }
+    let .Some(mesh) = bfont_build("O", layout) else { assert false; return }
+    let min_x: f32 = mesh.positions[0u64][0u64]
+    let max_x: f32 = mesh.positions[0u64][0u64]
+    let min_y: f32 = mesh.positions[0u64][1u64]
+    let max_y: f32 = mesh.positions[0u64][1u64]
+    for i in 0u64..mesh.positions.len() {
+        let p = mesh.positions[i]
+        if p[0] < min_x {
+            min_x = p[0]
+        }
+        if p[0] > max_x {
+            max_x = p[0]
+        }
+        if p[1] < min_y {
+            min_y = p[1]
+        }
+        if p[1] > max_y {
+            max_y = p[1]
+        }
+    }
+    let center: [f32; 2] = [0.5f32 * (min_x + max_x), 0.5f32 * (min_y + max_y)]
+    let area: f32 = 0.0f32
+    for t in 0u64..mesh.face_count() {
+        let a = mesh.positions[mesh.corner_verts[3u64 * t].to_u64()]
+        let b = mesh.positions[mesh.corner_verts[3u64 * t + 1u64].to_u64()]
+        let c = mesh.positions[mesh.corner_verts[3u64 * t + 2u64].to_u64()]
+        let twice = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        assert twice > -1e-6f32
+        area += twice * 0.5f32
+        let p = center
+        let o1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+        let o2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0])
+        let o3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0])
+        let all_pos = o1 >= -1e-7f32 && o2 >= -1e-7f32 && o3 >= -1e-7f32
+        let all_neg = o1 <= 1e-7f32 && o2 <= 1e-7f32 && o3 <= 1e-7f32
+        assert !(all_pos || all_neg)
+    }
+    assert area > 0.0f32
+}
+
+// ---------------------------------------------------------------------------
+// Curves / PointCloud tessellation tests
+// ---------------------------------------------------------------------------
+
+priv fn tbg_assert_valid_mesh(mesh: Mesh) {
+    assert !mesh.positions.is_empty()
+    assert mesh.face_offsets.len() == mesh.face_count() + 1u64
+    assert mesh.material_indices.len() == mesh.face_count()
+    assert mesh.normals.len() == mesh.positions.len()
+    assert mesh.corner_verts.len() == mesh.corner_edges.len()
+    for i in 0u64..mesh.corner_verts.len() {
+        let ci = mesh.corner_verts[i]
+        assert ci >= 0i32 && ci.to_u64() < mesh.positions.len()
+    }
+    for i in 0u64..mesh.positions.len() {
+        let p = mesh.positions[i]
+        assert std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])
+    }
+    for f in 0u64..mesh.face_count() {
+        let .Some(corners) = mesh.face_verts(f) else { assert false; return }
+        assert corners.len() == 3u64
+        for k in 0u64..3u64 {
+            assert corners[k] >= 0i32
+        }
+    }
+    assert mesh.old == 0u64
+    assert mesh.name.is_empty()
+}
+
+priv fn tbg_assert_unique_ribbon_edges(mesh: Mesh) {
+    tbg_assert_valid_mesh(mesh)
+    let seen = Set.new<u64>()
+    for i in 0u64..mesh.edges.len() {
+        let e = mesh.edges[i]
+        assert e[0] < e[1]
+        assert seen.insert(tbg_edge_key(e[0], e[1]))
+    }
+    for f in 0u64..mesh.face_count() {
+        let start = mesh.face_offsets[f].to_u64()
+        for k in 0u64..3u64 {
+            let a = mesh.corner_verts[start + k]
+            let b = mesh.corner_verts[start + (k + 1u64) % 3u64]
+            let ce = mesh.corner_edges[start + k].to_u64()
+            let want = if a < b { tbg_edge_key(a, b) } else { tbg_edge_key(b, a) }
+            let edge = mesh.edges[ce]
+            assert tbg_edge_key(edge[0], edge[1]) == want
+        }
+    }
+}
+
+test "strands poly curve becomes six sided tube" {
+    let .Some(b) = tbg_mb_new() else { assert false; return }
+    let .Some(pair) = tbg_mb_curves_base(mut b, 3u64) else { assert false; return }
+    let cv = pair.0
+    let attrs = pair.1
+    let offs = Vec.new<u8>()
+    bl_push_i32_le(mut offs, 0i32)
+    bl_push_i32_le(mut offs, 2i32)
+    let _ = tbg_mb_add_raw(mut b, 3u64, offs.view_of())
+    assert tbg_mb_curve_geom(mut b, cv, 2u64, 1u64, 3u64)
+    let pos = Vec.new<u8>()
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 2.0f32)
+    assert tbg_mb_push_attr(mut b, attrs, 0u64, 10u64, "position", 7i16, 0i8, 2u64, false, pos.view_of())
+    let rad = Vec.new<u8>()
+    bl_push_f32_le(mut rad, 0.25f32)
+    bl_push_f32_le(mut rad, 0.1f32)
+    assert tbg_mb_push_attr(mut b, attrs, 1u64, 20u64, "radius", 5i16, 0i8, 2u64, false, rad.view_of())
+    let cty = Vec.new<u8>()
+    cty.push_byte(1u8)
+    assert tbg_mb_push_attr(mut b, attrs, 2u64, 30u64, "curve_type", 1i16, 4i8, 1u64, false, cty.view_of())
+    let .Some(owned) = tbg_mb_finish(b) else { assert false; return }
+    let view = BlendOwned.as_view(owned)
+    let .Some(mesh) = strands_tessellate(view, 1u64) else { assert false; return }
+    tbg_assert_valid_mesh(mesh)
+    assert mesh.positions.len() == 12u64
+    assert mesh.face_count() == 12u64
+    assert mesh.edges.len() == 24u64
+    let max_radius: f32 = 0.0f32
+    for i in 0u64..mesh.positions.len() {
+        let p = mesh.positions[i]
+        let r = std.f32.sqrt(p[0] * p[0] + p[1] * p[1])
+        if r > max_radius {
+            max_radius = r
+        }
+    }
+    assert std.f32.abs(max_radius - 0.25f32) < 1e-5f32
+}
+
+test "strands catmull rom uses resolution per segment" {
+    let .Some(b) = tbg_mb_new() else { assert false; return }
+    let .Some(pair) = tbg_mb_curves_base(mut b, 3u64) else { assert false; return }
+    let cv = pair.0
+    let attrs = pair.1
+    let offs = Vec.new<u8>()
+    bl_push_i32_le(mut offs, 0i32)
+    bl_push_i32_le(mut offs, 3i32)
+    let _ = tbg_mb_add_raw(mut b, 3u64, offs.view_of())
+    assert tbg_mb_curve_geom(mut b, cv, 3u64, 1u64, 3u64)
+    let pos = Vec.new<u8>()
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 1.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 2.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    assert tbg_mb_push_attr(mut b, attrs, 0u64, 10u64, "position", 7i16, 0i8, 3u64, false, pos.view_of())
+    let rad = Vec.new<u8>()
+    bl_push_f32_le(mut rad, 0.1f32)
+    bl_push_f32_le(mut rad, 0.1f32)
+    bl_push_f32_le(mut rad, 0.1f32)
+    assert tbg_mb_push_attr(mut b, attrs, 1u64, 20u64, "radius", 5i16, 0i8, 3u64, false, rad.view_of())
+    let bres = Vec.new<u8>()
+    bl_push_i32_le(mut bres, 4i32)
+    assert tbg_mb_push_attr(mut b, attrs, 2u64, 30u64, "resolution", 3i16, 4i8, 1u64, false, bres.view_of())
+    let .Some(owned) = tbg_mb_finish(b) else { assert false; return }
+    let view = BlendOwned.as_view(owned)
+    let .Some(mesh) = strands_tessellate(view, 1u64) else { assert false; return }
+    tbg_assert_valid_mesh(mesh)
+    assert mesh.positions.len() == 54u64
+    assert mesh.face_count() == 96u64
+}
+
+test "strands rejects bad offsets and empty geometry" {
+    let .Some(b) = tbg_mb_new() else { assert false; return }
+    let .Some(pair) = tbg_mb_curves_base(mut b, 1u64) else { assert false; return }
+    let cv = pair.0
+    let attrs = pair.1
+    let offs = Vec.new<u8>()
+    bl_push_i32_le(mut offs, 0i32)
+    bl_push_i32_le(mut offs, 3i32)
+    let _ = tbg_mb_add_raw(mut b, 3u64, offs.view_of())
+    assert tbg_mb_curve_geom(mut b, cv, 2u64, 1u64, 3u64)
+    let pos = Vec.new<u8>()
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 1.0f32)
+    bl_push_f32_le(mut pos, 1.0f32)
+    bl_push_f32_le(mut pos, 1.0f32)
+    assert tbg_mb_push_attr(mut b, attrs, 0u64, 10u64, "position", 7i16, 0i8, 2u64, false, pos.view_of())
+    let .Some(owned) = tbg_mb_finish(b) else { assert false; return }
+    let view = BlendOwned.as_view(owned)
+    assert strands_tessellate(view, 1u64) is .None
+
+    let .Some(b2) = tbg_mb_new() else { assert false; return }
+    let .Some(pair2) = tbg_mb_curves_base(mut b2, 0u64) else { assert false; return }
+    let cv2 = pair2.0
+    assert tbg_mb_curve_geom(mut b2, cv2, 0u64, 0u64, 0u64)
+    let .Some(owned2) = tbg_mb_finish(b2) else { assert false; return }
+    let view2 = BlendOwned.as_view(owned2)
+    assert strands_tessellate(view2, 1u64) is .None
+
+    let .Some(b3) = tbg_mb_new() else { assert false; return }
+    let .Some(pair3) = tbg_mb_pointcloud_base(mut b3, 0u64) else { assert false; return }
+    let pt3 = pair3.0
+    assert tbg_mb_set_u64(mut b3, pt3, 0u64, "PointCloud", "totpoint", 0u64)
+    let .Some(owned3) = tbg_mb_finish(b3) else { assert false; return }
+    let view3 = BlendOwned.as_view(owned3)
+    assert strands_tessellate(view3, 1u64) is .None
+}
+
+test "strands point cloud points are radius sized octahedra" {
+    let .Some(b) = tbg_mb_new() else { assert false; return }
+    let .Some(pair) = tbg_mb_pointcloud_base(mut b, 2u64) else { assert false; return }
+    let pt = pair.0
+    let attrs = pair.1
+    assert tbg_mb_set_u64(mut b, pt, 0u64, "PointCloud", "totpoint", 1u64)
+    let pos = Vec.new<u8>()
+    bl_push_f32_le(mut pos, 1.0f32)
+    bl_push_f32_le(mut pos, 2.0f32)
+    bl_push_f32_le(mut pos, 3.0f32)
+    assert tbg_mb_push_attr(mut b, attrs, 0u64, 10u64, "position", 7i16, 0i8, 1u64, false, pos.view_of())
+    let rad = Vec.new<u8>()
+    bl_push_f32_le(mut rad, 0.5f32)
+    assert tbg_mb_push_attr(mut b, attrs, 1u64, 20u64, "radius", 5i16, 0i8, 1u64, false, rad.view_of())
+    let .Some(owned) = tbg_mb_finish(b) else { assert false; return }
+    let view = BlendOwned.as_view(owned)
+    let .Some(mesh) = strands_tessellate(view, 1u64) else { assert false; return }
+    tbg_assert_valid_mesh(mesh)
+    assert mesh.positions.len() == 6u64
+    assert mesh.face_count() == 8u64
+    assert mesh.edges.len() == 12u64
+    assert mesh.material_indices.len() == 8u64
+    for i in 0u64..mesh.material_indices.len() {
+        assert mesh.material_indices[i] == 0i32
+    }
+    let mut_found_a: bool = false
+    let mut_found_b: bool = false
+    for i in 0u64..mesh.positions.len() {
+        let p = mesh.positions[i]
+        if tbg_approx3(p, [1.5f32, 2.0f32, 3.0f32], 1e-6f32) {
+            mut_found_a = true
+        }
+        if tbg_approx3(p, [1.0f32, 2.0f32, 2.5f32], 1e-6f32) {
+            mut_found_b = true
+        }
+    }
+    assert mut_found_a && mut_found_b
+}
+
+test "strands default radius is perpendicular to the tangent" {
+    let .Some(b) = tbg_mb_new() else { assert false; return }
+    let .Some(pair) = tbg_mb_curves_base(mut b, 2u64) else { assert false; return }
+    let cv = pair.0
+    let attrs = pair.1
+    let offs = Vec.new<u8>()
+    bl_push_i32_le(mut offs, 0i32)
+    bl_push_i32_le(mut offs, 2i32)
+    let _ = tbg_mb_add_raw(mut b, 3u64, offs.view_of())
+    assert tbg_mb_curve_geom(mut b, cv, 2u64, 1u64, 3u64)
+    let pos = Vec.new<u8>()
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 1.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    assert tbg_mb_push_attr(mut b, attrs, 0u64, 10u64, "position", 7i16, 0i8, 2u64, false, pos.view_of())
+    let cty = Vec.new<u8>()
+    cty.push_byte(1u8)
+    assert tbg_mb_push_attr(mut b, attrs, 1u64, 20u64, "curve_type", 1i16, 4i8, 1u64, false, cty.view_of())
+    let .Some(owned) = tbg_mb_finish(b) else { assert false; return }
+    let view = BlendOwned.as_view(owned)
+    let .Some(mesh) = strands_tessellate(view, 1u64) else { assert false; return }
+    tbg_assert_valid_mesh(mesh)
+    let max_radius: f32 = 0.0f32
+    for i in 0u64..mesh.positions.len() {
+        let p = mesh.positions[i]
+        let r = std.f32.sqrt(p[1] * p[1] + p[2] * p[2])
+        if r > max_radius {
+            max_radius = r
+        }
+    }
+    assert std.f32.abs(max_radius - 0.01f32) < 1e-6f32
+}
+
+test "strands curves limit rejects oversized before allocating" {
+    let .Some(b) = tbg_mb_new() else { assert false; return }
+    let .Some(pair) = tbg_mb_curves_base(mut b, 1u64) else { assert false; return }
+    let cv = pair.0
+    let attrs = pair.1
+    let offs = Vec.new<u8>()
+    bl_push_i32_le(mut offs, 0i32)
+    bl_push_i32_le(mut offs, 2i32)
+    let _ = tbg_mb_add_raw(mut b, 3u64, offs.view_of())
+    assert tbg_mb_curve_geom(mut b, cv, 2u64, 1u64, 3u64)
+    let pos = Vec.new<u8>()
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 1.0f32)
+    assert tbg_mb_push_attr(mut b, attrs, 0u64, 10u64, "position", 7i16, 0i8, 2u64, false, pos.view_of())
+    let .Some(owned) = tbg_mb_finish(b) else { assert false; return }
+    let view = BlendOwned.as_view(owned)
+    assert strands_tessellate_with_limit(view, 1u64, 431u64) is .None
+    let .Some(mesh) = strands_tessellate_with_limit(view, 1u64, 432u64) else { assert false; return }
+    assert mesh.corner_verts.len() == 432u64
+    assert mesh.positions.len() == 78u64
+
+    let .Some(big) = tbg_mb_new() else { assert false; return }
+    let .Some(bigp) = tbg_mb_curves_base(mut big, 2u64) else { assert false; return }
+    let bcv = bigp.0
+    let battrs = bigp.1
+    let boffs = Vec.new<u8>()
+    bl_push_i32_le(mut boffs, 0i32)
+    bl_push_i32_le(mut boffs, 2i32)
+    let _ = tbg_mb_add_raw(mut big, 3u64, boffs.view_of())
+    assert tbg_mb_curve_geom(mut big, bcv, 2u64, 1u64, 3u64)
+    let bpos = Vec.new<u8>()
+    bl_push_f32_le(mut bpos, 0.0f32)
+    bl_push_f32_le(mut bpos, 0.0f32)
+    bl_push_f32_le(mut bpos, 0.0f32)
+    bl_push_f32_le(mut bpos, 0.0f32)
+    bl_push_f32_le(mut bpos, 0.0f32)
+    bl_push_f32_le(mut bpos, 1.0f32)
+    assert tbg_mb_push_attr(mut big, battrs, 0u64, 10u64, "position", 7i16, 0i8, 2u64, false, bpos.view_of())
+    let bres = Vec.new<u8>()
+    bl_push_i32_le(mut bres, 10000000i32)
+    assert tbg_mb_push_attr(mut big, battrs, 1u64, 20u64, "resolution", 3i16, 4i8, 1u64, false, bres.view_of())
+    let .Some(big_owned) = tbg_mb_finish(big) else { assert false; return }
+    let big_view = BlendOwned.as_view(big_owned)
+    assert strands_tessellate_with_limit(big_view, 1u64, 2000000u64) is .None
+
+    let .Some(zero) = tbg_mb_new() else { assert false; return }
+    let .Some(zp) = tbg_mb_curves_base(mut zero, 4u64) else { assert false; return }
+    let zcv = zp.0
+    let zattrs = zp.1
+    let zoffs = Vec.new<u8>()
+    bl_push_i32_le(mut zoffs, 0i32)
+    bl_push_i32_le(mut zoffs, 2i32)
+    bl_push_i32_le(mut zoffs, 4i32)
+    let _ = tbg_mb_add_raw(mut zero, 3u64, zoffs.view_of())
+    assert tbg_mb_curve_geom(mut zero, zcv, 4u64, 2u64, 3u64)
+    let zpos = Vec.new<u8>()
+    let zvals: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32,
+    ]
+    for i in 0u64..12u64 {
+        bl_push_f32_le(mut zpos, zvals[i])
+    }
+    assert tbg_mb_push_attr(mut zero, zattrs, 0u64, 10u64, "position", 7i16, 0i8, 4u64, false, zpos.view_of())
+    let zrad = Vec.new<u8>()
+    let rvals: [f32; 4] = [0.0f32, 0.0f32, 0.1f32, 0.1f32]
+    for i in 0u64..4u64 {
+        bl_push_f32_le(mut zrad, rvals[i])
+    }
+    assert tbg_mb_push_attr(mut zero, zattrs, 1u64, 20u64, "radius", 5i16, 0i8, 4u64, false, zrad.view_of())
+    let zcty = Vec.new<u8>()
+    zcty.push_byte(0u8)
+    zcty.push_byte(1u8)
+    assert tbg_mb_push_attr(mut zero, zattrs, 2u64, 30u64, "curve_type", 1i16, 4i8, 2u64, false, zcty.view_of())
+    let zres = Vec.new<u8>()
+    bl_push_i32_le(mut zres, 10000000i32)
+    bl_push_i32_le(mut zres, 1i32)
+    assert tbg_mb_push_attr(mut zero, zattrs, 3u64, 40u64, "resolution", 3i16, 4i8, 2u64, false, zres.view_of())
+    let .Some(zowned) = tbg_mb_finish(zero) else { assert false; return }
+    let zview = BlendOwned.as_view(zowned)
+    assert strands_tessellate_with_limit(zview, 1u64, 35u64) is .None
+    let .Some(zmesh) = strands_tessellate_with_limit(zview, 1u64, 36u64) else { assert false; return }
+    assert zmesh.corner_verts.len() == 36u64
+}
+
+test "strands pointcloud limit rejects oversized before allocating" {
+    let .Some(b) = tbg_mb_new() else { assert false; return }
+    let .Some(pair) = tbg_mb_pointcloud_base(mut b, 1u64) else { assert false; return }
+    let pt = pair.0
+    let attrs = pair.1
+    assert tbg_mb_set_u64(mut b, pt, 0u64, "PointCloud", "totpoint", 10000000u64)
+    let pos = Vec.new<u8>()
+    bl_push_f32_le(mut pos, 1.0f32)
+    bl_push_f32_le(mut pos, 2.0f32)
+    bl_push_f32_le(mut pos, 3.0f32)
+    assert tbg_mb_push_attr(mut b, attrs, 0u64, 10u64, "position", 7i16, 0i8, 1u64, true, pos.view_of())
+    let .Some(owned) = tbg_mb_finish(b) else { assert false; return }
+    let view = BlendOwned.as_view(owned)
+    assert strands_tessellate_with_limit(view, 1u64, 2000000u64) is .None
+
+    let .Some(s) = tbg_mb_new() else { assert false; return }
+    let .Some(sp) = tbg_mb_pointcloud_base(mut s, 2u64) else { assert false; return }
+    let spt = sp.0
+    let sattrs = sp.1
+    assert tbg_mb_set_u64(mut s, spt, 0u64, "PointCloud", "totpoint", 2u64)
+    let spos = Vec.new<u8>()
+    let pvals: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32, 3.0f32]
+    for i in 0u64..6u64 {
+        bl_push_f32_le(mut spos, pvals[i])
+    }
+    assert tbg_mb_push_attr(mut s, sattrs, 0u64, 10u64, "position", 7i16, 0i8, 2u64, false, spos.view_of())
+    let srad = Vec.new<u8>()
+    let srvals: [f32; 2] = [0.0f32, 0.5f32]
+    for i in 0u64..2u64 {
+        bl_push_f32_le(mut srad, srvals[i])
+    }
+    assert tbg_mb_push_attr(mut s, sattrs, 1u64, 20u64, "radius", 5i16, 0i8, 2u64, false, srad.view_of())
+    let .Some(sowned) = tbg_mb_finish(s) else { assert false; return }
+    let sview = BlendOwned.as_view(sowned)
+    assert strands_tessellate_with_limit(sview, 1u64, 23u64) is .None
+    let .Some(smesh) = strands_tessellate_with_limit(sview, 1u64, 24u64) else { assert false; return }
+    assert smesh.corner_verts.len() == 24u64
+    assert smesh.positions.len() == 6u64
+}
+
+test "strands render proxy ignores catmull rom tube expansion" {
+    let .Some(b) = tbg_mb_new() else { assert false; return }
+    let .Some(pair) = tbg_mb_curves_base(mut b, 2u64) else { assert false; return }
+    let cv = pair.0
+    let attrs = pair.1
+    let offs = Vec.new<u8>()
+    bl_push_i32_le(mut offs, 0i32)
+    bl_push_i32_le(mut offs, 2i32)
+    let _ = tbg_mb_add_raw(mut b, 3u64, offs.view_of())
+    assert tbg_mb_curve_geom(mut b, cv, 2u64, 1u64, 3u64)
+    let pos = Vec.new<u8>()
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 0.0f32)
+    bl_push_f32_le(mut pos, 1.0f32)
+    assert tbg_mb_push_attr(mut b, attrs, 0u64, 10u64, "position", 7i16, 0i8, 2u64, false, pos.view_of())
+    let res = Vec.new<u8>()
+    bl_push_i32_le(mut res, 100000000i32)
+    assert tbg_mb_push_attr(mut b, attrs, 1u64, 20u64, "resolution", 3i16, 4i8, 1u64, false, res.view_of())
+    let .Some(owned) = tbg_mb_finish(b) else { assert false; return }
+    let view = BlendOwned.as_view(owned)
+    assert strands_tessellate(view, 1u64) is .None
+    match strands_try_render_proxy(view, 1u64) {
+        .Ok(.Some(proxy)) => {
+            assert proxy.positions.len() == 4u64
+            assert proxy.corner_verts.len() == 6u64
+            assert proxy.edges.len() == 5u64
+            tbg_assert_unique_ribbon_edges(proxy)
+        }
+        _ => { assert false; return }
+    }
+}
+
+test "strands render proxy cyclic and open ribbon edges are unique" {
+    let .Some(b) = tbg_mb_new() else { assert false; return }
+    let .Some(pair) = tbg_mb_curves_base(mut b, 3u64) else { assert false; return }
+    let cv = pair.0
+    let attrs = pair.1
+    let offs = Vec.new<u8>()
+    let ovals: [i32; 4] = [0i32, 3i32, 5i32, 8i32]
+    for i in 0u64..4u64 {
+        bl_push_i32_le(mut offs, ovals[i])
+    }
+    let _ = tbg_mb_add_raw(mut b, 3u64, offs.view_of())
+    assert tbg_mb_curve_geom(mut b, cv, 8u64, 3u64, 3u64)
+    let pvals: [f32; 24] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.1f32, 0.0f32, 2.0f32,
+        1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32,
+        2.0f32, 0.0f32, 0.0f32, 2.5f32, 0.0f32, 1.0f32, 2.0f32, 0.5f32, 1.0f32,
+    ]
+    let pos = Vec.new<u8>()
+    for i in 0u64..24u64 {
+        bl_push_f32_le(mut pos, pvals[i])
+    }
+    assert tbg_mb_push_attr(mut b, attrs, 0u64, 10u64, "position", 7i16, 0i8, 8u64, false, pos.view_of())
+    let rad = Vec.new<u8>()
+    for i in 0u64..8u64 {
+        bl_push_f32_le(mut rad, 0.01f32)
+    }
+    assert tbg_mb_push_attr(mut b, attrs, 1u64, 20u64, "radius", 5i16, 0i8, 8u64, false, rad.view_of())
+    let cyc = Vec.new<u8>()
+    cyc.push_byte(0u8)
+    cyc.push_byte(1u8)
+    cyc.push_byte(1u8)
+    assert tbg_mb_push_attr(mut b, attrs, 2u64, 30u64, "cyclic", 0i16, 4i8, 3u64, false, cyc.view_of())
+    let .Some(owned) = tbg_mb_finish(b) else { assert false; return }
+    let view = BlendOwned.as_view(owned)
+    match strands_try_render_proxy(view, 1u64) {
+        .Ok(.Some(proxy)) => {
+            assert proxy.positions.len() == 16u64
+            assert proxy.corner_verts.len() == 42u64
+            assert proxy.edges.len() == 27u64
+            tbg_assert_unique_ribbon_edges(proxy)
+        }
+        _ => { assert false; return }
+    }
+}
+
+test "strands try render proxy and try attributes report malformed payloads" {
+    let .Some(e) = tbg_mb_new() else { assert false; return }
+    let .Some(ep) = tbg_mb_curves_base(mut e, 0u64) else { assert false; return }
+    let ecv = ep.0
+    assert tbg_mb_curve_geom(mut e, ecv, 0u64, 0u64, 0u64)
+    let .Some(eowned) = tbg_mb_finish(e) else { assert false; return }
+    let eview = BlendOwned.as_view(eowned)
+    match strands_try_render_proxy(eview, 1u64) {
+        .Ok(.None) => {}
+        _ => { assert false; return }
+    }
+
+    let .Some(bo) = tbg_mb_new() else { assert false; return }
+    let .Some(bop) = tbg_mb_curves_base(mut bo, 0u64) else { assert false; return }
+    let bocv = bop.0
+    let offs = Vec.new<u8>()
+    bl_push_i32_le(mut offs, 0i32)
+    let _ = tbg_mb_add_raw(mut bo, 3u64, offs.view_of())
+    assert tbg_mb_curve_geom(mut bo, bocv, 2u64, 1u64, 3u64)
+    let .Some(boowned) = tbg_mb_finish(bo) else { assert false; return }
+    let boview = BlendOwned.as_view(boowned)
+    assert strands_try_render_proxy(boview, 1u64) is .Err(_)
+
+    let .Some(ba) = tbg_mb_new() else { assert false; return }
+    let .Some(bap) = tbg_mb_curves_base(mut ba, 2u64) else { assert false; return }
+    let bacv = bap.0
+    let baattrs = bap.1
+    let aoffs = Vec.new<u8>()
+    bl_push_i32_le(mut aoffs, 0i32)
+    bl_push_i32_le(mut aoffs, 2i32)
+    let _ = tbg_mb_add_raw(mut ba, 3u64, aoffs.view_of())
+    assert tbg_mb_curve_geom(mut ba, bacv, 2u64, 1u64, 3u64)
+    let apos = Vec.new<u8>()
+    bl_push_f32_le(mut apos, 0.0f32)
+    bl_push_f32_le(mut apos, 0.0f32)
+    bl_push_f32_le(mut apos, 0.0f32)
+    bl_push_f32_le(mut apos, 0.0f32)
+    bl_push_f32_le(mut apos, 0.0f32)
+    bl_push_f32_le(mut apos, 1.0f32)
+    assert tbg_mb_push_attr(mut ba, baattrs, 0u64, 10u64, "position", 7i16, 0i8, 2u64, false, apos.view_of())
+    let w = Vec.new<u8>()
+    bl_push_f32_le(mut w, 1.0f32)
+    bl_push_f32_le(mut w, std.f32.NAN)
+    assert tbg_mb_push_attr(mut ba, baattrs, 1u64, 20u64, "weight", 5i16, 0i8, 2u64, false, w.view_of())
+    let .Some(baowned) = tbg_mb_finish(ba) else { assert false; return }
+    let baview = BlendOwned.as_view(baowned)
+    let .Some(cv_val) = baview.get(1u64) else { assert false; return }
+    assert strands_try_attributes(cv_val) is .Err(_)
+}
+
+priv fn tbg_finite_f32_bits(index: u64) -> u32 {
+    match index % 10u64 {
+        0u64 => 0x00000000u32,
+        1u64 => 0x80000000u32,
+        2u64 => 0x00000001u32,
+        3u64 => 0x80000001u32,
+        4u64 => 0x007fffffu32,
+        5u64 => 0x807fffffu32,
+        6u64 => 0x3f800000u32,
+        7u64 => 0xbf800000u32,
+        8u64 => 0x7f7fffffu32,
+        _ => 0xff7fffffu32,
+    }
+}
+
+priv fn tbg_build_attr_bits(bits: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bits.len() * 4u64)
+    for i in 0u64..bits.len() {
+        out.push_u32_le(bits[i])
+    }
+    out
+}
+
+test "strands pointcloud decoder preserves exact finite bit patterns" {
+    let count: u64 = 70000u64
+    let pos_bits = Vec.with_capacity<u32>(count * 3u64)
+    for i in 0u64..count {
+        for c in 0u64..3u64 {
+            pos_bits.push(tbg_finite_f32_bits(i * 3u64 + c + 1u64))
+        }
+    }
+    let pos_bytes = tbg_build_attr_bits(pos_bits.view_of())
+    let rad_bits = Vec.with_capacity<u32>(count)
+    for i in 0u64..count {
+        rad_bits.push(tbg_finite_f32_bits(i))
+    }
+    let rad_bytes = tbg_build_attr_bits(rad_bits.view_of())
+    let scale_bits = Vec.with_capacity<u32>(count)
+    for i in 0u64..count {
+        scale_bits.push(tbg_finite_f32_bits(i * 7u64 + 2u64))
+    }
+    let scale_bytes = tbg_build_attr_bits(scale_bits.view_of())
+    let int_bytes = Vec.with_capacity<u8>(count * 4u64)
+    let ints = Vec.with_capacity<i32>(count)
+    for i in 0u64..count {
+        let v: i32 = match i % 6u64 {
+            0u64 => -2147483648i32,
+            1u64 => 2147483647i32,
+            2u64 => -1i32,
+            3u64 => 0i32,
+            4u64 => 1i32,
+            _ => i.to_i32(),
+        }
+        ints.push(v)
+        bl_push_i32_le(mut int_bytes, v)
+    }
+    let .Some(b) = tbg_mb_new() else { assert false; return }
+    let .Some(pair) = tbg_mb_pointcloud_base(mut b, 4u64) else { assert false; return }
+    let pt = pair.0
+    let attrs = pair.1
+    assert tbg_mb_set_u64(mut b, pt, 0u64, "PointCloud", "totpoint", count)
+    assert tbg_mb_push_attr(mut b, attrs, 0u64, 10u64, "position", 7i16, 0i8, count, false, pos_bytes.view_of())
+    assert tbg_mb_push_attr(mut b, attrs, 1u64, 20u64, "radius", 5i16, 0i8, count, false, rad_bytes.view_of())
+    assert tbg_mb_push_attr(mut b, attrs, 2u64, 30u64, "scale", 5i16, 0i8, count, false, scale_bytes.view_of())
+    assert tbg_mb_push_attr(mut b, attrs, 3u64, 40u64, "id", 3i16, 0i8, count, false, int_bytes.view_of())
+    let .Some(owned) = tbg_mb_finish(b) else { assert false; return }
+    let view = BlendOwned.as_view(owned)
+    let .Some(data) = read_pointcloud_data(view, 1u64) else { assert false; return }
+    assert data.count == count
+    assert data.positions.len() == count
+    assert data.radii.len() == count
+    for i in 0u64..count {
+        let p = data.positions[i]
+        assert std.f32.to_bits(p[0]) == tbg_finite_f32_bits(i * 3u64 + 1u64)
+        assert std.f32.to_bits(p[1]) == tbg_finite_f32_bits(i * 3u64 + 2u64)
+        assert std.f32.to_bits(p[2]) == tbg_finite_f32_bits(i * 3u64 + 3u64)
+        assert std.f32.to_bits(data.radii[i]) == tbg_finite_f32_bits(i)
+    }
+    assert data.attrs.len() == 2u64
+    let .Some(scale_seen) = tbg_find_float_attr(data.attrs, "scale") else { assert false; return }
+    assert scale_seen.len() == count
+    for i in 0u64..count {
+        assert std.f32.to_bits(scale_seen[i]) == tbg_finite_f32_bits(i * 7u64 + 2u64)
+    }
+    let .Some(id_seen) = tbg_find_int_attr(data.attrs, "id") else { assert false; return }
+    assert id_seen.len() == count
+    for i in 0u64..count {
+        assert id_seen[i] == ints[i]
+    }
+}
+
+priv fn tbg_find_float_attr(attrs: [(str, PointAttrValues)], name: str) -> Option<Vec<f32>> {
+    for i in 0u64..attrs.len() {
+        if attrs[i].0 == name {
+            match attrs[i].1.clone() {
+                .Float(values) => {
+                    let out = Vec.with_capacity<f32>(values.len())
+                    for j in 0u64..values.len() {
+                        out.push(values[j])
+                    }
+                    return .Some(out)
+                }
+                _ => return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn tbg_find_int_attr(attrs: [(str, PointAttrValues)], name: str) -> Option<Vec<i32>> {
+    for i in 0u64..attrs.len() {
+        if attrs[i].0 == name {
+            match attrs[i].1.clone() {
+                .Int(values) => {
+                    let out = Vec.with_capacity<i32>(values.len())
+                    for j in 0u64..values.len() {
+                        out.push(values[j])
+                    }
+                    return .Some(out)
+                }
+                _ => return .None
+            }
+        }
+    }
+    .None
+}
+
+test "strands pointcloud finite decoders reject non finite at any position" {
+    let count: u64 = 64u64
+    let bads: [u32; 4] = [0x7fc00001u32, 0x7f800000u32, 0xff800000u32, 0x7fc00000u32]
+    let positions: [u64; 3] = [0u64, count / 2u64, count - 1u64]
+    for bi in 0u64..4u64 {
+        for pi in 0u64..3u64 {
+            let pos = positions[pi]
+            let cur_bits = Vec.with_capacity<u32>(count * 3u64)
+            for i in 0u64..count * 3u64 {
+                cur_bits.push(0x3f800000u32)
+            }
+            cur_bits[pos * 3u64 + (bi % 3u64)] = bads[bi]
+            let bytes = tbg_build_attr_bits(cur_bits.view_of())
+            let .Some(b) = tbg_mb_new() else { assert false; return }
+            let .Some(pair) = tbg_mb_pointcloud_base(mut b, 1u64) else { assert false; return }
+            let pt = pair.0
+            let attrs = pair.1
+            assert tbg_mb_set_u64(mut b, pt, 0u64, "PointCloud", "totpoint", count)
+            assert tbg_mb_push_attr(mut b, attrs, 0u64, 10u64, "position", 7i16, 0i8, count, false, bytes.view_of())
+            let .Some(owned) = tbg_mb_finish(b) else { assert false; return }
+            let view = BlendOwned.as_view(owned)
+            assert read_pointcloud_data(view, 1u64) is .None
+        }
+    }
+    // Single NaN radius cells are rejected by the finite decoder.
+    let .Some(sb) = tbg_mb_new() else { assert false; return }
+    let .Some(sp) = tbg_mb_pointcloud_base(mut sb, 2u64) else { assert false; return }
+    let spt = sp.0
+    let sattrs = sp.1
+    assert tbg_mb_set_u64(mut sb, spt, 0u64, "PointCloud", "totpoint", 4u64)
+    let spos = Vec.new<u8>()
+    for i in 0u64..4u64 {
+        bl_push_f32_le(mut spos, 1.0f32)
+        bl_push_f32_le(mut spos, 1.0f32)
+        bl_push_f32_le(mut spos, 1.0f32)
+    }
+    assert tbg_mb_push_attr(mut sb, sattrs, 0u64, 10u64, "position", 7i16, 0i8, 4u64, false, spos.view_of())
+    let nrad = Vec.new<u8>()
+    bl_push_f32_le(mut nrad, std.f32.NAN)
+    assert tbg_mb_push_attr(mut sb, sattrs, 1u64, 20u64, "radius", 5i16, 0i8, 4u64, true, nrad.view_of())
+    let .Some(sowned) = tbg_mb_finish(sb) else { assert false; return }
+    let sview = BlendOwned.as_view(sowned)
+    assert read_pointcloud_data(sview, 1u64) is .None
+}
+
+test "strands real surfaces curves fixture tessellates deterministically" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("blood/ba-blend/testdata/surfaces.blend")?
+        let .Ok(owned) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+        let view = BlendOwned.as_view(owned)
+        let id_olds = Blend.id_olds(view, "CV")
+        assert id_olds.len() == 1u64
+        let old = id_olds[0u64]
+        let .Some(cv) = view.get(old) else { assert false; return }
+        match strands_try_attributes(cv) {
+            .Ok(.Some(pair)) => {
+                assert pair.0 == 3u64
+                assert pair.1 == 1u64
+                assert pair.2.len() == 0u64
+            }
+            _ => { assert false; return }
+        }
+        let .Some(mesh1) = strands_tessellate(view, old) else { assert false; return }
+        let .Some(mesh2) = strands_tessellate(view, old) else { assert false; return }
+        assert mesh1.positions.len() > 0u64
+        assert mesh1.positions.len() == mesh2.positions.len()
+        for i in 0u64..mesh1.positions.len() {
+            assert mesh1.positions[i] == mesh2.positions[i]
+        }
+        let .Some(proxy) = strands_render_proxy(view, old) else { assert false; return }
+        assert proxy.positions.len() == 6u64
+        assert proxy.corner_verts.len() > 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// hair math, kdtree, rng and particle strand tests
+// ---------------------------------------------------------------------------
+
+test "hair shaperadius mean value weights and child offsets" {
+    for si in 0u64..5u64 {
+        let shape_vals: [f32; 5] = [-0.75f32, -0.25f32, 0.0f32, 0.25f32, 0.75f32]
+        let shape = shape_vals[si]
+        let r0 = shape_radius(shape, 0.2f32, 0.02f32, 0.0f32)
+        let r1 = shape_radius(shape, 0.2f32, 0.02f32, 1.0f32)
+        assert std.f32.abs(r0 - 0.2f32) < 1e-5f32
+        assert std.f32.abs(r1 - 0.02f32) < 1e-5f32
+        let mid = shape_radius(shape, 0.2f32, 0.02f32, 0.5f32)
+        assert mid > 0.02f32 && mid < 0.2f32
+        let clamp_lo = shape_radius(shape, 0.2f32, 0.02f32, -3.0f32)
+        let clamp_hi = shape_radius(shape, 0.2f32, 0.02f32, 3.0f32)
+        assert std.f32.abs(clamp_lo - 0.2f32) < 1e-5f32
+        assert std.f32.abs(clamp_hi - 0.02f32) < 1e-5f32
+    }
+
+    let quad = mean_value_weights(0.5f32, 0.5f32, true)
+    assert std.f32.abs(quad[0] - 0.25f32) < 1e-4f32
+    assert std.f32.abs(quad[1] - 0.25f32) < 1e-4f32
+    assert std.f32.abs(quad[2] - 0.25f32) < 1e-4f32
+    assert std.f32.abs(quad[3] - 0.25f32) < 1e-4f32
+    let corner = mean_value_weights(0.0f32, 0.0f32, true)
+    assert std.f32.abs(corner[0] - 1.0f32) < 1e-5f32
+    let tri = mean_value_weights(1.0f32 / 3.0f32, 1.0f32 / 3.0f32, false)
+    let sum_t = tri[0] + tri[1] + tri[2] + tri[3]
+    assert std.f32.abs(sum_t - 1.0f32) < 1e-4f32
+    for i in 0u64..4u64 {
+        assert std.f32.is_finite(tri[i])
+    }
+    let uv_cases: [[f32; 2]; 4] = [
+        [0.25f32, 0.25f32], [0.75f32, 0.25f32], [0.5f32, 0.6f32], [0.1f32, 0.8f32],
+    ]
+    for i in 0u64..4u64 {
+        let wq = mean_value_weights(uv_cases[i][0u64], uv_cases[i][1u64], true)
+        let sw = wq[0] + wq[1] + wq[2] + wq[3]
+        assert std.f32.abs(sw - 1.0f32) < 1e-4f32
+        let wt = mean_value_weights(uv_cases[i][0u64], uv_cases[i][1u64], false)
+        let st = wt[0] + wt[1] + wt[2] + wt[3]
+        assert std.f32.abs(st - 1.0f32) < 1e-4f32
+    }
+
+    let unit = hru_unit_qt()
+    assert unit[0] == 1.0f32 && unit[1] == 0.0f32 && unit[2] == 0.0f32 && unit[3] == 0.0f32
+    let p0 = place_child([1.0f32, 0.0f32, 0.0f32, 0.0f32], [1.0f32, 2.0f32, 3.0f32], unit, 1.0f32, 2.0f32)
+    assert tbg_approx3(p0, [3.0f32, 2.0f32, 3.0f32], 1e-5f32)
+    let rot_z = hru_axis_angle_to_quat([0.0f32, 0.0f32, 1.0f32], std.f32.PI)
+    let p1 = place_child([1.0f32, 0.0f32, 0.0f32, 0.0f32], [1.0f32, 2.0f32, 3.0f32], rot_z, 1.0f32, 2.0f32)
+    assert tbg_approx3(p1, [-1.0f32, 2.0f32, 3.0f32], 1e-4f32)
+    let p2 = place_child([0.0f32, 0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], unit, 0.5f32, 2.0f32)
+    assert tbg_approx3(p2, [0.0f32, 0.0f32, 2.0f32], 1e-5f32)
+}
+
+test "hair vector quaternion and curve helpers match identities" {
+    let a: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let b: [f32; 3] = [4.0f32, -5.0f32, 6.0f32]
+    assert tbg_approx3(hru_add(a, b), [5.0f32, -3.0f32, 9.0f32], 1e-6f32)
+    assert tbg_approx3(hru_sub(a, b), [-3.0f32, 7.0f32, -3.0f32], 1e-6f32)
+    assert tbg_approx3(hru_mul(a, 2.0f32), [2.0f32, 4.0f32, 6.0f32], 1e-6f32)
+    assert tbg_approx3(hru_madd(a, b, 0.5f32), [3.0f32, -0.5f32, 6.0f32], 1e-6f32)
+    assert std.f32.abs(hru_dot([1.0f32, 0.0f32, 0.0f32], a) - 1.0f32) < 1e-6f32
+    let c = hru_cross([1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32])
+    assert tbg_approx3(c, [0.0f32, 0.0f32, 1.0f32], 1e-6f32)
+    assert std.f32.abs(hru_len([3.0f32, 4.0f32, 0.0f32]) - 5.0f32) < 1e-6f32
+    let (n, l) = hru_normalize_len([0.0f32, 0.0f32, 5.0f32])
+    assert std.f32.abs(l - 5.0f32) < 1e-6f32 && tbg_approx3(n, [0.0f32, 0.0f32, 1.0f32], 1e-6f32)
+    assert tbg_approx3(hru_normalize([0.0f32, 0.0f32, 0.0f32]), [0.0f32, 0.0f32, 0.0f32], 0.0f32)
+    assert tbg_approx3(hru_project([2.0f32, 3.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32]), [2.0f32, 0.0f32, 0.0f32], 1e-6f32)
+    assert tbg_approx3(hru_interp(a, b, 0.25f32), [1.75f32, 0.25f32, 3.75f32], 1e-6f32)
+    assert tbg_approx3(hru_interp3([1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32], [0.5f32, 0.25f32, 0.25f32]), [0.5f32, 0.25f32, 0.25f32], 1e-6f32)
+    assert tbg_approx3(hru_interp4([1.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32], [2.0f32, 2.0f32, 2.0f32], [0.25f32, 0.25f32, 0.25f32, 0.25f32]), [0.75f32, 0.75f32, 0.75f32], 1e-6f32)
+    let s4 = hru_interp4_scalar([0.0f32, 1.0f32, 2.0f32, 3.0f32], [4.0f32, 5.0f32, 6.0f32, 7.0f32], 0.5f32)
+    assert std.f32.abs(s4[0] - 2.0f32) < 1e-6f32 && std.f32.abs(s4[3] - 5.0f32) < 1e-6f32
+    assert std.f32.abs(hru_safe_acos(2.0f32)) < 1e-6f32
+    assert std.f32.abs(hru_safe_acos(-2.0f32) - std.f32.PI) < 1e-5f32
+
+    let q = hru_axis_angle_to_quat([0.0f32, 0.0f32, 1.0f32], std.f32.HALF_PI)
+    let rv = hru_mul_qt_v3(q, [1.0f32, 0.0f32, 0.0f32])
+    assert tbg_approx3(rv, [0.0f32, 1.0f32, 0.0f32], 1e-5f32)
+    let rv2 = hru_rotate([1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32], std.f32.HALF_PI)
+    assert tbg_approx3(rv2, [0.0f32, 1.0f32, 0.0f32], 1e-5f32)
+    let rv3 = hru_rotate_normalized([1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32], -std.f32.HALF_PI)
+    assert tbg_approx3(rv3, [0.0f32, -1.0f32, 0.0f32], 1e-5f32)
+    let m = hru_quat_to_mat3(q)
+    assert tbg_approx3(m[0u64], [0.0f32, 1.0f32, 0.0f32], 1e-5f32)
+    assert tbg_approx3(m[1u64], [-1.0f32, 0.0f32, 0.0f32], 1e-5f32)
+    let q2 = hru_mat3_to_quat_legacy(m)
+    assert std.f32.abs(q2[0] * q[0] + q2[1] * q[1] + q2[2] * q[2] + q2[3] * q[3]) > 0.999f32
+    let inv = hru_invert_m3(m)
+    let ident = hru_quat_to_mat3(hru_unit_qt())
+    for i in 0u64..3u64 {
+        for j in 0u64..3u64 {
+            let v = m[i][0u64] * inv[0u64][j] + m[i][1u64] * inv[1u64][j] + m[i][2u64] * inv[2u64][j]
+            assert std.f32.abs(v - ident[i][j]) < 1e-4f32
+        }
+    }
+    assert tbg_approx3(hru_mul_qt_v3(hru_mul_qt_qtqt(q, hru_axis_angle_to_quat([0.0f32, 0.0f32, 1.0f32], std.f32.HALF_PI)), [1.0f32, 0.0f32, 0.0f32]), [-1.0f32, 0.0f32, 0.0f32], 1e-4f32)
+    let qi = hru_interp_qt(hru_unit_qt(), q, 0.5f32)
+    let expected_half = hru_axis_angle_to_quat([0.0f32, 0.0f32, 1.0f32], std.f32.HALF_PI * 0.5f32)
+    assert std.f32.abs(qi[0] - expected_half[0]) < 1e-4f32 && std.f32.abs(qi[3] - expected_half[3]) < 1e-4f32
+
+    let kw = hru_key_weights(0.5f32, false)
+    let kw_sum = kw[0] + kw[1] + kw[2] + kw[3]
+    assert std.f32.abs(kw_sum - 1.0f32) < 1e-4f32
+    let keys: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32], [3.0f32, 0.0f32, 0.0f32],
+    ]
+    let ip = hru_interpolate_particle(keys, 0.5f32, false)
+    assert std.f32.abs(ip[0] - 1.5f32) < 1e-4f32
+    let pw = hru_poly_weights_4([[0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32]], [0.5f32, 0.5f32])
+    assert std.f32.abs(pw[0] - 0.25f32) < 1e-4f32
+    let luts = Vec.with_capacity<f32>(257u64)
+    for i in 0u64..257u64 {
+        luts.push(i.to_f32() / 256.0f32)
+    }
+    let curve = HrCurve {
+        lo: 0.0f32,
+        hi: 1.0f32,
+        left: 2.0f32,
+        right: 2.0f32,
+        lut: luts,
+    }
+    assert std.f32.abs(curve.eval(0.5f32) - 0.5f32) < 1e-4f32
+    assert std.f32.abs(curve.eval(-1.0f32) - (-2.0f32)) < 1e-4f32
+    assert std.f32.abs(curve.eval(2.0f32) - 3.0f32) < 1e-4f32
+}
+
+test "hair kdtree nearest and closest three" {
+    let no_points = Vec.new<([f32; 3], u32)>()
+    let empty = HrKdTree3.build(no_points.view_of())
+    assert HrKdTree3.is_empty(empty)
+    assert HrKdTree3.find_nearest(empty, [0.0f32, 0.0f32, 0.0f32]).is_none()
+    let (c0, _) = HrKdTree3.find_nearest_3(empty, [0.0f32, 0.0f32, 0.0f32])
+    assert c0 == 0u64
+
+    let pts: [([f32; 3], u32); 6] = [
+        ([0.0f32, 0.0f32, 0.0f32], 0u32),
+        ([1.0f32, 0.0f32, 0.0f32], 5u32),
+        ([0.0f32, 2.0f32, 0.0f32], 9u32),
+        ([2.0f32, 2.0f32, 0.0f32], 12u32),
+        ([0.0f32, 0.0f32, 3.0f32], 15u32),
+        ([-2.0f32, 1.0f32, 0.0f32], 21u32),
+    ]
+    let tree = HrKdTree3.build(pts)
+    assert !HrKdTree3.is_empty(tree)
+    match HrKdTree3.find_nearest(tree, [0.1f32, 0.1f32, 0.0f32]) {
+        .Some(v) => assert v == 0u32,
+        .None => { assert false; return }
+    }
+    match HrKdTree3.find_nearest(tree, [1.0f32, 0.1f32, 0.1f32]) {
+        .Some(v) => assert v == 5u32,
+        .None => { assert false; return }
+    }
+    match HrKdTree3.find_nearest(tree, [0.1f32, 1.9f32, 0.1f32]) {
+        .Some(v) => assert v == 9u32,
+        .None => { assert false; return }
+    }
+    let q3: [f32; 3] = [0.1f32, 0.1f32, 0.1f32]
+    let (c3, best) = HrKdTree3.find_nearest_3(tree, q3)
+    assert c3 == 3u64
+    assert best[0u64].1 == 0u64
+    assert best[1u64].1 == 5u64
+    assert best[2u64].1 == 9u64
+    assert best[0u64].0 <= best[1u64].0 && best[1u64].0 <= best[2u64].0
+    assert std.f32.is_finite(best[2u64].0)
+    let (c2, best2) = HrKdTree3.find_nearest_3(HrKdTree3.build(pts[0u64..2u64]), q3)
+    assert c2 == 2u64
+    assert best2[0u64].1 == 0u64 && best2[1u64].1 == 5u64
+    assert !std.f32.is_finite(best2[2u64].0)
+}
+
+test "hair rng frand tables and sample path determinism" {
+    let nt = noise_tables()
+    let r1 = HrRng.new(1234u32)
+    let r2 = HrRng.new(1234u32)
+    assert r1.x == ((1234u64 << 16u64) | 0x330eu64)
+    assert r1.x == r2.x
+    for i in 0u64..32u64 {
+        let a = HrRng.get_uint32(mut r1)
+        let b = HrRng.get_uint32(mut r2)
+        assert a == b
+    }
+    let rf = HrRng.new(99u32)
+    for i in 0u64..64u64 {
+        let f = HrRng.get_float(mut rf)
+        assert std.f32.is_finite(f) && f >= -1.0f32 && f < 1.0f32
+    }
+    HrRng.seed(mut r1, 7u32)
+    let r3 = HrRng.new(7u32)
+    assert r1.x == r3.x
+    let s1 = HrRng.from_random(nt, 55u32)
+    let s2 = HrRng.from_random(nt, 55u32)
+    let s3 = HrRng.new(55u32)
+    assert s1.x == s2.x
+    assert s1.x != s3.x
+    let sr1 = HrRng.from_random(nt, 55u32)
+    let sr2 = HrRng.from_random(nt, 55u32)
+    for i in 0u64..16u64 {
+        assert HrRng.get_uint32(mut sr1) == HrRng.get_uint32(mut sr2)
+    }
+    let ft1 = hr_frand_tables(nt)
+    let ft2 = hr_frand_tables(nt)
+    assert ft1.base.len() == 1024u64 && ft1.offset.len() == 1024u64 && ft1.multiplier.len() == 1024u64
+    for i in 0u64..1024u64 {
+        assert ft1.base[i] == ft2.base[i]
+        assert ft1.offset[i] == ft2.offset[i]
+        assert ft1.multiplier[i] == ft2.multiplier[i]
+        assert ft1.base[i] >= 0.0f32 && ft1.base[i] < 1.0f32
+    }
+    let seed: i64 = -2048i64
+    while seed <= 2048i64 {
+        let f = hr_psys_frand(ft1, seed, 17u32)
+        assert std.f32.is_finite(f) && f >= 0.0f32 && f < 1.0f32
+        seed += 1i64
+    }
+    let v1 = hr_psys_frand_vec(ft1, 3i64, 9u32)
+    let v2 = hr_psys_frand_vec(ft2, 3i64, 9u32)
+    assert v1[0] == v2[0] && v1[1] == v2[1] && v1[2] == v2[2]
+
+    let keys: [([f32; 3], f32); 2] = [
+        ([0.0f32, 0.0f32, 0.0f32], 0.0f32),
+        ([0.0f32, 0.0f32, 1.0f32], 1.0f32),
+    ]
+    let axes: [[f32; 3]; 3] = [
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+    ]
+    let path_opt = sample_parent_path(keys, axes, [0.0f32, 0.0f32, 0.0f32], false, 4u64)
+    let .Some(path) = path_opt else { assert false; return }
+    assert path.len() == 5u64
+    assert tbg_approx3(path[0u64], [0.0f32, 0.0f32, 0.0f32], 1e-4f32)
+    assert tbg_approx3(path[4u64], [0.0f32, 0.0f32, 1.0f32], 1e-4f32)
+    for i in 1u64..5u64 {
+        assert path[i][2] >= path[i - 1u64][2] - 1e-5f32
+    }
+    assert sample_parent_path(keys, axes, [0.0f32, 0.0f32, 0.0f32], false, 0u64).is_none()
+    assert sample_parent_path(keys[0u64..1u64], axes, [0.0f32, 0.0f32, 0.0f32], false, 4u64).is_none()
+}
+
+test "hair init mv jit hair info and particle strands determinism" {
+    let zero = init_mv_jit(0u64, 1u32, 1.0f32)
+    assert zero.is_empty()
+    let j1 = init_mv_jit(64u64, 17u32, 1.0f32)
+    let j2 = init_mv_jit(64u64, 17u32, 1.0f32)
+    let j3 = init_mv_jit(64u64, 18u32, 1.0f32)
+    assert j1.len() == 64u64
+    assert j2.len() == 64u64
+    let mut_diff: bool = false
+    let mut_bad: bool = false
+    for i in 0u64..64u64 {
+        assert j1[i] == j2[i]
+        if j1[i] != j3[i] {
+            mut_diff = true
+        }
+        if !(std.f32.is_finite(j1[i][0]) && std.f32.is_finite(j1[i][1])) {
+            mut_bad = true
+        }
+        if j1[i][0] < 0.0f32 || j1[i][0] >= 1.0f32 || j1[i][1] < 0.0f32 || j1[i][1] >= 1.0f32 {
+            mut_bad = true
+        }
+    }
+    assert !mut_bad && mut_diff
+    let big1 = init_mv_jit(300u64, 5u32, 1.25f32)
+    let big2 = init_mv_jit(300u64, 5u32, 1.25f32)
+    assert big1.len() == 300u64
+    for i in 0u64..300u64 {
+        assert big1[i] == big2[i]
+        assert big1[i][0] >= 0.0f32 && big1[i][0] < 1.0f32
+        assert big1[i][1] >= 0.0f32 && big1[i][1] < 1.0f32
+    }
+
+    let positions: [[f32; 3]; 5] = [
+        [0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], [3.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 2.0f32],
+    ]
+    let offsets: [u32; 3] = [0u32, 3u32, 5u32]
+    let info = hair_info(positions, offsets)
+    let (intercept, lengths) = info
+    assert lengths.len() == 2u64
+    assert std.f32.abs(lengths[0u64] - 3.0f32) < 1e-5f32
+    assert std.f32.abs(lengths[1u64] - 2.0f32) < 1e-5f32
+    assert std.f32.abs(intercept[0u64] - 0.0f32) < 1e-5f32
+    assert std.f32.abs(intercept[1u64] - (1.0f32 / 3.0f32)) < 1e-5f32
+    assert std.f32.abs(intercept[2u64] - 1.0f32) < 1e-5f32
+    assert std.f32.abs(intercept[3u64] - 0.0f32) < 1e-5f32
+    assert std.f32.abs(intercept[4u64] - 1.0f32) < 1e-5f32
+
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("blood/ba-blend/testdata/hair_kink_modes.blend")?
+        let .Ok(owned) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+        let view = BlendOwned.as_view(owned)
+        let objects = Blend.objects(view)
+        let mut_checked: bool = false
+        for oi in 0u64..objects.len() {
+            if mut_checked {
+                break
+            }
+            let mut_mod_idx: Option<u64> = .None
+            for mi in 0u64..objects[oi].modifiers.len() {
+                if objects[oi].modifiers[mi].kind == "PARTICLE_SYSTEM" {
+                    mut_mod_idx = .Some(mi)
+                    break
+                }
+            }
+            let .Some(mi2) = mut_mod_idx else {
+                continue
+            }
+            let mod_old = objects[oi].modifiers[mi2].old
+            let data_old = objects[oi].data
+            let mesh_opt = Blend.mesh(view, data_old)
+            let .Ok(mesh) = mesh_opt else {
+                continue
+            }
+            let .Some(mod_val) = view.get(mod_old) else {
+                continue
+            }
+            let res1 = particle_strands(mod_val, mesh, 0.0f32, false)
+            let .Some(set1) = res1 else {
+                continue
+            }
+            let res2 = particle_strands(mod_val, mesh, 0.0f32, false)
+            let .Some(set2) = res2 else {
+                assert false
+                return
+            }
+            assert set1.positions.len() == set2.positions.len()
+            assert set1.radii.len() == set2.radii.len()
+            assert set1.offsets.len() == set2.offsets.len()
+            assert set1.offsets.len() >= 2u64
+            let curves = set1.offsets.len() - 1u64
+            assert curves > 0u64
+            assert set1.offsets[0u64] == 0u32
+            assert set1.offsets[curves].to_u64() == set1.positions.len()
+            for i in 0u64..set1.positions.len() {
+                assert set1.positions[i] == set2.positions[i]
+                let p = set1.positions[i]
+                assert std.f32.is_finite(p[0]) && std.f32.is_finite(p[1]) && std.f32.is_finite(p[2])
+            }
+            for i in 0u64..set1.radii.len() {
+                assert set1.radii[i] == set2.radii[i]
+                assert std.f32.is_finite(set1.radii[i]) && set1.radii[i] >= 0.0f32
+            }
+            for i in 0u64..set1.offsets.len() {
+                assert set1.offsets[i] == set2.offsets[i]
+            }
+            mut_checked = true
+        }
+        assert mut_checked
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grease Pencil v3 tests and fixtures
+// ---------------------------------------------------------------------------
+
+priv fn tbg_make_layer(frames: [(i32, i32, bool)]) -> GpLayer {
+    let frame_vec = Vec.with_capacity<(i32, GpFrame)>(frames.len())
+    for i in 0u64..frames.len() {
+        let f = frames[i]
+        let flag = if f.2 { GP_FRAME_IMPLICIT_HOLD } else { 0u32 }
+        frame_vec.push((f.0, GpFrame {
+            drawing_index: f.1,
+            flag: flag,
+            implicit_hold: f.2,
+            key_type: 0i8,
+        }))
+    }
+    GpLayer {
+        old: 1u64,
+        index: 0u64,
+        name: "Lines",
+        parent_group: .None,
+        flag: 0u32,
+        hidden: false,
+        visible: true,
+        use_lights: false,
+        use_masks: true,
+        opacity: 1.0f32,
+        blend_mode: GpBlendMode.Regular,
+        masks: [],
+        parent: 0u64,
+        parent_bone: "",
+        parent_inv: [
+            [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        ],
+        translation: [0.0f32, 0.0f32, 0.0f32],
+        rotation: [0.0f32, 0.0f32, 0.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+        view_layer_name: "",
+        pass_index: 0i32,
+        radius_offset: 0.0f32,
+        tint_color: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        frames: frame_vec,
+    }
+}
+
+priv fn tbg_find_layer(layers: [GpLayer], name: str) -> Option<u64> {
+    for i in 0u64..layers.len() {
+        if layers[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn tbg_find_object(objects: [Object], name: str) -> Option<u64> {
+    for i in 0u64..objects.len() {
+        if objects[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "grease pencil frame lookup holds and end frames" {
+    let frames: [(i32, i32, bool); 4] = [
+        (1i32, 0i32, true),
+        (5i32, 1i32, false),
+        (10i32, -1i32, false),
+        (12i32, 2i32, true),
+    ]
+    let layer = tbg_make_layer(frames)
+    assert GpLayer.drawing_index_at(layer, 0i32) is .None
+    match GpLayer.drawing_index_at(layer, 1i32) {
+        .Some(v) => assert v == 0u64,
+        .None => { assert false; return }
+    }
+    match GpLayer.drawing_index_at(layer, 4i32) {
+        .Some(v) => assert v == 0u64,
+        .None => { assert false; return }
+    }
+    match GpLayer.drawing_index_at(layer, 5i32) {
+        .Some(v) => assert v == 1u64,
+        .None => { assert false; return }
+    }
+    match GpLayer.drawing_index_at(layer, 9i32) {
+        .Some(v) => assert v == 1u64,
+        .None => { assert false; return }
+    }
+    assert GpLayer.drawing_index_at(layer, 10i32) is .None
+    assert GpLayer.drawing_index_at(layer, 11i32) is .None
+    match GpLayer.drawing_index_at(layer, 12i32) {
+        .Some(v) => assert v == 2u64,
+        .None => { assert false; return }
+    }
+    match GpLayer.drawing_index_at(layer, 100i32) {
+        .Some(v) => assert v == 2u64,
+        .None => { assert false; return }
+    }
+    assert GpLayer.frame_at(layer, 10i32) is .None
+}
+
+test "grease pencil fixture strokes fills layers and materials" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("blood/ba-blend/testdata/gp_strokes_fills.blend")?
+        let .Ok(owned) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+        let blend = BlendOwned.as_view(owned)
+        let objects = Blend.objects(blend)
+        let .Some(mi) = tbg_find_object(objects.view_of(), "GP_Main") else { assert false; return }
+        assert objects[mi].ty == ObjectType.GreasePencil
+        assert objects[mi].material_slots.len() == 5u64
+        let data_old = objects[mi].data
+        let .Some(gp) = Blend.grease_pencil(blend, data_old) else { assert false; return }
+        assert gp.name == "GP_Main"
+        assert !gp.stroke_order_3d
+        assert GreasePencil.uses_attribute_stroke_fill(gp)
+        assert gp.materials.len() == 5u64
+        assert gp.layers.len() == 4u64
+        assert !gp.groups.is_empty()
+        let .Some(fi) = tbg_find_layer(gp.layers.view_of(), "Fills") else { assert false; return }
+        let .Some(si) = tbg_find_layer(gp.layers.view_of(), "Strokes") else { assert false; return }
+        let .Some(oi) = tbg_find_layer(gp.layers.view_of(), "Overlay") else { assert false; return }
+        let .Some(hi) = tbg_find_layer(gp.layers.view_of(), "Hidden") else { assert false; return }
+        assert gp.layers[fi].visible && !gp.layers[fi].use_lights
+        assert gp.layers[si].visible && !gp.layers[si].use_lights
+        assert gp.layers[oi].visible
+        assert std.f32.abs(gp.layers[oi].opacity - 0.55f32) < 1e-4f32
+        assert gp.layers[oi].blend_mode == GpBlendMode.Regular
+        assert std.f32.abs(gp.layers[oi].translation[0u64] - 0.15f32) < 1e-4f32
+        assert std.f32.abs(gp.layers[oi].translation[2u64] + 0.1f32) < 1e-4f32
+        assert gp.layers[hi].hidden && !gp.layers[hi].visible
+
+        let .Some(fdi) = GpLayer.drawing_index_at(gp.layers[fi], 1i32) else { assert false; return }
+        let .Some(d0) = GreasePencil.decode_drawing(gp, blend, fdi) else { assert false; return }
+        assert GpDrawing.curve_count(d0) == 4u64
+        assert GpDrawing.point_count(d0) > 0u64
+        assert tbg_i32_eq(d0.fill_ids, [1i32, 2i32, 2i32, 3i32])
+        assert d0.hide_stroke[0u64] == false && d0.hide_stroke[1u64] == false && d0.hide_stroke[2u64] == false && d0.hide_stroke[3u64] == true
+        for i in 0u64..d0.cyclic.len() {
+            assert d0.cyclic[i]
+        }
+        assert std.f32.abs(d0.fill_colors[3u64][3u64] - 0.75f32) < 1e-4f32
+
+        let .Some(sdi) = GpLayer.drawing_index_at(gp.layers[si], 1i32) else { assert false; return }
+        let .Some(d1) = GreasePencil.decode_drawing(gp, blend, sdi) else { assert false; return }
+        assert GpDrawing.curve_count(d1) == 3u64
+        assert d1.start_caps[0u64] == GpCapType.Round
+        assert d1.start_caps[1u64] == GpCapType.Flat
+        assert d1.start_caps[2u64] == GpCapType.Round
+        assert d1.end_caps[0u64] == GpCapType.Round
+        assert d1.end_caps[1u64] == GpCapType.Flat
+        assert d1.end_caps[2u64] == GpCapType.Flat
+        let r0 = GpDrawing.curve_range(d1, 0u64)
+        assert std.f32.abs(d1.radii[r0.0] - 0.06f32) < 1e-4f32
+        assert std.f32.abs(d1.radii[r0.0 + 1u64] - 0.22f32) < 1e-4f32
+        let r1 = GpDrawing.curve_range(d1, 1u64)
+        assert std.f32.abs(d1.opacities[r1.0] - 1.0f32) < 1e-4f32
+        assert std.f32.abs(d1.opacities[r1.0 + 1u64] - 0.5f32) < 1e-4f32
+        assert std.f32.abs(d1.opacities[r1.0 + 2u64] - 0.15f32) < 1e-4f32
+        let r2 = GpDrawing.curve_range(d1, 2u64)
+        assert d1.vertex_colors[r2.0] == [1.0f32, 0.0f32, 0.0f32, 1.0f32]
+        assert d1.vertex_colors[r2.0 + 1u64] == [0.0f32, 1.0f32, 0.0f32, 1.0f32]
+
+        let mat0 = gp.materials[0u64]
+        let .Some(style) = read_material_gp_style(blend, mat0) else { assert false; return }
+        assert style.stroke_style == GpStrokeStyle.Solid
+        assert style.fill_style == GpFillStyle.Solid
+        assert std.f32.abs(style.stroke_rgba[0u64] - 0.95f32) < 1e-4f32
+        assert std.f32.abs(style.fill_rgba[0u64] - 0.85f32) < 1e-4f32
+        assert style.show_stroke && style.show_fill
+    }
+}
+
+test "grease pencil fixtures parse layers animated frames and 3d order" {
+    provide { std.sys.Host } {
+        let names: [str; 6] = [
+            "gp_strokes_fills.blend",
+            "gp_lights.blend",
+            "gp_3d_order.blend",
+            "gp_noise.blend",
+            "gp_animated.blend",
+            "gp_modifiers.blend",
+        ]
+        for ni in 0u64..6u64 {
+            let path = "blood/ba-blend/testdata/${names[ni]}"
+            let raw = std.sys.Fs.read(path)?
+            let .Ok(owned) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+            let blend = BlendOwned.as_view(owned)
+            let gps = Blend.grease_pencils(blend)
+            assert gps.len() > 0u64
+            let mut_has_layer: bool = false
+            for gi in 0u64..gps.len() {
+                assert !gps[gi].layers.is_empty()
+                mut_has_layer = true
+                for li in 0u64..gps[gi].layers.len() {
+                    if gps[gi].layers[li].frames.len() > 0u64 {
+                        let first_frame = gps[gi].layers[li].frames[0u64].0
+                        let lookup = GpLayer.drawing_index_at(gps[gi].layers[li], first_frame)
+                        assert lookup.is_some()
+                    }
+                }
+            }
+            assert mut_has_layer
+            if names[ni] == "gp_3d_order.blend" {
+                assert gps[0u64].stroke_order_3d
+            }
+            if names[ni] == "gp_animated.blend" {
+                let mut_found_anim: bool = false
+                for li in 0u64..gps[0u64].layers.len() {
+                    if GpLayer.drawing_index_at(gps[0u64].layers[li], 1i32) is .Some(_) {
+                        mut_found_anim = true
+                    }
+                }
+                assert mut_found_anim
+            }
+        }
+    }
+}
+
+test "grease pencil core modifiers parse from fixtures" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("blood/ba-blend/testdata/gp_modifiers.blend")?
+        let .Ok(owned) = BlendOwned.parse(raw.view_of()) else { assert false; return }
+        let blend = BlendOwned.as_view(owned)
+        let objects = Blend.objects(blend)
+        let seen = Set.new<str>()
+        for oi in 0u64..objects.len() {
+            if objects[oi].ty != ObjectType.GreasePencil {
+                continue
+            }
+            let mods = read_gp_modifiers(blend, objects[oi].old)
+            for mi in 0u64..mods.len() {
+                let tag = match mods[mi].kind.clone() {
+                    .Opacity { .. } => "Opacity",
+                    .Thickness { .. } => "Thickness",
+                    .Offset { .. } => "Offset",
+                    .Noise { .. } => "Noise",
+                    .Subdiv { .. } => "Subdiv",
+                    .Smooth { .. } => "Smooth",
+                    .Array { .. } => "Array",
+                    .Mirror { .. } => "Mirror",
+                    .Armature { .. } => "Armature",
+                    .Lattice { .. } => "Lattice",
+                    .Tint { .. } => "Tint",
+                    .Time { .. } => "Time",
+                }
+                assert seen.insert(tag)
+            }
+        }
+        let raw_noise = std.sys.Fs.read("blood/ba-blend/testdata/gp_noise.blend")?
+        let .Ok(owned_noise) = BlendOwned.parse(raw_noise.view_of()) else { assert false; return }
+        let blend_noise = BlendOwned.as_view(owned_noise)
+        let objects_noise = Blend.objects(blend_noise)
+        let mut_noise: bool = false
+        for oi in 0u64..objects_noise.len() {
+            if objects_noise[oi].ty != ObjectType.GreasePencil {
+                continue
+            }
+            let mods = read_gp_modifiers(blend_noise, objects_noise[oi].old)
+            for mi in 0u64..mods.len() {
+                match mods[mi].kind.clone() {
+                    .Noise { .. } => { mut_noise = true }
+                    _ => {}
+                }
+            }
+        }
+        assert mut_noise
+        let _ = seen.insert("Noise")
+        let expected: [str; 12] = [
+            "Opacity", "Thickness", "Offset", "Noise", "Subdiv", "Smooth",
+            "Array", "Mirror", "Armature", "Lattice", "Tint", "Time",
+        ]
+        for ei in 0u64..12u64 {
+            assert seen.contains(expected[ei])
+        }
+    }
+}

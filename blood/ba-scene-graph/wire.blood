@@ -1,0 +1,888 @@
+namespace ba_scene_graph
+
+// BSG1 v1 canonical little-endian codec, descriptor table, and slab hashing.
+
+pub const HEADER: u64 = 128u64
+pub const ENTRY: u64 = 64u64
+pub const MAX_ENTRIES: u64 = 4294967295u64
+pub const MAX_BYTES: u64 = 18446744073709551615u64
+pub const RAW_STRIDES: [u32; 10] = [1u32, 2u32, 4u32, 4u32, 4u32, 8u32, 12u32, 16u32, 12u32, 48u32]
+
+pub const BSG_SCHEMA_HASH: [u8; 32] = [
+    0x6eu8, 0x98u8, 0x87u8, 0xd3u8, 0xe7u8, 0xbfu8, 0x01u8, 0x51u8,
+    0x49u8, 0x40u8, 0xc5u8, 0x5du8, 0x1eu8, 0xd7u8, 0xb7u8, 0x53u8,
+    0xf9u8, 0xbbu8, 0x57u8, 0x12u8, 0xc0u8, 0xaeu8, 0x7du8, 0x9bu8,
+    0x94u8, 0xb9u8, 0xd3u8, 0x81u8, 0x0fu8, 0x93u8, 0x14u8, 0x1du8,
+]
+
+@derive(Copy, Eq, Show)
+pub struct Entry {
+    pub hash: [u8; 32] = [0u8; 32],
+    pub kind: u16 = 0u16,
+    pub format: u16 = 0u16,
+    pub stride: u32 = 0u32,
+    pub count: u64 = 0u64,
+    pub byte_len: u64 = 0u64,
+}
+
+pub fn Entry.new() -> Entry {
+    Entry {}
+}
+
+pub fn bsg_schema_hash() -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("BSG1/v1/LE/Zup/metres/linear/affine3x4/triangles/slots-id/attrs80/motion/graph/options0"))
+    h.update(std.bytes.of_str(BSG_LAYOUT))
+    h.update(std.bytes.of_str(SHADER_REGISTRY))
+    h.finish()
+}
+
+pub fn slab_hasher(kind: u16, format: u16, stride: u32, count: u64, len: u64) -> std.hash.Blake3 {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("BSG1/slab"))
+    h.update(BSG_SCHEMA_HASH)
+    let k: [u8; 2] = [0u8; 2]
+    k[0] = (kind & 0xffu16).to_u8()
+    k[1] = (kind >> 8u16).to_u8()
+    h.update(k)
+    let f: [u8; 2] = [0u8; 2]
+    f[0] = (format & 0xffu16).to_u8()
+    f[1] = (format >> 8u16).to_u8()
+    h.update(f)
+    let s: [u8; 4] = [0u8; 4]
+    s[0] = (stride & 0xffu32).to_u8()
+    s[1] = ((stride >> 8u32) & 0xffu32).to_u8()
+    s[2] = ((stride >> 16u32) & 0xffu32).to_u8()
+    s[3] = ((stride >> 24u32) & 0xffu32).to_u8()
+    h.update(s)
+    let c: [u8; 8] = [0u8; 8]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        c[i] = ((count >> (i * 8u64)) & 0xffu64).to_u8()
+        i = i + 1u64
+    }
+    h.update(c)
+    let l: [u8; 8] = [0u8; 8]
+    i = 0u64
+    while i < 8u64 {
+        l[i] = ((len >> (i * 8u64)) & 0xffu64).to_u8()
+        i = i + 1u64
+    }
+    h.update(l)
+    h
+}
+
+pub fn slab_hash(kind: u16, format: u16, stride: u32, count: u64, bytes: [u8]) -> [u8; 32] {
+    let h = slab_hasher(kind, format, stride, count, bytes.len())
+    h.update(bytes)
+    h.finish()
+}
+
+pub fn table_hash(bytes: [u8]) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("BSG1/table"))
+    h.update(bytes[0u64..96u64])
+    h.update(bytes[HEADER..bytes.len()])
+    h.finish()
+}
+
+// ---------------- descriptor entries and table ----------------
+
+priv fn wr_entry_check_inner(e: Entry) -> () fails { BsgError } {
+    let format: u16 = 0u16
+    let stride: u32 = 0u32
+    if e.kind == 2u16 {
+        format = 1u16
+        stride = 48u32
+    } else if e.kind == 5u16 {
+        format = 1u16
+        stride = 80u32
+    } else if e.kind == 13u16 {
+        if e.format == 0u16 {
+            fail BsgError.Invalid { msg: "format" }
+        }
+        let idx = e.format.to_u64() - 1u64
+        if idx >= 10u64 {
+            fail BsgError.Invalid { msg: "raw format" }
+        }
+        format = e.format
+        stride = RAW_STRIDES[idx]
+    } else if e.kind >= 1u16 && e.kind <= 17u16 {
+        format = 1u16
+        stride = 1u32
+    } else {
+        fail BsgError.Invalid { msg: "kind" }
+    }
+    if h_is_null(e.hash) || format != e.format || stride != e.stride {
+        fail BsgError.Invalid { msg: "format/stride" }
+    }
+    if e.count > 2147483647u64 {
+        fail BsgError.Size
+    }
+    if e.stride != 0u32 && e.count > std.u64.MAX / e.stride.to_u64() {
+        fail BsgError.Size
+    }
+    if e.count * e.stride.to_u64() != e.byte_len {
+        fail BsgError.Size
+    }
+}
+
+pub fn Entry.check(e: Entry) -> Result<(), BsgError> {
+    try {
+        wr_entry_check_inner(e)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+}
+
+pub fn Entry.encode(e: Entry) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    wr_push_hash(mut b, e.hash)
+    b.push_u16_le(e.kind)
+    b.push_u16_le(e.format)
+    b.push_u32_le(e.stride)
+    b.push_u64_le(e.count)
+    b.push_u64_le(e.byte_len)
+    b.push_u64_le(0u64)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn Entry.decode(data: [u8]) -> Result<Entry, BsgError> {
+    try {
+        .Ok(wr_decode_entry_inner(data)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn wr_decode_entry_inner(data: [u8]) -> Entry fails { BsgError } {
+    let r = WrReader { data: data, pos: 0u64 }
+    let e = Entry {
+        hash: r.h32()?,
+        kind: r.u16()?,
+        format: r.u16()?,
+        stride: r.u32()?,
+        count: r.u64()?,
+        byte_len: r.u64()?,
+    }
+    let reserved = r.u64()?
+    if reserved != 0u64 {
+        fail BsgError.Invalid { msg: "table order/reserved" }
+    }
+    if r.pos != r.data.len() {
+        fail BsgError.Invalid { msg: "trailing bytes" }
+    }
+    e
+}
+
+pub fn wire_encode(revision: u64, root: [u8; 32], entries: [Entry]) -> Vec<u8> {
+    let n = entries.len()
+    assert n <= MAX_ENTRIES
+    assert n <= (std.u64.MAX - HEADER) / ENTRY
+    let total_bytes = HEADER + n * ENTRY
+    let b = std.bytes.Bytes.with_capacity(total_bytes)
+    b.push_byte(66u8)
+    b.push_byte(83u8)
+    b.push_byte(71u8)
+    b.push_byte(49u8)
+    b.push_u16_le(1u16)
+    b.push_u16_le(0u16)
+    b.push_u64_le(0u64)
+    b.push_u64_le(revision)
+    b.push_u32_le(n.to_u32())
+    b.push_u32_le(64u32)
+    wr_push_hash(mut b, root)
+    wr_push_hash(mut b, BSG_SCHEMA_HASH)
+    let zero: [u8; 32] = [0u8; 32]
+    wr_push_hash(mut b, zero)
+    let i: u64 = 0u64
+    while i < n {
+        let e = entries[i]
+        wr_push_hash(mut b, e.hash)
+        b.push_u16_le(e.kind)
+        b.push_u16_le(e.format)
+        b.push_u32_le(e.stride)
+        b.push_u64_le(e.count)
+        b.push_u64_le(e.byte_len)
+        b.push_u64_le(0u64)
+        i = i + 1u64
+    }
+    let out = std.bytes.Bytes.into_vec(move b)
+    let th = table_hash(out)
+    let j: u64 = 0u64
+    while j < 32u64 {
+        out[96u64 + j] = th[j]
+        j = j + 1u64
+    }
+    out
+}
+
+pub fn wire_parse(bytes: [u8]) -> Result<(u64, [u8; 32], Vec<Entry>), BsgError> {
+    try {
+        .Ok(wr_parse_inner(bytes)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn wr_parse_inner(bytes: [u8]) -> (u64, [u8; 32], Vec<Entry>) fails { BsgError } {
+    if bytes.len() < 16u64 {
+        fail BsgError.Size
+    }
+    let magic_ok = bytes[0] == 66u8 && bytes[1] == 83u8 && bytes[2] == 71u8 && bytes[3] == 49u8
+    let ver = std.bytes.load_u32_le(bytes, 4u64)
+    let req = std.bytes.load_u64_le(bytes, 8u64)
+    if !(magic_ok && ver == 1u32 && req == 0u64) {
+        fail BsgError.Invalid { msg: "header/capabilities" }
+    }
+    let r = WrReader { data: bytes, pos: 16u64 }
+    let rev = r.u64()?
+    let n = r.u32()?.to_u64()
+    if n == 0u64 || n > MAX_ENTRIES {
+        fail BsgError.Size
+    }
+    if n > (std.u64.MAX - HEADER) / ENTRY {
+        fail BsgError.Size
+    }
+    let expected = HEADER + n * ENTRY
+    if bytes.len() != expected {
+        fail BsgError.Size
+    }
+    if r.u32()? != 64u32 {
+        fail BsgError.Invalid { msg: "entry size" }
+    }
+    let root = r.h32()?
+    let schema = r.h32()?
+    if !h_eq(schema, BSG_SCHEMA_HASH) {
+        fail BsgError.Invalid { msg: "schema" }
+    }
+    let th = r.h32()?
+    if !h_eq(th, table_hash(bytes)) {
+        fail BsgError.Digest
+    }
+    let entries = Vec.with_capacity<Entry>(n)
+    let prev: [u8; 32] = [0u8; 32]
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let hash = r.h32()?
+        let kind = r.u16()?
+        let format = r.u16()?
+        let stride = r.u32()?
+        let count = r.u64()?
+        let byte_len = r.u64()?
+        let reserved = r.u64()?
+        if h_cmp(hash, prev) <= 0i32 || reserved != 0u64 {
+            fail BsgError.Invalid { msg: "table order/reserved" }
+        }
+        let e = Entry {
+            hash: hash,
+            kind: kind,
+            format: format,
+            stride: stride,
+            count: count,
+            byte_len: byte_len,
+        }
+        wr_entry_check_inner(e)?
+        if total > MAX_BYTES - e.byte_len {
+            fail BsgError.Size
+        }
+        total = total + e.byte_len
+        prev = hash
+        entries.push(e)
+        i = i + 1u64
+    }
+    (rev, root, entries)
+}
+
+// ---------------- reader and primitive helpers ----------------
+
+priv struct WrReader {
+    pub data: [u8],
+    pub pos: u64,
+}
+
+priv fn WrReader.u8(mut r: WrReader) -> u8 fails { BsgError } {
+    if r.pos > r.data.len() || r.data.len() - r.pos < 1u64 {
+        fail BsgError.Size
+    }
+    let v = r.data[r.pos]
+    r.pos = r.pos + 1u64
+    v
+}
+
+priv fn WrReader.u16(mut r: WrReader) -> u16 fails { BsgError } {
+    if r.pos > r.data.len() || r.data.len() - r.pos < 2u64 {
+        fail BsgError.Size
+    }
+    let v = std.bytes.load_u16_le(r.data, r.pos)
+    r.pos = r.pos + 2u64
+    v
+}
+
+priv fn WrReader.u32(mut r: WrReader) -> u32 fails { BsgError } {
+    if r.pos > r.data.len() || r.data.len() - r.pos < 4u64 {
+        fail BsgError.Size
+    }
+    let v = std.bytes.load_u32_le(r.data, r.pos)
+    r.pos = r.pos + 4u64
+    v
+}
+
+priv fn WrReader.u64(mut r: WrReader) -> u64 fails { BsgError } {
+    if r.pos > r.data.len() || r.data.len() - r.pos < 8u64 {
+        fail BsgError.Size
+    }
+    let v = std.bytes.load_u64_le(r.data, r.pos)
+    r.pos = r.pos + 8u64
+    v
+}
+
+priv fn WrReader.i32(mut r: WrReader) -> i32 fails { BsgError } {
+    r.u32()?.to_i32()
+}
+
+priv fn WrReader.f32(mut r: WrReader) -> f32 fails { BsgError } {
+    let bits = r.u32()?
+    let f = std.f32.from_bits(bits)
+    if !std.f32.is_finite(f) || bits == 0x80000000u32 {
+        fail BsgError.Invalid { msg: "noncanonical float" }
+    }
+    f
+}
+
+priv fn WrReader.id16(mut r: WrReader) -> [u8; 16] fails { BsgError } {
+    if r.pos > r.data.len() || r.data.len() - r.pos < 16u64 {
+        fail BsgError.Size
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = r.data[r.pos + i]
+        i = i + 1u64
+    }
+    r.pos = r.pos + 16u64
+    out
+}
+
+priv fn WrReader.h32(mut r: WrReader) -> [u8; 32] fails { BsgError } {
+    if r.pos > r.data.len() || r.data.len() - r.pos < 32u64 {
+        fail BsgError.Size
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = r.data[r.pos + i]
+        i = i + 1u64
+    }
+    r.pos = r.pos + 32u64
+    out
+}
+
+priv fn WrReader.affine(mut r: WrReader) -> [f32; 12] fails { BsgError } {
+    let out: [f32; 12] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        out[i] = r.f32()?
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn wr_push_hash(mut b: std.bytes.Bytes, h: [u8; 32]) {
+    b.push_bytes(h)
+}
+
+priv fn wr_push_id(mut b: std.bytes.Bytes, id: [u8; 16]) {
+    b.push_bytes(id)
+}
+
+priv fn wr_push_f32(mut b: std.bytes.Bytes, f: f32) {
+    let bits = if f == 0.0f32 { 0u32 } else { std.f32.to_bits(f) }
+    b.push_u32_le(bits)
+}
+
+priv fn wr_push_f32_pair(mut b: std.bytes.Bytes, xs: [f32; 2]) {
+    wr_push_f32(mut b, xs[0])
+    wr_push_f32(mut b, xs[1])
+}
+
+priv fn wr_push_f32_triple(mut b: std.bytes.Bytes, xs: [f32; 3]) {
+    wr_push_f32(mut b, xs[0])
+    wr_push_f32(mut b, xs[1])
+    wr_push_f32(mut b, xs[2])
+}
+
+priv fn wr_push_f32_quad(mut b: std.bytes.Bytes, xs: [f32; 4]) {
+    wr_push_f32(mut b, xs[0])
+    wr_push_f32(mut b, xs[1])
+    wr_push_f32(mut b, xs[2])
+    wr_push_f32(mut b, xs[3])
+}
+
+priv fn wr_push_affine(mut b: std.bytes.Bytes, a: [f32; 12]) {
+    let i: u64 = 0u64
+    while i < 12u64 {
+        wr_push_f32(mut b, a[i])
+        i = i + 1u64
+    }
+}
+
+priv fn WrReader.f32_pair(mut r: WrReader) -> [f32; 2] fails { BsgError } {
+    let out: [f32; 2] = [0.0f32, 0.0f32]
+    out[0] = r.f32()?
+    out[1] = r.f32()?
+    out
+}
+
+priv fn WrReader.f32_triple(mut r: WrReader) -> [f32; 3] fails { BsgError } {
+    let out: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    out[0] = r.f32()?
+    out[1] = r.f32()?
+    out[2] = r.f32()?
+    out
+}
+
+priv fn WrReader.f32_quad(mut r: WrReader) -> [f32; 4] fails { BsgError } {
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    out[0] = r.f32()?
+    out[1] = r.f32()?
+    out[2] = r.f32()?
+    out[3] = r.f32()?
+    out
+}
+
+priv fn wr_require_end(r: WrReader) -> () fails { BsgError } {
+    if r.pos != r.data.len() {
+        fail BsgError.Invalid { msg: "trailing bytes" }
+    }
+}
+
+// ---------------- record codecs ----------------
+
+pub fn Root.encode(v: Root) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(376u64)
+    wr_push_id(mut b, v.document_id)
+    wr_push_id(mut b, v.scene_id)
+    b.push_u32_le(v.frame.to_u32())
+    wr_push_f32(mut b, v.subframe)
+    b.push_u32_le(v.fps_num)
+    b.push_u32_le(v.fps_den)
+    b.push_u64_le(v.required)
+    wr_push_hash(mut b, v.pages)
+    wr_push_hash(mut b, v.geometry)
+    wr_push_hash(mut b, v.materials)
+    wr_push_hash(mut b, v.cameras)
+    wr_push_hash(mut b, v.lights)
+    wr_push_hash(mut b, v.world)
+    wr_push_hash(mut b, v.render)
+    wr_push_hash(mut b, v.color)
+    wr_push_hash(mut b, v.assets)
+    wr_push_hash(mut b, v.provenance)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn Root.decode(data: [u8]) -> Result<Root, BsgError> {
+    try {
+        .Ok(wr_decode_root_inner(data)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn wr_decode_root_inner(data: [u8]) -> Root fails { BsgError } {
+    let r = WrReader { data: data, pos: 0u64 }
+    let v = Root {
+        document_id: r.id16()?,
+        scene_id: r.id16()?,
+        frame: r.i32()?,
+        subframe: r.f32()?,
+        fps_num: r.u32()?,
+        fps_den: r.u32()?,
+        required: r.u64()?,
+        pages: r.h32()?,
+        geometry: r.h32()?,
+        materials: r.h32()?,
+        cameras: r.h32()?,
+        lights: r.h32()?,
+        world: r.h32()?,
+        render: r.h32()?,
+        color: r.h32()?,
+        assets: r.h32()?,
+        provenance: r.h32()?,
+    }
+    wr_require_end(r)?
+    v
+}
+
+pub fn MeshRecord.encode(v: MeshRecord) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(336u64)
+    b.push_u32_le(v.subtype)
+    b.push_u32_le(v.flags)
+    b.push_u32_le(v.vertices)
+    b.push_u32_le(v.triangles)
+    wr_push_hash(mut b, v.positions)
+    wr_push_hash(mut b, v.indices)
+    wr_push_hash(mut b, v.normals)
+    wr_push_hash(mut b, v.uv)
+    wr_push_hash(mut b, v.tri_material)
+    wr_push_hash(mut b, v.tri_flags)
+    wr_push_hash(mut b, v.attrs)
+    wr_push_hash(mut b, v.slots)
+    wr_push_hash(mut b, v.author_topology)
+    wr_push_hash(mut b, v.deform)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn MeshRecord.decode(data: [u8]) -> Result<MeshRecord, BsgError> {
+    try {
+        .Ok(wr_decode_mesh_record_inner(data)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn wr_decode_mesh_record_inner(data: [u8]) -> MeshRecord fails { BsgError } {
+    let r = WrReader { data: data, pos: 0u64 }
+    let v = MeshRecord {
+        subtype: r.u32()?,
+        flags: r.u32()?,
+        vertices: r.u32()?,
+        triangles: r.u32()?,
+        positions: r.h32()?,
+        indices: r.h32()?,
+        normals: r.h32()?,
+        uv: r.h32()?,
+        tri_material: r.h32()?,
+        tri_flags: r.h32()?,
+        attrs: r.h32()?,
+        slots: r.h32()?,
+        author_topology: r.h32()?,
+        deform: r.h32()?,
+    }
+    wr_require_end(r)?
+    v
+}
+
+pub fn Attribute.encode(v: Attribute) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(80u64)
+    wr_push_hash(mut b, v.name)
+    b.push_u16_le(v.domain)
+    b.push_u16_le(v.format)
+    b.push_u16_le(v.semantic)
+    b.push_u16_le(v.flags)
+    b.push_u64_le(v.count)
+    wr_push_hash(mut b, v.data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn Attribute.decode(data: [u8]) -> Result<Attribute, BsgError> {
+    try {
+        .Ok(wr_decode_attribute_inner(data)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn wr_decode_attribute_inner(data: [u8]) -> Attribute fails { BsgError } {
+    let r = WrReader { data: data, pos: 0u64 }
+    let v = Attribute {
+        name: r.h32()?,
+        domain: r.u16()?,
+        format: r.u16()?,
+        semantic: r.u16()?,
+        flags: r.u16()?,
+        count: r.u64()?,
+        data: r.h32()?,
+    }
+    wr_require_end(r)?
+    v
+}
+
+pub fn Entity.encode(v: Entity) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(232u64)
+    wr_push_id(mut b, v.id)
+    wr_push_id(mut b, v.parent)
+    wr_push_id(mut b, v.geometry)
+    wr_push_hash(mut b, v.override_slots)
+    b.push_u32_le(v.visibility)
+    b.push_u32_le(v.flags)
+    wr_push_affine(mut b, v.transform)
+    wr_push_hash(mut b, v.motion)
+    wr_push_hash(mut b, v.attrs)
+    wr_push_hash(mut b, v.name)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn Entity.decode(data: [u8]) -> Result<Entity, BsgError> {
+    try {
+        .Ok(wr_decode_entity_inner(data)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn wr_decode_entity_inner(data: [u8]) -> Entity fails { BsgError } {
+    let r = WrReader { data: data, pos: 0u64 }
+    let v = Entity {
+        id: r.id16()?,
+        parent: r.id16()?,
+        geometry: r.id16()?,
+        override_slots: r.h32()?,
+        visibility: r.u32()?,
+        flags: r.u32()?,
+        transform: r.affine()?,
+        motion: r.h32()?,
+        attrs: r.h32()?,
+        name: r.h32()?,
+    }
+    wr_require_end(r)?
+    v
+}
+
+pub fn Motion.encode(v: Motion) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(80u64)
+    b.push_u32_le(v.n)
+    b.push_u32_le(v.mode)
+    wr_push_f32(mut b, v.open)
+    wr_push_f32(mut b, v.close)
+    wr_push_hash(mut b, v.times)
+    wr_push_hash(mut b, v.values)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn Motion.decode(data: [u8]) -> Result<Motion, BsgError> {
+    try {
+        .Ok(wr_decode_motion_inner(data)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn wr_decode_motion_inner(data: [u8]) -> Motion fails { BsgError } {
+    let r = WrReader { data: data, pos: 0u64 }
+    let v = Motion {
+        n: r.u32()?,
+        mode: r.u32()?,
+        open: r.f32()?,
+        close: r.f32()?,
+        times: r.h32()?,
+        values: r.h32()?,
+    }
+    wr_require_end(r)?
+    v
+}
+
+pub fn Camera.encode(v: Camera) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(108u64)
+    wr_push_id(mut b, v.entity)
+    b.push_u32_le(v.projection)
+    b.push_u32_le(v.fit)
+    wr_push_f32(mut b, v.lens_mm)
+    wr_push_f32(mut b, v.sensor_x_mm)
+    wr_push_f32(mut b, v.sensor_y_mm)
+    wr_push_f32(mut b, v.shift_x)
+    wr_push_f32(mut b, v.shift_y)
+    wr_push_f32(mut b, v.ortho_scale)
+    wr_push_f32(mut b, v.near)
+    wr_push_f32(mut b, v.far)
+    wr_push_f32(mut b, v.focus_m)
+    wr_push_f32(mut b, v.fstop)
+    wr_push_f32(mut b, v.aperture_ratio)
+    wr_push_f32(mut b, v.blade_rotation)
+    b.push_u32_le(v.blades)
+    wr_push_hash(mut b, v.options)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn Camera.decode(data: [u8]) -> Result<Camera, BsgError> {
+    try {
+        .Ok(wr_decode_camera_inner(data)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn wr_decode_camera_inner(data: [u8]) -> Camera fails { BsgError } {
+    let r = WrReader { data: data, pos: 0u64 }
+    let v = Camera {
+        entity: r.id16()?,
+        projection: r.u32()?,
+        fit: r.u32()?,
+        lens_mm: r.f32()?,
+        sensor_x_mm: r.f32()?,
+        sensor_y_mm: r.f32()?,
+        shift_x: r.f32()?,
+        shift_y: r.f32()?,
+        ortho_scale: r.f32()?,
+        near: r.f32()?,
+        far: r.f32()?,
+        focus_m: r.f32()?,
+        fstop: r.f32()?,
+        aperture_ratio: r.f32()?,
+        blade_rotation: r.f32()?,
+        blades: r.u32()?,
+        options: r.h32()?,
+    }
+    wr_require_end(r)?
+    v
+}
+
+pub fn Light.encode(v: Light) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    wr_push_id(mut b, v.entity)
+    b.push_u32_le(v.kind)
+    b.push_u32_le(v.flags)
+    wr_push_f32_triple(mut b, v.rgb)
+    wr_push_f32(mut b, v.energy)
+    wr_push_f32(mut b, v.size_x)
+    wr_push_f32(mut b, v.size_y)
+    wr_push_f32(mut b, v.radius)
+    wr_push_f32(mut b, v.spot_angle)
+    wr_push_f32(mut b, v.blend)
+    wr_push_f32(mut b, v.sun_angle)
+    wr_push_hash(mut b, v.shader)
+    wr_push_hash(mut b, v.options)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn Light.decode(data: [u8]) -> Result<Light, BsgError> {
+    try {
+        .Ok(wr_decode_light_inner(data)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn wr_decode_light_inner(data: [u8]) -> Light fails { BsgError } {
+    let r = WrReader { data: data, pos: 0u64 }
+    let v = Light {
+        entity: r.id16()?,
+        kind: r.u32()?,
+        flags: r.u32()?,
+        rgb: r.f32_triple()?,
+        energy: r.f32()?,
+        size_x: r.f32()?,
+        size_y: r.f32()?,
+        radius: r.f32()?,
+        spot_angle: r.f32()?,
+        blend: r.f32()?,
+        sun_angle: r.f32()?,
+        shader: r.h32()?,
+        options: r.h32()?,
+    }
+    wr_require_end(r)?
+    v
+}
+
+pub fn World.encode(v: World) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(152u64)
+    wr_push_hash(mut b, v.shader)
+    wr_push_hash(mut b, v.environment)
+    wr_push_affine(mut b, v.rotation)
+    wr_push_f32(mut b, v.strength)
+    b.push_u32_le(v.visibility)
+    wr_push_hash(mut b, v.options)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn World.decode(data: [u8]) -> Result<World, BsgError> {
+    try {
+        .Ok(wr_decode_world_inner(data)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn wr_decode_world_inner(data: [u8]) -> World fails { BsgError } {
+    let r = WrReader { data: data, pos: 0u64 }
+    let v = World {
+        shader: r.h32()?,
+        environment: r.h32()?,
+        rotation: r.affine()?,
+        strength: r.f32()?,
+        visibility: r.u32()?,
+        options: r.h32()?,
+    }
+    wr_require_end(r)?
+    v
+}
+
+pub fn RenderSettings.encode(v: RenderSettings) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96u64)
+    b.push_u32_le(v.width)
+    b.push_u32_le(v.height)
+    wr_push_f32_pair(mut b, v.aspect)
+    wr_push_f32_quad(mut b, v.border)
+    wr_push_f32_pair(mut b, v.shutter)
+    b.push_u32_le(v.samples)
+    b.push_u32_le(v.seed)
+    wr_push_id(mut b, v.camera)
+    wr_push_hash(mut b, v.options)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn RenderSettings.decode(data: [u8]) -> Result<RenderSettings, BsgError> {
+    try {
+        .Ok(wr_decode_render_settings_inner(data)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn wr_decode_render_settings_inner(data: [u8]) -> RenderSettings fails { BsgError } {
+    let r = WrReader { data: data, pos: 0u64 }
+    let v = RenderSettings {
+        width: r.u32()?,
+        height: r.u32()?,
+        aspect: r.f32_pair()?,
+        border: r.f32_quad()?,
+        shutter: r.f32_pair()?,
+        samples: r.u32()?,
+        seed: r.u32()?,
+        camera: r.id16()?,
+        options: r.h32()?,
+    }
+    wr_require_end(r)?
+    v
+}
+
+pub fn ColorConfig.encode(v: ColorConfig) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(168u64)
+    wr_push_hash(mut b, v.ocio_digest)
+    wr_push_hash(mut b, v.linear_space)
+    wr_push_hash(mut b, v.display)
+    wr_push_hash(mut b, v.view)
+    wr_push_hash(mut b, v.look)
+    wr_push_f32(mut b, v.exposure)
+    wr_push_f32(mut b, v.gamma)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn ColorConfig.decode(data: [u8]) -> Result<ColorConfig, BsgError> {
+    try {
+        .Ok(wr_decode_color_config_inner(data)?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn wr_decode_color_config_inner(data: [u8]) -> ColorConfig fails { BsgError } {
+    let r = WrReader { data: data, pos: 0u64 }
+    let v = ColorConfig {
+        ocio_digest: r.h32()?,
+        linear_space: r.h32()?,
+        display: r.h32()?,
+        view: r.h32()?,
+        look: r.h32()?,
+        exposure: r.f32()?,
+        gamma: r.f32()?,
+    }
+    wr_require_end(r)?
+    v
+}
+
+test "schema hash matches pinned constant" {
+    assert h_eq(bsg_schema_hash(), BSG_SCHEMA_HASH)
+}

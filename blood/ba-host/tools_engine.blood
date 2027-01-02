@@ -1,0 +1,3724 @@
+// SPDX-License-Identifier: MIT
+// Engine tool opcodes (55, 56, 57, 59, 60, 62) for the pure-Blood host:
+// fluid solve/rain/bench/presets, standalone visual diff, native Cycles frame
+// ops, remote bundle packing, legacy Blood compilation and engine snapshots.
+namespace ba_host
+
+// ---------------------------------------------------------------------------
+// Wire helpers (lp = u32 LE length + bytes, BSL1 = u32 count + lp items)
+// ---------------------------------------------------------------------------
+
+priv fn te_read_u8(payload: [u8]) -> Result<u8, str> {
+    if payload.len() == 0u64 {
+        return .Err("truncated u8")
+    }
+    .Ok(payload[0])
+}
+
+priv fn te_read_lp(data: [u8], off: u64) -> Result<(Vec<u8>, u64), str> {
+    if off > data.len() {
+        return .Err("truncated length-prefixed item header")
+    }
+    let rem = data.len() - off
+    if rem < 4u64 {
+        return .Err("truncated length-prefixed item header")
+    }
+    let len = std.bytes.load_u32_le(data, off).to_u64()
+    let start = off + 4u64
+    if len > data.len() - start {
+        return .Err("truncated length-prefixed item payload")
+    }
+    let end = start + len
+    let out = data[start..end].to_vec()
+    .Ok((move out, end))
+}
+
+priv fn te_read_u64_le(data: [u8], off: u64) -> Result<u64, str> {
+    if off > data.len() || data.len() - off < 8u64 {
+        return .Err("truncated u64 LE")
+    }
+    .Ok(std.bytes.load_u64_le(data, off))
+}
+
+priv fn te_push_lp_bytes(mut out: Vec<u8>, data: [u8]) {
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv fn te_decode_bsl(data: [u8]) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    if data.len() == 0u64 {
+        return .Ok(move out)
+    }
+    if data.len() < 4u64 {
+        return .Err("truncated BSL1 header")
+    }
+    let count = std.bytes.load_u32_le(data, 0u64).to_u64()
+    let pos = 4u64
+    let i = 0u64
+    while i < count {
+        if pos > data.len() || data.len() - pos < 4u64 {
+            return .Err("truncated BSL1 item length")
+        }
+        let n = std.bytes.load_u32_le(data, pos).to_u64()
+        let start = pos + 4u64
+        if n > data.len() - start {
+            return .Err("truncated BSL1 item payload")
+        }
+        let end = start + n
+        let text = match (try std.text.from_utf8(data[start..end].to_vec())) {
+            .Ok(s) => s,
+            .Err(e) => return .Err("invalid UTF-8 in BSL1 item: ${e}"),
+        }
+        out.push(move text)
+        pos = end
+        i = i + 1u64
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn te_json_parse(bytes: [u8]) -> Result<std.json.Value, str> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(bytes)
+    match parsed {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(std.json.Bad.format(e)),
+    }
+}
+
+priv fn te_json_text_parse(text: str) -> Result<std.json.Value, str> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(std.json.Bad.format(e)),
+    }
+}
+
+priv fn te_json_bytes(v: std.json.Value) -> Vec<u8> {
+    std.bytes.of_str(ba_commands.jv.encode_sorted(v))
+}
+
+priv fn te_obj() -> std.json.Value {
+    ba_commands.jv.obj()
+}
+
+priv fn te_arr() -> std.json.Value {
+    ba_commands.jv.arr()
+}
+
+priv fn te_opt_nonnull(p: std.json.Value, key: str) -> Option<std.json.Value> {
+    match ba_commands.jv.get(p, key) {
+        .Some(v) => if v.is_null() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn te_opt_str_nonnull(p: std.json.Value, key: str) -> Option<str> {
+    match ba_commands.jv.get(p, key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn te_bool_or(p: std.json.Value, key: str, fallback: bool) -> bool {
+    match ba_commands.jv.get(p, key) {
+        .Some(.Bool { value }) => value,
+        _ => fallback,
+    }
+}
+
+priv fn te_f64_or(p: std.json.Value, key: str, fallback: f64) -> f64 {
+    match ba_commands.jv.get(p, key) {
+        .Some(v) => match v.as_f64() {
+            .Some(x) => x,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn te_error_body(
+    code: str,
+    message: str,
+    hint: Option<str>,
+    details: Option<std.json.Value>,
+) -> std.json.Value {
+    let o = te_obj()
+    ba_commands.jv.set(mut o, "code", ba_commands.jv.str_v(code))
+    ba_commands.jv.set(mut o, "message", ba_commands.jv.str_v(message))
+    ba_commands.jv.set(mut o, "fix_hint", ba_commands.jv.opt_str_v(hint))
+    match details {
+        .Some(d) => ba_commands.jv.set(mut o, "details", d.clone()),
+        .None => ba_commands.jv.set(mut o, "details", .Null),
+    }
+    o
+}
+
+priv fn te_core_error_body_json(e: ba_core.engine_abi.CommandError) -> std.json.Value {
+    let body = ba_core.engine_abi.CommandError.to_body(e)
+    ba_core.engine_abi.ErrorBody.to_json(body)
+}
+
+priv fn te_proto_error_to_core(e: ba_protocol.CommandError) -> ba_core.engine_abi.CommandError {
+    let code_s = ba_protocol.ErrorCode.as_str(e.code)
+    let code = match ba_core.engine_abi.ErrorCode.from_str(code_s) {
+        .Some(c) => c,
+        .None => ba_core.engine_abi.ErrorCode.InternalError,
+    }
+    ba_core.engine_abi.CommandError {
+        code: code,
+        message: e.message.clone(),
+        fix_hint: e.fix_hint.clone(),
+        details: e.details.clone(),
+    }
+}
+
+priv fn te_hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10u8)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10u8)
+    }
+    .None
+}
+
+priv fn te_hex32(raw: str) -> Option<[u8; 32]> {
+    if raw.len() != 64u64 {
+        return .None
+    }
+    let out = [0u8; 32]
+    let i = 0u64
+    while i < 32u64 {
+        let hi = match te_hex_digit(raw.byte(i * 2u64)) { .Some(d) => d, .None => return .None }
+        let lo = match te_hex_digit(raw.byte(i * 2u64 + 1u64)) { .Some(d) => d, .None => return .None }
+        out[i] = (hi << 4u8) | lo
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// 60 RT_COMPILE_LEGACY_BLOOD
+// ---------------------------------------------------------------------------
+
+pub fn compile_legacy_blood(payload: [u8]) -> (i32, Vec<u8>, str)
+    needs { ba_ext.ExtOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let items = match te_decode_bsl(payload) {
+        .Ok(v) => v,
+        .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+    }
+    if items.len() < 4u64 {
+        let msg = "RT_COMPILE_LEGACY_BLOOD expects BSL1 [runtime_root, source, display_name, project_cwd, mod_k, mod_v, ...], got ${items.len()} items"
+        return (-1i32, Vec.new<u8>(), move msg)
+    }
+    if (items.len() - 4u64) % 2u64 != 0u64 {
+        return (-1i32, Vec.new<u8>(), "RT_COMPILE_LEGACY_BLOOD module key/value list has an odd item count".clone())
+    }
+    let runtime_root = items[0].clone()
+    let source = items[1].clone()
+    let display_name = items[2].clone()
+    let project_cwd = items[3].clone()
+    let modules = Vec.new<(str, str)>()
+    let i = 4u64
+    while i + 1u64 < items.len() {
+        modules.push((items[i].clone(), items[i + 1u64].clone()))
+        i = i + 2u64
+    }
+    let proj_cand: Option<str> = if project_cwd.len() > 0u64 {
+        .Some(project_cwd.clone())
+    } else {
+        match ba_commands.path.cwd() {
+            .Ok(c) => .Some(c),
+            .Err(_) => .None,
+        }
+    }
+    let proj_opt: Option<str> = match proj_cand {
+        .Some(p) => if ba_commands.farm_abi.ext_is_untrusted_project_dir(p.clone()) { .None } else { .Some(p) },
+        .None => .None,
+    }
+    let extra = Vec.new<str>()
+    let (manifests, _errors) = ba_ext.discover_manifests(extra, proj_opt)
+    let pkgs = std.BTreeMap.new<str, (str, str, str)>()
+    let mi = 0u64
+    while mi < manifests.len() {
+        match manifests[mi].blood_package {
+            .Some(bp) => {
+                let name = bp.package_name.clone()
+                if !pkgs.contains(name.clone()) {
+                    let dir = bp.package_dir.clone()
+                    let version = manifests[mi].version.clone()
+                    let root_dir = manifests[mi].root_dir.clone()
+                    pkgs.insert(move name, (move dir, move version, move root_dir))
+                }
+            }
+            .None => {}
+        }
+        mi = mi + 1u64
+    }
+    let entries = pkgs.entries_cloned()
+    let exts = Vec.with_capacity<ba_commands.blood_compile.ExtPkgInput>(entries.len())
+    let ei = 0u64
+    while ei < entries.len() {
+        let name = entries[ei].0.clone()
+        let dir = entries[ei].1.0.clone()
+        let version = entries[ei].1.1.clone()
+        let root_dir = entries[ei].1.2.clone()
+        exts.push(ba_commands.blood_compile.ExtPkgInput { name: name, dir: dir, version: version, root: root_dir })
+        ei = ei + 1u64
+    }
+    let compiled = match ba_commands.blood_compile.compile_or_cached(
+        source,
+        display_name,
+        runtime_root,
+        modules.view_of(),
+        exts.view_of(),
+        "",
+    ) {
+        .Ok(c) => c,
+        .Err(e) => {
+            if e.code == ba_protocol.ErrorCode.ScriptError {
+                return (1i32, Vec.new<u8>(), e.message.clone())
+            }
+            if e.code == ba_protocol.ErrorCode.InvalidState {
+                let hint = match e.fix_hint {
+                    .Some(h) => h.clone(),
+                    .None => "",
+                }
+                let out_items = Vec.with_capacity<str>(2u64)
+                out_items.push(e.message.clone())
+                out_items.push(hint)
+                let out = ba_host.encode_bsl(out_items)
+                return (2i32, move out, "")
+            }
+            return (1i32, Vec.new<u8>(), e.message.clone())
+        },
+    }
+    let hit = if compiled.cache_hit { "1" } else { "0" }
+    let compile_ms = ba_commands.jv.fmt_f64_fixed(compiled.compile_ms, 2u64)
+    let path = compiled.path.clone()
+    let hash = compiled.hash.clone()
+    let out_items = Vec.with_capacity<str>(4u64)
+    out_items.push(move path)
+    out_items.push(move hash)
+    out_items.push(move compile_ms)
+    out_items.push(hit.clone())
+    let out = ba_host.encode_bsl(out_items)
+    (0i32, move out, "")
+}
+
+// ---------------------------------------------------------------------------
+// Temporary stubs replaced below
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 55 RT_FLUID_OP
+// ---------------------------------------------------------------------------
+
+priv const te_fluid_usage: str = "Usage: ba fluid <presets|solve|bench> [OPTIONS] (see ba fluid --help)."
+priv const te_default_solve_frames: u32 = 24u32
+priv const te_default_bench_frames: u32 = 100u32
+priv const te_default_resolution: [u32; 3] = [128u32, 128u32, 128u32]
+
+priv struct te_FErr {
+    code: str
+    message: str
+    hint: Option<str>
+    details: Option<std.json.Value>
+}
+
+priv fn te_max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+priv fn te_max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn te_max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn te_ferr_parse(message: str, hint: Option<str>) -> te_FErr {
+    te_FErr {
+        code: "PARSE_ERROR".clone(),
+        message: message.clone(),
+        hint: hint.clone(),
+        details: .None,
+    }
+}
+
+priv fn te_ferr_validation(message: str, hint: Option<str>) -> te_FErr {
+    te_FErr {
+        code: "VALIDATION_ERROR".clone(),
+        message: message.clone(),
+        hint: hint.clone(),
+        details: .None,
+    }
+}
+
+priv fn te_ferr_internal(message: str) -> te_FErr {
+    te_FErr {
+        code: "INTERNAL_ERROR".clone(),
+        message: message.clone(),
+        hint: .None,
+        details: .None,
+    }
+}
+
+priv fn te_ferr_fluid(e: ba_fluid_gpu.FluidError) -> te_FErr {
+    let msg = e.message()
+    let code = "INTERNAL_ERROR"
+    let hint: Option<str> = .None
+    let kind = "internal"
+    match e {
+        .InvalidConfig(_) => {
+            code = "VALIDATION_ERROR"
+            kind = "invalid_config"
+        }
+        .InvalidState(_) => {
+            code = "INTERNAL_ERROR"
+            kind = "invalid_state"
+        }
+        .MemoryBudgetExceeded { .. } => {
+            code = "INTERNAL_ERROR"
+            hint = .Some("Lower --res or --particles, or raise the domain's memory budget.")
+            kind = "memory_budget_exceeded"
+        }
+        .GpuUnavailable(_) => {
+            code = "INTERNAL_ERROR"
+            hint = .Some("Run it on the machine with a working Vulkan, Metal or DX12 adapter.")
+            kind = "gpu_unavailable"
+        }
+        .GpuExecution(_) => {
+            code = "INTERNAL_ERROR"
+            kind = "gpu_execution"
+        }
+        .BufferOverflow { .. } => {
+            code = "INTERNAL_ERROR"
+            hint = .Some("Lower --res or --particles so the buffers fit the adapter.")
+            kind = "buffer_overflow"
+        }
+        .InvalidGeometry(_) => {
+            code = "VALIDATION_ERROR"
+            kind = "invalid_geometry"
+        }
+        .Cancelled => {
+            code = "INTERNAL_ERROR"
+            kind = "cancelled"
+        }
+        .Io(_) => {
+            code = "INTERNAL_ERROR"
+            kind = "io"
+        }
+    }
+    let details = te_obj()
+    ba_commands.jv.set(mut details, "source", ba_commands.jv.str_v("ba-fluid-gpu"))
+    ba_commands.jv.set(mut details, "kind", ba_commands.jv.str_v(kind))
+    te_FErr {
+        code: code.clone(),
+        message: msg,
+        hint: hint,
+        details: .Some(details),
+    }
+}
+
+priv fn te_ferr_json(e: te_FErr) -> std.json.Value {
+    te_error_body(e.code.clone(), e.message.clone(), e.hint.clone(), e.details.clone())
+}
+
+@derive(Copy, Eq)
+priv enum te_Scene {
+    Preset(ba_fluid_gpu.bench_scene.ScenarioPreset),
+    Blood,
+    Adhesion,
+}
+
+priv fn te_scene_is_gas(s: te_Scene) -> bool {
+    match s {
+        .Preset(p) => ba_fluid_gpu.bench_scene.ScenarioPreset.is_gas(p),
+        .Blood => false,
+        .Adhesion => false,
+    }
+}
+
+priv fn te_scene_label(s: te_Scene) -> str {
+    match s {
+        .Preset(p) => ba_fluid_gpu.bench_scene.ScenarioPreset.name(p),
+        .Blood => "blood".clone(),
+        .Adhesion => "adhesion".clone(),
+    }
+}
+
+priv fn te_scene_parse(raw: str) -> te_Scene fails { te_FErr } {
+    match ba_fluid_gpu.bench_scene.ScenarioPreset.parse(raw) {
+        .Some(p) => return .Preset(p),
+        .None => {}
+    }
+    if raw == "blood" {
+        return .Blood
+    }
+    if raw == "adhesion" {
+        return .Adhesion
+    }
+    fail te_ferr_parse(
+        "unknown fluid scene '${raw}': expected rain, wall_splat_rivulets, lake_splash, swamp_plunge, blood_spray, fireball, smoke_plume (or legacy blood, adhesion)",
+        .Some("Example: ba fluid solve --scene wall_splat_rivulets"),
+    )
+}
+
+@derive(Copy, Eq)
+priv enum te_SceneChoice {
+    Session(te_Scene),
+    Rain,
+}
+
+@derive(Copy, Eq)
+priv enum te_Fmt {
+    Bfluid,
+    Ply,
+    Obj,
+    Vdb,
+}
+
+priv fn te_fmt_parse(value: str) -> te_Fmt fails { te_FErr } {
+    match value {
+        "bfluid" => .Bfluid,
+        "ply" => .Ply,
+        "obj" => .Obj,
+        "vdb" => .Vdb,
+        _ => fail te_ferr_parse(
+            "unknown --format '${value}': expected bfluid, ply, obj or vdb",
+            .Some(te_fluid_usage),
+        ),
+    }
+}
+
+priv fn te_fmt_ext(f: te_Fmt) -> str {
+    match f {
+        .Bfluid => "bfluid".clone(),
+        .Ply => "ply".clone(),
+        .Obj => "obj".clone(),
+        .Vdb => "vdb".clone(),
+    }
+}
+
+priv struct te_SolveOptions {
+    scene: te_SceneChoice
+    preset: Option<str>
+    rain: Option<std.json.Value>
+    resolution: Option<[u32; 3]>
+    frames: u32
+    particles: Option<u32>
+    out_dir: Option<str>
+    format: te_Fmt
+    frame_start: u32
+    output: ba_fluid_gpu.sequence.Output
+    thin_film: bool
+    shallow_water: bool
+    surface_scale: Option<u32>
+    recipe: Option<std.json.Value>
+    allow_coarse: bool
+    auto_receivers: bool
+    gpu_wait_ms: f64
+}
+
+priv struct te_ScenePlan {
+    domain: ba_fluid_gpu.config.DomainConfig
+    liquid: Vec<ba_fluid_gpu.emitter.LiquidEmitter>
+    gas: Vec<ba_fluid_gpu.emitter.GasEmitter>
+    colliders: Vec<ba_fluid_gpu.collider.Collider>
+    thin_film: Option<ba_fluid_gpu.thin_film.ThinFilmConfig>
+    shallow_water: Option<ba_fluid_gpu.shallow_water.ShallowWaterConfig>
+    preset: std.json.Value
+}
+
+priv struct te_Issue {
+    code: str
+    message: str
+    fix_hint: str
+}
+
+priv struct te_CaptureStats {
+    extract_ms: f64
+    triangles: u64
+}
+
+priv fn te_parse_positive(raw: str, flag: str) -> u32 fails { te_FErr } {
+    let hint: Option<str> = .Some(te_fluid_usage)
+    let n = match ba_commands.jv.parse_u64_opt(raw) {
+        .Some(v) => v,
+        .None => fail te_ferr_parse("${flag} expects a positive integer, got '${raw}'", hint),
+    }
+    if n > 4294967295u64 {
+        fail te_ferr_parse("${flag} expects a positive integer, got '${raw}'", hint)
+    }
+    if n == 0u64 {
+        fail te_ferr_parse("${flag} expects a positive integer, got 0", hint)
+    }
+    n.to_u32()
+}
+
+priv fn te_parse_count_value(v: std.json.Value, flag: str) -> u32 fails { te_FErr } {
+    let raw = match v {
+        .Number { value } => value.text.clone(),
+        .Str { value } => value.clone(),
+        _ => ba_commands.jv.encode(v.clone()),
+    }
+    te_parse_positive(raw, flag)?
+}
+
+priv fn te_parse_dimension_value(value: str, whole: str) -> u32 fails { te_FErr } {
+    let min_r = ba_fluid_gpu.config.MIN_GRID_RES
+    let max_r = ba_fluid_gpu.config.MAX_GRID_RES
+    match ba_commands.jv.parse_u64_opt(value) {
+        .Some(n) => {
+            if n < min_r.to_u64() || n > max_r.to_u64() {
+                fail te_ferr_parse(
+                    "--res '${whole}': each axis must be in ${min_r}..=${max_r}",
+                    .Some("Example: --res 128"),
+                )
+            }
+            return n.to_u32()
+        }
+        .None => fail te_ferr_parse(
+            "--res '${whole}': each axis must be in ${min_r}..=${max_r}",
+            .Some("Example: --res 128"),
+        ),
+    }
+}
+
+priv fn te_parse_resolution_str(value: str) -> [u32; 3] fails { te_FErr } {
+    let parts = Vec.new<str>()
+    let start = 0u64
+    let i = 0u64
+    while i <= value.len() {
+        let at_end = i == value.len()
+        let sep = !at_end && {
+            let b = value.byte(i)
+            b == 'x' || b == ',' || b == ' '
+        }
+        if at_end || sep {
+            if i > start {
+                parts.push(value[start..i].clone())
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if parts.len() == 1u64 {
+        let edge = te_parse_dimension_value(parts[0].clone(), value.clone())?
+        return [edge, edge, edge]
+    }
+    if parts.len() == 3u64 {
+        let x = te_parse_dimension_value(parts[0].clone(), value.clone())?
+        let y = te_parse_dimension_value(parts[1].clone(), value.clone())?
+        let z = te_parse_dimension_value(parts[2].clone(), value.clone())?
+        return [x, y, z]
+    }
+    fail te_ferr_parse(
+        "--res expects N or NxNxN, got '${value}'",
+        .Some("Example: --res 128 or --res 128x64x128"),
+    )
+}
+
+priv fn te_parse_resolution_value(v: std.json.Value) -> [u32; 3] fails { te_FErr } {
+    let min_r = ba_fluid_gpu.config.MIN_GRID_RES
+    let max_r = ba_fluid_gpu.config.MAX_GRID_RES
+    match v.as_str() {
+        .Some(s) => return te_parse_resolution_str(s)?,
+        .None => {}
+    }
+    let vtext = ba_commands.jv.encode(v.clone())
+    if v.is_array() {
+        let items = ba_commands.jv.items(v)
+        if items.len() == 1u64 {
+            let n = match items[0].as_u64() {
+                .Some(x) => x,
+                .None => fail te_ferr_parse(
+                    "--res expects N or NxNxN, got '${vtext}'",
+                    .Some("Example: --res 128 or --res 128x64x128"),
+                ),
+            }
+            if n > 4294967295u64 {
+                fail te_ferr_parse(
+                    "--res expects N or NxNxN, got '${vtext}'",
+                    .Some("Example: --res 128 or --res 128x64x128"),
+                )
+            }
+            if n < min_r.to_u64() || n > max_r.to_u64() {
+                fail te_ferr_parse(
+                    "--res '${vtext}': each axis must be in ${min_r}..=${max_r}",
+                    .Some("Example: --res 128"),
+                )
+            }
+            let x = n.to_u32()
+            return [x, x, x]
+        }
+        if items.len() == 3u64 {
+            let out = [0u32; 3]
+            let k = 0u64
+            while k < 3u64 {
+                let n = match items[k].as_u64() {
+                    .Some(x) => x,
+                    .None => fail te_ferr_parse(
+                        "--res expects N or NxNxN, got '${vtext}'",
+                        .Some("Example: --res 128 or --res 128x64x128"),
+                    ),
+                }
+                if n > 4294967295u64 {
+                    fail te_ferr_parse(
+                        "--res expects N or NxNxN, got '${vtext}'",
+                        .Some("Example: --res 128 or --res 128x64x128"),
+                    )
+                }
+                if n < min_r.to_u64() || n > max_r.to_u64() {
+                    fail te_ferr_parse(
+                        "--res '${vtext}': each axis must be in ${min_r}..=${max_r}",
+                        .Some("Example: --res 128"),
+                    )
+                }
+                out[k] = n.to_u32()
+                k = k + 1u64
+            }
+            return out
+        }
+    }
+    fail te_ferr_parse(
+        "--res expects N or NxNxN, got '${vtext}'",
+        .Some("Example: --res 128 or --res 128x64x128"),
+    )
+}
+
+priv fn te_resolve_out_dir(value: str) -> str needs { std.sys.Env, std.sys.Fs } fails { te_FErr } {
+    let t = value.trim()
+    if t.len() == 0u64 {
+        fail te_ferr_parse("--out-dir expects a directory", .Some(te_fluid_usage))
+    }
+    let expanded = ba_core.engine_abi.expand_home(t)
+    if ba_commands.path.is_abs(expanded.clone()) {
+        return expanded
+    }
+    match ba_commands.path.absolutize(expanded.clone()) {
+        .Ok(p) => p,
+        .Err(_) => expanded,
+    }
+}
+
+priv fn te_nn(p: std.json.Value, key: str) -> bool {
+    te_opt_nonnull(p, key).is_some()
+}
+
+priv fn te_rain_key_bad(p: std.json.Value, key: str) -> bool {
+    match ba_commands.jv.get(p, key) {
+        .None => false,
+        .Some(v) => {
+            if v.is_null() {
+                return false
+            }
+            match v {
+                .Bool { value } => value,
+                _ => true,
+            }
+        }
+    }
+}
+
+priv fn te_parse_layers_value(v: std.json.Value) -> Vec<str> fails { te_FErr } {
+    let names = Vec.new<str>()
+    if v.as_str() is .Some(s) {
+        let parts = std.text.split(s, ",")
+        let i = 0u64
+        while i < parts.len() {
+            names.push(parts[i].trim())
+            i = i + 1u64
+        }
+        return names
+    }
+    if v.is_array() {
+        let items = ba_commands.jv.items(v)
+        let i = 0u64
+        while i < items.len() {
+            match items[i].as_str() {
+                .Some(s) => names.push(s),
+                .None => fail te_ferr_parse("--layers expects strings", .Some(te_fluid_usage)),
+            }
+            i = i + 1u64
+        }
+        return names
+    }
+    fail te_ferr_parse("--layers expects strings", .Some(te_fluid_usage))
+}
+
+priv fn te_layers_from_names(names: Vec<str>) -> Vec<ba_fluid_gpu.sequence.Layer> fails { te_FErr } {
+    if names.len() == 0u64 {
+        fail te_ferr_parse("layers must be nonempty and unique", .Some(te_fluid_usage))
+    }
+    let out = Vec.with_capacity<ba_fluid_gpu.sequence.Layer>(names.len())
+    let i = 0u64
+    while i < names.len() {
+        let name = names[i].clone()
+        let j = 0u64
+        while j < i {
+            if names[j] == name {
+                fail te_ferr_parse("layers must be nonempty and unique", .Some(te_fluid_usage))
+            }
+            j = j + 1u64
+        }
+        match ba_fluid_gpu.sequence.Layer.from_name(name.clone()) {
+            .Some(l) => out.push(l),
+            .None => fail te_ferr_parse(
+                "--layers: unknown variant `${name}`, expected one of `liquid`, `spray`, `wetting`, `thin_film`, `shallow_water`, `vdb`",
+                .None,
+            ),
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn te_layers_exclude_wetting(opt: Option<Vec<ba_fluid_gpu.sequence.Layer>>) -> bool {
+    match opt {
+        .Some(layers) => {
+            let i = 0u64
+            while i < layers.len() {
+                if layers[i] == ba_fluid_gpu.sequence.Layer.Wetting {
+                    return false
+                }
+                i = i + 1u64
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn te_parse_solve_options(p: std.json.Value) -> te_SolveOptions needs { std.sys.Env, std.sys.Fs } fails { te_FErr } {
+    let scene: te_SceneChoice = match ba_commands.jv.str_at(p, "scene") {
+        .Some(name) => if name == "rain" { .Rain } else { .Session(te_scene_parse(name)?) },
+        .None => .Session(.Blood),
+    }
+    if scene == .Rain {
+        let keys: [str; 12] = [
+            "res", "layers", "stride", "preroll", "format", "no_mesh",
+            "surface_scale", "recipe", "thin_film", "shallow_water",
+            "receivers", "allow_coarse",
+        ]
+        let flags: [str; 12] = [
+            "--res", "--layers", "--stride", "--preroll", "--format", "--no-mesh",
+            "--surface-scale", "--recipe", "--thin-film", "--shallow-water",
+            "--receivers", "--allow-coarse",
+        ]
+        let k = 0u64
+        while k < 12u64 {
+            if te_rain_key_bad(p, keys[k].clone()) {
+                fail te_ferr_parse(
+                    "${flags[k]} is not supported with --scene rain",
+                    .Some("Use --rain JSON for rain settings, including shallow_water and thin_film."),
+                )
+            }
+            k = k + 1u64
+        }
+    }
+    let preset: Option<str> = match ba_commands.jv.get(p, "preset") {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else if v.as_str() is .Some(s) {
+                .Some(s)
+            } else {
+                fail te_ferr_parse("--preset expects a value", .Some(te_fluid_usage))
+            }
+        }
+    }
+    let rain_val: Option<std.json.Value> = match ba_commands.jv.get(p, "rain") {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else if v.is_object() {
+                .Some(v.clone())
+            } else {
+                let other = ba_commands.jv.encode(v.clone())
+                fail te_ferr_parse("--rain expects a JSON object: invalid type: ${other}", .None)
+            }
+        }
+    }
+    let resolution: Option<[u32; 3]> = match te_opt_nonnull(p, "res") {
+        .Some(v) => .Some(te_parse_resolution_value(v)?),
+        .None => .None,
+    }
+    let frames: u32 = match te_opt_nonnull(p, "frames") {
+        .Some(v) => te_parse_count_value(v, "--frames")?,
+        .None => te_default_solve_frames,
+    }
+    let output = ba_fluid_gpu.sequence.Output.default()
+    match te_opt_nonnull(p, "layers") {
+        .Some(v) => {
+            let names = te_parse_layers_value(v)?
+            let layers = te_layers_from_names(names)?
+            output.layers = .Some(move layers)
+        }
+        .None => {}
+    }
+    match te_opt_nonnull(p, "stride") {
+        .Some(v) => output.stride = te_parse_count_value(v, "--stride")?,
+        .None => {}
+    }
+    match te_opt_nonnull(p, "preroll") {
+        .Some(v) => {
+            match v.as_u64() {
+                .Some(n) => {
+                    if n > 4294967295u64 {
+                        fail te_ferr_parse("--preroll expects a nonnegative integer", .None)
+                    }
+                    output.preroll = n.to_u32()
+                }
+                .None => fail te_ferr_parse("--preroll expects a nonnegative integer", .None),
+            }
+        }
+        .None => {}
+    }
+    let frame_start: u32 = match te_opt_nonnull(p, "frame_start") {
+        .Some(v) => {
+            match v.as_u64() {
+                .Some(n) => {
+                    if n > 4294967295u64 {
+                        fail te_ferr_parse("--frame-start expects a nonnegative integer", .None)
+                    }
+                    n.to_u32()
+                }
+                .None => fail te_ferr_parse("--frame-start expects a nonnegative integer", .None),
+            }
+        }
+        .None => 1u32,
+    }
+    let auto_receivers: bool = match ba_commands.jv.get(p, "receivers") {
+        .None => true,
+        .Some(v) => {
+            if v.is_null() {
+                true
+            } else if v.as_str() is .Some(s) {
+                if s == "auto" {
+                    true
+                } else if s == "none" {
+                    false
+                } else {
+                    fail te_ferr_parse("--receivers expects auto or none", .None)
+                }
+            } else {
+                fail te_ferr_parse("--receivers expects auto or none", .None)
+            }
+        }
+    }
+    let allow_coarse = te_bool_or(p, "allow_coarse", false)
+    let surface_scale: Option<u32> = match te_opt_nonnull(p, "surface_scale") {
+        .Some(v) => {
+            let scale = te_parse_count_value(v, "--surface-scale")?
+            if scale > 2u32 {
+                fail te_ferr_parse("--surface-scale expects 1 or 2", .None)
+            }
+            .Some(scale)
+        }
+        .None => .None,
+    }
+    let recipe: Option<std.json.Value> = match ba_commands.jv.get(p, "recipe") {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+    let thin_film = te_bool_or(p, "thin_film", false)
+    let shallow_water = te_bool_or(p, "shallow_water", false)
+    let particles: Option<u32> = match te_opt_nonnull(p, "particles") {
+        .Some(v) => .Some(te_parse_count_value(v, "--particles")?),
+        .None => .None,
+    }
+    let out_dir: Option<str> = match te_opt_nonnull(p, "out_dir") {
+        .Some(v) => {
+            if v.as_str() is .Some(s) {
+                .Some(te_resolve_out_dir(s)?)
+            } else {
+                fail te_ferr_parse("--out-dir expects a directory", .Some(te_fluid_usage))
+            }
+        }
+        .None => .None,
+    }
+    let fmt: te_Fmt = match te_opt_nonnull(p, "format") {
+        .Some(v) => {
+            if v.as_str() is .Some(s) {
+                te_fmt_parse(s)?
+            } else {
+                fail te_ferr_parse("--format expects a value", .Some(te_fluid_usage))
+            }
+        }
+        .None => .Bfluid,
+    }
+    let no_mesh = te_bool_or(p, "no_mesh", false)
+    output.no_mesh = no_mesh
+    let gpu_wait_ms = te_f64_or(p, "gpu_wait_ms", 0.0)
+    te_SolveOptions {
+        scene: scene,
+        preset: preset,
+        rain: rain_val,
+        resolution: resolution,
+        frames: frames,
+        particles: particles,
+        out_dir: out_dir,
+        format: fmt,
+        frame_start: frame_start,
+        output: output,
+        thin_film: thin_film,
+        shallow_water: shallow_water,
+        surface_scale: surface_scale,
+        recipe: recipe,
+        allow_coarse: allow_coarse,
+        auto_receivers: auto_receivers,
+        gpu_wait_ms: gpu_wait_ms,
+    }
+}
+
+priv fn te_solve_params(move options: te_SolveOptions, explicit_format: Option<te_Fmt>) -> te_SolveOptions fails { te_FErr } {
+    let scene: te_Scene = match options.scene {
+        .Rain => return options,
+        .Session(s) => s,
+    }
+    if options.rain.is_some() {
+        fail te_ferr_parse("--rain requires --scene rain", .None)
+    }
+    let gas = te_scene_is_gas(scene)
+    let chosen: te_Fmt = if gas {
+        match explicit_format {
+            .None => .Vdb,
+            .Some(.Vdb) => .Vdb,
+            .Some(other) => fail te_ferr_parse(
+                "--format ${te_fmt_ext(other)} is not a gas format: the fireball scene exports .vdb only",
+                .Some("Pipe the fireball scene through --format vdb, or pick --scene blood."),
+            ),
+        }
+    } else {
+        match explicit_format {
+            .None => .Bfluid,
+            .Some(.Vdb) => fail te_ferr_parse(
+                "--format vdb needs a gas scene: blood and adhesion are liquid scenes",
+                .Some("Use --format bfluid, ply or obj, or --scene fireball for .vdb."),
+            ),
+            .Some(other) => other,
+        }
+    }
+    options.format = chosen
+    let sidecar: Option<ba_fluid_gpu.sequence.Sidecar> = match chosen {
+        .Ply => .Some(ba_fluid_gpu.sequence.Sidecar.Ply),
+        .Obj => .Some(ba_fluid_gpu.sequence.Sidecar.Obj),
+        _ => .None,
+    }
+    options.output.sidecar = sidecar.clone()
+    if options.output.no_mesh && sidecar is .Some(_) {
+        fail te_ferr_parse(
+            "--no-mesh cannot write .${te_fmt_ext(chosen)}: it is the surface mesh itself",
+            .Some("Drop --no-mesh or use --format bfluid."),
+        )
+    }
+    if (options.thin_film || options.shallow_water) && gas {
+        fail te_ferr_parse("--thin-film and --shallow-water require a liquid scene", .None)
+    }
+    options
+}
+
+priv fn te_parse_gas_preset(name: str) -> ba_fluid_gpu.config.GasPreset fails { te_FErr } {
+    match name {
+        "smoke" => .Smoke,
+        "fire" => .Fire,
+        "explosion" => .Explosion,
+        "steam" => .Steam,
+        "custom" => .Custom,
+        _ => fail te_ferr_parse(
+            "unknown gas preset '${name}' for the fireball scene",
+            .Some("Gas presets: smoke, fire, explosion, steam, custom (ba fluid presets)."),
+        ),
+    }
+}
+
+priv fn te_scene_plan_build(
+    scene: te_Scene,
+    resolution: Option<[u32; 3]>,
+    particles: Option<u32>,
+    preset: Option<str>,
+) -> te_ScenePlan fails { te_FErr } {
+    let plan = te_ScenePlan {
+        domain: ba_fluid_gpu.config.DomainConfig.default(),
+        liquid: Vec.new<ba_fluid_gpu.emitter.LiquidEmitter>(),
+        gas: Vec.new<ba_fluid_gpu.emitter.GasEmitter>(),
+        colliders: Vec.new<ba_fluid_gpu.collider.Collider>(),
+        thin_film: .None,
+        shallow_water: .None,
+        preset: .Null,
+    }
+    let res = match resolution {
+        .Some(r) => r,
+        .None => te_default_resolution,
+    }
+    let parts = match particles {
+        .Some(n) => n,
+        .None => ba_fluid_gpu.config.DEFAULT_PARTICLES,
+    }
+    match scene {
+        .Preset(p) => {
+            let b = ba_fluid_gpu.bench_scene.build_scenario(p, res, parts)
+            plan.domain = b.domain
+            plan.liquid = b.liquid_emitters
+            plan.gas = b.gas_emitters
+            plan.colliders = b.colliders
+            plan.thin_film = b.thin_film
+            plan.shallow_water = b.shallow_water
+        }
+        .Blood => {
+            let (d, le, co) = ba_fluid_gpu.bench_scene.blood_wall_splat_and_crown_splash(res, parts)
+            plan.domain = d
+            plan.liquid = le
+            plan.colliders = co
+        }
+        .Adhesion => {
+            let (d, le, co) = ba_fluid_gpu.bench_scene.vertical_wall_adhesion_probe(true)
+            plan.domain = d
+            plan.liquid = le
+            plan.colliders = co
+        }
+    }
+    match resolution {
+        .Some(r) => plan.domain.resolution = r,
+        .None => {}
+    }
+    let gas = te_scene_is_gas(scene)
+    if !gas {
+        match particles {
+            .Some(n) => plan.domain.liquid.max_particles = n,
+            .None => {}
+        }
+        match preset {
+            .Some(name) => {
+                let p = match ba_fluid_gpu.config.LiquidPreset.parse(name) {
+                    .Some(p) => p,
+                    .None => fail te_ferr_parse(
+                        "unknown liquid preset '${name}' for a liquid scene",
+                        .Some("Use water, blood (arterial_blood), thick_blood, slime, goo (ooze), honey, oil, milk, mercury or custom (ba fluid presets)."),
+                    ),
+                }
+                let recipe = ba_fluid_gpu.recipe.LiquidRecipe.from_preset(p)
+                recipe.physics.max_particles = plan.domain.liquid.max_particles
+                ba_fluid_gpu.recipe.LiquidRecipe.apply(recipe, mut plan.domain)
+            }
+            .None => {}
+        }
+        plan.preset = ba_commands.jv.str_v(plan.domain.liquid.preset.name())
+    } else {
+        match preset {
+            .Some(name) => {
+                let gp = te_parse_gas_preset(name)?
+                plan.domain.gas = ba_fluid_gpu.config.GasConfig.from_preset(gp)
+            }
+            .None => {}
+        }
+        plan.preset = ba_commands.jv.str_v(plan.domain.gas.preset.name())
+    }
+    try { plan.domain.validate()? } catch { e => fail te_ferr_fluid(e) }
+    plan
+}
+
+priv fn te_json_has_recipe_preset(fields: std.json.Value) -> bool {
+    if !fields.is_object() {
+        return false
+    }
+    if ba_commands.jv.has(fields.clone(), "preset") {
+        return true
+    }
+    match ba_commands.jv.get(fields, "physics") {
+        .Some(ph) => ph.is_object() && ba_commands.jv.has(ph, "preset"),
+        .None => false,
+    }
+}
+
+priv fn te_resolution_warning(d: ba_fluid_gpu.config.DomainConfig) -> Option<te_Issue> {
+    let dx = d.voxel_size()
+    if d.mode == ba_fluid_gpu.config.SolverMode.Gas {
+        return .None
+    }
+    if dx.to_f64() <= 0.025f64 * (1.0f64 + 0.000001f64) {
+        return .None
+    }
+    let min_r = ba_fluid_gpu.config.MIN_GRID_RES
+    let max_r = ba_fluid_gpu.config.MAX_GRID_RES
+    let need = [min_r; 3]
+    let k = 0u64
+    let all_ok = true
+    while k < 3u64 {
+        let span = (d.domain_max[k] - d.domain_min[k]).to_f64()
+        let raw = (span / 0.025f64)
+        let ceil_v = std.f64.ceil(raw)
+        let u = if ceil_v <= 0.0f64 { 0u32 } else if ceil_v >= 4294967295.0f64 { 4294967295u32 } else { ceil_v.to_u32() }
+        let v = te_max_u32(u, min_r)
+        need[k] = v
+        if v > max_r {
+            all_ok = false
+        }
+        k = k + 1u64
+    }
+    let need_txt = "[${need[0]}, ${need[1]}, ${need[2]}]"
+    let res_txt = if all_ok {
+        " to at least ${need_txt}"
+    } else {
+        " (the current bounds need ${need_txt}; crop axes exceeding ${max_r})"
+    }
+    let voxel_mm = dx * 1000.0f32
+    let msg = "voxel_mm = ${std.text.fmt_f64_fixed(voxel_mm.to_f64(), 3u64)} exceeds 25 mm; thin liquid sheets and splash detail will be under-resolved"
+    let hint = "Tighten domain bounds or increase resolution${res_txt} for voxel_mm <= 25. Use allow_coarse:true (CLI: --allow-coarse) only for a diagnostic preview."
+    .Some(te_Issue {
+        code: "COARSE_LIQUID_VOXEL".clone(),
+        message: msg,
+        fix_hint: hint,
+    })
+}
+
+priv fn te_issue_json(i: te_Issue) -> std.json.Value {
+    let o = te_obj()
+    ba_commands.jv.set(mut o, "code", ba_commands.jv.str_v(i.code.clone()))
+    ba_commands.jv.set(mut o, "message", ba_commands.jv.str_v(i.message.clone()))
+    ba_commands.jv.set(mut o, "fix_hint", ba_commands.jv.str_v(i.fix_hint.clone()))
+    o
+}
+
+priv fn te_issue_value_json(i: ba_fluid_gpu.SceneValidationIssue) -> std.json.Value {
+    let o = te_obj()
+    ba_commands.jv.set(mut o, "code", ba_commands.jv.str_v(i.code.clone()))
+    ba_commands.jv.set(mut o, "message", ba_commands.jv.str_v(i.message.clone()))
+    ba_commands.jv.set(mut o, "fix_hint", ba_commands.jv.str_v(i.fix_hint.clone()))
+    o
+}
+
+priv fn te_output_sidecar_obj(output: ba_fluid_gpu.sequence.Output) -> bool {
+    match output.sidecar {
+        .Some(ba_fluid_gpu.sequence.Sidecar.Obj) => true,
+        _ => false,
+    }
+}
+
+priv fn te_tail_drop_fields(fields: Vec<ba_fluid_gpu.PointField>) -> Vec<ba_fluid_gpu.PointField> fails { te_FErr } {
+    let start = try { ba_fluid_gpu.scalars.drop_fields_start(fields.clone())? } catch { e => fail te_ferr_fluid(e) }
+    let out = Vec.with_capacity<ba_fluid_gpu.PointField>(fields.len() - start)
+    let i = start
+    while i < fields.len() {
+        out.push(fields[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn te_capture_layer(
+    mut session: ba_fluid_gpu.session.FluidSession,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    mut seq: ba_fluid_gpu.sequence.Sequence,
+    layer: ba_fluid_gpu.sequence.Layer,
+    frame: u32,
+    dir: str,
+    has_dir: bool,
+) -> te_CaptureStats needs { graphics.gpu.Gpu, std.sys.Fs } fails { te_FErr } {
+    let stats = te_CaptureStats { extract_ms: 0.0f64, triangles: 0u64 }
+    let canonical = te_output_sidecar_obj(seq.output)
+    if !has_dir {
+        if layer == ba_fluid_gpu.sequence.Layer.Liquid {
+            let parts = try { session.extract_ordered_mesh_parts(mut ctx, canonical)? } catch { e => fail te_ferr_fluid(e) }
+            stats.extract_ms = parts.mesh.extract_ms
+            stats.triangles = parts.mesh.triangle_count()
+        }
+        return stats
+    }
+    match layer {
+        .Liquid => {
+            if seq.output.no_mesh {
+                let points = Vec.new<ba_fluid_gpu.GpuWhitewater>()
+                let drop_fields = Vec.new<ba_fluid_gpu.PointField>()
+                if seq.filtered_drops() {
+                    let pair = try { session.optical_drops(mut ctx)? } catch { e => fail te_ferr_fluid(e) }
+                    points = pair.0
+                    drop_fields = te_tail_drop_fields(pair.1)?
+                } else {
+                    points = try { session.read_whitewater(mut ctx)? } catch { e => fail te_ferr_fluid(e) }
+                }
+                let lin = ba_fluid_gpu.sequence.LiquidInput {
+                    parts: ba_fluid_gpu.scalars.LiquidParts {
+                        surface: ba_fluid_gpu.Surface {},
+                        spheres: Vec.new<ba_fluid_gpu.BallisticSphere>(),
+                        sphere_scalars: Vec.new<ba_fluid_gpu.PointField>(),
+                        transform: ba_fluid_gpu.transform.DomainTransform.identity(),
+                        droplets: Vec.new<ba_fluid_gpu.droplet_physics.BallisticDroplet>(),
+                        droplet_scalars: Vec.new<ba_fluid_gpu.PointField>(),
+                    },
+                    whitewater: points,
+                    drop_fields: drop_fields,
+                    options: .None,
+                }
+                try { seq.write_liquid(dir, frame, move lin, {
+                    (positions: [[f32; 3]]) -> Result<Vec<ba_fluid_gpu.PointField>, ba_fluid_gpu.FluidError> => {
+                        let _ = positions
+                        let none: Vec<ba_fluid_gpu.PointField> = []
+                        let r: Result<Vec<ba_fluid_gpu.PointField>, ba_fluid_gpu.FluidError> = .Ok(move none)
+                        r
+                    }
+                }, ba_fluid_gpu.sequence.PlaybackMode.None)? } catch { e => fail te_ferr_fluid(e) }
+                return stats
+            }
+            let parts = try { session.extract_ordered_mesh_parts(mut ctx, canonical)? } catch { e => fail te_ferr_fluid(e) }
+            let transform = session.domain_transform()
+            let mesh = std.mem.replace(mut parts.mesh, ba_fluid_gpu.FluidMesh {})
+            let droplets = std.mem.replace(mut parts.droplets, Vec.new<ba_fluid_gpu.droplet_physics.BallisticDroplet>())
+            stats.extract_ms = mesh.extract_ms
+            stats.triangles = mesh.triangle_count()
+            let opt = try { ba_fluid_gpu.mesh_ops.optimize_for_cache(mut mesh)? } catch { e => fail te_ferr_fluid(e) }
+            match opt {
+                .Some(_) => ba_fluid_gpu.mesh_ops.recompute_normals_for_transform(mut mesh, transform),
+                .None => {}
+            }
+            let query = Vec.with_capacity<[f32; 3]>(mesh.positions.len() + droplets.len())
+            let qi = 0u64
+            while qi < mesh.positions.len() {
+                query.push(mesh.positions[qi])
+                qi = qi + 1u64
+            }
+            let di = 0u64
+            while di < droplets.len() {
+                query.push(droplets[di].centre)
+                di = di + 1u64
+            }
+            let pre_fields = try { session.surface_attributes_at(mut ctx, query.view_of())? } catch { e => fail te_ferr_fluid(e) }
+            let lin = ba_fluid_gpu.sequence.LiquidInput {
+                parts: ba_fluid_gpu.scalars.LiquidParts {
+                    surface: ba_fluid_gpu.Surface { mesh: mesh, scalars: Vec.new<ba_fluid_gpu.PointField>() },
+                    spheres: Vec.new<ba_fluid_gpu.BallisticSphere>(),
+                    sphere_scalars: Vec.new<ba_fluid_gpu.PointField>(),
+                    transform: transform,
+                    droplets: droplets,
+                    droplet_scalars: Vec.new<ba_fluid_gpu.PointField>(),
+                },
+                whitewater: Vec.new<ba_fluid_gpu.GpuWhitewater>(),
+                drop_fields: Vec.new<ba_fluid_gpu.PointField>(),
+                options: .None,
+            }
+            let cached_fields = pre_fields
+            try { seq.write_liquid(dir, frame, move lin, {
+                (positions: [[f32; 3]]) -> Result<Vec<ba_fluid_gpu.PointField>, ba_fluid_gpu.FluidError> => {
+                    let _ = positions
+                    let out: Vec<ba_fluid_gpu.PointField> = cached_fields.clone()
+                    let r: Result<Vec<ba_fluid_gpu.PointField>, ba_fluid_gpu.FluidError> = .Ok(move out)
+                    r
+                }
+            }, ba_fluid_gpu.sequence.PlaybackMode.None)? } catch { e => fail te_ferr_fluid(e) }
+        }
+        .Spray => {
+            let points = Vec.new<ba_fluid_gpu.GpuWhitewater>()
+            let fields = Vec.new<ba_fluid_gpu.PointField>()
+            if seq.filtered_drops() {
+                let pair = try { session.optical_drops(mut ctx)? } catch { e => fail te_ferr_fluid(e) }
+                points = pair.0
+                fields = te_tail_drop_fields(pair.1)?
+            } else {
+                points = try { session.read_whitewater(mut ctx)? } catch { e => fail te_ferr_fluid(e) }
+            }
+            let sin = ba_fluid_gpu.sequence.SprayInput {
+                whitewater: points,
+                fields: fields,
+                options: .None,
+            }
+            try { seq.write_spray(dir, frame, move sin, ba_fluid_gpu.sequence.PlaybackMode.None)? } catch { e => fail te_ferr_fluid(e) }
+        }
+        .ThinFilm | .ShallowWater | .Wetting => {
+            let cells = if layer == ba_fluid_gpu.sequence.Layer.Wetting {
+                try { session.wetting_state(mut ctx)? } catch { e => fail te_ferr_fluid(e) }
+            } else {
+                let film = layer == ba_fluid_gpu.sequence.Layer.ThinFilm
+                try { session.render_fields(ctx, film)? } catch { e => fail te_ferr_fluid(e) }
+            }
+            try { seq.write_grid(dir, frame, layer, cells, ba_fluid_gpu.sequence.PlaybackMode.None)? } catch { e => fail te_ferr_fluid(e) }
+        }
+        .Vdb => {
+            let bytes = try { session.export_vdb_bytes(mut ctx, seq.output.include_velocity)? } catch { e => fail te_ferr_fluid(e) }
+            try { seq.write_vdb(dir, frame, move bytes, ba_fluid_gpu.sequence.PlaybackMode.None)? } catch { e => fail te_ferr_fluid(e) }
+        }
+    }
+    stats
+}
+
+priv fn te_run_rain(options: te_SolveOptions, end: u32) -> std.json.Value needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { te_FErr } {
+    if options.frame_start == 0u32 {
+        fail te_ferr_parse("--frame-start must be at least 1 for rain", .None)
+    }
+    let fields = match options.rain {
+        .Some(v) => v.clone(),
+        .None => te_obj(),
+    }
+    match options.preset {
+        .Some(name) => {
+            if ba_commands.jv.has(fields.clone(), "preset") {
+                fail te_ferr_parse("supply the preset once with --preset or in --rain", .None)
+            }
+            ba_commands.jv.set(mut fields, "preset", ba_commands.jv.str_v(name))
+        }
+        .None => {}
+    }
+    match options.particles {
+        .Some(drops) => {
+            if ba_commands.jv.has(fields.clone(), "drops") {
+                fail te_ferr_parse("supply drops once with --particles or in --rain", .None)
+            }
+            ba_commands.jv.set(mut fields, "drops", ba_commands.jv.u64_v(drops.to_u64()))
+        }
+        .None => {}
+    }
+    let config = try { ba_fluid_gpu.precipitation.RainConfig.resolve(fields)? } catch { e => fail te_ferr_fluid(e) }
+    let dir = match options.out_dir {
+        .Some(d) => d.clone(),
+        .None => fail te_ferr_parse(
+            "--scene rain requires --out-dir",
+            .Some("Choose a new or empty directory for the rain cache."),
+        ),
+    }
+    let rain_dir_hint: Option<str> = .Some("Choose a new or empty directory for the rain cache.")
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(dir.clone())
+    match stat_res {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                fail te_ferr_validation("rain needs a new or empty directory", rain_dir_hint)
+            }
+            let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir.clone())
+            match list_res {
+                .Ok(entries) => {
+                    if entries.len() != 0u64 {
+                        fail te_ferr_validation("rain needs a new or empty directory", rain_dir_hint)
+                    }
+                }
+                .Err(_) => fail te_ferr_validation("rain needs a new or empty directory", rain_dir_hint),
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail te_ferr_validation("rain needs a new or empty directory", rain_dir_hint)
+            }
+        }
+    }
+    if !ba_host.gpu_available() {
+        fail te_ferr_fluid(ba_fluid_gpu.err_gpu_unavailable("no GPU adapter available (max_buffer_size == 0)"))
+    }
+    let ctx = try { ba_fluid_gpu.GpuContext.new()? } catch { e => fail te_ferr_fluid(e) }
+    defer ctx.destroy()
+    let started = std.sys.Clock.now()
+    let seq = try { ba_fluid_gpu.precipitation.RainSequence.bake(mut ctx, config.clone(), options.frame_start, end, dir.clone(), { => false })? } catch { e => fail te_ferr_fluid(e) }
+    let total_ns = std.sys.Clock.now() - started
+    let total_s = total_ns.to_f64() / 1000000000.0f64
+    let frames_f = options.frames.to_f64()
+    let avg_frame_ms = total_s * 1000.0f64 / frames_f
+    let ex = te_obj()
+    ba_commands.jv.set(mut ex, "format", ba_commands.jv.str_v("rain"))
+    ba_commands.jv.set(mut ex, "out_dir", ba_commands.jv.str_v(dir.clone()))
+    let manifest = ba_commands.path.join(dir.clone(), ba_fluid_gpu.precipitation.RAIN_MANIFEST)
+    ba_commands.jv.set(mut ex, "manifest", ba_commands.jv.str_v(manifest))
+    ba_commands.jv.set(mut ex, "frame_start", ba_commands.jv.u64_v(seq.first.to_u64()))
+    ba_commands.jv.set(mut ex, "frame_end", ba_commands.jv.u64_v(seq.last.to_u64()))
+    ba_commands.jv.set(mut ex, "layers", ba_fluid_gpu.precipitation.RainSequence.summary(seq))
+    let out = te_obj()
+    ba_commands.jv.set(mut out, "ok", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut out, "command", ba_commands.jv.str_v("fluid.solve"))
+    ba_commands.jv.set(mut out, "scene", ba_commands.jv.str_v("rain"))
+    ba_commands.jv.set(mut out, "preset", ba_commands.jv.str_v(ba_fluid_gpu.precipitation.RainPreset.as_str(config.preset)))
+    ba_commands.jv.set(mut out, "particles", ba_commands.jv.u64_v(config.drops.to_u64()))
+    ba_commands.jv.set(mut out, "frames", ba_commands.jv.u64_v(options.frames.to_u64()))
+    ba_commands.jv.set(mut out, "gpu_wait_ms", ba_commands.jv.f64_v(options.gpu_wait_ms))
+    ba_commands.jv.set(mut out, "total_s", ba_commands.jv.f64_v(total_s))
+    ba_commands.jv.set(mut out, "avg_frame_ms", ba_commands.jv.f64_v(avg_frame_ms))
+    ba_commands.jv.set(mut out, "export", ex)
+    out
+}
+
+priv fn te_run_bench(p: std.json.Value) -> std.json.Value needs { graphics.gpu.Gpu, std.sys.Env } fails { te_FErr } {
+    let chosen_scene: te_Scene = match ba_commands.jv.str_at(p.clone(), "scene") {
+        .Some(name) => {
+            if name == "rain" {
+                fail te_ferr_parse("--scene rain requires ba fluid solve", .None)
+            }
+            te_scene_parse(name)?
+        }
+        .None => .Blood,
+    }
+    let resolution = match te_opt_nonnull(p.clone(), "res") {
+        .Some(v) => te_parse_resolution_value(v)?,
+        .None => te_default_resolution,
+    }
+    let frames = match te_opt_nonnull(p.clone(), "frames") {
+        .Some(v) => te_parse_count_value(v, "--frames")?,
+        .None => te_default_bench_frames,
+    }
+    let particles = match te_opt_nonnull(p.clone(), "particles") {
+        .Some(v) => te_parse_count_value(v, "--particles")?,
+        .None => ba_fluid_gpu.config.DEFAULT_PARTICLES,
+    }
+    let mesh = !te_bool_or(p.clone(), "no_mesh", false)
+    match chosen_scene {
+        .Adhesion => fail te_ferr_parse(
+            "--scene adhesion is a solve scene: ba fluid bench runs blood or fireball",
+            .Some("Use --scene blood or --scene fireball (see ba fluid solve --scene adhesion)."),
+        ),
+        _ => {}
+    }
+    let gpu_wait_ms = te_f64_or(p.clone(), "gpu_wait_ms", 0.0)
+    if !ba_host.gpu_available() {
+        fail te_ferr_fluid(ba_fluid_gpu.err_gpu_unavailable("no GPU adapter available (max_buffer_size == 0)"))
+    }
+    let ctx = try { ba_fluid_gpu.GpuContext.new()? } catch { e => fail te_ferr_fluid(e) }
+    defer ctx.destroy()
+    let report = if te_scene_is_gas(chosen_scene) {
+        try { ba_fluid_gpu.bench_scene.run_gas_benchmark(mut ctx, resolution, frames)? } catch { e => fail te_ferr_fluid(e) }
+    } else {
+        try { ba_fluid_gpu.bench_scene.run_liquid_benchmark(mut ctx, resolution, frames, particles, mesh)? } catch { e => fail te_ferr_fluid(e) }
+    }
+    let out = te_obj()
+    ba_commands.jv.set(mut out, "scene", ba_commands.jv.str_v(report.scene.clone()))
+    ba_commands.jv.set(mut out, "adapter", ba_commands.jv.str_v(report.adapter.clone()))
+    ba_commands.jv.set(mut out, "backend", ba_commands.jv.str_v(report.backend.clone()))
+    ba_commands.jv.set(mut out, "resolution", ba_commands.jv.u32_list_v(report.resolution))
+    ba_commands.jv.set(mut out, "frames", ba_commands.jv.u64_v(report.frames.to_u64()))
+    ba_commands.jv.set(mut out, "total_s", ba_commands.jv.f64_v(report.total_s))
+    ba_commands.jv.set(mut out, "avg_solve_ms", ba_commands.jv.f64_v(report.avg_solve_ms))
+    ba_commands.jv.set(mut out, "avg_mesh_ms", ba_commands.jv.f64_v(report.avg_mesh_ms))
+    ba_commands.jv.set(mut out, "avg_total_ms", ba_commands.jv.f64_v(report.avg_total_ms))
+    ba_commands.jv.set(mut out, "peak_particles", ba_commands.jv.u64_v(report.peak_particles.to_u64()))
+    ba_commands.jv.set(mut out, "peak_triangles", ba_commands.jv.u64_v(report.peak_triangles))
+    ba_commands.jv.set(mut out, "peak_active_bricks", ba_commands.jv.u64_v(report.peak_active_bricks.to_u64()))
+    ba_commands.jv.set(mut out, "stuck_particles_final", ba_commands.jv.u64_v(report.stuck_particles_final.to_u64()))
+    ba_commands.jv.set(mut out, "speedup_vs_mantaflow_1200s", ba_commands.jv.f64_v(report.speedup_vs_mantaflow_1200s))
+    ba_commands.jv.set(mut out, "gpu_wait_ms", ba_commands.jv.f64_v(gpu_wait_ms))
+    out
+}
+
+priv fn te_band_summary_json(b: ba_fluid_gpu.session.BandSummary) -> std.json.Value {
+    let o = te_obj()
+    ba_commands.jv.set(mut o, "retired", ba_commands.jv.u64_v(b.retired))
+    ba_commands.jv.set(mut o, "refined", ba_commands.jv.u64_v(b.refined))
+    ba_commands.jv.set(mut o, "reseeded", ba_commands.jv.u64_v(b.reseeded))
+    ba_commands.jv.set(mut o, "deferred_seeds", ba_commands.jv.u64_v(b.deferred_seeds))
+    ba_commands.jv.set(mut o, "deferred_splits", ba_commands.jv.u64_v(b.deferred_splits))
+    ba_commands.jv.set(mut o, "peak_grid_volume_m3", ba_commands.jv.f64_v(b.peak_grid_volume_m3))
+    ba_commands.jv.set(mut o, "grid_volume_m3", ba_commands.jv.f64_v(b.grid_volume_m3))
+    ba_commands.jv.set(mut o, "particle_volume_m3", ba_commands.jv.f64_v(b.particle_volume_m3))
+    o
+}
+
+priv fn te_optics_json(shader: Option<ba_fluid_gpu.materials.BeerLambertLiquidShader>) -> std.json.Value {
+    match shader {
+        .None => .Null,
+        .Some(s) => {
+            let w = std.json.Writer.new()
+            ba_fluid_gpu.materials.BeerLambertLiquidShader.write_json(s, mut w)
+            let text = w.finish()
+            match te_json_text_parse(text) {
+                .Ok(v) => v,
+                .Err(_) => .Null,
+            }
+        }
+    }
+}
+
+priv fn te_run_solve(options: te_SolveOptions) -> std.json.Value needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { te_FErr } {
+    let end_u64 = options.frame_start.to_u64() + options.frames.to_u64() - 1u64
+    if end_u64 > 4294967295u64 {
+        fail te_ferr_parse("fluid frame range exceeds u32", .None)
+    }
+    let end = end_u64.to_u32()
+    let scene: te_Scene = match options.scene {
+        .Rain => return te_run_rain(options, end)?,
+        .Session(s) => s,
+    }
+    match options.output.layers.clone() {
+        .Some(layers) => {
+            if layers.len() == 0u64 {
+                fail te_ferr_validation("layers must be nonempty and unique", .Some(te_fluid_usage))
+            }
+            let li = 0u64
+            while li < layers.len() {
+                let lj = 0u64
+                while lj < li {
+                    if layers[lj] == layers[li] {
+                        fail te_ferr_validation("layers must be nonempty and unique", .Some(te_fluid_usage))
+                    }
+                    lj = lj + 1u64
+                }
+                li = li + 1u64
+            }
+        }
+        .None => {}
+    }
+    let gas = te_scene_is_gas(scene)
+    let plan = te_scene_plan_build(scene, options.resolution, options.particles, options.preset)?
+    let resolution = plan.domain.resolution
+    match options.recipe {
+        .Some(fields) => {
+            if gas {
+                fail te_ferr_parse("--recipe requires a liquid scene", .None)
+            }
+            if options.preset.is_some() && te_json_has_recipe_preset(fields.clone()) {
+                fail te_ferr_parse("supply the preset once with --preset or in --recipe", .None)
+            }
+            let base: Option<ba_fluid_gpu.recipe.LiquidRecipe> = if options.preset.is_some() {
+                .Some(ba_fluid_gpu.recipe.LiquidRecipe.from_domain(plan.domain))
+            } else {
+                .None
+            }
+            let recipe = try { ba_fluid_gpu.recipe.LiquidRecipe.resolve(base, fields)? } catch { e => fail te_ferr_fluid(e) }
+            ba_fluid_gpu.recipe.LiquidRecipe.apply(recipe, mut plan.domain)
+            plan.preset = ba_commands.jv.str_v(plan.domain.liquid.preset.name())
+            match options.particles {
+                .Some(n) => plan.domain.liquid.max_particles = n,
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match options.surface_scale {
+        .Some(scale) => plan.domain.meshing.surface_scale = scale,
+        .None => {}
+    }
+    let requested_scale = plan.domain.meshing.surface_scale
+    try { plan.domain.validate()? } catch { e => fail te_ferr_fluid(e) }
+    let voxel_mm = 1000.0f32 * plan.domain.voxel_size()
+    let warning = te_resolution_warning(plan.domain.clone())
+    match warning.clone() {
+        .Some(issue) => {
+            if !options.allow_coarse {
+                fail te_ferr_parse(
+                    "${issue.code}: ${issue.message}",
+                    .Some(issue.fix_hint),
+                )
+            }
+        }
+        .None => {}
+    }
+    let preset_val = plan.preset.clone()
+    if options.thin_film {
+        match plan.thin_film {
+            .Some(_) => {}
+            .None => plan.thin_film = .Some(ba_fluid_gpu.thin_film.ThinFilmConfig.default()),
+        }
+    }
+    if options.shallow_water {
+        match plan.shallow_water {
+            .Some(_) => {}
+            .None => plan.shallow_water = .Some(ba_fluid_gpu.shallow_water.ShallowWaterConfig.default()),
+        }
+    }
+    let session = ba_fluid_gpu.session.FluidSession.new()
+    try { session.init_domain(plan.domain.clone())? } catch { e => fail te_ferr_fluid(e) }
+    let liquid = std.mem.replace(mut plan.liquid, Vec.new<ba_fluid_gpu.emitter.LiquidEmitter>())
+    for e in move liquid {
+        try { session.add_emitter(e)? } catch { er => fail te_ferr_fluid(er) }
+    }
+    let gas_e = std.mem.replace(mut plan.gas, Vec.new<ba_fluid_gpu.emitter.GasEmitter>())
+    for e in move gas_e {
+        try { session.add_gas_emitter(e)? } catch { er => fail te_ferr_fluid(er) }
+    }
+    let colliders = std.mem.replace(mut plan.colliders, Vec.new<ba_fluid_gpu.collider.Collider>())
+    for c in move colliders {
+        try { session.add_obstacle(c)? } catch { er => fail te_ferr_fluid(er) }
+    }
+    let need_empty_receivers = !options.auto_receivers || options.output.no_mesh || te_layers_exclude_wetting(options.output.layers.clone())
+    if !gas && need_empty_receivers {
+        let none_receivers: Vec<ba_fluid_gpu.wetting.Receiver> = Vec.new()
+        try { session.set_receivers(none_receivers.view_of())? } catch { e => fail te_ferr_fluid(e) }
+    }
+    match plan.thin_film {
+        .Some(tf) => try { session.attach_thin_film(tf)? } catch { e => fail te_ferr_fluid(e) },
+        .None => {}
+    }
+    match plan.shallow_water {
+        .Some(sw) => try { session.attach_shallow_water(sw)? } catch { e => fail te_ferr_fluid(e) },
+        .None => {}
+    }
+    let report = try { session.validate_scene()? } catch { e => fail te_ferr_fluid(e) }
+    let overlap_warnings = report.issues
+    let seq = try { ba_fluid_gpu.sequence.Sequence.from_session(mut session, options.frame_start, end, options.output.clone())? } catch { e => fail te_ferr_fluid(e) }
+    if !ba_host.gpu_available() {
+        fail te_ferr_fluid(ba_fluid_gpu.err_gpu_unavailable("no GPU adapter available (max_buffer_size == 0)"))
+    }
+    let ctx = try { ba_fluid_gpu.GpuContext.new()? } catch { e => fail te_ferr_fluid(e) }
+    defer ctx.destroy()
+    let layers = Vec.with_capacity<ba_fluid_gpu.sequence.Layer>(seq.layers.len())
+    let li = 0u64
+    while li < seq.layers.len() {
+        layers.push(seq.layers[li].0)
+        li = li + 1u64
+    }
+    let dir_opt = options.out_dir.clone()
+    let dir_val = match dir_opt.clone() {
+        .Some(d) => d,
+        .None => "".clone(),
+    }
+    let has_dir = match dir_opt { .Some(_) => true, .None => false }
+    if has_dir {
+        try { std.sys.Fs.make_dir_all(dir_val.clone())? } catch { e => fail te_ferr_internal("cannot create --out-dir '${dir_val}': ${e}") }
+    }
+    let started = std.sys.Clock.now()
+    let step_ms_sum = 0.0f64
+    let mesh_ms_sum = 0.0f64
+    let peak_particles = 0u32
+    let peak_whitewater = 0u32
+    let speed_peak = 0.0f32
+    let speed_clamps = 0u64
+    let cfl_limited = 0u32
+    let rejected = 0u64
+    let peak_triangles = 0u64
+    let stuck_particles = 0u32
+    let peak_bricks = 0u32
+    let max_temp_k = 0.0f32
+    let steps = try { seq.steps()? } catch { e => fail te_ferr_fluid(e) }
+    let step_i = 0u32
+    while step_i < steps {
+        let tel = try { session.step_frame(mut ctx)? } catch { e => fail te_ferr_fluid(e) }
+        match tel.liquid {
+            .Some(l) => {
+                step_ms_sum += l.step_ms
+                peak_particles = te_max_u32(peak_particles, l.particle_count)
+                peak_whitewater = te_max_u32(peak_whitewater, l.whitewater_count)
+                speed_peak = te_max_f32(speed_peak, l.max_speed)
+                speed_clamps = speed_clamps + l.primary_speed_clamps.to_u64()
+                if l.requested_substeps > l.substeps {
+                    cfl_limited = cfl_limited + 1u32
+                }
+                rejected = rejected + l.whitewater_rejected.to_u64()
+                stuck_particles = l.stuck_particles
+            }
+            .None => {}
+        }
+        match tel.shallow_water {
+            .Some(sw) => step_ms_sum += sw.step_ms,
+            .None => {}
+        }
+        match tel.thin_film {
+            .Some(film) => step_ms_sum += film.step_ms,
+            .None => {}
+        }
+        match tel.gas {
+            .Some(g) => {
+                step_ms_sum += g.step_ms
+                peak_bricks = te_max_u32(peak_bricks, g.active_bricks)
+                max_temp_k = te_max_f32(max_temp_k, g.max_temp_k)
+            }
+            .None => {}
+        }
+        match seq.frame_at(step_i) {
+            .Some(frame) => {
+                let lj = 0u64
+                while lj < layers.len() {
+                    let layer = layers[lj]
+                    let st = te_capture_layer(mut session, mut ctx, mut seq, layer, frame, dir_val.clone(), has_dir)?
+                    mesh_ms_sum += st.extract_ms
+                    if layer == ba_fluid_gpu.sequence.Layer.Liquid {
+                        peak_triangles = te_max_u64(peak_triangles, st.triangles)
+                    }
+                    lj = lj + 1u64
+                }
+            }
+            .None => {}
+        }
+        step_i = step_i + 1u32
+    }
+    if has_dir {
+        try { seq.seal(dir_val.clone())? } catch { e => fail te_ferr_fluid(e) }
+    }
+    let total_s = (std.sys.Clock.now() - started).to_f64() / 1000000000.0f64
+    let frame_count = steps.to_f64()
+    let adapter = ctx.adapter_summary()
+    let adapter_json = te_obj()
+    ba_commands.jv.set(mut adapter_json, "name", ba_commands.jv.str_v(adapter.backend.clone()))
+    ba_commands.jv.set(mut adapter_json, "backend", ba_commands.jv.str_v(adapter.backend.clone()))
+    ba_commands.jv.set(mut adapter_json, "device_type", ba_commands.jv.str_v("".clone()))
+    let liquid_summary: std.json.Value = if !gas {
+        let lo = te_obj()
+        ba_commands.jv.set(mut lo, "particles_peak", ba_commands.jv.u64_v(peak_particles.to_u64()))
+        let nb_val: std.json.Value = match session.band_summary() {
+            .Some(b) => te_band_summary_json(b),
+            .None => .Null,
+        }
+        ba_commands.jv.set(mut lo, "narrow_band", nb_val)
+        ba_commands.jv.set(mut lo, "reserved_bytes", ba_commands.jv.u64_v(session.liquid_buffer_bytes()))
+        ba_commands.jv.set(mut lo, "live_buffer_bytes", ba_commands.jv.u64_v(session.liquid_live_bytes()))
+        ba_commands.jv.set(mut lo, "whitewater_peak", ba_commands.jv.u64_v(peak_whitewater.to_u64()))
+        ba_commands.jv.set(mut lo, "max_speed_m_s", ba_commands.jv.f32_v(speed_peak))
+        ba_commands.jv.set(mut lo, "primary_speed_clamps", ba_commands.jv.u64_v(speed_clamps))
+        ba_commands.jv.set(mut lo, "cfl_limited_frames", ba_commands.jv.u64_v(cfl_limited.to_u64()))
+        ba_commands.jv.set(mut lo, "rejected_births", ba_commands.jv.u64_v(rejected))
+        ba_commands.jv.set(mut lo, "triangles_peak", ba_commands.jv.u64_v(peak_triangles))
+        ba_commands.jv.set(mut lo, "stuck_particles", ba_commands.jv.u64_v(stuck_particles.to_u64()))
+        lo
+    } else {
+        .Null
+    }
+    let gas_summary: std.json.Value = if gas {
+        let go = te_obj()
+        ba_commands.jv.set(mut go, "active_bricks_peak", ba_commands.jv.u64_v(peak_bricks.to_u64()))
+        ba_commands.jv.set(mut go, "max_temp_k", ba_commands.jv.f32_v(max_temp_k))
+        go
+    } else {
+        .Null
+    }
+    let export_summary: std.json.Value = match dir_opt {
+        .Some(dir) => {
+            let (files, bytes) = seq.file_totals()
+            let eo = te_obj()
+            ba_commands.jv.set(mut eo, "format", ba_commands.jv.str_v(te_fmt_ext(options.format)))
+            ba_commands.jv.set(mut eo, "out_dir", ba_commands.jv.str_v(dir.clone()))
+            ba_commands.jv.set(mut eo, "files", ba_commands.jv.u64_v(files))
+            ba_commands.jv.set(mut eo, "bytes", ba_commands.jv.u64_v(bytes))
+            let manifest = ba_commands.path.join(dir.clone(), ba_fluid_gpu.sequence.MANIFEST)
+            ba_commands.jv.set(mut eo, "manifest", ba_commands.jv.str_v(manifest))
+            let layers_val = match te_json_text_parse(ba_fluid_gpu.sequence.Sequence.summary_json(seq)) {
+                .Ok(v) => v,
+                .Err(msg) => fail te_ferr_internal(msg),
+            }
+            ba_commands.jv.set(mut eo, "layers", layers_val)
+            ba_commands.jv.set(mut eo, "frame_start", ba_commands.jv.u64_v(seq.frame_start.to_u64()))
+            ba_commands.jv.set(mut eo, "frame_end", ba_commands.jv.u64_v(seq.frame_end.to_u64()))
+            ba_commands.jv.set(mut eo, "stride", ba_commands.jv.u64_v(seq.output.stride.to_u64()))
+            ba_commands.jv.set(mut eo, "preroll", ba_commands.jv.u64_v(seq.output.preroll.to_u64()))
+            eo
+        }
+        .None => .Null,
+    }
+    let warnings = te_arr()
+    match warning {
+        .Some(issue) => {
+            let iv = te_issue_json(issue)
+            ba_commands.jv.push(mut warnings, iv)
+        }
+        .None => {}
+    }
+    let oi = 0u64
+    while oi < overlap_warnings.len() {
+        let iv = te_issue_value_json(overlap_warnings[oi])
+        ba_commands.jv.push(mut warnings, iv)
+        oi = oi + 1u64
+    }
+    let actual_scale = session.surface_scale()
+    if actual_scale < requested_scale {
+        let fb = te_obj()
+        ba_commands.jv.set(mut fb, "code", ba_commands.jv.str_v("SURFACE_SCALE_FALLBACK"))
+        let msg = "meshing.surface_scale ${requested_scale} did not fit the memory budget: the surface was built at scale ${actual_scale}"
+        ba_commands.jv.set(mut fb, "message", ba_commands.jv.str_v(msg))
+        ba_commands.jv.set(mut fb, "fix_hint", ba_commands.jv.str_v("Lower the resolution or raise memory_budget.max_vram_bytes."))
+        ba_commands.jv.push(mut warnings, fb)
+    }
+    let res_arr = ba_commands.jv.u32_list_v(resolution)
+    let optics_val = te_optics_json(seq.optics)
+    let surface_mm = voxel_mm / actual_scale.to_f32()
+    let out = te_obj()
+    ba_commands.jv.set(mut out, "ok", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut out, "command", ba_commands.jv.str_v("fluid.solve"))
+    ba_commands.jv.set(mut out, "voxel_mm", ba_commands.jv.f32_v(voxel_mm))
+    ba_commands.jv.set(mut out, "surface_mm", ba_commands.jv.f32_v(surface_mm))
+    ba_commands.jv.set(mut out, "requested_surface_scale", ba_commands.jv.u64_v(requested_scale.to_u64()))
+    ba_commands.jv.set(mut out, "surface_scale", ba_commands.jv.u64_v(actual_scale.to_u64()))
+    ba_commands.jv.set(mut out, "optics", optics_val)
+    ba_commands.jv.set(mut out, "warnings", warnings)
+    ba_commands.jv.set(mut out, "gpu_wait_ms", ba_commands.jv.f64_v(options.gpu_wait_ms))
+    ba_commands.jv.set(mut out, "scene", ba_commands.jv.str_v(te_scene_label(scene)))
+    ba_commands.jv.set(mut out, "preset", preset_val)
+    ba_commands.jv.set(mut out, "resolution", res_arr)
+    ba_commands.jv.set(mut out, "frames", ba_commands.jv.u64_v(options.frames.to_u64()))
+    ba_commands.jv.set(mut out, "meshing", ba_commands.jv.bool_v(!gas && !seq.output.no_mesh))
+    ba_commands.jv.set(mut out, "adapter", adapter_json)
+    ba_commands.jv.set(mut out, "liquid", liquid_summary)
+    ba_commands.jv.set(mut out, "gas", gas_summary)
+    ba_commands.jv.set(mut out, "total_s", ba_commands.jv.f64_v(total_s))
+    ba_commands.jv.set(mut out, "avg_frame_ms", ba_commands.jv.f64_v(total_s * 1000.0f64 / frame_count))
+    ba_commands.jv.set(mut out, "avg_step_ms", ba_commands.jv.f64_v(step_ms_sum / frame_count))
+    ba_commands.jv.set(mut out, "avg_mesh_ms", ba_commands.jv.f64_v(mesh_ms_sum / frame_count))
+    ba_commands.jv.set(mut out, "export", export_summary)
+    out
+}
+
+priv fn te_fluid_dispatch(sub: u8, json_b: [u8]) -> Vec<u8> needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { te_FErr } {
+    let parsed = match te_json_parse(json_b) {
+        .Ok(v) => v,
+        .Err(e) => fail te_ferr_parse(e, .None),
+    }
+    if sub == 4u8 {
+        let raw = ba_fluid_gpu.list_presets_json()
+        match te_json_text_parse(raw) {
+            .Ok(v) => return te_json_bytes(v),
+            .Err(e) => fail te_ferr_internal(e),
+        }
+    }
+    if !parsed.is_object() {
+        fail te_ferr_parse("fluid parameters must be a JSON object", .None)
+    }
+    if sub == 1u8 {
+        let explicit_format: Option<te_Fmt> = match te_opt_nonnull(parsed.clone(), "format") {
+            .None => .None,
+            .Some(v) => {
+                if v.as_str() is .Some(s) {
+                    .Some(te_fmt_parse(s)?)
+                } else {
+                    fail te_ferr_parse("--format expects a value", .None)
+                }
+            }
+        }
+        let options = te_parse_solve_options(parsed)?
+        let options = te_solve_params(move options, explicit_format)?
+        let value = te_run_solve(options)?
+        return te_json_bytes(value)
+    }
+    if sub == 2u8 {
+        let options = te_parse_solve_options(parsed)?
+        options.scene = .Rain
+        match options.rain {
+            .Some(_) => {}
+            .None => options.rain = .Some(te_obj()),
+        }
+        let end_u64 = options.frame_start.to_u64() + options.frames.to_u64() - 1u64
+        if end_u64 > 4294967295u64 {
+            fail te_ferr_parse("fluid frame range exceeds u32", .None)
+        }
+        let value = te_run_rain(options, end_u64.to_u32())?
+        return te_json_bytes(value)
+    }
+    if sub == 3u8 {
+        let value = te_run_bench(parsed)?
+        return te_json_bytes(value)
+    }
+    fail te_ferr_parse("unknown RT_FLUID_OP subopcode ${sub}", .None)
+}
+
+pub fn fluid_op(payload: [u8]) -> (i32, Vec<u8>, str)
+    needs { graphics.gpu.Gpu, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let sub = match te_read_u8(payload) {
+        .Ok(s) => s,
+        .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+    }
+    let (json_b, _off) = match te_read_lp(payload, 1u64) {
+        .Ok(v) => v,
+        .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+    }
+    let res: Result<Vec<u8>, te_FErr> = try {
+        let bytes = te_fluid_dispatch(sub, json_b)?
+        .Ok(bytes)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(bytes) => (0i32, move bytes, ""),
+        .Err(e) => (1i32, te_json_bytes(te_ferr_json(e)), ""),
+    }
+}
+
+// visual_diff_op defined below
+
+// ---------------------------------------------------------------------------
+// 57 RT_NATIVE_FRAME_OP
+// ---------------------------------------------------------------------------
+
+priv const te_all_black_warning: str = "all_black: rendered frame is completely black (max_luma == 0); check scene lights, world/sky illumination, camera aim/clipping, and occlusion."
+
+priv struct te_NatErr {
+    fallback: bool
+    message: str
+}
+
+priv struct te_CameraMeta {
+    name: str
+    source: str
+    auto_selected: bool
+    scene_path: Option<str>
+}
+
+priv struct te_RendererTable {
+    next: u64
+    entries: Vec<(u64, bool)>
+}
+
+priv fn te_nat_fallback(reason: str) -> te_NatErr {
+    te_NatErr { fallback: true, message: reason.clone() }
+}
+
+priv fn te_nat_fail(message: str) -> te_NatErr {
+    te_NatErr { fallback: false, message: message.clone() }
+}
+
+priv fn te_nat_command_error_json(e: ba_core.engine_abi.CommandError) -> std.json.Value {
+    let code_s = ba_core.engine_abi.ErrorCode.as_str(e.code)
+    te_error_body(code_s, e.message.clone(), e.fix_hint.clone(), e.details.clone())
+}
+
+priv fn te_round2(v: f64) -> f64 {
+    let r = std.f64.round(v * 100.0f64) / 100.0f64
+    if r == 0.0f64 { 0.0f64 } else { r }
+}
+
+priv fn te_bundled_dirs() -> Vec<str> needs { HostOs } {
+    let dirs = Vec.new<str>()
+    match ba_host.current_exe() {
+        .Some(exe_raw) => {
+            let exe = match ba_host.canonicalize(exe_raw.clone()) {
+                .Some(c) => c,
+                .None => exe_raw,
+            }
+            match ba_commands.path.parent(exe) {
+                .Some(exe_dir) => {
+                    match ba_commands.path.parent(exe_dir.clone()) {
+                        .Some(prefix) => {
+                            let lib = ba_commands.path.join(prefix, "lib")
+                            dirs.push(ba_commands.path.join(lib, "cycles"))
+                        }
+                        .None => {}
+                    }
+                    dirs.push(exe_dir)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    dirs
+}
+
+priv fn te_probe_worker_features(binary: str) -> Result<(), str> needs { ba_core.CoreOs } {
+    let argv = Vec.with_capacity<str>(2u64)
+    argv.push("--version".clone())
+    argv.push("--features".clone())
+    let env_delta = Vec.with_capacity<str>(2u64)
+    env_delta.push("LD_LIBRARY_PATH".clone())
+    env_delta.push("DYLD_LIBRARY_PATH".clone())
+    let keep_fds = Vec.new<i32>()
+    let cap = match ba_core.os_proc_run_capture(binary.clone(), argv, env_delta, "", keep_fds) {
+        .Ok(c) => c,
+        .Err(e) => return .Err("probing ${binary}: ${ba_core.Error.format(e)}"),
+    }
+    let incompatible = "incompatible ba-cycles-worker at ${binary}: expected --version --features with aovs,bake,serve; update the worker or set BA_CYCLES_WORKER"
+    if cap.code != 0i32 {
+        return .Err(incompatible)
+    }
+    let stdout = ba_core.str_from_utf8_lossy(cap.stdout.view_of())
+    let lines = std.text.lines(stdout)
+    let features = ""
+    let li = 0u64
+    while li < lines.len() {
+        let line = lines[li].clone()
+        if std.text.starts_with(line.clone(), "features=") {
+            features = line[9..line.len()].clone()
+            break
+        }
+        li = li + 1u64
+    }
+    let has_aovs = false
+    let has_bake = false
+    let has_serve = false
+    let parts = std.text.split(features, ",")
+    let pi = 0u64
+    while pi < parts.len() {
+        let part = parts[pi].trim()
+        if part == "aovs" {
+            has_aovs = true
+        } else if part == "bake" {
+            has_bake = true
+        } else if part == "serve" {
+            has_serve = true
+        }
+        pi = pi + 1u64
+    }
+    if has_aovs && has_bake && has_serve {
+        return .Ok(())
+    }
+    .Err(incompatible)
+}
+
+priv fn te_worker() -> Result<Option<str>, str>
+    needs { HostOs, ba_core.CoreOs, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bundled = te_bundled_dirs()
+    let found = match ba_core.cycles_live.discover_worker(bundled) {
+        .Ok(p) => p,
+        .Err(e) => {
+            let msg = ba_core.Error.format(e)
+            if std.text.starts_with(msg.clone(), "ba-cycles-worker not found") {
+                return .Ok(.None)
+            }
+            return .Err(msg)
+        }
+    }
+    match te_probe_worker_features(found.clone()) {
+        .Ok(_) => .Ok(.Some(found)),
+        .Err(msg) => .Err(msg),
+    }
+}
+
+priv fn te_worker_devices(binary: str) -> Vec<str> needs { ba_core.CoreOs, std.sys.Fs } {
+    let out = Vec.new<str>()
+    match ba_core.cycles_live.probe_worker_devices(binary) {
+        .Ok(v) => {
+            let i = 0u64
+            while i < v.len() {
+                let up = std.text.ascii_upper_str(v[i].trim())
+                if up.len() > 0u64 {
+                    out.push(up)
+                }
+                i = i + 1u64
+            }
+        }
+        .Err(_) => {}
+    }
+    if out.len() == 0u64 {
+        out.push("CPU".clone())
+    }
+    out
+}
+
+priv fn te_resolve_cycles_device(binary: str, requested_opt: Option<str>) -> str
+    needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let requested = match requested_opt {
+        .Some(s) => std.text.ascii_upper_str(s.trim()),
+        .None => "AUTO".clone(),
+    }
+    if requested == "CPU" {
+        return requested
+    }
+    if requested == "METAL" || requested == "OPTIX" || requested == "CUDA" || requested == "HIP" || requested == "ONEAPI" {
+        return requested
+    }
+    if requested != "AUTO" && requested != "GPU" && requested.len() > 0u64 {
+        return requested
+    }
+    match std.sys.Env.var("BAKU_GPU") {
+        .Some(v) => if v == "0" {
+            return "CPU".clone()
+        },
+        .None => {}
+    }
+    let available = te_worker_devices(binary)
+    let priority: [str; 4] = if std.os.macos() {
+        ["METAL", "CUDA", "HIP", "ONEAPI"]
+    } else {
+        ["OPTIX", "CUDA", "HIP", "ONEAPI"]
+    }
+    let count = if std.os.macos() { 1u64 } else { 4u64 }
+    let i = 0u64
+    while i < count {
+        let backend = priority[i].clone()
+        let j = 0u64
+        while j < available.len() {
+            if std.text.eq_ignore_ascii_case(available[j].clone(), backend.clone()) {
+                return backend
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    "CPU".clone()
+}
+
+priv fn te_parse_camera_meta(v: std.json.Value) -> Result<te_CameraMeta, str> {
+    if !v.is_object() {
+        return .Err("invalid type: expected a struct CameraMeta")
+    }
+    let name = match ba_commands.jv.get(v.clone(), "name") {
+        .None => return .Err("missing field `name`"),
+        .Some(x) => match x.as_str() {
+            .Some(s) => s,
+            .None => return .Err("invalid type: expected a string for `name`"),
+        },
+    }
+    let source = match ba_commands.jv.get(v.clone(), "source") {
+        .None => return .Err("missing field `source`"),
+        .Some(x) => match x.as_str() {
+            .Some(s) => s,
+            .None => return .Err("invalid type: expected a string for `source`"),
+        },
+    }
+    let auto_selected = match ba_commands.jv.get(v.clone(), "auto_selected") {
+        .None => return .Err("missing field `auto_selected`"),
+        .Some(x) => match x {
+            .Bool { value } => value,
+            _ => return .Err("invalid type: expected a boolean for `auto_selected`"),
+        },
+    }
+    let scene_path: Option<str> = match ba_commands.jv.get(v, "scene_path") {
+        .None => .None,
+        .Some(x) => {
+            if x.is_null() {
+                .None
+            } else {
+                match x.as_str() {
+                    .Some(s) => .Some(s),
+                    .None => return .Err("invalid type: expected a string for `scene_path`"),
+                }
+            }
+        }
+    }
+    .Ok(te_CameraMeta {
+        name: name,
+        source: source,
+        auto_selected: auto_selected,
+        scene_path: scene_path,
+    })
+}
+
+priv fn te_pget(p: std.json.Value, key: str) -> std.json.Value {
+    match ba_commands.jv.get(p.clone(), key) {
+        .Some(v) => v,
+        .None => .Null,
+    }
+}
+
+priv fn te_p_i64(p: std.json.Value, key: str, fallback: i64) -> i64 {
+    match ba_commands.jv.get(p, key) {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn te_u32_from_i64(n: i64) -> Result<u32, te_NatErr> {
+    if n < 0i64 || n > 4294967295i64 {
+        return .Err(te_nat_fail("out of range integral type conversion attempted"))
+    }
+    .Ok(n.to_u32())
+}
+
+priv fn te_i32_from_i64(n: i64) -> Result<i32, te_NatErr> {
+    if n < -2147483648i64 || n > 2147483647i64 {
+        return .Err(te_nat_fail("out of range integral type conversion attempted"))
+    }
+    .Ok(n.to_i32())
+}
+
+priv fn te_still_temp_path(ext: str) -> Result<str, te_NatErr> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let base = ba_protocol.temp_dir()
+    let prefix = ba_commands.path.join(base, "ba-render-")
+    let dir = match ba_core.os_mkdtemp(prefix) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(te_nat_fail(ba_core.Error.format(e))),
+    }
+    .Ok(ba_commands.path.join(dir, "frame.${ext}"))
+}
+
+priv fn te_resolve_still_path(raw_opt: Option<str>, frame: i32, exr: bool) -> Result<str, te_NatErr>
+    needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let ext = if exr { "exr".clone() } else { "png".clone() }
+    let frame_txt = ba_commands.jv.fmt_i32_pad(frame, 4u64)
+    let auto_name = "frame_${frame_txt}.${ext}"
+    match raw_opt {
+        .None => te_still_temp_path(ext),
+        .Some(raw_borrowed) => {
+            let raw = raw_borrowed.clone()
+            if raw.len() == 0u64 {
+                return te_still_temp_path(ext)
+            }
+            if raw.ends_with("/") || raw.ends_with("\\") || ba_commands.path.is_dir(raw.clone()) {
+                return .Ok(ba_commands.path.join(raw, auto_name))
+            }
+            match ba_commands.path.extension(raw.clone()) {
+                .None => match ba_commands.path.with_extension(raw.clone(), ext) {
+                    .Some(p) => .Ok(p),
+                    .None => .Ok(raw),
+                },
+                .Some(_) => .Ok(raw),
+            }
+        }
+    }
+}
+
+priv fn te_path_contains_hash(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == '#' {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn te_image_stats_json(s: ba_imaging.ImageStats) -> std.json.Value {
+    let o = te_obj()
+    ba_commands.jv.set(mut o, "width", ba_commands.jv.u64_v(s.width.to_u64()))
+    ba_commands.jv.set(mut o, "height", ba_commands.jv.u64_v(s.height.to_u64()))
+    ba_commands.jv.set(mut o, "mean_luma", ba_commands.jv.f32_v(s.mean_luma))
+    ba_commands.jv.set(mut o, "min_luma", ba_commands.jv.f32_v(s.min_luma))
+    ba_commands.jv.set(mut o, "max_luma", ba_commands.jv.f32_v(s.max_luma))
+    ba_commands.jv.set(mut o, "std_luma", ba_commands.jv.f32_v(s.std_luma))
+    ba_commands.jv.set(mut o, "clipped_pct", ba_commands.jv.f32_v(s.clipped_pct))
+    ba_commands.jv.set(mut o, "is_blank", ba_commands.jv.bool_v(s.is_blank))
+    o
+}
+
+priv fn te_publish_frame(path: str, frame_img: ba_core.cycles_live.LiveFrame, exr: bool) -> Result<(u64, Option<str>), te_NatErr>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let parent = match ba_commands.path.parent(path.clone()) {
+        .Some(p) => if p.len() == 0u64 { ".".clone() } else { p },
+        .None => ".".clone(),
+    }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { e => return .Err(te_nat_fail("${e}")) }
+    let w = frame_img.width
+    let h = frame_img.height
+    let bytes: Vec<u8> = Vec.new<u8>()
+    let sha: Option<str> = .None
+    if exr {
+        if frame_img.linear.len() != w.to_u64() * h.to_u64() {
+            return .Err(te_nat_fail("short linear frame"))
+        }
+        let total = w.to_u64() * h.to_u64()
+        let i = 0u64
+        while i < total {
+            let px = frame_img.linear[i]
+            if !std.f32.is_finite(px[0]) || !std.f32.is_finite(px[1]) || !std.f32.is_finite(px[2]) || !std.f32.is_finite(px[3]) {
+                return .Err(te_nat_fail("nonfinite EXR pixels"))
+            }
+            i = i + 1u64
+        }
+        let opts = ba_imaging.exr_io.ExrOptions {
+            depth: ba_imaging.exr_io.ExrDepth.Float,
+            channels: ba_imaging.exr_io.ExrChannels.Rgba,
+            codec: ba_imaging.exr_io.ExrCodec.Zip,
+            window: ba_imaging.exr_io.ExrWindow.full(w, h),
+        }
+        let enc = try { ba_imaging.exr_io.encode_exr_single(frame_img.linear.clone(), opts)? } catch { e => return .Err(te_nat_fail(e.message)) }
+        let dec = try { ba_imaging.exr_io.read_exr_rgba_from_bytes(enc.view_of(), .None)? } catch { e => return .Err(te_nat_fail(e.message)) }
+        if dec.width != w || dec.height != h || dec.pixels.len() != total {
+            return .Err(te_nat_fail("frame verification failed"))
+        }
+        let vi = 0u64
+        while vi < total {
+            let a = frame_img.linear[vi]
+            let b = dec.pixels[vi]
+            if std.f32.to_bits(a[0]) != std.f32.to_bits(b[0]) || std.f32.to_bits(a[1]) != std.f32.to_bits(b[1]) || std.f32.to_bits(a[2]) != std.f32.to_bits(b[2]) || std.f32.to_bits(a[3]) != std.f32.to_bits(b[3]) {
+                return .Err(te_nat_fail("frame verification failed"))
+            }
+            vi = vi + 1u64
+        }
+        bytes = enc
+        sha = .Some(ba_commands.jv.sha256_hex(bytes.view_of()))
+    } else {
+        let enc = try { ba_imaging.encode_png_rgba8(w, h, frame_img.rgba8.view_of(), ba_imaging.PngChannels.Rgba)? } catch { e => return .Err(te_nat_fail(e.message)) }
+        let dec = try { ba_imaging.decode_rgba8(enc.view_of())? } catch { e => return .Err(te_nat_fail(e.message)) }
+        if dec.0 != w || dec.1 != h || dec.2.len() != frame_img.rgba8.len() {
+            return .Err(te_nat_fail("frame verification failed"))
+        }
+        let i = 0u64
+        while i < dec.2.len() {
+            if dec.2[i] != frame_img.rgba8[i] {
+                return .Err(te_nat_fail("frame verification failed"))
+            }
+            i = i + 1u64
+        }
+        bytes = enc
+    }
+    match ba_commands.path.write_atomic(path, bytes.view_of(), "render") {
+        .Ok(_) => {}
+        .Err(e) => return .Err(te_nat_fail("${e}")),
+    }
+    .Ok((bytes.len() + 0u64, sha))
+}
+
+priv fn te_renderer_warnings(studio: ba_core.cycles_live.StudioRenderer) -> Vec<str> {
+    let out = Vec.new<str>()
+    let ws = studio.warnings()
+    let i = 0u64
+    while i < ws.len() {
+        out.push(ws[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn te_frame_timing(calls: Vec<Vec<f64>>) -> (std.json.Value, std.json.Value, std.json.Value) {
+    let first_opt: Option<f64> = .None
+    let ci = 0u64
+    while ci < calls.len() {
+        if calls[ci].len() > 0u64 {
+            first_opt = .Some(calls[ci][0])
+            break
+        }
+        ci = ci + 1u64
+    }
+    let first = match first_opt {
+        .Some(v) => v,
+        .None => return (.Null, .Null, .Null),
+    }
+    let steady = Vec.new<f64>()
+    ci = 0u64
+    while ci < calls.len() {
+        let c = calls[ci]
+        let k = 1u64
+        while k < c.len() {
+            steady.push(c[k])
+            k = k + 1u64
+        }
+        ci = ci + 1u64
+    }
+    let steady_val: std.json.Value = if steady.len() == 0u64 {
+        .Null
+    } else {
+        let mut_sum = 0.0f64
+        let si = 0u64
+        while si < steady.len() {
+            mut_sum += steady[si]
+            si = si + 1u64
+        }
+        let avg = mut_sum / steady.len().to_f64()
+        ba_commands.jv.f64_v(te_round2(avg))
+    }
+    let warmup_val: std.json.Value = if steady.len() == 0u64 {
+        .Null
+    } else {
+        let mut_sum = 0.0f64
+        let si = 0u64
+        while si < steady.len() {
+            mut_sum += steady[si]
+            si = si + 1u64
+        }
+        let avg = mut_sum / steady.len().to_f64()
+        let diff = first - avg
+        let warm = if diff > 0.0f64 { diff } else { 0.0f64 }
+        ba_commands.jv.f64_v(te_round2(warm))
+    }
+    (ba_commands.jv.f64_v(te_round2(first)), steady_val, warmup_val)
+}
+
+priv fn te_renderer_run(
+    mut studio: ba_core.cycles_live.StudioRenderer,
+    rendered_in: bool,
+    binary: str,
+    blend: str,
+    cmd: str,
+    p: std.json.Value,
+    camera: Option<te_CameraMeta>,
+) -> Result<(std.json.Value, bool), te_NatErr>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, ba_core.CoreOs } {
+    if !p.is_object() {
+        return .Err(te_nat_fail("expected render parameters"))
+    }
+    let sequence = cmd == "render.sequence"
+    let keys = ba_commands.jv.keys_sorted(p.clone())
+    let ki = 0u64
+    while ki < keys.len() {
+        let key = keys[ki].clone()
+        let v = te_pget(p.clone(), key.clone())
+        let supported = if key == "width" || key == "height" || key == "percentage" || key == "samples" || key == "auto_bake" {
+            true
+        } else if key == "device" {
+            match v.as_str() {
+                .Some(d) => {
+                    let u = std.text.ascii_upper_str(d.trim())
+                    u == "AUTO" || u == "GPU" || u == "CPU" || u == "METAL" || u == "OPTIX" || u == "CUDA" || u == "HIP" || u == "ONEAPI"
+                }
+                .None => false,
+            }
+        } else if key == "frame" || key == "path" {
+            !sequence
+        } else if key == "attach" {
+            !sequence && {
+                match v.as_str() {
+                    .Some(a) => a == "full" || a == "small" || a == "none",
+                    .None => false,
+                }
+            }
+        } else if key == "out_dir" || key == "frame_start" || key == "frame_end" || key == "frame_step" || key == "detail" {
+            sequence
+        } else if key == "camera" {
+            !sequence && {
+                let expected = match camera {
+                    .Some(c) => c.name.clone(),
+                    .None => "Camera".clone(),
+                }
+                match v.as_str() {
+                    .Some(c) => c == expected,
+                    .None => false,
+                }
+            }
+        } else if key == "file_format" {
+            !sequence && {
+                match v.as_str() {
+                    .Some(f) => f == "OPEN_EXR" || f == "PNG",
+                    .None => false,
+                }
+            }
+        } else if key == "engine" {
+            match v.as_str() {
+                .Some(e) => e == "CYCLES",
+                .None => false,
+            }
+        } else if key == "preset" {
+            !sequence && {
+                match v.as_str() {
+                    .Some(s) => s == "scene",
+                    .None => false,
+                }
+            }
+        } else if key == "background" || key == "bloom" || key == "strict_warnings" {
+            match v {
+                .Bool { value } => !value,
+                _ => false,
+            }
+        } else if key == "film_transparent" {
+            !sequence && {
+                match v {
+                    .Bool { value } => !value,
+                    _ => false,
+                }
+            }
+        } else if key == "denoise" {
+            match v {
+                .Bool { .. } => true,
+                _ => false,
+            }
+        } else {
+            false
+        }
+        if !supported {
+            let vtxt = ba_commands.jv.encode(v)
+            return .Err(te_nat_fallback("unsupported ${cmd} option ${key}=${vtxt}"))
+        }
+        ki = ki + 1u64
+    }
+    let raw_w = te_u32_from_i64(te_p_i64(p.clone(), "width", 1920i64))?
+    let raw_h = te_u32_from_i64(te_p_i64(p.clone(), "height", 1080i64))?
+    let pct = te_u32_from_i64(te_p_i64(p.clone(), "percentage", 100i64))?
+    if raw_w == 0u32 || raw_h == 0u32 || pct == 0u32 {
+        return .Err(te_nat_fail("invalid render dimensions"))
+    }
+    let sw_raw = raw_w.to_u64() * pct.to_u64() / 100u64
+    let sh_raw = raw_h.to_u64() * pct.to_u64() / 100u64
+    let sw = if sw_raw < 1u64 { 1u64 } else { sw_raw }
+    let sh = if sh_raw < 1u64 { 1u64 } else { sh_raw }
+    if sw > 4294967295u64 || sh > 4294967295u64 {
+        return .Err(te_nat_fail("out of range integral type conversion attempted"))
+    }
+    let w = sw.to_u32()
+    let h = sh.to_u32()
+    if w > 65536u32 || h > 65536u32 {
+        return .Err(te_nat_fallback("requested dimensions exceed the live worker limits"))
+    }
+    let samples = te_u32_from_i64(te_p_i64(p.clone(), "samples", 16i64))?
+    if samples == 0u32 {
+        return .Err(te_nat_fail("invalid sample count"))
+    }
+    let chunk_size = 10u64
+    let device_opt: Option<str> = match ba_commands.jv.get(p.clone(), "device") {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+    let device = te_resolve_cycles_device(binary.clone(), device_opt)
+    let denoise = te_bool_or(p.clone(), "denoise", false)
+    let samples_v = Vec.with_capacity<u32>(1u64)
+    samples_v.push(samples)
+    let config = ba_core.cycles_live.LiveConfig.new(binary.clone(), w, h, samples_v)
+        .with_device(device.clone())
+        .with_denoise(denoise)
+    let first_raw = te_p_i64(p.clone(), if sequence { "frame_start" } else { "frame" }, 1i64)
+    let first = te_i32_from_i64(first_raw)?
+    let last_default = if sequence { 250i64 } else { first.to_i64() }
+    let last = te_i32_from_i64(te_p_i64(p.clone(), "frame_end", last_default))?
+    let step_raw = te_p_i64(p.clone(), "frame_step", 1i64)
+    if step_raw < 0i64 {
+        return .Err(te_nat_fail("out of range integral type conversion attempted"))
+    }
+    if step_raw == 0i64 {
+        return .Err(te_nat_fail("invalid frame range"))
+    }
+    if first > last {
+        return .Err(te_nat_fail("invalid frame range"))
+    }
+    let step = step_raw.to_u64()
+    let fmt_val = te_pget(p.clone(), "file_format")
+    let path_val = te_pget(p.clone(), "path")
+    let mut_exr = false
+    if !sequence {
+        if fmt_val.as_str() is .Some(s) && s == "OPEN_EXR" {
+            mut_exr = true
+        } else if fmt_val.is_null() {
+            if path_val.as_str() is .Some(ps) {
+                if std.text.ends_with(std.text.ascii_lower_str(ps), ".exr") {
+                    mut_exr = true
+                }
+            }
+        }
+    }
+    let exr = mut_exr
+    if sequence {
+        let od = match te_pget(p.clone(), "out_dir").as_str() {
+            .Some(s) => s,
+            .None => "".clone(),
+        }
+        if od.len() == 0u64 {
+            return .Err(te_nat_fail("'out_dir' is required for render.sequence"))
+        }
+    }
+    let dir: str = match te_pget(p.clone(), "out_dir").as_str() {
+        .Some(s) => s,
+        .None => ".".clone(),
+    }
+    match studio.load_at(blend.clone(), .Some(first), config) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(te_nat_fail(ba_core.Error.format(e))),
+    }
+    let started = std.sys.Clock.now()
+    let frames_out = te_arr()
+    let chunks_out = te_arr()
+    let frames_vec = Vec.new<std.json.Value>()
+    let blank_frames = Vec.new<i32>()
+    let timings = Vec.new<(i32, f64)>()
+    let mut_all_black = 0u64
+    let mut_mark = started
+    let cur = first.to_i64()
+    let last_i = last.to_i64()
+    let step_i = step.to_i64()
+    while cur <= last_i {
+        let frame = cur.to_i32()
+        let path: str = if sequence {
+            let pad = ba_commands.jv.fmt_i32_pad(frame, 4u64)
+            ba_commands.path.join(dir.clone(), "frame_${pad}.png")
+        } else {
+            let raw_opt: Option<str> = match path_val.clone().as_str() {
+                .Some(s) => .Some(s),
+                .None => .None,
+            }
+            let still = te_resolve_still_path(raw_opt, frame, exr)?
+            if exr && te_path_contains_hash(still.clone()) {
+                return .Err(te_nat_fail("JPEG and EXR still paths cannot contain '#'."))
+            }
+            still
+        }
+        let image = match studio.next_frame_at(.Some(frame), frame != first) {
+            .Ok(img) => img,
+            .Err(e) => return .Err(te_nat_fail(ba_core.Error.format(e))),
+        }
+        if image.width != w || image.height != h || image.samples_done != samples {
+            return .Err(te_nat_fail("incorrect frame dimensions or sample count"))
+        }
+        let stats = try { ba_imaging.stats.compute_image_stats_from_pixels(w, h, image.rgba8.view_of(), ba_imaging.PngChannels.Rgba)? } catch { e => return .Err(te_nat_fail(e.message)) }
+        let render_ms = te_round2(image.elapsed_ms)
+        let (nbytes, sha_opt) = te_publish_frame(path.clone(), image, exr)?
+        let now = std.sys.Clock.now()
+        let interval_ms = (now - mut_mark).to_f64() / 1000000.0f64
+        mut_mark = now
+        if !sequence {
+            let first_render = !rendered_in
+            let cam_name = ""
+            let cam_source = ""
+            let auto_cam = false
+            match te_pget(p.clone(), "camera").as_str() {
+                .Some(c) => {
+                    cam_name = c
+                    cam_source = "override".clone()
+                }
+                .None => match camera {
+                    .Some(meta) => {
+                        cam_name = meta.name.clone()
+                        cam_source = meta.source.clone()
+                        auto_cam = meta.auto_selected
+                    }
+                    .None => {
+                        cam_name = "Camera".clone()
+                        cam_source = "scene".clone()
+                    }
+                },
+            }
+            if !exr {
+                match studio.snapshot() {
+                    .Some(snapshot) => {
+                        match ba_core.cam_sidecar.panel_from_snapshot(snapshot, .Some(cam_name.clone()), [0u32, 0u32, w, h]) {
+                            .Some(panel) => {
+                                let panels = Vec.with_capacity<ba_core.cam_sidecar.CamPanel>(1u64)
+                                panels.push(panel)
+                                let scene_path: Option<str> = match camera {
+                                    .Some(meta) => meta.scene_path.clone(),
+                                    .None => .None,
+                                }
+                                let sidecar = ba_core.cam_sidecar.CamSidecar {
+                                    version: ba_core.cam_sidecar.CAM_SIDECAR_VERSION,
+                                    width: w,
+                                    height: h,
+                                    scene_path: scene_path,
+                                    frame: frame,
+                                    panels: panels,
+                                }
+                                ba_core.cam_sidecar.write_cam_sidecar(path.clone(), sidecar)
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            let mut_warnings = te_renderer_warnings(studio)
+            if stats.width > 0u32 && stats.height > 0u32 && stats.max_luma == 0.0f32 {
+                mut_warnings.push(te_all_black_warning.clone())
+            }
+            let warnings_val = te_arr()
+            let wi = 0u64
+            while wi < mut_warnings.len() {
+                ba_commands.jv.push(mut warnings_val, ba_commands.jv.str_v(mut_warnings[wi].clone()))
+                wi = wi + 1u64
+            }
+            let res = te_obj()
+            ba_commands.jv.set(mut res, "path", ba_commands.jv.str_v(path.clone()))
+            ba_commands.jv.set(mut res, "frame", ba_commands.jv.i32_v(frame))
+            ba_commands.jv.set(mut res, "width", ba_commands.jv.u64_v(w.to_u64()))
+            ba_commands.jv.set(mut res, "height", ba_commands.jv.u64_v(h.to_u64()))
+            ba_commands.jv.set(mut res, "bytes", ba_commands.jv.u64_v(nbytes))
+            ba_commands.jv.set(mut res, "render_ms", ba_commands.jv.f64_v(render_ms))
+            ba_commands.jv.set(mut res, "first_render_in_session", ba_commands.jv.bool_v(first_render))
+            ba_commands.jv.set(mut res, "elapsed_ms", ba_commands.jv.f64_v(te_round2((std.sys.Clock.now() - started).to_f64() / 1000000.0f64)))
+            ba_commands.jv.set(mut res, "file_format", ba_commands.jv.str_v(if exr { "OPEN_EXR" } else { "PNG" }))
+            ba_commands.jv.set(mut res, "preset", ba_commands.jv.str_v("scene"))
+            ba_commands.jv.set(mut res, "engine", ba_commands.jv.str_v("CYCLES"))
+            ba_commands.jv.set(mut res, "device", ba_commands.jv.str_v(device.clone()))
+            ba_commands.jv.set(mut res, "samples", ba_commands.jv.u64_v(samples.to_u64()))
+            ba_commands.jv.set(mut res, "camera", ba_commands.jv.str_v(cam_name.clone()))
+            ba_commands.jv.set(mut res, "camera_source", ba_commands.jv.str_v(cam_source))
+            ba_commands.jv.set(mut res, "stats", te_image_stats_json(stats))
+            ba_commands.jv.set(mut res, "warnings", warnings_val)
+            if auto_cam {
+                ba_commands.jv.set(mut res, "auto_camera", ba_commands.jv.str_v(cam_name))
+            }
+            match sha_opt {
+                .Some(sha) => {
+                    let b0 = te_arr()
+                    ba_commands.jv.push(mut b0, ba_commands.jv.u64_v(0u64))
+                    ba_commands.jv.push(mut b0, ba_commands.jv.u64_v(0u64))
+                    ba_commands.jv.push(mut b0, ba_commands.jv.i64_v(w.to_i64() - 1i64))
+                    ba_commands.jv.push(mut b0, ba_commands.jv.i64_v(h.to_i64() - 1i64))
+                    let bounds = b0
+                    let canvas = te_arr()
+                    ba_commands.jv.push(mut canvas, ba_commands.jv.u64_v(w.to_u64()))
+                    ba_commands.jv.push(mut canvas, ba_commands.jv.u64_v(h.to_u64()))
+                    let border = te_arr()
+                    ba_commands.jv.push(mut border, ba_commands.jv.f64_v(0.0f64))
+                    ba_commands.jv.push(mut border, ba_commands.jv.f64_v(0.0f64))
+                    ba_commands.jv.push(mut border, ba_commands.jv.f64_v(1.0f64))
+                    ba_commands.jv.push(mut border, ba_commands.jv.f64_v(1.0f64))
+                    let rw = te_arr()
+                    ba_commands.jv.push(mut rw, ba_commands.jv.u64_v(0u64))
+                    ba_commands.jv.push(mut rw, ba_commands.jv.u64_v(0u64))
+                    ba_commands.jv.push(mut rw, ba_commands.jv.u64_v(w.to_u64()))
+                    ba_commands.jv.push(mut rw, ba_commands.jv.u64_v(h.to_u64()))
+                    ba_commands.jv.set(mut res, "canvas", canvas)
+                    ba_commands.jv.set(mut res, "border", border)
+                    ba_commands.jv.set(mut res, "render_window", rw)
+                    ba_commands.jv.set(mut res, "dataWindow", bounds.clone())
+                    ba_commands.jv.set(mut res, "displayWindow", bounds)
+                    ba_commands.jv.set(mut res, "sha256", ba_commands.jv.str_v(sha))
+                }
+                .None => {}
+            }
+            return .Ok((res, true))
+        }
+        if stats.is_blank {
+            blank_frames.push(frame)
+        }
+        if stats.width > 0u32 && stats.height > 0u32 && stats.max_luma == 0.0f32 {
+            mut_all_black = mut_all_black + 1u64
+        }
+        timings.push((frame, interval_ms))
+        let row = te_obj()
+        ba_commands.jv.set(mut row, "frame", ba_commands.jv.i32_v(frame))
+        ba_commands.jv.set(mut row, "path", ba_commands.jv.str_v(path))
+        ba_commands.jv.set(mut row, "mean_luma", ba_commands.jv.f32_v(stats.mean_luma))
+        ba_commands.jv.set(mut row, "clipped_pct", ba_commands.jv.f32_v(stats.clipped_pct))
+        ba_commands.jv.set(mut row, "is_blank", ba_commands.jv.bool_v(stats.is_blank))
+        frames_vec.push(row)
+        if step_i > last_i - cur {
+            cur = last_i + 1i64
+        } else {
+            cur = cur + step_i
+        }
+    }
+    let chunk_intervals = Vec.new<Vec<f64>>()
+    let ti = 0u64
+    while ti < timings.len() {
+        let end_i = if ti + chunk_size < timings.len() { ti + chunk_size } else { timings.len() }
+        let intervals = Vec.with_capacity<f64>(end_i - ti)
+        let ci = ti
+        let mut_sum = 0.0f64
+        while ci < end_i {
+            let ms = timings[ci].1
+            intervals.push(ms)
+            mut_sum += ms
+            ci = ci + 1u64
+        }
+        let chunk = te_obj()
+        ba_commands.jv.set(mut chunk, "frame_start", ba_commands.jv.i32_v(timings[ti].0))
+        ba_commands.jv.set(mut chunk, "frame_end", ba_commands.jv.i32_v(timings[end_i - 1u64].0))
+        ba_commands.jv.set(mut chunk, "frame_count", ba_commands.jv.u64_v(end_i - ti))
+        ba_commands.jv.set(mut chunk, "elapsed_ms", ba_commands.jv.f64_v(te_round2(mut_sum)))
+        if intervals.len() > 0u64 {
+            ba_commands.jv.set(mut chunk, "first_frame_ms", ba_commands.jv.f64_v(te_round2(intervals[0])))
+        } else {
+            ba_commands.jv.set(mut chunk, "first_frame_ms", .Null)
+        }
+        ba_commands.jv.push(mut chunks_out, chunk)
+        chunk_intervals.push(move intervals)
+        ti = end_i
+    }
+    let timing = te_frame_timing(chunk_intervals)
+    let first_render = !rendered_in
+    let mut_warnings = te_renderer_warnings(studio)
+    if blank_frames.len() > 0u64 && mut_all_black > 0u64 {
+        mut_warnings.push("all_black: ${mut_all_black} rendered frame(s) are completely black (max_luma == 0); check scene lights, world/sky illumination, camera aim/clipping, and occlusion.")
+    }
+    let frames_val = te_arr()
+    let fi = 0u64
+    while fi < frames_vec.len() {
+        ba_commands.jv.push(mut frames_val, frames_vec[fi].clone())
+        fi = fi + 1u64
+    }
+    let warnings_val = te_arr()
+    let wi = 0u64
+    while wi < mut_warnings.len() {
+        ba_commands.jv.push(mut warnings_val, ba_commands.jv.str_v(mut_warnings[wi].clone()))
+        wi = wi + 1u64
+    }
+    let res_arr = ba_commands.jv.u32_list_v([raw_w, raw_h, pct])
+    let reuse = te_obj()
+    ba_commands.jv.set(mut reuse, "enabled", ba_commands.jv.bool_v(false))
+    ba_commands.jv.set(mut reuse, "reason", ba_commands.jv.str_v("frame_store_disabled"))
+    let res = te_obj()
+    ba_commands.jv.set(mut res, "out_dir", ba_commands.jv.str_v(dir.clone()))
+    ba_commands.jv.set(mut res, "frames_rendered", ba_commands.jv.u64_v(frames_vec.len()))
+    ba_commands.jv.set(mut res, "frame_count", ba_commands.jv.u64_v(frames_vec.len()))
+    ba_commands.jv.set(mut res, "chunk_size", ba_commands.jv.u64_v(chunk_size))
+    ba_commands.jv.set(mut res, "engine", ba_commands.jv.str_v("CYCLES"))
+    ba_commands.jv.set(mut res, "samples", ba_commands.jv.u64_v(samples.to_u64()))
+    ba_commands.jv.set(mut res, "resolution", res_arr)
+    ba_commands.jv.set(mut res, "device", ba_commands.jv.str_v(device))
+    ba_commands.jv.set(mut res, "first_frame_ms", timing.0.clone())
+    ba_commands.jv.set(mut res, "steady_frame_ms", timing.1.clone())
+    ba_commands.jv.set(mut res, "warmup_ms", timing.2.clone())
+    ba_commands.jv.set(mut res, "first_render_in_session", ba_commands.jv.bool_v(first_render))
+    ba_commands.jv.set(mut res, "elapsed_ms", ba_commands.jv.f64_v(te_round2((std.sys.Clock.now() - started).to_f64() / 1000000.0f64)))
+    ba_commands.jv.set(mut res, "frame_reuse", reuse)
+    if te_bool_or(p.clone(), "detail", false) {
+        ba_commands.jv.set(mut res, "frames", frames_val)
+        ba_commands.jv.set(mut res, "chunks", chunks_out)
+        ba_commands.jv.set(mut res, "video_path", .Null)
+        ba_commands.jv.set(mut res, "warnings", warnings_val)
+    } else {
+        if blank_frames.len() > 0u64 {
+            let bf = te_arr()
+            let bi = 0u64
+            while bi < blank_frames.len() {
+                ba_commands.jv.push(mut bf, ba_commands.jv.i32_v(blank_frames[bi]))
+                bi = bi + 1u64
+            }
+            ba_commands.jv.set(mut res, "blank_frames", bf)
+        }
+        if mut_warnings.len() > 0u64 {
+            ba_commands.jv.set(mut res, "warnings", warnings_val)
+        }
+        let detail_params = p.clone()
+        ba_commands.jv.set(mut detail_params, "detail", ba_commands.jv.bool_v(true))
+        let more = te_obj()
+        ba_commands.jv.set(mut more, "omitted", ba_commands.jv.str_v("the per-frame rows (frame, path, luminance) and the per-chunk timings"))
+        ba_commands.jv.set(mut more, "command", ba_commands.jv.str_v("render.sequence"))
+        ba_commands.jv.set(mut more, "params", detail_params)
+        ba_commands.jv.set(mut res, "more", more)
+    }
+    .Ok((res, true))
+}
+
+priv fn te_renderers_load() -> te_RendererTable needs { HostOs } {
+    match ba_host.slot_take<te_RendererTable>(ba_host.SLOT_STUDIO_RENDERERS) {
+        .Some(t) => t,
+        .None => te_RendererTable { next: 1u64, entries: Vec.new<(u64, bool)>() },
+    }
+}
+
+priv fn te_renderers_store(move t: te_RendererTable) needs { HostOs } {
+    let _ = ba_host.slot_put<te_RendererTable>(ba_host.SLOT_STUDIO_RENDERERS, move t)
+}
+
+priv fn te_json_fallback_reply(fallback: bool, message: str) -> Vec<u8> {
+    let o = te_obj()
+    ba_commands.jv.set(mut o, "fallback", ba_commands.jv.bool_v(fallback))
+    ba_commands.jv.set(mut o, "message", ba_commands.jv.str_v(message))
+    te_json_bytes(o)
+}
+
+pub fn native_frame_op(payload: [u8]) -> (i32, Vec<u8>, str)
+    needs { HostOs, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.FsSys, ba_core.CoreOs } {
+    let sub = match te_read_u8(payload) {
+        .Ok(s) => s,
+        .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+    }
+    if sub == 1u8 {
+        let table = te_renderers_load()
+        let handle = table.next
+        table.entries.push((handle, false))
+        table.next = handle + 1u64
+        te_renderers_store(move table)
+        return (0i32, ba_host.u64_le_bytes(handle), "")
+    }
+    if sub == 2u8 {
+        let handle = match te_read_u64_le(payload, 1u64) {
+            .Ok(v) => v,
+            .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+        }
+        let (req_b, _off3) = match te_read_lp(payload, 9u64) {
+            .Ok(v) => v,
+            .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+        }
+        let req = match te_json_parse(req_b) {
+            .Ok(v) => v,
+            .Err(e) => return (1i32, te_json_fallback_reply(false, "invalid renderer request: ${e}"), ""),
+        }
+        if !req.is_object() {
+            return (1i32, te_json_fallback_reply(false, "renderer request must be a JSON object"), "")
+        }
+        let blend = match ba_commands.jv.str_at(req.clone(), "blend") {
+            .Some(s) => s,
+            .None => return (1i32, te_json_fallback_reply(false, "renderer request requires 'blend'"), ""),
+        }
+        let cmd = match ba_commands.jv.str_at(req.clone(), "cmd") {
+            .Some(s) => s,
+            .None => "render.frame".clone(),
+        }
+        let params = match ba_commands.jv.get(req.clone(), "params") {
+            .Some(v) => v,
+            .None => te_obj(),
+        }
+        let camera_opt: Option<te_CameraMeta> = match ba_commands.jv.get(req.clone(), "camera") {
+            .None => .None,
+            .Some(v) => {
+                if v.is_null() {
+                    .None
+                } else {
+                    match te_parse_camera_meta(v) {
+                        .Ok(c) => .Some(c),
+                        .Err(e) => return (1i32, te_json_fallback_reply(false, "invalid camera metadata: ${e}"), ""),
+                    }
+                }
+            }
+        }
+        let table = te_renderers_load()
+        let idx = 0u64
+        let found = false
+        while idx < table.entries.len() {
+            if table.entries[idx].0 == handle {
+                found = true
+                break
+            }
+            idx = idx + 1u64
+        }
+        if !found {
+            te_renderers_store(move table)
+            return (1i32, te_json_fallback_reply(false, "unknown renderer handle ${handle}"), "")
+        }
+        let binary_opt: Option<str> = match ba_commands.jv.get(req.clone(), "binary") {
+            .Some(x) => match x.as_str() {
+                .Some(s) => if s.len() > 0u64 { .Some(s) } else { .None },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let binary = match binary_opt {
+            .Some(b) => b,
+            .None => match te_worker() {
+                .Ok(.Some(p)) => p,
+                .Ok(.None) => {
+                    te_renderers_store(move table)
+                    return (1i32, te_json_fallback_reply(true, "Cycles worker unavailable"), "")
+                }
+                .Err(e) => {
+                    te_renderers_store(move table)
+                    return (1i32, te_json_fallback_reply(true, e), "")
+                }
+            },
+        }
+        let rendered_prev = table.entries[idx].1
+        let studio = ba_core.cycles_live.StudioRenderer.default()
+        let outcome = te_renderer_run(mut studio, rendered_prev, binary, blend, cmd, params, camera_opt)
+        match outcome {
+            .Ok(pair) => {
+                table.entries[idx].1 = pair.1
+                te_renderers_store(move table)
+                (0i32, te_json_bytes(pair.0), "")
+            }
+            .Err(e) => {
+                te_renderers_store(move table)
+                (1i32, te_json_fallback_reply(e.fallback, e.message), "")
+            }
+        }
+    }
+    if sub == 3u8 {
+        let handle = match te_read_u64_le(payload, 1u64) {
+            .Ok(v) => v,
+            .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+        }
+        let table = te_renderers_load()
+        let kept = Vec.with_capacity<(u64, bool)>(table.entries.len())
+        let i = 0u64
+        while i < table.entries.len() {
+            if table.entries[i].0 != handle {
+                kept.push((table.entries[i].0, table.entries[i].1))
+            }
+            i = i + 1u64
+        }
+        table.entries = kept
+        te_renderers_store(move table)
+        return (0i32, Vec.new<u8>(), "")
+    }
+    if sub == 4u8 {
+        let worker_path: Option<str> = .None
+        let ocio_path: Option<str> = .None
+        match te_worker() {
+            .Ok(.Some(path)) => {
+                worker_path = .Some(path.clone())
+                ocio_path = ba_core.cycles_live.resolve_ocio_config(path, te_bundled_dirs())
+            }
+            _ => {}
+        }
+        let out = te_obj()
+        ba_commands.jv.set(mut out, "worker", ba_commands.jv.opt_str_v(worker_path))
+        ba_commands.jv.set(mut out, "ocio", ba_commands.jv.opt_str_v(ocio_path))
+        return (0i32, te_json_bytes(out), "")
+    }
+    if sub == 5u8 {
+        let (params_b, _off2) = match te_read_lp(payload, 1u64) {
+            .Ok(v) => v,
+            .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+        }
+        let params = match te_json_parse(params_b) {
+            .Ok(v) => v,
+            .Err(e) => {
+                let err = ba_core.engine_abi.CommandError.new(
+                    ba_core.engine_abi.ErrorCode.ValidationError,
+                    "invalid JSON: ${e}",
+                )
+                let body = te_nat_command_error_json(err)
+                return (1i32, te_json_bytes(body), "")
+            },
+        }
+        match ba_core.lasso.run_standalone_lasso(params, .None) {
+            .Ok(value) => return (0i32, te_json_bytes(value), ""),
+            .Err(err) => {
+                let body = te_nat_command_error_json(err)
+                return (1i32, te_json_bytes(body), "")
+            }
+        }
+    }
+    let msg = "unknown RT_NATIVE_FRAME_OP subopcode ${sub}"
+    (-1i32, Vec.new<u8>(), move msg)
+}
+
+// ---------------------------------------------------------------------------
+// 59 RT_REMOTE_BUNDLE_OP helpers
+// ---------------------------------------------------------------------------
+
+priv fn te_spec_strings(v: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match ba_commands.jv.get(v, key) {
+        .Some(.List { items }) => {
+            let i = 0u64
+            while i < items.len() {
+                if items[i].as_str() is .Some(s) {
+                    out.push(s)
+                }
+                i = i + 1u64
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn te_spec_opt_u32(v: std.json.Value, key: str) -> Result<Option<u32>, str> {
+    match ba_commands.jv.get(v, key) {
+        .None => .Ok(.None),
+        .Some(x) => {
+            if x.is_null() {
+                return .Ok(.None)
+            }
+            match x.as_u64() {
+                .Some(n) => {
+                    if n > 4294967295u64 {
+                        return .Err("remote bundle ${key} expects a u32")
+                    }
+                    .Ok(.Some(n.to_u32()))
+                }
+                .None => .Err("remote bundle ${key} expects a u32"),
+            }
+        }
+    }
+}
+
+priv fn te_spec_bool_opt(v: std.json.Value, key: str) -> Option<bool> {
+    match ba_commands.jv.get(v, key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn te_spec_preferred_seeder(v: std.json.Value) -> Result<Option<ba_farm.Hash32>, str> {
+    match ba_commands.jv.get(v, "preferred_seeder") {
+        .None => .Ok(.None),
+        .Some(x) => {
+            if x.is_null() {
+                return .Ok(.None)
+            }
+            if x.as_str() is .Some(s) {
+                match te_hex32(s) {
+                    .Some(raw) => return .Ok(.Some(ba_farm.Hash32 { raw: raw })),
+                    .None => return .Err("preferred_seeder must be 32-byte hex or array"),
+                }
+            }
+            if x.is_array() {
+                let items = ba_commands.jv.items(x)
+                if items.len() != 32u64 {
+                    return .Err("preferred_seeder must be 32-byte hex or array")
+                }
+                let raw = [0u8; 32]
+                let i = 0u64
+                while i < 32u64 {
+                    let n = match items[i].as_u64() { .Some(n) => n, .None => 256u64 }
+                    if n > 255u64 {
+                        return .Err("preferred_seeder bytes must be 0..=255")
+                    }
+                    raw[i] = n.to_u8()
+                    i = i + 1u64
+                }
+                return .Ok(.Some(ba_farm.Hash32 { raw: raw }))
+            }
+            .Err("preferred_seeder must be 32-byte hex or array")
+        }
+    }
+}
+
+priv fn te_parse_ext_prov(v: std.json.Value) -> Result<ba_farm.ExtProvenance, str> {
+    if !v.is_object() {
+        return .Err("invalid type: expected a map")
+    }
+    let id = match ba_commands.jv.str_at(v, "id") {
+        .Some(s) => s,
+        .None => return .Err("missing field `id`"),
+    }
+    let version = ba_commands.jv.str_at(v, "version") ?? ""
+    let eval_ids = te_spec_strings(v, "eval_ids")
+    let source = ba_commands.jv.str_at(v, "source") ?? ""
+    let repository = ba_commands.jv.str_at(v, "repository") ?? ""
+    let commit = ba_commands.jv.str_at(v, "commit") ?? ""
+    let blake3: Option<ba_farm.Hash32> = .None
+    match ba_commands.jv.get(v, "blake3") {
+        .Some(x) => {
+            if !x.is_null() {
+                if !x.is_array() {
+                    return .Err("invalid type: expected an array of 32 bytes for `blake3`")
+                }
+                let items = ba_commands.jv.items(x)
+                if items.len() != 32u64 {
+                    return .Err("invalid length for `blake3`, expected 32 bytes")
+                }
+                let raw = [0u8; 32]
+                let i = 0u64
+                while i < 32u64 {
+                    let n = match items[i].as_u64() { .Some(n) => n, .None => 256u64 }
+                    if n > 255u64 {
+                        return .Err("invalid value for `blake3` byte")
+                    }
+                    raw[i] = n.to_u8()
+                    i = i + 1u64
+                }
+                blake3 = .Some(ba_farm.Hash32 { raw: raw })
+            }
+        }
+        .None => {}
+    }
+    let releases = Vec.new<ba_farm.ExtRelease>()
+    match ba_commands.jv.get(v, "releases") {
+        .Some(x) => {
+            if !x.is_null() {
+                if !x.is_object() {
+                    return .Err("invalid type: expected a map for `releases`")
+                }
+                let ks = ba_commands.jv.keys_sorted(x)
+                let i = 0u64
+                while i < ks.len() {
+                    let target = ks[i].clone()
+                    let url = match ba_commands.jv.str_at(x, target.clone()) {
+                        .Some(u) => u,
+                        .None => return .Err("invalid type: expected a string for `releases` value"),
+                    }
+                    releases.push(ba_farm.ExtRelease { target: target, url: url })
+                    i = i + 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    .Ok(ba_farm.ExtProvenance {
+        id: id,
+        version: version,
+        eval_ids: eval_ids,
+        source: source,
+        repository: repository,
+        commit: commit,
+        blake3: blake3,
+        releases: releases,
+    })
+}
+
+priv fn te_parse_ext_spec(v: std.json.Value) -> Result<ba_farm.ExtSpec, str> {
+    if !v.is_object() {
+        return .Err("invalid type: expected a map")
+    }
+    let required = Vec.new<ba_farm.ExtRequirement>()
+    match ba_commands.jv.get(v, "required") {
+        .Some(x) => {
+            if !x.is_null() {
+                if !x.is_array() {
+                    return .Err("invalid type: expected a sequence for `required`")
+                }
+                let items = ba_commands.jv.items(x)
+                let i = 0u64
+                while i < items.len() {
+                    let item = items[i].clone()
+                    if !item.is_object() {
+                        return .Err("invalid type: expected a map in `required`")
+                    }
+                    let id = match ba_commands.jv.str_at(item, "id") {
+                        .Some(s) => s,
+                        .None => return .Err("missing field `id`"),
+                    }
+                    let eval_ids = te_spec_strings(item, "eval_ids")
+                    let provenance: Option<ba_farm.ExtProvenance> = .None
+                    match ba_commands.jv.get(item, "provenance") {
+                        .Some(p) => {
+                            if !p.is_null() {
+                                provenance = .Some(te_parse_ext_prov(p.clone())?)
+                            }
+                        }
+                        .None => {}
+                    }
+                    required.push(ba_farm.ExtRequirement {
+                        id: id,
+                        eval_ids: eval_ids,
+                        provenance: provenance,
+                    })
+                    i = i + 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    let sources = Vec.new<ba_farm.ExtSource>()
+    match ba_commands.jv.get(v, "sources") {
+        .Some(x) => {
+            if !x.is_null() {
+                if !x.is_array() {
+                    return .Err("invalid type: expected a sequence for `sources`")
+                }
+                let items = ba_commands.jv.items(x)
+                let i = 0u64
+                while i < items.len() {
+                    let item = items[i].clone()
+                    if !item.is_object() {
+                        return .Err("invalid type: expected a map in `sources`")
+                    }
+                    let id = match ba_commands.jv.str_at(item, "id") {
+                        .Some(s) => s,
+                        .None => return .Err("missing field `id`"),
+                    }
+                    let source = match ba_commands.jv.str_at(item, "source") {
+                        .Some(s) => s,
+                        .None => return .Err("missing field `source`"),
+                    }
+                    let target: Option<str> = match ba_commands.jv.get(item, "target") {
+                        .Some(tv) => {
+                            if tv.is_null() {
+                                .None
+                            } else {
+                                match tv.as_str() {
+                                    .Some(s) => .Some(s),
+                                    .None => return .Err("invalid type: expected a string for `target`"),
+                                }
+                            }
+                        }
+                        .None => .None,
+                    }
+                    sources.push(ba_farm.ExtSource { id: id, source: source, target: target })
+                    i = i + 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    let bake_actors = te_bool_or(v, "bake_actors", false)
+    .Ok(ba_farm.ExtSpec { required: required, sources: sources, bake_actors: bake_actors })
+}
+
+priv fn te_parse_remote_args(v: std.json.Value) -> Result<Vec<(str, str)>, str> {
+    let out = Vec.new<(str, str)>()
+    match ba_commands.jv.get(v, "args") {
+        .None => {}
+        .Some(x) => {
+            if x.is_null() {
+                return .Ok(move out)
+            }
+            if x.is_array() {
+                let items = ba_commands.jv.items(x)
+                let i = 0u64
+                while i < items.len() {
+                    let item = items[i].clone()
+                    if item.is_array() {
+                        let pair = ba_commands.jv.items(item)
+                        if pair.len() != 2u64 {
+                            return .Err("remote bundle args must be pairs or maps")
+                        }
+                        let k = match pair[0].as_str() {
+                            .Some(s) => s,
+                            .None => return .Err("remote bundle args pair key must be a string"),
+                        }
+                        let val = match pair[1].as_str() {
+                            .Some(s) => s,
+                            .None => return .Err("remote bundle args pair value must be a string"),
+                        }
+                        out.push((k, val))
+                    } else if item.is_object() {
+                        let ks = ba_commands.jv.keys_sorted(item)
+                        let j = 0u64
+                        while j < ks.len() {
+                            let k = ks[j].clone()
+                            let val = match ba_commands.jv.str_at(item, k.clone()) {
+                                .Some(s) => s,
+                                .None => return .Err("remote bundle args value must be a string"),
+                            }
+                            out.push((k, val))
+                            j = j + 1u64
+                        }
+                    } else {
+                        return .Err("remote bundle args must be pairs or maps")
+                    }
+                    i = i + 1u64
+                }
+                return .Ok(move out)
+            }
+            if x.is_object() {
+                let ks = ba_commands.jv.keys_sorted(x)
+                let i = 0u64
+                while i < ks.len() {
+                    let k = ks[i].clone()
+                    let val = match ba_commands.jv.str_at(x, k.clone()) {
+                        .Some(s) => s,
+                        .None => return .Err("remote bundle args value must be a string"),
+                    }
+                    out.push((k, val))
+                    i = i + 1u64
+                }
+                return .Ok(move out)
+            }
+            return .Err("remote bundle args must be an array or object")
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn te_parse_remote_spec(value: std.json.Value) -> Result<ba_farm.RemoteRunSpec, str> {
+    if !value.is_object() {
+        return .Err("remote bundle spec must be a JSON object")
+    }
+    let entry_mode: ba_farm.EntryMode = .Code
+    match ba_commands.jv.get(value, "entry_mode") {
+        .None => {}
+        .Some(x) => {
+            if !x.is_null() {
+                if x.as_str() is .Some(s) {
+                    if s == "path" || s == "Path" || s == "PATH" {
+                        entry_mode = .Path
+                    } else if s == "code" || s == "Code" || s == "CODE" {
+                        entry_mode = .Code
+                    } else {
+                        return .Err("unknown remote-run entry mode ${s}")
+                    }
+                } else if x.is_number() {
+                    let n = match x.as_u64() {
+                        .Some(v) => v,
+                        .None => return .Err("unknown remote-run entry mode"),
+                    }
+                    if n > 255u64 {
+                        return .Err("unknown remote-run entry mode")
+                    }
+                    match ba_farm.EntryMode.from_u8(n.to_u8()) {
+                        .Some(m) => entry_mode = m,
+                        .None => return .Err("unknown remote-run entry mode ${n}"),
+                    }
+                } else {
+                    return .Err("remote-run entry_mode must be string or integer")
+                }
+            }
+        }
+    }
+    let frames = Vec.new<i32>()
+    match ba_commands.jv.get(value, "frames") {
+        .Some(.List { items }) => {
+            let i = 0u64
+            while i < items.len() {
+                if items[i].as_i64() is .Some(raw) {
+                    if raw >= -2147483648i64 && raw <= 2147483647i64 {
+                        frames.push(raw.to_i32())
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        _ => {}
+    }
+    let args = te_parse_remote_args(value)?
+    let width = te_spec_opt_u32(value, "width")?
+    let height = te_spec_opt_u32(value, "height")?
+    let samples = te_spec_opt_u32(value, "samples")?
+    let seeder = te_spec_preferred_seeder(value)?
+    let extensions: ba_farm.ExtSpec = match ba_commands.jv.get(value, "extensions") {
+        .None => ba_farm.ExtSpec.empty(),
+        .Some(x) => {
+            if x.is_null() {
+                ba_farm.ExtSpec.empty()
+            } else {
+                match te_parse_ext_spec(x) {
+                    .Ok(e) => e,
+                    .Err(msg) => return .Err("remote bundle extensions: ${msg}"),
+                }
+            }
+        }
+    }
+    .Ok(ba_farm.RemoteRunSpec {
+        session_id: ba_commands.jv.str_at(value, "session_id") ?? "",
+        keep_session: te_bool_or(value, "keep_session", false),
+        reset: te_bool_or(value, "reset", false),
+        entry_mode: entry_mode,
+        entry: ba_commands.jv.str_at(value, "entry") ?? "",
+        rel_cwd: ba_commands.jv.str_at(value, "rel_cwd") ?? "",
+        inputs: te_spec_strings(value, "inputs"),
+        args: args,
+        denoise: te_bool_or(value, "denoise", true),
+        include_qa: te_bool_or(value, "include_qa", true),
+        bake_actors: te_bool_or(value, "bake_actors", false),
+        frames: frames,
+        width: width,
+        height: height,
+        samples: samples,
+        file_format: ba_commands.jv.str_at(value, "file_format"),
+        film_transparent: te_spec_bool_opt(value, "film_transparent"),
+        engine: ba_commands.jv.str_at(value, "engine"),
+        preferred_seeder: seeder,
+        require_preferred_seeder: te_bool_or(value, "require_preferred_seeder", false),
+        provider: ba_commands.jv.str_at(value, "provider") ?? "",
+        preset: ba_commands.jv.str_at(value, "preset") ?? "",
+        volume_id: ba_commands.jv.str_at(value, "volume_id") ?? "",
+        extensions: extensions,
+    })
+}
+
+pub fn remote_bundle_op(payload: [u8]) -> (i32, Vec<u8>, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let sub = match te_read_u8(payload) {
+        .Ok(s) => s,
+        .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+    }
+    if sub != 1u8 {
+        let msg = "unknown RT_REMOTE_BUNDLE_OP subopcode ${sub}"
+        return (-1i32, Vec.new<u8>(), move msg)
+    }
+    let (json_b, _off) = match te_read_lp(payload, 1u64) {
+        .Ok(v) => v,
+        .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+    }
+    let value = match te_json_parse(json_b) {
+        .Ok(v) => v,
+        .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+    }
+    if !value.is_object() {
+        return (-1i32, Vec.new<u8>(), "RT_REMOTE_BUNDLE_OP params must be a JSON object".clone())
+    }
+    let script = match ba_commands.jv.str_at(value, "script") {
+        .Some(s) => s,
+        .None => return (-1i32, Vec.new<u8>(), "RT_REMOTE_BUNDLE_OP requires 'script'".clone()),
+    }
+    let inline_code: Option<str> = match ba_commands.jv.get(value, "inline_code") {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+    let work_cwd = match ba_commands.jv.str_at(value, "work_cwd") {
+        .Some(s) => s,
+        .None => match ba_commands.path.cwd() {
+            .Ok(c) => c,
+            .Err(_) => ".".clone(),
+        },
+    }
+    let asset_root: Option<str> = match ba_commands.jv.get(value, "asset_root") {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+    let inputs = te_spec_strings(value, "inputs")
+    let out_path = match ba_commands.jv.str_at(value, "out_path") {
+        .Some(s) => s,
+        .None => return (-1i32, Vec.new<u8>(), "RT_REMOTE_BUNDLE_OP requires 'out_path'".clone()),
+    }
+    let spec_value = match ba_commands.jv.get(value, "spec") {
+        .Some(x) => x,
+        .None => te_obj(),
+    }
+    let spec = match te_parse_remote_spec(spec_value) {
+        .Ok(s) => s,
+        .Err(e) => return (1i32, Vec.new<u8>(), move e),
+    }
+    let packed = match ba_commands.remote_bundle.pack_input_bundle(ba_commands.remote_bundle.PackInput {
+        script: script,
+        inline_code: inline_code,
+        work_cwd: work_cwd,
+        asset_root: asset_root,
+        inputs: inputs,
+        spec: spec,
+        out_path: out_path.clone(),
+    }) {
+        .Ok(p) => p,
+        .Err(e) => {
+            let msg = match e.fix_hint {
+                .Some(h) => if h.len() > 0u64 { "${e.message} | fix: ${h}" } else { e.message.clone() },
+                .None => e.message.clone(),
+            }
+            return (1i32, Vec.new<u8>(), move msg)
+        },
+    }
+    let spec_le = match ba_commands.farm_abi.remote_run.encode_spec_le(packed.spec) {
+        .Ok(v) => v,
+        .Err(e) => return (1i32, Vec.new<u8>(), move e),
+    }
+    let names = te_arr()
+    let ni = 0u64
+    while ni < packed.files.len() {
+        let name = packed.files[ni].clone()
+        ba_commands.jv.push(mut names, ba_commands.jv.str_v(name))
+        ni = ni + 1u64
+    }
+    let out = te_obj()
+    ba_commands.jv.set(mut out, "bundle_path", ba_commands.jv.str_v(out_path))
+    ba_commands.jv.set(mut out, "bytes", ba_commands.jv.u64_v(packed.bundle_bytes))
+    ba_commands.jv.set(mut out, "files", ba_commands.jv.u64_v(packed.file_count))
+    ba_commands.jv.set(mut out, "file_names", names)
+    let b64 = ba_commands.jv.base64_encode(spec_le)
+    ba_commands.jv.set(mut out, "spec_b64", ba_commands.jv.str_v(b64))
+    (0i32, te_json_bytes(out), "")
+}
+
+// ---------------------------------------------------------------------------
+// 62 RT_ENGINE_SNAPSHOT
+// ---------------------------------------------------------------------------
+
+priv fn te_fresh_state() -> ba_commands.state.SessionState needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let st = ba_commands.state.SessionState.new_in_path("", "", now)
+    st.last_work_ns = now
+    st
+}
+
+pub fn engine_snapshot(payload: [u8]) -> (i32, Vec<u8>, str)
+    needs { HostOs, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
+    let sub = match te_read_u8(payload) {
+        .Ok(s) => s,
+        .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+    }
+    if sub == 1u8 {
+        let (json_b, _off) = match te_read_lp(payload, 1u64) {
+            .Ok(v) => v,
+            .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+        }
+        let cfg_val = match te_json_parse(json_b) {
+            .Ok(v) => v,
+            .Err(e) => return (1i32, Vec.new<u8>(), move e),
+        }
+        let cfg = match ba_protocol.BaConfig.from_json_value(cfg_val) {
+            .Ok(c) => c,
+            .Err(e) => return (1i32, Vec.new<u8>(), move e),
+        }
+        let state = te_fresh_state()
+        let params = te_obj()
+        match ba_commands.handlers.config.get_result(cfg, state, params) {
+            .Ok(value) => return (0i32, te_json_bytes(value), ""),
+            .Err(e) => return (1i32, Vec.new<u8>(), e.message.clone()),
+        }
+    }
+    if sub == 2u8 {
+        let state = te_fresh_state()
+        let cfg = ba_protocol.BaConfig.default()
+        let value = ba_commands.handlers.gpu.queue_status(cfg, state)
+        return (0i32, te_json_bytes(value), "")
+    }
+    if sub == 3u8 {
+        let (cmd_b, off2) = match te_read_lp(payload, 1u64) {
+            .Ok(v) => v,
+            .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+        }
+        let (params_b, _off3) = match te_read_lp(payload, off2) {
+            .Ok(v) => v,
+            .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+        }
+        let cmd = match (try std.text.from_utf8(cmd_b)) {
+            .Ok(s) => s,
+            .Err(e) => return (-1i32, Vec.new<u8>(), "invalid UTF-8 argument: ${e}"),
+        }
+        let params = match te_json_parse(params_b) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                let err = ba_core.engine_abi.CommandError.new(
+                    ba_core.engine_abi.ErrorCode.ParseError,
+                    "invalid JSON: ${msg}",
+                )
+                let body = te_core_error_body_json(err)
+                let bytes = te_json_bytes(body)
+                let out = Vec.new<u8>()
+                out.push_byte(2u8)
+                te_push_lp_bytes(mut out, bytes)
+                return (0i32, move out, "")
+            },
+        }
+        let clean_opt: Option<std.json.Value> = .None
+        let err_opt: Option<ba_core.engine_abi.CommandError> = .None
+        if cmd == "program.run" {
+            match ba_commands.handlers.blood.validate(params) {
+                .Ok(clean) => {
+                    let pair = ba_commands.handlers.jobs.extract_job_options(clean)
+                    clean_opt = .Some(pair.1)
+                }
+                .Err(e) => err_opt = .Some(te_proto_error_to_core(e)),
+            }
+        } else if cmd == "spatial.visual_diff" || cmd == "diff.visual" {
+            match ba_commands.core.spatial.visual_diff.validate(params) {
+                .Ok(clean) => {
+                    let pair = ba_commands.handlers.jobs.extract_job_options(clean)
+                    clean_opt = .Some(pair.1)
+                }
+                .Err(e) => err_opt = .Some(te_proto_error_to_core(e)),
+            }
+        } else if ba_commands.handlers.ext_v2.is_ext_v2_command(cmd) {
+            let pair = ba_commands.handlers.jobs.extract_job_options(params)
+            clean_opt = .Some(pair.1)
+        } else {
+            let hr = ba_commands.HandlerRegistry.new()
+            if !hr.handles(cmd) {
+                err_opt = .Some(ba_core.engine_abi.CommandError.new(
+                    ba_core.engine_abi.ErrorCode.UnknownCommand,
+                    "Handler not registered for '${cmd}'",
+                ))
+            }
+        }
+        let out = Vec.new<u8>()
+        match clean_opt {
+            .Some(clean) => {
+                out.push_byte(1u8)
+                let bytes = te_json_bytes(clean)
+                te_push_lp_bytes(mut out, bytes)
+            }
+            .None => match err_opt {
+                .Some(e) => {
+                    out.push_byte(2u8)
+                    let body = te_core_error_body_json(e)
+                    let bytes = te_json_bytes(body)
+                    te_push_lp_bytes(mut out, bytes)
+                }
+                .None => out.push_byte(0u8),
+            },
+        }
+        return (0i32, move out, "")
+    }
+    if sub == 4u8 {
+        let (status_b, _off2) = match te_read_lp(payload, 1u64) {
+            .Ok(v) => v,
+            .Err(e) => return (-1i32, Vec.new<u8>(), move e),
+        }
+        let status = match te_json_parse(status_b) {
+            .Ok(v) => v,
+            .Err(msg) => return (1i32, Vec.new<u8>(), "invalid status JSON: ${msg}"),
+        }
+        let gpu_enabled = match ba_commands.jv.bool_at(status.clone(), "gpu") {
+            .Some(b) => b,
+            .None => match ba_commands.jv.bool_at(status, "gpu_enabled") {
+                .Some(b) => b,
+                .None => false,
+            },
+        }
+        let state = te_fresh_state()
+        let cache_opt = ba_commands.handlers.session.cache_fallback(state)
+        let mut_gpu = ba_commands.handlers.gpu.gpu_state(state, ba_protocol.BaConfig.default(), gpu_enabled, false)
+        match cache_opt {
+            .Some(c) => {
+                if mut_gpu.is_object() && !ba_commands.jv.has(mut_gpu, "cache_fallback") {
+                    ba_commands.jv.set(mut mut_gpu, "cache_fallback", ba_commands.jv.str_v(c))
+                }
+            }
+            .None => {}
+        }
+        let out = te_obj()
+        let idle = ba_host.work_idle_ms().to_f64() / 1000.0f64
+        ba_commands.jv.set(mut out, "idle_seconds", ba_commands.jv.f64_v(idle))
+        ba_commands.jv.set(mut out, "gpu_state", mut_gpu)
+        ba_commands.jv.set(mut out, "cache_fallback", ba_commands.jv.opt_str_v(cache_opt))
+        let rfs = ba_commands.handlers.session.runtime_fs(state)
+        ba_commands.jv.set(mut out, "runtime_fs", ba_commands.jv.opt_str_v(rfs))
+        ba_commands.jv.set(mut out, "build", ba_commands.jv.str_v(ba_spec.BUILD_COMMIT))
+        let pid = std.sys.Process.pid().to_u64()
+        ba_commands.jv.set(mut out, "pid", ba_commands.jv.u64_v(pid))
+        return (0i32, te_json_bytes(out), "")
+    }
+    let msg = "unknown RT_ENGINE_SNAPSHOT subopcode ${sub}"
+    (-1i32, Vec.new<u8>(), move msg)
+}
+
+// ---------------------------------------------------------------------------
+// 56 RT_VISUAL_DIFF_OP
+// ---------------------------------------------------------------------------
+
+pub fn visual_diff_op(payload: [u8]) -> (i32, Vec<u8>, str)
+    needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_commands.svc.host.CmdEnv } {
+    let params = match te_json_parse(payload) {
+        .Ok(v) => v,
+        .Err(e) => return (1i32, Vec.new<u8>(), "invalid JSON: ${e}"),
+    }
+    match ba_commands.core.spatial.visual_diff.validate(params) {
+        .Ok(_) => {}
+        .Err(e) => return (1i32, Vec.new<u8>(), e.message.clone()),
+    }
+    let temp_base = ba_protocol.temp_dir()
+    let prefix = ba_commands.path.join(temp_base, "ba-diff-")
+    let outer = match ba_core.os_mkdtemp(prefix) {
+        .Ok(d) => d,
+        .Err(e) => return (1i32, Vec.new<u8>(), "cannot create diff scratch directory: ${e.message}"),
+    }
+    defer ba_commands.path.remove_tree_quiet(outer.clone())
+    let scratch = ba_commands.path.join(outer.clone(), "ba-diff")
+    let owned = match ba_commands.engine_os.OwnedDir.create(scratch) {
+        .Ok(o) => o,
+        .Err(e) => return (1i32, Vec.new<u8>(), "cannot create diff scratch directory: ${e}"),
+    }
+    let state = ba_commands.state.SessionState.in_dir("ba-diff", move owned)
+    let engine = match ba_commands.dom.NativeEngine.init_default(false) {
+        .Ok(e) => e,
+        .Err(e) => return (1i32, Vec.new<u8>(), ba_commands.dom.ShimError.to_str(e)),
+    }
+    let config = ba_protocol.BaConfig.default()
+    let specs = ba_commands.spec_abi.SpecRegistry.load_all()
+    let hr = ba_commands.HandlerRegistry.new()
+    let names = hr.names()
+    let ctx = ba_commands.state.CommandContext.new(engine, state, config, specs, names)
+    match ba_commands.core.spatial.visual_diff.handle(mut ctx, params) {
+        .Ok(value) => (0i32, te_json_bytes(value), ""),
+        .Err(e) => (1i32, Vec.new<u8>(), e.message.clone()),
+    }
+}

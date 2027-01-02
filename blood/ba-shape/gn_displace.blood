@@ -1,0 +1,130 @@
+namespace ba_shape.gn
+
+// CPU displace modifier: offsets every vertex along a selected direction by
+// the difference between a procedural or height texture sample and a midlevel.
+// The reference implementation is the host/CPU path; no device buffers are
+// involved, so the output is independent of any graphics backend.
+
+priv fn gnd_ensure(cond: bool, message: str) -> () fails { GnError } {
+    if !cond {
+        fail GnError { message: message.clone() }
+    }
+}
+
+priv fn gnd_texture_valid(t: Texture) -> bool {
+    match t {
+        .Noise { scale, detail, roughness } => {
+            std.f32.is_finite(scale)
+                && detail <= 30u32
+                && roughness >= 0.0f32
+                && roughness <= 1.0f32
+        }
+        .Voronoi { scale } => std.f32.is_finite(scale),
+        .Wave { scale, distortion, phase } => {
+            std.f32.is_finite(scale)
+                && std.f32.is_finite(distortion)
+                && std.f32.is_finite(phase)
+        }
+        .Height { size, pixels } => {
+            let w = size[0u64]
+            let h = size[1u64]
+            if w == 0u32 || h == 0u32 {
+                false
+            } else {
+                let area = w.to_u64() * h.to_u64()
+                if area > std.u32.MAX.to_u64() || area != pixels.len() {
+                    false
+                } else {
+                    let finite: bool = true
+                    let i: u64 = 0u64
+                    while i < pixels.len() {
+                        if !std.f32.is_finite(pixels[i]) {
+                            finite = false
+                        }
+                        i += 1u64
+                    }
+                    finite
+                }
+            }
+        }
+    }
+}
+
+pub fn Displace.validate(cfg: Displace) -> () fails { GnError } {
+    gnd_ensure(
+        std.f32.is_finite(cfg.strength) && std.f32.is_finite(cfg.midlevel),
+        "invalid displacement",
+    )?
+    gnd_ensure(gnd_texture_valid(cfg.texture), "invalid texture parameters")?
+}
+
+pub fn Texture.sample(t: Texture, p: math.Vec3, uv: math.Vec2) -> f32 {
+    match t {
+        .Noise { scale, detail, roughness } => {
+            noise3d(math.Vec3.scale(p, scale), detail, roughness)
+        }
+        .Voronoi { scale } => voronoi3d(math.Vec3.scale(p, scale)),
+        .Wave { scale, distortion, phase } => {
+            0.5f32 + 0.5f32 * std.f32.sin(
+                p.x * scale + distortion * std.f32.sin(p.y * scale) + phase,
+            )
+        }
+        .Height { size, pixels } => {
+            let w = size[0u64]
+            let h = size[1u64]
+            let w1 = w - 1u32
+            let h1 = h - 1u32
+            let clamped = math.Vec2.clamp(uv, math.Vec2.ZERO, math.Vec2.ONE)
+            let xy = math.Vec2.mul(
+                clamped,
+                math.Vec2.new(w1.to_f32(), h1.to_f32()),
+            )
+            let x_raw = std.f32.to_u32_sat(xy.x)
+            let y_raw = std.f32.to_u32_sat(xy.y)
+            let x: u32 = if x_raw >= w1 { w1 } else { x_raw }
+            let y: u32 = if y_raw >= h1 { h1 } else { y_raw }
+            let t01 = math.Vec2.fract(xy)
+            let x1: u32 = if x < w1 { x + 1u32 } else { w1 }
+            let y1: u32 = if y < h1 { y + 1u32 } else { h1 }
+            let row0 = y.to_u64() * w.to_u64()
+            let row1 = y1.to_u64() * w.to_u64()
+            let a00 = pixels[row0 + x.to_u64()]
+            let a01 = pixels[row0 + x1.to_u64()]
+            let a10 = pixels[row1 + x.to_u64()]
+            let a11 = pixels[row1 + x1.to_u64()]
+            let top = a00 + (a01 - a00) * t01.x
+            let bottom = a10 + (a11 - a10) * t01.x
+            top + (bottom - top) * t01.y
+        }
+    }
+}
+
+pub fn apply_displace(cfg: Displace, mesh: Mesh) -> Mesh fails { GnError } {
+    cfg.apply(mesh)?
+}
+
+pub fn Displace.apply(cfg: Displace, mesh: Mesh) -> Mesh fails { GnError } {
+    cfg.validate()?
+    Mesh.validate(mesh)?
+    let vcount = Mesh.vertex_count(mesh)
+    if vcount == 0u64 || cfg.strength == 0.0f32 {
+        return mesh.clone()
+    }
+    let positions: Vec<math.Vec4> = Vec.with_capacity<math.Vec4>(vcount)
+    let i: u64 = 0u64
+    while i < vcount {
+        let p = math.Vec4.truncate(mesh.positions[i])
+        let dir = match cfg.direction {
+            .Normal => math.Vec4.truncate(mesh.normals[i]),
+            .X => math.Vec3.X,
+            .Y => math.Vec3.Y,
+            .Z => math.Vec3.Z,
+        }
+        let sample = Texture.sample(cfg.texture, p, mesh.uvs[i])
+        let offset = cfg.strength * (sample - cfg.midlevel)
+        let q = math.Vec3.add(p, math.Vec3.scale(dir, offset))
+        positions.push(math.Vec3.extend(q, 1.0f32))
+        i += 1u64
+    }
+    Mesh.with_positions(mesh, positions)?
+}

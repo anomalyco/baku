@@ -1,0 +1,68 @@
+namespace ba_fluid_gpu
+
+/// Unified error type returned by every public `ba_fluid_gpu` operation.
+@derive(Eq, Show)
+pub enum FluidError {
+    /// Invalid user/API configuration (NaN, Inf, zero domain, out-of-range parameters).
+    InvalidConfig(str)
+    /// Invalid state machine transition (e.g. stepping before init or after cancellation).
+    InvalidState(str)
+    /// Requested GPU buffers would exceed the configured VRAM budget or adapter limits.
+    MemoryBudgetExceeded {
+        requested_bytes: u64
+        budget_bytes: u64
+        context: str
+    }
+    /// No compatible GPU adapter / device could be acquired.
+    GpuUnavailable(str)
+    /// Shader compilation, pipeline creation, or GPU execution failure.
+    GpuExecution(str)
+    /// Output buffer capacity overflowed safely.
+    BufferOverflow {
+        kind: str
+        needed: u64
+        capacity: u64
+    }
+    /// Malformed or unsupported obstacle/emitter mesh geometry or cache data.
+    InvalidGeometry(str)
+    /// Simulation was cancelled via the session's cancellation flag.
+    Cancelled
+    /// File or stream I/O failure.
+    Io(str)
+}
+
+pub fn FluidError.message(e: FluidError) -> str {
+    match e {
+        .InvalidConfig(m) => "invalid fluid configuration: $m"
+        .InvalidState(m) => "invalid solver state: $m"
+        .MemoryBudgetExceeded { requested_bytes, budget_bytes, context } =>
+            "memory budget exceeded: requested $requested_bytes bytes, budget $budget_bytes bytes ($context)"
+        .GpuUnavailable(m) => "GPU device unavailable: $m"
+        .GpuExecution(m) => "GPU execution error: $m"
+        .BufferOverflow { kind, needed, capacity } =>
+            "GPU buffer capacity exceeded ($kind): needed $needed, capacity $capacity"
+        .InvalidGeometry(m) => "invalid geometry: $m"
+        .Cancelled => "fluid simulation cancelled"
+        .Io(m) => "I/O error: $m"
+    }
+}
+
+pub fn FluidError.is_gpu_unavailable(e: FluidError) -> bool {
+    e is .GpuUnavailable(_)
+}
+
+pub fn err_config(msg: str) -> FluidError { FluidError.InvalidConfig(msg.clone()) }
+pub fn err_state(msg: str) -> FluidError { FluidError.InvalidState(msg.clone()) }
+pub fn err_gpu_unavailable(msg: str) -> FluidError { FluidError.GpuUnavailable(msg.clone()) }
+pub fn err_gpu(msg: str) -> FluidError { FluidError.GpuExecution(msg.clone()) }
+pub fn err_geom(msg: str) -> FluidError { FluidError.InvalidGeometry(msg.clone()) }
+pub fn err_io(msg: str) -> FluidError { FluidError.Io(msg.clone()) }
+pub fn err_from_io(e: std.sys.IoError) -> FluidError { FluidError.Io("$e") }
+
+pub fn err_budget(requested_bytes: u64, budget_bytes: u64, context: str) -> FluidError {
+    FluidError.MemoryBudgetExceeded { requested_bytes, budget_bytes, context: context.clone() }
+}
+
+pub fn err_overflow(kind: str, needed: u64, capacity: u64) -> FluidError {
+    FluidError.BufferOverflow { kind: kind.clone(), needed, capacity }
+}

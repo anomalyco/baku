@@ -1,0 +1,546 @@
+// All placement happens in scene coordinates; the transform is baked once
+// so subsequent booleans, alignment, and inspection agree on the bounds.
+namespace ba_shape.placement
+
+priv fn pl_axis(v: ba_shape.Value) -> u64 fails { ba_shape.ShapeError } {
+    match ba_shape.Value.as_str(v) {
+        .Some("x") => 0u64,
+        .Some("y") => 1u64,
+        .Some("z") => 2u64,
+        _ => fail ba_shape.err("choose axis 'x', 'y' or 'z'"),
+    }
+}
+
+priv fn pl_rotate(mut g: ba_shape.Geometry, degrees: math.Vec3, origin: math.Vec3) {
+    let x = ba_shape.f32_to_rad(degrees.x)
+    let y = ba_shape.f32_to_rad(degrees.y)
+    let z = ba_shape.f32_to_rad(degrees.z)
+    let q = math.Quat.from_euler(math.EulerRot.Zyx, z, y, x)
+    for i in 0u64..g.positions.len() {
+        let v = ba_shape.v3_from_arr(g.positions[i])
+        let rel = math.Vec3.sub(v, origin)
+        let rot = math.Quat.mul_vec3(q, rel)
+        g.positions[i] = ba_shape.v3_to_arr(math.Vec3.add(origin, rot))
+    }
+}
+
+priv fn pl_translate(mut g: ba_shape.Geometry, offset: math.Vec3) {
+    for i in 0u64..g.positions.len() {
+        let v = ba_shape.v3_from_arr(g.positions[i])
+        g.positions[i] = ba_shape.v3_to_arr(math.Vec3.add(v, offset))
+    }
+}
+
+priv fn pl_ground(mut g: ba_shape.Geometry, z: f32) {
+    let (lo, _) = ba_shape.shape.bounds(g)
+    let bottom = lo.z
+    for i in 0u64..g.positions.len() {
+        let p = g.positions[i]
+        g.positions[i] = [p[0], p[1], (p[2] - bottom) + z]
+    }
+}
+
+priv fn pl_append(mut out: ba_shape.Geometry, g: ba_shape.Geometry, matrix: math.Mat4) fails { ba_shape.ShapeError } {
+    let verts = out.positions.len().checked_add(g.positions.len()) ?? fail ba_shape.err("vertex count overflow")
+    let tris = out.indices.len().checked_add(g.indices.len()) ?? fail ba_shape.err("triangle count overflow")
+    ba_shape.shape.check_size(verts, tris)?
+    let base = out.positions.len().to_u32()
+    for i in 0u64..g.positions.len() {
+        let p = math.Mat4.transform_point3(matrix, ba_shape.v3_from_arr(g.positions[i]))
+        out.positions.push(ba_shape.v3_to_arr(p))
+    }
+    for i in 0u64..g.indices.len() {
+        let t = g.indices[i]
+        out.indices.push([t[0] + base, t[1] + base, t[2] + base])
+    }
+}
+
+pub fn join(parts: [ba_shape.Geometry]) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let out = ba_shape.Geometry.new()
+    for i in 0u64..parts.len() {
+        pl_append(mut out, parts[i], math.Mat4.IDENTITY)?
+    }
+    out
+}
+
+priv fn pl_is_closed(g: ba_shape.Geometry) -> bool fails { ba_shape.ShapeError } {
+    let report = ba_shape.topology.inspect_geometry(g)?
+    report.watertight
+}
+
+priv fn pl_transformed_bounds(g: ba_shape.Geometry, matrix: math.Mat4) -> ba_shape.csg.Bounds {
+    if g.positions.len() == 0u64 {
+        return ba_shape.csg.Bounds.new(ba_shape.csg.Vec3.ZERO, ba_shape.csg.Vec3.ZERO)
+    }
+    let start = math.Mat4.transform_point3(matrix, ba_shape.v3_from_arr(g.positions[0]))
+    let min_x = start.x.to_f64()
+    let min_y = start.y.to_f64()
+    let min_z = start.z.to_f64()
+    let max_x = start.x.to_f64()
+    let max_y = start.y.to_f64()
+    let max_z = start.z.to_f64()
+    for i in 1u64..g.positions.len() {
+        let v = math.Mat4.transform_point3(matrix, ba_shape.v3_from_arr(g.positions[i]))
+        let vx = v.x.to_f64()
+        let vy = v.y.to_f64()
+        let vz = v.z.to_f64()
+        min_x = std.f64.min(min_x, vx)
+        min_y = std.f64.min(min_y, vy)
+        min_z = std.f64.min(min_z, vz)
+        max_x = std.f64.max(max_x, vx)
+        max_y = std.f64.max(max_y, vy)
+        max_z = std.f64.max(max_z, vz)
+    }
+    ba_shape.csg.Bounds.new(
+        ba_shape.csg.Vec3.new(min_x, min_y, min_z),
+        ba_shape.csg.Vec3.new(max_x, max_y, max_z),
+    )
+}
+
+priv fn pl_cmp_root(a_root: u64, a_idx: u64, b_root: u64, b_idx: u64) -> std.Ordering {
+    if a_root < b_root {
+        return std.Ordering.Less
+    }
+    if a_root > b_root {
+        return std.Ordering.Greater
+    }
+    if a_idx < b_idx {
+        return std.Ordering.Less
+    }
+    if a_idx > b_idx {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn pl_copy_groups(g: ba_shape.Geometry, transforms: Vec<math.Mat4>) -> (bool, Vec<Vec<u64>>) {
+    let n = transforms.len()
+    let boxes = Vec.with_capacity<ba_shape.csg.Bounds>(n)
+    for i in 0u64..n {
+        boxes.push(pl_transformed_bounds(g, transforms[i]))
+    }
+    let collider = ba_shape.csg.AabbCollider.new(boxes)
+    let sets = ba_shape.csg.DisjointSets.new(n)
+    let disjoint = true
+    for i in 0u64..n {
+        let hits = Vec.new<u32>()
+        ba_shape.csg.AabbCollider.query_overlaps(collider, boxes[i], mut hits)
+        for k in 0u64..hits.len() {
+            let j = hits[k].to_u64()
+            if i < j {
+                ba_shape.csg.DisjointSets.union(mut sets, i.to_u32(), j.to_u32())
+                disjoint = false
+            }
+        }
+    }
+    let roots = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        roots.push(ba_shape.csg.DisjointSets.find(mut sets, i.to_u32()).to_u64())
+    }
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    if !disjoint {
+        order.sort_by { a, b => pl_cmp_root(roots[a], a, roots[b], b) }
+    }
+    let groups = Vec.new<Vec<u64>>()
+    let i = 0u64
+    while i < order.len() {
+        let root = roots[order[i]]
+        let grp = Vec.new<u64>()
+        while i < order.len() && roots[order[i]] == root {
+            grp.push(order[i])
+            i += 1u64
+        }
+        groups.push(grp)
+    }
+    (disjoint, groups)
+}
+
+priv fn pl_mesh_from_geometry(g: ba_shape.Geometry, matrix: math.Mat4) -> ba_shape.csg.Mesh fails { ba_shape.ShapeError } {
+    let vertex_count = g.positions.len()
+    let positions = Vec.with_capacity<ba_shape.csg.Vec3>(vertex_count)
+    for i in 0u64..vertex_count {
+        let v = math.Mat4.transform_point3(matrix, ba_shape.v3_from_arr(g.positions[i]))
+        if !math.Vec3.is_finite(v) {
+            fail ba_shape.err("mesh.boolean: coordinate exceeds mesh precision")
+        }
+        positions.push(ba_shape.csg.Vec3.new(v.x.to_f64(), v.y.to_f64(), v.z.to_f64()))
+    }
+    let triangles = Vec.with_capacity<[u32; 3]>(g.indices.len())
+    for i in 0u64..g.indices.len() {
+        let t = g.indices[i]
+        if t[0].to_u64() >= vertex_count || t[1].to_u64() >= vertex_count || t[2].to_u64() >= vertex_count {
+            fail ba_shape.err("mesh.boolean: triangle index out of range")
+        }
+        triangles.push(t)
+    }
+    ba_shape.csg.Mesh.from_triangles(move positions, move triangles) catch {
+        _ => fail ba_shape.err("mesh.boolean: invalid mesh")
+    }
+}
+
+priv fn pl_cmp_triple(a: [u32; 3], b: [u32; 3]) -> std.Ordering {
+    for i in 0u64..3u64 {
+        if a[i] < b[i] {
+            return std.Ordering.Less
+        }
+        if a[i] > b[i] {
+            return std.Ordering.Greater
+        }
+    }
+    std.Ordering.Equal
+}
+
+priv fn pl_union_reduce(parts: Vec<ba_shape.csg.Mesh>, start: u64, n: u64) -> ba_shape.csg.Mesh fails { ba_shape.ShapeError } {
+    if n <= 1u64 {
+        if n == 0u64 {
+            fail ba_shape.err("mesh.boolean: empty operand set")
+        }
+        return parts[start].clone()
+    }
+    let left = pl_union_reduce(parts, start, n / 2u64)?
+    let right = pl_union_reduce(parts, start + n / 2u64, n - n / 2u64)?
+    ba_shape.csg.union(left, right) catch {
+        _ => fail ba_shape.err("mesh.boolean: csg union failed")
+    }
+}
+
+priv fn pl_union_copies(g: ba_shape.Geometry, transforms: Vec<math.Mat4>, group: Vec<u64>) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let parts = Vec.with_capacity<ba_shape.csg.Mesh>(group.len())
+    for i in 0u64..group.len() {
+        let mesh = pl_mesh_from_geometry(g, transforms[group[i]])?
+        parts.push(mesh)
+    }
+    let solid = pl_union_reduce(parts, 0u64, group.len())?
+    let out = ba_shape.Geometry.new()
+    let positions = Vec.with_capacity<[f32; 3]>(solid.positions.len())
+    for i in 0u64..solid.positions.len() {
+        let p = solid.positions[i]
+        positions.push([p.x.to_f32(), p.y.to_f32(), p.z.to_f32()])
+    }
+    let indices = Vec.with_capacity<[u32; 3]>(solid.triangles.len())
+    for i in 0u64..solid.triangles.len() {
+        let t = solid.triangles[i]
+        indices.push([t[0], t[1], t[2]])
+    }
+    indices.sort_by { a, b => pl_cmp_triple(a, b) }
+    out.positions = positions
+    out.indices = indices
+    out
+}
+
+priv fn pl_try_merge(g: ba_shape.Geometry, transforms: Vec<math.Mat4>, group: Vec<u64>) -> Option<ba_shape.Geometry> {
+    let merged = pl_union_copies(g, transforms, group) catch {
+        ba_shape.ShapeError.Invalid { .. } => return .None,
+        ba_shape.ShapeError.Fallback { .. } => return .None,
+    }
+    let solid = ba_shape.shape.require_solid(merged, "coplanar overlap") catch {
+        ba_shape.ShapeError.Invalid { .. } => return .None,
+        ba_shape.ShapeError.Fallback { .. } => return .None,
+    }
+    .Some(solid)
+}
+
+priv fn pl_copies(g: ba_shape.Geometry, transforms: Vec<math.Mat4>) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let n = transforms.len()
+    let verts = g.positions.len().checked_mul(n) ?? fail ba_shape.err("vertex count overflow")
+    let tris = g.indices.len().checked_mul(n) ?? fail ba_shape.err("triangle count overflow")
+    ba_shape.shape.check_size(verts, tris)?
+    let out = ba_shape.Geometry.new()
+    let (disjoint, groups) = pl_copy_groups(g, transforms)
+    if disjoint || !pl_is_closed(g)? {
+        for i in 0u64..transforms.len() {
+            pl_append(mut out, g, transforms[i])?
+        }
+        return out
+    }
+    for gi in 0u64..groups.len() {
+        let grp = groups[gi]
+        if grp.len() == 1u64 {
+            pl_append(mut out, g, transforms[grp[0]])?
+        } else {
+            let merged = pl_try_merge(g, transforms, grp)
+            match merged {
+                .Some(solid) => pl_append(mut out, solid, math.Mat4.IDENTITY)?,
+                .None => {
+                    for k in 0u64..grp.len() {
+                        pl_append(mut out, g, transforms[grp[k]])?
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn place(g: ba_shape.Geometry, o: ba_shape.Value) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    let out = g.clone()
+    match ba_shape.Value.get(o, "rot") {
+        .Some(v) => pl_rotate(mut out, ba_shape.shape.point(v, "rot")?, math.Vec3.ZERO),
+        .None => {}
+    }
+    match ba_shape.Value.get(o, "z0") {
+        .Some(v) => pl_ground(mut out, ba_shape.shape.num(v, "z0")?),
+        .None => {}
+    }
+    match ba_shape.Value.get(o, "at") {
+        .Some(at) => {
+            if !(ba_shape.Value.is_array(at) && ba_shape.Value.len(at) > 0u64) {
+                fail ba_shape.err("use at:[x,y,z] or at:[[x,y,z],...]")
+            }
+            let first = ba_shape.Value.at_or_null(at, 0u64)
+            if ba_shape.Value.is_array(first) {
+                let n = ba_shape.Value.len(at)
+                let verts = out.positions.len().checked_mul(n) ?? fail ba_shape.err("vertex count overflow")
+                let tris = out.indices.len().checked_mul(n) ?? fail ba_shape.err("triangle count overflow")
+                ba_shape.shape.check_size(verts, tris)?
+                let transforms = Vec.with_capacity<math.Mat4>(n)
+                for i in 0u64..n {
+                    let p = ba_shape.shape.point(ba_shape.Value.at_or_null(at, i), "at")?
+                    transforms.push(math.Mat4.from_translation(p))
+                }
+                return pl_copies(out, transforms)?
+            }
+            pl_translate(mut out, ba_shape.shape.point(at, "at")?)
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn pl_col_set(v: math.Vec4, r: u64, x: f32) -> math.Vec4 {
+    if r == 0u64 {
+        math.Vec4.new(x, v.y, v.z, v.w)
+    } else if r == 1u64 {
+        math.Vec4.new(v.x, x, v.z, v.w)
+    } else if r == 2u64 {
+        math.Vec4.new(v.x, v.y, x, v.w)
+    } else {
+        math.Vec4.new(v.x, v.y, v.z, x)
+    }
+}
+
+priv fn pl_mat_col(m: math.Mat4, c: u64) -> math.Vec4 {
+    if c == 0u64 {
+        m.x_axis
+    } else if c == 1u64 {
+        m.y_axis
+    } else if c == 2u64 {
+        m.z_axis
+    } else {
+        m.w_axis
+    }
+}
+
+priv fn pl_mat_set_col(m: math.Mat4, c: u64, v: math.Vec4) -> math.Mat4 {
+    if c == 0u64 {
+        math.Mat4.from_cols(v, m.y_axis, m.z_axis, m.w_axis)
+    } else if c == 1u64 {
+        math.Mat4.from_cols(m.x_axis, v, m.z_axis, m.w_axis)
+    } else if c == 2u64 {
+        math.Mat4.from_cols(m.x_axis, m.y_axis, v, m.w_axis)
+    } else {
+        math.Mat4.from_cols(m.x_axis, m.y_axis, m.z_axis, v)
+    }
+}
+
+priv fn pl_anchor(mesh: ba_shape.Geometry, i: u64, pos: ba_shape.Value) -> f32 fails { ba_shape.ShapeError } {
+    let (lo, hi) = ba_shape.shape.bounds(mesh)
+    match ba_shape.Value.as_str(pos) {
+        .Some("min") => ba_shape.v3_at(lo, i),
+        .Some("max") => ba_shape.v3_at(hi, i),
+        .Some("center") => ba_shape.v3_at(lo, i) * 0.5f32 + ba_shape.v3_at(hi, i) * 0.5f32,
+        _ => fail ba_shape.err("use 'min', 'center' or 'max'"),
+    }
+}
+
+pub fn apply(
+    g: ba_shape.Geometry,
+    kind: str,
+    a: [ba_shape.Value],
+    target: Option<ba_shape.Geometry>,
+    o: ba_shape.Value,
+) -> ba_shape.Geometry fails { ba_shape.ShapeError } {
+    if kind == "array" || kind == "radial" {
+        if a.len() < 1u64 {
+            fail ba_shape.err("${kind}: missing required positional arguments")
+        }
+        let n = ba_shape.shape.count(a[0], 0u64, 1u64, std.u64.MAX, "copies")?
+        if !(n > 0u64) {
+            fail ba_shape.err("use a positive copy count")
+        }
+        if kind == "array" {
+            if a.len() < 2u64 {
+                fail ba_shape.err("array: missing required positional arguments")
+            }
+            let step = ba_shape.shape.point(a[1], "step")?
+            let nonzero = step.x != 0.0f32 || step.y != 0.0f32 || step.z != 0.0f32
+            if !(n == 1u64 || nonzero) {
+                fail ba_shape.err("use a nonzero step for multiple copies")
+            }
+            let verts = g.positions.len().checked_mul(n) ?? fail ba_shape.err("vertex count overflow")
+            let tris = g.indices.len().checked_mul(n) ?? fail ba_shape.err("triangle count overflow")
+            ba_shape.shape.check_size(verts, tris)?
+            let transforms = Vec.with_capacity<math.Mat4>(n)
+            for i in 0u64..n {
+                let offset = math.Vec3.scale(step, i.to_f32())
+                transforms.push(math.Mat4.from_translation(offset))
+            }
+            return pl_copies(g, transforms)?
+        }
+        let r = if a.len() > 1u64 {
+            ba_shape.shape.num(a[1], "radius")?
+        } else {
+            0.0f32
+        }
+        if !(r >= 0.0f32) {
+            fail ba_shape.err("use a nonnegative radius")
+        }
+        let ax = if a.len() > 2u64 {
+            pl_axis(a[2])?
+        } else {
+            2u64
+        }
+        let u = (ax + 1u64) % 3u64
+        let v = (ax + 2u64) % 3u64
+        let verts = g.positions.len().checked_mul(n) ?? fail ba_shape.err("vertex count overflow")
+        let tris = g.indices.len().checked_mul(n) ?? fail ba_shape.err("triangle count overflow")
+        ba_shape.shape.check_size(verts, tris)?
+        let transforms = Vec.with_capacity<math.Mat4>(n)
+        for i in 0u64..n {
+            let four_i = i * 4u64
+            let angle = std.f64.HALF_PI * (four_i % n).to_f64() / n.to_f64()
+            let sc = std.f64.sin_cos(angle)
+            let s0 = sc.0
+            let c0 = sc.1
+            let q = four_i / n
+            let angle_s = if q == 0u64 {
+                s0
+            } else if q == 1u64 {
+                c0
+            } else if q == 2u64 {
+                -s0
+            } else {
+                -c0
+            }
+            let angle_c = if q == 0u64 {
+                c0
+            } else if q == 1u64 {
+                -s0
+            } else if q == 2u64 {
+                -c0
+            } else {
+                s0
+            }
+            let m0 = math.Mat4.IDENTITY
+            let cu0 = pl_mat_col(m0, u)
+            let cv0 = pl_mat_col(m0, v)
+            let cu1 = pl_col_set(cu0, u, angle_c.to_f32())
+            let cu2 = pl_col_set(cu1, v, angle_s.to_f32())
+            let cv1 = pl_col_set(cv0, u, (-angle_s).to_f32())
+            let cv2 = pl_col_set(cv1, v, angle_c.to_f32())
+            let m1 = pl_mat_set_col(m0, u, cu2)
+            let m2 = pl_mat_set_col(m1, v, cv2)
+            let cu_final = pl_mat_col(m2, u)
+            let w_axis = math.Vec4.add(m2.w_axis, math.Vec4.scale(cu_final, r))
+            let m = math.Mat4.from_cols(m2.x_axis, m2.y_axis, m2.z_axis, w_axis)
+            transforms.push(m)
+        }
+        return pl_copies(g, transforms)?
+    }
+    let out = g.clone()
+    if kind == "move" || kind == "rot" {
+        if a.len() < 3u64 {
+            fail ba_shape.err("${kind}: missing required positional arguments")
+        }
+        let xyz = math.Vec3.new(
+            ba_shape.shape.num(a[0], "x")?,
+            ba_shape.shape.num(a[1], "y")?,
+            ba_shape.shape.num(a[2], "z")?,
+        )
+        if kind == "move" {
+            pl_translate(mut out, xyz)
+        } else {
+            let origin = if a.len() > 3u64 {
+                ba_shape.shape.point(a[3], "origin")?
+            } else {
+                math.Vec3.ZERO
+            }
+            pl_rotate(mut out, xyz, origin)
+        }
+    } else if kind == "scale" {
+        if a.len() < 1u64 {
+            fail ba_shape.err("scale: missing required positional arguments")
+        }
+        let x = ba_shape.shape.positive(a[0], "sx")?
+        let y = if a.len() > 1u64 {
+            ba_shape.shape.positive(a[1], "sy")?
+        } else {
+            x
+        }
+        let z = if a.len() > 2u64 {
+            ba_shape.shape.positive(a[2], "sz")?
+        } else {
+            y
+        }
+        for k in 0u64..out.positions.len() {
+            let v = ba_shape.v3_from_arr(out.positions[k])
+            out.positions[k] = ba_shape.v3_to_arr(math.Vec3.mul(v, math.Vec3.new(x, y, z)))
+        }
+    } else if kind == "mirror" {
+        if a.len() < 1u64 {
+            fail ba_shape.err("mirror: missing required positional arguments")
+        }
+        let i = pl_axis(a[0])?
+        for k in 0u64..out.positions.len() {
+            let p = out.positions[k]
+            p[i] = -p[i]
+            out.positions[k] = p
+        }
+        for k in 0u64..out.indices.len() {
+            let t = out.indices[k]
+            out.indices[k] = [t[0], t[2], t[1]]
+        }
+    } else if kind == "z0" {
+        if a.len() < 1u64 {
+            fail ba_shape.err("z0: missing required positional arguments")
+        }
+        pl_ground(mut out, ba_shape.shape.num(a[0], "z0")?)
+    } else if kind == "on" {
+        let gap = match ba_shape.Value.get(o, "gap") {
+            .Some(v) => ba_shape.shape.num(v, "gap")?,
+            .None => 0.0f32,
+        }
+        let base = match target {
+            .Some(t) => t,
+            .None => fail ba_shape.err("supply a base shape"),
+        }
+        let top = ba_shape.shape.bounds(base).1.z
+        pl_ground(mut out, top + gap)
+    } else if kind == "align" {
+        if a.len() < 2u64 {
+            fail ba_shape.err("align: missing required positional arguments")
+        }
+        let i = pl_axis(a[0])?
+        let dst = match target {
+            .Some(t) => pl_anchor(t, i, a[1])?,
+            .None => {
+                if a.len() < 3u64 {
+                    fail ba_shape.err("align: missing required positional arguments")
+                }
+                ba_shape.shape.num(a[2], "target")?
+            }
+        }
+        let src = pl_anchor(g, i, a[1])?
+        for k in 0u64..out.positions.len() {
+            let p = out.positions[k]
+            p[i] = (p[i] - src) + dst
+            out.positions[k] = p
+        }
+    } else {
+        fail ba_shape.err("use a transform from ba guide shape")
+    }
+    out
+}

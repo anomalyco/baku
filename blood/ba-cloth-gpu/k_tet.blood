@@ -1,0 +1,419 @@
+namespace ba_cloth_gpu
+
+// Soft-body tetrahedron kernels ported from softbody/tet.wgsl: tetra and
+// embed. The shared Step uniform readers and packed particle/snap/grid
+// accessors live in k_cloth.blood.
+
+pub const PW_TET_TETRA: u32 = 32u32
+pub const PW_TET_EMBED: u32 = 32u32
+
+// Four columns of a 3x4 matrix (the gradients of the four tetrahedron corners).
+priv struct kt_M43 {
+    priv c0: S3
+    priv c1: S3
+    priv c2: S3
+    priv c3: S3
+}
+
+priv fn kt_m43_from_cols(c0: S3, c1: S3, c2: S3, c3: S3) -> kt_M43 {
+    kt_M43 { c0: c0, c1: c1, c2: c2, c3: c3 }
+}
+
+priv fn kt_m43_add(a: kt_M43, b: kt_M43) -> kt_M43 needs { graphics.shaders.ComputeBuild } {
+    kt_m43_from_cols(
+        s3_add(a.c0, b.c0),
+        s3_add(a.c1, b.c1),
+        s3_add(a.c2, b.c2),
+        s3_add(a.c3, b.c3),
+    )
+}
+
+priv fn kt_m43_sub(a: kt_M43, b: kt_M43) -> kt_M43 needs { graphics.shaders.ComputeBuild } {
+    kt_m43_from_cols(
+        s3_sub(a.c0, b.c0),
+        s3_sub(a.c1, b.c1),
+        s3_sub(a.c2, b.c2),
+        s3_sub(a.c3, b.c3),
+    )
+}
+
+priv fn kt_m43_scale(a: kt_M43, k: graphics.shaders.Scalar) -> kt_M43 needs { graphics.shaders.ComputeBuild } {
+    kt_m43_from_cols(
+        s3_scale(a.c0, k),
+        s3_scale(a.c1, k),
+        s3_scale(a.c2, k),
+        s3_scale(a.c3, k),
+    )
+}
+
+priv fn kt_cofactor(f: M3) -> M3 needs { graphics.shaders.ComputeBuild } {
+    sm3_from_cols(
+        s3_cross(f.c1, f.c2),
+        s3_cross(f.c2, f.c0),
+        s3_cross(f.c0, f.c1),
+    )
+}
+
+priv fn kt_inner(a: M3, b: M3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let d0 = s3_dot(a.c0, b.c0)
+    let d1 = s3_dot(a.c1, b.c1)
+    let d2 = s3_dot(a.c2, b.c2)
+    d0.add(d1).add(d2)
+}
+
+priv fn kt_gradients(g: M3) -> kt_M43 needs { graphics.shaders.ComputeBuild } {
+    let sum = s3_neg(g.c0)
+    let neg = s3_sub(s3_sub(sum, g.c1), g.c2)
+    kt_m43_from_cols(neg, g.c0, g.c1, g.c2)
+}
+
+priv fn kt_weighted(a: kt_M43, b: kt_M43, w: S4) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let d0 = s3_dot(a.c0, b.c0)
+    let d1 = s3_dot(a.c1, b.c1)
+    let d2 = s3_dot(a.c2, b.c2)
+    let d3 = s3_dot(a.c3, b.c3)
+    s4_dot(w, s4(d0, d1, d2, d3))
+}
+
+// Select column k (0..3) of a four-column matrix.
+priv fn kt_col(h: kt_M43, k: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let lo = s3_select(k.eq(su(0u32)), h.c0, h.c1)
+    let hi = s3_select(k.eq(su(2u32)), h.c2, h.c3)
+    s3_select(k.lt(su(2u32)), lo, hi)
+}
+
+// Select lane k (0..3) of a vec4.
+priv fn kt_lane(w: S4, k: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let lo = s_select(k.eq(su(0u32)), w.x, w.y)
+    let hi = s_select(k.eq(su(2u32)), w.z, w.w)
+    s_select(k.lt(su(2u32)), lo, hi)
+}
+
+// tets: RW_WORD(1), 28 words (112 bytes) per Tet (BaU32 struct buffer):
+// words 0..3 ids, 4..7 b0, 8..11 b1, 12..15 b2, 16..19 lambda,
+// 20..23 fibres[0], 24..27 fibres[1].
+priv fn kt_tet_base(i: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    i.mul(su(28u32))
+}
+
+priv fn kt_tet_ids(i: graphics.shaders.Uint) -> U4 needs { graphics.shaders.ComputeBuild } {
+    let buf = rw_word(1u32)
+    let b = kt_tet_base(i)
+    U4 {
+        x: rw_w_u(buf, b),
+        y: rw_w_u(buf, b.add(su(1u32))),
+        z: rw_w_u(buf, b.add(su(2u32))),
+        w: rw_w_u(buf, b.add(su(3u32))),
+    }
+}
+
+priv fn kt_tet_s4_at(i: graphics.shaders.Uint, off: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let buf = rw_word(1u32)
+    let b = kt_tet_base(i).add(off)
+    S4 {
+        x: rw_w_u(buf, b).as_f32(),
+        y: rw_w_u(buf, b.add(su(1u32))).as_f32(),
+        z: rw_w_u(buf, b.add(su(2u32))).as_f32(),
+        w: rw_w_u(buf, b.add(su(3u32))).as_f32(),
+    }
+}
+
+priv fn kt_tet_s4_set(i: graphics.shaders.Uint, off: graphics.shaders.Uint, v: S4) needs { graphics.shaders.ComputeBuild } {
+    let buf = rw_word(1u32)
+    let b = kt_tet_base(i).add(off)
+    rw_w_set_u(buf, b, v.x.as_uint())
+    rw_w_set_u(buf, b.add(su(1u32)), v.y.as_uint())
+    rw_w_set_u(buf, b.add(su(2u32)), v.z.as_uint())
+    rw_w_set_u(buf, b.add(su(3u32)), v.w.as_uint())
+}
+
+priv fn kt_tet_b0(i: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    kt_tet_s4_at(i, su(4u32))
+}
+
+priv fn kt_tet_b1(i: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    kt_tet_s4_at(i, su(8u32))
+}
+
+priv fn kt_tet_b2(i: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    kt_tet_s4_at(i, su(12u32))
+}
+
+priv fn kt_tet_lambda(i: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    kt_tet_s4_at(i, su(16u32))
+}
+
+priv fn kt_tet_lambda_set(i: graphics.shaders.Uint, v: S4) needs { graphics.shaders.ComputeBuild } {
+    kt_tet_s4_set(i, su(16u32), v)
+}
+
+priv fn kt_tet_fibre(i: graphics.shaders.Uint, k: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    kt_tet_s4_at(i, su(20u32).add(k.mul(su(4u32))))
+}
+
+priv fn kt_maybe_project(
+    i: graphics.shaders.Uint,
+    p: S3,
+    has_colliders: graphics.shaders.Bool,
+) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let out = l3_new(p)
+    graphics.shaders.begin_if(has_colliders)
+        l3_set(out, kc_project(i, p))
+    graphics.shaders.end_if()
+    l3_get(out)
+}
+
+// Repair is geometric, not a physical impulse. Moving both endpoints
+// keeps the speed cap from launching a fully crushed free body.
+priv fn kt_recover(i: graphics.shaders.Uint, x: S3) needs { graphics.shaders.ComputeBuild } {
+    let p4 = kc_particle_p(i)
+    graphics.shaders.begin_if(s_ne(p4.w, sf(0.0f32)))
+        let p = kc_project(i, x)
+        let prev = kc_particle_prev(i)
+        let delta = s4_from3_w(s3_sub(p, s4_xyz(p4)), sf(0.0f32))
+        kc_set_particle_prev(i, s4_add(prev, delta))
+        kc_put(i, p)
+    graphics.shaders.end_if()
+}
+
+// Macklin & Müller (2021). Fourth lanes hold XPBD compliances divided by dt^2
+// and the hydrostatic offset. One invocation per tetrahedron in the batch.
+pub fn prog_tet_tetra() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let gid = tid_flat(128u32)
+        let batch = kc_batch()
+        graphics.shaders.return_if(gid.ge(batch.y))
+        let i = batch.x.add(gid)
+        let ids = kt_tet_ids(i)
+        let a = kc_particle_p(ids.x)
+        let b = kc_particle_p(ids.y)
+        let c = kc_particle_p(ids.z)
+        let d = kc_particle_p(ids.w)
+        let a_xyz = s4_xyz(a)
+        let b_xyz = s4_xyz(b)
+        let c_xyz = s4_xyz(c)
+        let d_xyz = s4_xyz(d)
+        let w = s4(a.w, b.w, c.w, d.w)
+        graphics.shaders.return_if(s4_eq(w, s4_splat(sf(0.0f32))))
+        let b0 = kt_tet_b0(i)
+        let b1 = kt_tet_b1(i)
+        let b2 = kt_tet_b2(i)
+        let inv = sm3_from_cols(s4_xyz(b0), s4_xyz(b1), s4_xyz(b2))
+        let inv_t = sm3_transpose(inv)
+        let f_cols = sm3_from_cols(
+            s3_sub(b_xyz, a_xyz),
+            s3_sub(c_xyz, a_xyz),
+            s3_sub(d_xyz, a_xyz),
+        )
+        let f = sm3_mul(f_cols, inv)
+        let cof = kt_cofactor(f)
+        let j = s3_dot(f.c0, cof.c0)
+        let h = kt_gradients(sm3_mul(cof, inv_t))
+        // At rank one or zero no determinant gradient exists. Choose the
+        // original orientation about the current centroid to break symmetry.
+        graphics.shaders.begin_if(kt_inner(cof, cof).lt(sf(1e-10f32)))
+            let rest = sm3_scale(sm3_transpose(kt_cofactor(inv)), sf(1.0f32).div(sm3_det(inv)))
+            let sum_abcd = s3_add(s3_add(s3_add(a_xyz, b_xyz), c_xyz), d_xyz)
+            let minus_rest = s3_sub(s3_sub(s3_sub(sum_abcd, rest.c0), rest.c1), rest.c2)
+            let origin = s3_scale(minus_rest, sf(0.25f32))
+            graphics.shaders.begin_if(a.w.gt(sf(0.0f32)))
+                kt_recover(ids.x, origin)
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(b.w.gt(sf(0.0f32)))
+                kt_recover(ids.y, s3_add(origin, rest.c0))
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(c.w.gt(sf(0.0f32)))
+                kt_recover(ids.z, s3_add(origin, rest.c1))
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(d.w.gt(sf(0.0f32)))
+                kt_recover(ids.w, s3_add(origin, rest.c2))
+            graphics.shaders.end_if()
+            kt_tet_lambda_set(i, s4_splat(sf(0.0f32)))
+            graphics.shaders.return_now()
+        graphics.shaders.end_if()
+        // A mirrored element can be stationary for isotropic descent.
+        // Reflect its most mobile altitude through the opposite face. J is
+        // affine along that displacement. Preserve the free center of mass.
+        graphics.shaders.begin_if(j.lt(sf(0.0f32)))
+            let hs0 = s3_dot(h.c0, h.c0)
+            let hs1 = s3_dot(h.c1, h.c1)
+            let hs2 = s3_dot(h.c2, h.c2)
+            let hs3 = s3_dot(h.c3, h.c3)
+            let scores = s4_mul(w, s4(hs0, hs1, hs2, hs3))
+            let best = scores.x.max(scores.y).max(scores.z.max(scores.w))
+            graphics.shaders.begin_if(best.gt(sf(0.0f32)))
+                let k1 = u_select(scores.z.eq(best), su(2u32), su(3u32))
+                let k2 = u_select(scores.y.eq(best), su(1u32), k1)
+                let k = u_select(scores.x.eq(best), su(0u32), k2)
+                let hk = kt_col(h, k)
+                let wk = kt_lane(w, k)
+                let delta = s3_scale(hk, sf(-2.0f32).mul(j).mul(wk).div(best))
+                let shift = l3_new(s3_zero())
+                let all_pos = w.x.gt(sf(0.0f32))
+                    .and(w.y.gt(sf(0.0f32)))
+                    .and(w.z.gt(sf(0.0f32)))
+                    .and(w.w.gt(sf(0.0f32)))
+                graphics.shaders.begin_if(all_pos)
+                    let inv_w = s4(
+                        sf(1.0f32).div(w.x),
+                        sf(1.0f32).div(w.y),
+                        sf(1.0f32).div(w.z),
+                        sf(1.0f32).div(w.w),
+                    )
+                    let inv_wk = kt_lane(inv_w, k)
+                    let sum_inv = s4_dot(inv_w, s4_splat(sf(1.0f32)))
+                    l3_set(shift, s3_scale(delta, inv_wk.div(sum_inv)))
+                graphics.shaders.end_if()
+                let shift_v = l3_get(shift)
+                kt_recover(ids.x, s3_sub(s3_add(a_xyz, s3_select(k.eq(su(0u32)), delta, s3_zero())), shift_v))
+                kt_recover(ids.y, s3_sub(s3_add(b_xyz, s3_select(k.eq(su(1u32)), delta, s3_zero())), shift_v))
+                kt_recover(ids.z, s3_sub(s3_add(c_xyz, s3_select(k.eq(su(2u32)), delta, s3_zero())), shift_v))
+                kt_recover(ids.w, s3_sub(s3_add(d_xyz, s3_select(k.eq(su(3u32)), delta, s3_zero())), shift_v))
+                kt_tet_lambda_set(i, s4_splat(sf(0.0f32)))
+                graphics.shaders.return_now()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        let counts = kc_counts()
+        let norm = kt_inner(f, f).sqrt()
+        let g = kt_gradients(sm3_scale(sm3_mul(f, inv_t), sf(1.0f32).div(norm)))
+        let alpha = s2(b0.w, b1.w)
+        let first_sweep = counts.w.eq(su(0u32))
+        let old_lambda_l = l4_new(s4_splat(sf(0.0f32)))
+        graphics.shaders.begin_if(first_sweep.not())
+            l4_set(old_lambda_l, kt_tet_lambda(i))
+        graphics.shaders.end_if()
+        let old_lambda = l4_get(old_lambda_l)
+        let prior = s2(old_lambda.x, old_lambda.y)
+        let rhs_base = s2(j.sub(sf(1.0f32)).sub(b2.w).neg(), norm.neg())
+        let rhs = s2_sub(rhs_base, s2_mul(alpha, prior))
+        // Solve both constraints together: at a rotation their gradients
+        // are parallel and the forces cancel. Form the Schur complement as
+        // a sum of squares to avoid cancellation for stiff materials.
+        let hh_raw = kt_weighted(h, h, w)
+        let gh = kt_weighted(g, h, w)
+        let hh = hh_raw.add(alpha.x)
+        let ratio = gh.div(hh)
+        let r = kt_m43_sub(g, kt_m43_scale(h, ratio))
+        let dl = rhs.x.div(hh)
+        let dd_num = rhs.y.sub(ratio.mul(rhs.x))
+        let dd_den = kt_weighted(r, r, w).add(alpha.y).add(ratio.mul(ratio).mul(alpha.x))
+        let dd = dd_num.div(dd_den)
+        // The nonzero rest norm gives the shear force geometric stiffness
+        // even where its linearized constraint is parallel to the volume
+        // gradient. Dampen only its volume-orthogonal increment with the
+        // mean diagonal of the rest shear Hessian.
+        let tangent = kt_m43_sub(g, kt_m43_scale(h, gh.div(hh_raw.max(sf(1e-16f32)))))
+        let grad = kt_gradients(inv_t)
+        let beta = alpha.y.div(alpha.y.add(sf(0.25f32).mul(kt_weighted(grad, grad, w))))
+        let one_minus_beta = sf(1.0f32).sub(beta)
+        let dx_rest = kt_m43_sub(r, kt_m43_scale(tangent, one_minus_beta))
+        let dx = kt_m43_add(kt_m43_scale(h, dl), kt_m43_scale(dx_rest, dd))
+        let nl0 = prior.x.add(dl.sub(ratio.mul(dd)))
+        let nl1 = prior.y.add(dd)
+        let new_lambda = l4_new(s4(nl0, nl1, sf(0.0f32), sf(0.0f32)))
+        let has_colliders = counts.y.gt(su(0u32))
+        // Keep all four corners in registers across the isotropic and fibre
+        // projections; graph coloring guarantees exclusive ownership.
+        let p0 = l3_new(a_xyz)
+        let p1 = l3_new(b_xyz)
+        let p2 = l3_new(c_xyz)
+        let p3 = l3_new(d_xyz)
+        graphics.shaders.begin_if(w.x.gt(sf(0.0f32)))
+            l3_set(p0, kt_maybe_project(ids.x, s3_add(l3_get(p0), s3_scale(dx.c0, w.x)), has_colliders))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(w.y.gt(sf(0.0f32)))
+            l3_set(p1, kt_maybe_project(ids.y, s3_add(l3_get(p1), s3_scale(dx.c1, w.y)), has_colliders))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(w.z.gt(sf(0.0f32)))
+            l3_set(p2, kt_maybe_project(ids.z, s3_add(l3_get(p2), s3_scale(dx.c2, w.z)), has_colliders))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(w.w.gt(sf(0.0f32)))
+            l3_set(p3, kt_maybe_project(ids.w, s3_add(l3_get(p3), s3_scale(dx.c3, w.w)), has_colliders))
+        graphics.shaders.end_if()
+        // Tension-only Green strain. Project in the same order as CpuSoft.
+        // batch.w is nonzero only when the mesh carries at least one fibre.
+        graphics.shaders.begin_if(u_ne(batch.w, su(0u32)))
+            let k = graphics.shaders.begin_for(su(0u32), su(2u32), 2u32)
+                let q = kt_tet_fibre(i, k)
+                graphics.shaders.continue_if(q.w.eq(sf(0.0f32)))
+                let p0v = l3_get(p0)
+                let p1v = l3_get(p1)
+                let p2v = l3_get(p2)
+                let p3v = l3_get(p3)
+                let term0 = s3_scale(s3_sub(p1v, p0v), q.x)
+                let term1 = s3_scale(s3_sub(p2v, p0v), q.y)
+                let term2 = s3_scale(s3_sub(p3v, p0v), q.z)
+                let v = s3_add(s3_add(term0, term1), term2)
+                let v2 = s3_dot(v, v)
+                let strain = sf(0.5f32).mul(v2.sub(sf(1.0f32)))
+                let last = s_select(k.eq(su(0u32)), old_lambda.z, old_lambda.w)
+                graphics.shaders.continue_if(strain.le(sf(0.0f32)).and(last.eq(sf(0.0f32))))
+                let coeff = s4(q.x.add(q.y).add(q.z).neg(), q.x, q.y, q.z)
+                let c2 = s4_mul(coeff, coeff)
+                let wc2 = s4_dot(w, c2)
+                let denom = v2.mul(wc2).add(q.w)
+                let num = strain.neg().sub(q.w.mul(last))
+                let fibre_delta = num.div(denom).min(last.neg())
+                let nl_now = l4_get(new_lambda)
+                let nl_val = last.add(fibre_delta)
+                let is_k0 = k.eq(su(0u32))
+                l4_set(new_lambda, s4(
+                    nl_now.x,
+                    nl_now.y,
+                    s_select(is_k0, nl_val, nl_now.z),
+                    s_select(is_k0, nl_now.w, nl_val),
+                ))
+                graphics.shaders.begin_if(s_ne(fibre_delta, sf(0.0f32)))
+                    let step = s3_scale(v, fibre_delta)
+                    graphics.shaders.begin_if(w.x.gt(sf(0.0f32)))
+                        l3_set(p0, kt_maybe_project(ids.x, s3_add(l3_get(p0), s3_scale(step, w.x.mul(coeff.x))), has_colliders))
+                    graphics.shaders.end_if()
+                    graphics.shaders.begin_if(w.y.gt(sf(0.0f32)))
+                        l3_set(p1, kt_maybe_project(ids.y, s3_add(l3_get(p1), s3_scale(step, w.y.mul(coeff.y))), has_colliders))
+                    graphics.shaders.end_if()
+                    graphics.shaders.begin_if(w.z.gt(sf(0.0f32)))
+                        l3_set(p2, kt_maybe_project(ids.z, s3_add(l3_get(p2), s3_scale(step, w.z.mul(coeff.z))), has_colliders))
+                    graphics.shaders.end_if()
+                    graphics.shaders.begin_if(w.w.gt(sf(0.0f32)))
+                        l3_set(p3, kt_maybe_project(ids.w, s3_add(l3_get(p3), s3_scale(step, w.w.mul(coeff.w))), has_colliders))
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_for()
+        graphics.shaders.end_if()
+        kt_tet_lambda_set(i, l4_get(new_lambda))
+        graphics.shaders.begin_if(w.x.gt(sf(0.0f32)))
+            kc_put(ids.x, l3_get(p0))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(w.y.gt(sf(0.0f32)))
+            kc_put(ids.y, l3_get(p1))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(w.z.gt(sf(0.0f32)))
+            kc_put(ids.z, l3_get(p2))
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(w.w.gt(sf(0.0f32)))
+            kc_put(ids.w, l3_get(p3))
+        graphics.shaders.end_if()
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}
+
+// The cloth one-ring binding holds pairs of vec4 (ids, weights) instead.
+// Read particles, not snap, since output and cage can overlap.
+pub fn prog_tet_embed() -> graphics.shaders.ComputeProgram {
+    provide { graphics.shaders.ComputeRecord } {
+        let i = tid_flat(128u32)
+        let batch = kc_batch()
+        graphics.shaders.return_if(i.ge(batch.z))
+        let base = i.mul(su(8u32))
+        let p = l3_new(s3_zero())
+        let k = graphics.shaders.begin_for(su(0u32), su(4u32), 4u32)
+            let idx = kc_incident(base.add(k))
+            let weight = kc_incident(base.add(su(4u32)).add(k)).as_f32()
+            let term = s3_scale(s4_xyz(kc_particle_p(idx)), weight)
+            l3_set(p, s3_add(l3_get(p), term))
+        graphics.shaders.end_for()
+        let w_out = kc_grid_atomic_load(su(0u32)).to_f32()
+        kc_snap_set(i, s4_from3_w(l3_get(p), w_out))
+        finish_precise(128u32, 1u32, 1u32)
+    }
+}

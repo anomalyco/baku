@@ -1,0 +1,308 @@
+/// Stable error codes and agent-friendly error payloads.
+namespace ba_core.engine_abi
+
+/// Every error code crossing the wire, with its default fix hint and CLI exit status.
+@derive(Copy, Eq, Hash)
+pub enum ErrorCode {
+    AuthError,
+    ParseError,
+    UnknownCommand,
+    ValidationError,
+    NotFound,
+    InvalidState,
+    DriverUnsafe,
+    BlenderError,
+    JobCancelled,
+    SessionStopping,
+    SessionCapacity,
+    Timeout,
+    ScriptError,
+    InternalError,
+}
+
+/// CLI exit statuses (ErrorCode.exit_code).
+pub const EXIT_FAILURE: i32 = 1i32
+pub const EXIT_USAGE: i32 = 2i32
+pub const EXIT_NOT_FOUND: i32 = 3i32
+pub const EXIT_STATE: i32 = 5i32
+pub const EXIT_CHECK_FAILED: i32 = 6i32
+
+/// Every code, in declaration order.
+pub const ErrorCode.ALL: [ErrorCode; 14] = [
+    ErrorCode.AuthError,
+    ErrorCode.ParseError,
+    ErrorCode.UnknownCommand,
+    ErrorCode.ValidationError,
+    ErrorCode.NotFound,
+    ErrorCode.InvalidState,
+    ErrorCode.DriverUnsafe,
+    ErrorCode.BlenderError,
+    ErrorCode.JobCancelled,
+    ErrorCode.SessionStopping,
+    ErrorCode.SessionCapacity,
+    ErrorCode.Timeout,
+    ErrorCode.ScriptError,
+    ErrorCode.InternalError,
+]
+
+/// Wire representation (matches the serde rename).
+pub fn ErrorCode.as_str(code: ErrorCode) -> str {
+    match code {
+        .AuthError => "AUTH_ERROR",
+        .ParseError => "PARSE_ERROR",
+        .UnknownCommand => "UNKNOWN_COMMAND",
+        .ValidationError => "VALIDATION_ERROR",
+        .NotFound => "NOT_FOUND",
+        .InvalidState => "INVALID_STATE",
+        .DriverUnsafe => "DRIVER_UNSAFE",
+        .BlenderError => "BLENDER_ERROR",
+        .JobCancelled => "JOB_CANCELLED",
+        .SessionStopping => "SESSION_STOPPING",
+        .SessionCapacity => "SESSION_CAPACITY",
+        .Timeout => "TIMEOUT",
+        .ScriptError => "SCRIPT_ERROR",
+        .InternalError => "INTERNAL_ERROR",
+    }
+}
+
+/// Variant name matching the Rust Debug representation.
+pub fn ErrorCode.debug_name(code: ErrorCode) -> str {
+    match code {
+        .AuthError => "AuthError",
+        .ParseError => "ParseError",
+        .UnknownCommand => "UnknownCommand",
+        .ValidationError => "ValidationError",
+        .NotFound => "NotFound",
+        .InvalidState => "InvalidState",
+        .DriverUnsafe => "DriverUnsafe",
+        .BlenderError => "BlenderError",
+        .JobCancelled => "JobCancelled",
+        .SessionStopping => "SessionStopping",
+        .SessionCapacity => "SessionCapacity",
+        .Timeout => "Timeout",
+        .ScriptError => "ScriptError",
+        .InternalError => "InternalError",
+    }
+}
+
+/// Parse the wire representation.
+pub fn ErrorCode.from_str(raw: str) -> Option<ErrorCode> {
+    if raw == "AUTH_ERROR" { return .Some(.AuthError) }
+    if raw == "PARSE_ERROR" { return .Some(.ParseError) }
+    if raw == "UNKNOWN_COMMAND" { return .Some(.UnknownCommand) }
+    if raw == "VALIDATION_ERROR" { return .Some(.ValidationError) }
+    if raw == "NOT_FOUND" { return .Some(.NotFound) }
+    if raw == "INVALID_STATE" { return .Some(.InvalidState) }
+    if raw == "DRIVER_UNSAFE" { return .Some(.DriverUnsafe) }
+    if raw == "BLENDER_ERROR" { return .Some(.BlenderError) }
+    if raw == "JOB_CANCELLED" { return .Some(.JobCancelled) }
+    if raw == "SESSION_STOPPING" { return .Some(.SessionStopping) }
+    if raw == "SESSION_CAPACITY" { return .Some(.SessionCapacity) }
+    if raw == "TIMEOUT" { return .Some(.Timeout) }
+    if raw == "SCRIPT_ERROR" { return .Some(.ScriptError) }
+    if raw == "INTERNAL_ERROR" { return .Some(.InternalError) }
+    .None
+}
+
+/// A concise, actionable default hint for this error class.
+pub fn ErrorCode.fix_hint(code: ErrorCode) -> str {
+    match code {
+        .AuthError => "Set BAKU_TOKEN to the daemon token, or start a daemon without a token.",
+        .ParseError => "Send exactly one 4-byte big-endian length-prefixed UTF-8 JSON frame (at most 32 MiB).",
+        .UnknownCommand => "Run 'ba commands' to list commands or 'ba search <term>' to find one by description.",
+        .ValidationError => "Run 'ba describe <command>' to inspect required fields, types and examples.",
+        .NotFound => "Check the name or path with 'ba scene.inspect' or 'ba session.info', then retry.",
+        .InvalidState => "Reset the session with 'ba session.reset' or satisfy the command's stated preconditions.",
+        .DriverUnsafe => "Rewrite the expression as a simple expression Blender's native evaluator accepts (numbers, driver variables, + - * /, and its functions such as sin, min, max); this build has no Python interpreter, so no option enables Python driver expressions.",
+        .BlenderError => "Inspect the daemon log and retry; simplify the scene if Blender reports a crash or OOM.",
+        .JobCancelled => "Start a new job; a cancelled job cannot be resumed.",
+        .SessionStopping => "Send it again: ba and MCP do so themselves on a fresh daemon once the old one has exited.",
+        .SessionCapacity => "Finish a job or save and close a session you own before trying again.",
+        .Timeout => "Increase timeout_ms, or split the work into smaller frame ranges or batches.",
+        .ScriptError => "Correct the call named in the message and run again; a failed run leaves the scene as it was.",
+        .InternalError => "Retry once; if it persists, report the command name and daemon log excerpt.",
+    }
+}
+
+/// The ba CLI's exit status for this code.
+pub fn ErrorCode.exit_code(code: ErrorCode) -> i32 {
+    match code {
+        .ParseError | .ValidationError | .UnknownCommand | .AuthError => EXIT_USAGE,
+        .NotFound => EXIT_NOT_FOUND,
+        .InvalidState | .DriverUnsafe | .JobCancelled | .SessionStopping => EXIT_STATE,
+        .SessionCapacity | .BlenderError | .Timeout | .ScriptError | .InternalError => EXIT_FAILURE,
+    }
+}
+
+/// Whether retrying the same request may succeed without changing inputs.
+pub fn ErrorCode.is_retryable(code: ErrorCode) -> bool {
+    match code {
+        .Timeout | .InternalError | .BlenderError | .SessionStopping | .SessionCapacity => true,
+        _ => false,
+    }
+}
+
+impl Show for ErrorCode {
+    fn show(code: ErrorCode, mut s: str) {
+        s.push(code.as_str())
+    }
+}
+
+/// Wire error payload carrying code, message, optional fix hint and optional details.
+pub struct ErrorBody {
+    pub code: ErrorCode
+    pub message: str
+    pub fix_hint: Option<str>
+    pub details: Option<std.json.Value>
+}
+
+pub fn ErrorBody.new(code: ErrorCode, message: str) -> ErrorBody {
+    ErrorBody {
+        code: code,
+        message: message.clone(),
+        fix_hint: .None,
+        details: .None,
+    }
+}
+
+pub fn ErrorBody.with_hint(move b: ErrorBody, hint: str) -> ErrorBody {
+    b.fix_hint = .Some(hint.clone())
+    b
+}
+
+pub fn ErrorBody.with_details(move b: ErrorBody, details: std.json.Value) -> ErrorBody {
+    b.details = .Some(details.clone())
+    b
+}
+
+/// The explicit hint if present, otherwise the code's default hint.
+pub fn ErrorBody.effective_fix_hint(b: ErrorBody) -> str {
+    if b.fix_hint is .Some(hint) {
+        return hint.clone()
+    }
+    b.code.fix_hint()
+}
+
+/// JSON encoding matching ErrorBody's serde representation (None options omitted).
+pub fn ErrorBody.to_json(b: ErrorBody) -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("code", ba_core.j_str(b.code.as_str())))
+    pairs.push(("message", ba_core.j_str(b.message)))
+    if b.fix_hint is .Some(hint) {
+        pairs.push(("fix_hint", ba_core.j_str(hint)))
+    }
+    if b.details is .Some(details) {
+        pairs.push(("details", details.clone()))
+    }
+    ba_core.j_obj(move pairs)
+}
+
+/// Parse a JSON object into an ErrorBody; unknown fields are ignored.
+pub fn ErrorBody.from_json(v: std.json.Value) -> Result<ErrorBody, ba_core.Error> {
+    if !v.is_object() {
+        return .Err(ba_core.err("expected a JSON object (error body)"))
+    }
+    let code_raw = match ba_core.j_get_str(v, "code") {
+        .Some(s) => s,
+        .None => return .Err(ba_core.err("missing or invalid field `code` in error body")),
+    }
+    let code = match ErrorCode.from_str(code_raw) {
+        .Some(c) => c,
+        .None => return .Err(ba_core.err("unknown error code `${code_raw}`")),
+    }
+    let message = match ba_core.j_get_str(v, "message") {
+        .Some(s) => s,
+        .None => return .Err(ba_core.err("missing or invalid field `message` in error body")),
+    }
+    let out = ErrorBody {
+        code: code,
+        message: move message,
+        fix_hint: .None,
+        details: .None,
+    }
+    if ba_core.j_has(v, "fix_hint") {
+        let hv = match ba_core.j_get(v, "fix_hint") {
+            .Some(x) => x,
+            .None => return .Err(ba_core.err("missing field `fix_hint` in error body")),
+        }
+        match hv {
+            .Null => {}
+            .Str { value } => { out.fix_hint = .Some(value.clone()) }
+            _ => return .Err(ba_core.err("invalid field `fix_hint` in error body")),
+        }
+    }
+    if ba_core.j_has(v, "details") {
+        let dv = match ba_core.j_get(v, "details") {
+            .Some(x) => x,
+            .None => return .Err(ba_core.err("missing field `details` in error body")),
+        }
+        if !dv.is_null() {
+            out.details = .Some(move dv)
+        }
+    }
+    .Ok(out)
+}
+
+/// Error returned by command handlers, carrying a stable code and optional details.
+pub struct CommandError {
+    pub code: ErrorCode
+    pub message: str
+    pub fix_hint: Option<str>
+    pub details: Option<std.json.Value>
+}
+
+pub fn CommandError.new(code: ErrorCode, message: str) -> CommandError {
+    CommandError {
+        code: code,
+        message: message.clone(),
+        fix_hint: .None,
+        details: .None,
+    }
+}
+
+pub fn CommandError.with_hint(move e: CommandError, hint: str) -> CommandError {
+    e.fix_hint = .Some(hint.clone())
+    e
+}
+
+/// Alias for with_hint, named after the wire field.
+pub fn CommandError.with_fix_hint(move e: CommandError, hint: str) -> CommandError {
+    e.with_hint(hint)
+}
+
+pub fn CommandError.with_details(move e: CommandError, details: std.json.Value) -> CommandError {
+    e.details = .Some(details.clone())
+    e
+}
+
+/// Convert to the wire body, filling in the code's default hint when the
+/// handler did not provide a more specific one.
+pub fn CommandError.to_body(e: CommandError) -> ErrorBody {
+    let hint: str = if e.fix_hint is .Some(h) {
+        h.clone()
+    } else {
+        e.code.fix_hint()
+    }
+    let details: Option<std.json.Value> = if e.details is .Some(d) {
+        .Some(d.clone())
+    } else {
+        .None
+    }
+    ErrorBody {
+        code: e.code,
+        message: e.message.clone(),
+        fix_hint: .Some(move hint),
+        details: move details,
+    }
+}
+
+/// Display rendering matching Rust's #[error("[{code:?}] {message}")].
+pub fn CommandError.format(e: CommandError) -> str {
+    "[${e.code.debug_name()}] ${e.message}"
+}
+
+impl Show for CommandError {
+    fn show(e: CommandError, mut s: str) {
+        s.push(e.format())
+    }
+}

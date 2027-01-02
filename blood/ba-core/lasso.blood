@@ -1,0 +1,2964 @@
+//! Pure-Blood 2D lasso -> 3D surface coordinate & crop resolver (`spatial.lasso`).
+
+namespace ba_core.lasso
+
+priv const MAX_GRID_SIDE: u64 = 48u64
+priv const MIN_GRID_SIDE: u64 = 16u64
+priv const MIN_CROP_MARGIN_PX: f64 = 24.0f64
+priv const DEFAULT_MARGIN: f64 = 0.35f64
+priv const FRUSTUM_EPS: f64 = 1e-6f64
+
+/// Input 2D lasso area in normalized `[0..1]` or pixel coordinates (top-left origin).
+pub enum LassoRegion {
+    Polygon(Vec<[f64; 2]>)
+    PolygonPx(Vec<[f64; 2]>)
+    Rect([f64; 4])
+}
+
+/// Validated `spatial.lasso` execution parameters.
+pub struct LassoRequest {
+    pub image: str
+    pub reg: LassoRegion
+    pub cam_meta: Option<std.json.Value>
+    pub frame: Option<i32>
+    pub out_crop: Option<str>
+    pub margin: f64
+    pub note: Option<str>
+}
+
+/// 6-plane convex frustum enclosing all rays of a 2D lasso bbox within one camera panel.
+/// A point `p` is inside when `dot(normal, p) + offset >= -FRUSTUM_EPS` for all 6 planes.
+pub struct PanelFrustum {
+    planes: [([f64; 3], f64); 6]
+}
+
+priv fn frustum_plane(n: [f64; 3], c_cam: f64, pos: [f64; 3]) -> ([f64; 3], f64) {
+    (n, c_cam - ba_core.dom.geom.dot(n, pos))
+}
+
+priv fn PanelFrustum.from_panel_and_bbox(panel: ba_core.cam_sidecar.CamPanel, bbox_px: [f64; 4]) -> Option<PanelFrustum> {
+    let rx = panel.rect_px[0u64].to_f64()
+    let ry = panel.rect_px[1u64].to_f64()
+    let rw = panel.rect_px[2u64].to_f64()
+    let rh = panel.rect_px[3u64].to_f64()
+    if rw <= 0.0f64 || rh <= 0.0f64 {
+        return .None
+    }
+    let min_x = bbox_px[0u64]
+    let min_y = bbox_px[1u64]
+    let max_x = bbox_px[2u64]
+    let max_y = bbox_px[3u64]
+    if max_x < rx || min_x > rx + rw || max_y < ry || min_y > ry + rh {
+        return .None
+    }
+    // Only apply exact plane culling when camera basis axes are orthonormal.
+    let ortho_err = std.f64.abs(ba_core.dom.geom.dot(panel.right, panel.up))
+        + std.f64.abs(ba_core.dom.geom.dot(panel.right, panel.forward))
+        + std.f64.abs(ba_core.dom.geom.dot(panel.up, panel.forward))
+        + std.f64.abs(ba_core.dom.geom.length(panel.right) - 1.0f64)
+        + std.f64.abs(ba_core.dom.geom.length(panel.up) - 1.0f64)
+        + std.f64.abs(ba_core.dom.geom.length(panel.forward) - 1.0f64)
+    if !std.f64.is_finite(ortho_err) || ortho_err > 1e-4f64 {
+        return .None
+    }
+
+    let u0 = std.f64.clamp((min_x - rx) / rw, 0.0f64, 1.0f64)
+    let u1 = std.f64.clamp((max_x - rx) / rw, 0.0f64, 1.0f64)
+    let vp0 = std.f64.clamp((min_y - ry) / rh, 0.0f64, 1.0f64)
+    let vp1 = std.f64.clamp((max_y - ry) / rh, 0.0f64, 1.0f64)
+    let vf0 = 1.0f64 - vp1
+    let vf1 = 1.0f64 - vp0
+
+    let cx_min: f64 = 0.0f64
+    let cx_max: f64 = 0.0f64
+    let cy_min: f64 = 0.0f64
+    let cy_max: f64 = 0.0f64
+    if panel.view_plane is .Some(vp) {
+        let x0 = vp[0u64]
+        let x1 = vp[1u64]
+        let y0 = vp[2u64]
+        let y1 = vp[3u64]
+        cx_min = x0 + u0 * (x1 - x0)
+        cx_max = x0 + u1 * (x1 - x0)
+        cy_min = y0 + vf0 * (y1 - y0)
+        cy_max = y0 + vf1 * (y1 - y0)
+    } else {
+        match panel.projection {
+            .Perspective => {
+                let fov_y = match panel.fov_y_rad {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                let tan_y = std.f64.tan(0.5f64 * fov_y)
+                let tan_x = tan_y * (rw / rh)
+                cx_min = (2.0f64 * u0 - 1.0f64) * tan_x
+                cx_max = (2.0f64 * u1 - 1.0f64) * tan_x
+                cy_min = (2.0f64 * vf0 - 1.0f64) * tan_y
+                cy_max = (2.0f64 * vf1 - 1.0f64) * tan_y
+            }
+            .Ortho => {
+                let s = match panel.ortho_scale {
+                    .Some(v) => v
+                    .None => return .None
+                }
+                let half_w: f64 = 0.0f64
+                let half_h: f64 = 0.0f64
+                if rw >= rh {
+                    half_w = 0.5f64 * s
+                    half_h = 0.5f64 * s * (rh / rw)
+                } else {
+                    half_w = 0.5f64 * s * (rw / rh)
+                    half_h = 0.5f64 * s
+                }
+                cx_min = (2.0f64 * u0 - 1.0f64) * half_w
+                cx_max = (2.0f64 * u1 - 1.0f64) * half_w
+                cy_min = (2.0f64 * vf0 - 1.0f64) * half_h
+                cy_max = (2.0f64 * vf1 - 1.0f64) * half_h
+            }
+        }
+    }
+
+    let pos = panel.camera_pos
+    let r = panel.right
+    let u = panel.up
+    let f = panel.forward
+
+    let planes: [([f64; 3], f64); 6] = match panel.projection {
+        .Perspective => [
+            frustum_plane(f, 0.0f64 - panel.near, pos),
+            frustum_plane(ba_core.dom.geom.scale(f, -1.0f64), panel.far, pos),
+            frustum_plane(ba_core.dom.geom.sub(r, ba_core.dom.geom.scale(f, cx_min)), 0.0f64, pos),
+            frustum_plane(ba_core.dom.geom.sub(ba_core.dom.geom.scale(f, cx_max), r), 0.0f64, pos),
+            frustum_plane(ba_core.dom.geom.sub(u, ba_core.dom.geom.scale(f, cy_min)), 0.0f64, pos),
+            frustum_plane(ba_core.dom.geom.sub(ba_core.dom.geom.scale(f, cy_max), u), 0.0f64, pos),
+        ]
+        .Ortho => [
+            frustum_plane(f, 0.0f64 - panel.near, pos),
+            frustum_plane(ba_core.dom.geom.scale(f, -1.0f64), panel.far, pos),
+            frustum_plane(r, 0.0f64 - cx_min, pos),
+            frustum_plane(ba_core.dom.geom.scale(r, -1.0f64), cx_max, pos),
+            frustum_plane(u, 0.0f64 - cy_min, pos),
+            frustum_plane(ba_core.dom.geom.scale(u, -1.0f64), cy_max, pos),
+        ]
+    }
+    .Some(PanelFrustum { planes: planes })
+}
+
+pub fn PanelFrustum.overlaps_aabb(s: PanelFrustum, bounds: ([f64; 3], [f64; 3])) -> bool {
+    let lo = bounds.0
+    let hi = bounds.1
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let n = s.planes[i].0
+        let off = s.planes[i].1
+        let support = [
+            if n[0u64] >= 0.0f64 { hi[0u64] } else { lo[0u64] },
+            if n[1u64] >= 0.0f64 { hi[1u64] } else { lo[1u64] },
+            if n[2u64] >= 0.0f64 { hi[2u64] } else { lo[2u64] },
+        ]
+        if ba_core.dom.geom.dot(n, support) + off < 0.0f64 - FRUSTUM_EPS {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn PanelFrustum.overlaps_tri(s: PanelFrustum, a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> bool {
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let n = s.planes[i].0
+        let off = s.planes[i].1
+        if ba_core.dom.geom.dot(n, a) + off < 0.0f64 - FRUSTUM_EPS
+            && ba_core.dom.geom.dot(n, b) + off < 0.0f64 - FRUSTUM_EPS
+            && ba_core.dom.geom.dot(n, c) + off < 0.0f64 - FRUSTUM_EPS
+        {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Build the union frustum filter for all camera panels overlapped by `bbox_px`.
+pub fn build_frustum_filter(panels: [ba_core.cam_sidecar.CamPanel], bbox_px: [f64; 4]) -> Option<Vec<PanelFrustum>> {
+    let out = Vec.new<PanelFrustum>()
+    let i: u64 = 0u64
+    while i < panels.len() {
+        let p = panels[i]
+        let rx = p.rect_px[0u64].to_f64()
+        let ry = p.rect_px[1u64].to_f64()
+        let rw = p.rect_px[2u64].to_f64()
+        let rh = p.rect_px[3u64].to_f64()
+        if bbox_px[2u64] < rx || bbox_px[0u64] > rx + rw || bbox_px[3u64] < ry || bbox_px[1u64] > ry + rh {
+            i += 1u64
+            continue
+        }
+        let pf = match PanelFrustum.from_panel_and_bbox(p, bbox_px) {
+            .Some(v) => v
+            .None => return .None
+        }
+        out.push(move pf)
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// Render-visible solid surface with world AABB and lazy BVH builder.
+pub struct LassoSurface {
+    pub name: str
+    pub bounds: ([f64; 3], [f64; 3])
+    bvh: Option<ba_core.dom.geom.TriBvh>
+    builder_fn: Option<fn() -> ba_core.dom.geom.TriBvh>
+    build_positions: Option<Vec<[f64; 3]>>
+    build_tris: Option<Vec<[u32; 3]>>
+}
+
+priv fn bounds_finite(bounds: ([f64; 3], [f64; 3])) -> bool {
+    let lo = bounds.0
+    let hi = bounds.1
+    std.f64.is_finite(lo[0u64]) && std.f64.is_finite(lo[1u64]) && std.f64.is_finite(lo[2u64])
+        && std.f64.is_finite(hi[0u64]) && std.f64.is_finite(hi[1u64]) && std.f64.is_finite(hi[2u64])
+}
+
+pub fn LassoSurface.lazy(name: str, bounds: ([f64; 3], [f64; 3]), move build: fn() -> ba_core.dom.geom.TriBvh) -> Option<LassoSurface> {
+    if !bounds_finite(bounds) {
+        return .None
+    }
+    let blo = bounds.0
+    let bhi = bounds.1
+    let owned_bounds: ([f64; 3], [f64; 3]) = ([blo[0u64], blo[1u64], blo[2u64]], [bhi[0u64], bhi[1u64], bhi[2u64]])
+    .Some(LassoSurface {
+        name: name.clone(),
+        bounds: owned_bounds,
+        bvh: .None,
+        builder_fn: .Some(build),
+        build_positions: .None,
+        build_tris: .None,
+    })
+}
+
+pub fn LassoSurface.from_bvh(name: str, move bvh: ba_core.dom.geom.TriBvh) -> Option<LassoSurface> {
+    if ba_core.dom.geom.TriBvh.is_empty(bvh) {
+        return .None
+    }
+    let bounds = match ba_core.dom.geom.TriBvh.bounds(bvh) {
+        .Some(v) => v
+        .None => return .None
+    }
+    .Some(LassoSurface {
+        name: name.clone(),
+        bounds: bounds,
+        bvh: .Some(bvh),
+        builder_fn: .None,
+        build_positions: .None,
+        build_tris: .None,
+    })
+}
+
+priv fn surface_lazy_data(name: str, bounds: ([f64; 3], [f64; 3]), move positions: Vec<[f64; 3]>, move tris: Vec<[u32; 3]>) -> Option<LassoSurface> {
+    if !bounds_finite(bounds) {
+        return .None
+    }
+    let blo = bounds.0
+    let bhi = bounds.1
+    let owned_bounds: ([f64; 3], [f64; 3]) = ([blo[0u64], blo[1u64], blo[2u64]], [bhi[0u64], bhi[1u64], bhi[2u64]])
+    .Some(LassoSurface {
+        name: name.clone(),
+        bounds: owned_bounds,
+        bvh: .None,
+        builder_fn: .None,
+        build_positions: .Some(positions),
+        build_tris: .Some(tris),
+    })
+}
+
+priv fn LassoSurface.ensure_bvh(mut s: LassoSurface) {
+    if s.bvh.is_some() {
+        return
+    }
+    let fn_opt: Option<fn() -> ba_core.dom.geom.TriBvh> = match s.builder_fn {
+        .Some(f) => Option.Some(f)
+        .None => Option.None
+    }
+    s.builder_fn = .None
+    match move fn_opt {
+        .Some(f) => {
+            let built = f()
+            s.bvh = .Some(built)
+            return
+        }
+        .None => {}
+    }
+    let pos_opt = std.Option.take(mut s.build_positions)
+    let tri_opt = std.Option.take(mut s.build_tris)
+    match move pos_opt {
+        .Some(positions) => {
+            match move tri_opt {
+                .Some(tris) => {
+                    let built = ba_core.dom.geom.TriBvh.build(positions.view_of(), tris.view_of())
+                    s.bvh = .Some(built)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn LassoSurface.raycast(s: LassoSurface, origin: [f64; 3], dir: [f64; 3], t_max: f64) -> Option<ba_core.dom.geom.RayHit> {
+    match s.bvh {
+        .Some(b) => ba_core.dom.geom.TriBvh.raycast(b, origin, dir, t_max)
+        .None => .None
+    }
+}
+
+priv fn invalid(msg: str, hint: str) -> ba_core.engine_abi.CommandError {
+    ba_core.engine_abi.CommandError.new(ba_core.engine_abi.ErrorCode.ValidationError, msg).with_hint(hint)
+}
+
+priv fn not_found(msg: str, hint: str) -> ba_core.engine_abi.CommandError {
+    ba_core.engine_abi.CommandError.new(ba_core.engine_abi.ErrorCode.NotFound, msg).with_hint(hint)
+}
+
+/// Round to `digits` decimals without `-0.0`.
+priv fn round_n(v: f64, digits: i32) -> f64 {
+    if !std.f64.is_finite(v) {
+        return 0.0f64
+    }
+    let f = ba_core.powi_f64(10.0f64, digits)
+    let r = std.f64.round(v * f) / f
+    if r == 0.0f64 { 0.0f64 } else { r }
+}
+
+priv fn r6(v: f64) -> f64 {
+    round_n(v, 6i32)
+}
+
+priv fn r2(v: f64) -> f64 {
+    round_n(v, 2i32)
+}
+
+priv fn vec3_json(v: [f64; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(ba_core.j_f64(r6(v[0u64])))
+    items.push(ba_core.j_f64(r6(v[1u64])))
+    items.push(ba_core.j_f64(r6(v[2u64])))
+    ba_core.j_arr(move items)
+}
+
+priv fn bbox4_json(v: [f64; 4], digits: i32) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(4u64)
+    items.push(ba_core.j_f64(round_n(v[0u64], digits)))
+    items.push(ba_core.j_f64(round_n(v[1u64], digits)))
+    items.push(ba_core.j_f64(round_n(v[2u64], digits)))
+    items.push(ba_core.j_f64(round_n(v[3u64], digits)))
+    ba_core.j_arr(move items)
+}
+
+/// Read image dimensions (and decode full RGBA pixels only when `decode_pixels` is true).
+pub fn load_lasso_image_or_dims(path: str, decode_pixels: bool) -> Result<([u32; 2], Option<ba_core.img_io.Rgba8Image>), ba_core.engine_abi.CommandError> needs { std.sys.Fs } {
+    let exists = match ba_core.fs_exists(path) {
+        .Ok(v) => v
+        .Err(_e) => false
+    }
+    if !exists {
+        return .Err(not_found(
+            "Image '${path}' not found",
+            "Pass an existing rendered PNG path in 'image'.",
+        ))
+    }
+    let bytes = match ba_core.fs_read(path) {
+        .Ok(b) => b
+        .Err(e) => return .Err(invalid(
+            "Could not open image '${path}': ${ba_core.Error.format(e)}",
+            "Pass a valid PNG image in 'image'.",
+        ))
+    }
+    if decode_pixels {
+        let rgba = match ba_core.img_io.decode_rgba8(bytes.view_of()) {
+            .Ok(img) => img
+            .Err(e) => return .Err(invalid(
+                "Could not decode image '${path}': ${ba_core.Error.format(e)}",
+                "Pass a valid PNG image in 'image'.",
+            ))
+        }
+        if rgba.width == 0u32 || rgba.height == 0u32 {
+            return .Err(invalid(
+                "Image '${path}' has zero dimensions",
+                "Pass a non-empty rendered PNG image.",
+            ))
+        }
+        let dims: [u32; 2] = [rgba.width, rgba.height]
+        .Ok((dims, .Some(rgba)))
+    } else {
+        let info = match ba_core.img_io.probe(bytes.view_of()) {
+            .Ok(v) => v
+            .Err(e) => return .Err(invalid(
+                "Could not read image header '${path}': ${ba_core.Error.format(e)}",
+                "Pass a valid PNG image in 'image'.",
+            ))
+        }
+        if info.width == 0u32 || info.height == 0u32 {
+            return .Err(invalid(
+                "Image '${path}' has zero dimensions",
+                "Pass a non-empty rendered PNG image.",
+            ))
+        }
+        let dims: [u32; 2] = [info.width, info.height]
+        .Ok((dims, .None))
+    }
+}
+
+priv fn parse_json_bytes(bytes: [u8]) -> Result<std.json.Value, str> {
+    try {
+        .Ok(std.json.Value.parse_bytes(bytes)?)
+    } catch {
+        e => .Err(std.json.Bad.format(e))
+    }
+}
+
+priv fn auto_cam_meta(image_path: str) -> Result<std.json.Value, ba_core.engine_abi.CommandError> needs { std.sys.Fs } {
+    let discovered = ba_core.cam_sidecar.discover_cam_sidecar(image_path)
+    let sidecar_path = match move discovered {
+        .Some(p) => p
+        .None => {
+            let expected = ba_core.cam_sidecar.cam_sidecar_path(image_path)
+            return .Err(not_found(
+                "Camera sidecar '${expected}' not found for image '${image_path}'",
+                "Render the PNG with render.frame or render.contact_sheet to emit <image>.cam.json, or pass 'cam_meta' explicitly.",
+            ))
+        }
+    }
+    let bytes = match ba_core.fs_read(sidecar_path) {
+        .Ok(b) => b
+        .Err(e) => return .Err(not_found(
+            "Could not read camera sidecar '${sidecar_path}': ${ba_core.Error.format(e)}",
+            "Check that the .cam.json file exists and is readable.",
+        ))
+    }
+    match parse_json_bytes(bytes.view_of()) {
+        .Ok(v) => .Ok(v)
+        .Err(msg) => .Err(invalid(
+            "Invalid JSON in camera sidecar '${sidecar_path}': ${msg}",
+            "Pass valid camera metadata JSON matching the .cam.json v1 schema.",
+        ))
+    }
+}
+
+/// Load or parse `cam_meta` (inline JSON, explicit JSON file path, or `<image>.cam.json` /
+/// `<stem>.cam.json` auto-discovery).
+pub fn resolve_cam_meta(
+    image_path: str,
+    cam_meta_param: Option<std.json.Value>,
+    img_size: [u32; 2],
+) -> Result<ba_core.cam_sidecar.CamSidecar, ba_core.engine_abi.CommandError> needs { std.sys.Fs, std.sys.FsSys } {
+    let raw_value = match cam_meta_param {
+        .None => auto_cam_meta(image_path)?
+        .Some(v) => {
+            if v.is_null() {
+                auto_cam_meta(image_path)?
+            } else if v.is_str() {
+                let raw_path_opt = v.as_str()
+                let path = match move raw_path_opt {
+                    .Some(s) => s
+                    .None => return .Err(invalid(
+                        "'cam_meta' must be a file path string or inline JSON object",
+                        "Omit 'cam_meta' to auto-load <image>.cam.json, or pass a path or object.",
+                    ))
+                }
+                let exists = match ba_core.fs_exists(path) {
+                    .Ok(b) => b
+                    .Err(_e) => false
+                }
+                if !exists {
+                    return .Err(not_found(
+                        "Camera metadata file '${path}' not found",
+                        "Pass an existing .cam.json path or inline camera metadata object in 'cam_meta'.",
+                    ))
+                }
+                let bytes = match ba_core.fs_read(path) {
+                    .Ok(b) => b
+                    .Err(e) => return .Err(not_found(
+                        "Could not read camera metadata '${path}': ${ba_core.Error.format(e)}",
+                        "Check that the camera metadata file is readable.",
+                    ))
+                }
+                match parse_json_bytes(bytes.view_of()) {
+                    .Ok(parsed) => parsed
+                    .Err(msg) => return .Err(invalid(
+                        "Invalid JSON in camera metadata '${path}': ${msg}",
+                        "Pass valid camera metadata JSON matching the .cam.json v1 schema.",
+                    ))
+                }
+            } else if v.is_object() {
+                v.clone()
+            } else {
+                return .Err(invalid(
+                    "'cam_meta' must be a file path string or inline JSON object",
+                    "Omit 'cam_meta' to auto-load <image>.cam.json, or pass a path or object.",
+                ))
+            }
+        }
+    }
+
+    match ba_core.cam_sidecar.parse_cam_meta_value(raw_value, img_size) {
+        .Ok(s) => .Ok(s)
+        .Err(msg) => .Err(invalid(
+            "Invalid camera metadata: ${msg}",
+            "Provide valid camera panel fields (projection, camera_pos, forward, right, up, and view_plane or fov_y_rad/ortho_scale).",
+        ))
+    }
+}
+
+/// Default margin validation (`0.0..=10.0`, default `0.35`).
+pub fn parse_margin(val: Option<std.json.Value>) -> Result<f64, ba_core.engine_abi.CommandError> {
+    match val {
+        .None => .Ok(DEFAULT_MARGIN)
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(DEFAULT_MARGIN)
+            }
+            let m = match v.as_f64() {
+                .Some(x) => {
+                    if std.f64.is_finite(x) {
+                        x
+                    } else {
+                        return .Err(invalid(
+                            "Parameter 'margin' must be a finite number",
+                            "Pass a non-negative number such as 0.35.",
+                        ))
+                    }
+                }
+                .None => return .Err(invalid(
+                    "Parameter 'margin' must be a finite number",
+                    "Pass a non-negative number such as 0.35.",
+                ))
+            }
+            if m < 0.0f64 || m > 10.0f64 {
+                return .Err(invalid(
+                    "Parameter 'margin' must be between 0.0 and 10.0, got ${m}",
+                    "Use a margin fraction in 0.0..=10.0 (default 0.35).",
+                ))
+            }
+            .Ok(m)
+        }
+    }
+}
+
+priv fn opt_non_null(opt: Option<std.json.Value>) -> bool {
+    match opt {
+        .Some(v) => !v.is_null()
+        .None => false
+    }
+}
+
+priv fn parse_xy_list(val: std.json.Value, name: str) -> Result<Vec<[f64; 2]>, ba_core.engine_abi.CommandError> {
+    if !val.is_array() {
+        return .Err(invalid(
+            "'${name}' must be an array of [x, y] vertices",
+            "Pass at least 3 vertices in '${name}'.",
+        ))
+    }
+    let arr = ba_core.j_as_vec(val)
+    if arr.len() < 3u64 {
+        return .Err(invalid(
+            "'${name}' requires at least 3 vertices, got ${arr.len()}",
+            "Pass at least 3 non-collinear [x, y] points in '${name}'.",
+        ))
+    }
+    let pts = Vec.with_capacity<[f64; 2]>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let item = arr[i].clone()
+        if !item.is_array() {
+            return .Err(invalid(
+                "${name}[${i}] must be a 2-number [x, y] array",
+                "Pass [x, y] coordinate pairs in '${name}'.",
+            ))
+        }
+        let pair = ba_core.j_as_vec(item)
+        if pair.len() != 2u64 {
+            return .Err(invalid(
+                "${name}[${i}] must be a 2-number [x, y] array",
+                "Pass [x, y] coordinate pairs in '${name}'.",
+            ))
+        }
+        let x = match pair[0u64].as_f64() {
+            .Some(v) => {
+                if std.f64.is_finite(v) {
+                    v
+                } else {
+                    return .Err(invalid(
+                        "${name}[${i}][0] must be a finite number",
+                        "All polygon coordinates must be finite numbers.",
+                    ))
+                }
+            }
+            .None => return .Err(invalid(
+                "${name}[${i}][0] must be a finite number",
+                "All polygon coordinates must be finite numbers.",
+            ))
+        }
+        let y = match pair[1u64].as_f64() {
+            .Some(v) => {
+                if std.f64.is_finite(v) {
+                    v
+                } else {
+                    return .Err(invalid(
+                        "${name}[${i}][1] must be a finite number",
+                        "All polygon coordinates must be finite numbers.",
+                    ))
+                }
+            }
+            .None => return .Err(invalid(
+                "${name}[${i}][1] must be a finite number",
+                "All polygon coordinates must be finite numbers.",
+            ))
+        }
+        pts.push([x, y])
+        i += 1u64
+    }
+    .Ok(pts)
+}
+
+/// Parse one of `polygon`, `polygon_px`, or `rect` from command parameters.
+pub fn parse_region_params(params: std.json.Value) -> Result<LassoRegion, ba_core.engine_abi.CommandError> {
+    let poly_opt = ba_core.j_get(params, "polygon")
+    let poly_px_opt = ba_core.j_get(params, "polygon_px")
+    let rect_opt = ba_core.j_get(params, "rect")
+    let has_poly = opt_non_null(poly_opt)
+    let has_poly_px = opt_non_null(poly_px_opt)
+    let has_rect = opt_non_null(rect_opt)
+    let count = (if has_poly { 1u64 } else { 0u64 })
+        + (if has_poly_px { 1u64 } else { 0u64 })
+        + (if has_rect { 1u64 } else { 0u64 })
+    if count != 1u64 {
+        return .Err(invalid(
+            "Pass exactly one of 'polygon', 'polygon_px', or 'rect'",
+            "Example: {\"image\": \"hero.png\", \"rect\": [0.35, 0.35, 0.65, 0.65]}.",
+        ))
+    }
+    if has_poly {
+        let pv = match move poly_opt {
+            .Some(v) => v
+            .None => std.json.Value.Null
+        }
+        let pts = parse_xy_list(pv, "polygon")?
+        return .Ok(LassoRegion.Polygon(pts))
+    }
+    if has_poly_px {
+        let pv = match move poly_px_opt {
+            .Some(v) => v
+            .None => std.json.Value.Null
+        }
+        let pts = parse_xy_list(pv, "polygon_px")?
+        return .Ok(LassoRegion.PolygonPx(pts))
+    }
+    let rv = match move rect_opt {
+        .Some(v) => v
+        .None => std.json.Value.Null
+    }
+    if !rv.is_array() {
+        return .Err(invalid(
+            "'rect' must be a 4-number array [u0, v0, u1, v1]",
+            "Pass normalized bounds [u0, v0, u1, v1] with top-left origin.",
+        ))
+    }
+    let arr = ba_core.j_as_vec(rv)
+    if arr.len() != 4u64 {
+        return .Err(invalid(
+            "'rect' must be a 4-number array [u0, v0, u1, v1]",
+            "Pass normalized bounds [u0, v0, u1, v1] with top-left origin.",
+        ))
+    }
+    let r: [f64; 4] = [0.0f64; 4]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let x = match arr[i].as_f64() {
+            .Some(v) => {
+                if std.f64.is_finite(v) {
+                    v
+                } else {
+                    return .Err(invalid(
+                        "rect[${i}] must be a finite number",
+                        "Pass four finite numbers in 'rect'.",
+                    ))
+                }
+            }
+            .None => return .Err(invalid(
+                "rect[${i}] must be a finite number",
+                "Pass four finite numbers in 'rect'.",
+            ))
+        }
+        r[i] = x
+        i += 1u64
+    }
+    .Ok(LassoRegion.Rect(r))
+}
+
+/// Convert `LassoRegion` into `(poly_px, poly_norm)` and validate non-degeneracy.
+pub fn convert_region(reg: LassoRegion, img_w: u32, img_h: u32) -> Result<(Vec<[f64; 2]>, Vec<[f64; 2]>), ba_core.engine_abi.CommandError> {
+    let w = img_w.to_f64()
+    let h = img_h.to_f64()
+    let poly_px = Vec.new<[f64; 2]>()
+    let poly_norm = Vec.new<[f64; 2]>()
+    match reg {
+        .Polygon(norm) => {
+            let bad = norm.len() < 3u64
+            let bad_finite = false
+            let i: u64 = 0u64
+            while i < norm.len() {
+                let p = norm[i]
+                if !std.f64.is_finite(p[0u64]) || !std.f64.is_finite(p[1u64]) {
+                    bad_finite = true
+                    break
+                }
+                i += 1u64
+            }
+            if bad || bad_finite {
+                return .Err(invalid(
+                    "'polygon' must contain at least 3 finite [u, v] vertices",
+                    "Pass at least 3 finite normalized vertices.",
+                ))
+            }
+            let j: u64 = 0u64
+            while j < norm.len() {
+                let p = norm[j]
+                let uv: [f64; 2] = [p[0u64], p[1u64]]
+                poly_px.push([uv[0u64] * w, uv[1u64] * h])
+                poly_norm.push(uv)
+                j += 1u64
+            }
+        }
+        .PolygonPx(px) => {
+            let bad = px.len() < 3u64
+            let bad_finite = false
+            let i: u64 = 0u64
+            while i < px.len() {
+                let p = px[i]
+                if !std.f64.is_finite(p[0u64]) || !std.f64.is_finite(p[1u64]) {
+                    bad_finite = true
+                    break
+                }
+                i += 1u64
+            }
+            if bad || bad_finite {
+                return .Err(invalid(
+                    "'polygon_px' must contain at least 3 finite [x, y] vertices",
+                    "Pass at least 3 finite pixel vertices.",
+                ))
+            }
+            let j: u64 = 0u64
+            while j < px.len() {
+                let p = px[j]
+                poly_px.push([p[0u64], p[1u64]])
+                poly_norm.push([p[0u64] / w, p[1u64] / h])
+                j += 1u64
+            }
+        }
+        .Rect(arr) => {
+            let a0 = arr[0u64]
+            let b0 = arr[1u64]
+            let a1 = arr[2u64]
+            let b1 = arr[3u64]
+            if !std.f64.is_finite(a0) || !std.f64.is_finite(b0) || !std.f64.is_finite(a1) || !std.f64.is_finite(b1) {
+                return .Err(invalid(
+                    "'rect' coordinates must be finite numbers",
+                    "Pass four finite numbers [u0, v0, u1, v1].",
+                ))
+            }
+            let lo_x = std.f64.min(a0, a1)
+            let hi_x = std.f64.max(a0, a1)
+            let lo_y = std.f64.min(b0, b1)
+            let hi_y = std.f64.max(b0, b1)
+            if (hi_x - lo_x) <= 1e-9f64 || (hi_y - lo_y) <= 1e-9f64 {
+                return .Err(invalid(
+                    "'rect' is degenerate (zero width or height)",
+                    "Pass a rectangle with u0 != u1 and v0 != v1.",
+                ))
+            }
+            let is_pixel_rect = (hi_x > 1.0f64 || hi_y > 1.0f64)
+                && (hi_x - lo_x) >= 2.0f64
+                && (hi_y - lo_y) >= 2.0f64
+                && lo_x >= 0.0f64
+                && lo_y >= 0.0f64
+                && hi_x <= w
+                && hi_y <= h
+            if is_pixel_rect {
+                poly_px.push([lo_x, lo_y])
+                poly_px.push([hi_x, lo_y])
+                poly_px.push([hi_x, hi_y])
+                poly_px.push([lo_x, hi_y])
+                let j: u64 = 0u64
+                while j < poly_px.len() {
+                    let p = poly_px[j]
+                    poly_norm.push([p[0u64] / w, p[1u64] / h])
+                    j += 1u64
+                }
+            } else {
+                poly_norm.push([lo_x, lo_y])
+                poly_norm.push([hi_x, lo_y])
+                poly_norm.push([hi_x, hi_y])
+                poly_norm.push([lo_x, hi_y])
+                let j: u64 = 0u64
+                while j < poly_norm.len() {
+                    let p = poly_norm[j]
+                    poly_px.push([p[0u64] * w, p[1u64] * h])
+                    j += 1u64
+                }
+            }
+        }
+    }
+
+    if !polygon_non_collinear(poly_px.view_of()) {
+        return .Err(invalid(
+            "Lasso polygon is degenerate (vertices are collinear or coincident)",
+            "Pass a polygon with at least 3 non-collinear vertices.",
+        ))
+    }
+    .Ok((poly_px, poly_norm))
+}
+
+priv fn polygon_non_collinear(poly: [[f64; 2]]) -> bool {
+    if poly.len() < 3u64 {
+        return false
+    }
+    let p0 = poly[0u64]
+    let p0x = p0[0u64]
+    let p0y = p0[1u64]
+    let i: u64 = 1u64
+    while i < poly.len() {
+        let pi = poly[i]
+        let dx1 = pi[0u64] - p0x
+        let dy1 = pi[1u64] - p0y
+        let j: u64 = i + 1u64
+        while j < poly.len() {
+            let p = poly[j]
+            let dx2 = p[0u64] - p0x
+            let dy2 = p[1u64] - p0y
+            let cross2 = std.f64.abs(dx1 * dy2 - dy1 * dx2)
+            if cross2 > 1e-9f64 {
+                return true
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn point_to_segment_dist_sq(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let ab0 = b[0u64] - a[0u64]
+    let ab1 = b[1u64] - a[1u64]
+    let ap0 = p[0u64] - a[0u64]
+    let ap1 = p[1u64] - a[1u64]
+    let len_sq = ab0 * ab0 + ab1 * ab1
+    let t: f64 = if len_sq > 1e-18f64 {
+        std.f64.clamp((ap0 * ab0 + ap1 * ab1) / len_sq, 0.0f64, 1.0f64)
+    } else {
+        0.0f64
+    }
+    let dx = ap0 - t * ab0
+    let dy = ap1 - t * ab1
+    dx * dx + dy * dy
+}
+
+/// Even-odd point-in-polygon test with boundary inclusion tolerance.
+priv fn point_in_polygon(p: [f64; 2], poly: [[f64; 2]]) -> bool {
+    let inside = false
+    let n = poly.len()
+    let i: u64 = 0u64
+    while i < n {
+        let a = poly[i]
+        let b = poly[(i + 1u64) % n]
+        let a0 = a[0u64]
+        let a1 = a[1u64]
+        let b0 = b[0u64]
+        let b1 = b[1u64]
+        if point_to_segment_dist_sq(p, a, b) <= 1e-12f64 {
+            return true
+        }
+        if (a1 > p[1u64]) != (b1 > p[1u64]) {
+            let x_cross = a0 + (p[1u64] - a1) * (b0 - a0) / (b1 - a1)
+            if p[0u64] < x_cross {
+                inside = !inside
+            }
+        }
+        i += 1u64
+    }
+    inside
+}
+
+priv fn polygon_centroid(poly: [[f64; 2]]) -> [f64; 2] {
+    let n = poly.len()
+    let area2: f64 = 0.0f64
+    let cx: f64 = 0.0f64
+    let cy: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < n {
+        let a = poly[i]
+        let b = poly[(i + 1u64) % n]
+        let a0 = a[0u64]
+        let a1 = a[1u64]
+        let b0 = b[0u64]
+        let b1 = b[1u64]
+        let cross = a0 * b1 - b0 * a1
+        area2 += cross
+        cx += (a0 + b0) * cross
+        cy += (a1 + b1) * cross
+        i += 1u64
+    }
+    if std.f64.abs(area2) > 1e-9f64 {
+        return [cx / (3.0f64 * area2), cy / (3.0f64 * area2)]
+    }
+    let sum0: f64 = 0.0f64
+    let sum1: f64 = 0.0f64
+    let j: u64 = 0u64
+    while j < n {
+        let p = poly[j]
+        sum0 += p[0u64]
+        sum1 += p[1u64]
+        j += 1u64
+    }
+    [sum0 / n.to_f64(), sum1 / n.to_f64()]
+}
+
+pub fn bbox_2d(pts: [[f64; 2]]) -> [f64; 4] {
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    let i: u64 = 0u64
+    while i < pts.len() {
+        let p = pts[i]
+        min_x = std.f64.min(min_x, p[0u64])
+        min_y = std.f64.min(min_y, p[1u64])
+        max_x = std.f64.max(max_x, p[0u64])
+        max_y = std.f64.max(max_y, p[1u64])
+        i += 1u64
+    }
+    [min_x, min_y, max_x, max_y]
+}
+
+priv fn push_anchor(mut samples: Vec<[f64; 2]>, pt: [f64; 2], poly_px: [[f64; 2]], w: f64, h: f64) {
+    if pt[0u64] < 0.0f64 || pt[0u64] > w || pt[1u64] < 0.0f64 || pt[1u64] > h {
+        return
+    }
+    if !point_in_polygon(pt, poly_px) {
+        return
+    }
+    let i: u64 = 0u64
+    while i < samples.len() {
+        let s = samples[i]
+        if std.f64.abs(s[0u64] - pt[0u64]) < 1e-4f64 && std.f64.abs(s[1u64] - pt[1u64]) < 1e-4f64 {
+            return
+        }
+        i += 1u64
+    }
+    samples.push(pt)
+}
+
+priv fn sample_polygon_pixels(
+    poly_px: [[f64; 2]],
+    bbox_px: [f64; 4],
+    img_w: u32,
+    img_h: u32,
+) -> (bool, Vec<[f64; 2]>) {
+    let w = img_w.to_f64()
+    let h = img_h.to_f64()
+    let min_x = bbox_px[0u64]
+    let min_y = bbox_px[1u64]
+    let max_x = bbox_px[2u64]
+    let max_y = bbox_px[3u64]
+    if max_x <= 0.0f64 || min_x >= w || max_y <= 0.0f64 || min_y >= h {
+        return (false, Vec.new<[f64; 2]>())
+    }
+    let cx0 = std.f64.clamp(min_x, 0.0f64, w)
+    let cx1 = std.f64.clamp(max_x, 0.0f64, w)
+    let cy0 = std.f64.clamp(min_y, 0.0f64, h)
+    let cy1 = std.f64.clamp(max_y, 0.0f64, h)
+    let span_x = cx1 - cx0
+    let span_y = cy1 - cy0
+    if span_x <= 0.0f64 && span_y <= 0.0f64 {
+        return (false, Vec.new<[f64; 2]>())
+    }
+
+    let nx_raw = std.f64.ceil(span_x).to_u64()
+    let ny_raw = std.f64.ceil(span_y).to_u64()
+    let nx = if nx_raw < MIN_GRID_SIDE { MIN_GRID_SIDE } else if nx_raw > MAX_GRID_SIDE { MAX_GRID_SIDE } else { nx_raw }
+    let ny = if ny_raw < MIN_GRID_SIDE { MIN_GRID_SIDE } else if ny_raw > MAX_GRID_SIDE { MAX_GRID_SIDE } else { ny_raw }
+    let samples = Vec.with_capacity<[f64; 2]>(nx * ny + poly_px.len() + 4u64)
+    let iy: u64 = 0u64
+    while iy < ny {
+        let py = cy0 + (iy.to_f64() + 0.5f64) / ny.to_f64() * span_y
+        let ix: u64 = 0u64
+        while ix < nx {
+            let px = cx0 + (ix.to_f64() + 0.5f64) / nx.to_f64() * span_x
+            if px >= 0.0f64 && px <= w && py >= 0.0f64 && py <= h && point_in_polygon([px, py], poly_px) {
+                samples.push([px, py])
+            }
+            ix += 1u64
+        }
+        iy += 1u64
+    }
+
+    let centroid = polygon_centroid(poly_px)
+    push_anchor(mut samples, centroid, poly_px, w, h)
+    let sum0: f64 = 0.0f64
+    let sum1: f64 = 0.0f64
+    let vi: u64 = 0u64
+    while vi < poly_px.len() {
+        let p = poly_px[vi]
+        sum0 += p[0u64]
+        sum1 += p[1u64]
+        vi += 1u64
+    }
+    let vertex_mean: [f64; 2] = [sum0 / poly_px.len().to_f64(), sum1 / poly_px.len().to_f64()]
+    push_anchor(mut samples, vertex_mean, poly_px, w, h)
+    let step_raw = poly_px.len() / 32u64
+    let step = if step_raw < 1u64 { 1u64 } else { step_raw }
+    let i: u64 = 0u64
+    while i < poly_px.len() {
+        let a = poly_px[i]
+        let b = poly_px[(i + 1u64) % poly_px.len()]
+        push_anchor(mut samples, [0.5f64 * (a[0u64] + b[0u64]), 0.5f64 * (a[1u64] + b[1u64])], poly_px, w, h)
+        if samples.len() < 16u64 {
+            push_anchor(mut samples, a, poly_px, w, h)
+            let c = poly_px[(i + 2u64) % poly_px.len()]
+            push_anchor(
+                mut samples,
+                [(a[0u64] + b[0u64] + c[0u64]) / 3.0f64, (a[1u64] + b[1u64] + c[1u64]) / 3.0f64],
+                poly_px,
+                w,
+                h,
+            )
+        }
+        i += step
+    }
+
+    (!samples.is_empty() || (span_x > 0.0f64 && span_y > 0.0f64), samples)
+}
+
+priv fn find_panel_for_pixel(panels: [ba_core.cam_sidecar.CamPanel], px: f64, py: f64) -> Option<u64> {
+    let idx: u64 = 0u64
+    while idx < panels.len() {
+        let p = panels[idx]
+        let rx = p.rect_px[0u64].to_f64()
+        let ry = p.rect_px[1u64].to_f64()
+        let rw = p.rect_px[2u64].to_f64()
+        let rh = p.rect_px[3u64].to_f64()
+        if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+            return .Some(idx)
+        }
+        idx += 1u64
+    }
+    idx = 0u64
+    while idx < panels.len() {
+        let p = panels[idx]
+        let rx = p.rect_px[0u64].to_f64()
+        let ry = p.rect_px[1u64].to_f64()
+        let rw = p.rect_px[2u64].to_f64()
+        let rh = p.rect_px[3u64].to_f64()
+        if px >= rx && px <= rx + rw && py >= ry && py <= ry + rh {
+            return .Some(idx)
+        }
+        idx += 1u64
+    }
+    .None
+}
+
+priv struct PanelRay {
+    origin: [f64; 3]
+    dir: [f64; 3]
+    max_t: f64
+    perspective: bool
+}
+
+priv fn panel_ray(panel: ba_core.cam_sidecar.CamPanel, px: f64, py: f64) -> Option<PanelRay> {
+    let rx = panel.rect_px[0u64].to_f64()
+    let ry = panel.rect_px[1u64].to_f64()
+    let rw = panel.rect_px[2u64].to_f64()
+    let rh = panel.rect_px[3u64].to_f64()
+    if rw <= 0.0f64 || rh <= 0.0f64 {
+        return .None
+    }
+    let u_p = (px - rx) / rw
+    let v_p = (py - ry) / rh
+    let v_frame = 1.0f64 - v_p
+
+    if panel.view_plane is .Some(vp) {
+        let x0 = vp[0u64]
+        let x1 = vp[1u64]
+        let y0 = vp[2u64]
+        let y1 = vp[3u64]
+        let cx = x0 + u_p * (x1 - x0)
+        let cy = y0 + v_frame * (y1 - y0)
+        match panel.projection {
+            .Perspective => {
+                let raw_dir = ba_core.dom.geom.add(
+                    panel.forward,
+                    ba_core.dom.geom.add(
+                        ba_core.dom.geom.scale(panel.right, cx),
+                        ba_core.dom.geom.scale(panel.up, cy),
+                    ),
+                )
+                let len = ba_core.dom.geom.length(raw_dir)
+                if !std.f64.is_finite(len) || len <= 1e-12f64 {
+                    return .None
+                }
+                let dir = ba_core.dom.geom.scale(raw_dir, 1.0f64 / len)
+                let t_near = std.f64.max(panel.near * len, 0.0f64)
+                let t_far = std.f64.max(panel.far * len, t_near)
+                return .Some(PanelRay {
+                    origin: ba_core.dom.geom.add(panel.camera_pos, ba_core.dom.geom.scale(dir, t_near)),
+                    dir: dir,
+                    max_t: std.f64.max(t_far - t_near, 0.0f64),
+                    perspective: true,
+                })
+            }
+            .Ortho => {
+                let origin = ba_core.dom.geom.add(
+                    panel.camera_pos,
+                    ba_core.dom.geom.add(
+                        ba_core.dom.geom.scale(panel.right, cx),
+                        ba_core.dom.geom.add(
+                            ba_core.dom.geom.scale(panel.up, cy),
+                            ba_core.dom.geom.scale(panel.forward, panel.near),
+                        ),
+                    ),
+                )
+                return .Some(PanelRay {
+                    origin: origin,
+                    dir: panel.forward,
+                    max_t: std.f64.max(panel.far - panel.near, 0.0f64),
+                    perspective: false,
+                })
+            }
+        }
+    }
+
+    match panel.projection {
+        .Perspective => {
+            let fov_y = match panel.fov_y_rad {
+                .Some(v) => v
+                .None => return .None
+            }
+            let ndc_x = 2.0f64 * u_p - 1.0f64
+            let ndc_y = 1.0f64 - 2.0f64 * v_p
+            let tan_y = std.f64.tan(0.5f64 * fov_y)
+            let tan_x = tan_y * (rw / rh)
+            let raw_dir = ba_core.dom.geom.add(
+                panel.forward,
+                ba_core.dom.geom.add(
+                    ba_core.dom.geom.scale(panel.right, ndc_x * tan_x),
+                    ba_core.dom.geom.scale(panel.up, ndc_y * tan_y),
+                ),
+            )
+            let len = ba_core.dom.geom.length(raw_dir)
+            if !std.f64.is_finite(len) || len <= 1e-12f64 {
+                return .None
+            }
+            let dir = ba_core.dom.geom.scale(raw_dir, 1.0f64 / len)
+            let t_near = std.f64.max(panel.near * len, 0.0f64)
+            let t_far = std.f64.max(panel.far * len, t_near)
+            .Some(PanelRay {
+                origin: ba_core.dom.geom.add(panel.camera_pos, ba_core.dom.geom.scale(dir, t_near)),
+                dir: dir,
+                max_t: std.f64.max(t_far - t_near, 0.0f64),
+                perspective: true,
+            })
+        }
+        .Ortho => {
+            let ortho_scale = match panel.ortho_scale {
+                .Some(v) => v
+                .None => return .None
+            }
+            let ndc_x = 2.0f64 * u_p - 1.0f64
+            let ndc_y = 1.0f64 - 2.0f64 * v_p
+            let half_w: f64 = 0.0f64
+            let half_h: f64 = 0.0f64
+            if rw >= rh {
+                half_w = 0.5f64 * ortho_scale
+                half_h = 0.5f64 * ortho_scale * (rh / rw)
+            } else {
+                half_w = 0.5f64 * ortho_scale * (rw / rh)
+                half_h = 0.5f64 * ortho_scale
+            }
+            let origin = ba_core.dom.geom.add(
+                panel.camera_pos,
+                ba_core.dom.geom.add(
+                    ba_core.dom.geom.scale(panel.right, ndc_x * half_w),
+                    ba_core.dom.geom.add(
+                        ba_core.dom.geom.scale(panel.up, ndc_y * half_h),
+                        ba_core.dom.geom.scale(panel.forward, panel.near),
+                    ),
+                ),
+            )
+            .Some(PanelRay {
+                origin: origin,
+                dir: panel.forward,
+                max_t: std.f64.max(panel.far - panel.near, 0.0f64),
+                perspective: false,
+            })
+        }
+    }
+}
+
+priv fn ray_hits_aabb(origin: [f64; 3], dir: [f64; 3], max_t: f64, bounds: ([f64; 3], [f64; 3])) -> bool {
+    let lo = bounds.0
+    let hi = bounds.1
+    let tmin = 0.0f64
+    let tmax = max_t
+    let k: u64 = 0u64
+    while k < 3u64 {
+        if std.f64.abs(dir[k]) < 1e-15f64 {
+            if origin[k] < lo[k] || origin[k] > hi[k] {
+                return false
+            }
+        } else {
+            let inv = 1.0f64 / dir[k]
+            let t1 = (lo[k] - origin[k]) * inv
+            let t2 = (hi[k] - origin[k]) * inv
+            let ta = if t1 > t2 { t2 } else { t1 }
+            let tb = if t1 > t2 { t1 } else { t2 }
+            tmin = std.f64.max(tmin, ta)
+            tmax = std.f64.min(tmax, tb)
+            if tmin > tmax {
+                return false
+            }
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv struct CropReceipt {
+    path: str
+    rect_px: [u32; 4]
+    width: u32
+    height: u32
+    bytes: u64
+}
+
+priv fn absolute_path(path: str) -> str needs { std.sys.FsSys } {
+    if ba_core.path_is_abs(path) {
+        return path.clone()
+    }
+    let cwd = try {
+        std.sys.cwd()?
+    } catch {
+        std.sys.IoError { .. } => return path.clone(),
+    }
+    ba_core.path_join(cwd, path)
+}
+
+priv fn total_cmp_f64(a: f64, b: f64) -> Ordering {
+    let ab = std.f64.to_bits(a)
+    let bb = std.f64.to_bits(b)
+    let ak = if (ab & 0x8000_0000_0000_0000u64) != 0u64 { ab ^ 0xffff_ffff_ffff_ffffu64 } else { ab | 0x8000_0000_0000_0000u64 }
+    let bk = if (bb & 0x8000_0000_0000_0000u64) != 0u64 { bb ^ 0xffff_ffff_ffff_ffffu64 } else { bb | 0x8000_0000_0000_0000u64 }
+    if ak < bk {
+        return Ordering.Less
+    }
+    if ak > bk {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+priv fn partition_point_le(xs: [f64], px: f64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] <= px {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn blend_channel(c_old: u8, c_new: u8, coverage: f64) -> u8 {
+    let v = c_old.to_f64() * (1.0f64 - coverage) + c_new.to_f64() * coverage
+    std.f64.clamp(std.f64.round(v), 0.0f64, 255.0f64).to_u8()
+}
+
+priv fn draw_polygon_stroke(
+    mut pixels: Vec<u8>,
+    w: u32,
+    h: u32,
+    poly: [[f64; 2]],
+    radius: f64,
+    rgb: [u8; 3],
+    max_alpha: f64,
+) {
+    if w == 0u32 || h == 0u32 {
+        return
+    }
+    let pad = std.f64.ceil(radius) + 1.0f64
+    let w64 = w.to_u64()
+    let n = poly.len()
+    let i: u64 = 0u64
+    while i < n {
+        let a = poly[i]
+        let b = poly[(i + 1u64) % n]
+        let x0 = std.f64.clamp(
+            std.f64.floor(std.f64.min(a[0u64], b[0u64]) - pad),
+            0.0f64,
+            (w - 1u32).to_f64(),
+        ).to_u32()
+        let x1 = std.f64.clamp(
+            std.f64.ceil(std.f64.max(a[0u64], b[0u64]) + pad),
+            0.0f64,
+            (w - 1u32).to_f64(),
+        ).to_u32()
+        let y0 = std.f64.clamp(
+            std.f64.floor(std.f64.min(a[1u64], b[1u64]) - pad),
+            0.0f64,
+            (h - 1u32).to_f64(),
+        ).to_u32()
+        let y1 = std.f64.clamp(
+            std.f64.ceil(std.f64.max(a[1u64], b[1u64]) + pad),
+            0.0f64,
+            (h - 1u32).to_f64(),
+        ).to_u32()
+        let y: u64 = y0.to_u64()
+        let y1u = y1.to_u64()
+        while y <= y1u {
+            let py = y.to_f64() + 0.5f64
+            let x: u64 = x0.to_u64()
+            let x1u = x1.to_u64()
+            while x <= x1u {
+                let px = x.to_f64() + 0.5f64
+                let d = std.f64.sqrt(point_to_segment_dist_sq([px, py], a, b))
+                if d < radius {
+                    let coverage = std.f64.clamp(
+                        std.f64.clamp(radius - d, 0.0f64, 1.0f64) * max_alpha,
+                        0.0f64,
+                        1.0f64,
+                    )
+                    let idx = (y * w64 + x) * 4u64
+                    let cur0 = pixels[idx]
+                    let cur1 = pixels[idx + 1u64]
+                    let cur2 = pixels[idx + 2u64]
+                    let cur3 = pixels[idx + 3u64]
+                    let b0 = blend_channel(cur0, rgb[0u64], coverage)
+                    let b1 = blend_channel(cur1, rgb[1u64], coverage)
+                    let b2 = blend_channel(cur2, rgb[2u64], coverage)
+                    let cov_a = std.f64.clamp(std.f64.round(coverage * 255.0f64), 0.0f64, 255.0f64).to_u8()
+                    let a_new = if cov_a > cur3 { cov_a } else { cur3 }
+                    pixels[idx] = b0
+                    pixels[idx + 1u64] = b1
+                    pixels[idx + 2u64] = b2
+                    pixels[idx + 3u64] = a_new
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn write_lasso_crop(
+    src: ba_core.img_io.Rgba8Image,
+    poly_px: [[f64; 2]],
+    bbox_px: [f64; 4],
+    margin: f64,
+    out_path: str,
+) -> Result<CropReceipt, ba_core.engine_abi.CommandError> needs { std.sys.Fs, std.sys.FsSys } {
+    let img_w = src.width
+    let img_h = src.height
+    let w_f = img_w.to_f64()
+    let h_f = img_h.to_f64()
+    let min_x = bbox_px[0u64]
+    let min_y = bbox_px[1u64]
+    let max_x = bbox_px[2u64]
+    let max_y = bbox_px[3u64]
+    let bx0 = std.f64.clamp(min_x, 0.0f64, w_f)
+    let bx1 = std.f64.clamp(max_x, 0.0f64, w_f)
+    let by0 = std.f64.clamp(min_y, 0.0f64, h_f)
+    let by1 = std.f64.clamp(max_y, 0.0f64, h_f)
+    let max_dim = std.f64.max(std.f64.max(bx1 - bx0, by1 - by0), 1.0f64)
+    let pad = std.f64.max(margin * max_dim, MIN_CROP_MARGIN_PX)
+
+    let cx0 = std.f64.clamp(
+        std.f64.floor(bx0 - pad),
+        0.0f64,
+        (img_w - 1u32).to_f64(),
+    ).to_u32()
+    let cy0 = std.f64.clamp(
+        std.f64.floor(by0 - pad),
+        0.0f64,
+        (img_h - 1u32).to_f64(),
+    ).to_u32()
+    let cx1 = std.f64.clamp(
+        std.f64.ceil(bx1 + pad),
+        (cx0 + 1u32).to_f64(),
+        w_f,
+    ).to_u32()
+    let cy1 = std.f64.clamp(
+        std.f64.ceil(by1 + pad),
+        (cy0 + 1u32).to_f64(),
+        h_f,
+    ).to_u32()
+    let cw = if cx1 > cx0 { cx1 - cx0 } else { 1u32 }
+    let ch = if cy1 > cy0 { cy1 - cy0 } else { 1u32 }
+
+    let cw64 = cw.to_u64()
+    let src_w64 = img_w.to_u64()
+    let crop_pixels = Vec.zeroed_u8(cw64 * ch.to_u64() * 4u64)
+    let y: u64 = 0u64
+    while y < ch.to_u64() {
+        let x: u64 = 0u64
+        while x < cw64 {
+            let sx = cx0.to_u64() + x
+            let sy = cy0.to_u64() + y
+            let si = (sy * src_w64 + sx) * 4u64
+            let di = (y * cw64 + x) * 4u64
+            crop_pixels[di] = src.pixels[si]
+            crop_pixels[di + 1u64] = src.pixels[si + 1u64]
+            crop_pixels[di + 2u64] = src.pixels[si + 2u64]
+            crop_pixels[di + 3u64] = src.pixels[si + 3u64]
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    let local_poly = Vec.with_capacity<[f64; 2]>(poly_px.len())
+    let pi: u64 = 0u64
+    while pi < poly_px.len() {
+        let p = poly_px[pi]
+        local_poly.push([p[0u64] - cx0.to_f64(), p[1u64] - cy0.to_f64()])
+        pi += 1u64
+    }
+
+    let crossings = Vec.with_capacity<f64>(local_poly.len())
+    let yy: u64 = 0u64
+    while yy < ch.to_u64() {
+        let py = yy.to_f64() + 0.5f64
+        crossings.clear()
+        let li: u64 = 0u64
+        while li < local_poly.len() {
+            let a = local_poly[li]
+            let b = local_poly[(li + 1u64) % local_poly.len()]
+            if (a[1u64] > py) != (b[1u64] > py) {
+                let x_cross = a[0u64] + (py - a[1u64]) * (b[0u64] - a[0u64]) / (b[1u64] - a[1u64])
+                crossings.push(x_cross)
+            }
+            li += 1u64
+        }
+        crossings.sort_by { a, b => total_cmp_f64(a, b) }
+        let xx: u64 = 0u64
+        while xx < cw64 {
+            let px = xx.to_f64() + 0.5f64
+            let count = partition_point_le(crossings.view_of(), px)
+            if count % 2u64 == 0u64 {
+                let idx = (yy * cw64 + xx) * 4u64
+                crop_pixels[idx] = ((crop_pixels[idx].to_u16() * 199u16) / 255u16).to_u8()
+                crop_pixels[idx + 1u64] = ((crop_pixels[idx + 1u64].to_u16() * 199u16) / 255u16).to_u8()
+                crop_pixels[idx + 2u64] = ((crop_pixels[idx + 2u64].to_u16() * 199u16) / 255u16).to_u8()
+            }
+            xx += 1u64
+        }
+        yy += 1u64
+    }
+
+    draw_polygon_stroke(mut crop_pixels, cw, ch, local_poly.view_of(), 2.5f64, [12u8, 16u8, 22u8], 0.88f64)
+    draw_polygon_stroke(mut crop_pixels, cw, ch, local_poly.view_of(), 1.35f64, [0u8, 229u8, 255u8], 1.0f64)
+
+    if ba_core.path_parent(out_path) is .Some(parent) {
+        if !parent.is_empty() {
+            match ba_core.fs_mkdir_all(parent) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(ba_core.engine_abi.CommandError.new(
+                    ba_core.engine_abi.ErrorCode.InternalError,
+                    "Could not create crop directory '${parent}': ${ba_core.Error.format(e)}",
+                ).with_hint("Check that the output directory is writable."))
+            }
+        }
+    }
+    let out_img = ba_core.img_io.Rgba8Image {
+        width: cw,
+        height: ch,
+        pixels: crop_pixels,
+    }
+    match ba_core.img_io.save_png_rgba8(out_path, out_img) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = ba_core.fs_remove(out_path)
+            return .Err(ba_core.engine_abi.CommandError.new(
+                ba_core.engine_abi.ErrorCode.InternalError,
+                "Could not write crop PNG '${out_path}': ${ba_core.Error.format(e)}",
+            ).with_hint("Check that 'out_crop' is a writable file path."))
+        }
+    }
+    let bytes = match ba_core.fs_stat(out_path) {
+        .Ok(st) => st.len
+        .Err(_e) => 0u64
+    }
+    let abs_out = absolute_path(out_path)
+    .Ok(CropReceipt {
+        path: abs_out,
+        rect_px: [cx0, cy0, cw, ch],
+        width: cw,
+        height: ch,
+        bytes: bytes,
+    })
+}
+
+priv fn pixel_count_max1(n: u64) -> u64 {
+    if n == 0u64 { 1u64 } else { n }
+}
+
+/// Core pure-Blood lasso evaluation against image dimensions (plus optional decoded RGBA for crop),
+/// camera panels, and lazy solid surface BVHs.
+pub fn evaluate_lasso(
+    req: LassoRequest,
+    img_dims: [u32; 2],
+    rgba: Option<ba_core.img_io.Rgba8Image>,
+    sidecar: ba_core.cam_sidecar.CamSidecar,
+    eval_frame: i32,
+    mut surfaces: [LassoSurface],
+    started_ns: u64,
+) -> Result<std.json.Value, ba_core.engine_abi.CommandError> needs { std.sys.Fs, std.sys.FsSys } {
+    let img_w = img_dims[0u64]
+    let img_h = img_dims[1u64]
+    let (poly_px, poly_norm) = convert_region(req.reg, img_w, img_h)?
+    let bbox_px = bbox_2d(poly_px.view_of())
+    let bbox_norm = bbox_2d(poly_norm.view_of())
+
+    let (image_overlap, samples) = sample_polygon_pixels(poly_px.view_of(), bbox_px, img_w, img_h)
+
+    let rays_cast: u64 = 0u64
+    let total_hits: u64 = 0u64
+    let obj_hits = Vec.filled<u64>(surfaces.len(), 0u64)
+    let panel_rays = Vec.filled<u64>(sidecar.panels.len(), 0u64)
+    let panel_hits = Vec.filled<u64>(sidecar.panels.len(), 0u64)
+
+    let sum_pos: [f64; 3] = [0.0f64; 3]
+    let sum_normal: [f64; 3] = [0.0f64; 3]
+    let bbox_min: [f64; 3] = [std.f64.INFINITY; 3]
+    let bbox_max: [f64; 3] = [std.f64.NEG_INFINITY; 3]
+    let nearest_k1 = std.f64.INFINITY
+    let nearest_k2 = std.f64.INFINITY
+    let nearest_pos: [f64; 3] = [0.0f64; 3]
+    let nearest_normal: [f64; 3] = [0.0f64; 3]
+    let hit_points = Vec.with_capacity<[f64; 3]>(samples.len())
+
+    for pt in samples {
+        let px = pt[0u64]
+        let py = pt[1u64]
+        let p_idx = match find_panel_for_pixel(sidecar.panels.view_of(), px, py) {
+            .Some(v) => v
+            .None => continue
+        }
+        let ray = match panel_ray(sidecar.panels[p_idx], px, py) {
+            .Some(r) => r
+            .None => continue
+        }
+        rays_cast += 1u64
+        panel_rays[p_idx] += 1u64
+        if ray.max_t <= 0.0f64 || surfaces.len() == 0u64 {
+            continue
+        }
+
+        let best_t = ray.max_t
+        let winner: Option<(u64, ba_core.dom.geom.RayHit)> = .None
+        let s_idx: u64 = 0u64
+        while s_idx < surfaces.len() {
+            if !ray_hits_aabb(ray.origin, ray.dir, best_t, surfaces[s_idx].bounds) {
+                s_idx += 1u64
+                continue
+            }
+            LassoSurface.ensure_bvh(mut surfaces[s_idx])
+            let hit_opt = LassoSurface.raycast(surfaces[s_idx], ray.origin, ray.dir, best_t)
+            match move hit_opt {
+                .Some(hit) => {
+                    if hit.t <= best_t {
+                        best_t = hit.t
+                        winner = .Some((s_idx, hit))
+                    }
+                }
+                .None => {}
+            }
+            s_idx += 1u64
+        }
+
+        match move winner {
+            .Some(w) => {
+                let si = w.0
+                let hit = w.1
+                total_hits += 1u64
+                obj_hits[si] += 1u64
+                panel_hits[p_idx] += 1u64
+                sum_pos = ba_core.dom.geom.add(sum_pos, hit.point)
+                let oriented_n = if ba_core.dom.geom.dot(hit.normal, ray.dir) > 0.0f64 {
+                    ba_core.dom.geom.scale(hit.normal, -1.0f64)
+                } else {
+                    hit.normal
+                }
+                sum_normal = ba_core.dom.geom.add(sum_normal, oriented_n)
+                let k: u64 = 0u64
+                while k < 3u64 {
+                    bbox_min[k] = std.f64.min(bbox_min[k], hit.point[k])
+                    bbox_max[k] = std.f64.max(bbox_max[k], hit.point[k])
+                    k += 1u64
+                }
+                let euclid = ba_core.dom.geom.distance(hit.point, sidecar.panels[p_idx].camera_pos)
+                let primary_dist = if ray.perspective {
+                    euclid
+                } else {
+                    sidecar.panels[p_idx].near + hit.t
+                }
+                let less = primary_dist < nearest_k1 || (primary_dist == nearest_k1 && euclid < nearest_k2)
+                if less {
+                    nearest_k1 = primary_dist
+                    nearest_k2 = euclid
+                    nearest_pos = hit.point
+                    nearest_normal = oriented_n
+                }
+                hit_points.push(hit.point)
+            }
+            .None => {}
+        }
+    }
+
+    let primary_panel: Option<str> = .None
+    if total_hits > 0u64 {
+        let best_idx: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < panel_hits.len() {
+            let h = panel_hits[i]
+            if h > 0u64 {
+                match best_idx {
+                    .Some(bi) => {
+                        let bh = panel_hits[bi]
+                        if h > bh || (h == bh && i < bi) {
+                            best_idx = .Some(i)
+                        }
+                    }
+                    .None => {
+                        best_idx = .Some(i)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if best_idx is .Some(bi) {
+            primary_panel = .Some(sidecar.panels[bi].name.clone())
+        }
+    } else {
+        let best_idx: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < panel_rays.len() {
+            let r = panel_rays[i]
+            if r > 0u64 {
+                match best_idx {
+                    .Some(bi) => {
+                        let br = panel_rays[bi]
+                        if r > br || (r == br && i < bi) {
+                            best_idx = .Some(i)
+                        }
+                    }
+                    .None => {
+                        best_idx = .Some(i)
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if best_idx is .Some(bi) {
+            primary_panel = .Some(sidecar.panels[bi].name.clone())
+        }
+    }
+
+    let panels_hit_idx = Vec.new<u64>()
+    let phi: u64 = 0u64
+    while phi < sidecar.panels.len() {
+        if panel_hits[phi] > 0u64 {
+            panels_hit_idx.push(phi)
+        }
+        phi += 1u64
+    }
+    panels_hit_idx.sort_by { a, b =>
+        let c = std.Ord.cmp(panel_hits[b], panel_hits[a])
+        match c {
+            .Equal => std.Ord.cmp(a, b)
+            _ => c
+        }
+    }
+    let panels_hit = Vec.with_capacity<str>(panels_hit_idx.len())
+    let pni: u64 = 0u64
+    while pni < panels_hit_idx.len() {
+        panels_hit.push(sidecar.panels[panels_hit_idx[pni]].name.clone())
+        pni += 1u64
+    }
+
+    let crop_receipt: Option<CropReceipt> = .None
+    if image_overlap {
+        if req.out_crop is .Some(out_crop) {
+            if rgba is .Some(src) {
+                crop_receipt = .Some(write_lasso_crop(src, poly_px.view_of(), bbox_px, req.margin, out_crop)?)
+            }
+        }
+    }
+    let crop_path_opt: Option<str> = match crop_receipt {
+        .Some(c) => .Some(c.path.clone())
+        .None => .None
+    }
+
+    let abs_image = if ba_core.path_is_abs(req.image) {
+        req.image.clone()
+    } else {
+        absolute_path(req.image)
+    }
+
+    let ranked_objs = Vec.new<(u64, u64)>()
+    let oi: u64 = 0u64
+    while oi < obj_hits.len() {
+        if obj_hits[oi] > 0u64 {
+            ranked_objs.push((oi, obj_hits[oi]))
+        }
+        oi += 1u64
+    }
+    ranked_objs.sort_by { a, b =>
+        let c = std.Ord.cmp(b.1, a.1)
+        match c {
+            .Equal => std.text.cmp(surfaces[a.0].name, surfaces[b.0].name)
+            _ => c
+        }
+    }
+
+    let hit_objects_json = Vec.with_capacity<std.json.Value>(ranked_objs.len())
+    let rays_denom = pixel_count_max1(rays_cast)
+    let hits_denom = pixel_count_max1(total_hits)
+    let hi: u64 = 0u64
+    while hi < ranked_objs.len() {
+        let idx = ranked_objs[hi].0
+        let count = ranked_objs[hi].1
+        let coverage_pct = (count.to_f64() / rays_denom.to_f64()) * 100.0f64
+        let hit_share_pct = (count.to_f64() / hits_denom.to_f64()) * 100.0f64
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+        pairs.push(("name", ba_core.j_str(surfaces[idx].name)))
+        pairs.push(("coverage_pct", ba_core.j_f64(r2(coverage_pct))))
+        pairs.push(("hit_share_pct", ba_core.j_f64(r2(hit_share_pct))))
+        pairs.push(("hit_count", ba_core.j_u64(count)))
+        hit_objects_json.push(ba_core.j_obj(move pairs))
+        hi += 1u64
+    }
+
+    let note_opt: Option<str> = match req.note {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+
+    let hit: bool = total_hits > 0u64
+    let center_val: std.json.Value = .Null
+    let nearest_val: std.json.Value = .Null
+    let normal_val: std.json.Value = .Null
+    let bbox_val: std.json.Value = .Null
+    let radius: f64 = 0.0f64
+    let agent_prompt: str = ""
+    if total_hits > 0u64 {
+        let inv = 1.0f64 / total_hits.to_f64()
+        let center = ba_core.dom.geom.scale(sum_pos, inv)
+        let avg_n_len = ba_core.dom.geom.length(sum_normal)
+        let normal = if avg_n_len > 1e-9f64 {
+            ba_core.dom.geom.scale(sum_normal, 1.0f64 / avg_n_len)
+        } else {
+            ba_core.dom.geom.normalize(nearest_normal)
+        }
+        let max_rad = 0.0f64
+        let hv: u64 = 0u64
+        while hv < hit_points.len() {
+            let d = ba_core.dom.geom.distance(hit_points[hv], center)
+            max_rad = std.f64.max(max_rad, d)
+            hv += 1u64
+        }
+        let prompt = build_hit_prompt(
+            note_opt,
+            primary_panel,
+            eval_frame,
+            ranked_objs.view_of(),
+            surfaces,
+            rays_cast,
+            total_hits,
+            center,
+            nearest_pos,
+            normal,
+            bbox_min,
+            bbox_max,
+            max_rad,
+            crop_path_opt,
+        )
+        center_val = vec3_json(center)
+        nearest_val = vec3_json(nearest_pos)
+        normal_val = vec3_json(normal)
+        let bbox_pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+        bbox_pairs.push(("min", vec3_json(bbox_min)))
+        bbox_pairs.push(("max", vec3_json(bbox_max)))
+        bbox_val = ba_core.j_obj(move bbox_pairs)
+        radius = r6(max_rad)
+        agent_prompt = prompt
+    } else {
+        let prompt = build_miss_prompt(
+            note_opt,
+            primary_panel,
+            eval_frame,
+            rays_cast,
+            image_overlap,
+            crop_path_opt,
+        )
+        agent_prompt = prompt
+    }
+
+    let elapsed_ms = r2((std.perf.now_ns() - started_ns).to_f64() / 1000000.0f64)
+
+    let panel_val = match primary_panel {
+        .Some(p) => ba_core.j_str(p)
+        .None => ba_core.j_null()
+    }
+    let image_size_val = Vec.with_capacity<std.json.Value>(2u64)
+    image_size_val.push(ba_core.j_u32(img_w))
+    image_size_val.push(ba_core.j_u32(img_h))
+    let crop_val: std.json.Value = match crop_receipt {
+        .Some(c) => {
+            let rect_items = Vec.with_capacity<std.json.Value>(4u64)
+            rect_items.push(ba_core.j_u32(c.rect_px[0u64]))
+            rect_items.push(ba_core.j_u32(c.rect_px[1u64]))
+            rect_items.push(ba_core.j_u32(c.rect_px[2u64]))
+            rect_items.push(ba_core.j_u32(c.rect_px[3u64]))
+            let cpairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+            cpairs.push(("path", ba_core.j_str(c.path)))
+            cpairs.push(("rect_px", ba_core.j_arr(move rect_items)))
+            cpairs.push(("width", ba_core.j_u32(c.width)))
+            cpairs.push(("height", ba_core.j_u32(c.height)))
+            cpairs.push(("bytes", ba_core.j_u64(c.bytes)))
+            ba_core.j_obj(move cpairs)
+        }
+        .None => ba_core.j_null()
+    }
+
+    let out_fields = Vec.with_capacity<(str, std.json.Value)>(19u64)
+    out_fields.push(("hit", ba_core.j_bool(hit)))
+    out_fields.push(("rays_cast", ba_core.j_u64(rays_cast)))
+    out_fields.push(("hit_count", ba_core.j_u64(total_hits)))
+    out_fields.push(("hit_objects", ba_core.j_arr(move hit_objects_json)))
+    out_fields.push(("center", move center_val))
+    out_fields.push(("nearest", move nearest_val))
+    out_fields.push(("normal", move normal_val))
+    out_fields.push(("bbox", move bbox_val))
+    out_fields.push(("radius", ba_core.j_f64(radius)))
+    out_fields.push(("panel", move panel_val))
+    out_fields.push(("panels_hit", ba_core.j_str_arr(panels_hit.view_of())))
+    out_fields.push(("frame", ba_core.j_i32(eval_frame)))
+    out_fields.push(("image", ba_core.j_str(abs_image)))
+    out_fields.push(("image_size", ba_core.j_arr(move image_size_val)))
+    out_fields.push(("lasso_bbox_px", bbox4_json(bbox_px, 2i32)))
+    out_fields.push(("lasso_bbox_norm", bbox4_json(bbox_norm, 6i32)))
+    out_fields.push(("crop", move crop_val))
+    out_fields.push(("agent_prompt", ba_core.j_str(agent_prompt)))
+    out_fields.push(("elapsed_ms", ba_core.j_f64(elapsed_ms)))
+    let out = ba_core.j_obj(move out_fields)
+    if note_opt is .Some(note) {
+        ba_core.j_set(mut out, "note", ba_core.j_str(note))
+    }
+    if crop_receipt is .Some(c) {
+        ba_core.j_set(mut out, "out_path", ba_core.j_str(c.path))
+    }
+    .Ok(out)
+}
+
+priv fn build_hit_prompt(
+    note: Option<str>,
+    panel: Option<str>,
+    frame: i32,
+    ranked_objs: [(u64, u64)],
+    surfaces: [LassoSurface],
+    rays_cast: u64,
+    total_hits: u64,
+    center: [f64; 3],
+    nearest: [f64; 3],
+    normal: [f64; 3],
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    radius: f64,
+    crop_path: Option<str>,
+) -> str {
+    let lines = Vec.with_capacity<str>(10u64)
+    lines.push("[Lasso 3D Target]")
+    if note is .Some(n) {
+        let trimmed = std.text.trim(n)
+        if !trimmed.is_empty() {
+            lines.push("Note: ${trimmed}")
+        }
+    }
+    let panel_name = match panel {
+        .Some(p) => p.clone()
+        .None => "Camera"
+    }
+    lines.push("Panel: ${panel_name} (frame ${frame})")
+    let limit = if ranked_objs.len() < 5u64 { ranked_objs.len() } else { 5u64 }
+    let obj_summary = Vec.with_capacity<str>(limit)
+    let rays_denom = pixel_count_max1(rays_cast)
+    let hits_denom = pixel_count_max1(total_hits)
+    let i: u64 = 0u64
+    while i < limit {
+        let idx = ranked_objs[i].0
+        let count = ranked_objs[i].1
+        let cov = (count.to_f64() / rays_denom.to_f64()) * 100.0f64
+        let share = (count.to_f64() / hits_denom.to_f64()) * 100.0f64
+        let cov_s = std.text.fmt_f64_fixed(cov, 1u64)
+        let share_s = std.text.fmt_f64_fixed(share, 1u64)
+        let nm = surfaces[idx].name
+        obj_summary.push("${nm} (${cov_s}% of lasso rays, ${share_s}% hit share)")
+        i += 1u64
+    }
+    let obj_joined = std.text.join(obj_summary, ", ")
+    lines.push("Objects: ${obj_joined}")
+    let c0 = std.text.fmt_f64_fixed(center[0u64], 4u64)
+    let c1 = std.text.fmt_f64_fixed(center[1u64], 4u64)
+    let c2 = std.text.fmt_f64_fixed(center[2u64], 4u64)
+    lines.push("Surface Hit Center: [${c0}, ${c1}, ${c2}] m")
+    let n0 = std.text.fmt_f64_fixed(nearest[0u64], 4u64)
+    let n1 = std.text.fmt_f64_fixed(nearest[1u64], 4u64)
+    let n2 = std.text.fmt_f64_fixed(nearest[2u64], 4u64)
+    lines.push("Nearest Surface Hit: [${n0}, ${n1}, ${n2}] m")
+    let nr0 = std.text.fmt_f64_fixed(normal[0u64], 4u64)
+    let nr1 = std.text.fmt_f64_fixed(normal[1u64], 4u64)
+    let nr2 = std.text.fmt_f64_fixed(normal[2u64], 4u64)
+    lines.push("Surface Normal: [${nr0}, ${nr1}, ${nr2}]")
+    let b0 = std.text.fmt_f64_fixed(bmin[0u64], 4u64)
+    let b1 = std.text.fmt_f64_fixed(bmin[1u64], 4u64)
+    let b2 = std.text.fmt_f64_fixed(bmin[2u64], 4u64)
+    let x0 = std.text.fmt_f64_fixed(bmax[0u64], 4u64)
+    let x1 = std.text.fmt_f64_fixed(bmax[1u64], 4u64)
+    let x2 = std.text.fmt_f64_fixed(bmax[2u64], 4u64)
+    lines.push("Surface Hit BBox: min [${b0}, ${b1}, ${b2}] .. max [${x0}, ${x1}, ${x2}] m")
+    let r4 = std.text.fmt_f64_fixed(radius, 4u64)
+    let rmm = std.text.fmt_f64_fixed(radius * 1000.0f64, 1u64)
+    lines.push("Surface Hit Radius: ${r4} m (${rmm} mm)")
+    if crop_path is .Some(cp) {
+        lines.push("Crop: ${cp}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn build_miss_prompt(
+    note: Option<str>,
+    panel: Option<str>,
+    frame: i32,
+    rays_cast: u64,
+    image_overlap: bool,
+    crop_path: Option<str>,
+) -> str {
+    let lines = Vec.with_capacity<str>(6u64)
+    lines.push("[Lasso 3D Target]")
+    if note is .Some(n) {
+        let trimmed = std.text.trim(n)
+        if !trimmed.is_empty() {
+            lines.push("Note: ${trimmed}")
+        }
+    }
+    let panel_name = match panel {
+        .Some(p) => p.clone()
+        .None => "none"
+    }
+    lines.push("Panel: ${panel_name} (frame ${frame})")
+    if !image_overlap {
+        lines.push("Hits: 0 geometry hits (lasso region is outside image bounds)")
+    } else {
+        lines.push("Hits: 0 geometry hits (0 / ${rays_cast} rays hit renderable surfaces)")
+    }
+    if crop_path is .Some(cp) {
+        lines.push("Crop: ${cp}")
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Fast zero-copy BSG1 MeshView + frustum-culled solid surface extraction
+// ---------------------------------------------------------------------------
+
+priv const NODE_DO_OUTPUT: i64 = 1i64 << 6i64
+priv const NODE_MUTED: i64 = 1i64 << 9i64
+priv const NODE_LINK_MUTED: i64 = 1i64 << 4i64
+priv const COLLECTION_HIDE_RENDER: i64 = 1i64 << 3i64
+priv const LAYER_COLLECTION_EXCLUDE: i64 = 1i64 << 4i64
+
+priv fn volume_only_material(file: ba_blend.Blend, material: u64) -> bool {
+    let tree = match file.get(material) {
+        .Some(ma) => {
+            match ma.follow("nodetree") {
+                .Some(t) => t
+                .None => return false
+            }
+        }
+        .None => return false
+    }
+    let nodes = tree.list("nodes")
+    let first: Option<ba_blend.Value> = .None
+    let active: Option<ba_blend.Value> = .None
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let node = nodes[i]
+        if node.string("idname") == "ShaderNodeOutputMaterial" {
+            if first is .None {
+                first = .Some(node)
+            }
+            if active is .None && (node.int("flag") & NODE_DO_OUTPUT) != 0i64 {
+                active = .Some(node)
+            }
+        }
+        i += 1u64
+    }
+    let out = match active {
+        .Some(a) => a
+        .None => match first {
+            .Some(f) => f
+            .None => return false
+        }
+    }
+    if (out.int("flag") & NODE_MUTED) != 0i64 {
+        return false
+    }
+    let volume = false
+    for link in tree.list("links") {
+        if (link.int("flag") & NODE_LINK_MUTED) != 0i64 || link.ptr("tonode") != out.old {
+            continue
+        }
+        let sock_opt = link.follow("tosock")
+        if sock_opt is .Some(socket) {
+            let ident = socket.string("identifier")
+            if ident == "Surface" {
+                return false
+            } else if ident == "Volume" {
+                volume = true
+            }
+        }
+    }
+    volume
+}
+
+@overflow(wrap)
+priv fn evaluated_id(ns: [u8; 16], domain: [u8], address: u64) -> [u8; 16] {
+    let addr_bytes: [u8; 8] = [0u8; 8]
+    let k: u64 = 0u64
+    while k < 8u64 {
+        addr_bytes[k] = ((address >> (k * 8u64)) & 0xffu64).to_u8()
+        k += 1u64
+    }
+    let hasher = std.hash.Blake3.new()
+    hasher.update(ns)
+    hasher.update(domain)
+    hasher.update(addr_bytes)
+    let digest: [u8; 32] = hasher.finish()
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = digest[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn snapshot_entity_name(snapshot: ba_scene_graph.Snapshot, entity: ba_scene_graph.Entity) -> Option<str> {
+    let bytes = match snapshot.bytes(entity.name) {
+        .Some(b) => b
+        .None => return .None
+    }
+    if bytes.len() < 8u64 {
+        return .None
+    }
+    let vw: [u8] = bytes.view_of()
+    let length = std.bytes.load_u32_le(vw, 4u64).to_u64()
+    let text_len = bytes.len() - 8u64
+    if length != text_len {
+        return .None
+    }
+    let tail = bytes.slice(8u64, bytes.len())
+    match ba_core.str_from_utf8(tail.view_of()) {
+        .Ok(s) => .Some(s)
+        .Err(_e) => .None
+    }
+}
+
+priv fn mat4_of_blend(m: [[f32; 4]; 4]) -> [[f64; 4]; 4] {
+    let out = ba_core.dom.geom.identity()
+    let r: u64 = 0u64
+    while r < 4u64 {
+        let c: u64 = 0u64
+        while c < 4u64 {
+            out[r][c] = m[c][r].to_f64()
+            c += 1u64
+        }
+        r += 1u64
+    }
+    out
+}
+
+priv fn determinant_3x3(m: [[f64; 4]; 4]) -> f64 {
+    ba_core.dom.geom.dot(
+        ba_core.dom.geom.column(m, 0u64),
+        ba_core.dom.geom.cross(ba_core.dom.geom.column(m, 1u64), ba_core.dom.geom.column(m, 2u64)),
+    )
+}
+
+priv fn unit_axes_3x3(m: [[f64; 4]; 4]) -> bool {
+    let r: u64 = 0u64
+    while r < 3u64 {
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let want = if r == c { 1.0f64 } else { 0.0f64 }
+            if m[r][c] != want {
+                return false
+            }
+            c += 1u64
+        }
+        r += 1u64
+    }
+    true
+}
+
+priv const ZERO_SCALE: [[f64; 4]; 4] = [
+    [0.0f64, 0.0f64, 0.0f64, 0.0f64],
+    [0.0f64, 0.0f64, 0.0f64, 0.0f64],
+    [0.0f64, 0.0f64, 0.0f64, 0.0f64],
+    [0.0f64, 0.0f64, 0.0f64, 1.0f64],
+]
+
+priv fn entity_world_matrix(
+    transform: [f32; 12],
+    visibility: u32,
+    flags: u32,
+    file: ba_blend.Blend,
+    object_old: u64,
+) -> [[f64; 4]; 4] {
+    let matrix = ba_core.dom.geom.from_affine(transform)
+    if visibility != 0u32 || (flags & ba_scene_graph.ENTITY_AUTHORED_HIDDEN) != 0u32 || !unit_axes_3x3(matrix) {
+        return matrix
+    }
+    if file.object(object_old) is .Some(obj) {
+        let authored = mat4_of_blend(obj.matrix_world)
+        if determinant_3x3(authored) == 0.0f64 {
+            return ba_core.dom.geom.with_translation(authored, ba_core.dom.geom.translation(matrix))
+        }
+        if file.object_world(object_old) is .Some(_) {
+            return matrix
+        }
+    }
+    ba_core.dom.geom.with_translation(ZERO_SCALE, ba_core.dom.geom.translation(matrix))
+}
+
+priv fn scene_members(scene_opt: Option<ba_blend.Value>) -> Option<Set<u64>> {
+    let scene = match scene_opt {
+        .Some(s) => s
+        .None => return .None
+    }
+    let out = Set.new<u64>()
+    if scene.field("master_collection") is .None {
+        if scene.field("base") is .None {
+            return .None
+        }
+        for base in scene.list("base") {
+            out.insert(base.ptr("object"))
+        }
+    } else {
+        let mc = match scene.follow("master_collection") {
+            .Some(c) => c
+            .None => return .None
+        }
+        let pending = Vec.new<ba_blend.Value>()
+        pending.push(mc)
+        let visited = Set.new<u64>()
+        while true {
+            let coll_opt = pending.try_pop()
+            let collection = match coll_opt {
+                .Some(c) => c
+                .None => break
+            }
+            if !visited.insert(collection.old) {
+                continue
+            }
+            if collection.ty != "Collection" {
+                return .None
+            }
+            for link in collection.list("gobject") {
+                out.insert(link.ptr("ob"))
+            }
+            for child in collection.list("children") {
+                let child_old = child.ptr("collection")
+                match scene.file.get(child_old) {
+                    .Some(c) => pending.push(c)
+                    .None => return .None
+                }
+            }
+        }
+    }
+    if out.contains(0u64) {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn render_enabled_objects(engine: ba_core.dom.NativeEngine) -> Option<Set<u64>> {
+    let scene_h = match ba_core.dom.NativeEngine.active_scene(engine) {
+        .Ok(h) => h
+        .Err(_e) => return .None
+    }
+    let scene_val = match ba_core.dom.NativeEngine.value(engine, scene_h) {
+        .Ok(v) => v
+        .Err(_e) => return .None
+    }
+    let master = scene_val.ptr("master_collection")
+    let layer_h = match ba_core.dom.NativeEngine.view_layer(engine) {
+        .Ok(h) => h
+        .Err(_e) => return .None
+    }
+    let vl = match ba_core.dom.NativeEngine.value(engine, layer_h) {
+        .Ok(v) => v
+        .Err(_e) => return .None
+    }
+    let enabled = Set.new<u64>()
+    let seen = Set.new<u64>()
+    let pending = Vec.new<(ba_blend.Value, bool)>()
+    let lc_nodes = vl.list("layer_collections")
+    for node in move lc_nodes {
+        pending.push((node, false))
+    }
+    while true {
+        let pair_opt = pending.try_pop()
+        let pair = match pair_opt {
+            .Some(v) => v
+            .None => break
+        }
+        let node = pair.0
+        let restricted_in = pair.1
+        if !seen.insert(node.old) {
+            continue
+        }
+        let collection = match node.follow("collection") {
+            .Some(c) => c
+            .None => continue
+        }
+        let restricted = restricted_in
+            || (collection.old != master && (collection.int("flag") & COLLECTION_HIDE_RENDER) != 0i64)
+        if !restricted && (node.int("flag") & LAYER_COLLECTION_EXCLUDE) == 0i64 {
+            for member in collection.list("gobject") {
+                enabled.insert(member.ptr("ob"))
+            }
+        }
+        for child in node.list("layer_collections") {
+            let child_old = child.old
+            match vl.file.get(child_old) {
+                .Some(c) => pending.push((c, restricted))
+                .None => {}
+            }
+        }
+    }
+    .Some(enabled)
+}
+
+priv fn decode_pos_le(raw: [u8; 12]) -> [f32; 3] {
+    [ba_core.load_f32_le(raw, 0u64), ba_core.load_f32_le(raw, 4u64), ba_core.load_f32_le(raw, 8u64)]
+}
+
+priv fn decode_tri_le(raw: [u8; 12]) -> [u32; 3] {
+    [ba_core.load_u32_le(raw, 0u64), ba_core.load_u32_le(raw, 4u64), ba_core.load_u32_le(raw, 8u64)]
+}
+
+priv fn slots_from_bytes(raw: [u8]) -> Vec<[u8; 16]> {
+    let out = Vec.new<[u8; 16]>()
+    let n = raw.len() / 16u64
+    let i: u64 = 0u64
+    while i < n {
+        let row: [u8; 16] = [0u8; 16]
+        let j: u64 = 0u64
+        while j < 16u64 {
+            row[j] = raw[i * 16u64 + j]
+            j += 1u64
+        }
+        out.push(row)
+        i += 1u64
+    }
+    out
+}
+
+priv fn frustums_overlap_aabb(frustums: Option<Vec<PanelFrustum>>, lo: [f64; 3], hi: [f64; 3]) -> bool {
+    match frustums {
+        .Some(fs) => {
+            let i: u64 = 0u64
+            while i < fs.len() {
+                if PanelFrustum.overlaps_aabb(fs[i], (lo, hi)) {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        }
+        .None => true
+    }
+}
+
+priv fn frustums_overlap_tri(frustums: Option<Vec<PanelFrustum>>, a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> bool {
+    match frustums {
+        .Some(fs) => {
+            let i: u64 = 0u64
+            while i < fs.len() {
+                if PanelFrustum.overlaps_tri(fs[i], a, b, c) {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        }
+        .None => true
+    }
+}
+
+priv fn rank_le(a: (bool, bool), b: (bool, bool)) -> bool {
+    if a.0 != b.0 {
+        return !a.0 && b.0
+    }
+    if a.1 != b.1 {
+        return !a.1 && b.1
+    }
+    true
+}
+
+priv struct BestObj {
+    rank: (bool, bool)
+    old: u64
+    hide_render: bool
+    hide_camera: bool
+    slots: Vec<u64>
+}
+
+priv fn engine_has_meshes(engine: ba_core.dom.NativeEngine) -> bool {
+    let file = ba_core.dom.NativeEngine.document(engine)
+    for ob in file.ids("OB") {
+        if ob.int("type") == 1i64 {
+            return true
+        }
+    }
+    false
+}
+
+/// Extract camera-visible solid LassoSurface entries directly from BSG1 MeshView slabs,
+/// skipping normal/UV allocation and pre-culling objects and triangles against `frustums`.
+pub fn surfaces_from_engine_culled(
+    mut engine: ba_core.dom.NativeEngine,
+    objects: Option<Vec<str>>,
+    exclude: Option<Vec<str>>,
+    frustums: Option<Vec<PanelFrustum>>,
+) -> Result<Vec<LassoSurface>, ba_core.engine_abi.CommandError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let empty_frustum = match frustums {
+        .Some(fs) => fs.len() == 0u64
+        .None => false
+    }
+    if empty_frustum {
+        return .Ok(Vec.new<LassoSurface>())
+    }
+    let include_set = Set.new<str>()
+    let has_include = match objects {
+        .Some(list) => {
+            let i: u64 = 0u64
+            while i < list.len() {
+                include_set.insert(list[i].clone())
+                i += 1u64
+            }
+            true
+        }
+        .None => false
+    }
+    let exclude_set = Set.new<str>()
+    match exclude {
+        .Some(list) => {
+            let i: u64 = 0u64
+            while i < list.len() {
+                exclude_set.insert(list[i].clone())
+                i += 1u64
+            }
+        }
+        .None => {}
+    }
+
+    let snapshot = match ba_core.dom.NativeEngine.snapshot(mut engine) {
+        .Ok(s) => s
+        .Err(_e) => ba_core.dom.NativeEngine.snapshot_cached(engine)
+    }
+    let active_sc: Option<ba_blend.Value> = match ba_core.dom.NativeEngine.active_scene(engine) {
+        .Ok(h) => match ba_core.dom.NativeEngine.value(engine, h) {
+            .Ok(v) => .Some(v)
+            .Err(_e) => .None
+        }
+        .Err(_e) => .None
+    }
+    let members_opt = scene_members(active_sc)
+    let members_has = match members_opt {
+        .Some(_) => true
+        .None => false
+    }
+    let members_set = match move members_opt {
+        .Some(s) => s
+        .None => Set.new<u64>()
+    }
+    let render_opt = render_enabled_objects(engine)
+    let render_has = match render_opt {
+        .Some(_) => true
+        .None => false
+    }
+    let render_set = match move render_opt {
+        .Some(s) => s
+        .None => Set.new<u64>()
+    }
+
+    // Collect mesh entities; only invoke engine.object_entity_id when multiple BSG1 entities
+    // share the same object name (e.g. collection instancing).
+    let all_entities = Vec.new<ba_scene_graph.Entity>()
+    let ents = ba_core.scene.entities(snapshot)
+    for e in move ents {
+        if e.geometry != [0u8; 16] {
+            all_entities.push(move e)
+        }
+    }
+    let name_counts = Map.new<str, u64>()
+    for ent in all_entities {
+        let nm_opt = snapshot_entity_name(snapshot, ent)
+        if nm_opt is .Some(nm) {
+            let nm_owned = nm.clone()
+            let old_count = match name_counts.get_cloned_str(nm_owned) {
+                .Some(c) => c
+                .None => 0u64
+            }
+            name_counts.insert(move nm_owned, old_count + 1u64)
+        }
+    }
+
+    let direct_ids = Map.new<str, [u8; 16]>()
+    for ent in all_entities {
+        let nm_opt = snapshot_entity_name(snapshot, ent)
+        let nm = match move nm_opt {
+            .Some(n) => n
+            .None => continue
+        }
+        let cnt = match name_counts.get_cloned_str(nm.clone()) {
+            .Some(c) => c
+            .None => 0u64
+        }
+        if cnt > 1u64 {
+            match ba_core.dom.NativeEngine.object_entity_id(mut engine, nm.clone()) {
+                .Some(direct) => {
+                    direct_ids.insert(nm, direct)
+                }
+                .None => {}
+            }
+        }
+    }
+    let file = ba_core.dom.NativeEngine.document(engine)
+
+    let best_obj = Map.new<str, BestObj>()
+    for ob in file.objects() {
+        let in_members = if members_has { members_set.contains(ob.old) } else { true }
+        let lib_linked = match file.get(ob.old) {
+            .Some(v) => v.ptr("id.lib") != 0u64
+            .None => false
+        }
+        let rank = (!in_members, lib_linked)
+        let keep_existing = match best_obj.get_view_str(ob.name) {
+            .Some(held) => rank_le(held.rank, rank)
+            .None => false
+        }
+        if !keep_existing {
+            let slots = Vec.with_capacity<u64>(ob.material_slots.len())
+            let si: u64 = 0u64
+            while si < ob.material_slots.len() {
+                slots.push(ob.material_slots[si].material)
+                si += 1u64
+            }
+            let entry = BestObj {
+                rank: rank,
+                old: ob.old,
+                hide_render: ob.hide_render,
+                hide_camera: ob.hide_camera,
+                slots: slots,
+            }
+            let key_name = ob.name.clone()
+            best_obj.insert(move key_name, move entry)
+        }
+    }
+
+    let hazy_addrs = Vec.new<u64>()
+    for ma in file.ids("MA") {
+        let old = ma.old
+        if volume_only_material(file, old) {
+            hazy_addrs.push(old)
+        }
+    }
+    let root = snapshot.root_record()
+    let ns = evaluated_id(root.document_id, b"import", 0u64)
+    let proven = false
+    if hazy_addrs.len() > 0u64 {
+        for ob in file.ids("OB") {
+            let cid = evaluated_id(ns, b"OB", ob.old)
+            if snapshot.entity(cid) is .Some(_) {
+                proven = true
+                break
+            }
+        }
+    }
+    let hazy_ids = Set.new<ba_scene_graph.IdKey16>()
+    if proven {
+        let hi: u64 = 0u64
+        while hi < hazy_addrs.len() {
+            let id = evaluated_id(ns, b"MA", hazy_addrs[hi])
+            hazy_ids.insert(ba_scene_graph.id_to_key(id))
+            hi += 1u64
+        }
+    }
+
+    let seen = Set.new<str>()
+    let out = Vec.new<LassoSurface>()
+
+    for entity in all_entities {
+        let nm_opt = snapshot_entity_name(snapshot, entity)
+        let name = match move nm_opt {
+            .Some(n) => n
+            .None => continue
+        }
+        if has_include && !include_set.contains_str(name) {
+            continue
+        }
+        if exclude_set.contains_str(name) {
+            continue
+        }
+        let best_view = match best_obj.get_view_str(name) {
+            .Some(v) => v
+            .None => continue
+        }
+        let obj_old = best_view.old
+        let in_scene = if members_has { members_set.contains(obj_old) } else { true }
+        let enabled = if render_has { render_set.contains(obj_old) } else { true }
+        let renders = in_scene && !best_view.hide_render && enabled
+        if !renders || best_view.hide_camera {
+            continue
+        }
+        let name_count = match name_counts.get_cloned_str(name) {
+            .Some(c) => c
+            .None => 0u64
+        }
+        if name_count > 1u64 {
+            let allowed = match direct_ids.get_cloned_str(name.clone()) {
+                .Some(direct) => ba_scene_graph.id_eq(direct, entity.id)
+                .None => true
+            }
+            if !allowed {
+                continue
+            }
+        }
+        let mvw = match snapshot.mesh_view(entity.geometry) {
+            .Some(v) => v
+            .None => continue
+        }
+        if mvw.positions.len() == 0u64 || mvw.indices.len() == 0u64 {
+            continue
+        }
+        let seen_name = name.clone()
+        if !seen.insert(move seen_name) {
+            continue
+        }
+
+        let matrix_world = entity_world_matrix(entity.transform, entity.visibility, entity.flags, file, obj_old)
+
+        // Compute conservative world AABB from local vertex min/max in one pass over raw LE f32s
+        // without allocating or matrix-multiplying vertices of objects outside the lasso frustum.
+        let lmin: [f32; 3] = [std.f32.INFINITY; 3]
+        let lmax: [f32; 3] = [std.f32.NEG_INFINITY; 3]
+        let any_finite = false
+        let rp: u64 = 0u64
+        while rp < mvw.positions.len() {
+            let p = decode_pos_le(mvw.positions[rp])
+            if std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64]) {
+                any_finite = true
+                let k: u64 = 0u64
+                while k < 3u64 {
+                    lmin[k] = std.f32.min(lmin[k], p[k])
+                    lmax[k] = std.f32.max(lmax[k], p[k])
+                    k += 1u64
+                }
+            }
+            rp += 1u64
+        }
+        if !any_finite {
+            continue
+        }
+        let corners = ba_core.dom.geom.box_corners(ba_core.dom.geom.v3(lmin), ba_core.dom.geom.v3(lmax))
+        let wmin: [f64; 3] = [std.f64.INFINITY; 3]
+        let wmax: [f64; 3] = [std.f64.NEG_INFINITY; 3]
+        let ci: u64 = 0u64
+        while ci < 8u64 {
+            let c = ba_core.dom.geom.transform_point(matrix_world, corners[ci])
+            let k: u64 = 0u64
+            while k < 3u64 {
+                wmin[k] = std.f64.min(wmin[k], c[k])
+                wmax[k] = std.f64.max(wmax[k], c[k])
+                k += 1u64
+            }
+            ci += 1u64
+        }
+        if !frustums_overlap_aabb(frustums, wmin, wmax) {
+            continue
+        }
+
+        // Object AABB intersects the lasso frustum: transform vertices and filter triangles
+        // against haze materials and the 6-plane lasso frustum.
+        let haze_slots = Vec.new<bool>()
+        if hazy_addrs.len() > 0u64 {
+            let overridden: Option<Vec<u8>> = if !ba_scene_graph.h_is_null(entity.override_slots) {
+                snapshot.bytes(entity.override_slots)
+            } else {
+                .None
+            }
+            let slots_vec = Vec.new<[u8; 16]>()
+            match move overridden {
+                .Some(raw_slots) => {
+                    let parsed = slots_from_bytes(raw_slots.view_of())
+                    let si: u64 = 0u64
+                    while si < parsed.len() {
+                        slots_vec.push(parsed[si])
+                        si += 1u64
+                    }
+                }
+                .None => {
+                    let si: u64 = 0u64
+                    while si < mvw.slots.len() {
+                        slots_vec.push(mvw.slots[si])
+                        si += 1u64
+                    }
+                }
+            }
+            if proven {
+                let si: u64 = 0u64
+                while si < slots_vec.len() {
+                    haze_slots.push(hazy_ids.contains(ba_scene_graph.id_to_key(slots_vec[si])))
+                    si += 1u64
+                }
+            } else if best_view.slots.len() == slots_vec.len() {
+                let si: u64 = 0u64
+                while si < slots_vec.len() {
+                    haze_slots.push(hazy_addrs.contains(best_view.slots[si]))
+                    si += 1u64
+                }
+            }
+        }
+        let has_haze = haze_slots.contains(true)
+
+        let positions = Vec.with_capacity<[f64; 3]>(mvw.positions.len())
+        let pi: u64 = 0u64
+        while pi < mvw.positions.len() {
+            let pt = decode_pos_le(mvw.positions[pi])
+            positions.push(ba_core.dom.geom.transform_point(matrix_world, ba_core.dom.geom.v3(pt)))
+            pi += 1u64
+        }
+        let n_pos = positions.len()
+
+        let kept_tris = Vec.new<[u32; 3]>()
+        let tight_min: [f64; 3] = [std.f64.INFINITY; 3]
+        let tight_max: [f64; 3] = [std.f64.NEG_INFINITY; 3]
+
+        let t_idx: u64 = 0u64
+        while t_idx < mvw.indices.len() {
+            if has_haze {
+                let slot = if t_idx < mvw.tri_material.len() {
+                    ba_core.load_u32_le(mvw.tri_material[t_idx], 0u64)
+                } else {
+                    0u32
+                }
+                let slot_idx = slot.to_u64()
+                if slot_idx < haze_slots.len() && haze_slots[slot_idx] {
+                    t_idx += 1u64
+                    continue
+                }
+            }
+            let tri = decode_tri_le(mvw.indices[t_idx])
+            let ia = tri[0u64].to_u64()
+            let ib = tri[1u64].to_u64()
+            let ic = tri[2u64].to_u64()
+            if ia >= n_pos || ib >= n_pos || ic >= n_pos {
+                t_idx += 1u64
+                continue
+            }
+            let pa = positions[ia]
+            let pb = positions[ib]
+            let pc = positions[ic]
+            if !frustums_overlap_tri(frustums, pa, pb, pc) {
+                t_idx += 1u64
+                continue
+            }
+            let tri_pts = [pa, pb, pc]
+            let tpi: u64 = 0u64
+            while tpi < 3u64 {
+                let p = tri_pts[tpi]
+                let k: u64 = 0u64
+                while k < 3u64 {
+                    tight_min[k] = std.f64.min(tight_min[k], p[k])
+                    tight_max[k] = std.f64.max(tight_max[k], p[k])
+                    k += 1u64
+                }
+                tpi += 1u64
+            }
+            kept_tris.push(tri)
+            t_idx += 1u64
+        }
+        if kept_tris.len() == 0u64 {
+            continue
+        }
+        let bounds = (tight_min, tight_max)
+        let obj_name = name.clone()
+        match surface_lazy_data(obj_name, bounds, move positions, move kept_tris) {
+            .Some(ls) => out.push(move ls)
+            .None => {}
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    .Ok(out)
+}
+
+/// Extract all camera-visible solid LassoSurface entries without frustum culling.
+pub fn surfaces_from_engine(
+    mut engine: ba_core.dom.NativeEngine,
+    objects: Option<Vec<str>>,
+    exclude: Option<Vec<str>>,
+) -> Result<Vec<LassoSurface>, ba_core.engine_abi.CommandError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    let no_frustums: Option<Vec<PanelFrustum>> = .None
+    surfaces_from_engine_culled(mut engine, objects, exclude, no_frustums)
+}
+
+priv fn parse_opt_str_list(params: std.json.Value, key: str) -> Result<Option<Vec<str>>, ba_core.engine_abi.CommandError> {
+    match ba_core.j_get(params, key) {
+        .None => .Ok(.None)
+        .Some(v) => {
+            if v.is_null() {
+                return .Ok(.None)
+            }
+            if !v.is_array() {
+                return .Err(invalid(
+                    "Parameter '${key}' must be an array of object names",
+                    "Pass '${key}' as an array of strings.",
+                ))
+            }
+            let arr = ba_core.j_as_vec(v)
+            let out = Vec.with_capacity<str>(arr.len())
+            let i: u64 = 0u64
+            while i < arr.len() {
+                let item = arr[i].clone()
+                let s_opt = item.as_str()
+                let s = match move s_opt {
+                    .Some(x) => {
+                        if !x.is_empty() {
+                            x
+                        } else {
+                            return .Err(invalid(
+                                "${key}[${i}] must be a non-empty string",
+                                "Pass non-empty object names in '${key}'.",
+                            ))
+                        }
+                    }
+                    .None => return .Err(invalid(
+                        "${key}[${i}] must be a non-empty string",
+                        "Pass non-empty object names in '${key}'.",
+                    ))
+                }
+                out.push(s)
+                i += 1u64
+            }
+            .Ok(.Some(out))
+        }
+    }
+}
+
+priv fn open_blend(p: str) -> Result<ba_core.dom.NativeEngine, ba_core.engine_abi.CommandError> needs { std.sys.Fs, std.sys.Env, ba_core.CoreOs } {
+    match ba_core.dom.NativeEngine.open(p) {
+        .Ok(engine) => .Ok(engine)
+        .Err(e) => .Err(ba_core.engine_abi.CommandError.new(
+            ba_core.engine_abi.ErrorCode.BlenderError,
+            "Could not open scene '${p}': ${ba_core.dom.ShimError.format(e)}",
+        ))
+    }
+}
+
+/// Run `spatial.lasso` standalone (used by `ba-cli` when a `.blend` path or `cam_meta.scene_path`
+/// or `ba-core` session checkpoint is available).
+pub fn run_standalone_lasso(
+    params: std.json.Value,
+    session_blend_fallback: Option<str>,
+) -> Result<std.json.Value, ba_core.engine_abi.CommandError> needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, ba_core.CoreOs } {
+    let started_ns = std.perf.now_ns()
+    let image_opt = ba_core.j_get_str(params, "image")
+    let image_str = match move image_opt {
+        .Some(s) => {
+            if !std.text.trim(s).is_empty() {
+                s
+            } else {
+                return .Err(invalid(
+                    "Parameter 'image' is required",
+                    "Pass the rendered PNG path in 'image'.",
+                ))
+            }
+        }
+        .None => return .Err(invalid(
+            "Parameter 'image' is required",
+            "Pass the rendered PNG path in 'image'.",
+        ))
+    }
+    let image_path = image_str
+    let reg = parse_region_params(params)?
+    let margin = parse_margin(ba_core.j_get(params, "margin"))?
+    let frame_param: Option<i32> = match ba_core.j_get(params, "frame") {
+        .None => .None
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                let n = match v.as_i64() {
+                    .Some(x) => {
+                        if x < -2147483648i64 || x > 2147483647i64 {
+                            return .Err(invalid(
+                                "Parameter 'frame' must be an i32 integer",
+                                "Pass 'frame' as an integer.",
+                            ))
+                        }
+                        x.to_i32()
+                    }
+                    .None => return .Err(invalid(
+                        "Parameter 'frame' must be an i32 integer",
+                        "Pass 'frame' as an integer.",
+                    ))
+                }
+                .Some(n)
+            }
+        }
+    }
+    let out_crop_opt = ba_core.j_get_str(params, "out_crop")
+    let out_crop: Option<str> = match move out_crop_opt {
+        .Some(s) => {
+            if !std.text.trim(s).is_empty() {
+                .Some(s)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let note: Option<str> = ba_core.j_get_str(params, "note")
+    let objects = parse_opt_str_list(params, "objects")?
+    let exclude = parse_opt_str_list(params, "exclude")?
+
+    let has_crop = match out_crop {
+        .Some(_) => true
+        .None => false
+    }
+    let (img_dims, rgba) = load_lasso_image_or_dims(image_path, has_crop)?
+    let (poly_px, _poly_norm) = convert_region(reg, img_dims[0u64], img_dims[1u64])?
+    let bbox_px = bbox_2d(poly_px.view_of())
+    let sidecar = resolve_cam_meta(image_path, ba_core.j_get(params, "cam_meta"), img_dims)?
+    let frustums = build_frustum_filter(sidecar.panels.view_of(), bbox_px)
+
+    let explicit_scene_opt = ba_core.j_get_str(params, "scene")
+    let explicit_scene: Option<str> = match move explicit_scene_opt {
+        .Some(s) => {
+            if !std.text.trim(s).is_empty() {
+                .Some(s)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let meta_scene_path: Option<str> = match sidecar.scene_path {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+
+    let engine: ba_core.dom.NativeEngine = if explicit_scene is .Some(sc) {
+        let exists = match ba_core.fs_exists(sc) {
+            .Ok(v) => v
+            .Err(_e) => false
+        }
+        if !exists {
+            return .Err(not_found(
+                "Scene file '${sc}' not found",
+                "Pass an existing .blend file path in 'scene'.",
+            ))
+        }
+        open_blend(sc)?
+    } else if session_blend_fallback is .Some(session_path) {
+        let session_eng = open_blend(session_path)?
+        let has_meshes = engine_has_meshes(session_eng)
+        if has_meshes {
+            session_eng
+        } else {
+            let opened_meta: Option<ba_core.dom.NativeEngine> = .None
+            if meta_scene_path is .Some(meta_scene) {
+                let is_file = match ba_core.fs_is_file(meta_scene) {
+                    .Ok(v) => v
+                    .Err(_e) => false
+                }
+                if is_file {
+                    opened_meta = .Some(open_blend(meta_scene)?)
+                }
+            }
+            match move opened_meta {
+                .Some(e) => e
+                .None => session_eng
+            }
+        }
+    } else {
+        let opened_meta: Option<ba_core.dom.NativeEngine> = .None
+        if meta_scene_path is .Some(meta_scene) {
+            let is_file = match ba_core.fs_is_file(meta_scene) {
+                .Ok(v) => v
+                .Err(_e) => false
+            }
+            if is_file {
+                opened_meta = .Some(open_blend(meta_scene)?)
+            }
+        }
+        match move opened_meta {
+            .Some(e) => e
+            .None => return .Err(ba_core.engine_abi.CommandError.new(
+                ba_core.engine_abi.ErrorCode.InvalidState,
+                "No scene geometry available for spatial.lasso (no active session and no 'scene' or cam_meta.scene_path on disk)",
+            ).with_hint("Pass --scene /path/to/scene.blend, save the scene before rendering so <image>.cam.json records scene_path, or run within an active session."))
+        }
+    }
+
+    let eval_frame = match frame_param {
+        .Some(f) => f
+        .None => sidecar.frame
+    }
+    if ba_core.dom.NativeEngine.frame(engine) != eval_frame {
+        match ba_core.dom.NativeEngine.frame_set(mut engine, eval_frame) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(ba_core.engine_abi.CommandError.new(
+                ba_core.engine_abi.ErrorCode.BlenderError,
+                "Could not seek frame ${eval_frame}: ${ba_core.dom.ShimError.format(e)}",
+            ))
+        }
+    }
+    let surfaces = surfaces_from_engine_culled(mut engine, objects, exclude, frustums)?
+    let req = LassoRequest {
+        image: image_path,
+        reg: reg,
+        cam_meta: ba_core.j_get(params, "cam_meta"),
+        frame: frame_param,
+        out_crop: out_crop,
+        margin: margin,
+        note: note,
+    }
+    evaluate_lasso(req, img_dims, rgba, sidecar, eval_frame, mut surfaces, started_ns)
+}

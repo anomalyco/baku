@@ -1,0 +1,207 @@
+// Structured diagnostics with restricted Damerau-Levenshtein name matching.
+namespace ba_shape.diag
+
+priv fn dg_lower_scalars(s: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(s.len())
+    for ch in std.text.chars(s) {
+        let c: u32 = ch
+        if c >= 65u32 && c <= 90u32 {
+            out.push(c + 32u32)
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+priv fn dg_norm(s: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(s.len())
+    for ch in std.text.chars(s) {
+        let c: u32 = ch
+        if c == 95u32 || c == 45u32 || c == 32u32 {
+            continue
+        }
+        if c >= 65u32 && c <= 90u32 {
+            out.push(c + 32u32)
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+priv fn dg_edit_scalars(a: Vec<u32>, b: Vec<u32>) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    if n == 0u64 {
+        return m
+    }
+    if m == 0u64 {
+        return n
+    }
+    let prev2 = Vec.filled<u64>(m + 1u64, 0u64)
+    let prev1 = Vec.with_capacity<u64>(m + 1u64)
+    for j in 0u64..=m {
+        prev1.push(j)
+    }
+    let curr = Vec.filled<u64>(m + 1u64, 0u64)
+    for i in 1u64..=n {
+        curr[0] = i
+        for j in 1u64..=m {
+            let cost = if a[i - 1u64] != b[j - 1u64] { 1u64 } else { 0u64 }
+            let best_a = prev1[j] + 1u64
+            let best_b = curr[j - 1u64] + 1u64
+            let best = best_a
+            if best_b < best {
+                best = best_b
+            }
+            let best_c = prev1[j - 1u64] + cost
+            if best_c < best {
+                best = best_c
+            }
+            if i > 1u64 && j > 1u64 && a[i - 1u64] == b[j - 2u64] && a[i - 2u64] == b[j - 1u64] {
+                let best_d = prev2[j - 2u64] + 1u64
+                if best_d < best {
+                    best = best_d
+                }
+            }
+            curr[j] = best
+        }
+        std.mem.swap(mut prev2, mut prev1)
+        std.mem.swap(mut prev1, mut curr)
+    }
+    prev1[m]
+}
+
+/// Optimal string alignment (restricted Damerau-Levenshtein) distance.
+pub fn edit_distance(a: str, b: str) -> u64 {
+    let ascalars = dg_lower_scalars(a)
+    let bscalars = dg_lower_scalars(b)
+    dg_edit_scalars(ascalars, bscalars)
+}
+
+priv fn dg_utf8_len(scalars: Vec<u32>) -> u64 {
+    let total = 0u64
+    for i in 0u64..scalars.len() {
+        let c = scalars[i]
+        if c <= 127u32 {
+            total += 1u64
+        } else if c <= 2047u32 {
+            total += 2u64
+        } else if c <= 65535u32 {
+            total += 3u64
+        } else {
+            total += 4u64
+        }
+    }
+    total
+}
+
+priv fn dg_contains(hay: Vec<u32>, needle: Vec<u32>) -> bool {
+    let nn = needle.len()
+    if nn == 0u64 {
+        return true
+    }
+    if nn > hay.len() {
+        return false
+    }
+    let last = hay.len() - nn
+    for start in 0u64..=last {
+        let matched = for k in 0u64..nn {
+            if hay[start + k] != needle[k] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dg_cmp_scored(ad: u64, at: str, bd: u64, bt: str) -> std.Ordering {
+    if ad < bd {
+        return std.Ordering.Less
+    }
+    if ad > bd {
+        return std.Ordering.Greater
+    }
+    std.text.cmp(at, bt)
+}
+
+/// Return up to `limit` closest candidates normalized for case and underscores.
+pub fn nearest(name: str, candidates: [str], limit: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let needle = dg_norm(name)
+    let ne = dg_utf8_len(needle)
+    if ne == 0u64 {
+        return out
+    }
+    let half = ne / 2u64
+    let max_dist = if half < 2u64 {
+        2u64
+    } else if half > 5u64 {
+        5u64
+    } else {
+        half
+    }
+    let allow_sub = ne >= 3u64
+    let scored = Vec.new<(u64, str)>()
+    for i in 0u64..candidates.len() {
+        let cand = candidates[i]
+        let nc = dg_norm(cand)
+        let d = dg_edit_scalars(needle, nc)
+        if d <= max_dist || (allow_sub && dg_contains(nc, needle)) {
+            scored.push((d, cand.clone()))
+        }
+    }
+    scored.sort_by { a, b => dg_cmp_scored(a.0, a.1, b.0, b.1) }
+    let take = if limit < scored.len() { limit } else { scored.len() }
+    for i in 0u64..take {
+        out.push(scored[i].1.clone())
+    }
+    out
+}
+
+/// `message, got X | fix: what to pass; such as an example`.
+pub fn err(message: str, got: Option<str>, help: str, fix: Option<str>) -> ba_shape.ShapeError {
+    let out = std.text.replace(message, "\n", " ")
+    if got is .Some(g) {
+        out.push(", got ")
+        out.push(g)
+    }
+    let h = std.text.replace(help, "\n", " ")
+    let has_fix = fix is .Some(_)
+    if h.len() > 0u64 || has_fix {
+        out.push(" | fix: ")
+        if h.len() > 0u64 {
+            out.push(h)
+        }
+        if fix is .Some(f) {
+            if h.len() > 0u64 {
+                out.push(", ")
+            }
+            out.push("such as ")
+            out.push(std.text.replace(f, "\n", " "))
+        }
+    }
+    ba_shape.ShapeError.Invalid { message: out }
+}
+
+pub fn unknown(kind: str, got: str, valid: [str], fix_fmt: (str) -> str) -> ba_shape.ShapeError {
+    let fix: Option<str> = .None
+    let near = nearest(got, valid, 1u64)
+    if near.len() > 0u64 {
+        fix = .Some(fix_fmt(near[0]))
+    }
+    let joined: str = ""
+    for i in 0u64..valid.len() {
+        if i > 0u64 {
+            joined.push(", ")
+        }
+        joined.push(valid[i])
+    }
+    err("${kind} \"${got}\" does not exist", .None, "use one of ${joined}", fix)
+}

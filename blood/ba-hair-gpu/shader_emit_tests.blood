@@ -1,0 +1,64 @@
+namespace ba_hair_gpu
+
+priv fn se_write_text(path: str, text: str) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    let ok = try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    assert ok
+}
+
+priv fn se_run() needs { std.sys.Env, std.sys.Fs } {
+    let sources: Vec<ShaderSource> = try {
+        shader_sources()?
+    } catch {
+        e => {
+            let _ = dbg(e.message())
+            assert false
+            Vec.new<ShaderSource>()
+        }
+    }
+    assert sources.len() == 21u64
+    match std.sys.Env.var("BAKU_EMIT_SLANG_DIR") {
+        .Some(dir) => {
+            if dir.len() > 0u64 {
+                let made = try {
+                    std.sys.Fs.make_dir_all(dir)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                assert made
+                let manifest = ""
+                for entry in sources {
+                    let base = "hair__${entry.name}"
+                    se_write_text(path_join(dir, "${base}.slang"), entry.slang)
+                    se_write_text(path_join(dir, "${base}.hash"), blake3_hex(entry.slang))
+                    manifest.push("${entry.group} ${entry.name}\n")
+                }
+                se_write_text(path_join(dir, "hair__manifest.txt"), manifest)
+                return
+            }
+        }
+        .None => {}
+    }
+    for entry in sources {
+        assert entry.name.len() > 0u64
+        assert entry.slang.len() > 0u64
+        assert entry.hash.len() == 64u64
+        let actual = blake3_hex(entry.slang)
+        if actual != entry.hash {
+            let _ = dbg("stale hair shader: ${entry.name}")
+            assert false
+        }
+    }
+}
+
+test "shader_sources freshness and codegen emitter" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        se_run()
+    }
+}

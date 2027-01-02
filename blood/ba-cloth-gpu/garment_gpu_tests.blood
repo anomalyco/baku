@@ -1,0 +1,2556 @@
+namespace ba_cloth_gpu
+
+// Real-GPU garment simulation tests: drape and swatch physics, body contact,
+// seams/attachments/ties, layered self-contact and untangling, air/chambers,
+// and garment.cache.Session persistence and recovery on Metal and Vulkan.
+
+priv fn ggt_require_gpu_value(v: Option<str>) -> bool {
+    match v {
+        .Some(s) => s == "1" || std.text.eq_ignore_ascii_case(s, "true")
+        .None => false
+    }
+}
+
+priv fn ggt_check(outcome: Result<(), ba_cloth_gpu.Error>) needs { std.sys.Stdio, std.test.Asserts } {
+    match outcome {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.message)
+            assert false
+        }
+    }
+}
+
+priv fn ggt_grid(nx: u64, ny: u64, sx: f32, sy: f32, z: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let points = Vec.with_capacity<[f32; 3]>((nx + 1u64) * (ny + 1u64))
+    let j = 0u64
+    while j <= ny {
+        let i = 0u64
+        while i <= nx {
+            let fx = i.to_f32() / nx.to_f32() - 0.5f32
+            let fy = j.to_f32() / ny.to_f32() - 0.5f32
+            points.push([fx * sx, fy * sy, z])
+            i = i + 1u64
+        }
+        j = j + 1u64
+    }
+    let faces = Vec.with_capacity<[u32; 3]>(nx * ny * 2u64)
+    j = 0u64
+    while j < ny {
+        let i = 0u64
+        while i < nx {
+            let a = (j * (nx + 1u64) + i).to_u32()
+            let b = (j * (nx + 1u64) + i + 1u64).to_u32()
+            let c = ((j + 1u64) * (nx + 1u64) + i + 1u64).to_u32()
+            let d = ((j + 1u64) * (nx + 1u64) + i).to_u32()
+            if (i + j) % 2u64 == 0u64 {
+                faces.push([a, b, c])
+                faces.push([a, c, d])
+            } else {
+                faces.push([a, b, d])
+                faces.push([b, c, d])
+            }
+            i = i + 1u64
+        }
+        j = j + 1u64
+    }
+    (points, faces)
+}
+
+priv fn ggt_strip(columns: u64, rows: u64, edge: f32, start: f32, turns: bool) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let width = columns.to_f32() * edge
+    let points = Vec.with_capacity<[f32; 3]>((columns + 1u64) * (rows + 1u64))
+    let j = 0u64
+    while j <= rows {
+        let i = 0u64
+        while i <= columns {
+            points.push([i.to_f32() * edge - 0.5f32 * width, start + j.to_f32() * edge, 0.0f32])
+            i = i + 1u64
+        }
+        j = j + 1u64
+    }
+    let faces = Vec.with_capacity<[u32; 3]>(columns * rows * 2u64)
+    j = 0u64
+    while j < rows {
+        let i = 0u64
+        while i < columns {
+            let a = (j * (columns + 1u64) + i).to_u32()
+            let b = (j * (columns + 1u64) + i + 1u64).to_u32()
+            let c = ((j + 1u64) * (columns + 1u64) + i + 1u64).to_u32()
+            let d = ((j + 1u64) * (columns + 1u64) + i).to_u32()
+            if !turns || (i + j) % 2u64 == 0u64 {
+                faces.push([a, b, c])
+                faces.push([a, c, d])
+            } else {
+                faces.push([a, b, d])
+                faces.push([b, c, d])
+            }
+            i = i + 1u64
+        }
+        j = j + 1u64
+    }
+    (points, faces)
+}
+
+priv fn ggt_box(center: [f32; 3], half: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let pts = Vec.with_capacity<[f32; 3]>(8u64)
+    let cx = center[0u64]
+    let cy = center[1u64]
+    let cz = center[2u64]
+    let hx = half[0u64]
+    let hy = half[1u64]
+    let hz = half[2u64]
+    pts.push([cx - hx, cy - hy, cz - hz])
+    pts.push([cx + hx, cy - hy, cz - hz])
+    pts.push([cx - hx, cy + hy, cz - hz])
+    pts.push([cx + hx, cy + hy, cz - hz])
+    pts.push([cx - hx, cy - hy, cz + hz])
+    pts.push([cx + hx, cy - hy, cz + hz])
+    pts.push([cx - hx, cy + hy, cz + hz])
+    pts.push([cx + hx, cy + hy, cz + hz])
+    let faces = Vec.with_capacity<[u32; 3]>(12u64)
+    faces.push([0u32, 2u32, 3u32])
+    faces.push([0u32, 3u32, 1u32])
+    faces.push([4u32, 5u32, 7u32])
+    faces.push([4u32, 7u32, 6u32])
+    faces.push([0u32, 1u32, 5u32])
+    faces.push([0u32, 5u32, 4u32])
+    faces.push([2u32, 6u32, 7u32])
+    faces.push([2u32, 7u32, 3u32])
+    faces.push([0u32, 4u32, 6u32])
+    faces.push([0u32, 6u32, 2u32])
+    faces.push([1u32, 3u32, 7u32])
+    faces.push([1u32, 7u32, 5u32])
+    (pts, faces)
+}
+
+priv fn ggt_finite(points: [[f32; 3]]) -> bool {
+    let i = 0u64
+    while i < points.len() {
+        let p = points[i]
+        if !std.f32.is_finite(p[0u64]) || !std.f32.is_finite(p[1u64]) || !std.f32.is_finite(p[2u64]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ggt_same_bits(a: [[f32; 3]], b: [[f32; 3]]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        let pa = a[i]
+        let pb = b[i]
+        if std.f32.to_bits(pa[0u64]) != std.f32.to_bits(pb[0u64])
+            || std.f32.to_bits(pa[1u64]) != std.f32.to_bits(pb[1u64])
+            || std.f32.to_bits(pa[2u64]) != std.f32.to_bits(pb[2u64])
+        {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ggt_d3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+priv fn ggt_d3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+priv fn ggt_volume(points: [[f32; 3]], tris: [[u32; 3]]) -> f64 {
+    let sum = 0.0f64
+    let i = 0u64
+    while i < tris.len() {
+        let t = tris[i]
+        let a = points[t[0u64].to_u64()]
+        let b = points[t[1u64].to_u64()]
+        let c = points[t[2u64].to_u64()]
+        let da = [a[0u64].to_f64(), a[1u64].to_f64(), a[2u64].to_f64()]
+        let db = [b[0u64].to_f64(), b[1u64].to_f64(), b[2u64].to_f64()]
+        let dc = [c[0u64].to_f64(), c[1u64].to_f64(), c[2u64].to_f64()]
+        sum = sum + ggt_d3_dot(da, ggt_d3_cross(db, dc)) / 6.0f64
+        i = i + 1u64
+    }
+    if sum < 0.0f64 {-sum} else {sum}
+}
+
+priv fn ggt_strip_drop(points: [[f32; 3]], range: [u64; 2], cols: u64, rows: u64) -> f32 {
+    let base = range[0u64]
+    let stride = cols + 1u64
+    let clamp_start = base + stride
+    let tip_start = base + rows * stride
+    let sum_c = 0.0f32
+    let sum_t = 0.0f32
+    let i = 0u64
+    while i <= cols {
+        sum_c = sum_c + points[clamp_start + i][2u64]
+        sum_t = sum_t + points[tip_start + i][2u64]
+        i = i + 1u64
+    }
+    (sum_c - sum_t) / (cols + 1u64).to_f32()
+}
+
+priv fn ggt_strip_ext(points: [[f32; 3]], range: [u64; 2], cols: u64, edge: f32, low: u64, high: u64, rows: u64) -> f32 {
+    let base = range[0u64]
+    let stride = cols + 1u64
+    let mid = cols / 2u64
+    let at_low = points[base + low * stride + mid][1u64]
+    let at_high = points[base + high * stride + mid][1u64]
+    let rest = edge * (high - low).to_f32()
+    let share_low = 1.0f32 - low.to_f32() / rows.to_f32()
+    let share_high = 1.0f32 - high.to_f32() / rows.to_f32()
+    let mean = 1.0f32 - 0.5f32 * (share_low + share_high)
+    10.0f32 * ((at_high - at_low) / rest - 1.0f32) / (2.0f32 * mean)
+}
+
+priv fn ggt_z_spread(points: [[f32; 3]]) -> f32 {
+    let lo = std.f32.INFINITY
+    let hi = std.f32.NEG_INFINITY
+    let i = 0u64
+    while i < points.len() {
+        let z = points[i][2u64]
+        lo = std.f32.min(lo, z)
+        hi = std.f32.max(hi, z)
+        i = i + 1u64
+    }
+    hi - lo
+}
+
+priv fn ggt_range_mean_z(points: [[f32; 3]], range: [u64; 2]) -> f32 {
+    let sum = 0.0f32
+    let i = range[0u64]
+    while i < range[1u64] {
+        sum = sum + points[i][2u64]
+        i = i + 1u64
+    }
+    sum / (range[1u64] - range[0u64]).to_f32()
+}
+
+priv fn ggt_sliver_grid(nx: u64, ny: u64, sx: f32, sy: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let (points, faces) = ggt_grid(nx, ny, sx, sy, 0.0f32)
+    let i = 0u64
+    while i < nx {
+        let a = i
+        let b = i + 1u64
+        let base = points[a]
+        let v = points.len().to_u32()
+        points.push([base[0u64], base[1u64] - 40e-6f32, base[2u64]])
+        faces.push([b.to_u32(), a.to_u32(), v])
+        i = i + 5u64
+    }
+    let row = ny * (nx + 1u64)
+    let i2 = 2u64
+    while i2 < nx {
+        let a = row + i2
+        let b = a + 1u64
+        let base = points[a]
+        let v = points.len().to_u32()
+        points.push([base[0u64], base[1u64] + 0.001f32, base[2u64]])
+        faces.push([a.to_u32(), b.to_u32(), v])
+        i2 = i2 + 7u64
+    }
+    (points, faces)
+}
+
+priv fn ggt_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ba_cloth_gpu.Error } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ba_cloth_gpu.err("${path}: ${std.sys.IoKind.message(kind)}")
+    }
+    bytes
+}
+
+priv fn ggt_write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ba_cloth_gpu.Error } {
+    try {
+        std.sys.Fs.write_atomic(path.clone(), bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ba_cloth_gpu.err("${path}: ${std.sys.IoKind.message(kind)}")
+    }
+}
+
+priv fn ggt_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 1. Drape and swatch physics
+// ---------------------------------------------------------------------------
+
+priv fn ggt_run_drape_swatch() needs { graphics.gpu.Gpu, std.test.Asserts } fails { ba_cloth_gpu.Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_cloth_gpu.KernelCache.new()
+
+    // Overhanging strips: silk sags more than heavy denim.
+    let cols = 6u64
+    let rows = 20u64
+    let edge = 0.004f32
+    let (sp, sf) = ggt_strip(cols, rows, edge, -edge, false)
+    let silk = ba_cloth_gpu.garment.Garment.new(
+        "silk_strip",
+        sp.clone(),
+        sf.clone(),
+        ba_cloth_gpu.garment.Material.silk_charmeuse(),
+    )
+    silk.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: sp.clone(),
+        warp: [0.0f32, 1.0f32, 0.0f32],
+    }
+    silk.folds = ba_cloth_gpu.garment.RestFold.Flat
+    let pins_s = Vec.filled<f32>(sp.len(), 0.0f32)
+    let pi = 0u64
+    while pi < 2u64 * (cols + 1u64) {
+        pins_s[pi] = 1.0f32
+        pi = pi + 1u64
+    }
+    silk.pins = pins_s
+
+    let dp = Vec.with_capacity<[f32; 3]>(sp.len())
+    let di = 0u64
+    while di < sp.len() {
+        let p = sp[di]
+        dp.push([p[0u64] + 0.25f32, p[1u64], p[2u64]])
+        di = di + 1u64
+    }
+    let denim = ba_cloth_gpu.garment.Garment.new(
+        "denim_strip",
+        dp.clone(),
+        sf.clone(),
+        ba_cloth_gpu.garment.Material.heavy_denim(),
+    )
+    denim.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: dp.clone(),
+        warp: [0.0f32, 1.0f32, 0.0f32],
+    }
+    denim.folds = ba_cloth_gpu.garment.RestFold.Flat
+    let pins_d = Vec.filled<f32>(dp.len(), 0.0f32)
+    let pd = 0u64
+    while pd < 2u64 * (cols + 1u64) {
+        pins_d[pd] = 1.0f32
+        pd = pd + 1u64
+    }
+    denim.pins = pins_d
+
+    let garments = Vec.new<ba_cloth_gpu.garment.Garment>()
+    garments.push(silk)
+    garments.push(denim)
+    let bodies = Vec.new<ba_cloth_gpu.garment.Body>()
+    let cfg = ba_cloth_gpu.garment.Config.default()
+    cfg.damping = 8.0f32
+    cfg.air_density = 0.0f32
+    cfg.self_collision = false
+    let sim = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg,
+        garments.view_of(),
+        bodies.view_of(),
+    )?
+    let f = 0u64
+    while f < 60u64 {
+        ba_cloth_gpu.garment.Simulation.advance(
+            mut sim,
+            mut runner,
+            mut cache,
+            ba_cloth_gpu.garment.Frame.default(),
+        )?
+        f = f + 1u64
+    }
+    let pts = ba_cloth_gpu.garment.Simulation.positions(sim)
+    let ranges = ba_cloth_gpu.garment.Simulation.ranges(sim)
+    let silk_drop = ggt_strip_drop(pts.view_of(), ranges[0u64], cols, rows)
+    let denim_drop = ggt_strip_drop(pts.view_of(), ranges[1u64], cols, rows)
+    if !ggt_finite(pts.view_of())
+        || !(silk_drop > denim_drop + 0.004f32 && silk_drop > 0.005f32 && denim_drop > 0.0005f32)
+    {
+        let _ = dbg(silk_drop)
+        let _ = dbg(denim_drop)
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim, mut runner, mut cache)
+
+    // Hanging strips: warp, weft and bias extension at 5 gf/cm.
+    let cols2 = 10u64
+    let rows2 = 40u64
+    let e2 = 0.005f32
+    let length = rows2.to_f32() * e2
+    let mat2 = ba_cloth_gpu.garment.Material.cotton_poplin()
+    let grav = 0.2f32 * 4.9f32 / (mat2.kg_m2 * length)
+    let (p2, f2) = ggt_strip(cols2, rows2, e2, -length, true)
+    let biases = [0.0f32, 1.5707964f32, 0.7853982f32]
+    let garments2 = Vec.new<ba_cloth_gpu.garment.Garment>()
+    let k = 0u64
+    while k < 3u64 {
+        let pp = Vec.with_capacity<[f32; 3]>(p2.len())
+        let i = 0u64
+        while i < p2.len() {
+            let p = p2[i]
+            pp.push([p[0u64] + 0.2f32 * k.to_f32(), p[1u64], p[2u64]])
+            i = i + 1u64
+        }
+        let gk = ba_cloth_gpu.garment.Garment.new("stretch_strip", pp, f2, mat2)
+        let bias = biases[k]
+        gk.rest = ba_cloth_gpu.garment.Rest.Shape {
+            positions: pp.clone(),
+            warp: [std.f32.sin(bias), std.f32.cos(bias), 0.0f32],
+        }
+        gk.folds = ba_cloth_gpu.garment.RestFold.Flat
+        let pins_k = Vec.filled<f32>(pp.len(), 0.0f32)
+        let q = rows2 * (cols2 + 1u64)
+        while q < pp.len() {
+            pins_k[q] = 1.0f32
+            q = q + 1u64
+        }
+        gk.pins = pins_k
+        garments2.push(gk)
+        k = k + 1u64
+    }
+    let bodies2 = Vec.new<ba_cloth_gpu.garment.Body>()
+    let cfg2 = ba_cloth_gpu.garment.Config.default()
+    cfg2.gravity = [0.0f32, -grav, 0.0f32]
+    cfg2.substeps = .Some(160u32)
+    cfg2.damping = 20.0f32
+    cfg2.air_density = 0.0f32
+    cfg2.self_collision = false
+    let sim2 = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg2,
+        garments2.view_of(),
+        bodies2.view_of(),
+    )?
+    let f2i = 0u64
+    while f2i < 24u64 {
+        ba_cloth_gpu.garment.Simulation.advance(
+            mut sim2,
+            mut runner,
+            mut cache,
+            ba_cloth_gpu.garment.Frame.default(),
+        )?
+        f2i = f2i + 1u64
+    }
+    let pts2 = ba_cloth_gpu.garment.Simulation.positions(sim2)
+    let ranges2 = ba_cloth_gpu.garment.Simulation.ranges(sim2)
+    let warp_ext = 100.0f32 * ggt_strip_ext(pts2.view_of(), ranges2[0u64], cols2, e2, 10u64, 34u64, rows2)
+    let weft_ext = 100.0f32 * ggt_strip_ext(pts2.view_of(), ranges2[1u64], cols2, e2, 10u64, 34u64, rows2)
+    let bias_ext = 100.0f32 * ggt_strip_ext(pts2.view_of(), ranges2[2u64], cols2, e2, 10u64, 34u64, rows2)
+    let e_t = mat2.stretch[0u64]
+    let f_t = mat2.stretch[1u64]
+    let nu = mat2.poisson
+    let give = 1.0f32 / e_t + 1.0f32 / f_t - 2.0f32 * nu / std.f32.sqrt(e_t * f_t) + 1.0f32 / mat2.shear
+    let want_bias = 100.0f32 * 4.9f32 / 4.0f32 * give
+    let want_warp = 490.0f32 / e_t
+    let want_weft = 490.0f32 / f_t
+    if !ggt_finite(pts2.view_of())
+        || !(bias_ext > 4.0f32 * std.f32.max(warp_ext, weft_ext))
+        || !(std.f32.abs(bias_ext / want_bias - 1.0f32) < 0.25f32)
+        || !(std.f32.abs(warp_ext - want_warp) < 0.05f32 + 0.25f32 * want_warp)
+        || !(std.f32.abs(weft_ext - want_weft) < 0.05f32 + 0.25f32 * want_weft)
+    {
+        let _ = dbg(warp_ext)
+        let _ = dbg(weft_ext)
+        let _ = dbg(bias_ext)
+        let _ = dbg(want_bias)
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim2, mut runner, mut cache)
+
+    // Picture-frame shear: square boundary rotated 20 degrees, threads keep length.
+    let n3 = 20u64
+    let e3 = 0.005f32
+    let (p3, f3) = ggt_strip(n3, n3, e3, -0.05f32, true)
+    let g3 = ba_cloth_gpu.garment.Garment.new(
+        "shear_panel",
+        p3.clone(),
+        f3.clone(),
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    g3.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: p3.clone(),
+        warp: [0.0f32, 1.0f32, 0.0f32],
+    }
+    g3.folds = ba_cloth_gpu.garment.RestFold.Flat
+    let pins3 = Vec.filled<f32>(p3.len(), 0.0f32)
+    let j3 = 0u64
+    while j3 <= n3 {
+        let i3 = 0u64
+        while i3 <= n3 {
+            if i3 == 0u64 || i3 == n3 || j3 == 0u64 || j3 == n3 {
+                pins3[j3 * (n3 + 1u64) + i3] = 1.0f32
+            }
+            i3 = i3 + 1u64
+        }
+        j3 = j3 + 1u64
+    }
+    g3.pins = pins3
+    let garments3 = Vec.new<ba_cloth_gpu.garment.Garment>()
+    garments3.push(g3)
+    let bodies3 = Vec.new<ba_cloth_gpu.garment.Body>()
+    let cfg3 = ba_cloth_gpu.garment.Config.default()
+    cfg3.gravity = [0.0f32, 0.0f32, 0.0f32]
+    cfg3.self_collision = false
+    let sim3 = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg3,
+        garments3.view_of(),
+        bodies3.view_of(),
+    )?
+    let step3 = 1u64
+    while step3 <= 36u64 {
+        let t = std.f32.min(step3.to_f32() / 24.0f32, 1.0f32)
+        let half = 0.5f32 * 20.0f32 * t * (std.f32.PI / 180.0f32)
+        let s = std.f32.sin(half)
+        let c = std.f32.cos(half)
+        let targets = Vec.with_capacity<[f32; 3]>(p3.len())
+        let ti = 0u64
+        while ti < p3.len() {
+            let p = p3[ti]
+            targets.push([c * p[0u64] + s * p[1u64], s * p[0u64] + c * p[1u64], 0.0f32])
+            ti = ti + 1u64
+        }
+        let frame3 = ba_cloth_gpu.garment.Frame.default()
+        frame3.targets = targets
+        ba_cloth_gpu.garment.Simulation.advance(mut sim3, mut runner, mut cache, frame3)?
+        step3 = step3 + 1u64
+    }
+    let out3 = ba_cloth_gpu.garment.Simulation.positions(sim3)
+    let max_strain = 0.0f32
+    let max_ang = 0.0f32
+    let jj = 0u64
+    while jj < n3 {
+        let ii = 0u64
+        while ii < n3 {
+            let a0 = out3[jj * (n3 + 1u64) + ii]
+            let a1 = out3[jj * (n3 + 1u64) + ii + 1u64]
+            let a2 = out3[(jj + 1u64) * (n3 + 1u64) + ii]
+            let wx = a1[0u64] - a0[0u64]
+            let wy = a1[1u64] - a0[1u64]
+            let ux = a2[0u64] - a0[0u64]
+            let uy = a2[1u64] - a0[1u64]
+            let len_w = std.f32.sqrt(wx * wx + wy * wy)
+            let len_u = std.f32.sqrt(ux * ux + uy * uy)
+            max_strain = std.f32.max(max_strain, std.f32.abs(len_w / e3 - 1.0f32))
+            max_strain = std.f32.max(max_strain, std.f32.abs(len_u / e3 - 1.0f32))
+            let cosv = std.f32.clamp((wx * ux + wy * uy) / (len_w * len_u), -1.0f32, 1.0f32)
+            let ang = std.f32.acos(cosv) * (180.0f32 / std.f32.PI)
+            max_ang = std.f32.max(max_ang, std.f32.abs(ang - 70.0f32))
+            ii = ii + 1u64
+        }
+        jj = jj + 1u64
+    }
+    if !ggt_finite(out3.view_of()) || !(max_strain < 0.01f32 && max_ang < 1.5f32) {
+        let _ = dbg(max_strain)
+        let _ = dbg(max_ang)
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim3, mut runner, mut cache)
+
+    // Flat rest folds drape a cupped sheet flat.
+    let (flat4, faces4) = ggt_grid(12u64, 12u64, 0.24f32, 0.24f32, 0.0f32)
+    let cup = Vec.with_capacity<[f32; 3]>(flat4.len())
+    let ci = 0u64
+    while ci < flat4.len() {
+        let p = flat4[ci]
+        let r2 = p[0u64] * p[0u64] + p[1u64] * p[1u64]
+        let bump = 0.02f32 * std.f32.max(1.0f32 - r2 / (0.12f32 * 0.12f32), 0.0f32)
+        cup.push([p[0u64], p[1u64], bump])
+        ci = ci + 1u64
+    }
+    let start_spread = ggt_z_spread(cup.view_of())
+    let g4 = ba_cloth_gpu.garment.Garment.new(
+        "cup_sheet",
+        cup.clone(),
+        faces4.clone(),
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    g4.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: flat4.clone(),
+        warp: [0.0f32, 1.0f32, 0.0f32],
+    }
+    g4.folds = ba_cloth_gpu.garment.RestFold.Flat
+    let garments4 = Vec.new<ba_cloth_gpu.garment.Garment>()
+    garments4.push(g4)
+    let bodies4 = Vec.new<ba_cloth_gpu.garment.Body>()
+    let cfg4 = ba_cloth_gpu.garment.Config.default()
+    cfg4.fps = 60.0f32
+    cfg4.damping = 2.0f32
+    cfg4.air_density = 0.0f32
+    cfg4.substeps = .Some(8u32)
+    cfg4.self_collision = false
+    let sim4 = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg4,
+        garments4.view_of(),
+        bodies4.view_of(),
+    )?
+    let (end4, steps4) = ba_cloth_gpu.garment.Simulation.settle(
+        mut sim4,
+        mut runner,
+        mut cache,
+        ba_cloth_gpu.garment.Frame.default(),
+        240u32,
+        5e-4f32,
+    )?
+    let end_spread = ggt_z_spread(end4.view_of())
+    if !ggt_finite(end4.view_of())
+        || steps4 < 1u32
+        || !(end_spread < 0.5f32 * start_spread)
+    {
+        let _ = dbg(start_spread)
+        let _ = dbg(end_spread)
+        let _ = dbg(steps4)
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim4, mut runner, mut cache)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Slivers and deterministic replay
+// ---------------------------------------------------------------------------
+
+priv fn ggt_det_run(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+) -> Vec<u32> needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let n = 8u64
+    let size = 0.2f32
+    let apart = 0.08f32
+    let (flat, front) = ggt_grid(n, n, size, size, 0.0f32)
+    let row = flat.len()
+    let row32 = row.to_u32()
+    let points = Vec.with_capacity<[f32; 3]>(row * 2u64)
+    let side = 0u64
+    while side < 2u64 {
+        let y = if side == 0u64 {-0.5f32 * apart} else {0.5f32 * apart}
+        let fi = 0u64
+        while fi < flat.len() {
+            let p = flat[fi]
+            points.push([p[0u64], y, p[1u64]])
+            fi = fi + 1u64
+        }
+        side = side + 1u64
+    }
+    let faces = Vec.with_capacity<[u32; 3]>(front.len() * 2u64)
+    let fi2 = 0u64
+    while fi2 < front.len() {
+        faces.push(front[fi2])
+        fi2 = fi2 + 1u64
+    }
+    fi2 = 0u64
+    while fi2 < front.len() {
+        let f = front[fi2]
+        faces.push([f[0u64] + row32, f[2u64] + row32, f[1u64] + row32])
+        fi2 = fi2 + 1u64
+    }
+    let g = ba_cloth_gpu.garment.Garment.new(
+        "det_panels",
+        points,
+        faces,
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    let pairs = Vec.new<[u32; 2]>()
+    let j = 0u64
+    while j <= n {
+        let a = (j * (n + 1u64)).to_u32()
+        pairs.push([a, a + row32])
+        j = j + 1u64
+    }
+    g.seams.push(ba_cloth_gpu.garment.Seam {
+        pairs: pairs,
+        start_frame: 1u32,
+        frames: 6u32,
+    })
+    let garments = Vec.new<ba_cloth_gpu.garment.Garment>()
+    garments.push(g)
+    let bodies = Vec.new<ba_cloth_gpu.garment.Body>()
+    let cfg = ba_cloth_gpu.garment.Config.default()
+    let wind = ba_cloth_gpu.garment.Wind.default()
+    wind.velocity = [2.0f32, 0.5f32, 3.0f32]
+    wind.gust = 0.3f32
+    wind.turbulence = 0.3f32
+    cfg.wind = wind
+    cfg.substeps = .Some(8u32)
+    cfg.damping = 0.5f32
+    cfg.self_collision = false
+    let sim = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg,
+        garments.view_of(),
+        bodies.view_of(),
+    )?
+    let bits = Vec.new<u32>()
+    let f = 0u64
+    while f < 12u64 {
+        let points_now = ba_cloth_gpu.garment.Simulation.advance(
+            mut sim,
+            mut runner,
+            mut cache,
+            ba_cloth_gpu.garment.Frame.default(),
+        )?
+        let pi = 0u64
+        while pi < points_now.len() {
+            let p = points_now[pi]
+            bits.push(std.f32.to_bits(p[0u64]))
+            bits.push(std.f32.to_bits(p[1u64]))
+            bits.push(std.f32.to_bits(p[2u64]))
+            pi = pi + 1u64
+        }
+        f = f + 1u64
+    }
+    let closed = ba_cloth_gpu.garment.Simulation.open_seams(sim).is_empty()
+    ba_cloth_gpu.garment.Simulation.destroy(move sim, mut runner, mut cache)
+    if !closed {
+        fail ba_cloth_gpu.err("deterministic seam did not close")
+    }
+    bits
+}
+
+priv fn ggt_run_sliver_replay() needs { graphics.gpu.Gpu, std.test.Asserts } fails { ba_cloth_gpu.Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_cloth_gpu.KernelCache.new()
+
+    // Sliver triangles with real bending settle to finite positions.
+    let (rest, faces) = ggt_sliver_grid(24u64, 12u64, 0.24f32, 0.12f32)
+    let initial = Vec.with_capacity<[f32; 3]>(rest.len())
+    let i = 0u64
+    while i < rest.len() {
+        let p = rest[i]
+        let bump = 0.003f32 * std.f32.sin(p[0u64] * 80.0f32) * std.f32.cos(p[1u64] * 60.0f32)
+        initial.push([p[0u64], p[1u64], p[2u64] + bump])
+        i = i + 1u64
+    }
+    let mat = ba_cloth_gpu.garment.Material.cotton_poplin()
+    mat.kg_m2 = 0.2f32
+    mat.bend = [1e-5f32, 1e-5f32, 1e-5f32]
+    mat.damping = [0.0001f32, 0.05f32]
+    mat.thickness = 0.0007f32
+    mat.friction = [0.45f32, 0.3825f32]
+    mat.body_friction = [0.36f32, 0.315f32]
+    let g = ba_cloth_gpu.garment.Garment.new("sliver_sheet", initial, faces.clone(), mat)
+    g.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: rest.clone(),
+        warp: [0.0f32, 1.0f32, 0.0f32],
+    }
+    g.folds = ba_cloth_gpu.garment.RestFold.Flat
+    let garments = Vec.new<ba_cloth_gpu.garment.Garment>()
+    garments.push(g)
+    let bodies = Vec.new<ba_cloth_gpu.garment.Body>()
+    let cfg = ba_cloth_gpu.garment.Config.default()
+    cfg.fps = 60.0f32
+    cfg.damping = 0.05f32
+    cfg.substeps = .Some(8u32)
+    cfg.self_collision = false
+    cfg.air_density = 0.0f32
+    let sim = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg,
+        garments.view_of(),
+        bodies.view_of(),
+    )?
+    let (points, steps) = ba_cloth_gpu.garment.Simulation.settle(
+        mut sim,
+        mut runner,
+        mut cache,
+        ba_cloth_gpu.garment.Frame.default(),
+        12u32,
+        1e-4f32,
+    )?
+    if !ggt_finite(points.view_of())
+        || points.len() != rest.len()
+        || steps < 1u32
+        || steps > 12u32
+    {
+        let _ = dbg(steps)
+        let _ = dbg(points.len())
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim, mut runner, mut cache)
+
+    // Wind, seams and rebuild replay to the bit.
+    let bits_a = ggt_det_run(mut runner, mut cache)?
+    let bits_b = ggt_det_run(mut runner, mut cache)?
+    if bits_a.len() != bits_b.len() {
+        let _ = dbg(bits_a.len())
+        let _ = dbg(bits_b.len())
+        assert false
+    }
+    let bi = 0u64
+    while bi < bits_a.len() {
+        if bits_a[bi] != bits_b[bi] {
+            let _ = dbg(bi)
+            let _ = dbg(bits_a[bi])
+            let _ = dbg(bits_b[bi])
+            assert false
+        }
+        bi = bi + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Body collision, settling, rising box and friction
+// ---------------------------------------------------------------------------
+
+priv fn ggt_run_body_settle() needs { graphics.gpu.Gpu, std.test.Asserts } fails { ba_cloth_gpu.Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_cloth_gpu.KernelCache.new()
+
+    // Open seat collider: settle above it without inverting.
+    let (seat_cloth_pts, seat_faces) = ggt_grid(6u64, 6u64, 0.2f32, 0.2f32, 0.04f32)
+    let g_seat = ba_cloth_gpu.garment.Garment.new(
+        "seat_cloth",
+        seat_cloth_pts.clone(),
+        seat_faces.clone(),
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    g_seat.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: seat_cloth_pts.clone(),
+        warp: [0.0f32, 1.0f32, 0.0f32],
+    }
+    let (seat_pts, seat_tris) = ggt_grid(1u64, 1u64, 0.8f32, 0.8f32, 0.0f32)
+    let seat_body = ba_cloth_gpu.garment.Body {
+        name: "seat",
+        positions: seat_pts,
+        triangles: seat_tris,
+        friction: 1.0f32,
+        gap: 0.0005f32,
+    }
+    let gs1 = Vec.new<ba_cloth_gpu.garment.Garment>()
+    gs1.push(g_seat)
+    let bs1 = Vec.new<ba_cloth_gpu.garment.Body>()
+    bs1.push(seat_body)
+    let cfg_s1 = ba_cloth_gpu.garment.Config.default()
+    cfg_s1.air_density = 0.0f32
+    cfg_s1.damping = 4.0f32
+    cfg_s1.substeps = .Some(12u32)
+    cfg_s1.self_collision = false
+    let sim_s1 = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg_s1,
+        gs1.view_of(),
+        bs1.view_of(),
+    )?
+    let (p_s1, steps_s1) = ba_cloth_gpu.garment.Simulation.settle(
+        mut sim_s1,
+        mut runner,
+        mut cache,
+        ba_cloth_gpu.garment.Frame.default(),
+        120u32,
+        5e-4f32,
+    )?
+    let upward = 0u64
+    let fi = 0u64
+    while fi < seat_faces.len() {
+        let t = seat_faces[fi]
+        let a = p_s1[t[0u64].to_u64()]
+        let b = p_s1[t[1u64].to_u64()]
+        let c = p_s1[t[2u64].to_u64()]
+        let nz = (b[0u64] - a[0u64]) * (c[1u64] - a[1u64]) - (b[1u64] - a[1u64]) * (c[0u64] - a[0u64])
+        if nz > 0.0f32 {
+            upward = upward + 1u64
+        }
+        fi = fi + 1u64
+    }
+    let z_ok = true
+    let zi = 0u64
+    while zi < p_s1.len() {
+        let p = p_s1[zi]
+        if p[2u64] < -0.002f32 || p[2u64] > 0.04f32 {
+            z_ok = false
+        }
+        zi = zi + 1u64
+    }
+    if !ggt_finite(p_s1.view_of())
+        || !z_ok
+        || upward != seat_faces.len()
+        || steps_s1 < 1u32
+        || steps_s1 > 120u32
+    {
+        let _ = dbg(upward)
+        let _ = dbg(seat_faces.len())
+        let _ = dbg(steps_s1)
+        assert false
+    }
+    let (again_pts, again_steps) = ba_cloth_gpu.garment.Simulation.settle(
+        mut sim_s1,
+        mut runner,
+        mut cache,
+        ba_cloth_gpu.garment.Frame.default(),
+        10u32,
+        5e-4f32,
+    )?
+    let peak = 0.0f32
+    let ai = 0u64
+    while ai < again_pts.len() {
+        let a = again_pts[ai]
+        let b = p_s1[ai]
+        let dx = a[0u64] - b[0u64]
+        let dy = a[1u64] - b[1u64]
+        let dz = a[2u64] - b[2u64]
+        peak = std.f32.max(peak, std.f32.sqrt(dx * dx + dy * dy + dz * dz))
+        ai = ai + 1u64
+    }
+    if again_steps != 1u32 || peak >= 5e-4f32 {
+        let _ = dbg(again_steps)
+        let _ = dbg(peak)
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim_s1, mut runner, mut cache)
+
+    // Closed box: settle above it, keep orientation, exact penetration clear.
+    let (box_cloth_pts, box_faces) = ggt_grid(5u64, 5u64, 0.15f32, 0.15f32, 0.45f32)
+    let g_box = ba_cloth_gpu.garment.Garment.new(
+        "box_cloth",
+        box_cloth_pts.clone(),
+        box_faces.clone(),
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    g_box.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: box_cloth_pts.clone(),
+        warp: [0.0f32, 0.0f32, 1.0f32],
+    }
+    let box_mesh = ggt_box([0.0f32, 0.0f32, 0.275f32], [0.25f32, 0.25f32, 0.125f32])
+    let box_body = ba_cloth_gpu.garment.Body {
+        name: "box",
+        positions: box_mesh.0,
+        triangles: box_mesh.1,
+        friction: 1.0f32,
+        gap: 0.0005f32,
+    }
+    let gb1 = Vec.new<ba_cloth_gpu.garment.Garment>()
+    gb1.push(g_box)
+    let bb1 = Vec.new<ba_cloth_gpu.garment.Body>()
+    bb1.push(box_body)
+    let cfg_b1 = ba_cloth_gpu.garment.Config.default()
+    cfg_b1.air_density = 0.0f32
+    cfg_b1.damping = 4.0f32
+    cfg_b1.substeps = .Some(12u32)
+    cfg_b1.self_collision = false
+    let sim_b1 = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg_b1,
+        gb1.view_of(),
+        bb1.view_of(),
+    )?
+    let (p_b1, steps_b1) = ba_cloth_gpu.garment.Simulation.settle(
+        mut sim_b1,
+        mut runner,
+        mut cache,
+        ba_cloth_gpu.garment.Frame.default(),
+        120u32,
+        5e-4f32,
+    )?
+    let ok_zb = true
+    let zi2 = 0u64
+    while zi2 < p_b1.len() {
+        let p = p_b1[zi2]
+        if p[2u64] < 0.398f32 || p[2u64] > 0.45f32 {
+            ok_zb = false
+        }
+        zi2 = zi2 + 1u64
+    }
+    let up_b = 0u64
+    let fj = 0u64
+    while fj < box_faces.len() {
+        let t = box_faces[fj]
+        let a = p_b1[t[0u64].to_u64()]
+        let b = p_b1[t[1u64].to_u64()]
+        let c = p_b1[t[2u64].to_u64()]
+        let nz = (b[0u64] - a[0u64]) * (c[1u64] - a[1u64]) - (b[1u64] - a[1u64]) * (c[0u64] - a[0u64])
+        if nz > 0.0f32 {
+            up_b = up_b + 1u64
+        }
+        fj = fj + 1u64
+    }
+    let pen_b = ba_cloth_gpu.garment.measure.penetration(
+        p_b1.view_of(),
+        box_faces.view_of(),
+        bb1[0u64].positions.view_of(),
+        bb1[0u64].triangles.view_of(),
+    )?
+    let clear_b = ba_cloth_gpu.garment.measure.Penetration.is_clear(pen_b)
+    if !ggt_finite(p_b1.view_of()) || !ok_zb || up_b != box_faces.len() || !clear_b || steps_b1 < 1u32 {
+        let _ = dbg(ok_zb)
+        let _ = dbg(up_b)
+        let _ = dbg(clear_b)
+        let _ = dbg(pen_b.depth)
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim_b1, mut runner, mut cache)
+
+    // Rising box pushes the sheet up without tunnelling.
+    let (rise_pts, rise_faces) = ggt_grid(6u64, 6u64, 0.2f32, 0.2f32, 0.12f32)
+    let g_rise = ba_cloth_gpu.garment.Garment.new(
+        "rise_cloth",
+        rise_pts.clone(),
+        rise_faces.clone(),
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    g_rise.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: rise_pts.clone(),
+        warp: [0.0f32, 1.0f32, 0.0f32],
+    }
+    let rise_box = ggt_box([0.0f32, 0.0f32, 0.05f32], [0.15f32, 0.15f32, 0.05f32])
+    let rise_initial = rise_box.0.clone()
+    let rise_tris = rise_box.1.clone()
+    let rise_body = ba_cloth_gpu.garment.Body {
+        name: "rising",
+        positions: rise_initial.clone(),
+        triangles: rise_tris.clone(),
+        friction: 1.0f32,
+        gap: 0.001f32,
+    }
+    let gr1 = Vec.new<ba_cloth_gpu.garment.Garment>()
+    gr1.push(g_rise)
+    let br1 = Vec.new<ba_cloth_gpu.garment.Body>()
+    br1.push(rise_body)
+    let cfg_r1 = ba_cloth_gpu.garment.Config.default()
+    cfg_r1.air_density = 0.0f32
+    cfg_r1.damping = 4.0f32
+    cfg_r1.substeps = .Some(12u32)
+    cfg_r1.self_collision = false
+    let sim_r1 = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg_r1,
+        gr1.view_of(),
+        br1.view_of(),
+    )?
+    let rf = 0u64
+    while rf < 12u64 {
+        let top = 0.1f32 + 0.0125f32 * (rf + 1u64).to_f32()
+        let rise = top - 0.1f32
+        let body_now = Vec.with_capacity<[f32; 3]>(8u64)
+        let bi2 = 0u64
+        while bi2 < rise_initial.len() {
+            let p = rise_initial[bi2]
+            body_now.push([p[0u64], p[1u64], p[2u64] + rise])
+            bi2 = bi2 + 1u64
+        }
+        let frame_r = ba_cloth_gpu.garment.Frame.default()
+        frame_r.bodies = body_now.clone()
+        let pr = ba_cloth_gpu.garment.Simulation.advance(mut sim_r1, mut runner, mut cache, frame_r)?
+        if !ggt_finite(pr.view_of()) {
+            let _ = dbg(rf)
+            assert false
+        }
+        let pen_r = ba_cloth_gpu.garment.measure.penetration(
+            pr.view_of(),
+            rise_faces.view_of(),
+            body_now.view_of(),
+            rise_tris.view_of(),
+        )?
+        if !ba_cloth_gpu.garment.measure.Penetration.is_clear(pen_r) {
+            let _ = dbg(rf)
+            let _ = dbg(pen_r.depth)
+            assert false
+        }
+        rf = rf + 1u64
+    }
+    let p_rise = ba_cloth_gpu.garment.Simulation.positions(sim_r1)
+    let mean_rise = 0.0f32
+    let ri = 0u64
+    while ri < p_rise.len() {
+        mean_rise = mean_rise + p_rise[ri][2u64]
+        ri = ri + 1u64
+    }
+    mean_rise = mean_rise / p_rise.len().to_f32()
+    if !(mean_rise > 0.2f32) {
+        let _ = dbg(mean_rise)
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim_r1, mut runner, mut cache)
+
+    // Friction on slopes: holds at 15 degrees, slides at 35 degrees.
+    let angles = [15.0f32, 35.0f32]
+    let ai2 = 0u64
+    while ai2 < 2u64 {
+        let deg = angles[ai2]
+        let rad = deg * std.f32.PI / 180.0f32
+        let (sl_pts, sl_faces) = ggt_grid(12u64, 12u64, 0.3f32, 0.3f32, 0.0012f32)
+        let g_sl = ba_cloth_gpu.garment.Garment.new(
+            "slope_cloth",
+            sl_pts.clone(),
+            sl_faces.clone(),
+            ba_cloth_gpu.garment.Material.cotton_poplin(),
+        )
+        g_sl.rest = ba_cloth_gpu.garment.Rest.Shape {
+            positions: sl_pts.clone(),
+            warp: [0.0f32, 1.0f32, 0.0f32],
+        }
+        let plate = ggt_box([0.0f32, 0.0f32, -0.05f32], [10.0f32, 2.0f32, 0.05f32])
+        let plate_pos = plate.0.clone()
+        let plate_tris = plate.1.clone()
+        let plate_body = ba_cloth_gpu.garment.Body {
+            name: "plate",
+            positions: plate_pos.clone(),
+            triangles: plate_tris.clone(),
+            friction: 1.0f32,
+            gap: 0.001f32,
+        }
+        let gsl = Vec.new<ba_cloth_gpu.garment.Garment>()
+        gsl.push(g_sl)
+        let bsl = Vec.new<ba_cloth_gpu.garment.Body>()
+        bsl.push(plate_body)
+        let cfg_sl = ba_cloth_gpu.garment.Config.default()
+        cfg_sl.gravity = [9.81f32 * std.f32.sin(rad), 0.0f32, -9.81f32 * std.f32.cos(rad)]
+        cfg_sl.air_density = 0.0f32
+        cfg_sl.self_collision = false
+        let sim_sl = ba_cloth_gpu.garment.Simulation.new(
+            mut runner,
+            mut cache,
+            cfg_sl,
+            gsl.view_of(),
+            bsl.view_of(),
+        )?
+        let sf2 = 0u64
+        while sf2 < 24u64 {
+            ba_cloth_gpu.garment.Simulation.advance(
+                mut sim_sl,
+                mut runner,
+                mut cache,
+                ba_cloth_gpu.garment.Frame.default(),
+            )?
+            sf2 = sf2 + 1u64
+        }
+        let p_sl = ba_cloth_gpu.garment.Simulation.positions(sim_sl)
+        let mean_x = 0.0f32
+        let most = 0.0f32
+        let si = 0u64
+        while si < p_sl.len() {
+            let p = p_sl[si]
+            let q = sl_pts[si]
+            mean_x = mean_x + (p[0u64] - q[0u64])
+            let dx = p[0u64] - q[0u64]
+            let dy = p[1u64] - q[1u64]
+            let dz = p[2u64] - q[2u64]
+            most = std.f32.max(most, std.f32.sqrt(dx * dx + dy * dy + dz * dz))
+            si = si + 1u64
+        }
+        mean_x = mean_x / p_sl.len().to_f32()
+        let pen_sl = ba_cloth_gpu.garment.measure.penetration(
+            p_sl.view_of(),
+            sl_faces.view_of(),
+            plate_pos.view_of(),
+            plate_tris.view_of(),
+        )?
+        let clear_sl = ba_cloth_gpu.garment.measure.Penetration.is_clear(pen_sl)
+        if !ggt_finite(p_sl.view_of()) || !clear_sl {
+            let _ = dbg(deg)
+            let _ = dbg(clear_sl)
+            assert false
+        }
+        if deg < 22.0f32 {
+            if most > 0.002f32 || std.f32.abs(mean_x) > 0.002f32 {
+                let _ = dbg(deg)
+                let _ = dbg(most)
+                let _ = dbg(mean_x)
+                assert false
+            }
+        } else {
+            if !(mean_x > 0.2f32) {
+                let _ = dbg(deg)
+                let _ = dbg(mean_x)
+                assert false
+            }
+        }
+        ba_cloth_gpu.garment.Simulation.destroy(move sim_sl, mut runner, mut cache)
+        ai2 = ai2 + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Sewing seams, attachments and ties
+// ---------------------------------------------------------------------------
+
+priv fn ggt_run_seams_attach_ties() needs { graphics.gpu.Gpu, std.test.Asserts } fails { ba_cloth_gpu.Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_cloth_gpu.KernelCache.new()
+
+    // Two separated panels sewn along both edges draw together and close.
+    let n = 8u64
+    let size = 0.2f32
+    let apart = 0.08f32
+    let (flat, front) = ggt_grid(n, n, size, size, 0.0f32)
+    let row = flat.len()
+    let row32 = row.to_u32()
+    let points = Vec.with_capacity<[f32; 3]>(row * 2u64)
+    let side = 0u64
+    while side < 2u64 {
+        let y = if side == 0u64 {-0.5f32 * apart} else {0.5f32 * apart}
+        let pi = 0u64
+        while pi < flat.len() {
+            let p = flat[pi]
+            points.push([p[0u64], y, p[1u64]])
+            pi = pi + 1u64
+        }
+        side = side + 1u64
+    }
+    let faces = Vec.with_capacity<[u32; 3]>(front.len() * 2u64)
+    let fi = 0u64
+    while fi < front.len() {
+        faces.push(front[fi])
+        fi = fi + 1u64
+    }
+    fi = 0u64
+    while fi < front.len() {
+        let f = front[fi]
+        faces.push([f[0u64] + row32, f[2u64] + row32, f[1u64] + row32])
+        fi = fi + 1u64
+    }
+    let g_seam = ba_cloth_gpu.garment.Garment.new(
+        "sewn_panels",
+        points.clone(),
+        faces,
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    let left_pairs = Vec.new<[u32; 2]>()
+    let right_pairs = Vec.new<[u32; 2]>()
+    let sj = 0u64
+    while sj <= n {
+        let a_l = (sj * (n + 1u64)).to_u32()
+        left_pairs.push([a_l, a_l + row32])
+        let a_r = (sj * (n + 1u64) + n).to_u32()
+        right_pairs.push([a_r, a_r + row32])
+        sj = sj + 1u64
+    }
+    g_seam.seams.push(ba_cloth_gpu.garment.Seam {
+        pairs: left_pairs,
+        start_frame: 2u32,
+        frames: 10u32,
+    })
+    g_seam.seams.push(ba_cloth_gpu.garment.Seam {
+        pairs: right_pairs,
+        start_frame: 4u32,
+        frames: 12u32,
+    })
+    let seam_tris = g_seam.triangles.clone()
+    let check_seams = g_seam.seams.clone()
+    let garments = Vec.new<ba_cloth_gpu.garment.Garment>()
+    garments.push(g_seam)
+    let bodies = Vec.new<ba_cloth_gpu.garment.Body>()
+    let cfg = ba_cloth_gpu.garment.Config.default()
+    cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    cfg.air_density = 0.0f32
+    cfg.self_collision = false
+    let sim = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg,
+        garments.view_of(),
+        bodies.view_of(),
+    )?
+    let f = 0u64
+    while f < 24u64 {
+        ba_cloth_gpu.garment.Simulation.advance(
+            mut sim,
+            mut runner,
+            mut cache,
+            ba_cloth_gpu.garment.Frame.default(),
+        )?
+        f = f + 1u64
+    }
+    let pts = ba_cloth_gpu.garment.Simulation.positions(sim)
+    let open = ba_cloth_gpu.garment.Simulation.open_seams(sim)
+    let all_match = true
+    let si = 0u64
+    while si < check_seams.len() {
+        let sm = check_seams[si]
+        let pi = 0u64
+        while pi < sm.pairs.len() {
+            let pr = sm.pairs[pi]
+            let a = pts[pr[0u64].to_u64()]
+            let b = pts[pr[1u64].to_u64()]
+            if a[0u64] != b[0u64] || a[1u64] != b[1u64] || a[2u64] != b[2u64] {
+                all_match = false
+            }
+            pi = pi + 1u64
+        }
+        si = si + 1u64
+    }
+    let cloth = ba_cloth_gpu.garment.measure.Cloth.new(garments.view_of())?
+    let st = ba_cloth_gpu.garment.measure.strain(pts.view_of(), seam_tris.view_of(), cloth.corners.view_of())
+    let worst = std.f32.max(st.warp.max, st.weft.max)
+    if !ggt_finite(pts.view_of()) || !open.is_empty() || !all_match || !(worst < 0.02f32) {
+        let _ = dbg(open.len())
+        let _ = dbg(all_match)
+        let _ = dbg(worst)
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim, mut runner, mut cache)
+
+    // Attachment follows a moving body triangle.
+    let g_a_pts = Vec.with_capacity<[f32; 3]>(25u64)
+    let (a_flat, a_faces) = ggt_grid(4u64, 4u64, 0.16f32, 0.16f32, 0.01f32)
+    let ap = 0u64
+    while ap < a_flat.len() {
+        let p = a_flat[ap]
+        g_a_pts.push([p[0u64], p[1u64] - 0.0333333f32, p[2u64]])
+        ap = ap + 1u64
+    }
+    let g_att = ba_cloth_gpu.garment.Garment.new(
+        "attached_sheet",
+        g_a_pts.clone(),
+        a_faces,
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    g_att.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: g_a_pts.clone(),
+        warp: [0.0f32, 1.0f32, 0.0f32],
+    }
+    g_att.attachments.push(ba_cloth_gpu.garment.Attachment {
+        vertex: 12u32,
+        body: 0u32,
+        triangle: 0u32,
+        barycentric: [0.33333334f32, 0.33333334f32, 0.33333334f32],
+        offset: 0.01f32,
+        normal_stiffness: 10000.0f32,
+        tangent_stiffness: 10000.0f32,
+    })
+    let body_tri_pts = Vec.new<[f32; 3]>()
+    body_tri_pts.push([-0.1f32, -0.1f32, 0.0f32])
+    body_tri_pts.push([0.1f32, -0.1f32, 0.0f32])
+    body_tri_pts.push([0.0f32, 0.1f32, 0.0f32])
+    let body_tri_faces = Vec.new<[u32; 3]>()
+    body_tri_faces.push([0u32, 1u32, 2u32])
+    let body_base = Vec.new<[f32; 3]>()
+    body_base.push([-0.1f32, -0.1f32, 0.0f32])
+    body_base.push([0.1f32, -0.1f32, 0.0f32])
+    body_base.push([0.0f32, 0.1f32, 0.0f32])
+    let att_body = ba_cloth_gpu.garment.Body {
+        name: "anchor_body",
+        positions: body_tri_pts,
+        triangles: body_tri_faces,
+        friction: 1.0f32,
+        gap: 0.001f32,
+    }
+    let ga = Vec.new<ba_cloth_gpu.garment.Garment>()
+    ga.push(g_att)
+    let ba_vec = Vec.new<ba_cloth_gpu.garment.Body>()
+    ba_vec.push(att_body)
+    let cfg_a = ba_cloth_gpu.garment.Config.default()
+    cfg_a.gravity = [0.0f32, 0.0f32, 0.0f32]
+    cfg_a.air_density = 0.0f32
+    cfg_a.damping = 2.0f32
+    cfg_a.substeps = .Some(12u32)
+    cfg_a.self_collision = false
+    let sim_a = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg_a,
+        ga.view_of(),
+        ba_vec.view_of(),
+    )?
+    let af = 1u64
+    while af <= 16u64 {
+        let shift = 0.005f32 * af.to_f32()
+        let body_now = Vec.with_capacity<[f32; 3]>(3u64)
+        let bi = 0u64
+        while bi < body_base.len() {
+            let p = body_base[bi]
+            body_now.push([p[0u64] + shift, p[1u64], p[2u64]])
+            bi = bi + 1u64
+        }
+        let frame_a = ba_cloth_gpu.garment.Frame.default()
+        frame_a.bodies = body_now
+        ba_cloth_gpu.garment.Simulation.advance(mut sim_a, mut runner, mut cache, frame_a)?
+        af = af + 1u64
+    }
+    let p_a = ba_cloth_gpu.garment.Simulation.positions(sim_a)
+    let attached = p_a[12u64]
+    let moved_x = attached[0u64]
+    let moved_z = attached[2u64]
+    if !ggt_finite(p_a.view_of()) || !(moved_x > 0.06f32) || !(std.f32.abs(moved_x - 0.08f32) < 0.015f32) || !(std.f32.abs(moved_z - 0.01f32) < 0.02f32) {
+        let _ = dbg(moved_x)
+        let _ = dbg(moved_z)
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim_a, mut runner, mut cache)
+
+    // Tie pulls two free panels together to its rest length.
+    let (tie_a_pts, tie_faces) = ggt_grid(4u64, 4u64, 0.1f32, 0.1f32, 0.0f32)
+    let tie_a_local = Vec.with_capacity<[f32; 3]>(tie_a_pts.len())
+    let tie_b_local = Vec.with_capacity<[f32; 3]>(tie_a_pts.len())
+    let ti0 = 0u64
+    while ti0 < tie_a_pts.len() {
+        let p = tie_a_pts[ti0]
+        tie_a_local.push([p[0u64] - 0.1f32, p[1u64], p[2u64]])
+        tie_b_local.push([p[0u64] + 0.1f32, p[1u64], p[2u64]])
+        ti0 = ti0 + 1u64
+    }
+    let g_ta = ba_cloth_gpu.garment.Garment.new(
+        "tie_a",
+        tie_a_local.clone(),
+        tie_faces.clone(),
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    g_ta.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: tie_a_local.clone(),
+        warp: [0.0f32, 1.0f32, 0.0f32],
+    }
+    let g_tb = ba_cloth_gpu.garment.Garment.new(
+        "tie_b",
+        tie_b_local.clone(),
+        tie_faces,
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    g_tb.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: tie_b_local.clone(),
+        warp: [0.0f32, 1.0f32, 0.0f32],
+    }
+    let gt = Vec.new<ba_cloth_gpu.garment.Garment>()
+    gt.push(g_ta)
+    gt.push(g_tb)
+    let bt = Vec.new<ba_cloth_gpu.garment.Body>()
+    let cfg_t = ba_cloth_gpu.garment.Config.default()
+    cfg_t.gravity = [0.0f32, 0.0f32, 0.0f32]
+    cfg_t.air_density = 0.0f32
+    cfg_t.damping = 1.0f32
+    cfg_t.substeps = .Some(12u32)
+    cfg_t.self_collision = false
+    cfg_t.ties.push(ba_cloth_gpu.garment.Tie {
+        garment_a: 0u32,
+        vertex_a: 12u32,
+        garment_b: 1u32,
+        vertex_b: [12u32, 12u32],
+        t: 0.0f32,
+        rest_length: 0.11f32,
+        stiffness: std.f32.INFINITY,
+    })
+    let sim_t = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg_t,
+        gt.view_of(),
+        bt.view_of(),
+    )?
+    let tf = 0u64
+    while tf < 16u64 {
+        ba_cloth_gpu.garment.Simulation.advance(
+            mut sim_t,
+            mut runner,
+            mut cache,
+            ba_cloth_gpu.garment.Frame.default(),
+        )?
+        tf = tf + 1u64
+    }
+    let p_t = ba_cloth_gpu.garment.Simulation.positions(sim_t)
+    let tr = ba_cloth_gpu.garment.Simulation.ranges(sim_t)
+    let pa = p_t[tr[0u64][0u64] + 12u64]
+    let pb = p_t[tr[1u64][0u64] + 12u64]
+    let dx = pa[0u64] - pb[0u64]
+    let dy = pa[1u64] - pb[1u64]
+    let dz = pa[2u64] - pb[2u64]
+    let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    if !ggt_finite(p_t.view_of()) || !(dist > 0.09f32) || !(dist < 0.13f32) {
+        let _ = dbg(dist)
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim_t, mut runner, mut cache)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Layers, tangled sheets and cancellation
+// ---------------------------------------------------------------------------
+
+priv fn ggt_run_layers_tangle_cancel() needs { graphics.gpu.Gpu, std.test.Asserts } fails { ba_cloth_gpu.Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_cloth_gpu.KernelCache.new()
+
+    // Three-layer stack settles on a box keeping order and zero crossings.
+    let layer_offsets = [0.006f32, 0.010f32, 0.014f32]
+    let garments = Vec.new<ba_cloth_gpu.garment.Garment>()
+    let lk = 0u64
+    while lk < 3u64 {
+        let (lp, lf) = ggt_grid(8u64, 8u64, 0.18f32, 0.18f32, layer_offsets[lk])
+        let mat = ba_cloth_gpu.garment.Material.cotton_poplin()
+        mat.thickness = 0.0015f32
+        mat.friction = [0.5f32, 0.4f32]
+        let gg = ba_cloth_gpu.garment.Garment.new("layer", lp.clone(), lf, mat)
+        gg.rest = ba_cloth_gpu.garment.Rest.Shape {
+            positions: lp.clone(),
+            warp: [0.0f32, 1.0f32, 0.0f32],
+        }
+        gg.layer = lk.to_u32()
+        garments.push(gg)
+        lk = lk + 1u64
+    }
+    let layer_box = ggt_box([0.0f32, 0.0f32, -0.25f32], [0.25f32, 0.25f32, 0.25f32])
+    let layer_body = ba_cloth_gpu.garment.Body {
+        name: "layer_box",
+        positions: layer_box.0,
+        triangles: layer_box.1,
+        friction: 1.0f32,
+        gap: 0.001f32,
+    }
+    let bodies = Vec.new<ba_cloth_gpu.garment.Body>()
+    bodies.push(layer_body)
+    let cfg = ba_cloth_gpu.garment.Config.default()
+    cfg.air_density = 0.0f32
+    cfg.damping = 4.0f32
+    cfg.substeps = .Some(12u32)
+    cfg.self_collision = true
+    let sim = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg,
+        garments.view_of(),
+        bodies.view_of(),
+    )?
+    let f = 0u64
+    while f < 48u64 {
+        ba_cloth_gpu.garment.Simulation.advance(
+            mut sim,
+            mut runner,
+            mut cache,
+            ba_cloth_gpu.garment.Frame.default(),
+        )?
+        f = f + 1u64
+    }
+    let p_layer = ba_cloth_gpu.garment.Simulation.positions(sim)
+    let r_layer = ba_cloth_gpu.garment.Simulation.ranges(sim)
+    let cloth = ba_cloth_gpu.garment.measure.Cloth.new(garments.view_of())?
+    let quality = ba_cloth_gpu.garment.measure.Cloth.quality(cloth, p_layer.view_of(), bodies.view_of())?
+    let m0 = ggt_range_mean_z(p_layer.view_of(), r_layer[0u64])
+    let m1 = ggt_range_mean_z(p_layer.view_of(), r_layer[1u64])
+    let m2 = ggt_range_mean_z(p_layer.view_of(), r_layer[2u64])
+    let penet_clear = ba_cloth_gpu.garment.measure.Penetration.is_clear(quality.bodies[0u64])
+    if !ggt_finite(p_layer.view_of())
+        || !quality.crossings.is_empty()
+        || !penet_clear
+        || !(m2 > m1 + 0.0005f32 && m1 > m0 + 0.0005f32)
+    {
+        let _ = dbg(quality.crossings.len())
+        let _ = dbg(penet_clear)
+        let _ = dbg(m0)
+        let _ = dbg(m1)
+        let _ = dbg(m2)
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim, mut runner, mut cache)
+
+    // A strip folded through itself pulls apart without NaN.
+    let (flat, faces) = ggt_grid(80u64, 20u64, 0.4f32, 0.1f32, 0.0f32)
+    let round = 0.004f32
+    let half = std.f32.PI * round / 2.0f32
+    let folded = Vec.with_capacity<[f32; 3]>(flat.len())
+    let fi = 0u64
+    while fi < flat.len() {
+        let p = flat[fi]
+        if std.f32.abs(p[0u64]) < half {
+            let a = p[0u64] / round
+            folded.push([round * std.f32.cos(a), p[1u64], round * std.f32.sin(a)])
+        } else {
+            let far = std.f32.abs(p[0u64]) - half
+            let dent = std.f32.exp(-((far - 0.09f32) * (far - 0.09f32) + p[1u64] * p[1u64]) / (0.015f32 * 0.015f32))
+            let dent2 = if p[0u64] > 0.0f32 {0.013f32 * dent} else {0.0f32}
+            let sgn = if p[0u64] > 0.0f32 {1.0f32} else {-1.0f32}
+            folded.push([-far, p[1u64], sgn * round - dent2])
+        }
+        fi = fi + 1u64
+    }
+    let g_fold = ba_cloth_gpu.garment.Garment.new(
+        "folded_strip",
+        folded.clone(),
+        faces.clone(),
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    g_fold.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: flat.clone(),
+        warp: [0.0f32, 1.0f32, 0.0f32],
+    }
+    g_fold.folds = ba_cloth_gpu.garment.RestFold.Flat
+    let empty_seams = Vec.new<[u32; 2]>()
+    let before = ba_cloth_gpu.garment.measure.crossings(
+        folded.view_of(),
+        faces.view_of(),
+        empty_seams.view_of(),
+    )
+    if before.len() == 0u64 {
+        let _ = dbg("folded sheet starts without crossings")
+        assert false
+    }
+    let gf = Vec.new<ba_cloth_gpu.garment.Garment>()
+    gf.push(g_fold)
+    let bf = Vec.new<ba_cloth_gpu.garment.Body>()
+    let cfg_f = ba_cloth_gpu.garment.Config.default()
+    cfg_f.gravity = [0.0f32, 0.0f32, 0.0f32]
+    cfg_f.self_collision = true
+    let sim_f = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg_f,
+        gf.view_of(),
+        bf.view_of(),
+    )?
+    let last_pts = folded
+    let ff = 0u64
+    while ff < 28u64 {
+        last_pts = ba_cloth_gpu.garment.Simulation.advance(
+            mut sim_f,
+            mut runner,
+            mut cache,
+            ba_cloth_gpu.garment.Frame.default(),
+        )?
+        if !ggt_finite(last_pts.view_of()) {
+            let _ = dbg(ff)
+            assert false
+        }
+        ff = ff + 1u64
+    }
+    let after = ba_cloth_gpu.garment.measure.crossings(
+        last_pts.view_of(),
+        faces.view_of(),
+        empty_seams.view_of(),
+    )
+    if after.len() != 0u64 {
+        let _ = dbg(after.len())
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim_f, mut runner, mut cache)
+
+    // Cooperative cancellation through Simulation.set_cancelled.
+    let (c_pts, c_faces) = ggt_grid(4u64, 4u64, 0.2f32, 0.2f32, 0.0f32)
+    let g_c = ba_cloth_gpu.garment.Garment.new(
+        "cancel_cloth",
+        c_pts.clone(),
+        c_faces,
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    g_c.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: c_pts.clone(),
+        warp: [0.0f32, 1.0f32, 0.0f32],
+    }
+    let gc = Vec.new<ba_cloth_gpu.garment.Garment>()
+    gc.push(g_c)
+    let bc = Vec.new<ba_cloth_gpu.garment.Body>()
+    let cfg_c = ba_cloth_gpu.garment.Config.default()
+    cfg_c.substeps = .Some(8u32)
+    cfg_c.self_collision = false
+    let sim_c = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg_c,
+        gc.view_of(),
+        bc.view_of(),
+    )?
+    ba_cloth_gpu.garment.Simulation.set_cancelled(mut sim_c, true)
+    let cancelled_r: Result<Vec<[f32; 3]>, ba_cloth_gpu.Error> = try {
+        ba_cloth_gpu.garment.Simulation.advance(
+            mut sim_c,
+            mut runner,
+            mut cache,
+            ba_cloth_gpu.garment.Frame.default(),
+        )?
+    }
+    let cancelled = match cancelled_r {
+        .Ok(_) => false,
+        .Err(e) => {
+            let _ = dbg(e.message.clone())
+            true
+        }
+    }
+    let frame_after_cancel = ba_cloth_gpu.garment.Simulation.frame(sim_c)
+    if !cancelled || frame_after_cancel != 0u32 {
+        let _ = dbg(cancelled)
+        let _ = dbg(frame_after_cancel)
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.set_cancelled(mut sim_c, false)
+    let resumed = ba_cloth_gpu.garment.Simulation.advance(
+        mut sim_c,
+        mut runner,
+        mut cache,
+        ba_cloth_gpu.garment.Frame.default(),
+    )?
+    if !ggt_finite(resumed.view_of()) || ba_cloth_gpu.garment.Simulation.frame(sim_c) != 1u32 {
+        let _ = dbg(ba_cloth_gpu.garment.Simulation.frame(sim_c))
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim_c, mut runner, mut cache)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Wind, lee and air chambers
+// ---------------------------------------------------------------------------
+
+priv fn ggt_wind_deflection(
+    with_wall: bool,
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+) -> f32 needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let (flat, faces) = ggt_grid(6u64, 6u64, 0.3f32, 0.3f32, 0.0f32)
+    let upright = Vec.with_capacity<[f32; 3]>(flat.len())
+    let i = 0u64
+    while i < flat.len() {
+        let p = flat[i]
+        upright.push([p[0u64], 0.0f32, p[1u64]])
+        i = i + 1u64
+    }
+    let g = ba_cloth_gpu.garment.Garment.new(
+        "wind_flag",
+        upright.clone(),
+        faces,
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    g.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: upright.clone(),
+        warp: [0.0f32, 0.0f32, 1.0f32],
+    }
+    let pins = Vec.filled<f32>(upright.len(), 0.0f32)
+    let j = 0u64
+    while j <= 6u64 {
+        pins[j * 7u64] = 1.0f32
+        j = j + 1u64
+    }
+    g.pins = pins
+    let garments = Vec.new<ba_cloth_gpu.garment.Garment>()
+    garments.push(g)
+    let bodies = Vec.new<ba_cloth_gpu.garment.Body>()
+    if with_wall {
+        let (wf, wfaces) = ggt_grid(4u64, 4u64, 0.8f32, 0.8f32, 0.0f32)
+        let wall_pts = Vec.with_capacity<[f32; 3]>(wf.len())
+        let wi = 0u64
+        while wi < wf.len() {
+            let p = wf[wi]
+            wall_pts.push([p[0u64], -0.15f32, p[1u64]])
+            wi = wi + 1u64
+        }
+        bodies.push(ba_cloth_gpu.garment.Body {
+            name: "wind_wall",
+            positions: wall_pts,
+            triangles: wfaces,
+            friction: 1.0f32,
+            gap: 0.001f32,
+        })
+    }
+    let cfg = ba_cloth_gpu.garment.Config.default()
+    cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let wind = ba_cloth_gpu.garment.Wind.default()
+    wind.velocity = [0.0f32, 1.0f32, 0.0f32]
+    cfg.wind = wind
+    cfg.damping = 1.0f32
+    cfg.substeps = .Some(12u32)
+    cfg.self_collision = false
+    let sim = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg,
+        garments.view_of(),
+        bodies.view_of(),
+    )?
+    let f = 0u64
+    while f < 12u64 {
+        ba_cloth_gpu.garment.Simulation.advance(
+            mut sim,
+            mut runner,
+            mut cache,
+            ba_cloth_gpu.garment.Frame.default(),
+        )?
+        f = f + 1u64
+    }
+    let pts = ba_cloth_gpu.garment.Simulation.positions(sim)
+    let sum_y = 0.0f32
+    let pi = 0u64
+    while pi < pts.len() {
+        sum_y = sum_y + pts[pi][1u64]
+        pi = pi + 1u64
+    }
+    let mean_y = sum_y / pts.len().to_f32()
+    let ok = ggt_finite(pts.view_of())
+    ba_cloth_gpu.garment.Simulation.destroy(move sim, mut runner, mut cache)
+    if !ok {
+        fail ba_cloth_gpu.err("wind deflection non-finite")
+    }
+    mean_y
+}
+
+priv fn ggt_run_wind_chamber() needs { graphics.gpu.Gpu, std.test.Asserts } fails { ba_cloth_gpu.Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_cloth_gpu.KernelCache.new()
+
+    // Pinned sheet deflects in wind, less in the lee of a wall.
+    let open_def = ggt_wind_deflection(false, mut runner, mut cache)?
+    let lee_def = ggt_wind_deflection(true, mut runner, mut cache)?
+    if !(open_def > 0.005f32 && lee_def > 0.0f32 && lee_def < 0.9f32 * open_def) {
+        let _ = dbg(open_def)
+        let _ = dbg(lee_def)
+        assert false
+    }
+
+    // Closed sealed chamber inflates with finite positions.
+    let (cube_pts, cube_tris) = ggt_box([0.0f32, 0.0f32, 0.0f32], [0.1f32, 0.1f32, 0.1f32])
+    let rubber = ba_cloth_gpu.garment.Material.cotton_poplin()
+    rubber.kg_m2 = 40.0f32
+    rubber.stretch = [1000.0f32, 1000.0f32]
+    rubber.shear = 450.0f32
+    rubber.poisson = 0.1f32
+    rubber.max_stretch = [0.5f32, 0.5f32]
+    rubber.bend = [1e-4f32, 1e-4f32, 1e-4f32]
+    rubber.damping = [0.003f32, 0.003f32]
+    rubber.thickness = 0.001f32
+    let g_ch = ba_cloth_gpu.garment.Garment.new("chamber_cube", cube_pts.clone(), cube_tris.clone(), rubber)
+    g_ch.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: cube_pts.clone(),
+        warp: [0.0f32, 0.0f32, 1.0f32],
+    }
+    let ch_tris = Vec.with_capacity<u32>(cube_tris.len())
+    let ci = 0u64
+    while ci < cube_tris.len() {
+        ch_tris.push(ci.to_u32())
+        ci = ci + 1u64
+    }
+    g_ch.chambers.push(ba_cloth_gpu.garment.Chamber {
+        triangles: ch_tris,
+        pressure: 150.0f32,
+        sealed: true,
+    })
+    let gch = Vec.new<ba_cloth_gpu.garment.Garment>()
+    gch.push(g_ch)
+    let bch = Vec.new<ba_cloth_gpu.garment.Body>()
+    let cfg_ch = ba_cloth_gpu.garment.Config.default()
+    cfg_ch.gravity = [0.0f32, 0.0f32, 0.0f32]
+    cfg_ch.air_density = 0.0f32
+    cfg_ch.damping = 4.0f32
+    cfg_ch.substeps = .Some(24u32)
+    cfg_ch.self_collision = false
+    let sim_ch = ba_cloth_gpu.garment.Simulation.new(
+        mut runner,
+        mut cache,
+        cfg_ch,
+        gch.view_of(),
+        bch.view_of(),
+    )?
+    let before_vol = ggt_volume(cube_pts.view_of(), cube_tris.view_of())
+    let cf = 0u64
+    while cf < 48u64 {
+        ba_cloth_gpu.garment.Simulation.advance(
+            mut sim_ch,
+            mut runner,
+            mut cache,
+            ba_cloth_gpu.garment.Frame.default(),
+        )?
+        cf = cf + 1u64
+    }
+    let p_ch = ba_cloth_gpu.garment.Simulation.positions(sim_ch)
+    let after_vol = ggt_volume(p_ch.view_of(), cube_tris.view_of())
+    if !ggt_finite(p_ch.view_of()) || !(after_vol > before_vol * 1.001f64) || !(after_vol < before_vol * 3.0f64) {
+        let _ = dbg(before_vol)
+        let _ = dbg(after_vol)
+        assert false
+    }
+    ba_cloth_gpu.garment.Simulation.destroy(move sim_ch, mut runner, mut cache)
+
+    // An open chamber is refused with an error.
+    let (op_pts, op_faces) = ggt_grid(4u64, 4u64, 0.2f32, 0.2f32, 0.0f32)
+    let g_op = ba_cloth_gpu.garment.Garment.new(
+        "open_pocket",
+        op_pts.clone(),
+        op_faces.clone(),
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    g_op.rest = ba_cloth_gpu.garment.Rest.Shape {
+        positions: op_pts.clone(),
+        warp: [0.0f32, 1.0f32, 0.0f32],
+    }
+    g_op.folds = ba_cloth_gpu.garment.RestFold.Flat
+    let op_tris = Vec.with_capacity<u32>(op_faces.len())
+    let oi = 0u64
+    while oi < op_faces.len() {
+        op_tris.push(oi.to_u32())
+        oi = oi + 1u64
+    }
+    g_op.chambers.push(ba_cloth_gpu.garment.Chamber {
+        triangles: op_tris,
+        pressure: 100.0f32,
+        sealed: false,
+    })
+    let gop = Vec.new<ba_cloth_gpu.garment.Garment>()
+    gop.push(g_op)
+    let bop = Vec.new<ba_cloth_gpu.garment.Body>()
+    let cfg_op = ba_cloth_gpu.garment.Config.default()
+    cfg_op.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let refused = try {
+        let s = ba_cloth_gpu.garment.Simulation.new(
+            mut runner,
+            mut cache,
+            cfg_op,
+            gop.view_of(),
+            bop.view_of(),
+        )?
+        ba_cloth_gpu.garment.Simulation.destroy(move s, mut runner, mut cache)
+        false
+    } catch {
+        e => {
+            if e.message.len() == 0u64 {
+                let _ = dbg("open chamber error had no message")
+                assert false
+            }
+            true
+        }
+    }
+    if !refused {
+        let _ = dbg("open chamber was accepted")
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. garment.cache.Session persistence, reopen and corruption recovery
+// ---------------------------------------------------------------------------
+
+priv fn ggt_run_cache_session(dir: str) needs { graphics.gpu.Gpu, std.sys.Fs, std.test.Asserts } fails { ba_cloth_gpu.Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = ba_cloth_gpu.KernelCache.new()
+
+    let (pts, tris) = ggt_grid(6u64, 6u64, 0.4f32, 0.4f32, 0.0f32)
+    let cloth_tr = ba_cloth_gpu.garment.cache.Track.default()
+    let body_tr = ba_cloth_gpu.garment.cache.Track.default()
+    let floor_m = ba_cloth_gpu.m4_from_cols(
+        [4.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 4.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 4.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    )
+    let tf = 0u64
+    while tf < 7u64 {
+        let lift_m = ba_cloth_gpu.m4_from_cols(
+            [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+            [0.05f32 * tf.to_f32(), 0.0f32, 1.0f32, 1.0f32],
+        )
+        ba_cloth_gpu.garment.cache.Track.push(mut cloth_tr, lift_m, pts.view_of())?
+        ba_cloth_gpu.garment.cache.Track.push(mut body_tr, floor_m, pts.view_of())?
+        tf = tf + 1u64
+    }
+    let world0 = ba_cloth_gpu.garment.cache.Track.world(cloth_tr.clone(), 0u32)
+    let floor0 = ba_cloth_gpu.garment.cache.Track.world(body_tr.clone(), 0u32)
+    let g_cache = ba_cloth_gpu.garment.Garment.new(
+        "cache_sheet",
+        world0,
+        tris.clone(),
+        ba_cloth_gpu.garment.Material.cotton_poplin(),
+    )
+    let c_pins = Vec.filled<f32>(49u64, 0.0f32)
+    c_pins[0u64] = 1.0f32
+    g_cache.pins = c_pins
+    let cache_body = ba_cloth_gpu.garment.Body {
+        name: "floor",
+        positions: floor0,
+        triangles: tris.clone(),
+        friction: 1.0f32,
+        gap: 0.001f32,
+    }
+    let c_garments = Vec.new<ba_cloth_gpu.garment.Garment>()
+    c_garments.push(g_cache)
+    let c_bodies = Vec.new<ba_cloth_gpu.garment.Body>()
+    c_bodies.push(cache_body)
+    let c_cloths = Vec.new<ba_cloth_gpu.garment.cache.Track>()
+    c_cloths.push(cloth_tr)
+    let c_body_tracks = Vec.new<ba_cloth_gpu.garment.cache.Track>()
+    c_body_tracks.push(body_tr)
+    let c_config = ba_cloth_gpu.garment.Config.default()
+    c_config.substeps = .Some(8u32)
+    let shot = ba_cloth_gpu.garment.cache.Shot {
+        config: c_config,
+        garments: c_garments,
+        bodies: c_bodies,
+        cloth: c_cloths,
+        body: c_body_tracks,
+        settle: 0u32,
+    }
+
+    let want = Vec.with_capacity<Vec<[f32; 3]>>(7u64)
+    let session = ba_cloth_gpu.garment.cache.Session.new(shot.clone(), .Some(dir.clone()))?
+    let sf = 0u64
+    while sf < 6u64 {
+        let frame_pts = ba_cloth_gpu.garment.cache.Session.frame(
+            mut session,
+            mut runner,
+            mut cache,
+            sf.to_u32(),
+        )?
+        want.push(frame_pts)
+        sf = sf + 1u64
+    }
+    let rep_first = ba_cloth_gpu.garment.cache.Session.report(session)
+    if rep_first.solved != 5u32 || rep_first.frame != 5u32 {
+        let _ = dbg(rep_first.solved)
+        let _ = dbg(rep_first.frame)
+        assert false
+    }
+    let folder = match ba_cloth_gpu.garment.cache.Session.store(session) {
+        .Some(d) => d,
+        .None => {
+            let _ = dbg("session had no store folder")
+            assert false
+            ""
+        }
+    }
+    ba_cloth_gpu.garment.cache.Session.destroy(move session, mut runner, mut cache)
+
+    // Reopen: frames come from the .bcloth cache bit-identically.
+    let reloaded = ba_cloth_gpu.garment.cache.Session.new(shot.clone(), .Some(dir.clone()))?
+    let r2 = ba_cloth_gpu.garment.cache.Session.frame(mut reloaded, mut runner, mut cache, 2u32)?
+    let r4 = ba_cloth_gpu.garment.cache.Session.frame(mut reloaded, mut runner, mut cache, 4u32)?
+    if !ggt_same_bits(r2.view_of(), want[2u64].view_of())
+        || !ggt_same_bits(r4.view_of(), want[4u64].view_of())
+    {
+        let _ = dbg("reloaded frame differed from solved frame")
+        assert false
+    }
+    let rep_reload = ba_cloth_gpu.garment.cache.Session.report(reloaded)
+    if rep_reload.loaded != 2u32 || rep_reload.solved != 0u32 {
+        let _ = dbg(rep_reload.loaded)
+        let _ = dbg(rep_reload.solved)
+        assert false
+    }
+    ba_cloth_gpu.garment.cache.Session.destroy(move reloaded, mut runner, mut cache)
+
+    // Corrupt one byte of frame 3 on disk: a fresh session notices, re-solves
+    // cleanly, restores the bit-identical frame and heals the cache file.
+    let frame_path = ba_cloth_gpu.path_join(folder, "cloth_000003.bcloth")
+    let good = ggt_read_file(frame_path)?
+    if good.len() < 80u64 {
+        let _ = dbg(good.len())
+        assert false
+    }
+    let bad = ggt_read_file(frame_path)?
+    bad[10u64] = bad[10u64] ^ 4u8
+    ggt_write_file(frame_path, bad.view_of())?
+
+    let again = ba_cloth_gpu.garment.cache.Session.new(shot.clone(), .Some(dir.clone()))?
+    let r3 = ba_cloth_gpu.garment.cache.Session.frame(mut again, mut runner, mut cache, 3u32)?
+    if !ggt_same_bits(r3.view_of(), want[3u64].view_of()) {
+        let _ = dbg("re-solved frame differed from original")
+        assert false
+    }
+    let rep_again = ba_cloth_gpu.garment.cache.Session.report(again)
+    if rep_again.damaged != 1u32 || rep_again.solved != 3u32 || rep_again.loaded != 0u32 {
+        let _ = dbg(rep_again.damaged)
+        let _ = dbg(rep_again.solved)
+        let _ = dbg(rep_again.loaded)
+        assert false
+    }
+    let healed = ggt_read_file(frame_path)?
+    if !ggt_bytes_equal(healed.view_of(), good.view_of()) {
+        let _ = dbg("cache file was not restored byte for byte")
+        assert false
+    }
+    let key = ba_cloth_gpu.garment.cache.Session.key(again)
+    let decoded = ba_cloth_gpu.garment.cache.decode_frame(healed.view_of(), key, 3u32, 49u32)
+    match decoded {
+        .Some(d) => {
+            if !ggt_same_bits(d.view_of(), want[3u64].view_of()) {
+                let _ = dbg("healed cache decoded to different points")
+                assert false
+            }
+        }
+        .None => {
+            let _ = dbg("healed cache failed to decode")
+            assert false
+        }
+    }
+    ba_cloth_gpu.garment.cache.Session.destroy(move again, mut runner, mut cache)
+}
+
+// ---------------------------------------------------------------------------
+// GPU wrappers: Metal on macOS, Vulkan on Linux and Windows
+// ---------------------------------------------------------------------------
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: garment drape and swatch physics" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { graphics.gpu_runtime.MetalSys } {
+        graphics.gpu_runtime.is_metal_device_available()
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_drape_swatch()? }
+        ggt_check(outcome)
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: garment drape and swatch physics" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_drape_swatch()? }
+            ggt_check(outcome)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: garment drape and swatch physics" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_drape_swatch()? }
+            ggt_check(outcome)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: garment slivers and deterministic replay" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { graphics.gpu_runtime.MetalSys } {
+        graphics.gpu_runtime.is_metal_device_available()
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_sliver_replay()? }
+        ggt_check(outcome)
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: garment slivers and deterministic replay" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_sliver_replay()? }
+            ggt_check(outcome)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: garment slivers and deterministic replay" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_sliver_replay()? }
+            ggt_check(outcome)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: garment body collision and friction" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { graphics.gpu_runtime.MetalSys } {
+        graphics.gpu_runtime.is_metal_device_available()
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_body_settle()? }
+        ggt_check(outcome)
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: garment body collision and friction" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_body_settle()? }
+            ggt_check(outcome)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: garment body collision and friction" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_body_settle()? }
+            ggt_check(outcome)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: garment seams attachments and ties" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { graphics.gpu_runtime.MetalSys } {
+        graphics.gpu_runtime.is_metal_device_available()
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_seams_attach_ties()? }
+        ggt_check(outcome)
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: garment seams attachments and ties" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_seams_attach_ties()? }
+            ggt_check(outcome)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: garment seams attachments and ties" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_seams_attach_ties()? }
+            ggt_check(outcome)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: garment layers untangle and cancel" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { graphics.gpu_runtime.MetalSys } {
+        graphics.gpu_runtime.is_metal_device_available()
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_layers_tangle_cancel()? }
+        ggt_check(outcome)
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: garment layers untangle and cancel" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_layers_tangle_cancel()? }
+            ggt_check(outcome)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: garment layers untangle and cancel" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_layers_tangle_cancel()? }
+            ggt_check(outcome)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: garment wind lee and chambers" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { graphics.gpu_runtime.MetalSys } {
+        graphics.gpu_runtime.is_metal_device_available()
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_wind_chamber()? }
+        ggt_check(outcome)
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: garment wind lee and chambers" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_wind_chamber()? }
+            ggt_check(outcome)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: garment wind lee and chambers" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_wind_chamber()? }
+            ggt_check(outcome)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "macos")
+test "gpu metal: garment cache session persistence" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { graphics.gpu_runtime.MetalSys } {
+        graphics.gpu_runtime.is_metal_device_available()
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { graphics.gpu_runtime.Metal, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("ggt-cache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_cache_session(dir)? }
+        ggt_check(outcome)
+    }
+}
+
+@tag("gpu")
+@target(os: "linux")
+test "gpu vulkan: garment cache session persistence" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            let td = std.r#test.TempDir.with_prefix("ggt-cache")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir = std.r#test.TempDir.path(td)
+            let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_cache_session(dir)? }
+            ggt_check(outcome)
+        }
+    }
+}
+
+@tag("gpu")
+@target(os: "windows")
+test "gpu vulkan win: garment cache session persistence" {
+    let require_gpu = provide { std.sys.SystemEnv } {
+        ggt_require_gpu_value(std.sys.Env.var("BLOOD_REQUIRE_GPU"))
+    }
+    let ok = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.VkSys } {
+            graphics.gpu_runtime.is_vulkan_hardware_available()
+        }
+    }
+    if !ok {
+        if require_gpu { assert false }
+        return
+    }
+    provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+        provide { graphics.gpu_runtime.Vulkan, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+            let td = std.r#test.TempDir.with_prefix("ggt-cache")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir = std.r#test.TempDir.path(td)
+            let outcome: Result<(), ba_cloth_gpu.Error> = try { ggt_run_cache_session(dir)? }
+            ggt_check(outcome)
+        }
+    }
+}

@@ -1,0 +1,1327 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.ply
+
+// Stanford PLY (.ply): ASCII, Binary Little-Endian, and Binary Big-Endian reader and writer.
+// Preserves arbitrary polygons, per-vertex normals, UVs, and RGBA vertex colors.
+
+@derive(Copy, Eq)
+priv enum Format {
+    Ascii
+    BinaryLe
+    BinaryBe
+}
+
+@derive(Copy, Eq)
+priv enum ScalarType {
+    I8
+    U8
+    I16
+    U16
+    I32
+    U32
+    F32
+    F64
+}
+
+@derive(Copy, Eq, Ord)
+priv struct VertKey {
+    priv vert: u32
+    priv u_bits: u32
+    priv v_bits: u32
+    priv r: u8
+    priv g: u8
+    priv b: u8
+    priv a: u8
+}
+
+priv enum Property {
+    Scalar { name: str, ty: ScalarType }
+    List { name: str, count_ty: ScalarType, item_ty: ScalarType }
+}
+
+priv struct Element {
+    priv name: str
+    priv count: u64
+    priv props: Vec<Property>
+}
+
+pub fn srgb_to_linear(c: f32) -> f32 {
+    ba_commands.math.srgb_to_linear(c.to_f64()).to_f32()
+}
+
+pub fn linear_to_srgb(c: f32) -> f32 {
+    ba_commands.math.linear_to_srgb(c.to_f64()).to_f32()
+}
+
+priv fn ScalarType.parse(s: str) -> Result<ScalarType, str> {
+    match s {
+        "char" | "int8" => {
+            .Ok(.I8)
+        }
+        "uchar" | "uint8" => {
+            .Ok(.U8)
+        }
+        "short" | "int16" => {
+            .Ok(.I16)
+        }
+        "ushort" | "uint16" => {
+            .Ok(.U16)
+        }
+        "int" | "int32" => {
+            .Ok(.I32)
+        }
+        "uint" | "uint32" => {
+            .Ok(.U32)
+        }
+        "float" | "float32" => {
+            .Ok(.F32)
+        }
+        "double" | "float64" => {
+            .Ok(.F64)
+        }
+        _ => {
+            .Err("PLY: unknown scalar type '${s}'")
+        }
+    }
+}
+
+priv fn ScalarType.size(st: ScalarType) -> u64 {
+    match st {
+        .I8 => {
+            1u64
+        }
+        .U8 => {
+            1u64
+        }
+        .I16 => {
+            2u64
+        }
+        .U16 => {
+            2u64
+        }
+        .I32 => {
+            4u64
+        }
+        .U32 => {
+            4u64
+        }
+        .F32 => {
+            4u64
+        }
+        .F64 => {
+            8u64
+        }
+    }
+}
+
+priv fn ScalarType.color_scale(st: ScalarType) -> f64 {
+    match st {
+        .I8 => {
+            1.0f64 / 127.0f64
+        }
+        .U8 => {
+            1.0f64 / 255.0f64
+        }
+        .I16 => {
+            1.0f64 / 32767.0f64
+        }
+        .U16 => {
+            1.0f64 / 65535.0f64
+        }
+        .I32 => {
+            1.0f64 / 2147483647.0f64
+        }
+        .U32 => {
+            1.0f64 / 4294967295.0f64
+        }
+        .F32 => {
+            1.0f64
+        }
+        .F64 => {
+            1.0f64
+        }
+    }
+}
+
+priv fn rd_u16(bytes: [u8], at: u64, le: bool) -> u16 {
+    let out_v: u16 = 0u16
+    let b0: u16 = bytes[at].to_u16()
+    let b1: u16 = bytes[at + 1u64].to_u16()
+    if le {
+        out_v = b0 | (b1 << 8)
+    } else {
+        out_v = (b0 << 8) | b1
+    }
+    out_v
+}
+
+priv fn rd_u32(bytes: [u8], at: u64, le: bool) -> u32 {
+    let out_v: u32 = 0u32
+    let b0: u32 = bytes[at].to_u32()
+    let b1: u32 = bytes[at + 1u64].to_u32()
+    let b2: u32 = bytes[at + 2u64].to_u32()
+    let b3: u32 = bytes[at + 3u64].to_u32()
+    if le {
+        out_v = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    } else {
+        out_v = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    }
+    out_v
+}
+
+priv fn rd_f32(bytes: [u8], at: u64, le: bool) -> f32 {
+    let out_v: f32 = 0.0f32
+    if le {
+        out_v = ba_commands.jv.load_f32_le(bytes, at)
+    } else {
+        out_v = ba_commands.jv.load_f32_be(bytes, at)
+    }
+    out_v
+}
+
+priv fn rd_f64(bytes: [u8], at: u64, le: bool) -> f64 {
+    let out_v: f64 = 0.0f64
+    if le {
+        out_v = ba_commands.jv.load_f64_le(bytes, at)
+    } else {
+        out_v = ba_commands.jv.load_f64_be(bytes, at)
+    }
+    out_v
+}
+
+priv fn ScalarType.read_bin(st: ScalarType, bytes: [u8], mut pos: u64, le: bool) -> Result<f64, str> {
+    let sz: u64 = ScalarType.size(st)
+    let len: u64 = bytes.len()
+    if pos > len {
+        return .Err("PLY: unexpected end of binary data")
+    }
+    if sz > len - pos {
+        return .Err("PLY: unexpected end of binary data")
+    }
+    let v: f64 = match st {
+        .I8 => {
+            bytes[pos].to_i8().to_f64()
+        }
+        .U8 => {
+            bytes[pos].to_f64()
+        }
+        .I16 => {
+            rd_u16(bytes, pos, le).to_i16().to_f64()
+        }
+        .U16 => {
+            rd_u16(bytes, pos, le).to_f64()
+        }
+        .I32 => {
+            rd_u32(bytes, pos, le).to_i32().to_f64()
+        }
+        .U32 => {
+            rd_u32(bytes, pos, le).to_f64()
+        }
+        .F32 => {
+            rd_f32(bytes, pos, le).to_f64()
+        }
+        .F64 => {
+            rd_f64(bytes, pos, le)
+        }
+    }
+    pos += sz
+    .Ok(v)
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8) & 255u32).to_u8())
+    out.push(((v >> 16) & 255u32).to_u8())
+    out.push((v >> 24).to_u8())
+}
+
+priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    let bits: u32 = v.to_bits()
+    out.push((bits & 255u32).to_u8())
+    out.push(((bits >> 8) & 255u32).to_u8())
+    out.push(((bits >> 16) & 255u32).to_u8())
+    out.push((bits >> 24).to_u8())
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    if b == 32u8 {
+        return true
+    }
+    if b == 9u8 {
+        return true
+    }
+    if b == 10u8 {
+        return true
+    }
+    if b == 13u8 {
+        return true
+    }
+    if b == 11u8 {
+        return true
+    }
+    if b == 12u8 {
+        return true
+    }
+    false
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && is_ws_byte(s.byte(start)) {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && is_ws_byte(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+priv fn starts_with_str(s: str, prefix: str) -> bool {
+    let n: u64 = s.len()
+    let m: u64 = prefix.len()
+    if n < m {
+        return false
+    }
+    for i in 0..m {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_cont_byte(b: u8) -> bool {
+    if b >= 0x80u8 && b <= 0xBFu8 {
+        return true
+    }
+    false
+}
+
+priv fn is_valid_utf8(bytes: [u8], len: u64) -> bool {
+    let i: u64 = 0u64
+    while i < len {
+        let b0: u8 = bytes[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if len - i < 2u64 {
+                return false
+            }
+            if !is_cont_byte(bytes[i + 1u64]) {
+                return false
+            }
+            i += 2u64
+        } else if b0 == 0xE0u8 {
+            if len - i < 3u64 {
+                return false
+            }
+            let b1: u8 = bytes[i + 1u64]
+            if b1 < 0xA0u8 || b1 > 0xBFu8 {
+                return false
+            }
+            if !is_cont_byte(bytes[i + 2u64]) {
+                return false
+            }
+            i += 3u64
+        } else if (b0 >= 0xE1u8 && b0 <= 0xECu8) || (b0 >= 0xEEu8 && b0 <= 0xEFu8) {
+            if len - i < 3u64 {
+                return false
+            }
+            if !is_cont_byte(bytes[i + 1u64]) {
+                return false
+            }
+            if !is_cont_byte(bytes[i + 2u64]) {
+                return false
+            }
+            i += 3u64
+        } else if b0 == 0xEDu8 {
+            if len - i < 3u64 {
+                return false
+            }
+            let b1: u8 = bytes[i + 1u64]
+            if b1 < 0x80u8 || b1 > 0x9Fu8 {
+                return false
+            }
+            if !is_cont_byte(bytes[i + 2u64]) {
+                return false
+            }
+            i += 3u64
+        } else if b0 == 0xF0u8 {
+            if len - i < 4u64 {
+                return false
+            }
+            let b1: u8 = bytes[i + 1u64]
+            if b1 < 0x90u8 || b1 > 0xBFu8 {
+                return false
+            }
+            if !is_cont_byte(bytes[i + 2u64]) {
+                return false
+            }
+            if !is_cont_byte(bytes[i + 3u64]) {
+                return false
+            }
+            i += 4u64
+        } else if b0 >= 0xF1u8 && b0 <= 0xF3u8 {
+            if len - i < 4u64 {
+                return false
+            }
+            if !is_cont_byte(bytes[i + 1u64]) {
+                return false
+            }
+            if !is_cont_byte(bytes[i + 2u64]) {
+                return false
+            }
+            if !is_cont_byte(bytes[i + 3u64]) {
+                return false
+            }
+            i += 4u64
+        } else if b0 == 0xF4u8 {
+            if len - i < 4u64 {
+                return false
+            }
+            let b1: u8 = bytes[i + 1u64]
+            if b1 < 0x80u8 || b1 > 0x8Fu8 {
+                return false
+            }
+            if !is_cont_byte(bytes[i + 2u64]) {
+                return false
+            }
+            if !is_cont_byte(bytes[i + 3u64]) {
+                return false
+            }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn next_line(s: str, pos: u64) -> Option<(str, u64)> {
+    let n: u64 = s.len()
+    if pos >= n {
+        return .None
+    }
+    let start: u64 = pos
+    let cur: u64 = pos
+    while cur < n && s.byte(cur) != 10u8 {
+        cur += 1u64
+    }
+    let end_raw: u64 = cur
+    let end: u64 = end_raw
+    if end_raw > start && s.byte(end_raw - 1u64) == 13u8 {
+        end = end_raw - 1u64
+    }
+    let next_pos: u64 = cur
+    if cur < n {
+        next_pos = cur + 1u64
+    }
+    .Some((s[start..end].clone(), next_pos))
+}
+
+priv fn next_nonempty(s: str, pos: u64) -> Option<(str, u64)> {
+    let cur: u64 = pos
+    loop {
+        let got: Option<(str, u64)> = next_line(s, cur)
+        match got {
+            .None => {
+                return .None
+            }
+            .Some((line, nextp)) => {
+                let trimmed: str = trim_ascii(line)
+                if trimmed.len() > 0u64 {
+                    return .Some((trimmed, nextp))
+                }
+                cur = nextp
+            }
+        }
+    }
+}
+
+priv fn faces_have_sentinel(m: ba_commands.assets.model.Mesh) -> bool {
+    let got: Option<u32> = m.face_offsets.get_cloned(0u64)
+    if got is .Some(first) {
+        return first == 0u32
+    }
+    false
+}
+
+priv fn face_start(m: ba_commands.assets.model.Mesh, f: u64) -> u64 {
+    let out_v: u64 = 0u64
+    if faces_have_sentinel(m) {
+        let got: Option<u32> = m.face_offsets.get_cloned(f)
+        if got is .Some(x) {
+            out_v = x.to_u64()
+        }
+    } else {
+        if f > 0u64 {
+            let got: Option<u32> = m.face_offsets.get_cloned(f - 1u64)
+            if got is .Some(x) {
+                out_v = x.to_u64()
+            }
+        }
+    }
+    out_v
+}
+
+priv fn face_end(m: ba_commands.assets.model.Mesh, f: u64) -> u64 {
+    let out_v: u64 = 0u64
+    if faces_have_sentinel(m) {
+        let idx: u64 = f + 1u64
+        let got: Option<u32> = m.face_offsets.get_cloned(idx)
+        if got is .Some(x) {
+            out_v = x.to_u64()
+        }
+    } else {
+        let got: Option<u32> = m.face_offsets.get_cloned(f)
+        if got is .Some(x) {
+            out_v = x.to_u64()
+        }
+    }
+    out_v
+}
+
+priv fn corner_color(m: ba_commands.assets.model.Mesh, c_idx: u64) -> Option<[f32; 4]> {
+    if m.colors.len() == 0u64 {
+        return .None
+    }
+    m.colors[0u64].1.get_cloned(c_idx)
+}
+
+priv fn color_linear_to_u8(c: f32) -> u8 {
+    let s: f32 = linear_to_srgb(c)
+    let cl: f32 = ba_commands.math.clamp_f32(s, 0.0f32, 1.0f32)
+    (cl * 255.0f32).to_u8()
+}
+
+priv fn alpha_to_u8(c: f32) -> u8 {
+    let cl: f32 = ba_commands.math.clamp_f32(c, 0.0f32, 1.0f32)
+    (cl * 255.0f32).to_u8()
+}
+
+/// Write all meshes of `model` (world space, Z-up) as a Binary Little-Endian or ASCII PLY.
+pub fn write(model: ba_commands.assets.model.Model, ascii: bool) -> Result<Vec<u8>, str> {
+    let positions: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let normals: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let uvs: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    let colors: Vec<[u8; 4]> = Vec.new<[u8; 4]>()
+    let faces: Vec<Vec<u32>> = Vec.new<Vec<u32>>()
+
+    // Match Blender 5.3 wm.ply_export defaults: export_normals = false, export_colors = SRGB.
+    let has_normals: bool = false
+    let has_uvs: bool = false
+    let has_colors: bool = false
+    for m in model.meshes {
+        if m.uvs.len() > 0u64 {
+            has_uvs = true
+        }
+        if m.colors.len() > 0u64 {
+            has_colors = true
+        }
+    }
+
+    for source in model.meshes {
+        let mesh: ba_commands.assets.model.Mesh = source.clone()
+        mesh.bake()
+        let vcount: u64 = mesh.positions.len()
+        // Split vertices across UV / color seams so per-corner attributes are preserved.
+        let dedup: std.BTreeMap<VertKey, u32> = std.BTreeMap.new<VertKey, u32>()
+        let used_vert: Vec<bool> = Vec.filled<bool>(vcount, false)
+        let fcount: u64 = mesh.face_count()
+        let corners_len: u64 = mesh.corners.len()
+        for f in 0..fcount {
+            let start: u64 = face_start(mesh, f)
+            let end: u64 = face_end(mesh, f)
+            let end_clamped: u64 = end
+            if end_clamped > corners_len {
+                end_clamped = corners_len
+            }
+            if end_clamped <= start {
+                continue
+            }
+            if end_clamped - start < 3u64 {
+                continue
+            }
+            let ring: Vec<u32> = Vec.new<u32>()
+            for c_idx in start..end_clamped {
+                let v32: u32 = mesh.corners[c_idx]
+                let vi: u64 = v32.to_u64()
+                if vi >= vcount {
+                    continue
+                }
+                used_vert[vi] = true
+                let uv: [f32; 2] = [0.0f32, 0.0f32]
+                if has_uvs {
+                    let got_uv: Option<[f32; 2]> = mesh.uvs.get_cloned(c_idx)
+                    if got_uv is .Some(uv_val) {
+                        uv = uv_val
+                    }
+                }
+                let col: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+                if has_colors {
+                    let got_col: Option<[f32; 4]> = corner_color(mesh, c_idx)
+                    if got_col is .Some(c) {
+                        col = [
+                            color_linear_to_u8(c[0]),
+                            color_linear_to_u8(c[1]),
+                            color_linear_to_u8(c[2]),
+                            alpha_to_u8(c[3]),
+                        ]
+                    }
+                }
+                let key: VertKey = VertKey {
+                    vert: v32,
+                    u_bits: uv[0].to_bits(),
+                    v_bits: uv[1].to_bits(),
+                    r: col[0],
+                    g: col[1],
+                    b: col[2],
+                    a: col[3],
+                }
+                let existing: Option<u32> = dedup.get_cloned(key)
+                let out_idx: u32 = match existing {
+                    .Some(idx) => {
+                        idx
+                    }
+                    .None => {
+                        let new_idx_n: u64 = positions.len()
+                        if new_idx_n > 4294967295u64 {
+                            return .Err("PLY: too many vertices")
+                        }
+                        let new_idx: u32 = new_idx_n.to_u32()
+                        let p: [f32; 3] = match mesh.positions.get_cloned(vi) {
+                            .Some(x) => {
+                                x
+                            }
+                            .None => {
+                                [0.0f32, 0.0f32, 0.0f32]
+                            }
+                        }
+                        positions.push(p)
+                        if has_uvs {
+                            uvs.push(uv)
+                        }
+                        if has_colors {
+                            colors.push(col)
+                        }
+                        dedup.insert(move key, move new_idx)
+                        new_idx
+                    }
+                }
+                ring.push(out_idx)
+            }
+            if ring.len() >= 3u64 {
+                faces.push(move ring)
+            }
+        }
+        // Preserve any loose vertices not referenced by a face.
+        for vi in 0..vcount {
+            let used: bool = used_vert[vi]
+            if !used {
+                let new_idx_n: u64 = positions.len()
+                if new_idx_n > 4294967295u64 {
+                    return .Err("PLY: too many vertices")
+                }
+                let p: [f32; 3] = match mesh.positions.get_cloned(vi) {
+                    .Some(x) => {
+                        x
+                    }
+                    .None => {
+                        [0.0f32, 0.0f32, 0.0f32]
+                    }
+                }
+                positions.push(p)
+                if has_uvs {
+                    uvs.push([0.0f32, 0.0f32])
+                }
+                if has_colors {
+                    colors.push([255u8, 255u8, 255u8, 255u8])
+                }
+            }
+        }
+    }
+
+    let header: str = "ply\n"
+    if ascii {
+        header.push("format ascii 1.0\n")
+    } else {
+        header.push("format binary_little_endian 1.0\n")
+    }
+    header.push("comment Baku PLY\n")
+    let vc: str = ba_commands.jv.fmt_u64_pad(positions.len(), 1u64)
+    header.push("element vertex ")
+    header.push(vc)
+    header.push("\n")
+    header.push("property float x\nproperty float y\nproperty float z\n")
+    if has_normals {
+        header.push("property float nx\nproperty float ny\nproperty float nz\n")
+    }
+    if has_uvs {
+        header.push("property float s\nproperty float t\n")
+    }
+    if has_colors {
+        header.push("property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar alpha\n")
+    }
+    let fc: str = ba_commands.jv.fmt_u64_pad(faces.len(), 1u64)
+    header.push("element face ")
+    header.push(fc)
+    header.push("\n")
+    header.push("property list uchar uint vertex_indices\n")
+    header.push("end_header\n")
+
+    let out: Vec<u8> = Vec.new<u8>()
+    push_str_bytes(mut out, header)
+    if ascii {
+        let body: str = ""
+        for i in 0..positions.len() {
+            let p: [f32; 3] = positions[i]
+            body.push(ba_commands.jv.fmt_f64(p[0].to_f64()))
+            body.push(" ")
+            body.push(ba_commands.jv.fmt_f64(p[1].to_f64()))
+            body.push(" ")
+            body.push(ba_commands.jv.fmt_f64(p[2].to_f64()))
+            if has_normals {
+                let n: [f32; 3] = normals[i]
+                body.push(" ")
+                body.push(ba_commands.jv.fmt_f64(n[0].to_f64()))
+                body.push(" ")
+                body.push(ba_commands.jv.fmt_f64(n[1].to_f64()))
+                body.push(" ")
+                body.push(ba_commands.jv.fmt_f64(n[2].to_f64()))
+            }
+            if has_uvs {
+                let uv: [f32; 2] = uvs[i]
+                body.push(" ")
+                body.push(ba_commands.jv.fmt_f64(uv[0].to_f64()))
+                body.push(" ")
+                body.push(ba_commands.jv.fmt_f64(uv[1].to_f64()))
+            }
+            if has_colors {
+                let c: [u8; 4] = colors[i]
+                body.push(" ")
+                body.push(ba_commands.jv.fmt_u64_pad(c[0].to_u64(), 1u64))
+                body.push(" ")
+                body.push(ba_commands.jv.fmt_u64_pad(c[1].to_u64(), 1u64))
+                body.push(" ")
+                body.push(ba_commands.jv.fmt_u64_pad(c[2].to_u64(), 1u64))
+                body.push(" ")
+                body.push(ba_commands.jv.fmt_u64_pad(c[3].to_u64(), 1u64))
+            }
+            body.push("\n")
+        }
+        for ring in faces {
+            let n: u64 = ring.len()
+            body.push(ba_commands.jv.fmt_u64_pad(n, 1u64))
+            for j in 0..n {
+                let v: u32 = ring[j]
+                body.push(" ")
+                body.push(ba_commands.jv.fmt_u64_pad(v.to_u64(), 1u64))
+            }
+            body.push("\n")
+        }
+        push_str_bytes(mut out, body)
+    } else {
+        for i in 0..positions.len() {
+            let p: [f32; 3] = positions[i]
+            push_f32_le(mut out, p[0])
+            push_f32_le(mut out, p[1])
+            push_f32_le(mut out, p[2])
+            if has_normals {
+                let n: [f32; 3] = normals[i]
+                push_f32_le(mut out, n[0])
+                push_f32_le(mut out, n[1])
+                push_f32_le(mut out, n[2])
+            }
+            if has_uvs {
+                let uv: [f32; 2] = uvs[i]
+                push_f32_le(mut out, uv[0])
+                push_f32_le(mut out, uv[1])
+            }
+            if has_colors {
+                let c: [u8; 4] = colors[i]
+                out.push(c[0])
+                out.push(c[1])
+                out.push(c[2])
+                out.push(c[3])
+            }
+        }
+        for ring in faces {
+            let n: u64 = ring.len()
+            if n > 255u64 {
+                return .Err("PLY binary face has more than 255 vertices")
+            }
+            out.push(n.to_u8())
+            for j in 0..n {
+                let v: u32 = ring[j]
+                push_u32_le(mut out, v)
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Read an ASCII or Binary (LE/BE) PLY file into a Model.
+pub fn read(bytes: [u8], default_name: str) -> Result<ba_commands.assets.model.Model, str> {
+    let blen: u64 = bytes.len()
+    let marker_len: u64 = 10u64
+    let header_opt: Option<u64> = .None
+    if blen >= marker_len {
+        let limit: u64 = blen - marker_len
+        let at: u64 = 0u64
+        while at <= limit {
+            let match_ok: bool = true
+            for k in 0..marker_len {
+                let m: [u8; 10] = b"end_header"
+                if bytes[at + k] != m[k] {
+                    match_ok = false
+                }
+            }
+            if match_ok {
+                header_opt = .Some(at)
+                break
+            }
+            at += 1u64
+        }
+    }
+    let header_pos: u64 = match header_opt {
+        .Some(p) => {
+            p
+        }
+        .None => {
+            return .Err("PLY: missing 'end_header'")
+        }
+    }
+    let body_start: u64 = header_pos + marker_len
+    let body_start2: u64 = body_start
+    if body_start2 < blen && bytes[body_start2] == 13u8 {
+        body_start2 = body_start2 + 1u64
+    }
+    if body_start2 < blen && bytes[body_start2] == 10u8 {
+        body_start2 = body_start2 + 1u64
+    }
+    if !is_valid_utf8(bytes, header_pos) {
+        return .Err("PLY: header is not valid UTF-8")
+    }
+    let hb: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..header_pos {
+        hb.push_byte(bytes[i])
+    }
+    let header_str: str = hb.into_str_lossy()
+
+    let cursor: u64 = 0u64
+    let first_raw: str = match next_line(header_str, cursor) {
+        .Some((ln, nextp)) => {
+            cursor = nextp
+            ln
+        }
+        .None => {
+            ""
+        }
+    }
+    let first: str = trim_ascii(first_raw)
+    if first != "ply" {
+        return .Err("not a PLY file (missing 'ply' magic)")
+    }
+
+    let format_opt: Option<Format> = .None
+    let elements: Vec<Element> = Vec.new<Element>()
+    let cur_name: str = ""
+    let cur_count: u64 = 0u64
+    let cur_props: Vec<Property> = Vec.new<Property>()
+    let have_cur: bool = false
+    let scanning: bool = true
+    while scanning {
+        let got_line: Option<(str, u64)> = next_line(header_str, cursor)
+        match got_line {
+            .None => {
+                scanning = false
+            }
+            .Some((raw, nextp)) => {
+                cursor = nextp
+                let line: str = trim_ascii(raw)
+                if line.len() > 0u64 {
+                    let is_comment: bool = starts_with_str(line, "comment")
+                    let is_obj_info: bool = starts_with_str(line, "obj_info")
+                    if !is_comment && !is_obj_info {
+                        let parts: Vec<str> = ba_commands.jv.split_ws(line)
+                        let plen: u64 = parts.len()
+                        if plen >= 2u64 {
+                            let p0: str = parts[0].clone()
+                            let p1: str = parts[1].clone()
+                            if p0 == "format" {
+                                if p1 == "ascii" {
+                                    format_opt = .Some(.Ascii)
+                                } else if p1 == "binary_little_endian" {
+                                    format_opt = .Some(.BinaryLe)
+                                } else if p1 == "binary_big_endian" {
+                                    format_opt = .Some(.BinaryBe)
+                                } else {
+                                    return .Err("PLY: unsupported format '${p1}'")
+                                }
+                            } else if plen == 3u64 && p0 == "element" {
+                                let tok: str = parts[2].clone()
+                                let cnt: u64 = match ba_commands.jv.parse_u64_opt(tok) {
+                                    .Some(n) => {
+                                        n
+                                    }
+                                    .None => {
+                                        return .Err("PLY: invalid count '${tok}'")
+                                    }
+                                }
+                                if have_cur {
+                                    elements.push(Element { name: cur_name.clone(), count: cur_count, props: cur_props.clone() })
+                                    cur_props = Vec.new<Property>()
+                                }
+                                cur_name = p1.clone()
+                                cur_count = cnt
+                                cur_props = Vec.new<Property>()
+                                have_cur = true
+                            } else if plen == 5u64 && p0 == "property" && p1 == "list" {
+                                if !have_cur {
+                                    return .Err("PLY: property before element")
+                                }
+                                let cty_s: str = parts[2].clone()
+                                let ity_s: str = parts[3].clone()
+                                let pname: str = parts[4].clone()
+                                let count_ty: ScalarType = ScalarType.parse(cty_s)?
+                                let item_ty: ScalarType = ScalarType.parse(ity_s)?
+                                cur_props.push(.List { name: pname, count_ty: count_ty, item_ty: item_ty })
+                            } else if plen == 3u64 && p0 == "property" {
+                                if !have_cur {
+                                    return .Err("PLY: property before element")
+                                }
+                                let pty_s: str = p1.clone()
+                                let pname: str = parts[2].clone()
+                                let pty: ScalarType = ScalarType.parse(pty_s)?
+                                cur_props.push(.Scalar { name: pname, ty: pty })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if have_cur {
+        elements.push(Element { name: cur_name.clone(), count: cur_count, props: cur_props.clone() })
+    }
+
+    let format: Format = match format_opt {
+        .Some(f) => {
+            f
+        }
+        .None => {
+            return .Err("PLY: missing format declaration")
+        }
+    }
+    let is_ascii: bool = match format {
+        .Ascii => {
+            true
+        }
+        _ => {
+            false
+        }
+    }
+    let le: bool = match format {
+        .BinaryLe => {
+            true
+        }
+        _ => {
+            false
+        }
+    }
+    let body_bytes: [u8] = bytes[body_start2..blen]
+
+    let mesh: ba_commands.assets.model.Mesh = ba_commands.assets.model.Mesh.new(default_name)
+    let v_normals: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let v_uvs: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+    let v_colors: Vec<[f32; 4]> = Vec.new<[f32; 4]>()
+    let has_normals: bool = false
+    let has_uvs: bool = false
+    let has_colors: bool = false
+
+    if is_ascii {
+        let bb: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0..body_bytes.len() {
+            bb.push_byte(body_bytes[i])
+        }
+        let text: str = bb.into_str_lossy()
+        let bcursor: u64 = 0u64
+        for el in elements {
+            let ename: str = el.name.clone()
+            let ecount: u64 = el.count
+            if ename == "vertex" {
+                for _ in 0..ecount {
+                    let line: str = match next_nonempty(text, bcursor) {
+                        .Some((ln, nextp)) => {
+                            bcursor = nextp
+                            ln
+                        }
+                        .None => {
+                            return .Err("PLY: unexpected EOF in ASCII vertex data")
+                        }
+                    }
+                    let toks: Vec<str> = ba_commands.jv.split_ws(line)
+                    let ti: u64 = 0u64
+                    let pos: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                    let norm: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                    let uv: [f32; 2] = [0.0f32, 0.0f32]
+                    let col: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+                    for prop in el.props {
+                        match prop {
+                            .Scalar { name, ty } => {
+                                let tok: str = match toks.get_cloned(ti) {
+                                    .Some(t) => {
+                                        t
+                                    }
+                                    .None => {
+                                        return .Err("PLY: truncated vertex line")
+                                    }
+                                }
+                                ti += 1u64
+                                let val: f64 = match ba_commands.jv.parse_f64_opt(tok) {
+                                    .Some(x) => {
+                                        x
+                                    }
+                                    .None => {
+                                        return .Err("PLY: invalid number")
+                                    }
+                                }
+                                let scale_c: f64 = ty.color_scale()
+                                match name {
+                                    "x" => {
+                                        pos[0] = val.to_f32()
+                                    }
+                                    "y" => {
+                                        pos[1] = val.to_f32()
+                                    }
+                                    "z" => {
+                                        pos[2] = val.to_f32()
+                                    }
+                                    "nx" => {
+                                        norm[0] = val.to_f32()
+                                        has_normals = true
+                                    }
+                                    "ny" => {
+                                        norm[1] = val.to_f32()
+                                    }
+                                    "nz" => {
+                                        norm[2] = val.to_f32()
+                                    }
+                                    "s" | "u" | "texture_u" => {
+                                        uv[0] = val.to_f32()
+                                        has_uvs = true
+                                    }
+                                    "t" | "v" | "texture_v" => {
+                                        uv[1] = val.to_f32()
+                                    }
+                                    "red" | "r" => {
+                                        col[0] = srgb_to_linear((val * scale_c).to_f32())
+                                        has_colors = true
+                                    }
+                                    "green" | "g" => {
+                                        col[1] = srgb_to_linear((val * scale_c).to_f32())
+                                    }
+                                    "blue" | "b" => {
+                                        col[2] = srgb_to_linear((val * scale_c).to_f32())
+                                    }
+                                    "alpha" | "a" => {
+                                        col[3] = (val * scale_c).to_f32()
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {
+                                let tok: str = match toks.get_cloned(ti) {
+                                    .Some(t) => {
+                                        t
+                                    }
+                                    .None => {
+                                        return .Err("PLY: truncated list")
+                                    }
+                                }
+                                let cnt: u64 = match ba_commands.jv.parse_u64_opt(tok) {
+                                    .Some(x) => {
+                                        x
+                                    }
+                                    .None => {
+                                        return .Err("PLY: invalid list count")
+                                    }
+                                }
+                                ti = std.u64.saturating_add(std.u64.saturating_add(ti, 1u64), cnt)
+                            }
+                        }
+                    }
+                    mesh.positions.push(pos)
+                    v_normals.push(norm)
+                    v_uvs.push(uv)
+                    v_colors.push(col)
+                }
+            } else if ename == "face" {
+                for _ in 0..ecount {
+                    let line: str = match next_nonempty(text, bcursor) {
+                        .Some((ln, nextp)) => {
+                            bcursor = nextp
+                            ln
+                        }
+                        .None => {
+                            return .Err("PLY: unexpected EOF in ASCII face data")
+                        }
+                    }
+                    let toks: Vec<str> = ba_commands.jv.split_ws(line)
+                    let ti: u64 = 0u64
+                    for prop in el.props {
+                        match prop {
+                            .List { name, count_ty: _, item_ty: _ } => {
+                                let tok: str = match toks.get_cloned(ti) {
+                                    .Some(t) => {
+                                        t
+                                    }
+                                    .None => {
+                                        return .Err("PLY: truncated face line")
+                                    }
+                                }
+                                let cnt: u64 = match ba_commands.jv.parse_u64_opt(tok) {
+                                    .Some(x) => {
+                                        x
+                                    }
+                                    .None => {
+                                        return .Err("PLY: invalid face count")
+                                    }
+                                }
+                                ti += 1u64
+                                let is_verts: bool = name == "vertex_indices" || name == "vertex_index"
+                                if is_verts {
+                                    let ring: Vec<u32> = Vec.new<u32>()
+                                    for k in 0..cnt {
+                                        let tok_pos: u64 = std.u64.saturating_add(ti, k)
+                                        let itok: str = match toks.get_cloned(tok_pos) {
+                                            .Some(t) => {
+                                                t
+                                            }
+                                            .None => {
+                                                return .Err("PLY: truncated face indices")
+                                            }
+                                        }
+                                        let idx_n: u64 = match ba_commands.jv.parse_u64_opt(itok) {
+                                            .Some(x) => {
+                                                x
+                                            }
+                                            .None => {
+                                                return .Err("PLY: invalid face index")
+                                            }
+                                        }
+                                        if idx_n > 4294967295u64 {
+                                            return .Err("PLY: invalid face index")
+                                        }
+                                        ring.push(idx_n.to_u32())
+                                    }
+                                    if ring.len() >= 3u64 {
+                                        mesh.push_face(ring.view_of())
+                                    }
+                                }
+                                ti = std.u64.saturating_add(std.u64.saturating_add(ti, 1u64), cnt)
+                            }
+                            .Scalar { name: _, ty: _ } => {
+                                ti += 1u64
+                            }
+                        }
+                    }
+                }
+            } else {
+                for _ in 0..ecount {
+                    let got: Option<(str, u64)> = next_nonempty(text, bcursor)
+                    if got is .Some((_ln, nextp)) {
+                        bcursor = nextp
+                    }
+                }
+            }
+        }
+    } else {
+        let pos: u64 = 0u64
+        for el in elements {
+            let ename: str = el.name.clone()
+            let ecount: u64 = el.count
+            if ename == "vertex" {
+                for _ in 0..ecount {
+                    let p: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                    let n: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+                    let uv: [f32; 2] = [0.0f32, 0.0f32]
+                    let col: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+                    for prop in el.props {
+                        match prop {
+                            .Scalar { name, ty } => {
+                                let val: f64 = ty.read_bin(body_bytes, mut pos, le)?
+                                let scale_c: f64 = ty.color_scale()
+                                match name {
+                                    "x" => {
+                                        p[0] = val.to_f32()
+                                    }
+                                    "y" => {
+                                        p[1] = val.to_f32()
+                                    }
+                                    "z" => {
+                                        p[2] = val.to_f32()
+                                    }
+                                    "nx" => {
+                                        n[0] = val.to_f32()
+                                        has_normals = true
+                                    }
+                                    "ny" => {
+                                        n[1] = val.to_f32()
+                                    }
+                                    "nz" => {
+                                        n[2] = val.to_f32()
+                                    }
+                                    "s" | "u" | "texture_u" => {
+                                        uv[0] = val.to_f32()
+                                        has_uvs = true
+                                    }
+                                    "t" | "v" | "texture_v" => {
+                                        uv[1] = val.to_f32()
+                                    }
+                                    "red" | "r" => {
+                                        col[0] = srgb_to_linear((val * scale_c).to_f32())
+                                        has_colors = true
+                                    }
+                                    "green" | "g" => {
+                                        col[1] = srgb_to_linear((val * scale_c).to_f32())
+                                    }
+                                    "blue" | "b" => {
+                                        col[2] = srgb_to_linear((val * scale_c).to_f32())
+                                    }
+                                    "alpha" | "a" => {
+                                        col[3] = (val * scale_c).to_f32()
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            .List { name: _, count_ty, item_ty } => {
+                                let cnt_f: f64 = count_ty.read_bin(body_bytes, mut pos, le)?
+                                let cnt: u64 = cnt_f.to_u64()
+                                for _ in 0..cnt {
+                                    let _item: f64 = item_ty.read_bin(body_bytes, mut pos, le)?
+                                }
+                            }
+                        }
+                    }
+                    mesh.positions.push(p)
+                    v_normals.push(n)
+                    v_uvs.push(uv)
+                    v_colors.push(col)
+                }
+            } else if ename == "face" {
+                for _ in 0..ecount {
+                    for prop in el.props {
+                        match prop {
+                            .List { name, count_ty, item_ty } => {
+                                let cnt_f: f64 = count_ty.read_bin(body_bytes, mut pos, le)?
+                                let cnt: u64 = cnt_f.to_u64()
+                                let is_verts: bool = name == "vertex_indices" || name == "vertex_index"
+                                let ring: Vec<u32> = Vec.new<u32>()
+                                for _ in 0..cnt {
+                                    let item_f: f64 = item_ty.read_bin(body_bytes, mut pos, le)?
+                                    if is_verts {
+                                        ring.push(item_f.to_u32())
+                                    }
+                                }
+                                if is_verts && ring.len() >= 3u64 {
+                                    mesh.push_face(ring.view_of())
+                                }
+                            }
+                            .Scalar { name: _, ty } => {
+                                let _discard: f64 = ty.read_bin(body_bytes, mut pos, le)?
+                            }
+                        }
+                    }
+                }
+            } else {
+                for _ in 0..ecount {
+                    for prop in el.props {
+                        match prop {
+                            .Scalar { name: _, ty } => {
+                                let _discard: f64 = ty.read_bin(body_bytes, mut pos, le)?
+                            }
+                            .List { name: _, count_ty, item_ty } => {
+                                let cnt_f: f64 = count_ty.read_bin(body_bytes, mut pos, le)?
+                                let cnt: u64 = cnt_f.to_u64()
+                                for _ in 0..cnt {
+                                    let _item: f64 = item_ty.read_bin(body_bytes, mut pos, le)?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if mesh.positions.is_empty() {
+        return .Err("the PLY file has no vertices")
+    }
+
+    // Expand per-vertex normals, UVs, and colors to per-corner.
+    if has_normals {
+        let expanded: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+        for i in 0..mesh.corners.len() {
+            let cv: u32 = mesh.corners[i]
+            let vi: u64 = cv.to_u64()
+            let nval: [f32; 3] = match v_normals.get_cloned(vi) {
+                .Some(x) => {
+                    x
+                }
+                .None => {
+                    [0.0f32, 0.0f32, 1.0f32]
+                }
+            }
+            expanded.push(nval)
+        }
+        mesh.normals = expanded
+    }
+    if has_uvs {
+        let expanded: Vec<[f32; 2]> = Vec.new<[f32; 2]>()
+        for i in 0..mesh.corners.len() {
+            let cv: u32 = mesh.corners[i]
+            let vi: u64 = cv.to_u64()
+            let uval: [f32; 2] = match v_uvs.get_cloned(vi) {
+                .Some(x) => {
+                    x
+                }
+                .None => {
+                    [0.0f32, 0.0f32]
+                }
+            }
+            expanded.push(uval)
+        }
+        mesh.uvs = expanded
+    }
+    if has_colors {
+        let cols: Vec<[f32; 4]> = Vec.new<[f32; 4]>()
+        for i in 0..mesh.corners.len() {
+            let cv: u32 = mesh.corners[i]
+            let vi: u64 = cv.to_u64()
+            let cval: [f32; 4] = match v_colors.get_cloned(vi) {
+                .Some(x) => {
+                    x
+                }
+                .None => {
+                    [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+                }
+            }
+            cols.push(cval)
+        }
+        mesh.colors.push(("Col", cols))
+    }
+
+    let model: ba_commands.assets.model.Model = ba_commands.assets.model.Model.new()
+    model.meshes.push(move mesh)
+    model.sanitize()?
+    .Ok(model)
+}

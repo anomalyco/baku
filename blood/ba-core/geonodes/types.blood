@@ -1,0 +1,359 @@
+/// SoA mesh evaluation engine, gather kernels and deterministic plan hashing.
+namespace ba_core.geonodes
+
+/// Backend tag carried by an evaluation engine. The pure-Blood implementation
+/// evaluates every buffer on the host; the tag keeps backend selection explicit
+/// so a resident GPU engine can replace it in the same namespace.
+@derive(Copy, Eq, Show)
+pub enum EngineBackend {
+    Cpu
+    Gpu
+}
+
+/// Evaluation engine handle. Cloning an engine never copies geometry buffers.
+pub struct Engine {
+    pub backend: EngineBackend = .Cpu
+    pub adapter: str = "CPU"
+    pub recording: bool = false
+}
+
+pub fn Engine.cpu() -> Engine {
+    Engine { backend: .Cpu, adapter: "CPU", recording: false }
+}
+
+/// Default engine: the host CPU backend.
+pub fn Engine.new() -> Engine {
+    Engine.cpu()
+}
+
+/// Construct an engine with an explicit backend tag and adapter name.
+pub fn Engine.with_backend(backend: EngineBackend, adapter: str) -> Engine {
+    Engine { backend, adapter: adapter.clone(), recording: false }
+}
+
+/// Prefer the GPU backend when available, otherwise fall back to the CPU.
+pub fn Engine.auto() -> Engine {
+    match Engine.gpu() {
+        .Ok(e) => e,
+        .Err(_) => Engine.cpu(),
+    }
+}
+
+/// Acquire the optional GPU backend. The pure-Blood core ships the CPU engine;
+/// a resident GPU implementation replaces this module in Wave 3.
+pub fn Engine.gpu() -> Result<Engine, ba_core.Error> {
+    .Err(ba_core.err("GPU backend unavailable"))
+}
+
+pub fn Engine.is_gpu(e: Engine) -> bool {
+    e.backend is .Gpu
+}
+
+pub fn Engine.is_recording(e: Engine) -> bool {
+    e.recording
+}
+
+pub fn Engine.adapter_name(e: Engine) -> view str from { e } {
+    e.adapter
+}
+
+pub fn Engine.wait(e: Engine) -> Result<(), ba_core.Error> {
+    let _e = e
+    .Ok(())
+}
+
+/// Upload a host slice. On the CPU backend this is an owned copy.
+pub fn Engine.upload<T: std.Clone>(e: Engine, data: [T]) -> Result<Vec<T>, ba_core.Error> {
+    let _e = e
+    .Ok(data.to_vec())
+}
+
+/// Transfer a completed host vector without copying its elements.
+pub fn Engine.upload_owned<T: std.Clone>(e: Engine, move data: Vec<T>) -> Result<Vec<T>, ba_core.Error> {
+    let _e = e
+    .Ok(data)
+}
+
+/// Allocate a buffer filled with a value.
+pub fn Engine.filled(e: Engine, len: u64, value: u32) -> Result<Vec<u32>, ba_core.Error> {
+    let _e = e
+    .Ok(Vec.filled<u32>(len, value))
+}
+
+pub fn Engine.alloc_u32(e: Engine, len: u64) -> Result<Vec<u32>, ba_core.Error> {
+    Engine.filled(e, len, 0u32)
+}
+
+pub fn Engine.alloc_f32(e: Engine, len: u64) -> Result<Vec<f32>, ba_core.Error> {
+    let _e = e
+    .Ok(Vec.filled<f32>(len, 0.0f32))
+}
+
+pub fn Engine.alloc_v2(e: Engine, len: u64) -> Result<Vec<math.Vec2>, ba_core.Error> {
+    let _e = e
+    .Ok(Vec.filled<math.Vec2>(len, math.Vec2.ZERO))
+}
+
+pub fn Engine.alloc_v3(e: Engine, len: u64) -> Result<Vec<math.Vec3>, ba_core.Error> {
+    let _e = e
+    .Ok(Vec.filled<math.Vec3>(len, math.Vec3.ZERO))
+}
+
+pub fn Engine.alloc_v4(e: Engine, len: u64) -> Result<Vec<math.Vec4>, ba_core.Error> {
+    let _e = e
+    .Ok(Vec.filled<math.Vec4>(len, math.Vec4.ZERO))
+}
+
+pub fn Engine.alloc_mat4(e: Engine, len: u64) -> Result<Vec<math.Mat4>, ba_core.Error> {
+    let _e = e
+    .Ok(Vec.filled<math.Mat4>(len, math.Mat4.IDENTITY))
+}
+
+/// Concatenate resident parts into one contiguous buffer.
+pub fn Engine.concatenate<T: std.Clone>(e: Engine, parts: [Vec<T>]) -> Result<Vec<T>, ba_core.Error> {
+    let _e = e
+    let len = 0u64
+    for part in parts {
+        len = match ba_core.checked_add_u64(len, part.len()) {
+            .Some(v) => v
+            .None => return .Err(ba_core.err("buffer concatenation size overflow"))
+        }
+    }
+    let out = Vec.with_capacity<T>(len)
+    for part in parts {
+        for x in part {
+            out.push(x.clone())
+        }
+    }
+    .Ok(out)
+}
+
+/// Explicit host synchronization at the consumer boundary.
+pub fn Engine.download<T: std.Clone>(e: Engine, data: [T]) -> Result<Vec<T>, ba_core.Error> {
+    let _e = e
+    .Ok(data.to_vec())
+}
+
+/// Refresh a resident input in place before submitting another frame.
+pub fn Engine.update<T: std.Clone>(e: Engine, mut buffer: Vec<T>, values: [T]) -> Result<(), ba_core.Error> {
+    let _e = e
+    ba_core.ensure(values.len() == buffer.len(), "changing input length requires a new plan")?
+    let i = 0u64
+    while i < values.len() {
+        buffer[i] = values[i].clone()
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Reject element counts outside the u32 index range.
+pub fn check_size(n: u64) -> Result<(), ba_core.Error> {
+    if n > std.u32.MAX.to_u64() {
+        return .Err(ba_core.err("element count ${n} exceeds the u32 index range"))
+    }
+    .Ok(())
+}
+
+/// Gather elements by index, validating every index before allocation.
+pub fn gather<T: std.Clone>(engine: Engine, data: [T], indices: [u32]) -> Result<Vec<T>, ba_core.Error> {
+    let _engine = engine
+    check_size(indices.len())?
+    let source_len = data.len()
+    for id in indices {
+        if id.to_u64() >= source_len {
+            return .Err(ba_core.err("gather index ${id} out of range for length ${source_len}"))
+        }
+    }
+    if indices.is_empty() {
+        return .Ok(Vec.new<T>())
+    }
+    let output = Vec.with_capacity<T>(indices.len())
+    for id in indices {
+        output.push(data[id.to_u64()].clone())
+    }
+    .Ok(output)
+}
+
+pub fn gather_u32(engine: Engine, data: [u32], indices: [u32]) -> Result<Vec<u32>, ba_core.Error> {
+    gather(engine, data, indices)
+}
+
+pub fn gather_f32(engine: Engine, data: [f32], indices: [u32]) -> Result<Vec<f32>, ba_core.Error> {
+    gather(engine, data, indices)
+}
+
+pub fn gather_v2(engine: Engine, data: [math.Vec2], indices: [u32]) -> Result<Vec<math.Vec2>, ba_core.Error> {
+    gather(engine, data, indices)
+}
+
+pub fn gather_v3(engine: Engine, data: [math.Vec3], indices: [u32]) -> Result<Vec<math.Vec3>, ba_core.Error> {
+    gather(engine, data, indices)
+}
+
+pub fn gather_v4(engine: Engine, data: [math.Vec4], indices: [u32]) -> Result<Vec<math.Vec4>, ba_core.Error> {
+    gather(engine, data, indices)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic fast hashing for host-side topology plans. Plan maps are
+// lookup tables only; their iteration order never decides output order.
+// ---------------------------------------------------------------------------
+
+priv const gnt_DET_SEED: u64 = 0x9e37_79b9_7f4a_7c15u64
+
+@derive(Copy, Eq, Show)
+pub struct DetHasher {
+    pub state: u64 = gnt_DET_SEED
+}
+
+pub fn DetHasher.new() -> DetHasher {
+    DetHasher { state: gnt_DET_SEED }
+}
+
+@overflow(wrap)
+priv fn gnt_det_mix(state: u64, word: u64) -> u64 {
+    (std.u64.rotate_left(state, 5u64) ^ word) * 0x517c_c1b7_2722_0a95u64
+}
+
+@overflow(wrap)
+priv fn gnt_det_finish(h: DetHasher) -> u64 {
+    let x0: u64 = h.state
+    let x1: u64 = (x0 ^ (x0 >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let x2: u64 = (x1 ^ (x1 >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    x2 ^ (x2 >> 31u64)
+}
+
+pub fn DetHasher.push_word(mut h: DetHasher, word: u64) {
+    h.state = gnt_det_mix(h.state, word)
+}
+
+pub fn DetHasher.write_bytes(mut h: DetHasher, bytes: [u8]) {
+    let i = 0u64
+    let len = bytes.len()
+    while len - i >= 8u64 {
+        h.push_word(ba_core.load_u64_le(bytes, i))
+        i += 8u64
+    }
+    let rem = len - i
+    if rem > 0u64 {
+        let buf: [u8; 8] = [0u8; 8]
+        let k = 0u64
+        while k < rem {
+            buf[k] = bytes[i + k]
+            k += 1u64
+        }
+        h.push_word(ba_core.load_u64_le(buf, 0u64))
+    }
+}
+
+pub fn DetHasher.write_u8(mut h: DetHasher, value: u8) {
+    h.push_word(value.to_u64())
+}
+
+pub fn DetHasher.write_u16(mut h: DetHasher, value: u16) {
+    h.push_word(value.to_u64())
+}
+
+pub fn DetHasher.write_u32(mut h: DetHasher, value: u32) {
+    h.push_word(value.to_u64())
+}
+
+pub fn DetHasher.write_u64(mut h: DetHasher, value: u64) {
+    h.push_word(value)
+}
+
+pub fn DetHasher.write_i8(mut h: DetHasher, value: i8) {
+    h.push_word(value.to_i64().to_u64())
+}
+
+pub fn DetHasher.write_i16(mut h: DetHasher, value: i16) {
+    h.push_word(value.to_i64().to_u64())
+}
+
+pub fn DetHasher.write_i32(mut h: DetHasher, value: i32) {
+    h.push_word(value.to_i64().to_u64())
+}
+
+pub fn DetHasher.write_i64(mut h: DetHasher, value: i64) {
+    h.push_word(value.to_u64())
+}
+
+/// Finalize the deterministic hash state.
+pub fn DetHasher.finish(h: DetHasher) -> u64 {
+    gnt_det_finish(h)
+}
+
+impl std.hash.Hasher for DetHasher {
+    fn update(mut h: DetHasher, bytes: [u8]) {
+        h.write_bytes(bytes)
+    }
+    fn finish(h: DetHasher) -> u64 {
+        gnt_det_finish(h)
+    }
+}
+
+pub fn det_hash_bytes(bytes: [u8]) -> u64 {
+    let h = DetHasher.new()
+    h.write_bytes(bytes)
+    h.finish()
+}
+
+pub fn det_hash_key3(key: [u32; 3]) -> u64 {
+    let h = DetHasher.new()
+    h.write_u32(key[0])
+    h.write_u32(key[1])
+    h.write_u32(key[2])
+    h.finish()
+}
+
+/// Streaming evaluation of a native rig. Static mesh, shape and skin buffers
+/// are uploaded once. Only palettes and shape coefficients change per sample.
+pub struct AnimatedRig {
+    priv rig: ba_core.anim.Rig
+    priv programs: Vec<DeformProgram>
+    priv engine: Engine
+}
+
+pub fn AnimatedRig.prepare(engine: Engine, rig: ba_core.anim.Rig) -> Result<AnimatedRig, ba_core.Error> {
+    let programs = Vec.with_capacity<DeformProgram>(rig.skins().len())
+    for skin in rig.skins() {
+        let topology = Topology {
+            indices: skin.indices.clone()
+            face_offsets: skin.face_offsets.clone()
+        }
+        let mesh = Mesh.new(engine, skin.basis, topology, [])?
+        let armature = Armature {
+            bones: Vec.filled<math.Mat4>(rig.palette_rest().len(), math.Mat4.IDENTITY)
+            weights: skin.weights.clone()
+            dual_quaternion: skin.dual_quaternion
+        }
+        let program = armature.prepare_deform_masked(engine, mesh, skin.deltas, skin.mask)?
+        program.bind_rest(rig.palette_rest())
+        programs.push(program)
+    }
+    .Ok(AnimatedRig { rig: rig.clone(), programs, engine: engine.clone() })
+}
+
+pub fn AnimatedRig.rig(a: AnimatedRig) -> view ba_core.anim.Rig from { a } {
+    a.rig
+}
+
+/// Evaluate the rig at a time and deform every resident skin stream.
+pub fn AnimatedRig.evaluate(mut a: AnimatedRig, time: f32) -> Result<(ba_core.anim.Frame, Vec<Mesh>), ba_core.Error> needs { ba_core.CoreOs } {
+    let frame = a.rig.evaluate(time)?
+    a.deform(move frame)
+}
+
+/// Evaluate a sampled pose with this player's resident skin streams.
+pub fn AnimatedRig.deform(mut a: AnimatedRig, move frame: ba_core.anim.Frame) -> Result<(ba_core.anim.Frame, Vec<Mesh>), ba_core.Error> {
+    let meshes = Vec.with_capacity<Mesh>(a.programs.len())
+    let eng = a.engine.clone()
+    let i = 0u64
+    while i < a.programs.len() && i < frame.skins.len() {
+        let skin = frame.skins[i]
+        let out = a.programs[i].run_in_space(eng, skin.palette, skin.coefficients, skin.to_armature, skin.to_mesh)?
+        meshes.push(out)
+        i += 1u64
+    }
+    .Ok((frame, meshes))
+}

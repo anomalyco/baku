@@ -1,0 +1,201 @@
+namespace ba_core.blend_bridge.warp_geometry
+
+// Blender 5.3 `MOD_warp.cc` evaluator (`warpModifier_do`).
+
+priv const VOLUME_PRESERVE: i64 = 1i64
+priv const INVERT_VGROUP: i64 = 2i64
+
+priv fn invert(m: math.Mat4) -> Option<math.Mat4> {
+    let det = m.determinant()
+    if !std.f32.is_finite(det) || det == 0.0f32 {
+        return .None
+    }
+    let .Some(inv) = m.try_inverse() else {
+        return .None
+    }
+    if math.Mat4.is_finite(inv) {
+        return .Some(inv)
+    }
+    .None
+}
+
+priv fn blend_m4(a: math.Mat4, b: math.Mat4, fac: f32) -> math.Mat4 {
+    let (sa, ra, ta) = ba_core.mat4_to_scale_rotation_translation(a)
+    let (sb, rb, tb) = ba_core.mat4_to_scale_rotation_translation(b)
+    let s = math.Vec3.lerp(sa, sb, fac)
+    let rb_use = if math.Quat.dot(ra, rb) < 0.0f32 { math.Quat.neg(rb) } else { rb }
+    let r = math.Quat.slerp(ra, rb_use, fac)
+    let t = math.Vec3.lerp(ta, tb, fac)
+    let rlen = math.Quat.length(r)
+    let inv_len = 1.0f32 / rlen
+    let rn = math.Quat.from_xyzw(r.x * inv_len, r.y * inv_len, r.z * inv_len, r.w * inv_len)
+    ba_core.mat4_from_scale_rotation_translation(s, rn, t)
+}
+
+priv fn warp_world(file: ba_blend.Blend, nodes: ba_core.blend_bridge.nodes_mesh.NodesContext, old: u64) -> Option<math.Mat4> {
+    if nodes.worlds.lookup(old) is .Some(m) {
+        return .Some(m)
+    }
+    let .Some(w) = file.object_world(old) else {
+        return .None
+    }
+    .Some(ba_core.mat4_from_cols_arr(w))
+}
+
+priv fn warp_group_weight(weights: Vec<Vec<(u32, f32)>>, i: u64, g: u32) -> f32 {
+    if i >= weights.len() {
+        return 0.0f32
+    }
+    let list = weights[i]
+    for k in 0u64..list.len() {
+        if list[k].0 == g {
+            return list[k].1
+        }
+    }
+    0.0f32
+}
+
+pub fn apply(file: ba_blend.Blend, owner: ba_blend.Object, old: u64, mesh: ba_blend.Mesh, nodes: ba_core.blend_bridge.nodes_mesh.NodesContext) -> Option<ba_blend.Mesh> {
+    let .Some(raw) = file.get(old) else {
+        return .None
+    }
+    if raw.ty != "WarpModifierData" {
+        return .None
+    }
+    if raw.ptr("texture") != 0u64 {
+        return .None
+    }
+    if !raw.string("bone_from").is_empty() || !raw.string("bone_to").is_empty() {
+        return .None
+    }
+    let from_old = raw.ptr("object_from")
+    let to_old = raw.ptr("object_to")
+    if from_old == 0u64 || to_old == 0u64 || mesh.positions.is_empty() {
+        return .Some(mesh.clone())
+    }
+    let falloff_type = raw.int("falloff_type")
+    // Curve falloff (1) requires CurveMapping evaluation; decline if selected.
+    if falloff_type == 1i64 || falloff_type < 0i64 || falloff_type > 8i64 {
+        return .None
+    }
+    let strength = raw.float("strength")
+    let falloff_radius = raw.float("falloff_radius")
+    if !std.f32.is_finite(strength) || !std.f32.is_finite(falloff_radius) {
+        return .None
+    }
+    let .Some(owner_world) = warp_world(file, nodes, owner.old) else {
+        return .None
+    }
+    let .Some(from_world) = warp_world(file, nodes, from_old) else {
+        return .None
+    }
+    let .Some(to_world) = warp_world(file, nodes, to_old) else {
+        return .None
+    }
+
+    let .Some(obinv) = invert(owner_world) else {
+        return .None
+    }
+    let mat_from = math.Mat4.mul(obinv, from_world)
+    let mat_to = math.Mat4.mul(obinv, to_world)
+    let .Some(mat_from_inv) = invert(mat_from) else {
+        return .None
+    }
+    let mat_final = math.Mat4.mul(mat_from_inv, mat_to)
+
+    if strength < 0.0f32 {
+        strength = -strength
+        let loc = mat_final.w_axis.truncate()
+        let .Some(inv_final) = invert(mat_final) else {
+            return .None
+        }
+        mat_final = inv_final
+        mat_final.w_axis = loc.neg().extend(1.0f32)
+    }
+
+    let flag = raw.int("flag")
+    let invert_vg = (flag & INVERT_VGROUP) != 0i64
+    let vol_preserve = (flag & VOLUME_PRESERVE) != 0i64
+    let defgrp_name = raw.string("defgrp_name")
+    let group_idx: Option<u32> = .None
+    if !defgrp_name.is_empty() {
+        for gi in 0u64..mesh.vertex_groups.len() {
+            if mesh.vertex_groups[gi] == defgrp_name {
+                if gi <= 4294967295u64 {
+                    group_idx = .Some(gi.to_u32())
+                }
+                break
+            }
+        }
+    }
+    let use_dvert = group_idx is .Some(_) && !mesh.weights.is_empty()
+    let falloff_radius_sq = falloff_radius * falloff_radius
+    let from_origin = mat_from.w_axis.truncate()
+
+    let out = mesh.clone()
+    out.normals.clear()
+    out.custom_normals = .None
+
+    for i in 0u64..out.positions.len() {
+        let co = ba_core.v3_arr(out.positions[i])
+        let fac = 1.0f32
+        if falloff_type != 0i64 {
+            let d2 = co.distance_sq(from_origin)
+            if !(d2 < falloff_radius_sq && falloff_radius != 0.0f32) {
+                continue
+            }
+            let f = (falloff_radius - d2.sqrt()) / falloff_radius
+            if f == 0.0f32 {
+                continue
+            }
+            fac = f
+        }
+
+        let weight = strength
+        if use_dvert && group_idx is .Some(g) {
+            let raw_w = warp_group_weight(out.weights, i, g)
+            let w = (if invert_vg { 1.0f32 - raw_w } else { raw_w }) * strength
+            if w <= 0.0f32 {
+                continue
+            }
+            weight = w
+        }
+
+        if falloff_type == 0i64 || falloff_type == 6i64 {
+            fac = 1.0f32
+        } else if falloff_type == 2i64 {
+            fac = fac * fac
+        } else if falloff_type == 3i64 {
+            fac = 3.0f32 * fac * fac - 2.0f32 * fac * fac * fac
+        } else if falloff_type == 4i64 {
+            fac = fac.sqrt()
+        } else if falloff_type == 5i64 {
+            fac = fac
+        } else if falloff_type == 7i64 {
+            fac = std.f32.sqrt(std.f32.max(2.0f32 * fac - fac * fac, 0.0f32))
+        } else if falloff_type == 8i64 {
+            fac = fac * (2.0f32 - fac)
+        } else {
+            return .None
+        }
+        fac = fac * weight
+        if fac != 0.0f32 {
+            co = math.Mat4.transform_point3(mat_from_inv, co)
+            if std.f32.abs(fac - 1.0f32) == 0.0f32 {
+                co = math.Mat4.transform_point3(mat_final, co)
+            } else if vol_preserve {
+                let tmat = blend_m4(math.Mat4.IDENTITY, mat_final, fac)
+                co = math.Mat4.transform_point3(tmat, co)
+            } else {
+                let tvec = math.Mat4.transform_point3(mat_final, co)
+                co = math.Vec3.lerp(co, tvec, fac)
+            }
+            co = math.Mat4.transform_point3(mat_from, co)
+            if !math.Vec3.is_finite(co) {
+                return .None
+            }
+            out.positions[i] = [co.x, co.y, co.z]
+        }
+    }
+    .Some(out)
+}

@@ -1,0 +1,1133 @@
+// SPDX-License-Identifier: MIT
+// Live PluginSvc layer for ba_ffi: binds the sibling shared libba_ffi so
+// direct Blood plugins dispatch into this host, resolves plugin entries with
+// FfiOs, and runs them against a borrowed SceneState conversion of the
+// command engine with transactional apply-back on success only.
+namespace ba_ffi
+
+priv const lp_ATOMIC_FFI_BOUND: u32 = 30u32
+
+priv fn lp_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn lp_lib_name() -> str needs { ba_host.HostOs } {
+    if std.os.windows() {
+        return "ba_ffi.dll"
+    }
+    let ext = ba_host.dll_extension()
+    "libba_ffi.${ext}"
+}
+
+priv fn lp_add_candidate(mut out: Vec<str>, path: str) {
+    if path.is_empty() {
+        return
+    }
+    for existing in out.view_of() {
+        if existing == path {
+            return
+        }
+    }
+    out.push(path.clone())
+}
+
+priv fn lp_add_dir_candidates(mut out: Vec<str>, dir: str, name: str) {
+    if dir.is_empty() {
+        return
+    }
+    lp_add_candidate(mut out, path_join(dir.clone(), name.clone()))
+    lp_add_candidate(mut out, path_join(path_join(dir.clone(), "lib"), name.clone()))
+    if path_parent(dir.clone()) is .Some(prefix) {
+        lp_add_candidate(mut out, path_join(path_join(prefix.clone(), "lib"), name.clone()))
+    }
+}
+
+/// Locate and bind the sibling shared libba_ffi.{so,dylib} / ba_ffi.dll (or
+/// the BAKU_FFI_LIB override) so direct Blood plugins forward host dispatch
+/// back into this process. Idempotent.
+pub fn ensure_shared_ffi_bound() -> Result<(), str> needs { FfiOs, ba_host.HostOs, std.sys.Fs, std.sys.Env } {
+    if ba_host.atomic_get(lp_ATOMIC_FFI_BOUND) != 0u64 {
+        return .Ok(())
+    }
+    let name = lp_lib_name()
+    let explicit_env: Option<str> = std.sys.Env.var_non_empty("BAKU_FFI_LIB")
+    let candidates = Vec.new<str>()
+    if explicit_env is .Some(raw) {
+        if !lp_file_exists(raw) {
+            return .Err("BAKU_FFI_LIB points to '${raw}', which does not exist")
+        }
+        lp_add_candidate(mut candidates, raw)
+    }
+    match std.sys.Env.var_non_empty("BAKU_LIB_DIR") {
+        .Some(dir) => {
+            lp_add_candidate(mut candidates, path_join(dir.clone(), name.clone()))
+        }
+        .None => {}
+    }
+    match self_library_path() {
+        .Some(lp) => {
+            if path_file_name(lp.clone()) is .Some(base) {
+                if base == name {
+                    lp_add_candidate(mut candidates, lp.clone())
+                }
+            }
+            if path_parent(lp.clone()) is .Some(parent) {
+                lp_add_dir_candidates(mut candidates, parent, name.clone())
+            }
+        }
+        .None => {}
+    }
+    match ba_host.current_exe() {
+        .Some(exe) => {
+            match ba_host.canonicalize(exe.clone()) {
+                .Some(canon) => {
+                    if path_parent(canon.clone()) is .Some(dir) {
+                        lp_add_dir_candidates(mut candidates, dir, name.clone())
+                    }
+                }
+                .None => {
+                    if path_parent(exe.clone()) is .Some(dir) {
+                        lp_add_dir_candidates(mut candidates, dir, name.clone())
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let last_err = ""
+    let found = false
+    for cand in candidates {
+        if !lp_file_exists(cand) {
+            continue
+        }
+        found = true
+        let rc = FfiOs.bind_shared_lib(std.bytes.of_str(cand.clone()))
+        if rc == 0i32 {
+            let _ = ba_host.atomic_set(lp_ATOMIC_FFI_BOUND, 1u64)
+            return .Ok(())
+        }
+        let detail = last_error_string()
+        last_err = if detail.is_empty() { "bind_shared_lib failed for '${cand}'" } else { detail }
+        if explicit_env is .Some(_) {
+            return .Err(last_err)
+        }
+    }
+    if !found {
+        return .Err("shared '${name}' not found; set BAKU_FFI_LIB to its path")
+    }
+    if last_err.is_empty() {
+        last_err = "failed to bind shared '${name}'"
+    }
+    .Err(last_err)
+}
+
+priv fn lp_ok_payload(stdout_text: str) -> Vec<u8> {
+    let obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut obj, "ok", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut obj, "stdout", ba_commands.jv.str_v(stdout_text))
+    let b = std.bytes.Bytes.new()
+    b.push_str(ba_commands.jv.encode(obj))
+    b.view_of().to_vec()
+}
+
+priv fn lp_site_value(site: FailureSite) -> std.json.Value {
+    let obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut obj, "call", ba_commands.jv.str_v(site.call.clone()))
+    let frames = ba_commands.jv.arr()
+    for fr in site.frames.view_of() {
+        let fo = ba_commands.jv.obj()
+        match fr.file.clone() {
+            .Some(f) => ba_commands.jv.set(mut fo, "file", ba_commands.jv.str_v(f)),
+            .None => (),
+        }
+        ba_commands.jv.set(mut fo, "line", ba_commands.jv.u32_v(fr.line))
+        ba_commands.jv.set(mut fo, "column", ba_commands.jv.u32_v(fr.column))
+        ba_commands.jv.push(mut frames, fo)
+    }
+    ba_commands.jv.set(mut obj, "frames", frames)
+    obj
+}
+
+priv fn lp_fail_resp_site(
+    message: str,
+    stdout_text: str,
+    trapped: bool,
+    status: i32,
+    site: Option<FailureSite>,
+) -> ba_commands.svc.types.PluginExecResp {
+    let obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut obj, "ok", ba_commands.jv.bool_v(false))
+    ba_commands.jv.set(mut obj, "message", ba_commands.jv.str_v(message))
+    ba_commands.jv.set(mut obj, "stdout", ba_commands.jv.str_v(stdout_text))
+    ba_commands.jv.set(mut obj, "trapped", ba_commands.jv.bool_v(trapped))
+    ba_commands.jv.set(mut obj, "status", ba_commands.jv.i32_v(status))
+    match site {
+        .Some(fs) => {
+            let sv = lp_site_value(fs)
+            ba_commands.jv.set(mut obj, "site", sv)
+        },
+        .None => (),
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(ba_commands.jv.encode(obj))
+    ba_commands.svc.types.PluginExecResp {
+        ok: false,
+        payload: b.view_of().to_vec(),
+        state_bytes: .None,
+        warnings: Vec.new<str>(),
+    }
+}
+
+priv fn lp_fail_resp(
+    message: str,
+    stdout_text: str,
+    trapped: bool,
+    status: i32,
+) -> ba_commands.svc.types.PluginExecResp {
+    lp_fail_resp_site(message, stdout_text, trapped, status, .None)
+}
+
+priv fn lp_trap_message() -> str needs { FfiOs } {
+    let n = FfiOs.plugin_trap_msg_len()
+    if n == 0u64 {
+        return ""
+    }
+    let buf = Vec.filled<u8>(n, 0u8)
+    let got = FfiOs.plugin_trap_msg_copy(mut buf.slice_mut(0u64, n))
+    buf.truncate(got)
+    utf8_lossy(buf.view_of())
+}
+
+priv fn lp_parse_args(payload: std.json.Value) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let args_val: Option<std.json.Value> = ba_commands.jv.get(payload, "args")
+    match args_val {
+        .Some(v) => {
+            for item in ba_commands.jv.items(v) {
+                if item is .Str { value: s } {
+                    match ba_commands.jv.split_once(s.clone(), "=") {
+                        .Some(pair) => out.push((pair.0.clone(), pair.1.clone())),
+                        .None => out.push((s.clone(), "")),
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn lp_supports_dlopen() -> bool {
+    true
+}
+
+priv fn lp_direct_abi_tag() -> str {
+    let out = ""
+    std.text.push_u64(mut out, ba_spec.direct_abi_tag())
+    out
+}
+
+priv fn lp_exec_plugin(
+    mut e: ba_commands.dom.NativeEngine,
+    req: ba_commands.svc.types.PluginExecReq,
+) -> Result<ba_commands.svc.types.PluginExecResp, ba_protocol.CommandError> needs {
+    ba_farm.FarmOs,
+    FfiOs,
+    ba_host.HostOs,
+    std.sys.Fs,
+    std.sys.Env,
+    ba_core.CoreOs,
+    graphics.gpu.Gpu,
+} {
+    let payload_val: std.json.Value = match ba_commands.jv.parse_bytes(req.payload.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            return .Ok(lp_fail_resp("program.run: malformed plugin request payload", "", false, BA_INVALID_ARGUMENT))
+        },
+    }
+    let plugin_path: str = match ba_commands.jv.str_at(payload_val, "plugin_path") {
+        .Some(s) => if !s.is_empty() { s.clone() } else { req.ext_id.clone() },
+        .None => req.ext_id.clone(),
+    }
+    let cwd: str = ba_commands.jv.str_or(payload_val, "cwd", "")
+    let args = lp_parse_args(payload_val)
+    let is_preloaded = ba_commands.jv.bool_or(payload_val, "preloaded", false)
+    let preloaded_plugin_obj: Option<std.json.Value> = ba_commands.jv.get(payload_val, "preloaded_plugin")
+
+    match ensure_shared_ffi_bound() {
+        .Ok(_) => {},
+        .Err(msg) => {
+            return .Ok(lp_fail_resp("program.run: ${msg}", "", false, BA_ENGINE))
+        },
+    }
+
+    let is_direct = false
+    let entry_fn: u64 = 0u64
+    let thread_enter_fn: u64 = 0u64
+    let thread_leave_fn: u64 = 0u64
+    let cdylib_trap_fn: u64 = 0u64
+    let last_trap_code_fn: u64 = 0u64
+    let last_trap_msg_fn: u64 = 0u64
+
+    if is_preloaded {
+        is_direct = ba_commands.jv.bool_or(payload_val, "preloaded_is_direct", false)
+        entry_fn = ba_commands.jv.u64_or(payload_val, "preloaded_entry_fn", 0u64)
+        thread_enter_fn = ba_commands.jv.u64_or(payload_val, "preloaded_thread_enter_fn", 0u64)
+        thread_leave_fn = ba_commands.jv.u64_or(payload_val, "preloaded_thread_leave_fn", 0u64)
+        cdylib_trap_fn = ba_commands.jv.u64_or(payload_val, "preloaded_cdylib_trap_fn", 0u64)
+        last_trap_code_fn = ba_commands.jv.u64_or(payload_val, "preloaded_last_trap_code_fn", 0u64)
+        last_trap_msg_fn = ba_commands.jv.u64_or(payload_val, "preloaded_last_trap_msg_fn", 0u64)
+        if entry_fn == 0u64 {
+            match preloaded_plugin_obj {
+                .Some(pobj) => {
+                    is_direct = ba_commands.jv.bool_or(pobj, "is_direct", is_direct)
+                    entry_fn = ba_commands.jv.u64_or(pobj, "entry_fn", entry_fn)
+                    thread_enter_fn = ba_commands.jv.u64_or(pobj, "thread_enter_fn", thread_enter_fn)
+                    thread_leave_fn = ba_commands.jv.u64_or(pobj, "thread_leave_fn", thread_leave_fn)
+                    cdylib_trap_fn = ba_commands.jv.u64_or(pobj, "cdylib_trap_fn", cdylib_trap_fn)
+                    last_trap_code_fn = ba_commands.jv.u64_or(pobj, "last_trap_code_fn", last_trap_code_fn)
+                    last_trap_msg_fn = ba_commands.jv.u64_or(pobj, "last_trap_msg_fn", last_trap_msg_fn)
+                }
+                .None => {}
+            }
+        }
+        if entry_fn == 0u64 {
+            return .Ok(lp_fail_resp("preloaded Blood plugin entry_fn is null", "", false, BA_INVALID_ARGUMENT))
+        }
+    } else {
+        let out = Vec.filled<u64>(8u64, 0u64)
+        let rc = FfiOs.plugin_dlopen_resolve(std.bytes.of_str(plugin_path.clone()), mut out.slice_mut(0u64, 8u64))
+        if rc != 0i32 {
+            let detail = last_error_string()
+            let msg = if detail.is_empty() {
+                "dlopen failed for '${plugin_path}'"
+            } else {
+                detail
+            }
+            return .Ok(lp_fail_resp("program.run: ${msg}", "", false, BA_ENGINE))
+        }
+        is_direct = out[0u64] != 0u64
+        entry_fn = out[1u64]
+        thread_enter_fn = out[2u64]
+        thread_leave_fn = out[3u64]
+        cdylib_trap_fn = out[4u64]
+        last_trap_code_fn = out[5u64]
+        last_trap_msg_fn = out[6u64]
+        if entry_fn == 0u64 {
+            return .Ok(lp_fail_resp("compiled Blood library '${plugin_path}' exports neither ba_blood_entry_direct nor ba_blood_entry", "", false, BA_INVALID_ARGUMENT))
+        }
+        if is_direct {
+            let expected_tag = ba_spec.direct_abi_tag()
+            if expected_tag == 0u64 {
+                return .Ok(lp_fail_resp("direct Blood plugin requires a shared libba_ffi host", "", false, BA_INVALID_ARGUMENT))
+            }
+            if out[7u64] == 0u64 || out[7u64] != expected_tag {
+                return .Ok(lp_fail_resp("direct Blood plugin was compiled for a different Baku build/ABI", "", false, BA_INVALID_ARGUMENT))
+            }
+        }
+    }
+
+    let st: SceneState = scene_from_cmd_engine(e)
+    match sim_specs_read_engine(e) {
+        .Some(spec_bytes) => sim_specs_apply_scene(mut st, spec_bytes.view_of()),
+        .None => {},
+    }
+    lp_prepare_reconcile_cache_dirs(mut st)
+    let ins_res: Result<u64, FfiError> = try scene_insert(move st, SCENE_TAG_ENGINE_BORROWED)
+    let scene_handle: u64 = match ins_res {
+        .Ok(h) => h,
+        .Err(err) => {
+            let code = BaStatus.code(err.status)
+            return .Ok(lp_fail_resp("program.run: failed to insert borrowed scene: ${err.message}", "", false, code))
+        },
+    }
+
+    let prev_args = get_host_args()
+    let prev_dir = get_base_dir()
+    set_host_args(move args)
+    if !cwd.is_empty() {
+        set_base_dir(.Some(cwd.clone()))
+    } else {
+        set_base_dir(.None)
+    }
+    defer {
+        set_host_args(move prev_args)
+        set_base_dir(prev_dir)
+    }
+
+    let cap_started = FfiOs.stdout_cap_begin() == 0i32
+    let cap_start_err = if cap_started { "" } else { last_error_string() }
+    let out_ptr = FfiOs.alloc(12u64)
+    let invoke_rc: i32 = 0i32
+    let out_status: i32 = 0i32
+    let out_trapped: i32 = 0i32
+    let out_trap_code: i32 = 0i32
+    if cap_started && out_ptr != 0u64 {
+        clear_last_error()
+        invoke_rc = FfiOs.invoke_plugin(
+            if is_direct { 1u32 } else { 0u32 },
+            entry_fn,
+            thread_enter_fn,
+            thread_leave_fn,
+            cdylib_trap_fn,
+            last_trap_code_fn,
+            last_trap_msg_fn,
+            scene_handle,
+            out_ptr,
+            out_ptr + 4u64,
+            out_ptr + 8u64,
+        )
+        let raw = Vec.filled<u8>(12u64, 0u8)
+        FfiOs.copy_from_raw(out_ptr, mut raw.slice_mut(0u64, 12u64))
+        out_status = load_u32_le(raw.view_of(), 0u64).to_i32()
+        out_trapped = load_u32_le(raw.view_of(), 4u64).to_i32()
+        out_trap_code = load_u32_le(raw.view_of(), 8u64).to_i32()
+    }
+    if out_ptr != 0u64 {
+        FfiOs.free(out_ptr)
+    }
+
+    let invoke_site: Option<FailureSite> = if out_status != 0i32 || out_trapped != 0i32 || out_trap_code != 0i32 || invoke_rc != 0i32 {
+        provide { CoreBackendLive } {
+            resolve_last_failure_site()
+        }
+    } else {
+        .None
+    }
+
+    let stdout_text = ""
+    let cap_error = ""
+    if cap_started {
+        if FfiOs.stdout_cap_end() != 0i32 {
+            let detail = last_error_string()
+            cap_error = if detail.is_empty() { "stdout capture restore failed" } else { detail }
+        } else {
+            let n = FfiOs.stdout_cap_len()
+            if n > 0u64 {
+                let sbuf = Vec.filled<u8>(n, 0u8)
+                let got = FfiOs.stdout_cap_copy(mut sbuf.slice_mut(0u64, n))
+                sbuf.truncate(got)
+                stdout_text = utf8_lossy(sbuf.view_of())
+            }
+        }
+    } else {
+        cap_error = if cap_start_err.is_empty() { "stdout capture start failed" } else { cap_start_err }
+    }
+
+    let removed_res: Result<Option<SceneState>, FfiError> = try table_remove_unless_tag<SceneState>(SLOT_SCENES, scene_handle, 0xFFFFFFFFu32, "")
+    let out_scene: Option<SceneState> = match removed_res {
+        .Ok(opt) => opt,
+        .Err(_) => .None,
+    }
+
+    let trapped = out_trapped != 0i32 || out_trap_code != 0i32
+    let effective_status = out_status
+    if effective_status == 0i32 && trapped {
+        effective_status = if out_trap_code != 0i32 { out_trap_code } else { BA_PANIC }
+    }
+
+    let fail_msg = ""
+    if !cap_error.is_empty() {
+        fail_msg = "program.run: ${cap_error}"
+    } else if out_ptr == 0u64 {
+        fail_msg = "program.run: failed to allocate plugin output status"
+    } else if trapped {
+        let tm = lp_trap_message()
+        fail_msg = if tm.is_empty() {
+            "the script stopped on a runtime trap"
+        } else {
+            tm
+        }
+    } else if out_status != 0i32 {
+        let ferr = last_error_string()
+        if ferr.is_empty() {
+            fail_msg = if invoke_rc != 0i32 {
+                "the script stopped with status ${invoke_rc}"
+            } else {
+                "the script stopped with status ${out_status}"
+            }
+        } else {
+            fail_msg = ferr
+        }
+    } else if invoke_rc != 0i32 {
+        let ferr = last_error_string()
+        fail_msg = if ferr.is_empty() {
+            "the script stopped with status ${invoke_rc}"
+        } else {
+            ferr
+        }
+    }
+
+    if !fail_msg.is_empty() {
+        return .Ok(lp_fail_resp_site(fail_msg, stdout_text, trapped, effective_status, invoke_site))
+    }
+
+    match out_scene {
+        .Some(updated) => {
+            if updated.edited || updated.saved_in_run {
+                let mf: u32 = if updated.frame_current < 0i32 { 0u32 } else { updated.frame_current.to_u32() }
+                match engine_materialize_overlay_classified(mut updated, mf) {
+                    .Ok(_) => {},
+                    .Err((kind, err)) => {
+                        let msg = "failed to materialize Blood fluid overlay at frame ${mf}: ${err}"
+                        let ce = match kind {
+                            .InvalidState => ba_commands.jv.err_state_hint(
+                                msg,
+                                "Check that the fluid cache files are intact and that the requested frame is inside the cached sequence range.",
+                            ),
+                            .Internal => ba_commands.jv.err_internal(msg),
+                        }
+                        return .Err(ce)
+                    },
+                }
+                if !updated.snows.is_empty() && !updated.liquids.is_empty() {
+                    let _ = sim_persist_sync_coupled_keys(mut updated)
+                }
+                let specs_encoded = sim_specs_encode_scene(updated)
+                match apply_scene_to_cmd_engine(updated, mut e) {
+                    .Ok(_) => {
+                        sim_specs_store_engine(mut e, specs_encoded)
+                    },
+                    .Err(err) => {
+                        return .Ok(lp_fail_resp("program.run: failed to apply scene edits: ${err}", stdout_text, false, BA_ENGINE))
+                    },
+                }
+            }
+        }
+        .None => {
+            return .Ok(lp_fail_resp("program.run: borrowed scene disappeared during plugin execution", stdout_text, false, BA_ENGINE))
+        },
+    }
+
+    .Ok(ba_commands.svc.types.PluginExecResp {
+        ok: true,
+        payload: lp_ok_payload(stdout_text),
+        state_bytes: .None,
+        warnings: Vec.new<str>(),
+    })
+}
+
+priv fn lp_prepare_doc_has_actors(doc: ba_commands.dom.MemDoc) -> bool {
+    for i in 0u64..doc.objects.len() {
+        if doc.objects[i].idprop_bytes.contains("ba_actor".clone()) { return true }
+        if doc.objects[i].idprops.contains("ba_actor".clone()) { return true }
+    }
+    false
+}
+
+priv fn lp_prepare_has_live_aux(e: ba_commands.dom.NativeEngine) -> bool {
+    let has_aux = e.doc.extra_props.contains(lc_AUX_KEY.clone())
+    if !has_aux {
+        let active_name = e.doc.active_scene_name.clone()
+        for i in 0u64..e.doc.scenes.len() {
+            let sc_name = e.doc.scenes[i].name.clone()
+            let is_active = if !active_name.is_empty() { sc_name == active_name } else { i == 0u64 }
+            if is_active && e.doc.scenes[i].idprop_bytes.contains(lc_AUX_KEY.clone()) {
+                has_aux = true
+                break
+            }
+        }
+    }
+    if has_aux {
+        let aux_opt = lc_aux_decode(e.doc)
+        match aux_opt {
+            .Some(aux) => {
+                if !aux.snows.is_empty() || !aux.liquids.is_empty() || !aux.smokes.is_empty()
+                    || !aux.garments.is_empty() || !aux.actors.is_empty() {
+                    return true
+                }
+            },
+            .None => {},
+        }
+    }
+    for i in 0u64..e.doc.objects.len() {
+        if e.doc.objects[i].idprop_bytes.contains("ba_actor".clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lp_prepare_key_hash_from_name(name: str) -> Option<[u8; 32]> {
+    if name.len() != 16u64 { return .None }
+    let hash: [u8; 32] = [0u8; 32]
+    let ok = false
+    let dec = try std.enc.hex_decode_vec(name)
+    match dec {
+        .Ok(key_bytes) => {
+            if key_bytes.len() == 8u64 {
+                for ki in 0u64..8u64 { hash[ki] = key_bytes[ki] }
+                ok = true
+            }
+        },
+        .Err(_) => {},
+    }
+    if ok { .Some(hash) } else { .None }
+}
+
+priv fn lp_prepare_hash8_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for ki in 0u64..8u64 {
+        if a[ki] != b[ki] { return false }
+    }
+    true
+}
+
+priv fn lp_prepare_dir_has_frames(dir: str, is_snow: bool) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    match entries_res {
+        .Ok(entries) => {
+            for i in 0u64..entries.len() {
+                let nm = entries[i].name.clone()
+                if is_snow {
+                    if nm.starts_with("snow_") && nm.ends_with(".bsnow") { return true }
+                } else {
+                    if nm.starts_with("fluid_") && nm.ends_with(".bfluid") { return true }
+                }
+            }
+        },
+        .Err(_) => {},
+    }
+    false
+}
+
+priv fn lp_prepare_ensure_snow_material(
+    mut st: SceneState,
+    name: str,
+    kind: u32,
+    fallback: u32,
+) -> u32 {
+    if name.is_empty() { return fallback }
+    let res: Result<u32, FfiError> = try snow_material_install(mut st, name.clone(), kind)
+    match res {
+        .Ok(id) => {
+            match st.find_material_idx(id) {
+                .Some(mi) => {
+                    if st.materials[mi].users == 0u32 {
+                        st.materials[mi].users = 1u32
+                        st.edited = true
+                    }
+                },
+                .None => {},
+            }
+            id
+        },
+        .Err(_) => fallback,
+    }
+}
+
+priv fn lp_prepare_snow_material_kind(name: str) -> u32 {
+    if std.text.contains(name.clone(), "Flake") || std.text.contains(name.clone(), "flake") {
+        return 1u32
+    }
+    if std.text.contains(name.clone(), "Cling") || std.text.contains(name.clone(), "cling")
+        || std.text.contains(name.clone(), "Powder") || std.text.contains(name.clone(), "powder") {
+        return 2u32
+    }
+    0u32
+}
+
+priv fn lp_prepare_reconcile_cache_dirs(mut st: SceneState) -> bool needs { std.sys.Fs } {
+    let prop = match st.idprops.get_cloned(SIM_SOURCES_PROP.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let decoded = match prop {
+        .Bytes { value } => {
+            let res = try decode_persisted_sim_sources(value.view_of())
+            match res {
+                .Ok(p) => p,
+                .Err(_) => return false,
+            }
+        },
+        _ => return false,
+    }
+    let changed = false
+    for i in 0u64..decoded.snow.len() {
+        let ps = decoded.snow[i]
+        if ps.cache_dir.is_empty() { continue }
+        let idx = ps.index.to_u64()
+        if idx < st.snows.len() {
+            let key_opt: Option<[u8; 32]> = match path_file_name(ps.cache_dir.clone()) {
+                .Some(key_name) => lp_prepare_key_hash_from_name(key_name),
+                .None => Option<[u8; 32]>.None,
+            }
+            let direct_frames = lp_prepare_dir_has_frames(ps.cache_dir.clone(), true)
+            let cache_root_opt: Option<str> = if key_opt is .Some(_) || direct_frames {
+                if direct_frames && key_opt is .None {
+                    Option<str>.Some(ps.cache_dir.clone())
+                } else {
+                    match path_parent(ps.cache_dir.clone()) {
+                        .Some(root) => if root.is_empty() { Option<str>.Some(ps.cache_dir.clone()) } else { Option<str>.Some(root) },
+                        .None => Option<str>.Some(ps.cache_dir.clone()),
+                    }
+                }
+            } else {
+                match path_parent(ps.cache_dir.clone()) {
+                    .Some(root) => if root.is_empty() { Option<str>.None } else { Option<str>.Some(root) },
+                    .None => Option<str>.None,
+                }
+            }
+            match cache_root_opt {
+                .Some(root) => {
+                    let same_dir = match st.snows[idx].cache_dir.clone() {
+                        .Some(cur) => cur == root,
+                        .None => false,
+                    }
+                    if !same_dir {
+                        st.snows[idx].cache_dir = .Some(root)
+                        st.edited = true
+                        changed = true
+                    }
+                    match key_opt {
+                        .Some(hash) => {
+                            match st.snows[idx].spec.clone() {
+                                .Some(sp0) => {
+                                    let sp = sp0.clone()
+                                    if !lp_prepare_hash8_eq(sp.config_hash, hash) {
+                                        sp.config_hash = hash
+                                        st.snows[idx].spec = .Some(sp)
+                                        st.edited = true
+                                        changed = true
+                                    }
+                                },
+                                .None => {
+                                    st.snows[idx].spec = .Some(SnowSpec {
+                                        config_hash: hash
+                                        materials: Vec.new<BaSnowMaterial>()
+                                        solids: Vec.new<BaSnowSolid>()
+                                        covers: Vec.new<BaSnowCover>()
+                                        volumes: Vec.new<BaSnowVolume>()
+                                        wind: .None
+                                        fall: .None
+                                        powder: .None
+                                        coupling: .None
+                                    })
+                                    st.edited = true
+                                    changed = true
+                                },
+                            }
+                        },
+                        .None => {
+                            if st.snows[idx].spec is .None {
+                                let hash: [u8; 32] = [0u8; 32]
+                                st.snows[idx].spec = .Some(SnowSpec {
+                                    config_hash: hash
+                                    materials: Vec.new<BaSnowMaterial>()
+                                    solids: Vec.new<BaSnowSolid>()
+                                    covers: Vec.new<BaSnowCover>()
+                                    volumes: Vec.new<BaSnowVolume>()
+                                    wind: .None
+                                    fall: .None
+                                    powder: .None
+                                    coupling: .None
+                                })
+                                st.edited = true
+                                changed = true
+                            }
+                        },
+                    }
+                },
+                .None => {},
+            }
+            if !ps.snow_material.is_empty() {
+                let kind = lp_prepare_snow_material_kind(ps.snow_material.clone())
+                let old_id = st.snows[idx].look.snow_material
+                let new_id = lp_prepare_ensure_snow_material(mut st, ps.snow_material.clone(), kind, old_id)
+                if new_id != old_id {
+                    st.snows[idx].look.snow_material = new_id
+                    st.edited = true
+                    changed = true
+                }
+            }
+            if !ps.flake_material.is_empty() {
+                let kind = lp_prepare_snow_material_kind(ps.flake_material.clone())
+                let old_id = st.snows[idx].look.flake_material
+                let new_id = lp_prepare_ensure_snow_material(mut st, ps.flake_material.clone(), kind, old_id)
+                if new_id != old_id {
+                    st.snows[idx].look.flake_material = new_id
+                    st.edited = true
+                    changed = true
+                }
+            }
+            if !ps.powder_material.is_empty() {
+                let kind = lp_prepare_snow_material_kind(ps.powder_material.clone())
+                let old_id = st.snows[idx].look.powder_material
+                let new_id = lp_prepare_ensure_snow_material(mut st, ps.powder_material.clone(), kind, old_id)
+                if new_id != old_id {
+                    st.snows[idx].look.powder_material = new_id
+                    st.edited = true
+                    changed = true
+                }
+            }
+        }
+    }
+    for i in 0u64..decoded.liquids.len() {
+        let pl = decoded.liquids[i]
+        if pl.cache_dir.is_empty() { continue }
+        let idx = pl.index.to_u64()
+        if idx < st.liquids.len() {
+            let key_opt: Option<[u8; 32]> = match path_file_name(pl.cache_dir.clone()) {
+                .Some(key_name) => lp_prepare_key_hash_from_name(key_name),
+                .None => Option<[u8; 32]>.None,
+            }
+            let direct_frames = lp_prepare_dir_has_frames(pl.cache_dir.clone(), false)
+            let cache_root_opt: Option<str> = if key_opt is .Some(_) || direct_frames {
+                if direct_frames && key_opt is .None {
+                    Option<str>.Some(pl.cache_dir.clone())
+                } else {
+                    match path_parent(pl.cache_dir.clone()) {
+                        .Some(root) => if root.is_empty() { Option<str>.Some(pl.cache_dir.clone()) } else { Option<str>.Some(root) },
+                        .None => Option<str>.Some(pl.cache_dir.clone()),
+                    }
+                }
+            } else {
+                match path_parent(pl.cache_dir.clone()) {
+                    .Some(root) => if root.is_empty() { Option<str>.None } else { Option<str>.Some(root) },
+                    .None => Option<str>.None,
+                }
+            }
+            match cache_root_opt {
+                .Some(root) => {
+                    let same_dir = match st.liquids[idx].cache_dir.clone() {
+                        .Some(cur) => cur == root,
+                        .None => false,
+                    }
+                    if !same_dir {
+                        st.liquids[idx].cache_dir = .Some(root)
+                        st.edited = true
+                        changed = true
+                    }
+                },
+                .None => {},
+            }
+            match key_opt {
+                .Some(hash) => {
+                    if !lp_prepare_hash8_eq(st.liquids[idx].config_hash, hash) {
+                        st.liquids[idx].config_hash = hash
+                        st.edited = true
+                        changed = true
+                    }
+                },
+                .None => {},
+            }
+            let before_edited = st.edited
+            liquid_reconcile_materials_by_name(mut st, idx, pl.body_material.clone(), pl.spray_material.clone())
+            if st.edited != before_edited { changed = true }
+        }
+    }
+    changed
+}
+
+priv fn lp_prepare_cache_dir_present(cache_dir: Option<str>, keyed_dir: Option<str>) -> bool needs { std.sys.Fs } {
+    match cache_dir {
+        .Some(d) => if !d.is_empty() && sim_persist_fs_exists(d) { return true },
+        .None => {},
+    }
+    match keyed_dir {
+        .Some(d) => if !d.is_empty() && sim_persist_fs_exists(d) { return true },
+        .None => {},
+    }
+    false
+}
+
+priv fn lp_prepare_has_object_prefix(st: SceneState, prefix: str) -> bool {
+    for i in 0u64..st.objects.len() {
+        let nm = st.objects[i].name.clone()
+        if nm == prefix { return true }
+        if nm.starts_with(prefix.clone()) { return true }
+    }
+    false
+}
+
+priv fn lp_prepare_can_skip_liquid(st: SceneState) -> bool needs { std.sys.Fs } {
+    if st.liquids.is_empty() { return false }
+    for li in 0u64..st.liquids.len() {
+        let src = st.liquids[li].clone()
+        let keyed = sim_persist_liquid_keyed_dir(src)
+        if lp_prepare_cache_dir_present(src.cache_dir.clone(), keyed) { return false }
+        let prefix = "Fluid.${li}."
+        if !lp_prepare_has_object_prefix(st, prefix) { return false }
+    }
+    true
+}
+
+priv fn lp_prepare_can_skip_snow(st: SceneState) -> bool needs { std.sys.Fs } {
+    if st.snows.is_empty() { return false }
+    for si in 0u64..st.snows.len() {
+        let src = st.snows[si].clone()
+        let keyed = sim_persist_snow_keyed_dir(src)
+        if lp_prepare_cache_dir_present(src.cache_dir.clone(), keyed) { return false }
+        let prefix = "Snow.${si}"
+        if !lp_prepare_has_object_prefix(st, "SnowGPU")
+            && !lp_prepare_has_object_prefix(st, prefix) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lp_prepare_render_frames_inner(
+    mut e: ba_commands.dom.NativeEngine,
+    frames: [u32],
+    materialize_frame: Option<u32>,
+    allow_solve: bool,
+) -> Result<bool, ba_protocol.CommandError> needs {
+    FfiOs,
+    ba_host.HostOs,
+    std.sys.Fs,
+    std.sys.Env,
+    ba_core.CoreOs,
+    ba_ext.ExtOs,
+    graphics.gpu.Gpu,
+    SimFrameSvc,
+    ExtBackend,
+} {
+    let sim_bound = match e.doc.extra_props.get_cloned("__ba_sim_bound".clone()) {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    if sim_bound && !lp_prepare_doc_has_actors(e.doc) {
+        return .Ok(false)
+    }
+    let specs_opt: Option<Vec<u8>> = sim_specs_read_engine(e)
+    let st: SceneState = scene_from_cmd_engine(e)
+    let has_any = !st.snows.is_empty() || !st.liquids.is_empty() || !st.smokes.is_empty()
+        || !st.garments.is_empty() || !st.actors.is_empty()
+    if !has_any {
+        return .Ok(false)
+    }
+    match specs_opt.clone() {
+        .Some(bytes) => sim_specs_apply_scene(mut st, bytes.view_of()),
+        .None => {},
+    }
+    if sim_bound {
+        match materialize_frame {
+            .Some(mf) => if !st.actors.is_empty() {
+                st.frame_current = mf.to_i32()
+                let upd = try act_update_inner(mut st, .None)
+                match upd {
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        return .Err(ba_commands.jv.err_internal("failed to update Blood actors: ${err.message}"))
+                    },
+                }
+                lp_prepare_strip_frame_caches(mut st)
+                let specs_after = sim_specs_encode_scene(st)
+                match apply_scene_to_cmd_engine(st, mut e) {
+                    .Ok(_) => sim_specs_store_engine(mut e, specs_after),
+                    .Err(err) => {
+                        return .Err(ba_commands.jv.err_internal("failed to apply Blood scene: ${err}"))
+                    },
+                }
+                return .Ok(true)
+            },
+            .None => {},
+        }
+        return .Ok(false)
+    }
+    if materialize_frame is .None {
+        if !st.garments.is_empty() {
+            return .Err(ba_commands.jv.err_state_hint(
+                "render.sequence and farm renders cannot see the garments and cloths of the session's Blood script",
+                "Render on this machine with ba run --frames, or s.render_sequence in the script.",
+            ))
+        }
+        let uncacheable = !st.smokes.is_empty() || lp_prepare_has_uncacheable_liquid(st)
+        if uncacheable {
+            return .Err(ba_commands.jv.err_state_hint(
+                "render.sequence and farm renders cannot see the rain, smoke or replayed fluid of the session's Blood script",
+                "Render on this machine with ba run --frames, or s.render_sequence in the script.",
+            ))
+        }
+    }
+    let reopened = st.source_bytes is .Some(_)
+    let changed = lp_prepare_reconcile_cache_dirs(mut st)
+    let has_solvable = !st.snows.is_empty() || lp_prepare_has_jet_liquid(st)
+    if allow_solve && !reopened && !frames.is_empty() && has_solvable {
+        let solved = try engine_ensure_sim_frames(mut st, frames)
+        match solved {
+            .Ok(v) => {
+                if v { changed = true }
+            },
+            .Err(err) => {
+                let msg = "Could not solve/cache Blood simulation frames: ${err.message}"
+                let ce = match err.status {
+                    .InvalidArgument => ba_commands.jv.err_state_hint(msg, "Check the simulation frame range and emitter settings."),
+                    _ => ba_commands.jv.err_internal(msg),
+                }
+                return .Err(ce)
+            },
+        }
+    }
+    match materialize_frame {
+        .Some(mf) => {
+            st.frame_current = mf.to_i32()
+            if !st.actors.is_empty() {
+                let upd = try act_update_inner(mut st, .None)
+                match upd {
+                    .Ok(_) => {},
+                    .Err(err) => {
+                        return .Err(ba_commands.jv.err_internal("failed to update Blood actors: ${err.message}"))
+                    },
+                }
+                changed = true
+            }
+            if !st.liquids.is_empty() || !st.snows.is_empty() {
+                for li0 in 0u64..st.liquids.len() {
+                    if st.liquids[li0].kind == "jet" {
+                        st.liquids[li0].frames = Map.new<u32, CachedJetSurface>()
+                    }
+                }
+                let skip_liquids = !allow_solve && lp_prepare_can_skip_liquid(st)
+                if !skip_liquids {
+                    match engine_materialize_overlay_classified(mut st, mf) {
+                        .Ok(did) => {
+                            if did { changed = true }
+                        },
+                        .Err((kind, err)) => {
+                            let msg = "failed to materialize Blood fluid overlay at frame ${mf}: ${err}"
+                            let ce = match kind {
+                                .InvalidState => ba_commands.jv.err_state_hint(
+                                    msg,
+                                    "Check that the fluid cache files are intact and that the requested frame is inside the cached sequence range.",
+                                ),
+                                .Internal => ba_commands.jv.err_internal(msg),
+                            }
+                            return .Err(ce)
+                        },
+                    }
+                }
+            }
+            if !st.snows.is_empty() {
+                let skip_snow = !allow_solve && lp_prepare_can_skip_snow(st)
+                if !skip_snow {
+                    let snowed = try engine_materialize_snow_overlay(mut st, mf)
+                    match snowed {
+                        .Ok(did) => {
+                            if did { changed = true }
+                        },
+                        .Err(err) => {
+                            let msg = "failed to materialize Blood snow overlay at frame ${mf}: ${err.message}"
+                            let ce = match err.status {
+                                .InvalidArgument => ba_commands.jv.err_state_hint(
+                                    msg,
+                                    "Check that the snow cache files exist for the requested frame.",
+                                ),
+                                .Io => ba_commands.jv.err_state_hint(
+                                    msg,
+                                    "Check that the snow cache files exist for the requested frame.",
+                                ),
+                                _ => ba_commands.jv.err_internal(msg),
+                            }
+                            return .Err(ce)
+                        },
+                    }
+                }
+            }
+            if !st.garments.is_empty() {
+                let dressed = try engine_dress_garments_live(mut st, mf)
+                match dressed {
+                    .Ok(did) => {
+                        if did { changed = true }
+                    },
+                    .Err(err) => {
+                        let msg = "failed to dress Blood garments at frame ${mf}: ${err.message}"
+                        let ce = match err.status {
+                            .InvalidArgument => ba_commands.jv.err_state_hint(msg, "Check that the garment cache files are intact."),
+                            .Io => ba_commands.jv.err_state_hint(msg, "Check that the garment cache files are intact."),
+                            _ => ba_commands.jv.err_internal(msg),
+                        }
+                        return .Err(ce)
+                    },
+                }
+            }
+        },
+        .None => {},
+    }
+    if changed {
+        lp_prepare_strip_frame_caches(mut st)
+        let specs_after = sim_specs_encode_scene(st)
+        match apply_scene_to_cmd_engine(st, mut e) {
+            .Ok(_) => {
+                sim_specs_store_engine(mut e, specs_after)
+            },
+            .Err(err) => {
+                return .Err(ba_commands.jv.err_internal("failed to apply Blood scene: ${err}"))
+            },
+        }
+    }
+    .Ok(changed)
+}
+
+priv fn lp_prepare_strip_frame_caches(mut st: SceneState) {
+    for i in 0u64..st.snows.len() {
+        st.snows[i].frame_meshes = Map.new<u32, FluidMesh>()
+        st.snows[i].frame_bytes = Map.new<u32, Vec<u8>>()
+    }
+    for i in 0u64..st.liquids.len() {
+        st.liquids[i].frames = Map.new<u32, CachedJetSurface>()
+    }
+}
+
+priv fn lp_prepare_has_uncacheable_liquid(st: SceneState) -> bool {
+    for i in 0u64..st.liquids.len() {
+        if st.liquids[i].kind != "jet" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lp_prepare_has_jet_liquid(st: SceneState) -> bool {
+    for i in 0u64..st.liquids.len() {
+        if st.liquids[i].kind == "jet" {
+            return true
+        }
+    }
+    false
+}
+
+pub layer PluginSvcLive: ba_commands.svc.host.PluginSvc needs {
+    ba_farm.FarmOs,
+    FfiOs,
+    ba_host.HostOs,
+    std.sys.Fs,
+    std.sys.Env,
+    ba_core.CoreOs,
+    ba_ext.ExtOs,
+    graphics.gpu.Gpu,
+} {
+    fn supports_dlopen() -> bool {
+        lp_supports_dlopen()
+    }
+    fn direct_abi_tag() -> str {
+        lp_direct_abi_tag()
+    }
+    fn exec_plugin(
+        mut e: ba_commands.dom.NativeEngine,
+        req: ba_commands.svc.types.PluginExecReq,
+    ) -> Result<ba_commands.svc.types.PluginExecResp, ba_protocol.CommandError> {
+        lp_exec_plugin(mut e, req)
+    }
+    fn prepare_render_frames(
+        mut e: ba_commands.dom.NativeEngine,
+        frames: [u32],
+        materialize_frame: Option<u32>,
+        allow_solve: bool,
+    ) -> Result<bool, ba_protocol.CommandError> {
+        let sim_bound = match e.doc.extra_props.get_cloned("__ba_sim_bound".clone()) {
+            .Some(.Bool { value }) => value,
+            _ => false,
+        }
+        if sim_bound && !lp_prepare_doc_has_actors(e.doc) {
+            return .Ok(false)
+        }
+        if !lp_prepare_has_live_aux(e) {
+            return .Ok(false)
+        }
+        provide { ExtBackendLive, SimFrameSvcLive } {
+            lp_prepare_render_frames_inner(mut e, frames, materialize_frame, allow_solve)
+        }
+    }
+}

@@ -1,0 +1,2085 @@
+// Behavioral tests for bytes_util, path_util, math_util, json_util, img_io,
+// csg provenance and os helpers.
+namespace ba_core.t_core_util
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn tcu_near32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn tcu_near64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn tcu_rel32(a: f32, b: f32, rel: f32) -> bool {
+    std.f32.abs(a - b) <= rel * std.f32.abs(b) + 1e-7f32
+}
+
+priv fn tcu_pix_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0u64] == b[0u64] && a[1u64] == b[1u64] && a[2u64] == b[2u64] && a[3u64] == b[3u64]
+}
+
+priv fn tcu_pix_near(a: [f32; 4], b: [f32; 4], eps: f32) -> bool {
+    tcu_near32(a[0u64], b[0u64], eps)
+        && tcu_near32(a[1u64], b[1u64], eps)
+        && tcu_near32(a[2u64], b[2u64], eps)
+        && tcu_near32(a[3u64], b[3u64], eps)
+}
+
+priv fn tcu_vec3_near(a: math.Vec3, b: math.Vec3, eps: f32) -> bool {
+    tcu_near32(a.x, b.x, eps) && tcu_near32(a.y, b.y, eps) && tcu_near32(a.z, b.z, eps)
+}
+
+priv fn tcu_mat3_near(a: math.Mat3, b: math.Mat3, eps: f32) -> bool {
+    tcu_vec3_near(a.x_axis, b.x_axis, eps)
+        && tcu_vec3_near(a.y_axis, b.y_axis, eps)
+        && tcu_vec3_near(a.z_axis, b.z_axis, eps)
+}
+
+priv fn tcu_mat4_near(a: math.Mat4, b: math.Mat4, eps: f32) -> bool {
+    let ca = ba_core.mat4_to_cols16(a)
+    let cb = ba_core.mat4_to_cols16(b)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if !tcu_near32(ca[i], cb[i], eps) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tcu_quat_rot_near(a: math.Quat, b: math.Quat, eps: f32) -> bool {
+    tcu_mat3_near(math.Quat.to_mat3(a), math.Quat.to_mat3(b), eps)
+}
+
+priv fn tcu_opt_u64_eq(o: Option<u64>, want: u64) -> bool {
+    match o {
+        .Some(v) => v == want
+        .None => false
+    }
+}
+
+priv fn tcu_opt_u32_eq(o: Option<u32>, want: u32) -> bool {
+    match o {
+        .Some(v) => v == want
+        .None => false
+    }
+}
+
+priv fn tcu_opt_i64_eq(o: Option<i64>, want: i64) -> bool {
+    match o {
+        .Some(v) => v == want
+        .None => false
+    }
+}
+
+priv fn tcu_opt_u16_eq(o: Option<u16>, want: u16) -> bool {
+    match o {
+        .Some(v) => v == want
+        .None => false
+    }
+}
+
+priv fn tcu_opt_str_eq(o: Option<str>, want: str) -> bool {
+    match o {
+        .Some(v) => v == want
+        .None => false
+    }
+}
+
+priv fn tcu_fmt_is(opt: Option<ba_core.img_io.ImgFormat>, want: ba_core.img_io.ImgFormat) -> bool {
+    match opt {
+        .Some(f) => f == want
+        .None => false
+    }
+}
+
+priv fn tcu_decode_ok(move r: Result<Vec<u8>, ba_core.Error>) -> Vec<u8> {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+priv fn tcu_hash_res(r: Result<[u8; 32], ba_core.Error>) -> [u8; 32] {
+    match r {
+        .Ok(h) => h,
+        .Err(_) => [0u8; 32],
+    }
+}
+
+priv fn tcu_id_res(r: Result<[u8; 16], ba_core.Error>) -> [u8; 16] {
+    match r {
+        .Ok(h) => h,
+        .Err(_) => [0u8; 16],
+    }
+}
+
+priv fn tcu_bytes_str(v: Vec<u8>) -> str {
+    ba_core.str_from_utf8_lossy(v.view_of())
+}
+
+priv fn tcu_f32_vec(xs: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn tcu_f32x4_vec(items: [[f32; 4]]) -> Vec<[f32; 4]> {
+    let out = Vec.with_capacity<[f32; 4]>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(items[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn tcu_jget(v: std.json.Value, key: str) -> std.json.Value {
+    match ba_core.j_get(v, key) {
+        .Some(x) => x,
+        .None => ba_core.j_null(),
+    }
+}
+
+priv fn tcu_jat(v: std.json.Value, idx: u64) -> std.json.Value {
+    match ba_core.j_at(v, idx) {
+        .Some(x) => x,
+        .None => ba_core.j_null(),
+    }
+}
+
+priv fn tcu_jstr(v: std.json.Value, key: str) -> str {
+    match ba_core.j_get_str(v, key) {
+        .Some(x) => x,
+        .None => "<missing>",
+    }
+}
+
+priv fn tcu_jbool(v: std.json.Value, key: str, want: bool) -> bool {
+    match ba_core.j_get_bool(v, key) {
+        .Some(x) => x == want,
+        .None => false,
+    }
+}
+
+priv fn tcu_ji64(v: std.json.Value, key: str) -> i64 {
+    match ba_core.j_get_i64(v, key) {
+        .Some(x) => x,
+        .None => 777777i64,
+    }
+}
+
+priv fn tcu_ju64(v: std.json.Value, key: str) -> u64 {
+    match ba_core.j_get_u64(v, key) {
+        .Some(x) => x,
+        .None => 777777u64,
+    }
+}
+
+priv fn tcu_jf64(v: std.json.Value, key: str) -> f64 {
+    match ba_core.j_get_f64(v, key) {
+        .Some(x) => x,
+        .None => 777777.0f64,
+    }
+}
+
+priv fn tcu_val_i64(v: std.json.Value) -> i64 {
+    match v.as_i64() {
+        .Some(x) => x,
+        .None => 777777i64,
+    }
+}
+
+priv fn tcu_val_f64(v: std.json.Value) -> f64 {
+    match v.as_f64() {
+        .Some(x) => x,
+        .None => 777777.0f64,
+    }
+}
+
+priv fn tcu_val_str(v: std.json.Value) -> str {
+    match v.as_str() {
+        .Some(x) => x,
+        .None => "<not-str>",
+    }
+}
+
+priv fn tcu_val_bool_is(v: std.json.Value, want: bool) -> bool {
+    match v.as_bool() {
+        .Some(x) => x == want,
+        .None => false,
+    }
+}
+
+priv fn tcu_exr_sample(lv: ba_core.img_io.ExrLayerF32, chan: str, idx: u64) -> f32 {
+    let i: u64 = 0u64
+    while i < lv.channels.len() {
+        let c = lv.channels[i]
+        if c.name == chan {
+            return c.samples[idx]
+        }
+        i += 1u64
+    }
+    -99999.0f32
+}
+
+priv fn tcu_exr_layer_idx(layers: Vec<ba_core.img_io.ExrLayerF32>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < layers.len() {
+        let lv = layers[i]
+        if lv.name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tcu_exr_has_channel(lv: ba_core.img_io.ExrLayerF32, chan: str) -> bool {
+    let i: u64 = 0u64
+    while i < lv.channels.len() {
+        let c = lv.channels[i]
+        if c.name == chan {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn tcu_temp(prefix: str) -> Result<str, ba_core.Error> needs { std.sys.Env, ba_core.CoreOs } {
+    let full = ba_core.path_join(ba_core.path_temp_dir(), prefix)
+    ba_core.os_mkdtemp(full)
+}
+
+// ---------------------------------------------------------------------------
+// bytes_util tests
+// ---------------------------------------------------------------------------
+
+test "bytes wrapping arithmetic enters wrap at signed and unsigned bounds" {
+    assert ba_core.wrap_add_u32(std.u32.MAX, 1u32) == 0u32
+    assert ba_core.wrap_sub_u32(0u32, 1u32) == std.u32.MAX
+    assert ba_core.wrap_mul_u32(65536u32, 65536u32) == 0u32
+    assert ba_core.wrap_add_u32(0xffff_fff0u32, 0x20u32) == 0x10u32
+    assert ba_core.wrap_add_u64(std.u64.MAX, 1u64) == 0u64
+    assert ba_core.wrap_sub_u64(0u64, 1u64) == std.u64.MAX
+    assert ba_core.wrap_mul_u64(std.u64.MAX, 2u64) == std.u64.MAX - 1u64
+    assert ba_core.wrap_mul_u64(0x1_0000_0000u64, 0x1_0000_0000u64) == 0u64
+    assert ba_core.wrap_add_i32(std.i32.MAX, 1i32) == std.i32.MIN
+    assert ba_core.wrap_sub_i32(std.i32.MIN, 1i32) == std.i32.MAX
+    assert ba_core.wrap_mul_i32(-1i32, std.i32.MIN) == std.i32.MIN
+    assert ba_core.wrap_add_i64(std.i64.MAX, 1i64) == std.i64.MIN
+    assert ba_core.wrap_sub_i64(std.i64.MIN, 1i64) == std.i64.MAX
+    assert ba_core.wrap_mul_i64(-1i64, std.i64.MIN) == std.i64.MIN
+    assert ba_core.wrap_mul_i64(0x1_0000_0000i64, 0x1_0000_0000i64) == 0i64
+}
+
+test "bytes rotates and masked shifts wrap widths" {
+    assert ba_core.rotl_u32(0x1234_5678u32, 8u32) == 0x3456_7812u32
+    assert ba_core.rotr_u32(0x3456_7812u32, 8u32) == 0x1234_5678u32
+    assert ba_core.rotl_u32(0x8000_0000u32, 1u32) == 1u32
+    assert ba_core.rotl_u32(0x1234_5678u32, 32u32) == 0x1234_5678u32
+    assert ba_core.rotl_u64(1u64, 63u64) == 0x8000_0000_0000_0000u64
+    assert ba_core.rotr_u64(0x8000_0000_0000_0000u64, 63u64) == 1u64
+    assert ba_core.rotl_u64(0x0123_4567_89ab_cdefu64, 64u64) == 0x0123_4567_89ab_cdefu64
+    assert ba_core.shl_u32_wrap(1u32, 32u32) == 1u32
+    assert ba_core.shl_u32_wrap(1u32, 33u32) == 2u32
+    assert ba_core.shr_u32_wrap(0x8000_0000u32, 31u32) == 1u32
+    assert ba_core.shl_u64_wrap(1u64, 64u64) == 1u64
+    assert ba_core.shl_u64_wrap(1u64, 63u64) == 0x8000_0000_0000_0000u64
+    assert ba_core.shr_u64_wrap(0x8000_0000_0000_0000u64, 64u64) == 0x8000_0000_0000_0000u64
+}
+
+test "bytes checked arithmetic reports overflow" {
+    assert ba_core.checked_add_u64(std.u64.MAX, 1u64).is_none()
+    assert tcu_opt_u64_eq(ba_core.checked_add_u64(std.u64.MAX - 1u64, 1u64), std.u64.MAX)
+    assert ba_core.checked_sub_u64(0u64, 1u64).is_none()
+    assert tcu_opt_u64_eq(ba_core.checked_sub_u64(5u64, 5u64), 0u64)
+    assert ba_core.checked_mul_u64(std.u64.MAX, 2u64).is_none()
+    assert tcu_opt_u64_eq(ba_core.checked_mul_u64(0xffff_ffffu64, 0xffff_ffffu64), 0xffff_fffe_0000_0001u64)
+    assert ba_core.checked_add_u32(std.u32.MAX, 1u32).is_none()
+    assert tcu_opt_u32_eq(ba_core.checked_add_u32(std.u32.MAX - 3u32, 3u32), std.u32.MAX)
+    assert ba_core.checked_mul_u32(65536u32, 65536u32).is_none()
+    assert tcu_opt_u32_eq(ba_core.checked_mul_u32(1000u32, 1000u32), 1_000_000u32)
+    assert ba_core.checked_add_i64(std.i64.MAX, 1i64).is_none()
+    assert tcu_opt_i64_eq(ba_core.checked_add_i64(std.i64.MAX - 1i64, 1i64), std.i64.MAX)
+    assert ba_core.checked_sub_i64(std.i64.MIN, 1i64).is_none()
+    assert ba_core.checked_sub_i64(0i64, std.i64.MIN).is_none()
+    assert ba_core.checked_mul_i64(std.i64.MIN, -1i64).is_none()
+    assert tcu_opt_i64_eq(ba_core.checked_mul_i64(1000i64, 1000i64), 1_000_000i64)
+}
+
+test "bytes saturating arithmetic align_up and div_ceil" {
+    assert ba_core.sat_add_u64(std.u64.MAX, 10u64) == std.u64.MAX
+    assert ba_core.sat_sub_u64(0u64, 1u64) == 0u64
+    assert ba_core.sat_add_u64(2u64, 3u64) == 5u64
+    assert ba_core.sat_sub_u64(10u64, 4u64) == 6u64
+    assert ba_core.sat_add_u32(std.u32.MAX, 1u32) == std.u32.MAX
+    assert ba_core.sat_sub_u32(0u32, 5u32) == 0u32
+    assert ba_core.sat_add_i32(std.i32.MAX, 1i32) == std.i32.MAX
+    assert ba_core.sat_sub_i32(std.i32.MIN, 1i32) == std.i32.MIN
+    assert ba_core.sat_add_i32(-5i32, 2i32) == -3i32
+
+    assert tcu_opt_u64_eq(ba_core.align_up_u64(0u64, 16u64), 0u64)
+    assert tcu_opt_u64_eq(ba_core.align_up_u64(1u64, 16u64), 16u64)
+    assert tcu_opt_u64_eq(ba_core.align_up_u64(16u64, 16u64), 16u64)
+    assert tcu_opt_u64_eq(ba_core.align_up_u64(17u64, 16u64), 32u64)
+    assert tcu_opt_u64_eq(ba_core.align_up_u64(std.u64.MAX - 7u64, 8u64), std.u64.MAX - 7u64)
+    assert ba_core.align_up_u64(std.u64.MAX - 6u64, 8u64).is_none()
+    assert ba_core.align_up_u64(5u64, 0u64).is_none()
+    assert ba_core.align_up_u64(5u64, 3u64).is_none()
+    assert ba_core.align_up_u64(5u64, std.u64.MAX).is_none()
+    assert tcu_opt_u64_eq(ba_core.align_up_u64(7u64, 1u64), 7u64)
+
+    assert ba_core.div_ceil_u64(0u64, 5u64) == 0u64
+    assert ba_core.div_ceil_u64(1u64, 5u64) == 1u64
+    assert ba_core.div_ceil_u64(5u64, 5u64) == 1u64
+    assert ba_core.div_ceil_u64(6u64, 5u64) == 2u64
+    assert ba_core.div_ceil_u64(10u64, 0u64) == 0u64
+    assert ba_core.div_ceil_u32(0u32, 7u32) == 0u32
+    assert ba_core.div_ceil_u32(8u32, 7u32) == 2u32
+    assert ba_core.div_ceil_u32(7u32, 7u32) == 1u32
+    assert ba_core.div_ceil_u32(8u32, 0u32) == 0u32
+}
+
+test "bytes little and big endian load store push round trip" {
+    let out = Vec.with_capacity<u8>(64u64)
+    ba_core.push_u16_le(mut out, 0x1234u16)
+    assert out.len() == 2u64
+    assert out[0u64] == 0x34u8 && out[1u64] == 0x12u8
+    ba_core.push_i16_le(mut out, -2i16)
+    assert out[2u64] == 0xfeu8 && out[3u64] == 0xffu8
+    ba_core.push_u32_le(mut out, 0x89ab_cdefu32)
+    assert out[4u64] == 0xefu8 && out[5u64] == 0xcdu8 && out[6u64] == 0xabu8 && out[7u64] == 0x89u8
+    ba_core.push_i32_le(mut out, -1i32)
+    assert out[8u64] == 0xffu8 && out[11u64] == 0xffu8
+    ba_core.push_u64_le(mut out, 0x0102_0304_0506_0708u64)
+    assert out[12u64] == 0x08u8 && out[19u64] == 0x01u8
+    ba_core.push_i64_le(mut out, -2i64)
+    assert out[20u64] == 0xfeu8 && out[21u64] == 0xffu8 && out[27u64] == 0xffu8
+    ba_core.push_f32_le(mut out, 1.5f32)
+    assert out[28u64] == 0x00u8 && out[29u64] == 0x00u8 && out[30u64] == 0xc0u8 && out[31u64] == 0x3fu8
+    ba_core.push_f64_le(mut out, -2.25f64)
+    assert out[32u64] == 0x00u8 && out[38u64] == 0x02u8 && out[39u64] == 0xc0u8
+    ba_core.push_bytes(mut out, b"AB")
+    ba_core.push_zeros(mut out, 3u64)
+    assert out.len() == 45u64
+    assert out[40u64] == 65u8 && out[41u64] == 66u8 && out[42u64] == 0u8 && out[44u64] == 0u8
+
+    let bytes = out
+    assert ba_core.load_u16_le(bytes, 0u64) == 0x1234u16
+    assert ba_core.load_i16_le(bytes, 2u64) == -2i16
+    assert ba_core.load_u32_le(bytes, 4u64) == 0x89ab_cdefu32
+    assert ba_core.load_i32_le(bytes, 8u64) == -1i32
+    assert ba_core.load_u64_le(bytes, 12u64) == 0x0102_0304_0506_0708u64
+    assert ba_core.load_i64_le(bytes, 20u64) == -2i64
+    assert ba_core.load_f32_le(bytes, 28u64) == 1.5f32
+    assert ba_core.load_f64_le(bytes, 32u64) == -2.25f64
+
+    let be: [u8; 6] = [0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9au8, 0xbcu8]
+    assert ba_core.load_u16_be(be, 0u64) == 0x1234u16
+    assert ba_core.load_u32_be(be, 2u64) == 0x5678_9abcu32
+
+    let arr: [u8; 12] = [0u8; 12]
+    ba_core.store_f32_le(mut arr, 0u64, 2.5f32)
+    ba_core.store_f64_le(mut arr, 4u64, -0.125f64)
+    assert ba_core.load_f32_le(arr, 0u64) == 2.5f32
+    assert ba_core.load_f64_le(arr, 4u64) == -0.125f64
+    let arr2: [u8; 8] = [0u8; 8]
+    ba_core.store_u32_le(mut arr2, 0u64, 0xdead_beefu32)
+    ba_core.store_u32_le(mut arr2, 4u64, 0x0102_0304u32)
+    assert ba_core.load_u32_le(arr2, 0u64) == 0xdead_beefu32
+    assert ba_core.load_u32_le(arr2, 4u64) == 0x0102_0304u32
+    let arr3: [u8; 8] = [0u8; 8]
+    ba_core.store_u64_le(mut arr3, 0u64, 0x1122_3344_5566_7788u64)
+    assert ba_core.load_u64_le(arr3, 0u64) == 0x1122_3344_5566_7788u64
+    assert arr3[0u64] == 0x88u8 && arr3[7u64] == 0x11u8
+
+    let short: [u8; 3] = [1u8, 2u8, 3u8]
+    assert tcu_opt_u16_eq(ba_core.try_load_u16_le(short, 0u64), 0x0201u16)
+    assert ba_core.try_load_u16_le(short, 2u64).is_none()
+    assert ba_core.try_load_u16_le(short, 4u64).is_none()
+    assert ba_core.try_load_u32_le(short, 0u64).is_none()
+    assert ba_core.try_load_u64_le(short, 0u64).is_none()
+    assert ba_core.try_load_i32_le(short, 0u64).is_none()
+    assert ba_core.try_load_f32_le(short, 0u64).is_none()
+    assert ba_core.try_load_f64_le(short, 0u64).is_none()
+    let empty = Vec.new<u8>()
+    assert ba_core.try_load_u16_le(empty.view_of(), 0u64).is_none()
+
+    assert ba_core.bytes_starts_with(bytes.view_of(), b"\x34\x12\xfe\xff")
+    assert ba_core.bytes_ends_with(bytes.view_of(), b"AB\x00\x00\x00")
+    assert ba_core.bytes_eq(b"abc", b"abc")
+    assert !ba_core.bytes_eq(b"abc", b"abd")
+    let copy = ba_core.bytes_slice_to_vec(bytes.view_of())
+    assert copy.len() == bytes.len()
+    assert ba_core.bytes_eq(copy.view_of(), bytes.view_of())
+}
+
+test "bytes hex and base64 round trip with error rejection" {
+    let ab: [u8; 2] = [171u8, 205u8]
+    assert ba_core.hex_encode_lower(ab) == "abcd"
+    let id_bytes: [u8; 16] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+    let id_hex = ba_core.id_to_hex(id_bytes)
+    assert id_hex == "000102030405060708090a0b0c0d0e0f"
+    let id_back = tcu_id_res(ba_core.hex_to_id(id_hex))
+    assert id_back[0u64] == 0u8 && id_back[5u64] == 5u8 && id_back[15u64] == 15u8
+    let id_back2 = tcu_id_res(ba_core.hex_decode_16(id_hex))
+    assert id_back2[10u64] == 10u8
+    assert ba_core.hex_to_id("00").is_err()
+    assert ba_core.hex_to_id("zz000000000000000000000000000000").is_err()
+    assert ba_core.hex_decode_16("0000000000000000000000000000000g").is_err()
+
+    let hash_bytes: [u8; 32] = [
+        0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8,
+        0x88u8, 0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8,
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8,
+        0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xbau8, 0xdcu8, 0xfeu8,
+    ]
+    let hash_hex = ba_core.hash_to_hex(hash_bytes)
+    assert hash_hex.len() == 64u64
+    let hash_back = tcu_hash_res(ba_core.hex_to_hash(hash_hex))
+    assert hash_back[0u64] == 0x00u8 && hash_back[16u64] == 0x01u8 && hash_back[31u64] == 0xfeu8
+    assert ba_core.hex_to_hash("00").is_err()
+    assert ba_core.hex_decode_32("g000000000000000000000000000000000000000000000000000000000000000").is_err()
+
+    let src: [u8; 64] = [
+        7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8,
+        23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let id_part = ba_core.id_from_slice(src, 6u64)
+    assert id_part[0u64] == 13u8 && id_part[15u64] == 28u8
+    let hash_part = ba_core.hash_from_slice(src, 4u64)
+    assert hash_part[0u64] == 11u8 && hash_part[15u64] == 26u8 && hash_part[16u64] == 27u8
+
+    let empty = Vec.new<u8>()
+    assert ba_core.base64_encode(empty.view_of()) == ""
+    let foobar: [u8; 6] = [102u8, 111u8, 111u8, 98u8, 97u8, 114u8]
+    assert ba_core.base64_encode(foobar) == "Zm9vYmFy"
+    let dec_foo = tcu_decode_ok(ba_core.base64_decode("Zm9vYmFy"))
+    assert ba_core.bytes_eq(dec_foo.view_of(), b"foobar")
+    let dec_empty = tcu_decode_ok(ba_core.base64_decode(""))
+    assert dec_empty.len() == 0u64
+    assert ba_core.base64_decode("!!!").is_err()
+    assert ba_core.base64_decode("a").is_err()
+
+    let all = Vec.with_capacity<u8>(256u64)
+    let vi: u32 = 0u32
+    while vi < 256u32 {
+        all.push(vi.to_u8())
+        vi += 1u32
+    }
+    let enc = ba_core.base64_encode(all.view_of())
+    let dec_all = tcu_decode_ok(ba_core.base64_decode(enc))
+    assert dec_all.len() == 256u64
+    let check_i: u64 = 0u64
+    while check_i < 256u64 {
+        assert dec_all[check_i] == check_i.to_u8()
+        check_i += 1u64
+    }
+    let one: [u8; 1] = [0xffu8]
+    let two: [u8; 2] = [0xffu8, 0xeeu8]
+    let d1 = tcu_decode_ok(ba_core.base64_decode(ba_core.base64_encode(one)))
+    assert d1.len() == 1u64 && d1[0u64] == 255u8
+    let d2 = tcu_decode_ok(ba_core.base64_decode(ba_core.base64_encode(two)))
+    assert d2.len() == 2u64 && d2[0u64] == 255u8 && d2[1u64] == 238u8
+}
+
+test "bytes blake3 known vector prefix and determinism" {
+    let empty = Vec.new<u8>()
+    let h_empty = ba_core.blake3_32(empty.view_of())
+    let hex_empty = ba_core.hash_to_hex(h_empty)
+    assert hex_empty == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    let id_empty = ba_core.id_to_hex(ba_core.blake3_16(empty.view_of()))
+    assert id_empty == "af1349b9f5f9a1a6a0404dea36dcc949"
+    let back = tcu_hash_res(ba_core.hex_to_hash(hex_empty))
+    assert ba_core.hash_to_hex(back) == hex_empty
+    let abc = Vec.with_capacity<u8>(3u64)
+    abc.push_bytes(b"abc")
+    let h_abc = ba_core.blake3_32(abc.view_of())
+    let h_abc2 = ba_core.blake3_32(abc.view_of())
+    assert ba_core.hash_to_hex(h_abc) == ba_core.hash_to_hex(h_abc2)
+    assert ba_core.hash_to_hex(h_abc) != hex_empty
+    let p16 = ba_core.blake3_16(abc.view_of())
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert p16[i] == h_abc[i]
+        i += 1u64
+    }
+    let abd = Vec.with_capacity<u8>(3u64)
+    abd.push_bytes(b"abd")
+    assert ba_core.hash_to_hex(ba_core.blake3_32(abd.view_of())) != ba_core.hash_to_hex(h_abc)
+    let long = Vec.with_capacity<u8>(1024u64)
+    let k: u64 = 0u64
+    while k < 1024u64 {
+        long.push((k & 255u64).to_u8())
+        k += 1u64
+    }
+    let hl = ba_core.blake3_32(long.view_of())
+    let hl2 = ba_core.blake3_32(long.view_of())
+    assert ba_core.hash_to_hex(hl) == ba_core.hash_to_hex(hl2)
+    assert ba_core.hash_to_hex(hl) != hex_empty
+}
+
+test "bytes f16 conversion handles zero subnormal ties max inf and nan" {
+    assert std.f32.to_bits(ba_core.f16_to_f32(0x0000u16)) == 0u32
+    assert std.f32.to_bits(ba_core.f16_to_f32(0x8000u16)) == 0x8000_0000u32
+    assert ba_core.f16_to_f32(0x3c00u16) == 1.0f32
+    assert ba_core.f16_to_f32(0xc300u16) == -3.5f32
+    assert ba_core.f16_to_f32(0x7bffu16) == 65504.0f32
+    assert ba_core.f16_to_f32(0x0400u16) == 6.1035156e-5f32
+    assert ba_core.f16_to_f32(0x0001u16) == 5.9604645e-8f32
+    assert tcu_near32(ba_core.f16_to_f32(0x03ffu16), 6.097555e-5f32, 1e-9f32)
+    assert std.f32.is_infinite(ba_core.f16_to_f32(0x7c00u16))
+    assert std.f32.to_bits(ba_core.f16_to_f32(0x7c00u16)) == 0x7f80_0000u32
+    assert std.f32.to_bits(ba_core.f16_to_f32(0xfc00u16)) == 0xff80_0000u32
+    assert std.f32.is_nan(ba_core.f16_to_f32(0x7e00u16))
+    assert std.f32.is_nan(ba_core.f16_to_f32(0x7c01u16))
+
+    assert ba_core.f32_to_f16(0.0f32) == 0x0000u16
+    assert ba_core.f32_to_f16(-0.0f32) == 0x8000u16
+    assert ba_core.f32_to_f16(1.0f32) == 0x3c00u16
+    assert ba_core.f32_to_f16(-3.5f32) == 0xc300u16
+    assert ba_core.f32_to_f16(65504.0f32) == 0x7bffu16
+    assert ba_core.f32_to_f16(65536.0f32) == 0x7c00u16
+    assert ba_core.f32_to_f16(-1.0e10f32) == 0xfc00u16
+    assert std.f32.is_infinite(ba_core.f16_to_f32(ba_core.f32_to_f16(std.f32.INFINITY)))
+    let nb = ba_core.f32_to_f16(std.f32.NAN)
+    assert (nb & 0x7c00u16) == 0x7c00u16
+    assert (nb & 0x03ffu16) != 0u16
+
+    let t24 = 1.0f32 / 16_777_216.0f32
+    let t25 = t24 / 2.0f32
+    assert ba_core.f32_to_f16(t24) == 0x0001u16
+    assert ba_core.f32_to_f16(t25) == 0x0000u16
+    assert ba_core.f32_to_f16(t25 * 3.0f32) == 0x0002u16
+    assert ba_core.f16_to_f32(0x0001u16) == t24
+
+    let tie_even = 1.0f32 + 1.0f32 / 2048.0f32
+    let tie_odd = 1.0f32 + 3.0f32 / 2048.0f32
+    assert ba_core.f32_to_f16(tie_even) == 0x3c00u16
+    assert ba_core.f32_to_f16(tie_odd) == 0x3c02u16
+    assert ba_core.f32_to_f16(-tie_even) == 0xbc00u16
+    assert ba_core.f32_to_f16(-tie_odd) == 0xbc02u16
+
+    let hs: [u16; 8] = [0x0000u16, 0x0001u16, 0x03ffu16, 0x0400u16, 0x3c00u16, 0xc200u16, 0x7bffu16, 0x7c00u16]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert ba_core.f32_to_f16(ba_core.f16_to_f32(hs[i])) == hs[i]
+        i += 1u64
+    }
+}
+
+test "bytes float and u32 slice packing round trip" {
+    let xs: [f32; 4] = [-0.0f32, 1.5f32, -2.25f32, std.f32.MIN_POSITIVE]
+    let packed = ba_core.f32_slice_to_le_bytes(xs)
+    assert packed.len() == 16u64
+    let back = ba_core.le_bytes_to_f32_vec(packed.view_of())
+    assert back.len() == 4u64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert std.f32.to_bits(back[i]) == std.f32.to_bits(xs[i])
+        i += 1u64
+    }
+    let us: [u32; 4] = [0u32, 1u32, std.u32.MAX, 0x1234_5678u32]
+    let upacked = ba_core.u32_slice_to_le_bytes(us)
+    assert upacked.len() == 16u64
+    let uback = ba_core.le_bytes_to_u32_vec(upacked.view_of())
+    assert uback.len() == 4u64
+    let j: u64 = 0u64
+    while j < 4u64 {
+        assert uback[j] == us[j]
+        j += 1u64
+    }
+    let trip: [f32; 3] = [1.0f32, 2.0f32, -3.5f32]
+    let b3 = ba_core.f32_3_to_le_bytes(trip)
+    assert ba_core.load_f32_le(b3, 0u64) == 1.0f32
+    assert ba_core.load_f32_le(b3, 4u64) == 2.0f32
+    assert ba_core.load_f32_le(b3, 8u64) == -3.5f32
+    let trip2: [f32; 3] = [4.0f32, -5.0f32, 6.5f32]
+    let b3b = ba_core.f32_3_to_le_bytes(trip2)
+    let joined = Vec.with_capacity<u8>(24u64)
+    joined.push_bytes(b3)
+    joined.push_bytes(b3b)
+    let triples = ba_core.le_bytes_to_f32_3_vec(joined.view_of())
+    assert triples.len() == 2u64
+    assert tcu_pix_near([triples[0u64][0u64], triples[0u64][1u64], triples[0u64][2u64], 0.0f32], [1.0f32, 2.0f32, -3.5f32, 0.0f32], 0.0f32)
+    assert triples[1u64][2u64] == 6.5f32
+    let utrip: [u32; 3] = [10u32, 20u32, 30u32]
+    let ub3 = ba_core.u32_3_to_le_bytes(utrip)
+    assert ba_core.load_u32_le(ub3, 4u64) == 20u32
+    let ujoined = Vec.with_capacity<u8>(12u64)
+    ujoined.push_bytes(ub3)
+    let utriples = ba_core.le_bytes_to_u32_3_vec(ujoined.view_of())
+    assert utriples.len() == 1u64
+    assert utriples[0u64][0u64] == 10u32 && utriples[0u64][2u64] == 30u32
+    let padded = Vec.with_capacity<u8>(18u64)
+    padded.push_bytes(upacked)
+    padded.push_bytes(b"xx")
+    let partial = ba_core.le_bytes_to_u32_vec(padded.view_of())
+    assert partial.len() == 4u64
+    assert partial[3u64] == 0x1234_5678u32
+    let empty = Vec.new<u8>()
+    assert ba_core.le_bytes_to_f32_vec(empty.view_of()).len() == 0u64
+    assert ba_core.le_bytes_to_f32_3_vec(empty.view_of()).len() == 0u64
+    assert ba_core.le_bytes_to_u32_3_vec(empty.view_of()).len() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// path_util tests
+// ---------------------------------------------------------------------------
+
+test "path join parent name stem extension with_ext" {
+    assert ba_core.path_join("/a", "b") == "/a/b"
+    assert ba_core.path_join("a", "b/c") == "a/b/c"
+    assert ba_core.path_join3("/a", "b", "c.txt") == "/a/b/c.txt"
+    assert ba_core.path_join("a", "b") == "a/b"
+    assert tcu_opt_str_eq(ba_core.path_parent("/a/b"), "/a")
+    assert tcu_opt_str_eq(ba_core.path_parent("/a"), "/")
+    assert ba_core.path_parent("/").is_none()
+    assert tcu_opt_str_eq(ba_core.path_parent("a/b"), "a")
+    assert tcu_opt_str_eq(ba_core.path_file_name("/a/b.txt"), "b.txt")
+    assert tcu_opt_str_eq(ba_core.path_file_name("/a/"), "a")
+    assert ba_core.path_file_name("/").is_none()
+    assert tcu_opt_str_eq(ba_core.path_file_stem("/a/b.txt"), "b")
+    assert tcu_opt_str_eq(ba_core.path_file_stem("/a/archive.tar.gz"), "archive.tar")
+    assert tcu_opt_str_eq(ba_core.path_file_stem("/a/noext"), "noext")
+    assert tcu_opt_str_eq(ba_core.path_ext("/a/b.tar.gz"), "gz")
+    assert tcu_opt_str_eq(ba_core.path_ext("/a/b.txt"), "txt")
+    assert ba_core.path_ext("/a/noext").is_none()
+    assert tcu_opt_str_eq(ba_core.path_with_ext("/a/b.txt", "md"), "/a/b.md")
+    assert tcu_opt_str_eq(ba_core.path_with_ext("/a/b", "txt"), "/a/b.txt")
+    assert tcu_opt_str_eq(ba_core.path_with_ext("/a/b.tar.gz", ""), "/a/b.tar")
+}
+
+test "path normalize relative containment and absolute detection" {
+    assert ba_core.path_normalize("/a/./b/../c") == "/a/c"
+    assert ba_core.path_normalize("/a//b/./c") == "/a/b/c"
+    assert ba_core.path_normalize("a/./b/../c") == "a/c"
+    assert ba_core.path_relative("/a", "/a/b/c") == "b/c"
+    assert ba_core.path_relative("/a/b", "/a/b/c") == "c"
+    assert ba_core.path_relative("/a/b/c", "/a/d/e") == "../../d/e"
+    assert ba_core.path_is_under("/a/b/c", "/a/b")
+    assert !ba_core.path_is_under("/a/bc", "/a/b")
+    assert !ba_core.path_is_under("/a/b", "/a/b/c")
+    assert ba_core.path_is_abs("/tmp/x")
+    assert ba_core.path_is_abs("/")
+    assert !ba_core.path_is_abs("tmp/x")
+    assert !ba_core.path_is_abs("")
+    assert ba_core.path_is_root("/")
+    assert !ba_core.path_is_root("/a")
+}
+
+test "path split paths icase extension temp dir and separators" {
+    let parts = ba_core.path_split_paths("/usr/bin:/bin:/opt/x")
+    assert parts.len() == 3u64
+    assert parts[0u64] == "/usr/bin"
+    assert parts[1u64] == "/bin"
+    assert parts[2u64] == "/opt/x"
+    assert ba_core.path_has_ext_icase("/a/Photo.JPG", "jpg")
+    assert ba_core.path_has_ext_icase("/a/Photo.JPG", ".JPG")
+    assert !ba_core.path_has_ext_icase("/a/photo.png", "jpg")
+    assert !ba_core.path_has_ext_icase("/a/noext", "jpg")
+    assert !ba_core.path_has_ext_icase("/a/noext", "")
+    assert ba_core.path_to_slash("a\\b\\c") == "a/b/c"
+    assert ba_core.path_sep() == "/"
+    provide { std.sys.Host } {
+        let dir = ba_core.path_temp_dir()
+        assert !dir.is_empty()
+        assert ba_core.path_is_abs(dir)
+        assert ba_core.fs_is_dir(dir)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// math_util tests
+// ---------------------------------------------------------------------------
+
+test "math affine12 matrix round trip transforms points" {
+    let a: [f32; 12] = [
+        2.0f32, 0.0f32, 0.0f32, 5.0f32,
+        0.0f32, 3.0f32, 0.0f32, 6.0f32,
+        0.0f32, 0.0f32, 4.0f32, 7.0f32,
+    ]
+    let m = ba_core.mat4_from_affine12(a)
+    let p = math.Vec4.new(1.0f32, 2.0f32, 3.0f32, 1.0f32)
+    let out = math.Mat4.mul_vec4(m, p)
+    assert tcu_near32(out.x, 7.0f32, 1e-6f32)
+    assert tcu_near32(out.y, 12.0f32, 1e-6f32)
+    assert tcu_near32(out.z, 19.0f32, 1e-6f32)
+    assert tcu_near32(out.w, 1.0f32, 1e-6f32)
+    let tp = math.Mat4.transform_point3(m, ba_core.v3(1.0f32, 2.0f32, 3.0f32))
+    assert tcu_vec3_near(tp, ba_core.v3(7.0f32, 12.0f32, 19.0f32), 1e-6f32)
+    let back = ba_core.mat4_to_affine12(m)
+    let i: u64 = 0u64
+    while i < 12u64 {
+        assert back[i] == a[i]
+        i += 1u64
+    }
+    let rows: [[f32; 4]; 4] = [
+        [1.0f32, 2.0f32, 3.0f32, 4.0f32],
+        [5.0f32, 6.0f32, 7.0f32, 8.0f32],
+        [9.0f32, 10.0f32, 11.0f32, 12.0f32],
+        [13.0f32, 14.0f32, 15.0f32, 16.0f32],
+    ]
+    let rm = ba_core.mat4_from_rows_arr(rows)
+    let rr = ba_core.mat4_to_rows_arr(rm)
+    assert rr[0u64][0u64] == 1.0f32 && rr[0u64][3u64] == 4.0f32
+    assert rr[3u64][0u64] == 13.0f32 && rr[3u64][3u64] == 16.0f32
+    assert ba_core.mat4_is_finite(rm)
+}
+
+test "math mat4 try_inverse invertible and singular" {
+    let scale = ba_core.v3(2.0f32, 3.0f32, 4.0f32)
+    let rot = math.Quat.from_rotation_z(0.7f32)
+    let trans = ba_core.v3(5.0f32, -2.0f32, 1.5f32)
+    let m = ba_core.mat4_from_scale_rotation_translation(scale, rot, trans)
+    let inv_opt = ba_core.mat4_try_inverse(m)
+    assert inv_opt.is_some()
+    let .Some(inv) = inv_opt else { assert false; return }
+    assert tcu_mat4_near(math.Mat4.mul(m, inv), math.Mat4.IDENTITY, 1e-5f32)
+    assert tcu_mat4_near(math.Mat4.mul(inv, m), math.Mat4.IDENTITY, 1e-5f32)
+    let pt = ba_core.v3(1.25f32, -0.5f32, 2.0f32)
+    let world = math.Mat4.transform_point3(m, pt)
+    let back = math.Mat4.transform_point3(inv, world)
+    assert tcu_vec3_near(back, pt, 1e-4f32)
+    let singular = ba_core.mat4_from_scale_rotation_translation(
+        ba_core.v3(1.0f32, 0.0f32, 1.0f32),
+        math.Quat.IDENTITY,
+        ba_core.v3(0.0f32, 0.0f32, 0.0f32)
+    )
+    assert ba_core.mat4_try_inverse(singular).is_none()
+    assert ba_core.mat4_try_inverse(math.Mat4.ZERO).is_none()
+    assert tcu_mat4_near(ba_core.mat4_inverse_or_id(singular), math.Mat4.IDENTITY, 0.0f32)
+}
+
+test "math mat3 normal matrix nonuniform and singular" {
+    let diag_m = ba_core.mat4_from_scale_rotation_translation(
+        ba_core.v3(2.0f32, 4.0f32, 8.0f32),
+        math.Quat.IDENTITY,
+        ba_core.v3(0.0f32, 0.0f32, 0.0f32)
+    )
+    let nm_diag = ba_core.mat3_normal_matrix(diag_m)
+    let want_diag = math.Mat3.from_diagonal(ba_core.v3(0.5f32, 0.25f32, 0.125f32))
+    assert tcu_mat3_near(nm_diag, want_diag, 1e-6f32)
+
+    let rot = math.Quat.from_axis_angle(ba_core.v3(1.0f32, 2.0f32, 0.5f32), 0.8f32)
+    let m = ba_core.mat4_from_scale_rotation_translation(
+        ba_core.v3(2.0f32, 1.0f32, 0.5f32),
+        rot,
+        ba_core.v3(3.0f32, -1.0f32, 2.0f32)
+    )
+    let nm = ba_core.mat3_normal_matrix(m)
+    let rmat = math.Quat.to_mat3(rot)
+    let inv_scale = math.Mat3.from_diagonal(ba_core.v3(0.5f32, 1.0f32, 2.0f32))
+    let want_nm = math.Mat3.mul(rmat, inv_scale)
+    assert tcu_mat3_near(nm, want_nm, 1e-4f32)
+    let lin = ba_core.mat3_from_mat4(m)
+    let tangent = ba_core.v3(0.3f32, 0.5f32, 0.7f32)
+    let normal = ba_core.v3(0.5f32, -0.3f32, 0.0f32)
+    let tt = math.Mat3.mul_vec3(lin, tangent)
+    let nn = math.Mat3.mul_vec3(nm, normal)
+    let dotv = nn.x * tt.x + nn.y * tt.y + nn.z * tt.z
+    assert std.f32.abs(dotv) <= 1e-4f32
+    assert nn.x * nn.x + nn.y * nn.y + nn.z * nn.z > 0.0f32
+    let singular = ba_core.mat4_from_scale_rotation_translation(
+        ba_core.v3(1.0f32, 0.0f32, 1.0f32),
+        math.Quat.IDENTITY,
+        ba_core.v3(0.0f32, 0.0f32, 0.0f32)
+    )
+    assert tcu_mat3_near(ba_core.mat3_normal_matrix(singular), math.Mat3.IDENTITY, 1e-6f32)
+}
+
+test "math srt decompose recompose with rotation reflection and translation" {
+    let scale = ba_core.v3(2.0f32, 3.0f32, 4.0f32)
+    let r1 = math.Quat.from_rotation_z(0.6f32)
+    let r2 = math.Quat.from_rotation_y(-0.4f32)
+    let rot = math.Quat.mul(r1, r2)
+    let trans = ba_core.v3(5.25f32, -2.5f32, 1.75f32)
+    let m = ba_core.mat4_from_scale_rotation_translation(scale, rot, trans)
+    let (s, q, t) = ba_core.mat4_to_scale_rotation_translation(m)
+    assert tcu_vec3_near(s, scale, 1e-4f32)
+    assert tcu_vec3_near(t, trans, 1e-5f32)
+    assert tcu_quat_rot_near(q, rot, 1e-4f32)
+    let re = ba_core.mat4_from_scale_rotation_translation(s, q, t)
+    assert tcu_mat4_near(re, m, 1e-4f32)
+
+    let ident = ba_core.mat4_from_scale_rotation_translation(
+        ba_core.v3(1.0f32, 1.0f32, 1.0f32),
+        math.Quat.IDENTITY,
+        trans
+    )
+    let (si, qi, ti) = ba_core.mat4_to_scale_rotation_translation(ident)
+    assert tcu_vec3_near(si, ba_core.v3(1.0f32, 1.0f32, 1.0f32), 1e-5f32)
+    assert tcu_vec3_near(ti, trans, 1e-5f32)
+    assert tcu_quat_rot_near(qi, math.Quat.IDENTITY, 1e-5f32)
+
+    let refl_scale = ba_core.v3(-2.0f32, 3.0f32, 4.0f32)
+    let refl = ba_core.mat4_from_scale_rotation_translation(refl_scale, math.Quat.IDENTITY, trans)
+    let (rs, rq, rt) = ba_core.mat4_to_scale_rotation_translation(refl)
+    assert tcu_vec3_near(rs, refl_scale, 1e-4f32)
+    assert tcu_vec3_near(rt, trans, 1e-5f32)
+    assert tcu_mat4_near(ba_core.mat4_from_scale_rotation_translation(rs, rq, rt), refl, 1e-4f32)
+}
+
+test "math blender euler all six orders round trip rotation" {
+    let identities: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let sets: [[f32; 3]; 2] = [
+        [0.31f32, -0.47f32, 0.73f32],
+        [-0.82f32, 0.26f32, -0.55f32],
+    ]
+    let order: i32 = 1i32
+    while order <= 6i32 {
+        let qi = ba_core.quat_from_euler_blender(identities, order)
+        assert tcu_quat_rot_near(qi, math.Quat.IDENTITY, 1e-5f32)
+        let ei = ba_core.quat_to_euler_blender(math.Quat.IDENTITY, order)
+        assert std.f32.abs(ei[0u64]) <= 1e-5f32
+        assert std.f32.abs(ei[1u64]) <= 1e-5f32
+        assert std.f32.abs(ei[2u64]) <= 1e-5f32
+        let si: u64 = 0u64
+        while si < 2u64 {
+            let ang = sets[si]
+            let q = ba_core.quat_from_euler_blender(ang, order)
+            assert tcu_near32(math.Quat.length(q), 1.0f32, 1e-4f32)
+            let e2 = ba_core.quat_to_euler_blender(q, order)
+            let q2 = ba_core.quat_from_euler_blender(e2, order)
+            assert tcu_quat_rot_near(q, q2, 1e-4f32)
+            si += 1u64
+        }
+        order += 1i32
+    }
+    let qx = ba_core.quat_from_euler_blender([ba_core.FRAC_PI_2_F32, 0.0f32, 0.0f32], 1i32)
+    let vy = math.Quat.mul_vec3(qx, ba_core.v3(0.0f32, 1.0f32, 0.0f32))
+    assert tcu_vec3_near(vy, ba_core.v3(0.0f32, 0.0f32, 1.0f32), 1e-4f32)
+    let qz = ba_core.quat_from_euler_blender([0.0f32, 0.0f32, ba_core.FRAC_PI_2_F32], 1i32)
+    let vx = math.Quat.mul_vec3(qz, ba_core.v3(1.0f32, 0.0f32, 0.0f32))
+    assert tcu_vec3_near(vx, ba_core.v3(0.0f32, 1.0f32, 0.0f32), 1e-4f32)
+}
+
+test "math rem_euclid negative values and domain guards" {
+    assert ba_core.rem_euclid_i32(-1i32, 3i32) == 2i32
+    assert ba_core.rem_euclid_i32(-5i32, 3i32) == 1i32
+    assert ba_core.rem_euclid_i32(5i32, 3i32) == 2i32
+    assert ba_core.rem_euclid_i32(5i32, -3i32) == 2i32
+    assert ba_core.rem_euclid_i32(std.i32.MIN, 3i32) == 1i32
+    assert ba_core.rem_euclid_i32(7i32, 0i32) == 0i32
+    assert ba_core.rem_euclid_i32(7i32, -1i32) == 0i32
+    assert ba_core.rem_euclid_i32(std.i32.MIN, -1i32) == 0i32
+    assert ba_core.rem_euclid_i64(-1i64, 3i64) == 2i64
+    assert ba_core.rem_euclid_i64(-5i64, 3i64) == 1i64
+    assert ba_core.rem_euclid_i64(5i64, 3i64) == 2i64
+    assert ba_core.rem_euclid_i64(5i64, -3i64) == 2i64
+    assert ba_core.rem_euclid_i64(std.i64.MIN, 3i64) == 1i64
+    assert ba_core.rem_euclid_i64(7i64, 0i64) == 0i64
+    assert ba_core.rem_euclid_i64(7i64, -1i64) == 0i64
+    assert ba_core.rem_euclid_i64(std.i64.MIN, -1i64) == 0i64
+    assert tcu_near32(ba_core.rem_euclid_f32(-1.0f32, 3.0f32), 2.0f32, 1e-6f32)
+    assert tcu_near32(ba_core.rem_euclid_f32(-0.25f32, 1.0f32), 0.75f32, 1e-6f32)
+    assert tcu_near32(ba_core.rem_euclid_f32(5.5f32, 2.0f32), 1.5f32, 1e-6f32)
+    assert tcu_near64(ba_core.rem_euclid_f64(-7.0f64, 3.0f64), 2.0f64, 1e-12f64)
+    assert tcu_near64(ba_core.rem_euclid_f64(-0.25f64, 1.0f64), 0.75f64, 1e-12f64)
+    assert tcu_near64(ba_core.rem_euclid_f64(2.0f64 * ba_core.PI_F64, ba_core.TAU_F64), 0.0f64, 1e-12f64)
+}
+
+test "math clamp nan reversed bounds cmp constants and powi" {
+    assert ba_core.clamp_f32(5.0f32, 0.0f32, 10.0f32) == 5.0f32
+    assert ba_core.clamp_f32(-1.0f32, 0.0f32, 10.0f32) == 0.0f32
+    assert ba_core.clamp_f32(11.0f32, 0.0f32, 10.0f32) == 10.0f32
+    assert std.f32.is_nan(ba_core.clamp_f32(std.f32.NAN, 0.0f32, 10.0f32))
+    assert ba_core.clamp_f32(5.0f32, std.f32.NAN, 10.0f32) == 5.0f32
+    assert ba_core.clamp_f32(5.0f32, 0.0f32, std.f32.NAN) == 5.0f32
+    assert ba_core.clamp_f32(5.0f32, 10.0f32, 0.0f32) == 5.0f32
+    assert ba_core.clamp_f64(-2.0f64, -1.0f64, 1.0f64) == -1.0f64
+    assert std.f64.is_nan(ba_core.clamp_f64(std.f64.NAN, 0.0f64, 1.0f64))
+    assert ba_core.cmp_f32(1.0f32, 2.0f32) == Ordering.Less
+    assert ba_core.cmp_f32(2.0f32, 1.0f32) == Ordering.Greater
+    assert ba_core.cmp_f32(1.0f32, 1.0f32) == Ordering.Equal
+    assert ba_core.cmp_f64(4.0f64, 3.0f64) == Ordering.Greater
+    assert tcu_near32(ba_core.PI_F32, std.f32.PI, 1e-6f32)
+    assert tcu_near32(ba_core.TAU_F32, 2.0f32 * ba_core.PI_F32, 1e-6f32)
+    assert tcu_near32(ba_core.to_radians_f32(180.0f32), ba_core.PI_F32, 1e-4f32)
+    assert tcu_near32(ba_core.to_degrees_f32(ba_core.PI_F32), 180.0f32, 1e-3f32)
+    assert tcu_near32(ba_core.powi_f32(2.0f32, 10i32), 1024.0f32, 0.0f32)
+    assert tcu_near32(ba_core.powi_f32(2.0f32, -3i32), 0.125f32, 0.0f32)
+    assert ba_core.powi_f64(3.0f64, 0i32) == 1.0f64
+    assert tcu_near64(ba_core.powi_f64(2.0f64, 20i32), 1_048_576.0f64, 0.0f64)
+    assert tcu_near32(ba_core.smoothstep_f32(0.0f32, 1.0f32, 0.5f32), 0.5f32, 1e-5f32)
+}
+
+// ---------------------------------------------------------------------------
+// json_util tests
+// ---------------------------------------------------------------------------
+
+test "json build get encode parse pretty bytes round trip" {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push(("name", ba_core.j_str("alice")))
+    pairs.push(("age", ba_core.j_i64(-7i64)))
+    pairs.push(("active", ba_core.j_bool(true)))
+    pairs.push(("score", ba_core.j_f64(12.5f64)))
+    let obj = ba_core.j_obj(move pairs)
+    assert tcu_jstr(obj, "name") == "alice"
+    assert tcu_ji64(obj, "age") == -7i64
+    assert tcu_jbool(obj, "active", true)
+    assert tcu_jf64(obj, "score") == 12.5f64
+    assert ba_core.j_get(obj, "missing").is_none()
+    assert ba_core.j_get_str(obj, "missing").is_none()
+    assert ba_core.j_get_u64(obj, "name").is_none()
+    let keys = ba_core.j_keys(obj)
+    assert keys.len() == 4u64
+    assert keys[0u64] == "name" && keys[1u64] == "age"
+
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(ba_core.j_u64(42u64))
+    items.push(ba_core.j_i32(-9i32))
+    items.push(ba_core.j_str("x"))
+    let arr = ba_core.j_arr(move items)
+    assert tcu_val_i64(tcu_jat(arr, 0u64)) == 42i64
+    assert tcu_val_i64(tcu_jat(arr, 1u64)) == -9i64
+    assert tcu_val_str(tcu_jat(arr, 2u64)) == "x"
+    assert ba_core.j_at(arr, 9u64).is_none()
+    assert ba_core.j_as_vec(arr).len() == 3u64
+
+    let encoded = ba_core.j_encode(obj)
+    assert encoded.len() > 0u64
+    let parsed = ba_core.j_parse(encoded)?
+    assert ba_core.j_eq(parsed, obj)
+    assert tcu_jstr(parsed, "name") == "alice"
+    assert tcu_ji64(parsed, "age") == -7i64
+    assert tcu_jbool(parsed, "active", true)
+    assert tcu_jf64(parsed, "score") == 12.5f64
+    let pretty = ba_core.j_encode_pretty(obj)
+    assert std.text.contains(pretty, "\n")
+    let parsed_p = ba_core.j_parse(pretty)?
+    assert ba_core.j_eq(parsed_p, obj)
+    let raw_bytes = Vec.with_capacity<u8>(encoded.len())
+    raw_bytes.push_str(encoded)
+    let parsed_b = ba_core.j_parse_bytes(raw_bytes.view_of())?
+    assert ba_core.j_eq(parsed_b, obj)
+    assert ba_core.j_parse("{").is_err()
+    assert ba_core.j_parse("tru").is_err()
+    assert ba_core.j_parse_bytes(b"{").is_err()
+    let pairs2 = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    pairs2.push(("a", ba_core.j_f32_3([1.0f32, 2.0f32, 3.0f32])))
+    pairs2.push(("b", ba_core.j_f32_4([1.0f32, 2.0f32, 3.0f32, 4.0f32])))
+    pairs2.push(("c", ba_core.j_f32_2([5.0f32, 6.0f32])))
+    let obj2 = ba_core.j_obj(move pairs2)
+    let arr3 = tcu_jget(obj2, "a")
+    assert tcu_val_f64(tcu_jat(arr3, 2u64)) == 3.0f64
+    let arr4 = tcu_jget(obj2, "b")
+    assert tcu_val_f64(tcu_jat(arr4, 3u64)) == 4.0f64
+    let arr2 = tcu_jget(obj2, "c")
+    assert tcu_val_f64(tcu_jat(arr2, 1u64)) == 6.0f64
+}
+
+test "json set remove keys and scalar coercion" {
+    let o = ba_core.j_obj_empty()
+    ba_core.j_set(mut o, "a", ba_core.j_i64(1i64))
+    ba_core.j_set(mut o, "b", ba_core.j_str("two"))
+    assert tcu_ji64(o, "a") == 1i64
+    assert tcu_jstr(o, "b") == "two"
+    assert ba_core.j_keys(o).len() == 2u64
+    ba_core.j_set(mut o, "a", ba_core.j_i64(2i64))
+    assert tcu_ji64(o, "a") == 2i64
+    assert ba_core.j_keys(o).len() == 2u64
+    assert ba_core.j_has(o, "b")
+    assert !ba_core.j_has(o, "zz")
+    let removed = ba_core.j_remove(mut o, "a")
+    assert removed.is_some()
+    let rv = match removed {
+        .Some(v) => v,
+        .None => ba_core.j_null(),
+    }
+    assert tcu_val_i64(rv) == 2i64
+    assert !ba_core.j_has(o, "a")
+    assert ba_core.j_keys(o).len() == 1u64
+    assert ba_core.j_remove(mut o, "zz").is_none()
+    let scalar = ba_core.j_i64(9i64)
+    ba_core.j_set(mut scalar, "k", ba_core.j_i64(4i64))
+    assert tcu_ji64(scalar, "k") == 4i64
+    assert !ba_core.j_eq(scalar, ba_core.j_i64(9i64))
+    let entries = ba_core.j_as_entries(o)
+    assert entries.len() == 1u64
+    assert entries[0u64].0 == "b"
+    assert tcu_val_str(entries[0u64].1) == "two"
+}
+
+test "json equality is order independent and numeric equivalent" {
+    let p1 = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    p1.push(("a", ba_core.j_i64(1i64)))
+    p1.push(("b", ba_core.j_i64(2i64)))
+    let o1 = ba_core.j_obj(move p1)
+    let p2 = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    p2.push(("b", ba_core.j_i64(2i64)))
+    p2.push(("a", ba_core.j_i64(1i64)))
+    let o2 = ba_core.j_obj(move p2)
+    assert ba_core.j_eq(o1, o2)
+    let p3 = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    p3.push(("a", ba_core.j_i64(1i64)))
+    p3.push(("c", ba_core.j_i64(2i64)))
+    let o3 = ba_core.j_obj(move p3)
+    assert !ba_core.j_eq(o1, o3)
+    let p4 = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    p4.push(("a", ba_core.j_i64(1i64)))
+    p4.push(("b", ba_core.j_i64(3i64)))
+    let o4 = ba_core.j_obj(move p4)
+    assert !ba_core.j_eq(o1, o4)
+    assert ba_core.j_eq(ba_core.j_null(), ba_core.j_null())
+    assert !ba_core.j_eq(ba_core.j_null(), ba_core.j_bool(false))
+    assert !ba_core.j_eq(ba_core.j_str("1"), ba_core.j_i64(1i64))
+    let one_text = ba_core.j_parse("1.0")?
+    assert ba_core.j_eq(one_text, ba_core.j_i64(1i64))
+    assert ba_core.j_eq(ba_core.j_f64(1.0f64), ba_core.j_u64(1u64))
+    let a1 = Vec.with_capacity<std.json.Value>(2u64)
+    a1.push(ba_core.j_i64(1i64))
+    a1.push(ba_core.j_i64(2i64))
+    let v1 = ba_core.j_arr(move a1)
+    let a2 = Vec.with_capacity<std.json.Value>(2u64)
+    a2.push(ba_core.j_i64(2i64))
+    a2.push(ba_core.j_i64(1i64))
+    let v2 = ba_core.j_arr(move a2)
+    assert !ba_core.j_eq(v1, v2)
+    let inner = Vec.with_capacity<std.json.Value>(2u64)
+    inner.push(ba_core.j_i64(1i64))
+    inner.push(ba_core.j_i64(2i64))
+    let a3 = Vec.with_capacity<std.json.Value>(2u64)
+    a3.push(ba_core.j_arr(move inner))
+    a3.push(ba_core.j_i64(2i64))
+    let nested = ba_core.j_arr(move a3)
+    let inner2 = Vec.with_capacity<std.json.Value>(2u64)
+    inner2.push(ba_core.j_i64(1i64))
+    inner2.push(ba_core.j_i64(2i64))
+    let a4 = Vec.with_capacity<std.json.Value>(2u64)
+    a4.push(ba_core.j_arr(move inner2))
+    a4.push(ba_core.j_i64(2i64))
+    let nested2 = ba_core.j_arr(move a4)
+    assert ba_core.j_eq(nested, nested2)
+}
+
+test "json nonfinite numbers become null in arrays and scalars" {
+    assert ba_core.j_f64(std.f64.NAN) is .Null
+    assert ba_core.j_f64(std.f64.INFINITY) is .Null
+    assert ba_core.j_f64(std.f64.NEG_INFINITY) is .Null
+    assert ba_core.j_f32(std.f32.NAN) is .Null
+    assert ba_core.j_f32(std.f32.INFINITY) is .Null
+    assert ba_core.j_f32(std.f32.NEG_INFINITY) is .Null
+    assert tcu_val_f64(ba_core.j_f64(2.5f64)) == 2.5f64
+    assert tcu_val_f64(ba_core.j_f32(0.25f32)) == 0.25f64
+    let fs: [f64; 5] = [1.0f64, std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, 2.5f64]
+    let fa = ba_core.j_f64_arr(fs)
+    assert tcu_val_f64(tcu_jat(fa, 0u64)) == 1.0f64
+    assert tcu_jat(fa, 1u64) is .Null
+    assert tcu_jat(fa, 2u64) is .Null
+    assert tcu_jat(fa, 3u64) is .Null
+    assert tcu_val_f64(tcu_jat(fa, 4u64)) == 2.5f64
+    let enc = ba_core.j_encode(fa)
+    assert std.text.contains(enc, "null")
+    let gs: [f32; 4] = [0.5f32, std.f32.NAN, std.f32.INFINITY, -1.5f32]
+    let ga = ba_core.j_f32_arr(gs)
+    assert tcu_jat(ga, 1u64) is .Null
+    assert tcu_jat(ga, 2u64) is .Null
+    assert tcu_val_f64(tcu_jat(ga, 0u64)) == 0.5f64
+    let triple = ba_core.j_f32_3([1.0f32, std.f32.NAN, 3.0f32])
+    assert tcu_jat(triple, 1u64) is .Null
+    let quad = ba_core.j_f64_4([1.0f64, std.f64.INFINITY, 3.0f64, std.f64.NAN])
+    assert tcu_jat(quad, 1u64) is .Null
+    assert tcu_jat(quad, 3u64) is .Null
+    let names = ba_core.j_str_arr(["a", "b"])
+    assert tcu_val_str(tcu_jat(names, 1u64)) == "b"
+    let ints = ba_core.j_i64_arr([-1i64, 2i64])
+    assert tcu_val_i64(tcu_jat(ints, 0u64)) == -1i64
+    let uints = ba_core.j_u64_arr([3u64, 4u64])
+    assert tcu_val_i64(tcu_jat(uints, 1u64)) == 4i64
+}
+
+test "json escaping quotes backslashes controls and parse back" {
+    let raw = "line1\n\"quoted\"\\back\\\ttab"
+    let escaped = ba_core.j_escape_str(raw)
+    assert escaped.len() > raw.len()
+    assert std.text.contains(escaped, "\\n")
+    assert std.text.contains(escaped, "\\\"")
+    assert std.text.contains(escaped, "\\\\")
+    assert std.text.contains(escaped, "\\t")
+    let parsed = ba_core.j_parse(escaped)?
+    assert tcu_val_str(parsed) == raw
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    pairs.push(("text", ba_core.j_str(raw)))
+    let obj = ba_core.j_obj(move pairs)
+    let text = ba_core.j_encode(obj)
+    assert std.text.contains(text, "\\n")
+    let round = ba_core.j_parse(text)?
+    assert ba_core.j_eq(round, obj)
+    assert tcu_jstr(round, "text") == raw
+    let bol = ba_core.j_bool(true)
+    assert tcu_val_bool_is(bol, true)
+    assert !tcu_val_bool_is(bol, false)
+    let strv = ba_core.j_str("hello")
+    assert tcu_val_str(strv) == "hello"
+}
+
+// ---------------------------------------------------------------------------
+// img_io tests
+// ---------------------------------------------------------------------------
+
+test "img sRGB transfer anchors and all u8 round trip" {
+    assert ba_core.img_io.srgb_to_linear_f32(0.0f32) == 0.0f32
+    assert ba_core.img_io.srgb_to_linear_f32(-1.0f32) == 0.0f32
+    assert tcu_near32(ba_core.img_io.srgb_to_linear_f32(1.0f32), 1.0f32, 1e-6f32)
+    assert tcu_near32(ba_core.img_io.srgb_to_linear_f32(0.04045f32), 0.0031308f32, 1e-6f32)
+    assert tcu_near32(ba_core.img_io.srgb_to_linear_f32(0.5f32), 0.21404114f32, 1e-5f32)
+    assert ba_core.img_io.linear_to_srgb_f32(0.0f32) == 0.0f32
+    assert ba_core.img_io.linear_to_srgb_f32(-0.5f32) == 0.0f32
+    assert tcu_near32(ba_core.img_io.linear_to_srgb_f32(1.0f32), 1.0f32, 1e-6f32)
+    assert tcu_near32(ba_core.img_io.linear_to_srgb_f32(0.0031308f32), 0.04045f32, 1e-5f32)
+    assert tcu_near32(ba_core.img_io.linear_to_srgb_f32(ba_core.img_io.srgb_to_linear_f32(0.25f32)), 0.25f32, 1e-5f32)
+    assert tcu_near32(ba_core.img_io.linear_to_srgb_f32(ba_core.img_io.srgb_to_linear_f32(0.75f32)), 0.75f32, 1e-5f32)
+    assert ba_core.img_io.srgb_u8_to_linear_f32(0u8) == 0.0f32
+    assert tcu_near32(ba_core.img_io.srgb_u8_to_linear_f32(255u8), 1.0f32, 1e-6f32)
+    assert ba_core.img_io.linear_f32_to_srgb_u8(0.0f32) == 0u8
+    assert ba_core.img_io.linear_f32_to_srgb_u8(1.0f32) == 255u8
+    assert ba_core.img_io.linear_f32_to_srgb_u8(2.0f32) == 255u8
+    assert ba_core.img_io.linear_f32_to_srgb_u8(-0.5f32) == 0u8
+    assert ba_core.img_io.linear_f32_to_srgb_u8(std.f32.NAN) == 0u8
+    let vi: u32 = 0u32
+    while vi < 256u32 {
+        let v = vi.to_u8()
+        let lin = ba_core.img_io.srgb_u8_to_linear_f32(v)
+        assert ba_core.img_io.linear_f32_to_srgb_u8(lin) == v
+        vi += 1u32
+    }
+}
+
+test "img png rgba rgb gray encode decode and probe" {
+    let px: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 128u8,
+        0u8, 0u8, 255u8, 0u8,
+        10u8, 20u8, 30u8, 255u8,
+    ]
+    let png = ba_core.img_io.encode_png_rgba8(2u32, 2u32, px)?
+    assert tcu_fmt_is(ba_core.img_io.guess_format(png.view_of()), ba_core.img_io.ImgFormat.Png)
+    let info = ba_core.img_io.probe(png.view_of())?
+    assert info.format == ba_core.img_io.ImgFormat.Png
+    assert info.width == 2u32 && info.height == 2u32
+    assert info.channels == 4u8 && info.has_alpha && !info.is_float
+    let dec = ba_core.img_io.decode_rgba8(png.view_of())?
+    assert dec.width == 2u32 && dec.height == 2u32 && dec.pixels.len() == 16u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert dec.pixels[i] == px[i]
+        i += 1u64
+    }
+    let rgb: [u8; 12] = [
+        255u8, 0u8, 0u8,
+        0u8, 255u8, 0u8,
+        0u8, 0u8, 255u8,
+        12u8, 34u8, 56u8,
+    ]
+    let png_rgb = ba_core.img_io.encode_png_rgb8(2u32, 2u32, rgb)?
+    let info_rgb = ba_core.img_io.probe(png_rgb.view_of())?
+    assert info_rgb.format == ba_core.img_io.ImgFormat.Png
+    assert info_rgb.channels == 3u8 && !info_rgb.has_alpha
+    let dec_rgb = ba_core.img_io.decode_rgba8(png_rgb.view_of())?
+    assert dec_rgb.pixels.len() == 16u64
+    assert dec_rgb.pixels[0u64] == 255u8 && dec_rgb.pixels[1u64] == 0u8 && dec_rgb.pixels[2u64] == 0u8
+    assert dec_rgb.pixels[3u64] == 255u8
+    assert dec_rgb.pixels[4u64] == 0u8 && dec_rgb.pixels[5u64] == 255u8 && dec_rgb.pixels[7u64] == 255u8
+    assert dec_rgb.pixels[12u64] == 12u8 && dec_rgb.pixels[13u64] == 34u8 && dec_rgb.pixels[14u64] == 56u8
+    let gray: [u8; 4] = [10u8, 128u8, 200u8, 255u8]
+    let png_gray = ba_core.img_io.encode_png_gray8(2u32, 2u32, gray)?
+    let info_gray = ba_core.img_io.probe(png_gray.view_of())?
+    assert info_gray.channels == 1u8 && !info_gray.has_alpha
+    let dec_gray = ba_core.img_io.decode_rgba8(png_gray.view_of())?
+    assert dec_gray.pixels.len() == 16u64
+    assert dec_gray.pixels[0u64] == 10u8 && dec_gray.pixels[1u64] == 10u8 && dec_gray.pixels[2u64] == 10u8 && dec_gray.pixels[3u64] == 255u8
+    assert dec_gray.pixels[8u64] == 200u8 && dec_gray.pixels[11u64] == 255u8
+}
+
+test "img png decode float linear and srgb conversion" {
+    let px: [u8; 4] = [128u8, 64u8, 32u8, 255u8]
+    let png = ba_core.img_io.encode_png_rgba8(1u32, 1u32, px)?
+    let lin = ba_core.img_io.decode_rgba32f(png.view_of(), false)?
+    assert lin.width == 1u32 && lin.height == 1u32 && lin.pixels.len() == 1u64
+    let p0 = lin.pixels[0u64]
+    assert tcu_near32(p0[0u64], 128.0f32 / 255.0f32, 1e-6f32)
+    assert tcu_near32(p0[1u64], 64.0f32 / 255.0f32, 1e-6f32)
+    assert tcu_near32(p0[2u64], 32.0f32 / 255.0f32, 1e-6f32)
+    assert tcu_near32(p0[3u64], 1.0f32, 1e-6f32)
+    let srgb = ba_core.img_io.decode_rgba32f(png.view_of(), true)?
+    let p1 = srgb.pixels[0u64]
+    assert tcu_near32(p1[0u64], ba_core.img_io.srgb_u8_to_linear_f32(128u8), 1e-6f32)
+    assert tcu_near32(p1[1u64], ba_core.img_io.srgb_u8_to_linear_f32(64u8), 1e-6f32)
+    assert tcu_near32(p1[2u64], ba_core.img_io.srgb_u8_to_linear_f32(32u8), 1e-6f32)
+    assert tcu_near32(p1[3u64], 1.0f32, 1e-6f32)
+}
+
+test "img jpeg encode decode probe and validation" {
+    let px = Vec.with_capacity<u8>(256u64)
+    let i: u32 = 0u32
+    while i < 64u32 {
+        px.push(200u8)
+        px.push(100u8)
+        px.push(50u8)
+        px.push(255u8)
+        i += 1u32
+    }
+    let jpg = ba_core.img_io.encode_jpeg_rgba8(8u32, 8u32, px.view_of(), 90u32)?
+    assert jpg.len() > 32u64
+    assert jpg[0u64] == 0xffu8 && jpg[1u64] == 0xd8u8 && jpg[2u64] == 0xffu8
+    assert tcu_fmt_is(ba_core.img_io.guess_format(jpg.view_of()), ba_core.img_io.ImgFormat.Jpeg)
+    let info = ba_core.img_io.probe(jpg.view_of())?
+    assert info.format == ba_core.img_io.ImgFormat.Jpeg
+    assert info.width == 8u32 && info.height == 8u32
+    assert info.channels == 3u8 && !info.has_alpha && !info.is_float
+    let dec = ba_core.img_io.decode_rgba8(jpg.view_of())?
+    assert dec.width == 8u32 && dec.height == 8u32 && dec.pixels.len() == 256u64
+    let k: u64 = 0u64
+    while k < 64u64 {
+        let base = k * 4u64
+        assert dec.pixels[base] >= 170u8 && dec.pixels[base] <= 230u8
+        assert dec.pixels[base + 1u64] >= 70u8 && dec.pixels[base + 1u64] <= 130u8
+        assert dec.pixels[base + 2u64] >= 20u8 && dec.pixels[base + 2u64] <= 80u8
+        assert dec.pixels[base + 3u64] == 255u8
+        k += 1u64
+    }
+    let short: [u8; 8] = [0u8; 8]
+    assert ba_core.img_io.encode_jpeg_rgba8(2u32, 2u32, short, 90u32).is_err()
+}
+
+test "img bmp and tga lossless round trip with probe" {
+    let px: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 128u8,
+        0u8, 0u8, 255u8, 64u8,
+        255u8, 255u8, 0u8, 200u8,
+    ]
+    let bmp_px: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        255u8, 255u8, 0u8, 255u8,
+    ]
+    let bmp = ba_core.img_io.encode_bmp_rgba8(2u32, 2u32, bmp_px)?
+    assert bmp[0u64] == 66u8 && bmp[1u64] == 77u8
+    assert ba_core.load_u32_le(bmp.view_of(), 2u64).to_u64() == bmp.len()
+    assert tcu_fmt_is(ba_core.img_io.guess_format(bmp.view_of()), ba_core.img_io.ImgFormat.Bmp)
+    let binfo = ba_core.img_io.probe(bmp.view_of())?
+    assert binfo.format == ba_core.img_io.ImgFormat.Bmp
+    assert binfo.width == 2u32 && binfo.height == 2u32
+    assert binfo.channels == 4u8 && binfo.has_alpha && !binfo.is_float
+    let bdec = ba_core.img_io.decode_rgba8(bmp.view_of())?
+    assert bdec.pixels.len() == 16u64
+    let bi: u64 = 0u64
+    while bi < 16u64 {
+        assert bdec.pixels[bi] == bmp_px[bi]
+        bi += 1u64
+    }
+
+    let tga = ba_core.img_io.encode_tga_rgba8(2u32, 2u32, px)?
+    assert tga[2u64] == 2u8
+    assert ba_core.load_u16_le(tga.view_of(), 12u64) == 2u16
+    assert ba_core.load_u16_le(tga.view_of(), 14u64) == 2u16
+    assert tga[16u64] == 32u8
+    assert tcu_fmt_is(ba_core.img_io.guess_format(tga.view_of()), ba_core.img_io.ImgFormat.Tga)
+    let tinfo = ba_core.img_io.probe(tga.view_of())?
+    assert tinfo.format == ba_core.img_io.ImgFormat.Tga
+    assert tinfo.width == 2u32 && tinfo.height == 2u32
+    assert tinfo.channels == 4u8 && tinfo.has_alpha && !tinfo.is_float
+    let tdec = ba_core.img_io.decode_rgba8(tga.view_of())?
+    assert tdec.pixels.len() == 16u64
+    let ti: u64 = 0u64
+    while ti < 16u64 {
+        assert tdec.pixels[ti] == px[ti]
+        ti += 1u64
+    }
+}
+
+test "img hdr flat and rle round trip preserves values above one" {
+    let flat_px = tcu_f32x4_vec([
+        [10.0f32, 2.5f32, 0.25f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.5f32, 4.0f32, 8.0f32, 1.0f32],
+        [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+        [2.0f32, 0.125f32, 16.0f32, 1.0f32],
+        [3.0f32, 0.5f32, 1.5f32, 1.0f32],
+        [6.0f32, 1.25f32, 0.75f32, 1.0f32],
+        [0.25f32, 0.5f32, 1.0f32, 1.0f32],
+    ])
+    let flat_img = ba_core.img_io.Rgba32fImage { width: 4u32, height: 2u32, pixels: move flat_px }
+    let flat_bytes = ba_core.img_io.encode_hdr(flat_img)?
+    assert std.bytes.starts_with(flat_bytes.view_of(), b"#?RADIANCE\n")
+    let flat_text = tcu_bytes_str(flat_bytes)
+    assert std.text.contains(flat_text, "FORMAT=32-bit_rle_rgbe")
+    assert std.text.contains(flat_text, "-Y 2 +X 4")
+    assert tcu_fmt_is(ba_core.img_io.guess_format(flat_bytes.view_of()), ba_core.img_io.ImgFormat.Hdr)
+    let finfo = ba_core.img_io.probe(flat_bytes.view_of())?
+    assert finfo.format == ba_core.img_io.ImgFormat.Hdr
+    assert finfo.width == 4u32 && finfo.height == 2u32
+    assert finfo.channels == 3u8 && !finfo.has_alpha && finfo.is_float
+    let fdec = ba_core.img_io.decode_hdr(flat_bytes.view_of())?
+    assert fdec.width == 4u32 && fdec.height == 2u32 && fdec.pixels.len() == 8u64
+    let p0 = fdec.pixels[0u64]
+    assert tcu_rel32(p0[0u64], 10.0f32, 0.02f32)
+    assert tcu_rel32(p0[1u64], 2.5f32, 0.02f32)
+    assert tcu_rel32(p0[2u64], 0.25f32, 0.02f32)
+    assert p0[3u64] == 1.0f32
+    let p1 = fdec.pixels[1u64]
+    assert p1[0u64] == 0.0f32 && p1[1u64] == 0.0f32 && p1[2u64] == 0.0f32 && p1[3u64] == 1.0f32
+    let p2 = fdec.pixels[2u64]
+    assert tcu_rel32(p2[1u64], 4.0f32, 0.02f32)
+    assert tcu_rel32(p2[2u64], 8.0f32, 0.02f32)
+    assert tcu_rel32(fdec.pixels[4u64][2u64], 16.0f32, 0.02f32)
+    assert tcu_rel32(fdec.pixels[6u64][0u64], 6.0f32, 0.02f32)
+
+    let uniform = Vec.with_capacity<[f32; 4]>(32u64)
+    let ui: u64 = 0u64
+    while ui < 32u64 {
+        uniform.push([3.5f32, 1.25f32, 0.5f32, 1.0f32])
+        ui += 1u64
+    }
+    let uimg = ba_core.img_io.Rgba32fImage { width: 16u32, height: 2u32, pixels: move uniform }
+    let ubytes = ba_core.img_io.encode_hdr(uimg)?
+    assert ubytes.len() < 100u64
+    assert std.bytes.starts_with(ubytes.view_of(), b"#?RADIANCE\n")
+    let udec = ba_core.img_io.decode_hdr(ubytes.view_of())?
+    assert udec.width == 16u32 && udec.height == 2u32 && udec.pixels.len() == 32u64
+    let k: u64 = 0u64
+    while k < 32u64 {
+        assert tcu_rel32(udec.pixels[k][0u64], 3.5f32, 0.02f32)
+        assert tcu_rel32(udec.pixels[k][1u64], 1.25f32, 0.02f32)
+        assert tcu_rel32(udec.pixels[k][2u64], 0.5f32, 0.02f32)
+        assert udec.pixels[k][3u64] == 1.0f32
+        k += 1u64
+    }
+
+    let mixed = Vec.with_capacity<[f32; 4]>(16u64)
+    let mi: u64 = 0u64
+    while mi < 16u64 {
+        if mi < 12u64 {
+            mixed.push([2.25f32, 4.5f32, 0.125f32, 1.0f32])
+        } else if mi == 12u64 {
+            mixed.push([9.0f32, 1.0f32, 0.5f32, 1.0f32])
+        } else if mi == 13u64 {
+            mixed.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        } else if mi == 14u64 {
+            mixed.push([12.5f32, 6.25f32, 3.125f32, 1.0f32])
+        } else {
+            mixed.push([1.5f32, 1.5f32, 1.5f32, 1.0f32])
+        }
+        mi += 1u64
+    }
+    let mimg = ba_core.img_io.Rgba32fImage { width: 16u32, height: 1u32, pixels: move mixed }
+    let mbytes = ba_core.img_io.encode_hdr(mimg)?
+    let mdec = ba_core.img_io.decode_hdr(mbytes.view_of())?
+    assert mdec.width == 16u32 && mdec.height == 1u32 && mdec.pixels.len() == 16u64
+    assert tcu_rel32(mdec.pixels[0u64][0u64], 2.25f32, 0.02f32)
+    assert tcu_rel32(mdec.pixels[12u64][0u64], 9.0f32, 0.02f32)
+    assert mdec.pixels[13u64][0u64] == 0.0f32 && mdec.pixels[13u64][1u64] == 0.0f32
+    assert tcu_rel32(mdec.pixels[14u64][2u64], 3.125f32, 0.02f32)
+    assert tcu_rel32(mdec.pixels[15u64][0u64], 1.5f32, 0.02f32)
+
+    let bad_px = Vec.with_capacity<[f32; 4]>(1u64)
+    bad_px.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let bad_img = ba_core.img_io.Rgba32fImage { width: 2u32, height: 2u32, pixels: move bad_px }
+    assert ba_core.img_io.encode_hdr(bad_img).is_err()
+
+    let neg_px = Vec.with_capacity<[f32; 4]>(1u64)
+    neg_px.push([-1.0f32, std.f32.NAN, 2.0f32, 1.0f32])
+    let neg_img = ba_core.img_io.Rgba32fImage { width: 1u32, height: 1u32, pixels: move neg_px }
+    let neg_bytes = ba_core.img_io.encode_hdr(neg_img)?
+    let neg_dec = ba_core.img_io.decode_hdr(neg_bytes.view_of())?
+    assert neg_dec.pixels[0u64][0u64] == 0.0f32
+    assert neg_dec.pixels[0u64][1u64] == 0.0f32
+    assert tcu_rel32(neg_dec.pixels[0u64][2u64], 2.0f32, 0.02f32)
+}
+
+priv fn tcu_exr_single_roundtrip(zip: bool) -> Result<(), ba_core.Error> {
+    let pixels: [[f32; 4]; 4] = [
+        [4.5f32, -0.5f32, 16.0f32, 0.25f32],
+        [0.0f32, 1.5f32, -3.25f32, 1.0f32],
+        [0.001f32, 2.0f32, 3.0f32, 0.5f32],
+        [-2.0f32, 0.125f32, 64.0f32, 0.75f32],
+    ]
+    let bytes = ba_core.img_io.encode_exr_rgba(2u32, 2u32, pixels, "Combined", zip)?
+    assert std.bytes.starts_with(bytes.view_of(), b"v/1\x01")
+    assert ba_core.load_u32_le(bytes.view_of(), 0u64) == 0x0131_2f76u32
+    assert (ba_core.load_u32_le(bytes.view_of(), 4u64) & 0xffu32) == 2u32
+    assert tcu_fmt_is(ba_core.img_io.guess_format(bytes.view_of()), ba_core.img_io.ImgFormat.Exr)
+    let info = ba_core.img_io.probe(bytes.view_of())?
+    assert info.format == ba_core.img_io.ImgFormat.Exr
+    assert info.width == 2u32 && info.height == 2u32
+    assert info.channels == 4u8 && info.has_alpha && info.is_float
+    let dec = ba_core.img_io.decode_exr_rgba(bytes.view_of())?
+    assert dec.width == 2u32 && dec.height == 2u32 && dec.pixels.len() == 4u64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert tcu_pix_eq(dec.pixels[i], pixels[i])
+        i += 1u64
+    }
+    let layers = ba_core.img_io.decode_exr_layers(bytes.view_of())?
+    assert layers.len() == 1u64
+    let .Some(lidx) = tcu_exr_layer_idx(layers, "Combined") else {
+        return .Err(ba_core.err("missing Combined layer"))
+    }
+    let lv = layers[lidx]
+    assert lv.width == 2u32 && lv.height == 2u32
+    assert lv.channels.len() == 4u64
+    assert tcu_exr_has_channel(lv, "R") && tcu_exr_has_channel(lv, "G")
+    assert tcu_exr_has_channel(lv, "B") && tcu_exr_has_channel(lv, "A")
+    assert tcu_exr_sample(lv, "R", 0u64) == 4.5f32
+    assert tcu_exr_sample(lv, "G", 1u64) == 1.5f32
+    assert tcu_exr_sample(lv, "B", 1u64) == -3.25f32
+    assert tcu_exr_sample(lv, "A", 3u64) == 0.75f32
+    let bad: [[f32; 4]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    ]
+    assert ba_core.img_io.encode_exr_rgba(2u32, 2u32, bad, "Bad", zip).is_err()
+    .Ok(())
+}
+
+test "img exr single layer zip and uncompressed round trip" {
+    tcu_exr_single_roundtrip(true)?
+    tcu_exr_single_roundtrip(false)?
+}
+
+priv fn tcu_exr_multilayer_roundtrip(zip: bool) -> Result<(), ba_core.Error> {
+    let channels = Vec.with_capacity<ba_core.img_io.ExrChannelF32>(5u64)
+    channels.push(ba_core.img_io.ExrChannelF32 {
+        name: "beauty.R",
+        samples: tcu_f32_vec([4.5f32, -1.25f32, 12.0f32, 0.0f32]),
+    })
+    channels.push(ba_core.img_io.ExrChannelF32 {
+        name: "beauty.G",
+        samples: tcu_f32_vec([0.25f32, -3.5f32, 0.5f32, 1.0f32]),
+    })
+    channels.push(ba_core.img_io.ExrChannelF32 {
+        name: "beauty.B",
+        samples: tcu_f32_vec([16.0f32, 2.0f32, -0.125f32, 0.75f32]),
+    })
+    channels.push(ba_core.img_io.ExrChannelF32 {
+        name: "beauty.A",
+        samples: tcu_f32_vec([0.5f32, 0.25f32, 1.0f32, 0.0f32]),
+    })
+    channels.push(ba_core.img_io.ExrChannelF32 {
+        name: "depth.Z",
+        samples: tcu_f32_vec([-0.0625f32, 100.5f32, 0.0f32, 3.25f32]),
+    })
+    let bytes = ba_core.img_io.encode_exr_channels(2u32, 2u32, channels.view_of(), "", zip)?
+    assert std.bytes.starts_with(bytes.view_of(), b"v/1\x01")
+    let info = ba_core.img_io.probe(bytes.view_of())?
+    assert info.format == ba_core.img_io.ImgFormat.Exr
+    assert info.width == 2u32 && info.height == 2u32
+    assert info.channels == 5u8 && info.has_alpha && info.is_float
+    let layers = ba_core.img_io.decode_exr_layers(bytes.view_of())?
+    assert layers.len() == 2u64
+    let .Some(bi) = tcu_exr_layer_idx(layers, "beauty") else {
+        return .Err(ba_core.err("missing beauty layer"))
+    }
+    let beauty = layers[bi]
+    assert beauty.width == 2u32 && beauty.height == 2u32
+    assert beauty.channels.len() == 4u64
+    assert tcu_exr_has_channel(beauty, "R") && tcu_exr_has_channel(beauty, "G")
+    assert tcu_exr_has_channel(beauty, "B") && tcu_exr_has_channel(beauty, "A")
+    assert tcu_exr_sample(beauty, "R", 0u64) == 4.5f32
+    assert tcu_exr_sample(beauty, "R", 1u64) == -1.25f32
+    assert tcu_exr_sample(beauty, "G", 1u64) == -3.5f32
+    assert tcu_exr_sample(beauty, "B", 0u64) == 16.0f32
+    assert tcu_exr_sample(beauty, "B", 2u64) == -0.125f32
+    assert tcu_exr_sample(beauty, "A", 0u64) == 0.5f32
+    let .Some(di) = tcu_exr_layer_idx(layers, "depth") else {
+        return .Err(ba_core.err("missing depth layer"))
+    }
+    let depth = layers[di]
+    assert depth.width == 2u32 && depth.height == 2u32
+    assert depth.channels.len() == 1u64
+    assert tcu_exr_has_channel(depth, "Z")
+    assert tcu_exr_sample(depth, "Z", 0u64) == -0.0625f32
+    assert tcu_exr_sample(depth, "Z", 1u64) == 100.5f32
+    assert tcu_exr_sample(depth, "Z", 3u64) == 3.25f32
+    let rgba = ba_core.img_io.decode_exr_rgba(bytes.view_of())?
+    assert rgba.width == 2u32 && rgba.height == 2u32 && rgba.pixels.len() == 4u64
+    assert rgba.pixels[0u64][0u64] == 4.5f32
+    assert rgba.pixels[1u64][1u64] == -3.5f32
+    assert rgba.pixels[2u64][2u64] == -0.125f32
+    assert rgba.pixels[0u64][3u64] == 0.5f32
+    .Ok(())
+}
+
+test "img exr multilayer float32 zip and uncompressed round trip" {
+    tcu_exr_multilayer_roundtrip(true)?
+    tcu_exr_multilayer_roundtrip(false)?
+}
+
+test "img guess_format format_from_ext probe and errors" {
+    assert ba_core.img_io.guess_format(b"nope").is_none()
+    assert ba_core.img_io.guess_format(b"").is_none()
+    assert ba_core.img_io.probe(b"nope").is_err()
+    assert ba_core.img_io.decode_rgba8(b"nope").is_err()
+    assert ba_core.img_io.decode_rgba32f(b"nope", true).is_err()
+    assert tcu_fmt_is(ba_core.img_io.guess_format(b"\x89PNG\r\n\x1a\n"), ba_core.img_io.ImgFormat.Png)
+    assert tcu_fmt_is(ba_core.img_io.guess_format(b"\xff\xd8\xff"), ba_core.img_io.ImgFormat.Jpeg)
+    assert tcu_fmt_is(ba_core.img_io.guess_format(b"BM"), ba_core.img_io.ImgFormat.Bmp)
+    assert tcu_fmt_is(ba_core.img_io.guess_format(b"#?RADIANCE"), ba_core.img_io.ImgFormat.Hdr)
+    assert tcu_fmt_is(ba_core.img_io.guess_format(b"v/1\x01"), ba_core.img_io.ImgFormat.Exr)
+    assert tcu_fmt_is(ba_core.img_io.guess_format(b"P6\n"), ba_core.img_io.ImgFormat.Ppm)
+    assert tcu_fmt_is(ba_core.img_io.format_from_ext(".png"), ba_core.img_io.ImgFormat.Png)
+    assert tcu_fmt_is(ba_core.img_io.format_from_ext("JPG"), ba_core.img_io.ImgFormat.Jpeg)
+    assert tcu_fmt_is(ba_core.img_io.format_from_ext("tga"), ba_core.img_io.ImgFormat.Tga)
+    assert tcu_fmt_is(ba_core.img_io.format_from_ext(".hdr"), ba_core.img_io.ImgFormat.Hdr)
+    assert tcu_fmt_is(ba_core.img_io.format_from_ext("exr"), ba_core.img_io.ImgFormat.Exr)
+    assert tcu_fmt_is(ba_core.img_io.format_from_ext("bmp"), ba_core.img_io.ImgFormat.Bmp)
+    assert ba_core.img_io.format_from_ext("xyz").is_none()
+    assert ba_core.img_io.format_from_ext("").is_none()
+}
+
+test "img resize solid and mixed rgba images" {
+    let solid = Vec.with_capacity<u8>(16u64)
+    let i: u32 = 0u32
+    while i < 4u32 {
+        solid.push(12u8)
+        solid.push(34u8)
+        solid.push(56u8)
+        solid.push(255u8)
+        i += 1u32
+    }
+    let simg = ba_core.img_io.Rgba8Image { width: 2u32, height: 2u32, pixels: move solid }
+    let sout = ba_core.img_io.resize_rgba8(simg, 4u32, 4u32)?
+    assert sout.width == 4u32 && sout.height == 4u32 && sout.pixels.len() == 64u64
+    let si: u64 = 0u64
+    while si < 64u64 {
+        assert sout.pixels[si] == 12u8 || sout.pixels[si] == 34u8 || sout.pixels[si] == 56u8 || sout.pixels[si] == 255u8
+        si += 1u64
+    }
+    let sp: u64 = 0u64
+    while sp < 16u64 {
+        let base = sp * 4u64
+        assert sout.pixels[base] == 12u8
+        assert sout.pixels[base + 1u64] == 34u8
+        assert sout.pixels[base + 2u64] == 56u8
+        assert sout.pixels[base + 3u64] == 255u8
+        sp += 1u64
+    }
+    let mixed: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        255u8, 255u8, 0u8, 255u8,
+    ]
+    let mpx = Vec.with_capacity<u8>(16u64)
+    mpx.push_bytes(mixed)
+    let mimg = ba_core.img_io.Rgba8Image { width: 2u32, height: 2u32, pixels: move mpx }
+    let mout = ba_core.img_io.resize_rgba8(mimg, 3u32, 3u32)?
+    assert mout.width == 3u32 && mout.height == 3u32 && mout.pixels.len() == 36u64
+    let first = [mout.pixels[0u64], mout.pixels[1u64], mout.pixels[2u64], mout.pixels[3u64]]
+    let changed = false
+    let mi: u64 = 1u64
+    while mi < 9u64 {
+        let base = mi * 4u64
+        assert mout.pixels[base + 3u64] == 255u8
+        if mout.pixels[base] != first[0u64] || mout.pixels[base + 1u64] != first[1u64] || mout.pixels[base + 2u64] != first[2u64] {
+            changed = true
+        }
+        mi += 1u64
+    }
+    assert changed
+    let short = Vec.with_capacity<u8>(4u64)
+    short.push_bytes(b"abcd")
+    let bad = ba_core.img_io.Rgba8Image { width: 2u32, height: 2u32, pixels: move short }
+    assert ba_core.img_io.resize_rgba8(bad, 4u32, 4u32).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// csg/provenance tests
+// ---------------------------------------------------------------------------
+
+priv fn tcu_csg_cubes() -> Result<(ba_core.csg.Mesh, ba_core.csg.Mesh), ba_core.Error> {
+    let r: Result<(ba_core.csg.Mesh, ba_core.csg.Mesh), ba_core.csg.Error> = try {
+        let a = ba_core.csg.cube(2.0f64)?
+        let b0 = ba_core.csg.cube(2.0f64)?
+        let b = b0.translate(ba_core.csg.Vec3.new(1.0f64, 0.0f64, 0.0f64))?
+        .Ok((a, b))
+    } catch {
+        e => .Err(e),
+    }
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(ba_core.from_csg(e)),
+    }
+}
+
+priv fn tcu_csg_prov(op: ba_core.csg.BooleanOp) -> Result<(ba_core.csg.ProvenanceMesh, u64, u64), ba_core.Error> {
+    let (a, b) = tcu_csg_cubes()?
+    let a_tris = a.triangles.len()
+    let b_tris = b.triangles.len()
+    let r: Result<ba_core.csg.ProvenanceMesh, ba_core.csg.Error> = try {
+        .Ok(ba_core.csg.boolean_with_provenance(a, b, op)?)
+    } catch {
+        e => .Err(e),
+    }
+    match r {
+        .Ok(p) => .Ok((p, a_tris, b_tris)),
+        .Err(e) => .Err(ba_core.from_csg(e)),
+    }
+}
+
+priv fn tcu_csg_flag_ok(is_b: bool, flipped: bool, check_flags: bool) -> bool {
+    if !check_flags {
+        return true
+    }
+    flipped == is_b
+}
+
+priv fn tcu_csg_check_prov(
+    op: ba_core.csg.BooleanOp,
+    want_vol: f64,
+    check_flags: bool,
+) -> Result<(), ba_core.Error> {
+    let (prov, a_tris, b_tris) = tcu_csg_prov(op)?
+    assert prov.sources.len() == prov.mesh.triangles.len()
+    assert prov.mesh.is_closed_manifold()
+    assert prov.mesh.euler_characteristic() == 2i64
+    assert tcu_near64(prov.mesh.signed_volume(), want_vol, 1e-3f64)
+    assert prov.mesh.is_closed()
+    assert prov.mesh.is_manifold()
+    let has_a = false
+    let has_b = false
+    let i: u64 = 0u64
+    while i < prov.sources.len() {
+        let s = prov.sources[i]
+        let src_a = s.source == 0u8
+        let src_b = s.source == 1u8
+        assert src_a || src_b
+        let limit = if src_a { a_tris } else { b_tris }
+        assert s.tri_index.to_u64() < limit
+        has_a = has_a || src_a
+        has_b = has_b || src_b
+        assert tcu_csg_flag_ok(src_b, s.flipped, check_flags)
+        i += 1u64
+    }
+    assert has_a && has_b
+    .Ok(())
+}
+
+test "csg provenance union closed manifold exact volume and sources" {
+    tcu_csg_check_prov(ba_core.csg.BooleanOp.Union, 12.0f64, false)?
+}
+
+test "csg provenance difference exact volume and flipped b faces" {
+    tcu_csg_check_prov(ba_core.csg.BooleanOp.Difference, 4.0f64, true)?
+}
+
+test "csg provenance intersection exact volume and sources" {
+    tcu_csg_check_prov(ba_core.csg.BooleanOp.Intersection, 4.0f64, false)?
+}
+
+priv fn tcu_csg_faceids(
+    op: ba_core.csg.BooleanOp,
+    op_a: u64,
+    op_b: u64,
+    want_vol: f64,
+) -> Result<(), ba_core.Error> {
+    let (a, b) = tcu_csg_cubes()?
+    let a_tris = a.triangles.len()
+    let b_tris = b.triangles.len()
+    let a_ids = Vec.with_capacity<u64>(a_tris)
+    let i: u64 = 0u64
+    while i < a_tris {
+        a_ids.push(ba_core.shl_u64_wrap(op_a, 32u64) | i)
+        i += 1u64
+    }
+    let b_ids = Vec.with_capacity<u64>(b_tris)
+    let j: u64 = 0u64
+    while j < b_tris {
+        b_ids.push(ba_core.shl_u64_wrap(op_b, 32u64) | j)
+        j += 1u64
+    }
+    let res = ba_core.csg.try_boolean_with_face_ids(a, a_ids.view_of(), b, b_ids.view_of(), op)
+    let (mesh, ids) = match res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.from_csg(e)),
+    }
+    assert ids.len() == mesh.triangles.len()
+    assert mesh.is_closed_manifold()
+    assert mesh.euler_characteristic() == 2i64
+    assert tcu_near64(mesh.signed_volume(), want_vol, 1e-3f64)
+    let has_a = false
+    let has_b = false
+    let k: u64 = 0u64
+    while k < ids.len() {
+        let id = ids[k]
+        let high = id >> 32u64
+        let low = id & 0xffff_ffffu64
+        let is_a = high == op_a
+        let is_b = high == op_b
+        assert is_a || is_b
+        assert !is_a || low < a_tris
+        assert !is_b || low < b_tris
+        has_a = has_a || is_a
+        has_b = has_b || is_b
+        k += 1u64
+    }
+    assert has_a && has_b
+    .Ok(())
+}
+
+test "csg face ids encode operand and triangle provenance" {
+    tcu_csg_faceids(ba_core.csg.BooleanOp.Union, 7u64, 9u64, 12.0f64)?
+    tcu_csg_faceids(ba_core.csg.BooleanOp.Difference, 3u64, 5u64, 4.0f64)?
+    tcu_csg_faceids(ba_core.csg.BooleanOp.Intersection, 11u64, 13u64, 4.0f64)?
+}
+
+test "csg try_boolean_with_face_ids rejects mismatched id arrays" {
+    let (a, b) = tcu_csg_cubes()?
+    let short_a = Vec.with_capacity<u64>(1u64)
+    short_a.push(5u64)
+    let b_ids = Vec.with_capacity<u64>(b.triangles.len())
+    let j: u64 = 0u64
+    while j < b.triangles.len() {
+        b_ids.push(j)
+        j += 1u64
+    }
+    let r1 = ba_core.csg.try_boolean_with_face_ids(a, short_a.view_of(), b, b_ids.view_of(), ba_core.csg.BooleanOp.Union)
+    let .Err(e1) = r1 else { assert false; return }
+    match e1 {
+        ba_core.csg.Error.InvalidIndex { at, index } => {
+            assert at == 0u64
+            assert index == 1u32
+        }
+        _ => assert false
+    }
+    let a_ids = Vec.with_capacity<u64>(a.triangles.len())
+    let i: u64 = 0u64
+    while i < a.triangles.len() {
+        a_ids.push(i)
+        i += 1u64
+    }
+    let short_b = Vec.with_capacity<u64>(2u64)
+    short_b.push(1u64)
+    short_b.push(2u64)
+    let r2 = ba_core.csg.try_boolean_with_face_ids(a, a_ids.view_of(), b, short_b.view_of(), ba_core.csg.BooleanOp.Difference)
+    let .Err(e2) = r2 else { assert false; return }
+    match e2 {
+        ba_core.csg.Error.InvalidIndex { at, index } => {
+            assert at == 0u64
+            assert index == 2u32
+        }
+        _ => assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// os tests
+// ---------------------------------------------------------------------------
+
+test "os proc run capture stdout stderr env cwd and exit code" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let argv = Vec.with_capacity<str>(2u64)
+        argv.push("-c")
+        argv.push("printf 'out'; printf 'err' >&2; exit 7")
+        let env = Vec.new<str>()
+        let fds = Vec.new<i32>()
+        let cap = ba_core.os_proc_run_capture("/bin/sh", argv, env, "", fds)?
+        assert cap.code == 7i32
+        assert cap.stdout.len() == 3u64 && cap.stderr.len() == 3u64
+        let out = tcu_bytes_str(cap.stdout)
+        let err = tcu_bytes_str(cap.stderr)
+        assert out == "out"
+        assert err == "err"
+        assert ba_core.os_is_executable("/bin/sh")
+        assert !ba_core.os_is_executable("/nonexistent/tcu-missing")
+
+        let dir = tcu_temp("tcu-cap-")?
+        defer { let _ = ba_core.fs_remove_tree(dir) }
+        let marker = ba_core.path_join(dir, "marker.txt")
+        ba_core.os_write_owner_only(marker, b"inside")?
+        let argv2 = Vec.with_capacity<str>(2u64)
+        argv2.push("-c")
+        argv2.push("read x < marker.txt; printf '%s:%s' \"$$TCU_ENV\" \"$$x\"")
+        let env2 = Vec.with_capacity<str>(1u64)
+        env2.push("TCU_ENV=value")
+        let fds2 = Vec.new<i32>()
+        let cap2 = ba_core.os_proc_run_capture("/bin/sh", argv2, env2, dir, fds2)?
+        assert cap2.code == 0i32
+        assert tcu_bytes_str(cap2.stdout) == "value:inside"
+
+        let missing_argv = Vec.new<str>()
+        let missing_env = Vec.new<str>()
+        let missing_fds = Vec.new<i32>()
+        assert ba_core.os_proc_run_capture("/nonexistent/tcu-missing", missing_argv, missing_env, "", missing_fds).is_err()
+    }
+}
+
+test "os proc spawn write read_line wait free and stderr log" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let dir = tcu_temp("tcu-spawn-")?
+        defer { let _ = ba_core.fs_remove_tree(dir) }
+        let log_path = ba_core.path_join(dir, "stderr.log")
+        let argv = Vec.with_capacity<str>(2u64)
+        argv.push("-c")
+        argv.push("read line; echo got:$$line; echo done; echo warn >&2")
+        let env = Vec.new<str>()
+        let fds = Vec.new<i32>()
+        let (handle, pid) = ba_core.os_proc_spawn("/bin/sh", argv, env, "", log_path, fds)?
+        assert handle != 0u64
+        assert pid > 0u64
+        assert ba_core.os_pid() != pid
+        let payload = Vec.with_capacity<u8>(12u64)
+        payload.push_bytes(b"hello world\n")
+        ba_core.os_proc_write(handle, payload.view_of())?
+        ba_core.os_proc_close_stdin(handle)?
+        let l1 = ba_core.os_proc_read_line(handle, 5000i64)?
+        match l1 {
+            ba_core.CosProcRead.Line { data } => {
+                assert tcu_bytes_str(data) == "got:hello world"
+            }
+            ba_core.CosProcRead.Wait => assert false
+            ba_core.CosProcRead.Eof => assert false
+        }
+        let l2 = ba_core.os_proc_read_line(handle, 5000i64)?
+        match l2 {
+            ba_core.CosProcRead.Line { data } => {
+                assert tcu_bytes_str(data) == "done"
+            }
+            ba_core.CosProcRead.Wait => assert false
+            ba_core.CosProcRead.Eof => assert false
+        }
+        let l3 = ba_core.os_proc_read_line(handle, 5000i64)?
+        match l3 {
+            ba_core.CosProcRead.Line { data } => {
+                let _ = data
+                assert false
+            }
+            ba_core.CosProcRead.Wait => assert false
+            ba_core.CosProcRead.Eof => {}
+        }
+        let code = ba_core.os_proc_wait(handle)?
+        assert code == 0i32
+        ba_core.os_proc_free(handle)
+        let log_text = ba_core.fs_read_text(log_path)?
+        assert log_text == "warn\n"
+
+        let miss_argv = Vec.new<str>()
+        let miss_env = Vec.new<str>()
+        let miss_fds = Vec.new<i32>()
+        assert ba_core.os_proc_spawn("/nonexistent/tcu-missing", miss_argv, miss_env, "", "", miss_fds).is_err()
+    }
+}
+
+test "os proc try_wait_status separates exit 137 from SIGKILL" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let env1 = Vec.new<str>()
+        let fds1 = Vec.new<i32>()
+        let argv_exit = Vec.with_capacity<str>(2u64)
+        argv_exit.push("-c")
+        argv_exit.push("exit 137")
+        let (h_exit, pid_exit) = ba_core.os_proc_spawn("/bin/sh", argv_exit, env1, "", "", fds1)?
+        let _ = pid_exit
+        let legacy_exit = ba_core.os_proc_wait(h_exit)?
+        assert legacy_exit == 137i32
+        let st_exit = ba_core.os_proc_try_wait_status(h_exit)?
+        match st_exit {
+            .Some(v) => match v {
+                ba_core.CosProcExit.Code { code } => assert code == 137i32,
+                ba_core.CosProcExit.Signal { number } => {
+                    let _ = number
+                    assert false
+                },
+            },
+            .None => assert false,
+        }
+        ba_core.os_proc_free(h_exit)
+
+        let env2 = Vec.new<str>()
+        let fds2 = Vec.new<i32>()
+        let argv_sig = Vec.with_capacity<str>(2u64)
+        argv_sig.push("-c")
+        argv_sig.push("kill -9 $$$$")
+        let (h_sig, pid_sig) = ba_core.os_proc_spawn("/bin/sh", argv_sig, env2, "", "", fds2)?
+        let _ = pid_sig
+        let legacy_sig = ba_core.os_proc_wait(h_sig)?
+        assert legacy_sig == 137i32
+        let st_sig = ba_core.os_proc_try_wait_status(h_sig)?
+        match st_sig {
+            .Some(v) => match v {
+                ba_core.CosProcExit.Signal { number } => assert number == 9i32,
+                ba_core.CosProcExit.Code { code } => {
+                    let _ = code
+                    assert false
+                },
+            },
+            .None => assert false,
+        }
+        ba_core.os_proc_free(h_sig)
+
+        // First-reap via nonblocking try_wait_status (without a prior blocking wait).
+        let env3 = Vec.new<str>()
+        let fds3 = Vec.new<i32>()
+        let argv_nb = Vec.with_capacity<str>(2u64)
+        argv_nb.push("-c")
+        argv_nb.push("kill -9 $$$$")
+        let (h_nb, pid_nb) = ba_core.os_proc_spawn("/bin/sh", argv_nb, env3, "", "", fds3)?
+        let _ = pid_nb
+        let nb_status: Option<ba_core.CosProcExit> = .None
+        let nb_deadline = ba_core.sat_add_u64(ba_core.os_monotonic_ns(), 5_000_000_000u64)
+        while nb_status is .None && ba_core.os_monotonic_ns() < nb_deadline {
+            match ba_core.os_proc_try_wait_status(h_nb)? {
+                .Some(v) => { nb_status = .Some(v) },
+                .None => ba_core.os_sleep_ms(1u64),
+            }
+        }
+        match nb_status {
+            .Some(v) => match v {
+                ba_core.CosProcExit.Signal { number } => assert number == 9i32,
+                ba_core.CosProcExit.Code { code } => {
+                    let _ = code
+                    assert false
+                },
+            },
+            .None => assert false,
+        }
+        ba_core.os_proc_free(h_nb)
+    }
+}
+
+test "os mkdtemp creates unique owner dirs and rejects empty prefix" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let prefix = ba_core.path_join(ba_core.path_temp_dir(), "tcu-mk-")
+        let d1 = ba_core.os_mkdtemp(prefix)?
+        defer { let _ = ba_core.fs_remove_tree(d1) }
+        let d2 = ba_core.os_mkdtemp(prefix)?
+        defer { let _ = ba_core.fs_remove_tree(d2) }
+        assert d1 != d2
+        assert d1.len() == prefix.len() + 6u64
+        assert d2.len() == prefix.len() + 6u64
+        assert std.text.starts_with(d1, prefix)
+        assert std.text.starts_with(d2, prefix)
+        assert ba_core.fs_is_dir(d1)?
+        assert ba_core.fs_is_dir(d2)?
+        assert ba_core.os_mkdtemp("").is_err()
+    }
+}
+
+test "os write_owner_only replace_file mtime size and mkdir" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let dir = tcu_temp("tcu-file-")?
+        defer { let _ = ba_core.fs_remove_tree(dir) }
+        let f1 = ba_core.path_join(dir, "a.txt")
+        let f2 = ba_core.path_join(dir, "b.txt")
+        ba_core.os_write_owner_only(f1, b"first")?
+        let got1 = ba_core.fs_read(f1)?
+        assert tcu_bytes_str(got1) == "first"
+        let (mtime1, size1) = ba_core.os_file_mtime_size(f1)?
+        assert size1 == 5u64
+        assert mtime1 > 0u64
+        ba_core.os_write_owner_only(f2, b"old")?
+        ba_core.os_write_owner_only(f1, b"newcontent")?
+        let (_, size2) = ba_core.os_file_mtime_size(f1)?
+        assert size2 == 10u64
+        ba_core.os_replace_file(f1, f2)?
+        assert !(ba_core.fs_exists(f1)?)
+        assert ba_core.fs_is_file(f2)?
+        let got2 = ba_core.fs_read(f2)?
+        assert tcu_bytes_str(got2) == "newcontent"
+        let (_, size3) = ba_core.os_file_mtime_size(f2)?
+        assert size3 == 10u64
+        let sub = ba_core.path_join(dir, "sub")
+        ba_core.os_mkdir_owner_only(sub)?
+        assert ba_core.fs_is_dir(sub)?
+        assert ba_core.os_replace_file(ba_core.path_join(dir, "missing"), f2).is_err()
+    }
+}
+
+test "os slots load store cas fetch_add wrap and range errors" {
+    provide { ba_core.CoreOs } {
+        let old60 = ba_core.os_slot_load(60u32)?
+        let old61 = ba_core.os_slot_load(61u32)?
+        let old62 = ba_core.os_slot_load(62u32)?
+        let old63 = ba_core.os_slot_load(63u32)?
+        ba_core.os_slot_store(60u32, 0x1234_5678_9abc_def0u64)?
+        assert ba_core.os_slot_load(60u32)? == 0x1234_5678_9abc_def0u64
+        ba_core.os_slot_store(61u32, 5u64)?
+        assert ba_core.os_slot_cas(61u32, 5u64, 9u64)?
+        assert ba_core.os_slot_load(61u32)? == 9u64
+        assert !(ba_core.os_slot_cas(61u32, 5u64, 10u64)?)
+        assert ba_core.os_slot_load(61u32)? == 9u64
+        ba_core.os_slot_store(62u32, 0u64)?
+        assert ba_core.os_slot_fetch_add(62u32, 5u64)? == 0u64
+        assert ba_core.os_slot_load(62u32)? == 5u64
+        assert ba_core.os_slot_fetch_add(62u32, 7u64)? == 5u64
+        assert ba_core.os_slot_load(62u32)? == 12u64
+        ba_core.os_slot_store(63u32, std.u64.MAX)?
+        assert ba_core.os_slot_fetch_add(63u32, 1u64)? == std.u64.MAX
+        assert ba_core.os_slot_load(63u32)? == 0u64
+        assert ba_core.os_slot_load(64u32).is_err()
+        assert ba_core.os_slot_store(64u32, 1u64).is_err()
+        assert ba_core.os_slot_cas(64u32, 0u64, 1u64).is_err()
+        assert ba_core.os_slot_fetch_add(64u32, 1u64).is_err()
+        let _ = ba_core.os_slot_store(60u32, old60)
+        let _ = ba_core.os_slot_store(61u32, old61)
+        let _ = ba_core.os_slot_store(62u32, old62)
+        let _ = ba_core.os_slot_store(63u32, old63)
+    }
+}
+
+test "os tls runtime dir set get clear" {
+    provide { ba_core.CoreOs } {
+        ba_core.os_tls_runtime_dir_clear()
+        assert ba_core.os_tls_runtime_dir_get().is_none()
+        ba_core.os_tls_runtime_dir_set("/var/tmp/tcu-runtime-a")?
+        let got1 = ba_core.os_tls_runtime_dir_get()
+        assert tcu_opt_str_eq(got1, "/var/tmp/tcu-runtime-a")
+        ba_core.os_tls_runtime_dir_set("/var/tmp/tcu-runtime-b")?
+        let got2 = ba_core.os_tls_runtime_dir_get()
+        assert tcu_opt_str_eq(got2, "/var/tmp/tcu-runtime-b")
+        ba_core.os_tls_runtime_dir_clear()
+        assert ba_core.os_tls_runtime_dir_get().is_none()
+        ba_core.os_tls_runtime_dir_set("/var/tmp/tcu-runtime-c")?
+        assert tcu_opt_str_eq(ba_core.os_tls_runtime_dir_get(), "/var/tmp/tcu-runtime-c")
+        ba_core.os_tls_runtime_dir_clear()
+        assert ba_core.os_tls_runtime_dir_get().is_none()
+    }
+}
+
+test "os monotonic_ns advances across sleep" {
+    provide { ba_core.CoreOs } {
+        let t0 = ba_core.os_monotonic_ns()
+        assert t0 > 0u64
+        ba_core.os_sleep_ms(2u64)
+        let t1 = ba_core.os_monotonic_ns()
+        assert t1 > t0
+        assert t1 - t0 >= 1_000_000u64
+        let t2 = ba_core.os_monotonic_ns()
+        assert t2 >= t1
+    }
+}
+
+test "os pid is stable positive and differs from child" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let p1 = ba_core.os_pid()
+        let p2 = ba_core.os_pid()
+        assert p1 > 0u64
+        assert p1 == p2
+        let argv = Vec.with_capacity<str>(2u64)
+        argv.push("-c")
+        argv.push("printf '%s' $$$$")
+        let env = Vec.new<str>()
+        let fds = Vec.new<i32>()
+        let cap = ba_core.os_proc_run_capture("/bin/sh", argv, env, "", fds)?
+        assert cap.code == 0i32
+        let child_pid = ba_core.parse_u64(tcu_bytes_str(cap.stdout))?
+        assert child_pid > 0u64
+        assert child_pid != p1
+    }
+}

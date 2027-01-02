@@ -1,0 +1,396 @@
+// Crisp 3D vector-stroke orthographic coordinate rulers and grid overlays for visual agent feedback.
+namespace ba_shape.rulers
+
+/// Push an oriented 3D rectangular bar from p0 to p1 with half-thickness r.
+priv fn rl_push_bar(mut g: ba_shape.Geometry, p0: math.Vec3, p1: math.Vec3, n: math.Vec3, half_w: f32, half_d: f32) {
+    let dir = math.Vec3.sub(p1, p0)
+    let len = math.Vec3.length(dir)
+    if len <= 1e-7f32 {
+        return
+    }
+    let t = math.Vec3.scale(dir, 1.0f32 / len)
+    let perp = math.Vec3.normalize_or_zero(math.Vec3.cross(n, t))
+    let w = math.Vec3.scale(perp, half_w)
+    let d = math.Vec3.scale(n, half_d)
+    let e = math.Vec3.scale(t, half_w * 0.35f32)
+    let a = math.Vec3.sub(p0, e)
+    let b = math.Vec3.add(p1, e)
+    let base = g.positions.len().to_u32()
+    let aw = math.Vec3.sub(a, w)
+    let bw = math.Vec3.sub(b, w)
+    let apw = math.Vec3.add(a, w)
+    let bpw = math.Vec3.add(b, w)
+    let v0 = math.Vec3.sub(aw, d)
+    let v1 = math.Vec3.sub(bw, d)
+    let v2 = math.Vec3.sub(bpw, d)
+    let v3 = math.Vec3.sub(apw, d)
+    let v4 = math.Vec3.add(aw, d)
+    let v5 = math.Vec3.add(bw, d)
+    let v6 = math.Vec3.add(bpw, d)
+    let v7 = math.Vec3.add(apw, d)
+    g.positions.push(ba_shape.v3_to_arr(v0))
+    g.positions.push(ba_shape.v3_to_arr(v1))
+    g.positions.push(ba_shape.v3_to_arr(v2))
+    g.positions.push(ba_shape.v3_to_arr(v3))
+    g.positions.push(ba_shape.v3_to_arr(v4))
+    g.positions.push(ba_shape.v3_to_arr(v5))
+    g.positions.push(ba_shape.v3_to_arr(v6))
+    g.positions.push(ba_shape.v3_to_arr(v7))
+    g.indices.push([base, base + 2u32, base + 1u32])
+    g.indices.push([base, base + 3u32, base + 2u32])
+    g.indices.push([base + 4u32, base + 5u32, base + 6u32])
+    g.indices.push([base + 4u32, base + 6u32, base + 7u32])
+    g.indices.push([base, base + 1u32, base + 5u32])
+    g.indices.push([base, base + 5u32, base + 4u32])
+    g.indices.push([base + 1u32, base + 2u32, base + 6u32])
+    g.indices.push([base + 1u32, base + 6u32, base + 5u32])
+    g.indices.push([base + 2u32, base + 3u32, base + 7u32])
+    g.indices.push([base + 2u32, base + 7u32, base + 6u32])
+    g.indices.push([base + 3u32, base, base + 4u32])
+    g.indices.push([base + 3u32, base + 4u32, base + 7u32])
+}
+
+/// Normalized glyph strokes [x0, y0, x1, y1] in [0..1] x [0..1].
+priv fn rl_glyph_strokes(ch: u32) -> Vec<[f32; 4]> {
+    match ch {
+        48u32 => [[0.1f32, 0.05f32, 0.9f32, 0.05f32], [0.9f32, 0.05f32, 0.9f32, 0.95f32], [0.9f32, 0.95f32, 0.1f32, 0.95f32], [0.1f32, 0.95f32, 0.1f32, 0.05f32]],
+        49u32 => [[0.55f32, 0.05f32, 0.55f32, 0.95f32], [0.3f32, 0.78f32, 0.55f32, 0.95f32], [0.25f32, 0.05f32, 0.8f32, 0.05f32]],
+        50u32 => [[0.1f32, 0.95f32, 0.9f32, 0.95f32], [0.9f32, 0.95f32, 0.9f32, 0.52f32], [0.9f32, 0.52f32, 0.1f32, 0.52f32], [0.1f32, 0.52f32, 0.1f32, 0.05f32], [0.1f32, 0.05f32, 0.9f32, 0.05f32]],
+        51u32 => [[0.1f32, 0.95f32, 0.9f32, 0.95f32], [0.9f32, 0.95f32, 0.9f32, 0.05f32], [0.1f32, 0.05f32, 0.9f32, 0.05f32], [0.2f32, 0.52f32, 0.9f32, 0.52f32]],
+        52u32 => [[0.1f32, 0.95f32, 0.1f32, 0.48f32], [0.1f32, 0.48f32, 0.9f32, 0.48f32], [0.82f32, 0.95f32, 0.82f32, 0.05f32]],
+        53u32 => [[0.9f32, 0.95f32, 0.1f32, 0.95f32], [0.1f32, 0.95f32, 0.1f32, 0.52f32], [0.1f32, 0.52f32, 0.9f32, 0.52f32], [0.9f32, 0.52f32, 0.9f32, 0.05f32], [0.9f32, 0.05f32, 0.1f32, 0.05f32]],
+        54u32 => [[0.9f32, 0.95f32, 0.1f32, 0.95f32], [0.1f32, 0.95f32, 0.1f32, 0.05f32], [0.1f32, 0.05f32, 0.9f32, 0.05f32], [0.9f32, 0.05f32, 0.9f32, 0.52f32], [0.9f32, 0.52f32, 0.1f32, 0.52f32]],
+        55u32 => [[0.1f32, 0.95f32, 0.9f32, 0.95f32], [0.9f32, 0.95f32, 0.4f32, 0.05f32]],
+        56u32 => [[0.1f32, 0.05f32, 0.9f32, 0.05f32], [0.9f32, 0.05f32, 0.9f32, 0.95f32], [0.9f32, 0.95f32, 0.1f32, 0.95f32], [0.1f32, 0.95f32, 0.1f32, 0.05f32], [0.1f32, 0.52f32, 0.9f32, 0.52f32]],
+        57u32 => [[0.1f32, 0.05f32, 0.9f32, 0.05f32], [0.9f32, 0.05f32, 0.9f32, 0.95f32], [0.9f32, 0.95f32, 0.1f32, 0.95f32], [0.1f32, 0.95f32, 0.1f32, 0.48f32], [0.1f32, 0.48f32, 0.9f32, 0.48f32]],
+        45u32 => [[0.15f32, 0.5f32, 0.85f32, 0.5f32]],
+        43u32 => [[0.15f32, 0.5f32, 0.85f32, 0.5f32], [0.5f32, 0.2f32, 0.5f32, 0.8f32]],
+        46u32 => [[0.42f32, 0.05f32, 0.58f32, 0.05f32], [0.58f32, 0.05f32, 0.58f32, 0.18f32], [0.42f32, 0.18f32, 0.58f32, 0.18f32], [0.42f32, 0.05f32, 0.42f32, 0.18f32]],
+        40u32 => [[0.68f32, 0.98f32, 0.36f32, 0.72f32], [0.36f32, 0.72f32, 0.36f32, 0.28f32], [0.36f32, 0.28f32, 0.68f32, 0.02f32]],
+        41u32 => [[0.32f32, 0.98f32, 0.64f32, 0.72f32], [0.64f32, 0.72f32, 0.64f32, 0.28f32], [0.64f32, 0.28f32, 0.32f32, 0.02f32]],
+        58u32 => [[0.44f32, 0.66f32, 0.56f32, 0.66f32], [0.56f32, 0.66f32, 0.56f32, 0.78f32], [0.44f32, 0.78f32, 0.44f32, 0.66f32], [0.44f32, 0.22f32, 0.56f32, 0.22f32], [0.56f32, 0.22f32, 0.56f32, 0.34f32], [0.44f32, 0.34f32, 0.44f32, 0.22f32]],
+        88u32 => [[0.1f32, 0.05f32, 0.9f32, 0.95f32], [0.1f32, 0.95f32, 0.9f32, 0.05f32]],
+        89u32 => [[0.1f32, 0.95f32, 0.5f32, 0.48f32], [0.9f32, 0.95f32, 0.5f32, 0.48f32], [0.5f32, 0.48f32, 0.5f32, 0.05f32]],
+        90u32 => [[0.1f32, 0.95f32, 0.9f32, 0.95f32], [0.9f32, 0.95f32, 0.1f32, 0.05f32], [0.1f32, 0.05f32, 0.9f32, 0.05f32]],
+        70u32 => [[0.15f32, 0.05f32, 0.15f32, 0.95f32], [0.15f32, 0.95f32, 0.85f32, 0.95f32], [0.15f32, 0.52f32, 0.72f32, 0.52f32]],
+        82u32 => [[0.15f32, 0.05f32, 0.15f32, 0.95f32], [0.15f32, 0.95f32, 0.85f32, 0.95f32], [0.85f32, 0.95f32, 0.85f32, 0.52f32], [0.85f32, 0.52f32, 0.15f32, 0.52f32], [0.45f32, 0.52f32, 0.88f32, 0.05f32]],
+        84u32 => [[0.1f32, 0.95f32, 0.9f32, 0.95f32], [0.5f32, 0.05f32, 0.5f32, 0.95f32]],
+        66u32 => [[0.15f32, 0.05f32, 0.15f32, 0.95f32], [0.15f32, 0.95f32, 0.82f32, 0.95f32], [0.82f32, 0.95f32, 0.82f32, 0.05f32], [0.82f32, 0.05f32, 0.15f32, 0.05f32], [0.15f32, 0.52f32, 0.82f32, 0.52f32]],
+        75u32 => [[0.15f32, 0.05f32, 0.15f32, 0.95f32], [0.85f32, 0.95f32, 0.15f32, 0.5f32], [0.15f32, 0.5f32, 0.85f32, 0.05f32]],
+        109u32 => [[0.1f32, 0.05f32, 0.1f32, 0.65f32], [0.1f32, 0.65f32, 0.9f32, 0.65f32], [0.5f32, 0.05f32, 0.5f32, 0.65f32], [0.9f32, 0.05f32, 0.9f32, 0.65f32]],
+        99u32 => [[0.85f32, 0.65f32, 0.15f32, 0.65f32], [0.15f32, 0.65f32, 0.15f32, 0.05f32], [0.15f32, 0.05f32, 0.85f32, 0.05f32]],
+        _ => [],
+    }
+}
+
+priv fn rl_push_text(mut g: ba_shape.Geometry, text: str, center: math.Vec3, u_right: math.Vec3, v_up: math.Vec3, n_cam: math.Vec3, char_h: f32) {
+    let char_w = char_h * 0.60f32
+    let adv = char_h * 0.76f32
+    let stroke_r = std.f32.max(char_h * 0.078f32, 1e-5f32)
+    let count = std.text.char_count(text)
+    let total_w = std.f32.max(count.to_f32() - 1.0f32, 0.0f32) * adv + char_w
+    let start = math.Vec3.sub(
+        math.Vec3.sub(center, math.Vec3.scale(u_right, total_w * 0.5f32)),
+        math.Vec3.scale(v_up, char_h * 0.5f32),
+    )
+    let idx = 0u64
+    for ch in std.text.chars(text) {
+        let base = math.Vec3.add(start, math.Vec3.scale(u_right, idx.to_f32() * adv))
+        let strokes = rl_glyph_strokes(ch)
+        for st in strokes {
+            let p0 = math.Vec3.add(
+                math.Vec3.add(base, math.Vec3.scale(u_right, st[0] * char_w)),
+                math.Vec3.scale(v_up, st[1] * char_h),
+            )
+            let p1 = math.Vec3.add(
+                math.Vec3.add(base, math.Vec3.scale(u_right, st[2] * char_w)),
+                math.Vec3.scale(v_up, st[3] * char_h),
+            )
+            rl_push_bar(mut g, p0, p1, n_cam, stroke_r, stroke_r * 0.5f32)
+        }
+        idx += 1u64
+    }
+}
+
+priv fn rl_minor_tick_count(span: f32, minor: f32) -> i32 fails { ba_shape.ShapeError } {
+    let count = std.f32.round(span / minor)
+    let max_count = std.i32.MAX.to_f32()
+    if !(std.f32.is_finite(count) && count >= 0.0f32 && count <= max_count) {
+        fail ba_shape.err("invalid ruler tick count")
+    }
+    let ci = std.f32.to_i32_sat(count)
+    if ci > 1i32 { ci } else { 1i32 }
+}
+
+priv fn rl_choose_steps(max_span: f32) -> (f32, f32, u64) {
+    if max_span <= 0.16f32 {
+        (0.02f32, 0.005f32, 2u64)
+    } else if max_span <= 0.45f32 {
+        (0.05f32, 0.01f32, 2u64)
+    } else if max_span <= 1.15f32 {
+        (0.10f32, 0.02f32, 2u64)
+    } else if max_span <= 2.80f32 {
+        (0.25f32, 0.05f32, 2u64)
+    } else {
+        (0.50f32, 0.10f32, 1u64)
+    }
+}
+
+priv fn rl_format_coord(val: f32, decimals: u64) -> str {
+    if std.f32.abs(val) < 1e-5f32 {
+        return "0"
+    }
+    let s = std.text.fmt_f32_fixed(val, decimals)
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 48u8 {
+        end -= 1u64
+    }
+    if end > 0u64 && s.byte(end - 1u64) == 46u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return "0"
+    }
+    let trimmed = s[0u64..end].clone()
+    if trimmed == "-0" {
+        "0"
+    } else {
+        trimmed
+    }
+}
+
+pub fn format_coord(val: f32, decimals: u64) -> str {
+    rl_format_coord(val, decimals)
+}
+
+priv fn rl_rem_euclid(x: i64, m: i64) -> i64 {
+    let r = x % m
+    if r < 0i64 { r + m } else { r }
+}
+
+priv fn rl_tick_index(val: f32, step: f32) -> i64 fails { ba_shape.ShapeError } {
+    let q = std.f32.round(val / step).to_f64()
+    if !(std.f64.is_finite(q)
+        && q >= -9223372036854775808.0f64
+        && q < 9223372036854775808.0f64)
+    {
+        fail ba_shape.err("ruler tick range is too large")
+    }
+    q.to_i64()
+}
+
+/// Build (axes_and_labels, grid_hairlines) for the requested orthographic view.
+pub fn build_ortho_rulers(opts: ba_shape.Value) -> (ba_shape.Geometry, ba_shape.Geometry) fails { ba_shape.ShapeError } {
+    let min_v = ba_shape.shape.point(ba_shape.Value.get_or_null(opts, "min"), "ruler.min")?
+    let max_v = ba_shape.shape.point(ba_shape.Value.get_or_null(opts, "max"), "ruler.max")?
+    let valid_bounds = math.Vec3.is_finite(min_v)
+        && math.Vec3.is_finite(max_v)
+        && min_v.x <= max_v.x
+        && min_v.y <= max_v.y
+        && min_v.z <= max_v.z
+    if !valid_bounds {
+        fail ba_shape.err("invalid ruler bounds")
+    }
+    let view = match ba_shape.Value.as_str(ba_shape.Value.get_or_null(opts, "view")) {
+        .Some(s) => s,
+        .None => "front",
+    }
+    let span = math.Vec3.max(
+        math.Vec3.sub(max_v, min_v),
+        math.Vec3.splat(1e-3f32),
+    )
+    let max_span = ba_shape.v3_max_elem(span)
+    if !(std.f32.is_finite(max_span) && max_span > 0.0f32) {
+        fail ba_shape.err("invalid ruler bounds")
+    }
+
+    let (major, minor, decimals) = rl_choose_steps(max_span)
+    let line_r = std.f32.max(max_span * 0.0019f32, 1e-5f32)
+    let grid_r = std.f32.max(max_span * 0.00085f32, 1e-5f32)
+    let char_h = std.f32.max(max_span * 0.026f32, 1e-4f32)
+    let pad = max_span * 0.045f32
+
+    let u_right = math.Vec3.X
+    let v_up = math.Vec3.Z
+    let n_cam = math.Vec3.NEG_Y
+    let h_min = min_v.x
+    let h_max = max_v.x
+    let v_min = min_v.z
+    let v_max = max_v.z
+    let plane_o = math.Vec3.new(0.0f32, min_v.y - max_span * 0.015f32, 0.0f32)
+    let h_title = "X(m)"
+    let v_title = "Z(m)"
+    if view == "side" || view == "right" {
+        u_right = math.Vec3.Y
+        v_up = math.Vec3.Z
+        n_cam = math.Vec3.X
+        h_min = min_v.y
+        h_max = max_v.y
+        v_min = min_v.z
+        v_max = max_v.z
+        plane_o = math.Vec3.new(max_v.x + max_span * 0.015f32, 0.0f32, 0.0f32)
+        h_title = "-Y:FRT  Y(m)"
+        v_title = "Z(m)"
+    } else if view == "left" {
+        u_right = math.Vec3.NEG_Y
+        v_up = math.Vec3.Z
+        n_cam = math.Vec3.NEG_X
+        h_min = -max_v.y
+        h_max = -min_v.y
+        v_min = min_v.z
+        v_max = max_v.z
+        plane_o = math.Vec3.new(min_v.x - max_span * 0.015f32, 0.0f32, 0.0f32)
+        h_title = "Y(m)"
+        v_title = "Z(m)"
+    } else if view == "back" {
+        u_right = math.Vec3.NEG_X
+        v_up = math.Vec3.Z
+        n_cam = math.Vec3.Y
+        h_min = -max_v.x
+        h_max = -min_v.x
+        v_min = min_v.z
+        v_max = max_v.z
+        plane_o = math.Vec3.new(0.0f32, max_v.y + max_span * 0.015f32, 0.0f32)
+        h_title = "X(m)"
+        v_title = "Z(m)"
+    } else if view == "top" {
+        u_right = math.Vec3.X
+        v_up = math.Vec3.Y
+        n_cam = math.Vec3.Z
+        h_min = min_v.x
+        h_max = max_v.x
+        v_min = min_v.y
+        v_max = max_v.y
+        plane_o = math.Vec3.new(0.0f32, 0.0f32, max_v.z + max_span * 0.015f32)
+        h_title = "X(m)"
+        v_title = "Y(m)"
+    }
+
+    let h0 = std.f32.floor(h_min / major) * major
+    let h1 = std.f32.ceil(h_max / major) * major
+    let v0 = std.f32.floor(v_min / major) * major
+    let v1 = std.f32.ceil(v_max / major) * major
+
+    let axis_h_v = v1 + pad * 0.55f32
+    let axis_v_h = h0 - pad * 0.65f32
+
+    let axes = ba_shape.Geometry.new()
+    let grid = ba_shape.Geometry.new()
+
+    rl_push_bar(
+        mut axes,
+        math.Vec3.add(math.Vec3.add(plane_o, math.Vec3.scale(u_right, axis_v_h)), math.Vec3.scale(v_up, axis_h_v)),
+        math.Vec3.add(math.Vec3.add(plane_o, math.Vec3.scale(u_right, h1 + pad * 0.35f32)), math.Vec3.scale(v_up, axis_h_v)),
+        n_cam,
+        line_r,
+        line_r * 0.5f32,
+    )
+    rl_push_bar(
+        mut axes,
+        math.Vec3.add(math.Vec3.add(plane_o, math.Vec3.scale(u_right, axis_v_h)), math.Vec3.scale(v_up, v0)),
+        math.Vec3.add(math.Vec3.add(plane_o, math.Vec3.scale(u_right, axis_v_h)), math.Vec3.scale(v_up, axis_h_v)),
+        n_cam,
+        line_r,
+        line_r * 0.5f32,
+    )
+
+    let n_minor_h = rl_minor_tick_count(h1 - h0, minor)?
+    let major_ratio = std.f32.to_i32_sat(std.f32.max(std.f32.round(major / minor), 1.0f32)).to_i64()
+    let base_idx_h = rl_tick_index(h0, minor)?
+    let _ = base_idx_h.checked_add(n_minor_h.to_i64()) ?? fail ba_shape.err("ruler tick range is too large")
+    for step in 0i32..=n_minor_h {
+        let idx = base_idx_h + step.to_i64()
+        let h_val = idx.to_f32() * minor
+        let is_maj = rl_rem_euclid(idx, major_ratio) == 0i64
+        let tick_len = if is_maj { max_span * 0.018f32 } else { max_span * 0.009f32 }
+        let p_bot = math.Vec3.add(math.Vec3.add(plane_o, math.Vec3.scale(u_right, h_val)), math.Vec3.scale(v_up, axis_h_v))
+        let p_top = math.Vec3.add(p_bot, math.Vec3.scale(v_up, tick_len))
+        let tick_w = if is_maj { line_r } else { line_r * 0.7f32 }
+        rl_push_bar(mut axes, p_bot, p_top, n_cam, tick_w, line_r * 0.4f32)
+        if is_maj {
+            let world_val = if view == "left" || view == "back" { -h_val } else { h_val }
+            let lbl = rl_format_coord(world_val, decimals)
+            let lbl_pos = math.Vec3.add(p_top, math.Vec3.scale(v_up, char_h * 0.72f32))
+            rl_push_text(mut axes, lbl, lbl_pos, u_right, v_up, n_cam, char_h * 0.88f32)
+            rl_push_bar(
+                mut grid,
+                math.Vec3.add(math.Vec3.add(plane_o, math.Vec3.scale(u_right, h_val)), math.Vec3.scale(v_up, v0)),
+                math.Vec3.add(math.Vec3.add(plane_o, math.Vec3.scale(u_right, h_val)), math.Vec3.scale(v_up, v1)),
+                n_cam,
+                grid_r,
+                grid_r * 0.4f32,
+            )
+        }
+    }
+
+    let n_minor_v = rl_minor_tick_count(v1 - v0, minor)?
+    let base_idx_v = rl_tick_index(v0, minor)?
+    let _ = base_idx_v.checked_add(n_minor_v.to_i64()) ?? fail ba_shape.err("ruler tick range is too large")
+    for step in 0i32..=n_minor_v {
+        let idx = base_idx_v + step.to_i64()
+        let v_val = idx.to_f32() * minor
+        let is_maj = rl_rem_euclid(idx, major_ratio) == 0i64
+        let tick_len = if is_maj { max_span * 0.020f32 } else { max_span * 0.010f32 }
+        let p_right = math.Vec3.add(math.Vec3.add(plane_o, math.Vec3.scale(u_right, axis_v_h)), math.Vec3.scale(v_up, v_val))
+        let p_left = math.Vec3.sub(p_right, math.Vec3.scale(u_right, tick_len))
+        let tick_w = if is_maj { line_r } else { line_r * 0.7f32 }
+        rl_push_bar(mut axes, p_right, p_left, n_cam, tick_w, line_r * 0.4f32)
+        if is_maj {
+            let lbl = rl_format_coord(v_val, decimals)
+            let lbl_w = lbl.len().to_f32() * char_h * 0.42f32 + char_h * 0.35f32
+            let lbl_pos = math.Vec3.sub(p_left, math.Vec3.scale(u_right, lbl_w))
+            rl_push_text(mut axes, lbl, lbl_pos, u_right, v_up, n_cam, char_h)
+            rl_push_bar(
+                mut grid,
+                math.Vec3.add(math.Vec3.add(plane_o, math.Vec3.scale(u_right, h0)), math.Vec3.scale(v_up, v_val)),
+                math.Vec3.add(math.Vec3.add(plane_o, math.Vec3.scale(u_right, h1)), math.Vec3.scale(v_up, v_val)),
+                n_cam,
+                grid_r,
+                grid_r * 0.4f32,
+            )
+        }
+    }
+
+    rl_push_text(
+        mut axes,
+        h_title,
+        math.Vec3.add(
+            math.Vec3.add(plane_o, math.Vec3.scale(u_right, (h0 + h1) * 0.5f32)),
+            math.Vec3.scale(v_up, axis_h_v + max_span * 0.018f32 + char_h * 1.85f32),
+        ),
+        u_right,
+        v_up,
+        n_cam,
+        char_h * 0.90f32,
+    )
+    rl_push_text(
+        mut axes,
+        v_title,
+        math.Vec3.add(
+            math.Vec3.add(plane_o, math.Vec3.scale(u_right, axis_v_h - char_h * 0.9f32)),
+            math.Vec3.scale(v_up, axis_h_v + char_h * 0.85f32),
+        ),
+        u_right,
+        v_up,
+        n_cam,
+        char_h * 0.90f32,
+    )
+
+    if grid.indices.len() == 0u64 {
+        rl_push_bar(
+            mut grid,
+            plane_o,
+            math.Vec3.add(plane_o, math.Vec3.scale(u_right, line_r * 2.0f32)),
+            n_cam,
+            grid_r,
+            grid_r,
+        )
+    }
+    ba_shape.shape.check_size(axes.positions.len(), axes.indices.len()) catch {
+        _ => fail ba_shape.err("ruler axes overflow")
+    }
+    ba_shape.shape.check_size(grid.positions.len(), grid.indices.len()) catch {
+        _ => fail ba_shape.err("ruler grid overflow")
+    }
+    (axes, grid)
+}

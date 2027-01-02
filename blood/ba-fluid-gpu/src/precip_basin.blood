@@ -1,0 +1,462 @@
+namespace ba_fluid_gpu.precipitation
+
+// An authored lake at rest. The hydrostatic columns are time independent;
+// only the capillary sheet evolves. RN02 stores its projected render state,
+// so a cache reader needs neither GPU resources nor a rebuilt terrain map.
+
+@derive(Copy, Eq, Show)
+priv struct BsnParams {
+    priv dims: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    priv grid: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv shore: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    priv phase: [f32; 4] = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn bsn_next_up(x: f32) -> f32 {
+    if x == 0.0f32 {
+        return std.f32.from_bits(1u32)
+    }
+    if x > 0.0f32 {
+        return std.f32.from_bits(x.to_bits() + 1u32)
+    }
+    std.f32.from_bits(x.to_bits() - 1u32)
+}
+
+priv fn bsn_params(p: Puddle) -> BsnParams {
+    let n = ba_fluid_gpu.clamp_u32(p.resolution, 32u32, 1024u32)
+    let reach0 = p.radius[0] * (1.0f32 + p.shape_noise) + p.wet_rim_m
+    let reach1 = p.radius[1] * (1.0f32 + p.shape_noise) + p.wet_rim_m
+    let denom = (n - 2u32).to_f32()
+    let pitch0 = 2.0f32 * reach0 / denom
+    let pitch1 = 2.0f32 * reach1 / denom
+    let origin0 = p.center[0] - (0.5f32 * n.to_f32()) * pitch0
+    let origin1 = p.center[1] - (0.5f32 * n.to_f32()) * pitch1
+    let depth = p.depth_mm * 0.001f32
+    let min_radius = std.f32.min(p.radius[0], p.radius[1])
+    let min_pitch = std.f32.min(pitch0, pitch1)
+    let bank = std.f32.max(0.05f32 * min_radius, 2.5f32 * min_pitch)
+    let collar = std.f32.max(p.road_z + 0.00008f32, bsn_next_up(p.road_z))
+    let lift = std.f32.min(0.48f32 * depth, 0.0006f32)
+    let cells = n * n
+    BsnParams {
+        dims: [n, n, ba_fluid_gpu.div_ceil_u32(cells, 128u32), 0u32],
+        grid: [origin0, origin1, pitch0, pitch1],
+        shore: [depth, bank, collar, lift],
+        phase: [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+priv fn bsn_words(p: BsnParams) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(16u64)
+    ba_fluid_gpu.push_u32x4_words(mut out, p.dims)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.grid)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.shore)
+    ba_fluid_gpu.push_f32x4_words(mut out, p.phase)
+    move out
+}
+
+@derive(Eq, Show)
+pub struct BasinVramOutputs {
+    pub fields: ba_fluid_gpu.GpuBuf
+    pub partials: ba_fluid_gpu.GpuBuf
+    pub cells: u64
+    pub dims: [u32; 4]
+    pub blocks: u32
+    pub vec4_count: u64
+    pub vec4_stride_bytes: u64
+    pub fields_bytes: u64
+    pub partials_bytes: u64
+}
+
+/// GPU basin state: pinned render fields, reduction scratch and a resident
+/// second time-level fallback for the puddle's periodic loop blend.
+pub struct Basin {
+    priv scope: str
+    priv params: BsnParams
+    priv fields: ba_fluid_gpu.GpuBuf
+    priv partials: ba_fluid_gpu.GpuBuf
+    priv second_scratch: ba_fluid_gpu.GpuBuf
+    priv cells: u64
+}
+
+pub fn Basin.new(
+    mut ctx: ba_fluid_gpu.GpuContext,
+    config: Puddle,
+    bed: ba_fluid_gpu.GpuBuf,
+    wave: ba_fluid_gpu.GpuBuf,
+) -> Basin needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    config.validate()?
+    let params = bsn_params(config)
+    let cells = (params.dims[0] * params.dims[1]).to_u64()
+    if bed.bytes != 4u64 * cells || wave.bytes != 16u64 * cells {
+        fail ba_fluid_gpu.err_config("puddle and sheet resolutions differ")
+    }
+    ctx.ensure_kernel("basin", "basin_reduce")?
+    ctx.ensure_kernel("basin", "basin_mean")?
+    ctx.ensure_kernel("basin", "basin_project")?
+    ctx.ensure_kernel("basin", "basin_normals")?
+    let scope = ctx.alloc_scope("basin")
+    let fields = ctx.alloc_buf(scope, "pinned render fields", 32u64 * cells)?
+    let partials = ctx.alloc_buf(scope, "basin reduction", 16u64 * params.dims[2].to_u64())?
+    let second_scratch = ctx.alloc_buf(scope, "basin second time level", 16u64 * cells)?
+    Basin {
+        scope: move scope,
+        params: params,
+        fields: move fields,
+        partials: move partials,
+        second_scratch: move second_scratch,
+        cells: cells,
+    }
+}
+
+pub fn Basin.sample(
+    mut b: Basin,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    first: ba_fluid_gpu.GpuBuf,
+    bed: ba_fluid_gpu.GpuBuf,
+    other: Option<(ba_fluid_gpu.GpuBuf, f32)>,
+) -> Vec<[f32; 4]> needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if first.bytes != 16u64 * b.cells || bed.bytes != 4u64 * b.cells {
+        fail ba_fluid_gpu.err_config("puddle and sheet resolutions differ")
+    }
+    let params = b.params
+    let copy_scratch = true
+    let second = match other {
+        .Some(pair) => {
+            let alpha = pair.1
+            let second_bytes = pair.0.bytes
+            if !(alpha >= 0.0f32 && alpha <= 1.0f32) || first.bytes != second_bytes {
+                fail ba_fluid_gpu.err_config("invalid puddle loop phase or resolution")
+            }
+            let angle = alpha * (ba_fluid_gpu.PI_F32 * 0.5f32)
+            let sinv = std.f32.sin(angle)
+            let cosv = std.f32.cos(angle)
+            if alpha == 1.0f32 {
+                params.phase = [0.0f32, 1.0f32, 1.0f32, 0.0f32]
+            } else {
+                params.phase = [cosv, sinv, alpha, 0.0f32]
+            }
+            if pair.0.name == first.name {
+                copy_scratch = true
+                b.second_scratch.clone()
+            } else {
+                copy_scratch = false
+                pair.0.clone()
+            }
+        }
+        .None => b.second_scratch.clone(),
+    }
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    if copy_scratch {
+        batch.copy_buf(mut ctx, first, 0u64, b.second_scratch, 0u64, first.bytes)?
+    }
+    let blocks = params.dims[2]
+    let groups = ba_fluid_gpu.dispatch_groups_1d(blocks.to_u64())?
+    let reduce_sig = ctx.ensure_kernel("basin", "basin_reduce")?
+    let reduce_words = bsn_words(params)
+    batch.dispatch(
+        mut ctx,
+        reduce_sig,
+        groups,
+        [
+            ba_fluid_gpu.bind_ro_f(0u32, first),
+            ba_fluid_gpu.bind_ro_f(1u32, second),
+            ba_fluid_gpu.bind_ro_f(2u32, bed),
+            ba_fluid_gpu.bind_rw_f(0u32, b.fields),
+            ba_fluid_gpu.bind_rw_f(1u32, b.partials),
+        ],
+        move reduce_words,
+    )?
+    let mean_sig = ctx.ensure_kernel("basin", "basin_mean")?
+    let mean_words = bsn_words(params)
+    batch.dispatch(
+        mut ctx,
+        mean_sig,
+        (1u32, 1u32, 1u32),
+        [ba_fluid_gpu.bind_rw_f(1u32, b.partials)],
+        move mean_words,
+    )?
+    let project_sig = ctx.ensure_kernel("basin", "basin_project")?
+    let project_words = bsn_words(params)
+    batch.dispatch(
+        mut ctx,
+        project_sig,
+        groups,
+        [
+            ba_fluid_gpu.bind_ro_f(2u32, bed),
+            ba_fluid_gpu.bind_rw_f(0u32, b.fields),
+            ba_fluid_gpu.bind_rw_f(1u32, b.partials),
+        ],
+        move project_words,
+    )?
+    let normals_sig = ctx.ensure_kernel("basin", "basin_normals")?
+    let normals_words = bsn_words(params)
+    batch.dispatch(
+        mut ctx,
+        normals_sig,
+        groups,
+        [ba_fluid_gpu.bind_rw_f(0u32, b.fields)],
+        move normals_words,
+    )?
+    batch.flush(mut ctx)?
+    let words = ctx.read_buf(b.fields)?
+    let count = b.cells * 2u64
+    let out = Vec.with_capacity<[f32; 4]>(count)
+    let i = 0u64
+    while i < count {
+        out.push(ba_fluid_gpu.load_f32x4_words(words.view_of(), i * 4u64))
+        i += 1u64
+    }
+    move out
+}
+
+pub fn Basin.vram_outputs(b: Basin) -> BasinVramOutputs {
+    BasinVramOutputs {
+        fields: b.fields.clone(),
+        partials: b.partials.clone(),
+        cells: b.cells,
+        dims: b.params.dims,
+        blocks: b.params.dims[2],
+        vec4_count: b.cells * 2u64,
+        vec4_stride_bytes: 16u64,
+        fields_bytes: b.fields.bytes,
+        partials_bytes: b.partials.bytes,
+    }
+}
+
+pub fn Basin.destroy(mut b: Basin, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ctx.free_scope(b.scope)
+}
+
+@derive(Eq)
+priv struct BsnFootprint {
+    priv mesh: ba_fluid_gpu.FluidMesh = ba_fluid_gpu.FluidMesh {}
+    priv wet: Vec<f32> = []
+    priv thickness: Vec<f32> = []
+    priv height: Vec<f32> = []
+    priv foam: Vec<f32> = []
+    priv rim: Vec<f32> = []
+}
+
+priv fn bsn_smooth(t_in: f32) -> f32 {
+    let t = ba_fluid_gpu.clamp_f32(t_in, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn bsn_vertex(
+    mut f: BsnFootprint,
+    xy: [f32; 2],
+    bulk: [f32; 4],
+    wave: [f32; 4],
+    collar: f32,
+    width: f32,
+    bank: f32,
+) -> u32 {
+    let h = bulk[0]
+    let nx = bulk[1]
+    let ny = bulk[2]
+    let bottom = bulk[3]
+    let eta = wave[0]
+    let speed = wave[1]
+    let foam_v = wave[2]
+    let d = wave[3]
+    let id = f.mesh.positions.len().to_u32()
+    let nz = std.f32.sqrt(std.f32.max(1.0f32 - nx * nx - ny * ny, 0.0f32))
+    f.mesh.positions.push([xy[0], xy[1], std.f32.max(bottom + h + eta, collar)])
+    f.mesh.normals.push([nx, ny, nz])
+    f.mesh.velocities.push([0.0f32, 0.0f32, speed])
+    f.height.push(eta)
+    f.thickness.push(std.f32.max(h + eta, 0.0f32))
+    f.foam.push(foam_v)
+    let rim_v = 0.0f32
+    let wet_v = 1.0f32
+    if width == 0.0f32 {
+        rim_v = 0.0f32
+        wet_v = 1.0f32
+    } else if d >= 0.0f32 {
+        rim_v = 0.5f32 * (1.0f32 - bsn_smooth(d / (0.4f32 * bank)))
+        wet_v = 1.0f32
+    } else {
+        let t = -d / width
+        rim_v = 0.5f32 + 0.5f32 * bsn_smooth(t)
+        wet_v = 1.0f32 - bsn_smooth(2.0f32 * t - 1.0f32)
+    }
+    f.rim.push(rim_v)
+    f.wet.push(wet_v)
+    id
+}
+
+priv fn bsn_point(i: u64, n: u64, ox: f32, oy: f32, dx: f32, dy: f32) -> [f32; 2] {
+    let fx = (i % n).to_f32()
+    let fy = (i / n).to_f32()
+    [ox + (0.5f32 + fx) * dx, oy + (0.5f32 + fy) * dy]
+}
+
+priv fn bsn_crossing_key(a: u64, b: u64, level: u64) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo << 32u64) | (hi << 4u64) | level
+}
+
+/// The optical layer is a single upward interface over the road. Split the
+/// two contour bands explicitly, even for a collar narrower than one cell,
+/// and share edge crossings. No side walls or buried bottom faces are needed.
+pub fn basin_mesh_surface(config: Puddle, fields: [[f32; 4]]) -> ba_fluid_gpu.Surface {
+    let started = std.perf.now_ns()
+    let params = bsn_params(config)
+    let n = params.dims[0].to_u64()
+    let ox = params.grid[0]
+    let oy = params.grid[1]
+    let dx = params.grid[2]
+    let dy = params.grid[3]
+    let bank = params.shore[1]
+    let collar = params.shore[2]
+    let width = config.wet_rim_m
+    let total = n * n
+    let f = BsnFootprint {}
+    let ids = Vec.filled<u32>(total, 0xffffffffu32)
+    let i = 0u64
+    while i < total {
+        let d = fields[total + i][3]
+        if d >= -width {
+            let pt = bsn_point(i, n, ox, oy, dx, dy)
+            ids[i] = bsn_vertex(mut f, pt, fields[i], fields[total + i], collar, width, bank)
+        }
+        i += 1u64
+    }
+    let crossings = Map.new<u64, u32>()
+    let levels: [f32; 4] = [-width, -0.5f32 * width, 0.0f32, std.f32.INFINITY]
+    let first_band: u64 = if width == 0.0f32 { 2u64 } else { 0u64 }
+    let y = 0u64
+    while y + 1u64 < n {
+        let x = 0u64
+        while x + 1u64 < n {
+            let q0 = y * n + x
+            let quad: [u64; 4] = [q0, q0 + 1u64, q0 + n + 1u64, q0 + n]
+            let all_dry = true
+            let all_wet = true
+            let qi = 0u64
+            while qi < 4u64 {
+                let d = fields[total + quad[qi]][3]
+                if !(d < -width) {
+                    all_dry = false
+                }
+                if !(d >= 0.0f32) {
+                    all_wet = false
+                }
+                qi += 1u64
+            }
+            if all_dry {
+                x += 1u64
+                continue
+            }
+            f.mesh.active_cells += 1u32
+            if all_wet {
+                let a = ids[quad[0]]
+                let b = ids[quad[1]]
+                let c = ids[quad[2]]
+                let d = ids[quad[3]]
+                f.mesh.indices.push(a)
+                f.mesh.indices.push(b)
+                f.mesh.indices.push(c)
+                f.mesh.indices.push(a)
+                f.mesh.indices.push(c)
+                f.mesh.indices.push(d)
+                x += 1u64
+                continue
+            }
+            let tris: [[u64; 3]; 2] = [
+                [q0, q0 + 1u64, q0 + n + 1u64],
+                [q0, q0 + n + 1u64, q0 + n],
+            ]
+            let ti = 0u64
+            while ti < 2u64 {
+                let tri = tris[ti]
+                let d0 = fields[total + tri[0]][3]
+                let d1 = fields[total + tri[1]][3]
+                let d2 = fields[total + tri[2]][3]
+                let ds: [f32; 3] = [d0, d1, d2]
+                let band = first_band
+                while band < 3u64 {
+                    let lo = levels[band]
+                    let hi = levels[band + 1u64]
+                    let all_below = ds[0] < lo && ds[1] < lo && ds[2] < lo
+                    let all_above = ds[0] >= hi && ds[1] >= hi && ds[2] >= hi
+                    if all_below || all_above {
+                        band += 1u64
+                        continue
+                    }
+                    let polygon: [u32; 5] = [0u32, 0u32, 0u32, 0u32, 0u32]
+                    let count = 0u64
+                    let k = 0u64
+                    while k < 3u64 {
+                        let a = tri[k]
+                        let b = tri[(k + 1u64) % 3u64]
+                        let da = fields[total + a][3]
+                        let db = fields[total + b][3]
+                        if da >= lo && da <= hi {
+                            polygon[count] = ids[a]
+                            count += 1u64
+                        }
+                        let cuts: [u64; 2] = if da < db { [band, band + 1u64] } else { [band + 1u64, band] }
+                        let ci = 0u64
+                        while ci < 2u64 {
+                            let level = cuts[ci]
+                            let d = levels[level]
+                            let dmin = std.f32.min(da, db)
+                            let dmax = std.f32.max(da, db)
+                            if d > dmin && d < dmax {
+                                let key = bsn_crossing_key(a, b, level)
+                                let found = crossings.lookup(key)
+                                let vid = match found {
+                                    .Some(v) => v,
+                                    .None => {
+                                        let pa = bsn_point(a, n, ox, oy, dx, dy)
+                                        let pb = bsn_point(b, n, ox, oy, dx, dy)
+                                        let t = (d - da) / (db - da)
+                                        let xy = [pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t]
+                                        let v = bsn_vertex(
+                                            mut f,
+                                            xy,
+                                            [0.0f32, 0.0f32, 0.0f32, collar],
+                                            [0.0f32, 0.0f32, 0.0f32, d],
+                                            collar,
+                                            width,
+                                            bank,
+                                        )
+                                        crossings.insert(key, v)
+                                        v
+                                    }
+                                }
+                                polygon[count] = vid
+                                count += 1u64
+                            }
+                            ci += 1u64
+                        }
+                        k += 1u64
+                    }
+                    let kk = 2u64
+                    while kk < count {
+                        f.mesh.indices.push(polygon[0])
+                        f.mesh.indices.push(polygon[kk - 1u64])
+                        f.mesh.indices.push(polygon[kk])
+                        kk += 1u64
+                    }
+                    band += 1u64
+                }
+                ti += 1u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let elapsed = std.perf.now_ns() - started
+    f.mesh.extract_ms = elapsed.to_f64() / 1000000.0f64
+    let scalars = Vec.with_capacity<ba_fluid_gpu.PointField>(5u64)
+    scalars.push(ba_fluid_gpu.PointField { name: "height", values: move f.height })
+    scalars.push(ba_fluid_gpu.PointField { name: "foam", values: move f.foam })
+    scalars.push(ba_fluid_gpu.PointField { name: "thickness", values: move f.thickness })
+    scalars.push(ba_fluid_gpu.PointField { name: "wet_mask", values: move f.wet })
+    scalars.push(ba_fluid_gpu.PointField { name: "rain_rim", values: move f.rim })
+    ba_fluid_gpu.Surface { mesh: move f.mesh, scalars: move scalars }
+}

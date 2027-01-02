@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.assets.svg.parser
+
+pub struct Node {
+    pub name: str,
+    pub attrs: Vec<(str, str)>,
+    pub children: Vec<u64>,
+}
+
+pub struct Dom {
+    pub nodes: Vec<Node>,
+    pub root: u64,
+}
+
+pub fn Node.attr(n: Node, name: str) -> Option<str> {
+    let n_attrs: u64 = n.attrs.len()
+    let i: u64 = 0u64
+    while i < n_attrs {
+        if n.attrs[i].0 == name {
+            return .Some(n.attrs[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+}
+
+priv fn find_byte_from(s: str, start: u64, needle: u8) -> Option<u64> {
+    let n: u64 = s.len()
+    let i: u64 = start
+    while i < n {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn starts_with_at(s: str, at: u64, pat: str) -> bool {
+    let n: u64 = s.len()
+    let m: u64 = pat.len()
+    if at > n {
+        return false
+    }
+    if m > n - at {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < m {
+        if s.byte(at + i) != pat.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn find_str_from(s: str, start: u64, pat: str) -> Option<u64> {
+    let n: u64 = s.len()
+    let m: u64 = pat.len()
+    if m == 0u64 {
+        if start <= n {
+            return .Some(start)
+        }
+        return .None
+    }
+    if start > n {
+        return .None
+    }
+    if m > n - start {
+        return .None
+    }
+    let limit: u64 = n - m
+    let i: u64 = start
+    while i <= limit {
+        if starts_with_at(s, i, pat) {
+            return .Some(i)
+        }
+        if i == limit {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    let has_upper: bool = false
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            has_upper = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !has_upper {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let j: u64 = 0u64
+    while j < n {
+        let b: u8 = s.byte(j)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        j = j + 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn trim_ws(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && is_ws(s.byte(start)) {
+        start = start + 1u64
+    }
+    let end: u64 = n
+    while end > start && is_ws(s.byte(end - 1u64)) {
+        end = end - 1u64
+    }
+    let piece: str = s[start..end]
+    piece.clone()
+}
+
+priv fn cp_is_scalar(cp: u32) -> bool {
+    if cp > 1114111u32 {
+        return false
+    }
+    if cp >= 55296u32 && cp <= 57343u32 {
+        return false
+    }
+    true
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048u32 {
+        out.push_byte((192u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else if cp < 65536u32 {
+        out.push_byte((224u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else {
+        out.push_byte((240u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 12u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    }
+}
+
+priv fn parse_u32_radix(ent: str, start_at: u64, radix: u32) -> Option<u32> {
+    let n: u64 = ent.len()
+    if start_at >= n {
+        return .None
+    }
+    let idx: u64 = start_at
+    let first: u8 = ent.byte(idx)
+    if first == 43u8 {
+        idx = idx + 1u64
+        if idx >= n {
+            return .None
+        }
+    }
+    let value: u64 = 0u64
+    let count: u64 = 0u64
+    let j: u64 = idx
+    while j < n {
+        let b: u8 = ent.byte(j)
+        let digit: u32 = 0u32
+        if b >= 48u8 && b <= 57u8 {
+            digit = (b - 48u8).to_u32()
+        } else if radix == 16u32 && b >= 97u8 && b <= 102u8 {
+            digit = (b - 97u8).to_u32() + 10u32
+        } else if radix == 16u32 && b >= 65u8 && b <= 70u8 {
+            digit = (b - 65u8).to_u32() + 10u32
+        } else {
+            return .None
+        }
+        if digit >= radix {
+            return .None
+        }
+        value = value * radix.to_u64() + digit.to_u64()
+        if value > 4294967295u64 {
+            return .None
+        }
+        count = count + 1u64
+        j = j + 1u64
+    }
+    if count == 0u64 {
+        return .None
+    }
+    .Some(value.to_u32())
+}
+
+priv fn unescape(s: str) -> str {
+    let n: u64 = s.len()
+    let first_amp: u64 = match find_byte_from(s, 0u64, 38u8) {
+        .Some(v) => v,
+        .None => n,
+    }
+    if first_amp >= n {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos < n {
+        let b: u8 = s.byte(pos)
+        if b != 38u8 {
+            out.push_byte(b)
+            pos = pos + 1u64
+            continue
+        }
+        let semi: u64 = match find_byte_from(s, pos + 1u64, 59u8) {
+            .Some(v) => v,
+            .None => n,
+        }
+        if semi >= n {
+            out.push_byte(38u8)
+            pos = pos + 1u64
+            let k: u64 = pos
+            while k < n {
+                out.push_byte(s.byte(k))
+                k = k + 1u64
+            }
+            pos = n
+            continue
+        }
+        let ent: str = s[pos + 1u64..semi]
+        pos = semi + 1u64
+        if ent == "lt" {
+            out.push_byte(60u8)
+        } else if ent == "gt" {
+            out.push_byte(62u8)
+        } else if ent == "amp" {
+            out.push_byte(38u8)
+        } else if ent == "quot" {
+            out.push_byte(34u8)
+        } else if ent == "apos" {
+            out.push_byte(39u8)
+        } else if starts_with_at(ent, 0u64, "#x") || starts_with_at(ent, 0u64, "#X") {
+            let cp_hex: u32 = match parse_u32_radix(ent, 2u64, 16u32) {
+                .Some(v) => v,
+                .None => 4294967295u32,
+            }
+            if cp_is_scalar(cp_hex) {
+                push_utf8(mut out, cp_hex)
+            }
+        } else if ent.len() >= 1u64 && ent.byte(0u64) == 35u8 {
+            let cp_dec: u32 = match parse_u32_radix(ent, 1u64, 10u32) {
+                .Some(v) => v,
+                .None => 4294967295u32,
+            }
+            if cp_is_scalar(cp_dec) {
+                push_utf8(mut out, cp_dec)
+            }
+        } else {
+            out.push_byte(38u8)
+            let m: u64 = ent.len()
+            let t: u64 = 0u64
+            while t < m {
+                out.push_byte(ent.byte(t))
+                t = t + 1u64
+            }
+            out.push_byte(59u8)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn parse_document(text: str) -> Result<Dom, str> {
+    let len: u64 = text.len()
+    let pos: u64 = 0u64
+    let nodes: Vec<Node> = Vec.new<Node>()
+    let stack: Vec<u64> = Vec.new<u64>()
+    let root: u64 = std.u64.MAX
+
+    while pos < len {
+        let lt_rel: u64 = match find_byte_from(text, pos, 60u8) {
+            .Some(v) => v,
+            .None => len,
+        }
+        if lt_rel >= len {
+            break
+        }
+        pos = lt_rel + 1u64
+        if pos >= len {
+            return .Err("XML parse error: unexpected EOF after '<'")
+        }
+        if starts_with_at(text, pos, "!--") {
+            let end_at: u64 = match find_str_from(text, pos + 3u64, "-->") {
+                .Some(v) => v,
+                .None => len,
+            }
+            if end_at >= len {
+                return .Err("XML parse error: unterminated comment")
+            }
+            pos = end_at + 3u64
+            continue
+        }
+        if starts_with_at(text, pos, "![CDATA[") {
+            let end_at: u64 = match find_str_from(text, pos + 8u64, "]]>") {
+                .Some(v) => v,
+                .None => len,
+            }
+            if end_at >= len {
+                return .Err("XML parse error: unterminated CDATA")
+            }
+            pos = end_at + 3u64
+            continue
+        }
+        if text.byte(pos) == 63u8 {
+            let end_at: u64 = match find_str_from(text, pos + 1u64, "?>") {
+                .Some(v) => v,
+                .None => len,
+            }
+            if end_at >= len {
+                return .Err("XML parse error: unterminated processing instruction")
+            }
+            pos = end_at + 2u64
+            continue
+        }
+        if text.byte(pos) == 33u8 {
+            let depth: u64 = 1u64
+            pos = pos + 1u64
+            while pos < len && depth > 0u64 {
+                let db: u8 = text.byte(pos)
+                if db == 60u8 {
+                    depth = depth + 1u64
+                } else if db == 62u8 {
+                    depth = depth - 1u64
+                }
+                pos = pos + 1u64
+            }
+            continue
+        }
+        if text.byte(pos) == 47u8 {
+            pos = pos + 1u64
+            let gt_at: u64 = match find_byte_from(text, pos, 62u8) {
+                .Some(v) => v,
+                .None => len,
+            }
+            if gt_at >= len {
+                return .Err("XML parse error: unterminated closing tag")
+            }
+            let raw_close: str = text[pos..gt_at].clone()
+            let close_name: str = ascii_lower(trim_ws(raw_close))
+            pos = gt_at + 1u64
+            let open_idx: u64 = std.u64.MAX
+            if stack.len() > 0u64 {
+                open_idx = stack[stack.len() - 1u64]
+                stack.truncate(stack.len() - 1u64)
+            }
+            if open_idx == std.u64.MAX {
+                return .Err("XML parse error: unexpected closing tag </${close_name}>")
+            }
+            if nodes[open_idx].name != close_name {
+                return .Err("XML parse error: mismatched tag </${close_name}> for <${nodes[open_idx].name}>")
+            }
+            continue
+        }
+
+        let name_start: u64 = pos
+        while pos < len {
+            let nb: u8 = text.byte(pos)
+            if is_ws(nb) || nb == 62u8 || nb == 47u8 {
+                break
+            }
+            pos = pos + 1u64
+        }
+        let raw_name: str = text[name_start..pos].clone()
+        let name: str = ascii_lower(raw_name)
+        if name.len() == 0u64 {
+            return .Err("XML parse error: empty element name")
+        }
+
+        let attrs: Vec<(str, str)> = Vec.new<(str, str)>()
+        let self_closing: bool = false
+        let tag_done: bool = false
+        while !tag_done {
+            while pos < len && is_ws(text.byte(pos)) {
+                pos = pos + 1u64
+            }
+            if pos >= len {
+                return .Err("XML parse error: unterminated tag <${name}>")
+            }
+            let cur: u8 = text.byte(pos)
+            if cur == 62u8 {
+                pos = pos + 1u64
+                tag_done = true
+            } else if cur == 47u8 {
+                pos = pos + 1u64
+                if pos >= len || text.byte(pos) != 62u8 {
+                    return .Err("XML parse error: expected '/>' in <${name}>")
+                }
+                pos = pos + 1u64
+                self_closing = true
+                tag_done = true
+            } else {
+                let attr_start: u64 = pos
+                while pos < len {
+                    let ab: u8 = text.byte(pos)
+                    if is_ws(ab) || ab == 61u8 || ab == 62u8 || ab == 47u8 {
+                        break
+                    }
+                    pos = pos + 1u64
+                }
+                let key: str = text[attr_start..pos].clone()
+                while pos < len && is_ws(text.byte(pos)) {
+                    pos = pos + 1u64
+                }
+                if pos >= len || text.byte(pos) != 61u8 {
+                    return .Err("XML parse error: expected '=' after attribute '${key}'")
+                }
+                pos = pos + 1u64
+                while pos < len && is_ws(text.byte(pos)) {
+                    pos = pos + 1u64
+                }
+                if pos >= len {
+                    return .Err("XML parse error: expected quote for attribute '${key}'")
+                }
+                let quote: u8 = text.byte(pos)
+                if quote != 34u8 && quote != 39u8 {
+                    return .Err("XML parse error: expected quote for attribute '${key}'")
+                }
+                pos = pos + 1u64
+                let val_start: u64 = pos
+                while pos < len && text.byte(pos) != quote {
+                    pos = pos + 1u64
+                }
+                if pos >= len {
+                    return .Err("XML parse error: unterminated attribute value for '${key}'")
+                }
+                let raw_val: str = text[val_start..pos].clone()
+                let value: str = unescape(raw_val)
+                pos = pos + 1u64
+                let pair: (str, str) = (key, value)
+                attrs.push(move pair)
+            }
+        }
+
+        let idx: u64 = nodes.len()
+        let children: Vec<u64> = Vec.new<u64>()
+        let node: Node = Node { name: name, attrs: attrs, children: children }
+        nodes.push(move node)
+        if stack.len() > 0u64 {
+            let parent_idx: u64 = stack[stack.len() - 1u64]
+            nodes[parent_idx].children.push(idx)
+        } else if root == std.u64.MAX {
+            root = idx
+        }
+        if !self_closing {
+            stack.push(idx)
+        }
+    }
+
+    if stack.len() > 0u64 {
+        let top_idx: u64 = stack[stack.len() - 1u64]
+        return .Err("XML parse error: unclosed element <${nodes[top_idx].name}>")
+    }
+    if root == std.u64.MAX {
+        return .Err("XML document has no root element")
+    }
+    .Ok(Dom { nodes: nodes, root: root })
+}

@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.phases
+
+// Where a command's wall time went, on the receipts of spatial.clearance and render.*:
+// queue_wait_ms waits behind other work (session queue plus GPU slot); exec_ms the work
+// itself; eval_ms the rest. One clock per command, split once at its end so no time is
+// counted twice.
+
+/// A command's waits and execution so far. Every time is passed in, so a test can drive it.
+@derive(Copy, Eq)
+pub struct PhaseClock {
+    pub active: bool,
+    pub waited_ns: u64,
+    pub compiled_ns: u64,
+    pub exec_ns: u64,
+    pub running_since_ns: Option<u64>,
+}
+
+pub fn PhaseClock.new() -> PhaseClock {
+    PhaseClock {
+        active: false,
+        waited_ns: 0u64,
+        compiled_ns: 0u64,
+        exec_ns: 0u64,
+        running_since_ns: .None,
+    }
+}
+
+/// Open the active clock of a command scope.
+pub fn PhaseClock.begin() -> PhaseClock {
+    PhaseClock {
+        active: true,
+        waited_ns: 0u64,
+        compiled_ns: 0u64,
+        exec_ns: 0u64,
+        running_since_ns: .None,
+    }
+}
+
+priv fn ph_stop_raw(mut c: PhaseClock, now_ns: u64) {
+    match c.running_since_ns {
+        .Some(since) => {
+            c.running_since_ns = .None
+            let delta: u64 = std.u64.saturating_sub(now_ns, since)
+            c.exec_ns = std.u64.saturating_add(c.exec_ns, delta)
+        },
+        .None => {}
+    }
+}
+
+/// A wait that took dur_ns ended: for a GPU slot, or (compiled) for Cycles kernels.
+pub fn PhaseClock.wait(mut c: PhaseClock, dur_ns: u64, compiled: bool) {
+    if !c.active {
+        return
+    }
+    if compiled {
+        c.compiled_ns = std.u64.saturating_add(c.compiled_ns, dur_ns)
+    } else {
+        c.waited_ns = std.u64.saturating_add(c.waited_ns, dur_ns)
+    }
+    match c.running_since_ns {
+        .Some(since) => {
+            if dur_ns <= std.u64.MAX - since {
+                c.running_since_ns = .Some(since + dur_ns)
+            }
+        },
+        .None => {}
+    }
+}
+
+/// The execution starts, unless it runs.
+pub fn PhaseClock.start(mut c: PhaseClock, now_ns: u64) {
+    if !c.active {
+        return
+    }
+    match c.running_since_ns {
+        .None => {
+            c.running_since_ns = .Some(now_ns)
+        },
+        .Some(_) => {}
+    }
+}
+
+/// The execution stops; a later start resumes it.
+pub fn PhaseClock.stop(mut c: PhaseClock, now_ns: u64) {
+    if !c.active {
+        return
+    }
+    ph_stop_raw(mut c, now_ns)
+}
+
+/// Close the scope at now_ns and return its accumulated clock.
+pub fn PhaseClock.finish(mut c: PhaseClock, now_ns: u64) -> PhaseClock {
+    ph_stop_raw(mut c, now_ns)
+    c.active = false
+    c
+}
+
+/// queue_wait_ms, eval_ms and exec_ms of a command that queued queued_ns for its session
+/// and then ran for total_ns, until now_ns. Never more than queued_ns + total_ns together.
+pub fn PhaseClock.split(c: PhaseClock, queued_ns: u64, total_ns: u64, now_ns: u64) -> [u64; 3] {
+    let tmp: PhaseClock = c
+    ph_stop_raw(mut tmp, now_ns)
+    let waited: u64 = if tmp.waited_ns < total_ns { tmp.waited_ns } else { total_ns }
+    let after_waited: u64 = total_ns - waited
+    let compiled: u64 = if tmp.compiled_ns < after_waited { tmp.compiled_ns } else { after_waited }
+    let after_compiled: u64 = after_waited - compiled
+    let exec: u64 = if tmp.exec_ns < after_compiled { tmp.exec_ns } else { after_compiled }
+    let eval: u64 = after_compiled - exec
+    let queue: u64 = std.u64.saturating_add(queued_ns, waited)
+    [queue, eval, exec]
+}
+
+priv fn ph_round_ties_even(x: f64) -> f64 {
+    let fl: f64 = std.f64.floor(x)
+    let frac: f64 = x - fl
+    if frac > 0.5 {
+        return fl + 1.0
+    }
+    if frac < 0.5 {
+        return fl
+    }
+    let half: f64 = std.f64.floor(fl / 2.0)
+    if half * 2.0 == fl {
+        fl
+    } else {
+        fl + 1.0
+    }
+}
+
+priv fn ph_secs_f64_to_ns(secs: f64) -> Option<u64> {
+    if !std.f64.is_finite(secs) || secs < 0.0 {
+        return .None
+    }
+    let nanos_f: f64 = secs * 1000000000.0
+    if !std.f64.is_finite(nanos_f) || nanos_f >= 18446744073709551616.0 {
+        return .None
+    }
+    let rounded: f64 = ph_round_ties_even(nanos_f)
+    if rounded < 0.0 || rounded >= 18446744073709551616.0 {
+        return .None
+    }
+    .Some(rounded.to_u64())
+}
+
+priv fn ph_ms_field_ns(result: std.json.Value, key: str) -> Option<u64> {
+    match ba_protocol.json_obj_get(result, key) {
+        .Some(v) => {
+            match v.as_f64() {
+                .Some(x) => ph_secs_f64_to_ns(x / 1000.0),
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// The clock of the render worker that ran the command, from the result it returned.
+priv fn ph_reported(result: std.json.Value) -> Option<PhaseClock> {
+    match ph_ms_field_ns(result.clone(), "exec_ms") {
+        .Some(exec_ns) => {
+            let waited_ns: u64 = match ph_ms_field_ns(result.clone(), "queue_wait_ms") {
+                .Some(x) => x,
+                .None => 0u64,
+            }
+            let compiled_ns: u64 = match ph_ms_field_ns(result.clone(), "kernel_compile_ms") {
+                .Some(x) => x,
+                .None => 0u64,
+            }
+            .Some(PhaseClock {
+                active: false,
+                waited_ns: waited_ns,
+                compiled_ns: compiled_ns,
+                exec_ns: exec_ns,
+                running_since_ns: .None,
+            })
+        },
+        .None => .None,
+    }
+}
+
+priv fn ph_ms_value(phase_ns: u64) -> std.json.Value {
+    let whole_s: f64 = (phase_ns / 1000000000u64).to_f64()
+    let sub_ns: f64 = (phase_ns % 1000000000u64).to_f64()
+    let secs: f64 = whole_s + sub_ns / 1000000000.0
+    let rounded: f64 = std.f64.round(secs * 1000000.0) / 1000.0
+    ba_commands.jv.f64_v(rounded)
+}
+
+/// Write the phases of split into the command's result. A render worker's result already
+/// has its own: its waits and execution happened inside this call, which adds the session's
+/// queue and the sync and staging around them.
+pub fn PhaseClock.report(c: PhaseClock, mut out: std.json.Value, queued_ns: u64, total_ns: u64, now_ns: u64) {
+    if !out.is_object() {
+        return
+    }
+    let clock: PhaseClock = c
+    match ph_reported(out.clone()) {
+        .Some(worker) => {
+            clock = worker
+            clock.waited_ns = std.u64.saturating_add(clock.waited_ns, c.waited_ns)
+            clock.compiled_ns = std.u64.saturating_add(clock.compiled_ns, c.compiled_ns)
+        },
+        .None => {
+            if ba_commands.jv.has(out.clone(), "elapsed_ms") {
+                if c.waited_ns != 0u64 && !ba_commands.jv.has(out.clone(), "gpu_wait_ms") {
+                    let gv: std.json.Value = ph_ms_value(c.waited_ns)
+                    ba_protocol.json_obj_set(mut out, "gpu_wait_ms", move gv)
+                }
+                if c.compiled_ns != 0u64 && !ba_commands.jv.has(out.clone(), "kernel_compile_ms") {
+                    let kv: std.json.Value = ph_ms_value(c.compiled_ns)
+                    ba_protocol.json_obj_set(mut out, "kernel_compile_ms", move kv)
+                }
+            }
+        },
+    }
+    let phases: [u64; 3] = clock.split(queued_ns, total_ns, now_ns)
+    let keys: [str; 3] = ["queue_wait_ms", "eval_ms", "exec_ms"]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let pv: std.json.Value = ph_ms_value(phases[i])
+        ba_protocol.json_obj_set(mut out, keys[i].clone(), move pv)
+        i = i + 1u64
+    }
+}

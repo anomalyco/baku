@@ -1,0 +1,285 @@
+namespace ba_fluid_gpu.window
+
+// Grid-aligned moving-domain state and particle reconciliation.
+//
+// Shifting the simulation window only changes the grid origin in exact
+// integer cell steps. Inertial particle positions and velocities stay in the
+// same world frame inside the window, so no fictitious forces and no
+// interpolation diffusion are introduced. Particles that leave through an
+// open face are culled; closed faces clamp; open-face sponge strips damp
+// inward backflow.
+
+/// Statistics of one moving-window update.
+@derive(Eq, Show)
+pub struct WindowShiftStats {
+    /// Integer cells shifted on this update (the delta applied now).
+    pub shift_cells: [i64; 3] = [0i64, 0i64, 0i64]
+    /// Cumulative integer cell offset from the base window origin.
+    pub total_offset_cells: [i64; 3] = [0i64, 0i64, 0i64]
+    /// Number of non-zero shifts applied since construction.
+    pub shift_events: u64 = 0u64
+    /// Particles removed because they were dead or left through an open face.
+    pub culled_particles: u64 = 0u64
+    /// Particles whose velocity was damped by an open-face sponge strip.
+    pub damped_particles: u64 = 0u64
+    /// New world-space window minimum.
+    pub new_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    /// New world-space window maximum.
+    pub new_max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
+/// Moving-window origin state in exact integer cell offsets.
+@derive(Copy, Eq, Show)
+pub struct WindowState {
+    pub base_min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub base_max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub cell_offset: [i64; 3] = [0i64, 0i64, 0i64]
+    pub shift_events: u64 = 0u64
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    let r = std.i64.checked_add(a, b) catch {
+        std.Overflow {} => if b > 0i64 { std.i64.MAX } else { std.i64.MIN }
+    }
+    r
+}
+
+priv fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    let r = std.i64.checked_sub(a, b) catch {
+        std.Overflow {} => if b > 0i64 { std.i64.MIN } else { std.i64.MAX }
+    }
+    r
+}
+
+priv fn vel_vol_changed(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] != b[0] || a[1] != b[1] || a[2] != b[2] || a[3] != b[3]
+}
+
+pub fn WindowState.new(base_min: [f32; 3], base_max: [f32; 3]) -> WindowState {
+    WindowState {
+        base_min,
+        base_max,
+        cell_offset: [0i64, 0i64, 0i64],
+        shift_events: 0u64,
+    }
+}
+
+/// Constant physical size of the window.
+pub fn WindowState.size(s: WindowState) -> [f32; 3] {
+    [
+        s.base_max[0] - s.base_min[0],
+        s.base_max[1] - s.base_min[1],
+        s.base_max[2] - s.base_min[2],
+    ]
+}
+
+/// World-space bounds for the current integer cell offset.
+///
+/// The origin is evaluated in `f64` from the fixed base so thousands of
+/// shifts cannot accumulate floating-point drift.
+pub fn WindowState.current_bounds(s: WindowState, dx: f32) -> ([f32; 3], [f32; 3]) {
+    let min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        let offset = s.cell_offset[axis].to_f64() * dx.to_f64()
+        min[axis] = (s.base_min[axis].to_f64() + offset).to_f32()
+        max[axis] = (s.base_max[axis].to_f64() + offset).to_f32()
+        axis += 1u64
+    }
+    (min, max)
+}
+
+/// Exact grid-aligned integer-cell delta that centers the window on
+/// `desired_center_local`.
+pub fn WindowState.compute_delta(s: WindowState, desired_center_local: [f32; 3], dx: f32) -> [i64; 3] {
+    if !std.f32.is_finite(dx) || dx <= 0.0f32
+        || !std.f32.is_finite(desired_center_local[0])
+        || !std.f32.is_finite(desired_center_local[1])
+        || !std.f32.is_finite(desired_center_local[2])
+    {
+        return [0i64, 0i64, 0i64]
+    }
+    let size = s.size()
+    let delta: [i64; 3] = [0i64, 0i64, 0i64]
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        let desired_min = desired_center_local[axis].to_f64() - 0.5f64 * size[axis].to_f64()
+        let ratio = std.f64.round((desired_min - s.base_min[axis].to_f64()) / dx.to_f64())
+        let clamped = ba_fluid_gpu.clamp_f64(ratio, -9.0e18f64, 9.0e18f64)
+        let target = clamped.to_i64()
+        delta[axis] = sat_sub_i64(target, s.cell_offset[axis])
+        axis += 1u64
+    }
+    delta
+}
+
+/// Applies an integer cell delta and returns the updated world-space bounds.
+pub fn WindowState.apply_delta(mut s: WindowState, delta: [i64; 3], dx: f32) -> ([f32; 3], [f32; 3]) {
+    if delta[0] != 0i64 || delta[1] != 0i64 || delta[2] != 0i64 {
+        let axis: u64 = 0u64
+        while axis < 3u64 {
+            s.cell_offset[axis] = sat_add_i64(s.cell_offset[axis], delta[axis])
+            axis += 1u64
+        }
+        if s.shift_events < std.u64.MAX {
+            s.shift_events += 1u64
+        }
+    }
+    s.current_bounds(dx)
+}
+
+/// Reconciles primary particles with a shifted window.
+///
+/// Interior particles keep their exact inertial position, velocity, APIC
+/// matrix and flags. Dead particles and particles outside an open face are
+/// removed by in-place compaction. Particles outside a closed face are clamped
+/// to half a cell inside the wall with their outward normal velocity zeroed.
+/// Inside an open-face sponge strip the inward normal velocity (or the whole
+/// velocity when `outflow_only` is false) is damped by
+/// `((band - d) / band)^2 * sponge_strength`.
+///
+/// Returns `(culled_count, damped_count)`.
+pub fn reconcile_particles_for_window(
+    mut particles: Vec<ba_fluid_gpu.GpuParticle>,
+    new_min: [f32; 3],
+    new_max: [f32; 3],
+    dx: f32,
+    boundaries: ba_fluid_gpu.config.BoundaryMask,
+    sponge_cells: u32,
+    sponge_strength: f32,
+    outflow_only: bool,
+    shift_delta: [i64; 3],
+) -> (u64, u64) {
+    let _ = shift_delta
+    let closed: [bool; 6] = [
+        boundaries.x_min_closed,
+        boundaries.x_max_closed,
+        boundaries.y_min_closed,
+        boundaries.y_max_closed,
+        boundaries.z_min_closed,
+        boundaries.z_max_closed,
+    ]
+    let lo_margin: [f32; 3] = [
+        new_min[0] + 0.5f32 * dx,
+        new_min[1] + 0.5f32 * dx,
+        new_min[2] + 0.5f32 * dx,
+    ]
+    let hi_margin: [f32; 3] = [
+        new_max[0] - 0.5f32 * dx,
+        new_max[1] - 0.5f32 * dx,
+        new_max[2] - 0.5f32 * dx,
+    ]
+    let sponge_width = sponge_cells.to_f32() * dx
+    let strength = ba_fluid_gpu.clamp_f32(sponge_strength, 0.0f32, 1.0f32)
+    let use_sponge = sponge_cells > 0u32 && sponge_width > 0.0f32 && strength > 0.0f32
+
+    let culled: u64 = 0u64
+    let damped: u64 = 0u64
+    let write: u64 = 0u64
+    let count = particles.len()
+    let read: u64 = 0u64
+    while read < count {
+        let particle = particles[read].clone()
+        let keep = true
+        if (std.f32.to_bits(particle.c2_flags[3]) & 1u32) == 0u32 {
+            culled += 1u64
+            keep = false
+        }
+
+        if keep {
+            let escaped = false
+            let axis: u64 = 0u64
+            while axis < 3u64 {
+                let position = particle.pos_mass[axis]
+                if !closed[2u64 * axis] && position < new_min[axis] {
+                    escaped = true
+                }
+                if !closed[2u64 * axis + 1u64] && position > new_max[axis] {
+                    escaped = true
+                }
+                axis += 1u64
+            }
+            if escaped {
+                culled += 1u64
+                keep = false
+            }
+        }
+
+        if keep {
+            let axis: u64 = 0u64
+            while axis < 3u64 {
+                let position = particle.pos_mass[axis]
+                if closed[2u64 * axis] && position < lo_margin[axis] {
+                    particle.pos_mass[axis] = lo_margin[axis]
+                    if particle.vel_vol[axis] < 0.0f32 {
+                        particle.vel_vol[axis] = 0.0f32
+                    }
+                } else if closed[2u64 * axis + 1u64] && position > hi_margin[axis] {
+                    particle.pos_mass[axis] = hi_margin[axis]
+                    if particle.vel_vol[axis] > 0.0f32 {
+                        particle.vel_vol[axis] = 0.0f32
+                    }
+                }
+                axis += 1u64
+            }
+
+            if use_sponge {
+                let before = particle.vel_vol
+                let axis2: u64 = 0u64
+                while axis2 < 3u64 {
+                    if !closed[2u64 * axis2] {
+                        let distance = particle.pos_mass[axis2] - new_min[axis2]
+                        if distance >= 0.0f32 && distance < sponge_width {
+                            let t = (sponge_width - distance) / sponge_width
+                            let weight = t * t * strength
+                            let factor = 1.0f32 - weight
+                            if outflow_only {
+                                if particle.vel_vol[axis2] > 0.0f32 {
+                                    particle.vel_vol[axis2] *= factor
+                                }
+                            } else {
+                                let k: u64 = 0u64
+                                while k < 3u64 {
+                                    particle.vel_vol[k] *= factor
+                                    k += 1u64
+                                }
+                            }
+                        }
+                    }
+                    if !closed[2u64 * axis2 + 1u64] {
+                        let distance = new_max[axis2] - particle.pos_mass[axis2]
+                        if distance >= 0.0f32 && distance < sponge_width {
+                            let t = (sponge_width - distance) / sponge_width
+                            let weight = t * t * strength
+                            let factor = 1.0f32 - weight
+                            if outflow_only {
+                                if particle.vel_vol[axis2] < 0.0f32 {
+                                    particle.vel_vol[axis2] *= factor
+                                }
+                            } else {
+                                let k2: u64 = 0u64
+                                while k2 < 3u64 {
+                                    particle.vel_vol[k2] *= factor
+                                    k2 += 1u64
+                                }
+                            }
+                        }
+                    }
+                    axis2 += 1u64
+                }
+                if vel_vol_changed(particle.vel_vol, before) {
+                    damped += 1u64
+                }
+            }
+
+            let _ = std.Vec.replace(mut particles, write, move particle) catch {
+                std.NotFound {} => ba_fluid_gpu.GpuParticle {}
+            }
+            write += 1u64
+        }
+        read += 1u64
+    }
+    particles.truncate(write)
+    (culled, damped)
+}

@@ -1,0 +1,368 @@
+namespace ba_anim.shape
+
+// Deterministic unit tests for shape-key preparation and evaluation.
+
+priv fn sht_pos1(x: f32, y: f32, z: f32) -> Vec<[f32; 3]> {
+    let v = Vec.new<[f32; 3]>()
+    v.push([x, y, z])
+    v
+}
+
+priv fn sht_key_block(name: str, positions: Vec<[f32; 3]>) -> ba_anim.blend.KeyBlock {
+    ba_anim.blend.KeyBlock {
+        name: name.clone(),
+        positions: positions.clone(),
+        relative: 0u64,
+        value: 0.0f32,
+        slider_min: 0.0f32,
+        slider_max: 1.0f32,
+        position: 0.0f32,
+        interpolation: 0i32,
+        muted: false,
+        vertex_group: "",
+    }
+}
+
+priv fn sht_keys(relative: bool, basis: u64, blocks: Vec<ba_anim.blend.KeyBlock>) -> ba_anim.blend.ShapeKeys {
+    ba_anim.blend.ShapeKeys {
+        old: 0u64,
+        name: "Key",
+        relative: relative,
+        time: 0.0f32,
+        basis: basis,
+        blocks: blocks.clone(),
+    }
+}
+
+priv fn sht_fvec2(a: f32, b: f32) -> Vec<f32> {
+    let v = Vec.new<f32>()
+    v.push(a)
+    v.push(b)
+    v
+}
+
+priv fn sht_fvec3(a: f32, b: f32, c: f32) -> Vec<f32> {
+    let v = Vec.new<f32>()
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v
+}
+
+priv fn sht_fvec_eq(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn sht_v3_eq(a: math.Vec3, b: math.Vec3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+priv fn sht_v3vec_eq(a: Vec<math.Vec3>, b: Vec<math.Vec3>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if !sht_v3_eq(a[i], b[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn sht_ok_shapes(r: Result<Shapes, ba_anim.AnimError>) -> Shapes {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            Shapes {}
+        }
+    }
+}
+
+priv fn sht_ok_coefficients(r: Result<Vec<f32>, ba_anim.AnimError>) -> Vec<f32> {
+    match r {
+        .Ok(v) => v.clone(),
+        .Err(_) => {
+            assert false
+            Vec.new<f32>()
+        }
+    }
+}
+
+priv fn sht_prepare_is_err(r: Result<Shapes, ba_anim.AnimError>) -> bool {
+    match r {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+}
+
+priv fn sht_coefficients_is_err(r: Result<Vec<f32>, ba_anim.AnimError>) -> bool {
+    match r {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+}
+
+priv fn sht_blend_is_err(r: Result<Vec<math.Vec3>, ba_anim.AnimError>) -> bool {
+    match r {
+        .Err(_) => true,
+        .Ok(_) => false,
+    }
+}
+
+priv fn sht_assert_close(a: f32, b: f32) {
+    assert std.f32.abs(a - b) < 1e-5f32
+}
+
+priv fn sht_make_mode(kind: i32) -> ba_anim.blend.ShapeKeys {
+    let blocks = Vec.new<ba_anim.blend.KeyBlock>()
+    let basis = sht_key_block("Basis", sht_pos1(0.0f32, 0.0f32, 0.0f32))
+    basis.interpolation = kind
+    blocks.push(basis)
+    let b0 = sht_key_block("Key 0", sht_pos1(10.0f32, 0.0f32, 0.0f32))
+    b0.position = 1.0f32
+    b0.interpolation = kind
+    blocks.push(b0)
+    let b1 = sht_key_block("Key 1", sht_pos1(20.0f32, 0.0f32, 0.0f32))
+    b1.position = 2.0f32
+    b1.interpolation = kind
+    blocks.push(b1)
+    sht_keys(false, 0u64, blocks)
+}
+
+test "relative blend respects slider mute and basis" {
+    let first = sht_key_block("First", sht_pos1(2.0f32, 0.0f32, 0.0f32))
+    first.slider_min = -1.0f32
+    first.slider_max = 0.5f32
+    let muted = sht_key_block("Muted", sht_pos1(10.0f32, 0.0f32, 0.0f32))
+    muted.muted = true
+    let blocks = Vec.new<ba_anim.blend.KeyBlock>()
+    blocks.push(sht_key_block("Basis", sht_pos1(0.0f32, 0.0f32, 0.0f32)))
+    blocks.push(first)
+    blocks.push(muted)
+    let k = sht_keys(true, 0u64, blocks)
+    let mesh = ba_anim.blend.Mesh {}
+    mesh.positions = sht_pos1(0.0f32, 0.0f32, 0.0f32)
+    let shapes = sht_ok_shapes(prepare(k, mesh))
+    assert shapes.deltas.len() == 3u64
+    assert shapes.deltas[0][0] == math.Vec3.ZERO
+    let weights = sht_ok_coefficients(coefficients(k, sht_fvec3(1.0f32, 4.0f32, 1.0f32), 0.0f32))
+    assert sht_fvec_eq(weights, sht_fvec3(0.0f32, 0.5f32, 0.0f32))
+    let blended = match blend(shapes, weights) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<math.Vec3>()
+        }
+    }
+    assert blended.len() == 1u64
+    assert sht_v3_eq(blended[0], math.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+    assert sht_coefficients_is_err(coefficients(k, sht_fvec2(1.0f32, 2.0f32), 0.0f32))
+    k.blocks[1].slider_min = 2.0f32
+    assert sht_coefficients_is_err(coefficients(k, sht_fvec3(1.0f32, 0.5f32, 1.0f32), 0.0f32))
+}
+
+test "relative uses reference chain and vertex group" {
+    let chain = sht_key_block("Chain", sht_pos2(4.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    let relative = sht_key_block("Relative", sht_pos2(3.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32))
+    relative.relative = 1u64
+    let blocks = Vec.new<ba_anim.blend.KeyBlock>()
+    blocks.push(sht_key_block("Basis", sht_pos2(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)))
+    blocks.push(chain)
+    blocks.push(relative)
+    let k = sht_keys(true, 0u64, blocks)
+    let mesh = ba_anim.blend.Mesh {}
+    mesh.positions = sht_pos2(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let groups = Vec.new<str>()
+    groups.push("Mask")
+    mesh.vertex_groups = groups
+    let weights = Vec.new<Vec<(u32, f32)>>()
+    let w0 = Vec.new<(u32, f32)>()
+    w0.push((0u32, 0.5f32))
+    let w1 = Vec.new<(u32, f32)>()
+    w1.push((0u32, 0.25f32))
+    weights.push(w0)
+    weights.push(w1)
+    mesh.weights = weights
+    let shapes = sht_ok_shapes(prepare(k, mesh))
+    assert sht_v3vec_eq(shapes.deltas[1], sht_v3vec2(4.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    assert sht_v3vec_eq(shapes.deltas[2], sht_v3vec2(-1.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32))
+    let with_mask = k.clone()
+    with_mask.blocks[2].vertex_group = "Mask"
+    let masked = sht_ok_shapes(prepare(with_mask, mesh))
+    assert sht_v3vec_eq(masked.deltas[2], sht_v3vec2(-0.5f32, 0.0f32, 0.0f32, 0.5f32, 0.0f32, 0.0f32))
+    with_mask.blocks[1].vertex_group = "Missing"
+    let unmasked = sht_ok_shapes(prepare(with_mask, mesh))
+    assert sht_v3vec_eq(unmasked.deltas[1], sht_v3vec2(4.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    with_mask.blocks[1].vertex_group = "Mask"
+    let masked2 = sht_ok_shapes(prepare(with_mask, mesh))
+    assert sht_v3vec_eq(masked2.deltas[1], sht_v3vec2(2.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32))
+}
+
+priv fn sht_pos2(
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+) -> Vec<[f32; 3]> {
+    let v = Vec.new<[f32; 3]>()
+    v.push([ax, ay, az])
+    v.push([bx, by, bz])
+    v
+}
+
+priv fn sht_v3vec2(
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+) -> Vec<math.Vec3> {
+    let v = Vec.new<math.Vec3>()
+    v.push(math.Vec3.new(ax, ay, az))
+    v.push(math.Vec3.new(bx, by, bz))
+    v
+}
+
+test "relative flattens vertex group weights" {
+    let shaped = sht_key_block("Masked", sht_pos2(2.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32))
+    shaped.vertex_group = "Mask"
+    let blocks = Vec.new<ba_anim.blend.KeyBlock>()
+    blocks.push(sht_key_block("Basis", sht_pos2(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)))
+    blocks.push(shaped)
+    let k = sht_keys(true, 0u64, blocks)
+    let mesh = ba_anim.blend.Mesh {}
+    mesh.positions = sht_pos2(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let groups = Vec.new<str>()
+    groups.push("Mask")
+    mesh.vertex_groups = groups
+    let weights = Vec.new<Vec<(u32, f32)>>()
+    let w0 = Vec.new<(u32, f32)>()
+    w0.push((0u32, 0.25f32))
+    let w1 = Vec.new<(u32, f32)>()
+    w1.push((0u32, 0.75f32))
+    weights.push(w0)
+    weights.push(w1)
+    mesh.weights = weights
+    let shapes = sht_ok_shapes(prepare(k, mesh))
+    assert sht_v3vec_eq(shapes.deltas[1], sht_v3vec2(0.5f32, 0.0f32, 0.0f32, 1.5f32, 0.0f32, 0.0f32))
+    let coeffs = sht_ok_coefficients(coefficients(k, sht_fvec2(0.0f32, 2.0f32), 0.0f32))
+    assert sht_fvec_eq(coeffs, sht_fvec2(0.0f32, 1.0f32))
+    let blended = match blend(shapes, coeffs) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<math.Vec3>()
+        }
+    }
+    assert sht_v3vec_eq(blended, sht_v3vec2(0.5f32, 0.0f32, 0.0f32, 1.5f32, 0.0f32, 0.0f32))
+}
+
+test "absolute linear evaluates time in ctime units" {
+    let middle = sht_key_block("Middle", sht_pos1(10.0f32, 0.0f32, 0.0f32))
+    middle.position = 1.0f32
+    let last = sht_key_block("Last", sht_pos1(20.0f32, 0.0f32, 0.0f32))
+    last.position = 2.0f32
+    let blocks = Vec.new<ba_anim.blend.KeyBlock>()
+    blocks.push(sht_key_block("Basis", sht_pos1(0.0f32, 0.0f32, 0.0f32)))
+    blocks.push(middle)
+    blocks.push(last)
+    let k = sht_keys(false, 0u64, blocks)
+    let mesh = ba_anim.blend.Mesh {}
+    mesh.positions = sht_pos1(0.0f32, 0.0f32, 0.0f32)
+    let shapes = sht_ok_shapes(prepare(k, mesh))
+    assert sht_v3vec_eq(shapes.deltas[1], sht_v3vec1(10.0f32, 0.0f32, 0.0f32))
+    assert sht_v3vec_eq(shapes.deltas[2], sht_v3vec1(20.0f32, 0.0f32, 0.0f32))
+    let empty = Vec.new<f32>()
+    let at_half = sht_ok_coefficients(coefficients(k, empty, 50.0f32))
+    assert sht_fvec_eq(at_half, sht_fvec3(0.5f32, 0.5f32, 0.0f32))
+    let blended = match blend(shapes, at_half) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<math.Vec3>()
+        }
+    }
+    assert sht_v3vec_eq(blended, sht_v3vec1(5.0f32, 0.0f32, 0.0f32))
+    assert sht_fvec_eq(sht_ok_coefficients(coefficients(k, Vec.new<f32>(), -10.0f32)), sht_fvec3(1.0f32, 0.0f32, 0.0f32))
+    assert sht_fvec_eq(sht_ok_coefficients(coefficients(k, Vec.new<f32>(), 999.0f32)), sht_fvec3(0.0f32, 0.0f32, 1.0f32))
+    assert sht_fvec_eq(sht_ok_coefficients(coefficients(k, Vec.new<f32>(), 150.0f32)), sht_fvec3(0.0f32, 0.5f32, 0.5f32))
+}
+
+priv fn sht_v3vec1(x: f32, y: f32, z: f32) -> Vec<math.Vec3> {
+    let v = Vec.new<math.Vec3>()
+    v.push(math.Vec3.new(x, y, z))
+    v
+}
+
+test "absolute interpolation modes match blender weights" {
+    let linear = sht_ok_coefficients(coefficients(sht_make_mode(0i32), Vec.new<f32>(), 50.0f32))
+    assert sht_fvec_eq(linear, sht_fvec3(0.5f32, 0.5f32, 0.0f32))
+
+    let cardinal = sht_ok_coefficients(coefficients(sht_make_mode(1i32), Vec.new<f32>(), 50.0f32))
+    sht_assert_close(cardinal[0], 0.5f32)
+    sht_assert_close(cardinal[1], 0.58875f32)
+    sht_assert_close(cardinal[2], -0.08875f32)
+
+    let bspline = sht_ok_coefficients(coefficients(sht_make_mode(2i32), Vec.new<f32>(), 50.0f32))
+    sht_assert_close(bspline[0], 0.5f32)
+    sht_assert_close(bspline[1], 0.47916666f32)
+    sht_assert_close(bspline[2], 0.02083333f32)
+
+    let catmull = sht_ok_coefficients(coefficients(sht_make_mode(3i32), Vec.new<f32>(), 50.0f32))
+    sht_assert_close(catmull[0], 0.5f32)
+    sht_assert_close(catmull[1], 0.5625f32)
+    sht_assert_close(catmull[2], -0.0625f32)
+}
+
+test "absolute matches blender mixed interpolation" {
+    let first = sht_key_block("Basis", sht_pos1(0.0f32, 0.0f32, 0.0f32))
+    first.interpolation = 0i32
+    let second = sht_key_block("Second", sht_pos1(10.0f32, 0.0f32, 0.0f32))
+    second.position = 1.0f32
+    second.interpolation = 3i32
+    let third = sht_key_block("Third", sht_pos1(20.0f32, 0.0f32, 0.0f32))
+    third.position = 2.0f32
+    third.interpolation = 0i32
+    let blocks = Vec.new<ba_anim.blend.KeyBlock>()
+    blocks.push(first)
+    blocks.push(second)
+    blocks.push(third)
+    let k = sht_keys(false, 0u64, blocks)
+    let mixed = sht_ok_coefficients(coefficients(k, Vec.new<f32>(), 50.0f32))
+    sht_assert_close(mixed[0], 0.5f32)
+    sht_assert_close(mixed[1], 0.53125f32)
+    sht_assert_close(mixed[2], -0.03125f32)
+}
+
+test "rejects invalid prepare and blend inputs" {
+    let blocks = Vec.new<ba_anim.blend.KeyBlock>()
+    blocks.push(sht_key_block("Basis", sht_pos1(0.0f32, 0.0f32, 0.0f32)))
+    let k = sht_keys(false, 0u64, blocks)
+    let mesh = ba_anim.blend.Mesh {}
+    mesh.positions = sht_pos1(0.0f32, 0.0f32, 0.0f32)
+    let shapes = sht_ok_shapes(prepare(k, mesh))
+    assert sht_blend_is_err(blend(shapes, Vec.new<f32>()))
+    let bad_blocks = Vec.new<ba_anim.blend.KeyBlock>()
+    bad_blocks.push(sht_key_block("Basis", sht_pos1(0.0f32, 0.0f32, 0.0f32)))
+    let bad = sht_keys(false, 1u64, bad_blocks)
+    assert sht_prepare_is_err(prepare(bad, mesh))
+    let mismatched = ba_anim.blend.Mesh {}
+    mismatched.positions = sht_pos2(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert sht_prepare_is_err(prepare(k, mismatched))
+    let rel_blocks = Vec.new<ba_anim.blend.KeyBlock>()
+    rel_blocks.push(sht_key_block("Basis", sht_pos1(0.0f32, 0.0f32, 0.0f32)))
+    rel_blocks.push(sht_key_block("Bad", sht_pos1(1.0f32, 1.0f32, 1.0f32)))
+    let bad_relative = sht_keys(true, 0u64, rel_blocks)
+    bad_relative.blocks[1].relative = 7u64
+    let mesh1 = ba_anim.blend.Mesh {}
+    mesh1.positions = sht_pos1(0.0f32, 0.0f32, 0.0f32)
+    assert sht_prepare_is_err(prepare(bad_relative, mesh1))
+}

@@ -1,0 +1,751 @@
+namespace ba_remesh_gpu
+
+// Pure-Blood sparse mesh processing, surface extraction, and booleans.
+// Distances use the input coordinate unit.
+
+priv const RM_MAX_U32_U64: u64 = 4294967295u64
+priv const RM_NONE_U64: u64 = std.u64.MAX
+
+@derive(Copy, Eq, Hash)
+priv struct RmPosKey {
+    priv x: u32
+    priv y: u32
+    priv z: u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct RmFaceKey {
+    priv a: u32
+    priv b: u32
+    priv c: u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct RmEdgeKey {
+    priv u: u32
+    priv v: u32
+}
+
+priv struct RmHalfEdges {
+    priv head: Map<RmEdgeKey, u64>
+    priv next: Vec<u64>
+    priv prev: Vec<u64>
+    priv alive: Vec<bool>
+}
+
+priv fn rm_pos_key(p: [f32; 3]) -> RmPosKey {
+    let x = if p[0u64] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[0u64]) }
+    let y = if p[1u64] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[1u64]) }
+    let z = if p[2u64] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[2u64]) }
+    RmPosKey { x: x, y: y, z: z }
+}
+
+priv fn rm_edge_key(u: u32, v: u32) -> RmEdgeKey {
+    RmEdgeKey { u: u, v: v }
+}
+
+priv fn rm_canon(t: [u32; 3]) -> RmFaceKey {
+    let a = t[0u64]
+    let b = t[1u64]
+    let c = t[2u64]
+    if a <= b && a <= c {
+        RmFaceKey { a: a, b: b, c: c }
+    } else if b <= c {
+        RmFaceKey { a: b, b: c, c: a }
+    } else {
+        RmFaceKey { a: c, b: a, c: b }
+    }
+}
+
+priv fn rm_f3_to_d(p: [f32; 3]) -> [f64; 3] {
+    [p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()]
+}
+
+priv fn rm_dsub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+priv fn rm_ddot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64]
+}
+
+priv fn rm_dcross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1u64] * b[2u64] - a[2u64] * b[1u64],
+        a[2u64] * b[0u64] - a[0u64] * b[2u64],
+        a[0u64] * b[1u64] - a[1u64] * b[0u64],
+    ]
+}
+
+priv fn rm_dlen_sq(v: [f64; 3]) -> f64 {
+    rm_ddot(v, v)
+}
+
+priv fn rm_f3_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0u64] - b[0u64]
+    let dy = a[1u64] - b[1u64]
+    let dz = a[2u64] - b[2u64]
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn rm_area_sq(pos: Vec<[f32; 3]>, tri: [u32; 3]) -> f64 {
+    let a = rm_f3_to_d(pos[tri[0u64].to_u64()])
+    let b = rm_f3_to_d(pos[tri[1u64].to_u64()])
+    let c = rm_f3_to_d(pos[tri[2u64].to_u64()])
+    let n = rm_dcross(rm_dsub(b, a), rm_dsub(c, a))
+    rm_ddot(n, n)
+}
+
+priv fn rm_is_non_degenerate(m: Mesh, tri: [u32; 3]) -> bool {
+    rm_area_sq(m.positions, tri) > 0.0f64
+}
+
+priv fn rm_validate_structure(m: Mesh) -> () fails { Error } {
+    let tlen = m.triangles.len()
+    let plen = m.positions.len()
+    if tlen == 0u64 || tlen > RM_MAX_U32_U64 || plen > RM_MAX_U32_U64 {
+        fail err("invalid mesh size")
+    }
+    let pi = 0u64
+    while pi < plen {
+        let p = m.positions[pi]
+        if !(std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64])) {
+            fail err("non-finite coordinates")
+        }
+        pi += 1u64
+    }
+    let ui = 0u64
+    while ui < m.uvs.len() {
+        let corners = m.uvs[ui]
+        let ci = 0u64
+        while ci < 3u64 {
+            let uv = corners[ci]
+            if !(std.f32.is_finite(uv[0u64]) && std.f32.is_finite(uv[1u64])) {
+                fail err("non-finite coordinates")
+            }
+            ci += 1u64
+        }
+        ui += 1u64
+    }
+    if !((m.uvs.len() == 0u64 || m.uvs.len() == tlen) && (m.materials.len() == 0u64 || m.materials.len() == tlen)) {
+        fail err("inconsistent attribute count")
+    }
+    let ti = 0u64
+    while ti < tlen {
+        let tri = m.triangles[ti]
+        if tri[0u64].to_u64() >= plen || tri[1u64].to_u64() >= plen || tri[2u64].to_u64() >= plen {
+            fail err("triangle index out of range")
+        }
+        ti += 1u64
+    }
+    ()
+}
+
+pub fn Mesh.validate(m: Mesh) fails { Error } {
+    rm_validate_structure(m)?
+    let i = 0u64
+    while i < m.triangles.len() {
+        let tri = m.triangles[i]
+        if !rm_is_non_degenerate(m, tri) {
+            fail err("degenerate triangle")
+        }
+        i += 1u64
+    }
+    ()
+}
+
+priv fn RmHalfEdges.add(mut h: RmHalfEdges, idx: u64, t: [u32; 3]) {
+    let edges = [[t[0u64], t[1u64]], [t[1u64], t[2u64]], [t[2u64], t[0u64]]]
+    let local = 0u64
+    while local < 3u64 {
+        let e = edges[local]
+        let key = rm_edge_key(e[0u64], e[1u64])
+        let occ = idx * 3u64 + local
+        let old = match h.head.lookup(key) {
+            .Some(v) => v,
+            .None => RM_NONE_U64,
+        }
+        h.next[occ] = old
+        h.prev[occ] = RM_NONE_U64
+        if old != RM_NONE_U64 {
+            h.prev[old] = occ
+        }
+        h.head.insert(key, occ)
+        local += 1u64
+    }
+}
+
+priv fn RmHalfEdges.remove(mut h: RmHalfEdges, idx: u64, t: [u32; 3]) {
+    let edges = [[t[0u64], t[1u64]], [t[1u64], t[2u64]], [t[2u64], t[0u64]]]
+    let local = 0u64
+    while local < 3u64 {
+        let e = edges[local]
+        let key = rm_edge_key(e[0u64], e[1u64])
+        let occ = idx * 3u64 + local
+        let p = h.prev[occ]
+        let n = h.next[occ]
+        if p != RM_NONE_U64 {
+            h.next[p] = n
+        } else {
+            h.head.insert(key, n)
+        }
+        if n != RM_NONE_U64 {
+            h.prev[n] = p
+        }
+        h.prev[occ] = RM_NONE_U64
+        h.next[occ] = RM_NONE_U64
+        local += 1u64
+    }
+}
+
+priv fn RmHalfEdges.find_opposite(h: RmHalfEdges, key: RmEdgeKey, exclude: u64) -> Option<u64> {
+    let occ = match h.head.lookup(key) {
+        .Some(v) => v,
+        .None => RM_NONE_U64,
+    }
+    let cur = occ
+    while cur != RM_NONE_U64 {
+        let tri = cur / 3u64
+        if tri != exclude && h.alive[tri] {
+            return Option<u64>.Some(tri)
+        }
+        cur = h.next[cur]
+    }
+    Option<u64>.None
+}
+
+priv fn RmHalfEdges.has_other(h: RmHalfEdges, key: RmEdgeKey, exclude: u64) -> bool {
+    let occ = match h.head.lookup(key) {
+        .Some(v) => v,
+        .None => RM_NONE_U64,
+    }
+    let cur = occ
+    while cur != RM_NONE_U64 {
+        let tri = cur / 3u64
+        if tri != exclude && h.alive[tri] {
+            return true
+        }
+        cur = h.next[cur]
+    }
+    false
+}
+
+pub fn Mesh.repair_degenerates(m: Mesh) -> Mesh fails { Error } {
+    rm_validate_structure(m)?
+    let all_ok = true
+    let scan = 0u64
+    while scan < m.triangles.len() {
+        if !rm_is_non_degenerate(m, m.triangles[scan]) {
+            all_ok = false
+        }
+        scan += 1u64
+    }
+    if all_ok {
+        return m.clone()
+    }
+    let has_materials = !m.materials.is_empty()
+    let has_uvs = !m.uvs.is_empty()
+
+    let pos_map = Map.new<RmPosKey, u32>()
+    let remap = Vec.with_capacity<u32>(m.positions.len())
+    let positions = Vec.with_capacity<[f32; 3]>(m.positions.len())
+    let pi = 0u64
+    while pi < m.positions.len() {
+        let p = m.positions[pi]
+        let key = rm_pos_key(p)
+        let id = match pos_map.lookup(key) {
+            .Some(v) => v,
+            .None => {
+                let idx = positions.len().to_u32()
+                positions.push(p)
+                pos_map.insert(key, idx)
+                idx
+            },
+        }
+        remap.push(id)
+        pi += 1u64
+    }
+
+    let triangles = Vec.with_capacity<[u32; 3]>(m.triangles.len())
+    let materials: Vec<u32> = if has_materials {
+        Vec.with_capacity<u32>(m.materials.len())
+    } else {
+        Vec.new<u32>()
+    }
+    let uvs: Vec<[[f32; 2]; 3]> = if has_uvs {
+        Vec.with_capacity<[[f32; 2]; 3]>(m.uvs.len())
+    } else {
+        Vec.new<[[f32; 2]; 3]>()
+    }
+    let i = 0u64
+    while i < m.triangles.len() {
+        let tri = m.triangles[i]
+        let a = remap[tri[0u64].to_u64()]
+        let b = remap[tri[1u64].to_u64()]
+        let c = remap[tri[2u64].to_u64()]
+        if !(a == b || b == c || c == a) {
+            triangles.push([a, b, c])
+            if has_materials {
+                materials.push(m.materials[i])
+            }
+            if has_uvs {
+                uvs.push(m.uvs[i])
+            }
+        }
+        i += 1u64
+    }
+
+    let alive = Vec.filled<bool>(triangles.len(), true)
+    let face_head = Map.new<RmFaceKey, u64>()
+    let face_prev = Vec.filled<u64>(triangles.len(), RM_NONE_U64)
+    let fi = 0u64
+    while fi < triangles.len() {
+        let tri = triangles[fi]
+        let rev = rm_canon([tri[0u64], tri[2u64], tri[1u64]])
+        let matched = false
+        if face_head.lookup(rev) is .Some(other) {
+            if other != RM_NONE_U64 {
+                alive[other] = false
+                alive[fi] = false
+                let prev = face_prev[other]
+                face_head.insert(rev, prev)
+                matched = true
+            }
+        }
+        if !matched {
+            let canon = rm_canon(tri)
+            let prev = match face_head.lookup(canon) {
+                .Some(v) => v,
+                .None => RM_NONE_U64,
+            }
+            face_prev[fi] = prev
+            face_head.insert(canon, fi)
+        }
+        fi += 1u64
+    }
+
+    let occ_count = triangles.len() * 3u64
+    let he = RmHalfEdges {
+        head: Map.new<RmEdgeKey, u64>(),
+        next: Vec.filled<u64>(occ_count, RM_NONE_U64),
+        prev: Vec.filled<u64>(occ_count, RM_NONE_U64),
+        alive: alive,
+    }
+    let ai = 0u64
+    while ai < triangles.len() {
+        if he.alive[ai] {
+            he.add(ai, triangles[ai])
+        }
+        ai += 1u64
+    }
+
+    let degenerate = Vec.new<u64>()
+    let di = 0u64
+    while di < triangles.len() {
+        if he.alive[di] && rm_area_sq(positions, triangles[di]) == 0.0f64 {
+            degenerate.push(di)
+        }
+        di += 1u64
+    }
+    while !degenerate.is_empty() {
+        let progressed = false
+        let remaining = Vec.new<u64>()
+        for ti in degenerate {
+            if !he.alive[ti] || rm_area_sq(positions, triangles[ti]) > 0.0f64 {
+                continue
+            }
+            let tri = triangles[ti]
+            let p0 = rm_f3_to_d(positions[tri[0u64].to_u64()])
+            let p1 = rm_f3_to_d(positions[tri[1u64].to_u64()])
+            let p2 = rm_f3_to_d(positions[tri[2u64].to_u64()])
+            let d01 = rm_dlen_sq(rm_dsub(p0, p1))
+            let d12 = rm_dlen_sq(rm_dsub(p1, p2))
+            let d20 = rm_dlen_sq(rm_dsub(p2, p0))
+            let a = tri[0u64]
+            let b = tri[1u64]
+            let c = tri[2u64]
+            let pa = p0
+            let pb = p1
+            let pc = p2
+            let len_sq = d20
+            if d20 >= d01 && d20 >= d12 {
+                a = tri[0u64]
+                b = tri[1u64]
+                c = tri[2u64]
+                pa = p0
+                pb = p1
+                pc = p2
+                len_sq = d20
+            } else if d01 >= d12 {
+                a = tri[1u64]
+                b = tri[2u64]
+                c = tri[0u64]
+                pa = p1
+                pb = p2
+                pc = p0
+                len_sq = d01
+            } else {
+                a = tri[2u64]
+                b = tri[0u64]
+                c = tri[1u64]
+                pa = p2
+                pb = p0
+                pc = p1
+                len_sq = d12
+            }
+            if len_sq == 0.0f64 {
+                remaining.push(ti)
+                continue
+            }
+            let neighbor = he.find_opposite(rm_edge_key(a, c), ti)
+            if neighbor is .None {
+                let same_dir_other = he.has_other(rm_edge_key(c, a), ti)
+                if !same_dir_other {
+                    he.remove(ti, tri)
+                    he.alive[ti] = false
+                    progressed = true
+                } else {
+                    remaining.push(ti)
+                }
+                continue
+            }
+            let nj = match neighbor {
+                .Some(v) => v,
+                .None => ti,
+            }
+            let ntri = triangles[nj]
+            let k = if ntri[0u64] == a && ntri[1u64] == c {
+                0u64
+            } else if ntri[1u64] == a && ntri[2u64] == c {
+                1u64
+            } else {
+                2u64
+            }
+            let d = ntri[(k + 2u64) % 3u64]
+            if d == b {
+                he.remove(ti, tri)
+                he.remove(nj, ntri)
+                he.alive[ti] = false
+                he.alive[nj] = false
+                progressed = true
+                continue
+            }
+            let t1 = [a, b, d]
+            let t2 = [b, c, d]
+            if rm_area_sq(positions, t1) > 0.0f64 && rm_area_sq(positions, t2) > 0.0f64 {
+                he.remove(ti, tri)
+                he.remove(nj, ntri)
+                triangles[ti] = t1
+                triangles[nj] = t2
+                if has_materials {
+                    let mat = materials[nj]
+                    materials[ti] = mat
+                }
+                if has_uvs {
+                    let nuv = uvs[nj]
+                    let uv_a = nuv[k]
+                    let uv_c = nuv[(k + 1u64) % 3u64]
+                    let uv_d = nuv[(k + 2u64) % 3u64]
+                    let dot = rm_ddot(rm_dsub(pb, pa), rm_dsub(pc, pa)) / len_sq
+                    let t = std.f64.clamp(dot, 0.0f64, 1.0f64).to_f32()
+                    let uv_b = [
+                        uv_a[0u64] + (uv_c[0u64] - uv_a[0u64]) * t,
+                        uv_a[1u64] + (uv_c[1u64] - uv_a[1u64]) * t,
+                    ]
+                    uvs[ti] = [uv_a, uv_b, uv_d]
+                    uvs[nj] = [uv_b, uv_c, uv_d]
+                }
+                he.add(ti, t1)
+                he.add(nj, t2)
+                progressed = true
+            } else {
+                remaining.push(ti)
+            }
+        }
+        if !progressed {
+            break
+        }
+        degenerate = remaining
+    }
+
+    let out_tris = Vec.with_capacity<[u32; 3]>(triangles.len())
+    let out_mats: Vec<u32> = if has_materials {
+        Vec.with_capacity<u32>(triangles.len())
+    } else {
+        Vec.new<u32>()
+    }
+    let out_uvs: Vec<[[f32; 2]; 3]> = if has_uvs {
+        Vec.with_capacity<[[f32; 2]; 3]>(triangles.len())
+    } else {
+        Vec.new<[[f32; 2]; 3]>()
+    }
+    let oi = 0u64
+    while oi < triangles.len() {
+        if he.alive[oi] {
+            out_tris.push(triangles[oi])
+            if has_materials {
+                out_mats.push(materials[oi])
+            }
+            if has_uvs {
+                out_uvs.push(uvs[oi])
+            }
+        }
+        oi += 1u64
+    }
+    if out_tris.is_empty() {
+        fail err("degenerate triangle")
+    }
+    let repaired = Mesh {
+        positions: positions,
+        triangles: out_tris,
+        materials: out_mats,
+        uvs: out_uvs,
+    }
+    repaired.validate()?
+    repaired
+}
+
+priv fn rm_offset(attempt: u64) -> [f32; 3] {
+    if attempt == 0u64 {
+        [0.413f32, 0.521f32, 0.639f32]
+    } else if attempt == 1u64 {
+        [0.721f32, 0.249f32, 0.346f32]
+    } else {
+        [0.193f32, 0.823f32, 0.837f32]
+    }
+}
+
+priv fn rm_postprocess(
+    scene: Scene,
+    a: Mesh,
+    b: Option<Mesh>,
+    s: Settings,
+    move mesh: Mesh,
+    adaptivity: f64,
+    preserve_sharp: bool,
+) -> Mesh fails { Error } {
+    if adaptivity > 0.0f64 {
+        let pairs = (mesh.triangles.len() / 2u64).to_f64()
+        let scaled = std.f64.round(pairs * (1.0f64 - adaptivity))
+        let retained = if scaled < 2.0f64 { 2u64 } else { scaled.to_u64() }
+        let target = checked_mul_u64(retained, 2u64)?
+        let cfg = Decimate {
+            target_tris: target,
+            preserve_uv_seams: false,
+            preserve_boundaries: true,
+            preserve_sharp: preserve_sharp,
+        }
+        let next = decimate_best_effort(mesh, cfg)?
+        mesh = next
+        check_closed(mesh)?
+    }
+    if s.transfer_attributes {
+        scene.transfer(a, b, mut mesh)
+    } else {
+        mesh.materials.clear()
+    }
+    mesh
+}
+
+priv fn rm_compute_gpu(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    a: Mesh,
+    b: Option<Mesh>,
+    op: u32,
+    s: Settings,
+    adaptivity: f64,
+    preserve_sharp: bool,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let attempt = 0u64
+    while attempt < 3u64 {
+        let scene = Scene.new(a, b, op, s, rm_offset(attempt))?
+        let cells = extract_gpu(mut runner, mut cache, scene, op, s)?
+        if cells.len() == 0u64 {
+            if b is .Some(_) && (op == 2u32 || op == 3u32 || op == 5u32) {
+                return Mesh.empty()
+            }
+            fail err("no surface resolved at this voxel size")
+        }
+        let candidate = Option<Mesh>.None
+        if attempt == 2u64 {
+            candidate = try {
+                Option<Mesh>.Some(stitch(scene, cells)?)
+            } catch {
+                Error { .. } => Option<Mesh>.None
+            }
+            if candidate is .None {
+                candidate = try {
+                    Option<Mesh>.Some(resolve_sheets(scene, cells)?)
+                } catch {
+                    Error { .. } => Option<Mesh>.None
+                }
+            }
+        } else {
+            candidate = try {
+                Option<Mesh>.Some(stitch(scene, cells)?)
+            } catch {
+                Error { .. } => Option<Mesh>.None
+            }
+        }
+        match candidate {
+            .Some(mesh) => {
+                return rm_postprocess(scene, a, b, s, move mesh, adaptivity, preserve_sharp)?
+            },
+            .None => {},
+        }
+        attempt += 1u64
+    }
+    fail err("ambiguous surface; reduce voxel size")
+}
+
+priv fn rm_compute_cpu(
+    a: Mesh,
+    b: Option<Mesh>,
+    op: u32,
+    s: Settings,
+    adaptivity: f64,
+    preserve_sharp: bool,
+) -> Mesh fails { Error } {
+    let attempt = 0u64
+    while attempt < 3u64 {
+        let scene = Scene.new(a, b, op, s, rm_offset(attempt))?
+        let cells = extract_cpu(scene, op, s)?
+        if cells.len() == 0u64 {
+            if b is .Some(_) && (op == 2u32 || op == 3u32 || op == 5u32) {
+                return Mesh.empty()
+            }
+            fail err("no surface resolved at this voxel size")
+        }
+        let candidate = Option<Mesh>.None
+        if attempt == 2u64 {
+            candidate = try {
+                Option<Mesh>.Some(stitch(scene, cells)?)
+            } catch {
+                Error { .. } => Option<Mesh>.None
+            }
+            if candidate is .None {
+                candidate = try {
+                    Option<Mesh>.Some(resolve_sheets(scene, cells)?)
+                } catch {
+                    Error { .. } => Option<Mesh>.None
+                }
+            }
+        } else {
+            candidate = try {
+                Option<Mesh>.Some(stitch(scene, cells)?)
+            } catch {
+                Error { .. } => Option<Mesh>.None
+            }
+        }
+        match candidate {
+            .Some(mesh) => {
+                return rm_postprocess(scene, a, b, s, move mesh, adaptivity, preserve_sharp)?
+            },
+            .None => {},
+        }
+        attempt += 1u64
+    }
+    fail err("ambiguous surface; reduce voxel size")
+}
+
+pub fn validate_remesh_inputs(a: Mesh, b: Option<Mesh>, op: u32, settings: Settings) fails { Error } {
+    if b is .Some(_) {
+        let parsed = Op.from_u32(op)
+        if parsed is .None {
+            fail err("invalid boolean operation")
+        }
+    }
+    let ra = a.repair_degenerates()?
+    let rb = match b {
+        .Some(mb) => Option<Mesh>.Some(mb.repair_degenerates()?),
+        .None => Option<Mesh>.None,
+    }
+    let _scene = Scene.new(ra, rb, op, settings, rm_offset(0u64))?
+    ()
+}
+
+pub fn remesh_adaptive_with_runner(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    a: Mesh,
+    settings: Settings,
+    adaptivity: f64,
+    preserve_sharp: bool,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    defer runner.reset()
+    if !(adaptivity >= 0.0f64 && adaptivity < 1.0f64) {
+        fail err("adaptivity must be in [0, 1)")
+    }
+    let s = Settings {
+        voxel_size: settings.voxel_size,
+        mode: if preserve_sharp { settings.mode } else { .SurfaceNets },
+        smooth_radius: settings.smooth_radius,
+        transfer_attributes: settings.transfer_attributes,
+        budget_bytes: settings.budget_bytes,
+    }
+    let ra = a.repair_degenerates()?
+    rm_compute_gpu(mut runner, mut cache, ra, Option<Mesh>.None, 0u32, s, adaptivity, preserve_sharp)?
+}
+
+pub fn remesh_with_runner(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    a: Mesh,
+    settings: Settings,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    remesh_adaptive_with_runner(mut runner, mut cache, a, settings, 0.0f64, true)?
+}
+
+pub fn boolean_with_runner(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    a: Mesh,
+    b: Mesh,
+    op: Op,
+    settings: Settings,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    defer runner.reset()
+    let ra = a.repair_degenerates()?
+    let rb = b.repair_degenerates()?
+    let ob = Option<Mesh>.Some(rb)
+    rm_compute_gpu(mut runner, mut cache, ra, ob, op.to_u32(), settings, 0.0f64, true)?
+}
+
+pub fn remesh(a: Mesh, settings: Settings) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    remesh_with_runner(mut runner, mut cache, a, settings)?
+}
+
+pub fn remesh_adaptive(
+    a: Mesh,
+    settings: Settings,
+    adaptivity: f64,
+    preserve_sharp: bool,
+) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    remesh_adaptive_with_runner(mut runner, mut cache, a, settings, adaptivity, preserve_sharp)?
+}
+
+pub fn boolean(a: Mesh, b: Mesh, op: Op, settings: Settings) -> Mesh needs { graphics.gpu.Gpu } fails { Error } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    defer runner.destroy()
+    let cache = KernelCache.new()
+    boolean_with_runner(mut runner, mut cache, a, b, op, settings)?
+}
+
+pub fn remesh_cpu(a: Mesh, settings: Settings) -> Mesh fails { Error } {
+    let ra = a.repair_degenerates()?
+    rm_compute_cpu(ra, Option<Mesh>.None, 0u32, settings, 0.0f64, true)?
+}
+
+pub fn boolean_cpu(a: Mesh, b: Mesh, op: Op, settings: Settings) -> Mesh fails { Error } {
+    let ra = a.repair_degenerates()?
+    let rb = b.repair_degenerates()?
+    let ob = Option<Mesh>.Some(rb)
+    rm_compute_cpu(ra, ob, op.to_u32(), settings, 0.0f64, true)?
+}

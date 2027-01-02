@@ -512,7 +512,7 @@ pub fn msp_pool_new(move config: McpConfig) -> Result<Pool, str> needs { ba_supe
     msp_pool_new_with_io(move config, -1i64, 0i64)
 }
 
-priv fn mp_spawn_workers(mut p: Pool) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+priv fn mp_spawn_workers(mut p: Pool) -> Result<(), str> needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     let specs: [u64; 3] = [WORK_SLOTS, QUICK_SLOTS, WAIT_SLOTS]
     let lanes: [u8; 3] = [LANE_WORK, LANE_QUICK, LANE_WAIT]
     let l: u64 = 0u64
@@ -553,7 +553,7 @@ priv fn mp_release_ctx(move ctx: WorkerCtx) {
     std.sync.Shared.release_mutex(move cfg)
 }
 
-pub fn Pool.admit(mut p: Pool, server: McpServer, message: std.json.Value, bytes: u64) -> Result<(), std.json.Value> needs { std.sys.Env, ba_supervisor.SupOs, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+pub fn Pool.admit(mut p: Pool, server: McpServer, message: std.json.Value, bytes: u64) -> Result<(), std.json.Value> needs { std.sys.Env, ba_supervisor.SupOs, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     if !p.started {
         match mp_spawn_workers(mut p) {
             .Ok(_) => {}
@@ -789,14 +789,14 @@ priv fn mp_build_worker_server(cfg: view std.sync.Shared<std.sync.Mutex<McpConfi
     }})
 }
 
-priv fn mp_worker_entry(move ctx: WorkerCtx) needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+priv fn mp_worker_entry(move ctx: WorkerCtx) needs { ba_supervisor.SupOs, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     let env = ctx.env_map.clone()
     provide { std.sys.Env.Fixed(move env) } {
         mp_worker_main(move ctx)
     }
 }
 
-priv fn mp_worker_main(move ctx: WorkerCtx) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_bridge.Bridge } {
+priv fn mp_worker_main(move ctx: WorkerCtx) needs { ba_supervisor.SupOs, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, ba_edit.EditOs, ba_edit.codec.EditMedia } {
     let lane = ctx.lane
     loop {
         let job_opt = mp_take_job(ctx.shared, lane)

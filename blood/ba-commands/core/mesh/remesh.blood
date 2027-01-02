@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.mesh.remesh
+
+pub const CMD: str = "mesh.remesh"
+
+/// mesh.remesh: voxel remesh of a mesh object into closed manifold triangles.
+pub fn handle_remesh(
+    mut ctx: ba_commands.state.CommandContext,
+    params: std.json.Value,
+) -> Result<std.json.Value, ba_protocol.CommandError>
+needs { ba_commands.svc.host.CmdEnv } {
+    ba_commands.core.mesh.remesh_shared.params_map(params, CMD)?
+
+    let name = ba_commands.core.mesh.remesh_shared.required_object_name(params, "object", CMD)?
+
+    let voxel_opt = ba_commands.core.mesh.remesh_shared.positive_mm(params, "voxel_size_mm", .None, CMD)?
+    let voxel_size = ba_commands.core.mesh.remesh_shared.voxel_mm(voxel_opt, "voxel_size_mm", CMD)?
+
+    let mode_str = match ba_commands.jv.get(params, "mode") {
+        .None => "dual_contour",
+        .Some(mv) => match mv {
+            .Null => "dual_contour",
+            .Str { value } => match value {
+                "dual_contour" | "surface_nets" => value,
+                other => {
+                    let msg = "unknown mode '$other'"
+                    return .Err(ba_commands.jv.err_val_hint(msg, "Use dual_contour or surface_nets."))
+                }
+            },
+            bad => {
+                let enc = ba_commands.jv.encode(bad)
+                let msg = "'mode' must be a string, got $enc"
+                return .Err(ba_commands.jv.err_val(msg))
+            }
+        },
+    }
+
+    let adaptivity = match ba_commands.core.mesh.remesh_shared.optional_number(params, "adaptivity", .Some(0.0), CMD)? {
+        .Some(a) => a,
+        .None => 0.0,
+    }
+    if adaptivity < 0.0 || adaptivity >= 1.0 {
+        return .Err(ba_commands.core.mesh.remesh_shared.validation(CMD, "'adaptivity' must be in [0, 1)"))
+    }
+
+    let preserve_sharp = ba_commands.core.mesh.remesh_shared.optional_bool(params, "preserve_sharp", true, CMD)?
+    let transfer_attributes = ba_commands.core.mesh.remesh_shared.optional_bool(params, "transfer_attributes", true, CMD)?
+
+    let mm_per_bu = ba_commands.core.mesh.remesh_shared.scene_mm_per_bu(ctx.engine, CMD)?
+    let (object, mesh) = ba_commands.core.mesh.remesh_shared.editable_target(ctx.engine, name, CMD)?
+    let input = ba_commands.core.mesh.remesh_shared.read_operand(ctx.engine, object, mesh, name, mm_per_bu, false, CMD)?
+
+    ba_commands.core.mesh.remesh_shared.validate_result(input.mesh, input.slots.len(), CMD)?
+
+    let req_mesh = input.mesh.clone()
+    if !transfer_attributes {
+        req_mesh.uvs = Vec.new<[f32; 2]>()
+        req_mesh.material_indices = Vec.new<u32>()
+    }
+    let req = ba_commands.svc.types.RemeshReq {
+        mesh: req_mesh,
+        mode: mode_str,
+        voxel_size: voxel_size,
+        adaptivity: adaptivity.to_f32(),
+        smooth_iters: 0u32,
+        fix_poles: preserve_sharp,
+        smooth_shade: false,
+        preserve_volume: false,
+        isovalue: 0.0f32,
+        uvs_per_corner: true,
+    }
+
+    let (result, slot) = ba_commands.core.mesh.remesh_shared.on_gpu(
+        ctx.config,
+        CMD,
+        "remesh",
+        { => ba_commands.svc.gpu_geom.RemeshGpuSvc.remesh(req) },
+    )?
+
+    if result.mesh.triangles.len() == 0u64 {
+        let msg = "GPU remesh produced an empty mesh for '$name'"
+        return .Err(ba_commands.core.mesh.remesh_shared.state_error(CMD, msg))
+    }
+
+    ba_commands.core.mesh.remesh_shared.validate_result(result.mesh, input.slots.len(), CMD)?
+
+    let uv_name = match input.uv_name {
+        .Some(u) => u,
+        .None => "UVMap",
+    }
+
+    let out_mesh = result.mesh
+    if !transfer_attributes {
+        out_mesh.uvs = Vec.new<[f32; 2]>()
+        out_mesh.material_indices = Vec.new<u32>()
+    }
+    let (vertices, triangles) = ba_commands.core.mesh.remesh_shared.commit_result(
+        mut ctx.engine,
+        name,
+        input,
+        out_mesh,
+        [],
+        uv_name,
+        CMD,
+    )?
+
+    .Ok(ba_commands.core.mesh.remesh_shared.response_with(name, vertices, triangles, slot))
+}

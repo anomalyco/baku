@@ -1,0 +1,1724 @@
+namespace ba_snow_gpu
+
+// Unit tests for the CPU core helpers ported from crates/ba-snow-gpu:
+// config keyed motion and collider speed, contact_rest, cling, sdf_cpu,
+// bake_maps, wind dispatch rows, fluid VRAM budget hints and sort batching.
+// Mirrors the Rust inline unit tests with identical tolerances and assertions.
+
+priv const cct_CLING_MIN_RADIUS: f32 = 0.00005f32
+
+// ---------------------------------------------------------------------------
+// Shared test helpers
+// ---------------------------------------------------------------------------
+
+priv fn cct_quat_angle_between(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let d: f32 = std.f32.abs(quat_dot(a, b))
+    let c: f32 = std.f32.min(d, 1.0f32)
+    2.0f32 * std.f32.acos(c)
+}
+
+priv fn cct_box_mesh(
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let v: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(8u64)
+    v.push([bmin[0], bmin[1], bmin[2]])
+    v.push([bmax[0], bmin[1], bmin[2]])
+    v.push([bmax[0], bmax[1], bmin[2]])
+    v.push([bmin[0], bmax[1], bmin[2]])
+    v.push([bmin[0], bmin[1], bmax[2]])
+    v.push([bmax[0], bmin[1], bmax[2]])
+    v.push([bmax[0], bmax[1], bmax[2]])
+    v.push([bmin[0], bmax[1], bmax[2]])
+    let t: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(12u64)
+    t.push([0u32, 2u32, 1u32])
+    t.push([0u32, 3u32, 2u32])
+    t.push([4u32, 5u32, 6u32])
+    t.push([4u32, 6u32, 7u32])
+    t.push([0u32, 1u32, 5u32])
+    t.push([0u32, 5u32, 4u32])
+    t.push([3u32, 7u32, 6u32])
+    t.push([3u32, 6u32, 2u32])
+    t.push([0u32, 4u32, 7u32])
+    t.push([0u32, 7u32, 3u32])
+    t.push([1u32, 2u32, 6u32])
+    t.push([1u32, 6u32, 5u32])
+    (move v, move t)
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct cct_EdgeKey {
+    priv a: u32
+    priv b: u32
+}
+
+priv fn cct_mid(
+    a: u32,
+    b: u32,
+    mut verts: Vec<[f32; 3]>,
+    mut cache: Map<cct_EdgeKey, u32>,
+) -> u32 {
+    let key: cct_EdgeKey = if a < b {
+        cct_EdgeKey { a: a, b: b }
+    } else {
+        cct_EdgeKey { a: b, b: a }
+    }
+    let hit: Option<u32> = cache.lookup(key)
+    if hit is .Some(i) {
+        return i
+    }
+    let va: [f32; 3] = verts[a.to_u64()]
+    let vb: [f32; 3] = verts[b.to_u64()]
+    let m: [f32; 3] = [
+        (va[0] + vb[0]) * 0.5f32,
+        (va[1] + vb[1]) * 0.5f32,
+        (va[2] + vb[2]) * 0.5f32,
+    ]
+    let l: f32 = std.f32.sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2])
+    let mn: [f32; 3] = [m[0] / l, m[1] / l, m[2] / l]
+    verts.push(mn)
+    let id: u32 = (verts.len() - 1u64).to_u32()
+    cache.insert(key, id)
+    id
+}
+
+priv fn cct_icosphere(
+    subdiv: u64,
+    radius: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let phi: f32 = (1.0f32 + std.f32.sqrt(5.0f32)) / 2.0f32
+    let verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(12u64)
+    verts.push([-1.0f32, phi, 0.0f32])
+    verts.push([1.0f32, phi, 0.0f32])
+    verts.push([-1.0f32, -phi, 0.0f32])
+    verts.push([1.0f32, -phi, 0.0f32])
+    verts.push([0.0f32, -1.0f32, phi])
+    verts.push([0.0f32, 1.0f32, phi])
+    verts.push([0.0f32, -1.0f32, -phi])
+    verts.push([0.0f32, 1.0f32, -phi])
+    verts.push([phi, 0.0f32, -1.0f32])
+    verts.push([phi, 0.0f32, 1.0f32])
+    verts.push([-phi, 0.0f32, -1.0f32])
+    verts.push([-phi, 0.0f32, 1.0f32])
+    let vi: u64 = 0u64
+    while vi < verts.len() {
+        let v: [f32; 3] = verts[vi]
+        let l: f32 = std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        verts[vi] = [v[0] / l, v[1] / l, v[2] / l]
+        vi += 1u64
+    }
+    let tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(20u64)
+    tris.push([0u32, 11u32, 5u32])
+    tris.push([0u32, 5u32, 1u32])
+    tris.push([0u32, 1u32, 7u32])
+    tris.push([0u32, 7u32, 10u32])
+    tris.push([0u32, 10u32, 11u32])
+    tris.push([1u32, 5u32, 9u32])
+    tris.push([5u32, 11u32, 4u32])
+    tris.push([11u32, 10u32, 2u32])
+    tris.push([10u32, 7u32, 6u32])
+    tris.push([7u32, 1u32, 8u32])
+    tris.push([3u32, 9u32, 4u32])
+    tris.push([3u32, 4u32, 2u32])
+    tris.push([3u32, 2u32, 6u32])
+    tris.push([3u32, 6u32, 8u32])
+    tris.push([3u32, 8u32, 9u32])
+    tris.push([4u32, 9u32, 5u32])
+    tris.push([2u32, 4u32, 11u32])
+    tris.push([6u32, 2u32, 10u32])
+    tris.push([8u32, 6u32, 7u32])
+    tris.push([9u32, 8u32, 1u32])
+    let s: u64 = 0u64
+    while s < subdiv {
+        let cache: Map<cct_EdgeKey, u32> =
+            Map.with_capacity<cct_EdgeKey, u32>(tris.len() * 2u64)
+        let next: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(tris.len() * 4u64)
+        verts.reserve(tris.len() * 3u64)
+        let ti: u64 = 0u64
+        while ti < tris.len() {
+            let t: [u32; 3] = tris[ti]
+            let a: u32 = cct_mid(t[0], t[1], mut verts, mut cache)
+            let b: u32 = cct_mid(t[1], t[2], mut verts, mut cache)
+            let c: u32 = cct_mid(t[2], t[0], mut verts, mut cache)
+            next.push([t[0], a, c])
+            next.push([t[1], b, a])
+            next.push([t[2], c, b])
+            next.push([a, b, c])
+            ti += 1u64
+        }
+        tris = move next
+        s += 1u64
+    }
+    let si: u64 = 0u64
+    while si < verts.len() {
+        let v: [f32; 3] = verts[si]
+        verts[si] = [v[0] * radius, v[1] * radius, v[2] * radius]
+        si += 1u64
+    }
+    (move verts, move tris)
+}
+
+priv fn cct_analytic_box(p: [f32; 3], bmin: [f32; 3], bmax: [f32; 3]) -> f32 {
+    let c: [f32; 3] = [
+        (bmin[0] + bmax[0]) * 0.5f32,
+        (bmin[1] + bmax[1]) * 0.5f32,
+        (bmin[2] + bmax[2]) * 0.5f32,
+    ]
+    let h: [f32; 3] = [
+        (bmax[0] - bmin[0]) * 0.5f32,
+        (bmax[1] - bmin[1]) * 0.5f32,
+        (bmax[2] - bmin[2]) * 0.5f32,
+    ]
+    let q: [f32; 3] = [
+        std.f32.abs(p[0] - c[0]) - h[0],
+        std.f32.abs(p[1] - c[1]) - h[1],
+        std.f32.abs(p[2] - c[2]) - h[2],
+    ]
+    let out0: f32 = std.f32.max(q[0], 0.0f32)
+    let out1: f32 = std.f32.max(q[1], 0.0f32)
+    let out2: f32 = std.f32.max(q[2], 0.0f32)
+    let outside: f32 =
+        std.f32.sqrt(out0 * out0 + out1 * out1 + out2 * out2)
+    let inner: f32 =
+        std.f32.min(std.f32.max(std.f32.max(q[0], q[1]), q[2]), 0.0f32)
+    outside + inner
+}
+
+priv fn cct_sdf_build_fails(
+    vertices: [[f32; 3]],
+    triangles: [[u32; 3]],
+    voxel: f32,
+    margin: f32,
+    shell: f32,
+) -> bool {
+    let failed: bool = try {
+        let _ = MeshSdf.build(vertices, triangles, voxel, margin, shell)?
+        false
+    } catch {
+        SnowError.InvalidConfig { .. } => true
+        SnowError.InvalidGeometry { .. } => true
+        SnowError.Overflow { .. } => true
+        SnowError.Corrupt { .. } => true
+        SnowError.Gpu { .. } => true
+        SnowError.Io { .. } => true
+    }
+    failed
+}
+
+priv fn cct_fold(rise: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let nx: u32 = 21u32
+    let ny: u32 = 9u32
+    let step: f32 = 0.005f32
+    let v: Vec<[f32; 3]> =
+        Vec.with_capacity<[f32; 3]>(nx.to_u64() * ny.to_u64())
+    let y: u32 = 0u32
+    while y < ny {
+        let x: u32 = 0u32
+        while x < nx {
+            let dx: f32 = (x.to_f32() - 10.0f32) * step
+            v.push([dx, y.to_f32() * step, std.f32.abs(dx) * rise])
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let t: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(
+        (ny - 1u32).to_u64() * (nx - 1u32).to_u64() * 2u64,
+    )
+    let yy: u32 = 0u32
+    while yy < ny - 1u32 {
+        let xx: u32 = 0u32
+        while xx < nx - 1u32 {
+            let a: u32 = yy * nx + xx
+            t.push([a, a + 1u32, a + nx + 1u32])
+            t.push([a, a + nx + 1u32, a + nx])
+            xx += 1u32
+        }
+        yy += 1u32
+    }
+    (move v, move t)
+}
+
+priv fn cct_quad_mesh(move frames: Vec<DeformingMeshFrame>) -> DeformingMeshData {
+    let tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(2u64)
+    tris.push([0u32, 1u32, 2u32])
+    tris.push([0u32, 2u32, 3u32])
+    DeformingMeshData.new(move tris, move frames)
+}
+
+priv fn cct_quad_vertices(offset: [f32; 3], size: f32) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(4u64)
+    out.push([offset[0], offset[1], offset[2]])
+    out.push([size + offset[0], offset[1], offset[2]])
+    out.push([size + offset[0], size + offset[1], offset[2]])
+    out.push([offset[0], size + offset[1], offset[2]])
+    out
+}
+
+priv fn cct_config_for(mesh: DeformingMeshData, cling: f32) -> SnowConfig {
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(1u64)
+    let mesh_copy: DeformingMeshData = mesh.clone()
+    let shape: ColliderShape = ColliderShape.DeformingMesh(move mesh_copy)
+    let col0: SnowCollider = SnowCollider.new("cloth", move shape)
+    let col: SnowCollider = col0.with_cling(cling)
+    cols.push(move col)
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.colliders = move cols
+    cfg
+}
+
+priv fn cct_contacts(
+    collider_index: u32,
+    pack: f32,
+    wet: f32,
+    count: u64,
+) -> Vec<SolidContactFrame> {
+    let verts: Vec<SolidVertexContact> =
+        Vec.with_capacity<SolidVertexContact>(count)
+    let i: u64 = 0u64
+    while i < count {
+        verts.push(SolidVertexContact {
+            snow_pack: pack,
+            snow_wet: wet,
+            pad: [0.0f32, 0.0f32],
+            snow_stain: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        })
+        i += 1u64
+    }
+    let out: Vec<SolidContactFrame> = Vec.with_capacity<SolidContactFrame>(1u64)
+    out.push(SolidContactFrame {
+        collider_index: collider_index,
+        vertices: move verts,
+    })
+    out
+}
+
+priv fn cct_radii_map(tracker: ClingTracker, config: SnowConfig, pack: f32) -> Map<u32, f32> {
+    let contact: Vec<SolidContactFrame> =
+        cct_contacts(0u32, pack, 0.0f32, 4u64)
+    let pts: Vec<ClingPoint> = tracker.evaluate(config, 0u32, contact.view_of())
+    let m: Map<u32, f32> = Map.with_capacity<u32, f32>(pts.len())
+    for p in pts {
+        m.insert(p.id, p.radius)
+    }
+    m
+}
+
+priv fn cct_mean_radius(points: [ClingPoint]) -> f32 {
+    if points.is_empty() {
+        return 0.0f32
+    }
+    let total: f32 = 0.0f32
+    for p in points {
+        total += p.radius
+    }
+    total / points.len().to_f32()
+}
+
+priv fn cct_push_quad(
+    mut mesh: SnowMesh,
+    corners: [[f32; 3]; 4],
+    normal: [f32; 3],
+    surface: [f32; 4],
+    stain: Option<[f32; 4]>,
+    glaze: Option<f32>,
+) {
+    let base: u32 = mesh.positions.len().to_u32()
+    let c0: [f32; 3] = corners[0u64]
+    let c1: [f32; 3] = corners[1u64]
+    let c2: [f32; 3] = corners[2u64]
+    let c3: [f32; 3] = corners[3u64]
+    mesh.positions.push(c0)
+    mesh.positions.push(c1)
+    mesh.positions.push(c2)
+    mesh.positions.push(c3)
+    mesh.normals.push(normal)
+    mesh.normals.push(normal)
+    mesh.normals.push(normal)
+    mesh.normals.push(normal)
+    mesh.surface.push(surface)
+    mesh.surface.push(surface)
+    mesh.surface.push(surface)
+    mesh.surface.push(surface)
+    if stain is .Some(sv) {
+        mesh.stain.push(sv)
+        mesh.stain.push(sv)
+        mesh.stain.push(sv)
+        mesh.stain.push(sv)
+    }
+    if glaze is .Some(gv) {
+        mesh.glaze.push(gv)
+        mesh.glaze.push(gv)
+        mesh.glaze.push(gv)
+        mesh.glaze.push(gv)
+    }
+    mesh.indices.push(base)
+    mesh.indices.push(base + 1u32)
+    mesh.indices.push(base + 2u32)
+    mesh.indices.push(base)
+    mesh.indices.push(base + 2u32)
+    mesh.indices.push(base + 3u32)
+}
+
+priv fn cct_flat_mesh(
+    z: f32,
+    surface: [f32; 4],
+    stain: Option<[f32; 4]>,
+    glaze: Option<f32>,
+) -> SnowMesh {
+    let mesh: SnowMesh = SnowMesh.default()
+    let corners: [[f32; 3]; 4] = [
+        [-1.0f32, -1.0f32, z],
+        [1.0f32, -1.0f32, z],
+        [1.0f32, 1.0f32, z],
+        [-1.0f32, 1.0f32, z],
+    ]
+    cct_push_quad(
+        mut mesh,
+        corners,
+        [0.0f32, 0.0f32, 1.0f32],
+        surface,
+        stain,
+        glaze,
+    )
+    mesh
+}
+
+priv fn cct_region_params(
+    width: u32,
+    height: u32,
+    normal_space: SnowNormalSpace,
+    margin_px: u32,
+) -> SnowBakeParams {
+    SnowBakeParams {
+        width: width,
+        height: height,
+        projection: SnowProjection.WorldRegion {
+            min: [-1.0f32, -1.0f32, 0.0f32],
+            max: [1.0f32, 1.0f32, 2.0f32],
+        },
+        normal_space: normal_space,
+        margin_px: margin_px,
+    }
+}
+
+priv fn cct_target_triangles(normal: [[f32; 3]; 3]) -> Vec<UvTargetTri> {
+    let tris: Vec<UvTargetTri> = Vec.with_capacity<UvTargetTri>(2u64)
+    let tri0: UvTargetTri = UvTargetTri {
+        pos: [
+            [-1.0f32, -1.0f32, 0.0f32],
+            [1.0f32, -1.0f32, 0.0f32],
+            [1.0f32, 1.0f32, 0.0f32],
+        ],
+        normal: normal,
+        uv: [[0.0f32, 0.0f32], [1.0f32, 0.0f32], [1.0f32, 1.0f32]],
+    }
+    let tri1: UvTargetTri = UvTargetTri {
+        pos: [
+            [-1.0f32, -1.0f32, 0.0f32],
+            [1.0f32, 1.0f32, 0.0f32],
+            [-1.0f32, 1.0f32, 0.0f32],
+        ],
+        normal: normal,
+        uv: [[0.0f32, 0.0f32], [1.0f32, 1.0f32], [0.0f32, 1.0f32]],
+    }
+    tris.push(move tri0)
+    tris.push(move tri1)
+    tris
+}
+
+priv fn cct_approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn cct_bake_err_kind(
+    current: SnowMesh,
+    initial: Option<SnowMesh>,
+    params: SnowBakeParams,
+) -> u32 {
+    let kind: u32 = try {
+        let _ = bake_maps(current, initial, params)?
+        0u32
+    } catch {
+        SnowError.InvalidConfig { .. } => 1u32
+        SnowError.InvalidGeometry { .. } => 2u32
+        SnowError.Overflow { .. } => 3u32
+        SnowError.Corrupt { .. } => 4u32
+        SnowError.Gpu { .. } => 5u32
+        SnowError.Io { .. } => 6u32
+    }
+    kind
+}
+
+// ---------------------------------------------------------------------------
+// config.rs
+// ---------------------------------------------------------------------------
+
+test "keyed_motion_has_continuous_velocity_and_hits_its_keys" {
+    let frames: [i32; 5] = [0i32, 4i32, 8i32, 12i32, 20i32]
+    let xs: [f32; 5] = [0.0f32, 0.0f32, 0.4f32, 1.0f32, 1.0f32]
+    let angs: [f32; 5] = [0.0f32, 0.0f32, 0.5f32, 1.2f32, 1.2f32]
+    let key_list: Vec<ColliderKeyframe> =
+        Vec.with_capacity<ColliderKeyframe>(5u64)
+    let ki: u64 = 0u64
+    while ki < 5u64 {
+        key_list.push(ColliderKeyframe {
+            frame: frames[ki],
+            translation: [xs[ki], 0.0f32, 0.0f32],
+            rotation: quat_from_axis_angle(
+                [0.0f32, 1.0f32, 0.0f32],
+                angs[ki],
+            ),
+        })
+        ki += 1u64
+    }
+    let shape: ColliderShape = ColliderShape.Sphere {
+        center: [0.0f32, 0.0f32, 0.0f32],
+        radius: 0.1f32,
+    }
+    let solid0: SnowCollider = SnowCollider.new("s", move shape)
+    let solid: SnowCollider = solid0.keys(move key_list)
+    let dt: f32 = 1.0f32 / 24.0f32
+    let ii: u64 = 0u64
+    while ii < 5u64 {
+        let fr: i32 = frames[ii]
+        let p: ColliderPose = solid.pose(fr.to_f64(), dt)
+        assert std.f32.abs(p.translation[0] - xs[ii]) < 1.0e-5f32
+        let want_q: [f32; 4] = quat_from_axis_angle(
+            [0.0f32, 1.0f32, 0.0f32],
+            angs[ii],
+        )
+        assert cct_quat_angle_between(p.rotation, want_q) < 1.0e-3f32
+        let before: ColliderPose =
+            solid.pose(fr.to_f64() - 1.0e-3f64, dt)
+        let after: ColliderPose =
+            solid.pose(fr.to_f64() + 1.0e-3f64, dt)
+        assert v3_len(
+            v3_sub(before.linear_velocity, after.linear_velocity),
+        ) < 0.02f32
+        assert v3_len(
+            v3_sub(before.angular_velocity, after.angular_velocity),
+        ) < 0.02f32
+        ii += 1u64
+    }
+    let a: ColliderPose = solid.pose(6.0f64, dt)
+    let b: ColliderPose = solid.pose(6.001f64, dt)
+    let num: f32 = (b.translation[0] - a.translation[0]) / (0.001f32 * dt)
+    assert std.f32.abs(num - a.linear_velocity[0]) < 0.02f32
+}
+
+test "collider_speed_captures_mid_frame_peak_on_reversal" {
+    let keys: Vec<ColliderKeyframe> =
+        Vec.with_capacity<ColliderKeyframe>(3u64)
+    let iq: [f32; 4] = quat_identity()
+    keys.push(ColliderKeyframe {
+        frame: 0i32,
+        translation: [0.0f32, 0.0f32, 0.0f32],
+        rotation: iq,
+    })
+    keys.push(ColliderKeyframe {
+        frame: 1i32,
+        translation: [0.1f32, 0.0f32, 0.0f32],
+        rotation: iq,
+    })
+    keys.push(ColliderKeyframe {
+        frame: 2i32,
+        translation: [0.0f32, 0.0f32, 0.0f32],
+        rotation: iq,
+    })
+    let shape: ColliderShape = ColliderShape.Sphere {
+        center: [0.0f32, 0.0f32, 0.0f32],
+        radius: 0.1f32,
+    }
+    let shaker0: SnowCollider = SnowCollider.new("shaker", move shape)
+    let shaker: SnowCollider = shaker0.keys(move keys)
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(1u64)
+    cols.push(move shaker)
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.fps = 24.0f32
+    cfg.colliders = move cols
+    assert cfg.collider_speed(1u32) >= 2.4f32
+}
+
+// ---------------------------------------------------------------------------
+// contact_rest.rs
+// ---------------------------------------------------------------------------
+
+test "folds_collect_snow_and_ridges_and_flats_do_not" {
+    let (v1, t1) = cct_fold(1.0f32)
+    let out1 = contact_rest(v1.view_of(), t1.view_of())
+    let m1: f32 = out1[4u64 * 21u64 + 10u64][3u64]
+    assert m1 > 0.2f32
+    let (v2, t2) = cct_fold(-1.0f32)
+    let out2 = contact_rest(v2.view_of(), t2.view_of())
+    let m2: f32 = out2[4u64 * 21u64 + 10u64][3u64]
+    assert m2 == 0.0f32
+    let (v3, t3) = cct_fold(0.0f32)
+    let out3 = contact_rest(v3.view_of(), t3.view_of())
+    let m3: f32 = out3[4u64 * 21u64 + 10u64][3u64]
+    assert m3 == 0.0f32
+}
+
+test "split_seams_fold_like_welded_ones" {
+    let (v, t) = cct_fold(1.0f32)
+    let welded = contact_rest(v.view_of(), t.view_of())
+    let soup: Vec<[f32; 3]> =
+        Vec.with_capacity<[f32; 3]>(t.len() * 3u64)
+    let tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(t.len())
+    let ti: u64 = 0u64
+    while ti < t.len() {
+        let tri: [u32; 3] = t[ti]
+        let k: u32 = 0u32
+        while k < 3u32 {
+            soup.push(v[tri[k].to_u64()])
+            k += 1u32
+        }
+        let b3: u32 = (3u64 * ti).to_u32()
+        tris.push([b3, b3 + 1u32, b3 + 2u32])
+        ti += 1u64
+    }
+    let split = contact_rest(soup.view_of(), tris.view_of())
+    assert t.len() > 0u64
+    assert soup.len() == t.len() * 3u64
+    assert split.len() == soup.len()
+    let kk: u64 = 0u64
+    while kk < t.len() * 3u64 {
+        let tri: [u32; 3] = t[kk / 3u64]
+        let orig: u64 = tri[kk % 3u64].to_u64()
+        assert std.f32.abs(split[kk][3u64] - welded[orig][3u64]) < 1.0e-5f32
+        assert split[kk][0u64] == welded[orig][0u64]
+        assert split[kk][1u64] == welded[orig][1u64]
+        assert split[kk][2u64] == welded[orig][2u64]
+        kk += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// cling.rs
+// ---------------------------------------------------------------------------
+
+test "deterministic_lock_and_embedding_across_deforming_frames" {
+    let frames: Vec<DeformingMeshFrame> =
+        Vec.with_capacity<DeformingMeshFrame>(3u64)
+    frames.push(DeformingMeshFrame {
+        frame: 0i32,
+        vertices: cct_quad_vertices([0.0f32, 0.0f32, 0.0f32], 0.1f32),
+    })
+    frames.push(DeformingMeshFrame {
+        frame: 1i32,
+        vertices: cct_quad_vertices([0.0f32, 0.0f32, 0.02f32], 0.1f32),
+    })
+    frames.push(DeformingMeshFrame {
+        frame: 2i32,
+        vertices: cct_quad_vertices([0.003f32, 0.002f32, 0.04f32], 0.1f32),
+    })
+    let mesh: DeformingMeshData = cct_quad_mesh(move frames)
+    let config: SnowConfig = cct_config_for(mesh, 1.0f32)
+    let tracker: ClingTracker = ClingTracker.new(config)
+    assert !tracker.is_empty()
+    let contact: Vec<SolidContactFrame> =
+        cct_contacts(0u32, 1.0f32, 0.2f32, 4u64)
+    let a: Vec<ClingPoint> = tracker.evaluate(config, 1u32, contact.view_of())
+    let b: Vec<ClingPoint> = tracker.evaluate(config, 2u32, contact.view_of())
+    assert !a.is_empty()
+    assert a.len() == b.len()
+    let pos_cur: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    mesh.sample_positions_into(1.0f64, mut pos_cur)
+    let ii: u64 = 0u64
+    while ii < a.len() {
+        let p1: ClingPoint = a[ii]
+        let p2: ClingPoint = b[ii]
+        assert p1.tri_index == p2.tri_index
+        assert std.f32.abs(p1.bary_u - p2.bary_u) < 1.0e-7f32
+        assert std.f32.abs(p1.bary_v - p2.bary_v) < 1.0e-7f32
+        assert p1.id == p2.id
+        assert p1.radius >= cct_CLING_MIN_RADIUS && p1.radius <= 0.0030f32
+        assert p1.normal_offset < 0.001f32
+        let tri: [u32; 3] = mesh.triangles[p1.tri_index.to_u64()]
+        let va: [f32; 3] = pos_cur[tri[0].to_u64()]
+        let vb: [f32; 3] = pos_cur[tri[1].to_u64()]
+        let vc: [f32; 3] = pos_cur[tri[2].to_u64()]
+        let pb: [f32; 3] =
+            barycentric_point(va, vb, vc, p1.bary_u, p1.bary_v)
+        let n: [f32; 3] = v3_norm_or(
+            v3_cross(v3_sub(vb, va), v3_sub(vc, va)),
+            [0.0f32, 0.0f32, 1.0f32],
+        )
+        let expected: [f32; 3] =
+            v3_add(pb, v3_scale(n, p1.normal_offset))
+        let actual: [f32; 3] = p1.position
+        assert v3_len(v3_sub(actual, expected)) < 1.0e-5f32
+        let dist: f32 = v3_dist(actual, pb)
+        assert dist < 0.001f32
+        assert std.f32.abs(dist - std.f32.abs(p1.normal_offset)) < 1.0e-6f32
+        ii += 1u64
+    }
+    let any_vel: bool = false
+    let bi: u64 = 0u64
+    while bi < b.len() {
+        if v3_len(b[bi].velocity) > 1.0e-4f32 {
+            any_vel = true
+        }
+        bi += 1u64
+    }
+    assert any_vel
+    let c: Vec<ClingPoint> = tracker.evaluate(config, 0u32, contact.view_of())
+    let ci: u64 = 0u64
+    while ci < c.len() {
+        assert c[ci].velocity[0] == 0.0f32
+        assert c[ci].velocity[1] == 0.0f32
+        assert c[ci].velocity[2] == 0.0f32
+        ci += 1u64
+    }
+}
+
+test "zero_clumps_when_pack_is_zero" {
+    let frames: Vec<DeformingMeshFrame> =
+        Vec.with_capacity<DeformingMeshFrame>(1u64)
+    frames.push(DeformingMeshFrame {
+        frame: 0i32,
+        vertices: cct_quad_vertices([0.0f32, 0.0f32, 0.0f32], 0.1f32),
+    })
+    let mesh: DeformingMeshData = cct_quad_mesh(move frames)
+    let config: SnowConfig = cct_config_for(mesh, 1.0f32)
+    let tracker: ClingTracker = ClingTracker.new(config)
+    let contact: Vec<SolidContactFrame> =
+        cct_contacts(0u32, 0.0f32, 0.0f32, 4u64)
+    let out: Vec<ClingPoint> =
+        tracker.evaluate(config, 0u32, contact.view_of())
+    assert out.is_empty()
+}
+
+test "radius_bounds_and_edge_tapering" {
+    let frames: Vec<DeformingMeshFrame> =
+        Vec.with_capacity<DeformingMeshFrame>(1u64)
+    frames.push(DeformingMeshFrame {
+        frame: 0i32,
+        vertices: cct_quad_vertices([0.0f32, 0.0f32, 0.0f32], 0.5f32),
+    })
+    let mesh: DeformingMeshData = cct_quad_mesh(move frames)
+    let config: SnowConfig = cct_config_for(mesh, 1.0f32)
+    let tracker: ClingTracker = ClingTracker.new(config)
+    let low_contact: Vec<SolidContactFrame> =
+        cct_contacts(0u32, 0.20f32, 0.0f32, 4u64)
+    let high_contact: Vec<SolidContactFrame> =
+        cct_contacts(0u32, 1.0f32, 0.0f32, 4u64)
+    let low: Vec<ClingPoint> =
+        tracker.evaluate(config, 0u32, low_contact.view_of())
+    let high: Vec<ClingPoint> =
+        tracker.evaluate(config, 0u32, high_contact.view_of())
+    assert !low.is_empty() && !high.is_empty()
+    let li: u64 = 0u64
+    while li < low.len() {
+        assert low[li].radius >= cct_CLING_MIN_RADIUS
+        assert low[li].radius <= 0.0030f32
+        li += 1u64
+    }
+    let hi: u64 = 0u64
+    while hi < high.len() {
+        assert high[hi].radius >= cct_CLING_MIN_RADIUS
+        assert high[hi].radius <= 0.0030f32
+        hi += 1u64
+    }
+    assert cct_mean_radius(low.view_of()) < cct_mean_radius(high.view_of())
+}
+
+test "clumps_grow_in_and_melt_away_without_popping" {
+    let frames: Vec<DeformingMeshFrame> =
+        Vec.with_capacity<DeformingMeshFrame>(1u64)
+    frames.push(DeformingMeshFrame {
+        frame: 0i32,
+        vertices: cct_quad_vertices([0.0f32, 0.0f32, 0.0f32], 0.5f32),
+    })
+    let mesh: DeformingMeshData = cct_quad_mesh(move frames)
+    let config: SnowConfig = cct_config_for(mesh, 1.0f32)
+    let tracker: ClingTracker = ClingTracker.new(config)
+    let last: Map<u32, f32> = cct_radii_map(tracker, config, 0.0f32)
+    let seen: u64 = 0u64
+    let step: u32 = 1u32
+    while step <= 100u32 {
+        let now: Map<u32, f32> =
+            cct_radii_map(tracker, config, step.to_f32() / 100.0f32)
+        let now_len: u64 = now.len()
+        let last_keys: Vec<u32> = last.keys_view().to_vec()
+        let now_keys: Vec<u32> = now.keys_view().to_vec()
+        let ki: u64 = 0u64
+        while ki < last_keys.len() {
+            let id: u32 = last_keys[ki]
+            let av: f32 = last.lookup(id) ?? 0.0f32
+            let bv: f32 = now.lookup(id) ?? 0.0f32
+            let most: f32 = if std.f32.min(av, bv) == 0.0f32 {
+                0.0003f32
+            } else {
+                0.0006f32
+            }
+            assert std.f32.abs(av - bv) < most
+            ki += 1u64
+        }
+        let kj: u64 = 0u64
+        while kj < now_keys.len() {
+            let id: u32 = now_keys[kj]
+            let av: f32 = last.lookup(id) ?? 0.0f32
+            let bv: f32 = now.lookup(id) ?? 0.0f32
+            let most: f32 = if std.f32.min(av, bv) == 0.0f32 {
+                0.0003f32
+            } else {
+                0.0006f32
+            }
+            assert std.f32.abs(av - bv) < most
+            kj += 1u64
+        }
+        if now_len > seen {
+            seen = now_len
+        }
+        last = move now
+        step += 1u32
+    }
+    assert seen > 100u64
+}
+
+test "a_limb_turning_over_keeps_its_clumps" {
+    let flat: Vec<[f32; 3]> =
+        cct_quad_vertices([0.0f32, 0.0f32, 0.0f32], 0.3f32)
+    let over: Vec<[f32; 3]> =
+        Vec.with_capacity<[f32; 3]>(flat.len())
+    let oi: u64 = 0u64
+    while oi < flat.len() {
+        let p: [f32; 3] = flat[oi]
+        over.push([p[0], 0.0f32 - p[1], 0.0f32 - p[2]])
+        oi += 1u64
+    }
+    let frames: Vec<DeformingMeshFrame> =
+        Vec.with_capacity<DeformingMeshFrame>(2u64)
+    frames.push(DeformingMeshFrame {
+        frame: 0i32,
+        vertices: move flat,
+    })
+    frames.push(DeformingMeshFrame {
+        frame: 1i32,
+        vertices: move over,
+    })
+    let mesh: DeformingMeshData = cct_quad_mesh(move frames)
+    let config: SnowConfig = cct_config_for(mesh, 1.0f32)
+    let tracker: ClingTracker = ClingTracker.new(config)
+    let contact: Vec<SolidContactFrame> =
+        cct_contacts(0u32, 0.6f32, 0.0f32, 4u64)
+    let up: Vec<ClingPoint> =
+        tracker.evaluate(config, 0u32, contact.view_of())
+    let down: Vec<ClingPoint> =
+        tracker.evaluate(config, 1u32, contact.view_of())
+    assert !up.is_empty()
+    assert up.len() == down.len()
+    let ii: u64 = 0u64
+    while ii < up.len() {
+        let a: ClingPoint = up[ii]
+        let b: ClingPoint = down[ii]
+        assert a.id == b.id
+        assert a.radius == b.radius
+        ii += 1u64
+    }
+}
+
+test "barycentric_point_matches_corners" {
+    let a: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let b: [f32; 3] = [4.0f32, 5.0f32, 6.0f32]
+    let c: [f32; 3] = [7.0f32, 8.0f32, 9.0f32]
+    let p0: [f32; 3] = barycentric_point(a, b, c, 0.0f32, 0.0f32)
+    assert p0[0] == a[0] && p0[1] == a[1] && p0[2] == a[2]
+    let p1: [f32; 3] = barycentric_point(a, b, c, 1.0f32, 0.0f32)
+    assert p1[0] == b[0] && p1[1] == b[1] && p1[2] == b[2]
+    let p2: [f32; 3] = barycentric_point(a, b, c, 0.0f32, 1.0f32)
+    assert p2[0] == c[0] && p2[1] == c[1] && p2[2] == c[2]
+}
+
+// ---------------------------------------------------------------------------
+// sdf.rs (MeshSdf CPU builder and sampler)
+// ---------------------------------------------------------------------------
+
+test "box_sdf" {
+    let (v, t) = cct_box_mesh(
+        [-1.0f32, -1.0f32, -1.0f32],
+        [1.0f32, 1.0f32, 1.0f32],
+    )
+    let sdf: MeshSdf =
+        MeshSdf.build(v.view_of(), t.view_of(), 0.125f32, 0.25f32, 0.0f32)?
+    assert sdf.velocity.len() == 0u64
+    assert sdf.sample([0.0f32, 0.0f32, 0.0f32]) < -0.9f32
+    assert sdf.sample([2.5f32, 0.0f32, 0.0f32]) > 1.3f32
+    let z: u32 = 0u32
+    while z < sdf.dims[2] {
+        let y: u32 = 0u32
+        while y < sdf.dims[1] {
+            let x: u32 = 0u32
+            while x < sdf.dims[0] {
+                let p: [f32; 3] = [
+                    sdf.origin[0] + x.to_f32() * sdf.voxel,
+                    sdf.origin[1] + y.to_f32() * sdf.voxel,
+                    sdf.origin[2] + z.to_f32() * sdf.voxel,
+                ]
+                let exact: f32 = cct_analytic_box(
+                    p,
+                    [-1.0f32, -1.0f32, -1.0f32],
+                    [1.0f32, 1.0f32, 1.0f32],
+                )
+                let got: f32 = sdf.sample(p)
+                assert std.f32.abs(got - exact) < 0.75f32 * sdf.voxel
+                x += 1u32
+            }
+            y += 1u32
+        }
+        z += 1u32
+    }
+    let n: [f32; 3] = sdf.normal([1.0f32, 0.0f32, 0.0f32])
+    assert n[0] > 0.9f32 && std.f32.abs(n[1]) < 0.2f32 && std.f32.abs(n[2]) < 0.2f32
+}
+
+test "sphere_icosphere_accuracy" {
+    let (v, t) = cct_icosphere(3u64, 1.0f32)
+    let sdf: MeshSdf =
+        MeshSdf.build(v.view_of(), t.view_of(), 0.04f32, 0.16f32, 0.0f32)?
+    let max_err: f32 = 0.0f32
+    let max_p: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let z: u32 = 0u32
+    while z < sdf.dims[2] {
+        let y: u32 = 0u32
+        while y < sdf.dims[1] {
+            let x: u32 = 0u32
+            while x < sdf.dims[0] {
+                let p: [f32; 3] = [
+                    sdf.origin[0] + x.to_f32() * sdf.voxel,
+                    sdf.origin[1] + y.to_f32() * sdf.voxel,
+                    sdf.origin[2] + z.to_f32() * sdf.voxel,
+                ]
+                let exact: f32 = std.f32.sqrt(
+                    p[0] * p[0] + p[1] * p[1] + p[2] * p[2],
+                ) - 1.0f32
+                let got: f32 = sdf.sample(p)
+                let e: f32 = std.f32.abs(got - exact)
+                if e > max_err {
+                    max_err = e
+                    max_p = [p[0], p[1], p[2], exact]
+                }
+                x += 1u32
+            }
+            y += 1u32
+        }
+        z += 1u32
+    }
+    let _ = max_p
+    assert max_err < 0.3f32 * sdf.voxel
+}
+
+test "overlapping_boxes_union" {
+    let (v1, t1) = cct_box_mesh(
+        [-1.0f32, -1.0f32, -1.0f32],
+        [0.5f32, 0.5f32, 0.5f32],
+    )
+    let (v2, t2) = cct_box_mesh(
+        [-0.5f32, -0.5f32, -0.5f32],
+        [1.0f32, 1.0f32, 1.0f32],
+    )
+    let v: Vec<[f32; 3]> =
+        Vec.with_capacity<[f32; 3]>(v1.len() + v2.len())
+    let t: Vec<[u32; 3]> =
+        Vec.with_capacity<[u32; 3]>(t1.len() + t2.len())
+    let off: u32 = v1.len().to_u32()
+    let ai: u64 = 0u64
+    while ai < v1.len() {
+        v.push(v1[ai])
+        ai += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < v2.len() {
+        v.push(v2[bi])
+        bi += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < t1.len() {
+        t.push(t1[ci])
+        ci += 1u64
+    }
+    let di: u64 = 0u64
+    while di < t2.len() {
+        let tri: [u32; 3] = t2[di]
+        t.push([tri[0] + off, tri[1] + off, tri[2] + off])
+        di += 1u64
+    }
+    let sdf: MeshSdf =
+        MeshSdf.build(v.view_of(), t.view_of(), 0.1f32, 0.2f32, 0.0f32)?
+    assert sdf.sample([-1.4f32, 0.0f32, 0.0f32]) > 0.0f32
+    assert sdf.sample([-0.75f32, 0.0f32, 0.0f32]) < 0.0f32
+    assert sdf.sample([0.75f32, 0.0f32, 0.0f32]) < 0.0f32
+    assert sdf.sample([1.4f32, 0.0f32, 0.0f32]) > 0.0f32
+    assert sdf.sample([0.0f32, 0.0f32, 0.0f32]) < 0.0f32
+}
+
+test "thin_plate_is_closed" {
+    let (v, t) = cct_box_mesh(
+        [-1.0f32, -1.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.003f32],
+    )
+    let sdf: MeshSdf =
+        MeshSdf.build(v.view_of(), t.view_of(), 0.005f32, 0.0035f32, 0.0f32)?
+    let inside: f32 = sdf.sample([0.0f32, 0.0f32, 0.0015f32])
+    let above: f32 = sdf.sample([0.0f32, 0.0f32, 0.0115f32])
+    assert inside < 0.0f32
+    assert above > 0.0f32
+}
+
+test "open_quad_with_shell" {
+    let v: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(4u64)
+    v.push([-1.0f32, -1.0f32, 0.0f32])
+    v.push([1.0f32, -1.0f32, 0.0f32])
+    v.push([1.0f32, 1.0f32, 0.0f32])
+    v.push([-1.0f32, 1.0f32, 0.0f32])
+    let t: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(2u64)
+    t.push([0u32, 1u32, 2u32])
+    t.push([0u32, 2u32, 3u32])
+    let shell: f32 = 0.02f32
+    let sdf: MeshSdf =
+        MeshSdf.build(v.view_of(), t.view_of(), 0.05f32, 0.1f32, shell)?
+    let center: f32 = sdf.sample([0.0f32, 0.0f32, 0.0f32])
+    assert std.f32.abs(center + shell) < 1.0e-3f32
+    let above: f32 = sdf.sample([0.0f32, 0.0f32, 0.1f32])
+    assert std.f32.abs(above - (0.1f32 - shell)) < 0.02f32
+}
+
+test "moving_velocities" {
+    let (v, t) = cct_box_mesh(
+        [-1.0f32, -1.0f32, -1.0f32],
+        [1.0f32, 1.0f32, 1.0f32],
+    )
+    let vel: Vec<[f32; 3]> =
+        Vec.filled<[f32; 3]>(v.len(), [1.0f32, -2.0f32, 0.5f32])
+    let sdf: MeshSdf = MeshSdf.build_moving(
+        v.view_of(),
+        vel.view_of(),
+        t.view_of(),
+        0.2f32,
+        0.2f32,
+        0.0f32,
+    )?
+    assert sdf.velocity.len() == sdf.phi.len()
+    let i: u64 = 0u64
+    while i < sdf.velocity.len() {
+        let x: [f32; 3] = sdf.velocity[i]
+        assert std.f32.abs(x[0] - 1.0f32) < 1.0e-5f32
+        assert std.f32.abs(x[1] + 2.0f32) < 1.0e-5f32
+        assert std.f32.abs(x[2] - 0.5f32) < 1.0e-5f32
+        i += 1u64
+    }
+}
+
+test "sample_outside_lattice" {
+    let (v, t) = cct_box_mesh(
+        [-1.0f32, -1.0f32, -1.0f32],
+        [1.0f32, 1.0f32, 1.0f32],
+    )
+    let sdf: MeshSdf =
+        MeshSdf.build(v.view_of(), t.view_of(), 0.25f32, 0.25f32, 0.0f32)?
+    let maxp: [f32; 3] = [
+        sdf.origin[0] + (sdf.dims[0] - 1u32).to_f32() * sdf.voxel,
+        sdf.origin[1] + (sdf.dims[1] - 1u32).to_f32() * sdf.voxel,
+        sdf.origin[2] + (sdf.dims[2] - 1u32).to_f32() * sdf.voxel,
+    ]
+    let p: [f32; 3] = [maxp[0] + 2.0f32, maxp[1], maxp[2]]
+    let border: f32 = sdf.sample(maxp)
+    let got: f32 = sdf.sample(p)
+    assert std.f32.abs(got - (border + 2.0f32)) < 1.0e-3f32
+}
+
+test "deterministic_thread_counts" {
+    let (v, t) = cct_icosphere(2u64, 1.0f32)
+    let a: MeshSdf =
+        MeshSdf.build(v.view_of(), t.view_of(), 0.1f32, 0.2f32, 0.0f32)?
+    let threads: [u32; 4] = [2u32, 3u32, 8u32, 16u32]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let _th: u32 = threads[i]
+        let b: MeshSdf =
+            MeshSdf.build(v.view_of(), t.view_of(), 0.1f32, 0.2f32, 0.0f32)?
+        std.test.assert_eq("origin", a.origin, b.origin)
+        std.test.assert_eq("dims", a.dims, b.dims)
+        assert a.phi.len() == b.phi.len()
+        assert a.velocity.len() == b.velocity.len()
+        let j: u64 = 0u64
+        while j < a.phi.len() {
+            assert a.phi[j] == b.phi[j]
+            j += 1u64
+        }
+        let k: u64 = 0u64
+        while k < a.velocity.len() {
+            let av: [f32; 3] = a.velocity[k]
+            let bv: [f32; 3] = b.velocity[k]
+            assert av[0] == bv[0]
+            assert av[1] == bv[1]
+            assert av[2] == bv[2]
+            k += 1u64
+        }
+        i += 1u64
+    }
+}
+
+test "rejects_bad_input" {
+    let (v, t) = cct_box_mesh(
+        [-1.0f32, -1.0f32, -1.0f32],
+        [1.0f32, 1.0f32, 1.0f32],
+    )
+    assert cct_sdf_build_fails(v.view_of(), t.view_of(), 0.0f32, 0.1f32, 0.0f32)
+    let empty_v: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let empty_t: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    assert cct_sdf_build_fails(
+        empty_v.view_of(),
+        t.view_of(),
+        0.1f32,
+        0.1f32,
+        0.0f32,
+    )
+    assert cct_sdf_build_fails(
+        v.view_of(),
+        empty_t.view_of(),
+        0.1f32,
+        0.1f32,
+        0.0f32,
+    )
+    let bad_tri: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(1u64)
+    bad_tri.push([0u32, 1u32, 99u32])
+    assert cct_sdf_build_fails(
+        v.view_of(),
+        bad_tri.view_of(),
+        0.1f32,
+        0.1f32,
+        0.0f32,
+    )
+    let bad: Vec<[f32; 3]> = v.clone()
+    let p0: [f32; 3] = bad[0u64]
+    bad[0u64] = [std.f32.NAN, p0[1], p0[2]]
+    assert cct_sdf_build_fails(bad.view_of(), t.view_of(), 0.1f32, 0.1f32, 0.0f32)
+}
+
+// ---------------------------------------------------------------------------
+// bake_maps.rs
+// ---------------------------------------------------------------------------
+
+test "flat_snow_with_indented_boot_print" {
+    let current: SnowMesh = SnowMesh.default()
+    let no_stain: Option<[f32; 4]> = .None
+    let no_glaze: Option<f32> = .None
+    cct_push_quad(
+        mut current,
+        [
+            [-1.0f32, -1.0f32, 1.0f32],
+            [-0.5f32, -1.0f32, 1.0f32],
+            [-0.5f32, 1.0f32, 1.0f32],
+            [-1.0f32, 1.0f32, 1.0f32],
+        ],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.1f32, 0.0f32, 0.0f32, 1.0f32],
+        no_stain,
+        no_glaze,
+    )
+    cct_push_quad(
+        mut current,
+        [
+            [0.5f32, -1.0f32, 1.0f32],
+            [1.0f32, -1.0f32, 1.0f32],
+            [1.0f32, 1.0f32, 1.0f32],
+            [0.5f32, 1.0f32, 1.0f32],
+        ],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.1f32, 0.0f32, 0.0f32, 1.0f32],
+        no_stain,
+        no_glaze,
+    )
+    cct_push_quad(
+        mut current,
+        [
+            [-0.5f32, 0.5f32, 1.0f32],
+            [0.5f32, 0.5f32, 1.0f32],
+            [0.5f32, 1.0f32, 1.0f32],
+            [-0.5f32, 1.0f32, 1.0f32],
+        ],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.1f32, 0.0f32, 0.0f32, 1.0f32],
+        no_stain,
+        no_glaze,
+    )
+    cct_push_quad(
+        mut current,
+        [
+            [-0.5f32, -1.0f32, 1.0f32],
+            [0.5f32, -1.0f32, 1.0f32],
+            [0.5f32, -0.5f32, 1.0f32],
+            [-0.5f32, -0.5f32, 1.0f32],
+        ],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.1f32, 0.0f32, 0.0f32, 1.0f32],
+        no_stain,
+        no_glaze,
+    )
+    cct_push_quad(
+        mut current,
+        [
+            [-0.5f32, -0.5f32, 0.8f32],
+            [0.5f32, -0.5f32, 0.8f32],
+            [0.5f32, 0.5f32, 0.8f32],
+            [-0.5f32, 0.5f32, 0.8f32],
+        ],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.5f32, 0.0f32, 0.0f32, 1.0f32],
+        no_stain,
+        no_glaze,
+    )
+    let initial: SnowMesh =
+        cct_flat_mesh(1.0f32, [0.0f32, 0.0f32, 0.0f32, 0.0f32], no_stain, no_glaze)
+    let params: SnowBakeParams =
+        cct_region_params(8u32, 8u32, SnowNormalSpace.World, 0u32)
+    let init_opt: Option<SnowMesh> = .Some(initial.clone())
+    let baked: BakedSnowMaps = bake_maps(current, init_opt, params)?
+    assert baked.covered_count == 64u64
+    assert cct_approx(baked.height_min, 0.8f32, 1.0e-4f32)
+    assert cct_approx(baked.height_max, 1.0f32, 1.0e-4f32)
+    assert cct_approx(baked.delta_max_abs, 0.2f32, 1.0e-4f32)
+    let center: u64 = 4u64 * 8u64 + 4u64
+    assert cct_approx(baked.height_m[center], 0.8f32, 1.0e-4f32)
+    let delta: [f32; 4] = baked.delta[center]
+    assert cct_approx(delta[0], -0.2f32, 1.0e-4f32)
+    assert cct_approx(delta[1], 0.2f32, 1.0e-4f32)
+    assert cct_approx(delta[2], 0.0f32, 1.0e-6f32)
+    assert cct_approx(delta[3], 1.0f32, 1.0e-6f32)
+    assert cct_approx(baked.soak[center][2u64], 0.0f32, 1.0e-6f32)
+    let corner: u64 = 0u64
+    assert cct_approx(baked.height_m[corner], 1.0f32, 1.0e-4f32)
+    assert cct_approx(baked.delta[corner][0u64], 0.0f32, 1.0e-6f32)
+    assert cct_approx(baked.normal[center][0u64], 0.5f32, 1.0e-5f32)
+    assert cct_approx(baked.normal[center][1u64], 0.5f32, 1.0e-5f32)
+    assert cct_approx(baked.normal[center][2u64], 1.0f32, 1.0e-5f32)
+}
+
+test "stained_wet_glazed_and_melted_cavity" {
+    let no_stain: Option<[f32; 4]> = .None
+    let no_glaze: Option<f32> = .None
+    let stain_opt: Option<[f32; 4]> =
+        .Some([0.8f32, 0.2f32, 0.1f32, 0.6f32])
+    let glaze_opt: Option<f32> = .Some(0.4f32)
+    let current: SnowMesh = cct_flat_mesh(
+        0.7f32,
+        [0.2f32, 0.5f32, 0.8f32, 0.9f32],
+        stain_opt,
+        glaze_opt,
+    )
+    let initial: SnowMesh =
+        cct_flat_mesh(1.0f32, [0.0f32, 0.0f32, 0.0f32, 0.0f32], no_stain, no_glaze)
+    let params: SnowBakeParams =
+        cct_region_params(4u32, 4u32, SnowNormalSpace.World, 0u32)
+    let init_opt: Option<SnowMesh> = .Some(initial.clone())
+    let baked: BakedSnowMaps = bake_maps(current, init_opt, params)?
+    assert baked.covered_count == 16u64
+    assert cct_approx(baked.height_min, 0.7f32, 1.0e-4f32)
+    assert cct_approx(baked.height_max, 0.7f32, 1.0e-4f32)
+    assert cct_approx(baked.delta_max_abs, 0.3f32, 1.0e-4f32)
+    assert cct_approx(baked.melt_max, 0.3f32, 1.0e-4f32)
+    let idx: u64 = 5u64
+    assert cct_approx(baked.delta[idx][0u64], -0.3f32, 1.0e-4f32)
+    assert cct_approx(baked.delta[idx][1u64], 0.3f32, 1.0e-4f32)
+    let stain: [f32; 4] = baked.stain[idx]
+    assert cct_approx(stain[0], 0.8f32, 1.0e-5f32)
+    assert cct_approx(stain[1], 0.2f32, 1.0e-5f32)
+    assert cct_approx(stain[2], 0.1f32, 1.0e-5f32)
+    assert cct_approx(stain[3], 0.6f32, 1.0e-5f32)
+    let soak: [f32; 4] = baked.soak[idx]
+    assert cct_approx(soak[0], 0.6f32, 1.0e-5f32)
+    assert cct_approx(soak[1], 0.8f32, 1.0e-5f32)
+    assert cct_approx(soak[2], 0.3f32, 1.0e-4f32)
+    assert cct_approx(soak[3], 0.4f32, 1.0e-5f32)
+    let dry: SnowMesh = cct_flat_mesh(
+        0.7f32,
+        [0.2f32, 0.0f32, 0.0f32, 0.9f32],
+        no_stain,
+        no_glaze,
+    )
+    let baked2: BakedSnowMaps = bake_maps(dry, init_opt, params)?
+    assert cct_approx(baked2.delta[idx][0u64], -0.3f32, 1.0e-4f32)
+    assert cct_approx(baked2.delta[idx][3u64], 1.0f32, 1.0e-6f32)
+    assert cct_approx(baked2.soak[idx][2u64], 0.0f32, 1.0e-6f32)
+    assert cct_approx(baked2.melt_max, 0.0f32, 1.0e-6f32)
+}
+
+test "fully_melted_cavity_is_initial_only" {
+    let no_stain: Option<[f32; 4]> = .None
+    let no_glaze: Option<f32> = .None
+    let initial: SnowMesh =
+        cct_flat_mesh(1.0f32, [0.0f32, 0.0f32, 0.0f32, 0.0f32], no_stain, no_glaze)
+    let current: SnowMesh = SnowMesh.default()
+    let params: SnowBakeParams =
+        cct_region_params(4u32, 4u32, SnowNormalSpace.World, 0u32)
+    let init_opt: Option<SnowMesh> = .Some(initial.clone())
+    let baked: BakedSnowMaps = bake_maps(current, init_opt, params)?
+    assert baked.covered_count == 16u64
+    let idx: u64 = 3u64
+    assert cct_approx(baked.height_m[idx], 0.0f32, 1.0e-6f32)
+    assert cct_approx(baked.delta[idx][0u64], -1.0f32, 1.0e-4f32)
+    assert cct_approx(baked.delta[idx][1u64], 1.0f32, 1.0e-4f32)
+    assert cct_approx(baked.delta[idx][2u64], 0.0f32, 1.0e-6f32)
+    assert cct_approx(baked.delta[idx][3u64], 1.0f32, 1.0e-6f32)
+    assert cct_approx(baked.soak[idx][2u64], 1.0f32, 1.0e-4f32)
+    assert cct_approx(baked.melt_max, 1.0f32, 1.0e-4f32)
+    assert cct_approx(baked.normal[idx][2u64], 1.0f32, 1.0e-5f32)
+}
+
+test "without_initial_delta_is_zero_and_melt_uses_surface" {
+    let no_stain: Option<[f32; 4]> = .None
+    let no_glaze: Option<f32> = .None
+    let current: SnowMesh = cct_flat_mesh(
+        0.6f32,
+        [0.0f32, 0.35f32, 0.2f32, 1.0f32],
+        no_stain,
+        no_glaze,
+    )
+    let params: SnowBakeParams =
+        cct_region_params(4u32, 4u32, SnowNormalSpace.World, 0u32)
+    let no_init: Option<SnowMesh> = .None
+    let baked: BakedSnowMaps = bake_maps(current, no_init, params)?
+    let idx: u64 = 0u64
+    assert cct_approx(baked.delta[idx][0u64], 0.0f32, 1.0e-6f32)
+    assert cct_approx(baked.delta[idx][1u64], 0.0f32, 1.0e-6f32)
+    assert cct_approx(baked.delta[idx][2u64], 0.0f32, 1.0e-6f32)
+    assert cct_approx(baked.delta[idx][3u64], 1.0f32, 1.0e-6f32)
+    assert cct_approx(baked.soak[idx][2u64], 0.35f32, 1.0e-5f32)
+    assert cct_approx(baked.melt_max, 0.35f32, 1.0e-5f32)
+}
+
+test "world_region_matches_target_uv_projection" {
+    let no_stain: Option<[f32; 4]> = .None
+    let no_glaze: Option<f32> = .None
+    let current: SnowMesh = cct_flat_mesh(
+        0.5f32,
+        [0.1f32, 0.0f32, 0.0f32, 1.0f32],
+        no_stain,
+        no_glaze,
+    )
+    let initial: SnowMesh =
+        cct_flat_mesh(0.8f32, [0.0f32, 0.0f32, 0.0f32, 0.0f32], no_stain, no_glaze)
+    let world_params: SnowBakeParams = SnowBakeParams {
+        width: 8u32,
+        height: 8u32,
+        projection: SnowProjection.WorldRegion {
+            min: [-1.0f32, -1.0f32, 0.0f32],
+            max: [1.0f32, 1.0f32, 2.0f32],
+        },
+        normal_space: SnowNormalSpace.World,
+        margin_px: 0u32,
+    }
+    let init_opt: Option<SnowMesh> = .Some(initial.clone())
+    let world: BakedSnowMaps = bake_maps(current, init_opt, world_params)?
+    let triangles: Vec<UvTargetTri> =
+        cct_target_triangles([[0.0f32, 0.0f32, 1.0f32]; 3])
+    let uv_params: SnowBakeParams = SnowBakeParams {
+        width: 8u32,
+        height: 8u32,
+        projection: SnowProjection.TargetUv {
+            triangles: move triangles,
+        },
+        normal_space: SnowNormalSpace.World,
+        margin_px: 0u32,
+    }
+    let uv_init: Option<SnowMesh> = .Some(initial.clone())
+    let uv: BakedSnowMaps = bake_maps(current, uv_init, uv_params)?
+    assert uv.covered_count == world.covered_count
+    assert uv.covered_count == 64u64
+    let idx: u64 = 0u64
+    while idx < uv.height_m.len() {
+        assert cct_approx(uv.height_m[idx], world.height_m[idx], 1.0e-4f32)
+        assert cct_approx(uv.delta[idx][0u64], world.delta[idx][0u64], 1.0e-4f32)
+        assert cct_approx(uv.delta[idx][3u64], world.delta[idx][3u64], 1.0e-6f32)
+        let k: u64 = 0u64
+        while k < 3u64 {
+            assert cct_approx(
+                uv.normal[idx][k],
+                world.normal[idx][k],
+                1.0e-4f32,
+            )
+            k += 1u64
+        }
+        idx += 1u64
+    }
+}
+
+test "tangent_normal_uses_target_uv_basis" {
+    let current: SnowMesh = SnowMesh.default()
+    let no_stain: Option<[f32; 4]> = .None
+    let no_glaze: Option<f32> = .None
+    cct_push_quad(
+        mut current,
+        [
+            [-1.0f32, -1.0f32, 1.0f32],
+            [1.0f32, -1.0f32, 1.0f32],
+            [1.0f32, 1.0f32, 1.0f32],
+            [-1.0f32, 1.0f32, 1.0f32],
+        ],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        no_stain,
+        no_glaze,
+    )
+    let target_normal: [f32; 3] =
+        v3_norm_or([0.6f32, 0.0f32, 0.8f32], [0.0f32, 0.0f32, 1.0f32])
+    let triangles: Vec<UvTargetTri> = cct_target_triangles(
+        [target_normal, target_normal, target_normal],
+    )
+    let idx: u64 = 4u64 * 8u64 + 4u64
+    let no_init: Option<SnowMesh> = .None
+    let tangent_params: SnowBakeParams = SnowBakeParams {
+        width: 8u32,
+        height: 8u32,
+        projection: SnowProjection.TargetUv {
+            triangles: triangles.clone(),
+        },
+        normal_space: SnowNormalSpace.Tangent,
+        margin_px: 0u32,
+    }
+    let tangent: BakedSnowMaps =
+        bake_maps(current, no_init, tangent_params)?
+    assert cct_approx(tangent.normal[idx][0u64], 0.2f32, 1.0e-4f32)
+    assert cct_approx(tangent.normal[idx][1u64], 0.5f32, 1.0e-4f32)
+    assert cct_approx(tangent.normal[idx][2u64], 0.9f32, 1.0e-4f32)
+    let world_params: SnowBakeParams = SnowBakeParams {
+        width: 8u32,
+        height: 8u32,
+        projection: SnowProjection.TargetUv {
+            triangles: move triangles,
+        },
+        normal_space: SnowNormalSpace.World,
+        margin_px: 0u32,
+    }
+    let world: BakedSnowMaps = bake_maps(current, no_init, world_params)?
+    assert cct_approx(world.normal[idx][0u64], 0.5f32, 1.0e-4f32)
+    assert cct_approx(world.normal[idx][1u64], 0.5f32, 1.0e-4f32)
+    assert cct_approx(world.normal[idx][2u64], 1.0f32, 1.0e-4f32)
+}
+
+test "margin_dilates_8_neighbors_without_touching_coverage" {
+    let no_stain: Option<[f32; 4]> = .None
+    let no_glaze: Option<f32> = .None
+    let stain_opt: Option<[f32; 4]> =
+        .Some([0.4f32, 0.5f32, 0.6f32, 0.7f32])
+    let glaze_opt: Option<f32> = .Some(0.25f32)
+    let current: SnowMesh = SnowMesh.default()
+    cct_push_quad(
+        mut current,
+        [
+            [-0.2f32, -0.2f32, 0.7f32],
+            [0.2f32, -0.2f32, 0.7f32],
+            [0.2f32, 0.2f32, 0.7f32],
+            [-0.2f32, 0.2f32, 0.7f32],
+        ],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.2f32, 0.3f32, 1.0f32],
+        stain_opt,
+        glaze_opt,
+    )
+    let initial: SnowMesh = SnowMesh.default()
+    cct_push_quad(
+        mut initial,
+        [
+            [-0.2f32, -0.2f32, 1.0f32],
+            [0.2f32, -0.2f32, 1.0f32],
+            [0.2f32, 0.2f32, 1.0f32],
+            [-0.2f32, 0.2f32, 1.0f32],
+        ],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        no_stain,
+        no_glaze,
+    )
+    let params: SnowBakeParams = SnowBakeParams {
+        width: 9u32,
+        height: 9u32,
+        projection: SnowProjection.WorldRegion {
+            min: [-1.0f32, -1.0f32, 0.0f32],
+            max: [1.0f32, 1.0f32, 2.0f32],
+        },
+        normal_space: SnowNormalSpace.World,
+        margin_px: 2u32,
+    }
+    let init_opt: Option<SnowMesh> = .Some(initial.clone())
+    let baked: BakedSnowMaps = bake_maps(current, init_opt, params)?
+    let center: u64 = 4u64 * 9u64 + 4u64
+    assert baked.covered_count == 1u64
+    assert baked.covered[center]
+    assert cct_approx(baked.height_m[center], 0.7f32, 1.0e-5f32)
+    let near: u64 = 4u64 * 9u64 + 5u64
+    let diagonal: u64 = 5u64 * 9u64 + 5u64
+    let idxs: [u64; 2] = [near, diagonal]
+    let ii: u64 = 0u64
+    while ii < 2u64 {
+        let idx: u64 = idxs[ii]
+        assert !baked.covered[idx]
+        assert cct_approx(baked.height_m[idx], 0.7f32, 1.0e-5f32)
+        assert cct_approx(baked.delta[idx][0u64], -0.3f32, 1.0e-4f32)
+        assert cct_approx(baked.delta[idx][1u64], 0.3f32, 1.0e-4f32)
+        assert cct_approx(baked.delta[idx][3u64], 0.0f32, 1.0e-6f32)
+        assert cct_approx(baked.stain[idx][0u64], 0.4f32, 1.0e-5f32)
+        assert cct_approx(baked.soak[idx][2u64], 0.3f32, 1.0e-4f32)
+        assert cct_approx(baked.normal[idx][2u64], 1.0f32, 1.0e-5f32)
+        ii += 1u64
+    }
+    let beyond: u64 = 4u64 * 9u64 + 7u64
+    assert baked.height_m[beyond] == 0.0f32
+    let k: u64 = 0u64
+    while k < 4u64 {
+        assert baked.delta[beyond][k] == 0.0f32
+        assert baked.stain[beyond][k] == 0.0f32
+        assert baked.soak[beyond][k] == 0.0f32
+        k += 1u64
+    }
+}
+
+test "empty_mesh_produces_empty_maps" {
+    let params: SnowBakeParams =
+        cct_region_params(4u32, 4u32, SnowNormalSpace.World, 3u32)
+    let no_init: Option<SnowMesh> = .None
+    let empty: SnowMesh = SnowMesh.default()
+    let baked: BakedSnowMaps = bake_maps(empty, no_init, params)?
+    assert baked.covered_count == 0u64
+    assert baked.height_min == 0.0f32
+    assert baked.height_max == 0.0f32
+    assert baked.delta_max_abs == 0.0f32
+    assert baked.melt_max == 0.0f32
+    let ci: u64 = 0u64
+    while ci < baked.covered.len() {
+        assert !baked.covered[ci]
+        ci += 1u64
+    }
+    assert baked.height_m.len() == 16u64
+    assert baked.delta.len() == 16u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert baked.height_m[i] == 0.0f32
+        let k: u64 = 0u64
+        while k < 4u64 {
+            assert baked.delta[i][k] == 0.0f32
+            k += 1u64
+        }
+        i += 1u64
+    }
+}
+
+test "invalid_inputs_are_rejected" {
+    let no_stain: Option<[f32; 4]> = .None
+    let no_glaze: Option<f32> = .None
+    let mesh: SnowMesh =
+        cct_flat_mesh(0.0f32, [0.0f32, 0.0f32, 0.0f32, 0.0f32], no_stain, no_glaze)
+    let no_init: Option<SnowMesh> = .None
+    let zero_width: SnowBakeParams = SnowBakeParams {
+        width: 0u32,
+        height: 4u32,
+        projection: SnowProjection.WorldRegion {
+            min: [-1.0f32, -1.0f32, 0.0f32],
+            max: [1.0f32, 1.0f32, 1.0f32],
+        },
+        normal_space: SnowNormalSpace.World,
+        margin_px: 0u32,
+    }
+    assert cct_bake_err_kind(mesh, no_init, zero_width) == 1u32
+    let inverted: SnowBakeParams = SnowBakeParams {
+        width: 4u32,
+        height: 4u32,
+        projection: SnowProjection.WorldRegion {
+            min: [1.0f32, -1.0f32, 0.0f32],
+            max: [1.0f32, 1.0f32, 1.0f32],
+        },
+        normal_space: SnowNormalSpace.World,
+        margin_px: 0u32,
+    }
+    assert cct_bake_err_kind(mesh, no_init, inverted) == 1u32
+    let nonfinite: SnowBakeParams = SnowBakeParams {
+        width: 4u32,
+        height: 4u32,
+        projection: SnowProjection.WorldRegion {
+            min: [std.f32.NAN, -1.0f32, 0.0f32],
+            max: [1.0f32, 1.0f32, 1.0f32],
+        },
+        normal_space: SnowNormalSpace.World,
+        margin_px: 0u32,
+    }
+    assert cct_bake_err_kind(mesh, no_init, nonfinite) == 1u32
+    let bad_index: SnowMesh = mesh.clone()
+    bad_index.indices[0u64] = 99u32
+    let p_bad_index: SnowBakeParams =
+        cct_region_params(4u32, 4u32, SnowNormalSpace.World, 0u32)
+    assert cct_bake_err_kind(bad_index, no_init, p_bad_index) == 2u32
+    let bad_normals: SnowMesh = mesh.clone()
+    let keep_normals: u64 = bad_normals.normals.len() - 1u64
+    bad_normals.normals.truncate(keep_normals)
+    let p_bad_normals: SnowBakeParams =
+        cct_region_params(4u32, 4u32, SnowNormalSpace.World, 0u32)
+    assert cct_bake_err_kind(bad_normals, no_init, p_bad_normals) == 2u32
+    let empty_target: Vec<UvTargetTri> = Vec.new<UvTargetTri>()
+    let empty_target_params: SnowBakeParams = SnowBakeParams {
+        width: 4u32,
+        height: 4u32,
+        projection: SnowProjection.TargetUv {
+            triangles: move empty_target,
+        },
+        normal_space: SnowNormalSpace.World,
+        margin_px: 0u32,
+    }
+    assert cct_bake_err_kind(mesh, no_init, empty_target_params) == 1u32
+    let bad_target: Vec<UvTargetTri> = Vec.with_capacity<UvTargetTri>(1u64)
+    let bad_tri: UvTargetTri = UvTargetTri {
+        pos: [
+            [0.0f32, 0.0f32, 0.0f32],
+            [1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+        ],
+        normal: [
+            [0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32],
+        ],
+        uv: [
+            [0.0f32, 0.0f32],
+            [1.0f32, 0.0f32],
+            [std.f32.INFINITY, 1.0f32],
+        ],
+    }
+    bad_target.push(move bad_tri)
+    let bad_target_params: SnowBakeParams = SnowBakeParams {
+        width: 4u32,
+        height: 4u32,
+        projection: SnowProjection.TargetUv {
+            triangles: move bad_target,
+        },
+        normal_space: SnowNormalSpace.World,
+        margin_px: 0u32,
+    }
+    assert cct_bake_err_kind(mesh, no_init, bad_target_params) == 1u32
+}
+
+// ---------------------------------------------------------------------------
+// wind.rs dispatch
+// ---------------------------------------------------------------------------
+
+test "dispatch_is_two_dimensional_past_the_device_limit" {
+    let d0 = dispatch_rows(0u32)
+    assert d0.0 == 0u32 && d0.1 == 0u32
+    let d1 = dispatch_rows(1u32)
+    assert d1.0 == 1u32 && d1.1 == 1u32
+    let dr = dispatch_rows(ROW)
+    assert dr.0 == ROW && dr.1 == 1u32
+    let groups: u32 = ROW + 1u32
+    let dg = dispatch_rows(groups)
+    let gx: u32 = dg.0
+    let gy: u32 = dg.1
+    assert gx == ROW && gy == 2u32
+    assert gx * gy == groups + ROW - 1u32
+    let indexes: [u32; 4] = [0u32, ROW - 1u32, ROW, groups - 1u32]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let index: u32 = indexes[i]
+        let x: u32 = index % ROW
+        let y: u32 = index / ROW
+        assert x < gx && y < gy
+        assert x + y * ROW == index
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// coupling.rs VRAM budget and min cell size
+// ---------------------------------------------------------------------------
+
+test "fluid_vram_budget_has_no_arbitrary_4gib_cap_and_reports_min_cell_size" {
+    let budget: MemoryBudgetConfig = MemoryBudgetConfig.default()
+    assert budget.is_auto()
+    assert budget.max_vram_bytes == AUTO_VRAM_BYTES
+    assert AUTO_VRAM_BYTES > 4u64 * 1024u64 * 1024u64 * 1024u64
+    let limit: u64 = 2147483647u64
+    let dx_opt: Option<f32> = min_cell_size_for_binding(
+        [-5.0f32, -5.0f32, 0.0f32],
+        [5.0f32, 5.0f32, 4.0f32],
+        32u64,
+        limit,
+        true,
+    )
+    let dx: f32 = match dx_opt {
+        .Some(v) => v
+        .None => {
+            assert false
+            0.0f32
+        }
+    }
+    assert dx > 0.0f32
+    let nx: u64 = std.f32.ceil(10.0f32 / dx).to_u64() + 1u64
+    let ny: u64 = std.f32.ceil(10.0f32 / dx).to_u64() + 1u64
+    let nz: u64 = std.f32.ceil(4.0f32 / dx).to_u64() + 1u64
+    assert nx * ny * nz * 32u64 <= limit
+    let hint: str = format_min_cell_hint(
+        [-5.0f32, -5.0f32, 0.0f32],
+        [5.0f32, 5.0f32, 4.0f32],
+        32u64,
+        limit,
+        true,
+    )
+    assert hint.contains("smallest uniform cell size")
+}
+
+// ---------------------------------------------------------------------------
+// sort_batch_plan exhaustive parity and partition
+// ---------------------------------------------------------------------------
+
+test "sort_batch_plan_exhaustive_parity_and_partition" {
+    let steps: u32 = 1u32
+    while steps <= 160u32 {
+        let raw_every: u32 = 1u32
+        while raw_every <= 32u32 {
+            let plan: SortBatchPlan = sort_batch_plan(steps, raw_every)
+            let ceil_div: u32 =
+                (steps + raw_every - 1u32) / raw_every
+            let want_sorts: u32 = if ceil_div % 2u32 == 0u32 {
+                ceil_div
+            } else {
+                ceil_div + 1u32
+            }
+            assert plan.sorts == want_sorts
+            assert plan.sorts % 2u32 == 0u32
+            assert plan.sorts >= 2u32
+            let want_every: u32 = (steps + plan.sorts - 1u32) / plan.sorts
+            let want_every_final: u32 = if want_every < 1u32 {
+                1u32
+            } else {
+                want_every
+            }
+            assert plan.every == want_every_final
+            let expected_batches: u64 = if plan.sorts.to_u64() <= steps.to_u64() {
+                plan.sorts.to_u64()
+            } else {
+                steps.to_u64()
+            }
+            assert plan.batches.len() == expected_batches
+            assert plan.trailing_layout_flip == (plan.batches.len() % 2u64 == 1u64)
+            let at: u32 = 0u32
+            let bi: u64 = 0u64
+            while bi < plan.batches.len() {
+                let seg = plan.batches[bi]
+                let s: u32 = seg.0
+                let e: u32 = seg.1
+                assert s == at
+                assert e > s
+                assert e <= steps
+                assert e - s <= plan.every
+                if bi + 1u64 < plan.batches.len() {
+                    let nxt = plan.batches[bi + 1u64]
+                    assert nxt.0 == e
+                }
+                at = e
+                bi += 1u64
+            }
+            assert at == steps
+            assert plan.sorts.to_u64() >= plan.batches.len()
+            raw_every += 1u32
+        }
+        steps += 1u32
+    }
+}

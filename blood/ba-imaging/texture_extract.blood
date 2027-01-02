@@ -1,0 +1,1089 @@
+namespace ba_imaging.texture
+
+// Swatch rectification (homography + Catmull-Rom bicubic), periodic period
+// search, DP seam cuts, and cubic periodic quilting.
+// Port of crates/ba-imaging/src/texture/extract.rs.
+
+@derive(Copy, Show)
+pub enum Region {
+    Box([f64; 4])
+    Quad([[f64; 2]; 4])
+}
+
+@derive(Copy, Show)
+pub enum PeriodHint {
+    Auto
+    Fixed([f64; 2])
+}
+
+pub fn PeriodHint.default() -> PeriodHint {
+    PeriodHint.Auto
+}
+
+@derive(Copy, Show)
+pub struct ExtractMetrics {
+    pub source_span: [f64; 2]
+    pub source_px_per_texel: [f64; 2]
+}
+
+@derive(Copy, Show)
+pub struct TileMetrics {
+    pub seam_mae: f64
+    pub span_scale: [f64; 2]
+}
+
+// ---- Helpers: ordering, float display, sRGB tables ----
+
+priv fn te_total_lt_f32(a: f32, b: f32) -> bool {
+    let ai0 = a.to_bits().to_i32()
+    let bi0 = b.to_bits().to_i32()
+    let ai = ai0 ^ ((ai0 >> 31).to_u32() >> 1).to_i32()
+    let bi = bi0 ^ ((bi0 >> 31).to_u32() >> 1).to_i32()
+    ai < bi
+}
+
+priv fn te_f64_max(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) {
+        b
+    } else if std.f64.is_nan(b) {
+        a
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn te_f64_min(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) {
+        b
+    } else if std.f64.is_nan(b) {
+        a
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+// Rust f64 Display formatting (shortest round-trip, plain decimal, no exponent).
+priv fn te_f64_display(v: f64) -> str {
+    if std.f64.is_nan(v) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(v) {
+        if v > 0.0f64 {
+            return "inf"
+        }
+        return "-inf"
+    }
+    let s = std.json.encode(v)
+    let n = s.len()
+    let neg = n > 0u64 && s.byte(0u64) == 45u8
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    let epos: u64 = n
+    let k: u64 = start
+    while k < n {
+        let ch = s.byte(k)
+        if (ch == 101u8 || ch == 69u8) && epos == n {
+            epos = k
+        }
+        k += 1
+    }
+    let digits = std.text.Builder.new()
+    let int_len: i64 = 0
+    let seen_dot: bool = false
+    let m: u64 = start
+    while m < epos {
+        let ch2 = s.byte(m)
+        if ch2 == 46u8 {
+            seen_dot = true
+        } else {
+            digits.push_byte(ch2)
+            if !seen_dot {
+                int_len += 1
+            }
+        }
+        m += 1
+    }
+    let exp: i64 = 0
+    if epos < n {
+        let p0: u64 = epos + 1u64
+        let eneg = p0 < n && s.byte(p0) == 45u8
+        let p1: u64 = if p0 < n && (s.byte(p0) == 45u8 || s.byte(p0) == 43u8) {
+            p0 + 1u64
+        } else {
+            p0
+        }
+        let ev: i64 = 0
+        let p2: u64 = p1
+        while p2 < n {
+            let dch = s.byte(p2)
+            if dch >= 48u8 && dch <= 57u8 {
+                ev = ev * 10i64 + (dch - 48u8).to_i64()
+            }
+            p2 += 1
+        }
+        exp = if eneg { -ev } else { ev }
+    }
+    let ds = digits.to_str()
+    let dn = ds.len()
+    let p = int_len + exp
+    let out = std.text.Builder.new()
+    if neg {
+        out.push_str("-")
+    }
+    if p <= 0i64 {
+        out.push_str("0.")
+        let z: i64 = -p
+        let zi: i64 = 0
+        while zi < z {
+            out.push_byte(48u8)
+            zi += 1
+        }
+        out.push_str(ds)
+    } else if p >= dn.to_i64() {
+        out.push_str(ds)
+        let z2: i64 = p - dn.to_i64()
+        let zi2: i64 = 0
+        while zi2 < z2 {
+            out.push_byte(48u8)
+            zi2 += 1
+        }
+    } else {
+        let pu = p.to_u64()
+        out.push_str_range(ds, 0u64, pu)
+        out.push_byte(46u8)
+        out.push_str_range(ds, pu, dn - pu)
+    }
+    let raw = out.to_str()
+    let dotpos: u64 = raw.len()
+    let q: u64 = 0
+    while q < raw.len() {
+        if raw.byte(q) == 46u8 && dotpos == raw.len() {
+            dotpos = q
+        }
+        q += 1
+    }
+    if dotpos < raw.len() {
+        let end: u64 = raw.len()
+        while end > dotpos + 1u64 && raw.byte(end - 1u64) == 48u8 {
+            end -= 1
+        }
+        if end == dotpos + 1u64 {
+            end = dotpos
+        }
+        return raw[0u64..end].clone()
+    }
+    raw
+}
+
+priv struct TeColorTables {
+    values: [f32; 256]
+    split: [f32; 256]
+    lower: [u8; 4097]
+}
+
+priv fn te_linear(v: f64) -> f32 {
+    if v <= 0.04045f64 {
+        (v / 12.92f64).to_f32()
+    } else {
+        std.f64.pow((v + 0.055f64) / 1.055f64, 2.4f64).to_f32()
+    }
+}
+
+priv fn te_color_tables() -> TeColorTables {
+    let values: [f32; 256] = [0.0f32; 256]
+    let split: [f32; 256] = [0.0f32; 256]
+    let lower: [u8; 4097] = [0u8; 4097]
+    let i: u64 = 0
+    while i < 256u64 {
+        let fi = i.to_f64()
+        values[i] = te_linear(fi / 255.0f64)
+        split[i] = te_linear((fi + 0.5f64) / 255.0f64)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < 4097u64 {
+        let thresh = j.to_f32() / 4096.0f32
+        let cnt: u64 = 0
+        while cnt < 256u64 && split[cnt] <= thresh {
+            cnt += 1
+        }
+        lower[j] = cnt.to_u8()
+        j += 1
+    }
+    TeColorTables { values: values, split: split, lower: lower }
+}
+
+priv fn te_premul(t: TeColorTables, px: [u8; 4]) -> [f32; 4] {
+    let a = px[3].to_f32() / 255.0f32
+    [
+        t.values[px[0].to_u64()] * a,
+        t.values[px[1].to_u64()] * a,
+        t.values[px[2].to_u64()] * a,
+        a
+    ]
+}
+
+priv fn te_encode_one(t: TeColorTables, x: f32) -> u8 {
+    let v = std.f32.clamp(x, 0.0f32, 1.0f32)
+    let code = t.lower[(v * 4096.0f32).to_u64()].to_u32()
+    let out = if v >= t.split[code.to_u64()] { code + 1u32 } else { code }
+    out.to_u8()
+}
+
+priv fn te_encode(t: TeColorTables, c: [f32; 3]) -> [u8; 3] {
+    [te_encode_one(t, c[0]), te_encode_one(t, c[1]), te_encode_one(t, c[2])]
+}
+
+priv fn te_straight(t: TeColorTables, c: [f32; 4]) -> [u8; 4] {
+    if c[3] < 0.5f32 / 255.0f32 {
+        return [0u8, 0u8, 0u8, 0u8]
+    }
+    let w = c[3]
+    let e = te_encode(t, [c[0] / w, c[1] / w, c[2] / w])
+    let a = std.f32.round(std.f32.min(w, 1.0f32) * 255.0f32).to_u8()
+    [e[0], e[1], e[2], a]
+}
+
+// ---- Region validation, homography, bicubic resampling ----
+
+pub fn validate_period(hint: PeriodHint, size: (u32, u32)) fails { ba_imaging.Error } {
+    if hint is .Fixed(p) {
+        let px = p[0]
+        let py = p[1]
+        let ok = std.f64.is_finite(px) &&
+            std.f64.is_finite(py) &&
+            px >= 2.0f64 &&
+            py >= 2.0f64 &&
+            px < size.0.to_f64() &&
+            py < size.1.to_f64()
+        if !ok {
+            fail ba_imaging.err(
+                "period (${te_f64_display(px)}x${te_f64_display(py)}) must be >= 2 and smaller than output size (${size.0}x${size.1})"
+            )
+        }
+    }
+}
+
+priv fn te_dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    std.f64.sqrt((dx * dx) + (dy * dy))
+}
+
+priv fn te_validate_and_quad(
+    reg: Region,
+    w: u32,
+    h: u32
+) -> ([[f64; 2]; 4], [f64; 2]) fails { ba_imaging.Error } {
+    if !(w > 0u32 && h > 0u32) {
+        fail ba_imaging.err("empty source image")
+    }
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    match reg {
+        .Box(b) => {
+            let x0 = b[0]
+            let y0 = b[1]
+            let x1 = b[2]
+            let y1 = b[3]
+            let bad = Vec.with_capacity<str>(4u64)
+            if !(std.f64.is_finite(x0) && x0 >= 0.0f64 && x0 < wf) {
+                bad.push("x0=${te_f64_display(x0)}")
+            }
+            if !(std.f64.is_finite(y0) && y0 >= 0.0f64 && y0 < hf) {
+                bad.push("y0=${te_f64_display(y0)}")
+            }
+            if !(std.f64.is_finite(x1) && x1 >= 0.0f64 && x1 < wf) {
+                bad.push("x1=${te_f64_display(x1)}")
+            }
+            if !(std.f64.is_finite(y1) && y1 >= 0.0f64 && y1 < hf) {
+                bad.push("y1=${te_f64_display(y1)}")
+            }
+            if !bad.is_empty() {
+                let joined = std.text.join(bad, ", ")
+                fail ba_imaging.err(
+                    "box outside source (${w}x${h}, valid x: 0..${w - 1u32}, y: 0..${h - 1u32}): ${joined}"
+                )
+            }
+            if !(x1 > x0 && y1 > y0) {
+                fail ba_imaging.err("invalid box: expected x0 < x1 and y0 < y1")
+            }
+            let quad: [[f64; 2]; 4] = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+            let span: [f64; 2] = [x1 - x0, y1 - y0]
+            (quad, span)
+        }
+        .Quad(q) => {
+            let bad = Vec.with_capacity<str>(4u64)
+            let i: u64 = 0
+            while i < 4u64 {
+                let x = q[i][0]
+                let y = q[i][1]
+                let okx = std.f64.is_finite(x) && x >= 0.0f64 && x < wf
+                let oky = std.f64.is_finite(y) && y >= 0.0f64 && y < hf
+                if !(okx && oky) {
+                    bad.push("p${i}=(${te_f64_display(x)},${te_f64_display(y)})")
+                }
+                i += 1
+            }
+            if !bad.is_empty() {
+                let joined = std.text.join(bad, ", ")
+                fail ba_imaging.err(
+                    "quad outside source (${w}x${h}, valid x: 0..${w - 1u32}, y: 0..${h - 1u32}): ${joined}"
+                )
+            }
+            let quad: [[f64; 2]; 4] = [[0.0f64, 0.0f64]; 4]
+            let k: u64 = 0
+            while k < 4u64 {
+                quad[k][0] = q[k][0]
+                quad[k][1] = q[k][1]
+                k += 1
+            }
+            let span_x = 0.5f64 * (te_dist2(quad[0], quad[1]) + te_dist2(quad[3], quad[2]))
+            let span_y = 0.5f64 * (te_dist2(quad[0], quad[3]) + te_dist2(quad[1], quad[2]))
+            let span: [f64; 2] = [span_x, span_y]
+            (quad, span)
+        }
+    }
+}
+
+pub struct Homography {
+    priv c0: [f64; 3]
+    priv c1: [f64; 3]
+    priv c2: [f64; 3]
+}
+
+pub fn Homography.new(quad: [[f64; 2]; 4]) -> Homography fails { ba_imaging.Error } {
+    let q: [[f64; 2]; 4] = [[0.0f64, 0.0f64]; 4]
+    let i: u64 = 0
+    while i < 4u64 {
+        q[i][0] = quad[i][0]
+        q[i][1] = quad[i][1]
+        i += 1
+    }
+    let k: u64 = 0
+    while k < 4u64 {
+        let i1 = (k + 1u64) % 4u64
+        let i2 = (k + 2u64) % 4u64
+        let ex = q[i1][0] - q[k][0]
+        let ey = q[i1][1] - q[k][1]
+        let fx = q[i2][0] - q[i1][0]
+        let fy = q[i2][1] - q[i1][1]
+        let cross = ex * fy - ey * fx
+        if !(cross > 1e-8f64) {
+            fail ba_imaging.err("quad must be convex, clockwise in image coordinates")
+        }
+        k += 1
+    }
+    let ax = q[0][0]
+    let ay = q[0][1]
+    let bx = q[1][0]
+    let by = q[1][1]
+    let cx = q[2][0]
+    let cy = q[2][1]
+    let dx = q[3][0]
+    let dy = q[3][1]
+    let ux = bx - cx
+    let uy = by - cy
+    let vx = dx - cx
+    let vy = dy - cy
+    let rx = ((ax - bx) + cx) - dx
+    let ry = ((ay - by) + cy) - dy
+    let den = ux * vy - uy * vx
+    let g = (rx * vy - ry * vx) / den
+    let hh = (ux * ry - uy * rx) / den
+    let c0: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    c0[0] = (bx - ax) + bx * g
+    c0[1] = (by - ay) + by * g
+    c0[2] = g
+    let c1: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    c1[0] = (dx - ax) + dx * hh
+    c1[1] = (dy - ay) + dy * hh
+    c1[2] = hh
+    let c2: [f64; 3] = [ax, ay, 1.0f64]
+    Homography { c0: c0, c1: c1, c2: c2 }
+}
+
+priv fn te_cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - b[1] * a[2],
+        a[2] * b[0] - b[2] * a[0],
+        a[0] * b[1] - b[0] * a[1]
+    ]
+}
+
+pub fn Homography.inverse(hm: Homography) -> Homography {
+    let tmp0 = te_cross3(hm.c1, hm.c2)
+    let tmp1 = te_cross3(hm.c2, hm.c0)
+    let tmp2 = te_cross3(hm.c0, hm.c1)
+    let det = (hm.c2[0] * tmp2[0] + hm.c2[1] * tmp2[1]) + hm.c2[2] * tmp2[2]
+    let inv_det = 1.0f64 / det
+    let t0: [f64; 3] = [tmp0[0] * inv_det, tmp0[1] * inv_det, tmp0[2] * inv_det]
+    let t1: [f64; 3] = [tmp1[0] * inv_det, tmp1[1] * inv_det, tmp1[2] * inv_det]
+    let t2: [f64; 3] = [tmp2[0] * inv_det, tmp2[1] * inv_det, tmp2[2] * inv_det]
+    let n0: [f64; 3] = [t0[0], t1[0], t2[0]]
+    let n1: [f64; 3] = [t0[1], t1[1], t2[1]]
+    let n2: [f64; 3] = [t0[2], t1[2], t2[2]]
+    Homography { c0: n0, c1: n1, c2: n2 }
+}
+
+pub fn Homography.map(hm: Homography, p: [f64; 2]) -> [f64; 2] {
+    let px = p[0]
+    let py = p[1]
+    let vx = ((hm.c0[0] * px) + (hm.c1[0] * py)) + hm.c2[0] * 1.0f64
+    let vy = ((hm.c0[1] * px) + (hm.c1[1] * py)) + hm.c2[1] * 1.0f64
+    let vz = ((hm.c0[2] * px) + (hm.c1[2] * py)) + hm.c2[2] * 1.0f64
+    [vx / vz, vy / vz]
+}
+
+priv fn te_cubic(t: f32) -> [f32; 4] {
+    let a = t * t
+    let b = a * t
+    [
+        a - 0.5f32 * (b + t),
+        (1.0f32 - 2.5f32 * a) + 1.5f32 * b,
+        ((0.5f32 * t) + (2.0f32 * a)) - 1.5f32 * b,
+        0.5f32 * (b - a)
+    ]
+}
+
+priv fn te_resolve_size(
+    span: [f64; 2],
+    size: (u32, u32),
+    keep_aspect: bool
+) -> (u32, u32) fails { ba_imaging.Error } {
+    if keep_aspect {
+        let long = if size.0 > size.1 { size.0 } else { size.1 }
+        if long < 2u32 {
+            fail ba_imaging.err("size must be at least 2")
+        }
+        let sx = span[0]
+        let sy = span[1]
+        if !(sx > 0.0f64 && sy > 0.0f64) {
+            fail ba_imaging.err("degenerate extraction region")
+        }
+        let limit = long.to_f64()
+        if sx >= sy {
+            let hf = std.f64.round(long.to_f64() * (sy / sx))
+            let hc = std.f64.clamp(hf, 2.0f64, limit)
+            (long, hc.to_u32())
+        } else {
+            let wf = std.f64.round(long.to_f64() * (sx / sy))
+            let wc = std.f64.clamp(wf, 2.0f64, limit)
+            (wc.to_u32(), long)
+        }
+    } else {
+        if !(size.0 >= 2u32 && size.1 >= 2u32) {
+            fail ba_imaging.err("size must be at least 2")
+        }
+        size
+    }
+}
+
+@overflow(wrap)
+priv fn te_tap_index(coord: u32, j: u32, n: u32) -> u32 {
+    let s = coord + j
+    let d = if s > 0u32 { s - 1u32 } else { 0u32 }
+    if d < n - 1u32 { d } else { n - 1u32 }
+}
+
+// Rectify a region to explicit buffer dimensions without command-level size policy.
+pub fn extract_pixels(
+    src: ba_imaging.RgbaImage,
+    reg: Region,
+    out_size: (u32, u32)
+) -> (ba_imaging.RgbaImage, ExtractMetrics) fails { ba_imaging.Error } {
+    let out_w = out_size.0
+    let out_h = out_size.1
+    let pixels = out_w.to_u64() * out_h.to_u64()
+    let max_pixels = (std.u64.MAX >> 1u64) / 4u64
+    if !(out_w >= 2u32 && out_h >= 2u32 && pixels <= max_pixels) {
+        fail ba_imaging.err("invalid output dimensions")
+    }
+    let w = src.width
+    let h = src.height
+    let vr = te_validate_and_quad(reg, w, h)?
+    let quad = vr.0
+    let span = vr.1
+    let transform = Homography.new(quad)?
+    let out = ba_imaging.RgbaImage.new(out_w, out_h)?
+    let step_x = 1.0f64 / (out_w - 1u32).to_f64()
+    let step_y = 1.0f64 / (out_h - 1u32).to_f64()
+    let tbl = te_color_tables()
+    let wu = w.to_u64()
+    let y: u32 = 0
+    while y < out_h {
+        let x: u32 = 0
+        while x < out_w {
+            let mapped = transform.map([x.to_f64() * step_x, y.to_f64() * step_y])
+            let mx = if mapped[0] > 0.0f64 { mapped[0] } else { 0.0f64 }
+            let my = if mapped[1] > 0.0f64 { mapped[1] } else { 0.0f64 }
+            let u = mx.to_f32()
+            let v = my.to_f32()
+            let wx = te_cubic(std.f32.fract(u))
+            let wy = te_cubic(std.f32.fract(v))
+            let ubase = u.to_u32()
+            let vbase = v.to_u32()
+            let cr: f32 = 0.0f32
+            let cg: f32 = 0.0f32
+            let cb: f32 = 0.0f32
+            let ca: f32 = 0.0f32
+            let j: u32 = 0
+            while j < 4u32 {
+                let sy = te_tap_index(vbase, j, h)
+                let k: u32 = 0
+                while k < 4u32 {
+                    let sx = te_tap_index(ubase, k, w)
+                    let base = (sy.to_u64() * wu + sx.to_u64()) * 4u64
+                    let px = [
+                        src.data[base],
+                        src.data[base + 1u64],
+                        src.data[base + 2u64],
+                        src.data[base + 3u64]
+                    ]
+                    let pm = te_premul(tbl, px)
+                    let wgt = wx[k.to_u64()] * wy[j.to_u64()]
+                    cr = cr + pm[0] * wgt
+                    cg = cg + pm[1] * wgt
+                    cb = cb + pm[2] * wgt
+                    ca = ca + pm[3] * wgt
+                    k += 1
+                }
+                j += 1
+            }
+            let col = te_straight(tbl, [cr, cg, cb, ca])
+            let obase = (y.to_u64() * out_w.to_u64() + x.to_u64()) * 4u64
+            out.data[obase] = col[0]
+            out.data[obase + 1u64] = col[1]
+            out.data[obase + 2u64] = col[2]
+            out.data[obase + 3u64] = col[3]
+            x += 1
+        }
+        y += 1
+    }
+    let metrics = ExtractMetrics {
+        source_span: span,
+        source_px_per_texel: [
+            span[0] / (out_w - 1u32).to_f64(),
+            span[1] / (out_h - 1u32).to_f64()
+        ]
+    }
+    (out, metrics)
+}
+
+pub fn extract_region(
+    src: ba_imaging.RgbaImage,
+    reg: Region,
+    size: (u32, u32),
+    keep_aspect: bool
+) -> (ba_imaging.RgbaImage, ExtractMetrics) fails { ba_imaging.Error } {
+    let vr = te_validate_and_quad(reg, src.width, src.height)?
+    let span = vr.1
+    let dims = te_resolve_size(span, size, keep_aspect)?
+    extract_pixels(src, reg, dims)?
+}
+
+pub fn extract(
+    src: ba_imaging.RgbaImage,
+    quad: [[f64; 2]; 4],
+    size: u32
+) -> ba_imaging.RgbaImage fails { ba_imaging.Error } {
+    let r = extract_region(src, Region.Quad(quad), (size, size), false)?
+    r.0
+}
+
+// ---- Period search and DP seam cuts ----
+
+priv struct TeTileCtx {
+    before: ba_imaging.RgbaImage
+    vertical: bool
+}
+
+priv fn te_pixel(
+    ctx: TeTileCtx,
+    t: TeColorTables,
+    x: u32,
+    y: u32
+) -> [f32; 4] {
+    let u = if ctx.vertical { y } else { x }
+    let v = if ctx.vertical { x } else { y }
+    let base = (v.to_u64() * ctx.before.width.to_u64() + u.to_u64()) * 4u64
+    let d = ctx.before.data
+    te_premul(t, [d[base], d[base + 1u64], d[base + 2u64], d[base + 3u64]])
+}
+
+// glam Vec4::distance_squared on x86_64 SSE2: (dx^2 + dz^2) + (dy^2 + dw^2).
+priv fn te_dist_sq(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    let dz = a[2] - b[2]
+    let dw = a[3] - b[3]
+    ((dx * dx + dz * dz) + (dy * dy + dw * dw))
+}
+
+// glam Vec4::lerp: self * (1 - s) + rhs * s.
+priv fn te_lerp4(a: [f32; 4], b: [f32; 4], s: f32) -> [f32; 4] {
+    let r = 1.0f32 - s
+    [
+        a[0] * r + b[0] * s,
+        a[1] * r + b[1] * s,
+        a[2] * r + b[2] * s,
+        a[3] * r + b[3] * s
+    ]
+}
+
+priv fn te_lag_score(
+    ctx: TeTileCtx,
+    t: TeColorTables,
+    n: u32,
+    lines: u32,
+    max_cmp: u32,
+    sy: u32,
+    p: u32
+) -> f32 {
+    let ov = n - p
+    let cmp_raw = if ov < max_cmp { ov } else { max_cmp }
+    let cmp_w = if cmp_raw > 1u32 { cmp_raw } else { 1u32 }
+    let sx = if cmp_w / 24u32 > 1u32 { cmp_w / 24u32 } else { 1u32 }
+    let sum: f32 = 0.0f32
+    let count: u32 = 0
+    let y: u32 = 0
+    while y < lines {
+        let x: u32 = 0
+        while x < cmp_w {
+            let a = te_pixel(ctx, t, x, y)
+            let b = te_pixel(ctx, t, x + p, y)
+            sum = sum + te_dist_sq(a, b)
+            count += 1
+            x += sx
+        }
+        y += sy
+    }
+    let denom = if count > 1u32 { count } else { 1u32 }
+    sum / denom.to_f32()
+}
+
+priv fn te_reg_score(
+    ctx: TeTileCtx,
+    t: TeColorTables,
+    n: u32,
+    lines: u32,
+    max_cmp: u32,
+    sy: u32,
+    p: u32,
+    p_max: u32,
+    span: f32
+) -> f32 {
+    let lag = te_lag_score(ctx, t, n, lines, max_cmp, sy, p)
+    let bias = 1.0f32 + (0.08f32 * (p_max - p).to_f32()) / span
+    lag * bias
+}
+
+@overflow(wrap)
+priv fn te_choose_period(
+    ctx: TeTileCtx,
+    t: TeColorTables,
+    n: u32,
+    lines: u32,
+    hint: Option<f64>
+) -> u32 {
+    if n < 12u32 {
+        let dec = if n / 5u32 > 1u32 { n / 5u32 } else { 1u32 }
+        return n - dec
+    }
+    let p_min_raw = (n * 55u32) / 100u32
+    let p_min = if p_min_raw > 2u32 { p_min_raw } else { 2u32 }
+    let ten = if n / 10u32 > 2u32 { n / 10u32 } else { 2u32 }
+    let p_max_raw = n - ten
+    let p_max = if p_max_raw > p_min { p_max_raw } else { p_min }
+    let max_cmp = if n / 8u32 > 4u32 { n / 8u32 } else { 4u32 }
+    let sy = if lines / 64u32 > 1u32 { lines / 64u32 } else { 1u32 }
+
+    if hint is .Some(h) {
+        let hc = std.f64.clamp(h, 2.0f64, (n - 2u32).to_f64())
+        let k0 = std.f64.round((n.to_f64() * 0.80f64) / hc)
+        let k = te_f64_max(k0, 1.0f64)
+        let target_f = std.f64.round(k * hc)
+        if target_f > p_max.to_f64() {
+            let k_down = te_f64_max(std.f64.floor(p_max.to_f64() / hc), 1.0f64)
+            target_f = std.f64.round(k_down * hc)
+        } else if target_f < p_min.to_f64() {
+            let k_up = te_f64_max(std.f64.ceil(p_min.to_f64() / hc), 1.0f64)
+            let up = std.f64.round(k_up * hc)
+            if up <= (n - 2u32).to_f64() {
+                target_f = up
+            }
+        }
+        let target = std.f64.clamp(target_f, 2.0f64, (n - 2u32).to_f64()).to_u32()
+        let win = std.f64.round(std.f64.clamp(hc * 0.10f64, 0.0f64, 6.0f64)).to_u32()
+        let sub = if target > win { target - win } else { 0u32 }
+        let lo = if sub > 2u32 { sub } else { 2u32 }
+        let hi_raw = target + win
+        let hi = if hi_raw < n - 2u32 { hi_raw } else { n - 2u32 }
+        let best_p = target
+        let best_cost: f32 = std.f32.INFINITY
+        let p: u32 = lo
+        while p <= hi {
+            let diff = if p > target { p - target } else { target - p }
+            let dist_bias = 1.0f32 + 0.01f32 * diff.to_f32()
+            let cost = te_lag_score(ctx, t, n, lines, max_cmp, sy, p) * dist_bias
+            if cost < best_cost {
+                best_cost = cost
+                best_p = p
+            }
+            p += 1u32
+        }
+        return best_p
+    }
+
+    let step = if n / 256u32 > 1u32 { n / 256u32 } else { 1u32 }
+    let span_raw = p_max - p_min
+    let span = (if span_raw > 1u32 { span_raw } else { 1u32 }).to_f32()
+    let top_p0 = p_max
+    let top_s0: f32 = std.f32.INFINITY
+    let top_p1 = p_max
+    let top_s1: f32 = std.f32.INFINITY
+    let p: u32 = p_min
+    while p <= p_max {
+        let s = te_reg_score(ctx, t, n, lines, max_cmp, sy, p, p_max, span)
+        if s < top_s0 {
+            top_p1 = top_p0
+            top_s1 = top_s0
+            top_p0 = p
+            top_s0 = s
+        } else if s < top_s1 {
+            top_p1 = p
+            top_s1 = s
+        }
+        p += step
+    }
+    let best_p = top_p0
+    let best_s: f32 = top_s0
+    if step > 1u32 {
+        let k: u64 = 0
+        while k < 2u64 {
+            if std.f32.is_finite(best_s) {
+                let center = if k == 0u64 { top_p0 } else { top_p1 }
+                let lo_raw = if center > step { center - step } else { 0u32 }
+                let lo = if lo_raw > p_min { lo_raw } else { p_min }
+                let hi_raw = center + step
+                let hi = if hi_raw < p_max { hi_raw } else { p_max }
+                let cand: u32 = lo
+                while cand <= hi {
+                    let s = te_reg_score(ctx, t, n, lines, max_cmp, sy, cand, p_max, span)
+                    if s < best_s {
+                        best_s = s
+                        best_p = cand
+                    }
+                    cand += 1u32
+                }
+            }
+            k += 1
+        }
+    }
+    best_p
+}
+
+priv fn te_sample(
+    ctx: TeTileCtx,
+    t: TeColorTables,
+    period: u32,
+    overlap: u32,
+    cut: u32,
+    radius: f32,
+    y: u32,
+    i: u32
+) -> [f32; 4] {
+    if i >= overlap {
+        return te_pixel(ctx, t, i, y)
+    }
+    let pivot = std.f32.clamp(cut.to_f32(), radius, overlap.to_f32() - radius)
+    let blend = std.f32.clamp(
+        (i.to_f32() - (pivot - radius)) / (2.0f32 * radius),
+        0.0f32,
+        1.0f32
+    )
+    let a = te_pixel(ctx, t, i + period, y)
+    let b = te_pixel(ctx, t, i, y)
+    te_lerp4(a, b, blend)
+}
+
+priv fn te_find_periodic_seam(
+    ctx: TeTileCtx,
+    t: TeColorTables,
+    lines: u32,
+    overlap: u32,
+    period: u32
+) -> Vec<u32> {
+    let ov = overlap.to_u64()
+    let lines64 = lines.to_u64()
+    let err = Vec.filled<f32>(lines64 * ov, 0.0f32)
+    let col_err = Vec.filled<f32>(ov, 0.0f32)
+    let y: u64 = 0
+    while y < lines64 {
+        let x: u64 = 0
+        while x < ov {
+            let pa = te_pixel(ctx, t, x.to_u32(), y.to_u32())
+            let pb = te_pixel(ctx, t, x.to_u32() + period, y.to_u32())
+            let e = te_dist_sq(pa, pb)
+            err[y * ov + x] = e
+            col_err[x] = col_err[x] + e
+            x += 1
+        }
+        y += 1
+    }
+
+    let order = Vec.with_capacity<u64>(ov)
+    let oi: u64 = 0
+    while oi < ov {
+        order.push(oi)
+        oi += 1
+    }
+    let a: u64 = 1
+    while a < ov {
+        let cur = order[a]
+        let jj = a
+        let done: bool = false
+        while jj > 0u64 && !done {
+            let prev = order[jj - 1u64]
+            if te_total_lt_f32(col_err[cur], col_err[prev]) {
+                order[jj] = prev
+                jj -= 1
+            } else {
+                done = true
+            }
+        }
+        order[jj] = cur
+        a += 1
+    }
+    let sep = if ov / 6u64 > 1u64 { ov / 6u64 } else { 1u64 }
+    let anchors = Vec.with_capacity<u64>(5u64)
+    let scan: u64 = 0
+    while scan < ov {
+        let idx = order[scan]
+        let ok: bool = true
+        let ai2: u64 = 0
+        while ai2 < anchors.len() {
+            let av = anchors[ai2]
+            let diff = if av > idx { av - idx } else { idx - av }
+            if diff < sep {
+                ok = false
+            }
+            ai2 += 1
+        }
+        if ok {
+            anchors.push(idx)
+            if anchors.len() == 4u64 {
+                break
+            }
+        }
+        scan += 1
+    }
+    let mid = ov / 2u64
+    if !anchors.contains(mid) {
+        anchors.push(mid)
+    }
+
+    let best_cost: f32 = std.f32.INFINITY
+    let best_seam = Vec.filled<u32>(lines64, mid.to_u32())
+    let cuts = Vec.filled<u32>(lines64 * ov, 0u32)
+    let cost = Vec.filled<f32>(ov, 0.0f32)
+    let last = Vec.filled<f32>(ov, 0.0f32)
+    let ai3: u64 = 0
+    while ai3 < anchors.len() {
+        let anchor = anchors[ai3]
+        let z: u64 = 0
+        while z < ov {
+            cost[z] = 0.0f32
+            z += 1
+        }
+        let y2: u64 = 0
+        while y2 < lines64 {
+            let cpy: u64 = 0
+            while cpy < ov {
+                last[cpy] = cost[cpy]
+                cpy += 1
+            }
+            let x2: u64 = 0
+            while x2 < ov {
+                let lo = if x2 > 0u64 { x2 - 1u64 } else { 0u64 }
+                let hi_raw = x2 + 1u64
+                let hi = if hi_raw < ov - 1u64 { hi_raw } else { ov - 1u64 }
+                let prev: u64 = lo
+                let c: u64 = lo + 1u64
+                while c <= hi {
+                    if te_total_lt_f32(last[c], last[prev]) {
+                        prev = c
+                    }
+                    c += 1
+                }
+                cuts[y2 * ov + x2] = prev.to_u32()
+                let edge = (y2 == 0u64 || y2 + 1u64 == lines64) && x2 != anchor
+                if edge {
+                    cost[x2] = std.f32.INFINITY
+                } else {
+                    cost[x2] = last[prev] + err[y2 * ov + x2]
+                }
+                x2 += 1
+            }
+            y2 += 1
+        }
+        let total = cost[anchor]
+        if total < best_cost {
+            best_cost = total
+            let cut = anchor.to_u32()
+            let yy: u64 = lines64
+            while yy > 0u64 {
+                yy -= 1
+                best_seam[yy] = cut
+                cut = cuts[yy * ov + cut.to_u64()]
+            }
+        }
+        ai3 += 1
+    }
+    best_seam
+}
+
+// Quilt overlapping copies with period-aligned minimum-cost connected cuts per
+// axis. Samples one full period including the duplicated endpoint so borders
+// agree exactly. Returns wrap-around seam MAE in 0..=1 sRGB and the retained
+// span fraction along X and Y.
+pub fn tile_with(
+    mut img: ba_imaging.RgbaImage,
+    hint: PeriodHint
+) -> TileMetrics {
+    let mae_sum: f64 = 0.0f64
+    let axes: u32 = 0u32
+    let span_scale: [f64; 2] = [1.0f64, 1.0f64]
+    let tbl = te_color_tables()
+    let vi: u64 = 0
+    while vi < 2u64 {
+        let vertical = vi == 1u64
+        let iw = img.width
+        let ih = img.height
+        let n = if vertical { ih } else { iw }
+        let lines = if vertical { iw } else { ih }
+        if n >= 2u32 && lines > 0u32 {
+            let before = img.clone()
+            let ctx = TeTileCtx { before: before, vertical: vertical }
+            let axis_hint: Option<f64> = if hint is .Fixed(p) {
+                Option.Some(if vertical { p[1] } else { p[0] })
+            } else {
+                Option.None
+            }
+            let period = te_choose_period(ctx, tbl, n, lines, axis_hint)
+            let overlap = n - period
+            if vertical {
+                span_scale[1] = period.to_f64() / n.to_f64()
+            } else {
+                span_scale[0] = period.to_f64() / n.to_f64()
+            }
+            let seam = te_find_periodic_seam(ctx, tbl, lines, overlap, period)
+
+            let srgb_err: f64 = 0.0f64
+            let ym: u32 = 0
+            while ym < lines {
+                let cut = seam[ym.to_u64()]
+                let cu0 = if vertical { ym } else { cut }
+                let cv0 = if vertical { cut } else { ym }
+                let cu1 = if vertical { ym } else { cut + period }
+                let cv1 = if vertical { cut + period } else { ym }
+                let b0 = (cv0.to_u64() * ctx.before.width.to_u64() + cu0.to_u64()) * 4u64
+                let b1 = (cv1.to_u64() * ctx.before.width.to_u64() + cu1.to_u64()) * 4u64
+                let d = ctx.before.data
+                let d0 = te_absdiff_u8(d[b0], d[b1])
+                let d1 = te_absdiff_u8(d[b0 + 1u64], d[b1 + 1u64])
+                let d2 = te_absdiff_u8(d[b0 + 2u64], d[b1 + 2u64])
+                srgb_err = srgb_err + ((d0.to_f64() + d1.to_f64()) + d2.to_f64()) / (3.0f64 * 255.0f64)
+                ym += 1
+            }
+            let axis_mae = srgb_err / lines.to_f64()
+            mae_sum = mae_sum + axis_mae
+            axes += 1u32
+
+            let blend_t = std.f32.clamp((axis_mae.to_f32() - 0.06f32) / 0.18f32, 0.0f32, 1.0f32)
+            let target_radius = 1.5f32 + blend_t * 4.5f32
+            let orad = overlap.to_f32() * 0.45f32
+            let r0 = if orad < target_radius { orad } else { target_radius }
+            let hi_rad = overlap.to_f32() * 0.5f32
+            let radius = if r0 < 0.5f32 {
+                0.5f32
+            } else if r0 > hi_rad {
+                hi_rad
+            } else {
+                r0
+            }
+            let use_cubic = period >= 4u32
+
+            let width = iw.to_u64()
+            let height = ih.to_u64()
+            let v: u64 = 0
+            while v < height {
+                let u: u64 = 0
+                while u < width {
+                    let xc = if vertical { v.to_u32() } else { u.to_u32() }
+                    let yc = if vertical { u.to_u32() } else { v.to_u32() }
+                    let cut = seam[yc.to_u64()]
+                    let xm = xc % (n - 1u32)
+                    let t_num = (((xm.to_f32() / (n - 1u32).to_f32()) * period.to_f32()) +
+                        (period.to_f32() * 0.5f32))
+                    let tt = std.f32.rem_euclid(t_num, period.to_f32())
+                    let i_floor = std.f32.floor(tt).to_u32() % period
+                    let color: [f32; 4] = if use_cubic {
+                        let w = te_cubic(std.f32.fract(tt))
+                        let i0 = (i_floor + period - 1u32) % period
+                        let i1 = i_floor
+                        let i2 = (i_floor + 1u32) % period
+                        let i3 = (i_floor + 2u32) % period
+                        let s0 = te_sample(ctx, tbl, period, overlap, cut, radius, yc, i0)
+                        let s1 = te_sample(ctx, tbl, period, overlap, cut, radius, yc, i1)
+                        let s2 = te_sample(ctx, tbl, period, overlap, cut, radius, yc, i2)
+                        let s3 = te_sample(ctx, tbl, period, overlap, cut, radius, yc, i3)
+                        [
+                            (((s0[0] * w[0] + s1[0] * w[1]) + s2[0] * w[2]) + s3[0] * w[3]),
+                            (((s0[1] * w[0] + s1[1] * w[1]) + s2[1] * w[2]) + s3[1] * w[3]),
+                            (((s0[2] * w[0] + s1[2] * w[1]) + s2[2] * w[2]) + s3[2] * w[3]),
+                            (((s0[3] * w[0] + s1[3] * w[1]) + s2[3] * w[2]) + s3[3] * w[3])
+                        ]
+                    } else {
+                        let sa = te_sample(ctx, tbl, period, overlap, cut, radius, yc, i_floor)
+                        let sb = te_sample(
+                            ctx,
+                            tbl,
+                            period,
+                            overlap,
+                            cut,
+                            radius,
+                            yc,
+                            (i_floor + 1u32) % period
+                        )
+                        te_lerp4(sa, sb, std.f32.fract(tt))
+                    }
+                    let px = te_straight(tbl, color)
+                    let ob = (v * width + u) * 4u64
+                    img.data[ob] = px[0]
+                    img.data[ob + 1u64] = px[1]
+                    img.data[ob + 2u64] = px[2]
+                    img.data[ob + 3u64] = px[3]
+                    u += 1
+                }
+                v += 1
+            }
+        }
+        vi += 1
+    }
+    TileMetrics {
+        seam_mae: if axes == 0u32 { 0.0f64 } else { mae_sum / axes.to_f64() },
+        span_scale: span_scale
+    }
+}
+
+priv fn te_absdiff_u8(a: u8, b: u8) -> u8 {
+    if a > b { a - b } else { b - a }
+}
+
+pub fn tile(mut img: ba_imaging.RgbaImage) {
+    let _ = tile_with(mut img, PeriodHint.Auto)
+}

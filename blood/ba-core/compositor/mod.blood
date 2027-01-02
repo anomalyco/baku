@@ -1,0 +1,833 @@
+/// Pure-Blood linear-float32 RGBA Blender 5.3 compositor node graph evaluator.
+///
+/// Reads a scene's compositor node tree (`compositor_effects`,
+/// `compositing_node_group`, or legacy `nodetree` when `use_nodes` is set),
+/// resolves nested `CompositorNodeGroup` subtrees, and evaluates the DAG in
+/// scene-referred linear `f32` RGBA prior to the final OCIO display transform
+/// and PNG/EXR encoding.
+namespace ba_core.compositor
+
+/// A reference to an upstream node's output socket within the same `NodeTreeIr`.
+@derive(Copy, Eq, Hash, Show)
+pub struct LinkSource {
+    pub node: u64 = 0u64
+    pub output: u64 = 0u64
+}
+
+/// One input socket on a `CompNode`.
+pub struct InputSocket {
+    pub identifier: str = ""
+    pub name: str = ""
+    pub kind: SocketKind = SocketKind.Color
+    pub default: [f32; 4] = [0.0f32; 4]
+    pub link: Option<LinkSource> = .None
+}
+
+/// One output socket on a `CompNode`.
+pub struct OutputSocket {
+    pub identifier: str = ""
+    pub name: str = ""
+    pub kind: SocketKind = SocketKind.Color
+    pub default: [f32; 4] = [0.0f32; 4]
+}
+
+/// Output image format for a `CompositorNodeOutputFile` node or slot.
+@derive(Copy, Eq, Show)
+pub enum FileOutputFormat {
+    Png
+    Jpeg
+    OpenExr
+    OpenExrMultilayer
+}
+
+pub fn FileOutputFormat.from_imtype(imtype: i32) -> FileOutputFormat {
+    match imtype {
+        4i32 => .Jpeg
+        23i32 => .OpenExr
+        28i32 => .OpenExrMultilayer
+        _ => .Png
+    }
+}
+
+pub fn FileOutputFormat.extension(fmt: FileOutputFormat) -> str {
+    match fmt {
+        .Png => "png"
+        .Jpeg => "jpg"
+        .OpenExr => "exr"
+        .OpenExrMultilayer => "exr"
+    }
+}
+
+/// Metadata for one slot of a `CompositorNodeOutputFile` node.
+pub struct FileOutputItemSpec {
+    pub socket_identifier: str = ""
+    pub name: str = ""
+    pub socket_kind: SocketKind = SocketKind.Color
+    pub format: FileOutputFormat = FileOutputFormat.Png
+    pub color_depth: u8 = 0u8
+    pub color_mode: u8 = 0u8
+    pub save_as_render: bool = false
+}
+
+/// Metadata for a `CompositorNodeOutputFile` node.
+pub struct FileOutputSpec {
+    pub directory: str = ""
+    pub file_name: str = ""
+    pub format: FileOutputFormat = FileOutputFormat.Png
+    pub color_depth: u8 = 0u8
+    pub color_mode: u8 = 0u8
+    pub save_as_render: bool = false
+    pub use_file_extension: bool = false
+    pub items: Vec<FileOutputItemSpec> = []
+}
+
+/// Source data for a `CompositorNodeImage`.
+pub struct ImageNodeSpec {
+    pub name: str = ""
+    pub filepath: str = ""
+    pub packed: Option<Vec<u8>> = .None
+    pub colorspace: str = ""
+    pub alpha_mode: i32 = 0i32
+}
+
+/// Node-specific parsed parameters from DNA `storage` / `custom1..4`.
+@derive(Default)
+pub enum NodeData {
+    @std.Default(default)
+    None
+    Group {
+        tree_index: u64
+    }
+    Image(ImageNodeSpec)
+    RenderLayers {
+        layer_name: str
+    }
+    FileOutput(FileOutputSpec)
+    ShaderMix {
+        /// 0 = Float, 1 = Vector, 2 = RGBA.
+        data_type: i32
+        non_uniform: bool
+        clamp_factor: bool
+        clamp_result: bool
+        blend_mode: BlendMode
+    }
+    LegacyMixRgb {
+        blend_mode: BlendMode
+        use_alpha: bool
+        clamp_result: bool
+    }
+    LegacyAlphaOver {
+        use_premultiply: bool
+        premul: f32
+    }
+    LegacyColorBalance {
+        method: i32
+        lift: [f32; 3]
+        gamma: [f32; 3]
+        gain: [f32; 3]
+        offset: [f32; 3]
+        power: [f32; 3]
+        slope: [f32; 3]
+        in_temp: f32
+        in_tint: f32
+        out_temp: f32
+        out_tint: f32
+    }
+    Curves(Box<BakedCurveMapping>)
+    ColorRamp(ColorRampData)
+    CombSepColor {
+        mode: u8
+        ycc_mode: u8
+    }
+    ConvertColorSpace {
+        from: str
+        to: str
+    }
+    LegacyBlur {
+        sizex: f32
+        sizey: f32
+        relative: bool
+        percentx: f32
+        percenty: f32
+        filter_type: BlurType
+        bokeh: bool
+        extend_bounds: bool
+    }
+    LegacyGlare(GlareParams)
+    Defocus {
+        params: DefocusParams
+        camera: Option<CameraParams>
+    }
+    LegacyToneMap(ToneMapParams)
+    LegacyLensDist {
+        projector: bool
+        fit: bool
+    }
+    LegacyShapeMask {
+        op: i32
+        pos: [f32; 2]
+        size: [f32; 2]
+        rotation: f32
+    }
+    LegacyDBlur {
+        samples: i32
+        center: [f32; 2]
+        rotation: f32
+        scale: f32
+        amount: f32
+        direction: f32
+    }
+    LegacyBilateral {
+        size: i32
+        threshold: f32
+    }
+    LegacyChroma {
+        t1: f32
+        t2: f32
+        t3: f32
+    }
+    LegacyKeying(KeyingParams)
+    Cryptomatte {
+        /// 0 = Render, 1 = Image.
+        source: i32
+        layer_name: str
+        /// Encoded IEEE-754 float bit patterns to match.
+        target_bits: Vec<u32>
+    }
+    MapRange {
+        is_vector: bool
+        interpolation: u8
+        clamp: bool
+    }
+    Math {
+        op: i32
+        clamp: bool
+    }
+    VectorMath {
+        op: i32
+    }
+    Clamp {
+        range_mode: bool
+    }
+    RelativeToPixel {
+        is_vector: bool
+        ref_dim: i32
+    }
+}
+
+/// One node in a parsed compositor node tree.
+pub struct CompNode {
+    pub name: str = ""
+    pub idname: str = ""
+    pub muted: bool = false
+    pub is_active_output: bool = false
+    pub custom1: i32 = 0i32
+    pub custom2: i32 = 0i32
+    pub custom3: f32 = 0.0f32
+    pub custom4: f32 = 0.0f32
+    pub inputs: Vec<InputSocket> = []
+    pub outputs: Vec<OutputSocket> = []
+    pub data: NodeData = NodeData.None
+}
+
+pub fn CompNode.find_input(n: CompNode, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < n.inputs.len() {
+        if n.inputs[i].identifier == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < n.inputs.len() {
+        if n.inputs[j].name == key {
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+pub fn CompNode.find_output(n: CompNode, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < n.outputs.len() {
+        if n.outputs[i].identifier == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < n.outputs.len() {
+        if n.outputs[j].name == key {
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// One parsed `bNodeTree` (either a root compositor tree or a nested group).
+pub struct NodeTreeIr {
+    pub name: str = ""
+    pub nodes: Vec<CompNode> = []
+}
+
+/// Complete scene compositor graph ready for evaluation.
+pub struct CompositorGraph {
+    /// Root trees executed in order (multiple when `compositor_effects` has >1 enabled effect).
+    pub roots: Vec<u64> = []
+    /// All parsed trees (roots + nested `CompositorNodeGroup` subtrees).
+    pub trees: Vec<NodeTreeIr> = []
+    /// Active scene camera parameters (used by `Defocus`).
+    pub camera: CameraParams
+    /// Directory containing the `.blend` file, for resolving `//` paths.
+    pub blend_dir: Option<str> = .None
+    /// Stem of the `.blend` file (for `{blend_name}` in File Output).
+    pub blend_name: str = ""
+    /// Scene FPS (for `CompositorNodeSceneTime`).
+    pub fps: f32 = 0.0f32
+}
+
+/// Render passes requested by reachable `Render Layers` and `Cryptomatte V2` nodes.
+@derive(Eq, Show, Default)
+pub struct RequiredPasses {
+    pub names: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    pub depth: bool = false
+    pub mist: bool = false
+    pub normal: bool = false
+    pub vector: bool = false
+    pub diff_dir: bool = false
+    pub diff_ind: bool = false
+    pub diff_col: bool = false
+    pub gloss_dir: bool = false
+    pub gloss_ind: bool = false
+    pub gloss_col: bool = false
+    pub trans_dir: bool = false
+    pub trans_ind: bool = false
+    pub trans_col: bool = false
+    pub emit: bool = false
+    pub env: bool = false
+    pub ao: bool = false
+    pub index_ob: bool = false
+    pub index_ma: bool = false
+    pub crypto_object: bool = false
+    pub crypto_material: bool = false
+    pub crypto_asset: bool = false
+}
+
+pub fn RequiredPasses.record_socket(mut req: RequiredPasses, name: str) {
+    req.names.insert(name.clone())
+    if name == "Depth" || name == "Z" {
+        req.depth = true
+    } else if name == "Mist" {
+        req.mist = true
+    } else if name == "Normal" {
+        req.normal = true
+    } else if name == "Vector" || name == "Speed" {
+        req.vector = true
+    } else if name == "DiffDir" || name == "Diffuse Direct" {
+        req.diff_dir = true
+    } else if name == "DiffInd" || name == "Diffuse Indirect" {
+        req.diff_ind = true
+    } else if name == "DiffCol" || name == "Diffuse Color" {
+        req.diff_col = true
+    } else if name == "GlossDir" || name == "Glossy Direct" {
+        req.gloss_dir = true
+    } else if name == "GlossInd" || name == "Glossy Indirect" {
+        req.gloss_ind = true
+    } else if name == "GlossCol" || name == "Glossy Color" {
+        req.gloss_col = true
+    } else if name == "TransDir" || name == "Transmission Direct" {
+        req.trans_dir = true
+    } else if name == "TransInd" || name == "Transmission Indirect" {
+        req.trans_ind = true
+    } else if name == "TransCol" || name == "Transmission Color" {
+        req.trans_col = true
+    } else if name == "Emit" || name == "Emission" {
+        req.emit = true
+    } else if name == "Env" || name == "Environment" {
+        req.env = true
+    } else if name == "AO" || name == "Ambient Occlusion" {
+        req.ao = true
+    } else if name == "IndexOB" || name == "Object Index" {
+        req.index_ob = true
+    } else if name == "IndexMA" || name == "Material Index" {
+        req.index_ma = true
+    } else if name.starts_with("CryptoObject") {
+        req.crypto_object = true
+    } else if name.starts_with("CryptoMaterial") {
+        req.crypto_material = true
+    } else if name.starts_with("CryptoAsset") {
+        req.crypto_asset = true
+    }
+}
+
+/// Return the subset of requested passes supported by `ba-cycles-worker --aovs`.
+pub fn RequiredPasses.cycles_aov_names(req: RequiredPasses) -> Vec<str> {
+    let out: Vec<str> = []
+    if req.depth || req.mist {
+        out.push("depth")
+    }
+    if req.normal {
+        out.push("normal")
+    }
+    if req.diff_col {
+        out.push("albedo")
+    }
+    if req.emit {
+        out.push("emission")
+    }
+    if req.diff_dir {
+        out.push("diffuse_direct")
+    }
+    if req.gloss_dir {
+        out.push("glossy_direct")
+    }
+    out
+}
+
+/// Return `true` if any pass beyond Combined/Alpha is required.
+pub fn RequiredPasses.needs_extra_passes(req: RequiredPasses) -> bool {
+    if req.depth { return true }
+    if req.mist { return true }
+    if req.normal { return true }
+    if req.vector { return true }
+    if req.diff_dir { return true }
+    if req.diff_ind { return true }
+    if req.diff_col { return true }
+    if req.gloss_dir { return true }
+    if req.gloss_ind { return true }
+    if req.gloss_col { return true }
+    if req.trans_dir { return true }
+    if req.trans_ind { return true }
+    if req.trans_col { return true }
+    if req.emit { return true }
+    if req.env { return true }
+    if req.ao { return true }
+    if req.index_ob { return true }
+    if req.index_ma { return true }
+    if req.crypto_object { return true }
+    if req.crypto_material { return true }
+    if req.crypto_asset { return true }
+    false
+}
+
+pub fn CompositorGraph.required_passes(g: CompositorGraph) -> RequiredPasses {
+    let req = RequiredPasses.default()
+    let visited_trees: Set<u64> = Set.new<u64>()
+    let stack: Vec<u64> = g.roots.clone()
+    loop {
+        let .Some(ti) = stack.try_pop() else { break }
+        if !visited_trees.insert(ti) {
+            continue
+        }
+        let tree_opt: Option<view NodeTreeIr> = g.trees.get_view(ti)
+        let .Some(tree) = tree_opt else { continue }
+        // Collect all linked (node, output) pairs in this tree.
+        let used_outputs: Set<ba_core.U64Pair> = Set.new<ba_core.U64Pair>()
+        for node in tree.nodes {
+            for inp in node.inputs {
+                if inp.link is .Some(src) {
+                    used_outputs.insert(ba_core.U64Pair { a: src.node, b: src.output })
+                }
+            }
+        }
+        let ni: u64 = 0u64
+        while ni < tree.nodes.len() {
+            let node = tree.nodes[ni]
+            if !node.muted {
+                match node.data {
+                    .Group { tree_index } => stack.push(tree_index),
+                    .RenderLayers { .. } => {
+                        let oi: u64 = 0u64
+                        while oi < node.outputs.len() {
+                            let out = node.outputs[oi]
+                            if used_outputs.contains(ba_core.U64Pair { a: ni, b: oi }) {
+                                req.record_socket(out.name)
+                            }
+                            oi += 1u64
+                        }
+                    }
+                    .Cryptomatte { source, layer_name, .. } => {
+                        if source == 0i32 {
+                            if layer_name.contains("CryptoMaterial") {
+                                req.crypto_material = true
+                            } else if layer_name.contains("CryptoAsset") {
+                                req.crypto_asset = true
+                            } else {
+                                req.crypto_object = true
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ni += 1u64
+        }
+    }
+    req
+}
+
+/// Evaluate the compositor graph against `ctx`.
+pub fn CompositorGraph.evaluate(g: CompositorGraph, ctx: EvalContext) -> EvalResult needs { std.sys.Fs } {
+    evaluate_graph(g, ctx)
+}
+
+/// Named scene-linear render passes supplied to `CompositorNodeRLayers` and
+/// `CompositorNodeCryptomatteV2`.
+@derive(Eq, Default)
+pub struct RenderPasses {
+    /// Combined (beauty) RGBA pass.
+    pub combined: Option<FloatImage> = .None
+    /// Additional named passes (e.g. `"Depth"`, `"Normal"`, `"DiffDir"`,
+    /// `"CryptoObject00"`, `"CryptoObject01"`, `"CryptoMaterial00"`, etc.).
+    pub extra: std.BTreeMap<str, FloatImage> = std.BTreeMap.new<str, FloatImage>()
+}
+
+pub fn RenderPasses.new(move combined: FloatImage) -> RenderPasses {
+    RenderPasses {
+        combined: .Some(move combined)
+        extra: std.BTreeMap.new<str, FloatImage>()
+    }
+}
+
+pub fn RenderPasses.insert(mut p: RenderPasses, name: str, move img: FloatImage) {
+    p.extra.insert(name.clone(), move img)
+}
+
+pub fn RenderPasses.get(p: RenderPasses, name: str) -> Option<view FloatImage> from { p } {
+    if p.extra.get_view(name) is .Some(v) {
+        return .Some(v)
+    }
+    let alias: str = if name == "Z" {
+        "Depth"
+    } else if name == "Depth" {
+        "Z"
+    } else if name == "Speed" {
+        "Vector"
+    } else if name == "Diffuse Direct" {
+        "DiffDir"
+    } else if name == "Diffuse Indirect" {
+        "DiffInd"
+    } else if name == "Diffuse Color" {
+        "DiffCol"
+    } else if name == "Glossy Direct" {
+        "GlossDir"
+    } else if name == "Glossy Indirect" {
+        "GlossInd"
+    } else if name == "Glossy Color" {
+        "GlossCol"
+    } else if name == "Transmission Direct" {
+        "TransDir"
+    } else if name == "Transmission Indirect" {
+        "TransInd"
+    } else if name == "Transmission Color" {
+        "TransCol"
+    } else if name == "Emission" {
+        "Emit"
+    } else if name == "Environment" {
+        "Env"
+    } else if name == "Ambient Occlusion" {
+        "AO"
+    } else if name == "Object Index" {
+        "IndexOB"
+    } else if name == "Material Index" {
+        "IndexMA"
+    } else {
+        return .None
+    }
+    p.extra.get_view(alias)
+}
+
+/// Collect all Cryptomatte rank-pair passes matching `layer_name` (e.g.
+/// `"ViewLayer.CryptoObject"` or `"CryptoObject"` -> `CryptoObject00`, `01`, ...).
+pub fn RenderPasses.cryptomatte_layers(p: RenderPasses, layer_name: str) -> Vec<view FloatImage> from { p } {
+    let short = cm_last_segment(layer_name)
+    let prefix: str = if short.is_empty() {
+        "CryptoObject"
+    } else {
+        short
+    }
+    let out: Vec<view FloatImage> = []
+    let keys = p.extra.keys_cloned()
+    for k in keys {
+        let ks = cm_last_segment(k)
+        if ks.starts_with(prefix) {
+            if p.extra.get_view(k) is .Some(v) {
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+/// Evaluation inputs for a single rendered frame.
+pub struct EvalContext {
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub frame: i32 = 0i32
+    pub passes: RenderPasses
+    /// `true` when Cycles already ran OIDN/OptiX denoising on the beauty pass.
+    pub already_denoised: bool = false
+    /// Optional override for the `.blend` directory.
+    pub blend_dir: Option<str> = .None
+    /// Optional override for camera parameters.
+    pub camera: Option<CameraParams> = .None
+}
+
+/// One evaluated slot belonging to a `FileOutputRequest`.
+pub struct FileOutputSlot {
+    pub name: str = ""
+    pub socket_kind: SocketKind = SocketKind.Color
+    pub format: FileOutputFormat = FileOutputFormat.Png
+    pub color_depth: u8 = 0u8
+    pub color_mode: u8 = 0u8
+    pub save_as_render: bool = false
+    pub image: FloatImage
+}
+
+/// One evaluated `CompositorNodeOutputFile` ready to be written to disk.
+pub struct FileOutputRequest {
+    pub directory: str = ""
+    pub file_name: str = ""
+    pub format: FileOutputFormat = FileOutputFormat.Png
+    pub color_depth: u8 = 0u8
+    pub color_mode: u8 = 0u8
+    pub save_as_render: bool = false
+    pub use_file_extension: bool = false
+    pub frame: i32 = 0i32
+    pub slots: Vec<FileOutputSlot> = []
+}
+
+priv fn cm_last_segment(s: str) -> str {
+    let i: u64 = 0u64
+    let last: u64 = 0u64
+    let found = false
+    while i < s.len() {
+        if s.byte(i) == 46u8 {
+            last = i + 1u64
+            found = true
+        }
+        i += 1u64
+    }
+    if found {
+        s[last..].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn cm_pad_int(v: i64, width: u64) -> str {
+    let out: str = ""
+    if v < 0i64 {
+        out.push("-")
+        let mag = (-v).to_u64()
+        let ww = if width > 0u64 { width - 1u64 } else { 0u64 }
+        std.text.push_u64_pad_start(mut out, mag, ww, std.text.Char(48u32))
+    } else {
+        std.text.push_u64_pad_start(mut out, v.to_u64(), width, std.text.Char(48u32))
+    }
+    out
+}
+
+/// Resolve the output path for a single-layer slot (or multi-layer file when `suffix` is empty).
+pub fn FileOutputRequest.resolve_path(r: FileOutputRequest, suffix: str, format: FileOutputFormat) -> str {
+    let stem: str = "${r.file_name}${suffix}"
+    if stem.is_empty() {
+        let num = cm_pad_int(r.frame.to_i64(), 4u64)
+        stem = "Image${num}"
+    } else if stem.contains("#") {
+        let hashes: u64 = 0u64
+        let i: u64 = 0u64
+        while i < stem.len() {
+            if stem.byte(i) == 35u8 {
+                hashes += 1u64
+            }
+            i += 1u64
+        }
+        let num = cm_pad_int(r.frame.to_i64(), hashes)
+        let replaced: str = ""
+        let done = false
+        for ch in std.text.chars(stem) {
+            if ch == 35u32 {
+                if !done {
+                    replaced.push(num)
+                    done = true
+                }
+            } else {
+                std.text.push_scalar(mut replaced, ch)
+            }
+        }
+        stem = replaced
+    }
+    if r.use_file_extension {
+        let ext = format.extension()
+        let lower = std.text.ascii_lower_str(stem)
+        let ext_dot = ".${ext}"
+        if !lower.ends_with(ext_dot) {
+            stem.push(".")
+            stem.push(ext)
+        }
+    }
+    ba_core.path_join(r.directory, stem)
+}
+
+/// Result of evaluating a `CompositorGraph`.
+@derive(Default)
+pub struct EvalResult {
+    /// Final composited scene-linear RGBA32F image (from `NodeGroupOutput` or `CompositorNodeComposite`).
+    pub composite: Option<FloatImage> = .None
+    /// Optional `CompositorNodeViewer` output.
+    pub viewer: Option<FloatImage> = .None
+    /// Evaluated `CompositorNodeOutputFile` requests.
+    pub file_outputs: Vec<FileOutputRequest> = []
+    /// Non-fatal warnings (e.g. unrecognized exotic nodes or missing passes).
+    pub warnings: Vec<str> = []
+}
+
+/// Write `FileOutputRequest`s directly using linear EXR and standard sRGB PNG
+/// (used by standalone callers and tests; `ba-commands` applies the scene's
+/// full OCIO `DisplayView` when `save_as_render` is true).
+pub fn write_file_outputs_basic(requests: [FileOutputRequest]) -> Result<Vec<str>, ba_core.Error> needs { std.sys.Fs } {
+    let written: Vec<str> = []
+    for req in requests {
+        if req.slots.len() == 0u64 {
+            continue
+        }
+        match ba_core.fs_mkdir_all(req.directory) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(ba_core.ctx(e, "create dir ${req.directory}"))
+        }
+        if req.format == FileOutputFormat.OpenExrMultilayer {
+            let path = FileOutputRequest.resolve_path(req, "", req.format)
+            match cm_write_multilayer_exr(path, req.slots) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+            written.push(path)
+            continue
+        }
+        for slot in req.slots {
+            let path = FileOutputRequest.resolve_path(req, slot.name, slot.format)
+            match slot.format {
+                .OpenExr => {
+                    cm_write_single_exr(path, slot.image)?
+                }
+                .OpenExrMultilayer => {
+                    cm_write_single_exr(path, slot.image)?
+                }
+                .Png => {
+                    cm_write_srgb_png(path, slot.image)?
+                }
+                .Jpeg => {
+                    cm_write_srgb_jpeg(path, slot.image)?
+                }
+            }
+            written.push(path)
+        }
+    }
+    .Ok(written)
+}
+
+priv fn cm_write_single_exr(path: str, img: FloatImage) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    let pixels: Vec<[f32; 4]> = img.pixels.clone()
+    let out = ba_core.img_io.Rgba32fImage {
+        width: img.width.to_u32()
+        height: img.height.to_u32()
+        pixels: pixels
+    }
+    match ba_core.img_io.save_exr_rgba(path, out, "Combined", true) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(ba_core.ctx(e, "write EXR ${path}"))
+    }
+}
+
+priv fn cm_write_multilayer_exr(path: str, slots: [FileOutputSlot]) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    let first = slots[0].image
+    let w = first.width
+    let h = first.height
+    let channels: Vec<ba_core.img_io.ExrChannelF32> = []
+    for slot in slots {
+        let img: FloatImage = if slot.image.width == w && slot.image.height == h {
+            slot.image.clone()
+        } else {
+            slot.image.realize_to(w, h)
+        }
+        let prefix: str = if slot.name.is_empty() {
+            "Image"
+        } else {
+            slot.name.clone()
+        }
+        if slot.socket_kind == SocketKind.Float {
+            let v: Vec<f32> = Vec.with_capacity<f32>(img.pixels.len())
+            for p in img.pixels {
+                v.push(p[0])
+            }
+            let cname = "${prefix}.V"
+            channels.push(ba_core.img_io.ExrChannelF32 { name: cname, samples: v })
+        } else {
+            let rv: Vec<f32> = Vec.with_capacity<f32>(img.pixels.len())
+            let gv: Vec<f32> = Vec.with_capacity<f32>(img.pixels.len())
+            let bv: Vec<f32> = Vec.with_capacity<f32>(img.pixels.len())
+            let av: Vec<f32> = Vec.with_capacity<f32>(img.pixels.len())
+            for p in img.pixels {
+                rv.push(p[0])
+                gv.push(p[1])
+                bv.push(p[2])
+                av.push(p[3])
+            }
+            channels.push(ba_core.img_io.ExrChannelF32 { name: "${prefix}.R", samples: rv })
+            channels.push(ba_core.img_io.ExrChannelF32 { name: "${prefix}.G", samples: gv })
+            channels.push(ba_core.img_io.ExrChannelF32 { name: "${prefix}.B", samples: bv })
+            channels.push(ba_core.img_io.ExrChannelF32 { name: "${prefix}.A", samples: av })
+        }
+    }
+    match ba_core.img_io.save_exr_channels(path, w.to_u32(), h.to_u32(), channels, "ViewLayer", true) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(ba_core.ctx(e, "write multilayer EXR ${path}"))
+    }
+}
+
+priv fn cm_srgb_rgba8(img: FloatImage) -> Vec<u8> {
+    let rgba: Vec<u8> = Vec.zeroed_u8(img.pixels.len() * 4u64)
+    let i: u64 = 0u64
+    while i < img.pixels.len() {
+        let p = img.pixels[i]
+        let a = std.f32.clamp(p[3], 0.0f32, 1.0f32)
+        let r = if a > 1e-6f32 && a < 1.0f32 { p[0] / a } else { p[0] }
+        let g = if a > 1e-6f32 && a < 1.0f32 { p[1] / a } else { p[1] }
+        let b = if a > 1e-6f32 && a < 1.0f32 { p[2] / a } else { p[2] }
+        let base = i * 4u64
+        rgba[base] = std.f32.round(std.f32.clamp(linear_to_srgb_f32(r), 0.0f32, 1.0f32) * 255.0f32).to_u8()
+        rgba[base + 1u64] = std.f32.round(std.f32.clamp(linear_to_srgb_f32(g), 0.0f32, 1.0f32) * 255.0f32).to_u8()
+        rgba[base + 2u64] = std.f32.round(std.f32.clamp(linear_to_srgb_f32(b), 0.0f32, 1.0f32) * 255.0f32).to_u8()
+        rgba[base + 3u64] = std.f32.round(a * 255.0f32).to_u8()
+        i += 1u64
+    }
+    rgba
+}
+
+priv fn cm_write_srgb_png(path: str, img: FloatImage) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    let rgba = cm_srgb_rgba8(img)
+    let out = ba_core.img_io.Rgba8Image {
+        width: img.width.to_u32()
+        height: img.height.to_u32()
+        pixels: rgba
+    }
+    match ba_core.img_io.save_png_rgba8(path, out) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(ba_core.ctx(e, "write PNG ${path}"))
+    }
+}
+
+priv fn cm_write_srgb_jpeg(path: str, img: FloatImage) -> Result<(), ba_core.Error> needs { std.sys.Fs } {
+    let rgba = cm_srgb_rgba8(img)
+    let bytes = match ba_core.img_io.encode_jpeg_rgba8(img.width.to_u32(), img.height.to_u32(), rgba, 75u32) {
+        .Ok(v) => v
+        .Err(e) => return .Err(ba_core.ctx(e, "write JPEG ${path}"))
+    }
+    match ba_core.fs_write(path, bytes) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(ba_core.ctx(e, "write JPEG ${path}"))
+    }
+}

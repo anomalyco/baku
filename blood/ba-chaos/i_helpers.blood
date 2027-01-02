@@ -1,0 +1,1260 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Helpers for Scenarios I1-I5: relay launcher, rootless UDP gate, cycles fault
+// wrapper, TCP throttle/cloud mock hooks and policy/status patching.
+
+pub struct IRelay {
+    pub root: str
+    pub log_path: str
+    pub bin: str
+    pub listen_ip: str
+    pub port: u16
+    pub stun_port: u16
+    pub url: str
+    pub stun_addr: str
+    pub pid: u32
+    pub child: ChildProc
+    pub stopped: bool
+}
+
+pub struct IRelayStats {
+    pub dropped_data_tx: u64
+    pub bp_pause: u64
+    pub bp_resume: u64
+    pub bp_drop: u64
+    pub samples: u64
+}
+
+pub struct ICyclesWrapper {
+    pub dir: str
+    pub bin: str
+    pub real_bin: str
+}
+
+pub fn i_empty_envs() -> Vec<(str, str)> {
+    Vec.new<(str, str)>()
+}
+
+pub fn i_empty_strs() -> Vec<str> {
+    Vec.new<str>()
+}
+
+pub fn i_home_id(env: IsolatedHome) -> str needs { std.sys.Fs } fails { ChaosError } {
+    let trust_path = path_join2(env.base.clone(), "baku", "workers.json")
+    let trust = j_parse_bytes(fs_read(trust_path)?)?
+    match j_str_at(trust, "self_id") {
+        .Some(id) => id,
+        .None => fail cerr("missing Home identity")
+    }
+}
+
+pub fn i_home_policy_path(env: IsolatedHome) -> str {
+    path_join2(env.base.clone(), "baku", "farm-policy.json")
+}
+
+pub fn i_lane_policy_path(l: Lane) -> str {
+    path_join3(l.root_path(), "config", "baku", "farm-policy.json")
+}
+
+pub fn i_write_policy_fields(path: str, loopback: bool, relay: bool, relay_only: bool, relay_url: str, stun_addr: str) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let bytes = fs_read(path.clone())?
+    let doc = j_parse_bytes(bytes.view_of())?
+    j_set(mut doc, "loopback", j_bool(loopback))
+    j_set(mut doc, "relay", j_bool(relay))
+    j_set(mut doc, "relay_only", j_bool(relay_only))
+    if relay_url.len() > 0u64 {
+        j_set(mut doc, "relay_url", j_str(relay_url.clone()))
+    }
+    if stun_addr.len() > 0u64 {
+        j_set(mut doc, "stun_addr", j_str(stun_addr.clone()))
+    }
+    let out = j_encode(doc)
+    swm_write_private_file(path, std.bytes.of_str(out).view_of())?
+}
+
+pub fn i_patch_home_policy(env: IsolatedHome, loopback: bool, relay: bool, relay_only: bool, relay_url: str, stun_addr: str) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    i_write_policy_fields(i_home_policy_path(env), loopback, relay, relay_only, relay_url, stun_addr)?
+}
+
+pub fn i_patch_lane_policy(l: Lane, loopback: bool, relay: bool, relay_only: bool, relay_url: str, stun_addr: str) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    i_write_policy_fields(i_lane_policy_path(l), loopback, relay, relay_only, relay_url, stun_addr)?
+}
+
+pub fn i_patch_home_policy_raw(env: IsolatedHome, loopback: bool, relay: bool, relay_only: bool) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let path = i_home_policy_path(env)
+    let bytes = fs_read(path.clone())?
+    let doc = j_parse_bytes(bytes.view_of())?
+    j_set(mut doc, "loopback", j_bool(loopback))
+    j_set(mut doc, "relay", j_bool(relay))
+    j_set(mut doc, "relay_only", j_bool(relay_only))
+    swm_write_private_file(path, std.bytes.of_str(j_encode(doc)).view_of())?
+}
+
+pub fn i_patch_lane_policy_raw(l: Lane, loopback: bool, relay: bool, relay_only: bool) needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    let path = i_lane_policy_path(l)
+    let bytes = fs_read(path.clone())?
+    let doc = j_parse_bytes(bytes.view_of())?
+    j_set(mut doc, "loopback", j_bool(loopback))
+    j_set(mut doc, "relay", j_bool(relay))
+    j_set(mut doc, "relay_only", j_bool(relay_only))
+    swm_write_private_file(path, std.bytes.of_str(j_encode(doc)).view_of())?
+}
+
+pub fn i_resolve_bin(raw: str, what: str) -> str needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let prog = swm_resolve_program(raw)
+    if fs_is_file(prog.clone()) && os_is_executable(prog.clone()) {
+        return prog
+    }
+    fail cerr("${what} binary not found or not executable: ${raw}")
+}
+
+pub fn i_relay_start(
+    root: str,
+    raw_bin: str,
+    listen_ip: str,
+    public_ip: str,
+    max_data_tx: u64,
+    rate_per_sec: u32,
+    rate_burst: u32,
+    shrink_sndbuf: Option<i32>,
+    deadline: u64,
+) -> IRelay needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let bin = i_resolve_bin(raw_bin, "p2p-relay")?
+    fs_mkdir_private(root.clone())?
+    let port = match os_pick_tcp_port() {
+        .Some(p) => p,
+        .None => fail cerr("could not allocate p2p-relay HTTP port")
+    }
+    let stun_port = match os_pick_udp_port() {
+        .Some(p) => p,
+        .None => fail cerr("could not allocate p2p-relay STUN port")
+    }
+    let range_base_raw = match os_pick_udp_port() {
+        .Some(p) => p.to_u64(),
+        .None => 50000u64
+    }
+    let range_base = if range_base_raw > 60000u64 { 50000u64 } else if range_base_raw < 30000u64 { range_base_raw + 20000u64 } else { range_base_raw }
+    let range_max = range_base + 64u64
+    let log_path = path_join(root.clone(), "relay.log")
+    let secret_a = os_random_hex(32u64)?
+    let secret_b = os_random_hex(32u64)?
+    let spec = CmdSpec.new(bin.clone())
+    spec.cwd = root.clone()
+    spec.env_clear = false
+    match shrink_sndbuf {
+        .Some(sz) => {
+            let tuner = i_build_relay_sndbuf_tuner(path_join(root.clone(), "sndbuf-tuner"), sz)?
+            spec = spec.env("LD_PRELOAD", tuner)
+        }
+        .None => {}
+    }
+    spec = spec.env("INFERNO_PUBLIC_IP", public_ip.clone())
+    spec = spec.env("INFERNO_HOSTNAME", "127.0.0.1")
+    spec = spec.env("TURN_AUTH_SECRET", secret_a)
+    spec = spec.env("TURN_NONCE_SECRET", secret_b)
+    spec = spec.env("TURN_BIND_IP", listen_ip.clone())
+    spec = spec.env("TURN_PORT", "${stun_port.to_u64()}")
+    spec = spec.env("TURN_PORT_MIN", "${range_base}")
+    spec = spec.env("TURN_PORT_MAX", "${range_max}")
+    spec = spec.env("HTTP_LISTEN_ADDR", "${listen_ip}:${port.to_u64()}")
+    spec = spec.env("MAX_CONNS", "64")
+    spec = spec.env("RELAY_MAX_DATA_TX_BYTES", "${max_data_tx}")
+    spec = spec.env("RELAY_RATE_PER_SEC", "${rate_per_sec.to_u64()}")
+    spec = spec.env("RELAY_RATE_BURST", "${rate_burst.to_u64()}")
+    spec = spec.env("RELAY_STATS_INTERVAL_SECS", "1")
+    spec = spec.env("INFERNO_SOCKET", path_join(root.clone(), "relay.sock"))
+    spec.stdin_mode = IO_NULL
+    spec.stdout_mode = IO_FILE_TRUNC
+    spec.stdout_path = log_path.clone()
+    spec.stderr_mode = IO_SAME_OUT
+    spec.stderr_path = ""
+    spec.new_pgrp = 1i32
+    let child = os_spawn(spec)?
+    let started = false
+    let last_check = now_mono_ns()
+    while !started {
+        if now_mono_ns() >= deadline {
+            child.kill()
+            child.close()
+            let tail = match try fs_read_text(log_path.clone()) { .Ok(t) => t, .Err(_) => "" }
+            fail cerr("p2p-relay startup timed out: ${str_tail_chars(tail, 400u64)}")
+        }
+        match child.try_wait()? {
+            .Some(code) => {
+                child.close()
+                let tail = match try fs_read_text(log_path.clone()) { .Ok(t) => t, .Err(_) => "" }
+                fail cerr("p2p-relay exited during startup (${code}): ${str_tail_chars(tail, 400u64)}")
+            }
+            .None => {}
+        }
+        let log_opt: Result<str, ChaosError> = try fs_read_text(log_path)
+        match log_opt {
+            .Ok(text) => {
+                if std.text.contains(text, "p2p-relay listening on") {
+                    if !std.text.contains(text, "max_data_tx=${max_data_tx}") {
+                        child.kill()
+                        child.close()
+                        fail cerr("p2p-relay advertised unexpected max_data_tx: ${str_tail_chars(text, 400u64)}")
+                    }
+                    started = true
+                }
+            }
+            .Err(_) => {}
+        }
+        if !started {
+            if now_mono_ns() - last_check > 5_000_000_000u64 {
+                last_check = now_mono_ns()
+            }
+            sleep_ms(25u64)
+        }
+    }
+    IRelay {
+        root: root.clone()
+        log_path: log_path
+        bin: bin
+        listen_ip: listen_ip.clone()
+        port: port
+        stun_port: stun_port
+        url: "http://${listen_ip}:${port.to_u64()}/"
+        stun_addr: "${public_ip}:${stun_port.to_u64()}"
+        pid: child.pid
+        child: child
+        stopped: false
+    }
+}
+
+pub fn IRelay.stop(mut r: IRelay) needs { ChaosOs } {
+    if r.stopped {
+        return
+    }
+    r.stopped = true
+    let _sig = try {
+        os_signal_pid(r.pid, SIG_TERM, true)?
+        true
+    } catch {
+        ChaosError { .. } => false
+    }
+    let until = now_mono_ns() + 3_000_000_000u64
+    let done = false
+    while !done {
+        let tw: Result<Option<i32>, ChaosError> = try r.child.try_wait()
+        match tw {
+            .Ok(.Some(_)) => { done = true }
+            .Ok(.None) => {
+                if now_mono_ns() >= until {
+                    r.child.kill()
+                    done = true
+                } else {
+                    sleep_ms(20u64)
+                }
+            }
+            .Err(_) => { done = true }
+        }
+    }
+    r.child.close()
+}
+
+pub fn IRelay.log_text(r: IRelay) -> str needs { std.sys.Fs } {
+    let res: Result<str, ChaosError> = try fs_read_text(r.log_path.clone())
+    match res {
+        .Ok(t) => t
+        .Err(_) => ""
+    }
+}
+
+pub fn i_parse_kv_u64(tokens: [str], key: str) -> Option<u64> {
+    let prefix = "${key}="
+    for tok in tokens {
+        if std.text.starts_with(tok, prefix) {
+            let raw = tok[prefix.len()..tok.len()].clone()
+            return parse_u64_opt(std.text.trim(raw))
+        }
+    }
+    .None
+}
+
+pub fn IRelay.stats(r: IRelay) -> IRelayStats needs { std.sys.Fs } {
+    let text = r.log_text()
+    let lines = std.text.split(text, "\n")
+    let dropped: u64 = 0u64
+    let pauses: u64 = 0u64
+    let resumes: u64 = 0u64
+    let drops: u64 = 0u64
+    let samples: u64 = 0u64
+    for line in lines {
+        if std.text.contains(line, "p2p-relay stats:") {
+            let tokens = std.text.split_whitespace(line)
+            dropped = i_parse_kv_u64(tokens.view_of(), "dropped_data_tx") ?? dropped
+            pauses = i_parse_kv_u64(tokens.view_of(), "bp_pause") ?? pauses
+            resumes = i_parse_kv_u64(tokens.view_of(), "bp_resume") ?? resumes
+            drops = i_parse_kv_u64(tokens.view_of(), "bp_drop") ?? drops
+            samples = samples + 1u64
+        }
+    }
+    IRelayStats {
+        dropped_data_tx: dropped
+        bp_pause: pauses
+        bp_resume: resumes
+        bp_drop: drops
+        samples: samples
+    }
+}
+
+pub const LINUX_UDP_GATE_C: str = r##"#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <netinet/in.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+static uint16_t g_allowed[64];
+static size_t g_allowed_count = 0;
+static char g_gate_file[1024];
+
+__attribute__((constructor)) static void init_gate(void) {
+    const char *gf = getenv("BA_CHAOS_UDP_GATE_FILE");
+    if (gf && *gf) {
+        strncpy(g_gate_file, gf, sizeof(g_gate_file) - 1);
+        g_gate_file[sizeof(g_gate_file) - 1] = '\0';
+    }
+    const char *env = getenv("BA_CHAOS_UDP_GATE_ALLOW_PORTS");
+    if (!env || !*env) return;
+    char buf[512];
+    strncpy(buf, env, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ",", &save); tok && g_allowed_count < 64; tok = strtok_r(NULL, ",", &save)) {
+        long p = strtol(tok, NULL, 10);
+        if (p > 0 && p <= 65535) g_allowed[g_allowed_count++] = (uint16_t)p;
+    }
+}
+
+static int gate_active(void) {
+    if (!g_gate_file[0]) return 0;
+    return access(g_gate_file, F_OK) == 0 ? 1 : 0;
+}
+
+static int port_allowed(uint16_t port) {
+    for (size_t i = 0; i < g_allowed_count; i++) {
+        if (g_allowed[i] == port) return 1;
+    }
+    return 0;
+}
+
+static int drop_udp(int fd, const struct sockaddr *sa, socklen_t salen) {
+    if (!gate_active()) return 0;
+    struct sockaddr_storage peer;
+    socklen_t plen = sizeof(peer);
+    if (!sa || salen < (socklen_t)sizeof(struct sockaddr_in) || sa->sa_family == AF_UNSPEC) {
+        int type = 0;
+        socklen_t tl = sizeof(type);
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) != 0 || type != SOCK_DGRAM) return 0;
+        if (getpeername(fd, (struct sockaddr *)&peer, &plen) != 0) return 1;
+        sa = (const struct sockaddr *)&peer;
+        salen = plen;
+    }
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        if (port_allowed(ntohs(sin->sin_port))) return 0;
+        return 1;
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        if (port_allowed(ntohs(sin6->sin6_port))) return 0;
+        return 1;
+    }
+    return 0;
+}
+
+static size_t iov_total(const struct msghdr *msg) {
+    size_t sum = 0;
+    for (size_t i = 0; i < (size_t)msg->msg_iovlen; i++) sum += msg->msg_iov[i].iov_len;
+    return sum;
+}
+
+ssize_t sendto(int fd, const void *buf, size_t len, int flags,
+               const struct sockaddr *dest_addr, socklen_t addrlen) {
+    static ssize_t (*real_sendto)(int, const void *, size_t, int,
+                                  const struct sockaddr *, socklen_t) = NULL;
+    if (!real_sendto) real_sendto = dlsym(RTLD_NEXT, "sendto");
+    if (drop_udp(fd, dest_addr, addrlen)) return (ssize_t)len;
+    return real_sendto(fd, buf, len, flags, dest_addr, addrlen);
+}
+
+ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
+    static ssize_t (*real_sendmsg)(int, const struct msghdr *, int) = NULL;
+    if (!real_sendmsg) real_sendmsg = dlsym(RTLD_NEXT, "sendmsg");
+    if (msg && drop_udp(fd, (const struct sockaddr *)msg->msg_name, msg->msg_namelen)) {
+        return (ssize_t)iov_total(msg);
+    }
+    return real_sendmsg(fd, msg, flags);
+}
+
+ssize_t send(int fd, const void *buf, size_t len, int flags) {
+    static ssize_t (*real_send)(int, const void *, size_t, int) = NULL;
+    if (!real_send) real_send = dlsym(RTLD_NEXT, "send");
+    if (gate_active()) {
+        int type = 0;
+        socklen_t tl = sizeof(type);
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_DGRAM
+            && !drop_udp(fd, NULL, 0)) {
+            return real_send(fd, buf, len, flags);
+        }
+        if (type == SOCK_DGRAM) return (ssize_t)len;
+    }
+    return real_send(fd, buf, len, flags);
+}
+
+int sendmmsg(int fd, struct mmsghdr *msgvec, unsigned int vlen, int flags) {
+    static ssize_t (*real_sendmsg)(int, const struct msghdr *, int) = NULL;
+    static int (*real_sendmmsg)(int, struct mmsghdr *, unsigned int, int) = NULL;
+    if (!real_sendmsg) real_sendmsg = dlsym(RTLD_NEXT, "sendmsg");
+    if (!real_sendmmsg) real_sendmmsg = dlsym(RTLD_NEXT, "sendmmsg");
+    unsigned int sent = 0;
+    for (unsigned int i = 0; i < vlen; i++) {
+        struct msghdr *m = &msgvec[i].msg_hdr;
+        if (drop_udp(fd, (const struct sockaddr *)m->msg_name, m->msg_namelen)) {
+            msgvec[i].msg_len = (unsigned int)iov_total(m);
+            sent++;
+        } else {
+            ssize_t n = real_sendmsg(fd, m, flags);
+            if (n < 0) return sent > 0 ? (int)sent : -1;
+            msgvec[i].msg_len = (unsigned int)n;
+            sent++;
+        }
+    }
+    return (int)sent;
+}
+"##
+
+pub fn i_build_udp_gate(dir: str) -> str needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    if !std.os.linux() {
+        fail cerr("I1 UDP gate requires Linux LD_PRELOAD")
+    }
+    fs_mkdir_private(dir.clone())?
+    let src = path_join(dir.clone(), "udp_gate.c")
+    let so = path_join(dir.clone(), "libba_chaos_udp_gate.so")
+    fs_write_text(src.clone(), LINUX_UDP_GATE_C)?
+    let spec = CmdSpec.new("cc")
+    spec.args.push("-O2")
+    spec.args.push("-shared")
+    spec.args.push("-fPIC")
+    spec.args.push(src)
+    spec.args.push("-ldl")
+    spec.args.push("-o")
+    spec.args.push(so.clone())
+    spec.stdin_mode = IO_NULL
+    spec.stdout_mode = IO_PIPE
+    spec.stderr_mode = IO_PIPE
+    let p = Process.spawn(spec)?
+    let out = p.wait_output(now_mono_ns() + 30_000_000_000u64)?
+    if out.0 != 0i32 || !fs_is_file(so.clone()) {
+        let err = std.text.from_utf8_lossy(out.2.view_of())
+        fail cerr("build I1 UDP gate failed: ${str_tail_chars(err, 300u64)}")
+    }
+    so
+}
+
+pub const RELAY_SNDBUF_TUNER_C: str = r##"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+typedef int (*listen_fn)(int, int);
+typedef int (*accept_fn)(int, struct sockaddr*, socklen_t*);
+typedef int (*accept4_fn)(int, struct sockaddr*, socklen_t*, int);
+static listen_fn real_listen_ptr;
+static accept_fn real_accept_ptr;
+static accept4_fn real_accept4_ptr;
+
+static void tune_sndbuf(int fd) {
+    int sz = __SNDBUF__;
+    if (fd >= 0 && sz > 0) setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+}
+
+int listen(int s, int backlog) {
+    if (!real_listen_ptr) real_listen_ptr = (listen_fn)dlsym(RTLD_NEXT, "listen");
+    int rc = real_listen_ptr(s, backlog);
+    if (rc == 0) tune_sndbuf(s);
+    return rc;
+}
+
+int accept(int s, struct sockaddr *addr, socklen_t *len) {
+    if (!real_accept_ptr) real_accept_ptr = (accept_fn)dlsym(RTLD_NEXT, "accept");
+    int fd = real_accept_ptr(s, addr, len);
+    if (fd >= 0) tune_sndbuf(fd);
+    return fd;
+}
+
+int accept4(int s, struct sockaddr *addr, socklen_t *len, int flags) {
+    if (!real_accept4_ptr) real_accept4_ptr = (accept4_fn)dlsym(RTLD_NEXT, "accept4");
+    int fd = real_accept4_ptr(s, addr, len, flags);
+    if (fd >= 0) tune_sndbuf(fd);
+    return fd;
+}
+"##
+
+pub fn i_build_relay_sndbuf_tuner(dir: str, sndbuf: i32) -> str needs { ChaosOs, std.sys.Fs } fails { ChaosError } {
+    if !std.os.linux() {
+        fail cerr("I2 relay SO_SNDBUF tuner requires Linux LD_PRELOAD")
+    }
+    fs_mkdir_private(dir.clone())?
+    let src = path_join(dir.clone(), "relay_sndbuf_tuner.c")
+    let so = path_join(dir.clone(), "libba_chaos_relay_sndbuf_tuner.so")
+    let source = std.text.replace(RELAY_SNDBUF_TUNER_C.clone(), "__SNDBUF__", "${sndbuf.to_i64().to_u64()}")
+    fs_write_text(src.clone(), source)?
+    let spec = CmdSpec.new("cc")
+    spec.args.push("-O2")
+    spec.args.push("-shared")
+    spec.args.push("-fPIC")
+    spec.args.push(src)
+    spec.args.push("-ldl")
+    spec.args.push("-o")
+    spec.args.push(so.clone())
+    spec.stdin_mode = IO_NULL
+    spec.stdout_mode = IO_PIPE
+    spec.stderr_mode = IO_PIPE
+    let p = Process.spawn(spec)?
+    let out = p.wait_output(now_mono_ns() + 30_000_000_000u64)?
+    if out.0 != 0i32 || !fs_is_file(so.clone()) {
+        let err = std.text.from_utf8_lossy(out.2.view_of())
+        fail cerr("build I2 relay sndbuf tuner failed: ${str_tail_chars(err, 300u64)}")
+    }
+    so
+}
+
+pub fn i_resolve_real_cycles_worker(ba_bin: str) -> Option<str> needs { ChaosOs, std.sys.Env, std.sys.Fs } {
+    let candidates = Vec.new<str>()
+    for key in ["BA_CYCLES_WORKER", "BAKU_CYCLES_WORKER", "BA_BLOOD_CYCLES", "BA_BLOOD_CYCLES_WORKER"] {
+        if env_var_non_empty(key) is .Some(v) {
+            candidates.push(v)
+        }
+    }
+    let resolved_ba = swm_resolve_program(ba_bin)
+    match path_parent(resolved_ba.clone()) {
+        .Some(parent) => {
+            candidates.push(path_join(parent.clone(), "ba-cycles-worker"))
+            match path_parent(parent.clone()) {
+                .Some(grand) => {
+                    candidates.push(path_join(grand.clone(), "native/ba-cycles-worker"))
+                    candidates.push(path_join(grand.clone(), "lib/ba-cycles-worker"))
+                    candidates.push(path_join(grand, "lib/cycles/ba-cycles-worker"))
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    candidates.push("native/ba-cycles-worker")
+    for c in candidates {
+        if fs_is_file(c.clone()) && os_is_executable(c.clone()) {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+pub fn i_cycles_wrapper(root: str, real_raw: str) -> ICyclesWrapper needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let real_resolved = i_resolve_bin(real_raw, "cycles worker")?
+    let real = path_canonical(real_resolved.clone())?
+    match path_parent(root.clone()) {
+        .Some(parent) => {
+            if parent.len() > 0u64 {
+                fs_mkdir_all(parent)?
+            }
+        }
+        .None => {}
+    }
+    fs_mkdir_private(root.clone())?
+    let real_parent = match path_parent(real.clone()) {
+        .Some(p) => p,
+        .None => fail cerr("cycles worker has no parent directory")
+    }
+    let entries = fs_list(real_parent.clone())?
+    for e in entries {
+        if e.name == "ba-cycles-worker" {
+            continue
+        }
+        let target = path_join(real_parent, e.name)
+        let link = path_join(root, e.name)
+        if !fs_exists(link.clone()) {
+            let _ = os_symlink(target, link)
+        }
+    }
+    let wrapper = path_join(root.clone(), "ba-cycles-worker")
+    let real_q = sh_quote(real.clone())
+    let script = r##"#!/bin/sh
+PATH="/usr/bin:/bin:${PATH:-}"
+export PATH
+REAL=__REAL__
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+WCHILD=""
+record_count() {
+  printf '1 %s\n' "$*" >> "$DIR/cycles-count" 2>/dev/null || true
+}
+apply_delay() {
+  d="0.000"
+  if [ -f "$DIR/cycles-delay-s" ]; then
+    rd=$(cat "$DIR/cycles-delay-s" 2>/dev/null) || rd=""
+    if [ -n "$rd" ]; then d="$rd"; fi
+  fi
+  case "$d" in
+    ""|0|0.0|0.00|0.000) ;;
+    *) sleep "$d" ;;
+  esac
+}
+take_one() {
+  name="$1"
+  lock="$DIR/.ctrl.lock"
+  tries=0
+  while ! mkdir "$lock" 2>/dev/null; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 400 ]; then rm -rf "$lock" 2>/dev/null || true; fi
+    sleep 0.01
+  done
+  TOOK=0
+  if [ -f "$DIR/$name" ]; then
+    n=$(cat "$DIR/$name" 2>/dev/null) || n=0
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    if [ "$n" -gt 0 ]; then
+      n=$((n - 1))
+      printf '%s\n' "$n" > "$DIR/$name"
+      TOOK=1
+    fi
+  fi
+  rmdir "$lock" 2>/dev/null || true
+}
+fail89() {
+  if [ -n "$WCHILD" ]; then kill -9 "$WCHILD" 2>/dev/null || true; fi
+  printf 'injected cycles worker exit 89\n' >&2
+  exit 89
+}
+sigkill_self() {
+  if [ -n "$WCHILD" ]; then kill -9 "$WCHILD" 2>/dev/null || true; fi
+  kill -9 $$
+}
+inject_fault() {
+  if [ -f "$DIR/cycles-exit89-loop" ]; then fail89; fi
+  if [ -f "$DIR/cycles-sigkill-loop" ]; then sigkill_self; fi
+  take_one cycles-exit89-count
+  if [ "$TOOK" -eq 1 ]; then fail89; fi
+  take_one cycles-sigkill-count
+  if [ "$TOOK" -eq 1 ]; then sigkill_self; fi
+}
+case "${1:-}" in
+  --version|--help|--list-devices|--features) exec __REAL__ "$@" ;;
+esac
+if [ "${1:-}" = "--serve" ] && [ "${2:-}" = "stdio" ]; then
+  record_count "$@"
+  fifo="${TMPDIR:-/tmp}/ba-cw-$$.fifo"
+  rm -f "$fifo"
+  mkfifo "$fifo" || exit 1
+  __REAL__ "$@" < "$fifo" &
+  WCHILD=$!
+  trap 'exec 3>&- 2>/dev/null || true; kill -9 "$WCHILD" 2>/dev/null || true; rm -f "$fifo"' EXIT INT TERM HUP
+  exec 3>"$fifo"
+  rm -f "$fifo"
+  while IFS= read -r line; do
+    case "$line" in
+      *'"bsg_path"'*)
+        record_count "$@"
+        apply_delay
+        inject_fault
+        ;;
+    esac
+    printf '%s\n' "$line" >&3 || break
+  done
+  exec 3>&-
+  trap - EXIT INT TERM HUP
+  wait "$WCHILD"
+  exit $?
+fi
+record_count "$@"
+apply_delay
+inject_fault
+exec __REAL__ "$@"
+"##
+    let script_final = std.text.replace(script, "__REAL__", real_q.clone())
+    fs_write_private(wrapper.clone(), std.bytes.of_str(script_final).view_of())?
+    let _ = ChaosOs.chmod(std.bytes.of_str(wrapper.clone()), 0o755u32)
+    ICyclesWrapper {
+        dir: root.clone()
+        bin: wrapper
+        real_bin: real
+    }
+}
+
+pub fn i_write_ctrl(dir: str, name: str, text: str) needs { std.sys.Fs } fails { ChaosError } {
+    fs_write_text(path_join(dir.clone(), name), text)?
+}
+
+pub fn i_remove_ctrl(dir: str, name: str) needs { std.sys.Fs } {
+    fs_remove_file(path_join(dir, name))
+}
+
+pub fn i_cycles_count(dir: str) -> u64 needs { std.sys.Fs } {
+    let p = path_join(dir, "cycles-count")
+    let res: Result<str, ChaosError> = try fs_read_text(p)
+    let text = match res {
+        .Ok(t) => t.clone()
+        .Err(_) => ""
+    }
+    let lines = std.text.split(text, "\n")
+    let n: u64 = 0u64
+    for line in lines {
+        if std.text.trim(line).len() > 0u64 {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+pub fn i_cycles_delay(dir: str, secs: str) needs { std.sys.Fs } fails { ChaosError } {
+    i_write_ctrl(dir, "cycles-delay-s", "${secs}\n")?
+}
+
+pub fn i_status_workers(status: std.json.Value) -> Vec<std.json.Value> {
+    match j_get(status, "workers") {
+        .Some(v) => j_arr_items(v),
+        .None => Vec.new<std.json.Value>()
+    }
+}
+
+pub fn i_status_jobs(status: std.json.Value) -> Vec<std.json.Value> {
+    match j_get(status, "jobs") {
+        .Some(v) => j_arr_items(v),
+        .None => Vec.new<std.json.Value>()
+    }
+}
+
+pub fn i_find_worker_row(status: std.json.Value, id: str) -> Option<std.json.Value> {
+    let rows = i_status_workers(status.clone())
+    for row in rows {
+        if j_str_at(row, "id") is .Some(wid) {
+            if wid == id {
+                return .Some(row.clone())
+            }
+        }
+    }
+    match j_get(status.clone(), "nodes") {
+        .Some(v) => {
+            for row in j_arr_items(v) {
+                if j_str_at(row, "id") is .Some(wid) && wid == id {
+                    return .Some(row.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+pub fn i_self_row(status: std.json.Value, id: str) -> Option<std.json.Value> {
+    match i_find_worker_row(status.clone(), id) {
+        .Some(r) => return .Some(r),
+        .None => {}
+    }
+    let has_path = (j_get(status.clone(), "path") is .Some(_))
+        || (j_get(status.clone(), "path_detail") is .Some(_))
+        || (j_get(status.clone(), "relay_limits") is .Some(_))
+    if has_path {
+        return .Some(status.clone())
+    }
+    let rows = i_status_workers(status.clone())
+    if rows.len() == 1u64 {
+        return .Some(rows[0u64].clone())
+    }
+    match j_get(status.clone(), "home") {
+        .Some(h) => {
+            if h.is_object() {
+                return .Some(h)
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+pub fn i_unwrap_farm_status(doc: std.json.Value) -> std.json.Value {
+    match j_get(doc.clone(), "farm") {
+        .Some(f) => {
+            if f.is_object() {
+                return f
+            }
+        }
+        .None => {}
+    }
+    doc.clone()
+}
+
+pub fn i_home_status(mut env: IsolatedHome) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let res = env.ba_session("chaos", ["status"], Vec.new<(str, str)>())?
+    if !res.success {
+        let diag = swm_redact_diagnostic(res.stdout, res.stderr)
+        fail cerr("ba status failed on Home: ${diag}")
+    }
+    let doc = j_parse(std.text.trim(res.stdout))?
+    i_unwrap_farm_status(doc)
+}
+
+pub fn i_lane_status(l: Lane) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let args = Vec.new<str>()
+    args.push("status")
+    let spec = Lane.command(l, l.worker.ba_bin.clone(), args)
+    spec.stdin_mode = IO_NULL
+    spec.stdout_mode = IO_PIPE
+    spec.stderr_mode = IO_PIPE
+    let p = Process.spawn(spec)?
+    let out = p.wait_output(l.deadline)?
+    if out.0 != 0i32 {
+        let err = std.text.from_utf8_lossy(out.2.view_of())
+        fail cerr("worker status failed: ${str_tail_chars(err, 300u64)}")
+    }
+    let doc = j_parse(std.text.from_utf8_lossy(out.1.view_of()))?
+    i_unwrap_farm_status(doc)
+}
+
+pub fn i_json_eq_u64(v: std.json.Value, key: str, expected: u64) -> bool {
+    match j_u64_at(v, key) {
+        .Some(x) => x == expected,
+        .None => false
+    }
+}
+
+pub fn i_json_has_nonzero(v: std.json.Value, key: str) -> bool {
+    (j_u64_at(v, key) ?? 0u64) > 0u64
+}
+
+pub fn i_worker_leased_items(w: std.json.Value) -> Vec<std.json.Value> {
+    match j_get(w.clone(), "leased") {
+        .Some(v) => return j_arr_items(v),
+        .None => {}
+    }
+    match j_get(w.clone(), "leased_frames") {
+        .Some(v) => j_arr_items(v),
+        .None => Vec.new<std.json.Value>()
+    }
+}
+
+pub fn i_count_workers_state(status: std.json.Value, want_state: str, want_leased_empty: bool) -> u64 {
+    let n: u64 = 0u64
+    for w in i_status_workers(status) {
+        let st = j_str_at(w.clone(), "state") ?? ""
+        let leased = match j_get(w.clone(), "leased_frames") {
+            .Some(v) => j_arr_items(v),
+            .None => Vec.new<std.json.Value>()
+        }
+        if st == want_state && (!want_leased_empty || leased.len() == 0u64) {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+pub fn i_all_workers_idle(status: std.json.Value) -> bool {
+    let rows = i_status_workers(status)
+    if rows.len() == 0u64 {
+        return false
+    }
+    for w in rows {
+        let st = j_str_at(w.clone(), "state") ?? ""
+        let leased = match j_get(w.clone(), "leased_frames") {
+            .Some(v) => j_arr_items(v),
+            .None => Vec.new<std.json.Value>()
+        }
+        if st != "idle" || leased.len() > 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn i_png_hashes_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn i_sleep_until_check(env: IsolatedHome, ms: u64) needs { ChaosOs } fails { ChaosError } {
+    env.pause(ms)?
+}
+
+pub fn i_wait_json_field(
+    mut env: IsolatedHome,
+    id: str,
+    key: str,
+    min_value: u64,
+    timeout_ms: u64,
+) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let deadline_ms = now_mono_ms() + timeout_ms
+    loop {
+        env.check()?
+        let status = i_home_status(mut env)?
+        match i_find_worker_row(status, id) {
+            .Some(row) => {
+                if (j_u64_at(row.clone(), key) ?? 0u64) >= min_value {
+                    return row
+                }
+            }
+            .None => {}
+        }
+        ensure_ok(now_mono_ms() < deadline_ms, "timed out waiting for worker ${id} ${key} >= ${min_value}")?
+        env.pause(100u64)?
+    }
+}
+
+pub fn i_lane_broker_pid(l: Lane) -> Option<u32> needs { ChaosOs, std.sys.Env, std.sys.Fs } {
+    let rt = path_join(l.root_path(), "rt")
+    let r1: Result<Option<u32>, ChaosError> = try proc_broker_for(rt.clone(), "broker.lock", "--farm-worker")
+    if r1 is .Ok(.Some(pid)) {
+        return .Some(pid)
+    }
+    let r2: Result<Option<u32>, ChaosError> = try proc_broker_for(rt, "worker-broker.lock", "--farm-worker")
+    match r2 {
+        .Ok(v) => v,
+        .Err(_) => .None
+    }
+}
+
+pub fn i_lane_join(mut env: IsolatedHome, l: Lane) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let ticket = env.ba_ok("chaos", ["worker", "host", l.id.clone()], Vec.new<(str, str)>())?
+    l.join(std.text.trim(ticket))?
+}
+
+pub fn i_render_args(w: Workload, out_dir: str, extra: [str]) -> Vec<str> {
+    let a = Vec.new<str>()
+    a.push("render.sequence")
+    a.push("--out_dir")
+    a.push(out_dir.clone())
+    a.push("--frame_start")
+    a.push("1")
+    a.push("--frame_end")
+    a.push("${w.frames}")
+    a.push("--width")
+    a.push("${w.width}")
+    a.push("--height")
+    a.push("${w.height}")
+    a.push("--samples")
+    a.push("${w.samples}")
+    a.push("--device")
+    a.push("CPU")
+    a.push("--farm_calibration")
+    a.push("off")
+    a.push("--detail")
+    for x in extra {
+        a.push(x.clone())
+    }
+    a
+}
+
+pub fn i_worker_policy_env(env: IsolatedHome, l: Lane, loopback: bool, relay: bool, relay_only: bool, relay_url: str, stun_addr: str) needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    i_patch_home_policy(env, loopback, relay, relay_only, relay_url.clone(), stun_addr.clone())?
+    i_patch_lane_policy(l, loopback, relay, relay_only, relay_url, stun_addr)?
+}
+
+pub fn i_render_receipt(mut env: IsolatedHome, session: str, args: [str]) -> std.json.Value needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    let res = env.ba_session(session.clone(), args, Vec.new<(str, str)>())?
+    if !res.success {
+        let diag = swm_redact_diagnostic(res.stdout, res.stderr)
+        fail cerr("render failed: ${diag}")
+    }
+    j_parse(std.text.trim(res.stdout))?
+}
+
+pub fn i_run_render(mut env: IsolatedHome, session: str, args: [str]) -> CmdResult needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    env.ba_session(session, args, Vec.new<(str, str)>())?
+}
+
+pub fn i_spawn_render(mut env: IsolatedHome, session: str, args: [str]) -> BgCommand needs { ChaosOs, std.sys.Env, std.sys.Fs } fails { ChaosError } {
+    env.spawn_render(session, args, Vec.new<(str, str)>())?
+}
+
+priv fn i_parse_error_json(text: str) -> Option<(str, str, str)> {
+    let trimmed = std.text.trim(text)
+    if !std.text.starts_with(trimmed.clone(), "{") {
+        return .None
+    }
+    let res: Result<std.json.Value, ChaosError> = try j_parse(trimmed.clone())
+    let v = match res {
+        .Ok(x) => x
+        .Err(_) => return .None
+    }
+    let detail_code_opt: Option<str> = match j_ptr(v.clone(), "/error/details/error_code") {
+        .Some(c) => c.as_str()
+        .None => .None
+    }
+    let code_opt: Option<str> = match detail_code_opt {
+        .Some(c) => .Some(c)
+        .None => match j_ptr(v.clone(), "/error/code") {
+            .Some(c) => c.as_str()
+            .None => match j_str_at(v.clone(), "error_code") {
+                .Some(c) => .Some(c)
+                .None => j_str_at(v.clone(), "code")
+            }
+        }
+    }
+    let code = code_opt ?? ""
+    let reason = ""
+    match j_ptr(v.clone(), "/error/details/reason") {
+        .Some(r) => { reason = r.as_str() ?? "" }
+        .None => {}
+    }
+    if reason.len() == 0u64 {
+        reason = j_str_at(v.clone(), "reason") ?? ""
+    }
+    let d_sig = ""
+    match j_ptr(v.clone(), "/error/details/d_sig") {
+        .Some(d) => {
+            if d.as_u64() is .Some(x) {
+                d_sig = "${x}"
+            }
+            if d_sig.len() == 0u64 {
+                d_sig = j_str_at(d.clone(), "d_sig") ?? ""
+            }
+            if d_sig.len() == 0u64 {
+                if j_u64_at(d.clone(), "value") is .Some(x) {
+                    d_sig = "${x}"
+                }
+            }
+        }
+        .None => {}
+    }
+    if d_sig.len() == 0u64 {
+        if j_u64_at(v.clone(), "d_sig") is .Some(x) {
+            d_sig = "${x}"
+        }
+    }
+    if code.len() > 0u64 || reason.len() > 0u64 {
+        return .Some((code, reason, d_sig))
+    }
+    .None
+}
+
+pub fn i_error_code_reason(stdout: str, stderr: str) -> (str, str, str) {
+    match i_parse_error_json(stdout) {
+        .Some(t) => return t,
+        .None => {}
+    }
+    match i_parse_error_json(stderr) {
+        .Some(t) => return t,
+        .None => {}
+    }
+    ("", "", "")
+}
+
+pub fn i_json_num(v: std.json.Value, key: str) -> Option<f64> {
+    match j_f64_at(v.clone(), key) {
+        .Some(x) => return .Some(x),
+        .None => {}
+    }
+    match j_u64_at(v.clone(), key) {
+        .Some(x) => return .Some(x.to_f64()),
+        .None => {}
+    }
+    match j_str_at(v.clone(), key) {
+        .Some(s) => parse_f64_opt(std.text.trim(s))
+        .None => .None
+    }
+}
+
+pub fn i_json_u64_flex(v: std.json.Value, key: str) -> Option<u64> {
+    match j_u64_at(v.clone(), key) {
+        .Some(x) => return .Some(x),
+        .None => {}
+    }
+    match i_json_num(v, key) {
+        .Some(x) => {
+            if x >= 0.0f64 && x <= 18446744073709551615.0f64 {
+                return .Some(x.to_u64())
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+pub fn i_relay_limits_match(row: std.json.Value, max_data: u64, max_tx: u64, rate: u64, burst: u64) -> bool {
+    let lim = match j_get(row, "relay_limits") {
+        .Some(v) => v
+        .None => return false
+    }
+    if !lim.is_object() {
+        return false
+    }
+    i_json_u64_flex(lim.clone(), "max_relay_data_bytes") == .Some(max_data)
+        && i_json_u64_flex(lim.clone(), "max_tx_buf_bytes") == .Some(max_tx)
+        && i_json_u64_flex(lim.clone(), "rate_per_sec") == .Some(rate)
+        && i_json_u64_flex(lim, "rate_burst") == .Some(burst)
+}
+
+pub fn i_job_by_session(stage: str, status: std.json.Value) -> Option<std.json.Value> {
+    for job in i_status_jobs(status.clone()) {
+        if j_str_at(job.clone(), "session") is .Some(s) {
+            if s == "chaos" {
+                let st = j_str_at(job.clone(), "stage") ?? ""
+                if stage.len() == 0u64 || st == stage {
+                    return .Some(job.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn i_latest_job(status: std.json.Value) -> Option<std.json.Value> {
+    let jobs = i_status_jobs(status)
+    if jobs.len() == 0u64 {
+        return .None
+    }
+    .Some(jobs[jobs.len() - 1u64].clone())
+}
+
+pub fn i_file_sha_and_len(path: str) -> (u64, str) needs { std.sys.Fs } fails { ChaosError } {
+    let data = fs_read(path)?
+    (data.len(), sha256_bytes_hex(data.view_of()))
+}
+
+pub fn i_wait_slow_pid_alive(env: IsolatedHome, pid: u32) needs { ChaosOs } fails { ChaosError } {
+    env.check()?
+    ensure_ok(os_proc_alive(pid), "slow worker broker pid ${pid} died during delay")?
+}
+
+pub fn i_file_mtime_size(path: str) -> (u64, u64) needs { std.sys.Fs } fails { ChaosError } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path.clone())
+    match st_res {
+        .Ok(st) => (st.modified.ns.to_u64(), st.len)
+        .Err(_) => fail cerr("stat failed: ${path}")
+    }
+}
+
+pub fn i_json_value_text(v: std.json.Value) -> str {
+    if v.is_null() {
+        return ""
+    }
+    match v.as_str() {
+        .Some(s) => return s,
+        .None => {}
+    }
+    match v.as_u64() {
+        .Some(x) => return "${x}",
+        .None => {}
+    }
+    match v.as_i64() {
+        .Some(x) => return "${x}",
+        .None => {}
+    }
+    match v.as_f64() {
+        .Some(x) => return "${x}",
+        .None => {}
+    }
+    ""
+}
+
+pub fn i_error_json_value(stdout: str, stderr: str) -> Option<std.json.Value> {
+    let out_trim = std.text.trim(stdout.clone())
+    if std.text.starts_with(out_trim.clone(), "{") {
+        let res: Result<std.json.Value, ChaosError> = try j_parse(out_trim)
+        if res is .Ok(v) {
+            return .Some(v)
+        }
+    }
+    let err_trim = std.text.trim(stderr.clone())
+    if std.text.starts_with(err_trim.clone(), "{") {
+        let res: Result<std.json.Value, ChaosError> = try j_parse(err_trim)
+        if res is .Ok(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+pub fn i_error_json_field(v: std.json.Value, paths: [str]) -> str {
+    for p in paths {
+        match j_ptr(v.clone(), p) {
+            .Some(x) => {
+                let t = i_json_value_text(x)
+                if t.len() > 0u64 {
+                    return t
+                }
+            }
+            .None => {}
+        }
+    }
+    ""
+}
+
+pub fn i_error_detail(stdout: str, stderr: str) -> str {
+    let v_opt = i_error_json_value(stdout, stderr)
+    match v_opt {
+        .Some(v) => {
+            let paths = [
+                "/error/details/detail",
+                "/error/details/message",
+                "/error/message",
+                "/detail",
+                "/message",
+            ]
+            return i_error_json_field(v, paths)
+        }
+        .None => return ""
+    }
+}
+
+pub fn i_error_kill_evidence(stdout: str, stderr: str) -> (bool, str) {
+    let raw = "${stdout}\n${stderr}"
+    let detail = i_error_detail(stdout.clone(), stderr.clone())
+    let v_opt = i_error_json_value(stdout.clone(), stderr.clone())
+    let d_sig = ""
+    let d_exit = ""
+    match v_opt {
+        .Some(v) => {
+            let sig_paths = [
+                "/error/details/d_sig",
+                "/error/details/signal",
+                "/error/details/diagnostic/d_sig",
+                "/error/details/diagnostic/signal",
+                "/d_sig",
+                "/signal",
+            ]
+            d_sig = i_error_json_field(v.clone(), sig_paths)
+            let exit_paths = [
+                "/error/details/d_exit",
+                "/error/details/exit_code",
+                "/error/details/diagnostic/d_exit",
+                "/error/details/diagnostic/exit_code",
+                "/d_exit",
+                "/exit_code",
+            ]
+            d_exit = i_error_json_field(v, exit_paths)
+        }
+        .None => {}
+    }
+    let marker_cycles = std.text.contains(detail.clone(), "cycles_worker_killed")
+        || std.text.contains(raw.clone(), "cycles_worker_killed")
+    let detail_signal9 = std.text.contains(detail.clone(), "render child killed by signal 9")
+        || std.text.contains(raw.clone(), "render child killed by signal 9")
+        || std.text.contains(detail.clone(), "cycles_worker_killed: signal 9")
+        || std.text.contains(raw.clone(), "cycles_worker_killed: signal 9")
+    if d_sig == "9" || detail_signal9 {
+        let ev = if d_sig == "9" { "d_sig=9".clone() } else { "detail_signal9".clone() }
+        return (true, ev)
+    }
+    if d_exit == "137" && marker_cycles {
+        return (true, "d_exit=137+cycles_worker_killed".clone())
+    }
+    let ev = "d_exit=${d_exit},d_sig=${d_sig},detail=${str_truncate_chars(detail, 120u64)}"
+    (false, ev)
+}

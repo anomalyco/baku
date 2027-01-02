@@ -1,0 +1,2185 @@
+namespace ba_cloth_gpu.garment
+
+// Cloth against moving bodies.
+//
+// Body vertices move in a straight line from the last frame to this one and are
+// taken at the time of each substep. A search every few substeps finds the
+// surfaces a vertex could meet before the next one; if anything moves further
+// than it allowed for, the search runs again at once.
+
+priv const bdy_NONE: u32 = 0xffffffffu32
+// Substeps between two searches for all sharp edges near cloth.
+priv const bdy_TURN: u32 = 8u32
+// Time in which cloth put on inside a body comes out, s.
+priv const bdy_RECOVERY: f32 = 0.08f32
+priv const bdy_STATUS_BODY_LINKS: u64 = 4u64
+priv const bdy_STATUS_BODY_TOUCHES: u64 = 5u64
+
+// Setup uniform, 12 words at PrParams words 16..27 (trailing Rust pad dropped).
+@derive(Copy)
+priv struct bdy_Setup {
+    priv shells: u32
+    priv links: u32
+    priv touches: u32
+    priv gap: f32
+    priv travel: f32
+    priv recovery: f32
+    priv layers: u32
+    priv longest: f32
+    priv reach: f32
+    priv leaves: u32
+    priv grain: f32
+    priv turn: u32
+}
+
+@derive(Copy)
+priv struct bdy_EdgeParams {
+    priv count: u32
+    priv reach_max: f32
+    priv min_gap: f32
+    priv pad: u32
+}
+
+// One word-buffer shell: lo[3], gap, hi[3], friction, solid, first, pad[2].
+@derive(Copy)
+priv struct bdy_Shell {
+    priv lo: [f32; 3]
+    priv gap: f32
+    priv hi: [f32; 3]
+    priv friction: f32
+    priv solid: u32
+    priv first: u32
+}
+
+// A body edge, or a corner with b = NONE and its edges in left, right.
+@derive(Copy)
+priv struct bdy_Ridge {
+    priv a: u32
+    priv b: u32
+    priv left: u32
+    priv right: u32
+    priv shell: u32
+    priv blunt: f32
+    priv sharp: [f32; 2]
+}
+
+// One triangle at an edge: edge number and whether it runs from low to high id.
+@derive(Copy)
+priv struct bdy_Side {
+    priv edge: [u32; 2]
+    priv triangle: u64
+    priv k: u64
+    priv forward: bool
+}
+
+// All bodies as one mesh.
+priv struct bdy_Surface {
+    priv points: Vec<[f32; 3]>
+    priv border: Vec<bool>
+    priv triangles: Vec<[u32; 4]>
+    priv across: Vec<[u32; 4]>
+    priv fans: Vec<u32>
+    priv shells: Vec<bdy_Shell>
+    priv ridges: Vec<bdy_Ridge>
+    // Edges around each corner.
+    priv spokes: Vec<u32>
+}
+
+// Lists that grow with the number of contacts.
+priv struct bdy_Lists {
+    priv links: GpuBuf
+    // Links at the start of the frame.
+    priv kept: GpuBuf
+    priv fresh: GpuBuf
+    priv touches: GpuBuf
+    priv planes: GpuBuf
+    priv room: [u64; 2]
+}
+
+priv struct bdy_Kernels {
+    priv sharpen: graphics.dispatch.Kernel
+    priv sharpen_corners: graphics.dispatch.Kernel
+    priv check: graphics.dispatch.Kernel
+    priv plan: graphics.dispatch.Kernel
+    priv plan_heavy: graphics.dispatch.Kernel
+    priv renew: graphics.dispatch.Kernel
+    priv reset_edges: graphics.dispatch.Kernel
+    priv measure: graphics.dispatch.Kernel
+    priv seek: graphics.dispatch.Kernel
+    priv adopt: graphics.dispatch.Kernel
+    priv brink: graphics.dispatch.Kernel
+    priv press: graphics.dispatch.Kernel
+    priv brace: graphics.dispatch.Kernel
+    priv alloc_planes: graphics.dispatch.Kernel
+    priv scatter_planes: graphics.dispatch.Kernel
+    priv stop: graphics.dispatch.Kernel
+    priv stop_heavy: graphics.dispatch.Kernel
+    priv settle: graphics.dispatch.Kernel
+    priv fence: graphics.dispatch.Kernel
+    priv fence_heavy: graphics.dispatch.Kernel
+    priv release: graphics.dispatch.Kernel
+}
+
+/// Keeps the contacts between cloth from pushing it into a body. Runs between
+/// their rounds, on the way that they keep for every vertex, and restores
+/// inverse mass after them.
+pub struct Fence {
+    pub fence: graphics.dispatch.Kernel
+    pub fence_heavy: graphics.dispatch.Kernel
+    pub release: graphics.dispatch.Kernel
+    pub groups: GpuBuf
+    pub watch: GpuBuf
+    pub planes: GpuBuf
+    pub cover: GpuBuf
+    pub carry: GpuBuf
+    pub used: GpuBuf
+    pub heads: GpuBuf
+}
+
+pub struct Bodies {
+    priv fps: f32
+    priv surface: bdy_Surface
+    priv prev_points: Vec<[f32; 3]>
+    priv prev_fitted: bool
+    priv cloth: Vec<[u32; 3]>
+    priv setup: bdy_Setup
+    priv edge_params: bdy_EdgeParams
+    priv start: GpuBuf
+    priv end: GpuBuf
+    priv shells: GpuBuf
+    priv cover: GpuBuf
+    priv carry: GpuBuf
+    priv heads: GpuBuf
+    priv used: GpuBuf
+    priv watch: GpuBuf
+    priv groups: GpuBuf
+    priv triangles_buf: GpuBuf
+    priv fans_buf: GpuBuf
+    priv ridges_buf: GpuBuf
+    priv spokes_buf: GpuBuf
+    priv corners_buf: GpuBuf
+    priv sums: GpuBuf
+    // Triangles where they are at the start of the frame and what they move in it,
+    // then the same for sharp edges and corners.
+    priv trees: Vec<Bvh>
+    priv kernels: bdy_Kernels
+    // Whether the trees are out of date in this frame.
+    priv moving: bool
+    // Whether they show the body where it is now.
+    priv fitted: bool
+    // Whether prepare must copy end into start (no new pose was uploaded).
+    priv copy_end: bool
+    priv lists: bdy_Lists
+}
+
+priv fn bdy_buf_copy(b: GpuBuf) -> GpuBuf {
+    GpuBuf {
+        name: b.name.clone()
+        bytes: b.bytes
+        gen: b.gen
+    }
+}
+
+priv fn bdy_dvec(p: [f32; 3]) -> [f64; 3] {
+    [p[0u64].to_f64(), p[1u64].to_f64(), p[2u64].to_f64()]
+}
+
+priv fn bdy_at(positions: [[f32; 3]], base: u32, v: u32) -> [f32; 3] {
+    positions[(v - base).to_u64()]
+}
+
+priv fn bdy_u32_cmp(a: u32, b: u32) -> std.Ordering {
+    if a < b {
+        return std.Ordering.Less
+    }
+    if a > b {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn bdy_u64_cmp(a: u64, b: u64) -> std.Ordering {
+    if a < b {
+        return std.Ordering.Less
+    }
+    if a > b {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn bdy_side_cmp(a: bdy_Side, b: bdy_Side) -> std.Ordering {
+    let e0 = bdy_u32_cmp(a.edge[0u64], b.edge[0u64])
+    if e0 is .Equal {
+        let e1 = bdy_u32_cmp(a.edge[1u64], b.edge[1u64])
+        if e1 is .Equal {
+            let ot = bdy_u64_cmp(a.triangle, b.triangle)
+            if ot is .Equal {
+                let ok = bdy_u64_cmp(a.k, b.k)
+                if ok is .Equal {
+                    if a.forward == b.forward {
+                        std.Ordering.Equal
+                    } else if a.forward {
+                        std.Ordering.Greater
+                    } else {
+                        std.Ordering.Less
+                    }
+                } else {
+                    ok
+                }
+            } else {
+                ot
+            }
+        } else {
+            e1
+        }
+    } else {
+        e0
+    }
+}
+
+priv fn bdy_sides(faces: [[u32; 3]], map: [u32], mapped: bool) -> Vec<bdy_Side> {
+    let all = Vec.with_capacity<bdy_Side>(faces.len() * 3u64)
+    let t = 0u64
+    while t < faces.len() {
+        let f = faces[t]
+        let k = 0u64
+        while k < 3u64 {
+            let kn = (k + 1u64) % 3u64
+            let a = f[k]
+            let b = f[kn]
+            if mapped {
+                a = map[a.to_u64()]
+                b = map[b.to_u64()]
+            }
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            all.push(bdy_Side {
+                edge: [lo, hi]
+                triangle: t
+                k: k
+                forward: a < b
+            })
+            k = k + 1u64
+        }
+        t = t + 1u64
+    }
+    all.sort_by { x, y => bdy_side_cmp(x, y) }
+    all
+}
+
+priv fn bdy_around(lists: [Vec<u32>], base: u64) -> (Vec<u32>, Vec<u32>) {
+    let flat: Vec<u32> = Vec.filled(lists.len() + 1u64, 0u32)
+    let all = Vec.new<u32>()
+    let v = 0u64
+    while v < lists.len() {
+        flat[v] = (base + all.len()).to_u32()
+        let j = 0u64
+        while j < lists[v].len() {
+            all.push(lists[v][j])
+            j = j + 1u64
+        }
+        v = v + 1u64
+    }
+    flat[lists.len()] = (base + all.len()).to_u32()
+    (flat, all)
+}
+
+priv fn bdy_surface_new(bodies: [Body]) -> bdy_Surface {
+    let out = bdy_Surface {
+        points: Vec.new<[f32; 3]>()
+        border: Vec.new<bool>()
+        triangles: Vec.new<[u32; 4]>()
+        across: Vec.new<[u32; 4]>()
+        fans: Vec.new<u32>()
+        shells: Vec.new<bdy_Shell>()
+        ridges: Vec.new<bdy_Ridge>()
+        spokes: Vec.new<u32>()
+    }
+    let corner_of = Vec.new<u32>()
+    for body in bodies {
+        bdy_surface_add(mut out, body, mut corner_of)
+    }
+    let n = out.points.len()
+    // Every vertex of a joined corner sees all triangles around it.
+    let fans = Vec.with_capacity<Vec<u32>>(n)
+    let v0 = 0u64
+    while v0 < n {
+        fans.push(Vec.new<u32>())
+        v0 = v0 + 1u64
+    }
+    let t = 0u64
+    while t < out.triangles.len() {
+        let f = out.triangles[t]
+        let k = 0u64
+        while k < 3u64 {
+            let v = f[k].to_u64()
+            let c = corner_of[v].to_u64()
+            fans[c].push(t.to_u32())
+            k = k + 1u64
+        }
+        t = t + 1u64
+    }
+    let v = 0u64
+    while v < n {
+        let c = corner_of[v]
+        if c.to_u64() != v {
+            let copy = fans[c.to_u64()].clone()
+            fans[v] = copy
+            out.border[v] = out.border[c.to_u64()]
+        }
+        v = v + 1u64
+    }
+    let (first, all) = bdy_around(fans.view_of(), n + 1u64)
+    let i = 0u64
+    while i < first.len() {
+        out.fans.push(first[i])
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < all.len() {
+        out.fans.push(all[i])
+        i = i + 1u64
+    }
+    let spokes = Vec.with_capacity<Vec<u32>>(n)
+    v = 0u64
+    while v < n {
+        spokes.push(Vec.new<u32>())
+        v = v + 1u64
+    }
+    let e = 0u64
+    while e < out.ridges.len() {
+        let r = out.ridges[e]
+        let va = corner_of[r.a.to_u64()].to_u64()
+        spokes[va].push(e.to_u32())
+        let vb = corner_of[r.b.to_u64()].to_u64()
+        spokes[vb].push(e.to_u32())
+        e = e + 1u64
+    }
+    v = 0u64
+    while v < n {
+        let right = spokes[v].len().to_u32()
+        if right != 0u32 {
+            let first_spoke = spokes[v][0u64]
+            let shell = out.ridges[first_spoke.to_u64()].shell
+            out.ridges.push(bdy_Ridge {
+                a: v.to_u32()
+                b: bdy_NONE
+                left: out.spokes.len().to_u32()
+                right: right
+                shell: shell
+                blunt: 0.0f32
+                sharp: [0.0f32, 0.0f32]
+            })
+            let j = 0u64
+            while j < spokes[v].len() {
+                out.spokes.push(spokes[v][j])
+                j = j + 1u64
+            }
+        }
+        v = v + 1u64
+    }
+    out
+}
+
+priv fn bdy_surface_add(mut surf: bdy_Surface, body: Body, mut corner_of: Vec<u32>) {
+    let base = surf.points.len().to_u32()
+    let first = surf.triangles.len()
+    let places: Map<(u64, u64), u32> = Map.new()
+    let i = 0u64
+    while i < body.positions.len() {
+        let p = body.positions[i]
+        let bx = std.f32.to_bits(p[0u64] + 0.0f32).to_u64()
+        let by = std.f32.to_bits(p[1u64] + 0.0f32).to_u64()
+        let bz = std.f32.to_bits(p[2u64] + 0.0f32).to_u64()
+        let key = ((bx << 32u64) | by, bz)
+        let idx = (base.to_u64() + i).to_u32()
+        if places.get_view(key) is .Some(found) {
+            corner_of.push(found)
+        } else {
+            places.insert(key, idx)
+            corner_of.push(idx)
+        }
+        surf.points.push(p)
+        surf.border.push(false)
+        i = i + 1u64
+    }
+    let faces = Vec.with_capacity<[u32; 3]>(body.triangles.len())
+    let fi = 0u64
+    while fi < body.triangles.len() {
+        let f = body.triangles[fi]
+        faces.push([base + f[0u64], base + f[1u64], base + f[2u64]])
+        fi = fi + 1u64
+    }
+    let sides = bdy_sides(faces.view_of(), corner_of.view_of(), true)
+
+    // Two triangles meet across an edge. More than two, or two that cannot
+    // face the same way, leave each other's surface at a border there.
+    let across: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(faces.len())
+    let turned: Vec<[bool; 3]> = Vec.with_capacity<[bool; 3]>(faces.len())
+    let ti = 0u64
+    while ti < faces.len() {
+        across.push([bdy_NONE, bdy_NONE, bdy_NONE])
+        turned.push([false, false, false])
+        ti = ti + 1u64
+    }
+    let g0 = 0u64
+    while g0 < sides.len() {
+        let g1 = g0 + 1u64
+        while g1 < sides.len()
+            && sides[g1].edge[0u64] == sides[g0].edge[0u64]
+            && sides[g1].edge[1u64] == sides[g0].edge[1u64]
+        {
+            g1 = g1 + 1u64
+        }
+        if g1 - g0 == 2u64 {
+            let a = sides[g0]
+            let b = sides[g0 + 1u64]
+            if a.triangle != b.triangle {
+                across[a.triangle][a.k] = b.triangle.to_u32()
+                across[b.triangle][b.k] = a.triangle.to_u32()
+                let same = a.forward == b.forward
+                turned[a.triangle][a.k] = same
+                turned[b.triangle][b.k] = same
+            }
+        }
+        g0 = g1
+    }
+    let shell_of: Vec<u32> = Vec.with_capacity<u32>(faces.len())
+    let flip: Vec<bool> = Vec.with_capacity<bool>(faces.len())
+    ti = 0u64
+    while ti < faces.len() {
+        shell_of.push(bdy_NONE)
+        flip.push(false)
+        ti = ti + 1u64
+    }
+    let shells = Vec.new<bdy_Shell>()
+    let start = 0u64
+    while start < faces.len() {
+        if shell_of[start] != bdy_NONE {
+            start = start + 1u64
+            continue
+        }
+        let id = shells.len().to_u32()
+        shell_of[start] = id
+        let members = Vec.new<u64>()
+        members.push(start)
+        let next = 0u64
+        let closed = true
+        while next < members.len() {
+            let t = members[next]
+            next = next + 1u64
+            let k = 0u64
+            while k < 3u64 {
+                let ac = across[t][k]
+                if ac == bdy_NONE {
+                    closed = false
+                    k = k + 1u64
+                    continue
+                }
+                let other = ac.to_u64()
+                let same = flip[t] != turned[t][k]
+                if shell_of[other] == bdy_NONE {
+                    shell_of[other] = id
+                    flip[other] = same
+                    members.push(other)
+                } else if flip[other] != same {
+                    closed = false
+                    across[t][k] = bdy_NONE
+                    let bi = 0u64
+                    while bi < 3u64 {
+                        if across[other][bi] == t.to_u32() {
+                            across[other][bi] = bdy_NONE
+                        }
+                        bi = bi + 1u64
+                    }
+                }
+                k = k + 1u64
+            }
+        }
+        let origin = bdy_dvec(bdy_at(body.positions.view_of(), base, faces[start][0u64]))
+        let volume = 0.0f64
+        let mi = 0u64
+        while mi < members.len() {
+            let t = members[mi]
+            let ft = faces[t]
+            let la = bdy_dvec(bdy_at(body.positions.view_of(), base, ft[0u64]))
+            let lb = bdy_dvec(bdy_at(body.positions.view_of(), base, ft[1u64]))
+            let lc = bdy_dvec(bdy_at(body.positions.view_of(), base, ft[2u64]))
+            let a = ba_cloth_gpu.d3_sub(la, origin)
+            let b = ba_cloth_gpu.d3_sub(lb, origin)
+            let c = ba_cloth_gpu.d3_sub(lc, origin)
+            volume = volume + ba_cloth_gpu.d3_dot(a, ba_cloth_gpu.d3_cross(b, c))
+            mi = mi + 1u64
+        }
+        let sound = closed
+        if sound {
+            let mi2 = 0u64
+            while mi2 < members.len() {
+                if flip[members[mi2]] {
+                    sound = false
+                    break
+                }
+                mi2 = mi2 + 1u64
+            }
+        }
+        let solid = if sound && volume > 0.0f64 { 1u32 } else { 0u32 }
+        shells.push(bdy_Shell {
+            lo: [0.0f32, 0.0f32, 0.0f32]
+            gap: body.gap
+            hi: [0.0f32, 0.0f32, 0.0f32]
+            friction: body.friction
+            solid: solid
+            first: (first + start).to_u32()
+        })
+        start = start + 1u64
+    }
+    let base_shell = surf.shells.len().to_u32()
+    g0 = 0u64
+    while g0 < sides.len() {
+        let g1 = g0 + 1u64
+        while g1 < sides.len()
+            && sides[g1].edge[0u64] == sides[g0].edge[0u64]
+            && sides[g1].edge[1u64] == sides[g0].edge[1u64]
+        {
+            g1 = g1 + 1u64
+        }
+        let pos = 0u64
+        while pos < g1 - g0 {
+            let s = sides[g0 + pos]
+            let t = s.triangle
+            let k = s.k
+            let other = across[t][k]
+            if other != bdy_NONE && pos > 0u64 {
+                pos = pos + 1u64
+                continue
+            }
+            let ft = faces[t]
+            let a = ft[k]
+            let b = ft[(k + 1u64) % 3u64]
+            if flip[t] {
+                let tmp = a
+                a = b
+                b = tmp
+            }
+            let left = ft[(k + 2u64) % 3u64]
+            let right = bdy_NONE
+            if other == bdy_NONE {
+                surf.border[corner_of[a.to_u64()].to_u64()] = true
+                surf.border[corner_of[b.to_u64()].to_u64()] = true
+            } else {
+                let o = sides[g0 + 1u64]
+                let fo = faces[o.triangle]
+                right = fo[(o.k + 2u64) % 3u64]
+            }
+            let pa = bdy_at(body.positions.view_of(), base, a)
+            let pb = bdy_at(body.positions.view_of(), base, b)
+            let along = ba_cloth_gpu.v3_norm_or(ba_cloth_gpu.v3_sub(pb, pa), [0.0f32, 0.0f32, 0.0f32])
+            let pl = bdy_at(body.positions.view_of(), base, left)
+            let hl = ba_cloth_gpu.v3_len(ba_cloth_gpu.v3_cross(ba_cloth_gpu.v3_sub(pl, pa), along))
+            let width = hl
+            if right != bdy_NONE {
+                let pr = bdy_at(body.positions.view_of(), base, right)
+                let hr = ba_cloth_gpu.v3_len(ba_cloth_gpu.v3_cross(ba_cloth_gpu.v3_sub(pr, pa), along))
+                width = std.f32.min(hl, hr)
+            }
+            let w = std.f32.max(width, 1e-30f32)
+            let sh = shell_of[t].to_u64()
+            let blunt = if shells[sh].solid == 1u32 { w } else { 0.0f32 - w }
+            surf.ridges.push(bdy_Ridge {
+                a: a
+                b: b
+                left: left
+                right: right
+                shell: base_shell + shell_of[t]
+                blunt: blunt
+                sharp: [0.0f32, 0.0f32]
+            })
+            pos = pos + 1u64
+        }
+        g0 = g1
+    }
+    let t2 = 0u64
+    while t2 < faces.len() {
+        let f = faces[t2]
+        let ac = across[t2]
+        let ab = if ac[0u64] == bdy_NONE { bdy_NONE } else { first.to_u32() + ac[0u64] }
+        let bc = if ac[1u64] == bdy_NONE { bdy_NONE } else { first.to_u32() + ac[1u64] }
+        let ca = if ac[2u64] == bdy_NONE { bdy_NONE } else { first.to_u32() + ac[2u64] }
+        let shell = base_shell + shell_of[t2]
+        if flip[t2] {
+            surf.triangles.push([f[0u64], f[2u64], f[1u64], shell])
+            surf.across.push([ca, bc, ab, bdy_NONE])
+        } else {
+            surf.triangles.push([f[0u64], f[1u64], f[2u64], shell])
+            surf.across.push([ab, bc, ca, bdy_NONE])
+        }
+        t2 = t2 + 1u64
+    }
+    let si = 0u64
+    while si < shells.len() {
+        surf.shells.push(shells[si])
+        si = si + 1u64
+    }
+}
+
+priv fn bdy_homogeneous(points: [[f32; 3]], border: [bool]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(points.len() * 4u64)
+    let i = 0u64
+    while i < points.len() {
+        let p = points[i]
+        out.push(std.f32.to_bits(p[0u64]))
+        out.push(std.f32.to_bits(p[1u64]))
+        out.push(std.f32.to_bits(p[2u64]))
+        let b = if border[i] { 1.0f32 } else { 0.0f32 }
+        out.push(std.f32.to_bits(b))
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn bdy_setup_extra(s: bdy_Setup) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(12u64)
+    out.push(s.shells)
+    out.push(s.links)
+    out.push(s.touches)
+    out.push(std.f32.to_bits(s.gap))
+    out.push(std.f32.to_bits(s.travel))
+    out.push(std.f32.to_bits(s.recovery))
+    out.push(s.layers)
+    out.push(std.f32.to_bits(s.longest))
+    out.push(std.f32.to_bits(s.reach))
+    out.push(s.leaves)
+    out.push(std.f32.to_bits(s.grain))
+    out.push(s.turn)
+    out
+}
+
+priv fn bdy_edge_extra(e: bdy_EdgeParams) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(4u64)
+    out.push(e.count)
+    out.push(std.f32.to_bits(e.reach_max))
+    out.push(std.f32.to_bits(e.min_gap))
+    out.push(e.pad)
+    out
+}
+
+priv fn bdy_shells_words(shells: [bdy_Shell]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(shells.len() * 12u64)
+    let i = 0u64
+    while i < shells.len() {
+        let s = shells[i]
+        out.push(std.f32.to_bits(s.lo[0u64]))
+        out.push(std.f32.to_bits(s.lo[1u64]))
+        out.push(std.f32.to_bits(s.lo[2u64]))
+        out.push(std.f32.to_bits(s.gap))
+        out.push(std.f32.to_bits(s.hi[0u64]))
+        out.push(std.f32.to_bits(s.hi[1u64]))
+        out.push(std.f32.to_bits(s.hi[2u64]))
+        out.push(std.f32.to_bits(s.friction))
+        out.push(s.solid)
+        out.push(s.first)
+        out.push(0u32)
+        out.push(0u32)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn bdy_ridges_words(ridges: [bdy_Ridge]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(ridges.len() * 8u64)
+    let i = 0u64
+    while i < ridges.len() {
+        let r = ridges[i]
+        out.push(r.a)
+        out.push(r.b)
+        out.push(r.left)
+        out.push(r.right)
+        out.push(r.shell)
+        out.push(std.f32.to_bits(r.blunt))
+        out.push(std.f32.to_bits(r.sharp[0u64]))
+        out.push(std.f32.to_bits(r.sharp[1u64]))
+        i = i + 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Kernel registration
+// ---------------------------------------------------------------------------
+
+priv fn bdy_ensure_renew(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.renew"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_renew(),
+        ba_cloth_gpu.garment.PW_BODY_RENEW,
+        ba_cloth_gpu.MSL_BODY_RENEW,
+        ba_cloth_gpu.SPV_BODY_RENEW_B64,
+    )?
+}
+
+priv fn bdy_ensure_reset_edges(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.reset_edges"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_reset_edges(),
+        ba_cloth_gpu.garment.PW_BODY_RESET_EDGES,
+        ba_cloth_gpu.MSL_BODY_RESET_EDGES,
+        ba_cloth_gpu.SPV_BODY_RESET_EDGES_B64,
+    )?
+}
+
+priv fn bdy_ensure_measure(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.measure"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_measure(),
+        ba_cloth_gpu.garment.PW_BODY_MEASURE,
+        ba_cloth_gpu.MSL_BODY_MEASURE,
+        ba_cloth_gpu.SPV_BODY_MEASURE_B64,
+    )?
+}
+
+priv fn bdy_ensure_seek(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.seek"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_seek(),
+        ba_cloth_gpu.garment.PW_BODY_SEEK,
+        ba_cloth_gpu.MSL_BODY_SEEK,
+        ba_cloth_gpu.SPV_BODY_SEEK_B64,
+    )?
+}
+
+priv fn bdy_ensure_adopt(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.adopt"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_adopt(),
+        ba_cloth_gpu.garment.PW_BODY_ADOPT,
+        ba_cloth_gpu.MSL_BODY_ADOPT,
+        ba_cloth_gpu.SPV_BODY_ADOPT_B64,
+    )?
+}
+
+priv fn bdy_ensure_brink(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.brink"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_brink(),
+        ba_cloth_gpu.garment.PW_BODY_BRINK,
+        ba_cloth_gpu.MSL_BODY_BRINK,
+        ba_cloth_gpu.SPV_BODY_BRINK_B64,
+    )?
+}
+
+priv fn bdy_ensure_press(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.press"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_press(),
+        ba_cloth_gpu.garment.PW_BODY_PRESS,
+        ba_cloth_gpu.MSL_BODY_PRESS,
+        ba_cloth_gpu.SPV_BODY_PRESS_B64,
+    )?
+}
+
+priv fn bdy_ensure_brace(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.brace"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_brace(),
+        ba_cloth_gpu.garment.PW_BODY_BRACE,
+        ba_cloth_gpu.MSL_BODY_BRACE,
+        ba_cloth_gpu.SPV_BODY_BRACE_B64,
+    )?
+}
+
+priv fn bdy_ensure_alloc_planes(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.alloc_planes"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_alloc_planes(),
+        ba_cloth_gpu.garment.PW_BODY_ALLOC_PLANES,
+        ba_cloth_gpu.MSL_BODY_ALLOC_PLANES,
+        ba_cloth_gpu.SPV_BODY_ALLOC_PLANES_B64,
+    )?
+}
+
+priv fn bdy_ensure_scatter_planes(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.scatter_planes"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_scatter_planes(),
+        ba_cloth_gpu.garment.PW_BODY_SCATTER_PLANES,
+        ba_cloth_gpu.MSL_BODY_SCATTER_PLANES,
+        ba_cloth_gpu.SPV_BODY_SCATTER_PLANES_B64,
+    )?
+}
+
+priv fn bdy_ensure_stop(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.stop"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_stop(),
+        ba_cloth_gpu.garment.PW_BODY_STOP,
+        ba_cloth_gpu.MSL_BODY_STOP,
+        ba_cloth_gpu.SPV_BODY_STOP_B64,
+    )?
+}
+
+priv fn bdy_ensure_stop_heavy(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.stop_heavy"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_stop_heavy(),
+        ba_cloth_gpu.garment.PW_BODY_STOP_HEAVY,
+        ba_cloth_gpu.MSL_BODY_STOP_HEAVY,
+        ba_cloth_gpu.SPV_BODY_STOP_HEAVY_B64,
+    )?
+}
+
+priv fn bdy_ensure_settle(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.settle"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_settle(),
+        ba_cloth_gpu.garment.PW_BODY_SETTLE,
+        ba_cloth_gpu.MSL_BODY_SETTLE,
+        ba_cloth_gpu.SPV_BODY_SETTLE_B64,
+    )?
+}
+
+priv fn bdy_ensure_plan_check(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.plan.check"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_plan_check(),
+        ba_cloth_gpu.garment.PW_BODY_PLAN_CHECK,
+        ba_cloth_gpu.MSL_BODY_PLAN_CHECK,
+        ba_cloth_gpu.SPV_BODY_PLAN_CHECK_B64,
+    )?
+}
+
+priv fn bdy_ensure_plan_plan(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.plan.plan"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_plan_plan(),
+        ba_cloth_gpu.garment.PW_BODY_PLAN_PLAN,
+        ba_cloth_gpu.MSL_BODY_PLAN_PLAN,
+        ba_cloth_gpu.SPV_BODY_PLAN_PLAN_B64,
+    )?
+}
+
+priv fn bdy_ensure_plan_heavy(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.plan.plan_heavy"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_plan_plan_heavy(),
+        ba_cloth_gpu.garment.PW_BODY_PLAN_PLAN_HEAVY,
+        ba_cloth_gpu.MSL_BODY_PLAN_PLAN_HEAVY,
+        ba_cloth_gpu.SPV_BODY_PLAN_PLAN_HEAVY_B64,
+    )?
+}
+
+priv fn bdy_ensure_sharpen(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.sharp.sharpen"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_sharp_sharpen(),
+        ba_cloth_gpu.garment.PW_BODY_SHARP_SHARPEN,
+        ba_cloth_gpu.MSL_BODY_SHARP_SHARPEN,
+        ba_cloth_gpu.SPV_BODY_SHARP_SHARPEN_B64,
+    )?
+}
+
+priv fn bdy_ensure_sharpen_corners(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.sharp.sharpen_corners"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_sharp_sharpen_corners(),
+        ba_cloth_gpu.garment.PW_BODY_SHARP_SHARPEN_CORNERS,
+        ba_cloth_gpu.MSL_BODY_SHARP_SHARPEN_CORNERS,
+        ba_cloth_gpu.SPV_BODY_SHARP_SHARPEN_CORNERS_B64,
+    )?
+}
+
+priv fn bdy_ensure_fence(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.fence.fence"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_fence_fence(),
+        ba_cloth_gpu.garment.PW_BODY_FENCE_FENCE,
+        ba_cloth_gpu.MSL_BODY_FENCE_FENCE,
+        ba_cloth_gpu.SPV_BODY_FENCE_FENCE_B64,
+    )?
+}
+
+priv fn bdy_ensure_fence_heavy(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.fence.fence_heavy"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_fence_fence_heavy(),
+        ba_cloth_gpu.garment.PW_BODY_FENCE_FENCE_HEAVY,
+        ba_cloth_gpu.MSL_BODY_FENCE_FENCE_HEAVY,
+        ba_cloth_gpu.SPV_BODY_FENCE_FENCE_HEAVY_B64,
+    )?
+}
+
+priv fn bdy_ensure_release(
+    mut cache: ba_cloth_gpu.KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let name = "garment.body.fence.release"
+    if cache.get(name) is .Some(s) {
+        return s
+    }
+    g_ensure(
+        mut cache,
+        mut runner,
+        name,
+        ba_cloth_gpu.garment.prog_body_fence_release(),
+        ba_cloth_gpu.garment.PW_BODY_FENCE_RELEASE,
+        ba_cloth_gpu.MSL_BODY_FENCE_RELEASE,
+        ba_cloth_gpu.SPV_BODY_FENCE_RELEASE_B64,
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Lists, growing, setup
+// ---------------------------------------------------------------------------
+
+priv fn bdy_lists_new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    core: Core,
+    room: [u64; 2],
+) -> bdy_Lists needs { graphics.gpu.Gpu } {
+    let r0 = room[0u64]
+    let r1 = room[1u64]
+    let links = gb_zero(mut runner, core.scope, "body links", r0 * 64u64)
+    let fresh = gb_zero(mut runner, core.scope, "body links found", r0 * 64u64)
+    let touches = gb_zero(mut runner, core.scope, "body touches", r1 * 48u64)
+    let summed = std.u64.saturating_add(std.u64.saturating_mul(r1, 3u64), r0)
+    let plane_cap = if summed < 1u64 { 1u64 } else { summed }
+    let planes = gb_zero(mut runner, core.scope, "body planes", plane_cap * 16u64)
+    let kept = gb_zero(mut runner, core.scope, "body links kept", r0 * 64u64)
+    bdy_Lists {
+        links: links
+        kept: kept
+        fresh: fresh
+        touches: touches
+        planes: planes
+        room: room
+    }
+}
+
+priv fn bdy_renew_buf(
+    mut runner: graphics.dispatch.gpu.Runner,
+    b: GpuBuf,
+    bytes: u64,
+) -> GpuBuf needs { graphics.gpu.Gpu } {
+    let size = if bytes < 4u64 { 4u64 } else { ba_cloth_gpu.align_up_u64(bytes, 4u64) }
+    let _ = runner.remove(b.name)
+    GpuBuf {
+        name: b.name.clone()
+        bytes: size
+        gen: b.gen + 1u64
+    }
+}
+
+priv fn bdy_set_room(
+    mut s: Bodies,
+    mut runner: graphics.dispatch.gpu.Runner,
+    room: [u64; 2],
+) needs { graphics.gpu.Gpu } {
+    let r0 = room[0u64]
+    let r1 = room[1u64]
+    let links_bytes = r0 * 64u64
+    let old_links = bdy_buf_copy(s.lists.links)
+    s.lists.links = bdy_renew_buf(mut runner, old_links, links_bytes)
+    let old_kept = bdy_buf_copy(s.lists.kept)
+    s.lists.kept = bdy_renew_buf(mut runner, old_kept, links_bytes)
+    let old_fresh = bdy_buf_copy(s.lists.fresh)
+    s.lists.fresh = bdy_renew_buf(mut runner, old_fresh, links_bytes)
+    let old_touches = bdy_buf_copy(s.lists.touches)
+    s.lists.touches = bdy_renew_buf(mut runner, old_touches, r1 * 48u64)
+    let summed = std.u64.saturating_add(std.u64.saturating_mul(r1, 3u64), r0)
+    let plane_cap = if summed < 1u64 { 1u64 } else { summed }
+    let old_planes = bdy_buf_copy(s.lists.planes)
+    s.lists.planes = bdy_renew_buf(mut runner, old_planes, plane_cap * 16u64)
+    s.lists.room[0u64] = r0
+    s.lists.room[1u64] = r1
+}
+
+priv fn bdy_write_setup(mut s: Bodies) {
+    s.setup.links = (s.lists.room[0u64] & 4294967295u64).to_u32()
+    s.setup.touches = (s.lists.room[1u64] & 4294967295u64).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Stage construction
+// ---------------------------------------------------------------------------
+
+priv fn bdy_new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: ba_cloth_gpu.KernelCache,
+    core: Core,
+    config: Config,
+    cloth: Assembly,
+    bodies: [Body],
+) -> Bodies needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let n = core.vertices
+    let cover: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(n)
+    let i0 = 0u64
+    while i0 < n {
+        cover.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        i0 = i0 + 1u64
+    }
+    let rest_edge: Vec<f32> = Vec.filled(n, 0.0f32)
+    let tri_rest = Vec.with_capacity<[f32; 4]>(cloth.triangles.len())
+    let reach = 0.0f32
+    let t = 0u64
+    while t < cloth.triangles.len() {
+        let face = cloth.triangles[t]
+        let mat_idx = cloth.triangle_material[t].to_u64()
+        let corners = cloth.corners[t]
+        let lens0 = ba_cloth_gpu.v2_dist(corners[0u64], corners[1u64])
+        let lens1 = ba_cloth_gpu.v2_dist(corners[1u64], corners[2u64])
+        let lens2 = ba_cloth_gpu.v2_dist(corners[2u64], corners[0u64])
+        let most = std.f32.max(std.f32.max(lens0, lens1), lens2)
+        tri_rest.push([lens0, lens1, lens2, most])
+        reach = std.f32.max(reach, most)
+        let k = 0u64
+        while k < 3u64 {
+            let idx = face[k].to_u64()
+            rest_edge[idx] = std.f32.max(rest_edge[idx], most)
+            let c = cover[idx]
+            let c0 = std.f32.max(c[0u64], 0.5f32 * cloth.materials[mat_idx].thickness)
+            cover[idx] = [
+                c0,
+                c[1u64] + cloth.materials[mat_idx].body_friction[0u64],
+                c[2u64] + cloth.materials[mat_idx].body_friction[1u64],
+                c[3u64] + 1.0f32,
+            ]
+            k = k + 1u64
+        }
+        t = t + 1u64
+    }
+    let ci = 0u64
+    while ci < cover.len() {
+        let c = cover[ci]
+        let held = cloth.pins[ci] == 1.0f32
+        let weight = if held { 0.0f32 } else { cloth.inverse_mass[ci] }
+        cover[ci] = [c[0u64], c[1u64] / c[3u64], c[2u64] / c[3u64], weight]
+        ci = ci + 1u64
+    }
+    let cover_half = 0.0f32
+    let half = std.f32.INFINITY
+    let ci2 = 0u64
+    while ci2 < cover.len() {
+        let c = cover[ci2]
+        cover_half = std.f32.max(cover_half, c[0u64])
+        half = std.f32.min(half, c[0u64])
+        ci2 = ci2 + 1u64
+    }
+    let min_body_gap = std.f32.INFINITY
+    for bd in bodies {
+        if bd.triangles.len() > 0u64 {
+            min_body_gap = std.f32.min(min_body_gap, bd.gap)
+        }
+    }
+    let cover_words = Vec.with_capacity<u32>(cover.len() * 4u64)
+    let ci3 = 0u64
+    while ci3 < cover.len() {
+        let c = cover[ci3]
+        cover_words.push(std.f32.to_bits(c[0u64]))
+        cover_words.push(std.f32.to_bits(c[1u64]))
+        cover_words.push(std.f32.to_bits(c[2u64]))
+        cover_words.push(std.f32.to_bits(c[3u64]))
+        ci3 = ci3 + 1u64
+    }
+    let cover_buf = gb_upload(mut runner, core.scope, "cloth cover", cover_words.view_of())
+    let answers: Vec<u32> = Vec.filled(cloth.triangles.len(), 0u32)
+    let no_map: Vec<u32> = []
+    let csides = bdy_sides(cloth.triangles.view_of(), no_map.view_of(), false)
+    let sg0 = 0u64
+    while sg0 < csides.len() {
+        let sg1 = sg0 + 1u64
+        while sg1 < csides.len()
+            && csides[sg1].edge[0u64] == csides[sg0].edge[0u64]
+            && csides[sg1].edge[1u64] == csides[sg0].edge[1u64]
+        {
+            sg1 = sg1 + 1u64
+        }
+        let s0 = csides[sg0]
+        answers[s0.triangle] = answers[s0.triangle] | (1u32 << s0.k.to_u32())
+        sg0 = sg1
+    }
+    let corners_words = Vec.with_capacity<u32>(cloth.triangles.len() * 8u64)
+    let ct = 0u64
+    while ct < cloth.triangles.len() {
+        let f = cloth.triangles[ct]
+        let edges = answers[ct]
+        let rest = tri_rest[ct]
+        corners_words.push(f[0u64])
+        corners_words.push(f[1u64])
+        corners_words.push(f[2u64])
+        corners_words.push(edges)
+        corners_words.push(std.f32.to_bits(rest[0u64]))
+        corners_words.push(std.f32.to_bits(rest[1u64]))
+        corners_words.push(std.f32.to_bits(rest[2u64]))
+        corners_words.push(std.f32.to_bits(rest[3u64]))
+        ct = ct + 1u64
+    }
+
+    let surface = bdy_surface_new(bodies)
+    let still_words = bdy_homogeneous(surface.points.view_of(), surface.border.view_of())
+    let start = gb_upload(mut runner, core.scope, "body start", still_words.view_of())
+    let end = gb_upload(mut runner, core.scope, "body end", still_words.view_of())
+    let ridges_words = bdy_ridges_words(surface.ridges.view_of())
+    let ridges_buf = gb_upload(mut runner, core.scope, "body ridges", ridges_words.view_of())
+    let spokes_buf = gb_upload(mut runner, core.scope, "body spokes", surface.spokes.view_of())
+    let shells_words = bdy_shells_words(surface.shells.view_of())
+    let shells_buf = gb_upload(mut runner, core.scope, "body shells", shells_words.view_of())
+    let watch_words: Vec<u32> = Vec.filled(n * 12u64, 0u32)
+    let wi = 0u64
+    while wi < n {
+        watch_words[wi * 12u64 + 8u64] = bdy_NONE
+        wi = wi + 1u64
+    }
+    let watch = gb_upload(mut runner, core.scope, "body watch", watch_words.view_of())
+    let used = gb_zero(mut runner, core.scope, "body counts", 32u64)
+    let groups = gb_zero(mut runner, core.scope, "body groups", 64u64)
+    let group_init: Vec<u32> = [
+        0u32, 1u32, 1u32, 0u32, 1u32, 1u32, 0u32, 1u32, 1u32, 0u32, 1u32, 1u32, 0u32, 1u32, 1u32
+    ]
+    gb_write_range(mut runner, groups, 0u64, group_init.view_of())?
+
+    let faces = Vec.with_capacity<[u32; 3]>(surface.triangles.len())
+    let fti = 0u64
+    while fti < surface.triangles.len() {
+        let t4 = surface.triangles[fti]
+        faces.push([t4[0u64], t4[1u64], t4[2u64]])
+        fti = fti + 1u64
+    }
+    let rounding = 1e-5f32
+    let boxes = bvh_new(
+        mut runner,
+        mut cache,
+        core,
+        "body boxes",
+        faces.view_of(),
+        surface.points.view_of(),
+        BvhMotion.Frame {
+            start: bdy_buf_copy(start)
+            end: bdy_buf_copy(end)
+        },
+        0.0f32,
+        rounding,
+    )?
+    let ways = bvh_new(
+        mut runner,
+        mut cache,
+        core,
+        "body ways",
+        faces.view_of(),
+        surface.points.view_of(),
+        BvhMotion.Way {
+            start: bdy_buf_copy(start)
+            end: bdy_buf_copy(end)
+        },
+        0.0f32,
+        rounding,
+    )?
+    let lines = Vec.with_capacity<[u32; 3]>(surface.ridges.len())
+    let rli = 0u64
+    while rli < surface.ridges.len() {
+        let r = surface.ridges[rli]
+        let bb = if r.b == bdy_NONE { r.a } else { r.b }
+        lines.push([r.a, bb, bb])
+        rli = rli + 1u64
+    }
+    let ridge_boxes = bvh_filtered(
+        mut runner,
+        mut cache,
+        core,
+        "body ridges",
+        lines.view_of(),
+        surface.points.view_of(),
+        BvhMotion.Frame {
+            start: bdy_buf_copy(start)
+            end: bdy_buf_copy(end)
+        },
+        0.0f32,
+        rounding,
+        BvhKeep.Ridges { ridges: bdy_buf_copy(ridges_buf) },
+    )?
+    let ridge_ways = bvh_filtered(
+        mut runner,
+        mut cache,
+        core,
+        "body ridges",
+        lines.view_of(),
+        surface.points.view_of(),
+        BvhMotion.Way {
+            start: bdy_buf_copy(start)
+            end: bdy_buf_copy(end)
+        },
+        0.0f32,
+        rounding,
+        BvhKeep.Ridges { ridges: bdy_buf_copy(ridges_buf) },
+    )?
+
+    let lengths = Vec.with_capacity<f32>(surface.ridges.len())
+    let lri = 0u64
+    while lri < surface.ridges.len() {
+        let r = surface.ridges[lri]
+        if r.b != bdy_NONE {
+            let pa = surface.points[r.a.to_u64()]
+            let pb = surface.points[r.b.to_u64()]
+            lengths.push(ba_cloth_gpu.v3_dist(pa, pb))
+        }
+        lri = lri + 1u64
+    }
+    let grain = 0.0f32
+    if lengths.len() > 0u64 {
+        lengths.sort_by { x, y => ba_cloth_gpu.f32_cmp(x, y) }
+        grain = lengths[lengths.len() / 2u64]
+    }
+    let gap_max = 0.0f32
+    for bg in bodies {
+        gap_max = std.f32.max(bg.gap, gap_max)
+    }
+    let setup = bdy_Setup {
+        shells: surface.shells.len().to_u32()
+        links: 0u32
+        touches: 0u32
+        gap: gap_max
+        travel: 0.0f32
+        recovery: 0.0f32
+        layers: if config.self_collision { 1u32 } else { 0u32 }
+        longest: reach
+        reach: cover_half
+        leaves: boxes.first_leaf
+        grain: grain
+        turn: bdy_TURN
+    }
+    let edge_min_gap = if std.f32.is_finite(min_body_gap) { min_body_gap + half } else { half }
+    let edge_params = bdy_EdgeParams {
+        count: surface.ridges.len().to_u32()
+        reach_max: reach
+        min_gap: edge_min_gap
+        pad: 0u32
+    }
+    let t_count = core.triangles
+    let heads_len = 7u64 * n + t_count
+    let heads_init: Vec<u32> = Vec.filled(heads_len, 0u32)
+    let hi = n
+    while hi < n + t_count {
+        heads_init[hi] = bdy_NONE
+        hi = hi + 1u64
+    }
+    let re_i = 0u64
+    while re_i < rest_edge.len() {
+        let bits = std.f32.to_bits(rest_edge[re_i])
+        heads_init[2u64 * n + t_count + re_i] = bits
+        heads_init[6u64 * n + t_count + re_i] = bits
+        re_i = re_i + 1u64
+    }
+    let heads = gb_upload(mut runner, core.scope, "body planes of vertices", heads_init.view_of())
+    let carry = bdy_buf_copy(core.body_carry)
+    let sums = gb_zero(mut runner, core.scope, "body pushes", n * 96u64)
+    let tri_words = Vec.with_capacity<u32>(surface.triangles.len() * 8u64)
+    let tri_i = 0u64
+    while tri_i < surface.triangles.len() {
+        let ids = surface.triangles[tri_i]
+        let ac = surface.across[tri_i]
+        tri_words.push(ids[0u64])
+        tri_words.push(ids[1u64])
+        tri_words.push(ids[2u64])
+        tri_words.push(ids[3u64])
+        tri_words.push(ac[0u64])
+        tri_words.push(ac[1u64])
+        tri_words.push(ac[2u64])
+        tri_words.push(ac[3u64])
+        tri_i = tri_i + 1u64
+    }
+    let triangles_buf = gb_upload(mut runner, core.scope, "body triangles", tri_words.view_of())
+    let fans_buf = gb_upload(mut runner, core.scope, "body fans", surface.fans.view_of())
+    let corners_buf = gb_upload(mut runner, core.scope, "cloth corners", corners_words.view_of())
+
+    let kernels = bdy_Kernels {
+        sharpen: bdy_ensure_sharpen(mut cache, mut runner)?
+        sharpen_corners: bdy_ensure_sharpen_corners(mut cache, mut runner)?
+        check: bdy_ensure_plan_check(mut cache, mut runner)?
+        plan: bdy_ensure_plan_plan(mut cache, mut runner)?
+        plan_heavy: bdy_ensure_plan_heavy(mut cache, mut runner)?
+        renew: bdy_ensure_renew(mut cache, mut runner)?
+        reset_edges: bdy_ensure_reset_edges(mut cache, mut runner)?
+        measure: bdy_ensure_measure(mut cache, mut runner)?
+        seek: bdy_ensure_seek(mut cache, mut runner)?
+        adopt: bdy_ensure_adopt(mut cache, mut runner)?
+        brink: bdy_ensure_brink(mut cache, mut runner)?
+        press: bdy_ensure_press(mut cache, mut runner)?
+        brace: bdy_ensure_brace(mut cache, mut runner)?
+        alloc_planes: bdy_ensure_alloc_planes(mut cache, mut runner)?
+        scatter_planes: bdy_ensure_scatter_planes(mut cache, mut runner)?
+        stop: bdy_ensure_stop(mut cache, mut runner)?
+        stop_heavy: bdy_ensure_stop_heavy(mut cache, mut runner)?
+        settle: bdy_ensure_settle(mut cache, mut runner)?
+        fence: bdy_ensure_fence(mut cache, mut runner)?
+        fence_heavy: bdy_ensure_fence_heavy(mut cache, mut runner)?
+        release: bdy_ensure_release(mut cache, mut runner)?
+    }
+
+    let r0 = std.num.max(2u64 * n, 1024u64)
+    let r1 = std.num.max(8u64 * cloth.triangles.len(), 1024u64)
+    let lists = bdy_lists_new(mut runner, core, [r0, r1])
+    let trees = Vec.with_capacity<Bvh>(4u64)
+    trees.push(boxes)
+    trees.push(ways)
+    trees.push(ridge_boxes)
+    trees.push(ridge_ways)
+    let prev_points = surface.points.clone()
+    Bodies {
+        fps: config.fps
+        surface: surface
+        prev_points: prev_points
+        prev_fitted: false
+        cloth: cloth.triangles.clone()
+        setup: setup
+        edge_params: edge_params
+        start: start
+        end: end
+        shells: shells_buf
+        cover: cover_buf
+        carry: carry
+        heads: heads
+        used: used
+        watch: watch
+        groups: groups
+        triangles_buf: triangles_buf
+        fans_buf: fans_buf
+        ridges_buf: ridges_buf
+        spokes_buf: spokes_buf
+        corners_buf: corners_buf
+        sums: sums
+        trees: trees
+        kernels: kernels
+        moving: true
+        fitted: false
+        copy_end: false
+        lists: lists
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slot builders
+// ---------------------------------------------------------------------------
+
+priv fn bdy_body_slots(s: Bodies, mut list: graphics.dispatch.List, core: Core) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots = core_slots(mut list, core)
+    let start_id = gb_id(mut list, s.start)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, start_id))
+    let end_id = gb_id(mut list, s.end)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, end_id))
+    let cover_id = gb_id(mut list, s.cover)
+    slots.push(ba_cloth_gpu.sb_ro_f(2u32, cover_id))
+    let cloth_id = gb_id(mut list, s.corners_buf)
+    slots.push(ba_cloth_gpu.sb_ro_w(3u32, cloth_id))
+    let tris_id = gb_id(mut list, s.triangles_buf)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, tris_id))
+    let fans_id = gb_id(mut list, s.fans_buf)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, fans_id))
+    let shells_id = gb_id(mut list, s.shells)
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, shells_id))
+    let ridges_id = gb_id(mut list, s.ridges_buf)
+    slots.push(ba_cloth_gpu.sb_ro_u(3u32, ridges_id))
+    let boxes_id = gb_id(mut list, s.trees[0u64].nodes)
+    slots.push(ba_cloth_gpu.sb_ro_u(4u32, boxes_id))
+    let ways_id = gb_id(mut list, s.trees[1u64].nodes)
+    slots.push(ba_cloth_gpu.sb_ro_u(5u32, ways_id))
+    let rboxes_id = gb_id(mut list, s.trees[2u64].nodes)
+    slots.push(ba_cloth_gpu.sb_ro_u(6u32, rboxes_id))
+    let rways_id = gb_id(mut list, s.trees[3u64].nodes)
+    slots.push(ba_cloth_gpu.sb_ro_u(7u32, rways_id))
+    let carry_id = gb_id(mut list, s.carry)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, carry_id))
+    let planes_id = gb_id(mut list, s.lists.planes)
+    slots.push(ba_cloth_gpu.sb_rw_f(5u32, planes_id))
+    let watch_id = gb_id(mut list, s.watch)
+    slots.push(ba_cloth_gpu.sb_rw_w(6u32, watch_id))
+    let touches_id = gb_id(mut list, s.lists.touches)
+    slots.push(ba_cloth_gpu.sb_rw_w(7u32, touches_id))
+    let used_id = gb_id(mut list, s.used)
+    slots.push(ba_cloth_gpu.sb_rw_u(1u32, used_id))
+    let sums_id = gb_id(mut list, s.sums)
+    slots.push(ba_cloth_gpu.sb_rw_u(2u32, sums_id))
+    let heads_id = gb_id(mut list, s.heads)
+    slots.push(ba_cloth_gpu.sb_rw_u(3u32, heads_id))
+    let links_id = gb_id(mut list, s.lists.links)
+    slots.push(ba_cloth_gpu.sb_rw_u(4u32, links_id))
+    let fresh_id = gb_id(mut list, s.lists.fresh)
+    slots.push(ba_cloth_gpu.sb_rw_u(5u32, fresh_id))
+    slots
+}
+
+priv fn bdy_plan_slots(s: Bodies, mut list: graphics.dispatch.List, core: Core) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots = core_slots(mut list, core)
+    let watch_id = gb_id(mut list, s.watch)
+    slots.push(ba_cloth_gpu.sb_rw_w(6u32, watch_id))
+    let used_id = gb_id(mut list, s.used)
+    slots.push(ba_cloth_gpu.sb_rw_u(1u32, used_id))
+    let groups_id = gb_id(mut list, s.groups)
+    slots.push(ba_cloth_gpu.sb_rw_u(2u32, groups_id))
+    let heads_id = gb_id(mut list, s.heads)
+    slots.push(ba_cloth_gpu.sb_rw_u(3u32, heads_id))
+    slots
+}
+
+priv fn bdy_sharp_slots(s: Bodies, mut list: graphics.dispatch.List) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots: Vec<ba_cloth_gpu.SlotBind> = []
+    let end_id = gb_id(mut list, s.end)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, end_id))
+    let ridges_id = gb_id(mut list, s.ridges_buf)
+    slots.push(ba_cloth_gpu.sb_rw_w(0u32, ridges_id))
+    let spokes_id = gb_id(mut list, s.spokes_buf)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, spokes_id))
+    slots
+}
+
+priv fn bdy_fence_slots(
+    fence: Fence,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    moved: GpuBuf,
+    lifted: GpuBuf,
+    cc_counts: GpuBuf,
+) -> Vec<ba_cloth_gpu.SlotBind> {
+    let slots = core_slots(mut list, core)
+    let watch_id = gb_id(mut list, fence.watch)
+    slots.push(ba_cloth_gpu.sb_ro_u(0u32, watch_id))
+    let planes_id = gb_id(mut list, fence.planes)
+    slots.push(ba_cloth_gpu.sb_ro_f(0u32, planes_id))
+    let cover_id = gb_id(mut list, fence.cover)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, cover_id))
+    let carry_id = gb_id(mut list, fence.carry)
+    slots.push(ba_cloth_gpu.sb_ro_f(2u32, carry_id))
+    let cc_id = gb_id(mut list, cc_counts)
+    slots.push(ba_cloth_gpu.sb_ro_u(1u32, cc_id))
+    let used_id = gb_id(mut list, fence.used)
+    slots.push(ba_cloth_gpu.sb_ro_u(2u32, used_id))
+    let moved_id = gb_id(mut list, moved)
+    slots.push(ba_cloth_gpu.sb_rw_f(4u32, moved_id))
+    let lifted_id = gb_id(mut list, lifted)
+    slots.push(ba_cloth_gpu.sb_rw_f(5u32, lifted_id))
+    let heads_id = gb_id(mut list, fence.heads)
+    slots.push(ba_cloth_gpu.sb_rw_u(3u32, heads_id))
+    slots
+}
+
+// ---------------------------------------------------------------------------
+// Stage hooks
+// ---------------------------------------------------------------------------
+
+priv fn bdy_begin_frame(
+    mut s: Bodies,
+    mut runner: graphics.dispatch.gpu.Runner,
+    _core: Core,
+    frame: Frame,
+    dt: f32,
+    _seconds: f32,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    s.prev_points = s.surface.points.clone()
+    s.prev_fitted = s.fitted
+    let si = 0u64
+    while si < s.surface.shells.len() {
+        s.surface.shells[si].lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+        s.surface.shells[si].hi = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+        si = si + 1u64
+    }
+    let ti = 0u64
+    while ti < s.surface.triangles.len() {
+        let tri = s.surface.triangles[ti]
+        let sh = tri[3u64].to_u64()
+        let k = 0u64
+        while k < 3u64 {
+            let p = s.surface.points[tri[k].to_u64()]
+            let cur = s.surface.shells[sh]
+            s.surface.shells[sh].lo = [
+                std.f32.min(p[0u64], cur.lo[0u64]),
+                std.f32.min(p[1u64], cur.lo[1u64]),
+                std.f32.min(p[2u64], cur.lo[2u64]),
+            ]
+            s.surface.shells[sh].hi = [
+                std.f32.max(p[0u64], cur.hi[0u64]),
+                std.f32.max(p[1u64], cur.hi[1u64]),
+                std.f32.max(p[2u64], cur.hi[2u64]),
+            ]
+            k = k + 1u64
+        }
+        ti = ti + 1u64
+    }
+    let shell_words = bdy_shells_words(s.surface.shells.view_of())
+    gb_write(mut runner, s.shells, shell_words.view_of())
+    let substeps = std.f32.round(1.0f32 / (s.fps * dt))
+    s.setup.travel = 0.0f32
+    s.setup.recovery = 1.0f32 - std.f32.exp((-dt) / bdy_RECOVERY)
+    if frame.bodies.len() > 0u64 {
+        if frame.bodies.len() != s.surface.points.len() {
+            fail ba_cloth_gpu.err("body frame changed its vertex count")
+        }
+        let start_words = bdy_homogeneous(s.surface.points.view_of(), s.surface.border.view_of())
+        gb_write(mut runner, s.start, start_words.view_of())
+        let far = 0.0f32
+        let pi = 0u64
+        while pi < s.surface.points.len() {
+            let a = s.surface.points[pi]
+            let b = frame.bodies[pi]
+            let d = ba_cloth_gpu.v3_sub(a, b)
+            far = std.f32.max(far, ba_cloth_gpu.v3_dot(d, d))
+            pi = pi + 1u64
+        }
+        s.setup.travel = std.f32.sqrt(far) / substeps
+        s.surface.points = frame.bodies.clone()
+        let end_words = bdy_homogeneous(frame.bodies.view_of(), s.surface.border.view_of())
+        gb_write(mut runner, s.end, end_words.view_of())
+        s.copy_end = false
+    } else {
+        s.copy_end = true
+    }
+    s.moving = s.setup.travel > 0.0f32 || !s.fitted
+    s.fitted = s.setup.travel == 0.0f32
+    bdy_write_setup(mut s)
+}
+
+priv fn bdy_prepare(mut s: Bodies, mut list: graphics.dispatch.List) {
+    if s.copy_end {
+        g_copy(mut list, s.end, 0u64, s.start, 0u64, s.end.bytes)
+    }
+    g_copy(mut list, s.lists.links, 0u64, s.lists.kept, 0u64, s.lists.links.bytes)
+}
+
+priv fn bdy_encode(
+    s: Bodies,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+) fails { ba_cloth_gpu.Error } {
+    let vertices = core.vertices
+    let triangles = core.triangles
+    let searching = tick.index == 0u32
+    let body_slots = bdy_body_slots(s, mut list, core)
+    let plan_slots = bdy_plan_slots(s, mut list, core)
+    let groups_id = gb_id(mut list, s.groups)
+    let params_only = tick_params_only(tick)
+    let setup_extra = bdy_setup_extra(s.setup)
+    let params_setup = tick_params(tick, setup_extra.view_of())
+    let edge_extra = bdy_edge_extra(s.edge_params)
+    let params_edge = tick_params(tick, edge_extra.view_of())
+    let p_none: Vec<u32> = []
+    if searching && s.moving {
+        let sharp_slots = bdy_sharp_slots(s, mut list)
+        let items = s.surface.ridges.len()
+        g_dispatch(
+            mut list,
+            s.kernels.sharpen,
+            items,
+            64u32,
+            params_edge.view_of(),
+            sharp_slots.view_of(),
+        )?
+        g_dispatch(
+            mut list,
+            s.kernels.sharpen_corners,
+            items,
+            64u32,
+            params_edge.view_of(),
+            sharp_slots.view_of(),
+        )?
+        let ti = 0u64
+        while ti < s.trees.len() {
+            bvh_encode(s.trees[ti], mut list, core, tick)?
+            ti = ti + 1u64
+        }
+    }
+    if !searching {
+        g_dispatch(
+            mut list,
+            s.kernels.check,
+            vertices,
+            256u32,
+            params_setup.view_of(),
+            plan_slots.view_of(),
+        )?
+    }
+    let turn = tick.index % bdy_TURN == 0u32
+    if turn {
+        g_dispatch_groups(
+            mut list,
+            s.kernels.renew,
+            1u64,
+            params_only.view_of(),
+            body_slots.view_of(),
+        )?
+    }
+    if searching {
+        g_dispatch(
+            mut list,
+            s.kernels.reset_edges,
+            vertices,
+            256u32,
+            params_only.view_of(),
+            body_slots.view_of(),
+        )?
+        g_dispatch(
+            mut list,
+            s.kernels.measure,
+            triangles,
+            256u32,
+            params_only.view_of(),
+            body_slots.view_of(),
+        )?
+    }
+    if searching {
+        g_dispatch(
+            mut list,
+            s.kernels.seek,
+            vertices,
+            64u32,
+            params_setup.view_of(),
+            body_slots.view_of(),
+        )?
+    } else {
+        g_dispatch_indirect(
+            mut list,
+            s.kernels.seek,
+            groups_id,
+            12u64,
+            params_setup.view_of(),
+            body_slots.view_of(),
+        )?
+    }
+    if searching {
+        g_dispatch(
+            mut list,
+            s.kernels.adopt,
+            vertices,
+            64u32,
+            params_only.view_of(),
+            body_slots.view_of(),
+        )?
+    } else {
+        g_dispatch_indirect(
+            mut list,
+            s.kernels.adopt,
+            groups_id,
+            12u64,
+            params_only.view_of(),
+            body_slots.view_of(),
+        )?
+    }
+    if turn {
+        g_dispatch(
+            mut list,
+            s.kernels.brink,
+            triangles,
+            64u32,
+            params_setup.view_of(),
+            body_slots.view_of(),
+        )?
+    } else {
+        g_dispatch_indirect(
+            mut list,
+            s.kernels.brink,
+            groups_id,
+            24u64,
+            params_setup.view_of(),
+            body_slots.view_of(),
+        )?
+    }
+    g_dispatch_groups(
+        mut list,
+        s.kernels.plan,
+        1u64,
+        params_setup.view_of(),
+        plan_slots.view_of(),
+    )?
+    g_dispatch_indirect(
+        mut list,
+        s.kernels.press,
+        groups_id,
+        36u64,
+        params_setup.view_of(),
+        body_slots.view_of(),
+    )?
+    g_dispatch(
+        mut list,
+        s.kernels.settle,
+        vertices,
+        64u32,
+        params_setup.view_of(),
+        body_slots.view_of(),
+    )?
+    g_dispatch_indirect(
+        mut list,
+        s.kernels.brace,
+        groups_id,
+        36u64,
+        params_setup.view_of(),
+        body_slots.view_of(),
+    )?
+    g_dispatch(
+        mut list,
+        s.kernels.alloc_planes,
+        vertices,
+        256u32,
+        params_only.view_of(),
+        body_slots.view_of(),
+    )?
+    g_dispatch_indirect(
+        mut list,
+        s.kernels.scatter_planes,
+        groups_id,
+        36u64,
+        params_setup.view_of(),
+        body_slots.view_of(),
+    )?
+    g_dispatch_groups(
+        mut list,
+        s.kernels.plan_heavy,
+        1u64,
+        p_none.view_of(),
+        plan_slots.view_of(),
+    )?
+    g_dispatch(
+        mut list,
+        s.kernels.stop,
+        vertices,
+        64u32,
+        params_setup.view_of(),
+        body_slots.view_of(),
+    )?
+    g_dispatch_indirect(
+        mut list,
+        s.kernels.stop_heavy,
+        groups_id,
+        48u64,
+        params_setup.view_of(),
+        body_slots.view_of(),
+    )?
+}
+
+priv fn bdy_state(s: Bodies) -> Vec<GpuBuf> {
+    let out = Vec.with_capacity<GpuBuf>(2u64)
+    out.push(bdy_buf_copy(s.watch))
+    out.push(bdy_buf_copy(s.carry))
+    out
+}
+
+priv fn bdy_check_buffer(core: Core, bytes: u64, label: str) -> () fails { ba_cloth_gpu.Error } {
+    let size = if bytes < 4u64 { 4u64 } else { bytes }
+    ba_cloth_gpu.check_u32_words(size, label)?
+    let limit = ba_cloth_gpu.storage_limit(core.caps)
+    if size > limit {
+        fail ba_cloth_gpu.err("${label} of ${size} bytes exceeds adapter storage limit ${limit}")
+    }
+}
+
+priv fn bdy_check_room(core: Core, room: [u64; 2]) -> () fails { ba_cloth_gpu.Error } {
+    let r0 = room[0u64]
+    let r1 = room[1u64]
+    let links_bytes = ba_cloth_gpu.checked_mul_u64(r0, 64u64)?
+    bdy_check_buffer(core, links_bytes, "body links buffer")?
+    bdy_check_buffer(core, links_bytes, "body links kept buffer")?
+    bdy_check_buffer(core, links_bytes, "body links found buffer")?
+    let touches_bytes = ba_cloth_gpu.checked_mul_u64(r1, 48u64)?
+    bdy_check_buffer(core, touches_bytes, "body touches buffer")?
+    let summed = ba_cloth_gpu.checked_add_u64(
+        ba_cloth_gpu.checked_mul_u64(r1, 3u64)?,
+        r0,
+    )?
+    let plane_cap = if summed < 1u64 { 1u64 } else { summed }
+    let planes_bytes = ba_cloth_gpu.checked_mul_u64(plane_cap, 16u64)?
+    bdy_check_buffer(core, planes_bytes, "body planes buffer")?
+    ()
+}
+
+priv fn bdy_grow(
+    mut s: Bodies,
+    mut runner: graphics.dispatch.gpu.Runner,
+    core: Core,
+    status: [u32],
+) -> bool needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    let need_links = status[bdy_STATUS_BODY_LINKS].to_u64()
+    let need_touches = status[bdy_STATUS_BODY_TOUCHES].to_u64()
+    let now0 = s.lists.room[0u64]
+    let now1 = s.lists.room[1u64]
+    let r0 = now0
+    if need_links > now0 {
+        let a = std.u64.saturating_mul(now0, 2u64)
+        let b = std.u64.saturating_mul(need_links, 2u64)
+        r0 = if a > b { a } else { b }
+    }
+    let r1 = now1
+    if need_touches > now1 {
+        let a = std.u64.saturating_mul(now1, 2u64)
+        let b = std.u64.saturating_mul(need_touches, 2u64)
+        r1 = if a > b { a } else { b }
+    }
+    let grew = r0 != now0 || r1 != now1
+    if grew {
+        bdy_check_room(core, [r0, r1])?
+    }
+    let old_kept = bdy_buf_copy(s.lists.kept)
+    let kept_words = ba_cloth_gpu.runner_read(runner, old_kept.name)?
+    if grew {
+        bdy_set_room(mut s, mut runner, [r0, r1])
+    }
+    let links_n = s.lists.links.bytes / 4u64
+    let links_full: Vec<u32> = Vec.filled(links_n, 0u32)
+    let copy_links = if kept_words.len() < links_n { kept_words.len() } else { links_n }
+    let i = 0u64
+    while i < copy_links {
+        links_full[i] = kept_words[i]
+        i = i + 1u64
+    }
+    gb_write(mut runner, s.lists.links, links_full.view_of())
+    let kept_n = s.lists.kept.bytes / 4u64
+    let kept_full: Vec<u32> = Vec.filled(kept_n, 0u32)
+    let copy_kept = if kept_words.len() < kept_n { kept_words.len() } else { kept_n }
+    let j = 0u64
+    while j < copy_kept {
+        kept_full[j] = kept_words[j]
+        j = j + 1u64
+    }
+    gb_write(mut runner, s.lists.kept, kept_full.view_of())
+    bdy_write_setup(mut s)
+    grew
+}
+
+priv fn bdy_rollback(
+    mut s: Bodies,
+    mut runner: graphics.dispatch.gpu.Runner,
+    _core: Core,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    s.surface.points = s.prev_points.clone()
+    s.fitted = false
+    let end_words = bdy_homogeneous(s.surface.points.view_of(), s.surface.border.view_of())
+    gb_write(mut runner, s.end, end_words.view_of())
+    let kept_bytes = s.lists.kept.bytes
+    let links_bytes = s.lists.links.bytes
+    let len_bytes = if kept_bytes < links_bytes { kept_bytes } else { links_bytes }
+    let copy_n = len_bytes / 4u64
+    let kept_words = ba_cloth_gpu.runner_read(runner, s.lists.kept.name)?
+    let links_n = links_bytes / 4u64
+    let links_full: Vec<u32> = Vec.filled(links_n, 0u32)
+    if copy_n < links_n {
+        let cur = ba_cloth_gpu.runner_read(runner, s.lists.links.name)?
+        let n0 = if cur.len() < links_n { cur.len() } else { links_n }
+        let i = 0u64
+        while i < n0 {
+            links_full[i] = cur[i]
+            i = i + 1u64
+        }
+    }
+    let n1 = if kept_words.len() < copy_n { kept_words.len() } else { copy_n }
+    let j = 0u64
+    while j < n1 {
+        links_full[j] = kept_words[j]
+        j = j + 1u64
+    }
+    gb_write(mut runner, s.lists.links, links_full.view_of())
+}
+
+priv fn bdy_resume(
+    mut s: Bodies,
+    mut runner: graphics.dispatch.gpu.Runner,
+    core: Core,
+    old_s: Bodies,
+    old_cloth: Assembly,
+    new_cloth: Assembly,
+) needs { graphics.gpu.Gpu } fails { ba_cloth_gpu.Error } {
+    if old_s.cloth.len() != s.cloth.len() {
+        fail ba_cloth_gpu.err("the body stage lost its state where a seam closed")
+    }
+    let old_n = old_s.watch.bytes / 48u64
+    let old_watch = ba_cloth_gpu.runner_read(runner, old_s.watch.name)?
+    let old_links = ba_cloth_gpu.runner_read(runner, old_s.lists.links.name)?
+    let new_watch: Vec<u32> = Vec.filled(core.vertices * 12u64, 0u32)
+    let wi = 0u64
+    while wi < core.vertices {
+        new_watch[wi * 12u64 + 8u64] = bdy_NONE
+        wi = wi + 1u64
+    }
+    let done: Vec<bool> = Vec.filled(old_n, false)
+    let moved = Vec.with_capacity<u32>(old_links.len())
+    let old_total = old_cloth.triangles.len() * 3u64
+    let new_total = new_cloth.triangles.len() * 3u64
+    let total = if old_total < new_total { old_total } else { new_total }
+    let ci = 0u64
+    while ci < total {
+        let of = ci / 3u64
+        let k = ci % 3u64
+        let from = old_cloth.triangles[of][k]
+        let to = new_cloth.triangles[of][k]
+        ci = ci + 1u64
+        if done[from.to_u64()] {
+            continue
+        }
+        done[from.to_u64()] = true
+        let l = old_watch[from.to_u64() * 12u64 + 8u64]
+        while l != bdy_NONE {
+            let li = l.to_u64()
+            let base = li * 16u64
+            let next = old_links[base + 10u64]
+            let to_at = to.to_u64() * 12u64 + 8u64
+            old_links[base + 10u64] = new_watch[to_at]
+            new_watch[to_at] = (moved.len() / 16u64).to_u32()
+            let w = 0u64
+            while w < 16u64 {
+                moved.push(old_links[base + w])
+                w = w + 1u64
+            }
+            l = next
+        }
+    }
+    let moved_links = moved.len() / 16u64
+    if moved_links > s.lists.room[0u64] {
+        let room = [moved_links, s.lists.room[1u64]]
+        bdy_set_room(mut s, mut runner, room)
+    }
+    gb_write(mut runner, s.watch, new_watch.view_of())
+    gb_write_range(mut runner, s.lists.links, 0u64, moved.view_of())?
+}
+
+priv fn bdy_fence(s: Bodies) -> Fence {
+    Fence {
+        fence: s.kernels.fence.clone()
+        fence_heavy: s.kernels.fence_heavy.clone()
+        release: s.kernels.release.clone()
+        groups: bdy_buf_copy(s.groups)
+        watch: bdy_buf_copy(s.watch)
+        planes: bdy_buf_copy(s.lists.planes)
+        cover: bdy_buf_copy(s.cover)
+        carry: bdy_buf_copy(s.carry)
+        used: bdy_buf_copy(s.used)
+        heads: bdy_buf_copy(s.heads)
+    }
+}
+
+priv fn bdy_fence_encode(
+    fence: Fence,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+    moved: GpuBuf,
+    lifted: GpuBuf,
+    cc_counts: GpuBuf,
+    sizes_id: graphics.dispatch.ResourceId,
+    fence_off: u64,
+) fails { ba_cloth_gpu.Error } {
+    let params = tick_params_only(tick)
+    let slots = bdy_fence_slots(fence, mut list, core, moved, lifted, cc_counts)
+    g_dispatch_indirect(
+        mut list,
+        fence.fence,
+        sizes_id,
+        fence_off,
+        params.view_of(),
+        slots.view_of(),
+    )?
+    let groups_id = gb_id(mut list, fence.groups)
+    g_dispatch_indirect(
+        mut list,
+        fence.fence_heavy,
+        groups_id,
+        48u64,
+        params.view_of(),
+        slots.view_of(),
+    )?
+}
+
+priv fn bdy_fence_release(
+    fence: Fence,
+    mut list: graphics.dispatch.List,
+    core: Core,
+    tick: Tick,
+) fails { ba_cloth_gpu.Error } {
+    let slots = core_slots(mut list, core)
+    let cover_id = gb_id(mut list, fence.cover)
+    slots.push(ba_cloth_gpu.sb_ro_f(1u32, cover_id))
+    let heads_id = gb_id(mut list, fence.heads)
+    slots.push(ba_cloth_gpu.sb_rw_u(3u32, heads_id))
+    let params = tick_params_only(tick)
+    g_dispatch(
+        mut list,
+        fence.release,
+        core.vertices,
+        256u32,
+        params.view_of(),
+        slots.view_of(),
+    )?
+}

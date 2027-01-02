@@ -1,0 +1,1210 @@
+// Column-major single-precision math compatible with the reference engine's
+// vector and matrix conventions, plus checked integer helpers.
+namespace ba_eval_gpu
+
+priv fn m_f32_max_glam(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn m_f32_min_glam(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn m_quat_to_axes(q: Quat) -> (Vec3, Vec3, Vec3) {
+    let x2 = q.x + q.x
+    let y2 = q.y + q.y
+    let z2 = q.z + q.z
+    let xx = q.x * x2
+    let xy = q.x * y2
+    let xz = q.x * z2
+    let yy = q.y * y2
+    let yz = q.y * z2
+    let zz = q.z * z2
+    let wx = q.w * x2
+    let wy = q.w * y2
+    let wz = q.w * z2
+    let x_axis = Vec3.new(1.0f32 - (yy + zz), xy + wz, xz - wy)
+    let y_axis = Vec3.new(xy - wz, 1.0f32 - (xx + zz), yz + wx)
+    let z_axis = Vec3.new(xz + wy, yz - wx, 1.0f32 - (xx + yy))
+    (x_axis, y_axis, z_axis)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Vec2 {
+    pub x: f32
+    pub y: f32
+}
+
+pub const Vec2.ZERO: Vec2 = Vec2 { x: 0.0f32, y: 0.0f32 }
+pub const Vec2.ONE: Vec2 = Vec2 { x: 1.0f32, y: 1.0f32 }
+pub const Vec2.X: Vec2 = Vec2 { x: 1.0f32, y: 0.0f32 }
+pub const Vec2.Y: Vec2 = Vec2 { x: 0.0f32, y: 1.0f32 }
+
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 {
+    Vec2 { x, y }
+}
+
+pub fn Vec2.splat(v: f32) -> Vec2 {
+    Vec2 { x: v, y: v }
+}
+
+pub fn Vec2.from_array(a: [f32; 2]) -> Vec2 {
+    Vec2 { x: a[0u64], y: a[1u64] }
+}
+
+pub fn Vec2.to_array(a: Vec2) -> [f32; 2] {
+    [a.x, a.y]
+}
+
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+pub fn Vec2.mul(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x * b.x, y: a.y * b.y }
+}
+
+pub fn Vec2.div(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x / b.x, y: a.y / b.y }
+}
+
+pub fn Vec2.scale(a: Vec2, s: f32) -> Vec2 {
+    Vec2 { x: a.x * s, y: a.y * s }
+}
+
+pub fn Vec2.neg(a: Vec2) -> Vec2 {
+    Vec2 { x: -a.x, y: -a.y }
+}
+
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+pub fn Vec2.length_squared(a: Vec2) -> f32 {
+    a.dot(a)
+}
+
+pub fn Vec2.length(a: Vec2) -> f32 {
+    std.f32.sqrt(a.length_squared())
+}
+
+pub fn Vec2.length_sq(a: Vec2) -> f32 {
+    a.length_squared()
+}
+
+pub fn Vec2.length2(a: Vec2) -> f32 {
+    a.length_squared()
+}
+
+pub fn Vec2.normalize(a: Vec2) -> Vec2 {
+    a.scale(1.0f32 / a.length())
+}
+
+pub fn Vec2.extend(a: Vec2, z: f32) -> Vec3 {
+    Vec3 { x: a.x, y: a.y, z }
+}
+
+pub fn Vec2.abs(a: Vec2) -> Vec2 {
+    Vec2 { x: std.f32.abs(a.x), y: std.f32.abs(a.y) }
+}
+
+pub fn Vec2.min(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: m_f32_min_glam(a.x, b.x), y: m_f32_min_glam(a.y, b.y) }
+}
+
+pub fn Vec2.max(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: m_f32_max_glam(a.x, b.x), y: m_f32_max_glam(a.y, b.y) }
+}
+
+pub fn Vec2.is_finite(a: Vec2) -> bool {
+    std.f32.is_finite(a.x) && std.f32.is_finite(a.y)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub const Vec3.ZERO: Vec3 = Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+pub const Vec3.ONE: Vec3 = Vec3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+pub const Vec3.X: Vec3 = Vec3 { x: 1.0f32, y: 0.0f32, z: 0.0f32 }
+pub const Vec3.Y: Vec3 = Vec3 { x: 0.0f32, y: 1.0f32, z: 0.0f32 }
+pub const Vec3.Z: Vec3 = Vec3 { x: 0.0f32, y: 0.0f32, z: 1.0f32 }
+pub const Vec3.NEG_X: Vec3 = Vec3 { x: -1.0f32, y: 0.0f32, z: 0.0f32 }
+pub const Vec3.NEG_Y: Vec3 = Vec3 { x: 0.0f32, y: -1.0f32, z: 0.0f32 }
+pub const Vec3.NEG_Z: Vec3 = Vec3 { x: 0.0f32, y: 0.0f32, z: -1.0f32 }
+
+pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn Vec3.splat(v: f32) -> Vec3 {
+    Vec3 { x: v, y: v, z: v }
+}
+
+pub fn Vec3.from_array(a: [f32; 3]) -> Vec3 {
+    Vec3 { x: a[0u64], y: a[1u64], z: a[2u64] }
+}
+
+pub fn Vec3.to_array(a: Vec3) -> [f32; 3] {
+    [a.x, a.y, a.z]
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.mul(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+pub fn Vec3.div(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x / b.x, y: a.y / b.y, z: a.z / b.z }
+}
+
+pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn Vec3.div_scalar(a: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: a.x / s, y: a.y / s, z: a.z / s }
+}
+
+pub fn Vec3.neg(a: Vec3) -> Vec3 {
+    Vec3 { x: -a.x, y: -a.y, z: -a.z }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 {
+    (a.x * b.x) + (a.y * b.y) + (a.z * b.z)
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - b.y * a.z
+        y: a.z * b.x - b.z * a.x
+        z: a.x * b.y - b.x * a.y
+    }
+}
+
+pub fn Vec3.length_squared(a: Vec3) -> f32 {
+    a.dot(a)
+}
+
+pub fn Vec3.length(a: Vec3) -> f32 {
+    std.f32.sqrt(a.length_squared())
+}
+
+pub fn Vec3.length_sq(a: Vec3) -> f32 {
+    a.length_squared()
+}
+
+pub fn Vec3.length2(a: Vec3) -> f32 {
+    a.length_squared()
+}
+
+pub fn Vec3.length_recip(a: Vec3) -> f32 {
+    1.0f32 / a.length()
+}
+
+pub fn Vec3.normalize(a: Vec3) -> Vec3 {
+    let inv = 1.0f32 / a.length()
+    a.scale(inv)
+}
+
+pub fn Vec3.normalize_or_zero(a: Vec3) -> Vec3 {
+    let len = a.length()
+    if len == 0.0f32 || !std.f32.is_finite(len) {
+        Vec3.ZERO
+    } else {
+        a.scale(1.0f32 / len)
+    }
+}
+
+pub fn Vec3.distance(a: Vec3, b: Vec3) -> f32 {
+    a.sub(b).length()
+}
+
+pub fn Vec3.distance_squared(a: Vec3, b: Vec3) -> f32 {
+    a.sub(b).length_squared()
+}
+
+pub fn Vec3.extend(a: Vec3, w: f32) -> Vec4 {
+    Vec4 { x: a.x, y: a.y, z: a.z, w }
+}
+
+pub fn Vec3.abs(a: Vec3) -> Vec3 {
+    Vec3 { x: std.f32.abs(a.x), y: std.f32.abs(a.y), z: std.f32.abs(a.z) }
+}
+
+pub fn Vec3.min(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: m_f32_min_glam(a.x, b.x)
+        y: m_f32_min_glam(a.y, b.y)
+        z: m_f32_min_glam(a.z, b.z)
+    }
+}
+
+pub fn Vec3.max(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: m_f32_max_glam(a.x, b.x)
+        y: m_f32_max_glam(a.y, b.y)
+        z: m_f32_max_glam(a.z, b.z)
+    }
+}
+
+pub fn Vec3.min_element(a: Vec3) -> f32 {
+    m_f32_min_glam(a.x, m_f32_min_glam(a.y, a.z))
+}
+
+pub fn Vec3.max_element(a: Vec3) -> f32 {
+    m_f32_max_glam(a.x, m_f32_max_glam(a.y, a.z))
+}
+
+pub fn Vec3.clamp(a: Vec3, lo: Vec3, hi: Vec3) -> Vec3 {
+    a.max(lo).min(hi)
+}
+
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    a.scale(1.0f32 - t).add(b.scale(t))
+}
+
+pub fn Vec3.is_finite(a: Vec3) -> bool {
+    std.f32.is_finite(a.x) && std.f32.is_finite(a.y) && std.f32.is_finite(a.z)
+}
+
+pub fn Vec3.is_nan(a: Vec3) -> bool {
+    std.f32.is_nan(a.x) || std.f32.is_nan(a.y) || std.f32.is_nan(a.z)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Vec4 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+pub const Vec4.ZERO: Vec4 = Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+pub const Vec4.ONE: Vec4 = Vec4 { x: 1.0f32, y: 1.0f32, z: 1.0f32, w: 1.0f32 }
+pub const Vec4.X: Vec4 = Vec4 { x: 1.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+pub const Vec4.Y: Vec4 = Vec4 { x: 0.0f32, y: 1.0f32, z: 0.0f32, w: 0.0f32 }
+pub const Vec4.Z: Vec4 = Vec4 { x: 0.0f32, y: 0.0f32, z: 1.0f32, w: 0.0f32 }
+pub const Vec4.W: Vec4 = Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+pub const Vec4.NEG_X: Vec4 = Vec4 { x: -1.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+pub const Vec4.NEG_Y: Vec4 = Vec4 { x: 0.0f32, y: -1.0f32, z: 0.0f32, w: 0.0f32 }
+pub const Vec4.NEG_Z: Vec4 = Vec4 { x: 0.0f32, y: 0.0f32, z: -1.0f32, w: 0.0f32 }
+pub const Vec4.NEG_W: Vec4 = Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: -1.0f32 }
+
+pub fn Vec4.new(x: f32, y: f32, z: f32, w: f32) -> Vec4 {
+    Vec4 { x, y, z, w }
+}
+
+pub fn Vec4.splat(v: f32) -> Vec4 {
+    Vec4 { x: v, y: v, z: v, w: v }
+}
+
+pub fn Vec4.from_array(a: [f32; 4]) -> Vec4 {
+    Vec4 { x: a[0u64], y: a[1u64], z: a[2u64], w: a[3u64] }
+}
+
+pub fn Vec4.to_array(a: Vec4) -> [f32; 4] {
+    [a.x, a.y, a.z, a.w]
+}
+
+pub fn Vec4.add(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w }
+}
+
+pub fn Vec4.sub(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w }
+}
+
+pub fn Vec4.mul(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z, w: a.w * b.w }
+}
+
+pub fn Vec4.div(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 { x: a.x / b.x, y: a.y / b.y, z: a.z / b.z, w: a.w / b.w }
+}
+
+pub fn Vec4.scale(a: Vec4, s: f32) -> Vec4 {
+    Vec4 { x: a.x * s, y: a.y * s, z: a.z * s, w: a.w * s }
+}
+
+pub fn Vec4.div_scalar(a: Vec4, s: f32) -> Vec4 {
+    Vec4 { x: a.x / s, y: a.y / s, z: a.z / s, w: a.w / s }
+}
+
+pub fn Vec4.neg(a: Vec4) -> Vec4 {
+    Vec4 { x: -a.x, y: -a.y, z: -a.z, w: -a.w }
+}
+
+pub fn Vec4.dot(a: Vec4, b: Vec4) -> f32 {
+    (a.x * b.x) + (a.y * b.y) + (a.z * b.z) + (a.w * b.w)
+}
+
+pub fn Vec4.length_squared(a: Vec4) -> f32 {
+    a.dot(a)
+}
+
+pub fn Vec4.length(a: Vec4) -> f32 {
+    std.f32.sqrt(a.length_squared())
+}
+
+pub fn Vec4.length_sq(a: Vec4) -> f32 {
+    a.length_squared()
+}
+
+pub fn Vec4.length2(a: Vec4) -> f32 {
+    a.length_squared()
+}
+
+pub fn Vec4.normalize(a: Vec4) -> Vec4 {
+    a.scale(1.0f32 / a.length())
+}
+
+pub fn Vec4.xyz(a: Vec4) -> Vec3 {
+    Vec3 { x: a.x, y: a.y, z: a.z }
+}
+
+pub fn Vec4.xy(a: Vec4) -> Vec2 {
+    Vec2 { x: a.x, y: a.y }
+}
+
+pub fn Vec4.truncate(a: Vec4) -> Vec3 {
+    Vec3 { x: a.x, y: a.y, z: a.z }
+}
+
+pub fn Vec4.abs(a: Vec4) -> Vec4 {
+    Vec4 {
+        x: std.f32.abs(a.x)
+        y: std.f32.abs(a.y)
+        z: std.f32.abs(a.z)
+        w: std.f32.abs(a.w)
+    }
+}
+
+pub fn Vec4.min(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 {
+        x: m_f32_min_glam(a.x, b.x)
+        y: m_f32_min_glam(a.y, b.y)
+        z: m_f32_min_glam(a.z, b.z)
+        w: m_f32_min_glam(a.w, b.w)
+    }
+}
+
+pub fn Vec4.max(a: Vec4, b: Vec4) -> Vec4 {
+    Vec4 {
+        x: m_f32_max_glam(a.x, b.x)
+        y: m_f32_max_glam(a.y, b.y)
+        z: m_f32_max_glam(a.z, b.z)
+        w: m_f32_max_glam(a.w, b.w)
+    }
+}
+
+pub fn Vec4.min_element(a: Vec4) -> f32 {
+    m_f32_min_glam(a.x, m_f32_min_glam(a.y, m_f32_min_glam(a.z, a.w)))
+}
+
+pub fn Vec4.max_element(a: Vec4) -> f32 {
+    m_f32_max_glam(a.x, m_f32_max_glam(a.y, m_f32_max_glam(a.z, a.w)))
+}
+
+pub fn Vec4.is_finite(a: Vec4) -> bool {
+    std.f32.is_finite(a.x)
+        && std.f32.is_finite(a.y)
+        && std.f32.is_finite(a.z)
+        && std.f32.is_finite(a.w)
+}
+
+pub fn Vec4.is_nan(a: Vec4) -> bool {
+    std.f32.is_nan(a.x) || std.f32.is_nan(a.y) || std.f32.is_nan(a.z) || std.f32.is_nan(a.w)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Mat2 {
+    pub x_axis: Vec2
+    pub y_axis: Vec2
+}
+
+pub const Mat2.ZERO: Mat2 = Mat2 { x_axis: Vec2.ZERO, y_axis: Vec2.ZERO }
+pub const Mat2.IDENTITY: Mat2 = Mat2 { x_axis: Vec2.X, y_axis: Vec2.Y }
+
+pub fn Mat2.from_cols(x_axis: Vec2, y_axis: Vec2) -> Mat2 {
+    Mat2 { x_axis, y_axis }
+}
+
+pub fn Mat2.from_cols_array(m: [f32; 4]) -> Mat2 {
+    Mat2 {
+        x_axis: Vec2.new(m[0u64], m[1u64])
+        y_axis: Vec2.new(m[2u64], m[3u64])
+    }
+}
+
+pub fn Mat2.to_cols_array(m: Mat2) -> [f32; 4] {
+    [m.x_axis.x, m.x_axis.y, m.y_axis.x, m.y_axis.y]
+}
+
+pub fn Mat2.add(a: Mat2, b: Mat2) -> Mat2 {
+    Mat2.from_cols(a.x_axis.add(b.x_axis), a.y_axis.add(b.y_axis))
+}
+
+pub fn Mat2.sub(a: Mat2, b: Mat2) -> Mat2 {
+    Mat2.from_cols(a.x_axis.sub(b.x_axis), a.y_axis.sub(b.y_axis))
+}
+
+pub fn Mat2.neg(a: Mat2) -> Mat2 {
+    Mat2.from_cols(a.x_axis.neg(), a.y_axis.neg())
+}
+
+pub fn Mat2.scale(a: Mat2, s: f32) -> Mat2 {
+    Mat2.from_cols(a.x_axis.scale(s), a.y_axis.scale(s))
+}
+
+pub fn Mat2.mul_vec2(m: Mat2, rhs: Vec2) -> Vec2 {
+    Vec2.new(
+        (m.x_axis.x * rhs.x) + (m.y_axis.x * rhs.y),
+        (m.x_axis.y * rhs.x) + (m.y_axis.y * rhs.y)
+    )
+}
+
+pub fn Mat2.mul(a: Mat2, b: Mat2) -> Mat2 {
+    Mat2.from_cols(a.mul_vec2(b.x_axis), a.mul_vec2(b.y_axis))
+}
+
+pub fn Mat2.determinant(m: Mat2) -> f32 {
+    m.x_axis.x * m.y_axis.y - m.x_axis.y * m.y_axis.x
+}
+
+pub fn Mat2.is_finite(m: Mat2) -> bool {
+    m.x_axis.is_finite() && m.y_axis.is_finite()
+}
+
+@derive(Copy, Eq, Show)
+pub struct Mat3 {
+    pub x_axis: Vec3
+    pub y_axis: Vec3
+    pub z_axis: Vec3
+}
+
+pub const Mat3.ZERO: Mat3 = Mat3 { x_axis: Vec3.ZERO, y_axis: Vec3.ZERO, z_axis: Vec3.ZERO }
+pub const Mat3.IDENTITY: Mat3 = Mat3 { x_axis: Vec3.X, y_axis: Vec3.Y, z_axis: Vec3.Z }
+
+pub fn Mat3.from_cols(x_axis: Vec3, y_axis: Vec3, z_axis: Vec3) -> Mat3 {
+    Mat3 { x_axis, y_axis, z_axis }
+}
+
+pub fn Mat3.from_cols_array(m: [f32; 9]) -> Mat3 {
+    Mat3 {
+        x_axis: Vec3.new(m[0u64], m[1u64], m[2u64])
+        y_axis: Vec3.new(m[3u64], m[4u64], m[5u64])
+        z_axis: Vec3.new(m[6u64], m[7u64], m[8u64])
+    }
+}
+
+pub fn Mat3.to_cols_array(m: Mat3) -> [f32; 9] {
+    [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z,
+        m.y_axis.x, m.y_axis.y, m.y_axis.z,
+        m.z_axis.x, m.z_axis.y, m.z_axis.z,
+    ]
+}
+
+pub fn Mat3.from_quat(q: Quat) -> Mat3 {
+    let (x_axis, y_axis, z_axis) = m_quat_to_axes(q)
+    Mat3.from_cols(x_axis, y_axis, z_axis)
+}
+
+pub fn Mat3.from_rotation_x(angle: f32) -> Mat3 {
+    let sc = std.f32.sin_cos(angle)
+    let sina = sc.0
+    let cosa = sc.1
+    Mat3.from_cols(
+        Vec3.X,
+        Vec3.new(0.0f32, cosa, sina),
+        Vec3.new(0.0f32, -sina, cosa)
+    )
+}
+
+pub fn Mat3.from_rotation_y(angle: f32) -> Mat3 {
+    let sc = std.f32.sin_cos(angle)
+    let sina = sc.0
+    let cosa = sc.1
+    Mat3.from_cols(
+        Vec3.new(cosa, 0.0f32, -sina),
+        Vec3.Y,
+        Vec3.new(sina, 0.0f32, cosa)
+    )
+}
+
+pub fn Mat3.from_rotation_z(angle: f32) -> Mat3 {
+    let sc = std.f32.sin_cos(angle)
+    let sina = sc.0
+    let cosa = sc.1
+    Mat3.from_cols(
+        Vec3.new(cosa, sina, 0.0f32),
+        Vec3.new(-sina, cosa, 0.0f32),
+        Vec3.Z
+    )
+}
+
+pub fn Mat3.from_scale(scale: Vec3) -> Mat3 {
+    Mat3.from_cols(
+        Vec3.new(scale.x, 0.0f32, 0.0f32),
+        Vec3.new(0.0f32, scale.y, 0.0f32),
+        Vec3.new(0.0f32, 0.0f32, scale.z)
+    )
+}
+
+pub fn Mat3.is_finite(m: Mat3) -> bool {
+    m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite()
+}
+
+pub fn Mat3.mul_vec3(m: Mat3, rhs: Vec3) -> Vec3 {
+    let res = m.x_axis.scale(rhs.x)
+    res = m.y_axis.scale(rhs.y).add(res)
+    m.z_axis.scale(rhs.z).add(res)
+}
+
+pub fn Mat3.mul(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3.from_cols(a.mul_vec3(b.x_axis), a.mul_vec3(b.y_axis), a.mul_vec3(b.z_axis))
+}
+
+pub fn Mat3.transpose(m: Mat3) -> Mat3 {
+    Mat3 {
+        x_axis: Vec3.new(m.x_axis.x, m.y_axis.x, m.z_axis.x)
+        y_axis: Vec3.new(m.x_axis.y, m.y_axis.y, m.z_axis.y)
+        z_axis: Vec3.new(m.x_axis.z, m.y_axis.z, m.z_axis.z)
+    }
+}
+
+pub fn Mat3.determinant(m: Mat3) -> f32 {
+    m.z_axis.dot(m.x_axis.cross(m.y_axis))
+}
+
+pub fn Mat3.inverse(m: Mat3) -> Mat3 {
+    let tmp0 = m.y_axis.cross(m.z_axis)
+    let tmp1 = m.z_axis.cross(m.x_axis)
+    let tmp2 = m.x_axis.cross(m.y_axis)
+    let det = m.z_axis.dot(tmp2)
+    let inv_det = 1.0f32 / det
+    Mat3.from_cols(tmp0.scale(inv_det), tmp1.scale(inv_det), tmp2.scale(inv_det)).transpose()
+}
+
+@derive(Copy, Eq, Show)
+pub struct Mat4 {
+    pub x_axis: Vec4
+    pub y_axis: Vec4
+    pub z_axis: Vec4
+    pub w_axis: Vec4
+}
+
+pub const Mat4.ZERO: Mat4 = Mat4 {
+    x_axis: Vec4.ZERO,
+    y_axis: Vec4.ZERO,
+    z_axis: Vec4.ZERO,
+    w_axis: Vec4.ZERO,
+}
+pub const Mat4.IDENTITY: Mat4 = Mat4 {
+    x_axis: Vec4.X,
+    y_axis: Vec4.Y,
+    z_axis: Vec4.Z,
+    w_axis: Vec4.W,
+}
+
+pub fn Mat4.from_cols(x_axis: Vec4, y_axis: Vec4, z_axis: Vec4, w_axis: Vec4) -> Mat4 {
+    Mat4 { x_axis, y_axis, z_axis, w_axis }
+}
+
+pub fn Mat4.from_cols_array(m: [f32; 16]) -> Mat4 {
+    Mat4 {
+        x_axis: Vec4.new(m[0u64], m[1u64], m[2u64], m[3u64])
+        y_axis: Vec4.new(m[4u64], m[5u64], m[6u64], m[7u64])
+        z_axis: Vec4.new(m[8u64], m[9u64], m[10u64], m[11u64])
+        w_axis: Vec4.new(m[12u64], m[13u64], m[14u64], m[15u64])
+    }
+}
+
+pub fn Mat4.to_cols_array(m: Mat4) -> [f32; 16] {
+    [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w,
+        m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w,
+        m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w,
+        m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w,
+    ]
+}
+
+pub fn Mat4.to_cols_array_2d(m: Mat4) -> [[f32; 4]; 4] {
+    [
+        [m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w],
+        [m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w],
+        [m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w],
+        [m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w],
+    ]
+}
+
+pub fn Mat4.from_translation(translation: Vec3) -> Mat4 {
+    Mat4.from_cols(
+        Vec4.X,
+        Vec4.Y,
+        Vec4.Z,
+        Vec4.new(translation.x, translation.y, translation.z, 1.0f32)
+    )
+}
+
+pub fn Mat4.from_scale(scale: Vec3) -> Mat4 {
+    Mat4.from_cols(
+        Vec4.new(scale.x, 0.0f32, 0.0f32, 0.0f32),
+        Vec4.new(0.0f32, scale.y, 0.0f32, 0.0f32),
+        Vec4.new(0.0f32, 0.0f32, scale.z, 0.0f32),
+        Vec4.W
+    )
+}
+
+pub fn Mat4.from_rotation_x(angle: f32) -> Mat4 {
+    let sc = std.f32.sin_cos(angle)
+    let sina = sc.0
+    let cosa = sc.1
+    Mat4.from_cols(
+        Vec4.X,
+        Vec4.new(0.0f32, cosa, sina, 0.0f32),
+        Vec4.new(0.0f32, -sina, cosa, 0.0f32),
+        Vec4.W
+    )
+}
+
+pub fn Mat4.from_rotation_y(angle: f32) -> Mat4 {
+    let sc = std.f32.sin_cos(angle)
+    let sina = sc.0
+    let cosa = sc.1
+    Mat4.from_cols(
+        Vec4.new(cosa, 0.0f32, -sina, 0.0f32),
+        Vec4.Y,
+        Vec4.new(sina, 0.0f32, cosa, 0.0f32),
+        Vec4.W
+    )
+}
+
+pub fn Mat4.from_rotation_z(angle: f32) -> Mat4 {
+    let sc = std.f32.sin_cos(angle)
+    let sina = sc.0
+    let cosa = sc.1
+    Mat4.from_cols(
+        Vec4.new(cosa, sina, 0.0f32, 0.0f32),
+        Vec4.new(-sina, cosa, 0.0f32, 0.0f32),
+        Vec4.Z,
+        Vec4.W
+    )
+}
+
+pub fn Mat4.from_mat3(m: Mat3) -> Mat4 {
+    Mat4.from_cols(
+        Vec4.new(m.x_axis.x, m.x_axis.y, m.x_axis.z, 0.0f32),
+        Vec4.new(m.y_axis.x, m.y_axis.y, m.y_axis.z, 0.0f32),
+        Vec4.new(m.z_axis.x, m.z_axis.y, m.z_axis.z, 0.0f32),
+        Vec4.W
+    )
+}
+
+pub fn Mat4.from_quat(q: Quat) -> Mat4 {
+    let (x_axis, y_axis, z_axis) = m_quat_to_axes(q)
+    Mat4.from_cols(
+        Vec4.new(x_axis.x, x_axis.y, x_axis.z, 0.0f32),
+        Vec4.new(y_axis.x, y_axis.y, y_axis.z, 0.0f32),
+        Vec4.new(z_axis.x, z_axis.y, z_axis.z, 0.0f32),
+        Vec4.W
+    )
+}
+
+pub fn Mat4.from_rotation_translation(q: Quat, translation: Vec3) -> Mat4 {
+    let (x_axis, y_axis, z_axis) = m_quat_to_axes(q)
+    Mat4.from_cols(
+        Vec4.new(x_axis.x, x_axis.y, x_axis.z, 0.0f32),
+        Vec4.new(y_axis.x, y_axis.y, y_axis.z, 0.0f32),
+        Vec4.new(z_axis.x, z_axis.y, z_axis.z, 0.0f32),
+        Vec4.new(translation.x, translation.y, translation.z, 1.0f32)
+    )
+}
+
+pub fn Mat4.from_scale_rotation_translation(scale: Vec3, q: Quat, translation: Vec3) -> Mat4 {
+    let (x_axis, y_axis, z_axis) = m_quat_to_axes(q)
+    let xs = x_axis.scale(scale.x)
+    let ys = y_axis.scale(scale.y)
+    let zs = z_axis.scale(scale.z)
+    Mat4.from_cols(
+        Vec4.new(xs.x, xs.y, xs.z, 0.0f32),
+        Vec4.new(ys.x, ys.y, ys.z, 0.0f32),
+        Vec4.new(zs.x, zs.y, zs.z, 0.0f32),
+        Vec4.new(translation.x, translation.y, translation.z, 1.0f32)
+    )
+}
+
+pub fn Mat4.is_finite(m: Mat4) -> bool {
+    m.x_axis.is_finite() && m.y_axis.is_finite() && m.z_axis.is_finite() && m.w_axis.is_finite()
+}
+
+pub fn Mat4.mul_vec4(m: Mat4, rhs: Vec4) -> Vec4 {
+    let res = m.x_axis.scale(rhs.x)
+    res = res.add(m.y_axis.scale(rhs.y))
+    res = res.add(m.z_axis.scale(rhs.z))
+    res.add(m.w_axis.scale(rhs.w))
+}
+
+pub fn Mat4.transform_point3(m: Mat4, p: Vec3) -> Vec3 {
+    let res = m.x_axis.scale(p.x)
+    res = m.y_axis.scale(p.y).add(res)
+    res = m.z_axis.scale(p.z).add(res)
+    let res = m.w_axis.add(res)
+    res.xyz()
+}
+
+pub fn Mat4.transform_vector3(m: Mat4, v: Vec3) -> Vec3 {
+    let res = m.x_axis.scale(v.x)
+    res = m.y_axis.scale(v.y).add(res)
+    let res = m.z_axis.scale(v.z).add(res)
+    res.xyz()
+}
+
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    Mat4.from_cols(
+        a.mul_vec4(b.x_axis),
+        a.mul_vec4(b.y_axis),
+        a.mul_vec4(b.z_axis),
+        a.mul_vec4(b.w_axis)
+    )
+}
+
+pub fn Mat4.add(a: Mat4, b: Mat4) -> Mat4 {
+    Mat4.from_cols(
+        a.x_axis.add(b.x_axis),
+        a.y_axis.add(b.y_axis),
+        a.z_axis.add(b.z_axis),
+        a.w_axis.add(b.w_axis)
+    )
+}
+
+pub fn Mat4.sub(a: Mat4, b: Mat4) -> Mat4 {
+    Mat4.from_cols(
+        a.x_axis.sub(b.x_axis),
+        a.y_axis.sub(b.y_axis),
+        a.z_axis.sub(b.z_axis),
+        a.w_axis.sub(b.w_axis)
+    )
+}
+
+pub fn Mat4.scale(a: Mat4, s: f32) -> Mat4 {
+    Mat4.from_cols(a.x_axis.scale(s), a.y_axis.scale(s), a.z_axis.scale(s), a.w_axis.scale(s))
+}
+
+pub fn Mat4.transpose(m: Mat4) -> Mat4 {
+    Mat4 {
+        x_axis: Vec4.new(m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x)
+        y_axis: Vec4.new(m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y)
+        z_axis: Vec4.new(m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z)
+        w_axis: Vec4.new(m.x_axis.w, m.y_axis.w, m.z_axis.w, m.w_axis.w)
+    }
+}
+
+pub fn Mat4.determinant(m: Mat4) -> f32 {
+    let (m00, m01, m02, m03) = (m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w)
+    let (m10, m11, m12, m13) = (m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w)
+    let (m20, m21, m22, m23) = (m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w)
+    let (m30, m31, m32, m33) = (m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w)
+
+    let a2323 = m22 * m33 - m23 * m32
+    let a1323 = m21 * m33 - m23 * m31
+    let a1223 = m21 * m32 - m22 * m31
+    let a0323 = m20 * m33 - m23 * m30
+    let a0223 = m20 * m32 - m22 * m30
+    let a0123 = m20 * m31 - m21 * m30
+
+    m00 * (m11 * a2323 - m12 * a1323 + m13 * a1223)
+        - m01 * (m10 * a2323 - m12 * a0323 + m13 * a0223)
+        + m02 * (m10 * a1323 - m11 * a0323 + m13 * a0123)
+        - m03 * (m10 * a1223 - m11 * a0223 + m12 * a0123)
+}
+
+pub fn Mat4.inverse(m: Mat4) -> Mat4 {
+    let (m00, m01, m02, m03) = (m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w)
+    let (m10, m11, m12, m13) = (m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w)
+    let (m20, m21, m22, m23) = (m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w)
+    let (m30, m31, m32, m33) = (m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w)
+
+    let coef00 = m22 * m33 - m32 * m23
+    let coef02 = m12 * m33 - m32 * m13
+    let coef03 = m12 * m23 - m22 * m13
+
+    let coef04 = m21 * m33 - m31 * m23
+    let coef06 = m11 * m33 - m31 * m13
+    let coef07 = m11 * m23 - m21 * m13
+
+    let coef08 = m21 * m32 - m31 * m22
+    let coef10 = m11 * m32 - m31 * m12
+    let coef11 = m11 * m22 - m21 * m12
+
+    let coef12 = m20 * m33 - m30 * m23
+    let coef14 = m10 * m33 - m30 * m13
+    let coef15 = m10 * m23 - m20 * m13
+
+    let coef16 = m20 * m32 - m30 * m22
+    let coef18 = m10 * m32 - m30 * m12
+    let coef19 = m10 * m22 - m20 * m12
+
+    let coef20 = m20 * m31 - m30 * m21
+    let coef22 = m10 * m31 - m30 * m11
+    let coef23 = m10 * m21 - m20 * m11
+
+    let fac0 = Vec4.new(coef00, coef00, coef02, coef03)
+    let fac1 = Vec4.new(coef04, coef04, coef06, coef07)
+    let fac2 = Vec4.new(coef08, coef08, coef10, coef11)
+    let fac3 = Vec4.new(coef12, coef12, coef14, coef15)
+    let fac4 = Vec4.new(coef16, coef16, coef18, coef19)
+    let fac5 = Vec4.new(coef20, coef20, coef22, coef23)
+
+    let vec0 = Vec4.new(m10, m00, m00, m00)
+    let vec1 = Vec4.new(m11, m01, m01, m01)
+    let vec2 = Vec4.new(m12, m02, m02, m02)
+    let vec3 = Vec4.new(m13, m03, m03, m03)
+
+    let inv0 = vec1.mul(fac0).sub(vec2.mul(fac1)).add(vec3.mul(fac2))
+    let inv1 = vec0.mul(fac0).sub(vec2.mul(fac3)).add(vec3.mul(fac4))
+    let inv2 = vec0.mul(fac1).sub(vec1.mul(fac3)).add(vec3.mul(fac5))
+    let inv3 = vec0.mul(fac2).sub(vec1.mul(fac4)).add(vec2.mul(fac5))
+
+    let sign_a = Vec4.new(1.0f32, -1.0f32, 1.0f32, -1.0f32)
+    let sign_b = Vec4.new(-1.0f32, 1.0f32, -1.0f32, 1.0f32)
+
+    let inverse = Mat4.from_cols(
+        inv0.mul(sign_a),
+        inv1.mul(sign_b),
+        inv2.mul(sign_a),
+        inv3.mul(sign_b)
+    )
+
+    let col0 = Vec4.new(
+        inverse.x_axis.x,
+        inverse.y_axis.x,
+        inverse.z_axis.x,
+        inverse.w_axis.x
+    )
+
+    let dot0 = m.x_axis.mul(col0)
+    let dot1 = dot0.x + dot0.y + dot0.z + dot0.w
+    let rcp_det = 1.0f32 / dot1
+    inverse.scale(rcp_det)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Quat {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+pub const Quat.ZERO: Quat = Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+pub const Quat.IDENTITY: Quat = Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+
+pub fn Quat.new(x: f32, y: f32, z: f32, w: f32) -> Quat {
+    Quat { x, y, z, w }
+}
+
+pub fn Quat.from_xyzw(x: f32, y: f32, z: f32, w: f32) -> Quat {
+    Quat { x, y, z, w }
+}
+
+pub fn Quat.from_array(a: [f32; 4]) -> Quat {
+    Quat { x: a[0u64], y: a[1u64], z: a[2u64], w: a[3u64] }
+}
+
+pub fn Quat.to_array(q: Quat) -> [f32; 4] {
+    [q.x, q.y, q.z, q.w]
+}
+
+pub fn Quat.from_vec4(v: Vec4) -> Quat {
+    Quat { x: v.x, y: v.y, z: v.z, w: v.w }
+}
+
+pub fn Quat.to_vec4(q: Quat) -> Vec4 {
+    Vec4 { x: q.x, y: q.y, z: q.z, w: q.w }
+}
+
+pub fn Quat.from_axis_angle(axis: Vec3, angle: f32) -> Quat {
+    let sc = std.f32.sin_cos(angle * 0.5f32)
+    let s = sc.0
+    let c = sc.1
+    let v = axis.scale(s)
+    Quat { x: v.x, y: v.y, z: v.z, w: c }
+}
+
+pub fn Quat.from_rotation_x(angle: f32) -> Quat {
+    let sc = std.f32.sin_cos(angle * 0.5f32)
+    Quat { x: sc.0, y: 0.0f32, z: 0.0f32, w: sc.1 }
+}
+
+pub fn Quat.from_rotation_y(angle: f32) -> Quat {
+    let sc = std.f32.sin_cos(angle * 0.5f32)
+    Quat { x: 0.0f32, y: sc.0, z: 0.0f32, w: sc.1 }
+}
+
+pub fn Quat.from_rotation_z(angle: f32) -> Quat {
+    let sc = std.f32.sin_cos(angle * 0.5f32)
+    Quat { x: 0.0f32, y: 0.0f32, z: sc.0, w: sc.1 }
+}
+
+pub fn Quat.add(a: Quat, b: Quat) -> Quat {
+    Quat { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w }
+}
+
+pub fn Quat.sub(a: Quat, b: Quat) -> Quat {
+    Quat { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w }
+}
+
+pub fn Quat.neg(q: Quat) -> Quat {
+    Quat { x: -q.x, y: -q.y, z: -q.z, w: -q.w }
+}
+
+pub fn Quat.scale(q: Quat, s: f32) -> Quat {
+    Quat { x: q.x * s, y: q.y * s, z: q.z * s, w: q.w * s }
+}
+
+pub fn Quat.conjugate(q: Quat) -> Quat {
+    Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+pub fn Quat.inverse(q: Quat) -> Quat {
+    q.conjugate()
+}
+
+pub fn Quat.dot(a: Quat, b: Quat) -> f32 {
+    (a.x * b.x) + (a.y * b.y) + (a.z * b.z) + (a.w * b.w)
+}
+
+pub fn Quat.length_squared(q: Quat) -> f32 {
+    q.dot(q)
+}
+
+pub fn Quat.length(q: Quat) -> f32 {
+    std.f32.sqrt(q.length_squared())
+}
+
+pub fn Quat.length_sq(q: Quat) -> f32 {
+    q.length_squared()
+}
+
+pub fn Quat.length_recip(q: Quat) -> f32 {
+    1.0f32 / q.length()
+}
+
+pub fn Quat.normalize(q: Quat) -> Quat {
+    q.scale(1.0f32 / q.length())
+}
+
+pub fn Quat.normalized(q: Quat) -> Quat {
+    q.normalize()
+}
+
+pub fn Quat.is_finite(q: Quat) -> bool {
+    std.f32.is_finite(q.x)
+        && std.f32.is_finite(q.y)
+        && std.f32.is_finite(q.z)
+        && std.f32.is_finite(q.w)
+}
+
+pub fn Quat.is_nan(q: Quat) -> bool {
+    std.f32.is_nan(q.x) || std.f32.is_nan(q.y) || std.f32.is_nan(q.z) || std.f32.is_nan(q.w)
+}
+
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+
+pub fn Quat.mul_vec3(q: Quat, rhs: Vec3) -> Vec3 {
+    let w = q.w
+    let b = Vec3.new(q.x, q.y, q.z)
+    let b2 = b.dot(b)
+    rhs.mul(Vec3.splat(w * w - b2))
+        .add(b.scale(rhs.dot(b) * 2.0f32))
+        .add(b.cross(rhs).scale(w * 2.0f32))
+}
+
+pub fn Quat.rotate_vec3(q: Quat, v: Vec3) -> Vec3 {
+    q.mul_vec3(v)
+}
+
+pub fn Quat.to_mat3(q: Quat) -> Mat3 {
+    Mat3.from_quat(q)
+}
+
+pub fn Quat.to_mat4(q: Quat) -> Mat4 {
+    Mat4.from_quat(q)
+}
+
+pub fn f32_next_up(x: f32) -> f32 {
+    let bits = std.f32.to_bits(x)
+    if std.f32.is_nan(x) || bits == 0x7f800000u32 {
+        return x
+    }
+    let abs = bits & 0x7fffffffu32
+    let next_bits = if abs == 0u32 {
+        1u32
+    } else if bits == abs {
+        std.u32.wrapping_add(bits, 1u32)
+    } else {
+        std.u32.wrapping_sub(bits, 1u32)
+    }
+    std.f32.from_bits(next_bits)
+}
+
+pub fn f32_next_down(x: f32) -> f32 {
+    let bits = std.f32.to_bits(x)
+    if std.f32.is_nan(x) || bits == 0xff800000u32 {
+        return x
+    }
+    let abs = bits & 0x7fffffffu32
+    let next_bits = if abs == 0u32 {
+        bits | 0x80000001u32
+    } else if bits != abs {
+        std.u32.wrapping_add(bits, 1u32)
+    } else {
+        std.u32.wrapping_sub(bits, 1u32)
+    }
+    std.f32.from_bits(next_bits)
+}
+
+pub fn f32_order_key(x: f32) -> u32 {
+    let bits = std.f32.to_bits(x)
+    if (bits & 0x80000000u32) == 0u32 {
+        bits ^ 0x80000000u32
+    } else {
+        ~bits
+    }
+}
+
+pub fn f32_total_cmp(a: f32, b: f32) -> std.Ordering {
+    let ka = f32_order_key(a)
+    let kb = f32_order_key(b)
+    if ka < kb {
+        std.Ordering.Less
+    } else if ka > kb {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+pub fn chk_add_u64(a: u64, b: u64, what: str) -> u64 fails { Error } {
+    if b > 0xffffffffffffffffu64 - a {
+        fail err("${what} overflows u64")
+    }
+    a + b
+}
+
+pub fn chk_mul_u64(a: u64, b: u64, what: str) -> u64 fails { Error } {
+    if a != 0u64 && b > 0xffffffffffffffffu64 / a {
+        fail err("${what} overflows u64")
+    }
+    a * b
+}
+
+pub fn chk_pow_u64(base: u64, exp: u32, what: str) -> u64 fails { Error } {
+    let result = 1u64
+    let i = 0u32
+    while i < exp {
+        result = chk_mul_u64(result, base, what)?
+        i = i + 1u32
+    }
+    result
+}
+
+pub fn to_u32(v: u64, what: str) -> u32 fails { Error } {
+    if v > 0xffffffffu64 {
+        fail err("${what} overflows u32")
+    }
+    v.to_u32()
+}
+
+pub fn to_u16(v: u32, what: str) -> u16 fails { Error } {
+    if v > 0xffffu32 {
+        fail err("${what} overflows u16")
+    }
+    v.to_u16()
+}
+
+pub fn edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+pub fn dir_edge_key(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32u64) | b.to_u64()
+}
+
+pub fn blake3_hex(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+pub fn wrap_slang_ubo(prog: graphics.shaders.ComputeProgram, words: u32) -> str fails { Error } {
+    let args: Vec<str> = []
+    let decls: Vec<str> = []
+    decls.push("struct PrParams {\n")
+    let k = 0u64
+    let n = words.to_u64()
+    while k < n {
+        decls.push("    uint p${k};\n")
+        args.push("pr_params.p${k}")
+        k = k + 1u64
+    }
+    decls.push("};\n")
+    decls.push("[[vk::binding(0, 0)]] ConstantBuffer<PrParams> pr_params : register(b0, space0);\n")
+    let sl = try {
+        prog.slang("cs_main", args)?
+    } catch {
+        graphics.shaders.MissingInput { .. } => fail err("shader is missing a uniform input")
+    }
+    let source = std.text.join(decls, "")
+    source.push(sl.source)
+    source
+}
+
+pub fn extent_2d(count: u64, wg: u32, max_dim: u32) -> (u32, u32) fails { Error } {
+    if wg == 0u32 {
+        fail err("workgroup size is zero")
+    }
+    if max_dim == 0u32 {
+        fail err("max workgroups per dimension is zero")
+    }
+    if count > 0xffffffffu64 {
+        fail err("vertex count overflows u32")
+    }
+    let w = wg.to_u64()
+    let groups = count / w + (if count % w != 0u64 { 1u64 } else { 0u64 })
+    if groups == 0u64 {
+        return (0u32, 0u32)
+    }
+    let m = max_dim.to_u64()
+    let x = if groups < m { groups.to_u32() } else { max_dim }
+    let gx = x.to_u64()
+    let z = groups / gx + (if groups % gx != 0u64 { 1u64 } else { 0u64 })
+    if z > m {
+        fail err("dispatch exceeds adapter limits")
+    }
+    (x, z.to_u32())
+}

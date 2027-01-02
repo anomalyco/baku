@@ -1,0 +1,1190 @@
+namespace ba_snow_gpu
+
+// Renderable airborne snow geometry and powder mist grid.
+// Mirrors crates/ba-snow-gpu/src/crystal.rs production code exactly:
+// five template kinds x twelve variants x three LODs, SplitMix64 variant
+// selection, fragment ice-core radius capping, minimum pixel radius growth,
+// shade attributes, and mass-conserving powder mist density grid.
+
+priv const cry_VARIANTS: u64 = 12u64
+priv const cry_LODS: u64 = 3u64
+priv const cry_KINDS: u64 = 5u64
+priv const cry_TEMPLATE_COUNT: u64 = 180u64
+priv const cry_MIN_PIXEL_RADIUS: f32 = 0.55f32
+priv const cry_LOD_FINE_PX: f32 = 10.0f32
+priv const cry_LOD_MEDIUM_PX: f32 = 2.2f32
+priv const cry_THINNESS: [f32; 5] = [0.9f32, 0.7f32, 0.15f32, 0.8f32, 0.4f32]
+priv const cry_ICE_DENSITY: f32 = 917.0f32
+priv const cry_FRAC_PI_3: f32 = 1.0471976f32
+priv const cry_DEND_RIM_T: f32 = 0.010f32
+priv const cry_DEND_RIDGE_T: f32 = 0.015f32
+priv const cry_DEND_ARM_T: f32 = 0.013f32
+
+/// One frame's airborne snow baked into a single indexed triangle mesh.
+@derive(Eq)
+pub struct AirMesh {
+    pub positions: Vec<[f32; 3]> = Vec.new<[f32; 3]>(),
+    pub normals: Vec<[f32; 3]> = Vec.new<[f32; 3]>(),
+    pub indices: Vec<u32> = Vec.new<u32>(),
+    pub velocities: Vec<[f32; 3]> = Vec.new<[f32; 3]>(),
+    pub shade: Vec<[f32; 4]> = Vec.new<[f32; 4]>(),
+}
+
+pub fn AirMesh.default() -> AirMesh {
+    AirMesh {
+        positions: Vec.new<[f32; 3]>(),
+        normals: Vec.new<[f32; 3]>(),
+        indices: Vec.new<u32>(),
+        velocities: Vec.new<[f32; 3]>(),
+        shade: Vec.new<[f32; 4]>(),
+    }
+}
+
+/// Volumetric powder cloud on a regular grid.
+@derive(Eq)
+pub struct Mist {
+    pub dims: [u32; 3] = [0u32, 0u32, 0u32],
+    pub origin: [f32; 3] = [0.0f32, 0.0f32, 0.0f32],
+    pub cell: f32 = 0.0f32,
+    /// kg/m3.
+    pub density: Vec<f32> = Vec.new<f32>(),
+    pub velocity: Vec<[f32; 3]> = Vec.new<[f32; 3]>(),
+}
+
+priv struct cry_Template {
+    pub pos: Vec<[f32; 3]>,
+    pub nrm: Vec<[f32; 3]>,
+    pub idx: Vec<u32>,
+}
+
+/// Reusable cache of all 180 air crystal templates.
+pub struct CrystalTemplates {
+    priv entries: Vec<cry_Template>,
+}
+
+@derive(Copy)
+priv struct cry_Splat {
+    pub density: f32,
+    pub momentum: [f32; 3],
+}
+
+priv struct cry_Prep {
+    pub lods: Vec<u8>,
+    pub variants: Vec<u8>,
+    pub scales: Vec<f32>,
+    pub randoms: Vec<f32>,
+    pub rotations: Vec<[f32; 4]>,
+    pub slots: Vec<u32>,
+}
+
+priv struct cry_Builder {
+    pub pos: Vec<[f32; 3]>,
+    pub idx: Vec<u32>,
+}
+
+@derive(Copy)
+priv struct cry_Rng {
+    pub state: u64,
+}
+
+priv fn cry_splat_zero() -> cry_Splat {
+    cry_Splat {
+        density: 0.0f32,
+        momentum: [0.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+priv fn cry_check_finite3(v: [f32; 3]) -> bool {
+    std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2])
+}
+
+priv fn cry_check_finite4(v: [f32; 4]) -> bool {
+    std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2]) && std.f32.is_finite(v[3])
+}
+
+priv fn cry_normalize_v3(v: [f32; 3]) -> [f32; 3] {
+    let inv: f32 = 1.0f32 / std.f32.sqrt(v3_len_sq(v))
+    v3_scale(v, inv)
+}
+
+// ---------------------------------------------------------------------------
+// SplitMix64 RNG and flake hashing
+// ---------------------------------------------------------------------------
+
+priv fn cry_Rng.new(seed: u64) -> cry_Rng {
+    cry_Rng {
+        state: seed,
+    }
+}
+
+priv fn cry_Rng.next_u64(mut r: cry_Rng) -> u64 {
+    r.state = r.state.wrapping_add(0x9e3779b97f4a7c15u64)
+    let z0: u64 = r.state
+    let z1: u64 = (z0 ^ (z0 >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    let z2: u64 = (z1 ^ (z1 >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    z2 ^ (z2 >> 31u64)
+}
+
+priv fn cry_Rng.next_u32(mut r: cry_Rng) -> u32 {
+    (r.next_u64() >> 32u64).to_u32()
+}
+
+priv fn cry_Rng.unit(mut r: cry_Rng) -> f32 {
+    (r.next_u32() >> 8u32).to_f32() / 16777216.0f32
+}
+
+priv fn cry_Rng.range(mut r: cry_Rng, lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * r.unit()
+}
+
+priv fn cry_Rng.int(mut r: cry_Rng, n: u32) -> u32 {
+    r.next_u32() % n
+}
+
+@overflow(wrap)
+priv fn cry_variant_seed(kind: u64, variant: u64, lod: u64) -> u64 {
+    let x0: u64 = 0xd1b54a32d192ed03u64 ^ (kind << 40u64) ^ (variant << 16u64) ^ lod
+    let x1: u64 = (x0 ^ (x0 >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    let x2: u64 = (x1 ^ (x1 >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    x2 ^ (x2 >> 31u64)
+}
+
+@overflow(wrap)
+priv fn cry_mix_flake(id: u32, seed: u32) -> u32 {
+    let h0: u32 = seed.wrapping_mul(0x9e3779b9u32).wrapping_add(id.wrapping_mul(0x85ebca6bu32)).wrapping_add(0xc2b2ae35u32)
+    let h1: u32 = h0 ^ (h0 >> 16u32)
+    let h2: u32 = h1.wrapping_mul(0x7feb352du32)
+    let h3: u32 = h2 ^ (h2 >> 15u32)
+    let h4: u32 = h3.wrapping_mul(0x846ca68bu32)
+    h4 ^ (h4 >> 16u32)
+}
+
+// Clods use the irregular powder template, with their own spin, radius
+// and velocities. Only fine spray participates in the mist density grid.
+priv fn cry_template_kind(kind: u32) -> u64 {
+    if kind == 5u32 {
+        4u64
+    } else {
+        kind.to_u64()
+    }
+}
+
+priv fn cry_random_quat(mut rng: cry_Rng) -> [f32; 4] {
+    let u1: f32 = rng.unit()
+    let u2: f32 = rng.unit()
+    let u3: f32 = rng.unit()
+    let r1: f32 = std.f32.sqrt(1.0f32 - u1)
+    let r2: f32 = std.f32.sqrt(u1)
+    let t1: f32 = std.f32.TAU * u2
+    let t2: f32 = std.f32.TAU * u3
+    quat_normalize([
+        r1 * std.f32.sin(t1),
+        r1 * std.f32.cos(t1),
+        r2 * std.f32.sin(t2),
+        r2 * std.f32.cos(t2),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Template builder
+// ---------------------------------------------------------------------------
+
+priv fn cry_Builder.new() -> cry_Builder {
+    cry_Builder {
+        pos: Vec.new<[f32; 3]>(),
+        idx: Vec.new<u32>(),
+    }
+}
+
+priv fn cry_Builder.vertex(mut b: cry_Builder, p: [f32; 3]) -> u32 {
+    let id: u32 = b.pos.len().to_u32()
+    b.pos.push(p)
+    id
+}
+
+priv fn cry_Builder.tri(mut b: cry_Builder, a: u32, bv: u32, c: u32, inside: [f32; 3]) {
+    let pa: [f32; 3] = b.pos[a.to_u64()]
+    let pb: [f32; 3] = b.pos[bv.to_u64()]
+    let pc: [f32; 3] = b.pos[c.to_u64()]
+    let n: [f32; 3] = v3_cross(v3_sub(pb, pa), v3_sub(pc, pa))
+    let center: [f32; 3] = v3_div(v3_add(v3_add(pa, pb), pc), 3.0f32)
+    if v3_dot(n, v3_sub(center, inside)) < 0.0f32 {
+        b.idx.push(a)
+        b.idx.push(c)
+        b.idx.push(bv)
+    } else {
+        b.idx.push(a)
+        b.idx.push(bv)
+        b.idx.push(c)
+    }
+}
+
+priv fn cry_Builder.quad(mut b: cry_Builder, a: u32, bv: u32, c: u32, d: u32, inside: [f32; 3]) {
+    b.tri(a, bv, c, inside)
+    b.tri(a, c, d, inside)
+}
+
+priv fn cry_Builder.beam(
+    mut b: cry_Builder,
+    start: [f32; 2],
+    dir: [f32; 2],
+    length: f32,
+    w0: f32,
+    w1: f32,
+    t: f32,
+) {
+    let d: [f32; 3] = [dir[0], dir[1], 0.0f32]
+    let side: [f32; 3] = [-dir[1], dir[0], 0.0f32]
+    let root: [f32; 3] = [start[0], start[1], 0.0f32]
+    let tip: [f32; 3] = v3_add(root, v3_scale(d, length))
+    let up: [f32; 3] = [0.0f32, 0.0f32, t]
+    let sw0: [f32; 3] = v3_scale(side, w0)
+    let sw1: [f32; 3] = v3_scale(side, w1)
+    let pts: [[f32; 3]; 8] = [
+        v3_add(v3_add(root, sw0), up),
+        v3_add(v3_sub(root, sw0), up),
+        v3_add(v3_sub(tip, sw1), up),
+        v3_add(v3_add(tip, sw1), up),
+        v3_sub(v3_add(root, sw0), up),
+        v3_sub(v3_sub(root, sw0), up),
+        v3_sub(v3_sub(tip, sw1), up),
+        v3_sub(v3_add(tip, sw1), up),
+    ]
+    let sum: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let j: u64 = 0u64
+    while j < 8u64 {
+        sum = v3_add(sum, pts[j])
+        j += 1u64
+    }
+    let inside: [f32; 3] = v3_div(sum, 8.0f32)
+    let ids: [u32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    j = 0u64
+    while j < 8u64 {
+        ids[j] = b.vertex(pts[j])
+        j += 1u64
+    }
+    b.quad(ids[0], ids[1], ids[2], ids[3], inside)
+    b.quad(ids[4], ids[5], ids[6], ids[7], inside)
+    b.quad(ids[0], ids[3], ids[7], ids[4], inside)
+    b.quad(ids[1], ids[5], ids[6], ids[2], inside)
+    b.quad(ids[0], ids[4], ids[5], ids[1], inside)
+    b.quad(ids[3], ids[2], ids[6], ids[7], inside)
+}
+
+priv fn cry_Builder.finish(move b: cry_Builder) -> cry_Template {
+    let max_r: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < b.pos.len() {
+        let l: f32 = v3_len(b.pos[i])
+        max_r = std.f32.max(max_r, l)
+        i += 1u64
+    }
+    let inv: f32 = 1.0f32 / max_r
+    let pos: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(b.pos.len())
+    i = 0u64
+    while i < b.pos.len() {
+        pos.push(v3_scale(b.pos[i], inv))
+        i += 1u64
+    }
+    let nrm: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(pos.len(), [0.0f32, 0.0f32, 0.0f32])
+    let k: u64 = 0u64
+    while k < b.idx.len() {
+        let a: u64 = b.idx[k].to_u64()
+        let bb: u64 = b.idx[k + 1u64].to_u64()
+        let c: u64 = b.idx[k + 2u64].to_u64()
+        let n: [f32; 3] = v3_cross(v3_sub(pos[bb], pos[a]), v3_sub(pos[c], pos[a]))
+        nrm[a] = v3_add(nrm[a], n)
+        nrm[bb] = v3_add(nrm[bb], n)
+        nrm[c] = v3_add(nrm[c], n)
+        k += 3u64
+    }
+    let j: u64 = 0u64
+    while j < nrm.len() {
+        let n: [f32; 3] = nrm[j]
+        let l: f32 = v3_len(n)
+        if l > 0.0f32 {
+            nrm[j] = v3_div(n, l)
+        } else {
+            nrm[j] = [0.0f32, 0.0f32, 0.0f32]
+        }
+        j += 1u64
+    }
+    cry_Template {
+        pos: move pos,
+        nrm: move nrm,
+        idx: move b.idx,
+    }
+}
+
+priv fn cry_ring(mut b: cry_Builder, n: u64, radius: f32, z: f32, phase: f32) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.with_capacity<u32>(n)
+    let k: u64 = 0u64
+    while k < n {
+        let kf: f32 = k.to_f32()
+        let nf: f32 = n.to_f32()
+        let angle: f32 = phase + (std.f32.TAU * kf) / nf
+        let id: u32 = b.vertex([radius * std.f32.cos(angle), radius * std.f32.sin(angle), z])
+        ids.push(id)
+        k += 1u64
+    }
+    ids
+}
+
+priv fn cry_band(mut b: cry_Builder, lower: [u32], upper: [u32], inside: [f32; 3]) {
+    let n: u64 = lower.len()
+    let k: u64 = 0u64
+    while k < n {
+        let k1: u64 = (k + 1u64) % n
+        b.quad(lower[k], lower[k1], upper[k1], upper[k], inside)
+        k += 1u64
+    }
+}
+
+priv fn cry_cap(mut b: cry_Builder, rim: [u32], center: [f32; 3], inside: [f32; 3]) {
+    let c: u32 = b.vertex(center)
+    let n: u64 = rim.len()
+    let k: u64 = 0u64
+    while k < n {
+        let k1: u64 = (k + 1u64) % n
+        b.tri(c, rim[k], rim[k1], inside)
+        k += 1u64
+    }
+}
+
+priv fn cry_central_hex(mut b: cry_Builder, radius: f32, phase: f32) {
+    let top: Vec<u32> = cry_ring(mut b, 6u64, radius, cry_DEND_RIM_T, phase)
+    let bottom: Vec<u32> = cry_ring(mut b, 6u64, radius, -cry_DEND_RIM_T, phase)
+    let inside: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    cry_band(mut b, bottom.view_of(), top.view_of(), inside)
+    cry_cap(mut b, top.view_of(), [0.0f32, 0.0f32, cry_DEND_RIDGE_T], inside)
+    cry_cap(mut b, bottom.view_of(), [0.0f32, 0.0f32, -cry_DEND_RIDGE_T], inside)
+}
+
+priv fn cry_dendrite_template(lod: u64, mut rng: cry_Rng) -> cry_Builder {
+    let b: cry_Builder = cry_Builder.new()
+    let phase: f32 = rng.range(0.0f32, std.f32.TAU)
+    if lod == 0u64 {
+        cry_central_hex(mut b, 0.16f32, phase)
+        let pairs: u64 = 2u64 + rng.int(3u32).to_u64()
+        let branches: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(pairs)
+        let j: u64 = 0u64
+        while j < pairs {
+            let frac: f32 = j.to_f32() / pairs.to_f32()
+            let start: f32 = 0.36f32 + 0.42f32 * frac + rng.range(-0.02f32, 0.02f32)
+            let length: f32 = std.f32.max(0.34f32 - 0.05f32 * j.to_f32() + rng.range(-0.02f32, 0.02f32), 0.12f32)
+            branches.push([start, length])
+            j += 1u64
+        }
+        let k: u64 = 0u64
+        while k < 6u64 {
+            let arm: f32 = phase + k.to_f32() * cry_FRAC_PI_3
+            let dir: [f32; 2] = [std.f32.cos(arm), std.f32.sin(arm)]
+            b.beam([dir[0] * 0.10f32, dir[1] * 0.10f32], dir, 0.90f32, 0.055f32, 0.012f32, cry_DEND_ARM_T)
+            let bi: u64 = 0u64
+            while bi < branches.len() {
+                let br: [f32; 2] = branches[bi]
+                let start: f32 = br[0]
+                let length: f32 = br[1]
+                let root: [f32; 2] = [dir[0] * start, dir[1] * start]
+                let signs: [f32; 2] = [-1.0f32, 1.0f32]
+                let si: u64 = 0u64
+                while si < 2u64 {
+                    let sign: f32 = signs[si]
+                    let angle: f32 = arm + sign * cry_FRAC_PI_3
+                    b.beam(root, [std.f32.cos(angle), std.f32.sin(angle)], length, 0.032f32, 0.009f32, cry_DEND_ARM_T)
+                    si += 1u64
+                }
+                bi += 1u64
+            }
+            k += 1u64
+        }
+    } else if lod == 1u64 {
+        cry_central_hex(mut b, 0.16f32, phase)
+        let k: u64 = 0u64
+        while k < 6u64 {
+            let arm: f32 = phase + k.to_f32() * cry_FRAC_PI_3
+            let dir: [f32; 2] = [std.f32.cos(arm), std.f32.sin(arm)]
+            b.beam([dir[0] * 0.10f32, dir[1] * 0.10f32], dir, 0.90f32, 0.055f32, 0.012f32, cry_DEND_ARM_T)
+            k += 1u64
+        }
+    } else {
+        let rim: Vec<u32> = cry_ring(mut b, 6u64, 1.0f32, 0.0f32, phase)
+        let inside: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        cry_cap(mut b, rim.view_of(), [0.0f32, 0.0f32, cry_DEND_RIDGE_T], inside)
+        cry_cap(mut b, rim.view_of(), [0.0f32, 0.0f32, -cry_DEND_RIDGE_T], inside)
+    }
+    b
+}
+
+priv fn cry_plate_template(lod: u64, mut rng: cry_Rng) -> cry_Builder {
+    let b: cry_Builder = cry_Builder.new()
+    let phase: f32 = rng.range(0.0f32, std.f32.TAU)
+    let inside: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    if lod == 0u64 {
+        let r0: Vec<u32> = cry_ring(mut b, 6u64, 0.40f32, -0.40f32, phase)
+        let r1: Vec<u32> = cry_ring(mut b, 6u64, 0.78f32, -0.30f32, phase)
+        let r2: Vec<u32> = cry_ring(mut b, 6u64, 1.00f32, -0.15f32, phase)
+        let r3: Vec<u32> = cry_ring(mut b, 6u64, 1.04f32, 0.00f32, phase)
+        let r4: Vec<u32> = cry_ring(mut b, 6u64, 1.00f32, 0.15f32, phase)
+        let r5: Vec<u32> = cry_ring(mut b, 6u64, 0.78f32, 0.30f32, phase)
+        cry_band(mut b, r0.view_of(), r1.view_of(), inside)
+        cry_band(mut b, r1.view_of(), r2.view_of(), inside)
+        cry_band(mut b, r2.view_of(), r3.view_of(), inside)
+        cry_band(mut b, r3.view_of(), r4.view_of(), inside)
+        cry_band(mut b, r4.view_of(), r5.view_of(), inside)
+        cry_cap(mut b, r0.view_of(), [0.0f32, 0.0f32, -0.43f32], inside)
+        cry_cap(mut b, r5.view_of(), [0.0f32, 0.0f32, 0.43f32], inside)
+    } else if lod == 1u64 {
+        let lo: Vec<u32> = cry_ring(mut b, 6u64, 0.80f32, -0.28f32, phase)
+        let hi: Vec<u32> = cry_ring(mut b, 6u64, 0.80f32, 0.28f32, phase)
+        cry_band(mut b, lo.view_of(), hi.view_of(), inside)
+        cry_cap(mut b, lo.view_of(), [0.0f32, 0.0f32, -0.36f32], inside)
+        cry_cap(mut b, hi.view_of(), [0.0f32, 0.0f32, 0.36f32], inside)
+    } else {
+        let rim: Vec<u32> = cry_ring(mut b, 6u64, 1.0f32, 0.0f32, phase)
+        cry_cap(mut b, rim.view_of(), [0.0f32, 0.0f32, 0.20f32], inside)
+        cry_cap(mut b, rim.view_of(), [0.0f32, 0.0f32, -0.20f32], inside)
+    }
+    b
+}
+
+priv fn cry_icosahedron() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let phi: f32 = (1.0f32 + std.f32.sqrt(5.0f32)) / 2.0f32
+    let raw: [[f32; 3]; 12] = [
+        [-1.0f32, phi, 0.0f32],
+        [1.0f32, phi, 0.0f32],
+        [-1.0f32, -phi, 0.0f32],
+        [1.0f32, -phi, 0.0f32],
+        [0.0f32, -1.0f32, phi],
+        [0.0f32, 1.0f32, phi],
+        [0.0f32, -1.0f32, -phi],
+        [0.0f32, 1.0f32, -phi],
+        [phi, 0.0f32, -1.0f32],
+        [phi, 0.0f32, 1.0f32],
+        [-phi, 0.0f32, -1.0f32],
+        [-phi, 0.0f32, 1.0f32],
+    ]
+    let verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(12u64)
+    let i: u64 = 0u64
+    while i < 12u64 {
+        verts.push(cry_normalize_v3(raw[i]))
+        i += 1u64
+    }
+    let faces: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(20u64)
+    faces.push([0u32, 11u32, 5u32])
+    faces.push([0u32, 5u32, 1u32])
+    faces.push([0u32, 1u32, 7u32])
+    faces.push([0u32, 7u32, 10u32])
+    faces.push([0u32, 10u32, 11u32])
+    faces.push([1u32, 5u32, 9u32])
+    faces.push([5u32, 11u32, 4u32])
+    faces.push([11u32, 10u32, 2u32])
+    faces.push([10u32, 7u32, 6u32])
+    faces.push([7u32, 1u32, 8u32])
+    faces.push([3u32, 9u32, 4u32])
+    faces.push([3u32, 4u32, 2u32])
+    faces.push([3u32, 2u32, 6u32])
+    faces.push([3u32, 6u32, 8u32])
+    faces.push([3u32, 8u32, 9u32])
+    faces.push([4u32, 9u32, 5u32])
+    faces.push([2u32, 4u32, 11u32])
+    faces.push([6u32, 2u32, 10u32])
+    faces.push([8u32, 6u32, 7u32])
+    faces.push([9u32, 8u32, 1u32])
+    (move verts, move faces)
+}
+
+priv fn cry_subdiv_mid(mut verts: Vec<[f32; 3]>, mut mids: Vec<[u32; 3]>, a: u32, b: u32) -> u32 {
+    let lo: u32 = if a < b { a } else { b }
+    let hi: u32 = if a < b { b } else { a }
+    let k: u64 = 0u64
+    while k < mids.len() {
+        let m: [u32; 3] = mids[k]
+        if m[0] == lo && m[1] == hi {
+            return m[2]
+        }
+        k += 1u64
+    }
+    let va: [f32; 3] = verts[a.to_u64()]
+    let vb: [f32; 3] = verts[b.to_u64()]
+    let p: [f32; 3] = cry_normalize_v3(v3_add(va, vb))
+    let id: u32 = verts.len().to_u32()
+    verts.push(p)
+    mids.push([lo, hi, id])
+    id
+}
+
+priv fn cry_subdivide(mut verts: Vec<[f32; 3]>, faces: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(faces.len() * 4u64)
+    let mids: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    let fi: u64 = 0u64
+    while fi < faces.len() {
+        let f: [u32; 3] = faces[fi]
+        let ab: u32 = cry_subdiv_mid(mut verts, mut mids, f[0], f[1])
+        let bc: u32 = cry_subdiv_mid(mut verts, mut mids, f[1], f[2])
+        let ca: u32 = cry_subdiv_mid(mut verts, mut mids, f[2], f[0])
+        out.push([f[0], ab, ca])
+        out.push([f[1], bc, ab])
+        out.push([f[2], ca, bc])
+        out.push([ab, bc, ca])
+        fi += 1u64
+    }
+    out
+}
+
+priv fn cry_spherical_template(lod: u64, mut rng: cry_Rng, lump_lo: f32) -> cry_Builder {
+    let b: cry_Builder = cry_Builder.new()
+    let verts: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let faces: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    if lod == 0u64 {
+        let (iv, ifc) = cry_icosahedron()
+        verts = move iv
+        let sub: Vec<[u32; 3]> = cry_subdivide(mut verts, ifc)
+        faces = move sub
+    } else if lod == 1u64 {
+        let (iv, ifc) = cry_icosahedron()
+        verts = move iv
+        faces = move ifc
+    } else {
+        verts.push([1.0f32, 0.0f32, 0.0f32])
+        verts.push([-1.0f32, 0.0f32, 0.0f32])
+        verts.push([0.0f32, 1.0f32, 0.0f32])
+        verts.push([0.0f32, -1.0f32, 0.0f32])
+        verts.push([0.0f32, 0.0f32, 1.0f32])
+        verts.push([0.0f32, 0.0f32, -1.0f32])
+        let xs: [u32; 2] = [0u32, 1u32]
+        let ys: [u32; 2] = [2u32, 3u32]
+        let zs: [u32; 2] = [4u32, 5u32]
+        let xi: u64 = 0u64
+        while xi < 2u64 {
+            let yi: u64 = 0u64
+            while yi < 2u64 {
+                let zi: u64 = 0u64
+                while zi < 2u64 {
+                    faces.push([xs[xi], ys[yi], zs[zi]])
+                    zi += 1u64
+                }
+                yi += 1u64
+            }
+            xi += 1u64
+        }
+    }
+    let ids: Vec<u32> = Vec.with_capacity<u32>(verts.len())
+    let i: u64 = 0u64
+    while i < verts.len() {
+        let s: f32 = rng.range(lump_lo, 1.0f32)
+        let id: u32 = b.vertex(v3_scale(verts[i], s))
+        ids.push(id)
+        i += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < faces.len() {
+        let f: [u32; 3] = faces[fi]
+        b.tri(ids[f[0].to_u64()], ids[f[1].to_u64()], ids[f[2].to_u64()], [0.0f32, 0.0f32, 0.0f32])
+        fi += 1u64
+    }
+    b
+}
+
+priv fn cry_powder_template(lod: u64, mut rng: cry_Rng) -> cry_Builder {
+    if lod == 0u64 {
+        return cry_spherical_template(0u64, mut rng, 0.72f32)
+    }
+    if lod == 1u64 {
+        return cry_spherical_template(1u64, mut rng, 0.78f32)
+    }
+    let b: cry_Builder = cry_Builder.new()
+    let raw: [[f32; 3]; 4] = [
+        [1.0f32, 1.0f32, 1.0f32],
+        [1.0f32, -1.0f32, -1.0f32],
+        [-1.0f32, 1.0f32, -1.0f32],
+        [-1.0f32, -1.0f32, 1.0f32],
+    ]
+    let ids: Vec<u32> = Vec.with_capacity<u32>(4u64)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let p: [f32; 3] = cry_normalize_v3(raw[i])
+        let s: f32 = rng.range(0.85f32, 1.0f32)
+        let id: u32 = b.vertex(v3_scale(p, s))
+        ids.push(id)
+        i += 1u64
+    }
+    let fs: [[u32; 3]; 4] = [
+        [0u32, 1u32, 2u32],
+        [0u32, 3u32, 1u32],
+        [0u32, 2u32, 3u32],
+        [1u32, 3u32, 2u32],
+    ]
+    let fi: u64 = 0u64
+    while fi < 4u64 {
+        let f: [u32; 3] = fs[fi]
+        b.tri(ids[f[0].to_u64()], ids[f[1].to_u64()], ids[f[2].to_u64()], [0.0f32, 0.0f32, 0.0f32])
+        fi += 1u64
+    }
+    b
+}
+
+priv fn cry_aggregate_template(lod: u64, mut rng: cry_Rng) -> cry_Builder {
+    let count: u64 = 3u64 + rng.int(5u32).to_u64()
+    let b: cry_Builder = cry_Builder.new()
+    let si: u64 = 0u64
+    while si < count {
+        let sub_rng: cry_Rng = cry_Rng.new(rng.next_u64())
+        let sub: cry_Builder = if lod == 0u64 {
+            let pick: f32 = rng.unit()
+            if pick < 0.65f32 {
+                cry_dendrite_template(0u64, mut sub_rng)
+            } else {
+                cry_plate_template(0u64, mut sub_rng)
+            }
+        } else if lod == 1u64 {
+            let pick: f32 = rng.unit()
+            if pick < 0.3f32 {
+                cry_dendrite_template(1u64, mut sub_rng)
+            } else {
+                cry_plate_template(1u64, mut sub_rng)
+            }
+        } else {
+            cry_powder_template(2u64, mut sub_rng)
+        }
+        let scale: f32 = rng.range(0.45f32, 0.62f32)
+        let q: [f32; 4] = cry_random_quat(mut rng)
+        let z: f32 = rng.range(-1.0f32, 1.0f32)
+        let a: f32 = rng.range(0.0f32, std.f32.TAU)
+        let radial: f32 = std.f32.sqrt(std.f32.max(1.0f32 - z * z, 0.0f32))
+        let dir_xy: [f32; 3] = [radial * std.f32.cos(a), radial * std.f32.sin(a), z]
+        let offset: [f32; 3] = v3_scale(dir_xy, rng.range(0.0f32, 0.32f32))
+        let base: u32 = b.pos.len().to_u32()
+        let pi: u64 = 0u64
+        while pi < sub.pos.len() {
+            let p: [f32; 3] = sub.pos[pi]
+            b.pos.push(v3_add(quat_mul_vec3(q, v3_scale(p, scale)), offset))
+            pi += 1u64
+        }
+        let ii: u64 = 0u64
+        while ii < sub.idx.len() {
+            b.idx.push(sub.idx[ii] + base)
+            ii += 1u64
+        }
+        si += 1u64
+    }
+    b
+}
+
+priv fn cry_build_template(kind: u64, variant: u64, lod: u64) -> cry_Template {
+    let rng: cry_Rng = cry_Rng.new(cry_variant_seed(kind, variant, lod))
+    let builder: cry_Builder = if kind == 0u64 {
+        cry_dendrite_template(lod, mut rng)
+    } else if kind == 1u64 {
+        cry_plate_template(lod, mut rng)
+    } else if kind == 2u64 {
+        cry_spherical_template(lod, mut rng, 0.80f32)
+    } else if kind == 3u64 {
+        cry_aggregate_template(lod, mut rng)
+    } else {
+        cry_powder_template(lod, mut rng)
+    }
+    builder.finish()
+}
+
+priv fn cry_empty_template() -> cry_Template {
+    cry_Template {
+        pos: Vec.new<[f32; 3]>(),
+        nrm: Vec.new<[f32; 3]>(),
+        idx: Vec.new<u32>(),
+    }
+}
+
+/// Builds all five kinds x twelve variants x three LOD templates.
+pub fn CrystalTemplates.build() -> CrystalTemplates {
+    let entries: Vec<cry_Template> = Vec.with_capacity<cry_Template>(cry_TEMPLATE_COUNT)
+    let kind: u64 = 0u64
+    while kind < cry_KINDS {
+        let variant: u64 = 0u64
+        while variant < cry_VARIANTS {
+            let lod: u64 = 0u64
+            while lod < cry_LODS {
+                let t: cry_Template = cry_build_template(kind, variant, lod)
+                entries.push(move t)
+                lod += 1u64
+            }
+            variant += 1u64
+        }
+        kind += 1u64
+    }
+    CrystalTemplates {
+        entries: move entries,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Air mesh
+// ---------------------------------------------------------------------------
+
+priv fn cry_prepare(air: [AirborneSnow], eye: Option<[f32; 3]>, pixel_angle: f32) -> cry_Prep fails { SnowError } {
+    if !std.f32.is_finite(pixel_angle) || pixel_angle <= 0.0f32 {
+        fail err_geom("pixel angle must be positive and finite")
+    }
+    if eye is .Some(e) {
+        if !cry_check_finite3(e) {
+            fail err_geom("camera eye is not finite")
+        }
+    }
+    let count: u64 = air.len()
+    let lods: Vec<u8> = Vec.with_capacity<u8>(count)
+    let variants: Vec<u8> = Vec.with_capacity<u8>(count)
+    let scales: Vec<f32> = Vec.with_capacity<f32>(count)
+    let randoms: Vec<f32> = Vec.with_capacity<f32>(count)
+    let rotations: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(count)
+    let slots: Vec<u32> = Vec.with_capacity<u32>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let record: AirborneSnow = air[i]
+        let kind: u64 = cry_template_kind(record.kind)
+        if kind >= cry_KINDS {
+            fail err_geom("unknown airborne snow kind")
+        }
+        if !cry_check_finite3(record.position) || !cry_check_finite3(record.velocity) || !std.f32.is_finite(record.radius) || record.radius <= 0.0f32 || !std.f32.is_finite(record.age) {
+            fail err_geom("airborne snow record is not finite or has no radius")
+        }
+        if !cry_check_finite4(record.rotation) {
+            fail err_geom("airborne snow rotation is not finite")
+        }
+        let quat_len: f32 = 0.0f32
+        let qa: u64 = 0u64
+        while qa < 4u64 {
+            let x: f32 = record.rotation[qa]
+            quat_len += x * x
+            qa += 1u64
+        }
+        if quat_len <= 1.0e-12f32 {
+            fail err_geom("airborne snow rotation is zero")
+        }
+        let rotation: [f32; 4] = quat_normalize([record.rotation[0], record.rotation[1], record.rotation[2], record.rotation[3]])
+        let hash: u32 = cry_mix_flake(record.id, record.seed)
+        let variant: u64 = (hash % 12u32).to_u64()
+        let random: f32 = ((hash >> 8u32) & 0x00ffffffu32).to_f32() / 16777216.0f32
+        let radius: f32 = record.radius
+        if record.kind == 5u32 {
+            if !std.f32.is_finite(record.mass) || record.mass <= 0.0f32 {
+                fail err_geom("snow fragment needs positive finite mass")
+            }
+            let volume: f32 = record.mass / cry_ICE_DENSITY
+            let core: f32 = std.f32.cbrt(volume * 0.75f32 / std.f32.PI)
+            radius = std.f32.min(record.radius, core)
+        }
+        let lod: u64 = 0u64
+        let rendered_radius: f32 = radius
+        if eye is .Some(e) {
+            let distance: f32 = v3_dist(record.position, e)
+            let projected: f32 = if distance > 0.0f32 {
+                radius / (distance * pixel_angle)
+            } else {
+                std.f32.INFINITY
+            }
+            let visible: f32 = std.f32.max(projected, cry_MIN_PIXEL_RADIUS)
+            if visible >= cry_LOD_FINE_PX {
+                lod = 0u64
+            } else if visible >= cry_LOD_MEDIUM_PX {
+                lod = 1u64
+            } else {
+                lod = 2u64
+            }
+            rendered_radius = std.f32.max(cry_MIN_PIXEL_RADIUS * distance * pixel_angle, radius)
+        }
+        let slot: u64 = (kind * cry_VARIANTS + variant) * cry_LODS + lod
+        lods.push(lod.to_u8())
+        variants.push(variant.to_u8())
+        scales.push(rendered_radius)
+        randoms.push(random)
+        rotations.push(rotation)
+        slots.push(slot.to_u32())
+        i += 1u64
+    }
+    return cry_Prep {
+        lods: move lods,
+        variants: move variants,
+        scales: move scales,
+        randoms: move randoms,
+        rotations: move rotations,
+        slots: move slots,
+    }
+}
+
+priv fn cry_assemble(entries: [cry_Template], air: [AirborneSnow], prep: cry_Prep) -> AirMesh fails { SnowError } {
+    let count: u64 = air.len()
+    let vcounts: Vec<u32> = Vec.with_capacity<u32>(count)
+    let icounts: Vec<u32> = Vec.with_capacity<u32>(count)
+    let f: u64 = 0u64
+    while f < count {
+        let slot: u64 = prep.slots[f].to_u64()
+        let vc: u64 = entries[slot].pos.len()
+        if vc > std.u32.MAX.to_u64() {
+            fail err_overflow("air mesh vertices", std.u64.MAX, std.u32.MAX.to_u64())
+        }
+        let ic: u64 = entries[slot].idx.len()
+        if ic > std.u32.MAX.to_u64() {
+            fail err_overflow("air mesh indices", std.u64.MAX, std.u32.MAX.to_u64())
+        }
+        vcounts.push(vc.to_u32())
+        icounts.push(ic.to_u32())
+        f += 1u64
+    }
+
+    let v_offsets: Vec<u32> = Vec.with_capacity<u32>(count + 1u64)
+    let i_offsets: Vec<u64> = Vec.with_capacity<u64>(count + 1u64)
+    v_offsets.push(0u32)
+    i_offsets.push(0u64)
+    let total_v: u64 = 0u64
+    let total_i: u64 = 0u64
+    f = 0u64
+    while f < count {
+        let vc: u64 = vcounts[f].to_u64()
+        if total_v > std.u64.MAX - vc {
+            fail err_overflow("air mesh vertices", std.u64.MAX, std.u32.MAX.to_u64())
+        }
+        total_v += vc
+        if total_v > std.u32.MAX.to_u64() {
+            fail err_overflow("air mesh vertices", total_v, std.u32.MAX.to_u64())
+        }
+        let ic: u64 = icounts[f].to_u64()
+        if total_i > std.u64.MAX - ic {
+            fail err_overflow("air mesh indices", total_i, std.u32.MAX.to_u64())
+        }
+        total_i += ic
+        v_offsets.push(total_v.to_u32())
+        i_offsets.push(total_i)
+        f += 1u64
+    }
+
+    let positions: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(total_v, [0.0f32, 0.0f32, 0.0f32])
+    let normals: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(total_v, [0.0f32, 0.0f32, 0.0f32])
+    let velocities: Vec<[f32; 3]> = Vec.filled<[f32; 3]>(total_v, [0.0f32, 0.0f32, 0.0f32])
+    let shade: Vec<[f32; 4]> = Vec.filled<[f32; 4]>(total_v, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let indices: Vec<u32> = Vec.filled<u32>(total_i, 0u32)
+
+    f = 0u64
+    while f < count {
+        let record: AirborneSnow = air[f]
+        let kind: u64 = cry_template_kind(record.kind)
+        let lod: u64 = prep.lods[f].to_u64()
+        let variant: u64 = prep.variants[f].to_u64()
+        let slot: u64 = (kind * cry_VARIANTS + variant) * cry_LODS + lod
+        let scale: f32 = prep.scales[f]
+        let rotation: [f32; 4] = prep.rotations[f]
+        let fade: f32 = 1.0f32 / (1.0f32 + std.f32.max(record.age, 0.0f32) * 0.12f32)
+        let shade_value: [f32; 4] = [kind.to_f32() / 4.0f32, prep.randoms[f], fade, cry_THINNESS[kind]]
+        let base: u32 = v_offsets[f]
+        let v_off: u64 = base.to_u64()
+        let center: [f32; 3] = record.position
+        let tpos: [[f32; 3]] = entries[slot].pos.view_of()
+        let tnrm: [[f32; 3]] = entries[slot].nrm.view_of()
+        let tidx: [u32] = entries[slot].idx.view_of()
+        let k: u64 = 0u64
+        while k < tpos.len() {
+            let p: [f32; 3] = tpos[k]
+            let world: [f32; 3] = v3_add(quat_mul_vec3(rotation, v3_scale(p, scale)), center)
+            let normal: [f32; 3] = quat_mul_vec3(rotation, tnrm[k])
+            positions[v_off + k] = world
+            normals[v_off + k] = normal
+            velocities[v_off + k] = record.velocity
+            shade[v_off + k] = shade_value
+            k += 1u64
+        }
+        let i_off: u64 = i_offsets[f]
+        let ik: u64 = 0u64
+        while ik < tidx.len() {
+            indices[i_off + ik] = base + tidx[ik]
+            ik += 1u64
+        }
+        f += 1u64
+    }
+
+    return AirMesh {
+        positions: move positions,
+        normals: move normals,
+        indices: move indices,
+        velocities: move velocities,
+        shade: move shade,
+    }
+}
+
+/// Bakes airborne records into one renderable triangle mesh, reusing a built template cache.
+pub fn crystal_mesh_with(
+    templates: CrystalTemplates,
+    air: [AirborneSnow],
+    eye: Option<[f32; 3]>,
+    pixel_angle: f32,
+) -> AirMesh fails { SnowError } {
+    let prep: cry_Prep = cry_prepare(air, eye, pixel_angle)?
+    if air.len() == 0u64 {
+        return AirMesh.default()
+    }
+    let out: AirMesh = cry_assemble(templates.entries.view_of(), air, prep)?
+    return move out
+}
+
+/// Bakes airborne records into one renderable triangle mesh, building only needed templates.
+pub fn crystal_mesh(air: [AirborneSnow], eye: Option<[f32; 3]>, pixel_angle: f32) -> AirMesh fails { SnowError } {
+    let prep: cry_Prep = cry_prepare(air, eye, pixel_angle)?
+    if air.len() == 0u64 {
+        return AirMesh.default()
+    }
+    let needed: Vec<bool> = Vec.filled<bool>(cry_TEMPLATE_COUNT, false)
+    let f: u64 = 0u64
+    while f < prep.slots.len() {
+        needed[prep.slots[f].to_u64()] = true
+        f += 1u64
+    }
+    let entries: Vec<cry_Template> = Vec.with_capacity<cry_Template>(cry_TEMPLATE_COUNT)
+    let slot: u64 = 0u64
+    while slot < cry_TEMPLATE_COUNT {
+        if needed[slot] {
+            let kind: u64 = slot / (cry_VARIANTS * cry_LODS)
+            let rem: u64 = slot % (cry_VARIANTS * cry_LODS)
+            let variant: u64 = rem / cry_LODS
+            let lod: u64 = rem % cry_LODS
+            let t: cry_Template = cry_build_template(kind, variant, lod)
+            entries.push(move t)
+        } else {
+            entries.push(cry_empty_template())
+        }
+        slot += 1u64
+    }
+    let out: AirMesh = cry_assemble(entries.view_of(), air, prep)?
+    return move out
+}
+
+// ---------------------------------------------------------------------------
+// Powder mist density grid
+// ---------------------------------------------------------------------------
+
+priv fn cry_blur_pass(src: [cry_Splat], mut dst: Vec<cry_Splat>, dims: [u64; 3], axis: u64) {
+    let stride: u64 = if axis == 0u64 {
+        1u64
+    } else if axis == 1u64 {
+        dims[0]
+    } else {
+        dims[0] * dims[1]
+    }
+    let len: i64 = dims[axis].to_i64()
+    let index: u64 = 0u64
+    let z: u64 = 0u64
+    while z < dims[2] {
+        let y: u64 = 0u64
+        while y < dims[1] {
+            let x: u64 = 0u64
+            while x < dims[0] {
+                let coords: [u64; 3] = [x, y, z]
+                let coord: i64 = coords[axis].to_i64()
+                let acc: cry_Splat = cry_splat_zero()
+                let offs: [i64; 3] = [-1i64, 0i64, 1i64]
+                let wts: [f32; 3] = [0.25f32, 0.5f32, 0.25f32]
+                let j: u64 = 0u64
+                while j < 3u64 {
+                    let off: i64 = offs[j]
+                    let at: i64 = coord + off
+                    if at >= 0i64 && at < len {
+                        let neighbor: u64 = if off < 0i64 {
+                            index - stride
+                        } else if off > 0i64 {
+                            index + stride
+                        } else {
+                            index
+                        }
+                        let s: cry_Splat = src[neighbor]
+                        let weight: f32 = wts[j]
+                        acc.density += s.density * weight
+                        let a: u64 = 0u64
+                        while a < 3u64 {
+                            acc.momentum[a] += s.momentum[a] * weight
+                            a += 1u64
+                        }
+                    }
+                    j += 1u64
+                }
+                dst[index] = acc
+                index += 1u64
+                x += 1u64
+            }
+            y += 1u64
+        }
+        z += 1u64
+    }
+}
+
+priv fn cry_blur3(move grid: Vec<cry_Splat>, dims: [u64; 3]) -> Vec<cry_Splat> {
+    let a: Vec<cry_Splat> = grid
+    let b: Vec<cry_Splat> = Vec.filled<cry_Splat>(a.len(), cry_splat_zero())
+    let axis: u64 = 0u64
+    while axis < 3u64 {
+        cry_blur_pass(a.view_of(), mut b, dims, axis)
+        let tmp: Vec<cry_Splat> = a
+        a = move b
+        b = move tmp
+        axis += 1u64
+    }
+    return move a
+}
+
+/// Splats powder mass onto a tight grid with two cells of padding, then blurs it once.
+pub fn crystal_density_grid(air: [AirborneSnow], cell: f32) -> Option<Mist> fails { SnowError } {
+    if !std.f32.is_finite(cell) || cell <= 0.0f32 {
+        fail err_geom("mist cell must be positive and finite")
+    }
+    let powder: u32 = 4u32
+    let lo: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    let any: bool = false
+    let i: u64 = 0u64
+    while i < air.len() {
+        let record: AirborneSnow = air[i]
+        if record.kind == powder {
+            if !cry_check_finite3(record.position) || !cry_check_finite3(record.velocity) || !std.f32.is_finite(record.mass) || record.mass < 0.0f32 {
+                fail err_geom("powder record is not finite or has negative mass")
+            }
+            let a: u64 = 0u64
+            while a < 3u64 {
+                lo[a] = std.f32.min(lo[a], record.position[a])
+                hi[a] = std.f32.max(hi[a], record.position[a])
+                a += 1u64
+            }
+            any = true
+        }
+        i += 1u64
+    }
+    if !any {
+        return .None
+    }
+
+    let origin: [f32; 3] = [lo[0] - 2.0f32 * cell, lo[1] - 2.0f32 * cell, lo[2] - 2.0f32 * cell]
+    let dims: [u64; 3] = [0u64, 0u64, 0u64]
+    let a: u64 = 0u64
+    while a < 3u64 {
+        let span: f64 = hi[a].to_f64() - lo[a].to_f64()
+        let cells: f64 = std.f64.ceil(span / cell.to_f64())
+        if !std.f64.is_finite(cells) || cells < 0.0f64 {
+            fail err_overflow("mist cells", std.u64.MAX, std.u32.MAX.to_u64())
+        }
+        let cells_u64: u64 = cells.to_u64()
+        if cells_u64 > std.u32.MAX.to_u64() - 5u64 {
+            let needed: u64 = if cells_u64 > std.u64.MAX - 5u64 {
+                std.u64.MAX
+            } else {
+                cells_u64 + 5u64
+            }
+            fail err_overflow("mist cells", needed, std.u32.MAX.to_u64())
+        }
+        dims[a] = cells_u64 + 5u64
+        a += 1u64
+    }
+    let d0: u64 = dims[0]
+    let d1: u64 = dims[1]
+    let d2: u64 = dims[2]
+    let p01: u64 = d0 * d1
+    let total_cells: u64 = if p01 > std.u64.MAX / d2 {
+        std.u64.MAX
+    } else {
+        p01 * d2
+    }
+    if total_cells > std.u32.MAX.to_u64() {
+        fail err_overflow("mist cells", total_cells, std.u32.MAX.to_u64())
+    }
+    let total: u64 = total_cells
+    let dims_u32: [u32; 3] = [d0.to_u32(), d1.to_u32(), d2.to_u32()]
+    let stride: [u64; 3] = [1u64, d0, p01]
+    let grid: Vec<cry_Splat> = Vec.filled<cry_Splat>(total, cry_splat_zero())
+    let inv_cell: f32 = 1.0f32 / cell
+
+    let ri: u64 = 0u64
+    while ri < air.len() {
+        let record: AirborneSnow = air[ri]
+        if record.kind == powder {
+            let base: [u64; 3] = [0u64, 0u64, 0u64]
+            let frac: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+            let ax: u64 = 0u64
+            while ax < 3u64 {
+                let u: f32 = (record.position[ax] - origin[ax]) * inv_cell
+                let fl: f32 = std.f32.floor(u)
+                let hi_i: i64 = dims[ax].to_i64() - 3i64
+                let fi: i64 = fl.to_i64()
+                let ii: i64 = if fi < 1i64 {
+                    1i64
+                } else if fi > hi_i {
+                    hi_i
+                } else {
+                    fi
+                }
+                base[ax] = ii.to_u64()
+                let fv: f32 = u - fl
+                let fr: f32 = if fv < 0.0f32 {
+                    0.0f32
+                } else if fv > 1.0f32 {
+                    1.0f32
+                } else {
+                    fv
+                }
+                frac[ax] = fr
+                ax += 1u64
+            }
+            let w0: [f32; 2] = [1.0f32 - frac[0], frac[0]]
+            let w1: [f32; 2] = [1.0f32 - frac[1], frac[1]]
+            let w2: [f32; 2] = [1.0f32 - frac[2], frac[2]]
+            let mass: f32 = record.mass
+            let dz: u64 = 0u64
+            while dz < 2u64 {
+                let dy: u64 = 0u64
+                while dy < 2u64 {
+                    let dx: u64 = 0u64
+                    while dx < 2u64 {
+                        let w: f32 = w0[dx] * w1[dy] * w2[dz]
+                        let index: u64 = base[0] + dx + (base[1] + dy) * stride[1] + (base[2] + dz) * stride[2]
+                        let splat: cry_Splat = grid[index]
+                        let mw: f32 = mass * w
+                        splat.density += mw
+                        let m: u64 = 0u64
+                        while m < 3u64 {
+                            splat.momentum[m] += record.velocity[m] * mw
+                            m += 1u64
+                        }
+                        grid[index] = splat
+                        dx += 1u64
+                    }
+                    dy += 1u64
+                }
+                dz += 1u64
+            }
+        }
+        ri += 1u64
+    }
+
+    let blurred: Vec<cry_Splat> = cry_blur3(move grid, dims)
+    let cf: f64 = cell.to_f64()
+    let cell_volume: f64 = cf * cf * cf
+    let inv_volume: f32 = 1.0f32 / cell_volume.to_f32()
+    let density: Vec<f32> = Vec.with_capacity<f32>(total)
+    let velocity: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(total)
+    let si: u64 = 0u64
+    while si < total {
+        let s: cry_Splat = blurred[si]
+        density.push(s.density * inv_volume)
+        if s.density > 0.0f32 {
+            let inv: f32 = 1.0f32 / s.density
+            velocity.push([
+                s.momentum[0] * inv,
+                s.momentum[1] * inv,
+                s.momentum[2] * inv,
+            ])
+        } else {
+            velocity.push([0.0f32, 0.0f32, 0.0f32])
+        }
+        si += 1u64
+    }
+    return .Some(Mist {
+        dims: dims_u32,
+        origin: origin,
+        cell: cell,
+        density: move density,
+        velocity: move velocity,
+    })
+}

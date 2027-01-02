@@ -680,7 +680,7 @@ pub fn cfarm_selection_parse(args: Vec<str>) -> CfarmSelection fails { FarmError
 
 // ---------------- env and globals ----------------
 
-pub fn cfarm_capture_env() -> FarmEnv needs { FarmOs, ba_bridge.Bridge } fails { FarmError } {
+pub fn cfarm_capture_env() -> FarmEnv needs { std.sys.Env, FarmOs, CloudMock } fails { FarmError } {
     let entries = try {
         fos_env_snapshot()?
     } catch {
@@ -704,27 +704,16 @@ pub fn cfarm_capture_env() -> FarmEnv needs { FarmOs, ba_bridge.Bridge } fails {
     }
     let mock_name: Option<str> = .None
     let mock_http: Option<str> = .None
-    let empty = Vec.new<u8>()
-    let rc_mock = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CLOUD_MOCK_ENV, empty)
-    if rc_mock == 0i32 {
-        let raw = ba_bridge.take_out_bytes()
-        if raw.len() > 0u64 {
-            let items = ba_bridge.decode_bsl(raw)
-            if items.len() >= 2u64 {
-                mock_name = .Some(items[0u64].clone())
-                mock_http = .Some(items[1u64].clone())
-            }
-        }
+    match cloud_mock_env_read() {
+        .Some(pair) => {
+            mock_name = .Some(pair.0.clone())
+            mock_http = .Some(pair.1.clone())
+        },
+        .None => {},
     }
-    let empty2 = Vec.new<u8>()
-    let rc_exe = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CURRENT_EXE, empty2)
-    let exe = if rc_exe == 0i32 { ba_bridge.take_out_str() } else { "" }
-    let empty3 = Vec.new<u8>()
-    let rc_cwd = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CURRENT_DIR, empty3)
-    let cwd = if rc_cwd == 0i32 { ba_bridge.take_out_str() } else { "" }
-    let empty4 = Vec.new<u8>()
-    let rc_ver = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_VERSION, empty4)
-    let version = if rc_ver == 0i32 { ba_bridge.take_out_str() } else { "" }
+    let exe = try { fos_current_exe()? } catch { FosError { .. } => "" }
+    let cwd = try { fos_current_dir()? } catch { FosError { .. } => "" }
+    let version = ba_spec.version_line()
     FarmEnv {
         vars: vars,
         cloud_keys: keys,
@@ -736,9 +725,8 @@ pub fn cfarm_capture_env() -> FarmEnv needs { FarmOs, ba_bridge.Bridge } fails {
     }
 }
 
-pub fn cfarm_globals_from_bsl(globals_bsl: [u8], env: FarmEnv) -> CfarmGlobals
-    needs { ba_bridge.Bridge } {
-    let items = ba_bridge.decode_bsl(globals_bsl)
+pub fn cfarm_globals_from_bsl(globals_bsl: [u8], env: FarmEnv) -> CfarmGlobals {
+    let items = decode_bsl(globals_bsl)
     let g = CfarmGlobals {
         session: "",
         has_session: false,
@@ -850,17 +838,11 @@ pub fn cfarm_env_from_farm(env: FarmEnv, g: CfarmGlobals) -> CfarmEnv
 }
 
 pub fn cfarm_env_load() -> CfarmEnv
-    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_bridge.Bridge }
+    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, FarmOs }
     fails { FarmError } {
-    let empty = Vec.new<u8>()
-    let rc_exe = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CURRENT_EXE, empty)
-    let exe = if rc_exe == 0i32 { ba_bridge.take_out_str() } else { "" }
-    let empty2 = Vec.new<u8>()
-    let rc_cwd = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CURRENT_DIR, empty2)
-    let cwd = if rc_cwd == 0i32 { ba_bridge.take_out_str() } else { "" }
-    let empty3 = Vec.new<u8>()
-    let rc_ver = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_VERSION, empty3)
-    let version = if rc_ver == 0i32 { ba_bridge.take_out_str() } else { "" }
+    let exe = try { fos_current_exe()? } catch { FosError { .. } => "" }
+    let cwd = try { fos_current_dir()? } catch { FosError { .. } => "" }
+    let version = ba_spec.version_line()
     let paths = match ba_supervisor.farm_resolve_paths("") {
         .Ok(pair) => pair.0,
         .Err(_) => fail farm_err(.Permanent, "cannot resolve farm paths"),
@@ -1040,7 +1022,7 @@ priv fn cfarm_ext_upsert(mut sources: Vec<ExtSource>, entry: ExtSource) -> () {
     }
 }
 
-pub fn cfarm_register_inline(specs: Vec<str>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge } fails { FarmError } {
+pub fn cfarm_register_inline(specs: Vec<str>) -> () needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmHost } fails { FarmError } {
     let mut_sources = reg_ext_sources_load()?
     let sources = mut_sources
     for spec in specs {
@@ -1079,7 +1061,7 @@ pub fn cfarm_parse_ext_source_flag(spec: str) -> ExtSource fails { FarmError } {
 }
 
 priv fn cfarm_ext_manage(cenv: CfarmEnv, args: Vec<str>) -> JsonWriter
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge , std.sys.Env , ba_supervisor.SupOs } fails { FarmError } {
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, FarmHost , std.sys.Env , ba_supervisor.SupOs } fails { FarmError } {
     if args.len() == 0u64 {
         fail farm_err(.Invalid, "expected `ba farm ext add|list|rm`; see `ba farm --help`")
     }
@@ -1272,7 +1254,7 @@ priv fn cfarm_ext_manage(cenv: CfarmEnv, args: Vec<str>) -> JsonWriter
 }
 
 pub fn cfarm_ext_run(globals: CfarmGlobals, cenv: CfarmEnv, args: Vec<str>) -> i32
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, FarmOs, ba_bridge.Bridge , std.sys.Env , ba_supervisor.SupOs } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, FarmOs, FarmHost , std.sys.Env , ba_supervisor.SupOs } {
     let pretty = globals.pretty
     let w = try {
         cfarm_ext_manage(cenv, args)?
@@ -1429,7 +1411,7 @@ priv fn cfarm_provider_raw_show(cenv: CfarmEnv, name: str) -> Option<JsonDoc> ne
 }
 
 priv fn cfarm_provider_manage(cenv: CfarmEnv, g: CfarmGlobals, args: Vec<str>) -> JsonWriter
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_bridge.Bridge, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Process, FarmHost, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { FarmError } {
     let w = JsonWriter.new()
     if args.len() == 2u64 && args[0u64] == "list" && args[1u64] == "--remote" {
         let ctx = cfarm_ctx(cenv, g)
@@ -2230,7 +2212,7 @@ priv fn cfarm_provider_from_raw(name: str, raw: str, project: str) -> RegProvide
 
 pub fn cfarm_provider_run(globals: CfarmGlobals, cenv: CfarmEnv, args: Vec<str>) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, FarmOs, ba_bridge.Bridge, tls.Tls } {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, FarmOs, FarmHost, tls.Tls } {
     let pretty = globals.pretty
     let w = try {
         cfarm_provider_manage(cenv, globals, args)?
@@ -2276,7 +2258,7 @@ priv fn cfarm_parse_ext_sources(raw: Vec<str>) -> Vec<ExtSource> fails { FarmErr
 
 pub fn cfarm_up(globals: CfarmGlobals, cenv: CfarmEnv, args: Vec<str>) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, FarmOs, ba_bridge.Bridge, tls.Tls } {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, FarmOs, FarmHost, tls.Tls } {
     let pretty = globals.pretty
     let w = try {
         let split = cfarm_flags_split(args, false, false)?
@@ -2322,7 +2304,7 @@ pub fn cfarm_up(globals: CfarmGlobals, cenv: CfarmEnv, args: Vec<str>) -> i32
             }
             if est.volume_id.len() > 0u64 {
                 out.field_str("volume_id", est.volume_id)
-                out.field_str("volume_mount", selection.sel.volume_mount ?? "")
+                out.field_str("volume_mount", est.volume_mount.clone())
             }
             if selection.sel.image is .Some(img) {
                 out.field_str("image", img)
@@ -2345,7 +2327,7 @@ pub fn cfarm_up(globals: CfarmGlobals, cenv: CfarmEnv, args: Vec<str>) -> i32
 
 priv fn cfarm_control_json(cenv: CfarmEnv, g: CfarmGlobals, verb: str, provider: str) -> JsonWriter
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random,
-        std.sys.TlsRoots, FarmOs, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+        std.sys.TlsRoots, FarmOs, FarmHost, tls.Tls } fails { FarmError } {
     let ctx = cfarm_ctx(cenv, g)
     let pc = pool_control(ctx, provider, verb)?
     let w = JsonWriter.new()
@@ -2399,7 +2381,7 @@ priv fn cfarm_control_json(cenv: CfarmEnv, g: CfarmGlobals, verb: str, provider:
 
 pub fn cfarm_control(globals: CfarmGlobals, cenv: CfarmEnv, verb: str, provider: str) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll,
-        std.sys.Random, std.sys.TlsRoots, FarmOs, ba_bridge.Bridge, tls.Tls } {
+        std.sys.Random, std.sys.TlsRoots, FarmOs, FarmHost, tls.Tls } {
     let pretty = globals.pretty
     let w = try {
         cfarm_control_json(cenv, globals, verb, provider)?
@@ -2732,7 +2714,7 @@ priv fn cfarm_preflight_is_gpu(cenv: CfarmEnv, sel: CloudSelection) -> bool need
 }
 
 pub fn cfarm_resolve_remote(cenv: CfarmEnv, g: CfarmGlobals, sel: CloudSelection) -> (bool, str, CBProviderSummary, RegPreset)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, FarmOs, ba_bridge.Bridge } fails { FarmError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, FarmOs, FarmHost } fails { FarmError } {
     let none_summary = CBProviderSummary { name: "", ready: false, image: "", presets: Vec.new<RegPreset>(), limits: RegLimits { max_instances: 0u32, max_usd_per_hour_micro: 0u64, max_total_usd_micro: 0u64, idle_shutdown_s: 0u64, max_lifetime_s: 0u64 } }
     let none_preset = RegPreset { name: "", vram_gb: 0u32, hourly_micro: 0u64 }
     if cfarm_provider_installed(cenv, sel.provider) {
@@ -2838,7 +2820,7 @@ priv fn cfarm_remote_estimate_w(mut w: JsonWriter, home_hex: str, summary: CBPro
 
 priv fn cfarm_local_estimate_w(cenv: CfarmEnv, g: CfarmGlobals, selection: CfarmSelection) -> JsonWriter
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random,
-        std.sys.TlsRoots, FarmOs, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+        std.sys.TlsRoots, FarmOs, FarmHost, tls.Tls } fails { FarmError } {
     let ctx = cfarm_ctx(cenv, g)
     let ps = PoolSelection { sel: selection.sel.clone(), dry_run: true, ext_sources: selection.ext_sources.clone() }
     let est = pool_estimate(ctx, ps)?
@@ -2871,7 +2853,7 @@ priv fn cfarm_local_estimate_w(cenv: CfarmEnv, g: CfarmGlobals, selection: Cfarm
     }
     if est.volume_id.len() > 0u64 {
         out.field_str("volume_id", est.volume_id)
-        out.field_str("volume_mount", selection.sel.volume_mount ?? "")
+        out.field_str("volume_mount", est.volume_mount.clone())
     }
     if selection.sel.image is .Some(img) {
         out.field_str("image", img)
@@ -3014,7 +2996,7 @@ priv fn cfarm_render_inner(
 ) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Env,
-        ba_supervisor.SupOs, FarmOs, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+        ba_supervisor.SupOs, FarmOs, FarmHost, tls.Tls } fails { FarmError } {
     let pretty = g.pretty
     let cenv = cfarm_env_from_farm(env.clone(), g)
     let has_help = false
@@ -3079,6 +3061,10 @@ priv fn cfarm_render_inner(
         }
     }
     let p = cfarm_scan_render_tokens(tokens.clone())?
+    let _validated_ext_sources = cfarm_parse_ext_sources(p.ext_sources.clone())?
+    if p.bake_actors && p.require_extensions {
+        fail farm_err(.Invalid, "--bake-actors cannot be combined with --require-extensions")
+    }
     cfarm_render_validate_params(p, cloud_only, has_manual, selection)?
     let cal = cfarm_params_calibration(p)
     if cloud_only && cal == "strict" && has_manual {
@@ -3259,7 +3245,7 @@ priv fn cfarm_render_inner(
 pub fn cfarm_run_render(env: FarmEnv, globals_bsl: [u8], cmd: str, args: Vec<str>) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Env,
-        ba_supervisor.SupOs, FarmOs, ba_bridge.Bridge, tls.Tls } {
+        ba_supervisor.SupOs, FarmOs, FarmHost, tls.Tls } {
     let g = cfarm_globals_from_bsl(globals_bsl, env.clone())
     let pretty = g.pretty
     let res: Result<i32, FarmError> = try {
@@ -3496,7 +3482,7 @@ priv fn cfarm_run_rewrite_args(args: Vec<str>, invite_ids: str) -> Vec<str> {
 priv fn cfarm_script_inner(env: FarmEnv, globals_bsl: [u8], g: CfarmGlobals, args: Vec<str>) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Env,
-        ba_supervisor.SupOs, FarmOs, ba_bridge.Bridge, tls.Tls } fails { FarmError } {
+        ba_supervisor.SupOs, FarmOs, FarmHost, tls.Tls } fails { FarmError } {
     let pretty = g.pretty
     let help = false
     let hi: u64 = 0u64
@@ -3670,7 +3656,7 @@ priv fn cfarm_script_inner(env: FarmEnv, globals_bsl: [u8], g: CfarmGlobals, arg
 pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Env,
-        ba_supervisor.SupOs, FarmOs, ba_bridge.Bridge, tls.Tls } {
+        ba_supervisor.SupOs, FarmOs, FarmHost, tls.Tls } {
     let g = cfarm_globals_from_bsl(globals_bsl, env.clone())
     let pretty = g.pretty
     let res: Result<i32, FarmError> = try {
@@ -3688,7 +3674,7 @@ pub fn cfarm_run_script(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
 priv fn cfarm_remote_run_cmd(env: FarmEnv, globals_bsl: [u8], args: Vec<str>, meta_opt: Option<CloudSelection>) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Env,
-        ba_supervisor.SupOs, FarmOs, ba_bridge.Bridge, tls.Tls } {
+        ba_supervisor.SupOs, FarmOs, FarmHost, tls.Tls } {
     cfarm_rpc_remote_run_cmd(env, globals_bsl, args, meta_opt)
 }
 
@@ -3697,7 +3683,7 @@ priv fn cfarm_remote_run_cmd(env: FarmEnv, globals_bsl: [u8], args: Vec<str>, me
 pub fn cfarm_run(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
     needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process,
         std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots,
-        std.sys.Tty, FarmOs, ba_bridge.Bridge, tls.Tls , ba_supervisor.SupOs } {
+        std.sys.Tty, FarmOs, FarmHost, tls.Tls , ba_supervisor.SupOs } {
     let g = cfarm_globals_from_bsl(globals_bsl, env.clone())
     let pretty = g.pretty
     let cenv = cfarm_env_from_farm(env.clone(), g)

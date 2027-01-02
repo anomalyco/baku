@@ -1,0 +1,723 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.handlers.ext_v2
+
+/// Return true if `cmd` is one of the internal `ext.v2.*` native extension commands.
+pub fn is_ext_v2_command(cmd: str) -> bool {
+    match cmd {
+        "ext.v2.discover" | "ext.v2.load" | "ext.v2.list" | "ext.v2.call" | "ext.v2.state_get" | "ext.v2.state_set" | "ext.v2.panel" | "ext.v2.overlay" | "ext.v2.eval" => true,
+        _ => false,
+    }
+}
+
+/// Names of every `ext.v2.*` command handled by this module.
+pub fn command_names() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("ext.v2.discover")
+    v.push("ext.v2.load")
+    v.push("ext.v2.list")
+    v.push("ext.v2.call")
+    v.push("ext.v2.state_get")
+    v.push("ext.v2.state_set")
+    v.push("ext.v2.panel")
+    v.push("ext.v2.overlay")
+    v.push("ext.v2.eval")
+    v
+}
+
+/// Read raw binary `state_slot` bytes from `NativeEngine` (target object when `entity` is
+/// non-empty, else the active scene root), returning `.None` if not set.
+pub fn read_engine_state_slot(e: ba_commands.dom.NativeEngine, entity: str, slot: str) -> Option<Vec<u8>> {
+    let target = if entity.len() == 0u64 {
+        match e.active_scene() {
+            .Ok(h) => h,
+            .Err(_) => return .None,
+        }
+    } else {
+        match e.find(ba_commands.dom.Kind.Object, entity) {
+            .Ok(h) => h,
+            .Err(_) => match e.active_scene() {
+                .Ok(h) => h,
+                .Err(_) => return .None,
+            },
+        }
+    };
+    let key = state_idprop_key(slot)
+    let res = e.idprop_get_bytes(target, key)
+    match res {
+        .Ok(bytes) => .Some(bytes),
+        .Err(_) => .None,
+    }
+}
+
+/// Write raw binary `state_slot` bytes into `NativeEngine` (target object when `entity` is
+/// non-empty, falling back to the active scene root).
+pub fn write_engine_state_slot(mut e: ba_commands.dom.NativeEngine, entity: str, slot: str, data: [u8]) -> Result<(), ba_protocol.CommandError> {
+    let target = if entity.len() == 0u64 {
+        match e.active_scene() {
+            .Ok(h) => h,
+            .Err(err) => return .Err(ba_commands.jv.err_internal(err.to_str())),
+        }
+    } else {
+        match e.find(ba_commands.dom.Kind.Object, entity) {
+            .Ok(h) => h,
+            .Err(_) => match e.active_scene() {
+                .Ok(h) => h,
+                .Err(err) => return .Err(ba_commands.jv.err_internal(err.to_str())),
+            },
+        }
+    };
+    let key = state_idprop_key(slot)
+    let res = e.idprop_set_bytes(target, key, data)
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(ba_commands.jv.err_internal(err.to_str())),
+    }
+}
+
+/// Ensure installed native v2 extensions from default search paths (+ optional project dir)
+/// are discovered and recorded on the session state. Preserves previously loaded flags.
+pub fn ensure_discovered(mut ctx: ba_commands.state.CommandContext, project_hint: Option<str>) -> Result<Vec<ba_commands.svc.types.ExtManifest>, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let dirs = Vec.new<str>()
+    let fresh = match project_hint {
+        .Some(_) => ba_commands.svc.rig.ExtSvc.discover(project_hint, dirs.view_of())?,
+        .None => ba_commands.svc.rig.ExtSvc.discover(ctx.state.extensions_project, dirs.view_of())?,
+    }
+    let merged = merge_manifests(ctx.state.ext_manifests, fresh)
+    ctx.state.ext_manifests = merged.clone()
+    ctx.state.ext_discovered = true
+    .Ok(merged)
+}
+
+/// `ext.v2.discover`: discover/load native v2 extensions from default paths plus `dirs`.
+pub fn handle_discover(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let dirs = Vec.new<str>()
+    match ba_commands.jv.opt_str_list(params, "dirs")? {
+        .Some(xs) => {
+            let n = xs.len()
+            for i in 0..n {
+                if xs[i].len() > 0u64 {
+                    dirs.push(xs[i].clone())
+                }
+            }
+        },
+        .None => (),
+    }
+    let fresh = ba_commands.svc.rig.ExtSvc.discover(ctx.state.extensions_project, dirs.view_of())?
+    let merged = merge_manifests(ctx.state.ext_manifests, fresh)
+    ctx.state.ext_manifests = merged.clone()
+    ctx.state.ext_discovered = true
+    .Ok(list_response(merged))
+}
+
+/// `ext.v2.load`: load a single extension from a library or manifest path.
+pub fn handle_load(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let path = req_nonempty(params, "path", "ext.v2.load requires 'path'")?
+    let parent = ba_commands.path.parent_or_empty(path)
+    let dirs = Vec.new<str>()
+    if ba_commands.path.is_dir(path) {
+        dirs.push(path.clone())
+    } else if parent.len() == 0u64 {
+        match ba_commands.path.cwd() {
+            .Ok(c) => dirs.push(c),
+            .Err(_) => dirs.push("."),
+        }
+    } else {
+        dirs.push(parent.clone())
+    }
+    let manifests = ba_commands.svc.rig.ExtSvc.discover(ctx.state.extensions_project, dirs.view_of())?
+    let chosen = match select_manifest(manifests, path, parent) {
+        .Some(m) => m,
+        .None => fallback_manifest(path, parent),
+    }
+    let loaded = ba_commands.svc.rig.ExtSvc.load(chosen)?
+    upsert_manifest(mut ctx, loaded)
+    .Ok(ext_info_json(loaded))
+}
+
+/// `ext.v2.list`: list discovered/loaded extensions (triggering discovery when empty).
+pub fn handle_list(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    if ctx.state.ext_manifests.len() == 0u64 {
+        match ensure_discovered(mut ctx, .None) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    .Ok(list_response(ctx.state.ext_manifests))
+}
+
+/// `ext.v2.call`: invoke an extension op, rolling back the scene on failure.
+pub fn handle_call(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let op = req_nonempty(params, "op", "ext.v2.call requires 'op'")?
+    if ctx.state.ext_manifests.len() == 0u64 {
+        match ensure_discovered(mut ctx, .None) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    let explicit = state_namespace(params)
+    let ext_id: str = if explicit.len() > 0u64 {
+        explicit
+    } else {
+        resolve_ext_for_command(ctx.state.ext_manifests, op)
+    }
+    let req_bytes = decode_bytes_param(params, "bytes")?
+    let call_params = params.clone()
+    if req_bytes.len() > 0u64 && !ba_commands.jv.has(call_params, "bytes_b64") {
+        let b64 = ba_commands.jv.base64_encode(req_bytes.view_of())
+        let b64_v = ba_commands.jv.str_v(b64)
+        ba_commands.jv.set(mut call_params, "bytes_b64", move b64_v)
+    }
+    let sid = ba_commands.jv.str_or(params, "slot_id", "")
+    let entity = ba_commands.jv.str_or(params, "entity", "")
+    let state_opt: Option<Vec<u8>> = if sid.len() > 0u64 {
+        read_engine_state_slot(ctx.engine, entity, sid)
+    } else {
+        .None
+    }
+    let cp = ctx.engine.checkpoint()
+    let call_res = ba_commands.svc.rig.ExtSvc.call(ext_id, op, call_params, state_opt)
+    let res = match call_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            let restored = ctx.engine.restore(cp)
+            match restored {
+                .Ok(()) => (),
+                .Err(_) => (),
+            }
+            return .Err(e)
+        },
+    }
+    ctx.state.dirty = true
+    let o = ba_commands.jv.obj()
+    let ok_v = ba_commands.jv.bool_v(res.ok)
+    ba_commands.jv.set(mut o, "ok", move ok_v)
+    let op_v = ba_commands.jv.str_v(op)
+    ba_commands.jv.set(mut o, "op", move op_v)
+    let out_bytes: Vec<u8> = match res.raw_bytes {
+        .Some(rb) => rb,
+        .None => {
+            if ba_commands.jv.has_non_null(res.payload, "bytes_b64") {
+                decode_bytes_param(res.payload, "bytes_b64")?
+            } else {
+                return .Err(ba_commands.jv.err_state_hint("Extension '${ext_id}' call '${op}' did not return a native binary payload", "Provide a live ExtSvc layer returning raw_bytes or bytes_b64."))
+            }
+        },
+    }
+    put_bytes_fields(mut o, out_bytes.view_of())
+    .Ok(o)
+}
+
+/// `ext.v2.state_get`: read a binary state slot, base64 on the JSON wire.
+pub fn handle_state_get(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let slot = required_slot(params, "ext.v2.state_get requires 'slot_id'")?
+    let entity_out = ba_commands.jv.str_or(params, "entity", "")
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "ok", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut o, "entity", ba_commands.jv.str_v(entity_out.clone()))
+    ba_commands.jv.set(mut o, "slot_id", ba_commands.jv.str_v(slot.clone()))
+    match read_engine_state_slot(ctx.engine, entity_out.clone(), slot) {
+        .Some(bytes) => {
+            ba_commands.jv.set(mut o, "found", ba_commands.jv.bool_v(true))
+            put_bytes_fields(mut o, bytes.view_of())
+        },
+        .None => {
+            ba_commands.jv.set(mut o, "found", ba_commands.jv.bool_v(false))
+            ba_commands.jv.set(mut o, "byte_len", ba_commands.jv.u64_v(0u64))
+            ba_commands.jv.set(mut o, "bytes_b64", ba_commands.jv.null_v())
+        },
+    }
+    .Ok(o)
+}
+
+/// `ext.v2.state_set`: write a binary state slot, base64 (or hex:/byte array) on input.
+pub fn handle_state_set(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let slot = required_slot(params, "ext.v2.state_set requires 'slot_id'")?
+    let entity_out = ba_commands.jv.str_or(params, "entity", "")
+    let bytes = decode_bytes_param(params, "bytes")?
+    ba_commands.svc.rig.ExtSvc.validate_state(slot.clone(), bytes.view_of())?
+    write_engine_state_slot(mut ctx.engine, entity_out.clone(), slot.clone(), bytes.view_of())?
+    ctx.state.dirty = true
+    let hash = ba_commands.jv.blake3_hex(bytes.view_of())
+    let o = ba_commands.jv.obj()
+    let ok_v = ba_commands.jv.bool_v(true)
+    ba_commands.jv.set(mut o, "ok", move ok_v)
+    let ent_v = ba_commands.jv.str_v(entity_out)
+    ba_commands.jv.set(mut o, "entity", move ent_v)
+    let slot_v = ba_commands.jv.str_v(slot)
+    ba_commands.jv.set(mut o, "slot_id", move slot_v)
+    let len_v = ba_commands.jv.u64_v(bytes.len())
+    ba_commands.jv.set(mut o, "byte_len", move len_v)
+    let h_v = ba_commands.jv.str_v(hash)
+    ba_commands.jv.set(mut o, "blake3", move h_v)
+    .Ok(o)
+}
+
+/// `ext.v2.panel`: build a declarative binary panel (`BPN2`-style payload) for a panel id.
+pub fn handle_panel(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let panel_id = req_nonempty(params, "panel_id", "ext.v2.panel requires 'panel_id'")?
+    let explicit = state_namespace(params)
+    let ext_id: str = if explicit.len() > 0u64 {
+        explicit
+    } else {
+        resolve_ext_for_panel(ctx.state.ext_manifests, panel_id)
+    }
+    let entity = ba_commands.jv.str_or(params, "entity", "")
+    let state_opt = read_engine_state_slot(ctx.engine, entity, ba_commands.jv.str_or(params, "slot_id", panel_id.clone()))
+    let payload = ba_commands.svc.rig.ExtSvc.panel(ext_id, panel_id, state_opt)?
+    let o = ba_commands.jv.obj()
+    let pid_v = ba_commands.jv.str_v(panel_id)
+    ba_commands.jv.set(mut o, "panel_id", move pid_v)
+    let out_bytes: Vec<u8> = if ba_commands.jv.has_non_null(payload, "bytes_b64") {
+        decode_bytes_param(payload, "bytes_b64")?
+    } else {
+        return .Err(ba_commands.jv.err_state_hint("Extension '${ext_id}' panel '${panel_id}' did not return a native BPN2 binary payload", "Provide a live ExtSvc layer returning BPN2 bytes_b64."))
+    }
+    put_bytes_fields(mut o, out_bytes.view_of())
+    .Ok(o)
+}
+
+/// `ext.v2.overlay`: build a 3D overlay payload (`BOV1`-style) for an overlay id.
+pub fn handle_overlay(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let overlay_id = req_nonempty(params, "overlay_id", "ext.v2.overlay requires 'overlay_id'")?
+    let explicit = state_namespace(params)
+    let ext_id: str = if explicit.len() > 0u64 {
+        explicit
+    } else {
+        resolve_ext_for_overlay(ctx.state.ext_manifests, overlay_id)
+    }
+    let entity = ba_commands.jv.str_or(params, "entity", "")
+    let state_opt = read_engine_state_slot(ctx.engine, entity, ba_commands.jv.str_or(params, "slot_id", overlay_id.clone()))
+    let payload = ba_commands.svc.rig.ExtSvc.overlay(ext_id, overlay_id, state_opt)?
+    let o = ba_commands.jv.obj()
+    let oid_v = ba_commands.jv.str_v(overlay_id)
+    ba_commands.jv.set(mut o, "overlay_id", move oid_v)
+    let out_bytes: Vec<u8> = if ba_commands.jv.has_non_null(payload, "bytes_b64") {
+        decode_bytes_param(payload, "bytes_b64")?
+    } else {
+        return .Err(ba_commands.jv.err_state_hint("Extension '${ext_id}' overlay '${overlay_id}' did not return a native BOV1 binary payload", "Provide a live ExtSvc layer returning BOV1 bytes_b64."))
+    }
+    put_bytes_fields(mut o, out_bytes.view_of())
+    .Ok(o)
+}
+
+/// `ext.v2.eval`: run a realtime evaluator (`BEV2`-style) at a frame.
+pub fn handle_eval(mut ctx: ba_commands.state.CommandContext, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    let eval_id = req_nonempty(params, "eval_id", "ext.v2.eval requires 'eval_id'")?
+    let frame = frame_from_params(params, ctx.engine.frame())
+    let explicit = state_namespace(params)
+    let ext_id: str = if explicit.len() > 0u64 {
+        explicit
+    } else {
+        resolve_ext_for_command(ctx.state.ext_manifests, eval_id)
+    }
+    let slot_opt = optional_bytes_param(params, "slot_bytes")?
+    let inputs = decode_bytes_param(params, "inputs")?
+    let eval_params = params.clone()
+    if inputs.len() > 0u64 && !ba_commands.jv.has(eval_params, "inputs_b64") {
+        let b64 = ba_commands.jv.base64_encode(inputs.view_of())
+        let b64_v = ba_commands.jv.str_v(b64)
+        ba_commands.jv.set(mut eval_params, "inputs_b64", move b64_v)
+    }
+    let res = ba_commands.svc.rig.ExtSvc.eval(ext_id, frame, slot_opt, eval_params)?
+    let o = ba_commands.jv.obj()
+    let id_v = ba_commands.jv.str_v(eval_id)
+    ba_commands.jv.set(mut o, "eval_id", move id_v)
+    let out_bytes: Vec<u8> = match res.raw_bytes {
+        .Some(rb) => rb,
+        .None => {
+            if ba_commands.jv.has_non_null(res.payload, "bytes_b64") {
+                decode_bytes_param(res.payload, "bytes_b64")?
+            } else {
+                return .Err(ba_commands.jv.err_state_hint("Extension '${ext_id}' eval '${eval_id}' did not return a native BEV2 binary payload", "Provide a live ExtSvc layer returning raw_bytes or BEV2 bytes_b64."))
+            }
+        },
+    }
+    put_bytes_fields(mut o, out_bytes.view_of())
+    .Ok(o)
+}
+
+/// Dispatch one `ext.v2.*` command to its handler.
+pub fn dispatch(mut ctx: ba_commands.state.CommandContext, cmd: str, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { ba_commands.svc.host.CmdEnv } {
+    match cmd {
+        "ext.v2.discover" => handle_discover(mut ctx, params),
+        "ext.v2.load" => handle_load(mut ctx, params),
+        "ext.v2.list" => handle_list(mut ctx, params),
+        "ext.v2.call" => handle_call(mut ctx, params),
+        "ext.v2.state_get" => handle_state_get(mut ctx, params),
+        "ext.v2.state_set" => handle_state_set(mut ctx, params),
+        "ext.v2.panel" => handle_panel(mut ctx, params),
+        "ext.v2.overlay" => handle_overlay(mut ctx, params),
+        "ext.v2.eval" => handle_eval(mut ctx, params),
+        _ => .Err(ba_commands.jv.err_unknown_cmd(cmd)),
+    }
+}
+
+/// IDProperty key under which a binary extension state slot is stored (`ba_ext:<slot>`).
+priv fn state_idprop_key(slot: str) -> str {
+    let direct = "ba_ext:${slot}"
+    if direct.len() <= 63u64 {
+        return direct
+    }
+    let raw = std.bytes.of_str(slot)
+    let full = ba_commands.jv.hex_32(ba_commands.jv.blake3_bytes(raw.view_of()))
+    return "ba_ext_h:${full[0u64..40u64]}"
+}
+
+/// Namespace selector for state slots: `ext_id`, falling back to `entity`, else empty.
+priv fn state_namespace(params: std.json.Value) -> str {
+    let eid = ba_commands.jv.str_or(params, "ext_id", "")
+    if eid.len() > 0u64 {
+        return eid
+    }
+    ba_commands.jv.str_or(params, "entity", "")
+}
+
+/// Require a non-empty string field from `params`.
+priv fn req_nonempty(params: std.json.Value, key: str, what: str) -> Result<str, ba_protocol.CommandError> {
+    if !ba_commands.jv.has_non_null(params, key) {
+        return .Err(ba_commands.jv.err_val(what))
+    }
+    let s = ba_commands.jv.str_or(params, key, "")
+    if s.len() == 0u64 {
+        return .Err(ba_commands.jv.err_val(what))
+    }
+    .Ok(s)
+}
+
+/// Require `slot_id` (or legacy `slot`) as a non-empty string.
+priv fn required_slot(params: std.json.Value, what: str) -> Result<str, ba_protocol.CommandError> {
+    let a = ba_commands.jv.str_or(params, "slot_id", "")
+    if a.len() > 0u64 {
+        return .Ok(a)
+    }
+    let b = ba_commands.jv.str_or(params, "slot", "")
+    if b.len() > 0u64 {
+        return .Ok(b)
+    }
+    .Err(ba_commands.jv.err_val(what))
+}
+
+/// Decode `params[key]` as binary payload (base64 string, `hex:...` string, byte array, or null).
+priv fn decode_bytes_param(params: std.json.Value, key: str) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, key) {
+        .Some(v) => decode_bytes_value(v),
+        .None => .Ok(Vec.new<u8>()),
+    }
+}
+
+/// Decode `params[key]` as binary payload; `.None` when absent or JSON null.
+priv fn optional_bytes_param(params: std.json.Value, key: str) -> Result<Option<Vec<u8>>, ba_protocol.CommandError> {
+    if !ba_commands.jv.has_non_null(params, key) {
+        return .Ok(.None)
+    }
+    let b = decode_bytes_param(params, key)?
+    .Ok(.Some(b))
+}
+
+priv fn decode_bytes_value(v: std.json.Value) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    match v {
+        .Null => .Ok(Vec.new<u8>()),
+        .Str { value } => decode_bytes_str(value),
+        .List { items } => {
+            let out = Vec.new<u8>()
+            let n = items.len()
+            for i in 0..n {
+                let text = ba_commands.jv.encode(items[i])
+                match ba_commands.jv.parse_u64_opt(text) {
+                    .Some(num) => {
+                        if num > 255u64 {
+                            return .Err(ba_commands.jv.err_val("byte array element out of range"))
+                        }
+                        out.push(num.to_u8())
+                    },
+                    .None => return .Err(ba_commands.jv.err_val("byte array elements must be 0..=255")),
+                }
+            }
+            .Ok(out)
+        },
+        _ => .Err(ba_commands.jv.err_val("expected binary payload as base64 string, 'hex:...' string, or byte array")),
+    }
+}
+
+priv fn decode_bytes_str(s: str) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    match ba_commands.jv.strip_prefix(s, "hex:") {
+        .Some(hex_str) => match ba_commands.jv.hex_decode(hex_str) {
+            .Ok(bytes) => .Ok(bytes),
+            .Err(e) => .Err(ba_commands.jv.err_val("invalid hex bytes: ${e}")),
+        },
+        .None => match ba_commands.jv.base64_decode(s) {
+            .Ok(bytes) => .Ok(bytes),
+            .Err(e) => .Err(ba_commands.jv.err_val("invalid base64 bytes: ${e}")),
+        },
+    }
+}
+
+/// UTF-8 bytes of a `str` as an owned byte vector.
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let n = s.len()
+    for i in 0..n {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+/// Attach `byte_len`, `blake3`, and base64 `bytes_b64` of a payload to a response object.
+priv fn put_bytes_fields(mut o: std.json.Value, data: [u8]) {
+    let len_v = ba_commands.jv.u64_v(data.len())
+    ba_commands.jv.set(mut o, "byte_len", move len_v)
+    let hash = ba_commands.jv.blake3_hex(data)
+    let hash_v = ba_commands.jv.str_v(hash)
+    ba_commands.jv.set(mut o, "blake3", move hash_v)
+    let b64 = ba_commands.jv.base64_encode(data)
+    let b64_v = ba_commands.jv.str_v(b64)
+    ba_commands.jv.set(mut o, "bytes_b64", move b64_v)
+}
+
+/// Serialize an extension manifest as the `ext_info_json`-shaped JSON object.
+priv fn ext_info_json(m: ba_commands.svc.types.ExtManifest) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    let id_v = ba_commands.jv.str_v(m.id)
+    ba_commands.jv.set(mut o, "id", move id_v)
+    let ver_v = ba_commands.jv.str_v(m.version)
+    ba_commands.jv.set(mut o, "version", move ver_v)
+    let name_v = ba_commands.jv.str_v(m.name)
+    ba_commands.jv.set(mut o, "name", move name_v)
+    let sum_v = ba_commands.jv.str_v(m.description)
+    ba_commands.jv.set(mut o, "summary", move sum_v)
+    let lib_v = ba_commands.jv.str_v(m.library_path)
+    ba_commands.jv.set(mut o, "library_path", move lib_v)
+    let api_v = ba_commands.jv.u32_v(m.api_version)
+    ba_commands.jv.set(mut o, "api_version", move api_v)
+    let dir_v = ba_commands.jv.str_v(m.dir)
+    ba_commands.jv.set(mut o, "dir", move dir_v)
+    let loaded_v = ba_commands.jv.bool_v(m.loaded)
+    ba_commands.jv.set(mut o, "loaded", move loaded_v)
+    let caps_v = ba_commands.jv.str_list_v(m.capabilities.view_of())
+    ba_commands.jv.set(mut o, "capabilities", move caps_v)
+    let cmds_v = ba_commands.jv.str_list_v(m.commands.view_of())
+    ba_commands.jv.set(mut o, "commands", move cmds_v)
+    let ops_v = Vec.new<std.json.Value>()
+    let op_i: u64 = 0u64
+    while op_i < m.ops.len() {
+        let opa = m.ops[op_i].clone()
+        let oo = ba_commands.jv.obj()
+        let nm_v = ba_commands.jv.str_v(opa.name)
+        ba_commands.jv.set(mut oo, "name", move nm_v)
+        let doc_v = ba_commands.jv.str_v(opa.doc)
+        ba_commands.jv.set(mut oo, "doc", move doc_v)
+        let rq_v = ba_commands.jv.u32_v(opa.req_schema_tag)
+        ba_commands.jv.set(mut oo, "req_schema_tag", move rq_v)
+        let rs_v = ba_commands.jv.u32_v(opa.resp_schema_tag)
+        ba_commands.jv.set(mut oo, "resp_schema_tag", move rs_v)
+        let fl_v = ba_commands.jv.u32_v(opa.flags)
+        ba_commands.jv.set(mut oo, "flags", move fl_v)
+        ops_v.push(oo)
+        op_i = op_i + 1u64
+    }
+    ba_commands.jv.set(mut o, "ops", ba_commands.jv.list_v(move ops_v))
+    let slots_v = Vec.new<std.json.Value>()
+    let si: u64 = 0u64
+    while si < m.state_slots.len() {
+        let sla = m.state_slots[si].clone()
+        let so = ba_commands.jv.obj()
+        let sid_v = ba_commands.jv.str_v(sla.slot_id)
+        ba_commands.jv.set(mut so, "slot_id", move sid_v)
+        let mg_v = ba_commands.jv.u32_v(sla.magic)
+        ba_commands.jv.set(mut so, "magic", move mg_v)
+        let sv_v = ba_commands.jv.u32_v(sla.version)
+        ba_commands.jv.set(mut so, "version", move sv_v)
+        let sz_v = ba_commands.jv.u32_v(sla.byte_size)
+        ba_commands.jv.set(mut so, "byte_size", move sz_v)
+        let bl_v = ba_commands.jv.bool_v(sla.blendable)
+        ba_commands.jv.set(mut so, "blendable", move bl_v)
+        slots_v.push(so)
+        si = si + 1u64
+    }
+    ba_commands.jv.set(mut o, "state_slots", ba_commands.jv.list_v(move slots_v))
+    let evals_v = Vec.new<std.json.Value>()
+    let ei: u64 = 0u64
+    while ei < m.evaluators.len() {
+        let eva = m.evaluators[ei].clone()
+        let eo = ba_commands.jv.obj()
+        let eid_v = ba_commands.jv.str_v(eva.eval_id)
+        ba_commands.jv.set(mut eo, "eval_id", move eid_v)
+        let esid_v = ba_commands.jv.str_v(eva.slot_id)
+        ba_commands.jv.set(mut eo, "slot_id", move esid_v)
+        let efl_v = ba_commands.jv.u32_v(eva.flags)
+        ba_commands.jv.set(mut eo, "flags", move efl_v)
+        evals_v.push(eo)
+        ei = ei + 1u64
+    }
+    ba_commands.jv.set(mut o, "evaluators", ba_commands.jv.list_v(move evals_v))
+    let panels_v = ba_commands.jv.str_list_v(m.panels.view_of())
+    ba_commands.jv.set(mut o, "panels", move panels_v)
+    let overlays_v = ba_commands.jv.str_list_v(m.overlays.view_of())
+    ba_commands.jv.set(mut o, "overlays", move overlays_v)
+    let pkg_v = blood_pkg_json(m.blood_pkg)
+    ba_commands.jv.set(mut o, "blood_pkg", move pkg_v)
+    o
+}
+
+priv fn blood_pkg_json(pkg: Option<ba_commands.svc.types.BloodPackageSpec>) -> std.json.Value {
+    match pkg {
+        .Some(p) => {
+            let o = ba_commands.jv.obj()
+            let nv = ba_commands.jv.str_v(p.name)
+            ba_commands.jv.set(mut o, "name", move nv)
+            let dv = ba_commands.jv.str_v(p.dir)
+            ba_commands.jv.set(mut o, "dir", move dv)
+            let ev = ba_commands.jv.str_v(p.entry)
+            ba_commands.jv.set(mut o, "entry", move ev)
+            let vv = ba_commands.jv.str_v(p.version)
+            ba_commands.jv.set(mut o, "version", move vv)
+            o
+        },
+        .None => ba_commands.jv.null_v(),
+    }
+}
+
+/// `{ "extensions": [...], "count": n }` for discover/list responses.
+priv fn list_response(manifests: Vec<ba_commands.svc.types.ExtManifest>) -> std.json.Value {
+    let items = Vec.new<std.json.Value>()
+    let n = manifests.len()
+    for i in 0..n {
+        let m = manifests[i].clone()
+        items.push(ext_info_json(m))
+    }
+    let exts_v = ba_commands.jv.list_v(move items)
+    let count_v = ba_commands.jv.u64_v(n)
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "extensions", move exts_v)
+    ba_commands.jv.set(mut o, "count", move count_v)
+    o
+}
+
+/// Merge freshly discovered manifests with the existing ones, preserving `loaded` flags by id.
+priv fn merge_manifests(existing: Vec<ba_commands.svc.types.ExtManifest>, fresh: Vec<ba_commands.svc.types.ExtManifest>) -> Vec<ba_commands.svc.types.ExtManifest> {
+    let out = Vec.new<ba_commands.svc.types.ExtManifest>()
+    let n = fresh.len()
+    let en = existing.len()
+    for i in 0..n {
+        let m = fresh[i].clone()
+        for j in 0..en {
+            if existing[j].id == m.id {
+                if existing[j].loaded {
+                    m.loaded = true
+                }
+            }
+        }
+        out.push(m)
+    }
+    out
+}
+
+priv fn loaded_manifest(loaded: ba_commands.svc.types.ExtManifest) -> ba_commands.svc.types.ExtManifest {
+    let m = loaded.clone()
+    m.loaded = true
+    m
+}
+
+/// Insert or replace the manifest for a loaded extension, marking it `loaded`.
+priv fn upsert_manifest(mut ctx: ba_commands.state.CommandContext, loaded: ba_commands.svc.types.ExtManifest) {
+    let out = Vec.new<ba_commands.svc.types.ExtManifest>()
+    let n = ctx.state.ext_manifests.len()
+    let replaced = false
+    for i in 0..n {
+        if ctx.state.ext_manifests[i].id == loaded.id {
+            out.push(loaded_manifest(loaded))
+            replaced = true
+        } else {
+            out.push(ctx.state.ext_manifests[i].clone())
+        }
+    }
+    if !replaced {
+        out.push(loaded_manifest(loaded))
+    }
+    ctx.state.ext_manifests = out
+}
+
+/// Pick the manifest matching a library path or directory, else the single discovered entry.
+priv fn select_manifest(manifests: Vec<ba_commands.svc.types.ExtManifest>, path: str, parent: str) -> Option<ba_commands.svc.types.ExtManifest> {
+    let n = manifests.len()
+    for i in 0..n {
+        if manifests[i].library_path == path {
+            return .Some(manifests[i].clone())
+        }
+    }
+    for j in 0..n {
+        if manifests[j].dir == path || (parent.len() > 0u64 && manifests[j].dir == parent) {
+            return .Some(manifests[j].clone())
+        }
+    }
+    if n == 1u64 {
+        return .Some(manifests[0].clone())
+    }
+    .None
+}
+
+/// Minimal manifest for a direct library path when discovery finds no matching manifest.
+priv fn fallback_manifest(path: str, parent: str) -> ba_commands.svc.types.ExtManifest {
+    ba_commands.svc.types.ExtManifest {
+        id: "",
+        name: "",
+        version: "",
+        api_version: 2u32,
+        dir: parent.clone(),
+        library_path: path.clone(),
+        description: "",
+        blood_pkg: .None,
+        capabilities: Vec.new<str>(),
+        commands: Vec.new<str>(),
+        ops: Vec.new<ba_commands.svc.types.ExtOpInfo>(),
+        state_slots: Vec.new<ba_commands.svc.types.ExtSlotInfo>(),
+        evaluators: Vec.new<ba_commands.svc.types.ExtEvaluatorInfo>(),
+        panels: Vec.new<str>(),
+        overlays: Vec.new<str>(),
+        loaded: false,
+    }
+}
+
+/// Find the extension owning a command/op by name.
+priv fn resolve_ext_for_command(manifests: Vec<ba_commands.svc.types.ExtManifest>, name: str) -> str {
+    let n = manifests.len()
+    for i in 0..n {
+        if ba_commands.jv.contains_str(manifests[i].commands.view_of(), name) {
+            return manifests[i].id.clone()
+        }
+    }
+    ""
+}
+
+/// Find the extension owning a panel id.
+priv fn resolve_ext_for_panel(manifests: Vec<ba_commands.svc.types.ExtManifest>, panel_id: str) -> str {
+    let n = manifests.len()
+    for i in 0..n {
+        if ba_commands.jv.contains_str(manifests[i].panels.view_of(), panel_id) {
+            return manifests[i].id.clone()
+        }
+    }
+    ""
+}
+
+/// Find the extension owning an overlay id.
+priv fn resolve_ext_for_overlay(manifests: Vec<ba_commands.svc.types.ExtManifest>, overlay_id: str) -> str {
+    let n = manifests.len()
+    for i in 0..n {
+        if ba_commands.jv.contains_str(manifests[i].overlays.view_of(), overlay_id) {
+            return manifests[i].id.clone()
+        }
+    }
+    ""
+}
+
+/// Frame from `params["frame"]` (integer or float), falling back to the engine frame.
+priv fn frame_from_params(params: std.json.Value, fallback: i32) -> i32 {
+    match ba_commands.jv.i32_at(params, "frame") {
+        .Some(f) => f,
+        .None => match ba_commands.jv.f64_at(params, "frame") {
+            .Some(x) => x.to_i32(),
+            .None => fallback,
+        },
+    }
+}

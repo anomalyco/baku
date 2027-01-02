@@ -1,0 +1,1810 @@
+namespace ba_ext
+
+// Pure-Blood native extension loader, registration validation, and registry
+// for ba-ext ABI v3. Mirrors crates/ba-ext/src/native_v2.rs. All OS/dlopen and
+// raw callback invocation lives in ext_os.c through the ExtOs service.
+
+@derive(Copy)
+pub struct ExrHooks {
+    pub enter: u64
+    pub leave: u64
+    pub cdylib_trap: u64
+    pub trap_code: u64
+    pub trap_msg: u64
+}
+
+pub struct ExrInvokeTarget {
+    pub fn_ptr: u64
+    pub ext_ctx: u64
+    pub lib_id: u64
+    pub enter: u64
+    pub leave: u64
+    pub cdylib_trap: u64
+    pub trap_code_fn: u64
+    pub trap_msg_fn: u64
+    pub name: str
+    pub ext_id: str
+    pub byte_size: u32
+}
+
+@derive(Copy)
+priv struct ExrSlotPtrs {
+    default_fn: u64
+    validate_fn: u64
+    blend_fn: u64
+}
+
+@derive(Copy)
+priv struct ExrLibPtrs {
+    list_fn: u64
+    apply_fn: u64
+}
+
+@derive(Copy)
+priv struct ExrRef {
+    ext_pos: u64
+    item_idx: u64
+}
+
+priv struct ExrRegistryInner {
+    exts: Vec<LoadedNativeExt>
+    host_lookup: u64
+}
+
+pub struct LoadedNativeExt {
+    lib_handle: u64
+    init: u64
+    lookup: u64
+    ext_ctx: u64
+    shutdown_fn: u64
+    op_calls: Vec<u64>
+    slot_ptrs: Vec<ExrSlotPtrs>
+    eval_fns: Vec<u64>
+    panel_fns: Vec<u64>
+    overlay_build_fns: Vec<u64>
+    overlay_event_fns: Vec<u64>
+    actor_setups: Vec<u64>
+    library_calls: Vec<ExrLibPtrs>
+    hooks: ExrHooks
+    pub info: NativeExtInfo
+    pub blood_package: Option<BloodPackageSpec>
+    pub manifest: Option<NativeExtManifest>
+    pub assets_dir: str
+}
+
+pub struct NativeExtRegistry {
+    inner: std.sync.Shared<std.sync.Mutex<ExrRegistryInner>>
+}
+
+// =============================================================================
+// Registration buffer records (packed LE, written by ext_os.c)
+// =============================================================================
+
+priv struct ExrMetaRec {
+    ext_id: str
+    version: str
+    name: str
+    summary: str
+    ext_ctx: u64
+}
+
+priv struct ExrOpRec {
+    name: str
+    doc: str
+    req_schema_tag: u32
+    resp_schema_tag: u32
+    flags: u32
+    call_fn: u64
+}
+
+priv struct ExrSlotRec {
+    slot_id: str
+    magic: u32
+    version: u32
+    byte_size: u32
+    default_fn: u64
+    validate_fn: u64
+    blend_fn: u64
+}
+
+priv struct ExrEvalRec {
+    eval_id: str
+    slot_id: str
+    flags: u32
+    eval_fn: u64
+}
+
+priv struct ExrActorRec {
+    eval_id: str
+    flags: u32
+    setup_fn: u64
+}
+
+priv struct ExrChannelRec {
+    eval_id: str
+    name: str
+    kind_code: u32
+    flags: u32
+    value: [f32; 4]
+    range: [f32; 2]
+}
+
+priv struct ExrPanelRec {
+    panel_id: str
+    title: str
+    slot_id: str
+    flags: u32
+    build_fn: u64
+}
+
+priv struct ExrOverlayRec {
+    overlay_id: str
+    slot_id: str
+    flags: u32
+    build_fn: u64
+    on_event_fn: u64
+}
+
+priv struct ExrLibraryRec {
+    library_id: str
+    title: str
+    slot_id: str
+    flags: u32
+    list_fn: u64
+    apply_fn: u64
+}
+
+priv struct ExrRegData {
+    meta: Option<ExrMetaRec>
+    shutdown: Option<u64>
+    ops: Vec<ExrOpRec>
+    slots: Vec<ExrSlotRec>
+    evals: Vec<ExrEvalRec>
+    actors: Vec<ExrActorRec>
+    channels: Vec<ExrChannelRec>
+    panels: Vec<ExrPanelRec>
+    overlays: Vec<ExrOverlayRec>
+    libraries: Vec<ExrLibraryRec>
+}
+
+// =============================================================================
+// Small pure helpers
+// =============================================================================
+
+priv fn exr_cmp_str(a: str, b: str) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+priv fn exr_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let op = std.path.OsPath.from_str(path.clone())
+    let st = try { std.sys.Fs.stat_follow_os(op)? } catch { _ => return false }
+    st.kind is std.sys.FileKind.Dir
+}
+
+priv fn exr_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let op = std.path.OsPath.from_str(path.clone())
+    let st = try { std.sys.Fs.stat_follow_os(op)? } catch { _ => return false }
+    st.kind is std.sys.FileKind.File
+}
+
+priv fn exr_canonical(path: str) -> str needs { std.sys.Fs } {
+    match ext_canonicalize(path.clone()) {
+        .Ok(p) => p
+        .Err(_) => path.clone()
+    }
+}
+
+priv fn exr_status_name(status: i32) -> Option<str> {
+    if status == BA_EXT_ERR_INVALID_ARG { return .Some("BA_EXT_ERR_INVALID_ARG") }
+    if status == BA_EXT_ERR_INVALID_HANDLE { return .Some("BA_EXT_ERR_INVALID_HANDLE") }
+    if status == BA_EXT_ERR_BUFFER_TOO_SMALL { return .Some("BA_EXT_ERR_BUFFER_TOO_SMALL") }
+    if status == BA_EXT_ERR_IO { return .Some("BA_EXT_ERR_IO") }
+    if status == BA_EXT_ERR_ENGINE { return .Some("BA_EXT_ERR_ENGINE") }
+    if status == BA_EXT_ERR_PANIC { return .Some("BA_EXT_ERR_PANIC") }
+    if status == BA_EXT_ERR_VALIDATION { return .Some("BA_EXT_ERR_VALIDATION") }
+    if status == BA_EXT_ERR_NOT_FOUND { return .Some("BA_EXT_ERR_NOT_FOUND") }
+    .None
+}
+
+priv fn exr_fallback_detail(what: str, status: i32) -> str {
+    match exr_status_name(status) {
+        .Some(name) => "$what returned non-zero status ($name)"
+        .None => "$what returned non-zero status ($status)"
+    }
+}
+
+priv fn exr_error_detail(bytes: [u8]) -> Option<str> {
+    let len = bytes.len()
+    if len == 0u64 { return .None }
+    let n = if bytes[len - 1u64] == 0u8 { len - 1u64 } else { len }
+    if n == 0u64 { return .None }
+    let slice = bytes[0u64..n]
+    let parsed = try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => return .None }
+    let raw = std.bytes.of_str(parsed.clone())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 0x7fu8 { return .None }
+        if b < 0x20u8 && b != 9u8 && b != 10u8 && b != 13u8 { return .None }
+        if b == 0xc2u8 && i + 1u64 < raw.len() && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9fu8 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let trimmed = parsed.trim()
+    if trimmed.is_empty() { return .None }
+    .Some(trimmed)
+}
+
+priv fn exr_resolve_assets_dir(package_root: Option<str>, canonical: str, root: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if package_root is .Some(r) {
+        let assets = std.path.join_in(flavor, r.clone(), "assets")
+        let chosen = if exr_is_dir(assets.clone()) { assets } else { r.clone() }
+        return exr_canonical(chosen)
+    }
+    let lib_root = match std.path.parent_view_in(flavor, canonical.clone()) {
+        .Some(p) => p.to_owned()
+        .None => "/".clone()
+    }
+    let c1 = std.path.join_in(flavor, lib_root.clone(), "assets")
+    if exr_is_dir(c1.clone()) { return exr_canonical(c1) }
+    let up1 = std.path.join_in(flavor, lib_root, "..")
+    let c2 = std.path.join_in(flavor, up1.clone(), "assets")
+    if exr_is_dir(c2.clone()) { return exr_canonical(c2) }
+    let up2 = std.path.join_in(flavor, up1, "..")
+    let c3 = std.path.join_in(flavor, up2, "assets")
+    if exr_is_dir(c3.clone()) { return exr_canonical(c3) }
+    root.clone()
+}
+
+// =============================================================================
+// Invocation descriptor methods (no registry lock held)
+// =============================================================================
+
+priv fn exr_finish_out(status: i32, trap_target: str, error_target: str, what: str) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let tc = ExtOs.trap_code()
+    if tc != 0i32 {
+        return .Err(NativeExtError.Trapped { target: trap_target.clone(), code: tc, detail: exo_trap_msg() })
+    }
+    if status != BA_EXT_OK {
+        if ExtOs.out_invalid() != 0i32 {
+            return .Err(NativeExtError.CallFailed { target: error_target.clone(), status: status, detail: exr_fallback_detail(what.clone(), status) })
+        }
+        let out = exo_out_bytes()
+        let detail = match exr_error_detail(out.view_of()) {
+            .Some(d) => d
+            .None => exr_fallback_detail(what.clone(), status)
+        }
+        return .Err(NativeExtError.CallFailed { target: error_target.clone(), status: status, detail: detail })
+    }
+    if ExtOs.out_invalid() != 0i32 {
+        return .Err(NativeExtError.InvalidBinary { format: "BaExtBuffer".clone(), detail: "extension modified the output buffer pointer/capacity or reported a length exceeding its capacity".clone() })
+    }
+    .Ok(exo_out_bytes())
+}
+
+priv fn exr_finish_status(status: i32, target: str, what: str) -> Result<(), NativeExtError> needs { ExtOs } {
+    let tc = ExtOs.trap_code()
+    if tc != 0i32 {
+        return .Err(NativeExtError.Trapped { target: target.clone(), code: tc, detail: exo_trap_msg() })
+    }
+    if status != BA_EXT_OK {
+        return .Err(NativeExtError.CallFailed { target: target.clone(), status: status, detail: exr_fallback_detail(what.clone(), status) })
+    }
+    .Ok(())
+}
+
+pub fn ExrInvokeTarget.call_op(recv: ExrInvokeTarget, scene_handle: u64, req: [u8]) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    if recv.fn_ptr == 0u64 {
+        return .Err(NativeExtError.InvalidDescriptor { ext_id: recv.ext_id.clone(), detail: "op '${recv.name}' has NULL call function pointer" })
+    }
+    let st = ExtOs.invoke_op(recv.fn_ptr, recv.ext_ctx, recv.enter, recv.leave, recv.cdylib_trap, recv.trap_code_fn, recv.trap_msg_fn, scene_handle, req)
+    exr_finish_out(st, recv.name.clone(), recv.name.clone(), "op".clone())
+}
+
+pub fn ExrInvokeTarget.slot_default(recv: ExrInvokeTarget) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    if recv.fn_ptr == 0u64 {
+        return .Err(NativeExtError.InvalidDescriptor { ext_id: recv.ext_id.clone(), detail: "state slot '${recv.name}' has NULL default_bytes pointer" })
+    }
+    let st = ExtOs.invoke_slot_default(recv.fn_ptr, recv.ext_ctx, recv.enter, recv.leave, recv.cdylib_trap, recv.trap_code_fn, recv.trap_msg_fn)
+    let bytes = exr_finish_out(st, recv.name.clone(), "${recv.name}.default_bytes", "default_bytes".clone())?
+    if recv.byte_size > 0u32 && bytes.len() != recv.byte_size.to_u64() {
+        return .Err(NativeExtError.InvalidBinary { format: "state_slot".clone(), detail: "slot '${recv.name}' expected ${recv.byte_size} bytes, default_bytes produced ${bytes.len()}" })
+    }
+    .Ok(bytes)
+}
+
+pub fn ExrInvokeTarget.slot_validate(recv: ExrInvokeTarget, data: [u8]) -> Result<(), NativeExtError> needs { ExtOs } {
+    if recv.byte_size > 0u32 && data.len() != recv.byte_size.to_u64() {
+        return .Err(NativeExtError.InvalidBinary { format: "state_slot".clone(), detail: "slot '${recv.name}' requires exactly ${recv.byte_size} bytes, got ${data.len()}" })
+    }
+    if recv.fn_ptr == 0u64 {
+        return .Ok(())
+    }
+    let st = ExtOs.invoke_slot_validate(recv.fn_ptr, recv.ext_ctx, recv.enter, recv.leave, recv.cdylib_trap, recv.trap_code_fn, recv.trap_msg_fn, data)
+    let tc = ExtOs.trap_code()
+    if tc != 0i32 {
+        return .Err(NativeExtError.Trapped { target: recv.name.clone(), code: tc, detail: exo_trap_msg() })
+    }
+    if st != BA_EXT_OK {
+        return .Err(NativeExtError.CallFailed { target: "${recv.name}.validate", status: st, detail: "state validation rejected bytes".clone() })
+    }
+    .Ok(())
+}
+
+pub fn ExrInvokeTarget.slot_blend(recv: ExrInvokeTarget, a: [u8], b: [u8], t: f32) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    if !std.f32.is_finite(t) {
+        return .Err(NativeExtError.CallFailed { target: "blend_state".clone(), status: BA_EXT_ERR_INVALID_ARG, detail: "blend factor t must be finite".clone() })
+    }
+    if recv.fn_ptr == 0u64 {
+        return .Err(NativeExtError.CallFailed { target: "${recv.name}.blend", status: BA_EXT_ERR_NOT_FOUND, detail: "state slot does not implement blend()".clone() })
+    }
+    let st = ExtOs.invoke_slot_blend(recv.fn_ptr, recv.ext_ctx, recv.enter, recv.leave, recv.cdylib_trap, recv.trap_code_fn, recv.trap_msg_fn, a, b, t)
+    exr_finish_out(st, recv.name.clone(), "${recv.name}.blend", "blend".clone())
+}
+
+pub fn ExrInvokeTarget.eval(recv: ExrInvokeTarget, slot_bytes: [u8], frame: f32, inputs: [u8]) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    if recv.fn_ptr == 0u64 {
+        return .Err(NativeExtError.InvalidDescriptor { ext_id: recv.ext_id.clone(), detail: "evaluator '${recv.name}' has NULL eval pointer" })
+    }
+    let st = ExtOs.invoke_eval(recv.fn_ptr, recv.ext_ctx, recv.enter, recv.leave, recv.cdylib_trap, recv.trap_code_fn, recv.trap_msg_fn, slot_bytes, frame, inputs)
+    exr_finish_out(st, recv.name.clone(), recv.name.clone(), "evaluator".clone())
+}
+
+pub fn ExrInvokeTarget.panel_build(recv: ExrInvokeTarget, slot_bytes: [u8]) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    if recv.fn_ptr == 0u64 {
+        return .Err(NativeExtError.InvalidDescriptor { ext_id: recv.ext_id.clone(), detail: "panel '${recv.name}' has NULL build_panel pointer" })
+    }
+    let st = ExtOs.invoke_panel_build(recv.fn_ptr, recv.ext_ctx, recv.enter, recv.leave, recv.cdylib_trap, recv.trap_code_fn, recv.trap_msg_fn, slot_bytes)
+    let bytes = exr_finish_out(st, recv.name.clone(), recv.name.clone(), "build_panel".clone())?
+    let _ = decode_panel_v2(bytes.view_of())?
+    .Ok(bytes)
+}
+
+pub fn ExrInvokeTarget.overlay_build(recv: ExrInvokeTarget, slot_bytes: [u8], frame: f32) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    if recv.fn_ptr == 0u64 {
+        return .Err(NativeExtError.InvalidDescriptor { ext_id: recv.ext_id.clone(), detail: "overlay '${recv.name}' has NULL build_overlay pointer" })
+    }
+    let st = ExtOs.invoke_overlay_build(recv.fn_ptr, recv.ext_ctx, recv.enter, recv.leave, recv.cdylib_trap, recv.trap_code_fn, recv.trap_msg_fn, slot_bytes, frame)
+    let bytes = exr_finish_out(st, recv.name.clone(), recv.name.clone(), "build_overlay".clone())?
+    let _ = decode_overlay_v1(bytes.view_of())?
+    .Ok(bytes)
+}
+
+pub fn ExrInvokeTarget.overlay_event(recv: ExrInvokeTarget, slot_bytes: [u8], event_bytes: [u8]) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    if recv.fn_ptr == 0u64 {
+        return .Err(NativeExtError.CallFailed { target: "${recv.name}.on_event", status: BA_EXT_ERR_NOT_FOUND, detail: "overlay does not implement on_event".clone() })
+    }
+    let st = ExtOs.invoke_overlay_event(recv.fn_ptr, recv.ext_ctx, recv.enter, recv.leave, recv.cdylib_trap, recv.trap_code_fn, recv.trap_msg_fn, slot_bytes, event_bytes)
+    exr_finish_out(st, recv.name.clone(), "${recv.name}.on_event", "on_event".clone())
+}
+
+pub fn ExrInvokeTarget.actor_setup(recv: ExrInvokeTarget, scene_handle: u64, entity: str, state: [u8]) -> Result<(), NativeExtError> needs { ExtOs } {
+    if recv.fn_ptr == 0u64 {
+        return .Ok(())
+    }
+    let eb = std.bytes.of_str(entity)
+    let i: u64 = 0u64
+    while i < eb.len() {
+        if eb[i] == 0u8 {
+            return .Err(NativeExtError.CallFailed { target: "${recv.name}.setup", status: BA_EXT_ERR_INVALID_ARG, detail: "entity name contains NUL".clone() })
+        }
+        i = i + 1u64
+    }
+    let z = Vec.with_capacity<u8>(eb.len() + 1u64)
+    z.push_bytes(eb.view_of())
+    z.push_byte(0u8)
+    let st = ExtOs.invoke_actor_setup(recv.fn_ptr, recv.ext_ctx, recv.enter, recv.leave, recv.cdylib_trap, recv.trap_code_fn, recv.trap_msg_fn, scene_handle, z.view_of(), state)
+    exr_finish_status(st, "${recv.name}.setup", "actor setup".clone())
+}
+
+pub fn ExrInvokeTarget.library_list(recv: ExrInvokeTarget) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    if recv.fn_ptr == 0u64 {
+        return .Err(NativeExtError.InvalidDescriptor { ext_id: recv.ext_id.clone(), detail: "'${recv.name}.list' is NULL" })
+    }
+    let st = ExtOs.invoke_library_list(recv.fn_ptr, recv.ext_ctx, recv.enter, recv.leave, recv.cdylib_trap, recv.trap_code_fn, recv.trap_msg_fn)
+    exr_finish_out(st, "${recv.name}.list", "${recv.name}.list", "library listing".clone())
+}
+
+pub fn ExrInvokeTarget.library_apply_raw(recv: ExrInvokeTarget, item: str, state: [u8]) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    if recv.fn_ptr == 0u64 {
+        return .Err(NativeExtError.InvalidDescriptor { ext_id: recv.ext_id.clone(), detail: "'${recv.name}.apply' is NULL" })
+    }
+    let ib = std.bytes.of_str(item)
+    let i: u64 = 0u64
+    while i < ib.len() {
+        if ib[i] == 0u8 {
+            return .Err(NativeExtError.CallFailed { target: "${recv.name}.apply", status: BA_EXT_ERR_INVALID_ARG, detail: "item id contains NUL".clone() })
+        }
+        i = i + 1u64
+    }
+    let z = Vec.with_capacity<u8>(ib.len() + 1u64)
+    z.push_bytes(ib.view_of())
+    z.push_byte(0u8)
+    let st = ExtOs.invoke_library_apply(recv.fn_ptr, recv.ext_ctx, recv.enter, recv.leave, recv.cdylib_trap, recv.trap_code_fn, recv.trap_msg_fn, z.view_of(), state)
+    exr_finish_out(st, "${recv.name}.apply", "${recv.name}.apply", "library apply".clone())
+}
+
+pub fn ExrInvokeTarget.shutdown(recv: ExrInvokeTarget) needs { ExtOs } {
+    if recv.fn_ptr != 0u64 {
+        let _ = ExtOs.invoke_shutdown(recv.fn_ptr, recv.ext_ctx, recv.enter, recv.leave, recv.cdylib_trap, recv.trap_code_fn, recv.trap_msg_fn)
+    }
+}
+
+// =============================================================================
+// Registration buffer decode + validation
+// =============================================================================
+
+priv fn exr_decode_reg(bytes: [u8]) -> Result<ExrRegData, NativeExtError> {
+    let r = ExtReader.new(bytes, "blood_reg".clone())
+    let data = ExrRegData {
+        meta: .None
+        shutdown: .None
+        ops: Vec.new<ExrOpRec>()
+        slots: Vec.new<ExrSlotRec>()
+        evals: Vec.new<ExrEvalRec>()
+        actors: Vec.new<ExrActorRec>()
+        channels: Vec.new<ExrChannelRec>()
+        panels: Vec.new<ExrPanelRec>()
+        overlays: Vec.new<ExrOverlayRec>()
+        libraries: Vec.new<ExrLibraryRec>()
+    }
+    while r.remaining() > 0u64 {
+        let tag = r.u8()?
+        if tag == 1u8 {
+            let ext_id = r.str()?
+            let version = r.str()?
+            let name = r.str()?
+            let summary = r.str()?
+            let ext_ctx = r.u64()?
+            data.meta = .Some(ExrMetaRec { ext_id: ext_id, version: version, name: name, summary: summary, ext_ctx: ext_ctx })
+        } else if tag == 2u8 {
+            let fn_ptr = r.u64()?
+            data.shutdown = .Some(fn_ptr)
+        } else if tag == 3u8 {
+            let name = r.str()?
+            let doc = r.str()?
+            let req = r.u32()?
+            let resp = r.u32()?
+            let flags = r.u32()?
+            let call_fn = r.u64()?
+            data.ops.push(ExrOpRec { name: name, doc: doc, req_schema_tag: req, resp_schema_tag: resp, flags: flags, call_fn: call_fn })
+        } else if tag == 4u8 {
+            let slot_id = r.str()?
+            let magic = r.u32()?
+            let version = r.u32()?
+            let byte_size = r.u32()?
+            let default_fn = r.u64()?
+            let validate_fn = r.u64()?
+            let blend_fn = r.u64()?
+            data.slots.push(ExrSlotRec { slot_id: slot_id, magic: magic, version: version, byte_size: byte_size, default_fn: default_fn, validate_fn: validate_fn, blend_fn: blend_fn })
+        } else if tag == 5u8 {
+            let eval_id = r.str()?
+            let slot_id = r.str()?
+            let flags = r.u32()?
+            let eval_fn = r.u64()?
+            data.evals.push(ExrEvalRec { eval_id: eval_id, slot_id: slot_id, flags: flags, eval_fn: eval_fn })
+        } else if tag == 6u8 {
+            let eval_id = r.str()?
+            let flags = r.u32()?
+            let setup_fn = r.u64()?
+            data.actors.push(ExrActorRec { eval_id: eval_id, flags: flags, setup_fn: setup_fn })
+        } else if tag == 7u8 {
+            let eval_id = r.str()?
+            let name = r.str()?
+            let kind_code = r.u32()?
+            let flags = r.u32()?
+            let v0 = std.f32.from_bits(r.u32()?)
+            let v1 = std.f32.from_bits(r.u32()?)
+            let v2 = std.f32.from_bits(r.u32()?)
+            let v3 = std.f32.from_bits(r.u32()?)
+            let min_v = std.f32.from_bits(r.u32()?)
+            let max_v = std.f32.from_bits(r.u32()?)
+            data.channels.push(ExrChannelRec { eval_id: eval_id, name: name, kind_code: kind_code, flags: flags, value: [v0, v1, v2, v3], range: [min_v, max_v] })
+        } else if tag == 8u8 {
+            let panel_id = r.str()?
+            let title = r.str()?
+            let slot_id = r.str()?
+            let flags = r.u32()?
+            let build_fn = r.u64()?
+            data.panels.push(ExrPanelRec { panel_id: panel_id, title: title, slot_id: slot_id, flags: flags, build_fn: build_fn })
+        } else if tag == 9u8 {
+            let overlay_id = r.str()?
+            let slot_id = r.str()?
+            let flags = r.u32()?
+            let build_fn = r.u64()?
+            let on_event_fn = r.u64()?
+            data.overlays.push(ExrOverlayRec { overlay_id: overlay_id, slot_id: slot_id, flags: flags, build_fn: build_fn, on_event_fn: on_event_fn })
+        } else if tag == 10u8 {
+            let library_id = r.str()?
+            let title = r.str()?
+            let slot_id = r.str()?
+            let flags = r.u32()?
+            let list_fn = r.u64()?
+            let apply_fn = r.u64()?
+            data.libraries.push(ExrLibraryRec { library_id: library_id, title: title, slot_id: slot_id, flags: flags, list_fn: list_fn, apply_fn: apply_fn })
+        } else {
+            return .Err(NativeExtError.InvalidBinary { format: "blood_reg".clone(), detail: "unknown record tag $tag" })
+        }
+    }
+    .Ok(data)
+}
+
+priv fn exr_meta_ext_ctx(data: ExrRegData) -> u64 {
+    if data.meta is .Some(m) { return m.ext_ctx }
+    0u64
+}
+
+priv fn exr_check_unique_names(ext_id: str, kind: str, names: [str]) -> Result<(), NativeExtError> {
+    let seen = Set.new<str>()
+    let i: u64 = 0u64
+    while i < names.len() {
+        let nm = names[i].clone()
+        if seen.contains(nm.clone()) {
+            return .Err(NativeExtError.InvalidDescriptor { ext_id: ext_id.clone(), detail: "duplicate $kind '$nm'" })
+        }
+        let _ = seen.insert(nm)
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn exr_validate_reg(data: ExrRegData, canonical: str, root: str, assets_dir: str) -> Result<NativeExtInfo, NativeExtError> {
+    let meta = match data.meta {
+        .Some(m) => ExrMetaRec { ext_id: m.ext_id.clone(), version: m.version.clone(), name: m.name.clone(), summary: m.summary.clone(), ext_ctx: m.ext_ctx }
+        .None => return .Err(NativeExtError.InvalidDescriptor { ext_id: "<unknown>".clone(), detail: "ba_ext_init_blood did not call ba_ext_reg_meta".clone() })
+    }
+    let err_ext_id = if meta.ext_id.is_empty() { "<unknown>".clone() } else { meta.ext_id.clone() }
+    if meta.ext_id.is_empty() || meta.version.is_empty() {
+        return .Err(NativeExtError.InvalidDescriptor { ext_id: err_ext_id.clone(), detail: "extension metadata requires non-empty ext_id and version".clone() })
+    }
+
+    let names = Vec.with_capacity<str>(data.ops.len())
+    let i: u64 = 0u64
+    while i < data.ops.len() { names.push(data.ops[i].name.clone()); i = i + 1u64 }
+    exr_check_unique_names(err_ext_id.clone(), "op".clone(), names.view_of())?
+
+    let names = Vec.with_capacity<str>(data.slots.len())
+    let i: u64 = 0u64
+    while i < data.slots.len() { names.push(data.slots[i].slot_id.clone()); i = i + 1u64 }
+    exr_check_unique_names(err_ext_id.clone(), "state_slot".clone(), names.view_of())?
+
+    let names = Vec.with_capacity<str>(data.evals.len())
+    let i: u64 = 0u64
+    while i < data.evals.len() { names.push(data.evals[i].eval_id.clone()); i = i + 1u64 }
+    exr_check_unique_names(err_ext_id.clone(), "evaluator".clone(), names.view_of())?
+
+    let names = Vec.with_capacity<str>(data.panels.len())
+    let i: u64 = 0u64
+    while i < data.panels.len() { names.push(data.panels[i].panel_id.clone()); i = i + 1u64 }
+    exr_check_unique_names(err_ext_id.clone(), "panel".clone(), names.view_of())?
+
+    let names = Vec.with_capacity<str>(data.overlays.len())
+    let i: u64 = 0u64
+    while i < data.overlays.len() { names.push(data.overlays[i].overlay_id.clone()); i = i + 1u64 }
+    exr_check_unique_names(err_ext_id.clone(), "overlay".clone(), names.view_of())?
+
+    let names = Vec.with_capacity<str>(data.actors.len())
+    let i: u64 = 0u64
+    while i < data.actors.len() { names.push(data.actors[i].eval_id.clone()); i = i + 1u64 }
+    exr_check_unique_names(err_ext_id.clone(), "actor".clone(), names.view_of())?
+
+    let names = Vec.with_capacity<str>(data.libraries.len())
+    let i: u64 = 0u64
+    while i < data.libraries.len() { names.push(data.libraries[i].library_id.clone()); i = i + 1u64 }
+    exr_check_unique_names(err_ext_id.clone(), "library".clone(), names.view_of())?
+
+    let eval_ids = Set.new<str>()
+    let i: u64 = 0u64
+    while i < data.evals.len() {
+        let _ = eval_ids.insert(data.evals[i].eval_id.clone())
+        i = i + 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < data.actors.len() {
+        let actor_id = data.actors[ai].eval_id.clone()
+        if !eval_ids.contains(actor_id.clone()) {
+            return .Err(NativeExtError.InvalidDescriptor { ext_id: err_ext_id.clone(), detail: "actor names unknown evaluator '$actor_id'" })
+        }
+        let seen_channels = Set.new<str>()
+        let ci: u64 = 0u64
+        while ci < data.channels.len() {
+            if data.channels[ci].eval_id == actor_id {
+                let ch_name = data.channels[ci].name.clone()
+                let valid = !ch_name.is_empty()
+                    && ChannelKind.from_code(data.channels[ci].kind_code) is .Some(_)
+                    && std.f32.is_finite(data.channels[ci].value[0])
+                    && std.f32.is_finite(data.channels[ci].value[1])
+                    && std.f32.is_finite(data.channels[ci].value[2])
+                    && std.f32.is_finite(data.channels[ci].value[3])
+                    && std.f32.is_finite(data.channels[ci].range[0])
+                    && std.f32.is_finite(data.channels[ci].range[1])
+                    && !seen_channels.contains(ch_name.clone())
+                if !valid {
+                    return .Err(NativeExtError.InvalidDescriptor { ext_id: err_ext_id.clone(), detail: "actor '$actor_id' has an invalid channel '$ch_name'" })
+                }
+                let _ = seen_channels.insert(ch_name)
+            }
+            ci = ci + 1u64
+        }
+        ai = ai + 1u64
+    }
+
+    let ops = Vec.with_capacity<NativeOpInfo>(data.ops.len())
+    let i: u64 = 0u64
+    while i < data.ops.len() {
+        ops.push(NativeOpInfo {
+            name: data.ops[i].name.clone()
+            doc: data.ops[i].doc.clone()
+            req_schema_tag: data.ops[i].req_schema_tag
+            resp_schema_tag: data.ops[i].resp_schema_tag
+            flags: data.ops[i].flags
+        })
+        i = i + 1u64
+    }
+
+    let state_slots = Vec.with_capacity<NativeSlotInfo>(data.slots.len())
+    let i: u64 = 0u64
+    while i < data.slots.len() {
+        state_slots.push(NativeSlotInfo {
+            slot_id: data.slots[i].slot_id.clone()
+            magic: data.slots[i].magic
+            version: data.slots[i].version
+            byte_size: data.slots[i].byte_size
+            blendable: data.slots[i].blend_fn != 0u64
+        })
+        i = i + 1u64
+    }
+
+    let evaluators = Vec.with_capacity<NativeEvaluatorInfo>(data.evals.len())
+    let i: u64 = 0u64
+    while i < data.evals.len() {
+        evaluators.push(NativeEvaluatorInfo { eval_id: data.evals[i].eval_id.clone(), slot_id: data.evals[i].slot_id.clone(), flags: data.evals[i].flags })
+        i = i + 1u64
+    }
+
+    let panels = Vec.with_capacity<NativePanelInfo>(data.panels.len())
+    let i: u64 = 0u64
+    while i < data.panels.len() {
+        panels.push(NativePanelInfo { panel_id: data.panels[i].panel_id.clone(), title: data.panels[i].title.clone(), slot_id: data.panels[i].slot_id.clone(), flags: data.panels[i].flags })
+        i = i + 1u64
+    }
+
+    let overlays = Vec.with_capacity<NativeOverlayInfo>(data.overlays.len())
+    let i: u64 = 0u64
+    while i < data.overlays.len() {
+        overlays.push(NativeOverlayInfo { overlay_id: data.overlays[i].overlay_id.clone(), slot_id: data.overlays[i].slot_id.clone(), flags: data.overlays[i].flags })
+        i = i + 1u64
+    }
+
+    let actors = Vec.with_capacity<NativeActorInfo>(data.actors.len())
+    let ai: u64 = 0u64
+    while ai < data.actors.len() {
+        let actor_id = data.actors[ai].eval_id.clone()
+        let channels = Vec.with_capacity<NativeChannelInfo>(data.channels.len())
+        let ci: u64 = 0u64
+        while ci < data.channels.len() {
+            if data.channels[ci].eval_id == actor_id {
+                let kind_opt = ChannelKind.from_code(data.channels[ci].kind_code)
+                let kind: ChannelKind = match kind_opt {
+                    .Some(k) => k
+                    .None => return .Err(NativeExtError.InvalidDescriptor { ext_id: err_ext_id.clone(), detail: "actor '$actor_id' has an invalid channel '${data.channels[ci].name}'" })
+                }
+                channels.push(NativeChannelInfo {
+                    name: data.channels[ci].name.clone()
+                    kind: kind
+                    flags: data.channels[ci].flags
+                    value: data.channels[ci].value
+                    range: data.channels[ci].range
+                })
+            }
+            ci = ci + 1u64
+        }
+        actors.push(NativeActorInfo { eval_id: actor_id, flags: data.actors[ai].flags, channels: move channels })
+        ai = ai + 1u64
+    }
+
+    let libraries = Vec.with_capacity<NativeLibraryInfo>(data.libraries.len())
+    let i: u64 = 0u64
+    while i < data.libraries.len() {
+        libraries.push(NativeLibraryInfo { library_id: data.libraries[i].library_id.clone(), title: data.libraries[i].title.clone(), slot_id: data.libraries[i].slot_id.clone(), flags: data.libraries[i].flags })
+        i = i + 1u64
+    }
+
+    .Ok(NativeExtInfo {
+        ext_id: meta.ext_id.clone()
+        version: meta.version.clone()
+        name: meta.name.clone()
+        summary: meta.summary.clone()
+        library_path: canonical.clone()
+        ops: ops
+        state_slots: state_slots
+        evaluators: evaluators
+        panels: panels
+        overlays: overlays
+        root_dir: root.clone()
+        assets_dir: assets_dir.clone()
+        actors: actors
+        libraries: libraries
+    })
+}
+
+// =============================================================================
+// LoadedNativeExt: load, reopen, and callback methods
+// =============================================================================
+
+priv fn exr_cleanup_shutdown(data: ExrRegData, hooks: ExrHooks) needs { ExtOs } {
+    let sfn = 0u64
+    if data.shutdown is .Some(s) { sfn = s }
+    if sfn != 0u64 {
+        let ctx = exr_meta_ext_ctx(data)
+        let _ = ExtOs.invoke_shutdown(sfn, ctx, hooks.enter, hooks.leave, hooks.cdylib_trap, hooks.trap_code, hooks.trap_msg)
+    }
+}
+
+priv fn exr_build_loaded(
+    lib_handle: u64,
+    init: u64,
+    lookup: u64,
+    canonical: str,
+    root: str,
+    assets_dir: str,
+    hooks: ExrHooks,
+    blood_package: Option<BloodPackageSpec>,
+    manifest: Option<NativeExtManifest>,
+    data: ExrRegData,
+) -> Result<LoadedNativeExt, NativeExtError> needs { ExtOs } {
+    let info = exr_validate_reg(data, canonical.clone(), root.clone(), assets_dir.clone())?
+    let ext_ctx = exr_meta_ext_ctx(data)
+    let shutdown_fn = 0u64
+    if data.shutdown is .Some(s) { shutdown_fn = s }
+    let op_calls = Vec.with_capacity<u64>(data.ops.len())
+    let i: u64 = 0u64
+    while i < data.ops.len() { op_calls.push(data.ops[i].call_fn); i = i + 1u64 }
+    let slot_ptrs = Vec.with_capacity<ExrSlotPtrs>(data.slots.len())
+    let i: u64 = 0u64
+    while i < data.slots.len() {
+        slot_ptrs.push(ExrSlotPtrs { default_fn: data.slots[i].default_fn, validate_fn: data.slots[i].validate_fn, blend_fn: data.slots[i].blend_fn })
+        i = i + 1u64
+    }
+    let eval_fns = Vec.with_capacity<u64>(data.evals.len())
+    let i: u64 = 0u64
+    while i < data.evals.len() { eval_fns.push(data.evals[i].eval_fn); i = i + 1u64 }
+    let panel_fns = Vec.with_capacity<u64>(data.panels.len())
+    let i: u64 = 0u64
+    while i < data.panels.len() { panel_fns.push(data.panels[i].build_fn); i = i + 1u64 }
+    let overlay_build_fns = Vec.with_capacity<u64>(data.overlays.len())
+    let i: u64 = 0u64
+    while i < data.overlays.len() { overlay_build_fns.push(data.overlays[i].build_fn); i = i + 1u64 }
+    let overlay_event_fns = Vec.with_capacity<u64>(data.overlays.len())
+    let i: u64 = 0u64
+    while i < data.overlays.len() { overlay_event_fns.push(data.overlays[i].on_event_fn); i = i + 1u64 }
+    let actor_setups = Vec.with_capacity<u64>(data.actors.len())
+    let i: u64 = 0u64
+    while i < data.actors.len() { actor_setups.push(data.actors[i].setup_fn); i = i + 1u64 }
+    let library_calls = Vec.with_capacity<ExrLibPtrs>(data.libraries.len())
+    let i: u64 = 0u64
+    while i < data.libraries.len() {
+        library_calls.push(ExrLibPtrs { list_fn: data.libraries[i].list_fn, apply_fn: data.libraries[i].apply_fn })
+        i = i + 1u64
+    }
+    .Ok(LoadedNativeExt {
+        lib_handle: lib_handle
+        init: init
+        lookup: lookup
+        ext_ctx: ext_ctx
+        shutdown_fn: shutdown_fn
+        op_calls: op_calls
+        slot_ptrs: slot_ptrs
+        eval_fns: eval_fns
+        panel_fns: panel_fns
+        overlay_build_fns: overlay_build_fns
+        overlay_event_fns: overlay_event_fns
+        actor_setups: actor_setups
+        library_calls: library_calls
+        hooks: hooks
+        info: info
+        blood_package: blood_package.clone()
+        manifest: manifest.clone()
+        assets_dir: assets_dir.clone()
+    })
+}
+
+priv fn exr_run_and_build(
+    lib_handle: u64,
+    init: u64,
+    lookup: u64,
+    canonical: str,
+    root: str,
+    assets_dir: str,
+    hooks: ExrHooks,
+    blood_package: Option<BloodPackageSpec>,
+    manifest: Option<NativeExtManifest>,
+) -> Result<LoadedNativeExt, NativeExtError> needs { ExtOs } {
+    let assets_bs = std.bytes.of_str(assets_dir.clone())
+    let lib_bs = std.bytes.of_str(canonical.clone())
+    let status = ExtOs.run_init(init, BA_EXT_BLOOD_ABI_VERSION, assets_bs.view_of(), lookup, lib_bs.view_of(), hooks.enter, hooks.leave, hooks.cdylib_trap, hooks.trap_code, hooks.trap_msg)
+    let tc = ExtOs.trap_code()
+    let trap_detail = exo_trap_msg()
+    let reg_bytes = exo_reg_bytes()
+    let decoded = exr_decode_reg(reg_bytes.view_of())
+    let data = match decoded {
+        .Ok(d) => d
+        .Err(e) => {
+            if tc != 0i32 {
+                return .Err(NativeExtError.Trapped { target: "ba_ext_init_blood".clone(), code: tc, detail: trap_detail.clone() })
+            }
+            if status != BA_EXT_OK {
+                return .Err(NativeExtError.CallFailed { target: "ba_ext_init_blood".clone(), status: status, detail: exr_fallback_detail("ba_ext_init_blood".clone(), status) })
+            }
+            return .Err(e)
+        }
+    }
+    if tc != 0i32 {
+        exr_cleanup_shutdown(data, hooks)
+        return .Err(NativeExtError.Trapped { target: "ba_ext_init_blood".clone(), code: tc, detail: trap_detail.clone() })
+    }
+    if status != BA_EXT_OK {
+        exr_cleanup_shutdown(data, hooks)
+        return .Err(NativeExtError.CallFailed { target: "ba_ext_init_blood".clone(), status: status, detail: exr_fallback_detail("ba_ext_init_blood".clone(), status) })
+    }
+    let built = exr_build_loaded(lib_handle, init, lookup, canonical, root, assets_dir, hooks, blood_package, manifest, data)
+    match built {
+        .Ok(loaded) => .Ok(loaded)
+        .Err(e) => {
+            exr_cleanup_shutdown(data, hooks)
+            .Err(e)
+        }
+    }
+}
+
+pub fn LoadedNativeExt.load_with_lookup_manifest(
+    lib_path: str,
+    host_lookup: u64,
+    blood_package: Option<BloodPackageSpec>,
+    package_root: Option<str>,
+    manifest: Option<NativeExtManifest>,
+) -> Result<LoadedNativeExt, NativeExtError> needs { ExtOs, std.sys.Fs } {
+    let canonical = exr_canonical(lib_path)
+    let flavor = std.path.host_flavor()
+    let root = match package_root {
+        .Some(r) => r.clone()
+        .None => match std.path.parent_view_in(flavor, canonical.clone()) {
+            .Some(p) => p.to_owned()
+            .None => "/".clone()
+        }
+    }
+    let assets_dir = exr_resolve_assets_dir(package_root, canonical.clone(), root.clone())
+    let lib_handle = exo_lib_open(canonical.clone())
+    if lib_handle == 0u64 {
+        return .Err(NativeExtError.LoadLibrary { path: canonical.clone(), message: exo_last_error() })
+    }
+    let enter = exo_lib_sym(lib_handle, "blood_thread_enter".clone())
+    let leave = exo_lib_sym(lib_handle, "blood_thread_leave".clone())
+    let cdylib_trap = exo_lib_sym(lib_handle, "blood_cdylib_last_trap".clone())
+    let trap_code = exo_lib_sym(lib_handle, "blood_last_trap_code".clone())
+    let trap_msg = exo_lib_sym(lib_handle, "blood_last_trap_msg".clone())
+    let init_fn = exo_lib_sym(lib_handle, "ba_ext_init_blood".clone())
+    if init_fn == 0u64 {
+        let _ = ExtOs.lib_close(lib_handle)
+        return .Err(NativeExtError.MissingSymbol { path: canonical.clone(), symbol: "ba_ext_init_blood".clone() })
+    }
+    let hooks = ExrHooks { enter: enter, leave: leave, cdylib_trap: cdylib_trap, trap_code: trap_code, trap_msg: trap_msg }
+    let actual_lookup = if host_lookup != 0u64 { host_lookup } else { ExtOs.default_host_lookup() }
+    exr_run_and_build(lib_handle, init_fn, actual_lookup, canonical, root, assets_dir, hooks, blood_package, manifest)
+}
+
+pub fn LoadedNativeExt.load_with_lookup(
+    lib_path: str,
+    host_lookup: u64,
+    blood_package: Option<BloodPackageSpec>,
+    package_root: Option<str>,
+) -> Result<LoadedNativeExt, NativeExtError> needs { ExtOs, std.sys.Fs } {
+    LoadedNativeExt.load_with_lookup_manifest(lib_path, host_lookup, blood_package, package_root, .None)
+}
+
+pub fn LoadedNativeExt.load(
+    lib_path: str,
+    blood_package: Option<BloodPackageSpec>,
+    package_root: Option<str>,
+) -> Result<LoadedNativeExt, NativeExtError> needs { ExtOs, std.sys.Fs } {
+    LoadedNativeExt.load_with_lookup(lib_path, 0u64, blood_package, package_root)
+}
+
+pub fn LoadedNativeExt.reopen_instance(recv: LoadedNativeExt) -> Result<LoadedNativeExt, NativeExtError> needs { ExtOs } {
+    exr_run_and_build(
+        recv.lib_handle,
+        recv.init,
+        recv.lookup,
+        recv.info.library_path.clone(),
+        recv.info.root_dir.clone(),
+        recv.assets_dir.clone(),
+        recv.hooks,
+        recv.blood_package.clone(),
+        recv.manifest.clone(),
+    )
+}
+
+pub fn LoadedNativeExt.run_shutdown(recv: LoadedNativeExt) needs { ExtOs } {
+    if recv.shutdown_fn != 0u64 {
+        let _ = ExtOs.invoke_shutdown(recv.shutdown_fn, recv.ext_ctx, recv.hooks.enter, recv.hooks.leave, recv.hooks.cdylib_trap, recv.hooks.trap_code, recv.hooks.trap_msg)
+    }
+}
+
+priv fn LoadedNativeExt.exr_target(recv: LoadedNativeExt, fn_ptr: u64, name: str, byte_size: u32) -> ExrInvokeTarget {
+    ExrInvokeTarget {
+        fn_ptr: fn_ptr
+        ext_ctx: recv.ext_ctx
+        lib_id: recv.lib_handle
+        enter: recv.hooks.enter
+        leave: recv.hooks.leave
+        cdylib_trap: recv.hooks.cdylib_trap
+        trap_code_fn: recv.hooks.trap_code
+        trap_msg_fn: recv.hooks.trap_msg
+        name: name.clone()
+        ext_id: recv.info.ext_id.clone()
+        byte_size: byte_size
+    }
+}
+
+pub fn LoadedNativeExt.call_op(recv: LoadedNativeExt, op_idx: u64, scene_handle: u64, req: [u8]) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let op_name = recv.info.ops[op_idx].name.clone()
+    let f = recv.op_calls[op_idx]
+    if f == 0u64 {
+        return .Err(NativeExtError.InvalidDescriptor { ext_id: recv.info.ext_id.clone(), detail: "op '$op_name' has NULL call function pointer" })
+    }
+    let t = recv.exr_target(f, op_name, 0u32)
+    t.call_op(scene_handle, req)
+}
+
+pub fn LoadedNativeExt.default_state(recv: LoadedNativeExt, slot_idx: u64) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let slot_id = recv.info.state_slots[slot_idx].slot_id.clone()
+    let byte_size = recv.info.state_slots[slot_idx].byte_size
+    let f = recv.slot_ptrs[slot_idx].default_fn
+    if f == 0u64 {
+        return .Err(NativeExtError.InvalidDescriptor { ext_id: recv.info.ext_id.clone(), detail: "state slot '$slot_id' has NULL default_bytes pointer" })
+    }
+    let t = recv.exr_target(f, slot_id, byte_size)
+    t.slot_default()
+}
+
+pub fn LoadedNativeExt.validate_state(recv: LoadedNativeExt, slot_idx: u64, bytes: [u8]) -> Result<(), NativeExtError> needs { ExtOs } {
+    let slot_id = recv.info.state_slots[slot_idx].slot_id.clone()
+    let byte_size = recv.info.state_slots[slot_idx].byte_size
+    let f = recv.slot_ptrs[slot_idx].validate_fn
+    let t = recv.exr_target(f, slot_id, byte_size)
+    t.slot_validate(bytes)
+}
+
+pub fn LoadedNativeExt.blend_state(recv: LoadedNativeExt, slot_idx: u64, a: [u8], b: [u8], t: f32) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let slot_id = recv.info.state_slots[slot_idx].slot_id.clone()
+    let f = recv.slot_ptrs[slot_idx].blend_fn
+    let target = recv.exr_target(f, slot_id, 0u32)
+    target.slot_blend(a, b, t)
+}
+
+pub fn LoadedNativeExt.eval(recv: LoadedNativeExt, eval_idx: u64, slot_bytes: [u8], frame: f32, inputs: [u8]) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let eval_id = recv.info.evaluators[eval_idx].eval_id.clone()
+    let f = recv.eval_fns[eval_idx]
+    if f == 0u64 {
+        return .Err(NativeExtError.InvalidDescriptor { ext_id: recv.info.ext_id.clone(), detail: "evaluator '$eval_id' has NULL eval pointer" })
+    }
+    let t = recv.exr_target(f, eval_id, 0u32)
+    t.eval(slot_bytes, frame, inputs)
+}
+
+pub fn LoadedNativeExt.build_panel(recv: LoadedNativeExt, panel_idx: u64, slot_bytes: [u8]) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let panel_id = recv.info.panels[panel_idx].panel_id.clone()
+    let f = recv.panel_fns[panel_idx]
+    if f == 0u64 {
+        return .Err(NativeExtError.InvalidDescriptor { ext_id: recv.info.ext_id.clone(), detail: "panel '$panel_id' has NULL build_panel pointer" })
+    }
+    let t = recv.exr_target(f, panel_id, 0u32)
+    t.panel_build(slot_bytes)
+}
+
+pub fn LoadedNativeExt.build_overlay(recv: LoadedNativeExt, overlay_idx: u64, slot_bytes: [u8], frame: f32) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let overlay_id = recv.info.overlays[overlay_idx].overlay_id.clone()
+    let f = recv.overlay_build_fns[overlay_idx]
+    if f == 0u64 {
+        return .Err(NativeExtError.InvalidDescriptor { ext_id: recv.info.ext_id.clone(), detail: "overlay '$overlay_id' has NULL build_overlay pointer" })
+    }
+    let t = recv.exr_target(f, overlay_id, 0u32)
+    t.overlay_build(slot_bytes, frame)
+}
+
+pub fn LoadedNativeExt.overlay_event(recv: LoadedNativeExt, overlay_idx: u64, slot_bytes: [u8], event_bytes: [u8]) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let overlay_id = recv.info.overlays[overlay_idx].overlay_id.clone()
+    let f = recv.overlay_event_fns[overlay_idx]
+    let t = recv.exr_target(f, overlay_id, 0u32)
+    t.overlay_event(slot_bytes, event_bytes)
+}
+
+pub fn LoadedNativeExt.actor_setup(recv: LoadedNativeExt, idx: u64, scene_handle: u64, entity: str, state: [u8]) -> Result<bool, NativeExtError> needs { ExtOs } {
+    let f = recv.actor_setups[idx]
+    if f == 0u64 {
+        return .Ok(false)
+    }
+    let eval_id = recv.info.actors[idx].eval_id.clone()
+    let t = recv.exr_target(f, eval_id, 0u32)
+    t.actor_setup(scene_handle, entity, state)?
+    .Ok(true)
+}
+
+pub fn LoadedNativeExt.library_list(recv: LoadedNativeExt, idx: u64) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let library_id = recv.info.libraries[idx].library_id.clone()
+    let f = recv.library_calls[idx].list_fn
+    let t = recv.exr_target(f, library_id, 0u32)
+    t.library_list()
+}
+
+pub fn LoadedNativeExt.library_apply(recv: LoadedNativeExt, idx: u64, item: str, state: [u8]) -> Result<ApplyResult, NativeExtError> needs { ExtOs } {
+    let library_id = recv.info.libraries[idx].library_id.clone()
+    let f = recv.library_calls[idx].apply_fn
+    let t = recv.exr_target(f, library_id, 0u32)
+    let bytes = t.library_apply_raw(item, state)?
+    decode_apply(bytes.view_of())
+}
+
+// =============================================================================
+// RegistryInner helpers (pure, called under the mutex)
+// =============================================================================
+
+priv fn exr_find_ext_pos(mut st: ExrRegistryInner, ext_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.exts.len() {
+        if st.exts[i].info.ext_id == ext_id { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn exr_find_op_ref(mut st: ExrRegistryInner, name: str) -> Option<ExrRef> {
+    let i: u64 = 0u64
+    while i < st.exts.len() {
+        let j: u64 = 0u64
+        while j < st.exts[i].info.ops.len() {
+            if st.exts[i].info.ops[j].name == name { return .Some(ExrRef { ext_pos: i, item_idx: j }) }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn exr_find_slot_ref(mut st: ExrRegistryInner, slot_id: str) -> Option<ExrRef> {
+    let i: u64 = 0u64
+    while i < st.exts.len() {
+        let j: u64 = 0u64
+        while j < st.exts[i].info.state_slots.len() {
+            if st.exts[i].info.state_slots[j].slot_id == slot_id { return .Some(ExrRef { ext_pos: i, item_idx: j }) }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn exr_find_eval_ref(mut st: ExrRegistryInner, eval_id: str) -> Option<ExrRef> {
+    let i: u64 = 0u64
+    while i < st.exts.len() {
+        let j: u64 = 0u64
+        while j < st.exts[i].info.evaluators.len() {
+            if st.exts[i].info.evaluators[j].eval_id == eval_id { return .Some(ExrRef { ext_pos: i, item_idx: j }) }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn exr_find_panel_ref(mut st: ExrRegistryInner, panel_id: str) -> Option<ExrRef> {
+    let i: u64 = 0u64
+    while i < st.exts.len() {
+        let j: u64 = 0u64
+        while j < st.exts[i].info.panels.len() {
+            if st.exts[i].info.panels[j].panel_id == panel_id { return .Some(ExrRef { ext_pos: i, item_idx: j }) }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn exr_find_overlay_ref(mut st: ExrRegistryInner, overlay_id: str) -> Option<ExrRef> {
+    let i: u64 = 0u64
+    while i < st.exts.len() {
+        let j: u64 = 0u64
+        while j < st.exts[i].info.overlays.len() {
+            if st.exts[i].info.overlays[j].overlay_id == overlay_id { return .Some(ExrRef { ext_pos: i, item_idx: j }) }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn exr_find_actor_ref(mut st: ExrRegistryInner, eval_id: str) -> Option<ExrRef> {
+    let i: u64 = 0u64
+    while i < st.exts.len() {
+        let j: u64 = 0u64
+        while j < st.exts[i].info.actors.len() {
+            if st.exts[i].info.actors[j].eval_id == eval_id { return .Some(ExrRef { ext_pos: i, item_idx: j }) }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn exr_find_library_ref(mut st: ExrRegistryInner, library_id: str) -> Option<ExrRef> {
+    let i: u64 = 0u64
+    while i < st.exts.len() {
+        let j: u64 = 0u64
+        while j < st.exts[i].info.libraries.len() {
+            if st.exts[i].info.libraries[j].library_id == library_id { return .Some(ExrRef { ext_pos: i, item_idx: j }) }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn exr_target_at(mut st: ExrRegistryInner, ext_pos: u64, fn_ptr: u64, name: str, byte_size: u32) -> ExrInvokeTarget {
+    let ctx = st.exts[ext_pos].ext_ctx
+    let lib_id = st.exts[ext_pos].lib_handle
+    let hooks = st.exts[ext_pos].hooks
+    let ext_id = st.exts[ext_pos].info.ext_id.clone()
+    ExrInvokeTarget {
+        fn_ptr: fn_ptr
+        ext_ctx: ctx
+        lib_id: lib_id
+        enter: hooks.enter
+        leave: hooks.leave
+        cdylib_trap: hooks.cdylib_trap
+        trap_code_fn: hooks.trap_code
+        trap_msg_fn: hooks.trap_msg
+        name: name.clone()
+        ext_id: ext_id
+        byte_size: byte_size
+    }
+}
+
+priv fn exr_lookup_op(mut st: ExrRegistryInner, name: str) -> Option<ExrInvokeTarget> {
+    match exr_find_op_ref(mut st, name.clone()) {
+        .Some(r) => {
+            let f = st.exts[r.ext_pos].op_calls[r.item_idx]
+            .Some(exr_target_at(mut st, r.ext_pos, f, name.clone(), 0u32))
+        }
+        .None => .None
+    }
+}
+
+priv fn exr_lookup_slot_by(mut st: ExrRegistryInner, slot_id: str, which: u32) -> Option<ExrInvokeTarget> {
+    match exr_find_slot_ref(mut st, slot_id.clone()) {
+        .Some(r) => {
+            let ptrs = st.exts[r.ext_pos].slot_ptrs[r.item_idx]
+            let f = if which == 0u32 { ptrs.default_fn } else if which == 1u32 { ptrs.validate_fn } else { ptrs.blend_fn }
+            let bs = st.exts[r.ext_pos].info.state_slots[r.item_idx].byte_size
+            .Some(exr_target_at(mut st, r.ext_pos, f, slot_id.clone(), bs))
+        }
+        .None => .None
+    }
+}
+
+priv fn exr_lookup_slot_default(mut st: ExrRegistryInner, slot_id: str) -> Option<ExrInvokeTarget> {
+    exr_lookup_slot_by(mut st, slot_id, 0u32)
+}
+
+priv fn exr_lookup_slot_validate(mut st: ExrRegistryInner, slot_id: str) -> Option<ExrInvokeTarget> {
+    exr_lookup_slot_by(mut st, slot_id, 1u32)
+}
+
+priv fn exr_lookup_slot_blend(mut st: ExrRegistryInner, slot_id: str) -> Option<ExrInvokeTarget> {
+    exr_lookup_slot_by(mut st, slot_id, 2u32)
+}
+
+priv fn exr_lookup_eval(mut st: ExrRegistryInner, eval_id: str) -> Option<ExrInvokeTarget> {
+    match exr_find_eval_ref(mut st, eval_id.clone()) {
+        .Some(r) => {
+            let f = st.exts[r.ext_pos].eval_fns[r.item_idx]
+            .Some(exr_target_at(mut st, r.ext_pos, f, eval_id.clone(), 0u32))
+        }
+        .None => .None
+    }
+}
+
+priv fn exr_lookup_panel(mut st: ExrRegistryInner, panel_id: str) -> Option<ExrInvokeTarget> {
+    match exr_find_panel_ref(mut st, panel_id.clone()) {
+        .Some(r) => {
+            let f = st.exts[r.ext_pos].panel_fns[r.item_idx]
+            .Some(exr_target_at(mut st, r.ext_pos, f, panel_id.clone(), 0u32))
+        }
+        .None => .None
+    }
+}
+
+priv fn exr_lookup_overlay_build(mut st: ExrRegistryInner, overlay_id: str) -> Option<ExrInvokeTarget> {
+    match exr_find_overlay_ref(mut st, overlay_id.clone()) {
+        .Some(r) => {
+            let f = st.exts[r.ext_pos].overlay_build_fns[r.item_idx]
+            .Some(exr_target_at(mut st, r.ext_pos, f, overlay_id.clone(), 0u32))
+        }
+        .None => .None
+    }
+}
+
+priv fn exr_lookup_overlay_event(mut st: ExrRegistryInner, overlay_id: str) -> Option<ExrInvokeTarget> {
+    match exr_find_overlay_ref(mut st, overlay_id.clone()) {
+        .Some(r) => {
+            let f = st.exts[r.ext_pos].overlay_event_fns[r.item_idx]
+            .Some(exr_target_at(mut st, r.ext_pos, f, overlay_id.clone(), 0u32))
+        }
+        .None => .None
+    }
+}
+
+priv fn exr_lookup_actor_setup(mut st: ExrRegistryInner, eval_id: str) -> Option<ExrInvokeTarget> {
+    match exr_find_actor_ref(mut st, eval_id.clone()) {
+        .Some(r) => {
+            let f = st.exts[r.ext_pos].actor_setups[r.item_idx]
+            .Some(exr_target_at(mut st, r.ext_pos, f, eval_id.clone(), 0u32))
+        }
+        .None => .None
+    }
+}
+
+priv fn exr_lookup_library_list(mut st: ExrRegistryInner, library_id: str) -> Option<ExrInvokeTarget> {
+    match exr_find_library_ref(mut st, library_id.clone()) {
+        .Some(r) => {
+            let f = st.exts[r.ext_pos].library_calls[r.item_idx].list_fn
+            .Some(exr_target_at(mut st, r.ext_pos, f, library_id.clone(), 0u32))
+        }
+        .None => .None
+    }
+}
+
+priv fn exr_lookup_library_apply(mut st: ExrRegistryInner, library_id: str) -> Option<ExrInvokeTarget> {
+    match exr_find_library_ref(mut st, library_id.clone()) {
+        .Some(r) => {
+            let f = st.exts[r.ext_pos].library_calls[r.item_idx].apply_fn
+            .Some(exr_target_at(mut st, r.ext_pos, f, library_id.clone(), 0u32))
+        }
+        .None => .None
+    }
+}
+
+priv fn exr_register_loaded(mut st: ExrRegistryInner, move loaded: LoadedNativeExt) -> (Result<NativeExtInfo, NativeExtError>, bool) {
+    let ext_id = loaded.info.ext_id.clone()
+    match exr_find_ext_pos(mut st, ext_id.clone()) {
+        .Some(pos) => {
+            if st.exts[pos].info.library_path == loaded.info.library_path {
+                return (.Ok(st.exts[pos].info.clone()), false)
+            }
+            return (.Err(NativeExtError.Duplicate { kind: "extension".clone(), name: ext_id.clone() }), false)
+        }
+        .None => {}
+    }
+    let i: u64 = 0u64
+    while i < loaded.info.ops.len() {
+        let nm = loaded.info.ops[i].name.clone()
+        if exr_find_op_ref(mut st, nm.clone()) is .Some(_) {
+            return (.Err(NativeExtError.Duplicate { kind: "op".clone(), name: nm }), false)
+        }
+        i = i + 1u64
+    }
+    let i: u64 = 0u64
+    while i < loaded.info.state_slots.len() {
+        let nm = loaded.info.state_slots[i].slot_id.clone()
+        if exr_find_slot_ref(mut st, nm.clone()) is .Some(_) {
+            return (.Err(NativeExtError.Duplicate { kind: "state_slot".clone(), name: nm }), false)
+        }
+        i = i + 1u64
+    }
+    let i: u64 = 0u64
+    while i < loaded.info.evaluators.len() {
+        let nm = loaded.info.evaluators[i].eval_id.clone()
+        if exr_find_eval_ref(mut st, nm.clone()) is .Some(_) {
+            return (.Err(NativeExtError.Duplicate { kind: "evaluator".clone(), name: nm }), false)
+        }
+        i = i + 1u64
+    }
+    let i: u64 = 0u64
+    while i < loaded.info.panels.len() {
+        let nm = loaded.info.panels[i].panel_id.clone()
+        if exr_find_panel_ref(mut st, nm.clone()) is .Some(_) {
+            return (.Err(NativeExtError.Duplicate { kind: "panel".clone(), name: nm }), false)
+        }
+        i = i + 1u64
+    }
+    let i: u64 = 0u64
+    while i < loaded.info.overlays.len() {
+        let nm = loaded.info.overlays[i].overlay_id.clone()
+        if exr_find_overlay_ref(mut st, nm.clone()) is .Some(_) {
+            return (.Err(NativeExtError.Duplicate { kind: "overlay".clone(), name: nm }), false)
+        }
+        i = i + 1u64
+    }
+    let i: u64 = 0u64
+    while i < loaded.info.actors.len() {
+        let nm = loaded.info.actors[i].eval_id.clone()
+        if exr_find_actor_ref(mut st, nm.clone()) is .Some(_) {
+            return (.Err(NativeExtError.Duplicate { kind: "actor".clone(), name: nm }), false)
+        }
+        i = i + 1u64
+    }
+    let i: u64 = 0u64
+    while i < loaded.info.libraries.len() {
+        let nm = loaded.info.libraries[i].library_id.clone()
+        if exr_find_library_ref(mut st, nm.clone()) is .Some(_) {
+            return (.Err(NativeExtError.Duplicate { kind: "library".clone(), name: nm }), false)
+        }
+        i = i + 1u64
+    }
+    let info = loaded.info.clone()
+    st.exts.push(move loaded)
+    (.Ok(info), true)
+}
+
+priv fn exr_list_infos(mut st: ExrRegistryInner) -> Vec<NativeExtInfo> {
+    let out = Vec.with_capacity<NativeExtInfo>(st.exts.len())
+    let i: u64 = 0u64
+    while i < st.exts.len() {
+        out.push(st.exts[i].info.clone())
+        i = i + 1u64
+    }
+    out.sort_by { a, b => exr_cmp_str(a.ext_id.clone(), b.ext_id.clone()) }
+    out
+}
+
+priv fn exr_get_extension_info(mut st: ExrRegistryInner, ext_id: str) -> Option<NativeExtInfo> {
+    match exr_find_ext_pos(mut st, ext_id) {
+        .Some(pos) => .Some(st.exts[pos].info.clone())
+        .None => .None
+    }
+}
+
+priv fn exr_blood_packages_list(mut st: ExrRegistryInner) -> Vec<BloodPackageSpec> {
+    let pairs = Vec.with_capacity<(str, BloodPackageSpec)>(st.exts.len())
+    let i: u64 = 0u64
+    while i < st.exts.len() {
+        if st.exts[i].blood_package is .Some(b) {
+            pairs.push((st.exts[i].info.ext_id.clone(), b.clone()))
+        }
+        i = i + 1u64
+    }
+    pairs.sort_by { a, b => exr_cmp_str(a.0.clone(), b.0.clone()) }
+    let out = Vec.with_capacity<BloodPackageSpec>(pairs.len())
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        out.push(pairs[i].1.clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn exr_manifest_for_extension(mut st: ExrRegistryInner, ext_id: str) -> Option<NativeExtManifest> {
+    match exr_find_ext_pos(mut st, ext_id) {
+        .Some(pos) => match st.exts[pos].manifest {
+            .Some(m) => .Some(m.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn exr_manifest_for_evaluator(mut st: ExrRegistryInner, eval_id: str) -> Option<NativeExtManifest> {
+    match exr_find_eval_ref(mut st, eval_id) {
+        .Some(r) => {
+            let ext_pos = r.ext_pos
+            let found = exr_manifest_for_extension(mut st, st.exts[ext_pos].info.ext_id.clone())
+            found
+        }
+        .None => .None
+    }
+}
+
+priv fn exr_ext_id_for_evaluator(mut st: ExrRegistryInner, eval_id: str) -> Option<str> {
+    match exr_find_eval_ref(mut st, eval_id) {
+        .Some(r) => .Some(st.exts[r.ext_pos].info.ext_id.clone())
+        .None => .None
+    }
+}
+
+priv fn exr_slot_id_for_evaluator(mut st: ExrRegistryInner, eval_id: str) -> Option<str> {
+    match exr_find_eval_ref(mut st, eval_id) {
+        .Some(r) => .Some(st.exts[r.ext_pos].info.evaluators[r.item_idx].slot_id.clone())
+        .None => .None
+    }
+}
+
+priv fn exr_actor_info(mut st: ExrRegistryInner, eval_id: str) -> Option<NativeActorInfo> {
+    match exr_find_actor_ref(mut st, eval_id) {
+        .Some(r) => .Some(st.exts[r.ext_pos].info.actors[r.item_idx].clone())
+        .None => .None
+    }
+}
+
+priv fn exr_library_info(mut st: ExrRegistryInner, library_id: str) -> Result<NativeLibraryInfo, NativeExtError> {
+    match exr_find_library_ref(mut st, library_id.clone()) {
+        .Some(r) => .Ok(st.exts[r.ext_pos].info.libraries[r.item_idx].clone())
+        .None => .Err(NativeExtError.NotFound { kind: "library".clone(), name: library_id.clone() })
+    }
+}
+
+priv fn exr_slot_id_for_panel(mut st: ExrRegistryInner, panel_id: str) -> Option<str> {
+    match exr_find_panel_ref(mut st, panel_id) {
+        .Some(r) => {
+            let s = st.exts[r.ext_pos].info.panels[r.item_idx].slot_id.clone()
+            if s.is_empty() { return .None }
+            .Some(s)
+        }
+        .None => .None
+    }
+}
+
+priv fn exr_slot_id_for_overlay(mut st: ExrRegistryInner, overlay_id: str) -> Option<str> {
+    match exr_find_overlay_ref(mut st, overlay_id) {
+        .Some(r) => {
+            let s = st.exts[r.ext_pos].info.overlays[r.item_idx].slot_id.clone()
+            if s.is_empty() { return .None }
+            .Some(s)
+        }
+        .None => .None
+    }
+}
+
+priv fn exr_find_eval_owner(mut st: ExrRegistryInner, eval_id: str) -> Result<(LoadedNativeExt, u64), NativeExtError> {
+    match exr_find_eval_ref(mut st, eval_id.clone()) {
+        .Some(r) => {
+            let owner = st.exts[r.ext_pos].clone()
+            .Ok((owner, r.item_idx))
+        }
+        .None => .Err(NativeExtError.NotFound { kind: "evaluator".clone(), name: eval_id.clone() })
+    }
+}
+
+// =============================================================================
+// NativeExtRegistry
+// =============================================================================
+
+pub fn NativeExtRegistry.new() -> NativeExtRegistry {
+    NativeExtRegistry {
+        inner: std.sync.Shared.new_mutex<ExrRegistryInner>(ExrRegistryInner {
+            exts: Vec.new<LoadedNativeExt>()
+            host_lookup: 0u64
+        })
+    }
+}
+
+pub fn NativeExtRegistry.with_host_lookup(lookup: u64) -> NativeExtRegistry {
+    let reg = NativeExtRegistry.new()
+    reg.set_host_lookup(lookup)
+    reg
+}
+
+pub fn NativeExtRegistry.set_host_lookup(recv: NativeExtRegistry, lookup: u64) {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => { st.host_lookup = lookup } })
+}
+
+pub fn NativeExtRegistry.load_path(recv: NativeExtRegistry, path: str) -> Result<NativeExtInfo, NativeExtError> needs { ExtOs, std.sys.Fs, std.sys.Env } {
+    let held = std.sync.Shared.with_mutex(recv.inner, { mut st => st.host_lookup })
+    recv.load_path_with_lookup(path, held)
+}
+
+pub fn NativeExtRegistry.load_path_with_lookup(recv: NativeExtRegistry, path: str, host_lookup: u64) -> Result<NativeExtInfo, NativeExtError> needs { ExtOs, std.sys.Fs, std.sys.Env } {
+    let flavor = std.path.host_flavor()
+    let want_manifest = "extension.toml"
+    let lib_path = ""
+    let pkg: Option<BloodPackageSpec> = .None
+    let root: Option<str> = .None
+    let man: Option<NativeExtManifest> = .None
+    if exr_is_dir(path.clone()) {
+        let mp = std.path.join_in(flavor, path.clone(), "extension.toml")
+        let m = parse_manifest_toml(mp)?
+        let lp_opt = m.library_path.clone()
+        let lp = match lp_opt {
+            .Some(p) => p
+            .None => return .Err(NativeExtError.LoadLibrary { path: path.clone(), message: "compiled library '${m.library_name}' not found under extension root" })
+        }
+        lib_path = lp
+        if m.blood_package is .Some(b) { pkg = .Some(b.clone()) }
+        root = .Some(m.root_dir.clone())
+        man = .Some(m.clone())
+    } else {
+        let fname = try { std.path.file_name_in(flavor, path.clone())? } catch { _ => "" }
+        let is_manifest = if fname.is_empty() { false } else { std.text.eq_ignore_ascii_case(fname.clone(), want_manifest.clone()) }
+        if is_manifest {
+            let m = parse_manifest_toml(path.clone())?
+            let lp_opt = m.library_path.clone()
+            let lp = match lp_opt {
+                .Some(p) => p
+                .None => return .Err(NativeExtError.LoadLibrary { path: path.clone(), message: "compiled library '${m.library_name}' not found under extension root" })
+            }
+            lib_path = lp
+            if m.blood_package is .Some(b) { pkg = .Some(b.clone()) }
+            root = .Some(m.root_dir.clone())
+            man = .Some(m.clone())
+        } else {
+            lib_path = path.clone()
+        }
+    }
+    let loaded = LoadedNativeExt.load_with_lookup_manifest(lib_path, host_lookup, pkg, root, man)?
+    let (result, inserted) = std.sync.Shared.with_mutex(recv.inner, { mut st => {
+        let copy = loaded.clone()
+        exr_register_loaded(mut st, move copy)
+    }})
+    if !inserted {
+        LoadedNativeExt.run_shutdown(loaded)
+    }
+    result
+}
+
+pub fn NativeExtRegistry.discover_and_load(recv: NativeExtRegistry, extra_dirs: [str], project_dir: Option<str>) -> (Vec<NativeExtInfo>, Vec<NativeExtError>) needs { ExtOs, std.sys.Fs, std.sys.Env } {
+    let (manifests, errors) = discover_manifests(extra_dirs.to_vec(), project_dir.clone())
+    let loaded = Vec.new<NativeExtInfo>()
+    let i: u64 = 0u64
+    while i < manifests.len() {
+        let path = manifests[i].manifest_path.clone()
+        match recv.load_path(path) {
+            .Ok(info) => loaded.push(move info)
+            .Err(e) => errors.push(move e)
+        }
+        i = i + 1u64
+    }
+    (loaded, errors)
+}
+
+pub fn NativeExtRegistry.list(recv: NativeExtRegistry) -> Vec<NativeExtInfo> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_list_infos(mut st) })
+}
+
+pub fn NativeExtRegistry.get_extension(recv: NativeExtRegistry, ext_id: str) -> Option<NativeExtInfo> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_get_extension_info(mut st, ext_id.clone()) })
+}
+
+pub fn NativeExtRegistry.blood_packages(recv: NativeExtRegistry) -> Vec<BloodPackageSpec> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_blood_packages_list(mut st) })
+}
+
+pub fn NativeExtRegistry.lookup_op(recv: NativeExtRegistry, op_name: str) -> Option<ExrInvokeTarget> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_lookup_op(mut st, op_name.clone()) })
+}
+
+pub fn NativeExtRegistry.lookup_slot_default(recv: NativeExtRegistry, slot_id: str) -> Option<ExrInvokeTarget> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_lookup_slot_default(mut st, slot_id.clone()) })
+}
+
+pub fn NativeExtRegistry.lookup_slot_validate(recv: NativeExtRegistry, slot_id: str) -> Option<ExrInvokeTarget> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_lookup_slot_validate(mut st, slot_id.clone()) })
+}
+
+pub fn NativeExtRegistry.lookup_slot_blend(recv: NativeExtRegistry, slot_id: str) -> Option<ExrInvokeTarget> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_lookup_slot_blend(mut st, slot_id.clone()) })
+}
+
+pub fn NativeExtRegistry.lookup_eval(recv: NativeExtRegistry, eval_id: str) -> Option<ExrInvokeTarget> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_lookup_eval(mut st, eval_id.clone()) })
+}
+
+pub fn NativeExtRegistry.lookup_panel(recv: NativeExtRegistry, panel_id: str) -> Option<ExrInvokeTarget> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_lookup_panel(mut st, panel_id.clone()) })
+}
+
+pub fn NativeExtRegistry.lookup_overlay_build(recv: NativeExtRegistry, overlay_id: str) -> Option<ExrInvokeTarget> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_lookup_overlay_build(mut st, overlay_id.clone()) })
+}
+
+pub fn NativeExtRegistry.lookup_overlay_event(recv: NativeExtRegistry, overlay_id: str) -> Option<ExrInvokeTarget> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_lookup_overlay_event(mut st, overlay_id.clone()) })
+}
+
+pub fn NativeExtRegistry.lookup_actor_setup(recv: NativeExtRegistry, eval_id: str) -> Option<ExrInvokeTarget> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_lookup_actor_setup(mut st, eval_id.clone()) })
+}
+
+pub fn NativeExtRegistry.lookup_library_list(recv: NativeExtRegistry, library_id: str) -> Option<ExrInvokeTarget> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_lookup_library_list(mut st, library_id.clone()) })
+}
+
+pub fn NativeExtRegistry.lookup_library_apply(recv: NativeExtRegistry, library_id: str) -> Option<ExrInvokeTarget> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_lookup_library_apply(mut st, library_id.clone()) })
+}
+
+pub fn NativeExtRegistry.call_op(recv: NativeExtRegistry, op_name: str, scene_handle: u64, req: [u8]) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let target_opt = recv.lookup_op(op_name.clone())
+    let t = match target_opt {
+        .Some(v) => v
+        .None => return .Err(NativeExtError.NotFound { kind: "op".clone(), name: op_name.clone() })
+    }
+    t.call_op(scene_handle, req)
+}
+
+pub fn NativeExtRegistry.default_state(recv: NativeExtRegistry, slot_id: str) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let target_opt = recv.lookup_slot_default(slot_id.clone())
+    let t = match target_opt {
+        .Some(v) => v
+        .None => return .Err(NativeExtError.NotFound { kind: "state_slot".clone(), name: slot_id.clone() })
+    }
+    t.slot_default()
+}
+
+pub fn NativeExtRegistry.validate_state(recv: NativeExtRegistry, slot_id: str, bytes: [u8]) -> Result<(), NativeExtError> needs { ExtOs } {
+    let target_opt = recv.lookup_slot_validate(slot_id.clone())
+    let t = match target_opt {
+        .Some(v) => v
+        .None => return .Err(NativeExtError.NotFound { kind: "state_slot".clone(), name: slot_id.clone() })
+    }
+    t.slot_validate(bytes)
+}
+
+pub fn NativeExtRegistry.blend_state(recv: NativeExtRegistry, slot_id: str, a: [u8], b: [u8], t: f32) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let target_opt = recv.lookup_slot_blend(slot_id.clone())
+    let target = match target_opt {
+        .Some(v) => v
+        .None => return .Err(NativeExtError.NotFound { kind: "state_slot".clone(), name: slot_id.clone() })
+    }
+    target.slot_blend(a, b, t)
+}
+
+pub fn NativeExtRegistry.evaluator_instance(recv: NativeExtRegistry, eval_id: str) -> Result<(LoadedNativeExt, u64), NativeExtError> needs { ExtOs } {
+    let found = std.sync.Shared.with_mutex(recv.inner, { mut st => exr_find_eval_owner(mut st, eval_id.clone()) })?
+    let owner = found.0
+    let instance = owner.reopen_instance()?
+    let idx: i64 = -1i64
+    let i: u64 = 0u64
+    while i < instance.info.evaluators.len() {
+        if instance.info.evaluators[i].eval_id == eval_id {
+            idx = i.to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    if idx < 0i64 {
+        return .Err(NativeExtError.NotFound { kind: "evaluator".clone(), name: eval_id.clone() })
+    }
+    .Ok((instance, idx.to_u64()))
+}
+
+pub fn NativeExtRegistry.eval(recv: NativeExtRegistry, eval_id: str, slot_bytes: [u8], frame: f32, inputs: [u8]) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let target_opt = recv.lookup_eval(eval_id.clone())
+    let t = match target_opt {
+        .Some(v) => v
+        .None => return .Err(NativeExtError.NotFound { kind: "evaluator".clone(), name: eval_id.clone() })
+    }
+    t.eval(slot_bytes, frame, inputs)
+}
+
+pub fn NativeExtRegistry.extension_id_for_evaluator(recv: NativeExtRegistry, eval_id: str) -> Option<str> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_ext_id_for_evaluator(mut st, eval_id.clone()) })
+}
+
+pub fn NativeExtRegistry.manifest_for_evaluator(recv: NativeExtRegistry, eval_id: str) -> Option<NativeExtManifest> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_manifest_for_evaluator(mut st, eval_id.clone()) })
+}
+
+pub fn NativeExtRegistry.manifest_for_extension(recv: NativeExtRegistry, ext_id: str) -> Option<NativeExtManifest> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_manifest_for_extension(mut st, ext_id.clone()) })
+}
+
+pub fn NativeExtRegistry.slot_id_for_evaluator(recv: NativeExtRegistry, eval_id: str) -> Option<str> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_slot_id_for_evaluator(mut st, eval_id.clone()) })
+}
+
+pub fn NativeExtRegistry.actor(recv: NativeExtRegistry, eval_id: str) -> Option<NativeActorInfo> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_actor_info(mut st, eval_id.clone()) })
+}
+
+pub fn NativeExtRegistry.actor_setup(recv: NativeExtRegistry, eval_id: str, scene_handle: u64, entity: str, state: [u8]) -> Result<bool, NativeExtError> needs { ExtOs } {
+    let target_opt = recv.lookup_actor_setup(eval_id.clone())
+    let t = match target_opt {
+        .Some(v) => v
+        .None => return .Ok(false)
+    }
+    if t.fn_ptr == 0u64 {
+        return .Ok(false)
+    }
+    t.actor_setup(scene_handle, entity, state)?
+    .Ok(true)
+}
+
+pub fn NativeExtRegistry.library_info(recv: NativeExtRegistry, library_id: str) -> Result<NativeLibraryInfo, NativeExtError> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_library_info(mut st, library_id.clone()) })
+}
+
+pub fn NativeExtRegistry.library_listing(recv: NativeExtRegistry, library_id: str) -> Result<(Vec<u8>, Vec<LibraryItem>), NativeExtError> needs { ExtOs } {
+    let target_opt = recv.lookup_library_list(library_id.clone())
+    let t = match target_opt {
+        .Some(v) => v
+        .None => return .Err(NativeExtError.NotFound { kind: "library".clone(), name: library_id.clone() })
+    }
+    let bytes = t.library_list()?
+    let items = decode_library(bytes.view_of())?
+    .Ok((bytes, items))
+}
+
+pub fn NativeExtRegistry.library_apply(recv: NativeExtRegistry, library_id: str, item_id: str, state: [u8]) -> Result<ApplyResult, NativeExtError> needs { ExtOs } {
+    let target_opt = recv.lookup_library_apply(library_id.clone())
+    let t = match target_opt {
+        .Some(v) => v
+        .None => return .Err(NativeExtError.NotFound { kind: "library".clone(), name: library_id.clone() })
+    }
+    let bytes = t.library_apply_raw(item_id, state)?
+    decode_apply(bytes.view_of())
+}
+
+pub fn NativeExtRegistry.build_panel(recv: NativeExtRegistry, panel_id: str, slot_bytes: [u8]) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let target_opt = recv.lookup_panel(panel_id.clone())
+    let t = match target_opt {
+        .Some(v) => v
+        .None => return .Err(NativeExtError.NotFound { kind: "panel".clone(), name: panel_id.clone() })
+    }
+    t.panel_build(slot_bytes)
+}
+
+pub fn NativeExtRegistry.build_overlay(recv: NativeExtRegistry, overlay_id: str, slot_bytes: [u8], frame: f32) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let target_opt = recv.lookup_overlay_build(overlay_id.clone())
+    let t = match target_opt {
+        .Some(v) => v
+        .None => return .Err(NativeExtError.NotFound { kind: "overlay".clone(), name: overlay_id.clone() })
+    }
+    t.overlay_build(slot_bytes, frame)
+}
+
+pub fn NativeExtRegistry.overlay_event(recv: NativeExtRegistry, overlay_id: str, slot_bytes: [u8], event_bytes: [u8]) -> Result<Vec<u8>, NativeExtError> needs { ExtOs } {
+    let target_opt = recv.lookup_overlay_event(overlay_id.clone())
+    let t = match target_opt {
+        .Some(v) => v
+        .None => return .Err(NativeExtError.NotFound { kind: "overlay".clone(), name: overlay_id.clone() })
+    }
+    t.overlay_event(slot_bytes, event_bytes)
+}
+
+pub fn NativeExtRegistry.slot_id_for_panel(recv: NativeExtRegistry, panel_id: str) -> Option<str> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_slot_id_for_panel(mut st, panel_id.clone()) })
+}
+
+pub fn NativeExtRegistry.slot_id_for_overlay(recv: NativeExtRegistry, overlay_id: str) -> Option<str> {
+    std.sync.Shared.with_mutex(recv.inner, { mut st => exr_slot_id_for_overlay(mut st, overlay_id.clone()) })
+}
+
+pub fn NativeExtRegistry.release_into(move recv: NativeExtRegistry, mut out: Vec<LoadedNativeExt>) {
+    let NativeExtRegistry { inner } = move recv
+    std.sync.Shared.release_mutex_with(move inner, { move st => {
+        let i: u64 = 0u64
+        while i < st.exts.len() {
+            out.push(st.exts[i].clone())
+            i = i + 1u64
+        }
+    }})
+}
+
+pub fn NativeExtRegistry.release(move recv: NativeExtRegistry) needs { ExtOs } {
+    let to_stop = Vec.new<LoadedNativeExt>()
+    NativeExtRegistry.release_into(move recv, mut to_stop)
+    let i: u64 = 0u64
+    while i < to_stop.len() {
+        LoadedNativeExt.run_shutdown(to_stop[i])
+        i = i + 1u64
+    }
+}
+
+// =============================================================================
+// Host lookup + loadability probing helpers
+// =============================================================================
+
+pub fn set_default_host_lookup(lookup: u64) needs { ExtOs } {
+    ExtOs.set_default_host_lookup(lookup)
+}
+
+pub fn default_host_lookup() -> u64 needs { ExtOs } {
+    ExtOs.default_host_lookup()
+}
+
+pub fn probe_library_loadable(lib_path: str) -> Result<(), str> needs { ExtOs, std.sys.Fs } {
+    let canonical = exr_canonical(lib_path)
+    exo_probe_library_loadable(canonical)
+}

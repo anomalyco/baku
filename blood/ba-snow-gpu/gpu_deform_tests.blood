@@ -1,0 +1,1822 @@
+namespace ba_snow_gpu
+
+// GPU physics, contact-feedback, and performance tests for deforming / actor
+// colliders in ba-snow-gpu, ported from
+// crates/ba-snow-gpu/tests/deforming_actor.rs and
+// crates/ba-snow-gpu/tests/moving_carrier.rs with identical assertions and
+// tolerances.
+
+// ---------------------------------------------------------------------------
+// Shared test helpers
+// ---------------------------------------------------------------------------
+
+priv fn gdt_ground() -> SnowCollider {
+    let shape: ColliderShape = ColliderShape.Plane {
+        normal: [0.0f32, 0.0f32, 1.0f32],
+        offset: 0.0f32,
+    }
+    let c0: SnowCollider = SnowCollider.new("ground", move shape)
+    c0.grip(0.6f32, 200.0f32)
+}
+
+priv fn gdt_ground_plane() -> SnowCollider {
+    let shape: ColliderShape = ColliderShape.Plane {
+        normal: [0.0f32, 0.0f32, 1.0f32],
+        offset: 0.0f32,
+    }
+    let c0: SnowCollider = SnowCollider.new("ground", move shape)
+    c0.grip(0.7f32, 400.0f32)
+}
+
+priv fn gdt_snow_block(
+    min: [f32; 3],
+    max: [f32; 3],
+    spacing: f32,
+    material: u32,
+) -> Vec<SnowParticle> {
+    let n: [u32; 3] = [
+        std.f32.round((max[0] - min[0]) / spacing).to_u32(),
+        std.f32.round((max[1] - min[1]) / spacing).to_u32(),
+        std.f32.round((max[2] - min[2]) / spacing).to_u32(),
+    ]
+    let out: Vec<SnowParticle> = Vec.with_capacity<SnowParticle>(
+        n[0].to_u64() * n[1].to_u64() * n[2].to_u64(),
+    )
+    let z: u32 = 0u32
+    while z < n[2] {
+        let y: u32 = 0u32
+        while y < n[1] {
+            let x: u32 = 0u32
+            while x < n[0] {
+                let p: [f32; 3] = [
+                    min[0] + (x.to_f32() + 0.5f32) * spacing,
+                    min[1] + (y.to_f32() + 0.5f32) * spacing,
+                    min[2] + (z.to_f32() + 0.5f32) * spacing,
+                ]
+                out.push(SnowParticle {
+                    position: p,
+                    fill: 1.0f32,
+                    velocity: [0.0f32, 0.0f32, 0.0f32],
+                    material: material,
+                    compaction: 0.0f32,
+                    damage: 0.0f32,
+                    overburden: std.f32.max(max[2] - p[2], 0.0f32),
+                    reserved: 0u32,
+                })
+                x += 1u32
+            }
+            y += 1u32
+        }
+        z += 1u32
+    }
+    out
+}
+
+priv fn gdt_snow_block_vel(
+    min: [f32; 3],
+    max: [f32; 3],
+    spacing: f32,
+    velocity: [f32; 3],
+    material: u32,
+) -> Vec<SnowParticle> {
+    let n: [u32; 3] = [
+        std.f32.round((max[0] - min[0]) / spacing).to_u32(),
+        std.f32.round((max[1] - min[1]) / spacing).to_u32(),
+        std.f32.round((max[2] - min[2]) / spacing).to_u32(),
+    ]
+    let out: Vec<SnowParticle> = Vec.with_capacity<SnowParticle>(
+        n[0].to_u64() * n[1].to_u64() * n[2].to_u64(),
+    )
+    let z: u32 = 0u32
+    while z < n[2] {
+        let y: u32 = 0u32
+        while y < n[1] {
+            let x: u32 = 0u32
+            while x < n[0] {
+                let i: [u32; 3] = [x, y, z]
+                let p: [f32; 3] = [
+                    min[0] + (i[0].to_f32() + 0.5f32) * spacing,
+                    min[1] + (i[1].to_f32() + 0.5f32) * spacing,
+                    min[2] + (i[2].to_f32() + 0.5f32) * spacing,
+                ]
+                out.push(SnowParticle {
+                    position: p,
+                    fill: 1.0f32,
+                    velocity: velocity,
+                    material: material,
+                    compaction: 0.0f32,
+                    damage: 0.0f32,
+                    overburden: (n[2] - z).to_f32() * spacing,
+                    reserved: 0u32,
+                })
+                x += 1u32
+            }
+            y += 1u32
+        }
+        z += 1u32
+    }
+    out
+}
+
+priv fn gdt_leg_ring_center(
+    u: f32,
+    hip_x: f32,
+    sole_z: f32,
+    knee_bend: f32,
+    ankle_flex: f32,
+) -> (f32, f32, f32, f32) {
+    let total_h: f32 = 0.46f32
+    let z: f32 = sole_z + u * total_h
+    let knee_offset: f32 = if u < 0.5f32 {
+        let s: f32 = 0.5f32 - u
+        knee_bend * (1.0f32 - 2.0f32 * s) - ankle_flex * (2.0f32 * s)
+    } else {
+        let s: f32 = u - 0.5f32
+        knee_bend * (1.0f32 - 2.0f32 * s)
+    }
+    let boot_t: f32 = std.f32.clamp((0.22f32 - u) / 0.22f32, 0.0f32, 1.0f32)
+    let rx: f32 = 0.055f32 + 0.045f32 * boot_t
+    let ry: f32 = 0.052f32 + 0.012f32 * boot_t
+    let cx: f32 = hip_x + knee_offset + 0.03f32 * boot_t
+    (cx, z, rx, ry)
+}
+
+/// Closed, outward-wound (CCW) articulated two-segment leg + boot mesh.
+priv fn gdt_articulated_leg_boot(
+    rings: u32,
+    segs: u32,
+    hip_x: f32,
+    sole_z: f32,
+    knee_bend: f32,
+    ankle_flex: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let _total_h: f32 = 0.46f32
+    let vcap: u64 = (rings.to_u64() + 1u64) * segs.to_u64() + 2u64
+    let verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(vcap)
+    let bottom = gdt_leg_ring_center(0.0f32, hip_x, sole_z, knee_bend, ankle_flex)
+    let bcx: f32 = bottom.0
+    let bcz: f32 = bottom.1
+    verts.push([bcx, 0.0f32, bcz])
+    let r: u32 = 0u32
+    while r <= rings {
+        let u: f32 = r.to_f32() / rings.to_f32()
+        let rc = gdt_leg_ring_center(u, hip_x, sole_z, knee_bend, ankle_flex)
+        let cx: f32 = rc.0
+        let cz: f32 = rc.1
+        let rx: f32 = rc.2
+        let ry: f32 = rc.3
+        let s: u32 = 0u32
+        while s < segs {
+            let phi: f32 = s.to_f32() / segs.to_f32() * std.f32.TAU
+            verts.push([cx + rx * std.f32.cos(phi), ry * std.f32.sin(phi), cz])
+            s += 1u32
+        }
+        r += 1u32
+    }
+    let top_idx: u32 = verts.len().to_u32()
+    let top = gdt_leg_ring_center(1.0f32, hip_x, sole_z, knee_bend, ankle_flex)
+    let tcx: f32 = top.0
+    let tcz: f32 = top.1
+    verts.push([tcx, 0.0f32, tcz])
+
+    let tcap: u64 = ((rings * 2u32 + 2u32) * segs).to_u64()
+    let tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(tcap)
+    let s0: u32 = 0u32
+    while s0 < segs {
+        let n: u32 = (s0 + 1u32) % segs
+        tris.push([0u32, 1u32 + n, 1u32 + s0])
+        s0 += 1u32
+    }
+    let rr: u32 = 0u32
+    while rr < rings {
+        let a: u32 = 1u32 + rr * segs
+        let b: u32 = a + segs
+        let ss: u32 = 0u32
+        while ss < segs {
+            let n: u32 = (ss + 1u32) % segs
+            tris.push([a + ss, a + n, b + n])
+            tris.push([a + ss, b + n, b + ss])
+            ss += 1u32
+        }
+        rr += 1u32
+    }
+    let last: u32 = 1u32 + rings * segs
+    let st: u32 = 0u32
+    while st < segs {
+        let n: u32 = (st + 1u32) % segs
+        tris.push([top_idx, last + st, last + n])
+        st += 1u32
+    }
+    (move verts, move tris)
+}
+
+priv fn gdt_leg_pose(f: u32) -> (f32, f32, f32, f32) {
+    match f {
+        0u32 => (-0.14f32, 0.18f32, 0.00f32, 0.00f32),
+        1u32 => (-0.13f32, 0.13f32, 0.02f32, 0.01f32),
+        2u32 => (-0.11f32, 0.08f32, 0.04f32, 0.02f32),
+        3u32 => (-0.09f32, 0.035f32, 0.05f32, 0.02f32),
+        4u32 => (-0.04f32, 0.035f32, 0.03f32, -0.01f32),
+        5u32 => (0.01f32, 0.035f32, 0.01f32, -0.02f32),
+        6u32 => (0.06f32, 0.035f32, -0.02f32, -0.03f32),
+        7u32 => (0.11f32, 0.04f32, -0.04f32, -0.02f32),
+        8u32 => (0.13f32, 0.11f32, 0.02f32, 0.03f32),
+        _ => (0.14f32, 0.20f32, 0.05f32, 0.04f32),
+    }
+}
+
+priv fn gdt_max_z_in(
+    pts: [SnowParticle],
+    x0: f32,
+    x1: f32,
+    y_min: f32,
+    y_max: f32,
+) -> f32 {
+    let best: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < pts.len() {
+        let p: SnowParticle = pts[i]
+        let ay: f32 = std.f32.abs(p.position[1])
+        if p.position[0] >= x0 && p.position[0] <= x1 && ay >= y_min && ay <= y_max {
+            best = std.f32.max(best, p.position[2])
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn gdt_f64_total_cmp(a: f64, b: f64) -> Ordering {
+    let ab: u64 = std.f64.to_bits(a)
+    let bb: u64 = std.f64.to_bits(b)
+    let at: u64 = if (ab & 0x8000000000000000u64) != 0u64 {
+        ab ^ 0x7fffffffffffffffu64
+    } else {
+        ab
+    }
+    let bt: u64 = if (bb & 0x8000000000000000u64) != 0u64 {
+        bb ^ 0x7fffffffffffffffu64
+    } else {
+        bb
+    }
+    let ai: i64 = at.to_i64()
+    let bi: i64 = bt.to_i64()
+    if ai < bi {
+        return Ordering.Less
+    }
+    if ai > bi {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+// ---------------------------------------------------------------------------
+// deforming_actor.rs
+// ---------------------------------------------------------------------------
+
+priv fn gdt_deforming_walking_leg_carves_trench_and_accumulates_contact() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs } fails { SnowError } {
+    let cell: f32 = 0.02f32
+    let snow_top: f32 = 0.14f32
+    let rings: u32 = 14u32
+    let segs: u32 = 16u32
+    let (_, tris) = gdt_articulated_leg_boot(
+        rings,
+        segs,
+        -0.18f32,
+        0.18f32,
+        0.0f32,
+        0.0f32,
+    )
+
+    let frames: Vec<DeformingMeshFrame> = Vec.with_capacity<DeformingMeshFrame>(11u64)
+    let f: u32 = 0u32
+    while f <= 10u32 {
+        let pose = gdt_leg_pose(f)
+        let (verts, _) = gdt_articulated_leg_boot(
+            rings,
+            segs,
+            pose.0,
+            pose.1,
+            pose.2,
+            pose.3,
+        )
+        frames.push(DeformingMeshFrame {
+            frame: f.to_i32(),
+            vertices: move verts,
+        })
+        f += 1u32
+    }
+
+    let d0: f32 = v3_dist(
+        frames[0u64].vertices[0u64],
+        frames[0u64].vertices[frames[0u64].vertices.len() - 1u64],
+    )
+    let d7: f32 = v3_dist(
+        frames[7u64].vertices[0u64],
+        frames[7u64].vertices[frames[7u64].vertices.len() - 1u64],
+    )
+    let knee_v: u64 = (1u32 + (rings / 2u32) * segs).to_u64()
+    let dk0: f32 = v3_dist(
+        frames[0u64].vertices[0u64],
+        frames[0u64].vertices[knee_v],
+    )
+    let dk3: f32 = v3_dist(
+        frames[3u64].vertices[0u64],
+        frames[3u64].vertices[knee_v],
+    )
+    assert std.f32.abs(d7 - d0) > 1.0e-4f32 || std.f32.abs(dk3 - dk0) > 1.0e-3f32
+
+    let leg_mesh: DeformingMeshData = DeformingMeshData.new(move tris, move frames)
+    assert !leg_mesh.is_open()
+
+    let mat: SnowMaterial = SnowMaterial.packed()
+    mat.wetness = 0.45f32
+
+    let leg_mesh_copy: DeformingMeshData = leg_mesh.clone()
+    let leg_shape: ColliderShape = ColliderShape.DeformingMesh(move leg_mesh_copy)
+    let leg_col0: SnowCollider = SnowCollider.new("leg_boot", move leg_shape)
+    let leg_col: SnowCollider = leg_col0.grip(0.45f32, 120.0f32)
+    assert leg_col.track_contact
+
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = cell
+    cfg.fps = 24.0f32
+    cfg.min = [-0.40f32, -0.28f32, -0.04f32]
+    cfg.max = [0.40f32, 0.28f32, 0.72f32]
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(move mat)
+    cfg.materials = move mats
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(2u64)
+    cols.push(gdt_ground())
+    cols.push(move leg_col)
+    cfg.colliders = move cols
+    cfg.measure_contact = true
+    let spacing: f32 = cfg.spacing()
+    let solver: SnowSolver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+    assert !solver.has_vertex_contact(0u64)
+    assert solver.has_vertex_contact(1u64)
+
+    let bed: Vec<SnowParticle> = gdt_snow_block(
+        [-0.34f32, -0.22f32, 0.0f32],
+        [0.34f32, 0.22f32, snow_top],
+        spacing,
+        0u32,
+    )
+    solver.add(bed.view_of(), true)?
+
+    let total_impulse: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let fi: u32 = 1u32
+    while fi <= 7u32 {
+        let stats: SnowStats = solver.step_frame()?
+        assert stats.active > 0u32
+        let ci: [f32; 3] = solver.contact[1u64].impulse
+        total_impulse = v3_add(total_impulse, ci)
+        fi += 1u32
+    }
+
+    assert total_impulse[0] < -0.01f32 && total_impulse[2] > 0.01f32
+
+    let pts7: Vec<SnowParticle> = solver.read_particles()?
+    let dt: f32 = 1.0f32 / 24.0f32
+    let tunneled: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < pts7.len() {
+        let p: SnowParticle = pts7[pi]
+        let sdf_res = leg_mesh.evaluate_sdf_and_velocity(p.position, 7.0f64, dt)
+        let d: f32 = sdf_res.1
+        if d < -0.75f32 * cell {
+            tunneled += 1u64
+        }
+        pi += 1u64
+    }
+    assert tunneled == 0u64
+
+    let flank_z: f32 = gdt_max_z_in(pts7.view_of(), -0.10f32, 0.10f32, 0.15f32, 0.20f32)
+    let x0s: [f32; 3] = [-0.08f32, -0.02f32, 0.04f32]
+    let x1s: [f32; 3] = [-0.02f32, 0.04f32, 0.10f32]
+    let trench_ok: bool = true
+    let ti: u64 = 0u64
+    while ti < 3u64 {
+        let trench_z: f32 = gdt_max_z_in(
+            pts7.view_of(),
+            x0s[ti],
+            x1s[ti],
+            0.0f32,
+            0.025f32,
+        )
+        if !(trench_z < flank_z - 0.04f32) {
+            trench_ok = false
+        }
+        ti += 1u64
+    }
+    assert trench_ok
+
+    let fb7: Vec<SolidVertexContact> = solver.vertex_contact(1u64)?
+    assert fb7.len() == leg_mesh.vertex_count()
+    let submerged_packed: u64 = 0u64
+    let submerged_wet: u64 = 0u64
+    let max_pack: f32 = 0.0f32
+    let max_wet: f32 = 0.0f32
+    let upper_checked: u64 = 0u64
+    let range_ok: bool = true
+    let upper_pack_zero: bool = true
+    let upper_wet_zero: bool = true
+    let upper_stain_zero: bool = true
+    let vi: u64 = 0u64
+    while vi < fb7.len() {
+        let c: SolidVertexContact = fb7[vi]
+        if !(c.snow_pack >= 0.0f32 && c.snow_pack <= 1.0f32) {
+            range_ok = false
+        }
+        if !(c.snow_wet >= 0.0f32 && c.snow_wet <= 1.0f32) {
+            range_ok = false
+        }
+        let min_z: f32 = std.f32.INFINITY
+        let ff: u64 = 0u64
+        while ff <= 7u64 {
+            min_z = std.f32.min(min_z, leg_mesh.frames[ff].vertices[vi][2])
+            ff += 1u64
+        }
+        if min_z < 0.08f32 {
+            if c.snow_pack > 0.0f32 {
+                submerged_packed += 1u64
+            }
+            if c.snow_wet > 0.0f32 {
+                submerged_wet += 1u64
+            }
+            max_pack = std.f32.max(max_pack, c.snow_pack)
+            max_wet = std.f32.max(max_wet, c.snow_wet)
+        } else if min_z > snow_top + 0.12f32 {
+            upper_checked += 1u64
+            if !(c.snow_pack == 0.0f32) {
+                upper_pack_zero = false
+            }
+            if !(c.snow_wet == 0.0f32) {
+                upper_wet_zero = false
+            }
+            if !(c.snow_stain[0] == 0.0f32
+                && c.snow_stain[1] == 0.0f32
+                && c.snow_stain[2] == 0.0f32
+                && c.snow_stain[3] == 0.0f32) {
+                upper_stain_zero = false
+            }
+        }
+        vi += 1u64
+    }
+    assert range_ok
+    assert upper_pack_zero
+    assert upper_wet_zero
+    assert upper_stain_zero
+    assert submerged_packed >= 10u64 && max_pack > 0.1f32
+    assert submerged_wet >= 10u64 && max_wet > 0.05f32
+    assert upper_checked >= 20u64
+
+    solver.step_frame()?
+    solver.step_frame()?
+    let fb9: Vec<SolidVertexContact> = solver.vertex_contact(1u64)?
+    let max_pack_9: f32 = 0.0f32
+    let i9: u64 = 0u64
+    while i9 < fb9.len() {
+        max_pack_9 = std.f32.max(max_pack_9, fb9[i9].snow_pack)
+        i9 += 1u64
+    }
+    assert max_pack_9 >= max_pack - 1.0e-6f32
+}
+
+@tag("gpu")
+test "deforming_walking_leg_carves_trench_and_accumulates_contact" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gdt_deforming_walking_leg_carves_trench_and_accumulates_contact()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [deforming_walking_leg_carves_trench_and_accumulates_contact]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("deforming_walking_leg_carves_trench_and_accumulates_contact", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gdt_deforming_walking_leg_carves_trench_and_accumulates_contact()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [deforming_walking_leg_carves_trench_and_accumulates_contact]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("deforming_walking_leg_carves_trench_and_accumulates_contact", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 2. static_triangle_mesh_has_zero_contact_tracking_overhead_by_default
+// ---------------------------------------------------------------------------
+
+priv fn gdt_static_triangle_mesh_has_zero_contact_tracking_overhead_by_default() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs } fails { SnowError } {
+    let (verts, tris) = gdt_articulated_leg_boot(
+        6u32,
+        8u32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+    )
+    let mesh: TriangleMeshData = TriangleMeshData {
+        vertices: move verts,
+        triangles: move tris,
+    }
+    let shape: ColliderShape = ColliderShape.TriangleMesh(move mesh)
+    let col: SnowCollider = SnowCollider.new("static_prop", move shape)
+    assert !col.track_contact
+}
+
+@tag("gpu")
+test "static_triangle_mesh_has_zero_contact_tracking_overhead_by_default" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gdt_static_triangle_mesh_has_zero_contact_tracking_overhead_by_default()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [static_triangle_mesh_has_zero_contact_tracking_overhead_by_default]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("static_triangle_mesh_has_zero_contact_tracking_overhead_by_default", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gdt_static_triangle_mesh_has_zero_contact_tracking_overhead_by_default()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [static_triangle_mesh_has_zero_contact_tracking_overhead_by_default]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("static_triangle_mesh_has_zero_contact_tracking_overhead_by_default", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 3. deforming_collider_gpu_update_benchmark
+// ---------------------------------------------------------------------------
+
+priv fn gdt_bench_deform_case(rings: u32, segs: u32) -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs } fails { SnowError } {
+    let (_, tris) = gdt_articulated_leg_boot(
+        rings,
+        segs,
+        0.0f32,
+        0.02f32,
+        0.0f32,
+        0.0f32,
+    )
+    let _tri_count: u64 = tris.len()
+    let n_frames: u32 = 24u32
+    let frames: Vec<DeformingMeshFrame> = Vec.with_capacity<DeformingMeshFrame>(
+        n_frames.to_u64() + 3u64,
+    )
+    let f: u32 = 0u32
+    while f <= n_frames + 2u32 {
+        let t: f32 = f.to_f32() / n_frames.to_f32()
+        let (verts, _) = gdt_articulated_leg_boot(
+            rings,
+            segs,
+            -0.15f32 + 0.30f32 * t,
+            0.02f32 + 0.04f32 * std.f32.sin(t * std.f32.PI),
+            0.06f32 * std.f32.sin(t * std.f32.TAU),
+            0.03f32 * std.f32.cos(t * std.f32.TAU),
+        )
+        frames.push(DeformingMeshFrame {
+            frame: f.to_i32(),
+            vertices: move verts,
+        })
+        f += 1u32
+    }
+    let mesh: DeformingMeshData = DeformingMeshData.new(move tris, move frames)
+    let _v_count: u64 = mesh.vertex_count()
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.015f32
+    cfg.fps = 24.0f32
+    cfg.min = [-0.6f32, -0.4f32, -0.05f32]
+    cfg.max = [0.6f32, 0.4f32, 0.65f32]
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(2u64)
+    cols.push(gdt_ground())
+    let actor_shape: ColliderShape = ColliderShape.DeformingMesh(move mesh)
+    let actor_col: SnowCollider = SnowCollider.new("actor_leg", move actor_shape)
+    cols.push(move actor_col)
+    cfg.colliders = move cols
+    let solver: SnowSolver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+    let wf: u32 = 1u32
+    while wf <= 3u32 {
+        solver.update_deforming_colliders(wf)?
+        wf += 1u32
+    }
+    let times_ms: Vec<f64> = Vec.with_capacity<f64>((n_frames - 3u32).to_u64())
+    let uf: u32 = 4u32
+    while uf <= n_frames {
+        let t0: u64 = std.perf.now_ns()
+        solver.update_deforming_colliders(uf)?
+        let elapsed_ns: u64 = std.perf.now_ns() - t0
+        times_ms.push(elapsed_ns.to_f64() / 1000000.0f64)
+        uf += 1u32
+    }
+    times_ms.sort_by { a, b => gdt_f64_total_cmp(a, b) }
+    let _min: f64 = times_ms[0u64]
+    let med: f64 = times_ms[times_ms.len() / 2u64]
+    let _max: f64 = times_ms[times_ms.len() - 1u64]
+    let sum: f64 = 0.0f64
+    let ti: u64 = 0u64
+    while ti < times_ms.len() {
+        sum += times_ms[ti]
+        ti += 1u64
+    }
+    let _mean: f64 = sum / times_ms.len().to_f64()
+    assert std.f64.is_finite(med) && med < 50.0f64
+}
+
+priv fn gdt_deforming_collider_gpu_update_benchmark() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs } fails { SnowError } {
+    gdt_bench_deform_case(63u32, 32u32)?
+    gdt_bench_deform_case(79u32, 64u32)?
+}
+
+@tag("gpu")
+test "deforming_collider_gpu_update_benchmark" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gdt_deforming_collider_gpu_update_benchmark()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [deforming_collider_gpu_update_benchmark]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("deforming_collider_gpu_update_benchmark", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gdt_deforming_collider_gpu_update_benchmark()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [deforming_collider_gpu_update_benchmark]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("deforming_collider_gpu_update_benchmark", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 4. large_terrain_cover_and_clamped_sdf_plus_domain_culled_actor
+// ---------------------------------------------------------------------------
+
+priv fn gdt_large_terrain_cover_and_clamped_sdf_plus_domain_culled_actor() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs } fails { SnowError } {
+    let n: u64 = 301u64
+    let tv: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n * n)
+    let j: u64 = 0u64
+    while j < n {
+        let y: f32 = -45.0f32 + 90.0f32 * j.to_f32() / (n - 1u64).to_f32()
+        let i: u64 = 0u64
+        while i < n {
+            let x: f32 = -45.0f32 + 90.0f32 * i.to_f32() / (n - 1u64).to_f32()
+            let z: f32 = -0.08f32 + 0.02f32 * std.f32.sin(x * 0.4f32) * std.f32.cos(y * 0.4f32)
+            tv.push([x, y, z])
+            i += 1u64
+        }
+        j += 1u64
+    }
+    let tt: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(
+        2u64 * (n - 1u64) * (n - 1u64),
+    )
+    let tj: u64 = 0u64
+    while tj < n - 1u64 {
+        let ti: u64 = 0u64
+        while ti < n - 1u64 {
+            let c: u32 = (tj * n + ti).to_u32()
+            let n32: u32 = n.to_u32()
+            tt.push([c, c + 1u32, c + n32 + 1u32])
+            tt.push([c, c + n32 + 1u32, c + n32])
+            ti += 1u64
+        }
+        tj += 1u64
+    }
+
+    let cover_cfg: CoverConfig = CoverConfig.default()
+    cover_cfg.depth_m = 0.14f32
+    cover_cfg.min = [-0.55f32, -0.80f32]
+    cover_cfg.max = [0.55f32, 0.70f32]
+    cover_cfg.max_slope_deg = 88.0f32
+    cover_cfg.feather_m = 0.20f32
+    let t_cov: u64 = std.perf.now_ns()
+    let recvs: Vec<Receiver> = Vec.with_capacity<Receiver>(1u64)
+    recvs.push(Receiver {
+        vertices: tv.clone(),
+        triangles: tt.clone(),
+        holds_snow: true,
+    })
+    let (parts, _skirt) = sample_cover_with_skirt(
+        recvs.view_of(),
+        cover_cfg,
+        0.007f32,
+    )?
+    let _cov_ms: f64 = (std.perf.now_ns() - t_cov).to_f64() / 1000000.0f64
+    assert !parts.is_empty()
+
+    let dom_min: [f32; 3] = [-0.62f32, -0.90f32, -0.15f32]
+    let dom_max: [f32; 3] = [0.62f32, 0.80f32, 0.65f32]
+    let t_sdf: u64 = std.perf.now_ns()
+    let clamp: Option<([f32; 3], [f32; 3])> = .Some((dom_min, dom_max))
+    let sdf: MeshSdf = MeshSdf.build_in_bounds(
+        tv.view_of(),
+        tt.view_of(),
+        0.007f32,
+        0.021f32,
+        0.0035f32,
+        clamp,
+    )?
+    let _sdf_ms: f64 = (std.perf.now_ns() - t_sdf).to_f64() / 1000000.0f64
+    assert sdf.phi.len() < 15000000u64
+    let exact_z: f32 = -0.08f32 + 0.02f32 * std.f32.sin(0.15f32 * 0.4f32) * std.f32.cos(-0.20f32 * 0.4f32)
+    let d_above: f32 = sdf.sample([0.15f32, -0.20f32, exact_z + 0.04f32])
+    assert std.f32.abs(d_above - (0.04f32 - 0.0035f32)) < 0.003f32
+
+    let (boot_v, boot_t) = gdt_articulated_leg_boot(
+        24u32,
+        32u32,
+        0.0f32,
+        0.02f32,
+        0.0f32,
+        0.0f32,
+    )
+    let base: u32 = boot_v.len().to_u32()
+    let rings: u32 = 100u32
+    let segs: u32 = 250u32
+    boot_v.push([0.0f32, 0.0f32, 1.8f32])
+    let br: u32 = 1u32
+    while br < rings {
+        let th: f32 = std.f32.PI * br.to_f32() / rings.to_f32()
+        let bs: u32 = 0u32
+        while bs < segs {
+            let ph: f32 = std.f32.TAU * bs.to_f32() / segs.to_f32()
+            boot_v.push([
+                0.2f32 * std.f32.sin(th) * std.f32.cos(ph),
+                0.2f32 * std.f32.sin(th) * std.f32.sin(ph),
+                1.35f32 + 0.45f32 * std.f32.cos(th),
+            ])
+            bs += 1u32
+        }
+        br += 1u32
+    }
+    let bot: u32 = boot_v.len().to_u32()
+    boot_v.push([0.0f32, 0.0f32, 0.9f32])
+    let cs: u32 = 0u32
+    while cs < segs {
+        let s1: u32 = (cs + 1u32) % segs
+        boot_t.push([base, base + 1u32 + cs, base + 1u32 + s1])
+        cs += 1u32
+    }
+    let sr: u32 = 0u32
+    while sr < rings - 2u32 {
+        let r0: u32 = base + 1u32 + sr * segs
+        let r1: u32 = base + 1u32 + (sr + 1u32) * segs
+        let ss: u32 = 0u32
+        while ss < segs {
+            let s1: u32 = (ss + 1u32) % segs
+            boot_t.push([r0 + ss, r1 + ss, r1 + s1])
+            boot_t.push([r0 + ss, r1 + s1, r0 + s1])
+            ss += 1u32
+        }
+        sr += 1u32
+    }
+    let last_r: u32 = base + 1u32 + (rings - 2u32) * segs
+    let ts: u32 = 0u32
+    while ts < segs {
+        let s1: u32 = (ts + 1u32) % segs
+        boot_t.push([last_r + ts, bot, last_r + s1])
+        ts += 1u32
+    }
+    let frames: Vec<DeformingMeshFrame> = Vec.with_capacity<DeformingMeshFrame>(5u64)
+    let ff: u32 = 0u32
+    while ff < 5u32 {
+        let dy: f32 = -0.02f32 * ff.to_f32()
+        let fverts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(boot_v.len())
+        let vi: u64 = 0u64
+        while vi < boot_v.len() {
+            let v: [f32; 3] = boot_v[vi]
+            fverts.push([v[0], v[1] + dy, v[2]])
+            vi += 1u64
+        }
+        frames.push(DeformingMeshFrame {
+            frame: ff.to_i32(),
+            vertices: move fverts,
+        })
+        ff += 1u32
+    }
+    let actor_mesh: DeformingMeshData = DeformingMeshData.new(move boot_t, move frames)
+
+    let t_init: u64 = std.perf.now_ns()
+    let solver_cfg: SnowConfig = SnowConfig.default()
+    solver_cfg.cell = 0.014f32
+    solver_cfg.fps = 24.0f32
+    solver_cfg.min = dom_min
+    solver_cfg.max = dom_max
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(SnowMaterial.packed())
+    solver_cfg.materials = move mats
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(2u64)
+    let terr_mesh: TriangleMeshData = TriangleMeshData {
+        vertices: tv.clone(),
+        triangles: tt.clone(),
+    }
+    let terr_shape: ColliderShape = ColliderShape.TriangleMesh(move terr_mesh)
+    let terr_col: SnowCollider = SnowCollider.new("terrain90m", move terr_shape)
+    cols.push(move terr_col)
+    let actor_shape: ColliderShape = ColliderShape.DeformingMesh(move actor_mesh)
+    let actor_col: SnowCollider = SnowCollider.new("actor", move actor_shape)
+    cols.push(move actor_col)
+    solver_cfg.colliders = move cols
+    let surfs: Vec<Surface> = Vec.with_capacity<Surface>(1u64)
+    surfs.push(Surface {
+        vertices: move tv,
+        triangles: move tt,
+        holds_snow: true,
+    })
+    let cov: Cover = Cover {
+        surfaces: move surfs,
+        config: move cover_cfg,
+    }
+    let covers: Vec<Cover> = Vec.with_capacity<Cover>(1u64)
+    covers.push(move cov)
+    let scene: SnowSceneConfig = SnowSceneConfig.default()
+    scene.solver = move solver_cfg
+    scene.covers = move covers
+    let session: SnowSession = SnowSession.new(move scene)?
+    defer session.destroy()
+    let _init_ms: f64 = (std.perf.now_ns() - t_init).to_f64() / 1000000.0f64
+    let t_run: u64 = std.perf.now_ns()
+    let step_i: u32 = 0u32
+    while step_i < 3u32 {
+        session.step()?
+        step_i += 1u32
+    }
+    let _run_ms: f64 = (std.perf.now_ns() - t_run).to_f64() / 1000000.0f64
+}
+
+@tag("gpu")
+test "large_terrain_cover_and_clamped_sdf_plus_domain_culled_actor" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gdt_large_terrain_cover_and_clamped_sdf_plus_domain_culled_actor()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [large_terrain_cover_and_clamped_sdf_plus_domain_culled_actor]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("large_terrain_cover_and_clamped_sdf_plus_domain_culled_actor", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gdt_large_terrain_cover_and_clamped_sdf_plus_domain_culled_actor()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [large_terrain_cover_and_clamped_sdf_plus_domain_culled_actor]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("large_terrain_cover_and_clamped_sdf_plus_domain_culled_actor", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 5. dry_boot_has_partial_coverage_and_sheds_on_a_kick
+// ---------------------------------------------------------------------------
+
+priv fn gdt_dry_boot_has_partial_coverage_and_sheds_on_a_kick() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs } fails { SnowError } {
+    let (_, tris) = gdt_articulated_leg_boot(
+        10u32,
+        16u32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+    )
+    let zs: [f32; 10] = [
+        0.16f32,
+        0.1f32,
+        0.04f32,
+        0.04f32,
+        0.04f32,
+        0.04f32,
+        0.04f32,
+        0.2f32,
+        0.36f32,
+        0.36f32,
+    ]
+    let frames: Vec<DeformingMeshFrame> = Vec.with_capacity<DeformingMeshFrame>(10u64)
+    let fi: u64 = 0u64
+    while fi < 10u64 {
+        let (verts, _) = gdt_articulated_leg_boot(
+            10u32,
+            16u32,
+            0.0f32,
+            zs[fi],
+            0.0f32,
+            0.0f32,
+        )
+        frames.push(DeformingMeshFrame {
+            frame: fi.to_i32(),
+            vertices: move verts,
+        })
+        fi += 1u64
+    }
+    let mesh: DeformingMeshData = DeformingMeshData.new(move tris, move frames)
+    let boot_shape: ColliderShape = ColliderShape.DeformingMesh(move mesh)
+    let boot0: SnowCollider = SnowCollider.new("boot", move boot_shape)
+    let boot: SnowCollider = boot0.grip(0.45f32, 120.0f32)
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.02f32
+    cfg.fps = 24.0f32
+    cfg.min = [-0.4f32, -0.28f32, -0.04f32]
+    cfg.max = [0.4f32, 0.28f32, 0.96f32]
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(SnowMaterial.powder())
+    cfg.materials = move mats
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(2u64)
+    cols.push(gdt_ground())
+    cols.push(move boot)
+    cfg.colliders = move cols
+    let spacing: f32 = cfg.spacing()
+    let bed: Vec<SnowParticle> = gdt_snow_block(
+        [-0.31f32, -0.2f32, 0.0f32],
+        [0.31f32, 0.2f32, 0.14f32],
+        spacing,
+        0u32,
+    )
+    let solver: SnowSolver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+    solver.add(bed.view_of(), true)?
+    let before: f32 = 0.0f32
+    let f6_all_lt: bool = false
+    let f6_any_gt: bool = false
+    let f9_sum: f32 = 0.0f32
+    let f: u32 = 1u32
+    while f <= 9u32 {
+        solver.step_frame()?
+        let feedback: Vec<SolidVertexContact> = solver.vertex_contact(1u64)?
+        let sum: f32 = 0.0f32
+        let all_lt: bool = true
+        let any_gt: bool = false
+        let vi: u64 = 0u64
+        while vi < feedback.len() {
+            let pack: f32 = feedback[vi].snow_pack
+            sum += pack
+            if !(pack < 0.99f32) {
+                all_lt = false
+            }
+            if pack > 0.1f32 {
+                any_gt = true
+            }
+            vi += 1u64
+        }
+        if f == 6u32 {
+            f6_all_lt = all_lt
+            f6_any_gt = any_gt
+            before = sum
+        }
+        if f == 9u32 {
+            f9_sum = sum
+        }
+        f += 1u32
+    }
+    assert f6_all_lt
+    assert f6_any_gt
+    assert f9_sum > 0.0f32 && f9_sum < before
+}
+
+@tag("gpu")
+test "dry_boot_has_partial_coverage_and_sheds_on_a_kick" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gdt_dry_boot_has_partial_coverage_and_sheds_on_a_kick()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [dry_boot_has_partial_coverage_and_sheds_on_a_kick]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("dry_boot_has_partial_coverage_and_sheds_on_a_kick", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gdt_dry_boot_has_partial_coverage_and_sheds_on_a_kick()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [dry_boot_has_partial_coverage_and_sheds_on_a_kick]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("dry_boot_has_partial_coverage_and_sheds_on_a_kick", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// moving_carrier.rs
+// ---------------------------------------------------------------------------
+
+priv fn gdt_smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t: f32 = std.f32.clamp((x - a) / (b - a), 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn gdt_barrel_mesh(
+    half_len: f32,
+    ry: f32,
+    rz: f32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let rings: u32 = 20u32
+    let segs: u32 = 32u32
+    let verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(
+        (rings.to_u64() - 1u64) * segs.to_u64() + 2u64,
+    )
+    let tris: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(
+        ((rings * 2u32 + 2u32) * segs).to_u64(),
+    )
+    verts.push([-half_len - ry, 0.0f32, 0.0f32])
+    let r: u32 = 1u32
+    while r < rings {
+        let u: f32 = r.to_f32() / rings.to_f32()
+        let half_pi: f32 = std.f32.PI * 0.5f32
+        let pair: (f32, f32) = if u < 0.25f32 {
+            let a: f32 = (u / 0.25f32) * half_pi
+            (-half_len - ry * std.f32.cos(a), std.f32.sin(a))
+        } else if u > 0.75f32 {
+            let a: f32 = ((1.0f32 - u) / 0.25f32) * half_pi
+            (half_len + ry * std.f32.cos(a), std.f32.sin(a))
+        } else {
+            let t: f32 = (u - 0.25f32) / 0.5f32
+            (-half_len + 2.0f32 * half_len * t, 1.0f32)
+        }
+        let x: f32 = pair.0
+        let scale: f32 = pair.1
+        let s: u32 = 0u32
+        while s < segs {
+            let phi: f32 = s.to_f32() / segs.to_f32() * std.f32.TAU
+            verts.push([
+                x,
+                ry * scale * std.f32.cos(phi),
+                rz * scale * std.f32.sin(phi),
+            ])
+            s += 1u32
+        }
+        r += 1u32
+    }
+    let end_idx: u32 = verts.len().to_u32()
+    verts.push([half_len + ry, 0.0f32, 0.0f32])
+    let s0: u32 = 0u32
+    while s0 < segs {
+        let n: u32 = (s0 + 1u32) % segs
+        tris.push([0u32, 1u32 + n, 1u32 + s0])
+        s0 += 1u32
+    }
+    let rr: u32 = 0u32
+    while rr < rings - 2u32 {
+        let a: u32 = 1u32 + rr * segs
+        let b: u32 = a + segs
+        let ss: u32 = 0u32
+        while ss < segs {
+            let n: u32 = (ss + 1u32) % segs
+            tris.push([a + ss, a + n, b + n])
+            tris.push([a + ss, b + n, b + ss])
+            ss += 1u32
+        }
+        rr += 1u32
+    }
+    let last: u32 = 1u32 + (rings - 2u32) * segs
+    let st: u32 = 0u32
+    while st < segs {
+        let n: u32 = (st + 1u32) % segs
+        tris.push([end_idx, last + st, last + n])
+        st += 1u32
+    }
+    (move verts, move tris)
+}
+
+priv fn gdt_reindeer_snow() -> SnowMaterial {
+    let m: SnowMaterial = SnowMaterial.powder()
+    m.density = 170.0f32
+    m.cohesion = 420.0f32
+    m.tensile = 260.0f32
+    m.variation = 0.55f32
+    m.wetness = 0.12f32
+    m
+}
+
+priv fn gdt_is_on_carrier(
+    p: SnowParticle,
+    cpos: [f32; 3],
+    half_len: f32,
+    ry: f32,
+    rz: f32,
+) -> bool {
+    let rel: [f32; 3] = v3_sub(p.position, cpos)
+    std.f32.abs(rel[0]) <= half_len + ry + 0.10f32
+        && std.f32.abs(rel[1]) <= ry + 0.12f32
+        && rel[2] >= -0.08f32
+        && rel[2] <= rz + 0.18f32
+}
+
+priv fn gdt_touches_carrier_hull(
+    p: SnowParticle,
+    cpos: [f32; 3],
+    half_len: f32,
+    ry: f32,
+    rz: f32,
+) -> bool {
+    let rel: [f32; 3] = v3_sub(p.position, cpos)
+    let cx: f32 = std.f32.clamp(rel[0], -half_len, half_len)
+    let d: [f32; 3] = [rel[0] - cx, rel[1], rel[2]]
+    let r_max: f32 = std.f32.max(ry, rz)
+    v3_len(d) <= r_max + 0.10f32
+}
+
+// ---------------------------------------------------------------------------
+// 6. single_substep_odd_parity_preserves_drift_velocity
+// ---------------------------------------------------------------------------
+
+priv fn gdt_single_substep_odd_parity_preserves_drift_velocity() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs } fails { SnowError } {
+    let fps: f32 = 1200.0f32
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = 0.025f32
+    cfg.fps = fps
+    cfg.min = [-0.5f32, -0.5f32, -0.5f32]
+    cfg.max = [0.8f32, 0.5f32, 0.5f32]
+    cfg.gravity = [0.0f32, 0.0f32, 0.0f32]
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(SnowMaterial.powder())
+    cfg.materials = move mats
+    cfg.substeps = 1u32
+    let solver: SnowSolver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+    let pts: Vec<SnowParticle> = gdt_snow_block_vel(
+        [-0.08f32, -0.08f32, -0.08f32],
+        [0.08f32, 0.08f32, 0.08f32],
+        0.0125f32,
+        [1.5f32, 0.0f32, 0.0f32],
+        0u32,
+    )
+    let start_x: f32 = 0.0f32
+    let pi: u64 = 0u64
+    while pi < pts.len() {
+        start_x += pts[pi].position[0]
+        pi += 1u64
+    }
+    start_x = start_x / pts.len().to_f32()
+    solver.add(pts.view_of(), false)?
+    let it: u32 = 0u32
+    while it < 12u32 {
+        solver.step_frame()?
+        it += 1u32
+    }
+    let out: Vec<SnowParticle> = solver.read_particles()?
+    let sum_vx: f32 = 0.0f32
+    let sum_x: f32 = 0.0f32
+    let oi: u64 = 0u64
+    while oi < out.len() {
+        sum_vx += out[oi].velocity[0]
+        sum_x += out[oi].position[0]
+        oi += 1u64
+    }
+    let mean_vx: f32 = sum_vx / out.len().to_f32()
+    let mean_x: f32 = sum_x / out.len().to_f32()
+    let expected_x: f32 = start_x + 1.5f32 * 12.0f32 / fps
+    assert std.f32.abs(mean_vx - 1.5f32) < 1.0e-2f32
+    assert std.f32.abs(mean_x - expected_x) < 1.0e-3f32
+}
+
+@tag("gpu")
+test "single_substep_odd_parity_preserves_drift_velocity" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gdt_single_substep_odd_parity_preserves_drift_velocity()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [single_substep_odd_parity_preserves_drift_velocity]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("single_substep_odd_parity_preserves_drift_velocity", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gdt_single_substep_odd_parity_preserves_drift_velocity()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [single_substep_odd_parity_preserves_drift_velocity]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("single_substep_odd_parity_preserves_drift_velocity", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 7. odd_sort_batch_parity_does_not_drop_carried_snow
+// ---------------------------------------------------------------------------
+
+priv fn gdt_odd_sort_batch_parity_does_not_drop_carried_snow() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs } fails { SnowError } {
+    let fps: f32 = 24.0f32
+    let cell: f32 = 0.02f32
+    let half_len: f32 = 0.35f32
+    let ry: f32 = 0.22f32
+    let rz: f32 = 0.24f32
+    let x0: f32 = -0.80f32
+    let z0: f32 = 0.70f32
+    let (verts, tris) = gdt_barrel_mesh(half_len, ry, rz)
+    let last_frame: u32 = 48u32
+
+    let keys: Vec<ColliderKeyframe> = Vec.with_capacity<ColliderKeyframe>(
+        last_frame.to_u64() + 1u64,
+    )
+    let hoof_keys: Vec<ColliderKeyframe> = Vec.with_capacity<ColliderKeyframe>(
+        last_frame.to_u64() + 1u64,
+    )
+    let x: f32 = x0
+    let f: u32 = 0u32
+    while f <= last_frame {
+        let ff: f32 = f.to_f32()
+        let moving: f32 = gdt_smoothstep(0.0f32, 14.0f32, ff)
+        let z: f32 = z0 + 0.020f32 * moving * std.f32.cos(ff * 0.44f32)
+        let roll: f32 = 0.03f32 * moving * std.f32.sin(ff * 0.22f32)
+        keys.push(ColliderKeyframe {
+            frame: f.to_i32(),
+            translation: [x, 0.0f32, z],
+            rotation: quat_from_axis_angle([1.0f32, 0.0f32, 0.0f32], roll),
+        })
+        hoof_keys.push(ColliderKeyframe {
+            frame: f.to_i32(),
+            translation: [-1.0f32 + (ff / fps) * 3.2f32, 0.85f32, 0.05f32],
+            rotation: quat_identity(),
+        })
+        x += 0.668f32 * gdt_smoothstep(0.0f32, 14.0f32, ff + 0.5f32) / fps
+        f += 1u32
+    }
+
+    let carrier_mesh: TriangleMeshData = TriangleMeshData {
+        vertices: verts.clone(),
+        triangles: tris.clone(),
+    }
+    let carrier_shape: ColliderShape = ColliderShape.TriangleMesh(move carrier_mesh)
+    let carrier0: SnowCollider = SnowCollider.new("carrier", move carrier_shape)
+    let carrier1: SnowCollider = carrier0.pivot([0.0f32, 0.0f32, 0.0f32])
+    let carrier2: SnowCollider = carrier1.grip(0.65f32, 42.0f32)
+    let keys_copy: Vec<ColliderKeyframe> = keys.clone()
+    let carrier: SnowCollider = carrier2.keys(move keys_copy)
+    let hoof_shape: ColliderShape = ColliderShape.Sphere {
+        center: [0.0f32, 0.0f32, 0.0f32],
+        radius: 0.03f32,
+    }
+    let hoof0: SnowCollider = SnowCollider.new("hoof", move hoof_shape)
+    let hoof1: SnowCollider = hoof0.grip(0.35f32, 0.0f32)
+    let hoof: SnowCollider = hoof1.keys(move hoof_keys)
+
+    let mat: SnowMaterial = gdt_reindeer_snow()
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(1u64)
+    mats.push(move mat)
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(3u64)
+    cols.push(gdt_ground_plane())
+    cols.push(move carrier)
+    cols.push(move hoof)
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = cell
+    cfg.fps = fps
+    cfg.min = [-1.8f32, -1.0f32, -0.15f32]
+    cfg.max = [2.0f32, 1.0f32, 1.4f32]
+    cfg.materials = move mats
+    cfg.colliders = move cols
+    cfg.substeps = 53u32
+    let solver: SnowSolver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+
+    let world_verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(verts.len())
+    let wi: u64 = 0u64
+    while wi < verts.len() {
+        let v: [f32; 3] = verts[wi]
+        world_verts.push([v[0] + x0, v[1], v[2] + z0])
+        wi += 1u64
+    }
+    let recvs: Vec<Receiver> = Vec.with_capacity<Receiver>(1u64)
+    recvs.push(Receiver {
+        vertices: move world_verts,
+        triangles: move tris,
+        holds_snow: true,
+    })
+    let cc: CoverConfig = CoverConfig.default()
+    cc.depth_m = 0.065f32
+    cc.max_slope_deg = 64.0f32
+    cc.seed = 12u32
+    let cover: Vec<SnowParticle> = sample_cover(recvs.view_of(), cc, cell * 0.5f32)?
+    let n0: u64 = cover.len()
+    solver.add(cover.view_of(), true)?
+
+    let sf: u32 = 1u32
+    while sf <= last_frame {
+        solver.step_frame()?
+        sf += 1u32
+    }
+    let cpos: [f32; 3] = keys[last_frame.to_u64()].translation
+    let out: Vec<SnowParticle> = solver.read_particles()?
+    let attached: u64 = 0u64
+    let sum_dx: f32 = 0.0f32
+    let sum_vx: f32 = 0.0f32
+    let oi: u64 = 0u64
+    while oi < out.len() {
+        let p: SnowParticle = out[oi]
+        let rel: [f32; 3] = v3_sub(p.position, cpos)
+        if std.f32.abs(rel[0]) <= half_len + ry + 0.12f32
+            && std.f32.abs(rel[1]) <= ry + 0.12f32
+            && rel[2] >= -0.05f32
+            && rel[2] <= rz + 0.18f32 {
+            attached += 1u64
+        }
+        sum_dx += p.position[0] - cpos[0]
+        sum_vx += p.velocity[0]
+        oi += 1u64
+    }
+    let mean_dx: f32 = sum_dx / out.len().to_f32()
+    let mean_vx: f32 = sum_vx / out.len().to_f32()
+    let frac: f32 = attached.to_f32() / n0.to_f32()
+    assert frac >= 0.98f32
+    assert std.f32.abs(mean_dx) < 0.02f32
+    assert std.f32.abs(mean_vx - 0.668f32) < 0.02f32
+}
+
+@tag("gpu")
+test "odd_sort_batch_parity_does_not_drop_carried_snow" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gdt_odd_sort_batch_parity_does_not_drop_carried_snow()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [odd_sort_batch_parity_does_not_drop_carried_snow]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("odd_sort_batch_parity_does_not_drop_carried_snow", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gdt_odd_sort_batch_parity_does_not_drop_carried_snow()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [odd_sort_batch_parity_does_not_drop_carried_snow]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("odd_sort_batch_parity_does_not_drop_carried_snow", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 8. curved_moving_carrier_holds_snow_during_walk_then_shakes_off
+// ---------------------------------------------------------------------------
+
+priv fn gdt_curved_moving_carrier_holds_snow_during_walk_then_shakes_off() -> () needs { graphics.gpu.Gpu, std.sys.Env, std.sys.Fs } fails { SnowError } {
+    let fps: f32 = 24.0f32
+    let cell: f32 = 0.025f32
+    let half_len: f32 = 0.32f32
+    let ry: f32 = 0.22f32
+    let rz: f32 = 0.24f32
+    let x0: f32 = -0.85f32
+    let z0: f32 = 0.68f32
+    let (verts, tris) = gdt_barrel_mesh(half_len, ry, rz)
+
+    let walk_end: u32 = 48u32
+    let stop_end: u32 = 60u32
+    let shake_start: u32 = 62u32
+    let shake_end: u32 = 94u32
+    let last_frame: u32 = 118u32
+
+    let walk_speed: f32 = 0.70f32
+    let keys: Vec<ColliderKeyframe> = Vec.with_capacity<ColliderKeyframe>(
+        last_frame.to_u64() + 1u64,
+    )
+    let hoof_keys: Vec<ColliderKeyframe> = Vec.with_capacity<ColliderKeyframe>(
+        last_frame.to_u64() + 1u64,
+    )
+    let x: f32 = x0
+    let f: u32 = 0u32
+    while f <= last_frame {
+        let ff: f32 = f.to_f32()
+        let moving: f32 = gdt_smoothstep(0.0f32, 12.0f32, ff)
+            * (1.0f32 - gdt_smoothstep(walk_end.to_f32(), stop_end.to_f32(), ff))
+        let shake_env: f32 = gdt_smoothstep(
+            shake_start.to_f32(),
+            (shake_start + 5u32).to_f32(),
+            ff,
+        ) * (1.0f32 - gdt_smoothstep(
+            (shake_end - 8u32).to_f32(),
+            shake_end.to_f32(),
+            ff,
+        ))
+        let phase: f32 = (ff - shake_start.to_f32()) * 0.905f32
+        let sway: f32 = 0.025f32 * shake_env * std.f32.sin(phase)
+        let shake_roll: f32 = 0.40f32 * shake_env * std.f32.sin(phase)
+        let z: f32 = z0 + 0.018f32 * moving * std.f32.cos(ff * 0.44f32)
+        let roll: f32 = 0.03f32 * moving * std.f32.sin(ff * 0.22f32) + shake_roll
+        keys.push(ColliderKeyframe {
+            frame: f.to_i32(),
+            translation: [x, sway, z],
+            rotation: quat_from_axis_angle([1.0f32, 0.0f32, 0.0f32], roll),
+        })
+        let hx: f32 = -1.2f32 + 0.4f32 * std.f32.sin(ff * 0.35f32)
+        hoof_keys.push(ColliderKeyframe {
+            frame: f.to_i32(),
+            translation: [hx, 1.05f32, 0.08f32],
+            rotation: quat_identity(),
+        })
+        let v: f32 = walk_speed
+            * gdt_smoothstep(0.0f32, 12.0f32, ff + 0.5f32)
+            * (1.0f32 - gdt_smoothstep(walk_end.to_f32(), stop_end.to_f32(), ff + 0.5f32))
+        x += v / fps
+        f += 1u32
+    }
+
+    let carrier_mesh: TriangleMeshData = TriangleMeshData {
+        vertices: verts.clone(),
+        triangles: tris.clone(),
+    }
+    let carrier_shape: ColliderShape = ColliderShape.TriangleMesh(move carrier_mesh)
+    let carrier0: SnowCollider = SnowCollider.new("carrier", move carrier_shape)
+    let carrier1: SnowCollider = carrier0.pivot([0.0f32, 0.0f32, 0.0f32])
+    let carrier2: SnowCollider = carrier1.grip(0.65f32, 160.0f32)
+    let keys_copy: Vec<ColliderKeyframe> = keys.clone()
+    let carrier: SnowCollider = carrier2.keys(move keys_copy)
+    let hoof_shape: ColliderShape = ColliderShape.Sphere {
+        center: [0.0f32, 0.0f32, 0.0f32],
+        radius: 0.03f32,
+    }
+    let hoof0: SnowCollider = SnowCollider.new("hoof", move hoof_shape)
+    let hoof1: SnowCollider = hoof0.grip(0.35f32, 0.0f32)
+    let hoof: SnowCollider = hoof1.keys(move hoof_keys)
+
+    let mat: SnowMaterial = gdt_reindeer_snow()
+    let mat2: SnowMaterial = mat.clone()
+    let mats: Vec<SnowMaterial> = Vec.with_capacity<SnowMaterial>(2u64)
+    mats.push(move mat)
+    mats.push(move mat2)
+    let cols: Vec<SnowCollider> = Vec.with_capacity<SnowCollider>(3u64)
+    cols.push(gdt_ground_plane())
+    cols.push(move carrier)
+    cols.push(move hoof)
+    let cfg: SnowConfig = SnowConfig.default()
+    cfg.cell = cell
+    cfg.fps = fps
+    cfg.min = [-1.8f32, -1.4f32, -0.15f32]
+    cfg.max = [2.0f32, 1.4f32, 1.5f32]
+    cfg.materials = move mats
+    cfg.colliders = move cols
+    let solver: SnowSolver = SnowSolver.new(move cfg)?
+    defer solver.destroy()
+
+    let world_verts: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(verts.len())
+    let wi: u64 = 0u64
+    while wi < verts.len() {
+        let v: [f32; 3] = verts[wi]
+        world_verts.push([v[0] + x0, v[1], v[2] + z0])
+        wi += 1u64
+    }
+    let recvs: Vec<Receiver> = Vec.with_capacity<Receiver>(1u64)
+    recvs.push(Receiver {
+        vertices: move world_verts,
+        triangles: move tris,
+        holds_snow: true,
+    })
+    let cc: CoverConfig = CoverConfig.default()
+    cc.depth_m = 0.065f32
+    cc.max_slope_deg = 60.0f32
+    cc.seed = 12u32
+    let cover: Vec<SnowParticle> = sample_cover(recvs.view_of(), cc, cell * 0.5f32)?
+    let n_cover: u64 = cover.len()
+    solver.add(cover.view_of(), true)?
+
+    let stop_x: f32 = keys[stop_end.to_u64()].translation[0]
+    let pack: Vec<SnowParticle> = gdt_snow_block_vel(
+        [stop_x - 0.85f32, -1.0f32, 0.0f32],
+        [stop_x + 0.85f32, 1.0f32, 0.075f32],
+        cell * 0.5f32,
+        [0.0f32, 0.0f32, 0.0f32],
+        1u32,
+    )
+    solver.add(pack.view_of(), true)?
+
+    let wf: u32 = 1u32
+    while wf <= walk_end {
+        solver.step_frame()?
+        wf += 1u32
+    }
+    let walk_pos: [f32; 3] = keys[walk_end.to_u64()].translation
+    let walk_out: Vec<SnowParticle> = solver.read_particles()?
+    let walk_attached: u64 = 0u64
+    let walk_floating_behind: u64 = 0u64
+    let walk_dx_sum: f32 = 0.0f32
+    let walk_vx_sum: f32 = 0.0f32
+    let walk_count: u64 = 0u64
+    let wi2: u64 = 0u64
+    while wi2 < walk_out.len() {
+        let p: SnowParticle = walk_out[wi2]
+        if p.material == 0u32 {
+            if gdt_is_on_carrier(p, walk_pos, half_len, ry, rz) {
+                walk_attached += 1u64
+            }
+            if p.position[0] < walk_pos[0] - (half_len + ry + 0.12f32)
+                && p.position[2] > 0.20f32
+                && v3_len(p.velocity) < 0.15f32 {
+                walk_floating_behind += 1u64
+            }
+            walk_dx_sum += p.position[0] - walk_pos[0]
+            walk_vx_sum += p.velocity[0]
+            walk_count += 1u64
+        }
+        wi2 += 1u64
+    }
+    let walk_frac: f32 = walk_attached.to_f32() / n_cover.to_f32()
+    let _walk_dx: f32 = walk_dx_sum / walk_count.to_f32()
+    let _walk_vx: f32 = walk_vx_sum / walk_count.to_f32()
+    assert walk_frac >= 0.85f32
+    assert walk_floating_behind == 0u64
+
+    let peak_lateral_speed: f32 = 0.0f32
+    let pf: u32 = walk_end + 1u32
+    while pf <= last_frame {
+        solver.step_frame()?
+        if pf >= shake_start && pf <= shake_end && pf % 4u32 == 0u32 {
+            let pts: Vec<SnowParticle> = solver.read_particles()?
+            let pi: u64 = 0u64
+            while pi < pts.len() {
+                let p: SnowParticle = pts[pi]
+                if p.material == 0u32 && p.position[2] > 0.25f32 {
+                    peak_lateral_speed = std.f32.max(
+                        peak_lateral_speed,
+                        std.f32.abs(p.velocity[1]),
+                    )
+                }
+                pi += 1u64
+            }
+        }
+        pf += 1u32
+    }
+    let end_pos: [f32; 3] = keys[last_frame.to_u64()].translation
+    let after_shake: Vec<SnowParticle> = solver.read_particles()?
+    let still_attached: u64 = 0u64
+    let landed: u64 = 0u64
+    let flung_wide: u64 = 0u64
+    let floating_midair: u64 = 0u64
+    let ai: u64 = 0u64
+    while ai < after_shake.len() {
+        let p: SnowParticle = after_shake[ai]
+        if p.material == 0u32 {
+            if gdt_is_on_carrier(p, end_pos, half_len, ry, rz) {
+                still_attached += 1u64
+            }
+            if p.position[2] <= 0.22f32 {
+                landed += 1u64
+                if std.f32.abs(p.position[1]) > ry + 0.05f32 {
+                    flung_wide += 1u64
+                }
+            }
+            if !gdt_touches_carrier_hull(p, end_pos, half_len, ry, rz)
+                && p.position[2] > 0.25f32
+                && v3_len(p.velocity) < 0.15f32 {
+                floating_midair += 1u64
+            }
+        }
+        ai += 1u64
+    }
+    let detached: u64 = n_cover - still_attached
+    let detached_frac: f32 = detached.to_f32() / n_cover.to_f32()
+    let landed_frac: f32 = landed.to_f32() / std.num.max(detached, 1u64).to_f32()
+    assert detached_frac >= 0.60f32
+    assert peak_lateral_speed > 1.0f32
+    assert flung_wide > detached / 4u64
+    assert landed_frac >= 0.85f32
+    assert floating_midair == 0u64
+}
+
+@tag("gpu")
+test "curved_moving_carrier_holds_snow_during_walk_then_shakes_off" {
+    let ok: bool = if std.os.target() is .MacOs {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { graphics.gpu_runtime.MetalSys } { graphics.gpu_runtime.is_metal_device_available() }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { graphics.gpu_runtime.Metal } {
+                    try {
+                        gdt_curved_moving_carrier_holds_snow_during_walk_then_shakes_off()?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [curved_moving_carrier_holds_snow_during_walk_then_shakes_off]: ${e.message()}")
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("curved_moving_carrier_holds_snow_during_walk_then_shakes_off", "Metal", req) }
+        }
+    } else {
+        let req = provide { std.sys.SystemEnv } { gth_require_gpu_flag() }
+        let avail = provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+            provide { graphics.gpu_runtime.VkSys } { graphics.gpu_runtime.is_vulkan_hardware_available() }
+        }
+        if avail {
+            provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+                provide { std.Unsafe, graphics.gpu_runtime.VkCalls, VulkanHost } {
+                    provide { graphics.gpu_runtime.Vulkan } {
+                        try {
+                            gdt_curved_moving_carrier_holds_snow_during_walk_then_shakes_off()?
+                            true
+                        } catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [curved_moving_carrier_holds_snow_during_walk_then_shakes_off]: ${e.message()}")
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            provide { std.sys.SystemStdio } { gth_report_skip("curved_moving_carrier_holds_snow_during_walk_then_shakes_off", "hardware Vulkan", req) }
+        }
+    }
+    assert ok
+}

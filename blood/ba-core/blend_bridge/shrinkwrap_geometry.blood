@@ -1,0 +1,1338 @@
+//! Native Shrinkwrap NEAREST_SURFACEPOINT modifier evaluation.
+//!
+//! Only the nearest-surface-point shrink type with no auxiliary target or
+//! modifying target stack is accepted. Unsupported options return `None` so
+//! the caller rejects the whole stack rather than applying a partial match.
+
+namespace ba_core.blend_bridge.shrinkwrap_geometry
+
+priv const NEAREST_SURFACE: i64 = 0i64
+priv const NEAREST_VERTEX: i64 = 2i64
+priv const TARGET_PROJECT: i64 = 3i64
+priv const ABOVE_SURFACE: i64 = 4i64
+priv const INVERT_VGROUP: i64 = 64i64
+
+priv struct Settings {
+    shrink_type: i64
+    mode: i64
+    keep_dist: f32
+    group: Option<u64>
+    invert: bool
+}
+
+priv fn decode(v: ba_blend.Value, source: ba_blend.Mesh) -> Option<(u64, Settings)> {
+    if v.ty != "ShrinkwrapModifierData" {
+        return .None
+    }
+    let shrink_type = v.int("shrinkType")
+    let type_ok = shrink_type == NEAREST_SURFACE
+        || shrink_type == NEAREST_VERTEX
+        || shrink_type == TARGET_PROJECT
+    if !type_ok || v.ptr("auxTarget") != 0u64 {
+        return .None
+    }
+    let mode = v.int("shrinkMode")
+    let keep_dist = v.float("keepDist")
+    if mode < 0i64 || mode > ABOVE_SURFACE || !std.f32.is_finite(keep_dist) {
+        return .None
+    }
+    // MOD_get_vgroup: missing vertex group name or absent dvert disables masking.
+    let name = v.string("vgroup_name")
+    let group: Option<u64> = .None
+    if !name.is_empty() && source.weights.len() == source.positions.len() {
+        let gi: u64 = 0u64
+        while gi < source.vertex_groups.len() {
+            if source.vertex_groups[gi] == name {
+                group = .Some(gi)
+                break
+            }
+            gi += 1u64
+        }
+    }
+    .Some((v.ptr("target"), Settings {
+        shrink_type: shrink_type,
+        mode: mode,
+        keep_dist: keep_dist,
+        group: group,
+        invert: (v.int("shrinkOpts") & INVERT_VGROUP) != 0i64,
+    }))
+}
+
+priv fn relative_transform(local: [[f32; 4]; 4], target: [[f32; 4]; 4]) -> Option<(math.Mat4, math.Mat4)> {
+    let local_m = ba_core.mat4_from_cols_arr(local)
+    let target_m = ba_core.mat4_from_cols_arr(target)
+    if !local_m.is_finite() || !target_m.is_finite() {
+        return .None
+    }
+    if local_m.determinant() == 0.0f32 || target_m.determinant() == 0.0f32 {
+        return .None
+    }
+    let .Some(target_inv) = target_m.try_inverse() else { return .None }
+    let to_target = math.Mat4.mul(target_inv, local_m)
+    let .Some(from_target) = to_target.try_inverse() else { return .None }
+    if !to_target.is_finite() || !from_target.is_finite() {
+        return .None
+    }
+    .Some((to_target, from_target))
+}
+
+priv fn world_for(file: ba_blend.Blend, nodes: ba_core.blend_bridge.nodes_mesh.NodesContext, old: u64) -> Option<[[f32; 4]; 4]> {
+    if nodes.worlds.lookup(old) is .Some(m) {
+        return .Some(ba_core.mat4_to_cols_arr(m))
+    }
+    file.object_world(old)
+}
+
+/// Apply a supported first-modifier Shrinkwrap NEAREST_SURFACEPOINT.
+pub fn apply(
+    file: ba_blend.Blend,
+    owner: ba_blend.Object,
+    old: u64,
+    mesh: ba_blend.Mesh,
+    mut remaining: u64,
+    mut nodes: ba_core.blend_bridge.nodes_mesh.NodesContext,
+) -> Option<ba_blend.Mesh> needs { std.sys.Fs, ba_core.CoreOs } {
+    let .Some(raw) = file.get(old) else { return .None }
+    let .Some(decoded) = decode(raw, mesh) else { return .None }
+    let target_old = decoded.0
+    let settings = decoded.1
+    if target_old == 0u64 || target_old == owner.old {
+        return .None
+    }
+    let .Some(target) = file.object(target_old) else { return .None }
+    if target.ty != ba_blend.ObjectType.Mesh {
+        return .None
+    }
+    let .Some(target_data) = file.get(target.data) else { return .None }
+    if target_data.ty != "Mesh" {
+        return .None
+    }
+    let .Some(owner_world) = world_for(file, nodes, owner.old) else { return .None }
+    let .Some(target_world) = world_for(file, nodes, target.old) else { return .None }
+    let .Some(transform_pair) = relative_transform(owner_world, target_world) else { return .None }
+    let to_target = transform_pair.0
+    let from_target = transform_pair.1
+
+    let needs_eval_base = target_data.ptr("key") != 0u64
+    if !needs_eval_base {
+        let mi: u64 = 0u64
+        while mi < target.modifiers.len() {
+            if target.modifiers[mi].show_render {
+                needs_eval_base = true
+                break
+            }
+            mi += 1u64
+        }
+    }
+    let target_mesh: ba_blend.Mesh = ba_blend.Mesh.empty()
+    if needs_eval_base {
+        let .Some(m) = ba_core.blend_bridge.eval.target_mesh(file, target_old, mut remaining, mut nodes).ok() else {
+            return .None
+        }
+        target_mesh = m
+    } else {
+        let vn_a = target_data.int("verts_num")
+        let vn_b = target_data.int("totvert")
+        let vn_raw = if vn_a > vn_b { vn_a } else { vn_b }
+        if vn_raw < 0i64 {
+            return .None
+        }
+        let points = vn_raw.to_u64()
+        let cn_a = target_data.int("corners_num")
+        let cn_b = target_data.int("totloop")
+        let cn_raw = if cn_a > cn_b { cn_a } else { cn_b }
+        if cn_raw < 0i64 {
+            return .None
+        }
+        let corners = cn_raw.to_u64()
+        let .Some(c1) = ba_core.checked_add_u64(corners, points) else { return .None }
+        let .Some(pc1) = ba_core.checked_add_u64(points, corners) else { return .None }
+        let .Some(pc2) = ba_core.checked_add_u64(pc1, mesh.positions.len()) else { return .None }
+        let .Some(work) = ba_core.checked_add_u64(c1, pc2) else { return .None }
+        let .Some(()) = ba_core.blend_bridge.eval.charge(mut remaining, work).ok() else { return .None }
+        let .Some(m) = file.mesh(target.data).ok() else { return .None }
+        target_mesh = m
+    }
+    let pti: u64 = 0u64
+    while pti < target_mesh.positions.len() {
+        let p = target_mesh.positions[pti]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .None
+        }
+        pti += 1u64
+    }
+    let psi: u64 = 0u64
+    while psi < mesh.positions.len() {
+        let p = mesh.positions[psi]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .None
+        }
+        psi += 1u64
+    }
+    if target_mesh.positions.is_empty()
+        || (settings.shrink_type != NEAREST_VERTEX && target_mesh.corner_verts.is_empty())
+    {
+        return .Some(mesh.clone())
+    }
+    if settings.shrink_type == NEAREST_VERTEX {
+        return deform_nearest_vertex(mesh, target_mesh, settings, to_target, from_target)
+    }
+    let need_vert_normals = settings.shrink_type == TARGET_PROJECT
+        || (settings.mode == ABOVE_SURFACE && settings.keep_dist != 0.0f32)
+    if need_vert_normals && target_mesh.normals.len() != target_mesh.positions.len() {
+        let smooth_copy = target_mesh.clone()
+        smooth_copy.sharp_face.clear()
+        smooth_copy.sharp_edge.clear()
+        smooth_copy.custom_normals = .None
+        let slots = Vec.new<[u8; 16]>()
+        slots.push([1u8; 16])
+        let .Ok(lowered) = ba_core.blend_bridge.geometry.lower(smooth_copy, move slots) else {
+            return .None
+        }
+        if lowered.normals.len() != target_mesh.positions.len() {
+            return .None
+        }
+        target_mesh.normals = lowered.normals.clone()
+    }
+    if settings.mode == ABOVE_SURFACE
+        && settings.keep_dist != 0.0f32
+        && settings.shrink_type == NEAREST_SURFACE
+    {
+        let encoded_custom = false
+        if target_mesh.custom_normals is .Some(custom) {
+            match custom {
+                .Encoded { .. } => {
+                    encoded_custom = true
+                }
+                _ => {}
+            }
+        }
+        if encoded_custom || target_mesh.sharp_edge.contains(true) {
+            return .None
+        }
+        if target_mesh.sharp_face.contains(true) {
+            let si: u64 = 0u64
+            while si < target_mesh.sharp_face.len() {
+                if !target_mesh.sharp_face[si] {
+                    return .None
+                }
+                si += 1u64
+            }
+        }
+    }
+    deform(mesh, target_mesh, settings, to_target, from_target)
+}
+
+priv fn weight(mesh: ba_blend.Mesh, settings: Settings, vertex: u64) -> f32 {
+    let .Some(group) = settings.group else {
+        return 1.0f32
+    }
+    let w: f32 = 0.0f32
+    if vertex < mesh.weights.len() {
+        let ws = mesh.weights[vertex]
+        let wi: u64 = 0u64
+        while wi < ws.len() {
+            if ws[wi].0.to_u64() == group {
+                w = ws[wi].1
+                break
+            }
+            wi += 1u64
+        }
+    }
+    if settings.invert { 1.0f32 - w } else { w }
+}
+
+priv fn clamp_bary(u: [f32; 3]) -> [f32; 3] {
+    let a = std.f32.max(u[0], 0.0f32)
+    let b = std.f32.max(u[1], 0.0f32)
+    if a + b > 1.0f32 {
+        let scaled = a / (a + b)
+        return [scaled, 1.0f32 - scaled, u[2]]
+    }
+    [a, b, u[2]]
+}
+
+priv fn sg_manhattan(v: math.Vec3) -> f32 {
+    std.f32.abs(v.x) + std.f32.abs(v.y) + std.f32.abs(v.z)
+}
+
+priv fn sg_dvec3(p: [f32; 3]) -> math.DVec3 {
+    math.DVec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64())
+}
+
+priv fn tp_eval(
+    vco: [math.Vec3; 3],
+    vno: [math.Vec3; 3],
+    point: math.Vec3,
+    u: [f32; 3],
+) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let w2 = 1.0f32 - u[0] - u[1]
+    let co = vco[0].scale(u[0]).add(vco[1].scale(u[1])).add(vco[2].scale(w2))
+    let no = vno[0].scale(u[0]).add(vno[1].scale(u[1])).add(vno[2].scale(w2))
+    let delta = co.add(no.scale(u[2])).sub(point)
+    (co, no, delta)
+}
+
+priv fn tp_correct(
+    cur: [f32; 3],
+    step_in: [f32; 3],
+    x_next_in: [f32; 3],
+) -> Option<([f32; 3], [f32; 3])> {
+    let ce: f32 = 1.0e-5f32
+    let dir_eps: f32 = 0.5f32
+    let step: [f32; 3] = [step_in[0], step_in[1], step_in[2]]
+    let x_next: [f32; 3] = [x_next_in[0], x_next_in[1], x_next_in[2]]
+    let fixed = false
+    let locked = false
+    let sum = cur[0] + cur[1]
+    let sstep = std.f32.copysign(step[0] + step[1], -1.0f32)
+    if sum + sstep > 1.0f32 {
+        let ldist = 1.0f32 - sum
+        if ldist < ce * ba_core.SQRT_2_F32 {
+            let step_len = std.f32.sqrt(step[0] * step[0] + step[1] * step[1])
+            if step_len > ce && sstep > step_len * dir_eps * ba_core.SQRT_2_F32 {
+                return .None
+            }
+            let add = (sum + sstep - 1.0f32) * 0.5f32
+            step[0] += add
+            step[1] += add
+            fixed = true
+            locked = true
+        } else {
+            let scale = ldist / sstep
+            step[0] *= scale
+            step[1] *= scale
+            step[2] *= scale
+            fixed = true
+        }
+    }
+    let i: u64 = 0u64
+    while i < 2u64 {
+        if step[i] > cur[i] {
+            if cur[i] < ce {
+                let step_len = std.f32.sqrt(step[0] * step[0] + step[1] * step[1])
+                if step_len > ce && (locked || step[i] > step_len * dir_eps) {
+                    return .None
+                }
+                step[i] = cur[i]
+                fixed = true
+            } else {
+                let scale = cur[i] / step[i]
+                step[0] *= scale
+                step[1] *= scale
+                step[2] *= scale
+                fixed = true
+            }
+        }
+        i += 1u64
+    }
+    if fixed {
+        let k: u64 = 0u64
+        while k < 3u64 {
+            x_next[k] = cur[k] - step[k]
+            k += 1u64
+        }
+        x_next = clamp_bary(x_next)
+    }
+    .Some((step, x_next))
+}
+
+priv fn target_project_solve_point_tri(
+    vco: [math.Vec3; 3],
+    vno: [math.Vec3; 3],
+    point: math.Vec3,
+    hit_co: math.Vec3,
+    bary: [f32; 3],
+    hit_dist_sq: f32,
+) -> Option<(math.Vec3, math.Vec3, [f32; 3])> {
+    let dist = std.f32.sqrt(hit_dist_sq)
+    let eps = (dist + sg_manhattan(vco[0]) + sg_manhattan(vco[1]) + sg_manhattan(vco[2])) * 1.0e-6f32
+    let eps_sq = eps * eps
+    let init_no = vno[0].scale(bary[0]).add(vno[1].scale(bary[1])).add(vno[2].scale(bary[2]))
+    let zval = if point.sub(hit_co).dot(init_no) < 0.0f32 {
+        std.f32.copysign(dist, -1.0f32)
+    } else {
+        dist
+    }
+    let x: [f32; 3] = [bary[0], bary[1], zval]
+    x = clamp_bary(x)
+    let n0_m_n2 = vno[0].sub(vno[2])
+    let n1_m_n2 = vno[1].sub(vno[2])
+    let c0_m_c2 = vco[0].sub(vco[2])
+    let c1_m_c2 = vco[1].sub(vco[2])
+    let initial = tp_eval(vco, vno, point, x)
+    let co_interp: math.Vec3 = initial.0
+    let no_interp: math.Vec3 = initial.1
+    let fdelta: math.Vec3 = initial.2
+    let fdeltav: f32 = fdelta.length_sq()
+
+    let iter: u64 = 0u64
+    while iter < 20u64 {
+        if iter > 0u64 && fdeltav <= eps_sq {
+            break
+        }
+        let j0 = c0_m_c2.add(n0_m_n2.scale(x[2]))
+        let j1 = c1_m_c2.add(n1_m_n2.scale(x[2]))
+        let j2 = vno[2].add(n0_m_n2.scale(x[0])).add(n1_m_n2.scale(x[1]))
+        let jac = math.Mat3.from_cols(j0, j1, j2)
+        let det = jac.determinant()
+        if !std.f32.is_finite(det) || std.f32.abs(det) <= 1.0e-30f32 {
+            return .None
+        }
+        let .Some(jac_inv) = jac.try_inverse() else {
+            return .None
+        }
+        let st = jac_inv.mul_vec3(fdelta)
+        if !st.is_finite() {
+            return .None
+        }
+        let step0: [f32; 3] = [st.x, st.y, st.z]
+        let x_next0: [f32; 3] = [x[0] - step0[0], x[1] - step0[1], x[2] - step0[2]]
+        let .Some(corrected) = tp_correct(x, step0, x_next0) else {
+            return .None
+        }
+        let step: [f32; 3] = corrected.0
+        let x_next: [f32; 3] = corrected.1
+        let eval_next = tp_eval(vco, vno, point, x_next)
+        let next_co: math.Vec3 = eval_next.0
+        let next_no: math.Vec3 = eval_next.1
+        let next_delta: math.Vec3 = eval_next.2
+        let next_fdeltav: f32 = next_delta.length_sq()
+        let ls_guard: u64 = 0u64
+        while next_fdeltav > fdeltav && next_fdeltav > eps_sq && ls_guard < 16u64 {
+            ls_guard += 1u64
+            let step_len = ba_core.v3_arr(step).length()
+            if step_len <= 1.0e-30f32 {
+                return .None
+            }
+            let g0 = std.f32.sqrt(fdeltav)
+            let g1 = std.f32.sqrt(next_fdeltav)
+            let g01 = std.f32.copysign(g0, -1.0f32) / step_len
+            let d = 2.0f32 * (g1 - g0 - g01)
+            let l_raw = if d == 0.0f32 {
+                0.1f32
+            } else {
+                std.f32.copysign(g01, -1.0f32) / d
+            }
+            let l = std.f32.max(l_raw, 0.1f32)
+            let k: u64 = 0u64
+            while k < 3u64 {
+                step[k] *= l
+                x_next[k] = x[k] - step[k]
+                k += 1u64
+            }
+            let eval_ls = tp_eval(vco, vno, point, x_next)
+            next_co = eval_ls.0
+            next_no = eval_ls.1
+            next_delta = eval_ls.2
+            next_fdeltav = next_delta.length_sq()
+        }
+        x = x_next
+        co_interp = next_co
+        no_interp = next_no
+        fdelta = next_delta
+        fdeltav = next_fdeltav
+        iter += 1u64
+    }
+    if fdeltav <= eps_sq {
+        .Some((co_interp, no_interp, [x[0], x[1], 1.0f32 - x[0] - x[1]]))
+    } else {
+        .None
+    }
+}
+
+@derive(Copy)
+priv struct Tri {
+    corners: [u64; 3]
+    verts: [u64; 3]
+    face: u64
+}
+
+priv fn collect_tris(target: ba_blend.Mesh) -> Option<Vec<Tri>> {
+    let tris = Vec.new<Tri>()
+    let local_tris = Vec.new<[u64; 3]>()
+    let face_count = target.face_count()
+    let face: u64 = 0u64
+    while face < face_count {
+        if face >= target.face_offsets.len() || face + 1u64 >= target.face_offsets.len() {
+            return .None
+        }
+        let start_i = target.face_offsets[face]
+        let end_i = target.face_offsets[face + 1u64]
+        if start_i < 0i32 || end_i < 0i32 {
+            return .None
+        }
+        let start = start_i.to_u64()
+        let end = end_i.to_u64()
+        if start > end || end > target.corner_verts.len() {
+            return .None
+        }
+        let count = end - start
+        if count < 3u64 {
+            return .None
+        }
+        let vi: u64 = 0u64
+        while vi < count {
+            let v = target.corner_verts[start + vi]
+            if v < 0i32 || v.to_u64() >= target.positions.len() {
+                return .None
+            }
+            vi += 1u64
+        }
+        let tri_res = ba_core.triangulate.triangles(
+            count,
+            { i => target.positions[target.corner_verts[start + i].to_u64()] },
+            mut local_tris,
+        )
+        if tri_res.is_err() {
+            return .None
+        }
+        let ti: u64 = 0u64
+        while ti < local_tris.len() {
+            let t = local_tris[ti]
+            let .Some(c0) = ba_core.checked_add_u64(start, t[0]) else { return .None }
+            let .Some(c1) = ba_core.checked_add_u64(start, t[1]) else { return .None }
+            let .Some(c2) = ba_core.checked_add_u64(start, t[2]) else { return .None }
+            tris.push(Tri {
+                corners: [c0, c1, c2],
+                verts: [
+                    target.corner_verts[start + t[0]].to_u64(),
+                    target.corner_verts[start + t[1]].to_u64(),
+                    target.corner_verts[start + t[2]].to_u64(),
+                ],
+                face: face,
+            })
+            ti += 1u64
+        }
+        face += 1u64
+    }
+    .Some(tris)
+}
+
+priv const BVH_LEAF_SIZE: u64 = 8u64
+
+@derive(Copy)
+priv struct BvhNode {
+    min: math.Vec3
+    max: math.Vec3
+    left: u32
+    right: u32
+    start: u32
+    count: u32
+}
+
+priv struct Bvh {
+    nodes: Vec<BvhNode>
+    order: Vec<u64>
+}
+
+priv fn sg_total_cmp_f32(a: f32, b: f32) -> Ordering {
+    let ab = std.f32.to_bits(a)
+    let bb = std.f32.to_bits(b)
+    let ak = if (ab & 0x80000000u32) != 0u32 { ~ab } else { ab ^ 0x80000000u32 }
+    let bk = if (bb & 0x80000000u32) != 0u32 { ~bb } else { bb ^ 0x80000000u32 }
+    if ak < bk {
+        return .Less
+    }
+    if ak > bk {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn bvh_axis_comp(v: math.Vec3, axis: u64) -> f32 {
+    if axis == 0u64 {
+        return v.x
+    }
+    if axis == 1u64 {
+        return v.y
+    }
+    v.z
+}
+
+priv fn bvh_key_less(a: u64, b: u64, centroids: [math.Vec3], axis: u64) -> bool {
+    let ord = sg_total_cmp_f32(bvh_axis_comp(centroids[a], axis), bvh_axis_comp(centroids[b], axis))
+    if ord == Ordering.Less {
+        return true
+    }
+    if ord == Ordering.Greater {
+        return false
+    }
+    a < b
+}
+
+priv fn bvh_select(
+    mut order: Vec<u64>,
+    start: u64,
+    end: u64,
+    k: u64,
+    centroids: [math.Vec3],
+    axis: u64,
+) {
+    let lo: u64 = start
+    let hi: u64 = end - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let pivot = order[mid]
+        std.Vec.swap(mut order, mid, hi)
+        let p: u64 = lo
+        let j: u64 = lo
+        while j < hi {
+            if bvh_key_less(order[j], pivot, centroids, axis) {
+                std.Vec.swap(mut order, p, j)
+                p += 1u64
+            }
+            j += 1u64
+        }
+        std.Vec.swap(mut order, p, hi)
+        if k == p {
+            return
+        }
+        if k < p {
+            hi = p - 1u64
+        } else {
+            lo = p + 1u64
+        }
+    }
+}
+
+priv fn Bvh.build(tris: [Tri], positions: [[f32; 3]]) -> Bvh {
+    let count = tris.len()
+    let tri_min = Vec.with_capacity<math.Vec3>(count)
+    let tri_max = Vec.with_capacity<math.Vec3>(count)
+    let centroids = Vec.with_capacity<math.Vec3>(count)
+    let ti: u64 = 0u64
+    while ti < count {
+        let tri = tris[ti]
+        let a = ba_core.v3_arr(positions[tri.verts[0]])
+        let b = ba_core.v3_arr(positions[tri.verts[1]])
+        let c = ba_core.v3_arr(positions[tri.verts[2]])
+        tri_min.push(a.min(b).min(c))
+        tri_max.push(a.max(b).max(c))
+        let sum = a.add(b).add(c)
+        centroids.push(math.Vec3.new(sum.x / 3.0f32, sum.y / 3.0f32, sum.z / 3.0f32))
+        ti += 1u64
+    }
+    let order = Vec.with_capacity<u64>(count)
+    let oi: u64 = 0u64
+    while oi < count {
+        order.push(oi)
+        oi += 1u64
+    }
+    let nodes = Vec.with_capacity<BvhNode>(count)
+    if count > 0u64 {
+        let _ = build_node(
+            mut order,
+            0u64,
+            count,
+            tri_min.view_of(),
+            tri_max.view_of(),
+            centroids.view_of(),
+            mut nodes,
+        )
+    }
+    Bvh { nodes: nodes, order: order }
+}
+
+priv fn build_node(
+    mut order: Vec<u64>,
+    start: u64,
+    end: u64,
+    tri_min: [math.Vec3],
+    tri_max: [math.Vec3],
+    centroids: [math.Vec3],
+    mut nodes: Vec<BvhNode>,
+) -> u32 {
+    let lo = math.Vec3.splat(std.f32.INFINITY)
+    let hi = math.Vec3.splat(std.f32.NEG_INFINITY)
+    let centroids_lo = math.Vec3.splat(std.f32.INFINITY)
+    let centroids_hi = math.Vec3.splat(std.f32.NEG_INFINITY)
+    let oi: u64 = start
+    while oi < end {
+        let index = order[oi]
+        lo = lo.min(tri_min[index])
+        hi = hi.max(tri_max[index])
+        centroids_lo = centroids_lo.min(centroids[index])
+        centroids_hi = centroids_hi.max(centroids[index])
+        oi += 1u64
+    }
+    let slot = nodes.len()
+    nodes.push(BvhNode {
+        min: lo,
+        max: hi,
+        left: std.u32.MAX,
+        right: std.u32.MAX,
+        start: start.to_u32(),
+        count: (end - start).to_u32(),
+    })
+    if end - start <= BVH_LEAF_SIZE {
+        return slot.to_u32()
+    }
+    let extent = centroids_hi.sub(centroids_lo)
+    let axis: u64 = 0u64
+    if extent.x >= extent.y && extent.x >= extent.z {
+        axis = 0u64
+    } else if extent.y >= extent.z {
+        axis = 1u64
+    } else {
+        axis = 2u64
+    }
+    let mid = start + (end - start) / 2u64
+    bvh_select(mut order, start, end, mid, centroids, axis)
+    let left = build_node(mut order, start, mid, tri_min, tri_max, centroids, mut nodes)
+    let right = build_node(mut order, mid, end, tri_min, tri_max, centroids, mut nodes)
+    nodes[slot].left = left
+    nodes[slot].right = right
+    nodes[slot].start = 0u32
+    nodes[slot].count = 0u32
+    slot.to_u32()
+}
+
+priv fn aabb_dist_sq(p: math.Vec3, min: math.Vec3, max: math.Vec3) -> f32 {
+    min.sub(p).max(p.sub(max)).max(math.Vec3.ZERO).length_sq()
+}
+
+priv fn prunes(node_dist: f32, bound: f32) -> bool {
+    node_dist.to_f64() > bound.to_f64() * (1.0f64 + 1.0e-5f64) + 1.0e-12f64
+}
+
+priv struct Hit {
+    dist: f32
+    tri: u64
+    point: math.Vec3
+    bary: [f32; 3]
+    tp_no: Option<math.Vec3>
+}
+
+priv fn Hit.initial() -> Hit {
+    Hit {
+        dist: std.f32.MAX,
+        tri: 0u64,
+        point: math.Vec3.ZERO,
+        bary: [0.0f32, 0.0f32, 0.0f32],
+        tp_no: .None,
+    }
+}
+
+priv fn solve_nearest(query: math.Vec3, target: ba_blend.Mesh, tri: Tri) -> (math.Vec3, [f32; 3], f32) {
+    let a = ba_core.v3_arr(target.positions[tri.verts[0]])
+    let b = ba_core.v3_arr(target.positions[tri.verts[1]])
+    let c = ba_core.v3_arr(target.positions[tri.verts[2]])
+    closest_on_tri(query, a, b, c)
+}
+
+priv fn solve_project(
+    query: math.Vec3,
+    target: ba_blend.Mesh,
+    tri: Tri,
+    bound: f32,
+) -> Option<(math.Vec3, [f32; 3], math.Vec3, f32)> {
+    let a = ba_core.v3_arr(target.positions[tri.verts[0]])
+    let b = ba_core.v3_arr(target.positions[tri.verts[1]])
+    let c = ba_core.v3_arr(target.positions[tri.verts[2]])
+    let (raw_hit, bary, raw_dist_sq) = closest_on_tri(query, a, b, c)
+    if raw_dist_sq > bound {
+        return .None
+    }
+    let na = ba_core.v3_arr(target.normals[tri.verts[0]])
+    let nb = ba_core.v3_arr(target.normals[tri.verts[1]])
+    let nc = ba_core.v3_arr(target.normals[tri.verts[2]])
+    let .Some(solved) = target_project_solve_point_tri(
+        [a, b, c],
+        [na, nb, nc],
+        query,
+        raw_hit,
+        bary,
+        raw_dist_sq,
+    ) else {
+        return .None
+    }
+    let tp_hit = solved.0
+    let tp_no = solved.1
+    let tp_bary = solved.2
+    let d2 = query.distance_sq(tp_hit)
+    .Some((tp_hit, tp_bary, tp_no, d2))
+}
+
+priv fn bvh_visit_tri_project(
+    index: u64,
+    bound: f32,
+    query: math.Vec3,
+    target: ba_blend.Mesh,
+    tris: [Tri],
+    mut hit: Hit,
+) -> f32 {
+    let .Some(projected) = solve_project(query, target, tris[index], bound) else {
+        return bound
+    }
+    let tp_hit = projected.0
+    let tp_bary = projected.1
+    let tp_no = projected.2
+    let d2 = projected.3
+    if d2 < bound || (d2 == bound && index < hit.tri) {
+        hit.tri = index
+        hit.point = tp_hit
+        hit.bary = tp_bary
+        hit.tp_no = .Some(tp_no.normalize_or_zero())
+        d2
+    } else {
+        bound
+    }
+}
+
+priv fn bvh_visit_tri_nearest(
+    index: u64,
+    bound: f32,
+    query: math.Vec3,
+    target: ba_blend.Mesh,
+    tris: [Tri],
+    mut hit: Hit,
+) -> f32 {
+    let solved = solve_nearest(query, target, tris[index])
+    let point = solved.0
+    let bary = solved.1
+    let dist_sq = solved.2
+    if dist_sq < bound || (dist_sq == bound && index < hit.tri) {
+        hit.tri = index
+        hit.point = point
+        hit.bary = bary
+        hit.tp_no = .None
+        dist_sq
+    } else {
+        bound
+    }
+}
+
+priv fn bvh_visit_project(
+    nodes: [BvhNode],
+    order: [u64],
+    slot: u32,
+    query: math.Vec3,
+    bound_in: f32,
+    target: ba_blend.Mesh,
+    tris: [Tri],
+    mut hit: Hit,
+) -> f32 {
+    let node = nodes[slot.to_u64()]
+    if prunes(aabb_dist_sq(query, node.min, node.max), bound_in) {
+        return bound_in
+    }
+    if node.left == std.u32.MAX {
+        let bound = bound_in
+        let start = node.start.to_u64()
+        let end = start + node.count.to_u64()
+        let oi: u64 = start
+        while oi < end {
+            let index = order[oi]
+            bound = bvh_visit_tri_project(index, bound, query, target, tris, mut hit)
+            oi += 1u64
+        }
+        return bound
+    }
+    let left = nodes[node.left.to_u64()]
+    let right = nodes[node.right.to_u64()]
+    let dl = aabb_dist_sq(query, left.min, left.max)
+    let dr = aabb_dist_sq(query, right.min, right.max)
+    let near: u32 = node.left
+    let far: u32 = node.right
+    let dn: f32 = dl
+    let df: f32 = dr
+    if dl <= dr {
+        near = node.left
+        dn = dl
+        far = node.right
+        df = dr
+    } else {
+        near = node.right
+        dn = dr
+        far = node.left
+        df = dl
+    }
+    let bound = bound_in
+    if !prunes(dn, bound) {
+        bound = bvh_visit_project(nodes, order, near, query, bound, target, tris, mut hit)
+    }
+    if !prunes(df, bound) {
+        bound = bvh_visit_project(nodes, order, far, query, bound, target, tris, mut hit)
+    }
+    bound
+}
+
+priv fn bvh_visit_nearest(
+    nodes: [BvhNode],
+    order: [u64],
+    slot: u32,
+    query: math.Vec3,
+    bound_in: f32,
+    target: ba_blend.Mesh,
+    tris: [Tri],
+    mut hit: Hit,
+) -> f32 {
+    let node = nodes[slot.to_u64()]
+    if prunes(aabb_dist_sq(query, node.min, node.max), bound_in) {
+        return bound_in
+    }
+    if node.left == std.u32.MAX {
+        let bound = bound_in
+        let start = node.start.to_u64()
+        let end = start + node.count.to_u64()
+        let oi: u64 = start
+        while oi < end {
+            let index = order[oi]
+            bound = bvh_visit_tri_nearest(index, bound, query, target, tris, mut hit)
+            oi += 1u64
+        }
+        return bound
+    }
+    let left = nodes[node.left.to_u64()]
+    let right = nodes[node.right.to_u64()]
+    let dl = aabb_dist_sq(query, left.min, left.max)
+    let dr = aabb_dist_sq(query, right.min, right.max)
+    let near: u32 = node.left
+    let far: u32 = node.right
+    let dn: f32 = dl
+    let df: f32 = dr
+    if dl <= dr {
+        near = node.left
+        dn = dl
+        far = node.right
+        df = dr
+    } else {
+        near = node.right
+        dn = dr
+        far = node.left
+        df = dl
+    }
+    let bound = bound_in
+    if !prunes(dn, bound) {
+        bound = bvh_visit_nearest(nodes, order, near, query, bound, target, tris, mut hit)
+    }
+    if !prunes(df, bound) {
+        bound = bvh_visit_nearest(nodes, order, far, query, bound, target, tris, mut hit)
+    }
+    bound
+}
+
+priv fn search_bvh(
+    query: math.Vec3,
+    target: ba_blend.Mesh,
+    tris: [Tri],
+    bvh: Bvh,
+    settings: Settings,
+) -> Hit {
+    let hit = Hit.initial()
+    if settings.shrink_type == TARGET_PROJECT {
+        let bound = hit.dist
+        if !bvh.nodes.is_empty() {
+            bound = bvh_visit_project(
+                bvh.nodes.view_of(),
+                bvh.order.view_of(),
+                0u32,
+                query,
+                bound,
+                target,
+                tris,
+                mut hit,
+            )
+        }
+        hit.dist = bound
+    }
+    if hit.dist == std.f32.MAX {
+        let bound = hit.dist
+        if !bvh.nodes.is_empty() {
+            bound = bvh_visit_nearest(
+                bvh.nodes.view_of(),
+                bvh.order.view_of(),
+                0u32,
+                query,
+                bound,
+                target,
+                tris,
+                mut hit,
+            )
+        }
+        hit.dist = bound
+    }
+    hit
+}
+
+priv fn target_snap(
+    query: math.Vec3,
+    hit: Hit,
+    target: ba_blend.Mesh,
+    tris: [Tri],
+    settings: Settings,
+) -> Option<math.Vec3> {
+    let tri = tris[hit.tri]
+    let a = ba_core.v3_arr(target.positions[tri.verts[0]])
+    let b = ba_core.v3_arr(target.positions[tri.verts[1]])
+    let c = ba_core.v3_arr(target.positions[tri.verts[2]])
+    let hit_no = match hit.tp_no {
+        .Some(v) => v,
+        .None => tri_normal(a, b, c),
+    }
+    let smooth: Option<math.Vec3> = .None
+    if settings.mode == ABOVE_SURFACE && settings.keep_dist != 0.0f32 {
+        let .Some(s) = smooth_normal(target, tri, hit.bary) else {
+            return .None
+        }
+        smooth = .Some(s)
+    }
+    .Some(snap(
+        settings.mode,
+        settings.keep_dist,
+        query,
+        hit.point,
+        hit_no,
+        smooth,
+    ))
+}
+
+priv fn dnv_eval_one(
+    i: u64,
+    orig: [f32; 3],
+    source: ba_blend.Mesh,
+    target: ba_blend.Mesh,
+    settings: Settings,
+    to_target: math.Mat4,
+    from_target: math.Mat4,
+) -> [f32; 3] {
+    let w = weight(source, settings, i)
+    if w == 0.0f32 {
+        return orig
+    }
+    let original = ba_core.v3_arr(orig)
+    let query = to_target.transform_point3(original)
+    let best_d2: f32 = std.f32.MAX
+    let best_p: math.Vec3 = query
+    let ti: u64 = 0u64
+    while ti < target.positions.len() {
+        let tv = ba_core.v3_arr(target.positions[ti])
+        let d2 = query.distance_sq(tv)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_p = tv
+        }
+        ti += 1u64
+    }
+    if best_d2 == std.f32.MAX {
+        return orig
+    }
+    let snapped: math.Vec3 = best_p
+    if settings.keep_dist != 0.0f32 {
+        let dir = query.sub(best_p).normalize_or_zero()
+        snapped = best_p.add(dir.scale(settings.keep_dist))
+    }
+    let local = from_target.transform_point3(snapped)
+    let lerped = original.lerp(local, w)
+    [lerped.x, lerped.y, lerped.z]
+}
+
+/// Blender `shrinkwrap_calc_nearest_vertex`: move each vertex toward the
+/// closest target vertex, keeping `keep_dist` along the vector from the
+/// nearest vertex to the query point.
+priv fn deform_nearest_vertex(
+    source: ba_blend.Mesh,
+    target: ba_blend.Mesh,
+    settings: Settings,
+    to_target: math.Mat4,
+    from_target: math.Mat4,
+) -> Option<ba_blend.Mesh> {
+    let positions = Vec.with_capacity<[f32; 3]>(source.positions.len())
+    let i: u64 = 0u64
+    while i < source.positions.len() {
+        positions.push(dnv_eval_one(
+            i,
+            source.positions[i],
+            source,
+            target,
+            settings,
+            to_target,
+            from_target,
+        ))
+        i += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < positions.len() {
+        let p = positions[pi]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .None
+        }
+        pi += 1u64
+    }
+    let output = source.clone()
+    output.positions = positions
+    output.custom_normals = .None
+    output.normals.clear()
+    .Some(output)
+}
+
+priv fn deform(
+    source: ba_blend.Mesh,
+    target: ba_blend.Mesh,
+    settings: Settings,
+    to_target: math.Mat4,
+    from_target: math.Mat4,
+) -> Option<ba_blend.Mesh> {
+    let .Some(tris) = collect_tris(target) else { return .None }
+    if tris.is_empty() {
+        return .Some(source.clone())
+    }
+    let bvh = Bvh.build(tris.view_of(), target.positions.view_of())
+    let positions = source.positions.clone()
+    let i: u64 = 0u64
+    while i < positions.len() {
+        let w = weight(source, settings, i)
+        if w == 0.0f32 {
+            i += 1u64
+            continue
+        }
+        let original = ba_core.v3_arr(positions[i])
+        let query = to_target.transform_point3(original)
+        let hit = search_bvh(query, target, tris.view_of(), bvh, settings)
+        if hit.dist == std.f32.MAX {
+            i += 1u64
+            continue
+        }
+        let .Some(snapped) = target_snap(query, hit, target, tris.view_of(), settings) else {
+            return .None
+        }
+        let local = from_target.transform_point3(snapped)
+        let lerped = original.lerp(local, w)
+        positions[i] = [lerped.x, lerped.y, lerped.z]
+        i += 1u64
+    }
+    let output = source.clone()
+    output.positions = positions
+    let pi: u64 = 0u64
+    while pi < output.positions.len() {
+        let p = output.positions[pi]
+        if !std.f32.is_finite(p[0]) || !std.f32.is_finite(p[1]) || !std.f32.is_finite(p[2]) {
+            return .None
+        }
+        pi += 1u64
+    }
+    output.custom_normals = .None
+    output.normals.clear()
+    .Some(output)
+}
+
+priv fn closest_on_tri(
+    p: math.Vec3,
+    a: math.Vec3,
+    b: math.Vec3,
+    c: math.Vec3,
+) -> (math.Vec3, [f32; 3], f32) {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 {
+        return (a, [1.0f32, 0.0f32, 0.0f32], p.distance_sq(a))
+    }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0f32 && d4 <= d3 {
+        return (b, [0.0f32, 1.0f32, 0.0f32], p.distance_sq(b))
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let denom = d1 - d3
+        if denom == 0.0f32 {
+            return (a, [1.0f32, 0.0f32, 0.0f32], p.distance_sq(a))
+        }
+        let v = d1 / denom
+        let hit = a.add(ab.scale(v))
+        return (hit, [1.0f32 - v, v, 0.0f32], p.distance_sq(hit))
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0f32 && d5 <= d6 {
+        return (c, [0.0f32, 0.0f32, 1.0f32], p.distance_sq(c))
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let denom = d2 - d6
+        if denom == 0.0f32 {
+            return (a, [1.0f32, 0.0f32, 0.0f32], p.distance_sq(a))
+        }
+        let w = d2 / denom
+        let hit = a.add(ac.scale(w))
+        return (hit, [1.0f32 - w, 0.0f32, w], p.distance_sq(hit))
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && d4 - d3 >= 0.0f32 && d5 - d6 >= 0.0f32 {
+        let denom = (d4 - d3) + (d5 - d6)
+        if denom == 0.0f32 {
+            return (b, [0.0f32, 1.0f32, 0.0f32], p.distance_sq(b))
+        }
+        let w = (d4 - d3) / denom
+        let hit = b.add(c.sub(b).scale(w))
+        return (hit, [0.0f32, 1.0f32 - w, w], p.distance_sq(hit))
+    }
+    let denom = va + vb + vc
+    if denom == 0.0f32 || !std.f32.is_finite(denom) {
+        return (a, [1.0f32, 0.0f32, 0.0f32], p.distance_sq(a))
+    }
+    let v = vb / denom
+    let w = vc / denom
+    let hit = a.add(ab.scale(v)).add(ac.scale(w))
+    (hit, [1.0f32 - v - w, v, w], p.distance_sq(hit))
+}
+
+priv fn tri_normal(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> math.Vec3 {
+    b.sub(a).cross(c.sub(a)).normalize_or_zero()
+}
+
+priv fn smooth_normal(target: ba_blend.Mesh, tri: Tri, bary: [f32; 3]) -> Option<math.Vec3> {
+    if tri.face < target.sharp_face.len() && target.sharp_face[tri.face] {
+        if tri.face >= target.face_offsets.len() || tri.face + 1u64 >= target.face_offsets.len() {
+            return .None
+        }
+        let start_i = target.face_offsets[tri.face]
+        let end_i = target.face_offsets[tri.face + 1u64]
+        if start_i < 0i32 || end_i < 0i32 {
+            return .None
+        }
+        let start = start_i.to_u64()
+        let end = end_i.to_u64()
+        if start > end || end > target.corner_verts.len() {
+            return .None
+        }
+        let count = end - start
+        if count < 3u64 {
+            return .None
+        }
+        let ci: u64 = 0u64
+        while ci < count {
+            let v = target.corner_verts[start + ci]
+            if v < 0i32 || v.to_u64() >= target.positions.len() {
+                return .None
+            }
+            ci += 1u64
+        }
+        let origin = sg_dvec3(target.positions[target.corner_verts[start].to_u64()])
+        let sum: math.DVec3 = math.DVec3.ZERO
+        let k: u64 = 1u64
+        while k + 1u64 < count {
+            let p0 = sg_dvec3(target.positions[target.corner_verts[start + k].to_u64()])
+            let p1 = sg_dvec3(target.positions[target.corner_verts[start + k + 1u64].to_u64()])
+            sum = sum.add(p0.sub(origin).cross(p1.sub(origin)))
+            k += 1u64
+        }
+        let normal_d = match sum.try_normalize() {
+            .Some(n) => n,
+            .None => math.DVec3.Z,
+        }
+        return .Some(normal_d.to_f32())
+    }
+    let normal: math.Vec3 = math.Vec3.ZERO
+    let j: u64 = 0u64
+    while j < 3u64 {
+        let w = bary[j]
+        let n_arr: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+        let got_custom = false
+        if target.custom_normals is .Some(custom) {
+            match custom {
+                .Float { domain, values } => {
+                    if domain == ba_blend.MeshDomain.Corner {
+                        if tri.corners[j] >= values.len() {
+                            return .None
+                        }
+                        let vv = values[tri.corners[j]]
+                        n_arr = [vv[0], vv[1], vv[2]]
+                        got_custom = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !got_custom {
+            if tri.verts[j] >= target.normals.len() {
+                return .None
+            }
+            n_arr = target.normals[tri.verts[j]]
+        }
+        normal = normal.add(ba_core.v3_arr(n_arr).scale(w))
+        j += 1u64
+    }
+    normal.try_normalize()
+}
+
+priv fn snap(
+    mode: i64,
+    goal_dist: f32,
+    point: math.Vec3,
+    hit_co: math.Vec3,
+    hit_no: math.Vec3,
+    smooth: Option<math.Vec3>,
+) -> math.Vec3 {
+    if mode == 0i64 {
+        if goal_dist != 0.0f32 {
+            return snap_with_side(point, hit_co, hit_no, goal_dist, 0.0f32, true)
+        }
+        return hit_co
+    }
+    if mode == 1i64 {
+        return snap_with_side(point, hit_co, hit_no, goal_dist, -1.0f32, false)
+    }
+    if mode == 2i64 {
+        return snap_with_side(point, hit_co, hit_no, goal_dist, 1.0f32, false)
+    }
+    if mode == 3i64 {
+        if goal_dist != 0.0f32 {
+            return snap_with_side(point, hit_co, hit_no, goal_dist, 1.0f32, true)
+        }
+        return hit_co
+    }
+    if mode == 4i64 {
+        if goal_dist != 0.0f32 {
+            let normal = match smooth {
+                .Some(v) => v,
+                .None => hit_no,
+            }
+            return hit_co.add(normal.scale(goal_dist))
+        }
+        return hit_co
+    }
+    hit_co
+}
+
+priv fn snap_with_side(
+    point: math.Vec3,
+    hit_co: math.Vec3,
+    hit_no: math.Vec3,
+    goal_dist: f32,
+    force_sign_in: f32,
+    force_snap: bool,
+) -> math.Vec3 {
+    let delta0 = point.sub(hit_co)
+    let dist = delta0.length()
+    let force_sign = force_sign_in
+    if dist < std.f32.EPSILON {
+        if force_snap || goal_dist > 0.0f32 {
+            return hit_co.add(hit_no.scale(goal_dist * force_sign))
+        }
+        return hit_co
+    }
+    // BLI signf assigns a coplanar point to the positive side.
+    let dsign: f32 = if delta0.dot(hit_no) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    if force_sign == 0.0f32 {
+        force_sign = dsign
+    }
+    if force_snap || dsign * dist * force_sign < goal_dist {
+        let delta = delta0.scale(dsign / dist)
+        let dist_epsilon = (std.f32.abs(goal_dist) + sg_manhattan(hit_co)) * 1.0e-4f32
+        let delta2: math.Vec3 = if dist < dist_epsilon {
+            hit_no.lerp(delta, dist / dist_epsilon)
+        } else {
+            delta
+        }
+        hit_co.add(delta2.scale(goal_dist * force_sign))
+    } else {
+        point
+    }
+}

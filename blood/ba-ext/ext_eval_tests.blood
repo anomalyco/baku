@@ -1,0 +1,2220 @@
+namespace ba_ext
+
+// Native Blood tests for the BEV2 v3 / BCI1 / BLB1 / BLA1 codecs in eval_v3.blood.
+// Ports crates/ba-ext/tests/eval_v3.rs and adds full v2/v3, extras, validation
+// and deterministic corrupt-input coverage.
+
+priv fn te2_pad4(mut v: Vec<u8>) {
+    while (v.len() % 4u64) != 0u64 {
+        v.push_byte(0u8)
+    }
+}
+
+priv fn te2_push_f32(mut v: Vec<u8>, x: f32) {
+    v.push_u32_le(std.f32.to_bits(x))
+}
+
+priv fn te2_text(mut out: Vec<u8>, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+    te2_pad4(mut out)
+}
+
+priv fn te2_record(mut out: Vec<u8>, body: Vec<u8>) {
+    assert (body.len() % 4u64) == 0u64
+    out.push_u32_le((body.len() + 4u64).to_u32())
+    out.push_bytes(body.view_of())
+}
+
+priv fn te2_extra(mut out: Vec<u8>, tag: u32, payload: Vec<u8>) {
+    out.push_u32_le(tag)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload.view_of())
+    te2_pad4(mut out)
+}
+
+priv fn te2_attr(mut body: Vec<u8>, name: str, domain: u8, components: u8, values: [f32]) {
+    te2_text(mut body, name)
+    body.push_byte(domain)
+    body.push_byte(components)
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    let i: u64 = 0u64
+    while i < values.len() {
+        te2_push_f32(mut body, values[i])
+        i = i + 1u64
+    }
+}
+
+priv fn te2_bytes(s: str) -> Vec<u8> {
+    let v = Vec.new<u8>()
+    v.push_str(s)
+    v
+}
+
+priv fn te2_empty_bodies() -> Vec<Vec<u8>> {
+    Vec.new<Vec<u8>>()
+}
+
+priv fn te2_sim_payload(kind: u32, flags: u32, substeps: u32, f: [f32; 6], pins: str, guides: Option<u32>) -> Vec<u8> {
+    let p = Vec.new<u8>()
+    p.push_u32_le(kind)
+    p.push_u32_le(flags)
+    p.push_u32_le(substeps)
+    let i: u64 = 0u64
+    while i < 6u64 {
+        te2_push_f32(mut p, f[i])
+        i = i + 1u64
+    }
+    te2_text(mut p, pins)
+    match guides {
+        .Some(g) => {
+            p.push_u32_le(g)
+        }
+        .None => {}
+    }
+    p
+}
+
+priv fn te2_joint_payload(kind: u32, a_kind: u32, a_index: u32, b_kind: u32, b_index: u32, a_at: [f32; 3], b_at: [f32; 3], a_axis: [f32; 3], b_axis: [f32; 3], limit: [f32; 2], compliance: f32, damping: f32, a_part: str, b_part: str) -> Vec<u8> {
+    let p = Vec.new<u8>()
+    p.push_u32_le(kind)
+    p.push_u32_le(a_kind)
+    p.push_u32_le(a_index)
+    p.push_u32_le(b_kind)
+    p.push_u32_le(b_index)
+    let i: u64 = 0u64
+    while i < 3u64 {
+        te2_push_f32(mut p, a_at[i])
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < 3u64 {
+        te2_push_f32(mut p, b_at[j])
+        j = j + 1u64
+    }
+    let k: u64 = 0u64
+    while k < 3u64 {
+        te2_push_f32(mut p, a_axis[k])
+        k = k + 1u64
+    }
+    let m: u64 = 0u64
+    while m < 3u64 {
+        te2_push_f32(mut p, b_axis[m])
+        m = m + 1u64
+    }
+    te2_push_f32(mut p, limit[0])
+    te2_push_f32(mut p, limit[1])
+    te2_push_f32(mut p, compliance)
+    te2_push_f32(mut p, damping)
+    te2_text(mut p, a_part)
+    te2_text(mut p, b_part)
+    p
+}
+
+priv fn te2_lnk_rod_payload(substeps: u32, closed: bool, collide: u32, f: [f32; 11], layer: i32, joint_count: u32, joints: [u8]) -> Vec<u8> {
+    let p = Vec.new<u8>()
+    p.push_u32_le(1u32)
+    p.push_u32_le(substeps)
+    p.push_u32_le(if closed { 1u32 } else { 0u32 })
+    p.push_u32_le(collide)
+    let i: u64 = 0u64
+    while i < 11u64 {
+        te2_push_f32(mut p, f[i])
+        i = i + 1u64
+    }
+    p.push_u32_le(layer.to_u32())
+    p.push_u32_le(joint_count)
+    p.push_bytes(joints)
+    p
+}
+
+priv fn te2_lnk_body_payload(substeps: u32, mass: f32, com: [f32; 3], inertia: [f32; 6], collide: u32, layer: i32, f: [f32; 5], kinematic: bool, joint_count: u32, joints: [u8]) -> Vec<u8> {
+    let p = Vec.new<u8>()
+    p.push_u32_le(2u32)
+    p.push_u32_le(substeps)
+    te2_push_f32(mut p, mass)
+    let i: u64 = 0u64
+    while i < 3u64 {
+        te2_push_f32(mut p, com[i])
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < 6u64 {
+        te2_push_f32(mut p, inertia[j])
+        j = j + 1u64
+    }
+    p.push_u32_le(collide)
+    p.push_u32_le(layer.to_u32())
+    let k: u64 = 0u64
+    while k < 5u64 {
+        te2_push_f32(mut p, f[k])
+        k = k + 1u64
+    }
+    p.push_u32_le(if kinematic { 1u32 } else { 0u32 })
+    p.push_u32_le(joint_count)
+    p.push_bytes(joints)
+    p
+}
+
+priv fn te2_bnd_payload(strand: u32, target: str, attr: Option<str>) -> Vec<u8> {
+    let p = Vec.new<u8>()
+    p.push_u32_le(strand)
+    te2_text(mut p, target)
+    match attr {
+        .Some(a) => {
+            te2_text(mut p, a)
+        }
+        .None => {}
+    }
+    p
+}
+
+priv fn te2_col_payload(group: u32, layer: i32, f: [f32; 3], face_groups: [u32]) -> Vec<u8> {
+    let p = Vec.new<u8>()
+    p.push_u32_le(group)
+    p.push_u32_le(layer.to_u32())
+    let i: u64 = 0u64
+    while i < 3u64 {
+        te2_push_f32(mut p, f[i])
+        i = i + 1u64
+    }
+    p.push_u32_le(face_groups.len().to_u32())
+    let j: u64 = 0u64
+    while j < face_groups.len() {
+        p.push_u32_le(face_groups[j])
+        j = j + 1u64
+    }
+    p
+}
+
+priv fn te2_sld_payload(resolution: u32, substeps: u32, f: [f32; 7], pins: Option<str>) -> Vec<u8> {
+    let p = Vec.new<u8>()
+    p.push_u32_le(resolution)
+    p.push_u32_le(substeps)
+    let i: u64 = 0u64
+    while i < 7u64 {
+        te2_push_f32(mut p, f[i])
+        i = i + 1u64
+    }
+    match pins {
+        .Some(s) => {
+            te2_text(mut p, s)
+        }
+        .None => {}
+    }
+    p
+}
+
+priv fn te2_bone_body(name: str, parent: i32, head: [f32; 3], tail: [f32; 3], world: [f32; 12]) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    te2_text(mut b, name)
+    b.push_u32_le(parent.to_u32())
+    let i: u64 = 0u64
+    while i < 3u64 {
+        te2_push_f32(mut b, head[i])
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < 3u64 {
+        te2_push_f32(mut b, tail[j])
+        j = j + 1u64
+    }
+    let k: u64 = 0u64
+    while k < 12u64 {
+        te2_push_f32(mut b, world[k])
+        k = k + 1u64
+    }
+    b
+}
+
+priv fn te2_metric_body(key: str, val: f32) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    te2_text(mut b, key)
+    te2_push_f32(mut b, val)
+    b
+}
+
+priv fn te2_build_eval(flags: u16, eval_ns: u64, meshes: Vec<Vec<u8>>, curves: Vec<Vec<u8>>, bones: Vec<Vec<u8>>, metrics: Vec<Vec<u8>>, export_blob: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_u32_le(MAGIC_EVAL_V2)
+    out.push_u16_le(3u16)
+    out.push_u16_le(flags)
+    out.push_u64_le(eval_ns)
+    out.push_u32_le(meshes.len().to_u32())
+    out.push_u32_le(curves.len().to_u32())
+    out.push_u32_le(bones.len().to_u32())
+    out.push_u32_le(metrics.len().to_u32())
+    out.push_u32_le(export_blob.len().to_u32())
+    out.push_u32_le(0u32)
+    let m: u64 = 0u64
+    while m < meshes.len() {
+        te2_record(mut out, meshes[m].clone())
+        m = m + 1u64
+    }
+    let c: u64 = 0u64
+    while c < curves.len() {
+        te2_record(mut out, curves[c].clone())
+        c = c + 1u64
+    }
+    let b: u64 = 0u64
+    while b < bones.len() {
+        te2_record(mut out, bones[b].clone())
+        b = b + 1u64
+    }
+    let mt: u64 = 0u64
+    while mt < metrics.len() {
+        te2_record(mut out, metrics[mt].clone())
+        mt = mt + 1u64
+    }
+    out.push_bytes(export_blob.view_of())
+    out
+}
+
+priv fn te2_eval_mesh(body: Vec<u8>) -> Vec<u8> {
+    let meshes = Vec.new<Vec<u8>>()
+    meshes.push(body.clone())
+    te2_build_eval(0u16, 0u64, meshes, te2_empty_bodies(), te2_empty_bodies(), te2_empty_bodies(), Vec.new<u8>())
+}
+
+priv fn te2_eval_curves(body: Vec<u8>) -> Vec<u8> {
+    let curves = Vec.new<Vec<u8>>()
+    curves.push(body.clone())
+    te2_build_eval(0u16, 0u64, te2_empty_bodies(), curves, te2_empty_bodies(), te2_empty_bodies(), Vec.new<u8>())
+}
+
+priv fn te2_mesh_wire_body(resident: bool, frame: f32) -> Vec<u8> {
+    let topology = !resident
+    let masked = frame > 0.0f32
+    let flags: u32 = 2u32 | 128u32
+    if topology {
+        flags = flags | 1u32 | 8u32
+    }
+    if masked {
+        flags = flags | 16u32
+    }
+    let body = Vec.new<u8>()
+    body.push_u32_le(flags)
+    body.push_u64_le(7u64)
+    body.push_u32_le(5u32)
+    body.push_u32_le(2u32)
+    body.push_u32_le(7u32)
+    body.push_u32_le(if topology { 1u32 } else { 0u32 })
+    body.push_u32_le(if resident { 1u32 } else { 3u32 })
+    body.push_u32_le(2u32)
+    body.push_u32_le(1u32)
+    body.push_u32_le(2u32)
+    body.push_byte(1u8)
+    body.push_byte(2u8)
+    body.push_byte(3u8)
+    body.push_byte(4u8)
+    te2_push_f32(mut body, 0.4f32)
+    te2_push_f32(mut body, 0.1f32)
+    te2_text(mut body, "Sheet")
+    te2_text(mut body, "Outer")
+    te2_text(mut body, "")
+    let positions: [[f32; 3]; 5] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32]
+    ]
+    let vi: u64 = 0u64
+    while vi < 5u64 {
+        te2_push_f32(mut body, positions[vi][0])
+        te2_push_f32(mut body, positions[vi][1])
+        te2_push_f32(mut body, positions[vi][2])
+        vi = vi + 1u64
+    }
+    if !resident {
+        let normals: [[f32; 3]; 7] = [
+            [0.0f32, 0.0f32, 1.0f32],
+            [0.0f32, 0.0f32, 1.0f32],
+            [0.0f32, 0.0f32, 1.0f32],
+            [0.0f32, 0.0f32, 1.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32],
+            [1.0f32, 0.0f32, 0.0f32]
+        ]
+        let ni: u64 = 0u64
+        while ni < 7u64 {
+            te2_push_f32(mut body, normals[ni][0])
+            te2_push_f32(mut body, normals[ni][1])
+            te2_push_f32(mut body, normals[ni][2])
+            ni = ni + 1u64
+        }
+    }
+    if topology {
+        let faces: [[u32; 4]; 2] = [
+            [0u32, 1u32, 2u32, 3u32],
+            [1u32, 4u32, 2u32, 0xffffffffu32]
+        ]
+        let fi: u64 = 0u64
+        while fi < 2u64 {
+            body.push_u32_le(faces[fi][0])
+            body.push_u32_le(faces[fi][1])
+            body.push_u32_le(faces[fi][2])
+            body.push_u32_le(faces[fi][3])
+            fi = fi + 1u64
+        }
+        body.push_u32_le(0u32)
+        body.push_u32_le(1u32)
+        if masked {
+            body.push_byte(1u8)
+            te2_pad4(mut body)
+        }
+        te2_text(mut body, "Main")
+        let uv: [[f32; 2]; 7] = [
+            [0.0f32, 0.0f32],
+            [1.0f32, 0.0f32],
+            [1.0f32, 1.0f32],
+            [0.0f32, 1.0f32],
+            [0.5f32, 0.0f32],
+            [0.5f32, 1.0f32],
+            [0.25f32, 1.0f32]
+        ]
+        let ui: u64 = 0u64
+        while ui < 7u64 {
+            te2_push_f32(mut body, uv[ui][0])
+            te2_push_f32(mut body, uv[ui][1])
+            ui = ui + 1u64
+        }
+    }
+    let weights: [f32; 5] = [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32]
+    te2_attr(mut body, "weight", 0u8, 1u8, weights)
+    if !resident {
+        let paint: [f32; 28] = [
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.1f32, 0.2f32, 0.3f32, 1.0f32,
+            0.4f32, 0.5f32, 0.6f32, 1.0f32,
+            0.7f32, 0.8f32, 0.9f32, 1.0f32
+        ]
+        te2_attr(mut body, "paint", 1u8, 4u8, paint)
+        let ids: [f32; 2] = [10.0f32, 11.0f32]
+        te2_attr(mut body, "id", 2u8, 1u8, ids)
+    }
+    let simf: [f32; 6] = [0.5f32, 0.1f32, 1.0f32, 0.002f32, 0.3f32, 0.2f32]
+    te2_extra(mut body, 0x314d4953u32, te2_sim_payload(1u32, 1u32, 4u32, simf, "weight", .Some(0u32)))
+    body
+}
+
+priv fn te2_curves_wire_body() -> Vec<u8> {
+    let body = Vec.new<u8>()
+    body.push_u32_le(1u32 | 4u32)
+    body.push_u64_le(8u64)
+    body.push_u32_le(5u32)
+    body.push_u32_le(2u32)
+    body.push_u32_le(1u32)
+    body.push_byte(5u8)
+    body.push_byte(6u8)
+    body.push_byte(7u8)
+    body.push_byte(8u8)
+    te2_push_f32(mut body, 0.3f32)
+    te2_text(mut body, "Fibres")
+    te2_text(mut body, "Fibre")
+    let points: [[f32; 3]; 5] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 1.0f32],
+        [1.0f32, 0.0f32, 2.0f32]
+    ]
+    let pi: u64 = 0u64
+    while pi < 5u64 {
+        te2_push_f32(mut body, points[pi][0])
+        te2_push_f32(mut body, points[pi][1])
+        te2_push_f32(mut body, points[pi][2])
+        pi = pi + 1u64
+    }
+    let radii: [f32; 5] = [0.1f32, 0.0f32, 0.2f32, 0.1f32, 0.0f32]
+    let ri: u64 = 0u64
+    while ri < 5u64 {
+        te2_push_f32(mut body, radii[ri])
+        ri = ri + 1u64
+    }
+    body.push_u32_le(0u32)
+    body.push_u32_le(2u32)
+    body.push_u32_le(5u32)
+    let root_uv: [[f32; 2]; 2] = [
+        [0.1f32, 0.2f32],
+        [0.3f32, 0.4f32]
+    ]
+    let ui: u64 = 0u64
+    while ui < 2u64 {
+        te2_push_f32(mut body, root_uv[ui][0])
+        te2_push_f32(mut body, root_uv[ui][1])
+        ui = ui + 1u64
+    }
+    let tone: [f32; 2] = [0.6f32, 0.9f32]
+    te2_attr(mut body, "tone", 3u8, 1u8, tone)
+    body
+}
+
+priv fn te2_tri_mesh_body(mask: Option<u8>) -> Vec<u8> {
+    let has_mask = false
+    let mask_bits: u8 = 0u8
+    match mask {
+        .Some(b) => {
+            has_mask = true
+            mask_bits = b
+        }
+        .None => {}
+    }
+    let flags: u32 = 1u32 | 4u32 | 32u32 | 64u32
+    if has_mask {
+        flags = flags | 16u32
+    }
+    let body = Vec.new<u8>()
+    body.push_u32_le(flags)
+    body.push_u64_le(9u64)
+    body.push_u32_le(4u32)
+    body.push_u32_le(2u32)
+    body.push_u32_le(6u32)
+    body.push_u32_le(2u32)
+    body.push_u32_le(3u32)
+    body.push_u32_le(1u32)
+    body.push_u32_le(3u32)
+    body.push_u32_le(4u32)
+    body.push_byte(9u8)
+    body.push_byte(8u8)
+    body.push_byte(7u8)
+    body.push_byte(6u8)
+    te2_push_f32(mut body, 0.25f32)
+    te2_push_f32(mut body, 0.75f32)
+    te2_text(mut body, "Tri")
+    te2_text(mut body, "Clay")
+    let positions: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32]
+    ]
+    let vi: u64 = 0u64
+    while vi < 4u64 {
+        te2_push_f32(mut body, positions[vi][0])
+        te2_push_f32(mut body, positions[vi][1])
+        te2_push_f32(mut body, positions[vi][2])
+        vi = vi + 1u64
+    }
+    let normals: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [0.0f32, 0.0f32, 1.0f32]
+    ]
+    let ni: u64 = 0u64
+    while ni < 4u64 {
+        te2_push_f32(mut body, normals[ni][0])
+        te2_push_f32(mut body, normals[ni][1])
+        te2_push_f32(mut body, normals[ni][2])
+        ni = ni + 1u64
+    }
+    let faces: [[u32; 3]; 2] = [
+        [0u32, 1u32, 2u32],
+        [0u32, 2u32, 3u32]
+    ]
+    let fi: u64 = 0u64
+    while fi < 2u64 {
+        body.push_u32_le(faces[fi][0])
+        body.push_u32_le(faces[fi][1])
+        body.push_u32_le(faces[fi][2])
+        fi = fi + 1u64
+    }
+    if has_mask {
+        body.push_byte(mask_bits)
+        te2_pad4(mut body)
+    }
+    te2_text(mut body, "UV0")
+    let uv0: [[f32; 2]; 6] = [
+        [0.0f32, 0.0f32],
+        [1.0f32, 0.0f32],
+        [1.0f32, 1.0f32],
+        [0.0f32, 0.0f32],
+        [1.0f32, 1.0f32],
+        [0.0f32, 1.0f32]
+    ]
+    let u0i: u64 = 0u64
+    while u0i < 6u64 {
+        te2_push_f32(mut body, uv0[u0i][0])
+        te2_push_f32(mut body, uv0[u0i][1])
+        u0i = u0i + 1u64
+    }
+    te2_text(mut body, "UV1")
+    let uv1: [[f32; 2]; 6] = [
+        [2.0f32, 2.0f32],
+        [2.0f32, 3.0f32],
+        [2.0f32, 4.0f32],
+        [2.0f32, 5.0f32],
+        [2.0f32, 6.0f32],
+        [2.0f32, 7.0f32]
+    ]
+    let u1i: u64 = 0u64
+    while u1i < 6u64 {
+        te2_push_f32(mut body, uv1[u1i][0])
+        te2_push_f32(mut body, uv1[u1i][1])
+        u1i = u1i + 1u64
+    }
+    let pvals: [f32; 8] = [0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32]
+    te2_attr(mut body, "p", 0u8, 2u8, pvals)
+    let cvals: [f32; 6] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32]
+    te2_attr(mut body, "c", 1u8, 1u8, cvals)
+    let fvals: [f32; 6] = [10.0f32, 11.0f32, 12.0f32, 20.0f32, 21.0f32, 22.0f32]
+    te2_attr(mut body, "f", 2u8, 3u8, fvals)
+    let simf: [f32; 6] = [0.2f32, 0.3f32, 9.8f32, 0.01f32, 0.4f32, 0.05f32]
+    te2_extra(mut body, 0x314d4953u32, te2_sim_payload(2u32, 0u32, 3u32, simf, "pin", .Some(7u32)))
+    let joints = Vec.new<u8>()
+    joints.push_bytes(te2_joint_payload(3u32, 1u32, 2u32, 1u32, 3u32, [1.0f32, 2.0f32, 3.0f32], [4.0f32, 5.0f32, 6.0f32], [0.0f32, 0.0f32, 1.0f32], [1.0f32, 0.0f32, 0.0f32], [-0.5f32, 0.5f32], 0.01f32, 0.02f32, "A", "B").view_of())
+    let lnkf: [f32; 11] = [0.05f32, 0.02f32, 0.03f32, 0.1f32, 100.0f32, 5.0f32, 0.5f32, 0.25f32, 0.3f32, 0.4f32, 0.02f32]
+    te2_extra(mut body, 0x314b4e4cu32, te2_lnk_rod_payload(5u32, true, 1u32, lnkf, -2i32, 1u32, joints.view_of()))
+    te2_extra(mut body, 0x31444e42u32, te2_bnd_payload(2u32, "Body", .None))
+    let colf: [f32; 3] = [0.45f32, 0.02f32, 0.1f32]
+    te2_extra(mut body, 0x314c4f43u32, te2_col_payload(5u32, -3i32, colf, [7u32, 8u32]))
+    let sldf: [f32; 7] = [1000.0f32, 0.3f32, 1.2f32, 0.04f32, 0.5f32, 9.8f32, 0.05f32]
+    te2_extra(mut body, 0x31444c53u32, te2_sld_payload(24u32, 2u32, sldf, .Some("top")))
+    body
+}
+
+priv fn te2_curves_extra_body() -> Vec<u8> {
+    let body = Vec.new<u8>()
+    body.push_u32_le(1u32 | 2u32 | 8u32)
+    body.push_u64_le(12u64)
+    body.push_u32_le(3u32)
+    body.push_u32_le(1u32)
+    body.push_u32_le(0u32)
+    body.push_byte(1u8)
+    body.push_byte(2u8)
+    body.push_byte(3u8)
+    body.push_byte(4u8)
+    te2_push_f32(mut body, 0.25f32)
+    te2_text(mut body, "Strands")
+    te2_text(mut body, "M")
+    let positions: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 2.0f32, 0.0f32]
+    ]
+    let pi: u64 = 0u64
+    while pi < 3u64 {
+        te2_push_f32(mut body, positions[pi][0])
+        te2_push_f32(mut body, positions[pi][1])
+        te2_push_f32(mut body, positions[pi][2])
+        pi = pi + 1u64
+    }
+    let radii: [f32; 3] = [0.1f32, 0.2f32, 0.3f32]
+    let ri: u64 = 0u64
+    while ri < 3u64 {
+        te2_push_f32(mut body, radii[ri])
+        ri = ri + 1u64
+    }
+    body.push_u32_le(0u32)
+    body.push_u32_le(3u32)
+    let simf: [f32; 6] = [0.1f32, 0.2f32, 9.8f32, 0.02f32, 0.3f32, 0.04f32]
+    te2_extra(mut body, 0x314d4953u32, te2_sim_payload(2u32, 0u32, 2u32, simf, "", .Some(12u32)))
+    let joints = Vec.new<u8>()
+    joints.push_bytes(te2_joint_payload(0u32, 0u32, 0u32, 0u32, 1u32, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [-0.1f32, 0.1f32], 0.005f32, 0.01f32, "x", "y").view_of())
+    let com: [f32; 3] = [0.1f32, 0.2f32, 0.3f32]
+    let inertia: [f32; 6] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32]
+    let bf: [f32; 5] = [0.5f32, 0.6f32, 0.7f32, 0.8f32, 0.15f32]
+    te2_extra(mut body, 0x314b4e4cu32, te2_lnk_body_payload(3u32, 2.5f32, com, inertia, 2u32, -4i32, bf, true, 1u32, joints.view_of()))
+    body
+}
+
+priv fn te2_curves_radius_only_body() -> Vec<u8> {
+    let body = Vec.new<u8>()
+    body.push_u32_le(2u32)
+    body.push_u64_le(4u64)
+    body.push_u32_le(3u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_byte(1u8)
+    body.push_byte(1u8)
+    body.push_byte(1u8)
+    body.push_byte(255u8)
+    te2_push_f32(mut body, 0.5f32)
+    te2_text(mut body, "R")
+    te2_text(mut body, "M")
+    let positions: [[f32; 3]; 3] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [2.0f32, 0.0f32, 0.0f32]
+    ]
+    let pi: u64 = 0u64
+    while pi < 3u64 {
+        te2_push_f32(mut body, positions[pi][0])
+        te2_push_f32(mut body, positions[pi][1])
+        te2_push_f32(mut body, positions[pi][2])
+        pi = pi + 1u64
+    }
+    let radii: [f32; 3] = [0.2f32, 0.4f32, 0.6f32]
+    let ri: u64 = 0u64
+    while ri < 3u64 {
+        te2_push_f32(mut body, radii[ri])
+        ri = ri + 1u64
+    }
+    body
+}
+
+priv fn te2_curves_topo_no_uv_body() -> Vec<u8> {
+    let body = Vec.new<u8>()
+    body.push_u32_le(1u32)
+    body.push_u64_le(5u64)
+    body.push_u32_le(4u32)
+    body.push_u32_le(2u32)
+    body.push_u32_le(1u32)
+    body.push_byte(3u8)
+    body.push_byte(4u8)
+    body.push_byte(5u8)
+    body.push_byte(6u8)
+    te2_push_f32(mut body, 0.75f32)
+    te2_text(mut body, "T2")
+    te2_text(mut body, "Mat")
+    let positions: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 1.0f32]
+    ]
+    let pi: u64 = 0u64
+    while pi < 4u64 {
+        te2_push_f32(mut body, positions[pi][0])
+        te2_push_f32(mut body, positions[pi][1])
+        te2_push_f32(mut body, positions[pi][2])
+        pi = pi + 1u64
+    }
+    let radii: [f32; 4] = [0.1f32, 0.1f32, 0.2f32, 0.2f32]
+    let ri: u64 = 0u64
+    while ri < 4u64 {
+        te2_push_f32(mut body, radii[ri])
+        ri = ri + 1u64
+    }
+    body.push_u32_le(0u32)
+    body.push_u32_le(2u32)
+    body.push_u32_le(4u32)
+    let tone: [f32; 2] = [0.5f32, 0.7f32]
+    te2_attr(mut body, "tone", 3u8, 1u8, tone)
+    body
+}
+
+priv fn te2_min_mesh_body(rough: f32, pos: [f32; 3]) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    body.push_u32_le(0u32)
+    body.push_u64_le(3u64)
+    body.push_u32_le(1u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_byte(1u8)
+    body.push_byte(2u8)
+    body.push_byte(3u8)
+    body.push_byte(4u8)
+    te2_push_f32(mut body, rough)
+    te2_push_f32(mut body, 0.0f32)
+    te2_text(mut body, "M")
+    te2_push_f32(mut body, pos[0])
+    te2_push_f32(mut body, pos[1])
+    te2_push_f32(mut body, pos[2])
+    body
+}
+
+priv fn te2_min_curves_body(name: str, material: str) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    body.push_u32_le(0u32)
+    body.push_u64_le(10u64)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_byte(1u8)
+    body.push_byte(1u8)
+    body.push_byte(1u8)
+    body.push_byte(1u8)
+    te2_push_f32(mut body, 0.5f32)
+    te2_text(mut body, name)
+    te2_text(mut body, material)
+    body
+}
+
+priv fn te2_tiny_tri_body(verts: u32, corners: u32, f: [u32; 3]) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    body.push_u32_le(1u32)
+    body.push_u64_le(0u64)
+    body.push_u32_le(verts)
+    body.push_u32_le(1u32)
+    body.push_u32_le(corners)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_u32_le(0u32)
+    body.push_byte(1u8)
+    body.push_byte(1u8)
+    body.push_byte(1u8)
+    body.push_byte(1u8)
+    te2_push_f32(mut body, 0.0f32)
+    te2_push_f32(mut body, 0.0f32)
+    te2_text(mut body, "G")
+    let vi: u64 = 0u64
+    while vi < verts.to_u64() {
+        te2_push_f32(mut body, 0.0f32)
+        te2_push_f32(mut body, 0.0f32)
+        te2_push_f32(mut body, 0.0f32)
+        vi = vi + 1u64
+    }
+    body.push_u32_le(f[0])
+    body.push_u32_le(f[1])
+    body.push_u32_le(f[2])
+    body
+}
+
+priv fn te2_v2_text(mut out: Vec<u8>, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn te2_v2_eval(with_normals: bool, with_uvs: bool) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_u32_le(MAGIC_EVAL_V2)
+    out.push_u16_le(2u16)
+    out.push_u16_le(1u16)
+    out.push_u64_le(99u64)
+    out.push_u16_le(1u16)
+    out.push_u16_le(1u16)
+    out.push_u32_le(6u32)
+    out.push_u32_le(3u32)
+    te2_v2_text(mut out, "Quad")
+    out.push_u32_le(4u32)
+    out.push_u32_le(2u32)
+    out.push_byte(if with_normals { 1u8 } else { 0u8 })
+    out.push_byte(if with_uvs { 1u8 } else { 0u8 })
+    out.push_byte(0u8)
+    out.push_byte(9u8)
+    out.push_byte(8u8)
+    out.push_byte(7u8)
+    out.push_byte(6u8)
+    te2_push_f32(mut out, 0.5f32)
+    te2_push_f32(mut out, 0.2f32)
+    let positions: [[f32; 3]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32]
+    ]
+    let pi: u64 = 0u64
+    while pi < 4u64 {
+        te2_push_f32(mut out, positions[pi][0])
+        te2_push_f32(mut out, positions[pi][1])
+        te2_push_f32(mut out, positions[pi][2])
+        pi = pi + 1u64
+    }
+    if with_normals {
+        let ni: u64 = 0u64
+        while ni < 4u64 {
+            te2_push_f32(mut out, 0.0f32)
+            te2_push_f32(mut out, 0.0f32)
+            te2_push_f32(mut out, 1.0f32)
+            ni = ni + 1u64
+        }
+    }
+    if with_uvs {
+        let uvs: [[f32; 2]; 4] = [
+            [0.0f32, 0.0f32],
+            [1.0f32, 0.0f32],
+            [1.0f32, 1.0f32],
+            [0.0f32, 1.0f32]
+        ]
+        let ui: u64 = 0u64
+        while ui < 4u64 {
+            te2_push_f32(mut out, uvs[ui][0])
+            te2_push_f32(mut out, uvs[ui][1])
+            ui = ui + 1u64
+        }
+    }
+    let tris: [[u32; 3]; 2] = [
+        [0u32, 1u32, 2u32],
+        [0u32, 2u32, 3u32]
+    ]
+    let ti: u64 = 0u64
+    while ti < 2u64 {
+        out.push_u32_le(tris[ti][0])
+        out.push_u32_le(tris[ti][1])
+        out.push_u32_le(tris[ti][2])
+        ti = ti + 1u64
+    }
+    te2_v2_text(mut out, "root")
+    out.push_u32_le((-1i32).to_u32())
+    let head: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let tail: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let world: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32
+    ]
+    let hi: u64 = 0u64
+    while hi < 3u64 {
+        te2_push_f32(mut out, head[hi])
+        hi = hi + 1u64
+    }
+    let tti: u64 = 0u64
+    while tti < 3u64 {
+        te2_push_f32(mut out, tail[tti])
+        tti = tti + 1u64
+    }
+    let wi: u64 = 0u64
+    while wi < 12u64 {
+        te2_push_f32(mut out, world[wi])
+        wi = wi + 1u64
+    }
+    out.push_str("v2blob")
+    out.push_str("met")
+    out
+}
+
+priv fn te2_item_body(id: str, pixels: u64) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    te2_text(mut body, id)
+    te2_text(mut body, "Label")
+    te2_text(mut body, "Shapes")
+    body.push_u32_le(2u32)
+    te2_text(mut body, "soft")
+    te2_text(mut body, "round")
+    body.push_u32_le(2u32)
+    body.push_u32_le(1u32)
+    body.push_u32_le(2u32)
+    body.push_u32_le(pixels.to_u32())
+    let i: u64 = 0u64
+    while i < pixels {
+        body.push_byte(9u8)
+        i = i + 1u64
+    }
+    body
+}
+
+priv fn te2_thumb_item_body(id: str, thumb_format: u32, tw: u32, th: u32, thumb: [u8]) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    te2_text(mut body, id)
+    te2_text(mut body, "Label")
+    te2_text(mut body, "Shapes")
+    body.push_u32_le(0u32)
+    body.push_u32_le(thumb_format)
+    body.push_u32_le(tw)
+    body.push_u32_le(th)
+    body.push_u32_le(thumb.len().to_u32())
+    body.push_bytes(thumb)
+    body
+}
+
+priv fn te2_listing(items: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_str("BLB1")
+    out.push_u16_le(1u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(items.len().to_u32())
+    let i: u64 = 0u64
+    while i < items.len() {
+        te2_record(mut out, items[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn te2_apply_payload(flags: u16, state: [u8], channel_kind: u32, channel_name: str, channel_v: [f32; 4], channel_id: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_str("BLA1")
+    out.push_u16_le(1u16)
+    out.push_u16_le(flags)
+    out.push_u32_le(state.len().to_u32())
+    out.push_u32_le(1u32)
+    out.push_bytes(state)
+    te2_pad4(mut out)
+    let body = Vec.new<u8>()
+    te2_text(mut body, channel_name)
+    body.push_u32_le(channel_kind)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        te2_push_f32(mut body, channel_v[i])
+        i = i + 1u64
+    }
+    body.push_u32_le(channel_id)
+    te2_record(mut out, body)
+    out
+}
+
+priv fn te2_wire_eval(frame: f32, resident: bool) -> Vec<u8> {
+    let meshes = Vec.new<Vec<u8>>()
+    meshes.push(te2_mesh_wire_body(resident, frame))
+    let curves = Vec.new<Vec<u8>>()
+    curves.push(te2_curves_wire_body())
+    let bones = Vec.new<Vec<u8>>()
+    let head: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let tail: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let world: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32
+    ]
+    bones.push(te2_bone_body("root", -1i32, head, tail, world))
+    let metrics = Vec.new<Vec<u8>>()
+    metrics.push(te2_metric_body("vertices", 5.0f32))
+    te2_build_eval(0u16, 42u64, meshes, curves, bones, metrics, te2_bytes("blob"))
+}
+
+priv fn te2_patch_u32(mut v: Vec<u8>, at: u64, val: u32) {
+    v[at] = (val & 0xffu32).to_u8()
+    v[at + 1u64] = ((val >> 8u32) & 0xffu32).to_u8()
+    v[at + 2u64] = ((val >> 16u32) & 0xffu32).to_u8()
+    v[at + 3u64] = ((val >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn te2_eq_u8(v: [u8], exp: [u8]) {
+    assert v.len() == exp.len()
+    let i: u64 = 0u64
+    while i < exp.len() {
+        assert v[i] == exp[i]
+        i = i + 1u64
+    }
+}
+
+priv fn te2_eq_u32(v: [u32], exp: [u32]) {
+    assert v.len() == exp.len()
+    let i: u64 = 0u64
+    while i < exp.len() {
+        assert v[i] == exp[i]
+        i = i + 1u64
+    }
+}
+
+priv fn te2_eq_f32(v: [f32], exp: [f32]) {
+    assert v.len() == exp.len()
+    let i: u64 = 0u64
+    while i < exp.len() {
+        assert v[i] == exp[i]
+        i = i + 1u64
+    }
+}
+
+priv fn te2_eq_str(v: [str], exp: [str]) {
+    assert v.len() == exp.len()
+    let i: u64 = 0u64
+    while i < exp.len() {
+        assert v[i] == exp[i]
+        i = i + 1u64
+    }
+}
+
+priv fn te2_eval_ok(data: [u8]) -> EvalOutput {
+    match decode_eval(data) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            EvalOutput {
+                flags: 0u16,
+                eval_ns: 0u64,
+                meshes: Vec.new<EvalMesh>(),
+                curves: Vec.new<EvalCurves>(),
+                bones: Vec.new<EvalBoneV2>(),
+                metrics: Vec.new<(str, f32)>(),
+                export_blob: Vec.new<u8>(),
+            }
+        }
+    }
+}
+
+priv fn te2_eval_err(data: [u8]) -> bool {
+    match decode_eval(data) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn te2_library_ok(data: [u8]) -> Vec<LibraryItem> {
+    match decode_library(data) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            Vec.new<LibraryItem>()
+        }
+    }
+}
+
+priv fn te2_library_err(data: [u8]) -> bool {
+    match decode_library(data) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn te2_apply_ok(data: [u8]) -> ApplyResult {
+    match decode_apply(data) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            ApplyResult { state: .None, channels: Vec.new<ApplyChannel>() }
+        }
+    }
+}
+
+priv fn te2_apply_err(data: [u8]) -> bool {
+    match decode_apply(data) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn te2_rng_next(state: u64) -> (u64, u64) {
+    let s = std.u64.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+    let z1 = std.u64.wrapping_mul(s ^ (s >> 30u64), 0xbf58476d1ce4e5b9u64)
+    let z2 = std.u64.wrapping_mul(z1 ^ (z1 >> 27u64), 0x94d049bb133111ebu64)
+    (s, z2 ^ (z2 >> 31u64))
+}
+
+priv fn te2_fuzz_corpus(seed: u64, base: [u8], rounds: u64, kind: u64) -> u64 {
+    let state = seed
+    let accepted: u64 = 0u64
+    let iter: u64 = 0u64
+    while iter < rounds {
+        let r1 = te2_rng_next(state)
+        state = r1.0
+        let r2 = te2_rng_next(state)
+        state = r2.0
+        let a = r1.1
+        let b = r2.1
+        let bad = base.to_vec()
+        let len0 = bad.len()
+        if len0 > 0u64 {
+            let mode = a % 6u64
+            let byte = ((a >> 8u64) & 255u64).to_u8()
+            if mode == 0u64 {
+                let at = b % len0
+                bad[at] = bad[at] ^ 0x5au8
+            } else if mode == 1u64 {
+                let keep = b % (len0 + 1u64)
+                bad.truncate(keep)
+            } else if mode == 2u64 {
+                let at = b % len0
+                let n = if at + 4u64 <= len0 { 4u64 } else { len0 - at }
+                let k: u64 = 0u64
+                while k < n {
+                    bad[at + k] = byte
+                    k = k + 1u64
+                }
+            } else if mode == 3u64 {
+                let raw = b % len0
+                let at = raw - (raw % 4u64)
+                if at + 4u64 <= len0 {
+                    bad[at] = 0xffu8
+                    bad[at + 1u64] = 0xffu8
+                    bad[at + 2u64] = 0xffu8
+                    bad[at + 3u64] = 0xffu8
+                }
+            } else if mode == 4u64 {
+                let extra = (b % 8u64) + 1u64
+                let k: u64 = 0u64
+                while k < extra {
+                    bad.push_byte(byte)
+                    k = k + 1u64
+                }
+            } else {
+                let raw = b % len0
+                let at = raw - (raw % 4u64)
+                if at + 4u64 <= len0 {
+                    te2_patch_u32(mut bad, at, byte.to_u32() | (b.to_u32() << 8u32))
+                }
+            }
+            if kind == 2u64 {
+                match decode_library(bad.view_of()) {
+                    .Ok(_) => accepted = accepted + 1u64
+                    .Err(_) => {}
+                }
+            } else if kind == 3u64 {
+                match decode_apply(bad.view_of()) {
+                    .Ok(_) => accepted = accepted + 1u64
+                    .Err(_) => {}
+                }
+            } else {
+                match decode_eval(bad.view_of()) {
+                    .Ok(_) => accepted = accepted + 1u64
+                    .Err(_) => {}
+                }
+            }
+        }
+        iter = iter + 1u64
+    }
+    accepted
+}
+
+test "channel_hash matches FNV-1a 64 vectors" {
+    assert channel_hash("") == 0xcbf29ce484222325u64
+    assert channel_hash("a") == 0xaf63dc4c8601ec8cu64
+    assert channel_hash("turn") == 0x869a8aef69c67efau64
+    assert channel_hash("motion") == 0x30b2ecb03832bd87u64
+    assert channel_hash("name") == 0xc4bcadba8e631b86u64
+    assert channel_hash("weight") == 0x6911f8de1f27bf19u64
+    assert channel_hash("Fibres") == 0x4c4f7412e22463a8u64
+    assert channel_hash("hello world") == 0x779a65e7023cd2e7u64
+    let bs = std.bytes.of_str("turn")
+    assert channel_hash("turn") == std.hash.fnv1a(bs.view_of())
+    let none: Vec<u8> = Vec.new<u8>()
+    assert channel_hash("") == std.hash.fnv1a(none.view_of())
+}
+
+test "encode_inputs layout without world" {
+    let channels = Vec.new<ChannelValue>()
+    channels.push(ChannelValue {
+        name_hash: channel_hash("turn"),
+        kind: ChannelKind.Quat,
+        v: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        id: 0u32,
+        previous_id: 0xffffffffu32,
+    })
+    channels.push(ChannelValue {
+        name_hash: channel_hash("motion"),
+        kind: ChannelKind.Clip,
+        v: [0.5f32, 0.25f32, 0.125f32, 0.0f32],
+        id: 12u32,
+        previous_id: 9u32,
+    })
+    let resident = Vec.new<u64>()
+    resident.push(3u64)
+    resident.push(0x0102030405060708u64)
+    let data = encode_inputs(1.5f32, 24.0f32, channels.view_of(), resident.view_of())
+    assert data.len() == 24u64 + 2u64 * 40u64 + 2u64 * 8u64
+    assert std.bytes.load_u32_le(data.view_of(), 0u64) == MAGIC_INPUTS_V1
+    assert std.bytes.load_u16_le(data.view_of(), 4u64) == 1u16
+    assert std.bytes.load_u16_le(data.view_of(), 6u64) == 0u16
+    assert std.bytes.load_u32_le(data.view_of(), 8u64) == std.f32.to_bits(1.5f32)
+    assert std.bytes.load_u32_le(data.view_of(), 12u64) == std.f32.to_bits(24.0f32)
+    assert std.bytes.load_u32_le(data.view_of(), 16u64) == 2u32
+    assert std.bytes.load_u32_le(data.view_of(), 20u64) == 2u32
+    assert std.bytes.load_u64_le(data.view_of(), 24u64) == channel_hash("turn")
+    assert std.bytes.load_u32_le(data.view_of(), 32u64) == ChannelKind.code(ChannelKind.Quat)
+    assert std.bytes.load_u32_le(data.view_of(), 36u64) == 0u32
+    assert std.bytes.load_u32_le(data.view_of(), 40u64) == std.f32.to_bits(0.0f32)
+    assert std.bytes.load_u32_le(data.view_of(), 52u64) == std.f32.to_bits(1.0f32)
+    assert std.bytes.load_u32_le(data.view_of(), 56u64) == 0u32
+    assert std.bytes.load_u32_le(data.view_of(), 60u64) == 0xffffffffu32
+    assert std.bytes.load_u64_le(data.view_of(), 64u64) == channel_hash("motion")
+    assert std.bytes.load_u32_le(data.view_of(), 72u64) == ChannelKind.code(ChannelKind.Clip)
+    assert std.bytes.load_u32_le(data.view_of(), 76u64) == 0u32
+    assert std.bytes.load_u32_le(data.view_of(), 80u64) == std.f32.to_bits(0.5f32)
+    assert std.bytes.load_u32_le(data.view_of(), 84u64) == std.f32.to_bits(0.25f32)
+    assert std.bytes.load_u32_le(data.view_of(), 88u64) == std.f32.to_bits(0.125f32)
+    assert std.bytes.load_u32_le(data.view_of(), 92u64) == 0u32
+    assert std.bytes.load_u32_le(data.view_of(), 96u64) == 12u32
+    assert std.bytes.load_u32_le(data.view_of(), 100u64) == 9u32
+    assert std.bytes.load_u64_le(data.view_of(), 104u64) == 3u64
+    assert std.bytes.load_u64_le(data.view_of(), 112u64) == 0x0102030405060708u64
+}
+
+test "encode_inputs_ex appends world matrix and sets placed" {
+    let channels = Vec.new<ChannelValue>()
+    channels.push(ChannelValue {
+        name_hash: channel_hash("turn"),
+        kind: ChannelKind.Quat,
+        v: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        id: 0u32,
+        previous_id: 0xffffffffu32,
+    })
+    let resident = Vec.new<u64>()
+    resident.push(3u64)
+    let world: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, 5.0f32,
+        0.0f32, 1.0f32, 0.0f32, 6.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 7.0f32
+    ]
+    let plain = encode_inputs(2.0f32, 30.0f32, channels.view_of(), resident.view_of())
+    let none = encode_inputs_ex(2.0f32, 30.0f32, channels.view_of(), resident.view_of(), .None)
+    te2_eq_u8(plain.view_of(), none.view_of())
+    let placed = encode_inputs_ex(2.0f32, 30.0f32, channels.view_of(), resident.view_of(), .Some(world))
+    assert placed.len() == plain.len() + 48u64
+    assert std.bytes.load_u16_le(placed.view_of(), 6u64) == BA_INPUTS_PLACED.to_u16()
+    let at = 24u64 + 40u64 + 8u64
+    let wi: u64 = 0u64
+    while wi < 12u64 {
+        let bits = std.bytes.load_u32_le(placed.view_of(), at + wi * 4u64)
+        assert bits == std.f32.to_bits(world[wi])
+        wi = wi + 1u64
+    }
+}
+
+test "every_field_survives" {
+    let out = te2_eval_ok(te2_wire_eval(0.0f32, false).view_of())
+    assert out.eval_ns == 42u64
+    te2_eq_u8(out.export_blob.view_of(), [98u8, 108u8, 111u8, 98u8])
+    assert out.metrics.len() == 1u64
+    assert out.metrics[0].0 == "vertices"
+    assert out.metrics[0].1 == 5.0f32
+    assert out.bones.len() == 1u64
+    assert out.bones[0].name == "root"
+    assert out.bones[0].parent_idx == -1i32
+    assert out.bones[0].head[2] == 0.0f32
+    assert out.bones[0].tail[2] == 1.0f32
+    assert out.bones[0].world_mat3x4[0] == 1.0f32
+    assert out.bones[0].world_mat3x4[11] == 0.0f32
+
+    assert out.meshes.len() == 1u64
+    let mesh = out.meshes[0].clone()
+    assert mesh.name == "Sheet"
+    assert mesh.topology_hash == 7u64
+    assert mesh.collider && !mesh.flat && !mesh.hidden
+    te2_eq_str(mesh.materials.view_of(), ["Outer", ""])
+    assert mesh.subdiv_viewport == 1u32
+    assert mesh.subdiv_render == 2u32
+    te2_eq_u8([mesh.color_rgba[0], mesh.color_rgba[1], mesh.color_rgba[2], mesh.color_rgba[3]], [1u8, 2u8, 3u8, 4u8])
+    assert mesh.roughness == 0.4f32
+    assert mesh.metallic == 0.1f32
+    assert mesh.positions.len() == 5u64
+    assert mesh.positions[4][0] == 2.0f32
+    match mesh.normals.clone() {
+        .Some(n) => match n {
+            .Corner(ns) => {
+                assert ns.len() == 7u64
+                assert ns[0][2] == 1.0f32
+                assert ns[4][1] == 1.0f32
+                assert ns[6][0] == 1.0f32
+            }
+            .Point(_) => assert false
+        }
+        .None => assert false
+    }
+    match mesh.topology.clone() {
+        .Some(t) => {
+            te2_eq_u8(t.face_sizes.view_of(), [4u8, 3u8])
+            te2_eq_u32(t.corner_verts.view_of(), [0u32, 1u32, 2u32, 3u32, 1u32, 4u32, 2u32])
+            te2_eq_u32(t.face_slots.view_of(), [0u32, 1u32])
+            assert t.uv_layers.len() == 1u64
+            assert t.uv_layers[0].0 == "Main"
+            let uv = t.uv_layers[0].1.clone()
+            assert uv.len() == 7u64
+            assert uv[6][0] == 0.25f32 && uv[6][1] == 1.0f32
+            match t.kept.clone() {
+                .Some(_) => assert false
+                .None => {}
+            }
+        }
+        .None => assert false
+    }
+    assert mesh.attributes.len() == 3u64
+    assert mesh.attributes[0].name == "weight"
+    assert mesh.attributes[0].domain == EvalDomain.Point
+    assert mesh.attributes[0].components == 1u8
+    te2_eq_f32(mesh.attributes[0].values.view_of(), [0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32])
+    assert mesh.attributes[1].name == "paint"
+    assert mesh.attributes[1].domain == EvalDomain.Corner
+    assert mesh.attributes[1].components == 4u8
+    assert mesh.attributes[1].values.len() == 28u64
+    assert mesh.attributes[1].values[3] == 0.0f32
+    assert mesh.attributes[1].values[16] == 0.1f32
+    assert mesh.attributes[1].values[19] == 1.0f32
+    assert mesh.attributes[2].name == "id"
+    assert mesh.attributes[2].domain == EvalDomain.Face
+    te2_eq_f32(mesh.attributes[2].values.view_of(), [10.0f32, 11.0f32])
+    match mesh.sim.clone() {
+        .Some(sim) => {
+            assert sim.kind == SimKind.Cloth
+            assert sim.self_collide
+            assert sim.substeps == 4u32
+            assert sim.stiffness == 0.5f32
+            assert sim.damping == 0.1f32
+            assert sim.gravity == 1.0f32
+            assert sim.thickness == 0.002f32
+            assert sim.friction == 0.3f32
+            assert sim.mass == 0.2f32
+            assert sim.pins == "weight"
+            assert sim.guides == 0u32
+        }
+        .None => assert false
+    }
+    match mesh.link.clone() {
+        .Some(_) => assert false
+        .None => {}
+    }
+    match mesh.bind.clone() {
+        .Some(_) => assert false
+        .None => {}
+    }
+    match mesh.collider_info.clone() {
+        .Some(_) => assert false
+        .None => {}
+    }
+    match mesh.solid.clone() {
+        .Some(_) => assert false
+        .None => {}
+    }
+
+    assert out.curves.len() == 1u64
+    let cv = out.curves[0].clone()
+    assert cv.name == "Fibres"
+    assert cv.material == "Fibre"
+    assert cv.topology_hash == 8u64
+    assert !cv.hidden
+    assert cv.roughness == 0.3f32
+    te2_eq_u8([cv.color_rgba[0], cv.color_rgba[1], cv.color_rgba[2], cv.color_rgba[3]], [5u8, 6u8, 7u8, 8u8])
+    assert cv.positions.len() == 5u64
+    match cv.radii.clone() {
+        .Some(r) => te2_eq_f32(r.view_of(), [0.1f32, 0.0f32, 0.2f32, 0.1f32, 0.0f32])
+        .None => assert false
+    }
+    match cv.topology.clone() {
+        .Some(t) => {
+            te2_eq_u32(t.offsets.view_of(), [0u32, 2u32, 5u32])
+            match t.surface_uv.clone() {
+                .Some(uv) => {
+                    assert uv.len() == 2u64
+                    assert uv[1][0] == 0.3f32 && uv[1][1] == 0.4f32
+                }
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    assert cv.attributes.len() == 1u64
+    assert cv.attributes[0].domain == EvalDomain.Strand
+    te2_eq_f32(cv.attributes[0].values.view_of(), [0.6f32, 0.9f32])
+    match cv.sim.clone() {
+        .Some(_) => assert false
+        .None => {}
+    }
+    match cv.link.clone() {
+        .Some(_) => assert false
+        .None => {}
+    }
+}
+
+test "a_mask_drops_a_face_and_everything_on_its_corners" {
+    let out = te2_eval_ok(te2_eval_mesh(te2_mesh_wire_body(false, 1.0f32)).view_of())
+    let mesh = out.meshes[0].clone()
+    match mesh.normals.clone() {
+        .Some(n) => match n {
+            .Corner(ns) => {
+                assert ns.len() == 3u64
+                assert ns[0][1] == 1.0f32
+                assert ns[1][1] == 1.0f32
+                assert ns[2][0] == 1.0f32
+            }
+            .Point(_) => assert false
+        }
+        .None => assert false
+    }
+    match mesh.topology.clone() {
+        .Some(t) => {
+            te2_eq_u8(t.face_sizes.view_of(), [3u8])
+            te2_eq_u32(t.corner_verts.view_of(), [1u32, 4u32, 2u32])
+            te2_eq_u32(t.face_slots.view_of(), [1u32])
+            let uv = t.uv_layers[0].1.clone()
+            assert uv.len() == 3u64
+            assert uv[0][0] == 0.5f32 && uv[0][1] == 0.0f32
+            assert uv[1][0] == 0.5f32 && uv[1][1] == 1.0f32
+            assert uv[2][0] == 0.25f32 && uv[2][1] == 1.0f32
+            match t.kept.clone() {
+                .Some(kp) => {
+                    te2_eq_u32(kp.0.view_of(), [4u32, 5u32, 6u32])
+                    te2_eq_u32(kp.1.view_of(), [1u32])
+                }
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    assert mesh.attributes[0].values.len() == 5u64
+    assert mesh.attributes[1].values.len() == 12u64
+    te2_eq_f32(mesh.attributes[1].values.view_of(), [
+        0.1f32, 0.2f32, 0.3f32, 1.0f32,
+        0.4f32, 0.5f32, 0.6f32, 1.0f32,
+        0.7f32, 0.8f32, 0.9f32, 1.0f32
+    ])
+    te2_eq_f32(mesh.attributes[2].values.view_of(), [11.0f32])
+}
+
+test "a_resident_topology_is_not_sent_again" {
+    let channel = ChannelValue {
+        name_hash: channel_hash("turn"),
+        kind: ChannelKind.Quat,
+        v: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        id: 0u32,
+        previous_id: 0xffffffffu32,
+    }
+    let channels = Vec.new<ChannelValue>()
+    channels.push(channel)
+    let empty_res = Vec.new<u64>()
+    let some_res = Vec.new<u64>()
+    some_res.push(3u64)
+    some_res.push(7u64)
+    let inputs_a = encode_inputs(1.5f32, 24.0f32, channels.view_of(), empty_res.view_of())
+    let inputs_b = encode_inputs(1.5f32, 24.0f32, channels.view_of(), some_res.view_of())
+    assert inputs_a.len() == 24u64 + 40u64
+    assert inputs_b.len() == 24u64 + 40u64 + 16u64
+    let out_a = te2_eval_ok(te2_eval_mesh(te2_mesh_wire_body(false, 0.0f32)).view_of())
+    let out_b = te2_eval_ok(te2_eval_mesh(te2_mesh_wire_body(true, 0.0f32)).view_of())
+    assert out_a.meshes[0].positions.len() == 5u64
+    match out_a.meshes[0].topology.clone() {
+        .Some(_) => {}
+        .None => assert false
+    }
+    assert out_b.meshes[0].positions.len() == 5u64
+    match out_b.meshes[0].topology.clone() {
+        .Some(_) => assert false
+        .None => {}
+    }
+    assert out_b.meshes[0].attributes.len() == 1u64
+    assert out_b.meshes[0].attributes[0].name == "weight"
+    assert out_b.meshes[0].subdiv_viewport == 1u32
+    assert out_b.meshes[0].subdiv_render == 2u32
+    match out_b.meshes[0].normals.clone() {
+        .Some(_) => assert false
+        .None => {}
+    }
+}
+
+test "damaged_output_is_an_error_at_every_length" {
+    let good = te2_wire_eval(1.0f32, false)
+    let end: u64 = 0u64
+    while end < good.len() {
+        assert te2_eval_err(good[0u64..end])
+        end = end + 1u64
+    }
+    let at: u64 = 0u64
+    while at + 4u64 <= good.len() {
+        let bad = good.clone()
+        te2_patch_u32(mut bad, at, 0xffffffffu32)
+        match decode_eval(bad.view_of()) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        at = at + 4u64
+    }
+    let trailing = good.clone()
+    trailing.push_bytes([0u8, 0u8, 0u8, 0u8])
+    assert te2_eval_err(trailing.view_of())
+}
+
+test "listings_and_apply_results_decode" {
+    let items_in = Vec.new<Vec<u8>>()
+    items_in.push(te2_item_body("a", 8u64))
+    items_in.push(te2_item_body("b", 8u64))
+    let items = te2_library_ok(te2_listing(items_in).view_of())
+    assert items.len() == 2u64
+    assert items[1].id == "b"
+    assert items[1].category == "Shapes"
+    assert items[0].id == "a"
+    assert items[0].label == "Label"
+    te2_eq_str(items[0].tags.view_of(), ["soft", "round"])
+    assert items[0].thumb_format == 2u32
+    assert items[0].thumb_size[0] == 1u32
+    assert items[0].thumb_size[1] == 2u32
+    assert items[0].thumb.len() == 8u64
+    assert items[0].thumb[0] == 9u8
+
+    let dup_in = Vec.new<Vec<u8>>()
+    dup_in.push(te2_item_body("a", 8u64))
+    dup_in.push(te2_item_body("a", 8u64))
+    assert te2_library_err(te2_listing(dup_in).view_of())
+
+    let bad_px = Vec.new<Vec<u8>>()
+    bad_px.push(te2_item_body("a", 4u64))
+    assert te2_library_err(te2_listing(bad_px).view_of())
+
+    let state3: [u8; 3] = [7u8, 8u8, 9u8]
+    let v: [f32; 4] = [0.0f32, 1.0f32, 0.25f32, 0.0f32]
+    let apply = te2_apply_payload(1u16, state3, 4u32, "motion", v, 12u32)
+    let res = te2_apply_ok(apply.view_of())
+    match res.state.clone() {
+        .Some(s) => te2_eq_u8(s.view_of(), [7u8, 8u8, 9u8])
+        .None => assert false
+    }
+    assert res.channels.len() == 1u64
+    assert res.channels[0].name == "motion"
+    assert res.channels[0].kind == ChannelKind.Clip
+    assert res.channels[0].id == 12u32
+    assert res.channels[0].v[1] == 1.0f32
+    assert res.channels[0].v[2] == 0.25f32
+}
+
+test "library_validates_thumbnails_magic_and_trailing" {
+    let items = Vec.new<Vec<u8>>()
+    let empty_thumb = Vec.new<u8>()
+    items.push(te2_thumb_item_body("none", 0u32, 1u32, 1u32, empty_thumb.view_of()))
+    let png: [u8; 8] = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+    items.push(te2_thumb_item_body("png", 1u32, 2u32, 2u32, png))
+    let listing = te2_listing(items)
+    let ok = te2_library_ok(listing.view_of())
+    assert ok.len() == 2u64
+    assert ok[0].thumb_format == 0u32
+    assert ok[0].thumb.len() == 0u64
+    assert ok[1].thumb_format == 1u32
+    assert ok[1].thumb.len() == 8u64
+
+    let bad_png = Vec.new<Vec<u8>>()
+    let zeros: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    bad_png.push(te2_thumb_item_body("png", 1u32, 1u32, 1u32, zeros))
+    assert te2_library_err(te2_listing(bad_png).view_of())
+
+    let bad_fmt = Vec.new<Vec<u8>>()
+    bad_fmt.push(te2_thumb_item_body("fmt", 3u32, 1u32, 1u32, empty_thumb.view_of()))
+    assert te2_library_err(te2_listing(bad_fmt).view_of())
+
+    let empty_id = Vec.new<Vec<u8>>()
+    empty_id.push(te2_thumb_item_body("", 0u32, 1u32, 1u32, empty_thumb.view_of()))
+    assert te2_library_err(te2_listing(empty_id).view_of())
+
+    let bad_magic = listing.clone()
+    bad_magic[0u64] = 0u8
+    bad_magic[1u64] = 0u8
+    bad_magic[2u64] = 0u8
+    bad_magic[3u64] = 0u8
+    assert te2_library_err(bad_magic.view_of())
+    let bad_ver = listing.clone()
+    bad_ver[4u64] = 2u8
+    bad_ver[5u64] = 0u8
+    assert te2_library_err(bad_ver.view_of())
+    let trailing = listing.clone()
+    trailing.push_byte(0u8)
+    assert te2_library_err(trailing.view_of())
+}
+
+test "apply_validates_flags_kinds_names_magic_and_trailing" {
+    let v: [f32; 4] = [0.0f32, 1.0f32, 0.25f32, 0.0f32]
+    let none = te2_apply_payload(0u16, [7u8, 8u8, 9u8], 4u32, "motion", v, 12u32)
+    let res = te2_apply_ok(none.view_of())
+    match res.state.clone() {
+        .Some(_) => assert false
+        .None => {}
+    }
+    let empty_state = Vec.new<u8>()
+    let some_empty = te2_apply_ok(te2_apply_payload(1u16, empty_state.view_of(), 0u32, "speed", [1.5f32, 0.0f32, 0.0f32, 0.0f32], 3u32).view_of())
+    match some_empty.state.clone() {
+        .Some(s) => assert s.len() == 0u64
+        .None => assert false
+    }
+    assert some_empty.channels[0].kind == ChannelKind.Float
+    assert some_empty.channels[0].v[0] == 1.5f32
+    assert te2_apply_err(te2_apply_payload(1u16, [1u8, 2u8, 3u8], 9u32, "motion", v, 12u32).view_of())
+    assert te2_apply_err(te2_apply_payload(1u16, [1u8, 2u8, 3u8], 4u32, "", v, 12u32).view_of())
+    let good = te2_apply_payload(1u16, [1u8, 2u8, 3u8], 4u32, "motion", v, 12u32)
+    let bad_magic = good.clone()
+    bad_magic[0u64] = 0u8
+    assert te2_apply_err(bad_magic.view_of())
+    let bad_ver = good.clone()
+    bad_ver[4u64] = 2u8
+    bad_ver[5u64] = 0u8
+    assert te2_apply_err(bad_ver.view_of())
+    let trailing = good.clone()
+    trailing.push_byte(0u8)
+    assert te2_apply_err(trailing.view_of())
+}
+
+test "decode_eval_v2_upgrades_to_v3" {
+    let data = te2_v2_eval(true, true)
+    let out = te2_eval_ok(data.view_of())
+    assert out.flags == 1u16
+    assert out.eval_ns == 99u64
+    assert out.curves.len() == 0u64
+    assert out.metrics.len() == 0u64
+    te2_eq_u8(out.export_blob.view_of(), [118u8, 50u8, 98u8, 108u8, 111u8, 98u8])
+    assert out.bones.len() == 1u64
+    assert out.bones[0].name == "root"
+    assert out.bones[0].parent_idx == -1i32
+    assert out.bones[0].head[0] == 0.0f32
+    assert out.bones[0].tail[1] == 1.0f32
+    assert out.bones[0].world_mat3x4[0] == 1.0f32
+    assert out.meshes.len() == 1u64
+    let mesh = out.meshes[0].clone()
+    assert mesh.name == "Quad"
+    assert mesh.topology_hash == 0u64
+    assert !mesh.flat && !mesh.hidden && !mesh.collider
+    te2_eq_u8([mesh.color_rgba[0], mesh.color_rgba[1], mesh.color_rgba[2], mesh.color_rgba[3]], [9u8, 8u8, 7u8, 6u8])
+    assert mesh.roughness == 0.5f32
+    assert mesh.metallic == 0.2f32
+    assert mesh.materials.len() == 0u64
+    assert mesh.subdiv_viewport == 0u32
+    assert mesh.subdiv_render == 0u32
+    assert mesh.positions.len() == 4u64
+    match mesh.normals.clone() {
+        .Some(n) => match n {
+            .Point(ns) => {
+                assert ns.len() == 4u64
+                assert ns[0][2] == 1.0f32
+            }
+            .Corner(_) => assert false
+        }
+        .None => assert false
+    }
+    match mesh.topology.clone() {
+        .Some(t) => {
+            te2_eq_u8(t.face_sizes.view_of(), [3u8, 3u8])
+            te2_eq_u32(t.corner_verts.view_of(), [0u32, 1u32, 2u32, 0u32, 2u32, 3u32])
+            te2_eq_u32(t.face_slots.view_of(), [0u32, 0u32])
+            assert t.uv_layers.len() == 1u64
+            assert t.uv_layers[0].0 == "UVMap"
+            let uv = t.uv_layers[0].1.clone()
+            assert uv.len() == 6u64
+            assert uv[0][0] == 0.0f32 && uv[0][1] == 0.0f32
+            assert uv[1][0] == 1.0f32 && uv[1][1] == 0.0f32
+            assert uv[2][0] == 1.0f32 && uv[2][1] == 1.0f32
+            assert uv[3][0] == 0.0f32 && uv[3][1] == 0.0f32
+            assert uv[4][0] == 1.0f32 && uv[4][1] == 1.0f32
+            assert uv[5][0] == 0.0f32 && uv[5][1] == 1.0f32
+            match t.kept.clone() {
+                .Some(_) => assert false
+                .None => {}
+            }
+        }
+        .None => assert false
+    }
+    assert mesh.attributes.len() == 0u64
+    match mesh.sim.clone() {
+        .Some(_) => assert false
+        .None => {}
+    }
+
+    let bare = te2_eval_ok(te2_v2_eval(false, false).view_of())
+    let bm = bare.meshes[0].clone()
+    match bm.normals.clone() {
+        .Some(_) => assert false
+        .None => {}
+    }
+    match bm.topology.clone() {
+        .Some(t) => {
+            te2_eq_u8(t.face_sizes.view_of(), [3u8, 3u8])
+            assert t.uv_layers.len() == 0u64
+        }
+        .None => assert false
+    }
+
+    let bad_ver = data.clone()
+    bad_ver[4u64] = 4u8
+    bad_ver[5u64] = 0u8
+    assert te2_eval_err(bad_ver.view_of())
+    let bad_magic = data.clone()
+    bad_magic[0u64] = 0u8
+    assert te2_eval_err(bad_magic.view_of())
+    assert te2_eval_err(data[0u64..data.len() - 1u64])
+}
+
+test "mesh_triangles_point_normals_and_all_extras" {
+    let out = te2_eval_ok(te2_eval_mesh(te2_tri_mesh_body(.None)).view_of())
+    let mesh = out.meshes[0].clone()
+    assert mesh.name == "Tri"
+    assert mesh.topology_hash == 9u64
+    assert mesh.flat && mesh.hidden && !mesh.collider
+    assert mesh.subdiv_viewport == 3u32
+    assert mesh.subdiv_render == 4u32
+    te2_eq_u8([mesh.color_rgba[0], mesh.color_rgba[1], mesh.color_rgba[2], mesh.color_rgba[3]], [9u8, 8u8, 7u8, 6u8])
+    assert mesh.roughness == 0.25f32
+    assert mesh.metallic == 0.75f32
+    te2_eq_str(mesh.materials.view_of(), ["Clay"])
+    match mesh.normals.clone() {
+        .Some(n) => match n {
+            .Point(ns) => {
+                assert ns.len() == 4u64
+                assert ns[0][2] == 1.0f32
+            }
+            .Corner(_) => assert false
+        }
+        .None => assert false
+    }
+    match mesh.topology.clone() {
+        .Some(t) => {
+            te2_eq_u8(t.face_sizes.view_of(), [3u8, 3u8])
+            te2_eq_u32(t.corner_verts.view_of(), [0u32, 1u32, 2u32, 0u32, 2u32, 3u32])
+            te2_eq_u32(t.face_slots.view_of(), [0u32, 0u32])
+            assert t.uv_layers.len() == 2u64
+            assert t.uv_layers[0].0 == "UV0"
+            assert t.uv_layers[1].0 == "UV1"
+            let uv0 = t.uv_layers[0].1.clone()
+            let uv1 = t.uv_layers[1].1.clone()
+            assert uv0.len() == 6u64
+            assert uv0[2][0] == 1.0f32 && uv0[2][1] == 1.0f32
+            assert uv1[5][0] == 2.0f32 && uv1[5][1] == 7.0f32
+            match t.kept.clone() {
+                .Some(_) => assert false
+                .None => {}
+            }
+        }
+        .None => assert false
+    }
+    assert mesh.attributes.len() == 3u64
+    te2_eq_f32(mesh.attributes[0].values.view_of(), [0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32])
+    assert mesh.attributes[0].domain == EvalDomain.Point
+    assert mesh.attributes[0].components == 2u8
+    te2_eq_f32(mesh.attributes[1].values.view_of(), [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])
+    assert mesh.attributes[1].domain == EvalDomain.Corner
+    te2_eq_f32(mesh.attributes[2].values.view_of(), [10.0f32, 11.0f32, 12.0f32, 20.0f32, 21.0f32, 22.0f32])
+    assert mesh.attributes[2].domain == EvalDomain.Face
+    assert mesh.attributes[2].components == 3u8
+
+    match mesh.sim.clone() {
+        .Some(sim) => {
+            assert sim.kind == SimKind.Strands
+            assert !sim.self_collide
+            assert sim.substeps == 3u32
+            assert sim.stiffness == 0.2f32
+            assert sim.damping == 0.3f32
+            assert sim.gravity == 9.8f32
+            assert sim.thickness == 0.01f32
+            assert sim.friction == 0.4f32
+            assert sim.mass == 0.05f32
+            assert sim.pins == "pin"
+            assert sim.guides == 7u32
+        }
+        .None => assert false
+    }
+    match mesh.link.clone() {
+        .Some(link) => {
+            assert link.substeps == 5u32
+            assert link.joints.len() == 1u64
+            let j = link.joints[0].clone()
+            assert j.kind == JOINT_CONE
+            assert j.a_kind == 1u32 && j.a_index == 2u32
+            assert j.b_kind == 1u32 && j.b_index == 3u32
+            assert j.a_at[2] == 3.0f32
+            assert j.b_at[0] == 4.0f32
+            assert j.a_axis[2] == 1.0f32
+            assert j.b_axis[0] == 1.0f32
+            assert j.limit[0] == -0.5f32 && j.limit[1] == 0.5f32
+            assert j.compliance == 0.01f32
+            assert j.damping == 0.02f32
+            assert j.a_part == "A" && j.b_part == "B"
+            match link.kind.clone() {
+                .Rod { closed, collide, radius, half_width, bridge, kg_m, stretch_n, bend, bend_flat, twist, friction, damping, layer } => {
+                    assert closed
+                    assert collide == 1u32
+                    assert radius == 0.05f32
+                    assert half_width == 0.02f32
+                    assert bridge == 0.03f32
+                    assert kg_m == 0.1f32
+                    assert stretch_n == 100.0f32
+                    assert bend == 5.0f32
+                    assert bend_flat == 0.5f32
+                    assert twist == 0.25f32
+                    assert friction[0] == 0.3f32 && friction[1] == 0.4f32
+                    assert damping == 0.02f32
+                    assert layer == -2i32
+                }
+                .Body { .. } => assert false
+            }
+        }
+        .None => assert false
+    }
+    match mesh.bind.clone() {
+        .Some(bind) => {
+            assert bind.strand == 2u32
+            assert bind.target == "Body"
+            assert bind.attr == "link_s"
+        }
+        .None => assert false
+    }
+    match mesh.collider_info.clone() {
+        .Some(col) => {
+            assert col.group == 5u32
+            assert col.layer == -3i32
+            assert col.friction == 0.45f32
+            assert col.thickness == 0.02f32
+            assert col.depth == 0.1f32
+            te2_eq_u32(col.face_groups.view_of(), [7u32, 8u32])
+        }
+        .None => assert false
+    }
+    match mesh.solid.clone() {
+        .Some(s) => {
+            assert s.resolution == 24u32
+            assert s.substeps == 2u32
+            assert s.young == 1000.0f32
+            assert s.poisson == 0.3f32
+            assert s.density == 1.2f32
+            assert s.damping == 0.04f32
+            assert s.friction == 0.5f32
+            assert s.gravity == 9.8f32
+            assert s.core_depth == 0.05f32
+            assert s.pins == "top"
+        }
+        .None => assert false
+    }
+}
+
+test "mask_filters_attributes_uvs_and_collider_face_groups" {
+    let out = te2_eval_ok(te2_eval_mesh(te2_tri_mesh_body(.Some(1u8))).view_of())
+    let mesh = out.meshes[0].clone()
+    match mesh.normals.clone() {
+        .Some(n) => match n {
+            .Point(ns) => assert ns.len() == 4u64
+            .Corner(_) => assert false
+        }
+        .None => assert false
+    }
+    match mesh.topology.clone() {
+        .Some(t) => {
+            te2_eq_u8(t.face_sizes.view_of(), [3u8])
+            te2_eq_u32(t.corner_verts.view_of(), [0u32, 2u32, 3u32])
+            te2_eq_u32(t.face_slots.view_of(), [0u32])
+            let uv0 = t.uv_layers[0].1.clone()
+            assert uv0.len() == 3u64
+            assert uv0[0][0] == 0.0f32 && uv0[0][1] == 0.0f32
+            assert uv0[1][0] == 1.0f32 && uv0[1][1] == 1.0f32
+            assert uv0[2][0] == 0.0f32 && uv0[2][1] == 1.0f32
+            match t.kept.clone() {
+                .Some(kp) => {
+                    te2_eq_u32(kp.0.view_of(), [3u32, 4u32, 5u32])
+                    te2_eq_u32(kp.1.view_of(), [1u32])
+                }
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    assert mesh.attributes[0].values.len() == 8u64
+    te2_eq_f32(mesh.attributes[1].values.view_of(), [4.0f32, 5.0f32, 6.0f32])
+    te2_eq_f32(mesh.attributes[2].values.view_of(), [20.0f32, 21.0f32, 22.0f32])
+    match mesh.collider_info.clone() {
+        .Some(col) => te2_eq_u32(col.face_groups.view_of(), [8u32])
+        .None => assert false
+    }
+    match mesh.bind.clone() {
+        .Some(bind) => assert bind.target == "Body"
+        .None => assert false
+    }
+    match mesh.solid.clone() {
+        .Some(s) => assert s.pins == "top"
+        .None => assert false
+    }
+}
+
+test "curves_offsets_radii_surface_uv_sim_and_link" {
+    let extra = te2_eval_ok(te2_eval_curves(te2_curves_extra_body()).view_of())
+    assert extra.curves.len() == 1u64
+    let cv = extra.curves[0].clone()
+    assert cv.name == "Strands"
+    assert cv.material == "M"
+    assert cv.hidden
+    assert cv.topology_hash == 12u64
+    assert cv.positions.len() == 3u64
+    match cv.radii.clone() {
+        .Some(r) => te2_eq_f32(r.view_of(), [0.1f32, 0.2f32, 0.3f32])
+        .None => assert false
+    }
+    match cv.topology.clone() {
+        .Some(t) => {
+            te2_eq_u32(t.offsets.view_of(), [0u32, 3u32])
+            match t.surface_uv.clone() {
+                .Some(_) => assert false
+                .None => {}
+            }
+        }
+        .None => assert false
+    }
+    match cv.sim.clone() {
+        .Some(sim) => {
+            assert sim.kind == SimKind.Strands
+            assert sim.substeps == 2u32
+            assert sim.gravity == 9.8f32
+            assert sim.pins == ""
+            assert sim.guides == 12u32
+        }
+        .None => assert false
+    }
+    match cv.link.clone() {
+        .Some(link) => {
+            assert link.substeps == 3u32
+            assert link.joints.len() == 1u64
+            let j = link.joints[0].clone()
+            assert j.kind == 0u32
+            assert j.a_index == 0u32 && j.b_index == 1u32
+            assert j.limit[0] == -0.1f32
+            assert j.a_part == "x" && j.b_part == "y"
+            match link.kind.clone() {
+                .Body { mass, com, inertia, collide, layer, friction, damping, radius, kinematic } => {
+                    assert mass == 2.5f32
+                    assert com[0] == 0.1f32 && com[2] == 0.3f32
+                    assert inertia[0] == 1.0f32 && inertia[5] == 6.0f32
+                    assert collide == 2u32
+                    assert layer == -4i32
+                    assert friction[0] == 0.5f32 && friction[1] == 0.6f32
+                    assert damping[0] == 0.7f32 && damping[1] == 0.8f32
+                    assert radius == 0.15f32
+                    assert kinematic
+                }
+                .Rod { .. } => assert false
+            }
+        }
+        .None => assert false
+    }
+
+    let ronly = te2_eval_ok(te2_eval_curves(te2_curves_radius_only_body()).view_of())
+    let rc = ronly.curves[0].clone()
+    assert rc.name == "R"
+    assert !rc.hidden
+    match rc.radii.clone() {
+        .Some(r) => te2_eq_f32(r.view_of(), [0.2f32, 0.4f32, 0.6f32])
+        .None => assert false
+    }
+    match rc.topology.clone() {
+        .Some(_) => assert false
+        .None => {}
+    }
+
+    let tnuv = te2_eval_ok(te2_eval_curves(te2_curves_topo_no_uv_body()).view_of())
+    let tc = tnuv.curves[0].clone()
+    match tc.topology.clone() {
+        .Some(t) => {
+            te2_eq_u32(t.offsets.view_of(), [0u32, 2u32, 4u32])
+            match t.surface_uv.clone() {
+                .Some(_) => assert false
+                .None => {}
+            }
+        }
+        .None => assert false
+    }
+    match tc.radii.clone() {
+        .Some(r) => assert r.len() == 4u64
+        .None => assert false
+    }
+    assert tc.attributes[0].domain == EvalDomain.Strand
+    te2_eq_f32(tc.attributes[0].values.view_of(), [0.5f32, 0.7f32])
+}
+
+test "non_finite_floats_are_rejected" {
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    let inf = std.f32.from_bits(0x7f800000u32)
+    let ninf = std.f32.from_bits(0xff800000u32)
+    assert te2_eval_err(te2_eval_mesh(te2_min_mesh_body(0.5f32, [nan, 0.0f32, 0.0f32])).view_of())
+    assert te2_eval_err(te2_eval_mesh(te2_min_mesh_body(0.5f32, [0.0f32, inf, 0.0f32])).view_of())
+    assert te2_eval_err(te2_eval_mesh(te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, ninf])).view_of())
+    assert te2_eval_err(te2_eval_mesh(te2_min_mesh_body(nan, [0.0f32, 0.0f32, 0.0f32])).view_of())
+
+    let attr_body = te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32])
+    te2_patch_u32(mut attr_body, 28u64, 1u32)
+    te2_attr(mut attr_body, "a", 0u8, 1u8, [nan])
+    assert te2_eval_err(te2_eval_mesh(attr_body).view_of())
+
+    let extra_body = te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32])
+    let simf: [f32; 6] = [nan, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    te2_extra(mut extra_body, 0x314d4953u32, te2_sim_payload(1u32, 0u32, 1u32, simf, "", .None))
+    assert te2_eval_err(te2_eval_mesh(extra_body).view_of())
+
+    let meshes = Vec.new<Vec<u8>>()
+    meshes.push(te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32]))
+    let bones = Vec.new<Vec<u8>>()
+    let bad_head: [f32; 3] = [nan, 0.0f32, 0.0f32]
+    let tail: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let world: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32
+    ]
+    bones.push(te2_bone_body("bad", -1i32, bad_head, tail, world))
+    let data = te2_build_eval(0u16, 0u64, meshes, te2_empty_bodies(), bones, te2_empty_bodies(), Vec.new<u8>())
+    assert te2_eval_err(data.view_of())
+
+    let metrics = Vec.new<Vec<u8>>()
+    metrics.push(te2_metric_body("m", nan))
+    let mdata = te2_build_eval(0u16, 0u64, te2_empty_bodies(), te2_empty_bodies(), te2_empty_bodies(), metrics, Vec.new<u8>())
+    assert te2_eval_err(mdata.view_of())
+
+    let horrid: [f32; 4] = [nan, 0.0f32, 0.0f32, 0.0f32]
+    let apply = te2_apply_payload(1u16, [1u8, 2u8, 3u8], 4u32, "motion", horrid, 12u32)
+    assert te2_apply_err(apply.view_of())
+}
+
+test "decode_eval_rejects_malformed_records_and_trailing_bytes" {
+    let header = te2_build_eval(0u16, 0u64, te2_empty_bodies(), te2_empty_bodies(), te2_empty_bodies(), te2_empty_bodies(), Vec.new<u8>())
+    te2_patch_u32(mut header, 16u64, 1u32)
+
+    let r0 = header.clone()
+    r0.push_u32_le(0u32)
+    assert te2_eval_err(r0.view_of())
+    let r3 = header.clone()
+    r3.push_u32_le(3u32)
+    assert te2_eval_err(r3.view_of())
+    let r4 = header.clone()
+    r4.push_u32_le(4u32)
+    assert te2_eval_err(r4.view_of())
+    let rhuge = header.clone()
+    rhuge.push_u32_le(0xffffffffu32)
+    assert te2_eval_err(rhuge.view_of())
+    let rpast = header.clone()
+    rpast.push_u32_le(100u32)
+    rpast.push_u64_le(0u64)
+    assert te2_eval_err(rpast.view_of())
+
+    let good = te2_wire_eval(0.0f32, false)
+    let trailing = good.clone()
+    trailing.push_bytes([0u8, 0u8, 0u8, 0u8])
+    assert te2_eval_err(trailing.view_of())
+    let bad_export = good.clone()
+    te2_patch_u32(mut bad_export, 32u64, 0u32)
+    assert te2_eval_err(bad_export.view_of())
+    let bad_magic = good.clone()
+    te2_patch_u32(mut bad_magic, 0u64, 0u32)
+    assert te2_eval_err(bad_magic.view_of())
+    let bad_ver = good.clone()
+    bad_ver[4u64] = 4u8
+    bad_ver[5u64] = 0u8
+    assert te2_eval_err(bad_ver.view_of())
+
+    let dup = Vec.new<Vec<u8>>()
+    dup.push(te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32]))
+    dup.push(te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32]))
+    assert te2_eval_err(te2_build_eval(0u16, 0u64, dup, te2_empty_bodies(), te2_empty_bodies(), te2_empty_bodies(), Vec.new<u8>()).view_of())
+
+    let mc_meshes = Vec.new<Vec<u8>>()
+    mc_meshes.push(te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32]))
+    let mc_curves = Vec.new<Vec<u8>>()
+    mc_curves.push(te2_min_curves_body("M", ""))
+    assert te2_eval_err(te2_build_eval(0u16, 0u64, mc_meshes, mc_curves, te2_empty_bodies(), te2_empty_bodies(), Vec.new<u8>()).view_of())
+
+    assert te2_eval_err(te2_eval_curves(te2_min_curves_body("", "")).view_of())
+
+    let unnamed_mesh = te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32])
+    te2_patch_u32(mut unnamed_mesh, 56u64, 0u32)
+    assert te2_eval_err(te2_eval_mesh(unnamed_mesh).view_of())
+
+    let bad_domain = te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32])
+    te2_patch_u32(mut bad_domain, 28u64, 1u32)
+    te2_attr(mut bad_domain, "a", 4u8, 1u8, [1.0f32])
+    assert te2_eval_err(te2_eval_mesh(bad_domain).view_of())
+
+    let zero_comp = te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32])
+    te2_patch_u32(mut zero_comp, 28u64, 1u32)
+    te2_attr(mut zero_comp, "a", 0u8, 0u8, [1.0f32])
+    assert te2_eval_err(te2_eval_mesh(zero_comp).view_of())
+
+    let five_comp = te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32])
+    te2_patch_u32(mut five_comp, 28u64, 1u32)
+    te2_attr(mut five_comp, "a", 0u8, 5u8, [1.0f32])
+    assert te2_eval_err(te2_eval_mesh(five_comp).view_of())
+
+    let empty_attr = te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32])
+    te2_patch_u32(mut empty_attr, 28u64, 1u32)
+    te2_attr(mut empty_attr, "", 0u8, 1u8, [1.0f32])
+    assert te2_eval_err(te2_eval_mesh(empty_attr).view_of())
+
+    let strand_attr = te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32])
+    te2_patch_u32(mut strand_attr, 28u64, 1u32)
+    te2_attr(mut strand_attr, "a", 3u8, 1u8, [1.0f32])
+    assert te2_eval_err(te2_eval_mesh(strand_attr).view_of())
+
+    let two_normals = te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32])
+    te2_patch_u32(mut two_normals, 0u64, 12u32)
+    assert te2_eval_err(te2_eval_mesh(two_normals).view_of())
+
+    let uv_no_topo = te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32])
+    te2_patch_u32(mut uv_no_topo, 24u64, 1u32)
+    assert te2_eval_err(te2_eval_mesh(uv_no_topo).view_of())
+
+    assert !te2_eval_err(te2_eval_mesh(te2_tiny_tri_body(3u32, 3u32, [0u32, 1u32, 2u32])).view_of())
+    assert te2_eval_err(te2_eval_mesh(te2_tiny_tri_body(2u32, 3u32, [0u32, 1u32, 2u32])).view_of())
+    assert te2_eval_err(te2_eval_mesh(te2_tiny_tri_body(3u32, 3u32, [0u32, 1u32, 0u32])).view_of())
+    assert te2_eval_err(te2_eval_mesh(te2_tiny_tri_body(3u32, 4u32, [0u32, 1u32, 2u32])).view_of())
+
+    let col_bad = te2_tiny_tri_body(3u32, 3u32, [0u32, 1u32, 2u32])
+    let colf: [f32; 3] = [0.5f32, 0.1f32, 0.2f32]
+    te2_extra(mut col_bad, 0x314c4f43u32, te2_col_payload(1u32, 0i32, colf, [7u32, 8u32]))
+    assert te2_eval_err(te2_eval_mesh(col_bad).view_of())
+    let col_ok = te2_tiny_tri_body(3u32, 3u32, [0u32, 1u32, 2u32])
+    te2_extra(mut col_ok, 0x314c4f43u32, te2_col_payload(1u32, 0i32, colf, [7u32]))
+    let col_out = te2_eval_ok(te2_eval_mesh(col_ok).view_of())
+    match col_out.meshes[0].collider_info.clone() {
+        .Some(c) => te2_eq_u32(c.face_groups.view_of(), [7u32])
+        .None => assert false
+    }
+
+    let neg_radii = te2_curves_radius_only_body()
+    te2_patch_u32(mut neg_radii, 84u64, std.f32.to_bits(-0.1f32))
+    assert te2_eval_err(te2_eval_curves(neg_radii).view_of())
+
+    let off0 = te2_curves_topo_no_uv_body()
+    te2_patch_u32(mut off0, 112u64, 1u32)
+    assert te2_eval_err(te2_eval_curves(off0).view_of())
+    let off1 = te2_curves_topo_no_uv_body()
+    te2_patch_u32(mut off1, 116u64, 1u32)
+    assert te2_eval_err(te2_eval_curves(off1).view_of())
+    let off2 = te2_curves_topo_no_uv_body()
+    te2_patch_u32(mut off2, 116u64, 5u32)
+    assert te2_eval_err(te2_eval_curves(off2).view_of())
+    let off3 = te2_curves_topo_no_uv_body()
+    te2_patch_u32(mut off3, 120u64, 3u32)
+    assert te2_eval_err(te2_eval_curves(off3).view_of())
+
+    let curve_attr = te2_curves_wire_body()
+    curve_attr[172u64] = 1u8
+    assert te2_eval_err(te2_eval_curves(curve_attr).view_of())
+
+    let bad_sim_kind = te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32])
+    let zf: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    te2_extra(mut bad_sim_kind, 0x314d4953u32, te2_sim_payload(3u32, 0u32, 0u32, zf, "", .None))
+    assert te2_eval_err(te2_eval_mesh(bad_sim_kind).view_of())
+
+    let bad_bnd = te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32])
+    te2_extra(mut bad_bnd, 0x31444e42u32, te2_bnd_payload(0u32, "", .None))
+    assert te2_eval_err(te2_eval_mesh(bad_bnd).view_of())
+
+    let bad_lnk_kind = te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32])
+    let lk_bad = Vec.new<u8>()
+    lk_bad.push_u32_le(9u32)
+    lk_bad.push_u32_le(0u32)
+    te2_extra(mut bad_lnk_kind, 0x314b4e4cu32, lk_bad)
+    assert te2_eval_err(te2_eval_mesh(bad_lnk_kind).view_of())
+
+    let bad_joint = te2_min_mesh_body(0.5f32, [0.0f32, 0.0f32, 0.0f32])
+    let bad_joints = Vec.new<u8>()
+    bad_joints.push_bytes(te2_joint_payload(4u32, 0u32, 0u32, 0u32, 1u32, [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32], 0.0f32, 0.0f32, "a", "b").view_of())
+    let lf: [f32; 11] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    te2_extra(mut bad_joint, 0x314b4e4cu32, te2_lnk_rod_payload(1u32, false, 0u32, lf, 0i32, 1u32, bad_joints.view_of()))
+    assert te2_eval_err(te2_eval_mesh(bad_joint).view_of())
+}
+
+test "bone_parent_validation" {
+    let head: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let tail: [f32; 3] = [0.0f32, 1.0f32, 0.0f32]
+    let world: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32
+    ]
+    let bones = Vec.new<Vec<u8>>()
+    bones.push(te2_bone_body("root", -1i32, head, tail, world))
+    bones.push(te2_bone_body("child", 0i32, head, tail, world))
+    let ok = te2_build_eval(0u16, 0u64, te2_empty_bodies(), te2_empty_bodies(), bones, te2_empty_bodies(), Vec.new<u8>())
+    let out = te2_eval_ok(ok.view_of())
+    assert out.bones.len() == 2u64
+    assert out.bones[1].parent_idx == 0i32
+
+    let low = Vec.new<Vec<u8>>()
+    low.push(te2_bone_body("root", -2i32, head, tail, world))
+    assert te2_eval_err(te2_build_eval(0u16, 0u64, te2_empty_bodies(), te2_empty_bodies(), low, te2_empty_bodies(), Vec.new<u8>()).view_of())
+
+    let high = Vec.new<Vec<u8>>()
+    high.push(te2_bone_body("root", 0i32, head, tail, world))
+    assert te2_eval_err(te2_build_eval(0u16, 0u64, te2_empty_bodies(), te2_empty_bodies(), high, te2_empty_bodies(), Vec.new<u8>()).view_of())
+
+    let selfp = Vec.new<Vec<u8>>()
+    selfp.push(te2_bone_body("root", -1i32, head, tail, world))
+    selfp.push(te2_bone_body("child", 1i32, head, tail, world))
+    assert te2_eval_err(te2_build_eval(0u16, 0u64, te2_empty_bodies(), te2_empty_bodies(), selfp, te2_empty_bodies(), Vec.new<u8>()).view_of())
+}
+
+test "deterministic_prng_corrupt_input_fuzzing" {
+    let eval0 = te2_wire_eval(0.0f32, false)
+    let eval1 = te2_wire_eval(1.0f32, false)
+    let items = Vec.new<Vec<u8>>()
+    items.push(te2_item_body("a", 8u64))
+    let png: [u8; 8] = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+    items.push(te2_thumb_item_body("p", 1u32, 1u32, 1u32, png))
+    let listing = te2_listing(items)
+    let state3: [u8; 3] = [7u8, 8u8, 9u8]
+    let v: [f32; 4] = [0.0f32, 1.0f32, 0.25f32, 0.0f32]
+    let apply = te2_apply_payload(1u16, state3, 4u32, "motion", v, 12u32)
+    let rounds: u64 = 128u64
+    let total: u64 = 0u64
+    total = total + te2_fuzz_corpus(0x123456789abcdef0u64, eval0.view_of(), rounds, 0u64)
+    total = total + te2_fuzz_corpus(0xfedcba9876543210u64, eval1.view_of(), rounds, 0u64)
+    total = total + te2_fuzz_corpus(0x0f0e0d0c0b0a0908u64, listing.view_of(), rounds, 2u64)
+    total = total + te2_fuzz_corpus(0x8877665544332211u64, apply.view_of(), rounds, 3u64)
+    assert total <= rounds * 4u64
+}

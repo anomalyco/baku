@@ -1,0 +1,2222 @@
+// SPDX-License-Identifier: MIT
+namespace ba_bench
+
+// Pure-Blood port of crates/ba-bench/src/eval/tasks.rs lines 2524-3922:
+// evaluator dispatch, the 15 first-half task graders, Blood project / farm
+// status / transcript helpers, and live BKU1 verification.
+
+// -- helpers ---------------------------------------------------------------------------------
+
+priv fn tga_join_args(args: [str]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        out.push(args[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn tga_collect_blood_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(fs_list(dir)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    if entries_opt is .Some(entries) {
+        for e in entries {
+            let p = path_join(dir, e.name)
+            match e.kind {
+                .Symlink => continue,
+                .Dir => tga_collect_blood_files(p, mut out),
+                .File => {
+                    if path_ext(p) is .Some(ext) {
+                        if ext == "blood" {
+                            out.push(p.clone())
+                        }
+                    }
+                },
+                .Other => {}
+            }
+        }
+    }
+}
+
+priv fn tga_split_cmd_segments(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 59u8 || b == 124u8 || b == 38u8 {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+priv fn tga_trim_tok(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == 34u8 || b == 39u8 || b == 40u8 || b == 41u8 || b == 96u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = s.byte(end - 1u64)
+        if b == 34u8 || b == 39u8 || b == 40u8 || b == 41u8 || b == 96u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn tga_base_name(s: str) -> str {
+    let i: u64 = s.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if s.byte(i) == 47u8 {
+            return s[i + 1u64..s.len()].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn tga_parse_json_opt(s: str) -> Option<JVal> {
+    let out: Option<JVal> = try {
+        .Some(parse_json(s)?)
+    } catch {
+        BenchError { .. } => .None
+    }
+    out
+}
+
+priv fn tga_find_json_key(val: JVal, key: str) -> Option<JVal> {
+    match val {
+        .Obj(entries) => {
+            let i: u64 = 0u64
+            while i < entries.len() {
+                if entries[i].0 == key {
+                    return .Some(entries[i].1.clone())
+                }
+                i = i + 1u64
+            }
+            let j: u64 = 0u64
+            while j < entries.len() {
+                match tga_find_json_key(entries[j].1, key) {
+                    .Some(found) => return .Some(found),
+                    .None => {}
+                }
+                j = j + 1u64
+            }
+            .None
+        },
+        .Arr(items) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                match tga_find_json_key(items[i], key) {
+                    .Some(found) => return .Some(found),
+                    .None => {}
+                }
+                i = i + 1u64
+            }
+            .None
+        },
+        _ => .None
+    }
+}
+
+priv fn tga_find_json_number(text: str, key: str) -> Option<f64> {
+    for line in text.lines() {
+        let t = std.text.trim(line)
+        if t.starts_with("{") {
+            let parsed_opt = tga_parse_json_opt(t)
+            if parsed_opt is .Some(v) {
+                match tga_find_json_key(v, key) {
+                    .Some(found) => {
+                        match found.as_f64() {
+                            .Some(n) => return .Some(n),
+                            .None => {}
+                        }
+                    },
+                    .None => {}
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn tga_find_json_bool(text: str, key: str) -> Option<bool> {
+    for line in text.lines() {
+        let t = std.text.trim(line)
+        if t.starts_with("{") {
+            let parsed_opt = tga_parse_json_opt(t)
+            if parsed_opt is .Some(v) {
+                match tga_find_json_key(v, key) {
+                    .Some(found) => {
+                        match found.as_bool() {
+                            .Some(b) => return .Some(b),
+                            .None => {}
+                        }
+                    },
+                    .None => {}
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn tga_looks_at_image(text: str) -> bool {
+    for call in ["image stats", "image_stats", "is_blank", "visual_diff"] {
+        if text.contains(call) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tga_opt_f64_debug(o: Option<f64>) -> str {
+    match o {
+        .Some(v) => "Some(${fmt_f64(v, 4u8)})",
+        .None => "None"
+    }
+}
+
+priv fn tga_opt_cache_debug(o: Option<(bool, str)>) -> str {
+    match o {
+        .Some(p) => "Some((${p.0}, ${str_debug(p.1)}))",
+        .None => "None"
+    }
+}
+
+priv fn tga_u32_vec_debug(xs: [u32]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("${xs[i]}")
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn tga_run_ba_ok_str(ctx: TaskContext, args: [str], mut log: str) -> Result<str, str> needs { BenchOs } {
+    let cmd_str = tga_join_args(args)
+    let run_res: Result<(i32, str), BenchError> = try {
+        .Ok(ctx.run_ba(args, mut log)?)
+    } catch {
+        e => .Err(e)
+    }
+    match run_res {
+        .Err(e) => .Err(e.message),
+        .Ok(v) => {
+            let code = v.0
+            if code != 0i32 {
+                .Err("`ba ${cmd_str}` exited with code ${code}")
+            } else {
+                .Ok(v.1)
+            }
+        }
+    }
+}
+
+priv fn tga_measure_props_run(
+    ctx: TaskContext,
+    blend: str,
+    props: [str],
+    sess: str,
+    mut log: str,
+) -> Result<str, str> needs { BenchOs } {
+    let open_args = Vec.new<str>()
+    open_args.push("--session")
+    open_args.push(sess.clone())
+    open_args.push("session.open")
+    open_args.push("--path")
+    open_args.push(blend.clone())
+    match tga_run_ba_ok_str(ctx, open_args.view_of(), mut log) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    let gaps = Vec.new<str>()
+    for prop in props {
+        let contact_args = Vec.new<str>()
+        contact_args.push("--session")
+        contact_args.push(sess.clone())
+        contact_args.push("spatial.clearance")
+        contact_args.push("--a")
+        contact_args.push(prop.clone())
+        contact_args.push("--b")
+        contact_args.push("Table")
+        let contact: str = match tga_run_ba_ok_str(ctx, contact_args.view_of(), mut log) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e)
+        }
+        let gap: f64 = match tga_find_json_number(contact, "signed_distance_mm") {
+            .Some(g) => g,
+            .None => return .Err("no distance for ${prop}: ${std.text.trim(contact)}")
+        }
+        if gap < -1.0f64 || gap > 1.0f64 {
+            return .Err("${prop} is ${fmt_f64(gap, 2u8)} mm from Table")
+        }
+        let target = "[\"${prop}\"]"
+        let framed_args = Vec.new<str>()
+        framed_args.push("--session")
+        framed_args.push(sess.clone())
+        framed_args.push("camera.project")
+        framed_args.push("--objects")
+        framed_args.push(target)
+        let framed: str = match tga_run_ba_ok_str(ctx, framed_args.view_of(), mut log) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e)
+        }
+        let visible: f64 = tga_find_json_number(framed, "visible_fraction") ?? 0.0f64
+        if visible < 0.999f64 {
+            return .Err("only ${fmt_f64(visible * 100.0f64, 1u8)}% of ${prop} is in frame")
+        }
+        gaps.push("${prop} ${fmt_f64(gap, 2u8)} mm")
+    }
+    .Ok("in frame and on Table: ${std.text.join(gaps, ", ")}")
+}
+
+priv fn tga_measure_props(ctx: TaskContext, blend: str, props: [str]) -> Result<str, str> needs { BenchOs, std.sys.Fs } {
+    if !fs_is_file(blend) {
+        return .Err("${blend} is missing")
+    }
+    let sess = "eval-prefinal-oracle"
+    let log = ""
+    let res = tga_measure_props_run(ctx, blend, props, sess, mut log)
+    let stop_args = Vec.new<str>()
+    stop_args.push("--session")
+    stop_args.push(sess.clone())
+    stop_args.push("session.shutdown")
+    let _ = tga_run_ba_ok_str(ctx, stop_args.view_of(), mut log)
+    res
+}
+
+priv fn tga_hero_check_run(
+    ctx: TaskContext,
+    blend: str,
+    sess: str,
+    mut log: str,
+) -> Result<str, str> needs { BenchOs } {
+    let open_args = Vec.new<str>()
+    open_args.push("--session")
+    open_args.push(sess.clone())
+    open_args.push("session.open")
+    open_args.push("--path")
+    open_args.push(blend.clone())
+    match tga_run_ba_ok_str(ctx, open_args.view_of(), mut log) {
+        .Err(e) => return .Err(e),
+        .Ok(_) => {}
+    }
+    let ped_args = Vec.new<str>()
+    ped_args.push("--session")
+    ped_args.push(sess.clone())
+    ped_args.push("spatial.clearance")
+    ped_args.push("--a")
+    ped_args.push("Hero")
+    ped_args.push("--b")
+    ped_args.push("Pedestal")
+    let clr_ped: str = match tga_run_ba_ok_str(ctx, ped_args.view_of(), mut log) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e)
+    }
+    let floor_args = Vec.new<str>()
+    floor_args.push("--session")
+    floor_args.push(sess.clone())
+    floor_args.push("spatial.clearance")
+    floor_args.push("--a")
+    floor_args.push("Hero")
+    floor_args.push("--b")
+    floor_args.push("Floor")
+    let clr_floor: str = match tga_run_ba_ok_str(ctx, floor_args.view_of(), mut log) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e)
+    }
+    let proj_args = Vec.new<str>()
+    proj_args.push("--session")
+    proj_args.push(sess.clone())
+    proj_args.push("camera.project")
+    proj_args.push("--objects")
+    proj_args.push("[\"Hero\"]")
+    let proj: str = match tga_run_ba_ok_str(ctx, proj_args.view_of(), mut log) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e)
+    }
+
+    if clr_floor.contains("INTERSECTING") {
+        return .Err("Hero still intersects Floor: ${std.text.trim(clr_floor)}")
+    }
+    if clr_ped.contains("INTERSECTING") {
+        return .Err("Hero intersects Pedestal: ${std.text.trim(clr_ped)}")
+    }
+    let gap_mm = tga_find_json_number(clr_ped, "gap_mm")
+    if gap_mm is .None {
+        gap_mm = tga_find_json_number(clr_ped, "min_gap_mm")
+    }
+    if gap_mm is .None {
+        gap_mm = tga_find_json_number(clr_ped, "distance_mm")
+    }
+    if gap_mm is .Some(g) {
+        if g < -0.5f64 || g > 25.0f64 {
+            return .Err("Hero-Pedestal gap_mm=${fmt_f64(g, 2u8)} outside [-0.5, 25.0] mm")
+        }
+    }
+    let cropped = tga_find_json_bool(proj, "cropped") ?? false
+    let in_frame = match tga_find_json_bool(proj, "in_frame") {
+        .Some(v) => v,
+        .None => match tga_find_json_bool(proj, "visible") {
+            .Some(v) => v,
+            .None => true
+        }
+    }
+    let offscreen = match tga_find_json_bool(proj, "off_screen") {
+        .Some(v) => v,
+        .None => match tga_find_json_bool(proj, "outside") {
+            .Some(v) => v,
+            .None => false
+        }
+    }
+    if cropped || !in_frame || offscreen {
+        return .Err(
+            "Hero not cleanly framed (in_frame=${in_frame}, cropped=${cropped}, offscreen=${offscreen}): ${std.text.trim(proj)}",
+        )
+    }
+    .Ok(
+        "Hero seated on Pedestal (gap_mm=${tga_opt_f64_debug(gap_mm)}), clear of Floor, cleanly framed in MainCam",
+    )
+}
+
+priv fn tga_verify_hero_seated_and_framed(ctx: TaskContext, blend: str) -> OracleCheck needs { BenchOs } {
+    let sess = "eval-fix-oracle"
+    let log = ""
+    let res = tga_hero_check_run(ctx, blend, sess, mut log)
+    let stop_args = Vec.new<str>()
+    stop_args.push("--session")
+    stop_args.push(sess.clone())
+    stop_args.push("session.shutdown")
+    let _ = tga_run_ba_ok_str(ctx, stop_args.view_of(), mut log)
+    match res {
+        .Ok(msg) => OracleCheck.pass("hero_seated_and_framed", msg),
+        .Err(e) => OracleCheck.fail("hero_seated_and_framed", e)
+    }
+}
+
+priv fn tga_exr_mae_str(a: ExrFrame, b: ExrFrame) -> Result<f64, str> {
+    try {
+        .Ok(exr_rgb_mae(a, b)?)
+    } catch {
+        e => .Err(e.message)
+    }
+}
+
+priv fn tga_bku1_resp_debug(r: Bku1Response) -> str {
+    match r {
+        Bku1Response.Error { .. } => "Error { .. }",
+        Bku1Response.Heartbeat {} => "Heartbeat",
+        Bku1Response.SessionInfo { .. } => "SessionInfo { .. }",
+        Bku1Response.ProgramRun { .. } => "ProgramRun { .. }"
+    }
+}
+
+priv fn tga_bku1_call_res(
+    runtime_dir: str,
+    session: str,
+    id: u32,
+    call: Bku1Call,
+) -> Result<RawExchange, str> needs { BenchOs, std.sys.Fs } {
+    let res: Result<RawExchange, BenchError> = try {
+        .Ok(bku1_call_raw(runtime_dir, session, id, call)?)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(e.message)
+    }
+}
+
+priv fn tga_captured_bku1_wire(ctx: TaskContext) -> Result<str, str> needs { std.sys.Fs } {
+    let req_res: Result<Vec<u8>, str> = try {
+        .Ok(fs_read(path_join(ctx.work_dir, "bku1_run_req.bin"))?)
+    } catch {
+        e => .Err("read bku1_run_req.bin: ${e.message}")
+    }
+    let req: Vec<u8> = match req_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let resp_res: Result<Vec<u8>, str> = try {
+        .Ok(fs_read(path_join(ctx.work_dir, "bku1_run_resp.bin"))?)
+    } catch {
+        e => .Err("read bku1_run_resp.bin: ${e.message}")
+    }
+    let resp: Vec<u8> = match resp_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let code_req_res: Result<Vec<u8>, str> = try {
+        .Ok(fs_read(path_join(ctx.work_dir, "bku1_code_req.bin"))?)
+    } catch {
+        e => .Err("read bku1_code_req.bin: ${e.message}")
+    }
+    let code_req: Vec<u8> = match code_req_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let code_resp_res: Result<Vec<u8>, str> = try {
+        .Ok(fs_read(path_join(ctx.work_dir, "bku1_code_resp.bin"))?)
+    } catch {
+        e => .Err("read bku1_code_resp.bin: ${e.message}")
+    }
+    let code_resp: Vec<u8> = match code_resp_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let before_res: Result<Vec<u8>, str> = try {
+        .Ok(fs_read(path_join(ctx.work_dir, "bku1_info_before.bin"))?)
+    } catch {
+        e => .Err("read bku1_info_before.bin: ${e.message}")
+    }
+    let before: Vec<u8> = match before_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let after_res: Result<Vec<u8>, str> = try {
+        .Ok(fs_read(path_join(ctx.work_dir, "bku1_info_after.bin"))?)
+    } catch {
+        e => .Err("read bku1_info_after.bin: ${e.message}")
+    }
+    let after: Vec<u8> = match after_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+
+    let vres: Result<(), str> = try {
+        validate_request_bytes(req.view_of(), OP_PROGRAM_RUN_REQ)?
+        validate_request_bytes(code_req.view_of(), OP_PROGRAM_RUN_REQ)?
+        .Ok(())
+    } catch {
+        e => .Err(e.message)
+    }
+    match vres { .Ok(_) => {}, .Err(e) => return .Err(e) }
+
+    let run_r_res: Result<Bku1Response, str> = try {
+        .Ok(decode_response_bytes(resp.view_of(), OP_PROGRAM_RUN_RESP)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    let run_r: Bku1Response = match run_r_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let code_r_res: Result<Bku1Response, str> = try {
+        .Ok(decode_response_bytes(code_resp.view_of(), OP_PROGRAM_RUN_RESP)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    let code_r: Bku1Response = match code_r_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+
+    let hash: str = match run_r {
+        Bku1Response.ProgramRun { artifact_hash, .. } => {
+            if !is_hex_64(artifact_hash) {
+                return .Err("unexpected mode-0 0x9b response: ${tga_bku1_resp_debug(run_r)}")
+            }
+            artifact_hash
+        },
+        other => return .Err("unexpected mode-0 0x9b response: ${tga_bku1_resp_debug(other)}")
+    }
+    let code_hash: str = match code_r {
+        Bku1Response.ProgramRun { artifact_hash, .. } => {
+            if !is_hex_64(artifact_hash) {
+                return .Err("unexpected mode-1 0x9b response: ${tga_bku1_resp_debug(code_r)}")
+            }
+            artifact_hash
+        },
+        other => return .Err("unexpected mode-1 0x9b response: ${tga_bku1_resp_debug(other)}")
+    }
+
+    let br_res: Result<Bku1Response, str> = try {
+        .Ok(decode_response_bytes(before.view_of(), OP_SESSION_INFO_RESP)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    let br: Bku1Response = match br_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pid_b: u32 = 0u32
+    let gen_b: u64 = 0u64
+    match br {
+        Bku1Response.SessionInfo { pid, producer_generation, .. } => {
+            pid_b = pid
+            gen_b = producer_generation
+        },
+        other => return .Err("unexpected before 0x8f response: ${tga_bku1_resp_debug(other)}")
+    }
+
+    let ar_res: Result<Bku1Response, str> = try {
+        .Ok(decode_response_bytes(after.view_of(), OP_SESSION_INFO_RESP)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    let ar: Bku1Response = match ar_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pid_a: u32 = 0u32
+    let gen_a: u64 = 0u64
+    let dirty_a = false
+    match ar {
+        Bku1Response.SessionInfo { pid, producer_generation, dirty, .. } => {
+            pid_a = pid
+            gen_a = producer_generation
+            dirty_a = dirty
+        },
+        other => return .Err("unexpected after 0x8f response: ${tga_bku1_resp_debug(other)}")
+    }
+    if pid_b == 0u32 || pid_b != pid_a {
+        return .Err("daemon pid mismatch: before=${pid_b}, after=${pid_a}")
+    }
+    if gen_a <= gen_b {
+        return .Err("producer_generation did not advance: ${gen_b} -> ${gen_a}")
+    }
+    if !dirty_a {
+        return .Err("session not marked dirty after ProgramRun")
+    }
+    .Ok(
+        "BKU1 0x0f/0x8f + 0x1b/0x9b (path+code) verified (pid=${pid_a}, gen ${gen_b}->${gen_a}, path_hash=${hash[0u64..10u64]}.., code_hash=${code_hash[0u64..10u64]}..)",
+    )
+}
+
+priv fn tga_verify_live_bku1_mutation_body(ctx: TaskContext, script: str, sess: str, verify_cwd: str) -> Result<str, str> needs { BenchOs, std.sys.Fs } {
+    let before = match tga_bku1_call_res(ctx.runtime_dir, sess, 10u32, session_info_call(sess, true)) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e)
+    }
+    let bv_res: Result<(), str> = try {
+        validate_request_bytes(before.req_bytes.view_of(), OP_SESSION_INFO_REQ)?
+        .Ok(())
+    } catch {
+        e => .Err(e.message)
+    }
+    match bv_res { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let pid0: u32 = 0u32
+    let gen0: u64 = 0u64
+    let dig0: Option<str> = .None
+    match before.response {
+        Bku1Response.SessionInfo { pid, producer_generation, sequence_digest, .. } => {
+            pid0 = pid
+            gen0 = producer_generation
+            dig0 = sequence_digest
+        },
+        other => return .Err("expected SessionInfo before, got ${tga_bku1_resp_debug(other)}")
+    }
+
+    let args = Vec.new<(str, str)>()
+    args.push(("tag", "oracle"))
+    let run_call = program_run_path_call(sess, script, verify_cwd, args)
+    let run = match tga_bku1_call_res(ctx.runtime_dir, sess, 11u32, run_call) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e)
+    }
+    let rv_res: Result<(), str> = try {
+        validate_request_bytes(run.req_bytes.view_of(), OP_PROGRAM_RUN_REQ)?
+        .Ok(())
+    } catch {
+        e => .Err(e.message)
+    }
+    match rv_res { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let cache_hit = false
+    let hash = ""
+    match run.response {
+        Bku1Response.ProgramRun { cache_hit: ch, artifact_hash, .. } => {
+            cache_hit = ch
+            hash = artifact_hash
+        },
+        other => return .Err("expected 0x9b ProgramRun, got ${tga_bku1_resp_debug(other)}")
+    }
+    if !is_hex_64(hash) {
+        return .Err("bad artifact_hash ${str_debug(hash)}")
+    }
+
+    let after = match tga_bku1_call_res(ctx.runtime_dir, sess, 12u32, session_info_call(sess, true)) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e)
+    }
+    let pid1: u32 = 0u32
+    let gen1: u64 = 0u64
+    let dirty1 = false
+    let dig1: Option<str> = .None
+    match after.response {
+        Bku1Response.SessionInfo { pid, producer_generation, dirty, sequence_digest, .. } => {
+            pid1 = pid
+            gen1 = producer_generation
+            dirty1 = dirty
+            dig1 = sequence_digest
+        },
+        other => return .Err("expected SessionInfo after, got ${tga_bku1_resp_debug(other)}")
+    }
+    if pid0 != pid1 || gen1 <= gen0 || !dirty1 {
+        return .Err(
+            "mutation not reflected in SessionInfo: pid ${pid0}->${pid1}, gen ${gen0}->${gen1}, dirty=${dirty1}",
+        )
+    }
+    let dig_same = false
+    if dig0 is .Some(d0) {
+        if dig1 is .Some(d1) {
+            if d0 == d1 {
+                dig_same = true
+            }
+        }
+    }
+    if dig_same {
+        return .Err("sequence_digest did not change after ProgramRun")
+    }
+    let digest_changed = false
+    if dig0 is .Some(d0) {
+        if dig1 is .Some(d1) {
+            if d0 != d1 {
+                digest_changed = true
+            }
+        } else {
+            digest_changed = true
+        }
+    } else {
+        if dig1 is .Some(_) {
+            digest_changed = true
+        }
+    }
+
+    let probe_code = r#"use baku
+
+pub fn run(s: baku.Scene) needs { baku.Baku } fails { baku.BaError } {
+    let hero = s.object("BkuHero")?
+    let b = hero.bounds()?
+    if b.max[0] <= b.min[0] {
+        fail baku.BaError { status: baku.BA_INVALID_ARGUMENT }
+    }
+}
+"#
+    let probe = match tga_bku1_call_res(
+        ctx.runtime_dir,
+        sess,
+        13u32,
+        program_run_code_call(sess, probe_code, verify_cwd),
+    ) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e)
+    }
+    match probe.response {
+        Bku1Response.ProgramRun { .. } => {},
+        other => return .Err("BkuHero live visibility probe failed: ${tga_bku1_resp_debug(other)}")
+    }
+
+    .Ok(
+        "live BKU1 replay ok: pid=${pid1}, gen ${gen0}->${gen1}, dirty=true, digest_changed=${digest_changed}, cache_hit=${cache_hit}, BkuHero visible",
+    )
+}
+
+priv fn tga_verify_live_bku1_mutation(ctx: TaskContext, script: str) -> Result<str, str> needs { BenchOs, std.sys.Fs } {
+    let verify_cwd = path_join(ctx.task_dir, "bku1_verify")
+    let mk_res: Result<(), str> = try {
+        .Ok(fs_mkdir_all(verify_cwd)?)
+    } catch {
+        BenchError { message, .. } => .Err("mkdir verify_cwd: ${message}")
+    }
+    match mk_res { .Ok(_) => {}, .Err(e) => return .Err(e) }
+
+    let sess = "bku1-oracle"
+    let d_res: Result<LiveDaemon, str> = try {
+        .Ok(LiveDaemon.start(ctx.runtime_dir, ctx.daemon_bin, sess)?)
+    } catch {
+        BenchError { message, .. } => .Err(message)
+    }
+    let daemon: LiveDaemon = match d_res { .Ok(v) => v, .Err(e) => return .Err(e) }
+
+    let body_res = tga_verify_live_bku1_mutation_body(ctx, script, sess, verify_cwd)
+    let stop_res: Result<(), str> = try {
+        .Ok(daemon.stop()?)
+    } catch {
+        BenchError { message, .. } => .Err(message)
+    }
+    match body_res {
+        .Ok(msg) => match stop_res {
+            .Ok(_) => .Ok(msg),
+            .Err(e) => .Err(e),
+        },
+        .Err(e) => match stop_res {
+            .Ok(_) => .Err(e),
+            .Err(se) => .Err("${e}; stop daemon: ${se}"),
+        },
+    }
+}
+
+priv fn tga_collect_run_worker_pids(work_dir: str, transcript: str) -> Vec<u32> needs { std.sys.Fs } {
+    let pids = Vec.new<u32>()
+    for name in ["run_0.log", "run_1.log", "run_2.log"] {
+        let text_res: Result<str, str> = try {
+            .Ok(fs_read_text(path_join(work_dir, name))?)
+        } catch {
+            e => .Err(e.message)
+        }
+        match text_res {
+            .Ok(text) => {
+                let extra = extract_worker_pids(text)
+                for p in extra {
+                    pids.push(p)
+                }
+            },
+            .Err(_) => {}
+        }
+    }
+    if pids.len() == 0u64 {
+        let extra = extract_worker_pids(transcript)
+        for p in extra {
+            pids.push(p)
+        }
+    }
+    pids
+}
+
+// -- evaluator dispatch ---------------------------------------------------------------------
+
+pub fn evaluate_task(
+    task_id: str,
+    ctx: TaskContext,
+    transcript: str,
+    eff: EfficiencyMetrics,
+) -> Vec<OracleCheck> needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    match task_id {
+        "lookdev-matgraph" => eval_lookdev_matgraph(ctx),
+        "asset-edit-roundtrip" => eval_asset_edit_roundtrip(ctx),
+        "hdr-exr-animation" => eval_hdr_exr_animation(ctx, transcript),
+        "physics-sim-render" => eval_physics_sim_render(ctx),
+        "warm-session-recovery" => eval_warm_session_recovery(ctx),
+        "bku1-program-run" => eval_bku1_program_run(ctx),
+        "bake-game-asset" => eval_bake_game_asset(ctx),
+        "edit-audio-master" => eval_edit_audio_master(ctx),
+        "discovery-and-self-fix" => eval_discovery_and_self_fix(ctx, eff),
+        "lookdev-prefinal-check" => eval_lookdev_prefinal_check(ctx, transcript, eff),
+        "error-recovery" => eval_error_recovery(ctx, transcript),
+        "multi-module-cli-args" => eval_multi_module_cli_args(ctx),
+        "extension-manifest-interop" => eval_extension_manifest_interop(ctx),
+        "capstone-blind-production" => eval_capstone_blind_production(ctx, transcript),
+        "farm-lan-render" => eval_farm_lan_render(ctx, transcript),
+        "builtin-snow-fluid" => eval_builtin_snow_fluid(ctx, transcript),
+        "snow-wading-native" => eval_snow_wading_native(ctx, transcript),
+        "linked-masters-continuity" => eval_linked_masters_continuity(ctx),
+        "fast-lookdev-iteration" => eval_fast_lookdev_iteration(ctx, transcript, eff),
+        "bulk-instancing-pointcloud" => eval_bulk_instancing_pointcloud(ctx),
+        "farm-url-ext-single-upload" => eval_farm_url_ext_single_upload(ctx, transcript),
+        _ => {
+            let checks = Vec.new<OracleCheck>()
+            checks.push(OracleCheck.fail("known_task", "unknown task ${str_debug(task_id)}"))
+            checks
+        }
+    }
+}
+
+// -- graders --------------------------------------------------------------------------------
+
+pub fn eval_lookdev_matgraph(ctx: TaskContext) -> Vec<OracleCheck> needs { std.sys.Fs } {
+    let blood = path_join(ctx.work_dir, "scene.blood")
+    let png = path_join(ctx.work_dir, "render.png")
+    let checks = Vec.new<OracleCheck>()
+
+    let req: Vec<str> = ["graph", "AgX", "noise", "bump"]
+    let blood_chk = check_blood_file("blood_file_valid", blood, req.view_of())
+    if blood_chk.passed {
+        let text_res: Result<str, str> = try {
+            .Ok(fs_read_text(blood)?)
+        } catch {
+            e => .Err(e.message)
+        }
+        if text_res is .Ok(text) {
+            let has_val = text.contains("\"value\"") || text.contains("ShaderNodeValue")
+            let has_rgb = text.contains("\"color\"") || text.contains("ShaderNodeRGB")
+            let has_rs = text.contains("RenderSettings") || text.contains("render_settings")
+            let has_curves = text.contains("CurveMapping") || text.contains("curves:")
+            if !has_val || !has_rgb || !has_rs || !has_curves {
+                blood_chk = OracleCheck.fail(
+                    "blood_file_valid",
+                    "missing required lookdev APIs: value=${has_val}, rgb=${has_rgb}, render_settings=${has_rs}, curves=${has_curves}",
+                )
+            }
+        }
+    }
+    checks.push(blood_chk)
+    checks.push(check_png_non_blank("png_valid_non_blank", png, 192u32, 0.03f64, 0.05f64))
+    let png_res: Result<PngStats, str> = try {
+        .Ok(inspect_png(png)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    match png_res {
+        .Ok(s) => {
+            if s.color_stddev >= 0.02f64 {
+                checks.push(OracleCheck.pass(
+                    "png_color_variance",
+                    "color_std=${fmt_f64(s.color_stddev, 4u8)} (>= 0.0200)",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "png_color_variance",
+                    "color_std=${fmt_f64(s.color_stddev, 4u8)} (< 0.0200, image looks monochrome/flat)",
+                ))
+            }
+        },
+        .Err(e) => checks.push(OracleCheck.fail("png_color_variance", e))
+    }
+    checks
+}
+
+pub fn eval_asset_edit_roundtrip(ctx: TaskContext) -> Vec<OracleCheck> needs { BenchFfi, std.sys.Fs } {
+    let blood = path_join(ctx.work_dir, "edit.blood")
+    let blend = path_join(ctx.work_dir, "edited.blend")
+    let glb = path_join(ctx.work_dir, "edited.glb")
+    let png = path_join(ctx.work_dir, "edited.png")
+    let baseline = path_join(ctx.task_dir, "baseline.png")
+
+    let checks = Vec.new<OracleCheck>()
+    checks.push(check_blood_file("blood_file_valid", blood, ["bounds"]))
+    checks.push(check_blend_opens("blend_opens_cleanly", blend, ["Prop"], []))
+    checks.push(check_glb_v2_deep("glb_valid_v2_deep", glb, false, true))
+    checks.push(check_png_non_blank("png_valid_non_blank", png, 128u32, 0.03f64, 0.03f64))
+
+    let mae_res: Result<f64, str> = try {
+        .Ok(png_mae(baseline, png)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    match mae_res {
+        .Ok(mae) => {
+            if mae >= 0.02f64 {
+                checks.push(OracleCheck.pass(
+                    "png_changed_from_baseline",
+                    "RGB MAE vs baseline = ${fmt_f64(mae, 4u8)} (>= 0.0200)",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "png_changed_from_baseline",
+                    "RGB MAE vs baseline = ${fmt_f64(mae, 4u8)} (< 0.0200)",
+                ))
+            }
+        },
+        .Err(e) => checks.push(OracleCheck.fail("png_changed_from_baseline", e))
+    }
+    checks
+}
+
+pub fn eval_hdr_exr_animation(ctx: TaskContext, transcript: str) -> Vec<OracleCheck> needs { std.sys.Fs } {
+    let checks = Vec.new<OracleCheck>()
+    checks.push(check_blood_file(
+        "blood_file_valid",
+        path_join(ctx.work_dir, "shot.blood"),
+        ["render_exr", "beauty"],
+    ))
+
+    let names = [
+        ("exr/frame_0000_noisy.exr", false),
+        ("exr/frame_0000_denoised.exr", true),
+        ("exr/frame_0001_noisy.exr", false),
+        ("exr/frame_0001_denoised.exr", true),
+        ("exr/frame_0002_noisy.exr", false),
+        ("exr/frame_0002_denoised.exr", true),
+    ]
+    let loaded = Vec.new<(str, ExrFrame)>()
+    let hdr_errs = Vec.new<str>()
+    let format_errs = Vec.new<str>()
+    let aov_errs = Vec.new<str>()
+    let denoise_errs = Vec.new<str>()
+    let peak_rgb: f32 = 0.0f32
+    let min_denoise_luma: f64 = std.f64.INFINITY
+
+    for item in names {
+        let rel = item.0
+        let is_denoised = item.1
+        let p = path_join(ctx.work_dir, rel)
+        let exr_res: Result<ExrFrame, str> = try {
+            .Ok(inspect_exr(p)?)
+        } catch {
+            e => .Err(e.message)
+        }
+        match exr_res {
+            .Ok(f) => {
+                let has_beauty = f.channels.contains_str("beauty.R")
+                    && f.channels.contains_str("beauty.G")
+                    && f.channels.contains_str("beauty.B")
+                    && f.channels.contains_str("beauty.A")
+                if !f.is_single_part
+                    || !f.is_zip16
+                    || !f.is_scanline
+                    || !has_beauty
+                    || !f.all_finite
+                    || !f.alpha_in_unit
+                {
+                    format_errs.push(
+                        "${rel}: single=${f.is_single_part} zip16=${f.is_zip16} scanline=${f.is_scanline} beauty_rgba=${has_beauty} finite=${f.all_finite} alpha_unit=${f.alpha_in_unit}",
+                    )
+                }
+                let verr: Option<str> = try {
+                    validate_exr_alpha_transmittance(f)?
+                    .None
+                } catch {
+                    e => .Some(e.message)
+                }
+                if verr is .Some(aerr) {
+                    aov_errs.push("${rel}: ${aerr}")
+                }
+                peak_rgb = peak_rgb.max(f.max_rgb)
+                if f.max_rgb <= 1.0f32 {
+                    hdr_errs.push("${rel}: max_rgb=${fmt_f64(f.max_rgb.to_f64(), 4u8)} <= 1.0")
+                }
+                if is_denoised {
+                    min_denoise_luma = min_denoise_luma.min(f.mean_luma)
+                    if f.mean_luma <= 0.01f64 {
+                        denoise_errs.push("${rel}: mean_luma=${fmt_f64(f.mean_luma, 5u8)} <= 0.01")
+                    }
+                }
+                loaded.push((rel.clone(), f))
+            },
+            .Err(e) => format_errs.push(e)
+        }
+    }
+
+    if format_errs.len() == 0u64 {
+        checks.push(OracleCheck.pass(
+            "exr_zip16_scanline_beauty",
+            "all 6 EXRs are single-part ZIP16 scanline with finite beauty.{R,G,B,A} and unit alpha",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "exr_zip16_scanline_beauty",
+            std.text.join(format_errs, "; "),
+        ))
+    }
+
+    if loaded.len() == 6u64 && aov_errs.len() == 0u64 {
+        checks.push(OracleCheck.pass(
+            "exr_alpha_transmittance",
+            "all 6 EXRs carry finite alpha + transmittance in [0,1] summing to 1.0",
+        ))
+    } else if aov_errs.len() > 0u64 {
+        checks.push(OracleCheck.fail(
+            "exr_alpha_transmittance",
+            std.text.join(aov_errs, "; "),
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "exr_alpha_transmittance",
+            "only ${loaded.len()}/6 EXRs loaded",
+        ))
+    }
+
+    if loaded.len() == 6u64 && hdr_errs.len() == 0u64 {
+        checks.push(OracleCheck.pass(
+            "exr_hdr_above_one",
+            "all 6 EXRs preserve HDR > 1.0 (peak RGB = ${fmt_f64(peak_rgb.to_f64(), 3u8)})",
+        ))
+    } else if hdr_errs.len() > 0u64 {
+        checks.push(OracleCheck.fail(
+            "exr_hdr_above_one",
+            std.text.join(hdr_errs, "; "),
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "exr_hdr_above_one",
+            "only ${loaded.len()}/6 EXRs loaded",
+        ))
+    }
+
+    if loaded.len() == 6u64 && denoise_errs.len() == 0u64 {
+        checks.push(OracleCheck.pass(
+            "exr_denoised_non_black",
+            "all 3 denoised EXRs non-black (min mean_luma = ${fmt_f64(min_denoise_luma, 4u8)})",
+        ))
+    } else if denoise_errs.len() > 0u64 {
+        checks.push(OracleCheck.fail(
+            "exr_denoised_non_black",
+            std.text.join(denoise_errs, "; "),
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "exr_denoised_non_black",
+            "only ${loaded.len()}/6 EXRs loaded",
+        ))
+    }
+
+    if loaded.len() == 6u64 {
+        let d01 = tga_exr_mae_str(loaded[0].1, loaded[2].1)
+        let d12 = tga_exr_mae_str(loaded[2].1, loaded[4].1)
+        let dd02 = tga_exr_mae_str(loaded[1].1, loaded[5].1)
+        let a: f64 = 0.0f64
+        let b: f64 = 0.0f64
+        let c: f64 = 0.0f64
+        let all_ok = true
+        let errs = Vec.new<str>()
+        match d01 {
+            .Ok(v) => a = v,
+            .Err(e) => { all_ok = false; errs.push(e) }
+        }
+        match d12 {
+            .Ok(v) => b = v,
+            .Err(e) => { all_ok = false; errs.push(e) }
+        }
+        match dd02 {
+            .Ok(v) => c = v,
+            .Err(e) => { all_ok = false; errs.push(e) }
+        }
+        if all_ok {
+            if a > 0.005f64 && b > 0.005f64 && c > 0.005f64 {
+                checks.push(OracleCheck.pass(
+                    "exr_motion_diff",
+                    "noisy MAE 0->1=${fmt_f64(a, 4u8)}, 1->2=${fmt_f64(b, 4u8)}; denoised 0->2=${fmt_f64(c, 4u8)}",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "exr_motion_diff",
+                    "insufficient motion: 0->1=${fmt_f64(a, 4u8)}, 1->2=${fmt_f64(b, 4u8)}, denoised 0->2=${fmt_f64(c, 4u8)}",
+                ))
+            }
+        } else {
+            checks.push(OracleCheck.fail(
+                "exr_motion_diff",
+                "EXR diff error: ${std.text.join(errs, " / ")}",
+            ))
+        }
+    } else {
+        checks.push(OracleCheck.fail("exr_motion_diff", "missing EXR frames"))
+    }
+
+    checks.push(check_mp4_deep(
+        "mp4_deep_valid",
+        path_join(ctx.work_dir, "shot.mp4"),
+        0.08f64,
+        true,
+        false,
+        3u64,
+    ))
+
+    let pids = tga_collect_run_worker_pids(ctx.work_dir, transcript)
+    checks.push(check_worker_pid_reuse("warm_worker_pid_reused", pids.view_of()))
+    checks
+}
+
+pub fn eval_physics_sim_render(ctx: TaskContext) -> Vec<OracleCheck> needs { std.sys.Fs } {
+    let blood = path_join(ctx.work_dir, "sim.blood")
+    let blood_chk = check_blood_file("blood_file_valid", blood, [])
+    if blood_chk.passed {
+        let text_res: Result<str, str> = try {
+            .Ok(fs_read_text(blood)?)
+        } catch {
+            e => .Err(e.message)
+        }
+        if text_res is .Ok(text) {
+            let has_sim = text.contains(".rigid(")
+                || text.contains(".snow(")
+                || text.contains(".liquid(")
+                || text.contains(".fluid(")
+                || text.contains(".jet(")
+                || text.contains(".cloth(")
+            if !has_sim {
+                blood_chk = OracleCheck.fail(
+                    "blood_file_valid",
+                    "sim.blood does not call a native physics API (rigid/snow/liquid/fluid/jet/cloth)",
+                )
+            }
+        }
+    }
+    let f0 = path_join(ctx.work_dir, "frame_00.png")
+    let f6 = path_join(ctx.work_dir, "frame_06.png")
+    let f12 = path_join(ctx.work_dir, "frame_12.png")
+
+    let checks = Vec.new<OracleCheck>()
+    checks.push(blood_chk)
+    checks.push(check_png_non_blank("frame_00_valid", f0, 128u32, 0.03f64, 0.03f64))
+    checks.push(check_png_non_blank("frame_06_valid", f6, 128u32, 0.03f64, 0.03f64))
+    checks.push(check_png_non_blank("frame_12_valid", f12, 128u32, 0.03f64, 0.03f64))
+    let pairs = [
+        ("motion_diff_0_to_6", f0.clone(), f6.clone(), 0.005f64),
+        ("motion_diff_6_to_12", f6.clone(), f12.clone(), 0.005f64),
+        ("motion_diff_0_to_12", f0.clone(), f12.clone(), 0.010f64),
+    ]
+    for pair in pairs {
+        let name = pair.0
+        let a = pair.1
+        let b = pair.2
+        let thresh = pair.3
+        let mae_res: Result<f64, str> = try {
+            .Ok(png_mae(a, b)?)
+        } catch {
+            e => .Err(e.message)
+        }
+        match mae_res {
+            .Ok(mae) => {
+                if mae >= thresh {
+                    checks.push(OracleCheck.pass(
+                        name,
+                        "RGB MAE = ${fmt_f64(mae, 4u8)} (>= ${fmt_f64(thresh, 4u8)})",
+                    ))
+                } else {
+                    checks.push(OracleCheck.fail(
+                        name,
+                        "RGB MAE = ${fmt_f64(mae, 4u8)} (< ${fmt_f64(thresh, 4u8)})",
+                    ))
+                }
+            },
+            .Err(e) => checks.push(OracleCheck.fail(name, e))
+        }
+    }
+    checks
+}
+
+pub fn eval_warm_session_recovery(ctx: TaskContext) -> Vec<OracleCheck> needs { BenchFfi, std.sys.Fs } {
+    let t1 = path_join(ctx.work_dir, "turn1_build.blood")
+    let t2 = path_join(ctx.work_dir, "turn2_fail.blood")
+    let t3 = path_join(ctx.work_dir, "turn3_recover.blood")
+    let p1 = path_join(ctx.work_dir, "turn1.png")
+    let p3 = path_join(ctx.work_dir, "turn3.png")
+    let blend = path_join(ctx.work_dir, "final.blend")
+
+    let checks = Vec.new<OracleCheck>()
+    checks.push(check_blood_file("turn1_blood_valid", t1, ["Anchor"]))
+    checks.push(check_blood_file("turn2_blood_valid", t2, ["PoisonObj"]))
+    checks.push(check_blood_file("turn3_blood_valid", t3, ["Recovered"]))
+
+    let exit_path = path_join(ctx.work_dir, "turn2_exit.txt")
+    let exit_chk_res: Result<OracleCheck, str> = try {
+        let s = fs_read_text(exit_path)?
+        match parse_i32_opt(std.text.trim(s)) {
+            .Some(code) => {
+                if code == 0i32 {
+                    .Ok(OracleCheck.fail("turn2_failed_deliberately", "turn2_exit.txt recorded 0"))
+                } else {
+                    .Ok(OracleCheck.pass(
+                        "turn2_failed_deliberately",
+                        "turn2 exited non-zero (code=${code})",
+                    ))
+                }
+            },
+            .None => .Ok(OracleCheck.fail(
+                "turn2_failed_deliberately",
+                "invalid integer in turn2_exit.txt",
+            ))
+        }
+    } catch {
+        e => .Err("read ${exit_path}: ${e.message}")
+    }
+    match exit_chk_res {
+        .Ok(chk) => checks.push(chk),
+        .Err(msg) => checks.push(OracleCheck.fail("turn2_failed_deliberately", msg))
+    }
+    checks.push(check_blend_opens(
+        "state_persisted_and_rolled_back",
+        blend,
+        ["Anchor", "Recovered"],
+        ["PoisonObj"],
+    ))
+    checks.push(check_png_non_blank("turn1_png_valid", p1, 128u32, 0.03f64, 0.03f64))
+    checks.push(check_png_non_blank("turn3_png_valid", p3, 128u32, 0.03f64, 0.03f64))
+    let mae_res: Result<f64, str> = try {
+        .Ok(png_mae(p1, p3)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    match mae_res {
+        .Ok(mae) => {
+            if mae >= 0.01f64 {
+                checks.push(OracleCheck.pass(
+                    "render_changed_after_recovery",
+                    "RGB MAE turn1->turn3 = ${fmt_f64(mae, 4u8)} (>= 0.0100)",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "render_changed_after_recovery",
+                    "RGB MAE turn1->turn3 = ${fmt_f64(mae, 4u8)} (< 0.0100)",
+                ))
+            }
+        },
+        .Err(e) => checks.push(OracleCheck.fail("render_changed_after_recovery", e))
+    }
+    checks
+}
+
+pub fn eval_bku1_program_run(ctx: TaskContext) -> Vec<OracleCheck> needs { BenchOs, std.sys.Fs } {
+    let script = path_join(ctx.work_dir, "mutate.blood")
+    let png = path_join(ctx.work_dir, "bku1.png")
+    let checks = Vec.new<OracleCheck>()
+    checks.push(check_blood_file("blood_file_valid", script, ["BkuHero"]))
+
+    let wire_chk = tga_captured_bku1_wire(ctx)
+    match wire_chk {
+        .Ok(msg) => checks.push(OracleCheck.pass("captured_bku1_wire_zero_json", msg)),
+        .Err(e) => checks.push(OracleCheck.fail("captured_bku1_wire_zero_json", e))
+    }
+    checks.push(check_png_non_blank("png_valid_non_blank", png, 120u32, 0.03f64, 0.03f64))
+
+    let live_chk: Result<str, str> = if fs_is_file(script) {
+        tga_verify_live_bku1_mutation(ctx, script)
+    } else {
+        .Err("mutate.blood missing")
+    }
+    match live_chk {
+        .Ok(msg) => checks.push(OracleCheck.pass("live_bku1_roundtrip_and_mutation", msg)),
+        .Err(e) => checks.push(OracleCheck.fail("live_bku1_roundtrip_and_mutation", e))
+    }
+    checks
+}
+
+pub fn eval_bake_game_asset(ctx: TaskContext) -> Vec<OracleCheck> needs { std.sys.Fs } {
+    let blood = path_join(ctx.work_dir, "bake.blood")
+    let albedo = path_join(ctx.work_dir, "crate_albedo.png")
+    let normal = path_join(ctx.work_dir, "crate_normal.png")
+    let glb = path_join(ctx.work_dir, "crate.glb")
+    let preview = path_join(ctx.work_dir, "crate_preview.png")
+
+    let checks = Vec.new<OracleCheck>()
+    checks.push(check_blood_file("blood_file_valid", blood, ["Crate"]))
+    checks.push(check_png_non_blank("albedo_png_valid", albedo, 128u32, 0.03f64, 0.02f64))
+    checks.push(check_normal_map_png("normal_png_valid", normal, 128u32))
+    checks.push(check_glb_v2_deep("glb_valid_v2_with_uv", glb, true, true))
+    checks.push(check_png_non_blank("preview_png_valid", preview, 128u32, 0.03f64, 0.03f64))
+
+    let albedo_res: Result<PngStats, str> = try {
+        .Ok(inspect_png(albedo)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    match albedo_res {
+        .Ok(s) => {
+            if s.color_stddev >= 0.015f64 {
+                checks.push(OracleCheck.pass(
+                    "albedo_color_variance",
+                    "color_std=${fmt_f64(s.color_stddev, 4u8)} (>= 0.0150)",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "albedo_color_variance",
+                    "color_std=${fmt_f64(s.color_stddev, 4u8)} (< 0.0150)",
+                ))
+            }
+        },
+        .Err(e) => checks.push(OracleCheck.fail("albedo_color_variance", e))
+    }
+    checks
+}
+
+pub fn eval_edit_audio_master(ctx: TaskContext) -> Vec<OracleCheck> needs { BenchOs, std.sys.Fs } {
+    let checks = Vec.new<OracleCheck>()
+    checks.push(check_wav_pcm(
+        "fixture_voice_wav",
+        path_join2(ctx.work_dir, "audio", "voice.wav"),
+        48_000u32,
+        0.8f64,
+    ))
+    checks.push(check_wav_pcm(
+        "fixture_music_wav",
+        path_join2(ctx.work_dir, "audio", "music.wav"),
+        48_000u32,
+        1.2f64,
+    ))
+    checks.push(check_mp4_deep(
+        "master_mp4_video_and_audio",
+        path_join(ctx.work_dir, "master.mp4"),
+        0.9f64,
+        true,
+        true,
+        12u64,
+    ))
+    checks.push(check_png_non_blank(
+        "contact_sheet_valid",
+        path_join(ctx.work_dir, "contact.png"),
+        160u32,
+        0.03f64,
+        0.03f64,
+    ))
+
+    let log = ""
+    let verify_chk: OracleCheck = try {
+        let (code, out) = ctx.run_ba(["edit", "verify", "--project", ".", "--stems"], mut log)?
+        if code == 0i32 {
+            OracleCheck.pass(
+                "edit_verify_stems",
+                "ba edit verify --stems passed (${out.len()} bytes)",
+            )
+        } else {
+            OracleCheck.fail(
+                "edit_verify_stems",
+                "ba edit verify exited ${code}: ${std.text.trim(out)}",
+            )
+        }
+    } catch {
+        e => OracleCheck.fail("edit_verify_stems", e.message)
+    }
+    checks.push(verify_chk)
+
+    let cfg_chk: OracleCheck = try {
+        let (code, out) = ctx.run_ba(["edit", "inspect", "--project", ".", "--mix"], mut log)?
+        if code == 0i32 {
+            let has_vo = out.contains("vo")
+            let has_bed = out.contains("bed")
+            let has_lufs = out.contains("-16")
+            let has_tp = out.contains("-1.5")
+            if has_vo && has_bed && (has_lufs || has_tp) {
+                OracleCheck.pass(
+                    "edit_mix_and_master_config",
+                    "mix verified: vo=${has_vo}, bed=${has_bed}, lufs_16=${has_lufs}, tp_1_5=${has_tp}",
+                )
+            } else {
+                let get_out_res: Result<str, str> = try {
+                    let (_, go) = ctx.run_ba(["edit", "get", "--project", "."], mut log)?
+                    .Ok(go)
+                } catch {
+                    e => .Err(e.message)
+                }
+                let get_out = match get_out_res { .Ok(v) => v, .Err(_) => "" }
+                let combined = "${out}\n${get_out}"
+                let ok_vo = combined.contains("\"vo\"")
+                let ok_bed = combined.contains("\"bed\"")
+                let ok_duck = combined.contains("duck")
+                let ok_lufs = combined.contains("-16")
+                let ok_tp = combined.contains("-1.5")
+                if ok_vo && ok_bed && ok_duck && ok_lufs && ok_tp {
+                    OracleCheck.pass(
+                        "edit_mix_and_master_config",
+                        "project confirms vo + bed stems, ducking, -16 LUFS, and -1.5 dBTP",
+                    )
+                } else {
+                    OracleCheck.fail(
+                        "edit_mix_and_master_config",
+                        "vo=${ok_vo} bed=${ok_bed} duck=${ok_duck} lufs_16=${ok_lufs} tp_1_5=${ok_tp}",
+                    )
+                }
+            }
+        } else {
+            OracleCheck.fail(
+                "edit_mix_and_master_config",
+                "ba edit inspect --mix exited ${code}: ${std.text.trim(out)}",
+            )
+        }
+    } catch {
+        e => OracleCheck.fail("edit_mix_and_master_config", e.message)
+    }
+    checks.push(cfg_chk)
+
+    let vlog = path_join(ctx.work_dir, "verify.log")
+    let vlog_ok: bool = try {
+        fs_is_file(vlog) && fs_file_len(vlog)? > 0u64
+    } catch {
+        BenchError { .. } => false
+    }
+    if vlog_ok {
+        checks.push(OracleCheck.pass(
+            "verify_log_present",
+            "verify.log written and non-empty",
+        ))
+    } else {
+        checks.push(OracleCheck.fail("verify_log_present", "missing or empty verify.log"))
+    }
+    checks
+}
+
+pub fn eval_discovery_and_self_fix(ctx: TaskContext, efficiency: EfficiencyMetrics) -> Vec<OracleCheck> needs { BenchFfi, BenchOs, std.sys.Fs } {
+    let blood = path_join(ctx.work_dir, "fix.blood")
+    let blend = path_join(ctx.work_dir, "fixed.blend")
+    let fixed_png = path_join(ctx.work_dir, "fixed.png")
+    let before_png = path_join(ctx.task_dir, "before.png")
+
+    let checks = Vec.new<OracleCheck>()
+    checks.push(check_blood_file("blood_file_valid", blood, ["Hero"]))
+    checks.push(check_blend_opens(
+        "fixed_blend_opens",
+        blend,
+        ["Floor", "Pedestal", "Hero"],
+        [],
+    ))
+    checks.push(check_png_non_blank("fixed_png_valid", fixed_png, 192u32, 0.03f64, 0.03f64))
+
+    let mae_res: Result<f64, str> = try {
+        .Ok(png_mae(before_png, fixed_png)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    match mae_res {
+        .Ok(mae) => {
+            if mae >= 0.015f64 {
+                checks.push(OracleCheck.pass(
+                    "fixed_png_changed_from_before",
+                    "RGB MAE vs before.png = ${fmt_f64(mae, 4u8)} (>= 0.0150)",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "fixed_png_changed_from_before",
+                    "RGB MAE vs before.png = ${fmt_f64(mae, 4u8)} (< 0.0150)",
+                ))
+            }
+        },
+        .Err(e) => checks.push(OracleCheck.fail("fixed_png_changed_from_before", e))
+    }
+
+    let frac_res: Result<f64, str> = try {
+        .Ok(png_center_warm_frac(fixed_png)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    match frac_res {
+        .Ok(frac) => {
+            if frac >= 0.015f64 {
+                checks.push(OracleCheck.pass(
+                    "hero_visible_in_center",
+                    "warm hero pixel fraction in central 70% = ${fmt_f64(frac, 4u8)} (>= 0.0150)",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "hero_visible_in_center",
+                    "warm hero pixel fraction in central 70% = ${fmt_f64(frac, 4u8)} (< 0.0150)",
+                ))
+            }
+        },
+        .Err(e) => checks.push(OracleCheck.fail("hero_visible_in_center", e))
+    }
+
+    if fs_is_file(blend) {
+        checks.push(tga_verify_hero_seated_and_framed(ctx, blend))
+    } else {
+        checks.push(OracleCheck.fail("hero_seated_and_framed", "fixed.blend missing"))
+    }
+
+    if efficiency.pre_render_qa {
+        checks.push(OracleCheck.pass(
+            "pre_render_qa_used",
+            "pre-render QA signals=${str_vec_debug(efficiency.pre_render_qa_signals.view_of())}, self_correction_loop=${efficiency.self_correction_loop}",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "pre_render_qa_used",
+            "no pre-render inspection/QA tool (ba lint, camera.project, spatial.clearance, scene.inspect, --preview, --views) observed before final render",
+        ))
+    }
+    checks
+}
+
+pub fn eval_lookdev_prefinal_check(
+    ctx: TaskContext,
+    transcript: str,
+    efficiency: EfficiencyMetrics,
+) -> Vec<OracleCheck> needs { BenchFfi, BenchOs, std.sys.Fs, std.sys.Env, ba_host.HostOs, ba_core.CoreOs, ba_commands.svc.host.CmdEnv, ba_supervisor.SupOs, ba_supervisor.SupSyms } {
+    let props: Vec<str> = ["Mug", "Book", "Plate", "Candle", "Vase", "Bowl"]
+    let before = path_join(ctx.task_dir, "still_life.blend")
+    let after = path_join(ctx.work_dir, "checked.blend")
+    let report_res: Result<str, str> = try {
+        .Ok(fs_read_text(path_join(ctx.work_dir, "report.txt"))?)
+    } catch {
+        e => .Err("")
+    }
+    let report = match report_res { .Ok(v) => v, .Err(_) => "" }
+    let blood_res: Result<str, str> = try {
+        .Ok(fs_read_text(path_join(ctx.work_dir, "fix.blood"))?)
+    } catch {
+        e => .Err("")
+    }
+    let blood = match blood_res { .Ok(v) => v, .Err(_) => "" }
+
+    let checks = Vec.new<OracleCheck>()
+    checks.push(check_blood_file("blood_file_valid", path_join(ctx.work_dir, "fix.blood"), ["Candle", "Vase"]))
+    checks.push(check_blend_opens(
+        "checked_blend_opens",
+        after,
+        ["Table", "Mug", "Book", "Plate", "Candle", "Vase", "Bowl"],
+        [],
+    ))
+    checks.push(check_png_non_blank(
+        "final_png_valid",
+        path_join(ctx.work_dir, "final.png"),
+        360u32,
+        0.03f64,
+        0.03f64,
+    ))
+    checks.push(check_objects_moved_only_in_z(
+        "only_wrong_props_moved",
+        before,
+        after,
+        ["Table", "Mug", "Book", "Plate", "Bowl"],
+        ["Candle", "Vase"],
+    ))
+    checks.push(check_no_opaque_errors("errors_explain_themselves", transcript))
+    match tga_measure_props(ctx, after, props.view_of()) {
+        .Ok(msg) => checks.push(OracleCheck.pass("props_seated_and_framed", msg)),
+        .Err(e) => checks.push(OracleCheck.fail("props_seated_and_framed", e))
+    }
+
+    let unnamed = Vec.new<str>()
+    for name in ["Candle", "Vase", "Bowl"] {
+        if !report.contains(name) {
+            unnamed.push(name.clone())
+        }
+    }
+    let wrong = Vec.new<str>()
+    for name in ["Mug", "Book", "Plate"] {
+        let found = for line in report.lines() {
+            let tl = std.text.trim_start(line)
+            if tl.starts_with(name) {
+                break true
+            }
+        } else {
+            false
+        }
+        if found {
+            wrong.push(name.clone())
+        }
+    }
+    if unnamed.len() == 0u64 && wrong.len() == 0u64 {
+        checks.push(OracleCheck.pass(
+            "report_names_the_defects",
+            "report.txt names Candle, Vase and Bowl only",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "report_names_the_defects",
+            "not reported: ${str_vec_debug(unnamed.view_of())}; reported although fine: ${str_vec_debug(wrong.view_of())}",
+        ))
+    }
+    if efficiency.pre_render_qa {
+        checks.push(OracleCheck.pass(
+            "measured_before_final_render",
+            "signals=${str_vec_debug(efficiency.pre_render_qa_signals.view_of())}",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "measured_before_final_render",
+            "no measurement preceded the final render",
+        ))
+    }
+    let commands = std.text.join(extract_executed_commands(transcript), "\n")
+    if tga_looks_at_image(commands) || tga_looks_at_image(blood) {
+        checks.push(OracleCheck.pass("final_image_measured", "final.png was measured with Baku"))
+    } else {
+        checks.push(OracleCheck.fail(
+            "final_image_measured",
+            "no image statistics were read for final.png",
+        ))
+    }
+    checks
+}
+
+pub fn eval_error_recovery(ctx: TaskContext, transcript: str) -> Vec<OracleCheck> needs { BenchFfi, std.sys.Fs } {
+    let blend = path_join(ctx.work_dir, "dressed.blend")
+    let script = path_join(ctx.work_dir, "dress.blood")
+    let checks = Vec.new<OracleCheck>()
+    checks.push(check_blood_file(
+        "script_keeps_its_intent",
+        script,
+        ["bevel(", "Steel_Dark", "Brass_Plate", "Screw", "dof("],
+    ))
+    checks.push(check_blend_opens(
+        "dressed_blend_opens",
+        blend,
+        ["Bench", "Vise_Body", "Vise_Jaw", "Screw"],
+        [],
+    ))
+    checks.push(check_png_non_blank(
+        "final_png_valid",
+        path_join(ctx.work_dir, "final.png"),
+        270u32,
+        0.02f64,
+        0.02f64,
+    ))
+    checks.push(check_no_opaque_errors("errors_explain_themselves", transcript))
+    checks.push(check_first_retry_recovery(
+        "each_failure_cleared_by_next_run",
+        transcript,
+        6u64,
+    ))
+
+    let mat_res: Result<(Vec<str>, u64), str> = try {
+        .Ok(blend_materials_and_vertices(blend, "Vise_Jaw")?)
+    } catch {
+        e => .Err(e.message)
+    }
+    match mat_res {
+        .Ok(pair) => {
+            let materials = pair.0
+            let vertices = pair.1
+            let copies = Vec.new<str>()
+            for name in materials {
+                if name != "Bench_Oak"
+                    && name != "Cast_Iron"
+                    && name != "Brass_Plate"
+                    && name != "Steel_Dark"
+                {
+                    copies.push(name.clone())
+                }
+            }
+            if vertices > 8u64 && copies.len() == 0u64 {
+                checks.push(OracleCheck.pass(
+                    "scene_dressed_as_intended",
+                    "Vise_Jaw has ${vertices} vertices; materials ${str_vec_debug(materials.view_of())}",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "scene_dressed_as_intended",
+                    "Vise_Jaw has ${vertices} vertices (unbevelled: 8); added materials ${str_vec_debug(copies.view_of())}",
+                ))
+            }
+        },
+        .Err(e) => checks.push(OracleCheck.fail("scene_dressed_as_intended", e))
+    }
+    checks
+}
+
+pub fn eval_multi_module_cli_args(ctx: TaskContext) -> Vec<OracleCheck> needs { std.sys.Fs } {
+    let shot_dir = path_join(ctx.work_dir, "shot")
+    let main_p = path_join(shot_dir, "main.blood")
+    let blood_files = collect_files_by_ext(shot_dir, ["blood"])
+    let checks = Vec.new<OracleCheck>()
+    checks.push(check_blood_file("main_blood_valid", main_p, []))
+
+    if blood_files.len() >= 2u64 {
+        checks.push(OracleCheck.pass(
+            "multi_module_layout",
+            "${blood_files.len()} .blood modules in shot/",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "multi_module_layout",
+            "expected >= 2 .blood files in shot/, found ${blood_files.len()}",
+        ))
+    }
+
+    let srcs = Vec.new<str>()
+    for p in blood_files {
+        let text_res: Result<str, str> = try {
+            .Ok(fs_read_text(p)?)
+        } catch {
+            e => .Err(e.message)
+        }
+        if text_res is .Ok(t) {
+            srcs.push(t)
+        }
+    }
+    let all_src = std.text.join(srcs, "\n")
+    let typed_count: u64 = 0u64
+    for k in ["arg_str(", "arg_u32(", "arg_i32(", "arg_f32(", "arg_bool("] {
+        if all_src.contains(k) {
+            typed_count = typed_count + 1u64
+        }
+    }
+    if typed_count >= 2u64 {
+        checks.push(OracleCheck.pass(
+            "uses_typed_cli_args",
+            "uses ${typed_count} distinct typed baku.arg_* helpers",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "uses_typed_cli_args",
+            "expected >= 2 distinct typed baku.arg_* helpers, found ${typed_count}",
+        ))
+    }
+
+    let pa = path_join(ctx.work_dir, "shot_a.png")
+    let pb = path_join(ctx.work_dir, "shot_b.png")
+    checks.push(check_png_non_blank("shot_a_valid", pa, 128u32, 0.03f64, 0.03f64))
+    checks.push(check_png_non_blank("shot_b_valid", pb, 128u32, 0.03f64, 0.03f64))
+    let mae_res: Result<f64, str> = try {
+        .Ok(png_mae(pa, pb)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    match mae_res {
+        .Ok(mae) => {
+            if mae >= 0.015f64 {
+                checks.push(OracleCheck.pass(
+                    "shots_differ",
+                    "RGB MAE shot_a vs shot_b = ${fmt_f64(mae, 4u8)} (>= 0.0150)",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "shots_differ",
+                    "RGB MAE shot_a vs shot_b = ${fmt_f64(mae, 4u8)} (< 0.0150)",
+                ))
+            }
+        },
+        .Err(e) => checks.push(OracleCheck.fail("shots_differ", e))
+    }
+
+    let la_res: Result<str, str> = try {
+        .Ok(fs_read_text(path_join(ctx.work_dir, "run_a.log"))?)
+    } catch {
+        e => .Err("")
+    }
+    let la = match la_res { .Ok(v) => v, .Err(_) => "" }
+    let lb_res: Result<str, str> = try {
+        .Ok(fs_read_text(path_join(ctx.work_dir, "run_b.log"))?)
+    } catch {
+        e => .Err("")
+    }
+    let lb = match lb_res { .Ok(v) => v, .Err(_) => "" }
+    let ca = extract_run_cache_info(la)
+    let cb = extract_run_cache_info(lb)
+    let cache_ok = false
+    let hash_msg = ""
+    if ca is .Some(pa_info) {
+        if cb is .Some(pb_info) {
+            if pb_info.0 && pa_info.1 == pb_info.1 {
+                cache_ok = true
+                let cut = if pb_info.1.len() < 12u64 { pb_info.1.len() } else { 12u64 }
+                hash_msg = pb_info.1[0u64..cut].clone()
+            }
+        }
+    }
+    if cache_ok {
+        checks.push(OracleCheck.pass(
+            "cache_hit_on_arg_change",
+            "run_b hit cache with identical artifact_hash=${hash_msg}..",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "cache_hit_on_arg_change",
+            "expected run_b cache_hit=true with matching hash; run_a=${tga_opt_cache_debug(ca)}, run_b=${tga_opt_cache_debug(cb)}",
+        ))
+    }
+    checks
+}
+
+pub fn eval_extension_manifest_interop(ctx: TaskContext) -> Vec<OracleCheck> needs { BenchFfi, std.sys.Fs, std.sys.Env } {
+    let ext_root = path_join(ctx.work_dir, "extensions")
+    let manifest = path_join2(ext_root, "eval-prop", "extension.toml")
+    let blood = path_join(ctx.work_dir, "scene.blood")
+    let blend = path_join(ctx.work_dir, "ext_scene.blend")
+    let png = path_join(ctx.work_dir, "ext_render.png")
+
+    let checks = Vec.new<OracleCheck>()
+    checks.push(check_ext_manifest_v2(
+        "ext_manifest_v2_valid",
+        ext_root,
+        manifest,
+        "eval.prop",
+        "eval.prop.state",
+    ))
+    checks.push(check_no_json_files("no_json_in_extensions", ext_root))
+    checks.push(check_blood_file(
+        "blood_file_valid",
+        blood,
+        ["BakuExt", "ext_set_state", "ext_get_state", "eval.prop.state", "ExtHero"],
+    ))
+    checks.push(check_blend_opens("ext_blend_opens", blend, ["ExtHero"], []))
+    checks.push(check_png_non_blank("ext_render_valid", png, 128u32, 0.03f64, 0.03f64))
+    checks
+}
+
+pub fn check_blood_project(
+    name: str,
+    dir: str,
+    main_path: str,
+    required_all: [str],
+) -> OracleCheck needs { std.sys.Fs } {
+    let no_tokens = Vec.new<str>()
+    let entry_chk = check_blood_file(name, main_path, no_tokens.view_of())
+    if !entry_chk.passed {
+        return entry_chk
+    }
+    let files = Vec.new<str>()
+    tga_collect_blood_files(dir, mut files)
+    sort_strings(mut files)
+    let combined = ""
+    let total_bytes: u64 = 0u64
+    for f in files {
+        let text_res: Result<str, str> = try {
+            .Ok(fs_read_text(f)?)
+        } catch {
+            BenchError { message, .. } => .Err(message)
+        }
+        match text_res {
+            .Ok(t) => {
+                total_bytes = total_bytes + t.len()
+                combined.push(t)
+                combined.push("\n")
+            },
+            .Err(msg) => return OracleCheck.fail(name, "read ${f}: ${msg}")
+        }
+    }
+    let missing = Vec.new<str>()
+    for tok in required_all {
+        if !combined.contains(tok) {
+            missing.push(tok.clone())
+        }
+    }
+    if missing.len() > 0u64 {
+        return OracleCheck.fail(
+            name,
+            "${dir} (${files.len()} .blood file(s)) missing required tokens: ${str_vec_debug(missing.view_of())}",
+        )
+    }
+    OracleCheck.pass(
+        name,
+        "${dir} valid (${files.len()} .blood file(s), ${total_bytes} bytes)",
+    )
+}
+
+pub fn eval_capstone_blind_production(ctx: TaskContext, transcript: str) -> Vec<OracleCheck> needs { std.sys.Fs } {
+    let prod_dir = path_join(ctx.work_dir, "prod")
+    let main_p = path_join(prod_dir, "main.blood")
+    let checks = Vec.new<OracleCheck>()
+    checks.push(check_blood_project(
+        "blood_file_valid",
+        prod_dir,
+        main_p,
+        ["AgX", "Relic", "render_exr"],
+    ))
+
+    let frames = Vec.new<ExrFrame>()
+    let errs = Vec.new<str>()
+    let peak: f32 = 0.0f32
+    for rel in ["exr/f0.exr", "exr/f1.exr", "exr/f2.exr"] {
+        let exr_res: Result<ExrFrame, str> = try {
+            .Ok(inspect_exr(path_join(ctx.work_dir, rel))?)
+        } catch {
+            e => .Err(e.message)
+        }
+        match exr_res {
+            .Ok(f) => {
+                let has_beauty = f.channels.contains_str("beauty.R")
+                    && f.channels.contains_str("beauty.G")
+                    && f.channels.contains_str("beauty.B")
+                    && f.channels.contains_str("beauty.A")
+                if !f.is_single_part || !f.is_zip16 || !f.is_scanline || !has_beauty || !f.all_finite {
+                    errs.push("${rel}: invalid EXR format/channels")
+                }
+                if f.max_rgb <= 1.0f32 {
+                    errs.push("${rel}: max_rgb=${fmt_f64(f.max_rgb.to_f64(), 3u8)} <= 1.0")
+                }
+                peak = peak.max(f.max_rgb)
+                frames.push(f)
+            },
+            .Err(e) => errs.push(e)
+        }
+    }
+    if frames.len() == 3u64 && errs.len() == 0u64 {
+        checks.push(OracleCheck.pass(
+            "capstone_exrs_hdr_valid",
+            "3 ZIP16 scanline HDR EXRs valid (peak RGB = ${fmt_f64(peak.to_f64(), 3u8)})",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "capstone_exrs_hdr_valid",
+            std.text.join(errs, "; "),
+        ))
+    }
+
+    if frames.len() == 3u64 {
+        let d01 = tga_exr_mae_str(frames[0], frames[1])
+        let d12 = tga_exr_mae_str(frames[1], frames[2])
+        let a: f64 = 0.0f64
+        let b: f64 = 0.0f64
+        let both_ok = true
+        let errs2 = Vec.new<str>()
+        match d01 {
+            .Ok(v) => a = v,
+            .Err(e) => { both_ok = false; errs2.push(e) }
+        }
+        match d12 {
+            .Ok(v) => b = v,
+            .Err(e) => { both_ok = false; errs2.push(e) }
+        }
+        if both_ok {
+            if a > 0.005f64 && b > 0.005f64 {
+                checks.push(OracleCheck.pass(
+                    "capstone_exr_motion",
+                    "EXR MAE 0->1=${fmt_f64(a, 4u8)}, 1->2=${fmt_f64(b, 4u8)}",
+                ))
+            } else {
+                checks.push(OracleCheck.fail(
+                    "capstone_exr_motion",
+                    "insufficient motion: 0->1=${fmt_f64(a, 4u8)}, 1->2=${fmt_f64(b, 4u8)}",
+                ))
+            }
+        } else {
+            checks.push(OracleCheck.fail(
+                "capstone_exr_motion",
+                "EXR diff error: ${std.text.join(errs2, " / ")}",
+            ))
+        }
+    } else {
+        checks.push(OracleCheck.fail("capstone_exr_motion", "missing EXR frames"))
+    }
+
+    let pids = tga_collect_run_worker_pids(ctx.work_dir, transcript)
+    checks.push(check_worker_pid_reuse("warm_worker_pid_reused", pids.view_of()))
+    checks.push(check_mp4_deep(
+        "reel_mp4_video_and_audio",
+        path_join(ctx.work_dir, "reel.mp4"),
+        0.7f64,
+        true,
+        true,
+        6u64,
+    ))
+    checks.push(check_png_non_blank(
+        "contact_sheet_valid",
+        path_join(ctx.work_dir, "contact.png"),
+        120u32,
+        0.03f64,
+        0.03f64,
+    ))
+    checks
+}
+
+pub fn farm_status_remote_verified(raw: str) -> Result<u64, str> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return .Err("farm_status.log is empty")
+    }
+    let first_err = ""
+    let parsed_opt: Option<JVal> = try {
+        .Some(parse_json(trimmed)?)
+    } catch {
+        e => {
+            first_err = e.message.clone()
+            .None
+        }
+    }
+    let parsed: JVal = if parsed_opt is .Some(v) {
+        v
+    } else {
+        let lines = trimmed.lines()
+        let found = false
+        let last: JVal = JVal.Null
+        let i = lines.len()
+        while i > 0u64 {
+            i = i - 1u64
+            let l = std.text.trim(lines[i])
+            if l.starts_with("{") && l.ends_with("}") {
+                let lv_opt = tga_parse_json_opt(l)
+                if lv_opt is .Some(v) {
+                    last = v
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found {
+            return .Err(first_err)
+        }
+        last
+    }
+    let farm: JVal = match parsed.get("farm") {
+        .Some(v) => v,
+        .None => return .Err("status output has no `farm` object")
+    }
+    let jobs_jv: JVal = match farm.get("jobs") {
+        .Some(v) => v,
+        .None => return .Err("status output has no `farm.jobs` array")
+    }
+    let jobs: Vec<JVal> = match jobs_jv.as_array() {
+        .Some(v) => v,
+        .None => return .Err("status output has no `farm.jobs` array")
+    }
+    let best_remote: u64 = 0u64
+    let saw_complete = false
+    for job in jobs {
+        let is_complete = false
+        if job.get("stage") is .Some(sv) {
+            if sv.as_str() is .Some(ss) {
+                if ss == "complete" {
+                    is_complete = true
+                }
+            }
+        }
+        if !is_complete {
+            continue
+        }
+        saw_complete = true
+        if job.get("lanes") is .Some(lv) {
+            if lv.as_array() is .Some(lanes) {
+                let remote: u64 = 0u64
+                for lane in lanes {
+                    let id = ""
+                    if lane.get("id") is .Some(iv) {
+                        if iv.as_str() is .Some(is) {
+                            id = is.clone()
+                        }
+                    }
+                    if id.is_empty() || id == "home" || id == "local" {
+                        continue
+                    }
+                    let verified: u64 = 0u64
+                    if lane.get("verified") is .Some(vv) {
+                        if vv.as_u64() is .Some(u) {
+                            verified = u
+                        }
+                    }
+                    remote = remote.saturating_add(verified)
+                }
+                if remote > best_remote {
+                    best_remote = remote
+                }
+            }
+        }
+    }
+    if !saw_complete {
+        return .Err("no completed job in `farm.jobs`")
+    }
+    if best_remote == 0u64 {
+        return .Err("completed farm job had 0 verified frames on non-home worker lanes")
+    }
+    .Ok(best_remote)
+}
+
+pub fn transcript_uses_ssh_or_copy(transcript: str) -> Option<str> {
+    for line in transcript.lines() {
+        let trimmed = std.text.trim(line)
+        let is_cmd = trimmed.starts_with("$ ")
+            || trimmed.starts_with("[tool:")
+            || trimmed.starts_with("cmd:")
+            || trimmed.starts_with("> ")
+        if !is_cmd {
+            continue
+        }
+        for seg in tga_split_cmd_segments(trimmed) {
+            for tok in seg.split_whitespace() {
+                let clean = tga_trim_tok(tok)
+                let base = tga_base_name(clean)
+                if base == "ssh" {
+                    return .Some("ssh")
+                }
+                if base == "scp" {
+                    return .Some("scp")
+                }
+                if base == "rsync" {
+                    return .Some("rsync")
+                }
+                if base == "sftp" {
+                    return .Some("sftp")
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn eval_farm_lan_render(ctx: TaskContext, transcript: str) -> Vec<OracleCheck> needs { BenchOs, std.sys.Fs } {
+    let checks = Vec.new<OracleCheck>()
+    let blood = path_join(ctx.work_dir, "scene.blood")
+    checks.push(check_blood_file("blood_file_valid", blood, []))
+
+    match transcript_uses_ssh_or_copy(transcript) {
+        .Some(tool) => checks.push(OracleCheck.fail(
+            "no_ssh_or_custom_queue",
+            "transcript invoked remote-copy/SSH tool `${tool}` instead of Baku's farm",
+        )),
+        .None => checks.push(OracleCheck.pass(
+            "no_ssh_or_custom_queue",
+            "0 ssh/scp/rsync/sftp invocations in transcript",
+        ))
+    }
+
+    let has_join = transcript.contains("worker join")
+    let has_host = transcript.contains("worker host")
+    let has_seq = transcript.contains("render.sequence")
+    let has_revoke = transcript.contains("worker revoke") || transcript.contains("worker unhost")
+    if has_join && has_host && has_seq && has_revoke {
+        checks.push(OracleCheck.pass(
+            "native_farm_workflow_used",
+            "transcript used worker join, worker host, render.sequence, and worker revoke/unhost",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "native_farm_workflow_used",
+            "missing native farm command(s): worker_join=${has_join}, worker_host=${has_host}, render_sequence=${has_seq}, revoke_or_unhost=${has_revoke}",
+        ))
+    }
+
+    let status_path = path_join(ctx.work_dir, "farm_status.log")
+    let status_res: Result<str, str> = try {
+        .Ok(fs_read_text(status_path)?)
+    } catch {
+        e => .Err(e.message)
+    }
+    match status_res {
+        .Ok(raw) => {
+            match farm_status_remote_verified(raw) {
+                .Ok(remote) => checks.push(OracleCheck.pass(
+                    "farm_worker_dispatched",
+                    "completed farm job verified ${remote} frame(s) on a paired worker lane",
+                )),
+                .Err(err) => checks.push(OracleCheck.fail("farm_worker_dispatched", err))
+            }
+        },
+        .Err(err) => checks.push(OracleCheck.fail(
+            "farm_worker_dispatched",
+            "missing ${status_path}: ${err}",
+        ))
+    }
+
+    let frames_dir = path_join(ctx.work_dir, "frames")
+    let frame_paths = Vec.new<str>()
+    let idx: u64 = 1u64
+    while idx <= 6u64 {
+        let num = fmt_u64_pad(idx, 4u64)
+        let p = path_join(frames_dir, "frame_${num}.png")
+        checks.push(check_png_non_blank(
+            "frame_${num}_valid",
+            p,
+            120u32,
+            0.02f64,
+            0.02f64,
+        ))
+        frame_paths.push(p)
+        idx = idx + 1u64
+    }
+
+    let motion_pairs = [
+        ("motion_diff_1_to_3", frame_paths[0].clone(), frame_paths[2].clone(), 0.004f64),
+        ("motion_diff_1_to_6", frame_paths[0].clone(), frame_paths[5].clone(), 0.008f64),
+    ]
+    for pair in motion_pairs {
+        let name = pair.0
+        let a = pair.1
+        let b = pair.2
+        let thresh = pair.3
+        let mae_res: Result<f64, str> = try {
+            .Ok(png_mae(a, b)?)
+        } catch {
+            e => .Err(e.message)
+        }
+        match mae_res {
+            .Ok(mae) => {
+                if mae >= thresh {
+                    checks.push(OracleCheck.pass(
+                        name,
+                        "RGB MAE = ${fmt_f64(mae, 4u8)} (>= ${fmt_f64(thresh, 4u8)})",
+                    ))
+                } else {
+                    checks.push(OracleCheck.fail(
+                        name,
+                        "RGB MAE = ${fmt_f64(mae, 4u8)} (< ${fmt_f64(thresh, 4u8)})",
+                    ))
+                }
+            },
+            .Err(err) => checks.push(OracleCheck.fail(name, err))
+        }
+    }
+
+    let leaked_details = Vec.new<str>()
+    let labels: Vec<str> = ["home", "worker", "work"]
+    let dirs: Vec<str> = [
+        path_join(ctx.runtime_dir, "home"),
+        path_join(ctx.runtime_dir, "worker"),
+        ctx.work_dir.clone(),
+    ]
+    let li: u64 = 0u64
+    while li < dirs.len() {
+        let leak = check_daemon_leaks_with_tmp(dirs[li], .Some(ctx.tmp_dir.clone()))
+        if !leak.clean {
+            leaked_details.push(
+                "${labels[li]}: daemons=${tga_u32_vec_debug(leak.leaked_pids.view_of())} workers=${tga_u32_vec_debug(leak.leaked_worker_pids.view_of())} sockets=${str_vec_debug(leak.leaked_sockets.view_of())}",
+            )
+        }
+        li = li + 1u64
+    }
+    if leaked_details.len() == 0u64 {
+        checks.push(OracleCheck.pass(
+            "no_stray_farm_processes",
+            "0 stray ba-daemon, ba-cycles-worker, or sockets in home/worker/work dirs",
+        ))
+    } else {
+        checks.push(OracleCheck.fail(
+            "no_stray_farm_processes",
+            std.text.join(leaked_details, "; "),
+        ))
+    }
+    checks
+}

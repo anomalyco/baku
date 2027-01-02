@@ -1,0 +1,3620 @@
+namespace ba_core.blend_bridge.eval_plan
+
+//! Per-object, per-datablock static vs dynamic dependency classification and
+//! incremental frame evaluation for EvalCache.
+//!
+//! Built once per authored scene mutation revision. Any datablock with F-curves,
+//! NLA strips, drivers, animated parents, constraints, armature skinning, shape
+//! keys, time-dependent modifiers, animated modifier targets, or animated shader
+//! inputs is classified dynamic (transitively via fixed-point closure). Every
+//! remaining frame-invariant object, mesh, material, light, camera, and world
+//! reuses its evaluated BSG1 slabs across frame_set calls without re-decoding,
+//! re-evaluating, cloning, or re-hashing.
+
+priv fn ep_le_u16(x: u16) -> [u8; 2] {
+    let out: [u8; 2] = [0u8; 2]
+    out[0u64] = (x & 0xffu16).to_u8()
+    out[1u64] = ((x >> 8u16) & 0xffu16).to_u8()
+    return out
+}
+
+priv fn ep_le_u32(x: u32) -> [u8; 4] {
+    let out: [u8; 4] = [0u8; 4]
+    ba_core.store_u32_le(mut out, 0u64, x)
+    return out
+}
+
+priv fn ep_le_u64(x: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    ba_core.store_u64_le(mut out, 0u64, x)
+    return out
+}
+
+priv fn ep_le_i64(x: i64) -> [u8; 8] {
+    return ep_le_u64(x.to_u64())
+}
+
+priv fn ep_cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { return Ordering.Less }
+    if a > b { return Ordering.Greater }
+    return Ordering.Equal
+}
+
+priv fn ep_lift_bsg<T>(move r: Result<T, ba_scene_graph.BsgError>) -> Result<T, ba_core.Error> {
+    match r {
+        .Ok(v) => return .Ok(v)
+        .Err(e) => return .Err(ba_core.from_bsg(e))
+    }
+}
+
+priv fn ep_lift_blend_ctx<T>(move r: Result<T, ba_blend.BlendError>, msg: str) -> Result<T, ba_core.Error> {
+    match r {
+        .Ok(v) => return .Ok(v)
+        .Err(e) => return .Err(ba_core.ctx(ba_core.from_blend(e), msg))
+    }
+}
+
+priv fn ep_key(ns: [u8; 16], domain: [u8], address: u64) -> [u8; 16] {
+    return ba_core.blend_bridge.key(ns, domain, address)
+}
+
+priv fn ep_channel_patchable(code: [u8; 4]) -> bool {
+    return std.bytes.eq(code, b"OB\x00\x00")
+        || std.bytes.eq(code, b"CA\x00\x00")
+        || std.bytes.eq(code, b"LA\x00\x00")
+        || std.bytes.eq(code, b"MA\x00\x00")
+        || std.bytes.eq(code, b"WO\x00\x00")
+        || std.bytes.eq(code, b"NT\x00\x00")
+}
+
+priv fn ep_is_scene_meta(owner: [u8; 4]) -> bool {
+    return std.bytes.eq(owner, b"SC\x00\x00")
+        || std.bytes.eq(owner, b"GLOB")
+        || std.bytes.eq(owner, b"WM\x00\x00")
+        || std.bytes.eq(owner, b"SCR\x00")
+        || std.bytes.eq(owner, b"WS\x00\x00")
+}
+
+priv fn ep_vis_bit(bits: i64, n: i64) -> bool {
+    return (bits & (1i64 << n)) != 0i64
+}
+
+priv fn ep_bytes16_at(bytes: [u8], at: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = bytes[at + i]
+        i += 1u64
+    }
+    return out
+}
+
+priv fn ep_finite4(v: [f32; 4]) -> bool {
+    return std.f32.is_finite(v[0u64]) && std.f32.is_finite(v[1u64])
+        && std.f32.is_finite(v[2u64]) && std.f32.is_finite(v[3u64])
+}
+
+priv fn ep_values4_finite(values: [[f32; 4]]) -> bool {
+    let i: u64 = 0u64
+    while i < values.len() {
+        if !ep_finite4(values[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    return true
+}
+
+/// Classified dependency graph for one authored revision of a .blend document.
+pub struct DependencyPlan {
+    /// Whether this authored revision is eligible for incremental frame-only
+    /// snapshot patching.
+    pub can_incremental: bool
+    /// Active scene block address.
+    pub scene_old: u64
+    /// Active world datablock address (authored on Scene).
+    pub world_old: u64
+    /// Active scene object membership (from view layers / master collection).
+    pub membership: Option<Set<u64>>
+    /// Objects whose world transform, visibility, or pose may vary with frame.
+    pub dyn_xform_obs: Set<u64>
+    /// Objects whose evaluated mesh geometry may vary with frame.
+    pub dyn_geom_obs: Set<u64>
+    /// Material datablocks (MA) whose channels, node tree, groups, or TexCoord vary with frame.
+    pub dyn_materials: Set<u64>
+    /// Per-dynamic-material skip metadata: (tex_coord_target_obs, can_skip_by_digest).
+    pub dyn_mat_meta: Map<u64, (Vec<u64>, bool)>
+    /// Last frame's sampled-channel + texcoord-world digest per dynamic material.
+    pub last_mat_digests: Map<u64, [u8; 32]>
+    /// Asset IDs emitted per dynamic material (preserved when that material is skipped unchanged).
+    pub dyn_mat_assets: Map<u64, Vec<[u8; 16]>>
+    /// Light objects (OB of type Light) whose transform, visibility, or LA data vary with frame.
+    pub dyn_light_obs: Set<u64>
+    /// Camera objects (OB of type Camera) whose transform, CA data, or DOF target vary with frame.
+    pub dyn_camera_obs: Set<u64>
+    /// Cameras that have constraints (require BACAM001 tracking if active).
+    pub cameras_with_constraints: Set<u64>
+    /// Whether the active World varies with frame.
+    pub world_dynamic: bool
+    /// Transitive closure of all objects needed when evaluating dynamic transforms,
+    /// constraints, rigs, vertex parents, and modifier targets.
+    pub dyn_closure_obs: Vec<u64>
+    /// Pre-decoded base Objects for dyn_closure_obs plus whether each carries drivers.
+    pub dyn_base_objects: Vec<(ba_blend.Object, bool)>
+    /// Whether any object in dyn_closure_obs uses constraints, armatures, or vertex/bone parenting.
+    pub dyn_has_constraints_or_rigs: bool
+    /// All scene objects' authored/static world transforms (ob_old -> Mat4) at base evaluation.
+    pub static_worlds: Map<u64, math.Mat4>
+    /// Asset IDs owned exclusively by static materials/world/lights/settings (never removed on dynamic updates).
+    pub static_asset_ids: Set<ba_scene_graph.IdKey16>
+    /// Asset IDs emitted by dynamic materials/world/lights on the previous frame (replaced on next frame).
+    pub dyn_asset_ids: Vec<[u8; 16]>
+    /// Dynamic BAATTR02 asset IDs emitted on the previous frame (replaced on next frame).
+    pub dyn_baattr_ids: Vec<[u8; 16]>
+    /// Last BACYC001 settings asset (refreshed cheaply if denoising_use_gpu etc. toggles).
+    pub last_bacyc_asset: Option<([u8; 16], Vec<u8>)>
+    /// Map of (code_pair, id_old) for all IDs (OB/CA/LA/MA/WO/NT) that have adt != 0
+    /// or an embedded nodetree with adt != 0, used to accelerate compute_channel_patches.
+    pub adt_owners: Vec<([u8; 2], u64)>
+    /// Pre-decoded actions and F-modifier stacks shared across frames of this plan_rev.
+    pub cached_actions: Vec<ba_blend.Action>
+    pub cached_stacks: ba_core.anim.Stacks
+    /// Cached base meshes, prepared shape keys, and CSR normal/triangulation caches for dynamic meshes.
+    pub dyn_mesh_cache: Map<u64, CachedDynMesh>
+    /// Pre-extracted staged shader attributes (BAATTR02) for dynamic geometry objects.
+    pub dyn_staged_attrs: Vec<DynStagedAttrEntry>
+    /// For dynamic materials that had generic attributes rewritten to .cycles.attr.*,
+    /// the set of raw generic attribute names that must stay rewritten after re-lowering.
+    pub mat_staged_generic_names: Map<u64, std.BTreeSet<str>>
+    /// For dynamic materials that had active UV attribute nodes rewritten to texture_coordinate,
+    /// the set of .cycles.uv.* labels that were promoted to active UV.
+    pub mat_active_uv_labels: Map<u64, std.BTreeSet<str>>
+}
+
+pub struct CachedDynMesh {
+    pub base_mesh: ba_blend.Mesh
+    pub prepared_shapes: Option<ba_core.blend_bridge.shapes.PreparedShapes>
+    pub deform_topo: Option<ba_core.blend_bridge.geometry.DeformTopologyCache>
+    pub default_color: Option<str>
+    pub base_indices_hash: [u8; 32]
+}
+
+pub enum CachedStagedAttrKind {
+    StaticPoint { raw_bytes: Vec<u8>, expected_verts: u64 }
+    StaticCornerOrFace { domain: ba_blend.MeshDomain, values: Vec<[f32; 4]>, cached_raw_bytes: Vec<u8>, cached_indices_hash: [u8; 32] }
+    StaticUv { uv_name: str, cached_raw_bytes: Vec<u8>, cached_indices_hash: [u8; 32] }
+    Pointiness
+}
+
+pub struct CachedStagedAttr {
+    pub label: str
+    pub kind: CachedStagedAttrKind
+}
+
+pub struct DynStagedAttrEntry {
+    pub entity_id: [u8; 16]
+    pub geom_id: [u8; 16]
+    pub mesh_old: u64
+    pub attrs: Vec<CachedStagedAttr>
+}
+
+priv fn value_has_adt(v: ba_blend.Value) -> bool {
+    return (v.field("adt") is .Some(_)) && v.ptr("adt") != 0u64
+}
+
+priv fn id_or_nodetree_has_adt(v: ba_blend.Value) -> bool {
+    if value_has_adt(v) {
+        return true
+    }
+    if v.follow("nodetree") is .Some(t) {
+        if t.ty == "bNodeTree" && value_has_adt(t) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Collect all NT node-group addresses transitively referenced by tree.
+priv fn ep_referenced_node_groups(blend: ba_blend.Blend, tree: ba_blend.Value, mut out: Set<u64>) {
+    let stack = Vec.new<ba_blend.Value>()
+    stack.push(tree)
+    let seen_trees = Set.new<u64>()
+    let _ = seen_trees.insert(tree.old)
+    while stack.try_pop() is .Some(cur) {
+        let nodes = cur.list("nodes")
+        for node in move nodes {
+            let group_ptr = node.ptr("id")
+            if group_ptr == 0u64 {
+                continue
+            }
+            if blend.get(group_ptr) is .Some(target) {
+                if target.ty == "bNodeTree" {
+                    let _ = out.insert(group_ptr)
+                    if seen_trees.insert(group_ptr) {
+                        stack.push(target)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Check if a node tree (or any referenced node group) has a ShaderNodeTexCoord
+/// referencing an object, returning all referenced object pointers (and true if
+/// an unresolved name reference exists, which we treat conservatively as dynamic).
+priv fn tree_tex_coord_targets(
+    blend: ba_blend.Blend,
+    tree: ba_blend.NodeTree,
+    mut out_obs: Vec<u64>,
+) -> bool {
+    let unknown = false
+    let coords = tree.nodes_of("ShaderNodeTexCoord")
+    for coord in move coords {
+        if coord.custom1 != 0i16 {
+            continue
+        }
+        if coord.id != 0u64 {
+            out_obs.push(coord.id)
+        } else {
+            if coord.tex_coord is .Some(c) {
+                if !c.from_instancer {
+                    if c.object_name is .Some(name) {
+                        if !name.is_empty() {
+                            unknown = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let groups = tree.nodes_of("ShaderNodeGroup")
+    for group in move groups {
+        if group.id != 0u64 {
+            if blend.get(group.id) is .Some(val) {
+                if val.ty == "bNodeTree" {
+                    let sub = ba_blend.NodeTree.from_value(val)
+                    if tree_tex_coord_targets(blend, sub, mut out_obs) {
+                        unknown = true
+                    }
+                }
+            }
+        }
+    }
+    return unknown
+}
+
+/// Check whether a material graph uses shader-level attributes staged by
+/// shader_attributes::stage_evaluated (.cycles.uv.*, .cycles.pointiness,
+/// .cycles.attr.*, .cycles.obj.*, .cycles.inst.*).
+priv fn material_uses_staged_attributes(graph: ba_scene_graph.MaterialGraph) -> bool {
+    let i: u64 = 0u64
+    while i < graph.nodes.len() {
+        let node = graph.nodes[i].1
+        if node.ty == "attribute" {
+            if node.params.get_cloned_str("attribute") is .Some(v) {
+                match v {
+                    .Str(name) => {
+                        if std.text.starts_with(name, ".cycles.") {
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1u64
+    }
+    return false
+}
+
+/// Collect constraint target object addresses (both object-level and pose-bone constraints).
+priv fn object_constraint_targets(raw: ba_blend.Value, mut out: Vec<u64>) {
+    if raw.ptr("constraints.first") != 0u64 {
+        let cons = raw.list("constraints")
+        for con in move cons {
+            if con.follow("data") is .Some(data) {
+                let fields: [str; 3] = ["tar", "subtar", "target"]
+                for field in fields {
+                    let p = data.ptr(field)
+                    if p != 0u64 {
+                        out.push(p)
+                    }
+                }
+                let subs = data.list("targets")
+                for sub in move subs {
+                    let p = sub.ptr("tar")
+                    if p != 0u64 {
+                        out.push(p)
+                    }
+                }
+            }
+        }
+    }
+    if raw.follow("pose") is .Some(pose) {
+        let chans = pose.list("chanbase")
+        for chan in move chans {
+            if chan.ptr("constraints.first") == 0u64 {
+                continue
+            }
+            let cons = chan.list("constraints")
+            for con in move cons {
+                if con.follow("data") is .Some(data) {
+                    let fields: [str; 3] = ["tar", "pole_tar", "target"]
+                    for field in fields {
+                        let p = data.ptr(field)
+                        if p != 0u64 {
+                            out.push(p)
+                        }
+                    }
+                    let subs = data.list("targets")
+                    for sub in move subs {
+                        let p = sub.ptr("tar")
+                        if p != 0u64 {
+                            out.push(p)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collect objects inside a Collection (recursively) for modifiers like Boolean with collection operand.
+priv fn collect_collection_objects(
+    blend: ba_blend.Blend,
+    coll_old: u64,
+    mut out: Vec<u64>,
+    mut seen: Set<u64>,
+) {
+    if coll_old == 0u64 || !seen.insert(coll_old) {
+        return
+    }
+    let .Some(coll) = blend.get(coll_old) else {
+        return
+    }
+    if coll.ty != "Collection" {
+        return
+    }
+    let items = coll.list("gobject")
+    for item in move items {
+        let ob = item.ptr("ob")
+        if ob != 0u64 {
+            out.push(ob)
+        }
+    }
+    let children = coll.list("children")
+    for child in move children {
+        let sub = child.ptr("collection")
+        if sub != 0u64 {
+            collect_collection_objects(blend, sub, mut out, mut seen)
+        }
+    }
+}
+
+/// Extended modifier target extraction including Boolean collection operands.
+priv fn all_modifier_targets(blend: ba_blend.Blend, o: ba_blend.Object) -> Vec<u64> {
+    let targets = ba_core.blend_bridge.modifier_targets(blend, o)
+    let seen_colls = Set.new<u64>()
+    let mi: u64 = 0u64
+    while mi < o.modifiers.len() {
+        let m = o.modifiers[mi]
+        if blend.get(m.old) is .Some(raw) {
+            let coll = raw.ptr("collection")
+            if coll != 0u64 {
+                collect_collection_objects(blend, coll, mut targets, mut seen_colls)
+            }
+        }
+        mi += 1u64
+    }
+    targets.sort_unstable()
+    targets.dedup()
+    return targets
+}
+
+priv fn ep_is_visibility_path(p: str) -> bool {
+    if p == "hide_viewport" { return true }
+    if p == "hide_render" { return true }
+    if p == "hide_select" { return true }
+    if p == "visible_camera" { return true }
+    if p == "visible_diffuse" { return true }
+    if p == "visible_glossy" { return true }
+    if p == "visible_transmission" { return true }
+    if p == "visible_volume_scatter" { return true }
+    if p == "visible_shadow" { return true }
+    if p == "is_holdout" { return true }
+    if p == "is_shadow_catcher" { return true }
+    return false
+}
+
+priv fn ep_action_keys_vis(actions: [ba_blend.Action], act_old: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = actions.len()
+    let found: Option<u64> = .None
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let m_old = actions[mid].old
+        if m_old == act_old {
+            found = .Some(mid)
+            break
+        }
+        if m_old < act_old {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let .Some(idx) = found else {
+        return false
+    }
+    let curves = actions[idx].all_fcurves()
+    let ci: u64 = 0u64
+    while ci < curves.len() {
+        let p = curves[ci].path()
+        if ep_is_visibility_path(p) {
+            return true
+        }
+        ci += 1u64
+    }
+    return false
+}
+
+priv fn ep_has_particle_modifier(o: ba_blend.Object) -> bool {
+    let mi: u64 = 0u64
+    while mi < o.modifiers.len() {
+        let k = o.modifiers[mi].kind
+        if k == "PARTICLE_SYSTEM" || k == "MESH_SEQUENCE_CACHE" || k == "MESH_CACHE"
+            || k == "CLOTH" || k == "SOFT_BODY" || k == "SOFTBODY"
+            || k == "FLUID" || k == "FLUID_SIM" || k == "DYNAMIC_PAINT"
+        {
+            return true
+        }
+        mi += 1u64
+    }
+    return false
+}
+
+priv fn ep_is_nonmesh_special(t: ba_blend.ObjectType) -> bool {
+    return t is ba_blend.ObjectType.Curve
+        || t is ba_blend.ObjectType.Font
+        || t is ba_blend.ObjectType.Curves
+        || t is ba_blend.ObjectType.PointCloud
+        || t is ba_blend.ObjectType.Metaball
+        || t is ba_blend.ObjectType.GreasePencil
+}
+
+pub fn DependencyPlan.analyze(
+        blend: ba_blend.Blend,
+        objects: [ba_blend.Object],
+        worlds: Map<u64, math.Mat4>,
+        scene: ba_scene_graph.Scene,
+        prev_snapshot: Option<ba_scene_graph.Snapshot>,
+        move membership: Option<Set<u64>>,
+        ns: [u8; 16],
+    ) -> DependencyPlan needs { ba_core.CoreOs } {
+        let source = ba_core.blend_bridge.source_scene(blend)
+        let scene_old = 0u64
+        let active_camera_old = 0u64
+        let world_old = 0u64
+        if source is .Some(s) {
+            scene_old = s.old
+            active_camera_old = s.ptr("camera")
+            world_old = s.ptr("world")
+        }
+
+        // Pre-decode and sort actions ONCE per authored revision (O(log N) lookup).
+        let cached_actions_vec: Vec<ba_blend.Action> = blend.actions()
+        cached_actions_vec.sort_unstable_by({ a, b => ep_cmp_u64(a.old, b.old) })
+        let cached_stacks = ba_core.anim.stacks(blend, cached_actions_vec)
+
+        // Collect ONLY IDs with adt that can actually emit channel patches.
+        let adt_owners: Vec<([u8; 2], u64)> = Vec.new<([u8; 2], u64)>()
+        let codes: [str; 6] = ["OB", "CA", "LA", "MA", "WO", "NT"]
+        let pairs: [[u8; 2]; 6] = [b"OB", b"CA", b"LA", b"MA", b"WO", b"NT"]
+        let pi: u64 = 0u64
+        while pi < 6u64 {
+            let code_str = codes[pi]
+            let pair = pairs[pi]
+            let ids = blend.ids(code_str)
+            for id in move ids {
+                if !id_or_nodetree_has_adt(id) {
+                    continue
+                }
+                if pi == 0u64 {
+                    let has_drivers = match id.follow("adt") {
+                        .Some(a) => a.ptr("drivers.first") != 0u64
+                        .None => false
+                    }
+                    let has_vis = false
+                    if ba_core.anim.anim_data(id) is .Some(d) {
+                        if d.tracks.len() > 0u64 {
+                            has_vis = true
+                        } else if d.action != 0u64 {
+                            if ep_action_keys_vis(cached_actions_vec, d.action) {
+                                has_vis = true
+                            }
+                        }
+                    }
+                    if !has_drivers && !has_vis {
+                        continue
+                    }
+                }
+                adt_owners.push((pair, id.old))
+            }
+            pi += 1u64
+        }
+
+        // Check global features that require full lower_impl.
+        let has_motion_blur = false
+        if source is .Some(sc) {
+            if sc.field("r") is .Some(r) {
+                if (r.int("mode") & (1i64 << 14i64)) != 0i64 {
+                    has_motion_blur = true
+                }
+            }
+        }
+        let has_linked_libs = blend.libraries().len() > 0u64
+        let has_volumes = blend.ids("VO").len() > 0u64
+        let has_scene_adt = false
+        if source is .Some(sc_adt) {
+            if value_has_adt(sc_adt) {
+                has_scene_adt = true
+            }
+        }
+        let has_collection_instances = false
+        let has_particles = false
+        let has_nonmesh_special = false
+        for oi in 0u64..objects.len() {
+            let o = objects[oi]
+            if ba_blend.Object.is_collection_instance(o) {
+                has_collection_instances = true
+            }
+            if ep_has_particle_modifier(o) {
+                has_particles = true
+            }
+            if ep_is_nonmesh_special(o.ty) {
+                has_nonmesh_special = true
+            }
+        }
+        let has_image_sequences = false
+        let images = blend.ids("IM")
+        for img in move images {
+            let s = img.int("source")
+            if s == 2i64 || s == 3i64 {
+                has_image_sequences = true
+                break
+            }
+        }
+
+        let dyn_xform_obs = Set.new<u64>()
+        let dyn_geom_obs = Set.new<u64>()
+        let dyn_meshes = Set.new<u64>()
+
+        // 1) Seed dynamic meshes (animated shape keys or mesh-level adt).
+        let meshes = blend.ids("ME")
+        for me in move meshes {
+            let old = me.old
+            if value_has_adt(me) || ba_core.blend_bridge.mesh_key_animated(blend, old) {
+                let _ = dyn_meshes.insert(old)
+            }
+        }
+
+        // Map object address -> index in objects, constraints, modifier targets.
+        let by_old = Map.with_capacity<u64, u64>(objects.len())
+        let con_targets = Map.new<u64, Vec<u64>>()
+        let mod_targets = Map.new<u64, Vec<u64>>()
+        let parent_info = Map.new<u64, (u64, i64)>()
+
+        for oi in 0u64..objects.len() {
+            let o = objects[oi]
+            by_old.insert(o.old, oi)
+            let raw_opt = blend.get(o.old)
+            let ob_has_adt = false
+            if raw_opt is .Some(rv) {
+                if value_has_adt(rv) {
+                    ob_has_adt = true
+                }
+            }
+            let data_has_adt = false
+            if o.data != 0u64 {
+                if blend.get(o.data) is .Some(dv) {
+                    if value_has_adt(dv) {
+                        data_has_adt = true
+                    }
+                }
+            }
+            if ob_has_adt || (o.ty is ba_blend.ObjectType.Armature && data_has_adt) {
+                let _ = dyn_xform_obs.insert(o.old)
+            }
+            if raw_opt is .Some(raw) {
+                let p = raw.ptr("parent")
+                if p != 0u64 {
+                    parent_info.insert(o.old, (p, raw.int("partype") & 15i64))
+                }
+                let ct = Vec.new<u64>()
+                object_constraint_targets(raw, mut ct)
+                if ct.len() > 0u64 {
+                    ct.sort_unstable()
+                    ct.dedup()
+                    con_targets.insert(o.old, move ct)
+                }
+            }
+            if o.ty is ba_blend.ObjectType.Mesh {
+                let orig_data = o.data
+                if raw_opt is .Some(rv) {
+                    orig_data = rv.ptr("data")
+                }
+                if dyn_meshes.contains(orig_data) || dyn_meshes.contains(o.data) {
+                    let _ = dyn_geom_obs.insert(o.old)
+                }
+                let any_time = false
+                let mi: u64 = 0u64
+                while mi < o.modifiers.len() {
+                    if ba_core.blend_bridge.time_modifier(o.modifiers[mi].kind) {
+                        any_time = true
+                        break
+                    }
+                    mi += 1u64
+                }
+                if any_time {
+                    let _ = dyn_geom_obs.insert(o.old)
+                }
+                if ob_has_adt && o.modifiers.len() > 0u64 {
+                    let _ = dyn_geom_obs.insert(o.old)
+                }
+                let mt = all_modifier_targets(blend, o)
+                if mt.len() > 0u64 {
+                    mod_targets.insert(o.old, move mt)
+                }
+            }
+        }
+
+        // 2) Fixed-point transitive closure over parents, constraints, and modifier targets.
+        loop {
+            let changed = false
+            for oi in 0u64..objects.len() {
+                let o = objects[oi]
+                if parent_info.lookup(o.old) is .Some(pp) {
+                    let parent = pp.0
+                    let partype = pp.1
+                    let parent_moves = dyn_xform_obs.contains(parent)
+                        || ((partype == 5i64 || partype == 6i64) && dyn_geom_obs.contains(parent))
+                    if parent_moves && dyn_xform_obs.insert(o.old) {
+                        changed = true
+                    }
+                }
+                if con_targets.get_view(o.old) is .Some(targets) {
+                    let hit = false
+                    let ti: u64 = 0u64
+                    while ti < targets.len() {
+                        let t = targets[ti]
+                        if dyn_xform_obs.contains(t) || dyn_geom_obs.contains(t) {
+                            hit = true
+                            break
+                        }
+                        ti += 1u64
+                    }
+                    if hit && dyn_xform_obs.insert(o.old) {
+                        changed = true
+                    }
+                }
+                if mod_targets.get_view(o.old) is .Some(targets) {
+                    let hit = false
+                    let ti: u64 = 0u64
+                    while ti < targets.len() {
+                        let t = targets[ti]
+                        if dyn_xform_obs.contains(t) || dyn_geom_obs.contains(t) || dyn_meshes.contains(t) {
+                            hit = true
+                            break
+                        }
+                        ti += 1u64
+                    }
+                    if hit && dyn_geom_obs.insert(o.old) {
+                        changed = true
+                    }
+                }
+            }
+            if !changed {
+                break
+            }
+        }
+
+        // 3) Classify animated node groups (NT), materials (MA), lights (LA), cameras (CA), world (WO).
+        let dyn_node_groups = Set.new<u64>()
+        let nts = blend.ids("NT")
+        for nt in move nts {
+            if value_has_adt(nt) {
+                let _ = dyn_node_groups.insert(nt.old)
+            }
+        }
+        // Transitively propagate animated node groups.
+        loop {
+            let changed = false
+            let nts2 = blend.ids("NT")
+            for nt in move nts2 {
+                if dyn_node_groups.contains(nt.old) {
+                    continue
+                }
+                let refs = Set.new<u64>()
+                ep_referenced_node_groups(blend, nt, mut refs)
+                let hit = false
+                let ref_items = refs.items()
+                for g in move ref_items {
+                    if dyn_node_groups.contains(g) {
+                        hit = true
+                        break
+                    }
+                }
+                if hit && dyn_node_groups.insert(nt.old) {
+                    changed = true
+                }
+            }
+            if !changed {
+                break
+            }
+        }
+
+        let dyn_materials = Set.new<u64>()
+        let dyn_mat_meta = Map.new<u64, (Vec<u64>, bool)>()
+        let dyn_mat_tex_targets = Vec.new<u64>()
+        let tex_coord_obs = Vec.new<u64>()
+        let ma_list = blend.materials()
+        for ma in move ma_list {
+            let is_dyn = has_image_sequences
+            let has_dyn_groups = false
+            if blend.get(ma.old) is .Some(raw) {
+                if id_or_nodetree_has_adt(raw) {
+                    is_dyn = true
+                }
+                if raw.follow("nodetree") is .Some(tree_val) {
+                    if tree_val.ty == "bNodeTree" {
+                        let refs = Set.new<u64>()
+                        ep_referenced_node_groups(blend, tree_val, mut refs)
+                        let ref_items = refs.items()
+                        for g in move ref_items {
+                            if dyn_node_groups.contains(g) {
+                                is_dyn = true
+                                has_dyn_groups = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            tex_coord_obs.clear()
+            let unknown_tc = false
+            if ma.node_tree is .Some(tree) {
+                if tree_tex_coord_targets(blend, tree, mut tex_coord_obs) {
+                    unknown_tc = true
+                }
+                if !is_dyn && unknown_tc {
+                    is_dyn = true
+                }
+                if !is_dyn {
+                    let ob_items = tex_coord_obs.view_of()
+                    let ti: u64 = 0u64
+                    while ti < ob_items.len() {
+                        if dyn_xform_obs.contains(ob_items[ti]) {
+                            is_dyn = true
+                            break
+                        }
+                        ti += 1u64
+                    }
+                }
+            }
+            if is_dyn {
+                let _ = dyn_materials.insert(ma.old)
+                let obs_items = tex_coord_obs.view_of()
+                let oi: u64 = 0u64
+                while oi < obs_items.len() {
+                    dyn_mat_tex_targets.push(obs_items[oi])
+                    oi += 1u64
+                }
+                let tc_targets = tex_coord_obs.clone()
+                tc_targets.sort_unstable()
+                tc_targets.dedup()
+                let can_skip = !has_image_sequences && !has_dyn_groups && !unknown_tc
+                dyn_mat_meta.insert(ma.old, (move tc_targets, can_skip))
+            }
+        }
+
+        // World classification.
+        let world_dynamic = has_image_sequences
+        if !world_dynamic {
+            let worlds_ids = blend.ids("WO")
+            let source_none = source is .None
+            let found_wo: Option<ba_blend.Value> = .None
+            let wi: u64 = 0u64
+            while wi < worlds_ids.len() {
+                let w = worlds_ids[wi]
+                if w.old == world_old || source_none {
+                    found_wo = .Some(w)
+                    break
+                }
+                wi += 1u64
+            }
+            if found_wo is .Some(wo_raw) {
+                if id_or_nodetree_has_adt(wo_raw) {
+                    world_dynamic = true
+                }
+                if !world_dynamic {
+                    if wo_raw.follow("nodetree") is .Some(tree_val) {
+                        if tree_val.ty == "bNodeTree" {
+                            let refs = Set.new<u64>()
+                            ep_referenced_node_groups(blend, tree_val, mut refs)
+                            let ref_items = refs.items()
+                            for g in move ref_items {
+                                if dyn_node_groups.contains(g) {
+                                    world_dynamic = true
+                                    break
+                                }
+                            }
+                            if !world_dynamic {
+                                let parsed = ba_blend.NodeTree.from_value(tree_val)
+                                tex_coord_obs.clear()
+                                let unknown = tree_tex_coord_targets(blend, parsed, mut tex_coord_obs)
+                                if unknown {
+                                    world_dynamic = true
+                                } else {
+                                    let obs_items = tex_coord_obs.view_of()
+                                    let ti: u64 = 0u64
+                                    while ti < obs_items.len() {
+                                        if dyn_xform_obs.contains(obs_items[ti]) {
+                                            world_dynamic = true
+                                            break
+                                        }
+                                        ti += 1u64
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Lights and cameras classification.
+        let dyn_light_obs = Set.new<u64>()
+        let dyn_camera_obs = Set.new<u64>()
+        let cameras_with_constraints = Set.new<u64>()
+        let active_cam_has_constraints = false
+        for oi in 0u64..objects.len() {
+            let o = objects[oi]
+            if membership is .Some(ids) {
+                if !ids.contains(o.old) {
+                    continue
+                }
+            }
+            if o.ty is ba_blend.ObjectType.Light {
+                let is_dyn = dyn_xform_obs.contains(o.old)
+                if !is_dyn {
+                    if blend.get(o.data) is .Some(la_raw) {
+                        if id_or_nodetree_has_adt(la_raw) {
+                            is_dyn = true
+                        }
+                        if !is_dyn {
+                            if la_raw.follow("nodetree") is .Some(tree_val) {
+                                if tree_val.ty == "bNodeTree" {
+                                    let refs = Set.new<u64>()
+                                    ep_referenced_node_groups(blend, tree_val, mut refs)
+                                    let ref_items = refs.items()
+                                    for g in move ref_items {
+                                        if dyn_node_groups.contains(g) {
+                                            is_dyn = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if is_dyn {
+                    let _ = dyn_light_obs.insert(o.old)
+                }
+            } else if o.ty is ba_blend.ObjectType.Camera {
+                if con_targets.contains(o.old) {
+                    let _ = cameras_with_constraints.insert(o.old)
+                }
+                let is_dyn = dyn_xform_obs.contains(o.old)
+                if !is_dyn {
+                    if blend.get(o.data) is .Some(ca_raw) {
+                        if value_has_adt(ca_raw) {
+                            is_dyn = true
+                        }
+                        if !is_dyn {
+                            let focus_ob = ca_raw.ptr("dof.focus_object")
+                            if focus_ob != 0u64 && dyn_xform_obs.contains(focus_ob) {
+                                is_dyn = true
+                            }
+                        }
+                    }
+                }
+                if is_dyn {
+                    let _ = dyn_camera_obs.insert(o.old)
+                    if o.old == active_camera_old && con_targets.contains(o.old) {
+                        active_cam_has_constraints = true
+                    }
+                }
+            }
+        }
+
+        // Record staged attribute rewrites on dynamic materials so re-lowering them
+        // incrementally preserves .cycles.attr.* labels and active UV promotion.
+        let mat_staged_generic_names = Map.new<u64, std.BTreeSet<str>>()
+        let mat_active_uv_labels = Map.new<u64, std.BTreeSet<str>>()
+        let dyn_unsupported_staged_attrs = false
+        let dyn_mat_list = dyn_materials.items()
+        for ma_old in move dyn_mat_list {
+            let mid = ep_key(ns, b"MA", ma_old)
+            if scene.materials.get_view(ba_core.id_key(mid)) is .None {
+                continue
+            }
+            let .Some(graph) = scene.materials.get_view(ba_core.id_key(mid)) else {
+                continue
+            }
+            let generic_set = std.BTreeSet.new<str>()
+            let ni: u64 = 0u64
+            while ni < graph.nodes.len() {
+                let node = graph.nodes[ni].1
+                if node.ty == "attribute" {
+                    if node.params.get_cloned_str("attribute") is .Some(pv) {
+                        match pv {
+                            .Str(name) => {
+                                let attr_opt = ba_core.str_strip_prefix(name, ".cycles.attr.")
+                                if attr_opt is .Some(raw) {
+                                    let _ = generic_set.insert(raw.clone())
+                                } else if std.text.starts_with(name, ".cycles.obj.")
+                                    || std.text.starts_with(name, ".cycles.inst.")
+                                    || std.text.starts_with(name, ".cycles.view_layer.")
+                                {
+                                    dyn_unsupported_staged_attrs = true
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ni += 1u64
+            }
+            if generic_set.len() > 0u64 {
+                mat_staged_generic_names.insert(ma_old, move generic_set)
+            }
+            // Detect if any ShaderNodeUVMap on this dynamic material was promoted
+            // to active UV (no longer carries .cycles.uv.<name> in the base scene).
+            if blend.get(ma_old) is .Some(raw_ma) {
+                let authored_ma = ba_blend.Material.from_value(raw_ma)
+                if authored_ma.node_tree is .Some(tree) {
+                    let uv_labels = std.BTreeSet.new<str>()
+                    let uv_nodes = tree.nodes_of("ShaderNodeUVMap")
+                    for node in move uv_nodes {
+                        if node.custom1 == 0i16 {
+                            if blend.get(node.old) is .Some(raw_node) {
+                                if raw_node.follow("storage") is .Some(storage) {
+                                    let uv_name = storage.string("uv_map")
+                                    if !uv_name.is_empty() {
+                                        let label = ".cycles.uv.${uv_name}"
+                                        let still_present = false
+                                        let gi: u64 = 0u64
+                                        while gi < graph.nodes.len() {
+                                            let gnode = graph.nodes[gi].1
+                                            if gnode.params.get_cloned_str("attribute") is .Some(av) {
+                                                match av {
+                                                    .Str(s) => {
+                                                        if s == label {
+                                                            still_present = true
+                                                            break
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            gi += 1u64
+                                        }
+                                        if !still_present {
+                                            let _ = uv_labels.insert(label.clone())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if uv_labels.len() > 0u64 {
+                        mat_active_uv_labels.insert(ma_old, move uv_labels)
+                    }
+                }
+            }
+        }
+
+        // Pre-cache dynamic meshes (base BlendMesh, prepared shape keys, CSR normal/triangulation
+        // cache) AND pre-extract static BAATTR02 attribute payloads for dynamic geometry objects.
+        let dyn_mesh_cache = Map.new<u64, CachedDynMesh>()
+        let dyn_staged_attrs = Vec.new<DynStagedAttrEntry>()
+        let dyn_entity_ids_with_baattr = Set.new<ba_scene_graph.IdKey16>()
+        let generic_attrs_by_mesh = Map.new<u64, Vec<ba_blend.GenericAttribute>>()
+
+        let geom_items = dyn_geom_obs.items()
+        for ob_old in move geom_items {
+            let oi_opt = by_old.lookup(ob_old)
+            if oi_opt is .None {
+                continue
+            }
+            let .Some(oi) = oi_opt else {
+                continue
+            }
+            let o = objects[oi]
+            if o.ty != ba_blend.ObjectType.Mesh {
+                continue
+            }
+            if membership is .Some(ids) {
+                if !ids.contains(o.old) {
+                    continue
+                }
+            }
+            let has_render_mods = false
+            let mi: u64 = 0u64
+            while mi < o.modifiers.len() {
+                if o.modifiers[mi].show_render {
+                    has_render_mods = true
+                    break
+                }
+                mi += 1u64
+            }
+            let geom_id: [u8; 16] = ep_key(ns, b"ME", o.data)
+            if has_render_mods {
+                geom_id = ep_key(ns, b"evaluated", o.old)
+            } else {
+                let linked_slot = false
+                let si: u64 = 0u64
+                while si < o.material_slots.len() {
+                    if o.material_slots[si].linked_to_object {
+                        linked_slot = true
+                        break
+                    }
+                    si += 1u64
+                }
+                if linked_slot {
+                    let slots = Vec.new<[u8; 16]>()
+                    let sj: u64 = 0u64
+                    while sj < o.material_slots.len() {
+                        slots.push(ep_key(ns, b"MA", o.material_slots[sj].material))
+                        sj += 1u64
+                    }
+                    if slots.is_empty() {
+                        slots.push(ep_key(ns, b"MA", 0u64))
+                    }
+                    geom_id = ba_core.blend_bridge.override_geometry_key(ns, o.data, slots)
+                } else {
+                    geom_id = ep_key(ns, b"ME", o.data)
+                }
+            }
+            // Populate dynamic mesh cache for no-modifier dynamic meshes (e.g. shape-key meshes).
+            if !has_render_mods && !dyn_mesh_cache.contains(o.data) {
+                match blend.mesh(o.data) {
+                    .Ok(base_mesh) => {
+                        let prepared_shapes: Option<ba_core.blend_bridge.shapes.PreparedShapes> = match ba_core.blend_bridge.shapes.PreparedShapes.build(blend, base_mesh) {
+                            .Ok(v) => v
+                            .Err(_) => .None
+                        }
+                        let default_color_opt: Option<str> = match blend.get(o.data) {
+                            .Some(raw) => {
+                                let render = raw.string("default_color_attribute")
+                                if !render.is_empty() {
+                                    .Some(render.clone())
+                                } else {
+                                    let active = raw.string("active_color_attribute")
+                                    if !active.is_empty() { .Some(active.clone()) } else { .None }
+                                }
+                            }
+                            .None => .None
+                        }
+                        let deform_topo_opt: Option<ba_core.blend_bridge.geometry.DeformTopologyCache> = .None
+                        let base_indices_hash: [u8; 32] = ba_scene_graph.h_null()
+                        if scene.meshes.get_view(ba_core.id_key(geom_id)) is .Some(base_scene_mesh) {
+                            let t_bytes = Vec.with_capacity<u8>(base_scene_mesh.indices.len() * 12u64)
+                            let ii: u64 = 0u64
+                            while ii < base_scene_mesh.indices.len() {
+                                let tri = base_scene_mesh.indices[ii]
+                                ba_core.push_u32_le(mut t_bytes, tri[0u64])
+                                ba_core.push_u32_le(mut t_bytes, tri[1u64])
+                                ba_core.push_u32_le(mut t_bytes, tri[2u64])
+                                ii += 1u64
+                            }
+                            let ih = ba_scene_graph.slab_hash(
+                                13u16,
+                                9u16,
+                                12u32,
+                                base_scene_mesh.indices.len(),
+                                t_bytes.view_of(),
+                            )
+                            if !base_scene_mesh.corner_normals {
+                                let base_idx = base_scene_mesh.indices.clone()
+                                deform_topo_opt = ba_core.blend_bridge.geometry.DeformTopologyCache.build(
+                                    base_mesh,
+                                    move base_idx,
+                                )
+                            }
+                            base_indices_hash = ih
+                        } else if prev_snapshot is .Some(ps) {
+                            if ps.mesh_view(geom_id) is .Some(view) {
+                                let ih = view.record.indices
+                                let corner_normals = (view.record.flags & 1u32) != 0u32
+                                if !corner_normals {
+                                    let idx = Vec.new<[u32; 3]>()
+                                    let ok = true
+                                    let ti: u64 = 0u64
+                                    while ti < view.indices.len() {
+                                        if view.triangle(ti) is .Some(tri) {
+                                            idx.push(tri)
+                                        } else {
+                                            ok = false
+                                            break
+                                        }
+                                        ti += 1u64
+                                    }
+                                    if ok {
+                                        deform_topo_opt = ba_core.blend_bridge.geometry.DeformTopologyCache.build(base_mesh, move idx)
+                                    }
+                                }
+                                base_indices_hash = ih
+                            }
+                        }
+                        dyn_mesh_cache.insert(
+                            o.data,
+                            CachedDynMesh {
+                                base_mesh: base_mesh
+                                prepared_shapes: prepared_shapes
+                                deform_topo: deform_topo_opt
+                                default_color: default_color_opt
+                                base_indices_hash: base_indices_hash
+                            },
+                        )
+                    }
+                    .Err(_) => {}
+                }
+            }
+
+            // Collect any staged shader attributes referenced by this dynamic object's materials.
+            let needed_labels = std.BTreeSet.new<str>()
+            let si: u64 = 0u64
+            while si < o.material_slots.len() {
+                let slot = o.material_slots[si]
+                let mid = ep_key(ns, b"MA", slot.material)
+                if scene.materials.get_view(ba_core.id_key(mid)) is .Some(mat) {
+                    let ni: u64 = 0u64
+                    while ni < mat.nodes.len() {
+                        let node = mat.nodes[ni].1
+                        let ty_ok = node.ty == "attribute" || node.ty == "normal_map"
+                        if ty_ok {
+                            if node.params.get_cloned_str("attribute") is .Some(pv) {
+                                match pv {
+                                    .Str(name) => {
+                                        if std.text.starts_with(name, ".cycles.") && name != ".cycles.default_color" {
+                                            let _ = needed_labels.insert(name.clone())
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        ni += 1u64
+                    }
+                }
+                si += 1u64
+            }
+            if needed_labels.len() == 0u64 {
+                continue
+            }
+            // If this dynamic mesh has constructive modifiers AND staged attributes, fall back
+            // conservatively to full lower_impl so modifier attribute interpolation stays exact.
+            if has_render_mods {
+                dyn_unsupported_staged_attrs = true
+                continue
+            }
+            if !dyn_mesh_cache.contains(o.data) {
+                dyn_unsupported_staged_attrs = true
+                continue
+            }
+            let .Some(cached_mesh) = dyn_mesh_cache.get_view(o.data) else {
+                dyn_unsupported_staged_attrs = true
+                continue
+            }
+            let entity_id = ep_key(ns, b"OB", o.old)
+            let entry_attrs = Vec.new<CachedStagedAttr>()
+            let labels = needed_labels.to_vec_cloned()
+            let local_file_generic = Vec.new<ba_blend.GenericAttribute>()
+            let have_local_generic = false
+            for label in move labels {
+                if std.text.starts_with(label, ".cycles.obj.")
+                    || std.text.starts_with(label, ".cycles.inst.")
+                    || std.text.starts_with(label, ".cycles.view_layer.")
+                {
+                    dyn_unsupported_staged_attrs = true
+                    break
+                } else if label == ".cycles.pointiness" {
+                    entry_attrs.push(CachedStagedAttr {
+                        label: label
+                        kind: CachedStagedAttrKind.Pointiness
+                    })
+                } else {
+                    let uv_opt = ba_core.str_strip_prefix(label, ".cycles.uv.")
+                    if uv_opt is .Some(uv_part) {
+                        let uv_name = uv_part.clone()
+                        let existing_bytes = find_baattr02_values(scene.assets.map, entity_id, label)
+                        match existing_bytes {
+                            .Some(raw) => {
+                                entry_attrs.push(CachedStagedAttr {
+                                    label: label
+                                    kind: CachedStagedAttrKind.StaticUv { uv_name: uv_name, cached_raw_bytes: raw, cached_indices_hash: cached_mesh.base_indices_hash }
+                                })
+                            }
+                            .None => {}
+                        }
+                    } else {
+                        let attr_opt = ba_core.str_strip_prefix(label, ".cycles.attr.")
+                        if attr_opt is .Some(raw_name) {
+                            if !have_local_generic {
+                                if !generic_attrs_by_mesh.contains(o.data) {
+                                    let attrs = match blend.generic_attributes(cached_mesh.base_mesh) {
+                                        .Ok(pair) => pair.0
+                                        .Err(_) => Vec.new<ba_blend.GenericAttribute>()
+                                    }
+                                    generic_attrs_by_mesh.insert(o.data, move attrs)
+                                }
+                                let gopt = generic_attrs_by_mesh.lookup(o.data)
+                                match gopt {
+                                    .Some(v) => {
+                                        local_file_generic = v
+                                    }
+                                    .None => {}
+                                }
+                                have_local_generic = true
+                            }
+                            let generic_slice = local_file_generic.view_of()
+                            let values_opt = ba_core.blend_bridge.shader_attributes.attribute_values_from_cached(
+                                cached_mesh.base_mesh,
+                                raw_name,
+                                .None,
+                                .Some(generic_slice),
+                            )
+                            if values_opt is .None {
+                                continue
+                            }
+                            let .Some(pair) = values_opt else {
+                                continue
+                            }
+                            let domain = pair.0
+                            let values = pair.1
+                            if values.len() == 0u64 || !ep_values4_finite(values.view_of()) {
+                                continue
+                            }
+                            if domain is ba_blend.MeshDomain.Point {
+                                if values.len() == cached_mesh.base_mesh.positions.len() {
+                                    let raw_bytes = ba_core.blend_bridge.shader_attributes.encode_rgba_bytes(values.view_of())
+                                    entry_attrs.push(CachedStagedAttr {
+                                        label: label
+                                        kind: CachedStagedAttrKind.StaticPoint { raw_bytes: raw_bytes, expected_verts: values.len() }
+                                    })
+                                }
+                            } else if domain is ba_blend.MeshDomain.Corner || domain is ba_blend.MeshDomain.Face {
+                                let existing_bytes = find_baattr02_values(scene.assets.map, entity_id, label)
+                                match existing_bytes {
+                                    .Some(raw) => {
+                                        entry_attrs.push(CachedStagedAttr {
+                                            label: label
+                                            kind: CachedStagedAttrKind.StaticCornerOrFace { domain: domain, values: values, cached_raw_bytes: raw, cached_indices_hash: cached_mesh.base_indices_hash }
+                                        })
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if entry_attrs.len() > 0u64 {
+                let _ = dyn_entity_ids_with_baattr.insert(ba_core.id_key(entity_id))
+                dyn_staged_attrs.push(DynStagedAttrEntry {
+                    entity_id: entity_id
+                    geom_id: geom_id
+                    mesh_old: o.data
+                    attrs: entry_attrs
+                })
+            }
+        }
+        // Also check xform-only dynamic objects for unsupported .cycles.obj./.cycles.inst. attributes.
+        let xform_items = dyn_xform_obs.items()
+        for ob_old in move xform_items {
+            if dyn_geom_obs.contains(ob_old) {
+                continue
+            }
+            if by_old.lookup(ob_old) is .Some(oi) {
+                let o = objects[oi]
+                let found_unsupported = false
+                let si: u64 = 0u64
+                while si < o.material_slots.len() {
+                    let slot = o.material_slots[si]
+                    let mid = ep_key(ns, b"MA", slot.material)
+                    if scene.materials.get_view(ba_core.id_key(mid)) is .Some(mat) {
+                        let ni: u64 = 0u64
+                        while ni < mat.nodes.len() {
+                            let n = mat.nodes[ni].1
+                            if n.ty == "attribute" {
+                                if n.params.get_cloned_str("attribute") is .Some(pv) {
+                                    match pv {
+                                        .Str(s) => {
+                                            if std.text.starts_with(s, ".cycles.obj.")
+                                                || std.text.starts_with(s, ".cycles.inst.")
+                                                || std.text.starts_with(s, ".cycles.view_layer.")
+                                            {
+                                                found_unsupported = true
+                                                break
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            ni += 1u64
+                        }
+                    }
+                    if found_unsupported {
+                        break
+                    }
+                    si += 1u64
+                }
+                if found_unsupported {
+                    dyn_unsupported_staged_attrs = true
+                }
+            }
+        }
+
+        // Build dyn_closure_obs: all dynamic objects + their ancestors + constraint/modifier/armature targets.
+        let closure_set = Set.new<u64>()
+        let work = Vec.new<u64>()
+        let x_items = dyn_xform_obs.items()
+        for x in move x_items { work.push(x) }
+        let g_items = dyn_geom_obs.items()
+        for x in move g_items { work.push(x) }
+        let l_items = dyn_light_obs.items()
+        for x in move l_items { work.push(x) }
+        let c_items = dyn_camera_obs.items()
+        for x in move c_items { work.push(x) }
+        let t_items = dyn_mat_tex_targets.view_of()
+        let ti0: u64 = 0u64
+        while ti0 < t_items.len() {
+            work.push(t_items[ti0])
+            ti0 += 1u64
+        }
+        while work.try_pop() is .Some(old) {
+            if !closure_set.insert(old) {
+                continue
+            }
+            if parent_info.lookup(old) is .Some(pp) {
+                let parent = pp.0
+                if parent != 0u64 && !closure_set.contains(parent) {
+                    work.push(parent)
+                }
+            }
+            if con_targets.get_view(old) is .Some(targets) {
+                let i2: u64 = 0u64
+                while i2 < targets.len() {
+                    let t = targets[i2]
+                    if !closure_set.contains(t) {
+                        work.push(t)
+                    }
+                    i2 += 1u64
+                }
+            }
+            if mod_targets.get_view(old) is .Some(targets) {
+                let i3: u64 = 0u64
+                while i3 < targets.len() {
+                    let t = targets[i3]
+                    if by_old.contains(t) && !closure_set.contains(t) {
+                        work.push(t)
+                    }
+                    i3 += 1u64
+                }
+            }
+            // If old is a camera with DOF focus object, pull focus object too.
+            if by_old.lookup(old) is .Some(oi) {
+                let o = objects[oi]
+                if o.ty is ba_blend.ObjectType.Camera {
+                    if blend.get(o.data) is .Some(ca_raw) {
+                        let focus_ob = ca_raw.ptr("dof.focus_object")
+                        if focus_ob != 0u64 && !closure_set.contains(focus_ob) {
+                            work.push(focus_ob)
+                        }
+                    }
+                }
+            }
+        }
+
+        let dyn_has_constraints_or_rigs = false
+        let cs_items = closure_set.items()
+        for old in move cs_items {
+            let hit = con_targets.contains(old)
+            if !hit {
+                if by_old.lookup(old) is .Some(oi) {
+                    if objects[oi].ty is ba_blend.ObjectType.Armature {
+                        hit = true
+                    }
+                }
+            }
+            if !hit {
+                if parent_info.lookup(old) is .Some(pp) {
+                    let pt = pp.1
+                    if pt >= 5i64 && pt <= 7i64 {
+                        hit = true
+                    }
+                }
+            }
+            if hit {
+                dyn_has_constraints_or_rigs = true
+                break
+            }
+        }
+
+        // Keep original file order for deterministic evaluation.
+        let dyn_closure_obs = Vec.new<u64>()
+        let dyn_base_objects = Vec.new<(ba_blend.Object, bool)>()
+        for oi in 0u64..objects.len() {
+            let o = objects[oi]
+            if closure_set.contains(o.old) {
+                dyn_closure_obs.push(o.old)
+                let has_drivers = match blend.get(o.old) {
+                    .Some(v) => match v.follow("adt") {
+                        .Some(a) => a.ptr("drivers.first") != 0u64
+                        .None => false
+                    }
+                    .None => false
+                }
+                dyn_base_objects.push((o.clone(), has_drivers))
+            }
+        }
+        // Compute initial dynamic-material channel+texcoord digests at the base frame.
+        let base_frame = scene.frame.to_f32() + scene.subframe
+        let last_mat_digests = Map.with_capacity<u64, [u8; 32]>(dyn_materials.len())
+        {
+            let cached_pair_base: Option<([ba_blend.Action], ba_core.anim.Stacks)> = .Some((cached_actions_vec.view_of(), cached_stacks.clone()))
+            let meta_keys = dyn_mat_meta.keys()
+            for ma_old in move meta_keys {
+                if dyn_mat_meta.lookup(ma_old) is .Some(meta) {
+                    if meta.1 {
+                        if blend.get(ma_old) is .Some(raw) {
+                            let d = material_frame_digest(
+                                blend,
+                                raw,
+                                base_frame,
+                                meta.0.view_of(),
+                                worlds,
+                                .None,
+                                cached_pair_base,
+                            )
+                            last_mat_digests.insert(ma_old, d)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Partition base scene assets into truly static vs dynamic BAATTR02 vs BACYC001.
+        let static_asset_ids = Set.new<ba_scene_graph.IdKey16>()
+        let dyn_baattr_ids = Vec.new<[u8; 16]>()
+        let last_bacyc_asset: Option<([u8; 16], Vec<u8>)> = .None
+        let asset_keys = scene.assets.map.keys()
+        let asset_ids = Vec.with_capacity<[u8; 16]>(asset_keys.len())
+        let aki: u64 = 0u64
+        while aki < asset_keys.len() {
+            asset_ids.push(ba_core.key_id(asset_keys[aki]))
+            aki += 1u64
+        }
+        ba_scene_graph.slb_sort_ids(mut asset_ids)
+        for ai in 0u64..asset_ids.len() {
+            let aid = asset_ids[ai]
+            if scene.assets.map.get_cloned(ba_core.id_key(aid)) is .Some(bytes) {
+                if std.bytes.starts_with(bytes.view_of(), b"BACYC001") {
+                    last_bacyc_asset = .Some((aid, bytes.clone()))
+                    continue
+                }
+                if std.bytes.starts_with(bytes.view_of(), b"BAATTR02") && bytes.len() >= 8u64 + 32u64 + 32u64 + 16u64 {
+                    let owner_id = ep_bytes16_at(bytes.view_of(), 8u64 + 32u64 + 32u64)
+                    if dyn_entity_ids_with_baattr.contains(ba_core.id_key(owner_id)) {
+                        dyn_baattr_ids.push(aid)
+                        continue
+                    }
+                }
+            }
+            let _ = static_asset_ids.insert(ba_core.id_key(aid))
+        }
+
+        let can_incremental = !has_motion_blur
+            && !has_linked_libs
+            && !has_volumes
+            && !has_scene_adt
+            && !has_collection_instances
+            && !has_particles
+            && !has_nonmesh_special
+            && !dyn_unsupported_staged_attrs
+            && !active_cam_has_constraints
+
+        return DependencyPlan {
+            can_incremental: can_incremental
+            scene_old: scene_old
+            world_old: world_old
+            membership: membership
+            dyn_xform_obs: dyn_xform_obs
+            dyn_geom_obs: dyn_geom_obs
+            dyn_materials: dyn_materials
+            dyn_mat_meta: dyn_mat_meta
+            last_mat_digests: last_mat_digests
+            dyn_mat_assets: Map.new<u64, Vec<[u8; 16]>>()
+            dyn_light_obs: dyn_light_obs
+            dyn_camera_obs: dyn_camera_obs
+            cameras_with_constraints: cameras_with_constraints
+            world_dynamic: world_dynamic
+            dyn_closure_obs: dyn_closure_obs
+            dyn_base_objects: dyn_base_objects
+            dyn_has_constraints_or_rigs: dyn_has_constraints_or_rigs
+            static_worlds: worlds.clone()
+            static_asset_ids: static_asset_ids
+            dyn_asset_ids: Vec.new<[u8; 16]>()
+            dyn_baattr_ids: dyn_baattr_ids
+            last_bacyc_asset: last_bacyc_asset
+            adt_owners: adt_owners
+            cached_actions: cached_actions_vec
+            cached_stacks: cached_stacks
+            dyn_mesh_cache: dyn_mesh_cache
+            dyn_staged_attrs: dyn_staged_attrs
+            mat_staged_generic_names: mat_staged_generic_names
+            mat_active_uv_labels: mat_active_uv_labels
+        }
+}
+
+@overflow(wrap)
+priv fn hash_channel_values(mut h: std.hash.Blake3, vals: ba_core.anim.Values) {
+    h.update(ep_le_u64(ba_core.anim.Values.len(vals)))
+    let entries = ba_core.anim.Values.entries(vals)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let key = entries[i].0
+        let val = entries[i].1
+        h.update(ep_le_u64(key.path.len()))
+        let pb = std.bytes.of_str(key.path)
+        h.update(pb.view_of())
+        h.update(ep_le_u32(key.index))
+        let bits: u32 = if val == 0.0f32 { 0u32 } else { std.f32.to_bits(val) }
+        h.update(ep_le_u32(bits))
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn material_frame_digest(
+    blend: ba_blend.Blend,
+    raw: ba_blend.Value,
+    frame: f32,
+    tc_targets: [u64],
+    static_worlds: Map<u64, math.Mat4>,
+    dyn_worlds: Option<Map<u64, math.Mat4>>,
+    actions_pair: Option<([ba_blend.Action], ba_core.anim.Stacks)>,
+) -> [u8; 32] needs { ba_core.CoreOs } {
+    let h = std.hash.Blake3.new()
+    let flag1: [u8; 1] = [1u8]
+    let flag0: [u8; 1] = [0u8; 1]
+    let eval_res = ba_core.blend_bridge.animation.eval_owner_channels_with_actions(
+        blend,
+        raw,
+        frame,
+        actions_pair,
+    )
+    match eval_res {
+        .Some(vals) => {
+            h.update(flag1)
+            hash_channel_values(mut h, vals.0)
+            hash_channel_values(mut h, vals.1)
+        }
+        .None => {
+            h.update(flag0)
+        }
+    }
+    let tree_handled = false
+    if raw.follow("nodetree") is .Some(tree_val) {
+        if tree_val.ty == "bNodeTree" {
+            tree_handled = true
+            let tree_res = ba_core.blend_bridge.animation.eval_owner_channels_with_actions(
+                blend,
+                tree_val,
+                frame,
+                actions_pair,
+            )
+            match tree_res {
+                .Some(vals2) => {
+                    h.update(flag1)
+                    hash_channel_values(mut h, vals2.0)
+                    hash_channel_values(mut h, vals2.1)
+                }
+                .None => {
+                    h.update(flag0)
+                }
+            }
+        }
+    }
+    if !tree_handled {
+        h.update(flag0)
+    }
+    let ti: u64 = 0u64
+    while ti < tc_targets.len() {
+        let ob_old = tc_targets[ti]
+        h.update(ep_le_u64(ob_old))
+        let m_opt: Option<math.Mat4> = .None
+        if dyn_worlds is .Some(dw) {
+            let dw_opt = dw.lookup(ob_old)
+            match dw_opt {
+                .Some(m) => {
+                    m_opt = .Some(m)
+                }
+                .None => {}
+            }
+        }
+        if m_opt is .None {
+            let sw_opt = static_worlds.lookup(ob_old)
+            match sw_opt {
+                .Some(ms) => {
+                    m_opt = .Some(ms)
+                }
+                .None => {}
+            }
+        }
+        if m_opt is .Some(m) {
+            let cols = ba_core.mat4_to_cols16(m)
+            let c: u64 = 0u64
+            while c < 16u64 {
+                let v = cols[c]
+                let bits: u32 = if v == 0.0f32 { 0u32 } else { std.f32.to_bits(v) }
+                h.update(ep_le_u32(bits))
+                c += 1u64
+            }
+        }
+        ti += 1u64
+    }
+    return h.finish()
+}
+
+priv fn find_baattr02_values(
+    assets: Map<ba_scene_graph.IdKey16, Vec<u8>>,
+    entity_id: [u8; 16],
+    label: str,
+) -> Option<Vec<u8>> {
+    let map_keys = assets.keys()
+    let ids = Vec.with_capacity<[u8; 16]>(map_keys.len())
+    let ki: u64 = 0u64
+    while ki < map_keys.len() {
+        ids.push(ba_core.key_id(map_keys[ki]))
+        ki += 1u64
+    }
+    ba_scene_graph.slb_sort_ids(mut ids)
+    let label_bytes = std.bytes.of_str(label)
+    let ii: u64 = 0u64
+    while ii < ids.len() {
+        let id = ids[ii]
+        if assets.get_cloned(ba_core.id_key(id)) is .Some(bytes) {
+            if std.bytes.starts_with(bytes.view_of(), b"BAATTR02")
+                && bytes.len() >= 8u64 + 32u64 + 32u64 + 16u64 + 4u64 + 1u64
+            {
+                let owner_id = ep_bytes16_at(bytes.view_of(), 8u64 + 32u64 + 32u64)
+                if std.bytes.eq(owner_id, entity_id) {
+                    let pos = 8u64 + 32u64 + 32u64 + 16u64
+                    let len = ba_core.load_u32_le(bytes.view_of(), pos).to_u64()
+                    let label_end = pos + 4u64 + len
+                    if label_end + 1u64 <= bytes.len() {
+                        if std.bytes.eq(bytes[pos + 4u64..label_end], label_bytes.view_of()) {
+                            return .Some(bytes[label_end + 1u64..bytes.len()].to_vec())
+                        }
+                    }
+                }
+            }
+        }
+        ii += 1u64
+    }
+    return .None
+}
+
+priv fn current_bacyc_asset(
+    blend: ba_blend.Blend,
+    _dir: str,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<Option<([u8; 16], Vec<u8>)>, ba_core.Error> {
+    let s = ba_core.scene.default_scene()
+    ba_core.blend_bridge.world_settings.apply_with_denoise_use_gpu_override(blend, mut s, denoise_use_gpu_override)?
+    let keys = s.assets.map.keys()
+    let ids = Vec.with_capacity<[u8; 16]>(keys.len())
+    let i: u64 = 0u64
+    while i < keys.len() {
+        ids.push(ba_core.key_id(keys[i]))
+        i += 1u64
+    }
+    ba_scene_graph.slb_sort_ids(mut ids)
+    let j: u64 = 0u64
+    while j < ids.len() {
+        let aid = ids[j]
+        if s.assets.map.get_cloned(ba_core.id_key(aid)) is .Some(data) {
+            if std.bytes.starts_with(data.view_of(), b"BACYC001") {
+                return .Ok(.Some((aid, data.clone())))
+            }
+        }
+        j += 1u64
+    }
+    return .Ok(.None)
+}
+
+priv fn current_active_camera_id(
+    blend: ba_blend.Blend,
+    ns: [u8; 16],
+    prev_snap: ba_scene_graph.Snapshot,
+) -> Option<(u64, [u8; 16])> {
+    let source_opt = ba_core.blend_bridge.source_scene(blend)
+    if source_opt is .None {
+        return .None
+    }
+    let .Some(source) = source_opt else {
+        return .None
+    }
+    let cam_old = source.ptr("camera")
+    if cam_old == 0u64 {
+        return .Some((0u64, prev_snap.render_settings().camera))
+    }
+    let cid = ep_key(ns, b"OB", cam_old)
+    if prev_snap.camera(cid) is .Some(_) {
+        return .Some((cam_old, cid))
+    }
+    return .None
+}
+
+/// Fast check for same-frame cache hits when plan_rev matches: ensure neither
+/// scene.camera nor BACYC001 (e.g. cycles.denoising_use_gpu) changed.
+pub fn camera_and_cycles_unchanged(
+    blend: ba_blend.Blend,
+    dir: str,
+    ns: [u8; 16],
+    cached: ba_core.blend_bridge.CachedLower,
+) -> bool {
+    return camera_and_cycles_unchanged_with_denoise(blend, dir, ns, cached, cached.denoise_use_gpu_override)
+}
+
+pub fn camera_and_cycles_unchanged_with_denoise(
+    blend: ba_blend.Blend,
+    dir: str,
+    ns: [u8; 16],
+    cached: ba_core.blend_bridge.CachedLower,
+    denoise_use_gpu_override: Option<bool>,
+) -> bool {
+    if cached.snapshot is .Some(snap) {
+        if cached.plan is .Some(plan) {
+            let cam_pair_opt = current_active_camera_id(blend, ns, snap)
+            if cam_pair_opt is .None {
+                return false
+            }
+            let .Some(cp) = cam_pair_opt else {
+                return false
+            }
+            if plan.cameras_with_constraints.contains(cp.0)
+                || !std.bytes.eq(cp.1, snap.render_settings().camera)
+            {
+                return false
+            }
+            let cur_res = current_bacyc_asset(blend, dir, denoise_use_gpu_override)
+            match cur_res {
+                .Ok(cur) => {
+                    if cur is .None {
+                        return plan.last_bacyc_asset is .None
+                    }
+                    let .Some(cpair) = cur else {
+                        return false
+                    }
+                    if plan.last_bacyc_asset is .Some(ppair) {
+                        if std.bytes.eq(cpair.0, ppair.0)
+                            && std.bytes.eq(cpair.1.view_of(), ppair.1)
+                        {
+                            return true
+                        }
+                        return false
+                    }
+                    return false
+                }
+                .Err(_) => return false
+            }
+        }
+    }
+    return false
+}
+
+priv fn refresh_object_visibility(blend: ba_blend.Blend, mut o: ba_blend.Object) {
+    let .Some(raw) = blend.get(o.old) else {
+        return
+    }
+    let bits: i64 = if raw.field("visibility_flag") is .Some(_) {
+        raw.int("visibility_flag")
+    } else {
+        raw.int("restrictflag")
+    }
+    o.visibility.hide_viewport = ep_vis_bit(bits, 0i64)
+    o.visibility.hide_select = ep_vis_bit(bits, 1i64)
+    o.visibility.hide_render = ep_vis_bit(bits, 2i64)
+    o.visibility.hide_camera = ep_vis_bit(bits, 3i64)
+    o.visibility.hide_diffuse = ep_vis_bit(bits, 4i64)
+    o.visibility.hide_glossy = ep_vis_bit(bits, 5i64)
+    o.visibility.hide_transmission = ep_vis_bit(bits, 6i64)
+    o.visibility.hide_volume_scatter = ep_vis_bit(bits, 7i64)
+    o.visibility.hide_shadow = ep_vis_bit(bits, 8i64)
+    o.visibility.holdout = ep_vis_bit(bits, 9i64)
+    o.visibility.shadow_catcher = ep_vis_bit(bits, 10i64)
+    o.visibility.hide_probe_volume = ep_vis_bit(bits, 11i64)
+    o.visibility.hide_probe_cubemap = ep_vis_bit(bits, 12i64)
+    o.visibility.hide_probe_planar = ep_vis_bit(bits, 13i64)
+    o.visibility.hide_surface_pick = ep_vis_bit(bits, 14i64)
+    o.visibility.hide_raycast = ep_vis_bit(bits, 15i64)
+    o.hide_viewport = o.visibility.hide_viewport
+    o.hide_select = o.visibility.hide_select
+    o.hide_render = o.visibility.hide_render
+    o.hide_camera = o.visibility.hide_camera
+    o.holdout = o.visibility.holdout
+    o.shadow_catcher = o.visibility.shadow_catcher
+    o.visible = !o.hide_render
+}
+
+@overflow(wrap)
+priv fn canonical_positions_hash(positions: [[f32; 3]]) -> [u8; 32] {
+    let count = positions.len()
+    let h = ba_scene_graph.slab_hasher(13u16, 7u16, 12u32, count, count * 12u64)
+    let buf = Vec.zeroed_u8(4096u64 * 12u64)
+    let start: u64 = 0u64
+    while start < count {
+        let end = if start + 4096u64 < count { start + 4096u64 } else { count }
+        let chunk_buf: [u8] = buf.view_of_mut()
+        let at: u64 = 0u64
+        let j = start
+        while j < end {
+            let p = positions[j]
+            let xb: u32 = if p[0u64] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[0u64]) }
+            let yb: u32 = if p[1u64] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[1u64]) }
+            let zb: u32 = if p[2u64] == 0.0f32 { 0u32 } else { std.f32.to_bits(p[2u64]) }
+            std.bytes.store_u32_le_slice(mut chunk_buf, at, xb)
+            std.bytes.store_u32_le_slice(mut chunk_buf, at + 4u64, yb)
+            std.bytes.store_u32_le_slice(mut chunk_buf, at + 8u64, zb)
+            at += 12u64
+            j += 1u64
+        }
+        h.update(chunk_buf[0u64..at])
+        start = end
+    }
+    return h.finish()
+}
+
+@overflow(wrap)
+priv fn canonical_indices_hash(indices: [[u32; 3]]) -> [u8; 32] {
+    let count = indices.len()
+    let h = ba_scene_graph.slab_hasher(13u16, 9u16, 12u32, count, count * 12u64)
+    let buf = Vec.zeroed_u8(4096u64 * 12u64)
+    let start: u64 = 0u64
+    while start < count {
+        let end = if start + 4096u64 < count { start + 4096u64 } else { count }
+        let chunk_buf: [u8] = buf.view_of_mut()
+        let at: u64 = 0u64
+        let j = start
+        while j < end {
+            let tri = indices[j]
+            std.bytes.store_u32_le_slice(mut chunk_buf, at, tri[0u64])
+            std.bytes.store_u32_le_slice(mut chunk_buf, at + 4u64, tri[1u64])
+            std.bytes.store_u32_le_slice(mut chunk_buf, at + 8u64, tri[2u64])
+            at += 12u64
+            j += 1u64
+        }
+        h.update(chunk_buf[0u64..at])
+        start = end
+    }
+    return h.finish()
+}
+
+priv fn ep_material_needs_uv(m: ba_scene_graph.MaterialGraph) -> bool {
+    let i: u64 = 0u64
+    while i < m.nodes.len() {
+        let ty = m.nodes[i].1.ty
+        if ty == "image_texture" || ty == "normal_map" {
+            return true
+        }
+        i += 1u64
+    }
+    let li: u64 = 0u64
+    while li < m.links.len() {
+        if m.links[li].out == "UV" {
+            return true
+        }
+        li += 1u64
+    }
+    return false
+}
+
+priv fn ep_matrix(t: [f32; 12]) -> math.Mat4 {
+    return ba_core.mat4_from_affine12(t)
+}
+
+priv fn ep_tri_to_quat(v1: math.Vec3, v2: math.Vec3, v3: math.Vec3) -> math.Quat {
+    let e1 = v2.sub(v1)
+    let e2 = v3.sub(v1)
+    let no_orig: math.Vec3 = if e1.cross(e2).try_normalize() is .Some(v) {
+        v
+    } else {
+        math.Vec3.Z
+    }
+    let n: math.Vec3 = if math.Vec3.new(no_orig.y, -no_orig.x, 0.0f32).try_normalize() is .Some(v) {
+        v
+    } else {
+        math.Vec3.ZERO
+    }
+    if n.x == 0.0f32 && n.y == 0.0f32 {
+        n.x = 1.0f32
+    }
+    let a1 = -0.5f32 * std.f32.acos(std.f32.clamp(no_orig.z, -1.0f32, 1.0f32))
+    let q1 = math.Quat.from_xyzw(
+        n.x * std.f32.sin(a1),
+        n.y * std.f32.sin(a1),
+        0.0f32,
+        std.f32.cos(a1),
+    )
+    let q1m = math.Mat3.from_quat(q1)
+    let imat: math.Mat3 = if math.Mat3.try_inverse(q1m) is .Some(v) {
+        v
+    } else {
+        math.Mat3.IDENTITY
+    }
+    let vec0 = math.Mat3.mul_vec3(imat, v2.sub(v1))
+    let vec: math.Vec3 = if math.Vec3.new(vec0.x, vec0.y, 0.0f32).try_normalize() is .Some(v) {
+        v
+    } else {
+        math.Vec3.X
+    }
+    let a2 = 0.5f32 * std.f32.atan2(vec.y, vec.x)
+    let q2 = math.Quat.from_xyzw(0.0f32, 0.0f32, std.f32.sin(a2), std.f32.cos(a2))
+    return math.Quat.normalize_or_identity(math.Quat.mul(q1, q2))
+}
+
+priv fn ep_build_merged_worlds(
+    static_worlds: Map<u64, math.Mat4>,
+    dyn_worlds: Map<u64, math.Mat4>,
+) -> Map<u64, math.Mat4> {
+    let w = static_worlds.clone()
+    let entries = dyn_worlds.entries()
+    for kv in move entries {
+        w.insert(kv.0, move kv.1)
+    }
+    return w
+}
+
+priv fn ep_parent_vertex(verts: view Vec<[f32; 3]>, idx: i64) -> Option<math.Vec3> {
+    if idx < 0i64 {
+        return .None
+    }
+    let i = idx.to_u64()
+    if i >= verts.len() {
+        return .None
+    }
+    let v = verts[i]
+    return .Some(math.Vec3.new(v[0u64], v[1u64], v[2u64]))
+}
+
+/// Evaluate ONLY the frame-dependent subset of the scene and patch it directly
+/// onto the cached validated Snapshot, leaving all frame-invariant objects,
+/// meshes, materials, lights, cameras, and assets completely untouched.
+pub fn lower_frame_incremental(
+    blend: ba_blend.Blend,
+    dir: str,
+    ns: [u8; 16],
+    document_id: [u8; 16],
+    mut cached: ba_core.blend_bridge.CachedLower,
+) -> Result<Option<(ba_scene_graph.Snapshot, Vec<str>, Option<Map<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>>)>, ba_core.Error> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    let denoise_use_gpu_override = cached.denoise_use_gpu_override
+    return lower_frame_incremental_with_denoise(blend, dir, ns, document_id, mut cached, denoise_use_gpu_override)
+}
+
+pub fn lower_frame_incremental_with_denoise(
+    blend: ba_blend.Blend,
+    dir: str,
+    ns: [u8; 16],
+    document_id: [u8; 16],
+    mut cached: ba_core.blend_bridge.CachedLower,
+    denoise_use_gpu_override: Option<bool>,
+) -> Result<Option<(ba_scene_graph.Snapshot, Vec<str>, Option<Map<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>>)>, ba_core.Error> needs { ba_core.CoreOs, std.sys.Fs, std.sys.Env } {
+    if cached.snapshot is .None {
+        return .Ok(.None)
+    }
+    if cached.plan is .None {
+        return .Ok(.None)
+    }
+    let .Some(prev_snap) = cached.snapshot.view_of() else {
+        return .Ok(.None)
+    }
+    let .Some(plan) = cached.plan.view_of() else {
+        return .Ok(.None)
+    }
+    if !plan.can_incremental {
+        return .Ok(.None)
+    }
+
+    let source = ba_core.blend_bridge.source_scene(blend)
+    let src_old = 0u64
+    if source is .Some(s) {
+        src_old = s.old
+    }
+    if src_old != plan.scene_old {
+        return .Ok(.None)
+    }
+
+    // Check active camera and BACYC001 updates (which preserve plan_rev).
+    let cam_pair_opt = current_active_camera_id(blend, ns, prev_snap)
+    if cam_pair_opt is .None {
+        return .Ok(.None)
+    }
+    let .Some(cam_pair) = cam_pair_opt else {
+        return .Ok(.None)
+    }
+    let cur_cam_old = cam_pair.0
+    let cur_cam_id = cam_pair.1
+    if plan.cameras_with_constraints.contains(cur_cam_old) {
+        return .Ok(.None)
+    }
+    let cur_bacyc = current_bacyc_asset(blend, dir, denoise_use_gpu_override)?
+    let bacyc_changed = false
+    if cur_bacyc is .None {
+        bacyc_changed = plan.last_bacyc_asset is .Some(_)
+    } else if cur_bacyc is .Some(np) {
+        if plan.last_bacyc_asset is .Some(lp) {
+            bacyc_changed = !(std.bytes.eq(np.0, lp.0) && std.bytes.eq(np.1, lp.1))
+        } else {
+            bacyc_changed = true
+        }
+    }
+    let prev_render = prev_snap.render_settings()
+    let cam_changed = !std.bytes.eq(cur_cam_id, prev_render.camera)
+
+    let frame_pair = ba_core.blend_bridge.scene_frame(blend)
+    let frame_i32 = frame_pair.0
+    let subframe = frame_pair.1
+    let frame = frame_i32.to_f32() + subframe
+
+    let bits_pair = ba_core.blend_bridge.frame_bits(blend)
+    let fb = bits_pair.0
+    let sb = bits_pair.1
+    let same_frame = cached.frame_bits == fb && cached.subframe_bits == sb
+
+    // Fast path for a completely static scene OR a camera/BACYC001-only update on the same frame.
+    if same_frame
+        || (plan.dyn_closure_obs.len() == 0u64
+            && plan.dyn_materials.len() == 0u64
+            && !plan.world_dynamic)
+    {
+        let patch = ba_scene_graph.SnapshotPatch {
+            document_id: .Some(document_id)
+            frame: .Some(frame_i32)
+            subframe: .Some(subframe)
+        }
+        if cam_changed {
+            let render = prev_render.clone()
+            render.camera = cur_cam_id
+            patch.render = .Some(render)
+        }
+        if bacyc_changed {
+            if plan.last_bacyc_asset is .Some(old_pair) {
+                patch.assets_remove.push(old_pair.0)
+            }
+            if cur_bacyc is .Some(new_pair) {
+                patch.assets_put.push((new_pair.0, new_pair.1.clone()))
+            }
+        }
+        let patched_res = ep_lift_bsg(prev_snap.patch_incremental(patch))
+        let patched = match patched_res {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        ba_core.blend_bridge.spill_snapshot_to_mmap(mut patched)
+        let next = patched
+        let warnings = cached.warnings.clone()
+        cached.snapshot = .Some(next.clone())
+        cached.base_scene.frame = frame_i32
+        cached.base_scene.subframe = subframe
+        cached.frame_bits = fb
+        cached.subframe_bits = sb
+        cached.denoise_use_gpu_override = denoise_use_gpu_override
+        if cam_changed {
+            cached.base_scene.render.camera = cur_cam_id
+        }
+        if bacyc_changed {
+            let plan_taken: Option<ba_core.blend_bridge.eval_plan.DependencyPlan> = std.mem.take(mut cached.plan)
+            match plan_taken {
+                .Some(plan_mut) => {
+                    plan_mut.last_bacyc_asset = cur_bacyc
+                    cached.plan = .Some(move plan_mut)
+                }
+                .None => {}
+            }
+        }
+        return .Ok(.Some((next, warnings, cached.polygons.clone())))
+    }
+
+    let patch = ba_scene_graph.SnapshotPatch {
+        document_id: .Some(document_id)
+        frame: .Some(frame_i32)
+        subframe: .Some(subframe)
+    }
+    if cam_changed {
+        let render = prev_render.clone()
+        render.camera = cur_cam_id
+        patch.render = .Some(render)
+    }
+    if bacyc_changed {
+        if plan.last_bacyc_asset is .Some(old_pair) {
+            patch.assets_remove.push(old_pair.0)
+        }
+        if cur_bacyc is .Some(new_pair) {
+            patch.assets_put.push((new_pair.0, new_pair.1.clone()))
+        }
+    }
+    let warnings = cached.warnings.clone()
+
+    // 1) Reuse pre-decoded dynamic base objects, refreshing only visibility flags
+    //    (or full decode only for objects with drivers).
+    let dyn_objects = Vec.with_capacity<ba_blend.Object>(plan.dyn_base_objects.len())
+    for bi in 0u64..plan.dyn_base_objects.len() {
+        let base_ob = plan.dyn_base_objects[bi].0
+        let has_drivers = plan.dyn_base_objects[bi].1
+        if has_drivers {
+            match blend.object(base_ob.old) {
+                .Some(ob) => dyn_objects.push(move ob)
+                .None => return .Ok(.None)
+            }
+        } else {
+            let ob0 = base_ob.clone()
+            refresh_object_visibility(blend, mut ob0)
+            dyn_objects.push(move ob0)
+        }
+    }
+
+    let cached_pair: Option<([ba_blend.Action], ba_core.anim.Stacks)> = .Some((plan.cached_actions.view_of(), plan.cached_stacks.clone()))
+
+    // 2) Sample actions and evaluate rigs ONLY on dyn_objects using pre-decoded actions.
+    let influences = {
+        let dyn_slice: [ba_blend.Object] = dyn_objects.view_of_mut()
+        ba_core.blend_bridge.animation.sample_with_actions(blend, mut dyn_slice, frame, cached_pair)
+    }
+    let sample = ba_core.blend_bridge.rigs.Sample.new()
+    if plan.dyn_has_constraints_or_rigs {
+        sample = ba_core.blend_bridge.rigs.evaluate(blend, dir, dyn_objects.view_of(), frame)
+    }
+    let skins = sample.skins
+    let poses = sample.poses
+    let linked = sample.linked
+    let cache_meshes = sample.cache_meshes
+    if !linked.is_empty() || !cache_meshes.is_empty() {
+        return .Ok(.None)
+    }
+
+    // 3) Build initial Entity records for dyn_objects in a tiny local Scene
+    //    so constraints::solve can run identically on the dynamic closure.
+    let local_scene = ba_scene_graph.Scene {
+        frame: frame_i32
+        subframe: subframe
+        resources: ba_scene_graph.Resources.new()
+    }
+    let dyn_bindings = Map.new<u64, std.BTreeMap<ba_core.OrdId16, Vec<[u8; 16]>>>()
+    let dyn_evaluated = Map.new<ba_scene_graph.IdKey16, u64>()
+    let dyn_camera_indices = Vec.new<([u8; 16], u64)>()
+    let dyn_light_indices = Vec.new<([u8; 16], u64)>()
+
+    for idx in 0u64..dyn_objects.len() {
+        let o = dyn_objects[idx]
+        if plan.membership is .Some(ids) {
+            if !ids.contains(o.old) {
+                continue
+            }
+        }
+        let id = ep_key(ns, b"OB", o.old)
+        let entity = ba_scene_graph.Entity.new(id)
+        if o.name.len() > 0u64 {
+            entity.name = ep_lift_bsg(patch.resources.string(o.name))?
+        }
+        entity.visibility = ba_core.blend_bridge.visibility(o)
+        entity.transform = ba_core.blend_bridge.world_transform(o)
+        if ep_matrix(entity.transform).determinant() == 0.0f32 {
+            entity.visibility = 0u32
+            entity.transform = ba_scene_graph.IDENTITY
+            for i in 0u64..3u64 {
+                entity.transform[i * 4u64 + 3u64] = o.matrix_world[3u64][i]
+            }
+        } else if entity.visibility == 0u32 {
+            entity.flags = entity.flags | ba_scene_graph.ENTITY_AUTHORED_HIDDEN
+        }
+        if o.ty is ba_blend.ObjectType.Mesh {
+            let is_mesh = match blend.get(o.data) {
+                .Some(v) => v.ty == "Mesh"
+                .None => false
+            }
+            if is_mesh {
+                let slots = Vec.new<[u8; 16]>()
+                let si: u64 = 0u64
+                while si < o.material_slots.len() {
+                    slots.push(ep_key(ns, b"MA", o.material_slots[si].material))
+                    si += 1u64
+                }
+                if slots.is_empty() {
+                    slots.push(ep_key(ns, b"MA", 0u64))
+                }
+                let has_render = false
+                let mi: u64 = 0u64
+                while mi < o.modifiers.len() {
+                    if o.modifiers[mi].show_render {
+                        has_render = true
+                        break
+                    }
+                    mi += 1u64
+                }
+                if has_render {
+                    let gid = ep_key(ns, b"evaluated", o.old)
+                    if plan.dyn_geom_obs.contains(o.old) {
+                        dyn_evaluated.insert(ba_core.id_key(gid), idx)
+                    }
+                    entity.geometry = gid
+                } else {
+                    let linked_obj = false
+                    let li: u64 = 0u64
+                    while li < o.material_slots.len() {
+                        if o.material_slots[li].linked_to_object {
+                            linked_obj = true
+                            break
+                        }
+                        li += 1u64
+                    }
+                    if linked_obj {
+                        entity.geometry = ba_core.blend_bridge.override_geometry_key(ns, o.data, slots)
+                    } else {
+                        entity.geometry = ep_key(ns, b"ME", o.data)
+                    }
+                }
+                if plan.dyn_geom_obs.contains(o.old) {
+                    let inner: std.BTreeMap<ba_core.OrdId16, Vec<[u8; 16]>> = if dyn_bindings.lookup(o.data) is .Some(v) {
+                        v
+                    } else {
+                        std.BTreeMap.new<ba_core.OrdId16, Vec<[u8; 16]>>()
+                    }
+                    let geom_ord = ba_core.OrdId16.from_id(entity.geometry)
+                    if !inner.contains(geom_ord) {
+                        inner.insert(geom_ord, move slots)
+                    }
+                    dyn_bindings.insert(o.data, move inner)
+                }
+            }
+        } else if o.ty is ba_blend.ObjectType.Camera {
+            if plan.dyn_camera_obs.contains(o.old) {
+                dyn_camera_indices.push((id, idx))
+            }
+        } else if o.ty is ba_blend.ObjectType.Light {
+            if plan.dyn_light_obs.contains(o.old) {
+                let was_present = prev_snap.light(id) is .Some(_)
+                let is_present = entity.visibility != 0u32
+                if was_present != is_present {
+                    return .Ok(.None)
+                }
+                if is_present {
+                    dyn_light_indices.push((id, idx))
+                }
+            }
+        }
+        local_scene.entities.insert(ba_core.id_key(id), move entity)
+    }
+
+    if plan.dyn_has_constraints_or_rigs {
+        let _ = ba_core.blend_bridge.constraints.solve(
+            blend,
+            mut local_scene,
+            poses,
+            influences,
+            { old => ep_key(ns, b"OB", old) },
+        )
+    }
+
+    // Build combined worlds map lazily.
+    let dyn_worlds = Map.with_capacity<u64, math.Mat4>(dyn_objects.len())
+    for oi in 0u64..dyn_objects.len() {
+        let o = dyn_objects[oi]
+        let eid = ep_key(ns, b"OB", o.old)
+        if local_scene.entities.get_view(ba_core.id_key(eid)) is .Some(e) {
+            dyn_worlds.insert(o.old, ep_matrix(e.transform))
+        }
+    }
+    let merged_worlds = Map.new<u64, math.Mat4>()
+    let merged_opt: Option<Map<u64, math.Mat4>> = .None
+    let merged_built = false
+
+    // 4) Re-lower dynamic World, dynamic Materials, dynamic Cameras, dynamic Lights into a temp Scene.
+    let temp_scene = ba_scene_graph.Scene {
+        frame: frame_i32
+        subframe: subframe
+        provenance: cached.base_scene.provenance.clone()
+        world: cached.base_scene.world.clone()
+        resources: ba_scene_graph.Resources.new()
+    }
+    let new_dyn_asset_ids = Vec.new<[u8; 16]>()
+
+    if plan.world_dynamic {
+        let worlds_list = blend.worlds()
+        let source_none = source is .None
+        let found_w: Option<ba_blend.World> = .None
+        let wi: u64 = 0u64
+        while wi < worlds_list.len() {
+            let w = worlds_list[wi].clone()
+            if w.old == plan.world_old || source_none {
+                found_w = .Some(w)
+                break
+            }
+            wi += 1u64
+        }
+        if found_w is .Some(w) {
+            ba_core.blend_bridge.background_with_denoise(blend, w, frame, mut temp_scene, dir, mut warnings, denoise_use_gpu_override)?
+            cached.base_scene.world = temp_scene.world.clone()
+            patch.world = .Some(temp_scene.world.clone())
+        }
+    }
+
+    let updated_mat_digests = Vec.new<(u64, [u8; 32])>()
+    let updated_mat_assets = Vec.new<(u64, Vec<[u8; 16]>)>()
+    let kept_mat_asset_ids = Set.new<ba_scene_graph.IdKey16>()
+    if plan.dyn_materials.len() > 0u64 {
+        let dyn_worlds_for_digest: Option<Map<u64, math.Mat4>> = .Some(dyn_worlds.clone())
+        let dyn_mat_list = plan.dyn_materials.items()
+        for ma_old in move dyn_mat_list {
+            let raw_opt = blend.get(ma_old)
+            if raw_opt is .None {
+                continue
+            }
+            let .Some(raw) = raw_opt else {
+                continue
+            }
+            let skip_material = false
+            if plan.dyn_mat_meta.get_view(ma_old) is .Some(meta) {
+                if meta.1 {
+                    let tc_targets = meta.0.clone()
+                    let cur_digest = material_frame_digest(
+                        blend,
+                        raw,
+                        frame,
+                        tc_targets.view_of(),
+                        plan.static_worlds,
+                        dyn_worlds_for_digest,
+                        cached_pair,
+                    )
+                    let digest_same = false
+                    let prev_digest_opt = plan.last_mat_digests.lookup(ma_old)
+                    match prev_digest_opt {
+                        .Some(prev_d) => {
+                            if std.bytes.eq(prev_d, cur_digest) {
+                                digest_same = true
+                            }
+                        }
+                        .None => {}
+                    }
+                    if digest_same {
+                        if plan.dyn_mat_assets.get_view(ma_old) is .Some(aids) {
+                            let ai_old: u64 = 0u64
+                            while ai_old < aids.len() {
+                                let _ = kept_mat_asset_ids.insert(ba_core.id_key(aids[ai_old]))
+                                ai_old += 1u64
+                            }
+                        }
+                        skip_material = true
+                    } else {
+                        updated_mat_digests.push((ma_old, cur_digest))
+                    }
+                }
+            }
+            if skip_material {
+                continue
+            }
+            let before_assets = Set.new<ba_scene_graph.IdKey16>()
+            let bkeys = temp_scene.assets.map.keys()
+            let bi2: u64 = 0u64
+            while bi2 < bkeys.len() {
+                let _ = before_assets.insert(bkeys[bi2])
+                bi2 += 1u64
+            }
+            let m = ba_blend.Material.from_value(raw)
+            ba_core.blend_bridge.animation.sample_material_with_actions(blend, raw, frame, mut m, cached_pair)
+            if !merged_built {
+                merged_worlds = ep_build_merged_worlds(plan.static_worlds, dyn_worlds)
+                merged_opt = .Some(merged_worlds.clone())
+                merged_built = true
+            }
+            let graph_res = ba_core.blend_bridge.surface.material_with_context_with_denoise(
+                blend,
+                m,
+                mut temp_scene,
+                dir,
+                merged_opt,
+                true,
+                mut warnings,
+                denoise_use_gpu_override,
+            )
+            let graph = match graph_res {
+                .Ok(v) => v
+                .Err(e) => return .Err(ba_core.ctx(e, "material ${m.name}"))
+            }
+            let mat_new_assets = Vec.new<[u8; 16]>()
+            let akeys = temp_scene.assets.map.keys()
+            let ai2: u64 = 0u64
+            while ai2 < akeys.len() {
+                let ak = akeys[ai2]
+                if !before_assets.contains(ak) {
+                    mat_new_assets.push(ba_core.key_id(ak))
+                }
+                ai2 += 1u64
+            }
+            ba_scene_graph.slb_sort_ids(mut mat_new_assets)
+            updated_mat_assets.push((ma_old, move mat_new_assets))
+            // Preserve staged shader attribute rewrites (.cycles.attr.* and active UV promotion).
+            if plan.mat_staged_generic_names.get_view(ma_old) is .Some(generic_set) {
+                let ni: u64 = 0u64
+                while ni < graph.nodes.len() {
+                    if graph.nodes[ni].1.ty == "attribute" {
+                        if graph.nodes[ni].1.params.get_cloned_str("attribute") is .Some(pv) {
+                            match pv {
+                                .Str(name) => {
+                                    if generic_set.contains(name) {
+                                        graph.nodes[ni].1.params.insert(
+                                            "attribute",
+                                            ba_scene_graph.ShaderValue.Str(".cycles.attr.${name}"),
+                                        )
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    ni += 1u64
+                }
+            }
+            if plan.mat_active_uv_labels.get_view(ma_old) is .Some(uv_set) {
+                let ni2: u64 = 0u64
+                while ni2 < graph.nodes.len() {
+                    let node_id = graph.nodes[ni2].0
+                    let ty_attr = graph.nodes[ni2].1.ty == "attribute"
+                    let ty_nm = graph.nodes[ni2].1.ty == "normal_map"
+                    if ty_attr || ty_nm {
+                        let matched_name = false
+                        if graph.nodes[ni2].1.params.get_cloned_str("attribute") is .Some(pv) {
+                            match pv {
+                                .Str(name) => {
+                                    if uv_set.contains(name) {
+                                        matched_name = true
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if matched_name {
+                            if ty_attr {
+                                let tc_opt = ba_scene_graph.ShaderNode.named("texture_coordinate")
+                                if tc_opt is .Some(tc) {
+                                    graph.nodes[ni2].1 = tc.clone()
+                                }
+                                let li2: u64 = 0u64
+                                while li2 < graph.links.len() {
+                                    if graph.links[li2].src == node_id {
+                                        graph.links[li2].out = "UV"
+                                    }
+                                    li2 += 1u64
+                                }
+                            } else {
+                                let _ = graph.nodes[ni2].1.params.remove("attribute")
+                            }
+                        }
+                    }
+                    ni2 += 1u64
+                }
+            }
+            let mid = ep_key(ns, b"MA", m.old)
+            let new_axis = ba_core.blend_bridge.generated.lower(
+                m,
+                mut graph,
+                mut temp_scene,
+                dyn_objects.view_of(),
+            )?
+            let old_axis: Option<u64> = match cached.axes.lookup(ba_core.id_key(mid)) {
+                .Some(v) => .Some(v)
+                .None => .None
+            }
+            let axis_same = false
+            if new_axis is .None && old_axis is .None {
+                axis_same = true
+            } else if new_axis is .Some(na) && old_axis is .Some(oa) {
+                if na == oa {
+                    axis_same = true
+                }
+            }
+            if !axis_same {
+                return .Ok(.None)
+            }
+            let old_needs_uv = false
+            if cached.base_scene.materials.get_view(ba_core.id_key(mid)) is .Some(old_m) {
+                old_needs_uv = ep_material_needs_uv(old_m)
+            }
+            let new_needs_uv = ep_material_needs_uv(graph)
+            if new_needs_uv && !old_needs_uv {
+                return .Ok(.None)
+            }
+            cached.base_scene.materials.insert(ba_core.id_key(mid), graph.clone())
+            patch.materials_put.push((mid, move graph))
+        }
+    }
+
+    for ci in 0u64..dyn_camera_indices.len() {
+        let id = dyn_camera_indices[ci].0
+        let idx = dyn_camera_indices[ci].1
+        let o = dyn_objects[idx]
+        let camera_opt = blend.camera(o.data)
+        if camera_opt is .None {
+            continue
+        }
+        let .Some(c) = camera_opt else {
+            continue
+        }
+        let focus: Option<math.Mat4> = .None
+        if c.focus_object is .Some(fold) {
+            if c.use_dof && c.focus_subtarget.is_empty() {
+                let dw_focus = dyn_worlds.lookup(fold)
+                match dw_focus {
+                    .Some(m) => {
+                        focus = .Some(m)
+                    }
+                    .None => {
+                        let sw_focus = plan.static_worlds.lookup(fold)
+                        match sw_focus {
+                            .Some(m2) => {
+                                focus = .Some(m2)
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+        let pose = match local_scene.entities.get_view(ba_core.id_key(id)) {
+            .Some(e) => ep_matrix(e.transform)
+            .None => continue
+        }
+        let cam = ba_core.blend_bridge.camera(id, c, pose, focus)?
+        let cam_same = false
+        if cached.base_scene.cameras.get_view(ba_core.id_key(id)) is .Some(old_cam) {
+            if old_cam.clone() == cam {
+                cam_same = true
+            }
+        }
+        if !cam_same {
+            cached.base_scene.cameras.insert(ba_core.id_key(id), cam.clone())
+            patch.cameras_put.push((id, move cam))
+        }
+    }
+
+    for li in 0u64..dyn_light_indices.len() {
+        let id = dyn_light_indices[li].0
+        let idx = dyn_light_indices[li].1
+        let o = dyn_objects[idx]
+        let light_opt = blend.light(o.data)
+        if light_opt is .None {
+            continue
+        }
+        let .Some(l_data) = light_opt else {
+            continue
+        }
+        let pose = match local_scene.entities.get_view(ba_core.id_key(id)) {
+            .Some(e) => ep_matrix(e.transform)
+            .None => continue
+        }
+        let l = ba_core.blend_bridge.lower_light_with_context_with_denoise(
+            blend,
+            id,
+            l_data,
+            pose,
+            mut temp_scene,
+            dir,
+            mut warnings,
+            denoise_use_gpu_override,
+        )?
+        let light_same = false
+        if cached.base_scene.lights.get_view(ba_core.id_key(id)) is .Some(old_l) {
+            if old_l.clone() == l {
+                light_same = true
+            }
+        }
+        if !light_same {
+            cached.base_scene.lights.insert(ba_core.id_key(id), l.clone())
+            patch.lights_put.push((id, move l))
+        }
+    }
+
+    // Reconcile any newly emitted dynamic material/world/light assets and resources.
+    patch.resources.extend_from(temp_scene.resources)
+    let new_asset_set = kept_mat_asset_ids
+    let kept_items = new_asset_set.items()
+    for aid in move kept_items {
+        new_dyn_asset_ids.push(ba_core.key_id(aid))
+    }
+    let tkeys = temp_scene.assets.map.keys()
+    let tids = Vec.with_capacity<[u8; 16]>(tkeys.len())
+    let ti2: u64 = 0u64
+    while ti2 < tkeys.len() {
+        tids.push(ba_core.key_id(tkeys[ti2]))
+        ti2 += 1u64
+    }
+    ba_scene_graph.slb_sort_ids(mut tids)
+    for ai3 in 0u64..tids.len() {
+        let aid = tids[ai3]
+        let bytes_opt = temp_scene.assets.map.lookup(ba_core.id_key(aid))
+        match bytes_opt {
+            .Some(bytes) => {
+                if !ba_core.blend_bridge.is_settings_asset(bytes.view_of()) {
+                    if new_asset_set.insert(ba_core.id_key(aid)) {
+                        new_dyn_asset_ids.push(aid)
+                    }
+                    patch.assets_put.push((aid, move bytes))
+                }
+            }
+            .None => {}
+        }
+    }
+    let old_dyn_assets = plan.dyn_asset_ids.view_of()
+    let oi2: u64 = 0u64
+    while oi2 < old_dyn_assets.len() {
+        let old_aid = old_dyn_assets[oi2]
+        if !new_asset_set.contains(ba_core.id_key(old_aid))
+            && !plan.static_asset_ids.contains(ba_core.id_key(old_aid))
+        {
+            patch.assets_remove.push(old_aid)
+        }
+        oi2 += 1u64
+    }
+
+    // 5) Re-evaluate ONLY dynamic meshes (dyn_bindings).
+    let eval_cages = Map.new<u64, Vec<[f32; 3]>>()
+    let staged_geom_ids = Set.new<ba_scene_graph.IdKey16>()
+    let pointiness_geom_ids = Set.new<ba_scene_graph.IdKey16>()
+    for si2 in 0u64..plan.dyn_staged_attrs.len() {
+        let e = plan.dyn_staged_attrs[si2]
+        let _ = staged_geom_ids.insert(ba_core.id_key(e.geom_id))
+        let has_point = false
+        let ai4: u64 = 0u64
+        while ai4 < e.attrs.len() {
+            if e.attrs[ai4].kind is CachedStagedAttrKind.Pointiness {
+                has_point = true
+                break
+            }
+            ai4 += 1u64
+        }
+        if has_point {
+            let _ = pointiness_geom_ids.insert(ba_core.id_key(e.geom_id))
+        }
+    }
+    let dyn_mesh_hashes = Map.new<ba_scene_graph.IdKey16, ([u8; 32], [u8; 32], u64)>()
+    let dyn_pointiness_data = Map.new<ba_scene_graph.IdKey16, (Vec<[f32; 3]>, Vec<[f32; 3]>)>()
+
+    if !dyn_bindings.is_empty() {
+        let remaining: u64 = std.u64.MAX
+        let mesh_res_scene = ba_core.scene.default_scene()
+        let binding_keys = dyn_bindings.keys()
+        for bi3 in 0u64..binding_keys.len() {
+            let mesh_old = binding_keys[bi3]
+            let users_opt = dyn_bindings.lookup(mesh_old)
+            if users_opt is .None {
+                continue
+            }
+            let .Some(users) = users_opt else {
+                continue
+            }
+            let user_entries = users.entries_cloned()
+            let all_no_mods = true
+            let ue: u64 = 0u64
+            while ue < user_entries.len() {
+                let uid = ba_core.OrdId16.to_id(user_entries[ue].0)
+                if dyn_evaluated.contains(ba_core.id_key(uid)) {
+                    all_no_mods = false
+                    break
+                }
+                ue += 1u64
+            }
+            let any_generated_axis = false
+            let ue2: u64 = 0u64
+            while ue2 < user_entries.len() {
+                let slots_u = user_entries[ue2].1
+                let si3: u64 = 0u64
+                while si3 < slots_u.len() {
+                    if cached.axes.contains(ba_core.id_key(slots_u[si3])) {
+                        any_generated_axis = true
+                        break
+                    }
+                    si3 += 1u64
+                }
+                if any_generated_axis {
+                    break
+                }
+                ue2 += 1u64
+            }
+            let fast_done = false
+            if all_no_mods && !any_generated_axis {
+                if plan.dyn_mesh_cache.get_view(mesh_old) is .Some(cached_dm) {
+                    if cached_dm.prepared_shapes is .Some(prepared) {
+                        if cached_dm.deform_topo is .Some(deform_topo) {
+                            let eval_res = prepared.evaluate(blend, frame, cached_pair)
+                            match eval_res {
+                                .Ok(deformed_positions) => {
+                                    let normals_opt = deform_topo.try_deform_normals(
+                                        cached_dm.base_mesh,
+                                        deformed_positions.view_of(),
+                                    )
+                                    match normals_opt {
+                                        .Some(deformed_normals) => {
+                                        let any_baattr = false
+                                        let ue3: u64 = 0u64
+                                        while ue3 < user_entries.len() {
+                                            let uid = ba_core.OrdId16.to_id(user_entries[ue3].0)
+                                            if staged_geom_ids.contains(ba_core.id_key(uid)) {
+                                                any_baattr = true
+                                                break
+                                            }
+                                            ue3 += 1u64
+                                        }
+                                        let p_hash_opt: Option<[u8; 32]> = .None
+                                        if any_baattr {
+                                            p_hash_opt = .Some(canonical_positions_hash(deformed_positions.view_of()))
+                                        }
+                                        if user_entries.len() == 1u64 {
+                                            let id = ba_core.OrdId16.to_id(user_entries[0u64].0)
+                                            if p_hash_opt is .Some(p_hash) {
+                                                dyn_mesh_hashes.insert(
+                                                    ba_core.id_key(id),
+                                                    (p_hash, cached_dm.base_indices_hash, deformed_positions.len()),
+                                                )
+                                            }
+                                            if pointiness_geom_ids.contains(ba_core.id_key(id)) {
+                                                dyn_pointiness_data.insert(
+                                                    ba_core.id_key(id),
+                                                    (deformed_positions.clone(), deformed_normals.clone()),
+                                                )
+                                            }
+                                            patch.meshes_deform_put.push(ba_scene_graph.MeshDeformPatch {
+                                                id: id
+                                                positions: move deformed_positions
+                                                positions_hash: p_hash_opt
+                                                normals: move deformed_normals
+                                                corner_normals: false
+                                                attrs: .None
+                                            })
+                                        } else {
+                                            let ue4: u64 = 0u64
+                                            while ue4 < user_entries.len() {
+                                                let id = ba_core.OrdId16.to_id(user_entries[ue4].0)
+                                                if p_hash_opt is .Some(p_hash) {
+                                                    if staged_geom_ids.contains(ba_core.id_key(id)) {
+                                                        dyn_mesh_hashes.insert(
+                                                            ba_core.id_key(id),
+                                                            (p_hash, cached_dm.base_indices_hash, deformed_positions.len()),
+                                                        )
+                                                    }
+                                                }
+                                                if pointiness_geom_ids.contains(ba_core.id_key(id)) {
+                                                    dyn_pointiness_data.insert(
+                                                        ba_core.id_key(id),
+                                                        (deformed_positions.clone(), deformed_normals.clone()),
+                                                    )
+                                                }
+                                                patch.meshes_deform_put.push(ba_scene_graph.MeshDeformPatch {
+                                                    id: id
+                                                    positions: deformed_positions.clone()
+                                                    positions_hash: p_hash_opt
+                                                    normals: deformed_normals.clone()
+                                                    corner_normals: false
+                                                    attrs: .None
+                                                })
+                                                ue4 += 1u64
+                                            }
+                                        }
+                                        fast_done = true
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if fast_done {
+                continue
+            }
+
+            let mesh: ba_blend.Mesh = if plan.dyn_mesh_cache.get_view(mesh_old) is .Some(cdm) {
+                cdm.base_mesh.clone()
+            } else {
+                ep_lift_blend_ctx(blend.mesh(mesh_old), "mesh ${mesh_old}")?
+            }
+            let has_key = match blend.get(mesh.old) {
+                .Some(v) => v.ptr("key") != 0u64
+                .None => false
+            }
+            if has_key {
+                let needs_shapes = false
+                let ue5: u64 = 0u64
+                while ue5 < user_entries.len() {
+                    let uid = ba_core.OrdId16.to_id(user_entries[ue5].0)
+                    match dyn_evaluated.lookup(ba_core.id_key(uid)) {
+                        .Some(owner_idx) => {
+                            if !skins.contains(dyn_objects[owner_idx].old) {
+                                needs_shapes = true
+                                break
+                            }
+                        }
+                        .None => {
+                            needs_shapes = true
+                            break
+                        }
+                    }
+                    ue5 += 1u64
+                }
+                if needs_shapes {
+                    let res_opt: Option<Result<Vec<[f32; 3]>, ba_core.Error>> = .None
+                    if plan.dyn_mesh_cache.get_view(mesh_old) is .Some(cdm2) {
+                        if cdm2.prepared_shapes is .Some(prepared2) {
+                            res_opt = .Some(prepared2.evaluate(blend, frame, cached_pair))
+                        }
+                    }
+                    let res: Result<Vec<[f32; 3]>, ba_core.Error> = match res_opt {
+                        .Some(r) => r
+                        .None => ba_core.blend_bridge.shapes.positions(blend, mesh, frame)
+                    }
+                    match res {
+                        .Ok(positions) => {
+                            mesh.positions = positions
+                            mesh.normals.clear()
+                            mesh.custom_normals = .None
+                        }
+                        .Err(error) => {
+                            warnings.push("Mesh '${mesh.name}': shape keys failed: ${error.message}")
+                        }
+                    }
+                }
+            }
+
+            let ui: u64 = 0u64
+            while ui < user_entries.len() {
+                let id = ba_core.OrdId16.to_id(user_entries[ui].0)
+                let slots = user_entries[ui].1.clone()
+                let eval_cage: Option<ba_blend.Mesh> = .None
+                let lowered_result: Option<ba_scene_graph.Mesh> = .None
+                if dyn_evaluated.lookup(ba_core.id_key(id)) is .Some(owner_idx) {
+                    let owner_object = dyn_objects[owner_idx]
+                    if !merged_built {
+                        merged_worlds = ep_build_merged_worlds(plan.static_worlds, dyn_worlds)
+                        merged_opt = .Some(merged_worlds.clone())
+                        merged_built = true
+                    }
+                    let nodes_context = ba_core.blend_bridge.nodes_mesh.NodesContext.new(
+                        dyn_objects,
+                        skins,
+                        merged_worlds,
+                        poses,
+                    )
+                    let skin_opt = skins.get_cloned(owner_object.old)
+                    let res0 = ba_core.blend_bridge.eval.lower_in_with_cage_warnings(
+                        blend,
+                        mut mesh,
+                        owner_object,
+                        slots.view_of(),
+                        skin_opt,
+                        mut remaining,
+                        mut nodes_context,
+                        mut eval_cage,
+                        mut warnings,
+                    )
+                    match res0 {
+                        .Ok(result) => {
+                            if eval_cage is .Some(cage) {
+                                eval_cages.insert(owner_object.old, cage.positions.clone())
+                            }
+                            if result.indices.is_empty() && blend.evaluation is ba_blend.InstanceMode.Render {
+                                return .Ok(.None)
+                            }
+                            lowered_result = .Some(result)
+                        }
+                        .Err(error) => {
+                            warnings.push("Object '${owner_object.name}': modifier stack failed: ${error.message}")
+                        }
+                    }
+                }
+                let lowered = match lowered_result {
+                    .Some(result) => result
+                    .None => {
+                        if dyn_evaluated.lookup(ba_core.id_key(id)) is .Some(owner_idx) {
+                            let owner_object = dyn_objects[owner_idx]
+                            let linked_obj = false
+                            let si4: u64 = 0u64
+                            while si4 < owner_object.material_slots.len() {
+                                if owner_object.material_slots[si4].linked_to_object {
+                                    linked_obj = true
+                                    break
+                                }
+                                si4 += 1u64
+                            }
+                            if !linked_obj {
+                                id = ep_key(ns, b"ME", mesh.old)
+                                let ob_key = ba_core.id_key(ep_key(ns, b"OB", owner_object.old))
+                                if local_scene.entities.get_view(ob_key) is .Some(_) {
+                                    let ent_opt = local_scene.entities.lookup(ob_key)
+                                    match ent_opt {
+                                        .Some(ent0) => {
+                                            ent0.geometry = id
+                                            local_scene.entities.insert(ob_key, move ent0)
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                        }
+                        let lower_res = ba_core.blend_bridge.geometry.lower(mesh, move slots)
+                        match lower_res {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(ba_core.ctx(e, "mesh ${mesh.name}"))
+                        }
+                    }
+                }
+                if lowered.uv.is_empty() {
+                    let missing_uv = false
+                    let si5: u64 = 0u64
+                    while si5 < lowered.slots.len() {
+                        if cached.base_scene.materials.get_view(ba_core.id_key(lowered.slots[si5])) is .Some(material) {
+                            if ep_material_needs_uv(material) {
+                                missing_uv = true
+                                break
+                            }
+                        }
+                        si5 += 1u64
+                    }
+                    if missing_uv {
+                        let want = lowered.indices.len() * 3u64
+                        while lowered.uv.len() < want {
+                            lowered.uv.push([0.0f32, 0.0f32])
+                        }
+                    }
+                }
+                ba_core.blend_bridge.generated.project(mut lowered, cached.axes)
+
+                let mesh_old_local = mesh.old
+                let color_has = false
+                if eval_cage is .Some(cage) {
+                    if cage.colors.len() > 0u64 {
+                        color_has = true
+                    }
+                } else {
+                    if mesh.colors.len() > 0u64 {
+                        color_has = true
+                    }
+                }
+                if color_has {
+                    let default_color: Option<str> = .None
+                    if plan.dyn_mesh_cache.get_view(mesh_old_local) is .Some(cdmc) {
+                        if cdmc.default_color is .Some(dc) {
+                            default_color = .Some(dc.clone())
+                        }
+                    }
+                    if default_color is .None {
+                        if blend.get(mesh_old_local) is .Some(raw_mesh) {
+                            let render = raw_mesh.string("default_color_attribute")
+                            if !render.is_empty() {
+                                default_color = .Some(render.clone())
+                            } else {
+                                let active = raw_mesh.string("active_color_attribute")
+                                if !active.is_empty() {
+                                    default_color = .Some(active.clone())
+                                }
+                            }
+                        }
+                    }
+                    let col_res: Result<(), ba_core.Error> = .Ok(())
+                    if eval_cage is .Some(cage) {
+                        col_res = ba_core.blend_bridge.geometry.colors_with_default(
+                            cage,
+                            default_color,
+                            mut lowered,
+                            cached.base_scene.materials,
+                            mut mesh_res_scene.resources,
+                        )
+                    } else {
+                        col_res = ba_core.blend_bridge.geometry.colors_with_default(
+                            mesh,
+                            default_color,
+                            mut lowered,
+                            cached.base_scene.materials,
+                            mut mesh_res_scene.resources,
+                        )
+                    }
+                    col_res?
+                }
+                if staged_geom_ids.contains(ba_core.id_key(id)) {
+                    let p_hash = canonical_positions_hash(lowered.positions.view_of())
+                    let i_hash = canonical_indices_hash(lowered.indices.view_of())
+                    dyn_mesh_hashes.insert(ba_core.id_key(id), (p_hash, i_hash, lowered.positions.len()))
+                }
+                if pointiness_geom_ids.contains(ba_core.id_key(id)) {
+                    dyn_pointiness_data.insert(
+                        ba_core.id_key(id),
+                        (lowered.positions.clone(), lowered.normals.clone()),
+                    )
+                }
+
+                // Only maintain PreviewPolygons when a preview rasterizer has
+                // already requested them; Cycles/headless renders allocate none.
+                let id_key16 = ba_core.id_key(id)
+                let cs_pos_len: u64 = 0u64
+                let cs_fo_len: u64 = 0u64
+                let cs_cv_len: u64 = 0u64
+                if eval_cage is .Some(cage) {
+                    cs_pos_len = cage.positions.len()
+                    cs_fo_len = cage.face_offsets.len()
+                    cs_cv_len = cage.corner_verts.len()
+                } else {
+                    cs_pos_len = mesh.positions.len()
+                    cs_fo_len = mesh.face_offsets.len()
+                    cs_cv_len = mesh.corner_verts.len()
+                }
+                let poly_mode: u64 = 0u64
+                let poly_new: Option<ba_core.blend_bridge.PreviewPolygons> = .None
+                if cached.polygons is .Some(existing_map) {
+                    if cs_pos_len == lowered.positions.len() && cs_fo_len >= 2u64 {
+                        let poly_unchanged = false
+                        if existing_map.get_view(id_key16) is .Some(p) {
+                            poly_unchanged = p.vertex_count == cs_pos_len
+                                && p.face_offsets.len() == cs_fo_len
+                                && p.corner_verts.len() == cs_cv_len
+                                && !dyn_evaluated.contains(id_key16)
+                        }
+                        if !poly_unchanged {
+                            poly_mode = 1u64
+                            if eval_cage is .Some(cage) {
+                                poly_new = .Some(ba_core.blend_bridge.PreviewPolygons {
+                                    vertex_count: cs_pos_len
+                                    face_offsets: cage.face_offsets.clone()
+                                    corner_verts: cage.corner_verts.clone()
+                                    sharp_face: cage.sharp_face.clone()
+                                    material_indices: cage.material_indices.clone()
+                                })
+                            } else {
+                                poly_new = .Some(ba_core.blend_bridge.PreviewPolygons {
+                                    vertex_count: cs_pos_len
+                                    face_offsets: mesh.face_offsets.clone()
+                                    corner_verts: mesh.corner_verts.clone()
+                                    sharp_face: mesh.sharp_face.clone()
+                                    material_indices: mesh.material_indices.clone()
+                                })
+                            }
+                        }
+                    } else if existing_map.contains(id_key16) {
+                        poly_mode = 2u64
+                    }
+                } else {
+                    poly_mode = 3u64
+                }
+                if poly_mode == 1u64 {
+                    let next_map = match cached.polygons {
+                        .Some(m) => m.clone()
+                        .None => Map.new<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>()
+                    }
+                    match poly_new {
+                        .Some(p) => {
+                            next_map.insert(id_key16, move p)
+                        }
+                        .None => {}
+                    }
+                    cached.polygons = .Some(move next_map)
+                } else if poly_mode == 2u64 {
+                    let next_map = match cached.polygons {
+                        .Some(m) => m.clone()
+                        .None => Map.new<ba_scene_graph.IdKey16, ba_core.blend_bridge.PreviewPolygons>()
+                    }
+                    let _ = next_map.remove(id_key16)
+                    cached.polygons = .Some(move next_map)
+                } else if poly_mode == 3u64 {
+                    cached.polygons = .None
+                }
+                patch.meshes_put.push((id, move lowered))
+                ui += 1u64
+            }
+        }
+        patch.resources.extend_from(mesh_res_scene.resources)
+    }
+
+    // 5b) Emit updated BAATTR02 assets for dynamic geometry objects
+    //     and remove previous frame's dynamic BAATTR02 assets.
+    let new_dyn_baattr_ids = Vec.new<[u8; 16]>()
+    if plan.dyn_staged_attrs.len() > 0u64 {
+        let encoded = Vec.new<([u8; 16], [u8; 32], Vec<u8>)>()
+        let si6: u64 = 0u64
+        while si6 < plan.dyn_staged_attrs.len() {
+            let entry = plan.dyn_staged_attrs[si6]
+            let hash_opt = dyn_mesh_hashes.lookup(ba_core.id_key(entry.geom_id))
+            match hash_opt {
+                .Some(hpair) => {
+                let p_hash = hpair.0
+                let i_hash = hpair.1
+                let v_count = hpair.2
+                let ai5: u64 = 0u64
+                while ai5 < entry.attrs.len() {
+                    let attr = entry.attrs[ai5]
+                    match attr.kind {
+                        .StaticPoint { raw_bytes: raw_b, expected_verts: expected_verts } => {
+                            if expected_verts == v_count {
+                                let item = ba_core.blend_bridge.shader_attributes.encode_baattr02_hashed(
+                                    p_hash,
+                                    i_hash,
+                                    entry.entity_id,
+                                    attr.label,
+                                    false,
+                                    raw_b,
+                                )
+                                encoded.push(move item)
+                            }
+                        }
+                        .StaticCornerOrFace {
+                            domain: _domain,
+                            values: _values,
+                            cached_raw_bytes: raw_cf,
+                            cached_indices_hash: cached_indices_hash
+                        } => {
+                            if cached_indices_hash == i_hash {
+                                let item = ba_core.blend_bridge.shader_attributes.encode_baattr02_hashed(
+                                    p_hash,
+                                    i_hash,
+                                    entry.entity_id,
+                                    attr.label,
+                                    true,
+                                    raw_cf,
+                                )
+                                encoded.push(move item)
+                            } else {
+                                if plan.dyn_mesh_cache.contains(entry.mesh_old) {
+                                    return .Ok(.None)
+                                }
+                            }
+                        }
+                        .StaticUv {
+                            uv_name: _uv_name,
+                            cached_raw_bytes: raw_uv,
+                            cached_indices_hash: cached_indices_hash
+                        } => {
+                            if cached_indices_hash == i_hash {
+                                let item = ba_core.blend_bridge.shader_attributes.encode_baattr02_hashed(
+                                    p_hash,
+                                    i_hash,
+                                    entry.entity_id,
+                                    attr.label,
+                                    true,
+                                    raw_uv,
+                                )
+                                encoded.push(move item)
+                            } else {
+                                return .Ok(.None)
+                            }
+                        }
+                        .Pointiness => {
+                            if plan.dyn_mesh_cache.get_view(entry.mesh_old) is .Some(cached_dm) {
+                                let pair_opt = dyn_pointiness_data.lookup(ba_core.id_key(entry.geom_id))
+                                match pair_opt {
+                                    .Some(pair) => {
+                                        let cage = cached_dm.base_mesh.clone()
+                                        cage.positions = pair.0.clone()
+                                        let raw_opt = ba_core.blend_bridge.shader_attributes.compute_pointiness_bytes(
+                                            cage,
+                                            pair.1.view_of(),
+                                        )
+                                        match raw_opt {
+                                            .Some(raw) => {
+                                                let item = ba_core.blend_bridge.shader_attributes.encode_baattr02_hashed(
+                                                    p_hash,
+                                                    i_hash,
+                                                    entry.entity_id,
+                                                    attr.label,
+                                                    false,
+                                                    raw.view_of(),
+                                                )
+                                                encoded.push(move item)
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                    ai5 += 1u64
+                }
+                }
+                .None => {}
+            }
+            si6 += 1u64
+        }
+        let new_baattr_set = Set.with_capacity<ba_scene_graph.IdKey16>(encoded.len())
+        for item in move encoded {
+            let aid = item.0
+            let _ = new_baattr_set.insert(ba_core.id_key(aid))
+            new_dyn_baattr_ids.push(aid)
+            patch.assets_put_prehashed.push((aid, item.1, move item.2))
+        }
+        let old_baattr_ids = plan.dyn_baattr_ids.view_of()
+        let oi3: u64 = 0u64
+        while oi3 < old_baattr_ids.len() {
+            let old_aid = old_baattr_ids[oi3]
+            if !new_baattr_set.contains(ba_core.id_key(old_aid))
+                && !plan.static_asset_ids.contains(ba_core.id_key(old_aid))
+            {
+                patch.assets_remove.push(old_aid)
+            }
+            oi3 += 1u64
+        }
+    }
+
+    // 6) Vertex parenting (partype == 5 | 6) for any dynamic objects.
+    if plan.dyn_has_constraints_or_rigs {
+        for oi in 0u64..dyn_objects.len() {
+            let o = dyn_objects[oi]
+            let raw_opt = blend.get(o.old)
+            if raw_opt is .None {
+                continue
+            }
+            let .Some(raw) = raw_opt else {
+                continue
+            }
+            let partype = raw.int("partype") & 15i64
+            if !(partype == 5i64 || partype == 6i64) {
+                continue
+            }
+            let parent = raw.ptr("parent")
+            let parent_eval_id = ep_key(ns, b"evaluated", parent)
+            let verts_opt: Option<view Vec<[f32; 3]>> = .None
+            if eval_cages.get_view(parent) is .Some(v) {
+                verts_opt = .Some(v)
+            } else if skins.get_view(parent) is .Some(v2) {
+                verts_opt = .Some(v2)
+            } else if cached.cages.get_view(ba_core.id_key(parent_eval_id)) is .Some(v3) {
+                verts_opt = .Some(v3)
+            }
+            if verts_opt is .None {
+                continue
+            }
+            let .Some(verts) = verts_opt else {
+                continue
+            }
+            let par_world_opt: Option<math.Mat4> = .None
+            if dyn_worlds.lookup(parent) is .Some(m) {
+                par_world_opt = .Some(m)
+            } else if plan.static_worlds.lookup(parent) is .Some(m2) {
+                par_world_opt = .Some(m2)
+            }
+            if par_world_opt is .None {
+                continue
+            }
+            let .Some(par_world) = par_world_opt else {
+                continue
+            }
+            let parent_local_opt = ba_core.blend_bridge.animation.parent_local(blend, raw, frame)
+            if parent_local_opt is .None {
+                continue
+            }
+            let .Some(parent_local) = parent_local_opt else {
+                continue
+            }
+            let parmat: math.Mat4 = math.Mat4.IDENTITY
+            if partype == 5i64 {
+                let v1_opt = ep_parent_vertex(verts, raw.int("par1"))
+                if v1_opt is .None {
+                    continue
+                }
+                let .Some(v1) = v1_opt else {
+                    continue
+                }
+                parmat = math.Mat4.from_translation(par_world.transform_point3(v1))
+            } else {
+                let v1_opt = ep_parent_vertex(verts, raw.int("par1"))
+                let v2_opt = ep_parent_vertex(verts, raw.int("par2"))
+                let v3_opt = ep_parent_vertex(verts, raw.int("par3"))
+                if v1_opt is .None || v2_opt is .None || v3_opt is .None {
+                    continue
+                }
+                let .Some(v1) = v1_opt else {
+                    continue
+                }
+                let .Some(v2) = v2_opt else {
+                    continue
+                }
+                let .Some(v3) = v3_opt else {
+                    continue
+                }
+                let q = ep_tri_to_quat(v1, v2, v3)
+                let local_tri = math.Mat4.from_quat(q)
+                local_tri.w_axis = v1.add(v2).add(v3).div(math.Vec3.splat(3.0f32)).extend(1.0f32)
+                parmat = par_world.mul(local_tri)
+            }
+            let solved = parmat.mul(parent_local)
+            if math.Mat4.is_finite(solved) && math.Mat4.determinant(solved) != 0.0f32 {
+                let ob_key = ba_core.id_key(ep_key(ns, b"OB", o.old))
+                if local_scene.entities.get_view(ob_key) is .Some(_) {
+                    let ent_opt = local_scene.entities.lookup(ob_key)
+                    match ent_opt {
+                        .Some(ent0) => {
+                            ent0.transform = ba_core.mat4_to_affine12(solved)
+                            local_scene.entities.insert(ob_key, move ent0)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // 7) Attach object_info color attribute on dynamic mesh entities if used,
+    //    and collect ONLY actually dynamic entities into patch.entities_put.
+    for oi in 0u64..dyn_objects.len() {
+        let o = dyn_objects[oi]
+        if !plan.dyn_xform_obs.contains(o.old) && !plan.dyn_geom_obs.contains(o.old) {
+            continue
+        }
+        let eid = ep_key(ns, b"OB", o.old)
+        let eid_key = ba_core.id_key(eid)
+        let ent_opt = local_scene.entities.remove(eid_key)
+        if ent_opt is .None {
+            continue
+        }
+        let .Some(ent) = ent_opt else {
+            continue
+        }
+        if o.ty is ba_blend.ObjectType.Mesh {
+            let slots = Vec.new<[u8; 16]>()
+            if o.material_slots.len() == 0u64 {
+                slots.push(ep_key(ns, b"MA", 0u64))
+            } else {
+                let si7: u64 = 0u64
+                while si7 < o.material_slots.len() {
+                    slots.push(ep_key(ns, b"MA", o.material_slots[si7].material))
+                    si7 += 1u64
+                }
+            }
+            let uses_object_info = false
+            let si8: u64 = 0u64
+            while si8 < slots.len() {
+                if cached.base_scene.materials.get_view(ba_core.id_key(slots[si8])) is .Some(m) {
+                    let ni3: u64 = 0u64
+                    while ni3 < m.nodes.len() {
+                        if m.nodes[ni3].1.ty == "object_info" {
+                            uses_object_info = true
+                            break
+                        }
+                        ni3 += 1u64
+                    }
+                }
+                if uses_object_info {
+                    break
+                }
+                si8 += 1u64
+            }
+            if uses_object_info {
+                let color_opt = ba_core.blend_bridge.object_color_property(blend.get(o.old))
+                match color_opt {
+                    .Some(color) => {
+                        let not_white = !(color[0u64] == 1.0f32 && color[1u64] == 1.0f32
+                            && color[2u64] == 1.0f32 && color[3u64] == 1.0f32)
+                        if not_white && ep_finite4(color) {
+                            let name = ep_lift_bsg(patch.resources.string("color"))?
+                            let cbytes = Vec.with_capacity<u8>(16u64)
+                            let ci2: u64 = 0u64
+                            while ci2 < 4u64 {
+                                cbytes.push_bytes(ba_core.blend_bridge.geometry.color_bytes(color[ci2]))
+                                ci2 += 1u64
+                            }
+                            let data = ep_lift_bsg(patch.resources.raw(8u16, move cbytes))?
+                            let attrs = Vec.new<ba_scene_graph.Attribute>()
+                            attrs.push(ba_scene_graph.Attribute {
+                                name: name
+                                domain: 9u16
+                                format: 8u16
+                                semantic: 0u16
+                                flags: 0u16
+                                count: 1u64
+                                data: data
+                            })
+                            ent.attrs = ep_lift_bsg(patch.resources.attributes(mut attrs))?
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        let changed = match prev_snap.entity(eid) {
+            .Some(pe) => !(pe == ent)
+            .None => true
+        }
+        if changed {
+            cached.base_scene.entities.insert(eid_key, ent.clone())
+            patch.entities_put.push(move ent)
+        }
+    }
+
+    // 8) Patch the previous validated snapshot incrementally.
+    let patched_res = ep_lift_bsg(prev_snap.patch_incremental(patch))
+    let patched = match patched_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    ba_core.blend_bridge.spill_snapshot_to_mmap(mut patched)
+    let next = patched
+    cached.base_scene.resources.adopt_backing(next)
+    cached.snapshot = .Some(next.clone())
+    cached.base_scene.frame = frame_i32
+    cached.base_scene.subframe = subframe
+    cached.frame_bits = fb
+    cached.subframe_bits = sb
+    cached.denoise_use_gpu_override = denoise_use_gpu_override
+    cached.pose_hashes_valid = false
+    if cam_changed {
+        cached.base_scene.render.camera = cur_cam_id
+    }
+    let plan_taken: Option<ba_core.blend_bridge.eval_plan.DependencyPlan> = std.mem.take(mut cached.plan)
+    match plan_taken {
+        .Some(plan_mut) => {
+            plan_mut.dyn_asset_ids = new_dyn_asset_ids
+            for item in move updated_mat_digests {
+                plan_mut.last_mat_digests.insert(item.0, item.1)
+            }
+            for item2 in move updated_mat_assets {
+                plan_mut.dyn_mat_assets.insert(item2.0, move item2.1)
+            }
+            if plan_mut.dyn_staged_attrs.len() > 0u64 {
+                plan_mut.dyn_baattr_ids = new_dyn_baattr_ids
+            }
+            if bacyc_changed {
+                plan_mut.last_bacyc_asset = cur_bacyc
+            }
+            cached.plan = .Some(move plan_mut)
+        }
+        .None => {}
+    }
+    return .Ok(.Some((next, warnings, cached.polygons.clone())))
+}
+
+/// Combined single-pass block digest computation replacing 5 full-file passes.
+pub struct BlendHashes {
+    pub non_scene: [u8; 32]
+    pub geometry_assets: [u8; 32]
+    pub materials: [u8; 32]
+    pub world: [u8; 32]
+    pub scene_struct: [u8; 32]
+}
+
+@overflow(wrap)
+pub fn BlendHashes.compute(blend: ba_blend.Blend) -> BlendHashes {
+    let non_scene_h = std.hash.Blake3.new()
+    let geom_h = std.hash.Blake3.new()
+    let mat_h = std.hash.Blake3.new()
+    let world_h = std.hash.Blake3.new()
+    let scene_h = std.hash.Blake3.new()
+
+    let blocks = blend.blocks_vec()
+    geom_h.update(ep_le_u64(blocks.len()))
+
+    // Scene header metadata for scene_struct_hash.
+    scene_h.update(ep_le_u16(blend.header.version))
+    let globs = blend.ids("GLOB")
+    if globs.len() > 0u64 {
+        let glob = globs[0u64]
+        scene_h.update(ep_le_u64(glob.ptr("curscene")))
+        scene_h.update(ep_le_u64(glob.ptr("cur_view_layer")))
+        scene_h.update(ep_le_i64(glob.int("subversion")))
+    }
+    let source = ba_core.blend_bridge.source_scene(blend)
+    let source_old = 0u64
+    if source is .Some(s) {
+        source_old = s.old
+    }
+    let excluded = Set.new<u64>()
+    if source is .Some(sc_ex) {
+        excluded = ba_core.blend_bridge.excluded_scene_data(sc_ex)
+    }
+    if source is .Some(scene) {
+        scene_h.update(ep_le_u64(scene.old))
+        let fields: [str; 4] = ["world", "master_collection", "toolsettings", "adt"]
+        for field in fields {
+            scene_h.update(ep_le_u64(scene.ptr(field)))
+        }
+        let fields2: [str; 4] = ["view_layers.first", "view_layers.last", "base.first", "base.last"]
+        for field in fields2 {
+            scene_h.update(ep_le_u64(scene.ptr(field)))
+        }
+        if scene.field("r") is .Some(render) {
+            scene_h.update(ep_le_i64(render.int("mode")))
+            scene_h.update(ep_le_u32(std.f32.to_bits(render.float("blurfac"))))
+            scene_h.update(ep_le_i64(render.int("motion_blur_position")))
+            scene_h.update(ep_le_i64(render.int("alphamode")))
+            scene_h.update(ep_le_i64(render.int("actlay")))
+            scene_h.update(ep_le_i64(render.int("simplify_subsurf")))
+            scene_h.update(ep_le_i64(render.int("simplify_subsurf_render")))
+            scene_h.update(ep_le_u32(std.f32.to_bits(render.float("simplify_particles_render"))))
+        }
+    }
+
+    let owner: [u8; 4] = [0u8; 4]
+    let in_scene = false
+    let identities = Vec.new<([u8; 4], u64)>()
+    for block in move blocks {
+        let is_id = !std.bytes.eq(block.code, b"DATA")
+        if is_id {
+            owner = block.code
+            in_scene = (source is .Some(_))
+                && std.bytes.eq(block.code, b"SC\x00\x00")
+                && block.old == source_old
+            if ep_channel_patchable(block.code) {
+                identities.push((block.code, block.old))
+            }
+        }
+        let payload = ba_blend.Blend.payload_raw(blend, block)
+
+        // 1) non_scene_hash
+        let is_scene_meta = ep_is_scene_meta(owner)
+        if !is_scene_meta {
+            ba_core.blend_bridge.hash_block(mut non_scene_h, block, payload)
+        }
+
+        // 2) geometry_assets_hash
+        let owner_patchable_non_ob = ep_channel_patchable(owner)
+            && !std.bytes.eq(owner, b"OB\x00\x00")
+        let block_patchable_id = is_id && ep_channel_patchable(block.code)
+        if !is_scene_meta && !owner_patchable_non_ob && !block_patchable_id {
+            ba_core.blend_bridge.hash_block(mut geom_h, block, payload)
+        }
+
+        // 3) materials_hash
+        if std.bytes.eq(owner, b"MA\x00\x00") || std.bytes.eq(owner, b"NT\x00\x00") {
+            ba_core.blend_bridge.hash_block(mut mat_h, block, payload)
+        }
+
+        // 4) world_hash
+        if std.bytes.eq(owner, b"WO\x00\x00") {
+            ba_core.blend_bridge.hash_block(mut world_h, block, payload)
+        }
+
+        // 5) scene_struct_hash
+        if !is_id && in_scene && !excluded.contains(block.old) {
+            ba_core.blend_bridge.hash_block(mut scene_h, block, payload)
+        }
+    }
+
+    geom_h.update(ep_le_u64(identities.len()))
+    let ident_items = identities.view_of()
+    let ii: u64 = 0u64
+    while ii < ident_items.len() {
+        let ent = ident_items[ii]
+        geom_h.update(ent.0)
+        geom_h.update(ep_le_u64(ent.1))
+        ii += 1u64
+    }
+
+    return BlendHashes {
+        non_scene: non_scene_h.finish()
+        geometry_assets: geom_h.finish()
+        materials: mat_h.finish()
+        world: world_h.finish()
+        scene_struct: scene_h.finish()
+    }
+}

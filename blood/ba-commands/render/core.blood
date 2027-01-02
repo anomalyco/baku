@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.core
+
+// --------------------------------------------------------------------------- //
+// Constants
+// --------------------------------------------------------------------------- //
+
+pub const PNG_COMPRESSION: i32 = 15i32
+pub const PREVIEW_MAX_EDGE: u32 = 960u32
+pub const MAX_SIDE: i32 = 65536i32
+pub const MAX_FRAME: i32 = 1048574i32
+pub const SIMPLIFY_OFF: i32 = -2i32
+pub const CACHE_HIT_STAGE: str = "cache_hit"
+pub const ENCODE_STAGE: str = "encode"
+pub const PUBLISH_STAGE: str = "publish"
+pub const ENCODED_STAGE: str = "encoded"
+
+pub const RES_MIN: i32 = 4i32
+pub const RES_MAX: i32 = 65536i32
+pub const PERCENTAGE_MAX: i32 = 32767i32
+pub const FPS_MAX: i32 = 32767i32
+pub const SAMPLES_MAX: i32 = 16777216i32
+
+// --------------------------------------------------------------------------- //
+// Engine / format predicates and normalisation
+// --------------------------------------------------------------------------- //
+
+pub fn allowed_engine(s: str) -> bool {
+    s == "BLENDER_EEVEE" || s == "BLENDER_WORKBENCH" || s == "CYCLES"
+}
+
+pub fn normalize_engine(s: str) -> Result<str, ba_protocol.CommandError> {
+    let u: str = ba_commands.jv.upper(s)
+    if u == "BLENDER_EEVEE" || u == "EEVEE" {
+        return .Ok("BLENDER_EEVEE")
+    }
+    if u == "BLENDER_WORKBENCH" || u == "WORKBENCH" {
+        return .Ok("BLENDER_WORKBENCH")
+    }
+    if u == "CYCLES" {
+        return .Ok("CYCLES")
+    }
+    .Err(ba_commands.jv.err_hint(
+        ba_protocol.ErrorCode.ValidationError,
+        "Unknown render engine '$s'",
+        "Use BLENDER_EEVEE, BLENDER_WORKBENCH, or CYCLES.",
+    ))
+}
+
+pub fn allowed_format(s: str) -> bool {
+    s == "PNG" || s == "JPEG" || s == "OPEN_EXR" || s == "OPEN_EXR_MULTILAYER"
+}
+
+pub fn format_ext(fmt: str) -> str {
+    if fmt == "JPEG" { return "jpg" }
+    if fmt == "OPEN_EXR" { return "exr" }
+    if fmt == "OPEN_EXR_MULTILAYER" { return "exr" }
+    "png"
+}
+
+pub fn format_from_ext(ext: str) -> Option<str> {
+    let e: str = ba_commands.jv.lower(ext)
+    if e == "png" { return .Some("PNG") }
+    if e == "jpg" || e == "jpeg" { return .Some("JPEG") }
+    if e == "exr" { return .Some("OPEN_EXR") }
+    .None
+}
+
+pub fn is_preview_preset(p: str) -> bool {
+    let l: str = ba_commands.jv.lower(p)
+    l == "workbench" || l == "wireframe" || l == "eevee_fast" || l == "eevee_full"
+}
+
+pub fn mode_engine(preset: str, scene_engine: str) -> str {
+    let l: str = ba_commands.jv.lower(preset)
+    if l == "workbench" || l == "wireframe" {
+        return "BLENDER_WORKBENCH"
+    }
+    if l == "eevee_fast" || l == "eevee_full" {
+        return "BLENDER_EEVEE"
+    }
+    scene_engine.clone()
+}
+
+// --------------------------------------------------------------------------- //
+// Resolution / dimension math
+// --------------------------------------------------------------------------- //
+
+pub fn preview_default_size(w: u32, h: u32) -> (u32, u32) {
+    let base_w: u32 = if w == 0u32 { 512u32 } else { w }
+    let base_h: u32 = if h == 0u32 { 512u32 } else { h }
+    if base_w <= PREVIEW_MAX_EDGE && base_h <= PREVIEW_MAX_EDGE {
+        return (base_w, base_h)
+    }
+    let sw: f64 = PREVIEW_MAX_EDGE.to_f64() / base_w.to_f64()
+    let sh: f64 = PREVIEW_MAX_EDGE.to_f64() / base_h.to_f64()
+    let scale: f64 = if sw < sh { sw } else { sh }
+    let rw: u32 = (base_w.to_f64() * scale).round().to_u32()
+    let rh: u32 = (base_h.to_f64() * scale).round().to_u32()
+    let ow: u32 = if rw < 1u32 { 1u32 } else { rw }
+    let oh: u32 = if rh < 1u32 { 1u32 } else { rh }
+    (ow, oh)
+}
+
+pub fn scale_dims(w: i32, h: i32, pct: i32) -> Result<(u32, u32), ba_protocol.CommandError> {
+    if w < RES_MIN || w > RES_MAX {
+        return .Err(ba_commands.jv.err_hint(
+            ba_protocol.ErrorCode.ValidationError,
+            "Resolution width must be between 4 and 65536, got $w",
+            "Use a value in the inclusive range 4..=65536.",
+        ))
+    }
+    if h < RES_MIN || h > RES_MAX {
+        return .Err(ba_commands.jv.err_hint(
+            ba_protocol.ErrorCode.ValidationError,
+            "Resolution height must be between 4 and 65536, got $h",
+            "Use a value in the inclusive range 4..=65536.",
+        ))
+    }
+    if pct < 1i32 || pct > PERCENTAGE_MAX {
+        return .Err(ba_commands.jv.err_hint(
+            ba_protocol.ErrorCode.ValidationError,
+            "Resolution percentage must be between 1 and 32767, got $pct",
+            "Use a value in the inclusive range 1..=32767.",
+        ))
+    }
+    let sw64: i64 = (w.to_i64() * pct.to_i64() + 50i64) / 100i64
+    let sh64: i64 = (h.to_i64() * pct.to_i64() + 50i64) / 100i64
+    let sw: u32 = if sw64 < 1i64 { 1u32 } else { sw64.to_u32() }
+    let sh: u32 = if sh64 < 1i64 { 1u32 } else { sh64.to_u32() }
+    .Ok((sw, sh))
+}
+
+// --------------------------------------------------------------------------- //
+// Cycles compute-device activation
+// --------------------------------------------------------------------------- //
+
+pub fn activate_cycles_device(
+    mut e: ba_commands.dom.NativeEngine,
+    cfg: ba_protocol.BaConfig,
+    requested: Option<str>,
+) -> Result<str, ba_protocol.CommandError> needs { ba_commands.svc.core.CoreSvc } {
+    let want: str = match requested {
+        .Some(r) => ba_commands.jv.upper(r),
+        .None => ba_commands.jv.upper(cfg.cycles_device)
+    }
+    if !e.gpu_on {
+        e.cycles_device_active = "CPU"
+        return .Ok("CPU")
+    }
+    if want == "" || want == "CPU" {
+        e.cycles_device_active = "CPU"
+        return .Ok("CPU")
+    }
+    let avail: Vec<str> = ba_commands.svc.core.CoreSvc.probe_cycles_devices(true)
+    let order: Vec<str> = if want == "AUTO" {
+        let v: Vec<str> = Vec.new<str>()
+        v.push("METAL")
+        v.push("OPTIX")
+        v.push("CUDA")
+        v.push("HIP")
+        v.push("ONEAPI")
+        v.push("CPU")
+        v
+    } else {
+        let v: Vec<str> = Vec.new<str>()
+        v.push(want.clone())
+        v
+    }
+    let n_order: u64 = order.len()
+    let n_avail: u64 = avail.len()
+    let oi: u64 = 0u64
+    while oi < n_order {
+        let cand: str = order[oi].clone()
+        if cand == "CPU" {
+            e.cycles_device_active = "CPU"
+            return .Ok("CPU")
+        }
+        let matched: bool = false
+        let ai: u64 = 0u64
+        while ai < n_avail {
+            if avail[ai] == cand {
+                matched = true
+                break
+            }
+            ai = ai + 1u64
+        }
+        if matched {
+            e.cycles_device_active = cand.clone()
+            return .Ok(cand)
+        }
+        oi = oi + 1u64
+    }
+    .Err(ba_commands.jv.err_hint(
+        ba_protocol.ErrorCode.InvalidState,
+        "No usable Cycles compute device for '$want'",
+        "Set config.cycles_device to AUTO or CPU, or pick a supported backend name.",
+    ))
+}
+
+pub fn enabled_cycles_devices(
+    e: ba_commands.dom.NativeEngine,
+) -> Vec<str> needs { ba_commands.svc.core.CoreSvc } {
+    let active: str = e.cycles_device_active
+    if !e.gpu_on || active == "" || active == "CPU" || active == "NONE" {
+        let _probed: Vec<str> = ba_commands.svc.core.CoreSvc.probe_cycles_devices(e.gpu_on)
+        return Vec.new<str>()
+    }
+    let v: Vec<str> = Vec.new<str>()
+    v.push("${active}_0")
+    v
+}
+
+// --------------------------------------------------------------------------- //
+// Kernel-compile state and Metal notice
+// --------------------------------------------------------------------------- //
+
+pub fn cycles_kernels_state(state: ba_commands.state.SessionState) -> std.json.Value {
+    let ready: bool = state.metal_kernel_compile_ms > 0.0
+    let st: str = if ready { "ready" } else { "none" }
+    let o: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "state", move ba_commands.jv.str_v(st))
+    ba_commands.jv.set(mut o, "compile_ms", move ba_commands.jv.f64_v(state.metal_kernel_compile_ms))
+    o
+}
+
+pub fn note_metal_kernel_compile_text(
+    mut state: ba_commands.state.SessionState,
+    text: str,
+) -> f64 {
+    let is_status: bool = ba_commands.render.console.is_metal_kernel_compile_status(text)
+    if is_status && state.metal_kernel_compile_ms <= 0.0 {
+        state.metal_kernel_compile_ms = 1.0
+    }
+    state.metal_kernel_compile_ms
+}
+
+// --------------------------------------------------------------------------- //
+// Renderer identity and digest
+// --------------------------------------------------------------------------- //
+
+pub fn renderer_identity(
+    e: ba_commands.dom.NativeEngine,
+    cfg: ba_protocol.BaConfig,
+    engine_name: str,
+    device: str,
+) -> std.json.Value {
+    let info_str: str = match e.gpu_info_json() {
+        .Ok(s) => s
+        .Err(_) => "{}"
+    }
+    let info_val: std.json.Value = match ba_commands.jv.parse(info_str) {
+        .Ok(v) => v
+        .Err(_) => ba_commands.jv.obj()
+    }
+    let backend_raw: str = ba_commands.jv.str_or(info_val, "backend", "")
+    let backend: str = if !e.gpu_on {
+        "CPU"
+    } else if device == "CPU" || device == "NONE" || device == "" {
+        if backend_raw == "" || backend_raw == "lazy" { "CPU" } else { backend_raw }
+    } else {
+        device
+    }
+    let is_cpu: bool = backend == "CPU" || backend == "NONE" || backend == ""
+    let backend_eff: str = if is_cpu { "CPU" } else { backend }
+    let vendor: str = ba_commands.jv.str_or(info_val, "vendor", "")
+    let renderer: str = ba_commands.jv.str_or(info_val, "renderer", "")
+    let version: str = ba_commands.jv.str_or(info_val, "version", "")
+
+    let gpu_arr: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    gpu_arr.push(ba_commands.jv.str_v(backend_eff))
+    gpu_arr.push(ba_commands.jv.str_v(vendor))
+    gpu_arr.push(ba_commands.jv.str_v(renderer))
+    gpu_arr.push(ba_commands.jv.str_v(version))
+
+    let cycles_obj: std.json.Value = ba_commands.jv.obj()
+    if is_cpu {
+        ba_commands.jv.set(mut cycles_obj, "compute_device_type", move ba_commands.jv.str_v("NONE"))
+        let empty: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        ba_commands.jv.set(mut cycles_obj, "devices", move ba_commands.jv.list_v(move empty))
+    } else {
+        ba_commands.jv.set(mut cycles_obj, "compute_device_type", move ba_commands.jv.str_v(backend_eff))
+        let devs: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        devs.push(ba_commands.jv.str_v("${backend_eff}_0"))
+        ba_commands.jv.set(mut cycles_obj, "devices", move ba_commands.jv.list_v(move devs))
+    }
+
+    let driver: std.json.Value = ba_commands.jv.obj()
+    let out: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "gpu", move ba_commands.jv.list_v(move gpu_arr))
+    ba_commands.jv.set(mut out, "cycles", move cycles_obj)
+    ba_commands.jv.set(mut out, "driver", move driver)
+    ba_commands.jv.set(mut out, "engine", move ba_commands.jv.str_v(engine_name))
+    ba_commands.jv.set(mut out, "cycles_device", move ba_commands.jv.str_v(cfg.cycles_device))
+    out
+}
+
+pub fn renderer_digest(
+    e: ba_commands.dom.NativeEngine,
+    cfg: ba_protocol.BaConfig,
+    engine_name: str,
+    device: str,
+) -> [u8; 32] {
+    let id: std.json.Value = renderer_identity(e, cfg, engine_name, device)
+    let text: str = ba_commands.jv.encode_sorted(id)
+    let buf: Vec<u8> = Vec.new<u8>()
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(text.byte(i))
+        i = i + 1u64
+    }
+    ba_commands.jv.blake3_bytes(buf.view_of())
+}
+
+// --------------------------------------------------------------------------- //
+// Cold Metal kernel detection
+// --------------------------------------------------------------------------- //
+
+pub fn is_cold_metal_error(msg: str) -> bool {
+    let trimmed: str = ba_commands.render.console.trim_ws(msg)
+    let line1: str = match ba_commands.jv.strip_prefix(trimmed, "live Cycles worker: ") {
+        .Some(r) => r
+        .None => trimmed
+    }
+    let line2: str = match ba_commands.jv.strip_prefix(line1, "Error: ") {
+        .Some(r) => r
+        .None => line1
+    }
+    let after: str = match ba_commands.jv.strip_prefix(line2, "Metal kernel ") {
+        .Some(r) => r
+        .None => return false
+    }
+    let name: str = match ba_commands.jv.strip_suffix(after, " was not compiled for this scene") {
+        .Some(r) => r
+        .None => return false
+    }
+    let n: u64 = name.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = name.byte(i)
+        let is_digit: bool = b >= 48u8 && b <= 57u8
+        let is_upper: bool = b >= 65u8 && b <= 90u8
+        let is_lower: bool = b >= 97u8 && b <= 122u8
+        let ok: bool = is_digit || is_upper || is_lower || b == 95u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+// --------------------------------------------------------------------------- //
+// Output path resolution and still-path validation
+// --------------------------------------------------------------------------- //
+
+pub fn resolve_output_path(
+    ctx: ba_commands.state.CommandContext,
+    raw: Option<str>,
+    default_name: str,
+    fmt: str,
+) -> Result<str, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let ext: str = format_ext(fmt)
+    let base_name: str = if default_name == "" { "render" } else { default_name }
+    let final_path: str = if raw is .Some(p) {
+        if p == "" {
+            let dir: str = ctx.state.scratch_dir
+            ba_commands.path.join(dir, "${base_name}.$ext")
+        } else {
+            let have_ext: str = ba_commands.path.extension_lower(p)
+            if have_ext == "" { "${p}.$ext" } else { p.clone() }
+        }
+    } else {
+        let dir: str = ctx.state.scratch_dir
+        ba_commands.path.join(dir, "${base_name}.$ext")
+    }
+    ba_commands.path.ensure_parent(final_path)?
+    .Ok(final_path)
+}
+
+pub fn check_still_path(path: str, fmt: str) -> Result<(), ba_protocol.CommandError> {
+    let actual_ext: str = ba_commands.path.extension_lower(path)
+    if actual_ext == "" {
+        return .Ok(())
+    }
+    let expected_ext: str = format_ext(fmt)
+    if actual_ext == expected_ext {
+        return .Ok(())
+    }
+    if expected_ext == "jpg" && actual_ext == "jpeg" {
+        return .Ok(())
+    }
+    if expected_ext == "jpeg" && actual_ext == "jpg" {
+        return .Ok(())
+    }
+    match format_from_ext(actual_ext) {
+        .Some(actual_fmt) => {
+            if actual_fmt == fmt {
+                .Ok(())
+            } else {
+                .Err(ba_commands.jv.err_hint(
+                    ba_protocol.ErrorCode.ValidationError,
+                    "Output path extension '.$actual_ext' does not match format '$fmt'",
+                    "Use extension '.$expected_ext' or set the format to match the path.",
+                ))
+            }
+        }
+        .None => .Err(ba_commands.jv.err_hint(
+            ba_protocol.ErrorCode.ValidationError,
+            "Unknown output extension '.$actual_ext'",
+            "Use one of: .png, .jpg, .exr.",
+        ))
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// Temp paths and journaled writes
+// --------------------------------------------------------------------------- //
+
+pub fn unique_temp_path(
+    mut ctx: ba_commands.state.CommandContext,
+    prefix: str,
+    ext: str,
+) -> str needs { std.sys.Process } {
+    let seq: u64 = ctx.next_temp_seq()
+    let fname: str = ba_commands.path.temp_file_name(prefix, "render", seq)
+    let joined: str = if ext == "" { fname } else { "${fname}.$ext" }
+    let dir: str = ctx.state.scratch_dir
+    ba_commands.path.join(dir, joined)
+}
+
+pub fn write_journaled(
+    mut ctx: ba_commands.state.CommandContext,
+    path: str,
+    bytes: [u8],
+) -> Result<u64, ba_protocol.CommandError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let cap: u64 = ctx.config.file_rollback_max_bytes
+    let key_opt: Option<str> = ctx.state.before_file_write(path, cap)?
+    let wr: Result<(), std.sys.IoError> = ba_commands.path.write_atomic(path, bytes, "render")
+    match wr {
+        .Ok(_) => ()
+        .Err(e) => {
+            return .Err(ba_commands.jv.err_io("render", path, e))
+        }
+    }
+    match key_opt {
+        .Some(k) => ctx.state.after_file_write(k)
+        .None => ()
+    }
+    let n: u64 = bytes.len()
+    .Ok(n)
+}
+
+// --------------------------------------------------------------------------- //
+// Shader-warning collection and device report
+// --------------------------------------------------------------------------- //
+
+pub fn collect_shader_warnings(mut e: ba_commands.dom.NativeEngine) -> Vec<str> {
+    e.warnings()
+}
+
+pub fn render_device_report(
+    engine_name: str,
+    device: str,
+    backend: str,
+    gpu_on: bool,
+) -> std.json.Value {
+    let o: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "engine", move ba_commands.jv.str_v(engine_name))
+    ba_commands.jv.set(mut o, "device", move ba_commands.jv.str_v(device))
+    ba_commands.jv.set(mut o, "backend", move ba_commands.jv.str_v(backend))
+    ba_commands.jv.set(mut o, "gpu", move ba_commands.jv.bool_v(gpu_on))
+    o
+}

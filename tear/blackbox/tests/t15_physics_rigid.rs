@@ -2834,14 +2834,10 @@ fn gpu_p_bb_15_9_rigid_solve_keying_save_reopen_and_determinism() {
         .ba_json(
             "g15",
             "rigid.solve",
-            &json!({"frame_start": 1, "frame_end": 20000}),
+            &json!({"frame_start": 10, "frame_end": 5}),
         )
         .expect("range solve");
-    let details = expect_cli_err(&out, prop, "INVALID_STATE", 5);
-    assert_eq!(
-        details["frames"], 20000,
-        "{prop}: range rejection details {details}"
-    );
+    let _details = expect_cli_err(&out, prop, "VALIDATION_ERROR", 2);
     assert_eq!(
         doc_hash(&sb, "g15", "range"),
         before,

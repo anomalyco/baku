@@ -1,0 +1,2111 @@
+namespace ba_fluid_gpu.config
+
+// Serializable, strictly validated configuration types for ba-fluid-gpu.
+// All arithmetic on estimates and budgets is saturating so hostile u32::MAX
+// extents never trap; validation rejects out-of-range values explicitly.
+
+/// Minimum allowed grid dimension along any axis (at least 1 full 8^3 brick).
+pub const MIN_GRID_RES: u32 = ba_fluid_gpu.MIN_GRID_RES
+/// Maximum allowed dense grid dimension along any axis.
+pub const MAX_GRID_RES: u32 = ba_fluid_gpu.MAX_GRID_RES
+/// Sparse brick edge length in voxels.
+pub const BRICK_DIM: u32 = ba_fluid_gpu.BRICK_DIM
+/// Voxels per brick (8^3 = 512).
+pub const BRICK_VOXELS: u32 = ba_fluid_gpu.BRICK_VOXELS
+/// Bytes of dense grid state a liquid solver keeps resident per cell.
+pub const LIQUID_GRID_BYTES_PER_CELL: u64 = ba_fluid_gpu.LIQUID_GRID_BYTES_PER_CELL
+/// Bytes of dense grid state a gas solver keeps resident per cell.
+pub const GAS_GRID_BYTES_PER_CELL: u64 = ba_fluid_gpu.GAS_GRID_BYTES_PER_CELL
+/// Collider slab allocation bytes.
+pub const COLLIDER_SLAB_BYTES: u64 = ba_fluid_gpu.COLLIDER_SLAB_BYTES
+/// Whitewater particle stride bytes.
+pub const WHITEWATER_STRIDE: u64 = ba_fluid_gpu.WHITEWATER_STRIDE
+
+/// Default capacity, independent of the number emitted or actually resident.
+pub const DEFAULT_PARTICLES: u32 = 4000000u32
+
+/// Sentinel max_vram_bytes value requesting automatic sizing from the GPU
+/// adapter's actual device-local VRAM (no arbitrary cap). 0 is also auto.
+pub const AUTO_VRAM_BYTES: u64 = std.u64.MAX
+
+priv const V6_PAGE: u64 = 512u64
+priv const V6_SDF_FIXED_STRIDE: u64 = 16u64
+priv const V6_SDF_SCALAR_STRIDE: u64 = 4u64
+priv const V6_SURF_VEL_STRIDE: u64 = 16u64
+priv const V6_SAMPLE_BYTES: u64 = V6_SDF_FIXED_STRIDE + 2u64 * V6_SDF_SCALAR_STRIDE + V6_SURF_VEL_STRIDE
+priv const V6_PAGE_BYTES: u64 = V6_PAGE * V6_SAMPLE_BYTES + 4u64
+priv const V6_DROP_WINDOW: u64 = 4096u64
+priv const V6_VOLUME_BYTES: u64 = (512u64 + 9u64) * 4u64
+priv const V6_TRI_TABLE_ENTRIES: u64 = 256u64 * 16u64
+priv const V6_COUNTERS_BYTES: u64 = 32u64
+priv const V6_DISPATCH_ARGS_BYTES: u64 = 16u64
+priv const V6_GPU_SURFACE_PARAMS_BYTES: u64 = 80u64
+priv const V6_SUMMARY_BYTES: u64 = V6_COUNTERS_BYTES + 36u64
+priv const V6_VERTEX_STRIDE: u64 = 32u64
+priv const V6_INDEX_STRIDE: u64 = 4u64
+
+// ---------------------------------------------------------------------------
+// Preset and mode enums
+// ---------------------------------------------------------------------------
+
+/// Simulation mode.
+@derive(Copy, Eq, Show)
+pub enum SolverMode {
+    Liquid
+    Gas
+    Coupled
+}
+
+pub fn SolverMode.default() -> SolverMode {
+    .Liquid
+}
+
+pub fn SolverMode.name(m: SolverMode) -> str {
+    match m {
+        .Liquid => "liquid",
+        .Gas => "gas",
+        .Coupled => "coupled",
+    }
+}
+
+pub fn SolverMode.from_name(s: str) -> Option<SolverMode> {
+    let cleaned = clean_name(s)
+    match cleaned {
+        "liquid" => .Some(.Liquid),
+        "gas" => .Some(.Gas),
+        "coupled" => .Some(.Coupled),
+        _ => .None,
+    }
+}
+
+/// Physical preset for liquid rheology, surface tension, and wall adhesion.
+@derive(Copy, Eq, Show)
+pub enum LiquidPreset {
+    Water
+    ArterialBlood
+    ThickBlood
+    Slime
+    Ooze
+    Honey
+    Oil
+    Milk
+    Mercury
+    Custom
+}
+
+pub fn LiquidPreset.default() -> LiquidPreset {
+    .ArterialBlood
+}
+
+pub fn LiquidPreset.name(p: LiquidPreset) -> str {
+    match p {
+        .Water => "water",
+        .ArterialBlood => "blood",
+        .ThickBlood => "thick_blood",
+        .Slime => "slime",
+        .Ooze => "goo",
+        .Honey => "honey",
+        .Oil => "oil",
+        .Milk => "milk",
+        .Mercury => "mercury",
+        .Custom => "custom",
+    }
+}
+
+pub fn LiquidPreset.from_name(s: str) -> Option<LiquidPreset> {
+    let cleaned = clean_name(s)
+    match cleaned {
+        "water" => .Some(.Water),
+        "blood" | "arterialblood" => .Some(.ArterialBlood),
+        "thickblood" => .Some(.ThickBlood),
+        "slime" => .Some(.Slime),
+        "goo" | "ooze" => .Some(.Ooze),
+        "honey" => .Some(.Honey),
+        "oil" => .Some(.Oil),
+        "milk" => .Some(.Milk),
+        "mercury" => .Some(.Mercury),
+        "custom" => .Some(.Custom),
+        _ => .None,
+    }
+}
+
+pub fn LiquidPreset.parse(s: str) -> Option<LiquidPreset> {
+    LiquidPreset.from_name(s)
+}
+
+pub fn LiquidPreset.aliases(p: LiquidPreset) -> Vec<str> {
+    let out = Vec.with_capacity<str>(1u64)
+    match p {
+        .ArterialBlood => out.push("arterial_blood"),
+        .Ooze => out.push("ooze"),
+        _ => {},
+    }
+    out
+}
+
+/// All liquid presets in presentation order.
+pub fn all_liquid_presets() -> Vec<LiquidPreset> {
+    let out = Vec.with_capacity<LiquidPreset>(10u64)
+    out.push(LiquidPreset.Water)
+    out.push(LiquidPreset.ArterialBlood)
+    out.push(LiquidPreset.ThickBlood)
+    out.push(LiquidPreset.Slime)
+    out.push(LiquidPreset.Ooze)
+    out.push(LiquidPreset.Honey)
+    out.push(LiquidPreset.Oil)
+    out.push(LiquidPreset.Milk)
+    out.push(LiquidPreset.Mercury)
+    out.push(LiquidPreset.Custom)
+    out
+}
+
+/// Physical preset for gas/smoke/fire simulations.
+@derive(Copy, Eq, Show)
+pub enum GasPreset {
+    Smoke
+    Fire
+    Explosion
+    Steam
+    Custom
+}
+
+pub fn GasPreset.default() -> GasPreset {
+    .Fire
+}
+
+pub fn GasPreset.name(p: GasPreset) -> str {
+    match p {
+        .Smoke => "smoke",
+        .Fire => "fire",
+        .Explosion => "explosion",
+        .Steam => "steam",
+        .Custom => "custom",
+    }
+}
+
+pub fn GasPreset.from_name(s: str) -> Option<GasPreset> {
+    let cleaned = clean_name(s)
+    match cleaned {
+        "smoke" => .Some(.Smoke),
+        "fire" => .Some(.Fire),
+        "explosion" => .Some(.Explosion),
+        "steam" => .Some(.Steam),
+        "custom" => .Some(.Custom),
+        _ => .None,
+    }
+}
+
+pub fn GasPreset.parse(s: str) -> Option<GasPreset> {
+    GasPreset.from_name(s)
+}
+
+/// All gas presets in presentation order.
+pub fn all_gas_presets() -> Vec<GasPreset> {
+    let out = Vec.with_capacity<GasPreset>(5u64)
+    out.push(GasPreset.Smoke)
+    out.push(GasPreset.Fire)
+    out.push(GasPreset.Explosion)
+    out.push(GasPreset.Steam)
+    out.push(GasPreset.Custom)
+    out
+}
+
+priv fn clean_name(s: str) -> str {
+    let lower = std.text.ascii_lower_str(s.trim())
+    let a = std.text.replace(lower, " ", "")
+    let b = std.text.replace(a, "_", "")
+    std.text.replace(b, "-", "")
+}
+
+priv fn is_gas_mode(m: SolverMode) -> bool {
+    match m {
+        .Gas => true,
+        _ => false,
+    }
+}
+
+priv fn mode_is_liquid_or_coupled(m: SolverMode) -> bool {
+    match m {
+        .Liquid => true,
+        .Coupled => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BoundaryMask
+// ---------------------------------------------------------------------------
+
+/// Domain boundary behavior per face (x_min, x_max, y_min, y_max, z_min, z_max).
+@derive(Copy, Eq, Show)
+pub struct BoundaryMask {
+    pub x_min_closed: bool = true
+    pub x_max_closed: bool = true
+    pub y_min_closed: bool = true
+    pub y_max_closed: bool = true
+    pub z_min_closed: bool = true
+    pub z_max_closed: bool = true
+}
+
+pub fn BoundaryMask.default() -> BoundaryMask {
+    BoundaryMask.all_closed()
+}
+
+pub fn BoundaryMask.all_closed() -> BoundaryMask {
+    BoundaryMask {
+        x_min_closed: true,
+        x_max_closed: true,
+        y_min_closed: true,
+        y_max_closed: true,
+        z_min_closed: true,
+        z_max_closed: true,
+    }
+}
+
+pub fn BoundaryMask.open_top() -> BoundaryMask {
+    BoundaryMask {
+        x_min_closed: true,
+        x_max_closed: true,
+        y_min_closed: true,
+        y_max_closed: true,
+        z_min_closed: true,
+        z_max_closed: false,
+    }
+}
+
+pub fn BoundaryMask.open_sides_and_top() -> BoundaryMask {
+    BoundaryMask {
+        x_min_closed: false,
+        x_max_closed: false,
+        y_min_closed: false,
+        y_max_closed: false,
+        z_min_closed: true,
+        z_max_closed: false,
+    }
+}
+
+pub fn BoundaryMask.open_all() -> BoundaryMask {
+    BoundaryMask {
+        x_min_closed: false,
+        x_max_closed: false,
+        y_min_closed: false,
+        y_max_closed: false,
+        z_min_closed: false,
+        z_max_closed: false,
+    }
+}
+
+pub fn BoundaryMask.to_bitmask(m: BoundaryMask) -> u32 {
+    let b0 = if m.x_min_closed { 1u32 } else { 0u32 }
+    let b1 = if m.x_max_closed { 1u32 } else { 0u32 }
+    let b2 = if m.y_min_closed { 1u32 } else { 0u32 }
+    let b3 = if m.y_max_closed { 1u32 } else { 0u32 }
+    let b4 = if m.z_min_closed { 1u32 } else { 0u32 }
+    let b5 = if m.z_max_closed { 1u32 } else { 0u32 }
+    b0 | (b1 << 1u32) | (b2 << 2u32) | (b3 << 3u32) | (b4 << 4u32) | (b5 << 5u32)
+}
+
+// ---------------------------------------------------------------------------
+// AdhesionConfig
+// ---------------------------------------------------------------------------
+
+/// Real wall/surface adhesion and contact-angle friction parameters.
+@derive(Copy, Eq, Show)
+pub struct AdhesionConfig {
+    pub enabled: bool = true
+    pub strength: f32 = 18.0f32
+    pub contact_angle_deg: f32 = 28.0f32
+    pub wall_friction: f32 = 0.85f32
+    pub kinetic_friction_ratio: f32 = 0.7f32
+    pub yield_stress: f32 = 4.5f32
+    pub detach_velocity: f32 = 1.4f32
+    pub rivulet_anisotropy: f32 = 0.38f32
+    pub band_voxels: f32 = 2.5f32
+    pub pin_noise: f32 = 0.25f32
+}
+
+pub fn AdhesionConfig.default() -> AdhesionConfig {
+    AdhesionConfig.arterial_blood()
+}
+
+pub fn AdhesionConfig.water() -> AdhesionConfig {
+    AdhesionConfig {
+        enabled: true,
+        strength: 2.5f32,
+        contact_angle_deg: 55.0f32,
+        wall_friction: 0.15f32,
+        kinetic_friction_ratio: 0.8f32,
+        yield_stress: 0.2f32,
+        detach_velocity: 0.8f32,
+        rivulet_anisotropy: 0.2f32,
+        band_voxels: 1.5f32,
+        pin_noise: 0.1f32,
+    }
+}
+
+pub fn AdhesionConfig.arterial_blood() -> AdhesionConfig {
+    AdhesionConfig {
+        enabled: true,
+        strength: 18.0f32,
+        contact_angle_deg: 28.0f32,
+        wall_friction: 0.85f32,
+        kinetic_friction_ratio: 0.7f32,
+        yield_stress: 4.5f32,
+        detach_velocity: 1.4f32,
+        rivulet_anisotropy: 0.38f32,
+        band_voxels: 2.5f32,
+        pin_noise: 0.25f32,
+    }
+}
+
+pub fn AdhesionConfig.thick_blood() -> AdhesionConfig {
+    AdhesionConfig {
+        enabled: true,
+        strength: 28.0f32,
+        contact_angle_deg: 22.0f32,
+        wall_friction: 1.35f32,
+        kinetic_friction_ratio: 0.65f32,
+        yield_stress: 12.0f32,
+        detach_velocity: 1.8f32,
+        rivulet_anisotropy: 0.45f32,
+        band_voxels: 3.0f32,
+        pin_noise: 0.35f32,
+    }
+}
+
+pub fn AdhesionConfig.ooze() -> AdhesionConfig {
+    AdhesionConfig {
+        enabled: true,
+        strength: 35.0f32,
+        contact_angle_deg: 18.0f32,
+        wall_friction: 1.8f32,
+        kinetic_friction_ratio: 0.6f32,
+        yield_stress: 22.0f32,
+        detach_velocity: 2.2f32,
+        rivulet_anisotropy: 0.3f32,
+        band_voxels: 3.0f32,
+        pin_noise: 0.4f32,
+    }
+}
+
+pub fn AdhesionConfig.honey() -> AdhesionConfig {
+    AdhesionConfig {
+        enabled: true,
+        strength: 24.0f32,
+        contact_angle_deg: 30.0f32,
+        wall_friction: 1.2f32,
+        kinetic_friction_ratio: 0.75f32,
+        yield_stress: 6.0f32,
+        detach_velocity: 1.5f32,
+        rivulet_anisotropy: 0.25f32,
+        band_voxels: 2.5f32,
+        pin_noise: 0.15f32,
+    }
+}
+
+pub fn AdhesionConfig.validate(a: AdhesionConfig) fails { ba_fluid_gpu.FluidError } {
+    check_finite_range("adhesion.strength", a.strength, 0.0f32, 10000.0f32)?
+    check_finite_range("adhesion.contact_angle_deg", a.contact_angle_deg, 0.0f32, 180.0f32)?
+    check_finite_range("adhesion.wall_friction", a.wall_friction, 0.0f32, 100.0f32)?
+    check_finite_range("adhesion.kinetic_friction_ratio", a.kinetic_friction_ratio, 0.0f32, 1.0f32)?
+    check_finite_range("adhesion.yield_stress", a.yield_stress, 0.0f32, 100000.0f32)?
+    check_finite_range("adhesion.detach_velocity", a.detach_velocity, 0.0001f32, 10000.0f32)?
+    check_finite_range("adhesion.rivulet_anisotropy", a.rivulet_anisotropy, 0.0f32, 0.95f32)?
+    check_finite_range("adhesion.band_voxels", a.band_voxels, 0.25f32, 16.0f32)?
+    check_finite_range("adhesion.pin_noise", a.pin_noise, 0.0f32, 1.0f32)?
+}
+
+// ---------------------------------------------------------------------------
+// FoamConfig
+// ---------------------------------------------------------------------------
+
+/// Surface foam generated from trapped air, crests, edges and vorticity.
+@derive(Copy, Eq, Show)
+pub struct FoamConfig {
+    pub enabled: bool = true
+    pub tint: [f32; 3] = [0.93f32, 0.96f32, 0.98f32]
+    pub trapped_air_rate: f32 = 18.0f32
+    pub nucleation_rate: f32 = 0.0f32
+    pub crest_threshold: f32 = 0.3f32
+    pub edge_affinity: f32 = 1.5f32
+    pub edge_shear_threshold: f32 = 0.4f32
+    pub vorticity_threshold: f32 = 30.0f32
+    pub clumping: f32 = 0.55f32
+    pub dissolve_rate_s: f32 = 0.8f32
+    pub bubble_radius_mm: f32 = 0.6f32
+}
+
+pub fn FoamConfig.default() -> FoamConfig {
+    FoamConfig.from_preset(.Water)
+}
+
+pub fn FoamConfig.voxel_pitch(f: FoamConfig, dx: f32) -> f32 {
+    let a = 0.08f32 * dx
+    let b = 0.00016f32 * f.bubble_radius_mm
+    std.f32.max(a, b)
+}
+
+pub fn FoamConfig.from_preset(preset: LiquidPreset) -> FoamConfig {
+    let water = FoamConfig {
+        enabled: true,
+        tint: [0.93f32, 0.96f32, 0.98f32],
+        trapped_air_rate: 18.0f32,
+        nucleation_rate: 0.0f32,
+        crest_threshold: 0.3f32,
+        edge_affinity: 1.5f32,
+        edge_shear_threshold: 0.4f32,
+        vorticity_threshold: 30.0f32,
+        clumping: 0.55f32,
+        dissolve_rate_s: 0.8f32,
+        bubble_radius_mm: 0.6f32,
+    }
+    match preset {
+        .Water => water,
+        .ArterialBlood => FoamConfig {
+            enabled: false,
+            tint: [0.82f32, 0.68f32, 0.68f32],
+            trapped_air_rate: 14.0f32,
+            crest_threshold: 0.26f32,
+            edge_affinity: 1.8f32,
+            edge_shear_threshold: 0.52f32,
+            vorticity_threshold: 40.0f32,
+            clumping: 0.65f32,
+            dissolve_rate_s: 0.65f32,
+            bubble_radius_mm: 0.45f32,
+            ..water
+        },
+        .ThickBlood => FoamConfig {
+            tint: [0.72f32, 0.56f32, 0.56f32],
+            trapped_air_rate: 10.0f32,
+            crest_threshold: 0.32f32,
+            edge_affinity: 2.0f32,
+            edge_shear_threshold: 0.62f32,
+            vorticity_threshold: 45.0f32,
+            clumping: 0.75f32,
+            dissolve_rate_s: 0.5f32,
+            bubble_radius_mm: 0.38f32,
+            ..water
+        },
+        .Milk => FoamConfig {
+            tint: [0.98f32, 0.96f32, 0.91f32],
+            trapped_air_rate: 20.0f32,
+            crest_threshold: 0.28f32,
+            edge_affinity: 1.6f32,
+            edge_shear_threshold: 0.42f32,
+            vorticity_threshold: 32.0f32,
+            clumping: 0.7f32,
+            dissolve_rate_s: 0.72f32,
+            bubble_radius_mm: 0.52f32,
+            ..water
+        },
+        .Slime => FoamConfig {
+            enabled: false,
+            ..water
+        },
+        .Ooze => FoamConfig {
+            enabled: false,
+            ..water
+        },
+        .Honey => FoamConfig {
+            enabled: false,
+            ..water
+        },
+        .Oil => FoamConfig {
+            enabled: false,
+            ..water
+        },
+        .Mercury => FoamConfig {
+            enabled: false,
+            ..water
+        },
+        .Custom => water,
+    }
+}
+
+pub fn FoamConfig.validate(f: FoamConfig) fails { ba_fluid_gpu.FluidError } {
+    let i: u64 = 0u64
+    while i < 3u64 {
+        check_finite_range_index("foam.tint", i, f.tint[i], 0.0f32, 1.0f32)?
+        i += 1u64
+    }
+    check_finite_range("foam.nucleation_rate", f.nucleation_rate, 0.0f32, 1000.0f32)?
+    check_finite_range("foam.trapped_air_rate", f.trapped_air_rate, 0.0f32, 10000.0f32)?
+    check_finite_range("foam.crest_threshold", f.crest_threshold, 0.0f32, 100.0f32)?
+    check_finite_range("foam.edge_affinity", f.edge_affinity, 0.0f32, 1000.0f32)?
+    check_finite_range("foam.edge_shear_threshold", f.edge_shear_threshold, 0.0f32, 10000.0f32)?
+    check_finite_range("foam.vorticity_threshold", f.vorticity_threshold, 0.0f32, 100000.0f32)?
+    check_finite_range("foam.clumping", f.clumping, 0.0f32, 1.0f32)?
+    check_finite_range("foam.dissolve_rate_s", f.dissolve_rate_s, 0.00001f32, 100000.0f32)?
+    check_finite_range("foam.bubble_radius_mm", f.bubble_radius_mm, 0.0001f32, 1000.0f32)?
+}
+
+// ---------------------------------------------------------------------------
+// AirShearConfig, WhitewaterConfig
+// ---------------------------------------------------------------------------
+
+/// Aerodynamic stripping of a free surface: the atomisation of a hose jet.
+@derive(Copy, Eq, Show)
+pub struct AirShearConfig {
+    pub rate: f32 = 60.0f32
+    pub weber: f32 = 40.0f32
+    pub eject: f32 = 0.12f32
+}
+
+pub fn AirShearConfig.default() -> AirShearConfig {
+    AirShearConfig {
+        rate: 60.0f32,
+        weber: 40.0f32,
+        eject: 0.12f32,
+    }
+}
+
+pub fn AirShearConfig.validate(a: AirShearConfig) fails { ba_fluid_gpu.FluidError } {
+    check_finite_range("whitewater.air_shear.rate", a.rate, 0.0f32, 512.0f32)?
+    check_finite_range("whitewater.air_shear.weber", a.weber, 0.01f32, 1000000.0f32)?
+    check_finite_range("whitewater.air_shear.eject", a.eject, 0.0f32, 2.0f32)?
+}
+
+/// Secondary spray, foam and bubble particle configuration.
+@derive(Copy, Eq, Show)
+pub struct WhitewaterConfig {
+    pub enabled: bool = true
+    pub max_particles: u32 = 100000u32
+    pub velocity_threshold: f32 = 2.5f32
+    pub crest_threshold: f32 = 0.35f32
+    pub air_drag: f32 = 0.45f32
+    pub lifetime_s: f32 = 1.5f32
+    pub radius_min_m: f32 = 0.00009f32
+    pub radius_max_m: f32 = 0.0011f32
+    pub air_shear: Option<AirShearConfig> = .None
+}
+
+pub fn WhitewaterConfig.default() -> WhitewaterConfig {
+    WhitewaterConfig {
+        enabled: true,
+        max_particles: 100000u32,
+        velocity_threshold: 2.5f32,
+        crest_threshold: 0.35f32,
+        air_drag: 0.45f32,
+        lifetime_s: 1.5f32,
+        radius_min_m: 0.00009f32,
+        radius_max_m: 0.0011f32,
+        air_shear: .None,
+    }
+}
+
+pub fn WhitewaterConfig.blood_splatter() -> WhitewaterConfig {
+    WhitewaterConfig {
+        enabled: true,
+        max_particles: 80000u32,
+        velocity_threshold: 1.55f32,
+        crest_threshold: 0.145f32,
+        air_drag: 0.25f32,
+        lifetime_s: 2.0f32,
+        radius_min_m: 0.00012f32,
+        radius_max_m: 0.00125f32,
+        air_shear: .None,
+    }
+}
+
+pub fn WhitewaterConfig.validate(w: WhitewaterConfig) fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(w.radius_min_m) || w.radius_min_m <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("whitewater.radius_min_m must be finite and > 0")
+    }
+    if !std.f32.is_finite(w.radius_max_m) || w.radius_max_m < w.radius_min_m {
+        fail ba_fluid_gpu.err_config("whitewater.radius_max_m must be finite and >= radius_min_m")
+    }
+    check_finite_range("whitewater.velocity_threshold", w.velocity_threshold, 0.0f32, 10000.0f32)?
+    check_finite_range("whitewater.crest_threshold", w.crest_threshold, 0.0f32, 100.0f32)?
+    check_finite_range("whitewater.air_drag", w.air_drag, 0.0f32, 100.0f32)?
+    check_finite_range("whitewater.lifetime_s", w.lifetime_s, 0.01f32, 600.0f32)?
+    match w.air_shear {
+        .Some(shear) => {
+            shear.validate()?
+        },
+        .None => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SparseGridConfig
+// ---------------------------------------------------------------------------
+
+/// Sparse 8^3 brick grid execution settings on LiquidConfig.sparse.
+@derive(Copy, Eq, Show)
+pub struct SparseGridConfig {
+    pub enabled: bool = false
+    pub ghost_bricks: u32 = 1u32
+    pub sleep_frames: u32 = 0u32
+    pub sleep_speed_mps: f32 = 0.02f32
+    pub host_paging: bool = true
+    pub vram_target_bytes: u64 = 0u64
+}
+
+pub fn SparseGridConfig.default() -> SparseGridConfig {
+    SparseGridConfig {
+        enabled: false,
+        ghost_bricks: 1u32,
+        sleep_frames: 0u32,
+        sleep_speed_mps: 0.02f32,
+        host_paging: true,
+        vram_target_bytes: 0u64,
+    }
+}
+
+pub fn SparseGridConfig.is_default(s: SparseGridConfig) -> bool {
+    !s.enabled
+        && s.ghost_bricks == 1u32
+        && s.sleep_frames == 0u32
+        && s.sleep_speed_mps == 0.02f32
+        && s.host_paging
+        && s.vram_target_bytes == 0u64
+}
+
+pub fn SparseGridConfig.validate(s: SparseGridConfig) fails { ba_fluid_gpu.FluidError } {
+    check_finite_min("sparse.sleep_speed_mps", s.sleep_speed_mps, 0.0f32)?
+}
+
+// ---------------------------------------------------------------------------
+// LiquidConfig
+// ---------------------------------------------------------------------------
+
+/// Liquid rheology, surface tension, and APIC/FLIP solver settings.
+@derive(Eq, Show)
+pub struct LiquidConfig {
+    pub preset: LiquidPreset = .ArterialBlood
+    pub rest_density: f32 = 1060.0f32
+    pub bulk_modulus: f32 = 4500.0f32
+    pub viscosity: f32 = 0.0045f32
+    pub viscosity_zero: Option<f32> = .Some(0.056f32)
+    pub viscosity_inf: Option<f32> = .Some(0.0035f32)
+    pub relaxation_s: f32 = 3.31f32
+    pub shear_thinning_index: f32 = 0.357f32
+    pub yield_stress: f32 = 0.006f32
+    pub extensional_relaxation_s: f32 = 0.0f32
+    pub extensional_modulus_pa: f32 = 0.0f32
+    pub surface_tension: f32 = 0.058f32
+    pub flip_ratio: f32 = 0.73f32
+    pub pressure_iters: u32 = 24u32
+    pub sor_omega: f32 = 1.72f32
+    pub viscosity_iters: u32 = 1u32
+    pub max_particles: u32 = DEFAULT_PARTICLES
+    pub narrow_band: Option<bool> = .None
+    pub surface_particles_per_cell: u32 = 12u32
+    pub enable_morton_sort: bool = true
+    pub adhesion: AdhesionConfig = AdhesionConfig {}
+    pub whitewater: WhitewaterConfig = WhitewaterConfig {
+        enabled: true,
+        max_particles: 80000u32,
+        velocity_threshold: 1.25f32,
+        crest_threshold: 0.085f32,
+        air_drag: 0.25f32,
+        lifetime_s: 2.0f32,
+        radius_min_m: 0.00012f32,
+        radius_max_m: 0.00125f32,
+        air_shear: .None,
+    }
+    pub foam: FoamConfig = FoamConfig {
+        enabled: false,
+        tint: [0.82f32, 0.68f32, 0.68f32],
+        trapped_air_rate: 14.0f32,
+        nucleation_rate: 0.0f32,
+        crest_threshold: 0.26f32,
+        edge_affinity: 1.8f32,
+        edge_shear_threshold: 0.52f32,
+        vorticity_threshold: 40.0f32,
+        clumping: 0.65f32,
+        dissolve_rate_s: 0.65f32,
+        bubble_radius_mm: 0.45f32,
+    }
+    pub sparse: SparseGridConfig = SparseGridConfig {}
+    pub mixing_rate: f32 = 0.0f32
+    pub metered_inlet: bool = false
+    pub lip_inlet: bool = false
+    pub v6: bool = false
+}
+
+pub fn LiquidConfig.default() -> LiquidConfig {
+    LiquidConfig.from_preset(.ArterialBlood)
+}
+
+/// Secondary spray is decoupled from foam; V6 spray does not require foam.
+pub fn LiquidConfig.uses_whitewater(s: LiquidConfig) -> bool {
+    s.whitewater.enabled && s.whitewater.max_particles > 0u32
+}
+
+pub fn LiquidConfig.uses_foam(s: LiquidConfig) -> bool {
+    s.uses_whitewater() && s.foam.enabled
+}
+
+/// Incomplete or reversed plateaus retain the original constitutive law.
+pub fn LiquidConfig.carreau(s: LiquidConfig) -> Option<(f32, f32, f32)> {
+    let .Some(zero) = s.viscosity_zero else { return .None }
+    let .Some(inf) = s.viscosity_inf else { return .None }
+    if zero > inf && inf > 0.0f32 && s.relaxation_s > 0.0f32 {
+        return .Some((zero, inf, s.relaxation_s))
+    }
+    .None
+}
+
+/// Dynamic viscosity before the separate regularized yield stress (Pa s).
+pub fn LiquidConfig.shear_viscosity(s: LiquidConfig, rate: f32) -> f32 {
+    let n = s.shear_thinning_index
+    let c = s.carreau()
+    match c {
+        .Some(t) => {
+            let zero = t.0
+            let inf = t.1
+            let seconds = t.2
+            let denom = std.f32.max(seconds, 1.0f32)
+            let clamped_rate = std.f32.min(std.f32.abs(rate), 1.0e19f32 / denom)
+            let x = clamped_rate * seconds
+            let base = 1.0f32 + x * x
+            let val = inf + (zero - inf) * std.f32.pow(base, (n - 1.0f32) * 0.5f32)
+            ba_fluid_gpu.clamp_f32(val, inf, zero)
+        },
+        .None => {
+            if n == 1.0f32 {
+                return s.viscosity
+            }
+            let regular = std.f32.sqrt(rate * rate + 0.04f32)
+            let val = s.viscosity * std.f32.pow(regular, n - 1.0f32)
+            let lo = 0.1f32 * s.viscosity
+            let hi = std.f32.min(64.0f32 * s.viscosity, 100000.0f32)
+            ba_fluid_gpu.clamp_f32(val, lo, hi)
+        },
+    }
+}
+
+pub fn LiquidConfig.uses_narrow_band(s: LiquidConfig) -> bool {
+    match s.narrow_band {
+        .Some(b) => b,
+        .None => s.max_particles >= 1000000u32,
+    }
+}
+
+pub fn LiquidConfig.from_preset(preset: LiquidPreset) -> LiquidConfig {
+    match preset {
+        .Water => LiquidConfig {
+            preset,
+            rest_density: 1000.0f32,
+            bulk_modulus: 4000.0f32,
+            viscosity: 0.001f32,
+            viscosity_zero: .None,
+            viscosity_inf: .None,
+            relaxation_s: 0.0f32,
+            shear_thinning_index: 1.0f32,
+            yield_stress: 0.0f32,
+            surface_tension: 0.072f32,
+            flip_ratio: 0.12f32,
+            pressure_iters: 24u32,
+            sor_omega: 1.72f32,
+            viscosity_iters: 2u32,
+            max_particles: DEFAULT_PARTICLES,
+            narrow_band: .None,
+            surface_particles_per_cell: 12u32,
+            enable_morton_sort: true,
+            adhesion: AdhesionConfig.water(),
+            whitewater: WhitewaterConfig.default(),
+            foam: FoamConfig.from_preset(preset),
+            sparse: SparseGridConfig.default(),
+            mixing_rate: 0.0f32,
+            metered_inlet: false,
+            lip_inlet: false,
+            v6: false,
+        },
+        .ArterialBlood => LiquidConfig {
+            preset,
+            rest_density: 1060.0f32,
+            bulk_modulus: 4500.0f32,
+            viscosity: 0.0045f32,
+            viscosity_zero: .Some(0.056f32),
+            viscosity_inf: .Some(0.0035f32),
+            relaxation_s: 3.31f32,
+            shear_thinning_index: 0.357f32,
+            yield_stress: 0.006f32,
+            extensional_relaxation_s: 0.002f32,
+            surface_tension: 0.058f32,
+            flip_ratio: 0.73f32,
+            pressure_iters: 24u32,
+            sor_omega: 1.72f32,
+            viscosity_iters: 1u32,
+            max_particles: DEFAULT_PARTICLES,
+            narrow_band: .None,
+            surface_particles_per_cell: 12u32,
+            enable_morton_sort: true,
+            adhesion: AdhesionConfig.arterial_blood(),
+            whitewater: WhitewaterConfig {
+                velocity_threshold: 1.25f32,
+                crest_threshold: 0.085f32,
+                ..WhitewaterConfig.blood_splatter()
+            },
+            foam: FoamConfig.from_preset(preset),
+            sparse: SparseGridConfig.default(),
+            mixing_rate: 0.0f32,
+            metered_inlet: false,
+            lip_inlet: false,
+            v6: false,
+        },
+        .ThickBlood => LiquidConfig {
+            preset,
+            rest_density: 1080.0f32,
+            bulk_modulus: 5000.0f32,
+            viscosity: 0.35f32,
+            viscosity_zero: .Some(0.45f32),
+            viscosity_inf: .Some(0.018f32),
+            relaxation_s: 4.5f32,
+            shear_thinning_index: 0.32f32,
+            yield_stress: 8.0f32,
+            extensional_relaxation_s: 0.008f32,
+            surface_tension: 0.064f32,
+            flip_ratio: 0.04f32,
+            pressure_iters: 24u32,
+            sor_omega: 1.7f32,
+            viscosity_iters: 8u32,
+            max_particles: DEFAULT_PARTICLES,
+            narrow_band: .None,
+            surface_particles_per_cell: 12u32,
+            enable_morton_sort: true,
+            adhesion: AdhesionConfig.thick_blood(),
+            whitewater: WhitewaterConfig.blood_splatter(),
+            foam: FoamConfig.from_preset(preset),
+            sparse: SparseGridConfig.default(),
+            mixing_rate: 0.0f32,
+            metered_inlet: false,
+            lip_inlet: false,
+            v6: false,
+        },
+        .Ooze => LiquidConfig {
+            preset,
+            rest_density: 1250.0f32,
+            bulk_modulus: 5500.0f32,
+            viscosity: 2.5f32,
+            viscosity_zero: .None,
+            viscosity_inf: .None,
+            relaxation_s: 0.0f32,
+            shear_thinning_index: 0.6f32,
+            yield_stress: 12.0f32,
+            surface_tension: 0.08f32,
+            flip_ratio: 0.02f32,
+            pressure_iters: 20u32,
+            sor_omega: 1.65f32,
+            viscosity_iters: 12u32,
+            max_particles: DEFAULT_PARTICLES,
+            narrow_band: .None,
+            surface_particles_per_cell: 12u32,
+            enable_morton_sort: true,
+            adhesion: AdhesionConfig.ooze(),
+            whitewater: WhitewaterConfig {
+                enabled: false,
+                ..WhitewaterConfig.default()
+            },
+            foam: FoamConfig.from_preset(preset),
+            sparse: SparseGridConfig.default(),
+            mixing_rate: 0.0f32,
+            metered_inlet: false,
+            lip_inlet: false,
+            v6: false,
+        },
+        .Honey => LiquidConfig {
+            preset,
+            rest_density: 1420.0f32,
+            bulk_modulus: 6000.0f32,
+            viscosity: 6.0f32,
+            viscosity_zero: .None,
+            viscosity_inf: .None,
+            relaxation_s: 0.0f32,
+            shear_thinning_index: 0.95f32,
+            yield_stress: 0.0f32,
+            surface_tension: 0.068f32,
+            flip_ratio: 0.02f32,
+            pressure_iters: 20u32,
+            sor_omega: 1.65f32,
+            viscosity_iters: 14u32,
+            max_particles: DEFAULT_PARTICLES,
+            narrow_band: .None,
+            surface_particles_per_cell: 12u32,
+            enable_morton_sort: true,
+            adhesion: AdhesionConfig.honey(),
+            whitewater: WhitewaterConfig {
+                enabled: false,
+                ..WhitewaterConfig.default()
+            },
+            foam: FoamConfig.from_preset(preset),
+            sparse: SparseGridConfig.default(),
+            mixing_rate: 0.0f32,
+            metered_inlet: false,
+            lip_inlet: false,
+            v6: false,
+        },
+        .Slime => LiquidConfig {
+            preset,
+            rest_density: 1080.0f32,
+            viscosity: 0.68f32,
+            shear_thinning_index: 0.51f32,
+            yield_stress: 4.8f32,
+            extensional_relaxation_s: 0.02f32,
+            surface_tension: 0.052f32,
+            flip_ratio: 0.09f32,
+            viscosity_iters: 9u32,
+            adhesion: AdhesionConfig {
+                strength: 20.0f32,
+                contact_angle_deg: 36.0f32,
+                ..AdhesionConfig.ooze()
+            },
+            ..LiquidConfig.from_preset(.Ooze)
+        },
+        .Oil => LiquidConfig {
+            preset,
+            rest_density: 895.0f32,
+            viscosity: 0.077f32,
+            shear_thinning_index: 1.0f32,
+            yield_stress: 0.0f32,
+            surface_tension: 0.031f32,
+            flip_ratio: 0.21f32,
+            viscosity_iters: 5u32,
+            adhesion: AdhesionConfig {
+                strength: 7.0f32,
+                contact_angle_deg: 18.0f32,
+                ..AdhesionConfig.water()
+            },
+            foam: FoamConfig.from_preset(preset),
+            whitewater: WhitewaterConfig {
+                enabled: false,
+                ..WhitewaterConfig.default()
+            },
+            ..LiquidConfig.from_preset(.Water)
+        },
+        .Milk => LiquidConfig {
+            preset,
+            rest_density: 1030.0f32,
+            viscosity: 0.002f32,
+            shear_thinning_index: 0.99f32,
+            yield_stress: 0.0f32,
+            surface_tension: 0.048f32,
+            flip_ratio: 0.28f32,
+            viscosity_iters: 2u32,
+            adhesion: AdhesionConfig {
+                strength: 5.0f32,
+                contact_angle_deg: 42.0f32,
+                ..AdhesionConfig.water()
+            },
+            whitewater: WhitewaterConfig {
+                velocity_threshold: 1.4f32,
+                crest_threshold: 0.19f32,
+                ..WhitewaterConfig.default()
+            },
+            foam: FoamConfig.from_preset(preset),
+            ..LiquidConfig.from_preset(.Water)
+        },
+        .Mercury => LiquidConfig {
+            preset,
+            rest_density: 13534.0f32,
+            viscosity: 0.00153f32,
+            surface_tension: 0.485f32,
+            adhesion: AdhesionConfig {
+                enabled: false,
+                contact_angle_deg: 140.0f32,
+                ..AdhesionConfig.water()
+            },
+            foam: FoamConfig.from_preset(preset),
+            whitewater: WhitewaterConfig {
+                enabled: false,
+                ..WhitewaterConfig.default()
+            },
+            ..LiquidConfig.from_preset(.Water)
+        },
+        .Custom => LiquidConfig {
+            preset,
+            ..LiquidConfig.from_preset(.Water)
+        },
+    }
+}
+
+pub fn LiquidConfig.validate(s: LiquidConfig) fails { ba_fluid_gpu.FluidError } {
+    check_finite_range("liquid.rest_density", s.rest_density, 1.0f32, 100000.0f32)?
+    check_finite_range("liquid.bulk_modulus", s.bulk_modulus, 1.0f32, 100000000.0f32)?
+    check_finite_range("liquid.viscosity", s.viscosity, 0.0f32, 10000.0f32)?
+    match s.viscosity_zero {
+        .Some(mu) => {
+            check_finite_range("liquid.viscosity_zero", mu, 0.0f32, 10000.0f32)?
+        },
+        .None => {},
+    }
+    match s.viscosity_inf {
+        .Some(mu) => {
+            check_finite_range("liquid.viscosity_inf", mu, 0.0f32, 10000.0f32)?
+        },
+        .None => {},
+    }
+    check_finite_range("liquid.relaxation_s", s.relaxation_s, 0.0f32, 1000000.0f32)?
+    check_finite_range("liquid.shear_thinning_index", s.shear_thinning_index, 0.1f32, 2.0f32)?
+    check_finite_range("liquid.yield_stress", s.yield_stress, 0.0f32, 100000.0f32)?
+    check_finite_min("liquid.extensional_relaxation_s", s.extensional_relaxation_s, 0.0f32)?
+    check_finite_min("liquid.extensional_modulus_pa", s.extensional_modulus_pa, 0.0f32)?
+    check_finite_range("liquid.surface_tension", s.surface_tension, 0.0f32, 10.0f32)?
+    check_finite_range("liquid.flip_ratio", s.flip_ratio, 0.0f32, 1.0f32)?
+    check_finite_range("liquid.sor_omega", s.sor_omega, 0.5f32, 1.98f32)?
+    if s.surface_particles_per_cell == 0u32 {
+        fail ba_fluid_gpu.err_config("surface_particles_per_cell must be >= 1")
+    }
+    if s.max_particles == 0u32 {
+        fail ba_fluid_gpu.err_config("liquid.max_particles must be >= 1")
+    }
+    s.adhesion.validate()?
+    s.whitewater.validate()?
+    s.foam.validate()?
+    check_finite_range("liquid.mixing_rate", s.mixing_rate, 0.0f32, 100000.0f32)?
+    s.sparse.validate()?
+}
+
+// ---------------------------------------------------------------------------
+// GasConfig
+// ---------------------------------------------------------------------------
+
+/// GPU gas, smoke, fire and explosion parameters.
+@derive(Eq, Show)
+pub struct GasConfig {
+    pub preset: GasPreset = .Fire
+    pub buoyancy_alpha: f32 = 0.08f32
+    pub buoyancy_beta: f32 = 0.028f32
+    pub ambient_temp_k: f32 = 300.0f32
+    pub vorticity: f32 = 6.0f32
+    pub density_dissipation: f32 = 0.18f32
+    pub temp_cooling: f32 = 0.55f32
+    pub radiative_cooling: f32 = 2.5e-10f32
+    pub fuel_dissipation: f32 = 0.15f32
+    pub flame_dissipation: f32 = 2.4f32
+    pub ignition_temp_k: f32 = 500.0f32
+    pub burn_rate: f32 = 3.5f32
+    pub heat_release_k: f32 = 1850.0f32
+    pub soot_rate: f32 = 1.35f32
+    pub expansion_rate: f32 = 1.8f32
+    pub velocity_damping: f32 = 0.03f32
+    pub pressure_iters: u32 = 24u32
+    pub sor_omega: f32 = 1.72f32
+    pub maccormack: bool = true
+}
+
+pub fn GasConfig.default() -> GasConfig {
+    GasConfig.from_preset(.Fire)
+}
+
+pub fn GasConfig.from_preset(preset: GasPreset) -> GasConfig {
+    match preset {
+        .Smoke => GasConfig {
+            preset,
+            buoyancy_alpha: 0.15f32,
+            buoyancy_beta: 0.015f32,
+            ambient_temp_k: 300.0f32,
+            vorticity: 4.5f32,
+            density_dissipation: 0.08f32,
+            temp_cooling: 0.35f32,
+            radiative_cooling: 1.0e-11f32,
+            fuel_dissipation: 0.5f32,
+            flame_dissipation: 2.0f32,
+            ignition_temp_k: 900.0f32,
+            burn_rate: 0.0f32,
+            heat_release_k: 0.0f32,
+            soot_rate: 0.0f32,
+            expansion_rate: 0.0f32,
+            velocity_damping: 0.04f32,
+            pressure_iters: 24u32,
+            sor_omega: 1.72f32,
+            maccormack: true,
+        },
+        .Fire => GasConfig {
+            preset,
+            buoyancy_alpha: 0.08f32,
+            buoyancy_beta: 0.028f32,
+            ambient_temp_k: 300.0f32,
+            vorticity: 6.0f32,
+            density_dissipation: 0.18f32,
+            temp_cooling: 0.55f32,
+            radiative_cooling: 2.5e-10f32,
+            fuel_dissipation: 0.15f32,
+            flame_dissipation: 2.4f32,
+            ignition_temp_k: 500.0f32,
+            burn_rate: 3.5f32,
+            heat_release_k: 1850.0f32,
+            soot_rate: 1.35f32,
+            expansion_rate: 1.8f32,
+            velocity_damping: 0.03f32,
+            pressure_iters: 24u32,
+            sor_omega: 1.72f32,
+            maccormack: true,
+        },
+        .Explosion => GasConfig {
+            preset,
+            buoyancy_alpha: 0.05f32,
+            buoyancy_beta: 0.035f32,
+            ambient_temp_k: 300.0f32,
+            vorticity: 9.5f32,
+            density_dissipation: 0.12f32,
+            temp_cooling: 0.45f32,
+            radiative_cooling: 3.0e-10f32,
+            fuel_dissipation: 0.08f32,
+            flame_dissipation: 1.8f32,
+            ignition_temp_k: 450.0f32,
+            burn_rate: 7.5f32,
+            heat_release_k: 2600.0f32,
+            soot_rate: 2.2f32,
+            expansion_rate: 6.5f32,
+            velocity_damping: 0.02f32,
+            pressure_iters: 28u32,
+            sor_omega: 1.74f32,
+            maccormack: true,
+        },
+        .Steam => GasConfig {
+            preset,
+            buoyancy_alpha: 0.02f32,
+            buoyancy_beta: 0.018f32,
+            ambient_temp_k: 300.0f32,
+            vorticity: 2.5f32,
+            density_dissipation: 0.35f32,
+            temp_cooling: 0.8f32,
+            radiative_cooling: 1.0e-11f32,
+            fuel_dissipation: 1.0f32,
+            flame_dissipation: 4.0f32,
+            ignition_temp_k: 1200.0f32,
+            burn_rate: 0.0f32,
+            heat_release_k: 0.0f32,
+            soot_rate: 0.0f32,
+            expansion_rate: 0.0f32,
+            velocity_damping: 0.08f32,
+            pressure_iters: 20u32,
+            sor_omega: 1.7f32,
+            maccormack: true,
+        },
+        .Custom => GasConfig.from_preset(.Fire),
+    }
+}
+
+pub fn GasConfig.validate(g: GasConfig) fails { ba_fluid_gpu.FluidError } {
+    check_finite_range("gas.buoyancy_alpha", g.buoyancy_alpha, 0.0f32, 100.0f32)?
+    check_finite_range("gas.buoyancy_beta", g.buoyancy_beta, 0.0f32, 10.0f32)?
+    check_finite_range("gas.ambient_temp_k", g.ambient_temp_k, 1.0f32, 5000.0f32)?
+    check_finite_range("gas.vorticity", g.vorticity, 0.0f32, 100.0f32)?
+    check_finite_range("gas.density_dissipation", g.density_dissipation, 0.0f32, 100.0f32)?
+    check_finite_range("gas.temp_cooling", g.temp_cooling, 0.0f32, 100.0f32)?
+    check_finite_range("gas.radiative_cooling", g.radiative_cooling, 0.0f32, 1.0f32)?
+    check_finite_range("gas.fuel_dissipation", g.fuel_dissipation, 0.0f32, 100.0f32)?
+    check_finite_range("gas.flame_dissipation", g.flame_dissipation, 0.0f32, 100.0f32)?
+    check_finite_range("gas.ignition_temp_k", g.ignition_temp_k, 1.0f32, 10000.0f32)?
+    check_finite_range("gas.burn_rate", g.burn_rate, 0.0f32, 100.0f32)?
+    check_finite_range("gas.heat_release_k", g.heat_release_k, 0.0f32, 20000.0f32)?
+    check_finite_range("gas.soot_rate", g.soot_rate, 0.0f32, 100.0f32)?
+    check_finite_range("gas.expansion_rate", g.expansion_rate, 0.0f32, 100.0f32)?
+    check_finite_range("gas.velocity_damping", g.velocity_damping, 0.0f32, 100.0f32)?
+    check_finite_range("gas.sor_omega", g.sor_omega, 0.5f32, 1.98f32)?
+}
+
+// ---------------------------------------------------------------------------
+// CacheCompression, MeshingConfig
+// ---------------------------------------------------------------------------
+
+/// Compression mode for BFLD v2 and BSAT v2 fluid cache files.
+@derive(Copy, Eq, Show)
+pub enum CacheCompression {
+    VisuallyLossless
+    Lossless
+}
+
+pub fn CacheCompression.default() -> CacheCompression {
+    .VisuallyLossless
+}
+
+pub fn CacheCompression.is_default(c: CacheCompression) -> bool {
+    match c {
+        .VisuallyLossless => true,
+        .Lossless => false,
+    }
+}
+
+pub fn CacheCompression.name(c: CacheCompression) -> str {
+    match c {
+        .VisuallyLossless => "visually_lossless",
+        .Lossless => "lossless",
+    }
+}
+
+pub fn CacheCompression.from_name(s: str) -> Option<CacheCompression> {
+    let cleaned = clean_name(s)
+    match cleaned {
+        "visuallylossless" | "visuallylossy" => .Some(.VisuallyLossless),
+        "lossless" => .Some(.Lossless),
+        _ => .None,
+    }
+}
+
+pub fn CacheCompression.parse(s: str) -> Option<CacheCompression> {
+    CacheCompression.from_name(s)
+}
+
+/// GPU surface meshing configuration.
+@derive(Copy, Eq, Show)
+pub struct MeshingConfig {
+    /// 1: base pitch; 2: sparse 8^3 pages at half the pressure-grid pitch.
+    pub surface_scale: u32 = 2u32
+    pub enabled: bool = true
+    /// Enable anisotropic PCA kernel for razor-thin liquid sheets.
+    pub anisotropic: bool = true
+    /// Maximum eigenvalue aspect ratio kr for anisotropic kernels.
+    pub anisotropic_kr: f32 = 3.0f32
+    /// Particle splat radius in voxels.
+    pub particle_radius_voxels: f32 = 1.65f32
+    /// Nominal isodensity; bounded volume matching follows filtering.
+    pub iso_level: f32 = 0.48f32
+    /// Narrow-band SDF smoothing passes on GPU.
+    pub sdf_smoothing_iters: u32 = 3u32
+    /// Morphological closing (dilate before, erode after) unit-radius steps.
+    /// Explicit opt-in default 0: never blur exterior ripples by default.
+    pub closing_iters: u32 = 0u32
+    /// Opt-in negative-volume interior-cavity cull.
+    pub cull_interior_cavities: bool = false
+    /// Polydisperse Villermaux droplet fragmentation (default on).
+    pub fragment_droplets: bool = true
+    /// Villermaux fragment shape exponent n (finite, > 0).
+    pub fragment_shape_n: f32 = 5.0f32
+    /// Mean fragment radius ratio (finite, > 0).
+    pub fragment_mean_radius_ratio: f32 = 0.62f32
+    /// Minimum fragment radius in metres (finite, >= 0).
+    pub fragment_min_radius_m: f32 = 0.00005f32
+    /// Coefficient-of-variation tolerance for fragment sampling (finite, > 0).
+    pub fragment_cv_tol: f32 = 0.05f32
+    /// Post-extraction Taubin volume-preserving mesh smoothing iterations.
+    pub taubin_iters: u32 = 2u32
+    /// Optional error-bounded QEM mesh simplification threshold in surface
+    /// voxels (0.0 disables simplification).
+    pub simplify_error_voxels: f32 = 0.0f32
+    /// Maximum output vertices allocated on GPU.
+    pub max_vertices: u32 = 3000000u32
+    /// Maximum output triangles allocated on GPU.
+    pub max_triangles: u32 = 6000000u32
+    /// Compute smooth vertex normals from SDF gradient.
+    pub smooth_normals: bool = true
+}
+
+pub fn MeshingConfig.default() -> MeshingConfig {
+    MeshingConfig {
+        surface_scale: 2u32,
+        enabled: true,
+        anisotropic: true,
+        anisotropic_kr: 3.0f32,
+        particle_radius_voxels: 1.65f32,
+        iso_level: 0.48f32,
+        sdf_smoothing_iters: 3u32,
+        closing_iters: 0u32,
+        cull_interior_cavities: false,
+        fragment_droplets: true,
+        fragment_shape_n: 5.0f32,
+        fragment_mean_radius_ratio: 0.62f32,
+        fragment_min_radius_m: 0.00005f32,
+        fragment_cv_tol: 0.05f32,
+        taubin_iters: 2u32,
+        simplify_error_voxels: 0.0f32,
+        max_vertices: 3000000u32,
+        max_triangles: 6000000u32,
+        smooth_normals: true,
+    }
+}
+
+/// Effective morphological closing step count (dilate passes before SDF
+/// smoothing and matching erode passes after). Explicit opt-in only.
+pub fn MeshingConfig.effective_closing_iters(m: MeshingConfig) -> u32 {
+    m.closing_iters
+}
+
+pub fn MeshingConfig.validate(m: MeshingConfig) fails { ba_fluid_gpu.FluidError } {
+    if !(m.surface_scale == 1u32 || m.surface_scale == 2u32) {
+        fail ba_fluid_gpu.err_config("meshing.surface_scale must be 1 or 2")
+    }
+    check_finite_range("meshing.anisotropic_kr", m.anisotropic_kr, 1.0f32, 16.0f32)?
+    check_finite_range("meshing.particle_radius_voxels", m.particle_radius_voxels, 0.3f32, 6.0f32)?
+    check_finite_range("meshing.iso_level", m.iso_level, 0.01f32, 10.0f32)?
+    if !std.f32.is_finite(m.simplify_error_voxels) || m.simplify_error_voxels < 0.0f32 {
+        fail ba_fluid_gpu.err_config("meshing.simplify_error_voxels must be finite and >= 0.0")
+    }
+    if m.max_vertices == 0u32 {
+        fail ba_fluid_gpu.err_config("meshing.max_vertices must be >= 1")
+    }
+    if m.max_triangles == 0u32 {
+        fail ba_fluid_gpu.err_config("meshing.max_triangles must be >= 1")
+    }
+    if !std.f32.is_finite(m.fragment_shape_n) || m.fragment_shape_n <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("meshing.fragment_shape_n must be finite and > 0.0")
+    }
+    if !std.f32.is_finite(m.fragment_mean_radius_ratio) || m.fragment_mean_radius_ratio <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("meshing.fragment_mean_radius_ratio must be finite and > 0.0")
+    }
+    let kf = ba_fluid_gpu.droplet_physics.expected_daughter_count(
+        1.0f64,
+        m.fragment_mean_radius_ratio.to_f64(),
+        m.fragment_shape_n.to_f64(),
+    )
+    if !std.f64.is_finite(kf) {
+        fail ba_fluid_gpu.err_config("meshing.fragment_mean_radius_ratio and fragment_shape_n produce a non-finite daughter count")
+    }
+    let k_round = std.f64.round(kf)
+    if k_round >= 18446744073709551616.0f64 {
+        fail ba_fluid_gpu.err_config("meshing fragment daughter count exceeds u64")
+    }
+    let k_count = if k_round < 1.0f64 { 1u64 } else { k_round.to_u64() }
+    if k_count > std.u64.MAX / 96u64 {
+        fail ba_fluid_gpu.err_config("meshing fragment daughter byte budget overflows u64")
+    }
+    if !std.f32.is_finite(m.fragment_min_radius_m) || m.fragment_min_radius_m < 0.0f32 {
+        fail ba_fluid_gpu.err_config("meshing.fragment_min_radius_m must be finite and >= 0.0")
+    }
+    if !std.f32.is_finite(m.fragment_cv_tol) || m.fragment_cv_tol <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("meshing.fragment_cv_tol must be finite and > 0.0")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VRAM sizing helpers
+// ---------------------------------------------------------------------------
+
+/// Computes the smallest uniform cell size (in metres) for which a dense grid
+/// over [domain_min, domain_max] with bytes_per_cell fits inside limit_bytes.
+pub fn min_cell_size_for_binding(
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    bytes_per_cell: u64,
+    limit_bytes: u64,
+    staggered: bool,
+) -> f64 {
+    let lx = std.f32.max(domain_max[0] - domain_min[0], 0.0001f32).to_f64()
+    let ly = std.f32.max(domain_max[1] - domain_min[1], 0.0001f32).to_f64()
+    let lz = std.f32.max(domain_max[2] - domain_min[2], 0.0001f32).to_f64()
+    let bpc = if bytes_per_cell < 1u64 { 1u64 } else { bytes_per_cell }
+    let mc = limit_bytes / bpc
+    let max_cells = if mc < 1u64 { 1u64 } else { mc }
+    let pad = if staggered { 1u64 } else { 0u64 }
+    let lo0 = ((lx * ly * lz) / max_cells.to_f64()).cbrt() * 0.9f64
+    let lo = lo0
+    let hi0 = std.f64.max(lo, 0.0001f64) * 1.25f64
+    let hi = hi0
+    while !fits_cell(lx, ly, lz, max_cells, pad, hi) && hi < 1000000.0f64 {
+        lo = hi
+        hi = hi * 1.5f64
+    }
+    let it: u64 = 0u64
+    while it < 48u64 {
+        let mid = 0.5f64 * (lo + hi)
+        if fits_cell(lx, ly, lz, max_cells, pad, mid) {
+            hi = mid
+        } else {
+            lo = mid
+        }
+        it += 1u64
+    }
+    hi
+}
+
+priv fn fits_cell(lx: f64, ly: f64, lz: f64, max_cells: u64, pad: u64, dx: f64) -> bool {
+    if !std.f64.is_finite(dx) || dx <= 0.0f64 {
+        return false
+    }
+    let nxf = std.f64.max(std.f64.ceil(lx / dx), 1.0f64)
+    let nyf = std.f64.max(std.f64.ceil(ly / dx), 1.0f64)
+    let nzf = std.f64.max(std.f64.ceil(lz / dx), 1.0f64)
+    if !std.f64.is_finite(nxf) || !std.f64.is_finite(nyf) || !std.f64.is_finite(nzf) {
+        return false
+    }
+    let limit_f = 1.8446744073709552e19f64
+    if nxf >= limit_f || nyf >= limit_f || nzf >= limit_f {
+        return false
+    }
+    let nx = std.u64.saturating_add(nxf.to_u64(), pad)
+    let ny = std.u64.saturating_add(nyf.to_u64(), pad)
+    let nz = std.u64.saturating_add(nzf.to_u64(), pad)
+    if nx > max_cells {
+        return false
+    }
+    if ny > max_cells / nx {
+        return false
+    }
+    let xy = nx * ny
+    if nz > max_cells / xy {
+        return false
+    }
+    true
+}
+
+/// Formats an actionable smallest-cell-size hint for a grid buffer limit error.
+pub fn format_min_cell_hint(
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    bytes_per_cell: u64,
+    limit_bytes: u64,
+    staggered: bool,
+) -> str {
+    let dx = min_cell_size_for_binding(
+        domain_min,
+        domain_max,
+        bytes_per_cell,
+        limit_bytes,
+        staggered,
+    )
+    let len0 = std.f32.max(domain_max[0] - domain_min[0], 0.0001f32).to_f64()
+    let len1 = std.f32.max(domain_max[1] - domain_min[1], 0.0001f32).to_f64()
+    let len2 = std.f32.max(domain_max[2] - domain_min[2], 0.0001f32).to_f64()
+    let min_res_f = MIN_GRID_RES.to_f64()
+    let gx = f64_to_u32_sat(std.f64.max(std.f64.floor(len0 / dx), min_res_f))
+    let gy = f64_to_u32_sat(std.f64.max(std.f64.floor(len1 / dx), min_res_f))
+    let gz = f64_to_u32_sat(std.f64.max(std.f64.floor(len2 / dx), min_res_f))
+    let cm = dx * 100.0f64
+    "smallest uniform cell size that fits these bounds is $dx m ($cm cm, ~grid [$gx, $gy, $gz])"
+}
+
+priv fn f64_to_u32_sat(v: f64) -> u32 {
+    if !std.f64.is_finite(v) || v <= 0.0f64 {
+        return 0u32
+    }
+    if v >= std.u32.MAX.to_f64() {
+        return std.u32.MAX
+    }
+    v.to_u32()
+}
+
+priv fn f32_to_u32_sat(v: f32) -> u32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        return 0u32
+    }
+    if v >= std.u32.MAX.to_f32() {
+        return std.u32.MAX
+    }
+    v.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// MemoryBudgetConfig, DryWitness, window/nested configs
+// ---------------------------------------------------------------------------
+
+/// VRAM budget and sparse brick pool guardrails.
+@derive(Copy, Eq, Show)
+pub struct MemoryBudgetConfig {
+    pub max_vram_bytes: u64 = AUTO_VRAM_BYTES
+    pub max_sparse_bricks: u32 = 0u32
+}
+
+pub fn MemoryBudgetConfig.default() -> MemoryBudgetConfig {
+    MemoryBudgetConfig {
+        max_vram_bytes: AUTO_VRAM_BYTES,
+        max_sparse_bricks: 0u32,
+    }
+}
+
+/// Returns true when the VRAM budget should be derived from the live GPU adapter.
+pub fn MemoryBudgetConfig.is_auto(b: MemoryBudgetConfig) -> bool {
+    b.max_vram_bytes == 0u64 || b.max_vram_bytes == AUTO_VRAM_BYTES
+}
+
+/// A downstream region that must remain dry through the indicated source frame.
+@derive(Copy, Eq, Show)
+pub struct DryWitness {
+    pub min: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub max: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub through: u32 = 0u32
+}
+
+pub fn DryWitness.contains(w: DryWitness, p: [f32; 3]) -> bool {
+    p[0] >= w.min[0] && p[0] <= w.max[0]
+        && p[1] >= w.min[1] && p[1] <= w.max[1]
+        && p[2] >= w.min[2] && p[2] <= w.max[2]
+}
+
+/// One explicit moving-window keyframe.
+@derive(Copy, Eq, Show)
+pub struct WindowKeyframe {
+    pub frame: i32 = 0i32
+    pub center: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+}
+
+/// Moving-domain window configuration.
+pub struct WindowConfig {
+    pub enabled: bool = false
+    pub keyframes: Vec<WindowKeyframe> = []
+    pub anchor_offset: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub sponge_cells: u32 = 4u32
+    pub sponge_strength: f32 = 0.35f32
+    pub outflow_only: bool = true
+}
+
+pub fn WindowConfig.default() -> WindowConfig {
+    WindowConfig {}
+}
+
+pub fn WindowConfig.is_default(w: WindowConfig) -> bool {
+    if w.enabled || !w.keyframes.is_empty() || w.sponge_cells != 4u32 {
+        return false
+    }
+    if w.sponge_strength != 0.35f32 || !w.outflow_only {
+        return false
+    }
+    if w.anchor_offset[0] != 0.0f32 || w.anchor_offset[1] != 0.0f32 || w.anchor_offset[2] != 0.0f32 {
+        return false
+    }
+    true
+}
+
+pub fn WindowConfig.evaluate_center(w: WindowConfig, frame: f32) -> Option<[f32; 3]> {
+    if !w.enabled || w.keyframes.is_empty() || !std.f32.is_finite(frame) {
+        return .None
+    }
+    let first = w.keyframes[0]
+    let last_idx = w.keyframes.len() - 1u64
+    let last = w.keyframes[last_idx]
+    let center = first.center
+    if frame <= first.frame.to_f32() {
+        center = first.center
+    } else if frame >= last.frame.to_f32() {
+        center = last.center
+    } else {
+        let next = 1u64
+        while next < w.keyframes.len() {
+            let b = w.keyframes[next]
+            if frame <= b.frame.to_f32() {
+                let a = w.keyframes[next - 1u64]
+                let span = (b.frame - a.frame).to_f32()
+                let t = (frame - a.frame.to_f32()) / span
+                center = [
+                    a.center[0] + (b.center[0] - a.center[0]) * t,
+                    a.center[1] + (b.center[1] - a.center[1]) * t,
+                    a.center[2] + (b.center[2] - a.center[2]) * t,
+                ]
+                break
+            }
+            next += 1u64
+        }
+    }
+    .Some([
+        center[0] + w.anchor_offset[0],
+        center[1] + w.anchor_offset[1],
+        center[2] + w.anchor_offset[2],
+    ])
+}
+
+pub fn WindowConfig.validate(w: WindowConfig) fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(w.anchor_offset[0]) || !std.f32.is_finite(w.anchor_offset[1]) || !std.f32.is_finite(w.anchor_offset[2]) {
+        fail ba_fluid_gpu.err_config("window.anchor_offset must be finite")
+    }
+    check_finite_min("window.sponge_strength", w.sponge_strength, 0.0f32)?
+    let i = 0u64
+    while i < w.keyframes.len() {
+        let cur = w.keyframes[i]
+        if !std.f32.is_finite(cur.center[0]) || !std.f32.is_finite(cur.center[1]) || !std.f32.is_finite(cur.center[2]) {
+            fail ba_fluid_gpu.err_config("window.keyframes[${i}].center must be finite")
+        }
+        if i > 0u64 {
+            let prev = w.keyframes[i - 1u64]
+            if cur.frame <= prev.frame {
+                fail ba_fluid_gpu.err_config("window.keyframes[${i}].frame=${cur.frame} must be strictly greater than ${prev.frame}")
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Nested parent/child band coupling configuration.
+pub struct NestedConfig {
+    pub enabled: bool = false
+    pub band_cells: u32 = 4u32
+    pub relax_rate: f32 = 0.65f32
+    pub particles_per_cell: u32 = 8u32
+    pub parent_dir: Option<str> = .None
+    pub export_dir: Option<str> = .None
+}
+
+pub fn NestedConfig.default() -> NestedConfig {
+    NestedConfig {}
+}
+
+pub fn NestedConfig.is_default(n: NestedConfig) -> bool {
+    if n.enabled || n.band_cells != 4u32 || n.relax_rate != 0.65f32 {
+        return false
+    }
+    if n.particles_per_cell != 8u32 {
+        return false
+    }
+    match n.parent_dir {
+        .Some(_) => return false,
+        .None => {},
+    }
+    match n.export_dir {
+        .Some(_) => return false,
+        .None => {},
+    }
+    true
+}
+
+pub fn NestedConfig.validate(n: NestedConfig) fails { ba_fluid_gpu.FluidError } {
+    if n.band_cells == 0u32 {
+        fail ba_fluid_gpu.err_config("nested.band_cells must be >= 1")
+    }
+    check_finite_range("nested.relax_rate", n.relax_rate, 0.0f32, 1.0f32)?
+    if n.particles_per_cell == 0u32 {
+        fail ba_fluid_gpu.err_config("nested.particles_per_cell must be >= 1")
+    }
+    match n.parent_dir {
+        .Some(path) => {
+            if path.trim().is_empty() {
+                fail ba_fluid_gpu.err_config("nested.parent_dir must not be empty")
+            }
+        },
+        .None => {},
+    }
+    match n.export_dir {
+        .Some(path) => {
+            if path.trim().is_empty() {
+                fail ba_fluid_gpu.err_config("nested.export_dir must not be empty")
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Why a requested half-pitch surface was lowered to the pressure pitch.
+pub enum SurfaceFallback {
+    Device {
+        samples: u64
+        bytes: u64
+        name: str
+        limit: u64
+    }
+    Budget {
+        bytes: u64
+        limit: u64
+    }
+}
+
+pub fn SurfaceFallback.fix_hint(f: SurfaceFallback) -> str {
+    match f {
+        .Device { .. } => "Reduce domain resolution or set meshing.surface_scale: 1.",
+        .Budget { .. } => "Lower the resolution, set meshing.surface_scale: 1 or raise memory_budget.max_vram_bytes.",
+    }
+}
+
+/// Top-level 3D fluid domain configuration.
+pub struct DomainConfig {
+    pub mode: SolverMode = .Liquid
+    pub resolution: [u32; 3] = [128u32, 128u32, 128u32]
+    pub domain_min: [f32; 3] = [-1.0f32, -1.0f32, 0.0f32]
+    pub domain_max: [f32; 3] = [1.0f32, 1.0f32, 2.0f32]
+    pub gravity: [f32; 3] = [0.0f32, 0.0f32, -9.81f32]
+    pub wind: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    pub vortex_strength: f32 = 0.0f32
+    pub fps: f32 = 24.0f32
+    pub time_scale: f32 = 1.0f32
+    pub cfl: f32 = 0.8f32
+    pub min_substeps: u32 = 1u32
+    pub max_substeps: u32 = 32u32
+    pub max_speed: f32 = 60.0f32
+    pub seed: u64 = 0xba5ef100d00du64
+    pub boundaries: BoundaryMask = BoundaryMask {}
+    pub liquid: LiquidConfig = LiquidConfig {}
+    pub optics: Option<ba_fluid_gpu.materials.BeerLambertLiquidShader> = .None
+    pub gas: GasConfig = GasConfig {}
+    pub meshing: MeshingConfig = MeshingConfig {}
+    pub memory_budget: MemoryBudgetConfig = MemoryBudgetConfig {}
+    pub dry_witness: Option<DryWitness> = .None
+    pub transform: ba_fluid_gpu.transform.DomainTransform = ba_fluid_gpu.transform.DomainTransform {}
+    pub window: WindowConfig = WindowConfig {}
+    pub nested: NestedConfig = NestedConfig {}
+}
+
+pub fn DomainConfig.default() -> DomainConfig {
+    DomainConfig {}
+}
+
+/// Uniform voxel size dx derived from the longest axis / resolution.
+pub fn DomainConfig.voxel_size(d: DomainConfig) -> f32 {
+    let rx = if d.resolution[0] == 0u32 { 1.0f32 } else { d.resolution[0].to_f32() }
+    let ry = if d.resolution[1] == 0u32 { 1.0f32 } else { d.resolution[1].to_f32() }
+    let rz = if d.resolution[2] == 0u32 { 1.0f32 } else { d.resolution[2].to_f32() }
+    let sx = (d.domain_max[0] - d.domain_min[0]) / rx
+    let sy = (d.domain_max[1] - d.domain_min[1]) / ry
+    let sz = (d.domain_max[2] - d.domain_min[2]) / rz
+    std.f32.max(std.f32.max(sx, sy), sz)
+}
+
+/// Total cell count nx * ny * nz checked for overflow.
+pub fn DomainConfig.total_cells(d: DomainConfig) -> Option<u64> {
+    let nx = d.resolution[0].to_u64()
+    let ny = d.resolution[1].to_u64()
+    let nz = d.resolution[2].to_u64()
+    let xy = std.u64.checked_mul(nx, ny) catch {
+        std.Overflow => return .None
+    }
+    let xyz = std.u64.checked_mul(xy, nz) catch {
+        std.Overflow => return .None
+    }
+    .Some(xyz)
+}
+
+/// Dense cell count nx * ny * nz (checked for overflow), even in sparse mode.
+pub fn DomainConfig.dense_cell_count(d: DomainConfig) -> Option<u64> {
+    d.total_cells()
+}
+
+/// World-space AABB of the domain bounds under the domain transform.
+pub fn DomainConfig.world_aabb(d: DomainConfig) -> ([f32; 3], [f32; 3]) {
+    d.transform.world_aabb(d.domain_min, d.domain_max)
+}
+
+/// Brick grid dimensions [ceil(nx/8), ceil(ny/8), ceil(nz/8)].
+pub fn DomainConfig.brick_dims(d: DomainConfig) -> [u32; 3] {
+    [
+        ba_fluid_gpu.div_ceil_u32(d.resolution[0], BRICK_DIM),
+        ba_fluid_gpu.div_ceil_u32(d.resolution[1], BRICK_DIM),
+        ba_fluid_gpu.div_ceil_u32(d.resolution[2], BRICK_DIM),
+    ]
+}
+
+/// Frame delta time in seconds (time_scale / fps).
+pub fn DomainConfig.frame_dt(d: DomainConfig) -> f32 {
+    d.time_scale / d.fps
+}
+
+priv fn next_pow2_u64(v: u64) -> u64 {
+    if v <= 1u64 {
+        return 1u64
+    }
+    let p = 1u64
+    while p < v {
+        p = p * 2u64
+    }
+    p
+}
+
+/// Desired 8^3 surface page pool shared by preflight and allocation.
+pub fn DomainConfig.surface_pages(d: DomainConfig) -> u64 {
+    let total = v6_virtual_pages(d)
+    let by_slots = ba_fluid_gpu.div_ceil_u32(d.liquid.max_particles, 16u32).to_u64()
+    let slots = ba_fluid_gpu.max_u64(by_slots, 2048u64)
+    ba_fluid_gpu.min_u64(total, slots)
+}
+
+/// Header bytes for the half-pitch surface page table.
+pub fn DomainConfig.page_header_bytes(d: DomainConfig) -> u64 {
+    let tiles = v6_virtual_pages(d)
+    tiles
+        .saturating_add(d.surface_pages().saturating_add(1u64))
+        .saturating_mul(4u64)
+}
+
+/// Estimate total GPU VRAM required by this configuration.
+pub fn DomainConfig.estimate_vram_bytes(d: DomainConfig) -> u64 {
+    d.bytes_at(d.effective_surface_scale(std.u64.MAX))
+}
+
+/// Lower only the surface lattice when its planned sparse pages would
+/// exceed either the scene budget or one adapter binding.
+pub fn DomainConfig.effective_surface_scale(d: DomainConfig, binding_limit: u64) -> u32 {
+    match d.surface_fallback(binding_limit, std.u64.MAX) {
+        .Some(_) => 1u32,
+        .None => d.meshing.surface_scale,
+    }
+}
+
+/// Use the same page count and byte layout as allocation.
+pub fn DomainConfig.surface_fallback(d: DomainConfig, binding: u64, buffer: u64) -> Option<SurfaceFallback> {
+    if d.liquid.v6
+        || d.meshing.surface_scale != 2u32
+        || !d.meshing.enabled
+        || is_gas_mode(d.mode)
+    {
+        return .None
+    }
+    let samples = d.surface_pages().saturating_add(1u64).saturating_mul(512u64)
+    let bytes = samples.saturating_mul(16u64).saturating_add(d.page_header_bytes())
+    let limit = ba_fluid_gpu.min_u64(binding, buffer)
+    let total_cells = match d.total_cells() {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    if bytes > limit && total_cells.saturating_mul(16u64) <= limit {
+        let name = if binding <= buffer {
+            "max_storage_buffer_binding_size"
+        } else {
+            "max_buffer_size"
+        }
+        return .Some(.Device {
+            samples: samples,
+            bytes: bytes,
+            name: name.clone(),
+            limit: limit,
+        })
+    }
+    if d.memory_budget.is_auto() {
+        return .None
+    }
+    let bytes2 = d.bytes_at(2u32)
+    let limit2 = d.memory_budget.max_vram_bytes
+    if bytes2 > limit2 && d.bytes_at(1u32) < bytes2 {
+        return .Some(.Budget { bytes: bytes2, limit: limit2 })
+    }
+    .None
+}
+
+priv fn v6_virtual_pages(d: DomainConfig) -> u64 {
+    let total = 1u64
+    let axis = 0u64
+    while axis < 3u64 {
+        let tiles = ba_fluid_gpu.div_ceil_u32(d.resolution[axis], 4u32).to_u64()
+        total = total.saturating_mul(tiles)
+        axis += 1u64
+    }
+    total
+}
+
+priv fn v6_surface_fixed_bytes(d: DomainConfig) -> u64 {
+    let common = V6_PAGE * V6_SAMPLE_BYTES
+        + V6_VOLUME_BYTES
+        + 16u64
+        + V6_TRI_TABLE_ENTRIES * 4u64
+        + V6_COUNTERS_BYTES
+        + V6_DISPATCH_ARGS_BYTES
+        + 2u64 * V6_GPU_SURFACE_PARAMS_BYTES
+        + V6_SUMMARY_BYTES
+        + 2u64 * (
+            ba_fluid_gpu.max_u64(d.meshing.max_vertices.to_u64(), V6_DROP_WINDOW) * V6_VERTEX_STRIDE
+                + d.meshing.max_triangles.to_u64() * 3u64 * V6_INDEX_STRIDE
+        )
+    common.saturating_add(v6_virtual_pages(d).saturating_add(1u64).saturating_mul(4u64))
+}
+
+priv fn v6_binding_pages(d: DomainConfig, allowed: u64) -> u64 {
+    let start = v6_virtual_pages(d)
+        .saturating_add(1u64)
+        .saturating_mul(4u64)
+        .saturating_add(V6_PAGE * V6_SDF_FIXED_STRIDE)
+    let lim = ba_fluid_gpu.min_u64(allowed, 4294967295u64)
+    lim.saturating_sub(start) / (V6_PAGE * V6_SDF_FIXED_STRIDE + 4u64)
+}
+
+/// Peak V6 surface bytes including outputs and their largest readback.
+pub fn DomainConfig.v6_surface_bytes(d: DomainConfig, other: u64) -> u64 {
+    let fixed = v6_surface_fixed_bytes(d)
+    let cap_bytes = if d.memory_budget.is_auto() {
+        std.u64.MAX
+    } else {
+        d.memory_budget.max_vram_bytes
+    }
+    let free = cap_bytes.saturating_sub(other).saturating_sub(fixed)
+    let by_budget = free.saturating_sub(free / 8u64) / V6_PAGE_BYTES
+    let planned = ba_fluid_gpu.min_u64(
+        ba_fluid_gpu.min_u64(by_budget, v6_virtual_pages(d)),
+        v6_binding_pages(d, std.u64.MAX),
+    )
+    let pages = if planned < 1u64 { 1u64 } else { planned }
+    fixed.saturating_add(pages.saturating_mul(V6_PAGE_BYTES))
+}
+
+/// Estimate VRAM at an explicit surface lattice scale.
+pub fn DomainConfig.bytes_at(d: DomainConfig, scale: u32) -> u64 {
+    let grid_per_cell = match d.mode {
+        .Liquid => LIQUID_GRID_BYTES_PER_CELL,
+        .Gas => GAS_GRID_BYTES_PER_CELL,
+        .Coupled => LIQUID_GRID_BYTES_PER_CELL + GAS_GRID_BYTES_PER_CELL,
+    }
+    let pair = if d.liquid.sparse.enabled {
+        let ppc = ba_fluid_gpu.max_u64(d.liquid.surface_particles_per_cell.to_u64(), 1u64)
+        let active_cells = ba_fluid_gpu.max_u64(d.liquid.max_particles.to_u64() / ppc, 512u64)
+        let bricks = ba_fluid_gpu.div_ceil_u64(active_cells, 512u64)
+        let occupied = bricks.saturating_mul(512u64)
+        let grid = occupied.saturating_mul(grid_per_cell)
+        if !is_gas_mode(d.mode) {
+            grid = grid
+                .saturating_add(occupied.saturating_mul(80u64))
+                .saturating_add(COLLIDER_SLAB_BYTES)
+        }
+        (occupied, grid)
+    } else {
+        let dense_cells = match d.total_cells() {
+            .Some(v) => v,
+            .None => std.u64.MAX,
+        }
+        let grid = dense_cells.saturating_mul(grid_per_cell)
+        if !is_gas_mode(d.mode) {
+            let faces = (d.resolution[0].to_u64() + 1u64)
+                .saturating_mul(d.resolution[1].to_u64() + 1u64)
+                .saturating_mul(d.resolution[2].to_u64() + 1u64)
+            grid = grid
+                .saturating_add(faces.saturating_sub(dense_cells).saturating_mul(80u64))
+                .saturating_add(COLLIDER_SLAB_BYTES)
+        }
+        (dense_cells, grid)
+    }
+    let cells = pair.0
+    let grid_bytes = pair.1
+    let particle_bytes = if mode_is_liquid_or_coupled(d.mode) {
+        let cap = d.liquid.max_particles.to_u64()
+        let p = if d.liquid.uses_narrow_band() {
+            let max_cc = if cells > cap { cells } else { cap }
+            let pad = ba_fluid_gpu.div_ceil_u64(max_cc, 128u64).saturating_mul(16u64)
+            cap.saturating_mul(88u64)
+                .saturating_add(cells.saturating_mul(16u64))
+                .saturating_add(pad)
+                .saturating_add(64u64)
+        } else if d.liquid.enable_morton_sort {
+            let pow = next_pow2_u64(if cap > 1u64 { cap } else { 1u64 })
+            cap.saturating_mul(160u64).saturating_add(pow.saturating_mul(8u64))
+        } else {
+            cap.saturating_mul(80u64)
+        }
+        let ww = if d.liquid.uses_whitewater() {
+            d.liquid.whitewater.max_particles.to_u64().saturating_mul(WHITEWATER_STRIDE)
+        } else {
+            0u64
+        }
+        p.saturating_add(ww)
+    } else {
+        0u64
+    }
+    let other = grid_bytes
+        .saturating_add(particle_bytes)
+        .saturating_add(ba_fluid_gpu.liquid_solver.v6_bytes(d))
+    if d.liquid.v6 && scale == 2u32 && d.meshing.enabled && !is_gas_mode(d.mode) {
+        return other.saturating_add(d.v6_surface_bytes(other))
+    }
+    let mesh_bytes = if d.meshing.enabled && mode_is_liquid_or_coupled(d.mode) {
+        let v = d.meshing.max_vertices.to_u64().saturating_mul(32u64)
+        let t = d.meshing.max_triangles.to_u64().saturating_mul(12u64)
+        let samples = if scale == 2u32 {
+            d.surface_pages().saturating_add(1u64).saturating_mul(512u64)
+        } else {
+            cells
+        }
+        samples
+            .saturating_mul(48u64)
+            .saturating_add(v.saturating_add(t).saturating_mul(2u64))
+            .saturating_add(if scale == 2u32 { d.page_header_bytes() } else { 0u64 })
+    } else {
+        0u64
+    }
+    other.saturating_add(mesh_bytes)
+}
+
+pub fn DomainConfig.validate(d: DomainConfig) fails { ba_fluid_gpu.FluidError } {
+    if d.liquid.sparse.enabled {
+        for i in 0u64..3u64 {
+            let r = d.resolution[i]
+            if r < MIN_GRID_RES {
+                fail ba_fluid_gpu.err_config("resolution[${i}]=${r} must be >= ${MIN_GRID_RES} in sparse mode")
+            }
+        }
+        match d.total_cells() {
+            .Some(_) => {},
+            .None => {
+                fail ba_fluid_gpu.err_config("resolution product overflows u64")
+            },
+        }
+    } else {
+        for i in 0u64..3u64 {
+            let r = d.resolution[i]
+            if r < MIN_GRID_RES || r > MAX_GRID_RES {
+                fail ba_fluid_gpu.err_config("resolution[${i}]=${r} must be in ${MIN_GRID_RES}..=${MAX_GRID_RES}")
+            }
+        }
+        let cells = match d.total_cells() {
+            .Some(v) => v,
+            .None => {
+                fail ba_fluid_gpu.err_config("resolution product overflows u64")
+            },
+        }
+        if cells > 134217728u64 {
+            fail ba_fluid_gpu.err_config("total cells ${cells} exceeds 512^3 limit")
+        }
+    }
+    for i in 0u64..3u64 {
+        let lo = d.domain_min[i]
+        let hi = d.domain_max[i]
+        if !std.f32.is_finite(lo) || !std.f32.is_finite(hi) {
+            fail ba_fluid_gpu.err_config("domain bounds along axis ${i} must be finite")
+        }
+        if hi - lo <= 0.0001f32 {
+            fail ba_fluid_gpu.err_config("domain extent along axis ${i} must be > 1e-4 m (got min=${lo}, max=${hi})")
+        }
+        if hi - lo > 10000.0f32 {
+            fail ba_fluid_gpu.err_config("domain extent along axis ${i} exceeds 10,000 m")
+        }
+        if !std.f32.is_finite(d.gravity[i]) || std.f32.abs(d.gravity[i]) > 10000.0f32 {
+            fail ba_fluid_gpu.err_config("gravity[${i}] must be finite and |g| <= 1e4")
+        }
+        if !std.f32.is_finite(d.wind[i]) || std.f32.abs(d.wind[i]) > 10000.0f32 {
+            fail ba_fluid_gpu.err_config("wind[${i}] must be finite and |w| <= 1e4")
+        }
+    }
+    check_finite_range("vortex_strength", d.vortex_strength, -1000.0f32, 1000.0f32)?
+    check_finite_range("fps", d.fps, 1.0f32, 1000.0f32)?
+    check_finite_range("time_scale", d.time_scale, 0.0001f32, 100.0f32)?
+    check_finite_range("cfl", d.cfl, 0.05f32, 4.0f32)?
+    check_finite_range("max_speed", d.max_speed, 0.1f32, 10000.0f32)?
+    if d.min_substeps == 0u32 || d.max_substeps == 0u32 || d.min_substeps > d.max_substeps {
+        fail ba_fluid_gpu.err_config("invalid substeps range: min=${d.min_substeps} max=${d.max_substeps}")
+    }
+    if !d.memory_budget.is_auto() && d.memory_budget.max_vram_bytes < 16777216u64 {
+        fail ba_fluid_gpu.err_config("memory_budget.max_vram_bytes must be 0 (auto) or >= 16 MiB")
+    }
+    match d.dry_witness {
+        .Some(box_) => {
+            if is_gas_mode(d.mode) {
+                fail ba_fluid_gpu.err_config("dry_witness needs a finite box intersecting the liquid domain")
+            }
+            for axis in 0u64..3u64 {
+                if !std.f32.is_finite(box_.min[axis]) || !std.f32.is_finite(box_.max[axis])
+                    || box_.min[axis] >= box_.max[axis]
+                    || box_.min[axis] >= d.domain_max[axis]
+                    || box_.max[axis] <= d.domain_min[axis] {
+                    fail ba_fluid_gpu.err_config("dry_witness needs a finite box intersecting the liquid domain")
+                }
+            }
+        },
+        .None => {},
+    }
+    d.liquid.validate()?
+    match d.optics {
+        .Some(look) => {
+            look.validate()?
+        },
+        .None => {},
+    }
+    d.gas.validate()?
+    d.meshing.validate()?
+    d.transform.validate()?
+    d.window.validate()?
+    d.nested.validate()?
+    if !d.memory_budget.is_auto() {
+        let est = d.estimate_vram_bytes()
+        if est > d.memory_budget.max_vram_bytes {
+            let bpc = LIQUID_GRID_BYTES_PER_CELL
+            let hint = format_min_cell_hint(
+                d.domain_min,
+                d.domain_max,
+                bpc,
+                d.memory_budget.max_vram_bytes,
+                false,
+            )
+            fail ba_fluid_gpu.err_budget(est, d.memory_budget.max_vram_bytes, "domain memory estimate exceeds budget; ${hint}")
+        }
+    }
+}
+
+pub fn check_finite_range(name: str, v: f32, min: f32, max: f32) fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(v) || v < min || v > max {
+        fail ba_fluid_gpu.err_config("${name}=${v} must be finite and within [${min}, ${max}]")
+    }
+}
+
+pub fn check_finite_range_index(name: str, i: u64, v: f32, min: f32, max: f32) fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(v) || v < min || v > max {
+        fail ba_fluid_gpu.err_config("${name}[${i}]=${v} must be finite and within [${min}, ${max}]")
+    }
+}
+
+pub fn check_finite_min(name: str, v: f32, min: f32) fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(v) || v < min {
+        fail ba_fluid_gpu.err_config("${name}=${v} must be finite and >= ${min}")
+    }
+}

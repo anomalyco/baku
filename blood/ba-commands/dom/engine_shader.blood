@@ -1,0 +1,3566 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.dom
+
+// Node trees, sockets, materials, media datablocks and Cycles 5.3 shader limits.
+
+pub const MAX_CLOSURE: u32 = 64u32
+pub const SVM_STACK_SIZE: u64 = 255u64
+pub const NODE_TEMPORARIES: u64 = 48u64
+
+priv const ds_closure_fix: str = "Fix: mix base color, roughness, and normal inputs before a single Principled BSDF instead of chaining Mix Shader / Add Shader across multiple Principled BSDF nodes."
+priv const ds_stack_fix: str = "Fix: simplify or share intermediate texture/math nodes so fewer values stay live at once (keep per-material live values under 255)."
+
+@derive(Copy, Eq)
+priv enum DsTreeLoc {
+    Group { id: u64 }
+    Material { id: u64 }
+    World { id: u64 }
+    Scene { id: u64 }
+    Light { id: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum DsSlotHost {
+    Mesh { id: u64 }
+    Curves { id: u64 }
+    Volume { id: u64 }
+    PointCloud { id: u64 }
+    Object { id: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum DsLinkKind {
+    LinkNone
+    LinkFloat
+    LinkInteger
+    LinkColor
+    LinkVector
+    LinkClosure
+}
+
+priv fn ds_alloc_id(mut e: NativeEngine) -> u64 {
+    let id: u64 = e.doc.next_id
+    if id == 0u64 {
+        e.doc.next_id = 2u64
+        return 1u64
+    }
+    e.doc.next_id = std.u64.saturating_add(id, 1u64)
+    id
+}
+
+priv fn ds_opt_u64(o: Option<u64>) -> u64 {
+    match o {
+        .Some(v) => v
+        .None => 0u64
+    }
+}
+
+priv fn ds_touch(mut e: NativeEngine) {
+    e.doc.generation = std.u64.saturating_add(e.doc.generation, 1u64)
+    e.doc_gen = std.u64.saturating_add(e.doc_gen, 1u64)
+    e.authored_rev_val = std.u64.saturating_add(e.authored_rev_val, 1u64)
+    e.eval_dirty = true
+}
+
+priv fn ds_make_handle(id: u64, kind: Kind, owner_id: u64) -> Handle {
+    Handle { id: id, kind: kind, generation: 1u64, owner_id: owner_id }
+}
+
+priv fn ds_pad3(n: u64) -> str {
+    if n < 10u64 {
+        return "00${n}"
+    }
+    if n < 100u64 {
+        return "0${n}"
+    }
+    "${n}"
+}
+
+priv fn ds_name_exists(xs: Vec<str>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn ds_unique_name(existing: Vec<str>, base: str) -> str {
+    if !ds_name_exists(existing.clone(), base) {
+        return base.clone()
+    }
+    let n: u64 = 1u64
+    while n < std.u64.MAX {
+        let cand: str = "$base.${ds_pad3(n)}"
+        if !ds_name_exists(existing, cand.clone()) {
+            return cand
+        }
+        n = n + 1u64
+    }
+    "$base.${n}"
+}
+
+priv fn ds_id16(id: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out[i] = ((id >> (i * 8u64)) & 255u64).to_u8()
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ds_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8
+    }
+    b
+}
+
+priv fn ds_str_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if ds_lower_byte(a.byte(i)) != ds_lower_byte(b.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ds_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ds_ends_with_ci(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let off: u64 = s.len() - suffix.len()
+    let i: u64 = 0u64
+    while i < suffix.len() {
+        if ds_lower_byte(s.byte(off + i)) != ds_lower_byte(suffix.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ds_matches_at(s: str, needle: str, at: u64) -> bool {
+    if at + needle.len() > s.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < needle.len() {
+        if s.byte(at + i) != needle.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ds_find_str(s: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 {
+        return .Some(0u64)
+    }
+    if needle.len() > s.len() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + needle.len() <= s.len() {
+        if ds_matches_at(s, needle, i) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_str_contains(s: str, needle: str) -> bool {
+    match ds_find_str(s, needle) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn ds_parse_u32_trim(s: str) -> Option<u32> {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && s.byte(start) <= 32u8 {
+        start = start + 1u64
+    }
+    let end: u64 = n
+    while end > start && s.byte(end - 1u64) <= 32u8 {
+        end = end - 1u64
+    }
+    if start >= end {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 4294967295u64 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn ds_vec_u8(bytes: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn ds_vec_has_str(xs: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn ds_vec_push_unique(mut xs: Vec<str>, val: str) {
+    if !ds_vec_has_str(xs.clone(), val) {
+        xs.push(val.clone())
+    }
+}
+
+priv fn ds_all_tree_locs(e: NativeEngine) -> Vec<DsTreeLoc> {
+    let out = Vec.new<DsTreeLoc>()
+    let i: u64 = 0u64
+    while i < e.doc.node_groups.len() {
+        out.push(.Group { id: e.doc.node_groups[i].id })
+        i = i + 1u64
+    }
+    let i2: u64 = 0u64
+    while i2 < e.doc.materials.len() {
+        out.push(.Material { id: e.doc.materials[i2].id })
+        i2 = i2 + 1u64
+    }
+    let i3: u64 = 0u64
+    while i3 < e.doc.worlds.len() {
+        out.push(.World { id: e.doc.worlds[i3].id })
+        i3 = i3 + 1u64
+    }
+    let i4: u64 = 0u64
+    while i4 < e.doc.scenes.len() {
+        if e.doc.scenes[i4].compositor_tree is .Some(_) {
+            out.push(.Scene { id: e.doc.scenes[i4].id })
+        }
+        i4 = i4 + 1u64
+    }
+    let i5: u64 = 0u64
+    while i5 < e.doc.lights.len() {
+        if e.doc.lights[i5].node_tree is .Some(_) {
+            out.push(.Light { id: e.doc.lights[i5].id })
+        }
+        i5 = i5 + 1u64
+    }
+    out
+}
+
+priv fn ds_tree_get_loc(e: NativeEngine, loc: DsTreeLoc) -> Result<NodeTreeData, ShimError> {
+    match loc {
+        .Group { id } => {
+            let i: u64 = 0u64
+            while i < e.doc.node_groups.len() {
+                if e.doc.node_groups[i].id == id {
+                    return .Ok(e.doc.node_groups[i].clone())
+                }
+                i = i + 1u64
+            }
+            .Err(ShimError.missing("node group"))
+        }
+        .Material { id } => {
+            let i: u64 = 0u64
+            while i < e.doc.materials.len() {
+                if e.doc.materials[i].id == id {
+                    return .Ok(e.doc.materials[i].node_tree.clone())
+                }
+                i = i + 1u64
+            }
+            .Err(ShimError.missing("material node tree"))
+        }
+        .World { id } => {
+            let i: u64 = 0u64
+            while i < e.doc.worlds.len() {
+                if e.doc.worlds[i].id == id {
+                    return .Ok(e.doc.worlds[i].node_tree.clone())
+                }
+                i = i + 1u64
+            }
+            .Err(ShimError.missing("world node tree"))
+        }
+        .Scene { id } => {
+            let i: u64 = 0u64
+            while i < e.doc.scenes.len() {
+                if e.doc.scenes[i].id == id {
+                    if e.doc.scenes[i].compositor_tree is .Some(t) {
+                        return .Ok(t.clone())
+                    }
+                    return .Err(ShimError.missing("scene node tree"))
+                }
+                i = i + 1u64
+            }
+            .Err(ShimError.missing("scene node tree"))
+        }
+        .Light { id } => {
+            let i: u64 = 0u64
+            while i < e.doc.lights.len() {
+                if e.doc.lights[i].id == id {
+                    if e.doc.lights[i].node_tree is .Some(t) {
+                        return .Ok(t.clone())
+                    }
+                    return .Err(ShimError.missing("light node tree"))
+                }
+                i = i + 1u64
+            }
+            .Err(ShimError.missing("light node tree"))
+        }
+    }
+}
+
+priv fn ds_tree_put_loc(mut e: NativeEngine, loc: DsTreeLoc, data: NodeTreeData) {
+    match loc {
+        .Group { id } => {
+            let i: u64 = 0u64
+            while i < e.doc.node_groups.len() {
+                if e.doc.node_groups[i].id == id {
+                    e.doc.node_groups[i] = data.clone()
+                    return
+                }
+                i = i + 1u64
+            }
+        }
+        .Material { id } => {
+            let i: u64 = 0u64
+            while i < e.doc.materials.len() {
+                if e.doc.materials[i].id == id {
+                    e.doc.materials[i].node_tree = data.clone()
+                    return
+                }
+                i = i + 1u64
+            }
+        }
+        .World { id } => {
+            let i: u64 = 0u64
+            while i < e.doc.worlds.len() {
+                if e.doc.worlds[i].id == id {
+                    e.doc.worlds[i].node_tree = data.clone()
+                    return
+                }
+                i = i + 1u64
+            }
+        }
+        .Scene { id } => {
+            let i: u64 = 0u64
+            while i < e.doc.scenes.len() {
+                if e.doc.scenes[i].id == id {
+                    e.doc.scenes[i].compositor_tree = .Some(data.clone())
+                    return
+                }
+                i = i + 1u64
+            }
+        }
+        .Light { id } => {
+            let i: u64 = 0u64
+            while i < e.doc.lights.len() {
+                if e.doc.lights[i].id == id {
+                    e.doc.lights[i].node_tree = .Some(data.clone())
+                    return
+                }
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+priv fn ds_tree_loc(e: NativeEngine, tree: Handle) -> Result<DsTreeLoc, ShimError> {
+    if tree.owner_id != 0u64 {
+        let i: u64 = 0u64
+        while i < e.doc.materials.len() {
+            if e.doc.materials[i].id == tree.owner_id {
+                return .Ok(.Material { id: tree.owner_id })
+            }
+            i = i + 1u64
+        }
+        let iw: u64 = 0u64
+        while iw < e.doc.worlds.len() {
+            if e.doc.worlds[iw].id == tree.owner_id {
+                return .Ok(.World { id: tree.owner_id })
+            }
+            iw = iw + 1u64
+        }
+        let isc: u64 = 0u64
+        while isc < e.doc.scenes.len() {
+            if e.doc.scenes[isc].id == tree.owner_id {
+                return .Ok(.Scene { id: tree.owner_id })
+            }
+            isc = isc + 1u64
+        }
+        let il: u64 = 0u64
+        while il < e.doc.lights.len() {
+            if e.doc.lights[il].id == tree.owner_id {
+                return .Ok(.Light { id: tree.owner_id })
+            }
+            il = il + 1u64
+        }
+    }
+    let ig: u64 = 0u64
+    while ig < e.doc.node_groups.len() {
+        if e.doc.node_groups[ig].id == tree.id {
+            return .Ok(.Group { id: tree.id })
+        }
+        ig = ig + 1u64
+    }
+    let im: u64 = 0u64
+    while im < e.doc.materials.len() {
+        if e.doc.materials[im].id == tree.id || e.doc.materials[im].node_tree.id == tree.id {
+            return .Ok(.Material { id: e.doc.materials[im].id })
+        }
+        im = im + 1u64
+    }
+    let iw: u64 = 0u64
+    while iw < e.doc.worlds.len() {
+        if e.doc.worlds[iw].id == tree.id || e.doc.worlds[iw].node_tree.id == tree.id {
+            return .Ok(.World { id: e.doc.worlds[iw].id })
+        }
+        iw = iw + 1u64
+    }
+    let isc: u64 = 0u64
+    while isc < e.doc.scenes.len() {
+        if e.doc.scenes[isc].compositor_tree is .Some(t) {
+            if e.doc.scenes[isc].id == tree.id || t.id == tree.id {
+                return .Ok(.Scene { id: e.doc.scenes[isc].id })
+            }
+        }
+        isc = isc + 1u64
+    }
+    let il: u64 = 0u64
+    while il < e.doc.lights.len() {
+        if e.doc.lights[il].node_tree is .Some(t) {
+            if e.doc.lights[il].id == tree.id || t.id == tree.id {
+                return .Ok(.Light { id: e.doc.lights[il].id })
+            }
+        }
+        il = il + 1u64
+    }
+    .Err(ShimError.missing("node tree"))
+}
+
+priv fn ds_tree_get(e: NativeEngine, tree: Handle) -> Result<(DsTreeLoc, NodeTreeData), ShimError> {
+    if tree.kind != Kind.ShaderNodeTree {
+        return .Err(ShimError.invalid("expected a node tree"))
+    }
+    let loc: DsTreeLoc = ds_tree_loc(e, tree)?
+    let data: NodeTreeData = ds_tree_get_loc(e, loc)?
+    .Ok((loc, data))
+}
+
+priv fn ds_node_get(e: NativeEngine, node: Handle) -> Result<(DsTreeLoc, ShaderNode), ShimError> {
+    if node.kind != Kind.Node {
+        return .Err(ShimError.invalid("expected a node"))
+    }
+    let locs = ds_all_tree_locs(e)
+    let li: u64 = 0u64
+    while li < locs.len() {
+        let tree: NodeTreeData = ds_tree_get_loc(e, locs[li])?
+        let ni: u64 = 0u64
+        while ni < tree.nodes.len() {
+            if tree.nodes[ni].id == node.id {
+                return .Ok((locs[li], tree.nodes[ni].clone()))
+            }
+            ni = ni + 1u64
+        }
+        li = li + 1u64
+    }
+    .Err(ShimError.missing("node"))
+}
+
+priv fn ds_node_put(mut e: NativeEngine, loc: DsTreeLoc, node: ShaderNode) {
+    let tree: NodeTreeData = match ds_tree_get_loc(e, loc) {
+        .Ok(t) => t
+        .Err(_) => return
+    }
+    let ni: u64 = 0u64
+    while ni < tree.nodes.len() {
+        if tree.nodes[ni].id == node.id {
+            tree.nodes[ni] = node.clone()
+            ds_tree_put_loc(mut e, loc, tree)
+            return
+        }
+        ni = ni + 1u64
+    }
+}
+
+priv fn ds_socket_owner(e: NativeEngine, socket: Handle) -> Result<(DsTreeLoc, u64, bool, u64), ShimError> {
+    if socket.kind != Kind.Socket {
+        return .Err(ShimError.invalid("expected a socket"))
+    }
+    let locs = ds_all_tree_locs(e)
+    let li: u64 = 0u64
+    while li < locs.len() {
+        let tree: NodeTreeData = ds_tree_get_loc(e, locs[li])?
+        let ni: u64 = 0u64
+        while ni < tree.nodes.len() {
+            let si: u64 = 0u64
+            while si < tree.nodes[ni].inputs.len() {
+                if tree.nodes[ni].inputs[si].id == socket.id {
+                    return .Ok((locs[li], tree.nodes[ni].id, false, si))
+                }
+                si = si + 1u64
+            }
+            let oi: u64 = 0u64
+            while oi < tree.nodes[ni].outputs.len() {
+                if tree.nodes[ni].outputs[oi].id == socket.id {
+                    return .Ok((locs[li], tree.nodes[ni].id, true, oi))
+                }
+                oi = oi + 1u64
+            }
+            ni = ni + 1u64
+        }
+        li = li + 1u64
+    }
+    .Err(ShimError.missing("socket"))
+}
+
+priv fn ds_socket_info(e: NativeEngine, socket: Handle) -> Result<(DsTreeLoc, u64, bool, u64, ShaderSocket), ShimError> {
+    let owner = ds_socket_owner(e, socket)?
+    let loc = owner.0
+    let node_id = owner.1
+    let is_out = owner.2
+    let idx = owner.3
+    let tree: NodeTreeData = ds_tree_get_loc(e, loc)?
+    let ni: u64 = 0u64
+    while ni < tree.nodes.len() {
+        if tree.nodes[ni].id == node_id {
+            if is_out {
+                return .Ok((loc, node_id, true, idx, tree.nodes[ni].outputs[idx].clone()))
+            }
+            return .Ok((loc, node_id, false, idx, tree.nodes[ni].inputs[idx].clone()))
+        }
+        ni = ni + 1u64
+    }
+    .Err(ShimError.missing("socket"))
+}
+
+priv fn ds_socket_update(mut e: NativeEngine, socket: Handle, val: std.json.Value) -> Result<(), ShimError> {
+    let owner = ds_socket_owner(e, socket)?
+    let loc = owner.0
+    let node_id = owner.1
+    let is_out = owner.2
+    let idx = owner.3
+    let tree: NodeTreeData = ds_tree_get_loc(e, loc)?
+    let ni: u64 = 0u64
+    while ni < tree.nodes.len() {
+        if tree.nodes[ni].id == node_id {
+            let sock_name: str = if is_out {
+                tree.nodes[ni].outputs[idx].name.clone()
+            } else {
+                tree.nodes[ni].inputs[idx].name.clone()
+            }
+            let sock_ident: str = if is_out {
+                tree.nodes[ni].outputs[idx].identifier.clone()
+            } else {
+                tree.nodes[ni].inputs[idx].identifier.clone()
+            }
+            if !is_out {
+                let li: u64 = 0u64
+                while li < tree.links.len() {
+                    if tree.links[li].dst_node == node_id {
+                        if tree.links[li].dst_socket == sock_ident {
+                            return .Err(ShimError.linked("linked socket '${sock_name}' has no writable default"))
+                        }
+                    }
+                    li = li + 1u64
+                }
+            }
+            if is_out {
+                tree.nodes[ni].outputs[idx].default_value = val.clone()
+            } else {
+                tree.nodes[ni].inputs[idx].default_value = val.clone()
+            }
+            ds_tree_put_loc(mut e, loc, tree)
+            ds_touch(mut e)
+            return .Ok(())
+        }
+        ni = ni + 1u64
+    }
+    .Err(ShimError.missing("socket"))
+}
+
+priv fn ds_is_float_type(ty: str) -> bool {
+    ds_starts_with(ty, "NodeSocketFloat")
+}
+
+priv fn ds_is_int_type(ty: str) -> bool {
+    ds_starts_with(ty, "NodeSocketInt")
+}
+
+priv fn ds_is_vector_type(ty: str) -> bool {
+    ds_starts_with(ty, "NodeSocketVector") || ty == "NodeSocketRotation"
+}
+
+priv fn ds_is_color_type(ty: str) -> bool {
+    ty == "NodeSocketColor" || ty == "NodeSocketRGBA"
+}
+
+priv fn ds_is_bool_type(ty: str) -> bool {
+    ty == "NodeSocketBool" || ty == "NodeSocketBoolean"
+}
+
+priv fn ds_is_string_type(ty: str) -> bool {
+    ty == "NodeSocketString"
+}
+
+priv fn ds_socket_type_supported(ty: str) -> bool {
+    if ds_starts_with(ty, "NodeSocketFloat") {
+        return true
+    }
+    if ds_starts_with(ty, "NodeSocketVector") {
+        return true
+    }
+    if ds_starts_with(ty, "NodeSocketInt") {
+        return true
+    }
+    if ds_is_color_type(ty) || ds_is_bool_type(ty) || ds_is_string_type(ty) {
+        return true
+    }
+    ty == "NodeSocketShader" || ty == "NodeSocketClosure" || ty == "NodeSocketObject"
+        || ty == "NodeSocketImage" || ty == "NodeSocketGeometry" || ty == "NodeSocketCollection"
+        || ty == "NodeSocketTexture" || ty == "NodeSocketMaterial" || ty == "NodeSocketRotation"
+        || ty == "NodeSocketMenu" || ty == "NodeSocketMatrix" || ty == "NodeSocketBundle"
+}
+
+priv fn ds_default_for_type(ty: str) -> std.json.Value {
+    if ds_is_float_type(ty) {
+        return ba_commands.jv.f32_v(0.0f32)
+    }
+    if ds_is_int_type(ty) {
+        return ba_commands.jv.i32_v(0i32)
+    }
+    if ds_is_bool_type(ty) {
+        return ba_commands.jv.bool_v(false)
+    }
+    if ds_is_vector_type(ty) {
+        return ba_commands.jv.f32_3_v([0.0f32, 0.0f32, 0.0f32])
+    }
+    if ds_is_color_type(ty) {
+        return ba_commands.jv.f32_4_v([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    }
+    if ds_is_string_type(ty) {
+        return ba_commands.jv.str_v("")
+    }
+    .Null
+}
+
+priv fn ds_socket_matches(s: ShaderSocket, name: str) -> bool {
+    s.identifier == name || s.name == name || s.socket_type == name
+}
+
+priv fn ds_link_socket_matches(s: ShaderSocket, key: str) -> bool {
+    s.identifier == key || s.name == key
+}
+
+priv fn ds_add_in(mut e: NativeEngine, mut node: ShaderNode, name: str, identifier: str, socket_type: str, def: std.json.Value) {
+    let sid: u64 = ds_alloc_id(mut e)
+    let sock = ShaderSocket.new(sid, name, identifier, socket_type, false)
+    sock.default_value = def.clone()
+    node.inputs.push(sock)
+}
+
+priv fn ds_add_out(mut e: NativeEngine, mut node: ShaderNode, name: str, identifier: str, socket_type: str) {
+    let sid: u64 = ds_alloc_id(mut e)
+    let sock = ShaderSocket.new(sid, name, identifier, socket_type, true)
+    node.outputs.push(sock)
+}
+
+priv fn ds_in_f(mut e: NativeEngine, mut node: ShaderNode, name: str, val: f32) {
+    ds_add_in(mut e, mut node, name, name, "NodeSocketFloat", ba_commands.jv.f32_v(val))
+}
+
+priv fn ds_in_fi(mut e: NativeEngine, mut node: ShaderNode, name: str, ident: str, val: f32) {
+    ds_add_in(mut e, mut node, name, ident, "NodeSocketFloat", ba_commands.jv.f32_v(val))
+}
+
+priv fn ds_in_fac(mut e: NativeEngine, mut node: ShaderNode, name: str, val: f32) {
+    ds_add_in(mut e, mut node, name, name, "NodeSocketFloatFactor", ba_commands.jv.f32_v(val))
+}
+
+priv fn ds_in_fac_i(mut e: NativeEngine, mut node: ShaderNode, name: str, ident: str, val: f32) {
+    ds_add_in(mut e, mut node, name, ident, "NodeSocketFloatFactor", ba_commands.jv.f32_v(val))
+}
+
+priv fn ds_in_i(mut e: NativeEngine, mut node: ShaderNode, name: str, val: i32) {
+    ds_add_in(mut e, mut node, name, name, "NodeSocketInt", ba_commands.jv.i32_v(val))
+}
+
+priv fn ds_in_b(mut e: NativeEngine, mut node: ShaderNode, name: str, val: bool) {
+    ds_add_in(mut e, mut node, name, name, "NodeSocketBool", ba_commands.jv.bool_v(val))
+}
+
+priv fn ds_in_v3(mut e: NativeEngine, mut node: ShaderNode, name: str, val: [f32; 3]) {
+    ds_add_in(mut e, mut node, name, name, "NodeSocketVector", ba_commands.jv.f32_3_v(val))
+}
+
+priv fn ds_in_v3i(mut e: NativeEngine, mut node: ShaderNode, name: str, ident: str, val: [f32; 3]) {
+    ds_add_in(mut e, mut node, name, ident, "NodeSocketVector", ba_commands.jv.f32_3_v(val))
+}
+
+priv fn ds_in_c(mut e: NativeEngine, mut node: ShaderNode, name: str, val: [f32; 4]) {
+    ds_add_in(mut e, mut node, name, name, "NodeSocketColor", ba_commands.jv.f32_4_v(val))
+}
+
+priv fn ds_in_ci(mut e: NativeEngine, mut node: ShaderNode, name: str, ident: str, val: [f32; 4]) {
+    ds_add_in(mut e, mut node, name, ident, "NodeSocketColor", ba_commands.jv.f32_4_v(val))
+}
+
+priv fn ds_in_s(mut e: NativeEngine, mut node: ShaderNode, name: str, val: str) {
+    ds_add_in(mut e, mut node, name, name, "NodeSocketString", ba_commands.jv.str_v(val))
+}
+
+priv fn ds_in_sh(mut e: NativeEngine, mut node: ShaderNode, name: str, ident: str) {
+    ds_add_in(mut e, mut node, name, ident, "NodeSocketShader", .Null)
+}
+
+priv fn ds_out_f(mut e: NativeEngine, mut node: ShaderNode, name: str) {
+    ds_add_out(mut e, mut node, name, name, "NodeSocketFloat")
+}
+
+priv fn ds_out_fi(mut e: NativeEngine, mut node: ShaderNode, name: str, ident: str) {
+    ds_add_out(mut e, mut node, name, ident, "NodeSocketFloat")
+}
+
+priv fn ds_out_v3(mut e: NativeEngine, mut node: ShaderNode, name: str) {
+    ds_add_out(mut e, mut node, name, name, "NodeSocketVector")
+}
+
+priv fn ds_out_v3i(mut e: NativeEngine, mut node: ShaderNode, name: str, ident: str) {
+    ds_add_out(mut e, mut node, name, ident, "NodeSocketVector")
+}
+
+priv fn ds_out_c(mut e: NativeEngine, mut node: ShaderNode, name: str) {
+    ds_add_out(mut e, mut node, name, name, "NodeSocketColor")
+}
+
+priv fn ds_out_ci(mut e: NativeEngine, mut node: ShaderNode, name: str, ident: str) {
+    ds_add_out(mut e, mut node, name, ident, "NodeSocketColor")
+}
+
+priv fn ds_out_sh(mut e: NativeEngine, mut node: ShaderNode, name: str, ident: str) {
+    ds_add_out(mut e, mut node, name, ident, "NodeSocketShader")
+}
+
+priv fn ds_node_set_input(mut node: ShaderNode, ident: str, val: std.json.Value) {
+    let i: u64 = 0u64
+    while i < node.inputs.len() {
+        if node.inputs[i].identifier == ident || node.inputs[i].name == ident {
+            node.inputs[i].default_value = val.clone()
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn ds_principled_sockets(mut e: NativeEngine, mut node: ShaderNode) {
+    ds_in_c(mut e, mut node, "Base Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+    ds_in_fac(mut e, mut node, "Metallic", 0.0f32)
+    ds_in_fac(mut e, mut node, "Roughness", 0.5f32)
+    ds_in_f(mut e, mut node, "IOR", 1.5f32)
+    ds_in_fac(mut e, mut node, "Alpha", 1.0f32)
+    ds_in_b(mut e, mut node, "Thin Wall", false)
+    ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+    ds_in_f(mut e, mut node, "Weight", 0.0f32)
+    ds_in_fac(mut e, mut node, "Diffuse Roughness", 0.0f32)
+    ds_in_fac(mut e, mut node, "Subsurface Weight", 0.0f32)
+    ds_in_v3(mut e, mut node, "Subsurface Radius", [1.0f32, 0.2f32, 0.1f32])
+    ds_add_in(mut e, mut node, "Subsurface Scale", "Subsurface Scale", "NodeSocketFloatDistance", ba_commands.jv.f32_v(0.005f32))
+    ds_in_fac(mut e, mut node, "Subsurface IOR", 1.4f32)
+    ds_in_fac(mut e, mut node, "Subsurface Anisotropy", 0.0f32)
+    ds_in_fac(mut e, mut node, "Specular IOR Level", 0.5f32)
+    ds_in_ci(mut e, mut node, "Specular Tint", "Specular Tint", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    ds_in_fac(mut e, mut node, "Anisotropic", 0.0f32)
+    ds_in_fac(mut e, mut node, "Anisotropic Rotation", 0.0f32)
+    ds_in_v3(mut e, mut node, "Tangent", [0.0f32, 0.0f32, 0.0f32])
+    ds_in_fac(mut e, mut node, "Transmission Weight", 0.0f32)
+    ds_in_fac(mut e, mut node, "Transmission Dispersion Scale", 0.0f32)
+    ds_in_f(mut e, mut node, "Transmission Dispersion Abbe Number", 20.0f32)
+    ds_in_fac(mut e, mut node, "Coat Weight", 0.0f32)
+    ds_in_fac(mut e, mut node, "Coat Roughness", 0.03f32)
+    ds_in_f(mut e, mut node, "Coat IOR", 1.5f32)
+    ds_in_ci(mut e, mut node, "Coat Tint", "Coat Tint", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    ds_in_v3(mut e, mut node, "Coat Normal", [0.0f32, 0.0f32, 0.0f32])
+    ds_in_fac(mut e, mut node, "Sheen Weight", 0.0f32)
+    ds_in_fac(mut e, mut node, "Sheen Roughness", 0.5f32)
+    ds_in_ci(mut e, mut node, "Sheen Tint", "Sheen Tint", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    ds_in_ci(mut e, mut node, "Emission Color", "Emission Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+    ds_in_f(mut e, mut node, "Emission Strength", 0.0f32)
+    ds_add_in(mut e, mut node, "Thin Film Thickness", "Thin Film Thickness", "NodeSocketFloatWavelength", ba_commands.jv.f32_v(0.0f32))
+    ds_in_f(mut e, mut node, "Thin Film IOR", 1.33f32)
+    ds_out_sh(mut e, mut node, "BSDF", "BSDF")
+}
+
+priv fn ds_fill_node_sockets(mut e: NativeEngine, mut node: ShaderNode, idname: str) {
+    if idname == "ShaderNodeBsdfPrincipled" {
+        ds_principled_sockets(mut e, mut node)
+        return
+    }
+    if idname == "ShaderNodeOutputMaterial" {
+        ds_in_sh(mut e, mut node, "Surface", "Surface")
+        ds_in_sh(mut e, mut node, "Volume", "Volume")
+        ds_in_v3(mut e, mut node, "Displacement", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_f(mut e, mut node, "Thickness", 0.0f32)
+        return
+    }
+    if idname == "ShaderNodeOutputWorld" {
+        ds_in_sh(mut e, mut node, "Surface", "Surface")
+        ds_in_sh(mut e, mut node, "Volume", "Volume")
+        return
+    }
+    if idname == "ShaderNodeOutputLight" {
+        ds_in_sh(mut e, mut node, "Surface", "Surface")
+        return
+    }
+    if idname == "ShaderNodeVolumePrincipled" {
+        ds_in_c(mut e, mut node, "Color", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        ds_in_s(mut e, mut node, "Color Attribute", "")
+        ds_in_f(mut e, mut node, "Density", 1.0f32)
+        ds_in_f(mut e, mut node, "Anisotropy", 0.0f32)
+        ds_in_c(mut e, mut node, "Absorption Color", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Emission Strength", 0.0f32)
+        ds_in_c(mut e, mut node, "Emission Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Blackbody Intensity", 0.0f32)
+        ds_in_c(mut e, mut node, "Blackbody Tint", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Temperature", 1000.0f32)
+        ds_in_s(mut e, mut node, "Temperature Attribute", "")
+        ds_out_sh(mut e, mut node, "Volume", "Volume")
+        return
+    }
+    if idname == "ShaderNodeVolumeAbsorption" {
+        ds_in_c(mut e, mut node, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Density", 1.0f32)
+        ds_out_sh(mut e, mut node, "Volume", "Volume")
+        return
+    }
+    if idname == "ShaderNodeVolumeScatter" {
+        ds_in_c(mut e, mut node, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Density", 1.0f32)
+        ds_in_f(mut e, mut node, "Anisotropy", 0.0f32)
+        ds_out_sh(mut e, mut node, "Volume", "Volume")
+        return
+    }
+    if idname == "ShaderNodeVolumeCoefficients" {
+        ds_in_c(mut e, mut node, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Density", 1.0f32)
+        ds_in_f(mut e, mut node, "Anisotropy", 0.0f32)
+        ds_out_sh(mut e, mut node, "Volume", "Volume")
+        return
+    }
+    if idname == "ShaderNodeVolumeInfo" {
+        ds_out_c(mut e, mut node, "Color")
+        ds_out_f(mut e, mut node, "Density")
+        ds_out_f(mut e, mut node, "Flame")
+        ds_out_f(mut e, mut node, "Temperature")
+        return
+    }
+    if idname == "ShaderNodeTexImage" {
+        ds_in_v3(mut e, mut node, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_c(mut e, mut node, "Color")
+        ds_out_f(mut e, mut node, "Alpha")
+        node.props.insert("interpolation", ba_commands.jv.str_v("Linear"))
+        node.props.insert("projection", ba_commands.jv.str_v("FLAT"))
+        node.props.insert("extension", ba_commands.jv.str_v("REPEAT"))
+        return
+    }
+    if idname == "ShaderNodeTexNoise" {
+        ds_in_v3(mut e, mut node, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_f(mut e, mut node, "W", 0.0f32)
+        ds_in_f(mut e, mut node, "Scale", 5.0f32)
+        ds_in_f(mut e, mut node, "Detail", 2.0f32)
+        ds_in_f(mut e, mut node, "Roughness", 0.5f32)
+        ds_in_f(mut e, mut node, "Lacunarity", 2.0f32)
+        ds_in_f(mut e, mut node, "Distortion", 0.0f32)
+        ds_out_f(mut e, mut node, "Fac")
+        ds_out_c(mut e, mut node, "Color")
+        node.props.insert("noise_dimensions", ba_commands.jv.str_v("3D"))
+        node.props.insert("normalize", ba_commands.jv.bool_v(true))
+        return
+    }
+    if idname == "ShaderNodeTexVoronoi" {
+        ds_in_v3(mut e, mut node, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_f(mut e, mut node, "W", 0.0f32)
+        ds_in_f(mut e, mut node, "Scale", 5.0f32)
+        ds_in_f(mut e, mut node, "Detail", 0.0f32)
+        ds_in_f(mut e, mut node, "Roughness", 0.5f32)
+        ds_in_f(mut e, mut node, "Lacunarity", 2.0f32)
+        ds_in_f(mut e, mut node, "Smoothness", 1.0f32)
+        ds_in_f(mut e, mut node, "Exponent", 0.5f32)
+        ds_in_f(mut e, mut node, "Randomness", 1.0f32)
+        ds_out_f(mut e, mut node, "Distance")
+        ds_out_c(mut e, mut node, "Color")
+        ds_out_v3(mut e, mut node, "Position")
+        ds_out_f(mut e, mut node, "W")
+        ds_out_f(mut e, mut node, "Radius")
+        node.props.insert("feature", ba_commands.jv.str_v("F1"))
+        node.props.insert("distance", ba_commands.jv.str_v("EUCLIDEAN"))
+        node.props.insert("voronoi_dimensions", ba_commands.jv.str_v("3D"))
+        return
+    }
+    if idname == "ShaderNodeTexCoord" {
+        ds_out_v3(mut e, mut node, "Generated")
+        ds_out_v3(mut e, mut node, "Normal")
+        ds_out_v3(mut e, mut node, "UV")
+        ds_out_v3(mut e, mut node, "Object")
+        ds_out_v3(mut e, mut node, "Camera")
+        ds_out_v3(mut e, mut node, "Window")
+        ds_out_v3(mut e, mut node, "Reflection")
+        return
+    }
+    if idname == "ShaderNodeMapping" {
+        ds_in_v3(mut e, mut node, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_v3(mut e, mut node, "Location", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_v3(mut e, mut node, "Rotation", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_v3(mut e, mut node, "Scale", [1.0f32, 1.0f32, 1.0f32])
+        ds_out_v3(mut e, mut node, "Vector")
+        node.props.insert("vector_type", ba_commands.jv.str_v("POINT"))
+        return
+    }
+    if idname == "ShaderNodeAttribute" {
+        ds_out_c(mut e, mut node, "Color")
+        ds_out_v3(mut e, mut node, "Vector")
+        ds_out_f(mut e, mut node, "Fac")
+        ds_out_f(mut e, mut node, "Alpha")
+        node.props.insert("attribute_type", ba_commands.jv.str_v("GEOMETRY"))
+        node.props.insert("attribute_name", ba_commands.jv.str_v(""))
+        return
+    }
+    if idname == "ShaderNodeLightPath" {
+        ds_out_f(mut e, mut node, "Is Camera Ray")
+        ds_out_f(mut e, mut node, "Is Shadow Ray")
+        ds_out_f(mut e, mut node, "Is Diffuse Ray")
+        ds_out_f(mut e, mut node, "Is Glossy Ray")
+        ds_out_f(mut e, mut node, "Is Singular Ray")
+        ds_out_f(mut e, mut node, "Is Reflection Ray")
+        ds_out_f(mut e, mut node, "Is Transmission Ray")
+        ds_out_f(mut e, mut node, "Is Volume Scatter Ray")
+        ds_out_f(mut e, mut node, "Ray Length")
+        ds_out_f(mut e, mut node, "Ray Depth")
+        ds_out_f(mut e, mut node, "Diffuse Depth")
+        ds_out_f(mut e, mut node, "Glossy Depth")
+        ds_out_f(mut e, mut node, "Transmission Depth")
+        ds_out_f(mut e, mut node, "Transparent Depth")
+        return
+    }
+    if idname == "ShaderNodeNewGeometry" {
+        ds_out_v3(mut e, mut node, "Position")
+        ds_out_v3(mut e, mut node, "Normal")
+        ds_out_v3(mut e, mut node, "Tangent")
+        ds_out_v3(mut e, mut node, "True Normal")
+        ds_out_v3(mut e, mut node, "Incoming")
+        ds_out_v3(mut e, mut node, "Parametric")
+        ds_out_f(mut e, mut node, "Backfacing")
+        ds_out_f(mut e, mut node, "Pointiness")
+        ds_out_f(mut e, mut node, "Random Per Island")
+        return
+    }
+    if idname == "ShaderNodeMath" {
+        ds_in_f(mut e, mut node, "Value", 0.5f32)
+        ds_in_fi(mut e, mut node, "Value", "Value_001", 0.5f32)
+        ds_in_fi(mut e, mut node, "Value", "Value_002", 0.5f32)
+        ds_out_f(mut e, mut node, "Value")
+        node.props.insert("operation", ba_commands.jv.str_v("ADD"))
+        node.props.insert("use_clamp", ba_commands.jv.bool_v(false))
+        return
+    }
+    if idname == "ShaderNodeVectorMath" {
+        ds_in_v3(mut e, mut node, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_v3i(mut e, mut node, "Vector", "Vector_001", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_v3i(mut e, mut node, "Vector", "Vector_002", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_f(mut e, mut node, "Scale", 1.0f32)
+        ds_out_v3(mut e, mut node, "Vector")
+        ds_out_f(mut e, mut node, "Value")
+        node.props.insert("operation", ba_commands.jv.str_v("ADD"))
+        return
+    }
+    if idname == "ShaderNodeMix" {
+        ds_in_fi(mut e, mut node, "Factor", "Factor_Float", 0.5f32)
+        ds_in_v3i(mut e, mut node, "Factor", "Factor_Vector", [0.5f32, 0.5f32, 0.5f32])
+        ds_in_fi(mut e, mut node, "A", "A_Float", 0.0f32)
+        ds_in_fi(mut e, mut node, "B", "B_Float", 0.0f32)
+        ds_in_v3i(mut e, mut node, "A", "A_Vector", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_v3i(mut e, mut node, "B", "B_Vector", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_ci(mut e, mut node, "A", "A_Color", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        ds_in_ci(mut e, mut node, "B", "B_Color", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        ds_in_v3i(mut e, mut node, "A", "A_Rotation", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_v3i(mut e, mut node, "B", "B_Rotation", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_fi(mut e, mut node, "Result", "Result_Float")
+        ds_out_v3i(mut e, mut node, "Result", "Result_Vector")
+        ds_out_ci(mut e, mut node, "Result", "Result_Color")
+        ds_out_v3i(mut e, mut node, "Result", "Result_Rotation")
+        node.props.insert("data_type", ba_commands.jv.str_v("FLOAT"))
+        node.props.insert("blend_type", ba_commands.jv.str_v("MIX"))
+        node.props.insert("clamp_factor", ba_commands.jv.bool_v(true))
+        node.props.insert("clamp_result", ba_commands.jv.bool_v(false))
+        node.props.insert("factor_mode", ba_commands.jv.str_v("UNIFORM"))
+        return
+    }
+    if idname == "ShaderNodeMixShader" {
+        ds_in_f(mut e, mut node, "Fac", 0.5f32)
+        ds_in_sh(mut e, mut node, "Shader", "Shader")
+        ds_in_sh(mut e, mut node, "Shader", "Shader_001")
+        ds_out_sh(mut e, mut node, "Shader", "Shader")
+        return
+    }
+    if idname == "ShaderNodeAddShader" {
+        ds_in_sh(mut e, mut node, "Shader", "Shader")
+        ds_in_sh(mut e, mut node, "Shader", "Shader_001")
+        ds_out_sh(mut e, mut node, "Shader", "Shader")
+        return
+    }
+    if idname == "ShaderNodeBump" {
+        ds_in_f(mut e, mut node, "Strength", 1.0f32)
+        ds_in_f(mut e, mut node, "Distance", 1.0f32)
+        ds_in_f(mut e, mut node, "Height", 1.0f32)
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_v3(mut e, mut node, "Normal")
+        node.props.insert("invert", ba_commands.jv.bool_v(false))
+        return
+    }
+    if idname == "ShaderNodeNormalMap" {
+        ds_in_f(mut e, mut node, "Strength", 1.0f32)
+        ds_in_c(mut e, mut node, "Color", [0.5f32, 0.5f32, 1.0f32, 1.0f32])
+        ds_out_v3(mut e, mut node, "Normal")
+        node.props.insert("space", ba_commands.jv.str_v("TANGENT"))
+        node.props.insert("uv_map", ba_commands.jv.str_v(""))
+        return
+    }
+    if idname == "ShaderNodeValToRGB" {
+        ds_in_f(mut e, mut node, "Fac", 0.5f32)
+        ds_out_c(mut e, mut node, "Color")
+        ds_out_f(mut e, mut node, "Alpha")
+        let stops = Vec.new<(f32, [f32; 4])>()
+        stops.push((0.0f32, [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+        stops.push((1.0f32, [1.0f32, 1.0f32, 1.0f32, 1.0f32]))
+        node.color_ramp = stops
+        node.color_ramp_interp = "LINEAR"
+        return
+    }
+    if idname == "ShaderNodeMapRange" {
+        ds_in_f(mut e, mut node, "Value", 0.5f32)
+        ds_in_f(mut e, mut node, "From Min", 0.0f32)
+        ds_in_f(mut e, mut node, "From Max", 1.0f32)
+        ds_in_f(mut e, mut node, "To Min", 0.0f32)
+        ds_in_f(mut e, mut node, "To Max", 1.0f32)
+        ds_in_f(mut e, mut node, "Steps", 4.0f32)
+        ds_out_f(mut e, mut node, "Result")
+        node.props.insert("data_type", ba_commands.jv.str_v("FLOAT"))
+        node.props.insert("interpolation_type", ba_commands.jv.str_v("LINEAR"))
+        node.props.insert("clamp", ba_commands.jv.bool_v(true))
+        return
+    }
+    if idname == "ShaderNodeClamp" {
+        ds_in_f(mut e, mut node, "Value", 0.5f32)
+        ds_in_f(mut e, mut node, "Min", 0.0f32)
+        ds_in_f(mut e, mut node, "Max", 1.0f32)
+        ds_out_f(mut e, mut node, "Result")
+        node.props.insert("clamp_type", ba_commands.jv.str_v("MINMAX"))
+        return
+    }
+    if idname == "ShaderNodeSeparateColor" {
+        ds_in_c(mut e, mut node, "Color", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ds_out_f(mut e, mut node, "Red")
+        ds_out_f(mut e, mut node, "Green")
+        ds_out_f(mut e, mut node, "Blue")
+        ds_out_f(mut e, mut node, "Alpha")
+        node.props.insert("mode", ba_commands.jv.str_v("RGB"))
+        return
+    }
+    if idname == "ShaderNodeCombineColor" {
+        ds_in_f(mut e, mut node, "Red", 0.0f32)
+        ds_in_f(mut e, mut node, "Green", 0.0f32)
+        ds_in_f(mut e, mut node, "Blue", 0.0f32)
+        ds_in_f(mut e, mut node, "Alpha", 1.0f32)
+        ds_out_c(mut e, mut node, "Color")
+        node.props.insert("mode", ba_commands.jv.str_v("RGB"))
+        return
+    }
+    if idname == "ShaderNodeSeparateXYZ" {
+        ds_in_v3(mut e, mut node, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_f(mut e, mut node, "X")
+        ds_out_f(mut e, mut node, "Y")
+        ds_out_f(mut e, mut node, "Z")
+        return
+    }
+    if idname == "ShaderNodeCombineXYZ" {
+        ds_in_f(mut e, mut node, "X", 0.0f32)
+        ds_in_f(mut e, mut node, "Y", 0.0f32)
+        ds_in_f(mut e, mut node, "Z", 0.0f32)
+        ds_out_v3(mut e, mut node, "Vector")
+        return
+    }
+    if idname == "ShaderNodeHueSaturation" {
+        ds_in_f(mut e, mut node, "Hue", 0.5f32)
+        ds_in_f(mut e, mut node, "Saturation", 1.0f32)
+        ds_in_f(mut e, mut node, "Value", 1.0f32)
+        ds_in_f(mut e, mut node, "Fac", 1.0f32)
+        ds_in_c(mut e, mut node, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        ds_out_c(mut e, mut node, "Color")
+        return
+    }
+    if idname == "ShaderNodeBsdfTransparent" {
+        ds_in_c(mut e, mut node, "Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        ds_out_sh(mut e, mut node, "BSDF", "BSDF")
+        return
+    }
+    if idname == "ShaderNodeBsdfTranslucent" {
+        ds_in_c(mut e, mut node, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_sh(mut e, mut node, "BSDF", "BSDF")
+        return
+    }
+    if idname == "ShaderNodeBsdfGlass" {
+        ds_in_c(mut e, mut node, "Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Roughness", 0.0f32)
+        ds_in_f(mut e, mut node, "IOR", 1.5f32)
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_sh(mut e, mut node, "BSDF", "BSDF")
+        node.props.insert("distribution", ba_commands.jv.str_v("MULTI_GGX"))
+        return
+    }
+    if idname == "ShaderNodeBsdfGlossy" || idname == "ShaderNodeBsdfAnisotropic" {
+        ds_in_c(mut e, mut node, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Roughness", 0.5f32)
+        ds_in_f(mut e, mut node, "Anisotropy", 0.0f32)
+        ds_in_f(mut e, mut node, "Rotation", 0.0f32)
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_v3(mut e, mut node, "Tangent", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_sh(mut e, mut node, "BSDF", "BSDF")
+        node.props.insert("distribution", ba_commands.jv.str_v("MULTI_GGX"))
+        return
+    }
+    if idname == "ShaderNodeBsdfDiffuse" {
+        ds_in_c(mut e, mut node, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Roughness", 0.0f32)
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_sh(mut e, mut node, "BSDF", "BSDF")
+        return
+    }
+    if idname == "ShaderNodeEmission" {
+        ds_in_c(mut e, mut node, "Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Strength", 1.0f32)
+        ds_out_sh(mut e, mut node, "Emission", "Emission")
+        return
+    }
+    if idname == "ShaderNodeSubsurfaceScattering" {
+        ds_in_c(mut e, mut node, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Scale", 0.05f32)
+        ds_in_v3(mut e, mut node, "Radius", [1.0f32, 0.2f32, 0.1f32])
+        ds_in_f(mut e, mut node, "IOR", 1.4f32)
+        ds_in_f(mut e, mut node, "Anisotropy", 0.0f32)
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_sh(mut e, mut node, "BSSRDF", "BSSRDF")
+        return
+    }
+    if idname == "ShaderNodeFresnel" {
+        ds_in_f(mut e, mut node, "IOR", 1.5f32)
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_f(mut e, mut node, "Fac")
+        return
+    }
+    if idname == "ShaderNodeLayerWeight" {
+        ds_in_f(mut e, mut node, "Blend", 0.5f32)
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_f(mut e, mut node, "Fresnel")
+        ds_out_f(mut e, mut node, "Facing")
+        return
+    }
+    if idname == "ShaderNodeAmbientOcclusion" {
+        ds_in_c(mut e, mut node, "Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Distance", 1.0f32)
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_c(mut e, mut node, "Color")
+        ds_out_f(mut e, mut node, "AO")
+        return
+    }
+    if idname == "ShaderNodeBackground" {
+        ds_in_c(mut e, mut node, "Color", [0.05f32, 0.05f32, 0.05f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Strength", 1.0f32)
+        ds_out_sh(mut e, mut node, "Background", "Background")
+        return
+    }
+    if idname == "ShaderNodeUVMap" {
+        ds_out_v3(mut e, mut node, "UV")
+        node.props.insert("uv_map", ba_commands.jv.str_v(""))
+        return
+    }
+    if idname == "ShaderNodeVertexColor" {
+        ds_out_c(mut e, mut node, "Color")
+        ds_out_f(mut e, mut node, "Alpha")
+        node.props.insert("layer_name", ba_commands.jv.str_v(""))
+        return
+    }
+    if idname == "ShaderNodeObjectInfo" {
+        ds_out_v3(mut e, mut node, "Location")
+        ds_out_c(mut e, mut node, "Color")
+        ds_out_f(mut e, mut node, "Alpha")
+        ds_out_f(mut e, mut node, "Object Index")
+        ds_out_f(mut e, mut node, "Material Index")
+        ds_out_f(mut e, mut node, "Random")
+        return
+    }
+    if idname == "ShaderNodeCameraData" {
+        ds_out_v3(mut e, mut node, "View Vector")
+        ds_out_f(mut e, mut node, "View Z Depth")
+        ds_out_f(mut e, mut node, "View Distance")
+        return
+    }
+    if idname == "ShaderNodeRGB" || idname == "CompositorNodeRGB" {
+        ds_out_c(mut e, mut node, "Color")
+        node.outputs[0].default_value = ba_commands.jv.f32_4_v([0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        return
+    }
+    if idname == "ShaderNodeValue" || idname == "CompositorNodeValue" {
+        ds_out_f(mut e, mut node, "Value")
+        node.outputs[0].default_value = ba_commands.jv.f32_v(0.5f32)
+        return
+    }
+    if idname == "ShaderNodeInvert" {
+        ds_in_f(mut e, mut node, "Fac", 1.0f32)
+        ds_in_c(mut e, mut node, "Color", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ds_out_c(mut e, mut node, "Color")
+        return
+    }
+    if idname == "ShaderNodeGamma" {
+        ds_in_c(mut e, mut node, "Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Gamma", 1.0f32)
+        ds_out_c(mut e, mut node, "Color")
+        return
+    }
+    if idname == "ShaderNodeBrightContrast" {
+        ds_in_c(mut e, mut node, "Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Bright", 0.0f32)
+        ds_in_f(mut e, mut node, "Contrast", 0.0f32)
+        ds_out_c(mut e, mut node, "Color")
+        return
+    }
+    if idname == "ShaderNodeDisplacement" {
+        ds_in_f(mut e, mut node, "Height", 0.0f32)
+        ds_in_f(mut e, mut node, "Midlevel", 0.5f32)
+        ds_in_f(mut e, mut node, "Scale", 1.0f32)
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_v3(mut e, mut node, "Displacement")
+        node.props.insert("space", ba_commands.jv.str_v("OBJECT"))
+        return
+    }
+    if idname == "ShaderNodeVectorDisplacement" {
+        ds_in_c(mut e, mut node, "Vector", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Midlevel", 0.0f32)
+        ds_in_f(mut e, mut node, "Scale", 1.0f32)
+        ds_out_v3(mut e, mut node, "Displacement")
+        return
+    }
+    if idname == "ShaderNodeBlackbody" {
+        ds_in_f(mut e, mut node, "Temperature", 1500.0f32)
+        ds_out_c(mut e, mut node, "Color")
+        return
+    }
+    if idname == "ShaderNodeBsdfHairPrincipled" {
+        ds_in_c(mut e, mut node, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Roughness", 0.5f32)
+        ds_in_f(mut e, mut node, "Radial Roughness", 0.5f32)
+        ds_in_f(mut e, mut node, "Coat", 0.0f32)
+        ds_in_f(mut e, mut node, "IOR", 1.55f32)
+        ds_in_f(mut e, mut node, "Random Roughness", 0.2f32)
+        ds_out_sh(mut e, mut node, "BSDF", "BSDF")
+        node.props.insert("parametrization", ba_commands.jv.str_v("COLOR"))
+        node.props.insert("distribution", ba_commands.jv.str_v("GGX"))
+        return
+    }
+    if idname == "ShaderNodeBsdfMetallic" {
+        ds_in_c(mut e, mut node, "Base Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        ds_in_c(mut e, mut node, "Edge Tint", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Roughness", 0.5f32)
+        ds_in_f(mut e, mut node, "Anisotropy", 0.0f32)
+        ds_in_f(mut e, mut node, "Rotation", 0.0f32)
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_v3(mut e, mut node, "Tangent", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_sh(mut e, mut node, "BSDF", "BSDF")
+        return
+    }
+    if idname == "ShaderNodeBsdfRefraction" {
+        ds_in_c(mut e, mut node, "Color", [1.0f32, 1.0f32, 1.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Roughness", 0.0f32)
+        ds_in_f(mut e, mut node, "IOR", 1.5f32)
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_sh(mut e, mut node, "BSDF", "BSDF")
+        return
+    }
+    if idname == "ShaderNodeBsdfSheen" {
+        ds_in_c(mut e, mut node, "Color", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Roughness", 0.5f32)
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_sh(mut e, mut node, "BSDF", "BSDF")
+        return
+    }
+    if idname == "ShaderNodeHoldout" {
+        ds_out_sh(mut e, mut node, "Holdout", "Holdout")
+        return
+    }
+    if idname == "ShaderNodeLightFalloff" {
+        ds_in_f(mut e, mut node, "Strength", 1.0f32)
+        ds_in_f(mut e, mut node, "Smooth", 0.0f32)
+        ds_out_f(mut e, mut node, "Quadratic")
+        ds_out_f(mut e, mut node, "Linear")
+        ds_out_f(mut e, mut node, "Constant")
+        return
+    }
+    if idname == "ShaderNodeTexWhiteNoise" {
+        ds_in_v3(mut e, mut node, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_f(mut e, mut node, "W", 0.0f32)
+        ds_out_f(mut e, mut node, "Value")
+        ds_out_c(mut e, mut node, "Color")
+        return
+    }
+    if idname == "ShaderNodeTexChecker" {
+        ds_in_v3(mut e, mut node, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_c(mut e, mut node, "Color1", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        ds_in_c(mut e, mut node, "Color2", [0.2f32, 0.2f32, 0.2f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Scale", 5.0f32)
+        ds_out_c(mut e, mut node, "Color")
+        ds_out_f(mut e, mut node, "Fac")
+        return
+    }
+    if idname == "ShaderNodeTexGradient" {
+        ds_in_v3(mut e, mut node, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_c(mut e, mut node, "Color")
+        ds_out_f(mut e, mut node, "Fac")
+        return
+    }
+    if idname == "ShaderNodeTexWave" {
+        ds_in_v3(mut e, mut node, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_f(mut e, mut node, "Scale", 5.0f32)
+        ds_in_f(mut e, mut node, "Distortion", 0.0f32)
+        ds_in_f(mut e, mut node, "Detail", 2.0f32)
+        ds_in_f(mut e, mut node, "Detail Scale", 1.0f32)
+        ds_in_f(mut e, mut node, "Detail Roughness", 0.5f32)
+        ds_in_f(mut e, mut node, "Phase Offset", 0.0f32)
+        ds_out_c(mut e, mut node, "Color")
+        ds_out_f(mut e, mut node, "Fac")
+        return
+    }
+    if idname == "ShaderNodeTexBrick" {
+        ds_in_v3(mut e, mut node, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_c(mut e, mut node, "Color1", [0.8f32, 0.8f32, 0.8f32, 1.0f32])
+        ds_in_c(mut e, mut node, "Color2", [0.2f32, 0.2f32, 0.2f32, 1.0f32])
+        ds_in_c(mut e, mut node, "Mortar", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Scale", 5.0f32)
+        ds_in_f(mut e, mut node, "Mortar Size", 0.02f32)
+        ds_in_f(mut e, mut node, "Mortar Smooth", 0.1f32)
+        ds_in_f(mut e, mut node, "Bias", 0.0f32)
+        ds_in_f(mut e, mut node, "Brick Width", 0.5f32)
+        ds_in_f(mut e, mut node, "Row Height", 0.25f32)
+        ds_out_c(mut e, mut node, "Color")
+        ds_out_f(mut e, mut node, "Fac")
+        return
+    }
+    if idname == "ShaderNodeBevel" {
+        ds_in_f(mut e, mut node, "Radius", 0.05f32)
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_v3(mut e, mut node, "Normal")
+        return
+    }
+    if idname == "ShaderNodeVectorTransform" {
+        ds_in_v3(mut e, mut node, "Vector", [0.0f32, 0.0f32, 0.0f32])
+        ds_out_v3(mut e, mut node, "Vector")
+        return
+    }
+    if idname == "ShaderNodeRGBCurve" {
+        ds_in_c(mut e, mut node, "Color", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Fac", 1.0f32)
+        ds_out_c(mut e, mut node, "Color")
+        return
+    }
+    if idname == "CompositorNodeRLayers" {
+        ds_out_c(mut e, mut node, "Image")
+        ds_out_f(mut e, mut node, "Alpha")
+        ds_out_f(mut e, mut node, "Depth")
+        ds_out_f(mut e, mut node, "Z")
+        return
+    }
+    if idname == "CompositorNodeComposite" {
+        ds_in_c(mut e, mut node, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Alpha", 1.0f32)
+        return
+    }
+    if idname == "CompositorNodeViewer" {
+        ds_in_c(mut e, mut node, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Alpha", 1.0f32)
+        return
+    }
+    if idname == "CompositorNodeMixRGB" {
+        ds_in_f(mut e, mut node, "Fac", 0.5f32)
+        ds_in_c(mut e, mut node, "Color1", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        ds_in_c(mut e, mut node, "Color2", [0.5f32, 0.5f32, 0.5f32, 1.0f32])
+        ds_out_c(mut e, mut node, "Color")
+        return
+    }
+    if idname == "CompositorNodeAlphaOver" {
+        ds_in_f(mut e, mut node, "Fac", 1.0f32)
+        ds_in_c(mut e, mut node, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ds_in_c(mut e, mut node, "Image_001", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ds_out_c(mut e, mut node, "Image")
+        return
+    }
+    if idname == "CompositorNodeBlur" {
+        ds_in_c(mut e, mut node, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Size", 1.0f32)
+        ds_out_c(mut e, mut node, "Image")
+        return
+    }
+    if idname == "CompositorNodeGlare" {
+        ds_in_c(mut e, mut node, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Threshold", 1.0f32)
+        ds_in_f(mut e, mut node, "Strength", 1.0f32)
+        ds_out_c(mut e, mut node, "Image")
+        return
+    }
+    if idname == "CompositorNodeDenoise" {
+        ds_in_c(mut e, mut node, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ds_in_v3(mut e, mut node, "Normal", [0.0f32, 0.0f32, 0.0f32])
+        ds_in_c(mut e, mut node, "Albedo", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ds_out_c(mut e, mut node, "Image")
+        return
+    }
+    if idname == "CompositorNodeExposure" {
+        ds_in_c(mut e, mut node, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        ds_in_f(mut e, mut node, "Exposure", 0.0f32)
+        ds_out_c(mut e, mut node, "Image")
+        return
+    }
+    if idname == "CompositorNodeOutputFile" {
+        ds_in_c(mut e, mut node, "Image", [0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        return
+    }
+    if idname == "CompositorNodeMath" {
+        ds_in_f(mut e, mut node, "Value", 0.5f32)
+        ds_in_fi(mut e, mut node, "Value", "Value_001", 0.5f32)
+        ds_out_f(mut e, mut node, "Value")
+        return
+    }
+    if idname == "ShaderNodeGroup" || idname == "CompositorNodeGroup" || idname == "GeometryNodeGroup" {
+        return
+    }
+    if idname == "NodeGroupInput" {
+        return
+    }
+    if idname == "NodeGroupOutput" {
+        return
+    }
+}
+
+pub fn NativeEngine.node_tree(e: NativeEngine, owner: Handle) -> Result<Option<Handle>, ShimError> {
+    match owner.kind {
+        .Material => {
+            let i: u64 = 0u64
+            while i < e.doc.materials.len() {
+                if e.doc.materials[i].id == owner.id {
+                    let m = e.doc.materials[i].clone()
+                    let present: bool = m.use_nodes || m.node_tree.nodes.len() > 0u64 || m.node_tree.links.len() > 0u64
+                    if present {
+                        return .Ok(.Some(ds_make_handle(m.node_tree.id, Kind.ShaderNodeTree, m.id)))
+                    }
+                    return .Ok(.None)
+                }
+                i = i + 1u64
+            }
+            .Err(ShimError.missing("material"))
+        }
+        .World => {
+            let i: u64 = 0u64
+            while i < e.doc.worlds.len() {
+                if e.doc.worlds[i].id == owner.id {
+                    let w = e.doc.worlds[i].clone()
+                    let present: bool = w.use_nodes || w.node_tree.nodes.len() > 0u64 || w.node_tree.links.len() > 0u64
+                    if present {
+                        return .Ok(.Some(ds_make_handle(w.node_tree.id, Kind.ShaderNodeTree, w.id)))
+                    }
+                    return .Ok(.None)
+                }
+                i = i + 1u64
+            }
+            .Err(ShimError.missing("world"))
+        }
+        .Scene => {
+            let i: u64 = 0u64
+            while i < e.doc.scenes.len() {
+                if e.doc.scenes[i].id == owner.id {
+                    let s = e.doc.scenes[i].clone()
+                    if s.compositor_tree is .Some(t) {
+                        let present: bool = s.use_nodes || t.nodes.len() > 0u64 || t.links.len() > 0u64
+                        if present {
+                            return .Ok(.Some(ds_make_handle(t.id, Kind.ShaderNodeTree, s.id)))
+                        }
+                    }
+                    return .Ok(.None)
+                }
+                i = i + 1u64
+            }
+            .Err(ShimError.missing("scene"))
+        }
+        _ => .Err(ShimError.invalid("expected a Material, World or Scene"))
+    }
+}
+
+pub fn NativeEngine.node_tree_data(e: NativeEngine, tree: Handle) -> Result<NodeTreeData, ShimError> {
+    let parsed = ds_tree_get(e, tree)?
+    .Ok(parsed.1)
+}
+
+pub fn NativeEngine.node_tree_active_get(e: NativeEngine, tree: Handle) -> Result<Option<Handle>, ShimError> {
+    let parsed = ds_tree_get(e, tree)?
+    let data: NodeTreeData = parsed.1
+    if data.nodes.len() == 0u64 {
+        return .Ok(.None)
+    }
+    .Ok(.Some(ds_make_handle(data.nodes[data.nodes.len() - 1u64].id, Kind.Node, tree.id)))
+}
+
+pub fn NativeEngine.ensure_node_tree(mut e: NativeEngine, owner: Handle, name: str) -> Result<Handle, ShimError> {
+    let existing: Option<Handle> = e.node_tree(owner)?
+    if existing is .Some(t) {
+        return .Ok(t)
+    }
+    match owner.kind {
+        .Material => {
+            let idx: Option<u64> = ds_find_material_idx(e, owner.id)
+            if idx is .None {
+                return .Err(ShimError.missing("material"))
+            }
+            let i = ds_opt_u64(idx)
+            let tree = NodeTreeData.new(owner.id, name, "ShaderNodeTree")
+            e.doc.materials[i].node_tree = tree
+            e.doc.materials[i].use_nodes = true
+            ds_touch(mut e)
+            .Ok(ds_make_handle(owner.id, Kind.ShaderNodeTree, owner.id))
+        }
+        .World => {
+            let idx: Option<u64> = ds_find_world_idx(e, owner.id)
+            if idx is .None {
+                return .Err(ShimError.missing("world"))
+            }
+            let i = ds_opt_u64(idx)
+            let tree = NodeTreeData.new(owner.id, name, "ShaderNodeTree")
+            e.doc.worlds[i].node_tree = tree
+            e.doc.worlds[i].use_nodes = true
+            ds_touch(mut e)
+            .Ok(ds_make_handle(owner.id, Kind.ShaderNodeTree, owner.id))
+        }
+        .Scene => {
+            let idx: Option<u64> = ds_find_scene_idx(e, owner.id)
+            if idx is .None {
+                return .Err(ShimError.missing("scene"))
+            }
+            let i = ds_opt_u64(idx)
+            let tree = NodeTreeData.new(owner.id, name, "CompositorNodeTree")
+            e.doc.scenes[i].compositor_tree = .Some(tree)
+            e.doc.scenes[i].use_nodes = true
+            ds_touch(mut e)
+            .Ok(ds_make_handle(owner.id, Kind.ShaderNodeTree, owner.id))
+        }
+        _ => .Err(ShimError.invalid("expected a Material, World or Scene"))
+    }
+}
+
+pub fn NativeEngine.create_node_group(mut e: NativeEngine, name: str, tree_idname: str) -> Result<Handle, ShimError> {
+    if tree_idname != "ShaderNodeTree" && tree_idname != "CompositorNodeTree" && tree_idname != "GeometryNodeTree" {
+        return .Err(ShimError.unsupported("unsupported node tree type"))
+    }
+    let existing = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < e.doc.node_groups.len() {
+        existing.push(e.doc.node_groups[i].name.clone())
+        i = i + 1u64
+    }
+    let unique: str = ds_unique_name(existing, name)
+    let id: u64 = ds_alloc_id(mut e)
+    let tree = NodeTreeData.new(id, unique, tree_idname)
+    e.doc.node_groups.push(tree)
+    ds_touch(mut e)
+    .Ok(ds_make_handle(id, Kind.ShaderNodeTree, 0u64))
+}
+
+pub fn NativeEngine.create_node(mut e: NativeEngine, tree: Handle, idname: str, name: str) -> Result<Handle, ShimError> {
+    e.create_node_at(tree, idname, name, [0.0f32, 0.0f32])
+}
+
+pub fn NativeEngine.create_node_at(mut e: NativeEngine, tree: Handle, idname: str, name: str, location: [f32; 2]) -> Result<Handle, ShimError> {
+    if !std.f32.is_finite(location[0]) || !std.f32.is_finite(location[1]) {
+        return .Err(ShimError.value("non-finite node location"))
+    }
+    if idname.len() == 0u64 {
+        return .Err(ShimError.value("node idname is empty"))
+    }
+    let parsed = ds_tree_get(e, tree)?
+    let loc: DsTreeLoc = parsed.0
+    let data: NodeTreeData = parsed.1
+    let existing = Vec.new<str>()
+    let ni: u64 = 0u64
+    while ni < data.nodes.len() {
+        existing.push(data.nodes[ni].name.clone())
+        ni = ni + 1u64
+    }
+    let base_name: str = if name.len() == 0u64 { idname.clone() } else { name.clone() }
+    let unique: str = ds_unique_name(existing, base_name)
+    let node_id: u64 = ds_alloc_id(mut e)
+    let node = ShaderNode.new(node_id, unique, idname)
+    node.location = location
+    ds_fill_node_sockets(mut e, mut node, idname)
+    data.nodes.push(node)
+    ds_tree_put_loc(mut e, loc, data)
+    ds_touch(mut e)
+    .Ok(ds_make_handle(node_id, Kind.Node, tree.id))
+}
+
+pub fn NativeEngine.remove_node(mut e: NativeEngine, tree: Handle, node: Handle) -> Result<(), ShimError> {
+    let parsed = ds_tree_get(e, tree)?
+    let loc: DsTreeLoc = parsed.0
+    let old: NodeTreeData = parsed.1
+    let data = NodeTreeData.new(old.id, old.name.clone(), old.tree_type.clone())
+    data.idprops = old.idprops.clone()
+    data.props = old.props.clone()
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < old.nodes.len() {
+        if old.nodes[i].id == node.id {
+            found = true
+        } else {
+            data.nodes.push(old.nodes[i].clone())
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return .Err(ShimError.missing("node is not in this tree"))
+    }
+    let li: u64 = 0u64
+    while li < old.links.len() {
+        let l = old.links[li].clone()
+        if l.src_node != node.id && l.dst_node != node.id {
+            data.links.push(l)
+        }
+        li = li + 1u64
+    }
+    ds_tree_put_loc(mut e, loc, data)
+    ds_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.find_node(e: NativeEngine, tree: Handle, name: str) -> Result<Handle, ShimError> {
+    let parsed = ds_tree_get(e, tree)?
+    let data: NodeTreeData = parsed.1
+    let i: u64 = 0u64
+    while i < data.nodes.len() {
+        if data.nodes[i].name == name || data.nodes[i].label == name {
+            return .Ok(ds_make_handle(data.nodes[i].id, Kind.Node, tree.id))
+        }
+        i = i + 1u64
+    }
+    .Err(ShimError.missing("node"))
+}
+
+pub fn NativeEngine.nodes(e: NativeEngine, tree: Handle) -> Result<Vec<Handle>, ShimError> {
+    let parsed = ds_tree_get(e, tree)?
+    let data: NodeTreeData = parsed.1
+    let out = Vec.new<Handle>()
+    let i: u64 = 0u64
+    while i < data.nodes.len() {
+        out.push(ds_make_handle(data.nodes[i].id, Kind.Node, tree.id))
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn NativeEngine.links(e: NativeEngine, tree: Handle) -> Result<Vec<Handle>, ShimError> {
+    let parsed = ds_tree_get(e, tree)?
+    let data: NodeTreeData = parsed.1
+    let out = Vec.new<Handle>()
+    let i: u64 = 0u64
+    while i < data.links.len() {
+        let link_id: u64 = i + 1u64
+        out.push(ds_make_handle(link_id, Kind.Socket, tree.id))
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn NativeEngine.inputs(e: NativeEngine, node: Handle) -> Result<Vec<Handle>, ShimError> {
+    let got = ds_node_get(e, node)?
+    let n: ShaderNode = got.1
+    let out = Vec.new<Handle>()
+    let i: u64 = 0u64
+    while i < n.inputs.len() {
+        out.push(ds_make_handle(n.inputs[i].id, Kind.Socket, node.id))
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn NativeEngine.outputs(e: NativeEngine, node: Handle) -> Result<Vec<Handle>, ShimError> {
+    let got = ds_node_get(e, node)?
+    let n: ShaderNode = got.1
+    let out = Vec.new<Handle>()
+    let i: u64 = 0u64
+    while i < n.outputs.len() {
+        out.push(ds_make_handle(n.outputs[i].id, Kind.Socket, node.id))
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn NativeEngine.create_link(mut e: NativeEngine, tree: Handle, src_node: Handle, src_socket: Handle, dst_node: Handle, dst_socket: Handle) -> Result<Handle, ShimError> {
+    let parsed = ds_tree_get(e, tree)?
+    let loc: DsTreeLoc = parsed.0
+    let data: NodeTreeData = parsed.1
+    if src_node.id == dst_node.id && src_socket.id == dst_socket.id {
+        return .Err(ShimError.value("cannot link a socket to itself"))
+    }
+    let src_i: u64 = 0u64
+    let src_ni: Option<u64> = .None
+    while src_i < data.nodes.len() {
+        if data.nodes[src_i].id == src_node.id {
+            src_ni = .Some(src_i)
+        }
+        src_i = src_i + 1u64
+    }
+    if src_ni is .None {
+        return .Err(ShimError.missing("node is not in this tree"))
+    }
+    let dst_i: u64 = 0u64
+    let dst_ni: Option<u64> = .None
+    while dst_i < data.nodes.len() {
+        if data.nodes[dst_i].id == dst_node.id {
+            dst_ni = .Some(dst_i)
+            break
+        }
+        dst_i = dst_i + 1u64
+    }
+    if dst_ni is .None {
+        return .Err(ShimError.missing("node is not in this tree"))
+    }
+    let sni: u64 = ds_opt_u64(src_ni)
+    let dni: u64 = ds_opt_u64(dst_ni)
+    let src_out_i: Option<u64> = .None
+    let si: u64 = 0u64
+    while si < data.nodes[sni].outputs.len() {
+        if data.nodes[sni].outputs[si].id == src_socket.id {
+            src_out_i = .Some(si)
+            break
+        }
+        si = si + 1u64
+    }
+    if src_out_i is .None {
+        return .Err(ShimError.invalid("src socket is not an output of src node"))
+    }
+    let dst_in_i: Option<u64> = .None
+    let di: u64 = 0u64
+    while di < data.nodes[dni].inputs.len() {
+        if data.nodes[dni].inputs[di].id == dst_socket.id {
+            dst_in_i = .Some(di)
+            break
+        }
+        di = di + 1u64
+    }
+    if dst_in_i is .None {
+        return .Err(ShimError.invalid("dst socket is not an input of dst node"))
+    }
+    let soi: u64 = ds_opt_u64(src_out_i)
+    let dii: u64 = ds_opt_u64(dst_in_i)
+    let ss = data.nodes[sni].outputs[soi].clone()
+    let dsock = data.nodes[dni].inputs[dii].clone()
+    let src_key: str = if ss.identifier.len() > 0u64 { ss.identifier.clone() } else { ss.name.clone() }
+    let dst_key: str = if dsock.identifier.len() > 0u64 { dsock.identifier.clone() } else { dsock.name.clone() }
+    let link = ShaderLink.new(src_node.id, src_key, soi.to_u32(), dst_node.id, dst_key, dii.to_u32())
+    data.links.push(link)
+    let link_id: u64 = data.links.len()
+    ds_tree_put_loc(mut e, loc, data)
+    ds_touch(mut e)
+    .Ok(ds_make_handle(link_id, Kind.Socket, tree.id))
+}
+
+priv fn ds_find_node_by_id(tree: NodeTreeData, id: u64) -> Option<ShaderNode> {
+    let i: u64 = 0u64
+    while i < tree.nodes.len() {
+        if tree.nodes[i].id == id {
+            return .Some(tree.nodes[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_find_output_sock_named(node: ShaderNode, name: str) -> Option<ShaderSocket> {
+    let i: u64 = 0u64
+    while i < node.outputs.len() {
+        if ds_socket_matches(node.outputs[i].clone(), name) {
+            return .Some(node.outputs[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_find_input_sock_named(node: ShaderNode, name: str) -> Option<ShaderSocket> {
+    let i: u64 = 0u64
+    while i < node.inputs.len() {
+        if ds_socket_matches(node.inputs[i].clone(), name) {
+            return .Some(node.inputs[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn NativeEngine.create_link_named(mut e: NativeEngine, tree: Handle, src_node: Handle, src_name: str, dst_node: Handle, dst_name: str) -> Result<Handle, ShimError> {
+    let got_src = ds_node_get(e, src_node)?
+    let src = got_src.1
+    let got_dst = ds_node_get(e, dst_node)?
+    let dst = got_dst.1
+    let src_opt = ds_find_output_sock_named(src.clone(), src_name)
+    let dst_opt0 = ds_find_input_sock_named(dst.clone(), dst_name)
+    let src_sock_handle: Handle = Handle.null()
+    if src_opt is .Some(s) {
+        src_sock_handle = ds_make_handle(s.id, Kind.Socket, src_node.id)
+    } else {
+        let ty: str = if dst_opt0 is .Some(d) { d.socket_type.clone() } else { "NodeSocketFloat" }
+        let nm: str = if src_name.len() == 0u64 { "Socket" } else { src_name.clone() }
+        let created: Handle = e.create_output_socket(src_node, ty, nm.clone(), nm)?
+        src_sock_handle = created
+    }
+    let dst_sock_handle: Handle = Handle.null()
+    if dst_opt0 is .Some(d) {
+        dst_sock_handle = ds_make_handle(d.id, Kind.Socket, dst_node.id)
+    } else {
+        let src_got = ds_node_get(e, src_node)?
+        let src2 = src_got.1
+        let s2 = ds_find_output_sock_named(src2, src_name)
+        let ty: str = if s2 is .Some(s) { s.socket_type.clone() } else { "NodeSocketFloat" }
+        let nm: str = if dst_name.len() == 0u64 { "Socket" } else { dst_name.clone() }
+        let created: Handle = e.create_input_socket(dst_node, ty, nm.clone(), nm)?
+        dst_sock_handle = created
+    }
+    e.create_link(tree, src_node, src_sock_handle, dst_node, dst_sock_handle)
+}
+
+pub fn NativeEngine.remove_link(mut e: NativeEngine, tree: Handle, link: Handle) -> Result<(), ShimError> {
+    let parsed = ds_tree_get(e, tree)?
+    let loc: DsTreeLoc = parsed.0
+    let old: NodeTreeData = parsed.1
+    if link.id == 0u64 || link.id > old.links.len() {
+        return .Err(ShimError.missing("link is not in this tree"))
+    }
+    let remove_idx: u64 = link.id - 1u64
+    let data = NodeTreeData.new(old.id, old.name.clone(), old.tree_type.clone())
+    data.idprops = old.idprops.clone()
+    data.props = old.props.clone()
+    data.nodes = old.nodes.clone()
+    let i: u64 = 0u64
+    while i < old.links.len() {
+        if i != remove_idx {
+            data.links.push(old.links[i].clone())
+        }
+        i = i + 1u64
+    }
+    ds_tree_put_loc(mut e, loc, data)
+    ds_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.find_socket(e: NativeEngine, node: Handle, name: str) -> Result<Handle, ShimError> {
+    let got = ds_node_get(e, node)?
+    let n: ShaderNode = got.1
+    let in_s = ds_find_input_sock_named(n.clone(), name)
+    if in_s is .Some(s) {
+        return .Ok(ds_make_handle(s.id, Kind.Socket, node.id))
+    }
+    let out_s = ds_find_output_sock_named(n, name)
+    if out_s is .Some(s) {
+        return .Ok(ds_make_handle(s.id, Kind.Socket, node.id))
+    }
+    .Err(ShimError.missing("socket"))
+}
+
+pub fn NativeEngine.find_input_socket(e: NativeEngine, node: Handle, name: str) -> Option<Handle> {
+    match ds_node_get(e, node) {
+        .Ok(got) => {
+            let s = ds_find_input_sock_named(got.1, name)
+            match s {
+                .Some(x) => .Some(ds_make_handle(x.id, Kind.Socket, node.id))
+                .None => .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+pub fn NativeEngine.find_output_socket(e: NativeEngine, node: Handle, name: str) -> Option<Handle> {
+    match ds_node_get(e, node) {
+        .Ok(got) => {
+            let s = ds_find_output_sock_named(got.1, name)
+            match s {
+                .Some(x) => .Some(ds_make_handle(x.id, Kind.Socket, node.id))
+                .None => .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+pub fn NativeEngine.create_input_socket(mut e: NativeEngine, node: Handle, idname: str, identifier: str, name: str) -> Result<Handle, ShimError> {
+    let got = ds_node_get(e, node)?
+    let loc: DsTreeLoc = got.0
+    let n: ShaderNode = got.1
+    let sock_type: str = if ds_starts_with(idname, "NodeSocket") { idname.clone() } else { "NodeSocketFloat" }
+    if !ds_socket_type_supported(sock_type.clone()) {
+        return .Err(ShimError.invalid("invalid socket type"))
+    }
+    let existing = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < n.inputs.len() {
+        existing.push(n.inputs[i].identifier.clone())
+        i = i + 1u64
+    }
+    let base: str = if identifier.len() == 0u64 { name.clone() } else { identifier.clone() }
+    let unique: str = ds_unique_name(existing, base)
+    let sid: u64 = ds_alloc_id(mut e)
+    let sock = ShaderSocket.new(sid, name, unique, sock_type.clone(), false)
+    sock.default_value = ds_default_for_type(sock_type)
+    n.inputs.push(sock)
+    ds_node_put(mut e, loc, n)
+    ds_touch(mut e)
+    .Ok(ds_make_handle(sid, Kind.Socket, node.id))
+}
+
+pub fn NativeEngine.create_output_socket(mut e: NativeEngine, node: Handle, idname: str, identifier: str, name: str) -> Result<Handle, ShimError> {
+    let got = ds_node_get(e, node)?
+    let loc: DsTreeLoc = got.0
+    let n: ShaderNode = got.1
+    let sock_type: str = if ds_starts_with(idname, "NodeSocket") { idname.clone() } else { "NodeSocketFloat" }
+    if !ds_socket_type_supported(sock_type.clone()) {
+        return .Err(ShimError.invalid("invalid socket type"))
+    }
+    let existing = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < n.outputs.len() {
+        existing.push(n.outputs[i].identifier.clone())
+        i = i + 1u64
+    }
+    let base: str = if identifier.len() == 0u64 { name.clone() } else { identifier.clone() }
+    let unique: str = ds_unique_name(existing, base)
+    let sid: u64 = ds_alloc_id(mut e)
+    let sock = ShaderSocket.new(sid, name, unique, sock_type, true)
+    n.outputs.push(sock)
+    ds_node_put(mut e, loc, n)
+    ds_touch(mut e)
+    .Ok(ds_make_handle(sid, Kind.Socket, node.id))
+}
+
+pub fn NativeEngine.set_socket_float(mut e: NativeEngine, socket: Handle, value: f32) -> Result<(), ShimError> {
+    if !std.f32.is_finite(value) {
+        return .Err(ShimError.value("non-finite float socket value"))
+    }
+    let info = ds_socket_info(e, socket)?
+    let s = info.4
+    if !ds_is_float_type(s.socket_type) {
+        return .Err(ShimError.invalid("float socket has no float default value"))
+    }
+    ds_socket_update(mut e, socket, ba_commands.jv.f32_v(value))
+}
+
+pub fn NativeEngine.set_socket_vector(mut e: NativeEngine, socket: Handle, value: [f32; 3]) -> Result<(), ShimError> {
+    if !std.f32.is_finite(value[0]) || !std.f32.is_finite(value[1]) || !std.f32.is_finite(value[2]) {
+        return .Err(ShimError.value("non-finite vector socket value"))
+    }
+    let info = ds_socket_info(e, socket)?
+    let s = info.4
+    if !ds_is_vector_type(s.socket_type) {
+        return .Err(ShimError.invalid("vector socket has no vector default value"))
+    }
+    ds_socket_update(mut e, socket, ba_commands.jv.f32_3_v(value))
+}
+
+pub fn NativeEngine.set_socket_color(mut e: NativeEngine, socket: Handle, value: [f32; 4]) -> Result<(), ShimError> {
+    if !std.f32.is_finite(value[0]) || !std.f32.is_finite(value[1]) || !std.f32.is_finite(value[2]) || !std.f32.is_finite(value[3]) {
+        return .Err(ShimError.value("non-finite color socket value"))
+    }
+    let info = ds_socket_info(e, socket)?
+    let s = info.4
+    if !ds_is_color_type(s.socket_type) {
+        return .Err(ShimError.invalid("color socket has no color default value"))
+    }
+    ds_socket_update(mut e, socket, ba_commands.jv.f32_4_v(value))
+}
+
+pub fn NativeEngine.set_socket_bool(mut e: NativeEngine, socket: Handle, value: bool) -> Result<(), ShimError> {
+    let info = ds_socket_info(e, socket)?
+    let s = info.4
+    if !ds_is_bool_type(s.socket_type) {
+        return .Err(ShimError.invalid("bool socket has no bool default value"))
+    }
+    ds_socket_update(mut e, socket, ba_commands.jv.bool_v(value))
+}
+
+pub fn NativeEngine.set_socket_string(mut e: NativeEngine, socket: Handle, value: str) -> Result<(), ShimError> {
+    if value.len() >= 1024u64 {
+        return .Err(ShimError.value("invalid string socket value"))
+    }
+    let i: u64 = 0u64
+    while i < value.len() {
+        if value.byte(i) == 0u8 {
+            return .Err(ShimError.value("invalid string socket value"))
+        }
+        i = i + 1u64
+    }
+    let info = ds_socket_info(e, socket)?
+    let s = info.4
+    if !ds_is_string_type(s.socket_type) {
+        return .Err(ShimError.invalid("string socket has no string default value"))
+    }
+    ds_socket_update(mut e, socket, ba_commands.jv.str_v(value))
+}
+
+pub fn NativeEngine.set_socket_int(mut e: NativeEngine, socket: Handle, value: i32) -> Result<(), ShimError> {
+    let info = ds_socket_info(e, socket)?
+    let s = info.4
+    if !ds_is_int_type(s.socket_type) {
+        return .Err(ShimError.invalid("int socket has no int default value"))
+    }
+    ds_socket_update(mut e, socket, ba_commands.jv.i32_v(value))
+}
+
+pub fn NativeEngine.set_node_prop(mut e: NativeEngine, node: Handle, key: str, move val: std.json.Value) -> Result<(), ShimError> {
+    let got = ds_node_get(e, node)?
+    let loc: DsTreeLoc = got.0
+    let n: ShaderNode = got.1
+    n.props.insert(key.clone(), val)
+    ds_node_put(mut e, loc, n)
+    ds_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.set_color_ramp(mut e: NativeEngine, node: Handle, interpolation: str, stops: [(f32, [f32; 4])]) -> Result<(), ShimError> {
+    let got = ds_node_get(e, node)?
+    let loc: DsTreeLoc = got.0
+    let n: ShaderNode = got.1
+    if n.bl_idname != "ShaderNodeValToRGB" {
+        return .Err(ShimError.invalid("expected a ShaderNodeValToRGB node"))
+    }
+    if stops.len() == 0u64 || stops.len() > 32u64 {
+        return .Err(ShimError.range("ColorBand requires 1..=32 stops"))
+    }
+    let si: u64 = 0u64
+    while si < stops.len() {
+        let pos: f32 = stops[si].0
+        let col: [f32; 4] = stops[si].1
+        if !std.f32.is_finite(pos) || !std.f32.is_finite(col[0]) || !std.f32.is_finite(col[1]) || !std.f32.is_finite(col[2]) || !std.f32.is_finite(col[3]) {
+            return .Err(ShimError.value("non-finite color ramp stop"))
+        }
+        si = si + 1u64
+    }
+    if interpolation != "LINEAR" && interpolation != "EASE" && interpolation != "B_SPLINE" && interpolation != "CARDINAL" && interpolation != "CONSTANT" {
+        return .Err(ShimError.value("invalid color ramp interpolation"))
+    }
+    let out = Vec.new<(f32, [f32; 4])>()
+    let i: u64 = 0u64
+    while i < stops.len() {
+        out.push((stops[i].0, stops[i].1))
+        i = i + 1u64
+    }
+    n.color_ramp = out
+    n.color_ramp_interp = interpolation.clone()
+    ds_node_put(mut e, loc, n)
+    ds_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.create_node_storage(mut e: NativeEngine, node: Handle, ty: str, fields: [StorageField]) -> Result<(), ShimError> {
+    let got = ds_node_get(e, node)?
+    let loc: DsTreeLoc = got.0
+    let n: ShaderNode = got.1
+    if n.props.contains("__storage_ty") {
+        return .Err(ShimError.invalid("the node already has storage"))
+    }
+    let fi: u64 = 0u64
+    let stored_fields = Vec.new<(str, std.json.Value)>()
+    while fi < fields.len() {
+        match fields[fi] {
+            .Int { name, value } => {
+                stored_fields.push((name.clone(), ba_commands.jv.i64_v(value)))
+            }
+            .Floats { name, values } => {
+                let vv = values.clone()
+                stored_fields.push((name.clone(), ba_commands.jv.f32_list_v(vv.view_of())))
+            }
+            .Text { name, value } => {
+                stored_fields.push((name.clone(), ba_commands.jv.str_v(value.clone())))
+            }
+        }
+        fi = fi + 1u64
+    }
+    n.props.insert("__storage_ty", ba_commands.jv.str_v(ty.clone()))
+    let ri: u64 = 0u64
+    while ri < stored_fields.len() {
+        n.props.insert(stored_fields[ri].0.clone(), stored_fields[ri].1.clone())
+        ri = ri + 1u64
+    }
+    ds_node_put(mut e, loc, n)
+    ds_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.tree_interface_new_socket(mut e: NativeEngine, tree: Handle, name: str, in_out: str, socket_type: str, description: str) -> Result<(str, str), ShimError> {
+    let parsed = ds_tree_get(e, tree)?
+    let loc: DsTreeLoc = parsed.0
+    let data: NodeTreeData = parsed.1
+    if !ds_socket_type_supported(socket_type) {
+        return .Err(ShimError.invalid("invalid socket type"))
+    }
+    let ni: u64 = 0u64
+    while ni < name.len() {
+        if name.byte(ni) == 0u8 {
+            return .Err(ShimError.value("NUL byte in socket metadata"))
+        }
+        ni = ni + 1u64
+    }
+    let di: u64 = 0u64
+    while di < description.len() {
+        if description.byte(di) == 0u8 {
+            return .Err(ShimError.value("NUL byte in socket metadata"))
+        }
+        di = di + 1u64
+    }
+    let is_output: bool = false
+    if in_out == "OUTPUT" {
+        is_output = true
+    } else if in_out == "INPUT" {
+        is_output = false
+    } else {
+        return .Err(ShimError.value("in_out must be 'INPUT' or 'OUTPUT'"))
+    }
+    let iface: std.json.Value = match data.props.get_cloned("interface") {
+        .Some(v) => v.clone()
+        .None => ba_commands.jv.arr()
+    }
+    let items = ba_commands.jv.items(iface.clone())
+    let idx: u64 = items.len()
+    let identifier: str = ""
+    let searching: bool = true
+    while searching {
+        let cand: str = "Socket_${idx}"
+        let taken: bool = false
+        let ii: u64 = 0u64
+        while ii < items.len() {
+            let item = items[ii].clone()
+            if ba_commands.jv.str_at(item, "identifier") is .Some(existing) {
+                if existing == cand {
+                    taken = true
+                }
+            }
+            ii = ii + 1u64
+        }
+        if !taken {
+            identifier = cand
+            searching = false
+        } else {
+            idx = idx + 1u64
+        }
+    }
+    let item = ba_commands.jv.obj()
+    ba_commands.jv.set(mut item, "identifier", ba_commands.jv.str_v(identifier.clone()))
+    ba_commands.jv.set(mut item, "name", ba_commands.jv.str_v(name))
+    ba_commands.jv.set(mut item, "socket_type", ba_commands.jv.str_v(socket_type))
+    ba_commands.jv.set(mut item, "description", ba_commands.jv.str_v(description))
+    ba_commands.jv.set(mut item, "is_output", ba_commands.jv.bool_v(is_output))
+    ba_commands.jv.push(mut iface, item)
+    data.props.insert("interface", iface)
+    let target: str = if is_output { "NodeGroupOutput" } else { "NodeGroupInput" }
+    let node_i: u64 = 0u64
+    while node_i < data.nodes.len() {
+        if data.nodes[node_i].bl_idname == target {
+            let sock_is_output: bool = !is_output
+            let exists: bool = false
+            let si: u64 = 0u64
+            while si < data.nodes[node_i].inputs.len() {
+                if data.nodes[node_i].inputs[si].identifier == identifier {
+                    exists = true
+                }
+                si = si + 1u64
+            }
+            let so: u64 = 0u64
+            while so < data.nodes[node_i].outputs.len() {
+                if data.nodes[node_i].outputs[so].identifier == identifier {
+                    exists = true
+                }
+                so = so + 1u64
+            }
+            if !exists {
+                let sid: u64 = ds_alloc_id(mut e)
+                let sock = ShaderSocket.new(sid, name, identifier.clone(), socket_type, sock_is_output)
+                if !sock_is_output {
+                    sock.default_value = ds_default_for_type(socket_type)
+                    data.nodes[node_i].inputs.push(sock)
+                } else {
+                    data.nodes[node_i].outputs.push(sock)
+                }
+            }
+        }
+        node_i = node_i + 1u64
+    }
+    ds_tree_put_loc(mut e, loc, data)
+    ds_touch(mut e)
+    .Ok((identifier.clone(), name.clone()))
+}
+
+pub fn NativeEngine.enable_nodes(mut e: NativeEngine, h: Handle) -> Result<(), ShimError> {
+    if h.kind != Kind.Material {
+        return .Err(ShimError.value("expected a material"))
+    }
+    let idx_opt = ds_find_material_idx(e, h.id)
+    if idx_opt is .None {
+        return .Err(ShimError.missing("material"))
+    }
+    let idx: u64 = ds_opt_u64(idx_opt)
+    let m = e.doc.materials[idx].clone()
+    let has_tree: bool = m.use_nodes || m.node_tree.nodes.len() > 0u64 || m.node_tree.links.len() > 0u64
+    if has_tree {
+        e.doc.materials[idx].use_nodes = true
+        ds_touch(mut e)
+        return .Ok(())
+    }
+    let color: [f32; 4] = m.diffuse_color
+    let rough: f32 = m.roughness
+    let metallic: f32 = m.metallic
+    let defaults: bool = color[0] == 0.0f32 && color[1] == 0.0f32 && color[2] == 0.0f32 && color[3] == 0.0f32
+    if defaults {
+        color = [0.8f32, 0.8f32, 0.8f32, 1.0f32]
+        if rough == 0.0f32 {
+            rough = 0.5f32
+        }
+    }
+    let tree = NodeTreeData.new(m.id, "NTShader Nodetree", "ShaderNodeTree")
+    let out_id: u64 = ds_alloc_id(mut e)
+    let out_node = ShaderNode.new(out_id, "Material Output", "ShaderNodeOutputMaterial")
+    out_node.location = [200.0f32, 100.0f32]
+    ds_fill_node_sockets(mut e, mut out_node, "ShaderNodeOutputMaterial")
+    let prin_id: u64 = ds_alloc_id(mut e)
+    let prin_node = ShaderNode.new(prin_id, "Principled BSDF", "ShaderNodeBsdfPrincipled")
+    prin_node.location = [-200.0f32, 100.0f32]
+    ds_fill_node_sockets(mut e, mut prin_node, "ShaderNodeBsdfPrincipled")
+    ds_node_set_input(mut prin_node, "Base Color", ba_commands.jv.f32_4_v(color))
+    ds_node_set_input(mut prin_node, "Metallic", ba_commands.jv.f32_v(metallic))
+    ds_node_set_input(mut prin_node, "Roughness", ba_commands.jv.f32_v(rough))
+    let out_sock_i: Option<u64> = ds_find_sock_index(prin_node.outputs.clone(), "BSDF")
+    let in_sock_i: Option<u64> = ds_find_sock_index(out_node.inputs.clone(), "Surface")
+    tree.nodes.push(out_node)
+    tree.nodes.push(prin_node)
+    if out_sock_i is .Some(oi) && in_sock_i is .Some(ii) {
+        let link = ShaderLink.new(prin_id, "BSDF", oi.to_u32(), out_id, "Surface", ii.to_u32())
+        tree.links.push(link)
+    }
+    e.doc.materials[idx].node_tree = tree
+    e.doc.materials[idx].use_nodes = true
+    if defaults {
+        e.doc.materials[idx].diffuse_color = color
+        if e.doc.materials[idx].roughness == 0.0f32 {
+            e.doc.materials[idx].roughness = rough
+        }
+    }
+    ds_touch(mut e)
+    .Ok(())
+}
+
+priv fn ds_find_sock_index(socks: Vec<ShaderSocket>, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < socks.len() {
+        if socks[i].identifier == key || socks[i].name == key {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_find_material_idx(e: NativeEngine, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.materials.len() {
+        if e.doc.materials[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_find_world_idx(e: NativeEngine, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.worlds.len() {
+        if e.doc.worlds[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_find_scene_idx(e: NativeEngine, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.scenes.len() {
+        if e.doc.scenes[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_find_material_by_name(e: NativeEngine, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.materials.len() {
+        if e.doc.materials[i].name == name {
+            return .Some(e.doc.materials[i].id)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_find_material_handle(e: NativeEngine, h: Handle) -> Result<u64, ShimError> {
+    if h.kind != Kind.Material {
+        return .Err(ShimError.missing("material"))
+    }
+    match ds_find_material_idx(e, h.id) {
+        .Some(i) => .Ok(e.doc.materials[i].id)
+        .None => .Err(ShimError.missing("material"))
+    }
+}
+
+pub fn NativeEngine.material_slots(e: NativeEngine, handle: Handle) -> Result<Vec<Option<Handle>>, ShimError> {
+    let host = ds_slot_host(e, handle)?
+    let names = ds_slots_get(e, host)
+    let out = Vec.new<Option<Handle>>()
+    let i: u64 = 0u64
+    while i < names.len() {
+        let name: str = names[i].clone()
+        if name.len() == 0u64 {
+            out.push(.None)
+        } else {
+            match ds_find_material_by_name(e, name) {
+                .Some(mid) => out.push(.Some(ds_make_handle(mid, Kind.Material, 0u64))),
+                .None => out.push(.None)
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(out)
+}
+
+pub fn NativeEngine.append_material(mut e: NativeEngine, handle: Handle, mat: Handle) -> Result<(), ShimError> {
+    let mid: u64 = ds_find_material_handle(e, mat)?
+    let host = ds_slot_host(e, handle)?
+    let names = ds_slots_get(e, host)
+    let mat_name: str = ""
+    let mi_opt = ds_find_material_idx(e, mid)
+    if mi_opt is .Some(mi) {
+        mat_name = e.doc.materials[mi].name.clone()
+    }
+    names.push(mat_name)
+    ds_slots_set(mut e, host, names)
+    ds_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.clear_materials(mut e: NativeEngine, handle: Handle) -> Result<(), ShimError> {
+    let host = ds_slot_host(e, handle)?
+    let names = Vec.new<str>()
+    ds_slots_set(mut e, host, names)
+    match host {
+        .Mesh { id } => {
+            let mi_opt = ds_find_mesh_idx(e, id)
+            if mi_opt is .Some(mi) {
+                let n: u64 = e.doc.meshes[mi].geom.material_indices.len()
+                let k: u64 = 0u64
+                while k < n {
+                    e.doc.meshes[mi].geom.material_indices[k] = 0i32
+                    k = k + 1u64
+                }
+            }
+        }
+        _ => {}
+    }
+    ds_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.remove_material_slot(mut e: NativeEngine, handle: Handle, index: u64) -> Result<(), ShimError> {
+    let host = ds_slot_host(e, handle)?
+    let names = ds_slots_get(e, host)
+    if index >= names.len() {
+        return .Err(ShimError.range("material slot index out of range"))
+    }
+    let new_names = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < names.len() {
+        if i != index {
+            new_names.push(names[i].clone())
+        }
+        i = i + 1u64
+    }
+    let new_count: u64 = new_names.len()
+    ds_slots_set(mut e, host, new_names)
+    match host {
+        .Mesh { id } => {
+            let mi_opt = ds_find_mesh_idx(e, id)
+            if mi_opt is .Some(mi) {
+                let n: u64 = e.doc.meshes[mi].geom.material_indices.len()
+                let k: u64 = 0u64
+                while k < n {
+                    let v: i64 = e.doc.meshes[mi].geom.material_indices[k].to_i64()
+                    let nv: i64 = v
+                    if v == index.to_i64() {
+                        nv = 0i64
+                    } else if v > index.to_i64() {
+                        nv = v - 1i64
+                    }
+                    if nv < 0i64 {
+                        nv = 0i64
+                    }
+                    if new_count > 0u64 && nv >= new_count.to_i64() {
+                        nv = (new_count - 1u64).to_i64()
+                    } else if new_count == 0u64 {
+                        nv = 0i64
+                    }
+                    e.doc.meshes[mi].geom.material_indices[k] = nv.to_i32()
+                    k = k + 1u64
+                }
+            }
+        }
+        _ => {}
+    }
+    ds_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.set_material_slot(mut e: NativeEngine, handle: Handle, index: u64, mat: Option<Handle>) -> Result<(), ShimError> {
+    let host = ds_slot_host(e, handle)?
+    let names = ds_slots_get(e, host)
+    if index >= names.len() {
+        return .Err(ShimError.range("material slot index out of range"))
+    }
+    if mat is .Some(mh) {
+        let mid: u64 = ds_find_material_handle(e, mh)?
+        let mi_opt = ds_find_material_idx(e, mid)
+        if mi_opt is .Some(mi) {
+            names[index] = e.doc.materials[mi].name.clone()
+        }
+    } else {
+        names[index] = ""
+    }
+    ds_slots_set(mut e, host, names)
+    ds_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.set_material_index(mut e: NativeEngine, mesh: Handle, face: u64, slot: u64) -> Result<(), ShimError> {
+    if mesh.kind != Kind.Mesh {
+        return .Err(ShimError.value("expected a mesh"))
+    }
+    let mi_opt = ds_find_mesh_idx(e, mesh.id)
+    if mi_opt is .None {
+        return .Err(ShimError.missing("mesh"))
+    }
+    let mi: u64 = ds_opt_u64(mi_opt)
+    let host = DsSlotHost.Mesh { id: mesh.id }
+    let names = ds_slots_get(e, host)
+    let slot_count: u64 = names.len()
+    if (slot_count == 0u64 && slot != 0u64) || (slot_count != 0u64 && slot >= slot_count) {
+        return .Err(ShimError.range("material slot index out of range"))
+    }
+    if slot > 2147483647u64 {
+        return .Err(ShimError.range("material slot index out of range"))
+    }
+    if face >= e.doc.meshes[mi].geom.material_indices.len() {
+        return .Err(ShimError.new(BA_ERR_INVALID_ARG, RNA_INDEX, "face index out of range"))
+    }
+    e.doc.meshes[mi].geom.material_indices[face] = slot.to_i32()
+    ds_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.set_face_material(mut e: NativeEngine, mesh: Handle, face: u64, slot: u64) -> Result<(), ShimError> {
+    e.set_material_index(mesh, face, slot)
+}
+
+pub fn NativeEngine.material_names(e: NativeEngine) -> Vec<([u8; 16], str)> {
+    let out = Vec.new<([u8; 16], str)>()
+    let i: u64 = 0u64
+    while i < e.doc.materials.len() {
+        out.push((ds_id16(e.doc.materials[i].id), e.doc.materials[i].name.clone()))
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn NativeEngine.material_frame_id(e: NativeEngine, mat: Handle) -> Result<Option<[u8; 16]>, ShimError> {
+    if mat.kind != Kind.Material {
+        return .Err(ShimError.invalid("expected a material"))
+    }
+    let mi_opt = ds_find_material_idx(e, mat.id)
+    if mi_opt is .Some(_) {
+        return .Ok(.Some(ds_id16(mat.id)))
+    }
+    .Ok(.None)
+}
+
+priv fn ds_find_mesh_idx(e: NativeEngine, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.meshes.len() {
+        if e.doc.meshes[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_find_object_idx(e: NativeEngine, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.objects.len() {
+        if e.doc.objects[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_find_curves_idx(e: NativeEngine, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.curves.len() {
+        if e.doc.curves[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_find_volume_idx(e: NativeEngine, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.volumes.len() {
+        if e.doc.volumes[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_find_pointcloud_idx(e: NativeEngine, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.pointclouds.len() {
+        if e.doc.pointclouds[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_slot_host(e: NativeEngine, handle: Handle) -> Result<DsSlotHost, ShimError> {
+    match handle.kind {
+        .Mesh => {
+            if ds_find_mesh_idx(e, handle.id) is .Some(_) {
+                return .Ok(.Mesh { id: handle.id })
+            }
+            .Err(ShimError.missing("mesh"))
+        }
+        .Curves => {
+            if ds_find_curves_idx(e, handle.id) is .Some(_) {
+                return .Ok(.Curves { id: handle.id })
+            }
+            .Err(ShimError.missing("curves"))
+        }
+        .Volume => {
+            if ds_find_volume_idx(e, handle.id) is .Some(_) {
+                return .Ok(.Volume { id: handle.id })
+            }
+            .Err(ShimError.missing("volume"))
+        }
+        .PointCloud => {
+            if ds_find_pointcloud_idx(e, handle.id) is .Some(_) {
+                return .Ok(.PointCloud { id: handle.id })
+            }
+            .Err(ShimError.missing("point cloud"))
+        }
+        .Object => {
+            let oi_opt = ds_find_object_idx(e, handle.id)
+            if oi_opt is .None {
+                return .Err(ShimError.missing("object"))
+            }
+            let oi: u64 = ds_opt_u64(oi_opt)
+            let o = e.doc.objects[oi].clone()
+            if o.material_slots.len() > 0u64 {
+                return .Ok(.Object { id: o.id })
+            }
+            if o.data_id != 0u64 {
+                if o.data_kind == .Mesh && ds_find_mesh_idx(e, o.data_id) is .Some(_) {
+                    return .Ok(.Mesh { id: o.data_id })
+                }
+                if o.data_kind == .Curves && ds_find_curves_idx(e, o.data_id) is .Some(_) {
+                    return .Ok(.Curves { id: o.data_id })
+                }
+                if o.data_kind == .Volume && ds_find_volume_idx(e, o.data_id) is .Some(_) {
+                    return .Ok(.Volume { id: o.data_id })
+                }
+                if o.data_kind == .PointCloud && ds_find_pointcloud_idx(e, o.data_id) is .Some(_) {
+                    return .Ok(.PointCloud { id: o.data_id })
+                }
+            }
+            .Ok(.Object { id: o.id })
+        }
+        _ => .Err(ShimError.value("expected a mesh, curves, volume, point cloud or object"))
+    }
+}
+
+priv fn ds_slots_get(e: NativeEngine, host: DsSlotHost) -> Vec<str> {
+    match host {
+        .Mesh { id } => {
+            match ds_find_mesh_idx(e, id) {
+                .Some(i) => e.doc.meshes[i].materials.clone()
+                .None => Vec.new<str>()
+            }
+        }
+        .Curves { id } => {
+            match ds_find_curves_idx(e, id) {
+                .Some(i) => e.doc.curves[i].materials.clone()
+                .None => Vec.new<str>()
+            }
+        }
+        .Volume { id } => {
+            match ds_find_volume_idx(e, id) {
+                .Some(i) => e.doc.volumes[i].materials.clone()
+                .None => Vec.new<str>()
+            }
+        }
+        .PointCloud { id } => {
+            match ds_find_pointcloud_idx(e, id) {
+                .Some(i) => e.doc.pointclouds[i].materials.clone()
+                .None => Vec.new<str>()
+            }
+        }
+        .Object { id } => {
+            match ds_find_object_idx(e, id) {
+                .Some(i) => e.doc.objects[i].material_slots.clone()
+                .None => Vec.new<str>()
+            }
+        }
+    }
+}
+
+priv fn ds_slots_set(mut e: NativeEngine, host: DsSlotHost, names: Vec<str>) {
+    match host {
+        .Mesh { id } => {
+            match ds_find_mesh_idx(e, id) {
+                .Some(i) => { e.doc.meshes[i].materials = names.clone() }
+                .None => {}
+            }
+        }
+        .Curves { id } => {
+            match ds_find_curves_idx(e, id) {
+                .Some(i) => { e.doc.curves[i].materials = names.clone() }
+                .None => {}
+            }
+        }
+        .Volume { id } => {
+            match ds_find_volume_idx(e, id) {
+                .Some(i) => { e.doc.volumes[i].materials = names.clone() }
+                .None => {}
+            }
+        }
+        .PointCloud { id } => {
+            match ds_find_pointcloud_idx(e, id) {
+                .Some(i) => { e.doc.pointclouds[i].materials = names.clone() }
+                .None => {}
+            }
+        }
+        .Object { id } => {
+            match ds_find_object_idx(e, id) {
+                .Some(i) => { e.doc.objects[i].material_slots = names.clone() }
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn ds_normalize_node_ty(idname: str) -> str {
+    if idname == "ShaderNodeBsdfPrincipled" { return "principled_bsdf" }
+    if idname == "ShaderNodeMixShader" { return "mix_closure" }
+    if idname == "ShaderNodeAddShader" { return "add_closure" }
+    if idname == "ShaderNodeVolumePrincipled" { return "principled_volume" }
+    if idname == "ShaderNodeVolumeAbsorption" { return "absorption_volume" }
+    if idname == "ShaderNodeVolumeScatter" { return "scatter_volume" }
+    if idname == "ShaderNodeVolumeCoefficients" { return "volume_coefficients" }
+    if idname == "ShaderNodeSubsurfaceScattering" { return "subsurface_scattering" }
+    if idname == "ShaderNodeBsdfGlass" { return "glass_bsdf" }
+    if idname == "ShaderNodeBsdfMetallic" { return "metallic_bsdf" }
+    if idname == "ShaderNodeBsdfHairPrincipled" { return "principled_hair_bsdf" }
+    if idname == "ShaderNodeBsdfGlossy" || idname == "ShaderNodeBsdfAnisotropic" { return "glossy_bsdf" }
+    if idname == "ShaderNodeEmission" { return "emission" }
+    if idname == "ShaderNodeBsdfDiffuse" { return "diffuse_bsdf" }
+    if idname == "ShaderNodeBsdfTranslucent" { return "translucent_bsdf" }
+    if idname == "ShaderNodeBsdfTransparent" { return "transparent_bsdf" }
+    if idname == "ShaderNodeBsdfRefraction" { return "refraction_bsdf" }
+    if idname == "ShaderNodeBsdfSheen" { return "sheen_bsdf" }
+    if idname == "ShaderNodeHoldout" { return "holdout" }
+    if idname == "ShaderNodeBump" { return "bump" }
+    if idname == "ShaderNodeOutputMaterial" { return "output_material" }
+    if idname == "ShaderNodeOutputWorld" { return "output_world" }
+    if idname == "ShaderNodeTexCoord" { return "tex_coord" }
+    if idname == "ShaderNodeTexImage" { return "tex_image" }
+    if idname == "ShaderNodeTexNoise" { return "tex_noise" }
+    if idname == "ShaderNodeTexVoronoi" { return "tex_voronoi" }
+    if idname == "ShaderNodeMapping" { return "mapping" }
+    if idname == "ShaderNodeAttribute" { return "attribute" }
+    if idname == "ShaderNodeLightPath" { return "light_path" }
+    if idname == "ShaderNodeNewGeometry" { return "new_geometry" }
+    if idname == "ShaderNodeMath" { return "math" }
+    if idname == "ShaderNodeVectorMath" { return "vector_math" }
+    if idname == "ShaderNodeMix" { return "mix" }
+    if idname == "ShaderNodeValToRGB" { return "val_to_rgb" }
+    if idname == "ShaderNodeMapRange" { return "map_range" }
+    if idname == "ShaderNodeClamp" { return "clamp" }
+    if idname == "ShaderNodeSeparateColor" { return "separate_color" }
+    if idname == "ShaderNodeCombineColor" { return "combine_color" }
+    if idname == "ShaderNodeSeparateXYZ" { return "separate_xyz" }
+    if idname == "ShaderNodeCombineXYZ" { return "combine_xyz" }
+    if idname == "ShaderNodeHueSaturation" { return "hue_saturation" }
+    if idname == "ShaderNodeNormalMap" { return "normal_map" }
+    if idname == "ShaderNodeDisplacement" { return "displacement" }
+    if idname == "ShaderNodeFresnel" { return "fresnel" }
+    if idname == "ShaderNodeLayerWeight" { return "layer_weight" }
+    if idname == "ShaderNodeAmbientOcclusion" { return "ambient_occlusion" }
+    if idname == "ShaderNodeBackground" { return "background" }
+    if idname == "ShaderNodeUVMap" { return "uv_map" }
+    if idname == "ShaderNodeVertexColor" { return "vertex_color" }
+    if idname == "ShaderNodeObjectInfo" { return "object_info" }
+    if idname == "ShaderNodeCameraData" { return "camera_data" }
+    if idname == "ShaderNodeRGB" { return "rgb" }
+    if idname == "ShaderNodeValue" { return "value" }
+    if idname == "ShaderNodeInvert" { return "invert" }
+    if idname == "ShaderNodeGamma" { return "gamma" }
+    if idname == "ShaderNodeBrightContrast" { return "bright_contrast" }
+    if idname == "ShaderNodeBlackbody" { return "blackbody" }
+    if ds_starts_with(idname, "ShaderNode") || ds_starts_with(idname, "CompositorNode") {
+        let start: u64 = 11u64
+        let n: u64 = idname.len()
+        if n <= start {
+            return idname.clone()
+        }
+        let buf = std.bytes.Bytes.new()
+        let i: u64 = start
+        while i < n {
+            let b: u8 = idname.byte(i)
+            if b >= 65u8 && b <= 90u8 {
+                if i > start {
+                    buf.push_byte(95u8)
+                }
+                buf.push_byte(b + 32u8)
+            } else {
+                buf.push_byte(b)
+            }
+            i = i + 1u64
+        }
+        return std.bytes.Bytes.into_str_lossy(move buf)
+    }
+    idname.clone()
+}
+
+priv fn ds_is_output_node(node: ShaderNode) -> bool {
+    let ty: str = ds_normalize_node_ty(node.bl_idname)
+    ty == "output_material" || ty == "output_world" || ty == "output"
+}
+
+priv fn ds_is_bump_node(node: ShaderNode) -> bool {
+    ds_normalize_node_ty(node.bl_idname) == "bump"
+}
+
+priv fn ds_prop_str(node: ShaderNode, key: str) -> Option<str> {
+    match node.props.get_cloned(key) {
+        .Some(v) => {
+            match v {
+                .Str { value } => .Some(value.clone())
+                _ => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn ds_prop_i64(node: ShaderNode, key: str) -> Option<i64> {
+    match node.props.get_cloned(key) {
+        .Some(v) => v.as_i64()
+        .None => .None
+    }
+}
+
+priv fn ds_reachable(tree: NodeTreeData) -> std.BTreeMap<u64, u64> {
+    let copies = std.BTreeMap.new<u64, u64>()
+    let out_id_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < tree.nodes.len() {
+        if ds_is_output_node(tree.nodes[i].clone()) {
+            out_id_opt = .Some(tree.nodes[i].id)
+        }
+        i = i + 1u64
+    }
+    if out_id_opt is .None {
+        return copies
+    }
+    let out_id: u64 = ds_opt_u64(out_id_opt)
+    let stack = Vec.new<(u64, u64)>()
+    stack.push((out_id, 1u64))
+    while stack.len() > 0u64 {
+        let top_i: u64 = stack.len() - 1u64
+        let item: (u64, u64) = stack[top_i]
+        stack.truncate(top_i)
+        let id: u64 = item.0
+        let n: u64 = item.1
+        let existing = copies.get_cloned(id)
+        if existing is .Some(seen) {
+            if seen >= n {
+                continue
+            }
+        }
+        copies.insert(id, n)
+        let dst_opt = ds_find_node_by_id(tree, id)
+        let li: u64 = 0u64
+        while li < tree.links.len() {
+            let link = tree.links[li].clone()
+            if link.dst_node == id {
+                let factor: u64 = 1u64
+                if dst_opt is .Some(dst) {
+                    if ds_is_output_node(dst.clone()) && ds_str_eq_ci(link.dst_socket.clone(), "displacement") {
+                        factor = 4u64
+                    } else if ds_is_bump_node(dst.clone()) && ds_str_eq_ci(link.dst_socket.clone(), "height") {
+                        factor = 3u64
+                    }
+                }
+                stack.push((link.src_node, std.u64.saturating_mul(n, factor)))
+            }
+            li = li + 1u64
+        }
+    }
+    let _removed: Option<u64> = copies.remove(out_id)
+    copies
+}
+
+priv fn ds_node_closure_weight(node: ShaderNode) -> (u32, bool) {
+    let ty: str = ds_normalize_node_ty(node.bl_idname)
+    if ty == "mix_closure" || ty == "add_closure" {
+        return (0u32, false)
+    }
+    if ty == "principled_bsdf" {
+        return (12u32, false)
+    }
+    if ty == "absorption_volume" || ty == "scatter_volume" || ty == "principled_volume" || ty == "volume_coefficients" {
+        return (32u32, true)
+    }
+    if ty == "subsurface_scattering" {
+        return (3u32, false)
+    }
+    if ty == "glass_bsdf" || ty == "metallic_bsdf" || ty == "principled_hair_bsdf" {
+        return (2u32, false)
+    }
+    if ty == "glossy_bsdf" {
+        match ds_prop_str(node.clone(), "distribution") {
+            .Some(d) => {
+                if ds_str_eq_ci(d, "multi_ggx") {
+                    return (2u32, false)
+                }
+            }
+            .None => {}
+        }
+        return (1u32, false)
+    }
+    if ty == "emission" {
+        match ds_prop_i64(node.clone(), "carried_closure_kind") {
+            .Some(k) => {
+                if k >= 1i64 && k <= 3i64 {
+                    return (32u32, true)
+                }
+                if k == 4i64 {
+                    return (2u32, false)
+                }
+            }
+            .None => {}
+        }
+        return (1u32, false)
+    }
+    let i: u64 = 0u64
+    while i < node.outputs.len() {
+        let st: str = node.outputs[i].socket_type.clone()
+        if st == "NodeSocketShader" || st == "NodeSocketClosure" {
+            return (1u32, false)
+        }
+        i = i + 1u64
+    }
+    (0u32, false)
+}
+
+pub fn shader_closure_counts(tree: NodeTreeData) -> ClosureCounts {
+    let surface: u32 = 0u32
+    let volume: u32 = 0u32
+    let copies = ds_reachable(tree.clone())
+    let entries = copies.entries_cloned()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nid: u64 = entries[i].0
+        match ds_find_node_by_id(tree, nid) {
+            .Some(node) => {
+                let w = ds_node_closure_weight(node)
+                if w.1 {
+                    volume = std.u32.saturating_add(volume, w.0)
+                } else {
+                    surface = std.u32.saturating_add(surface, w.0)
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    let total: u32 = std.u32.saturating_add(surface, volume)
+    let vmin: u32 = if volume < MAX_CLOSURE { volume } else { MAX_CLOSURE }
+    let cycles_main: u32 = if surface > vmin { surface } else { vmin }
+    ClosureCounts { surface: surface, volume: volume, displacement: 0u32, total: total, cycles_main: cycles_main }
+}
+
+priv fn ds_link_kind_of_type(ty: str) -> DsLinkKind {
+    if ds_starts_with(ty, "NodeSocketColor") || ty == "NodeSocketRGBA" {
+        return .LinkColor
+    }
+    if ds_starts_with(ty, "NodeSocketVector") {
+        return .LinkVector
+    }
+    if ds_starts_with(ty, "NodeSocketFloat") {
+        return .LinkFloat
+    }
+    if ds_starts_with(ty, "NodeSocketInt") {
+        return .LinkInteger
+    }
+    if ty == "NodeSocketShader" || ty == "NodeSocketClosure" {
+        return .LinkClosure
+    }
+    .LinkNone
+}
+
+priv fn ds_link_kind_size(k: DsLinkKind) -> u64 {
+    match k {
+        .LinkColor => 3u64
+        .LinkVector => 3u64
+        .LinkFloat => 1u64
+        .LinkInteger => 1u64
+        .LinkClosure => 0u64
+        .LinkNone => 0u64
+    }
+}
+
+priv fn ds_output_kind_of_node(node: ShaderNode, key: str) -> DsLinkKind {
+    let i: u64 = 0u64
+    while i < node.outputs.len() {
+        if ds_link_socket_matches(node.outputs[i].clone(), key) {
+            return ds_link_kind_of_type(node.outputs[i].socket_type)
+        }
+        i = i + 1u64
+    }
+    .LinkNone
+}
+
+priv fn ds_input_kind_of_node(node: ShaderNode, key: str) -> DsLinkKind {
+    let i: u64 = 0u64
+    while i < node.inputs.len() {
+        if ds_link_socket_matches(node.inputs[i].clone(), key) {
+            return ds_link_kind_of_type(node.inputs[i].socket_type)
+        }
+        i = i + 1u64
+    }
+    .LinkNone
+}
+
+priv fn ds_seen_has(seen: Vec<(u64, str)>, key: (u64, str)) -> bool {
+    let i: u64 = 0u64
+    while i < seen.len() {
+        if seen[i].0 == key.0 && seen[i].1 == key.1 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn shader_stack_slots(tree: NodeTreeData) -> u64 {
+    let copies = ds_reachable(tree.clone())
+    let seen = Vec.new<(u64, str)>()
+    let slots: u64 = 0u64
+    let i: u64 = 0u64
+    while i < tree.links.len() {
+        let link = tree.links[i].clone()
+        let n_opt = copies.get_cloned(link.src_node)
+        if n_opt is .Some(n) {
+            let src_opt = ds_find_node_by_id(tree, link.src_node)
+            if src_opt is .Some(src) {
+                let out_kind: DsLinkKind = ds_output_kind_of_node(src.clone(), link.src_socket.clone())
+                let out_sz: u64 = ds_link_kind_size(out_kind)
+                let need: u64 = 0u64
+                let key = (link.src_node, link.src_socket.clone())
+                if !ds_seen_has(seen.clone(), key.clone()) {
+                    seen.push(key)
+                    need = std.u64.saturating_add(need, out_sz)
+                }
+                let dst_opt = ds_find_node_by_id(tree, link.dst_node)
+                if dst_opt is .Some(dst) {
+                    if out_kind == .LinkClosure {
+                        need = std.u64.saturating_add(need, 1u64)
+                    } else {
+                        let in_kind: DsLinkKind = ds_input_kind_of_node(dst.clone(), link.dst_socket.clone())
+                        let in_sz: u64 = ds_link_kind_size(in_kind)
+                        if in_sz != out_sz {
+                            need = std.u64.saturating_add(need, in_sz)
+                        }
+                    }
+                }
+                slots = std.u64.saturating_add(slots, std.u64.saturating_mul(n, need))
+            }
+        }
+        i = i + 1u64
+    }
+    slots
+}
+
+pub fn parse_shader_limit_notices(stderr_text: str) -> (Option<(u32, u32)>, bool) {
+    let best: Option<(u32, u32)> = .None
+    let stack: bool = false
+    let n: u64 = stderr_text.len()
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end: bool = i == n
+        let is_nl: bool = if at_end { false } else { stderr_text.byte(i) == 10u8 }
+        if at_end || is_nl {
+            let line: str = stderr_text[line_start..i].clone()
+            let marker: str = "Maximum number of closures exceeded: "
+            match ds_find_str(line.clone(), marker.clone()) {
+                .Some(at) => {
+                    let rest_start: u64 = at + marker.len()
+                    if rest_start < line.len() {
+                        let rest: str = line[rest_start..line.len()].clone()
+                        match ds_find_str(rest.clone(), ">") {
+                            .Some(gt) => {
+                                let ustr: str = rest[0..gt].clone()
+                                let lstr: str = rest[gt + 1u64..rest.len()].clone()
+                                let up = ds_parse_u32_trim(ustr)
+                                let lp = ds_parse_u32_trim(lstr)
+                                if up is .Some(used) && lp is .Some(limit) {
+                                    let cand = (used, limit)
+                                    let replace: bool = true
+                                    if best is .Some(old) {
+                                        if old.0 > used || (old.0 == used && old.1 >= limit) {
+                                            replace = false
+                                        }
+                                    }
+                                    if replace {
+                                        best = .Some(cand)
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+            if ds_str_contains(line, "out of SVM stack space") {
+                stack = true
+            }
+            if at_end {
+                break
+            }
+            line_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    (best, stack)
+}
+
+priv fn ds_tree_displaced(tree: NodeTreeData) -> bool {
+    let out_id_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < tree.nodes.len() {
+        if ds_is_output_node(tree.nodes[i].clone()) {
+            out_id_opt = .Some(tree.nodes[i].id)
+        }
+        i = i + 1u64
+    }
+    if out_id_opt is .None {
+        return false
+    }
+    let out_id: u64 = ds_opt_u64(out_id_opt)
+    let li: u64 = 0u64
+    while li < tree.links.len() {
+        if tree.links[li].dst_node == out_id && ds_str_eq_ci(tree.links[li].dst_socket.clone(), "displacement") {
+            return true
+        }
+        li = li + 1u64
+    }
+    false
+}
+
+priv fn ds_warn_for_tree(tree: NodeTreeData, label: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let counts: ClosureCounts = shader_closure_counts(tree.clone())
+    if counts.total > MAX_CLOSURE {
+        let msg: str = "${label} exceeds Cycles' shader closure limit (${counts.total} > ${MAX_CLOSURE} closures): Cycles keeps at most ${MAX_CLOSURE} closures at each shading point and drops the rest, so shading layers can be missing from the image. The limit is compiled into upstream Cycles' render kernels; no scene or Baku setting raises it. ${ds_closure_fix}"
+        out.push(msg)
+    }
+    let slots: u64 = shader_stack_slots(tree.clone())
+    if std.u64.saturating_add(slots, NODE_TEMPORARIES) > SVM_STACK_SIZE {
+        let part: str = if ds_tree_displaced(tree) {
+            " (when only its displacement or bump overflows, Cycles skips that part instead)"
+        } else {
+            ""
+        }
+        let msg: str = "${label} exceeds Cycles' shader stack (SVM stack > ${SVM_STACK_SIZE} slots): Cycles skips shading and renders the surface black${part}. The limit is compiled into upstream Cycles' render kernels; no scene or Baku setting raises it. ${ds_stack_fix}"
+        out.push(msg)
+    }
+    out
+}
+
+pub fn NativeEngine.shader_limit_warnings(e: NativeEngine) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < e.doc.materials.len() {
+        let m = e.doc.materials[i].clone()
+        if m.use_nodes || m.node_tree.nodes.len() > 0u64 || m.node_tree.links.len() > 0u64 {
+            let label: str = "Material '${m.name}'"
+            let ws = ds_warn_for_tree(m.node_tree.clone(), label)
+            let k: u64 = 0u64
+            while k < ws.len() {
+                ds_vec_push_unique(mut out, ws[k].clone())
+                k = k + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    let widx: u64 = 0u64
+    while widx < e.doc.worlds.len() {
+        let w = e.doc.worlds[widx].clone()
+        if w.use_nodes || w.node_tree.nodes.len() > 0u64 || w.node_tree.links.len() > 0u64 {
+            let ws = ds_warn_for_tree(w.node_tree.clone(), "The world shader")
+            let k: u64 = 0u64
+            while k < ws.len() {
+                ds_vec_push_unique(mut out, ws[k].clone())
+                k = k + 1u64
+            }
+        }
+        widx = widx + 1u64
+    }
+    let lidx: u64 = 0u64
+    while lidx < e.doc.lights.len() {
+        let l = e.doc.lights[lidx].clone()
+        if l.use_nodes && l.node_tree is .Some(t) {
+            let label: str = if l.name.len() > 0u64 { "The shader of light '${l.name}'" } else { "A light shader" }
+            let ws = ds_warn_for_tree(t.clone(), label)
+            let k: u64 = 0u64
+            while k < ws.len() {
+                ds_vec_push_unique(mut out, ws[k].clone())
+                k = k + 1u64
+            }
+        }
+        lidx = lidx + 1u64
+    }
+    out
+}
+
+pub fn NativeEngine.take_shader_limit_warnings(mut e: NativeEngine) -> Vec<str> {
+    let out: Vec<str> = shader_limit_warnings(e)
+    let kept = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < e.warnings_list.len() {
+        if !ds_str_contains(e.warnings_list[i].clone(), "Cycles' shader") {
+            kept.push(e.warnings_list[i].clone())
+        }
+        i = i + 1u64
+    }
+    e.warnings_list = kept
+    out
+}
+
+pub fn NativeEngine.remote_shader_limit_warnings(e: NativeEngine, worker: str) -> Vec<str> {
+    shader_limit_warnings(e)
+}
+
+priv fn ds_image_is_float(path: str, name: str, bytes: Vec<u8>) -> bool {
+    if bytes.len() >= 4u64 {
+        if bytes[0] == 0x76u8 && bytes[1] == 0x2fu8 && bytes[2] == 0x31u8 && bytes[3] == 0x01u8 {
+            return true
+        }
+    }
+    let mag: str = "#?RADIANCE"
+    if bytes.len() >= mag.len() {
+        let ok: bool = true
+        let i: u64 = 0u64
+        while i < mag.len() {
+            if bytes[i] != mag.byte(i) {
+                ok = false
+            }
+            i = i + 1u64
+        }
+        if ok {
+            return true
+        }
+    }
+    let mag2: str = "#?RGBE"
+    if bytes.len() >= mag2.len() {
+        let ok: bool = true
+        let i: u64 = 0u64
+        while i < mag2.len() {
+            if bytes[i] != mag2.byte(i) {
+                ok = false
+            }
+            i = i + 1u64
+        }
+        if ok {
+            return true
+        }
+    }
+    if ds_ends_with_ci(path.clone(), ".exr") || ds_ends_with_ci(path, ".hdr") {
+        return true
+    }
+    if ds_ends_with_ci(name.clone(), ".exr") || ds_ends_with_ci(name, ".hdr") {
+        return true
+    }
+    false
+}
+
+priv fn ds_find_image_idx(e: NativeEngine, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.images.len() {
+        if e.doc.images[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn ds_find_text_idx(e: NativeEngine, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < e.doc.texts.len() {
+        if e.doc.texts[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn NativeEngine.create_packed_image(mut e: NativeEngine, name: str, filepath: str, bytes: [u8]) -> Result<Handle, ShimError> {
+    let existing = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < e.doc.images.len() {
+        existing.push(e.doc.images[i].name.clone())
+        i = i + 1u64
+    }
+    let unique: str = ds_unique_name(existing, name)
+    let id: u64 = ds_alloc_id(mut e)
+    let img = ImageData.new(id, unique.clone(), filepath)
+    img.packed = true
+    img.packed_bytes = ds_vec_u8(bytes)
+    img.source = if filepath.len() > 0u64 { "FILE" } else { "GENERATED" }
+    img.is_float = ds_image_is_float(filepath, unique.clone(), img.packed_bytes.clone())
+    if img.is_float {
+        img.colorspace = "Linear Rec.709"
+        img.alpha_mode = "CHANNEL_PACKED"
+        if ds_ends_with_ci(filepath, ".hdr") || ds_ends_with_ci(unique, ".hdr") {
+            img.file_format = "HDR"
+        } else {
+            img.file_format = "OPEN_EXR"
+        }
+    }
+    e.doc.images.push(img)
+    ds_touch(mut e)
+    .Ok(ds_make_handle(id, Kind.Image, 0u64))
+}
+
+pub fn NativeEngine.create_text(mut e: NativeEngine, name: str, body: str) -> Result<Handle, ShimError> {
+    let i: u64 = 0u64
+    while i < body.len() {
+        if body.byte(i) == 0u8 {
+            return .Err(ShimError.invalid("text contains NUL"))
+        }
+        i = i + 1u64
+    }
+    let existing = Vec.new<str>()
+    let k: u64 = 0u64
+    while k < e.doc.texts.len() {
+        existing.push(e.doc.texts[k].name.clone())
+        k = k + 1u64
+    }
+    let unique: str = ds_unique_name(existing, name)
+    let id: u64 = ds_alloc_id(mut e)
+    let text = TextData.new(id, unique, body)
+    e.doc.texts.push(text)
+    ds_touch(mut e)
+    .Ok(ds_make_handle(id, Kind.Text, 0u64))
+}
+
+pub fn NativeEngine.text_string(e: NativeEngine, text: Handle) -> Result<str, ShimError> {
+    if text.kind != Kind.Text {
+        return .Err(ShimError.invalid("expected a Text"))
+    }
+    let ti_opt = ds_find_text_idx(e, text.id)
+    if ti_opt is .None {
+        return .Err(ShimError.missing("text"))
+    }
+    let ti: u64 = ds_opt_u64(ti_opt)
+    .Ok(e.doc.texts[ti].content.clone())
+}
+
+pub fn NativeEngine.image_filepath(e: NativeEngine, image: Handle) -> Result<str, ShimError> {
+    if image.kind != Kind.Image {
+        return .Err(ShimError.invalid("expected an Image"))
+    }
+    let ii_opt = ds_find_image_idx(e, image.id)
+    if ii_opt is .None {
+        return .Err(ShimError.missing("image"))
+    }
+    let ii: u64 = ds_opt_u64(ii_opt)
+    .Ok(e.doc.images[ii].filepath.clone())
+}
+
+pub fn NativeEngine.set_image_filepath(mut e: NativeEngine, image: Handle, path: str) -> Result<(), ShimError> {
+    if image.kind != Kind.Image {
+        return .Err(ShimError.invalid("expected an Image"))
+    }
+    let ii_opt = ds_find_image_idx(e, image.id)
+    if ii_opt is .None {
+        return .Err(ShimError.missing("image"))
+    }
+    let ii: u64 = ds_opt_u64(ii_opt)
+    let generated: bool = e.doc.images[ii].source == "GENERATED"
+    e.doc.images[ii].filepath = path.clone()
+    if generated && path.len() > 0u64 {
+        e.doc.images[ii].source = "FILE"
+    }
+    ds_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.image_is_float(e: NativeEngine, image: Handle) -> bool {
+    if image.kind != Kind.Image {
+        return false
+    }
+    let ii_opt = ds_find_image_idx(e, image.id)
+    if ii_opt is .None {
+        return false
+    }
+    let ii: u64 = ds_opt_u64(ii_opt)
+    let img = e.doc.images[ii].clone()
+    if img.is_float {
+        return true
+    }
+    if img.file_format == "OPEN_EXR" || img.file_format == "HDR" || img.file_format == "OPEN_EXR_MULTILAYER" {
+        return true
+    }
+    ds_image_is_float(img.filepath, img.name, img.packed_bytes)
+}
+
+pub fn NativeEngine.image_is_dirty(e: NativeEngine, image: Handle) -> bool {
+    if image.kind != Kind.Image {
+        return false
+    }
+    match ds_find_image_idx(e, image.id) {
+        .Some(ii) => e.doc.images[ii].dirty
+        .None => false
+    }
+}
+
+pub fn NativeEngine.image_is_ephemeral_packed(e: NativeEngine, image: Handle) -> bool {
+    if image.kind != Kind.Image {
+        return false
+    }
+    match ds_find_image_idx(e, image.id) {
+        .Some(ii) => e.doc.images[ii].was_unpacked
+        .None => false
+    }
+}
+
+pub fn NativeEngine.image_packed_bytes(e: NativeEngine, image: Handle) -> Result<Option<Vec<u8>>, ShimError> {
+    if image.kind != Kind.Image {
+        return .Err(ShimError.invalid("expected an Image"))
+    }
+    let ii_opt = ds_find_image_idx(e, image.id)
+    if ii_opt is .None {
+        return .Err(ShimError.missing("image"))
+    }
+    let ii: u64 = ds_opt_u64(ii_opt)
+    let img = e.doc.images[ii].clone()
+    if img.packed_bytes.len() > 0u64 {
+        return .Ok(.Some(img.packed_bytes))
+    }
+    .Ok(.None)
+}
+
+pub fn NativeEngine.set_image_packed_bytes(mut e: NativeEngine, image: Handle, bytes: [u8]) -> Result<(), ShimError> {
+    if image.kind != Kind.Image {
+        return .Err(ShimError.invalid("expected an Image"))
+    }
+    let ii_opt = ds_find_image_idx(e, image.id)
+    if ii_opt is .None {
+        return .Err(ShimError.missing("image"))
+    }
+    let ii: u64 = ds_opt_u64(ii_opt)
+    let pb = ds_vec_u8(bytes)
+    let fp: str = e.doc.images[ii].filepath.clone()
+    let nm: str = e.doc.images[ii].name.clone()
+    let is_f: bool = ds_image_is_float(fp, nm, pb.clone())
+    e.doc.images[ii].packed = true
+    e.doc.images[ii].packed_bytes = pb
+    e.doc.images[ii].pixels = .None
+    if is_f {
+        e.doc.images[ii].is_float = true
+    }
+    ds_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.image_pixels(e: NativeEngine, image: Handle) -> Result<ImagePixels, ShimError> {
+    if image.kind != Kind.Image {
+        return .Err(ShimError.invalid("expected an Image"))
+    }
+    let ii_opt = ds_find_image_idx(e, image.id)
+    if ii_opt is .None {
+        return .Err(ShimError.missing("image"))
+    }
+    let ii: u64 = ds_opt_u64(ii_opt)
+    let img = e.doc.images[ii].clone()
+    if img.pixels is .Some(p) {
+        return .Ok(p.clone())
+    }
+    if img.packed_bytes.len() > 0u64 || img.packed {
+        return .Err(ShimError.unsupported("decode via ImagingSvc"))
+    }
+    .Err(ShimError.missing("image has no packed or readable pixels"))
+}
+
+pub fn NativeEngine.set_image_pixels(mut e: NativeEngine, image: Handle, pixels: ImagePixels) -> Result<(), ShimError> {
+    e.set_image_pixels_as(image, pixels, "PNG")
+}
+
+pub fn NativeEngine.set_image_pixels_as(mut e: NativeEngine, image: Handle, pixels: ImagePixels, format: str) -> Result<(), ShimError> {
+    if image.kind != Kind.Image {
+        return .Err(ShimError.invalid("expected an Image"))
+    }
+    let ii_opt = ds_find_image_idx(e, image.id)
+    if ii_opt is .None {
+        return .Err(ShimError.missing("image"))
+    }
+    let ii: u64 = ds_opt_u64(ii_opt)
+    let w: u64 = pixels.width.to_u64()
+    let h: u64 = pixels.height.to_u64()
+    if w != 0u64 && h > std.u64.MAX / w {
+        return .Err(ShimError.range("image dimensions overflow"))
+    }
+    let px: u64 = w * h
+    if px != 0u64 && 4u64 > std.u64.MAX / px {
+        return .Err(ShimError.range("image dimensions overflow"))
+    }
+    if px * 4u64 != pixels.rgba.len() {
+        return .Err(ShimError.value("image pixel buffer size mismatch"))
+    }
+    e.doc.images[ii].pixels = .Some(pixels.clone())
+    e.doc.images[ii].width = pixels.width
+    e.doc.images[ii].height = pixels.height
+    e.doc.images[ii].file_format = format.clone()
+    if format == "OPEN_EXR" || format == "HDR" || format == "OPEN_EXR_MULTILAYER" {
+        e.doc.images[ii].is_float = true
+    }
+    e.doc.images[ii].dirty = true
+    ds_touch(mut e)
+    .Ok(())
+}
+
+pub fn NativeEngine.image_mark_painted(mut e: NativeEngine, image: Handle, was_unpacked: bool) {
+    if image.kind != Kind.Image {
+        return
+    }
+    let ii_opt = ds_find_image_idx(e, image.id)
+    if ii_opt is .None {
+        return
+    }
+    let ii: u64 = ds_opt_u64(ii_opt)
+    e.doc.images[ii].dirty = true
+    if was_unpacked {
+        e.doc.images[ii].was_unpacked = true
+    }
+    ds_touch(mut e)
+}
+
+pub fn NativeEngine.has_dirty_images(e: NativeEngine) -> bool {
+    let i: u64 = 0u64
+    while i < e.doc.images.len() {
+        if e.doc.images[i].dirty {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn NativeEngine.set_volume_filepath(mut e: NativeEngine, volume: Handle, path: str) -> Result<(), ShimError> {
+    if volume.kind != Kind.Volume {
+        return .Err(ShimError.invalid("expected a Volume"))
+    }
+    let vi_opt = ds_find_volume_idx(e, volume.id)
+    if vi_opt is .None {
+        return .Err(ShimError.missing("volume"))
+    }
+    let vi: u64 = ds_opt_u64(vi_opt)
+    e.doc.volumes[vi].filepath = path.clone()
+    ds_touch(mut e)
+    .Ok(())
+}

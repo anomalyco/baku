@@ -183,32 +183,79 @@ const BFLD_V2_WW_LIFETIME_CAP_SENTINEL: u16 = 0xFFFF;
 const BFLD_SPHERE_VERTS: usize = 42;
 const BFLD_SPHERE_TRIS: usize = 80;
 
+fn bfld_v2_f32_plane(vals: &[f32]) -> Vec<u8> {
+    let n = vals.len();
+    let mut out = vec![0u8; n * 4];
+    let mut prev = 0u32;
+    for (i, &v) in vals.iter().enumerate() {
+        let bits = v.to_bits();
+        let x = bits ^ prev;
+        prev = bits;
+        out[i] = (x & 0xFF) as u8;
+        out[n + i] = ((x >> 8) & 0xFF) as u8;
+        out[n * 2 + i] = ((x >> 16) & 0xFF) as u8;
+        out[n * 3 + i] = ((x >> 24) & 0xFF) as u8;
+    }
+    out
+}
+
+fn bfld_v2_push_chunk(out: &mut Vec<u8>, raw: &[u8]) {
+    out.push(0);
+    out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+    out.extend_from_slice(raw);
+}
+
 fn encode_bfluid(frame: u32, positions: &[[f32; 3]], indices: &[u32]) -> Vec<u8> {
+    let n = positions.len();
+    let m = indices.len();
+    assert!(m % 3 == 0, "BFLD v2 index count must be a multiple of 3");
     let mut out = Vec::new();
     out.extend_from_slice(b"BFLD");
-    push_u32(&mut out, 1);
+    push_u32(&mut out, 2);
     push_u32(&mut out, frame);
-    push_u32(&mut out, positions.len() as u32);
-    push_u32(&mut out, indices.len() as u32);
+    push_u32(&mut out, n as u32);
+    push_u32(&mut out, m as u32);
     push_u32(&mut out, 0);
-    for p in positions {
-        for c in p {
-            push_f32(&mut out, *c);
-        }
+    push_u32(&mut out, 0);
+    push_u32(&mut out, 0);
+    for v in [0.0f32, 0.0, 0.0] {
+        push_f32(&mut out, v);
     }
-    for _ in positions {
-        push_f32(&mut out, 0.0);
-        push_f32(&mut out, 0.0);
-        push_f32(&mut out, 1.0);
+    for v in [0.0f32, 0.0, 0.0, 1.0] {
+        push_f32(&mut out, v);
     }
-    for _ in positions {
-        push_f32(&mut out, 0.0);
-        push_f32(&mut out, 0.0);
-        push_f32(&mut out, -0.25);
+    push_u32(&mut out, 0);
+    assert_eq!(out.len(), BFLD_V2_PREFIX_LEN);
+    out.extend_from_slice(&[0u8; 32]);
+    assert_eq!(out.len(), BFLD_V2_HEADER_LEN);
+    for axis in 0..3 {
+        let vals: Vec<f32> = positions.iter().map(|p| p[axis]).collect();
+        let raw = bfld_v2_f32_plane(&vals);
+        bfld_v2_push_chunk(&mut out, &raw);
     }
-    for idx in indices {
-        push_u32(&mut out, *idx);
+    for axis in 0..3 {
+        let vals: Vec<f32> = vec![if axis == 2 { 1.0 } else { 0.0 }; n];
+        let raw = bfld_v2_f32_plane(&vals);
+        bfld_v2_push_chunk(&mut out, &raw);
     }
+    for axis in 0..3 {
+        let vals: Vec<f32> = vec![if axis == 2 { -0.25 } else { 0.0 }; n];
+        let raw = bfld_v2_f32_plane(&vals);
+        bfld_v2_push_chunk(&mut out, &raw);
+    }
+    if m > 0 {
+        assert_eq!(indices, &[0u32, 1, 2][..], "synthetic BFLD fixture encodes one triangle");
+        let mut meshopt = vec![0xE0u8, 0xFEu8, 0x00u8];
+        meshopt.extend_from_slice(&[0u8; 16]);
+        assert_eq!(meshopt.len(), 19);
+        out.extend_from_slice(&(meshopt.len() as u64).to_le_bytes());
+        bfld_v2_push_chunk(&mut out, &meshopt);
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&out[..BFLD_V2_PREFIX_LEN]);
+    hasher.update(&out[BFLD_V2_HEADER_LEN..]);
+    let digest = hasher.finalize();
+    out[BFLD_V2_PREFIX_LEN..BFLD_V2_HEADER_LEN].copy_from_slice(digest.as_bytes());
     out
 }
 

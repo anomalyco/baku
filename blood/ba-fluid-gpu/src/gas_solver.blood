@@ -1,0 +1,1287 @@
+namespace ba_fluid_gpu.gas_solver
+
+// EmberGen-class sparse 3D GPU smoke, fire and explosion solver on the Blood
+// graphics dispatch substrate. The caller owns the shared linear GpuContext,
+// so multiple fluid solvers share one Runner, kernel cache and VRAM namespace.
+
+priv const GAS_WORKGROUP_SIZE: u32 = 128u32
+priv const GRID_WORKGROUP_SIZE: u32 = 64u32
+priv const BRICK_AXIS: u32 = ba_fluid_gpu.BRICK_DIM
+
+priv const GAS_REST_DENSITY_KG_M3: f32 = 1.2f32
+priv const GAS_ACTIVE_THRESHOLD: f32 = 1.0e-4f32
+priv const GAS_HOT_TEMP_K: f32 = 315.0f32
+priv const MAX_TEMP_K: f32 = 8000.0f32
+
+priv const MIN_STORAGE_BUFFERS: u32 = 8u32
+priv const COUNTER_OVERFLOW_ACTIVE_BRICKS: u32 = 4u32
+priv const COUNTER_MAX_TEMP: u64 = 6u64
+priv const COUNTERS_WORDS: u64 = 8u64
+priv const DISPATCH_ARGS_WORDS: u64 = 4u64
+
+priv const FNV_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const FNV_PRIME: u64 = 0x00000100000001b3u64
+
+/// Per-frame timing and occupancy reported by GpuGasSolver.step_frame.
+@derive(Copy, Eq, Show)
+pub struct GasStepStats {
+    pub substeps: u32 = 0u32
+    pub active_bricks: u32 = 0u32
+    pub max_temp_k: f32 = 0.0f32
+    pub step_ms: f64 = 0.0f64
+}
+
+pub fn GasStepStats.default() -> GasStepStats {
+    GasStepStats {}
+}
+
+/// Zero-readback live VRAM handles of the gas solver for GPU-resident consumers.
+pub struct GasVramOutputs {
+    pub scalars: ba_fluid_gpu.GpuBuf
+    pub velocity: ba_fluid_gpu.GpuBuf
+    pub pressure: ba_fluid_gpu.GpuBuf
+    pub expansion: ba_fluid_gpu.GpuBuf
+    pub obs_sdf: ba_fluid_gpu.GpuBuf
+    pub active_bricks: ba_fluid_gpu.GpuBuf
+    pub active_brick_count: u32
+    pub resolution: [u32; 3]
+    pub domain_min: [f32; 3]
+    pub voxel_size: f32
+}
+
+@derive(Copy, Eq, Show)
+priv struct SubstepDesc {
+    priv frame: u32
+    priv substep: u32
+    priv time_s: f32
+    priv dt: f32
+}
+
+/// EmberGen-class GPU gas / smoke / fire / explosion solver.
+pub struct GpuGasSolver {
+    priv scope: str
+    priv domain: ba_fluid_gpu.config.DomainConfig
+    priv gas: ba_fluid_gpu.config.GasConfig
+    priv dims: [u32; 3]
+    priv cells: u32
+    priv dx: f32
+    priv inv_dx: f32
+    priv brick_dims: [u32; 3]
+    priv total_brick_count: u32
+    priv max_active_bricks: u32
+    priv dispatch: (u32, u32, u32)
+    priv aux_dispatch: (u32, u32, u32)
+    priv brick_dispatch: (u32, u32, u32)
+    priv lattice_dispatch: (u32, u32, u32)
+    priv closed_mask: u32
+    priv open_mask: u32
+    priv vel: [ba_fluid_gpu.GpuBuf; 2]
+    priv scalars: [ba_fluid_gpu.GpuBuf; 2]
+    priv pressure: ba_fluid_gpu.GpuBuf
+    priv divergence: ba_fluid_gpu.GpuBuf
+    priv expansion: ba_fluid_gpu.GpuBuf
+    priv obs_sdf: ba_fluid_gpu.GpuBuf
+    priv obs_vel: ba_fluid_gpu.GpuBuf
+    priv brick_flags: ba_fluid_gpu.GpuBuf
+    priv page_table: ba_fluid_gpu.GpuBuf
+    priv active_bricks_buf: ba_fluid_gpu.GpuBuf
+    priv counters: ba_fluid_gpu.GpuBuf
+    priv dispatch_args: ba_fluid_gpu.GpuBuf
+    priv emitters: ba_fluid_gpu.GpuBuf
+    priv emitter_capacity: u32
+    priv emitter_count: u32
+    priv collider_prims: ba_fluid_gpu.GpuBuf
+    priv collider_capacity: u32
+    priv collider_count: u32
+    priv collider_signature: u64
+    priv colliders_dirty: bool
+    priv cpu_band: bool
+    priv vel_front: u64
+    priv scal_front: u64
+    priv pressure_initialized: bool
+    priv last_frame_index: u32
+    priv last_active_bricks: u32
+    priv last_max_temp_k: f32
+    priv last_step_ms_value: f64
+}
+
+// ---------------------------------------------------------------------------
+// Shared data-type helpers (extend ba_fluid_gpu.GasVolumeFrame)
+// ---------------------------------------------------------------------------
+
+pub fn gas_volume_frame_brick(f: ba_fluid_gpu.GasVolumeFrame, coord: [u32; 3]) -> Option<ba_fluid_gpu.GasBrickData> {
+    for b in f.active_bricks {
+        if b.brick_coord[0] == coord[0] && b.brick_coord[1] == coord[1] && b.brick_coord[2] == coord[2] {
+            return .Some(b.clone())
+        }
+    }
+    .None
+}
+
+pub fn gas_volume_frame_voxel_center(f: ba_fluid_gpu.GasVolumeFrame, brick_coord: [u32; 3], local: [u32; 3]) -> [f32; 3] {
+    let cx = brick_coord[0] * BRICK_AXIS + local[0]
+    let cy = brick_coord[1] * BRICK_AXIS + local[1]
+    let cz = brick_coord[2] * BRICK_AXIS + local[2]
+    [
+        f.domain_min[0] + (cx.to_f32() + 0.5f32) * f.voxel_size,
+        f.domain_min[1] + (cy.to_f32() + 0.5f32) * f.voxel_size,
+        f.domain_min[2] + (cz.to_f32() + 0.5f32) * f.voxel_size,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Solver lifecycle and public API
+// ---------------------------------------------------------------------------
+
+pub fn GpuGasSolver.new(mut ctx: ba_fluid_gpu.GpuContext, mut domain: ba_fluid_gpu.config.DomainConfig) -> GpuGasSolver needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    domain.validate()?
+
+    match domain.mode {
+        .Liquid => fail ba_fluid_gpu.err_config("gas solver requires SolverMode.Gas or SolverMode.Coupled")
+        _ => {}
+    }
+
+    let dims = domain.resolution
+    let .Some(cells_u64) = domain.total_cells() else {
+        fail ba_fluid_gpu.err_config("resolution product overflows u64")
+    }
+    if cells_u64 == 0u64 || cells_u64 > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_config("gas grid of $cells_u64 cells does not fit a 32-bit cell index")
+    }
+    let cells = cells_u64.to_u32()
+
+    let dx = domain.voxel_size()
+    if !std.f32.is_finite(dx) || dx <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("voxel size $dx must be finite and > 0")
+    }
+
+    let summary = ctx.adapter_summary()
+    if summary.max_storage_buffers_per_stage < MIN_STORAGE_BUFFERS {
+        fail ba_fluid_gpu.err_gpu_unavailable("the gas solver needs $MIN_STORAGE_BUFFERS storage buffers per shader stage but adapter '${summary.backend}' only exposes ${summary.max_storage_buffers_per_stage}")
+    }
+
+    let dispatch = ba_fluid_gpu.dispatch_1d(cells_u64, GAS_WORKGROUP_SIZE)?
+    let aux_dispatch = ba_fluid_gpu.dispatch_1d(cells_u64, GRID_WORKGROUP_SIZE)?
+    let max_substeps = if domain.max_substeps > 0u32 { domain.max_substeps } else { 1u32 }
+
+    let brick_dims = domain.brick_dims()
+    let bx = brick_dims[0].to_u64()
+    let by = brick_dims[1].to_u64()
+    let bz = brick_dims[2].to_u64()
+    let bxy = mul_u64_config(bx, by, "brick grid overflows u64")?
+    let total_bricks_u64 = mul_u64_config(bxy, bz, "brick grid overflows u64")?
+    if total_bricks_u64 == 0u64 || total_bricks_u64 > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_config("brick grid of $total_bricks_u64 bricks does not fit a 32-bit index")
+    }
+    let total_bricks = total_bricks_u64.to_u32()
+    let brick_dispatch = ba_fluid_gpu.dispatch_1d(total_bricks_u64, GRID_WORKGROUP_SIZE)?
+
+    let lx0 = ba_fluid_gpu.div_ceil_u32(dims[0], GRID_WORKGROUP_SIZE)
+    let lx = if lx0 < 1u32 { 1u32 } else { lx0 }
+    let ly = if dims[1] < 1u32 { 1u32 } else { dims[1] }
+    let lz = if dims[2] < 1u32 { 1u32 } else { dims[2] }
+    let lattice_dispatch = (lx, ly, lz)
+
+    let max_dim = summary.max_compute_workgroups_per_dim
+    check_dispatch_limits(dispatch, max_dim, "gas")?
+    check_dispatch_limits(aux_dispatch, max_dim, "gas auxiliary")?
+    check_dispatch_limits(brick_dispatch, max_dim, "gas brick")?
+    check_dispatch_limits(lattice_dispatch, max_dim, "gas collider")?
+
+    let requested_bricks = if domain.memory_budget.max_sparse_bricks > 0u32 {
+        domain.memory_budget.max_sparse_bricks.to_u64()
+    } else {
+        total_bricks_u64
+    }
+    let limited_bricks = if requested_bricks < 1u64 { 1u64 } else if requested_bricks > total_bricks_u64 { total_bricks_u64 } else { requested_bricks }
+    let max_active_bricks = limited_bricks.to_u32()
+
+    let cell_vec4_bytes = cells_u64 * 16u64
+    let f32_bytes = cells_u64 * 4u64
+    if cell_vec4_bytes > summary.max_storage_buffer_binding_size {
+        let hint = ba_fluid_gpu.config.format_min_cell_hint(domain.domain_min, domain.domain_max, 16u64, summary.max_storage_buffer_binding_size, false)
+        fail ba_fluid_gpu.err_config("a $cell_vec4_bytes-byte gas field exceeds the adapter's ${summary.max_storage_buffer_binding_size}-byte max_storage_buffer_binding_size; $hint")
+    }
+    if cell_vec4_bytes > summary.max_buffer_size {
+        let hint = ba_fluid_gpu.config.format_min_cell_hint(domain.domain_min, domain.domain_max, 16u64, summary.max_buffer_size, false)
+        fail ba_fluid_gpu.err_config("a $cell_vec4_bytes-byte gas field exceeds the adapter's ${summary.max_buffer_size}-byte max_buffer_size; $hint")
+    }
+
+    let emitter_bytes = ba_fluid_gpu.GPU_GAS_EMITTER_BYTES
+    let collider_bytes = ba_fluid_gpu.GPU_COLLIDER_PRIM_BYTES
+    let uniform_bytes = max_substeps.to_u64().saturating_mul(4u64).saturating_add(3u64).saturating_mul(256u64)
+    let resident0 = cell_vec4_bytes.saturating_mul(6u64)
+    let resident1 = resident0.saturating_add(f32_bytes.saturating_mul(3u64))
+    let resident2 = resident1.saturating_add(total_bricks_u64.saturating_mul(8u64))
+    let resident3 = resident2.saturating_add(max_active_bricks.to_u64().saturating_mul(4u64))
+    let resident4 = resident3.saturating_add(ba_fluid_gpu.GPU_COUNTERS_BYTES)
+    let resident5 = resident4.saturating_add(16u64)
+    let resident6 = resident5.saturating_add(uniform_bytes)
+    let resident7 = resident6.saturating_add(emitter_bytes)
+    let resident_bytes = resident7.saturating_add(collider_bytes)
+    if uniform_bytes > summary.max_buffer_size {
+        fail ba_fluid_gpu.err_config("gas uniform slab needs $uniform_bytes bytes but the adapter allows ${summary.max_buffer_size}")
+    }
+    let budget = if domain.memory_budget.is_auto() { std.u64.MAX } else { domain.memory_budget.max_vram_bytes }
+    if resident_bytes > budget {
+        fail ba_fluid_gpu.err_budget(resident_bytes, budget, "gas solver grid ($cells cells)")
+    }
+
+    let scope = ctx.alloc_scope("gas_solver")
+
+    let vel_a = ctx.alloc_buf(scope, "gas velocity A", cell_vec4_bytes)?
+    let vel_b = ctx.alloc_buf(scope, "gas velocity B", cell_vec4_bytes)?
+    let scalars_a = ctx.alloc_buf(scope, "gas scalars A", cell_vec4_bytes)?
+    let scalars_b = ctx.alloc_buf(scope, "gas scalars B", cell_vec4_bytes)?
+    let pressure = ctx.alloc_buf(scope, "gas pressure", f32_bytes)?
+    let divergence = ctx.alloc_buf(scope, "gas divergence", f32_bytes)?
+    let expansion = ctx.alloc_buf(scope, "gas expansion", f32_bytes)?
+    let obs_sdf = ctx.alloc_buf(scope, "gas obstacle sdf", cell_vec4_bytes)?
+    let obs_vel = ctx.alloc_buf(scope, "gas obstacle velocity", cell_vec4_bytes)?
+    let brick_flags = ctx.alloc_buf(scope, "gas brick flags", total_bricks_u64 * 4u64)?
+    let page_table = ctx.alloc_buf(scope, "gas page table", total_bricks_u64 * 4u64)?
+    let active_bricks = ctx.alloc_buf(scope, "gas active bricks", max_active_bricks.to_u64() * 4u64)?
+    let counters = ctx.alloc_buf(scope, "gas counters", ba_fluid_gpu.GPU_COUNTERS_BYTES)?
+    let dispatch_args = ctx.alloc_buf(scope, "gas dispatch args", 16u64, true)?
+    let emitters = ctx.alloc_buf(scope, "gas emitters", emitter_bytes)?
+    let collider_prims = ctx.alloc_buf(scope, "gas collider prims", collider_bytes)?
+
+    let vel: [ba_fluid_gpu.GpuBuf; 2] = [move vel_a, move vel_b]
+    let scalars: [ba_fluid_gpu.GpuBuf; 2] = [move scalars_a, move scalars_b]
+
+    let closed_open = boundary_masks(domain.boundaries)
+    let closed_mask = closed_open.0
+    let open_mask = closed_open.1
+
+    let gas = domain.gas.clone()
+    let inv_dx = 1.0f32 / dx
+    let ambient = gas.ambient_temp_k
+
+    let solver = GpuGasSolver {
+        scope: move scope,
+        domain: domain.clone(),
+        gas: move gas,
+        dims: dims,
+        cells: cells,
+        dx: dx,
+        inv_dx: inv_dx,
+        brick_dims: brick_dims,
+        total_brick_count: total_bricks,
+        max_active_bricks: max_active_bricks,
+        dispatch: dispatch,
+        aux_dispatch: aux_dispatch,
+        brick_dispatch: brick_dispatch,
+        lattice_dispatch: lattice_dispatch,
+        closed_mask: closed_mask,
+        open_mask: open_mask,
+        vel: move vel,
+        scalars: move scalars,
+        pressure: move pressure,
+        divergence: move divergence,
+        expansion: move expansion,
+        obs_sdf: move obs_sdf,
+        obs_vel: move obs_vel,
+        brick_flags: move brick_flags,
+        page_table: move page_table,
+        active_bricks_buf: move active_bricks,
+        counters: move counters,
+        dispatch_args: move dispatch_args,
+        emitters: move emitters,
+        emitter_capacity: 1u32,
+        emitter_count: 0u32,
+        collider_prims: move collider_prims,
+        collider_capacity: 1u32,
+        collider_count: 0u32,
+        collider_signature: FNV_OFFSET,
+        colliders_dirty: false,
+        cpu_band: false,
+        vel_front: 0u64,
+        scal_front: 0u64,
+        pressure_initialized: false,
+        last_frame_index: 0u32,
+        last_active_bricks: 0u32,
+        last_max_temp_k: ambient,
+        last_step_ms_value: 0.0f64,
+    }
+    ensure_kernels(mut ctx)?
+    solver.reset(mut ctx)?
+    move solver
+}
+
+pub fn GpuGasSolver.config(s: GpuGasSolver) -> ba_fluid_gpu.config.DomainConfig {
+    s.domain.clone()
+}
+
+pub fn GpuGasSolver.resolution(s: GpuGasSolver) -> [u32; 3] {
+    s.dims
+}
+
+pub fn GpuGasSolver.voxel_size(s: GpuGasSolver) -> f32 {
+    s.dx
+}
+
+pub fn GpuGasSolver.active_bricks(s: GpuGasSolver) -> u32 {
+    s.last_active_bricks
+}
+
+pub fn GpuGasSolver.total_bricks(s: GpuGasSolver) -> u32 {
+    s.total_brick_count
+}
+
+pub fn GpuGasSolver.last_frame(s: GpuGasSolver) -> u32 {
+    s.last_frame_index
+}
+
+pub fn GpuGasSolver.last_max_temperature_k(s: GpuGasSolver) -> f32 {
+    s.last_max_temp_k
+}
+
+pub fn GpuGasSolver.last_step_ms(s: GpuGasSolver) -> f64 {
+    s.last_step_ms_value
+}
+
+pub fn GpuGasSolver.vram_outputs(s: GpuGasSolver) -> GasVramOutputs {
+    GasVramOutputs {
+        scalars: s.scalars[s.scal_front].clone(),
+        velocity: s.vel[s.vel_front].clone(),
+        pressure: s.pressure.clone(),
+        expansion: s.expansion.clone(),
+        obs_sdf: s.obs_sdf.clone(),
+        active_bricks: s.active_bricks_buf.clone(),
+        active_brick_count: s.last_active_bricks,
+        resolution: s.dims,
+        domain_min: [s.domain.domain_min[0], s.domain.domain_min[1], s.domain.domain_min[2]],
+        voxel_size: s.dx,
+    }
+}
+
+pub fn GpuGasSolver.destroy(mut s: GpuGasSolver, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } {
+    ctx.free_scope(s.scope)
+}
+
+/// Clears every field and drops all uploaded colliders.
+pub fn GpuGasSolver.reset(mut s: GpuGasSolver, mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let collider_k = ctx.ensure_kernel("collider_sdf", "voxelize_colliders")?
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    batch.fill(mut ctx, s.vel[0], 0u32)?
+    batch.fill(mut ctx, s.vel[1], 0u32)?
+    batch.fill(mut ctx, s.scalars[0], 0u32)?
+    batch.fill(mut ctx, s.scalars[1], 0u32)?
+    batch.fill(mut ctx, s.pressure, 0u32)?
+    batch.fill(mut ctx, s.divergence, 0u32)?
+    batch.fill(mut ctx, s.expansion, 0u32)?
+    batch.fill(mut ctx, s.obs_vel, 0u32)?
+    batch.fill(mut ctx, s.brick_flags, 0u32)?
+    batch.fill(mut ctx, s.page_table, 0u32)?
+    batch.fill(mut ctx, s.counters, 0u32)?
+    batch.fill(mut ctx, s.dispatch_args, 0u32)?
+
+    s.cpu_band = false
+    let params = s.collider_params_words(0u32)
+    batch.dispatch(
+        mut ctx,
+        collider_k,
+        s.lattice_dispatch,
+        [
+            ba_fluid_gpu.bind_ro_u(0u32, s.collider_prims),
+            ba_fluid_gpu.bind_rw_f(0u32, s.obs_sdf),
+            ba_fluid_gpu.bind_rw_u(0u32, s.obs_vel),
+        ],
+        move params,
+    )?
+    batch.flush(mut ctx)?
+
+    s.vel_front = 0u64
+    s.scal_front = 0u64
+    s.pressure_initialized = false
+    s.collider_count = 0u32
+    s.collider_signature = FNV_OFFSET
+    s.colliders_dirty = false
+    s.cpu_band = false
+    s.emitter_count = 0u32
+    s.last_frame_index = 0u32
+    s.last_active_bricks = 0u32
+    s.last_max_temp_k = s.gas.ambient_temp_k
+    s.last_step_ms_value = 0.0f64
+}
+
+/// Uploads (or removes) the obstacle set.
+pub fn GpuGasSolver.upload_colliders(mut s: GpuGasSolver, mut ctx: ba_fluid_gpu.GpuContext, colliders: [ba_fluid_gpu.collider.Collider]) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let prims = pack_colliders(colliders)?
+    let needed = if prims.len() < 1u64 { 1u64 } else { prims.len() }
+    if needed > s.collider_capacity.to_u64() {
+        let stride = ba_fluid_gpu.GPU_COLLIDER_PRIM_BYTES
+        let max_bytes = ctx.storage_limit()
+        let max_count = ba_fluid_gpu.min_u64(max_bytes / stride, std.u32.MAX.to_u64())
+        if needed > max_count {
+            fail ba_fluid_gpu.err_budget(needed.saturating_mul(stride), max_bytes, "gas collider primitives exceed GPU adapter limit")
+        }
+        let floor = if needed > ba_fluid_gpu.INITIAL_GAS_COLLIDERS { needed } else { ba_fluid_gpu.INITIAL_GAS_COLLIDERS }
+        let capacity = grow_power_of_two_down(needed, floor, max_count)
+        let capacity_bytes = capacity * stride
+        let new_buf = ctx.alloc_buf(s.scope, "gas collider prims", capacity_bytes)?
+        ctx.free_buf(s.collider_prims)
+        s.collider_prims = move new_buf
+        s.collider_capacity = capacity.to_u32()
+    }
+    let prim_count = prims.len().to_u32()
+    let words = Vec.with_capacity<u32>(prims.len().saturating_mul(32u64) + 32u64)
+    if prims.is_empty() {
+        let i = 0u64
+        while i < 32u64 {
+            words.push(0u32)
+            i += 1u64
+        }
+    } else {
+        for prim in prims {
+            prim.push_words(mut words)
+        }
+    }
+    ctx.write_range(s.collider_prims, 0u64, words.view_of())?
+    s.collider_count = prim_count
+
+    s.cpu_band = false
+    if has_triangle_mesh(colliders) {
+        let band = ba_fluid_gpu.collider.voxelize_triangle_meshes_cpu(s.domain, colliders)
+        let sdf = band.0
+        let velocity = band.1
+        let any_mesh = band.2
+        let band_valid = any_mesh && sdf.len() == s.cells.to_u64() && velocity.len() == s.cells.to_u64()
+        if band_valid {
+            let sdf_words = Vec.with_capacity<u32>(sdf.len().saturating_mul(4u64))
+            for v in sdf {
+                ba_fluid_gpu.push_f32x4_words(mut sdf_words, v)
+            }
+            ctx.write_range(s.obs_sdf, 0u64, sdf_words.view_of())?
+            let vel_words = Vec.with_capacity<u32>(velocity.len().saturating_mul(4u64))
+            for v in velocity {
+                ba_fluid_gpu.push_f32x4_words(mut vel_words, v)
+            }
+            ctx.write_range(s.obs_vel, 0u64, vel_words.view_of())?
+        }
+        s.cpu_band = band_valid
+    }
+    s.collider_signature = collider_signature(colliders)
+    s.colliders_dirty = true
+}
+
+/// Advances the simulation by one frame.
+pub fn GpuGasSolver.step_frame(
+    mut s: GpuGasSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame_index: u32,
+    time_s: f32,
+    emitters: [ba_fluid_gpu.emitter.GasEmitter],
+    colliders: [ba_fluid_gpu.collider.Collider],
+) -> GasStepStats needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let started = std.perf.now_ns()
+    if !std.f32.is_finite(time_s) {
+        fail ba_fluid_gpu.err_config("time_s=$time_s must be finite")
+    }
+    if collider_signature(colliders) != s.collider_signature {
+        s.upload_colliders(mut ctx, colliders)?
+    }
+
+    let packed = pack_emitters(emitters, frame_index, s.domain.seed)?
+    s.write_emitters(mut ctx, packed.view_of())?
+
+    let frame_dt = s.domain.frame_dt()
+    if !std.f32.is_finite(frame_dt) || frame_dt <= 0.0f32 {
+        fail ba_fluid_gpu.err_config("frame delta $frame_dt must be finite and > 0")
+    }
+    let substeps = s.substep_count(frame_dt)
+    let dt = frame_dt / substeps.to_f32()
+
+    ctx.write_range(s.counters, COUNTER_MAX_TEMP * 4u64, [0u32])?
+
+    let emit_k = ctx.ensure_kernel("gas_advect", "gas_emit_and_forces")?
+    let vort_k = ctx.ensure_kernel("gas_advect", "gas_vorticity")?
+    let adv_k = if s.gas.maccormack {
+        ctx.ensure_kernel("gas_advect", "gas_advect_maccormack")?
+    } else {
+        ctx.ensure_kernel("gas_advect", "gas_advect_forward")?
+    }
+    let div_k = ctx.ensure_kernel("pressure_solve", "compute_divergence")?
+    let sor_red_k = ctx.ensure_kernel("pressure_solve", "pressure_sor_red")?
+    let sor_black_k = ctx.ensure_kernel("pressure_solve", "pressure_sor_black")?
+    let sub_k = ctx.ensure_kernel("pressure_solve", "subtract_pressure_gradient")?
+    let collider_k = ctx.ensure_kernel("collider_sdf", "voxelize_colliders")?
+    let sparse_clear_k = ctx.ensure_kernel("sparse_bricks", "clear_bricks")?
+    let sparse_mark_k = ctx.ensure_kernel("sparse_bricks", "mark_gas_bricks")?
+    let sparse_compact_k = ctx.ensure_kernel("sparse_bricks", "compact_bricks")?
+    let sparse_args_k = ctx.ensure_kernel("sparse_bricks", "write_dispatch_args")?
+    let stats_k = ctx.ensure_kernel("gas_frame_statistics", "reduce_max_temperature")?
+
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    let sf = s.scal_front
+    let warm_start = if s.pressure_initialized { 1u32 } else { 0u32 }
+    let vf = s.vel_front
+    let substep = 0u32
+    while substep < substeps {
+        let desc = SubstepDesc {
+            frame: frame_index,
+            substep: substep,
+            time_s: time_s + dt * substep.to_f32(),
+            dt: dt,
+        }
+        let vf_back = 1u64 - vf
+        let sf_back = 1u64 - sf
+
+        if substep == 0u32 && s.colliders_dirty {
+            let cp = s.collider_params_words(s.collider_count)
+            batch.dispatch(
+                mut ctx,
+                collider_k,
+                s.lattice_dispatch,
+                [
+                    ba_fluid_gpu.bind_ro_u(0u32, s.collider_prims),
+                    ba_fluid_gpu.bind_rw_f(0u32, s.obs_sdf),
+                    ba_fluid_gpu.bind_rw_u(0u32, s.obs_vel),
+                ],
+                move cp,
+            )?
+        }
+
+        let gp_emit = s.gas_params_words(desc)
+        batch.dispatch(
+            mut ctx,
+            emit_k,
+            s.dispatch,
+            [
+                ba_fluid_gpu.bind_ro_f(0u32, s.vel[vf]),
+                ba_fluid_gpu.bind_ro_f(1u32, s.scalars[sf]),
+                ba_fluid_gpu.bind_ro_f(2u32, s.obs_sdf),
+                ba_fluid_gpu.bind_ro_u(3u32, s.emitters),
+                ba_fluid_gpu.bind_rw_f(0u32, s.vel[vf_back]),
+                ba_fluid_gpu.bind_rw_f(1u32, s.scalars[sf_back]),
+                ba_fluid_gpu.bind_rw_f(2u32, s.expansion),
+            ],
+            move gp_emit,
+        )?
+
+        let gp_vort = s.gas_params_words(desc)
+        batch.dispatch(
+            mut ctx,
+            vort_k,
+            s.dispatch,
+            [
+                ba_fluid_gpu.bind_ro_f(0u32, s.vel[vf_back]),
+                ba_fluid_gpu.bind_ro_f(2u32, s.obs_sdf),
+                ba_fluid_gpu.bind_rw_f(0u32, s.vel[vf]),
+            ],
+            move gp_vort,
+        )?
+
+        if s.gas.pressure_iters > 0u32 {
+            let p_div = s.pressure_params_words(dt, 0u32, warm_start)
+            batch.dispatch(
+                mut ctx,
+                div_k,
+                s.dispatch,
+                [
+                    ba_fluid_gpu.bind_rw_f(0u32, s.vel[vf]),
+                    ba_fluid_gpu.bind_rw_f(1u32, s.pressure),
+                    ba_fluid_gpu.bind_rw_f(2u32, s.divergence),
+                    ba_fluid_gpu.bind_ro_f(0u32, s.obs_sdf),
+                    ba_fluid_gpu.bind_ro_u(0u32, s.obs_vel),
+                    ba_fluid_gpu.bind_ro_u(1u32, s.expansion),
+                ],
+                move p_div,
+            )?
+            let iter = 0u32
+            while iter < s.gas.pressure_iters {
+                let p_red = s.pressure_params_words(dt, 0u32, warm_start)
+                batch.dispatch(
+                    mut ctx,
+                    sor_red_k,
+                    s.dispatch,
+                    [
+                        ba_fluid_gpu.bind_rw_f(0u32, s.vel[vf]),
+                        ba_fluid_gpu.bind_rw_f(1u32, s.pressure),
+                        ba_fluid_gpu.bind_rw_f(2u32, s.divergence),
+                        ba_fluid_gpu.bind_ro_f(0u32, s.obs_sdf),
+                        ba_fluid_gpu.bind_ro_u(0u32, s.obs_vel),
+                        ba_fluid_gpu.bind_ro_u(1u32, s.expansion),
+                    ],
+                    move p_red,
+                )?
+                let p_black = s.pressure_params_words(dt, 1u32, warm_start)
+                batch.dispatch(
+                    mut ctx,
+                    sor_black_k,
+                    s.dispatch,
+                    [
+                        ba_fluid_gpu.bind_rw_f(0u32, s.vel[vf]),
+                        ba_fluid_gpu.bind_rw_f(1u32, s.pressure),
+                        ba_fluid_gpu.bind_rw_f(2u32, s.divergence),
+                        ba_fluid_gpu.bind_ro_f(0u32, s.obs_sdf),
+                        ba_fluid_gpu.bind_ro_u(0u32, s.obs_vel),
+                        ba_fluid_gpu.bind_ro_u(1u32, s.expansion),
+                    ],
+                    move p_black,
+                )?
+                iter += 1u32
+            }
+            let p_sub = s.pressure_params_words(dt, 0u32, warm_start)
+            batch.dispatch(
+                mut ctx,
+                sub_k,
+                s.dispatch,
+                [
+                    ba_fluid_gpu.bind_rw_f(0u32, s.vel[vf]),
+                    ba_fluid_gpu.bind_rw_f(1u32, s.pressure),
+                    ba_fluid_gpu.bind_rw_f(2u32, s.divergence),
+                    ba_fluid_gpu.bind_ro_f(0u32, s.obs_sdf),
+                    ba_fluid_gpu.bind_ro_u(0u32, s.obs_vel),
+                    ba_fluid_gpu.bind_ro_u(1u32, s.expansion),
+                ],
+                move p_sub,
+            )?
+        }
+
+        let gp_adv = s.gas_params_words(desc)
+        batch.dispatch(
+            mut ctx,
+            adv_k,
+            s.dispatch,
+            [
+                ba_fluid_gpu.bind_ro_f(0u32, s.vel[vf]),
+                ba_fluid_gpu.bind_ro_f(1u32, s.scalars[sf_back]),
+                ba_fluid_gpu.bind_ro_f(2u32, s.obs_sdf),
+                ba_fluid_gpu.bind_rw_f(0u32, s.vel[vf_back]),
+                ba_fluid_gpu.bind_rw_f(1u32, s.scalars[sf]),
+            ],
+            move gp_adv,
+        )?
+
+        if substep + 1u32 == substeps {
+            let sp_clear = s.sparse_params_words()
+            batch.dispatch(
+                mut ctx,
+                sparse_clear_k,
+                s.brick_dispatch,
+                [
+                    ba_fluid_gpu.bind_rw_u(0u32, s.brick_flags),
+                    ba_fluid_gpu.bind_rw_u(1u32, s.page_table),
+                    ba_fluid_gpu.bind_rw_u(3u32, s.counters),
+                ],
+                move sp_clear,
+            )?
+            let sp_mark = s.sparse_params_words()
+            batch.dispatch(
+                mut ctx,
+                sparse_mark_k,
+                s.aux_dispatch,
+                [
+                    ba_fluid_gpu.bind_ro_u(0u32, s.scalars[sf]),
+                    ba_fluid_gpu.bind_rw_u(0u32, s.brick_flags),
+                ],
+                move sp_mark,
+            )?
+            let sp_compact = s.sparse_params_words()
+            batch.dispatch(
+                mut ctx,
+                sparse_compact_k,
+                s.brick_dispatch,
+                [
+                    ba_fluid_gpu.bind_rw_u(0u32, s.brick_flags),
+                    ba_fluid_gpu.bind_rw_u(1u32, s.page_table),
+                    ba_fluid_gpu.bind_rw_u(2u32, s.active_bricks_buf),
+                    ba_fluid_gpu.bind_rw_u(3u32, s.counters),
+                ],
+                move sp_compact,
+            )?
+            let sp_args = s.sparse_params_words()
+            batch.dispatch(
+                mut ctx,
+                sparse_args_k,
+                (1u32, 1u32, 1u32),
+                [
+                    ba_fluid_gpu.bind_rw_u(3u32, s.counters),
+                    ba_fluid_gpu.bind_rw_u(4u32, s.dispatch_args),
+                ],
+                move sp_args,
+            )?
+            let st_params = s.stats_params_words()
+            batch.dispatch(
+                mut ctx,
+                stats_k,
+                s.aux_dispatch,
+                [
+                    ba_fluid_gpu.bind_ro_f(0u32, s.scalars[sf]),
+                    ba_fluid_gpu.bind_rw_u(0u32, s.counters),
+                ],
+                move st_params,
+            )?
+        }
+        vf = 1u64 - vf
+        substep += 1u32
+    }
+    batch.flush(mut ctx)?
+
+    if substeps % 2u32 == 1u32 {
+        s.vel_front = 1u64 - s.vel_front
+    }
+    s.colliders_dirty = false
+    if s.gas.pressure_iters > 0u32 {
+        s.pressure_initialized = true
+    }
+    s.last_frame_index = frame_index
+
+    let counters = s.read_counters(mut ctx)?
+    let active = ba_fluid_gpu.min_u32(counters.active_brick_count, s.max_active_bricks)
+    let reported = std.f32.from_bits(counters.max_speed_fixed)
+    let max_temp = if std.f32.is_finite(reported) && reported > 0.0f32 {
+        ba_fluid_gpu.clamp_f32(reported, s.gas.ambient_temp_k, MAX_TEMP_K)
+    } else {
+        s.gas.ambient_temp_k
+    }
+    s.last_active_bricks = active
+    s.last_max_temp_k = max_temp
+    let elapsed = std.perf.now_ns() - started
+    s.last_step_ms_value = elapsed.to_f64() / 1000000.0f64
+    GasStepStats {
+        substeps: substeps,
+        active_bricks: active,
+        max_temp_k: max_temp,
+        step_ms: s.last_step_ms_value,
+    }
+}
+
+/// Extracts the current gas state as sparse bricks.
+pub fn GpuGasSolver.extract_volume_frame(
+    s: GpuGasSolver,
+    mut ctx: ba_fluid_gpu.GpuContext,
+    frame: u32,
+    threshold: f32,
+) -> ba_fluid_gpu.GasVolumeFrame needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    if !std.f32.is_finite(threshold) || threshold < 0.0f32 {
+        fail ba_fluid_gpu.err_config("extract threshold $threshold must be finite and >= 0")
+    }
+    let counters = s.read_counters(mut ctx)?
+    if (counters.overflow_flags & COUNTER_OVERFLOW_ACTIVE_BRICKS) != 0u32 {
+        fail ba_fluid_gpu.err_overflow("gas sparse bricks", s.max_active_bricks.to_u64().saturating_add(1u64), s.max_active_bricks.to_u64())
+    }
+    let active = ba_fluid_gpu.min_u32(counters.active_brick_count, s.max_active_bricks).to_u64()
+    let volume = ba_fluid_gpu.GasVolumeFrame {
+        frame: frame,
+        resolution: s.dims,
+        domain_min: [s.domain.domain_min[0], s.domain.domain_min[1], s.domain.domain_min[2]],
+        voxel_size: s.dx,
+        active_bricks: Vec.new<ba_fluid_gpu.GasBrickData>(),
+        total_density: 0.0f64,
+        max_temp_k: s.gas.ambient_temp_k,
+        step_ms: s.last_step_ms_value,
+    }
+    if active == 0u64 {
+        return move volume
+    }
+
+    let brick_voxels = ba_fluid_gpu.BRICK_VOXELS.to_u64()
+    let voxels = mul_u64_config(active, brick_voxels, "$active active bricks overflow the host voxel count")?
+    let field_bytes = mul_u64_config(voxels, 16u64, "a $voxels-voxel gather does not fit a 64-bit buffer size")?
+    let summary = ctx.adapter_summary()
+    if field_bytes > summary.max_storage_buffer_binding_size {
+        fail ba_fluid_gpu.err_overflow("gas gather field", field_bytes, summary.max_storage_buffer_binding_size)
+    }
+    if field_bytes > summary.max_buffer_size {
+        fail ba_fluid_gpu.err_overflow("gas gather field", field_bytes, summary.max_buffer_size)
+    }
+
+    let scalars_out = ctx.alloc_buf(s.scope, "gas gather scalars", field_bytes)?
+    let velocity_out = ctx.alloc_buf(s.scope, "gas gather velocity", field_bytes)?
+    let gather_k = ctx.ensure_kernel("gas_brick_gather", "gather_bricks")?
+    let groups = ba_fluid_gpu.dispatch_1d(voxels, GRID_WORKGROUP_SIZE)?
+    let params = s.gather_params_words(active.to_u32())
+    let batch = ba_fluid_gpu.CmdBatch.new()
+    batch.dispatch(
+        mut ctx,
+        gather_k,
+        groups,
+        [
+            ba_fluid_gpu.bind_ro_f(0u32, s.scalars[s.scal_front]),
+            ba_fluid_gpu.bind_ro_f(1u32, s.vel[s.vel_front]),
+            ba_fluid_gpu.bind_ro_u(0u32, s.active_bricks_buf),
+            ba_fluid_gpu.bind_rw_f(0u32, scalars_out),
+            ba_fluid_gpu.bind_rw_f(1u32, velocity_out),
+        ],
+        move params,
+    )?
+    batch.flush(mut ctx)?
+
+    let key_bytes = active * 4u64
+    let keys = ctx.read_range(s.active_bricks_buf, 0u64, key_bytes)?
+    let scalar_words = ctx.read_range(scalars_out, 0u64, field_bytes)?
+    let velocity_words = ctx.read_range(velocity_out, 0u64, field_bytes)?
+    ctx.free_buf(scalars_out)
+    ctx.free_buf(velocity_out)
+    let expected_words = voxels * 4u64
+    if keys.len() != active || scalar_words.len() != expected_words || velocity_words.len() != expected_words {
+        fail ba_fluid_gpu.err_gpu("gas gather read-back returned ${keys.len()} keys / ${scalar_words.len()} scalar words / ${velocity_words.len()} velocity words, expected $active / $expected_words / $expected_words")
+    }
+
+    let ambient = s.gas.ambient_temp_k
+    let dx64 = s.dx.to_f64()
+    let cell_volume = dx64 * dx64 * dx64
+    let total_density = 0.0f64
+    let max_temp_k = ambient
+    let bricks = Vec.with_capacity<ba_fluid_gpu.GasBrickData>(active)
+    let index = 0u64
+    while index < active {
+        let key = keys[index]
+        let coord = [key & 1023u32, (key >> 10u32) & 1023u32, key >> 20u32]
+        let brick = ba_fluid_gpu.GasBrickData.new(coord, ambient)
+        let row_base = index * brick_voxels
+        let voxel = 0u64
+        while voxel < brick_voxels {
+            let base_word = (row_base + voxel) * 4u64
+            let scalar = ba_fluid_gpu.load_f32x4_words(scalar_words.view_of(), base_word)
+            let velocity = ba_fluid_gpu.load_f32x4_words(velocity_words.view_of(), base_word)
+            brick.density[voxel] = std.f32.max(scalar[0], 0.0f32)
+            brick.temperature[voxel] = ba_fluid_gpu.clamp_f32(scalar[1], ambient, MAX_TEMP_K)
+            brick.flame[voxel] = ba_fluid_gpu.clamp_f32(scalar[3], 0.0f32, 4.0f32)
+            brick.velocity[voxel] = [velocity[0], velocity[1], velocity[2]]
+            voxel += 1u64
+        }
+        let di = 0u64
+        while di < brick_voxels {
+            total_density += brick.density[di].to_f64() * cell_volume
+            di += 1u64
+        }
+        let bt = brick_max_temperature_clamped(brick)
+        if bt > max_temp_k {
+            max_temp_k = bt
+        }
+        if brick_is_hot(brick, threshold) {
+            bricks.push(move brick)
+        }
+        index += 1u64
+    }
+    volume.active_bricks = move bricks
+    volume.total_density = total_density
+    volume.max_temp_k = max_temp_k
+    move volume
+}
+
+// ---------------------------------------------------------------------------
+// Private solver methods
+// ---------------------------------------------------------------------------
+
+priv fn GpuGasSolver.read_counters(s: GpuGasSolver, mut ctx: ba_fluid_gpu.GpuContext) -> ba_fluid_gpu.GpuCounters needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let words = ctx.read_range(s.counters, 0u64, 32u64)?
+    if words.len() < COUNTERS_WORDS {
+        fail ba_fluid_gpu.err_gpu("gas counter read-back returned no element")
+    }
+    ba_fluid_gpu.GpuCounters.from_words(words.view_of(), 0u64)
+}
+
+priv fn GpuGasSolver.substep_count(s: GpuGasSolver, frame_dt: f32) -> u32 {
+    let height = 0.0f32
+    let axis = 0u64
+    while axis < 3u64 {
+        let extent = s.domain.domain_max[axis] - s.domain.domain_min[axis]
+        if extent > height {
+            height = extent
+        }
+        axis += 1u64
+    }
+    let delta_t = std.f32.max(s.gas.ignition_temp_k - s.gas.ambient_temp_k, 0.0f32)
+    let thermal = std.f32.sqrt(2.0f32 * s.gas.buoyancy_beta * delta_t * height)
+    let char0 = std.f32.max(thermal, 1.0f32)
+    let max_speed = std.f32.max(s.domain.max_speed, 1.0f32)
+    let characteristic = std.f32.min(char0, max_speed)
+    let dt_cfl = s.domain.cfl * s.dx / characteristic
+    let max_sub_f = s.domain.max_substeps.to_f32()
+    let requested_f = if std.f32.is_finite(dt_cfl) && dt_cfl > 0.0f32 {
+        let needed = std.f32.ceil(frame_dt / dt_cfl)
+        if std.f32.is_finite(needed) {
+            std.f32.max(needed, 1.0f32)
+        } else {
+            max_sub_f
+        }
+    } else {
+        max_sub_f
+    }
+    let lo_f = s.domain.min_substeps.to_f32()
+    let hi_f = s.domain.max_substeps.to_f32()
+    let clamped_f = ba_fluid_gpu.clamp_f32(requested_f, lo_f, hi_f)
+    let requested = if clamped_f >= 4294967040.0f32 {
+        std.u32.MAX
+    } else {
+        clamped_f.to_u32()
+    }
+    let limited = ba_fluid_gpu.clamp_u32(requested, s.domain.min_substeps, s.domain.max_substeps)
+    if limited < 1u32 { 1u32 } else { limited }
+}
+
+priv fn GpuGasSolver.gas_params_words(s: GpuGasSolver, desc: SubstepDesc) -> Vec<u32> {
+    let maccormack_blend = if s.gas.maccormack { 1.0f32 } else { 0.0f32 }
+    let p = ba_fluid_gpu.GpuGasParams {
+        grid_dims: [s.dims[0], s.dims[1], s.dims[2], s.emitter_count],
+        domain_min_dx: [s.domain.domain_min[0], s.domain.domain_min[1], s.domain.domain_min[2], s.dx],
+        gravity_dt: [s.domain.gravity[0], s.domain.gravity[1], s.domain.gravity[2], desc.dt],
+        buoyancy_vort: [s.gas.buoyancy_alpha, s.gas.buoyancy_beta, s.gas.ambient_temp_k, s.gas.vorticity],
+        dissipation: [s.gas.density_dissipation, s.gas.temp_cooling, s.gas.fuel_dissipation, s.gas.flame_dissipation],
+        combustion: [s.gas.ignition_temp_k, s.gas.burn_rate, s.gas.heat_release_k, s.gas.soot_rate],
+        expansion_wind: [s.gas.expansion_rate, s.domain.wind[0], s.domain.wind[1], s.domain.wind[2]],
+        radiative: [s.gas.radiative_cooling, s.gas.velocity_damping, maccormack_blend, desc.time_s],
+        bounds_flags: [s.closed_mask, desc.frame, desc.substep, 0u32],
+        sor_extra: [s.gas.sor_omega, s.domain.max_speed, s.inv_dx, s.collider_count.to_f32()],
+    }
+    p.to_words()
+}
+
+priv fn GpuGasSolver.pressure_params_words(s: GpuGasSolver, dt: f32, parity: u32, warm_start: u32) -> Vec<u32> {
+    let p = ba_fluid_gpu.GpuPressureParams {
+        grid_dims: [s.dims[0], s.dims[1], s.dims[2], 1u32],
+        domain_dx: [s.dx, s.inv_dx, dt, GAS_REST_DENSITY_KG_M3],
+        solver: [s.gas.sor_omega, s.domain.max_speed, 1.0f32, 0.0f32],
+        flags: [s.open_mask, parity, warm_start, 0u32],
+    }
+    let out = p.to_words()
+    out.push(0u32)
+    out.push(0u32)
+    out.push(0u32)
+    out.push(0u32)
+    move out
+}
+
+priv fn GpuGasSolver.collider_params_words(s: GpuGasSolver, prim_count: u32) -> Vec<u32> {
+    let preserve = if s.cpu_band { 1u32 } else { 0u32 }
+    let p = ba_fluid_gpu.GpuColliderParams {
+        grid_dims: [s.dims[0], s.dims[1], s.dims[2], prim_count],
+        domain_min_dx: [s.domain.domain_min[0], s.domain.domain_min[1], s.domain.domain_min[2], s.dx],
+        flags: [preserve, 0u32, 0u32, 0u32],
+    }
+    let out = p.to_words()
+    let i = 0u64
+    while i < 68u64 {
+        out.push(0u32)
+        i += 1u64
+    }
+    out.push(1u32)
+    out.push(1u32)
+    out.push(s.collider_capacity)
+    out.push(0u32)
+    out.push(0u32)
+    out.push(0u32)
+    out.push(0u32)
+    out.push(0u32)
+    move out
+}
+
+priv fn GpuGasSolver.sparse_params_words(s: GpuGasSolver) -> Vec<u32> {
+    let p = ba_fluid_gpu.GpuSparseParams {
+        grid_dims: [s.dims[0], s.dims[1], s.dims[2], 0u32],
+        brick_dims: [s.brick_dims[0], s.brick_dims[1], s.brick_dims[2], BRICK_AXIS],
+        pool: [s.max_active_bricks, 1u32, 0u32, std.f32.to_bits(GAS_ACTIVE_THRESHOLD)],
+        domain_min_inv_dx: [s.domain.domain_min[0], s.domain.domain_min[1], s.domain.domain_min[2], s.inv_dx],
+    }
+    let out = p.to_words()
+    out.push(s.cells)
+    out.push(s.total_brick_count)
+    out.push(s.total_brick_count)
+    out.push(s.max_active_bricks)
+    out.push(COUNTERS_WORDS.to_u32())
+    out.push(DISPATCH_ARGS_WORDS.to_u32())
+    out.push(0u32)
+    out.push(0u32)
+    move out
+}
+
+priv fn GpuGasSolver.stats_params_words(s: GpuGasSolver) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(8u64)
+    out.push(s.dims[0])
+    out.push(s.dims[1])
+    out.push(s.dims[2])
+    out.push(s.cells)
+    out.push(COUNTERS_WORDS.to_u32())
+    out.push(s.cells)
+    out.push(0u32)
+    out.push(0u32)
+    move out
+}
+
+priv fn GpuGasSolver.gather_params_words(s: GpuGasSolver, active: u32) -> Vec<u32> {
+    let voxels = active.to_u64() * ba_fluid_gpu.BRICK_VOXELS.to_u64()
+    let voxels_u32 = voxels.to_u32()
+    let out = Vec.with_capacity<u32>(12u64)
+    out.push(s.dims[0])
+    out.push(s.dims[1])
+    out.push(s.dims[2])
+    out.push(active)
+    out.push(s.max_active_bricks)
+    out.push(s.cells)
+    out.push(voxels_u32)
+    out.push(s.cells)
+    out.push(voxels_u32)
+    out.push(0u32)
+    out.push(0u32)
+    out.push(0u32)
+    move out
+}
+
+priv fn GpuGasSolver.write_emitters(mut s: GpuGasSolver, mut ctx: ba_fluid_gpu.GpuContext, packed: [ba_fluid_gpu.GpuGasEmitter]) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let needed = if packed.len() < 1u64 { 1u64 } else { packed.len() }
+    if needed > s.emitter_capacity.to_u64() {
+        let stride = ba_fluid_gpu.GPU_GAS_EMITTER_BYTES
+        let max_bytes = ctx.storage_limit()
+        let min_bytes = mul_u64_config(needed, stride, "gas emitter buffer size overflow")?
+        if min_bytes > max_bytes {
+            fail ba_fluid_gpu.err_budget(min_bytes, max_bytes, "gas emitter storage buffer exceeds GPU adapter limit")
+        }
+        let max_count = ba_fluid_gpu.min_u64(max_bytes / stride, std.u32.MAX.to_u64())
+        if needed > max_count {
+            fail ba_fluid_gpu.err_budget(min_bytes, max_bytes, "gas emitter storage buffer exceeds GPU adapter limit")
+        }
+        let capacity = grow_power_of_two_down(needed, needed, max_count)
+        let capacity_bytes = capacity * stride
+        let new_buf = ctx.alloc_buf(s.scope, "gas emitters", capacity_bytes)?
+        ctx.free_buf(s.emitters)
+        s.emitters = move new_buf
+        s.emitter_capacity = capacity.to_u32()
+    }
+    let word_cap = if packed.is_empty() { 16u64 } else { packed.len() * 16u64 }
+    let words = Vec.with_capacity<u32>(word_cap)
+    if packed.is_empty() {
+        let i = 0u64
+        while i < 16u64 {
+            words.push(0u32)
+            i += 1u64
+        }
+    } else {
+        for e in packed {
+            e.push_words(mut words)
+        }
+    }
+    ctx.write_range(s.emitters, 0u64, words.view_of())?
+    s.emitter_count = packed.len().to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Packing, hashing, boundary and dispatch helpers
+// ---------------------------------------------------------------------------
+
+priv fn mul_u64_config(a: u64, b: u64, msg: str) -> u64 fails { ba_fluid_gpu.FluidError } {
+    if a != 0u64 && b > std.u64.MAX / a {
+        fail ba_fluid_gpu.err_config(msg)
+    }
+    a * b
+}
+
+priv fn check_dispatch_limits(groups: (u32, u32, u32), max_dim: u32, what: str) fails { ba_fluid_gpu.FluidError } {
+    if max_dim > 0u32 {
+        let gx = groups.0
+        let gy = groups.1
+        let gz = groups.2
+        if gx > max_dim || gy > max_dim || gz > max_dim {
+            fail ba_fluid_gpu.err_config("$what dispatch ${gx}x${gy}x${gz} exceeds adapter max_compute_workgroups_per_dim $max_dim")
+        }
+    }
+}
+
+priv fn grow_power_of_two_down(needed: u64, floor: u64, max_count: u64) -> u64 {
+    let target = if floor > max_count { max_count } else { floor }
+    let p = 1u64
+    while p < target {
+        p = p * 2u64
+    }
+    let limited = if p > max_count { max_count } else { p }
+    if limited < needed { needed } else { limited }
+}
+
+priv fn boundary_masks(b: ba_fluid_gpu.config.BoundaryMask) -> (u32, u32) {
+    let closed = b.to_bitmask()
+    let open = 0u32
+    if !b.x_min_closed { open = open | 1u32 }
+    if !b.y_min_closed { open = open | (1u32 << 1u32) }
+    if !b.z_min_closed { open = open | (1u32 << 2u32) }
+    if !b.x_max_closed { open = open | (1u32 << 3u32) }
+    if !b.y_max_closed { open = open | (1u32 << 4u32) }
+    if !b.z_max_closed { open = open | (1u32 << 5u32) }
+    (closed, open)
+}
+
+priv fn fnv_byte(hash: u64, byte: u8) -> u64 {
+    let h = hash ^ byte.to_u64()
+    std.u64.wrapping_mul(h, FNV_PRIME)
+}
+
+priv fn fnv_u32_le_hash(hash: u64, v: u32) -> u64 {
+    let h0 = fnv_byte(hash, (v & 0xffu32).to_u8())
+    let h1 = fnv_byte(h0, ((v >> 8u32) & 0xffu32).to_u8())
+    let h2 = fnv_byte(h1, ((v >> 16u32) & 0xffu32).to_u8())
+    fnv_byte(h2, ((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn fnv_f32_hash(hash: u64, v: f32) -> u64 {
+    fnv_u32_le_hash(hash, std.f32.to_bits(v))
+}
+
+priv fn fnv_u64_le_hash(hash: u64, v: u64) -> u64 {
+    let lo = (v & 0xffffffffu64).to_u32()
+    let hi = (v >> 32u64).to_u32()
+    fnv_u32_le_hash(fnv_u32_le_hash(hash, lo), hi)
+}
+
+priv fn fnv_bytes(hash: u64, bytes: [u8]) -> u64 {
+    let h = hash
+    for byte in bytes {
+        h = fnv_byte(h, byte)
+    }
+    h
+}
+
+priv fn collider_signature(colliders: [ba_fluid_gpu.collider.Collider]) -> u64 {
+    let hash = FNV_OFFSET
+    for collider in colliders {
+        let id_bytes = std.bytes.of_str(collider.id)
+        hash = fnv_bytes(hash, id_bytes.view_of())
+        let enabled_byte = if collider.enabled { 1u8 } else { 0u8 }
+        hash = fnv_byte(hash, enabled_byte)
+        let axis = 0u64
+        while axis < 3u64 {
+            hash = fnv_f32_hash(hash, collider.linear_velocity[axis])
+            axis += 1u64
+        }
+        axis = 0u64
+        while axis < 3u64 {
+            hash = fnv_f32_hash(hash, collider.angular_velocity[axis])
+            axis += 1u64
+        }
+        if collider.to_gpu_prim() is .Some(prim) {
+            let pw = Vec.with_capacity<u32>(32u64)
+            prim.push_words(mut pw)
+            for w in pw {
+                hash = fnv_u32_le_hash(hash, w)
+            }
+        }
+        match collider.shape {
+            .TriangleMesh(m) => {
+                let mesh = m.clone()
+                hash = fnv_u64_le_hash(hash, mesh.vertices.len())
+                hash = fnv_u64_le_hash(hash, mesh.triangles.len())
+                for vertex in mesh.vertices {
+                    let vi = 0u64
+                    while vi < 3u64 {
+                        hash = fnv_f32_hash(hash, vertex[vi])
+                        vi += 1u64
+                    }
+                }
+                for triangle in mesh.triangles {
+                    let ti = 0u64
+                    while ti < 3u64 {
+                        hash = fnv_u32_le_hash(hash, triangle[ti])
+                        ti += 1u64
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    hash
+}
+
+priv fn pack_colliders(colliders: [ba_fluid_gpu.collider.Collider]) -> Vec<ba_fluid_gpu.GpuColliderPrim> fails { ba_fluid_gpu.FluidError } {
+    let prims = Vec.new<ba_fluid_gpu.GpuColliderPrim>()
+    for collider in colliders {
+        collider.validate()?
+        if collider.keyed_mesh().is_some() {
+            fail ba_fluid_gpu.err_config("animated colliders require mode: liquid")
+        }
+        if collider.to_gpu_prim() is .Some(prim) {
+            prims.push(move prim)
+        }
+    }
+    move prims
+}
+
+priv fn pack_emitters(emitters: [ba_fluid_gpu.emitter.GasEmitter], frame: u32, seed: u64) -> Vec<ba_fluid_gpu.GpuGasEmitter> fails { ba_fluid_gpu.FluidError } {
+    if emitters.len() > std.u32.MAX.to_u64() {
+        fail ba_fluid_gpu.err_config("${emitters.len()} gas emitters exceed u32.MAX")
+    }
+    let seed_base = (seed & 0xffffffffu64).to_u32()
+    let packed = Vec.new<ba_fluid_gpu.GpuGasEmitter>()
+    let index = 0u64
+    for emitter in emitters {
+        emitter.validate()?
+        if emitter.is_active(frame) {
+            let idx_u32 = index.to_u32()
+            let per_emitter = seed_base ^ std.u32.wrapping_mul(idx_u32, 0x9e3779b9u32)
+            packed.push(emitter.to_gpu(frame, per_emitter))
+        }
+        index += 1u64
+    }
+    move packed
+}
+
+priv fn has_triangle_mesh(colliders: [ba_fluid_gpu.collider.Collider]) -> bool {
+    for c in colliders {
+        if c.enabled {
+            match c.shape {
+                .TriangleMesh(_) => { return true }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+priv fn brick_is_hot(brick: ba_fluid_gpu.GasBrickData, threshold: f32) -> bool {
+    let density_hot = for d in brick.density {
+        if d >= threshold {
+            break true
+        }
+    } else {
+        false
+    }
+    if density_hot {
+        return true
+    }
+    let flame_hot = for fl in brick.flame {
+        if fl >= threshold {
+            break true
+        }
+    } else {
+        false
+    }
+    if flame_hot {
+        return true
+    }
+    let temp_hot = for temp in brick.temperature {
+        if temp >= GAS_HOT_TEMP_K {
+            break true
+        }
+    } else {
+        false
+    }
+    temp_hot
+}
+
+priv fn brick_max_temperature_clamped(brick: ba_fluid_gpu.GasBrickData) -> f32 {
+    let m = 0.0f32
+    for t in brick.temperature {
+        if t > m {
+            m = t
+        }
+    }
+    std.f32.min(m, MAX_TEMP_K)
+}
+
+priv fn ensure_kernels(mut ctx: ba_fluid_gpu.GpuContext) needs { graphics.gpu.Gpu } fails { ba_fluid_gpu.FluidError } {
+    let _ = ctx.ensure_kernel("gas_advect", "gas_emit_and_forces")?
+    let _ = ctx.ensure_kernel("gas_advect", "gas_vorticity")?
+    let _ = ctx.ensure_kernel("gas_advect", "gas_advect_forward")?
+    let _ = ctx.ensure_kernel("gas_advect", "gas_advect_maccormack")?
+    let _ = ctx.ensure_kernel("pressure_solve", "compute_divergence")?
+    let _ = ctx.ensure_kernel("pressure_solve", "pressure_sor_red")?
+    let _ = ctx.ensure_kernel("pressure_solve", "pressure_sor_black")?
+    let _ = ctx.ensure_kernel("pressure_solve", "subtract_pressure_gradient")?
+    let _ = ctx.ensure_kernel("collider_sdf", "voxelize_colliders")?
+    let _ = ctx.ensure_kernel("sparse_bricks", "clear_bricks")?
+    let _ = ctx.ensure_kernel("sparse_bricks", "mark_gas_bricks")?
+    let _ = ctx.ensure_kernel("sparse_bricks", "compact_bricks")?
+    let _ = ctx.ensure_kernel("sparse_bricks", "write_dispatch_args")?
+    let _ = ctx.ensure_kernel("gas_brick_gather", "gather_bricks")?
+    let _ = ctx.ensure_kernel("gas_frame_statistics", "reduce_max_temperature")?
+}

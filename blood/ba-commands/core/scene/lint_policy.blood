@@ -1,0 +1,1407 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.scene.lint.policy
+
+pub const SURFACE_TYPES: [str; 7] = [
+    "MESH",
+    "CURVE",
+    "SURFACE",
+    "FONT",
+    "META",
+    "CURVES",
+    "POINTCLOUD",
+]
+
+pub const FILE_SOURCES: [i64; 4] = [1i64, 2i64, 3i64, 6i64]
+pub const TILED: i64 = 6i64
+pub const BASELINE_VERSION: i64 = 2i64
+
+pub const GEOMETRY_SUPPRESSIONS: [str; 7] = [
+    "no_material",
+    "missing_image",
+    "uv_missing",
+    "uv_collapsed",
+    "uv_flipped",
+    "uv_anisotropy",
+    "uv_density",
+]
+
+pub struct LintFinding {
+    pub rule: str
+    pub category: str
+    pub severity: str
+    pub message: str
+    pub object: Option<str>
+    pub other: Option<str>
+    pub frame: Option<i32>
+    pub location: Option<[f64; 3]>
+    pub value: Option<f64>
+    pub threshold: Option<f64>
+    pub details: std.json.Value
+    pub suppressed: bool
+    pub fingerprint: str
+}
+
+pub fn LintFinding.new(rule: str, category: str, severity: str, message: str) -> LintFinding {
+    LintFinding {
+        rule: rule.clone(),
+        category: category.clone(),
+        severity: severity.clone(),
+        message: message.clone(),
+        object: .None,
+        other: .None,
+        frame: .None,
+        location: .None,
+        value: .None,
+        threshold: .None,
+        details: ba_commands.jv.null_v(),
+        suppressed: false,
+        fingerprint: "",
+    }
+}
+
+pub struct LintTarget {
+    pub name: str
+    pub old: u64
+    pub kind: str
+    pub renders: bool
+    pub in_scene: bool
+    pub hide_render: bool
+    pub material_slots: Vec<str>
+    pub library: Option<str>
+}
+
+pub struct LintPolicy {
+    pub codes: std.BTreeMap<str, bool>
+    pub count: u64
+    pub matched: std.BTreeMap<str, bool>
+    pub report: bool
+    pub allow_a: Vec<str>
+    pub allow_b: Vec<str>
+}
+
+@derive(Copy)
+pub struct BaselineEntry {
+    pub value: f64
+    pub error: bool
+}
+
+pub struct BaselineKey {
+    pub frame: i64
+    pub objects: Vec<str>
+    pub kind: str
+    pub triangle: Option<[u64; 3]>
+    pub ordinal: Option<u64>
+    pub layer: Option<str>
+}
+
+pub struct BaselineRecord {
+    pub key: BaselineKey
+    pub value: f64
+    pub error: bool
+}
+
+pub struct LintBaseline {
+    pub ordinal: bool
+    pub entries: std.BTreeMap<str, BaselineEntry>
+    pub records: Vec<BaselineRecord>
+}
+
+pub fn LintBaseline.new() -> LintBaseline {
+    LintBaseline {
+        ordinal: false,
+        entries: std.BTreeMap.new<str, BaselineEntry>(),
+        records: Vec.new<BaselineRecord>(),
+    }
+}
+
+pub fn LintBaseline.add(mut b: LintBaseline, key: BaselineKey, value: f64, error: bool) {
+    let id = baseline_key_id(key)
+    b.entries.insert(id, BaselineEntry { value: value, error: error })
+    b.records.push(BaselineRecord { key: key.clone(), value: value, error: error })
+}
+
+pub fn LintBaseline.get(b: LintBaseline, key: BaselineKey) -> Option<BaselineEntry> {
+    b.entries.get_cloned(baseline_key_id(key))
+}
+
+pub fn LintPolicy.new() -> LintPolicy {
+    LintPolicy {
+        codes: std.BTreeMap.new<str, bool>(),
+        count: 0u64,
+        matched: std.BTreeMap.new<str, bool>(),
+        report: false,
+        allow_a: Vec.new<str>(),
+        allow_b: Vec.new<str>(),
+    }
+}
+
+pub fn LintPolicy.from_params(params: std.json.Value) -> LintPolicy {
+    let codes = std.BTreeMap.new<str, bool>()
+    let suppress_opt = ba_commands.jv.get(params, "suppress")
+    if suppress_opt is .Some(sup) {
+        let items = ba_commands.jv.items(sup)
+        for item in items {
+            match item {
+                .Str { value } => {
+                    put_code(mut codes, value)
+                }
+                _ => { }
+            }
+        }
+    }
+    let geometry = ba_commands.jv.str_or(params, "profile", "") == "geometry_only"
+    if geometry {
+        for code in GEOMETRY_SUPPRESSIONS {
+            put_code(mut codes, code)
+        }
+    }
+    if codes.contains("missing_texture") {
+        put_code(mut codes, "missing_image")
+    }
+    let allow_a = Vec.new<str>()
+    let allow_b = Vec.new<str>()
+    match ba_commands.jv.get(params, "allowlist") {
+        .Some(items_val) => {
+            let items = ba_commands.jv.items(items_val)
+            for item in items {
+                let a = ba_commands.jv.str_or(item, "a", "")
+                let b = ba_commands.jv.str_or(item, "b", "")
+                if !a.is_empty() && !b.is_empty() {
+                    allow_a.push(a)
+                    allow_b.push(b)
+                }
+            }
+        }
+        .None => { }
+    }
+    LintPolicy {
+        codes: codes,
+        count: 0u64,
+        matched: std.BTreeMap.new<str, bool>(),
+        report: geometry || ba_commands.jv.has(params, "suppress"),
+        allow_a: allow_a,
+        allow_b: allow_b,
+    }
+}
+
+pub fn LintPolicy.keep(mut p: LintPolicy, code: str) -> bool {
+    if !p.codes.contains(code) {
+        return true
+    }
+    p.count += 1u64
+    if !p.matched.contains(code) {
+        p.matched.insert(code.clone(), true)
+    }
+    false
+}
+
+pub fn LintPolicy.receipt(p: LintPolicy, move result: std.json.Value) -> std.json.Value {
+    if p.report {
+        let keys = p.matched.keys_cloned()
+        ba_commands.jv.set(mut result, "suppressed_count", move ba_commands.jv.u64_v(p.count))
+        ba_commands.jv.set(mut result, "suppressed_codes", move ba_commands.jv.str_list_v(keys.view_of()))
+    }
+    result
+}
+
+pub fn LintPolicy.count_materials(
+    mut p: LintPolicy,
+    engine: ba_commands.dom.NativeEngine,
+    params: std.json.Value,
+    targets: [LintTarget],
+) -> u64 needs { std.sys.Fs } {
+    if p.codes.contains("no_material") {
+        let listed_opt: Option<Vec<str>> = match ba_commands.jv.opt_str_list(params, "objects") {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        let listed_names = Vec.new<str>()
+        let has_listed = false
+        match listed_opt {
+            .Some(names) => {
+                has_listed = true
+                listed_names = names
+            }
+            .None => { }
+        }
+        for t in targets {
+            let listed = true
+            if has_listed {
+                listed = ba_commands.jv.contains_str(listed_names.view_of(), t.name)
+            }
+            if t.renders
+                && is_surface_type(t.kind)
+                && listed
+                && no_material_on_slots(t)
+                && !target_nodes_set_material(engine, t)
+            {
+                p.keep("no_material")
+            }
+        }
+    }
+    if p.codes.contains("missing_image") {
+        let n = missing_images_count(engine)
+        for _i in 0..n {
+            p.keep("missing_image")
+        }
+    }
+    p.count
+}
+
+pub fn baseline_key_id(k: BaselineKey) -> str {
+    let s: str = ""
+    s.push("f=${k.frame};o=")
+    for obj in k.objects.view_of() {
+        s.push("${obj.len()}:")
+        s.push(obj)
+        s.push(",")
+    }
+    s.push(";k=${k.kind.len()}:")
+    s.push(k.kind)
+    s.push(";t=")
+    match k.triangle {
+        .Some(t) => {
+            s.push("f${t[0]},${t[1]},${t[2]}")
+        }
+        .None => {
+            match k.ordinal {
+                .Some(o) => {
+                    s.push("o${o}")
+                }
+                .None => {
+                    s.push("n")
+                }
+            }
+        }
+    }
+    s.push(";l=")
+    let layer_opt = k.layer.clone()
+    match layer_opt {
+        .Some(layer) => {
+            s.push("${layer.len()}:")
+            s.push(layer)
+        }
+        .None => {
+            s.push("n")
+        }
+    }
+    s
+}
+
+pub fn baseline_error_default(kind: str, value: f64) -> bool {
+    match kind {
+        "uv_anisotropy" => (value - 2.5f64) > 32.0f64 * std.f64.EPSILON,
+        "uv_density" => (value - 2.0f64) > 32.0f64 * std.f64.EPSILON,
+        "uv_flipped" => false,
+        _ => true,
+    }
+}
+
+pub fn load_baseline(path: str) -> Result<LintBaseline, ba_protocol.CommandError> needs { std.sys.Fs } {
+    let data = match ba_commands.path.read_bytes(path) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(ba_commands.jv.err_val("${path}: ${ba_commands.jv.io_kind_str(e.kind)}")),
+    }
+    let parsed = match ba_commands.jv.parse_bytes(data.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_commands.jv.err_val("Invalid baseline ${path}: ${e}")),
+    }
+    let version = match ba_commands.jv.i64_at(parsed, "version") {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    if version != 1i64 && version != 2i64 {
+        return .Err(ba_commands.jv.err_val("Unsupported lint baseline version"))
+    }
+    let entries_val = match ba_commands.jv.get(parsed, "entries") {
+        .Some(v) => v,
+        .None => return .Err(ba_commands.jv.err_val("Invalid baseline ${path}: missing entries")),
+    }
+    let items = ba_commands.jv.items(entries_val)
+    let baseline = LintBaseline.new()
+    baseline.ordinal = version == 1i64
+    for entry in items {
+        let parts = ba_commands.jv.items(entry)
+        if parts.len() < 2u64 {
+            return .Err(ba_commands.jv.err_val("Invalid baseline ${path}: malformed entry"))
+        }
+        let frame = match ba_commands.jv.i64_at(parts[0], "frame") {
+            .Some(v) => v,
+            .None => return .Err(ba_commands.jv.err_val("Invalid baseline ${path}: missing frame")),
+        }
+        let objects_opt = ba_commands.jv.opt_str_list(parts[0], "objects")?
+        let objects = match objects_opt {
+            .Some(v) => v,
+            .None => Vec.new<str>(),
+        }
+        let kind = match ba_commands.jv.str_at(parts[0], "kind") {
+            .Some(v) => v,
+            .None => return .Err(ba_commands.jv.err_val("Invalid baseline ${path}: missing kind")),
+        }
+        let layer = ba_commands.jv.str_at(parts[0], "layer")
+        let triangle: Option<[u64; 3]> = .None
+        let ordinal: Option<u64> = .None
+        let tri_opt = ba_commands.jv.get(parts[0], "triangle")
+        match tri_opt {
+            .Some(tv) => {
+                let t_items = ba_commands.jv.items(tv)
+                if t_items.len() > 0u64 {
+                    if t_items.len() != 3u64 {
+                        return .Err(ba_commands.jv.err_val("Invalid baseline ${path}: malformed triangle"))
+                    }
+                    let a = match json_u64(t_items[0]) {
+                        .Some(v) => v,
+                        .None => return .Err(ba_commands.jv.err_val("Invalid baseline ${path}: malformed triangle")),
+                    }
+                    let b = match json_u64(t_items[1]) {
+                        .Some(v) => v,
+                        .None => return .Err(ba_commands.jv.err_val("Invalid baseline ${path}: malformed triangle")),
+                    }
+                    let c = match json_u64(t_items[2]) {
+                        .Some(v) => v,
+                        .None => return .Err(ba_commands.jv.err_val("Invalid baseline ${path}: malformed triangle")),
+                    }
+                    triangle = .Some([a, b, c])
+                } else {
+                    let o = match json_u64(tv) {
+                        .Some(v) => v,
+                        .None => return .Err(ba_commands.jv.err_val("Invalid baseline ${path}: malformed triangle")),
+                    }
+                    ordinal = .Some(o)
+                }
+            }
+            .None => { }
+        }
+        let val = match json_f64(parts[1]) {
+            .Some(v) => v,
+            .None => return .Err(ba_commands.jv.err_val("Invalid baseline ${path}: malformed value")),
+        }
+        let err_opt: Option<bool> = .None
+        if parts.len() >= 3u64 {
+            match parts[2] {
+                .Bool { value } => {
+                    err_opt = .Some(value)
+                }
+                _ => { }
+            }
+        }
+        let key = BaselineKey {
+            frame: frame,
+            objects: objects,
+            kind: kind,
+            triangle: triangle,
+            ordinal: ordinal,
+            layer: layer,
+        }
+        if key.kind == "seam" {
+            key.kind = "clipping"
+        }
+        let err = match err_opt {
+            .Some(b) => b,
+            .None => baseline_error_default(key.kind, val),
+        }
+        baseline.add(key, val, err)
+    }
+    .Ok(baseline)
+}
+
+pub fn save_baseline(path: str, baseline: LintBaseline) -> Result<(), ba_protocol.CommandError> needs { std.sys.Fs } {
+    let entries = ba_commands.jv.arr()
+    for rec in baseline.records.view_of() {
+        let key_obj = ba_commands.jv.obj()
+        ba_commands.jv.set(mut key_obj, "frame", move ba_commands.jv.i64_v(rec.key.frame))
+        ba_commands.jv.set(mut key_obj, "objects", move ba_commands.jv.str_list_v(rec.key.objects.view_of()))
+        ba_commands.jv.set(mut key_obj, "kind", move ba_commands.jv.str_v(rec.key.kind))
+        match rec.key.triangle {
+            .Some(t) => {
+                let tv = ba_commands.jv.arr()
+                ba_commands.jv.push(mut tv, move ba_commands.jv.u64_v(t[0]))
+                ba_commands.jv.push(mut tv, move ba_commands.jv.u64_v(t[1]))
+                ba_commands.jv.push(mut tv, move ba_commands.jv.u64_v(t[2]))
+                ba_commands.jv.set(mut key_obj, "triangle", move tv)
+            }
+            .None => {
+                match rec.key.ordinal {
+                    .Some(o) => {
+                        ba_commands.jv.set(mut key_obj, "triangle", move ba_commands.jv.u64_v(o))
+                    }
+                    .None => { }
+                }
+            }
+        }
+        let layer_opt = rec.key.layer.clone()
+        match layer_opt {
+            .Some(layer) => {
+                ba_commands.jv.set(mut key_obj, "layer", move ba_commands.jv.str_v(layer))
+            }
+            .None => { }
+        }
+        let item = ba_commands.jv.arr()
+        ba_commands.jv.push(mut item, move key_obj)
+        ba_commands.jv.push(mut item, move ba_commands.jv.f64_v(rec.value))
+        ba_commands.jv.push(mut item, move ba_commands.jv.bool_v(rec.error))
+        ba_commands.jv.push(mut entries, move item)
+    }
+    let root = ba_commands.jv.obj()
+    ba_commands.jv.set(mut root, "version", move ba_commands.jv.i64_v(BASELINE_VERSION))
+    ba_commands.jv.set(mut root, "entries", move entries)
+    let text = ba_commands.jv.encode(root)
+    ba_commands.path.ensure_parent(path)?
+    let written: Result<(), std.sys.IoError> = ba_commands.path.write_text(path, text)
+    match written {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(ba_commands.jv.err_io("Writing lint baseline", path, e)),
+    }
+}
+
+pub fn finding_key(f: LintFinding) -> BaselineKey {
+    let objects = Vec.new<str>()
+    match f.object {
+        .Some(name) => {
+            if name.len() > 0u64 {
+                objects.push(name.clone())
+            }
+        },
+        .None => { }
+    }
+    match f.other {
+        .Some(other) => {
+            if other.len() > 0u64 && !ba_commands.jv.contains_str(objects.view_of(), other) {
+                objects.push(other.clone())
+            }
+        },
+        .None => { }
+    }
+    let layer_opt: Option<str> = match ba_commands.jv.str_at(f.details, "layer") {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+    let frame = match f.frame {
+        .Some(n) => n.to_i64(),
+        .None => 0i64,
+    }
+    BaselineKey {
+        frame: frame,
+        objects: objects,
+        kind: f.rule.clone(),
+        triangle: .None,
+        ordinal: .None,
+        layer: layer_opt,
+    }
+}
+
+pub fn finding_fingerprint(f: LintFinding) -> str {
+    baseline_key_id(finding_key(f))
+}
+
+pub fn filter_baseline(baseline: LintBaseline, mut findings: Vec<LintFinding>) -> Vec<LintFinding> {
+    let eps = 32.0f64 * std.f64.EPSILON
+    let kept = Vec.new<LintFinding>()
+    let i = 0u64
+    while i < findings.len() {
+        let had_entry = false
+        let entry_value = 0.0f64
+        if !findings[i].suppressed {
+            let entry_opt = baseline.entries.get_cloned(findings[i].fingerprint)
+            if entry_opt is .Some(entry) {
+                had_entry = true
+                entry_value = entry.value
+                let cur = match findings[i].value {
+                    .Some(v) => v,
+                    .None => 0.0f64,
+                }
+                let is_err = findings[i].severity == "error"
+                if (!is_err || entry.error) && cur <= entry.value + eps {
+                    findings[i].suppressed = true
+                }
+            }
+        }
+        if !findings[i].suppressed {
+            let det = findings[i].details.clone()
+            let obj = match det {
+                .Object { .. } => det,
+                _ => ba_commands.jv.obj(),
+            }
+            let detail_obj = obj
+            if had_entry {
+                ba_commands.jv.set(mut detail_obj, "previous_value", ba_commands.jv.f64_v(entry_value))
+                ba_commands.jv.set(mut detail_obj, "change", ba_commands.jv.str_v("increased"))
+            } else {
+                ba_commands.jv.set(mut detail_obj, "change", ba_commands.jv.str_v("new"))
+            }
+            findings[i].details = detail_obj
+            kept.push(findings[i].clone())
+        }
+        i += 1u64
+    }
+    kept
+}
+
+priv fn wildcard_match(pattern: str, name: str) -> bool {
+    let plen = pattern.len()
+    let nlen = name.len()
+    let pi: u64 = 0u64
+    let ni: u64 = 0u64
+    let star: Option<u64> = .None
+    let match_i: u64 = 0u64
+    while ni < nlen {
+        if pi < plen {
+            let pc = pattern.byte(pi)
+            let nc = name.byte(ni)
+            if pc == 63u8 || pc == nc {
+                pi += 1u64
+                ni += 1u64
+                continue
+            }
+            if pc == 42u8 {
+                star = .Some(pi)
+                match_i = ni
+                pi += 1u64
+                continue
+            }
+        }
+        match star {
+            .Some(s) => {
+                pi = s + 1u64
+                match_i += 1u64
+                ni = match_i
+            }
+            .None => return false,
+        }
+    }
+    while pi < plen && pattern.byte(pi) == 42u8 {
+        pi += 1u64
+    }
+    pi == plen
+}
+
+priv fn pair_allowlisted(policy: LintPolicy, object_opt: Option<str>, other_opt: Option<str>) -> bool {
+    let a = match object_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let b = match other_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    for i in 0..policy.allow_a.len() {
+        let pa = policy.allow_a[i]
+        let pb = policy.allow_b[i]
+        if (wildcard_match(pa, a) && wildcard_match(pb, b))
+            || (wildcard_match(pa, b) && wildcard_match(pb, a))
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn finding_is_uv(f: LintFinding) -> bool {
+    let uv_rule = match ba_commands.jv.strip_prefix(f.rule.clone(), "uv_") {
+        .Some(_) => true,
+        .None => false,
+    }
+    uv_rule || f.category == "uv" || f.category == "atlas" || f.category == "shader"
+}
+
+priv fn finding_objects(f: LintFinding) -> Vec<str> {
+    let objs = Vec.new<str>()
+    match f.object.clone() {
+        .Some(name) => {
+            if !name.is_empty() {
+                objs.push(name)
+            }
+        }
+        .None => { }
+    }
+    if !finding_is_uv(f) {
+        match f.other.clone() {
+            .Some(other) => {
+                if !other.is_empty() && !ba_commands.jv.contains_str(objs.view_of(), other) {
+                    objs.push(other)
+                }
+            }
+            .None => { }
+        }
+    }
+    objs
+}
+
+priv fn row_group_key(f: LintFinding, objs: Vec<str>) -> str {
+    let key = f.rule.clone()
+    key.push("|")
+    for o in objs.view_of() {
+        key.push("${o.len()}:")
+        key.push(o)
+        key.push(",")
+    }
+    key.push("|l=")
+    match ba_commands.jv.str_at(f.details, "layer") {
+        .Some(v) => key.push(v),
+        .None => key.push("n"),
+    }
+    key.push("|t=")
+    match ba_commands.jv.u64_at(f.details, "triangle") {
+        .Some(v) => key.push("${v}"),
+        .None => key.push("n"),
+    }
+    key
+}
+
+priv fn flatten_row(f: LintFinding, objs: Vec<str>) -> std.json.Value {
+    let row = ba_commands.jv.obj()
+    let det = f.details.clone()
+    match det {
+        .Object { .. } => {
+            let keys = ba_commands.jv.keys(det)
+            for i in 0..keys.len() {
+                let k = keys[i]
+                match ba_commands.jv.get(det, k) {
+                    .Some(v) => {
+                        ba_commands.jv.set(mut row, k, move v)
+                    }
+                    .None => { }
+                }
+            }
+        }
+        _ => { }
+    }
+    ba_commands.jv.set(mut row, "rule", move ba_commands.jv.str_v(f.rule))
+    ba_commands.jv.set(mut row, "kind", move ba_commands.jv.str_v(f.rule))
+    ba_commands.jv.set(mut row, "category", move ba_commands.jv.str_v(f.category))
+    ba_commands.jv.set(mut row, "severity", move ba_commands.jv.str_v(f.severity))
+    if !ba_commands.jv.has(row, "message") {
+        ba_commands.jv.set(mut row, "message", move ba_commands.jv.str_v(f.message))
+    }
+    ba_commands.jv.set(mut row, "object", move ba_commands.jv.opt_str_v(f.object))
+    ba_commands.jv.set(mut row, "other", move ba_commands.jv.opt_str_v(f.other))
+    ba_commands.jv.set(mut row, "objects", move ba_commands.jv.str_list_v(objs.view_of()))
+    let frame_opt: Option<i64> = match f.frame {
+        .Some(n) => .Some(n.to_i64()),
+        .None => .None,
+    }
+    ba_commands.jv.set(mut row, "frame", move ba_commands.jv.opt_i64_v(frame_opt))
+    match f.frame {
+        .Some(n) => {
+            ba_commands.jv.set(mut row, "first_frame", move ba_commands.jv.i64_v(n.to_i64()))
+            ba_commands.jv.set(mut row, "last_frame", move ba_commands.jv.i64_v(n.to_i64()))
+        }
+        .None => { }
+    }
+    if match f.frame { .Some(_) => true, .None => false } {
+        ba_commands.jv.set(mut row, "frames_affected", move ba_commands.jv.i64_v(1i64))
+    }
+    if objs.len() == 2u64 {
+        ba_commands.jv.set(mut row, "motion", move ba_commands.jv.str_v("static"))
+    }
+    let loc_val = match f.location {
+        .Some(v) => ba_commands.jv.f64_3_v(v),
+        .None => ba_commands.jv.null_v(),
+    }
+    ba_commands.jv.set(mut row, "location", move loc_val)
+    ba_commands.jv.set(mut row, "value", move ba_commands.jv.opt_f64_v(f.value))
+    ba_commands.jv.set(mut row, "threshold", move ba_commands.jv.opt_f64_v(f.threshold))
+    ba_commands.jv.set(mut row, "suppressed", move ba_commands.jv.bool_v(f.suppressed))
+    ba_commands.jv.set(mut row, "fingerprint", move ba_commands.jv.str_v(f.fingerprint))
+    ba_commands.jv.set(mut row, "visible", move ba_commands.jv.bool_v(!f.suppressed))
+    if f.rule == "uv_anisotropy" || f.rule == "uv_density" {
+        match f.value {
+            .Some(v) => {
+                ba_commands.jv.set(mut row, "ratio", move ba_commands.jv.f64_v(v))
+            }
+            .None => { }
+        }
+    }
+    let is_triangle = ba_commands.jv.has(det, "triangle")
+        || f.rule == "uv_anisotropy"
+        || f.rule == "uv_density"
+        || f.rule == "uv_flipped"
+        || f.rule == "uv_collapsed"
+    if is_triangle {
+        let samples = match ba_commands.jv.u64_at(det, "samples") {
+            .Some(v) => v,
+            .None => 1u64,
+        }
+        ba_commands.jv.set(mut row, "triangle_samples", move ba_commands.jv.u64_v(samples))
+    }
+    ba_commands.jv.set(mut row, "details", move det)
+    row
+}
+
+pub fn format_output(findings: [LintFinding], policy: LintPolicy, fail_on: str) -> std.json.Value {
+    let rows = Vec.new<std.json.Value>()
+    let group_idx = std.BTreeMap.new<str, u64>()
+    for f in findings {
+        if (f.category == "geometry" || f.category == "fitted")
+            && pair_allowlisted(policy, f.object.clone(), f.other.clone())
+        {
+            continue
+        }
+        let objs = finding_objects(f)
+        let key = row_group_key(f, objs.clone())
+        let groupable = match f.frame { .Some(_) => true, .None => false }
+        let existing_opt: Option<u64> = if groupable {
+            group_idx.get_cloned(key.clone())
+        } else {
+            .None
+        }
+        let new_val = match f.value {
+            .Some(v) => v,
+            .None => 0.0f64,
+        }
+        match existing_opt {
+            .Some(idx) => {
+                let old_row = rows[idx].clone()
+                let old_val = match ba_commands.jv.f64_at(old_row, "value") {
+                    .Some(v) => v,
+                    .None => 0.0f64,
+                }
+                let frame = match f.frame {
+                    .Some(n) => n.to_i64(),
+                    .None => 0i64,
+                }
+                let old_first = match ba_commands.jv.i64_at(old_row, "first_frame") {
+                    .Some(v) => v,
+                    .None => frame,
+                }
+                let old_last = match ba_commands.jv.i64_at(old_row, "last_frame") {
+                    .Some(v) => v,
+                    .None => frame,
+                }
+                let old_fa = match ba_commands.jv.i64_at(old_row, "frames_affected") {
+                    .Some(v) => v,
+                    .None => 1i64,
+                }
+                let old_motion = match ba_commands.jv.str_at(old_row, "motion") {
+                    .Some(v) => v,
+                    .None => "",
+                }
+                let old_samples = match ba_commands.jv.u64_at(old_row, "triangle_samples") {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                let add_samples = match ba_commands.jv.u64_at(f.details, "samples") {
+                    .Some(v) => v,
+                    .None => 1u64,
+                }
+                let higher = new_val > old_val + 1e-12f64
+                let row = if higher {
+                    flatten_row(f, objs.clone())
+                } else {
+                    old_row.clone()
+                }
+                let set_first = if frame < old_first { frame } else { old_first }
+                let set_last = if frame > old_last { frame } else { old_last }
+                let set_fa = if frame > old_last || frame < old_first {
+                    old_fa + 1i64
+                } else {
+                    old_fa
+                }
+                let new_motion = if std.f64.abs(new_val - old_val) > 1e-12f64 {
+                    "animated"
+                } else {
+                    old_motion.clone()
+                }
+                let new_samples = if old_samples > 0u64 {
+                    old_samples + add_samples
+                } else {
+                    0u64
+                }
+                ba_commands.jv.set(mut row, "first_frame", move ba_commands.jv.i64_v(set_first))
+                ba_commands.jv.set(mut row, "last_frame", move ba_commands.jv.i64_v(set_last))
+                ba_commands.jv.set(mut row, "frames_affected", move ba_commands.jv.i64_v(set_fa))
+                if old_motion.len() > 0u64 {
+                    ba_commands.jv.set(mut row, "motion", move ba_commands.jv.str_v(new_motion))
+                }
+                if new_samples > 0u64 {
+                    ba_commands.jv.set(mut row, "triangle_samples", move ba_commands.jv.u64_v(new_samples))
+                }
+                rows[idx] = row
+            }
+            .None => {
+                let row = flatten_row(f, objs)
+                if groupable {
+                    let idx = rows.len()
+                    group_idx.insert(key, idx)
+                }
+                rows.push(row)
+            }
+        }
+    }
+    let total = rows.len()
+    let error_count = 0u64
+    for i in 0..rows.len() {
+        match ba_commands.jv.str_at(rows[i], "severity") {
+            .Some(sev) => {
+                if sev == "error" {
+                    error_count += 1u64
+                }
+            }
+            .None => { }
+        }
+    }
+    let warning_count = total - error_count
+    let ok = if fail_on == "error" {
+        error_count == 0u64
+    } else if fail_on == "warning" {
+        total == 0u64
+    } else {
+        true
+    }
+    let result = ba_commands.jv.obj()
+    ba_commands.jv.set(mut result, "ok", move ba_commands.jv.bool_v(ok))
+    ba_commands.jv.set(mut result, "errors", move ba_commands.jv.u64_v(error_count))
+    ba_commands.jv.set(mut result, "warnings", move ba_commands.jv.u64_v(warning_count))
+    let rows_val = ba_commands.jv.list_v(move rows)
+    ba_commands.jv.set(mut result, "findings", move rows_val)
+    policy.receipt(move result)
+}
+
+pub fn select_targets(
+    engine: ba_commands.dom.NativeEngine,
+    params: std.json.Value,
+) -> Result<Vec<LintTarget>, ba_protocol.CommandError> {
+    let all = collect_targets(engine)
+    let listed = ba_commands.jv.opt_str_list(params, "objects")?
+    match listed {
+        .None => {
+            let out = Vec.new<LintTarget>()
+            for t in all.view_of() {
+                if t.renders && is_geometry_type(t.kind) {
+                    out.push(t.clone())
+                }
+            }
+            .Ok(out)
+        }
+        .Some(names) => select_listed(all.view_of(), names.view_of()),
+    }
+}
+
+pub fn triangulate_face(positions: [ba_commands.math.Vec3], mut output: Vec<[u32; 3]>) {
+    let count = positions.len()
+    if count < 3u64 {
+        return
+    }
+    if count == 3u64 {
+        output.push([0u32, 1u32, 2u32])
+        return
+    }
+    let o_arr = ba_commands.math.Vec3.to_arr(positions[0])
+    let origin = ba_commands.math.Vec3.new(o_arr[0], o_arr[1], o_arr[2])
+    if count == 4u64 {
+        let b = ba_commands.math.Vec3.sub(positions[1], origin)
+        let c = ba_commands.math.Vec3.sub(positions[2], origin)
+        let d = ba_commands.math.Vec3.sub(positions[3], origin)
+        let bc = ba_commands.math.Vec3.cross(b, c)
+        let cd = ba_commands.math.Vec3.cross(c, d)
+        let flip = ba_commands.math.Vec3.dot(bc, cd) < 0.0f64
+        if flip {
+            output.push([0u32, 1u32, 3u32])
+            output.push([1u32, 2u32, 3u32])
+        } else {
+            output.push([0u32, 1u32, 2u32])
+            output.push([0u32, 2u32, 3u32])
+        }
+        return
+    }
+    let area = ba_commands.math.Vec3.zero()
+    for i in 1..count - 1u64 {
+        let pi = ba_commands.math.Vec3.sub(positions[i], origin)
+        let pj = ba_commands.math.Vec3.sub(positions[i + 1u64], origin)
+        let cr = ba_commands.math.Vec3.cross(pi, pj)
+        area = ba_commands.math.Vec3.add(area, cr)
+    }
+    let area_arr = ba_commands.math.Vec3.to_arr(area)
+    let aa = std.f64.abs(area_arr[0])
+    let ab = std.f64.abs(area_arr[1])
+    let ac = std.f64.abs(area_arr[2])
+    let axis = if aa >= ab && aa >= ac {
+        0u64
+    } else {
+        if ab >= ac {
+            1u64
+        } else {
+            2u64
+        }
+    }
+    let area_axis = match axis {
+        0u64 => area_arr[0],
+        1u64 => area_arr[1],
+        _ => area_arr[2],
+    }
+    if area_axis == 0.0f64 || !std.f64.is_finite(area_axis) {
+        for i in 1..count - 1u64 {
+            output.push([0u32, i.to_u32(), (i + 1u64).to_u32()])
+        }
+        return
+    }
+    let proj = Vec.new<[f64; 2]>()
+    for i in 0..count {
+        let p = ba_commands.math.Vec3.to_arr(positions[i])
+        let xy = match axis {
+            0u64 => [p[1], p[2]],
+            1u64 => [p[2], p[0]],
+            _ => [p[0], p[1]],
+        }
+        proj.push(xy)
+    }
+    let orientation = std.f64.signum(area_axis)
+    let convex = true
+    let i = 0u64
+    while i < count {
+        let t = turn_2d(proj.view_of(), orientation, i, (i + 1u64) % count, (i + 2u64) % count)
+        if t <= 0.0f64 {
+            convex = false
+            break
+        }
+        i += 1u64
+    }
+    if convex {
+        i = 2u64
+        while i < count {
+            let t = turn_2d(proj.view_of(), orientation, 0u64, 1u64, i)
+            if t <= 0.0f64 {
+                convex = false
+                break
+            }
+            i += 1u64
+        }
+    }
+    if convex {
+        i = 1u64
+        while i < count - 1u64 {
+            let t = turn_2d(proj.view_of(), orientation, 0u64, i, i + 1u64)
+            if t <= 0.0f64 {
+                convex = false
+                break
+            }
+            i += 1u64
+        }
+    }
+    if convex {
+        for j in 1..count - 1u64 {
+            output.push([0u32, j.to_u32(), (j + 1u64).to_u32()])
+        }
+        return
+    }
+    let ring = Vec.new<u64>()
+    for j in 0..count {
+        ring.push(j)
+    }
+    let cursor = 0u64
+    while ring.len() > 3u64 {
+        let n = ring.len()
+        let pos = cursor % n
+        let ear = find_ear(ring.view_of(), proj.view_of(), orientation, cursor, false)
+        if ear is .Some(p) {
+            pos = p
+        }
+        if ear is .None {
+            let flat = find_ear(ring.view_of(), proj.view_of(), orientation, cursor, true)
+            if flat is .Some(q) {
+                pos = q
+            }
+        }
+        let prev_i = if pos == 0u64 { n - 1u64 } else { pos - 1u64 }
+        let next_i = if pos + 1u64 == n { 0u64 } else { pos + 1u64 }
+        let a = ring[prev_i]
+        let b = ring[pos]
+        let c = ring[next_i]
+        output.push([a.to_u32(), b.to_u32(), c.to_u32()])
+        let _: Result<u64, std.NotFound> = try ring.remove(pos)
+        let new_len = ring.len()
+        if new_len > 0u64 {
+            cursor = pos % new_len
+        }
+    }
+    if ring.len() >= 3u64 {
+        let last = Vec.new<u64>()
+        for idx in ring {
+            last.push(idx)
+        }
+        ba_commands.jv.sort_u64(mut last)
+        output.push([last[0].to_u32(), last[1].to_u32(), last[2].to_u32()])
+    }
+}
+
+priv fn put_code(mut m: std.BTreeMap<str, bool>, code: str) {
+    if !m.contains(code) {
+        m.insert(code.clone(), true)
+    }
+}
+
+priv fn baseline_limit_error() -> ba_protocol.CommandError {
+    ba_commands.jv.err_val("Lint baseline limit (32 MiB or 262144 findings) exceeded; reduce the frame range or object selection")
+}
+
+priv fn json_f64(v: std.json.Value) -> Option<f64> {
+    let text = ba_commands.jv.encode(v)
+    ba_commands.jv.parse_f64_opt(text)
+}
+
+priv fn json_u64(v: std.json.Value) -> Option<u64> {
+    let text = ba_commands.jv.encode(v)
+    match ba_commands.jv.parse_f64_opt(text) {
+        .Some(x) => {
+            if !std.f64.is_finite(x) || x < 0.0f64 {
+                return .None
+            }
+            .Some(x.to_u64())
+        }
+        .None => .None,
+    }
+}
+
+priv fn copy_detail_slot(mut row: std.json.Value, src: std.json.Value, key: str) {
+    match ba_commands.jv.get(src, key) {
+        .Some(v) => {
+            ba_commands.jv.set(mut row, key, move v)
+        }
+        .None => { }
+    }
+}
+
+priv fn is_surface_type(kind: str) -> bool {
+    kind == "MESH"
+        || kind == "CURVE"
+        || kind == "SURFACE"
+        || kind == "FONT"
+        || kind == "META"
+        || kind == "CURVES"
+        || kind == "POINTCLOUD"
+}
+
+priv fn is_geometry_type(kind: str) -> bool {
+    is_surface_type(kind)
+}
+
+priv fn target_rank(in_scene: bool, linked: bool) -> u8 {
+    let r = 0u8
+    if !in_scene {
+        r += 2u8
+    }
+    if linked {
+        r += 1u8
+    }
+    r
+}
+
+priv fn target_from_object(obj: ba_commands.dom.ObjectData) -> LintTarget {
+    let _linked = match obj.library {
+        .Some(_) => true,
+        .None => false,
+    }
+    LintTarget {
+        name: obj.name.clone(),
+        old: obj.id,
+        kind: obj.obj_type.clone(),
+        renders: !obj.hide_render,
+        in_scene: true,
+        hide_render: obj.hide_render,
+        material_slots: obj.material_slots.clone(),
+        library: obj.library.clone(),
+    }
+}
+
+priv fn collect_targets(engine: ba_commands.dom.NativeEngine) -> Vec<LintTarget> {
+    let out = Vec.new<LintTarget>()
+    let ranks = Vec.new<u8>()
+    for obj in engine.doc.objects.view_of() {
+        let linked = match obj.library {
+            .Some(_) => true,
+            .None => false,
+        }
+        let rank = target_rank(true, linked)
+        let target = target_from_object(obj)
+        let found = false
+        let i = 0u64
+        while i < out.len() {
+            if out[i].name == target.name {
+                found = true
+                if rank < ranks[i] {
+                    out[i] = target.clone()
+                    ranks[i] = rank
+                }
+                break
+            }
+            i += 1u64
+        }
+        if !found {
+            out.push(target)
+            ranks.push(rank)
+        }
+    }
+    out
+}
+
+priv fn select_listed(
+    all: [LintTarget],
+    names: [str],
+) -> Result<Vec<LintTarget>, ba_protocol.CommandError> {
+    let out = Vec.new<LintTarget>()
+    let missing = Vec.new<str>()
+    for name in names {
+        let found = false
+        for t in all {
+            if t.name == name {
+                found = true
+                break
+            }
+        }
+        if found {
+            let already = false
+            for o in out.view_of() {
+                if o.name == name {
+                    already = true
+                    break
+                }
+            }
+            if !already {
+                for t in all {
+                    if t.name == name {
+                        out.push(t.clone())
+                        break
+                    }
+                }
+            }
+        } else {
+            missing.push(name.clone())
+        }
+    }
+    if missing.len() > 0u64 {
+        let msg: str = ""
+        msg.push("Object(s) not found: ")
+        let first = true
+        for n in missing.view_of() {
+            if !first {
+                msg.push(", ")
+            }
+            msg.push(n)
+            first = false
+        }
+        let details = ba_commands.jv.obj()
+        ba_commands.jv.set(mut details, "missing", move ba_commands.jv.str_list_v(missing.view_of()))
+        return .Err(
+            ba_commands.jv.err_not_found(msg)
+                .with_hint("Run `scene.inspect` to list object names.")
+                .with_details(details),
+        )
+    }
+    .Ok(out)
+}
+
+priv fn no_material_on_slots(t: LintTarget) -> bool {
+    let none = true
+    for slot in t.material_slots.view_of() {
+        if !slot.is_empty() {
+            none = false
+            break
+        }
+    }
+    none
+}
+
+priv fn target_nodes_set_material(
+    engine: ba_commands.dom.NativeEngine,
+    target: LintTarget,
+) -> bool {
+    for obj in engine.doc.objects.view_of() {
+        if obj.id == target.old {
+            return nodes_set_material(obj)
+        }
+    }
+    false
+}
+
+priv fn nodes_set_material(object: ba_commands.dom.ObjectData) -> bool {
+    for m in object.modifiers.view_of() {
+        if m.kind == "NODES" {
+            if m.props.contains("material") || m.props.contains("set_material") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn present(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = ba_commands.path.stat_follow(path)
+    match r {
+        .Ok(st) => {
+            match st.kind {
+                .File => st.len > 0u64,
+                _ => false,
+            }
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn located(raw: str, folder: str) -> Option<str> {
+    match ba_commands.jv.strip_prefix(raw, "//") {
+        .Some(relative) => {
+            if folder.is_empty() {
+                return .None
+            }
+            .Some(ba_commands.path.join(folder, relative))
+        }
+        .None => .Some(raw.clone()),
+    }
+}
+
+priv fn exists_path(raw: str, folder: str) -> bool needs { std.sys.Fs } {
+    match located(raw, folder) {
+        .Some(file) => present(file),
+        .None => false,
+    }
+}
+
+priv fn tile_path(path: str, tile: i64) -> Option<str> {
+    if tile < 1001i64 || tile > 2000i64 {
+        return .None
+    }
+    let tile_s = "${tile}"
+    match ba_commands.jv.split_once(path, "<UDIM>") {
+        .Some((before, after)) => {
+            return .Some("${before}${tile_s}${after}")
+        }
+        .None => { }
+    }
+    let u = (tile - 1001i64) % 10i64 + 1i64
+    let v = (tile - 1001i64) / 10i64 + 1i64
+    let uv = "u${u}_v${v}"
+    match ba_commands.jv.split_once(path, "<UVTILE>") {
+        .Some((before, after)) => .Some("${before}${uv}${after}"),
+        .None => .None,
+    }
+}
+
+priv fn missing_image(image: ba_commands.dom.ImageData, folder: str) -> bool needs { std.sys.Fs } {
+    let src = image.source
+    let file_source = src == "FILE" || src == "SEQUENCE" || src == "MOVIE" || src == "TILED"
+    if !file_source || image.packed || image.packed_bytes.len() > 0u64 {
+        return false
+    }
+    let path = if image.filepath.is_empty() {
+        image.name.clone()
+    } else {
+        image.filepath.clone()
+    }
+    if path.is_empty() {
+        return true
+    }
+    if src == "TILED" && image.tiles.len() > 0u64 {
+        let all = true
+        for tile in image.tiles.view_of() {
+            match tile_path(path, tile.to_i64()) {
+                .Some(tp) => {
+                    if !exists_path(tp, folder) {
+                        all = false
+                    }
+                }
+                .None => {
+                    all = false
+                }
+            }
+        }
+        return !all
+    }
+    !exists_path(path, folder)
+}
+
+priv fn missing_images_count(engine: ba_commands.dom.NativeEngine) -> u64 needs { std.sys.Fs } {
+    let folder = ba_commands.path.parent_or_empty(engine.file_path_val)
+    let count = 0u64
+    for img in engine.doc.images.view_of() {
+        let home = folder.clone()
+        let lib_opt = img.library.clone()
+        if lib_opt is .Some(lib_name) {
+            for lib in engine.doc.libraries.view_of() {
+                if lib.name == lib_name {
+                    home = ba_commands.path.parent_or_empty(lib.filepath)
+                    break
+                }
+            }
+        }
+        if missing_image(img, home) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn turn_2d(
+    proj: [[f64; 2]],
+    orientation: f64,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> f64 {
+    let pa = proj[a]
+    let pb = proj[b]
+    let pc = proj[c]
+    let abx = pb[0] - pa[0]
+    let aby = pb[1] - pa[1]
+    let acx = pc[0] - pa[0]
+    let acy = pc[1] - pa[1]
+    (abx * acy - aby * acx) * orientation
+}
+
+priv fn point_in_tri(
+    proj: [[f64; 2]],
+    orientation: f64,
+    a: u64,
+    b: u64,
+    c: u64,
+    p: u64,
+) -> bool {
+    turn_2d(proj, orientation, a, b, p) > 0.0f64
+        && turn_2d(proj, orientation, b, c, p) > 0.0f64
+        && turn_2d(proj, orientation, c, a, p) > 0.0f64
+}
+
+priv fn find_ear(
+    ring: [u64],
+    proj: [[f64; 2]],
+    orientation: f64,
+    cursor: u64,
+    allow_flat: bool,
+) -> Option<u64> {
+    let n = ring.len()
+    if n < 3u64 {
+        return .None
+    }
+    let offset = 0u64
+    while offset < n {
+        let pos = (cursor + offset) % n
+        let prev_i = if pos == 0u64 { n - 1u64 } else { pos - 1u64 }
+        let next_i = if pos + 1u64 == n { 0u64 } else { pos + 1u64 }
+        let a = ring[prev_i]
+        let b = ring[pos]
+        let c = ring[next_i]
+        let t = turn_2d(proj, orientation, a, b, c)
+        let candidate = if allow_flat { t == 0.0f64 } else { t > 0.0f64 }
+        if candidate {
+            let blocked = false
+            let j = 0u64
+            while j < n {
+                if j != prev_i && j != pos && j != next_i {
+                    let p = ring[j]
+                    if point_in_tri(proj, orientation, a, b, c, p) {
+                        blocked = true
+                        break
+                    }
+                }
+                j += 1u64
+            }
+            if !blocked {
+                return .Some(pos)
+            }
+        }
+        offset += 1u64
+    }
+    .None
+}

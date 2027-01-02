@@ -1,0 +1,2233 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.render.views
+
+pub const SENSOR_HEIGHT: f64 = 24.0
+pub const SENSOR_WIDTH: f64 = 36.0
+
+@derive(Copy)
+pub struct Bounds {
+    pub min: ba_commands.math.Vec3
+    pub max: ba_commands.math.Vec3
+    pub triangles: u64
+}
+
+@derive(Copy)
+pub enum Pose {
+    Matrix { cols: [f32; 16] }
+    LookAt { location: [f32; 3], target: ba_commands.math.Vec3, rotation: [f32; 4] }
+}
+
+pub struct View {
+    pub pose: Pose
+    pub vertical: bool
+    pub lens: f32
+    pub near: f32
+    pub far: f32
+    pub origin: ba_commands.math.Vec3
+    pub instance_sources: Set<str>
+}
+
+@derive(Copy)
+pub struct GeomAcc {
+    pub min: ba_commands.math.Vec3
+    pub max: ba_commands.math.Vec3
+    pub triangles: u64
+    pub any: bool
+}
+
+pub struct CameraShot {
+    pub name: str
+    pub data_name: str
+    pub temporary: bool
+    pub world: ba_commands.math.Mat4
+    pub cam_type: str
+    pub lens: f64
+    pub ortho_scale: f64
+    pub sensor_width: f64
+    pub sensor_height: f64
+    pub sensor_fit: str
+    pub shift_x: f64
+    pub shift_y: f64
+    pub near: f64
+    pub far: f64
+    pub origin: ba_commands.math.Vec3
+}
+
+pub struct TileOrigin {
+    pub changed: Vec<(u64, [f32; 3])>
+    pub active: bool
+}
+
+pub struct ViewCamera {
+    pub object: ba_commands.dom.Handle
+    pub data: ba_commands.dom.Handle
+    pub object_name: str
+    pub data_name: str
+    pub object_id: u64
+    pub data_id: u64
+    pub scene_name: str
+    pub prev_scene_camera: Option<str>
+}
+
+pub struct DocSnapshot {
+    pub doc: ba_commands.dom.MemDoc
+    pub doc_gen: u64
+    pub authored_rev: u64
+    pub snap_rev: u64
+    pub eval_dirty: bool
+    pub pending_animated_writes: Vec<std.json.Value>
+}
+
+priv fn invalid(msg: str, hint: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val_hint(msg, hint)
+}
+
+priv fn failed(reason: str) -> ba_protocol.CommandError {
+    ba_commands.jv.err(ba_protocol.ErrorCode.BlenderError, "Render view: $reason")
+}
+
+priv fn not_found_msg(msg: str) -> ba_protocol.CommandError {
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.NotFound, msg)
+}
+
+priv fn vec3_max_abs(v: ba_commands.math.Vec3) -> f64 {
+    let ax = std.f64.abs(v.x)
+    let ay = std.f64.abs(v.y)
+    let az = std.f64.abs(v.z)
+    std.f64.max(std.f64.max(ax, ay), az)
+}
+
+priv fn vec3_is_zero(v: ba_commands.math.Vec3) -> bool {
+    v.x == 0.0 && v.y == 0.0 && v.z == 0.0
+}
+
+priv fn try_norm(v: ba_commands.math.Vec3) -> Option<ba_commands.math.Vec3> {
+    let l2 = ba_commands.math.Vec3.len_sq(v)
+    if l2 > 0.0 && std.f64.is_finite(l2) {
+        let l = std.f64.sqrt(l2)
+        if l > 0.0 && std.f64.is_finite(l) {
+            return .Some(ba_commands.math.Vec3.scale(v, 1.0 / l))
+        }
+    }
+    .None
+}
+
+priv fn unit_dir(x: f64, y: f64, z: f64) -> ba_commands.math.Vec3 {
+    let raw = ba_commands.math.Vec3.new(x, y, z)
+    match try_norm(raw) {
+        .Some(v) => v,
+        .None => ba_commands.math.Vec3.new(0.0, 0.0, 1.0),
+    }
+}
+
+priv fn json_is_list(v: std.json.Value) -> bool {
+    match v {
+        .List { items: _ } => true,
+        _ => false,
+    }
+}
+
+priv fn json_num(item: std.json.Value) -> Option<f64> {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "v", item.clone())
+    ba_commands.jv.f64_at(o, "v")
+}
+
+priv fn json_str(item: std.json.Value) -> Option<str> {
+    let o = ba_commands.jv.obj()
+    ba_commands.jv.set(mut o, "v", item.clone())
+    ba_commands.jv.str_at(o, "v")
+}
+
+priv fn read_f64_array_field(value: std.json.Value, key: str, n: u64) -> Option<Vec<f64>> {
+    let field = match ba_commands.jv.get(value, key) {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    if !json_is_list(field) {
+        return .None
+    }
+    let items = ba_commands.jv.items(field)
+    if items.len() != n {
+        return .None
+    }
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        match json_num(items[i]) {
+            .Some(x) => out.push(x),
+            .None => return .None,
+        }
+    }
+    .Some(out)
+}
+
+priv fn read_mat16_field(value: std.json.Value, key: str) -> Option<[f64; 16]> {
+    let xs_opt = read_f64_array_field(value, key, 16u64)
+    let xs = match xs_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let arr: [f64; 16] = [0.0; 16]
+    for i in 0..16 {
+        arr[i] = xs[i]
+    }
+    .Some(arr)
+}
+
+priv fn parse_vec3_field(value: std.json.Value, key: str, path: str) -> Result<ba_commands.math.Vec3, ba_protocol.CommandError> {
+    let xs_opt = read_f64_array_field(value, key, 3u64)
+    match xs_opt {
+        .Some(xs) => {
+            let ok = std.f64.is_finite(xs[0]) && std.f64.is_finite(xs[1]) && std.f64.is_finite(xs[2])
+            if !ok {
+                return .Err(invalid(
+                    "${path}.${key} must be a finite XYZ vector",
+                    "Pass three finite world-space numbers for ${path}.${key}, e.g. [0,-5,2].",
+                ))
+            }
+            .Ok(ba_commands.math.Vec3.new(xs[0], xs[1], xs[2]))
+        }
+        .None => .Err(invalid(
+            "${path}.${key} must be a finite XYZ vector",
+            "Pass three finite world-space numbers for ${path}.${key}, e.g. [0,-5,2].",
+        )),
+    }
+}
+
+priv fn bad_matrix(path: str) -> ba_protocol.CommandError {
+    invalid(
+        "${path}: invalid or conflicting camera matrix",
+        "Use one finite, invertible column-major affine matrix_world or view_matrix (16 numbers), without location, target or up.",
+    )
+}
+
+priv fn coincident_error(path: str) -> ba_protocol.CommandError {
+    invalid(
+        "${path}.location and ${path}.target coincide",
+        "Move ${path}.location away from ${path}.target, e.g. location:[0,-5,2], target:[0,0,0].",
+    )
+}
+
+pub fn Pose.parse(value: std.json.Value, path: str) -> Result<Pose, ba_protocol.CommandError> {
+    let has_mw = ba_commands.jv.has(value, "matrix_world")
+    let has_vm = ba_commands.jv.has(value, "view_matrix")
+    if has_mw || has_vm {
+        let has_conflict = ba_commands.jv.has(value, "location")
+            || ba_commands.jv.has(value, "target")
+            || ba_commands.jv.has(value, "up")
+            || (has_mw && has_vm)
+        if has_conflict {
+            return .Err(bad_matrix(path))
+        }
+        let inverse = has_vm
+        let key = if inverse { "view_matrix" } else { "matrix_world" }
+        let cols_opt = read_mat16_field(value, key)
+        let cols = match cols_opt {
+            .Some(c) => c,
+            .None => return .Err(bad_matrix(path)),
+        }
+        let matrix = ba_commands.math.Mat4.from_cols_arr(cols)
+        let rows = ba_commands.math.Mat4.to_rows(matrix)
+        let row3_ok = std.f64.abs(rows[12]) <= 1e-8
+            && std.f64.abs(rows[13]) <= 1e-8
+            && std.f64.abs(rows[14]) <= 1e-8
+            && std.f64.abs(rows[15] - 1.0) <= 1e-8
+        if !ba_commands.math.Mat4.is_finite(matrix)
+            || ba_commands.math.Mat4.det(matrix) == 0.0
+            || !row3_ok
+        {
+            return .Err(bad_matrix(path))
+        }
+        let world_opt = if inverse {
+            ba_commands.math.Mat4.inv(matrix)
+        } else {
+            Option.Some(matrix)
+        }
+        let world_d = match world_opt {
+            .Some(m) => m,
+            .None => return .Err(bad_matrix(path)),
+        }
+        let world_cols32 = ba_commands.math.Mat4.to_cols_f32(world_d)
+        let world_f = ba_commands.math.Mat4.from_cols_f32(world_cols32)
+        let inv_ok = match ba_commands.math.Mat4.inv(world_f) {
+            .Some(inv) => ba_commands.math.Mat4.is_finite(inv),
+            .None => false,
+        }
+        if !ba_commands.math.Mat4.is_finite(world_f)
+            || ba_commands.math.Mat4.det(world_f) == 0.0
+            || !inv_ok
+        {
+            return .Err(bad_matrix(path))
+        }
+        return .Ok(Pose.Matrix { cols: world_cols32 })
+    }
+    let loc_vec = parse_vec3_field(value, "location", path)?
+    let tgt_vec = parse_vec3_field(value, "target", path)?
+    if loc_vec.x == tgt_vec.x && loc_vec.y == tgt_vec.y && loc_vec.z == tgt_vec.z {
+        return .Err(coincident_error(path))
+    }
+    let loc32 = ba_commands.math.Vec3.to_f32(loc_vec)
+    let location = ba_commands.math.Vec3.from_f32(loc32)
+    if !ba_commands.math.Vec3.is_finite(location) {
+        return .Err(invalid(
+            "${path}.location outside float range",
+            "Use smaller world coordinates.",
+        ))
+    }
+    let diff = ba_commands.math.Vec3.sub(location, tgt_vec)
+    let z = match try_norm(diff) {
+        .Some(v) => v,
+        .None => return .Err(coincident_error(path)),
+    }
+    let up_raw = if ba_commands.jv.has(value, "up") {
+        parse_vec3_field(value, "up", path)?
+    } else {
+        ba_commands.math.Vec3.new(0.0, 0.0, 1.0)
+    }
+    let up = match try_norm(up_raw) {
+        .Some(v) => v,
+        .None => return .Err(invalid("${path}.up is zero", "Use a nonzero up vector, e.g. [0,0,1].")),
+    }
+    let x0 = ba_commands.math.Vec3.cross(up, z)
+    let x_raw = x0
+    if ba_commands.math.Vec3.len_sq(x0) < 1e-16 {
+        let base = if std.f64.abs(z.y) < 0.9 {
+            ba_commands.math.Vec3.new(0.0, 1.0, 0.0)
+        } else {
+            ba_commands.math.Vec3.new(1.0, 0.0, 0.0)
+        }
+        x_raw = ba_commands.math.Vec3.cross(base, z)
+    }
+    let x = match try_norm(x_raw) {
+        .Some(v) => v,
+        .None => ba_commands.math.Vec3.new(1.0, 0.0, 0.0),
+    }
+    let y = ba_commands.math.Vec3.cross(z, x)
+    let mat3 = ba_commands.math.Mat3.from_cols(x, y, z)
+    let q0 = ba_commands.math.Quat.from_mat3(mat3)
+    let q = if ba_commands.math.Quat.len_sq(q0) > 0.0 {
+        ba_commands.math.Quat.norm(q0)
+    } else {
+        ba_commands.math.Quat.identity()
+    }
+    let rot = ba_commands.math.Quat.to_wxyz_f32(q)
+    .Ok(Pose.LookAt {
+        location: loc32,
+        target: tgt_vec,
+        rotation: rot,
+    })
+}
+
+priv fn jv_number_f64(value: std.json.Value, key: str, fallback: f64) -> f64 {
+    if ba_commands.jv.has(value, key) {
+        match ba_commands.jv.f64_at(value, key) {
+            .Some(x) => x,
+            .None => std.f64.NAN,
+        }
+    } else {
+        fallback
+    }
+}
+
+pub fn View.parse(value: std.json.Value, path: str) -> Result<View, ba_protocol.CommandError> {
+    let pose = Pose.parse(value, path)?
+    let vertical = ba_commands.jv.has(value, "fov_v")
+    let lens: f32 = if vertical {
+        let angle = match ba_commands.jv.f64_at(value, "fov_v") {
+            .Some(x) => x,
+            .None => std.f64.NAN,
+        }
+        if ba_commands.jv.has(value, "lens") || !(angle > 0.0 && angle < 180.0) {
+            return .Err(invalid(
+                "${path}.fov_v must be between 0 and 180 degrees and replaces lens",
+                "Pass fov_v:45 without lens.",
+            ))
+        }
+        let half = ba_commands.math.deg_to_rad(angle) * 0.5
+        let t = std.f64.tan(half)
+        (SENSOR_HEIGHT / (2.0 * t)).to_f32()
+    } else {
+        jv_number_f64(value, "lens", 50.0).to_f32()
+    }
+    if !std.f32.is_finite(lens) || lens < 1.0f32 {
+        if vertical {
+            return .Err(invalid(
+                "${path}.fov_v produces an unsupported lens",
+                "Use a vertical FOV above 0 and at most 170.47 degrees (1 mm minimum lens).",
+            ))
+        }
+        return .Err(invalid(
+            "${path}.lens must be at least 1 mm",
+            "Use a finite ${path}.lens in millimetres (minimum 1), or omit it for 50 mm.",
+        ))
+    }
+    let near = jv_number_f64(value, "clip_start", 0.1).to_f32()
+    let far = jv_number_f64(value, "clip_end", 1000.0).to_f32()
+    if !std.f32.is_finite(near)
+        || !std.f32.is_finite(far)
+        || near < 0.000001f32
+        || far <= near
+    {
+        return .Err(invalid(
+            "${path} has an invalid clipping range",
+            "Use finite distances with 0.000001 <= clip_start < clip_end, e.g. 0.1 and 1000.",
+        ))
+    }
+    .Ok(View {
+        pose: pose,
+        vertical: vertical,
+        lens: lens,
+        near: near,
+        far: far,
+        origin: ba_commands.math.Vec3.zero(),
+        instance_sources: Set.new<str>(),
+    })
+}
+
+pub fn framed_with_dir(
+    min: ba_commands.math.Vec3,
+    max: ba_commands.math.Vec3,
+    aspect: f64,
+    dir_in: ba_commands.math.Vec3,
+    base_lens: f64,
+) -> Result<View, ba_protocol.CommandError> {
+    let center0 = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.add(min, max), 0.5)
+    let half = ba_commands.math.Vec3.scale(ba_commands.math.Vec3.sub(max, min), 0.5)
+    let eps_f32 = std.f32.EPSILON.to_f64()
+    let origin = if vec3_max_abs(center0) * eps_f32 > vec3_max_abs(half) * 0.02 {
+        let c32 = ba_commands.math.Vec3.to_f32(center0)
+        ba_commands.math.Vec3.from_f32(c32)
+    } else {
+        ba_commands.math.Vec3.zero()
+    }
+    let center = ba_commands.math.Vec3.sub(center0, origin)
+    let z = match try_norm(dir_in) {
+        .Some(v) => v,
+        .None => ba_commands.math.Vec3.new(0.0, 0.0, 1.0),
+    }
+    let x0 = ba_commands.math.Vec3.cross(ba_commands.math.Vec3.new(0.0, 0.0, 1.0), z)
+    let x_raw = x0
+    if ba_commands.math.Vec3.len_sq(x0) < 1e-16 {
+        let base = if std.f64.abs(z.y) < 0.9 {
+            ba_commands.math.Vec3.new(0.0, 1.0, 0.0)
+        } else {
+            ba_commands.math.Vec3.new(1.0, 0.0, 0.0)
+        }
+        x_raw = ba_commands.math.Vec3.cross(base, z)
+    }
+    let x = match try_norm(x_raw) {
+        .Some(v) => v,
+        .None => ba_commands.math.Vec3.new(1.0, 0.0, 0.0),
+    }
+    let y = ba_commands.math.Vec3.cross(z, x)
+    let tan = (18.0 / base_lens) * 0.9
+    let aspect_min = if aspect < 1.0 { aspect } else { 1.0 }
+    let aspect_max = if aspect > 1.0 { aspect } else { 1.0 }
+    let sx = tan * aspect_min
+    let sy = tan / aspect_max
+    let distance: f64 = 1e-4
+    let depth: f64 = 0.0
+    for i in 0..8u64 {
+        let s1 = if (i & 1u64) == 0u64 { -1.0 } else { 1.0 }
+        let s2 = if (i & 2u64) == 0u64 { -1.0 } else { 1.0 }
+        let s4 = if (i & 4u64) == 0u64 { -1.0 } else { 1.0 }
+        let p = ba_commands.math.Vec3.mul(half, ba_commands.math.Vec3.new(s1, s2, s4))
+        let dz = ba_commands.math.Vec3.dot(p, z)
+        if dz > depth {
+            depth = dz
+        }
+        let ex = std.f64.abs(ba_commands.math.Vec3.dot(p, x)) / sx
+        let ey = std.f64.abs(ba_commands.math.Vec3.dot(p, y)) / sy
+        let e = std.f64.max(ex, ey)
+        let cand = dz + e
+        if cand > distance {
+            distance = cand
+        }
+    }
+    let depth_cand = depth * 1.01
+    if depth_cand > distance {
+        distance = depth_cand
+    }
+    for _i in 0..64u64 {
+        let eye_raw = ba_commands.math.Vec3.add(center, ba_commands.math.Vec3.scale(z, distance))
+        let eye_q = ba_commands.math.Vec3.from_f32(ba_commands.math.Vec3.to_f32(eye_raw))
+        let offset = ba_commands.math.Vec3.sub(eye_q, center)
+        let back_opt = try_norm(offset)
+        match back_opt {
+            .Some(back) => {
+                let right_raw = ba_commands.math.Vec3.cross(
+                    ba_commands.math.Vec3.new(0.0, 0.0, 1.0),
+                    back,
+                )
+                let right = match try_norm(right_raw) {
+                    .Some(v) => v,
+                    .None => ba_commands.math.Vec3.new(1.0, 0.0, 0.0),
+                }
+                let up = ba_commands.math.Vec3.cross(back, right)
+                let nearest: f64 = std.f64.INFINITY
+                let farthest: f64 = 0.0
+                let fill: f64 = 0.0
+                for i in 0..8u64 {
+                    let s1 = if (i & 1u64) == 0u64 { -1.0 } else { 1.0 }
+                    let s2 = if (i & 2u64) == 0u64 { -1.0 } else { 1.0 }
+                    let s4 = if (i & 4u64) == 0u64 { -1.0 } else { 1.0 }
+                    let p = ba_commands.math.Vec3.mul(
+                        half,
+                        ba_commands.math.Vec3.new(s1, s2, s4),
+                    )
+                    let d = ba_commands.math.Vec3.dot(
+                        ba_commands.math.Vec3.sub(offset, p),
+                        back,
+                    )
+                    if d < nearest {
+                        nearest = d
+                    }
+                    if d > farthest {
+                        farthest = d
+                    }
+                    let qx = std.f64.abs(ba_commands.math.Vec3.dot(p, right)) / sx
+                    let qy = std.f64.abs(ba_commands.math.Vec3.dot(p, up)) / sy
+                    let qm = std.f64.max(qx, qy)
+                    if d != 0.0 {
+                        let q = qm / d
+                        if q > fill {
+                            fill = q
+                        }
+                    } else {
+                        fill = std.f64.INFINITY
+                    }
+                }
+                if nearest > 4e-6 && fill <= 1.001 {
+                    let lens = if fill > 0.0 {
+                        std.f64.clamp(base_lens / fill, base_lens, 5000.0)
+                    } else {
+                        base_lens
+                    }
+                    let obj = ba_commands.jv.obj()
+                    ba_commands.jv.set(
+                        mut obj,
+                        "location",
+                        ba_commands.jv.f64_3_v([eye_q.x, eye_q.y, eye_q.z]),
+                    )
+                    ba_commands.jv.set(
+                        mut obj,
+                        "target",
+                        ba_commands.jv.f64_3_v([center.x, center.y, center.z]),
+                    )
+                    ba_commands.jv.set(mut obj, "lens", ba_commands.jv.f64_v(lens))
+                    ba_commands.jv.set(
+                        mut obj,
+                        "clip_start",
+                        ba_commands.jv.f64_v(nearest * 0.25),
+                    )
+                    ba_commands.jv.set(
+                        mut obj,
+                        "clip_end",
+                        ba_commands.jv.f64_v(farthest * 2.0),
+                    )
+                    let view = View.parse(obj, "targets")?
+                    let out = view
+                    out.origin = origin
+                    return .Ok(out)
+                }
+            }
+            .None => {}
+        }
+        let min_step = vec3_max_abs(center) * eps_f32
+        let step = distance * 1.15
+        distance = if step > min_step { step } else { min_step }
+    }
+    .Err(failed("target outside camera precision"))
+}
+
+pub fn framed(
+    min: ba_commands.math.Vec3,
+    max: ba_commands.math.Vec3,
+    aspect: f64,
+) -> Result<View, ba_protocol.CommandError> {
+    framed_with_dir(
+        min,
+        max,
+        aspect,
+        ba_commands.math.Vec3.new(3.0, -5.0, 3.0),
+        50.0,
+    )
+}
+
+priv fn find_object_index(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    for i in 0..e.doc.objects.len() {
+        if e.doc.objects[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_object_index_by_id(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    for i in 0..e.doc.objects.len() {
+        if e.doc.objects[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_mesh_index_by_id(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    for i in 0..e.doc.meshes.len() {
+        if e.doc.meshes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_mesh_index_by_name(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    for i in 0..e.doc.meshes.len() {
+        if e.doc.meshes[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_pointcloud_index(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    for i in 0..e.doc.pointclouds.len() {
+        if e.doc.pointclouds[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_curves_index(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    for i in 0..e.doc.curves.len() {
+        if e.doc.curves[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_camera_data_index(e: ba_commands.dom.NativeEngine, id: u64) -> Option<u64> {
+    for i in 0..e.doc.cameras.len() {
+        if e.doc.cameras[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_collection_index(e: ba_commands.dom.NativeEngine, name: str) -> Option<u64> {
+    for i in 0..e.doc.collections.len() {
+        if e.doc.collections[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn GeomAcc.new() -> GeomAcc {
+    GeomAcc {
+        min: ba_commands.math.Vec3.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY),
+        max: ba_commands.math.Vec3.new(
+            std.f64.NEG_INFINITY,
+            std.f64.NEG_INFINITY,
+            std.f64.NEG_INFINITY,
+        ),
+        triangles: 0u64,
+        any: false,
+    }
+}
+
+pub fn GeomAcc.add_point(mut a: GeomAcc, p: ba_commands.math.Vec3) {
+    if !ba_commands.math.Vec3.is_finite(p) {
+        return
+    }
+    if p.x < a.min.x {
+        a.min.x = p.x
+    }
+    if p.y < a.min.y {
+        a.min.y = p.y
+    }
+    if p.z < a.min.z {
+        a.min.z = p.z
+    }
+    if p.x > a.max.x {
+        a.max.x = p.x
+    }
+    if p.y > a.max.y {
+        a.max.y = p.y
+    }
+    if p.z > a.max.z {
+        a.max.z = p.z
+    }
+    a.any = true
+}
+
+priv fn object_rotation(obj: ba_commands.dom.ObjectData) -> ba_commands.math.Quat {
+    let mode = obj.rotation_mode
+    if mode == "QUATERNION" {
+        let q = obj.rotation_quaternion
+        let q0 = ba_commands.math.Quat.from_xyzw(
+            q[1].to_f64(),
+            q[2].to_f64(),
+            q[3].to_f64(),
+            q[0].to_f64(),
+        )
+        if ba_commands.math.Quat.len_sq(q0) > 0.0 {
+            return ba_commands.math.Quat.norm(q0)
+        }
+        return ba_commands.math.Quat.identity()
+    }
+    if mode == "AXIS_ANGLE" {
+        let aa = obj.rotation_axis_angle
+        let axis_raw = ba_commands.math.Vec3.new(
+            aa[1].to_f64(),
+            aa[2].to_f64(),
+            aa[3].to_f64(),
+        )
+        match try_norm(axis_raw) {
+            .Some(axis) => return ba_commands.math.Quat.from_axis_angle(axis, aa[0].to_f64()),
+            .None => return ba_commands.math.Quat.identity(),
+        }
+    }
+    let eul = ba_commands.math.Vec3.from_f32(obj.rotation_euler)
+    let order = if mode == "" { "XYZ" } else { mode }
+    ba_commands.math.Quat.from_euler(eul, order)
+}
+
+priv fn object_world_rec(
+    e: ba_commands.dom.NativeEngine,
+    idx: u64,
+    mut visited: Set<u64>,
+) -> ba_commands.math.Mat4 {
+    if idx >= e.doc.objects.len() {
+        return ba_commands.math.Mat4.identity()
+    }
+    let obj_id = e.doc.objects[idx].id
+    if visited.contains(obj_id) {
+        return ba_commands.math.Mat4.identity()
+    }
+    visited.insert(obj_id)
+    match e.doc.objects[idx].matrix_world_override {
+        .Some(cols) => return ba_commands.math.Mat4.from_cols_f32(cols),
+        .None => {}
+    }
+    let loc = ba_commands.math.Vec3.from_f32(e.doc.objects[idx].location)
+    let rot = object_rotation(e.doc.objects[idx])
+    let scl = ba_commands.math.Vec3.from_f32(e.doc.objects[idx].scale)
+    let local = ba_commands.math.Mat4.from_trs(loc, rot, scl)
+    let parent_opt = e.doc.objects[idx].parent.clone()
+    match parent_opt {
+        .Some(p) => {
+            if p.len() > 0 {
+                match find_object_index(e, p) {
+                    .Some(pidx) => {
+                        let pw = object_world_rec(e, pidx, mut visited)
+                        let pinv = ba_commands.math.Mat4.from_cols_f32(
+                            e.doc.objects[idx].matrix_parent_inverse,
+                        )
+                        return ba_commands.math.Mat4.mul(
+                            ba_commands.math.Mat4.mul(pw, pinv),
+                            local,
+                        )
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    local
+}
+
+pub fn object_world_matrix(e: ba_commands.dom.NativeEngine, idx: u64) -> ba_commands.math.Mat4 {
+    let visited = Set.new<u64>()
+    object_world_rec(e, idx, mut visited)
+}
+
+priv fn relative_key_pos(
+    md: ba_commands.dom.MeshData,
+    rel_name: str,
+    base_p: ba_commands.math.Vec3,
+    i: u64,
+) -> ba_commands.math.Vec3 {
+    if rel_name == "" || rel_name == "Basis" {
+        return base_p
+    }
+    for k in 0..md.shape_keys.len() {
+        if md.shape_keys[k].name == rel_name {
+            if i < md.shape_keys[k].positions.len() {
+                return ba_commands.math.Vec3.from_f32(md.shape_keys[k].positions[i])
+            }
+            return base_p
+        }
+    }
+    base_p
+}
+
+priv fn apply_shape_keys_mesh(
+    md: ba_commands.dom.MeshData,
+    i: u64,
+    base_p: ba_commands.math.Vec3,
+) -> ba_commands.math.Vec3 {
+    if md.shape_keys.len() == 0 {
+        return base_p
+    }
+    let p = base_p
+    for k in 0..md.shape_keys.len() {
+        if k == 0 {
+            continue
+        }
+        if md.shape_keys[k].mute || md.shape_keys[k].value == 0.0 {
+            continue
+        }
+        if i >= md.shape_keys[k].positions.len() {
+            continue
+        }
+        let target = ba_commands.math.Vec3.from_f32(md.shape_keys[k].positions[i])
+        let rel = relative_key_pos(md, md.shape_keys[k].relative_key, base_p, i)
+        let delta = ba_commands.math.Vec3.sub(target, rel)
+        p = ba_commands.math.Vec3.add(
+            p,
+            ba_commands.math.Vec3.scale(delta, md.shape_keys[k].value.to_f64()),
+        )
+    }
+    p
+}
+
+priv fn add_mesh_bounds(
+    e: ba_commands.dom.NativeEngine,
+    midx: u64,
+    world: ba_commands.math.Mat4,
+    mut acc: GeomAcc,
+) {
+    if midx >= e.doc.meshes.len() {
+        return
+    }
+    let pcount = e.doc.meshes[midx].geom.positions.len()
+    for i in 0..pcount {
+        let base_p = ba_commands.math.Vec3.from_f32(e.doc.meshes[midx].geom.positions[i])
+        let local_p = apply_shape_keys_mesh(e.doc.meshes[midx], i, base_p)
+        let wp = ba_commands.math.Mat4.transform_point(world, local_p)
+        acc.add_point(wp)
+    }
+    let tri_tuple = ba_commands.dom.MeshGeometry.triangulate(e.doc.meshes[midx].geom)
+    let tris = tri_tuple.0
+    acc.triangles = acc.triangles + tris.len()
+}
+
+priv fn add_curves_bounds(
+    e: ba_commands.dom.NativeEngine,
+    cidx: u64,
+    world: ba_commands.math.Mat4,
+    mut acc: GeomAcc,
+) {
+    if cidx >= e.doc.curves.len() {
+        return
+    }
+    for k in 0..e.doc.curves[cidx].attributes.len() {
+        let aname = e.doc.curves[cidx].attributes[k].name
+        if aname == "position" || aname == "Position" {
+            let vals_clone = e.doc.curves[cidx].attributes[k].values.clone()
+            match vals_clone {
+                .Floats { data } => {
+                    let n = data.len() / 3u64
+                    for i in 0..n {
+                        let base = i * 3u64
+                        let local_p = ba_commands.math.Vec3.new(
+                            data[base].to_f64(),
+                            data[base + 1u64].to_f64(),
+                            data[base + 2u64].to_f64(),
+                        )
+                        let wp = ba_commands.math.Mat4.transform_point(world, local_p)
+                        acc.add_point(wp)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn add_pointcloud_bounds(
+    e: ba_commands.dom.NativeEngine,
+    pidx: u64,
+    world: ba_commands.math.Mat4,
+    mut acc: GeomAcc,
+) {
+    if pidx >= e.doc.pointclouds.len() {
+        return
+    }
+    let expanded = false
+    let tlen = e.doc.pointclouds[pidx].instance_transforms.len()
+    if tlen > 0 {
+        let proto_mesh_opt = e.doc.pointclouds[pidx].instance_proto_mesh.clone()
+        match proto_mesh_opt {
+            .Some(mname) => {
+                if mname.len() > 0 {
+                    match find_mesh_index_by_name(e, mname) {
+                        .Some(midx) => {
+                            expanded = true
+                            for i in 0..tlen {
+                                let aff = e.doc.pointclouds[pidx].instance_transforms[i]
+                                let tm = ba_commands.math.Mat4.from_affine(aff)
+                                let inst_world = ba_commands.math.Mat4.mul(world, tm)
+                                let pcount = e.doc.meshes[midx].geom.positions.len()
+                                for j in 0..pcount {
+                                    let lp = ba_commands.math.Vec3.from_f32(
+                                        e.doc.meshes[midx].geom.positions[j],
+                                    )
+                                    let wp = ba_commands.math.Mat4.transform_point(
+                                        inst_world,
+                                        lp,
+                                    )
+                                    acc.add_point(wp)
+                                }
+                                let tri_tuple = ba_commands.dom.MeshGeometry.triangulate(
+                                    e.doc.meshes[midx].geom,
+                                )
+                                let tris = tri_tuple.0
+                                acc.triangles = acc.triangles
+                                    + std.u64.saturating_mul(tris.len(), 1u64)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    if !expanded {
+        let n = e.doc.pointclouds[pidx].positions.len()
+        for i in 0..n {
+            let lp = ba_commands.math.Vec3.from_f32(e.doc.pointclouds[pidx].positions[i])
+            let wp = ba_commands.math.Mat4.transform_point(world, lp)
+            acc.add_point(wp)
+        }
+    }
+}
+
+priv fn accumulate_collection_bounds(
+    e: ba_commands.dom.NativeEngine,
+    cidx: u64,
+    inst_extra: ba_commands.math.Mat4,
+    mut acc: GeomAcc,
+    mut visited_objs: Set<u64>,
+    mut visited_colls: Set<u64>,
+) {
+    if cidx >= e.doc.collections.len() {
+        return
+    }
+    let cid = e.doc.collections[cidx].id
+    if visited_colls.contains(cid) {
+        return
+    }
+    visited_colls.insert(cid)
+    let off = ba_commands.math.Mat4.from_translation(
+        ba_commands.math.Vec3.from_f32(e.doc.collections[cidx].instance_offset),
+    )
+    let member_extra = ba_commands.math.Mat4.mul(inst_extra, off)
+    let members = e.doc.collections[cidx].objects.clone()
+    for i in 0..members.len() {
+        match find_object_index(e, members[i]) {
+            .Some(mi) => accumulate_object_bounds(
+                e,
+                mi,
+                member_extra,
+                mut acc,
+                mut visited_objs,
+                mut visited_colls,
+            ),
+            .None => {}
+        }
+    }
+    let children = e.doc.collections[cidx].children.clone()
+    for i in 0..children.len() {
+        match find_collection_index(e, children[i]) {
+            .Some(ci) => accumulate_collection_bounds(
+                e,
+                ci,
+                member_extra,
+                mut acc,
+                mut visited_objs,
+                mut visited_colls,
+            ),
+            .None => {}
+        }
+    }
+    let _ = visited_colls.remove(cid)
+}
+
+priv fn accumulate_object_bounds(
+    e: ba_commands.dom.NativeEngine,
+    idx: u64,
+    extra: ba_commands.math.Mat4,
+    mut acc: GeomAcc,
+    mut visited_objs: Set<u64>,
+    mut visited_colls: Set<u64>,
+) {
+    if idx >= e.doc.objects.len() {
+        return
+    }
+    let obj_id = e.doc.objects[idx].id
+    if visited_objs.contains(obj_id) {
+        return
+    }
+    visited_objs.insert(obj_id)
+    if e.doc.objects[idx].hide_render {
+        let _ = visited_objs.remove(obj_id)
+        return
+    }
+    let world = ba_commands.math.Mat4.mul(extra, object_world_matrix(e, idx))
+    let itype = e.doc.objects[idx].instance_type
+    if itype == "COLLECTION" {
+        let coll_opt = e.doc.objects[idx].instance_collection.clone()
+        match coll_opt {
+            .Some(cname) => {
+                if cname.len() > 0 {
+                    match find_collection_index(e, cname) {
+                        .Some(cidx) => accumulate_collection_bounds(
+                            e,
+                            cidx,
+                            world,
+                            mut acc,
+                            mut visited_objs,
+                            mut visited_colls,
+                        ),
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let dk = e.doc.objects[idx].data_kind
+    let is_mesh = match dk {
+        .Mesh => true,
+        _ => false,
+    }
+    if is_mesh || e.doc.objects[idx].obj_type == "MESH" {
+        let did = e.doc.objects[idx].data_id
+        match find_mesh_index_by_id(e, did) {
+            .Some(midx) => add_mesh_bounds(e, midx, world, mut acc),
+            .None => {}
+        }
+    }
+    let is_pc = match dk {
+        .PointCloud => true,
+        _ => false,
+    }
+    if is_pc || e.doc.objects[idx].obj_type == "POINTCLOUD" {
+        let did = e.doc.objects[idx].data_id
+        match find_pointcloud_index(e, did) {
+            .Some(pidx) => add_pointcloud_bounds(e, pidx, world, mut acc),
+            .None => {}
+        }
+    }
+    let is_curves = match dk {
+        .Curves => true,
+        .Curve => true,
+        _ => false,
+    }
+    if is_curves || e.doc.objects[idx].obj_type == "CURVES" {
+        let did = e.doc.objects[idx].data_id
+        match find_curves_index(e, did) {
+            .Some(cidx) => add_curves_bounds(e, cidx, world, mut acc),
+            .None => {}
+        }
+    }
+    let _ = visited_objs.remove(obj_id)
+}
+
+pub fn Bounds.measure(
+    eng: ba_commands.dom.NativeEngine,
+    name: str,
+    _simplify: i32,
+) -> Result<Bounds, str> {
+    let acc = GeomAcc.new()
+    let visited_objs = Set.new<u64>()
+    let visited_colls = Set.new<u64>()
+    let extra = ba_commands.math.Mat4.identity()
+    if name.len() == 0u64 {
+        let count = eng.doc.objects.len()
+        for i in 0..count {
+            accumulate_object_bounds(
+                eng,
+                i,
+                extra,
+                mut acc,
+                mut visited_objs,
+                mut visited_colls,
+            )
+        }
+        if !acc.any {
+            return .Err("scene has no render-visible geometry")
+        }
+        return .Ok(Bounds {
+            min: acc.min,
+            max: acc.max,
+            triangles: acc.triangles,
+        })
+    }
+    let idx_opt = find_object_index(eng, name)
+    let idx = match idx_opt {
+        .Some(i) => i,
+        .None => return .Err("no scene object named '${name}'"),
+    }
+    accumulate_object_bounds(
+        eng,
+        idx,
+        extra,
+        mut acc,
+        mut visited_objs,
+        mut visited_colls,
+    )
+    if !acc.any {
+        return .Err("object '${name}' has no render-visible geometry")
+    }
+    .Ok(Bounds {
+        min: acc.min,
+        max: acc.max,
+        triangles: acc.triangles,
+    })
+}
+
+priv fn collection_contains_object(
+    eng: ba_commands.dom.NativeEngine,
+    coll_name: str,
+    target_name: str,
+    mut visited: Set<u64>,
+) -> bool {
+    let cidx_opt = find_collection_index(eng, coll_name)
+    let cidx = match cidx_opt {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let cid = eng.doc.collections[cidx].id
+    if visited.contains(cid) {
+        return false
+    }
+    visited.insert(cid)
+    let objs = eng.doc.collections[cidx].objects.clone()
+    for i in 0..objs.len() {
+        if objs[i] == target_name {
+            return true
+        }
+    }
+    let children = eng.doc.collections[cidx].children.clone()
+    for i in 0..children.len() {
+        if collection_contains_object(eng, children[i], target_name, mut visited) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn instance_sources(
+    eng: ba_commands.dom.NativeEngine,
+    name: str,
+    mut out: Set<str>,
+) {
+    let idx_opt = find_object_index(eng, name)
+    let idx = match idx_opt {
+        .Some(i) => i,
+        .None => return,
+    }
+    let itype0 = eng.doc.objects[idx].instance_type
+    let has_icoll0 = match eng.doc.objects[idx].instance_collection {
+        .Some(c) => c.len() > 0,
+        .None => false,
+    }
+    if (itype0 == "COLLECTION" && has_icoll0) || itype0 == "VERTS" || itype0 == "FACES" {
+        out.insert(name.clone())
+    }
+    let count = eng.doc.objects.len()
+    let parent_opt = eng.doc.objects[idx].parent.clone()
+    for i in 0..count {
+        let itype = eng.doc.objects[i].instance_type
+        if itype == "COLLECTION" {
+            let coll_opt = eng.doc.objects[i].instance_collection.clone()
+            match coll_opt {
+                .Some(coll_name) => {
+                    if coll_name.len() > 0 {
+                        let visited = Set.new<u64>()
+                        if collection_contains_object(eng, coll_name, name, mut visited) {
+                            let iname = eng.doc.objects[i].name.clone()
+                            out.insert(iname)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        } else if itype == "VERTS" || itype == "FACES" {
+            match parent_opt {
+                .Some(p) => {
+                    if p == eng.doc.objects[i].name {
+                        let iname = eng.doc.objects[i].name.clone()
+                        out.insert(iname)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn trim_decimal_tail(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '0' {
+        end = end - 1u64
+    }
+    if end > 0u64 && s.byte(end - 1u64) == '.' {
+        end = end - 1u64
+    }
+    s[0..end]
+}
+
+priv fn fmt_size_dim(n: f64) -> str {
+    if n > 0.0 && n < 0.001 {
+        let exp_f = std.f64.floor(std.f64.log10(n))
+        let exp_i0 = exp_f.to_i64()
+        let scale = std.f64.pow(10.0, exp_i0.to_f64())
+        let mant = n / scale
+        let mant_s = ba_commands.jv.fmt_f64_fixed(mant, 3u64)
+        let exp_i = exp_i0
+        match ba_commands.jv.strip_prefix(mant_s, "10.") {
+            .Some(_) => {
+                mant_s = "1.000"
+                exp_i = exp_i + 1i64
+            }
+            .None => {}
+        }
+        return "${mant_s}e${exp_i}"
+    }
+    let fixed = ba_commands.jv.fmt_f64_fixed(n, 3u64)
+    trim_decimal_tail(fixed).clone()
+}
+
+pub fn targets(
+    eng: ba_commands.dom.NativeEngine,
+    names: [str],
+    mut labels: Vec<Option<str>>,
+    overlay: bool,
+    aspect: f64,
+    simplify: i32,
+) -> Result<Vec<View>, ba_protocol.CommandError> {
+    let out = Vec.with_capacity<View>(names.len())
+    for i in 0..names.len() {
+        let name = names[i]
+        match find_object_index(eng, name) {
+            .Some(_) => {}
+            .None => {
+                return .Err(not_found_msg("No scene object named '${name}'"))
+            }
+        }
+        let b_opt = Bounds.measure(eng, name, simplify)
+        let b = match b_opt {
+            .Ok(v) => v,
+            .Err(why) => {
+                return .Err(invalid(
+                    "Cannot frame '${name}': ${why}",
+                    "Choose a render-visible geometry object.",
+                ))
+            }
+        }
+        if overlay {
+            let diff = ba_commands.math.Vec3.sub(b.max, b.min)
+            let s0 = fmt_size_dim(diff.x)
+            let s1 = fmt_size_dim(diff.y)
+            let s2 = fmt_size_dim(diff.z)
+            let size_str = s0
+            size_str.push("x")
+            size_str.push(s1)
+            size_str.push("x")
+            size_str.push(s2)
+            let lbl = "${name} ${b.triangles} tri ${size_str}"
+            if i < labels.len() {
+                labels[i] = .Some(lbl)
+            }
+        }
+        let view = framed(b.min, b.max, aspect)?
+        let v = view
+        if !vec3_is_zero(v.origin) {
+            let srcs = Set.new<str>()
+            instance_sources(eng, name, mut srcs)
+            v.instance_sources = srcs
+        }
+        out.push(move v)
+    }
+    .Ok(out)
+}
+
+pub fn targets_json(
+    eng: ba_commands.dom.NativeEngine,
+    names: [std.json.Value],
+    mut labels: Vec<Option<str>>,
+    overlay: bool,
+    aspect: f64,
+    simplify: i32,
+) -> Result<Vec<View>, ba_protocol.CommandError> {
+    let names_str = Vec.with_capacity<str>(names.len())
+    for i in 0..names.len() {
+        match json_str(names[i]) {
+            .Some(s) => names_str.push(s),
+            .None => names_str.push(""),
+        }
+    }
+    let slice = names_str.view_of()
+    targets(eng, slice, mut labels, overlay, aspect, simplify)
+}
+
+priv fn auto_isolate_param(p: std.json.Value) -> bool {
+    ba_commands.jv.bool_or(p, "isolate", false) || ba_commands.jv.has(p, "target")
+}
+
+pub fn validate(p: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    if ba_commands.jv.has(p, "isolate") && ba_commands.jv.has(p, "images") {
+        return .Err(invalid(
+            "images cannot be isolated",
+            "Pass isolate only when rendering scene objects.",
+        ))
+    }
+    if ba_commands.jv.has(p, "targets") && ba_commands.jv.has(p, "views") {
+        return .Err(invalid(
+            "targets and views are mutually exclusive",
+            "Pass one list of target names or explicit views.",
+        ))
+    }
+    let stats = ba_commands.jv.bool_or(p, "stats_overlay", false)
+    if stats {
+        let no_targets = !ba_commands.jv.has(p, "targets")
+        let label_pos = ba_commands.jv.str_or(p, "label_position", "")
+        if (no_targets && !auto_isolate_param(p)) || label_pos == "none" {
+            return .Err(invalid(
+                "stats_overlay requires targets and visible labels",
+                "Pass targets and use label_position above or over.",
+            ))
+        }
+    }
+    let view_opt = ba_commands.jv.get(p, "view")
+    match view_opt {
+        .Some(viewv) => {
+            if ba_commands.jv.has(p, "camera") {
+                return .Err(invalid(
+                    "view and camera are mutually exclusive",
+                    "Pass view for a temporary perspective or camera for a named scene camera, not both.",
+                ))
+            }
+            View.parse(viewv, "view")?
+        }
+        .None => {}
+    }
+    let views_is_arr = false
+    match ba_commands.jv.get(p, "views") {
+        .Some(v) => {
+            views_is_arr = json_is_list(v)
+        }
+        .None => {}
+    }
+    let targets_is_arr = false
+    match ba_commands.jv.get(p, "targets") {
+        .Some(v) => {
+            targets_is_arr = json_is_list(v)
+        }
+        .None => {}
+    }
+    if views_is_arr || targets_is_arr {
+        let keys: [str; 9] = [
+            "images",
+            "shots",
+            "per_shot",
+            "frames",
+            "count",
+            "frame_start",
+            "frame_end",
+            "labels",
+            "labels_from_markers",
+        ]
+        for i in 0..9u64 {
+            if ba_commands.jv.has(p, keys[i]) {
+                let choice = if targets_is_arr { "targets" } else { "views" }
+                return .Err(invalid(
+                    "${choice} cannot be combined with ${keys[i]}",
+                    "Remove ${keys[i]} or omit ${choice}.",
+                ))
+            }
+        }
+    }
+    if views_is_arr {
+        match ba_commands.jv.get(p, "views") {
+            .Some(field) => {
+                let arr = ba_commands.jv.items(field)
+                for i in 0..arr.len() {
+                    let path = "views[${i}]"
+                    View.parse(arr[i], path)?
+                }
+            }
+            .None => {}
+        }
+    }
+    .Ok(())
+}
+
+pub fn TileOrigin.empty() -> TileOrigin {
+    TileOrigin { changed: Vec.new<(u64, [f32; 3])>(), active: false }
+}
+
+priv fn touch_engine(mut e: ba_commands.dom.NativeEngine) {
+    e.eval_dirty = true
+    e.cached_snap = .None
+    e.doc_gen = e.doc_gen + 1u64
+}
+
+pub fn TileOrigin.apply(
+    mut eng: ba_commands.dom.NativeEngine,
+    camera: ViewCamera,
+    view: View,
+) -> Result<TileOrigin, ba_protocol.CommandError> {
+    let origin = TileOrigin.empty()
+    if vec3_is_zero(view.origin) {
+        return .Ok(origin)
+    }
+    let cam_name = camera.object_name
+    let count = eng.doc.objects.len()
+    for i in 0..count {
+        let oname = eng.doc.objects[i].name
+        let id = eng.doc.objects[i].id
+        let has_parent = match eng.doc.objects[i].parent {
+            .Some(p) => p.len() > 0,
+            .None => false,
+        }
+        if oname == cam_name || has_parent || view.instance_sources.contains(oname) {
+            continue
+        }
+        let prev = eng.doc.objects[i].location
+        origin.changed.push((id, prev))
+        let prev_v = ba_commands.math.Vec3.from_f32(prev)
+        let new_v = ba_commands.math.Vec3.sub(prev_v, view.origin)
+        eng.doc.objects[i].location = ba_commands.math.Vec3.to_f32(new_v)
+    }
+    origin.active = true
+    touch_engine(mut eng)
+    .Ok(origin)
+}
+
+pub fn TileOrigin.restore(origin: TileOrigin, mut eng: ba_commands.dom.NativeEngine) {
+    if origin.changed.len() == 0 {
+        return
+    }
+    let idx = origin.changed.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let item = origin.changed[idx]
+        let oid = item.0
+        let prev = item.1
+        match find_object_index_by_id(eng, oid) {
+            .Some(oi) => {
+                eng.doc.objects[oi].location = prev
+            }
+            .None => {}
+        }
+    }
+    touch_engine(mut eng)
+}
+
+priv fn unique_object_name(e: ba_commands.dom.NativeEngine, base: str) -> str {
+    match find_object_index(e, base) {
+        .None => return base.clone(),
+        .Some(_) => {}
+    }
+    let n: u64 = 1u64
+    loop {
+        let cand = "${base}.${n}"
+        match find_object_index(e, cand) {
+            .None => return cand,
+            .Some(_) => {
+                n = n + 1u64
+            }
+        }
+    }
+}
+
+priv fn unique_camera_data_name(e: ba_commands.dom.NativeEngine, base: str) -> str {
+    let exists = false
+    for i in 0..e.doc.cameras.len() {
+        if e.doc.cameras[i].name == base {
+            exists = true
+        }
+    }
+    if !exists {
+        return base.clone()
+    }
+    let n: u64 = 1u64
+    loop {
+        let cand = "${base}.${n}"
+        let taken = false
+        for i in 0..e.doc.cameras.len() {
+            if e.doc.cameras[i].name == cand {
+                taken = true
+            }
+        }
+        if !taken {
+            return cand
+        }
+        n = n + 1u64
+    }
+}
+
+pub fn ViewCamera.new(
+    mut eng: ba_commands.dom.NativeEngine,
+) -> Result<ViewCamera, ba_protocol.CommandError> {
+    let obj_name = unique_object_name(eng, ".Baku View")
+    let data_name = unique_camera_data_name(eng, obj_name)
+    let id = eng.doc.next_id
+    if id == 0u64 {
+        id = 1u64
+    }
+    let data_id = id
+    let obj_id = id + 1u64
+    eng.doc.next_id = obj_id + 1u64
+    let cam = ba_commands.dom.CameraData.new(data_id, data_name)
+    cam.cam_type = "PERSP"
+    cam.lens = 50.0f32
+    cam.sensor_width = 36.0f32
+    cam.sensor_height = 24.0f32
+    cam.sensor_fit = "AUTO"
+    cam.clip_start = 0.1f32
+    cam.clip_end = 1000.0f32
+    let obj = ba_commands.dom.ObjectData.new(obj_id, obj_name, "CAMERA")
+    obj.data_id = data_id
+    obj.data_kind = ba_commands.dom.Kind.Camera
+    obj.rotation_mode = "QUATERNION"
+    eng.doc.cameras.push(move cam)
+    eng.doc.objects.push(move obj)
+    let active = eng.doc.active_scene_name.clone()
+    let scene_found: str = ""
+    let prev_cam: Option<str> = .None
+    for i in 0..eng.doc.scenes.len() {
+        if eng.doc.scenes[i].name == active {
+            prev_cam = eng.doc.scenes[i].camera.clone()
+            eng.doc.scenes[i].camera = .Some(obj_name.clone())
+            scene_found = active.clone()
+            break
+        }
+    }
+    touch_engine(mut eng)
+    let h_obj = ba_commands.dom.Handle {
+        id: obj_id,
+        kind: ba_commands.dom.Kind.Object,
+        generation: 0u64,
+        owner_id: 0u64,
+    }
+    let h_data = ba_commands.dom.Handle {
+        id: data_id,
+        kind: ba_commands.dom.Kind.Camera,
+        generation: 0u64,
+        owner_id: 0u64,
+    }
+    .Ok(ViewCamera {
+        object: h_obj,
+        data: h_data,
+        object_name: obj_name,
+        data_name: data_name,
+        object_id: obj_id,
+        data_id: data_id,
+        scene_name: scene_found,
+        prev_scene_camera: prev_cam,
+    })
+}
+
+priv fn mat4_cols_decompose(
+    cols: [f32; 16],
+) -> (ba_commands.math.Vec3, ba_commands.math.Quat, ba_commands.math.Vec3) {
+    let loc = ba_commands.math.Vec3.new(
+        cols[12].to_f64(),
+        cols[13].to_f64(),
+        cols[14].to_f64(),
+    )
+    let c0 = ba_commands.math.Vec3.new(
+        cols[0].to_f64(),
+        cols[1].to_f64(),
+        cols[2].to_f64(),
+    )
+    let c1 = ba_commands.math.Vec3.new(
+        cols[4].to_f64(),
+        cols[5].to_f64(),
+        cols[6].to_f64(),
+    )
+    let c2 = ba_commands.math.Vec3.new(
+        cols[8].to_f64(),
+        cols[9].to_f64(),
+        cols[10].to_f64(),
+    )
+    let sx = ba_commands.math.Vec3.len(c0)
+    let sy = ba_commands.math.Vec3.len(c1)
+    let sz = ba_commands.math.Vec3.len(c2)
+    let det = ba_commands.math.Mat3.det(ba_commands.math.Mat3.from_cols(c0, c1, c2))
+    if det < 0.0 {
+        sx = -sx
+    }
+    let n0 = if sx != 0.0 {
+        ba_commands.math.Vec3.scale(c0, 1.0 / sx)
+    } else {
+        ba_commands.math.Vec3.new(1.0, 0.0, 0.0)
+    }
+    let n1 = if sy != 0.0 {
+        ba_commands.math.Vec3.scale(c1, 1.0 / sy)
+    } else {
+        ba_commands.math.Vec3.new(0.0, 1.0, 0.0)
+    }
+    let n2 = if sz != 0.0 {
+        ba_commands.math.Vec3.scale(c2, 1.0 / sz)
+    } else {
+        ba_commands.math.Vec3.new(0.0, 0.0, 1.0)
+    }
+    let m3 = ba_commands.math.Mat3.from_cols(n0, n1, n2)
+    let q0 = ba_commands.math.Quat.from_mat3(m3)
+    let rot = if ba_commands.math.Quat.len_sq(q0) > 0.0 {
+        ba_commands.math.Quat.norm(q0)
+    } else {
+        ba_commands.math.Quat.identity()
+    }
+    let scale = ba_commands.math.Vec3.new(sx, sy, sz)
+    (loc, rot, scale)
+}
+
+pub fn ViewCamera.aim(
+    vc: ViewCamera,
+    mut eng: ba_commands.dom.NativeEngine,
+    view: View,
+) -> Result<(), ba_protocol.CommandError> {
+    let oi_opt = find_object_index_by_id(eng, vc.object_id)
+    let oi = match oi_opt {
+        .Some(i) => i,
+        .None => return .Err(failed("temporary camera object disappeared")),
+    }
+    let ci_opt = find_camera_data_index(eng, vc.data_id)
+    let ci = match ci_opt {
+        .Some(i) => i,
+        .None => return .Err(failed("temporary camera data disappeared")),
+    }
+    match view.pose {
+        .LookAt { location, rotation, target: _ } => {
+            eng.doc.objects[oi].scale = [1.0f32, 1.0f32, 1.0f32]
+            eng.doc.objects[oi].location = location
+            eng.doc.objects[oi].rotation_mode = "QUATERNION"
+            eng.doc.objects[oi].rotation_quaternion = rotation
+        }
+        .Matrix { cols } => {
+            let parts = mat4_cols_decompose(cols)
+            let loc = parts.0
+            let rot = parts.1
+            let scl = parts.2
+            eng.doc.objects[oi].location = ba_commands.math.Vec3.to_f32(loc)
+            eng.doc.objects[oi].rotation_mode = "QUATERNION"
+            eng.doc.objects[oi].rotation_quaternion = ba_commands.math.Quat.to_wxyz_f32(rot)
+            eng.doc.objects[oi].scale = ba_commands.math.Vec3.to_f32(scl)
+        }
+    }
+    eng.doc.cameras[ci].sensor_fit = if view.vertical { "VERTICAL" } else { "HORIZONTAL" }
+    eng.doc.cameras[ci].lens = view.lens
+    eng.doc.cameras[ci].clip_start = view.near
+    eng.doc.cameras[ci].clip_end = view.far
+    touch_engine(mut eng)
+    .Ok(())
+}
+pub fn ViewCamera.restore(vc: ViewCamera, mut eng: ba_commands.dom.NativeEngine) {
+    match find_object_index_by_id(eng, vc.object_id) {
+        .Some(oi) => {
+            let _dropped = try eng.doc.objects.remove(oi)
+        }
+        .None => {}
+    }
+    match find_camera_data_index(eng, vc.data_id) {
+        .Some(ci) => {
+            let _dropped = try eng.doc.cameras.remove(ci)
+        }
+        .None => {}
+    }
+    if vc.scene_name.len() > 0 {
+        for i in 0..eng.doc.scenes.len() {
+            if eng.doc.scenes[i].name == vc.scene_name {
+                eng.doc.scenes[i].camera = vc.prev_scene_camera.clone()
+                break
+            }
+        }
+    }
+    touch_engine(mut eng)
+}
+
+pub fn pose_world_matrix(pose: Pose) -> ba_commands.math.Mat4 {
+    match pose {
+        .Matrix { cols } => ba_commands.math.Mat4.from_cols_f32(cols),
+        .LookAt { location, rotation, target: _ } => {
+            let q0 = ba_commands.math.Quat.from_xyzw(
+                rotation[1].to_f64(),
+                rotation[2].to_f64(),
+                rotation[3].to_f64(),
+                rotation[0].to_f64(),
+            )
+            let q = if ba_commands.math.Quat.len_sq(q0) > 0.0 {
+                ba_commands.math.Quat.norm(q0)
+            } else {
+                ba_commands.math.Quat.identity()
+            }
+            let loc = ba_commands.math.Vec3.new(
+                location[0].to_f64(),
+                location[1].to_f64(),
+                location[2].to_f64(),
+            )
+            ba_commands.math.Mat4.from_trs(loc, q, ba_commands.math.Vec3.one())
+        }
+    }
+}
+
+pub fn software_view(
+    v: std.json.Value,
+) -> Result<(ba_commands.math.Mat4, f64, f64, f64), ba_protocol.CommandError> {
+    let view = View.parse(v, "views")?
+    let world = pose_world_matrix(view.pose)
+    let inv = match ba_commands.math.Mat4.inv(world) {
+        .Some(m) => m,
+        .None => return .Err(failed("camera matrix is not invertible")),
+    }
+    let denom = if view.vertical { SENSOR_HEIGHT } else { SENSOR_WIDTH }
+    .Ok((
+        inv,
+        view.lens.to_f64() / denom,
+        view.near.to_f64(),
+        view.far.to_f64(),
+    ))
+}
+
+priv fn shot_from_view(vc: ViewCamera, view: View) -> CameraShot {
+    let sensor_fit = if view.vertical { "VERTICAL" } else { "AUTO" }
+    CameraShot {
+        name: vc.object_name.clone(),
+        data_name: vc.data_name.clone(),
+        temporary: true,
+        world: pose_world_matrix(view.pose),
+        cam_type: "PERSP",
+        lens: view.lens.to_f64(),
+        ortho_scale: 0.0,
+        sensor_width: SENSOR_WIDTH,
+        sensor_height: SENSOR_HEIGHT,
+        sensor_fit: sensor_fit,
+        shift_x: 0.0,
+        shift_y: 0.0,
+        near: view.near.to_f64(),
+        far: view.far.to_f64(),
+        origin: view.origin,
+    }
+}
+
+priv fn shot_from_object(
+    e: ba_commands.dom.NativeEngine,
+    obj_idx: u64,
+    data_idx: u64,
+) -> CameraShot {
+    let obj = e.doc.objects[obj_idx]
+    let cam = e.doc.cameras[data_idx]
+    CameraShot {
+        name: obj.name.clone(),
+        data_name: cam.name.clone(),
+        temporary: false,
+        world: object_world_matrix(e, obj_idx),
+        cam_type: cam.cam_type.clone(),
+        lens: cam.lens.to_f64(),
+        ortho_scale: cam.ortho_scale.to_f64(),
+        sensor_width: cam.sensor_width.to_f64(),
+        sensor_height: cam.sensor_height.to_f64(),
+        sensor_fit: cam.sensor_fit.clone(),
+        shift_x: cam.shift_x.to_f64(),
+        shift_y: cam.shift_y.to_f64(),
+        near: cam.clip_start.to_f64(),
+        far: cam.clip_end.to_f64(),
+        origin: ba_commands.math.Vec3.zero(),
+    }
+}
+
+priv fn camera_projection(
+    shot: CameraShot,
+    width: u32,
+    height: u32,
+) -> (ba_commands.math.Mat4, f64, f64) {
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let aspect = w / h
+    let arr: [f64; 16] = [0.0; 16]
+    if shot.cam_type == "ORTHO" {
+        let ortho = if shot.ortho_scale > 0.0 { shot.ortho_scale } else { 1.0 }
+        let half_w = ortho * 0.5
+        let half_h = half_w / aspect
+        if shot.sensor_fit == "VERTICAL" || w < h {
+            half_h = ortho * 0.5
+            half_w = half_h * aspect
+        }
+        if half_w <= 0.0 {
+            half_w = 1.0
+        }
+        if half_h <= 0.0 {
+            half_h = 1.0
+        }
+        let n = shot.near
+        let f = shot.far
+        let denom = f - n
+        if denom != 0.0 {
+            arr[0] = 1.0 / half_w
+            arr[5] = 1.0 / half_h
+            arr[10] = -2.0 / denom
+            arr[14] = -(f + n) / denom
+            arr[15] = 1.0
+        }
+        let m = ba_commands.math.Mat4.from_cols_arr(arr)
+        return (m, 0.0, 0.0)
+    }
+    let lens = if shot.lens > 0.0 { shot.lens } else { 50.0 }
+    let sw = if shot.sensor_width > 0.0 { shot.sensor_width } else { 36.0 }
+    let sh = if shot.sensor_height > 0.0 { shot.sensor_height } else { 24.0 }
+    let tan_x = 0.0
+    let tan_y = 0.0
+    if shot.sensor_fit == "VERTICAL" {
+        tan_y = sh / (2.0 * lens)
+        tan_x = tan_y * aspect
+    } else if shot.sensor_fit == "HORIZONTAL" {
+        tan_x = sw / (2.0 * lens)
+        tan_y = tan_x / aspect
+    } else {
+        if w >= h {
+            tan_x = sw / (2.0 * lens)
+            tan_y = tan_x / aspect
+        } else {
+            tan_y = sw / (2.0 * lens)
+            tan_x = tan_y * aspect
+        }
+    }
+    if tan_x <= 0.0 || !std.f64.is_finite(tan_x) {
+        tan_x = 1.0
+    }
+    if tan_y <= 0.0 || !std.f64.is_finite(tan_y) {
+        tan_y = 1.0
+    }
+    let n = if shot.near > 0.0 { shot.near } else { 0.1 }
+    let f = if shot.far > n { shot.far } else { n + 1000.0 }
+    let denom = n - f
+    arr[0] = 1.0 / tan_x
+    arr[5] = 1.0 / tan_y
+    arr[10] = (f + n) / denom
+    arr[11] = -1.0
+    arr[14] = (2.0 * f * n) / denom
+    let fov_x = 2.0 * std.f64.atan(tan_x)
+    let fov_y = 2.0 * std.f64.atan(tan_y)
+    let m = ba_commands.math.Mat4.from_cols_arr(arr)
+    (m, fov_x, fov_y)
+}
+
+priv fn json_f64_cols16(cols: [f64; 16]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(16u64)
+    for i in 0..16u64 {
+        items.push(ba_commands.jv.f64_v(cols[i]))
+    }
+    ba_commands.jv.list_v(move items)
+}
+
+priv fn json_u32_pair(a: u32, b: u32) -> std.json.Value {
+    let items = Vec.with_capacity<u32>(2u64)
+    items.push(a)
+    items.push(b)
+    ba_commands.jv.u32_list_v(items.view_of())
+}
+
+priv fn shot_to_json(
+    shot: CameraShot,
+    frame: i32,
+    width: u32,
+    height: u32,
+    _aspect: f64,
+    origin: ba_commands.math.Vec3,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let world_cols = ba_commands.math.Mat4.to_cols(shot.world)
+    let view_mat = match ba_commands.math.Mat4.inv(shot.world) {
+        .Some(m) => m,
+        .None => return .Err(failed("camera matrix is not invertible")),
+    }
+    let view_cols = ba_commands.math.Mat4.to_cols(view_mat)
+    let proj_tuple = camera_projection(shot, width, height)
+    let proj = proj_tuple.0
+    let fov_x = proj_tuple.1
+    let fov_y = proj_tuple.2
+    let proj_cols = ba_commands.math.Mat4.to_cols(proj)
+    let obj = ba_commands.jv.obj()
+    ba_commands.jv.set(mut obj, "frame", ba_commands.jv.i32_v(frame))
+    ba_commands.jv.set(mut obj, "width", ba_commands.jv.u32_v(width))
+    ba_commands.jv.set(mut obj, "height", ba_commands.jv.u32_v(height))
+    ba_commands.jv.set(mut obj, "resolution", json_u32_pair(width, height))
+    ba_commands.jv.set(mut obj, "camera", ba_commands.jv.str_v(shot.name))
+    ba_commands.jv.set(mut obj, "camera_data", ba_commands.jv.str_v(shot.data_name))
+    ba_commands.jv.set(mut obj, "temporary", ba_commands.jv.bool_v(shot.temporary))
+    ba_commands.jv.set(mut obj, "cam_type", ba_commands.jv.str_v(shot.cam_type))
+    ba_commands.jv.set(mut obj, "lens", ba_commands.jv.f64_v(shot.lens))
+    ba_commands.jv.set(mut obj, "ortho_scale", ba_commands.jv.f64_v(shot.ortho_scale))
+    ba_commands.jv.set(mut obj, "sensor_width", ba_commands.jv.f64_v(shot.sensor_width))
+    ba_commands.jv.set(mut obj, "sensor_height", ba_commands.jv.f64_v(shot.sensor_height))
+    ba_commands.jv.set(mut obj, "sensor_fit", ba_commands.jv.str_v(shot.sensor_fit))
+    ba_commands.jv.set(mut obj, "shift_x", ba_commands.jv.f64_v(shot.shift_x))
+    ba_commands.jv.set(mut obj, "shift_y", ba_commands.jv.f64_v(shot.shift_y))
+    ba_commands.jv.set(mut obj, "clip_start", ba_commands.jv.f64_v(shot.near))
+    ba_commands.jv.set(mut obj, "clip_end", ba_commands.jv.f64_v(shot.far))
+    ba_commands.jv.set(mut obj, "fov_x", ba_commands.jv.f64_v(fov_x))
+    ba_commands.jv.set(mut obj, "fov_y", ba_commands.jv.f64_v(fov_y))
+    ba_commands.jv.set(
+        mut obj,
+        "fov_x_deg",
+        ba_commands.jv.f64_v(ba_commands.math.rad_to_deg(fov_x)),
+    )
+    ba_commands.jv.set(
+        mut obj,
+        "fov_y_deg",
+        ba_commands.jv.f64_v(ba_commands.math.rad_to_deg(fov_y)),
+    )
+    ba_commands.jv.set(mut obj, "matrix_world", json_f64_cols16(world_cols))
+    ba_commands.jv.set(mut obj, "view_matrix", json_f64_cols16(view_cols))
+    ba_commands.jv.set(mut obj, "proj_matrix", json_f64_cols16(proj_cols))
+    ba_commands.jv.set(mut obj, "projection_matrix", json_f64_cols16(proj_cols))
+    ba_commands.jv.set(
+        mut obj,
+        "origin",
+        ba_commands.jv.f64_3_v([origin.x, origin.y, origin.z]),
+    )
+    .Ok(obj)
+}
+
+priv fn doc_snapshot(e: ba_commands.dom.NativeEngine) -> DocSnapshot {
+    DocSnapshot {
+        doc: e.doc.clone(),
+        doc_gen: e.doc_gen,
+        authored_rev: e.authored_rev_val,
+        snap_rev: e.snap_rev,
+        eval_dirty: e.eval_dirty,
+        pending_animated_writes: e.pending_animated_writes.clone(),
+    }
+}
+
+priv fn restore_doc_snapshot(
+    mut eng: ba_commands.dom.NativeEngine,
+    snap: DocSnapshot,
+) {
+    eng.doc = snap.doc.clone()
+    eng.doc_gen = snap.doc_gen
+    eng.authored_rev_val = snap.authored_rev
+    eng.snap_rev = snap.snap_rev
+    eng.eval_dirty = snap.eval_dirty
+    eng.pending_animated_writes = snap.pending_animated_writes.clone()
+    eng.cached_snap = .None
+}
+
+priv fn capture_named_after_anim(
+    e: ba_commands.dom.NativeEngine,
+    frame: i32,
+    cam_name: str,
+    width: u32,
+    height: u32,
+    aspect: f64,
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let oi_opt = find_object_index(e, cam_name)
+    let oi = match oi_opt {
+        .Some(i) => i,
+        .None => {
+            return .Err(not_found_msg("No camera named '${cam_name}'"))
+        }
+    }
+    let is_cam = e.doc.objects[oi].obj_type == "CAMERA"
+        || match e.doc.objects[oi].data_kind {
+            .Camera => true,
+            _ => false,
+        }
+    if !is_cam {
+        return .Err(invalid(
+            "Object '${cam_name}' is not a camera",
+            "Pass a scene camera object name or omit it for the active camera.",
+        ))
+    }
+    let did = e.doc.objects[oi].data_id
+    let ci_opt = find_camera_data_index(e, did)
+    let ci = match ci_opt {
+        .Some(i) => i,
+        .None => return .Err(failed("camera '${cam_name}' has no camera data")),
+    }
+    let shot = shot_from_object(e, oi, ci)
+    shot_to_json(shot, frame, width, height, aspect, ba_commands.math.Vec3.zero())
+}
+
+pub fn capture(
+    mut eng: ba_commands.dom.NativeEngine,
+    frame: i32,
+    name: Option<str>,
+    view: Option<View>,
+    size: [u32; 2],
+) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let width = size[0]
+    let height = size[1]
+    if width == 0u32 || height == 0u32 {
+        return .Err(invalid(
+            "capture size must be nonzero",
+            "Pass a positive width and height.",
+        ))
+    }
+    let aspect = width.to_f64() / height.to_f64()
+    match view {
+        .Some(v) => {
+            let vc = ViewCamera.new(mut eng)?
+            match vc.aim(mut eng, v) {
+                .Err(e) => {
+                    ViewCamera.restore(vc, mut eng)
+                    return .Err(e)
+                }
+                .Ok(_) => {}
+            }
+            let tile_opt = TileOrigin.apply(mut eng, vc, v)
+            let tile = match tile_opt {
+                .Ok(t) => t,
+                .Err(e) => {
+                    ViewCamera.restore(vc, mut eng)
+                    return .Err(e)
+                }
+            }
+            let shot = shot_from_view(vc, v)
+            let origin = v.origin
+            let res = shot_to_json(shot, frame, width, height, aspect, origin)
+            TileOrigin.restore(tile, mut eng)
+            ViewCamera.restore(vc, mut eng)
+            return res
+        }
+        .None => {}
+    }
+    let cam_opt: Option<str> = .None
+    match name {
+        .Some(nm) => {
+            cam_opt = .Some(nm.clone())
+        }
+        .None => {}
+    }
+    let has_cam = match cam_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_cam {
+        let active = eng.doc.active_scene_name
+        for i in 0..eng.doc.scenes.len() {
+            if eng.doc.scenes[i].name == active {
+                match eng.doc.scenes[i].camera {
+                    .Some(c) => {
+                        if c.len() > 0 {
+                            cam_opt = .Some(c.clone())
+                        }
+                    }
+                    .None => {}
+                }
+                break
+            }
+        }
+    }
+    let cam_name = match cam_opt {
+        .Some(c) => c,
+        .None => {
+            return .Err(not_found_msg("No scene camera to capture"))
+        }
+    }
+    let snap = doc_snapshot(eng)
+    ba_commands.dom.apply_animation_at_frame(mut eng, frame, 0.0f32)
+    let res = capture_named_after_anim(eng, frame, cam_name, width, height, aspect)
+    restore_doc_snapshot(mut eng, snap)
+    res
+}
+
+pub fn preset_names() -> Vec<str> {
+    let names = Vec.new<str>()
+    names.push("four_angles")
+    names.push("six_angles")
+    names.push("turntable")
+    names.push("orbit")
+    names.push("ortho3")
+    names.push("front")
+    names.push("back")
+    names.push("left")
+    names.push("right")
+    names.push("top")
+    names.push("bottom")
+    names.push("iso")
+    names.push("hero")
+    names
+}
+
+pub fn preset_view_directions(
+    preset: str,
+    count: Option<u64>,
+) -> Option<Vec<(str, ba_commands.math.Vec3, f64)>> {
+    let out = Vec.new<(str, ba_commands.math.Vec3, f64)>()
+    if preset == "front" {
+        out.push(("front", unit_dir(0.0, -1.0, 0.0), 50.0))
+        return .Some(out)
+    }
+    if preset == "back" {
+        out.push(("back", unit_dir(0.0, 1.0, 0.0), 50.0))
+        return .Some(out)
+    }
+    if preset == "left" {
+        out.push(("left", unit_dir(-1.0, 0.0, 0.0), 50.0))
+        return .Some(out)
+    }
+    if preset == "right" {
+        out.push(("right", unit_dir(1.0, 0.0, 0.0), 50.0))
+        return .Some(out)
+    }
+    if preset == "top" {
+        out.push(("top", unit_dir(0.0, 0.0, 1.0), 50.0))
+        return .Some(out)
+    }
+    if preset == "bottom" {
+        out.push(("bottom", unit_dir(0.0, 0.0, -1.0), 50.0))
+        return .Some(out)
+    }
+    if preset == "iso" {
+        out.push(("iso", unit_dir(3.0, -5.0, 3.0), 50.0))
+        return .Some(out)
+    }
+    if preset == "hero" {
+        out.push(("hero", unit_dir(-3.0, -5.0, 2.5), 50.0))
+        return .Some(out)
+    }
+    if preset == "four_angles" {
+        out.push(("front", unit_dir(0.0, -1.0, 0.0), 50.0))
+        out.push(("right", unit_dir(1.0, 0.0, 0.0), 50.0))
+        out.push(("back", unit_dir(0.0, 1.0, 0.0), 50.0))
+        out.push(("left", unit_dir(-1.0, 0.0, 0.0), 50.0))
+        return .Some(out)
+    }
+    if preset == "six_angles" {
+        out.push(("front", unit_dir(0.0, -1.0, 0.0), 50.0))
+        out.push(("back", unit_dir(0.0, 1.0, 0.0), 50.0))
+        out.push(("left", unit_dir(-1.0, 0.0, 0.0), 50.0))
+        out.push(("right", unit_dir(1.0, 0.0, 0.0), 50.0))
+        out.push(("top", unit_dir(0.0, 0.0, 1.0), 50.0))
+        out.push(("bottom", unit_dir(0.0, 0.0, -1.0), 50.0))
+        return .Some(out)
+    }
+    if preset == "ortho3" {
+        out.push(("front", unit_dir(0.0, -1.0, 0.0), 500.0))
+        out.push(("right", unit_dir(1.0, 0.0, 0.0), 500.0))
+        out.push(("top", unit_dir(0.0, 0.0, 1.0), 500.0))
+        return .Some(out)
+    }
+    if preset == "turntable" {
+        let n = match count {
+            .Some(c) => c,
+            .None => 8u64,
+        }
+        if n == 0u64 {
+            return .None
+        }
+        for i in 0..n {
+            let theta = std.f64.TAU * i.to_f64() / n.to_f64()
+            let dir = ba_commands.math.Vec3.new(
+                std.f64.sin(theta),
+                -std.f64.cos(theta),
+                0.0,
+            )
+            let nm = "turntable_${i}"
+            out.push((nm, dir, 50.0))
+        }
+        return .Some(out)
+    }
+    if preset == "orbit" {
+        let n = match count {
+            .Some(c) => c,
+            .None => 8u64,
+        }
+        if n == 0u64 {
+            return .None
+        }
+        let elev = std.f64.PI / 6.0
+        let ce = std.f64.cos(elev)
+        let se = std.f64.sin(elev)
+        for i in 0..n {
+            let theta = std.f64.TAU * i.to_f64() / n.to_f64()
+            let dir = ba_commands.math.Vec3.new(
+                std.f64.sin(theta) * ce,
+                -std.f64.cos(theta) * ce,
+                se,
+            )
+            let nm = "orbit_${i}"
+            out.push((nm, dir, 50.0))
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+pub fn preset_views_for_bounds(
+    preset: str,
+    min: ba_commands.math.Vec3,
+    max: ba_commands.math.Vec3,
+    aspect: f64,
+    count: Option<u64>,
+) -> Result<Vec<(str, View)>, ba_protocol.CommandError> {
+    let dirs_opt = preset_view_directions(preset, count)
+    let dirs = match dirs_opt {
+        .Some(d) => d,
+        .None => {
+            return .Err(invalid(
+                "Unknown view preset '${preset}'",
+                "Use four_angles, six_angles, turntable, orbit, ortho3, front, back, left, right, top, bottom, iso, or hero.",
+            ))
+        }
+    }
+    let out = Vec.with_capacity<(str, View)>(dirs.len())
+    for i in 0..dirs.len() {
+        let dname = dirs[i].0.clone()
+        let dir = dirs[i].1
+        let base = dirs[i].2
+        let view = framed_with_dir(min, max, aspect, dir, base)?
+        out.push((dname, view))
+    }
+    .Ok(out)
+}
+
+pub fn preset_target_views(
+    eng: ba_commands.dom.NativeEngine,
+    target: str,
+    preset: str,
+    aspect: f64,
+    count: Option<u64>,
+    simplify: i32,
+) -> Result<Vec<(str, View)>, ba_protocol.CommandError> {
+    match find_object_index(eng, target) {
+        .Some(_) => {}
+        .None => {
+            return .Err(not_found_msg("No scene object named '${target}'"))
+        }
+    }
+    let b_opt = Bounds.measure(eng, target, simplify)
+    let b = match b_opt {
+        .Ok(v) => v,
+        .Err(why) => {
+            return .Err(invalid(
+                "Cannot frame '${target}': ${why}",
+                "Choose a render-visible geometry object.",
+            ))
+        }
+    }
+    let views = preset_views_for_bounds(preset, b.min, b.max, aspect, count)?
+    if views.len() > 0u64 {
+        if !vec3_is_zero(views[0].1.origin) {
+            let srcs = Set.new<str>()
+            instance_sources(eng, target, mut srcs)
+            for i in 0..views.len() {
+                views[i].1.instance_sources = srcs.clone()
+            }
+        }
+    }
+    .Ok(views)
+}

@@ -1,0 +1,2455 @@
+namespace ba_hair_gpu
+
+// Shared shader-side helpers for the hair groom kernels (groom.wgsl lines 1-1120,
+// plus eff_inv_mass and acc_contact_delta). No @compute entry points live here.
+// All builder helpers are plain priv fns prefixed kg_ so sibling kernel files can
+// call them; prepare each heavy helper once per program with kg_def_* at the top
+// level of ComputeRecord and call it through kg_call_*.
+
+// ---------------------------------------------------------------------------
+// Constants and parameter layout
+// ---------------------------------------------------------------------------
+
+pub const PW_GROOM: u32 = 64u32
+
+priv const kg_bvh_none: u32 = 0xffffffffu32
+priv const kg_tri_double_sided: u32 = 1u32
+priv const kg_clump_bins: u32 = 8u32
+priv const kg_grid_mass_scale: f32 = 1024.0f32
+priv const kg_grid_pos_scale: f32 = 1024.0f32
+priv const kg_grid_vel_scale: f32 = 256.0f32
+priv const kg_contact_delta_scale: f32 = 64000000.0f32
+priv const kg_contact_weight_scale: f32 = 1024.0f32
+
+priv const kg_particle_words: u32 = 24u32
+priv const kg_strand_words: u32 = 8u32
+priv const kg_rest_words: u32 = 12u32
+priv const kg_root_words: u32 = 16u32
+
+// ---------------------------------------------------------------------------
+// Structs
+// ---------------------------------------------------------------------------
+
+priv struct KgContactHit {
+    priv gap: graphics.shaders.Scalar
+    priv normal: S3
+    priv velocity: S3
+}
+
+priv struct KgSegContactHit {
+    priv gap: graphics.shaders.Scalar
+    priv s: graphics.shaders.Scalar
+    priv normal: S3
+    priv velocity: S3
+}
+
+priv struct KgSegPair {
+    priv s: graphics.shaders.Scalar
+    priv t: graphics.shaders.Scalar
+    priv cp: S3
+    priv cq: S3
+}
+
+priv struct KgClosestRes {
+    priv q: S3
+    priv bw: graphics.shaders.Scalar
+    priv bu: graphics.shaders.Scalar
+    priv bv: graphics.shaders.Scalar
+}
+
+priv struct KgSubDiag {
+    priv metrics: S4
+    priv contacts: graphics.shaders.Int
+    priv bad: graphics.shaders.Int
+}
+
+priv fn kg_contact_hit(gap: graphics.shaders.Scalar, normal: S3, velocity: S3) -> KgContactHit {
+    KgContactHit { gap, normal, velocity }
+}
+
+priv fn kg_seg_contact_hit(gap: graphics.shaders.Scalar, s: graphics.shaders.Scalar, normal: S3, velocity: S3) -> KgSegContactHit {
+    KgSegContactHit { gap, s, normal, velocity }
+}
+
+priv fn kg_seg_pair(s: graphics.shaders.Scalar, t: graphics.shaders.Scalar, cp: S3, cq: S3) -> KgSegPair {
+    KgSegPair { s, t, cp, cq }
+}
+
+priv fn kg_closest_res(q: S3, bw: graphics.shaders.Scalar, bu: graphics.shaders.Scalar, bv: graphics.shaders.Scalar) -> KgClosestRes {
+    KgClosestRes { q, bw, bu, bv }
+}
+
+priv fn kg_subdiag(metrics: S4, contacts: graphics.shaders.Int, bad: graphics.shaders.Int) -> KgSubDiag {
+    KgSubDiag { metrics, contacts, bad }
+}
+
+// ---------------------------------------------------------------------------
+// Parameter readers (GroomParams: 64 words, 256 bytes)
+// ---------------------------------------------------------------------------
+
+priv fn kg_p_f(idx: u32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    p_f(idx)
+}
+
+priv fn kg_p_u(idx: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    p_u(idx)
+}
+
+priv fn kg_p_s3(idx: u32) -> S3 needs { graphics.shaders.Build } {
+    p_s3(idx)
+}
+
+priv fn kg_p_s4(idx: u32) -> S4 needs { graphics.shaders.Build } {
+    p_s4(idx)
+}
+
+priv fn kg_p_u4(idx: u32) -> U4 needs { graphics.shaders.Build } {
+    p_u4(idx)
+}
+
+priv fn kg_p_gravity_h() -> S4 needs { graphics.shaders.Build } { kg_p_s4(0u32) }
+priv fn kg_p_h() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(3u32) }
+priv fn kg_p_wind_t() -> S4 needs { graphics.shaders.Build } { kg_p_s4(4u32) }
+priv fn kg_p_wind() -> S3 needs { graphics.shaders.Build } { kg_p_s3(4u32) }
+priv fn kg_p_sim_time() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(7u32) }
+priv fn kg_p_turb() -> S4 needs { graphics.shaders.Build } { kg_p_s4(8u32) }
+priv fn kg_p_inv_dt() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(11u32) }
+priv fn kg_p_cosserat() -> S4 needs { graphics.shaders.Build } { kg_p_s4(12u32) }
+priv fn kg_p_drag() -> S4 needs { graphics.shaders.Build } { kg_p_s4(16u32) }
+priv fn kg_p_contact() -> S4 needs { graphics.shaders.Build } { kg_p_s4(20u32) }
+priv fn kg_p_margin() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(20u32) }
+priv fn kg_p_mu_s() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(21u32) }
+priv fn kg_p_mu_k() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(22u32) }
+priv fn kg_p_max_depth() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(23u32) }
+priv fn kg_p_interact0() -> S4 needs { graphics.shaders.Build } { kg_p_s4(24u32) }
+priv fn kg_p_cell_size() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(24u32) }
+priv fn kg_p_repulsion() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(25u32) }
+priv fn kg_p_target_density() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(26u32) }
+priv fn kg_p_fric_blend() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(27u32) }
+priv fn kg_p_interact1() -> S4 needs { graphics.shaders.Build } { kg_p_s4(28u32) }
+priv fn kg_p_clump() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(28u32) }
+priv fn kg_p_cohesion() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(29u32) }
+priv fn kg_p_interact_t0() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(30u32) }
+priv fn kg_p_interact_t1() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(31u32) }
+priv fn kg_p_center_ftl() -> S4 needs { graphics.shaders.Build } { kg_p_s4(32u32) }
+priv fn kg_p_center() -> S3 needs { graphics.shaders.Build } { kg_p_s3(32u32) }
+priv fn kg_p_settle_tol() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(35u32) }
+priv fn kg_p_counts() -> U4 needs { graphics.shaders.Build } { kg_p_u4(36u32) }
+priv fn kg_p_counts_x() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(36u32) }
+priv fn kg_p_counts_y() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(37u32) }
+priv fn kg_p_counts_z() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(38u32) }
+priv fn kg_p_counts_w() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(39u32) }
+priv fn kg_p_prim_counts() -> U4 needs { graphics.shaders.Build } { kg_p_u4(40u32) }
+priv fn kg_p_spheres() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(40u32) }
+priv fn kg_p_capsules() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(41u32) }
+priv fn kg_p_fields() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(42u32) }
+priv fn kg_p_grid_buckets() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(43u32) }
+priv fn kg_p_offsets() -> U4 needs { graphics.shaders.Build } { kg_p_u4(44u32) }
+priv fn kg_p_cap_off() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(44u32) }
+priv fn kg_p_field_off() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(45u32) }
+priv fn kg_p_tri_off() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(46u32) }
+priv fn kg_p_vert_off() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(47u32) }
+priv fn kg_p_grid_layout() -> U4 needs { graphics.shaders.Build } { kg_p_u4(48u32) }
+priv fn kg_p_clump_count() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(48u32) }
+priv fn kg_p_clump_off() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(49u32) }
+priv fn kg_p_diag_off() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(50u32) }
+priv fn kg_p_grid_dispatch_x() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(51u32) }
+priv fn kg_p_dispatch() -> U4 needs { graphics.shaders.Build } { kg_p_u4(52u32) }
+priv fn kg_p_dispatch_x() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(52u32) }
+priv fn kg_p_substep_idx() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(53u32) }
+priv fn kg_p_substeps() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(54u32) }
+priv fn kg_p_max_steps() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(55u32) }
+priv fn kg_p_self_col() -> S4 needs { graphics.shaders.Build } { kg_p_s4(56u32) }
+priv fn kg_p_contact_cell_size() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(56u32) }
+priv fn kg_p_contact_radius() -> graphics.shaders.Scalar needs { graphics.shaders.Build } { kg_p_f(57u32) }
+priv fn kg_p_self_layout() -> U4 needs { graphics.shaders.Build } { kg_p_u4(60u32) }
+priv fn kg_p_seg_head_off() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(60u32) }
+priv fn kg_p_seg_next_off() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(61u32) }
+priv fn kg_p_seg_acc_off() -> graphics.shaders.Uint needs { graphics.shaders.Build } { kg_p_u(62u32) }
+
+// ---------------------------------------------------------------------------
+// Strand, Rest, Root, prims and mesh_data readers
+// ---------------------------------------------------------------------------
+
+priv fn kg_strand_word(sid: graphics.shaders.Uint, word: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    ro_u(0u32, sid.mul(su(kg_strand_words)).add(su(word)))
+}
+
+priv fn kg_strand_offset(sid: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    kg_strand_word(sid, 0u32)
+}
+
+priv fn kg_strand_len(sid: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    kg_strand_word(sid, 1u32)
+}
+
+priv fn kg_strand_clump_id(sid: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    kg_strand_word(sid, 2u32)
+}
+
+priv fn kg_strand_part_id(sid: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    kg_strand_word(sid, 3u32)
+}
+
+priv fn kg_strand_stiffness_scale(sid: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    ro_uf(0u32, sid.mul(su(kg_strand_words)).add(su(4u32)))
+}
+
+priv fn kg_strand_population(sid: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    ro_uf(0u32, sid.mul(su(kg_strand_words)).add(su(5u32)))
+}
+
+priv fn kg_strand_l_ref(sid: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    ro_uf(0u32, sid.mul(su(kg_strand_words)).add(su(6u32)))
+}
+
+priv fn kg_strand_pad1(sid: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    ro_uf(0u32, sid.mul(su(kg_strand_words)).add(su(7u32)))
+}
+
+priv fn kg_rest_f(idx: graphics.shaders.Uint, word: u32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    ro_f(0u32, idx.mul(su(kg_rest_words)).add(su(word)))
+}
+
+priv fn kg_rest_rest_len(idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    kg_rest_f(idx, 0u32)
+}
+
+priv fn kg_rest_radius(idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    kg_rest_f(idx, 1u32)
+}
+
+priv fn kg_rest_inv_mass(idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    kg_rest_f(idx, 2u32)
+}
+
+priv fn kg_rest_u(idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    kg_rest_f(idx, 3u32)
+}
+
+priv fn kg_rest_omega0(idx: graphics.shaders.Uint) -> S4 needs { graphics.shaders.Build } {
+    let base = idx.mul(su(kg_rest_words)).add(su(4u32))
+    s4(
+        ro_f(0u32, base),
+        ro_f(0u32, base.add(su(1u32))),
+        ro_f(0u32, base.add(su(2u32))),
+        ro_f(0u32, base.add(su(3u32))),
+    )
+}
+
+priv fn kg_rest_stiff(idx: graphics.shaders.Uint) -> S4 needs { graphics.shaders.Build } {
+    let base = idx.mul(su(kg_rest_words)).add(su(8u32))
+    s4(
+        ro_f(0u32, base),
+        ro_f(0u32, base.add(su(1u32))),
+        ro_f(0u32, base.add(su(2u32))),
+        ro_f(0u32, base.add(su(3u32))),
+    )
+}
+
+priv fn kg_root_vec(idx: graphics.shaders.Uint, word: u32) -> S4 needs { graphics.shaders.Build } {
+    let base = idx.mul(su(kg_root_words)).add(su(word))
+    s4(
+        ro_f(1u32, base),
+        ro_f(1u32, base.add(su(1u32))),
+        ro_f(1u32, base.add(su(2u32))),
+        ro_f(1u32, base.add(su(3u32))),
+    )
+}
+
+priv fn kg_root_prev_pos(idx: graphics.shaders.Uint) -> S4 needs { graphics.shaders.Build } { kg_root_vec(idx, 0u32) }
+priv fn kg_root_curr_pos(idx: graphics.shaders.Uint) -> S4 needs { graphics.shaders.Build } { kg_root_vec(idx, 4u32) }
+priv fn kg_root_prev_q(idx: graphics.shaders.Uint) -> S4 needs { graphics.shaders.Build } { kg_root_vec(idx, 8u32) }
+priv fn kg_root_curr_q(idx: graphics.shaders.Uint) -> S4 needs { graphics.shaders.Build } { kg_root_vec(idx, 12u32) }
+
+// prims is RO_U32(1): floats are read with ro_uf (raw word -> f32 bits),
+// kind/bits are read with ro_u. Indexing is in vec4 entries.
+priv fn kg_prim_word(vec_idx: graphics.shaders.Uint, lane: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    vec_idx.mul(su(4u32)).add(su(lane))
+}
+
+priv fn kg_prim_f(vec_idx: graphics.shaders.Uint, lane: u32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    ro_uf(1u32, kg_prim_word(vec_idx, lane))
+}
+
+priv fn kg_prim_u(vec_idx: graphics.shaders.Uint, lane: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    ro_u(1u32, kg_prim_word(vec_idx, lane))
+}
+
+priv fn kg_prim_xyz(vec_idx: graphics.shaders.Uint) -> S3 needs { graphics.shaders.Build } {
+    s3(kg_prim_f(vec_idx, 0u32), kg_prim_f(vec_idx, 1u32), kg_prim_f(vec_idx, 2u32))
+}
+
+priv fn kg_prim_w(vec_idx: graphics.shaders.Uint) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    kg_prim_f(vec_idx, 3u32)
+}
+
+// mesh_data is RO_U32(2): floats via ro_uf, esc/tri/i0/i1/i2/flags via ro_u.
+// Indexing is in vec4 entries.
+priv fn kg_mesh_word(vec_idx: graphics.shaders.Uint, lane: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    vec_idx.mul(su(4u32)).add(su(lane))
+}
+
+priv fn kg_mesh_f(vec_idx: graphics.shaders.Uint, lane: u32) -> graphics.shaders.Scalar needs { graphics.shaders.Build } {
+    ro_uf(2u32, kg_mesh_word(vec_idx, lane))
+}
+
+priv fn kg_mesh_u(vec_idx: graphics.shaders.Uint, lane: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    ro_u(2u32, kg_mesh_word(vec_idx, lane))
+}
+
+priv fn kg_mesh_xyz(vec_idx: graphics.shaders.Uint) -> S3 needs { graphics.shaders.Build } {
+    s3(kg_mesh_f(vec_idx, 0u32), kg_mesh_f(vec_idx, 1u32), kg_mesh_f(vec_idx, 2u32))
+}
+
+// ---------------------------------------------------------------------------
+// State (Particle, 24 u32 words) load/store helpers
+// pos.w is the raw u32 strand id; never round-trip it through float.
+// ---------------------------------------------------------------------------
+
+priv fn kg_state_word_idx(idx: graphics.shaders.Uint, word: u32) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    idx.mul(su(kg_particle_words)).add(su(word))
+}
+
+priv fn kg_state_load_word(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, word: u32) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    state.load(kg_state_word_idx(idx, word))
+}
+
+priv fn kg_state_store_word(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, word: u32, v: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    state.store(kg_state_word_idx(idx, word), v)
+}
+
+priv fn kg_state_load_f32(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, word: u32) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    state.load(kg_state_word_idx(idx, word)).as_f32()
+}
+
+priv fn kg_state_store_f32(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, word: u32, v: graphics.shaders.Scalar) needs { graphics.shaders.ComputeBuild } {
+    state.store(kg_state_word_idx(idx, word), v.as_uint())
+}
+
+priv fn kg_state_load_s4(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, word: u32) -> S4 needs { graphics.shaders.ComputeBuild } {
+    s4(
+        kg_state_load_f32(state, idx, word),
+        kg_state_load_f32(state, idx, word + 1u32),
+        kg_state_load_f32(state, idx, word + 2u32),
+        kg_state_load_f32(state, idx, word + 3u32),
+    )
+}
+
+priv fn kg_state_store_s4(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, word: u32, v: S4) needs { graphics.shaders.ComputeBuild } {
+    kg_state_store_f32(state, idx, word, v.x)
+    kg_state_store_f32(state, idx, word + 1u32, v.y)
+    kg_state_store_f32(state, idx, word + 2u32, v.z)
+    kg_state_store_f32(state, idx, word + 3u32, v.w)
+}
+
+priv fn kg_state_load_sid(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint) -> graphics.shaders.Uint needs { graphics.shaders.ComputeBuild } {
+    kg_state_load_word(state, idx, 3u32)
+}
+
+priv fn kg_state_store_sid(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, sid: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    kg_state_store_word(state, idx, 3u32, sid)
+}
+
+priv fn kg_state_load_pos_xyz(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    s3(
+        kg_state_load_f32(state, idx, 0u32),
+        kg_state_load_f32(state, idx, 1u32),
+        kg_state_load_f32(state, idx, 2u32),
+    )
+}
+
+priv fn kg_state_load_pos(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint) -> S3 needs { graphics.shaders.ComputeBuild } {
+    kg_state_load_pos_xyz(state, idx)
+}
+
+priv fn kg_state_store_pos_xyz(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, v: S3) needs { graphics.shaders.ComputeBuild } {
+    kg_state_store_f32(state, idx, 0u32, v.x)
+    kg_state_store_f32(state, idx, 1u32, v.y)
+    kg_state_store_f32(state, idx, 2u32, v.z)
+}
+
+priv fn kg_state_store_pos(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, v: S3, sid: graphics.shaders.Uint) needs { graphics.shaders.ComputeBuild } {
+    kg_state_store_pos_xyz(state, idx, v)
+    kg_state_store_sid(state, idx, sid)
+}
+
+priv fn kg_state_load_prev_pos(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    kg_state_load_s4(state, idx, 4u32)
+}
+
+priv fn kg_state_store_prev_pos(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, v: S4) needs { graphics.shaders.ComputeBuild } {
+    kg_state_store_s4(state, idx, 4u32, v)
+}
+
+priv fn kg_state_load_vel(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    kg_state_load_s4(state, idx, 8u32)
+}
+
+priv fn kg_state_store_vel(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, v: S4) needs { graphics.shaders.ComputeBuild } {
+    kg_state_store_s4(state, idx, 8u32, v)
+}
+
+priv fn kg_state_load_quat(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    kg_state_load_s4(state, idx, 12u32)
+}
+
+priv fn kg_state_store_quat(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, v: S4) needs { graphics.shaders.ComputeBuild } {
+    kg_state_store_s4(state, idx, 12u32, v)
+}
+
+priv fn kg_state_load_prev_quat(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    kg_state_load_s4(state, idx, 16u32)
+}
+
+priv fn kg_state_store_prev_quat(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, v: S4) needs { graphics.shaders.ComputeBuild } {
+    kg_state_store_s4(state, idx, 16u32, v)
+}
+
+priv fn kg_state_load_ang_vel(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint) -> S4 needs { graphics.shaders.ComputeBuild } {
+    kg_state_load_s4(state, idx, 20u32)
+}
+
+priv fn kg_state_store_ang_vel(state: graphics.shaders.RWBufferU32, idx: graphics.shaders.Uint, v: S4) needs { graphics.shaders.ComputeBuild } {
+    kg_state_store_s4(state, idx, 20u32, v)
+}
+
+// ---------------------------------------------------------------------------
+// Scalar and quaternion helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn kg_hash_cell(
+    ix: graphics.shaders.Int,
+    iy: graphics.shaders.Int,
+    iz: graphics.shaders.Int,
+    mask: graphics.shaders.Uint,
+) -> graphics.shaders.Uint needs { graphics.shaders.Build } {
+    let hx = ix.to_uint().mul(su(73856093u32))
+    let hy = iy.to_uint().mul(su(19349663u32))
+    let hz = iz.to_uint().mul(su(83492791u32))
+    hx.bit_xor(hy).bit_xor(hz).bit_and(mask)
+}
+
+priv fn kg_safe_unit(v: S3, fallback: S3) -> S3 needs { graphics.shaders.Build } {
+    let d2 = s3_dot(v, v)
+    let scaled = s3_times(v, s_rsqrt(d2))
+    s3_select(d2.gt(sf(1.0e-18)), scaled, fallback)
+}
+
+priv fn kg_ortho_tangent(n: S3) -> S3 needs { graphics.shaders.Build } {
+    let cond = n.x.abs().lt(sf(0.9))
+    let alt = s3_select(cond, s3(sf(1.0), sf(0.0), sf(0.0)), s3(sf(0.0), sf(1.0), sf(0.0)))
+    kg_safe_unit(s3_cross(n, alt), s3(sf(1.0), sf(0.0), sf(0.0)))
+}
+
+priv fn kg_is_finite_f32(x: graphics.shaders.Scalar) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    x.as_uint().bit_and(su(0x7f800000u32)).eq(su(0x7f800000u32)).not()
+}
+
+priv fn kg_is_finite_v3(v: S3) -> graphics.shaders.Bool needs { graphics.shaders.Build } {
+    kg_is_finite_f32(v.x).and(kg_is_finite_f32(v.y)).and(kg_is_finite_f32(v.z))
+}
+
+priv fn kg_qmul(a: S4, b: S4) -> S4 needs { graphics.shaders.Build } {
+    let x = a.x.mul(b.w).add(b.x.mul(a.w)).add(a.y.mul(b.z)).sub(a.z.mul(b.y))
+    let y = a.y.mul(b.w).add(b.y.mul(a.w)).add(a.z.mul(b.x)).sub(a.x.mul(b.z))
+    let z = a.z.mul(b.w).add(b.z.mul(a.w)).add(a.x.mul(b.y)).sub(a.y.mul(b.x))
+    let w = a.w.mul(b.w).sub(a.x.mul(b.x)).sub(a.y.mul(b.y)).sub(a.z.mul(b.z))
+    s4(x, y, z, w)
+}
+
+priv fn kg_qconj(q: S4) -> S4 needs { graphics.shaders.Build } {
+    s4(q.x.neg(), q.y.neg(), q.z.neg(), q.w)
+}
+
+priv fn kg_qnorm(q: S4) -> S4 needs { graphics.shaders.Build } {
+    let l2 = s4_dot(q, q)
+    let scaled = s4_times(q, s_rsqrt(l2))
+    s4_select(l2.gt(sf(1.0e-20)), scaled, s4(sf(0.0), sf(0.0), sf(0.0), sf(1.0)))
+}
+
+priv fn kg_qrot(q: S4, x: S3) -> S3 needs { graphics.shaders.Build } {
+    let qv = s3(q.x, q.y, q.z)
+    let inner = s3_add(s3_cross(qv, x), s3_times(x, q.w))
+    s3_add(x, s3_times(s3_cross(qv, inner), sf(2.0)))
+}
+
+priv fn kg_qrot_z(q: S4) -> S3 needs { graphics.shaders.Build } {
+    kg_qrot(q, s3(sf(0.0), sf(0.0), sf(1.0)))
+}
+
+priv fn kg_qswing_z(q: S4, dir: S3) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let v = kg_qrot_z(q)
+    let c = s3_cross(v, dir)
+    let sn = s3_len(c)
+    let d = s3_dot(v, dir)
+    let rx = graphics.shaders.local_f32(q.x)
+    let ry = graphics.shaders.local_f32(q.y)
+    let rz = graphics.shaders.local_f32(q.z)
+    let rw = graphics.shaders.local_f32(q.w)
+    graphics.shaders.begin_if(sn.lt(sf(1.0e-7)))
+        graphics.shaders.begin_if(d.lt(sf(0.0)))
+            let qq = kg_qnorm(kg_qmul(q, s4(sf(1.0), sf(0.0), sf(0.0), sf(0.0))))
+            rx.set(qq.x)
+            ry.set(qq.y)
+            rz.set(qq.z)
+            rw.set(qq.w)
+        graphics.shaders.end_if()
+    graphics.shaders.begin_else()
+        let a_ang = sf(0.5).mul(s_atan2(sn, d))
+        let k = a_ang.sin().div(sn)
+        let r = s4(c.x.mul(k), c.y.mul(k), c.z.mul(k), a_ang.cos())
+        let qq = kg_qnorm(kg_qmul(r, q))
+        rx.set(qq.x)
+        ry.set(qq.y)
+        rz.set(qq.z)
+        rw.set(qq.w)
+    graphics.shaders.end_if()
+    s4(rx.get(), ry.get(), rz.get(), rw.get())
+}
+
+priv fn kg_qlog(q_in: S4) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let qx = graphics.shaders.local_f32(q_in.x)
+    let qy = graphics.shaders.local_f32(q_in.y)
+    let qz = graphics.shaders.local_f32(q_in.z)
+    let qw = graphics.shaders.local_f32(q_in.w)
+    graphics.shaders.begin_if(qw.get().lt(sf(0.0)))
+        qx.set(qx.get().neg())
+        qy.set(qy.get().neg())
+        qz.set(qz.get().neg())
+        qw.set(qw.get().neg())
+    graphics.shaders.end_if()
+    let v = s3(qx.get(), qy.get(), qz.get())
+    let sn = s3_len(v)
+    let ox = graphics.shaders.local_f32(v.x.mul(sf(2.0)))
+    let oy = graphics.shaders.local_f32(v.y.mul(sf(2.0)))
+    let oz = graphics.shaders.local_f32(v.z.mul(sf(2.0)))
+    graphics.shaders.begin_if(sn.ge(sf(1.0e-7)))
+        let fac = s_atan2(sn, qw.get()).scale(2.0).div(sn)
+        ox.set(v.x.mul(fac))
+        oy.set(v.y.mul(fac))
+        oz.set(v.z.mul(fac))
+    graphics.shaders.end_if()
+    s3(ox.get(), oy.get(), oz.get())
+}
+
+priv fn kg_qexp(v: S3) -> S4 needs { graphics.shaders.ComputeBuild } {
+    let ang = s3_len(v)
+    let ox = graphics.shaders.local_f32(sf(0.0))
+    let oy = graphics.shaders.local_f32(sf(0.0))
+    let oz = graphics.shaders.local_f32(sf(0.0))
+    let ow = graphics.shaders.local_f32(sf(1.0))
+    graphics.shaders.begin_if(ang.lt(sf(1.0e-7)))
+        let qq = kg_qnorm(s4(sf(0.5).mul(v.x), sf(0.5).mul(v.y), sf(0.5).mul(v.z), sf(1.0)))
+        ox.set(qq.x)
+        oy.set(qq.y)
+        oz.set(qq.z)
+        ow.set(qq.w)
+    graphics.shaders.begin_else()
+        let half = sf(0.5).mul(ang)
+        let s = half.sin().div(ang)
+        ox.set(v.x.mul(s))
+        oy.set(v.y.mul(s))
+        oz.set(v.z.mul(s))
+        ow.set(half.cos())
+    graphics.shaders.end_if()
+    s4(ox.get(), oy.get(), oz.get(), ow.get())
+}
+
+priv fn kg_slip_delta(u: S3, beta: graphics.shaders.Scalar, h: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let len = s3_len(u)
+    let bad = len.le(sf(1.0e-12)).or(beta.le(sf(0.0)))
+    let rx = graphics.shaders.local_f32(sf(0.0))
+    let ry = graphics.shaders.local_f32(sf(0.0))
+    let rz = graphics.shaders.local_f32(sf(0.0))
+    graphics.shaders.begin_if(bad.not())
+        let denom = sf(4.0).mul(h).mul(beta).mul(len).add(sf(1.0)).sqrt().add(sf(1.0))
+        let factor = sf(1.0).sub(sf(2.0).div(denom))
+        let q = s3_times(u, factor)
+        rx.set(q.x)
+        ry.set(q.y)
+        rz.set(q.z)
+    graphics.shaders.end_if()
+    s3(rx.get(), ry.get(), rz.get())
+}
+
+priv fn kg_curl_noise(p: S3, phase: graphics.shaders.Scalar) -> S3 needs { graphics.shaders.Build } {
+    let x = p.x
+    let y = p.y
+    let z = p.z
+    let p08 = phase.mul(sf(0.8))
+    let p06 = phase.mul(sf(0.6))
+    let p09 = phase.mul(sf(0.9))
+    let p05 = phase.mul(sf(0.5))
+    let p07 = phase.mul(sf(0.7))
+    let dpsi_z_dy = sf(-1.3).mul(x.sub(p08).sin()).mul(y.mul(sf(1.3)).add(p06).sin())
+    let dpsi_y_dz = z.add(p09).cos().mul(x.mul(sf(1.3)).add(p05).cos())
+    let dpsi_x_dz = sf(-1.3).mul(y.add(phase).sin()).mul(z.mul(sf(1.3)).sub(p07).sin())
+    let dpsi_z_dx = x.sub(p08).cos().mul(y.mul(sf(1.3)).add(p06).cos())
+    let dpsi_y_dx = sf(-1.3).mul(z.add(p09).sin()).mul(x.mul(sf(1.3)).add(p05).sin())
+    let dpsi_x_dy = y.add(phase).cos().mul(z.mul(sf(1.3)).sub(p07).cos())
+    let out = s3(
+        dpsi_z_dy.sub(dpsi_y_dz),
+        dpsi_x_dz.sub(dpsi_z_dx),
+        dpsi_y_dx.sub(dpsi_x_dy),
+    )
+    s3_times(out, sf(0.5))
+}
+
+// ---------------------------------------------------------------------------
+// Matrix helpers (column-major M3)
+// ---------------------------------------------------------------------------
+
+priv fn kg_mat3_zero() -> M3 needs { graphics.shaders.Build } {
+    let z = s3(sf(0.0), sf(0.0), sf(0.0))
+    sm3_from_cols(z, z, z)
+}
+
+priv fn kg_mat3_diag(d: graphics.shaders.Scalar) -> M3 needs { graphics.shaders.Build } {
+    let z = sf(0.0)
+    sm3_from_cols(s3(d, z, z), s3(z, d, z), s3(z, z, d))
+}
+
+priv fn kg_skew3(r: S3) -> M3 needs { graphics.shaders.Build } {
+    let z = sf(0.0)
+    sm3_from_cols(
+        s3(z, r.z, r.y.neg()),
+        s3(r.z.neg(), z, r.x),
+        s3(r.y, r.x.neg(), z),
+    )
+}
+
+priv fn kg_outer3(a: S3, b: S3) -> M3 needs { graphics.shaders.Build } {
+    sm3_from_cols(s3_times(a, b.x), s3_times(a, b.y), s3_times(a, b.z))
+}
+
+priv fn kg_sym3(m: M3) -> M3 needs { graphics.shaders.Build } {
+    sm3_scale(sm3_add(m, sm3_transpose(m)), sf(0.5))
+}
+
+priv fn kg_unpack_sym3(
+    d00: graphics.shaders.Scalar,
+    d11: graphics.shaders.Scalar,
+    d22: graphics.shaders.Scalar,
+    d01: graphics.shaders.Scalar,
+    d02: graphics.shaders.Scalar,
+    d12: graphics.shaders.Scalar,
+) -> M3 {
+    sm3_from_cols(
+        s3(d00, d01, d02),
+        s3(d01, d11, d12),
+        s3(d02, d12, d22),
+    )
+}
+
+priv fn kg_inv_spd3(a: M3) -> M3 needs { graphics.shaders.ComputeBuild } {
+    let zero = sf(0.0)
+    let d0 = a.c0.x.max(sf(1.0e-20))
+    let d1 = a.c1.y.max(sf(1.0e-20))
+    let d2 = a.c2.z.max(sf(1.0e-20))
+    let s0 = s_rsqrt(d0)
+    let s1 = s_rsqrt(d1)
+    let s2 = s_rsqrt(d2)
+    let b01 = a.c1.x.mul(s0).mul(s1)
+    let b02 = a.c2.x.mul(s0).mul(s2)
+    let b12 = a.c2.y.mul(s1).mul(s2)
+
+    let c00 = sf(1.0).sub(b12.mul(b12))
+    let c01 = b02.mul(b12).sub(b01)
+    let c02 = b01.mul(b12).sub(b02)
+    let c11 = sf(1.0).sub(b02.mul(b02))
+    let c12 = b01.mul(b02).sub(b12)
+    let c22 = sf(1.0).sub(b01.mul(b01))
+    let det = c00.add(b01.mul(c01)).add(b02.mul(c02))
+
+    let o0x = graphics.shaders.local_f32(zero)
+    let o0y = graphics.shaders.local_f32(zero)
+    let o0z = graphics.shaders.local_f32(zero)
+    let o1x = graphics.shaders.local_f32(zero)
+    let o1y = graphics.shaders.local_f32(zero)
+    let o1z = graphics.shaders.local_f32(zero)
+    let o2x = graphics.shaders.local_f32(zero)
+    let o2y = graphics.shaders.local_f32(zero)
+    let o2z = graphics.shaders.local_f32(zero)
+
+    let det_bad = kg_is_finite_f32(det).not().or(det.le(sf(1.0e-12)))
+    graphics.shaders.begin_if(det_bad)
+        let reg = sf(1.0001)
+        let rc00 = reg.mul(reg).sub(b12.mul(b12))
+        let rc01 = b02.mul(b12).sub(b01.mul(reg))
+        let rc02 = b01.mul(b12).sub(b02.mul(reg))
+        let rc11 = reg.mul(reg).sub(b02.mul(b02))
+        let rc12 = b01.mul(b02).sub(reg.mul(b12))
+        let rc22 = reg.mul(reg).sub(b01.mul(b01))
+        let rdet = reg.mul(rc00).add(b01.mul(rc01)).add(b02.mul(rc02))
+        let rdet_bad = kg_is_finite_f32(rdet).not().or(rdet.le(sf(1.0e-12)))
+        graphics.shaders.begin_if(rdet_bad)
+            o0x.set(s0.mul(s0))
+            o1y.set(s1.mul(s1))
+            o2z.set(s2.mul(s2))
+        graphics.shaders.begin_else()
+            let rinv = sf(1.0).div(rdet)
+            o0x.set(rc00.mul(s0).mul(s0).mul(rinv))
+            o0y.set(rc01.mul(s0).mul(s1).mul(rinv))
+            o0z.set(rc02.mul(s0).mul(s2).mul(rinv))
+            o1x.set(rc01.mul(s0).mul(s1).mul(rinv))
+            o1y.set(rc11.mul(s1).mul(s1).mul(rinv))
+            o1z.set(rc12.mul(s1).mul(s2).mul(rinv))
+            o2x.set(rc02.mul(s0).mul(s2).mul(rinv))
+            o2y.set(rc12.mul(s1).mul(s2).mul(rinv))
+            o2z.set(rc22.mul(s2).mul(s2).mul(rinv))
+        graphics.shaders.end_if()
+    graphics.shaders.begin_else()
+        let inv = sf(1.0).div(det)
+        o0x.set(c00.mul(s0).mul(s0).mul(inv))
+        o0y.set(c01.mul(s0).mul(s1).mul(inv))
+        o0z.set(c02.mul(s0).mul(s2).mul(inv))
+        o1x.set(c01.mul(s0).mul(s1).mul(inv))
+        o1y.set(c11.mul(s1).mul(s1).mul(inv))
+        o1z.set(c12.mul(s1).mul(s2).mul(inv))
+        o2x.set(c02.mul(s0).mul(s2).mul(inv))
+        o2y.set(c12.mul(s1).mul(s2).mul(inv))
+        o2z.set(c22.mul(s2).mul(s2).mul(inv))
+    graphics.shaders.end_if()
+    sm3_from_cols(
+        s3(o0x.get(), o0y.get(), o0z.get()),
+        s3(o1x.get(), o1y.get(), o1z.get()),
+        s3(o2x.get(), o2y.get(), o2z.get()),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Geometry helpers
+// ---------------------------------------------------------------------------
+
+priv fn kg_closest_point_tri(p: S3, a: S3, b: S3, c: S3) -> KgClosestRes needs { graphics.shaders.ComputeBuild } {
+    let zero = sf(0.0)
+    let one = sf(1.0)
+    let ab = s3_sub(b, a)
+    let ac = s3_sub(c, a)
+    let ap = s3_sub(p, a)
+    let d1 = s3_dot(ab, ap)
+    let d2 = s3_dot(ac, ap)
+    let bp = s3_sub(p, b)
+    let d3 = s3_dot(ab, bp)
+    let d4 = s3_dot(ac, bp)
+    let cpv = s3_sub(p, c)
+    let d5 = s3_dot(ab, cpv)
+    let d6 = s3_dot(ac, cpv)
+    let vc = d1.mul(d4).sub(d3.mul(d2))
+    let vb = d5.mul(d2).sub(d1.mul(d6))
+    let va = d3.mul(d6).sub(d5.mul(d4))
+
+    let qx = graphics.shaders.local_f32(a.x)
+    let qy = graphics.shaders.local_f32(a.y)
+    let qz = graphics.shaders.local_f32(a.z)
+    let bw = graphics.shaders.local_f32(one)
+    let bu = graphics.shaders.local_f32(zero)
+    let bv = graphics.shaders.local_f32(zero)
+    let done = graphics.shaders.local_bool(sb(false))
+
+    graphics.shaders.begin_if(d1.le(zero).and(d2.le(zero)))
+        qx.set(a.x)
+        qy.set(a.y)
+        qz.set(a.z)
+        bw.set(one)
+        bu.set(zero)
+        bv.set(zero)
+        done.set(sb(true))
+    graphics.shaders.end_if()
+
+    graphics.shaders.begin_if(done.get().not().and(d3.ge(zero)).and(d4.le(d3)))
+        qx.set(b.x)
+        qy.set(b.y)
+        qz.set(b.z)
+        bw.set(zero)
+        bu.set(one)
+        bv.set(zero)
+        done.set(sb(true))
+    graphics.shaders.end_if()
+
+    graphics.shaders.begin_if(done.get().not().and(vc.le(zero)).and(d1.ge(zero)).and(d3.le(zero)))
+        let v = d1.div(d1.sub(d3).max(sf(1.0e-20)))
+        let q = s3_add(a, s3_times(ab, v))
+        qx.set(q.x)
+        qy.set(q.y)
+        qz.set(q.z)
+        bw.set(one.sub(v))
+        bu.set(v)
+        bv.set(zero)
+        done.set(sb(true))
+    graphics.shaders.end_if()
+
+    graphics.shaders.begin_if(done.get().not().and(d6.ge(zero)).and(d5.le(d6)))
+        qx.set(c.x)
+        qy.set(c.y)
+        qz.set(c.z)
+        bw.set(zero)
+        bu.set(zero)
+        bv.set(one)
+        done.set(sb(true))
+    graphics.shaders.end_if()
+
+    graphics.shaders.begin_if(done.get().not().and(vb.le(zero)).and(d2.ge(zero)).and(d6.le(zero)))
+        let w = d2.div(d2.sub(d6).max(sf(1.0e-20)))
+        let q = s3_add(a, s3_times(ac, w))
+        qx.set(q.x)
+        qy.set(q.y)
+        qz.set(q.z)
+        bw.set(one.sub(w))
+        bu.set(zero)
+        bv.set(w)
+        done.set(sb(true))
+    graphics.shaders.end_if()
+
+    graphics.shaders.begin_if(done.get().not().and(va.le(zero)).and(d4.sub(d3).ge(zero)).and(d5.sub(d6).ge(zero)))
+        let w = d4.sub(d3).div(d4.sub(d3).add(d5.sub(d6)).max(sf(1.0e-20)))
+        let q = s3_add(b, s3_times(s3_sub(c, b), w))
+        qx.set(q.x)
+        qy.set(q.y)
+        qz.set(q.z)
+        bw.set(zero)
+        bu.set(one.sub(w))
+        bv.set(w)
+        done.set(sb(true))
+    graphics.shaders.end_if()
+
+    graphics.shaders.begin_if(done.get().not())
+        let denom = sf(1.0).div(va.add(vb).add(vc).max(sf(1.0e-30)))
+        let u = vb.mul(denom)
+        let v = vc.mul(denom)
+        let w = one.sub(u).sub(v)
+        let q = s3_add(s3_add(a, s3_times(ab, u)), s3_times(ac, v))
+        qx.set(q.x)
+        qy.set(q.y)
+        qz.set(q.z)
+        bw.set(w)
+        bu.set(u)
+        bv.set(v)
+    graphics.shaders.end_if()
+
+    kg_closest_res(s3(qx.get(), qy.get(), qz.get()), bw.get(), bu.get(), bv.get())
+}
+
+priv fn kg_closest_points_segs(p0: S3, p1: S3, q0: S3, q1: S3) -> KgSegPair needs { graphics.shaders.ComputeBuild } {
+    let eps = sf(1.0e-18)
+    let zero = sf(0.0)
+    let one = sf(1.0)
+    let d1 = s3_sub(p1, p0)
+    let d2 = s3_sub(q1, q0)
+    let r = s3_sub(p0, q0)
+    let a = s3_dot(d1, d1)
+    let e = s3_dot(d2, d2)
+    let f = s3_dot(d2, r)
+    let s = graphics.shaders.local_f32(zero)
+    let t = graphics.shaders.local_f32(zero)
+
+    graphics.shaders.begin_if(a.le(eps).and(e.le(eps)))
+        s.set(zero)
+        t.set(zero)
+    graphics.shaders.begin_else()
+        graphics.shaders.begin_if(a.le(eps))
+            s.set(zero)
+            t.set(f.div(e).clamp(zero, one))
+        graphics.shaders.begin_else()
+            let c = s3_dot(d1, r)
+            graphics.shaders.begin_if(e.le(eps))
+                t.set(zero)
+                s.set(c.neg().div(a).clamp(zero, one))
+            graphics.shaders.begin_else()
+                let b = s3_dot(d1, d2)
+                let denom = a.mul(e).sub(b.mul(b))
+                graphics.shaders.begin_if(denom.gt(eps.mul(a).mul(e)))
+                    s.set(b.mul(f).sub(c.mul(e)).div(denom).clamp(zero, one))
+                graphics.shaders.begin_else()
+                    s.set(zero)
+                graphics.shaders.end_if()
+                t.set(b.mul(s.get()).add(f).div(e))
+                graphics.shaders.begin_if(t.get().lt(zero))
+                    t.set(zero)
+                    s.set(c.neg().div(a).clamp(zero, one))
+                graphics.shaders.begin_else()
+                    graphics.shaders.begin_if(t.get().gt(one))
+                        t.set(one)
+                        s.set(b.sub(c).div(a).clamp(zero, one))
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+
+    let sv = s.get()
+    let tv = t.get()
+    kg_seg_pair(sv, tv, s3_add(p0, s3_times(d1, sv)), s3_add(q0, s3_times(d2, tv)))
+}
+
+priv fn kg_seg_intersects_tri(a: S3, b: S3, v0: S3, v1: S3, v2: S3) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let dir = s3_sub(b, a)
+    let e1 = s3_sub(v1, v0)
+    let e2 = s3_sub(v2, v0)
+    let pvec = s3_cross(dir, e2)
+    let det = s3_dot(e1, pvec)
+    let res = graphics.shaders.local_f32(sf(-1.0))
+    graphics.shaders.begin_if(det.abs().lt(sf(1.0e-16)).not())
+        let inv_det = sf(1.0).div(det)
+        let tvec = s3_sub(a, v0)
+        let u = s3_dot(tvec, pvec).mul(inv_det)
+        graphics.shaders.begin_if(u.ge(sf(-1.0e-5)).and(u.le(sf(1.00001))))
+            let qvec = s3_cross(tvec, e1)
+            let v = s3_dot(dir, qvec).mul(inv_det)
+            graphics.shaders.begin_if(v.ge(sf(-1.0e-5)).and(u.add(v).le(sf(1.00001))))
+                let s = s3_dot(e2, qvec).mul(inv_det)
+                graphics.shaders.begin_if(s.ge(sf(0.0)).and(s.le(sf(1.0))))
+                    res.set(s)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    res.get()
+}
+
+priv fn kg_apply_coulomb(
+    p: S3,
+    prev_p: S3,
+    surf_vel: S3,
+    normal: S3,
+    pen: graphics.shaders.Scalar,
+    h: graphics.shaders.Scalar,
+    mu_s: graphics.shaders.Scalar,
+    mu_k: graphics.shaders.Scalar,
+) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let disp = s3_sub(s3_sub(p, prev_p), s3_times(surf_vel, h))
+    let rel_t = s3_sub(disp, s3_times(normal, s3_dot(disp, normal)))
+    let len = s3_len(rel_t)
+    let rx = graphics.shaders.local_f32(p.x)
+    let ry = graphics.shaders.local_f32(p.y)
+    let rz = graphics.shaders.local_f32(p.z)
+    graphics.shaders.begin_if(len.le(sf(1.0e-12)).not())
+        graphics.shaders.begin_if(len.le(mu_s.mul(pen)))
+            let q = s3_sub(p, rel_t)
+            rx.set(q.x)
+            ry.set(q.y)
+            rz.set(q.z)
+        graphics.shaders.begin_else()
+            let slide = mu_k.mul(pen).div(len).min(sf(1.0))
+            let q = s3_sub(p, s3_times(rel_t, slide))
+            rx.set(q.x)
+            ry.set(q.y)
+            rz.set(q.z)
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    s3(rx.get(), ry.get(), rz.get())
+}
+
+priv fn kg_project_sphere_plane(
+    a: S3,
+    p_ftl: S3,
+    prev_p: S3,
+    l: graphics.shaders.Scalar,
+    n: S3,
+    pen: graphics.shaders.Scalar,
+    cv: S3,
+    h: graphics.shaders.Scalar,
+    mu_s: graphics.shaders.Scalar,
+    mu_k: graphics.shaders.Scalar,
+) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let c = s3_add(p_ftl, s3_times(n, pen))
+    let d_a = s3_dot(s3_sub(a, c), n)
+    let rx = graphics.shaders.local_f32(p_ftl.x)
+    let ry = graphics.shaders.local_f32(p_ftl.y)
+    let rz = graphics.shaders.local_f32(p_ftl.z)
+    graphics.shaders.begin_if(d_a.abs().lt(l))
+        let p_on = kg_apply_coulomb(c, prev_p, cv, n, pen, h, mu_s, mu_k)
+        let tang = s3_sub(s3_sub(p_on, a), s3_times(n, s3_dot(s3_sub(p_on, a), n)))
+        let r_t = l.mul(l).sub(d_a.mul(d_a)).max(sf(0.0)).sqrt()
+        let q = s3_add(
+            s3_sub(a, s3_times(n, d_a)),
+            s3_times(kg_safe_unit(tang, kg_ortho_tangent(n)), r_t),
+        )
+        rx.set(q.x)
+        ry.set(q.y)
+        rz.set(q.z)
+    graphics.shaders.begin_else()
+        graphics.shaders.begin_if(d_a.le(l.neg()))
+            let q = s3_add(a, s3_times(n, l))
+            rx.set(q.x)
+            ry.set(q.y)
+            rz.set(q.z)
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    s3(rx.get(), ry.get(), rz.get())
+}
+
+// ---------------------------------------------------------------------------
+// Grid / fields / edge projection / contact accumulation
+// ---------------------------------------------------------------------------
+
+priv fn kg_eval_fields(p: S3) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let zero = sf(0.0)
+    let one = sf(1.0)
+    let ax = graphics.shaders.local_f32(zero)
+    let ay = graphics.shaders.local_f32(zero)
+    let az = graphics.shaders.local_f32(zero)
+    let nf = kg_p_fields()
+    let foff = kg_p_field_off()
+    let i = graphics.shaders.begin_for_hint(su(0u32), nf, std.u32.MAX, .Loop)
+    let base = foff.add(i.mul(su(3u32)))
+    let a_idx = base
+    let b_idx = base.add(su(1u32))
+    let r_idx = base.add(su(2u32))
+    let pos = kg_prim_xyz(a_idx)
+    let strength = kg_prim_w(a_idx)
+    let dir_raw = kg_prim_xyz(b_idx)
+    let radius = kg_prim_f(r_idx, 0u32)
+    let dir = kg_safe_unit(dir_raw, s3(zero, zero, one))
+    let kind = kg_prim_u(b_idx, 3u32)
+    let d = s3_sub(p, pos)
+    let dist = s3_len(d)
+    let falloff = graphics.shaders.local_f32(one)
+    graphics.shaders.begin_if(radius.gt(zero))
+        falloff.set(one.sub(dist.div(radius)).max(zero))
+    graphics.shaders.end_if()
+    graphics.shaders.begin_if(falloff.get().gt(zero))
+        let w = strength.mul(falloff.get())
+        graphics.shaders.begin_if(kind.eq(su(0u32)))
+            let term = s3_times(dir, w)
+            ax.set(ax.get().add(term.x))
+            ay.set(ay.get().add(term.y))
+            az.set(az.get().add(term.z))
+        graphics.shaders.begin_else()
+            graphics.shaders.begin_if(kind.eq(su(1u32)))
+                let term = s3_times(kg_safe_unit(s3_neg(d), s3(zero, zero, zero)), w)
+                ax.set(ax.get().add(term.x))
+                ay.set(ay.get().add(term.y))
+                az.set(az.get().add(term.z))
+            graphics.shaders.begin_else()
+                let term = s3_times(kg_safe_unit(s3_cross(dir, d), s3(zero, zero, zero)), w)
+                ax.set(ax.get().add(term.x))
+                ay.set(ay.get().add(term.y))
+                az.set(az.get().add(term.z))
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+    s3(ax.get(), ay.get(), az.get())
+}
+
+@overflow(wrap)
+priv fn kg_sample_rho(
+    ix: graphics.shaders.Int,
+    iy: graphics.shaders.Int,
+    iz: graphics.shaders.Int,
+    mask: graphics.shaders.Uint,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let idx = kg_hash_cell(ix, iy, iz, mask).mul(su(8u32))
+    rw_i_atomic_load(0u32, idx).to_f32().div(sf(kg_grid_mass_scale))
+}
+
+priv fn kg_project_edge(
+    state: graphics.shaders.RWBufferU32,
+    i0: graphics.shaders.Uint,
+) needs { graphics.shaders.ComputeBuild } {
+    let i1 = i0.add(su(1u32))
+    let l = kg_rest_rest_len(i1)
+    let w0 = kg_rest_inv_mass(i0)
+    let w1 = kg_rest_inv_mass(i1)
+    let wsum = w0.add(w1)
+    graphics.shaders.begin_if(wsum.le(sf(0.0)).not())
+        let x0 = kg_state_load_pos_xyz(state, i0)
+        let x1 = kg_state_load_pos_xyz(state, i1)
+        let d = s3_sub(x1, x0)
+        let dist = s3_len(d)
+        graphics.shaders.begin_if(dist.le(sf(1.0e-12)).not())
+            let corr = s3_times(d, dist.sub(l).div(dist.mul(wsum)))
+            let p0 = s3_add(x0, s3_times(corr, w0))
+            let p1 = s3_sub(x1, s3_times(corr, w1))
+            kg_state_store_pos_xyz(state, i0, p0)
+            kg_state_store_pos_xyz(state, i1, p1)
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+}
+
+@overflow(wrap)
+priv fn kg_acc_contact_delta(
+    grid: graphics.shaders.RWBufferI32,
+    acc_off: graphics.shaders.Uint,
+    v: graphics.shaders.Uint,
+    dv: S3,
+    weight: graphics.shaders.Scalar,
+) needs { graphics.shaders.ComputeBuild } {
+    let wi = weight.mul(sf(kg_contact_weight_scale)).round().max(sf(1.0)).to_int()
+    let wf = wi.to_f32().div(sf(kg_contact_weight_scale))
+    let base = acc_off.add(v.mul(su(4u32)))
+    let c = s3_clamp(s3_times(dv, wf), s3(sf(-1.0), sf(-1.0), sf(-1.0)), s3(sf(1.0), sf(1.0), sf(1.0)))
+    let _ = grid.atomic_add(base, c.x.mul(sf(kg_contact_delta_scale)).round().to_int())
+    let _ = grid.atomic_add(base.add(su(1u32)), c.y.mul(sf(kg_contact_delta_scale)).round().to_int())
+    let _ = grid.atomic_add(base.add(su(2u32)), c.z.mul(sf(kg_contact_delta_scale)).round().to_int())
+    let _ = grid.atomic_add(base.add(su(3u32)), wi)
+}
+
+priv fn kg_eff_inv_mass(
+    idx: graphics.shaders.Uint,
+    m_scale: graphics.shaders.Scalar,
+    h2: graphics.shaders.Scalar,
+) -> graphics.shaders.Scalar needs { graphics.shaders.ComputeBuild } {
+    let out = graphics.shaders.local_f32(sf(0.0))
+    graphics.shaders.begin_if(kg_rest_inv_mass(idx).eq(sf(0.0)).not())
+        let m_eff = kg_rest_f(idx, 10u32).mul(m_scale).max(sf(1.0e-20)).mul(sf(1.0).add(h2.mul(kg_rest_f(idx, 7u32))))
+        out.set(sf(1.0).div(m_eff))
+    graphics.shaders.end_if()
+    out.get()
+}
+
+// ---------------------------------------------------------------------------
+// predict_point
+// ---------------------------------------------------------------------------
+
+priv fn kg_predict_point_impl(
+    old_pos: S3,
+    prev_parent: S3,
+    old_vel: S3,
+    radius: graphics.shaders.Scalar,
+    u: graphics.shaders.Scalar,
+    clump_id: graphics.shaders.Uint,
+    vel_reset: graphics.shaders.Bool,
+    eulerian: graphics.shaders.Bool,
+) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let zero = sf(0.0)
+    let one = sf(1.0)
+    let z3 = s3(zero, zero, zero)
+    let h = kg_p_h()
+    let v0 = s3_select(vel_reset, z3, old_vel)
+    let vx = graphics.shaders.local_f32(v0.x)
+    let vy = graphics.shaders.local_f32(v0.y)
+    let vz = graphics.shaders.local_f32(v0.z)
+    let grav = kg_p_gravity_h()
+    let ef = kg_eval_fields(old_pos)
+    let ax = graphics.shaders.local_f32(grav.x.add(ef.x))
+    let ay = graphics.shaders.local_f32(grav.y.add(ef.y))
+    let az = graphics.shaders.local_f32(grav.z.add(ef.z))
+
+    graphics.shaders.begin_if(eulerian)
+        let cell_size = kg_p_cell_size()
+        let inv_cell = one.div(cell_size)
+        let mask = kg_p_grid_buckets().sub(su(1u32))
+        let ix = old_pos.x.mul(inv_cell).floor().to_int()
+        let iy = old_pos.y.mul(inv_cell).floor().to_int()
+        let iz = old_pos.z.mul(inv_cell).floor().to_int()
+        let base = kg_hash_cell(ix, iy, iz, mask).mul(su(8u32))
+        let rho = rw_i_atomic_load(0u32, base).to_f32().div(sf(kg_grid_mass_scale))
+        graphics.shaders.begin_if(rho.gt(sf(1.0e-4)))
+            let cell_center = s3_times(
+                s3_add(s3(ix.to_f32(), iy.to_f32(), iz.to_f32()), s3(sf(0.5), sf(0.5), sf(0.5))),
+                cell_size,
+            )
+            let denom_pos = rho.mul(sf(kg_grid_pos_scale))
+            let com = s3_add(cell_center, s3(
+                rw_i_atomic_load(0u32, base.add(su(4u32))).to_f32().div(denom_pos),
+                rw_i_atomic_load(0u32, base.add(su(5u32))).to_f32().div(denom_pos),
+                rw_i_atomic_load(0u32, base.add(su(6u32))).to_f32().div(denom_pos),
+            ))
+            graphics.shaders.begin_if(kg_p_f(27u32).gt(zero))
+                let denom_vel = rho.mul(sf(kg_grid_vel_scale))
+                let v_mean = s3(
+                    rw_i_atomic_load(0u32, base.add(su(1u32))).to_f32().div(denom_vel),
+                    rw_i_atomic_load(0u32, base.add(su(2u32))).to_f32().div(denom_vel),
+                    rw_i_atomic_load(0u32, base.add(su(3u32))).to_f32().div(denom_vel),
+                )
+                let cur_v = s3(vx.get(), vy.get(), vz.get())
+                let nv = s3_add(cur_v, s3_times(s3_sub(v_mean, cur_v), kg_p_f(27u32)))
+                vx.set(nv.x)
+                vy.set(nv.y)
+                vz.set(nv.z)
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(kg_p_f(25u32).gt(zero))
+                graphics.shaders.begin_if(rho.gt(kg_p_f(26u32)))
+                    let grad = s3_times(s3(
+                        kg_sample_rho(ix.add(si(1)), iy, iz, mask).sub(kg_sample_rho(ix.sub(si(1)), iy, iz, mask)),
+                        kg_sample_rho(ix, iy.add(si(1)), iz, mask).sub(kg_sample_rho(ix, iy.sub(si(1)), iz, mask)),
+                        kg_sample_rho(ix, iy, iz.add(si(1)), mask).sub(kg_sample_rho(ix, iy, iz.sub(si(1)), mask)),
+                    ), sf(0.5))
+                    let away = kg_safe_unit(s3_sub(old_pos, com), z3)
+                    let push0 = s3_add(s3_neg(grad), s3_times(away, sf(0.5)))
+                    let plen = s3_len(push0)
+                    let px = graphics.shaders.local_f32(push0.x)
+                    let py = graphics.shaders.local_f32(push0.y)
+                    let pz = graphics.shaders.local_f32(push0.z)
+                    graphics.shaders.begin_if(plen.gt(sf(4.0)))
+                        let sc = sf(4.0).div(plen)
+                        px.set(push0.x.mul(sc))
+                        py.set(push0.y.mul(sc))
+                        pz.set(push0.z.mul(sc))
+                    graphics.shaders.end_if()
+                    let push = s3(px.get(), py.get(), pz.get())
+                    let term = s3_times(push, kg_p_f(25u32).mul(rho.sub(kg_p_f(26u32))))
+                    let acc_now = s3(ax.get(), ay.get(), az.get())
+                    let acc_next = s3_add(acc_now, term)
+                    ax.set(acc_next.x)
+                    ay.set(acc_next.y)
+                    az.set(acc_next.z)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(kg_p_f(29u32).gt(zero))
+                graphics.shaders.begin_if(rho.gt(one))
+                    let term = s3_times(s3_sub(com, old_pos), kg_p_f(29u32))
+                    let acc_now = s3(ax.get(), ay.get(), az.get())
+                    let acc_next = s3_add(acc_now, term)
+                    ax.set(acc_next.x)
+                    ay.set(acc_next.y)
+                    az.set(acc_next.z)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(kg_p_f(28u32).gt(zero))
+            graphics.shaders.begin_if(clump_id.lt(kg_p_clump_count()))
+                let bin = u.mul(sf(8.0)).to_uint().min(su(kg_clump_bins - 1u32))
+                let cb = kg_p_clump_off().add(clump_id.mul(su(kg_clump_bins)).add(bin).mul(su(4u32)))
+                let cm = rw_i_atomic_load(0u32, cb).to_f32().div(sf(kg_grid_mass_scale))
+                graphics.shaders.begin_if(cm.gt(sf(1.0e-4)))
+                    let denom_pos = cm.mul(sf(kg_grid_pos_scale))
+                    let cpos = s3_add(kg_p_center(), s3(
+                        rw_i_atomic_load(0u32, cb.add(su(1u32))).to_f32().div(denom_pos),
+                        rw_i_atomic_load(0u32, cb.add(su(2u32))).to_f32().div(denom_pos),
+                        rw_i_atomic_load(0u32, cb.add(su(3u32))).to_f32().div(denom_pos),
+                    ))
+                    let term = s3_times(s3_sub(cpos, old_pos), kg_p_f(28u32).mul(u))
+                    let acc_now = s3(ax.get(), ay.get(), az.get())
+                    let acc_next = s3_add(acc_now, term)
+                    ax.set(acc_next.x)
+                    ay.set(acc_next.y)
+                    az.set(acc_next.z)
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+
+    let airx = graphics.shaders.local_f32(kg_p_f(4u32))
+    let airy = graphics.shaders.local_f32(kg_p_f(5u32))
+    let airz = graphics.shaders.local_f32(kg_p_f(6u32))
+    graphics.shaders.begin_if(kg_p_f(8u32).gt(zero))
+        let noise = kg_curl_noise(
+            s3_times(old_pos, kg_p_f(9u32)),
+            kg_p_f(7u32).mul(kg_p_f(10u32)),
+        )
+        let add = s3_times(noise, kg_p_f(8u32))
+        airx.set(airx.get().add(add.x))
+        airy.set(airy.get().add(add.y))
+        airz.set(airz.get().add(add.z))
+    graphics.shaders.end_if()
+    let tang = kg_safe_unit(s3_sub(old_pos, prev_parent), s3(zero, zero, sf(-1.0)))
+    let cur_v = s3(vx.get(), vy.get(), vz.get())
+    let air = s3(airx.get(), airy.get(), airz.get())
+    let rel = s3_sub(air, cur_v)
+    let rel_t = s3_times(tang, s3_dot(rel, tang))
+    let rel_n = s3_sub(rel, rel_t)
+    let rad = radius.max(sf(1.0e-5))
+    let dv = s3_add(
+        kg_slip_delta(rel_t, kg_p_f(19u32).div(rad), h),
+        kg_slip_delta(rel_n, kg_p_f(18u32).div(rad), h),
+    )
+    let acc = s3(ax.get(), ay.get(), az.get())
+    let nv = s3_add(s3_times(s3_add(cur_v, dv), kg_p_f(16u32)), s3_times(acc, h))
+    s3_add(old_pos, s3_times(nv, h))
+}
+
+priv fn kg_predict_point(
+    old_pos: S3,
+    prev_parent: S3,
+    old_vel: S3,
+    radius: graphics.shaders.Scalar,
+    u: graphics.shaders.Scalar,
+    clump_id: graphics.shaders.Uint,
+    vel_reset: graphics.shaders.Bool,
+    eulerian: graphics.shaders.Bool,
+) -> S3 needs { graphics.shaders.ComputeBuild } {
+    kg_predict_point_impl(old_pos, prev_parent, old_vel, radius, u, clump_id, vel_reset, eulerian)
+}
+
+// ---------------------------------------------------------------------------
+// query_contact
+// ---------------------------------------------------------------------------
+
+priv fn kg_closest_tri_sel(
+    tri_fn: Option<graphics.shaders.ComputeFn>,
+    p: S3,
+    a: S3,
+    b: S3,
+    c: S3,
+) -> KgClosestRes needs { graphics.shaders.ComputeBuild } {
+    if tri_fn is .Some(h) {
+        return kg_call_closest_point_tri(h, p, a, b, c)
+    }
+    kg_closest_point_tri(p, a, b, c)
+}
+
+priv fn kg_query_contact_impl(
+    tri_fn: Option<graphics.shaders.ComputeFn>,
+    prev_p: S3,
+    p: S3,
+    clearance: graphics.shaders.Scalar,
+    t0: graphics.shaders.Scalar,
+    t1: graphics.shaders.Scalar,
+) -> KgContactHit needs { graphics.shaders.ComputeBuild } {
+    let zero = sf(0.0)
+    let one = sf(1.0)
+    let z3 = s3(zero, zero, zero)
+    let up = s3(zero, zero, one)
+    let inv_dt = kg_p_inv_dt()
+    let best_gap = graphics.shaders.local_f32(sf(1.0e6))
+    let bnx = graphics.shaders.local_f32(zero)
+    let bny = graphics.shaders.local_f32(zero)
+    let bnz = graphics.shaders.local_f32(zero)
+    let bvx = graphics.shaders.local_f32(zero)
+    let bvy = graphics.shaders.local_f32(zero)
+    let bvz = graphics.shaders.local_f32(zero)
+
+    // Spheres
+    let ns = kg_p_spheres()
+    let i = graphics.shaders.begin_for_hint(su(0u32), ns, std.u32.MAX, .Loop)
+    let s0_idx = i.mul(su(2u32))
+    let s1_idx = s0_idx.add(su(1u32))
+    let s0 = kg_prim_xyz(s0_idx)
+    let s1 = kg_prim_xyz(s1_idx)
+    let s1w = kg_prim_w(s1_idx)
+    let c0 = s3_mix(s0, s1, t1)
+    let d0p = s3_sub(p, c0)
+    let gap0 = s3_len(d0p).sub(s1w.add(clearance))
+    graphics.shaders.begin_if(gap0.lt(best_gap.get()))
+        let n0 = kg_safe_unit(d0p, up)
+        let vel0 = s3_times(s3_sub(s1, s0), inv_dt)
+        best_gap.set(gap0)
+        bnx.set(n0.x)
+        bny.set(n0.y)
+        bnz.set(n0.z)
+        bvx.set(vel0.x)
+        bvy.set(vel0.y)
+        bvz.set(vel0.z)
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+
+    // Capsules
+    let nc = kg_p_capsules()
+    let cap_off = kg_p_cap_off()
+    let ci = graphics.shaders.begin_for_hint(su(0u32), nc, std.u32.MAX, .Loop)
+    let base = cap_off.add(ci.mul(su(4u32)))
+    let a0 = kg_prim_xyz(base)
+    let r = kg_prim_f(base, 3u32)
+    let b0 = kg_prim_xyz(base.add(su(1u32)))
+    let a1 = kg_prim_xyz(base.add(su(2u32)))
+    let b1 = kg_prim_xyz(base.add(su(3u32)))
+    let ca = s3_mix(a0, a1, t1)
+    let cb = s3_mix(b0, b1, t1)
+    let cab = s3_sub(cb, ca)
+    let uu = s3_dot(s3_sub(p, ca), cab).div(s3_dot(cab, cab).max(sf(1.0e-20))).clamp(zero, one)
+    let cq = s3_add(ca, s3_times(cab, uu))
+    let cdp = s3_sub(p, cq)
+    let cgap = s3_len(cdp).sub(r.add(clearance))
+    graphics.shaders.begin_if(cgap.lt(best_gap.get()))
+        let va = s3_times(s3_sub(a1, a0), inv_dt)
+        let vb = s3_times(s3_sub(b1, b0), inv_dt)
+        let n1 = kg_safe_unit(cdp, up)
+        let vel1 = s3_mix(va, vb, uu)
+        best_gap.set(cgap)
+        bnx.set(n1.x)
+        bny.set(n1.y)
+        bnz.set(n1.z)
+        bvx.set(vel1.x)
+        bvy.set(vel1.y)
+        bvz.set(vel1.z)
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+
+    // Stackless BVH triangle mesh
+    graphics.shaders.begin_if(u_ne(kg_p_counts_w().bit_and(su(4u32)), su(0u32)))
+        let max_depth = kg_p_max_depth()
+        let search = clearance.max(max_depth)
+        let sweep_pad = clearance.add(sf(1.0e-4))
+        let s_lo = s3_sub(s3_min(p, prev_p), s3(sweep_pad, sweep_pad, sweep_pad))
+        let s_hi = s3_add(s3_max(p, prev_p), s3(sweep_pad, sweep_pad, sweep_pad))
+        let best_d2 = graphics.shaders.local_f32(search.mul(search))
+        let mg = graphics.shaders.local_f32(sf(1.0e6))
+        let mnx = graphics.shaders.local_f32(zero)
+        let mny = graphics.shaders.local_f32(zero)
+        let mnz = graphics.shaders.local_f32(zero)
+        let mvx = graphics.shaders.local_f32(zero)
+        let mvy = graphics.shaders.local_f32(zero)
+        let mvz = graphics.shaders.local_f32(zero)
+        let sg = graphics.shaders.local_f32(sf(1.0e6))
+        let snx = graphics.shaders.local_f32(zero)
+        let sny = graphics.shaders.local_f32(zero)
+        let snz = graphics.shaders.local_f32(zero)
+        let svx = graphics.shaders.local_f32(zero)
+        let svy = graphics.shaders.local_f32(zero)
+        let svz = graphics.shaders.local_f32(zero)
+        let tri_off = kg_p_tri_off()
+        let vert_off = kg_p_vert_off()
+
+        let idx = graphics.shaders.local_u32(su(0u32))
+        graphics.shaders.begin_while(|| { idx.get().eq(su(kg_bvh_none)).not() }, std.u32.MAX)
+            let n0_idx = idx.get().mul(su(2u32))
+            let n1_idx = n0_idx.add(su(1u32))
+            let n0 = kg_mesh_xyz(n0_idx)
+            let n1 = kg_mesh_xyz(n1_idx)
+            let esc = kg_mesh_u(n0_idx, 3u32)
+            let tri = kg_mesh_u(n1_idx, 3u32)
+            let dv = s3_max(s3_max(s3_sub(n0, p), s3_sub(p, n1)), z3)
+            let near_p = s3_dot(dv, dv).lt(best_d2.get())
+            let in_sweep = n0.x.le(s_hi.x).and(n0.y.le(s_hi.y)).and(n0.z.le(s_hi.z)).and(n1.x.ge(s_lo.x)).and(n1.y.ge(s_lo.y)).and(n1.z.ge(s_lo.z))
+            graphics.shaders.begin_if(near_p.not().and(in_sweep.not()))
+                idx.set(esc)
+                graphics.shaders.continue_loop()
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(tri.eq(su(kg_bvh_none)))
+                idx.set(idx.get().add(su(1u32)))
+                graphics.shaders.continue_loop()
+            graphics.shaders.end_if()
+            idx.set(esc)
+
+            let td_idx = tri_off.add(tri)
+            let i0 = kg_mesh_u(td_idx, 0u32)
+            let i1 = kg_mesh_u(td_idx, 1u32)
+            let i2 = kg_mesh_u(td_idx, 2u32)
+            let flags = kg_mesh_u(td_idx, 3u32)
+            let double_sided = u_ne(flags.bit_and(su(kg_tri_double_sided)), su(0u32))
+
+            let v0b = vert_off.add(i0.mul(su(3u32)))
+            let v1b = vert_off.add(i1.mul(su(3u32)))
+            let v2b = vert_off.add(i2.mul(su(3u32)))
+            let pa0 = kg_mesh_xyz(v0b)
+            let pa1 = kg_mesh_xyz(v0b.add(su(1u32)))
+            let pb0 = kg_mesh_xyz(v1b)
+            let pb1 = kg_mesh_xyz(v1b.add(su(1u32)))
+            let pc0 = kg_mesh_xyz(v2b)
+            let pc1 = kg_mesh_xyz(v2b.add(su(1u32)))
+
+            let a = s3_mix(pa0, pa1, t1)
+            let b = s3_mix(pb0, pb1, t1)
+            let c = s3_mix(pc0, pc1, t1)
+            let raw_n = s3_cross(s3_sub(b, a), s3_sub(c, a))
+            let rn2 = s3_dot(raw_n, raw_n)
+            graphics.shaders.begin_if(rn2.lt(sf(1.0e-24)).not())
+                let fn_cur = s3_times(raw_n, s_rsqrt(rn2))
+                let a_prev = s3_mix(pa0, pa1, t0)
+                let b_prev = s3_mix(pb0, pb1, t0)
+                let c_prev = s3_mix(pc0, pc1, t0)
+                let fn_prev = kg_safe_unit(
+                    s3_cross(s3_sub(b_prev, a_prev), s3_sub(c_prev, a_prev)),
+                    fn_cur,
+                )
+                let d0 = s3_dot(s3_sub(prev_p, a_prev), fn_prev)
+                let d1 = s3_dot(s3_sub(p, a), fn_cur)
+                let crossed = graphics.shaders.local_bool(sb(false))
+                graphics.shaders.begin_if(double_sided)
+                    crossed.set(d0.gt(zero).and(d1.lt(zero)).or(d0.lt(zero).and(d1.gt(zero))))
+                graphics.shaders.begin_else()
+                    crossed.set(d0.ge(sf(-1.0e-5)).and(d1.lt(zero)))
+                graphics.shaders.end_if()
+                graphics.shaders.begin_if(crossed.get())
+                    let denom = d0.sub(d1)
+                    graphics.shaders.begin_if(denom.abs().gt(sf(1.0e-12)))
+                        let frac = d0.div(denom).clamp(zero, one)
+                        let pm = s3_mix(prev_p, p, frac)
+                        let am = s3_mix(a_prev, a, frac)
+                        let bm = s3_mix(b_prev, b, frac)
+                        let cm = s3_mix(c_prev, c, frac)
+                        let crm = kg_closest_tri_sel(tri_fn, pm, am, bm, cm)
+                        let dm = s3_sub(pm, crm.q)
+                        let lim = clearance.add(sf(1.0e-4))
+                        graphics.shaders.begin_if(s3_dot(dm, dm).le(lim.mul(lim)))
+                            let side = s_select(double_sided.and(d0.lt(zero)), sf(-1.0), one)
+                            let interior = crm.bw.gt(sf(1.0e-4)).and(crm.bu.gt(sf(1.0e-4))).and(crm.bv.gt(sf(1.0e-4)))
+                            let nx = graphics.shaders.local_f32(fn_cur.x.mul(side))
+                            let ny = graphics.shaders.local_f32(fn_cur.y.mul(side))
+                            let nz = graphics.shaders.local_f32(fn_cur.z.mul(side))
+                            graphics.shaders.begin_if(double_sided.not().and(interior.not()))
+                                let vn = s3_add(
+                                    s3_add(
+                                        s3_times(kg_mesh_xyz(v0b.add(su(2u32))), crm.bw),
+                                        s3_times(kg_mesh_xyz(v1b.add(su(2u32))), crm.bu),
+                                    ),
+                                    s3_times(kg_mesh_xyz(v2b.add(su(2u32))), crm.bv),
+                                )
+                                let nn = kg_safe_unit(vn, fn_cur)
+                                nx.set(nn.x)
+                                ny.set(nn.y)
+                                nz.set(nn.z)
+                            graphics.shaders.end_if()
+                            let ncur = s3(nx.get(), ny.get(), nz.get())
+                            let q_cur = s3_add(
+                                s3_add(s3_times(a, crm.bw), s3_times(b, crm.bu)),
+                                s3_times(c, crm.bv),
+                            )
+                            let gap = s3_dot(s3_sub(p, q_cur), ncur).sub(clearance)
+                            let vel = s3_times(
+                                s3_add(
+                                    s3_add(
+                                        s3_times(s3_sub(pa1, pa0), crm.bw),
+                                        s3_times(s3_sub(pb1, pb0), crm.bu),
+                                    ),
+                                    s3_times(s3_sub(pc1, pc0), crm.bv),
+                                ),
+                                inv_dt,
+                            )
+                            graphics.shaders.begin_if(gap.lt(sg.get()))
+                                sg.set(gap)
+                                snx.set(ncur.x)
+                                sny.set(ncur.y)
+                                snz.set(ncur.z)
+                                svx.set(vel.x)
+                                svy.set(vel.y)
+                                svz.set(vel.z)
+                            graphics.shaders.end_if()
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+
+                let cr = kg_closest_tri_sel(tri_fn, p, a, b, c)
+                let diff = s3_sub(p, cr.q)
+                let dist2 = s3_dot(diff, diff)
+                graphics.shaders.begin_if(dist2.lt(best_d2.get()))
+                    let dist = dist2.sqrt()
+                    let vel = s3_times(
+                        s3_add(
+                            s3_add(
+                                s3_times(s3_sub(pa1, pa0), cr.bw),
+                                s3_times(s3_sub(pb1, pb0), cr.bu),
+                            ),
+                            s3_times(s3_sub(pc1, pc0), cr.bv),
+                        ),
+                        inv_dt,
+                    )
+                    graphics.shaders.begin_if(double_sided)
+                        graphics.shaders.begin_if(dist.lt(clearance))
+                            let side = s_select(d0.lt(zero), sf(-1.0), one)
+                            let same = s3_dot(diff, fn_cur).mul(side).ge(zero)
+                            let inner_side = s_select(same, one, sf(-1.0))
+                            let nn = s3_select(
+                                dist.gt(sf(1.0e-7)),
+                                s3_times(diff, inner_side.div(dist)),
+                                s3_times(fn_cur, side),
+                            )
+                            let signed_v = s_select(same, dist, dist.neg())
+                            best_d2.set(dist2)
+                            mg.set(signed_v.sub(clearance))
+                            mnx.set(nn.x)
+                            mny.set(nn.y)
+                            mnz.set(nn.z)
+                            mvx.set(vel.x)
+                            mvy.set(vel.y)
+                            mvz.set(vel.z)
+                        graphics.shaders.end_if()
+                    graphics.shaders.begin_else()
+                        let interior = cr.bw.gt(sf(1.0e-4)).and(cr.bu.gt(sf(1.0e-4))).and(cr.bv.gt(sf(1.0e-4)))
+                        let rnx = graphics.shaders.local_f32(fn_cur.x)
+                        let rny = graphics.shaders.local_f32(fn_cur.y)
+                        let rnz = graphics.shaders.local_f32(fn_cur.z)
+                        graphics.shaders.begin_if(interior.not())
+                            let vn = s3_add(
+                                s3_add(
+                                    s3_times(kg_mesh_xyz(v0b.add(su(2u32))), cr.bw),
+                                    s3_times(kg_mesh_xyz(v1b.add(su(2u32))), cr.bu),
+                                ),
+                                s3_times(kg_mesh_xyz(v2b.add(su(2u32))), cr.bv),
+                            )
+                            let rn = kg_safe_unit(vn, fn_cur)
+                            rnx.set(rn.x)
+                            rny.set(rn.y)
+                            rnz.set(rn.z)
+                        graphics.shaders.end_if()
+                        let ref_n = s3(rnx.get(), rny.get(), rnz.get())
+                        let inside = s3_dot(diff, ref_n).lt(zero)
+                        graphics.shaders.begin_if(inside.not().or(dist.le(max_depth)))
+                            let signed_v = s_select(inside, dist.neg(), dist)
+                            let nd_pos = s3_div(diff, s3_splat(dist))
+                            let nd_neg = s3_div(s3_neg(diff), s3_splat(dist))
+                            let inner_n = s3_select(inside, nd_neg, nd_pos)
+                            let nn = s3_select(dist.gt(sf(1.0e-7)), inner_n, ref_n)
+                            best_d2.set(dist2)
+                            mg.set(signed_v.sub(clearance))
+                            mnx.set(nn.x)
+                            mny.set(nn.y)
+                            mnz.set(nn.z)
+                            mvx.set(vel.x)
+                            mvy.set(vel.y)
+                            mvz.set(vel.z)
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_while()
+
+        graphics.shaders.begin_if(sg.get().lt(best_gap.get()))
+            best_gap.set(sg.get())
+            bnx.set(snx.get())
+            bny.set(sny.get())
+            bnz.set(snz.get())
+            bvx.set(svx.get())
+            bvy.set(svy.get())
+            bvz.set(svz.get())
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(mg.get().lt(best_gap.get()))
+            best_gap.set(mg.get())
+            bnx.set(mnx.get())
+            bny.set(mny.get())
+            bnz.set(mnz.get())
+            bvx.set(mvx.get())
+            bvy.set(mvy.get())
+            bvz.set(mvz.get())
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+
+    kg_contact_hit(best_gap.get(), s3(bnx.get(), bny.get(), bnz.get()), s3(bvx.get(), bvy.get(), bvz.get()))
+}
+
+// ---------------------------------------------------------------------------
+// query_segment_contact
+// ---------------------------------------------------------------------------
+
+priv fn kg_segs_sel(
+    segs_fn: Option<graphics.shaders.ComputeFn>,
+    p0: S3,
+    p1: S3,
+    q0: S3,
+    q1: S3,
+) -> KgSegPair needs { graphics.shaders.ComputeBuild } {
+    if segs_fn is .Some(h) {
+        return kg_call_closest_points_segs(h, p0, p1, q0, q1)
+    }
+    kg_closest_points_segs(p0, p1, q0, q1)
+}
+
+priv fn kg_qc_sel(
+    qc_fn: Option<graphics.shaders.ComputeFn>,
+    tri_fn: Option<graphics.shaders.ComputeFn>,
+    prev_p: S3,
+    p: S3,
+    clearance: graphics.shaders.Scalar,
+    t0: graphics.shaders.Scalar,
+    t1: graphics.shaders.Scalar,
+) -> KgContactHit needs { graphics.shaders.ComputeBuild } {
+    if qc_fn is .Some(h) {
+        return kg_call_query_contact(h, prev_p, p, clearance, t0, t1)
+    }
+    kg_query_contact_impl(tri_fn, prev_p, p, clearance, t0, t1)
+}
+
+priv fn kg_query_segment_contact_impl(
+    qc_fn: Option<graphics.shaders.ComputeFn>,
+    segs_fn: Option<graphics.shaders.ComputeFn>,
+    tri_fn: Option<graphics.shaders.ComputeFn>,
+    prev_a: S3,
+    prev_b: S3,
+    a: S3,
+    b: S3,
+    clear_a: graphics.shaders.Scalar,
+    clear_b: graphics.shaders.Scalar,
+    t0: graphics.shaders.Scalar,
+    t1: graphics.shaders.Scalar,
+) -> KgSegContactHit needs { graphics.shaders.ComputeBuild } {
+    let zero = sf(0.0)
+    let one = sf(1.0)
+    let _z3 = s3(zero, zero, zero)
+    let up = s3(zero, zero, one)
+    let inv_dt = kg_p_inv_dt()
+    let best_gap = graphics.shaders.local_f32(sf(1.0e6))
+    let best_s = graphics.shaders.local_f32(sf(0.5))
+    let bnx = graphics.shaders.local_f32(zero)
+    let bny = graphics.shaders.local_f32(zero)
+    let bnz = graphics.shaders.local_f32(zero)
+    let bvx = graphics.shaders.local_f32(zero)
+    let bvy = graphics.shaders.local_f32(zero)
+    let bvz = graphics.shaders.local_f32(zero)
+
+    let ab = s3_sub(b, a)
+    let ab_len2 = s3_dot(ab, ab).max(sf(1.0e-20))
+
+    // Spheres
+    let ns = kg_p_spheres()
+    let i = graphics.shaders.begin_for_hint(su(0u32), ns, std.u32.MAX, .Loop)
+    let s0_idx = i.mul(su(2u32))
+    let s1_idx = s0_idx.add(su(1u32))
+    let s0 = kg_prim_xyz(s0_idx)
+    let s1 = kg_prim_xyz(s1_idx)
+    let s1w = kg_prim_w(s1_idx)
+    let sc = s3_mix(s0, s1, t1)
+    let s_par = s3_dot(s3_sub(sc, a), ab).div(ab_len2).clamp(zero, one)
+    let scp = s3_add(a, s3_times(ab, s_par))
+    let sclear = clear_a.mix(clear_b, s_par)
+    let sdiff = s3_sub(scp, sc)
+    let sgap = s3_len(sdiff).sub(s1w.add(sclear))
+    graphics.shaders.begin_if(sgap.lt(best_gap.get()))
+        let sn = kg_safe_unit(sdiff, up)
+        let svel = s3_times(s3_sub(s1, s0), inv_dt)
+        best_gap.set(sgap)
+        best_s.set(s_par)
+        bnx.set(sn.x)
+        bny.set(sn.y)
+        bnz.set(sn.z)
+        bvx.set(svel.x)
+        bvy.set(svel.y)
+        bvz.set(svel.z)
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+
+    // Capsules
+    let nc = kg_p_capsules()
+    let cap_off = kg_p_cap_off()
+    let ci = graphics.shaders.begin_for_hint(su(0u32), nc, std.u32.MAX, .Loop)
+    let base = cap_off.add(ci.mul(su(4u32)))
+    let ca0 = kg_prim_xyz(base)
+    let cb0 = kg_prim_xyz(base.add(su(1u32)))
+    let ca1 = kg_prim_xyz(base.add(su(2u32)))
+    let cb1 = kg_prim_xyz(base.add(su(3u32)))
+    let rad = kg_prim_w(base.add(su(2u32)))
+    let ca = s3_mix(ca0, ca1, t1)
+    let cb = s3_mix(cb0, cb1, t1)
+    let sp = kg_segs_sel(segs_fn, a, b, ca, cb)
+    let cclear = clear_a.mix(clear_b, sp.s)
+    let cdiff = s3_sub(sp.cp, sp.cq)
+    let cgap = s3_len(cdiff).sub(rad.add(cclear))
+    graphics.shaders.begin_if(cgap.lt(best_gap.get()))
+        let va = s3_times(s3_sub(ca1, ca0), inv_dt)
+        let vb = s3_times(s3_sub(cb1, cb0), inv_dt)
+        let cn = kg_safe_unit(cdiff, up)
+        let cvel = s3_mix(va, vb, sp.t)
+        best_gap.set(cgap)
+        best_s.set(sp.s)
+        bnx.set(cn.x)
+        bny.set(cn.y)
+        bnz.set(cn.z)
+        bvx.set(cvel.x)
+        bvy.set(cvel.y)
+        bvz.set(cvel.z)
+    graphics.shaders.end_if()
+    graphics.shaders.end_for()
+
+    // Stackless BVH triangle mesh
+    graphics.shaders.begin_if(u_ne(kg_p_counts_w().bit_and(su(4u32)), su(0u32)))
+        let max_depth = kg_p_max_depth()
+        let max_clear = clear_a.max(clear_b)
+        let search = max_clear.max(max_depth)
+        let search2 = search.mul(search)
+        let pad = max_clear.add(sf(1.0e-4))
+        let q_lo = s3_sub(
+            s3_min(s3_min(a, b), s3_min(prev_a, prev_b)),
+            s3(pad, pad, pad),
+        )
+        let q_hi = s3_add(
+            s3_max(s3_max(a, b), s3_max(prev_a, prev_b)),
+            s3(pad, pad, pad),
+        )
+        let tri_off = kg_p_tri_off()
+        let vert_off = kg_p_vert_off()
+
+        let pierced = graphics.shaders.local_bool(sb(false))
+        let pierce_min = graphics.shaders.local_f32(one)
+        let pierce_max = graphics.shaders.local_f32(zero)
+        let pg = graphics.shaders.local_f32(sf(1.0e6))
+        let ps = graphics.shaders.local_f32(sf(0.5))
+        let pnx = graphics.shaders.local_f32(zero)
+        let pny = graphics.shaders.local_f32(zero)
+        let pnz = graphics.shaders.local_f32(zero)
+        let pvx = graphics.shaders.local_f32(zero)
+        let pvy = graphics.shaders.local_f32(zero)
+        let pvz = graphics.shaders.local_f32(zero)
+        let sg = graphics.shaders.local_f32(sf(1.0e6))
+        let ss = graphics.shaders.local_f32(sf(0.5))
+        let snx = graphics.shaders.local_f32(zero)
+        let sny = graphics.shaders.local_f32(zero)
+        let snz = graphics.shaders.local_f32(zero)
+        let svx = graphics.shaders.local_f32(zero)
+        let svy = graphics.shaders.local_f32(zero)
+        let svz = graphics.shaders.local_f32(zero)
+        let cut_d2 = graphics.shaders.local_f32(search2)
+        let cg = graphics.shaders.local_f32(sf(1.0e6))
+        let cs = graphics.shaders.local_f32(sf(0.5))
+        let cnx = graphics.shaders.local_f32(zero)
+        let cny = graphics.shaders.local_f32(zero)
+        let cnz = graphics.shaders.local_f32(zero)
+        let cvx = graphics.shaders.local_f32(zero)
+        let cvy = graphics.shaders.local_f32(zero)
+        let cvz = graphics.shaders.local_f32(zero)
+        let has_cut = graphics.shaders.local_bool(sb(false))
+        let bfs = graphics.shaders.local_f32(sf(0.5))
+        let bfnx = graphics.shaders.local_f32(zero)
+        let bfny = graphics.shaders.local_f32(zero)
+        let bfnz = graphics.shaders.local_f32(one)
+        let bfvx = graphics.shaders.local_f32(zero)
+        let bfvy = graphics.shaders.local_f32(zero)
+        let bfvz = graphics.shaders.local_f32(zero)
+
+        let idx = graphics.shaders.local_u32(su(0u32))
+        graphics.shaders.begin_while(|| { idx.get().eq(su(kg_bvh_none)).not() }, std.u32.MAX)
+            let nlo_idx = idx.get().mul(su(2u32))
+            let nhi_idx = nlo_idx.add(su(1u32))
+            let nlo = kg_mesh_xyz(nlo_idx)
+            let nhi = kg_mesh_xyz(nhi_idx)
+            let esc = kg_mesh_u(nlo_idx, 3u32)
+            let tri = kg_mesh_u(nhi_idx, 3u32)
+            let rejected = nlo.x.gt(q_hi.x).or(nlo.y.gt(q_hi.y)).or(nlo.z.gt(q_hi.z)).or(nhi.x.lt(q_lo.x)).or(nhi.y.lt(q_lo.y)).or(nhi.z.lt(q_lo.z))
+            graphics.shaders.begin_if(rejected)
+                idx.set(esc)
+                graphics.shaders.continue_loop()
+            graphics.shaders.end_if()
+            graphics.shaders.begin_if(tri.eq(su(kg_bvh_none)))
+                idx.set(idx.get().add(su(1u32)))
+                graphics.shaders.continue_loop()
+            graphics.shaders.end_if()
+            idx.set(esc)
+
+            let td_idx = tri_off.add(tri)
+            let i0 = kg_mesh_u(td_idx, 0u32)
+            let i1 = kg_mesh_u(td_idx, 1u32)
+            let i2 = kg_mesh_u(td_idx, 2u32)
+            let flags = kg_mesh_u(td_idx, 3u32)
+            let double_sided = u_ne(flags.bit_and(su(kg_tri_double_sided)), su(0u32))
+
+            let v0b = vert_off.add(i0.mul(su(3u32)))
+            let v1b = vert_off.add(i1.mul(su(3u32)))
+            let v2b = vert_off.add(i2.mul(su(3u32)))
+            let pa0 = kg_mesh_xyz(v0b)
+            let pa1 = kg_mesh_xyz(v0b.add(su(1u32)))
+            let vn0 = kg_mesh_xyz(v0b.add(su(2u32)))
+            let pb0 = kg_mesh_xyz(v1b)
+            let pb1 = kg_mesh_xyz(v1b.add(su(1u32)))
+            let vn1 = kg_mesh_xyz(v1b.add(su(2u32)))
+            let pc0 = kg_mesh_xyz(v2b)
+            let pc1 = kg_mesh_xyz(v2b.add(su(1u32)))
+            let vn2 = kg_mesh_xyz(v2b.add(su(2u32)))
+
+            let v0 = s3_mix(pa0, pa1, t1)
+            let v1 = s3_mix(pb0, pb1, t1)
+            let v2 = s3_mix(pc0, pc1, t1)
+            let raw_n = s3_cross(s3_sub(v1, v0), s3_sub(v2, v0))
+            let rn2 = s3_dot(raw_n, raw_n)
+            graphics.shaders.begin_if(rn2.lt(sf(1.0e-24)).not())
+                let fn_cur = s3_times(raw_n, s_rsqrt(rn2))
+                let v0_p = s3_mix(pa0, pa1, t0)
+                let v1_p = s3_mix(pb0, pb1, t0)
+                let v2_p = s3_mix(pc0, pc1, t0)
+
+                let sh = kg_seg_intersects_tri(a, b, v0, v1, v2)
+                graphics.shaders.begin_if(sh.ge(zero))
+                    pierced.set(sb(true))
+                    pierce_min.set(pierce_min.get().min(sh))
+                    pierce_max.set(pierce_max.get().max(sh))
+                    bfs.set(sh)
+                    bfnx.set(fn_cur.x)
+                    bfny.set(fn_cur.y)
+                    bfnz.set(fn_cur.z)
+                    let face_v = s3_times(
+                        s3_add(s3_add(s3_sub(pa1, pa0), s3_sub(pb1, pb0)), s3_sub(pc1, pc0)),
+                        inv_dt.div(sf(3.0)),
+                    )
+                    bfvx.set(face_v.x)
+                    bfvy.set(face_v.y)
+                    bfvz.set(face_v.z)
+                graphics.shaders.end_if()
+
+                let ei = graphics.shaders.begin_for_hint(su(0u32), su(3u32), 3u32, .Loop)
+                let is1 = ei.eq(su(1u32))
+                let is2 = ei.eq(su(2u32))
+                let e0 = s3_select(is1, v1, s3_select(is2, v2, v0))
+                let e1 = s3_select(is1, v2, s3_select(is2, v0, v1))
+                let e0_p = s3_select(is1, v1_p, s3_select(is2, v2_p, v0_p))
+                let e1_p = s3_select(is1, v2_p, s3_select(is2, v0_p, v1_p))
+                let ea0 = s3_select(is1, pb0, s3_select(is2, pc0, pa0))
+                let ea1 = s3_select(is1, pb1, s3_select(is2, pc1, pa1))
+                let eb0 = s3_select(is1, pc0, s3_select(is2, pa0, pb0))
+                let eb1 = s3_select(is1, pc1, s3_select(is2, pa1, pb1))
+                let ne0 = s3_select(is1, vn1, s3_select(is2, vn2, vn0))
+                let ne1 = s3_select(is1, vn2, s3_select(is2, vn0, vn1))
+
+                let esp = kg_segs_sel(segs_fn, a, b, e0, e1)
+                let ediff = s3_sub(esp.cp, esp.cq)
+                let edist2 = s3_dot(ediff, ediff)
+                graphics.shaders.begin_if(edist2.ge(search2))
+                    graphics.shaders.continue_loop()
+                graphics.shaders.end_if()
+                let edist = edist2.sqrt()
+                let eclear = clear_a.mix(clear_b, esp.s)
+                let en = kg_safe_unit(s3_mix(ne0, ne1, esp.t), fn_cur)
+                let evel = s3_times(
+                    s3_add(
+                        s3_times(s3_sub(ea1, ea0), one.sub(esp.t)),
+                        s3_times(s3_sub(eb1, eb0), esp.t),
+                    ),
+                    inv_dt,
+                )
+                let prev_cp = s3_mix(prev_a, prev_b, esp.s)
+                let prev_cq = s3_mix(e0_p, e1_p, esp.t)
+                let prev_diff = s3_sub(prev_cp, prev_cq)
+
+                graphics.shaders.begin_if(edist.lt(eclear))
+                    let signed_d = graphics.shaders.local_f32(edist)
+                    let nrx = graphics.shaders.local_f32(en.x)
+                    let nry = graphics.shaders.local_f32(en.y)
+                    let nrz = graphics.shaders.local_f32(en.z)
+                    graphics.shaders.begin_if(double_sided)
+                        let ref_dir = kg_safe_unit(prev_diff, en)
+                        let same = s3_dot(ediff, ref_dir).ge(zero)
+                        graphics.shaders.begin_if(edist.gt(sf(1.0e-7)))
+                            let nd = s3_div(ediff, s3_splat(edist))
+                            let nn = s3_select(same, nd, s3_neg(nd))
+                            nrx.set(nn.x)
+                            nry.set(nn.y)
+                            nrz.set(nn.z)
+                        graphics.shaders.begin_else()
+                            nrx.set(ref_dir.x)
+                            nry.set(ref_dir.y)
+                            nrz.set(ref_dir.z)
+                        graphics.shaders.end_if()
+                        signed_d.set(s_select(same, edist, edist.neg()))
+                    graphics.shaders.begin_else()
+                        let inside = s3_dot(ediff, en).lt(zero).and(s3_dot(ediff, fn_cur).lt(zero))
+                        graphics.shaders.begin_if(edist.gt(sf(1.0e-7)))
+                            let nd = s3_div(ediff, s3_splat(edist))
+                            let nn = s3_select(inside, s3_neg(nd), nd)
+                            nrx.set(nn.x)
+                            nry.set(nn.y)
+                            nrz.set(nn.z)
+                        graphics.shaders.end_if()
+                        signed_d.set(s_select(inside, edist.neg(), edist))
+                    graphics.shaders.end_if()
+                    let egap = signed_d.get().sub(eclear)
+                    graphics.shaders.begin_if(egap.lt(pg.get()))
+                        pg.set(egap)
+                        ps.set(esp.s)
+                        pnx.set(nrx.get())
+                        pny.set(nry.get())
+                        pnz.set(nrz.get())
+                        pvx.set(evel.x)
+                        pvy.set(evel.y)
+                        pvz.set(evel.z)
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+
+                graphics.shaders.begin_if(esp.s.gt(sf(1.0e-3)).and(esp.s.lt(one.sub(sf(1.0e-3)))))
+                    let d_prev_en = s3_dot(prev_diff, en)
+                    let d_curr_en = s3_dot(ediff, en)
+                    let ecross = graphics.shaders.local_bool(sb(false))
+                    graphics.shaders.begin_if(double_sided)
+                        ecross.set(
+                            d_prev_en.gt(sf(1.0e-6)).and(d_curr_en.lt(zero)).or(
+                                d_prev_en.lt(sf(-1.0e-6)).and(d_curr_en.gt(zero))
+                            )
+                        )
+                    graphics.shaders.begin_else()
+                        ecross.set(
+                            d_prev_en.ge(sf(-1.0e-5)).and(d_curr_en.lt(zero)).and(
+                                s3_dot(ediff, fn_cur).lt(zero)
+                            )
+                        )
+                    graphics.shaders.end_if()
+                    graphics.shaders.begin_if(ecross.get())
+                        let denom = d_prev_en.sub(d_curr_en)
+                        graphics.shaders.begin_if(denom.abs().gt(sf(1.0e-12)))
+                            let frac = d_prev_en.div(denom).clamp(zero, one)
+                            let mid_diff = s3_mix(prev_diff, ediff, frac)
+                            let cp_r = eclear.add(sf(1.0e-4))
+                            graphics.shaders.begin_if(s3_dot(mid_diff, mid_diff).le(cp_r.mul(cp_r)))
+                                let side = s_select(double_sided.and(d_prev_en.lt(zero)), sf(-1.0), one)
+                                let nrx = graphics.shaders.local_f32(en.x.mul(side))
+                                let nry = graphics.shaders.local_f32(en.y.mul(side))
+                                let nrz = graphics.shaders.local_f32(en.z.mul(side))
+                                graphics.shaders.begin_if(edist.gt(sf(1.0e-7)))
+                                    let en_side = s3_times(en, side)
+                                    graphics.shaders.begin_if(s3_dot(s3_neg(ediff), en_side).gt(zero))
+                                        let nn = s3_div(s3_neg(ediff), s3_splat(edist))
+                                        nrx.set(nn.x)
+                                        nry.set(nn.y)
+                                        nrz.set(nn.z)
+                                    graphics.shaders.end_if()
+                                graphics.shaders.end_if()
+                                let sgap = edist.neg().sub(eclear)
+                                graphics.shaders.begin_if(sgap.lt(sg.get()))
+                                    sg.set(sgap)
+                                    ss.set(esp.s)
+                                    snx.set(nrx.get())
+                                    sny.set(nry.get())
+                                    snz.set(nrz.get())
+                                    svx.set(evel.x)
+                                    svy.set(evel.y)
+                                    svz.set(evel.z)
+                                graphics.shaders.end_if()
+                            graphics.shaders.end_if()
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                    graphics.shaders.begin_if(edist2.lt(cut_d2.get()))
+                        graphics.shaders.begin_if(edist.le(max_depth))
+                            graphics.shaders.begin_if(double_sided.or(s3_dot(ediff, en).lt(zero).and(s3_dot(ediff, fn_cur).lt(zero))))
+                                let nd = s3_div(s3_neg(ediff), s3_splat(edist))
+                                let nn = s3_select(edist.gt(sf(1.0e-7)), nd, en)
+                                cut_d2.set(edist2)
+                                cg.set(edist.neg().sub(eclear))
+                                cs.set(esp.s)
+                                cnx.set(nn.x)
+                                cny.set(nn.y)
+                                cnz.set(nn.z)
+                                cvx.set(evel.x)
+                                cvy.set(evel.y)
+                                cvz.set(evel.z)
+                                has_cut.set(sb(true))
+                            graphics.shaders.end_if()
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+                graphics.shaders.end_for()
+            graphics.shaders.end_if()
+        graphics.shaders.end_while()
+
+        graphics.shaders.begin_if(pg.get().lt(best_gap.get()))
+            best_gap.set(pg.get())
+            best_s.set(ps.get())
+            bnx.set(pnx.get())
+            bny.set(pny.get())
+            bnz.set(pnz.get())
+            bvx.set(pvx.get())
+            bvy.set(pvy.get())
+            bvz.set(pvz.get())
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(sg.get().lt(best_gap.get()))
+            best_gap.set(sg.get())
+            best_s.set(ss.get())
+            bnx.set(snx.get())
+            bny.set(sny.get())
+            bnz.set(snz.get())
+            bvx.set(svx.get())
+            bvy.set(svy.get())
+            bvz.set(svz.get())
+        graphics.shaders.end_if()
+        graphics.shaders.begin_if(pierced.get())
+            let cut_s_range = has_cut.get().and(cs.get().ge(pierce_min.get().sub(sf(0.05)))).and(cs.get().le(pierce_max.get().add(sf(0.05))))
+            graphics.shaders.begin_if(cut_s_range)
+                graphics.shaders.begin_if(cg.get().lt(best_gap.get()))
+                    best_gap.set(cg.get())
+                    best_s.set(cs.get())
+                    bnx.set(cnx.get())
+                    bny.set(cny.get())
+                    bnz.set(cnz.get())
+                    bvx.set(cvx.get())
+                    bvy.set(cvy.get())
+                    bvz.set(cvz.get())
+                graphics.shaders.end_if()
+            graphics.shaders.begin_else()
+                graphics.shaders.begin_if(pierce_max.get().gt(pierce_min.get().add(sf(1.0e-5))))
+                    let sm = pierce_min.get().add(pierce_max.get()).mul(sf(0.5))
+                    let pm = s3_mix(a, b, sm)
+                    let prev_pm = s3_mix(prev_a, prev_b, sm)
+                    let mclear = clear_a.mix(clear_b, sm)
+                    let mh = kg_qc_sel(qc_fn, tri_fn, prev_pm, pm, mclear, t0, t1)
+                    graphics.shaders.begin_if(mh.gap.lt(best_gap.get()))
+                        best_gap.set(mh.gap)
+                        best_s.set(sm)
+                        bnx.set(mh.normal.x)
+                        bny.set(mh.normal.y)
+                        bnz.set(mh.normal.z)
+                        bvx.set(mh.velocity.x)
+                        bvy.set(mh.velocity.y)
+                        bvz.set(mh.velocity.z)
+                    graphics.shaders.end_if()
+                graphics.shaders.begin_else()
+                    graphics.shaders.begin_if(best_gap.get().ge(zero))
+                        let fclear = clear_a.mix(clear_b, bfs.get())
+                        let fgap = fclear.neg()
+                        graphics.shaders.begin_if(fgap.lt(best_gap.get()))
+                            best_gap.set(fgap)
+                            best_s.set(bfs.get())
+                            bnx.set(bfnx.get())
+                            bny.set(bfny.get())
+                            bnz.set(bfnz.get())
+                            bvx.set(bfvx.get())
+                            bvy.set(bfvy.get())
+                            bvz.set(bfvz.get())
+                        graphics.shaders.end_if()
+                    graphics.shaders.end_if()
+                graphics.shaders.end_if()
+            graphics.shaders.end_if()
+        graphics.shaders.end_if()
+    graphics.shaders.end_if()
+
+    kg_seg_contact_hit(best_gap.get(), best_s.get(), s3(bnx.get(), bny.get(), bnz.get()), s3(bvx.get(), bvy.get(), bvz.get()))
+}
+
+// ---------------------------------------------------------------------------
+// begin_fn builders and call wrappers for the heavy helpers
+// ---------------------------------------------------------------------------
+
+priv fn kg_def_closest_point_tri() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let fb = graphics.shaders.begin_fn("kg_closest_point_tri", [
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let vp = s3(fb.arg_f32(0u32), fb.arg_f32(1u32), fb.arg_f32(2u32))
+    let va = s3(fb.arg_f32(3u32), fb.arg_f32(4u32), fb.arg_f32(5u32))
+    let vb = s3(fb.arg_f32(6u32), fb.arg_f32(7u32), fb.arg_f32(8u32))
+    let vc = s3(fb.arg_f32(9u32), fb.arg_f32(10u32), fb.arg_f32(11u32))
+    let r = kg_closest_point_tri(vp, va, vb, vc)
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(r.q.x),
+        graphics.shaders.arg_f32(r.q.y),
+        graphics.shaders.arg_f32(r.q.z),
+        graphics.shaders.arg_f32(r.bw),
+        graphics.shaders.arg_f32(r.bu),
+        graphics.shaders.arg_f32(r.bv),
+    ])
+}
+
+priv fn kg_call_closest_point_tri(
+    h: graphics.shaders.ComputeFn,
+    p: S3,
+    a: S3,
+    b: S3,
+    c: S3,
+) -> KgClosestRes needs { graphics.shaders.ComputeBuild } {
+    let fr = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(p.x),
+        graphics.shaders.arg_f32(p.y),
+        graphics.shaders.arg_f32(p.z),
+        graphics.shaders.arg_f32(a.x),
+        graphics.shaders.arg_f32(a.y),
+        graphics.shaders.arg_f32(a.z),
+        graphics.shaders.arg_f32(b.x),
+        graphics.shaders.arg_f32(b.y),
+        graphics.shaders.arg_f32(b.z),
+        graphics.shaders.arg_f32(c.x),
+        graphics.shaders.arg_f32(c.y),
+        graphics.shaders.arg_f32(c.z),
+    ])
+    kg_closest_res(
+        s3(fr.f32(0u32), fr.f32(1u32), fr.f32(2u32)),
+        fr.f32(3u32),
+        fr.f32(4u32),
+        fr.f32(5u32),
+    )
+}
+
+priv fn kg_def_closest_points_segs() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let fb = graphics.shaders.begin_fn("kg_closest_points_segs", [
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let p0 = s3(fb.arg_f32(0u32), fb.arg_f32(1u32), fb.arg_f32(2u32))
+    let p1 = s3(fb.arg_f32(3u32), fb.arg_f32(4u32), fb.arg_f32(5u32))
+    let q0 = s3(fb.arg_f32(6u32), fb.arg_f32(7u32), fb.arg_f32(8u32))
+    let q1 = s3(fb.arg_f32(9u32), fb.arg_f32(10u32), fb.arg_f32(11u32))
+    let r = kg_closest_points_segs(p0, p1, q0, q1)
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(r.s),
+        graphics.shaders.arg_f32(r.t),
+        graphics.shaders.arg_f32(r.cp.x),
+        graphics.shaders.arg_f32(r.cp.y),
+        graphics.shaders.arg_f32(r.cp.z),
+        graphics.shaders.arg_f32(r.cq.x),
+        graphics.shaders.arg_f32(r.cq.y),
+        graphics.shaders.arg_f32(r.cq.z),
+    ])
+}
+
+priv fn kg_call_closest_points_segs(
+    h: graphics.shaders.ComputeFn,
+    p0: S3,
+    p1: S3,
+    q0: S3,
+    q1: S3,
+) -> KgSegPair needs { graphics.shaders.ComputeBuild } {
+    let fr = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(p0.x),
+        graphics.shaders.arg_f32(p0.y),
+        graphics.shaders.arg_f32(p0.z),
+        graphics.shaders.arg_f32(p1.x),
+        graphics.shaders.arg_f32(p1.y),
+        graphics.shaders.arg_f32(p1.z),
+        graphics.shaders.arg_f32(q0.x),
+        graphics.shaders.arg_f32(q0.y),
+        graphics.shaders.arg_f32(q0.z),
+        graphics.shaders.arg_f32(q1.x),
+        graphics.shaders.arg_f32(q1.y),
+        graphics.shaders.arg_f32(q1.z),
+    ])
+    kg_seg_pair(
+        fr.f32(0u32),
+        fr.f32(1u32),
+        s3(fr.f32(2u32), fr.f32(3u32), fr.f32(4u32)),
+        s3(fr.f32(5u32), fr.f32(6u32), fr.f32(7u32)),
+    )
+}
+
+priv fn kg_query_contact_fn_build(tri: Option<graphics.shaders.ComputeFn>) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let fb = graphics.shaders.begin_fn("kg_query_contact", [
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let prev_p = s3(fb.arg_f32(0u32), fb.arg_f32(1u32), fb.arg_f32(2u32))
+    let p = s3(fb.arg_f32(3u32), fb.arg_f32(4u32), fb.arg_f32(5u32))
+    let clearance = fb.arg_f32(6u32)
+    let t0 = fb.arg_f32(7u32)
+    let t1 = fb.arg_f32(8u32)
+    let r = kg_query_contact_impl(tri, prev_p, p, clearance, t0, t1)
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(r.gap),
+        graphics.shaders.arg_f32(r.normal.x),
+        graphics.shaders.arg_f32(r.normal.y),
+        graphics.shaders.arg_f32(r.normal.z),
+        graphics.shaders.arg_f32(r.velocity.x),
+        graphics.shaders.arg_f32(r.velocity.y),
+        graphics.shaders.arg_f32(r.velocity.z),
+    ])
+}
+
+priv fn kg_def_query_contact() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    kg_query_contact_fn_build(.None)
+}
+
+priv fn kg_def_query_contact_with(tri_fn: graphics.shaders.ComputeFn) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    kg_query_contact_fn_build(.Some(tri_fn))
+}
+
+priv fn kg_call_query_contact(
+    h: graphics.shaders.ComputeFn,
+    prev_p: S3,
+    p: S3,
+    clearance: graphics.shaders.Scalar,
+    t0: graphics.shaders.Scalar,
+    t1: graphics.shaders.Scalar,
+) -> KgContactHit needs { graphics.shaders.ComputeBuild } {
+    let fr = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(prev_p.x),
+        graphics.shaders.arg_f32(prev_p.y),
+        graphics.shaders.arg_f32(prev_p.z),
+        graphics.shaders.arg_f32(p.x),
+        graphics.shaders.arg_f32(p.y),
+        graphics.shaders.arg_f32(p.z),
+        graphics.shaders.arg_f32(clearance),
+        graphics.shaders.arg_f32(t0),
+        graphics.shaders.arg_f32(t1),
+    ])
+    kg_contact_hit(
+        fr.f32(0u32),
+        s3(fr.f32(1u32), fr.f32(2u32), fr.f32(3u32)),
+        s3(fr.f32(4u32), fr.f32(5u32), fr.f32(6u32)),
+    )
+}
+
+priv fn kg_query_seg_contact_fn_build(
+    qc: Option<graphics.shaders.ComputeFn>,
+    segs: Option<graphics.shaders.ComputeFn>,
+    tri: Option<graphics.shaders.ComputeFn>,
+) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let fb = graphics.shaders.begin_fn("kg_query_segment_contact", [
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let prev_a = s3(fb.arg_f32(0u32), fb.arg_f32(1u32), fb.arg_f32(2u32))
+    let prev_b = s3(fb.arg_f32(3u32), fb.arg_f32(4u32), fb.arg_f32(5u32))
+    let a = s3(fb.arg_f32(6u32), fb.arg_f32(7u32), fb.arg_f32(8u32))
+    let b = s3(fb.arg_f32(9u32), fb.arg_f32(10u32), fb.arg_f32(11u32))
+    let clear_a = fb.arg_f32(12u32)
+    let clear_b = fb.arg_f32(13u32)
+    let t0 = fb.arg_f32(14u32)
+    let t1 = fb.arg_f32(15u32)
+    let r = kg_query_segment_contact_impl(qc, segs, tri, prev_a, prev_b, a, b, clear_a, clear_b, t0, t1)
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(r.gap),
+        graphics.shaders.arg_f32(r.s),
+        graphics.shaders.arg_f32(r.normal.x),
+        graphics.shaders.arg_f32(r.normal.y),
+        graphics.shaders.arg_f32(r.normal.z),
+        graphics.shaders.arg_f32(r.velocity.x),
+        graphics.shaders.arg_f32(r.velocity.y),
+        graphics.shaders.arg_f32(r.velocity.z),
+    ])
+}
+
+priv fn kg_def_query_segment_contact() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    kg_query_seg_contact_fn_build(.None, .None, .None)
+}
+
+priv fn kg_def_query_segment_contact_with(
+    qc_fn: graphics.shaders.ComputeFn,
+    segs_fn: graphics.shaders.ComputeFn,
+) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    kg_query_seg_contact_fn_build(.Some(qc_fn), .Some(segs_fn), .None)
+}
+
+priv fn kg_def_query_segment_contact_opts(
+    qc_fn: Option<graphics.shaders.ComputeFn>,
+    segs_fn: Option<graphics.shaders.ComputeFn>,
+    tri_fn: Option<graphics.shaders.ComputeFn>,
+) -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    kg_query_seg_contact_fn_build(qc_fn, segs_fn, tri_fn)
+}
+
+priv fn kg_call_query_segment_contact(
+    h: graphics.shaders.ComputeFn,
+    prev_a: S3,
+    prev_b: S3,
+    a: S3,
+    b: S3,
+    clear_a: graphics.shaders.Scalar,
+    clear_b: graphics.shaders.Scalar,
+    t0: graphics.shaders.Scalar,
+    t1: graphics.shaders.Scalar,
+) -> KgSegContactHit needs { graphics.shaders.ComputeBuild } {
+    let fr = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(prev_a.x),
+        graphics.shaders.arg_f32(prev_a.y),
+        graphics.shaders.arg_f32(prev_a.z),
+        graphics.shaders.arg_f32(prev_b.x),
+        graphics.shaders.arg_f32(prev_b.y),
+        graphics.shaders.arg_f32(prev_b.z),
+        graphics.shaders.arg_f32(a.x),
+        graphics.shaders.arg_f32(a.y),
+        graphics.shaders.arg_f32(a.z),
+        graphics.shaders.arg_f32(b.x),
+        graphics.shaders.arg_f32(b.y),
+        graphics.shaders.arg_f32(b.z),
+        graphics.shaders.arg_f32(clear_a),
+        graphics.shaders.arg_f32(clear_b),
+        graphics.shaders.arg_f32(t0),
+        graphics.shaders.arg_f32(t1),
+    ])
+    kg_seg_contact_hit(
+        fr.f32(0u32),
+        fr.f32(1u32),
+        s3(fr.f32(2u32), fr.f32(3u32), fr.f32(4u32)),
+        s3(fr.f32(5u32), fr.f32(6u32), fr.f32(7u32)),
+    )
+}
+
+priv fn kg_def_predict_point() -> graphics.shaders.ComputeFn needs { graphics.shaders.ComputeBuild } {
+    let fb = graphics.shaders.begin_fn("kg_predict_point", [
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_f32(),
+        graphics.shaders.FnParam.in_u32(),
+        graphics.shaders.FnParam.in_bool(),
+        graphics.shaders.FnParam.in_bool(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+        graphics.shaders.FnParam.out_f32(),
+    ], .Default)
+    let old_pos = s3(fb.arg_f32(0u32), fb.arg_f32(1u32), fb.arg_f32(2u32))
+    let prev_parent = s3(fb.arg_f32(3u32), fb.arg_f32(4u32), fb.arg_f32(5u32))
+    let old_vel = s3(fb.arg_f32(6u32), fb.arg_f32(7u32), fb.arg_f32(8u32))
+    let radius = fb.arg_f32(9u32)
+    let u = fb.arg_f32(10u32)
+    let clump_id = fb.arg_u32(11u32)
+    let vel_reset = fb.arg_bool(12u32)
+    let eulerian = fb.arg_bool(13u32)
+    let r = kg_predict_point_impl(old_pos, prev_parent, old_vel, radius, u, clump_id, vel_reset, eulerian)
+    graphics.shaders.end_fn([
+        graphics.shaders.arg_f32(r.x),
+        graphics.shaders.arg_f32(r.y),
+        graphics.shaders.arg_f32(r.z),
+    ])
+}
+
+priv fn kg_call_predict_point(
+    h: graphics.shaders.ComputeFn,
+    old_pos: S3,
+    prev_parent: S3,
+    old_vel: S3,
+    radius: graphics.shaders.Scalar,
+    u: graphics.shaders.Scalar,
+    clump_id: graphics.shaders.Uint,
+    vel_reset: graphics.shaders.Bool,
+    eulerian: graphics.shaders.Bool,
+) -> S3 needs { graphics.shaders.ComputeBuild } {
+    let fr = graphics.shaders.call_fn(h, [
+        graphics.shaders.arg_f32(old_pos.x),
+        graphics.shaders.arg_f32(old_pos.y),
+        graphics.shaders.arg_f32(old_pos.z),
+        graphics.shaders.arg_f32(prev_parent.x),
+        graphics.shaders.arg_f32(prev_parent.y),
+        graphics.shaders.arg_f32(prev_parent.z),
+        graphics.shaders.arg_f32(old_vel.x),
+        graphics.shaders.arg_f32(old_vel.y),
+        graphics.shaders.arg_f32(old_vel.z),
+        graphics.shaders.arg_f32(radius),
+        graphics.shaders.arg_f32(u),
+        graphics.shaders.arg_u32(clump_id),
+        graphics.shaders.arg_bool(vel_reset),
+        graphics.shaders.arg_bool(eulerian),
+    ])
+    s3(fr.f32(0u32), fr.f32(1u32), fr.f32(2u32))
+}

@@ -1,0 +1,1345 @@
+// SPDX-License-Identifier: MIT
+// Live rig service layers for ba_host: native extensions (ba_ext), animation
+// IK/weights (ba_anim), links solver (ba_links) and exact shape/CSG (ba_shape).
+namespace ba_host
+
+// ---------------------------------------------------------------------------
+// Shared native extension registry slot helpers
+// ---------------------------------------------------------------------------
+
+priv fn sr_ext_reg_dispose(move r: ba_ext.NativeExtRegistry) {
+    let dropped = Vec.new<ba_ext.LoadedNativeExt>()
+    ba_ext.NativeExtRegistry.release_into(move r, mut dropped)
+}
+
+pub fn ext_reg_take() -> ba_ext.NativeExtRegistry needs { HostOs } {
+    // Keeps SLOT_EXT_REGISTRY locked until ext_reg_put so concurrent load /
+    // query / erase sequences cannot lose registry updates.
+    let cur = HostOs.slot_take_locked(SLOT_EXT_REGISTRY)
+    if cur == 0u64 {
+        return ba_ext.NativeExtRegistry.new()
+    }
+    match std.hot.try_box_into_inner<ba_ext.NativeExtRegistry>(cur) {
+        .Some(reg) => reg,
+        .None => ba_ext.NativeExtRegistry.new(),
+    }
+}
+
+pub fn ext_reg_is_held() -> bool needs { HostOs } {
+    HostOs.slot_is_held(SLOT_EXT_REGISTRY) != 0u32
+}
+
+pub fn ext_reg_try_take() -> Option<ba_ext.NativeExtRegistry> needs { HostOs } {
+    if ext_reg_is_held() {
+        return .None
+    }
+    .Some(ext_reg_take())
+}
+
+pub fn ext_reg_put(move r: ba_ext.NativeExtRegistry) needs { HostOs } {
+    if HostOs.slot_is_held(SLOT_EXT_REGISTRY) != 0u32 {
+        match std.hot.try_box_new_shared<ba_ext.NativeExtRegistry>(move r) {
+            .Ok(id) => {
+                let _ = HostOs.slot_set_unlock_held(SLOT_EXT_REGISTRY, id)
+            },
+            .Err(back) => {
+                let _ = HostOs.slot_abandon_held(SLOT_EXT_REGISTRY)
+                sr_ext_reg_dispose(move back)
+            },
+        }
+        return
+    }
+    let cur = HostOs.slot_lock_get(SLOT_EXT_REGISTRY)
+    if cur != 0u64 {
+        let _ = HostOs.slot_set_unlock(SLOT_EXT_REGISTRY, cur)
+        sr_ext_reg_dispose(move r)
+        return
+    }
+    match std.hot.try_box_new_shared<ba_ext.NativeExtRegistry>(move r) {
+        .Ok(id) => {
+            let _ = HostOs.slot_set_unlock(SLOT_EXT_REGISTRY, id)
+        },
+        .Err(back) => {
+            let _ = HostOs.slot_set_unlock(SLOT_EXT_REGISTRY, 0u64)
+            sr_ext_reg_dispose(move back)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ExtSvcLive helpers
+// ---------------------------------------------------------------------------
+
+priv fn sr_ext_err(e: ba_ext.NativeExtError) -> ba_protocol.CommandError {
+    ba_commands.jv.err_state(ba_ext.NativeExtError.format(e))
+}
+
+priv fn sr_ext_reentrant_err() -> ba_protocol.CommandError {
+    ba_commands.jv.err_val("re-entrant extension registry access during extension initialization is not supported")
+}
+
+priv fn sr_ext_sync_lookup(reg: ba_ext.NativeExtRegistry) needs { ba_ext.ExtOs } {
+    let lookup = ba_ext.default_host_lookup()
+    if lookup != 0u64 {
+        reg.set_host_lookup(lookup)
+    }
+}
+
+priv fn sr_ext_caps_push(mut out: Vec<str>, name: str) {
+    if name.len() == 0u64 {
+        return
+    }
+    if ba_commands.jv.contains_str(out.view_of(), name) {
+        return
+    }
+    out.push(name.clone())
+}
+
+priv fn sr_ext_manifest_from_info(
+    info: ba_ext.NativeExtInfo,
+    meta: Option<ba_ext.NativeExtManifest>,
+    prior: Option<ba_commands.svc.types.ExtManifest>,
+    loaded: bool,
+) -> ba_commands.svc.types.ExtManifest {
+    let commands = Vec.with_capacity<str>(info.ops.len())
+    let capabilities = Vec.new<str>()
+    let i = 0u64
+    while i < info.ops.len() {
+        let nm = info.ops[i].name.clone()
+        commands.push(nm.clone())
+        sr_ext_caps_push(mut capabilities, nm)
+        i = i + 1u64
+    }
+    let ops = Vec.with_capacity<ba_commands.svc.types.ExtOpInfo>(info.ops.len())
+    i = 0u64
+    while i < info.ops.len() {
+        let op = info.ops[i].clone()
+        ops.push(ba_commands.svc.types.ExtOpInfo {
+            name: op.name.clone(),
+            doc: op.doc.clone(),
+            req_schema_tag: op.req_schema_tag,
+            resp_schema_tag: op.resp_schema_tag,
+            flags: op.flags,
+        })
+        i = i + 1u64
+    }
+    let state_slots = Vec.with_capacity<ba_commands.svc.types.ExtSlotInfo>(info.state_slots.len())
+    i = 0u64
+    while i < info.state_slots.len() {
+        let sl = info.state_slots[i].clone()
+        state_slots.push(ba_commands.svc.types.ExtSlotInfo {
+            slot_id: sl.slot_id.clone(),
+            magic: sl.magic,
+            version: sl.version,
+            byte_size: sl.byte_size,
+            blendable: sl.blendable,
+        })
+        sr_ext_caps_push(mut capabilities, sl.slot_id.clone())
+        i = i + 1u64
+    }
+    let evaluators = Vec.with_capacity<ba_commands.svc.types.ExtEvaluatorInfo>(info.evaluators.len())
+    i = 0u64
+    while i < info.evaluators.len() {
+        let ev = info.evaluators[i].clone()
+        evaluators.push(ba_commands.svc.types.ExtEvaluatorInfo {
+            eval_id: ev.eval_id.clone(),
+            slot_id: ev.slot_id.clone(),
+            flags: ev.flags,
+        })
+        sr_ext_caps_push(mut capabilities, ev.eval_id.clone())
+        i = i + 1u64
+    }
+    let panels = Vec.with_capacity<str>(info.panels.len())
+    i = 0u64
+    while i < info.panels.len() {
+        let nm = info.panels[i].panel_id.clone()
+        panels.push(nm.clone())
+        sr_ext_caps_push(mut capabilities, nm)
+        i = i + 1u64
+    }
+    let overlays = Vec.with_capacity<str>(info.overlays.len())
+    i = 0u64
+    while i < info.overlays.len() {
+        let nm = info.overlays[i].overlay_id.clone()
+        overlays.push(nm.clone())
+        sr_ext_caps_push(mut capabilities, nm)
+        i = i + 1u64
+    }
+    let name = info.name.clone()
+    let version = info.version.clone()
+    let description = info.summary.clone()
+    let dir = info.root_dir.clone()
+    let library_path = info.library_path.clone()
+    let api_version = ba_ext.BA_EXT_BLOOD_ABI_VERSION
+    let pkg: Option<ba_commands.svc.types.BloodPackageSpec> = .None
+    match meta {
+        .Some(m) => {
+            if m.name.len() > 0u64 {
+                name = m.name.clone()
+            }
+            if m.version.len() > 0u64 {
+                version = m.version.clone()
+            }
+            description = m.summary.clone()
+            dir = m.root_dir.clone()
+            api_version = m.abi_version
+            match m.blood_package.clone() {
+                .Some(bp) => {
+                    let entry = match m.entry.clone() {
+                        .Some(e) => e,
+                        .None => "src/main.blood",
+                    }
+                    pkg = .Some(ba_commands.svc.types.BloodPackageSpec {
+                        name: bp.package_name.clone(),
+                        dir: bp.package_dir.clone(),
+                        entry: entry,
+                        version: m.version.clone(),
+                    })
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    if pkg is .None {
+        match prior {
+            .Some(p) => {
+                pkg = p.blood_pkg.clone()
+                if description.len() == 0u64 {
+                    description = p.description.clone()
+                }
+            },
+            .None => {}
+        }
+    }
+    ba_commands.svc.types.ExtManifest {
+        id: info.ext_id.clone(),
+        name: name,
+        version: version,
+        api_version: api_version,
+        dir: dir,
+        library_path: library_path,
+        description: description,
+        blood_pkg: pkg,
+        capabilities: capabilities,
+        commands: commands,
+        ops: ops,
+        state_slots: state_slots,
+        evaluators: evaluators,
+        panels: panels,
+        overlays: overlays,
+        loaded: loaded,
+    }
+}
+
+priv fn sr_decode_bytes_str(s: str) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    match ba_commands.jv.strip_prefix(s, "hex:") {
+        .Some(hex_str) => match ba_commands.jv.hex_decode(hex_str) {
+            .Ok(bytes) => .Ok(bytes),
+            .Err(e) => .Err(ba_commands.jv.err_val("invalid hex bytes: ${e}")),
+        },
+        .None => match ba_commands.jv.base64_decode(s) {
+            .Ok(bytes) => .Ok(bytes),
+            .Err(e) => .Err(ba_commands.jv.err_val("invalid base64 bytes: ${e}")),
+        },
+    }
+}
+
+priv fn sr_decode_bytes_value(v: std.json.Value) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    match v {
+        .Null => .Ok(Vec.new<u8>()),
+        .Str { value } => sr_decode_bytes_str(value),
+        .List { items } => {
+            let out = Vec.new<u8>()
+            let n = items.len()
+            let i = 0u64
+            while i < n {
+                let text = ba_commands.jv.encode(items[i])
+                match ba_commands.jv.parse_u64_opt(text) {
+                    .Some(num) => {
+                        if num > 255u64 {
+                            return .Err(ba_commands.jv.err_val("byte array element out of range"))
+                        }
+                        out.push(num.to_u8())
+                    },
+                    .None => return .Err(ba_commands.jv.err_val("byte array elements must be 0..=255")),
+                }
+                i = i + 1u64
+            }
+            .Ok(out)
+        },
+        _ => .Err(ba_commands.jv.err_val("expected binary payload as base64 string, 'hex:...' string, or byte array")),
+    }
+}
+
+priv fn sr_params_bytes(params: std.json.Value, key: str) -> Result<Vec<u8>, ba_protocol.CommandError> {
+    match ba_commands.jv.get(params, key) {
+        .Some(v) => sr_decode_bytes_value(v),
+        .None => .Ok(Vec.new<u8>()),
+    }
+}
+
+priv fn sr_ext_bytes_payload(data: [u8]) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    let len_v = ba_commands.jv.u64_v(data.len())
+    ba_commands.jv.set(mut o, "byte_len", len_v)
+    let hash = ba_commands.jv.blake3_hex(data)
+    let hash_v = ba_commands.jv.str_v(hash)
+    ba_commands.jv.set(mut o, "blake3", hash_v)
+    let b64 = ba_commands.jv.base64_encode(data)
+    let b64_v = ba_commands.jv.str_v(b64)
+    ba_commands.jv.set(mut o, "bytes_b64", b64_v)
+    o
+}
+
+pub layer ExtSvcLive: ba_commands.svc.rig.ExtSvc needs { HostOs, ba_ext.ExtOs, std.sys.Fs, std.sys.Env } {
+    fn discover(project_dir: Option<str>, extra_dirs: [str]) -> Result<Vec<ba_commands.svc.types.ExtManifest>, ba_protocol.CommandError> {
+        let reg = match ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(sr_ext_reentrant_err()),
+        }
+        sr_ext_sync_lookup(reg)
+        let extras = Vec.with_capacity<str>(extra_dirs.len())
+        let ei = 0u64
+        while ei < extra_dirs.len() {
+            extras.push(extra_dirs[ei].clone())
+            ei = ei + 1u64
+        }
+        let (manifests, errors) = ba_ext.discover_manifests(extras, project_dir.clone())
+        let load_errors = Vec.new<ba_ext.NativeExtError>()
+        let i = 0u64
+        while i < manifests.len() {
+            match reg.load_path(manifests[i].manifest_path.clone()) {
+                .Ok(_) => {}
+                .Err(e) => load_errors.push(e),
+            }
+            i = i + 1u64
+        }
+        let infos = reg.list()
+        let out = Vec.with_capacity<ba_commands.svc.types.ExtManifest>(infos.len())
+        let j = 0u64
+        while j < infos.len() {
+            let info = infos[j].clone()
+            let meta = reg.manifest_for_extension(info.ext_id.clone())
+            out.push(sr_ext_manifest_from_info(info, meta, .None, true))
+            j = j + 1u64
+        }
+        ext_reg_put(move reg)
+        if errors.len() > 0u64 {
+            return .Err(sr_ext_err(errors[0].clone()))
+        }
+        if load_errors.len() > 0u64 {
+            return .Err(sr_ext_err(load_errors[0].clone()))
+        }
+        .Ok(out)
+    }
+
+    fn load(manifest: ba_commands.svc.types.ExtManifest) -> Result<ba_commands.svc.types.ExtManifest, ba_protocol.CommandError> {
+        let reg = match ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(sr_ext_reentrant_err()),
+        }
+        sr_ext_sync_lookup(reg)
+        let primary = if manifest.id.len() > 0u64 && manifest.dir.len() > 0u64 {
+            manifest.dir.clone()
+        } else if manifest.library_path.len() > 0u64 {
+            manifest.library_path.clone()
+        } else {
+            manifest.dir.clone()
+        }
+        let mut_primary: str = primary.clone()
+        let mut_res: Result<ba_ext.NativeExtInfo, ba_ext.NativeExtError> = reg.load_path(mut_primary.clone())
+        if mut_res is .Err(_) && manifest.library_path.len() > 0u64 && manifest.library_path != mut_primary {
+            mut_res = reg.load_path(manifest.library_path.clone())
+        }
+        let out = match mut_res {
+            .Ok(info) => {
+                let meta = reg.manifest_for_extension(info.ext_id.clone())
+                .Ok(sr_ext_manifest_from_info(info, meta, .Some(manifest.clone()), true))
+            },
+            .Err(e) => .Err(sr_ext_err(e)),
+        }
+        ext_reg_put(move reg)
+        out
+    }
+
+    fn call(ext_id: str, op: str, params: std.json.Value, state_bytes: Option<Vec<u8>>) -> Result<ba_commands.svc.types.ExtCallResult, ba_protocol.CommandError> {
+        if op.len() == 0u64 {
+            return .Err(ba_commands.jv.err_val("extension op is empty"))
+        }
+        let request = if ba_commands.jv.has_non_null(params, "bytes_b64") {
+            sr_params_bytes(params.clone(), "bytes_b64")?
+        } else {
+            sr_params_bytes(params.clone(), "bytes")?
+        }
+        let reg = match ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(sr_ext_reentrant_err()),
+        }
+        let target = reg.lookup_op(op.clone())
+        ext_reg_put(move reg)
+        let res: Result<Vec<u8>, ba_ext.NativeExtError> = match target {
+            .Some(t) => t.call_op(0u64, request.view_of()),
+            .None => .Err(ba_ext.NativeExtError.NotFound { kind: "op".clone(), name: op.clone() }),
+        }
+        match res {
+            .Ok(bytes) => {
+                let o = sr_ext_bytes_payload(bytes.view_of())
+                let ok_v = ba_commands.jv.bool_v(true)
+                ba_commands.jv.set(mut o, "ok", ok_v)
+                let op_v = ba_commands.jv.str_v(op)
+                ba_commands.jv.set(mut o, "op", op_v)
+                let ext_v = ba_commands.jv.str_v(ext_id)
+                ba_commands.jv.set(mut o, "extension", ext_v)
+                .Ok(ba_commands.svc.types.ExtCallResult {
+                    ok: true,
+                    payload: o,
+                    state_bytes: state_bytes.clone(),
+                    warnings: Vec.new<str>(),
+                    raw_bytes: .Some(bytes.clone()),
+                })
+            },
+            .Err(e) => .Err(sr_ext_err(e)),
+        }
+    }
+
+    fn panel(ext_id: str, panel_id: str, state_bytes: Option<Vec<u8>>) -> Result<std.json.Value, ba_protocol.CommandError> {
+        let reg = match ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(sr_ext_reentrant_err()),
+        }
+        let target = reg.lookup_panel(panel_id.clone())
+        let default_target: Option<ba_ext.ExrInvokeTarget> = .None
+        if state_bytes is .None {
+            match reg.slot_id_for_panel(panel_id.clone()) {
+                .Some(sid) => default_target = reg.lookup_slot_default(sid),
+                .None => {}
+            }
+        }
+        ext_reg_put(move reg)
+        let slot_buf = match state_bytes {
+            .Some(b) => b,
+            .None => match default_target {
+                .Some(t) => match t.slot_default() {
+                    .Ok(b) => b,
+                    .Err(_) => Vec.new<u8>(),
+                },
+                .None => Vec.new<u8>(),
+            },
+        }
+        let res: Result<Vec<u8>, ba_ext.NativeExtError> = match target {
+            .Some(t) => t.panel_build(slot_buf.view_of()),
+            .None => .Err(ba_ext.NativeExtError.NotFound { kind: "panel".clone(), name: panel_id.clone() }),
+        }
+        match res {
+            .Ok(bytes) => {
+                let o = sr_ext_bytes_payload(bytes.view_of())
+                let id_v = ba_commands.jv.str_v(panel_id)
+                ba_commands.jv.set(mut o, "panel_id", id_v)
+                let ext_v = ba_commands.jv.str_v(ext_id)
+                ba_commands.jv.set(mut o, "extension", ext_v)
+                .Ok(o)
+            },
+            .Err(e) => .Err(sr_ext_err(e)),
+        }
+    }
+
+    fn overlay(ext_id: str, overlay_id: str, state_bytes: Option<Vec<u8>>) -> Result<std.json.Value, ba_protocol.CommandError> {
+        let reg = match ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(sr_ext_reentrant_err()),
+        }
+        let target = reg.lookup_overlay_build(overlay_id.clone())
+        let default_target: Option<ba_ext.ExrInvokeTarget> = .None
+        if state_bytes is .None {
+            match reg.slot_id_for_overlay(overlay_id.clone()) {
+                .Some(sid) => default_target = reg.lookup_slot_default(sid),
+                .None => {}
+            }
+        }
+        ext_reg_put(move reg)
+        let slot_buf = match state_bytes {
+            .Some(b) => b,
+            .None => match default_target {
+                .Some(t) => match t.slot_default() {
+                    .Ok(b) => b,
+                    .Err(_) => Vec.new<u8>(),
+                },
+                .None => Vec.new<u8>(),
+            },
+        }
+        let res: Result<Vec<u8>, ba_ext.NativeExtError> = match target {
+            .Some(t) => t.overlay_build(slot_buf.view_of(), 0.0f32),
+            .None => .Err(ba_ext.NativeExtError.NotFound { kind: "overlay".clone(), name: overlay_id.clone() }),
+        }
+        match res {
+            .Ok(bytes) => {
+                let o = sr_ext_bytes_payload(bytes.view_of())
+                let id_v = ba_commands.jv.str_v(overlay_id)
+                ba_commands.jv.set(mut o, "overlay_id", id_v)
+                let ext_v = ba_commands.jv.str_v(ext_id)
+                ba_commands.jv.set(mut o, "extension", ext_v)
+                .Ok(o)
+            },
+            .Err(e) => .Err(sr_ext_err(e)),
+        }
+    }
+
+    fn eval(ext_id: str, frame: i32, state_bytes: Option<Vec<u8>>, params: std.json.Value) -> Result<ba_commands.svc.types.ExtCallResult, ba_protocol.CommandError> {
+        let id_param = ba_commands.jv.str_or(params.clone(), "eval_id", "")
+        let eval_id = if id_param.len() > 0u64 { id_param } else { ext_id.clone() }
+        let slot_buf = match state_bytes.clone() {
+            .Some(b) => b,
+            .None => Vec.new<u8>(),
+        }
+        let inputs = if ba_commands.jv.has_non_null(params, "inputs_b64") {
+            sr_params_bytes(params.clone(), "inputs_b64")?
+        } else {
+            sr_params_bytes(params.clone(), "inputs")?
+        }
+        let reg = match ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(sr_ext_reentrant_err()),
+        }
+        let target = reg.lookup_eval(eval_id.clone())
+        ext_reg_put(move reg)
+        let res: Result<Vec<u8>, ba_ext.NativeExtError> = match target {
+            .Some(t) => t.eval(slot_buf.view_of(), frame.to_f32(), inputs.view_of()),
+            .None => .Err(ba_ext.NativeExtError.NotFound { kind: "evaluator".clone(), name: eval_id.clone() }),
+        }
+        match res {
+            .Ok(bytes) => {
+                let o = sr_ext_bytes_payload(bytes.view_of())
+                let id_v = ba_commands.jv.str_v(eval_id)
+                ba_commands.jv.set(mut o, "eval_id", id_v)
+                .Ok(ba_commands.svc.types.ExtCallResult {
+                    ok: true,
+                    payload: o,
+                    state_bytes: state_bytes.clone(),
+                    warnings: Vec.new<str>(),
+                    raw_bytes: .Some(bytes.clone()),
+                })
+            },
+            .Err(e) => .Err(sr_ext_err(e)),
+        }
+    }
+
+    fn validate_state(slot_id: str, bytes: [u8]) -> Result<(), ba_protocol.CommandError> {
+        let reg = match ext_reg_try_take() {
+            .Some(r) => r,
+            .None => return .Err(sr_ext_reentrant_err()),
+        }
+        let target = reg.lookup_slot_validate(slot_id.clone())
+        ext_reg_put(move reg)
+        let res: Result<(), ba_ext.NativeExtError> = match target {
+            .Some(t) => t.slot_validate(bytes),
+            .None => .Err(ba_ext.NativeExtError.NotFound { kind: "state_slot".clone(), name: slot_id.clone() }),
+        }
+        match res {
+            .Ok(()) => .Ok(()),
+            .Err(e) => match e {
+                .NotFound { .. } => .Ok(()),
+                _ => .Err(ba_commands.jv.err_val(ba_ext.NativeExtError.format(e))),
+            },
+        }
+    }
+
+    fn blood_packages(manifests: [ba_commands.svc.types.ExtManifest]) -> Vec<ba_commands.svc.types.BloodPackageSpec> {
+        let out = Vec.new<ba_commands.svc.types.BloodPackageSpec>()
+        let i = 0u64
+        while i < manifests.len() {
+            match manifests[i].blood_pkg.clone() {
+                .Some(pkg) => out.push(pkg),
+                .None => {}
+            }
+            i = i + 1u64
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AnimSvcLive helpers
+// ---------------------------------------------------------------------------
+
+priv fn sr_anim_err(e: ba_anim.AnimError) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val(e.message.clone())
+}
+
+priv fn sr_anim_parents(ps_opt: Option<Vec<i32>>) -> (bool, Vec<Option<u64>>) {
+    let out = Vec.with_capacity<Option<u64>>(0u64)
+    match ps_opt {
+        .Some(ps) => {
+            let i = 0u64
+            while i < ps.len() {
+                let p = ps[i]
+                if p < 0i32 {
+                    out.push(.None)
+                } else {
+                    out.push(.Some(p.to_u64()))
+                }
+                i = i + 1u64
+            }
+            (true, out)
+        },
+        .None => (false, out),
+    }
+}
+
+priv fn sr_anim_fullbody_request(req: ba_commands.svc.types.FullBodyIkReq) -> Result<ba_anim.fullbody_ik.FullBodyIkRequest, ba_protocol.CommandError> {
+    let n = req.joints.len()
+    let inputs = Vec.with_capacity<ba_anim.fullbody_ik.JointInput>(n)
+    let i = 0u64
+    while i < n {
+        let j = req.joints[i].clone()
+        let p = j.parent
+        if p < -1i32 {
+            return .Err(ba_commands.jv.err_val("joint parent index is invalid"))
+        }
+        if p >= 0i32 && p.to_u64() >= n {
+            return .Err(ba_commands.jv.err_val("joint parent index is out of bounds"))
+        }
+        let p_opt: Option<str> = if p >= 0i32 {
+            .Some(req.joints[p.to_u64()].name.clone())
+        } else {
+            .None
+        }
+        let wp = j.position
+        let lp: [f32; 3] = if p >= 0i32 {
+            let pp = req.joints[p.to_u64()].position
+            [wp[0] - pp[0], wp[1] - pp[1], wp[2] - pp[2]]
+        } else {
+            wp
+        }
+        let rot = j.rotation
+        let lrot: [f32; 4] = [rot[1], rot[2], rot[3], rot[0]]
+        inputs.push(ba_anim.fullbody_ik.JointInput {
+            id: j.name.clone(),
+            parent: p_opt,
+            role: .None,
+            local_pos: lp,
+            local_rot: lrot,
+            rest_local_pos: .None,
+            rest_local_rot: .None,
+        })
+        i = i + 1u64
+    }
+    let drag: Option<ba_anim.fullbody_ik.DragTarget> = match req.drag.clone() {
+        .Some(t) => {
+            if !(t.weight.is_finite() && t.weight > 0.0f32) {
+                .None
+            } else {
+                let found = false
+                let k = 0u64
+                while k < n {
+                    if req.joints[k].name == t.joint {
+                        found = true
+                        break
+                    }
+                    k = k + 1u64
+                }
+                if !found {
+                    return .Err(ba_commands.jv.err_not_found("drag joint '${t.joint}' was not found"))
+                }
+                match t.rotation {
+                    .Some(r) => .Some(ba_anim.fullbody_ik.DragTarget {
+                        joint_id: t.joint.clone(),
+                        mode: ba_anim.fullbody_ik.DragMode.Rotate,
+                        target_pos: .None,
+                        target_rot: .Some([r[1], r[2], r[3], r[0]]),
+                    }),
+                    .None => .Some(ba_anim.fullbody_ik.DragTarget {
+                        joint_id: t.joint.clone(),
+                        mode: ba_anim.fullbody_ik.DragMode.Pull,
+                        target_pos: .Some(t.position),
+                        target_rot: .None,
+                    }),
+                }
+            }
+        },
+        .None => .None,
+    }
+    let pins = Vec.with_capacity<ba_anim.fullbody_ik.PinConstraint>(req.pins.len())
+    let pi = 0u64
+    while pi < req.pins.len() {
+        let pin = req.pins[pi].clone()
+        let found = false
+        let k = 0u64
+        while k < n {
+            if req.joints[k].name == pin.joint {
+                found = true
+                break
+            }
+            k = k + 1u64
+        }
+        if !found {
+            return .Err(ba_commands.jv.err_not_found("pin joint '${pin.joint}' was not found"))
+        }
+        let rot_opt: Option<[f32; 4]> = if pin.lock_rotation {
+            match pin.rotation {
+                .Some(r) => .Some([r[1], r[2], r[3], r[0]]),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        pins.push(ba_anim.fullbody_ik.PinConstraint {
+            joint_id: pin.joint.clone(),
+            mode: ba_anim.fullbody_ik.PinMode.World,
+            target_pos: pin.position,
+            target_rot: rot_opt,
+        })
+        pi = pi + 1u64
+    }
+    .Ok(ba_anim.fullbody_ik.FullBodyIkRequest {
+        joints: inputs,
+        drag: drag,
+        pins: pins,
+        balance: req.balance,
+        floor_z: req.floor_z,
+        iterations: req.iterations.to_u64(),
+    })
+}
+
+pub layer AnimSvcLive: ba_commands.svc.rig.AnimSvc {
+    fn solve_fullbody_ik(req: ba_commands.svc.types.FullBodyIkReq) -> Result<ba_commands.svc.types.FullBodyIkResp, ba_protocol.CommandError> {
+        if req.joints.len() == 0u64 {
+            if req.drag is .Some(_) || req.pins.len() > 0u64 {
+                return .Err(ba_commands.jv.err_val("fullbody IK has no joints"))
+            }
+            return .Ok(ba_commands.svc.types.FullBodyIkResp {
+                joints: Vec.new<ba_commands.svc.types.IkJoint>(),
+                converged: true,
+                iterations: 0u32,
+                error_m: 0.0f32,
+                com: [0.0f32, 0.0f32, 0.0f32],
+            })
+        }
+        let anim_req = sr_anim_fullbody_request(req.clone())?
+        let res: Result<ba_anim.fullbody_ik.FullBodyIkResult, ba_anim.AnimError> = try ba_anim.fullbody_ik.solve_fullbody_ik(anim_req)
+        let solved = match res {
+            .Ok(v) => v,
+            .Err(e) => return .Err(sr_anim_err(e)),
+        }
+        let out_joints = Vec.with_capacity<ba_commands.svc.types.IkJoint>(solved.joints.len())
+        let si = 0u64
+        while si < solved.joints.len() {
+            let sj = solved.joints[si].clone()
+            let src = req.joints[si].clone()
+            let wr = sj.world_rot
+            let wxyz = [wr[3], wr[0], wr[1], wr[2]]
+            out_joints.push(ba_commands.svc.types.IkJoint {
+                name: src.name.clone(),
+                parent: src.parent,
+                position: sj.world_pos,
+                rotation: wxyz,
+                min_angles: src.min_angles.clone(),
+                max_angles: src.max_angles.clone(),
+                stiffness: src.stiffness,
+            })
+            si = si + 1u64
+        }
+        let tol = if req.tolerance.is_finite() && req.tolerance > 0.0f32 {
+            req.tolerance
+        } else {
+            0.00001f32
+        }
+        let err_m = solved.max_pin_error
+        .Ok(ba_commands.svc.types.FullBodyIkResp {
+            joints: out_joints,
+            converged: err_m <= tol,
+            iterations: req.iterations,
+            error_m: err_m,
+            com: solved.com,
+        })
+    }
+
+    fn transfer_weights(req: ba_commands.svc.types.WeightTransferReq) -> Result<ba_commands.svc.types.WeightTransferResp, ba_protocol.CommandError> {
+        let mode_l = if req.mode.len() == 0u64 { "smooth" } else { std.text.lower(req.mode.clone()) }
+        let mode = if mode_l == "smooth" {
+            ba_anim.weight_transfer.TransferMode.Smooth
+        } else if mode_l == "rigid_islands" {
+            ba_anim.weight_transfer.TransferMode.RigidIslands
+        } else if mode_l == "single_bone" {
+            ba_anim.weight_transfer.TransferMode.SingleBone
+        } else {
+            return .Err(ba_commands.jv.err_val("unknown weight transfer mode: ${mode_l}"))
+        }
+        let reduce_opt: Option<ba_anim.weight_transfer.GameRigPreset> = match req.reduce_to.clone() {
+            .Some(s) => {
+                if s.len() == 0u64 {
+                    .None
+                } else {
+                    let preset_res: Result<ba_anim.weight_transfer.GameRigPreset, ba_anim.AnimError> = try ba_anim.weight_transfer.GameRigPreset.parse(s.clone())
+                    match preset_res {
+                        .Ok(p) => .Some(p),
+                        .Err(e) => return .Err(sr_anim_err(e)),
+                    }
+                }
+            },
+            .None => .None,
+        }
+        let (has_parents, parents_vec) = sr_anim_parents(req.source_bone_parents.clone())
+        let parents_arg: Option<[Option<u64>]> = if has_parents { .Some(parents_vec.view_of()) } else { .None }
+        let opts = ba_anim.weight_transfer.WeightTransferOptions {
+            mode: mode,
+            max_influences: req.max_influences.to_u64(),
+            min_weight: req.min_weight,
+            min_normal_dot: req.min_normal_dot,
+            smooth_iters: req.smooth_iters.to_u64(),
+            smooth_alpha: req.smooth_alpha,
+            single_bone: req.single_bone.clone(),
+            reduce_to: reduce_opt,
+            mask_covered_body: req.mask_covered_body,
+            mask_margin_m: req.mask_margin_m,
+        }
+        let out_res = ba_anim.weight_transfer.transfer_weights(
+            req.source_positions.view_of(),
+            req.source_triangles.view_of(),
+            req.source_bone_names.view_of(),
+            parents_arg,
+            req.source_weights.view_of(),
+            req.target_positions.view_of(),
+            req.target_triangles.view_of(),
+            opts,
+        )
+        match out_res {
+            .Ok(out) => .Ok(ba_commands.svc.types.WeightTransferResp {
+                bone_names: out.bone_names.clone(),
+                vertex_weights: out.vertex_weights.clone(),
+                covered_body_vertices: out.covered_body_vertices.clone(),
+                island_count: out.island_count,
+                fallback_vertices: out.fallback_vertices,
+                max_projection_distance_m: out.max_projection_distance_m,
+                transfer_us: out.transfer_us,
+                warnings: Vec.new<str>(),
+            }),
+            .Err(e) => .Err(sr_anim_err(e)),
+        }
+    }
+
+    fn reduce_game_rig(req: ba_commands.svc.types.GameRigReduceReq) -> Result<ba_commands.svc.types.GameRigReduceResp, ba_protocol.CommandError> {
+        let preset_res: Result<ba_anim.weight_transfer.GameRigPreset, ba_anim.AnimError> = try ba_anim.weight_transfer.GameRigPreset.parse(req.preset.clone())
+        let preset = match preset_res {
+            .Ok(p) => p,
+            .Err(e) => return .Err(sr_anim_err(e)),
+        }
+        let (has_parents, parents_vec) = sr_anim_parents(req.bone_parents.clone())
+        let parents_arg: Option<[Option<u64>]> = if has_parents { .Some(parents_vec.view_of()) } else { .None }
+        let reduced = ba_anim.weight_transfer.reduce_weights_to_game_rig(
+            req.bone_names.view_of(),
+            parents_arg,
+            req.vertex_weights.view_of(),
+            preset,
+            req.max_influences.to_u64(),
+            req.min_weight,
+        )
+        let new_names = reduced.0
+        let new_weights = reduced.1
+        let old_n = req.bone_names.len()
+        let new_n = new_names.len()
+        let removed = if old_n >= new_n { old_n - new_n } else { 0u64 }
+        let warnings = Vec.new<str>()
+        if !has_parents && removed > 0u64 {
+            warnings.push("bone parent hierarchy missing; removed bone weights were dropped")
+        }
+        .Ok(ba_commands.svc.types.GameRigReduceResp {
+            bone_names: new_names,
+            vertex_weights: new_weights,
+            removed_bones: removed,
+            warnings: warnings,
+        })
+    }
+
+    fn check_poke_through(req: ba_commands.svc.types.PokeThroughReq) -> Result<ba_commands.svc.types.PokeThroughResp, ba_protocol.CommandError> {
+        let res = ba_anim.weight_transfer.check_poke_through(
+            req.body_positions.view_of(),
+            req.body_triangles.view_of(),
+            req.garment_positions.view_of(),
+            req.garment_triangles.view_of(),
+            req.shell_thickness_m,
+            req.tolerance_m,
+        )
+        match res {
+            .Ok(rep) => {
+                let samples = Vec.with_capacity<ba_commands.svc.types.PokeThroughHit>(rep.samples.len())
+                let i = 0u64
+                while i < rep.samples.len() {
+                    let s = rep.samples[i]
+                    samples.push(ba_commands.svc.types.PokeThroughHit {
+                        body_triangle: s.body_triangle,
+                        garment_triangle: s.garment_triangle,
+                        penetration_mm: s.penetration_mm,
+                        position: s.position,
+                    })
+                    i = i + 1u64
+                }
+                .Ok(ba_commands.svc.types.PokeThroughResp {
+                    ok: rep.ok,
+                    penetrating_triangles: rep.penetrating_triangles,
+                    penetrating_vertices: rep.penetrating_vertices,
+                    max_penetration_mm: rep.max_penetration_mm,
+                    samples: samples,
+                    check_us: rep.check_us,
+                })
+            },
+            .Err(e) => .Err(sr_anim_err(e)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LinksSvcLive helpers
+// ---------------------------------------------------------------------------
+
+priv fn sr_links_new(req: ba_commands.svc.types.LinksStepReq) -> Result<ba_links.Links, ba_protocol.CommandError> {
+    let rods = Vec.with_capacity<ba_links.LinksRod>(req.rods.len())
+    let ri = 0u64
+    while ri < req.rods.len() {
+        let r = req.rods[ri]
+        rods.push(ba_links.LinksRod {
+            first: r.first,
+            count: r.count,
+            closed: r.closed,
+            collide: r.collide,
+            radius: r.radius,
+            half_width: r.half_width,
+            bridge: r.bridge,
+            kg_m: r.kg_m,
+            stretch_n: r.stretch_n,
+            bend: r.bend,
+            bend_flat: r.bend_flat,
+            twist: r.twist,
+            friction: r.friction,
+            damping: r.damping,
+            layer: r.layer_index,
+        })
+        ri = ri + 1u64
+    }
+    let bodies = Vec.with_capacity<ba_links.LinksBody>(req.bodies.len())
+    let bi = 0u64
+    while bi < req.bodies.len() {
+        let b = req.bodies[bi]
+        bodies.push(ba_links.LinksBody {
+            mass: b.mass,
+            com: b.com,
+            inertia: b.inertia,
+            first_point: b.first_point,
+            point_count: b.point_count,
+            collide: b.collide,
+            layer: b.layer_index,
+            friction: b.friction,
+            damping: b.damping,
+            radius: b.radius,
+            kinematic: b.kinematic,
+        })
+        bi = bi + 1u64
+    }
+    let joints = Vec.with_capacity<ba_links.LinksJoint>(req.joints.len())
+    let ji = 0u64
+    while ji < req.joints.len() {
+        let j = req.joints[ji]
+        joints.push(ba_links.LinksJoint {
+            kind: j.kind,
+            a_kind: j.a_kind,
+            a: j.a,
+            b_kind: j.b_kind,
+            b: j.b,
+            a_at: j.a_at,
+            b_at: j.b_at,
+            a_axis: j.a_axis,
+            b_axis: j.b_axis,
+            limit: j.limit,
+            compliance: j.compliance,
+            damping: j.damping,
+        })
+        ji = ji + 1u64
+    }
+    let colliders = Vec.with_capacity<ba_links.LinksCollider>(req.colliders.len())
+    let ci = 0u64
+    while ci < req.colliders.len() {
+        let c = req.colliders[ci]
+        colliders.push(ba_links.LinksCollider {
+            first_vertex: c.first_vertex,
+            vertex_count: c.vertex_count,
+            first_triangle: c.first_triangle,
+            triangle_count: c.triangle_count,
+            group: c.group,
+            layer: c.layer_index,
+            thickness: c.thickness,
+            friction: c.friction,
+            depth: c.depth,
+            face_groups: c.face_groups,
+        })
+        ci = ci + 1u64
+    }
+    let res: Result<ba_links.Links, ba_links.LinksError> = try ba_links.Links.new(
+        req.nodes.view_of(),
+        rods.view_of(),
+        bodies.view_of(),
+        req.body_points.view_of(),
+        joints.view_of(),
+        colliders.view_of(),
+        req.triangles.view_of(),
+        req.face_groups.view_of(),
+    )
+    match res {
+        .Ok(sim) => .Ok(sim),
+        .Err(e) => .Err(ba_commands.jv.err_val(ba_links.LinksError.message(e))),
+    }
+}
+
+priv fn sr_links_step_cfg(req: ba_commands.svc.types.LinksStepReq) -> ba_links.LinksStep {
+    let cfg = ba_links.LinksStep.default()
+    cfg.substeps = req.substeps
+    cfg.settle = req.settle
+    cfg.dt = req.dt
+    cfg.gravity = req.gravity
+    cfg.wind = req.wind
+    cfg
+}
+
+priv fn sr_links_validate(req: ba_commands.svc.types.LinksStepReq) -> Result<(), ba_protocol.CommandError> {
+    let sim = sr_links_new(req.clone())?
+    if !std.f32.is_finite(req.dt) || req.dt <= 0.0f32 {
+        return .Err(ba_commands.jv.err_val("step dt must be finite and positive"))
+    }
+    let g = req.gravity
+    let w = req.wind
+    if !std.f32.is_finite(g[0]) || !std.f32.is_finite(g[1]) || !std.f32.is_finite(g[2])
+        || !std.f32.is_finite(w[0]) || !std.f32.is_finite(w[1]) || !std.f32.is_finite(w[2])
+    {
+        return .Err(ba_commands.jv.err_val("step gravity/wind must be finite"))
+    }
+    let rv = sim.required_verts
+    if req.vertices.len() < rv {
+        return .Err(ba_commands.jv.err_val("expected at least ${rv} collider vertices, got ${req.vertices.len()}"))
+    }
+    let vi = 0u64
+    while vi < rv {
+        let v = req.vertices[vi]
+        if !std.f32.is_finite(v[0]) || !std.f32.is_finite(v[1]) || !std.f32.is_finite(v[2]) {
+            return .Err(ba_commands.jv.err_val("collider vertex ${vi} is not finite"))
+        }
+        vi = vi + 1u64
+    }
+    let ti = 0u64
+    while ti < req.targets.len() {
+        let m = req.targets[ti]
+        let k = 0u64
+        while k < 12u64 {
+            if !std.f32.is_finite(m[k]) {
+                return .Err(ba_commands.jv.err_val("target ${ti} is not finite"))
+            }
+            k = k + 1u64
+        }
+        ti = ti + 1u64
+    }
+    if req.targets.len() > 0u64 {
+        let ji = 0u64
+        while ji < sim.joints.len() {
+            let j = sim.joints[ji].desc
+            if j.a_kind == ba_links.LINK_WORLD && j.a != std.u32.MAX && j.a.to_u64() >= req.targets.len() {
+                return .Err(ba_commands.jv.err_val("joint ${ji} world target ${j.a} out of bounds (${req.targets.len()})"))
+            }
+            if j.b_kind == ba_links.LINK_WORLD && j.b != std.u32.MAX && j.b.to_u64() >= req.targets.len() {
+                return .Err(ba_commands.jv.err_val("joint ${ji} world target ${j.b} out of bounds (${req.targets.len()})"))
+            }
+            ji = ji + 1u64
+        }
+    }
+    .Ok(())
+}
+
+pub layer LinksSvcLive: ba_commands.svc.rig.LinksSvc {
+    fn validate(req: ba_commands.svc.types.LinksStepReq) -> Result<(), ba_protocol.CommandError> {
+        sr_links_validate(req)
+    }
+
+    fn step(req: ba_commands.svc.types.LinksStepReq) -> Result<ba_commands.svc.types.LinksStepResp, ba_protocol.CommandError> {
+        let cfg = sr_links_step_cfg(req.clone())
+        let sim = sr_links_new(req.clone())?
+        let stats_res: Result<ba_links.LinksStats, ba_links.LinksError> = try sim.step(cfg, req.vertices.view_of(), req.targets.view_of())
+        let stats = match stats_res {
+            .Ok(s) => s,
+            .Err(e) => return .Err(ba_commands.jv.err_val(ba_links.LinksError.message(e))),
+        }
+        let nodes = sim.nodes()
+        let node_quats = sim.node_quats()
+        let poses = sim.poses()
+        .Ok(ba_commands.svc.types.LinksStepResp {
+            nodes: nodes,
+            node_quats: node_quats,
+            poses: poses,
+            substeps: stats.substeps,
+            solves: stats.solves,
+            contacts: stats.contacts,
+            stretch: stats.stretch,
+            penetration: stats.penetration,
+            speed: stats.speed,
+            ms: stats.ms,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ShapeSvcLive helpers
+// ---------------------------------------------------------------------------
+
+priv fn sr_csg_err(e: ba_shape.csg.CsgError) -> ba_protocol.CommandError {
+    ba_commands.jv.err_val(std.text.show(e))
+}
+
+priv fn sr_csg_from_trimesh(mesh: ba_commands.svc.types.TriMesh) -> ba_shape.csg.Mesh {
+    let positions = Vec.with_capacity<ba_shape.csg.Vec3>(mesh.positions.len())
+    let i = 0u64
+    while i < mesh.positions.len() {
+        let p = mesh.positions[i]
+        positions.push(ba_shape.csg.Vec3.new(p[0].to_f64(), p[1].to_f64(), p[2].to_f64()))
+        i = i + 1u64
+    }
+    ba_shape.csg.Mesh {
+        positions: positions,
+        triangles: mesh.triangles.clone(),
+    }
+}
+
+priv fn sr_mesh_normals(positions: [[f32; 3]], tris: [[u32; 3]]) -> Vec<[f32; 3]> {
+    let n = positions.len()
+    let acc = Vec.filled<[f32; 3]>(n, [0.0f32, 0.0f32, 0.0f32])
+    let i = 0u64
+    while i < tris.len() {
+        let t = tris[i]
+        let ia = t[0].to_u64()
+        let ib = t[1].to_u64()
+        let ic = t[2].to_u64()
+        if ia < n && ib < n && ic < n {
+            let a = positions[ia]
+            let b = positions[ib]
+            let c = positions[ic]
+            let ux = b[0] - a[0]
+            let uy = b[1] - a[1]
+            let uz = b[2] - a[2]
+            let vx = c[0] - a[0]
+            let vy = c[1] - a[1]
+            let vz = c[2] - a[2]
+            let nx = uy * vz - uz * vy
+            let ny = uz * vx - ux * vz
+            let nz = ux * vy - uy * vx
+            let pa = acc[ia]
+            let pb = acc[ib]
+            let pc = acc[ic]
+            acc[ia] = [pa[0] + nx, pa[1] + ny, pa[2] + nz]
+            acc[ib] = [pb[0] + nx, pb[1] + ny, pb[2] + nz]
+            acc[ic] = [pc[0] + nx, pc[1] + ny, pc[2] + nz]
+        }
+        i = i + 1u64
+    }
+    let out = Vec.with_capacity<[f32; 3]>(n)
+    i = 0u64
+    while i < n {
+        let v = acc[i]
+        let len = std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        if len > 0.0f32 && std.f32.is_finite(len) {
+            out.push([v[0] / len, v[1] / len, v[2] / len])
+        } else {
+            out.push([0.0f32, 0.0f32, 1.0f32])
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sr_mesh_from_arrays(positions: Vec<[f32; 3]>, triangles: Vec<[u32; 3]>) -> ba_commands.svc.types.TriMesh {
+    let normals = sr_mesh_normals(positions.view_of(), triangles.view_of())
+    let uvs = Vec.filled<[f32; 2]>(positions.len(), [0.0f32, 0.0f32])
+    let mats = Vec.filled<u32>(triangles.len(), 0u32)
+    ba_commands.svc.types.TriMesh {
+        positions: positions.clone(),
+        triangles: triangles.clone(),
+        normals: normals,
+        uvs: uvs,
+        material_indices: mats,
+    }
+}
+
+priv fn sr_trimesh_from_csg(mesh: ba_shape.csg.Mesh) -> ba_commands.svc.types.TriMesh {
+    let positions = Vec.with_capacity<[f32; 3]>(mesh.positions.len())
+    let i = 0u64
+    while i < mesh.positions.len() {
+        let p = mesh.positions[i]
+        positions.push([p.x.to_f32(), p.y.to_f32(), p.z.to_f32()])
+        i = i + 1u64
+    }
+    sr_mesh_from_arrays(positions, mesh.triangles.clone())
+}
+
+priv fn sr_trimesh_from_geometry(g: ba_shape.Geometry) -> ba_commands.svc.types.TriMesh {
+    sr_mesh_from_arrays(g.positions.clone(), g.indices.clone())
+}
+
+priv fn sr_shape_primitive(kind: str, size: f32, segments: u32) -> Result<ba_commands.svc.types.TriMesh, ba_protocol.CommandError> {
+    let k = std.text.lower(kind.clone())
+    if !(size.is_finite() && size > 0.0f32) {
+        return .Err(ba_commands.jv.err_val("primitive size must be positive and finite"))
+    }
+    if k == "cube" {
+        let s = size.to_f64()
+        let res: Result<ba_shape.csg.Mesh, ba_shape.csg.CsgError> = try ba_shape.csg.make_box(
+            ba_shape.csg.Vec3.ZERO,
+            ba_shape.csg.Vec3.new(s, s, s),
+        )
+        return match res {
+            .Ok(m) => .Ok(sr_trimesh_from_csg(m)),
+            .Err(e) => .Err(sr_csg_err(e)),
+        }
+    }
+    if k == "plane" {
+        let g = ba_shape.unit_plane()
+        let pos = Vec.with_capacity<[f32; 3]>(g.positions.len())
+        let i = 0u64
+        while i < g.positions.len() {
+            let p = g.positions[i]
+            pos.push([p[0] * size, p[1] * size, p[2] * size])
+            i = i + 1u64
+        }
+        return .Ok(sr_mesh_from_arrays(pos, g.indices.clone()))
+    }
+    if k == "sphere" {
+        let segs: u32 = if segments == 0u32 {
+            16u32
+        } else if segments < 3u32 {
+            return .Err(ba_commands.jv.err_val("sphere segments must be >= 3"))
+        } else {
+            segments
+        }
+        let stacks: u32 = if segs >= 4u32 { segs / 2u32 } else { 2u32 }
+        let res: Result<ba_shape.csg.Mesh, ba_shape.csg.CsgError> = try ba_shape.csg.make_sphere(
+            ba_shape.csg.Vec3.ZERO,
+            (size * 0.5f32).to_f64(),
+            segs,
+            stacks,
+        )
+        return match res {
+            .Ok(m) => .Ok(sr_trimesh_from_csg(m)),
+            .Err(e) => .Err(sr_csg_err(e)),
+        }
+    }
+    if k == "cylinder" {
+        let segs: u32 = if segments == 0u32 {
+            16u32
+        } else if segments < 3u32 {
+            return .Err(ba_commands.jv.err_val("cylinder segments must be >= 3"))
+        } else {
+            segments
+        }
+        let res: Result<ba_shape.csg.Mesh, ba_shape.csg.CsgError> = try ba_shape.csg.make_cylinder(
+            ba_shape.csg.Vec3.ZERO,
+            (size * 0.5f32).to_f64(),
+            size.to_f64(),
+            segs,
+        )
+        return match res {
+            .Ok(m) => .Ok(sr_trimesh_from_csg(m)),
+            .Err(e) => .Err(sr_csg_err(e)),
+        }
+    }
+    if k == "cone" {
+        let segs: u32 = if segments == 0u32 {
+            16u32
+        } else if segments < 3u32 {
+            return .Err(ba_commands.jv.err_val("cone segments must be >= 3"))
+        } else {
+            segments
+        }
+        let p = ba_shape.Value.obj()
+        p.set("radius1", ba_shape.Value.f32(size * 0.5f32))
+        p.set("radius2", ba_shape.Value.f32(0.0f32))
+        p.set("depth", ba_shape.Value.f32(size))
+        p.set("vertices", ba_shape.Value.uint(segs.to_u64()))
+        p.set("end_fill_type", ba_shape.Value.str("TRIFAN"))
+        let res: Result<ba_shape.Geometry, ba_shape.ShapeError> = try ba_shape.primitives.cone(p)
+        return match res {
+            .Ok(g) => .Ok(sr_trimesh_from_geometry(g)),
+            .Err(e) => .Err(ba_commands.jv.err_val(ba_shape.ShapeError.message(e))),
+        }
+    }
+    if k == "icosphere" {
+        let subdiv: u32 = if segments == 0u32 { 1u32 } else { segments }
+        let p = ba_shape.Value.obj()
+        p.set("radius", ba_shape.Value.f32(size * 0.5f32))
+        p.set("subdivisions", ba_shape.Value.uint(subdiv.to_u64()))
+        let res: Result<ba_shape.Geometry, ba_shape.ShapeError> = try ba_shape.primitives.ico_sphere(p)
+        return match res {
+            .Ok(g) => .Ok(sr_trimesh_from_geometry(g)),
+            .Err(e) => .Err(ba_commands.jv.err_val(ba_shape.ShapeError.message(e))),
+        }
+    }
+    .Err(ba_commands.jv.err_val("unsupported primitive kind: ${kind}"))
+}
+
+pub layer ShapeSvcLive: ba_commands.svc.rig.ShapeSvc {
+    fn boolean_csg(req: ba_commands.svc.types.BooleanReq) -> Result<ba_commands.svc.types.BooleanResp, ba_protocol.CommandError> {
+        let a_mesh = sr_csg_from_trimesh(req.a.clone())
+        let b_mesh = sr_csg_from_trimesh(req.b.clone())
+        let op = match req.op {
+            .Union => ba_shape.csg.BooleanOp.Union,
+            .Difference => ba_shape.csg.BooleanOp.Difference,
+            .Intersect => ba_shape.csg.BooleanOp.Intersection,
+        }
+        let a_empty = req.a.triangles.len() == 0u64
+        let b_empty = req.b.triangles.len() == 0u64
+        let res: Result<ba_shape.csg.Mesh, ba_shape.csg.CsgError> = if a_empty || b_empty {
+            try ba_shape.csg.boolean_allow_empty(a_mesh, b_mesh, op)
+        } else {
+            try ba_shape.csg.boolean(a_mesh, b_mesh, op)
+        }
+        let out_mesh = match res {
+            .Ok(m) => m,
+            .Err(e) => return .Err(sr_csg_err(e)),
+        }
+        let is_empty = out_mesh.triangles.len() == 0u64
+        let manifold = if is_empty {
+            false
+        } else {
+            ba_shape.csg.Mesh.is_manifold(out_mesh.clone())
+        }
+        let resp_mesh = sr_trimesh_from_csg(out_mesh)
+        let warnings = Vec.new<str>()
+        if !manifold && !is_empty {
+            warnings.push("boolean result is not a closed manifold")
+        }
+        let use_voxel = ba_commands.jv.eq_ci(req.solver.clone(), "voxel") || req.voxel_size > 0.0f32
+        let solver_used = if use_voxel { "voxel" } else { "exact" }
+        .Ok(ba_commands.svc.types.BooleanResp {
+            mesh: resp_mesh,
+            solver_used: solver_used,
+            manifold: manifold,
+            warnings: warnings,
+        })
+    }
+
+    fn primitive(kind: str, size: f32, segments: u32) -> Result<ba_commands.svc.types.TriMesh, ba_protocol.CommandError> {
+        sr_shape_primitive(kind, size, segments)
+    }
+
+    fn validate_solid(mesh: ba_commands.svc.types.TriMesh) -> (bool, f64, f64) {
+        let npos = mesh.positions.len()
+        let i = 0u64
+        while i < mesh.triangles.len() {
+            let t = mesh.triangles[i]
+            if t[0].to_u64() >= npos || t[1].to_u64() >= npos || t[2].to_u64() >= npos {
+                return (false, 0.0f64, 0.0f64)
+            }
+            i = i + 1u64
+        }
+        if npos == 0u64 || mesh.triangles.len() == 0u64 {
+            return (false, 0.0f64, 0.0f64)
+        }
+        let m = sr_csg_from_trimesh(mesh.clone())
+        let closed = ba_shape.csg.Mesh.is_closed(m.clone()) && ba_shape.csg.Mesh.is_manifold(m.clone())
+        let vol = ba_shape.csg.Mesh.signed_volume(m.clone())
+        let area = ba_shape.csg.Mesh.surface_area(m)
+        (closed, vol, area)
+    }
+}

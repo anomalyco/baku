@@ -1,0 +1,899 @@
+namespace ba_snow_gpu
+
+// BSNOW002 (.bsnow) framing: zstd-compressed inline/deduplicated V2 frames,
+// content-addressed chunks, cache frame IO, heap accounting, and the bounded
+// dedup-aware CacheWriter. Mirrors the V2 half of
+// crates/ba-snow-gpu/src/cache.rs.
+
+priv const cv2_VERSION_V2: u32 = 2u32
+priv const cv2_FLAG_DEDUP: u32 = 1u32
+priv const cv2_V2_HEADER_SIZE: u64 = 160u64
+priv const cv2_DEFAULT_MAX_IN_FLIGHT_FRAMES: u64 = 3u64
+priv const cv2_DEFAULT_MAX_IN_FLIGHT_BYTES: u64 = 536870912u64
+
+// ---------------------------------------------------------------------------
+// Small checked-arithmetic / byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn cv2_add_geom(a: u64, b: u64, msg: str) -> u64 fails { SnowError } {
+    if a > std.u64.MAX - b {
+        fail err_geom(msg)
+    }
+    a + b
+}
+
+priv fn cv2_mul_geom(a: u64, b: u64, msg: str) -> u64 fails { SnowError } {
+    if a != 0u64 && b > std.u64.MAX / a {
+        fail err_geom(msg)
+    }
+    a * b
+}
+
+priv fn cv2_add_corrupt(a: u64, b: u64, msg: str) -> u64 fails { SnowError } {
+    if a > std.u64.MAX - b {
+        fail err_corrupt(msg)
+    }
+    a + b
+}
+
+priv fn cv2_to_u32_geom(v: u64, msg: str) -> u32 fails { SnowError } {
+    if v > std.u32.MAX.to_u64() {
+        fail err_geom(msg)
+    }
+    v.to_u32()
+}
+
+priv fn cv2_read_u32(bs: [u8], off: u64, msg: str) -> u32 fails { SnowError } {
+    if off > bs.len() || bs.len() - off < 4u64 {
+        fail err_corrupt(msg)
+    }
+    std.bytes.load_u32_le(bs, off)
+}
+
+priv fn cv2_read_u64(bs: [u8], off: u64, msg: str) -> u64 fails { SnowError } {
+    if off > bs.len() || bs.len() - off < 8u64 {
+        fail err_corrupt(msg)
+    }
+    std.bytes.load_u64_le(bs, off)
+}
+
+priv fn cv2_has_magic(bs: [u8], magic: [u8; 8]) -> bool {
+    if bs.len() < 8u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if bs[i] != magic[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// V2 header / chunk tables
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct cv2_V2Header {
+    priv flags: u32,
+    priv chunk_count: u64,
+    priv raw_len: u64,
+}
+
+priv fn cv2_parse_v2_header(bytes: [u8]) -> cv2_V2Header fails { SnowError } {
+    if bytes.len() < cv2_V2_HEADER_SIZE {
+        fail err_corrupt("truncated BSNOW002 header")
+    }
+    let version: u32 = cv2_read_u32(bytes, 8u64, "truncated BSNOW002 header")?
+    if version != cv2_VERSION_V2 {
+        fail err_corrupt("unsupported BSNOW002 version ${version}")
+    }
+    let flags: u32 = cv2_read_u32(bytes, 12u64, "truncated BSNOW002 header")?
+    if (flags & 0xffff_fffeu32) != 0u32 {
+        fail err_corrupt("unknown BSNOW002 flags")
+    }
+    let frame: u32 = cv2_read_u32(bytes, 16u64, "truncated BSNOW002 header")?
+    let chunk_count: u64 = cv2_read_u32(bytes, 20u64, "truncated BSNOW002 header")?.to_u64()
+    let raw_len: u64 = cv2_read_u64(bytes, 24u64, "truncated BSNOW002 header")?
+    let v1_hdr: CacheHeader = CacheHeader.parse(bytes[32u64..cv2_V2_HEADER_SIZE])?
+    if v1_hdr.frame != frame {
+        fail err_corrupt("BSNOW002 frame header mismatch")
+    }
+    cv1_validate_header_layout(v1_hdr, raw_len)?
+    cv2_V2Header {
+        flags: flags,
+        chunk_count: chunk_count,
+        raw_len: raw_len,
+    }
+}
+
+priv fn cv2_parse_dedup_table(
+    bytes: [u8],
+    chunk_count: u64,
+    raw_len: u64,
+) -> Vec<([u8; 32], u64)> fails { SnowError } {
+    if bytes.len() < cv2_V2_HEADER_SIZE
+        || chunk_count > (bytes.len() - cv2_V2_HEADER_SIZE) / 36u64 {
+        fail err_corrupt("BSNOW002 chunk table length mismatch")
+    }
+    if chunk_count > (std.u64.MAX - cv2_V2_HEADER_SIZE) / 36u64 {
+        fail err_corrupt("BSNOW002 chunk table length mismatch")
+    }
+    let table_len: u64 = chunk_count * 36u64
+    if cv2_V2_HEADER_SIZE + table_len != bytes.len() {
+        fail err_corrupt("BSNOW002 chunk table length mismatch")
+    }
+    let records: Vec<([u8; 32], u64)> = Vec.with_capacity<([u8; 32], u64)>(chunk_count)
+    let total: u64 = HEADER_SIZE
+    let off: u64 = cv2_V2_HEADER_SIZE
+    let i: u64 = 0u64
+    while i < chunk_count {
+        let hash: [u8; 32] = [0u8; 32]
+        let hi: u64 = 0u64
+        while hi < 32u64 {
+            hash[hi] = bytes[off + hi]
+            hi += 1u64
+        }
+        let len: u64 = std.bytes.load_u32_le(bytes, off + 32u64).to_u64()
+        total = cv2_add_corrupt(total, len, "BSNOW002 payload overflow")?
+        records.push((hash, len))
+        off += 36u64
+        i += 1u64
+    }
+    if total != raw_len {
+        fail err_corrupt("BSNOW002 chunk lengths do not sum to raw_len")
+    }
+    records
+}
+
+// ---------------------------------------------------------------------------
+// Chunk compression / decompression
+// ---------------------------------------------------------------------------
+
+priv fn cv2_compress_chunk(raw: [u8]) -> (u8, Vec<u8>) {
+    if raw.len() < 64u64 {
+        return (V2_CODEC_RAW, raw.to_vec())
+    }
+    let compressed: Vec<u8> = std.compress.zstd.compress(raw)
+    if compressed.len() < raw.len() {
+        (V2_CODEC_ZSTD, compressed)
+    } else {
+        (V2_CODEC_RAW, raw.to_vec())
+    }
+}
+
+priv fn cv2_validate_chunk_header(
+    codec: u8,
+    stored: [u8],
+    raw_chunk_len: u64,
+) fails { SnowError } {
+    if !cache_is_valid_chunk_codec(codec) {
+        fail err_corrupt("unknown BSNOW002 chunk codec")
+    }
+    if codec == V2_CODEC_RAW {
+        if stored.len() != raw_chunk_len {
+            fail err_corrupt("BSNOW002 raw chunk length mismatch")
+        }
+    }
+    if codec == V2_CODEC_ZSTD {
+        let info: std.compress.zstd.FrameHeaderInfo = std.compress.zstd.inspect_frame_header(stored) catch {
+            _e => fail err_corrupt("invalid BSNOW002 zstd chunk")
+        }
+        if info.content_size is .Some(cs) {
+            if cs != raw_chunk_len {
+                fail err_corrupt("BSNOW002 zstd chunk length mismatch")
+            }
+        }
+    }
+}
+
+priv fn cv2_decompress_chunk(
+    codec: u8,
+    stored: [u8],
+    expected_len: u64,
+) -> Vec<u8> fails { SnowError } {
+    cv2_validate_chunk_header(codec, stored, expected_len)?
+    if codec == V2_CODEC_RAW {
+        return stored.to_vec()
+    }
+    if codec == V2_CODEC_ZSTD {
+        let opts: std.compress.zstd.DecodeOptions = std.compress.zstd.DecodeOptions {
+            max_out: expected_len,
+            max_window: std.compress.zstd.MAX_DECODE_WINDOW,
+            reject_large_window: false,
+        }
+        let dec: std.compress.zstd.Decoder = std.compress.zstd.Decoder.with_options(opts)
+        let out: Vec<u8> = Vec.new<u8>()
+        let _ = std.compress.zstd.Decoder.push(mut dec, stored, mut out) catch {
+            _e => fail err_corrupt("invalid BSNOW002 zstd chunk")
+        }
+        let _fin = std.compress.zstd.Decoder.finish(move dec, mut out) catch {
+            _e => fail err_corrupt("corrupt BSNOW002 zstd chunk")
+        }
+        if out.len() < expected_len {
+            fail err_corrupt("truncated BSNOW002 zstd chunk")
+        }
+        if out.len() > expected_len {
+            fail err_corrupt("BSNOW002 zstd chunk exceeds expected length")
+        }
+        return out
+    }
+    fail err_corrupt("unknown BSNOW002 chunk codec ${codec}")
+}
+
+// ---------------------------------------------------------------------------
+// Public V2 codec / names / chunk helpers
+// ---------------------------------------------------------------------------
+
+/// Format a cache frame filename as `snow_000000.bsnow` (zero-padded to 6 digits).
+pub fn cache_frame_name(frame: u32) -> str {
+    let dec: str = "${frame}"
+    let pad: u64 = if dec.len() < 6u64 { 6u64 - dec.len() } else { 0u64 }
+    let out: str = "snow_"
+    let i: u64 = 0u64
+    while i < pad {
+        out.push("0")
+        i += 1u64
+    }
+    out.push(dec)
+    out.push(".bsnow")
+    out
+}
+
+/// Return the `.bchk` filename for a 32-byte BSNOW002 content-addressed chunk hash.
+pub fn cache_chunk_file_name(hash: [u8; 32]) -> str {
+    let hex: str = std.enc.hex_32(hash)
+    "${hex}.bchk"
+}
+
+/// Return true when `byte` is a valid leading codec tag of a `.bchk` chunk blob.
+pub fn cache_is_valid_chunk_codec(byte: u8) -> bool {
+    byte == V2_CODEC_RAW || byte == V2_CODEC_ZSTD
+}
+
+/// Encode a self-contained, zstd-compressed BSNOW002 frame (inline chunks).
+pub fn cache_encode_v2(frame: SnowFrame) -> Vec<u8> fails { SnowError } {
+    let v1: Vec<u8> = cv1_encode(frame)?
+    let hdr: CacheHeader = CacheHeader.parse_full(v1.view_of())?
+    let ranges: Vec<(u64, u64)> = cv1_chunk_spans(v1.view_of(), hdr)
+    let chunk_count: u32 = cv2_to_u32_geom(ranges.len(), "too many BSNOW002 chunks")?
+    let raw_len: u64 = v1.len()
+    let compressed: Vec<(u32, u8, Vec<u8>)> = Vec.with_capacity<(u32, u8, Vec<u8>)>(ranges.len())
+    let i: u64 = 0u64
+    while i < ranges.len() {
+        let start: u64 = ranges[i].0
+        let end: u64 = ranges[i].1
+        let slice: [u8] = v1.view_of()[start..end]
+        let (codec, data) = cv2_compress_chunk(slice)
+        compressed.push((slice.len().to_u32(), codec, data))
+        i += 1u64
+    }
+    let payload_len: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < compressed.len() {
+        let item_len: u64 = cv2_add_geom(12u64, compressed[pi].2.len(), "snow frame exceeds format limits")?
+        payload_len = cv2_add_geom(payload_len, item_len, "snow frame exceeds format limits")?
+        pi += 1u64
+    }
+    let cap: u64 = cv2_add_geom(cv2_V2_HEADER_SIZE, payload_len, "snow frame exceeds format limits")?
+    let out: Vec<u8> = Vec.with_capacity<u8>(cap)
+    cv2_write_v2_header(mut out, 0u32, hdr.frame, chunk_count, raw_len, v1.view_of()[0u64..HEADER_SIZE])
+    let ci: u64 = 0u64
+    while ci < compressed.len() {
+        let stored_len: u32 = cv2_to_u32_geom(compressed[ci].2.len(), "BSNOW002 chunk length overflow")?
+        out.push_u32_le(compressed[ci].0)
+        out.push_u32_le(stored_len)
+        out.push_u32_le(compressed[ci].1.to_u32())
+        out.push_bytes(compressed[ci].2.view_of())
+        ci += 1u64
+    }
+    out
+}
+
+priv fn cv2_write_v2_header(
+    mut out: Vec<u8>,
+    flags: u32,
+    frame: u32,
+    chunk_count: u32,
+    raw_len: u64,
+    v1_header: [u8],
+) {
+    out.push_bytes(MAGIC_V2)
+    out.push_u32_le(cv2_VERSION_V2)
+    out.push_u32_le(flags)
+    out.push_u32_le(frame)
+    out.push_u32_le(chunk_count)
+    out.push_u64_le(raw_len)
+    out.push_bytes(v1_header)
+}
+
+priv fn cv2_decode_inline(bytes: [u8], hdr: cv2_V2Header) -> SnowFrame fails { SnowError } {
+    let chunk_count: u64 = hdr.chunk_count
+    if bytes.len() < cv2_V2_HEADER_SIZE
+        || chunk_count > (bytes.len() - cv2_V2_HEADER_SIZE) / 12u64 {
+        fail err_corrupt("truncated BSNOW002 inline chunk table")
+    }
+    let slices: Vec<(u8, u64, u64, u64)> = Vec.with_capacity<(u8, u64, u64, u64)>(chunk_count)
+    let total: u64 = HEADER_SIZE
+    let off: u64 = cv2_V2_HEADER_SIZE
+    let i: u64 = 0u64
+    while i < chunk_count {
+        let raw_chunk_len: u64 = cv2_read_u32(bytes, off, "truncated snow data")?.to_u64()
+        let off4: u64 = cv2_add_corrupt(off, 4u64, "BSNOW002 offset overflow")?
+        let stored_len: u64 = cv2_read_u32(bytes, off4, "truncated snow data")?.to_u64()
+        let off8: u64 = cv2_add_corrupt(off, 8u64, "BSNOW002 offset overflow")?
+        let codec_u32: u32 = cv2_read_u32(bytes, off8, "truncated snow data")?
+        if codec_u32 > 255u32 {
+            fail err_corrupt("unknown BSNOW002 chunk codec")
+        }
+        let codec: u8 = codec_u32.to_u8()
+        let data_start: u64 = cv2_add_corrupt(off, 12u64, "BSNOW002 offset overflow")?
+        let data_end: u64 = cv2_add_corrupt(data_start, stored_len, "BSNOW002 offset overflow")?
+        if data_end > bytes.len() {
+            fail err_corrupt("truncated BSNOW002 inline chunk")
+        }
+        let stored: [u8] = bytes[data_start..data_end]
+        cv2_validate_chunk_header(codec, stored, raw_chunk_len)?
+        total = cv2_add_corrupt(total, raw_chunk_len, "BSNOW002 payload overflow")?
+        slices.push((codec, raw_chunk_len, data_start, data_end))
+        off = data_end
+        i += 1u64
+    }
+    if off != bytes.len() || total != hdr.raw_len {
+        fail err_corrupt("BSNOW002 inline chunk length mismatch")
+    }
+    let hint: u64 = std.num.min(
+        hdr.raw_len,
+        bytes.len().saturating_mul(8u64).saturating_add(HEADER_SIZE),
+    )
+    let v1: Vec<u8> = Vec.with_capacity<u8>(hint)
+    v1.push_bytes(bytes[32u64..cv2_V2_HEADER_SIZE])
+    let si: u64 = 0u64
+    while si < slices.len() {
+        let codec: u8 = slices[si].0
+        let raw_chunk_len: u64 = slices[si].1
+        let ds: u64 = slices[si].2
+        let de: u64 = slices[si].3
+        let stored: [u8] = bytes[ds..de]
+        let chunk: Vec<u8> = cv2_decompress_chunk(codec, stored, raw_chunk_len)?
+        v1.push_bytes(chunk.view_of())
+        si += 1u64
+    }
+    if v1.len() != hdr.raw_len {
+        fail err_corrupt("BSNOW002 inline chunk length mismatch")
+    }
+    cv1_decode(v1.view_of())?
+}
+
+priv fn cv2_decode_dedup_from_records(
+    bytes: [u8],
+    hdr: cv2_V2Header,
+    records: Vec<([u8; 32], u64)>,
+    blobs: Vec<Vec<u8>>,
+) -> SnowFrame fails { SnowError } {
+    if blobs.len() != records.len() {
+        fail err_corrupt("missing BSNOW002 chunk blob")
+    }
+    let i: u64 = 0u64
+    while i < records.len() {
+        let len: u64 = records[i].1
+        let bv: [u8] = blobs[i].view_of()
+        if bv.len() == 0u64 {
+            fail err_corrupt("empty BSNOW002 chunk blob")
+        }
+        let codec: u8 = bv[0u64]
+        let stored: [u8] = bv[1u64..bv.len()]
+        cv2_validate_chunk_header(codec, stored, len)?
+        i += 1u64
+    }
+    let hint: u64 = std.num.min(
+        hdr.raw_len,
+        bytes.len().saturating_mul(8u64).saturating_add(HEADER_SIZE),
+    )
+    let v1: Vec<u8> = Vec.with_capacity<u8>(hint)
+    v1.push_bytes(bytes[32u64..cv2_V2_HEADER_SIZE])
+    let di: u64 = 0u64
+    while di < records.len() {
+        let len: u64 = records[di].1
+        let bv: [u8] = blobs[di].view_of()
+        let codec: u8 = bv[0u64]
+        let stored: [u8] = bv[1u64..bv.len()]
+        let chunk: Vec<u8> = cv2_decompress_chunk(codec, stored, len)?
+        v1.push_bytes(chunk.view_of())
+        di += 1u64
+    }
+    if v1.len() != hdr.raw_len {
+        fail err_corrupt("BSNOW002 payload overflow")
+    }
+    cv1_decode(v1.view_of())?
+}
+
+/// Decode a self-contained BSNOW002 frame; rejects BSNOW001 and dedup frames.
+pub fn cache_decode(bytes: [u8]) -> SnowFrame fails { SnowError } {
+    if !cv2_has_magic(bytes, MAGIC_V2) {
+        fail err_corrupt("bad .bsnow magic (expected BSNOW002)")
+    }
+    let hdr: cv2_V2Header = cv2_parse_v2_header(bytes)?
+    if (hdr.flags & cv2_FLAG_DEDUP) != 0u32 {
+        fail err_corrupt("deduplicated BSNOW002 frame requires a cache directory")
+    }
+    cv2_decode_inline(bytes, hdr)?
+}
+
+/// Return the external .bchk chunk hashes referenced by a BSNOW002 frame.
+pub fn cache_referenced_chunks(bytes: [u8]) -> Vec<[u8; 32]> fails { SnowError } {
+    if !cv2_has_magic(bytes, MAGIC_V2) {
+        fail err_corrupt("bad .bsnow magic (expected BSNOW002)")
+    }
+    let hdr: cv2_V2Header = cv2_parse_v2_header(bytes)?
+    if (hdr.flags & cv2_FLAG_DEDUP) == 0u32 {
+        return Vec.new<[u8; 32]>()
+    }
+    if bytes.len() < cv2_V2_HEADER_SIZE
+        || hdr.chunk_count > (bytes.len() - cv2_V2_HEADER_SIZE) / 36u64 {
+        fail err_corrupt("BSNOW002 chunk table length mismatch")
+    }
+    let records: Vec<([u8; 32], u64)> = cv2_parse_dedup_table(bytes, hdr.chunk_count, hdr.raw_len)?
+    let out: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(records.len())
+    let i: u64 = 0u64
+    while i < records.len() {
+        out.push(records[i].0)
+        i += 1u64
+    }
+    out
+}
+
+/// Decode a BSNOW002 frame using a caller-supplied chunk lookup.
+pub fn cache_decode_with_chunks(
+    bytes: [u8],
+    load: ([u8; 32]) -> Vec<u8> fails E,
+) -> SnowFrame fails { SnowError, E } {
+    if !cv2_has_magic(bytes, MAGIC_V2) {
+        fail err_corrupt("bad .bsnow magic (expected BSNOW002)")
+    }
+    let hdr: cv2_V2Header = cv2_parse_v2_header(bytes)?
+    if (hdr.flags & cv2_FLAG_DEDUP) != 0u32 {
+        let records: Vec<([u8; 32], u64)> = cv2_parse_dedup_table(bytes, hdr.chunk_count, hdr.raw_len)?
+        let blobs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(records.len())
+        let i: u64 = 0u64
+        while i < records.len() {
+            let hash: [u8; 32] = records[i].0
+            let blob: Vec<u8> = load(hash)?
+            blobs.push(blob)
+            i += 1u64
+        }
+        return cv2_decode_dedup_from_records(bytes, hdr, records, blobs)?
+    }
+    cv2_decode_inline(bytes, hdr)?
+}
+
+/// Decode a BSNOW002 frame using a map keyed by chunk hex or `.bchk` filename.
+pub fn cache_decode_with_chunk_map(
+    bytes: [u8],
+    chunks: Map<str, Vec<u8>>,
+) -> SnowFrame fails { SnowError } {
+    if !cv2_has_magic(bytes, MAGIC_V2) {
+        fail err_corrupt("bad .bsnow magic (expected BSNOW002)")
+    }
+    let hdr: cv2_V2Header = cv2_parse_v2_header(bytes)?
+    if (hdr.flags & cv2_FLAG_DEDUP) != 0u32 {
+        let records: Vec<([u8; 32], u64)> = cv2_parse_dedup_table(bytes, hdr.chunk_count, hdr.raw_len)?
+        let blobs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(records.len())
+        let i: u64 = 0u64
+        while i < records.len() {
+            let hash: [u8; 32] = records[i].0
+            let key: str = std.enc.hex_32(hash)
+            let found: Option<Vec<u8>> = chunks.lookup_str(key)
+            let blob: Vec<u8> = match found {
+                .Some(v) => v,
+                .None => {
+                    let fname: str = cache_chunk_file_name(hash)
+                    match chunks.lookup_str(fname) {
+                        .Some(v) => v,
+                        .None => fail err_corrupt("missing BSNOW002 chunk ${key}"),
+                    }
+                },
+            }
+            blobs.push(blob)
+            i += 1u64
+        }
+        return cv2_decode_dedup_from_records(bytes, hdr, records, blobs)?
+    }
+    cv2_decode_inline(bytes, hdr)?
+}
+
+// ---------------------------------------------------------------------------
+// On-disk cache IO
+// ---------------------------------------------------------------------------
+
+priv fn cv2_write_chunk_blob(
+    chunks_dir: str,
+    hash: [u8; 32],
+    raw: [u8],
+) needs { std.sys.Fs } fails { SnowError } {
+    let name: str = cache_chunk_file_name(hash)
+    let path: str = path_join(chunks_dir, name)
+    let exists_file: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if exists_file {
+        return
+    }
+    let (codec, data) = cv2_compress_chunk(raw)
+    let blob: Vec<u8> = Vec.with_capacity<u8>(1u64 + data.len())
+    blob.push(codec)
+    blob.push_bytes(data.view_of())
+    std.sys.Fs.write_atomic(path, blob.view_of()) catch {
+        e => fail err_io(e)
+    }
+}
+
+priv fn cv2_encode_v2_dedup_with_known(
+    dir: str,
+    frame: SnowFrame,
+    known: Set<str>,
+    have_known: bool,
+) -> (Vec<u8>, Vec<[u8; 32]>) needs { std.sys.Fs } fails { SnowError } {
+    let v1: Vec<u8> = cv1_encode(frame)?
+    let hdr: CacheHeader = CacheHeader.parse_full(v1.view_of())?
+    let ranges: Vec<(u64, u64)> = cv1_chunk_spans(v1.view_of(), hdr)
+    let chunk_count: u32 = cv2_to_u32_geom(ranges.len(), "too many BSNOW002 chunks")?
+    let raw_len: u64 = v1.len()
+    let chunks_dir: str = path_join(dir, CHUNK_DIR)
+    if ranges.len() != 0u64 && (!have_known || known.len() == 0u64) {
+        std.sys.Fs.make_dir_all(chunks_dir) catch {
+            e => fail err_io(e)
+        }
+    }
+    let records: Vec<([u8; 32], u32, bool)> =
+        Vec.with_capacity<([u8; 32], u32, bool)>(ranges.len())
+    let i: u64 = 0u64
+    while i < ranges.len() {
+        let start: u64 = ranges[i].0
+        let end: u64 = ranges[i].1
+        let slice: [u8] = v1.view_of()[start..end]
+        let hash: [u8; 32] = std.hash.blake3(slice)
+        let key: str = std.enc.hex_32(hash)
+        let already: bool = have_known && known.contains_str(key)
+        if !already {
+            cv2_write_chunk_blob(chunks_dir, hash, slice)?
+        }
+        let len: u32 = cv2_to_u32_geom(slice.len(), "BSNOW002 chunk length overflow")?
+        records.push((hash, len, !already))
+        i += 1u64
+    }
+    let table_len: u64 = cv2_mul_geom(records.len(), 36u64, "too many BSNOW002 chunks")?
+    let cap: u64 = cv2_add_geom(cv2_V2_HEADER_SIZE, table_len, "snow frame exceeds format limits")?
+    let out: Vec<u8> = Vec.with_capacity<u8>(cap)
+    cv2_write_v2_header(
+        mut out,
+        cv2_FLAG_DEDUP,
+        hdr.frame,
+        chunk_count,
+        raw_len,
+        v1.view_of()[0u64..HEADER_SIZE],
+    )
+    let added: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(records.len())
+    let ri: u64 = 0u64
+    while ri < records.len() {
+        let hash: [u8; 32] = records[ri].0
+        let len: u32 = records[ri].1
+        let is_new: bool = records[ri].2
+        out.push_bytes(hash)
+        out.push_u32_le(len)
+        if is_new && have_known {
+            added.push(hash)
+        }
+        ri += 1u64
+    }
+    (out, added)
+}
+
+priv fn cv2_write_frame_impl(
+    dir: str,
+    frame: SnowFrame,
+    known: Set<str>,
+    have_known: bool,
+) -> (str, Vec<[u8; 32]>) needs { std.sys.Fs } fails { SnowError } {
+    std.sys.Fs.make_dir_all(dir) catch {
+        e => fail err_io(e)
+    }
+    let (bytes, added) = cv2_encode_v2_dedup_with_known(dir, frame, known, have_known)?
+    let path: str = path_join(dir, cache_frame_name(frame.frame))
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        e => fail err_io(e)
+    }
+    (path, added)
+}
+
+/// Write a deduplicated BSNOW002 frame and its chunks atomically; returns the frame path.
+pub fn cache_write_frame(dir: str, frame: SnowFrame) -> str needs { std.sys.Fs } fails { SnowError } {
+    let empty: Set<str> = Set.new<str>()
+    let (path, _added) = cv2_write_frame_impl(dir, frame, empty, false)?
+    path
+}
+
+/// Fast presence check for a cached BSNOW002 frame without decoding its payload.
+pub fn cache_has_frame(dir: str, frame: u32) -> bool needs { std.sys.Fs } {
+    let path: str = path_join(dir, cache_frame_name(frame))
+    let present: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        if st.kind is std.sys.FileKind.File {
+            if st.len >= cv2_V2_HEADER_SIZE {
+                cv2_probe_magic(path)?
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    present
+}
+
+priv fn cv2_probe_magic(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let magic: Vec<u8> = std.sys.Fs.read_exact_at(fd, 0u64, 8u64)?
+    cv2_has_magic(magic.view_of(), MAGIC_V2)
+}
+
+/// Read and decode a cached BSNOW002 frame (dedup chunks resolved from `dir/chunks`).
+pub fn cache_read_frame(dir: str, frame: u32) -> SnowFrame needs { std.sys.Fs } fails { SnowError } {
+    let path: str = path_join(dir, cache_frame_name(frame))
+    let st: std.sys.Stat = std.sys.Fs.stat(path) catch {
+        e => fail err_io(e)
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail err_io(std.sys.io(std.sys.IoKind.Invalid, path))
+    }
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch {
+        e => fail err_io(e)
+    }
+    if !cv2_has_magic(bytes.view_of(), MAGIC_V2) {
+        fail err_corrupt("bad .bsnow magic (expected BSNOW002)")
+    }
+    let hdr: cv2_V2Header = cv2_parse_v2_header(bytes.view_of())?
+    if (hdr.flags & cv2_FLAG_DEDUP) != 0u32 {
+        let records: Vec<([u8; 32], u64)> =
+            cv2_parse_dedup_table(bytes.view_of(), hdr.chunk_count, hdr.raw_len)?
+        let chunks_dir: str = path_join(dir, CHUNK_DIR)
+        let blobs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(records.len())
+        let i: u64 = 0u64
+        while i < records.len() {
+            let name: str = cache_chunk_file_name(records[i].0)
+            let chunk_path: str = path_join(chunks_dir, name)
+            let cst: std.sys.Stat = std.sys.Fs.stat(chunk_path) catch {
+                e => fail err_io(e)
+            }
+            if !(cst.kind is std.sys.FileKind.File) {
+                fail err_corrupt("BSNOW002 chunk is not a regular file: ${chunk_path}")
+            }
+            let blob: Vec<u8> = std.sys.Fs.read(chunk_path) catch {
+                e => fail err_io(e)
+            }
+            blobs.push(blob)
+            i += 1u64
+        }
+        return cv2_decode_dedup_from_records(bytes.view_of(), hdr, records, blobs)?
+    }
+    cv2_decode_inline(bytes.view_of(), hdr)?
+}
+
+/// Approximate heap footprint in bytes of a SnowFrame.
+pub fn cache_frame_heap_bytes(frame: SnowFrame) -> u64 {
+    let contact_bytes: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < frame.contacts.len() {
+        let vcount: u64 = frame.contacts[ci].vertices.len()
+        let vbytes: u64 = vcount.saturating_mul(std.mem.size_of<SolidVertexContact>())
+        contact_bytes = contact_bytes.saturating_add(std.mem.size_of<SolidContactFrame>()).saturating_add(vbytes)
+        ci += 1u64
+    }
+    let total: u64 = 0u64
+    total = total.saturating_add(frame.mesh.positions.len().saturating_mul(std.mem.size_of<[f32; 3]>()))
+    total = total.saturating_add(frame.mesh.normals.len().saturating_mul(std.mem.size_of<[f32; 3]>()))
+    total = total.saturating_add(frame.mesh.surface.len().saturating_mul(std.mem.size_of<[f32; 4]>()))
+    total = total.saturating_add(frame.mesh.velocities.len().saturating_mul(std.mem.size_of<[f32; 3]>()))
+    total = total.saturating_add(frame.mesh.indices.len().saturating_mul(std.mem.size_of<u32>()))
+    total = total.saturating_add(frame.mesh.stain.len().saturating_mul(std.mem.size_of<[f32; 4]>()))
+    total = total.saturating_add(frame.mesh.glaze.len().saturating_mul(std.mem.size_of<f32>()))
+    total = total.saturating_add(frame.air.len().saturating_mul(std.mem.size_of<AirborneSnow>()))
+    total = total.saturating_add(contact_bytes)
+    total = total.saturating_add(frame.cling.len().saturating_mul(std.mem.size_of<ClingPoint>()))
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Bounded dedup-aware CacheWriter
+// ---------------------------------------------------------------------------
+
+/// Dedup-aware cache writer with bounded pending memory. Frames are written in
+/// strict FIFO submission order, and exceeding either the pending frame or
+/// pending heap-byte bound flushes the oldest buffered frames before admitting
+/// the new one (always admitting at least one frame, so max_bytes == 1 never
+/// deadlocks).
+pub linear struct CacheWriter {
+    pub known_chunks: Set<str>,
+    pub max_frames: u64,
+    pub max_bytes: u64,
+    pub pending: Vec<SnowFrame>,
+    pub pending_bytes: u64,
+    pub peak_frames: u64,
+    pub peak_bytes: u64,
+    pub first_error: Option<SnowError>,
+    pub frames_written: u64,
+    pub dir: str,
+}
+
+pub fn CacheWriter.new(dir: str) -> CacheWriter {
+    let w: CacheWriter = CacheWriter.with_limits(
+        dir,
+        cv2_DEFAULT_MAX_IN_FLIGHT_FRAMES,
+        cv2_DEFAULT_MAX_IN_FLIGHT_BYTES,
+    )
+    move w
+}
+
+pub fn CacheWriter.with_limits(dir: str, max_frames: u64, max_bytes: u64) -> CacheWriter {
+    let mf: u64 = if max_frames < 1u64 { 1u64 } else { max_frames }
+    let mb: u64 = if max_bytes < 1u64 { 1u64 } else { max_bytes }
+    CacheWriter {
+        known_chunks: Set.new<str>(),
+        max_frames: mf,
+        max_bytes: mb,
+        pending: Vec.new<SnowFrame>(),
+        pending_bytes: 0u64,
+        peak_frames: 0u64,
+        peak_bytes: 0u64,
+        first_error: .None,
+        frames_written: 0u64,
+        dir: dir.clone(),
+    }
+}
+
+pub fn CacheWriter.discard(move w: CacheWriter) {
+    let CacheWriter { .. } = move w
+}
+
+priv fn cv2_record_failure(mut w: CacheWriter, error: SnowError) {
+    if w.first_error is .None {
+        w.first_error = .Some(error.clone())
+    }
+    w.pending.clear()
+    w.pending_bytes = 0u64
+}
+
+priv fn cv2_flush_one(mut w: CacheWriter) needs { std.sys.Fs } fails { SnowError } {
+    if w.pending.len() == 0u64 {
+        return
+    }
+    let frame: SnowFrame = w.pending.remove(0u64) catch {
+        _ => fail err_corrupt("snow writer queue empty")
+    }
+    let fb: u64 = cache_frame_heap_bytes(frame)
+    let res: Result<(str, Vec<[u8; 32]>), SnowError> = try {
+        let r = cv2_write_frame_impl(w.dir, frame, w.known_chunks, true)?
+        Result.Ok { value: r }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    match res {
+        .Ok { value } => {
+            let (path, added) = value
+            let _ = path
+            let ai: u64 = 0u64
+            while ai < added.len() {
+                let key: str = std.enc.hex_32(added[ai])
+                let _ = w.known_chunks.insert(key)
+                ai += 1u64
+            }
+            w.pending_bytes = w.pending_bytes.saturating_sub(fb)
+            if w.frames_written == std.u64.MAX {
+                let overflow_err: SnowError = err_corrupt("snow frame counter overflow")
+                cv2_record_failure(mut w, overflow_err)
+                fail overflow_err
+            }
+            w.frames_written += 1u64
+        },
+        .Err { error } => {
+            cv2_record_failure(mut w, error)
+            fail error
+        },
+    }
+}
+
+pub fn CacheWriter.submit(mut w: CacheWriter, move frame: SnowFrame) needs { std.sys.Fs } fails { SnowError } {
+    if w.first_error is .Some(e) {
+        fail e.clone()
+    }
+    let bytes: u64 = cache_frame_heap_bytes(frame)
+    loop {
+        let fits_frames: bool = w.pending.len() < w.max_frames
+        let fits_bytes: bool = w.pending.len() == 0u64
+            || w.pending_bytes.saturating_add(bytes) <= w.max_bytes
+        if fits_frames && fits_bytes {
+            break
+        }
+        if w.pending.len() == 0u64 {
+            break
+        }
+        cv2_flush_one(mut w)?
+    }
+    w.pending.push(move frame)
+    w.pending_bytes = w.pending_bytes.saturating_add(bytes)
+    let count: u64 = w.pending.len()
+    if count > w.peak_frames {
+        w.peak_frames = count
+    }
+    if w.pending_bytes > w.peak_bytes {
+        w.peak_bytes = w.pending_bytes
+    }
+}
+
+pub fn CacheWriter.submit_ref(mut w: CacheWriter, frame: SnowFrame) needs { std.sys.Fs } fails { SnowError } {
+    w.submit(frame.clone())?
+}
+
+pub fn CacheWriter.check_error(w: CacheWriter) fails { SnowError } {
+    if w.first_error is .Some(e) {
+        fail e.clone()
+    }
+}
+
+pub fn CacheWriter.is_pending(w: CacheWriter, frame: u32) -> bool {
+    let i: u64 = 0u64
+    while i < w.pending.len() {
+        if w.pending[i].frame == frame {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn CacheWriter.peak_pending_frames(w: CacheWriter) -> u64 {
+    w.peak_frames
+}
+
+pub fn CacheWriter.peak_pending_bytes(w: CacheWriter) -> u64 {
+    w.peak_bytes
+}
+
+pub fn CacheWriter.peak_in_flight_frames(w: CacheWriter) -> u64 {
+    w.peak_frames
+}
+
+pub fn CacheWriter.peak_in_flight_bytes(w: CacheWriter) -> u64 {
+    w.peak_bytes
+}
+
+pub fn CacheWriter.flush(mut w: CacheWriter) needs { std.sys.Fs } fails { SnowError } {
+    if w.first_error is .Some(e) {
+        fail e.clone()
+    }
+    while w.pending.len() > 0u64 {
+        cv2_flush_one(mut w)?
+    }
+}
+
+pub fn CacheWriter.finish(move w: CacheWriter) -> u64 needs { std.sys.Fs } fails { SnowError } {
+    let flushed: Result<(), SnowError> = try {
+        w.flush()?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e }
+    }
+    let CacheWriter { frames_written, .. } = move w
+    match flushed {
+        .Ok { .. } => frames_written,
+        .Err { error } => fail error,
+    }
+}

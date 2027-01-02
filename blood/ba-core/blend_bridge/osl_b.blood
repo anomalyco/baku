@@ -1,0 +1,2403 @@
+//! Blender 5.3 OSL lexer, parser, native SVM lowerer (part B: SVM lowering).
+
+namespace ba_core.blend_bridge.osl
+
+// ---------------------------------------------------------------------------
+// Shared parser helpers
+
+pub fn assign_op(tok: Tok) -> Option<AssignOp> {
+    match tok {
+        .Assign => .Some(AssignOp.Set),
+        .PlusEq => .Some(AssignOp.Add),
+        .MinusEq => .Some(AssignOp.Sub),
+        .StarEq => .Some(AssignOp.Mul),
+        .SlashEq => .Some(AssignOp.Div),
+        _ => .None,
+    }
+}
+
+pub fn comp_index(name: str) -> Option<u64> {
+    match name {
+        "x" | "r" => .Some(0u64),
+        "y" | "g" => .Some(1u64),
+        "z" | "b" => .Some(2u64),
+        _ => .None,
+    }
+}
+
+priv fn oslb_const_f32(e: Expr) -> Option<f32> {
+    match e {
+        .Num(v) => .Some(v),
+        .Unary(op, a) => {
+            match op {
+                .Neg => {
+                    match oslb_const_f32(std.Box.view(a)) {
+                        .Some(v) => .Some(-v),
+                        .None => .None,
+                    }
+                }
+                _ => .None,
+            }
+        }
+        .Ident(n) => oslb_osl_const(n),
+        _ => .None,
+    }
+}
+
+priv fn oslb_osl_const(name: str) -> Option<f32> {
+    match name {
+        "M_PI" => .Some(std.f32.PI),
+        "M_PI_2" => .Some(std.f32.HALF_PI),
+        "M_PI_4" => .Some(std.f32.PI / 4.0f32),
+        "M_2PI" => .Some(std.f32.TAU),
+        "M_4PI" => .Some(std.f32.TAU * 2.0f32),
+        "M_1_PI" => .Some(std.f32.INV_PI),
+        "M_2_PI" => .Some(2.0f32 * std.f32.INV_PI),
+        "M_E" => .Some(std.f32.E),
+        "M_SQRT2" => .Some(std.f32.sqrt(2.0f32)),
+        "M_SQRT1_2" => .Some(1.0f32 / std.f32.sqrt(2.0f32)),
+        "M_LN2" => .Some(std.f32.ln(2.0f32)),
+        "M_LN10" => .Some(std.f32.ln(10.0f32)),
+        "FLT_MAX" => .Some(std.f32.MAX),
+        _ => .None,
+    }
+}
+
+pub fn extract_default(ty: OslType, expr: Option<Expr>) -> OslDefault {
+    let e = match expr {
+        .Some(v) => v,
+        .None => return OslDefault.None,
+    }
+    match e {
+        .Ident(n) => {
+            if n == "P" || n == "N" || n == "Ng" || n == "I" || n == "u" || n == "v" {
+                return OslDefault.Global(n.clone())
+            }
+        }
+        _ => {}
+    }
+    match ty {
+        .Float => {
+            match oslb_const_f32(e) {
+                .Some(v) => OslDefault.Float(v),
+                .None => OslDefault.None,
+            }
+        }
+        .Int => {
+            match oslb_const_f32(e) {
+                .Some(v) => OslDefault.Int(v.to_i32()),
+                .None => OslDefault.None,
+            }
+        }
+        .String => {
+            match e {
+                .Str(s) => OslDefault.String(s.clone()),
+                _ => OslDefault.None,
+            }
+        }
+        .Color | .Point | .Vector | .Normal => {
+            match e {
+                .Construct(_, args) => {
+                    let n = args.len()
+                    if n == 3u64 {
+                        let ax = match args.get_cloned(0u64) {
+                            .Some(v) => v,
+                            .None => return OslDefault.None,
+                        }
+                        let ay = match args.get_cloned(1u64) {
+                            .Some(v) => v,
+                            .None => return OslDefault.None,
+                        }
+                        let az = match args.get_cloned(2u64) {
+                            .Some(v) => v,
+                            .None => return OslDefault.None,
+                        }
+                        let vx = oslb_const_f32(ax)
+                        let vy = oslb_const_f32(ay)
+                        let vz = oslb_const_f32(az)
+                        match vx {
+                            .Some(x) => match vy {
+                                .Some(y) => match vz {
+                                    .Some(z) => OslDefault.Vec3([x, y, z]),
+                                    .None => OslDefault.None,
+                                },
+                                .None => OslDefault.None,
+                            },
+                            .None => OslDefault.None,
+                        }
+                    } else if n == 1u64 {
+                        let ax = match args.get_cloned(0u64) {
+                            .Some(v) => v,
+                            .None => return OslDefault.None,
+                        }
+                        match oslb_const_f32(ax) {
+                            .Some(v) => OslDefault.Vec3([v, v, v]),
+                            .None => OslDefault.None,
+                        }
+                    } else {
+                        match oslb_const_f32(e) {
+                            .Some(v) => OslDefault.Vec3([v, v, v]),
+                            .None => OslDefault.None,
+                        }
+                    }
+                }
+                _ => {
+                    match oslb_const_f32(e) {
+                        .Some(v) => OslDefault.Vec3([v, v, v]),
+                        .None => OslDefault.None,
+                    }
+                }
+            }
+        }
+        _ => OslDefault.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path 1: Native BSG1 Cycles SVM Lowerer
+
+priv enum Sig {
+    ConstF(f32)
+    ConstV([f32; 3])
+    /// A node output socket in the graph.
+    NodeF(u32, str)
+    NodeV(u32, str)
+    /// A linked Blender input socket (deferred sink connection).
+    InF(u64)
+    InV(u64)
+    Str(str)
+    Closure(ClosureSig)
+}
+
+priv enum ClosureSig {
+    Zero
+    Diffuse { weight: Box<Sig>, normal: Option<Box<Sig>>, roughness: Box<Sig> }
+    Glossy { weight: Box<Sig>, normal: Option<Box<Sig>>, roughness: Box<Sig>, dist: str }
+    Refraction { weight: Box<Sig>, normal: Option<Box<Sig>>, roughness: Box<Sig>, ior: Box<Sig>, dist: str }
+    Emission { color: Box<Sig>, strength: Box<Sig> }
+    Background { color: Box<Sig>, strength: Box<Sig> }
+    Transparent { weight: Box<Sig> }
+    Translucent { weight: Box<Sig>, normal: Option<Box<Sig>> }
+    Add(Box<ClosureSig>, Box<ClosureSig>)
+    Mix(Box<ClosureSig>, Box<ClosureSig>, Box<Sig>)
+    Input(u64)
+}
+
+priv struct SvmBuilder {
+    shader: OslShader
+    nodes: std.BTreeMap<u32, ba_scene_graph.ShaderNode>
+    links: Vec<ba_scene_graph.ShaderLink>
+    next_id: u32
+    sinks: Vec<(u64, u32, str, ba_scene_graph.LinkKind)>
+    geom_node: Option<u32>
+    param_sep: Option<u32>
+    call_depth: u64
+}
+
+pub fn lower_to_svm(
+    shader: OslShader,
+    in_sockets: [ba_blend.Socket],
+    out_sockets: [ba_blend.Socket],
+    linked_inputs: Set<u64>,
+    mut nodes: std.BTreeMap<u32, ba_scene_graph.ShaderNode>,
+    mut links: Vec<ba_scene_graph.ShaderLink>,
+    mut next_id: u32,
+) -> Result<LoweredScript, str> {
+    let b = SvmBuilder {
+        shader: shader.clone(),
+        nodes: nodes.clone(),
+        links: links.clone(),
+        next_id: next_id,
+        sinks: Vec.new<(u64, u32, str, ba_scene_graph.LinkKind)>(),
+        geom_node: .None,
+        param_sep: .None,
+        call_depth: 0u64,
+    }
+    let env = Map.new<str, Sig>()
+    let pi = 0u64
+    while pi < shader.params.len() {
+        let p = match shader.params.get_view(pi) {
+            .Some(v) => v,
+            .None => return .Err("missing shader parameter"),
+        }
+        if p.ty is .Matrix {
+            return .Err("matrix parameter requires OSL runtime")
+        }
+        if p.is_output {
+            let init = match p.default_expr {
+                .Some(de) => {
+                    let v = b.eval_expr(de, env)?
+                    b.coerce(v, p.ty)?
+                }
+                .None => oslb_default_sig(p.ty),
+            }
+            env.insert(p.name.clone(), move init)
+            pi = pi + 1u64
+            continue
+        }
+        let sock_index: Option<u64> = .None
+        let si = 0u64
+        while si < in_sockets.len() {
+            if sock_index is .None {
+                let sc = in_sockets[si].clone()
+                if sc.name == p.name || sc.identifier == p.name {
+                    sock_index = .Some(si)
+                    break
+                }
+            }
+            si = si + 1u64
+        }
+
+        let handled = false
+        if sock_index is .Some(idx) {
+            let sc = in_sockets[idx].clone()
+            if linked_inputs.contains(sc.old) {
+                let sig = match p.ty {
+                    .Float | .Int => Sig.InF(sc.old),
+                    .Color | .Point | .Vector | .Normal => Sig.InV(sc.old),
+                    .Closure => Sig.Closure(ClosureSig.Input(sc.old)),
+                    .String => return .Err("linked string input requires OSL runtime"),
+                    _ => return .Err("unsupported input type"),
+                }
+                env.insert(p.name.clone(), move sig)
+                handled = true
+            }
+        }
+        if !handled && sock_index is .Some(idx) {
+            let sc = in_sockets[idx].clone()
+            let p_global = p.default is .Global(_)
+            let s_none = sc.default is .None
+            if !p_global && !s_none {
+                let sig = match p.ty {
+                    .Float => Sig.ConstF(sc.float()),
+                    .Int => {
+                        let iv = match sc.default {
+                            .Int(i) => i.to_f32(),
+                            .Bool(v) => if v { 1.0f32 } else { 0.0f32 },
+                            _ => std.f32.trunc(sc.float()),
+                        }
+                        Sig.ConstF(iv)
+                    }
+                    .Color | .Point | .Vector | .Normal => Sig.ConstV(sc.vector()),
+                    .String => {
+                        match sc.default {
+                            .String(t) => Sig.Str(t.clone()),
+                            _ => Sig.Str(""),
+                        }
+                    }
+                    .Closure => Sig.Closure(ClosureSig.Zero),
+                    _ => oslb_default_sig(p.ty),
+                }
+                env.insert(p.name.clone(), move sig)
+                handled = true
+            }
+        }
+        if !handled && sock_index is .Some(idx) {
+            let sc = in_sockets[idx].clone()
+            if p.default is .Global(_) {
+                match sc.default {
+                    .Vector(v) => {
+                        if v[0] != 0.0f32 || v[1] != 0.0f32 || v[2] != 0.0f32 {
+                            env.insert(p.name.clone(), Sig.ConstV(sc.vector()))
+                            handled = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !handled {
+            match p.default_expr {
+                .Some(de) => {
+                    let v = b.eval_expr(de, env)?
+                    let cv = b.coerce(v, p.ty)?
+                    env.insert(p.name.clone(), move cv)
+                    handled = true
+                }
+                .None => {}
+            }
+        }
+        if !handled {
+            env.insert(p.name.clone(), oslb_default_sig(p.ty))
+        }
+        pi = pi + 1u64
+    }
+
+    let ret: Option<Sig> = .None
+    b.exec_block(shader.body, mut env, mut ret)?
+
+    let outputs = Map.new<str, (u32, str)>()
+    let oi = 0u64
+    while oi < shader.params.len() {
+        let p = match shader.params.get_view(oi) {
+            .Some(v) => v,
+            .None => return .Err("missing shader parameter"),
+        }
+        if p.is_output {
+            let sig = match env.lookup_str(p.name) {
+                .Some(v) => v,
+                .None => oslb_default_sig(p.ty),
+            }
+            let res = b.materialize_output(sig, p.ty)?
+            let (nid, out_key) = res
+            outputs.insert(p.name.clone(), (nid, out_key.clone()))
+            let found = false
+            let osi = 0u64
+            while osi < out_sockets.len() {
+                let os = out_sockets[osi].clone()
+                if !found && (os.name == p.name || os.identifier == p.name) {
+                    found = true
+                    outputs.insert(os.name.clone(), (nid, out_key.clone()))
+                    outputs.insert(os.identifier.clone(), (nid, out_key.clone()))
+                }
+                osi = osi + 1u64
+            }
+        }
+        oi = oi + 1u64
+    }
+    if outputs.is_empty() {
+        return .Err("shader has no outputs")
+    }
+    nodes = b.nodes.clone()
+    links = b.links.clone()
+    next_id = b.next_id
+    .Ok(LoweredScript {
+        path: LowerPath.Svm,
+        outputs: outputs,
+        input_sinks: b.sinks.clone(),
+        asset: .None,
+    })
+}
+
+priv fn oslb_default_sig(ty: OslType) -> Sig {
+    match ty {
+        .Float | .Int => Sig.ConstF(0.0),
+        .Color | .Point | .Vector | .Normal => Sig.ConstV([0.0, 0.0, 0.0]),
+        .String => Sig.Str(""),
+        .Closure => Sig.Closure(ClosureSig.Zero),
+        _ => Sig.ConstF(0.0),
+    }
+}
+
+priv fn oslb_is_vec(sig: Sig) -> bool {
+    match sig {
+        .ConstV(_) | .NodeV(_, _) | .InV(_) => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parameter-map helpers
+
+priv fn oslb_p1(k1: str, v1: ba_scene_graph.ShaderValue) -> Map<str, ba_scene_graph.ShaderValue> {
+    let m = Map.new<str, ba_scene_graph.ShaderValue>()
+    m.insert(k1.clone(), v1.clone())
+    m
+}
+
+priv fn oslb_p2(k1: str, v1: ba_scene_graph.ShaderValue, k2: str, v2: ba_scene_graph.ShaderValue) -> Map<str, ba_scene_graph.ShaderValue> {
+    let m = Map.new<str, ba_scene_graph.ShaderValue>()
+    m.insert(k1.clone(), v1.clone())
+    m.insert(k2.clone(), v2.clone())
+    m
+}
+
+priv fn oslb_p4(k1: str, v1: ba_scene_graph.ShaderValue, k2: str, v2: ba_scene_graph.ShaderValue, k3: str, v3: ba_scene_graph.ShaderValue, k4: str, v4: ba_scene_graph.ShaderValue) -> Map<str, ba_scene_graph.ShaderValue> {
+    let m = Map.new<str, ba_scene_graph.ShaderValue>()
+    m.insert(k1.clone(), v1.clone())
+    m.insert(k2.clone(), v2.clone())
+    m.insert(k3.clone(), v3.clone())
+    m.insert(k4.clone(), v4.clone())
+    m
+}
+
+priv fn oslb_p5(k1: str, v1: ba_scene_graph.ShaderValue, k2: str, v2: ba_scene_graph.ShaderValue, k3: str, v3: ba_scene_graph.ShaderValue, k4: str, v4: ba_scene_graph.ShaderValue, k5: str, v5: ba_scene_graph.ShaderValue) -> Map<str, ba_scene_graph.ShaderValue> {
+    let m = Map.new<str, ba_scene_graph.ShaderValue>()
+    m.insert(k1.clone(), v1.clone())
+    m.insert(k2.clone(), v2.clone())
+    m.insert(k3.clone(), v3.clone())
+    m.insert(k4.clone(), v4.clone())
+    m.insert(k5.clone(), v5.clone())
+    m
+}
+
+// ---------------------------------------------------------------------------
+// SvmBuilder implementation
+
+priv fn SvmBuilder.alloc(mut s: SvmBuilder, ty: str, params: Map<str, ba_scene_graph.ShaderValue>) -> u32 {
+    let id = s.next_id
+    s.next_id = s.next_id + 1u32
+    s.nodes.insert(id, ba_scene_graph.ShaderNode {
+        ty: ty.clone(),
+        params: params.clone(),
+    })
+    id
+}
+
+priv fn SvmBuilder.geom(mut s: SvmBuilder) -> u32 {
+    match s.geom_node {
+        .Some(id) => return id,
+        .None => {}
+    }
+    let id = s.alloc("geometry", Map.new<str, ba_scene_graph.ShaderValue>())
+    s.geom_node = .Some(id)
+    id
+}
+
+priv fn SvmBuilder.parametric_sep(mut s: SvmBuilder) -> u32 {
+    match s.param_sep {
+        .Some(id) => return id,
+        .None => {}
+    }
+    let g = s.geom()
+    let sep = s.alloc("separate_xyz", Map.new<str, ba_scene_graph.ShaderValue>())
+    s.links.push(ba_scene_graph.ShaderLink {
+        src: g,
+        out: "parametric",
+        dst: sep,
+        inlet: "vector",
+    })
+    s.param_sep = .Some(sep)
+    sep
+}
+
+priv fn SvmBuilder.oslb_set_param(mut s: SvmBuilder, dst: u32, inlet: str, val: ba_scene_graph.ShaderValue) -> Result<(), str> {
+    let node = match s.nodes.get_cloned(dst) {
+        .Some(n) => n,
+        .None => return .Err("missing shader node"),
+    }
+    node.params.insert(inlet.clone(), val.clone())
+    s.nodes.insert(dst, move node)
+    .Ok(())
+}
+
+priv fn SvmBuilder.oslb_remove_param(mut s: SvmBuilder, dst: u32, inlet: str) -> Result<(), str> {
+    let node = match s.nodes.get_cloned(dst) {
+        .Some(n) => n,
+        .None => return .Err("missing shader node"),
+    }
+    let _ = node.params.remove(inlet)
+    s.nodes.insert(dst, move node)
+    .Ok(())
+}
+
+priv fn SvmBuilder.bind_f(mut s: SvmBuilder, dst: u32, inlet: str, sig: Sig) -> Result<(), str> {
+    match sig {
+        .ConstF(v) => {
+            let val = if std.f32.is_finite(v) { v } else { 0.0f32 }
+            s.oslb_set_param(dst, inlet, ba_scene_graph.ShaderValue.F32(val))?
+        }
+        .NodeF(src, out) | .NodeV(src, out) => {
+            s.oslb_remove_param(dst, inlet)?
+            s.links.push(ba_scene_graph.ShaderLink {
+                src: src,
+                out: out.clone(),
+                dst: dst,
+                inlet: inlet.clone(),
+            })
+        }
+        .InF(old) | .InV(old) => {
+            s.oslb_remove_param(dst, inlet)?
+            s.sinks.push((old, dst, inlet.clone(), ba_scene_graph.LinkKind.Float))
+        }
+        .ConstV(v) => {
+            let avg = (v[0] + v[1] + v[2]) / 3.0f32
+            s.oslb_set_param(dst, inlet, ba_scene_graph.ShaderValue.F32(avg))?
+        }
+        _ => return .Err("expected scalar signal"),
+    }
+    .Ok(())
+}
+
+priv fn SvmBuilder.bind_v(mut s: SvmBuilder, dst: u32, inlet: str, sig: Sig) -> Result<(), str> {
+    match sig {
+        .ConstV(v) => {
+            let clean = [
+                if std.f32.is_finite(v[0]) { v[0] } else { 0.0f32 },
+                if std.f32.is_finite(v[1]) { v[1] } else { 0.0f32 },
+                if std.f32.is_finite(v[2]) { v[2] } else { 0.0f32 },
+            ]
+            s.oslb_set_param(dst, inlet, ba_scene_graph.ShaderValue.F3(clean))?
+        }
+        .ConstF(v) => {
+            let x = if std.f32.is_finite(v) { v } else { 0.0f32 }
+            s.oslb_set_param(dst, inlet, ba_scene_graph.ShaderValue.F3([x, x, x]))?
+        }
+        .NodeV(src, out) | .NodeF(src, out) => {
+            s.oslb_remove_param(dst, inlet)?
+            s.links.push(ba_scene_graph.ShaderLink {
+                src: src,
+                out: out.clone(),
+                dst: dst,
+                inlet: inlet.clone(),
+            })
+        }
+        .InV(old) | .InF(old) => {
+            s.oslb_remove_param(dst, inlet)?
+            s.sinks.push((old, dst, inlet.clone(), ba_scene_graph.LinkKind.Vector))
+        }
+        _ => return .Err("expected vector signal"),
+    }
+    .Ok(())
+}
+
+priv fn SvmBuilder.math1(mut s: SvmBuilder, op: str, a: Sig) -> Result<Sig, str> {
+    if a is .ConstF(x) {
+        match oslb_fold_math1(op, x) {
+            .Some(r) => return .Ok(Sig.ConstF(r)),
+            .None => {}
+        }
+    }
+    let id = s.alloc("math", oslb_p1("math_type", ba_scene_graph.ShaderValue.Enum(op.clone())))
+    s.bind_f(id, "value1", a)?
+    .Ok(Sig.NodeF(id, "value"))
+}
+
+priv fn SvmBuilder.math2(mut s: SvmBuilder, op: str, a: Sig, b: Sig) -> Result<Sig, str> {
+    if a is .ConstF(x) && b is .ConstF(y) {
+        match oslb_fold_math2(op, x, y) {
+            .Some(r) => return .Ok(Sig.ConstF(r)),
+            .None => {}
+        }
+    }
+    let id = s.alloc("math", oslb_p1("math_type", ba_scene_graph.ShaderValue.Enum(op.clone())))
+    s.bind_f(id, "value1", a)?
+    s.bind_f(id, "value2", b)?
+    .Ok(Sig.NodeF(id, "value"))
+}
+
+priv fn SvmBuilder.vmath1(mut s: SvmBuilder, op: str, a: Sig, scalar_out: bool) -> Result<Sig, str> {
+    let id = s.alloc("vector_math", oslb_p1("math_type", ba_scene_graph.ShaderValue.Enum(op.clone())))
+    s.bind_v(id, "vector1", a)?
+    if scalar_out {
+        .Ok(Sig.NodeF(id, "value"))
+    } else {
+        .Ok(Sig.NodeV(id, "vector"))
+    }
+}
+
+priv fn SvmBuilder.vmath2(mut s: SvmBuilder, op: str, a: Sig, b: Sig, scalar_out: bool) -> Result<Sig, str> {
+    let ca = oslb_as_const_v(a)
+    let cb = oslb_as_const_v(b)
+    if ca is .Some(x) && cb is .Some(y) {
+        match oslb_fold_vmath2(op, x, y) {
+            .Some(r) => return .Ok(r),
+            .None => {}
+        }
+    }
+    let id = s.alloc("vector_math", oslb_p1("math_type", ba_scene_graph.ShaderValue.Enum(op.clone())))
+    s.bind_v(id, "vector1", a)?
+    s.bind_v(id, "vector2", b)?
+    if scalar_out {
+        .Ok(Sig.NodeF(id, "value"))
+    } else {
+        .Ok(Sig.NodeV(id, "vector"))
+    }
+}
+
+priv fn SvmBuilder.sep_xyz(mut s: SvmBuilder, v: Sig) -> Result<[Sig; 3], str> {
+    match oslb_as_const_v(v) {
+        .Some(c) => return .Ok([Sig.ConstF(c[0]), Sig.ConstF(c[1]), Sig.ConstF(c[2])]),
+        .None => {}
+    }
+    let id = s.alloc("separate_xyz", Map.new<str, ba_scene_graph.ShaderValue>())
+    s.bind_v(id, "vector", v)?
+    .Ok([
+        Sig.NodeF(id, "x"),
+        Sig.NodeF(id, "y"),
+        Sig.NodeF(id, "z"),
+    ])
+}
+
+priv fn SvmBuilder.comb_xyz(mut s: SvmBuilder, x: Sig, y: Sig, z: Sig) -> Result<Sig, str> {
+    if x is .ConstF(a) && y is .ConstF(b) && z is .ConstF(c) {
+        return .Ok(Sig.ConstV([a, b, c]))
+    }
+    let id = s.alloc("combine_xyz", Map.new<str, ba_scene_graph.ShaderValue>())
+    s.bind_f(id, "x", x)?
+    s.bind_f(id, "y", y)?
+    s.bind_f(id, "z", z)?
+    .Ok(Sig.NodeV(id, "vector"))
+}
+
+priv fn SvmBuilder.bool01(mut s: SvmBuilder, sig: Sig) -> Result<Sig, str> {
+    if sig is .ConstF(v) {
+        if v != 0.0f32 {
+            return .Ok(Sig.ConstF(1.0f32))
+        }
+        return .Ok(Sig.ConstF(0.0f32))
+    }
+    let a = s.math1("absolute", sig)?
+    let zero = Sig.ConstF(0.0)
+    s.math2("greater_than", a, zero)
+}
+
+priv fn SvmBuilder.mix_sig(mut s: SvmBuilder, a: Sig, b: Sig, fac: Sig) -> Result<Sig, str> {
+    if fac is .ConstF(f) {
+        if f == 0.0f32 {
+            return .Ok(a.clone())
+        }
+        if f == 1.0f32 {
+            return .Ok(b.clone())
+        }
+    }
+    match a {
+        .Closure(ca) => {
+            match b {
+                .Closure(cb) => {
+                    return .Ok(Sig.Closure(ClosureSig.Mix(
+                        Box.new(ca.clone()),
+                        Box.new(cb.clone()),
+                        Box.new(fac.clone()),
+                    )))
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    if oslb_is_vec(a) || oslb_is_vec(b) {
+        if oslb_is_vec(fac) {
+            let id = s.alloc("mix_vector_non_uniform", oslb_p1("use_clamp", ba_scene_graph.ShaderValue.Bool(false)))
+            s.bind_v(id, "a", a)?
+            s.bind_v(id, "b", b)?
+            s.bind_v(id, "fac", fac)?
+            return .Ok(Sig.NodeV(id, "result"))
+        } else {
+            let id = s.alloc("mix_vector", oslb_p1("use_clamp", ba_scene_graph.ShaderValue.Bool(false)))
+            s.bind_v(id, "a", a)?
+            s.bind_v(id, "b", b)?
+            s.bind_f(id, "fac", fac)?
+            return .Ok(Sig.NodeV(id, "result"))
+        }
+    }
+    if a is .ConstF(x) && b is .ConstF(y) && fac is .ConstF(t) {
+        return .Ok(Sig.ConstF(x * (1.0f32 - t) + y * t))
+    }
+    let id = s.alloc("mix_float", oslb_p1("use_clamp", ba_scene_graph.ShaderValue.Bool(false)))
+    s.bind_f(id, "a", a)?
+    s.bind_f(id, "b", b)?
+    s.bind_f(id, "fac", fac)?
+    .Ok(Sig.NodeF(id, "result"))
+}
+
+priv fn SvmBuilder.coerce(mut s: SvmBuilder, sig: Sig, ty: OslType) -> Result<Sig, str> {
+    match ty {
+        .Closure => {
+            match sig {
+                .Closure(_) => .Ok(sig.clone()),
+                .ConstF(v) => {
+                    if v == 0.0f32 {
+                        .Ok(Sig.Closure(ClosureSig.Zero))
+                    } else {
+                        .Err("cannot coerce non-closure to closure")
+                    }
+                }
+                _ => .Err("cannot coerce non-closure to closure"),
+            }
+        }
+        .Int => {
+            match sig {
+                .ConstF(v) => .Ok(Sig.ConstF(std.f32.trunc(v))),
+                _ => {
+                    let r = s.math1("trunc", sig)?
+                    .Ok(r)
+                }
+            }
+        }
+        .Float => .Ok(sig.clone()),
+        .Color | .Point | .Vector | .Normal => {
+            match sig {
+                .ConstF(v) => .Ok(Sig.ConstV([v, v, v])),
+                _ => .Ok(sig.clone()),
+            }
+        }
+        .String => {
+            match sig {
+                .Str(_) => .Ok(sig.clone()),
+                _ => .Err("expected string"),
+            }
+        }
+        _ => .Err("unsupported type coercion"),
+    }
+}
+
+priv fn SvmBuilder.scale_closure(mut s: SvmBuilder, c: ClosureSig, w: Sig) -> Result<ClosureSig, str> {
+    match c {
+        .Zero => .Ok(ClosureSig.Zero),
+        .Diffuse { weight, normal, roughness } => {
+            let nw = s.eval_bin(BinOp.Mul, std.Box.view(weight), w)?
+            .Ok(ClosureSig.Diffuse {
+                weight: Box.new(move nw),
+                normal: normal.clone(),
+                roughness: roughness.clone(),
+            })
+        }
+        .Glossy { weight, normal, roughness, dist } => {
+            let nw = s.eval_bin(BinOp.Mul, std.Box.view(weight), w)?
+            .Ok(ClosureSig.Glossy {
+                weight: Box.new(move nw),
+                normal: normal.clone(),
+                roughness: roughness.clone(),
+                dist: dist.clone(),
+            })
+        }
+        .Refraction { weight, normal, roughness, ior, dist } => {
+            let nw = s.eval_bin(BinOp.Mul, std.Box.view(weight), w)?
+            .Ok(ClosureSig.Refraction {
+                weight: Box.new(move nw),
+                normal: normal.clone(),
+                roughness: roughness.clone(),
+                ior: ior.clone(),
+                dist: dist.clone(),
+            })
+        }
+        .Emission { color, strength } => {
+            if oslb_is_vec(w) {
+                let nc = s.eval_bin(BinOp.Mul, std.Box.view(color), w)?
+                .Ok(ClosureSig.Emission {
+                    color: Box.new(move nc),
+                    strength: strength.clone(),
+                })
+            } else {
+                let ns = s.eval_bin(BinOp.Mul, std.Box.view(strength), w)?
+                .Ok(ClosureSig.Emission {
+                    color: color.clone(),
+                    strength: Box.new(move ns),
+                })
+            }
+        }
+        .Background { color, strength } => {
+            if oslb_is_vec(w) {
+                let nc = s.eval_bin(BinOp.Mul, std.Box.view(color), w)?
+                .Ok(ClosureSig.Background {
+                    color: Box.new(move nc),
+                    strength: strength.clone(),
+                })
+            } else {
+                let ns = s.eval_bin(BinOp.Mul, std.Box.view(strength), w)?
+                .Ok(ClosureSig.Background {
+                    color: color.clone(),
+                    strength: Box.new(move ns),
+                })
+            }
+        }
+        .Transparent { weight } => {
+            let nw = s.eval_bin(BinOp.Mul, std.Box.view(weight), w)?
+            .Ok(ClosureSig.Transparent {
+                weight: Box.new(move nw),
+            })
+        }
+        .Translucent { weight, normal } => {
+            let nw = s.eval_bin(BinOp.Mul, std.Box.view(weight), w)?
+            .Ok(ClosureSig.Translucent {
+                weight: Box.new(move nw),
+                normal: normal.clone(),
+            })
+        }
+        .Add(a, b) => {
+            let sa = s.scale_closure(std.Box.view(a), w)?
+            let sb = s.scale_closure(std.Box.view(b), w)?
+            .Ok(ClosureSig.Add(Box.new(move sa), Box.new(move sb)))
+        }
+        .Mix(a, b, f) => {
+            let sa = s.scale_closure(std.Box.view(a), w)?
+            let sb = s.scale_closure(std.Box.view(b), w)?
+            .Ok(ClosureSig.Mix(Box.new(move sa), Box.new(move sb), f.clone()))
+        }
+        .Input(_) => .Err("scaling a linked closure input requires OSL runtime"),
+    }
+}
+
+priv fn SvmBuilder.emit_closure(mut s: SvmBuilder, c: ClosureSig) -> Result<(u32, str), str> {
+    match c {
+        .Zero => {
+            let id = s.alloc("emission", oslb_p2(
+                "color", ba_scene_graph.ShaderValue.F3([0.0, 0.0, 0.0]),
+                "strength", ba_scene_graph.ShaderValue.F32(0.0),
+            ))
+            .Ok((id, "emission"))
+        }
+        .Diffuse { weight, normal, roughness } => {
+            let id = s.alloc("diffuse_bsdf", Map.new<str, ba_scene_graph.ShaderValue>())
+            s.bind_v(id, "color", std.Box.view(weight))?
+            s.bind_f(id, "roughness", std.Box.view(roughness))?
+            match normal {
+                .Some(n) => {
+                    s.bind_v(id, "normal", std.Box.view(n))?
+                }
+                .None => {}
+            }
+            .Ok((id, "BSDF"))
+        }
+        .Glossy { weight, normal, roughness, dist } => {
+            let id = s.alloc("glossy_bsdf", oslb_p1("distribution", ba_scene_graph.ShaderValue.Enum(dist.clone())))
+            s.bind_v(id, "color", std.Box.view(weight))?
+            s.bind_f(id, "roughness", std.Box.view(roughness))?
+            match normal {
+                .Some(n) => {
+                    s.bind_v(id, "normal", std.Box.view(n))?
+                }
+                .None => {}
+            }
+            .Ok((id, "BSDF"))
+        }
+        .Refraction { weight, normal, roughness, ior, dist } => {
+            let id = s.alloc("refraction_bsdf", oslb_p1("distribution", ba_scene_graph.ShaderValue.Enum(dist.clone())))
+            s.bind_v(id, "color", std.Box.view(weight))?
+            s.bind_f(id, "roughness", std.Box.view(roughness))?
+            s.bind_f(id, "IOR", std.Box.view(ior))?
+            match normal {
+                .Some(n) => {
+                    s.bind_v(id, "normal", std.Box.view(n))?
+                }
+                .None => {}
+            }
+            .Ok((id, "BSDF"))
+        }
+        .Emission { color, strength } => {
+            let id = s.alloc("emission", Map.new<str, ba_scene_graph.ShaderValue>())
+            s.bind_v(id, "color", std.Box.view(color))?
+            s.bind_f(id, "strength", std.Box.view(strength))?
+            .Ok((id, "emission"))
+        }
+        .Background { color, strength } => {
+            let id = s.alloc("background_shader", Map.new<str, ba_scene_graph.ShaderValue>())
+            s.bind_v(id, "color", std.Box.view(color))?
+            s.bind_f(id, "strength", std.Box.view(strength))?
+            .Ok((id, "background"))
+        }
+        .Transparent { weight } => {
+            let id = s.alloc("transparent_bsdf", Map.new<str, ba_scene_graph.ShaderValue>())
+            s.bind_v(id, "color", std.Box.view(weight))?
+            .Ok((id, "BSDF"))
+        }
+        .Translucent { weight, normal } => {
+            let id = s.alloc("translucent_bsdf", Map.new<str, ba_scene_graph.ShaderValue>())
+            s.bind_v(id, "color", std.Box.view(weight))?
+            match normal {
+                .Some(n) => {
+                    s.bind_v(id, "normal", std.Box.view(n))?
+                }
+                .None => {}
+            }
+            .Ok((id, "BSDF"))
+        }
+        .Add(a, b) => {
+            let ra = s.emit_closure(std.Box.view(a))?
+            let (a_id, a_out) = ra
+            let rb = s.emit_closure(std.Box.view(b))?
+            let (b_id, b_out) = rb
+            let id = s.alloc("add_closure", Map.new<str, ba_scene_graph.ShaderValue>())
+            s.links.push(ba_scene_graph.ShaderLink {
+                src: a_id,
+                out: a_out,
+                dst: id,
+                inlet: "closure1",
+            })
+            s.links.push(ba_scene_graph.ShaderLink {
+                src: b_id,
+                out: b_out,
+                dst: id,
+                inlet: "closure2",
+            })
+            .Ok((id, "closure"))
+        }
+        .Mix(a, b, fac) => {
+            let ra = s.emit_closure(std.Box.view(a))?
+            let (a_id, a_out) = ra
+            let rb = s.emit_closure(std.Box.view(b))?
+            let (b_id, b_out) = rb
+            let id = s.alloc("mix_closure", Map.new<str, ba_scene_graph.ShaderValue>())
+            s.bind_f(id, "fac", std.Box.view(fac))?
+            s.links.push(ba_scene_graph.ShaderLink {
+                src: a_id,
+                out: a_out,
+                dst: id,
+                inlet: "closure1",
+            })
+            s.links.push(ba_scene_graph.ShaderLink {
+                src: b_id,
+                out: b_out,
+                dst: id,
+                inlet: "closure2",
+            })
+            .Ok((id, "closure"))
+        }
+        .Input(old) => {
+            let id = s.alloc("mix_closure", oslb_p1("fac", ba_scene_graph.ShaderValue.F32(0.0)))
+            s.sinks.push((old, id, "closure1", ba_scene_graph.LinkKind.Closure))
+            .Ok((id, "closure"))
+        }
+    }
+}
+
+priv fn SvmBuilder.materialize_output(mut s: SvmBuilder, sig: Sig, ty: OslType) -> Result<(u32, str), str> {
+    match sig {
+        .Closure(c) => s.emit_closure(c),
+        .NodeF(id, out) | .NodeV(id, out) => .Ok((id, out.clone())),
+        .ConstF(v) => {
+            let vec3 = match ty {
+                .Color | .Point | .Vector | .Normal => true,
+                _ => false,
+            }
+            if vec3 {
+                let id = s.alloc("color", oslb_p1("value", ba_scene_graph.ShaderValue.F3([v, v, v])))
+                .Ok((id, "color"))
+            } else {
+                let id = s.alloc("value", oslb_p1("value", ba_scene_graph.ShaderValue.F32(v)))
+                .Ok((id, "value"))
+            }
+        }
+        .ConstV(v) => {
+            let id = s.alloc("color", oslb_p1("value", ba_scene_graph.ShaderValue.F3(v)))
+            .Ok((id, "color"))
+        }
+        .InF(old) => {
+            let id = s.alloc("math", oslb_p2(
+                "math_type", ba_scene_graph.ShaderValue.Enum("add"),
+                "value2", ba_scene_graph.ShaderValue.F32(0.0),
+            ))
+            s.sinks.push((old, id, "value1", ba_scene_graph.LinkKind.Float))
+            .Ok((id, "value"))
+        }
+        .InV(old) => {
+            let id = s.alloc("vector_math", oslb_p2(
+                "math_type", ba_scene_graph.ShaderValue.Enum("add"),
+                "vector2", ba_scene_graph.ShaderValue.F3([0.0, 0.0, 0.0]),
+            ))
+            s.sinks.push((old, id, "vector1", ba_scene_graph.LinkKind.Vector))
+            .Ok((id, "vector"))
+        }
+        .Str(_) => .Err("string output requires OSL runtime"),
+    }
+}
+
+priv fn SvmBuilder.exec_block(mut s: SvmBuilder, stmts: Vec<Stmt>, mut env: Map<str, Sig>, mut ret: Option<Sig>) -> Result<(), str> {
+    let si = 0u64
+    while si < stmts.len() {
+        if ret is .Some(_) {
+            break
+        }
+        let stmt = match stmts.get_view(si) {
+            .Some(v) => v,
+            .None => return .Err("missing statement"),
+        }
+        s.exec_stmt(stmt, mut env, mut ret)?
+        si = si + 1u64
+    }
+    .Ok(())
+}
+
+priv fn SvmBuilder.exec_stmt(mut s: SvmBuilder, stmt: Stmt, mut env: Map<str, Sig>, mut ret: Option<Sig>) -> Result<(), str> {
+    match stmt {
+        .Unsupported => .Err("unsupported statement requires OSL runtime"),
+        .Decl(ty, items) => {
+            if ty is .Matrix {
+                return .Err("matrix variable requires OSL runtime")
+            }
+            let ii = 0u64
+            while ii < items.len() {
+                let item = match items.get_cloned(ii) {
+                    .Some(v) => v,
+                    .None => return .Err("missing declaration item"),
+                }
+                let (name, init) = item
+                let val = match init {
+                    .Some(e) => {
+                        let v = s.eval_expr(e, env)?
+                        let cv = s.coerce(v, ty)?
+                        cv
+                    }
+                    .None => oslb_default_sig(ty),
+                }
+                env.insert(move name, move val)
+                ii = ii + 1u64
+            }
+            .Ok(())
+        }
+        .Assign { name, comp, op, value } => {
+            let rhs = s.eval_expr(value, env)?
+            match comp {
+                .Some(c) => {
+                    let cur = oslb_env_get(env, name, Sig.ConstV([0.0, 0.0, 0.0]))
+                    let parts = s.sep_xyz(cur)?
+                    let cur_c = parts[c].clone()
+                    let nv = match op {
+                        .Set => rhs,
+                        .Add => s.eval_bin(BinOp.Add, cur_c, rhs)?,
+                        .Sub => s.eval_bin(BinOp.Sub, cur_c, rhs)?,
+                        .Mul => s.eval_bin(BinOp.Mul, cur_c, rhs)?,
+                        .Div => s.eval_bin(BinOp.Div, cur_c, rhs)?,
+                    }
+                    parts[c] = nv
+                    let combined = s.comb_xyz(parts[0u64], parts[1u64], parts[2u64])?
+                    env.insert(name.clone(), move combined)
+                }
+                .None => {
+                    let next = match op {
+                        .Set => rhs,
+                        .Add => {
+                            let cur = oslb_env_get(env, name, Sig.ConstF(0.0))
+                            s.eval_bin(BinOp.Add, cur, rhs)?
+                        }
+                        .Sub => {
+                            let cur = oslb_env_get(env, name, Sig.ConstF(0.0))
+                            s.eval_bin(BinOp.Sub, cur, rhs)?
+                        }
+                        .Mul => {
+                            let cur = oslb_env_get(env, name, Sig.ConstF(0.0))
+                            s.eval_bin(BinOp.Mul, cur, rhs)?
+                        }
+                        .Div => {
+                            let cur = oslb_env_get(env, name, Sig.ConstF(0.0))
+                            s.eval_bin(BinOp.Div, cur, rhs)?
+                        }
+                    }
+                    env.insert(name.clone(), move next)
+                }
+            }
+            .Ok(())
+        }
+        .If { cond, then_b, else_b } => {
+            let c = s.eval_expr(cond, env)?
+            if c is .ConstF(cv) {
+                if cv != 0.0f32 {
+                    return s.exec_block(then_b, mut env, mut ret)
+                } else {
+                    return s.exec_block(else_b, mut env, mut ret)
+                }
+            }
+            let mask = s.bool01(c)?
+            let then_env = env.clone()
+            let else_env = env.clone()
+            let then_ret: Option<Sig> = .None
+            let else_ret: Option<Sig> = .None
+            s.exec_block(then_b, mut then_env, mut then_ret)?
+            s.exec_block(else_b, mut else_env, mut else_ret)?
+            let keys = env.keys()
+            let ki = 0u64
+            while ki < keys.len() {
+                let k = keys[ki].clone()
+                let tv = match then_env.get_cloned_str(k) {
+                    .Some(v) => v,
+                    .None => return .Err("missing merged shader binding"),
+                }
+                let ev = match else_env.get_cloned_str(k) {
+                    .Some(v) => v,
+                    .None => return .Err("missing merged shader binding"),
+                }
+                if !oslb_sig_eq(ev, tv) {
+                    let merged = s.mix_sig(ev, tv, mask)?
+                    env.insert(move k, move merged)
+                }
+                ki = ki + 1u64
+            }
+            let has_then = then_ret is .Some(_)
+            let has_else = else_ret is .Some(_)
+            if has_then && has_else {
+                let tr = match then_ret {
+                    .Some(v) => v,
+                    .None => return .Err("missing then return"),
+                }
+                let er = match else_ret {
+                    .Some(v) => v,
+                    .None => return .Err("missing else return"),
+                }
+                let merged = s.mix_sig(er, tr, mask)?
+                ret = .Some(merged)
+            } else if has_then || has_else {
+                return .Err("divergent early return requires OSL runtime")
+            }
+            .Ok(())
+        }
+        .For { init, cond, step, body } => {
+            match init {
+                .Some(i) => {
+                    s.exec_stmt(std.Box.view(i), mut env, mut ret)?
+                }
+                .None => {}
+            }
+            let iter = 0u64
+            while iter < 32u64 {
+                match cond {
+                    .Some(c) => {
+                        let cv = s.eval_expr(c, env)?
+                        let flag = match cv {
+                            .ConstF(f) => f,
+                            _ => return .Err("dynamic for-loop requires OSL runtime"),
+                        }
+                        if flag == 0.0f32 {
+                            return .Ok(())
+                        }
+                    }
+                    .None => {
+                        return .Err("unbounded for-loop requires OSL runtime")
+                    }
+                }
+                s.exec_block(body, mut env, mut ret)?
+                if ret is .Some(_) {
+                    return .Ok(())
+                }
+                match step {
+                    .Some(st) => {
+                        s.exec_stmt(std.Box.view(st), mut env, mut ret)?
+                    }
+                    .None => {}
+                }
+                iter = iter + 1u64
+            }
+            .Err("for-loop exceeds static unroll limit; using OSL runtime")
+        }
+        .Return(e) => {
+            match e {
+                .Some(expr) => {
+                    let v = s.eval_expr(expr, env)?
+                    ret = .Some(v)
+                }
+                .None => {}
+            }
+            .Ok(())
+        }
+        .Expr(e) => {
+            let _ = s.eval_expr(e, env)?
+            .Ok(())
+        }
+    }
+}
+
+priv fn SvmBuilder.eval_expr(mut s: SvmBuilder, expr: Expr, env: Map<str, Sig>) -> Result<Sig, str> {
+    match expr {
+        .Num(v) => .Ok(Sig.ConstF(v)),
+        .Str(v) => .Ok(Sig.Str(v.clone())),
+        .Ident(name) => {
+            match env.lookup_str(name) {
+                .Some(v) => return .Ok(v),
+                .None => {}
+            }
+            match oslb_osl_const(name) {
+                .Some(c) => return .Ok(Sig.ConstF(c)),
+                .None => {}
+            }
+            match name {
+                "P" => .Ok(Sig.NodeV(s.geom(), "position")),
+                "N" => .Ok(Sig.NodeV(s.geom(), "normal")),
+                "Ng" => .Ok(Sig.NodeV(s.geom(), "true_normal")),
+                "I" => .Ok(Sig.NodeV(s.geom(), "incoming")),
+                "u" => .Ok(Sig.NodeF(s.parametric_sep(), "y")),
+                "v" => {
+                    let sep = s.parametric_sep()
+                    let sx = Sig.NodeF(sep, "x")
+                    let sy = Sig.NodeF(sep, "y")
+                    let sum = s.math2("add", sx, sy)?
+                    let one = Sig.ConstF(1.0)
+                    s.math2("subtract", one, sum)
+                }
+                _ => .Err("unknown OSL identifier '${name}'"),
+            }
+        }
+        .Unary(op, a) => {
+            let v = s.eval_expr(std.Box.view(a), env)?
+            match op {
+                .Neg => {
+                    if oslb_is_vec(v) {
+                        let zv = Sig.ConstV([0.0, 0.0, 0.0])
+                        s.vmath2("subtract", zv, v, false)
+                    } else {
+                        let zf = Sig.ConstF(0.0)
+                        s.math2("subtract", zf, v)
+                    }
+                }
+                .Not => {
+                    let b = s.bool01(v)?
+                    let one = Sig.ConstF(1.0)
+                    s.math2("subtract", one, b)
+                }
+            }
+        }
+        .Binary(op, a, b) => {
+            let l = s.eval_expr(std.Box.view(a), env)?
+            let r = s.eval_expr(std.Box.view(b), env)?
+            s.eval_bin(op, l, r)
+        }
+        .Ternary(c, t, e) => {
+            let cv = s.eval_expr(std.Box.view(c), env)?
+            if cv is .ConstF(f) {
+                if f != 0.0f32 {
+                    return s.eval_expr(std.Box.view(t), env)
+                } else {
+                    return s.eval_expr(std.Box.view(e), env)
+                }
+            }
+            let mask = s.bool01(cv)?
+            let tv = s.eval_expr(std.Box.view(t), env)?
+            let ev = s.eval_expr(std.Box.view(e), env)?
+            s.mix_sig(ev, tv, mask)
+        }
+        .Construct(ty, args) => {
+            match ty {
+                .Float => {
+                    if args.len() == 1u64 {
+                        let ax = oslb_expr_arg(args, 0u64)?
+                        s.eval_expr(ax, env)
+                    } else {
+                        .Err("unsupported type constructor")
+                    }
+                }
+                .Int => {
+                    if args.len() == 1u64 {
+                        let ax = oslb_expr_arg(args, 0u64)?
+                        let v = s.eval_expr(ax, env)?
+                        s.math1("trunc", v)
+                    } else {
+                        .Err("unsupported type constructor")
+                    }
+                }
+                .Color | .Point | .Vector | .Normal => {
+                    if args.len() == 1u64 {
+                        let ax = oslb_expr_arg(args, 0u64)?
+                        let v = s.eval_expr(ax, env)?
+                        if oslb_is_vec(v) {
+                            .Ok(v)
+                        } else {
+                            s.comb_xyz(v, v, v)
+                        }
+                    } else if args.len() == 3u64 {
+                        let ax = oslb_expr_arg(args, 0u64)?
+                        let ay = oslb_expr_arg(args, 1u64)?
+                        let az = oslb_expr_arg(args, 2u64)?
+                        let x = s.eval_expr(ax, env)?
+                        let y = s.eval_expr(ay, env)?
+                        let z = s.eval_expr(az, env)?
+                        s.comb_xyz(x, y, z)
+                    } else {
+                        .Err("unsupported vector/color constructor (e.g. colorspace)")
+                    }
+                }
+                _ => .Err("unsupported type constructor"),
+            }
+        }
+        .Index(target, idx) => {
+            let v = s.eval_expr(std.Box.view(target), env)?
+            let i = s.eval_expr(std.Box.view(idx), env)?
+            let fi = match i {
+                .ConstF(f) => f,
+                _ => return .Err("dynamic indexing requires OSL runtime"),
+            }
+            let c = fi.to_u64()
+            if c >= 3u64 {
+                return .Err("index out of bounds")
+            }
+            let sep = s.sep_xyz(v)?
+            .Ok(sep[c].clone())
+        }
+        .Comp(target, c) => {
+            let v = s.eval_expr(std.Box.view(target), env)?
+            let sep = s.sep_xyz(v)?
+            .Ok(sep[c].clone())
+        }
+        .Call(name, args) => s.eval_call(name, args, env),
+    }
+}
+
+priv fn SvmBuilder.eval_bin(mut s: SvmBuilder, op: BinOp, l: Sig, r: Sig) -> Result<Sig, str> {
+    let l_closure = l is .Closure(_)
+    let r_closure = r is .Closure(_)
+    match op {
+        .Add => {
+            if l_closure && r_closure {
+                match l {
+                    .Closure(ca) => {
+                        match r {
+                            .Closure(cb) => {
+                                return .Ok(Sig.Closure(ClosureSig.Add(
+                                    Box.new(ca.clone()),
+                                    Box.new(cb.clone()),
+                                )))
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .Mul => {
+            if l_closure {
+                match l {
+                    .Closure(c) => {
+                        let scaled = s.scale_closure(c, r)?
+                        return .Ok(Sig.Closure(scaled))
+                    }
+                    _ => {}
+                }
+            }
+            if r_closure {
+                match r {
+                    .Closure(c) => {
+                        let scaled = s.scale_closure(c, l)?
+                        return .Ok(Sig.Closure(scaled))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    if l_closure || r_closure {
+        return .Err("unsupported closure operator")
+    }
+    let vec = oslb_is_vec(l) || oslb_is_vec(r)
+    match op {
+        .Add => {
+            if vec {
+                s.vmath2("add", l, r, false)
+            } else {
+                s.math2("add", l, r)
+            }
+        }
+        .Sub => {
+            if vec {
+                s.vmath2("subtract", l, r, false)
+            } else {
+                s.math2("subtract", l, r)
+            }
+        }
+        .Mul => {
+            if vec {
+                s.vmath2("multiply", l, r, false)
+            } else {
+                s.math2("multiply", l, r)
+            }
+        }
+        .Div => {
+            if vec {
+                s.vmath2("divide", l, r, false)
+            } else {
+                s.math2("divide", l, r)
+            }
+        }
+        .Mod => {
+            if vec {
+                s.vmath2("modulo", l, r, false)
+            } else {
+                s.math2("modulo", l, r)
+            }
+        }
+        .Lt => s.math2("less_than", l, r),
+        .Gt => s.math2("greater_than", l, r),
+        .Le => {
+            let gt = s.math2("greater_than", l, r)?
+            let one = Sig.ConstF(1.0)
+            s.math2("subtract", one, gt)
+        }
+        .Ge => {
+            let lt = s.math2("less_than", l, r)?
+            let one = Sig.ConstF(1.0)
+            s.math2("subtract", one, lt)
+        }
+        .Eq => {
+            match l {
+                .Str(a) => {
+                    match r {
+                        .Str(b) => {
+                            return .Ok(Sig.ConstF(if a == b { 1.0f32 } else { 0.0f32 }))
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            let diff = s.math2("subtract", l, r)?
+            let ad = s.math1("absolute", diff)?
+            let eps = Sig.ConstF(1.0e-6f32)
+            s.math2("less_than", ad, eps)
+        }
+        .Ne => {
+            match l {
+                .Str(a) => {
+                    match r {
+                        .Str(b) => {
+                            return .Ok(Sig.ConstF(if a != b { 1.0f32 } else { 0.0f32 }))
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            let eq = s.eval_bin(BinOp.Eq, l, r)?
+            let one = Sig.ConstF(1.0)
+            s.math2("subtract", one, eq)
+        }
+        .And => {
+            let a = s.bool01(l)?
+            let b = s.bool01(r)?
+            s.math2("multiply", a, b)
+        }
+        .Or => {
+            let a = s.bool01(l)?
+            let b = s.bool01(r)?
+            s.math2("maximum", a, b)
+        }
+    }
+}
+
+priv fn SvmBuilder.compwise1(mut s: SvmBuilder, op: str, a: Sig) -> Result<Sig, str> {
+    if oslb_is_vec(a) {
+        let parts = s.sep_xyz(a)?
+        let rx = s.math1(op, parts[0u64].clone())?
+        let ry = s.math1(op, parts[1u64].clone())?
+        let rz = s.math1(op, parts[2u64].clone())?
+        s.comb_xyz(rx, ry, rz)
+    } else {
+        s.math1(op, a)
+    }
+}
+
+priv fn SvmBuilder.compwise2(mut s: SvmBuilder, op: str, a: Sig, b: Sig) -> Result<Sig, str> {
+    if oslb_is_vec(a) || oslb_is_vec(b) {
+        let pa = s.sep_xyz(a)?
+        let pb = s.sep_xyz(b)?
+        let rx = s.math2(op, pa[0u64].clone(), pb[0u64].clone())?
+        let ry = s.math2(op, pa[1u64].clone(), pb[1u64].clone())?
+        let rz = s.math2(op, pa[2u64].clone(), pb[2u64].clone())?
+        s.comb_xyz(rx, ry, rz)
+    } else {
+        s.math2(op, a, b)
+    }
+}
+
+priv fn SvmBuilder.eval_noise(mut s: SvmBuilder, kind: str, coords: Vec<Sig>) -> Result<Sig, str> {
+    let is_cell = kind == "cell" || kind == "hash"
+    let is_signed = kind == "snoise" || kind == "perlin"
+    let dim: str = ""
+    let vec_sig: Option<Sig> = .None
+    let w_sig: Option<Sig> = .None
+    let n = coords.len()
+    if n == 1u64 {
+        let c0 = oslb_arg(coords, 0u64)?
+        if oslb_is_vec(c0) {
+            dim = "3D"
+            vec_sig = .Some(c0)
+            w_sig = .None
+        } else {
+            dim = "1D"
+            vec_sig = .None
+            w_sig = .Some(c0)
+        }
+    } else if n == 2u64 {
+        let c0 = oslb_arg(coords, 0u64)?
+        let c1 = oslb_arg(coords, 1u64)?
+        if oslb_is_vec(c0) {
+            dim = "4D"
+            vec_sig = .Some(c0)
+            w_sig = .Some(c1)
+        } else {
+            let zero = Sig.ConstF(0.0)
+            let v = s.comb_xyz(c0, c1, zero)?
+            dim = "2D"
+            vec_sig = .Some(v)
+            w_sig = .None
+        }
+    } else {
+        return .Err("unsupported noise arity")
+    }
+    if is_cell {
+        let id = s.alloc("white_noise_texture", oslb_p1("dimensions", ba_scene_graph.ShaderValue.Enum(dim.clone())))
+        match vec_sig {
+            .Some(v) => {
+                let fv = if kind == "cell" {
+                    s.vmath1("floor", v, false)?
+                } else {
+                    v
+                }
+                s.bind_v(id, "vector", fv)?
+            }
+            .None => {}
+        }
+        match w_sig {
+            .Some(w) => {
+                let fw = if kind == "cell" {
+                    s.math1("floor", w)?
+                } else {
+                    w
+                }
+                s.bind_f(id, "w", fw)?
+            }
+            .None => {}
+        }
+        return .Ok(Sig.NodeF(id, "value"))
+    }
+    let id = s.alloc("noise_texture", oslb_p5(
+        "dimensions", ba_scene_graph.ShaderValue.Enum(dim.clone()),
+        "scale", ba_scene_graph.ShaderValue.F32(1.0),
+        "detail", ba_scene_graph.ShaderValue.F32(0.0),
+        "roughness", ba_scene_graph.ShaderValue.F32(0.5),
+        "use_normalize", ba_scene_graph.ShaderValue.Bool(true),
+    ))
+    match vec_sig {
+        .Some(v) => {
+            s.bind_v(id, "vector", v)?
+        }
+        .None => {}
+    }
+    match w_sig {
+        .Some(w) => {
+            s.bind_f(id, "w", w)?
+        }
+        .None => {}
+    }
+    let fac = Sig.NodeF(id, "fac")
+    if is_signed {
+        let two = Sig.ConstF(2.0)
+        let scaled = s.math2("multiply", fac, two)?
+        let one = Sig.ConstF(1.0)
+        s.math2("subtract", scaled, one)
+    } else {
+        .Ok(fac)
+    }
+}
+
+priv fn SvmBuilder.eval_call(mut s: SvmBuilder, name: str, raw_args: Vec<Expr>, env: Map<str, Sig>) -> Result<Sig, str> {
+    let args = Vec.with_capacity<Sig>(raw_args.len())
+    let rai = 0u64
+    while rai < raw_args.len() {
+        let a = match raw_args.get_view(rai) {
+            .Some(v) => v,
+            .None => return .Err("missing call argument"),
+        }
+        let v = s.eval_expr(a, env)?
+        args.push(move v)
+        rai = rai + 1u64
+    }
+    // User-defined helper function inlining.
+    match s.shader.helpers.get_cloned_str(name) {
+        .Some(func) => {
+            if s.call_depth >= 8u64 {
+                return .Err("recursive or deeply nested helper requires OSL runtime")
+            }
+            let has_out_param = false
+            let pi = 0u64
+            while pi < func.params.len() {
+                let pp = match func.params.get_cloned(pi) {
+                    .Some(v) => v,
+                    .None => return .Err("missing helper parameter"),
+                }
+                if pp.2 {
+                    has_out_param = true
+                }
+                pi = pi + 1u64
+            }
+            if func.params.len() != args.len() || has_out_param {
+                return .Err("helper function with output params requires OSL runtime")
+            }
+            let local = Map.new<str, Sig>()
+            let i = 0u64
+            while i < func.params.len() {
+                let par = match func.params.get_cloned(i) {
+                    .Some(v) => v,
+                    .None => return .Err("missing helper parameter"),
+                }
+                let (pty, pname, _pout) = par
+                let val = oslb_arg(args, i)?
+                let cv = s.coerce(val, pty)?
+                local.insert(move pname, move cv)
+                i = i + 1u64
+            }
+            s.call_depth = s.call_depth + 1u64
+            let fret: Option<Sig> = .None
+            let res = s.exec_block(func.body, mut local, mut fret)
+            s.call_depth = s.call_depth - 1u64
+            res?
+            if func.ret is .Void {
+                return .Ok(Sig.ConstF(0.0))
+            }
+            match fret {
+                .Some(v) => return .Ok(v),
+                .None => return .Err("helper '${name}' missing return"),
+            }
+        }
+        .None => {}
+    }
+
+    if name == "backfacing" && args.len() == 0u64 {
+        return .Ok(Sig.NodeF(s.geom(), "backfacing"))
+    }
+    if name == "sin" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("sine", a)
+    }
+    if name == "cos" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("cosine", a)
+    }
+    if name == "tan" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("tangent", a)
+    }
+    if name == "asin" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("arcsine", a)
+    }
+    if name == "acos" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("arccosine", a)
+    }
+    if name == "atan" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("arctangent", a)
+    }
+    if name == "atan2" && args.len() == 2u64 {
+        let a = oslb_arg(args, 0u64)?
+        let b = oslb_arg(args, 1u64)?
+        return s.compwise2("arctan2", a, b)
+    }
+    if name == "sinh" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("sinh", a)
+    }
+    if name == "cosh" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("cosh", a)
+    }
+    if name == "tanh" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("tanh", a)
+    }
+    if (name == "abs" || name == "fabs") && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        if oslb_is_vec(a) {
+            return s.vmath1("absolute", a, false)
+        } else {
+            return s.math1("absolute", a)
+        }
+    }
+    if name == "sign" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("sign", a)
+    }
+    if name == "floor" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        if oslb_is_vec(a) {
+            return s.vmath1("floor", a, false)
+        } else {
+            return s.math1("floor", a)
+        }
+    }
+    if name == "ceil" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        if oslb_is_vec(a) {
+            return s.vmath1("ceil", a, false)
+        } else {
+            return s.math1("ceil", a)
+        }
+    }
+    if name == "round" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("round", a)
+    }
+    if name == "trunc" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("trunc", a)
+    }
+    if name == "fract" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        if oslb_is_vec(a) {
+            return s.vmath1("fraction", a, false)
+        } else {
+            return s.math1("fraction", a)
+        }
+    }
+    if name == "sqrt" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("sqrt", a)
+    }
+    if name == "inversesqrt" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("inversesqrt", a)
+    }
+    if name == "exp" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("exponent", a)
+    }
+    if name == "exp2" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        let two = Sig.ConstF(2.0)
+        return s.compwise2("power", two, a)
+    }
+    if name == "log" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        let e = Sig.ConstF(std.f32.E)
+        return s.compwise2("logarithm", a, e)
+    }
+    if name == "log2" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        let two = Sig.ConstF(2.0)
+        return s.compwise2("logarithm", a, two)
+    }
+    if name == "log10" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        let ten = Sig.ConstF(10.0)
+        return s.compwise2("logarithm", a, ten)
+    }
+    if name == "log" && args.len() == 2u64 {
+        let a = oslb_arg(args, 0u64)?
+        let b = oslb_arg(args, 1u64)?
+        return s.compwise2("logarithm", a, b)
+    }
+    if name == "pow" && args.len() == 2u64 {
+        let a = oslb_arg(args, 0u64)?
+        let b = oslb_arg(args, 1u64)?
+        return s.compwise2("power", a, b)
+    }
+    if name == "mod" && args.len() == 2u64 {
+        let a = oslb_arg(args, 0u64)?
+        let b = oslb_arg(args, 1u64)?
+        return s.compwise2("floored_modulo", a, b)
+    }
+    if name == "fmod" && args.len() == 2u64 {
+        let a = oslb_arg(args, 0u64)?
+        let b = oslb_arg(args, 1u64)?
+        return s.compwise2("modulo", a, b)
+    }
+    if name == "min" && args.len() == 2u64 {
+        let a = oslb_arg(args, 0u64)?
+        let b = oslb_arg(args, 1u64)?
+        if oslb_is_vec(a) || oslb_is_vec(b) {
+            return s.vmath2("minimum", a, b, false)
+        } else {
+            return s.math2("minimum", a, b)
+        }
+    }
+    if name == "max" && args.len() == 2u64 {
+        let a = oslb_arg(args, 0u64)?
+        let b = oslb_arg(args, 1u64)?
+        if oslb_is_vec(a) || oslb_is_vec(b) {
+            return s.vmath2("maximum", a, b, false)
+        } else {
+            return s.math2("maximum", a, b)
+        }
+    }
+    if name == "radians" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("radians", a)
+    }
+    if name == "degrees" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.compwise1("degrees", a)
+    }
+    if name == "hypot" && args.len() == 2u64 {
+        let a = oslb_arg(args, 0u64)?
+        let b = oslb_arg(args, 1u64)?
+        let a2 = s.math2("multiply", a, a)?
+        let b2 = s.math2("multiply", b, b)?
+        let sum = s.math2("add", a2, b2)?
+        return s.math1("sqrt", sum)
+    }
+    if name == "clamp" && args.len() == 3u64 {
+        let x = oslb_arg(args, 0u64)?
+        let lo = oslb_arg(args, 1u64)?
+        let hi = oslb_arg(args, 2u64)?
+        if oslb_is_vec(x) || oslb_is_vec(lo) || oslb_is_vec(hi) {
+            let m = s.vmath2("maximum", x, lo, false)?
+            return s.vmath2("minimum", m, hi, false)
+        } else {
+            let id = s.alloc("clamp", oslb_p1("clamp_type", ba_scene_graph.ShaderValue.Enum("minmax")))
+            s.bind_f(id, "value", x)?
+            s.bind_f(id, "min", lo)?
+            s.bind_f(id, "max", hi)?
+            return .Ok(Sig.NodeF(id, "result"))
+        }
+    }
+    if name == "mix" && args.len() == 3u64 {
+        let a = oslb_arg(args, 0u64)?
+        let b = oslb_arg(args, 1u64)?
+        let t = oslb_arg(args, 2u64)?
+        return s.mix_sig(a, b, t)
+    }
+    if name == "step" && args.len() == 2u64 {
+        let edge = oslb_arg(args, 0u64)?
+        let x = oslb_arg(args, 1u64)?
+        let lt = s.math2("less_than", x, edge)?
+        let one = Sig.ConstF(1.0)
+        return s.math2("subtract", one, lt)
+    }
+    if name == "smoothstep" && args.len() == 3u64 {
+        let e0 = oslb_arg(args, 0u64)?
+        let e1 = oslb_arg(args, 1u64)?
+        let x = oslb_arg(args, 2u64)?
+        if oslb_is_vec(x) {
+            let id = s.alloc("vector_map_range", oslb_p4(
+                "range_type", ba_scene_graph.ShaderValue.Enum("smoothstep"),
+                "use_clamp", ba_scene_graph.ShaderValue.Bool(true),
+                "to_min", ba_scene_graph.ShaderValue.F3([0.0, 0.0, 0.0]),
+                "to_max", ba_scene_graph.ShaderValue.F3([1.0, 1.0, 1.0]),
+            ))
+            s.bind_v(id, "vector", x)?
+            s.bind_v(id, "from_min", e0)?
+            s.bind_v(id, "from_max", e1)?
+            return .Ok(Sig.NodeV(id, "vector"))
+        } else {
+            let id = s.alloc("map_range", oslb_p4(
+                "range_type", ba_scene_graph.ShaderValue.Enum("smoothstep"),
+                "clamp", ba_scene_graph.ShaderValue.Bool(true),
+                "to_min", ba_scene_graph.ShaderValue.F32(0.0),
+                "to_max", ba_scene_graph.ShaderValue.F32(1.0),
+            ))
+            s.bind_f(id, "value", x)?
+            s.bind_f(id, "from_min", e0)?
+            s.bind_f(id, "from_max", e1)?
+            return .Ok(Sig.NodeF(id, "result"))
+        }
+    }
+    if name == "dot" && args.len() == 2u64 {
+        let a = oslb_arg(args, 0u64)?
+        let b = oslb_arg(args, 1u64)?
+        return s.vmath2("dot_product", a, b, true)
+    }
+    if name == "cross" && args.len() == 2u64 {
+        let a = oslb_arg(args, 0u64)?
+        let b = oslb_arg(args, 1u64)?
+        return s.vmath2("cross_product", a, b, false)
+    }
+    if name == "normalize" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.vmath1("normalize", a, false)
+    }
+    if name == "length" && args.len() == 1u64 {
+        let a = oslb_arg(args, 0u64)?
+        return s.vmath1("length", a, true)
+    }
+    if name == "distance" && args.len() == 2u64 {
+        let a = oslb_arg(args, 0u64)?
+        let b = oslb_arg(args, 1u64)?
+        return s.vmath2("distance", a, b, true)
+    }
+    if name == "reflect" && args.len() == 2u64 {
+        let i = oslb_arg(args, 0u64)?
+        let n = oslb_arg(args, 1u64)?
+        return s.vmath2("reflect", i, n, false)
+    }
+    if name == "refract" && args.len() == 3u64 {
+        let i = oslb_arg(args, 0u64)?
+        let n = oslb_arg(args, 1u64)?
+        let eta = oslb_arg(args, 2u64)?
+        let id = s.alloc("vector_math", oslb_p1("math_type", ba_scene_graph.ShaderValue.Enum("refract")))
+        s.bind_v(id, "vector1", i)?
+        s.bind_v(id, "vector2", n)?
+        s.bind_f(id, "scale", eta)?
+        return .Ok(Sig.NodeV(id, "vector"))
+    }
+    if name == "faceforward" && args.len() == 2u64 {
+        let n = oslb_arg(args, 0u64)?
+        let i = oslb_arg(args, 1u64)?
+        let id = s.alloc("vector_math", oslb_p1("math_type", ba_scene_graph.ShaderValue.Enum("faceforward")))
+        s.bind_v(id, "vector1", n)?
+        s.bind_v(id, "vector2", i)?
+        s.bind_v(id, "vector3", n)?
+        return .Ok(Sig.NodeV(id, "vector"))
+    }
+    if name == "faceforward" && args.len() == 3u64 {
+        let n = oslb_arg(args, 0u64)?
+        let i = oslb_arg(args, 1u64)?
+        let nref = oslb_arg(args, 2u64)?
+        let id = s.alloc("vector_math", oslb_p1("math_type", ba_scene_graph.ShaderValue.Enum("faceforward")))
+        s.bind_v(id, "vector1", n)?
+        s.bind_v(id, "vector2", i)?
+        s.bind_v(id, "vector3", nref)?
+        return .Ok(Sig.NodeV(id, "vector"))
+    }
+    // Noise builtins
+    if name == "noise" && args.len() >= 1u64 {
+        let first = oslb_arg(args, 0u64)?
+        match first {
+            .Str(kind) => {
+                let rest = Vec.with_capacity<Sig>(args.len() - 1u64)
+                let ri = 1u64
+                while ri < args.len() {
+                    let v = oslb_arg(args, ri)?
+                    rest.push(move v)
+                    ri = ri + 1u64
+                }
+                return s.eval_noise(kind, rest)
+            }
+            _ => {
+                return s.eval_noise("uperlin", args)
+            }
+        }
+    }
+    if name == "snoise" && args.len() >= 1u64 {
+        return s.eval_noise("snoise", args)
+    }
+    if name == "cellnoise" && args.len() >= 1u64 {
+        return s.eval_noise("cell", args)
+    }
+    if name == "hashnoise" && args.len() >= 1u64 {
+        return s.eval_noise("hash", args)
+    }
+    if name == "pnoise" && args.len() == 3u64 {
+        let first = oslb_arg(args, 0u64)?
+        match first {
+            .Str(kind) => {
+                let p = oslb_arg(args, 1u64)?
+                let period = oslb_arg(args, 2u64)?
+                let wp = s.wrap_period(p, period)?
+                let only = Vec.with_capacity<Sig>(1u64)
+                only.push(move wp)
+                return s.eval_noise(kind, only)
+            }
+            _ => {}
+        }
+    }
+    if name == "pnoise" && args.len() == 2u64 {
+        let p = oslb_arg(args, 0u64)?
+        let period = oslb_arg(args, 1u64)?
+        let wp = s.wrap_period(p, period)?
+        let only = Vec.with_capacity<Sig>(1u64)
+        only.push(move wp)
+        return s.eval_noise("uperlin", only)
+    }
+    // Closures
+    if name == "diffuse" && args.len() == 1u64 {
+        let n = oslb_arg(args, 0u64)?
+        let w = Sig.ConstV([1.0, 1.0, 1.0])
+        let r = Sig.ConstF(0.0)
+        return .Ok(Sig.Closure(ClosureSig.Diffuse {
+            weight: Box.new(move w),
+            normal: .Some(Box.new(n.clone())),
+            roughness: Box.new(move r),
+        }))
+    }
+    if name == "oren_nayar" && args.len() == 2u64 {
+        let n = oslb_arg(args, 0u64)?
+        let sigma = oslb_arg(args, 1u64)?
+        let w = Sig.ConstV([1.0, 1.0, 1.0])
+        return .Ok(Sig.Closure(ClosureSig.Diffuse {
+            weight: Box.new(move w),
+            normal: .Some(Box.new(n.clone())),
+            roughness: Box.new(sigma.clone()),
+        }))
+    }
+    if name == "oren_nayar_diffuse_bsdf" && args.len() == 3u64 {
+        let n = oslb_arg(args, 0u64)?
+        let col = oslb_arg(args, 1u64)?
+        let sigma = oslb_arg(args, 2u64)?
+        return .Ok(Sig.Closure(ClosureSig.Diffuse {
+            weight: Box.new(col.clone()),
+            normal: .Some(Box.new(n.clone())),
+            roughness: Box.new(sigma.clone()),
+        }))
+    }
+    if name == "reflection" && args.len() == 1u64 {
+        let n = oslb_arg(args, 0u64)?
+        let w = Sig.ConstV([1.0, 1.0, 1.0])
+        let r = Sig.ConstF(0.0)
+        return .Ok(Sig.Closure(ClosureSig.Glossy {
+            weight: Box.new(move w),
+            normal: .Some(Box.new(n.clone())),
+            roughness: Box.new(move r),
+            dist: "ggx",
+        }))
+    }
+    if name == "refraction" && args.len() == 2u64 {
+        let n = oslb_arg(args, 0u64)?
+        let eta = oslb_arg(args, 1u64)?
+        let w = Sig.ConstV([1.0, 1.0, 1.0])
+        let r = Sig.ConstF(0.0)
+        return .Ok(Sig.Closure(ClosureSig.Refraction {
+            weight: Box.new(move w),
+            normal: .Some(Box.new(n.clone())),
+            roughness: Box.new(move r),
+            ior: Box.new(eta.clone()),
+            dist: "ggx",
+        }))
+    }
+    if (name == "microfacet_ggx" || name == "glossy") && args.len() == 2u64 {
+        let n = oslb_arg(args, 0u64)?
+        let alpha = oslb_arg(args, 1u64)?
+        let rough = s.math1("sqrt", alpha)?
+        let w = Sig.ConstV([1.0, 1.0, 1.0])
+        return .Ok(Sig.Closure(ClosureSig.Glossy {
+            weight: Box.new(move w),
+            normal: .Some(Box.new(n.clone())),
+            roughness: Box.new(move rough),
+            dist: "ggx",
+        }))
+    }
+    if name == "microfacet_beckmann" && args.len() == 2u64 {
+        let n = oslb_arg(args, 0u64)?
+        let alpha = oslb_arg(args, 1u64)?
+        let rough = s.math1("sqrt", alpha)?
+        let w = Sig.ConstV([1.0, 1.0, 1.0])
+        return .Ok(Sig.Closure(ClosureSig.Glossy {
+            weight: Box.new(move w),
+            normal: .Some(Box.new(n.clone())),
+            roughness: Box.new(move rough),
+            dist: "beckmann",
+        }))
+    }
+    if name == "microfacet" && args.len() == 5u64 {
+        let first = oslb_arg(args, 0u64)?
+        match first {
+            .Str(dist) => {
+                let n = oslb_arg(args, 1u64)?
+                let alpha = oslb_arg(args, 2u64)?
+                let eta = oslb_arg(args, 3u64)?
+                let refract = oslb_arg(args, 4u64)?
+                let d: str = if dist.contains("beckmann") { "beckmann" } else { "ggx" }
+                let rough = s.math1("sqrt", alpha)?
+                let is_refract = match refract {
+                    .ConstF(v) => v != 0.0f32,
+                    _ => false,
+                }
+                let w = Sig.ConstV([1.0, 1.0, 1.0])
+                if is_refract {
+                    return .Ok(Sig.Closure(ClosureSig.Refraction {
+                        weight: Box.new(move w),
+                        normal: .Some(Box.new(n.clone())),
+                        roughness: Box.new(move rough),
+                        ior: Box.new(eta.clone()),
+                        dist: d,
+                    }))
+                } else {
+                    return .Ok(Sig.Closure(ClosureSig.Glossy {
+                        weight: Box.new(move w),
+                        normal: .Some(Box.new(n.clone())),
+                        roughness: Box.new(move rough),
+                        dist: d,
+                    }))
+                }
+            }
+            _ => {}
+        }
+    }
+    if name == "emission" && args.len() == 0u64 {
+        let c = Sig.ConstV([1.0, 1.0, 1.0])
+        let st = Sig.ConstF(1.0)
+        return .Ok(Sig.Closure(ClosureSig.Emission {
+            color: Box.new(move c),
+            strength: Box.new(move st),
+        }))
+    }
+    if name == "background" && args.len() == 0u64 {
+        let c = Sig.ConstV([1.0, 1.0, 1.0])
+        let st = Sig.ConstF(1.0)
+        return .Ok(Sig.Closure(ClosureSig.Background {
+            color: Box.new(move c),
+            strength: Box.new(move st),
+        }))
+    }
+    if name == "transparent" && args.len() == 0u64 {
+        let w = Sig.ConstV([1.0, 1.0, 1.0])
+        return .Ok(Sig.Closure(ClosureSig.Transparent {
+            weight: Box.new(move w),
+        }))
+    }
+    if name == "translucent" && args.len() == 1u64 {
+        let n = oslb_arg(args, 0u64)?
+        let w = Sig.ConstV([1.0, 1.0, 1.0])
+        return .Ok(Sig.Closure(ClosureSig.Translucent {
+            weight: Box.new(move w),
+            normal: .Some(Box.new(n.clone())),
+        }))
+    }
+    .Err("OSL function '${name}' requires OSL runtime")
+}
+
+priv fn SvmBuilder.wrap_period(mut s: SvmBuilder, p: Sig, period: Sig) -> Result<Sig, str> {
+    if oslb_is_vec(p) || oslb_is_vec(period) {
+        let id = s.alloc("vector_math", oslb_p2(
+            "math_type", ba_scene_graph.ShaderValue.Enum("wrap"),
+            "vector3", ba_scene_graph.ShaderValue.F3([0.0, 0.0, 0.0]),
+        ))
+        s.bind_v(id, "vector1", p)?
+        s.bind_v(id, "vector2", period)?
+        .Ok(Sig.NodeV(id, "vector"))
+    } else {
+        s.math2("floored_modulo", p, period)
+    }
+}
+
+priv fn oslb_as_const_v(sig: Sig) -> Option<[f32; 3]> {
+    match sig {
+        .ConstV(v) => .Some(v),
+        .ConstF(v) => .Some([v, v, v]),
+        _ => .None,
+    }
+}
+
+priv fn oslb_fold_math1(op: str, x: f32) -> Option<f32> {
+    let r = match op {
+        "absolute" => std.f32.abs(x),
+        "floor" => std.f32.floor(x),
+        "ceil" => std.f32.ceil(x),
+        "round" => std.f32.round(x),
+        "trunc" => std.f32.trunc(x),
+        "fraction" => x - std.f32.floor(x),
+        "sqrt" => {
+            if x >= 0.0f32 {
+                std.f32.sqrt(x)
+            } else {
+                return .None
+            }
+        }
+        "sine" => std.f32.sin(x),
+        "cosine" => std.f32.cos(x),
+        "tangent" => std.f32.tan(x),
+        "radians" => x * (std.f32.PI / 180.0f32),
+        "degrees" => x * (180.0f32 / std.f32.PI),
+        "exponent" => std.f32.exp(x),
+        _ => return .None,
+    }
+    if std.f32.is_finite(r) {
+        .Some(r)
+    } else {
+        .None
+    }
+}
+
+priv fn oslb_fold_math2(op: str, x: f32, y: f32) -> Option<f32> {
+    let r = match op {
+        "add" => x + y,
+        "subtract" => x - y,
+        "multiply" => x * y,
+        "divide" => {
+            if y == 0.0f32 {
+                0.0f32
+            } else {
+                x / y
+            }
+        }
+        "minimum" => std.f32.min(x, y),
+        "maximum" => std.f32.max(x, y),
+        "less_than" => {
+            if x < y {
+                1.0f32
+            } else {
+                0.0f32
+            }
+        }
+        "greater_than" => {
+            if x > y {
+                1.0f32
+            } else {
+                0.0f32
+            }
+        }
+        "power" => std.f32.pow(x, y),
+        _ => return .None,
+    }
+    if std.f32.is_finite(r) {
+        .Some(r)
+    } else {
+        .None
+    }
+}
+
+priv fn oslb_fold_vmath2(op: str, x: [f32; 3], y: [f32; 3]) -> Option<Sig> {
+    match op {
+        "add" => .Some(Sig.ConstV([x[0] + y[0], x[1] + y[1], x[2] + y[2]])),
+        "subtract" => .Some(Sig.ConstV([x[0] - y[0], x[1] - y[1], x[2] - y[2]])),
+        "multiply" => .Some(Sig.ConstV([x[0] * y[0], x[1] * y[1], x[2] * y[2]])),
+        "dot_product" => .Some(Sig.ConstF(x[0] * y[0] + x[1] * y[1] + x[2] * y[2])),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small shared helpers
+
+priv fn oslb_env_get(env: Map<str, Sig>, key: str, fallback: Sig) -> Sig {
+    match env.lookup_str(key) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn oslb_arg(args: Vec<Sig>, i: u64) -> Result<Sig, str> {
+    match args.get_cloned(i) {
+        .Some(v) => .Ok(v),
+        .None => .Err("missing OSL call argument"),
+    }
+}
+
+priv fn oslb_expr_arg(args: Vec<Expr>, i: u64) -> Result<Expr, str> {
+    match args.get_cloned(i) {
+        .Some(v) => .Ok(v),
+        .None => .Err("missing expression argument"),
+    }
+}
+
+priv fn oslb_opt_sig_eq(a: Option<Box<Sig>>, b: Option<Box<Sig>>) -> bool {
+    match a {
+        .Some(x) => {
+            match b {
+                .Some(y) => oslb_sig_eq(std.Box.view(x), std.Box.view(y)),
+                .None => false,
+            }
+        }
+        .None => {
+            match b {
+                .None => true,
+                .Some(_) => false,
+            }
+        }
+    }
+}
+
+priv fn oslb_sig_eq(a: Sig, b: Sig) -> bool {
+    match a {
+        .ConstF(x) => {
+            match b {
+                .ConstF(y) => x == y,
+                _ => false,
+            }
+        }
+        .ConstV(x) => {
+            match b {
+                .ConstV(y) => x[0] == y[0] && x[1] == y[1] && x[2] == y[2],
+                _ => false,
+            }
+        }
+        .NodeF(ai, ao) => {
+            match b {
+                .NodeF(bi, bo) => ai == bi && ao == bo,
+                _ => false,
+            }
+        }
+        .NodeV(ai, ao) => {
+            match b {
+                .NodeV(bi, bo) => ai == bi && ao == bo,
+                _ => false,
+            }
+        }
+        .InF(x) => {
+            match b {
+                .InF(y) => x == y,
+                _ => false,
+            }
+        }
+        .InV(x) => {
+            match b {
+                .InV(y) => x == y,
+                _ => false,
+            }
+        }
+        .Str(x) => {
+            match b {
+                .Str(y) => x == y,
+                _ => false,
+            }
+        }
+        .Closure(x) => {
+            match b {
+                .Closure(y) => oslb_closure_eq(x, y),
+                _ => false,
+            }
+        }
+    }
+}
+
+priv fn oslb_closure_eq(a: ClosureSig, b: ClosureSig) -> bool {
+    match a {
+        .Zero => {
+            match b {
+                .Zero => true,
+                _ => false,
+            }
+        }
+        .Diffuse { weight, normal, roughness } => {
+            match b {
+                .Diffuse { weight: bw, normal: bn, roughness: br } => {
+                    oslb_sig_eq(std.Box.view(weight), std.Box.view(bw))
+                        && oslb_opt_sig_eq(normal, bn)
+                        && oslb_sig_eq(std.Box.view(roughness), std.Box.view(br))
+                }
+                _ => false,
+            }
+        }
+        .Glossy { weight, normal, roughness, dist } => {
+            match b {
+                .Glossy { weight: bw, normal: bn, roughness: br, dist: bd } => {
+                    oslb_sig_eq(std.Box.view(weight), std.Box.view(bw))
+                        && oslb_opt_sig_eq(normal, bn)
+                        && oslb_sig_eq(std.Box.view(roughness), std.Box.view(br))
+                        && dist == bd
+                }
+                _ => false,
+            }
+        }
+        .Refraction { weight, normal, roughness, ior, dist } => {
+            match b {
+                .Refraction { weight: bw, normal: bn, roughness: br, ior: bi, dist: bd } => {
+                    oslb_sig_eq(std.Box.view(weight), std.Box.view(bw))
+                        && oslb_opt_sig_eq(normal, bn)
+                        && oslb_sig_eq(std.Box.view(roughness), std.Box.view(br))
+                        && oslb_sig_eq(std.Box.view(ior), std.Box.view(bi))
+                        && dist == bd
+                }
+                _ => false,
+            }
+        }
+        .Emission { color, strength } => {
+            match b {
+                .Emission { color: bc, strength: bs } => {
+                    oslb_sig_eq(std.Box.view(color), std.Box.view(bc))
+                        && oslb_sig_eq(std.Box.view(strength), std.Box.view(bs))
+                }
+                _ => false,
+            }
+        }
+        .Background { color, strength } => {
+            match b {
+                .Background { color: bc, strength: bs } => {
+                    oslb_sig_eq(std.Box.view(color), std.Box.view(bc))
+                        && oslb_sig_eq(std.Box.view(strength), std.Box.view(bs))
+                }
+                _ => false,
+            }
+        }
+        .Transparent { weight } => {
+            match b {
+                .Transparent { weight: bw } => {
+                    oslb_sig_eq(std.Box.view(weight), std.Box.view(bw))
+                }
+                _ => false,
+            }
+        }
+        .Translucent { weight, normal } => {
+            match b {
+                .Translucent { weight: bw, normal: bn } => {
+                    oslb_sig_eq(std.Box.view(weight), std.Box.view(bw))
+                        && oslb_opt_sig_eq(normal, bn)
+                }
+                _ => false,
+            }
+        }
+        .Add(ca, cb) => {
+            match b {
+                .Add(da, db) => {
+                    oslb_closure_eq(std.Box.view(ca), std.Box.view(da))
+                        && oslb_closure_eq(std.Box.view(cb), std.Box.view(db))
+                }
+                _ => false,
+            }
+        }
+        .Mix(ca, cb, fac) => {
+            match b {
+                .Mix(da, db, bf) => {
+                    oslb_closure_eq(std.Box.view(ca), std.Box.view(da))
+                        && oslb_closure_eq(std.Box.view(cb), std.Box.view(db))
+                        && oslb_sig_eq(std.Box.view(fac), std.Box.view(bf))
+                }
+                _ => false,
+            }
+        }
+        .Input(x) => {
+            match b {
+                .Input(y) => x == y,
+                _ => false,
+            }
+        }
+    }
+}

@@ -1,0 +1,291 @@
+namespace ba_cloth_gpu
+
+// Shared cloth types: fabric presets, solver settings, validation helpers,
+// skinning bind vertices, constraint batches and GPU solver model/input.
+// World-space cloth, SI units. Compliance is m/N (distance) and rad/Nm (angle),
+// not per-step stiffness coefficients.
+
+@derive(Eq, Show)
+pub struct Fabric {
+    pub name: str
+    pub kg_m2: f32
+    pub stretch: f32
+    pub shear: f32
+    pub bend: f32
+    pub drag: f32
+    pub lift: f32
+    pub friction: f32
+}
+
+pub const PRESET_NAMES: [str; 7] = [
+    "cotton_twill",
+    "denim",
+    "wool_coat",
+    "silk",
+    "leather",
+    "jersey",
+    "linen",
+]
+
+/// Starting estimates, not measured swatch calibrations.
+pub fn presets() -> [Fabric; 7] {
+    [
+        Fabric {
+            name: "cotton_twill",
+            kg_m2: 0.24f32,
+            stretch: 0.00004f32,
+            shear: 0.0009f32,
+            bend: 1600.0f32,
+            drag: 1.1f32,
+            lift: 0.12f32,
+            friction: 0.45f32,
+        },
+        Fabric {
+            name: "denim",
+            kg_m2: 0.43f32,
+            stretch: 0.00002f32,
+            shear: 0.0004f32,
+            bend: 600.0f32,
+            drag: 1.2f32,
+            lift: 0.08f32,
+            friction: 0.55f32,
+        },
+        Fabric {
+            name: "wool_coat",
+            kg_m2: 0.56f32,
+            stretch: 0.00005f32,
+            shear: 0.0007f32,
+            bend: 430.0f32,
+            drag: 1.35f32,
+            lift: 0.09f32,
+            friction: 0.62f32,
+        },
+        Fabric {
+            name: "silk",
+            kg_m2: 0.07f32,
+            stretch: 0.00008f32,
+            shear: 0.002f32,
+            bend: 18000.0f32,
+            drag: 0.75f32,
+            lift: 0.28f32,
+            friction: 0.21f32,
+        },
+        Fabric {
+            name: "leather",
+            kg_m2: 0.72f32,
+            stretch: 0.00003f32,
+            shear: 0.0003f32,
+            bend: 220.0f32,
+            drag: 1.04f32,
+            lift: 0.06f32,
+            friction: 0.52f32,
+        },
+        Fabric {
+            name: "jersey",
+            kg_m2: 0.18f32,
+            stretch: 0.001f32,
+            shear: 0.005f32,
+            bend: 4600.0f32,
+            drag: 1.15f32,
+            lift: 0.15f32,
+            friction: 0.51f32,
+        },
+        Fabric {
+            name: "linen",
+            kg_m2: 0.19f32,
+            stretch: 0.00003f32,
+            shear: 0.001f32,
+            bend: 1100.0f32,
+            drag: 1.08f32,
+            lift: 0.14f32,
+            friction: 0.39f32,
+        },
+    ]
+}
+
+pub fn preset_count() -> u64 {
+    7u64
+}
+
+pub fn preset_get(i: u64) -> Option<Fabric> {
+    let all = presets()
+    if i >= all.len() {
+        return .None
+    }
+    let p = all[i]
+    .Some(Fabric {
+        name: p.name.clone(),
+        kg_m2: p.kg_m2,
+        stretch: p.stretch,
+        shear: p.shear,
+        bend: p.bend,
+        drag: p.drag,
+        lift: p.lift,
+        friction: p.friction,
+    })
+}
+
+pub fn preset_at(i: u64) -> Fabric {
+    let all = presets()
+    let p = all[i]
+    Fabric {
+        name: p.name.clone(),
+        kg_m2: p.kg_m2,
+        stretch: p.stretch,
+        shear: p.shear,
+        bend: p.bend,
+        drag: p.drag,
+        lift: p.lift,
+        friction: p.friction,
+    }
+}
+
+pub fn preset_named(name: str) -> Option<Fabric> {
+    let all = presets()
+    for i in 0u64..all.len() {
+        let p = all[i]
+        if p.name == name {
+            return .Some(Fabric {
+                name: p.name.clone(),
+                kg_m2: p.kg_m2,
+                stretch: p.stretch,
+                shear: p.shear,
+                bend: p.bend,
+                drag: p.drag,
+                lift: p.lift,
+                friction: p.friction,
+            })
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct Settings {
+    pub fps: f32
+    pub gravity: [f32; 3]
+    pub wind: [f32; 3]
+    pub damping: f32
+    /// 0 damps against still air, 1 against the motion of the targets.
+    pub follow: f32
+    pub substeps: u32
+    pub iterations: u32
+    pub thickness: f32
+    pub self_distance: f32
+    pub pin_compliance: f32
+    pub speed_limit: f32
+    pub budget_mb: u32
+    /// Let contradictory kinematic targets yield to cloth strain/contact.
+    pub relax_pins: bool
+}
+
+pub fn Settings.default() -> Settings {
+    Settings {
+        fps: 24.0f32,
+        gravity: [0.0f32, 0.0f32, -9.81f32],
+        wind: [0.0f32, 0.0f32, 0.0f32],
+        damping: 0.7f32,
+        follow: 0.0f32,
+        substeps: 12u32,
+        iterations: 1u32,
+        thickness: 0.003f32,
+        self_distance: 0.006f32,
+        pin_compliance: 0.0001f32,
+        speed_limit: 20.0f32,
+        budget_mb: 512u32,
+        relax_pins: false,
+    }
+}
+
+pub fn Settings.duplicate(s: Settings) -> Settings {
+    s.clone()
+}
+
+pub fn Settings.validate(s: Settings, solid: bool) fails { Error } {
+    let max_iterations: u32 = if solid { 8u32 } else { 2u32 }
+    let bad = s.substeps < 8u32 || s.substeps > 20u32
+        || s.iterations < 1u32 || s.iterations > max_iterations
+        || !(s.fps >= 1.0f32 && s.fps <= 1000.0f32)
+        || !(s.thickness >= 0.00001f32 && s.thickness <= 10.0f32)
+        || !(s.self_distance >= 0.0f32 && s.self_distance <= 10.0f32)
+        || !(s.speed_limit >= 0.001f32 && s.speed_limit <= 1000.0f32)
+        || !(s.follow >= 0.0f32 && s.follow <= 1.0f32)
+        || !(s.pin_compliance >= 0.0f32 && s.pin_compliance <= 1000000.0f32)
+        || !(s.damping >= 0.0f32 && s.damping <= 1000000.0f32)
+        || !(std.f32.abs(s.wind[0u64]) <= 10000.0f32)
+        || !(std.f32.abs(s.wind[1u64]) <= 10000.0f32)
+        || !(std.f32.abs(s.wind[2u64]) <= 10000.0f32)
+        || !(std.f32.abs(s.gravity[0u64]) <= 10000.0f32)
+        || !(std.f32.abs(s.gravity[1u64]) <= 10000.0f32)
+        || !(std.f32.abs(s.gravity[2u64]) <= 10000.0f32)
+    if bad {
+        fail err("invalid XPBD settings (8–20 substeps, 1–${max_iterations} iterations, SI units)")
+    }
+}
+
+pub fn check_points(pts: [[f32; 3]], count: u64) fails { Error } {
+    if pts.len() != count {
+        fail err("invalid positions or changing topology")
+    }
+    for i in 0u64..pts.len() {
+        let p = pts[i]
+        if !(std.f32.abs(p[0u64]) <= 1000000.0f32)
+            || !(std.f32.abs(p[1u64]) <= 1000000.0f32)
+            || !(std.f32.abs(p[2u64]) <= 1000000.0f32) {
+            fail err("invalid positions or changing topology")
+        }
+    }
+}
+
+pub fn check_faces(faces: [[u32; 3]], count: u64) fails { Error } {
+    for i in 0u64..faces.len() {
+        let f = faces[i]
+        for j in 0u64..3u64 {
+            if f[j].to_u64() >= count {
+                fail err("triangle index out of range")
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BindVertex {
+    pub rest: [f32; 4]
+    pub joints: [u32; 4]
+    pub weights: [f32; 4]
+}
+
+pub fn BindVertex.new(p: [f32; 3], joints: [u32; 4], weights: [f32; 4]) -> BindVertex {
+    BindVertex {
+        rest: [p[0u64], p[1u64], p[2u64], 1.0f32],
+        joints: joints,
+        weights: weights,
+    }
+}
+
+pub fn BindVertex.rigid(p: [f32; 3], joint: u32) -> BindVertex {
+    BindVertex.new(p, [joint; 4], [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+}
+
+@derive(Copy, Eq, Show)
+pub struct Batch {
+    pub start: u32
+    pub count: u32
+    pub bend: bool
+}
+
+pub struct SolverModel {
+    pub inv: Vec<f32>
+    pub batches: Vec<Batch>
+    pub air: [f32; 3]
+    pub embedded: u64
+    pub reinforced: bool
+}
+
+pub struct SolverInput {
+    pub model: SolverModel
+    pub initial: Vec<[f32; 3]>
+    pub pins: Vec<f32>
+    pub rules: Vec<u8>
+    pub incident: Vec<u8>
+}

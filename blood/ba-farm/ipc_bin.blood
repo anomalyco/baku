@@ -216,7 +216,7 @@ priv fn ipcb_permit_id_hex(op: Hash32) -> str needs {} {
 }
 
 priv fn ipcb_scope_gen(root: str, session: str)
-    -> (Hash32, Option<Id16>) needs { FarmOs, std.sys.Fs, ba_bridge.Bridge , ba_supervisor.SupOs } fails { FarmError } {
+    -> (Hash32, Option<Id16>) needs { FarmOs, std.sys.Fs , ba_supervisor.SupOs } fails { FarmError } {
     let tpaths = trust_paths(root)?
     let names = trust_names_new(tpaths.farm_state_dir, root, tpaths.trust_base, tpaths.config_file)
     let scope = trust_names_scope(names)
@@ -259,7 +259,7 @@ priv fn ipcb_read_live(s: view IpcStream, timeout_ms: u64) -> WireMsg
 }
 
 priv fn ipcb_open_client(root: str, session: str, permit: Option<str>)
-    -> (IpcStream, Hash32, Option<Id16>) needs { FarmOs, std.sys.Fs, std.sys.Clock, ba_bridge.Bridge , ba_supervisor.SupOs } fails { FarmError } {
+    -> (IpcStream, Hash32, Option<Id16>) needs { FarmOs, std.sys.Fs, std.sys.Clock , ba_supervisor.SupOs } fails { FarmError } {
     let (scope, generation) = ipcb_scope_gen(root, session)?
     let has_permit = permit is .Some
     if generation is .None && !has_permit {
@@ -680,7 +680,7 @@ priv fn ipcb_drive_pinned_render(h: view std.sync.Shared<std.sync.Mutex<BrokerSt
 
 pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
     root: str, s: IpcStream, tag: u8, body: [u8], stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, FarmTransport, ba_bridge.Bridge }
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, FarmTransport }
     fails { FarmError } {
     let names = h.with_mutex { mut st => st.names.clone() }
     let scope = trust_names_scope(names)
@@ -690,20 +690,39 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             ipcb_write_refused(s, "foreign_broker", "request scope does not match this Home broker", "Use the broker that owns this runtime, state and config root.")?
             return
         }
-        let named = trust_names_lookup(names, req.session)?
-        if !ipc_opt_id_eq(named, req.generation) {
-            ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
-            return
-        }
         let permit_opt: Option<BrokerPermit> = .None
+        let skip_gen_check = false
         if req.permit_raw.len() > 0u64 {
             match ipcb_permits_parse(req.permit_raw.clone(), req.scope) {
-                .Some(v) => permit_opt = .Some(v),
+                .Some(v) => {
+                    if v.skip_home && req.generation is .None {
+                        skip_gen_check = true
+                    }
+                    permit_opt = .Some(v)
+                },
                 .None => {
                     ipcb_write_refused(s, "invalid_permit", "invalid cloud operation ID", "Pass cloud:, cloud-only: or cloud-forward: followed by 32 lowercase hex characters.")?
                     return
                 },
             }
+        }
+        if !skip_gen_check {
+            let named = trust_names_lookup(names, req.session)?
+            if !ipc_opt_id_eq(named, req.generation) {
+                ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
+                return
+            }
+        }
+        match permit_opt.clone() {
+            .Some(bp) => if !broker_check_permit(h, req.session.clone(), bp.clone(), fos_now_ms()) {
+                ipcb_write_refused(s, "invalid_permit", "cloud permit is missing, expired, or already consumed", "Retry the cloud operation to obtain a fresh permit.")?
+                return
+            },
+            .None => {},
+        }
+        if req.bundle_len > broker_MAX_SCENE {
+            ipcb_write_refused(s, "invalid_request", "input bundle size ${req.bundle_len} is outside the supported range", "Provide a non-empty scene no larger than 64 GiB.")?
+            return
         }
         ipcb_write_frame(s, ipcb_TAG_UPLOAD_READY, Vec.new<u8>())?
         let stage_dir = std.path.join(root, "remote-run-stage")
@@ -802,20 +821,35 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
         let .Some(spec0) = spec else {
             return
         }
-        let named = trust_names_lookup(names, spec0.session)?
-        if !ipc_opt_id_eq(named, req.generation) {
-            ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
-            return
-        }
         let permit_opt: Option<BrokerPermit> = .None
+        let skip_gen_check = false
         if req.permit_raw.len() > 0u64 {
             match ipcb_permits_parse(req.permit_raw.clone(), req.scope) {
-                .Some(v) => permit_opt = .Some(v),
+                .Some(v) => {
+                    if v.skip_home && req.generation is .None {
+                        skip_gen_check = true
+                    }
+                    permit_opt = .Some(v)
+                },
                 .None => {
                     ipcb_write_refused(s, "invalid_permit", "invalid cloud operation ID", "Pass cloud:, cloud-only: or cloud-forward: followed by 32 lowercase hex characters.")?
                     return
                 },
             }
+        }
+        if !skip_gen_check {
+            let named = trust_names_lookup(names, spec0.session)?
+            if !ipc_opt_id_eq(named, req.generation) {
+                ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
+                return
+            }
+        }
+        match permit_opt.clone() {
+            .Some(bp) => if !broker_check_permit(h, spec0.session.clone(), bp.clone(), fos_now_ms()) {
+                ipcb_write_refused(s, "invalid_permit", "cloud permit is missing, expired, or already consumed", "Retry the cloud operation to obtain a fresh permit.")?
+                return
+            },
+            .None => {},
         }
         let pin_opt = try { Option.Some(wire_remote_scene_pin_decode(req.pin_bytes.clone())?) } catch {
             FarmError { .. } => {
@@ -889,20 +923,35 @@ pub fn ipcb_handle_home(h: view std.sync.Shared<std.sync.Mutex<BrokerState>>,
             ipcb_write_refused(s, "foreign_broker", "request scope does not match this Home broker", "Use the broker that owns this runtime, state and config root.")?
             return
         }
-        let named = trust_names_lookup(names, req.session)?
-        if !ipc_opt_id_eq(named, req.generation) {
-            ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
-            return
-        }
         let permit_opt: Option<BrokerPermit> = .None
+        let skip_gen_check = false
         if req.permit_raw.len() > 0u64 {
             match ipcb_permits_parse(req.permit_raw.clone(), req.scope) {
-                .Some(v) => permit_opt = .Some(v),
+                .Some(v) => {
+                    if v.skip_home && req.generation is .None {
+                        skip_gen_check = true
+                    }
+                    permit_opt = .Some(v)
+                },
                 .None => {
                     ipcb_write_refused(s, "invalid_permit", "invalid cloud operation ID", "Pass cloud:, cloud-only: or cloud-forward: followed by 32 lowercase hex characters.")?
                     return
                 },
             }
+        }
+        if !skip_gen_check {
+            let named = trust_names_lookup(names, req.session)?
+            if !ipc_opt_id_eq(named, req.generation) {
+                ipcb_write_refused(s, "stale_generation", "session grant generation is stale or missing", "Re-run the session grant and retry.")?
+                return
+            }
+        }
+        match permit_opt.clone() {
+            .Some(bp) => if !broker_check_permit(h, req.session.clone(), bp.clone(), fos_now_ms()) {
+                ipcb_write_refused(s, "invalid_permit", "cloud permit is missing, expired, or already consumed", "Retry the cloud operation to obtain a fresh permit.")?
+                return
+            },
+            .None => {},
         }
         let start_res = try { Option.Some(broker_pull_scene(h, req.session.clone(), req.generation, permit_opt, req.pin_bytes.clone(), fos_now_ms())?) } catch {
             FarmError { message, .. } => {
@@ -1087,7 +1136,7 @@ pub fn ipcb_handle_cloud_forward(cache: view std.sync.Shared<std.sync.Mutex<CasS
     mut w: WorkerState, root: str, s: IpcStream, tag: u8, body: [u8],
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Threads,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     let _ = cache
     if tag == ipcb_TAG_REMOTE_RUN {
         let req = ipcb_decode_remote_run_req(body)?
@@ -1098,6 +1147,11 @@ pub fn ipcb_handle_cloud_forward(cache: view std.sync.Shared<std.sync.Mutex<CasS
         }
         let selection = res.sel ?? fail farm_err_at(.Invalid, "missing cloud selection", "cloud-forward remote run", "Retry with a fresh cloud-forward permit.")
         let home_addr = res.home ?? fail farm_err_at(.Invalid, "missing Home address", "cloud-forward remote run", "Pair the worker with its Home broker.")
+        if req.bundle_len > broker_MAX_SCENE {
+            ipcb_cloud_cleanup_ep(res.ep, res.owned_ep)
+            ipcb_write_refused(s, "invalid_request", "input bundle size ${req.bundle_len} is outside the supported range", "Provide a non-empty scene no larger than 64 GiB.")?
+            return
+        }
         let file_sent = try { ipcb_write_frame(s, ipcb_TAG_UPLOAD_READY, Vec.new<u8>())? } catch {
             FarmError { .. } => {
                 ipcb_cloud_cleanup_ep(res.ep, res.owned_ep)
@@ -1300,7 +1354,7 @@ pub fn ipcb_handle_worker_forward(cache: view std.sync.Shared<std.sync.Mutex<Cas
     mut w: WorkerState, root: str, s: IpcStream, tag: u8, body: [u8],
     stop: view std.sync.Shared<std.sync.Atomic<bool>>) -> ()
     needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Threads,
-        FarmTransport, ba_bridge.Bridge } fails { FarmError } {
+        FarmTransport } fails { FarmError } {
     ipcb_handle_cloud_forward(cache, mut w, root, s, tag, body, stop)?
 }
 
@@ -1319,7 +1373,7 @@ priv fn ipcb_refused_parts(body: [u8]) -> (str, str, str) fails { FarmError } {
 
 pub fn ipcb_client_remote_run(root: str, session: str, permit: Option<str>,
     worker: Option<str>, spec_bytes: [u8], bundle_path: str) -> Vec<u8>
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge , ba_supervisor.SupOs }
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll , ba_supervisor.SupOs }
     fails { FarmError } {
     let opened = ipcb_open_client(root, session, permit)?
     let st = opened.0
@@ -1390,7 +1444,7 @@ pub fn ipcb_client_remote_run(root: str, session: str, permit: Option<str>,
 
 pub fn ipcb_client_start_remote(root: str, session: str, permit: Option<str>,
     pin_bytes: [u8], spec: RunSpec) -> BrokerStart
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge , ba_supervisor.SupOs }
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll , ba_supervisor.SupOs }
     fails { FarmError } {
     let opened = ipcb_open_client(root, session, permit)?
     let st = opened.0
@@ -1484,7 +1538,7 @@ priv fn ipcb_pull_receive(s: view IpcStream, fd: i32) -> (u64, [u8; 32], Hash32)
 
 pub fn ipcb_client_pull_scene(root: str, session: str, permit: Option<str>,
     pin_bytes: [u8], dest_path: str) -> (u64, Hash32)
-    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll, ba_bridge.Bridge , ba_supervisor.SupOs }
+    needs { FarmOs, std.sys.Fs, std.sys.Clock, std.sys.Poll , ba_supervisor.SupOs }
     fails { FarmError } {
     let opened = ipcb_open_client(root, session, permit)?
     let st = opened.0

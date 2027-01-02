@@ -1,0 +1,1122 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.handlers.config
+
+/// Where the effective config came from: the file, its parse state, keys ignored, environment
+/// overrides applied on top, and the parsed file config before environment overrides.
+pub struct ConfigStatus {
+    pub path: str
+    pub exists: bool
+    pub parse_error: Option<str>
+    pub unknown_keys: Vec<str>
+    pub env_overrides: std.BTreeMap<str, str>
+    pub file_config: Option<ba_protocol.BaConfig>
+    pub cfg: ba_protocol.BaConfig
+}
+
+/// True for the commands this module owns.
+pub fn is_control(cmd: str) -> bool {
+    match cmd {
+        "config.get" | "config.set" => true,
+        _ => false,
+    }
+}
+
+/// The config file currently in use: the session path override, else `BaConfig.config_path`
+/// (`BAKU_CONFIG`, then the platform's user config directory).
+pub fn config_path(state: ba_commands.state.SessionState) -> str needs { std.sys.Env } {
+    if state.config_path_override is .Some(p) {
+        return p.clone()
+    }
+    return ba_protocol.BaConfig.config_path()
+}
+
+/// Point config loading/saving at `p` instead of the default lookup (`None` restores it).
+pub fn set_config_path_override(mut state: ba_commands.state.SessionState, p: Option<str>) {
+    state.config_path_override = p.clone()
+}
+
+/// The session-only overrides this session holds (`config.set` without persist).
+pub fn session_overrides(state: ba_commands.state.SessionState) -> std.json.Value {
+    return state.session_overrides.clone()
+}
+
+/// Put back overrides saved by `session_overrides`: host policy keys are never restored as
+/// session overrides; an unknown or invalid session key is an error.
+pub fn restore_session_overrides(mut cfg: ba_protocol.BaConfig, mut state: ba_commands.state.SessionState, overrides: std.json.Value) -> Result<(), str> {
+    let entries: Vec<(str, std.json.Value)> = ba_commands.jv.entries(overrides)
+    let kept: std.json.Value = ba_commands.jv.obj()
+    let i: u64 = 0
+    while i < entries.len() {
+        let key: str = entries[i].0.clone()
+        if !is_host_key(key) {
+            if !is_known_key(key) {
+                return .Err("not a session config key: $key")
+            }
+            let probe: ba_protocol.BaConfig = ba_protocol.BaConfig.default()
+            let v1: std.json.Value = entries[i].1.clone()
+            match apply_key_value(mut probe, key, v1) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    return .Err("invalid session config value for $key: ${e.message}")
+                },
+            }
+            let v2: std.json.Value = entries[i].1.clone()
+            match apply_key_value(mut cfg, key, v2) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    return .Err("invalid session config value for $key: ${e.message}")
+                },
+            }
+            let v3: std.json.Value = entries[i].1.clone()
+            ba_commands.jv.set(mut kept, key, move v3)
+        }
+        i = i + 1
+    }
+    state.session_overrides = kept
+    return .Ok(())
+}
+
+/// Load the config file at `path`, then apply `BAKU_*` environment overrides on top.
+///
+/// A missing file is normal (defaults). A malformed file is reported in the status but never
+/// fails startup: a broken config must not brick a session the agent could fix with `config.set`.
+pub fn load_status(path: str) -> ConfigStatus needs { std.sys.Env, std.sys.Fs } {
+    let cfg: ba_protocol.BaConfig = ba_protocol.BaConfig.default()
+    let exists: bool = false
+    let parse_error: Option<str> = .None
+    let unknown_keys: Vec<str> = Vec.new<str>()
+    if ba_commands.path.exists(path) {
+        let rr: Result<str, str> = ba_commands.path.read_text(path)
+        match rr {
+            .Ok(text) => {
+                exists = true
+                if !is_blank(text) {
+                    match ba_commands.jv.parse(text) {
+                        .Ok(value) => {
+                            unknown_keys = unknown_keys_of(value)
+                            match ba_protocol.BaConfig.from_json_value(value) {
+                                .Ok(parsed) => {
+                                    let pc: ba_protocol.BaConfig = parsed
+                                    match ba_protocol.BaConfig.validate_host_policy(pc) {
+                                        .Ok(()) => {
+                                            cfg = pc
+                                        },
+                                        .Err(reason) => {
+                                            parse_error = .Some("host policy: $reason; host policy defaults apply")
+                                            ba_protocol.BaConfig.reset_host_policy(mut pc)
+                                            cfg = pc
+                                        },
+                                    }
+                                },
+                                .Err(e) => {
+                                    parse_error = .Some(e)
+                                },
+                            }
+                        },
+                        .Err(e) => {
+                            parse_error = .Some(e)
+                        },
+                    }
+                }
+            },
+            .Err(e) => {
+                parse_error = .Some(e)
+            },
+        }
+    }
+    expand_config_paths(mut cfg)
+    let file_config: Option<ba_protocol.BaConfig> = .None
+    if exists {
+        file_config = .Some(cfg.clone())
+    }
+    let applied: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    apply_env_overrides_all(mut cfg, mut applied)
+    return ConfigStatus {
+        path: path.clone(),
+        exists: exists,
+        parse_error: parse_error,
+        unknown_keys: unknown_keys,
+        env_overrides: applied,
+        file_config: file_config,
+        cfg: cfg,
+    }
+}
+
+/// Effective config for a session: the file, the environment, then this session's overrides.
+pub fn load_config(state: ba_commands.state.SessionState) -> Result<ba_protocol.BaConfig, ba_protocol.CommandError> needs { std.sys.Env, std.sys.Fs } {
+    let path: str = config_path(state)
+    let status: ConfigStatus = load_status(path)
+    let out: ba_protocol.BaConfig = status.cfg.clone()
+    let ov: std.json.Value = state.session_overrides.clone()
+    if is_json_object(ov) {
+        let entries: Vec<(str, std.json.Value)> = ba_commands.jv.entries(ov)
+        let i: u64 = 0
+        while i < entries.len() {
+            if is_known_key(entries[i].0) {
+                let v: std.json.Value = entries[i].1.clone()
+                match apply_key_value(mut out, entries[i].0, v) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+            i = i + 1
+        }
+    }
+    return .Ok(out)
+}
+
+/// `config.get`'s result for the session's in-memory config.
+pub fn get_result(cfg: ba_protocol.BaConfig, state: ba_commands.state.SessionState, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Env, std.sys.Fs } {
+    let _detail: bool = ba_commands.jv.bool_or(params, "detail", false)
+    let path: str = config_path(state)
+    let status: ConfigStatus = load_status(path)
+    let out: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut out, "config", public_config(cfg))
+    ba_commands.jv.set(mut out, "defaults", public_config(ba_protocol.BaConfig.default()))
+    ba_commands.jv.set(mut out, "effective", public_config(cfg))
+    ba_commands.jv.set(mut out, "path", ba_commands.jv.str_v(path))
+    ba_commands.jv.set(mut out, "exists", ba_commands.jv.bool_v(status.exists))
+    ba_commands.jv.set(mut out, "parse_error", ba_commands.jv.opt_str_v(status.parse_error))
+    ba_commands.jv.set(mut out, "unknown_keys", strs_json(status.unknown_keys))
+    ba_commands.jv.set(mut out, "env_overrides", env_map_json(status.env_overrides))
+    if status.file_config is .Some(fc) {
+        ba_commands.jv.set(mut out, "file_config", public_config(fc))
+    } else {
+        ba_commands.jv.set(mut out, "file_config", ba_commands.jv.null_v())
+    }
+    ba_commands.jv.set(mut out, "keys", strs_json(keys_vec()))
+    ba_commands.jv.set(mut out, "host_keys", strs_json(host_keys_vec()))
+    ba_commands.jv.set(mut out, "hint", ba_commands.jv.str_v("Change values with config.set; idle_shutdown_secs = 0 disables idle shutdown."))
+    return .Ok(out)
+}
+
+/// An integral number (including an integral float such as 4.0 or 6e4) as a JSON
+/// integer, matching what admission accepts for integer keys.
+priv fn admit_int_value(v: std.json.Value) -> std.json.Value {
+    let txt: str = ba_commands.jv.encode(v)
+    match ba_commands.jv.parse_u64_opt(txt) {
+        .Some(n) => return ba_commands.jv.u64_v(n),
+        .None => (),
+    }
+    match ba_commands.jv.parse_f64_opt(txt) {
+        .Some(x) => {
+            if std.f64.is_finite(x) && x >= 0.0f64 && x < 18446744073709551616.0f64 && std.f64.floor(x) == x {
+                return ba_commands.jv.u64_v(x.to_u64())
+            }
+        },
+        .None => (),
+    }
+    return v.clone()
+}
+
+priv fn admit_i64_value(v: std.json.Value) -> std.json.Value {
+    let txt: str = ba_commands.jv.encode(v)
+    match ba_commands.jv.parse_i64_opt(txt) {
+        .Some(n) => return ba_commands.jv.i64_v(n),
+        .None => (),
+    }
+    match ba_commands.jv.parse_f64_opt(txt) {
+        .Some(x) => {
+            if std.f64.is_finite(x) && std.f64.floor(x) == x && x >= -9223372036854775808.0f64 && x < 9223372036854775808.0f64 {
+                return ba_commands.jv.i64_v(x.to_i64())
+            }
+        },
+        .None => (),
+    }
+    return v.clone()
+}
+
+priv fn normalize_updates(updates: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new<(str, std.json.Value)>()
+    let i: u64 = 0u64
+    while i < updates.len() {
+        let key: str = updates[i].0.clone()
+        let val: std.json.Value = updates[i].1.clone()
+        if key == "cache_dir" || key == "gpu_slot_prefix" {
+            match val.as_str() {
+                .Some(s) => {
+                    if trim_of(s).len() == 0u64 {
+                        val = ba_commands.jv.null_v()
+                    }
+                },
+                .None => (),
+            }
+        }
+        if key == "gpu_priority" {
+            if is_json_object(val) {
+                let entries: Vec<(str, std.json.Value)> = ba_commands.jv.entries(val)
+                let map: std.json.Value = ba_commands.jv.obj()
+                let k: u64 = 0u64
+                while k < entries.len() {
+                    let pv: std.json.Value = admit_i64_value(entries[k].1.clone())
+                    ba_commands.jv.set(mut map, entries[k].0.clone(), move pv)
+                    k = k + 1u64
+                }
+                val = map
+            }
+        } else {
+            val = admit_int_value(val)
+        }
+        out.push((key, val))
+        i = i + 1u64
+    }
+    return out
+}
+
+/// `config.set`: validate the requested keys, apply them to `cfg`, persist them when asked (only
+/// the changed keys are merged into the file's current content) or keep them as session
+/// overrides, and report the new state.
+pub fn apply_update(mut cfg: ba_protocol.BaConfig, mut state: ba_commands.state.SessionState, params: std.json.Value, available_devices: [str]) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
+    let persist: bool = ba_commands.jv.flag(params, "persist", false)?
+    let apply_engine: bool = ba_commands.jv.flag(params, "apply_engine", true)?
+    let parsed_updates: Vec<(str, std.json.Value)> = parse_updates(params)?
+    if parsed_updates.len() == 0u64 {
+        let hint: str = "Pass each key as a parameter, e.g. {\"gpu_slots\": 4}; keys: ${keys_csv()}"
+        return .Err(ba_commands.jv.err_hint(ba_protocol.ErrorCode.ValidationError, "config.set received no keys", hint))
+    }
+    let updates: Vec<(str, std.json.Value)> = normalize_updates(parsed_updates)
+    let probe: ba_protocol.BaConfig = ba_protocol.BaConfig.default()
+    let i: u64 = 0
+    while i < updates.len() {
+        let v: std.json.Value = updates[i].1.clone()
+        apply_key_value(mut probe, updates[i].0, v)?
+        i = i + 1
+    }
+    let staged: ba_protocol.BaConfig = cfg.clone()
+    let changed: Vec<str> = Vec.new<str>()
+    let cycles_updated: bool = false
+    i = 0
+    while i < updates.len() {
+        let v: std.json.Value = updates[i].1.clone()
+        apply_key_value(mut staged, updates[i].0, v)?
+        changed.push(updates[i].0.clone())
+        if ba_commands.jv.eq_ci(updates[i].0, "cycles_device") {
+            cycles_updated = true
+        }
+        i = i + 1
+    }
+    if cycles_updated {
+        if !ba_commands.jv.eq_ci(staged.cycles_device, "AUTO") && !ba_commands.jv.eq_ci(staged.cycles_device, "CPU") {
+            if persist && !apply_engine {
+                return .Err(ba_commands.jv.err_val_hint("Cannot persist named Cycles device '${staged.cycles_device}' without verifying it against the active renderer (apply_engine: false)", "Set apply_engine: true to verify before persisting, pass AUTO or CPU, or set persist: false."))
+            }
+            if !device_in_list(staged.cycles_device, available_devices) {
+                if persist || apply_engine {
+                    return .Err(ba_commands.jv.err_val_hint("Cycles device '${staged.cycles_device}' is not available on this machine", "Available devices: ${join_list(available_devices)} — pass AUTO or CPU, or set persist: false, apply_engine: false."))
+                }
+            }
+        }
+    }
+    let persisted: bool = false
+    let written_path: Option<str> = .None
+    let written_bytes: Option<u64> = .None
+    let persist_error: Option<str> = .None
+    cfg = staged.clone()
+    if persist {
+        let path: str = config_path(state)
+        match persist_keys_to(path.clone(), staged.clone(), changed.clone()) {
+            .Ok(n) => {
+                persisted = true
+                written_path = .Some(path.clone())
+                written_bytes = .Some(n)
+                drop_overrides(mut state, changed.clone())
+            },
+            .Err(msg) => {
+                persist_error = .Some(msg)
+                if changed.len() > 0 {
+                    record_overrides(mut state, updates.clone())
+                }
+            },
+        }
+    } else {
+        if changed.len() > 0 {
+            record_overrides(mut state, updates)
+        }
+    }
+    let effective: str = resolve_cycles_device(cfg.cycles_device, available_devices)
+    let warnings: Vec<str> = Vec.new<str>()
+    if available_devices.len > 0 {
+        if !ba_commands.jv.eq_ci(cfg.cycles_device, "AUTO") {
+            if !device_in_list(cfg.cycles_device, available_devices) {
+                warnings.push("cycles_device ${cfg.cycles_device} is not among the available devices (${join_list(available_devices)}); Blender may fall back")
+            }
+        }
+    }
+    let decision: (bool, str) = ba_protocol.BaConfig.gpu_decision_from(cfg, .None)
+    let (gpu_on, reason) = decision
+    if apply_engine {
+        state.gpu_reason = reason.clone()
+    }
+    let out: std.json.Value = get_result(cfg, state, params)?
+    ba_commands.jv.set(mut out, "changed", strs_json(changed.clone()))
+    ba_commands.jv.set(mut out, "updated", strs_json(changed))
+    ba_commands.jv.set(mut out, "persisted", ba_commands.jv.bool_v(persisted))
+    ba_commands.jv.set(mut out, "path", ba_commands.jv.opt_str_v(written_path))
+    ba_commands.jv.set(mut out, "bytes", ba_commands.jv.opt_u64_v(written_bytes))
+    ba_commands.jv.set(mut out, "persist_error", ba_commands.jv.opt_str_v(persist_error))
+    ba_commands.jv.set(mut out, "applied_engine", ba_commands.jv.bool_v(apply_engine))
+    ba_commands.jv.set(mut out, "cycles_device_effective", ba_commands.jv.str_v(effective))
+    ba_commands.jv.set(mut out, "warnings", strs_json(warnings))
+    ba_commands.jv.set(mut out, "gpu_enabled", ba_commands.jv.bool_v(gpu_on))
+    ba_commands.jv.set(mut out, "gpu_reason", ba_commands.jv.str_v(reason))
+    return .Ok(out)
+}
+
+/// Daemon-side entry point for an admitted config command.
+pub fn control(mut ctx: ba_commands.state.CommandContext, cmd: str, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs, ba_commands.svc.core.CoreSvc } {
+    if !is_control(cmd) {
+        return .Err(ba_commands.jv.err_unknown_cmd(cmd))
+    }
+    let p: std.json.Value = params.clone()
+    ba_commands.path.expand_path_params(cmd, mut p, "")?
+    let is_get: bool = match cmd {
+        "config.get" => true,
+        _ => false,
+    }
+    if is_get {
+        return get_result(ctx.config, ctx.state, p)
+    }
+    let decision: (bool, str) = ba_protocol.BaConfig.gpu_decision_from(ctx.config, .None)
+    let (gpu_on, _reason) = decision
+    let devices: Vec<str> = ba_commands.svc.core.CoreSvc.probe_cycles_devices(gpu_on)
+    return apply_update(mut ctx.config, mut ctx.state, p, devices.view_of())
+}
+
+/// Collect the requested updates from `config.set` params: every config key is a parameter of
+/// its own, next to `persist` and `apply_engine`.
+pub fn parse_updates(params: std.json.Value) -> Result<Vec<(str, std.json.Value)>, ba_protocol.CommandError> {
+    let entries: Vec<(str, std.json.Value)> = ba_commands.jv.entries(params)
+    let updates: Vec<(str, std.json.Value)> = Vec.new<(str, std.json.Value)>()
+    let i: u64 = 0
+    while i < entries.len() {
+        let key: str = entries[i].0.clone()
+        let skip: bool = match key {
+            "persist" | "apply_engine" => true,
+            _ => false,
+        }
+        if !skip {
+            updates.push((entries[i].0.clone(), entries[i].1.clone()))
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < updates.len() {
+        let key: str = updates[i].0.clone()
+        if is_host_key(key) {
+            return .Err(host_key_error(key))
+        }
+        if !is_known_key(key) {
+            return .Err(unknown_key_error(key))
+        }
+        i = i + 1
+    }
+    return .Ok(updates)
+}
+
+/// Validate and apply a single config key to `cfg` in memory.
+pub fn apply_key_value(mut cfg: ba_protocol.BaConfig, key: str, v: std.json.Value) -> Result<(), ba_protocol.CommandError> {
+    match key {
+        "gpu" => {
+            match ba_protocol.GpuMode.from_json_value(v) {
+                .Some(m) => {
+                    cfg.gpu = m
+                    return .Ok(())
+                },
+                .None => {
+                    return .Err(invalid(key, "expected \"auto\", true or false"))
+                },
+            }
+        },
+        "default_engine" => {
+            let cs: Vec<str> = engine_choices()
+            let chosen: str = as_choice(key, v, cs.view_of())?
+            cfg.default_engine = chosen
+            return .Ok(())
+        },
+        "cycles_device" => {
+            let cs: Vec<str> = cycles_devices_vec()
+            let chosen: str = as_choice(key, v, cs.view_of())?
+            cfg.cycles_device = chosen
+            return .Ok(())
+        },
+        "cache_dir" => {
+            match v {
+                .Null => {
+                    cfg.cache_dir = .None
+                    return .Ok(())
+                },
+                _ => {
+                    let s: str = as_string(key, v)?
+                    cfg.cache_dir = .Some(s)
+                    return .Ok(())
+                },
+            }
+        },
+        "default_timeout_ms" => {
+            let n: u64 = as_number(key, v, 1, 86400000)?
+            cfg.default_timeout_ms = n
+            return .Ok(())
+        },
+        "idle_shutdown_secs" => {
+            let n: u64 = as_number(key, v, 0, std.u64.MAX)?
+            cfg.idle_shutdown_secs = n
+            return .Ok(())
+        },
+        "render_stall_secs" => {
+            let n: u64 = as_number(key, v, 0, std.u64.MAX)?
+            cfg.render_stall_secs = n
+            return .Ok(())
+        },
+        "log_level" => {
+            let cs: Vec<str> = log_levels_vec()
+            let chosen: str = as_choice(key, v, cs.view_of())?
+            cfg.log_level = chosen
+            return .Ok(())
+        },
+        "shader_cache_size" => {
+            let n: u64 = as_number(key, v, 0, ba_protocol.SHADER_CACHE_SIZE_CEILING)?
+            cfg.shader_cache_size = n
+            return .Ok(())
+        },
+        "gpu_slots" => {
+            let n: u64 = as_number(key, v, 0, 64)?
+            cfg.gpu_slots = n
+            return .Ok(())
+        },
+        "gpu_min_free_mib" => {
+            let n: u64 = as_number(key, v, 0, 1048576)?
+            cfg.gpu_min_free_mib = n
+            return .Ok(())
+        },
+        "gpu_slot_prefix" => {
+            match v {
+                .Null => {
+                    cfg.gpu_slot_prefix = .None
+                    return .Ok(())
+                },
+                _ => {
+                    let s: str = as_string(key, v)?
+                    cfg.gpu_slot_prefix = .Some(s)
+                    return .Ok(())
+                },
+            }
+        },
+        "gpu_slots_for_cpu_renders" => {
+            let b: bool = as_boolean(key, v)?
+            cfg.gpu_slots_for_cpu_renders = b
+            return .Ok(())
+        },
+        "tasks" => {
+            let b: bool = as_boolean(key, v)?
+            cfg.tasks = b
+            return .Ok(())
+        },
+        "gpu_priority" => {
+            if !is_json_object(v) {
+                return .Err(invalid(key, "expected an object of session name or prefix* to priority"))
+            }
+            let entries: Vec<(str, std.json.Value)> = ba_commands.jv.entries(v)
+            let map: std.OrderedMap<str, i32> = std.OrderedMap.new<str, i32>()
+            let i: u64 = 0
+            while i < entries.len() {
+                let pattern: str = entries[i].0.clone()
+                let pv: std.json.Value = admit_i64_value(entries[i].1.clone())
+                let pj: str = ba_commands.jv.encode(pv)
+                match ba_commands.jv.parse_i64_opt(pj) {
+                    .Some(n) => {
+                        if n < -100 || n > 100 {
+                            return .Err(invalid(key, "'$pattern': expected an integer in -100..=100"))
+                        }
+                        let kk: str = pattern.clone()
+                        map.insert(move kk, n.to_i32())
+                    },
+                    .None => {
+                        return .Err(invalid(key, "'$pattern': expected an integer in -100..=100"))
+                    },
+                }
+                i = i + 1
+            }
+            cfg.gpu_priority = map
+            return .Ok(())
+        },
+        "file_rollback_max_bytes" => {
+            let n: u64 = as_number(key, v, 0, ba_protocol.FILE_ROLLBACK_MAX_BYTES_CEILING)?
+            cfg.file_rollback_max_bytes = n
+            return .Ok(())
+        },
+        other => {
+            let err: ba_protocol.CommandError = ba_commands.jv.err_hint(ba_protocol.ErrorCode.ValidationError, "Unknown config key '$other'", "Valid keys: ${keys_csv()}")
+            return .Err(err.with_details(valid_keys_details()))
+        },
+    }
+}
+
+/// Merge the live values of the `set` keys into the config file at `path`, leaving every other
+/// key in the file (unknown ones included) as it was. The read-modify-write runs under an
+/// exclusive lock on a sibling `.<name>.lock` file and writes atomically with mode 0600. A file
+/// that is not a JSON object is left untouched and reported.
+pub fn persist_keys_to(path: str, cfg: ba_protocol.BaConfig, set: Vec<str>) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, ba_supervisor.SupOs } {
+    match ba_commands.path.ensure_parent(path) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e.message.clone()),
+    }
+    let parent_raw: str = ba_commands.path.parent_or_empty(path)
+    let lock_name: str = match ba_commands.path.file_name(path) {
+        .Some(n) => ".${n}.lock",
+        .None => ".config.json.lock",
+    }
+    let lock_path: str = if parent_raw.len() == 0u64 { lock_name.clone() } else { ba_commands.path.join(parent_raw, lock_name) }
+    let lock_fd: i64 = match ba_supervisor.sos_open_lock(lock_path.clone(), true, true) {
+        .Ok(fd) => fd,
+        .Err(e) => return .Err(e),
+    }
+    match ba_supervisor.sos_flock_ex(lock_fd) {
+        .Ok(_) => (),
+        .Err(e) => {
+            ba_supervisor.sos_close(lock_fd)
+            return .Err(e)
+        },
+    }
+    let res: Result<u64, str> = persist_keys_locked(path, cfg, set)
+    ba_supervisor.sos_flock_unlock(lock_fd)
+    ba_supervisor.sos_close(lock_fd)
+    return res
+}
+
+priv fn persist_keys_locked(path: str, cfg: ba_protocol.BaConfig, set: Vec<str>) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let file_exists: bool = ba_commands.path.exists(path)
+    let file_obj: std.json.Value = ba_commands.jv.obj()
+    if file_exists {
+        let rr: Result<str, str> = ba_commands.path.read_text(path)
+        match rr {
+            .Ok(text) => {
+                if !is_blank(text) {
+                    match ba_commands.jv.parse(text) {
+                        .Ok(parsed) => {
+                            if !is_json_object(parsed) {
+                                return .Err("$path is not a JSON object; fix or remove it")
+                            }
+                            file_obj = parsed
+                        },
+                        .Err(_) => {
+                            return .Err("$path is not a JSON object; fix or remove it")
+                        },
+                    }
+                }
+            },
+            .Err(e) => {
+                return .Err("$path: $e")
+            },
+        }
+    } else {
+        if set.len() == 0 {
+            return .Ok(0u64)
+        }
+    }
+    let live: std.json.Value = ba_protocol.BaConfig.to_json_value(cfg)
+    let i: u64 = 0
+    while i < set.len() {
+        let key: str = set[i].clone()
+        match ba_commands.jv.get(live, key) {
+            .Some(val) => ba_commands.jv.set(mut file_obj, key, move val),
+            .None => (),
+        }
+        i = i + 1
+    }
+    let text: str = ba_commands.jv.encode_pretty(file_obj)
+    text.push("\n")
+    let data: Vec<u8> = std.bytes.of_str(text)
+    let n: u64 = data.len()
+    match ba_commands.engine_os.write_atomic(path, data.view_of()) {
+        .Ok(_) => (),
+        .Err(e) => {
+            return .Err("cannot write config $path: ${ba_commands.jv.io_kind_str(e.kind)}")
+        },
+    }
+    return .Ok(n)
+}
+
+/// What a daemon logs about a loaded config file: an unreadable file (defaults apply) or keys it
+/// ignores.
+pub fn status_warnings(status: ConfigStatus) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    match status.parse_error {
+        .Some(error) => {
+            lines.push("config ${status.path} is not valid ($error); using defaults")
+        },
+        .None => (),
+    }
+    if status.unknown_keys.len() > 0 {
+        lines.push("config ${status.path} has keys that are not config keys, ignored (the rest applies): ${join_vec(status.unknown_keys)}; remove them")
+    }
+    return lines
+}
+
+/// Every key accepted by `config.set`.
+pub fn keys_vec() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("gpu")
+    v.push("default_engine")
+    v.push("cycles_device")
+    v.push("cache_dir")
+    v.push("default_timeout_ms")
+    v.push("idle_shutdown_secs")
+    v.push("render_stall_secs")
+    v.push("log_level")
+    v.push("shader_cache_size")
+    v.push("gpu_slots")
+    v.push("gpu_min_free_mib")
+    v.push("gpu_slot_prefix")
+    v.push("gpu_slots_for_cpu_renders")
+    v.push("gpu_priority")
+    v.push("file_rollback_max_bytes")
+    v.push("tasks")
+    return v
+}
+
+/// Host policy keys: machine-wide limits read only from the host config file.
+pub fn host_keys_vec() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("max_gpu_sessions")
+    v.push("max_parked_bytes")
+    v.push("parked_ttl_secs")
+    return v
+}
+
+/// The accepted keys as a comma-separated list for error hints.
+pub fn keys_csv() -> str {
+    let ks: Vec<str> = keys_vec()
+    return join_vec(ks)
+}
+
+pub fn is_known_key(key: str) -> bool {
+    match key {
+        "gpu" | "default_engine" | "cycles_device" | "cache_dir" | "default_timeout_ms" |
+        "idle_shutdown_secs" | "render_stall_secs" | "log_level" | "shader_cache_size" |
+        "gpu_slots" | "gpu_min_free_mib" | "gpu_slot_prefix" | "gpu_slots_for_cpu_renders" |
+        "gpu_priority" | "file_rollback_max_bytes" | "tasks" => true,
+        _ => false,
+    }
+}
+
+pub fn is_host_key(key: str) -> bool {
+    match key {
+        "max_gpu_sessions" | "max_parked_bytes" | "parked_ttl_secs" => true,
+        _ => false,
+    }
+}
+
+pub fn invalid(key: str, reason: str) -> ba_protocol.CommandError {
+    let hint: str = "config.set accepts ${keys_csv()}; see 'ba describe config.set'."
+    return ba_commands.jv.err_hint(ba_protocol.ErrorCode.ValidationError, "Invalid value for config.$key: $reason", hint)
+}
+
+pub fn host_key_error(key: str) -> ba_protocol.CommandError {
+    let hint: str = "Set max_gpu_sessions, max_parked_bytes and parked_ttl_secs in the host config file (config.json) on the machine that owns the GPU; a session cannot raise a machine-wide limit. persist does not change that."
+    return ba_commands.jv.err_hint(ba_protocol.ErrorCode.ValidationError, "config.$key is host policy and read-only to sessions", hint)
+}
+
+pub fn unknown_key_error(key: str) -> ba_protocol.CommandError {
+    let hint: str = "Valid keys: ${keys_csv()}"
+    let err: ba_protocol.CommandError = ba_commands.jv.err_hint(ba_protocol.ErrorCode.ValidationError, "Unknown config key '$key'", hint)
+    return err.with_details(valid_keys_details())
+}
+
+pub fn valid_keys_details() -> std.json.Value {
+    let det: std.json.Value = ba_commands.jv.obj()
+    ba_commands.jv.set(mut det, "valid_keys", strs_json(keys_vec()))
+    return det
+}
+
+pub fn strs_json(xs: Vec<str>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let i: u64 = 0
+    while i < xs.len() {
+        items.push(ba_commands.jv.str_v(xs[i]))
+        i = i + 1
+    }
+    return ba_commands.jv.list_v(move items)
+}
+
+pub fn env_names() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("BAKU_GPU")
+    v.push("BAKU_DEFAULT_ENGINE")
+    v.push("BAKU_CYCLES_DEVICE")
+    v.push("BAKU_CACHE_DIR")
+    v.push("BAKU_DEFAULT_TIMEOUT_MS")
+    v.push("BAKU_IDLE_SHUTDOWN_SECS")
+    v.push("BAKU_RENDER_STALL_SECS")
+    v.push("BAKU_LOG_LEVEL")
+    v.push("BAKU_SHADER_CACHE_SIZE")
+    v.push("BAKU_GPU_SLOTS")
+    v.push("BAKU_GPU_MIN_FREE_MIB")
+    v.push("BAKU_GPU_SLOT_PREFIX")
+    v.push("BAKU_GPU_SLOTS_FOR_CPU_RENDERS")
+    v.push("BAKU_TASKS")
+    return v
+}
+
+pub fn env_to_key(name: str) -> Option<str> {
+    match name {
+        "BAKU_GPU" => .Some("gpu"),
+        "BAKU_DEFAULT_ENGINE" => .Some("default_engine"),
+        "BAKU_CYCLES_DEVICE" => .Some("cycles_device"),
+        "BAKU_CACHE_DIR" => .Some("cache_dir"),
+        "BAKU_DEFAULT_TIMEOUT_MS" => .Some("default_timeout_ms"),
+        "BAKU_IDLE_SHUTDOWN_SECS" => .Some("idle_shutdown_secs"),
+        "BAKU_RENDER_STALL_SECS" => .Some("render_stall_secs"),
+        "BAKU_LOG_LEVEL" => .Some("log_level"),
+        "BAKU_SHADER_CACHE_SIZE" => .Some("shader_cache_size"),
+        "BAKU_GPU_SLOTS" => .Some("gpu_slots"),
+        "BAKU_GPU_MIN_FREE_MIB" => .Some("gpu_min_free_mib"),
+        "BAKU_GPU_SLOT_PREFIX" => .Some("gpu_slot_prefix"),
+        "BAKU_GPU_SLOTS_FOR_CPU_RENDERS" => .Some("gpu_slots_for_cpu_renders"),
+        "BAKU_TASKS" => .Some("tasks"),
+        _ => .None,
+    }
+}
+
+/// Apply `BAKU_*` overrides on top of `cfg`, recording the environment names and raw values that
+/// were recognised and applied.
+pub fn apply_env_overrides_all(mut cfg: ba_protocol.BaConfig, mut applied: std.BTreeMap<str, str>) needs { std.sys.Env } {
+    let names: Vec<str> = env_names()
+    let i: u64 = 0
+    while i < names.len() {
+        let env_name: str = names[i].clone()
+        match std.sys.Env.var(env_name) {
+            .Some(raw) => {
+                let key_opt: Option<str> = env_to_key(env_name)
+                if key_opt is .Some(key) {
+                    let parsed: Option<std.json.Value> = parse_env_value(key, raw)
+                    if parsed is .Some(pv) {
+                        let value: std.json.Value = pv.clone()
+                        if try_apply(mut cfg, key, value) {
+                            let is_gpu: bool = match key {
+                                "gpu" => true,
+                                _ => false,
+                            }
+                            if is_gpu {
+                                let trimmed: str = trim_of(raw)
+                                cfg.gpu_env = .Some("$env_name=$trimmed")
+                            }
+                            let ek: str = env_name.clone()
+                            let ev: str = raw.clone()
+                            applied.insert(move ek, move ev)
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+        i = i + 1
+    }
+    expand_config_paths(mut cfg)
+}
+
+priv fn trim_of(s: str) -> str {
+    let toks: Vec<str> = ba_commands.jv.split_ws(s)
+    let n: u64 = toks.len()
+    if n == 0 {
+        return ""
+    }
+    if n == 1 {
+        return toks[0].clone()
+    }
+    let out: str = ""
+    let i: u64 = 0
+    while i < n {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(toks[i])
+        i = i + 1
+    }
+    return out
+}
+
+priv fn is_blank(s: str) -> bool {
+    let toks: Vec<str> = ba_commands.jv.split_ws(s)
+    return toks.len() == 0
+}
+
+priv fn is_json_object(v: std.json.Value) -> bool {
+    match ba_commands.jv.strip_prefix(ba_commands.jv.encode(v), "{") {
+        .Some(_) => return true,
+        .None => return false,
+    }
+}
+
+priv fn is_farm_key(key: str) -> bool {
+    match key {
+        "farm" => true,
+        _ => false,
+    }
+}
+
+priv fn unknown_keys_of(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if !is_json_object(value) {
+        return out
+    }
+    let ks: Vec<str> = ba_commands.jv.keys(value)
+    let i: u64 = 0
+    while i < ks.len() {
+        let known: bool = is_known_key(ks[i]) || is_host_key(ks[i]) || is_farm_key(ks[i])
+        if !known {
+            out.push(ks[i].clone())
+        }
+        i = i + 1
+    }
+    ba_commands.jv.sort_strs(mut out)
+    return out
+}
+
+priv fn try_apply(mut cfg: ba_protocol.BaConfig, key: str, value: std.json.Value) -> bool {
+    match apply_key_value(mut cfg, key, value) {
+        .Ok(_) => return true,
+        .Err(_) => return false,
+    }
+}
+
+priv fn expand_config_paths(mut cfg: ba_protocol.BaConfig) needs { std.sys.Env } {
+    let cur_dir: Option<str> = cfg.cache_dir.clone()
+    if cur_dir is .Some(dir) {
+        let e: str = expand_one(dir)
+        cfg.cache_dir = .Some(e)
+    }
+    let cur_prefix: Option<str> = cfg.gpu_slot_prefix.clone()
+    if cur_prefix is .Some(prefix) {
+        let e: str = expand_one(prefix)
+        cfg.gpu_slot_prefix = .Some(e)
+    }
+}
+
+priv fn expand_one(raw: str) -> str needs { std.sys.Env } {
+    let r: Result<str, ba_protocol.CommandError> = ba_commands.path.expand_path(raw, "")
+    match r {
+        .Ok(p) => return p,
+        .Err(_) => return raw.clone(),
+    }
+}
+
+priv fn env_map_json(m: std.BTreeMap<str, str>) -> std.json.Value {
+    let out: std.json.Value = ba_commands.jv.obj()
+    let entries: Vec<(str, str)> = m.entries_cloned()
+    let i: u64 = 0
+    while i < entries.len() {
+        ba_commands.jv.set(mut out, entries[i].0, ba_commands.jv.str_v(entries[i].1))
+        i = i + 1
+    }
+    return out
+}
+
+priv fn parse_env_value(key: str, raw: str) -> Option<std.json.Value> {
+    match key {
+        "default_timeout_ms" | "idle_shutdown_secs" | "render_stall_secs" | "shader_cache_size" |
+        "gpu_slots" | "gpu_min_free_mib" | "file_rollback_max_bytes" => {
+            let t: str = trim_of(raw)
+            match ba_commands.jv.parse_u64_opt(t) {
+                .Some(n) => return .Some(ba_commands.jv.u64_v(n)),
+                .None => return .None,
+            }
+        },
+        "gpu" => {
+            let t: str = trim_of(raw)
+            match ba_protocol.GpuMode.parse(t) {
+                .Some(m) => return .Some(ba_protocol.GpuMode.to_json_value(m)),
+                .None => return .None,
+            }
+        },
+        "gpu_slots_for_cpu_renders" | "tasks" => {
+            let t: str = ba_commands.jv.lower(trim_of(raw))
+            match t {
+                "1" | "true" | "yes" | "on" => return .Some(ba_commands.jv.bool_v(true)),
+                "0" | "false" | "no" | "off" => return .Some(ba_commands.jv.bool_v(false)),
+                _ => return .None,
+            }
+        },
+        "cache_dir" | "gpu_slot_prefix" => {
+            if is_blank(raw) {
+                return .Some(ba_commands.jv.null_v())
+            }
+            return .Some(ba_commands.jv.str_v(raw))
+        },
+        _ => {
+            return .Some(ba_commands.jv.str_v(raw))
+        },
+    }
+}
+
+priv fn as_string(key: str, v: std.json.Value) -> Result<str, ba_protocol.CommandError> {
+    match v {
+        .Str { value } => return .Ok(trim_of(value)),
+        _ => return .Err(invalid(key, "expected a string")),
+    }
+}
+
+priv fn as_number(key: str, v: std.json.Value, min: u64, max: u64) -> Result<u64, ba_protocol.CommandError> {
+    let norm: std.json.Value = admit_int_value(v)
+    let txt: str = ba_commands.jv.encode(norm)
+    match ba_commands.jv.parse_u64_opt(txt) {
+        .Some(n) => {
+            if n < min || n > max {
+                return .Err(invalid(key, "expected ${min}..=${max}"))
+            }
+            return .Ok(n)
+        },
+        .None => {
+            return .Err(invalid(key, "expected a non-negative integer"))
+        },
+    }
+}
+
+priv fn as_boolean(key: str, v: std.json.Value) -> Result<bool, ba_protocol.CommandError> {
+    match v {
+        .Bool { value } => return .Ok(value),
+        _ => return .Err(invalid(key, "expected a boolean")),
+    }
+}
+
+priv fn as_choice(key: str, v: std.json.Value, choices: [str]) -> Result<str, ba_protocol.CommandError> {
+    let raw: str = as_string(key, v)?
+    let i: u64 = 0
+    while i < choices.len {
+        if ba_commands.jv.eq_ci(choices[i], raw) {
+            return .Ok(choices[i].clone())
+        }
+        i = i + 1
+    }
+    return .Err(invalid(key, "expected one of ${join_list(choices)} (got '$raw')"))
+}
+
+priv fn engine_choices() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("BLENDER_EEVEE")
+    v.push("CYCLES")
+    v.push("BLENDER_WORKBENCH")
+    return v
+}
+
+priv fn cycles_devices_vec() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("AUTO")
+    v.push("CPU")
+    v.push("CUDA")
+    v.push("OPTIX")
+    v.push("HIP")
+    v.push("METAL")
+    v.push("ONEAPI")
+    return v
+}
+
+priv fn cycles_auto_order() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("OPTIX")
+    v.push("CUDA")
+    v.push("HIP")
+    v.push("ONEAPI")
+    v.push("METAL")
+    v.push("CPU")
+    return v
+}
+
+priv fn log_levels_vec() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("trace")
+    v.push("debug")
+    v.push("info")
+    v.push("warn")
+    v.push("error")
+    return v
+}
+
+priv fn device_in_list(dev: str, devices: [str]) -> bool {
+    let i: u64 = 0
+    while i < devices.len {
+        if ba_commands.jv.eq_ci(devices[i], dev) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+priv fn resolve_cycles_device(configured: str, devices: [str]) -> str {
+    if ba_commands.jv.eq_ci(configured, "AUTO") {
+        if devices.len > 0 {
+            let order: Vec<str> = cycles_auto_order()
+            let i: u64 = 0
+            while i < order.len() {
+                if device_in_list(order[i], devices) {
+                    return order[i].clone()
+                }
+                i = i + 1
+            }
+            return "CPU"
+        }
+        return "AUTO"
+    }
+    return configured.clone()
+}
+
+priv fn join_vec(xs: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < xs.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(xs[i])
+        i = i + 1
+    }
+    return out
+}
+
+priv fn join_list(xs: [str]) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < xs.len {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(xs[i])
+        i = i + 1
+    }
+    return out
+}
+
+priv fn record_overrides(mut state: ba_commands.state.SessionState, updates: Vec<(str, std.json.Value)>) {
+    let cur: std.json.Value = state.session_overrides.clone()
+    let out: std.json.Value = ba_commands.jv.obj()
+    if is_json_object(cur) {
+        out = cur
+    }
+    let i: u64 = 0
+    while i < updates.len() {
+        let vv: std.json.Value = updates[i].1.clone()
+        ba_commands.jv.set(mut out, updates[i].0, move vv)
+        i = i + 1
+    }
+    state.session_overrides = out
+}
+
+priv fn drop_overrides(mut state: ba_commands.state.SessionState, keys: Vec<str>) {
+    let out: std.json.Value = state.session_overrides.clone()
+    if is_json_object(out) {
+        let i: u64 = 0
+        while i < keys.len() {
+            ba_commands.jv.remove(mut out, keys[i])
+            i = i + 1
+        }
+        state.session_overrides = out
+    }
+}
+
+priv fn public_config(config: ba_protocol.BaConfig) -> std.json.Value {
+    let v: std.json.Value = ba_protocol.BaConfig.to_json_value(config)
+    if config.farm {
+        ba_commands.jv.remove(mut v, "farm")
+    }
+    return v
+}

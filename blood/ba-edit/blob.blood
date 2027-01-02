@@ -1,0 +1,365 @@
+namespace ba_edit
+
+// Immutable, content-addressed media. Bytes are imported once under
+// media/blobs/<blake3> and never aliased to mutable originals.
+
+pub const BLOB_DIR: str = "media/blobs"
+
+priv const BLB_CHUNK: u64 = 131072u64
+
+/// Verified location and digests of one imported media file.
+@derive(Eq, Show)
+pub struct Blob {
+    /// POSIX path relative to the project root: media/blobs/<blake3>.
+    pub path: str
+    pub blake3: str
+    pub sha256: str
+    pub bytes: u64
+}
+
+pub fn Blob.to_json(b: Blob) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push(("path", j_str(b.path.clone())))
+    pairs.push(("blake3", j_str(b.blake3.clone())))
+    pairs.push(("sha256", j_str(b.sha256.clone())))
+    pairs.push(("bytes", j_u64(b.bytes)))
+    j_obj(move pairs)
+}
+
+pub fn Blob.from_json(v: std.json.Value) -> Blob fails { Error } {
+    j_deny_unknown(v, ["path", "blake3", "sha256", "bytes"], "blob")?
+    let path = j_req_str(v, "path")?
+    let blake3 = j_req_str(v, "blake3")?
+    let sha256 = j_req_str(v, "sha256")?
+    let bytes = j_req_u64(v, "bytes")?
+    Blob { path: path, blake3: blake3, sha256: sha256, bytes: bytes }
+}
+
+/// Canonical metadata key for generated ids; callers pass sorted JSON maps.
+pub fn content_id(v: std.json.Value) -> str {
+    j_content_id(v)
+}
+
+pub fn content_id_bytes(data: [u8]) -> str {
+    blake3_hex(data)
+}
+
+pub fn blob_digest_bytes(data: [u8]) -> (str, str, u64) {
+    (blake3_hex(data), sha256_hex(data), data.len())
+}
+
+pub fn blob_digest(path: str) -> (str, str, u64) needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch {
+        e => fail err_ctx("cannot open ${path}", io_err(e))
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let b3 = std.hash.Blake3.new()
+    let sha = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(131072u64)
+    let bytes: u64 = 0u64
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut buf) catch {
+            e => fail io_err(e)
+        }
+        if n == 0u64 {
+            break
+        }
+        b3.update(buf.view_of())
+        sha.update(buf.view_of())
+        bytes += n
+    }
+    (std.enc.hex_32(b3.finish()), std.enc.hex_32(sha.finish()), bytes)
+}
+
+pub fn blob_digest_file(path: str) -> (str, str, u64) needs { std.sys.Fs } fails { Error } {
+    blob_digest(path)?
+}
+
+pub fn validate_blob_locator(b: Blob) -> () fails { Error } {
+    if !is_lower_hex64(b.blake3) || !is_lower_hex64(b.sha256) {
+        fail err("invalid blob digest")
+    }
+    if b.bytes == 0u64 {
+        fail err("empty blob")
+    }
+    if b.path != "${BLOB_DIR}/${b.blake3}" {
+        fail err("mismatched blob locator")
+    }
+}
+
+pub fn Project.validate_locator(p: Project, b: Blob) -> () fails { Error } {
+    validate_blob_locator(b)?
+}
+
+pub fn Project.blob_path(p: Project, b: Blob) -> str fails { Error } {
+    validate_blob_locator(b)?
+    path_join(p.root.clone(), b.path.clone())
+}
+
+/// Stream one confined media file into the immutable store, deduplicating by
+/// content. The source is copied, never linked, so later edits are safe.
+pub fn Project.store_blob(p: Project, hint: str) -> Blob needs { std.sys.Fs, EditOs } fails { Error } {
+    let source = p.media(hint)?
+    let stage_dir = p.local(path_join(p.state.clone(), "blobs.tmp"))?
+    std.sys.Fs.make_dir_all(stage_dir.clone()) catch {
+        e => fail io_err(e)
+    }
+    let sh = os_stage_open(stage_dir, "blob")?
+    defer os_stage_abort(sh)
+    let opened = Project.open_scoped(p, source, std.u64.MAX)?
+    let fh: u64 = opened.0
+    let dir_h: u64 = opened.1
+    let anchor: str = opened.2
+    let parts: Vec<str> = opened.3
+    defer os_scoped_close(fh)
+    let b3 = std.hash.Blake3.new()
+    let sha = std.crypto.Sha256.new()
+    let buf = Vec.filled<u8>(BLB_CHUNK, 0u8)
+    let bytes: u64 = 0u64
+    loop {
+        let n = os_scoped_read_chunk(fh, mut buf)?
+        if n == 0u64 {
+            break
+        }
+        let chunk: [u8] = buf.view_of()[0u64..n]
+        b3.update(chunk)
+        sha.update(chunk)
+        os_stage_write(sh, chunk)?
+        bytes += n
+    }
+    os_scoped_finish(fh, dir_h, anchor, parts.view_of(), true)?
+    let blake3 = std.enc.hex_32(b3.finish())
+    let sha256 = std.enc.hex_32(sha.finish())
+    blb_publish_stage(p, blake3, sha256, bytes, sh)?
+}
+
+pub fn Project.ingest(p: Project, hint: str) -> Blob needs { std.sys.Fs, EditOs } fails { Error } {
+    p.store_blob(hint)?
+}
+
+pub fn Project.put_blob(p: Project, hint: str) -> Blob needs { std.sys.Fs, EditOs } fails { Error } {
+    p.store_blob(hint)?
+}
+
+pub fn Project.store_blob_bytes(p: Project, data: [u8]) -> Blob needs { std.sys.Fs, EditOs } fails { Error } {
+    let b3 = blake3_hex(data)
+    let sha = sha256_hex(data)
+    let bytes = data.len()
+    blb_publish(p, b3, sha, bytes, data)?
+}
+
+pub fn Project.ingest_bytes(p: Project, data: [u8]) -> Blob needs { std.sys.Fs, EditOs } fails { Error } {
+    p.store_blob_bytes(data)?
+}
+
+pub fn Project.put_blob_bytes(p: Project, data: [u8]) -> Blob needs { std.sys.Fs, EditOs } fails { Error } {
+    p.store_blob_bytes(data)?
+}
+
+priv fn blb_publish(p: Project, blake3: str, sha256: str, bytes: u64, data: [u8]) -> Blob needs { std.sys.Fs, EditOs } fails { Error } {
+    if bytes == 0u64 {
+        fail err("refusing empty media")
+    }
+    let blob = Blob {
+        path: "${BLOB_DIR}/${blake3}",
+        blake3: blake3.clone(),
+        sha256: sha256.clone(),
+        bytes: bytes
+    }
+    let store = p.local(path_join(p.root.clone(), BLOB_DIR))?
+    std.sys.Fs.make_dir_all(store.clone()) catch {
+        e => fail io_err(e)
+    }
+    let target = path_join(store, blob.blake3.clone())
+    let exists = std.sys.Fs.exists(target.clone()) catch {
+        e => fail io_err(e)
+    }
+    if exists {
+        let _checked: str = p.check_blob(blob.clone()) catch {
+            e => fail err_ctx("blob store conflict", e)
+        }
+        return blob
+    }
+    let created = os_persist_noclobber(target, data, true)?
+    if !created {
+        let _checked: str = p.check_blob(blob.clone()) catch {
+            e => fail err_ctx("blob store conflict", e)
+        }
+    }
+    blob
+}
+
+priv fn blb_publish_stage(p: Project, blake3: str, sha256: str, bytes: u64, sh: u64) -> Blob needs { std.sys.Fs, EditOs } fails { Error } {
+    if bytes == 0u64 {
+        fail err("refusing empty media")
+    }
+    let blob = Blob {
+        path: "${BLOB_DIR}/${blake3}",
+        blake3: blake3.clone(),
+        sha256: sha256.clone(),
+        bytes: bytes
+    }
+    let store = p.local(path_join(p.root.clone(), BLOB_DIR))?
+    std.sys.Fs.make_dir_all(store.clone()) catch {
+        e => fail io_err(e)
+    }
+    let target = path_join(store, blob.blake3.clone())
+    let exists = std.sys.Fs.exists(target.clone()) catch {
+        e => fail io_err(e)
+    }
+    if exists {
+        let _checked: str = p.check_blob(blob.clone()) catch {
+            e => fail err_ctx("blob store conflict", e)
+        }
+        return blob
+    }
+    let created = os_stage_persist_noclobber(sh, target, true)?
+    if !created {
+        let _checked: str = p.check_blob(blob.clone()) catch {
+            e => fail err_ctx("blob store conflict", e)
+        }
+    }
+    blob
+}
+
+/// Look up a pinned media page by its asset hash, without consulting the
+/// current bin or reading pixels. This validates the locator only.
+pub fn Project.asset_blob(p: Project, hash: str) -> Blob needs { std.sys.Fs, EditOs } fails { Error } {
+    let raw: std.json.Value = p.get_page("media", hash)?
+    let asset = Asset.from_json(raw)?
+    validate_blob_locator(asset.blob.clone())?
+    asset.blob
+}
+
+priv fn blb_hash_scoped(p: Project, path: str, limit: u64) -> (str, str, u64) needs { std.sys.Fs, EditOs } fails { Error } {
+    let opened = Project.open_scoped(p, path, limit)?
+    let fh: u64 = opened.0
+    let dir_h: u64 = opened.1
+    let anchor: str = opened.2
+    let parts: Vec<str> = opened.3
+    defer os_scoped_close(fh)
+    let b3 = std.hash.Blake3.new()
+    let sha = std.crypto.Sha256.new()
+    let buf = Vec.filled<u8>(BLB_CHUNK, 0u8)
+    let bytes: u64 = 0u64
+    loop {
+        let n = os_scoped_read_chunk(fh, mut buf)?
+        if n == 0u64 {
+            break
+        }
+        let chunk: [u8] = buf.view_of()[0u64..n]
+        b3.update(chunk)
+        sha.update(chunk)
+        bytes += n
+    }
+    os_scoped_finish(fh, dir_h, anchor, parts.view_of(), true)?
+    (std.enc.hex_32(b3.finish()), std.enc.hex_32(sha.finish()), bytes)
+}
+
+pub fn Project.hash_local_blake3(p: Project, path: str, limit: u64) -> (str, u64) needs { std.sys.Fs, EditOs } fails { Error } {
+    let opened = Project.open_scoped(p, path, limit)?
+    let fh: u64 = opened.0
+    let dir_h: u64 = opened.1
+    let anchor: str = opened.2
+    let parts: Vec<str> = opened.3
+    defer os_scoped_close(fh)
+    let b3 = std.hash.Blake3.new()
+    let buf = Vec.filled<u8>(BLB_CHUNK, 0u8)
+    let bytes: u64 = 0u64
+    loop {
+        let n = os_scoped_read_chunk(fh, mut buf)?
+        if n == 0u64 {
+            break
+        }
+        let chunk: [u8] = buf.view_of()[0u64..n]
+        b3.update(chunk)
+        bytes += n
+    }
+    os_scoped_finish(fh, dir_h, anchor, parts.view_of(), true)?
+    (std.enc.hex_32(b3.finish()), bytes)
+}
+
+pub fn Project.hash_local_sha256(p: Project, path: str, limit: u64) -> str needs { std.sys.Fs, EditOs } fails { Error } {
+    let opened = Project.open_scoped(p, path, limit)?
+    let fh: u64 = opened.0
+    let dir_h: u64 = opened.1
+    let anchor: str = opened.2
+    let parts: Vec<str> = opened.3
+    defer os_scoped_close(fh)
+    let sha = std.crypto.Sha256.new()
+    let buf = Vec.filled<u8>(BLB_CHUNK, 0u8)
+    loop {
+        let n = os_scoped_read_chunk(fh, mut buf)?
+        if n == 0u64 {
+            break
+        }
+        sha.update(buf.view_of()[0u64..n])
+    }
+    os_scoped_finish(fh, dir_h, anchor, parts.view_of(), true)?
+    std.enc.hex_32(sha.finish())
+}
+
+/// Verify a locator against the stored bytes and return its canonical
+/// absolute path. Rejects empty, aliased, escaped or mismatched blobs.
+pub fn Project.check_blob(p: Project, blob: Blob) -> str needs { std.sys.Fs, EditOs } fails { Error } {
+    validate_blob_locator(blob.clone())?
+    let path = path_join(p.root.clone(), blob.path.clone())
+    let r: Result<(str, str, u64), Error> = try blb_hash_scoped(p, path.clone(), blob.bytes)
+    let (b3, sha, bytes) = match r {
+        .Ok(v) => v,
+        .Err(e) => fail err_ctx("cannot verify blob ${blob.path}", e)
+    }
+    if !(bytes == blob.bytes && b3 == blob.blake3 && sha == blob.sha256) {
+        fail err("blob content mismatch")
+    }
+    path
+}
+
+pub fn Project.verify_blob(p: Project, blob: Blob) -> str needs { std.sys.Fs, EditOs } fails { Error } {
+    p.check_blob(blob)?
+}
+
+pub fn Project.read_blob(p: Project, blob: Blob) -> Vec<u8> needs { std.sys.Fs, EditOs } fails { Error } {
+    validate_blob_locator(blob.clone())?
+    let path = path_join(p.root.clone(), blob.path.clone())
+    let opened = Project.open_scoped(p, path, blob.bytes) catch {
+        e => fail err_ctx("cannot verify blob ${blob.path}", e)
+    }
+    let fh: u64 = opened.0
+    let dir_h: u64 = opened.1
+    let anchor: str = opened.2
+    let parts: Vec<str> = opened.3
+    defer os_scoped_close(fh)
+    let out = std.bytes.Bytes.with_capacity(blob.bytes)
+    let b3 = std.hash.Blake3.new()
+    let sha = std.crypto.Sha256.new()
+    let buf = Vec.filled<u8>(BLB_CHUNK, 0u8)
+    let bytes: u64 = 0u64
+    loop {
+        let n = os_scoped_read_chunk(fh, mut buf) catch {
+            e => fail err_ctx("cannot verify blob ${blob.path}", e)
+        }
+        if n == 0u64 {
+            break
+        }
+        let chunk: [u8] = buf.view_of()[0u64..n]
+        b3.update(chunk)
+        sha.update(chunk)
+        out.push_bytes(chunk)
+        bytes += n
+    }
+    os_scoped_finish(fh, dir_h, anchor, parts.view_of(), true) catch {
+        e => fail err_ctx("cannot verify blob ${blob.path}", e)
+    }
+    let b3_hex = std.enc.hex_32(b3.finish())
+    let sha_hex = std.enc.hex_32(sha.finish())
+    if !(bytes == blob.bytes && b3_hex == blob.blake3 && sha_hex == blob.sha256) {
+        fail err("blob content mismatch")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Project.open_blob(p: Project, blob: Blob) -> Vec<u8> needs { std.sys.Fs, EditOs } fails { Error } {
+    p.read_blob(blob)?
+}

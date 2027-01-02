@@ -1,0 +1,474 @@
+namespace ba_edit.color
+
+// Display-referred sRGB plates to delivery YUV 4:2:0, and the inverse for QA.
+// to_yuv reads an RGB8 image as sRGB (BT.709 primaries, sRGB transfer, D65) and
+// writes planar 4:2:0 with no padding: 8-bit with the BT.709 matrix, or 10-bit
+// BT.2020 NCL PQ when hdr is set. to_rgb is the inverse. PQ places sRGB white
+// at SDR_WHITE_NITS; chroma is a 2x2 box filter in the encoded domain.
+// SDR keeps the codes of the picture and is tagged with the sRGB transfer.
+
+pub const SDR_WHITE_NITS: f32 = 203.0f32
+
+priv const COL_TABLE: u64 = 4096u64
+priv const COL_SRGB_TABLE: u64 = 8192u64
+
+priv const COL_KR_709: f32 = 0.2126f32
+priv const COL_KB_709: f32 = 0.0722f32
+priv const COL_KG_709: f32 = 0.7152000069618225f32
+priv const COL_KR_2020: f32 = 0.2627f32
+priv const COL_KB_2020: f32 = 0.0593f32
+priv const COL_KG_2020: f32 = 0.6780000329017639f32
+priv const COL_CB_SDR: f32 = 120.71566772460938f32
+priv const COL_CR_SDR: f32 = 142.2402801513672f32
+priv const COL_CB_HDR: f32 = 476.2410888671875f32
+priv const COL_CR_HDR: f32 = 607.6223754882812f32
+
+priv const COL_M_709_TO_2020: [[f32; 3]; 3] = [
+    [0.627404f32, 0.329282f32, 0.0433136f32],
+    [0.069097f32, 0.9195404f32, 0.0113626f32],
+    [0.0163916f32, 0.0880132f32, 0.8955952f32]
+]
+
+priv const COL_M_2020_TO_709: [[f32; 3]; 3] = [
+    [1.660491f32, -0.5876411f32, -0.0728499f32],
+    [-0.1245505f32, 1.1328999f32, -0.0083494f32],
+    [-0.0181508f32, -0.1005789f32, 1.1187297f32]
+]
+
+priv const COL_M1: f64 = 0.1593017578125f64
+priv const COL_M2: f64 = 78.84375f64
+priv const COL_C1: f64 = 0.8359375f64
+priv const COL_C2: f64 = 18.8515625f64
+priv const COL_C3: f64 = 18.6875f64
+
+@derive(Eq)
+pub struct Planes {
+    pub y: Vec<u8>
+    pub cb: Vec<u8>
+    pub cr: Vec<u8>
+}
+
+pub fn Planes.from_vecs(move y: Vec<u8>, move cb: Vec<u8>, move cr: Vec<u8>) -> Planes {
+    Planes { y: y, cb: cb, cr: cr }
+}
+
+pub fn srgb_eotf(code: u8) -> f64 {
+    let v: f64 = code.to_f64() / 255.0f64
+    if v <= 0.04045f64 {
+        v / 12.92f64
+    } else {
+        std.f64.pow((v + 0.055f64) / 1.055f64, 2.4f64)
+    }
+}
+
+priv fn col_srgb_oetf(lin: f64) -> f64 {
+    if lin <= 0.0031308f64 {
+        12.92f64 * lin
+    } else {
+        1.055f64 * std.f64.pow(lin, 1.0f64 / 2.4f64) - 0.055f64
+    }
+}
+
+priv fn col_pq_st2084(nits: f64) -> f64 {
+    let x: f64 = std.f64.pow(std.f64.max(nits / 10000.0f64, 0.0f64), COL_M1)
+    std.f64.pow((COL_C1 + COL_C2 * x) / (1.0f64 + COL_C3 * x), COL_M2)
+}
+
+priv fn col_pq_eotf(sig: f64) -> f64 {
+    let e: f64 = std.f64.pow(std.f64.clamp(sig, 0.0f64, 1.0f64), 1.0f64 / COL_M2)
+    let num: f64 = std.f64.max(e - COL_C1, 0.0f64)
+    let den: f64 = COL_C2 - COL_C3 * e
+    if den <= 0.0f64 {
+        10000.0f64
+    } else {
+        10000.0f64 * std.f64.pow(num / den, 1.0f64 / COL_M1)
+    }
+}
+
+priv fn col_unit_table() -> [f32; 256] {
+    let t: [f32; 256] = [0.0f32; 256]
+    let i: u64 = 0
+    while i < 256u64 {
+        t[i] = i.to_f32() / 255.0f32
+        i += 1
+    }
+    t
+}
+
+priv fn col_srgb_lin_table() -> [f32; 256] {
+    let t: [f32; 256] = [0.0f32; 256]
+    let i: u64 = 0
+    while i < 256u64 {
+        t[i] = srgb_eotf(i.to_u8()).to_f32()
+        i += 1
+    }
+    t
+}
+
+priv fn col_pq_sig_table() -> [f32; 4096] {
+    let t: [f32; 4096] = [0.0f32; 4096]
+    let i: u64 = 0
+    while i < COL_TABLE {
+        let x: f64 = i.to_f64() / (COL_TABLE - 1u64).to_f64()
+        t[i] = col_pq_st2084(x * x * SDR_WHITE_NITS.to_f64()).to_f32()
+        i += 1
+    }
+    t
+}
+
+priv fn col_pq_lin_table() -> [f32; 4096] {
+    let t: [f32; 4096] = [0.0f32; 4096]
+    let i: u64 = 0
+    while i < COL_TABLE {
+        let x: f64 = i.to_f64() / (COL_TABLE - 1u64).to_f64()
+        t[i] = (col_pq_eotf(x) / SDR_WHITE_NITS.to_f64()).to_f32()
+        i += 1
+    }
+    t
+}
+
+priv fn col_srgb_code_table(srgb_lin: [f32; 256]) -> [u8; 8192] {
+    let t: [u8; 8192] = [0u8; 8192]
+    let i: u64 = 0
+    while i < COL_SRGB_TABLE {
+        let lin: f64 = i.to_f64() / (COL_SRGB_TABLE - 1u64).to_f64()
+        t[i] = std.f64.round(255.0f64 * col_srgb_oetf(lin)).to_u8()
+        i += 1
+    }
+    // Pin exact decode values so an 8-bit plate keeps its own codes.
+    let code: u64 = 0
+    while code < 256u64 {
+        let lin: f32 = srgb_lin[code]
+        let idx_raw: u64 = std.f32.round(lin * (COL_SRGB_TABLE - 1u64).to_f32()).to_u64()
+        let idx: u64 = if idx_raw > COL_SRGB_TABLE - 1u64 { COL_SRGB_TABLE - 1u64 } else { idx_raw }
+        t[idx] = code.to_u8()
+        code += 1
+    }
+    t
+}
+
+priv fn col_check_size(w: u64, h: u64) -> () fails { ba_edit.Error } {
+    if w == 0u64 || h == 0u64 {
+        fail ba_edit.err("empty frame: ${w}x${h}")
+    }
+    if w % 2u64 != 0u64 || h % 2u64 != 0u64 {
+        fail ba_edit.err("4:2:0 needs even dimensions, got ${w}x${h}")
+    }
+}
+
+priv fn col_check_rgb(w: u64, h: u64, rgb: [u8]) -> () fails { ba_edit.Error } {
+    let pixels = ba_edit.checked_mul_u64(w, h)?
+    let need = ba_edit.checked_mul_u64(pixels, 3u64)?
+    if rgb.len() != need {
+        fail ba_edit.err("RGB buffer length ${rgb.len()} does not match ${w}x${h}x3 (${need})")
+    }
+}
+
+priv fn col_q8(v: f32, lo: f32, hi: f32) -> u8 {
+    (std.f32.clamp(v, lo, hi) + 0.5f32).to_u8()
+}
+
+priv fn col_q10(v: f32, lo: f32, hi: f32) -> u16 {
+    (std.f32.clamp(v, lo, hi) + 0.5f32).to_u16()
+}
+
+priv fn col_quant(v: f32) -> u8 {
+    (v + 0.5f32).to_u8()
+}
+
+priv fn col_put10(mut p: Vec<u8>, i: u64, v: u16) {
+    let at: u64 = i * 2u64
+    p[at] = (v & 255u16).to_u8()
+    p[at + 1u64] = ((v >> 8) & 255u16).to_u8()
+}
+
+priv fn col_get10(p: [u8], i: u64) -> u16 {
+    let at: u64 = i * 2u64
+    let lo: u16 = p[at].to_u16()
+    let hi: u16 = p[at + 1u64].to_u16()
+    lo | ((hi << 8) & 0x3ffu16)
+}
+
+priv fn col_lut_f(t: [f32], v: f32) -> f32 {
+    let idx: u64 = std.f32.round(std.f32.clamp(v, 0.0f32, 1.0f32) * (t.len() - 1u64).to_f32()).to_u64()
+    t[idx]
+}
+
+priv fn col_lut_u8(t: [u8], v: f32) -> u8 {
+    let idx: u64 = std.f32.round(std.f32.clamp(v, 0.0f32, 1.0f32) * (t.len() - 1u64).to_f32()).to_u64()
+    t[idx]
+}
+
+priv fn col_pq_signal(t: [f32], v: f32) -> f32 {
+    if v <= 0.0f32 {
+        0.0f32
+    } else {
+        let m: f32 = std.f32.min(v, 1.0f32)
+        let idx: u64 = std.f32.round(std.f32.sqrt(m) * (t.len() - 1u64).to_f32()).to_u64()
+        t[idx]
+    }
+}
+
+/// Encode a display-referred sRGB plate to limited-range planar 4:2:0.
+pub fn to_yuv(image: ba_imaging.RgbImage, hdr: bool) -> Planes fails { ba_edit.Error } {
+    let w: u64 = image.width.to_u64()
+    let h: u64 = image.height.to_u64()
+    col_check_size(w, h)?
+    let rgb = image.data.view_of()
+    col_check_rgb(w, h, rgb)?
+    if hdr {
+        col_encode_pq(w, h, rgb)
+    } else {
+        col_encode_sdr(w, h, rgb)
+    }
+}
+
+/// Encode a display-referred sRGB plate to 10-bit limited-range planar 4:2:2, BT.709 matrix
+/// (yuv422p10le), used by ProRes 422 HQ encoding.
+pub fn to_yuv422p10(image: ba_imaging.RgbImage) -> Planes fails { ba_edit.Error } {
+    let w: u64 = image.width.to_u64()
+    let h: u64 = image.height.to_u64()
+    if w == 0u64 || h == 0u64 {
+        fail ba_edit.err("empty frame: ${w}x${h}")
+    }
+    if w % 2u64 != 0u64 {
+        fail ba_edit.err("4:2:2 needs even width, got ${w}x${h}")
+    }
+    let l = col_unit_table()
+    let rgb = image.data.view_of()
+    col_check_rgb(w, h, rgb)?
+    let cw: u64 = w / 2u64
+    let cb_scale: f32 = 896.0f32 / (2.0f32 * (1.0f32 - COL_KB_709))
+    let cr_scale: f32 = 896.0f32 / (2.0f32 * (1.0f32 - COL_KR_709))
+    let y = Vec.filled(w * h * 2u64, 0u8)
+    let cb = Vec.filled(cw * h * 2u64, 0u8)
+    let cr = Vec.filled(cw * h * 2u64, 0u8)
+    let row: u64 = 0
+    while row < h {
+        let bx: u64 = 0
+        while bx < cw {
+            let sb: f32 = 0.0f32
+            let sr: f32 = 0.0f32
+            let dx: u64 = 0
+            while dx < 2u64 {
+                let col: u64 = bx * 2u64 + dx
+                let p: u64 = (row * w + col) * 3u64
+                let r: f32 = l[rgb[p].to_u64()]
+                let g: f32 = l[rgb[p + 1u64].to_u64()]
+                let b: f32 = l[rgb[p + 2u64].to_u64()]
+                let yy: f32 = COL_KR_709 * r + COL_KG_709 * g + COL_KB_709 * b
+                col_put10(mut y, row * w + col, col_q10(64.0f32 + 876.0f32 * yy, 64.0f32, 940.0f32))
+                sb += b - yy
+                sr += r - yy
+                dx += 1
+            }
+            let i: u64 = row * cw + bx
+            col_put10(mut cb, i, col_q10(512.0f32 + 0.5f32 * cb_scale * sb, 64.0f32, 960.0f32))
+            col_put10(mut cr, i, col_q10(512.0f32 + 0.5f32 * cr_scale * sr, 64.0f32, 960.0f32))
+            bx += 1
+        }
+        row += 1
+    }
+    Planes { y: y, cb: cb, cr: cr }
+}
+
+/// Decode planar 4:2:0 back to a display-referred sRGB plate; size is [w, h].
+pub fn to_rgb(size: [u32; 2], planes: Planes, hdr: bool) -> ba_imaging.RgbImage fails { ba_edit.Error } {
+    to_rgb_slices(size, planes.y.view_of(), planes.cb.view_of(), planes.cr.view_of(), hdr)?
+}
+
+pub fn to_rgb_slices(size: [u32; 2], y: [u8], cb: [u8], cr: [u8], hdr: bool) -> ba_imaging.RgbImage fails { ba_edit.Error } {
+    let w: u64 = size[0].to_u64()
+    let h: u64 = size[1].to_u64()
+    col_check_size(w, h)?
+    let cw: u64 = w / 2u64
+    let ch: u64 = h / 2u64
+    let bytes: u64 = if hdr { 2u64 } else { 1u64 }
+    let y_need = ba_edit.checked_mul_u64(ba_edit.checked_mul_u64(w, h)?, bytes)?
+    let c_need = ba_edit.checked_mul_u64(ba_edit.checked_mul_u64(cw, ch)?, bytes)?
+    let want: [u64; 3] = [y_need, c_need, c_need]
+    let lens: [u64; 3] = [y.len(), cb.len(), cr.len()]
+    let i: u64 = 0
+    while i < 3u64 {
+        if lens[i] != want[i] {
+            fail ba_edit.err("plane ${i} holds ${lens[i]} bytes, expected ${want[i]}")
+        }
+        i += 1
+    }
+    let out: Vec<u8> = if hdr {
+        col_decode_pq(w, h, y, cb, cr)
+    } else {
+        col_decode_sdr(w, h, y, cb, cr)
+    }
+    let .Ok(img) = try ba_imaging.RgbImage.from_raw(size[0], size[1], move out) else {
+        fail ba_edit.err("RGB buffer size mismatch")
+    }
+    img
+}
+
+priv fn col_encode_sdr(w: u64, h: u64, rgb: [u8]) -> Planes {
+    let l = col_unit_table()
+    let cw: u64 = w / 2u64
+    let ch: u64 = h / 2u64
+    let y = Vec.filled(w * h, 0u8)
+    let cb = Vec.filled(cw * ch, 0u8)
+    let cr = Vec.filled(cw * ch, 0u8)
+    let main_cw: u64 = (cw / 4u64) * 4u64
+    let by: u64 = 0
+    while by < ch {
+        let bx: u64 = 0
+        while bx < main_cw {
+            let sb: f32 = 0.0f32
+            let sr: f32 = 0.0f32
+            let dy: u64 = 0
+            while dy < 2u64 {
+                let dx: u64 = 0
+                while dx < 2u64 {
+                    let row: u64 = by * 2u64 + dy
+                    let col: u64 = bx * 2u64 + dx
+                    let p: u64 = (row * w + col) * 3u64
+                    let r: f32 = l[rgb[p].to_u64()]
+                    let g: f32 = l[rgb[p + 1u64].to_u64()]
+                    let b: f32 = l[rgb[p + 2u64].to_u64()]
+                    let yy: f32 = COL_KR_709 * r + COL_KG_709 * g + COL_KB_709 * b
+                    y[row * w + col] = col_quant(16.0f32 + 219.0f32 * yy)
+                    sb += b - yy
+                    sr += r - yy
+                    dx += 1
+                }
+                dy += 1
+            }
+            let i: u64 = by * cw + bx
+            cb[i] = col_quant(128.0f32 + 0.25f32 * COL_CB_SDR * sb)
+            cr[i] = col_quant(128.0f32 + 0.25f32 * COL_CR_SDR * sr)
+            bx += 1
+        }
+        let bx_tail: u64 = main_cw
+        while bx_tail < cw {
+            let sb: f32 = 0.0f32
+            let sr: f32 = 0.0f32
+            let k: u64 = 0
+            while k < 4u64 {
+                let dy: u64 = k / 2u64
+                let dx: u64 = k % 2u64
+                let row: u64 = by * 2u64 + dy
+                let col: u64 = bx_tail * 2u64 + dx
+                let p: u64 = (row * w + col) * 3u64
+                let r: f32 = l[rgb[p].to_u64()]
+                let g: f32 = l[rgb[p + 1u64].to_u64()]
+                let b: f32 = l[rgb[p + 2u64].to_u64()]
+                let yy: f32 = COL_KR_709 * r + COL_KG_709 * g + COL_KB_709 * b
+                y[row * w + col] = col_q8(16.0f32 + 219.0f32 * yy, 16.0f32, 235.0f32)
+                sb += b - yy
+                sr += r - yy
+                k += 1
+            }
+            let i: u64 = by * cw + bx_tail
+            cb[i] = col_q8(128.0f32 + 0.25f32 * COL_CB_SDR * sb, 16.0f32, 240.0f32)
+            cr[i] = col_q8(128.0f32 + 0.25f32 * COL_CR_SDR * sr, 16.0f32, 240.0f32)
+            bx_tail += 1
+        }
+        by += 1
+    }
+    Planes { y: y, cb: cb, cr: cr }
+}
+
+priv fn col_encode_pq(w: u64, h: u64, rgb: [u8]) -> Planes {
+    let srgb_lin = col_srgb_lin_table()
+    let pq_sig = col_pq_sig_table()
+    let cw: u64 = w / 2u64
+    let ch: u64 = h / 2u64
+    let y = Vec.filled(w * h * 2u64, 0u8)
+    let cb = Vec.filled(cw * ch * 2u64, 0u8)
+    let cr = Vec.filled(cw * ch * 2u64, 0u8)
+    let by: u64 = 0
+    while by < ch {
+        let bx: u64 = 0
+        while bx < cw {
+            let sb: f32 = 0.0f32
+            let sr: f32 = 0.0f32
+            let k: u64 = 0
+            while k < 4u64 {
+                let dy: u64 = k / 2u64
+                let dx: u64 = k % 2u64
+                let row: u64 = by * 2u64 + dy
+                let col: u64 = bx * 2u64 + dx
+                let p: u64 = (row * w + col) * 3u64
+                let r: f32 = srgb_lin[rgb[p].to_u64()]
+                let g: f32 = srgb_lin[rgb[p + 1u64].to_u64()]
+                let b: f32 = srgb_lin[rgb[p + 2u64].to_u64()]
+                let pr: f32 = col_pq_signal(pq_sig, COL_M_709_TO_2020[0][0] * r + COL_M_709_TO_2020[0][1] * g + COL_M_709_TO_2020[0][2] * b)
+                let pg: f32 = col_pq_signal(pq_sig, COL_M_709_TO_2020[1][0] * r + COL_M_709_TO_2020[1][1] * g + COL_M_709_TO_2020[1][2] * b)
+                let pb: f32 = col_pq_signal(pq_sig, COL_M_709_TO_2020[2][0] * r + COL_M_709_TO_2020[2][1] * g + COL_M_709_TO_2020[2][2] * b)
+                let yy: f32 = COL_KR_2020 * pr + COL_KG_2020 * pg + COL_KB_2020 * pb
+                col_put10(mut y, row * w + col, col_q10(64.0f32 + 876.0f32 * yy, 64.0f32, 940.0f32))
+                sb += pb - yy
+                sr += pr - yy
+                k += 1
+            }
+            let i: u64 = by * cw + bx
+            col_put10(mut cb, i, col_q10(512.0f32 + 0.25f32 * COL_CB_HDR * sb, 64.0f32, 960.0f32))
+            col_put10(mut cr, i, col_q10(512.0f32 + 0.25f32 * COL_CR_HDR * sr, 64.0f32, 960.0f32))
+            bx += 1
+        }
+        by += 1
+    }
+    Planes { y: y, cb: cb, cr: cr }
+}
+
+priv fn col_decode_sdr(w: u64, h: u64, p0: [u8], p1: [u8], p2: [u8]) -> Vec<u8> {
+    let cw: u64 = w / 2u64
+    let out = Vec.filled(w * h * 3u64, 0u8)
+    let row: u64 = 0
+    while row < h {
+        let crow: u64 = (row / 2u64) * cw
+        let col: u64 = 0
+        while col < w {
+            let yy: f32 = std.f32.clamp((p0[row * w + col].to_f32() - 16.0f32) * (1.0f32 / 219.0f32), 0.0f32, 1.0f32)
+            let cb: f32 = (p1[crow + col / 2u64].to_f32() - 128.0f32) * (1.0f32 / 224.0f32)
+            let cr: f32 = (p2[crow + col / 2u64].to_f32() - 128.0f32) * (1.0f32 / 224.0f32)
+            let r: f32 = std.f32.clamp(yy + 2.0f32 * (1.0f32 - COL_KR_709) * cr, 0.0f32, 1.0f32)
+            let b: f32 = std.f32.clamp(yy + 2.0f32 * (1.0f32 - COL_KB_709) * cb, 0.0f32, 1.0f32)
+            let g: f32 = (yy - COL_KR_709 * r - COL_KB_709 * b) / COL_KG_709
+            let i: u64 = (row * w + col) * 3u64
+            out[i] = col_q8(255.0f32 * r, 0.0f32, 255.0f32)
+            out[i + 1u64] = col_q8(255.0f32 * g, 0.0f32, 255.0f32)
+            out[i + 2u64] = col_q8(255.0f32 * b, 0.0f32, 255.0f32)
+            col += 1
+        }
+        row += 1
+    }
+    out
+}
+
+priv fn col_decode_pq(w: u64, h: u64, p0: [u8], p1: [u8], p2: [u8]) -> Vec<u8> {
+    let pq_lin = col_pq_lin_table()
+    let srgb_lin = col_srgb_lin_table()
+    let srgb_code = col_srgb_code_table(srgb_lin)
+    let cw: u64 = w / 2u64
+    let out = Vec.filled(w * h * 3u64, 0u8)
+    let row: u64 = 0
+    while row < h {
+        let crow: u64 = (row / 2u64) * cw
+        let col: u64 = 0
+        while col < w {
+            let yc: f32 = col_get10(p0, row * w + col).to_f32()
+            let cb: f32 = (col_get10(p1, crow + col / 2u64).to_f32() - 512.0f32) * (1.0f32 / 896.0f32)
+            let cr: f32 = (col_get10(p2, crow + col / 2u64).to_f32() - 512.0f32) * (1.0f32 / 896.0f32)
+            let yy: f32 = std.f32.clamp((yc - 64.0f32) * (1.0f32 / 876.0f32), 0.0f32, 1.0f32)
+            let pr: f32 = std.f32.clamp(yy + 2.0f32 * (1.0f32 - COL_KR_2020) * cr, 0.0f32, 1.0f32)
+            let pb: f32 = std.f32.clamp(yy + 2.0f32 * (1.0f32 - COL_KB_2020) * cb, 0.0f32, 1.0f32)
+            let pg: f32 = (yy - COL_KR_2020 * pr - COL_KB_2020 * pb) / COL_KG_2020
+            let r: f32 = col_lut_f(pq_lin, pr)
+            let g: f32 = col_lut_f(pq_lin, pg)
+            let b: f32 = col_lut_f(pq_lin, pb)
+            let i: u64 = (row * w + col) * 3u64
+            out[i] = col_lut_u8(srgb_code, COL_M_2020_TO_709[0][0] * r + COL_M_2020_TO_709[0][1] * g + COL_M_2020_TO_709[0][2] * b)
+            out[i + 1u64] = col_lut_u8(srgb_code, COL_M_2020_TO_709[1][0] * r + COL_M_2020_TO_709[1][1] * g + COL_M_2020_TO_709[1][2] * b)
+            out[i + 2u64] = col_lut_u8(srgb_code, COL_M_2020_TO_709[2][0] * r + COL_M_2020_TO_709[2][1] * g + COL_M_2020_TO_709[2][2] * b)
+            col += 1
+        }
+        row += 1
+    }
+    out
+}

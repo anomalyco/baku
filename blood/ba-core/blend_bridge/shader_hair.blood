@@ -1,0 +1,553 @@
+namespace ba_core.blend_bridge.shader_hair
+
+// Retain original Cycles strand keys alongside the editor's triangle proxy.
+// The worker selects keys only while the proxy's positions and topology match.
+
+priv const DEFAULT_RADIUS: f32 = 0.01f32
+priv const SURFACE_UV: str = "surface_uv_coordinate"
+
+priv enum PointAttr {
+    Array(Vec<u8>)
+    Single(Vec<u8>)
+}
+
+priv fn copy_slice(raw: [u8], n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    out.push_bytes(raw[0u64..n])
+    out
+}
+
+priv fn point_attribute(
+    cv: ba_blend.Value,
+    name: str,
+    ty: i64,
+    count: u64,
+    stride: u64
+) -> Result<Option<PointAttr>, ba_core.Error> {
+    let attrs = cv.array("geometry.attribute_storage.dna_attributes")
+    let found: Option<ba_blend.Value> = .None
+    let ai: u64 = 0u64
+    while ai < attrs.len() {
+        if attrs[ai].string("name") == name {
+            found = .Some(attrs[ai])
+            break
+        }
+        ai += 1u64
+    }
+    let .Some(a) = found else {
+        return .Ok(.None)
+    }
+    let domain: i64 = a.int("domain")
+    let data_type: i64 = a.int("data_type")
+    ba_core.ensure(
+        domain == 0i64 && data_type == ty,
+        "attribute '${name}' has unexpected domain ${domain} or data_type ${data_type}"
+    )?
+    match a.int("storage_type") {
+        0i64 => {
+            let array_opt = a.follow("data")
+            let .Some(array) = array_opt else {
+                return ba_core.bail("attribute '${name}' is missing its AttributeArray")
+            }
+            let aty: str = array.ty.to_owned()
+            ba_core.ensure(
+                array.ty == "AttributeArray",
+                "attribute '${name}' has unexpected storage struct '${aty}'"
+            )?
+            let raw_opt = array.data_bytes("data")
+            let .Some(raw) = raw_opt else {
+                return ba_core.bail("attribute '${name}' is missing its data buffer")
+            }
+            if array.int("is_single") != 0i64 {
+                if raw.len() < stride {
+                    return ba_core.bail("attribute '${name}' single value is truncated")
+                }
+                let slice = copy_slice(raw, stride)
+                .Ok(.Some(PointAttr.Single(slice)))
+            } else {
+                let size: i64 = array.int("size")
+                ba_core.ensure(
+                    size == count.to_i64(),
+                    "attribute '${name}' has ${size} elements, expected ${count}"
+                )?
+                let need = match ba_blend.bl_checked_mul(count, stride) {
+                    .Some(v) => v,
+                    .None => return ba_core.bail("attribute '${name}' byte length overflow")
+                }
+                if raw.len() < need {
+                    return ba_core.bail("attribute '${name}' buffer is truncated")
+                }
+                let slice = copy_slice(raw, need)
+                .Ok(.Some(PointAttr.Array(slice)))
+            }
+        }
+        1i64 => {
+            let single_opt = a.follow("data")
+            let .Some(single) = single_opt else {
+                return ba_core.bail("attribute '${name}' is missing its AttributeSingle")
+            }
+            let raw_opt = single.data_bytes("data")
+            let .Some(raw) = raw_opt else {
+                return ba_core.bail("attribute '${name}' is missing its data buffer")
+            }
+            if raw.len() < stride {
+                return ba_core.bail("attribute '${name}' single value is truncated")
+            }
+            let slice = copy_slice(raw, stride)
+            .Ok(.Some(PointAttr.Single(slice)))
+        }
+        other => ba_core.bail("attribute '${name}' has unsupported storage_type ${other}")
+    }
+}
+
+priv fn proxy_hashes(proxy: ba_blend.Mesh) -> Result<([u8; 32], [u8; 32]), ba_core.Error> {
+    let pos_len = match ba_blend.bl_checked_mul(proxy.positions.len(), 12u64) {
+        .Some(v) => v,
+        .None => return ba_core.bail("curves proxy position buffer overflow")
+    }
+    let pos = Vec.with_capacity<u8>(pos_len)
+    for pi in 0u64..proxy.positions.len() {
+        let p = proxy.positions[pi]
+        for j in 0u64..3u64 {
+            let v: f32 = p[j]
+            ba_core.ensure(std.f32.is_finite(v), "non-finite curves proxy vertex position")?
+            pos.push_bytes(ba_core.blend_bridge.geometry.color_bytes(v))
+        }
+    }
+    let pos_hash = ba_scene_graph.slab_hash(13u16, 7u16, 12u32, proxy.positions.len(), pos.view_of())
+    let face_count = std.u64.saturating_sub(proxy.face_offsets.len(), 1u64)
+    let tri_cap = match ba_blend.bl_checked_mul(face_count, 12u64) {
+        .Some(v) => v,
+        .None => return ba_core.bail("curves proxy index buffer overflow")
+    }
+    let tri = Vec.with_capacity<u8>(tri_cap)
+    let tri_count: u64 = 0u64
+    for fi in 0u64..face_count {
+        let start_i = proxy.face_offsets[fi]
+        if start_i < 0i32 {
+            return ba_core.bail("negative curves proxy face offset")
+        }
+        let end_i = proxy.face_offsets[fi + 1u64]
+        if end_i < 0i32 {
+            return ba_core.bail("negative curves proxy face offset")
+        }
+        let start: u64 = start_i.to_u64()
+        let end: u64 = end_i.to_u64()
+        ba_core.ensure(
+            end == start + 3u64 && end <= proxy.corner_verts.len(),
+            "curves proxy face is not a triangle"
+        )?
+        let va = proxy.corner_verts[start]
+        if va < 0i32 {
+            return ba_core.bail("negative proxy vertex index")
+        }
+        let vb = proxy.corner_verts[start + 1u64]
+        if vb < 0i32 {
+            return ba_core.bail("negative proxy vertex index")
+        }
+        let vc = proxy.corner_verts[start + 2u64]
+        if vc < 0i32 {
+            return ba_core.bail("negative proxy vertex index")
+        }
+        let a: u32 = va.to_u32()
+        let b: u32 = vb.to_u32()
+        let c: u32 = vc.to_u32()
+        if a == b || b == c || a == c {
+            continue
+        }
+        tri.push_u32_le(a)
+        tri.push_u32_le(b)
+        tri.push_u32_le(c)
+        tri_count += 1u64
+    }
+    let tri_hash = ba_scene_graph.slab_hash(13u16, 9u16, 12u32, tri_count, tri.view_of())
+    .Ok((pos_hash, tri_hash))
+}
+
+priv fn strands(
+    file: ba_blend.Blend,
+    cv: ba_blend.Value,
+    cached_proxy: Option<ba_blend.Mesh>
+) -> Result<Option<Vec<u8>>, ba_core.Error> {
+    let point_i: i64 = if cv.field("geometry.point_num") is .Some(_) {
+        cv.int("geometry.point_num")
+    } else {
+        cv.int("geometry.point_size")
+    }
+    let curve_i: i64 = if cv.field("geometry.curve_num") is .Some(_) {
+        cv.int("geometry.curve_num")
+    } else {
+        cv.int("geometry.curve_size")
+    }
+    if point_i < 0i64 {
+        return ba_core.bail("negative curves point count")
+    }
+    let n: u64 = point_i.to_u64()
+    if curve_i < 0i64 {
+        return ba_core.bail("negative curves curve count")
+    }
+    let count: u64 = curve_i.to_u64()
+    if n == 0u64 && count == 0u64 {
+        return .Ok(.None)
+    }
+    ba_core.ensure(
+        n >= 2u64 && n <= std.i32.MAX.to_u64() && count > 0u64 && count <= n / 2u64,
+        "invalid strand counts: ${count} strands, ${n} control points"
+    )?
+    let cp1 = match ba_blend.bl_checked_add(count, 1u64) {
+        .Some(v) => v,
+        .None => return ba_core.bail("curve_offsets byte length overflow")
+    }
+    let offset_bytes_len = match ba_blend.bl_checked_mul(cp1, 4u64) {
+        .Some(v) => v,
+        .None => return ba_core.bail("curve_offsets byte length overflow")
+    }
+    let offsets: [u8] = match cv.data_bytes("geometry.curve_offsets") {
+        .Some(raw) => {
+            if raw.len() < offset_bytes_len {
+                return ba_core.bail("missing or truncated curve_offsets")
+            }
+            raw[0u64..offset_bytes_len]
+        }
+        .None => return ba_core.bail("missing or truncated curve_offsets")
+    }
+    let endian = cv.file.header.endian
+    let indices = Vec.with_capacity<u32>(cp1)
+    let oi: u64 = 0u64
+    while oi < offsets.len() {
+        let chunk: [u8; 4] = [offsets[oi], offsets[oi + 1u64], offsets[oi + 2u64], offsets[oi + 3u64]]
+        indices.push(endian.u32(chunk))
+        oi += 4u64
+    }
+    let offsets_ok: bool = indices[0u64] == 0u32 && indices[count].to_u64() == n
+    if offsets_ok {
+        let wi: u64 = 0u64
+        while wi + 1u64 < indices.len() {
+            let diff: u32 = std.u32.saturating_sub(indices[wi + 1u64], indices[wi])
+            if diff < 2u32 {
+                offsets_ok = false
+                break
+            }
+            wi += 1u64
+        }
+    }
+    ba_core.ensure(
+        offsets_ok,
+        "invalid curve_offsets (every strand requires at least 2 control points)"
+    )?
+    let p_opt = point_attribute(cv, "position", 7i64, n, 12u64)?
+    let .Some(p) = p_opt else {
+        return ba_core.bail("missing position attribute")
+    }
+    let radius = point_attribute(cv, "radius", 5i64, n, 4u64)?
+    let proxy: ba_blend.Mesh = match cached_proxy {
+        .Some(pr) => pr,
+        .None => {
+            let built_res = ba_core.lift_blend(ba_blend.strands_try_render_proxy(file, cv.old))
+            let built_opt = built_res?
+            let .Some(built) = built_opt else {
+                return .Ok(.None)
+            }
+            built
+        }
+    }
+    let hashes = proxy_hashes(proxy)?
+    let pos_hash: [u8; 32] = hashes.0
+    let tri_hash: [u8; 32] = hashes.1
+    let head_len = match ba_blend.bl_checked_add(8u64, 32u64 + 32u64 + 8u64) {
+        .Some(v) => v,
+        .None => return ba_core.bail("BAHAIR01 payload size overflow")
+    }
+    let key_bytes = match ba_blend.bl_checked_mul(n, 16u64) {
+        .Some(v) => v,
+        .None => return ba_core.bail("BAHAIR01 payload size overflow")
+    }
+    let partial = match ba_blend.bl_checked_add(head_len, key_bytes) {
+        .Some(v) => v,
+        .None => return ba_core.bail("BAHAIR01 payload size overflow")
+    }
+    let total_len = match ba_blend.bl_checked_add(partial, offset_bytes_len) {
+        .Some(v) => v,
+        .None => return ba_core.bail("BAHAIR01 payload size overflow")
+    }
+    let data = Vec.with_capacity<u8>(total_len)
+    data.push_bytes(b"BAHAIR01")
+    data.push_bytes(pos_hash)
+    data.push_bytes(tri_hash)
+    data.push_u32_le(n.to_u32())
+    data.push_u32_le(count.to_u32())
+    match p {
+        .Array(raw) => {
+            let i: u64 = 0u64
+            while i < raw.len() {
+                let chunk: [u8; 4] = [raw[i], raw[i + 1u64], raw[i + 2u64], raw[i + 3u64]]
+                let v: f32 = endian.f32(chunk)
+                ba_core.ensure(std.f32.is_finite(v), "non-finite strand position")?
+                data.push_bytes(ba_core.blend_bridge.geometry.color_bytes(v))
+                i += 4u64
+            }
+        }
+        .Single(raw) => {
+            let triple: [u8; 12] = [0u8; 12]
+            let ti: u64 = 0u64
+            while ti < 3u64 {
+                let off: u64 = ti * 4u64
+                let chunk: [u8; 4] = [raw[off], raw[off + 1u64], raw[off + 2u64], raw[off + 3u64]]
+                let v: f32 = endian.f32(chunk)
+                ba_core.ensure(std.f32.is_finite(v), "non-finite strand position")?
+                let enc = ba_core.blend_bridge.geometry.color_bytes(v)
+                triple[off] = enc[0u64]
+                triple[off + 1u64] = enc[1u64]
+                triple[off + 2u64] = enc[2u64]
+                triple[off + 3u64] = enc[3u64]
+                ti += 1u64
+            }
+            let rep: u64 = 0u64
+            while rep < n {
+                data.push_bytes(triple)
+                rep += 1u64
+            }
+        }
+    }
+    match radius {
+        .Some(rad_attr) => {
+            match rad_attr {
+                .Array(raw) => {
+                    let i: u64 = 0u64
+                    while i < raw.len() {
+                        let chunk: [u8; 4] = [raw[i], raw[i + 1u64], raw[i + 2u64], raw[i + 3u64]]
+                        let v: f32 = endian.f32(chunk)
+                        ba_core.ensure(std.f32.is_finite(v) && v >= 0.0f32, "invalid strand radius ${v}")?
+                        data.push_bytes(ba_core.blend_bridge.geometry.color_bytes(v))
+                        i += 4u64
+                    }
+                }
+                .Single(raw) => {
+                    let chunk: [u8; 4] = [raw[0u64], raw[1u64], raw[2u64], raw[3u64]]
+                    let v: f32 = endian.f32(chunk)
+                    ba_core.ensure(std.f32.is_finite(v) && v >= 0.0f32, "invalid strand radius ${v}")?
+                    let encoded = ba_core.blend_bridge.geometry.color_bytes(v)
+                    let rep: u64 = 0u64
+                    while rep < n {
+                        data.push_bytes(encoded)
+                        rep += 1u64
+                    }
+                }
+            }
+        }
+        .None => {
+            let encoded = ba_core.blend_bridge.geometry.color_bytes(DEFAULT_RADIUS)
+            let rep: u64 = 0u64
+            while rep < n {
+                data.push_bytes(encoded)
+                rep += 1u64
+            }
+        }
+    }
+    for ii in 0u64..indices.len() {
+        data.push_u32_le(indices[ii])
+    }
+    .Ok(.Some(data))
+}
+
+priv fn checked_u32(v: u64, msg: str) -> Result<u32, ba_core.Error> {
+    if v > std.u32.MAX.to_u64() {
+        return ba_core.bail(msg)
+    }
+    .Ok(v.to_u32())
+}
+
+// Named strand values the bound material reads, addressed by geometry so a
+// deforming groom resends only its keys.
+pub fn stage_attributes(
+    file: ba_blend.Blend,
+    mut scene: ba_scene_graph.Scene,
+    objects: [ba_blend.Object],
+    object_id: (u64) -> [u8; 16],
+    reused_slots: Map<ba_scene_graph.IdKey16, Vec<[u8; 16]>>
+) -> Result<(), ba_core.Error> {
+    let staged: Set<ba_scene_graph.IdKey16> = Set.new<ba_scene_graph.IdKey16>()
+    for object in objects {
+        let raw_opt = file.get(object.data)
+        let .Some(cv_raw) = raw_opt else { continue }
+        if cv_raw.ty != "Curves" {
+            continue
+        }
+        let cv = cv_raw
+        let entity_id = object_id(object.old)
+        let ent_opt = scene.entities.get_view(ba_scene_graph.id_to_key(entity_id))
+        let .Some(ent) = ent_opt else { continue }
+        let geometry: [u8; 16] = ent.geometry
+        let gkey = ba_scene_graph.id_to_key(geometry)
+        let slots_opt: Option<Vec<[u8; 16]>> = .None
+        match scene.meshes.get_view(gkey) {
+            .Some(mesh_v) => {
+                slots_opt = .Some(mesh_v.slots.clone())
+            }
+            .None => {
+                match reused_slots.get_cloned(gkey) {
+                    .Some(reused) => {
+                        slots_opt = .Some(reused)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        let .Some(slots) = slots_opt else { continue }
+        if !staged.insert(gkey) {
+            continue
+        }
+        let wanted: Set<str> = Set.new<str>()
+        let uses_uv: bool = false
+        for si in 0u64..slots.len() {
+            let mat_key = ba_scene_graph.id_to_key(slots[si])
+            let mat_opt = scene.materials.get_cloned(mat_key)
+            let .Some(material) = mat_opt else { continue }
+            for ni in 0u64..material.nodes.len() {
+                let node = material.nodes[ni].1
+                let nty = node.ty
+                if nty == "image_texture" || nty == "normal_map" || nty == "texture_coordinate" || nty == "uvmap" {
+                    uses_uv = true
+                }
+                let attr_opt = node.params.get_view("attribute")
+                if attr_opt is .Some(attr_val) {
+                    match attr_val {
+                        .Str(nm) => {
+                            let nm_owned = nm.clone()
+                            let stripped: str = if std.text.starts_with(nm_owned, ".cycles.attr.") {
+                                nm_owned[13u64..nm_owned.len()].clone()
+                            } else if std.text.starts_with(nm_owned, ".cycles.uv.") {
+                                nm_owned[11u64..nm_owned.len()].clone()
+                            } else {
+                                nm_owned
+                            }
+                            let _ = wanted.insert(move stripped)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !uses_uv && wanted.is_empty() {
+            continue
+        }
+        let attrs_res = ba_core.lift_blend(ba_blend.strands_try_attributes(cv))
+        let attrs_opt = match attrs_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                let cv_name = cv.id_name()
+                return .Err(ba_core.ctx(e, "Curves '${cv_name}': reading strand attributes"))
+            }
+        }
+        let .Some(tuple) = attrs_opt else { continue }
+        let (points, strands, attributes) = tuple
+        let uv: Option<u64> = .None
+        if uses_uv {
+            let ui: u64 = 0u64
+            while ui < attributes.len() {
+                if attributes[ui].per_strand && attributes[ui].width == 2u8 && attributes[ui].name == SURFACE_UV {
+                    uv = .Some(ui)
+                    break
+                }
+                ui += 1u64
+            }
+            if uv is .None {
+                let ui2: u64 = 0u64
+                while ui2 < attributes.len() {
+                    if attributes[ui2].per_strand && attributes[ui2].width == 2u8 {
+                        uv = .Some(ui2)
+                        break
+                    }
+                    ui2 += 1u64
+                }
+            }
+        }
+        let kept: Vec<u64> = Vec.new<u64>()
+        for ai in 0u64..attributes.len() {
+            let a = attributes[ai]
+            let is_uv: bool = if uv is .Some(u) { u == ai } else { false }
+            if is_uv || wanted.contains(a.name) {
+                kept.push(ai)
+            }
+        }
+        if kept.is_empty() {
+            continue
+        }
+        let total_len: u64 = 8u64 + 16u64 + 12u64
+        for ki_idx in 0u64..kept.len() {
+            let a = attributes[kept[ki_idx]]
+            let aname = a.name.clone()
+            let val_bytes = match ba_blend.bl_checked_mul(a.values.len(), 4u64) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("BAHAIR03 attribute '${aname}' size overflow"))
+            }
+            let e1 = match ba_blend.bl_checked_add(4u64, a.name.len()) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("BAHAIR03 attribute '${aname}' size overflow"))
+            }
+            let e2 = match ba_blend.bl_checked_add(e1, 4u64) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("BAHAIR03 attribute '${aname}' size overflow"))
+            }
+            let entry_len = match ba_blend.bl_checked_add(e2, val_bytes) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("BAHAIR03 attribute '${aname}' size overflow"))
+            }
+            total_len = match ba_blend.bl_checked_add(total_len, entry_len) {
+                .Some(v) => v,
+                .None => return .Err(ba_core.err("BAHAIR03 payload size overflow"))
+            }
+        }
+        let data = Vec.with_capacity<u8>(total_len)
+        data.push_bytes(b"BAHAIR03")
+        data.push_bytes(geometry)
+        data.push_u32_le(checked_u32(points, "BAHAIR03 point count overflow")?)
+        data.push_u32_le(checked_u32(strands, "BAHAIR03 strand count overflow")?)
+        data.push_u32_le(checked_u32(kept.len(), "BAHAIR03 attribute count overflow")?)
+        for ki_idx in 0u64..kept.len() {
+            let ki: u64 = kept[ki_idx]
+            let a = attributes[ki]
+            let aname = a.name.clone()
+            data.push_u32_le(checked_u32(a.name.len(), "BAHAIR03 attribute name length overflow")?)
+            data.push_str(aname)
+            let per: u8 = if a.per_strand { 1u8 } else { 0u8 }
+            let uv_flag: u8 = if uv is .Some(u) && u == ki { 1u8 } else { 0u8 }
+            data.push_bytes([per, a.width, uv_flag, 0u8])
+            for vi in 0u64..a.values.len() {
+                let v: f32 = a.values[vi]
+                data.push_bytes(ba_core.blend_bridge.geometry.color_bytes(v))
+            }
+        }
+        let h = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, data.len(), data.view_of())
+        let id16 = ba_core.id_from_slice(h, 0u64)
+        scene.assets.insert(id16, move data)
+    }
+    .Ok(())
+}
+
+pub fn stage_with_proxies(
+    file: ba_blend.Blend,
+    mut scene: ba_scene_graph.Scene,
+    linked: std.BTreeMap<u64, ba_blend.Mesh>
+) -> Result<(), ba_core.Error> {
+    let cvs = file.ids("CV")
+    for ci in 0u64..cvs.len() {
+        let cv = cvs[ci]
+        let cached = linked.get_cloned(cv.old)
+        let res = strands(file, cv, cached)
+        let bytes_opt = match res {
+            .Ok(v) => v,
+            .Err(e) => {
+                let nm = cv.id_name()
+                return .Err(ba_core.ctx(e, "Curves '${nm}': staging strand keys"))
+            }
+        }
+        let .Some(bytes) = bytes_opt else { continue }
+        let h = ba_scene_graph.slab_hash(13u16, 1u16, 1u32, bytes.len(), bytes.view_of())
+        let id16 = ba_core.id_from_slice(h, 0u64)
+        if !scene.assets.contains(id16) {
+            scene.assets.insert(id16, move bytes)
+        }
+    }
+    .Ok(())
+}

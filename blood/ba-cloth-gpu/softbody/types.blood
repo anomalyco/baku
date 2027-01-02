@@ -1,0 +1,94 @@
+namespace ba_cloth_gpu.softbody
+
+// Soft-body material data types and fibre reinforcement.
+
+@derive(Show)
+pub struct Material {
+    pub name: str
+    pub density: f32
+    pub youngs_modulus: f32
+    pub poisson_ratio: f32
+    pub damping: f32
+    pub friction: f32
+}
+
+priv fn sbt_material(
+    name: str,
+    density: f32,
+    youngs_modulus: f32,
+    poisson_ratio: f32,
+    damping: f32,
+    friction: f32,
+) -> Material {
+    Material {
+        name: name.clone(),
+        density: density,
+        youngs_modulus: youngs_modulus,
+        poisson_ratio: poisson_ratio,
+        damping: damping,
+        friction: friction,
+    }
+}
+
+/// Isotropic starting estimates, not clinical tissue calibrations.
+pub fn presets() -> [Material; 6] {
+    [
+        sbt_material("flesh", 1000.0, 18000.0, 0.49, 3.0, 0.45),
+        sbt_material("muscle", 1060.0, 60000.0, 0.495, 2.0, 0.4),
+        sbt_material("cushion_foam", 60.0, 30000.0, 0.22, 4.0, 0.6),
+        sbt_material("silicone_rubber", 1100.0, 350000.0, 0.49, 1.2, 0.7),
+        sbt_material("jelly", 1030.0, 12000.0, 0.495, 0.65, 0.35),
+        sbt_material("firm_rubber", 1150.0, 2500000.0, 0.485, 1.5, 0.8),
+    ]
+}
+
+pub fn preset_named(name: str) -> Option<Material> {
+    let all = presets()
+    for i in 0u64..6u64 {
+        if all[i].name == name {
+            return .Some(sbt_material(
+                all[i].name,
+                all[i].density,
+                all[i].youngs_modulus,
+                all[i].poisson_ratio,
+                all[i].damping,
+                all[i].friction,
+            ))
+        }
+    }
+    .None
+}
+
+pub fn Material.lame(m: Material) -> (f32, f32) fails { ba_cloth_gpu.Error } {
+    let nu = m.poisson_ratio
+    if !(nu >= 0.0 && nu < 0.5)
+        || !(m.youngs_modulus >= 1.0 && m.youngs_modulus <= 10000000000.0)
+        || !(m.density >= 0.001 && m.density <= 1000000.0)
+        || !(m.damping >= 0.0 && m.damping <= 10000.0)
+        || !(m.friction >= 0.0 && m.friction <= 10.0)
+    {
+        fail ba_cloth_gpu.err("invalid soft-body material (Poisson ratio must be in [0, 0.5))")
+    }
+    let mu = m.youngs_modulus / (2.0 * (1.0 + nu))
+    let lambda = 2.0 * mu * nu / (1.0 - 2.0 * nu)
+    if !std.f32.is_finite(mu) || !std.f32.is_finite(lambda) || !std.f32.is_finite(lambda + mu) {
+        fail ba_cloth_gpu.err("invalid soft-body material (Lamé modulus overflow)")
+    }
+    (lambda, mu)
+}
+
+/// Two in-plane fibre families on a boundary element give a membrane.
+/// Interior directions can instead describe fascicles. Each xyz is a
+/// unit direction in material space; w is effective axial modulus in Pa
+/// (for a shell: Et * tributary area / tet volume). Zero disables it.
+@derive(Copy)
+pub struct Reinforcement {
+    pub fibres: [[f32; 4]; 2]
+}
+
+/// Zero-initialised default: both fibre families disabled.
+pub fn Reinforcement.new() -> Reinforcement {
+    Reinforcement {
+        fibres: [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+    }
+}

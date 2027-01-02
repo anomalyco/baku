@@ -1,0 +1,960 @@
+// SPDX-License-Identifier: MIT
+namespace ba_chaos
+
+// Unit tests ported from crates/ba-chaos/src unit-test modules.
+
+priv fn ct_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ct_make_node(id: str, role: str, leased: Vec<i32>) -> FarmNode {
+    FarmNode {
+        id: id.clone(),
+        label: "",
+        role: role.clone(),
+        cycles: "",
+        state: "idle",
+        path: "",
+        congestion: "",
+        active_job_session: "",
+        provider: "",
+        preset: "",
+        last_error: "",
+        leased_frames: leased.clone(),
+        verified_frames: 0u32,
+        frame_ms_ema: 0u64,
+        rtt_us: 0u64,
+        rtt_baseline_us: 0u64,
+        tx_bps: 0u64,
+        rx_bps: 0u64,
+        peer_tx_bps: 0u64,
+        peer_rx_bps: 0u64,
+        cache_used_bytes: 0u64,
+        cache_budget_bytes: 0u64,
+        cache_hit_bytes: 0u64,
+        warm_remaining_s: 0u64,
+        rate_micro_hr: 0u64,
+        relay_peer_id: "",
+        health_status: "healthy",
+        outbox_frames: 0u32,
+        grace_remaining_s: 0u64,
+    }
+}
+
+priv fn ct_push_exr_attr(mut buf: Vec<u8>, name: str, ty: str, val: [u8]) {
+    buf.push_str(name)
+    buf.push_byte(0u8)
+    buf.push_str(ty)
+    buf.push_byte(0u8)
+    buf.push_u32_le(val.len().to_u32())
+    buf.push_bytes(val)
+}
+
+// -- config.rs tests -------------------------------------------------------------------------
+
+test "examples_and_budget_boundaries" {
+    let cfg = Config.local_only()?
+    assert cfg.providers.len() == 0u64
+    let json_text = j_encode(Config.to_json(cfg))
+    let _ = Config.parse(json_text)?
+    let hybrid = Config.parse(EXAMPLE_HYBRID_TOML)?
+    hybrid.run.max_usd = 0.0f64
+    let usd_bad = try { Config.validate(hybrid)?; false } catch { ChaosError { .. } => true }
+    assert usd_bad
+    hybrid.providers.clear()
+    hybrid.workers[0u64].host = "-V"
+    let host_bad = try { Config.validate(hybrid)?; false } catch { ChaosError { .. } => true }
+    assert host_bad
+}
+
+test "new_gate_aliases_and_cloud_placement_options_validate" {
+    let cfg = Config.local_only()?
+    let scenarios = Vec.new<str>()
+    for s in [
+        "G1",
+        "cloud_only_and_crosscheck_fault",
+        "residential_uplink_high_rtt",
+        "nonblocking_status_storm",
+        "short_job_upload_eta_guard",
+        "runpod_region_and_volume_wiring",
+        "G7",
+        "portable_ext_p2p_chaos",
+        "G9",
+        "lan_peer_cloud_broker",
+        "G10",
+        "cloud_in_dc_remote_run",
+        "G11",
+        "remote_run_p2p_kill_telemetry",
+    ] {
+        scenarios.push(s.clone())
+    }
+    cfg.run.scenarios = scenarios
+    Config.validate(cfg)?
+    assert canonical_scenario("lan_peer_cloud_broker") is .Some(c9) && c9 == "G9"
+    assert canonical_scenario("cloud_in_dc_remote_run") is .Some(c10) && c10 == "G10"
+    assert canonical_scenario("remote_run_p2p_kill_telemetry") is .Some(c11) && c11 == "G11"
+
+    let hybrid = Config.parse(EXAMPLE_HYBRID_TOML)?
+    hybrid.providers[0u64].cloud_region = .Some("EU-RO-1,EU-NL-1")
+    hybrid.providers[0u64].cloud_volume = .Some("vol_eu_01:/runpod-volume")
+    hybrid.providers[0u64].cloud_only = true
+    Config.validate(hybrid)?
+    hybrid.providers[0u64].cloud_region = .Some("../bad")
+    let region_bad = try { Config.validate(hybrid)?; false } catch { ChaosError { .. } => true }
+    assert region_bad
+    hybrid.providers[0u64].cloud_region = .Some("EU")
+    hybrid.providers[0u64].cloud_volume = .Some("vol_eu_01:../escape")
+    let volume_bad = try { Config.validate(hybrid)?; false } catch { ChaosError { .. } => true }
+    assert volume_bad
+}
+
+test "h_scenarios_cloud_only_and_blood_workloads_validate" {
+    let cfg = Config.local_only()?
+    let scenarios = Vec.new<str>()
+    for s in [
+        "H1",
+        "warm_exr_chaos",
+        "H2",
+        "preview_bku1_chaos",
+        "H3",
+        "physics_farm_chaos",
+        "H4",
+        "dual_role_frame_chaos",
+    ] {
+        scenarios.push(s.clone())
+    }
+    cfg.run.scenarios = scenarios
+    Config.validate(cfg)?
+    assert canonical_scenario("warm_exr_chaos") is .Some(h1) && h1 == "H1"
+    assert canonical_scenario("preview_bku1_chaos") is .Some(h2) && h2 == "H2"
+    assert canonical_scenario("physics_farm_chaos") is .Some(h3) && h3 == "H3"
+    assert canonical_scenario("dual_role_frame_chaos") is .Some(h4) && h4 == "H4"
+    assert canonical_scenario("portable_ext_p2p_chaos") is .Some(g7) && g7 == "G7"
+    assert canonical_scenario("reconcile_null_id_wedge_chaos") is .Some(g8) && g8 == "G8"
+    assert canonical_scenario("H99") is .None
+
+    let g8_local = Config.local_only()?
+    let g8_local_sc = Vec.new<str>()
+    g8_local_sc.push("G8")
+    g8_local.run.scenarios = g8_local_sc
+    let g8_local_bad = try { Config.validate(g8_local)?; false } catch { ChaosError { .. } => true }
+    assert g8_local_bad
+
+    let g8_cloud = Config.parse(EXAMPLE_CLOUD_ONLY_TOML)?
+    let g8_cloud_sc = Vec.new<str>()
+    g8_cloud_sc.push("G8")
+    g8_cloud_sc.push("reconcile_null_id_wedge_chaos")
+    g8_cloud.run.scenarios = g8_cloud_sc
+    Config.validate(g8_cloud)?
+
+    cfg.workloads[0u64].scene = "physics"
+    Config.validate(cfg)?
+    cfg.workloads[0u64].scene = "/assets/shot.blood"
+    Config.validate(cfg)?
+    cfg.workloads[0u64].scene = "/assets/legacy.js"
+    let legacy_bad = try { Config.validate(cfg)?; false } catch { ChaosError { .. } => true }
+    assert legacy_bad
+
+    let cloud_only = Config.parse(EXAMPLE_CLOUD_ONLY_TOML)?
+    assert cloud_only.workers.len() == 0u64
+    assert cloud_only.providers.len() > 0u64
+    assert cloud_only.providers[0u64].cloud_only
+    cloud_only.providers.clear()
+    let cloud_empty_bad = try { Config.validate(cloud_only)?; false } catch { ChaosError { .. } => true }
+    assert cloud_empty_bad
+}
+
+test "hybrid_example_primary_workload_sized_for_gpu_fault_windows" {
+    let hybrid = Config.parse(EXAMPLE_HYBRID_TOML)?
+    let primary = hybrid.workloads[0u64]
+    assert primary.width == 1280u32 && primary.height == 720u32
+    assert primary.samples == 256u32
+    assert primary.frames == 120u32
+}
+
+// -- lib.rs tests ----------------------------------------------------------------------------
+
+test "hold_invite_ttl_clamps_to_daemon_bounds" {
+    assert hold_invite_ttl_s(1u64) == 60u64
+    assert hold_invite_ttl_s(60u64) == 60u64
+    assert hold_invite_ttl_s(3600u64) == 3600u64
+    assert hold_invite_ttl_s(86400u64) == 86400u64
+    assert hold_invite_ttl_s(604800u64) == 86400u64
+}
+
+test "status_published_at_ms_reads_only_home_envelopes" {
+    provide { std.sys.Host, ChaosOs } {
+        let td = std.r#test.TempDir.with_prefix("ct-status")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        assert status_published_at_ms(dir) is .None
+        let farm = path_join(dir, "farm")
+        fs_mkdir_all(farm.clone())?
+        let path = path_join(farm, "status.json")
+
+        fs_write_text(path.clone(), "not-json")?
+        assert status_published_at_ms(dir) is .None
+
+        fs_write_text(path.clone(), r#"{"v": 1, "published_at_ms": 42, "snapshot": {"role": "worker"}}"#)?
+        assert status_published_at_ms(dir) is .None
+
+        fs_write_text(path.clone(), r#"{"v": 1, "published_at_ms": 1700000123456, "snapshot": {"role": "home"}}"#)?
+        let got = status_published_at_ms(dir)
+        assert got is .Some(ts) && ts == 1700000123456u64
+    }
+}
+
+test "transient_watch_error_matches_rebind_io_kinds" {
+    let transient: [ChaosIoKind; 5] = [
+        .ConnectionRefused,
+        .NotFound,
+        .ConnectionReset,
+        .UnexpectedEof,
+        .BrokenPipe,
+    ]
+    for kind in transient {
+        let err = cerr_io(kind, "connecting watch.sock")
+        assert is_transient_watch_error(err)
+    }
+    let perm = cerr_io(.PermissionDenied, "watch")
+    assert !is_transient_watch_error(perm)
+    assert !is_transient_watch_error(cerr("watch refused: 7"))
+}
+
+test "ready_status_fails_fast_on_abi_mismatch" {
+    let expected = Vec.new<str>()
+    expected.push("w1")
+
+    let warming = j_parse(r#"{"role": "home", "workers": [{"id": "w1", "state": "warming"}]}"#)?
+    assert !ready_status(warming, expected.view_of())?
+
+    let refused = j_parse(r#"{"role": "home", "reason": "abi_mismatch", "workers": []}"#)?
+    let refused_err = try { let _ = ready_status(refused, expected.view_of())?; false } catch { e => {
+        assert std.text.contains(e.message, "abi_mismatch")
+        true
+    } }
+    assert refused_err
+
+    let worker_refused = j_parse(r#"{"role": "home", "workers": [{"id": "w1", "state": "unavailable", "reason": "abi_mismatch"}]}"#)?
+    let worker_err = try { let _ = ready_status(worker_refused, expected.view_of())?; false } catch { ChaosError { .. } => true }
+    assert worker_err
+
+    let idle = j_parse(r#"{"role": "home", "workers": [{"id": "w1", "state": "idle"}]}"#)?
+    assert ready_status(idle, expected.view_of())?
+}
+
+// -- workloads.rs tests ----------------------------------------------------------------------
+
+test "builders_emit_pure_blood_without_legacy_js" {
+    let syn = synthetic_blood(12u32)
+    assert std.text.contains(syn, "pub fn run(s: baku.Scene)")
+    assert std.text.contains(syn, "s.frame_range(1i32, 12i32)?")
+    assert !std.text.contains(syn, "bpy.ops")
+    assert !std.text.contains(syn, "script.run")
+
+    let tex_names = Vec.new<str>()
+    tex_names.push("/tmp/a.png")
+    tex_names.push(r#"/tmp/b"c.png"#)
+    let tex = textured_blood(8u32, tex_names.view_of(), "/tmp/heavy.blend")
+    assert std.text.contains(tex, "autopack: true")
+    assert std.text.contains(tex, r#"b\"c.png"#)
+    assert std.text.contains(tex, "TexBox_1")
+
+    let exr = warm_exr_blood(
+        1u32,
+        2u32,
+        4u32,
+        128u32,
+        96u32,
+        160u32,
+        120u32,
+        4u32,
+        "CPU",
+        "switch.exr",
+        .Some("multi.exr"),
+    )
+    assert std.text.contains(exr, "exr/frame_0001.exr")
+    assert std.text.contains(exr, "exr/frame_0002.exr")
+    assert std.text.contains(exr, "beauty,depth,normal")
+    assert std.text.contains(exr, "160u32")
+
+    let prev = preview_scene_blood(6u32, 128u32, 96u32, true)
+    assert std.text.contains(prev, r#"engine: "WORKBENCH""#)
+    assert std.text.contains(prev, r#"engine: "WIREFRAME""#)
+    assert std.text.contains(prev, "film_wb.exr")
+    assert std.text.contains(prev, "film_wf.exr")
+
+    let phys = physics_blood(12u32, true, true, .Some("/tmp/p.blend"), .Some("v"))
+    assert std.text.contains(phys, "baku.Links.new(")
+    assert std.text.contains(phys, "solver.free()?")
+    assert std.text.contains(phys, "blob.soft_body(")
+    assert std.text.contains(phys, "banner.cloth(")
+    assert std.text.contains(phys, "v_f1.png")
+    assert std.text.contains(phys, "v_fend.png")
+
+    let phys_cpu = physics_blood(4u32, true, false, .None, .None)
+    assert std.text.contains(phys_cpu, "blob.soft_body(")
+    assert !std.text.contains(phys_cpu, "banner.cloth(")
+}
+
+// -- scenarios/verify.rs tests ---------------------------------------------------------------
+
+test "parses_valid_exr_v2_header_and_rejects_bad_magic" {
+    let buf = Vec.new<u8>()
+    buf.push_byte(0x76u8)
+    buf.push_byte(0x2fu8)
+    buf.push_byte(0x31u8)
+    buf.push_byte(0x01u8)
+    buf.push_byte(2u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    let chlist = Vec.new<u8>()
+    for ch in ["beauty.A", "beauty.B", "beauty.G", "beauty.R"] {
+        chlist.push_str(ch)
+        chlist.push_byte(0u8)
+        let z = 0u64
+        while z < 16u64 {
+            chlist.push_byte(0u8)
+            z = z + 1u64
+        }
+    }
+    chlist.push_byte(0u8)
+    ct_push_exr_attr(mut buf, "channels", "chlist", chlist.view_of())
+    let comp = Vec.new<u8>()
+    comp.push_byte(EXR_COMPRESSION_ZIP16)
+    ct_push_exr_attr(mut buf, "compression", "compression", comp.view_of())
+    let dw = Vec.new<u8>()
+    for v in [0u32, 0u32, 63u32, 47u32] {
+        dw.push_u32_le(v)
+    }
+    ct_push_exr_attr(mut buf, "dataWindow", "box2i", dw.view_of())
+    buf.push_byte(0u8)
+
+    let hdr = parse_exr_header(buf.view_of())?
+    assert hdr.width == 64u32 && hdr.height == 48u32
+    assert hdr.compression == EXR_COMPRESSION_ZIP16
+    assert hdr.channels.len() == 4u64
+    assert hdr.channels[0u64] == "beauty.A"
+    assert hdr.channels[1u64] == "beauty.B"
+    assert hdr.channels[2u64] == "beauty.G"
+    assert hdr.channels[3u64] == "beauty.R"
+
+    buf[0u64] = 0u8
+    let bad = try { let _ = parse_exr_header(buf.view_of())?; false } catch { ChaosError { .. } => true }
+    assert bad
+}
+
+test "verifies_mp4_boxes_and_rejects_empty_mdat" {
+    provide { std.sys.Host, ChaosOs } {
+        let td = std.r#test.TempDir.with_prefix("ct-mp4")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let p = path_join(dir, "ok.mp4")
+        let data = Vec.new<u8>()
+        data.push_u32_be(16u32)
+        data.push_str("ftypisom")
+        data.push_byte(0u8)
+        data.push_byte(0u8)
+        data.push_byte(0u8)
+        data.push_byte(0u8)
+        data.push_u32_be(12u32)
+        data.push_str("moov")
+        data.push_byte(0u8)
+        data.push_byte(0u8)
+        data.push_byte(0u8)
+        data.push_byte(0u8)
+        data.push_u32_be(12u32)
+        data.push_str("mdat1234")
+        fs_write(p.clone(), data.view_of())?
+        let (got_len, got_mdat) = verify_mp4_boxes(p)?
+        assert got_len == 40u64 && got_mdat == 4u64
+
+        let bad_path = path_join(dir, "empty.mp4")
+        let bad_data = data[0u64..28u64].to_vec()
+        bad_data.push_u32_be(8u32)
+        bad_data.push_str("mdat")
+        fs_write(bad_path.clone(), bad_data.view_of())?
+        let bad = try { let _ = verify_mp4_boxes(bad_path)?; false } catch { ChaosError { .. } => true }
+        assert bad
+    }
+}
+
+// -- scenarios/watch.rs tests ----------------------------------------------------------------
+
+test "next_poll_treats_idle_would_block_and_timed_out_as_idle" {
+    provide { std.sys.Host, ChaosOs } {
+        let heartbeat = wire_encode_heartbeat_frame(1u32)?
+        let steps = Vec.new<MockReadStep>()
+        steps.push(.Err(.WouldBlock))
+        steps.push(.Err(.TimedOut))
+        steps.push(.Data(heartbeat))
+        let reader = wire_reader_from_mock(steps)
+        let watch = Watch.new()
+        assert !watch_next_poll(mut reader, mut watch)?
+        assert !watch_next_poll(mut reader, mut watch)?
+        assert !watch_next_poll(mut reader, mut watch)?
+        let eof = try { let _ = watch_next_poll(mut reader, mut watch)?; false } catch { e => {
+            assert e.io_kind == .UnexpectedEof
+            true
+        } }
+        assert eof
+    }
+}
+
+test "next_poll_propagates_mid_frame_timeout" {
+    provide { std.sys.Host, ChaosOs } {
+        let heartbeat = wire_encode_heartbeat_frame(1u32)?
+        let first_four = heartbeat[0u64..4u64].to_vec()
+        let steps = Vec.new<MockReadStep>()
+        steps.push(.Data(first_four))
+        steps.push(.Err(.WouldBlock))
+        let reader = wire_reader_from_mock(steps)
+        let watch = Watch.new()
+        let would_block = try { let _ = watch_next_poll(mut reader, mut watch)?; false } catch { e => {
+            assert e.io_kind == .WouldBlock
+            true
+        } }
+        assert would_block
+    }
+}
+
+// -- scenarios/udp_proxy.rs tests ------------------------------------------------------------
+
+test "udp_delay_proxy_preserves_payloads_and_enforces_target_rtt" {
+    provide { std.sys.Host, ChaosOs } {
+        let (server_fd, server_port) = os_udp_bind("127.0.0.1", 0u16, false, 65536i32)?
+        defer { os_udp_close(server_fd) }
+        os_udp_set_read_timeout(server_fd, 3000u64)?
+
+        let proxy = UdpDelayProxy.start(server_port, 185u64, .None)?
+        defer { proxy.stop() }
+        for up_port in proxy.upstream_ports() {
+            assert up_port != 0u16
+        }
+
+        let (client_fd, _client_port) = os_udp_bind("127.0.0.1", 0u16, false, 65536i32)?
+        defer { os_udp_close(client_fd) }
+        os_udp_set_read_timeout(client_fd, 3000u64)?
+
+        let payload = std.bytes.of_str("ping-high-rtt")
+        let start = now_mono_ns()
+        os_udp_send_to(client_fd, payload.view_of(), 0x7f000001u32, proxy.local_port())?
+
+        let server_buf = Vec.zeroed_u8(2048u64)
+        let server_slice = server_buf.slice_mut(0u64, 2048u64)
+        let (n1, peer_ip, peer_port) = os_udp_recv_from(server_fd, mut server_slice)?
+        assert n1 == 13i64
+        os_udp_send_to(server_fd, server_buf[0u64..n1.to_u64()], peer_ip, peer_port)?
+
+        let reply_buf = Vec.zeroed_u8(64u64)
+        let reply_slice = reply_buf.slice_mut(0u64, 64u64)
+        let (n2, _rip, _rport) = os_udp_recv_from(client_fd, mut reply_slice)?
+        let rtt_ns = now_mono_ns() - start
+        assert n2 == 13i64
+        assert ct_bytes_equal(reply_buf[0u64..n2.to_u64()], payload.view_of())
+        assert rtt_ns >= 350000000u64 && rtt_ns <= 600000000u64
+        assert proxy.packets_up() == 1u64
+        assert proxy.packets_down() == 1u64
+        assert proxy.bytes_up() == 13u64
+        assert proxy.bytes_down() == 13u64
+    }
+}
+
+// -- scenarios/lan.rs tests ------------------------------------------------------------------
+
+test "size_stale_freeze_frames_scales_fast_hosts_and_preserves_slow_ones" {
+    let fast = size_stale_freeze_frames(120u32, 240.0f64, 1u64)
+    assert fast == 667u32
+    assert fast.to_f64() * 0.24f64 >= 160.0f64
+    assert (fast - 1u32).to_f64() * 0.24f64 < 160.0f64
+
+    assert size_stale_freeze_frames(120u32, 999.0f64, 1u64) == 161u32
+    assert size_stale_freeze_frames(120u32, 1000.0f64, 1u64) == 120u32
+    assert size_stale_freeze_frames(120u32, 5000.0f64, 1u64) == 120u32
+
+    assert size_stale_freeze_frames(120u32, 1000.0f64, 2u64) == 320u32
+
+    assert size_stale_freeze_frames(120u32, 0.0f64, 1u64) == 120u32
+    assert size_stale_freeze_frames(120u32, -10.0f64, 1u64) == 120u32
+    assert size_stale_freeze_frames(120u32, std.f64.NAN, 1u64) == 120u32
+    assert size_stale_freeze_frames(120u32, std.f64.INFINITY, 1u64) == 120u32
+    assert size_stale_freeze_frames(120u32, 240.0f64, 0u64) == 667u32
+    assert size_stale_freeze_frames(120u32, 0.5f64, 4u64) == 100000u32
+}
+
+// -- scenarios/physics.rs tests --------------------------------------------------------------
+
+test "stale_lease_extractors_ignore_empty_and_report_active" {
+    let status = j_parse(r#"{"workers": [{"id": "w-idle", "leased": []}, {"id": "w-busy", "leased": [3, 4]}, {"id": "w-none"}]}"#)?
+    let stale = stale_status_leases(status)
+    assert stale.len() == 1u64
+    assert stale[0u64].0 == "w-busy"
+    assert stale[0u64].1 == 2u64
+    assert stale_status_leases(j_parse("{}")?).len() == 0u64
+
+    let empty_i32 = Vec.new<i32>()
+    let a = ct_make_node(std.text.repeat("a", 64u64), "worker", empty_i32)
+    let leased7 = Vec.new<i32>()
+    leased7.push(7i32)
+    let b = ct_make_node(std.text.repeat("b", 64u64), "worker", leased7)
+    let snap = FarmSnapshot.new()
+    snap.nodes.push(a)
+    snap.nodes.push(b)
+    let watch_stale = stale_watch_leases(snap)
+    assert watch_stale.len() == 1u64
+    assert watch_stale[0u64].0 == std.text.repeat("b", 64u64)
+    assert watch_stale[0u64].1 == 1u64
+    assert !watch_has_cloud_lease(snap)
+
+    let leased1 = Vec.new<i32>()
+    leased1.push(1i32)
+    let leased3 = Vec.new<i32>()
+    leased3.push(3i32)
+    let worker_node = ct_make_node(std.text.repeat("a", 64u64), "worker", leased1)
+    let cloud_node = ct_make_node(std.text.repeat("c", 64u64), "cloud", leased3)
+    let mixed_snap = FarmSnapshot.new()
+    mixed_snap.nodes.push(worker_node)
+    mixed_snap.nodes.push(cloud_node)
+    assert watch_has_cloud_lease(mixed_snap)
+}
+
+test "status_cloud_lease_detects_cloud_alongside_lan_workers" {
+    let lan_only = j_parse(r#"{"workers": [{"id": "home", "role": "home", "leased": [1]}, {"id": "lan-1", "role": "lan", "leased": [2]}, {"id": "cloud-1", "role": "cloud", "leased": []}]}"#)?
+    assert !status_has_cloud_lease(lan_only)
+
+    let mixed = j_parse(r#"{"workers": [{"id": "lan-1", "role": "lan", "leased": [2]}, {"id": "cloud-1", "role": "cloud", "leased": [5]}]}"#)?
+    assert status_has_cloud_lease(mixed)
+}
+
+// -- scenarios/dual_role.rs tests ------------------------------------------------------------
+
+test "parses_worker_id_and_paired_flag" {
+    let id = std.text.repeat("0f", 32u64)
+    let (plain_id, plain_paired) = parse_worker_id("${id}\n")?
+    assert plain_id == id && !plain_paired
+    let (paired_id, paired_flag) = parse_worker_id("  ${id} paired \n")?
+    assert paired_id == id && paired_flag
+
+    let empty_bad = try { let _ = parse_worker_id("")?; false } catch { ChaosError { .. } => true }
+    assert empty_bad
+    let short_bad = try { let _ = parse_worker_id("short")?; false } catch { ChaosError { .. } => true }
+    assert short_bad
+    let extra = "${std.text.repeat("aa", 32u64)} extra"
+    let extra_bad = try { let _ = parse_worker_id(extra)?; false } catch { ChaosError { .. } => true }
+    assert extra_bad
+}
+
+test "status_and_error_guards_enforce_contracts" {
+    let id = std.text.repeat("cd", 32u64)
+    let home_idle = j_obj()
+    let snap_hi = j_obj()
+    j_set(mut snap_hi, "role", j_str("home"))
+    let hi_workers = j_arr()
+    let hi_worker = j_obj()
+    j_set(mut hi_worker, "id", j_str(id.clone()))
+    j_set(mut hi_worker, "state", j_str("idle"))
+    j_push(mut hi_workers, hi_worker)
+    j_set(mut snap_hi, "workers", hi_workers)
+    j_set(mut home_idle, "snapshot", snap_hi)
+
+    let worker_snap = j_obj()
+    let snap_ws = j_obj()
+    j_set(mut snap_ws, "role", j_str("worker"))
+    let ws_workers = j_arr()
+    let ws_worker = j_obj()
+    j_set(mut ws_worker, "id", j_str(id.clone()))
+    j_set(mut ws_worker, "state", j_str("idle"))
+    j_push(mut ws_workers, ws_worker)
+    j_set(mut snap_ws, "workers", ws_workers)
+    j_set(mut worker_snap, "snapshot", snap_ws)
+
+    let home_busy = j_obj()
+    let snap_hb = j_obj()
+    j_set(mut snap_hb, "role", j_str("home"))
+    let hb_workers = j_arr()
+    let hb_worker = j_obj()
+    j_set(mut hb_worker, "id", j_str(id.clone()))
+    j_set(mut hb_worker, "state", j_str("rendering"))
+    j_push(mut hb_workers, hb_worker)
+    j_set(mut snap_hb, "workers", hb_workers)
+    j_set(mut home_busy, "snapshot", snap_hb)
+
+    assert status_has_idle_worker(home_idle, id.clone())
+    assert !status_has_idle_worker(worker_snap, id.clone())
+    assert !status_has_idle_worker(home_busy, id.clone())
+
+    let good_err = "Cannot render on requested worker: unknown, offline or not authorized for this session. Available workers: home, ${id}"
+    let good_ok = try { check_unknown_worker_error(good_err, id.clone(), "ghost")?; true } catch { ChaosError { .. } => false }
+    assert good_ok
+    let missing_ok = try { check_unknown_worker_error("missing list", id.clone(), "ghost")?; true } catch { ChaosError { .. } => false }
+    assert !missing_ok
+    let echoed_ok = try { check_unknown_worker_error("${good_err} ghost", id.clone(), "ghost")?; true } catch { ChaosError { .. } => false }
+    assert !echoed_ok
+
+    let secret = "bakuwrk1_secret_probe"
+    let rejection_ok = try { check_rejection_not_opaque("invalid ticket: expired", secret)?; true } catch { ChaosError { .. } => false }
+    assert rejection_ok
+    let opaque_ok = try { check_rejection_not_opaque("worker request refused", secret)?; true } catch { ChaosError { .. } => false }
+    assert !opaque_ok
+    let leaked_ok = try { check_rejection_not_opaque("bad ${secret}", secret)?; true } catch { ChaosError { .. } => false }
+    assert !leaked_ok
+    let blank_ok = try { check_rejection_not_opaque("   ", secret)?; true } catch { ChaosError { .. } => false }
+    assert !blank_ok
+
+    let farm_true = std.bytes.of_str(r#"{"farm":true}"#)
+    let farm_false = std.bytes.of_str(r#"{"farm":false}"#)
+    let farm_missing = std.bytes.of_str(r#"{}"#)
+    assert config_keeps_farm_enabled(farm_true.view_of())?
+    assert !config_keeps_farm_enabled(farm_false.view_of())?
+    assert !config_keeps_farm_enabled(farm_missing.view_of())?
+}
+
+// -- scenarios/ext_reconcile.rs tests --------------------------------------------------------
+
+test "non_blank_png_check_accepts_patterned_and_rejects_flat" {
+    let ok = render_patterned_png(EXPECTED_PING.to_u8(), 1i32)?
+    let (mean, min_l, max_l) = assert_non_blank_png(ok.view_of(), "patterned")?
+    assert mean > 1.0f64 && max_l > min_l
+
+    let rgba = Vec.with_capacity<u8>(8u64 * 8u64 * 4u64)
+    let i = 0u64
+    while i < 64u64 {
+        rgba.push(0u8)
+        rgba.push(0u8)
+        rgba.push(0u8)
+        rgba.push(255u8)
+        i = i + 1u64
+    }
+    let flat = png_encode_rgba(8u32, 8u32, rgba)?
+    let blank = try { let _ = assert_non_blank_png(flat.view_of(), "flat")?; false } catch { ChaosError { .. } => true }
+    assert blank
+}
+
+test "inject_wedged_reservation_produces_valid_null_id_retiring_ledger_and_use_lock" {
+    provide { std.sys.Host, ChaosOs } {
+        let td = std.r#test.TempDir.with_prefix("ct-wedged")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let (tag, use_path) = inject_wedged_reservation(dir, "studio", "rtx5090")?
+        assert fs_is_file(use_path)
+        let store = Store.open(dir, "studio")?
+        defer { store.close() }
+        assert store.ledger.instances.len() == 1u64
+        assert store.ledger.instances[0u64].tag == tag
+        assert store.ledger.instances[0u64].id is .None
+        assert !store.ledger.instances[0u64].observed_live
+        assert store.ledger.instances[0u64].retiring
+        assert store.ledger.instances[0u64].session == "chaos-dead-session"
+    }
+}
+
+test "cross_abi_blood_extension_layout_contains_source_bundle_assets" {
+    provide { std.sys.Host, ChaosOs } {
+        let td = std.r#test.TempDir.with_prefix("ct-ext")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let ext_dir = path_join(dir, EXT_LIB)
+        let root_lib = write_cross_abi_blood_ext(ext_dir.clone(), 5u64 * 1024u64 * 1024u64)?
+        assert fs_is_file(path_join(ext_dir.clone(), "extension.toml"))
+        assert fs_is_file(path_join(ext_dir.clone(), "package.blood"))
+        let pkg_text = fs_read_text(path_join(ext_dir.clone(), "package.blood"))?
+        assert std.text.contains(pkg_text, "name: \"chaos_portable\"")
+        assert !std.text.contains(pkg_text, "name = ")
+        assert fs_is_file(path_join(ext_dir.clone(), "lib.blood"))
+        let weights = fs_read(path_join(ext_dir.clone(), "assets/weights.bin"))?
+        assert weights.len() == 5u64 * 1024u64 * 1024u64
+        let lib_bytes = fs_read(path_join(ext_dir.clone(), root_lib.clone()))?
+        let expected = std.bytes.of_str("INCOMPATIBLE_GLIBC_2_99_PREBUILT")
+        assert ct_bytes_equal(lib_bytes.view_of(), expected.view_of())
+        assert fs_is_file(path_join(ext_dir.clone(), "target/release/ignored.bin"))
+        assert fs_is_file(path_join(ext_dir.clone(), ".git/objects/ignored"))
+    }
+}
+
+// -- scenarios/cloud.rs tests ----------------------------------------------------------------
+
+test "f11_cleanup_ignores_unrelated_concurrent_pods_and_logs_them" {
+    let baseline = std.BTreeSet.new<str>()
+    let _ = std.BTreeSet.insert(mut baseline, "preexisting-1")
+    let live = Vec.new<Pod>()
+    live.push(Pod { id: "preexisting-1", name: "other-old" })
+    live.push(Pod { id: "concurrent-5090", name: "ba-other-session" })
+    let owned = Vec.new<Pod>()
+    for p in live {
+        if p.id == "owned-1" {
+            owned.push(p.clone())
+        }
+    }
+    assert cleanup_is_clean(owned.len(), 0u64)
+    let unrelated = unrelated_live_ids(live.view_of(), baseline, { p => p.id == "owned-1" })
+    assert unrelated.len() == 1u64
+    assert unrelated[0u64] == "concurrent-5090"
+    assert !cleanup_is_clean(1u64, 0u64)
+    assert !cleanup_is_clean(0u64, 1u64)
+    assert !cleanup_is_clean(2u64, 3u64)
+}
+
+test "runpod_terminate_accepts_null_and_rejects_errors" {
+    assert runpod_terminate_confirmed(j_parse(r#"{"data": {"podTerminate": null}}"#)?)
+    assert runpod_terminate_confirmed(j_parse(r#"{"data": {"podTerminate": true}}"#)?)
+    assert runpod_terminate_confirmed(j_parse(r#"{"data": {"podTerminate": null}, "errors": []}"#)?)
+    assert runpod_terminate_confirmed(j_parse(r#"{"data": {"podTerminate": null}, "errors": null}"#)?)
+    assert !runpod_terminate_confirmed(j_parse(r#"{"errors": [{"message": "pod not found"}]}"#)?)
+    assert !runpod_terminate_confirmed(j_parse(r#"{"data": {"podTerminate": null}, "errors": [{"message": "denied"}]}"#)?)
+    assert !runpod_terminate_confirmed(j_parse(r#"{"data": {"podTerminate": false}}"#)?)
+    assert !runpod_terminate_confirmed(j_parse(r#"{"data": {}}"#)?)
+    assert !runpod_terminate_confirmed(j_parse(r#"{"data": null}"#)?)
+}
+
+test "f4_defers_first_delete_while_siblings_stage" {
+    assert should_defer_first_delete(0u64, true, 0u64, 2u32, 24u32)
+    assert !should_defer_first_delete(0u64, false, 0u64, 2u32, 24u32)
+    assert !should_defer_first_delete(0u64, true, 32768u64, 2u32, 24u32)
+    assert !should_defer_first_delete(1u64, true, 0u64, 2u32, 24u32)
+    assert !should_defer_first_delete(0u64, true, 0u64, 12u32, 24u32)
+}
+
+test "f4_drop_latency_separates_orchestrator_sla_from_broker_reaction" {
+    assert evaluate_drop_latency(1u64, 29.268f64, 0.0f64, 16000000u64) is .None
+    assert evaluate_drop_latency(2u64, 12.5f64, 0.4f64, 16000000u64) is .None
+
+    let slow_cloud = match evaluate_drop_latency(1u64, 95.25f64, 0.1f64, 42000u64) {
+        .Some(s) => s
+        .None => { assert false; "".clone() }
+    }
+    assert std.text.contains(slow_cloud, "95.250s")
+    assert std.text.contains(slow_cloud, "p2p_bytes=42000")
+
+    let slow_broker = match evaluate_drop_latency(1u64, 10.0f64, 2.5f64, 12345u64) {
+        .Some(s) => s
+        .None => { assert false; "".clone() }
+    }
+    assert std.text.contains(slow_broker, "2.500s")
+    assert std.text.contains(slow_broker, "drop_s=10.000s")
+    assert std.text.contains(slow_broker, "p2p_bytes=12345")
+
+    assert !node_is_gone_or_dead("rendering", "healthy")
+    assert !node_is_gone_or_dead("idle", "healthy")
+    assert !node_is_gone_or_dead("reconnecting", "unknown")
+    assert node_is_gone_or_dead("reconnecting", "terminated")
+    assert node_is_gone_or_dead("offline", "healthy")
+    assert node_is_gone_or_dead("disconnected", "unknown")
+}
+
+// -- scenarios/swarm_cloud.rs tests ----------------------------------------------------------
+
+test "secret_leak_scanner_catches_nested_files_and_passes_clean_tree" {
+    provide { std.sys.Host, ChaosOs } {
+        let td = std.r#test.TempDir.with_prefix("ct-leaks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let nested = path_join2(dir, "a", "b")
+        fs_mkdir_all(nested.clone())?
+        let clean = Vec.new<u8>()
+        clean.push_str("BCB1")
+        clean.push_byte(1u8)
+        clean.push_str("estudio")
+        fs_write(path_join(nested.clone(), "clean.bin"), clean.view_of())?
+        assert find_secret_leaks(dir, ["SUPER_SECRET_123", "BAKU_TEST_API_KEY"])?.len() == 0u64
+        let leaky = path_join(nested, "leak.txt")
+        fs_write_text(leaky.clone(), "prefix SUPER_SECRET_123 suffix")?
+        let leaks = find_secret_leaks(dir, ["SUPER_SECRET_123", "BAKU_TEST_API_KEY"])?
+        assert leaks.len() == 1u64
+        assert leaks[0u64] == leaky
+    }
+}
+
+test "median_and_sample_scaling_reject_single_spike" {
+    let odd = Vec.new<f64>()
+    odd.push(900.0f64)
+    odd.push(150.0f64)
+    odd.push(160.0f64)
+    assert swm_median_f64(mut odd) == 160.0f64
+    let even = Vec.new<f64>()
+    even.push(400.0f64)
+    even.push(100.0f64)
+    even.push(200.0f64)
+    even.push(300.0f64)
+    assert swm_median_f64(mut even) == 250.0f64
+
+    assert swm_scale_cpu_samples(1500.0f64, 160.0f64, 128u32, 262144u32) == 1200u32
+    assert swm_scale_cpu_samples(10.0f64, 10000.0f64, 128u32, 262144u32) == 16u32
+    assert swm_scale_cpu_samples(100000.0f64, 1.0f64, 128u32, 4096u32) == 4096u32
+}
+
+// -- extra watcher-kind contract -------------------------------------------------------------
+
+test "p2p_watcher_kind_validated_without_legacy_transport" {
+    let cfg = Config.local_only()?
+    cfg.watchers[0u64].kind = "p2p"
+    Config.validate(cfg)?
+
+    cfg.watchers[0u64].host = "unpaired-worker"
+    let unpaired_bad = try { Config.validate(cfg)?; false } catch { ChaosError { .. } => true }
+    assert unpaired_bad
+
+    cfg.watchers[0u64].host = "local"
+    cfg.watchers[0u64].kind = "unknown"
+    let unknown_bad = try { Config.validate(cfg)?; false } catch { ChaosError { .. } => true }
+    assert unknown_bad
+}
+// -- Scenarios I1-I5 tests ------------------------------------------------------------------
+
+test "i_scenarios_aliases_eligibility_and_cli_paths_roundtrip" {
+    let cfg = Config.local_only()?
+    let scenarios = Vec.new<str>()
+    for s in [
+        "I1",
+        "relay_direct_upgrade_ice_restart",
+        "I2",
+        "relay_backpressure_limit_negotiation",
+        "I3",
+        "straggler_work_stealing_rebalance",
+        "I4",
+        "cycles_exit89_sigkill_recovery",
+        "I5",
+        "cloud_mock_outage_lease_rollover",
+    ] {
+        scenarios.push(s.clone())
+    }
+    cfg.run.scenarios = scenarios
+    Config.validate(cfg)?
+    assert canonical_scenario("relay_direct_upgrade_ice_restart") is .Some(i1) && i1 == "I1"
+    assert canonical_scenario("relay_backpressure_limit_negotiation") is .Some(i2) && i2 == "I2"
+    assert canonical_scenario("straggler_work_stealing_rebalance") is .Some(i3) && i3 == "I3"
+    assert canonical_scenario("cycles_exit89_sigkill_recovery") is .Some(i4) && i4 == "I4"
+    assert canonical_scenario("cloud_mock_outage_lease_rollover") is .Some(i5) && i5 == "I5"
+    assert canonical_scenario("I6") is .None
+
+    cfg.p2p_relay_bin = "/opt/p2p-relay"
+    cfg.cloud_ba_bin = "/opt/cloud/bin/ba"
+    let roundtrip = Config.parse(j_encode(Config.to_json(cfg)))?
+    assert roundtrip.p2p_relay_bin == "/opt/p2p-relay"
+    assert roundtrip.cloud_ba_bin == "/opt/cloud/bin/ba"
+    Config.validate(roundtrip)?
+}
+
+test "i_policy_and_limit_helpers_match_contract" {
+    provide { std.sys.Host, ChaosOs } {
+        let row = j_obj()
+        let lim = j_obj()
+        j_set(mut lim, "max_relay_data_bytes", j_u64(65536u64))
+        j_set(mut lim, "max_tx_buf_bytes", j_u64(262144u64))
+        j_set(mut lim, "rate_per_sec", j_u64(60u64))
+        j_set(mut lim, "rate_burst", j_u64(120u64))
+        j_set(mut row, "relay_limits", lim)
+        assert i_relay_limits_match(row.clone(), 65536u64, 262144u64, 60u64, 120u64)
+        assert !i_relay_limits_match(row.clone(), 65536u64, 458752u64, 60u64, 120u64)
+        assert !i_relay_limits_match(row, 65536u64, 262144u64, 240u64, 480u64)
+
+        let (code, reason, dsig) = i_error_code_reason(
+            "{\"error\":{\"code\":\"cycles_render_failed\",\"details\":{\"reason\":\"worker_render_failed\",\"d_sig\":9}}}",
+            "",
+        )
+        assert code == "cycles_render_failed"
+        assert reason == "worker_render_failed"
+        assert dsig == "9"
+
+        let (code2, reason2, _dsig2) = i_error_code_reason(
+            "",
+            "{\"error\":{\"code\":\"cycles_render_failed\",\"details\":{\"reason\":\"worker_render_failed\"}}}",
+        )
+        assert code2 == "cycles_render_failed"
+        assert reason2 == "worker_render_failed"
+
+        let summary = j_obj()
+        j_set(mut summary, "active_pods", j_u64(2u64))
+        j_set(mut summary, "usd_per_hour", j_str("3.10"))
+        j_set(mut summary, "headroom_micro_hr", j_u64(12345u64))
+        assert i_json_u64_flex(summary.clone(), "active_pods") == .Some(2u64)
+        assert i_json_num(summary.clone(), "usd_per_hour") == .Some(3.1f64)
+        assert i_json_u64_flex(summary, "headroom_micro_hr") == .Some(12345u64)
+
+        let tmp = fs_mkdtemp(fs_temp_dir(), "ba-i-helpers-")?
+        defer { fs_remove_tree(tmp.clone()) }
+        let policy_path = path_join(tmp.clone(), "farm-policy.json")
+        let pol = j_obj()
+        j_set(mut pol, "device", j_str("CPU"))
+        j_set(mut pol, "loopback", j_bool(true))
+        j_set(mut pol, "relay", j_bool(false))
+        j_set(mut pol, "mdns", j_bool(false))
+        swm_write_private_file(policy_path.clone(), std.bytes.of_str(j_encode(pol)).view_of())?
+        i_write_policy_fields(policy_path.clone(), false, true, true, "http://127.0.0.1:9999/", "127.0.0.1:3478")?
+        let written = j_parse_bytes(fs_read(policy_path)?)?
+        assert j_bool_at(written.clone(), "loopback") == .Some(false)
+        assert j_bool_at(written.clone(), "relay") == .Some(true)
+        assert j_bool_at(written.clone(), "relay_only") == .Some(true)
+        assert j_str_at(written.clone(), "relay_url") == .Some("http://127.0.0.1:9999/")
+        assert j_str_at(written, "device") == .Some("CPU")
+    }
+}
+
+test "i_cycles_wrapper_process_controls_faults_and_serve_stdio" {
+    provide { std.sys.Host, ChaosOs } {
+        let tmp = fs_mkdtemp(fs_temp_dir(), "ba-i-cw-")?
+        defer { fs_remove_tree(tmp.clone()) }
+        let real = path_join(tmp.clone(), "real-cycles")
+        let script = r##"#!/bin/sh
+if [ "${1:-}" = "--serve" ] && [ "${2:-}" = "stdio" ]; then
+  while IFS= read -r line; do printf 'serve:%s\n' "$line"; done
+  exit 0
+fi
+printf 'real:%s\n' "$*"
+"##
+        fs_write_text(real.clone(), script)?
+        let _ = ChaosOs.chmod(std.bytes.of_str(real.clone()), 0o755u32)
+        let root = path_join(tmp, "wrap")
+        let cw = i_cycles_wrapper(root, real)?
+        let spec = CmdSpec.new(cw.bin.clone())
+        spec.args.push("render")
+        spec.stdin_mode = IO_NULL
+        spec.stdout_mode = IO_PIPE
+        spec.stderr_mode = IO_PIPE
+        i_write_ctrl(cw.dir.clone(), "cycles-exit89-count", "1\n")?
+        let r1 = os_run_output_timeout(spec.clone(), .None, 5000u64, false)?
+        assert r1.0 == 89i32
+        let r2 = os_run_output_timeout(spec.clone(), .None, 5000u64, false)?
+        assert r2.0 == 0i32
+        let out2 = std.text.from_utf8_lossy(r2.1.view_of())
+        assert std.text.trim(out2) == "real:render"
+        assert i_cycles_count(cw.dir.clone()) == 2u64
+
+        i_write_ctrl(cw.dir.clone(), "cycles-sigkill-count", "1\n")?
+        let r3 = os_run_output_timeout(spec.clone(), .None, 5000u64, false)?
+        assert r3.0 != 0i32
+        assert i_cycles_count(cw.dir.clone()) == 3u64
+
+        i_cycles_delay(cw.dir.clone(), "0.05")?
+        let t0 = now_mono_ns()
+        let r4 = os_run_output_timeout(spec.clone(), .None, 5000u64, false)?
+        let elapsed_ms = (now_mono_ns() - t0) / 1_000_000u64
+        assert r4.0 == 0i32
+        assert elapsed_ms >= 30u64
+        i_write_ctrl(cw.dir.clone(), "cycles-delay-s", "0\n")?
+
+        let serve_spec = CmdSpec.new(cw.bin.clone())
+        serve_spec.args.push("--serve")
+        serve_spec.args.push("stdio")
+        serve_spec.stdin_mode = IO_PIPE
+        serve_spec.stdout_mode = IO_PIPE
+        serve_spec.stderr_mode = IO_PIPE
+        let input = std.bytes.of_str("{\"bsg_path\":\"/x\"}\n{\"ping\":1}\n")
+        let r5 = os_run_output_timeout(serve_spec, .Some(input), 5000u64, false)?
+        assert r5.0 == 0i32
+        let serve_out = std.text.from_utf8_lossy(r5.1.view_of())
+        assert std.text.contains(serve_out, "serve:{\"bsg_path\":\"/x\"}")
+        assert std.text.contains(serve_out, "serve:{\"ping\":1}")
+        assert i_cycles_count(cw.dir.clone()) >= 6u64
+    }
+}

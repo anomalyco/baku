@@ -1,0 +1,1749 @@
+namespace ba_hair_gpu
+
+// GPU host orchestration for the variable-length CSR XPBD-Cosserat groom solver
+// and the single-submission GPU equilibrium settler. Mirrors src/gpu.rs: the
+// 12 groom compute programs, 64-word GroomParams uniform blocks, persistent
+// state/scratch/grid buffers, dynamic collider/grid growth, the workgroup
+// short-strand path, the 12-iteration segment self-contact loop and the
+// batched settle_check early exit.
+
+priv const hgpu_BATCH_STEPS: u32 = 8u32
+priv const hgpu_PARAMS_BYTES: u64 = 256u64
+priv const hgpu_DIAG_BYTES: u64 = 48u64
+priv const hgpu_SCATTER_WG: u32 = 128u32
+priv const hgpu_SOLVE_WG: u32 = 64u32
+priv const hgpu_FTL_WG: u32 = 64u32
+priv const hgpu_PARTICLE_BYTES: u64 = 96u64
+priv const hgpu_STRAND_WORDS: u64 = 8u64
+priv const hgpu_REST_WORDS: u64 = 12u64
+priv const hgpu_PARTICLE_WORDS: u64 = 24u64
+priv const hgpu_ROOT_WORDS: u64 = 16u64
+
+@derive(Copy)
+priv struct hgpu_GridLayout {
+    priv buckets: u32
+    priv clump_off: u32
+    priv seg_head_off: u32
+    priv seg_next_off: u32
+    priv seg_acc_off: u32
+    priv diag_off: u32
+    priv bytes: u64
+}
+
+priv struct hgpu_GpuBuf {
+    priv name: str
+    priv bytes: u64
+    priv gen: u64
+    priv seed: graphics.dispatch.Seed
+}
+
+priv struct hgpu_UploadedFrame {
+    priv next_roots: Vec<([f32; 3], [f32; 4])>
+    priv offsets: [u32; 4]
+    priv has_mesh: bool
+    priv max_depth: f32
+    priv wind: [f32; 3]
+}
+
+@derive(Copy)
+priv struct hgpu_IDs {
+    priv uniform: graphics.dispatch.ResourceId
+    priv strands: graphics.dispatch.ResourceId
+    priv rest: graphics.dispatch.ResourceId
+    priv state: graphics.dispatch.ResourceId
+    priv roots: graphics.dispatch.ResourceId
+    priv prims: graphics.dispatch.ResourceId
+    priv mesh: graphics.dispatch.ResourceId
+    priv grid: graphics.dispatch.ResourceId
+    priv scratch: graphics.dispatch.ResourceId
+}
+
+priv struct hgpu_Sigs {
+    priv sig_scatter: graphics.dispatch.Kernel
+    priv sig_solve: graphics.dispatch.Kernel
+    priv sig_solve_wg: graphics.dispatch.Kernel
+    priv sig_settle_fused: graphics.dispatch.Kernel
+    priv sig_settle_wg: graphics.dispatch.Kernel
+    priv sig_seg_hash: graphics.dispatch.Kernel
+    priv sig_seg_solve: graphics.dispatch.Kernel
+    priv sig_seg_apply: graphics.dispatch.Kernel
+    priv sig_seg_ftl: graphics.dispatch.Kernel
+    priv sig_seg_align: graphics.dispatch.Kernel
+    priv sig_settle_check: graphics.dispatch.Kernel
+    priv sig_zero_vel: graphics.dispatch.Kernel
+}
+
+/// GPU-accelerated coupled Cosserat hair and fur solver (uses 8 storage buffers,
+/// fitting inside default device limits with zero arbitrary strand or collider caps).
+pub struct GroomSolver {
+    priv scope: str
+    priv sig_scatter: graphics.dispatch.Kernel
+    priv sig_solve: graphics.dispatch.Kernel
+    priv sig_solve_wg: graphics.dispatch.Kernel
+    priv sig_settle_fused: graphics.dispatch.Kernel
+    priv sig_settle_wg: graphics.dispatch.Kernel
+    priv sig_seg_hash: graphics.dispatch.Kernel
+    priv sig_seg_solve: graphics.dispatch.Kernel
+    priv sig_seg_apply: graphics.dispatch.Kernel
+    priv sig_seg_ftl: graphics.dispatch.Kernel
+    priv sig_seg_align: graphics.dispatch.Kernel
+    priv sig_settle_check: graphics.dispatch.Kernel
+    priv sig_zero_vel: graphics.dispatch.Kernel
+    priv uniform: hgpu_GpuBuf
+    priv uniform_stride: u64
+    priv uniform_cap_substeps: u32
+    priv strands_buf: hgpu_GpuBuf
+    priv rest_buf: hgpu_GpuBuf
+    priv state_buf: hgpu_GpuBuf
+    priv roots_buf: hgpu_GpuBuf
+    priv prims_buf: hgpu_GpuBuf
+    priv mesh_buf: hgpu_GpuBuf
+    priv grid_buf: hgpu_GpuBuf
+    priv scratch_buf: hgpu_GpuBuf
+    priv bindings: Vec<RootBinding>
+    priv strands: Vec<GpuStrand>
+    priv point_masses: Vec<f64>
+    priv point_count: u64
+    priv max_strand_len: u64
+    priv max_edge_len: f32
+    priv max_radius: f32
+    priv prev_roots: Vec<([f32; 3], [f32; 4])>
+    priv settings: GroomSettings
+    priv gl: hgpu_GridLayout
+    priv clump_count: u32
+    priv center: [f32; 3]
+    priv time: f32
+}
+
+// Very short grooms settle bit-deterministically on the one-invocation-per-strand path;
+// longer strands up to the shared-memory limit keep the workgroup path for throughput.
+priv fn hgpu_wg_path_short(max_strand_len: u64) -> bool {
+    max_strand_len > 8u64 && max_strand_len <= 64u64
+}
+
+priv fn hgpu_align_bytes(bytes: u64) -> u64 {
+    if bytes < 4u64 {
+        return 4u64
+    }
+    let rem = bytes % 4u64
+    if rem == 0u64 {
+        return bytes
+    }
+    let pad = 4u64 - rem
+    if bytes > std.u64.MAX - pad {
+        return bytes
+    }
+    bytes + pad
+}
+
+priv fn hgpu_next_pow2_u64(x: u64) -> u64 {
+    if x <= 1u64 {
+        return 1u64
+    }
+    let p = 1u64
+    while p < x {
+        if p > std.u64.MAX / 2u64 {
+            return std.u64.MAX
+        }
+        p = p * 2u64
+    }
+    p
+}
+
+priv fn hgpu_grid_layout(
+    settings: GroomSettings,
+    point_count: u64,
+    clump_count: u32,
+) -> hgpu_GridLayout fails { Error } {
+    let buckets = if settings.interaction.is_active() {
+        settings.interaction.resolved_buckets(point_count)?
+    } else {
+        64u32
+    }
+    let clump_off = checked_mul_u32(buckets, 8u32) ?? fail err_invalid("grid size overflow")
+    let clump_words = if settings.interaction.clump > 0.0f32 {
+        checked_mul_u32(clump_count, 32u32) ?? fail err_invalid("clump buffer overflow")
+    } else {
+        4u32
+    }
+    let seg_head_off = checked_add_u32(clump_off, clump_words) ?? fail err_invalid("grid size overflow")
+    let seg_next_off = seg_head_off
+    let seg_acc_off = seg_head_off
+    let diag_off = seg_head_off
+    if settings.interaction.self_contact {
+        let np = to_u32_checked(point_count) ?? fail err_invalid("grid size overflow")
+        seg_next_off = checked_add_u32(seg_head_off, buckets) ?? fail err_invalid("grid size overflow")
+        seg_acc_off = checked_add_u32(seg_next_off, np) ?? fail err_invalid("grid size overflow")
+        let acc_words = checked_mul_u32(np, 4u32) ?? fail err_invalid("grid size overflow")
+        diag_off = checked_add_u32(seg_acc_off, acc_words) ?? fail err_invalid("grid size overflow")
+    }
+    let total_words = diag_off.to_u64() + DIAG_WORDS
+    let grid_bytes = total_words * 4u64
+    check_u32_words(grid_bytes, "grid buffer")?
+    hgpu_GridLayout {
+        buckets: buckets
+        clump_off: clump_off
+        seg_head_off: seg_head_off
+        seg_next_off: seg_next_off
+        seg_acc_off: seg_acc_off
+        diag_off: diag_off
+        bytes: grid_bytes
+    }
+}
+
+priv fn hgpu_dispatch_pair(groups: u64) -> (u32, u32) {
+    let width = GRID_WIDTH.to_u64()
+    if groups <= width {
+        let gx = if groups == 0u64 { 1u64 } else { groups }
+        (gx.to_u32(), 1u32)
+    } else {
+        (GRID_WIDTH, div_ceil_u64(groups, width).to_u32())
+    }
+}
+
+priv fn hgpu_buf_new(
+    scope: str,
+    label: str,
+    bytes: u64,
+    seed: graphics.dispatch.Seed,
+) -> hgpu_GpuBuf {
+    hgpu_GpuBuf {
+        name: "${scope}${label}"
+        bytes: hgpu_align_bytes(bytes)
+        gen: 0u64
+        seed: seed
+    }
+}
+
+priv fn hgpu_buf_write_full(
+    mut runner: graphics.dispatch.gpu.Runner,
+    b: hgpu_GpuBuf,
+    words: [u32],
+) -> () needs { graphics.gpu.Gpu } {
+    runner_write(mut runner, b.name, words, .Some(b.gen))
+}
+
+priv fn hgpu_buf_write_range(
+    mut runner: graphics.dispatch.gpu.Runner,
+    b: hgpu_GpuBuf,
+    offset: u64,
+    words: [u32],
+) -> () needs { graphics.gpu.Gpu } fails { Error } {
+    runner_write_range(mut runner, b.name, offset, words)?
+}
+
+priv fn hgpu_buf_regrow_host_zero(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut b: hgpu_GpuBuf,
+    new_bytes: u64,
+) -> () needs { graphics.gpu.Gpu } {
+    let size = hgpu_align_bytes(new_bytes)
+    if size <= b.bytes {
+        return
+    }
+    b.bytes = size
+    b.gen = b.gen + 1u64
+    let zeros: Vec<u32> = Vec.filled(size / 4u64, 0u32)
+    runner_write(mut runner, b.name, zeros.view_of(), .Some(b.gen))
+}
+
+priv fn hgpu_buf_recreate_zero_seed(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut b: hgpu_GpuBuf,
+    new_bytes: u64,
+) -> () needs { graphics.gpu.Gpu } {
+    b.bytes = hgpu_align_bytes(new_bytes)
+    b.gen = b.gen + 1u64
+    let _ = runner.remove(b.name.clone())
+}
+
+priv fn hgpu_buf_id(
+    mut list: graphics.dispatch.List,
+    b: hgpu_GpuBuf,
+) -> graphics.dispatch.ResourceId {
+    if list.find(b.name) is .Some(id) {
+        return id
+    }
+    list.push(graphics.dispatch.Resource {
+        name: b.name.clone()
+        kind: .Buffer { size: b.bytes }
+        lifetime: .Persistent
+        seed: b.seed
+        generation: .Some(b.gen)
+    })
+}
+
+priv fn hgpu_declare_ids(
+    mut list: graphics.dispatch.List,
+    s: GroomSolver,
+) -> hgpu_IDs {
+    let uniform_id = hgpu_buf_id(mut list, s.uniform)
+    let strands_id = hgpu_buf_id(mut list, s.strands_buf)
+    let rest_id = hgpu_buf_id(mut list, s.rest_buf)
+    let state_id = hgpu_buf_id(mut list, s.state_buf)
+    let roots_id = hgpu_buf_id(mut list, s.roots_buf)
+    let prims_id = hgpu_buf_id(mut list, s.prims_buf)
+    let mesh_id = hgpu_buf_id(mut list, s.mesh_buf)
+    let grid_id = hgpu_buf_id(mut list, s.grid_buf)
+    let scratch_id = hgpu_buf_id(mut list, s.scratch_buf)
+    hgpu_IDs {
+        uniform: uniform_id
+        strands: strands_id
+        rest: rest_id
+        state: state_id
+        roots: roots_id
+        prims: prims_id
+        mesh: mesh_id
+        grid: grid_id
+        scratch: scratch_id
+    }
+}
+
+priv fn hgpu_g_dispatch_ubo(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    items: u64,
+    wg: u32,
+    ubo: graphics.dispatch.ResourceId,
+    off: u64,
+    size: u64,
+    binds: Vec<SlotBind>,
+) -> () fails { Error } {
+    if items == 0u64 {
+        return
+    }
+    let ext = extent_1d(items, wg)?
+    push_dispatch_ubo_buf(mut list, sig, ext, binds, ubo, off, size)?
+}
+
+priv fn hgpu_g_dispatch_groups_ubo(
+    mut list: graphics.dispatch.List,
+    sig: graphics.dispatch.Kernel,
+    groups: u64,
+    ubo: graphics.dispatch.ResourceId,
+    off: u64,
+    size: u64,
+    binds: Vec<SlotBind>,
+) -> () fails { Error } {
+    if groups == 0u64 {
+        return
+    }
+    let ext = extent_groups(groups)?
+    push_dispatch_ubo_buf(mut list, sig, ext, binds, ubo, off, size)?
+}
+
+priv fn hgpu_fill(
+    mut list: graphics.dispatch.List,
+    dst: graphics.dispatch.ResourceId,
+    byte_off: u64,
+    bytes: u64,
+    value: u32,
+) {
+    if bytes == 0u64 {
+        return
+    }
+    list.fill(graphics.dispatch.Fill {
+        resource: dst
+        offset: byte_off
+        size: .Some(bytes)
+        value: value
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Kernel slot bindings (exact groom slot map)
+// ---------------------------------------------------------------------------
+
+priv fn hgpu_slots_scatter(ids: hgpu_IDs) -> Vec<SlotBind> {
+    let out: Vec<SlotBind> = Vec.with_capacity(4u64)
+    out.push(sb_ro_u(0u32, ids.strands))
+    out.push(sb_ro_f(0u32, ids.rest))
+    out.push(sb_rw_u(1u32, ids.state))
+    out.push(sb_rw_i(0u32, ids.grid))
+    out
+}
+
+priv fn hgpu_slots_solve(ids: hgpu_IDs) -> Vec<SlotBind> {
+    let out: Vec<SlotBind> = Vec.with_capacity(8u64)
+    out.push(sb_ro_u(0u32, ids.strands))
+    out.push(sb_ro_f(0u32, ids.rest))
+    out.push(sb_rw_u(1u32, ids.state))
+    out.push(sb_ro_f(1u32, ids.roots))
+    out.push(sb_ro_u(1u32, ids.prims))
+    out.push(sb_ro_u(2u32, ids.mesh))
+    out.push(sb_rw_i(0u32, ids.grid))
+    out.push(sb_rw_f(1u32, ids.scratch))
+    out
+}
+
+priv fn hgpu_slots_solve_wg(ids: hgpu_IDs) -> Vec<SlotBind> {
+    let out: Vec<SlotBind> = Vec.with_capacity(7u64)
+    out.push(sb_ro_u(0u32, ids.strands))
+    out.push(sb_ro_f(0u32, ids.rest))
+    out.push(sb_rw_u(1u32, ids.state))
+    out.push(sb_ro_f(1u32, ids.roots))
+    out.push(sb_ro_u(1u32, ids.prims))
+    out.push(sb_ro_u(2u32, ids.mesh))
+    out.push(sb_rw_i(0u32, ids.grid))
+    out
+}
+
+priv fn hgpu_slots_seg_hash(ids: hgpu_IDs) -> Vec<SlotBind> {
+    let out: Vec<SlotBind> = Vec.with_capacity(3u64)
+    out.push(sb_ro_u(0u32, ids.strands))
+    out.push(sb_rw_u(1u32, ids.state))
+    out.push(sb_rw_i(0u32, ids.grid))
+    out
+}
+
+priv fn hgpu_slots_seg_solve(ids: hgpu_IDs) -> Vec<SlotBind> {
+    let out: Vec<SlotBind> = Vec.with_capacity(4u64)
+    out.push(sb_ro_u(0u32, ids.strands))
+    out.push(sb_ro_f(0u32, ids.rest))
+    out.push(sb_rw_u(1u32, ids.state))
+    out.push(sb_rw_i(0u32, ids.grid))
+    out
+}
+
+priv fn hgpu_slots_seg_apply(ids: hgpu_IDs) -> Vec<SlotBind> {
+    let out: Vec<SlotBind> = Vec.with_capacity(5u64)
+    out.push(sb_ro_f(0u32, ids.rest))
+    out.push(sb_rw_u(1u32, ids.state))
+    out.push(sb_ro_u(1u32, ids.prims))
+    out.push(sb_ro_u(2u32, ids.mesh))
+    out.push(sb_rw_i(0u32, ids.grid))
+    out
+}
+
+priv fn hgpu_slots_seg_ftl(ids: hgpu_IDs) -> Vec<SlotBind> {
+    let out: Vec<SlotBind> = Vec.with_capacity(6u64)
+    out.push(sb_ro_u(0u32, ids.strands))
+    out.push(sb_ro_f(0u32, ids.rest))
+    out.push(sb_rw_u(1u32, ids.state))
+    out.push(sb_ro_u(1u32, ids.prims))
+    out.push(sb_ro_u(2u32, ids.mesh))
+    out.push(sb_rw_i(0u32, ids.grid))
+    out
+}
+
+priv fn hgpu_slots_settle_check(ids: hgpu_IDs) -> Vec<SlotBind> {
+    let out: Vec<SlotBind> = Vec.with_capacity(1u64)
+    out.push(sb_rw_i(0u32, ids.grid))
+    out
+}
+
+priv fn hgpu_slots_zero_vel(ids: hgpu_IDs) -> Vec<SlotBind> {
+    let out: Vec<SlotBind> = Vec.with_capacity(1u64)
+    out.push(sb_rw_u(1u32, ids.state))
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Kernel registration with cache lookup before IR construction
+// ---------------------------------------------------------------------------
+
+priv fn hgpu_ensure_kernel(
+    mut cache: KernelCache,
+    mut runner: graphics.dispatch.gpu.Runner,
+    name: str,
+    which: u32,
+) -> graphics.dispatch.Kernel needs { graphics.gpu.Gpu } fails { Error } {
+    if cache.get(name) is .Some(sig) {
+        return sig
+    }
+    let prog: graphics.shaders.ComputeProgram = match which {
+        0u32 => prog_groom_scatter()
+        1u32 => prog_groom_solve()
+        2u32 => prog_groom_settle_fused()
+        3u32 => prog_groom_seg_hash_build()
+        4u32 => prog_groom_seg_contact_solve()
+        5u32 => prog_groom_seg_contact_apply()
+        6u32 => prog_groom_seg_contact_ftl()
+        7u32 => prog_groom_seg_contact_align()
+        8u32 => prog_groom_settle_check()
+        9u32 => prog_groom_zero_vel()
+        10u32 => prog_groom_solve_wg()
+        _ => prog_groom_settle_wg()
+    }
+    let pw: u32 = match which {
+        0u32 => PW_GROOM_SCATTER
+        1u32 => PW_GROOM_SOLVE
+        2u32 => PW_GROOM_SETTLE_FUSED
+        3u32 => PW_GROOM_SEG_HASH_BUILD
+        4u32 => PW_GROOM_SEG_CONTACT_SOLVE
+        5u32 => PW_GROOM_SEG_CONTACT_APPLY
+        6u32 => PW_GROOM_SEG_CONTACT_FTL
+        7u32 => PW_GROOM_SEG_CONTACT_ALIGN
+        8u32 => PW_GROOM_SETTLE_CHECK
+        9u32 => PW_GROOM_ZERO_VEL
+        10u32 => PW_GROOM_SOLVE_WG
+        _ => PW_GROOM_SETTLE_WG
+    }
+    let msl: str = match which {
+        0u32 => MSL_GROOM_SCATTER.clone()
+        1u32 => MSL_GROOM_SOLVE.clone()
+        2u32 => MSL_GROOM_SETTLE_FUSED.clone()
+        3u32 => MSL_GROOM_SEG_HASH_BUILD.clone()
+        4u32 => MSL_GROOM_SEG_CONTACT_SOLVE.clone()
+        5u32 => MSL_GROOM_SEG_CONTACT_APPLY.clone()
+        6u32 => MSL_GROOM_SEG_CONTACT_FTL.clone()
+        7u32 => MSL_GROOM_SEG_CONTACT_ALIGN.clone()
+        8u32 => MSL_GROOM_SETTLE_CHECK.clone()
+        9u32 => MSL_GROOM_ZERO_VEL.clone()
+        10u32 => MSL_GROOM_SOLVE_WG.clone()
+        _ => MSL_GROOM_SETTLE_WG.clone()
+    }
+    let spv: str = match which {
+        0u32 => SPV_GROOM_SCATTER_B64.clone()
+        1u32 => SPV_GROOM_SOLVE_B64.clone()
+        2u32 => SPV_GROOM_SETTLE_FUSED_B64.clone()
+        3u32 => SPV_GROOM_SEG_HASH_BUILD_B64.clone()
+        4u32 => SPV_GROOM_SEG_CONTACT_SOLVE_B64.clone()
+        5u32 => SPV_GROOM_SEG_CONTACT_APPLY_B64.clone()
+        6u32 => SPV_GROOM_SEG_CONTACT_FTL_B64.clone()
+        7u32 => SPV_GROOM_SEG_CONTACT_ALIGN_B64.clone()
+        8u32 => SPV_GROOM_SETTLE_CHECK_B64.clone()
+        9u32 => SPV_GROOM_ZERO_VEL_B64.clone()
+        10u32 => SPV_GROOM_SOLVE_WG_B64.clone()
+        _ => SPV_GROOM_SETTLE_WG_B64.clone()
+    }
+    let manifest = make_manifest(prog, pw)?
+    let backend = graphics.gpu.Gpu.capabilities().backend
+    let module = make_kernel_module(backend, msl, spv)?
+    let sig = try {
+        runner.set_compiled_kernel(name, manifest, module)?
+    } catch {
+        e => fail err_gpu("failed to register gpu kernel ${name}: ${e}")
+    }
+    cache.sigs.insert(name.clone(), sig.clone())
+    sig
+}
+
+priv fn hgpu_register_kernels(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+) -> hgpu_Sigs needs { graphics.gpu.Gpu } fails { Error } {
+    let scatter = hgpu_ensure_kernel(mut cache, mut runner, "hair.groom.scatter", 0u32)?
+    let solve = hgpu_ensure_kernel(mut cache, mut runner, "hair.groom.solve", 1u32)?
+    let settle_fused = hgpu_ensure_kernel(mut cache, mut runner, "hair.groom.settle_fused", 2u32)?
+    let seg_hash = hgpu_ensure_kernel(mut cache, mut runner, "hair.groom.seg_hash_build", 3u32)?
+    let seg_solve = hgpu_ensure_kernel(mut cache, mut runner, "hair.groom.seg_contact_solve", 4u32)?
+    let seg_apply = hgpu_ensure_kernel(mut cache, mut runner, "hair.groom.seg_contact_apply", 5u32)?
+    let seg_ftl = hgpu_ensure_kernel(mut cache, mut runner, "hair.groom.seg_contact_ftl", 6u32)?
+    let seg_align = hgpu_ensure_kernel(mut cache, mut runner, "hair.groom.seg_contact_align", 7u32)?
+    let settle_check = hgpu_ensure_kernel(mut cache, mut runner, "hair.groom.settle_check", 8u32)?
+    let zero_vel = hgpu_ensure_kernel(mut cache, mut runner, "hair.groom.zero_vel", 9u32)?
+    let solve_wg = hgpu_ensure_kernel(mut cache, mut runner, "hair.groom.solve_wg", 10u32)?
+    let settle_wg = hgpu_ensure_kernel(mut cache, mut runner, "hair.groom.settle_wg", 11u32)?
+    hgpu_Sigs {
+        sig_scatter: scatter
+        sig_solve: solve
+        sig_solve_wg: solve_wg
+        sig_settle_fused: settle_fused
+        sig_settle_wg: settle_wg
+        sig_seg_hash: seg_hash
+        sig_seg_solve: seg_solve
+        sig_seg_apply: seg_apply
+        sig_seg_ftl: seg_ftl
+        sig_seg_align: seg_align
+        sig_settle_check: settle_check
+        sig_zero_vel: zero_vel
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packed buffer word encoders
+// ---------------------------------------------------------------------------
+
+priv fn hgpu_pack_strands(strands: [GpuStrand]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(strands.len() * hgpu_STRAND_WORDS)
+    let i = 0u64
+    while i < strands.len() {
+        let st: GpuStrand = strands[i]
+        push_u32(mut out, st.offset)
+        push_u32(mut out, st.len)
+        push_u32(mut out, st.clump_id)
+        push_u32(mut out, st.part_id)
+        push_f32(mut out, st.stiffness_scale)
+        push_f32(mut out, st.population)
+        push_f32(mut out, st.l_ref)
+        push_f32(mut out, st.pad1)
+        i += 1u64
+    }
+    out
+}
+
+priv fn hgpu_pack_rest(rest: [GpuRest]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(rest.len() * hgpu_REST_WORDS)
+    let i = 0u64
+    while i < rest.len() {
+        let r: GpuRest = rest[i]
+        push_f32(mut out, r.rest_len)
+        push_f32(mut out, r.radius)
+        push_f32(mut out, r.inv_mass)
+        push_f32(mut out, r.u)
+        push_f32x4(mut out, r.omega0)
+        push_f32x4(mut out, r.stiff)
+        i += 1u64
+    }
+    out
+}
+
+priv fn hgpu_pack_particles(particles: [GpuParticle]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(particles.len() * hgpu_PARTICLE_WORDS)
+    let i = 0u64
+    while i < particles.len() {
+        push_f32x4(mut out, particles[i].pos)
+        push_f32x4(mut out, particles[i].prev_pos)
+        push_f32x4(mut out, particles[i].vel)
+        push_f32x4(mut out, particles[i].quat)
+        push_f32x4(mut out, particles[i].prev_quat)
+        push_f32x4(mut out, particles[i].ang_vel)
+        i += 1u64
+    }
+    out
+}
+
+priv fn hgpu_pack_roots(roots: [GpuRoot]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(roots.len() * hgpu_ROOT_WORDS)
+    let i = 0u64
+    while i < roots.len() {
+        let r: GpuRoot = roots[i]
+        push_f32x4(mut out, r.prev_pos)
+        push_f32x4(mut out, r.curr_pos)
+        push_f32x4(mut out, r.prev_q)
+        push_f32x4(mut out, r.curr_q)
+        i += 1u64
+    }
+    out
+}
+
+priv fn hgpu_pack_vec4s(items: [[f32; 4]]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(items.len() * 4u64)
+    let i = 0u64
+    while i < items.len() {
+        push_f32x4(mut out, items[i])
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Upload, buffer growth and uniform packing
+// ---------------------------------------------------------------------------
+
+priv fn hgpu_contact_cell_size(s: GroomSolver) -> f32 {
+    let max_r = std.f32.max(s.max_radius, s.settings.interaction.contact_radius)
+    std.f32.max(
+        s.settings.interaction.cell_size,
+        s.max_edge_len + 2.0f32 * max_r + 1.0e-4f32,
+    )
+}
+
+priv fn hgpu_ensure_dynamic_buffers(
+    mut s: GroomSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    substeps: u32,
+    prims_bytes: u64,
+    mesh_bytes: u64,
+) -> () needs { graphics.gpu.Gpu } fails { Error } {
+    let caps = graphics.gpu.Gpu.capabilities()
+    let max_bind = storage_limit(caps)
+    check_u32_words(prims_bytes, "prims buffer")?
+    check_u32_words(mesh_bytes, "mesh_data buffer")?
+    if prims_bytes > max_bind || mesh_bytes > max_bind {
+        fail err_invalid("colliders exceed GPU adapter max storage buffer size")
+    }
+    if substeps > s.uniform_cap_substeps {
+        s.uniform_cap_substeps = substeps
+        let new_bytes = checked_mul_u64(s.uniform_stride, substeps.to_u64())
+            ?? fail err_invalid("groom params buffer size overflow")
+        hgpu_buf_regrow_host_zero(mut runner, mut s.uniform, new_bytes)
+    }
+    if prims_bytes > s.prims_buf.bytes {
+        let pow = hgpu_next_pow2_u64(prims_bytes)
+        let size = if pow > max_bind { max_bind } else { pow }
+        hgpu_buf_regrow_host_zero(mut runner, mut s.prims_buf, size)
+    }
+    if mesh_bytes > s.mesh_buf.bytes {
+        let pow = hgpu_next_pow2_u64(mesh_bytes)
+        let size = if pow > max_bind { max_bind } else { pow }
+        hgpu_buf_regrow_host_zero(mut runner, mut s.mesh_buf, size)
+    }
+    let gl = hgpu_grid_layout(s.settings, s.point_count, s.clump_count)?
+    if gl.bytes > s.grid_buf.bytes
+        || gl.buckets != s.gl.buckets
+        || gl.diag_off != s.gl.diag_off
+    {
+        if gl.bytes > max_bind {
+            fail err_invalid("interaction grid exceeds GPU adapter max storage buffer size")
+        }
+        hgpu_buf_recreate_zero_seed(mut runner, mut s.grid_buf, gl.bytes)
+        s.gl = gl
+    }
+}
+
+priv fn hgpu_upload_frame_inputs(
+    mut s: GroomSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    input: StepInput,
+    substeps: u32,
+) -> hgpu_UploadedFrame needs { graphics.gpu.Gpu } fails { Error } {
+    input.colliders.validate()?
+    for i in 0u64..input.force_fields.len() {
+        input.force_fields[i].validate()?
+    }
+    if input.skin is .Some(skin) {
+        skin.validate()?
+    }
+    let wind: [f32; 3] = match input.wind {
+        .Some(w) => w
+        .None => s.settings.wind
+    }
+    if !v3_is_finite(wind) {
+        fail err_invalid("non-finite wind")
+    }
+    let (roots_gpu, next_roots) = eval_roots(
+        s.bindings.view_of(),
+        input.rigid,
+        input.skin,
+        input.root_frames.view_of(),
+        s.prev_roots.view_of(),
+    )?
+    let (prims, cap_off, field_off) = pack_prims(input.colliders, input.force_fields.view_of())
+    let mesh_data: Vec<[f32; 4]> = Vec.with_capacity(1u64)
+    let tri_off = 0u32
+    let vert_off = 0u32
+    let has_mesh = false
+    let max_depth = 0.025f32
+    if input.colliders.mesh is .Some(m) {
+        if !m.is_empty() {
+            let (data, packed_tri_off, packed_vert_off) = m.pack_gpu()?
+            let di = 0u64
+            while di < data.len() {
+                mesh_data.push(data[di])
+                di += 1u64
+            }
+            tri_off = packed_tri_off
+            vert_off = packed_vert_off
+            has_mesh = true
+            max_depth = m.max_penetration_depth
+        } else {
+            mesh_data.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+        }
+    } else {
+        mesh_data.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+    let prims_bytes = prims.len() * 16u64
+    let mesh_bytes = mesh_data.len() * 16u64
+    hgpu_ensure_dynamic_buffers(mut s, mut runner, substeps, prims_bytes, mesh_bytes)?
+    let roots_words = hgpu_pack_roots(roots_gpu.view_of())
+    hgpu_buf_write_range(mut runner, s.roots_buf, 0u64, roots_words.view_of())?
+    let prims_words = hgpu_pack_vec4s(prims.view_of())
+    hgpu_buf_write_range(mut runner, s.prims_buf, 0u64, prims_words.view_of())?
+    if has_mesh {
+        let mesh_words = hgpu_pack_vec4s(mesh_data.view_of())
+        hgpu_buf_write_range(mut runner, s.mesh_buf, 0u64, mesh_words.view_of())?
+    }
+    hgpu_UploadedFrame {
+        next_roots: next_roots
+        offsets: [cap_off, field_off, tri_off, vert_off]
+        has_mesh: has_mesh
+        max_depth: max_depth
+        wind: wind
+    }
+}
+
+priv fn hgpu_write_substep_uniforms_ex(
+    s: GroomSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    input: StepInput,
+    uploaded: hgpu_UploadedFrame,
+    vel_reset: bool,
+    settle: Option<(f32, u32)>,
+) -> (u32, u32, u32, u32) needs { graphics.gpu.Gpu } fails { Error } {
+    let offsets = uploaded.offsets
+    let has_mesh = uploaded.has_mesh
+    let max_depth = uploaded.max_depth
+    let wind = uploaded.wind
+    let substeps = s.settings.substeps
+    let h = 1.0f32 / (s.settings.fps * substeps.to_f32())
+    let drag_base = s.settings.air_density / (s.settings.density * std.f32.PI)
+    let eulerian = s.settings.interaction.has_eulerian()
+    let self_contact = s.settings.interaction.self_contact
+    let contact_cell = hgpu_contact_cell_size(s)
+    let use_wg = hgpu_wg_path_short(s.max_strand_len)
+    let strand_count = s.strands.len()
+    let solve_groups = if use_wg {
+        strand_count
+    } else {
+        div_ceil_u64(strand_count, hgpu_SOLVE_WG.to_u64())
+    }
+    let solve_pair = hgpu_dispatch_pair(solve_groups)
+    let solve_gx = solve_pair.0
+    let solve_gy = solve_pair.1
+    let scat_groups = div_ceil_u64(s.point_count, hgpu_SCATTER_WG.to_u64())
+    let scat_pair = hgpu_dispatch_pair(scat_groups)
+    let scat_gx = scat_pair.0
+    let scat_gy = scat_pair.1
+    let ftl_groups = div_ceil_u64(strand_count, hgpu_FTL_WG.to_u64())
+    let ftl_gx = hgpu_dispatch_pair(ftl_groups).0
+    let settle_tol = 0.0f32
+    let max_steps = 0u32
+    let is_settle = false
+    if settle is .Some(v) {
+        settle_tol = v.0
+        max_steps = v.1
+        is_settle = true
+    }
+    let base_flags = 0u32
+    if eulerian {
+        base_flags = base_flags | 1u32
+    }
+    if has_mesh {
+        base_flags = base_flags | 4u32
+    }
+    if is_settle {
+        base_flags = base_flags | 8u32
+    }
+    if self_contact {
+        base_flags = base_flags | 16u32
+    }
+    let stride_words = s.uniform_stride / 4u64
+    let total_words = checked_mul_u64(substeps.to_u64(), stride_words)
+        ?? fail err_invalid("groom params buffer size overflow")
+    let words: Vec<u32> = Vec.with_capacity(total_words)
+    let k = 0u32
+    while k < substeps {
+        let fk = k.to_f32()
+        let fc = substeps.to_f32()
+        let k1 = (k + 1u32).to_f32()
+        let flags = if vel_reset && k == 0u32 { base_flags | 2u32 } else { base_flags }
+        push_f32x4(
+            mut words,
+            [
+                s.settings.gravity[0u64],
+                s.settings.gravity[1u64],
+                s.settings.gravity[2u64],
+                h,
+            ],
+        )
+        push_f32x4(
+            mut words,
+            [wind[0u64], wind[1u64], wind[2u64], s.time + fk * h],
+        )
+        push_f32x4(
+            mut words,
+            [
+                s.settings.wind_turbulence,
+                s.settings.wind_frequency,
+                s.settings.wind_speed,
+                s.settings.fps,
+            ],
+        )
+        push_f32x4(
+            mut words,
+            [
+                s.settings.bend_compliance,
+                s.settings.twist_compliance,
+                s.settings.root_stiffness,
+                s.settings.stiffness_taper,
+            ],
+        )
+        push_f32x4(
+            mut words,
+            [
+                std.f32.exp(-h * s.settings.damping),
+                std.f32.exp(-h * s.settings.angular_damping),
+                drag_base * s.settings.normal_drag,
+                drag_base * s.settings.tangent_drag,
+            ],
+        )
+        push_f32x4(
+            mut words,
+            [
+                s.settings.margin,
+                s.settings.static_friction,
+                s.settings.kinetic_friction,
+                max_depth,
+            ],
+        )
+        push_f32x4(
+            mut words,
+            [
+                s.settings.interaction.cell_size,
+                s.settings.interaction.repulsion,
+                s.settings.interaction.target_density,
+                1.0f32 - std.f32.exp(-s.settings.interaction.friction * h),
+            ],
+        )
+        push_f32x4(
+            mut words,
+            [
+                s.settings.interaction.clump,
+                s.settings.interaction.cohesion,
+                fk / fc,
+                k1 / fc,
+            ],
+        )
+        push_f32x4(
+            mut words,
+            [s.center[0u64], s.center[1u64], s.center[2u64], settle_tol],
+        )
+        push_u32x4(
+            mut words,
+            [strand_count.to_u32(), s.point_count.to_u32(), s.settings.iterations, flags],
+        )
+        push_u32x4(
+            mut words,
+            [
+                input.colliders.spheres.len().to_u32(),
+                input.colliders.capsules.len().to_u32(),
+                input.force_fields.len().to_u32(),
+                s.gl.buckets,
+            ],
+        )
+        push_u32x4(mut words, offsets)
+        push_u32x4(
+            mut words,
+            [s.clump_count, s.gl.clump_off, s.gl.diag_off, solve_gx],
+        )
+        push_u32x4(mut words, [scat_gx, k, substeps, max_steps])
+        push_f32x4(
+            mut words,
+            [contact_cell, s.settings.interaction.contact_radius, 0.0f32, 0.0f32],
+        )
+        push_u32x4(
+            mut words,
+            [s.gl.seg_head_off, s.gl.seg_next_off, s.gl.seg_acc_off, ftl_gx],
+        )
+        let target = (k.to_u64() + 1u64) * stride_words
+        while words.len() < target {
+            push_u32(mut words, 0u32)
+        }
+        k += 1u32
+    }
+    hgpu_buf_write_range(mut runner, s.uniform, 0u64, words.view_of())?
+    (solve_gx, solve_gy, scat_gx, scat_gy)
+}
+
+priv fn hgpu_write_substep_uniforms(
+    s: GroomSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    input: StepInput,
+    uploaded: hgpu_UploadedFrame,
+    vel_reset: bool,
+) -> (u32, u32, u32, u32) needs { graphics.gpu.Gpu } fails { Error } {
+    hgpu_write_substep_uniforms_ex(s, mut runner, input, uploaded, vel_reset, .None)?
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch list encoding
+// ---------------------------------------------------------------------------
+
+priv fn hgpu_encode_coupled_substep(
+    mut list: graphics.dispatch.List,
+    s: GroomSolver,
+    ids: hgpu_IDs,
+    use_wg: bool,
+    k: u32,
+) -> () fails { Error } {
+    let off = k.to_u64() * s.uniform_stride
+    let eulerian = s.settings.interaction.has_eulerian()
+    let self_contact = s.settings.interaction.self_contact
+    if eulerian {
+        let euler_bytes = s.gl.seg_head_off.to_u64() * 4u64
+        hgpu_fill(mut list, ids.grid, 0u64, euler_bytes, 0u32)
+    }
+    if eulerian {
+        let slots = hgpu_slots_scatter(ids)
+        hgpu_g_dispatch_ubo(
+            mut list,
+            s.sig_scatter,
+            s.point_count,
+            hgpu_SCATTER_WG,
+            ids.uniform,
+            off,
+            hgpu_PARAMS_BYTES,
+            slots,
+        )?
+    }
+    if use_wg {
+        let slots = hgpu_slots_solve_wg(ids)
+        hgpu_g_dispatch_groups_ubo(
+            mut list,
+            s.sig_solve_wg,
+            s.strands.len(),
+            ids.uniform,
+            off,
+            hgpu_PARAMS_BYTES,
+            slots,
+        )?
+    } else {
+        let slots = hgpu_slots_solve(ids)
+        hgpu_g_dispatch_ubo(
+            mut list,
+            s.sig_solve,
+            s.strands.len(),
+            hgpu_SOLVE_WG,
+            ids.uniform,
+            off,
+            hgpu_PARAMS_BYTES,
+            slots,
+        )?
+    }
+    if self_contact {
+        let seg_off = s.gl.seg_head_off.to_u64() * 4u64
+        let seg_words = if s.gl.diag_off >= s.gl.seg_head_off {
+            s.gl.diag_off - s.gl.seg_head_off
+        } else {
+            0u32
+        }
+        let seg_bytes = seg_words.to_u64() * 4u64
+        let ci = 0u32
+        while ci < CONTACT_ITERS {
+            hgpu_fill(mut list, ids.grid, seg_off, seg_bytes, 0u32)
+            let hash_slots = hgpu_slots_seg_hash(ids)
+            hgpu_g_dispatch_ubo(
+                mut list,
+                s.sig_seg_hash,
+                s.point_count,
+                hgpu_SCATTER_WG,
+                ids.uniform,
+                off,
+                hgpu_PARAMS_BYTES,
+                hash_slots,
+            )?
+            let solve_slots = hgpu_slots_seg_solve(ids)
+            hgpu_g_dispatch_ubo(
+                mut list,
+                s.sig_seg_solve,
+                s.point_count,
+                hgpu_SCATTER_WG,
+                ids.uniform,
+                off,
+                hgpu_PARAMS_BYTES,
+                solve_slots,
+            )?
+            let apply_slots = hgpu_slots_seg_apply(ids)
+            hgpu_g_dispatch_ubo(
+                mut list,
+                s.sig_seg_apply,
+                s.point_count,
+                hgpu_SCATTER_WG,
+                ids.uniform,
+                off,
+                hgpu_PARAMS_BYTES,
+                apply_slots,
+            )?
+            if ci + 1u32 < CONTACT_ITERS {
+                let ftl_slots = hgpu_slots_seg_ftl(ids)
+                hgpu_g_dispatch_ubo(
+                    mut list,
+                    s.sig_seg_ftl,
+                    s.strands.len(),
+                    hgpu_FTL_WG,
+                    ids.uniform,
+                    off,
+                    hgpu_PARAMS_BYTES,
+                    ftl_slots,
+                )?
+            }
+            ci += 1u32
+        }
+        let align_slots = hgpu_slots_seg_ftl(ids)
+        hgpu_g_dispatch_ubo(
+            mut list,
+            s.sig_seg_align,
+            s.point_count,
+            hgpu_SCATTER_WG,
+            ids.uniform,
+            off,
+            hgpu_PARAMS_BYTES,
+            align_slots,
+        )?
+    }
+}
+
+priv fn hgpu_encode_step(
+    mut list: graphics.dispatch.List,
+    s: GroomSolver,
+    ids: hgpu_IDs,
+    use_wg: bool,
+) -> () fails { Error } {
+    let interact = s.settings.interaction.is_active()
+    let diag_byte_off = s.gl.diag_off.to_u64() * 4u64
+    hgpu_fill(mut list, ids.grid, diag_byte_off, hgpu_DIAG_BYTES, 0u32)
+    if !interact {
+        let k = 0u32
+        while k < s.settings.substeps {
+            let off = k.to_u64() * s.uniform_stride
+            if use_wg {
+                let slots = hgpu_slots_solve_wg(ids)
+                hgpu_g_dispatch_groups_ubo(
+                    mut list,
+                    s.sig_solve_wg,
+                    s.strands.len(),
+                    ids.uniform,
+                    off,
+                    hgpu_PARAMS_BYTES,
+                    slots,
+                )?
+            } else {
+                let slots = hgpu_slots_solve(ids)
+                hgpu_g_dispatch_ubo(
+                    mut list,
+                    s.sig_solve,
+                    s.strands.len(),
+                    hgpu_SOLVE_WG,
+                    ids.uniform,
+                    off,
+                    hgpu_PARAMS_BYTES,
+                    slots,
+                )?
+            }
+            k += 1u32
+        }
+    } else {
+        let k = 0u32
+        while k < s.settings.substeps {
+            hgpu_encode_coupled_substep(mut list, s, ids, use_wg, k)?
+            k += 1u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GroomSolver
+// ---------------------------------------------------------------------------
+
+pub fn GroomSolver.new(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    groom: Groom,
+    settings: GroomSettings,
+    initial_rigid: RigidFrame,
+    initial_skin: Option<SkinMesh>,
+) -> GroomSolver needs { graphics.gpu.Gpu } fails { Error } {
+    let (compiled, roots) = compile_groom(groom, settings, initial_rigid, initial_skin)?
+    let caps = graphics.gpu.Gpu.capabilities()
+    if caps.max_storage_buffers_per_stage < 8u32
+        || caps.max_compute_workgroup_invocations < 128u32
+    {
+        fail err_invalid("GPU adapter lacks required compute limits")
+    }
+    let CompiledGroom {
+        strands,
+        rest,
+        particles,
+        clump_count,
+        center,
+        point_masses,
+        max_edge_len,
+        max_radius,
+    } = move compiled
+    let point_count = particles.len()
+    let strand_count = strands.len()
+    let max_strand_len = groom.max_strand_len()
+    let gl = hgpu_grid_layout(settings, point_count, clump_count)?
+    let state_bytes = checked_mul_u64(point_count, hgpu_PARTICLE_BYTES)
+        ?? fail err_invalid("state buffer size overflow")
+    check_u32_words(state_bytes, "state buffer")?
+    let scratch_bytes_raw = if hgpu_wg_path_short(max_strand_len) {
+        64u64
+    } else {
+        checked_mul_u64(point_count, hgpu_PARTICLE_BYTES)
+            ?? fail err_invalid("scratch buffer size overflow")
+    }
+    let scratch_bytes = if scratch_bytes_raw < 16u64 { 16u64 } else { scratch_bytes_raw }
+    check_u32_words(scratch_bytes, "scratch buffer")?
+    let max_bind = storage_limit(caps)
+    if state_bytes > max_bind || gl.bytes > max_bind || scratch_bytes > max_bind {
+        fail err_invalid("groom exceeds GPU adapter max storage buffer size")
+    }
+    let align = uniform_align(caps)
+    let raw_stride = align_up_u64(hgpu_PARAMS_BYTES, align)
+        ?? fail err_invalid("groom params buffer size overflow")
+    let uniform_stride = align_up_u64(raw_stride, graphics.dispatch.BINDING_ALIGNMENT)
+        ?? fail err_invalid("groom params buffer size overflow")
+    let uniform_cap_substeps = std.num.max(settings.substeps, 8u32)
+    let uniform_bytes = checked_mul_u64(uniform_stride, uniform_cap_substeps.to_u64())
+        ?? fail err_invalid("groom params buffer size overflow")
+    let scope = cache.alloc_scope("hair.groom")
+    let sigs = hgpu_register_kernels(mut runner, mut cache)?
+
+    let strands_bytes = strands.len() * hgpu_STRAND_WORDS * 4u64
+    let rest_bytes = rest.len() * hgpu_REST_WORDS * 4u64
+    let roots_bytes_raw = strand_count * 64u64
+    let roots_bytes = if roots_bytes_raw < 16u64 { 16u64 } else { roots_bytes_raw }
+    check_u32_words(strands_bytes, "strands buffer")?
+    check_u32_words(rest_bytes, "rest buffer")?
+    check_u32_words(roots_bytes, "roots buffer")?
+
+    let uniform_buf = hgpu_buf_new(scope, "params", uniform_bytes, .Host)
+    let uniform_zeros: Vec<u32> = Vec.filled(uniform_buf.bytes / 4u64, 0u32)
+    hgpu_buf_write_full(mut runner, uniform_buf, uniform_zeros.view_of())
+
+    let strands_words = hgpu_pack_strands(strands.view_of())
+    let strands_buf = hgpu_buf_new(scope, "strands", strands_bytes, .Host)
+    hgpu_buf_write_full(mut runner, strands_buf, strands_words.view_of())
+
+    let rest_words = hgpu_pack_rest(rest.view_of())
+    let rest_buf = hgpu_buf_new(scope, "rest", rest_bytes, .Host)
+    hgpu_buf_write_full(mut runner, rest_buf, rest_words.view_of())
+
+    let state_words = hgpu_pack_particles(particles.view_of())
+    let state_buf = hgpu_buf_new(scope, "state", state_bytes, .Host)
+    hgpu_buf_write_full(mut runner, state_buf, state_words.view_of())
+
+    let roots_buf = hgpu_buf_new(scope, "roots", roots_bytes, .Host)
+    let roots_zeros: Vec<u32> = Vec.filled(roots_buf.bytes / 4u64, 0u32)
+    hgpu_buf_write_full(mut runner, roots_buf, roots_zeros.view_of())
+
+    let prims_buf = hgpu_buf_new(scope, "prims", 64u64, .Host)
+    let prims_zeros: Vec<u32> = Vec.filled(16u64, 0u32)
+    hgpu_buf_write_full(mut runner, prims_buf, prims_zeros.view_of())
+
+    let mesh_buf = hgpu_buf_new(scope, "mesh", 64u64, .Host)
+    let mesh_zeros: Vec<u32> = Vec.filled(16u64, 0u32)
+    hgpu_buf_write_full(mut runner, mesh_buf, mesh_zeros.view_of())
+
+    let grid_buf = hgpu_buf_new(scope, "grid", gl.bytes, .Zero)
+    let scratch_buf = hgpu_buf_new(scope, "scratch", scratch_bytes, .Zero)
+
+    GroomSolver {
+        scope: scope
+        sig_scatter: sigs.sig_scatter.clone()
+        sig_solve: sigs.sig_solve.clone()
+        sig_solve_wg: sigs.sig_solve_wg.clone()
+        sig_settle_fused: sigs.sig_settle_fused.clone()
+        sig_settle_wg: sigs.sig_settle_wg.clone()
+        sig_seg_hash: sigs.sig_seg_hash.clone()
+        sig_seg_solve: sigs.sig_seg_solve.clone()
+        sig_seg_apply: sigs.sig_seg_apply.clone()
+        sig_seg_ftl: sigs.sig_seg_ftl.clone()
+        sig_seg_align: sigs.sig_seg_align.clone()
+        sig_settle_check: sigs.sig_settle_check.clone()
+        sig_zero_vel: sigs.sig_zero_vel.clone()
+        uniform: uniform_buf
+        uniform_stride: uniform_stride
+        uniform_cap_substeps: uniform_cap_substeps
+        strands_buf: strands_buf
+        rest_buf: rest_buf
+        state_buf: state_buf
+        roots_buf: roots_buf
+        prims_buf: prims_buf
+        mesh_buf: mesh_buf
+        grid_buf: grid_buf
+        scratch_buf: scratch_buf
+        bindings: groom.bindings.clone()
+        strands: strands
+        point_masses: point_masses
+        point_count: point_count
+        max_strand_len: max_strand_len
+        max_edge_len: max_edge_len
+        max_radius: max_radius
+        prev_roots: roots
+        settings: settings.clone()
+        gl: gl
+        clump_count: clump_count
+        center: center
+        time: 0.0f32
+    }
+}
+
+/// Overwrite current particle positions on the GPU and zero velocities.
+pub fn GroomSolver.set_positions(
+    s: GroomSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    points: [[f32; 3]],
+) -> () needs { graphics.gpu.Gpu } fails { Error } {
+    GroomSolver.set_state(s, mut runner, points, .None)?
+}
+
+/// Overwrite current particle positions and optional world-space velocities on the GPU.
+pub fn GroomSolver.set_state(
+    s: GroomSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    points: [[f32; 3]],
+    velocities: Option<Vec<[f32; 3]>>,
+) -> () needs { graphics.gpu.Gpu } fails { Error } {
+    GroomSolver.set_state_with_orientations(s, mut runner, points, velocities, .None)?
+}
+
+/// Overwrite current particle positions, optional world-space velocities, and
+/// optional per-edge material-frame orientations ([qx, qy, qz, qw], length
+/// edge_count) on the GPU so axial twist is preserved drift-free across
+/// restarts and frame-by-frame raw calls.
+pub fn GroomSolver.set_state_with_orientations(
+    s: GroomSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    points: [[f32; 3]],
+    velocities: Option<Vec<[f32; 3]>>,
+    orientations: Option<Vec<[f32; 4]>>,
+) -> () needs { graphics.gpu.Gpu } fails { Error } {
+    if points.len() != s.point_count {
+        fail err_invalid("invalid solver position override")
+    }
+    for i in 0u64..points.len() {
+        if !v3_is_finite(points[i]) {
+            fail err_invalid("invalid solver position override")
+        }
+    }
+    if velocities is .Some(vels) {
+        if vels.len() != s.point_count {
+            fail err_invalid("invalid solver velocity override")
+        }
+        for i in 0u64..vels.len() {
+            if !v3_is_finite(vels[i]) {
+                fail err_invalid("invalid solver velocity override")
+            }
+        }
+    }
+    let edge_count = s.point_count.saturating_sub(s.strands.len())
+    if orientations is .Some(qs) {
+        if qs.len() != edge_count {
+            fail err_invalid("invalid solver orientation override")
+        }
+        for i in 0u64..qs.len() {
+            let q = qs[i]
+            if !q_is_finite(q) || q_len2(q) <= 1.0e-12f32 {
+                fail err_invalid("invalid solver orientation override")
+            }
+        }
+    }
+    let words: Vec<u32> = Vec.with_capacity(s.point_count * hgpu_PARTICLE_WORDS)
+    let e_cursor = 0u64
+    let si = 0u64
+    while si < s.strands.len() {
+        let st: GpuStrand = s.strands[si]
+        let start = st.offset.to_u64()
+        let len = st.len.to_u64()
+        let pv = s.prev_roots[si]
+        let prev_q = pv.1
+        let i = 0u64
+        while i < len {
+            let idx = start + i
+            let xyz = points[idx]
+            let pos: [f32; 4] = [
+                xyz[0u64],
+                xyz[1u64],
+                xyz[2u64],
+                std.f32.from_bits(si.to_u32()),
+            ]
+            let vel: [f32; 4] = if velocities is .Some(vs) {
+                let v = vs[idx]
+                [v[0u64], v[1u64], v[2u64], 0.0f32]
+            } else {
+                [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            }
+            let q: [f32; 4] = if i + 1u64 < len {
+                let nq: [f32; 4] = if orientations is .Some(qs) {
+                    let raw = qs[e_cursor + i]
+                    let l2 = q_len2(raw)
+                    if std.f32.abs(l2 - 1.0f32) > 1.0e-6f32 {
+                        q_norm(raw)
+                    } else {
+                        raw
+                    }
+                } else {
+                    let a = xyz
+                    let b = points[idx + 1u64]
+                    let t = safe_unit(
+                        v3_sub(b, a),
+                        q_mul_v3(prev_q, [0.0f32, 0.0f32, 1.0f32]),
+                    )
+                    transport(prev_q, t)
+                }
+                prev_q = nq
+                nq
+            } else {
+                prev_q
+            }
+            push_f32x4(mut words, pos)
+            push_f32x4(mut words, pos)
+            push_f32x4(mut words, vel)
+            push_f32x4(mut words, q)
+            push_f32x4(mut words, q)
+            push_f32x4(mut words, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+            i += 1u64
+        }
+        e_cursor = e_cursor + len - 1u64
+        si += 1u64
+    }
+    hgpu_buf_write_range(mut runner, s.state_buf, 0u64, words.view_of())?
+}
+
+/// Advance the GPU simulation by one frame (1 / settings.fps) and read back positions.
+pub fn GroomSolver.step(
+    mut s: GroomSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    input: StepInput,
+) -> GroomFrame needs { graphics.gpu.Gpu } fails { Error } {
+    let t_start = std.perf.now_ns()
+    let uploaded = hgpu_upload_frame_inputs(mut s, mut runner, input, s.settings.substeps)?
+    let _ = hgpu_write_substep_uniforms(s, mut runner, input, uploaded, false)?
+    let hgpu_UploadedFrame {
+        next_roots,
+        offsets: _,
+        has_mesh: _,
+        max_depth: _,
+        wind: _,
+    } = move uploaded
+    let use_wg = hgpu_wg_path_short(s.max_strand_len)
+    let list = graphics.dispatch.List {}
+    let ids = hgpu_declare_ids(mut list, s)
+    hgpu_encode_step(mut list, s, ids, use_wg)?
+    runner_run(mut runner, list)?
+    let diag_byte_off = s.gl.diag_off.to_u64() * 4u64
+    let diag_words = runner_read_range(runner, s.grid_buf.name, diag_byte_off, hgpu_DIAG_BYTES)?
+    let bad = diag_words[5u64].to_i32() != 0i32
+    let peak_strain = std.f32.from_bits(diag_words[0u64])
+    let max_penetration = std.f32.from_bits(diag_words[1u64])
+    let max_disp = std.f32.from_bits(diag_words[2u64])
+    let max_speed = std.f32.from_bits(diag_words[3u64])
+    let contacts_i = diag_words[4u64].to_i32()
+    let contacts = if contacts_i > 0i32 { contacts_i.to_u32() } else { 0u32 }
+    let diag = GroomDiagnostics {
+        peak_strain: peak_strain
+        max_penetration: max_penetration
+        max_disp: max_disp
+        max_speed: max_speed
+        contacts: contacts
+        elapsed_ms: 0.0f64
+    }
+    let state_words = runner_read(runner, s.state_buf.name)?
+    let points: Vec<[f32; 3]> = Vec.with_capacity(s.point_count)
+    let velocities: Vec<[f32; 3]> = Vec.with_capacity(s.point_count)
+    let sum = v3_zero()
+    let finite = !bad
+    let pi = 0u64
+    while pi < s.point_count {
+        let base = pi * hgpu_PARTICLE_WORDS
+        let x = std.f32.from_bits(state_words[base])
+        let y = std.f32.from_bits(state_words[base + 1u64])
+        let z = std.f32.from_bits(state_words[base + 2u64])
+        let vx = std.f32.from_bits(state_words[base + 8u64])
+        let vy = std.f32.from_bits(state_words[base + 9u64])
+        let vz = std.f32.from_bits(state_words[base + 10u64])
+        if !std.f32.is_finite(x)
+            || !std.f32.is_finite(y)
+            || !std.f32.is_finite(z)
+        {
+            finite = false
+        }
+        let pos = [x, y, z]
+        points.push(pos)
+        velocities.push([vx, vy, vz])
+        sum = v3_add(sum, pos)
+        pi += 1u64
+    }
+    let orientations: Vec<[f32; 4]> = Vec.with_capacity(s.point_count.saturating_sub(s.strands.len()))
+    let si = 0u64
+    while si < s.strands.len() {
+        let st: GpuStrand = s.strands[si]
+        let start = st.offset.to_u64()
+        let len = st.len.to_u64()
+        let e = 0u64
+        while e + 1u64 < len {
+            let base = (start + e) * hgpu_PARTICLE_WORDS + 12u64
+            orientations.push([
+                std.f32.from_bits(state_words[base]),
+                std.f32.from_bits(state_words[base + 1u64]),
+                std.f32.from_bits(state_words[base + 2u64]),
+                std.f32.from_bits(state_words[base + 3u64]),
+            ])
+            e += 1u64
+        }
+        si += 1u64
+    }
+    if !finite {
+        fail err_gpu("non-finite GPU groom state")
+    }
+    if s.settings.interaction.clump > 0.0f32 && s.point_count > 0u64 {
+        s.center = v3_div(sum, v3_splat(s.point_count.to_f32()))
+    }
+    s.prev_roots = next_roots
+    s.time = s.time + 1.0f32 / s.settings.fps
+    diag.elapsed_ms = (std.perf.now_ns() - t_start).to_f64() / 1000000.0f64
+    GroomFrame {
+        points: points
+        velocities: velocities
+        orientations: orientations
+        diagnostics: diag
+    }
+}
+
+priv fn hgpu_settle_run(
+    mut s: GroomSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    input: StepInput,
+    params: SettleParams,
+    t_start: u64,
+) -> SettleReport needs { graphics.gpu.Gpu } fails { Error } {
+    let substeps = s.settings.substeps
+    let uploaded = hgpu_upload_frame_inputs(mut s, mut runner, input, substeps)?
+    let _ = hgpu_write_substep_uniforms_ex(
+        s,
+        mut runner,
+        input,
+        uploaded,
+        params.velocity_reset,
+        .Some((params.tolerance, params.max_steps)),
+    )?
+    let hgpu_UploadedFrame {
+        next_roots,
+        offsets: _,
+        has_mesh: _,
+        max_depth: _,
+        wind: _,
+    } = move uploaded
+    let interact = s.settings.interaction.is_active()
+    let diag_byte_off = s.gl.diag_off.to_u64() * 4u64
+    let use_wg = hgpu_wg_path_short(s.max_strand_len)
+    let list = graphics.dispatch.List {}
+    let ids = hgpu_declare_ids(mut list, s)
+    hgpu_fill(mut list, ids.grid, diag_byte_off, hgpu_DIAG_BYTES, 0u32)
+    if !interact {
+        if use_wg {
+            let slots = hgpu_slots_solve_wg(ids)
+            hgpu_g_dispatch_groups_ubo(
+                mut list,
+                s.sig_settle_wg,
+                s.strands.len(),
+                ids.uniform,
+                0u64,
+                hgpu_PARAMS_BYTES,
+                slots,
+            )?
+        } else {
+            let slots = hgpu_slots_solve(ids)
+            hgpu_g_dispatch_ubo(
+                mut list,
+                s.sig_settle_fused,
+                s.strands.len(),
+                hgpu_SOLVE_WG,
+                ids.uniform,
+                0u64,
+                hgpu_PARAMS_BYTES,
+                slots,
+            )?
+        }
+    } else {
+        let done_steps = 0u32
+        while done_steps < params.max_steps {
+            let remaining = params.max_steps - done_steps
+            let take = if remaining < hgpu_BATCH_STEPS { remaining } else { hgpu_BATCH_STEPS }
+            let rep = 0u32
+            while rep < take {
+                let k = 0u32
+                while k < substeps {
+                    hgpu_encode_coupled_substep(mut list, s, ids, use_wg, k)?
+                    k += 1u32
+                }
+                let check_slots = hgpu_slots_settle_check(ids)
+                hgpu_g_dispatch_groups_ubo(
+                    mut list,
+                    s.sig_settle_check,
+                    1u64,
+                    ids.uniform,
+                    0u64,
+                    hgpu_PARAMS_BYTES,
+                    check_slots,
+                )?
+                rep += 1u32
+            }
+            done_steps += take
+            if done_steps < params.max_steps {
+                runner_run(mut runner, list)?
+                let diag_words = runner_read_range(runner, s.grid_buf.name, diag_byte_off, hgpu_DIAG_BYTES)?
+                let stop = diag_words[6u64].to_i32() != 0i32 || diag_words[5u64].to_i32() != 0i32
+                list = graphics.dispatch.List {}
+                ids = hgpu_declare_ids(mut list, s)
+                if stop {
+                    break
+                }
+            }
+        }
+        let zv_slots = hgpu_slots_zero_vel(ids)
+        hgpu_g_dispatch_ubo(
+            mut list,
+            s.sig_zero_vel,
+            s.point_count,
+            hgpu_SCATTER_WG,
+            ids.uniform,
+            0u64,
+            hgpu_PARAMS_BYTES,
+            zv_slots,
+        )?
+    }
+    runner_run(mut runner, list)?
+    let diag_words = runner_read_range(runner, s.grid_buf.name, diag_byte_off, hgpu_DIAG_BYTES)?
+    let bad = diag_words[5u64].to_i32() != 0i32
+    let converged = if !interact {
+        diag_words[8u64].to_i32() == 0i32
+    } else {
+        diag_words[6u64].to_i32() != 0i32
+    }
+    let steps_i = diag_words[7u64].to_i32()
+    let steps = if steps_i > 0i32 { steps_i.to_u32() } else { 0u32 }
+    let peak_strain = std.f32.from_bits(diag_words[9u64])
+    let max_penetration = std.f32.from_bits(diag_words[10u64])
+    let max_disp = std.f32.from_bits(diag_words[11u64])
+    let state_words = runner_read(runner, s.state_buf.name)?
+    let points: Vec<[f32; 3]> = Vec.with_capacity(s.point_count)
+    let finite = !bad
+    if !std.f32.is_finite(peak_strain)
+        || !std.f32.is_finite(max_penetration)
+        || !std.f32.is_finite(max_disp)
+    {
+        finite = false
+    }
+    let pi = 0u64
+    while pi < s.point_count {
+        let base = pi * hgpu_PARTICLE_WORDS
+        let x = std.f32.from_bits(state_words[base])
+        let y = std.f32.from_bits(state_words[base + 1u64])
+        let z = std.f32.from_bits(state_words[base + 2u64])
+        if !std.f32.is_finite(x)
+            || !std.f32.is_finite(y)
+            || !std.f32.is_finite(z)
+        {
+            finite = false
+        }
+        points.push([x, y, z])
+        pi += 1u64
+    }
+    let orientations: Vec<[f32; 4]> = Vec.with_capacity(s.point_count.saturating_sub(s.strands.len()))
+    let si = 0u64
+    while si < s.strands.len() {
+        let st: GpuStrand = s.strands[si]
+        let start = st.offset.to_u64()
+        let len = st.len.to_u64()
+        let e = 0u64
+        while e + 1u64 < len {
+            let base = (start + e) * hgpu_PARTICLE_WORDS + 12u64
+            orientations.push([
+                std.f32.from_bits(state_words[base]),
+                std.f32.from_bits(state_words[base + 1u64]),
+                std.f32.from_bits(state_words[base + 2u64]),
+                std.f32.from_bits(state_words[base + 3u64]),
+            ])
+            e += 1u64
+        }
+        si += 1u64
+    }
+    if !finite {
+        fail err_gpu("non-finite GPU groom settle state")
+    }
+    s.prev_roots = next_roots
+
+    let g = s.settings.gravity
+    let gx = g[0u64].to_f64()
+    let gy = g[1u64].to_f64()
+    let gz = g[2u64].to_f64()
+    let final_e = 0.0f64
+    let ei = 0u64
+    while ei < points.len() && ei < s.point_masses.len() {
+        let p = points[ei]
+        let m = s.point_masses[ei]
+        final_e = final_e - m * (gx * p[0u64].to_f64() + gy * p[1u64].to_f64() + gz * p[2u64].to_f64())
+        ei += 1u64
+    }
+    let energy_history: Vec<f64> = Vec.with_capacity(1u64)
+    energy_history.push(final_e)
+    SettleReport {
+        points: points
+        orientations: orientations
+        steps: steps
+        converged: converged
+        max_disp: max_disp
+        peak_strain: peak_strain
+        max_penetration: max_penetration
+        energy_history: energy_history
+        elapsed_ms: (std.perf.now_ns() - t_start).to_f64() / 1000000.0f64
+    }
+}
+
+/// Fast, 100% GPU-resident, single-submission one-shot equilibrium settler.
+/// Zero CPU-GPU round-trips inside the settle loop:
+/// - Uncoupled grooms execute a single fused settle dispatch with per-strand
+///   early exit once settled for 3 consecutive steps.
+/// - Coupled (Eulerian grid) grooms execute all steps + GPU-side settle_check
+///   in a single command-buffer submission, skipping remaining steps on-device
+///   once converged.
+pub fn GroomSolver.settle(
+    mut s: GroomSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+    input: StepInput,
+    params: SettleParams,
+) -> SettleReport needs { graphics.gpu.Gpu } fails { Error } {
+    params.validate()?
+    let t_start = std.perf.now_ns()
+    let saved = s.settings.clone()
+    s.settings = saved.clone()
+    s.settings.fps = 1.0f32 / params.dt
+    s.settings.substeps = params.substeps
+    s.settings.iterations = params.iterations
+    s.settings.damping = params.damping
+    s.settings.angular_damping = std.f32.max(params.damping, 200.0f32)
+    s.settings.wind_turbulence = 0.0f32
+    let eff_wind: [f32; 3] = match input.wind {
+        .Some(w) => w
+        .None => saved.wind
+    }
+    if eff_wind[0u64] == 0.0f32
+        && eff_wind[1u64] == 0.0f32
+        && eff_wind[2u64] == 0.0f32
+    {
+        s.settings.air_density = 0.0f32
+    }
+    let report = try {
+        let r = hgpu_settle_run(mut s, mut runner, input, params, t_start)?
+        s.settings = saved.clone()
+        r
+    } catch {
+        e => {
+            s.settings = saved.clone()
+            fail e
+        }
+    }
+    report
+}
+
+pub fn GroomSolver.destroy(
+    move s: GroomSolver,
+    mut runner: graphics.dispatch.gpu.Runner,
+) needs { graphics.gpu.Gpu } {
+    let _ = runner.remove_prefix(s.scope.clone())
+}
+
+/// Convenience one-shot GPU equilibrium settler.
+pub fn settle_gpu(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    groom: Groom,
+    settings: GroomSettings,
+    input: StepInput,
+    params: SettleParams,
+) -> SettleReport needs { graphics.gpu.Gpu } fails { Error } {
+    let solver = GroomSolver.new(
+        mut runner,
+        mut cache,
+        groom,
+        settings,
+        input.rigid,
+        input.skin,
+    )?
+    let scope = solver.scope.clone()
+    let report = try {
+        solver.settle(mut runner, input, params)?
+    } catch {
+        e => {
+            let _ = runner.remove_prefix(scope)
+            fail e
+        }
+    }
+    GroomSolver.destroy(move solver, mut runner)
+    report
+}

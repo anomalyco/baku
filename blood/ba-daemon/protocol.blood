@@ -341,7 +341,7 @@ pub fn check_bku1_auth_os(
     expected_has_token: bool,
     expected_token: str,
     prefix: Bku1RoutePrefix,
-) -> bool needs { Os } {
+) -> bool needs { Os, std.sys.Env, std.sys.Process } {
     if prefix.has_peer {
         return false
     }
@@ -922,7 +922,7 @@ pub enum ProtoRead {
 /// slices so a slowloris client waits peacefully on its own OS thread without
 /// losing partial bytes, while exiting promptly on `ctx_is_shutdown` or
 /// `ctx_shutdown_all_streams`.
-pub fn proto_read_exact(ctx: DaemonCtx, fd: i32, n: u64) -> ProtoRead needs { Os } {
+pub fn proto_read_exact(ctx: DaemonCtx, fd: i32, n: u64) -> ProtoRead needs { Os, std.sys.Env, std.sys.Process } {
     if n == 0u64 {
         return .Ok { data: Vec.new<u8>() }
     }
@@ -972,7 +972,7 @@ pub fn proto_read_exact(ctx: DaemonCtx, fd: i32, n: u64) -> ProtoRead needs { Os
     .Ok { data: std.bytes.Bytes.into_vec(move out) }
 }
 
-pub fn proto_write_all(fd: i32, data: [u8]) -> bool needs { Os } {
+pub fn proto_write_all(fd: i32, data: [u8]) -> bool needs { Os, std.sys.Env, std.sys.Process } {
     if data.is_empty() {
         return true
     }
@@ -980,7 +980,7 @@ pub fn proto_write_all(fd: i32, data: [u8]) -> bool needs { Os } {
     n >= 0i64 && n.to_u64() == data.len()
 }
 
-pub fn proto_write_legacy_frame(fd: i32, payload: [u8]) -> bool needs { Os } {
+pub fn proto_write_legacy_frame(fd: i32, payload: [u8]) -> bool needs { Os, std.sys.Env, std.sys.Process } {
     if payload.is_empty() || payload.len() > LEGACY_MAX_FRAME_BYTES {
         return false
     }
@@ -993,7 +993,7 @@ pub fn proto_write_legacy_frame(fd: i32, payload: [u8]) -> bool needs { Os } {
 
 /// Decrement `ctx.in_flight` and wake the actor when it drops to zero
 /// (matching `InFlight::drop` in crates/ba-daemon/src/server.rs).
-pub fn proto_in_flight_leave_wake(ctx: DaemonCtx) needs { Os } {
+pub fn proto_in_flight_leave_wake(ctx: DaemonCtx) needs { Os, std.sys.Env, std.sys.Process } {
     ctx_in_flight_leave(ctx)
     if Os.atomic_load(ctx.in_flight) == 0u64 {
         ctx_wake_actor(ctx)
@@ -1001,7 +1001,7 @@ pub fn proto_in_flight_leave_wake(ctx: DaemonCtx) needs { Os } {
 }
 
 /// Mark work on both Blood's `DaemonCtx` and Rust's `session::mark_work` counter.
-pub fn proto_mark_work(ctx: DaemonCtx) needs { Os, ba_bridge.Bridge } {
+pub fn proto_mark_work(ctx: DaemonCtx) needs { Os, ba_host.HostOs, std.sys.Env, std.sys.Process } {
     ctx_mark_work(ctx)
-    let _ = ba_bridge.rt_call_empty(ba_bridge.RT_MARK_WORK)
+    ba_host.mark_work()
 }

@@ -1,0 +1,2653 @@
+// SPDX-License-Identifier: MIT
+// Stateless engine media tools (RT_STATIC_DATA / RT_EDIT_OP / RT_IMAGE_OP /
+// RT_TEXTURE_OP / RT_EXT_GUIDE_OP / SDK pack / extension discovery).
+// Port of crates/ba-host-bridge/src/engine_tools.rs and common.rs.
+namespace ba_host
+
+@derive(Eq, Show)
+priv struct tm_Fail {
+    message: str
+    rc: i32
+}
+
+priv fn tm_mk_fail(message: str) -> tm_Fail {
+    tm_Fail { message: message.clone(), rc: 1i32 }
+}
+
+priv fn tm_mk_fail_rc(rc: i32, message: str) -> tm_Fail {
+    tm_Fail { message: message.clone(), rc: rc }
+}
+
+priv fn tm_io_text(kind: std.sys.IoKind) -> str {
+    let message = kind.message()
+    if std.os.windows() {
+        return message
+    }
+    let mac = std.os.macos()
+    let code: i64 = match kind {
+        .NotFound => 2i64
+        .Denied => 13i64
+        .Exists => 17i64
+        .NotDir => 20i64
+        .IsDir => 21i64
+        .Invalid => 22i64
+        .NotEmpty => if mac { 66i64 } else { 39i64 }
+        .TimedOut => if mac { 60i64 } else { 110i64 }
+        .BrokenPipe => 32i64
+        .UnexpectedEof => { return message }
+        .WouldBlock => if mac { 35i64 } else { 11i64 }
+        .NotPermitted => 1i64
+        .Other { code } => code.to_i64()
+    }
+    "${message} (os error ${code})"
+}
+
+priv fn tm_utf8_detail(raw: [u8]) -> str {
+    let len = raw.len()
+    let i: u64 = 0u64
+    while i < len {
+        let b0 = raw[i]
+        if b0 < 0x80u8 {
+            i = i + 1u64
+            continue
+        }
+        if b0 >= 0xc2u8 && b0 <= 0xdfu8 {
+            if i + 1u64 >= len {
+                return "incomplete utf-8 byte sequence from index $i"
+            }
+            let b1 = raw[i + 1u64]
+            if b1 < 0x80u8 || b1 > 0xbfu8 {
+                return "invalid utf-8 sequence of 1 bytes from index $i"
+            }
+            i = i + 2u64
+            continue
+        }
+        if b0 >= 0xe0u8 && b0 <= 0xefu8 {
+            let lo1: u8 = if b0 == 0xe0u8 { 0xa0u8 } else { 0x80u8 }
+            let hi1: u8 = if b0 == 0xedu8 { 0x9fu8 } else { 0xbfu8 }
+            if i + 1u64 >= len {
+                return "incomplete utf-8 byte sequence from index $i"
+            }
+            let b1 = raw[i + 1u64]
+            if b1 < lo1 || b1 > hi1 {
+                return "invalid utf-8 sequence of 1 bytes from index $i"
+            }
+            if i + 2u64 >= len {
+                return "incomplete utf-8 byte sequence from index $i"
+            }
+            let b2 = raw[i + 2u64]
+            if b2 < 0x80u8 || b2 > 0xbfu8 {
+                return "invalid utf-8 sequence of 2 bytes from index $i"
+            }
+            i = i + 3u64
+            continue
+        }
+        if b0 >= 0xf0u8 && b0 <= 0xf4u8 {
+            let lo1: u8 = if b0 == 0xf0u8 { 0x90u8 } else { 0x80u8 }
+            let hi1: u8 = if b0 == 0xf4u8 { 0x8fu8 } else { 0xbfu8 }
+            if i + 1u64 >= len {
+                return "incomplete utf-8 byte sequence from index $i"
+            }
+            let b1 = raw[i + 1u64]
+            if b1 < lo1 || b1 > hi1 {
+                return "invalid utf-8 sequence of 1 bytes from index $i"
+            }
+            if i + 2u64 >= len {
+                return "incomplete utf-8 byte sequence from index $i"
+            }
+            let b2 = raw[i + 2u64]
+            if b2 < 0x80u8 || b2 > 0xbfu8 {
+                return "invalid utf-8 sequence of 2 bytes from index $i"
+            }
+            if i + 3u64 >= len {
+                return "incomplete utf-8 byte sequence from index $i"
+            }
+            let b3 = raw[i + 3u64]
+            if b3 < 0x80u8 || b3 > 0xbfu8 {
+                return "invalid utf-8 sequence of 3 bytes from index $i"
+            }
+            i = i + 4u64
+            continue
+        }
+        return "invalid utf-8 sequence of 1 bytes from index $i"
+    }
+    ""
+}
+
+priv fn tm_utf8(bytes: [u8], rc: i32) -> str fails { tm_Fail } {
+    let res: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes)
+    match res {
+        .Ok(s) => s
+        .Err(_) => {
+            let detail = tm_utf8_detail(bytes)
+            if detail.is_empty() {
+                fail tm_mk_fail_rc(rc, "invalid UTF-8 argument: invalid utf-8 sequence")
+            }
+            fail tm_mk_fail_rc(rc, "invalid UTF-8 argument: ${detail}")
+        }
+    }
+}
+
+priv fn tm_read_lp(data: [u8]) -> (Vec<u8>, u64) fails { tm_Fail } {
+    let n = data.len()
+    if n < 4u64 {
+        fail tm_mk_fail_rc(-1i32, "truncated length-prefixed item header")
+    }
+    let len = std.bytes.load_u32_le(data, 0u64).to_u64()
+    if len > n - 4u64 {
+        fail tm_mk_fail_rc(-1i32, "truncated length-prefixed item payload")
+    }
+    let end = 4u64 + len
+    let out = data[4u64..end].to_vec()
+    (out, end)
+}
+
+priv fn tm_parse_json(bytes: [u8]) -> std.json.Value fails { tm_Fail } {
+    let res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(bytes)
+    match res {
+        .Ok(v) => v
+        .Err(e) => fail tm_mk_fail(std.json.Bad.format(e))
+    }
+}
+
+priv fn tm_j_num_u64(v: u64) -> std.json.Value {
+    std.json.Value.from_u64(v)
+}
+
+priv fn tm_j_num_u32(v: u32) -> std.json.Value {
+    std.json.Value.from_u64(v.to_u64())
+}
+
+priv fn tm_j_num_f64(v: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: ba_imaging.serde_f64_str(v) } }
+}
+
+priv fn tm_j_num_f32(v: f32) -> std.json.Value {
+    .Number { value: std.json.Number { text: ba_imaging.serde_f32_str(v) } }
+}
+
+priv fn tm_j_opt_f64(v: Option<f64>) -> std.json.Value {
+    match v {
+        .Some(x) => tm_j_num_f64(x)
+        .None => ba_edit.j_null()
+    }
+}
+
+priv fn tm_j_arr2_f64(a: f64, b: f64) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(tm_j_num_f64(a))
+    items.push(tm_j_num_f64(b))
+    ba_edit.j_arr(move items)
+}
+
+priv fn tm_j_arr3_f64(a: f64, b: f64, c: f64) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(tm_j_num_f64(a))
+    items.push(tm_j_num_f64(b))
+    items.push(tm_j_num_f64(c))
+    ba_edit.j_arr(move items)
+}
+
+priv fn tm_j_arr2_u32(a: u32, b: u32) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(tm_j_num_u32(a))
+    items.push(tm_j_num_u32(b))
+    ba_edit.j_arr(move items)
+}
+
+priv fn tm_validation_error_json(message: str) -> Vec<u8> {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+    pairs.push(("code", ba_edit.j_str("VALIDATION_ERROR")))
+    pairs.push(("message", ba_edit.j_str(message)))
+    pairs.push(("fix_hint", ba_edit.j_null()))
+    pairs.push(("details", ba_edit.j_null()))
+    ba_edit.j_encode_bytes(ba_edit.j_obj_sorted(move pairs))
+}
+
+priv fn tm_jget(v: std.json.Value, key: str) -> std.json.Value {
+    match ba_edit.j_get(v, key) {
+        .Some(x) => x
+        .None => ba_edit.j_null()
+    }
+}
+
+priv fn tm_json_as_f64_opt(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(x) {
+        return .Some(x)
+    }
+    if v.as_u64() is .Some(n) {
+        return .Some(n.to_f64())
+    }
+    if v.as_i64() is .Some(n) {
+        return .Some(n.to_f64())
+    }
+    .None
+}
+
+priv fn tm_json_as_u64_opt(v: std.json.Value) -> Option<u64> {
+    v.as_u64()
+}
+
+priv fn tm_json_as_str_opt(v: std.json.Value) -> Option<str> {
+    v.as_str()
+}
+
+priv fn tm_json_as_bool_opt(v: std.json.Value) -> Option<bool> {
+    v.as_bool()
+}
+
+priv fn tm_json_array_opt(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            let out = Vec.with_capacity<std.json.Value>(xs.len())
+            let i: u64 = 0u64
+            while i < xs.len() {
+                out.push(xs[i].clone())
+                i += 1u64
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+priv fn tm_json_get_bool_field(p: std.json.Value, key: str) -> Option<bool> {
+    match ba_edit.j_get(p, key) {
+        .Some(v) => v.as_bool()
+        .None => .None
+    }
+}
+
+priv fn tm_json_str_field(p: std.json.Value, key: str) -> Option<str> {
+    match ba_edit.j_get(p, key) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+priv fn tm_clone_opt_str(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn tm_f64_display(v: f64) -> str {
+    if std.f64.is_nan(v) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(v) {
+        if v > 0.0f64 {
+            return "inf"
+        }
+        return "-inf"
+    }
+    if v == 0.0f64 {
+        if (std.f64.to_bits(v) >> 63) != 0u64 {
+            return "-0"
+        }
+        return "0"
+    }
+    let trunc = std.f64.trunc(v)
+    if trunc == v && v > -9007199254740992.0f64 && v < 9007199254740992.0f64 {
+        let s = ""
+        std.text.push_i64(mut s, v.to_i64())
+        return s
+    }
+    std.json.encode(v)
+}
+
+priv fn tm_parse_f64_rust(raw: str) -> Result<f64, str> {
+    if raw.len() == 0u64 {
+        return .Err("cannot parse float from empty string")
+    }
+    let text = raw.clone()
+    if raw.byte(0u64) == 43u8 {
+        if raw.len() < 2u64 {
+            return .Err("invalid float literal")
+        }
+        let next = raw.byte(1u64)
+        if next == 43u8 || next == 45u8 {
+            return .Err("invalid float literal")
+        }
+        text = raw[1u64..raw.len()].clone()
+    }
+    let parsed = try { std.num.parse_f64(text.clone())? } catch {
+        _ => return .Err("invalid float literal")
+    }
+    .Ok(parsed)
+}
+
+priv fn tm_parse_u32_rust(raw: str) -> Result<u32, str> {
+    if raw.len() == 0u64 {
+        return .Err("cannot parse integer from empty string")
+    }
+    let start: u64 = if raw.byte(0u64) == 43u8 { 1u64 } else { 0u64 }
+    if start >= raw.len() {
+        return .Err("invalid digit found in string")
+    }
+    let i: u64 = start
+    while i < raw.len() {
+        if !std.text.is_ascii_digit(raw.byte(i)) {
+            return .Err("invalid digit found in string")
+        }
+        i += 1u64
+    }
+    let text: str = raw[start..raw.len()].clone()
+    let n: u64 = try { std.text.parse_u64(text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            return .Err("number too large to fit in target type")
+        }
+    }
+    if n > 4294967295u64 {
+        return .Err("number too large to fit in target type")
+    }
+    .Ok(n.to_u32())
+}
+
+priv fn tm_split_once_x(s: str) -> Option<(str, str)> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 120u8 || b == 88u8 {
+            return .Some((s[0u64..i].clone(), s[i + 1u64..s.len()].clone()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tm_split_once_space(s: str) -> Option<(str, str)> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 32u8 {
+            return .Some((s[0u64..i].clone(), s[i + 1u64..s.len()].clone()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tm_rsplit_once_slash(s: str) -> Option<(str, str)> {
+    let n = s.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == 47u8 {
+            return .Some((s[0u64..i].clone(), s[i + 1u64..n].clone()))
+        }
+    }
+    .None
+}
+
+priv fn tm_trim_start_hashes(s: str) -> str {
+    let k: u64 = 0u64
+    while k < s.len() && s.byte(k) == 35u8 {
+        k += 1u64
+    }
+    s[k..s.len()].clone()
+}
+
+priv fn tm_join(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+priv fn tm_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { _ => .None }
+    match st_opt {
+        .Some(st) => st.kind is .Dir
+        .None => false
+    }
+}
+
+priv fn tm_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { _ => .None }
+    match st_opt {
+        .Some(st) => st.kind is .File
+        .None => false
+    }
+}
+
+priv fn tm_remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn tm_current_dir_opt() -> Option<str> needs { std.sys.Fs } {
+    let r: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(".")
+    match r {
+        .Ok(p) => .Some(p)
+        .Err(_) => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Static data, SDK pack, extension discovery
+// ---------------------------------------------------------------------------
+
+priv fn tm_fabric_json(
+    name: str,
+    kg_m2: f32,
+    stretch: f32,
+    shear: f32,
+    bend: f32,
+    drag: f32,
+    lift: f32,
+    friction: f32
+) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+    pairs.push(("name", ba_edit.j_str(name)))
+    pairs.push(("kg_m2", tm_j_num_f32(kg_m2)))
+    pairs.push(("stretch", tm_j_num_f32(stretch)))
+    pairs.push(("shear", tm_j_num_f32(shear)))
+    pairs.push(("bend", tm_j_num_f32(bend)))
+    pairs.push(("drag", tm_j_num_f32(drag)))
+    pairs.push(("lift", tm_j_num_f32(lift)))
+    pairs.push(("friction", tm_j_num_f32(friction)))
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn tm_cloth_presets_json() -> Vec<u8> {
+    let all = ba_cloth_gpu.presets()
+    let items = Vec.with_capacity<std.json.Value>(7u64)
+    for i in 0u64..7u64 {
+        let f = all[i]
+        items.push(tm_fabric_json(
+            f.name.clone(),
+            f.kg_m2,
+            f.stretch,
+            f.shear,
+            f.bend,
+            f.drag,
+            f.lift,
+            f.friction
+        ))
+    }
+    ba_edit.j_encode_bytes(ba_edit.j_arr(move items))
+}
+
+priv fn tm_soft_material_json(
+    name: str,
+    density: f32,
+    youngs_modulus: f32,
+    poisson_ratio: f32,
+    damping: f32,
+    friction: f32
+) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(6u64)
+    pairs.push(("name", ba_edit.j_str(name)))
+    pairs.push(("density", tm_j_num_f32(density)))
+    pairs.push(("youngs_modulus", tm_j_num_f32(youngs_modulus)))
+    pairs.push(("poisson_ratio", tm_j_num_f32(poisson_ratio)))
+    pairs.push(("damping", tm_j_num_f32(damping)))
+    pairs.push(("friction", tm_j_num_f32(friction)))
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn tm_softbody_presets_json() -> Vec<u8> {
+    let all = ba_cloth_gpu.softbody.presets()
+    let items = Vec.with_capacity<std.json.Value>(6u64)
+    for i in 0u64..6u64 {
+        let m = all[i]
+        items.push(tm_soft_material_json(
+            m.name.clone(),
+            m.density,
+            m.youngs_modulus,
+            m.poisson_ratio,
+            m.damping,
+            m.friction
+        ))
+    }
+    ba_edit.j_encode_bytes(ba_edit.j_arr(move items))
+}
+
+pub fn static_data(sub: u8) -> Vec<u8> {
+    match sub {
+        1u8 => std.bytes.of_str(ba_spec.guide_md())
+        2u8 => {
+            let entries = ba_spec.changelog_entries()
+            let items = Vec.with_capacity<str>(entries.len() * 2u64)
+            let i: u64 = 0u64
+            while i < entries.len() {
+                let e = entries[i]
+                items.push(e.0.clone())
+                items.push(e.1.clone())
+                i += 1u64
+            }
+            ba_host.encode_bsl(items)
+        }
+        3u8 => std.bytes.of_str(ba_spec.signing_pub())
+        4u8 => tm_cloth_presets_json()
+        5u8 => tm_softbody_presets_json()
+        6u8 => ba_host.encode_bsl(ba_spec.build_info_list())
+        7u8 => {
+            let items = Vec.with_capacity<str>(21u64)
+            let i: u64 = 0u64
+            while i < 21u64 {
+                items.push(ba_edit.ACTIONS[i].clone())
+                i += 1u64
+            }
+            ba_host.encode_bsl(items)
+        }
+        8u8 => {
+            let out = Vec.with_capacity<u8>(4u64)
+            out.push_u32_le(0u32)
+            out
+        }
+        _ => Vec.new<u8>()
+    }
+}
+
+pub fn sdk_files_pack() -> Vec<u8> {
+    let files = ba_spec.sdk_blood_files()
+    let items = Vec.with_capacity<str>(files.len() * 2u64)
+    let i: u64 = 0u64
+    while i < files.len() {
+        let f = files[i]
+        items.push(f.0.clone())
+        items.push(f.1.clone())
+        i += 1u64
+    }
+    ba_host.encode_bsl(items)
+}
+
+pub fn discover_blood_exts(cwd: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, ba_ext.ExtOs } {
+    let project: Option<str> = if cwd.is_empty() {
+        tm_current_dir_opt()
+    } else {
+        .Some(cwd.clone())
+    }
+    let found = ba_ext.discover_manifests(Vec.new<str>(), project)
+    let manifests = found.0
+    let pkgs = Vec.new<ba_ext.BloodPackageSpec>()
+    let i: u64 = 0u64
+    while i < manifests.len() {
+        let m = manifests[i]
+        if m.blood_package is .Some(bp) {
+            pkgs.push(ba_ext.BloodPackageSpec {
+                package_name: bp.package_name.clone(),
+                package_dir: bp.package_dir.clone()
+            })
+        }
+        i += 1u64
+    }
+    let j: u64 = 1u64
+    while j < pkgs.len() {
+        let item = pkgs[j].clone()
+        let k = j
+        let go = true
+        while k > 0u64 && go {
+            if std.text.cmp(pkgs[k - 1u64].package_name.clone(), item.package_name.clone()) == .Greater {
+                pkgs[k] = pkgs[k - 1u64].clone()
+                k -= 1u64
+            } else {
+                go = false
+            }
+        }
+        pkgs[k] = item.clone()
+        j += 1u64
+    }
+    let items = Vec.with_capacity<str>(pkgs.len() * 2u64)
+    let n: u64 = 0u64
+    while n < pkgs.len() {
+        if n == 0u64 || pkgs[n].package_name != pkgs[n - 1u64].package_name {
+            items.push(pkgs[n].package_name.clone())
+            items.push(pkgs[n].package_dir.clone())
+        }
+        n += 1u64
+    }
+    items
+}
+
+// ---------------------------------------------------------------------------
+// 51 RT_EDIT_OP
+// ---------------------------------------------------------------------------
+
+priv struct tm_SheetMatch {
+    frame: Option<i64>
+    name: str
+    path: str
+}
+
+priv fn tm_cmp_opt_i64(a: Option<i64>, b: Option<i64>) -> std.Ordering {
+    match a {
+        .None => match b {
+            .None => .Equal
+            .Some(_) => .Less
+        }
+        .Some(x) => match b {
+            .None => .Greater
+            .Some(y) => if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+    }
+}
+
+priv fn tm_cmp_sheet_match(a: tm_SheetMatch, b: tm_SheetMatch) -> std.Ordering {
+    let f = tm_cmp_opt_i64(a.frame, b.frame)
+    match f {
+        .Equal => std.text.cmp(a.name.clone(), b.name.clone())
+        _ => f
+    }
+}
+
+priv fn tm_edit_run(sub: u8, rest: [u8]) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { tm_Fail } {
+    match sub {
+        1u8 => tm_edit_request(rest)?
+        2u8 => tm_edit_export(rest)?
+        3u8 => tm_edit_snapshot_rev(rest)?
+        4u8 => tm_edit_directory(rest)?
+        5u8 => tm_edit_contact_sheet(rest)?
+        6u8 => tm_edit_mcp_request(rest)?
+        _ => fail tm_mk_fail("unknown RT_EDIT_OP subopcode ${sub}")
+    }
+}
+
+pub fn edit_op(payload: [u8]) -> (i32, Vec<u8>, str)
+    needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } {
+    if payload.len() == 0u64 {
+        return (-1i32, Vec.new<u8>(), "truncated u8")
+    }
+    let sub = payload[0u64]
+    let rest = payload[1u64..payload.len()]
+    let res: Result<Vec<u8>, tm_Fail> = try tm_edit_run(sub, rest)
+    match res {
+        .Ok(bytes) => (0i32, bytes, "")
+        .Err(f) => (f.rc, Vec.new<u8>(), f.message)
+    }
+}
+
+priv fn tm_edit_request(rest: [u8]) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { tm_Fail } {
+    let value = tm_parse_json(rest)?
+    if !(value is .Object { .. }) {
+        fail tm_mk_fail("edit request expects a JSON object")
+    }
+    let project = match ba_edit.j_get(value.clone(), "project") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s
+            .None => fail tm_mk_fail("edit request requires 'project'")
+        }
+        .None => fail tm_mk_fail("edit request requires 'project'")
+    }
+    let request = match ba_edit.j_get(value.clone(), "request") {
+        .Some(v) => v
+        .None => fail tm_mk_fail("edit request requires 'request'")
+    }
+    let use_media = false
+    if ba_edit.j_get(request.clone(), "action") is .Some(av) {
+        if av.as_str() is .Some(action) {
+            if action == "build" {
+                if ba_edit.j_get(request.clone(), "args") is .Some(args) {
+                    if ba_edit.j_get(args, "conform") is .Some(_) {
+                        use_media = true
+                    }
+                }
+            }
+        }
+    }
+    let response = if use_media {
+        let cwd = tm_current_dir_opt()
+        ba_edit.request_with_media_root(project, cwd, request) catch { e => fail tm_mk_fail(e.message) }
+    } else {
+        ba_edit.request(project, request) catch { e => fail tm_mk_fail(e.message) }
+    }
+    ba_edit.j_encode_bytes(response)
+}
+
+priv fn tm_edit_export(rest: [u8]) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { tm_Fail } {
+    let value = tm_parse_json(rest)?
+    if !(value is .Object { .. }) {
+        fail tm_mk_fail("edit export expects a JSON object")
+    }
+    let project = match ba_edit.j_get(value.clone(), "project") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s
+            .None => fail tm_mk_fail("edit export requires 'project'")
+        }
+        .None => fail tm_mk_fail("edit export requires 'project'")
+    }
+    let options = match ba_edit.j_get(value.clone(), "options") {
+        .Some(v) => v
+        .None => std.json.object().finish()
+    }
+    if !(options is .Object { .. }) {
+        fail tm_mk_fail("edit export 'options' must be an object")
+    }
+    if ba_edit.j_get(options.clone(), "id") is .Some(idv) {
+        if !idv.is_null() {
+            fail tm_mk_fail("export does not accept --id")
+        }
+    }
+    let out_raw: Option<str> = match tm_json_str_field(value.clone(), "output") {
+        .Some(s) => .Some(s)
+        .None => tm_json_str_field(options.clone(), "out")
+    }
+    let out_unexpanded = match out_raw {
+        .Some(s) => s
+        .None => fail tm_mk_fail("export requires --out DIR")
+    }
+    let out = ba_protocol.expand_home(out_unexpanded)
+    let rev_obj: Option<u64> = match ba_edit.j_get(value.clone(), "rev") {
+        .Some(v) => tm_json_as_u64_opt(v)
+        .None => .None
+    }
+    let rev: Option<u64> = if rev_obj is .Some(_) {
+        rev_obj
+    } else {
+        match ba_edit.j_get(options.clone(), "rev") {
+            .Some(v) => tm_json_as_u64_opt(v)
+            .None => .None
+        }
+    }
+    let gpu: bool = match ba_edit.j_get(options.clone(), "gpu") {
+        .None => true
+        .Some(gv) => match gv {
+            .Null => true
+            .Bool { value } => value
+            .Str { value } => {
+                let low = std.text.ascii_lower_str(value)
+                if low == "auto" || low == "true" {
+                    true
+                } else if low == "false" {
+                    false
+                } else {
+                    fail tm_mk_fail("--gpu requires auto, true or false (got '${low}')")
+                }
+            }
+            _ => fail tm_mk_fail("--gpu requires auto, true or false")
+        }
+    }
+    let audio_only: bool = match ba_edit.j_get(options.clone(), "audio_only") {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b
+            .None => false
+        }
+        .None => false
+    }
+    let stems = Vec.new<str>()
+    match ba_edit.j_get(options.clone(), "stems") {
+        .None => {}
+        .Some(sv) => match sv {
+            .Null => {}
+            .List { items } => {
+                let xs = std.buf.view_of(items)
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    match xs[i].as_str() {
+                        .Some(s) => stems.push(s.clone())
+                        .None => fail tm_mk_fail("--stems expects strings")
+                    }
+                    i += 1u64
+                }
+            }
+            .Str { value } => {
+                let parts = std.text.split(value, ",")
+                for part in parts {
+                    let t = std.text.trim(part)
+                    if !t.is_empty() {
+                        stems.push(t.clone())
+                    }
+                }
+            }
+            _ => fail tm_mk_fail("--stems expects strings")
+        }
+    }
+    if !audio_only && stems.len() > 0u64 {
+        fail tm_mk_fail("--stem and --stems require --audio-only")
+    }
+    let opened = ba_edit.Project.open(project) catch { e => fail tm_mk_fail(e.message) }
+    let p = opened.with_gpu(gpu)
+    let response = if audio_only {
+        p.export_audio(out, rev, stems.view_of()) catch { e => fail tm_mk_fail(e.message) }
+    } else {
+        p.export_take(out, rev) catch { e => fail tm_mk_fail(e.message) }
+    }
+    ba_edit.j_encode_bytes(response)
+}
+
+priv fn tm_edit_snapshot_rev(rest: [u8]) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs } fails { tm_Fail } {
+    let dir = tm_utf8(rest, 1i32)?
+    let p = ba_edit.Project.open(dir) catch { e => fail tm_mk_fail(e.message) }
+    let timeline = p.snapshot() catch { e => fail tm_mk_fail(e.message) }
+    ba_host.u64_le_bytes(timeline.revision)
+}
+
+priv fn tm_edit_resolve_directory(raw: str) -> str needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs } fails { tm_Fail } {
+    let base: str = if std.text.trim(raw.clone()).is_empty() {
+        match tm_current_dir_opt() {
+            .Some(c) => c
+            .None => fail tm_mk_fail("cannot read the current directory")
+        }
+    } else {
+        ba_protocol.expand_home(raw)
+    }
+    let is_proj = match ba_edit.path_file_name(base.clone()) {
+        .Some(n) => n == "project.json"
+        .None => false
+    }
+    let path: str = if is_proj {
+        match ba_edit.path_parent(base.clone()) {
+            .Some(parent) => if parent.is_empty() { ".".clone() } else { parent }
+            .None => ".".clone()
+        }
+    } else {
+        base
+    }
+    let edited = ba_edit.lineage.edit_directory(path) catch { e => fail tm_mk_fail(e.message) }
+    let canon: Result<str, ba_edit.Error> = try ba_edit.os_canonicalize(edited.clone())
+    match canon {
+        .Ok(c) => c
+        .Err(_) => {
+            if ba_edit.path_is_abs(edited) {
+                return edited
+            }
+            let cwd = match tm_current_dir_opt() {
+                .Some(c) => c
+                .None => fail tm_mk_fail("cannot read the current directory")
+            }
+            std.path.anchor_in(std.path.host_flavor(), cwd, edited)
+        }
+    }
+}
+
+priv fn tm_edit_directory(rest: [u8]) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs } fails { tm_Fail } {
+    let raw = tm_utf8(rest, 1i32)?
+    let dir = tm_edit_resolve_directory(raw)?
+    std.bytes.of_str(dir)
+}
+
+priv fn tm_edit_contact_sheet(rest: [u8]) -> Vec<u8>  needs { std.sys.Fs, std.sys.Env } fails { tm_Fail } {
+    let value = tm_parse_json(rest)?
+    if !(value is .Object { .. }) {
+        fail tm_mk_fail("contact_sheet expects a JSON object")
+    }
+    let project_raw = match tm_json_str_field(value.clone(), "project") {
+        .Some(s) => s
+        .None => ".".clone()
+    }
+    let proj0 = ba_protocol.expand_home(project_raw)
+    let is_proj = match ba_edit.path_file_name(proj0.clone()) {
+        .Some(n) => n == "project.json"
+        .None => false
+    }
+    let project: str = if is_proj {
+        match ba_edit.path_parent(proj0.clone()) {
+            .Some(parent) => if parent.is_empty() { ".".clone() } else { parent }
+            .None => ".".clone()
+        }
+    } else {
+        proj0
+    }
+    let images = match tm_json_str_field(value.clone(), "images") {
+        .Some(s) => s
+        .None => fail tm_mk_fail("contact_sheet requires 'images'")
+    }
+    let cols: u64 = match ba_edit.j_get(value.clone(), "cols") {
+        .Some(v) => match tm_json_as_u64_opt(v) {
+            .Some(n) => n
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+    let rows_opt: Option<u64> = match ba_edit.j_get(value.clone(), "rows") {
+        .None => .None
+        .Some(rv) => match rv {
+            .Null => .None
+            _ => match tm_json_as_u64_opt(rv) {
+                .Some(n) => .Some(n)
+                .None => fail tm_mk_fail("contact_sheet 'rows' must be an unsigned integer")
+            }
+        }
+    }
+    let labels: bool = match ba_edit.j_get(value.clone(), "labels") {
+        .None => true
+        .Some(lv) => match lv {
+            .Null => true
+            .Bool { value } => value
+            .Str { value } => value != "false"
+            _ => true
+        }
+    }
+    let out_raw = match tm_json_str_field(value.clone(), "out") {
+        .Some(s) => ba_protocol.expand_home(s)
+        .None => "contact.png".clone()
+    }
+    let dir = ""
+    let pattern = ""
+    if ba_edit.path_is_abs(images) {
+        dir = match ba_edit.path_parent(images.clone()) {
+            .Some(p) => p
+            .None => if std.os.windows() { "\\".clone() } else { "/".clone() }
+        }
+        pattern = match ba_edit.path_file_name(images.clone()) {
+            .Some(n) => n
+            .None => "*".clone()
+        }
+    } else if tm_rsplit_once_slash(images) is .Some(pair) {
+        let d = pair.0
+        let pat = pair.1
+        let base = ba_edit.path_join(project.clone(), d.clone())
+        if tm_is_dir(base.clone()) {
+            dir = base
+        } else {
+            dir = d
+        }
+        pattern = pat
+    } else {
+        dir = project.clone()
+        pattern = images.clone()
+    }
+    let entries = std.sys.Fs.list(dir.clone()) catch {
+        e => fail tm_mk_fail("edit failed: reading '${dir}': ${tm_io_text(e.kind)}")
+    }
+    let matches = Vec.new<tm_SheetMatch>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let path = ba_edit.path_join(dir.clone(), name.clone())
+        if tm_is_file(path.clone()) {
+            if ba_imaging.sequence.wildcard_match(pattern.clone(), name.clone()) {
+                let frame_opt: Option<i64> = match ba_imaging.sequence.frame_from_file_name(path.clone()) {
+                    .Some(f) => .Some(f.to_i64())
+                    .None => .None
+                }
+                matches.push(tm_SheetMatch {
+                    frame: frame_opt
+                    name: name.clone()
+                    path: path.clone()
+                })
+            }
+        }
+        i += 1u64
+    }
+    matches.sort_by { (a: tm_SheetMatch, b: tm_SheetMatch) -> std.Ordering => tm_cmp_sheet_match(a, b) }
+    if matches.is_empty() {
+        fail tm_mk_fail("edit failed: no images matched '${images}' in '${dir}'")
+    }
+    if rows_opt is .Some(rows) && cols > 0u64 {
+        let cap = std.u64.saturating_mul(cols, rows)
+        if cap < 1u64 {
+            cap = 1u64
+        }
+        if matches.len() > cap {
+            let total = matches.len()
+            let sampled = Vec.with_capacity<tm_SheetMatch>(cap)
+            let idx: u64 = 0u64
+            while idx < cap {
+                let pos = if cap == 1u64 { 0u64 } else { (idx * (total - 1u64)) / (cap - 1u64) }
+                sampled.push(matches[pos].clone())
+                idx += 1u64
+            }
+            matches = sampled
+        }
+    }
+    let tiles = Vec.with_capacity<ba_imaging.ContactSheetTile>(matches.len())
+    let ti: u64 = 0u64
+    while ti < matches.len() {
+        tiles.push(ba_imaging.ContactSheetTile.with_label(matches[ti].path.clone(), matches[ti].name.clone()))
+        ti += 1u64
+    }
+    let opts = ba_imaging.ContactSheetOptions.default()
+    opts.cols = cols
+    opts.border = 4u32
+    opts.draw_labels = labels
+    let info = ba_imaging.compose_contact_sheet_with(tiles.view_of(), opts, out_raw) catch {
+        e => fail tm_mk_fail("edit failed: ${e.message}")
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(9u64)
+    pairs.push(("ok", ba_edit.j_bool(true)))
+    pairs.push(("contact", ba_edit.j_str(info.path.clone())))
+    pairs.push(("out", ba_edit.j_str(info.path.clone())))
+    pairs.push(("width", tm_j_num_u32(info.width)))
+    pairs.push(("height", tm_j_num_u32(info.height)))
+    pairs.push(("cols", tm_j_num_u32(info.cols)))
+    pairs.push(("rows", tm_j_num_u32(info.rows)))
+    pairs.push(("tiles", tm_j_num_u64(info.tiles)))
+    pairs.push(("bytes", tm_j_num_u64(info.bytes)))
+    ba_edit.j_encode_bytes(ba_edit.j_obj_sorted(move pairs))
+}
+
+priv fn tm_edit_mcp_build(value: std.json.Value) -> std.json.Value {
+    let input: std.json.Value = std.json.object().finish()
+    let has_args = ba_edit.j_has(value.clone(), "args")
+    let has_params = ba_edit.j_has(value.clone(), "params")
+    if ba_edit.j_get(value.clone(), "action") is .Some(action) {
+        ba_edit.j_set(mut input, "action", action)
+    }
+    if ba_edit.j_get(value.clone(), "rev") is .Some(rev) {
+        ba_edit.j_set(mut input, "rev", rev)
+    }
+    if ba_edit.j_get(value.clone(), "id") is .Some(id) {
+        ba_edit.j_set(mut input, "id", id)
+    }
+    if has_args {
+        if ba_edit.j_get(value.clone(), "args") is .Some(args) {
+            ba_edit.j_set(mut input, "args", args)
+        }
+    } else if has_params {
+        if ba_edit.j_get(value.clone(), "params") is .Some(params) {
+            if params is .Object { .. } {
+                let contains = ba_edit.j_has(params.clone(), "action")
+                    || ba_edit.j_has(params.clone(), "args")
+                    || ba_edit.j_has(params.clone(), "rev")
+                    || ba_edit.j_has(params.clone(), "id")
+                if contains {
+                    for key in ["action", "rev", "id", "args"] {
+                        if ba_edit.j_get(params.clone(), key) is .Some(pv) {
+                            if !ba_edit.j_has(input.clone(), key) {
+                                ba_edit.j_set(mut input, key, pv)
+                            }
+                        }
+                    }
+                } else {
+                    ba_edit.j_set(mut input, "args", params)
+                }
+            } else if !params.is_null() {
+                ba_edit.j_set(mut input, "args", params)
+            }
+        }
+    }
+    input
+}
+
+priv fn tm_edit_mcp_request(rest: [u8]) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { tm_Fail } {
+    let value = tm_parse_json(rest)?
+    if !(value is .Object { .. }) {
+        fail tm_mk_fail("mcp_request expects a JSON object")
+    }
+    let project = match tm_json_str_field(value.clone(), "project") {
+        .Some(s) => s
+        .None => fail tm_mk_fail("mcp_request requires 'project'")
+    }
+    let arguments: std.json.Value = match ba_edit.j_get(value.clone(), "arguments") {
+        .Some(av) => {
+            if av is .Object { .. } {
+                av
+            } else {
+                tm_edit_mcp_build(value.clone())
+            }
+        }
+        .None => tm_edit_mcp_build(value.clone())
+    }
+    let response = ba_edit.request(project, arguments) catch { e => fail tm_mk_fail("edit failed: ${e.message}") }
+    ba_edit.j_encode_bytes(response)
+}
+
+// ---------------------------------------------------------------------------
+// 53 RT_IMAGE_OP
+// ---------------------------------------------------------------------------
+
+pub fn image_op(payload: [u8]) -> (i32, Vec<u8>, str) needs { std.sys.Fs, std.sys.Env } {
+    if payload.len() == 0u64 {
+        return (-1i32, Vec.new<u8>(), "truncated u8")
+    }
+    let sub = payload[0u64]
+    let rest = payload[1u64..payload.len()]
+    let lp_res: Result<(Vec<u8>, u64), tm_Fail> = try tm_read_lp(rest)
+    let lp = match lp_res {
+        .Ok(v) => v
+        .Err(f) => { return (f.rc, Vec.new<u8>(), f.message) }
+    }
+    let json_b = lp.0
+    let run_res: Result<Vec<u8>, tm_Fail> = try tm_image_run(sub, json_b.view_of())
+    match run_res {
+        .Ok(bytes) => (0i32, bytes, "")
+        .Err(f) => (1i32, tm_validation_error_json(f.message), "")
+    }
+}
+
+priv fn tm_img_resolve_local(raw: str, measure: bool) -> str  needs { std.sys.Env } fails { tm_Fail } {
+    if raw.starts_with("//") {
+        if measure {
+            fail tm_mk_fail("${raw}: scene-relative paths are not measured here; pass a path relative to the working directory, or an absolute one")
+        }
+        fail tm_mk_fail("${raw}: scene-relative paths are not supported here; pass a path relative to the working directory, or an absolute one")
+    }
+    if raw.starts_with("~") {
+        return ba_protocol.expand_home(raw)
+    }
+    raw.clone()
+}
+
+priv fn tm_img_expand(pattern: str) -> Vec<str>  needs { std.sys.Fs } fails { tm_Fail } {
+    ba_imaging.sequence.expand(pattern) catch { e => fail tm_mk_fail(e.message) }
+}
+
+priv fn tm_img_crop_from(v: std.json.Value) -> ba_imaging.stats.Crop fails { tm_Fail } {
+    match v {
+        .Null => ba_imaging.stats.Crop.default()
+        .Str { value } => {
+            ba_imaging.stats.Crop.parse(value.clone()) catch { e => fail tm_mk_fail(e.message) }
+        }
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            let s = ""
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if i > 0u64 {
+                    s.push(",")
+                }
+                let f = match tm_json_as_f64_opt(xs[i].clone()) {
+                    .Some(x) => x
+                    .None => std.f64.NAN
+                }
+                s.push(tm_f64_display(f))
+                i += 1u64
+            }
+            ba_imaging.stats.Crop.parse(s) catch { e => fail tm_mk_fail(e.message) }
+        }
+        _ => fail tm_mk_fail("Invalid box")
+    }
+}
+
+priv fn tm_img_parse_options(p: std.json.Value) -> ba_imaging.stats.StatsOptions fails { tm_Fail } {
+    let crop = tm_img_crop_from(tm_jget(p.clone(), "box"))?
+    let luma_above: Option<f64> = match ba_edit.j_get(p.clone(), "luma_above") {
+        .Some(v) => tm_json_as_f64_opt(v)
+        .None => .None
+    }
+    let luma_below: Option<f64> = match ba_edit.j_get(p.clone(), "luma_below") {
+        .Some(v) => tm_json_as_f64_opt(v)
+        .None => .None
+    }
+    let mask_opt: Option<ba_imaging.stats.Mask> = match ba_edit.j_get(p.clone(), "mask") {
+        .Some(v) => match v.as_str() {
+            .Some(ms) => .Some(ba_imaging.stats.Mask.parse(ms) catch { e => fail tm_mk_fail(e.message) })
+            .None => .None
+        }
+        .None => .None
+    }
+    let layer_opt: Option<str> = match ba_edit.j_get(p.clone(), "layer") {
+        .Some(v) => match v {
+            .Null => .None
+            .Str { value } => {
+                if value.is_empty() {
+                    fail tm_mk_fail("layer expects a non-empty string")
+                }
+                .Some(value.clone())
+            }
+            _ => fail tm_mk_fail("layer expects a non-empty string")
+        }
+        .None => .None
+    }
+    ba_imaging.stats.StatsOptions {
+        crop: crop
+        luma_above: luma_above
+        luma_below: luma_below
+        mask: mask_opt
+        layer: layer_opt
+    }
+}
+
+priv fn tm_image_run(sub: u8, json_b: [u8]) -> Vec<u8>  needs { std.sys.Fs, std.sys.Env } fails { tm_Fail } {
+    let parsed = tm_parse_json(json_b)?
+    if sub == 4u8 {
+        return tm_img_expand_inputs(parsed)?
+    }
+    if !(parsed is .Object { .. }) {
+        fail tm_mk_fail("image parameters must be a JSON object")
+    }
+    match sub {
+        1u8 => tm_img_stats(parsed)?
+        2u8 => tm_img_diff(parsed)?
+        3u8 => tm_img_resize(parsed)?
+        _ => fail tm_mk_fail("unknown RT_IMAGE_OP subopcode ${sub}")
+    }
+}
+
+priv fn tm_img_expand_inputs(parsed: std.json.Value) -> Vec<u8>  needs { std.sys.Fs } fails { tm_Fail } {
+    let out = Vec.new<str>()
+    match parsed {
+        .Str { value } => {
+            let got = tm_img_expand(value.clone())?
+            for p in got {
+                out.push(p.clone())
+            }
+        }
+        .Object { .. } => {
+            let pat_opt = tm_json_str_field(parsed.clone(), "pattern")
+            if pat_opt is .Some(pattern) {
+                let got = tm_img_expand(pattern)?
+                for p in got {
+                    out.push(p.clone())
+                }
+            } else {
+                let list_opt: Option<Vec<std.json.Value>> = match ba_edit.j_get(parsed.clone(), "patterns") {
+                    .Some(v) => tm_json_array_opt(v)
+                    .None => .None
+                }
+                if list_opt is .Some(list) {
+                    for item in list {
+                        let pat = match item.as_str() {
+                            .Some(s) => s
+                            .None => fail tm_mk_fail("Expected image path")
+                        }
+                        let got = tm_img_expand(pat)?
+                        for p in got {
+                            out.push(p.clone())
+                        }
+                    }
+                } else {
+                    fail tm_mk_fail("Expected image path")
+                }
+            }
+        }
+        _ => fail tm_mk_fail("Expected image path")
+    }
+    let vals = Vec.with_capacity<std.json.Value>(out.len())
+    for p in out {
+        vals.push(ba_edit.j_str(p.clone()))
+    }
+    ba_edit.j_encode_bytes(ba_edit.j_arr(move vals))
+}
+
+priv fn tm_img_stats(p: std.json.Value) -> Vec<u8>  needs { std.sys.Fs, std.sys.Env } fails { tm_Fail } {
+    let options = tm_img_parse_options(p.clone())?
+    let files = Vec.new<str>()
+    let files_opt: Option<Vec<std.json.Value>> = match ba_edit.j_get(p.clone(), "files") {
+        .Some(v) => tm_json_array_opt(v)
+        .None => .None
+    }
+    let paths_opt: Option<Vec<std.json.Value>> = match ba_edit.j_get(p.clone(), "paths") {
+        .Some(v) => tm_json_array_opt(v)
+        .None => .None
+    }
+    let seq_opt = tm_json_str_field(p.clone(), "sequence")
+    let pat_opt = tm_json_str_field(p.clone(), "pattern")
+    let path_opt = tm_json_str_field(p.clone(), "path")
+    if files_opt is .Some(list) {
+        for item in list {
+            let raw = match item.as_str() {
+                .Some(s) => s
+                .None => fail tm_mk_fail("Expected image path")
+            }
+            files.push(tm_img_resolve_local(raw, true)?)
+        }
+    } else if paths_opt is .Some(list) {
+        for item in list {
+            let raw = match item.as_str() {
+                .Some(s) => s
+                .None => fail tm_mk_fail("Expected image path")
+            }
+            let path = tm_img_resolve_local(raw, true)?
+            let got = tm_img_expand(path)?
+            for fp in got {
+                files.push(fp.clone())
+            }
+        }
+    } else if seq_opt is .Some(seq) {
+        let path = tm_img_resolve_local(seq, true)?
+        let got = tm_img_expand(path)?
+        for fp in got {
+            files.push(fp.clone())
+        }
+    } else if pat_opt is .Some(pat) {
+        let path = tm_img_resolve_local(pat, true)?
+        let got = tm_img_expand(path)?
+        for fp in got {
+            files.push(fp.clone())
+        }
+    } else if path_opt is .Some(raw) {
+        let path = tm_img_resolve_local(raw, true)?
+        let do_expand = match tm_json_get_bool_field(p.clone(), "expand") {
+            .Some(b) => b
+            .None => false
+        }
+        if do_expand {
+            let got = tm_img_expand(path)?
+            for fp in got {
+                files.push(fp.clone())
+            }
+        } else {
+            files.push(path)
+        }
+    } else {
+        fail tm_mk_fail("Expected image path")
+    }
+    if files.is_empty() {
+        fail tm_mk_fail("No image")
+    }
+    let rows = tm_img_stats_rows(files, options)?
+    ba_edit.j_encode_bytes(ba_edit.j_arr(move rows))
+}
+
+priv fn tm_img_stats_rows(files: Vec<str>, options: ba_imaging.stats.StatsOptions) -> Vec<std.json.Value>  needs { std.sys.Fs } fails { tm_Fail } {
+    let rows = Vec.with_capacity<std.json.Value>(files.len())
+    let i: u64 = 0u64
+    while i < files.len() {
+        let path = files[i].clone()
+        let result = ba_imaging.stats.stats_file_serial(path.clone(), options) catch {
+            e => fail tm_mk_fail(e.message)
+        }
+        let row = ba_imaging.stats.Stats.to_json(result)
+        ba_edit.j_set(mut row, "path", ba_edit.j_str(path.clone()))
+        ba_edit.j_set(mut row, "space", ba_edit.j_str("srgb8"))
+        rows.push(ba_edit.j_sort_recursive(row))
+        i += 1u64
+    }
+    rows
+}
+
+priv fn tm_img_diff(p: std.json.Value) -> Vec<u8>  needs { std.sys.Fs, std.sys.Env } fails { tm_Fail } {
+    let options = tm_img_parse_options(p.clone())?
+    let threshold: u8 = match tm_json_as_u64_opt(tm_jget(p.clone(), "threshold")) {
+        .Some(n) => {
+            if n > 255u64 {
+                fail tm_mk_fail("threshold expects an integer in 0..255")
+            }
+            n.to_u8()
+        }
+        .None => 0u8
+    }
+    let files = Vec.new<str>()
+    let files_opt: Option<Vec<std.json.Value>> = match ba_edit.j_get(p.clone(), "files") {
+        .Some(v) => tm_json_array_opt(v)
+        .None => .None
+    }
+    if files_opt is .Some(list) {
+        for item in list {
+            let raw = match item.as_str() {
+                .Some(s) => s
+                .None => fail tm_mk_fail("Expected image path")
+            }
+            files.push(tm_img_resolve_local(raw, true)?)
+        }
+    } else if ba_edit.j_has(p.clone(), "sequence") {
+        if ba_edit.j_has(p.clone(), "a") || ba_edit.j_has(p.clone(), "b") {
+            fail tm_mk_fail("Pass either a and b, or sequence")
+        }
+        let raw = match tm_json_str_field(p.clone(), "sequence") {
+            .Some(s) => s
+            .None => fail tm_mk_fail("Expected image path")
+        }
+        let path = tm_img_resolve_local(raw, true)?
+        let got = tm_img_expand(path)?
+        for fp in got {
+            files.push(fp.clone())
+        }
+    } else {
+        let a_raw = match tm_json_str_field(p.clone(), "a") {
+            .Some(s) => s
+            .None => fail tm_mk_fail("Expected image path")
+        }
+        let b_raw = match tm_json_str_field(p.clone(), "b") {
+            .Some(s) => s
+            .None => fail tm_mk_fail("Expected image path")
+        }
+        let a = tm_img_resolve_local(a_raw, true)?
+        let b = tm_img_resolve_local(b_raw, true)?
+        let do_expand = match tm_json_get_bool_field(p.clone(), "expand") {
+            .Some(bb) => bb
+            .None => false
+        }
+        if do_expand {
+            let got_a = tm_img_expand(a)?
+            for fp in got_a {
+                files.push(fp.clone())
+            }
+            let got_b = tm_img_expand(b)?
+            for fp in got_b {
+                files.push(fp.clone())
+            }
+        } else {
+            files.push(a)
+            files.push(b)
+        }
+    }
+    if files.len() < 2u64 {
+        fail tm_mk_fail("sequence needs at least two images")
+    }
+    let rows = tm_img_diff_rows(files, options.crop, threshold, tm_clone_opt_str(options.layer))?
+    ba_edit.j_encode_bytes(ba_edit.j_arr(move rows))
+}
+
+priv fn tm_img_diff_rows(
+    files: Vec<str>,
+    crop: ba_imaging.stats.Crop,
+    threshold: u8,
+    layer: Option<str>
+) -> Vec<std.json.Value>  needs { std.sys.Fs } fails { tm_Fail } {
+    let rows = Vec.with_capacity<std.json.Value>(files.len() - 1u64)
+    let i: u64 = 1u64
+    while i < files.len() {
+        let pa = files[i - 1u64].clone()
+        let pb = files[i].clone()
+        let fa = ba_imaging.stats.DiffFrame.load_layer(pa.clone(), tm_clone_opt_str(layer)) catch {
+            e => fail tm_mk_fail(e.message)
+        }
+        let fb = ba_imaging.stats.DiffFrame.load_layer(pb.clone(), tm_clone_opt_str(layer)) catch {
+            e => fail tm_mk_fail(e.message)
+        }
+        let result = ba_imaging.stats.DiffFrame.compare(fa, fb, crop, threshold) catch {
+            e => fail tm_mk_fail("${pa} vs ${pb}: ${e.message}")
+        }
+        let row = ba_imaging.stats.Diff.to_json(result)
+        ba_edit.j_set(mut row, "a", ba_edit.j_str(pa.clone()))
+        ba_edit.j_set(mut row, "b", ba_edit.j_str(pb.clone()))
+        ba_edit.j_set(mut row, "space", ba_edit.j_str("srgb8"))
+        rows.push(ba_edit.j_sort_recursive(row))
+        i += 1u64
+    }
+    rows
+}
+
+priv fn tm_img_u32_opt(p: std.json.Value, key: str) -> Option<u32> fails { tm_Fail } {
+    match ba_edit.j_get(p, key) {
+        .None => .None
+        .Some(v) => match v {
+            .Null => .None
+            _ => match tm_json_as_u64_opt(v) {
+                .Some(n) => {
+                    if n > 4294967295u64 {
+                        fail tm_mk_fail("${key} expects a positive integer")
+                    }
+                    .Some(n.to_u32())
+                }
+                .None => fail tm_mk_fail("${key} expects a positive integer")
+            }
+        }
+    }
+}
+
+priv fn tm_img_resize(p: std.json.Value) -> Vec<u8>  needs { std.sys.Fs, std.sys.Env } fails { tm_Fail } {
+    let input_raw = match tm_json_str_field(p.clone(), "path") {
+        .Some(s) => s
+        .None => match tm_json_str_field(p.clone(), "input") {
+            .Some(s) => s
+            .None => match tm_json_str_field(p.clone(), "in") {
+                .Some(s) => s
+                .None => fail tm_mk_fail("Expected input path")
+            }
+        }
+    }
+    let output_raw = match tm_json_str_field(p.clone(), "out") {
+        .Some(s) => s
+        .None => match tm_json_str_field(p.clone(), "output") {
+            .Some(s) => s
+            .None => fail tm_mk_fail("Expected output path 'out'")
+        }
+    }
+    let input = tm_img_resolve_local(input_raw, false)?
+    let output = tm_img_resolve_local(output_raw, false)?
+    let layer: Option<str> = match ba_edit.j_get(p.clone(), "layer") {
+        .Some(v) => match v {
+            .Null => .None
+            .Str { value } => {
+                if value.is_empty() {
+                    fail tm_mk_fail("layer expects a non-empty string")
+                }
+                .Some(value.clone())
+            }
+            _ => fail tm_mk_fail("layer expects a non-empty string")
+        }
+        .None => .None
+    }
+    let max_edge = tm_img_u32_opt(p.clone(), "max_edge")?
+    let width = tm_img_u32_opt(p.clone(), "width")?
+    let height = tm_img_u32_opt(p.clone(), "height")?
+    let model = match tm_json_get_bool_field(p.clone(), "model") {
+        .Some(b) => b
+        .None => false
+    }
+    let modes = (if model { 1u32 } else { 0u32 })
+        + (if max_edge is .Some(_) { 1u32 } else { 0u32 })
+        + (if width is .Some(_) || height is .Some(_) { 1u32 } else { 0u32 })
+    if modes != 1u32 {
+        fail tm_mk_fail("resize requires exactly one of --model, --max-edge N, or --width W --height H")
+    }
+    let target = if model {
+        ba_imaging.ResizeTarget.Model
+    } else if max_edge is .Some(edge) {
+        if edge == 0u32 {
+            fail tm_mk_fail("max_edge must be at least 1")
+        }
+        ba_imaging.ResizeTarget.MaxEdge(edge)
+    } else {
+        match (width, height) {
+            (.Some(w), .Some(h)) => {
+                if !(w >= 1u32 && h >= 1u32) {
+                    fail tm_mk_fail("width and height must be at least 1")
+                }
+                ba_imaging.ResizeTarget.Exact { width: w, height: h }
+            }
+            _ => fail tm_mk_fail("pass both --width and --height together")
+        }
+    }
+    let resized = ba_imaging.resize_image_file(input.clone(), output.clone(), target, layer) catch {
+        e => fail tm_mk_fail(e.message)
+    }
+    let quality_val = match resized.quality {
+        .Some(q) => tm_j_num_u32(q.to_u32())
+        .None => ba_edit.j_null()
+    }
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+    pairs.push(("path", ba_edit.j_str(output.clone())))
+    pairs.push(("width", tm_j_num_u32(resized.width)))
+    pairs.push(("height", tm_j_num_u32(resized.height)))
+    pairs.push(("source_width", tm_j_num_u32(resized.source_width)))
+    pairs.push(("source_height", tm_j_num_u32(resized.source_height)))
+    pairs.push(("mime", ba_edit.j_str(resized.mime.clone())))
+    pairs.push(("bytes", tm_j_num_u64(resized.bytes.len())))
+    pairs.push(("quality", quality_val))
+    ba_edit.j_encode_bytes(ba_edit.j_obj_sorted(move pairs))
+}
+
+// ---------------------------------------------------------------------------
+// 54 RT_TEXTURE_OP
+// ---------------------------------------------------------------------------
+
+pub fn texture_op(payload: [u8]) -> (i32, Vec<u8>, str)
+    needs { std.sys.Fs, std.sys.Clock, ba_edit.EditOs, ba_core.CoreOs } {
+    if payload.len() == 0u64 {
+        return (-1i32, Vec.new<u8>(), "truncated u8")
+    }
+    let sub = payload[0u64]
+    let rest = payload[1u64..payload.len()]
+    let lp_res: Result<(Vec<u8>, u64), tm_Fail> = try tm_read_lp(rest)
+    let lp = match lp_res {
+        .Ok(v) => v
+        .Err(f) => { return (f.rc, Vec.new<u8>(), f.message) }
+    }
+    let json_b = lp.0
+    let run_res: Result<Vec<u8>, tm_Fail> = try tm_tex_run(sub, json_b.view_of())
+    match run_res {
+        .Ok(bytes) => (0i32, bytes, "")
+        .Err(f) => (1i32, tm_validation_error_json(f.message), "")
+    }
+}
+
+priv fn tm_tex_parse_f64(key: str, v: std.json.Value, context: str) -> f64 fails { tm_Fail } {
+    match v {
+        .Number { .. } => match tm_json_as_f64_opt(v) {
+            .Some(x) => x
+            .None => fail tm_mk_fail("invalid number")
+        }
+        .Str { value } => {
+            match tm_parse_f64_rust(value.clone()) {
+                .Ok(x) => x
+                .Err(e) => fail tm_mk_fail("${context}: ${e}")
+            }
+        }
+        _ => fail tm_mk_fail("invalid ${key}")
+    }
+}
+
+priv fn tm_tex_parse_size_value(value: std.json.Value, allow_rect: bool) -> ((u32, u32), bool) fails { tm_Fail } {
+    let raw = match value {
+        .Str { value } => value.clone()
+        .Number { value } => value.text.clone()
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            if xs.len() == 2u64 && allow_rect {
+                let w = match tm_json_as_u64_opt(xs[0].clone()) {
+                    .Some(n) => {
+                        if n > 4294967295u64 {
+                            fail tm_mk_fail("invalid --size width")
+                        }
+                        n.to_u32()
+                    }
+                    .None => fail tm_mk_fail("invalid --size width")
+                }
+                let h = match tm_json_as_u64_opt(xs[1].clone()) {
+                    .Some(n) => {
+                        if n > 4294967295u64 {
+                            fail tm_mk_fail("invalid --size height")
+                        }
+                        n.to_u32()
+                    }
+                    .None => fail tm_mk_fail("invalid --size height")
+                }
+                return (((w, h), true))
+            }
+            fail tm_mk_fail("invalid --size")
+        }
+        _ => fail tm_mk_fail("invalid --size")
+    }
+    if tm_split_once_x(raw.clone()) is .Some(pair) {
+        if !allow_rect {
+            fail tm_mk_fail("project --size expects a single integer")
+        }
+        let w = match tm_parse_u32_rust(pair.0) {
+            .Ok(n) => n
+            .Err(e) => fail tm_mk_fail("invalid --size width: ${e}")
+        }
+        let h = match tm_parse_u32_rust(pair.1) {
+            .Ok(n) => n
+            .Err(e) => fail tm_mk_fail("invalid --size height: ${e}")
+        }
+        return (((w, h), true))
+    }
+    let n = match tm_parse_u32_rust(raw) {
+        .Ok(n) => n
+        .Err(e) => fail tm_mk_fail("invalid --size: ${e}")
+    }
+    (((n, n), false))
+}
+
+priv fn tm_tex_parse_period_value(value: std.json.Value) -> ba_imaging.texture.PeriodHint fails { tm_Fail } {
+    if value is .Str { value: raw } {
+        if std.text.eq_ignore_ascii_case(raw, "auto") {
+            return ba_imaging.texture.PeriodHint.Auto
+        }
+        let px = 0.0f64
+        let py = 0.0f64
+        if tm_split_once_x(raw.clone()) is .Some(pair) {
+            px = match tm_parse_f64_rust(pair.0) {
+                .Ok(v) => v
+                .Err(e) => fail tm_mk_fail("invalid --period width: ${e}")
+            }
+            py = match tm_parse_f64_rust(pair.1) {
+                .Ok(v) => v
+                .Err(e) => fail tm_mk_fail("invalid --period height: ${e}")
+            }
+        } else {
+            let n = match tm_parse_f64_rust(raw.clone()) {
+                .Ok(v) => v
+                .Err(e) => fail tm_mk_fail("invalid --period: ${e}")
+            }
+            px = n
+            py = n
+        }
+        let ok = std.f64.is_finite(px) && std.f64.is_finite(py)
+            && px >= 2.0f64 && px <= 4096.0f64
+            && py >= 2.0f64 && py <= 4096.0f64
+        if !ok {
+            fail tm_mk_fail("--period values must be in 2..=4096")
+        }
+        return ba_imaging.texture.PeriodHint.Fixed([px, py])
+    }
+    let px = 0.0f64
+    let py = 0.0f64
+    match value {
+        .Number { .. } => {
+            let n = match tm_json_as_f64_opt(value) {
+                .Some(v) => v
+                .None => fail tm_mk_fail("invalid --period")
+            }
+            px = n
+            py = n
+        }
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            if xs.len() != 2u64 {
+                fail tm_mk_fail("invalid --period")
+            }
+            px = match tm_json_as_f64_opt(xs[0].clone()) {
+                .Some(v) => v
+                .None => fail tm_mk_fail("invalid --period width")
+            }
+            py = match tm_json_as_f64_opt(xs[1].clone()) {
+                .Some(v) => v
+                .None => fail tm_mk_fail("invalid --period height")
+            }
+        }
+        _ => fail tm_mk_fail("invalid --period")
+    }
+    let ok = std.f64.is_finite(px) && std.f64.is_finite(py)
+        && px >= 2.0f64 && px <= 4096.0f64
+        && py >= 2.0f64 && py <= 4096.0f64
+    if !ok {
+        fail tm_mk_fail("--period values must be in 2..=4096")
+    }
+    ba_imaging.texture.PeriodHint.Fixed([px, py])
+}
+
+priv fn tm_tex_parse_scale_points(v: std.json.Value) -> Vec<f64> fails { tm_Fail } {
+    let out = Vec.new<f64>()
+    match v {
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            let i: u64 = 0u64
+            while i < xs.len() {
+                match tm_json_as_f64_opt(xs[i].clone()) {
+                    .Some(x) => out.push(x)
+                    .None => fail tm_mk_fail("invalid --scale-points")
+                }
+                i += 1u64
+            }
+        }
+        .Str { value } => {
+            let parts = std.text.split(value, ",")
+            for part in parts {
+                match tm_parse_f64_rust(part.clone()) {
+                    .Ok(x) => out.push(x)
+                    .Err(e) => fail tm_mk_fail("invalid --scale-points: ${e}")
+                }
+            }
+        }
+        _ => fail tm_mk_fail("invalid --scale-points")
+    }
+    out
+}
+
+priv fn tm_tex_parse_coords(v: std.json.Value, flag: str) -> Vec<f64> fails { tm_Fail } {
+    let out = Vec.new<f64>()
+    match v {
+        .List { items } => {
+            let xs = std.buf.view_of(items)
+            let i: u64 = 0u64
+            while i < xs.len() {
+                match tm_json_as_f64_opt(xs[i].clone()) {
+                    .Some(x) => out.push(x)
+                    .None => fail tm_mk_fail("invalid coordinates")
+                }
+                i += 1u64
+            }
+        }
+        .Str { value } => {
+            let parts = std.text.split(value, ",")
+            for part in parts {
+                match tm_parse_f64_rust(part.clone()) {
+                    .Ok(x) => out.push(x)
+                    .Err(e) => fail tm_mk_fail(e)
+                }
+            }
+        }
+        _ => fail tm_mk_fail("invalid ${flag} coordinates")
+    }
+    out
+}
+
+priv fn tm_tex_run(sub: u8, json_b: [u8]) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, ba_edit.EditOs, ba_core.CoreOs } fails { tm_Fail } {
+    let parsed = tm_parse_json(json_b)?
+    if !(parsed is .Object { .. }) {
+        fail tm_mk_fail("texture parameters must be a JSON object")
+    }
+    let op = match sub {
+        1u8 => "project".clone()
+        2u8 => "extract".clone()
+        3u8 => {
+            let op_val: Option<std.json.Value> = match ba_edit.j_get(parsed.clone(), "operation") {
+                .Some(v) => .Some(v)
+                .None => ba_edit.j_get(parsed.clone(), "op")
+            }
+            let op_name: Option<str> = match op_val {
+                .Some(v) => v.as_str()
+                .None => .None
+            }
+            match op_name {
+                .None => "delight".clone()
+                .Some(s) => if s == "delight" || s == "bake_maps" {
+                    "delight".clone()
+                } else {
+                    fail tm_mk_fail("unknown texture operation '${s}'")
+                }
+            }
+        }
+        _ => fail tm_mk_fail("unknown RT_TEXTURE_OP subopcode ${sub}")
+    }
+    tm_tex_execute(op, parsed)?
+}
+
+priv fn tm_tex_get_str(p: std.json.Value, key: str) -> Option<str> {
+    tm_json_str_field(p, key)
+}
+
+priv struct tm_PubEntry {
+    tmp: str
+    dest: str
+    backup: Option<str>
+}
+
+priv fn tm_publish(dir: str, maps: Vec<(str, Vec<u8>)>) -> Result<(), str>
+    needs { std.sys.Fs, ba_edit.EditOs, ba_core.CoreOs } {
+    let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir.clone())
+    match mk {
+        .Ok(_) => {}
+        .Err(e) => return .Err(tm_io_text(e.kind))
+    }
+    let stage_res: Result<str, ba_edit.Error> = try ba_edit.os_mkdtemp(dir.clone(), ".tmp-")
+    let stage = match stage_res {
+        .Ok(s) => s
+        .Err(e) => return .Err(e.message)
+    }
+    let keep = false
+    let res = tm_publish_stage(dir, stage.clone(), maps, mut keep)
+    if !keep {
+        tm_remove_tree_quiet(stage)
+    }
+    res
+}
+
+priv fn tm_publish_stage(
+    dir: str,
+    stage: str,
+    maps: Vec<(str, Vec<u8>)>,
+    mut keep: bool
+) -> Result<(), str> needs { std.sys.Fs, ba_core.CoreOs } {
+    let entries = Vec.new<tm_PubEntry>()
+    let i: u64 = 0u64
+    while i < maps.len() {
+        let name = maps[i].0.clone()
+        let dest = tm_join(dir.clone(), name.clone())
+        let tmp = tm_join(stage.clone(), name.clone())
+        let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write(tmp.clone(), maps[i].1.clone())
+        match wr {
+            .Ok(_) => {}
+            .Err(e) => return .Err(tm_io_text(e.kind))
+        }
+        let backup: Option<str> = .None
+        let meta_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(dest.clone())
+        match meta_res {
+            .Ok(meta) => {
+                if !(meta.kind is .File) {
+                    return .Err("${dest} is not a regular file")
+                }
+                let old = tm_join(stage.clone(), "${name}.old")
+                let cp: Result<u64, std.sys.IoError> = try std.sys.Fs.copy_file(dest.clone(), old.clone())
+                match cp {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(tm_io_text(e.kind))
+                }
+                backup = .Some(old)
+            }
+            .Err(e) => {
+                if e.kind is .NotFound {
+                    backup = .None
+                } else {
+                    return .Err(tm_io_text(e.kind))
+                }
+            }
+        }
+        entries.push(tm_PubEntry { tmp: tmp, dest: dest, backup: backup })
+        i += 1u64
+    }
+    let idx: u64 = 0u64
+    while idx < entries.len() {
+        let e = entries[idx]
+        let rf: Result<(), ba_core.Error> = ba_core.engine_abi.replace_file(e.tmp.clone(), e.dest.clone())
+        match rf {
+            .Ok(_) => {}
+            .Err(err) => {
+                let failures = Vec.new<str>()
+                let k = idx
+                while k > 0u64 {
+                    k -= 1u64
+                    let pe = entries[k]
+                    match pe.backup {
+                        .Some(old) => {
+                            let rr: Result<(), ba_core.Error> = ba_core.engine_abi.replace_file(old.clone(), pe.dest.clone())
+                            match rr {
+                                .Ok(_) => {}
+                                .Err(re) => failures.push("${pe.dest}: ${re.message}")
+                            }
+                        }
+                        .None => {
+                            let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove(pe.dest.clone())
+                            match rm {
+                                .Ok(_) => {}
+                                .Err(re) => failures.push("${pe.dest}: ${tm_io_text(re.kind)}")
+                            }
+                        }
+                    }
+                }
+                if failures.len() > 0u64 {
+                    keep = true
+                    let arr = Vec.with_capacity<std.json.Value>(failures.len())
+                    for f in failures {
+                        arr.push(ba_edit.j_str(f.clone()))
+                    }
+                    let dbg = std.Vec.into_str_lossy(ba_edit.j_encode_bytes(ba_edit.j_arr(move arr)))
+                    return .Err("${err.message}; rollback incomplete: ${dbg}; backups in ${stage}")
+                }
+                return .Err(err.message)
+            }
+        }
+        idx += 1u64
+    }
+    .Ok(())
+}
+
+priv fn tm_tex_execute(op: str, p: std.json.Value) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, ba_edit.EditOs, ba_core.CoreOs } fails { tm_Fail } {
+    let start_ns = std.sys.Clock.now()
+    let src_raw: Option<str> = match tm_tex_get_str(p.clone(), "src") {
+        .Some(s) => .Some(s)
+        .None => match tm_tex_get_str(p.clone(), "input") {
+            .Some(s) => .Some(s)
+            .None => match tm_tex_get_str(p.clone(), "image") {
+                .Some(s) => .Some(s)
+                .None => tm_tex_get_str(p.clone(), "mesh")
+            }
+        }
+    }
+    let out_raw = tm_tex_get_str(p.clone(), "out")
+    let out_raw2: Option<str> = if out_raw is .Some(s) {
+        out_raw
+    } else {
+        tm_tex_get_str(p.clone(), "output")
+    }
+    let pbr_out_raw = tm_tex_get_str(p.clone(), "pbr_out")
+    if out_raw2 is .Some(_) && pbr_out_raw is .Some(_) {
+        fail tm_mk_fail("supply one output directory")
+    }
+    let dir_raw: Option<str> = if out_raw2 is .Some(s) {
+        out_raw2
+    } else {
+        pbr_out_raw
+    }
+    let pbr0 = match tm_json_get_bool_field(p.clone(), "pbr") {
+        .Some(b) => b
+        .None => false
+    }
+    let pbr = pbr0 || pbr_out_raw is .Some(_)
+    let light0 = op == "delight"
+    let light1 = match tm_json_get_bool_field(p.clone(), "delight") {
+        .Some(b) => b
+        .None => light0
+    }
+    let lighting = match tm_json_get_bool_field(p.clone(), "lighting") {
+        .Some(b) => b
+        .None => light1
+    }
+    let settings = ba_imaging.texture.Lighting.default()
+    let strength_v: Option<std.json.Value> = match ba_edit.j_get(p.clone(), "strength") {
+        .Some(v) => if v.is_null() { .None } else { .Some(v) }
+        .None => .None
+    }
+    let spec_v: Option<std.json.Value> = match ba_edit.j_get(p.clone(), "specular_suppress") {
+        .Some(v) => if v.is_null() { .None } else { .Some(v) }
+        .None => .None
+    }
+    let explicit_light_controls = strength_v is .Some(_) || spec_v is .Some(_)
+    if strength_v is .Some(sv) {
+        let f = tm_tex_parse_f64("strength", sv, "invalid --strength")?
+        if !(f >= 0.0f64 && f <= 1.0f64) {
+            fail tm_mk_fail("expected --strength in 0..1")
+        }
+        settings.strength = f.to_f32()
+    }
+    if spec_v is .Some(sv) {
+        let f = tm_tex_parse_f64("specular_suppress", sv, "invalid --specular-suppress")?
+        if !(f >= 0.0f64 && f <= 1.0f64) {
+            fail tm_mk_fail("expected --specular-suppress in 0..1")
+        }
+        settings.specular_suppress = f.to_f32()
+    }
+    let default_size: u32 = if op == "project" { 2048u32 } else { 1024u32 }
+    let size_w = default_size
+    let size_h = default_size
+    let explicit_rect = false
+    let size_v: Option<std.json.Value> = match ba_edit.j_get(p.clone(), "size") {
+        .Some(v) => if v.is_null() { .None } else { .Some(v) }
+        .None => .None
+    }
+    if size_v is .Some(sv) {
+        let parsed_size = tm_tex_parse_size_value(sv, op == "extract")?
+        size_w = parsed_size.0.0
+        size_h = parsed_size.0.1
+        explicit_rect = parsed_size.1
+    }
+    let keep_aspect = match tm_json_get_bool_field(p.clone(), "keep_aspect") {
+        .Some(b) => b
+        .None => false
+    }
+    let tile0 = match tm_json_get_bool_field(p.clone(), "tileable") {
+        .Some(b) => b
+        .None => false
+    }
+    let tile1 = match tm_json_get_bool_field(p.clone(), "tile") {
+        .Some(b) => b
+        .None => false
+    }
+    let tile = tile0 || tile1
+    let period: Option<ba_imaging.texture.PeriodHint> = match ba_edit.j_get(p.clone(), "period") {
+        .Some(v) => if v.is_null() { .None } else { .Some(tm_tex_parse_period_value(v)?) }
+        .None => .None
+    }
+    let meters_per_px: Option<f64> = .None
+    let mpp_v: Option<std.json.Value> = match ba_edit.j_get(p.clone(), "meters_per_px") {
+        .Some(v) => if v.is_null() { .None } else { .Some(v) }
+        .None => .None
+    }
+    if mpp_v is .Some(mv) {
+        let m = tm_tex_parse_f64("meters_per_px", mv, "invalid --meters-per-px")?
+        if !(std.f64.is_finite(m) && m > 0.0f64) {
+            fail tm_mk_fail("--meters-per-px must be > 0")
+        }
+        meters_per_px = .Some(m)
+    }
+    let sp_v: Option<std.json.Value> = match ba_edit.j_get(p.clone(), "scale_points") {
+        .Some(v) => if v.is_null() { .None } else { .Some(v) }
+        .None => .None
+    }
+    if sp_v is .Some(sv) {
+        if meters_per_px is .Some(_) {
+            fail tm_mk_fail("supply at most one of --meters-per-px or --scale-points")
+        }
+        let vals = tm_tex_parse_scale_points(sv)?
+        if vals.len() != 5u64 {
+            fail tm_mk_fail("expected --scale-points x1,y1,x2,y2,meters")
+        }
+        let x1 = vals[0]
+        let y1 = vals[1]
+        let x2 = vals[2]
+        let y2 = vals[3]
+        let meters = vals[4]
+        let all_finite = std.f64.is_finite(x1) && std.f64.is_finite(y1)
+            && std.f64.is_finite(x2) && std.f64.is_finite(y2)
+            && std.f64.is_finite(meters)
+        if !(all_finite && meters > 0.0f64) {
+            fail tm_mk_fail("--scale-points values must be finite and meters > 0")
+        }
+        let dist = std.f64.hypot(x2 - x1, y2 - y1)
+        if !(std.f64.is_finite(dist) && dist > 1e-6f64) {
+            fail tm_mk_fail("--scale-points endpoints must be distinct finite points")
+        }
+        let mpp = meters / dist
+        if !(std.f64.is_finite(mpp) && mpp > 0.0f64) {
+            fail tm_mk_fail("--scale-points physical scale out of finite range")
+        }
+        meters_per_px = .Some(mpp)
+    }
+    let quad_v: Option<std.json.Value> = match ba_edit.j_get(p.clone(), "quad") {
+        .Some(v) => if v.is_null() { .None } else { .Some(v) }
+        .None => .None
+    }
+    let box_v: Option<std.json.Value> = match ba_edit.j_get(p.clone(), "box") {
+        .Some(v) => if v.is_null() { .None } else { .Some(v) }
+        .None => .None
+    }
+    if quad_v is .Some(_) && box_v is .Some(_) {
+        fail tm_mk_fail("choose one box or quad")
+    }
+    let reg_opt: Option<ba_imaging.texture.Region> = .None
+    let flag = ""
+    let reg_v: Option<std.json.Value> = .None
+    if quad_v is .Some(v) {
+        flag = "--quad".clone()
+        reg_v = .Some(v)
+    } else if box_v is .Some(v) {
+        flag = "--box".clone()
+        reg_v = .Some(v)
+    }
+    if reg_v is .Some(rv) {
+        let coords = tm_tex_parse_coords(rv, flag.clone())?
+        let all_finite = true
+        let ci: u64 = 0u64
+        while ci < coords.len() {
+            if !std.f64.is_finite(coords[ci]) {
+                all_finite = false
+            }
+            ci += 1u64
+        }
+        if !all_finite {
+            fail tm_mk_fail("invalid ${flag} coordinates")
+        }
+        if flag == "--quad" {
+            if coords.len() != 8u64 {
+                fail tm_mk_fail("invalid --quad coordinates")
+            }
+            reg_opt = .Some(ba_imaging.texture.Region.Quad([
+                [coords[0], coords[1]],
+                [coords[2], coords[3]],
+                [coords[4], coords[5]],
+                [coords[6], coords[7]]
+            ]))
+        } else {
+            if coords.len() != 4u64 {
+                fail tm_mk_fail("invalid --box coordinates")
+            }
+            reg_opt = .Some(ba_imaging.texture.Region.Box([
+                coords[0], coords[1], coords[2], coords[3]
+            ]))
+        }
+    }
+    let views = tm_tex_get_str(p.clone(), "views")
+    let material = tm_tex_get_str(p.clone(), "material")
+    let mask = tm_tex_get_str(p.clone(), "mask")
+    let gutter: u32 = 12u32
+    let gutter_v: Option<std.json.Value> = match ba_edit.j_get(p.clone(), "gutter") {
+        .Some(v) => if v.is_null() { .None } else { .Some(v) }
+        .None => .None
+    }
+    if gutter_v is .Some(gv) {
+        match gv {
+            .Number { .. } => {
+                let n = match tm_json_as_u64_opt(gv) {
+                    .Some(x) => x
+                    .None => fail tm_mk_fail("invalid --gutter")
+                }
+                if n > 4294967295u64 {
+                    fail tm_mk_fail("invalid --gutter")
+                }
+                gutter = n.to_u32()
+            }
+            .Str { value } => {
+                match tm_parse_u32_rust(value.clone()) {
+                    .Ok(n) => gutter = n
+                    .Err(e) => fail tm_mk_fail("invalid --gutter: ${e}")
+                }
+            }
+            _ => fail tm_mk_fail("invalid --gutter")
+        }
+    }
+    if !(lighting || !explicit_light_controls) {
+        fail tm_mk_fail("lighting controls require --delight")
+    }
+    if keep_aspect && explicit_rect {
+        fail tm_mk_fail("--keep-aspect cannot be combined with explicit WxH --size")
+    }
+    if period is .Some(_) && !tile {
+        fail tm_mk_fail("--period requires --tileable")
+    }
+    let dir_val = match dir_raw {
+        .Some(s) => s
+        .None => fail tm_mk_fail("expected --out DIR or --pbr-out DIR")
+    }
+    let src_val = match src_raw {
+        .Some(s) => s
+        .None => fail tm_mk_fail("expected input path")
+    }
+    let receipt: std.json.Value = std.json.object().finish()
+    ba_edit.j_set(mut receipt, "operation", ba_edit.j_str(op.clone()))
+    ba_edit.j_set(mut receipt, "output", ba_edit.j_str(dir_val.clone()))
+    let coverage: Option<ba_imaging.texture.GrayImage> = .None
+    let image: ba_imaging.RgbaImage = if op == "project" {
+        let mesh = ba_imaging.texture.Mesh.load(src_val.clone(), material) catch {
+            e => fail tm_mk_fail(e.message)
+        }
+        let views_s = match views {
+            .Some(s) => s
+            .None => fail tm_mk_fail("expected --views")
+        }
+        let lighting_opt: Option<ba_imaging.texture.Lighting> = if lighting { .Some(settings) } else { .None }
+        let projection = ba_imaging.texture.project(mesh, views_s, size_w, mask, lighting_opt, gutter) catch {
+            e => fail tm_mk_fail(e.message)
+        }
+        ba_edit.j_set(mut receipt, "coverage_pct", tm_j_num_f64(projection.coverage_pct))
+        ba_edit.j_set(mut receipt, "seam_mae", tm_j_opt_f64(projection.seam_mae))
+        coverage = .Some(projection.coverage)
+        projection.albedo
+    } else {
+        let decoded = ba_imaging.texture.load_oriented(src_val.clone()) catch {
+            e => fail tm_mk_fail(e.message)
+        }
+        let img_dims = tm_j_arr2_u32(decoded.image.width, decoded.image.height)
+        ba_edit.j_set(mut receipt, "source_size", img_dims)
+        ba_edit.j_set(mut receipt, "exif_orientation", tm_j_num_u32(decoded.exif_orientation.to_u32()))
+        let img0 = decoded.image
+        if op == "extract" {
+            let reg_s = match reg_opt {
+                .Some(r) => r
+                .None => fail tm_mk_fail("expected --quad or --box")
+            }
+            let ex = ba_imaging.texture.extract_region(img0, reg_s, (size_w, size_h), keep_aspect) catch {
+                e => fail tm_mk_fail(e.message)
+            }
+            let extracted = ex.0
+            let metrics = ex.1
+            let phint = match period {
+                .Some(ph) => ph
+                .None => ba_imaging.texture.PeriodHint.default()
+            }
+            if tile {
+                ba_imaging.texture.validate_period(phint, (extracted.width, extracted.height)) catch {
+                    e => fail tm_mk_fail(e.message)
+                }
+            }
+            let img_e = extracted
+            if lighting {
+                ba_imaging.texture.delight(mut img_e, settings)
+            }
+            let span_scale: [f64; 2] = if tile {
+                let tm = ba_imaging.texture.tile_with(mut img_e, phint)
+                ba_edit.j_set(mut receipt, "seam_mae", tm_j_num_f64(tm.seam_mae))
+                tm.span_scale
+            } else {
+                [1.0f64, 1.0f64]
+            }
+            let mean = ba_imaging.texture.mean_srgb(img_e)
+            ba_edit.j_set(mut receipt, "mean_srgb", tm_j_arr3_f64(mean[0], mean[1], mean[2]))
+            let px0 = metrics.source_px_per_texel[0] * span_scale[0]
+            let px1 = metrics.source_px_per_texel[1] * span_scale[1]
+            ba_edit.j_set(mut receipt, "source_px_per_texel", tm_j_arr2_f64(px0, px1))
+            if meters_per_px is .Some(mpp) {
+                let w_m = metrics.source_span[0] * span_scale[0] * mpp
+                let h_m = metrics.source_span[1] * span_scale[1] * mpp
+                let ok = std.f64.is_finite(w_m) && w_m > 0.0f64
+                    && std.f64.is_finite(h_m) && h_m > 0.0f64
+                if !ok {
+                    fail tm_mk_fail("tile_size_m out of finite positive range")
+                }
+                ba_edit.j_set(mut receipt, "tile_size_m", tm_j_arr2_f64(w_m, h_m))
+            }
+            img_e
+        } else {
+            let img_x = img0
+            if lighting {
+                ba_imaging.texture.delight(mut img_x, settings)
+            }
+            img_x
+        }
+    }
+    ba_edit.j_set(mut receipt, "size", tm_j_arr2_u32(image.width, image.height))
+    let maps = ba_imaging.texture.png_maps(image, coverage, pbr, tile) catch {
+        e => fail tm_mk_fail(e.message)
+    }
+    let names = Vec.with_capacity<std.json.Value>(maps.len())
+    let mi: u64 = 0u64
+    while mi < maps.len() {
+        names.push(ba_edit.j_str(maps[mi].0.clone()))
+        mi += 1u64
+    }
+    let pub_res = tm_publish(dir_val.clone(), maps)
+    match pub_res {
+        .Ok(_) => {}
+        .Err(msg) => fail tm_mk_fail(msg)
+    }
+    ba_edit.j_set(mut receipt, "maps", ba_edit.j_arr(move names))
+    let elapsed = std.sys.Clock.now() - start_ns
+    let wall_ms = elapsed.to_f64() / 1000000.0f64
+    ba_edit.j_set(mut receipt, "wall_ms", tm_j_num_f64(wall_ms))
+    ba_edit.j_encode_bytes(ba_edit.j_sort_recursive(receipt))
+}
+
+// ---------------------------------------------------------------------------
+// 58 RT_EXT_GUIDE_OP
+// ---------------------------------------------------------------------------
+
+pub fn ext_guide_op(payload: [u8]) -> (i32, Vec<u8>, str) needs { std.sys.Fs, std.sys.Env } {
+    if payload.len() == 0u64 {
+        return (-1i32, Vec.new<u8>(), "truncated u8")
+    }
+    let sub = payload[0u64]
+    let rest = payload[1u64..payload.len()]
+    let res: Result<Vec<u8>, tm_Fail> = try tm_guide_run(sub, rest)
+    match res {
+        .Ok(out) => (0i32, out, "")
+        .Err(f) => (f.rc, Vec.new<u8>(), f.message)
+    }
+}
+
+priv fn tm_guide_run(sub: u8, rest: [u8]) -> Vec<u8>  needs { std.sys.Fs, std.sys.Env } fails { tm_Fail } {
+    match sub {
+        1u8 => tm_guide_discover(rest)?
+        2u8 => tm_guide_read_topic(rest)?
+        3u8 => tm_guide_search(rest)?
+        _ => fail tm_mk_fail_rc(-1i32, "unknown RT_EXT_GUIDE_OP subopcode ${sub}")
+    }
+}
+
+priv fn tm_guide_cwd(cwd_raw: str) -> Option<str> needs { std.sys.Fs } {
+    if std.text.trim(cwd_raw.clone()).is_empty() {
+        return tm_current_dir_opt()
+    }
+    .Some(cwd_raw.clone())
+}
+
+priv fn tm_guide_read_to_string(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let r: Result<str, str> = try { .Ok(std.sys.Fs.read_text(path.clone())?) } catch {
+        std.sys.IoError { kind, .. } => .Err(tm_io_text(kind))
+        _ => .Err("stream did not contain valid UTF-8")
+    }
+    r
+}
+
+priv fn tm_clone_guide(g: ba_ext.ExtensionGuide) -> ba_ext.ExtensionGuide {
+    let subs = Vec.with_capacity<ba_ext.ExtensionSubGuide>(g.subguides.len())
+    let i: u64 = 0u64
+    while i < g.subguides.len() {
+        let s = g.subguides[i]
+        subs.push(ba_ext.ExtensionSubGuide { topic: s.topic.clone(), path: s.path.clone() })
+        i += 1u64
+    }
+    ba_ext.ExtensionGuide {
+        id: g.id.clone()
+        dir_name: g.dir_name.clone()
+        summary: g.summary.clone()
+        root_dir: g.root_dir.clone()
+        path: g.path.clone()
+        subguides: subs
+    }
+}
+
+priv fn tm_guide_discover(rest: [u8]) -> Vec<u8>  needs { std.sys.Fs, std.sys.Env } fails { tm_Fail } {
+    let cwd_raw = ""
+    if !rest.is_empty() {
+        let lp = tm_read_lp(rest)?
+        cwd_raw = tm_utf8(lp.0.view_of(), -1i32)?
+    }
+    let cwd = tm_guide_cwd(cwd_raw)
+    let empty = Vec.new<str>()
+    let guides = ba_ext.discover_guides(empty.view_of(), cwd)
+    let arr = Vec.with_capacity<std.json.Value>(guides.len())
+    let i: u64 = 0u64
+    while i < guides.len() {
+        let g = guides[i]
+        let subs_arr = Vec.with_capacity<std.json.Value>(g.subguides.len())
+        let j: u64 = 0u64
+        while j < g.subguides.len() {
+            let s = g.subguides[j]
+            let spairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            spairs.push(("topic", ba_edit.j_str(s.topic.clone())))
+            spairs.push(("path", ba_edit.j_str(s.path.clone())))
+            subs_arr.push(ba_edit.j_obj_sorted(move spairs))
+            j += 1u64
+        }
+        let gpairs = Vec.with_capacity<(str, std.json.Value)>(6u64)
+        gpairs.push(("id", ba_edit.j_str(g.id.clone())))
+        gpairs.push(("dir_name", ba_edit.j_str(g.dir_name.clone())))
+        gpairs.push(("summary", ba_edit.j_str(g.summary.clone())))
+        gpairs.push(("root_dir", ba_edit.j_str(g.root_dir.clone())))
+        gpairs.push(("path", ba_edit.j_str(g.path.clone())))
+        gpairs.push(("subguides", ba_edit.j_arr(move subs_arr)))
+        arr.push(ba_edit.j_obj_sorted(move gpairs))
+        i += 1u64
+    }
+    ba_edit.j_encode_bytes(ba_edit.j_arr(move arr))
+}
+
+priv fn tm_guide_render_root(guide: ba_ext.ExtensionGuide) -> str  needs { std.sys.Fs } fails { tm_Fail } {
+    let body_res = tm_guide_read_to_string(guide.path.clone())
+    let body = match body_res {
+        .Ok(t) => t
+        .Err(e) => fail tm_mk_fail_rc(
+            2i32,
+            "Failed to read guide for extension '${guide.id}' at ${guide.path}: ${e}"
+        )
+    }
+    let out = "Extension directory: ${guide.root_dir}\n\n${body}"
+    let topics = ba_ext.guide_topic_names(tm_clone_guide(guide), body.clone())
+    if !topics.is_empty() {
+        if !out.ends_with("\n") {
+            out.push("\n")
+        }
+        let joined = std.text.join(topics, ", ")
+        out.push("\nTopics (run: ba guide ${guide.id} <topic>): ${joined}\n")
+    }
+    out
+}
+
+priv fn tm_guide_render_topic(guide: ba_ext.ExtensionGuide, topic: str) -> str  needs { std.sys.Fs } fails { tm_Fail } {
+    let trimmed = std.text.trim(topic)
+    if std.text.eq_ignore_ascii_case(trimmed.clone(), "all") {
+        let body_res = tm_guide_read_to_string(guide.path.clone())
+        let body = match body_res {
+            .Ok(t) => t
+            .Err(e) => fail tm_mk_fail_rc(
+                2i32,
+                "Failed to read guide for extension '${guide.id}' at ${guide.path}: ${e}"
+            )
+        }
+        let out = "Extension directory: ${guide.root_dir}\n\n${body}"
+        let si: u64 = 0u64
+        while si < guide.subguides.len() {
+            let sub = guide.subguides[si]
+            let sub_res = tm_guide_read_to_string(sub.path.clone())
+            let sub_body = match sub_res {
+                .Ok(t) => t
+                .Err(e) => fail tm_mk_fail_rc(
+                    2i32,
+                    "Failed to read guide for extension '${guide.id}' at ${sub.path}: ${e}"
+                )
+            }
+            if !out.ends_with("\n") {
+                out.push("\n")
+            }
+            out.push("\n")
+            out.push(sub_body)
+            si += 1u64
+        }
+        return out
+    }
+    let sub_opt = ba_ext.find_subguide(tm_clone_guide(guide), trimmed.clone())
+    if sub_opt is .Some(sub) {
+        let sub_res = tm_guide_read_to_string(sub.path.clone())
+        match sub_res {
+            .Ok(t) => return t
+            .Err(e) => fail tm_mk_fail_rc(
+                2i32,
+                "Failed to read guide for extension '${guide.id}' at ${sub.path}: ${e}"
+            )
+        }
+    }
+    let body_res = tm_guide_read_to_string(guide.path.clone())
+    let body = match body_res {
+        .Ok(t) => t
+        .Err(e) => fail tm_mk_fail_rc(
+            2i32,
+            "Failed to read guide for extension '${guide.id}' at ${guide.path}: ${e}"
+        )
+    }
+    let section_opt = ba_ext.find_guide_section(body.clone(), trimmed.clone())
+    if section_opt is .Some(section) {
+        return section
+    }
+    let valid = ba_ext.guide_topic_names(tm_clone_guide(guide), body.clone())
+    let hint = if valid.is_empty() {
+        "Extension '${guide.id}' has no sub-topics. Run: ba guide ${guide.id}."
+    } else {
+        let joined = std.text.join(valid, ", ")
+        "Valid topics for ${guide.id}: ${joined} (or all). Run: ba guide ${guide.id} <topic>."
+    }
+    fail tm_mk_fail_rc(
+        1i32,
+        "extension '${guide.id}' has no guide topic '${trimmed}' | fix: ${hint}"
+    )
+}
+
+priv fn tm_guide_read_topic(rest: [u8]) -> Vec<u8>  needs { std.sys.Fs, std.sys.Env } fails { tm_Fail } {
+    let lp1 = tm_read_lp(rest)?
+    let cwd_b = lp1.0
+    let off1 = lp1.1
+    let rest2 = rest[off1..rest.len()]
+    let lp2 = tm_read_lp(rest2)?
+    let spec_b = lp2.0
+    let off2 = lp2.1
+    let tail = rest2[off2..rest2.len()]
+    let cwd_raw = tm_utf8(cwd_b.view_of(), -1i32)?
+    let spec = std.text.trim(tm_utf8(spec_b.view_of(), -1i32)?).clone()
+    let topic: Option<str> = .None
+    if !tail.is_empty() {
+        let lp3 = tm_read_lp(tail)?
+        let topic_b = lp3.0
+        topic = .Some(tm_utf8(topic_b.view_of(), -1i32)?)
+    }
+    let cwd = tm_guide_cwd(cwd_raw)
+    let empty = Vec.new<str>()
+    let guides = ba_ext.discover_guides(empty.view_of(), cwd)
+    let guide_opt: Option<ba_ext.ExtensionGuide> = .None
+    if topic is .Some(_) {
+        guide_opt = ba_ext.find_guide(guides.view_of(), spec.clone())
+    } else {
+        let first = ba_ext.find_guide(guides.view_of(), spec.clone())
+        if first is .Some(g) {
+            guide_opt = .Some(g)
+        } else if tm_split_once_space(spec.clone()) is .Some(pair) {
+            let found = ba_ext.find_guide(guides.view_of(), pair.0)
+            if found is .Some(g) {
+                topic = .Some(std.text.trim(pair.1).clone())
+                guide_opt = .Some(g)
+            } else {
+                guide_opt = .None
+            }
+        } else {
+            guide_opt = .None
+        }
+    }
+    if guide_opt is .None && topic is .None {
+        guide_opt = ba_ext.find_guide(guides.view_of(), spec.clone())
+    }
+    let guide = match guide_opt {
+        .Some(g) => g
+        .None => fail tm_mk_fail_rc(1i32, "unknown extension guide '${spec}'")
+    }
+    let rendered = match topic {
+        .Some(t) => {
+            if t.is_empty() {
+                tm_guide_render_root(guide)?
+            } else {
+                tm_guide_render_topic(guide, t)?
+            }
+        }
+        .None => tm_guide_render_root(guide)?
+    }
+    std.bytes.of_str(rendered)
+}
+
+priv fn tm_guide_search_text(
+    label: str,
+    id_lower: str,
+    topic_lower: Option<str>,
+    text: str,
+    words: Vec<str>,
+    mut hits: Vec<str>
+) -> bool {
+    let section = ""
+    let section_lower = ""
+    let matched_line = false
+    let lines = std.text.lines(text)
+    let idx: u64 = 0u64
+    while idx < lines.len() {
+        let line_no = idx + 1u64
+        let raw_line = lines[idx].clone()
+        idx += 1u64
+        let trimmed = std.text.trim(raw_line.clone())
+        if trimmed.is_empty() {
+            continue
+        }
+        let is_heading = trimmed.starts_with("#")
+        if is_heading {
+            let heading = std.text.trim(tm_trim_start_hashes(trimmed.clone()))
+            if !heading.is_empty() {
+                section = heading
+                section_lower = std.text.ascii_lower_str(section.clone())
+            }
+        }
+        let line_lower = std.text.ascii_lower_str(trimmed.clone())
+        let line_has_any = false
+        let wi: u64 = 0u64
+        while wi < words.len() {
+            if line_lower.contains(words[wi].clone()) {
+                line_has_any = true
+            }
+            wi += 1u64
+        }
+        let all_match = true
+        wi = 0u64
+        while wi < words.len() {
+            let w = words[wi].clone()
+            let ok = line_lower.contains(w.clone())
+                || section_lower.contains(w.clone())
+                || id_lower.contains(w.clone())
+            let topic_ok = match topic_lower {
+                .Some(t) => t.contains(w.clone())
+                .None => false
+            }
+            if !(ok || topic_ok) {
+                all_match = false
+            }
+            wi += 1u64
+        }
+        if line_has_any && all_match {
+            matched_line = true
+            if !is_heading && !section.is_empty() {
+                hits.push("ba guide ${label}\textension-guide\t${label}:${line_no} [${section}] ${trimmed}")
+            } else {
+                hits.push("ba guide ${label}\textension-guide\t${label}:${line_no} ${trimmed}")
+            }
+        }
+    }
+    matched_line
+}
+
+priv fn tm_guide_search(rest: [u8]) -> Vec<u8>  needs { std.sys.Fs, std.sys.Env } fails { tm_Fail } {
+    let lp1 = tm_read_lp(rest)?
+    let cwd_b = lp1.0
+    let off1 = lp1.1
+    let rest2 = rest[off1..rest.len()]
+    let lp2 = tm_read_lp(rest2)?
+    let query_b = lp2.0
+    let cwd_raw = tm_utf8(cwd_b.view_of(), -1i32)?
+    let query = tm_utf8(query_b.view_of(), -1i32)?
+    let words = Vec.new<str>()
+    for w in std.text.split_whitespace(query) {
+        words.push(std.text.ascii_lower_str(w.clone()))
+    }
+    if words.is_empty() {
+        return std.bytes.of_str("[]")
+    }
+    let cwd = tm_guide_cwd(cwd_raw)
+    let empty = Vec.new<str>()
+    let guides = ba_ext.discover_guides(empty.view_of(), cwd)
+    let hits = Vec.new<str>()
+    let gi: u64 = 0u64
+    while gi < guides.len() {
+        let g = guides[gi]
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(g.path.clone())?) } catch { _ => .None }
+        if text_opt is .Some(text) {
+            let id_lower = std.text.ascii_lower_str(g.id.clone())
+            let matched_any = tm_guide_search_text(
+                g.id.clone(),
+                id_lower.clone(),
+                .None,
+                text,
+                words.clone(),
+                mut hits
+            )
+            let si: u64 = 0u64
+            while si < g.subguides.len() {
+                let sub = g.subguides[si]
+                let sub_opt: Option<str> = try { .Some(std.sys.Fs.read_text(sub.path.clone())?) } catch { _ => .None }
+                if sub_opt is .Some(sub_text) {
+                    let label = "${g.id} ${sub.topic}"
+                    let sub_matched = tm_guide_search_text(
+                        label.clone(),
+                        id_lower.clone(),
+                        .Some(sub.topic.clone()),
+                        sub_text,
+                        words.clone(),
+                        mut hits
+                    )
+                    if sub_matched {
+                        matched_any = true
+                    } else {
+                        let any_topic = false
+                        let wi: u64 = 0u64
+                        while wi < words.len() {
+                            if sub.topic.contains(words[wi].clone()) {
+                                any_topic = true
+                            }
+                            wi += 1u64
+                        }
+                        let all_ok = true
+                        wi = 0u64
+                        while wi < words.len() {
+                            let w = words[wi].clone()
+                            if !(sub.topic.contains(w.clone()) || id_lower.contains(w.clone())) {
+                                all_ok = false
+                            }
+                            wi += 1u64
+                        }
+                        if any_topic && all_ok {
+                            matched_any = true
+                            hits.push("ba guide ${label}\textension-guide\t${label}")
+                        }
+                    }
+                }
+                si += 1u64
+            }
+            if !matched_any {
+                let all_id = true
+                let wi2: u64 = 0u64
+                while wi2 < words.len() {
+                    if !id_lower.contains(words[wi2].clone()) {
+                        all_id = false
+                    }
+                    wi2 += 1u64
+                }
+                if all_id {
+                    let desc = if g.summary.is_empty() { g.id.clone() } else { g.summary.clone() }
+                    hits.push("ba guide ${g.id}\textension-guide\t${desc}")
+                }
+            }
+        }
+        gi += 1u64
+    }
+    let vals = Vec.with_capacity<std.json.Value>(hits.len())
+    let hi: u64 = 0u64
+    while hi < hits.len() {
+        vals.push(ba_edit.j_str(hits[hi].clone()))
+        hi += 1u64
+    }
+    ba_edit.j_encode_bytes(ba_edit.j_arr(move vals))
+}

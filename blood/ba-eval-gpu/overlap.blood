@@ -1,0 +1,195 @@
+// AABB overlap broad phase and GPU pair extraction.
+// Faithful port of crates/ba-eval-gpu/src/overlap.rs without the fixed
+// monolithic bound ceiling: every finite input at or above GPU_MIN_BOUNDS
+// uses the GPU path when the device accepts the dispatch, falling back to
+// the deterministic CPU broad phase on unsupported adapters or errors.
+namespace ba_eval_gpu
+
+pub const GPU_MIN_BOUNDS: u64 = 64u64
+
+// Returns whether two AABBs touch or overlap on all three axes.
+pub fn overlap_overlaps(a: [[f32; 3]; 2], b: [[f32; 3]; 2]) -> bool {
+    let a_min = a[0u64]
+    let a_max = a[1u64]
+    let b_min = b[0u64]
+    let b_max = b[1u64]
+    !(a_max[0u64] < b_min[0u64] || b_max[0u64] < a_min[0u64]
+        || a_max[1u64] < b_min[1u64] || b_max[1u64] < a_min[1u64]
+        || a_max[2u64] < b_min[2u64] || b_max[2u64] < a_min[2u64])
+}
+
+priv fn ovl_all_finite(bounds: [[[f32; 3]; 2]]) -> bool {
+    let n = bounds.len()
+    let i = 0u64
+    while i < n {
+        let b = bounds[i]
+        let lo = b[0u64]
+        let hi = b[1u64]
+        let k = 0u64
+        while k < 3u64 {
+            if !std.f32.is_finite(lo[k]) || !std.f32.is_finite(hi[k]) {
+                return false
+            }
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+// Widens each bound by one representable float step so the key-space GPU
+// comparison is conservative.
+pub fn overlap_widen(bounds: [[[f32; 3]; 2]]) -> Vec<[[f32; 3]; 2]> {
+    let n = bounds.len()
+    let out = Vec.with_capacity<[[f32; 3]; 2]>(n)
+    let i = 0u64
+    while i < n {
+        let b = bounds[i]
+        let lo = b[0u64]
+        let hi = b[1u64]
+        let wlo = [
+            f32_next_down(lo[0u64]),
+            f32_next_down(lo[1u64]),
+            f32_next_down(lo[2u64]),
+        ]
+        let whi = [
+            f32_next_up(hi[0u64]),
+            f32_next_up(hi[1u64]),
+            f32_next_up(hi[2u64]),
+        ]
+        out.push([wlo, whi])
+        i = i + 1u64
+    }
+    out
+}
+
+// Packs two vec4<u32> keys per bound: [min_x, min_y, min_z, 0] then
+// [max_x, max_y, max_z, 0], ordered by f32_order_key matching gpu.rs.
+pub fn overlap_pack_keys(bounds: [[[f32; 3]; 2]]) -> Vec<u32> {
+    let n = bounds.len()
+    let out = Vec.with_capacity<u32>(n * 8u64)
+    let i = 0u64
+    while i < n {
+        let b = bounds[i]
+        let lo = b[0u64]
+        let hi = b[1u64]
+        out.push(f32_order_key(lo[0u64]))
+        out.push(f32_order_key(lo[1u64]))
+        out.push(f32_order_key(lo[2u64]))
+        out.push(0u32)
+        out.push(f32_order_key(hi[0u64]))
+        out.push(f32_order_key(hi[1u64]))
+        out.push(f32_order_key(hi[2u64]))
+        out.push(0u32)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn ovl_trailing_zeros(word: u32) -> u32 {
+    let v = word
+    let count = 0u32
+    while (v & 1u32) == 0u32 {
+        v = v >> 1u32
+        count = count + 1u32
+    }
+    count
+}
+
+// CPU broad phase: all overlapping pairs (i, j) with i < j, lexicographic.
+pub fn cpu_pairs(bounds: [[[f32; 3]; 2]]) -> Vec<(u64, u64)> {
+    let n = bounds.len()
+    let pairs = Vec.new<(u64, u64)>()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            if overlap_overlaps(bounds[i], bounds[j]) {
+                pairs.push((i, j))
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    pairs
+}
+
+pub fn overlap_pairs_cpu(bounds: [[[f32; 3]; 2]]) -> Vec<(u64, u64)> {
+    cpu_pairs(bounds)
+}
+
+priv fn ovl_words_for(n: u64) -> u64 {
+    n / 32u64 + (if n % 32u64 != 0u64 { 1u64 } else { 0u64 })
+}
+
+// Decodes the row-major lower-triangle bitset and re-checks each set pair on
+// the original un-widened bounds so exact arithmetic decides the result.
+priv fn ovl_decode_bitset(
+    bounds: [[[f32; 3]; 2]],
+    bits: Vec<u32>,
+) -> Vec<(u64, u64)> fails { Error } {
+    let n = bounds.len()
+    let words = ovl_words_for(n)
+    if bits.len() != n * words {
+        fail err("unexpected overlap bitset length")
+    }
+    let pairs = Vec.new<(u64, u64)>()
+    let i = 0u64
+    while i < n {
+        let w = 0u64
+        while w < words {
+            let word = bits[i * words + w]
+            let rem = word
+            while rem != 0u32 {
+                let bit = ovl_trailing_zeros(rem)
+                rem = rem & std.u32.wrapping_sub(rem, 1u32)
+                let j = w * 32u64 + bit.to_u64()
+                if j > i && j < n && overlap_overlaps(bounds[i], bounds[j]) {
+                    pairs.push((i, j))
+                }
+            }
+            w = w + 1u64
+        }
+        i = i + 1u64
+    }
+    pairs
+}
+
+pub fn gpu_pairs_with_runner(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    bounds: [[[f32; 3]; 2]],
+) -> Vec<(u64, u64)> needs { graphics.gpu.Gpu } fails { Error } {
+    let widened = overlap_widen(bounds)
+    let bits = overlap_bitset_with_runner(mut runner, mut cache, widened.view_of())?
+    ovl_decode_bitset(bounds, bits)?
+}
+
+pub fn gpu_pairs_cpu_sim(bounds: [[[f32; 3]; 2]]) -> Vec<(u64, u64)> fails { Error } {
+    let widened = overlap_widen(bounds)
+    let bits = overlap_bitset_cpu(widened.view_of())?
+    ovl_decode_bitset(bounds, bits)?
+}
+
+pub fn overlap_pairs_with_runner(
+    mut runner: graphics.dispatch.gpu.Runner,
+    mut cache: KernelCache,
+    bounds: [[[f32; 3]; 2]],
+) -> Vec<(u64, u64)> needs { graphics.gpu.Gpu } {
+    let n = bounds.len()
+    if n < 2u64 {
+        return Vec.new<(u64, u64)>()
+    }
+    if n < GPU_MIN_BOUNDS || !ovl_all_finite(bounds) {
+        return cpu_pairs(bounds)
+    }
+    gpu_pairs_with_runner(mut runner, mut cache, bounds) ?? cpu_pairs(bounds)
+}
+
+pub fn overlap_pairs(bounds: [[[f32; 3]; 2]]) -> Vec<(u64, u64)> needs { graphics.gpu.Gpu } {
+    let runner = graphics.dispatch.gpu.Runner.new()
+    let cache = KernelCache.new()
+    let pairs = overlap_pairs_with_runner(mut runner, mut cache, bounds)
+    runner.destroy()
+    pairs
+}

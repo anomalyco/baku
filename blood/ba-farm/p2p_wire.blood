@@ -11,13 +11,12 @@ priv const P2PT_SIG_ANSWER: u8 = 2u8
 priv const P2PT_SIG_REJECT: u8 = 3u8
 priv const P2PT_SIG_RESTART_OFFER: u8 = 4u8
 priv const P2PT_SIG_RESTART_ANSWER: u8 = 5u8
+priv const P2PT_SIG_CHALLENGE: u8 = 6u8
 priv const P2PT_REJ_ALPN: u8 = 1u8
 priv const P2PT_REJ_WRONG_PEER: u8 = 2u8
 priv const P2PT_REJ_BUSY: u8 = 3u8
 priv const P2PT_REJ_CLOSED: u8 = 4u8
 priv const P2PT_REJ_INVALID: u8 = 5u8
-priv const P2PT_STREAM_HDR_LEN: u64 = 5u64
-priv const P2PT_RELAY_MUX_TAG: u8 = 0xB2u8
 priv const P2PT_MDNS_PORT: u16 = 5353u16
 priv const P2PT_WS_OP_CONT: u8 = 0u8
 priv const P2PT_WS_OP_TEXT: u8 = 1u8
@@ -420,11 +419,12 @@ priv fn p2pt_alpn_proto_tag(alpn: str) -> str {
 // ---------------- signalling packets ----------------
 
 priv enum P2ptSigBody {
-    Offer { dst_addr: p2p_core.SocketAddr, alpn: str, alts: Vec<str>, sdp: str }
+    Offer { dst_addr: p2p_core.SocketAddr, alpn: str, alts: Vec<str>, sdp: str, cookie: Option<[u8; 32]> }
     Answer { observed_src: p2p_core.SocketAddr, alpn: str, sdp: str }
     Reject { code: u8, hint_alpn: str }
     RestartOffer { sdp: str }
     RestartAnswer { sdp: str }
+    Challenge { nonce: [u8; 32] }
 }
 
 priv struct P2ptSigPkt {
@@ -474,7 +474,7 @@ priv fn p2pt_sig_encode(ed_seed: [u8; 32], src_pub: [u8; 32], dst_pub: [u8; 32],
     let kind: u8 = 0u8
     let body_bytes = std.bytes.Bytes.new()
     match body {
-        .Offer { dst_addr, alpn, alts, sdp } => {
+        .Offer { dst_addr, alpn, alts, sdp, cookie } => {
             kind = P2PT_SIG_OFFER
             if alpn.len() == 0u64 || alpn.len() > 255u64 { return .None }
             if alts.len() > 31u64 { return .None }
@@ -488,6 +488,13 @@ priv fn p2pt_sig_encode(ed_seed: [u8; 32], src_pub: [u8; 32], dst_pub: [u8; 32],
                 i += 1u64
             }
             if !p2pt_sig_push_str16(mut body_bytes, sdp) { return .None }
+            match cookie {
+                .Some(c) => {
+                    body_bytes.push_byte(1u8)
+                    body_bytes.push_bytes(c)
+                },
+                .None => { body_bytes.push_byte(0u8) },
+            }
         }
         .Answer { observed_src, alpn, sdp } => {
             kind = P2PT_SIG_ANSWER
@@ -509,6 +516,10 @@ priv fn p2pt_sig_encode(ed_seed: [u8; 32], src_pub: [u8; 32], dst_pub: [u8; 32],
         .RestartAnswer { sdp } => {
             kind = P2PT_SIG_RESTART_ANSWER
             if !p2pt_sig_push_str16(mut body_bytes, sdp) { return .None }
+        }
+        .Challenge { nonce } => {
+            kind = P2PT_SIG_CHALLENGE
+            body_bytes.push_bytes(nonce)
         }
     }
     if body_bytes.len() > P2PT_SIG_MAX_BODY { return .None }
@@ -616,8 +627,24 @@ priv fn p2pt_sig_parse_body(kind: u8, body: [u8]) -> Option<P2ptSigBody> {
         }
         let r4 = p2pt_rd_str16(body, p)
         let (sdp, p4) = match r4 { .Some(v) => v, .None => return .None }
-        if p4 != body.len() { return .None }
-        return .Some(P2ptSigBody.Offer { dst_addr: sa, alpn: alpn, alts: alts, sdp: sdp })
+        let r5 = p2pt_rd_u8(body, p4)
+        let (has_cookie, p5) = match r5 { .Some(v) => v, .None => return .None }
+        if has_cookie != 0u8 && has_cookie != 1u8 { return .None }
+        let cookie: Option<[u8; 32]> = .None
+        let pend = p5
+        if has_cookie == 1u8 {
+            if p5 + 32u64 > body.len() { return .None }
+            let c: [u8; 32] = [0u8; 32]
+            let ci: u64 = 0u64
+            while ci < 32u64 {
+                c[ci] = body[p5 + ci]
+                ci += 1u64
+            }
+            cookie = .Some(c)
+            pend = p5 + 32u64
+        }
+        if pend != body.len() { return .None }
+        return .Some(P2ptSigBody.Offer { dst_addr: sa, alpn: alpn, alts: alts, sdp: sdp, cookie: cookie })
     }
     if kind == P2PT_SIG_ANSWER {
         let r1 = p2pt_rd_sockaddr(body, 0u64)
@@ -650,6 +677,16 @@ priv fn p2pt_sig_parse_body(kind: u8, body: [u8]) -> Option<P2ptSigBody> {
         let (sdp, p1) = match r1 { .Some(v) => v, .None => return .None }
         if p1 != body.len() { return .None }
         return .Some(P2ptSigBody.RestartAnswer { sdp: sdp })
+    }
+    if kind == P2PT_SIG_CHALLENGE {
+        if body.len() != 32u64 { return .None }
+        let nonce: [u8; 32] = [0u8; 32]
+        let i: u64 = 0u64
+        while i < 32u64 {
+            nonce[i] = body[i]
+            i += 1u64
+        }
+        return .Some(P2ptSigBody.Challenge { nonce: nonce })
     }
     .None
 }
@@ -701,120 +738,6 @@ priv fn p2pt_sig_decode(raw: [u8]) -> Option<P2ptSigPkt> needs { crypto.Crypto }
 }
 
 // ---------------- stream control frames ----------------
-
-priv enum P2ptCtrlMsg {
-    AppClose { code: u32, reason: str }
-    ResetSend { sid: u16, open_seq: u32, is_uni: bool, code: u32 }
-    StopRecv { sid: u16, open_seq: u32, code: u32 }
-}
-
-priv fn p2pt_ctrl_encode(msg: P2ptCtrlMsg) -> Vec<u8> {
-    match msg {
-        .AppClose { code, reason } => {
-            let n: u64 = reason.len()
-            let take: u64 = if n > 16384u64 { reason.floor_char_boundary(16384u64) } else { n }
-            let out = std.bytes.Bytes.with_capacity(7u64 + take)
-            out.push_byte(1u8)
-            out.push_u32_le(code)
-            out.push_u16_le(take.to_u16())
-            let i: u64 = 0u64
-            while i < take {
-                out.push_byte(reason.byte(i))
-                i += 1u64
-            }
-            out.into_vec()
-        }
-        .ResetSend { sid, open_seq, is_uni, code } => {
-            let out = std.bytes.Bytes.with_capacity(12u64)
-            out.push_byte(2u8)
-            out.push_u16_le(sid)
-            out.push_u32_le(open_seq)
-            out.push_byte(if is_uni { 1u8 } else { 0u8 })
-            out.push_u32_le(code)
-            out.into_vec()
-        }
-        .StopRecv { sid, open_seq, code } => {
-            let out = std.bytes.Bytes.with_capacity(11u64)
-            out.push_byte(3u8)
-            out.push_u16_le(sid)
-            out.push_u32_le(open_seq)
-            out.push_u32_le(code)
-            out.into_vec()
-        }
-    }
-}
-
-priv fn p2pt_ctrl_decode(raw: [u8]) -> Option<P2ptCtrlMsg> {
-    if raw.len() == 0u64 { return .None }
-    let tag: u8 = raw[0u64]
-    if tag == 1u8 {
-        if raw.len() < 7u64 { return .None }
-        let code: u32 = std.bytes.load_u32_le(raw, 1u64)
-        let rlen: u64 = std.bytes.load_u16_le(raw, 5u64).to_u64()
-        if raw.len() != 7u64 + rlen { return .None }
-        let reason = std.text.from_utf8_lossy(raw[7u64..7u64 + rlen])
-        return .Some(P2ptCtrlMsg.AppClose { code: code, reason: reason })
-    }
-    if tag == 2u8 {
-        if raw.len() != 12u64 { return .None }
-        let sid: u16 = std.bytes.load_u16_le(raw, 1u64)
-        let open_seq: u32 = std.bytes.load_u32_le(raw, 3u64)
-        let mode: u8 = raw[7u64]
-        if mode != 0u8 && mode != 1u8 { return .None }
-        let code: u32 = std.bytes.load_u32_le(raw, 8u64)
-        return .Some(P2ptCtrlMsg.ResetSend { sid: sid, open_seq: open_seq, is_uni: mode == 1u8, code: code })
-    }
-    if tag == 3u8 {
-        if raw.len() != 11u64 { return .None }
-        let sid: u16 = std.bytes.load_u16_le(raw, 1u64)
-        let open_seq: u32 = std.bytes.load_u32_le(raw, 3u64)
-        let code: u32 = std.bytes.load_u32_le(raw, 7u64)
-        return .Some(P2ptCtrlMsg.StopRecv { sid: sid, open_seq: open_seq, code: code })
-    }
-    .None
-}
-
-priv fn p2pt_stream_hdr_encode(is_uni: bool, open_seq: u32) -> [u8; 5] {
-    let out: [u8; 5] = [0u8; 5]
-    out[0u64] = if is_uni { 1u8 } else { 0u8 }
-    out[1u64] = (open_seq & 0xffu32).to_u8()
-    out[2u64] = ((open_seq >> 8u32) & 0xffu32).to_u8()
-    out[3u64] = ((open_seq >> 16u32) & 0xffu32).to_u8()
-    out[4u64] = ((open_seq >> 24u32) & 0xffu32).to_u8()
-    out
-}
-
-priv fn p2pt_stream_hdr_decode(raw: [u8]) -> Option<(bool, u32)> {
-    if raw.len() < 5u64 { return .None }
-    let flag: u8 = raw[0u64]
-    if flag != 0u8 && flag != 1u8 { return .None }
-    let seq: u32 = raw[1u64].to_u32()
-        | (raw[2u64].to_u32() << 8u32)
-        | (raw[3u64].to_u32() << 16u32)
-        | (raw[4u64].to_u32() << 24u32)
-    .Some((flag == 1u8, seq))
-}
-
-priv fn p2pt_relay_mux_wrap(dial_id: [u8; 16], payload: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(17u64 + payload.len())
-    out.push_byte(P2PT_RELAY_MUX_TAG)
-    out.push_bytes(dial_id)
-    out.push_bytes(payload)
-    out.into_vec()
-}
-
-priv fn p2pt_relay_mux_unwrap(raw: [u8]) -> Option<([u8; 16], Vec<u8>)> {
-    if raw.len() < 17u64 || raw[0u64] != P2PT_RELAY_MUX_TAG { return .None }
-    let dial_id: [u8; 16] = [0u8; 16]
-    let i: u64 = 0u64
-    while i < 16u64 {
-        dial_id[i] = raw[1u64 + i]
-        i += 1u64
-    }
-    let out = std.bytes.Bytes.with_capacity(raw.len() - 17u64)
-    out.push_bytes(raw[17u64..raw.len()])
-    .Some((dial_id, out.into_vec()))
-}
 
 // ---------------- SDP metadata ----------------
 

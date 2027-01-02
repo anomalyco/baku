@@ -26,7 +26,7 @@ priv fn bsl_find_all(items: Vec<str>, key: str) -> Vec<str> {
     out
 }
 
-priv fn test_setenv(key: str, val: str) needs { std.sys.Env.TestControl } {
+priv fn test_setenv(key: str, val: str) needs { std.sys.Env.TestControl, std.sys.Env } {
     std.sys.Env.Test.set(key, val)
 }
 
@@ -213,7 +213,7 @@ test "opts_to_bsl encodes defaults without unset optionals and includes all set 
     let def = DaemonOptions.defaults()
     def.socket_path = "/tmp/d.sock"
     def.runtime_root = "/tmp/rt"
-    let def_items = ba_bridge.decode_bsl(opts_to_bsl(def))
+    let def_items = ba_host.decode_bsl(opts_to_bsl(def))
     assert (bsl_find_first(def_items, "socket") ?? "") == "/tmp/d.sock"
     assert (bsl_find_first(def_items, "session") ?? "") == "default"
     assert (bsl_find_first(def_items, "runtime_root") ?? "") == "/tmp/rt"
@@ -246,7 +246,7 @@ test "opts_to_bsl encodes defaults without unset optionals and includes all set 
         "--disable-extension", "ext.two",
     ]
     let .Ok { opts, .. } = parse_args(args, EnvInput.empty()) else { assert false; return }
-    let items = ba_bridge.decode_bsl(opts_to_bsl(opts))
+    let items = ba_host.decode_bsl(opts_to_bsl(opts))
     assert (bsl_find_first(items, "socket") ?? "") == "/tmp/s.sock"
     assert (bsl_find_first(items, "session") ?? "") == "s1"
     assert (bsl_find_first(items, "token") ?? "") == "t1"
@@ -269,21 +269,21 @@ test "opts_to_bsl encodes defaults without unset optionals and includes all set 
 test "parse_args and opts_to_bsl distinguish explicit empty --token from BAKU_TOKEN empty and unset" {
     let .Ok { opts: o_unset, .. } = parse_args(Vec.new<str>(), EnvInput.empty()) else { assert false; return }
     assert !o_unset.has_token
-    let i_unset = ba_bridge.decode_bsl(opts_to_bsl(o_unset))
+    let i_unset = ba_host.decode_bsl(opts_to_bsl(o_unset))
     assert bsl_find_first(i_unset, "token").is_none()
     assert bsl_find_first(i_unset, "has_token").is_none()
 
     let env_empty = EnvInput { baku_token: .Some(""), ..EnvInput.empty() }
     let .Ok { opts: o_env_empty, .. } = parse_args(Vec.new<str>(), env_empty) else { assert false; return }
     assert !o_env_empty.has_token
-    let i_env_empty = ba_bridge.decode_bsl(opts_to_bsl(o_env_empty))
+    let i_env_empty = ba_host.decode_bsl(opts_to_bsl(o_env_empty))
     assert bsl_find_first(i_env_empty, "token").is_none()
     assert bsl_find_first(i_env_empty, "has_token").is_none()
 
     let .Ok { opts: o_cli_empty, .. } = parse_args(["--token", ""], EnvInput.empty()) else { assert false; return }
     assert o_cli_empty.has_token
     assert o_cli_empty.token == ""
-    let i_cli_empty = ba_bridge.decode_bsl(opts_to_bsl(o_cli_empty))
+    let i_cli_empty = ba_host.decode_bsl(opts_to_bsl(o_cli_empty))
     assert bsl_find_first(i_cli_empty, "token").is_some()
     assert (bsl_find_first(i_cli_empty, "token") ?? "missing") == ""
     assert (bsl_find_first(i_cli_empty, "has_token") ?? "") == "1"
@@ -292,7 +292,7 @@ test "parse_args and opts_to_bsl distinguish explicit empty --token from BAKU_TO
     let .Ok { opts: o_override, .. } = parse_args(["--token", ""], env_set) else { assert false; return }
     assert o_override.has_token
     assert o_override.token == ""
-    let i_override = ba_bridge.decode_bsl(opts_to_bsl(o_override))
+    let i_override = ba_host.decode_bsl(opts_to_bsl(o_override))
     assert (bsl_find_first(i_override, "token") ?? "missing") == ""
     assert (bsl_find_first(i_override, "has_token") ?? "") == "1"
 }
@@ -512,7 +512,7 @@ test "lifecycle_unclaimed_lease_ns parses BAKU_UNCLAIMED" {
 }
 
 test "jobs submit, take_next, finish, cancel, checkpoint, and restore" {
-    provide { std.sys.Host, ba_bridge.Bridge, Os, ba_supervisor.SupOs } {
+    provide { std.sys.Host, ba_host.HostOs, Os, ba_supervisor.SupOs } {
         let ctx = ctx_new(DaemonMeta.empty(), 0u8, 0u64)
         jobs_init(16u64)
         assert jobs_is_idle()
@@ -543,7 +543,7 @@ test "jobs submit, take_next, finish, cancel, checkpoint, and restore" {
         assert !c2.was_running
         assert jobs_queued_count() == 1u64
 
-        // Take and finish the first job (tasks_enabled == 0 so Bridge is not called).
+        // Take and finish the first job (tasks_enabled == 0 so the host callback is not called).
         let .Some(run1) = jobs_take_next() else { assert false; return }
         assert run1.id == s1.job_id
         assert run1.cmd == "render.sequence"

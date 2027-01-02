@@ -1,0 +1,1765 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.scene.inspect_helpers
+
+pub const FCURVE_MUTED: i64 = 16i64
+pub const FCURVE_DISABLED: i64 = 1024i64
+pub const DRIVER_SCRIPTED: i64 = 1i64
+pub const DRIVER_FLAG_USE_SELF: i64 = 64i64
+pub const SINGLE_PROP: i64 = 0i64
+pub const ROTATION_DIFF: i64 = 1i64
+pub const LOC_DIFF: i64 = 2i64
+pub const TRANSFORMS: i64 = 3i64
+pub const CONTEXT_PROP: i64 = 4i64
+pub const TARGET_LOCAL_SPACE: i64 = 4i64
+pub const TARGET_LOCAL_CONSTRAINTS: i64 = 8i64
+pub const TARGET_INVALID: i64 = 16i64
+pub const MAX_FRAME: i32 = 1048574i32
+pub const NO_BOUND: f64 = 1000000000000000000000000000000.0
+
+@derive(Copy, Eq)
+pub struct RowOpts {
+    pub detail: bool
+    pub include_bones: bool
+}
+
+pub fn RowOpts.basic() -> RowOpts {
+    RowOpts { detail: false, include_bones: false }
+}
+
+pub fn RowOpts.from_params(params: std.json.Value) -> RowOpts {
+    RowOpts {
+        detail: ba_commands.jv.bool_or(params, "detail", false),
+        include_bones: ba_commands.jv.bool_or(params, "bones", false),
+    }
+}
+
+priv fn shim_err(what: str, err: ba_commands.dom.ShimError) -> ba_protocol.CommandError {
+    ba_commands.dom.ShimError.to_command_error(err, what)
+}
+
+priv fn finite_or_zero(x: f64) -> f64 {
+    if std.f64.is_finite(x) { x } else { 0.0 }
+}
+
+priv fn finite3(a: [f64; 3]) -> [f64; 3] {
+    [finite_or_zero(a[0]), finite_or_zero(a[1]), finite_or_zero(a[2])]
+}
+
+priv fn f32_3_to_f64(a: [f32; 3]) -> [f64; 3] {
+    [a[0].to_f64(), a[1].to_f64(), a[2].to_f64()]
+}
+
+priv fn round5(x: f64) -> f64 {
+    if !std.f64.is_finite(x) {
+        return 0.0
+    }
+    std.f64.round(x * 100000.0) / 100000.0
+}
+
+priv fn number_or_null(x: f64) -> std.json.Value {
+    if std.f64.is_finite(x) {
+        ba_commands.jv.f64_v(x)
+    } else {
+        ba_commands.jv.null_v()
+    }
+}
+
+priv fn opt_val_eq(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => ba_commands.jv.eq_val(x, y),
+            .None => false,
+        },
+        .None => match b {
+            .None => true,
+            _ => false,
+        },
+    }
+}
+
+priv fn is_null_value(v: std.json.Value) -> bool {
+    let x = v.clone()
+    match x {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn is_empty_value(v: std.json.Value) -> bool {
+    let x = v.clone()
+    match x {
+        .List { items } => items.len() == 0u64,
+        .Object { keys, values } => keys.len() == 0u64,
+        _ => false,
+    }
+}
+
+priv fn put(mut obj: std.json.Value, key: str, val: std.json.Value) {
+    let owned = val.clone()
+    ba_commands.jv.set(mut obj, key, move owned)
+}
+
+priv fn arr_push(mut arr: std.json.Value, item: std.json.Value) {
+    let owned = item.clone()
+    ba_commands.jv.push(mut arr, move owned)
+}
+
+priv fn list_of(items: Vec<std.json.Value>) -> std.json.Value {
+    let owned = items.clone()
+    ba_commands.jv.list_v(move owned)
+}
+
+priv fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+priv fn props_json(map: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    let entries = map.entries_cloned()
+    for pair in entries {
+        let (k, v) = pair
+        put(mut out, k, v)
+    }
+    out
+}
+
+priv fn attr_values_len(vals: ba_commands.dom.MeshAttributeValues) -> u64 {
+    let v = vals.clone()
+    match v {
+        .Floats { data } => data.len(),
+        .Ints { data } => data.len(),
+        .Bytes { data } => data.len(),
+    }
+}
+
+priv fn data_collection(code: str) -> Option<str> {
+    match code {
+        "SC" => .Some("scenes"),
+        "OB" => .Some("objects"),
+        "ME" => .Some("meshes"),
+        "CU" => .Some("curves"),
+        "CV" => .Some("hair_curves"),
+        "MB" => .Some("metaballs"),
+        "LA" => .Some("lights"),
+        "CA" => .Some("cameras"),
+        "TE" => .Some("textures"),
+        "IM" => .Some("images"),
+        "BR" => .Some("brushes"),
+        "LT" => .Some("lattices"),
+        "AR" => .Some("armatures"),
+        "AC" => .Some("actions"),
+        "NT" => .Some("node_groups"),
+        "MA" => .Some("materials"),
+        "WO" => .Some("worlds"),
+        "GR" => .Some("collections"),
+        "SR" | "SN" => .Some("screens"),
+        "WS" => .Some("workspaces"),
+        "PL" => .Some("palettes"),
+        "PC" => .Some("paint_curves"),
+        "CF" => .Some("cache_files"),
+        "TX" => .Some("texts"),
+        "SO" => .Some("sounds"),
+        "SP" => .Some("speakers"),
+        "MC" => .Some("movieclips"),
+        "MS" => .Some("masks"),
+        "LS" => .Some("freestyle_lines"),
+        "PS" | "PA" => .Some("particles"),
+        "LP" => .Some("lightprobes"),
+        "GP" | "GD" => .Some("grease_pencils"),
+        "VS" | "VO" => .Some("volumes"),
+        "VF" => .Some("fonts"),
+        "LI" => .Some("libraries"),
+        "PT" => .Some("pointclouds"),
+        "KE" => .Some("shape_keys"),
+        _ => .None,
+    }
+}
+
+priv fn normalize_id_type(code: str) -> str {
+    let up = ba_commands.jv.upper(code)
+    match up {
+        "ME" => "MESH",
+        "CU" => "CURVE",
+        "MB" => "META",
+        "MA" => "MATERIAL",
+        "TE" => "TEXTURE",
+        "IM" => "IMAGE",
+        "LT" => "LATTICE",
+        "LA" => "LIGHT",
+        "CA" => "CAMERA",
+        "KE" => "KEY",
+        "WO" => "WORLD",
+        "SC" => "SCENE",
+        "AR" => "ARMATURE",
+        "AC" => "ACTION",
+        "GR" => "COLLECTION",
+        "NT" => "NODETREE",
+        "PA" | "PS" => "PARTICLE",
+        "LS" => "LINESTYLE",
+        "MC" => "MOVIECLIP",
+        "MS" => "MASK",
+        "CF" => "CACHEFILE",
+        "SP" => "SPEAKER",
+        "LP" => "LIGHT_PROBE",
+        "VO" | "VS" => "VOLUME",
+        "CV" => "CURVES",
+        "PT" => "POINTCLOUD",
+        "GP" => "GREASEPENCIL_V3",
+        "GD" => "GREASEPENCIL",
+        "SO" => "SOUND",
+        "VF" => "FONT",
+        "TX" => "TEXT",
+        "BR" => "BRUSH",
+        "PL" => "PALETTE",
+        "PC" => "PAINTCURVE",
+        "WS" => "WORKSPACE",
+        "SR" | "SN" => "SCREEN",
+        "LI" => "LIBRARY",
+        "" => "OBJECT",
+        other => other,
+    }
+}
+
+priv fn kind_from_target_kind(code: str) -> Option<ba_commands.dom.Kind> {
+    let up = ba_commands.jv.upper(code)
+    match up {
+        "OBJECT" | "OB" => .Some(ba_commands.dom.Kind.Object),
+        "MESH" | "ME" => .Some(ba_commands.dom.Kind.Mesh),
+        "CURVE" | "CU" => .Some(ba_commands.dom.Kind.Curve),
+        "CURVES" | "CV" => .Some(ba_commands.dom.Kind.Curves),
+        "MATERIAL" | "MA" => .Some(ba_commands.dom.Kind.Material),
+        "IMAGE" | "IM" => .Some(ba_commands.dom.Kind.Image),
+        "LIGHT" | "LA" => .Some(ba_commands.dom.Kind.Light),
+        "CAMERA" | "CA" => .Some(ba_commands.dom.Kind.Camera),
+        "WORLD" | "WO" => .Some(ba_commands.dom.Kind.World),
+        "SCENE" | "SC" => .Some(ba_commands.dom.Kind.Scene),
+        "ARMATURE" | "AR" => .Some(ba_commands.dom.Kind.Armature),
+        "ACTION" | "AC" => .Some(ba_commands.dom.Kind.Action),
+        "COLLECTION" | "GR" => .Some(ba_commands.dom.Kind.Collection),
+        "TEXT" | "TX" => .Some(ba_commands.dom.Kind.Text),
+        "VOLUME" | "VO" | "VS" => .Some(ba_commands.dom.Kind.Volume),
+        "POINTCLOUD" | "PT" => .Some(ba_commands.dom.Kind.PointCloud),
+        "LIBRARY" | "LI" => .Some(ba_commands.dom.Kind.Library),
+        "NODETREE" | "NT" => .Some(ba_commands.dom.Kind.NodeGroup),
+        _ => .None,
+    }
+}
+
+priv fn var_type_from_str(s: str) -> str {
+    let up = ba_commands.jv.upper(s)
+    match up {
+        "0" | "SINGLE_PROP" => "SINGLE_PROP",
+        "1" | "ROTATION_DIFF" => "ROTATION_DIFF",
+        "2" | "LOC_DIFF" => "LOC_DIFF",
+        "3" | "TRANSFORMS" => "TRANSFORMS",
+        "4" | "CONTEXT_PROP" => "CONTEXT_PROP",
+        "" => "SINGLE_PROP",
+        other => other,
+    }
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    b == 95u8 || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b >= 128u8
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_keyword(name: str) -> bool {
+    match name {
+        "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break"
+        | "class" | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally"
+        | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "nonlocal"
+        | "not" | "or" | "pass" | "raise" | "return" | "try" | "while" | "with" | "yield" => true,
+        _ => false,
+    }
+}
+
+pub fn valid_variable_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 {
+        return false
+    }
+    let first = name.byte(0u64)
+    if !is_ident_start(first) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        if !is_ident_continue(name.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    !is_keyword(name)
+}
+
+priv fn driver_is_scripted(d: ba_commands.dom.DriverData) -> bool {
+    let ty = ba_commands.jv.upper(d.driver_type)
+    match ty {
+        "AVERAGE" | "SUM" | "MIN" | "MAX" | "0" | "2" => false,
+        _ => true,
+    }
+}
+
+priv fn expression_is_simple(d: ba_commands.dom.DriverData) -> bool {
+    if d.use_self {
+        ba_commands.dom.driver_expression_is_simple_with_self(d.expression)
+    } else {
+        ba_commands.dom.driver_expression_is_simple(d.expression)
+    }
+}
+
+priv fn needs_interpreter(d: ba_commands.dom.DriverData) -> bool {
+    driver_is_scripted(d) && !expression_is_simple(d)
+}
+
+priv fn all_variable_names_valid(d: ba_commands.dom.DriverData) -> bool {
+    let n = d.variables.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !valid_variable_name(d.variables[i].name) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn target_basic_valid(v: ba_commands.dom.DriverVar) -> bool {
+    let vt = var_type_from_str(v.var_type)
+    if vt == "CONTEXT_PROP" {
+        return !v.data_path.is_empty()
+    }
+    if v.target_id.is_empty() {
+        return false
+    }
+    if vt == "SINGLE_PROP" {
+        return !v.data_path.is_empty()
+    }
+    true
+}
+
+priv fn all_targets_basic_valid(d: ba_commands.dom.DriverData) -> bool {
+    let n = d.variables.len()
+    let i: u64 = 0u64
+    while i < n {
+        let v = d.variables[i].clone()
+        if !target_basic_valid(v) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn dd_engine_has_id(e: ba_commands.dom.NativeEngine, k: ba_commands.dom.Kind, id: u64) -> bool {
+    if k == ba_commands.dom.Kind.Object { return e.object_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Mesh { return e.mesh_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Material { return e.material_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Camera { return e.camera_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Light { return e.light_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.World { return e.world_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Armature { return e.armature_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Action { return e.action_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Collection { return e.collection_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Scene { return e.scene_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Image { return e.image_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.PointCloud { return e.pointcloud_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Curves || k == ba_commands.dom.Kind.Curve { return e.curves_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Volume { return e.volume_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Text { return e.text_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.Library { return e.library_idx_by_id(id) is .Some(_) }
+    if k == ba_commands.dom.Kind.ShaderNodeTree || k == ba_commands.dom.Kind.NodeGroup { return e.node_group_idx_by_id(id) is .Some(_) }
+    true
+}
+
+priv fn driver_targets_exist(e: ba_commands.dom.NativeEngine, d: ba_commands.dom.DriverData) -> bool {
+    let n = d.variables.len()
+    let i: u64 = 0u64
+    while i < n {
+        let v = d.variables[i].clone()
+        let vt = var_type_from_str(v.var_type)
+        if vt == "CONTEXT_PROP" {
+            if v.data_path.is_empty() {
+                return false
+            }
+        } else {
+            if v.target_id.is_empty() {
+                return false
+            }
+            if vt == "SINGLE_PROP" && v.data_path.is_empty() {
+                return false
+            }
+            match kind_from_target_kind(v.target_kind) {
+                .Some(k) => {
+                    match ba_commands.jv.parse_u64_opt(v.target_id.clone()) {
+                        .Some(num_id) => {
+                            if !dd_engine_has_id(e, k, num_id) {
+                                return false
+                            }
+                        },
+                        .None => {
+                            let found = e.find(k, v.target_id)
+                            if found is .Err(_) {
+                                return false
+                            }
+                        },
+                    }
+                },
+                .None => {},
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn target_summary_from_var(v: ba_commands.dom.DriverVar) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    let vt = var_type_from_str(v.var_type)
+    put(mut out, "id_type", ba_commands.jv.str_v(normalize_id_type(v.target_kind)))
+    if v.target_id.is_empty() {
+        put(mut out, "id", ba_commands.jv.null_v())
+    } else {
+        let idv = ba_commands.jv.str_v(v.target_id)
+        put(mut out, "id", idv)
+    }
+    put(mut out, "bone_target", ba_commands.jv.str_v(v.bone_target))
+    if vt == "CONTEXT_PROP" {
+        put(mut out, "context_property", ba_commands.jv.str_v("ACTIVE_SCENE"))
+        put(mut out, "data_path", ba_commands.jv.str_v(v.data_path))
+    } else if vt == "SINGLE_PROP" {
+        put(mut out, "data_path", ba_commands.jv.str_v(v.data_path))
+    } else if vt == "TRANSFORMS" {
+        let tr_ty = if v.transform_type.is_empty() {
+            ba_commands.jv.str_v("LOC_X")
+        } else {
+            ba_commands.jv.str_v(v.transform_type)
+        }
+        let tr_space = if v.transform_space.is_empty() {
+            ba_commands.jv.str_v("WORLD_SPACE")
+        } else {
+            ba_commands.jv.str_v(v.transform_space)
+        }
+        put(mut out, "transform_type", tr_ty)
+        put(mut out, "transform_space", tr_space)
+        put(mut out, "rotation_mode", ba_commands.jv.str_v("AUTO"))
+    } else if vt == "LOC_DIFF" {
+        let tr_space = if v.transform_space.is_empty() {
+            ba_commands.jv.str_v("WORLD_SPACE")
+        } else {
+            ba_commands.jv.str_v(v.transform_space)
+        }
+        put(mut out, "transform_space", tr_space)
+    }
+    put(mut out, "is_valid", ba_commands.jv.bool_v(target_basic_valid(v)))
+    out
+}
+
+priv fn driver_variable_row(v: ba_commands.dom.DriverVar) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "name", ba_commands.jv.str_v(v.name))
+    put(mut out, "type", ba_commands.jv.str_v(var_type_from_str(v.var_type)))
+    put(mut out, "is_valid", ba_commands.jv.bool_v(valid_variable_name(v.name)))
+    let targets = ba_commands.jv.arr()
+    let has_target = !v.target_id.is_empty() || !v.data_path.is_empty() || !v.bone_target.is_empty() || var_type_from_str(v.var_type) == "CONTEXT_PROP"
+    if has_target {
+        let tr = target_summary_from_var(v)
+        arr_push(mut targets, tr)
+    }
+    put(mut out, "targets", targets)
+    out
+}
+
+priv fn driver_owner_collection(kind: str) -> str {
+    let up = ba_commands.jv.upper(kind)
+    match up {
+        "OBJECT" | "OB" => "objects",
+        "MESH" | "ME" => "meshes",
+        "MATERIAL" | "MA" => "materials",
+        "CAMERA" | "CA" => "cameras",
+        "LIGHT" | "LA" => "lights",
+        "WORLD" | "WO" => "worlds",
+        "SCENE" | "SC" => "scenes",
+        "ARMATURE" | "AR" => "armatures",
+        "ACTION" | "AC" => "actions",
+        "COLLECTION" | "GR" => "collections",
+        "IMAGE" | "IM" => "images",
+        "CURVE" | "CURVES" | "CU" | "CV" => "hair_curves",
+        "NODETREE" | "NODEGROUP" | "NT" => "node_groups",
+        _ => "objects",
+    }
+}
+
+pub fn driver_row(d: ba_commands.dom.DriverData) -> std.json.Value {
+    driver_row_at(d, 0i32)
+}
+
+priv fn driver_row_at(d: ba_commands.dom.DriverData, position: i32) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(d.id))
+    put(mut out, "owner_id", ba_commands.jv.u64_v(d.owner_id))
+    put(mut out, "owner_kind", ba_commands.jv.str_v(d.owner_kind))
+    put(mut out, "owner_name", ba_commands.jv.str_v(d.owner_name))
+    put(mut out, "source", ba_commands.jv.str_v(d.owner_kind))
+    put(mut out, "data_path", ba_commands.jv.str_v(d.data_path))
+    put(mut out, "index", ba_commands.jv.i32_v(d.array_index))
+    put(mut out, "expression", ba_commands.jv.str_v(d.expression))
+    put(mut out, "use_self", ba_commands.jv.bool_v(d.use_self))
+    put(mut out, "mute", ba_commands.jv.bool_v(d.mute))
+    let scripted = driver_is_scripted(d)
+    let simple = scripted && !needs_interpreter(d)
+    put(mut out, "is_simple_expression", ba_commands.jv.bool_v(simple))
+    let valid = d.is_valid && !needs_interpreter(d) && all_variable_names_valid(d) && all_targets_basic_valid(d)
+    put(mut out, "is_valid", ba_commands.jv.bool_v(valid))
+    let coll = driver_owner_collection(d.owner_kind)
+    let rna = "${coll}[\"${d.owner_name}\"].animation_data.drivers[${position}]"
+    put(mut out, "rna_path", ba_commands.jv.str_v(rna))
+    let vars = ba_commands.jv.arr()
+    let n = d.variables.len()
+    let i: u64 = 0u64
+    while i < n {
+        let vrow = driver_variable_row(d.variables[i].clone())
+        arr_push(mut vars, vrow)
+        i = i + 1u64
+    }
+    put(mut out, "variables", vars)
+    out
+}
+
+priv fn driver_row_engine(e: ba_commands.dom.NativeEngine, d: ba_commands.dom.DriverData, position: i32) -> std.json.Value {
+    let row = driver_row_at(d, position)
+    if !driver_targets_exist(e, d) {
+        put(mut row, "is_valid", ba_commands.jv.bool_v(false))
+    }
+    row
+}
+
+priv fn driver_position(drivers: Vec<ba_commands.dom.DriverData>, idx: u64) -> i32 {
+    let owner_name = drivers[idx].owner_name.clone()
+    let owner_kind = drivers[idx].owner_kind.clone()
+    let pos: i32 = 0i32
+    let k: u64 = 0u64
+    while k < idx {
+        if drivers[k].owner_name == owner_name && drivers[k].owner_kind == owner_kind {
+            pos = pos + 1i32
+        }
+        k = k + 1u64
+    }
+    pos
+}
+
+priv fn fcurve_row(fc: ba_commands.dom.FCurveData, action_name: str) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "action", ba_commands.jv.str_v(action_name))
+    put(mut out, "data_path", ba_commands.jv.str_v(fc.data_path))
+    put(mut out, "index", ba_commands.jv.i32_v(fc.array_index))
+    put(mut out, "keyframe_count", ba_commands.jv.u64_v(fc.keyframes.len()))
+    put(mut out, "group", ba_commands.jv.str_v(fc.group))
+    put(mut out, "slot", ba_commands.jv.i32_v(fc.slot))
+    put(mut out, "mute", ba_commands.jv.bool_v(fc.mute))
+    put(mut out, "extrapolation", ba_commands.jv.str_v(fc.extrapolation))
+    put(mut out, "modifiers", ba_commands.jv.arr())
+    out
+}
+
+pub fn inspect_drivers(e: ba_commands.dom.NativeEngine) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    let drivers = e.doc.drivers.clone()
+    let darr = ba_commands.jv.arr()
+    let di: u64 = 0u64
+    while di < drivers.len() {
+        let row = driver_row_engine(e, drivers[di].clone(), driver_position(drivers.clone(), di))
+        arr_push(mut darr, row)
+        di = di + 1u64
+    }
+    put(mut out, "drivers", darr)
+    let actions = e.doc.actions.clone()
+    let farr = ba_commands.jv.arr()
+    for action in actions {
+        let fcs = action.fcurves.clone()
+        for fc in fcs {
+            let row = fcurve_row(fc, action.name)
+            arr_push(mut farr, row)
+        }
+    }
+    put(mut out, "fcurves", farr)
+    out
+}
+
+pub fn inspect_object_drivers(e: ba_commands.dom.NativeEngine, owner_name: str) -> std.json.Value {
+    let out = ba_commands.jv.arr()
+    let drivers = e.doc.drivers.clone()
+    let di: u64 = 0u64
+    while di < drivers.len() {
+        let d = drivers[di].clone()
+        if d.owner_name == owner_name {
+            let row = driver_row_engine(e, d, driver_position(drivers.clone(), di))
+            arr_push(mut out, row)
+        }
+        di = di + 1u64
+    }
+    out
+}
+
+priv fn prop_number_is_int(v: std.json.Value) -> bool {
+    let text = ba_commands.jv.encode(v)
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 46u8 || b == 101u8 || b == 69u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn prop_detailed_type(v: std.json.Value) -> str {
+    match v {
+        .Bool { .. } => "BOOL",
+        .Str { .. } => "STRING",
+        .List { items } => {
+            if items.len() == 0u64 {
+                return "FLOAT_ARRAY"
+            }
+            match items[0] {
+                .Bool { .. } => "BOOL_ARRAY",
+                .Number { .. } => {
+                    if prop_number_is_int(items[0]) { "INT_ARRAY" } else { "FLOAT_ARRAY" }
+                },
+                _ => "FLOAT_ARRAY",
+            }
+        },
+        .Number { .. } => {
+            if prop_number_is_int(v) { "INT" } else { "FLOAT" }
+        },
+        _ => "FLOAT",
+    }
+}
+
+priv fn prop_detailed_entry(v: std.json.Value) -> std.json.Value {
+    let o = ba_commands.jv.obj()
+    put(mut o, "value", v.clone())
+    put(mut o, "type", ba_commands.jv.str_v(prop_detailed_type(v)))
+    put(mut o, "subtype", ba_commands.jv.str_v("NONE"))
+    o
+}
+
+pub fn inspect_props(e: ba_commands.dom.NativeEngine, h: ba_commands.dom.Handle) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let out = ba_commands.jv.obj()
+    let keys = match e.idprop_keys(h) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(shim_err("idprop_keys", err)),
+    }
+    ba_commands.jv.sort_strs(mut keys)
+    for k in keys {
+        if k == "_RNA_UI" {
+            continue
+        }
+        let get_r = e.idprop_get(h, k.clone())
+        if get_r is .Ok(v) {
+            let entry = prop_detailed_entry(v)
+            put(mut out, k, entry)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn collection_tree(flat: std.json.Value) -> std.json.Value {
+    let items = ba_commands.jv.items(flat)
+    let n = items.len()
+    let names: Vec<str> = Vec.new<str>()
+    let first_idx: Vec<u64> = Vec.new<u64>()
+    let parents: Vec<u64> = Vec.new<u64>()
+    let nodes: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let max_parent = std.u64.MAX
+    let index: u64 = 0u64
+    while index < n {
+        let node = items[index].clone()
+        let parent_opt = ba_commands.jv.str_at(node, "parent")
+        let parent = max_parent
+        if parent_opt is .Some(pname) {
+            let k: u64 = 0u64
+            while k < names.len() {
+                if names[k] == pname {
+                    parent = first_idx[k]
+                    break
+                }
+                k = k + 1u64
+            }
+        }
+        parents.push(parent)
+        let name_opt = ba_commands.jv.str_at(node, "name")
+        if name_opt is .Some(nm) {
+            let known = false
+            let k: u64 = 0u64
+            while k < names.len() {
+                if names[k] == nm {
+                    known = true
+                    break
+                }
+                k = k + 1u64
+            }
+            if !known {
+                names.push(nm)
+                first_idx.push(index)
+            }
+        }
+        let node_m = node.clone()
+        ba_commands.jv.remove(mut node_m, "parent")
+        let objs_opt = ba_commands.jv.i64_at(node_m, "objects")
+        if objs_opt is .Some(c) {
+            if c == 0i64 {
+                ba_commands.jv.remove(mut node_m, "objects")
+            }
+        }
+        let names_opt = ba_commands.jv.get(node_m, "names")
+        if names_opt is .Some(names_v) {
+            if ba_commands.jv.keys(names_v).len() == 0u64 {
+                ba_commands.jv.remove(mut node_m, "names")
+            }
+        }
+        nodes.push(move node_m)
+        index = index + 1u64
+    }
+    let children: Vec<Vec<std.json.Value>> = Vec.new<Vec<std.json.Value>>()
+    let c: u64 = 0u64
+    while c < n {
+        children.push(Vec.new<std.json.Value>())
+        c = c + 1u64
+    }
+    let roots: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let idx: u64 = n
+    while idx > 0u64 {
+        idx = idx - 1u64
+        if nodes.len() == 0u64 {
+            break
+        }
+        let node_val = nodes[nodes.len() - 1u64].clone()
+        nodes.truncate(nodes.len() - 1u64)
+        let node = node_val
+        let own = children[idx].clone()
+        let rev: Vec<std.json.Value> = Vec.new<std.json.Value>()
+        let own_m = own
+        while own_m.len() > 0u64 {
+            let x = own_m[own_m.len() - 1u64].clone()
+            own_m.truncate(own_m.len() - 1u64)
+            rev.push(move x)
+        }
+        if rev.len() > 0u64 {
+            let child_list = list_of(rev)
+            put(mut node, "children", child_list)
+        }
+        let parent = parents[idx]
+        if parent != max_parent {
+            children[parent].push(move node)
+        } else {
+            roots.push(move node)
+        }
+    }
+    let out = ba_commands.jv.arr()
+    let roots_m = roots.clone()
+    while roots_m.len() > 0u64 {
+        if roots_m.len() == 0u64 {
+            break
+        }
+        let x = roots_m[roots_m.len() - 1u64].clone()
+        roots_m.truncate(roots_m.len() - 1u64)
+        arr_push(mut out, x)
+    }
+    out
+}
+
+priv fn shape_anchors(anchors: std.json.Value) -> std.json.Value {
+    let items = ba_commands.jv.items(anchors)
+    let out = ba_commands.jv.arr()
+    for entry in items {
+        let e = entry.clone()
+        let aopt = ba_commands.jv.get(e, "anchor")
+        if aopt is .Some(anchor) {
+            ba_commands.jv.remove(mut e, "anchor")
+            let vopt = ba_commands.jv.get(anchor, "value")
+            if vopt is .Some(val) {
+                put(mut e, "value", val)
+            }
+            let topt = ba_commands.jv.get(anchor, "type")
+            if topt is .Some(tyv) {
+                put(mut e, "type", tyv)
+            }
+        }
+        arr_push(mut out, e)
+    }
+    out
+}
+
+priv fn drop_anchor_only_controls(controls: std.json.Value) -> std.json.Value {
+    let items = ba_commands.jv.items(controls)
+    let out = ba_commands.jv.arr()
+    for entry in items {
+        let keep = true
+        let popt = ba_commands.jv.get(entry, "props")
+        if popt is .Some(props) {
+            let ks = ba_commands.jv.keys(props)
+            let any = false
+            let i: u64 = 0u64
+            while i < ks.len() {
+                if ks[i] != "anchor" {
+                    any = true
+                }
+                i = i + 1u64
+            }
+            keep = any
+        }
+        if keep {
+            arr_push(mut out, entry)
+        }
+    }
+    out
+}
+
+priv fn bound_too_large(v: std.json.Value, key: str) -> bool {
+    match ba_commands.jv.f64_at(v, key) {
+        .Some(x) => std.f64.abs(x) >= NO_BOUND,
+        .None => false,
+    }
+}
+
+pub fn shape_control_props(props: std.json.Value) -> std.json.Value {
+    let entries = ba_commands.jv.entries(props)
+    let out = ba_commands.jv.obj()
+    for pair in entries {
+        let (key, prop) = pair
+        let p = prop.clone()
+        ba_commands.jv.remove(mut p, "step")
+        ba_commands.jv.remove(mut p, "precision")
+        let sub_opt = ba_commands.jv.str_at(p, "subtype")
+        if sub_opt is .Some(sub) {
+            if sub == "NONE" {
+                ba_commands.jv.remove(mut p, "subtype")
+            }
+        }
+        let ty_opt = ba_commands.jv.str_at(p, "type")
+        if ty_opt is .Some(ty) {
+            if ty == "FLOAT" {
+                ba_commands.jv.remove(mut p, "type")
+            }
+        }
+        if opt_val_eq(ba_commands.jv.get(p, "soft_min"), ba_commands.jv.get(p, "min")) {
+            ba_commands.jv.remove(mut p, "soft_min")
+        }
+        if opt_val_eq(ba_commands.jv.get(p, "soft_max"), ba_commands.jv.get(p, "max")) {
+            ba_commands.jv.remove(mut p, "soft_max")
+        }
+        if bound_too_large(p, "min") {
+            ba_commands.jv.remove(mut p, "min")
+        }
+        if bound_too_large(p, "max") {
+            ba_commands.jv.remove(mut p, "max")
+        }
+        if bound_too_large(p, "soft_min") {
+            ba_commands.jv.remove(mut p, "soft_min")
+        }
+        if bound_too_large(p, "soft_max") {
+            ba_commands.jv.remove(mut p, "soft_max")
+        }
+        if opt_val_eq(ba_commands.jv.get(p, "default"), ba_commands.jv.get(p, "value")) {
+            ba_commands.jv.remove(mut p, "default")
+        }
+        put(mut out, key, p)
+    }
+    out
+}
+
+pub fn drop_unset_deep(value: std.json.Value) -> std.json.Value {
+    let v = value.clone()
+    match v {
+        .List { items } => {
+            let out = ba_commands.jv.arr()
+            let n = items.len()
+            let i: u64 = 0u64
+            while i < n {
+                let r = drop_unset_deep(items[i].clone())
+                arr_push(mut out, r)
+                i = i + 1u64
+            }
+            out
+        },
+        .Object { keys, values } => {
+            let out = ba_commands.jv.obj()
+            let n = keys.len()
+            let i: u64 = 0u64
+            while i < n {
+                let k = keys[i].clone()
+                let vv = values[i].clone()
+                if k == "value" || !is_null_value(vv) {
+                    let r = drop_unset_deep(vv)
+                    put(mut out, k, r)
+                }
+                i = i + 1u64
+            }
+            out
+        },
+        other => other,
+    }
+}
+
+priv fn image_format(code: i64) -> Option<str> {
+    match code {
+        0i64 => .Some("TARGA"),
+        1i64 => .Some("IRIS"),
+        4i64 => .Some("JPEG"),
+        14i64 => .Some("TARGA_RAW"),
+        17i64 => .Some("PNG"),
+        20i64 => .Some("BMP"),
+        21i64 => .Some("HDR"),
+        22i64 => .Some("TIFF"),
+        23i64 => .Some("OPEN_EXR"),
+        24i64 => .Some("FFMPEG"),
+        26i64 => .Some("CINEON"),
+        27i64 => .Some("DPX"),
+        28i64 => .Some("OPEN_EXR_MULTILAYER"),
+        30i64 => .Some("JPEG2000"),
+        35i64 => .Some("WEBP"),
+        _ => .None,
+    }
+}
+
+priv fn output_settings(scene: ba_commands.dom.SceneData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    let r = scene.render.clone()
+    if !r.filepath.is_empty() {
+        put(mut out, "path", ba_commands.jv.str_v(r.filepath))
+    }
+    if !r.file_format.is_empty() {
+        put(mut out, "format", ba_commands.jv.str_v(ba_commands.jv.upper(r.file_format)))
+    }
+    if r.film_transparent {
+        put(mut out, "film_transparent", ba_commands.jv.bool_v(true))
+    }
+    out
+}
+
+priv fn markers_json(scene: ba_commands.dom.SceneData) -> std.json.Value {
+    let out = ba_commands.jv.arr()
+    let markers = scene.markers.clone()
+    let n = markers.len()
+    let i: u64 = 0u64
+    while i < n {
+        let m = markers[i].clone()
+        let row = ba_commands.jv.obj()
+        put(mut row, "index", ba_commands.jv.u64_v(i))
+        put(mut row, "name", ba_commands.jv.str_v(m.name))
+        put(mut row, "frame", ba_commands.jv.i64_v(m.frame.to_i64()))
+        put(mut row, "camera", ba_commands.jv.opt_str_v(m.camera))
+        arr_push(mut out, row)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn shots_json(e: ba_commands.dom.NativeEngine, scene: ba_commands.dom.SceneData, frame_start: i32, frame_end: i32) -> std.json.Value {
+    let _ = scene
+    let out = ba_commands.jv.arr()
+    let lim = ba_commands.shots.MAX_FRAME
+    let start = min_i32(max_i32(frame_start, -lim), lim)
+    let end = min_i32(max_i32(frame_end, -lim), lim)
+    let resolved = ba_commands.shots.shots(e, start, end)
+    let shots = resolved.0
+    let i: u64 = 0u64
+    while i < shots.len() {
+        let row = ba_commands.shots.Shot.to_json(shots[i])
+        arr_push(mut out, row)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn shape_section(section: std.json.Value, objects: std.json.Value, kind: str) -> std.json.Value {
+    let items = ba_commands.jv.items(section)
+    let rows = ba_commands.jv.items(objects)
+    let out = ba_commands.jv.arr()
+    for item in items {
+        let it = item.clone()
+        let iname = ba_commands.jv.str_or(it, "name", "")
+        let idx: u64 = 0u64
+        while idx < rows.len() {
+            let row = rows[idx].clone()
+            let rname = ba_commands.jv.str_or(row, "name", "")
+            let rtype = ba_commands.jv.str_or(row, "type", "")
+            if rname == iname && rtype == kind {
+                let lopt = ba_commands.jv.get(row, "location")
+                if lopt is .Some(lv) {
+                    put(mut it, "location", lv)
+                }
+                let ropt = ba_commands.jv.get(row, "rotation_euler")
+                if ropt is .Some(rv) {
+                    put(mut it, "rotation_euler", rv)
+                }
+                let popt = ba_commands.jv.get(row, "parent")
+                if popt is .Some(pv) {
+                    put(mut it, "parent", pv)
+                }
+                break
+            }
+            idx = idx + 1u64
+        }
+        arr_push(mut out, it)
+    }
+    out
+}
+
+priv fn scene_object_rows(e: ba_commands.dom.NativeEngine) -> Result<Vec<std.json.Value>, ba_protocol.CommandError> {
+    let rows: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let handles = e.scene_objects()
+    for h in handles {
+        let obj = match e.object_data_by_handle(h) {
+            .Ok(o) => o,
+            .Err(err) => return .Err(shim_err("object_data_by_handle", err)),
+        }
+        let row = object_row(e, obj, RowOpts.basic())?
+        rows.push(move row)
+    }
+    .Ok(rows)
+}
+
+priv fn shape_control_props_in_list(list: std.json.Value) -> std.json.Value {
+    let items = ba_commands.jv.items(list)
+    let out = ba_commands.jv.arr()
+    for entry in items {
+        let e = entry.clone()
+        let popt = ba_commands.jv.get(e, "props")
+        if popt is .Some(props) {
+            let shaped = shape_control_props(props)
+            put(mut e, "props", shaped)
+        }
+        arr_push(mut out, e)
+    }
+    out
+}
+
+priv fn shape_armature_controls(arms: std.json.Value) -> std.json.Value {
+    let items = ba_commands.jv.items(arms)
+    let out = ba_commands.jv.arr()
+    for arm in items {
+        let a = arm.clone()
+        let copt = ba_commands.jv.get(a, "controls")
+        if copt is .Some(ctrls) {
+            let cl = ctrls.clone()
+            let shaped = shape_control_props_in_list(cl)
+            put(mut a, "controls", shaped)
+        }
+        arr_push(mut out, a)
+    }
+    out
+}
+
+priv fn shape_overview_raw(e: ba_commands.dom.NativeEngine, raw: std.json.Value, objects: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let out = ba_commands.jv.obj()
+    let entries = ba_commands.jv.entries(raw)
+    for pair in entries {
+        let (key, value) = pair
+        if key == "custom_props" {
+            let filtered = drop_anchor_only_controls(value)
+            put(mut out, "custom_props", filtered)
+        } else if key == "anchors" {
+            let shaped = shape_anchors(value)
+            put(mut out, key, shaped)
+        } else if key == "cameras" || key == "lights" {
+            let kind = if key == "cameras" { "CAMERA" } else { "LIGHT" }
+            let shaped = shape_section(value, objects, kind)
+            if !is_empty_value(shaped) {
+                put(mut out, key, shaped)
+            }
+        } else {
+            if !is_empty_value(value) {
+                put(mut out, key, value)
+            }
+        }
+    }
+    let scene = match e.active_scene_data() {
+        .Ok(s) => s,
+        .Err(err) => return .Err(shim_err("active_scene_data", err)),
+    }
+    let output = output_settings(scene)
+    if !is_empty_value(output) {
+        put(mut out, "output", output)
+    }
+    let base = scene.render.fps_base.to_f64()
+    if std.f64.is_finite(base) && base > 0.0 && std.f64.abs(base - 1.0) > 0.000001 {
+        put(mut out, "fps_base", ba_commands.jv.f64_v(round5(base)))
+    }
+    let markers = markers_json(scene)
+    if !is_empty_value(markers) {
+        put(mut out, "markers", markers)
+    }
+    let shots = shots_json(e, scene, scene.frame_start, scene.frame_end)
+    if !is_empty_value(shots) {
+        put(mut out, "shots", shots)
+    }
+    let cp_opt = ba_commands.jv.get(out, "custom_props")
+    if cp_opt is .Some(cp) {
+        let shaped = shape_control_props_in_list(cp)
+        put(mut out, "custom_props", shaped)
+    }
+    let arms_opt = ba_commands.jv.get(out, "armatures")
+    if arms_opt is .Some(arms) {
+        let shaped = shape_armature_controls(arms)
+        put(mut out, "armatures", shaped)
+    }
+    let cleaned = drop_unset_deep(out)
+    .Ok(cleaned)
+}
+
+pub fn build_overview(e: ba_commands.dom.NativeEngine, params: std.json.Value) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let raw = match e.inspect_overview() {
+        .Ok(v) => v,
+        .Err(err) => return .Err(shim_err("inspect_overview", err)),
+    }
+    let rows_vec = scene_object_rows(e)?
+    let objects = list_of(rows_vec)
+    let out = shape_overview_raw(e, raw, objects)?
+    let compact = !ba_commands.jv.bool_or(params, "detail", false)
+    if compact {
+        ba_commands.compact.bound_overview(mut out)
+    }
+    let cols_opt = ba_commands.jv.get(out, "collections")
+    if cols_opt is .Some(cols) {
+        let tree = collection_tree(cols)
+        put(mut out, "collections", tree)
+    }
+    .Ok(out)
+}
+
+priv fn math_vec3_json(v: ba_commands.math.Vec3) -> std.json.Value {
+    let a = ba_commands.math.Vec3.to_arr(v)
+    ba_commands.jv.f64_3_v(finite3(a))
+}
+
+priv fn mat4_rows_json(m: ba_commands.math.Mat4) -> std.json.Value {
+    let r = ba_commands.math.Mat4.to_rows(m)
+    let out = ba_commands.jv.arr()
+    let row_idx: u64 = 0u64
+    while row_idx < 4u64 {
+        let base = row_idx * 4u64
+        let row = ba_commands.jv.arr()
+        let j: u64 = 0u64
+        while j < 4u64 {
+            let v = ba_commands.jv.f64_v(finite_or_zero(r[base + j]))
+            arr_push(mut row, v)
+            j = j + 1u64
+        }
+        arr_push(mut out, row)
+        row_idx = row_idx + 1u64
+    }
+    out
+}
+
+priv fn world_bbox_json(e: ba_commands.dom.NativeEngine, obj_name: str) -> std.json.Value {
+    let mesh_r = e.evaluated_mesh_named(obj_name)
+    if mesh_r is .Ok(em) {
+        let positions = em.positions.clone()
+        if positions.len() == 0u64 {
+            return ba_commands.jv.null_v()
+        }
+        let first = true
+        let minx: f32 = 0.0
+        let miny: f32 = 0.0
+        let minz: f32 = 0.0
+        let maxx: f32 = 0.0
+        let maxy: f32 = 0.0
+        let maxz: f32 = 0.0
+        let i: u64 = 0u64
+        while i < positions.len() {
+            let p = positions[i]
+            if first {
+                minx = p[0]
+                miny = p[1]
+                minz = p[2]
+                maxx = p[0]
+                maxy = p[1]
+                maxz = p[2]
+                first = false
+            } else {
+                if p[0] < minx { minx = p[0] }
+                if p[1] < miny { miny = p[1] }
+                if p[2] < minz { minz = p[2] }
+                if p[0] > maxx { maxx = p[0] }
+                if p[1] > maxy { maxy = p[1] }
+                if p[2] > maxz { maxz = p[2] }
+            }
+            i = i + 1u64
+        }
+        let out = ba_commands.jv.obj()
+        put(mut out, "min", ba_commands.jv.f32_3_v([minx, miny, minz]))
+        put(mut out, "max", ba_commands.jv.f32_3_v([maxx, maxy, maxz]))
+        return out
+    }
+    ba_commands.jv.null_v()
+}
+
+priv fn modifiers_json(mods: Vec<ba_commands.dom.ModifierData>) -> std.json.Value {
+    let out = ba_commands.jv.arr()
+    let n = mods.len()
+    let i: u64 = 0u64
+    while i < n {
+        let m = mods[i].clone()
+        let row = ba_commands.jv.obj()
+        put(mut row, "name", ba_commands.jv.str_v(m.name))
+        put(mut row, "kind", ba_commands.jv.str_v(m.kind))
+        put(mut row, "show_viewport", ba_commands.jv.bool_v(m.show_viewport))
+        put(mut row, "show_render", ba_commands.jv.bool_v(m.show_render))
+        put(mut row, "show_in_editmode", ba_commands.jv.bool_v(m.show_in_editmode))
+        put(mut row, "object", ba_commands.jv.opt_str_v(m.object))
+        put(mut row, "vertex_group", ba_commands.jv.str_v(m.vertex_group))
+        arr_push(mut out, row)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn constraints_json(cons: Vec<ba_commands.dom.ConstraintData>) -> std.json.Value {
+    let out = ba_commands.jv.arr()
+    let n = cons.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = cons[i].clone()
+        let row = ba_commands.jv.obj()
+        put(mut row, "id", ba_commands.jv.u64_v(c.id))
+        put(mut row, "name", ba_commands.jv.str_v(c.name))
+        put(mut row, "kind", ba_commands.jv.str_v(c.kind))
+        put(mut row, "mute", ba_commands.jv.bool_v(c.mute))
+        put(mut row, "influence", ba_commands.jv.f32_v(c.influence))
+        put(mut row, "target", ba_commands.jv.opt_str_v(c.target))
+        put(mut row, "subtarget", ba_commands.jv.str_v(c.subtarget))
+        put(mut row, "owner_space", ba_commands.jv.str_v(c.owner_space))
+        put(mut row, "target_space", ba_commands.jv.str_v(c.target_space))
+        arr_push(mut out, row)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn vertex_groups_json(groups: Vec<ba_commands.dom.VertexGroup>) -> std.json.Value {
+    let out = ba_commands.jv.arr()
+    let n = groups.len()
+    let i: u64 = 0u64
+    while i < n {
+        let g = groups[i].clone()
+        let row = ba_commands.jv.obj()
+        put(mut row, "name", ba_commands.jv.str_v(g.name))
+        put(mut row, "index", ba_commands.jv.u32_v(g.index))
+        put(mut row, "locked", ba_commands.jv.bool_v(g.locked))
+        put(mut row, "weights", ba_commands.jv.u64_v(g.weights.len()))
+        arr_push(mut out, row)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn pose_bones_json(bones: Vec<ba_commands.dom.PoseBoneData>) -> std.json.Value {
+    let out = ba_commands.jv.arr()
+    let n = bones.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = bones[i].clone()
+        let row = ba_commands.jv.obj()
+        put(mut row, "name", ba_commands.jv.str_v(b.name))
+        put(mut row, "rotation_mode", ba_commands.jv.str_v(b.rotation_mode))
+        put(mut row, "location", ba_commands.jv.f32_3_v(b.location))
+        put(mut row, "rotation_euler", ba_commands.jv.f32_3_v(b.rotation_euler))
+        put(mut row, "scale", ba_commands.jv.f32_3_v(b.scale))
+        put(mut row, "constraints", constraints_json(b.constraints))
+        arr_push(mut out, row)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn nla_tracks_json(tracks: Vec<ba_commands.dom.NlaTrackData>) -> std.json.Value {
+    let out = ba_commands.jv.arr()
+    let n = tracks.len()
+    let i: u64 = 0u64
+    while i < n {
+        let t = tracks[i].clone()
+        let row = ba_commands.jv.obj()
+        put(mut row, "name", ba_commands.jv.str_v(t.name))
+        put(mut row, "mute", ba_commands.jv.bool_v(t.mute))
+        put(mut row, "is_solo", ba_commands.jv.bool_v(t.is_solo))
+        put(mut row, "strips", ba_commands.jv.u64_v(t.strips.len()))
+        arr_push(mut out, row)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn rigid_body_json(rb: ba_commands.dom.RigidBodyData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "enabled", ba_commands.jv.bool_v(rb.enabled))
+    put(mut out, "body_type", ba_commands.jv.str_v(rb.body_type))
+    put(mut out, "collision_shape", ba_commands.jv.str_v(rb.collision_shape))
+    put(mut out, "mass", ba_commands.jv.f32_v(rb.mass))
+    put(mut out, "friction", ba_commands.jv.f32_v(rb.friction))
+    put(mut out, "restitution", ba_commands.jv.f32_v(rb.restitution))
+    put(mut out, "linear_damping", ba_commands.jv.f32_v(rb.linear_damping))
+    put(mut out, "angular_damping", ba_commands.jv.f32_v(rb.angular_damping))
+    put(mut out, "kinematic", ba_commands.jv.bool_v(rb.kinematic))
+    out
+}
+
+priv fn action_binding_json(a: ba_commands.dom.BoundAction) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "action_id", ba_commands.jv.u64_v(a.action.id))
+    put(mut out, "slot", ba_commands.jv.i32_v(a.slot))
+    out
+}
+
+priv fn armature_bones_json(e: ba_commands.dom.NativeEngine, obj: ba_commands.dom.ObjectData) -> Option<std.json.Value> {
+    let handle_opt: Option<ba_commands.dom.Handle> = match e.find(ba_commands.dom.Kind.Object, obj.name) {
+        .Ok(h) => Option.Some(h),
+        .Err(_) => Option.None,
+    }
+    let .Some(ob_h) = handle_opt else { return .None }
+    let pose = match e.evaluated_bone_matrices(ob_h) {
+        .Ok(p) => p,
+        .Err(_) => { return .None }
+    }
+    let bone_names: Vec<str> = Vec.new<str>()
+    let bone_lengths: Vec<f32> = Vec.new<f32>()
+    let arms = e.doc.armatures.clone()
+    for arm in arms {
+        if arm.id == obj.data_id {
+            let bs = arm.bones.clone()
+            for b in bs {
+                bone_names.push(b.name.clone())
+                bone_lengths.push(b.length)
+            }
+        }
+    }
+    let world_m = ba_commands.math.Mat4.from_rows_f32(pose.world)
+    let out = ba_commands.jv.arr()
+    let bones = pose.bones.clone()
+    let n = bones.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = bones[i].clone()
+        let bm = ba_commands.math.Mat4.from_rows_f32(b.matrix)
+        let wm = ba_commands.math.Mat4.mul(world_m, bm)
+        let head = ba_commands.math.Mat4.translation(wm)
+        let len: f32 = 0.0
+        let k: u64 = 0u64
+        while k < bone_names.len() {
+            if bone_names[k] == b.name {
+                len = bone_lengths[k]
+                break
+            }
+            k = k + 1u64
+        }
+        let ydir = ba_commands.math.Mat4.transform_vec(wm, ba_commands.math.Vec3.new(0.0, 1.0, 0.0))
+        let tail = ba_commands.math.Vec3.add(head, ba_commands.math.Vec3.scale(ydir, len.to_f64()))
+        let row = ba_commands.jv.obj()
+        put(mut row, "name", ba_commands.jv.str_v(b.name))
+        put(mut row, "head", math_vec3_json(head))
+        put(mut row, "tail", math_vec3_json(tail))
+        put(mut row, "matrix_world", mat4_rows_json(wm))
+        arr_push(mut out, row)
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+pub fn object_row(e: ba_commands.dom.NativeEngine, obj: ba_commands.dom.ObjectData, opts: RowOpts) -> Result<std.json.Value, ba_protocol.CommandError> {
+    let out = ba_commands.jv.obj()
+    let wm = e.world_matrix_of(obj.name)
+    let (wl, wq, ws) = ba_commands.math.Mat4.decompose(wm)
+    let wr = ba_commands.math.Quat.to_euler(wq, "XYZ")
+    let wl_arr = ba_commands.math.Vec3.to_arr(wl)
+    let wr_arr = ba_commands.math.Vec3.to_arr(wr)
+    let ws_arr = ba_commands.math.Vec3.to_arr(ws)
+    let ty = if obj.obj_type.is_empty() {
+        ba_commands.dom.Kind.as_str(obj.data_kind)
+    } else {
+        obj.obj_type.clone()
+    }
+    put(mut out, "id", ba_commands.jv.u64_v(obj.id))
+    put(mut out, "name", ba_commands.jv.str_v(obj.name))
+    put(mut out, "type", ba_commands.jv.str_v(ty))
+    put(mut out, "data_id", ba_commands.jv.u64_v(obj.data_id))
+    put(mut out, "data_kind", ba_commands.jv.str_v(ba_commands.dom.Kind.as_str(obj.data_kind)))
+    put(mut out, "parent", ba_commands.jv.opt_str_v(obj.parent))
+    put(mut out, "parent_type", ba_commands.jv.str_v(obj.parent_type))
+    put(mut out, "parent_bone", ba_commands.jv.str_v(obj.parent_bone))
+    put(mut out, "location", ba_commands.jv.f64_3_v(finite3(wl_arr)))
+    put(mut out, "rotation_euler", ba_commands.jv.f64_3_v(finite3(wr_arr)))
+    put(mut out, "scale", ba_commands.jv.f64_3_v(finite3(ws_arr)))
+    let ll = f32_3_to_f64(obj.location)
+    let lr = f32_3_to_f64(obj.rotation_euler)
+    let ls = f32_3_to_f64(obj.scale)
+    put(mut out, "local_location", ba_commands.jv.f64_3_v(finite3(ll)))
+    put(mut out, "local_rotation_euler", ba_commands.jv.f64_3_v(finite3(lr)))
+    put(mut out, "local_scale", ba_commands.jv.f64_3_v(finite3(ls)))
+    put(mut out, "rotation_mode", ba_commands.jv.str_v(obj.rotation_mode))
+    put(mut out, "matrix_world", mat4_rows_json(wm))
+    put(mut out, "world_bbox", world_bbox_json(e, obj.name))
+    put(mut out, "hide_viewport", ba_commands.jv.bool_v(obj.hide_viewport))
+    put(mut out, "hide_render", ba_commands.jv.bool_v(obj.hide_render))
+    put(mut out, "hide_set", ba_commands.jv.bool_v(obj.hide_set))
+    put(mut out, "hide_select", ba_commands.jv.bool_v(obj.hide_select))
+    put(mut out, "mode", ba_commands.jv.u32_v(obj.mode))
+    put(mut out, "instance_type", ba_commands.jv.str_v(obj.instance_type))
+    put(mut out, "instance_collection", ba_commands.jv.opt_str_v(obj.instance_collection))
+    put(mut out, "pass_index", ba_commands.jv.i32_v(obj.pass_index))
+    put(mut out, "color", ba_commands.jv.f32_4_v(obj.color))
+    put(mut out, "material_slots", ba_commands.jv.str_list_v(obj.material_slots.view_of()))
+    put(mut out, "vertex_groups", vertex_groups_json(obj.vertex_groups))
+    put(mut out, "modifiers", modifiers_json(obj.modifiers))
+    put(mut out, "constraints", constraints_json(obj.constraints))
+    put(mut out, "pose_bones", pose_bones_json(obj.pose_bones))
+    put(mut out, "nla_tracks", nla_tracks_json(obj.nla_tracks))
+    put(mut out, "custom_props", props_json(obj.idprops))
+    put(mut out, "idprop_bytes", ba_commands.jv.u64_v(obj.idprop_bytes.len()))
+    let rb_opt = obj.rigid_body.clone()
+    if rb_opt is .Some(rb) {
+        put(mut out, "rigid_body", rigid_body_json(rb))
+    }
+    let act_opt = obj.action
+    if act_opt is .Some(act) {
+        put(mut out, "action", action_binding_json(act))
+    }
+    if opts.include_bones && ty == "ARMATURE" {
+        let bones_opt = armature_bones_json(e, obj)
+        if bones_opt is .Some(bones_v) {
+            put(mut out, "bones", bones_v)
+        }
+    }
+    .Ok(out)
+}
+
+pub fn material_row(m: ba_commands.dom.MaterialData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(m.id))
+    put(mut out, "name", ba_commands.jv.str_v(m.name))
+    put(mut out, "use_nodes", ba_commands.jv.bool_v(m.use_nodes))
+    put(mut out, "diffuse_color", ba_commands.jv.f32_4_v(m.diffuse_color))
+    put(mut out, "metallic", ba_commands.jv.f32_v(m.metallic))
+    put(mut out, "roughness", ba_commands.jv.f32_v(m.roughness))
+    put(mut out, "specular_ior_level", ba_commands.jv.f32_v(m.specular_ior_level))
+    put(mut out, "blend_method", ba_commands.jv.str_v(m.blend_method))
+    put(mut out, "surface_render_method", ba_commands.jv.str_v(m.surface_render_method))
+    put(mut out, "use_backface_culling", ba_commands.jv.bool_v(m.use_backface_culling))
+    put(mut out, "alpha_threshold", ba_commands.jv.f32_v(m.alpha_threshold))
+    put(mut out, "use_fake_user", ba_commands.jv.bool_v(m.use_fake_user))
+    put(mut out, "users", ba_commands.jv.u32_v(m.users))
+    put(mut out, "library", ba_commands.jv.opt_str_v(m.library))
+    put(mut out, "asset_tags", ba_commands.jv.str_list_v(m.asset_tags.view_of()))
+    put(mut out, "asset_catalog", ba_commands.jv.str_v(m.asset_catalog))
+    put(mut out, "idprops", props_json(m.idprops))
+    put(mut out, "node_tree_nodes", ba_commands.jv.u64_v(m.node_tree.nodes.len()))
+    put(mut out, "node_tree_links", ba_commands.jv.u64_v(m.node_tree.links.len()))
+    out
+}
+
+pub fn mesh_row(m: ba_commands.dom.MeshData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(m.id))
+    put(mut out, "name", ba_commands.jv.str_v(m.name))
+    put(mut out, "verts", ba_commands.jv.u64_v(ba_commands.dom.MeshGeometry.vert_count(m.geom)))
+    put(mut out, "edges", ba_commands.jv.u64_v(ba_commands.dom.MeshGeometry.edge_count(m.geom)))
+    put(mut out, "faces", ba_commands.jv.u64_v(ba_commands.dom.MeshGeometry.face_count(m.geom)))
+    put(mut out, "corners", ba_commands.jv.u64_v(ba_commands.dom.MeshGeometry.corner_count(m.geom)))
+    let uvs = ba_commands.jv.arr()
+    let i: u64 = 0u64
+    while i < m.uv_layers.len() {
+        let uv = m.uv_layers[i].clone()
+        let row = ba_commands.jv.obj()
+        put(mut row, "name", ba_commands.jv.str_v(uv.name))
+        put(mut row, "active", ba_commands.jv.bool_v(uv.active))
+        put(mut row, "active_render", ba_commands.jv.bool_v(uv.active_render))
+        put(mut row, "count", ba_commands.jv.u64_v(uv.uvs.len()))
+        arr_push(mut uvs, row)
+        i = i + 1u64
+    }
+    put(mut out, "uv_layers", uvs)
+    let attrs = ba_commands.jv.arr()
+    i = 0u64
+    while i < m.attributes.len() {
+        let a = m.attributes[i].clone()
+        let row = ba_commands.jv.obj()
+        put(mut row, "name", ba_commands.jv.str_v(a.name))
+        put(mut row, "domain", ba_commands.jv.str_v(ba_commands.dom.MeshAttributeDomain.as_str(a.domain)))
+        put(mut row, "data_type", ba_commands.jv.str_v(ba_commands.dom.MeshAttributeType.as_str(a.data_type)))
+        put(mut row, "len", ba_commands.jv.u64_v(attr_values_len(a.values)))
+        arr_push(mut attrs, row)
+        i = i + 1u64
+    }
+    put(mut out, "attributes", attrs)
+    let sk = ba_commands.jv.arr()
+    i = 0u64
+    while i < m.shape_keys.len() {
+        let s = m.shape_keys[i].clone()
+        let row = ba_commands.jv.obj()
+        put(mut row, "name", ba_commands.jv.str_v(s.name))
+        put(mut row, "value", ba_commands.jv.f32_v(s.value))
+        put(mut row, "mute", ba_commands.jv.bool_v(s.mute))
+        arr_push(mut sk, row)
+        i = i + 1u64
+    }
+    put(mut out, "shape_keys", sk)
+    put(mut out, "materials", ba_commands.jv.str_list_v(m.materials.view_of()))
+    put(mut out, "use_fake_user", ba_commands.jv.bool_v(m.use_fake_user))
+    put(mut out, "users", ba_commands.jv.u32_v(m.users))
+    put(mut out, "library", ba_commands.jv.opt_str_v(m.library))
+    put(mut out, "active_color", ba_commands.jv.str_v(m.active_color))
+    put(mut out, "default_color", ba_commands.jv.str_v(m.default_color))
+    put(mut out, "idprops", props_json(m.idprops))
+    out
+}
+
+pub fn camera_row(c: ba_commands.dom.CameraData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(c.id))
+    put(mut out, "name", ba_commands.jv.str_v(c.name))
+    put(mut out, "type", ba_commands.jv.str_v(c.cam_type))
+    put(mut out, "lens", ba_commands.jv.f32_v(c.lens))
+    put(mut out, "ortho_scale", ba_commands.jv.f32_v(c.ortho_scale))
+    put(mut out, "sensor_width", ba_commands.jv.f32_v(c.sensor_width))
+    put(mut out, "sensor_height", ba_commands.jv.f32_v(c.sensor_height))
+    put(mut out, "sensor_fit", ba_commands.jv.str_v(c.sensor_fit))
+    put(mut out, "shift_x", ba_commands.jv.f32_v(c.shift_x))
+    put(mut out, "shift_y", ba_commands.jv.f32_v(c.shift_y))
+    put(mut out, "clip_start", ba_commands.jv.f32_v(c.clip_start))
+    put(mut out, "clip_end", ba_commands.jv.f32_v(c.clip_end))
+    put(mut out, "dof_use", ba_commands.jv.bool_v(c.dof_use))
+    put(mut out, "dof_distance", ba_commands.jv.f32_v(c.dof_distance))
+    put(mut out, "dof_fstop", ba_commands.jv.f32_v(c.dof_fstop))
+    put(mut out, "dof_object", ba_commands.jv.opt_str_v(c.dof_object))
+    put(mut out, "use_fake_user", ba_commands.jv.bool_v(c.use_fake_user))
+    put(mut out, "library", ba_commands.jv.opt_str_v(c.library))
+    put(mut out, "idprops", props_json(c.idprops))
+    out
+}
+
+pub fn light_row(l: ba_commands.dom.LightData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(l.id))
+    put(mut out, "name", ba_commands.jv.str_v(l.name))
+    put(mut out, "type", ba_commands.jv.str_v(l.light_type))
+    put(mut out, "color", ba_commands.jv.f32_3_v(l.color))
+    put(mut out, "energy", ba_commands.jv.f32_v(l.energy))
+    put(mut out, "exposure", ba_commands.jv.f32_v(l.exposure))
+    put(mut out, "shadow_soft_size", ba_commands.jv.f32_v(l.shadow_soft_size))
+    put(mut out, "size", ba_commands.jv.f32_v(l.size))
+    put(mut out, "size_y", ba_commands.jv.f32_v(l.size_y))
+    put(mut out, "shape", ba_commands.jv.str_v(l.shape))
+    put(mut out, "spot_size", ba_commands.jv.f32_v(l.spot_size))
+    put(mut out, "spot_blend", ba_commands.jv.f32_v(l.spot_blend))
+    put(mut out, "angle", ba_commands.jv.f32_v(l.angle))
+    put(mut out, "spread", ba_commands.jv.f32_v(l.spread))
+    put(mut out, "use_shadow", ba_commands.jv.bool_v(l.use_shadow))
+    put(mut out, "use_nodes", ba_commands.jv.bool_v(l.use_nodes))
+    put(mut out, "use_fake_user", ba_commands.jv.bool_v(l.use_fake_user))
+    put(mut out, "library", ba_commands.jv.opt_str_v(l.library))
+    put(mut out, "idprops", props_json(l.idprops))
+    out
+}
+
+pub fn collection_row(c: ba_commands.dom.CollectionData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(c.id))
+    put(mut out, "name", ba_commands.jv.str_v(c.name))
+    put(mut out, "objects", ba_commands.jv.str_list_v(c.objects.view_of()))
+    put(mut out, "children", ba_commands.jv.str_list_v(c.children.view_of()))
+    put(mut out, "hide_viewport", ba_commands.jv.bool_v(c.hide_viewport))
+    put(mut out, "hide_render", ba_commands.jv.bool_v(c.hide_render))
+    put(mut out, "exclude", ba_commands.jv.bool_v(c.exclude))
+    put(mut out, "instance_offset", ba_commands.jv.f32_3_v(c.instance_offset))
+    put(mut out, "library", ba_commands.jv.opt_str_v(c.library))
+    put(mut out, "is_override", ba_commands.jv.bool_v(c.is_override))
+    put(mut out, "use_fake_user", ba_commands.jv.bool_v(c.use_fake_user))
+    put(mut out, "idprops", props_json(c.idprops))
+    out
+}
+
+pub fn image_row(i: ba_commands.dom.ImageData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(i.id))
+    put(mut out, "name", ba_commands.jv.str_v(i.name))
+    put(mut out, "filepath", ba_commands.jv.str_v(i.filepath))
+    put(mut out, "source", ba_commands.jv.str_v(i.source))
+    put(mut out, "file_format", ba_commands.jv.str_v(i.file_format))
+    put(mut out, "colorspace", ba_commands.jv.str_v(i.colorspace))
+    put(mut out, "alpha_mode", ba_commands.jv.str_v(i.alpha_mode))
+    put(mut out, "width", ba_commands.jv.u32_v(i.width))
+    put(mut out, "height", ba_commands.jv.u32_v(i.height))
+    put(mut out, "is_float", ba_commands.jv.bool_v(i.is_float))
+    put(mut out, "packed", ba_commands.jv.bool_v(i.packed))
+    put(mut out, "packed_bytes", ba_commands.jv.u64_v(i.packed_bytes.len()))
+    put(mut out, "dirty", ba_commands.jv.bool_v(i.dirty))
+    put(mut out, "was_unpacked", ba_commands.jv.bool_v(i.was_unpacked))
+    put(mut out, "use_fake_user", ba_commands.jv.bool_v(i.use_fake_user))
+    put(mut out, "library", ba_commands.jv.opt_str_v(i.library))
+    put(mut out, "idprops", props_json(i.idprops))
+    out
+}
+
+pub fn action_row(a: ba_commands.dom.ActionData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(a.id))
+    put(mut out, "name", ba_commands.jv.str_v(a.name))
+    put(mut out, "frame_start", ba_commands.jv.f32_v(a.frame_start))
+    put(mut out, "frame_end", ba_commands.jv.f32_v(a.frame_end))
+    put(mut out, "use_frame_range", ba_commands.jv.bool_v(a.use_frame_range))
+    put(mut out, "use_cyclic", ba_commands.jv.bool_v(a.use_cyclic))
+    put(mut out, "use_fake_user", ba_commands.jv.bool_v(a.use_fake_user))
+    put(mut out, "library", ba_commands.jv.opt_str_v(a.library))
+    put(mut out, "fcurves", ba_commands.jv.u64_v(a.fcurves.len()))
+    let slots = ba_commands.jv.arr()
+    let i: u64 = 0u64
+    while i < a.slots.len() {
+        let s = a.slots[i].clone()
+        let row = ba_commands.jv.obj()
+        put(mut row, "handle", ba_commands.jv.i32_v(s.handle))
+        put(mut row, "name", ba_commands.jv.str_v(s.name))
+        put(mut row, "target_id_type", ba_commands.jv.str_v(s.target_id_type))
+        arr_push(mut slots, row)
+        i = i + 1u64
+    }
+    put(mut out, "slots", slots)
+    put(mut out, "idprops", props_json(a.idprops))
+    out
+}
+
+pub fn armature_row(a: ba_commands.dom.ArmatureData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(a.id))
+    put(mut out, "name", ba_commands.jv.str_v(a.name))
+    put(mut out, "pose_position", ba_commands.jv.str_v(a.pose_position))
+    put(mut out, "use_fake_user", ba_commands.jv.bool_v(a.use_fake_user))
+    put(mut out, "library", ba_commands.jv.opt_str_v(a.library))
+    put(mut out, "bone_count", ba_commands.jv.u64_v(a.bones.len()))
+    let bones = ba_commands.jv.arr()
+    let n = a.bones.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = a.bones[i].clone()
+        let row = ba_commands.jv.obj()
+        put(mut row, "name", ba_commands.jv.str_v(b.name))
+        put(mut row, "parent", ba_commands.jv.opt_str_v(b.parent))
+        put(mut row, "head", ba_commands.jv.f32_3_v(b.head))
+        put(mut row, "tail", ba_commands.jv.f32_3_v(b.tail))
+        put(mut row, "length", ba_commands.jv.f32_v(b.length))
+        put(mut row, "roll", ba_commands.jv.f32_v(b.roll))
+        put(mut row, "use_connect", ba_commands.jv.bool_v(b.use_connect))
+        put(mut row, "use_deform", ba_commands.jv.bool_v(b.use_deform))
+        arr_push(mut bones, row)
+        i = i + 1u64
+    }
+    put(mut out, "bones", bones)
+    put(mut out, "idprops", props_json(a.idprops))
+    out
+}
+
+pub fn world_row(w: ba_commands.dom.WorldData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(w.id))
+    put(mut out, "name", ba_commands.jv.str_v(w.name))
+    put(mut out, "color", ba_commands.jv.f32_3_v(w.color))
+    put(mut out, "use_nodes", ba_commands.jv.bool_v(w.use_nodes))
+    put(mut out, "node_tree_nodes", ba_commands.jv.u64_v(w.node_tree.nodes.len()))
+    put(mut out, "node_tree_links", ba_commands.jv.u64_v(w.node_tree.links.len()))
+    put(mut out, "use_fake_user", ba_commands.jv.bool_v(w.use_fake_user))
+    put(mut out, "library", ba_commands.jv.opt_str_v(w.library))
+    put(mut out, "idprops", props_json(w.idprops))
+    out
+}
+
+pub fn library_row(l: ba_commands.dom.LibraryData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(l.id))
+    put(mut out, "name", ba_commands.jv.str_v(l.name))
+    put(mut out, "filepath", ba_commands.jv.str_v(l.filepath))
+    put(mut out, "parent", ba_commands.jv.opt_str_v(l.parent))
+    put(mut out, "packed", ba_commands.jv.bool_v(l.packed))
+    put(mut out, "version", ba_commands.jv.i32_v(l.version))
+    out
+}
+
+pub fn text_row(t: ba_commands.dom.TextData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(t.id))
+    put(mut out, "name", ba_commands.jv.str_v(t.name))
+    put(mut out, "filepath", ba_commands.jv.str_v(t.filepath))
+    put(mut out, "content_length", ba_commands.jv.u64_v(t.content.len()))
+    put(mut out, "use_module", ba_commands.jv.bool_v(t.use_module))
+    put(mut out, "library", ba_commands.jv.opt_str_v(t.library))
+    out
+}
+
+pub fn volume_row(v: ba_commands.dom.VolumeData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(v.id))
+    put(mut out, "name", ba_commands.jv.str_v(v.name))
+    put(mut out, "filepath", ba_commands.jv.str_v(v.filepath))
+    put(mut out, "is_sequence", ba_commands.jv.bool_v(v.is_sequence))
+    put(mut out, "frame_start", ba_commands.jv.i32_v(v.frame_start))
+    put(mut out, "frame_duration", ba_commands.jv.i32_v(v.frame_duration))
+    put(mut out, "frame_offset", ba_commands.jv.i32_v(v.frame_offset))
+    put(mut out, "materials", ba_commands.jv.str_list_v(v.materials.view_of()))
+    put(mut out, "library", ba_commands.jv.opt_str_v(v.library))
+    put(mut out, "idprops", props_json(v.idprops))
+    out
+}
+
+pub fn pointcloud_row(p: ba_commands.dom.PointCloudData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(p.id))
+    put(mut out, "name", ba_commands.jv.str_v(p.name))
+    put(mut out, "point_count", ba_commands.jv.u64_v(p.positions.len()))
+    put(mut out, "radius_count", ba_commands.jv.u64_v(p.radii.len()))
+    put(mut out, "velocity_count", ba_commands.jv.u64_v(p.velocities.len()))
+    put(mut out, "attribute_count", ba_commands.jv.u64_v(p.attributes.len()))
+    put(mut out, "material_count", ba_commands.jv.u64_v(p.materials.len()))
+    put(mut out, "materials", ba_commands.jv.str_list_v(p.materials.view_of()))
+    put(mut out, "instance_proto_object", ba_commands.jv.opt_str_v(p.instance_proto_object))
+    put(mut out, "instance_proto_mesh", ba_commands.jv.opt_str_v(p.instance_proto_mesh))
+    put(mut out, "instance_transform_count", ba_commands.jv.u64_v(p.instance_transforms.len()))
+    put(mut out, "use_fake_user", ba_commands.jv.bool_v(p.use_fake_user))
+    put(mut out, "library", ba_commands.jv.opt_str_v(p.library))
+    put(mut out, "idprops", props_json(p.idprops))
+    out
+}
+
+pub fn curves_row(c: ba_commands.dom.CurvesData) -> std.json.Value {
+    let out = ba_commands.jv.obj()
+    put(mut out, "id", ba_commands.jv.u64_v(c.id))
+    put(mut out, "name", ba_commands.jv.str_v(c.name))
+    put(mut out, "curve_count", ba_commands.jv.u64_v(c.curve_sizes.len()))
+    let point_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c.curve_sizes.len() {
+        let s = c.curve_sizes[i]
+        if s > 0i32 {
+            point_count = point_count + s.to_u64()
+        }
+        i = i + 1u64
+    }
+    put(mut out, "point_count", ba_commands.jv.u64_v(point_count))
+    put(mut out, "attribute_count", ba_commands.jv.u64_v(c.attributes.len()))
+    put(mut out, "materials", ba_commands.jv.str_list_v(c.materials.view_of()))
+    put(mut out, "curve_type", ba_commands.jv.str_v(c.curve_type))
+    put(mut out, "is_2d", ba_commands.jv.bool_v(c.is_2d))
+    put(mut out, "extrude", ba_commands.jv.f32_v(c.extrude))
+    put(mut out, "bevel_depth", ba_commands.jv.f32_v(c.bevel_depth))
+    put(mut out, "resolution_u", ba_commands.jv.i32_v(c.resolution_u))
+    put(mut out, "fill_mode", ba_commands.jv.str_v(c.fill_mode))
+    put(mut out, "use_fake_user", ba_commands.jv.bool_v(c.use_fake_user))
+    put(mut out, "library", ba_commands.jv.opt_str_v(c.library))
+    put(mut out, "idprops", props_json(c.idprops))
+    out
+}

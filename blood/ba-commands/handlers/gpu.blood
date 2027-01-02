@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.handlers.gpu
+
+pub const DEFAULT_PEAK_MIB: u64 = 3000u64
+pub const SAMPLE_INTERVAL_MS: u64 = 250u64
+pub const KERNEL_COMPILE: str = "kernel_compile"
+pub const HOLDER_PROBE_MS: u64 = 300u64
+
+pub struct GpuSettings {
+    pub enabled: bool
+    pub slots: u64
+    pub min_free_mib: u64
+    pub slot_prefix: str
+    pub for_cpu_renders: bool
+    pub priority: i32
+    pub session_id: str
+    pub is_daemon: bool
+}
+
+pub struct Admission {
+    pub slot_handle: Option<u64>
+    pub res_handle: Option<u64>
+    pub info: Option<std.json.Value>
+    pub wait_ms: f64
+    pub warnings: Vec<std.json.Value>
+}
+
+priv fn is_wait_row(row: std.json.Value) -> bool {
+    ba_commands.jv.has(row, "holders") && ba_commands.jv.has(row, "waiting_for")
+}
+
+priv fn io_slot_err(prefix: str, msg: str) -> ba_protocol.CommandError {
+    let e = ba_protocol.CommandError.new(
+        ba_protocol.ErrorCode.InternalError,
+        "Cannot lock a GPU slot or queue file under $prefix: $msg"
+    )
+    e.with_hint("Check that config.gpu_slot_prefix points into a writable directory.")
+}
+
+priv fn cancelled_err(waited_ms: u64, reason: str, by: str) -> ba_protocol.CommandError {
+    let details = ba_commands.jv.obj()
+    ba_commands.jv.set(mut details, "gpu_wait_ms", ba_commands.jv.u64_v(waited_ms))
+    ba_commands.jv.set(mut details, "waiting_for", ba_commands.jv.str_v(reason))
+    ba_commands.jv.set(mut details, "cancelled_by", ba_commands.jv.str_v(by))
+    let msg = "Cancelled ($by) while waiting $waited_ms ms for a GPU $reason"
+    ba_protocol.CommandError.new(ba_protocol.ErrorCode.JobCancelled, msg).with_details(details)
+}
+
+priv fn system_free_mib() -> Option<u64> needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs } {
+    match ba_commands.engine_os.query_gpu_memory() {
+        .None => .None,
+        .Some(m) => .Some(m.free_mib)
+    }
+}
+
+priv fn own_vram_mib(state: ba_commands.state.SessionState) -> Option<u64> needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs } {
+    match ba_commands.engine_os.query_gpu_memory() {
+        .None => return .None,
+        .Some(_) => ()
+    }
+    let self_pid: u32 = std.os.current_pid()
+    let own: u64 = ba_commands.engine_os.process_vram_mib(self_pid).unwrap_or(0u64)
+    let worker_pid: Option<u32> = match state.gpu_renderer_state {
+        .Some(rsv) => match ba_commands.jv.u64_at(rsv, "worker_pid") {
+            .Some(wp) => {
+                if wp != 0u64 && wp != self_pid.to_u64() {
+                    .Some(wp.to_u32())
+                } else {
+                    .None
+                }
+            },
+            .None => .None
+        },
+        .None => .None
+    }
+    let child: u64 = match worker_pid {
+        .Some(pid) => ba_commands.engine_os.process_vram_mib(pid).unwrap_or(0u64),
+        .None => 0u64
+    }
+    .Some(std.u64.saturating_add(own, child))
+}
+
+priv fn holder_obj_of(state: std.json.Value) -> Option<std.json.Value> {
+    match ba_commands.jv.get(state, "holder") {
+        .Some(h) => match h {
+            .Object { .. } => .Some(h.clone()),
+            _ => .None
+        },
+        .None => .None
+    }
+}
+
+priv fn extract_pid(state: std.json.Value) -> Option<u64> {
+    match holder_obj_of(state) {
+        .Some(h) => match ba_commands.jv.u64_at(h, "pid") {
+            .Some(p) => return .Some(p),
+            .None => ()
+        },
+        .None => ()
+    }
+    ba_commands.jv.u64_at(state, "pid")
+}
+
+priv fn extract_held_s(state: std.json.Value, now_secs: f64) -> Option<u64> {
+    match holder_obj_of(state) {
+        .Some(h) => {
+            match ba_commands.jv.u64_at(h, "held_s") {
+                .Some(v) => return .Some(v),
+                .None => ()
+            }
+            match ba_commands.jv.f64_at(h, "started_at") {
+                .Some(s) => {
+                    let diff = now_secs - s
+                    let held = if diff > 0.0 { std.f64.floor(diff).to_u64() } else { 0u64 }
+                    return .Some(held)
+                },
+                .None => ()
+            }
+        },
+        .None => ()
+    }
+    match ba_commands.jv.u64_at(state, "held_s") {
+        .Some(v) => return .Some(v),
+        .None => ()
+    }
+    match ba_commands.jv.f64_at(state, "started_at") {
+        .Some(s) => {
+            let diff = now_secs - s
+            let held = if diff > 0.0 { std.f64.floor(diff).to_u64() } else { 0u64 }
+            .Some(held)
+        },
+        .None => .None
+    }
+}
+
+priv fn extract_session(state: std.json.Value) -> Option<str> {
+    match holder_obj_of(state) {
+        .Some(h) => match ba_commands.jv.str_at(h, "session") {
+            .Some(s) => return .Some(s),
+            .None => ()
+        },
+        .None => ()
+    }
+    match ba_commands.jv.str_at(state, "session") {
+        .Some(s) => return .Some(s),
+        .None => ()
+    }
+    match ba_commands.jv.get(state, "holder") {
+        .Some(h) => match h {
+            .Str { value } => .Some(value),
+            _ => .None
+        },
+        .None => .None
+    }
+}
+
+priv fn row_from_state(state: std.json.Value, now_secs: f64, own_session: str) -> Option<std.json.Value> {
+    let taken = ba_commands.jv.bool_or(state, "taken", ba_commands.jv.bool_or(state, "held", false))
+    if !taken {
+        return .None
+    }
+    let row = ba_commands.jv.obj()
+    let index = ba_commands.jv.u64_or(state, "index", 0u64)
+    ba_commands.jv.set(mut row, "slot", ba_commands.jv.u64_v(index))
+    match extract_pid(state) {
+        .Some(p) => ba_commands.jv.set(mut row, "pid", ba_commands.jv.u64_v(p)),
+        .None => ()
+    }
+    match extract_held_s(state, now_secs) {
+        .Some(h) => ba_commands.jv.set(mut row, "held_s", ba_commands.jv.u64_v(h)),
+        .None => ()
+    }
+    match extract_session(state) {
+        .Some(sess) => {
+            ba_commands.jv.set(mut row, "session_id", ba_commands.jv.str_v(sess))
+            if sess == own_session {
+                ba_commands.jv.set(mut row, "self", ba_commands.jv.bool_v(true))
+            }
+        },
+        .None => ()
+    }
+    .Some(row)
+}
+
+priv fn probe_holders(rows: Vec<std.json.Value>) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs } {
+    let root = ba_supervisor.resolve_runtime_root(.None)
+    let out = Vec.new<std.json.Value>()
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        if ba_commands.jv.bool_or(row, "self", false) {
+            out.push(row)
+            continue
+        }
+        match ba_commands.jv.str_at(row, "session_id") {
+            .None => {
+                out.push(row)
+            },
+            .Some(sess) => {
+                let status: Option<std.json.Value> = match ba_supervisor.session_read_record(root, sess) {
+                    .Some(r) => {
+                        let rec = ba_commands.jv.obj()
+                        ba_commands.jv.set(mut rec, "session_id", ba_commands.jv.str_v(r.session_id))
+                        ba_commands.jv.set(mut rec, "protocol", ba_commands.jv.u64_v(r.protocol.to_u64()))
+                        ba_commands.jv.set(mut rec, "started_at", ba_commands.jv.f64_v(r.started_at))
+                        Option.Some(rec)
+                    },
+                    .None => match ba_supervisor.session_status_within(root, sess, HOLDER_PROBE_MS) {
+                        .Ok(_) => Option.Some(ba_commands.jv.obj()),
+                        .Err(_) => Option.None
+                    }
+                }
+                match status {
+                    .Some(st) => {
+                        match ba_commands.jv.f64_at(st, "idle_seconds") {
+                            .Some(idle) => ba_commands.jv.set(mut row, "idle_seconds", ba_commands.jv.f64_v(idle)),
+                            .None => ()
+                        }
+                        match ba_commands.jv.get(st, "gpu") {
+                            .Some(gpu) => match gpu {
+                                .Null => (),
+                                _ => ba_commands.jv.set(mut row, "gpu", gpu.clone())
+                            },
+                            .None => ()
+                        }
+                    },
+                    .None => ()
+                }
+                out.push(row)
+            }
+        }
+    }
+    out
+}
+
+priv fn holders(s: GpuSettings, probe_sessions: bool) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs } {
+    let states_raw = ba_supervisor.gs_slot_states(s.slot_prefix, s.slots.to_u32())
+    let states: Vec<std.json.Value> = match states_raw {
+        .List { items } => { let out = Vec.with_capacity<std.json.Value>(items.len()); let i: u64 = 0; while i < items.len() { out.push(items[i].clone()); i += 1 }; out },
+        _ => Vec.new<std.json.Value>()
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let now_secs = now_ns.to_f64() / 1_000_000_000.0
+    let rows = Vec.new<std.json.Value>()
+    for i in 0..states.len() {
+        let state_val = states[i].clone()
+        match row_from_state(state_val, now_secs, s.session_id) {
+            .Some(r) => rows.push(r),
+            .None => ()
+        }
+    }
+    if probe_sessions {
+        return probe_holders(rows)
+    }
+    rows
+}
+
+priv fn wait_row(s: GpuSettings, reason: str, position: u64, queued: u64, waited_ms: f64) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs } {
+    let held = holders(s, false)
+    let row = ba_commands.jv.obj()
+    ba_commands.jv.set(mut row, "waiting_for", ba_commands.jv.str_v(reason))
+    ba_commands.jv.set(mut row, "position", ba_commands.jv.u64_v(position))
+    ba_commands.jv.set(mut row, "queued", ba_commands.jv.u64_v(queued))
+    ba_commands.jv.set(mut row, "priority", ba_commands.jv.i32_v(s.priority))
+    ba_commands.jv.set(mut row, "waited_ms", ba_commands.jv.f64_v(waited_ms))
+    ba_commands.jv.set(mut row, "holders", ba_commands.jv.list_v(held))
+    row
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+pub fn settings(cfg: ba_protocol.BaConfig, state: ba_commands.state.SessionState, engine_gpu: bool) -> GpuSettings needs { std.sys.Env, std.sys.Fs } {
+    let root = ba_supervisor.resolve_runtime_root(state.farm_runtime_root)
+    let prefix = ba_supervisor.gpu_slot_prefix(cfg, root)
+    let enabled = cfg.gpu_slots > 0u64 && (engine_gpu || cfg.gpu_slots_for_cpu_renders)
+    let priority: i32 = if state.is_daemon { cfg.gpu_priority_of(state.session_id) } else { 0i32 }
+    GpuSettings {
+        enabled: enabled,
+        slots: cfg.gpu_slots,
+        min_free_mib: cfg.gpu_min_free_mib,
+        slot_prefix: prefix.clone(),
+        for_cpu_renders: cfg.gpu_slots_for_cpu_renders,
+        priority: priority,
+        session_id: state.session_id.clone(),
+        is_daemon: state.is_daemon
+    }
+}
+
+pub fn mark_daemon_process(mut state: ba_commands.state.SessionState, on: bool) {
+    state.is_daemon = on
+}
+
+pub fn has_daemon_session(state: ba_commands.state.SessionState) -> bool {
+    state.is_daemon
+}
+
+pub fn set_reason(mut state: ba_commands.state.SessionState, reason: str) {
+    if state.gpu_reason.len() == 0u64 {
+        state.gpu_reason = reason.clone()
+    }
+}
+
+pub fn set_renderer_state(mut state: ba_commands.state.SessionState, val: Option<std.json.Value>) {
+    match val {
+        .None => {
+            state.gpu_renderer_state = .None
+        },
+        .Some(rsv_in) => {
+            let rsv = rsv_in.clone()
+            ba_commands.jv.remove(mut rsv, "identity")
+            ba_commands.jv.set(mut rsv, "authoring_enabled", ba_commands.jv.bool_v(false))
+            let reason_null: bool = match ba_commands.jv.get_or_null(rsv, "reason") {
+                .Null => true,
+                _ => false
+            }
+            let reason_missing = !ba_commands.jv.has(rsv, "reason") || reason_null
+            if reason_missing && state.gpu_reason.len() > 0u64 {
+                let gr = state.gpu_reason.clone()
+                ba_commands.jv.set(mut rsv, "reason", ba_commands.jv.str_v(gr))
+            }
+            state.gpu_renderer_state = .Some(rsv)
+        }
+    }
+}
+
+pub fn gpu_state(state: ba_commands.state.SessionState, cfg: ba_protocol.BaConfig, engine_gpu: bool, include_renderer: bool) -> std.json.Value needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs } {
+    let _ = include_renderer
+    match state.gpu_renderer_state.clone() {
+        .Some(rsv) => return rsv,
+        .None => ()
+    }
+    let out = ba_commands.jv.obj()
+    if !engine_gpu {
+        ba_commands.jv.set(mut out, "enabled", ba_commands.jv.bool_v(false))
+        ba_commands.jv.set(mut out, "backend", ba_commands.jv.str_v("NONE"))
+        ba_commands.jv.set(mut out, "cycles_device", ba_commands.jv.str_v("CPU"))
+        if state.gpu_reason.len() > 0u64 {
+            ba_commands.jv.set(mut out, "reason", ba_commands.jv.str_v(state.gpu_reason))
+        }
+        return out
+    }
+    ba_commands.jv.set(mut out, "enabled", ba_commands.jv.bool_v(true))
+    ba_commands.jv.set(mut out, "backend", ba_commands.jv.str_v("lazy"))
+    if state.gpu_reason.len() > 0u64 {
+        ba_commands.jv.set(mut out, "reason", ba_commands.jv.str_v(state.gpu_reason))
+    }
+    if own_vram_mib(state) is .Some(mib) {
+        ba_commands.jv.set(mut out, "vram_mib", ba_commands.jv.u64_v(mib))
+    }
+    if state.gpu_peak_mib > 0u64 {
+        ba_commands.jv.set(mut out, "peak_mib", ba_commands.jv.u64_v(state.gpu_peak_mib))
+    }
+    if state.gpu_last_wait_ms > 0.0 {
+        ba_commands.jv.set(mut out, "last_wait_ms", ba_commands.jv.f64_v(state.gpu_last_wait_ms))
+    }
+    match state.gpu_last_slot {
+        .Some(row) => {
+            if !is_wait_row(row) {
+                ba_commands.jv.set(mut out, "last_slot", row.clone())
+            }
+        },
+        .None => ()
+    }
+    ba_commands.jv.set(mut out, "gpu_slots", ba_commands.jv.u64_v(cfg.gpu_slots))
+    out
+}
+
+pub fn queue_status(cfg: ba_protocol.BaConfig, state: ba_commands.state.SessionState) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs } {
+    let _slots_hint = cfg.gpu_slots
+    match state.gpu_last_slot {
+        .Some(row) => {
+            if is_wait_row(row) {
+                row.clone()
+            } else {
+                ba_commands.jv.null_v()
+            }
+        },
+        .None => ba_commands.jv.null_v()
+    }
+}
+
+pub fn acquire_slot(mut state: ba_commands.state.SessionState, s: GpuSettings, is_cpu_render: bool, workload: str) -> Result<Admission, ba_protocol.CommandError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_commands.svc.host.JobSvc } {
+    let _wl = workload
+    let noop = Admission {
+        slot_handle: .None,
+        res_handle: .None,
+        info: .None,
+        wait_ms: 0.0,
+        warnings: Vec.new<std.json.Value>()
+    }
+    match state.gpu_active_slot {
+        .Some(_) => return .Ok(noop),
+        .None => ()
+    }
+    if !s.is_daemon || s.slots == 0u64 {
+        return .Ok(noop)
+    }
+    if is_cpu_render && !s.for_cpu_renders {
+        return .Ok(noop)
+    }
+
+    let peak: u64 = if state.gpu_peak_mib > 0u64 { state.gpu_peak_mib } else { DEFAULT_PEAK_MIB }
+    let self_used: u64 = own_vram_mib(state).unwrap_or(0u64)
+    let expected_after_used = std.u64.saturating_sub(peak, self_used)
+
+    let req = ba_commands.jv.obj()
+    ba_commands.jv.set(mut req, "slots", ba_commands.jv.u64_v(s.slots))
+    ba_commands.jv.set(mut req, "min_free_mib", ba_commands.jv.u64_v(s.min_free_mib))
+    ba_commands.jv.set(mut req, "prefix", ba_commands.jv.str_v(s.slot_prefix))
+    if s.session_id.len() > 0u64 {
+        ba_commands.jv.set(mut req, "holder", ba_commands.jv.str_v(s.session_id))
+    }
+    ba_commands.jv.set(mut req, "priority", ba_commands.jv.i32_v(s.priority))
+    ba_commands.jv.set(mut req, "expected_mib", ba_commands.jv.u64_v(expected_after_used))
+    ba_commands.jv.set(mut req, "refresh_ms", ba_commands.jv.u64_v(0u64))
+
+    let handle: u64 = match ba_supervisor.gs_enqueue(req) {
+        .Ok(h) => h,
+        .Err(msg) => return .Err(io_slot_err(s.slot_prefix, msg))
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let waiting_for: Option<str> = .None
+    let last_reason: str = "slot"
+    let admitted_polled: Result<std.json.Value, ba_protocol.CommandError> = loop {
+        if state.cancelled || ba_commands.svc.host.JobSvc.is_cancelled() {
+            ba_supervisor.gs_cancel(handle)
+            state.gpu_last_slot = .None
+            let waited_ns = std.u64.saturating_sub(std.sys.Clock.now(), start_ns)
+            let waited_ms_int = waited_ns / 1_000_000u64
+            let by: str = if state.shutdown_requested {
+                "the daemon is shutting down"
+            } else {
+                "job.cancel"
+            }
+            break .Err(cancelled_err(waited_ms_int, last_reason, by))
+        }
+        let (has_free, free_mib): (bool, u64) = if s.min_free_mib > 0u64 {
+            match system_free_mib() {
+                .Some(f) => (true, f),
+                .None => (false, 0u64)
+            }
+        } else {
+            (false, 0u64)
+        }
+        let free_mode: u8 = if has_free { 1u8 } else { 0u8 }
+        let polled_result = ba_supervisor.gs_poll(handle, free_mode, free_mib)
+        let polled_pair = match polled_result {
+            .Ok(v) => v,
+            .Err(msg) => {
+                ba_supervisor.gs_cancel(handle)
+                break .Err(io_slot_err(s.slot_prefix, msg))
+            }
+        }
+        let admitted = polled_pair.0
+        let polled = polled_pair.1.clone()
+        if !admitted {
+            let reason = ba_commands.jv.str_or(polled.clone(), "reason", "slot")
+            let position = ba_commands.jv.u64_or(polled.clone(), "position", 1u64)
+            let queued = ba_commands.jv.u64_or(polled.clone(), "queued", 1u64)
+            let sleep_ms = ba_commands.jv.u64_or(polled, "sleep_ms", 20u64)
+            let waited_ns_now = std.u64.saturating_sub(std.sys.Clock.now(), start_ns)
+            let waited_ms_now = ba_commands.jv.ns_to_ms_round2(waited_ns_now)
+            waiting_for = .Some(reason.clone())
+            last_reason = reason.clone()
+            state.gpu_last_slot = .Some(wait_row(s, reason, position, queued, waited_ms_now))
+            let clamped = std.f64.clamp(sleep_ms.to_f64(), 20.0, 100.0)
+            let sleep_ns = clamped.to_u64() * 1_000_000u64
+            std.sys.Clock.sleep(std.time.Duration { ns: sleep_ns.to_i64() })
+            continue
+        }
+        break .Ok(polled)
+    }
+    let polled = match admitted_polled {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e)
+    }
+
+    let sh = ba_commands.jv.u64_or(polled.clone(), "slot_handle", 0u64)
+    let rh = ba_commands.jv.u64_or(polled.clone(), "res_handle", 0u64)
+    let has_res = ba_commands.jv.bool_or(polled.clone(), "has_reservation", false) && rh != 0u64
+    let vc = ba_commands.jv.str_or(polled.clone(), "vram_check", "off")
+    let index = ba_commands.jv.u64_or(polled.clone(), "index", 0u64)
+    let slots_out = ba_commands.jv.u64_or(polled.clone(), "slots", s.slots)
+    let path_out = ba_commands.jv.str_or(polled.clone(), "path", "")
+    let free_mib_opt = ba_commands.jv.u64_at(polled.clone(), "free_mib")
+    let others_opt = ba_commands.jv.u64_at(polled.clone(), "others_reserved_mib")
+    let was_waited = ba_commands.jv.bool_or(polled, "waited", false)
+    let waited_for_final: Option<str> = if was_waited { waiting_for.clone() } else { .None }
+    let waited_ns = std.u64.saturating_sub(std.sys.Clock.now(), start_ns)
+    let wait_ms = ba_commands.jv.ns_to_ms_round2(waited_ns)
+    state.gpu_last_wait_ms = wait_ms
+
+    let warnings = Vec.new<std.json.Value>()
+    if vc == "unknown" && !state.gpu_vram_warned {
+        state.gpu_vram_warned = true
+        let backend_name = ba_commands.engine_os.vram_backend().name()
+        let msg = "Free VRAM could not be measured (GPU memory probe: ${backend_name}; only NVIDIA via NVML is supported), so gpu_min_free_mib (${s.min_free_mib} MiB) is not checked before renders; GPU slots still apply."
+        let w = ba_commands.jv.obj()
+        ba_commands.jv.set(mut w, "code", ba_commands.jv.str_v("VRAM_UNKNOWN"))
+        ba_commands.jv.set(mut w, "message", ba_commands.jv.str_v(msg))
+        warnings.push(w)
+    }
+
+    let report = ba_commands.jv.obj()
+    ba_commands.jv.set(mut report, "slot", ba_commands.jv.u64_v(index))
+    ba_commands.jv.set(mut report, "slots", ba_commands.jv.u64_v(slots_out))
+    ba_commands.jv.set(mut report, "lock", ba_commands.jv.str_v(path_out))
+    ba_commands.jv.set(mut report, "waited_for", ba_commands.jv.opt_str_v(waited_for_final))
+    ba_commands.jv.set(mut report, "min_free_mib", ba_commands.jv.u64_v(s.min_free_mib))
+    match free_mib_opt {
+        .Some(v) => ba_commands.jv.set(mut report, "free_vram_mib", ba_commands.jv.u64_v(v)),
+        .None => ba_commands.jv.set(mut report, "free_vram_mib", ba_commands.jv.null_v())
+    }
+    if has_res {
+        ba_commands.jv.set(mut report, "reserved_mib", ba_commands.jv.u64_v(expected_after_used))
+    } else {
+        ba_commands.jv.set(mut report, "reserved_mib", ba_commands.jv.null_v())
+    }
+    match others_opt {
+        .Some(v) => ba_commands.jv.set(mut report, "others_reserved_mib", ba_commands.jv.u64_v(v)),
+        .None => ba_commands.jv.set(mut report, "others_reserved_mib", ba_commands.jv.null_v())
+    }
+    ba_commands.jv.set(mut report, "vram_check", ba_commands.jv.str_v(vc))
+    let warnings_json = ba_commands.jv.list_v(warnings.clone())
+    ba_commands.jv.set(mut report, "warnings", warnings_json)
+
+    let slot_handle: Option<u64> = if sh != 0u64 { .Some(sh) } else { .None }
+    let res_handle: Option<u64> = if has_res { .Some(rh) } else { .None }
+    state.gpu_active_slot = slot_handle
+    state.gpu_active_res = res_handle
+    state.gpu_last_slot = .Some(report.clone())
+    .Ok(Admission {
+        slot_handle: slot_handle,
+        res_handle: res_handle,
+        info: .Some(report),
+        wait_ms: wait_ms,
+        warnings: warnings
+    })
+}
+
+pub fn release_slot(mut state: ba_commands.state.SessionState, mut adm: Admission) needs { ba_supervisor.SupOs } {
+    match adm.slot_handle {
+        .Some(h) => {
+            if h != 0u64 {
+                ba_supervisor.gs_release(h)
+            }
+        },
+        .None => ()
+    }
+    adm.slot_handle = .None
+    adm.res_handle = .None
+    state.gpu_active_slot = .None
+    state.gpu_active_res = .None
+}
+
+pub fn update_reservation(adm: Admission, used_mib: u64) needs { ba_supervisor.SupOs } {
+    match adm.res_handle {
+        .Some(h) => {
+            if h != 0u64 {
+                ba_supervisor.gs_reserve_update(h, used_mib)
+            }
+        },
+        .None => ()
+    }
+}
+
+pub fn solver_slot(mut state: ba_commands.state.SessionState, cfg: ba_protocol.BaConfig, engine_gpu: bool) -> Result<Admission, ba_protocol.CommandError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ba_supervisor.SupOs, ba_commands.svc.host.JobSvc } {
+    let s = settings(cfg, state, engine_gpu)
+    acquire_slot(mut state, s, false, "solver")
+}
+
+pub fn vram_pressure(s: GpuSettings) -> bool needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs } {
+    if !s.enabled || s.slots == 0u64 {
+        return false
+    }
+    let (has_free, free_mib): (bool, u64) = if s.min_free_mib > 0u64 {
+        match system_free_mib() {
+            .Some(f) => (true, f),
+            .None => (false, 0u64)
+        }
+    } else {
+        (false, 0u64)
+    }
+    let free_mode: u8 = if has_free { 1u8 } else { 0u8 }
+    ba_supervisor.gs_vram_pressure(s.slot_prefix, s.min_free_mib, free_mode, free_mib)
+}
+
+pub fn attach_admission(mut out: std.json.Value, adm: Admission) {
+    match adm.info {
+        .Some(info) => {
+            ba_commands.jv.set(mut out, "gpu_wait_ms", ba_commands.jv.f64_v(adm.wait_ms))
+            ba_commands.jv.set(mut out, "gpu_slot", info.clone())
+        },
+        .None => ()
+    }
+}

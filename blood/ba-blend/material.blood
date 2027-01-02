@@ -1,0 +1,1924 @@
+namespace ba_blend
+
+// Typed material and shader node tree views over SDNA data.
+// Readers copy small typed views out of a Blend and never trust counts or
+// list links; set_base_color patches legacy RGBA and Principled Base Color.
+
+/// Boolean socket type code.
+pub const SOCK_BOOLEAN: i32 = 4i32
+/// Color socket type code.
+pub const SOCK_RGBA: i32 = 2i32
+/// Float socket type code.
+pub const SOCK_FLOAT: i32 = 0i32
+/// Vector socket type code.
+pub const SOCK_VECTOR: i32 = 1i32
+
+/// The default value stored in a node input socket.
+pub enum SocketValue {
+    /// No value block is present for this socket.
+    None
+    /// A single-precision float.
+    Float(f32)
+    /// A vector, padded to four components as in Blender's socket storage.
+    Vector([f32; 4])
+    /// An RGBA color.
+    Color([f32; 4])
+    /// A signed integer.
+    Int(i32)
+    /// A boolean.
+    Bool(bool)
+    /// A string (image paths, attribute names, and similar).
+    String(str)
+    /// An image ID pointer.
+    Image(u64)
+    /// An object ID pointer.
+    Object(u64)
+    /// A material ID pointer.
+    Material(u64)
+    /// A texture ID pointer.
+    Texture(u64)
+    /// A menu enum value.
+    Menu(i32)
+}
+
+/// Returns the scalar float value, if this is a float.
+pub fn SocketValue.as_f32(v: SocketValue) -> Option<f32> {
+    match v.clone() {
+        .Float(x) => .Some(x)
+        _ => .None
+    }
+}
+
+/// Returns the four-component color or vector value.
+pub fn SocketValue.as_color(v: SocketValue) -> Option<[f32; 4]> {
+    match v.clone() {
+        .Color(x) => .Some(x)
+        .Vector(x) => .Some(x)
+        _ => .None
+    }
+}
+
+/// Returns the first three components as a vector.
+pub fn SocketValue.as_vector(v: SocketValue) -> Option<[f32; 3]> {
+    match SocketValue.as_color(v) {
+        .Some(c) => .Some([c[0], c[1], c[2]])
+        .None => .None
+    }
+}
+
+/// Returns the integer value for integer, menu, boolean or float sockets.
+pub fn SocketValue.as_int(v: SocketValue) -> Option<i64> {
+    match v.clone() {
+        .Int(x) => .Some(x.to_i64())
+        .Menu(x) => .Some(x.to_i64())
+        .Bool(b) => .Some(if b { 1i64 } else { 0i64 })
+        .Float(f) => .Some(f.to_i64())
+        _ => .None
+    }
+}
+
+/// Returns the string value.
+pub fn SocketValue.as_str(v: SocketValue) -> Option<str> {
+    match v.clone() {
+        .String(s) => .Some(s)
+        _ => .None
+    }
+}
+
+/// An input or output socket on a shader node.
+pub struct Socket {
+    /// Block address of the bNodeSocket.
+    pub old: u64
+    /// Blender's stable socket identifier (for example A_Color).
+    pub identifier: str
+    /// UI name (for example A).
+    pub name: str
+    /// Socket type idname (for example NodeSocketColor).
+    pub idname: str
+    /// Raw eNodeSocketDatatype code.
+    pub type_code: i32
+    /// Raw eNodeSocketFlag bits.
+    pub flag: i32
+    /// Raw eNodeSocketInOut bits.
+    pub in_out: i32
+    /// Whether this is an input socket.
+    pub is_input: bool
+    /// Whether this is an output socket.
+    pub is_output: bool
+    /// Whether a link is attached to this socket.
+    pub linked: bool
+    /// Default value used when the socket is unlinked.
+    pub default: SocketValue
+}
+
+/// Returns the raw SDNA socket type name, such as FLOAT or RGBA.
+pub fn Socket.type_name(s: Socket) -> str {
+    mat_socket_type_name(s.type_code)
+}
+
+/// Returns the stored default value.
+pub fn Socket.value(s: Socket) -> SocketValue {
+    s.default.clone()
+}
+
+/// Returns the stored default value (Blender's usual property name).
+pub fn Socket.default_value(s: Socket) -> SocketValue {
+    s.default.clone()
+}
+
+/// Returns the socket's default as a float, or zero for non-numeric sockets.
+pub fn Socket.float(s: Socket) -> f32 {
+    match s.default.clone() {
+        .Float(v) => v
+        .Int(v) => v.to_f32()
+        .Bool(v) => if v { 1.0f32 } else { 0.0f32 }
+        .Vector(v) => v[0]
+        .Color(v) => v[0]
+        _ => 0.0f32
+    }
+}
+
+/// Returns the default as RGBA. A scalar is expanded to opaque grey.
+pub fn Socket.color(s: Socket) -> [f32; 4] {
+    match s.default.clone() {
+        .Color(v) => v
+        .Vector(v) => v
+        .Float(v) => [v, v, v, 1.0f32]
+        _ => [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+/// Alias for Socket.color.
+pub fn Socket.rgba(s: Socket) -> [f32; 4] {
+    Socket.color(s)
+}
+
+/// Returns the default as a three-component vector.
+pub fn Socket.vector(s: Socket) -> [f32; 3] {
+    let c = Socket.color(s)
+    return [c[0], c[1], c[2]]
+}
+
+/// Returns the default as an integer.
+pub fn Socket.int(s: Socket) -> i64 {
+    match SocketValue.as_int(s.default) {
+        .Some(v) => v
+        .None => 0i64
+    }
+}
+
+/// Returns the default as a boolean.
+pub fn Socket.bool_value(s: Socket) -> bool {
+    match s.default.clone() {
+        .Bool(v) => v
+        .Int(v) => v != 0i32
+        .Menu(v) => v != 0i32
+        .Float(v) => v != 0.0f32
+        _ => false
+    }
+}
+
+/// Returns the default string value, or an empty string.
+pub fn Socket.string(s: Socket) -> str {
+    match SocketValue.as_str(s.default) {
+        .Some(v) => v
+        .None => ""
+    }
+}
+
+/// Whether a link is attached to this socket.
+pub fn Socket.is_linked(s: Socket) -> bool {
+    s.linked
+}
+
+/// A link between an output socket and an input socket.
+pub struct Link {
+    /// Block address of the bNodeLink.
+    pub old: u64
+    /// Source node block address.
+    pub from_node: u64
+    /// Destination node block address.
+    pub to_node: u64
+    /// Source socket block address.
+    pub from_socket: u64
+    /// Destination socket block address.
+    pub to_socket: u64
+    /// Source node name.
+    pub from_node_name: str
+    /// Destination node name.
+    pub to_node_name: str
+    /// Source socket UI name.
+    pub from_socket_name: str
+    /// Destination socket UI name.
+    pub to_socket_name: str
+    /// Source socket stable identifier.
+    pub from_socket_identifier: str
+    /// Destination socket stable identifier.
+    pub to_socket_identifier: str
+    /// Raw eNodeLink_Flag bits.
+    pub flag: i32
+    /// Ordering index for multi-input sockets.
+    pub multi_input_index: i32
+    /// Whether the link is muted.
+    pub muted: bool
+}
+
+/// One stop in a color ramp.
+@derive(Copy, Show)
+pub struct RampStop {
+    /// Position along the ramp, normally in 0.0..=1.0.
+    pub position: f32
+    /// Alias of RampStop.position, matching Blender's pos member.
+    pub pos: f32
+    /// Stop color, RGBA.
+    pub color: [f32; 4]
+}
+
+/// Returns the stop's position.
+pub fn RampStop.get_pos(s: RampStop) -> f32 {
+    s.pos
+}
+
+/// Returns the stop's RGBA color.
+pub fn RampStop.rgba(s: RampStop) -> [f32; 4] {
+    s.color
+}
+
+/// Typed ColorRamp (ShaderNodeValToRGB) storage.
+pub struct ColorRamp {
+    /// Node block address.
+    pub old: u64
+    /// Node name.
+    pub name: str
+    /// Storage (ColorBand) block address, if present.
+    pub storage_old: u64
+    /// Interpolation mode: 0 linear, 1 ease, 2 B-spline, 3 cardinal, 4 constant.
+    pub interpolation: u8
+    /// Hue interpolation mode: 0 near, 1 far, 2 clockwise, 3 counter-clockwise.
+    pub hue_interpolation: u8
+    /// Color blend mode: 0 RGB, 1 HSV, 2 HSL.
+    pub color_mode: u8
+    /// Active stop index.
+    pub active: u64
+    /// Ramp stops in storage order.
+    pub stops: Vec<RampStop>
+}
+
+/// Human-readable interpolation mode name.
+pub fn ColorRamp.interpolation_name(r: ColorRamp) -> str {
+    if r.interpolation == 0u8 {
+        return "Linear"
+    }
+    if r.interpolation == 1u8 {
+        return "Ease"
+    }
+    if r.interpolation == 2u8 {
+        return "B-Spline"
+    }
+    if r.interpolation == 3u8 {
+        return "Cardinal"
+    }
+    if r.interpolation == 4u8 {
+        return "Constant"
+    }
+    return "Unknown"
+}
+
+/// Human-readable color mode name.
+pub fn ColorRamp.color_mode_name(r: ColorRamp) -> str {
+    if r.color_mode == 0u8 {
+        return "RGB"
+    }
+    if r.color_mode == 1u8 {
+        return "HSV"
+    }
+    if r.color_mode == 2u8 {
+        return "HSL"
+    }
+    return "Unknown"
+}
+
+/// Typed Principled BSDF inputs.
+pub struct PrincipledBsdf {
+    /// Node block address.
+    pub old: u64
+    /// Node name (normally Principled BSDF).
+    pub name: str
+    /// Base Color, RGBA.
+    pub base_color: [f32; 4]
+    /// Metallic factor.
+    pub metallic: f32
+    /// Roughness factor.
+    pub roughness: f32
+    /// Index of refraction.
+    pub ior: f32
+    /// Alpha factor.
+    pub alpha: f32
+    /// Normal input vector.
+    pub normal: [f32; 3]
+    /// Weight input.
+    pub weight: f32
+    /// Diffuse roughness.
+    pub diffuse_roughness: f32
+    /// Subsurface weight.
+    pub subsurface_weight: f32
+    /// Subsurface scattering radius.
+    pub subsurface_radius: [f32; 3]
+    /// Subsurface scale.
+    pub subsurface_scale: f32
+    /// Subsurface IOR.
+    pub subsurface_ior: f32
+    /// Subsurface anisotropy.
+    pub subsurface_anisotropy: f32
+    /// Specular IOR level.
+    pub specular_ior_level: f32
+    /// Specular tint, RGBA.
+    pub specular_tint: [f32; 4]
+    /// Anisotropic factor.
+    pub anisotropic: f32
+    /// Anisotropic rotation.
+    pub anisotropic_rotation: f32
+    /// Tangent vector.
+    pub tangent: [f32; 3]
+    /// Transmission weight.
+    pub transmission_weight: f32
+    /// Transmission dispersion.
+    pub transmission_dispersion: f32
+    /// Transmission dispersion scale (newer layouts).
+    pub transmission_dispersion_scale: f32
+    /// Transmission dispersion Abbe number (newer layouts).
+    pub transmission_dispersion_abbe_number: f32
+    /// Coat weight.
+    pub coat_weight: f32
+    /// Coat roughness.
+    pub coat_roughness: f32
+    /// Coat IOR.
+    pub coat_ior: f32
+    /// Coat tint, RGBA.
+    pub coat_tint: [f32; 4]
+    /// Coat normal vector.
+    pub coat_normal: [f32; 3]
+    /// Sheen weight.
+    pub sheen_weight: f32
+    /// Sheen roughness.
+    pub sheen_roughness: f32
+    /// Sheen tint, RGBA.
+    pub sheen_tint: [f32; 4]
+    /// Emission color, RGBA.
+    pub emission_color: [f32; 4]
+    /// Emission strength.
+    pub emission_strength: f32
+    /// Thin wall flag.
+    pub thin_wall: bool
+    /// Thin film thickness.
+    pub thin_film_thickness: f32
+    /// Thin film IOR.
+    pub thin_film_ior: f32
+    /// All input sockets of the node in file order.
+    pub inputs: Vec<Socket>
+}
+
+/// Looks up an input socket by identifier or UI name.
+pub fn PrincipledBsdf.input(p: PrincipledBsdf, name: str) -> Option<view Socket> from { p } {
+    mat_find_socket(p.inputs.view_of(), name)
+}
+
+/// Returns emission color multiplied by emission strength.
+pub fn PrincipledBsdf.emission(p: PrincipledBsdf) -> [f32; 4] {
+    let s = p.emission_strength
+    return [
+        p.emission_color[0] * s,
+        p.emission_color[1] * s,
+        p.emission_color[2] * s,
+        p.emission_color[3] * s,
+    ]
+}
+
+/// Typed Noise Texture node (ShaderNodeTexNoise).
+pub struct Noise {
+    /// Node block address.
+    pub old: u64
+    /// Node name.
+    pub name: str
+    /// Noise dimensions (1, 2, 3 or 4).
+    pub dimensions: i32
+    /// Noise type enum byte.
+    pub noise_type: u8
+    /// Whether FBM noise is normalized.
+    pub normalize: bool
+    /// Vector input.
+    pub vector: [f32; 3]
+    /// Scale input.
+    pub scale: f32
+    /// Detail input.
+    pub detail: f32
+    /// Roughness input.
+    pub roughness: f32
+    /// Lacunarity input.
+    pub lacunarity: f32
+    /// Offset input.
+    pub offset: f32
+    /// Gain input.
+    pub gain: f32
+    /// Distortion input.
+    pub distortion: f32
+}
+
+/// Typed Wave Texture node (ShaderNodeTexWave).
+pub struct Wave {
+    /// Node block address.
+    pub old: u64
+    /// Node name.
+    pub name: str
+    /// Wave type (bands or rings).
+    pub wave_type: i32
+    /// Bands direction.
+    pub bands_direction: i32
+    /// Rings direction.
+    pub rings_direction: i32
+    /// Wave profile (sine, saw or triangle).
+    pub wave_profile: i32
+    /// Scale input.
+    pub scale: f32
+    /// Distortion input.
+    pub distortion: f32
+    /// Detail input.
+    pub detail: f32
+    /// Detail scale input.
+    pub detail_scale: f32
+    /// Detail roughness input.
+    pub detail_roughness: f32
+    /// Phase offset input.
+    pub phase_offset: f32
+}
+
+/// Typed Image Texture node (ShaderNodeTexImage).
+pub struct ImageTexture {
+    /// Node block address.
+    pub old: u64
+    /// Node name.
+    pub name: str
+    /// Referenced image name, if the node points at an image ID.
+    pub image_name: Option<str>
+    /// Alias of ImageTexture.image_name.
+    pub image: Option<str>
+    /// Referenced image ID block address.
+    pub image_old: u64
+    /// Projection mode.
+    pub projection: i32
+    /// Interpolation mode.
+    pub interpolation: i32
+    /// Extension mode.
+    pub extension: i32
+    /// Projection blend factor.
+    pub projection_blend: f32
+    /// Legacy color space field.
+    pub color_space: i32
+}
+
+/// Typed Bump node (ShaderNodeBump).
+pub struct Bump {
+    /// Node block address.
+    pub old: u64
+    /// Node name.
+    pub name: str
+    /// Invert flag (custom1).
+    pub invert: bool
+    /// Strength input.
+    pub strength: f32
+    /// Distance input.
+    pub distance: f32
+    /// Filter width input.
+    pub filter_width: f32
+    /// Height input.
+    pub height: f32
+    /// Normal input vector.
+    pub normal: [f32; 3]
+}
+
+/// Typed Mix node (ShaderNodeMix and legacy ShaderNodeMixRGB).
+pub struct Mix {
+    /// Node block address.
+    pub old: u64
+    /// Node name.
+    pub name: str
+    /// Data type socket code.
+    pub data_type: i32
+    /// Factor mode (uniform or non-uniform vector factor).
+    pub factor_mode: i32
+    /// Clamp factor flag.
+    pub clamp_factor: bool
+    /// Clamp result flag.
+    pub clamp_result: bool
+    /// Blend type enum.
+    pub blend_type: i32
+    /// Scalar factor input.
+    pub factor: f32
+    /// Vector factor input.
+    pub factor_vector: [f32; 3]
+    /// Float A input.
+    pub a_float: f32
+    /// Float B input.
+    pub b_float: f32
+    /// Vector A input.
+    pub a_vector: [f32; 3]
+    /// Vector B input.
+    pub b_vector: [f32; 3]
+    /// Color A input (legacy Color1).
+    pub a_color: [f32; 4]
+    /// Color B input (legacy Color2).
+    pub b_color: [f32; 4]
+}
+
+/// Returns the scalar factor.
+pub fn Mix.fac(m: Mix) -> f32 {
+    m.factor
+}
+
+/// Typed Mapping node (ShaderNodeMapping).
+pub struct Mapping {
+    /// Node block address.
+    pub old: u64
+    /// Node name.
+    pub name: str
+    /// Mapping vector type (custom1): 0 point, 1 texture, 2 vector, 3 normal.
+    pub mapping_type: i32
+    /// Vector input.
+    pub vector: [f32; 3]
+    /// Location input.
+    pub location: [f32; 3]
+    /// Rotation input in radians.
+    pub rotation: [f32; 3]
+    /// Scale input.
+    pub scale: [f32; 3]
+}
+
+/// Alias for Mapping.mapping_type.
+pub fn Mapping.vector_type(m: Mapping) -> i32 {
+    m.mapping_type
+}
+
+/// Typed Texture Coordinate node (ShaderNodeTexCoord).
+pub struct TexCoord {
+    /// Node block address.
+    pub old: u64
+    /// Node name.
+    pub name: str
+    /// Referenced object ID block address, if any.
+    pub object: Option<u64>
+    /// Referenced object name, if any.
+    pub object_name: Option<str>
+    /// Whether coordinates come from the instancer (custom1).
+    pub from_instancer: bool
+}
+
+/// A shader node with generic sockets and typed storage for common nodes.
+pub struct Node {
+    /// Block address of the bNode.
+    pub old: u64
+    /// Node name.
+    pub name: str
+    /// Node type idname (for example ShaderNodeBsdfPrincipled).
+    pub idname: str
+    /// User label, possibly empty.
+    pub label: str
+    /// Legacy node type code.
+    pub node_type: i16
+    /// Node identifier within the tree.
+    pub identifier: i32
+    /// Raw eNode_Flag bits.
+    pub flag: i32
+    /// UI location.
+    pub location: [f32; 2]
+    /// UI width.
+    pub width: f32
+    /// UI height.
+    pub height: f32
+    /// First builtin custom property.
+    pub custom1: i16
+    /// Second builtin custom property.
+    pub custom2: i16
+    /// First float custom property.
+    pub custom3: f32
+    /// Second float custom property.
+    pub custom4: f32
+    /// Referenced ID pointer (node->id), or zero.
+    pub id: u64
+    /// Input sockets in file order.
+    pub inputs: Vec<Socket>
+    /// Output sockets in file order.
+    pub outputs: Vec<Socket>
+    /// Typed Principled BSDF data, if this is one.
+    pub principled: Option<PrincipledBsdf>
+    /// Typed Noise Texture data, if this is one.
+    pub noise: Option<Noise>
+    /// Typed Wave Texture data, if this is one.
+    pub wave: Option<Wave>
+    /// Typed Image Texture data, if this is one.
+    pub image: Option<ImageTexture>
+    /// Typed ColorRamp data, if this is one.
+    pub color_ramp: Option<ColorRamp>
+    /// Typed Bump data, if this is one.
+    pub bump: Option<Bump>
+    /// Typed Mix data, if this is one.
+    pub mix: Option<Mix>
+    /// Typed Mapping data, if this is one.
+    pub mapping: Option<Mapping>
+    /// Typed Texture Coordinate data, if this is one.
+    pub tex_coord: Option<TexCoord>
+}
+
+/// Finds an input socket by stable identifier or UI name.
+pub fn Node.input(n: Node, name: str) -> Option<view Socket> from { n } {
+    mat_find_socket(n.inputs.view_of(), name)
+}
+
+/// Finds an output socket by stable identifier or UI name.
+pub fn Node.output(n: Node, name: str) -> Option<view Socket> from { n } {
+    mat_find_socket(n.outputs.view_of(), name)
+}
+
+/// Finds an input or output socket by name.
+pub fn Node.socket(n: Node, name: str) -> Option<view Socket> from { n } {
+    if Node.input(n, name) is .Some(s) {
+        return .Some(s)
+    }
+    Node.output(n, name)
+}
+
+/// Returns the node's legacy type code.
+pub fn Node.legacy_type(n: Node) -> i16 {
+    n.node_type
+}
+
+/// Returns the display label when set, otherwise the node name.
+pub fn Node.label_or_name(n: Node) -> str {
+    if n.label.is_empty() {
+        return n.name.clone()
+    }
+    n.label.clone()
+}
+
+/// Returns typed Principled BSDF data, if present.
+pub fn Node.get_principled(n: Node) -> Option<view PrincipledBsdf> from { n } {
+    if n.principled is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Returns typed Noise Texture data, if present.
+pub fn Node.get_noise(n: Node) -> Option<view Noise> from { n } {
+    if n.noise is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Returns typed Wave Texture data, if present.
+pub fn Node.get_wave(n: Node) -> Option<view Wave> from { n } {
+    if n.wave is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Returns typed Image Texture data, if present.
+pub fn Node.get_image(n: Node) -> Option<view ImageTexture> from { n } {
+    if n.image is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Returns typed ColorRamp data, if present.
+pub fn Node.get_color_ramp(n: Node) -> Option<view ColorRamp> from { n } {
+    if n.color_ramp is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Alias for Node.get_color_ramp.
+pub fn Node.ramp(n: Node) -> Option<view ColorRamp> from { n } {
+    Node.get_color_ramp(n)
+}
+
+/// Returns typed Bump data, if present.
+pub fn Node.get_bump(n: Node) -> Option<view Bump> from { n } {
+    if n.bump is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Returns typed Mix data, if present.
+pub fn Node.get_mix(n: Node) -> Option<view Mix> from { n } {
+    if n.mix is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Returns typed Mapping data, if present.
+pub fn Node.get_mapping(n: Node) -> Option<view Mapping> from { n } {
+    if n.mapping is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Returns typed Texture Coordinate data, if present.
+pub fn Node.get_tex_coord(n: Node) -> Option<view TexCoord> from { n } {
+    if n.tex_coord is .Some(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+/// Returns the ColorRamp stops, if this is a ColorRamp node.
+pub fn Node.get_stops(n: Node) -> Option<Vec<RampStop>> {
+    if Node.get_color_ramp(n) is .Some(r) {
+        return .Some(r.stops.clone())
+    }
+    .None
+}
+
+/// A shader/material node tree (including embedded trees owned by materials).
+pub struct NodeTree {
+    /// Block address of the bNodeTree.
+    pub old: u64
+    /// ID name with the two-letter prefix stripped.
+    pub name: str
+    /// Tree type idname, such as ShaderNodeTree.
+    pub idname: str
+    /// Optional description string.
+    pub description: str
+    /// Tree type (0 shader, 1 compositor, 2 texture, 3 geometry).
+    pub tree_type: i32
+    /// Owning ID block address, or zero.
+    pub owner_id: u64
+    /// Nodes in list order.
+    pub nodes: Vec<Node>
+    /// Links in list order.
+    pub links: Vec<Link>
+}
+
+/// Finds a node by name (also checking custom labels).
+pub fn NodeTree.node(t: NodeTree, name: str) -> Option<view Node> from { t } {
+    let i: u64 = 0u64
+    while i < t.nodes.len() {
+        if t.nodes[i].name == name || t.nodes[i].label == name {
+            return .Some(t.nodes[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the first node with the given type idname.
+pub fn NodeTree.node_by_idname(t: NodeTree, idname: str) -> Option<view Node> from { t } {
+    let i: u64 = 0u64
+    while i < t.nodes.len() {
+        if t.nodes[i].idname == idname {
+            return .Some(t.nodes[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Collects all nodes with the given type idname.
+pub fn NodeTree.nodes_of(t: NodeTree, idname: str) -> Vec<Node> {
+    let out = Vec.new<Node>()
+    let i: u64 = 0u64
+    while i < t.nodes.len() {
+        if t.nodes[i].idname == idname {
+            out.push(t.nodes[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Returns the Principled BSDF node, if any.
+pub fn NodeTree.principled(t: NodeTree) -> Option<view Node> from { t } {
+    let outputs = Set.new<u64>()
+    let i: u64 = 0u64
+    while i < t.nodes.len() {
+        if t.nodes[i].idname == "ShaderNodeOutputMaterial" {
+            outputs.insert(t.nodes[i].old)
+        }
+        i += 1u64
+    }
+    let connected = Set.new<u64>()
+    let li: u64 = 0u64
+    while li < t.links.len() {
+        if outputs.contains(t.links[li].to_node) {
+            connected.insert(t.links[li].from_node)
+        }
+        li += 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < t.nodes.len() {
+        if t.nodes[ni].idname == "ShaderNodeBsdfPrincipled" && connected.contains(t.nodes[ni].old) && mat_find_socket(t.nodes[ni].inputs.view_of(), "Base Color") is .Some(_) {
+            return .Some(t.nodes[ni])
+        }
+        ni += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < t.nodes.len() {
+        if t.nodes[fi].idname == "ShaderNodeBsdfPrincipled" {
+            return .Some(t.nodes[fi])
+        }
+        fi += 1u64
+    }
+    .None
+}
+
+/// Returns the typed Principled BSDF inputs, if any.
+pub fn NodeTree.principled_bsdf(t: NodeTree) -> Option<view PrincipledBsdf> from { t } {
+    if NodeTree.principled(t) is .Some(node) {
+        if Node.get_principled(node) is .Some(b) {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+/// Alias for NodeTree.principled_bsdf.
+pub fn NodeTree.bsdf(t: NodeTree) -> Option<view PrincipledBsdf> from { t } {
+    NodeTree.principled_bsdf(t)
+}
+
+/// Returns the Material Output node, if any.
+pub fn NodeTree.output(t: NodeTree) -> Option<view Node> from { t } {
+    NodeTree.node_by_idname(t, "ShaderNodeOutputMaterial")
+}
+
+/// Looks up an input socket default by node name and socket name.
+pub fn NodeTree.input(t: NodeTree, node: str, socket: str) -> Option<view Socket> from { t } {
+    if NodeTree.node(t, node) is .Some(n) {
+        return Node.input(n, socket)
+    }
+    .None
+}
+
+/// Returns a linked output socket by node and socket name.
+pub fn NodeTree.output_socket(t: NodeTree, node: str, socket: str) -> Option<view Socket> from { t } {
+    if NodeTree.node(t, node) is .Some(n) {
+        return Node.output(n, socket)
+    }
+    .None
+}
+
+/// A typed material ID.
+pub struct Material {
+    /// Block address of the Material ID.
+    pub old: u64
+    /// Material name without the MA prefix.
+    pub name: str
+    /// Legacy diffuse red channel.
+    pub r: f32
+    /// Legacy diffuse green channel.
+    pub g: f32
+    /// Legacy diffuse blue channel.
+    pub b: f32
+    /// Legacy alpha / opacity channel.
+    pub a: f32
+    /// RGBA base color (BSDF Base Color when present, otherwise legacy RGBA).
+    pub base_color: [f32; 4]
+    /// Legacy metallic field.
+    pub metallic: f32
+    /// Legacy roughness field.
+    pub roughness: f32
+    /// Deprecated use_nodes flag.
+    pub use_nodes: bool
+    /// Embedded node tree, if the material has one.
+    pub node_tree: Option<NodeTree>
+}
+
+/// Reads a typed material view from a Material value.
+pub fn Material.from_value(value: Value) -> Material {
+    let old = value.old
+    let name = Value.id_name(value).clone()
+    let r = Value.float(value, "r")
+    let g = Value.float(value, "g")
+    let b = Value.float(value, "b")
+    let a = Value.float(value, "a")
+    let metallic = Value.float(value, "metallic")
+    let roughness = Value.float(value, "roughness")
+    let use_nodes = Value.int(value, "use_nodes") != 0i64
+    let node_tree: Option<NodeTree> = .None
+    if value.follow("nodetree") is .Some(t) {
+        if t.ty == "bNodeTree" {
+            node_tree = .Some(NodeTree.from_value(t))
+        }
+    }
+    let base_color: [f32; 4] = [r, g, b, a]
+    if node_tree is .Some(tree) {
+        if NodeTree.bsdf(tree) is .Some(bsdf) {
+            base_color = bsdf.base_color
+        }
+    }
+    Material {
+        old: old
+        name: name
+        r: r
+        g: g
+        b: b
+        a: a
+        base_color: base_color
+        metallic: metallic
+        roughness: roughness
+        use_nodes: use_nodes
+        node_tree: node_tree
+    }
+}
+
+/// Returns the embedded node tree, if present.
+pub fn Material.nodetree(m: Material) -> Option<view NodeTree> from { m } {
+    if m.node_tree is .Some(t) {
+        return .Some(t)
+    }
+    .None
+}
+
+/// Alias for Material.nodetree.
+pub fn Material.get_node_tree(m: Material) -> Option<view NodeTree> from { m } {
+    if m.node_tree is .Some(t) {
+        return .Some(t)
+    }
+    .None
+}
+
+/// Returns the typed Principled BSDF inputs, if present.
+pub fn Material.bsdf(m: Material) -> Option<PrincipledBsdf> {
+    if m.node_tree is .Some(t) {
+        if NodeTree.bsdf(t) is .Some(b) {
+            return .Some(b.to_owned())
+        }
+    }
+    .None
+}
+
+/// Alias for Material.bsdf.
+pub fn Material.principled(m: Material) -> Option<PrincipledBsdf> {
+    Material.bsdf(m)
+}
+
+/// Returns the RGBA base color stored on the material.
+pub fn Material.get_base_color(m: Material) -> [f32; 4] {
+    m.base_color
+}
+
+/// Iterates over all material IDs (MA).
+pub fn Blend.materials(f: Blend) -> Vec<Material> {
+    let out = Vec.new<Material>()
+    let ids = Blend.ids(f, "MA")
+    let i: u64 = 0u64
+    while i < ids.len() {
+        out.push(Material.from_value(ids[i]))
+        i += 1u64
+    }
+    return out
+}
+
+/// Iterates over all node trees, including embedded material trees.
+pub fn Blend.node_trees(f: Blend) -> Vec<NodeTree> {
+    let out = Vec.new<NodeTree>()
+    let tree_opt = f.dna.find("bNodeTree")
+    if tree_opt is .None {
+        return out
+    }
+    let .Some(tree) = tree_opt else {
+        return out
+    }
+    let blocks = Blend.raw_blocks_vec(f)
+    let i: u64 = 0u64
+    while i < blocks.len() {
+        let b = blocks[i]
+        if b.sdna == tree {
+            if Value.from_raw(f, b, 0u64) is .Some(v) {
+                out.push(NodeTree.from_value(v))
+            }
+        }
+        i += 1u64
+    }
+    return out
+}
+
+/// Sets a material's RGBA base color and its Principled BSDF Base Color.
+pub fn BlendOwned.set_base_color(mut b: BlendOwned, old: u64, rgba: [f32; 4]) -> Result<(), BlendError> {
+    if !std.f32.is_finite(rgba[0]) || !std.f32.is_finite(rgba[1]) || !std.f32.is_finite(rgba[2]) || !std.f32.is_finite(rgba[3]) {
+        return .Err(err_invalid("non-finite base color"))
+    }
+    let targets = mat_base_color_targets(BlendOwned.as_view(b), old)?
+    let offsets = targets.0
+    let base_patch = targets.1
+    let one = Vec.with_capacity<f32>(1u64)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        one.clear()
+        one.push(rgba[i])
+        BlendOwned.patch_f32(mut b, old, offsets[i], one.view_of())?
+        i += 1u64
+    }
+    if base_patch is .Some(patch) {
+        let all_vals = Vec.with_capacity<f32>(4u64)
+        all_vals.push(rgba[0])
+        all_vals.push(rgba[1])
+        all_vals.push(rgba[2])
+        all_vals.push(rgba[3])
+        BlendOwned.patch_in(mut b, old, patch.0, patch.1, all_vals.view_of())?
+    }
+    .Ok(())
+}
+
+priv fn mat_socket_type_name(code: i32) -> str {
+    if code == 0i32 { return "FLOAT" }
+    if code == 1i32 { return "VECTOR" }
+    if code == 2i32 { return "RGBA" }
+    if code == 3i32 { return "SHADER" }
+    if code == 4i32 { return "BOOLEAN" }
+    if code == 6i32 { return "INT" }
+    if code == 7i32 { return "STRING" }
+    if code == 8i32 { return "OBJECT" }
+    if code == 9i32 { return "IMAGE" }
+    if code == 10i32 { return "GEOMETRY" }
+    if code == 11i32 { return "COLLECTION" }
+    if code == 12i32 { return "TEXTURE" }
+    if code == 13i32 { return "MATERIAL" }
+    if code == 14i32 { return "ROTATION" }
+    if code == 15i32 { return "MENU" }
+    if code == 16i32 { return "MATRIX" }
+    if code == 17i32 { return "BUNDLE" }
+    if code == 18i32 { return "CLOSURE" }
+    return "CUSTOM"
+}
+
+priv fn mat_find_socket(sockets: [Socket], name: str) -> Option<view Socket> from { sockets } {
+    let i: u64 = 0u64
+    while i < sockets.len() {
+        if sockets[i].identifier == name {
+            return .Some(sockets[i])
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < sockets.len() {
+        if sockets[j].name == name {
+            return .Some(sockets[j])
+        }
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < sockets.len() {
+        if sockets[k].idname == name {
+            return .Some(sockets[k])
+        }
+        k += 1u64
+    }
+    .None
+}
+
+priv fn mat_find_socket_first2(sockets: [Socket], first: str, second: str) -> Option<view Socket> from { sockets } {
+    if mat_find_socket(sockets, first) is .Some(s) {
+        return .Some(s)
+    }
+    mat_find_socket(sockets, second)
+}
+
+priv fn mat_input_f32(sockets: [Socket], name: str) -> f32 {
+    if mat_find_socket(sockets, name) is .Some(s) {
+        return Socket.float(s)
+    }
+    0.0f32
+}
+
+priv fn mat_input_color(sockets: [Socket], name: str) -> [f32; 4] {
+    if mat_find_socket(sockets, name) is .Some(s) {
+        return Socket.color(s)
+    }
+    [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn mat_input_vector(sockets: [Socket], name: str) -> [f32; 3] {
+    if mat_find_socket(sockets, name) is .Some(s) {
+        return Socket.vector(s)
+    }
+    [0.0f32, 0.0f32, 0.0f32]
+}
+
+priv fn mat_input_bool(sockets: [Socket], name: str) -> bool {
+    if mat_find_socket(sockets, name) is .Some(s) {
+        return Socket.bool_value(s)
+    }
+    false
+}
+
+priv fn mat_read_socket_value(value: Value) -> SocketValue {
+    let .Some(block) = value.follow("default_value") else {
+        return SocketValue.None
+    }
+    if block.ty == "bNodeSocketValueFloat" {
+        return SocketValue.Float(Value.float(block, "value"))
+    }
+    if block.ty == "bNodeSocketValueInt" {
+        return SocketValue.Int(Value.int(block, "value").to_i32())
+    }
+    if block.ty == "bNodeSocketValueBoolean" {
+        return SocketValue.Bool(Value.int(block, "value") != 0i64)
+    }
+    if block.ty == "bNodeSocketValueVector" {
+        return SocketValue.Vector(Value.floats4(block, "value"))
+    }
+    if block.ty == "bNodeSocketValueRGBA" {
+        return SocketValue.Color(Value.floats4(block, "value"))
+    }
+    if block.ty == "bNodeSocketValueString" {
+        return SocketValue.String(Value.string(block, "value").clone())
+    }
+    if block.ty == "bNodeSocketValueMenu" {
+        return SocketValue.Menu(Value.int(block, "value").to_i32())
+    }
+    if block.ty == "bNodeSocketValueImage" {
+        return SocketValue.Image(Value.ptr(block, "value"))
+    }
+    if block.ty == "bNodeSocketValueObject" {
+        return SocketValue.Object(Value.ptr(block, "value"))
+    }
+    if block.ty == "bNodeSocketValueMaterial" {
+        return SocketValue.Material(Value.ptr(block, "value"))
+    }
+    if block.ty == "bNodeSocketValueTexture" {
+        return SocketValue.Texture(Value.ptr(block, "value"))
+    }
+    return SocketValue.None
+}
+
+priv fn mat_read_socket(value: Value) -> Socket {
+    let old = value.old
+    let identifier = Value.string(value, "identifier").clone()
+    let name = Value.string(value, "name").clone()
+    let idname = Value.string(value, "idname").clone()
+    let type_code = Value.int(value, "type").to_i32()
+    let flag = Value.int(value, "flag").to_i32()
+    let in_out = Value.int(value, "in_out").to_i32()
+    let default = mat_read_socket_value(value)
+    Socket {
+        old: old
+        identifier: identifier
+        name: name
+        idname: idname
+        type_code: type_code
+        flag: flag
+        in_out: in_out
+        is_input: (in_out & 1i32) != 0i32
+        is_output: (in_out & 2i32) != 0i32
+        linked: (flag & 4i32) != 0i32
+        default: default
+    }
+}
+
+priv fn mat_follow_string(v: Value, field_name: str, sub: str) -> str {
+    if v.follow(field_name) is .Some(x) {
+        return Value.string(x, sub).clone()
+    }
+    ""
+}
+
+priv fn mat_read_link(value: Value) -> Link {
+    let old = value.old
+    let from_node = Value.ptr(value, "fromnode")
+    let to_node = Value.ptr(value, "tonode")
+    let from_socket = Value.ptr(value, "fromsock")
+    let to_socket = Value.ptr(value, "tosock")
+    let from_node_name = mat_follow_string(value, "fromnode", "name")
+    let to_node_name = mat_follow_string(value, "tonode", "name")
+    let from_socket_name = mat_follow_string(value, "fromsock", "name")
+    let to_socket_name = mat_follow_string(value, "tosock", "name")
+    let from_socket_identifier = mat_follow_string(value, "fromsock", "identifier")
+    let to_socket_identifier = mat_follow_string(value, "tosock", "identifier")
+    let flag = Value.int(value, "flag").to_i32()
+    let multi_input_index = Value.int(value, "multi_input_socket_index").to_i32()
+    Link {
+        old: old
+        from_node: from_node
+        to_node: to_node
+        from_socket: from_socket
+        to_socket: to_socket
+        from_node_name: from_node_name
+        to_node_name: to_node_name
+        from_socket_name: from_socket_name
+        to_socket_name: to_socket_name
+        from_socket_identifier: from_socket_identifier
+        to_socket_identifier: to_socket_identifier
+        flag: flag
+        multi_input_index: multi_input_index
+        muted: (flag & 16i32) != 0i32
+    }
+}
+
+priv fn mat_read_principled(value: Value, name: str, inputs: [Socket]) -> PrincipledBsdf {
+    let base_color = mat_input_color(inputs, "Base Color")
+    if base_color[0] == 0.0f32 && base_color[1] == 0.0f32 && base_color[2] == 0.0f32 && base_color[3] == 0.0f32 && mat_find_socket(inputs, "Base Color") is .None {
+        base_color = [0.8f32, 0.8f32, 0.8f32, 1.0f32]
+    }
+    PrincipledBsdf {
+        old: value.old
+        name: name.clone()
+        base_color: base_color
+        metallic: mat_input_f32(inputs, "Metallic")
+        roughness: mat_input_f32(inputs, "Roughness")
+        ior: mat_input_f32(inputs, "IOR")
+        alpha: mat_input_f32(inputs, "Alpha")
+        normal: mat_input_vector(inputs, "Normal")
+        weight: mat_input_f32(inputs, "Weight")
+        diffuse_roughness: mat_input_f32(inputs, "Diffuse Roughness")
+        subsurface_weight: mat_input_f32(inputs, "Subsurface Weight")
+        subsurface_radius: mat_input_vector(inputs, "Subsurface Radius")
+        subsurface_scale: mat_input_f32(inputs, "Subsurface Scale")
+        subsurface_ior: mat_input_f32(inputs, "Subsurface IOR")
+        subsurface_anisotropy: mat_input_f32(inputs, "Subsurface Anisotropy")
+        specular_ior_level: mat_input_f32(inputs, "Specular IOR Level")
+        specular_tint: mat_input_color(inputs, "Specular Tint")
+        anisotropic: mat_input_f32(inputs, "Anisotropic")
+        anisotropic_rotation: mat_input_f32(inputs, "Anisotropic Rotation")
+        tangent: mat_input_vector(inputs, "Tangent")
+        transmission_weight: mat_input_f32(inputs, "Transmission Weight")
+        transmission_dispersion: mat_input_f32(inputs, "Transmission Dispersion")
+        transmission_dispersion_scale: mat_input_f32(inputs, "Transmission Dispersion Scale")
+        transmission_dispersion_abbe_number: mat_input_f32(inputs, "Transmission Dispersion Abbe Number")
+        coat_weight: mat_input_f32(inputs, "Coat Weight")
+        coat_roughness: mat_input_f32(inputs, "Coat Roughness")
+        coat_ior: mat_input_f32(inputs, "Coat IOR")
+        coat_tint: mat_input_color(inputs, "Coat Tint")
+        coat_normal: mat_input_vector(inputs, "Coat Normal")
+        sheen_weight: mat_input_f32(inputs, "Sheen Weight")
+        sheen_roughness: mat_input_f32(inputs, "Sheen Roughness")
+        sheen_tint: mat_input_color(inputs, "Sheen Tint")
+        emission_color: mat_input_color(inputs, "Emission Color")
+        emission_strength: mat_input_f32(inputs, "Emission Strength")
+        thin_wall: mat_input_bool(inputs, "Thin Wall")
+        thin_film_thickness: mat_input_f32(inputs, "Thin Film Thickness")
+        thin_film_ior: mat_input_f32(inputs, "Thin Film IOR")
+        inputs: inputs.to_vec()
+    }
+}
+
+priv fn mat_opt_int(storage: Option<Value>, name: str) -> i64 {
+    if storage is .Some(s) {
+        return Value.int(s, name)
+    }
+    0i64
+}
+
+priv fn mat_opt_float(storage: Option<Value>, name: str) -> f32 {
+    if storage is .Some(s) {
+        return Value.float(s, name)
+    }
+    0.0f32
+}
+
+priv fn mat_clamp_u8(x: i64) -> u8 {
+    if x < 0i64 {
+        return 0u8
+    }
+    if x > 255i64 {
+        return 255u8
+    }
+    x.to_u8()
+}
+
+priv fn mat_clamp_range(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    x
+}
+
+priv fn mat_read_noise(value: Value, name: str, inputs: [Socket]) -> Noise {
+    let storage = value.follow("storage")
+    Noise {
+        old: value.old
+        name: name.clone()
+        dimensions: mat_opt_int(storage, "dimensions").to_i32()
+        noise_type: mat_clamp_u8(mat_opt_int(storage, "type"))
+        normalize: mat_opt_int(storage, "normalize") != 0i64
+        vector: mat_input_vector(inputs, "Vector")
+        scale: mat_input_f32(inputs, "Scale")
+        detail: mat_input_f32(inputs, "Detail")
+        roughness: mat_input_f32(inputs, "Roughness")
+        lacunarity: mat_input_f32(inputs, "Lacunarity")
+        offset: mat_input_f32(inputs, "Offset")
+        gain: mat_input_f32(inputs, "Gain")
+        distortion: mat_input_f32(inputs, "Distortion")
+    }
+}
+
+priv fn mat_read_wave(value: Value, name: str, inputs: [Socket]) -> Wave {
+    let storage = value.follow("storage")
+    Wave {
+        old: value.old
+        name: name.clone()
+        wave_type: mat_opt_int(storage, "wave_type").to_i32()
+        bands_direction: mat_opt_int(storage, "bands_direction").to_i32()
+        rings_direction: mat_opt_int(storage, "rings_direction").to_i32()
+        wave_profile: mat_opt_int(storage, "wave_profile").to_i32()
+        scale: mat_input_f32(inputs, "Scale")
+        distortion: mat_input_f32(inputs, "Distortion")
+        detail: mat_input_f32(inputs, "Detail")
+        detail_scale: mat_input_f32(inputs, "Detail Scale")
+        detail_roughness: mat_input_f32(inputs, "Detail Roughness")
+        phase_offset: mat_input_f32(inputs, "Phase Offset")
+    }
+}
+
+priv fn mat_read_image(value: Value, name: str) -> ImageTexture {
+    let storage = value.follow("storage")
+    let image_old = Value.ptr(value, "id")
+    let image_name: Option<str> = .None
+    if value.follow("id") is .Some(id) {
+        let nm = Value.id_name(id).clone()
+        if !nm.is_empty() {
+            image_name = .Some(nm)
+        }
+    }
+    ImageTexture {
+        old: value.old
+        name: name.clone()
+        image_name: image_name.clone()
+        image: image_name.clone()
+        image_old: image_old
+        projection: mat_opt_int(storage, "projection").to_i32()
+        interpolation: mat_opt_int(storage, "interpolation").to_i32()
+        extension: mat_opt_int(storage, "extension").to_i32()
+        projection_blend: mat_opt_float(storage, "projection_blend")
+        color_space: mat_opt_int(storage, "color_space").to_i32()
+    }
+}
+
+priv fn mat_read_color_ramp(value: Value, name: str) -> ColorRamp {
+    let storage_opt = value.follow("storage")
+    if storage_opt is .None {
+        return ColorRamp {
+            old: value.old
+            name: name.clone()
+            storage_old: 0u64
+            interpolation: 0u8
+            hue_interpolation: 0u8
+            color_mode: 0u8
+            active: 0u64
+            stops: Vec.new<RampStop>()
+        }
+    }
+    let .Some(storage) = storage_opt else {
+        return ColorRamp {
+            old: value.old
+            name: name.clone()
+            storage_old: 0u64
+            interpolation: 0u8
+            hue_interpolation: 0u8
+            color_mode: 0u8
+            active: 0u64
+            stops: Vec.new<RampStop>()
+        }
+    }
+    let total_i = mat_clamp_range(Value.int(storage, "tot"), 0i64, 32i64)
+    let active_i = mat_clamp_range(Value.int(storage, "cur"), 0i64, 31i64)
+    let total = total_i.to_u64()
+    let active = active_i.to_u64()
+    let stops = Vec.with_capacity<RampStop>(total)
+    let data_opt = storage.field("data")
+    if data_opt is .Some(data) {
+        let index: u64 = 0u64
+        while index < total {
+            if data.at(index) is .Some(stop) {
+                let position = Value.float(stop, "pos")
+                stops.push(RampStop {
+                    position: position
+                    pos: position
+                    color: [
+                        Value.float(stop, "r"),
+                        Value.float(stop, "g"),
+                        Value.float(stop, "b"),
+                        Value.float(stop, "a"),
+                    ]
+                })
+            } else {
+                break
+            }
+            index += 1u64
+        }
+    }
+    ColorRamp {
+        old: value.old
+        name: name.clone()
+        storage_old: storage.old
+        interpolation: mat_clamp_u8(Value.int(storage, "ipotype"))
+        hue_interpolation: mat_clamp_u8(Value.int(storage, "ipotype_hue"))
+        color_mode: mat_clamp_u8(Value.int(storage, "color_mode"))
+        active: active
+        stops: stops
+    }
+}
+
+priv fn mat_read_bump(value: Value, name: str, inputs: [Socket]) -> Bump {
+    Bump {
+        old: value.old
+        name: name.clone()
+        invert: Value.int(value, "custom1") != 0i64
+        strength: mat_input_f32(inputs, "Strength")
+        distance: mat_input_f32(inputs, "Distance")
+        filter_width: mat_input_f32(inputs, "Filter Width")
+        height: mat_input_f32(inputs, "Height")
+        normal: mat_input_vector(inputs, "Normal")
+    }
+}
+
+priv fn mat_read_mix(value: Value, name: str, inputs: [Socket]) -> Mix {
+    let legacy = Value.string(value, "idname") == "ShaderNodeMixRGB"
+    let storage_opt: Option<Value> = .None
+    if value.follow("storage") is .Some(s) {
+        if s.ty == "NodeShaderMix" {
+            storage_opt = .Some(s)
+        }
+    }
+    let data_type: i32 = if storage_opt is .Some(s) {
+        Value.int(s, "data_type").to_i32()
+    } else if legacy {
+        SOCK_RGBA
+    } else {
+        SOCK_FLOAT
+    }
+    let factor_mode: i32 = if storage_opt is .Some(s) {
+        Value.int(s, "factor_mode").to_i32()
+    } else {
+        0i32
+    }
+    let clamp_factor: bool = if storage_opt is .Some(s) {
+        Value.int(s, "clamp_factor") != 0i64
+    } else {
+        false
+    }
+    let clamp_result: bool = if storage_opt is .Some(s) {
+        Value.int(s, "clamp_result") != 0i64
+    } else if legacy && (Value.int(value, "custom2") & 2i64) != 0i64 {
+        true
+    } else {
+        false
+    }
+    let blend_type: i32 = if storage_opt is .Some(s) {
+        Value.int(s, "blend_type").to_i32()
+    } else if legacy {
+        Value.int(value, "custom1").to_i32()
+    } else {
+        0i32
+    }
+    let factor: f32 = 0.0f32
+    if legacy {
+        if mat_find_socket_first2(inputs, "Fac", "Factor") is .Some(s) {
+            factor = Socket.float(s)
+        }
+    } else if data_type == SOCK_VECTOR && factor_mode != 0i32 {
+        if mat_find_socket(inputs, "Factor_Vector") is .Some(s) {
+            factor = Socket.float(s)
+        }
+    } else {
+        if mat_find_socket(inputs, "Factor_Float") is .Some(s) {
+            factor = Socket.float(s)
+        } else if mat_find_socket_first2(inputs, "Factor", "Fac") is .Some(s2) {
+            factor = Socket.float(s2)
+        }
+    }
+    let factor_vector: [f32; 3] = if mat_find_socket(inputs, "Factor_Vector") is .Some(s) {
+        Socket.vector(s)
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+    let a_float: f32 = if mat_find_socket_first2(inputs, "A_Float", "A") is .Some(s) {
+        if s.type_code == SOCK_FLOAT { Socket.float(s) } else { 0.0f32 }
+    } else {
+        0.0f32
+    }
+    let b_float: f32 = if mat_find_socket_first2(inputs, "B_Float", "B") is .Some(s) {
+        if s.type_code == SOCK_FLOAT { Socket.float(s) } else { 0.0f32 }
+    } else {
+        0.0f32
+    }
+    let a_vector: [f32; 3] = if mat_find_socket(inputs, "A_Vector") is .Some(s) {
+        Socket.vector(s)
+    } else if mat_find_socket(inputs, "A") is .Some(s2) {
+        if s2.type_code == SOCK_VECTOR { Socket.vector(s2) } else { [0.0f32, 0.0f32, 0.0f32] }
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+    let b_vector: [f32; 3] = if mat_find_socket(inputs, "B_Vector") is .Some(s) {
+        Socket.vector(s)
+    } else if mat_find_socket(inputs, "B") is .Some(s2) {
+        if s2.type_code == SOCK_VECTOR { Socket.vector(s2) } else { [0.0f32, 0.0f32, 0.0f32] }
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+    let a_color: [f32; 4] = if legacy {
+        if mat_find_socket_first2(inputs, "Color1", "A") is .Some(s) {
+            Socket.color(s)
+        } else {
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+    } else if mat_find_socket(inputs, "A_Color") is .Some(s) {
+        Socket.color(s)
+    } else if mat_find_socket(inputs, "A") is .Some(s2) {
+        if s2.type_code == SOCK_RGBA { Socket.color(s2) } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    let b_color: [f32; 4] = if legacy {
+        if mat_find_socket_first2(inputs, "Color2", "B") is .Some(s) {
+            Socket.color(s)
+        } else {
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+    } else if mat_find_socket(inputs, "B_Color") is .Some(s) {
+        Socket.color(s)
+    } else if mat_find_socket(inputs, "B") is .Some(s2) {
+        if s2.type_code == SOCK_RGBA { Socket.color(s2) } else { [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    Mix {
+        old: value.old
+        name: name.clone()
+        data_type: data_type
+        factor_mode: factor_mode
+        clamp_factor: clamp_factor
+        clamp_result: clamp_result
+        blend_type: blend_type
+        factor: factor
+        factor_vector: factor_vector
+        a_float: a_float
+        b_float: b_float
+        a_vector: a_vector
+        b_vector: b_vector
+        a_color: a_color
+        b_color: b_color
+    }
+}
+
+priv fn mat_read_mapping(value: Value, name: str, inputs: [Socket]) -> Mapping {
+    Mapping {
+        old: value.old
+        name: name.clone()
+        mapping_type: Value.int(value, "custom1").to_i32()
+        vector: mat_input_vector(inputs, "Vector")
+        location: mat_input_vector(inputs, "Location")
+        rotation: mat_input_vector(inputs, "Rotation")
+        scale: mat_input_vector(inputs, "Scale")
+    }
+}
+
+priv fn mat_read_tex_coord(value: Value, name: str) -> TexCoord {
+    let object_ptr = Value.ptr(value, "id")
+    let object_name: Option<str> = .None
+    if value.follow("id") is .Some(id) {
+        let nm = Value.id_name(id).clone()
+        if !nm.is_empty() {
+            object_name = .Some(nm)
+        }
+    }
+    let object: Option<u64> = if object_ptr != 0u64 { .Some(object_ptr) } else { .None }
+    TexCoord {
+        old: value.old
+        name: name.clone()
+        object: object
+        object_name: object_name
+        from_instancer: Value.int(value, "custom1") != 0i64
+    }
+}
+
+priv fn mat_read_node(value: Value, mut sockets: Set<u64>) -> Node {
+    let old = value.old
+    let name = Value.string(value, "name").clone()
+    let idname = Value.string(value, "idname").clone()
+    let label = Value.string(value, "label").clone()
+    let node_type = Value.int(value, "type").to_i16()
+    let identifier = Value.int(value, "identifier").to_i32()
+    let flag = Value.int(value, "flag").to_i32()
+    let location = Value.floats2(value, "location")
+    let width = Value.float(value, "width")
+    let height = Value.float(value, "height")
+    let custom1 = Value.int(value, "custom1").to_i16()
+    let custom2 = Value.int(value, "custom2").to_i16()
+    let custom3 = Value.float(value, "custom3")
+    let custom4 = Value.float(value, "custom4")
+    let id = Value.ptr(value, "id")
+    let inputs = Vec.new<Socket>()
+    let in_list = Value.list(value, "inputs")
+    let ii: u64 = 0u64
+    while ii < in_list.len() {
+        let s = in_list[ii]
+        if s.ty != "bNodeSocket" {
+            break
+        }
+        if !sockets.insert(s.old) {
+            break
+        }
+        inputs.push(mat_read_socket(s))
+        ii += 1u64
+    }
+    let outputs = Vec.new<Socket>()
+    let out_list = Value.list(value, "outputs")
+    let oi: u64 = 0u64
+    while oi < out_list.len() {
+        let s = out_list[oi]
+        if s.ty != "bNodeSocket" {
+            break
+        }
+        if !sockets.insert(s.old) {
+            break
+        }
+        outputs.push(mat_read_socket(s))
+        oi += 1u64
+    }
+    let node = Node {
+        old: old
+        name: name.clone()
+        idname: idname.clone()
+        label: label
+        node_type: node_type
+        identifier: identifier
+        flag: flag
+        location: location
+        width: width
+        height: height
+        custom1: custom1
+        custom2: custom2
+        custom3: custom3
+        custom4: custom4
+        id: id
+        inputs: inputs
+        outputs: outputs
+        principled: .None
+        noise: .None
+        wave: .None
+        image: .None
+        color_ramp: .None
+        bump: .None
+        mix: .None
+        mapping: .None
+        tex_coord: .None
+    }
+    if idname == "ShaderNodeBsdfPrincipled" {
+        node.principled = .Some(mat_read_principled(value, name, node.inputs.view_of()))
+    } else if idname == "ShaderNodeTexNoise" {
+        node.noise = .Some(mat_read_noise(value, name, node.inputs.view_of()))
+    } else if idname == "ShaderNodeTexWave" {
+        node.wave = .Some(mat_read_wave(value, name, node.inputs.view_of()))
+    } else if idname == "ShaderNodeTexImage" {
+        node.image = .Some(mat_read_image(value, name))
+    } else if idname == "ShaderNodeValToRGB" {
+        node.color_ramp = .Some(mat_read_color_ramp(value, name))
+    } else if idname == "ShaderNodeBump" {
+        node.bump = .Some(mat_read_bump(value, name, node.inputs.view_of()))
+    } else if idname == "ShaderNodeMix" || idname == "ShaderNodeMixRGB" {
+        node.mix = .Some(mat_read_mix(value, name, node.inputs.view_of()))
+    } else if idname == "ShaderNodeMapping" {
+        node.mapping = .Some(mat_read_mapping(value, name, node.inputs.view_of()))
+    } else if idname == "ShaderNodeTexCoord" {
+        node.tex_coord = .Some(mat_read_tex_coord(value, name))
+    }
+    return node
+}
+
+priv fn mat_read_node_tree(value: Value) -> NodeTree {
+    let old = value.old
+    let name = Value.id_name(value).clone()
+    let idname = Value.string(value, "idname").clone()
+    let description = Value.string(value, "description").clone()
+    let tree_type = Value.int(value, "type").to_i32()
+    let owner_id = Value.ptr(value, "owner_id")
+    let sockets = Set.new<u64>()
+    let nodes = Vec.new<Node>()
+    let node_list = Value.list(value, "nodes")
+    let ni: u64 = 0u64
+    while ni < node_list.len() {
+        let v = node_list[ni]
+        if v.ty == "bNode" {
+            nodes.push(mat_read_node(v, mut sockets))
+        }
+        ni += 1u64
+    }
+    let links = Vec.new<Link>()
+    let link_list = Value.list(value, "links")
+    let li: u64 = 0u64
+    while li < link_list.len() {
+        links.push(mat_read_link(link_list[li]))
+        li += 1u64
+    }
+    if !links.is_empty() {
+        let linked = Set.new<u64>()
+        let lk: u64 = 0u64
+        while lk < links.len() {
+            if links[lk].from_socket != 0u64 {
+                linked.insert(links[lk].from_socket)
+            }
+            if links[lk].to_socket != 0u64 {
+                linked.insert(links[lk].to_socket)
+            }
+            lk += 1u64
+        }
+        let ai: u64 = 0u64
+        while ai < nodes.len() {
+            let inp_count = nodes[ai].inputs.len()
+            let pi: u64 = 0u64
+            while pi < inp_count {
+                if linked.contains(nodes[ai].inputs[pi].old) {
+                    nodes[ai].inputs[pi].linked = true
+                }
+                pi += 1u64
+            }
+            let out_count = nodes[ai].outputs.len()
+            let po: u64 = 0u64
+            while po < out_count {
+                if linked.contains(nodes[ai].outputs[po].old) {
+                    nodes[ai].outputs[po].linked = true
+                }
+                po += 1u64
+            }
+            ai += 1u64
+        }
+    }
+    NodeTree {
+        old: old
+        name: name
+        idname: idname
+        description: description
+        tree_type: tree_type
+        owner_id: owner_id
+        nodes: nodes
+        links: links
+    }
+}
+
+/// Reads a typed node tree view from a bNodeTree value.
+pub fn NodeTree.from_value(value: Value) -> NodeTree {
+    mat_read_node_tree(value)
+}
+
+priv fn mat_base_color_patch_from_socket(socket: Value) -> Result<(u64, u64), BlendError> {
+    let block_old = Value.ptr(socket, "default_value")
+    if block_old == 0u64 {
+        return .Err(err_invalid("missing base color value"))
+    }
+    let value_opt = socket.follow("default_value")
+    if value_opt is .None {
+        return .Err(err_invalid("missing base color value"))
+    }
+    let .Some(value) = value_opt else {
+        return .Err(err_invalid("missing base color value"))
+    }
+    let offset_opt = value.field("value")
+    if offset_opt is .None {
+        return .Err(err_invalid("missing base color value"))
+    }
+    let .Some(offset_field) = offset_opt else {
+        return .Err(err_invalid("missing base color value"))
+    }
+    let offset = offset_field.offset
+    if value.ty != "bNodeSocketValueRGBA" {
+        return .Err(err_invalid("invalid base color type"))
+    }
+    let len = value.data.len()
+    let .Some(end) = bl_checked_add(offset, 16u64) else {
+        return .Err(err_invalid("missing base color value"))
+    }
+    if end > len {
+        return .Err(err_invalid("missing base color value"))
+    }
+    .Ok((block_old, offset))
+}
+
+priv fn mat_principled_base_color_target(tree: Value) -> Result<Option<(u64, u64)>, BlendError> {
+    let output_nodes = Set.new<u64>()
+    let links = Value.list(tree, "links")
+    let li: u64 = 0u64
+    while li < links.len() {
+        let link = links[li]
+        if link.follow("tonode") is .Some(to) {
+            if Value.string(to, "idname") == "ShaderNodeOutputMaterial" {
+                output_nodes.insert(Value.ptr(link, "fromnode"))
+            }
+        }
+        li += 1u64
+    }
+    let nodes = Value.list(tree, "nodes")
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        let node = nodes[ni]
+        if Value.string(node, "idname") == "ShaderNodeBsdfPrincipled" && output_nodes.contains(node.old) {
+            let inputs = Value.list(node, "inputs")
+            let si: u64 = 0u64
+            while si < inputs.len() {
+                let s = inputs[si]
+                if Value.string(s, "identifier") == "Base Color" || Value.string(s, "name") == "Base Color" {
+                    let patch = mat_base_color_patch_from_socket(s)?
+                    return .Ok(.Some(patch))
+                }
+                si += 1u64
+            }
+        }
+        ni += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < nodes.len() {
+        let node = nodes[fi]
+        if Value.string(node, "idname") == "ShaderNodeBsdfPrincipled" {
+            let inputs = Value.list(node, "inputs")
+            let si: u64 = 0u64
+            while si < inputs.len() {
+                let s = inputs[si]
+                if Value.string(s, "identifier") == "Base Color" || Value.string(s, "name") == "Base Color" {
+                    let patch = mat_base_color_patch_from_socket(s)?
+                    return .Ok(.Some(patch))
+                }
+                si += 1u64
+            }
+        }
+        fi += 1u64
+    }
+    .Ok(.None)
+}
+
+priv fn mat_value_new(file: Blend, b: Block, i: u64) -> Option<Value> from { file } {
+    if b.sdna == 0u64 {
+        return .None
+    }
+    let .Some(raw_start) = Blend.raw_start_of_real(file, b.start) else {
+        return .None
+    }
+    let b2 = Block {
+        code: b.code
+        old: b.old
+        sdna: b.sdna
+        count: b.count
+        len: b.len
+        start: raw_start
+    }
+    Value.from_raw(file, b2, i)
+}
+
+priv fn mat_color_field_offset(material: Value, field_name: str) -> Result<u64, BlendError> {
+    let field_opt = material.field(field_name)
+    if field_opt is .None {
+        return .Err(err_invalid("material color field missing"))
+    }
+    let .Some(f) = field_opt else {
+        return .Err(err_invalid("material color field missing"))
+    }
+    if f.ty != "float" || f.data.len() != 4u64 {
+        return .Err(err_invalid("malformed material color"))
+    }
+    .Ok(f.offset)
+}
+
+priv fn mat_base_color_targets(view: Blend, old: u64) -> Result<([u64; 4], Option<(u64, u64)>), BlendError> {
+    let meta_opt = Blend.block_meta(view, old)
+    if meta_opt is .None {
+        return .Err(err_invalid("missing material"))
+    }
+    let .Some(block) = meta_opt else {
+        return .Err(err_invalid("missing material"))
+    }
+    if !bl_code_eq(block.code, 'M', 'A', 0u8, 0u8) {
+        return .Err(err_invalid("not a material"))
+    }
+    let material_opt = Blend.get(view, old)
+    if material_opt is .None {
+        return .Err(err_invalid("missing material"))
+    }
+    let .Some(material) = material_opt else {
+        return .Err(err_invalid("missing material"))
+    }
+    if material.ty != "Material" {
+        return .Err(err_invalid("not a material"))
+    }
+    let color_offsets: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    color_offsets[0] = mat_color_field_offset(material, "r")?
+    color_offsets[1] = mat_color_field_offset(material, "g")?
+    color_offsets[2] = mat_color_field_offset(material, "b")?
+    color_offsets[3] = mat_color_field_offset(material, "a")?
+    let base_patch: Option<(u64, u64)> = .None
+    if material.follow("nodetree") is .Some(tree) {
+        if tree.ty == "bNodeTree" {
+            let patch_opt = mat_principled_base_color_target(tree)?
+            if patch_opt is .Some(patch) {
+                base_patch = .Some(patch)
+            }
+        }
+    }
+    .Ok((color_offsets, base_patch))
+}

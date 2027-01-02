@@ -9,11 +9,11 @@ namespace ba_daemon
 //      `(canonical_path, dev, ino)` with no arbitrary cap (Blood 0.0.20 cdylibs
 //      register a pthread TSD destructor without `pthread_key_delete`).
 //   3. Prefers `ba_blood_entry_direct` and verifies `ba_blood_direct_abi_tag()`
-//      against `ba_bridge.rt_direct_abi_tag()` before ever invoking it; on
+//      against `ba_spec.direct_abi_tag()` before ever invoking it; on
 //      missing/mismatched tag (or expected == 0), rejects with
 //      `BA_HOTLOAD_OTHER_BUILD` (100) without calling `ba_blood_entry_direct`.
 //   4. Falls back to legacy `ba_blood_entry` when no direct entry is exported.
-//   5. Delegates execution to `ba_bridge.Bridge.eng_run_blood` for atomic
+//   5. Delegates execution to `ba_host.eng_run_blood` for atomic
 //      `engine.checkpoint()` + `overlay.checkpoint()` + `catch_unwind` rollback.
 
 pub const BA_HOTLOAD_OTHER_BUILD: i32 = 100
@@ -39,7 +39,7 @@ pub fn PluginCache.new() -> PluginCache {
 }
 
 pub enum HotloadOutcome {
-    /// Raw TLS `out` bytes from `Bridge.eng_run_blood` (same layout as `eng_exec_cmd`).
+    /// Raw `out` bytes from `ba_host.eng_run_blood` (same layout as `eng_exec_cmd`).
     Ran { out_bytes: Vec<u8> },
     /// Structured error when the plugin could not be validated, opened, or run.
     Err { code: str, message: str, status: i32, reason: str },
@@ -142,23 +142,17 @@ priv fn hotload_is_valid_blake3_name(name: str, dll_ext: str) -> bool {
     true
 }
 
-priv fn hotload_dll_ext(mut cache: PluginCache) -> str needs { ba_bridge.Bridge } {
+priv fn hotload_dll_ext(mut cache: PluginCache) -> str needs { ba_host.HostOs, std.sys.Env, std.sys.Process } {
     if !cache.dll_ext.is_empty() {
         return cache.dll_ext.clone()
     }
-    let ext = "so"
-    if ba_bridge.rt_call_empty(ba_bridge.RT_OS_ARCH) == 0 {
-        let raw = ba_bridge.take_out_bytes()
-        let items = ba_bridge.decode_bsl(raw)
-        if items.len() >= 3u64 && !items[2u64].is_empty() {
-            ext = items[2u64].clone()
-        }
-    }
-    cache.dll_ext = ext.clone()
-    ext
+    let ext = ba_host.dll_extension()
+    let eff = if ext.is_empty() { "so" } else { ext }
+    cache.dll_ext = eff.clone()
+    eff
 }
 
-priv fn hotload_resolve_root(runtime_root: str) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn hotload_resolve_root(runtime_root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if !runtime_root.is_empty() {
         return runtime_root.clone()
     }
@@ -166,16 +160,17 @@ priv fn hotload_resolve_root(runtime_root: str) -> str needs { std.sys.Env, std.
     ba_supervisor.resolve_runtime_root(none_override)
 }
 
-priv fn hotload_canonicalize(path: str) -> Option<str> needs { ba_bridge.Bridge } {
-    let pb = std.bytes.of_str(path)
-    if ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CANONICALIZE, pb) != 0 {
-        return .None
+priv fn hotload_canonicalize(path: str) -> Result<str, str> needs { ba_host.HostOs, std.sys.Env, std.sys.Process } {
+    match ba_host.canonicalize(path) {
+        .Some(out) => {
+            if out.is_empty() {
+                .Err(ba_host.err_str())
+            } else {
+                .Ok(move out)
+            }
+        },
+        .None => .Err(ba_host.err_str()),
     }
-    let out = ba_bridge.take_out_str()
-    if out.is_empty() {
-        return .None
-    }
-    .Some(move out)
 }
 
 priv fn hotload_cache_lookup(cache: PluginCache, path: str, dev: u64, ino: u64) -> u64 {
@@ -190,7 +185,7 @@ priv fn hotload_cache_lookup(cache: PluginCache, path: str, dev: u64, ino: u64) 
     0u64
 }
 
-priv fn hotload_dlsym(handle: u64, name: str) -> u64 needs { Os } {
+priv fn hotload_dlsym(handle: u64, name: str) -> u64 needs { Os, std.sys.Env, std.sys.Process } {
     let nb = std.bytes.of_str(name)
     Os.dlsym(handle, nb)
 }
@@ -239,7 +234,7 @@ pub fn hotload_run_plugin_with_cancel(
     plugin_path: str,
     raw_legacy_req: [u8],
     cancel_ptr: u64,
-) -> HotloadOutcome needs { Os, ba_bridge.Bridge, std.sys.Env, std.sys.Fs } {
+) -> HotloadOutcome needs { Os, ba_host.HostOs, ba_ffi.FfiOs, ba_commands.svc.host.CmdEnv, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if hotload_has_nul(plugin_path) {
         return .Err {
             code: "VALIDATION_ERROR",
@@ -251,25 +246,29 @@ pub fn hotload_run_plugin_with_cancel(
 
     let root = hotload_resolve_root(runtime_root)
     let cache_dir = hotload_join_cache_dir(root)
-    let .Some(canon_cache_raw) = hotload_canonicalize(cache_dir) else {
-        let err = ba_bridge.take_err_str()
-        return .Err {
-            code: "VALIDATION_ERROR",
-            message: "program.run: trusted cache directory '${cache_dir}' does not exist: ${err}",
-            status: 1i32,
-            reason: "",
-        }
+    let canon_cache_raw = match hotload_canonicalize(cache_dir) {
+        .Ok(p) => p,
+        .Err(err) => {
+            return .Err {
+                code: "VALIDATION_ERROR",
+                message: "program.run: trusted cache directory '${cache_dir}' does not exist: ${err}",
+                status: 1i32,
+                reason: "",
+            }
+        },
     }
     let canon_cache = hotload_trim_trailing_slash(canon_cache_raw)
 
-    let .Some(canon_plugin) = hotload_canonicalize(plugin_path) else {
-        let err = ba_bridge.take_err_str()
-        return .Err {
-            code: "NOT_FOUND",
-            message: "program.run: compiled plugin '${plugin_path}' not found: ${err}",
-            status: 4i32,
-            reason: "",
-        }
+    let canon_plugin = match hotload_canonicalize(plugin_path) {
+        .Ok(p) => p,
+        .Err(err) => {
+            return .Err {
+                code: "NOT_FOUND",
+                message: "program.run: compiled plugin '${plugin_path}' not found: ${err}",
+                status: 4i32,
+                reason: "",
+            }
+        },
     }
 
     let dll_ext = hotload_dll_ext(mut cache)
@@ -302,12 +301,20 @@ pub fn hotload_run_plugin_with_cancel(
         handle = hotload_cache_lookup(cache, canon_plugin, dev, ino)
     }
 
+    let ffi_bind_err = ""
     if handle == 0u64 {
+        match ba_ffi.ensure_shared_ffi_bound() {
+            .Ok(()) => {},
+            .Err(e) => {
+                ffi_bind_err = e
+            },
+        }
         let pb = std.bytes.of_str(canon_plugin)
         handle = Os.dlopen_nodelete(pb)
         if handle == 0u64 {
             let err = os_dlerror_str()
-            let detail = if err.is_empty() { "unknown dlopen failure" } else { err }
+            let base = if err.is_empty() { "unknown dlopen failure" } else { err }
+            let detail = if ffi_bind_err.is_empty() { base } else { "${base}; shared libba_ffi bind: ${ffi_bind_err}" }
             return .Err {
                 code: "INTERNAL_ERROR",
                 message: "dlopen failed for '${canon_plugin}': ${detail}",
@@ -329,7 +336,15 @@ pub fn hotload_run_plugin_with_cancel(
     let is_direct = false
     let entry_fn: u64 = 0u64
     if direct_fn != 0u64 {
-        let expected = ba_bridge.rt_direct_abi_tag()
+        if !ffi_bind_err.is_empty() {
+            return .Err {
+                code: "INTERNAL_ERROR",
+                message: "program.run: ${ffi_bind_err}",
+                status: 5i32,
+                reason: "",
+            }
+        }
+        let expected = ba_spec.direct_abi_tag()
         if expected == 0u64 {
             return hotload_reject_other_build("direct Blood plugin requires a shared libba_ffi host")
         }
@@ -371,10 +386,9 @@ pub fn hotload_run_plugin_with_cancel(
         raw_legacy_req,
         cancel_ptr,
     )
-    let rc = ba_bridge.Bridge.eng_run_blood(eng, plugin_bin)
+    let (rc, out, err) = ba_host.eng_run_blood(eng, plugin_bin)
     if rc != 0 {
-        let err = ba_bridge.take_err_str()
-        let detail = if err.is_empty() { "ba_eng_run_blood failed" } else { err }
+        let detail = if err.is_empty() { "ba_host.eng_run_blood failed" } else { err }
         return .Err {
             code: "INTERNAL_ERROR",
             message: detail,
@@ -382,7 +396,7 @@ pub fn hotload_run_plugin_with_cancel(
             reason: "",
         }
     }
-    .Ran { out_bytes: ba_bridge.take_out_bytes() }
+    .Ran { out_bytes: out }
 }
 
 /// Validate, `dlopen` (cached with `RTLD_NODELETE`), ABI-check, and invoke a
@@ -393,6 +407,6 @@ pub fn hotload_run_plugin(
     runtime_root: str,
     plugin_path: str,
     raw_legacy_req: [u8],
-) -> HotloadOutcome needs { Os, ba_bridge.Bridge, std.sys.Env, std.sys.Fs } {
+) -> HotloadOutcome needs { Os, ba_host.HostOs, ba_ffi.FfiOs, ba_commands.svc.host.CmdEnv, std.sys.Env, std.sys.Fs, std.sys.Process } {
     hotload_run_plugin_with_cancel(mut cache, eng, runtime_root, plugin_path, raw_legacy_req, 0u64)
 }

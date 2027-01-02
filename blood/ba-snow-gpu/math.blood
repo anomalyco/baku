@@ -1,0 +1,1056 @@
+namespace ba_snow_gpu
+
+// Pure-Blood math, vector, quaternion, half-float, little-endian packing,
+// comparison, and wrapping hash helpers shared by the snow GPU port.
+// Matches glam 0.30 vector/quaternion conventions (XYZW quaternions) and the
+// exact IEEE-754 binary16 conversion used by crates/ba-snow-gpu cache.rs.
+
+pub const ROW: u32 = 65535u32
+
+// ---------------------------------------------------------------------------
+// Integer helpers
+// ---------------------------------------------------------------------------
+
+pub fn div_ceil_u32(a: u32, b: u32) -> u32 {
+    a / b + if a % b != 0u32 { 1u32 } else { 0u32 }
+}
+
+pub fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    a / b + if a % b != 0u64 { 1u64 } else { 0u64 }
+}
+
+pub fn dispatch_rows(groups: u32) -> (u32, u32) {
+    let rows_x: u32 = if groups < ROW { groups } else { ROW }
+    let rows_y: u32 = div_ceil_u32(groups, ROW)
+    (rows_x, rows_y)
+}
+
+pub fn next_multiple_of_u64(v: u64, m: u64) -> u64 {
+    if m <= 1u64 {
+        return v
+    }
+    let rem: u64 = v % m
+    if rem == 0u64 {
+        return v
+    }
+    let add: u64 = m - rem
+    v + add
+}
+
+pub fn checked_align_up_u64(v: u64, align: u64) -> u64 fails { SnowError } {
+    if align == 0u64 {
+        fail SnowError.InvalidConfig { message: "alignment must be non-zero" }
+    }
+    let rem: u64 = v % align
+    if rem == 0u64 {
+        return v
+    }
+    let add: u64 = align - rem
+    if v > std.u64.MAX - add {
+        fail SnowError.Overflow { kind: "aligned size", needed: v, capacity: std.u64.MAX - add }
+    }
+    v + add
+}
+
+pub fn i32_to_u32_bits(x: i32) -> u32 {
+    x.to_u32()
+}
+
+pub fn u32_to_i32_bits(x: u32) -> i32 {
+    x.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// Scalar float helpers
+// ---------------------------------------------------------------------------
+
+pub fn f32_to_radians(deg: f32) -> f32 {
+    deg * (std.f32.PI / 180.0f32)
+}
+
+pub fn f32_to_degrees(rad: f32) -> f32 {
+    rad * (180.0f32 / std.f32.PI)
+}
+
+pub fn f32_clamp_safe(x: f32, lo: f32, hi: f32) -> f32 {
+    if std.f32.is_nan(x) {
+        return lo
+    }
+    if std.f32.is_nan(lo) {
+        return x
+    }
+    if std.f32.is_nan(hi) {
+        return x
+    }
+    if lo > hi {
+        return x
+    }
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    x
+}
+
+pub fn f64_clamp_safe(x: f64, lo: f64, hi: f64) -> f64 {
+    if std.f64.is_nan(x) {
+        return lo
+    }
+    if std.f64.is_nan(lo) {
+        return x
+    }
+    if std.f64.is_nan(hi) {
+        return x
+    }
+    if lo > hi {
+        return x
+    }
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    x
+}
+
+// IEEE-754 total order matching Rust f32::total_cmp.
+pub fn f32_total_cmp(a: f32, b: f32) -> Ordering {
+    let ab: u32 = std.f32.to_bits(a)
+    let bb: u32 = std.f32.to_bits(b)
+    let at: u32 = if (ab & 0x80000000u32) != 0u32 { ab ^ 0x7fffffffu32 } else { ab }
+    let bt: u32 = if (bb & 0x80000000u32) != 0u32 { bb ^ 0x7fffffffu32 } else { bb }
+    let ai: i32 = at.to_i32()
+    let bi: i32 = bt.to_i32()
+    if ai < bi {
+        return std.Ordering.Less
+    }
+    if ai > bi {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+pub fn u32_cmp(a: u32, b: u32) -> Ordering {
+    if a < b {
+        return std.Ordering.Less
+    }
+    if a > b {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+pub fn u64_cmp(a: u64, b: u64) -> Ordering {
+    if a < b {
+        return std.Ordering.Less
+    }
+    if a > b {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+pub fn i32_cmp(a: i32, b: i32) -> Ordering {
+    if a < b {
+        return std.Ordering.Less
+    }
+    if a > b {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+// ---------------------------------------------------------------------------
+// [f32; 2]
+// ---------------------------------------------------------------------------
+
+pub fn v2_add(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [a[0] + b[0], a[1] + b[1]]
+}
+
+pub fn v2_sub(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+pub fn v2_scale(a: [f32; 2], s: f32) -> [f32; 2] {
+    [a[0] * s, a[1] * s]
+}
+
+pub fn v2_dot(a: [f32; 2], b: [f32; 2]) -> f32 {
+    a[0] * b[0] + a[1] * b[1]
+}
+
+pub fn v2_len_sq(a: [f32; 2]) -> f32 {
+    v2_dot(a, a)
+}
+
+pub fn v2_len(a: [f32; 2]) -> f32 {
+    std.f32.sqrt(v2_len_sq(a))
+}
+
+pub fn v2_min(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [std.f32.min(a[0], b[0]), std.f32.min(a[1], b[1])]
+}
+
+pub fn v2_max(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [std.f32.max(a[0], b[0]), std.f32.max(a[1], b[1])]
+}
+
+pub fn v2_is_finite(a: [f32; 2]) -> bool {
+    std.f32.is_finite(a[0]) && std.f32.is_finite(a[1])
+}
+
+// ---------------------------------------------------------------------------
+// [f32; 3]
+// ---------------------------------------------------------------------------
+
+pub fn v3_zero() -> [f32; 3] {
+    [0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn v3_splat(s: f32) -> [f32; 3] {
+    [s, s, s]
+}
+
+pub fn v3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn v3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub fn v3_mul(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
+}
+
+pub fn v3_div(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] / s, a[1] / s, a[2] / s]
+}
+
+pub fn v3_scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+pub fn v3_neg(a: [f32; 3]) -> [f32; 3] {
+    [-a[0], -a[1], -a[2]]
+}
+
+pub fn v3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn v3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub fn v3_len_sq(a: [f32; 3]) -> f32 {
+    v3_dot(a, a)
+}
+
+pub fn v3_len(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(v3_len_sq(a))
+}
+
+pub fn v3_norm_or_zero(v: [f32; 3]) -> [f32; 3] {
+    let n: f32 = v3_len(v)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return v3_zero()
+    }
+    v3_scale(v, 1.0f32 / n)
+}
+
+pub fn v3_norm_or(v: [f32; 3], fb: [f32; 3]) -> [f32; 3] {
+    let n: f32 = v3_len(v)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return fb
+    }
+    v3_scale(v, 1.0f32 / n)
+}
+
+pub fn v3_min(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        std.f32.min(a[0], b[0]),
+        std.f32.min(a[1], b[1]),
+        std.f32.min(a[2], b[2]),
+    ]
+}
+
+pub fn v3_max(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        std.f32.max(a[0], b[0]),
+        std.f32.max(a[1], b[1]),
+        std.f32.max(a[2], b[2]),
+    ]
+}
+
+pub fn v3_abs(a: [f32; 3]) -> [f32; 3] {
+    [std.f32.abs(a[0]), std.f32.abs(a[1]), std.f32.abs(a[2])]
+}
+
+pub fn v3_clamp(v: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> [f32; 3] {
+    [
+        std.f32.min(std.f32.max(v[0], lo[0]), hi[0]),
+        std.f32.min(std.f32.max(v[1], lo[1]), hi[1]),
+        std.f32.min(std.f32.max(v[2], lo[2]), hi[2]),
+    ]
+}
+
+pub fn v3_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+pub fn v3_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    v3_dot(v3_sub(a, b), v3_sub(a, b))
+}
+
+pub fn v3_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    std.f32.sqrt(v3_dist_sq(a, b))
+}
+
+pub fn v3_is_finite(a: [f32; 3]) -> bool {
+    std.f32.is_finite(a[0]) && std.f32.is_finite(a[1]) && std.f32.is_finite(a[2])
+}
+
+pub fn v3_min_elem(a: [f32; 3]) -> f32 {
+    std.f32.min(std.f32.min(a[0], a[1]), a[2])
+}
+
+pub fn v3_max_elem(a: [f32; 3]) -> f32 {
+    std.f32.max(std.f32.max(a[0], a[1]), a[2])
+}
+
+pub fn v3_floor(a: [f32; 3]) -> [f32; 3] {
+    [std.f32.floor(a[0]), std.f32.floor(a[1]), std.f32.floor(a[2])]
+}
+
+pub fn v3_ceil(a: [f32; 3]) -> [f32; 3] {
+    [std.f32.ceil(a[0]), std.f32.ceil(a[1]), std.f32.ceil(a[2])]
+}
+
+pub fn v3_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+// ---------------------------------------------------------------------------
+// [f64; 3]
+// ---------------------------------------------------------------------------
+
+pub fn d3_zero() -> [f64; 3] {
+    [0.0f64, 0.0f64, 0.0f64]
+}
+
+pub fn d3_from_f32(v: [f32; 3]) -> [f64; 3] {
+    [v[0].to_f64(), v[1].to_f64(), v[2].to_f64()]
+}
+
+pub fn d3_to_f32(v: [f64; 3]) -> [f32; 3] {
+    [v[0].to_f32(), v[1].to_f32(), v[2].to_f32()]
+}
+
+pub fn d3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn d3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub fn d3_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+pub fn d3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn d3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub fn d3_len_sq(a: [f64; 3]) -> f64 {
+    d3_dot(a, a)
+}
+
+pub fn d3_len(a: [f64; 3]) -> f64 {
+    std.f64.sqrt(d3_len_sq(a))
+}
+
+pub fn d3_norm_or_zero(v: [f64; 3]) -> [f64; 3] {
+    let n: f64 = d3_len(v)
+    if n <= 0.0f64 || !std.f64.is_finite(n) {
+        return d3_zero()
+    }
+    d3_scale(v, 1.0f64 / n)
+}
+
+pub fn d3_lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+pub fn d3_min(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        std.f64.min(a[0], b[0]),
+        std.f64.min(a[1], b[1]),
+        std.f64.min(a[2], b[2]),
+    ]
+}
+
+pub fn d3_max(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        std.f64.max(a[0], b[0]),
+        std.f64.max(a[1], b[1]),
+        std.f64.max(a[2], b[2]),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// [f32; 4]
+// ---------------------------------------------------------------------------
+
+pub fn v4_zero() -> [f32; 4] {
+    [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+pub fn v4_add(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+}
+
+pub fn v4_sub(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]]
+}
+
+pub fn v4_scale(a: [f32; 4], s: f32) -> [f32; 4] {
+    [a[0] * s, a[1] * s, a[2] * s, a[3] * s]
+}
+
+pub fn v4_dot(a: [f32; 4], b: [f32; 4]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+}
+
+pub fn v4_lerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
+pub fn v4_is_finite(a: [f32; 4]) -> bool {
+    std.f32.is_finite(a[0]) && std.f32.is_finite(a[1]) && std.f32.is_finite(a[2]) && std.f32.is_finite(a[3])
+}
+
+pub fn v4_xyz(v: [f32; 4]) -> [f32; 3] {
+    [v[0], v[1], v[2]]
+}
+
+pub fn v4_from_v3(v: [f32; 3], w: f32) -> [f32; 4] {
+    [v[0], v[1], v[2], w]
+}
+
+// ---------------------------------------------------------------------------
+// Quaternions ([f32; 4], XYZW, matching glam::Quat)
+// ---------------------------------------------------------------------------
+
+priv fn m_acos_approx_f32(v: f32) -> f32 {
+    let nonnegative: bool = v >= 0.0f32
+    let x: f32 = std.f32.abs(v)
+    let omx0: f32 = 1.0f32 - x
+    let omx: f32 = if omx0 < 0.0f32 { 0.0f32 } else { omx0 }
+    let root: f32 = std.f32.sqrt(omx)
+    let p0: f32 = -0.0012624911f32 * x + 0.00667009f32
+    let p1: f32 = p0 * x - 0.017088126f32
+    let p2: f32 = p1 * x + 0.03089188f32
+    let p3: f32 = p2 * x - 0.050174303f32
+    let p4: f32 = p3 * x + 0.08897899f32
+    let p5: f32 = p4 * x - 0.2145988f32
+    let p6: f32 = p5 * x + 1.5707963f32
+    let result: f32 = p6 * root
+    if nonnegative {
+        return result
+    }
+    std.f32.PI - result
+}
+
+priv fn m_quat_lerp_impl(a: [f32; 4], b: [f32; 4], s: f32) -> [f32; 4] {
+    let mixed: [f32; 4] = v4_add(v4_scale(a, 1.0f32 - s), v4_scale(b, s))
+    quat_normalize(mixed)
+}
+
+pub fn quat_identity() -> [f32; 4] {
+    [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+}
+
+pub fn quat_is_finite(q: [f32; 4]) -> bool {
+    v4_is_finite(q)
+}
+
+pub fn quat_len_sq(q: [f32; 4]) -> f32 {
+    v4_dot(q, q)
+}
+
+pub fn quat_len(q: [f32; 4]) -> f32 {
+    std.f32.sqrt(quat_len_sq(q))
+}
+
+pub fn quat_normalize(q: [f32; 4]) -> [f32; 4] {
+    let inv: f32 = 1.0f32 / quat_len(q)
+    v4_scale(q, inv)
+}
+
+pub fn quat_normalize_or_identity(q: [f32; 4]) -> [f32; 4] {
+    let n: f32 = quat_len(q)
+    if n <= 0.0f32 || !std.f32.is_finite(n) {
+        return quat_identity()
+    }
+    v4_scale(q, 1.0f32 / n)
+}
+
+pub fn quat_conjugate(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+pub fn quat_inverse(q: [f32; 4]) -> [f32; 4] {
+    quat_conjugate(q)
+}
+
+pub fn quat_neg(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], -q[3]]
+}
+
+pub fn quat_dot(a: [f32; 4], b: [f32; 4]) -> f32 {
+    v4_dot(a, b)
+}
+
+pub fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x0: f32 = a[0]
+    let y0: f32 = a[1]
+    let z0: f32 = a[2]
+    let w0: f32 = a[3]
+    let x1: f32 = b[0]
+    let y1: f32 = b[1]
+    let z1: f32 = b[2]
+    let w1: f32 = b[3]
+    [
+        w0 * x1 + x0 * w1 + y0 * z1 - z0 * y1,
+        w0 * y1 - x0 * z1 + y0 * w1 + z0 * x1,
+        w0 * z1 + x0 * y1 - y0 * x1 + z0 * w1,
+        w0 * w1 - x0 * x1 - y0 * y1 - z0 * z1,
+    ]
+}
+
+pub fn quat_mul_vec3(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let w: f32 = q[3]
+    let b: [f32; 3] = [q[0], q[1], q[2]]
+    let b2: f32 = v3_dot(b, b)
+    let t0: [f32; 3] = v3_scale(v, w * w - b2)
+    let t1: [f32; 3] = v3_scale(b, v3_dot(v, b) * 2.0f32)
+    let t2: [f32; 3] = v3_scale(v3_cross(b, v), w * 2.0f32)
+    v3_add(v3_add(t0, t1), t2)
+}
+
+pub fn quat_from_axis_angle(axis: [f32; 3], angle: f32) -> [f32; 4] {
+    let sc = std.f32.sin_cos(angle * 0.5f32)
+    let s: f32 = sc.0
+    let c: f32 = sc.1
+    [axis[0] * s, axis[1] * s, axis[2] * s, c]
+}
+
+pub fn quat_to_axis_angle(q: [f32; 4]) -> ([f32; 3], f32) {
+    let eps: f32 = 1.0e-8f32
+    let v: [f32; 3] = [q[0], q[1], q[2]]
+    let length: f32 = v3_len(v)
+    if length >= eps {
+        let angle: f32 = 2.0f32 * std.f32.atan2(length, q[3])
+        let axis: [f32; 3] = [v[0] / length, v[1] / length, v[2] / length]
+        return (axis, angle)
+    }
+    ([1.0f32, 0.0f32, 0.0f32], 0.0f32)
+}
+
+pub fn quat_from_scaled_axis(v: [f32; 3]) -> [f32; 4] {
+    let length: f32 = v3_len(v)
+    if length == 0.0f32 {
+        return quat_identity()
+    }
+    let axis: [f32; 3] = [v[0] / length, v[1] / length, v[2] / length]
+    quat_from_axis_angle(axis, length)
+}
+
+pub fn quat_to_scaled_axis(q: [f32; 4]) -> [f32; 3] {
+    let pair = quat_to_axis_angle(q)
+    let axis: [f32; 3] = pair.0
+    let angle: f32 = pair.1
+    v3_scale(axis, angle)
+}
+
+pub fn quat_slerp(a: [f32; 4], b: [f32; 4], s: f32) -> [f32; 4] {
+    let end: [f32; 4] = b
+    let dot: f32 = quat_dot(a, end)
+    if dot < 0.0f32 {
+        end = quat_neg(end)
+        dot = -dot
+    }
+    let threshold: f32 = 1.0f32 - std.f32.EPSILON
+    if dot > threshold {
+        return m_quat_lerp_impl(a, end, s)
+    }
+    let theta: f32 = m_acos_approx_f32(dot)
+    let scale1: f32 = std.f32.sin(theta * (1.0f32 - s))
+    let scale2: f32 = std.f32.sin(theta * s)
+    let theta_sin: f32 = std.f32.sin(theta)
+    let sum: [f32; 4] = v4_add(v4_scale(a, scale1), v4_scale(end, scale2))
+    v4_scale(sum, 1.0f32 / theta_sin)
+}
+
+pub fn quat_lerp(a: [f32; 4], b: [f32; 4], s: f32) -> [f32; 4] {
+    let dot: f32 = quat_dot(a, b)
+    let bias: f32 = if dot >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+    m_quat_lerp_impl(a, v4_scale(b, bias), s)
+}
+
+pub fn quat_from_rotation_arc(from: [f32; 3], to: [f32; 3]) -> [f32; 4] {
+    let one_minus_eps: f32 = 1.0f32 - 2.0f32 * std.f32.EPSILON
+    let dot: f32 = v3_dot(from, to)
+    if dot > one_minus_eps {
+        return quat_identity()
+    }
+    if dot < -one_minus_eps {
+        let sign: f32 = std.f32.signum(from[2])
+        let a: f32 = -1.0f32 / (sign + from[2])
+        let b: f32 = from[0] * from[1] * a
+        let axis: [f32; 3] = [b, sign + from[1] * from[1] * a, -from[1]]
+        return quat_from_axis_angle(axis, std.f32.PI)
+    }
+    let c: [f32; 3] = v3_cross(from, to)
+    quat_normalize([c[0], c[1], c[2], 1.0f32 + dot])
+}
+
+// Intrinsic XYZ Euler angles matching glam Quat::from_euler(EulerRot::XYZ, x, y, z).
+pub fn quat_from_euler_xyz(x: f32, y: f32, z: f32) -> [f32; 4] {
+    let ti: f32 = x * 0.5f32
+    let tj: f32 = -y * 0.5f32
+    let th: f32 = z * 0.5f32
+    let sci = std.f32.sin_cos(ti)
+    let scj = std.f32.sin_cos(tj)
+    let sch = std.f32.sin_cos(th)
+    let si: f32 = sci.0
+    let ci: f32 = sci.1
+    let sj: f32 = scj.0
+    let cj: f32 = scj.1
+    let sh: f32 = sch.0
+    let ch: f32 = sch.1
+    let cc: f32 = ci * ch
+    let cs: f32 = ci * sh
+    let sc: f32 = si * ch
+    let ss: f32 = si * sh
+    let a0: f32 = cj * sc - sj * cs
+    let a1: f32 = (cj * ss + sj * cc) * -1.0f32
+    let a2: f32 = cj * cs - sj * sc
+    let a3: f32 = cj * cc + sj * ss
+    [a0, a1, a2, a3]
+}
+
+// ---------------------------------------------------------------------------
+// Double-precision quaternions ([f64; 4], XYZW, matching glam::DQuat)
+// ---------------------------------------------------------------------------
+
+priv fn m_dquat_lerp_impl(a: [f64; 4], b: [f64; 4], s: f64) -> [f64; 4] {
+    let out: [f64; 4] = [
+        a[0] * (1.0f64 - s) + b[0] * s,
+        a[1] * (1.0f64 - s) + b[1] * s,
+        a[2] * (1.0f64 - s) + b[2] * s,
+        a[3] * (1.0f64 - s) + b[3] * s,
+    ]
+    dquat_normalize(out)
+}
+
+priv fn m_dquat_from_axis_angle(axis: [f64; 3], angle: f64) -> [f64; 4] {
+    let sc = std.f64.sin_cos(angle * 0.5f64)
+    let s: f64 = sc.0
+    let c: f64 = sc.1
+    [axis[0] * s, axis[1] * s, axis[2] * s, c]
+}
+
+pub fn dquat_identity() -> [f64; 4] {
+    [0.0f64, 0.0f64, 0.0f64, 1.0f64]
+}
+
+pub fn dquat_from_f32(q: [f32; 4]) -> [f64; 4] {
+    [q[0].to_f64(), q[1].to_f64(), q[2].to_f64(), q[3].to_f64()]
+}
+
+pub fn dquat_to_f32(q: [f64; 4]) -> [f32; 4] {
+    [q[0].to_f32(), q[1].to_f32(), q[2].to_f32(), q[3].to_f32()]
+}
+
+pub fn dquat_normalize(q: [f64; 4]) -> [f64; 4] {
+    let len: f64 = std.f64.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    let inv: f64 = 1.0f64 / len
+    [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+}
+
+pub fn dquat_conjugate(q: [f64; 4]) -> [f64; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+pub fn dquat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let x0: f64 = a[0]
+    let y0: f64 = a[1]
+    let z0: f64 = a[2]
+    let w0: f64 = a[3]
+    let x1: f64 = b[0]
+    let y1: f64 = b[1]
+    let z1: f64 = b[2]
+    let w1: f64 = b[3]
+    [
+        w0 * x1 + x0 * w1 + y0 * z1 - z0 * y1,
+        w0 * y1 - x0 * z1 + y0 * w1 + z0 * x1,
+        w0 * z1 + x0 * y1 - y0 * x1 + z0 * w1,
+        w0 * w1 - x0 * x1 - y0 * y1 - z0 * z1,
+    ]
+}
+
+pub fn dquat_mul_vec3(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let w: f64 = q[3]
+    let b: [f64; 3] = [q[0], q[1], q[2]]
+    let b2: f64 = d3_dot(b, b)
+    let t0: [f64; 3] = d3_scale(v, w * w - b2)
+    let t1: [f64; 3] = d3_scale(b, d3_dot(v, b) * 2.0f64)
+    let t2: [f64; 3] = d3_scale(d3_cross(b, v), w * 2.0f64)
+    d3_add(d3_add(t0, t1), t2)
+}
+
+pub fn dquat_from_scaled_axis(v: [f64; 3]) -> [f64; 4] {
+    let length: f64 = d3_len(v)
+    if length == 0.0f64 {
+        return dquat_identity()
+    }
+    let axis: [f64; 3] = [v[0] / length, v[1] / length, v[2] / length]
+    m_dquat_from_axis_angle(axis, length)
+}
+
+pub fn dquat_to_scaled_axis(q: [f64; 4]) -> [f64; 3] {
+    let eps: f64 = 1.0e-8f64
+    let v: [f64; 3] = [q[0], q[1], q[2]]
+    let length: f64 = d3_len(v)
+    if length >= eps {
+        let angle: f64 = 2.0f64 * std.f64.atan2(length, q[3])
+        let axis: [f64; 3] = [v[0] / length, v[1] / length, v[2] / length]
+        return d3_scale(axis, angle)
+    }
+    d3_zero()
+}
+
+pub fn dquat_slerp(a: [f64; 4], b: [f64; 4], s: f64) -> [f64; 4] {
+    let end: [f64; 4] = b
+    let dot: f64 = dquat_dot(a, end)
+    if dot < 0.0f64 {
+        end = dquat_neg(end)
+        dot = -dot
+    }
+    let threshold: f64 = 1.0f64 - std.f64.EPSILON
+    if dot > threshold {
+        return m_dquat_lerp_impl(a, end, s)
+    }
+    let theta: f64 = std.f64.acos(std.f64.clamp(dot, -1.0f64, 1.0f64))
+    let scale1: f64 = std.f64.sin(theta * (1.0f64 - s))
+    let scale2: f64 = std.f64.sin(theta * s)
+    let theta_sin: f64 = std.f64.sin(theta)
+    let inv: f64 = 1.0f64 / theta_sin
+    [
+        (a[0] * scale1 + end[0] * scale2) * inv,
+        (a[1] * scale1 + end[1] * scale2) * inv,
+        (a[2] * scale1 + end[2] * scale2) * inv,
+        (a[3] * scale1 + end[3] * scale2) * inv,
+    ]
+}
+
+pub fn dquat_dot(a: [f64; 4], b: [f64; 4]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+}
+
+pub fn dquat_neg(q: [f64; 4]) -> [f64; 4] {
+    [-q[0], -q[1], -q[2], -q[3]]
+}
+
+// ---------------------------------------------------------------------------
+// IEEE-754 binary16 conversions (exact match with crates/ba-snow-gpu cache.rs)
+// ---------------------------------------------------------------------------
+
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits: u32 = std.f32.to_bits(x)
+    let sign: u16 = ((bits >> 31u32) & 1u32).to_u16() << 15u16
+    let exp: i32 = ((bits >> 23u32) & 0xffu32).to_i32()
+    let mantissa: u32 = bits & 0x7fffffu32
+    if exp == 0i32 {
+        return sign
+    }
+    if exp == 255i32 {
+        return sign | 0x7bffu16
+    }
+    let e: i32 = exp - 127i32 + 15i32
+    if e >= 31i32 {
+        return sign | 0x7bffu16
+    }
+    if e <= 0i32 {
+        let shift: i32 = 14i32 - e
+        if shift > 24i32 {
+            return sign
+        }
+        let shift_u: u32 = shift.to_u32()
+        let m: u32 = mantissa | 0x800000u32
+        let h: u16 = (m >> shift_u).to_u16()
+        let rem: u32 = m & ((1u32 << shift_u) - 1u32)
+        let halfway: u32 = 1u32 << (shift_u - 1u32)
+        if rem > halfway || (rem == halfway && (h & 1u16) != 0u16) {
+            h = h + 1u16
+        }
+        return sign | h
+    }
+    let h_exp: u16 = e.to_u16()
+    let h_mant: u16 = (mantissa >> 13u32).to_u16()
+    let rem2: u32 = mantissa & 0x1fffu32
+    if rem2 > 0x1000u32 || (rem2 == 0x1000u32 && (h_mant & 1u16) != 0u16) {
+        h_mant = h_mant + 1u16
+        if h_mant == 0x400u16 {
+            h_mant = 0u16
+            h_exp = h_exp + 1u16
+            if h_exp >= 31u16 {
+                return sign | 0x7bffu16
+            }
+        }
+    }
+    sign | (h_exp << 10u16) | h_mant
+}
+
+pub fn f16_to_f32(half: u16) -> f32 {
+    let sign: u32 = (half & 0x8000u16).to_u32() << 16u32
+    let exp: u32 = ((half >> 10u16) & 0x1fu16).to_u32()
+    let mantissa: u32 = (half & 0x3ffu16).to_u32()
+    if exp == 0u32 {
+        if mantissa == 0u32 {
+            return std.f32.from_bits(sign)
+        }
+        let k: u32 = 31u32 - std.u32.leading_zeros(mantissa)
+        let bits: u32 = sign | ((103u32 + k) << 23u32) | ((mantissa << (23u32 - k)) & 0x7fffffu32)
+        return std.f32.from_bits(bits)
+    }
+    if exp == 31u32 {
+        return std.f32.from_bits(sign | 0x7f800000u32 | (mantissa << 13u32))
+    }
+    std.f32.from_bits(sign | ((exp + 112u32) << 23u32) | (mantissa << 13u32))
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian packing helpers
+// ---------------------------------------------------------------------------
+
+pub fn push_f32_le(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn push_i32_le(mut b: std.bytes.Bytes, v: i32) {
+    b.push_u32_le(v.to_u32())
+}
+
+pub fn push_f32x2_le(mut b: std.bytes.Bytes, v: [f32; 2]) {
+    b.push_u32_le(std.f32.to_bits(v[0]))
+    b.push_u32_le(std.f32.to_bits(v[1]))
+}
+
+pub fn push_f32x3_le(mut b: std.bytes.Bytes, v: [f32; 3]) {
+    b.push_u32_le(std.f32.to_bits(v[0]))
+    b.push_u32_le(std.f32.to_bits(v[1]))
+    b.push_u32_le(std.f32.to_bits(v[2]))
+}
+
+pub fn push_f32x4_le(mut b: std.bytes.Bytes, v: [f32; 4]) {
+    b.push_u32_le(std.f32.to_bits(v[0]))
+    b.push_u32_le(std.f32.to_bits(v[1]))
+    b.push_u32_le(std.f32.to_bits(v[2]))
+    b.push_u32_le(std.f32.to_bits(v[3]))
+}
+
+pub fn push_u32x2_le(mut b: std.bytes.Bytes, v: [u32; 2]) {
+    b.push_u32_le(v[0])
+    b.push_u32_le(v[1])
+}
+
+pub fn push_u32x3_le(mut b: std.bytes.Bytes, v: [u32; 3]) {
+    b.push_u32_le(v[0])
+    b.push_u32_le(v[1])
+    b.push_u32_le(v[2])
+}
+
+pub fn push_u32x4_le(mut b: std.bytes.Bytes, v: [u32; 4]) {
+    b.push_u32_le(v[0])
+    b.push_u32_le(v[1])
+    b.push_u32_le(v[2])
+    b.push_u32_le(v[3])
+}
+
+pub fn push_u32_slice_le(mut b: std.bytes.Bytes, ws: [u32]) {
+    let i: u64 = 0u64
+    while i < ws.len() {
+        b.push_u32_le(ws[i])
+        i += 1u64
+    }
+}
+
+pub fn push_f32_slice_le(mut b: std.bytes.Bytes, fs: [f32]) {
+    let i: u64 = 0u64
+    while i < fs.len() {
+        b.push_u32_le(std.f32.to_bits(fs[i]))
+        i += 1u64
+    }
+}
+
+pub fn load_f32_le(bs: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bs, at))
+}
+
+pub fn load_f32x3_le(bs: [u8], at: u64) -> [f32; 3] {
+    [
+        load_f32_le(bs, at),
+        load_f32_le(bs, at + 4u64),
+        load_f32_le(bs, at + 8u64),
+    ]
+}
+
+pub fn load_f32x4_le(bs: [u8], at: u64) -> [f32; 4] {
+    [
+        load_f32_le(bs, at),
+        load_f32_le(bs, at + 4u64),
+        load_f32_le(bs, at + 8u64),
+        load_f32_le(bs, at + 12u64),
+    ]
+}
+
+pub fn load_u32x4_le(bs: [u8], at: u64) -> [u32; 4] {
+    [
+        std.bytes.load_u32_le(bs, at),
+        std.bytes.load_u32_le(bs, at + 4u64),
+        std.bytes.load_u32_le(bs, at + 8u64),
+        std.bytes.load_u32_le(bs, at + 12u64),
+    ]
+}
+
+pub fn store_f32_le_slice(mut dst: [u8], at: u64, v: f32) {
+    std.bytes.store_u32_le_slice(mut dst, at, std.f32.to_bits(v))
+}
+
+pub fn u32s_to_bytes(ws: [u32]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ws.len() * 4u64)
+    let i: u64 = 0u64
+    while i < ws.len() {
+        b.push_u32_le(ws[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn f32s_to_bytes(fs: [f32]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fs.len() * 4u64)
+    let i: u64 = 0u64
+    while i < fs.len() {
+        b.push_u32_le(std.f32.to_bits(fs[i]))
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn bytes_to_u32s(bs: [u8]) -> Vec<u32> {
+    let n: u64 = bs.len() / 4u64
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(std.bytes.load_u32_le(bs, i * 4u64))
+        i += 1u64
+    }
+    out
+}
+
+pub fn bytes_to_i32s(bs: [u8]) -> Vec<i32> {
+    let n: u64 = bs.len() / 4u64
+    let out: Vec<i32> = Vec.with_capacity<i32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(std.bytes.load_i32_le(bs, i * 4u64))
+        i += 1u64
+    }
+    out
+}
+
+pub fn bytes_to_f32s(bs: [u8]) -> Vec<f32> {
+    let n: u64 = bs.len() / 4u64
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(bs, i * 4u64)))
+        i += 1u64
+    }
+    out
+}
+
+pub fn bytes_to_u64s(bs: [u8]) -> Vec<u64> {
+    let n: u64 = bs.len() / 8u64
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(std.bytes.load_u64_le(bs, i * 8u64))
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Wrapping hash helpers
+// ---------------------------------------------------------------------------
+
+// Integer hash matching shaders/air.wgsl mix_bits.
+@overflow(wrap)
+pub fn mix_u32(v: u32) -> u32 {
+    let x0: u32 = v ^ (v >> 16u32)
+    let x1: u32 = x0 * 2146121005u32
+    let x2: u32 = x1 ^ (x1 >> 15u32)
+    let x3: u32 = x2 * 2221713035u32
+    x3 ^ (x3 >> 16u32)
+}
+
+// SplitMix64 finalizer matching crates/ba-snow-gpu cling.rs splitmix64.
+@overflow(wrap)
+pub fn splitmix64(x: u64) -> u64 {
+    let z0: u64 = x.wrapping_add(11400714819323198485u64)
+    let z1: u64 = (z0 ^ (z0 >> 30u64)).wrapping_mul(13787848793156543929u64)
+    let z2: u64 = (z1 ^ (z1 >> 27u64)).wrapping_mul(10723151780598845931u64)
+    z2 ^ (z2 >> 31u64)
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform paths
+// ---------------------------------------------------------------------------
+
+pub fn path_join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}

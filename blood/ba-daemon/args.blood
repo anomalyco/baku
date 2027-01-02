@@ -320,37 +320,37 @@ fn u64_str(v: u64) -> str {
     s
 }
 
-/// Encode `DaemonOptions` as a BSL1 key/value map for `ba_bridge.Bridge.daemon_new`.
+/// Encode `DaemonOptions` as a BSL1 key/value map for `ba_host.eng_new`.
 pub fn opts_to_bsl(opts: DaemonOptions) -> Vec<u8> {
     let kv = Vec.new<str>()
-    ba_bridge.push_kv(mut kv, "socket", opts.socket_path)
-    ba_bridge.push_kv(mut kv, "session", opts.session_id)
+    ba_host.push_kv(mut kv, "socket", opts.socket_path)
+    ba_host.push_kv(mut kv, "session", opts.session_id)
     if opts.has_token {
-        ba_bridge.push_kv(mut kv, "token", opts.token)
-        ba_bridge.push_kv(mut kv, "has_token", "1")
+        ba_host.push_kv(mut kv, "token", opts.token)
+        ba_host.push_kv(mut kv, "has_token", "1")
     }
     if opts.gpu_set {
-        ba_bridge.push_kv(mut kv, "gpu", bool_str(opts.gpu))
-        ba_bridge.push_kv(mut kv, "gpu_reason", opts.gpu_reason)
+        ba_host.push_kv(mut kv, "gpu", bool_str(opts.gpu))
+        ba_host.push_kv(mut kv, "gpu_reason", opts.gpu_reason)
     }
-    ba_bridge.push_kv(mut kv, "in_process_gpu", bool_str(opts.in_process_gpu))
+    ba_host.push_kv(mut kv, "in_process_gpu", bool_str(opts.in_process_gpu))
     if opts.has_idle_shutdown {
-        ba_bridge.push_kv(mut kv, "idle_shutdown_secs", u64_str(opts.idle_shutdown_secs))
+        ba_host.push_kv(mut kv, "idle_shutdown_secs", u64_str(opts.idle_shutdown_secs))
     }
     if opts.has_config {
-        ba_bridge.push_kv(mut kv, "config", opts.config_path)
+        ba_host.push_kv(mut kv, "config", opts.config_path)
     }
-    ba_bridge.push_kv(mut kv, "park_on_idle", bool_str(opts.park_on_idle))
-    ba_bridge.push_kv(mut kv, "max_jobs", u64_str(opts.max_jobs))
+    ba_host.push_kv(mut kv, "park_on_idle", bool_str(opts.park_on_idle))
+    ba_host.push_kv(mut kv, "max_jobs", u64_str(opts.max_jobs))
     if opts.has_log_level {
-        ba_bridge.push_kv(mut kv, "log_level", opts.log_level)
+        ba_host.push_kv(mut kv, "log_level", opts.log_level)
     }
-    ba_bridge.push_kv(mut kv, "runtime_root", opts.runtime_root)
-    ba_bridge.push_kv(mut kv, "no_default_extensions", bool_str(opts.no_default_extensions))
+    ba_host.push_kv(mut kv, "runtime_root", opts.runtime_root)
+    ba_host.push_kv(mut kv, "no_default_extensions", bool_str(opts.no_default_extensions))
     let i: u64 = 0
     while i < opts.disable_extensions.len() {
-        ba_bridge.push_kv(mut kv, "disable_extension", opts.disable_extensions[i])
+        ba_host.push_kv(mut kv, "disable_extension", opts.disable_extensions[i])
         i = i + 1
     }
-    ba_bridge.encode_bsl(kv)
+    ba_host.encode_bsl(kv)
 }

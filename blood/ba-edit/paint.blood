@@ -1,0 +1,344 @@
+// Static slate cards, source-frame transitions, and linear-light sRGB tables
+// matching crates/ba-edit/src/paint.rs.
+namespace ba_edit.paint
+
+@derive(Copy, Eq, Show)
+pub enum Effect {
+    Dissolve
+    Wipe
+    Dip
+    Over
+}
+
+priv const PNT_LUT: u64 = 4096u64
+
+priv const PNT_BITS: [u8; 8] = [1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8]
+
+// sRGB 8-bit code to linear-light f32 and linear-light 12-bit index to sRGB byte.
+pub fn tables() -> ([f32; 256], [u8; 4096]) {
+    let dec: [f32; 256] = [0.0f32; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let c: f32 = i.to_f32() / 255.0f32
+        if c <= 0.04045f32 {
+            dec[i] = c / 12.92f32
+        } else {
+            dec[i] = std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32)
+        }
+        i += 1u64
+    }
+    let enc: [u8; 4096] = [0u8; 4096]
+    let j: u64 = 0u64
+    while j < PNT_LUT {
+        let l: f32 = j.to_f32() / 4095.0f32
+        let s: f32 = if l <= 0.0031308f32 {
+            12.92f32 * l
+        } else {
+            1.055f32 * std.f32.pow(l, 1.0f32 / 2.4f32) - 0.055f32
+        }
+        let v: f32 = std.f32.clamp(std.f32.round(s * 255.0f32), 0.0f32, 255.0f32)
+        enc[j] = v.to_u8()
+        j += 1u64
+    }
+    (dec, enc)
+}
+
+priv fn pnt_rect(mut img: ba_imaging.RgbImage, x: i64, y: i64, w: i64, h: i64, rgb: [u8; 3]) {
+    let iw: i64 = img.width.to_i64()
+    let ih: i64 = img.height.to_i64()
+    let x0: i64 = if x < 0i64 { 0i64 } else { x }
+    let x1_raw: i64 = x + w
+    let x1: i64 = if x1_raw < iw { x1_raw } else { iw }
+    let y0: i64 = if y < 0i64 { 0i64 } else { y }
+    let y1_raw: i64 = y + h
+    let y1: i64 = if y1_raw < ih { y1_raw } else { ih }
+    let py: i64 = y0
+    while py < y1 {
+        let px: i64 = x0
+        while px < x1 {
+            let idx: u64 = (py.to_u64() * img.width.to_u64() + px.to_u64()) * 3u64
+            img.data[idx] = rgb[0]
+            img.data[idx + 1u64] = rgb[1]
+            img.data[idx + 2u64] = rgb[2]
+            px += 1i64
+        }
+        py += 1i64
+    }
+}
+
+priv fn pnt_fits(count: u64, s: u64, aw: u64) -> bool {
+    count * 8u64 * s + (count - 1u64) * (s / 2u64) <= aw
+}
+
+priv fn pnt_blend(
+    mut out: ba_imaging.RgbImage,
+    a: ba_imaging.RgbImage,
+    b: ba_imaging.RgbImage,
+    wa: f32,
+    wb: f32,
+) {
+    let (dec, enc) = tables()
+    let n: u64 = out.data.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let va: f32 = dec[a.data[i + c].to_u64()]
+            let vb: f32 = dec[b.data[i + c].to_u64()]
+            let v: f32 = va * wa + vb * wb
+            let raw_idx: u64 = std.f32.round(v * 4095.0f32).to_u64()
+            let idx: u64 = if raw_idx > 4095u64 { 4095u64 } else { raw_idx }
+            out.data[i + c] = enc[idx]
+            c += 1u64
+        }
+        i += 3u64
+    }
+}
+
+pub fn card(
+    size: [u32; 2],
+    title: str,
+    ink: [u8; 3],
+    background: [u8; 3],
+    closed: Option<bool>,
+) -> ba_imaging.RgbImage fails { ba_edit.Error } {
+    let w: u32 = size[0]
+    let h: u32 = size[1]
+    if w == 0u32 || h == 0u32 {
+        fail ba_edit.err("empty card ${w}x${h}")
+    }
+    if title.is_empty() || title.len() > 256u64 {
+        fail ba_edit.err("title length")
+    }
+    let ti: u64 = 0u64
+    while ti < title.len() {
+        let ch: u8 = title.byte(ti)
+        if ch < 32u8 || ch > 126u8 {
+            fail ba_edit.err("printable ASCII title")
+        }
+        ti += 1u64
+    }
+    let pixel_count: u64 = ba_edit.checked_mul_u64(w.to_u64(), h.to_u64()) catch {
+        _ => fail ba_edit.err("card too large")
+    }
+    ba_edit.checked_mul_u64(pixel_count, 3u64) catch {
+        _ => fail ba_edit.err("card too large")
+    }
+    let img = ba_imaging.RgbImage.from_pixel(w, h, background) catch {
+        e => fail ba_edit.img_err(e)
+    }
+    let w64: u64 = w.to_u64()
+    let h64: u64 = h.to_u64()
+    let count: u64 = title.len()
+    let minwh: u64 = if w64 < h64 { w64 } else { h64 }
+    let pad_raw: u64 = minwh / 12u64
+    let pad: u64 = if pad_raw > 2u64 { pad_raw } else { 2u64 }
+    let two_pad: u64 = 2u64 * pad
+    let aw: u64 = if w64 > two_pad { w64 - two_pad } else { 0u64 }
+    let ah: u64 = if h64 > two_pad { h64 - two_pad } else { 0u64 }
+    let scale: u64 = 0u64
+    let max_scale: u64 = ah / 8u64
+    let s_try: u64 = 1u64
+    while s_try <= max_scale {
+        if pnt_fits(count, s_try, aw) {
+            scale = s_try
+        } else {
+            break
+        }
+        s_try += 1u64
+    }
+    if scale == 0u64 {
+        fail ba_edit.err("title \"${title}\" does not fit ${w}x${h}")
+    }
+    let text_w: u64 = count * 8u64 * scale + (count - 1u64) * (scale / 2u64)
+    let s: i64 = scale.to_i64()
+    let x0: i64 = ((w64 - text_w) / 2u64).to_i64()
+    let y0: i64 = ((h64 - 8u64 * scale) / 2u64).to_i64()
+    let pen: i64 = x0
+    let ci: u64 = 0u64
+    while ci < count {
+        if ci > 0u64 {
+            pen += s / 2i64
+        }
+        let code: u64 = title.byte(ci).to_u64()
+        let gy: i64 = 0i64
+        while gy < 8i64 {
+            let row: u8 = BASIC_FONTS[code * 8u64 + gy.to_u64()]
+            let gx: i64 = 0i64
+            while gx < 8i64 {
+                if (row & PNT_BITS[gx.to_u64()]) != 0u8 {
+                    pnt_rect(
+                        mut img,
+                        pen + gx * s,
+                        y0 + gy * s,
+                        s,
+                        s,
+                        ink,
+                    )
+                }
+                gx += 1i64
+            }
+            gy += 1i64
+        }
+        pen += 8i64 * s
+        ci += 1u64
+    }
+    if closed is .Some(shut) {
+        let top: u64 = h64 - h64 / 3u64
+        let band_u64: u64 = h64 - top
+        let ew_a: u64 = w64 / 24u64
+        let ew_b: u64 = if ew_a > 3u64 { ew_a } else { 3u64 }
+        let ew_c: u64 = w64 / 2u64
+        let ew_d: u64 = if ew_c > 1u64 { ew_c } else { 1u64 }
+        let ew_u: u64 = if ew_b < ew_d { ew_b } else { ew_d }
+        let ew: i64 = ew_u.to_i64()
+        let eh_a: u64 = ew_u / 3u64
+        let eh_b: u64 = if eh_a > 2u64 { eh_a } else { 2u64 }
+        let eh_u: u64 = if eh_b < band_u64 { eh_b } else { band_u64 }
+        let eh: i64 = eh_u.to_i64()
+        let depth: i64 = if shut {
+            let d: i64 = eh / 3i64
+            if d > 1i64 { d } else { 1i64 }
+        } else {
+            eh
+        }
+        let band: i64 = band_u64.to_i64()
+        let k: i64 = 1i64
+        while k <= 2i64 {
+            let cx: i64 = (w64.to_i64() * k) / 3i64
+            let ey: i64 = top.to_i64() + (band - depth) / 2i64
+            pnt_rect(mut img, cx - ew / 2i64, ey, ew, depth, ink)
+            k += 1i64
+        }
+    }
+    img
+}
+
+pub fn transition(
+    a: ba_imaging.RgbImage,
+    b: ba_imaging.RgbImage,
+    kind: Effect,
+    i: u32,
+    n: u32,
+) -> ba_imaging.RgbImage fails { ba_edit.Error } {
+    if n < 2u32 {
+        fail ba_edit.err("transition length ${n} < 2")
+    }
+    if i >= n {
+        fail ba_edit.err("frame ${i} outside 0..${n}")
+    }
+    if a.width != b.width || a.height != b.height {
+        fail ba_edit.err("frame size mismatch")
+    }
+    let w: u32 = a.width
+    let h: u32 = a.height
+    let pixels = ba_edit.checked_mul_u64(w.to_u64(), h.to_u64())?
+    let need = ba_edit.checked_mul_u64(pixels, 3u64)?
+    if a.data.len() != need || b.data.len() != need {
+        fail ba_edit.err("RGB buffer length does not match ${w}x${h}x3 (${need})")
+    }
+    if kind == .Over {
+        return b.clone()
+    }
+    if i == 0u32 {
+        return a.clone()
+    }
+    if i == n - 1u32 {
+        return b.clone()
+    }
+    let t: f32 = i.to_f32() / (n - 1u32).to_f32()
+    let out = ba_imaging.RgbImage.new(w, h) catch {
+        e => fail ba_edit.img_err(e)
+    }
+    match kind {
+        .Over => fail ba_edit.err("unreachable transition"),
+        .Dissolve => pnt_blend(mut out, a, b, 1.0f32 - t, t),
+        .Dip => if t <= 0.5f32 {
+            pnt_blend(mut out, a, b, 1.0f32 - 2.0f32 * t, 0.0f32)
+        } else {
+            pnt_blend(mut out, a, b, 0.0f32, 2.0f32 * t - 1.0f32)
+        },
+        .Wipe => {
+            let cut: u64 = ((i.to_u64() * w.to_u64()) / (n - 1u32).to_u64()) * 3u64
+            let row: u64 = w.to_u64() * 3u64
+            let y: u64 = 0u64
+            while y < h.to_u64() {
+                let s: u64 = y * row
+                let e: u64 = s + row
+                let k: u64 = s
+                while k < s + cut {
+                    out.data[k] = b.data[k]
+                    k += 1u64
+                }
+                let k2: u64 = s + cut
+                while k2 < e {
+                    out.data[k2] = a.data[k2]
+                    k2 += 1u64
+                }
+                y += 1u64
+            }
+        }
+    }
+    out
+}
+
+// PNG alpha is straight. Composite over black in linear light, not by
+// multiplying a display code by coverage.
+pub fn flatten(image: ba_imaging.RgbaImage) -> ba_imaging.RgbImage {
+    let (dec, enc) = tables()
+    let count: u64 = image.width.to_u64() * image.height.to_u64()
+    let data = Vec.with_capacity<u8>(count * 3u64)
+    let src_len: u64 = image.data.len()
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * 4u64
+        let alpha: u8 = if base + 3u64 < src_len { image.data[base + 3u64] } else { 0u8 }
+        let coverage: f32 = alpha.to_f32() / 255.0f32
+        let c: u64 = 0u64
+        while c < 3u64 {
+            let raw: u8 = if base + c < src_len { image.data[base + c] } else { 0u8 }
+            let lin: f32 = dec[raw.to_u64()] * coverage
+            let raw_idx: u64 = std.f32.round(lin * 4095.0f32).to_u64()
+            let idx: u64 = if raw_idx > 4095u64 { 4095u64 } else { raw_idx }
+            data.push(enc[idx])
+            c += 1u64
+        }
+        i += 1u64
+    }
+    ba_imaging.RgbImage { width: image.width, height: image.height, data: data }
+}
+
+pub fn grade(mut image: ba_imaging.RgbImage, grade: ba_edit.compositor.Grade) {
+    let pixels: u64 = match try ba_edit.checked_mul_u64(image.width.to_u64(), image.height.to_u64()) {
+        .Ok(v) => v,
+        .Err(_) => return
+    }
+    let need: u64 = match try ba_edit.checked_mul_u64(pixels, 3u64) {
+        .Ok(v) => v,
+        .Err(_) => return
+    }
+    if image.data.len() != need {
+        return
+    }
+    let exposure: i32 = grade.exposure_milli_ev
+    if exposure == 0i32 {
+        return
+    }
+    let scale: f32 = std.f32.exp2(exposure.to_f32() / 1000.0f32)
+    let (dec, enc) = tables()
+    let map: [u8; 256] = [0u8; 256]
+    let mi: u64 = 0u64
+    while mi < 256u64 {
+        let lin: f32 = std.f32.min(dec[mi] * scale, 1.0f32)
+        let raw_idx: u64 = std.f32.round(lin * 4095.0f32).to_u64()
+        let idx: u64 = if raw_idx > 4095u64 { 4095u64 } else { raw_idx }
+        map[mi] = enc[idx]
+        mi += 1u64
+    }
+    let k: u64 = 0u64
+    let n: u64 = image.data.len()
+    while k < n {
+        image.data[k] = map[image.data[k].to_u64()]
+        k += 1u64
+    }
+}

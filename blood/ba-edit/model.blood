@@ -1,0 +1,2242 @@
+namespace ba_edit
+
+// The on-disk `baku.edit/1` contract. Frame intervals are half open;
+// sound never participates in deciding the picture's end.
+
+pub const SCHEMA: str = "baku.edit/1"
+
+pub struct Timeline {
+    pub schema: str
+    pub name: str
+    pub revision: u64
+    pub rate: ba_edit.time.Rate
+    pub canvas: [u32; 2]
+    pub chapters: Vec<Chapter>
+    pub shots: Map<str, Shot>
+    pub picks: Map<str, str>
+    pub clips: Vec<Clip>
+    pub overlays: Vec<Overlay>
+    pub beats: Vec<ba_edit.time.Beat>
+    pub stems: Vec<ba_edit.mix.Stem>
+    pub profiles: Vec<Profile>
+    pub notes: Vec<Note>
+    pub grade: Grade
+    pub mastering: Mastering
+}
+
+@derive(Copy)
+pub struct Grade {
+    pub exposure_milli_ev: i32
+    pub look: Option<ba_edit.compositor.Look>
+    pub bloom: Option<ba_edit.compositor.Bloom>
+    pub correction: Option<ba_edit.compositor.Correction>
+    pub filter: Option<ba_edit.compositor.Filter>
+}
+
+pub struct Mastering {
+    pub fx: Vec<ba_edit.dsp.Fx>
+    pub loudness_lufs: Option<f64>
+    pub true_peak_dbtp: Option<f64>
+    pub gain_ratio: [u32; 2]
+    pub ceiling_mdbtp: i32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Profile {
+    Sdr,
+    Hdr10,
+    Web,
+    Phone
+}
+
+pub struct Chapter {
+    pub id: str
+    pub at: [u32; 2]
+    pub contract_frames: u32
+}
+
+pub struct Shot {
+    pub pick: str
+    pub takes: Map<str, Take>
+}
+
+pub struct Take {
+    pub available: [i32; 2]
+    pub source: Source
+    pub scene: Option<str>
+    pub scene_hash: Option<str>
+    pub events: Vec<SourceEvent>
+}
+
+@derive(Eq)
+pub struct SourceEvent {
+    pub id: str
+    pub kind: str
+    pub source_frame: i32
+    pub sub_frame_ppm: u32
+    pub sample_offset: i32
+    pub tags: Vec<str>
+    pub world_pos_mm: Option<[i64; 3]>
+    pub uv_ppm: Option<[u32; 2]>
+    pub intensity_ppm: Option<u32>
+}
+
+priv fn mdl_show_opt_i64_triple(v: Option<[i64; 3]>, mut s: str) {
+    if v is .Some(w) {
+        s.push("Option.Some { value: [${w[0]}, ${w[1]}, ${w[2]}] }")
+    } else {
+        s.push("Option.None")
+    }
+}
+
+priv fn mdl_show_opt_u32_pair(v: Option<[u32; 2]>, mut s: str) {
+    if v is .Some(w) {
+        s.push("Option.Some { value: [${w[0]}, ${w[1]}] }")
+    } else {
+        s.push("Option.None")
+    }
+}
+
+impl std.Show for SourceEvent {
+    fn show(x: SourceEvent, mut s: str) {
+        s.push("SourceEvent { id: ${x.id}, kind: ${x.kind}, source_frame: ${x.source_frame}, sub_frame_ppm: ${x.sub_frame_ppm}, sample_offset: ${x.sample_offset}, tags: ${x.tags}, world_pos_mm: ")
+        mdl_show_opt_i64_triple(x.world_pos_mm, mut s)
+        s.push(", uv_ppm: ")
+        mdl_show_opt_u32_pair(x.uv_ppm, mut s)
+        s.push(", intensity_ppm: ${x.intensity_ppm} }")
+    }
+}
+
+@derive(Eq, Show)
+pub struct ResolvedEvent {
+    pub clip_id: str
+    pub event_id: str
+    pub kind: str
+    pub source_frame: i32
+    pub record_frame: u32
+    pub sample: i64
+}
+
+pub enum PngImages {
+    Path(str),
+    List(Vec<str>)
+}
+
+pub enum Source {
+    Png { images: PngImages, range: Option<[u32; 2]> },
+    Reel { index: str },
+    Image { media: str, asset_hash: str },
+    Scene { frozen: ba_edit.frames.Frozen },
+    Solid { rgb: [u8; 3] },
+    Card { title: str, ink: [u8; 3], background: [u8; 3], blink: Option<[i32; 2]> },
+    Frames { directory: str, hashes: Vec<str> },
+    Sequence { directory: str, sha256: str },
+    Raster { path: PngImages, first: i32 },
+    RasterReel { index: str }
+}
+
+pub struct Clip {
+    pub id: str
+    pub shot: str
+    pub at: [u32; 2]
+    pub source_in: i32
+    pub ramp: Vec<[i32; 2]>
+    pub beat: Option<str>
+    pub transition: Option<Transition>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Transition {
+    pub kind: Effect
+    pub left: u32
+    pub right: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Effect {
+    Dissolve,
+    Wipe,
+    Dip,
+    Over
+}
+
+pub struct Note {
+    pub id: str
+    pub rev: u64
+    pub shot: str
+    pub take_hash: str
+    pub record_frame: u32
+    pub source_frame: i32
+    pub text: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub at: [u32; 2]
+    pub clip: u64
+    pub join: bool
+}
+
+// ---- Defaults and cross-module converters ----
+
+pub fn Timeline.default() -> Timeline {
+    let chapters = Vec.new<Chapter>()
+    let shots = Map.new<str, Shot>()
+    let picks = Map.new<str, str>()
+    let clips = Vec.new<Clip>()
+    let overlays = Vec.new<Overlay>()
+    let beats = Vec.new<ba_edit.time.Beat>()
+    let stems = Vec.new<ba_edit.mix.Stem>()
+    let profiles = Vec.new<Profile>()
+    profiles.push(Profile.Sdr)
+    let notes = Vec.new<Note>()
+    Timeline {
+        schema: SCHEMA.clone(),
+        name: "main",
+        revision: 0u64,
+        rate: ba_edit.time.Rate.default(),
+        canvas: [1920u32, 1080u32],
+        chapters: chapters,
+        shots: shots,
+        picks: picks,
+        clips: clips,
+        overlays: overlays,
+        beats: beats,
+        stems: stems,
+        profiles: profiles,
+        notes: notes,
+        grade: Grade.default(),
+        mastering: Mastering.default()
+    }
+}
+
+pub fn Grade.default() -> Grade {
+    Grade {
+        exposure_milli_ev: 0i32,
+        look: .None,
+        bloom: .None,
+        correction: .None,
+        filter: .None
+    }
+}
+
+pub fn Grade.to_compositor(g: Grade) -> ba_edit.compositor.Grade {
+    ba_edit.compositor.Grade {
+        exposure_milli_ev: g.exposure_milli_ev,
+        look: g.look,
+        bloom: g.bloom,
+        correction: g.correction,
+        filter: g.filter
+    }
+}
+
+pub fn Grade.from_compositor(c: ba_edit.compositor.Grade) -> Grade {
+    Grade {
+        exposure_milli_ev: c.exposure_milli_ev,
+        look: c.look,
+        bloom: c.bloom,
+        correction: c.correction,
+        filter: c.filter
+    }
+}
+
+pub fn Grade.check(g: Grade) fails { ba_edit.Error } {
+    let c = Grade.to_compositor(g)
+    ba_edit.compositor.Grade.check(c)?
+}
+
+pub fn Grade.linear(g: Grade) -> bool {
+    let c = Grade.to_compositor(g)
+    ba_edit.compositor.Grade.linear(c)
+}
+
+pub fn Grade.to_json(g: Grade) -> std.json.Value {
+    let c = Grade.to_compositor(g)
+    ba_edit.compositor.Grade.to_json(c)
+}
+
+pub fn Grade.from_json(v: std.json.Value) -> Grade fails { ba_edit.Error } {
+    let c = ba_edit.compositor.Grade.from_json(v)?
+    Grade.from_compositor(c)
+}
+
+pub fn Mastering.default() -> Mastering {
+    Mastering {
+        fx: Vec.new<ba_edit.dsp.Fx>(),
+        loudness_lufs: .None,
+        true_peak_dbtp: .None,
+        gain_ratio: [1u32, 1u32],
+        ceiling_mdbtp: -1000i32
+    }
+}
+
+pub fn Mastering.to_master(m: Mastering) -> ba_edit.master.Mastering {
+    ba_edit.master.Mastering {
+        loudness_lufs: m.loudness_lufs,
+        true_peak_dbtp: m.true_peak_dbtp,
+        gain_ratio: m.gain_ratio,
+        ceiling_mdbtp: m.ceiling_mdbtp
+    }
+}
+
+pub fn Mastering.from_master(mm: ba_edit.master.Mastering) -> Mastering {
+    Mastering {
+        fx: Vec.new<ba_edit.dsp.Fx>(),
+        loudness_lufs: mm.loudness_lufs,
+        true_peak_dbtp: mm.true_peak_dbtp,
+        gain_ratio: mm.gain_ratio,
+        ceiling_mdbtp: mm.ceiling_mdbtp
+    }
+}
+
+pub fn Mastering.ceiling(m: Mastering) -> f64 {
+    let mm = Mastering.to_master(m)
+    ba_edit.master.Mastering.ceiling(mm)
+}
+
+pub fn Mastering.limiter(m: Mastering) -> bool {
+    let mm = Mastering.to_master(m)
+    ba_edit.master.Mastering.limiter(mm)
+}
+
+pub fn Profile.name(p: Profile) -> str {
+    if p is .Sdr {
+        "sdr"
+    } else if p is .Hdr10 {
+        "hdr10"
+    } else if p is .Web {
+        "web"
+    } else {
+        "phone"
+    }
+}
+
+pub fn Effect.to_paint(e: Effect) -> ba_edit.paint.Effect {
+    if e is .Dissolve {
+        ba_edit.paint.Effect.Dissolve
+    } else if e is .Wipe {
+        ba_edit.paint.Effect.Wipe
+    } else if e is .Dip {
+        ba_edit.paint.Effect.Dip
+    } else {
+        ba_edit.paint.Effect.Over
+    }
+}
+
+pub fn Effect.from_paint(p: ba_edit.paint.Effect) -> Effect {
+    if p is .Dissolve {
+        Effect.Dissolve
+    } else if p is .Wipe {
+        Effect.Wipe
+    } else if p is .Dip {
+        Effect.Dip
+    } else {
+        Effect.Over
+    }
+}
+
+pub fn SourceEvent.default() -> SourceEvent {
+    SourceEvent {
+        id: "",
+        kind: "",
+        source_frame: 0i32,
+        sub_frame_ppm: 0u32,
+        sample_offset: 0i32,
+        tags: Vec.new<str>(),
+        world_pos_mm: .None,
+        uv_ppm: .None,
+        intensity_ppm: .None
+    }
+}
+
+pub fn Clip.default() -> Clip {
+    Clip {
+        id: "",
+        shot: "",
+        at: [0u32, 0u32],
+        source_in: 0i32,
+        ramp: Vec.new<[i32; 2]>(),
+        beat: .None,
+        transition: .None
+    }
+}
+
+// ---- Profile / Chapter / Shot / Take / SourceEvent / Source ----
+
+pub fn Profile.to_json(p: Profile) -> std.json.Value {
+    ba_edit.j_str(Profile.name(p))
+}
+
+pub fn Profile.from_json(v: std.json.Value) -> Profile fails { ba_edit.Error } {
+    let s = ba_edit.j_as_str(v)?
+    if s == "sdr" {
+        Profile.Sdr
+    } else if s == "hdr10" {
+        Profile.Hdr10
+    } else if s == "web" {
+        Profile.Web
+    } else if s == "phone" {
+        Profile.Phone
+    } else {
+        fail ba_edit.err("unknown variant `${s}`, expected one of `sdr`, `hdr10`, `web`, `phone`")
+    }
+}
+
+pub fn Chapter.to_json(c: Chapter) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    pairs.push(("id", ba_edit.j_str(c.id)))
+    pairs.push(("at", ba_edit.j_u32_pair(c.at)))
+    pairs.push(("contract_frames", ba_edit.j_u32(c.contract_frames)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Chapter.from_json(v: std.json.Value) -> Chapter fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(v, ["id", "at", "contract_frames"], "chapter")?
+    let id = ba_edit.j_req_str(v, "id")?
+    let at_v = ba_edit.j_req(v, "at")?
+    let at = ba_edit.j_as_u32_pair(at_v)?
+    let contract_frames = ba_edit.j_req_u32(v, "contract_frames")?
+    Chapter { id: id, at: at, contract_frames: contract_frames }
+}
+
+pub fn SourceEvent.to_json(s: SourceEvent) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(9u64)
+    pairs.push(("id", ba_edit.j_str(s.id)))
+    pairs.push(("kind", ba_edit.j_str(s.kind)))
+    pairs.push(("source_frame", ba_edit.j_i32(s.source_frame)))
+    pairs.push(("sub_frame_ppm", ba_edit.j_u32(s.sub_frame_ppm)))
+    pairs.push(("sample_offset", ba_edit.j_i32(s.sample_offset)))
+    if !s.tags.is_empty() {
+        pairs.push(("tags", mdl_strs_to_json(s.tags)))
+    }
+    if s.world_pos_mm is .Some(w) {
+        pairs.push(("world_pos_mm", mdl_i64_triple_to_json(w)))
+    }
+    if s.uv_ppm is .Some(u) {
+        pairs.push(("uv_ppm", ba_edit.j_u32_pair(u)))
+    }
+    if s.intensity_ppm is .Some(v) {
+        pairs.push(("intensity_ppm", ba_edit.j_u32(v)))
+    }
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn SourceEvent.from_json(v: std.json.Value) -> SourceEvent fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        [
+            "id",
+            "kind",
+            "source_frame",
+            "sub_frame_ppm",
+            "sample_offset",
+            "tags",
+            "world_pos_mm",
+            "uv_ppm",
+            "intensity_ppm"
+        ],
+        "source_event"
+    )?
+    let id = ba_edit.j_req_str(v, "id")?
+    let kind = ba_edit.j_req_str(v, "kind")?
+    let source_frame = ba_edit.j_req_i32(v, "source_frame")?
+    let sub_frame_ppm = mdl_u32_or(v, "sub_frame_ppm", 0u32)?
+    let sample_offset = mdl_i32_or(v, "sample_offset", 0i32)?
+    let tags = mdl_strs_field(v, "tags")?
+    let world_pos_mm = mdl_opt_i64_triple(v, "world_pos_mm")?
+    let uv_ppm = mdl_opt_u32_pair(v, "uv_ppm")?
+    let intensity_ppm = ba_edit.j_opt_u32(v, "intensity_ppm")?
+    SourceEvent {
+        id: id,
+        kind: kind,
+        source_frame: source_frame,
+        sub_frame_ppm: sub_frame_ppm,
+        sample_offset: sample_offset,
+        tags: tags,
+        world_pos_mm: world_pos_mm,
+        uv_ppm: uv_ppm,
+        intensity_ppm: intensity_ppm
+    }
+}
+
+pub fn ResolvedEvent.to_json(e: ResolvedEvent) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(6u64)
+    pairs.push(("clip_id", ba_edit.j_str(e.clip_id)))
+    pairs.push(("event_id", ba_edit.j_str(e.event_id)))
+    pairs.push(("kind", ba_edit.j_str(e.kind)))
+    pairs.push(("source_frame", ba_edit.j_i32(e.source_frame)))
+    pairs.push(("record_frame", ba_edit.j_u32(e.record_frame)))
+    pairs.push(("sample", ba_edit.j_i64(e.sample)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn ResolvedEvent.from_json(v: std.json.Value) -> ResolvedEvent fails { ba_edit.Error } {
+    let clip_id = ba_edit.j_req_str(v, "clip_id")?
+    let event_id = ba_edit.j_req_str(v, "event_id")?
+    let kind = ba_edit.j_req_str(v, "kind")?
+    let source_frame = ba_edit.j_req_i32(v, "source_frame")?
+    let record_frame = ba_edit.j_req_u32(v, "record_frame")?
+    let sample = ba_edit.j_req_i64(v, "sample")?
+    ResolvedEvent {
+        clip_id: clip_id,
+        event_id: event_id,
+        kind: kind,
+        source_frame: source_frame,
+        record_frame: record_frame,
+        sample: sample
+    }
+}
+
+pub fn PngImages.to_json(p: PngImages) -> std.json.Value {
+    match p {
+        .Path(s) => ba_edit.j_str(s.clone()),
+        .List(xs) => {
+            let items = Vec.with_capacity<std.json.Value>(xs.len())
+            let i: u64 = 0u64
+            while i < xs.len() {
+                items.push(ba_edit.j_str(xs[i].clone()))
+                i += 1u64
+            }
+            ba_edit.j_arr(move items)
+        }
+    }
+}
+
+pub fn PngImages.from_json(v: std.json.Value) -> PngImages fails { ba_edit.Error } {
+    if v.as_str() is .Some(s) {
+        return PngImages.Path(s.clone())
+    }
+    let xs = ba_edit.j_as_str_arr(v) catch {
+        _ => fail ba_edit.err("data did not match any variant of untagged enum PngImages")
+    }
+    PngImages.List(xs)
+}
+
+pub fn Source.to_json(s: Source) -> std.json.Value {
+    match s {
+        .Png { images, range } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("kind", ba_edit.j_str("png")))
+            pairs.push(("images", PngImages.to_json(images.clone())))
+            if range is .Some(r) {
+                pairs.push(("range", ba_edit.j_u32_pair(r)))
+            }
+            ba_edit.j_obj(move pairs)
+        },
+        .Reel { index } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("kind", ba_edit.j_str("reel")))
+            pairs.push(("index", ba_edit.j_str(index.clone())))
+            ba_edit.j_obj(move pairs)
+        },
+        .Image { media, asset_hash } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("kind", ba_edit.j_str("image")))
+            pairs.push(("media", ba_edit.j_str(media.clone())))
+            pairs.push(("asset_hash", ba_edit.j_str(asset_hash.clone())))
+            ba_edit.j_obj(move pairs)
+        },
+        .Scene { frozen } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("kind", ba_edit.j_str("scene")))
+            pairs.push(("frozen", ba_edit.frames.Frozen.to_json(frozen.clone())))
+            ba_edit.j_obj(move pairs)
+        },
+        .Solid { rgb } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("kind", ba_edit.j_str("solid")))
+            pairs.push(("rgb", mdl_u8_triple_to_json(rgb)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Card { title, ink, background, blink } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+            pairs.push(("kind", ba_edit.j_str("card")))
+            pairs.push(("title", ba_edit.j_str(title.clone())))
+            pairs.push(("ink", mdl_u8_triple_to_json(ink)))
+            pairs.push(("background", mdl_u8_triple_to_json(background)))
+            if blink is .Some(b) {
+                pairs.push(("blink", ba_edit.j_i32_pair(b)))
+            } else {
+                pairs.push(("blink", ba_edit.j_null()))
+            }
+            ba_edit.j_obj(move pairs)
+        },
+        .Frames { directory, hashes } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("kind", ba_edit.j_str("frames")))
+            pairs.push(("directory", ba_edit.j_str(directory.clone())))
+            let items = Vec.with_capacity<std.json.Value>(hashes.len())
+            let hi: u64 = 0u64
+            while hi < hashes.len() {
+                items.push(ba_edit.j_str(hashes[hi].clone()))
+                hi += 1u64
+            }
+            pairs.push(("hashes", ba_edit.j_arr(move items)))
+            ba_edit.j_obj(move pairs)
+        },
+        .Sequence { directory, sha256 } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("kind", ba_edit.j_str("sequence")))
+            pairs.push(("directory", ba_edit.j_str(directory.clone())))
+            pairs.push(("sha256", ba_edit.j_str(sha256.clone())))
+            ba_edit.j_obj(move pairs)
+        },
+        .Raster { path, first } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("kind", ba_edit.j_str("raster")))
+            pairs.push(("path", PngImages.to_json(path.clone())))
+            pairs.push(("first", ba_edit.j_i32(first)))
+            ba_edit.j_obj(move pairs)
+        },
+        .RasterReel { index } => {
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+            pairs.push(("kind", ba_edit.j_str("raster_reel")))
+            pairs.push(("index", ba_edit.j_str(index.clone())))
+            ba_edit.j_obj(move pairs)
+        }
+    }
+}
+
+pub fn Source.from_json(v: std.json.Value) -> Source fails { ba_edit.Error } {
+    let kind = ba_edit.j_req_str(v, "kind")?
+    if kind == "png" {
+        ba_edit.j_deny_unknown(v, ["kind", "images", "range"], "png")?
+        let images_v = ba_edit.j_req(v, "images")?
+        let images = PngImages.from_json(images_v)?
+        let range: Option<[u32; 2]> = if ba_edit.j_get(v, "range") is .Some(x) {
+            if ba_edit.j_is_null(x) {
+                .None
+            } else {
+                .Some(ba_edit.j_as_u32_pair(x)?)
+            }
+        } else {
+            .None
+        }
+        return Source.Png { images: images, range: range }
+    } else if kind == "reel" {
+        ba_edit.j_deny_unknown(v, ["kind", "index"], "reel")?
+        let index = ba_edit.j_req_str(v, "index")?
+        return Source.Reel { index: index }
+    } else if kind == "image" {
+        ba_edit.j_deny_unknown(v, ["kind", "media", "asset_hash"], "image")?
+        let media = ba_edit.j_req_str(v, "media")?
+        let asset_hash = mdl_str_or(v, "asset_hash", "")?
+        return Source.Image { media: media, asset_hash: asset_hash }
+    } else if kind == "scene" {
+        ba_edit.j_deny_unknown(v, ["kind", "frozen"], "scene")?
+        let frozen_v = ba_edit.j_req(v, "frozen")?
+        let frozen = ba_edit.frames.Frozen.from_json(frozen_v)?
+        return Source.Scene { frozen: frozen }
+    } else if kind == "solid" {
+        ba_edit.j_deny_unknown(v, ["kind", "rgb"], "solid")?
+        let rgb_v = ba_edit.j_req(v, "rgb")?
+        let rgb = mdl_u8_triple_from_json(rgb_v)?
+        return Source.Solid { rgb: rgb }
+    } else if kind == "card" {
+        ba_edit.j_deny_unknown(v, ["kind", "title", "ink", "background", "blink"], "card")?
+        let title = ba_edit.j_req_str(v, "title")?
+        let ink_v = ba_edit.j_req(v, "ink")?
+        let ink = mdl_u8_triple_from_json(ink_v)?
+        let bg_v = ba_edit.j_req(v, "background")?
+        let background = mdl_u8_triple_from_json(bg_v)?
+        let blink: Option<[i32; 2]> = if ba_edit.j_get(v, "blink") is .Some(x) {
+            if ba_edit.j_is_null(x) {
+                .None
+            } else {
+                .Some(ba_edit.j_as_i32_pair(x)?)
+            }
+        } else {
+            .None
+        }
+        return Source.Card { title: title, ink: ink, background: background, blink: blink }
+    } else if kind == "frames" {
+        ba_edit.j_deny_unknown(v, ["kind", "directory", "hashes"], "frames")?
+        let directory = ba_edit.j_req_str(v, "directory")?
+        let hashes = mdl_strs_field(v, "hashes")?
+        return Source.Frames { directory: directory, hashes: hashes }
+    } else if kind == "sequence" {
+        ba_edit.j_deny_unknown(v, ["kind", "directory", "sha256"], "sequence")?
+        let directory = ba_edit.j_req_str(v, "directory")?
+        let sha256 = mdl_str_or(v, "sha256", "")?
+        return Source.Sequence { directory: directory, sha256: sha256 }
+    } else if kind == "raster" {
+        ba_edit.j_deny_unknown(v, ["kind", "path", "first"], "raster")?
+        let path_v = ba_edit.j_req(v, "path")?
+        let path = PngImages.from_json(path_v)?
+        let first = mdl_i32_or(v, "first", 0i32)?
+        return Source.Raster { path: path, first: first }
+    } else if kind == "raster_reel" {
+        ba_edit.j_deny_unknown(v, ["kind", "index"], "raster_reel")?
+        let index = ba_edit.j_req_str(v, "index")?
+        return Source.RasterReel { index: index }
+    }
+    fail ba_edit.err("unknown variant `${kind}`, expected one of `png`, `reel`, `image`, `scene`, `solid`, `card`, `frames`, `sequence`, `raster`, `raster_reel`")
+}
+
+pub fn Take.to_json(t: Take) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+    pairs.push(("available", ba_edit.j_i32_pair(t.available)))
+    pairs.push(("source", Source.to_json(t.source)))
+    if t.scene is .Some(v) {
+        pairs.push(("scene", ba_edit.j_str(v)))
+    }
+    if t.scene_hash is .Some(v) {
+        pairs.push(("scene_hash", ba_edit.j_str(v)))
+    }
+    if !t.events.is_empty() {
+        pairs.push(("events", mdl_events_to_json(t.events)))
+    }
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Take.from_json(v: std.json.Value) -> Take fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(v, ["available", "source", "scene", "scene_hash", "events"], "take")?
+    let avail_v = ba_edit.j_req(v, "available")?
+    let available = ba_edit.j_as_i32_pair(avail_v)?
+    let src_v = ba_edit.j_req(v, "source")?
+    let source = Source.from_json(src_v)?
+    let scene = ba_edit.j_opt_str(v, "scene")?
+    let scene_hash = ba_edit.j_opt_str(v, "scene_hash")?
+    let events = if ba_edit.j_get(v, "events") is .Some(x) {
+        mdl_events_from_json(x)?
+    } else {
+        Vec.new<SourceEvent>()
+    }
+    Take {
+        available: available,
+        source: source,
+        scene: scene,
+        scene_hash: scene_hash,
+        events: events
+    }
+}
+
+pub fn Take.digest(t: Take) -> str fails { ba_edit.Error } {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(ba_edit.j_str("take:v1"))
+    items.push(Take.to_json(t))
+    ba_edit.j_content_id(ba_edit.j_arr(move items))
+}
+
+pub fn Shot.to_json(s: Shot) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(2u64)
+    pairs.push(("pick", ba_edit.j_str(s.pick)))
+    pairs.push(("takes", mdl_takes_to_json(s.takes)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Shot.from_json(v: std.json.Value) -> Shot fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(v, ["pick", "takes"], "shot")?
+    let pick = ba_edit.j_req_str(v, "pick")?
+    let takes_v = ba_edit.j_req(v, "takes")?
+    let takes = mdl_takes_from_json(takes_v)?
+    Shot { pick: pick, takes: takes }
+}
+
+// ---- Clip / Transition / Effect / Note / Span ----
+
+pub fn Effect.to_json(e: Effect) -> std.json.Value {
+    if e is .Dissolve {
+        ba_edit.j_str("dissolve")
+    } else if e is .Wipe {
+        ba_edit.j_str("wipe")
+    } else if e is .Dip {
+        ba_edit.j_str("dip")
+    } else {
+        ba_edit.j_str("over")
+    }
+}
+
+pub fn Effect.from_json(v: std.json.Value) -> Effect fails { ba_edit.Error } {
+    let s = ba_edit.j_as_str(v)?
+    if s == "dissolve" {
+        Effect.Dissolve
+    } else if s == "wipe" {
+        Effect.Wipe
+    } else if s == "dip" {
+        Effect.Dip
+    } else if s == "over" {
+        Effect.Over
+    } else {
+        fail ba_edit.err("unknown variant `${s}`, expected one of `dissolve`, `wipe`, `dip`, `over`")
+    }
+}
+
+pub fn Transition.to_json(t: Transition) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    pairs.push(("kind", Effect.to_json(t.kind)))
+    pairs.push(("left", ba_edit.j_u32(t.left)))
+    pairs.push(("right", ba_edit.j_u32(t.right)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Transition.from_json(v: std.json.Value) -> Transition fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(v, ["kind", "left", "right"], "transition")?
+    let kind_v = ba_edit.j_req(v, "kind")?
+    let kind = Effect.from_json(kind_v)?
+    let left = ba_edit.j_req_u32(v, "left")?
+    let right = ba_edit.j_req_u32(v, "right")?
+    Transition { kind: kind, left: left, right: right }
+}
+
+pub fn Clip.to_json(c: Clip) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+    pairs.push(("id", ba_edit.j_str(c.id)))
+    pairs.push(("shot", ba_edit.j_str(c.shot)))
+    pairs.push(("at", ba_edit.j_u32_pair(c.at)))
+    pairs.push(("source_in", ba_edit.j_i32(c.source_in)))
+    pairs.push(("ramp", mdl_ramp_to_json(c.ramp)))
+    if c.beat is .Some(b) {
+        pairs.push(("beat", ba_edit.j_str(b)))
+    } else {
+        pairs.push(("beat", ba_edit.j_null()))
+    }
+    if c.transition is .Some(t) {
+        pairs.push(("transition", Transition.to_json(t)))
+    } else {
+        pairs.push(("transition", ba_edit.j_null()))
+    }
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Clip.from_json(v: std.json.Value) -> Clip fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(v, ["id", "shot", "at", "source_in", "ramp", "beat", "transition"], "clip")?
+    let id = ba_edit.j_req_str(v, "id")?
+    let shot = ba_edit.j_req_str(v, "shot")?
+    let at_v = ba_edit.j_req(v, "at")?
+    let at = ba_edit.j_as_u32_pair(at_v)?
+    let source_in = mdl_i32_or(v, "source_in", 0i32)?
+    let ramp = if ba_edit.j_get(v, "ramp") is .Some(x) {
+        mdl_ramp_from_json(x)?
+    } else {
+        Vec.new<[i32; 2]>()
+    }
+    let beat = ba_edit.j_opt_str(v, "beat")?
+    let transition: Option<Transition> = if ba_edit.j_get(v, "transition") is .Some(x) {
+        if ba_edit.j_is_null(x) {
+            .None
+        } else {
+            .Some(Transition.from_json(x)?)
+        }
+    } else {
+        .None
+    }
+    Clip {
+        id: id,
+        shot: shot,
+        at: at,
+        source_in: source_in,
+        ramp: ramp,
+        beat: beat,
+        transition: transition
+    }
+}
+
+pub fn Note.to_json(n: Note) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+    pairs.push(("id", ba_edit.j_str(n.id)))
+    pairs.push(("rev", ba_edit.j_u64(n.rev)))
+    pairs.push(("shot", ba_edit.j_str(n.shot)))
+    pairs.push(("take_hash", ba_edit.j_str(n.take_hash)))
+    pairs.push(("record_frame", ba_edit.j_u32(n.record_frame)))
+    pairs.push(("source_frame", ba_edit.j_i32(n.source_frame)))
+    pairs.push(("text", ba_edit.j_str(n.text)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Note.from_json(v: std.json.Value) -> Note fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        ["id", "rev", "shot", "take_hash", "record_frame", "source_frame", "text"],
+        "note"
+    )?
+    let id = ba_edit.j_req_str(v, "id")?
+    let rev = ba_edit.j_req_u64(v, "rev")?
+    let shot = ba_edit.j_req_str(v, "shot")?
+    let take_hash = ba_edit.j_req_str(v, "take_hash")?
+    let record_frame = ba_edit.j_req_u32(v, "record_frame")?
+    let source_frame = ba_edit.j_req_i32(v, "source_frame")?
+    let text = ba_edit.j_req_str(v, "text")?
+    Note {
+        id: id,
+        rev: rev,
+        shot: shot,
+        take_hash: take_hash,
+        record_frame: record_frame,
+        source_frame: source_frame,
+        text: text
+    }
+}
+
+pub fn Span.to_json(s: Span) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+    pairs.push(("at", ba_edit.j_u32_pair(s.at)))
+    pairs.push(("clip", ba_edit.j_u64(s.clip)))
+    pairs.push(("join", ba_edit.j_bool(s.join)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Span.from_json(v: std.json.Value) -> Span fails { ba_edit.Error } {
+    let at_v = ba_edit.j_req(v, "at")?
+    let at = ba_edit.j_as_u32_pair(at_v)?
+    let clip = ba_edit.j_req_u64(v, "clip")?
+    let join = ba_edit.j_req_bool(v, "join")?
+    Span { at: at, clip: clip, join: join }
+}
+
+// ---- Mastering / Timeline JSON ----
+
+pub fn Mastering.to_json(m: Mastering) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+    if !m.fx.is_empty() {
+        pairs.push(("fx", mdl_fx_to_json(m.fx)))
+    }
+    if m.loudness_lufs is .Some(v) {
+        pairs.push(("loudness_lufs", ba_edit.j_f64(v)))
+    }
+    if m.true_peak_dbtp is .Some(v) {
+        pairs.push(("true_peak_dbtp", ba_edit.j_f64(v)))
+    }
+    pairs.push(("gain_ratio", ba_edit.j_u32_pair(m.gain_ratio)))
+    pairs.push(("ceiling_mdbtp", ba_edit.j_i32(m.ceiling_mdbtp)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Mastering.from_json(v: std.json.Value) -> Mastering fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        ["fx", "loudness_lufs", "true_peak_dbtp", "gain_ratio", "ceiling_mdbtp"],
+        "mastering"
+    )?
+    let fx = if ba_edit.j_get(v, "fx") is .Some(x) {
+        mdl_fx_from_json(x)?
+    } else {
+        Vec.new<ba_edit.dsp.Fx>()
+    }
+    let loudness_lufs = ba_edit.j_opt_f64(v, "loudness_lufs")?
+    let true_peak_dbtp = ba_edit.j_opt_f64(v, "true_peak_dbtp")?
+    let gain_ratio = if ba_edit.j_get(v, "gain_ratio") is .Some(x) {
+        ba_edit.j_as_u32_pair(x)?
+    } else {
+        [1u32, 1u32]
+    }
+    let ceiling_mdbtp = mdl_i32_or(v, "ceiling_mdbtp", -1000i32)?
+    Mastering {
+        fx: fx,
+        loudness_lufs: loudness_lufs,
+        true_peak_dbtp: true_peak_dbtp,
+        gain_ratio: gain_ratio,
+        ceiling_mdbtp: ceiling_mdbtp
+    }
+}
+
+pub fn Timeline.to_json(t: Timeline) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(15u64)
+    pairs.push(("schema", ba_edit.j_str(t.schema)))
+    pairs.push(("revision", ba_edit.j_u64(t.revision)))
+    pairs.push(("rate", ba_edit.time.Rate.to_json(t.rate)))
+    pairs.push(("canvas", ba_edit.j_u32_pair(t.canvas)))
+    pairs.push(("chapters", mdl_chapters_to_json(t.chapters)))
+    pairs.push(("shots", mdl_shots_to_json(t.shots)))
+    if !t.picks.is_empty() {
+        pairs.push(("picks", mdl_picks_to_json(t.picks)))
+    }
+    pairs.push(("clips", mdl_clips_to_json(t.clips)))
+    if !t.overlays.is_empty() {
+        pairs.push(("overlays", mdl_overlays_to_json(t.overlays)))
+    }
+    pairs.push(("beats", mdl_beats_to_json(t.beats)))
+    pairs.push(("stems", mdl_stems_to_json(t.stems)))
+    pairs.push(("profiles", mdl_profiles_to_json(t.profiles)))
+    pairs.push(("notes", mdl_notes_to_json(t.notes)))
+    pairs.push(("grade", Grade.to_json(t.grade)))
+    pairs.push(("mastering", Mastering.to_json(t.mastering)))
+    ba_edit.j_obj(move pairs)
+}
+
+pub fn Timeline.from_json(v: std.json.Value) -> Timeline fails { ba_edit.Error } {
+    ba_edit.j_deny_unknown(
+        v,
+        [
+            "schema",
+            "revision",
+            "rate",
+            "canvas",
+            "chapters",
+            "shots",
+            "picks",
+            "clips",
+            "overlays",
+            "beats",
+            "stems",
+            "profiles",
+            "notes",
+            "grade",
+            "mastering"
+        ],
+        "timeline"
+    )?
+    let schema = ba_edit.j_req_str(v, "schema")?
+    let revision = mdl_u64_or(v, "revision", 0u64)?
+    let rate_v = ba_edit.j_req(v, "rate")?
+    let rate = ba_edit.time.Rate.from_json(rate_v)?
+    let canvas_v = ba_edit.j_req(v, "canvas")?
+    let canvas = ba_edit.j_as_u32_pair(canvas_v)?
+    let chapters = if ba_edit.j_get(v, "chapters") is .Some(x) {
+        mdl_chapters_from_json(x)?
+    } else {
+        Vec.new<Chapter>()
+    }
+    let shots = if ba_edit.j_get(v, "shots") is .Some(x) {
+        mdl_shots_from_json(x)?
+    } else {
+        Map.new<str, Shot>()
+    }
+    let picks = if ba_edit.j_get(v, "picks") is .Some(x) {
+        mdl_picks_from_json(x)?
+    } else {
+        Map.new<str, str>()
+    }
+    let clips = if ba_edit.j_get(v, "clips") is .Some(x) {
+        mdl_clips_from_json(x)?
+    } else {
+        Vec.new<Clip>()
+    }
+    let overlays = if ba_edit.j_get(v, "overlays") is .Some(x) {
+        mdl_overlays_from_json(x)?
+    } else {
+        Vec.new<Overlay>()
+    }
+    let beats = if ba_edit.j_get(v, "beats") is .Some(x) {
+        mdl_beats_from_json(x)?
+    } else {
+        Vec.new<ba_edit.time.Beat>()
+    }
+    let stems = if ba_edit.j_get(v, "stems") is .Some(x) {
+        mdl_stems_from_json(x)?
+    } else {
+        Vec.new<ba_edit.mix.Stem>()
+    }
+    let profiles = if ba_edit.j_get(v, "profiles") is .Some(x) {
+        mdl_profiles_from_json(x)?
+    } else {
+        mdl_default_profiles()
+    }
+    let notes = if ba_edit.j_get(v, "notes") is .Some(x) {
+        mdl_notes_from_json(x)?
+    } else {
+        Vec.new<Note>()
+    }
+    let grade = if ba_edit.j_get(v, "grade") is .Some(x) {
+        Grade.from_json(x)?
+    } else {
+        Grade.default()
+    }
+    let mastering = if ba_edit.j_get(v, "mastering") is .Some(x) {
+        Mastering.from_json(x)?
+    } else {
+        Mastering.default()
+    }
+    Timeline {
+        schema: schema,
+        name: "",
+        revision: revision,
+        rate: rate,
+        canvas: canvas,
+        chapters: chapters,
+        shots: shots,
+        picks: picks,
+        clips: clips,
+        overlays: overlays,
+        beats: beats,
+        stems: stems,
+        profiles: profiles,
+        notes: notes,
+        grade: grade,
+        mastering: mastering
+    }
+}
+
+// ---- Clip / Take / Timeline methods ----
+
+pub fn Clip.record_frames_for(c: Clip, source_frame: i32) -> Vec<u32> fails { ba_edit.Error } {
+    let frames = Vec.new<u32>()
+    let f: u32 = c.at[0]
+    while f < c.at[1] {
+        let s = Clip.source_at(c, f)?
+        if s == source_frame {
+            frames.push(f)
+        }
+        f += 1u32
+    }
+    frames
+}
+
+pub fn Clip.source_at(c: Clip, frame: u32) -> i32 fails { ba_edit.Error } {
+    let t = ba_edit.I128.sub(
+        ba_edit.I128.from_u64(frame.to_u64()),
+        ba_edit.I128.from_u64(c.at[0].to_u64())
+    )
+    if c.ramp.is_empty() {
+        let base = ba_edit.I128.from_i64(c.source_in.to_i64())
+        let result = ba_edit.I128.add(base, t)
+        let out = mdl_i128_to_i32(result)?
+        return out
+    }
+    if c.ramp.len() < 2u64 {
+        fail ba_edit.err("retime requires two knots")
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = c.ramp.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let kv = ba_edit.I128.from_i64(c.ramp[mid][0].to_i64())
+        if mdl_i128_le(kv, t) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let idx: u64 = lo
+    if idx < 1u64 {
+        idx = 1u64
+    }
+    let max_i: u64 = c.ramp.len() - 1u64
+    if idx > max_i {
+        idx = max_i
+    }
+    let k0 = c.ramp[idx - 1u64]
+    let k1 = c.ramp[idx]
+    let a = ba_edit.I128.from_i64(k0[0].to_i64())
+    let x = ba_edit.I128.from_i64(k0[1].to_i64())
+    let b = ba_edit.I128.from_i64(k1[0].to_i64())
+    let y = ba_edit.I128.from_i64(k1[1].to_i64())
+    if !mdl_i128_gt(b, a) {
+        fail ba_edit.err("invalid ramp segment")
+    }
+    let tm = ba_edit.I128.sub(t, a)
+    let ymx = ba_edit.I128.sub(y, x)
+    let prod = ba_edit.I128.mul(tm, ymx)?
+    let denom = ba_edit.I128.sub(b, a)
+    let q = ba_edit.I128.div_euclid(prod, denom)?
+    let result = ba_edit.I128.add(x, q)
+    mdl_i128_to_i32(result)?
+}
+
+pub fn Timeline.source_bounds(t: Timeline, i: u64) -> [i32; 2] fails { ba_edit.Error } {
+    if i >= t.clips.len() {
+        fail ba_edit.err("clip index out of range")
+    }
+    let c = t.clips[i].clone()
+    let a = c.at[0]
+    let b = c.at[1]
+    let head: u32 = if c.transition is .Some(tr) {
+        tr.left
+    } else {
+        0u32
+    }
+    let tail: u32 = if i + 1u64 < t.clips.len() {
+        let n = t.clips[i + 1u64].clone()
+        if n.transition is .Some(tr) {
+            tr.right
+        } else {
+            0u32
+        }
+    } else {
+        0u32
+    }
+    if a < head {
+        fail ba_edit.err("short incoming handle")
+    }
+    let start: u32 = a - head
+    if tail > std.u32.MAX - b {
+        fail ba_edit.err("handle overflow")
+    }
+    let after: u32 = b + tail
+    if after == 0u32 {
+        fail ba_edit.err("handle overflow")
+    }
+    let last: u32 = after - 1u32
+    let lo: i32 = std.i32.MAX
+    let hi: i32 = std.i32.MIN
+    let s0 = Clip.source_at(c, start)?
+    if s0 < lo {
+        lo = s0
+    }
+    if s0 > hi {
+        hi = s0
+    }
+    let s1 = Clip.source_at(c, last)?
+    if s1 < lo {
+        lo = s1
+    }
+    if s1 > hi {
+        hi = s1
+    }
+    let ri: u64 = 1u64
+    while ri < c.ramp.len() {
+        let k = c.ramp[ri]
+        let fv: i64 = a.to_i64() + k[0].to_i64()
+        if fv >= 0i64 && fv <= 4294967295i64 {
+            let f: u32 = fv.to_u32()
+            if f < b {
+                let s = Clip.source_at(c, f)?
+                if s < lo {
+                    lo = s
+                }
+                if s > hi {
+                    hi = s
+                }
+            }
+        }
+        ri += 1u64
+    }
+    if hi == std.i32.MAX {
+        fail ba_edit.err("handle overflow")
+    }
+    [lo, hi + 1i32]
+}
+
+pub fn Timeline.end(t: Timeline) -> u32 {
+    if t.clips.is_empty() {
+        return 0u32
+    }
+    t.clips[t.clips.len() - 1u64].at[1]
+}
+
+pub fn Timeline.samples(t: Timeline) -> i64 fails { ba_edit.Error } {
+    let end = Timeline.end(t)
+    ba_edit.time.Rate.sample(t.rate, end.to_i64())?
+}
+
+pub fn Timeline.selected(t: Timeline, shot: str) -> Take fails { ba_edit.Error } {
+    match t.shots.lookup_str(shot.clone()) {
+        .Some(s) => {
+            match s.takes.lookup_str(s.pick.clone()) {
+                .Some(take) => take,
+                .None => {
+                    fail ba_edit.err("unknown pick ${s.pick} for ${shot}")
+                }
+            }
+        },
+        .None => {
+            fail ba_edit.err("unknown shot ${shot}")
+        }
+    }
+}
+
+pub fn Timeline.resolve_events(t: Timeline, clip_id: Option<str>) -> Vec<ResolvedEvent> fails { ba_edit.Error } {
+    Timeline.validate(t)?
+    let result = Vec.new<ResolvedEvent>()
+    if clip_id is .Some(id) {
+        let found: Option<u64> = .None
+        let ci: u64 = 0u64
+        while ci < t.clips.len() {
+            if t.clips[ci].id == id {
+                if found is .None {
+                    found = .Some(ci)
+                }
+            }
+            ci += 1u64
+        }
+        if found is .Some(k) {
+            mdl_resolve_clip(t, k, mut result)?
+        } else {
+            fail ba_edit.err("unknown clip ${id}")
+        }
+    } else {
+        let ci: u64 = 0u64
+        while ci < t.clips.len() {
+            mdl_resolve_clip(t, ci, mut result)?
+            ci += 1u64
+        }
+    }
+    result
+}
+
+pub fn Timeline.validate(t: Timeline) fails { ba_edit.Error } {
+    if t.schema != SCHEMA.clone() {
+        fail ba_edit.err("unsupported timeline schema ${t.schema}")
+    }
+    ba_edit.time.Rate.validate(t.rate)?
+    ba_edit.dsp.validate(t.mastering.fx.view_of())?
+    if !mdl_mastering_ok(t.mastering) {
+        fail ba_edit.err("invalid master gain, loudness_lufs or true_peak_dbtp (use one ceiling unit)")
+    }
+    Grade.check(t.grade)?
+    let r = t.rate
+    if !(r.num >= r.den) {
+        fail ba_edit.err("unsupported rate")
+    }
+    let c0 = t.canvas[0]
+    let c1 = t.canvas[1]
+    if !(c0 >= 4u32 && c0 % 2u32 == 0u32 && c1 >= 4u32 && c1 % 2u32 == 0u32) {
+        fail ba_edit.err("canvas must have even dimensions of at least 4")
+    }
+    if t.profiles.is_empty() {
+        fail ba_edit.err("missing or duplicate profile")
+    }
+    let pi: u64 = 0u64
+    while pi < t.profiles.len() {
+        let pj: u64 = pi + 1u64
+        while pj < t.profiles.len() {
+            if t.profiles[pi] == t.profiles[pj] {
+                fail ba_edit.err("missing or duplicate profile")
+            }
+            pj += 1u64
+        }
+        pi += 1u64
+    }
+    Timeline.samples(t)?
+    let end = Timeline.end(t)
+    let seen = Set.new<str>()
+    let prev: u32 = 0u32
+    let chi: u64 = 0u64
+    while chi < t.chapters.len() {
+        let ch = t.chapters[chi]
+        let a = ch.at[0]
+        let b = ch.at[1]
+        let ok = !ch.id.is_empty() && !seen.contains_str(ch.id) && prev <= a && a < b && b <= end
+        if ok {
+            if b - a != ch.contract_frames {
+                ok = false
+            }
+        }
+        if !ok {
+            fail ba_edit.err("chapter contract drift or overlap: ${ch.id}")
+        }
+        seen.insert(ch.id.clone())
+        prev = b
+        chi += 1u64
+    }
+    let beats = Map.new<str, i64>()
+    let bi: u64 = 0u64
+    while bi < t.beats.len() {
+        let beat = t.beats[bi]
+        if beat.id.is_empty() || beats.contains_str(beat.id) {
+            fail ba_edit.err("duplicate or empty beat id")
+        }
+        beats.insert(beat.id.clone(), beat.sample)
+        bi += 1u64
+    }
+    let bj: u64 = 1u64
+    while bj < t.beats.len() {
+        if !(t.beats[bj - 1u64].sample < t.beats[bj].sample) {
+            fail ba_edit.err("beat samples must increase")
+        }
+        bj += 1u64
+    }
+    let shot_keys = Vec.new<str>()
+    let skv = t.shots.keys_view()
+    let ski: u64 = 0u64
+    while ski < skv.len() {
+        shot_keys.push(skv[ski].clone())
+        ski += 1u64
+    }
+    shot_keys.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+    let sidx: u64 = 0u64
+    while sidx < shot_keys.len() {
+        let sid = shot_keys[sidx].clone()
+        if sid.is_empty() {
+            fail ba_edit.err("empty shot ID")
+        }
+        Timeline.selected(t, sid.clone())?
+        let shot_opt = t.shots.lookup_str(sid.clone())
+        if shot_opt is .Some(shot) {
+            let take_keys = Vec.new<str>()
+            let tkv = shot.takes.keys_view()
+            let tki: u64 = 0u64
+            while tki < tkv.len() {
+                take_keys.push(tkv[tki].clone())
+                tki += 1u64
+            }
+            take_keys.sort_by { a, b => std.text.cmp(a.clone(), b.clone()) }
+            let tidx: u64 = 0u64
+            while tidx < take_keys.len() {
+                let tname = take_keys[tidx].clone()
+                let takes_opt = shot.takes.lookup_str(tname.clone())
+                if takes_opt is .Some(take) {
+                    let av_a = take.available[0]
+                    let av_b = take.available[1]
+                    if tname.is_empty() || !(av_a < av_b) {
+                        fail ba_edit.err("invalid take ${sid}/${tname}")
+                    }
+                    mdl_validate_take(take, t.canvas, sid, tname.clone())?
+                }
+                tidx += 1u64
+            }
+        }
+        sidx += 1u64
+    }
+    let ids = Set.new<str>()
+    let clip_end: u32 = 0u32
+    let cli: u64 = 0u64
+    while cli < t.clips.len() {
+        let c = t.clips[cli].clone()
+        let a = c.at[0]
+        let b = c.at[1]
+        if c.id.is_empty() || ids.contains_str(c.id) {
+            fail ba_edit.err("duplicate or empty clip ID")
+        }
+        ids.insert(c.id.clone())
+        if !(a == clip_end && a < b && b <= end) {
+            fail ba_edit.err("gap, overlap or empty interval at ${c.id}")
+        }
+        clip_end = b
+        if c.beat is .Some(bid) {
+            match beats.lookup_str(bid.clone()) {
+                .Some(sample) => {
+                    let nearest = ba_edit.time.Rate.nearest_frame(t.rate, sample)?
+                    if !(nearest == a.to_i64()) {
+                        fail ba_edit.err("locked beat ${bid} misses cut ${a}")
+                    }
+                },
+                .None => {
+                    fail ba_edit.err("unknown beat ${bid}")
+                }
+            }
+        }
+        if !c.ramp.is_empty() {
+            let rok = true
+            let first = c.ramp[0]
+            let last = c.ramp[c.ramp.len() - 1u64]
+            if !(first[0] == 0i32 && first[1] == c.source_in) {
+                rok = false
+            }
+            let span_i32 = mdl_u32_to_i32_wrap(b - a)
+            if last[0] != span_i32 {
+                rok = false
+            }
+            let rki: u64 = 1u64
+            while rki < c.ramp.len() {
+                if !(c.ramp[rki - 1u64][0] < c.ramp[rki][0]) {
+                    rok = false
+                }
+                rki += 1u64
+            }
+            if !rok {
+                fail ba_edit.err("invalid retime endpoints or knot order for ${c.id}")
+            }
+        }
+        if c.transition is .Some(tr) {
+            let tok = false
+            if cli > 0u64 {
+                if tr.left <= std.u32.MAX - tr.right {
+                    if tr.left + tr.right >= 2u32 {
+                        tok = true
+                    }
+                }
+            }
+            if !tok {
+                fail ba_edit.err("transition needs two neighbors and at least 2 frames")
+            }
+        }
+        let incoming_right: u32 = if c.transition is .Some(tr) {
+            tr.right
+        } else {
+            0u32
+        }
+        let outgoing_left: u32 = if cli + 1u64 < t.clips.len() {
+            let next_clip = t.clips[cli + 1u64].clone()
+            if next_clip.transition is .Some(tr) {
+                tr.left
+            } else {
+                0u32
+            }
+        } else {
+            0u32
+        }
+        let overlap: u32 = if incoming_right > std.u32.MAX - outgoing_left {
+            std.u32.MAX
+        } else {
+            incoming_right + outgoing_left
+        }
+        if !(overlap <= b - a) {
+            fail ba_edit.err("overlapping transitions at ${c.id}")
+        }
+        let sel_take = Timeline.selected(t, c.shot.clone())?
+        let lo = sel_take.available[0]
+        let hi = sel_take.available[1]
+        let bounds = Timeline.source_bounds(t, cli)?
+        let first_s = bounds[0]
+        let end_s = bounds[1]
+        if !(lo <= first_s && end_s <= hi) {
+            fail ba_edit.err("insufficient handles: ${c.id} reads [${first_s},${end_s}) outside [${lo},${hi})")
+        }
+        cli += 1u64
+    }
+    ba_edit.validate(t)?
+    let notes = Set.new<str>()
+    let ni: u64 = 0u64
+    while ni < t.notes.len() {
+        let n = t.notes[ni]
+        if !(!n.id.is_empty() && !notes.contains_str(n.id) && !n.text.is_empty() && n.rev <= t.revision && mdl_digest(n.take_hash)) {
+            fail ba_edit.err("invalid review note ${n.id}")
+        }
+        notes.insert(n.id.clone())
+        ni += 1u64
+    }
+    ba_edit.mix.validate(t.stems.view_of())?
+}
+
+pub fn Timeline.spans(t: Timeline) -> Vec<Span> fails { ba_edit.Error } {
+    Timeline.validate(t)?
+    let spans = Vec.new<Span>()
+    let ci: u64 = 0u64
+    while ci < t.clips.len() {
+        let c = t.clips[ci].clone()
+        let a = c.at[0]
+        let b = c.at[1]
+        if c.transition is .Some(tr) {
+            spans.push(Span { at: [a - tr.left, a + tr.right], clip: ci, join: true })
+            a += tr.right
+        }
+        if ci + 1u64 < t.clips.len() {
+            let next_clip = t.clips[ci + 1u64].clone()
+            if next_clip.transition is .Some(tr) {
+                b -= tr.left
+            }
+        }
+        while a < b {
+            let seg_end: u32 = if a > std.u32.MAX - 48u32 {
+                b
+            } else {
+                let candidate = a + 48u32
+                if candidate < b { candidate } else { b }
+            }
+            spans.push(Span { at: [a, seg_end], clip: ci, join: false })
+            a = seg_end
+        }
+        ci += 1u64
+    }
+    spans
+}
+
+pub fn Timeline.anchor(t: Timeline, id: str, frame: u32, text: str) -> Note fails { ba_edit.Error } {
+    let lo: u64 = 0u64
+    let hi: u64 = t.clips.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if t.clips[mid].at[1] <= frame {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= t.clips.len() {
+        fail ba_edit.err("note outside cut")
+    }
+    let c = t.clips[lo].clone()
+    let take = Timeline.selected(t, c.shot.clone())?
+    let take_hash = Take.digest(take)?
+    let source_frame = Clip.source_at(c, frame)?
+    Note {
+        id: id.clone(),
+        rev: t.revision,
+        shot: c.shot.clone(),
+        take_hash: take_hash,
+        record_frame: frame,
+        source_frame: source_frame,
+        text: text.clone()
+    }
+}
+
+priv fn mdl_ws_only(s: str) -> bool {
+    for c in s.chars() {
+        let u: u32 = c
+        let ws: bool = match u {
+            0x0009u32 | 0x000au32 | 0x000bu32 | 0x000cu32 | 0x000du32 => true,
+            0x0020u32 | 0x0085u32 | 0x00a0u32 | 0x1680u32 => true,
+            0x2000u32 | 0x2001u32 | 0x2002u32 | 0x2003u32 | 0x2004u32 => true,
+            0x2005u32 | 0x2006u32 | 0x2007u32 | 0x2008u32 | 0x2009u32 => true,
+            0x200au32 | 0x2028u32 | 0x2029u32 | 0x202fu32 | 0x205fu32 => true,
+            0x3000u32 => true,
+            _ => false
+        }
+        if !ws {
+            return false
+        }
+    }
+    true
+}
+
+pub fn valid_id(id: str) fails { ba_edit.Error } {
+    if mdl_ws_only(id) || id.len() > 256u64 {
+        fail ba_edit.err("invalid project ID")
+    }
+    let i: u64 = 0u64
+    while i < id.len() {
+        let b = id.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail ba_edit.err("invalid project ID")
+        }
+        if b == 194u8 && i + 1u64 < id.len() {
+            let nb = id.byte(i + 1u64)
+            if nb >= 128u8 && nb <= 159u8 {
+                fail ba_edit.err("invalid project ID")
+            }
+        }
+        i += 1u64
+    }
+}
+
+// ---- Private helpers ----
+
+priv fn mdl_digest(s: str) -> bool {
+    ba_edit.is_hex64(s)
+}
+
+priv fn mdl_u32_to_i32_wrap(v: u32) -> i32 {
+    if v <= 2147483647u32 {
+        v.to_i32()
+    } else {
+        (v.to_i64() - 4294967296i64).to_i32()
+    }
+}
+
+priv fn mdl_i128_le(a: ba_edit.I128, b: ba_edit.I128) -> bool {
+    match ba_edit.I128.cmp(a, b) {
+        .Greater => false,
+        _ => true
+    }
+}
+
+priv fn mdl_i128_gt(a: ba_edit.I128, b: ba_edit.I128) -> bool {
+    match ba_edit.I128.cmp(a, b) {
+        .Greater => true,
+        _ => false
+    }
+}
+
+priv fn mdl_i128_to_i32(v: ba_edit.I128) -> i32 fails { ba_edit.Error } {
+    let n = ba_edit.I128.to_i64_checked(v)?
+    if n < -2147483648i64 || n > 2147483647i64 {
+        fail ba_edit.err("integer out of range for i32")
+    }
+    n.to_i32()
+}
+
+priv fn mdl_str_or(v: std.json.Value, key: str, def: str) -> str fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        let s = ba_edit.j_as_str(x)?
+        return s
+    }
+    def.clone()
+}
+
+priv fn mdl_u32_or(v: std.json.Value, key: str, def: u32) -> u32 fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        let n = ba_edit.j_as_u32(x)?
+        return n
+    }
+    def
+}
+
+priv fn mdl_i32_or(v: std.json.Value, key: str, def: i32) -> i32 fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        let n = ba_edit.j_as_i32(x)?
+        return n
+    }
+    def
+}
+
+priv fn mdl_u64_or(v: std.json.Value, key: str, def: u64) -> u64 fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        let n = ba_edit.j_as_u64(x)?
+        return n
+    }
+    def
+}
+
+priv fn mdl_opt_u32_pair(v: std.json.Value, key: str) -> Option<[u32; 2]> fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        if ba_edit.j_is_null(x) {
+            return .None
+        }
+        let p = ba_edit.j_as_u32_pair(x)?
+        return .Some(p)
+    }
+    .None
+}
+
+priv fn mdl_strs_to_json(xs: Vec<str>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(ba_edit.j_str(xs[i].clone()))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mdl_strs_field(v: std.json.Value, key: str) -> Vec<str> fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        let xs = ba_edit.j_as_str_arr(x)?
+        return xs
+    }
+    Vec.new<str>()
+}
+
+priv fn mdl_u8_triple_to_json(a: [u8; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(ba_edit.j_u32(a[0].to_u32()))
+    items.push(ba_edit.j_u32(a[1].to_u32()))
+    items.push(ba_edit.j_u32(a[2].to_u32()))
+    ba_edit.j_arr(move items)
+}
+
+priv fn mdl_u8_triple_from_json(v: std.json.Value) -> [u8; 3] fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    if arr.len() != 3u64 {
+        fail ba_edit.err("expected 3-element array")
+    }
+    let out: [u8; 3] = [0u8, 0u8, 0u8]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let n = ba_edit.j_as_u32(arr[i])?
+        if n > 255u32 {
+            fail ba_edit.err("integer out of range for u8")
+        }
+        out[i] = n.to_u8()
+        i += 1u64
+    }
+    out
+}
+
+priv fn mdl_i64_triple_to_json(a: [i64; 3]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(ba_edit.j_i64(a[0]))
+    items.push(ba_edit.j_i64(a[1]))
+    items.push(ba_edit.j_i64(a[2]))
+    ba_edit.j_arr(move items)
+}
+
+priv fn mdl_i64_triple_from_json(v: std.json.Value) -> [i64; 3] fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    if arr.len() != 3u64 {
+        fail ba_edit.err("expected 3-element array")
+    }
+    let a = ba_edit.j_as_i64(arr[0])?
+    let b = ba_edit.j_as_i64(arr[1])?
+    let c = ba_edit.j_as_i64(arr[2])?
+    [a, b, c]
+}
+
+priv fn mdl_opt_i64_triple(v: std.json.Value, key: str) -> Option<[i64; 3]> fails { ba_edit.Error } {
+    if ba_edit.j_get(v, key) is .Some(x) {
+        if ba_edit.j_is_null(x) {
+            return .None
+        }
+        let t = mdl_i64_triple_from_json(x)?
+        return .Some(t)
+    }
+    .None
+}
+
+priv fn mdl_ramp_to_json(list: Vec<[i32; 2]>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        let p = list[i]
+        items.push(ba_edit.j_i32_pair(p))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mdl_ramp_from_json(v: std.json.Value) -> Vec<[i32; 2]> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<[i32; 2]>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let p = ba_edit.j_as_i32_pair(arr[i])?
+        out.push(p)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mdl_events_to_json(xs: Vec<SourceEvent>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(SourceEvent.to_json(xs[i].clone()))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mdl_events_from_json(v: std.json.Value) -> Vec<SourceEvent> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<SourceEvent>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let e = SourceEvent.from_json(arr[i])?
+        out.push(e)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mdl_takes_to_json(m: Map<str, Take>) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(m.len())
+    let ks = m.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let k = ks[i].clone()
+        match m.lookup_str(k.clone()) {
+            .Some(t) => {
+                pairs.push((k.clone(), Take.to_json(t)))
+            },
+            .None => {}
+        }
+        i += 1u64
+    }
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn mdl_takes_from_json(v: std.json.Value) -> Map<str, Take> fails { ba_edit.Error } {
+    let obj = ba_edit.j_as_obj(v)?
+    let m = Map.new<str, Take>()
+    let i: u64 = 0u64
+    while i < obj.len() {
+        let pair = obj[i]
+        let t = Take.from_json(pair.1)?
+        m.insert(pair.0.clone(), move t)
+        i += 1u64
+    }
+    m
+}
+
+priv fn mdl_shots_to_json(m: Map<str, Shot>) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(m.len())
+    let ks = m.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let k = ks[i].clone()
+        match m.lookup_str(k.clone()) {
+            .Some(s) => {
+                pairs.push((k.clone(), Shot.to_json(s)))
+            },
+            .None => {}
+        }
+        i += 1u64
+    }
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn mdl_shots_from_json(v: std.json.Value) -> Map<str, Shot> fails { ba_edit.Error } {
+    let obj = ba_edit.j_as_obj(v)?
+    let m = Map.new<str, Shot>()
+    let i: u64 = 0u64
+    while i < obj.len() {
+        let pair = obj[i]
+        let s = Shot.from_json(pair.1)?
+        m.insert(pair.0.clone(), move s)
+        i += 1u64
+    }
+    m
+}
+
+priv fn mdl_picks_to_json(m: Map<str, str>) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(m.len())
+    let ks = m.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let k = ks[i].clone()
+        match m.lookup_str(k.clone()) {
+            .Some(v) => {
+                pairs.push((k.clone(), ba_edit.j_str(v)))
+            },
+            .None => {
+                pairs.push((k.clone(), ba_edit.j_str("")))
+            }
+        }
+        i += 1u64
+    }
+    ba_edit.j_obj_sorted(move pairs)
+}
+
+priv fn mdl_picks_from_json(v: std.json.Value) -> Map<str, str> fails { ba_edit.Error } {
+    let obj = ba_edit.j_as_obj(v)?
+    let m = Map.new<str, str>()
+    let i: u64 = 0u64
+    while i < obj.len() {
+        let pair = obj[i]
+        let s = ba_edit.j_as_str(pair.1)?
+        m.insert(pair.0.clone(), s)
+        i += 1u64
+    }
+    m
+}
+
+priv fn mdl_chapters_to_json(xs: Vec<Chapter>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(Chapter.to_json(xs[i].clone()))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mdl_chapters_from_json(v: std.json.Value) -> Vec<Chapter> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<Chapter>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let c = Chapter.from_json(arr[i])?
+        out.push(c)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mdl_clips_to_json(xs: Vec<Clip>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(Clip.to_json(xs[i].clone()))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mdl_clips_from_json(v: std.json.Value) -> Vec<Clip> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<Clip>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let c = Clip.from_json(arr[i])?
+        out.push(c)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mdl_notes_to_json(xs: Vec<Note>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(Note.to_json(xs[i].clone()))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mdl_notes_from_json(v: std.json.Value) -> Vec<Note> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<Note>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let n = Note.from_json(arr[i])?
+        out.push(n)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mdl_overlays_to_json(xs: Vec<Overlay>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(Overlay.to_json(xs[i].clone()))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mdl_overlays_from_json(v: std.json.Value) -> Vec<Overlay> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<Overlay>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let o = Overlay.from_json(arr[i])?
+        out.push(o)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mdl_beats_to_json(xs: Vec<ba_edit.time.Beat>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(ba_edit.time.Beat.to_json(xs[i].clone()))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mdl_beats_from_json(v: std.json.Value) -> Vec<ba_edit.time.Beat> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<ba_edit.time.Beat>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let b = ba_edit.time.Beat.from_json(arr[i])?
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mdl_stems_to_json(xs: Vec<ba_edit.mix.Stem>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(ba_edit.mix.Stem.to_json(xs[i].clone()))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mdl_stems_from_json(v: std.json.Value) -> Vec<ba_edit.mix.Stem> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<ba_edit.mix.Stem>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let s = ba_edit.mix.Stem.from_json(arr[i])?
+        out.push(s)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mdl_default_profiles() -> Vec<Profile> {
+    let out = Vec.new<Profile>()
+    out.push(Profile.Sdr)
+    out
+}
+
+priv fn mdl_profiles_to_json(xs: Vec<Profile>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(Profile.to_json(xs[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mdl_profiles_from_json(v: std.json.Value) -> Vec<Profile> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<Profile>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let p = Profile.from_json(arr[i])?
+        out.push(p)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mdl_fx_to_json(xs: Vec<ba_edit.dsp.Fx>) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(ba_edit.dsp.Fx.to_json(xs[i]))
+        i += 1u64
+    }
+    ba_edit.j_arr(move items)
+}
+
+priv fn mdl_fx_from_json(v: std.json.Value) -> Vec<ba_edit.dsp.Fx> fails { ba_edit.Error } {
+    let arr = ba_edit.j_as_arr(v)?
+    let out = Vec.with_capacity<ba_edit.dsp.Fx>(arr.len())
+    let i: u64 = 0u64
+    while i < arr.len() {
+        let f = ba_edit.dsp.Fx.from_json(arr[i])?
+        out.push(f)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mdl_mastering_ok(m: Mastering) -> bool {
+    let gain = m.gain_ratio[0]
+    let scale = m.gain_ratio[1]
+    let ok = scale > 0u32 && gain.to_u64() <= 64u64 * scale.to_u64() && m.ceiling_mdbtp >= -60000i32 && m.ceiling_mdbtp <= -1000i32
+    if ok {
+        if m.true_peak_dbtp is .Some(db) {
+            if !(db >= -60.0f64 && db <= 0.0f64 && m.ceiling_mdbtp == -1000i32) {
+                ok = false
+            }
+        }
+        if m.loudness_lufs is .Some(l) {
+            if !(l >= -60.0f64 && l <= 0.0f64 && gain > 0u32) {
+                ok = false
+            }
+        }
+    }
+    ok
+}
+
+priv fn mdl_event_order_ok(x: SourceEvent, y: SourceEvent) -> bool {
+    if x.source_frame < y.source_frame {
+        return true
+    }
+    if x.source_frame > y.source_frame {
+        return false
+    }
+    if x.sub_frame_ppm < y.sub_frame_ppm {
+        return true
+    }
+    if x.sub_frame_ppm > y.sub_frame_ppm {
+        return false
+    }
+    match std.text.cmp(x.id, y.id) {
+        .Greater => false,
+        _ => true
+    }
+}
+
+priv fn mdl_take_validate_events(take: Take) fails { ba_edit.Error } {
+    let a = take.available[0]
+    let b = take.available[1]
+    let ids = Set.new<str>()
+    let i: u64 = 0u64
+    while i < take.events.len() {
+        let e = take.events[i]
+        if mdl_ws_only(e.id) || mdl_ws_only(e.kind) || ids.contains_str(e.id) {
+            fail ba_edit.err("duplicate or empty event ID or empty kind: ${e.id}")
+        }
+        ids.insert(e.id.clone())
+        if !(a <= e.source_frame && e.source_frame < b && e.sub_frame_ppm < 1000000u32) {
+            fail ba_edit.err("invalid source time for event ${e.id}")
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j + 1u64 < take.events.len() {
+        if !mdl_event_order_ok(take.events[j].clone(), take.events[j + 1u64].clone()) {
+            fail ba_edit.err("take events must be ordered by source_frame, sub_frame_ppm, id")
+        }
+        j += 1u64
+    }
+}
+
+priv fn mdl_validate_take(take: Take, canvas: [u32; 2], id: str, name: str) fails { ba_edit.Error } {
+    mdl_take_validate_events(take) catch {
+        e => fail ba_edit.err_ctx("events in take ${id}/${name}", e)
+    }
+    if take.scene.is_some() != take.scene_hash.is_some() {
+        fail ba_edit.err("unsealed scene reference")
+    }
+    if take.scene_hash is .Some(h) {
+        if !mdl_digest(h) {
+            fail ba_edit.err("unsealed scene reference")
+        }
+    }
+    let a = take.available[0]
+    let b = take.available[1]
+    match take.source {
+        .Reel { index } => {
+            if !mdl_digest(index) {
+                fail ba_edit.err("invalid reel ID")
+            }
+        },
+        .Image { media, asset_hash } => {
+            if media.is_empty() || !mdl_digest(asset_hash) {
+                fail ba_edit.err("unsealed bin image")
+            }
+        },
+        .Solid { .. } => {},
+        .Scene { frozen } => {
+            let size_ok = frozen.size[0] == canvas[0] && frozen.size[1] == canvas[1]
+            if !(size_ok && mdl_digest(frozen.scene) && mdl_digest(frozen.renderer)) {
+                fail ba_edit.err("invalid scene proof")
+            }
+        },
+        .Card { title, blink, .. } => {
+            let tlen = title.len()
+            let tok = tlen > 0u64 && tlen <= 256u64
+            if tok {
+                let bi: u64 = 0u64
+                while bi < tlen {
+                    let ch = title.byte(bi)
+                    if ch < 32u8 || ch > 126u8 {
+                        tok = false
+                    }
+                    bi += 1u64
+                }
+            }
+            if !tok {
+                fail ba_edit.err("card needs printable built-in glyphs")
+            }
+            if blink is .Some(pair) {
+                let x = pair[0]
+                let y = pair[1]
+                if !(a <= x && x < y && y <= b) {
+                    fail ba_edit.err("blink outside take")
+                }
+            }
+        },
+        .Png { .. } => {
+            fail ba_edit.err("unsealed PNG selection")
+        },
+        .Frames { hashes, .. } => {
+            let fok = hashes.len().to_i64() == b.to_i64() - a.to_i64()
+            let hi: u64 = 0u64
+            while hi < hashes.len() {
+                if !mdl_digest(hashes[hi].clone()) {
+                    fok = false
+                }
+                hi += 1u64
+            }
+            if !fok {
+                fail ba_edit.err("unsealed PNG list")
+            }
+        },
+        .Sequence { sha256, .. } => {
+            if !mdl_digest(sha256) {
+                fail ba_edit.err("unsealed sequence")
+            }
+        },
+        .Raster { .. } => {
+            fail ba_edit.err("unsealed raster")
+        },
+        .RasterReel { index } => {
+            if !mdl_digest(index) {
+                fail ba_edit.err("invalid raster index")
+            }
+        }
+    }
+}
+
+priv fn mdl_resolve_clip(t: Timeline, ci: u64, mut out: Vec<ResolvedEvent>) fails { ba_edit.Error } {
+    let clip = t.clips[ci].clone()
+    let take = Timeline.selected(t, clip.shot.clone())?
+    let events = take.events
+    if events.is_empty() {
+        return
+    }
+    let f: u32 = clip.at[0]
+    while f < clip.at[1] {
+        let source = Clip.source_at(clip, f)?
+        let lo: u64 = 0u64
+        let hi: u64 = events.len()
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2u64
+            if events[mid].source_frame < source {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        let j: u64 = lo
+        while j < events.len() && events[j].source_frame == source {
+            let e = events[j]
+            let sample = ba_edit.time.Rate.sample(t.rate, f.to_i64())? + e.sample_offset.to_i64()
+            out.push(ResolvedEvent {
+                clip_id: clip.id.clone(),
+                event_id: e.id.clone(),
+                kind: e.kind.clone(),
+                source_frame: source,
+                record_frame: f,
+                sample: sample
+            })
+            j += 1u64
+        }
+        f += 1u32
+    }
+}

@@ -1,0 +1,1459 @@
+namespace ba_core.t_blend_bridge
+
+// Behavioral tests for ba_core.blend_bridge: deterministic keys, packed
+// BAINST01/BAPCLD02 codecs, .cycles.attr alias mirroring, smooth-by-angle
+// normals, OSL parsing/lowering, fixture loading with EvalCache and
+// save round-trips, plus the reset-default blend cycle.
+
+priv fn tbb_id(n: u32) -> [u8; 16] {
+    let id: [u8; 16] = [0u8; 16]
+    id[0u64] = (n & 0xffu32).to_u8()
+    id[1u64] = ((n >> 8u32) & 0xffu32).to_u8()
+    id[2u64] = ((n >> 16u32) & 0xffu32).to_u8()
+    id[3u64] = ((n >> 24u32) & 0xffu32).to_u8()
+    return id
+}
+
+priv fn tbb_near32(a: f32, b: f32, tol: f32) -> bool {
+    return std.f32.abs(a - b) <= tol
+}
+
+priv fn tbb_patch_u32(mut b: Vec<u8>, at: u64, v: u32) {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let shift: u32 = (i * 8u64).to_u32()
+        b[at + i] = ((v >> shift) & 0xffu32).to_u8()
+        i = i + 1u64
+    }
+}
+
+priv fn tbb_f32_of_le(bytes: [u8], at: u64) -> f32 {
+    return std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+}
+
+priv fn tbb_cleanup(dir: str) needs { std.sys.Fs } {
+    let _ = ba_core.fs_remove_tree(dir)
+}
+
+priv fn tbb_mkdtemp(prefix: str) -> Result<str, ba_core.Error> needs { std.sys.Env, ba_core.CoreOs } {
+    let base = ba_core.path_temp_dir()
+    let full = ba_core.path_join(base, prefix)
+    return ba_core.os_mkdtemp(full)
+}
+
+priv fn tbb_sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    return [a[0u64] - b[0u64], a[1u64] - b[1u64], a[2u64] - b[2u64]]
+}
+
+priv fn tbb_face_normal(positions: [[f32; 3]], tri: [u32; 3]) -> [f32; 3] {
+    let a = positions[tri[0u64].to_u64()]
+    let b = positions[tri[1u64].to_u64()]
+    let c = positions[tri[2u64].to_u64()]
+    let e1 = tbb_sub3(b, a)
+    let e2 = tbb_sub3(c, a)
+    let n: [f32; 3] = [
+        e1[1u64] * e2[2u64] - e1[2u64] * e2[1u64],
+        e1[2u64] * e2[0u64] - e1[0u64] * e2[2u64],
+        e1[0u64] * e2[1u64] - e1[1u64] * e2[0u64],
+    ]
+    let len_sq = n[0u64] * n[0u64] + n[1u64] * n[1u64] + n[2u64] * n[2u64]
+    if len_sq > 0.0f32 {
+        let inv = 1.0f32 / std.f32.sqrt(len_sq)
+        return [n[0u64] * inv, n[1u64] * inv, n[2u64] * inv]
+    }
+    return [0.0f32, 0.0f32, 1.0f32]
+}
+
+priv fn tbb_vec3_near(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
+    return tbb_near32(a[0u64], b[0u64], tol)
+        && tbb_near32(a[1u64], b[1u64], tol)
+        && tbb_near32(a[2u64], b[2u64], tol)
+}
+
+priv fn tbb_cube_mesh() -> ba_scene_graph.Mesh {
+    let mesh = ba_scene_graph.Mesh {}
+    let positions: [[f32; 3]; 8] = [
+        [-1.0f32, -1.0f32, -1.0f32],
+        [1.0f32, -1.0f32, -1.0f32],
+        [1.0f32, 1.0f32, -1.0f32],
+        [-1.0f32, 1.0f32, -1.0f32],
+        [-1.0f32, -1.0f32, 1.0f32],
+        [1.0f32, -1.0f32, 1.0f32],
+        [1.0f32, 1.0f32, 1.0f32],
+        [-1.0f32, 1.0f32, 1.0f32],
+    ]
+    let pi: u64 = 0u64
+    while pi < 8u64 {
+        mesh.positions.push(positions[pi])
+        pi = pi + 1u64
+    }
+    let indices: [[u32; 3]; 12] = [
+        [0u32, 2u32, 1u32],
+        [0u32, 3u32, 2u32],
+        [4u32, 5u32, 6u32],
+        [4u32, 6u32, 7u32],
+        [0u32, 1u32, 5u32],
+        [0u32, 5u32, 4u32],
+        [1u32, 2u32, 6u32],
+        [1u32, 6u32, 5u32],
+        [2u32, 3u32, 7u32],
+        [2u32, 7u32, 6u32],
+        [3u32, 0u32, 4u32],
+        [3u32, 4u32, 7u32],
+    ]
+    let ii: u64 = 0u64
+    while ii < 12u64 {
+        mesh.indices.push(indices[ii])
+        mesh.tri_material.push(0u32)
+        mesh.tri_flags.push(0u8)
+        ii = ii + 1u64
+    }
+    return mesh
+}
+
+priv fn tbb_check_smooth_cube() -> Result<(), ba_core.Error> {
+    let mesh = tbb_cube_mesh()
+    ba_core.blend_bridge.geometry.smooth_by_angle(mut mesh, 30.0f32)?
+    assert mesh.corner_normals
+    assert mesh.positions.len() == 8u64
+    assert mesh.normals.len() == mesh.indices.len() * 3u64
+    assert mesh.tri_flags.len() == mesh.indices.len()
+    let fi: u64 = 0u64
+    while fi < mesh.indices.len() {
+        assert mesh.tri_flags[fi] == 1u8
+        let fnorm = tbb_face_normal(mesh.positions.view_of(), mesh.indices[fi])
+        let k: u64 = 0u64
+        while k < 3u64 {
+            assert tbb_vec3_near(mesh.normals[fi * 3u64 + k], fnorm, 1e-4f32)
+            k = k + 1u64
+        }
+        fi = fi + 1u64
+    }
+
+    let smooth = tbb_cube_mesh()
+    ba_core.blend_bridge.smooth_by_angle(mut smooth, 120.0f32)?
+    assert smooth.normals.len() == 36u64
+    let ci: u64 = 0u64
+    while ci < smooth.normals.len() {
+        let tri = smooth.indices[ci / 3u64]
+        let vi = tri[ci % 3u64].to_u64()
+        let p = smooth.positions[vi]
+        let len = std.f32.sqrt(p[0u64] * p[0u64] + p[1u64] * p[1u64] + p[2u64] * p[2u64])
+        let want: [f32; 3] = [p[0u64] / len, p[1u64] / len, p[2u64] / len]
+        assert tbb_vec3_near(smooth.normals[ci], want, 1e-4f32)
+        ci = ci + 1u64
+    }
+
+    let bad = ba_scene_graph.Mesh {}
+    bad.positions.push([0.0f32, 0.0f32, 0.0f32])
+    bad.positions.push([1.0f32, 0.0f32, 0.0f32])
+    bad.positions.push([0.0f32, 1.0f32, 0.0f32])
+    bad.indices.push([0u32, 1u32, 5u32])
+    bad.tri_material.push(0u32)
+    bad.tri_flags.push(0u8)
+    let bad_res = ba_core.blend_bridge.geometry.smooth_by_angle(mut bad, 30.0f32)
+    assert bad_res.is_err()
+    return .Ok(())
+}
+
+priv fn tbb_attr_ok(
+    attrs: [ba_core.blend_bridge.pointcloud_instances.DecodedAttr],
+    name: str,
+    components: u32,
+    expected_len: u64,
+    first: f32,
+) -> bool {
+    let matched = false
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if attrs[i].name == name {
+            matched = true
+            if attrs[i].components != components {
+                return false
+            }
+            if attrs[i].values_le.len() != expected_len {
+                return false
+            }
+            if expected_len >= 4u64 && std.f32.to_bits(tbb_f32_of_le(attrs[i].values_le, 0u64)) != std.f32.to_bits(first) {
+                return false
+            }
+        }
+        i = i + 1u64
+    }
+    return matched
+}
+
+priv fn tbb_asset_with_prefix(scene: ba_scene_graph.Scene, prefix: [u8]) -> Option<Vec<u8>> {
+    let keys = scene.assets.map.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        match scene.assets.map.get_cloned(keys[i]) {
+            .Some(data) => {
+                if ba_core.bytes_starts_with(data.view_of(), prefix) {
+                    return .Some(data)
+                }
+            }
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+priv fn tbb_material_graph(aliases: [str]) -> ba_scene_graph.MaterialGraph {
+    let nodes = Vec.with_capacity<(u32, ba_scene_graph.ShaderNode)>(aliases.len())
+    let i: u64 = 0u64
+    while i < aliases.len() {
+        let params = Map.new<str, ba_scene_graph.ShaderValue>()
+        params.insert("attribute", ba_scene_graph.ShaderValue.Str(aliases[i].clone()))
+        nodes.push((i.to_u32() + 1u32, ba_scene_graph.ShaderNode {
+            ty: "attribute",
+            params: params,
+        }))
+        i = i + 1u64
+    }
+    return ba_scene_graph.MaterialGraph {
+        nodes: move nodes,
+        links: Vec.new<ba_scene_graph.ShaderLink>(),
+    }
+}
+
+priv fn tbb_node(name: str) -> ba_blend.Node {
+    return ba_blend.Node {
+        old: 100u64,
+        name: name.clone(),
+        idname: "ShaderNodeScript",
+        label: "",
+        node_type: 0i16,
+        identifier: 1i32,
+        flag: 0i32,
+        location: [0.0f32, 0.0f32],
+        width: 140.0f32,
+        height: 100.0f32,
+        custom1: 0i16,
+        custom2: 0i16,
+        custom3: 0.0f32,
+        custom4: 0.0f32,
+        id: 0u64,
+        inputs: Vec.new<ba_blend.Socket>(),
+        outputs: Vec.new<ba_blend.Socket>(),
+        principled: Option<ba_blend.PrincipledBsdf>.None,
+        noise: Option<ba_blend.Noise>.None,
+        wave: Option<ba_blend.Wave>.None,
+        image: Option<ba_blend.ImageTexture>.None,
+        color_ramp: Option<ba_blend.ColorRamp>.None,
+        bump: Option<ba_blend.Bump>.None,
+        mix: Option<ba_blend.Mix>.None,
+        mapping: Option<ba_blend.Mapping>.None,
+        tex_coord: Option<ba_blend.TexCoord>.None,
+    }
+}
+
+priv fn tbb_osl_source(text: str) -> ba_core.blend_bridge.osl.ScriptSource {
+    return ba_core.blend_bridge.osl.ScriptSource.Osl {
+        name: "test.osl",
+        filepath: "",
+        source: text.clone(),
+        bytecode_hash: "",
+        bytecode: "",
+    }
+}
+
+priv fn tbb_check_osl() -> Result<(), ba_core.Error> {
+    let src = "#include \"stdosl.h\"\nfloat sq(float x) { return x * x; }\nshader demo(float Scale = 1.5, int Octaves = 4, color Tint = color(0.8, 0.2, 0.1), point Pos = P, string Mode = \"ggx\", output color Col = 0) { Col = Tint * sq(Scale); }"
+    let sh = match ba_core.blend_bridge.osl.parse_osl(src) {
+        .Ok(v) => v,
+        .Err(_e) => {
+            assert false
+            return .Err(ba_core.err("valid OSL failed to parse"))
+        }
+    }
+    assert sh.kind == "shader"
+    assert sh.name == "demo"
+    assert sh.params.len() == 6u64
+    assert sh.params[0u64].ty == ba_core.blend_bridge.osl.OslType.Float
+    assert sh.params[1u64].ty == ba_core.blend_bridge.osl.OslType.Int
+    assert sh.params[2u64].ty == ba_core.blend_bridge.osl.OslType.Color
+    assert sh.params[3u64].ty == ba_core.blend_bridge.osl.OslType.Point
+    assert sh.params[4u64].ty == ba_core.blend_bridge.osl.OslType.String
+    assert sh.params[5u64].ty == ba_core.blend_bridge.osl.OslType.Color
+    assert sh.params[5u64].is_output
+    match sh.params[0u64].default.clone() {
+        .Float(v) => assert tbb_near32(v, 1.5f32, 1e-5f32)
+        _ => assert false
+    }
+    match sh.params[1u64].default.clone() {
+        .Int(v) => assert v == 4i32
+        _ => assert false
+    }
+    match sh.params[2u64].default.clone() {
+        .Vec3(v) => {
+            assert tbb_near32(v[0u64], 0.8f32, 1e-5f32)
+            assert tbb_near32(v[1u64], 0.2f32, 1e-5f32)
+            assert tbb_near32(v[2u64], 0.1f32, 1e-5f32)
+        }
+        _ => assert false
+    }
+    match sh.params[3u64].default.clone() {
+        .Global(g) => assert g == "P"
+        _ => assert false
+    }
+    match sh.params[4u64].default.clone() {
+        .String(t) => assert t == "ggx"
+        _ => assert false
+    }
+    let sq_opt = sh.helpers.get_view("sq")
+    assert sq_opt is .Some(_)
+    assert sh.body.len() > 0u64
+    let ty_color = ba_core.blend_bridge.osl.OslType.Color
+    assert ty_color.is_vec3()
+    assert ty_color.wire_tag() == 2u32
+    let ty_float = ba_core.blend_bridge.osl.OslType.Float
+    assert !ty_float.is_vec3()
+    assert ty_float.wire_tag() == 0u32
+
+    let bad_res = ba_core.blend_bridge.osl.parse_osl("shader broken(float x = ) { Col = 0; }")
+    match bad_res {
+        .Ok(_v) => assert false
+        .Err(msg) => assert msg.len() > 0u64
+    }
+
+    let checker = "shader checker(float Scale = 4.0, output color Col = 0) { float m = mod(floor(P[0] * Scale) + floor(P[1] * Scale), 2.0); if (m > 0.5) { Col = color(1, 0, 0); } else { Col = color(0, 1, 0); } }"
+    let source = tbb_osl_source(checker)
+    let node = tbb_node("Script")
+    let linked = Set.new<u64>()
+    let graph = ba_scene_graph.MaterialGraph {
+        nodes: Vec.new<(u32, ba_scene_graph.ShaderNode)>(),
+        links: Vec.new<ba_scene_graph.ShaderLink>(),
+    }
+    let next_id: u32 = 1u32
+    let lowered_opt = ba_core.blend_bridge.osl.lower_script_source(
+        source, node, linked, mut graph, mut next_id, false
+    )
+    let .Some(lowered) = lowered_opt else {
+        assert false
+        return .Err(ba_core.err("OSL SVM lowering failed"))
+    }
+    let svm = match lowered.path {
+        .Svm => true
+        .OslRuntime => false
+    }
+    assert svm
+    match lowered.outputs.lookup("Col") {
+        .Some(_v) => {}
+        .None => assert false
+    }
+    assert graph.nodes.len() > 0u64
+    let has_geom = false
+    let ni: u64 = 0u64
+    while ni < graph.nodes.len() {
+        if graph.nodes[ni].1.ty == "geometry" {
+            has_geom = true
+        }
+        ni = ni + 1u64
+    }
+    assert has_geom
+
+    let source2 = tbb_osl_source(checker)
+    let node2 = tbb_node("Script2")
+    let graph2 = ba_scene_graph.MaterialGraph {
+        nodes: Vec.new<(u32, ba_scene_graph.ShaderNode)>(),
+        links: Vec.new<ba_scene_graph.ShaderLink>(),
+    }
+    let next2: u32 = 1u32
+    let runtime_opt = ba_core.blend_bridge.osl.lower_script_source(
+        source2, node2, Set.new<u64>(), mut graph2, mut next2, true
+    )
+    let .Some(runtime_lowered) = runtime_opt else {
+        assert false
+        return .Err(ba_core.err("OSL runtime lowering failed"))
+    }
+    let is_runtime = match runtime_lowered.path {
+        .Svm => false
+        .OslRuntime => true
+    }
+    assert is_runtime
+    let .Some(pair) = runtime_lowered.asset else {
+        assert false
+        return .Err(ba_core.err("missing BAOSL asset"))
+    }
+    let asset_bytes = pair.1
+    assert asset_bytes.len() > 8u64
+    assert ba_core.bytes_starts_with(asset_bytes.view_of(), b"BAOSL001")
+    let has_marker = false
+    let ni2: u64 = 0u64
+    while ni2 < graph2.nodes.len() {
+        if graph2.nodes[ni2].1.ty == "environment_texture" {
+            has_marker = true
+        }
+        ni2 = ni2 + 1u64
+    }
+    assert has_marker
+    return .Ok(())
+}
+
+priv fn tbb_check_keys() -> Result<(), ba_core.Error> {
+    let ns_a: [u8; 16] = [1u8; 16]
+    let ns_b: [u8; 16] = [2u8; 16]
+    let k1 = ba_core.blend_bridge.key(ns_a, b"OB", 7u64)
+    let k2 = ba_core.blend_bridge.key(ns_a, b"OB", 7u64)
+    assert ba_scene_graph.id_eq(k1, k2)
+    assert !ba_scene_graph.id_eq(k1, ba_core.blend_bridge.key(ns_a, b"ME", 7u64))
+    assert !ba_scene_graph.id_eq(k1, ba_core.blend_bridge.key(ns_a, b"MA", 7u64))
+    assert !ba_scene_graph.id_eq(k1, ba_core.blend_bridge.key(ns_b, b"OB", 7u64))
+    assert !ba_scene_graph.id_eq(k1, ba_core.blend_bridge.key(ns_a, b"OB", 8u64))
+    assert !ba_scene_graph.id_eq(k1, [0u8; 16])
+
+    let seen = Set.new<ba_scene_graph.IdKey16>()
+    let i: u64 = 0u64
+    while i < 250u64 {
+        let _ = seen.insert(ba_core.id_key(ba_core.blend_bridge.key(ns_a, b"OB", i)))
+        let _ = seen.insert(ba_core.id_key(ba_core.blend_bridge.key(ns_a, b"ME", i)))
+        let _ = seen.insert(ba_core.id_key(ba_core.blend_bridge.key(ns_a, b"MA", i)))
+        let _ = seen.insert(ba_core.id_key(ba_core.blend_bridge.key(ns_a, b"XX", i)))
+        i = i + 1u64
+    }
+    assert seen.len() == 1000u64
+
+    let s0: [u8; 16] = [0x11u8; 16]
+    let s1: [u8; 16] = [0x12u8; 16]
+    let s2: [u8; 16] = [0x13u8; 16]
+    let sl_a = Vec.with_capacity<[u8; 16]>(2u64)
+    sl_a.push(s0)
+    sl_a.push(s1)
+    let sl_rev = Vec.with_capacity<[u8; 16]>(2u64)
+    sl_rev.push(s1)
+    sl_rev.push(s0)
+    let sl_alt = Vec.with_capacity<[u8; 16]>(2u64)
+    sl_alt.push(s0)
+    sl_alt.push(s2)
+    let sl_empty = Vec.new<[u8; 16]>()
+    let g1 = ba_core.blend_bridge.override_geometry_key(ns_a, 100u64, sl_a.view_of())
+    let g2 = ba_core.blend_bridge.override_geometry_key(ns_a, 100u64, sl_a.view_of())
+    assert ba_scene_graph.id_eq(g1, g2)
+    assert !ba_scene_graph.id_eq(g1, ba_core.blend_bridge.override_geometry_key(ns_a, 101u64, sl_a.view_of()))
+    assert !ba_scene_graph.id_eq(g1, ba_core.blend_bridge.override_geometry_key(ns_a, 100u64, sl_rev.view_of()))
+    assert !ba_scene_graph.id_eq(g1, ba_core.blend_bridge.override_geometry_key(ns_a, 100u64, sl_alt.view_of()))
+    assert !ba_scene_graph.id_eq(g1, ba_core.blend_bridge.override_geometry_key(ns_b, 100u64, sl_a.view_of()))
+    assert !ba_scene_graph.id_eq(g1, ba_core.blend_bridge.override_geometry_key(ns_a, 100u64, sl_empty.view_of()))
+    assert !ba_scene_graph.id_eq(g1, ba_core.blend_bridge.key(ns_a, b"ME", 100u64))
+
+    let seen_g = Set.new<ba_scene_graph.IdKey16>()
+    let gi: u64 = 0u64
+    while gi < 200u64 {
+        let g_a = ba_core.blend_bridge.override_geometry_key(ns_a, gi, sl_a.view_of())
+        let g_b = ba_core.blend_bridge.override_geometry_key(ns_a, gi, sl_rev.view_of())
+        assert !ba_scene_graph.id_eq(g_a, g_b)
+        let _ = seen_g.insert(ba_core.id_key(g_a))
+        let _ = seen_g.insert(ba_core.id_key(g_b))
+        gi = gi + 1u64
+    }
+    assert seen_g.len() == 400u64
+
+    let t: [f32; 12] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32, 12.0f32]
+    let m = ba_core.blend_bridge.matrix(t)
+    assert tbb_near32(m.x_axis.x, 1.0f32, 1e-6f32)
+    assert tbb_near32(m.x_axis.y, 5.0f32, 1e-6f32)
+    assert tbb_near32(m.x_axis.z, 9.0f32, 1e-6f32)
+    assert tbb_near32(m.y_axis.x, 2.0f32, 1e-6f32)
+    assert tbb_near32(m.y_axis.y, 6.0f32, 1e-6f32)
+    assert tbb_near32(m.y_axis.z, 10.0f32, 1e-6f32)
+    assert tbb_near32(m.z_axis.x, 3.0f32, 1e-6f32)
+    assert tbb_near32(m.z_axis.y, 7.0f32, 1e-6f32)
+    assert tbb_near32(m.z_axis.z, 11.0f32, 1e-6f32)
+    assert tbb_near32(m.w_axis.x, 4.0f32, 1e-6f32)
+    assert tbb_near32(m.w_axis.y, 8.0f32, 1e-6f32)
+    assert tbb_near32(m.w_axis.z, 12.0f32, 1e-6f32)
+    assert tbb_near32(m.w_axis.w, 1.0f32, 1e-6f32)
+    return .Ok(())
+}
+
+priv fn tbb_check_world_transform() -> Result<(), ba_core.dom.ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let eng = ba_core.dom.NativeEngine.new()?
+    let obj = eng.create_object("Tx", Option<ba_core.dom.Handle>.None)?
+    eng.set_json(obj, "location", ba_core.j_f32_3([1.5f32, -2.25f32, 3.75f32]))?
+    eng.set_json(obj, "scale", ba_core.j_f32_3([2.0f32, 0.5f32, 4.0f32]))?
+    let blend = eng.document()
+    let objects = blend.objects()
+    assert objects.len() == 1u64
+    let o = objects[0u64]
+    assert o.name == "Tx"
+    let wt = ba_core.blend_bridge.world_transform(o)
+    let i: u64 = 0u64
+    while i < 12u64 {
+        assert std.f32.is_finite(wt[i])
+        i = i + 1u64
+    }
+    assert tbb_near32(wt[0u64], 2.0f32, 1e-5f32)
+    assert tbb_near32(wt[5u64], 0.5f32, 1e-5f32)
+    assert tbb_near32(wt[10u64], 4.0f32, 1e-5f32)
+    assert tbb_near32(wt[3u64], 1.5f32, 1e-5f32)
+    assert tbb_near32(wt[7u64], -2.25f32, 1e-5f32)
+    assert tbb_near32(wt[11u64], 3.75f32, 1e-5f32)
+    let m = ba_core.blend_bridge.matrix(wt)
+    assert tbb_near32(m.x_axis.x, 2.0f32, 1e-5f32)
+    assert tbb_near32(m.y_axis.y, 0.5f32, 1e-5f32)
+    assert tbb_near32(m.z_axis.z, 4.0f32, 1e-5f32)
+    assert tbb_near32(m.w_axis.x, 1.5f32, 1e-5f32)
+    assert tbb_near32(m.w_axis.y, -2.25f32, 1e-5f32)
+    assert tbb_near32(m.w_axis.z, 3.75f32, 1e-5f32)
+    assert tbb_near32(m.w_axis.w, 1.0f32, 1e-5f32)
+    return .Ok(())
+}
+
+test "keys override keys matrix and world transform are deterministic and collision free" {
+    let r1 = tbb_check_keys()
+    match r1 {
+        .Ok(_) => {}
+        .Err(_e) => assert false
+    }
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let r2 = tbb_check_world_transform()
+        match r2 {
+            .Ok(_) => {}
+            .Err(_e) => assert false
+        }
+    }
+}
+
+test "bainst01 binary roundtrip preserves ids transforms attributes and rejects malformed payloads" {
+    let entity = tbb_id(1u32)
+    let geometry = tbb_id(2u32)
+    let transforms = Vec.with_capacity<[f32; 12]>(2u64)
+    transforms.push([1.0f32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 2.0f32, 0.0f32, 20.0f32, 0.0f32, 0.0f32, 3.0f32, 30.0f32])
+    transforms.push([0.0f32, 1.0f32, 0.0f32, -5.0f32, -1.0f32, 0.0f32, 0.0f32, 4.0f32, 0.0f32, 0.0f32, 1.0f32, 6.0f32])
+    let random_ids = Vec.with_capacity<u32>(2u64)
+    random_ids.push(42u32)
+    random_ids.push(7u32)
+    let colors = Vec.with_capacity<[f32; 4]>(2u64)
+    colors.push([0.1f32, 0.2f32, 0.3f32, 0.4f32])
+    colors.push([0.5f32, 0.6f32, 0.7f32, 0.8f32])
+    let velocities = Vec.with_capacity<[f32; 3]>(2u64)
+    velocities.push([1.0f32, 2.0f32, 3.0f32])
+    velocities.push([-1.0f32, -2.0f32, -3.0f32])
+    let weight = Vec.with_capacity<f32>(2u64)
+    weight.push(0.25f32)
+    weight.push(0.75f32)
+    let flow = Vec.with_capacity<f32>(6u64)
+    flow.push(1.0f32)
+    flow.push(2.0f32)
+    flow.push(3.0f32)
+    flow.push(4.0f32)
+    flow.push(5.0f32)
+    flow.push(6.0f32)
+    let attrs = Vec.with_capacity<(str, u32, [f32])>(2u64)
+    attrs.push(("weight", 1u32, weight.view_of()))
+    attrs.push(("flow", 3u32, flow.view_of()))
+    let enc = ba_core.blend_bridge.pointcloud_instances.encode_bainst01(
+        entity,
+        geometry,
+        transforms.view_of(),
+        Option<[u32]>.Some(random_ids.view_of()),
+        Option<[[f32; 4]]>.Some(colors.view_of()),
+        Option<[[f32; 3]]>.Some(velocities.view_of()),
+        attrs.view_of(),
+    )
+    let .Some(bytes) = enc else {
+        assert false
+        return
+    }
+    assert ba_core.bytes_starts_with(bytes.view_of(), b"BAINST01")
+    assert bytes[8u64] == entity[0u64]
+    let dec_opt = ba_core.blend_bridge.pointcloud_instances.decode_bainst01(bytes.view_of())
+    let .Some(decoded) = dec_opt else {
+        assert false
+        return
+    }
+    assert ba_scene_graph.id_eq(decoded.entity, entity)
+    assert ba_scene_graph.id_eq(decoded.geometry, geometry)
+    assert decoded.flags == 15u32
+    assert decoded.count == 2u64
+    assert decoded.transforms_le.len() == 96u64
+    assert tbb_near32(tbb_f32_of_le(decoded.transforms_le, 0u64), 1.0f32, 1e-6f32)
+    assert tbb_near32(tbb_f32_of_le(decoded.transforms_le, 12u64), 10.0f32, 1e-6f32)
+    assert tbb_near32(tbb_f32_of_le(decoded.transforms_le, 48u64), 0.0f32, 1e-6f32)
+    assert tbb_near32(tbb_f32_of_le(decoded.transforms_le, 60u64), -5.0f32, 1e-6f32)
+    match decoded.random_ids_le {
+        .Some(ids) => {
+            assert ids.len() == 8u64
+            assert std.bytes.load_u32_le(ids, 0u64) == 42u32
+            assert std.bytes.load_u32_le(ids, 4u64) == 7u32
+        }
+        .None => assert false
+    }
+    match decoded.colors_le {
+        .Some(cols) => {
+            assert cols.len() == 32u64
+            assert tbb_near32(tbb_f32_of_le(cols, 0u64), 0.1f32, 1e-6f32)
+            assert tbb_near32(tbb_f32_of_le(cols, 28u64), 0.8f32, 1e-6f32)
+        }
+        .None => assert false
+    }
+    match decoded.velocities_le {
+        .Some(vels) => {
+            assert vels.len() == 24u64
+            assert tbb_near32(tbb_f32_of_le(vels, 0u64), 1.0f32, 1e-6f32)
+            assert tbb_near32(tbb_f32_of_le(vels, 20u64), -3.0f32, 1e-6f32)
+        }
+        .None => assert false
+    }
+    assert decoded.attrs.len() == 2u64
+    assert tbb_attr_ok(decoded.attrs.view_of(), "weight", 1u32, 8u64, 0.25f32)
+    assert tbb_attr_ok(decoded.attrs.view_of(), "flow", 3u32, 24u64, 1.0f32)
+
+    let empty_attrs: [(str, u32, [f32])] = []
+    let min_enc = ba_core.blend_bridge.pointcloud_instances.encode_bainst01(
+        entity, geometry, transforms.view_of(), Option<[u32]>.None, Option<[[f32; 4]]>.None, Option<[[f32; 3]]>.None, empty_attrs
+    )
+    let .Some(minimal) = min_enc else {
+        assert false
+        return
+    }
+    let min_dec = ba_core.blend_bridge.pointcloud_instances.decode_bainst01(minimal.view_of())
+    let .Some(md) = min_dec else {
+        assert false
+        return
+    }
+    assert md.flags == 0u32
+    assert md.random_ids_le is .None
+    assert md.colors_le is .None
+    assert md.velocities_le is .None
+    assert md.attrs.len() == 0u64
+
+    let trailing = minimal.clone()
+    trailing.push(0u8)
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bainst01(trailing.view_of()).is_none()
+    let truncated = minimal.clone()
+    let _ = truncated.pop() ?? 0u8
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bainst01(truncated.view_of()).is_none()
+    let unknown = minimal.clone()
+    tbb_patch_u32(mut unknown, 40u64, 16u32)
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bainst01(unknown.view_of()).is_none()
+    let zero_count = minimal.clone()
+    tbb_patch_u32(mut zero_count, 44u64, 0u32)
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bainst01(zero_count.view_of()).is_none()
+    let wrong_magic = minimal.clone()
+    wrong_magic[0u64] = 'X'
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bainst01(wrong_magic.view_of()).is_none()
+
+    let one_attr = Vec.with_capacity<(str, u32, [f32])>(1u64)
+    let w1 = Vec.with_capacity<f32>(1u64)
+    w1.push(1.0f32)
+    one_attr.push(("w", 1u32, w1.view_of()))
+    let t1 = Vec.with_capacity<[f32; 12]>(1u64)
+    t1.push([1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32, 3.0f32])
+    let attr_enc = ba_core.blend_bridge.pointcloud_instances.encode_bainst01(
+        entity, geometry, t1.view_of(), Option<[u32]>.None, Option<[[f32; 4]]>.None, Option<[[f32; 3]]>.None, one_attr.view_of()
+    )
+    let .Some(attr_bytes) = attr_enc else {
+        assert false
+        return
+    }
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bainst01(attr_bytes.view_of()).is_some()
+    let bad_utf8 = attr_bytes.clone()
+    bad_utf8[104u64] = 0xffu8
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bainst01(bad_utf8.view_of()).is_none()
+    let bad_comps = attr_bytes.clone()
+    tbb_patch_u32(mut bad_comps, 105u64, 2u32)
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bainst01(bad_comps.view_of()).is_none()
+    let empty_name = attr_bytes.clone()
+    tbb_patch_u32(mut empty_name, 100u64, 0u32)
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bainst01(empty_name.view_of()).is_none()
+    let nan_val = attr_bytes.clone()
+    tbb_patch_u32(mut nan_val, 109u64, 0x7fc00000u32)
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bainst01(nan_val.view_of()).is_none()
+
+    let neg_transform = Vec.with_capacity<[f32; 12]>(1u64)
+    neg_transform.push([1.0f32, -0.0f32, 0.0f32, -0.0f32, 0.0f32, 1.0f32, -0.0f32, 0.0f32, -0.0f32, 0.0f32, 1.0f32, -0.0f32])
+    let neg_color = Vec.with_capacity<[f32; 4]>(1u64)
+    neg_color.push([-0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let neg_vel = Vec.with_capacity<[f32; 3]>(1u64)
+    neg_vel.push([-0.0f32, 0.0f32, 0.0f32])
+    let neg_w = Vec.with_capacity<f32>(1u64)
+    neg_w.push(-0.0f32)
+    let neg_attrs = Vec.with_capacity<(str, u32, [f32])>(1u64)
+    neg_attrs.push(("w", 1u32, neg_w.view_of()))
+    let nz_enc = ba_core.blend_bridge.pointcloud_instances.encode_bainst01(
+        entity, geometry, neg_transform.view_of(), Option<[u32]>.None, Option<[[f32; 4]]>.Some(neg_color.view_of()), Option<[[f32; 3]]>.Some(neg_vel.view_of()), neg_attrs.view_of()
+    )
+    let .Some(nz_bytes) = nz_enc else {
+        assert false
+        return
+    }
+    let .Some(nz) = ba_core.blend_bridge.pointcloud_instances.decode_bainst01(nz_bytes.view_of()) else {
+        assert false
+        return
+    }
+    let zi: u64 = 0u64
+    while zi < nz.transforms_le.len() / 4u64 {
+        assert std.bytes.load_u32_le(nz.transforms_le, zi * 4u64) != 0x80000000u32
+        zi = zi + 1u64
+    }
+    match nz.colors_le {
+        .Some(cb) => {
+            let k: u64 = 0u64
+            while k < cb.len() / 4u64 {
+                assert std.bytes.load_u32_le(cb, k * 4u64) != 0x80000000u32
+                k = k + 1u64
+            }
+        }
+        .None => assert false
+    }
+    match nz.velocities_le {
+        .Some(vb) => {
+            let k2: u64 = 0u64
+            while k2 < vb.len() / 4u64 {
+                assert std.bytes.load_u32_le(vb, k2 * 4u64) != 0x80000000u32
+                k2 = k2 + 1u64
+            }
+        }
+        .None => assert false
+    }
+    assert tbb_attr_ok(nz.attrs.view_of(), "w", 1u32, 4u64, 0.0f32)
+
+    let zero_transforms = Vec.new<[f32; 12]>()
+    let zero_enc = ba_core.blend_bridge.pointcloud_instances.encode_bainst01(
+        entity, geometry, zero_transforms.view_of(), Option<[u32]>.None, Option<[[f32; 4]]>.None, Option<[[f32; 3]]>.None, empty_attrs
+    )
+    assert zero_enc.is_none()
+    let bad_len_rand = Vec.with_capacity<u32>(1u64)
+    bad_len_rand.push(1u32)
+    let bad_len_enc = ba_core.blend_bridge.pointcloud_instances.encode_bainst01(
+        entity, geometry, transforms.view_of(), Option<[u32]>.Some(bad_len_rand.view_of()), Option<[[f32; 4]]>.None, Option<[[f32; 3]]>.None, empty_attrs
+    )
+    assert bad_len_enc.is_none()
+    let bad_comp_attrs = Vec.with_capacity<(str, u32, [f32])>(1u64)
+    let bad_w = Vec.with_capacity<f32>(2u64)
+    bad_w.push(1.0f32)
+    bad_w.push(2.0f32)
+    bad_comp_attrs.push(("bad", 2u32, bad_w.view_of()))
+    let bad_comp_enc = ba_core.blend_bridge.pointcloud_instances.encode_bainst01(
+        entity, geometry, transforms.view_of(), Option<[u32]>.None, Option<[[f32; 4]]>.None, Option<[[f32; 3]]>.None, bad_comp_attrs.view_of()
+    )
+    assert bad_comp_enc.is_none()
+}
+
+test "bapcld02 split and packed codecs preserve flags points radii velocities and reject malformed payloads" {
+    let entity = tbb_id(3u32)
+    let material = tbb_id(4u32)
+    let positions = Vec.with_capacity<[f32; 3]>(3u64)
+    positions.push([1.0f32, 2.0f32, 3.0f32])
+    positions.push([-0.0f32, 0.0f32, -0.0f32])
+    positions.push([4.0f32, -5.0f32, 6.0f32])
+    let radii = Vec.with_capacity<f32>(3u64)
+    radii.push(0.5f32)
+    radii.push(0.0f32)
+    radii.push(1.5f32)
+    let points = Vec.with_capacity<[f32; 4]>(3u64)
+    points.push([1.0f32, 2.0f32, 3.0f32, 0.5f32])
+    points.push([-0.0f32, 0.0f32, -0.0f32, 0.0f32])
+    points.push([4.0f32, -5.0f32, 6.0f32, 1.5f32])
+    let random = Vec.with_capacity<f32>(3u64)
+    random.push(0.25f32)
+    random.push(-0.0f32)
+    random.push(0.75f32)
+    let velocities = Vec.with_capacity<[f32; 3]>(3u64)
+    velocities.push([-0.0f32, 1.0f32, 2.0f32])
+    velocities.push([3.0f32, -0.0f32, 5.0f32])
+    velocities.push([6.0f32, 7.0f32, -8.0f32])
+    let weight = Vec.with_capacity<f32>(3u64)
+    weight.push(-0.0f32)
+    weight.push(0.5f32)
+    weight.push(1.0f32)
+    let attrs = Vec.with_capacity<(str, u32, [f32])>(1u64)
+    attrs.push(("weight", 1u32, weight.view_of()))
+    let enc = ba_core.blend_bridge.pointcloud_instances.encode_bapcld02(
+        entity,
+        material,
+        false,
+        points.view_of(),
+        Option<[f32]>.Some(random.view_of()),
+        Option<[[f32; 3]]>.Some(velocities.view_of()),
+        attrs.view_of(),
+    )
+    let .Some(bytes) = enc else {
+        assert false
+        return
+    }
+    assert ba_core.bytes_starts_with(bytes.view_of(), b"BAPCLD02")
+    assert bytes[8u64] == entity[0u64]
+    let .Some(decoded) = ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert ba_scene_graph.id_eq(decoded.entity, entity)
+    assert ba_scene_graph.id_eq(decoded.material, material)
+    assert decoded.flags == 6u32
+    assert decoded.count == 3u64
+    assert decoded.points_le.len() == 48u64
+    assert tbb_near32(tbb_f32_of_le(decoded.points_le, 0u64), 1.0f32, 1e-6f32)
+    assert tbb_near32(tbb_f32_of_le(decoded.points_le, 12u64), 0.5f32, 1e-6f32)
+    assert tbb_near32(tbb_f32_of_le(decoded.points_le, 44u64), 1.5f32, 1e-6f32)
+    match decoded.random_le {
+        .Some(rb) => {
+            assert rb.len() == 12u64
+            assert tbb_near32(tbb_f32_of_le(rb, 0u64), 0.25f32, 1e-6f32)
+            assert tbb_near32(tbb_f32_of_le(rb, 8u64), 0.75f32, 1e-6f32)
+        }
+        .None => assert false
+    }
+    match decoded.velocities_le {
+        .Some(vb) => {
+            assert vb.len() == 36u64
+            assert tbb_near32(tbb_f32_of_le(vb, 0u64), 0.0f32, 1e-6f32)
+            assert tbb_near32(tbb_f32_of_le(vb, 12u64), 3.0f32, 1e-6f32)
+            assert tbb_near32(tbb_f32_of_le(vb, 32u64), -8.0f32, 1e-6f32)
+        }
+        .None => assert false
+    }
+    assert tbb_attr_ok(decoded.attrs.view_of(), "weight", 1u32, 12u64, 0.0f32)
+
+    let split = ba_core.blend_bridge.pointcloud_instances.encode_bapcld02_split(
+        entity,
+        material,
+        true,
+        positions.view_of(),
+        radii.view_of(),
+        Option<[f32]>.Some(random.view_of()),
+        Option<[[f32; 3]]>.Some(velocities.view_of()),
+        attrs.view_of(),
+    )
+    let .Some(split_bytes) = split else {
+        assert false
+        return
+    }
+    let .Some(sd) = ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(split_bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert sd.flags == 7u32
+    assert sd.count == 3u64
+    assert sd.points_le.len() == 48u64
+    assert tbb_near32(tbb_f32_of_le(sd.points_le, 0u64), 1.0f32, 1e-6f32)
+    assert tbb_near32(tbb_f32_of_le(sd.points_le, 12u64), 0.5f32, 1e-6f32)
+    assert tbb_near32(tbb_f32_of_le(sd.points_le, 28u64), 0.0f32, 1e-6f32)
+    assert tbb_near32(tbb_f32_of_le(sd.points_le, 44u64), 1.5f32, 1e-6f32)
+    let zi: u64 = 0u64
+    while zi < sd.points_le.len() / 4u64 {
+        assert std.bytes.load_u32_le(sd.points_le, zi * 4u64) != 0x80000000u32
+        zi = zi + 1u64
+    }
+    match sd.velocities_le {
+        .Some(vb) => {
+            let k: u64 = 0u64
+            while k < vb.len() / 4u64 {
+                assert std.bytes.load_u32_le(vb, k * 4u64) != 0x80000000u32
+                k = k + 1u64
+            }
+        }
+        .None => assert false
+    }
+
+    let legacy = Vec.with_capacity<[f32; 4]>(1u64)
+    legacy.push([1.0f32, 2.0f32, 3.0f32, 0.25f32])
+    let r1 = Vec.with_capacity<f32>(1u64)
+    r1.push(0.5f32)
+    let legacy_attrs: [(str, u32, [f32])] = []
+    let leg_enc = ba_core.blend_bridge.pointcloud_instances.encode_bapcld02(
+        entity, material, false, legacy.view_of(), Option<[f32]>.Some(r1.view_of()), Option<[[f32; 3]]>.None, legacy_attrs
+    )
+    let .Some(leg_bytes) = leg_enc else {
+        assert false
+        return
+    }
+    let .Some(lg) = ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(leg_bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert lg.flags == 2u32
+    assert lg.velocities_le is .None
+
+    let trailing = split_bytes.clone()
+    trailing.push(1u8)
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(trailing.view_of()).is_none()
+    let truncated = split_bytes.clone()
+    let _ = truncated.pop() ?? 0u8
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(truncated.view_of()).is_none()
+    let unknown = leg_bytes.clone()
+    tbb_patch_u32(mut unknown, 40u64, 8u32)
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(unknown.view_of()).is_none()
+    let missing_vel = leg_bytes.clone()
+    tbb_patch_u32(mut missing_vel, 40u64, 4u32)
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(missing_vel.view_of()).is_none()
+    let neg_radius = leg_bytes.clone()
+    tbb_patch_u32(mut neg_radius, 60u64, std.f32.to_bits(-1.0f32))
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(neg_radius.view_of()).is_none()
+    let nan_point = leg_bytes.clone()
+    tbb_patch_u32(mut nan_point, 48u64, 0x7fc00000u32)
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(nan_point.view_of()).is_none()
+    let wrong_magic = leg_bytes.clone()
+    wrong_magic[1u64] = 'X'
+    assert ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(wrong_magic.view_of()).is_none()
+
+    let base2 = Vec.with_capacity<[f32; 4]>(2u64)
+    base2.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    base2.push([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let bad_len_vel = Vec.with_capacity<[f32; 3]>(1u64)
+    bad_len_vel.push([0.0f32, 0.0f32, 0.0f32])
+    let empty_attrs: [(str, u32, [f32])] = []
+    let bad_vel_enc = ba_core.blend_bridge.pointcloud_instances.encode_bapcld02(
+        entity, material, false, base2.view_of(), Option<[f32]>.None, Option<[[f32; 3]]>.Some(bad_len_vel.view_of()), empty_attrs
+    )
+    assert bad_vel_enc.is_none()
+    let nan_vel = Vec.with_capacity<[f32; 3]>(2u64)
+    nan_vel.push([std.f32.from_bits(0x7fc00000u32), 0.0f32, 0.0f32])
+    nan_vel.push([0.0f32, 0.0f32, 0.0f32])
+    let nan_vel_enc = ba_core.blend_bridge.pointcloud_instances.encode_bapcld02(
+        entity, material, false, base2.view_of(), Option<[f32]>.None, Option<[[f32; 3]]>.Some(nan_vel.view_of()), empty_attrs
+    )
+    assert nan_vel_enc.is_none()
+    let bad_split_radii = Vec.with_capacity<f32>(1u64)
+    bad_split_radii.push(1.0f32)
+    let bad_split_pos = Vec.with_capacity<[f32; 3]>(2u64)
+    bad_split_pos.push([0.0f32, 0.0f32, 0.0f32])
+    bad_split_pos.push([0.0f32, 0.0f32, 0.0f32])
+    let bad_radii_enc = ba_core.blend_bridge.pointcloud_instances.encode_bapcld02_split(
+        entity, material, false, bad_split_pos.view_of(), bad_split_radii.view_of(), Option<[f32]>.None, Option<[[f32; 3]]>.None, empty_attrs
+    )
+    assert bad_radii_enc.is_none()
+    let neg_split_radii = Vec.with_capacity<f32>(2u64)
+    neg_split_radii.push(-1.0f32)
+    neg_split_radii.push(1.0f32)
+    let neg_split_pos = Vec.with_capacity<[f32; 3]>(2u64)
+    neg_split_pos.push([0.0f32, 0.0f32, 0.0f32])
+    neg_split_pos.push([0.0f32, 0.0f32, 0.0f32])
+    let neg_radii_enc = ba_core.blend_bridge.pointcloud_instances.encode_bapcld02_split(
+        entity, material, false, neg_split_pos.view_of(), neg_split_radii.view_of(), Option<[f32]>.None, Option<[[f32; 3]]>.None, empty_attrs
+    )
+    assert neg_radii_enc.is_none()
+    let split_positions = Vec.with_capacity<[f32; 3]>(2u64)
+    split_positions.push([0.0f32, 0.0f32, 0.0f32])
+    split_positions.push([0.0f32, 0.0f32, 0.0f32])
+    let split_radii = Vec.with_capacity<f32>(2u64)
+    split_radii.push(1.0f32)
+    split_radii.push(1.0f32)
+    let bad_vel1 = Vec.with_capacity<[f32; 3]>(1u64)
+    bad_vel1.push([-1.0f32, 0.0f32, 0.0f32])
+    let bad_conflict = ba_core.blend_bridge.pointcloud_instances.encode_bapcld02_split(
+        entity, material, false, split_positions.view_of(), split_radii.view_of(), Option<[f32]>.None, Option<[[f32; 3]]>.Some(bad_vel1.view_of()), empty_attrs
+    )
+    assert bad_conflict.is_none()
+
+    let big_n: u64 = 257u64
+    let bpos = Vec.with_capacity<[f32; 3]>(big_n)
+    let brad = Vec.with_capacity<f32>(big_n)
+    let bvel = Vec.with_capacity<[f32; 3]>(big_n)
+    let bi: u64 = 0u64
+    while bi < big_n {
+        let f = bi.to_f32()
+        bpos.push([f * 0.5f32, -f, 1.25f32])
+        brad.push(0.25f32)
+        bvel.push([f, -0.0f32, (bi % 5u64).to_f32()])
+        bi = bi + 1u64
+    }
+    brad[big_n - 1u64] = 0.0f32
+    let bweight = Vec.filled<f32>(big_n, 0.5f32)
+    let battrs = Vec.with_capacity<(str, u32, [f32])>(1u64)
+    battrs.push(("weight", 1u32, bweight.view_of()))
+    let big_enc = ba_core.blend_bridge.pointcloud_instances.encode_bapcld02_split(
+        entity,
+        material,
+        true,
+        bpos.view_of(),
+        brad.view_of(),
+        Option<[f32]>.None,
+        Option<[[f32; 3]]>.Some(bvel.view_of()),
+        battrs.view_of(),
+    )
+    let .Some(big_bytes) = big_enc else {
+        assert false
+        return
+    }
+    let .Some(bd) = ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(big_bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert bd.count == big_n
+    assert bd.flags == 5u32
+    assert bd.points_le.len() == big_n * 16u64
+    assert tbb_near32(tbb_f32_of_le(bd.points_le, (big_n - 1u64) * 16u64), (big_n - 1u64).to_f32() * 0.5f32, 1e-4f32)
+    assert tbb_near32(tbb_f32_of_le(bd.points_le, (big_n - 1u64) * 16u64 + 12u64), 0.0f32, 1e-6f32)
+    match bd.velocities_le {
+        .Some(vb) => {
+            assert vb.len() == big_n * 12u64
+            assert tbb_near32(tbb_f32_of_le(vb, (big_n - 1u64) * 12u64 + 8u64), ((big_n - 1u64) % 5u64).to_f32(), 1e-6f32)
+        }
+        .None => assert false
+    }
+    assert tbb_attr_ok(bd.attrs.view_of(), "weight", 1u32, big_n * 4u64, 0.5f32)
+}
+
+priv fn tbb_check_bainst_alias_asset(bytes: [u8], entity_id: [u8; 16], geom_id: [u8; 16]) {
+    let .Some(dec) = ba_core.blend_bridge.pointcloud_instances.decode_bainst01(bytes) else {
+        assert false
+        return
+    }
+    assert ba_scene_graph.id_eq(dec.entity, entity_id)
+    assert ba_scene_graph.id_eq(dec.geometry, geom_id)
+    assert dec.flags == 15u32
+    assert dec.count == 2u64
+    assert dec.transforms_le.len() == 96u64
+    assert tbb_near32(tbb_f32_of_le(dec.transforms_le, 0u64), 1.0f32, 1e-6f32)
+    assert tbb_near32(tbb_f32_of_le(dec.transforms_le, 44u64), 30.0f32, 1e-6f32)
+    assert tbb_attr_ok(dec.attrs.view_of(), "speed", 1u32, 8u64, 1.5f32)
+    assert tbb_attr_ok(dec.attrs.view_of(), ".cycles.attr.speed", 1u32, 8u64, 1.5f32)
+    assert tbb_attr_ok(dec.attrs.view_of(), ".cycles.attr.velocity", 3u32, 24u64, 1.0f32)
+    assert tbb_attr_ok(dec.attrs.view_of(), ".cycles.attr.color", 4u32, 32u64, 0.1f32)
+    match dec.random_ids_le {
+        .Some(ids) => {
+            assert ids.len() == 8u64
+            assert std.bytes.load_u32_le(ids, 0u64) == 42u32
+        }
+        .None => assert false
+    }
+}
+
+test "cycles attr aliases mirror into bainst01 on mesh slots and reused slots paths" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let eng = ba_core.dom.NativeEngine.new()?
+        let ns: [u8; 16] = [0x31u8; 16]
+        let geom_id: [u8; 16] = [0x42u8; 16]
+        let mat = eng.create(ba_core.dom.Kind.Material, "Mat")?
+        let mat_id = ba_core.blend_bridge.key(ns, b"MA", mat.old())
+        let pc = eng.create(ba_core.dom.Kind.PointCloud, "PCInst")?
+        let transforms = Vec.with_capacity<[f32; 12]>(2u64)
+        transforms.push([1.0f32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 2.0f32, 0.0f32, 20.0f32, 0.0f32, 0.0f32, 3.0f32, 30.0f32])
+        transforms.push([0.0f32, 1.0f32, 0.0f32, -5.0f32, -1.0f32, 0.0f32, 0.0f32, 4.0f32, 0.0f32, 0.0f32, 1.0f32, 6.0f32])
+        eng.instance_cloud_upload(pc, "ProtoObj", Option<str>.None, transforms.view_of())?
+        let speed = Vec.with_capacity<f32>(2u64)
+        speed.push(1.5f32)
+        speed.push(2.5f32)
+        eng.pointcloud_set_attribute(pc, "speed", ba_core.dom.MeshAttributeType.Float, ba_core.dom.MeshAttributeValues.Floats(move speed))?
+        let color = Vec.with_capacity<f32>(8u64)
+        color.push(0.1f32)
+        color.push(0.2f32)
+        color.push(0.3f32)
+        color.push(1.0f32)
+        color.push(0.4f32)
+        color.push(0.5f32)
+        color.push(0.6f32)
+        color.push(1.0f32)
+        eng.pointcloud_set_attribute(pc, "color", ba_core.dom.MeshAttributeType.FloatColor, ba_core.dom.MeshAttributeValues.Floats(move color))?
+        let vel = Vec.with_capacity<f32>(6u64)
+        vel.push(1.0f32)
+        vel.push(2.0f32)
+        vel.push(3.0f32)
+        vel.push(4.0f32)
+        vel.push(5.0f32)
+        vel.push(6.0f32)
+        eng.pointcloud_set_attribute(pc, "velocity", ba_core.dom.MeshAttributeType.FloatVector, ba_core.dom.MeshAttributeValues.Floats(move vel))?
+        let rids = Vec.with_capacity<i32>(2u64)
+        rids.push(42i32)
+        rids.push(7i32)
+        eng.pointcloud_set_attribute(pc, "random_id", ba_core.dom.MeshAttributeType.Int, ba_core.dom.MeshAttributeValues.Ints(move rids))?
+        let pc_obj = eng.create_object("PCInstObj", Option<ba_core.dom.Handle>.Some(pc))?
+        let blend = eng.document()
+        let objects = blend.objects()
+        assert objects.len() == 1u64
+        let entity_id = ba_core.blend_bridge.key(ns, b"OB", pc_obj.old())
+
+        let aliases = Vec.with_capacity<str>(4u64)
+        aliases.push(".cycles.attr.speed")
+        aliases.push(".cycles.attr.velocity")
+        aliases.push(".cycles.attr.color")
+        aliases.push(".cycles.attr.radius")
+
+        let scene1 = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+        scene1.materials.insert(ba_core.id_key(mat_id), tbb_material_graph(aliases.view_of()))
+        let ent1 = ba_scene_graph.Entity.new(entity_id)
+        ent1.geometry = geom_id
+        scene1.entities.insert(ba_core.id_key(entity_id), move ent1)
+        let mesh = ba_scene_graph.Mesh {}
+        let slots = Vec.with_capacity<[u8; 16]>(1u64)
+        slots.push(mat_id)
+        mesh.slots = move slots
+        scene1.meshes.insert(ba_core.id_key(geom_id), move mesh)
+        let reused_empty = Map.new<ba_scene_graph.IdKey16, Vec<[u8; 16]>>()
+        ba_core.dom.lift_core(ba_core.blend_bridge.pointcloud_instances.stage(
+            blend, ns, mut scene1, objects.view_of(), reused_empty
+        ))?
+        let a1 = tbb_asset_with_prefix(scene1, b"BAINST01")
+        let .Some(a1_bytes) = a1 else {
+            assert false
+            return
+        }
+        tbb_check_bainst_alias_asset(a1_bytes.view_of(), entity_id, geom_id)
+
+        let scene2 = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+        scene2.materials.insert(ba_core.id_key(mat_id), tbb_material_graph(aliases.view_of()))
+        let ent2 = ba_scene_graph.Entity.new(entity_id)
+        ent2.geometry = geom_id
+        scene2.entities.insert(ba_core.id_key(entity_id), move ent2)
+        let reused = Map.new<ba_scene_graph.IdKey16, Vec<[u8; 16]>>()
+        let rslots = Vec.with_capacity<[u8; 16]>(1u64)
+        rslots.push(mat_id)
+        reused.insert(ba_core.id_key(geom_id), move rslots)
+        ba_core.dom.lift_core(ba_core.blend_bridge.pointcloud_instances.stage(
+            blend, ns, mut scene2, objects.view_of(), reused
+        ))?
+        let a2 = tbb_asset_with_prefix(scene2, b"BAINST01")
+        let .Some(a2_bytes) = a2 else {
+            assert false
+            return
+        }
+        tbb_check_bainst_alias_asset(a2_bytes.view_of(), entity_id, geom_id)
+    }
+}
+
+test "cycles attr aliases mirror into bapcld02 with radius and random attributes" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let eng = ba_core.dom.NativeEngine.new()?
+        let ns: [u8; 16] = [0x32u8; 16]
+        let geom_id: [u8; 16] = [0x43u8; 16]
+        let mat = eng.create(ba_core.dom.Kind.Material, "Mat")?
+        let mat_id = ba_core.blend_bridge.key(ns, b"MA", mat.old())
+        let pc = eng.create(ba_core.dom.Kind.PointCloud, "PCPlain")?
+        let positions = Vec.with_capacity<[f32; 3]>(2u64)
+        positions.push([1.0f32, 2.0f32, 3.0f32])
+        positions.push([4.0f32, 5.0f32, 6.0f32])
+        let radii = Vec.with_capacity<f32>(2u64)
+        radii.push(0.25f32)
+        radii.push(0.75f32)
+        eng.pointcloud_upload_points(pc, positions.view_of(), radii.view_of())?
+        let speed = Vec.with_capacity<f32>(2u64)
+        speed.push(1.5f32)
+        speed.push(2.5f32)
+        eng.pointcloud_set_attribute(pc, "speed", ba_core.dom.MeshAttributeType.Float, ba_core.dom.MeshAttributeValues.Floats(move speed))?
+        let color = Vec.with_capacity<f32>(8u64)
+        color.push(0.1f32)
+        color.push(0.2f32)
+        color.push(0.3f32)
+        color.push(1.0f32)
+        color.push(0.4f32)
+        color.push(0.5f32)
+        color.push(0.6f32)
+        color.push(1.0f32)
+        eng.pointcloud_set_attribute(pc, "color", ba_core.dom.MeshAttributeType.FloatColor, ba_core.dom.MeshAttributeValues.Floats(move color))?
+        let vel = Vec.with_capacity<f32>(6u64)
+        vel.push(1.0f32)
+        vel.push(2.0f32)
+        vel.push(3.0f32)
+        vel.push(4.0f32)
+        vel.push(5.0f32)
+        vel.push(6.0f32)
+        eng.pointcloud_set_attribute(pc, "velocity", ba_core.dom.MeshAttributeType.FloatVector, ba_core.dom.MeshAttributeValues.Floats(move vel))?
+        let random = Vec.with_capacity<f32>(2u64)
+        random.push(0.125f32)
+        random.push(0.875f32)
+        eng.pointcloud_set_attribute(pc, "random", ba_core.dom.MeshAttributeType.Float, ba_core.dom.MeshAttributeValues.Floats(move random))?
+        eng.append_empty_material_slot(pc)?
+        eng.set_material_slot(pc, 0u64, Option<ba_core.dom.Handle>.Some(mat))?
+        let pc_obj = eng.create_object("PCPlainObj", Option<ba_core.dom.Handle>.Some(pc))?
+        let blend = eng.document()
+        let objects = blend.objects()
+        assert objects.len() == 1u64
+        assert objects[0u64].material_slots.len() == 1u64
+        assert objects[0u64].material_slots[0u64].material == mat.old()
+        let entity_id = ba_core.blend_bridge.key(ns, b"OB", pc_obj.old())
+
+        let aliases = Vec.with_capacity<str>(4u64)
+        aliases.push(".cycles.attr.speed")
+        aliases.push(".cycles.attr.velocity")
+        aliases.push(".cycles.attr.color")
+        aliases.push(".cycles.attr.radius")
+        let scene = ba_scene_graph.Scene { resources: ba_scene_graph.Resources.new() }
+        scene.materials.insert(ba_core.id_key(mat_id), tbb_material_graph(aliases.view_of()))
+        let ent = ba_scene_graph.Entity.new(entity_id)
+        ent.geometry = geom_id
+        scene.entities.insert(ba_core.id_key(entity_id), move ent)
+        let reused = Map.new<ba_scene_graph.IdKey16, Vec<[u8; 16]>>()
+        ba_core.dom.lift_core(ba_core.blend_bridge.pointcloud_instances.stage(
+            blend, ns, mut scene, objects.view_of(), reused
+        ))?
+        let asset = tbb_asset_with_prefix(scene, b"BAPCLD02")
+        let .Some(payload) = asset else {
+            assert false
+            return
+        }
+        let .Some(dec) = ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(payload.view_of()) else {
+            assert false
+            return
+        }
+        assert ba_scene_graph.id_eq(dec.entity, entity_id)
+        assert ba_scene_graph.id_eq(dec.material, mat_id)
+        assert dec.flags == 6u32
+        assert dec.count == 2u64
+        assert dec.points_le.len() == 32u64
+        assert tbb_near32(tbb_f32_of_le(dec.points_le, 12u64), 0.25f32, 1e-6f32)
+        assert tbb_near32(tbb_f32_of_le(dec.points_le, 28u64), 0.75f32, 1e-6f32)
+        assert tbb_attr_ok(dec.attrs.view_of(), "speed", 1u32, 8u64, 1.5f32)
+        assert tbb_attr_ok(dec.attrs.view_of(), ".cycles.attr.speed", 1u32, 8u64, 1.5f32)
+        assert tbb_attr_ok(dec.attrs.view_of(), ".cycles.attr.velocity", 3u32, 24u64, 1.0f32)
+        assert tbb_attr_ok(dec.attrs.view_of(), ".cycles.attr.color", 4u32, 32u64, 0.1f32)
+        assert tbb_attr_ok(dec.attrs.view_of(), ".cycles.attr.radius", 1u32, 8u64, 0.25f32)
+    }
+}
+
+test "smooth by angle splits sharp cube edges below threshold and keeps smooth above" {
+    let res = tbb_check_smooth_cube()
+    match res {
+        .Ok(_) => {}
+        .Err(_e) => assert false
+    }
+}
+
+test "osl parser and lowering handle real shader snippets and syntax errors" {
+    let res = tbb_check_osl()
+    match res {
+        .Ok(_) => {}
+        .Err(_e) => assert false
+    }
+}
+
+priv fn tbb_fixture_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let roots = Vec.with_capacity<str>(12u64)
+    match std.sys.Env.var_non_empty("BAKU_FIXTURES_DIR") {
+        .Some(v) => roots.push(v)
+        .None => {}
+    }
+    roots.push("../../crates/ba-core/tests/fixtures")
+    roots.push("../ba-blend/testdata")
+    roots.push("ws-core/ba-blend/testdata")
+    roots.push("../ws-core/ba-blend/testdata")
+    roots.push("blood/ba-blend/testdata")
+    roots.push("crates/ba-core/tests/fixtures")
+    let subs = Vec.with_capacity<str>(4u64)
+    subs.push("")
+    subs.push("eval")
+    subs.push("grease_pencil")
+    subs.push("particles")
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let si: u64 = 0u64
+        while si < subs.len() {
+            let candidate: str = if subs[si].is_empty() {
+                ba_core.path_join(roots[ri], name)
+            } else {
+                ba_core.path_join(ba_core.path_join(roots[ri], subs[si]), name)
+            }
+            match ba_core.fs_exists(candidate) {
+                .Ok(true) => return .Some(candidate)
+                .Ok(false) => {}
+                .Err(_e) => {}
+            }
+            si = si + 1u64
+        }
+        ri = ri + 1u64
+    }
+    return .None
+}
+
+priv fn tbb_check_scene_invariants(snap: ba_scene_graph.Snapshot) -> Result<(u64, u64), ba_core.Error> {
+    let entities = ba_core.scene.entities(snap)
+    assert entities.len() > 0u64
+    let ei: u64 = 0u64
+    while ei < entities.len() {
+        let e = entities[ei]
+        let k: u64 = 0u64
+        while k < 12u64 {
+            assert std.f32.is_finite(e.transform[k])
+            k = k + 1u64
+        }
+        ei = ei + 1u64
+    }
+    let scene = ba_core.scene.rebuild(snap)?
+    let mkeys = scene.meshes.keys_view()
+    let mcount = mkeys.len()
+    let mi: u64 = 0u64
+    while mi < mcount {
+        let .Some(mesh) = scene.meshes.get_cloned(mkeys[mi]) else {
+            return .Err(ba_core.err("missing mesh"))
+        }
+        assert mesh.positions.len() > 0u64
+        assert mesh.indices.len() > 0u64
+        assert mesh.tri_material.len() == mesh.indices.len()
+        assert mesh.tri_flags.len() == mesh.indices.len()
+        assert mesh.normals.len() == 0u64 || mesh.normals.len() == mesh.positions.len() || mesh.normals.len() == mesh.indices.len() * 3u64
+        let pi: u64 = 0u64
+        while pi < mesh.positions.len() {
+            let p = mesh.positions[pi]
+            assert std.f32.is_finite(p[0u64]) && std.f32.is_finite(p[1u64]) && std.f32.is_finite(p[2u64])
+            pi = pi + 1u64
+        }
+        let ti: u64 = 0u64
+        while ti < mesh.indices.len() {
+            let tri = mesh.indices[ti]
+            assert tri[0u64].to_u64() < mesh.positions.len()
+            assert tri[1u64].to_u64() < mesh.positions.len()
+            assert tri[2u64].to_u64() < mesh.positions.len()
+            ti = ti + 1u64
+        }
+        let ni: u64 = 0u64
+        while ni < mesh.normals.len() {
+            let n = mesh.normals[ni]
+            assert std.f32.is_finite(n[0u64]) && std.f32.is_finite(n[1u64]) && std.f32.is_finite(n[2u64])
+            ni = ni + 1u64
+        }
+        mi = mi + 1u64
+    }
+    let akeys = scene.assets.map.keys_view()
+    let ai: u64 = 0u64
+    while ai < akeys.len() {
+        match scene.assets.map.get_cloned(akeys[ai]) {
+            .Some(data) => {
+                let is_inst = ba_core.bytes_starts_with(data.view_of(), b"BAINST01")
+                assert !is_inst || ba_core.blend_bridge.pointcloud_instances.decode_bainst01(data.view_of()).is_some()
+                let is_pc = ba_core.bytes_starts_with(data.view_of(), b"BAPCLD02")
+                assert !is_pc || ba_core.blend_bridge.pointcloud_instances.decode_bapcld02(data.view_of()).is_some()
+            }
+            .None => {}
+        }
+        ai = ai + 1u64
+    }
+    return .Ok((entities.len(), mcount))
+}
+
+priv fn tbb_verify_fixture(path: str, out_path: str) -> Result<(u64, u64), ba_core.Error> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    let bytes = ba_core.fs_read(path)?
+    let raw = match ba_blend.comp_decode_owned(bytes.view_of(), std.u64.MAX) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(ba_core.from_blend(e)),
+    }
+    assert ba_core.bytes_starts_with(raw.view_of(), b"BLENDER")
+    let dir: str = match ba_core.path_parent(path) {
+        .Some(p) => if p.is_empty() { "." } else { p }
+        .None => "."
+    }
+    let cache = ba_core.blend_bridge.EvalCache.new()
+    let copt = Option<ba_core.blend_bridge.EvalCache>.Some(cache)
+    let loaded = ba_core.blend_bridge.load_blend_bytes_cached(
+        raw.view_of(), dir, Option<[u8; 16]>.None, Option<[u8; 16]>.None, mut copt
+    )?
+    let snapshot = loaded.sidecar.original()
+    let root1 = snapshot.root()
+    assert !ba_scene_graph.h_is_null(root1)
+    let counts = tbb_check_scene_invariants(snapshot)?
+    assert counts.0 > 0u64
+    let loaded2 = ba_core.blend_bridge.load_blend_bytes_cached(
+        raw.view_of(), dir, Option<[u8; 16]>.None, Option<[u8; 16]>.None, mut copt
+    )?
+    let root2 = loaded2.sidecar.original().root()
+    assert ba_scene_graph.h_eq(root1, root2)
+    match copt {
+        .Some(c) => {
+            assert c.misses() >= 1u64
+            assert c.hits() >= 1u64
+            assert c.hits() + c.misses() >= 2u64
+        }
+        .None => assert false
+    }
+    let store = ba_core.store.SceneStore.new(snapshot)
+    let rev = loaded.revision
+    ba_core.blend_bridge.save_store_to_blend(store, rev, Option<ba_core.blend_bridge.BlendSidecar>.Some(loaded.sidecar), out_path)?
+    let out_bytes = ba_core.fs_read(out_path)?
+    assert ba_core.bytes_starts_with(out_bytes.view_of(), b"BLENDER")
+    let out_dir: str = match ba_core.path_parent(out_path) {
+        .Some(p) => if p.is_empty() { "." } else { p }
+        .None => "."
+    }
+    let rcache = Option<ba_core.blend_bridge.EvalCache>.None
+    let reloaded = ba_core.blend_bridge.load_blend_bytes_cached(
+        out_bytes.view_of(), out_dir, Option<[u8; 16]>.None, Option<[u8; 16]>.None, mut rcache
+    )?
+    let rcounts = tbb_check_scene_invariants(reloaded.sidecar.original())?
+    assert rcounts.0 == counts.0
+    assert rcounts.1 == counts.1
+    return .Ok(counts)
+}
+
+test "fixtures load with cache consistency and save round trip" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let dir = tbb_mkdtemp("ba-blend-bridge-fix-")?
+        let names = Vec.with_capacity<str>(10u64)
+        names.push("geometry.blend")
+        names.push("instances.blend")
+        names.push("surfaces.blend")
+        names.push("cloth.blend")
+        names.push("eval.blend")
+        names.push("modifier_parity.blend")
+        names.push("gn_parity.blend")
+        names.push("gp_strokes_fills.blend")
+        names.push("emitter_modes.blend")
+        names.push("hair_kink_modes.blend")
+        let found: u64 = 0u64
+        for name in names {
+            match tbb_fixture_path(name) {
+                .Some(path) => {
+                    let out_path = ba_core.path_join(dir, "out_${name}")
+                    let counts = tbb_verify_fixture(path, out_path)?
+                    let needs_mesh = name != "gp_strokes_fills.blend"
+                    assert !needs_mesh || counts.1 > 0u64
+                    found = found + 1u64
+                }
+                .None => {}
+            }
+        }
+        tbb_cleanup(dir)
+        assert found == 0u64 || found == 10u64
+    }
+}
+
+test "reset default encodes loads saves fresh and patched and reloads" {
+    provide { std.sys.Host, ba_core.CoreOs } {
+        let dir = tbb_mkdtemp("ba-blend-bridge-reset-")?
+        let spec = ba_core.dom.ResetSpec.default()
+        assert spec.width == 1920i32
+        assert spec.height == 1080i32
+        assert spec.samples == 16i32
+        assert spec.fps == 24i32
+        assert !spec.factory
+        let bytes: Vec<u8> = spec.encode()?
+        assert ba_core.bytes_starts_with(bytes.view_of(), b"BLENDER")
+        let lcache = Option<ba_core.blend_bridge.EvalCache>.None
+        let loaded = ba_core.blend_bridge.load_blend_bytes_cached(
+            bytes.view_of(), dir, Option<[u8; 16]>.None, Option<[u8; 16]>.None, mut lcache
+        )?
+        let snapshot = loaded.sidecar.original()
+        assert !ba_scene_graph.h_is_null(snapshot.root())
+        let scene = ba_core.scene.rebuild(snapshot)?
+        let store = ba_core.store.SceneStore.new(snapshot)
+        let rev = loaded.revision
+
+        let fresh_path = ba_core.path_join(dir, "reset_fresh.blend")
+        ba_core.blend_bridge.save_store_to_blend(store, rev, Option<ba_core.blend_bridge.BlendSidecar>.None, fresh_path)?
+        let fresh_bytes = ba_core.fs_read(fresh_path)?
+        assert ba_core.bytes_starts_with(fresh_bytes.view_of(), b"BLENDER")
+        let fcache = Option<ba_core.blend_bridge.EvalCache>.None
+        let fresh_loaded = ba_core.blend_bridge.load_blend_bytes_cached(
+            fresh_bytes.view_of(), dir, Option<[u8; 16]>.None, Option<[u8; 16]>.None, mut fcache
+        )?
+        let fresh_scene = ba_core.scene.rebuild(fresh_loaded.sidecar.original())?
+        // WriterScene always emits its default Camera and Light placeholders.
+        assert fresh_scene.entities.len() == scene.entities.len() + 2u64
+        assert fresh_scene.meshes.len() == scene.meshes.len()
+        let fv = fresh_loaded.sidecar.blend()
+        assert fv.header.version == 503u16
+        assert fv.header.large
+        assert fv.header.pointer_size == 8u64
+
+        let patch_path = ba_core.path_join(dir, "reset_patch.blend")
+        ba_core.blend_bridge.save_store_to_blend(store, rev, Option<ba_core.blend_bridge.BlendSidecar>.Some(loaded.sidecar), patch_path)?
+        let patch_bytes = ba_core.fs_read(patch_path)?
+        assert ba_core.bytes_starts_with(patch_bytes.view_of(), b"BLENDER")
+        let pcache = Option<ba_core.blend_bridge.EvalCache>.None
+        let patch_loaded = ba_core.blend_bridge.load_blend_bytes_cached(
+            patch_bytes.view_of(), dir, Option<[u8; 16]>.None, Option<[u8; 16]>.None, mut pcache
+        )?
+        let patch_scene = ba_core.scene.rebuild(patch_loaded.sidecar.original())?
+        assert patch_scene.entities.len() == scene.entities.len()
+        assert patch_scene.meshes.len() == scene.meshes.len()
+        let pv = patch_loaded.sidecar.blend()
+        let scs = pv.ids("SC")
+        assert scs.len() == 1u64
+        let sc = scs[0u64]
+        assert sc.int("r.xsch") == 1920i64
+        assert sc.int("r.ysch") == 1080i64
+        assert sc.int("r.frs_sec") == 24i64
+        tbb_cleanup(dir)
+    }
+}

@@ -1,0 +1,605 @@
+/// OpenEXR v2 container encoder: header emission, offset tables, chunk packing, and codec dispatch.
+namespace ba_core.exr
+
+/// Prepared per-part encoding state.
+priv struct PartPlan {
+    priv header: Header
+    priv channels: Vec<Channel>
+    priv shapes: Vec<LevelShape>
+    priv levels: Vec<Level>
+    priv chunk_count: u64
+    priv compression: Compression
+    priv line_order: LineOrder
+    priv dwa_level: f32
+    priv tiled: bool
+    priv uses_long_names: bool
+}
+
+priv fn add_checked(a: u64, b: u64) -> u64 fails { Error } {
+    match checked_add(a, b) {
+        .Some(v) => v,
+        .None => { fail Error.Overflow },
+    }
+}
+
+/// Copies header channels, sorts them by name, and validates names and sampling.
+priv fn prepare_channels(raw: [Channel]) -> Vec<Channel> fails { Error } {
+    let channels: Vec<Channel> = []
+    for c in raw {
+        channels.push(Channel {
+            name: c.name.clone(),
+            pixel_type: c.pixel_type,
+            p_linear: c.p_linear,
+            x_sampling: c.x_sampling,
+            y_sampling: c.y_sampling,
+        })
+    }
+    if channels.len() == 0u64 { fail Error.InvalidChannel }
+    channels.sort_by { a, b => a.name.cmp(b.name) }
+    let i: u64 = 0u64
+    while i < channels.len() {
+        let c = match channels.get_view(i) {
+            .Some(v) => v,
+            .None => { fail Error.InvalidChannel },
+        }
+        if c.name.is_empty() { fail Error.InvalidChannel }
+        if c.is_subsampled() { fail Error.Unsupported }
+        if i > 0u64 {
+            let prev = match channels.get_view(i - 1u64) {
+                .Some(v) => v,
+                .None => { fail Error.InvalidChannel },
+            }
+            if prev.name == c.name { fail Error.InvalidChannel }
+        }
+        i += 1u64
+    }
+    channels
+}
+
+priv fn check_part_type(t: str, tiled: bool) fails { Error } {
+    if t == "deepscanline" || t == "deeptile" { fail Error.Unsupported }
+    if t == "tiledimage" {
+        if !tiled { fail Error.InvalidAttribute }
+        return
+    }
+    if t == "scanlineimage" {
+        if tiled { fail Error.InvalidAttribute }
+        return
+    }
+    fail Error.InvalidAttribute
+}
+
+/// Verifies that `level` supplies every header channel with exact sample sizes.
+priv fn validate_level_channels(level: Level, channels: [Channel], width: u32, height: u32) fails { Error } {
+    if level.channels.len() != channels.len() { fail Error.InvalidChannel }
+    let pixels = mul_checked(width.to_u64(), height.to_u64())?
+    for c in channels {
+        let expected = mul_checked(pixels, c.pixel_type.byte_size())?
+        let found = false
+        let i: u64 = 0u64
+        while i < level.channels.len() {
+            let lc = match level.channels.get_view(i) {
+                .Some(v) => v,
+                .None => { fail Error.InvalidChannel },
+            }
+            if lc.name == c.name {
+                if lc.pixel_type != c.pixel_type { fail Error.InvalidChannel }
+                if lc.samples.len() != expected { fail Error.InvalidChunk }
+                found = true
+                break
+            }
+            i += 1u64
+        }
+        if !found { fail Error.InvalidChannel }
+    }
+}
+
+priv fn attr_needs_long_names(header: Header) -> bool {
+    for a in header.attributes {
+        if a.name.len() > 31u64 { return true }
+        if Attribute.type_name(a).len() > 31u64 { return true }
+    }
+    if header.name is .Some(n) && n.len() > 31u64 { return true }
+    if header.part_type is .Some(t) && t.len() > 31u64 { return true }
+    false
+}
+
+priv fn validate_attr_names(header: Header, limits: Limits) -> bool fails { Error } {
+    let count: u64 = 0u64
+    let seen: Vec<str> = []
+    for a in header.attributes {
+        if count >= limits.max_attributes.to_u64() {
+            fail Error.LimitExceeded {
+                limit: .Attributes,
+                value: count + 1u64,
+                max: limits.max_attributes.to_u64(),
+            }
+        }
+        count += 1u64
+        if a.name.is_empty() { fail Error.InvalidAttribute }
+        if is_reserved_attribute(a.name) { fail Error.InvalidAttribute }
+        if a.name.len() > limits.max_name_bytes {
+            fail Error.LimitExceeded {
+                limit: .NameBytes,
+                value: a.name.len(),
+                max: limits.max_name_bytes,
+            }
+        }
+        if seen.contains(a.name.clone()) { fail Error.InvalidAttribute }
+        seen.push(a.name.clone())
+        let tn = Attribute.type_name(a)
+        if tn.is_empty() { fail Error.InvalidAttribute }
+        if tn.len() > limits.max_name_bytes {
+            fail Error.LimitExceeded {
+                limit: .NameBytes,
+                value: tn.len(),
+                max: limits.max_name_bytes,
+            }
+        }
+    }
+    attr_needs_long_names(header)
+}
+
+priv fn prepare_part(move part: Part, options: Options, part_index: u64, multipart: bool) -> PartPlan fails { Error } {
+    let limits = Limits.default()
+    let header = part.header
+    let levels_src = part.levels
+    let channels = prepare_channels(header.channels)?
+    if channels.len() > limits.max_channels.to_u64() {
+        fail Error.LimitExceeded {
+            limit: .Channels,
+            value: channels.len(),
+            max: limits.max_channels.to_u64(),
+        }
+    }
+    let uses_long = false
+    for c in channels {
+        if c.name.len() > limits.max_name_bytes {
+            fail Error.LimitExceeded {
+                limit: .NameBytes,
+                value: c.name.len(),
+                max: limits.max_name_bytes,
+            }
+        }
+        if c.name.len() > 31u64 { uses_long = true }
+    }
+
+    let tiled = match header.tiles {
+        .Some(_) => true,
+        .None => false,
+    }
+    let derived_type = if tiled { "tiledimage" } else { "scanlineimage" }
+    match header.part_type.clone() {
+        .Some(t) => {
+            check_part_type(t, tiled)?
+            if multipart && t != derived_type { fail Error.InvalidAttribute }
+        },
+        .None => {
+            if multipart { header.part_type = .Some(derived_type) }
+        },
+    }
+    if multipart && header.name.is_none() {
+        header.name = .Some("part${part_index}")
+    }
+    match header.name.clone() {
+        .Some(n) => {
+            if n.is_empty() { fail Error.InvalidAttribute }
+            if n.len() > limits.max_name_bytes {
+                fail Error.LimitExceeded {
+                    limit: .NameBytes,
+                    value: n.len(),
+                    max: limits.max_name_bytes,
+                }
+            }
+            if n.len() > 31u64 { uses_long = true }
+        },
+        .None => {},
+    }
+    match header.part_type.clone() {
+        .Some(t) => {
+            if t.len() > limits.max_name_bytes {
+                fail Error.LimitExceeded {
+                    limit: .NameBytes,
+                    value: t.len(),
+                    max: limits.max_name_bytes,
+                }
+            }
+            if t.len() > 31u64 { uses_long = true }
+        },
+        .None => {},
+    }
+    if !(header.pixel_aspect_ratio > 0.0f32) || header.pixel_aspect_ratio.is_nan() {
+        fail Error.InvalidAttribute
+    }
+
+    let compression = match options.compression {
+        .Some(v) => v,
+        .None => header.compression,
+    }
+    let line_order = match options.line_order {
+        .Some(v) => v,
+        .None => header.line_order,
+    }
+    let dwa_level = match options.dwa_compression_level {
+        .Some(v) => v,
+        .None => header.dwa_compression_level,
+    }
+    header.compression = compression
+    header.line_order = line_order
+    header.dwa_compression_level = dwa_level
+    header.channels = channels.clone()
+
+    let attr_long = validate_attr_names(header, limits)?
+    if attr_long { uses_long = true }
+
+    let initial_shapes = level_shapes(header, limits)?
+    let count = expected_chunk_count(header, initial_shapes)?
+    if count == 0u64 { fail Error.InvalidChunk }
+    let keep_count = multipart || header.chunk_count.is_some()
+    if keep_count {
+        if count > std.i32.MAX.to_u64() { fail Error.Overflow }
+        header.chunk_count = .Some(count.to_u32())
+    } else {
+        header.chunk_count = .None
+    }
+    let shapes = validate_header(header, limits, multipart)?
+
+    if levels_src.len() != shapes.len() { fail Error.InvalidChunk }
+    let levels: Vec<Level> = []
+    for s in shapes {
+        let picked: Option<Level> = .None
+        let li: u64 = 0u64
+        while li < levels_src.len() {
+            let lv = match levels_src.get_cloned(li) {
+                .Some(v) => v,
+                .None => { fail Error.InvalidChunk },
+            }
+            if lv.level_x == s.level_x && lv.level_y == s.level_y {
+                picked = .Some(lv)
+                break
+            }
+            li += 1u64
+        }
+        let lv = match picked {
+            .Some(v) => v,
+            .None => { fail Error.InvalidChunk },
+        }
+        if lv.width != s.width || lv.height != s.height { fail Error.InvalidChunk }
+        validate_level_channels(lv, channels.view_of(), s.width, s.height)?
+        levels.push(lv)
+    }
+
+    PartPlan {
+        header,
+        channels,
+        shapes,
+        levels,
+        chunk_count: count,
+        compression,
+        line_order,
+        dwa_level,
+        tiled,
+        uses_long_names: uses_long,
+    }
+}
+
+priv fn channel_slot(level: view Level, name: str) -> u64 fails { Error } {
+    let i: u64 = 0u64
+    while i < level.channels.len() {
+        let lc = match level.channels.get_view(i) {
+            .Some(v) => v,
+            .None => { fail Error.InvalidChannel },
+        }
+        if lc.name == name { return i }
+        i += 1u64
+    }
+    fail Error.InvalidChannel
+}
+
+/// Builds the canonical raw block for one scanline block.
+priv fn extract_scanline_block(
+    level: view Level,
+    channels: [Channel],
+    row0: u64,
+    lines: u32,
+    width: u32,
+) -> Vec<u8> fails { Error } {
+    let w = width.to_u64()
+    let rows = lines.to_u64()
+    let nch = channels.len()
+    let total = block_raw_size(channels, width, lines)?
+    let raw: Vec<u8> = Vec.with_capacity<u8>(total)
+    let r: u64 = 0u64
+    while r < rows {
+        let gy = row0 + r
+        let c: u64 = 0u64
+        while c < nch {
+            let ch = channels[c]
+            let slot = channel_slot(level, ch.name)?
+            let lc = match level.channels.get_view(slot) {
+                .Some(v) => v,
+                .None => { fail Error.InvalidChannel },
+            }
+            let bsz = ch.pixel_type.byte_size()
+            let off = mul_checked(mul_checked(gy, w)?, bsz)?
+            let len = mul_checked(w, bsz)?
+            raw.push_bytes(lc.samples.view_range(off, off + len))
+            c += 1u64
+        }
+        r += 1u64
+    }
+    raw
+}
+
+/// Builds the canonical raw block for one tile (zero-filled outside level bounds).
+priv fn extract_tile_block(
+    level: view Level,
+    channels: [Channel],
+    tile_x: u32,
+    tile_y: u32,
+    tile_width: u32,
+    tile_height: u32,
+) -> Vec<u8> fails { Error } {
+    let tw = tile_width.to_u64()
+    let th = tile_height.to_u64()
+    let lw = level.width.to_u64()
+    let lh = level.height.to_u64()
+    let x0 = tile_x.to_u64() * tw
+    let y0 = tile_y.to_u64() * th
+    let copy_w = if x0 >= lw { 0u64 } else {
+        let rem = lw - x0
+        if rem < tw { rem } else { tw }
+    }
+    let copy_h = if y0 >= lh { 0u64 } else {
+        let rem = lh - y0
+        if rem < th { rem } else { th }
+    }
+    let nch = channels.len()
+    let total = block_raw_size(channels, copy_w.to_u32(), copy_h.to_u32())?
+    let raw: Vec<u8> = Vec.with_capacity<u8>(total)
+    let py: u64 = 0u64
+    while py < copy_h {
+        let gy = y0 + py
+        let c: u64 = 0u64
+        while c < nch {
+            let ch = channels[c]
+            let bsz = ch.pixel_type.byte_size()
+            let copy_bytes = mul_checked(copy_w, bsz)?
+            if copy_w > 0u64 {
+                let slot = channel_slot(level, ch.name)?
+                let lc = match level.channels.get_view(slot) {
+                    .Some(v) => v,
+                    .None => { fail Error.InvalidChannel },
+                }
+                let off = mul_checked(mul_checked(gy, lw)? + x0, bsz)?
+                raw.push_bytes(lc.samples.view_range(off, off + copy_bytes))
+            }
+            c += 1u64
+        }
+        py += 1u64
+    }
+    raw
+}
+
+/// Applies the selected codec and the shared raw-fallback rule.
+priv fn compress_block(
+    move raw: Vec<u8>,
+    channels: [Channel],
+    width: u32,
+    height: u32,
+    compression: Compression,
+    dwa_level: f32,
+) -> Vec<u8> fails { Error } {
+    if compression == .Uncompressed { return raw }
+    let raw_size = raw.len()
+    let compressed: Vec<u8> = match compression {
+        .Uncompressed => { fail Error.InvalidChunk },
+        .Rle => rle_compress(raw)?,
+        .Zips | .Zip => zip_compress(raw)?,
+        .Piz => piz_compress(raw)?,
+        .Pxr24 => pxr24_compress(raw, channels, width, height)?,
+        .B44 => b44_compress(raw, channels, width, height, .Standard)?,
+        .B44a => b44_compress(raw, channels, width, height, .Flat)?,
+        .Dwaa | .Dwab => dwa_compress(raw, channels, width, height, dwa_level)?,
+    }
+    if compressed.len() >= raw_size { return raw }
+    compressed
+}
+
+/// Physical chunk order: offset-table entries stay keyed by chunk index.
+priv fn chunk_write_order(
+    line_order: LineOrder,
+    tiles: Option<TileDesc>,
+    shapes: [LevelShape],
+    count: u64,
+) -> Vec<u64> fails { Error } {
+    let order: Vec<u64> = Vec.with_capacity<u64>(count)
+    match line_order {
+        .DecreasingY => {
+            match tiles {
+                .None => {
+                    let i = count
+                    while i > 0u64 {
+                        i -= 1u64
+                        order.push(i)
+                    }
+                },
+                .Some(td) => {
+                    let base: u64 = 0u64
+                    for s in shapes {
+                        let grid = level_grid(s, td)
+                        let ntiles = mul_checked(grid.0, grid.1)?
+                        let ty = grid.1
+                        while ty > 0u64 {
+                            ty -= 1u64
+                            let tx: u64 = 0u64
+                            while tx < grid.0 {
+                                order.push(base + ty * grid.0 + tx)
+                                tx += 1u64
+                            }
+                        }
+                        base += ntiles
+                    }
+                },
+            }
+        },
+        .IncreasingY | .RandomY => {
+            let i: u64 = 0u64
+            while i < count {
+                order.push(i)
+                i += 1u64
+            }
+        },
+    }
+    order
+}
+
+/// Encodes a single-part or multi-part OpenEXR v2 image.
+pub fn encode(image: Image, options: Options) -> Vec<u8> fails { Error } {
+    let limits = Limits.default()
+    let raw_parts = image.parts.clone()
+    if raw_parts.len() == 0u64 { fail Error.Malformed }
+    if raw_parts.len() > limits.max_parts.to_u64() {
+        fail Error.LimitExceeded {
+            limit: .Parts,
+            value: raw_parts.len(),
+            max: limits.max_parts.to_u64(),
+        }
+    }
+    let multipart = raw_parts.len() > 1u64
+    let plans: Vec<PartPlan> = []
+    let names: Vec<str> = []
+    let first_tiled = false
+    let any_long = false
+    let part_count = raw_parts.len()
+    let part_index = part_count
+    while part_index > 0u64 {
+        part_index -= 1u64
+        let part = raw_parts.pop() ?? fail Error.InvalidChunk
+        let plan = prepare_part(move part, options, part_index, multipart)?
+        if part_index == 0u64 { first_tiled = plan.tiled }
+        if plan.uses_long_names { any_long = true }
+        if multipart {
+            let n = match plan.header.name.clone() {
+                .Some(v) => v,
+                .None => { fail Error.MissingAttribute },
+            }
+            if names.contains(n.clone()) { fail Error.InvalidAttribute }
+            names.push(n)
+        }
+        plans.push(plan)
+    }
+    plans.reverse()
+    let single_tiled = !multipart && first_tiled
+
+    let out: Vec<u8> = []
+    write_u32_le(mut out, 0x0131_2f76u32)
+    let flags: u32 = 0u32
+    if single_tiled { flags |= 0x200u32 }
+    if any_long { flags |= 0x400u32 }
+    if multipart { flags |= 0x1000u32 }
+    write_u32_le(mut out, 2u32 | flags)
+
+    for plan in plans {
+        write_header(
+            mut out,
+            plan.header,
+            plan.channels,
+            plan.compression,
+            plan.line_order,
+            plan.dwa_level,
+            plan.tiled,
+            multipart,
+            plan.chunk_count,
+        )?
+    }
+    if multipart { write_u8(mut out, 0u8) }
+
+    let table_starts: Vec<u64> = []
+    for plan in plans {
+        table_starts.push(out.len())
+        let table_bytes = mul_checked(plan.chunk_count, 8u64)?
+        let new_len = add_checked(out.len(), table_bytes)?
+        out.resize_u8(new_len, 0u8)
+    }
+
+    let write_part: u64 = 0u64
+    for plan in plans {
+        let order = chunk_write_order(plan.line_order, plan.header.tiles, plan.shapes, plan.chunk_count)?
+        for ci in order {
+            let pos = locate_chunk(plan.header, plan.shapes, ci)?
+            let raw_size = block_raw_size(plan.channels, pos.block_width, pos.block_height)?
+            if raw_size > limits.max_chunk_bytes {
+                fail Error.LimitExceeded {
+                    limit: .ChunkBytes,
+                    value: raw_size,
+                    max: limits.max_chunk_bytes,
+                }
+            }
+            let raw = if pos.is_tile {
+                let lv = match plan.levels.get_view(pos.level_index) {
+                    .Some(v) => v,
+                    .None => { fail Error.InvalidChunk },
+                }
+                let td = match plan.header.tiles {
+                    .Some(t) => t,
+                    .None => { fail Error.InvalidTile },
+                }
+                extract_tile_block(
+                    lv,
+                    plan.channels,
+                    pos.tile_x,
+                    pos.tile_y,
+                    td.width,
+                    td.height,
+                )?
+            } else {
+                let row0_i = pos.block_y.to_i64() - plan.header.data_window.min_y.to_i64()
+                if row0_i < 0i64 { fail Error.InvalidChunk }
+                let lv = match plan.levels.get_view(pos.level_index) {
+                    .Some(v) => v,
+                    .None => { fail Error.InvalidChunk },
+                }
+                extract_scanline_block(
+                    lv,
+                    plan.channels,
+                    row0_i.to_u64(),
+                    pos.block_height,
+                    pos.block_width,
+                )?
+            }
+            let packed = compress_block(
+                move raw,
+                plan.channels,
+                pos.block_width,
+                pos.block_height,
+                plan.compression,
+                plan.dwa_level,
+            )?
+            if packed.len() > limits.max_chunk_bytes {
+                fail Error.LimitExceeded {
+                    limit: .ChunkBytes,
+                    value: packed.len(),
+                    max: limits.max_chunk_bytes,
+                }
+            }
+            let table_start = table_starts[write_part]
+            let entry_pos = add_checked(table_start, mul_checked(ci, 8u64)?)?
+            let offset = out.len()
+            std.Vec.put_u64_le(mut out, entry_pos, offset)
+            if multipart { write_i32_le(mut out, write_part.to_i32()) }
+            if pos.is_tile {
+                write_i32_le(mut out, pos.tile_x.to_i32())
+                write_i32_le(mut out, pos.tile_y.to_i32())
+                write_i32_le(mut out, pos.level_x.to_i32())
+                write_i32_le(mut out, pos.level_y.to_i32())
+            } else {
+                write_i32_le(mut out, pos.block_y)
+            }
+            write_i32_le(mut out, packed.len().to_i32())
+            write_bytes(mut out, packed)
+        }
+        write_part += 1u64
+    }
+    out
+}

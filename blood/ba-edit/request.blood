@@ -1,0 +1,1296 @@
+namespace ba_edit
+
+// Compact serde adapter for local clients. The typed API is the authority;
+// no argument may change the bound project or execute an arbitrary recipe.
+// Exact port of crates/ba-edit/src/request.rs.
+
+pub const ACTIONS: [str; 21] = [
+    "resolve",
+    "sync",
+    "help",
+    "init",
+    "summary",
+    "project.open",
+    "project.summary",
+    "edit.get",
+    "media.index",
+    "get",
+    "apply",
+    "undo",
+    "redo",
+    "snapshot.save",
+    "snapshot.restore",
+    "snapshot.diff",
+    "deltas",
+    "build",
+    "verify",
+    "sheet",
+    "index"
+]
+
+priv struct req_Request {
+    priv action: str,
+    priv gpu: Option<bool>,
+    priv rev: Option<u64>,
+    priv id: Option<str>,
+    priv args: std.json.Value
+}
+
+priv struct req_View {
+    priv sequence: Option<str>,
+    priv shot: Option<str>,
+    priv range: Option<[u32; 2]>,
+    priv cursor: Option<str>,
+    priv limit: Option<u64>
+}
+
+priv struct req_StemMeter {
+    priv mix: bool,
+    priv meter: bool,
+    priv stem_ids: Vec<str>
+}
+
+priv fn req_empty() -> std.json.Value {
+    let pairs = Vec.new<(str, std.json.Value)>()
+    j_obj(move pairs)
+}
+
+priv fn req_empty_arr() -> std.json.Value {
+    j_arr(Vec.new<std.json.Value>())
+}
+
+priv fn req_is_empty(v: std.json.Value) -> bool {
+    v.is_object() && v.len() == 0u64
+}
+
+priv fn req_is_single_true(v: std.json.Value, key: str) -> bool {
+    if !v.is_object() {
+        return false
+    }
+    if v.len() != 1u64 {
+        return false
+    }
+    if j_get(v, key) is .Some(x) {
+        if x.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    false
+}
+
+priv fn req_set_sorted(v: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value fails { Error } {
+    let pairs = j_as_obj(v)?
+    let out = Vec.with_capacity<(str, std.json.Value)>(pairs.len() + 1u64)
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        if pairs[i].0 != key {
+            out.push((pairs[i].0.clone(), pairs[i].1.clone()))
+        }
+        i += 1u64
+    }
+    out.push((key.clone(), move val))
+    j_obj_sorted(move out)
+}
+
+priv fn req_opt_f64_json(o: Option<f64>) -> std.json.Value {
+    match o {
+        .Some(v) => j_f64(v),
+        .None => j_null()
+    }
+}
+
+priv fn req_opt_u64_json(o: Option<u64>) -> std.json.Value {
+    match o {
+        .Some(v) => j_u64(v),
+        .None => j_null()
+    }
+}
+
+priv fn req_key_is_zero(v: std.json.Value, key: str) -> bool {
+    if j_get(v, key) is .Some(x) {
+        if x.as_u64() is .Some(n) {
+            return n == 0u64
+        }
+        return false
+    }
+    false
+}
+
+priv fn req_key_is_empty_array(v: std.json.Value, key: str) -> bool {
+    if j_get(v, key) is .Some(x) {
+        if x.is_array() {
+            return x.len() == 0u64
+        }
+    }
+    false
+}
+
+priv fn req_i64_arr2(a: i64, b: i64) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(2u64)
+    items.push(j_i64(a))
+    items.push(j_i64(b))
+    j_arr(move items)
+}
+
+priv fn req_i64_arr3(a: i64, b: i64, c: i64) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(3u64)
+    items.push(j_i64(a))
+    items.push(j_i64(b))
+    items.push(j_i64(c))
+    j_arr(move items)
+}
+
+priv fn req_str_list(xs: [str]) -> std.json.Value {
+    let items = Vec.with_capacity<std.json.Value>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        items.push(j_str(xs[i].clone()))
+        i += 1u64
+    }
+    j_arr(move items)
+}
+
+priv fn req_help() -> std.json.Value {
+    let actions = Vec.with_capacity<(str, std.json.Value)>(14u64)
+    actions.push(("init", j_str("args: rate [p,q], canvas [w,h] or timeline")))
+    actions.push(("summary", j_str("project catalog; args?: scene or media ID for provenance")))
+    actions.push(("sync", j_str("register complete disk takes; args?: pick_latest (default false)")))
+    actions.push(("resolve", j_str("shot → verified canonical source; optional source: a previously recorded project-relative .blend to restore")))
+    actions.push(("get", j_str("args?: sequence, range [start,end), cursor, shot, limit; or {audio: path} (alias: wav) for levels; or {mix:true} for cue and master settings; meter:true for stem levels; windows or step_ms for file/mix slices (help mix)")))
+    actions.push(("apply", j_str("rev, id, args: {ops:[...]} (atomic; replay by id)")))
+    actions.push(("undo / redo", j_str("rev, id → new project revision")))
+    actions.push(("snapshot.save / snapshot.restore", j_str("rev, id, args: {name}")))
+    actions.push(("snapshot.diff", j_str("args: name, other? (default current)")))
+    actions.push(("deltas", j_str("args: after (revision), limit?")))
+    actions.push(("build", j_str("rev? → verified masters/current.json; optional args.conform for images + audio (help conform)")))
+    actions.push(("verify", j_str("rev?, stems? → source, rig and fluid freshness, then published movie, AAC and beat checks")))
+    actions.push(("sheet", j_str("rev? → 16-frame contact sheet, cut ±2 and beat strips")))
+    actions.push(("index", j_str("args?: media ID for bin asset or step for master → peaks, keyframes and atlas")))
+    let action_obj = j_obj_sorted(move actions)
+
+    let ops = req_str_list([
+        "media.set",
+        "scene.set",
+        "timeline.add",
+        "timeline.select",
+        "timeline.remove",
+        "take.add",
+        "take.pick",
+        "clip.set",
+        "clip.remove",
+        "overlay.set",
+        "overlay.remove",
+        "slip",
+        "roll",
+        "beatcut",
+        "beat_grid",
+        "beat.set",
+        "chapter.set",
+        "stem.set",
+        "stem.remove",
+        "audio.set",
+        "grade.set",
+        "mastering.set",
+        "profiles.set",
+        "note.add"
+    ])
+
+    let op1 = Vec.new<(str, std.json.Value)>()
+    op1.push(("op", j_str("take.add")))
+    op1.push(("shot", j_str("open")))
+    op1.push(("take", j_str("a")))
+    let src_pairs = Vec.new<(str, std.json.Value)>()
+    src_pairs.push(("kind", j_str("card")))
+    src_pairs.push(("title", j_str("BAKU")))
+    src_pairs.push(("ink", req_i64_arr3(255i64, 255i64, 255i64)))
+    src_pairs.push(("background", req_i64_arr3(8i64, 9i64, 10i64)))
+    src_pairs.push(("blink", req_i64_arr2(14i64, 18i64)))
+    let src = j_obj_sorted(move src_pairs)
+    let media_pairs = Vec.new<(str, std.json.Value)>()
+    media_pairs.push(("available", j_u32_pair([0u32, 24u32])))
+    media_pairs.push(("source", src))
+    let media = j_obj_sorted(move media_pairs)
+    op1.push(("media", media))
+    let ex_op1 = j_obj_sorted(move op1)
+
+    let op2_clip = Vec.new<(str, std.json.Value)>()
+    op2_clip.push(("id", j_str("c1")))
+    op2_clip.push(("shot", j_str("open")))
+    op2_clip.push(("at", j_u32_pair([0u32, 24u32])))
+    let clip2 = j_obj_sorted(move op2_clip)
+    let op2 = Vec.new<(str, std.json.Value)>()
+    op2.push(("op", j_str("clip.set")))
+    op2.push(("clip", clip2))
+    let ex_op2 = j_obj_sorted(move op2)
+
+    let ops_arr = Vec.with_capacity<std.json.Value>(2u64)
+    ops_arr.push(ex_op1)
+    ops_arr.push(ex_op2)
+    let args_pairs = Vec.new<(str, std.json.Value)>()
+    args_pairs.push(("ops", j_arr(move ops_arr)))
+    let example_args = j_obj_sorted(move args_pairs)
+
+    let ex_pairs = Vec.new<(str, std.json.Value)>()
+    ex_pairs.push(("action", j_str("apply")))
+    ex_pairs.push(("rev", j_u64(0u64)))
+    ex_pairs.push(("id", j_str("slate")))
+    ex_pairs.push(("args", example_args))
+    let example = j_obj_sorted(move ex_pairs)
+
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("schema", j_str(PROJECT_SCHEMA.clone())))
+    pairs.push(("help", j_str("args: {op} gives one operation example; all paths are relative to project.json")))
+    pairs.push(("actions", action_obj))
+    pairs.push(("ops", ops))
+    pairs.push(("example", example))
+    j_obj_sorted(move pairs)
+}
+
+priv fn req_with_op(move pairs: Vec<(str, std.json.Value)>, op: str) -> std.json.Value {
+    pairs.push(("op", j_str(op.clone())))
+    j_obj_sorted(move pairs)
+}
+
+priv fn req_operation_example(op: str) -> std.json.Value fails { Error } {
+    if op == "media.set" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("id", j_str("voice")))
+        pairs.push(("kind", j_str("dialogue")))
+        pairs.push(("path", j_str("inputs/voice.wav")))
+        return req_with_op(move pairs, op)
+    }
+    if op == "scene.set" {
+        let settings = Vec.new<(str, std.json.Value)>()
+        settings.push(("canvas", j_u32_pair([1920u32, 1080u32])))
+        settings.push(("samples", j_u64(64u64)))
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("id", j_str("stage")))
+        pairs.push(("path", j_str("shots/stage.blend")))
+        pairs.push(("scene", j_str("Scene")))
+        pairs.push(("camera", j_str("Camera")))
+        pairs.push(("available", j_u32_pair([1u32, 97u32])))
+        pairs.push(("settings", j_obj_sorted(move settings)))
+        pairs.push(("dependencies", req_empty_arr()))
+        return req_with_op(move pairs, op)
+    }
+    if op == "timeline.add" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("id", j_str("phone-cut")))
+        pairs.push(("copy_from", j_str("main")))
+        return req_with_op(move pairs, op)
+    }
+    if op == "timeline.select" || op == "timeline.remove" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("id", j_str("phone-cut")))
+        return req_with_op(move pairs, op)
+    }
+    if op == "take.add" {
+        let src = Vec.new<(str, std.json.Value)>()
+        src.push(("kind", j_str("sequence")))
+        src.push(("directory", j_str("renders/v2")))
+        let media = Vec.new<(str, std.json.Value)>()
+        media.push(("scene", j_str("stage")))
+        media.push(("available", j_u32_pair([1u32, 97u32])))
+        media.push(("source", j_obj_sorted(move src)))
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("shot", j_str("intro")))
+        pairs.push(("take", j_str("v2")))
+        pairs.push(("media", j_obj_sorted(move media)))
+        return req_with_op(move pairs, op)
+    }
+    if op == "take.pick" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("shot", j_str("intro")))
+        pairs.push(("take", j_str("v2")))
+        return req_with_op(move pairs, op)
+    }
+    if op == "clip.set" {
+        let ramp_items = Vec.with_capacity<std.json.Value>(4u64)
+        ramp_items.push(j_u32_pair([0u32, 12u32]))
+        ramp_items.push(j_u32_pair([16u32, 20u32]))
+        ramp_items.push(j_u32_pair([32u32, 36u32]))
+        ramp_items.push(j_u32_pair([48u32, 60u32]))
+        let clip = Vec.new<(str, std.json.Value)>()
+        clip.push(("id", j_str("c1")))
+        clip.push(("shot", j_str("intro")))
+        clip.push(("at", j_u32_pair([0u32, 48u32])))
+        clip.push(("source_in", j_u32(12u32)))
+        clip.push(("ramp", j_arr(move ramp_items)))
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("clip", j_obj_sorted(move clip)))
+        return req_with_op(move pairs, op)
+    }
+    if op == "clip.remove" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("clip", j_str("c1")))
+        return req_with_op(move pairs, op)
+    }
+    if op == "overlay.set" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("id", j_str("url-card")))
+        pairs.push(("at", j_u32_pair([1410u32, 1560u32])))
+        pairs.push(("path", j_str("cards/darkline-url.png")))
+        pairs.push(("fade_in", j_u32(6u32)))
+        pairs.push(("fade_out", j_u32(6u32)))
+        pairs.push(("z", j_i32(10i32)))
+        return req_with_op(move pairs, op)
+    }
+    if op == "overlay.remove" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("id", j_str("url-card")))
+        return req_with_op(move pairs, op)
+    }
+    if op == "slip" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("clip", j_str("c1")))
+        pairs.push(("delta", j_i32(2i32)))
+        return req_with_op(move pairs, op)
+    }
+    if op == "roll" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("right", j_str("c2")))
+        pairs.push(("delta", j_i32(-2i32)))
+        return req_with_op(move pairs, op)
+    }
+    if op == "beatcut" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("right", j_str("c2")))
+        pairs.push(("beat", j_str("b2.1")))
+        return req_with_op(move pairs, op)
+    }
+    if op == "beat_grid" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("start", j_u64(0u64)))
+        pairs.push(("bpm", j_u32_pair([120u32, 1u32])))
+        pairs.push(("beats_per_bar", j_u32(4u32)))
+        pairs.push(("count", j_u32(8u32)))
+        return req_with_op(move pairs, op)
+    }
+    if op == "beat.set" {
+        let beat = Vec.new<(str, std.json.Value)>()
+        beat.push(("id", j_str("b1.1")))
+        beat.push(("sample", j_i64(60043i64)))
+        let beats = Vec.with_capacity<std.json.Value>(1u64)
+        beats.push(j_obj_sorted(move beat))
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("beats", j_arr(move beats)))
+        return req_with_op(move pairs, op)
+    }
+    if op == "chapter.set" {
+        let chapter = Vec.new<(str, std.json.Value)>()
+        chapter.push(("id", j_str("start")))
+        chapter.push(("at", j_u32_pair([0u32, 48u32])))
+        chapter.push(("contract_frames", j_u32(48u32)))
+        let chapters = Vec.with_capacity<std.json.Value>(1u64)
+        chapters.push(j_obj_sorted(move chapter))
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("chapters", j_arr(move chapters)))
+        return req_with_op(move pairs, op)
+    }
+    if op == "stem.set" {
+        let duck = Vec.new<(str, std.json.Value)>()
+        duck.push(("key", j_str("vo")))
+        duck.push(("duck_db", j_i32(-18i32)))
+        duck.push(("hold_ms", j_u32(80u32)))
+        let stem = Vec.new<(str, std.json.Value)>()
+        stem.push(("id", j_str("bed")))
+        stem.push(("source", j_str("music.wav")))
+        stem.push(("role", j_str("music")))
+        stem.push(("at", j_i64(0i64)))
+        stem.push(("source_in", j_i64(0i64)))
+        stem.push(("samples", j_u64(96000u64)))
+        stem.push(("gain_db", j_i32(-3i32)))
+        stem.push(("fade_out_ms", j_u32(12u32)))
+        stem.push(("duck", j_obj_sorted(move duck)))
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("stem", j_obj_sorted(move stem)))
+        return req_with_op(move pairs, op)
+    }
+    if op == "stem.remove" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("stem", j_str("line")))
+        return req_with_op(move pairs, op)
+    }
+    if op == "audio.set" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("stem", j_str("line")))
+        pairs.push(("gain_ratio", j_u32_pair([6u32, 5u32])))
+        return req_with_op(move pairs, op)
+    }
+    if op == "grade.set" {
+        let grade = Vec.new<(str, std.json.Value)>()
+        grade.push(("exposure_milli_ev", j_i32(500i32)))
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("grade", j_obj_sorted(move grade)))
+        return req_with_op(move pairs, op)
+    }
+    if op == "mastering.set" {
+        let mastering = Vec.new<(str, std.json.Value)>()
+        mastering.push(("loudness_lufs", j_i64(-16i64)))
+        mastering.push(("true_peak_dbtp", j_f64(-1.5f64)))
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("mastering", j_obj_sorted(move mastering)))
+        return req_with_op(move pairs, op)
+    }
+    if op == "profiles.set" {
+        let profiles = req_str_list(["sdr", "hdr10", "phone", "web"])
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("profiles", profiles))
+        return req_with_op(move pairs, op)
+    }
+    if op == "note.add" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("id", j_str("note-1")))
+        pairs.push(("record_frame", j_u32(12u32)))
+        pairs.push(("text", j_str("Check this cut.")))
+        return req_with_op(move pairs, op)
+    }
+    fail err("unknown edit operation ${op}")
+}
+
+priv fn req_operation(op: str) -> std.json.Value fails { Error } {
+    if op == "build" || op == "verify" || op == "sheet" || op == "get" || op == "summary" || op == "init" || op == "apply" || op == "sync" {
+        let h = req_help()
+        let actions = j_req(h, "actions")?
+        let description = j_req(actions, op)?
+        let suffix: str = if op == "apply" {
+            " --rev 1 --id mix1 --ops '[{\"op\":\"mastering.set\",\"mastering\":{\"loudness_lufs\":-16,\"true_peak_dbtp\":-1.5}}]'"
+        } else {
+            ""
+        }
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("action", j_str(op.clone())))
+        pairs.push(("description", description))
+        pairs.push(("example", j_str("ba edit ${op} --project reel${suffix}")))
+        return j_obj_sorted(move pairs)
+    }
+    if op == "mix" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("mix", j_str(MIX_HELP.clone())))
+        return j_obj_sorted(move pairs)
+    }
+    if op == "conform" {
+        let c1 = Vec.new<(str, std.json.Value)>()
+        c1.push(("images", j_str("frames/*.png")))
+        c1.push(("range", j_u32_pair([1u32, 121u32])))
+        c1.push(("frames_per_image", j_u32(2u32)))
+        c1.push(("hold_frames", j_u32(4u32)))
+        let c2 = Vec.new<(str, std.json.Value)>()
+        c2.push(("still", j_str("card.png")))
+        c2.push(("duration", j_u32(24u32)))
+        let clips = Vec.with_capacity<std.json.Value>(2u64)
+        clips.push(j_obj_sorted(move c1))
+        clips.push(j_obj_sorted(move c2))
+        let audio = Vec.new<(str, std.json.Value)>()
+        audio.push(("path", j_str("track.wav")))
+        audio.push(("trim_start", j_f64(0.5f64)))
+        audio.push(("trim_end", j_i64(11i64)))
+        audio.push(("fade_out_ms", j_u32(25u32)))
+        audio.push(("pad_to_video", j_bool(true)))
+        let example = Vec.new<(str, std.json.Value)>()
+        example.push(("clips", j_arr(move clips)))
+        example.push(("audio", j_obj_sorted(move audio)))
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("example", j_obj_sorted(move example)))
+        pairs.push(("clips", j_str("Project-relative PNG, EXR, WebP or JPEG directory, filename glob (* ?), file or ordered path array (duplicates OK). Numeric last digits then name; range [first,end) requires every number once. hold_frames adds frames to a sequence; for still it is total duration. duration sets total frames. Top-level hold_until_audio_end extends the last frame through the trimmed audio.")))
+        pairs.push(("audio", j_str("WAV/MP3/M4A/AAC/FLAC/Ogg Vorbis; [trim_start,trim_end) in seconds, linear fade before silence. Crops to picture; pad_to_video defaults true, false rejects a short source.")))
+        pairs.push(("build", j_str("ba edit conform --project reel --args @cut.json (defaults 1920x1080, 24/1). Same as build with args.conform. For changed inputs pass --rev N. build alone reuses pinned inputs.")))
+        return j_obj_sorted(move pairs)
+    }
+    let example = req_operation_example(op)?
+    if op == "stem.set" || op == "mastering.set" {
+        let pairs = Vec.new<(str, std.json.Value)>()
+        pairs.push(("example", example))
+        pairs.push(("mix", j_str(MIX_HELP.clone())))
+        return j_obj_sorted(move pairs)
+    }
+    let pairs = Vec.new<(str, std.json.Value)>()
+    pairs.push(("example", example))
+    j_obj_sorted(move pairs)
+}
+
+priv fn req_parse_request(input: std.json.Value) -> req_Request fails { Error } {
+    j_deny_unknown(input, ["action", "gpu", "rev", "id", "args"], "request")?
+    let action = j_req_str(input, "action")?
+    let gpu = j_opt_bool(input, "gpu")?
+    let rev = j_opt_u64(input, "rev")?
+    let id = j_opt_str(input, "id")?
+    let args: std.json.Value = if j_has(input, "args") {
+        j_req(input, "args")?
+    } else {
+        req_empty()
+    }
+    req_Request {
+        action: action,
+        gpu: gpu,
+        rev: rev,
+        id: id,
+        args: args
+    }
+}
+
+priv fn req_parse_view(v: std.json.Value) -> req_View fails { Error } {
+    j_deny_unknown(v, ["sequence", "shot", "range", "cursor", "limit"], "view")?
+    let sequence = j_opt_str(v, "sequence")?
+    let shot = j_opt_str(v, "shot")?
+    let range: Option<[u32; 2]> = if j_get(v, "range") is .Some(rv) {
+        if j_is_null(rv) {
+            .None
+        } else {
+            .Some(j_as_u32_pair(rv)?)
+        }
+    } else {
+        .None
+    }
+    let cursor = j_opt_str(v, "cursor")?
+    let limit = j_opt_u64(v, "limit")?
+    req_View {
+        sequence: sequence,
+        shot: shot,
+        range: range,
+        cursor: cursor,
+        limit: limit
+    }
+}
+
+priv fn req_parse_inspection(args: std.json.Value) -> (str, bool) fails { Error } {
+    j_deny_unknown(args, ["wav", "audio", "analyze"], "inspection")?
+    let has_w = j_has(args, "wav")
+    let has_a = j_has(args, "audio")
+    if has_w && has_a {
+        fail err("duplicate field wav")
+    }
+    let path: str = ""
+    if has_w {
+        let v = j_req(args, "wav")?
+        path = j_as_str(v)?
+    } else if has_a {
+        let v = j_req(args, "audio")?
+        path = j_as_str(v)?
+    } else {
+        fail err("missing field wav")
+    }
+    let analyze: bool = if j_get(args, "analyze") is .Some(av) {
+        j_as_bool(av)?
+    } else {
+        true
+    }
+    (path, analyze)
+}
+
+priv fn req_parse_stem_meter(args: std.json.Value) -> req_StemMeter fails { Error } {
+    j_deny_unknown(args, ["mix", "meter", "stem_ids"], "stem meter")?
+    let mix = j_req_bool(args, "mix")?
+    let meter = j_req_bool(args, "meter")?
+    let ids: Vec<str> = if j_get(args, "stem_ids") is .Some(sv) {
+        j_as_str_arr(sv)?
+    } else {
+        Vec.new<str>()
+    }
+    req_StemMeter { mix: mix, meter: meter, stem_ids: ids }
+}
+
+priv fn req_parse_batch_ops(args: std.json.Value) -> Vec<Op> fails { Error } {
+    j_deny_unknown(args, ["ops"], "batch")?
+    let ops_val = j_req(args, "ops")?
+    let items = j_as_arr(ops_val)?
+    let ops = Vec.with_capacity<Op>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        ops.push(Op.from_json(items[i].clone())?)
+        i += 1u64
+    }
+    ops
+}
+
+priv fn req_build_result(
+    dir: str,
+    b: Build,
+    move stems: Option<Vec<std.json.Value>>
+) -> std.json.Value fails { Error } {
+    let movie_items = Vec.with_capacity<std.json.Value>(b.movies.len())
+    let mi: u64 = 0u64
+    while mi < b.movies.len() {
+        let m = b.movies[mi]
+        let encoded_frames: u64 = 0u64
+        let copied_gops: u64 = 0u64
+        let si: u64 = 0u64
+        while si < m.segments.len() {
+            let seg = m.segments[si]
+            if seg.encoded {
+                encoded_frames += seg.at[1].to_u64() - seg.at[0].to_u64()
+            } else {
+                copied_gops += 1u64
+            }
+            si += 1u64
+        }
+        let lag_json: std.json.Value = j_null()
+        let got_lag: bool = false
+        let ai: u64 = 0u64
+        while ai < m.qa.alignment.len() && !got_lag {
+            if m.qa.alignment[ai].lag_samples is .Some(lv) {
+                lag_json = j_i32(lv)
+                got_lag = true
+            }
+            ai += 1u64
+        }
+        let mp = Vec.with_capacity<(str, std.json.Value)>(14u64)
+        mp.push(("file", j_str(m.file.clone())))
+        mp.push(("frames", j_u64(m.qa.decoded_frames.to_u64())))
+        mp.push(("samples", j_u64(m.qa.timing.audio_samples)))
+        mp.push(("encoded_frames", j_u64(encoded_frames)))
+        mp.push(("copied_gops", j_u64(copied_gops)))
+        mp.push(("integrated_lufs", req_opt_f64_json(m.qa.decoded_sound.lufs)))
+        mp.push(("true_peak_dbtp", req_opt_f64_json(m.qa.decoded_sound.true_peak_dbtp)))
+        mp.push(("master_gain_db", req_opt_f64_json(b.sound.master_gain_db)))
+        mp.push(("duck_events", j_u64(b.sound.duck_events)))
+        mp.push(("lufs", req_opt_f64_json(m.qa.decoded_sound.lufs)))
+        mp.push(("dbtp", req_opt_f64_json(m.qa.decoded_sound.true_peak_dbtp)))
+        mp.push(("lag_samples", lag_json))
+        mp.push(("black_frames", j_u64(m.qa.black_frames.len())))
+        movie_items.push(j_obj_sorted(move mp))
+        mi += 1u64
+    }
+
+    let source_hits: u64 = 0u64
+    let source_fills: u64 = 0u64
+    let skeys = b.sources.keys_view()
+    let ski: u64 = 0u64
+    while ski < skeys.len() {
+        if b.sources.get_view_str(skeys[ski].clone()) is .Some(rep) {
+            source_hits += rep.hit_verified
+            source_fills += rep.rendered
+        }
+        ski += 1u64
+    }
+
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(17u64)
+    pairs.push(("revision", j_u64(b.revision)))
+    pairs.push(("root", j_str(b.root.clone())))
+    pairs.push(("timeline", j_str(b.timeline.clone())))
+    pairs.push(("directory", j_str(dir.clone())))
+    pairs.push(("proof", j_str(path_join(dir.clone(), "proof.json"))))
+    pairs.push(("movies", j_arr(move movie_items)))
+    pairs.push(("beats", j_u64(b.beats.len())))
+    pairs.push(("cuts", j_u64(b.cuts.len())))
+    pairs.push(("aac_encoded", j_bool(b.aac_encoded)))
+    pairs.push(("master_gain_db", req_opt_f64_json(b.sound.master_gain_db)))
+    pairs.push(("duck_events", j_u64(b.sound.duck_events)))
+    pairs.push(("duck_db", j_f32(b.sound.max_duck_db)))
+    pairs.push(("remixed_blocks", j_u64(b.remixed.len())))
+    pairs.push(("source_hits", j_u64(source_hits)))
+    pairs.push(("source_fills", j_u64(source_fills)))
+    match move stems {
+        .Some(rows) => pairs.push(("stems", j_arr(move rows))),
+        .None => {}
+    }
+    j_obj_sorted(move pairs)
+}
+
+priv fn req_dispatch_build_cpu(
+    p: Project,
+    r: req_Request
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let b: Build = if req_is_empty(r.args) {
+        p.build(r.rev)?
+    } else {
+        j_deny_unknown(r.args, ["conform"], "build args")?
+        let cv = j_req(r.args, "conform")?
+        let conform = Conform.from_json(cv)?
+        let tl = Conform.timeline(conform, p.clone())?
+        let nrev = p.conform(tl, r.rev)?
+        p.build(.Some(nrev))?
+    }
+    let dir = path_join(path_join(p.directory(), "masters"), b.generation.clone())
+    req_build_result(dir, b, .None)?
+}
+
+priv fn req_dispatch_build_gpu(
+    p: Project,
+    r: req_Request
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { Error } {
+    let b: Build = if req_is_empty(r.args) {
+        p.build_with_gpu(r.rev)?
+    } else {
+        j_deny_unknown(r.args, ["conform"], "build args")?
+        let cv = j_req(r.args, "conform")?
+        let conform = Conform.from_json(cv)?
+        let tl = Conform.timeline(conform, p.clone())?
+        let nrev = p.conform(tl, r.rev)?
+        p.build_with_gpu(.Some(nrev))?
+    }
+    let dir = path_join(path_join(p.directory(), "masters"), b.generation.clone())
+    req_build_result(dir, b, .None)?
+}
+
+priv fn req_dispatch_other(
+    p: Project,
+    r: req_Request
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let action = r.action.clone()
+    if action == "summary" || action == "project.open" || action == "project.summary" {
+        j_deny_unknown(r.args, ["scene", "media"], "inspect")?
+        let scene = j_opt_str(r.args, "scene")?
+        let media = j_opt_str(r.args, "media")?
+        if r.rev.is_some() {
+            fail err("summary reads the current revision")
+        }
+        let has_scene = scene.is_some()
+        let has_media = media.is_some()
+        if has_scene && has_media {
+            fail err("choose scene or media")
+        }
+        if scene is .Some(sid) {
+            return ba_edit.Scene.to_json(p.scene(sid)?)
+        }
+        if media is .Some(mid) {
+            return ba_edit.Asset.to_json(p.asset(mid)?)
+        }
+        return ba_edit.Summary.to_json(p.summary()?)
+    }
+    if action == "undo" || action == "redo" {
+        if !req_is_empty(r.args) {
+            fail err("${action} requires only rev and id")
+        }
+        let rv: u64 = match r.rev {
+            .Some(v) => v,
+            .None => fail err("expected rev")
+        }
+        let idv: str = match r.id {
+            .Some(v) => v.clone(),
+            .None => fail err("expected id")
+        }
+        if action == "undo" {
+            return ba_edit.Revision.to_json(p.undo(rv, idv)?)
+        }
+        return ba_edit.Revision.to_json(p.redo(rv, idv)?)
+    }
+    if action == "snapshot.save" || action == "snapshot.restore" || action == "snapshot.diff" {
+        j_deny_unknown(r.args, ["name", "other"], "named")?
+        let name = j_req_str(r.args, "name")?
+        let other = j_opt_str(r.args, "other")?
+        if action == "snapshot.diff" {
+            if r.rev.is_some() {
+                fail err("diff takes names only")
+            }
+            return ba_edit.SnapshotDiff.to_json(p.snapshot_diff(name, other)?)
+        }
+        if other.is_some() {
+            fail err("other only applies to diff")
+        }
+        let rv: u64 = match r.rev {
+            .Some(v) => v,
+            .None => fail err("expected rev")
+        }
+        let idv: str = match r.id {
+            .Some(v) => v.clone(),
+            .None => fail err("expected id")
+        }
+        if action == "snapshot.save" {
+            return ba_edit.Revision.to_json(p.snapshot_save(rv, idv, name)?)
+        }
+        return ba_edit.Revision.to_json(p.snapshot_restore(rv, idv, name)?)
+    }
+    if action == "init" {
+        if r.rev.is_some() {
+            fail err("init takes no revision")
+        }
+        j_deny_unknown(r.args, ["rate", "canvas", "timeline"], "init")?
+        let rate: Option<ba_edit.time.Rate> = if j_get(r.args, "rate") is .Some(v) {
+            if j_is_null(v) {
+                .None
+            } else {
+                .Some(ba_edit.time.Rate.from_json(v)?)
+            }
+        } else {
+            .None
+        }
+        let canvas: Option<[u32; 2]> = if j_get(r.args, "canvas") is .Some(v) {
+            if j_is_null(v) {
+                .None
+            } else {
+                .Some(j_as_u32_pair(v)?)
+            }
+        } else {
+            .None
+        }
+        let timeline: Option<Timeline> = if j_get(r.args, "timeline") is .Some(v) {
+            if j_is_null(v) {
+                .None
+            } else {
+                .Some(Timeline.from_json(v)?)
+            }
+        } else {
+            .None
+        }
+        if timeline.is_some() && (rate.is_some() || canvas.is_some()) {
+            fail err("specify timeline or rate/canvas")
+        }
+        let t: Timeline = if timeline is .Some(tl) {
+            tl
+        } else {
+            let built = Timeline.default()
+            if rate is .Some(rv) {
+                built.rate = rv
+            }
+            if canvas is .Some(cv) {
+                built.canvas = cv
+            }
+            built
+        }
+        return ba_edit.Revision.to_json(p.init(t)?)
+    }
+    if action == "sync" {
+        j_deny_unknown(r.args, ["pick_latest"], "sync args")?
+        let pick_latest: bool = if j_get(r.args, "pick_latest") is .Some(v) {
+            j_as_bool(v)?
+        } else {
+            false
+        }
+        let synced = p.sync_takes(pick_latest, r.rev)?
+        let report = p.source_report()?
+        if !req_key_is_zero(report.clone(), "shots_checked") {
+            let updated = req_set_sorted(synced, "sources", report)?
+            return updated
+        }
+        return synced
+    }
+    if action == "resolve" {
+        j_deny_unknown(r.args, ["shot", "source"], "resolve")?
+        let shot = j_req_str(r.args, "shot")?
+        let source = j_opt_str(r.args, "source")?
+        if r.rev.is_some() {
+            fail err("resolve uses the current project")
+        }
+        return p.resolve_source(shot, source)?
+    }
+    if action == "get" || action == "edit.get" {
+        let args = r.args.clone()
+        let ranges = j_has(args, "windows") || j_has(args, "step_ms")
+        let has_wav = j_has(args, "wav") || j_has(args, "audio")
+        if has_wav {
+            if r.rev.is_some() {
+                fail err("audio inspection takes no revision")
+            }
+            let windows_opt: Option<ba_edit.ranges.Ranges> = if ranges {
+                .Some(ba_edit.ranges.Ranges.parse(mut args, .None)?)
+            } else {
+                .None
+            }
+            if ranges {
+                if j_get(args, "analyze") is .Some(av) {
+                    let is_false = match av {
+                        .Bool { value } => !value,
+                        _ => false
+                    }
+                    if !is_false {
+                        fail err("window queries exclude whole-track analysis")
+                    }
+                }
+            }
+            let (wav_path, analyze) = req_parse_inspection(args)?
+            let pinsp = if ranges { p.clone().metering() } else { p.clone() }
+            let wfile = pinsp.media(wav_path.clone())?
+            let wave = ba_edit.ingest.inspect(pinsp, wfile)?
+            if windows_opt is .Some(windows) {
+                let measured = ba_edit.ranges.Ranges.measure(windows, wave.pcm.view_of(), wave.channels.to_u64())?
+                let pairs = Vec.with_capacity<(str, std.json.Value)>(9u64)
+                pairs.push(("wav", j_str(wav_path.clone())))
+                pairs.push(("source_sample_rate", j_u32(wave.rate)))
+                pairs.push(("source_channels", j_u64(wave.channels.to_u64())))
+                pairs.push(("source_codec", j_str(wave.codec.clone())))
+                pairs.push(("sample_rate", j_u32(48000u32)))
+                pairs.push(("channels", j_u64(2u64)))
+                pairs.push(("samples", j_u64(wave.pcm.len() / 2u64)))
+                pairs.push(("seconds", j_f64(wave.pcm.len().to_f64() / 96000.0f64)))
+                pairs.push(("windows", j_arr(move measured)))
+                return j_obj_sorted(move pairs)
+            }
+            let meter = ba_edit.meter.measure_supported(
+                wave.pcm.view_of(),
+                wave.support.start,
+                wave.support.end
+            )?
+            let pairs = Vec.new<(str, std.json.Value)>()
+            if analyze {
+                let stats = ba_edit.diagnostics.inspect_supported(
+                    wave.pcm.view_of(),
+                    wave.channels,
+                    wave.support.start,
+                    wave.support.end
+                )?
+                let stat_pairs = j_as_obj(ba_edit.diagnostics.Report.to_json(stats))?
+                let si: u64 = 0u64
+                while si < stat_pairs.len() {
+                    pairs.push((stat_pairs[si].0.clone(), stat_pairs[si].1.clone()))
+                    si += 1u64
+                }
+            }
+            pairs.push(("wav", j_str(wav_path.clone())))
+            pairs.push(("source_sample_rate", j_u32(wave.rate)))
+            pairs.push(("source_channels", j_u64(wave.channels.to_u64())))
+            pairs.push(("source_codec", j_str(wave.codec.clone())))
+            pairs.push(("sample_rate", j_u32(ba_edit.time.SAMPLE_RATE)))
+            pairs.push(("channels", j_u64(2u64)))
+            pairs.push(("samples", j_u64(meter.frames)))
+            pairs.push(("seconds", j_f64(meter.frames.to_f64() / 48000.0f64)))
+            pairs.push(("meter", ba_edit.meter.Meter.to_value_json(meter)))
+            return j_obj_sorted(move pairs)
+        }
+        let is_mix = if j_get(args, "mix") is .Some(mv) {
+            if mv.as_bool() is .Some(b) {
+                b
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if is_mix {
+            let exact_mix = req_is_single_true(args, "mix")
+            let pm = if exact_mix { p.clone() } else { p.clone().metering() }
+            let t = pm.snapshot()?
+            if r.rev is .Some(rv) {
+                if rv != t.revision {
+                    fail err("REV_CONFLICT: current ${t.revision}")
+                }
+            }
+            if ranges {
+                let windows = ba_edit.ranges.Ranges.parse(mut args, .Some(t.rate))?
+                if !req_is_single_true(args, "mix") {
+                    fail err("unexpected mix window arguments")
+                }
+                let samples = t.samples()?
+                if samples < 1i64 {
+                    fail err("empty master")
+                }
+                let pcm = pm.meter_master(t)?
+                let measured = ba_edit.ranges.Ranges.measure(windows, pcm.view_of(), 2u64)?
+                let pairs = Vec.with_capacity<(str, std.json.Value)>(4u64)
+                pairs.push(("revision", j_u64(t.revision)))
+                pairs.push(("sample_rate", j_u32(48000u32)))
+                pairs.push(("samples", j_u64(pcm.len() / 2u64)))
+                pairs.push(("windows", j_arr(move measured)))
+                return j_obj_sorted(move pairs)
+            }
+            if !exact_mix {
+                let opts = req_parse_stem_meter(args)?
+                if !(opts.mix && opts.meter) {
+                    fail err("expected mix:true, meter:true")
+                }
+                let stems = meter_stems(pm, t, opts.stem_ids.view_of())?
+                let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+                pairs.push(("revision", j_u64(t.revision)))
+                pairs.push(("sample_rate", j_u32(48000u32)))
+                pairs.push(("stems", j_arr(move stems)))
+                return j_obj_sorted(move pairs)
+            }
+            let stem_items = Vec.with_capacity<std.json.Value>(t.stems.len())
+            let si: u64 = 0u64
+            while si < t.stems.len() {
+                stem_items.push(ba_edit.mix.Stem.to_json(t.stems[si]))
+                si += 1u64
+            }
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(3u64)
+            pairs.push(("revision", j_u64(t.revision)))
+            pairs.push(("stems", j_arr(move stem_items)))
+            pairs.push(("mastering", ba_edit.Mastering.to_json(t.mastering)))
+            return j_obj_sorted(move pairs)
+        }
+        let view = req_parse_view(args)?
+        let t: Timeline = if view.sequence is .Some(seq_id) {
+            p.timeline(seq_id)?
+        } else {
+            p.snapshot()?
+        }
+        if r.rev is .Some(rv) {
+            if rv != t.revision {
+                fail err("REV_CONFLICT: current ${t.revision}")
+            }
+        }
+        let mut_n: u64 = view.limit ?? 8u64
+        loop {
+            let window = ba_edit.Timeline.window(t, view.range, view.shot, view.cursor, mut_n)?
+            if mut_n <= 1u64 {
+                let shots_val = p.awareness(t, view.shot)?
+                let wpairs = j_as_obj(ba_edit.Window.to_value_json(window))?
+                let out = Vec.with_capacity<(str, std.json.Value)>(wpairs.len() + 1u64)
+                let wi: u64 = 0u64
+                while wi < wpairs.len() {
+                    if wpairs[wi].0 != "shots" {
+                        out.push((wpairs[wi].0.clone(), wpairs[wi].1.clone()))
+                    }
+                    wi += 1u64
+                }
+                out.push(("shots", shots_val))
+                return j_obj_sorted(move out)
+            }
+            let encoded = j_encode_bytes(ba_edit.Window.to_json(window))
+            if encoded.len() <= 2048u64 {
+                let shots_val = p.awareness(t, view.shot)?
+                let wpairs = j_as_obj(ba_edit.Window.to_value_json(window))?
+                let out = Vec.with_capacity<(str, std.json.Value)>(wpairs.len() + 1u64)
+                let wi: u64 = 0u64
+                while wi < wpairs.len() {
+                    if wpairs[wi].0 != "shots" {
+                        out.push((wpairs[wi].0.clone(), wpairs[wi].1.clone()))
+                    }
+                    wi += 1u64
+                }
+                out.push(("shots", shots_val))
+                return j_obj_sorted(move out)
+            }
+            mut_n = mut_n / 2u64
+        }
+    }
+    if action == "apply" {
+        let ops = req_parse_batch_ops(r.args)?
+        let rv: u64 = match r.rev {
+            .Some(v) => v,
+            .None => fail err("apply requires rev")
+        }
+        let idv: str = match r.id {
+            .Some(v) => v.clone(),
+            .None => fail err("apply requires id")
+        }
+        return ba_edit.Revision.to_json(p.apply(rv, idv, ops)?)
+    }
+    if action == "deltas" {
+        if r.rev.is_some() {
+            fail err("use after for deltas")
+        }
+        j_deny_unknown(r.args, ["after", "limit"], "changes")?
+        let after = j_req_u64(r.args, "after")?
+        let limit = j_opt_u64(r.args, "limit")?
+        let list = p.deltas(after, limit ?? 4u64)?
+        let items = Vec.with_capacity<std.json.Value>(list.len())
+        let di: u64 = 0u64
+        while di < list.len() {
+            items.push(ba_edit.Delta.to_json(list[di]))
+            di += 1u64
+        }
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+        pairs.push(("changes", j_arr(move items)))
+        return j_obj_sorted(move pairs)
+    }
+    if action == "verify" {
+        if req_is_empty(r.args) && r.rev.is_none() {
+            let current = path_join(path_join(p.root.clone(), "masters"), "current.json")
+            let exists = std.sys.Fs.exists(current) catch {
+                e => fail io_err(e)
+            }
+            if !exists {
+                let report = p.source_report()?
+                if !req_key_is_zero(report.clone(), "shots_checked") {
+                    let ok = req_key_is_empty_array(report.clone(), "source_warnings")
+                    let r1 = req_set_sorted(report, "ok", j_bool(ok))?
+                    let r2 = req_set_sorted(r1, "master", j_str("not_published"))?
+                    return r2
+                }
+            }
+        }
+        let stems_opt: Option<Vec<std.json.Value>> = .None
+        let b: Build = if req_is_single_true(r.args, "stems") {
+            let project = p.clone().metering()
+            let t = project.snapshot()?
+            if r.rev is .Some(rv) {
+                if rv != t.revision {
+                    fail err("REV_CONFLICT: current ${t.revision}")
+                }
+            }
+            let built = project.verify(.Some(t.revision))?
+            let no_ids = Vec.new<str>()
+            let rows = meter_stems(project, t, no_ids.view_of())?
+            stems_opt = .Some(rows)
+            built
+        } else {
+            if !req_is_empty(r.args) {
+                fail err("verify accepts stems:true and an optional revision")
+            }
+            p.verify(r.rev)?
+        }
+        let dir = path_join(path_join(p.directory(), "masters"), b.generation.clone())
+        return req_build_result(dir, b, stems_opt)?
+    }
+    if action == "sheet" {
+        if !req_is_empty(r.args) {
+            fail err("sheet takes only an optional revision")
+        }
+        let result = p.sheet(r.rev)?
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+        pairs.push(("revision", j_u64(result.revision)))
+        pairs.push(("contact", j_str(path_join(result.directory.clone(), result.sheets.contact.file.clone()))))
+        pairs.push(("seam_strips", j_u64(result.sheets.seams.len())))
+        pairs.push(("beat_pages", j_u64(result.sheets.beats.len())))
+        pairs.push(("evidence", j_str(path_join(result.directory.clone(), "sheets.json"))))
+        return j_obj_sorted(move pairs)
+    }
+    if action == "index" || action == "media.index" {
+        j_deny_unknown(r.args, ["step", "media"], "index")?
+        let step: Option<u32> = j_opt_u32(r.args, "step")?
+        let media_id: Option<str> = j_opt_str(r.args, "media")?
+        if media_id is .Some(id) {
+            if step.is_some() || r.rev.is_some() {
+                fail err("bin index takes a media ID")
+            }
+            let media = p.asset_index(id.clone())?
+            let pairs = Vec.with_capacity<(str, std.json.Value)>(8u64)
+            pairs.push(("media", j_str(id.clone())))
+            pairs.push(("revision", j_u64(media.revision)))
+            pairs.push(("blake3", j_str(media.hash.clone())))
+            pairs.push(("index", j_str("${media.directory}/index.json")))
+            pairs.push(("samples", req_opt_u64_json(media.duration_samples)))
+            pairs.push(("keyframes", j_u64(media.keyframes.len())))
+            pairs.push(("levels", j_u64(media.peak_levels.len())))
+            pairs.push(("pages", j_u64(media.thumbnail_pages.len())))
+            return j_obj_sorted(move pairs)
+        }
+        let media = p.media_index(r.rev, step ?? 12u32)?
+        let pairs = Vec.with_capacity<(str, std.json.Value)>(5u64)
+        pairs.push(("revision", j_u64(media.revision)))
+        pairs.push(("index", j_str(path_join(media.directory.clone(), "index.json"))))
+        pairs.push(("keyframes", j_u64(media.timing.keyframes.len())))
+        pairs.push(("pages", j_u64(media.thumbnail_pages.len())))
+        pairs.push(("levels", j_u64(media.peak_levels.len())))
+        return j_obj_sorted(move pairs)
+    }
+    fail err("unknown edit action ${action}")
+}
+
+pub fn request(project: str, input: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia }
+    fails { Error } {
+    let out = request_with_media_root(project, .None, input)?
+    ba_edit.j_sort_recursive(out)
+}
+
+pub fn request_with_media_root(
+    project: str,
+    media_root: Option<str>,
+    input: std.json.Value
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let out = req_handle_with_media_root(project, media_root, input)?
+    ba_edit.j_sort_recursive(out)
+}
+
+priv fn req_handle_with_media_root(
+    project: str,
+    media_root: Option<str>,
+    input: std.json.Value
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia } fails { Error } {
+    let r = req_parse_request(input)?
+    if !r.args.is_object() {
+        fail err("args must be an object")
+    }
+    if r.id.is_some() {
+        let ok = r.action == "apply"
+            || r.action == "undo"
+            || r.action == "redo"
+            || r.action == "snapshot.save"
+            || r.action == "snapshot.restore"
+        if !ok {
+            fail err("id only applies to project writes")
+        }
+    }
+    if r.action == "help" {
+        if r.rev.is_some() {
+            fail err("help takes no revision")
+        }
+        if !req_is_empty(r.args) {
+            if r.args.len() != 1u64 {
+                fail err("help takes an operation")
+            }
+            let opv = if j_get(r.args, "op") is .Some(x) {
+                x
+            } else {
+                j_null()
+            }
+            let op = if opv.as_str() is .Some(s) {
+                s
+            } else {
+                fail err("expected op")
+            }
+            return req_operation(op)?
+        }
+        return req_help()
+    }
+    let opened = Project.open(project)?
+    let gpu_enabled: bool = r.gpu ?? true
+    let p = opened.with_gpu(gpu_enabled)
+    if media_root is .Some(mr) {
+        if r.action == "build" && j_has(r.args, "conform") {
+            p = p.with_media_root(mr)?
+        }
+    }
+    if r.action == "build" {
+        return req_dispatch_build_cpu(p, r)?
+    }
+    req_dispatch_other(p, r)?
+}
+
+pub fn request_with_gpu(
+    project: str,
+    media_root: Option<str>,
+    input: std.json.Value
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { Error } {
+    let out = req_handle_with_gpu(project, media_root, input)?
+    ba_edit.j_sort_recursive(out)
+}
+
+priv fn req_handle_with_gpu(
+    project: str,
+    media_root: Option<str>,
+    input: std.json.Value
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env, ba_edit.EditOs, ba_edit.codec.EditMedia, graphics.gpu.Gpu } fails { Error } {
+    let r = req_parse_request(input)?
+    if !r.args.is_object() {
+        fail err("args must be an object")
+    }
+    if r.id.is_some() {
+        let ok = r.action == "apply"
+            || r.action == "undo"
+            || r.action == "redo"
+            || r.action == "snapshot.save"
+            || r.action == "snapshot.restore"
+        if !ok {
+            fail err("id only applies to project writes")
+        }
+    }
+    if r.action == "help" {
+        if r.rev.is_some() {
+            fail err("help takes no revision")
+        }
+        if !req_is_empty(r.args) {
+            if r.args.len() != 1u64 {
+                fail err("help takes an operation")
+            }
+            let opv = if j_get(r.args, "op") is .Some(x) {
+                x
+            } else {
+                j_null()
+            }
+            let op = if opv.as_str() is .Some(s) {
+                s
+            } else {
+                fail err("expected op")
+            }
+            return req_operation(op)?
+        }
+        return req_help()
+    }
+    let opened = Project.open(project)?
+    let gpu_enabled: bool = r.gpu ?? true
+    let p = opened.with_gpu(gpu_enabled)
+    if media_root is .Some(mr) {
+        if r.action == "build" && j_has(r.args, "conform") {
+            p = p.with_media_root(mr)?
+        }
+    }
+    if r.action == "build" {
+        if gpu_enabled {
+            return req_dispatch_build_gpu(p, r)?
+        }
+        return req_dispatch_build_cpu(p, r)?
+    }
+    req_dispatch_other(p, r)?
+}

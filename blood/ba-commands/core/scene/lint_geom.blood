@@ -1,0 +1,3413 @@
+// SPDX-License-Identifier: MIT
+namespace ba_commands.core.scene.lint.geom
+
+pub const RULE_NON_MANIFOLD: str = "non_manifold"
+pub const RULE_OPEN_BOUNDARY: str = "open_boundary"
+pub const RULE_DEGENERATE_FACE: str = "degenerate_face"
+pub const RULE_FLIPPED_NORMAL: str = "flipped_normal"
+pub const RULE_FOLD: str = "fold"
+pub const RULE_LOOSE_VERT: str = "loose_vert"
+pub const RULE_NGON: str = "ngon"
+pub const RULE_NEGATIVE_SCALE: str = "negative_scale"
+pub const RULE_UNAPPLIED_SCALE: str = "unapplied_scale"
+pub const RULE_FITTED_GARMENT: str = "fitted_garment"
+pub const RULE_INTERPENETRATION: str = "interpenetration"
+pub const RULE_CONTACT: str = "contact"
+pub const RULE_FLOATING: str = "floating"
+pub const RULE_CLEARANCE: str = "clearance"
+pub const RULE_VISIBILITY: str = "visibility"
+pub const RULE_SELF_INTERSECTION: str = "self_intersection"
+pub const RULE_UV_MISSING: str = "uv_missing"
+pub const RULE_CLIPPING: str = "clipping"
+pub const RULE_CONTAINMENT: str = "containment"
+pub const RULE_SEAM: str = "seam"
+pub const RULE_FITTED_ATTACHMENT: str = "fitted_attachment"
+pub const RULE_NEAR_GAP: str = "near_gap"
+pub const SEV_ERROR: str = "error"
+pub const SEV_WARNING: str = "warning"
+pub const SEV_INFO: str = "info"
+
+pub const SEAM_MM: f64 = 0.5
+pub const DEFAULT_NEAR_GAP_MM: f64 = 10.0
+pub const CLEARANCE_MM: f64 = 0.5
+pub const CONTACT_MM: f64 = 0.05
+pub const INTERPENETRATION_DEPTH_MM: f64 = 0.5
+pub const DEGENERATE_AREA_EPS: f64 = 1e-12
+pub const DEGENERATE_EDGE_EPS: f64 = 1e-9
+pub const SCALE_EPS: f64 = 1e-5
+pub const VISIBILITY_RESOLUTION: f64 = 512.0
+pub const VISIBILITY_NEAR: f64 = 1e-6
+pub const VISIBILITY_EPS: f64 = 1e-9
+pub const VISIBILITY_EDGE: f64 = 1e-9
+
+pub struct GeomFinding {
+    pub rule: str
+    pub category: str
+    pub severity: str
+    pub message: str
+    pub object: str
+    pub other: Option<str>
+    pub frame: i32
+    pub location: Option<[f64; 3]>
+    pub value: Option<f64>
+    pub threshold: Option<f64>
+    pub details: std.json.Value
+}
+
+pub fn GeomFinding.new(
+    rule: str,
+    category: str,
+    severity: str,
+    message: str,
+    object: str,
+    other: Option<str>,
+    frame: i32,
+    location: Option<[f64; 3]>,
+    value: Option<f64>,
+    threshold: Option<f64>,
+    move details: std.json.Value,
+) -> GeomFinding {
+    GeomFinding {
+        rule: rule.clone(),
+        category: category.clone(),
+        severity: severity.clone(),
+        message: message.clone(),
+        object: object.clone(),
+        other: other.clone(),
+        frame: frame,
+        location: location,
+        value: value,
+        threshold: threshold,
+        details: details,
+    }
+}
+
+priv fn v3(x: f64, y: f64, z: f64) -> ba_commands.math.Vec3 {
+    ba_commands.math.Vec3.new(x, y, z)
+}
+
+priv fn vadd(a: ba_commands.math.Vec3, b: ba_commands.math.Vec3) -> ba_commands.math.Vec3 {
+    ba_commands.math.Vec3.add(a, b)
+}
+
+priv fn vsub(a: ba_commands.math.Vec3, b: ba_commands.math.Vec3) -> ba_commands.math.Vec3 {
+    ba_commands.math.Vec3.sub(a, b)
+}
+
+priv fn vmul(a: ba_commands.math.Vec3, b: ba_commands.math.Vec3) -> ba_commands.math.Vec3 {
+    ba_commands.math.Vec3.mul(a, b)
+}
+
+priv fn vscale(a: ba_commands.math.Vec3, s: f64) -> ba_commands.math.Vec3 {
+    ba_commands.math.Vec3.scale(a, s)
+}
+
+priv fn vdiv_s(a: ba_commands.math.Vec3, s: f64) -> ba_commands.math.Vec3 {
+    ba_commands.math.Vec3.div_s(a, s)
+}
+
+priv fn vneg(a: ba_commands.math.Vec3) -> ba_commands.math.Vec3 {
+    ba_commands.math.Vec3.neg(a)
+}
+
+priv fn vdot(a: ba_commands.math.Vec3, b: ba_commands.math.Vec3) -> f64 {
+    ba_commands.math.Vec3.dot(a, b)
+}
+
+priv fn vcross(a: ba_commands.math.Vec3, b: ba_commands.math.Vec3) -> ba_commands.math.Vec3 {
+    ba_commands.math.Vec3.cross(a, b)
+}
+
+priv fn vlen_sq(a: ba_commands.math.Vec3) -> f64 {
+    ba_commands.math.Vec3.len_sq(a)
+}
+
+priv fn vlen(a: ba_commands.math.Vec3) -> f64 {
+    ba_commands.math.Vec3.len(a)
+}
+
+priv fn vnorm(a: ba_commands.math.Vec3) -> ba_commands.math.Vec3 {
+    ba_commands.math.Vec3.norm(a)
+}
+
+priv fn vnorm_or(a: ba_commands.math.Vec3, fallback: ba_commands.math.Vec3) -> ba_commands.math.Vec3 {
+    ba_commands.math.Vec3.norm_or(a, fallback)
+}
+
+priv fn vdist(a: ba_commands.math.Vec3, b: ba_commands.math.Vec3) -> f64 {
+    ba_commands.math.Vec3.dist(a, b)
+}
+
+priv fn vdist_sq(a: ba_commands.math.Vec3, b: ba_commands.math.Vec3) -> f64 {
+    ba_commands.math.Vec3.dist_sq(a, b)
+}
+
+priv fn vmin(a: ba_commands.math.Vec3, b: ba_commands.math.Vec3) -> ba_commands.math.Vec3 {
+    ba_commands.math.Vec3.min(a, b)
+}
+
+priv fn vmax(a: ba_commands.math.Vec3, b: ba_commands.math.Vec3) -> ba_commands.math.Vec3 {
+    ba_commands.math.Vec3.max(a, b)
+}
+
+priv fn vlerp(a: ba_commands.math.Vec3, b: ba_commands.math.Vec3, t: f64) -> ba_commands.math.Vec3 {
+    ba_commands.math.Vec3.lerp(a, b, t)
+}
+
+priv fn v3_is_finite(a: ba_commands.math.Vec3) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
+}
+
+priv fn v3_at(a: ba_commands.math.Vec3, i: u64) -> f64 {
+    if i == 0 {
+        a.x
+    } else if i == 1 {
+        a.y
+    } else {
+        a.z
+    }
+}
+
+priv fn v3_to_arr(a: ba_commands.math.Vec3) -> [f64; 3] {
+    [a.x, a.y, a.z]
+}
+
+priv fn v3_from_arr(a: [f64; 3]) -> ba_commands.math.Vec3 {
+    v3(a[0], a[1], a[2])
+}
+
+priv fn v3_from_f32(a: [f32; 3]) -> ba_commands.math.Vec3 {
+    v3(a[0].to_f64(), a[1].to_f64(), a[2].to_f64())
+}
+
+priv fn f32_eps() -> f64 {
+    std.f32.EPSILON.to_f64()
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    std.f64.abs(x)
+}
+
+priv fn signum_f64(x: f64) -> f64 {
+    std.f64.signum(x)
+}
+
+priv fn sqrt_f64(x: f64) -> f64 {
+    std.f64.sqrt(x)
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if lo > hi { lo } else { std.f64.clamp(x, lo, hi) }
+}
+
+priv fn try_normalize(v: ba_commands.math.Vec3) -> Option<ba_commands.math.Vec3> {
+    let l = vlen(v)
+    if l > 0.0 && std.f64.is_finite(l) {
+        .Some(vdiv_s(v, l))
+    } else {
+        .None
+    }
+}
+
+@derive(Copy)
+pub struct Bounds {
+    pub lo: ba_commands.math.Vec3
+    pub hi: ba_commands.math.Vec3
+}
+
+pub fn Bounds.empty() -> Bounds {
+    Bounds {
+        lo: v3(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY),
+        hi: v3(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY),
+    }
+}
+
+pub fn Bounds.pt(p: ba_commands.math.Vec3) -> Bounds {
+    Bounds { lo: p, hi: p }
+}
+
+pub fn Bounds.of(points: [ba_commands.math.Vec3]) -> Bounds {
+    let lo = v3(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    let hi = v3(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+    for i in 0..points.len() {
+        let p = points[i]
+        lo = vmin(lo, p)
+        hi = vmax(hi, p)
+    }
+    Bounds { lo: lo, hi: hi }
+}
+
+pub fn Bounds.expand(b: Bounds, p: ba_commands.math.Vec3) -> Bounds {
+    Bounds { lo: vmin(b.lo, p), hi: vmax(b.hi, p) }
+}
+
+pub fn Bounds.merge(a: Bounds, b: Bounds) -> Bounds {
+    Bounds { lo: vmin(a.lo, b.lo), hi: vmax(a.hi, b.hi) }
+}
+
+pub fn Bounds.overlaps(a: Bounds, b: Bounds) -> bool {
+    a.lo.x <= b.hi.x && a.lo.y <= b.hi.y && a.lo.z <= b.hi.z
+        && a.hi.x >= b.lo.x && a.hi.y >= b.lo.y && a.hi.z >= b.lo.z
+}
+
+pub fn Bounds.extent(b: Bounds) -> f64 {
+    let dx = b.hi.x - b.lo.x
+    let dy = b.hi.y - b.lo.y
+    let dz = b.hi.z - b.lo.z
+    max_f64(dx, max_f64(dy, dz))
+}
+
+pub fn Bounds.to_aabb(b: Bounds) -> ba_commands.math.Aabb {
+    let a = ba_commands.math.Aabb.empty()
+    a = ba_commands.math.Aabb.expand(a, b.lo)
+    a = ba_commands.math.Aabb.expand(a, b.hi)
+    a
+}
+
+priv fn is_alnum_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn tri_edges(t: [ba_commands.math.Vec3; 3]) -> [(ba_commands.math.Vec3, ba_commands.math.Vec3); 3] {
+    [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]
+}
+
+pub fn tri_normal(t: [ba_commands.math.Vec3; 3]) -> ba_commands.math.Vec3 {
+    vcross(vsub(t[1], t[0]), vsub(t[2], t[0]))
+}
+
+pub fn tri_area(t: [ba_commands.math.Vec3; 3]) -> f64 {
+    0.5 * vlen(tri_normal(t))
+}
+
+pub fn tri_is_degenerate(t: [ba_commands.math.Vec3; 3]) -> bool {
+    let area = tri_area(t)
+    if area <= DEGENERATE_AREA_EPS {
+        return true
+    }
+    let e0 = vdist(t[0], t[1])
+    let e1 = vdist(t[1], t[2])
+    let e2 = vdist(t[2], t[0])
+    e0 <= DEGENERATE_EDGE_EPS || e1 <= DEGENERATE_EDGE_EPS || e2 <= DEGENERATE_EDGE_EPS
+}
+
+pub fn tri_contains_point(t: [ba_commands.math.Vec3; 3], p: ba_commands.math.Vec3) -> bool {
+    let n = tri_normal(t)
+    if vlen_sq(n) == 0.0 {
+        return false
+    }
+    let c1 = vdot(vcross(vsub(t[1], t[0]), vsub(p, t[0])), n)
+    let c2 = vdot(vcross(vsub(t[2], t[1]), vsub(p, t[1])), n)
+    let c3 = vdot(vcross(vsub(t[0], t[2]), vsub(p, t[2])), n)
+    (c1 >= 0.0 && c2 >= 0.0 && c3 >= 0.0) || (c1 <= 0.0 && c2 <= 0.0 && c3 <= 0.0)
+}
+
+pub fn distance_squared(t: [ba_commands.math.Vec3; 3], p: ba_commands.math.Vec3) -> f64 {
+    if tri_contains_point(t, p) {
+        return 0.0
+    }
+    let n = tri_normal(t)
+    let n_len_sq = vlen_sq(n)
+    let all_inside = n_len_sq > 0.0
+    if all_inside {
+        let edges = tri_edges(t)
+        for i in 0..3 {
+            let (a, b) = edges[i]
+            if vdot(n, vcross(vsub(b, a), vsub(p, a))) < 0.0 {
+                all_inside = false
+                break
+            }
+        }
+    }
+    if all_inside {
+        let d = vdot(n, vsub(p, t[0]))
+        return (d * d) / n_len_sq
+    }
+    let best = std.f64.INFINITY
+    let edges = tri_edges(t)
+    for i in 0..3 {
+        let (a, b) = edges[i]
+        let d = vsub(b, a)
+        let d_len_sq = vlen_sq(d)
+        if d_len_sq == 0.0 {
+            let dist = vdist_sq(p, a)
+            if dist < best { best = dist }
+        } else {
+            let u = clamp_f64(vdot(vsub(p, a), d) / d_len_sq, 0.0, 1.0)
+            let closest = vadd(a, vscale(d, u))
+            let dist = vdist_sq(p, closest)
+            if dist < best { best = dist }
+        }
+    }
+    best
+}
+
+priv fn triangle_support_overlap(
+    t: [ba_commands.math.Vec3; 3],
+    other: [ba_commands.math.Vec3; 3],
+    normal: ba_commands.math.Vec3,
+    tol: f64,
+) -> bool {
+    let edges = tri_edges(t)
+    let ok = true
+    for i in 0..3 {
+        let (p, q) = edges[i]
+        let inward = vcross(normal, vsub(q, p))
+        let margin = tol * vlen(inward)
+        let any = false
+        for j in 0..3 {
+            if vdot(vsub(other[j], p), inward) > margin {
+                any = true
+                break
+            }
+        }
+        if !any { ok = false; break }
+    }
+    ok
+}
+
+pub fn coplanar_overlap(a: [ba_commands.math.Vec3; 3], b: [ba_commands.math.Vec3; 3]) -> bool {
+    let extent = 0.0
+    let ea = tri_edges(a)
+    let eb = tri_edges(b)
+    for i in 0..3 {
+        let (p0, p1) = ea[i]
+        extent = max_f64(extent, vdist(p0, p1))
+        let (q0, q1) = eb[i]
+        extent = max_f64(extent, vdist(q0, q1))
+    }
+    let tol = 8.0 * f32_eps() * extent
+    let n_opt = try_normalize(tri_normal(a))
+    let m_opt = try_normalize(tri_normal(b))
+    let n = match n_opt { .Some(v) => v, .None => return false }
+    let m = match m_opt { .Some(v) => v, .None => return false }
+    for i in 0..3 {
+        let d = abs_f64(vdot(vsub(b[i], a[0]), n))
+        if d > tol { return false }
+    }
+    for i in 0..3 {
+        let d = abs_f64(vdot(vsub(a[i], b[0]), m))
+        if d > tol { return false }
+    }
+    triangle_support_overlap(a, b, n, tol) && triangle_support_overlap(b, a, m, tol)
+}
+
+priv fn signed_distances(
+    t: [ba_commands.math.Vec3; 3],
+    origin: ba_commands.math.Vec3,
+    n: ba_commands.math.Vec3,
+) -> Option<[f64; 3]> {
+    let d0 = vdot(vsub(t[0], origin), n)
+    let d1 = vdot(vsub(t[1], origin), n)
+    let d2 = vdot(vsub(t[2], origin), n)
+    let has_neg = d0 < 0.0 || d1 < 0.0 || d2 < 0.0
+    let has_pos = d0 > 0.0 || d1 > 0.0 || d2 > 0.0
+    if has_neg && has_pos { .Some([d0, d1, d2]) } else { .None }
+}
+
+priv fn slice_triangle(
+    t: [ba_commands.math.Vec3; 3],
+    d: [f64; 3],
+    dir: ba_commands.math.Vec3,
+) -> [ba_commands.math.Vec3; 2] {
+    let pts: [ba_commands.math.Vec3; 2] = [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)]
+    let count: u64 = 0
+    for i in 0..3 {
+        let j = (i + 1) % 3
+        let di = d[i]
+        let dj = d[j]
+        if (di < 0.0) != (dj < 0.0) {
+            let denom = di - dj
+            if denom != 0.0 {
+                let f = di / denom
+                let p = vlerp(t[i], t[j], f)
+                if count < 2 { pts[count] = p }
+                count += 1
+            }
+        }
+    }
+    if vdot(pts[0], dir) > vdot(pts[1], dir) {
+        let tmp = pts[0]
+        pts[0] = pts[1]
+        pts[1] = tmp
+    }
+    pts
+}
+
+pub fn segment(
+    a: [ba_commands.math.Vec3; 3],
+    b: [ba_commands.math.Vec3; 3],
+) -> Option<(ba_commands.math.Vec3, ba_commands.math.Vec3)> {
+    let nb = tri_normal(b)
+    let da = match signed_distances(a, b[0], nb) { .Some(d) => d, .None => return .None }
+    let na = tri_normal(a)
+    let db = match signed_distances(b, a[0], na) { .Some(d) => d, .None => return .None }
+    let dir_opt = try_normalize(vcross(na, nb))
+    let dir = match dir_opt { .Some(v) => v, .None => return .None }
+    let a_pts = slice_triangle(a, da, dir)
+    let b_pts = slice_triangle(b, db, dir)
+    let a0 = a_pts[0]
+    let a1 = a_pts[1]
+    let b0 = b_pts[0]
+    let b1 = b_pts[1]
+    let lo = if vdot(a0, dir) > vdot(b0, dir) { a0 } else { b0 }
+    let hi = if vdot(a1, dir) < vdot(b1, dir) { a1 } else { b1 }
+    if vdot(vsub(hi, lo), dir) <= 0.0 {
+        return .None
+    }
+    .Some((lo, hi))
+}
+
+pub fn edge_counts(faces: Vec<[u64; 3]>) -> std.BTreeMap<(u64, u64), u32> {
+    let map: std.BTreeMap<(u64, u64), u32> = std.BTreeMap.new<(u64, u64), u32>()
+    for i in 0..faces.len() {
+        let f = faces[i]
+        let edges: [(u64, u64); 3] = [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])]
+        for k in 0..3 {
+            let (u, v) = edges[k]
+            let key: (u64, u64) = if u < v { (u, v) } else { (v, u) }
+            let prev = match map.get_cloned(key) { .Some(c) => c, .None => 0u32 }
+            map.insert(key, prev + 1u32)
+        }
+    }
+    map
+}
+
+pub fn is_closed(points_len: u64, faces: Vec<[u64; 3]>) -> bool {
+    if faces.len() == 0 { return false }
+    let counts = edge_counts(faces)
+    let entries = counts.entries_cloned()
+    for i in 0..entries.len() {
+        let (_, c) = entries[i]
+        if c != 2u32 { return false }
+    }
+    let _ = points_len
+    true
+}
+
+pub struct Surface {
+    pub bounds: Bounds
+    pub points: Vec<ba_commands.math.Vec3>
+    pub faces: Vec<[u64; 3]>
+    pub bvh: ba_commands.math.Bvh
+    pub closed: bool
+}
+
+pub fn Surface.new(
+    points: Vec<ba_commands.math.Vec3>,
+    faces: Vec<[u64; 3]>,
+) -> Surface {
+    let tris_u32: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(faces.len())
+    for i in 0..faces.len() {
+        let f = faces[i]
+        tris_u32.push([f[0].to_u32(), f[1].to_u32(), f[2].to_u32()])
+    }
+    let pts_slice = points.view_of()
+    let tris_slice = tris_u32.view_of()
+    let bvh = ba_commands.math.Bvh.build(pts_slice, tris_slice)
+    let bounds = Bounds.of(pts_slice)
+    let closed = is_closed(points.len(), faces)
+    Surface {
+        bounds: bounds,
+        points: points.clone(),
+        faces: faces.clone(),
+        bvh: bvh,
+        closed: closed,
+    }
+}
+
+pub fn Surface.support(s: Surface, dir: ba_commands.math.Vec3) -> f64 {
+    let best = std.f64.NEG_INFINITY
+    for i in 0..s.points.len() {
+        let d = vdot(dir, s.points[i])
+        if d > best { best = d }
+    }
+    best
+}
+
+pub fn Surface.winding_at(s: Surface, p: ba_commands.math.Vec3) -> Option<i64> {
+    let w = ba_commands.math.Bvh.winding_number(s.bvh, p)
+    if std.f64.is_finite(w) {
+        .Some(w.round().to_i64())
+    } else {
+        .None
+    }
+}
+
+pub fn Surface.depth_inside_bounds(s: Surface, p: ba_commands.math.Vec3, crossing: bool) -> Option<f64> {
+    if !s.closed { return .None }
+    if p.x < s.bounds.lo.x || p.y < s.bounds.lo.y || p.z < s.bounds.lo.z {
+        return .None
+    }
+    if p.x > s.bounds.hi.x || p.y > s.bounds.hi.y || p.z > s.bounds.hi.z {
+        return .None
+    }
+    let w = match Surface.winding_at(s, p) { .Some(v) => v, .None => return .None }
+    if w <= 0 { return .None }
+    let sd = ba_commands.math.Bvh.signed_distance(s.bvh, p)
+    if sd >= 0.0 { return .None }
+    let d = -sd
+    let eps = Bounds.extent(s.bounds) * 1e-8
+    let limit = if crossing { 0.0 } else { eps }
+    if std.f64.is_finite(d) && d > limit { .Some(d) } else { .None }
+}
+
+pub fn Surface.nearest_below(s: Surface, p: ba_commands.math.Vec3, limit: f64) -> f64 {
+    let sd = ba_commands.math.Bvh.signed_distance(s.bvh, p)
+    let d = abs_f64(sd)
+    if d < limit { d } else { limit }
+}
+
+pub fn Surface.sample_inside(
+    s: Surface,
+    other: Surface,
+    mut depths: Vec<f64>,
+    crossing: bool,
+) -> bool {
+    if !other.closed { return false }
+    let start = depths.len()
+    let n = s.faces.len()
+    let stride: u64 = (n + 4095) / 4096
+    if stride == 0 { stride = 1 }
+    let idx: u64 = 0
+    while idx < n {
+        let tri = triangle_of(s, idx)
+        let edges = tri_edges(tri)
+        for k in 0..3 {
+            let (a, b) = edges[k]
+            if Surface.depth_inside_bounds(other, a, crossing) is .Some(d) {
+                depths.push(d)
+            }
+            let mid = vscale(vadd(a, b), 0.5)
+            if Surface.depth_inside_bounds(other, mid, crossing) is .Some(d) {
+                depths.push(d)
+            }
+        }
+        let cen = vscale(vadd(vadd(tri[0], tri[1]), tri[2]), 1.0 / 3.0)
+        if Surface.depth_inside_bounds(other, cen, crossing) is .Some(d) {
+            depths.push(d)
+        }
+        idx += stride
+    }
+    depths.len() > start
+}
+
+pub fn Surface.shared_face(s: Surface, other: Surface) -> Option<bool> {
+    if s.faces.len() > other.faces.len() {
+        return Surface.shared_face(other, s)
+    }
+    let pairs = ba_commands.math.Bvh.overlaps_bvh(s.bvh, other.bvh)
+    let contact: Option<bool> = .None
+    for i in 0..pairs.len() {
+        let (ia, ib) = pairs[i]
+        let a = triangle_of(s, ia.to_u64())
+        let b = triangle_of(other, ib.to_u64())
+        if coplanar_overlap(a, b) {
+            let volume = s.closed && other.closed && vdot(tri_normal(a), tri_normal(b)) > 0.0
+            let was_true = match contact { .Some(true) => true, _ => false }
+            contact = .Some(volume || was_true)
+        }
+        if match contact { .Some(true) => true, _ => false } {
+            break
+        }
+    }
+    contact
+}
+
+priv fn contact_contains(contacts: Vec<ba_commands.math.Vec3>, p: ba_commands.math.Vec3) -> bool {
+    for i in 0..contacts.len() {
+        let q = contacts[i]
+        if q.x == p.x && q.y == p.y && q.z == p.z { return true }
+    }
+    false
+}
+
+priv fn probe_solid_from_triangle(
+    t: [ba_commands.math.Vec3; 3],
+    solid: Surface,
+    mid: ba_commands.math.Vec3,
+    crossing: bool,
+    mut depths: Vec<f64>,
+) {
+    if !solid.closed { return }
+    let fs: [f64; 4] = [0.5, 0.125, 0.03125, 0.0078125]
+    for k in 0..3 {
+        let p = t[k]
+        for j in 0..4 {
+            let q = vlerp(mid, p, fs[j])
+            if Surface.depth_inside_bounds(solid, q, crossing) is .Some(d) {
+                depths.push(d)
+                break
+            }
+        }
+    }
+}
+
+pub fn Surface.seams(
+    s: Surface,
+    other: Surface,
+    crossings: u64,
+    mut depths: Vec<f64>,
+    mut open: OpenCrossings,
+) -> (f64, Vec<ba_commands.math.Vec3>) {
+    let outline = 0.0
+    let contacts: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(if crossings > 0 { 48 } else { 0 })
+    let segments: u64 = 0
+    if crossings > 0 {
+        let pairs = ba_commands.math.Bvh.overlaps_bvh(s.bvh, other.bvh)
+        for pi in 0..pairs.len() {
+            let (ia, ib) = pairs[pi]
+            let a = triangle_of(s, ia.to_u64())
+            let b = triangle_of(other, ib.to_u64())
+            match segment(a, b) {
+                .Some((lo, hi)) => {
+                    if !s.closed || !other.closed {
+                        OpenCrossings.measure(mut open, s, a, other, b, lo, hi)
+                    }
+                    outline += vdist(lo, hi)
+                    let mid = vscale(vadd(lo, hi), 0.5)
+                    if segments < 16 {
+                        segments += 1
+                        let pts: [ba_commands.math.Vec3; 3] = [lo, mid, hi]
+                        for q in 0..3 {
+                            if !contact_contains(contacts, pts[q]) {
+                                contacts.push(pts[q])
+                            }
+                        }
+                    }
+                    let crossing_flag = s.closed && other.closed
+                    probe_solid_from_triangle(a, other, mid, crossing_flag, mut depths)
+                    probe_solid_from_triangle(b, s, mid, crossing_flag, mut depths)
+                }
+                .None => {}
+            }
+        }
+    }
+    (outline, contacts)
+}
+
+pub fn Surface.measure(
+    s: Surface,
+    other: Surface,
+    crossings: u64,
+    mm: f64,
+    mut scratch: Scratch,
+) -> Option<Measurement> {
+    scratch.open.depths.clear()
+    scratch.open.limit = (SEAM_MM + 8.0 * f32_eps()) / mm
+    scratch.depths.clear()
+    let crossing = crossings > 0 && s.closed && other.closed
+    let a_in_b = Surface.sample_inside(s, other, mut scratch.depths, crossing)
+    let b_in_a = Surface.sample_inside(other, s, mut scratch.depths, crossing)
+    let (outline, contacts) = Surface.seams(s, other, crossings, mut scratch.depths, mut scratch.open)
+    if crossings == 0 && !a_in_b && !b_in_a {
+        match Surface.shared_face(s, other) {
+            .None => return .None,
+            .Some(false) => scratch.depths.push(0.0),
+            .Some(true) => {}
+        }
+    }
+    if scratch.depths.len() == 0 {
+        let od = scratch.open.depths.clone()
+        for i in 0..od.len() {
+            scratch.depths.push(od[i])
+        }
+    }
+    let n = scratch.depths.len()
+    let max_val: Option<f64> = .None
+    let p95_val: Option<f64> = .None
+    if n > 0 {
+        let sorted = scratch.depths.clone()
+        ba_commands.jv.sort_f64(mut sorted)
+        let p95_idx = (n - 1) * 95 / 100
+        p95_val = .Some(sorted[p95_idx] * mm)
+        max_val = .Some(sorted[n - 1] * mm)
+    }
+    .Some(Measurement {
+        contacts: contacts,
+        a_in_b: a_in_b,
+        b_in_a: b_in_a,
+        outline_mm: outline * mm,
+        max: max_val,
+        p95: p95_val,
+    })
+}
+
+pub struct Measurement {
+    pub contacts: Vec<ba_commands.math.Vec3>
+    pub a_in_b: bool
+    pub b_in_a: bool
+    pub outline_mm: f64
+    pub max: Option<f64>
+    pub p95: Option<f64>
+}
+
+pub struct Scratch {
+    pub depths: Vec<f64>
+    pub forward: Vec<f64>
+    pub reverse: Vec<f64>
+    pub open: OpenCrossings
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch {
+        depths: Vec.new<f64>(),
+        forward: Vec.new<f64>(),
+        reverse: Vec.new<f64>(),
+        open: OpenCrossings.new(),
+    }
+}
+
+@derive(Copy)
+pub struct Span {
+    pub start: f64
+    pub end: f64
+    pub slope: f64
+    pub offset: f64
+}
+
+pub fn Span.at(s: Span, x: f64) -> f64 {
+    s.slope * x + s.offset
+}
+
+pub struct OpenCrossings {
+    pub depths: Vec<f64>
+    pub limit: f64
+    pending: Vec<(ba_commands.math.Vec3, ba_commands.math.Vec3, ba_commands.math.Vec3, f64, f64)>
+    sides: Vec<Vec<Span>>
+}
+
+pub fn OpenCrossings.new() -> OpenCrossings {
+    let sides: Vec<Vec<Span>> = Vec.with_capacity<Vec<Span>>(4)
+    sides.push(Vec.new<Span>())
+    sides.push(Vec.new<Span>())
+    sides.push(Vec.new<Span>())
+    sides.push(Vec.new<Span>())
+    OpenCrossings {
+        depths: Vec.new<f64>(),
+        limit: 0.0,
+        pending: Vec.new<(ba_commands.math.Vec3, ba_commands.math.Vec3, ba_commands.math.Vec3, f64, f64)>(),
+        sides: sides,
+    }
+}
+
+pub fn OpenCrossings.measure(
+    mut o: OpenCrossings,
+    a: Surface,
+    ta: [ba_commands.math.Vec3; 3],
+    b: Surface,
+    tb: [ba_commands.math.Vec3; 3],
+    lo: ba_commands.math.Vec3,
+    hi: ba_commands.math.Vec3,
+) {
+    let delta = vsub(hi, lo)
+    let length = vlen(delta)
+    if length <= 0.0 || !std.f64.is_finite(length) { return }
+    let dir = vdiv_s(delta, length)
+    let depth = reach_pair(mut o, a, ta, b, tb, lo, dir, length, false)
+    if depth <= o.limit {
+        depth = reach_pair(mut o, a, ta, b, tb, lo, dir, length, true)
+    }
+    if depth > 0.0 {
+        o.depths.push(depth)
+    }
+}
+
+priv fn side_x(
+    p: ba_commands.math.Vec3,
+    lo: ba_commands.math.Vec3,
+    dir: ba_commands.math.Vec3,
+) -> f64 {
+    vdot(vsub(p, lo), dir)
+}
+
+priv fn side_h(
+    p: ba_commands.math.Vec3,
+    origin: ba_commands.math.Vec3,
+    n: ba_commands.math.Vec3,
+) -> f64 {
+    vdot(vsub(p, origin), n)
+}
+
+priv fn process_side(
+    mut o: OpenCrossings,
+    index: u64,
+    surface: Surface,
+    t: [ba_commands.math.Vec3; 3],
+    opposite: [ba_commands.math.Vec3; 3],
+    lo: ba_commands.math.Vec3,
+    dir: ba_commands.math.Vec3,
+    length: f64,
+    extend: bool,
+) {
+    let n_opt = try_normalize(tri_normal(opposite))
+    let n = match n_opt { .Some(v) => v, .None => return }
+    for i in 0..3 {
+        o.pending.push((t[i], t[(i + 1) % 3], t[(i + 2) % 3], 0.0, length))
+    }
+    while o.pending.len() > 0 {
+        let item = o.pending[o.pending.len() - 1]
+        o.pending.truncate(o.pending.len() - 1)
+        let (p, q, prev, left, right) = item
+        let u = side_x(p, lo, dir)
+        let v = side_x(q, lo, dir)
+        let start = max_f64(left, min_f64(u, v))
+        let end = min_f64(right, max_f64(u, v))
+        if end <= start { continue }
+        let denom = v - u
+        if abs_f64(denom) < 1e-30 { continue }
+        let slope = (side_h(q, opposite[0], n) - side_h(p, opposite[0], n)) / denom
+        let offset = side_h(p, opposite[0], n) - slope * u
+        let mid_x = (start + end) * 0.5
+        let sign = signum_f64(slope * mid_x + offset)
+        let edge = Span {
+            start: start,
+            end: end,
+            slope: sign * slope,
+            offset: sign * offset,
+        }
+        let hp = side_h(p, opposite[0], n)
+        let hq = side_h(q, opposite[0], n)
+        let extended = false
+        if extend && min_f64(sign * hp, sign * hq) <= o.limit {
+            match Surface.across(surface, p, q, prev) {
+                .Some(r) => {
+                    let xr = side_x(r, lo, dir)
+                    if sign * side_h(r, opposite[0], n) > Span.at(edge, xr) {
+                        o.pending.push((p, r, q, start, end))
+                        o.pending.push((r, q, p, start, end))
+                        extended = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !extended {
+            let side_idx = 2 * index + (if sign > 0.0 { 1u64 } else { 0u64 })
+            o.sides[side_idx].push(edge)
+        }
+    }
+}
+
+priv fn reach_pair(
+    mut o: OpenCrossings,
+    a: Surface,
+    ta: [ba_commands.math.Vec3; 3],
+    b: Surface,
+    tb: [ba_commands.math.Vec3; 3],
+    lo: ba_commands.math.Vec3,
+    dir: ba_commands.math.Vec3,
+    length: f64,
+    extend: bool,
+) -> f64 {
+    for i in 0..4 {
+        o.sides[i].clear()
+    }
+    process_side(mut o, 0u64, a, ta, tb, lo, dir, length, extend)
+    process_side(mut o, 1u64, b, tb, ta, lo, dir, length, extend)
+    matched_depth(mut o.sides)
+}
+
+pub fn Surface.across(
+    s: Surface,
+    p: ba_commands.math.Vec3,
+    q: ba_commands.math.Vec3,
+    prev: ba_commands.math.Vec3,
+) -> Option<ba_commands.math.Vec3> {
+    let mid = vscale(vadd(p, q), 0.5)
+    let aabb = Bounds.to_aabb(Bounds.pt(mid))
+    let cand = ba_commands.math.Bvh.query_aabb(s.bvh, aabb)
+    let next: Option<ba_commands.math.Vec3> = .None
+    for ci in 0..cand.len() {
+        let idx = cand[ci].to_u64()
+        let t = triangle_of(s, idx)
+        if tri_contains_point(t, p) && tri_contains_point(t, q) && !tri_contains_point(t, prev) {
+            let r_opt: Option<ba_commands.math.Vec3> = .None
+            for k in 0..3 {
+                let r = t[k]
+                let eq_p = r.x == p.x && r.y == p.y && r.z == p.z
+                let eq_q = r.x == q.x && r.y == q.y && r.z == q.z
+                if !eq_p && !eq_q {
+                    r_opt = .Some(r)
+                    break
+                }
+            }
+            if r_opt is .Some(r) {
+                next = .Some(r)
+            }
+        }
+    }
+    next
+}
+
+priv fn span_at(v: Vec<Span>, i: u64) -> Span {
+    match v.get_cloned(i) {
+        .Some(s) => s,
+        .None => Span { start: 0.0, end: 0.0, slope: 0.0, offset: 0.0 },
+    }
+}
+
+priv fn sort_spans_desc(mut v: Vec<Span>) {
+    let n = v.len()
+    if n <= 1 { return }
+    let i: u64 = 1
+    while i < n {
+        let key = span_at(v, i)
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 {
+            let jj = j.to_u64()
+            let cur = span_at(v, jj)
+            if cur.start < key.start {
+                let next = span_at(v, jj + 1)
+                let _ = next
+                let a = span_at(v, jj)
+                let b = span_at(v, jj + 1)
+                std.mem.swap(mut a, mut b)
+                let _ = cur
+                let _ = key
+                break
+            } else {
+                break
+            }
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn sort_spans_desc_exact(mut v: Vec<Span>) {
+    let n = v.len()
+    let i: u64 = 1
+    while i < n {
+        let key = span_at(v, i)
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 {
+            let jj = j.to_u64()
+            let cur = span_at(v, jj)
+            if cur.start < key.start {
+                let a = cur
+                let b = span_at(v, jj + 1)
+                std.mem.swap(mut a, mut b)
+                let _ = a
+                let _ = b
+                j -= 1
+            } else {
+                break
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn matched_at(lines: [Span; 4], x: f64) -> f64 {
+    let m = std.f64.INFINITY
+    for i in 0..4 {
+        let v = Span.at(lines[i], x)
+        if v < m { m = v }
+    }
+    m
+}
+
+pub fn matched_depth(mut sides: Vec<Vec<Span>>) -> f64 {
+    for i in 0..4 {
+        sort_spans_desc_exact(mut sides[i])
+    }
+    let best = 0.0
+    let keep = true
+    while keep {
+        for i in 0..4 {
+            if sides[i].len() == 0 { keep = false }
+        }
+        if !keep { break }
+        let lines: [Span; 4] = [
+            span_at(sides[0], sides[0].len() - 1),
+            span_at(sides[1], sides[1].len() - 1),
+            span_at(sides[2], sides[2].len() - 1),
+            span_at(sides[3], sides[3].len() - 1),
+        ]
+        let left = 0.0
+        for i in 0..4 { left = max_f64(left, lines[i].start) }
+        let right = std.f64.INFINITY
+        for i in 0..4 { right = min_f64(right, lines[i].end) }
+        if left < right {
+            best = max_f64(best, max_f64(matched_at(lines, left), matched_at(lines, right)))
+            for i in 0..4 {
+                for j in 0..i {
+                    let a = lines[i]
+                    let b = lines[j]
+                    let denom = a.slope - b.slope
+                    if abs_f64(denom) > 1e-30 {
+                        let x = (b.offset - a.offset) / denom
+                        if left < x && x < right {
+                            best = max_f64(best, matched_at(lines, x))
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..4 {
+            if lines[i].end == right {
+                if sides[i].len() > 0 {
+                    sides[i].truncate(sides[i].len() - 1)
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn near_gap(
+    s: Surface,
+    other: Surface,
+    radius: f64,
+) -> Option<(f64, ba_commands.math.Vec3, ba_commands.math.Vec3)> {
+    let bound = radius * radius * (1.0 + 64.0 * std.f64.EPSILON)
+    let hit_opt = ba_commands.math.Bvh.min_distance_bvh(s.bvh, other.bvh, radius)
+    let hit = match hit_opt { .Some(v) => v, .None => return .None }
+    let (gap, pa, pb, _, _) = hit
+    let eps = 64.0 * std.f64.EPSILON * max_f64(Bounds.extent(s.bounds), Bounds.extent(other.bounds))
+    if gap * gap >= bound || gap <= eps {
+        return .None
+    }
+    if Bounds.overlaps(s.bounds, other.bounds) {
+        let c1 = contained(s.points, s.faces, other, other.bvh)
+        let c2 = contained(other.points, other.faces, s, s.bvh)
+        if c1 || c2 { return .None }
+    }
+    .Some((gap, pa, pb))
+}
+
+priv fn uf_root(mut parents: Vec<u64>, mut i: u64) -> u64 {
+    if parents[i] == u64.MAX {
+        parents[i] = i
+    }
+    while parents[i] != i {
+        let p = parents[i]
+        let pp = parents[p]
+        parents[i] = pp
+        i = pp
+    }
+    i
+}
+
+priv fn contained(
+    points: Vec<ba_commands.math.Vec3>,
+    faces: Vec<[u64; 3]>,
+    solid: Surface,
+    hierarchy: ba_commands.math.Bvh,
+) -> bool {
+    if !solid.closed { return false }
+    let parents: Vec<u64> = Vec.filled<u64>(points.len(), u64.MAX)
+    for fi in 0..faces.len() {
+        let f = faces[fi]
+        let uf_a = f[0]
+        let r = uf_root(mut parents, mut uf_a)
+        for k in 1..3 {
+            let uf_b = f[k]
+            let t = uf_root(mut parents, mut uf_b)
+            let lo = if r < t { r } else { t }
+            let hi = if r < t { t } else { r }
+            if hi < parents.len() {
+                parents[hi] = lo
+            }
+            r = lo
+        }
+    }
+    for i in 0..points.len() {
+        if parents[i] == i {
+            let p = points[i]
+            if Bounds.overlaps(solid.bounds, Bounds.pt(p)) {
+                if ba_commands.math.Bvh.contains_point(hierarchy, p) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub struct Crossings {
+    pub count: u64
+    pub examples: Vec<[u64; 2]>
+    pub incomplete: bool
+}
+
+pub fn Crossings.new() -> Crossings {
+    Crossings {
+        count: 0u64,
+        examples: Vec.new<[u64; 2]>(),
+        incomplete: false,
+    }
+}
+
+pub fn new_crossings(
+    rest: Vec<ba_commands.math.Vec3>,
+    posed: Vec<ba_commands.math.Vec3>,
+    faces: Vec<[u64; 3]>,
+) -> Crossings {
+    let out = Crossings.new()
+    if faces.len() == 0 { return out }
+    let tris_u32: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(faces.len())
+    for i in 0..faces.len() {
+        let f = faces[i]
+        tris_u32.push([f[0].to_u32(), f[1].to_u32(), f[2].to_u32()])
+    }
+    let posed_slice = posed.view_of()
+    let tris_slice = tris_u32.view_of()
+    let bvh = ba_commands.math.Bvh.build(posed_slice, tris_slice)
+    for i in 0..faces.len() {
+        let f = faces[i]
+        let ta = [posed[f[0]], posed[f[1]], posed[f[2]]]
+        let aabb = Bounds.to_aabb(Bounds.of([ta[0], ta[1], ta[2]]))
+        let cand = ba_commands.math.Bvh.query_aabb(bvh, aabb)
+        for ci in 0..cand.len() {
+            let j = cand[ci].to_u64()
+            if j <= i { continue }
+            let g = faces[j]
+            let tb = [posed[g[0]], posed[g[1]], posed[g[2]]]
+            if !Bounds.overlaps(Bounds.of([ta[0], ta[1], ta[2]]), Bounds.of([tb[0], tb[1], tb[2]])) {
+                continue
+            }
+            let share = false
+            for a_i in 0..3 {
+                for b_i in 0..3 {
+                    if f[a_i] == g[b_i] { share = true }
+                }
+            }
+            if share { continue }
+            let posed_cross = match segment(ta, tb) { .Some(_) => true, .None => false }
+            let ra = [rest[f[0]], rest[f[1]], rest[f[2]]]
+            let rb = [rest[g[0]], rest[g[1]], rest[g[2]]]
+            let rest_cross = match segment(ra, rb) { .Some(_) => true, .None => false }
+            if posed_cross && !rest_cross {
+                out.count += 1
+                if out.examples.len() < 8 {
+                    let lo = if i < j { i } else { j }
+                    let hi = if i < j { j } else { i }
+                    out.examples.push([lo, hi])
+                }
+            }
+        }
+    }
+    out
+}
+
+pub struct Local {
+    pub faces: Vec<[u64; 3]>
+}
+
+pub fn Local.new(surface: Surface, kept: bool) -> Option<Local> {
+    let count = surface.points.len()
+    for i in 0..surface.faces.len() {
+        let f = surface.faces[i]
+        if f[0] >= count || f[1] >= count || f[2] >= count {
+            return .None
+        }
+    }
+    let ids: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0..count { ids.push(i) }
+    if !kept {
+        let first: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+        for i in 0..count {
+            let p = surface.points[i]
+            let key = "${p.x.to_bits()}:${p.y.to_bits()}:${p.z.to_bits()}"
+            match first.get_cloned(key) {
+                .Some(v) => { ids[i] = v },
+                .None => {
+                    first.insert(key, i)
+                    ids[i] = i
+                }
+            }
+        }
+    }
+    let faces: Vec<[u64; 3]> = Vec.with_capacity<[u64; 3]>(surface.faces.len())
+    for i in 0..surface.faces.len() {
+        let f = surface.faces[i]
+        faces.push([ids[f[0]], ids[f[1]], ids[f[2]]])
+    }
+    .Some(Local { faces: faces })
+}
+
+pub fn Local.unchanged_shape(local: Local, surface: Surface, authored: Authored) -> bool {
+    let _ = local
+    if authored.positions.len() != surface.points.len() { return false }
+    for i in 0..authored.positions.len() {
+        let a = authored.positions[i]
+        let b = surface.points[i]
+        if a.x != b.x || a.y != b.y || a.z != b.z { return false }
+    }
+    true
+}
+
+pub fn Local.preserved_cage(local: Local, surface: Surface, authored: Authored) -> Option<(u64, u64)> {
+    let rest = authored.positions
+    if rest.len() == 0 { return .None }
+    let coords = surface.points
+    let start_opt: Option<u64> = .None
+    for i in 0..coords.len() {
+        let p = coords[i]
+        let r0 = rest[0]
+        if p.x == r0.x && p.y == r0.y && p.z == r0.z {
+            start_opt = .Some(i)
+            break
+        }
+    }
+    let start = match start_opt { .Some(v) => v, .None => return .None }
+    if start + rest.len() > coords.len() { return .None }
+    for i in 0..rest.len() {
+        let a = coords[start + i]
+        let b = rest[i]
+        if a.x != b.x || a.y != b.y || a.z != b.z { return .None }
+    }
+    let corners_opt = Authored.rest_triangles(authored)
+    let corners = match corners_opt { .Some(v) => v, .None => return .None }
+    if corners.len() == 0 || !is_closed(rest.len(), corners) { return .None }
+    let range_start = start
+    let range_end = start + rest.len()
+    let n = coords.len()
+    if n > 4_000_000 || local.faces.len() > 8_000_000 { return .None }
+    let parents: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n { parents.push(i) }
+    for fi in 0..local.faces.len() {
+        let f = local.faces[fi]
+        let uf_p1 = f[0]
+        let r = uf_root_plain(mut parents, mut uf_p1)
+        for k in 1..3 {
+            let uf_p2 = f[k]
+            let other = uf_root_plain(mut parents, mut uf_p2)
+            if other < parents.len() {
+                parents[other] = r
+            }
+        }
+    }
+    let uf_p0 = range_start
+    let r = uf_root_plain(mut parents, mut uf_p0)
+    for v in range_start..range_end {
+        let uf_p4 = v
+        if uf_root_plain(mut parents, mut uf_p4) != r { return .None }
+    }
+    let shell: Vec<[u64; 3]> = Vec.with_capacity<[u64; 3]>(local.faces.len())
+    for fi in 0..local.faces.len() {
+        let f = local.faces[fi]
+        let uf_p3 = f[0]
+        if uf_root_plain(mut parents, mut uf_p3) == r {
+            shell.push(f)
+        }
+    }
+    if shell.len() > 0 && is_closed(n, shell) {
+        .Some((range_start, range_end))
+    } else {
+        .None
+    }
+}
+
+priv fn uf_root_plain(mut parents: Vec<u64>, mut v: u64) -> u64 {
+    while parents[v] != v {
+        let p = parents[v]
+        let pp = parents[p]
+        parents[v] = pp
+        v = pp
+    }
+    v
+}
+
+pub struct Authored {
+    pub shape_keys: bool
+    pub positions: Vec<ba_commands.math.Vec3>
+    pub face_offsets: Vec<i32>
+    pub corner_verts: Vec<i32>
+    pub vertex_groups: Vec<ba_commands.dom.VertexGroup>
+    pub weights_by_vertex: Vec<Vec<(u32, f32)>>
+    pub active: str
+    pub render: str
+    pub uv_names: Vec<str>
+}
+
+pub fn Authored.from_data(
+    mesh: ba_commands.dom.MeshData,
+    object: ba_commands.dom.ObjectData,
+) -> Authored {
+    let positions: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(mesh.geom.positions.len())
+    for i in 0..mesh.geom.positions.len() {
+        positions.push(v3_from_f32(mesh.geom.positions[i]))
+    }
+    let weights: Vec<Vec<(u32, f32)>> = Vec.with_capacity<Vec<(u32, f32)>>(positions.len())
+    for _ in 0..positions.len() {
+        weights.push(Vec.new<(u32, f32)>())
+    }
+    for gi in 0..object.vertex_groups.len() {
+        let g = object.vertex_groups[gi]
+        let gidx = g.index
+        for wi in 0..g.weights.len() {
+            let (vidx, w) = g.weights[wi]
+            let vi = vidx.to_u64()
+            if vi < weights.len() {
+                weights[vi].push((gidx, w))
+            }
+        }
+    }
+    let uv_names: Vec<str> = Vec.with_capacity<str>(mesh.uv_layers.len())
+    for i in 0..mesh.uv_layers.len() {
+        uv_names.push(mesh.uv_layers[i].name.clone())
+    }
+    let active = if mesh.active_color.len() > 0 { mesh.active_color.clone() } else { "" }
+    let render = if mesh.default_color.len() > 0 { mesh.default_color.clone() } else { active.clone() }
+    Authored {
+        shape_keys: mesh.shape_keys.len() > 0,
+        positions: positions,
+        face_offsets: mesh.geom.face_offsets.clone(),
+        corner_verts: mesh.geom.corner_verts.clone(),
+        vertex_groups: object.vertex_groups.clone(),
+        weights_by_vertex: weights,
+        active: active,
+        render: render,
+        uv_names: uv_names,
+    }
+}
+
+pub struct Corners {
+    pub loops: Vec<[u64; 3]>
+    pub quad_first: Vec<bool>
+}
+
+pub fn Authored.corners(
+    a: Authored,
+    triangles: Vec<[u64; 3]>,
+    vertices: u64,
+) -> Option<Corners> {
+    if vertices != a.positions.len() { return .None }
+    let loops: Vec<[u64; 3]> = Vec.with_capacity<[u64; 3]>(triangles.len())
+    let quad_first: Vec<bool> = Vec.with_capacity<bool>(triangles.len())
+    let place: std.BTreeMap<i64, u64> = std.BTreeMap.new<i64, u64>()
+    let split: Vec<[u64; 3]> = Vec.new<[u64; 3]>()
+    let used: Vec<bool> = Vec.new<bool>()
+    let offsets = a.face_offsets
+    if offsets.len() < 2 { return .None }
+    for span_i in 0..offsets.len() - 1 {
+        let start_i = offsets[span_i]
+        let end_i = offsets[span_i + 1]
+        if start_i < 0 || end_i < start_i { return .None }
+        let start = start_i.to_u64()
+        let end = end_i.to_u64()
+        if end > a.corner_verts.len() { return .None }
+        let nverts = end - start
+        if nverts < 3 { continue }
+        let count = nverts - 2
+        if loops.len() + count > triangles.len() { return .None }
+        let large = nverts > 8
+        if large {
+            place.clear()
+            for corner in 0..nverts {
+                let cv = a.corner_verts[start + corner]
+                let v64 = cv.to_u64()
+                if !place.contains(v64.to_i64()) {
+                    place.insert(v64.to_i64(), corner)
+                }
+            }
+        }
+        used.clear()
+        for _ in 0..nverts { used.push(false) }
+        split.clear()
+        for k in 0..count {
+            let tri = triangles[loops.len() + k]
+            let corners: [u64; 3] = [0, 0, 0]
+            let tri_arr: [u64; 3] = tri
+            for t_i in 0..3 {
+                let v = tri_arr[t_i]
+                let found: Option<u64> = .None
+                if large {
+                    found = place.get_cloned(v.to_i64())
+                } else {
+                    for corner in 0..nverts {
+                        let cv = a.corner_verts[start + corner]
+                        if cv.to_u64() == v {
+                            found = .Some(corner)
+                            break
+                        }
+                    }
+                }
+                corners[t_i] = match found { .Some(c) => c, .None => return .None }
+            }
+            let aa = corners[0]
+            let bb = corners[1]
+            let cc = corners[2]
+            if aa == bb || bb == cc || aa == cc { return .None }
+            let sorted: [u64; 3] = [aa, bb, cc]
+            if sorted[0] > sorted[1] { let tmp = sorted[0]; sorted[0] = sorted[1]; sorted[1] = tmp }
+            if sorted[1] > sorted[2] { let tmp = sorted[1]; sorted[1] = sorted[2]; sorted[2] = tmp }
+            if sorted[0] > sorted[1] { let tmp = sorted[0]; sorted[0] = sorted[1]; sorted[1] = tmp }
+            split.push(sorted)
+            for s_i in 0..3 {
+                let idx = sorted[s_i]
+                if idx < used.len() { used[idx] = true }
+            }
+            loops.push([start + aa, start + bb, start + cc])
+            quad_first.push(nverts == 4 && k == 0)
+        }
+        split.sort_by { pair_a: [u64;3], pair_b: [u64;3] => compare_tri_keys(pair_a, pair_b) }
+        for s_i in 1..split.len() {
+            if same_tri_key(split[s_i - 1], split[s_i]) { return .None }
+        }
+        if count > 0 {
+            for u_i in 0..used.len() {
+                if !used[u_i] { return .None }
+            }
+        }
+    }
+    if loops.len() != triangles.len() { return .None }
+    .Some(Corners { loops: loops, quad_first: quad_first })
+}
+
+priv fn same_tri_key(a: [u64; 3], b: [u64; 3]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+}
+
+priv fn compare_tri_keys(a: [u64; 3], b: [u64; 3]) -> Ordering {
+    if a[0] < b[0] { return Ordering.Less }
+    if a[0] > b[0] { return Ordering.Greater }
+    if a[1] < b[1] { return Ordering.Less }
+    if a[1] > b[1] { return Ordering.Greater }
+    if a[2] < b[2] { return Ordering.Less }
+    if a[2] > b[2] { return Ordering.Greater }
+    Ordering.Equal
+}
+
+pub fn Authored.rest_triangles(a: Authored) -> Option<Vec<[u64; 3]>> {
+    let positions = a.positions
+    let out: Vec<[u64; 3]> = Vec.new<[u64; 3]>()
+    let offsets = a.face_offsets
+    if offsets.len() < 2 { return .Some(out) }
+    for span_i in 0..offsets.len() - 1 {
+        let start_i = offsets[span_i]
+        let end_i = offsets[span_i + 1]
+        if start_i < 0 || end_i < start_i { return .None }
+        let start = start_i.to_u64()
+        let end = end_i.to_u64()
+        if end > a.corner_verts.len() { return .None }
+        let verts: Vec<u64> = Vec.with_capacity<u64>(end - start)
+        for k in start..end {
+            let cv = a.corner_verts[k]
+            if cv < 0 { return .None }
+            let v = cv.to_u64()
+            if v >= positions.len() { return .None }
+            verts.push(v)
+        }
+        if verts.len() < 3 { continue }
+        let pts: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(verts.len())
+        for i in 0..verts.len() {
+            pts.push(positions[verts[i]])
+        }
+        let tris = ba_commands.math.triangulate_polygon_3d(pts.view_of())
+        for t_i in 0..tris.len() {
+            let t = tris[t_i]
+            let a0 = verts[t[0].to_u64()]
+            let a1 = verts[t[1].to_u64()]
+            let a2 = verts[t[2].to_u64()]
+            out.push([a0, a1, a2])
+        }
+    }
+    .Some(out)
+}
+
+pub enum Anchor {
+    Bone { rig: u64, bone: str }
+    Object { id: u64 }
+}
+
+pub struct Head {
+    pub id: u64
+    pub skinned: bool
+    pub cage: Option<(u64, u64)>
+    pub axes: [ba_commands.math.Vec3; 3]
+}
+
+pub struct Part {
+    pub anchor: Option<Anchor>
+    pub head: Option<Head>
+}
+
+@derive(Copy, Eq)
+pub enum Role {
+    Head
+    Detail
+}
+
+pub fn token(name: str) -> str {
+    let len = name.len()
+    if len == 0 { return "" }
+    let end: u64 = len
+    let i: u64 = len
+    while i > 0 {
+        i -= 1
+        let b = name.byte(i)
+        if !is_alnum_byte(b) {
+            if i + 1 < end {
+                let seg = name[i + 1..end]
+                if seg.len() > 0 && !all_digits(seg) && !is_side_token(seg) {
+                    return seg.clone()
+                }
+            }
+            end = i
+        }
+    }
+    if end > 0 {
+        let seg = name[0..end]
+        if seg.len() > 0 && !all_digits(seg) && !is_side_token(seg) {
+            return seg.clone()
+        }
+    }
+    ""
+}
+
+priv fn all_digits(seg: str) -> bool {
+    if seg.len() == 0 { return false }
+    for i in 0..seg.len() {
+        if !is_digit_byte(seg.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_side_token(seg: str) -> bool {
+    seg == "l" || seg == "r" || seg == "left" || seg == "right"
+}
+
+pub fn role(name: str) -> Option<Role> {
+    let lower = ba_commands.jv.lower(name)
+    let tok = token(lower)
+    let r = match tok {
+        "head" | "skull" | "face" => Role.Head,
+        "hair" | "coiffure" | "curls" | "scalp" | "scalpcap" | "beard" | "moustache"
+        | "mustache" | "brow" | "brows" | "eyebrow" | "eyebrows" | "lash" | "lashes"
+        | "eyelash" | "eyelashes" | "eye" | "eyeball" => Role.Detail,
+        _ => return .None
+    }
+    if contains_prop_word(lower) {
+        return .None
+    }
+    .Some(r)
+}
+
+priv fn contains_prop_word(lower: str) -> bool {
+    let len = lower.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= len {
+        if i == len || !is_alnum_byte(lower.byte(i)) {
+            if i > start {
+                let seg = lower[start..i]
+                if is_prop_seg(seg) { return true }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_prop_seg(seg: str) -> bool {
+    seg == "glass" || seg == "glasses" || seg == "goggle" || seg == "goggles"
+        || seg == "visor" || seg == "mask" || seg == "helmet" || seg == "hat"
+        || seg == "hood" || seg == "cap" || seg == "collar" || seg == "strap"
+        || seg == "band" || seg == "pin" || seg == "clip" || seg == "ring"
+        || seg == "patch" || seg == "cloth" || seg == "armor" || seg == "coat"
+        || seg == "shirt" || seg == "prop" || seg == "stamp" || seg == "pillar"
+        || seg == "wall"
+}
+
+pub fn direct_pair(a: Mesh, b: Mesh) -> bool {
+    let ra = role(a.name)
+    let rb = role(b.name)
+    match ra {
+        .Some(Role.Head) => match rb { .Some(Role.Detail) => true, _ => false },
+        .Some(Role.Detail) => match rb { .Some(Role.Head) => true, _ => false },
+        _ => false
+    }
+}
+
+priv fn find_object_id(doc: ba_commands.dom.MemDoc, name: str) -> Option<u64> {
+    for i in 0..doc.objects.len() {
+        let o = doc.objects[i]
+        if o.name == name { return .Some(o.id) }
+    }
+    .None
+}
+
+priv fn object_index(doc: ba_commands.dom.MemDoc, id: u64) -> Option<u64> {
+    for i in 0..doc.objects.len() {
+        if doc.objects[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn armature_has_bone(doc: ba_commands.dom.MemDoc, data_id: u64, bone: str) -> bool {
+    for i in 0..doc.armatures.len() {
+        let arm = doc.armatures[i]
+        if arm.id == data_id {
+            for bi in 0..arm.bones.len() {
+                if arm.bones[bi].name == bone { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn head_bone(doc: ba_commands.dom.MemDoc, rig: ba_commands.dom.ObjectData, bone: str) -> Option<Anchor> {
+    if rig.obj_type != "ARMATURE" { return .None }
+    let known = armature_has_bone(doc, rig.data_id, bone)
+    if !known { return .None }
+    let t = token(ba_commands.jv.lower(bone))
+    if t == "head" || t == "skull" {
+        .Some(Anchor.Bone { rig: rig.id, bone: bone.clone() })
+    } else {
+        .None
+    }
+}
+
+priv fn parent_anchor(doc: ba_commands.dom.MemDoc, child_id: u64) -> Option<Anchor> {
+    let cur_id = child_id
+    for _ in 0..32 {
+        let idx_opt = object_index(doc, cur_id)
+        let idx = match idx_opt { .Some(v) => v, .None => return .None }
+        let obj = doc.objects[idx]
+        if obj.constraints.len() > 0 { return .None }
+        let pname = match obj.parent { .Some(n) => n, .None => return .None }
+        let pid = match find_object_id(doc, pname) { .Some(v) => v, .None => return .None }
+        let pidx_opt = object_index(doc, pid)
+        let pidx = match pidx_opt { .Some(v) => v, .None => return .None }
+        let pobj = doc.objects[pidx]
+        if obj.parent_type == "BONE" {
+            return head_bone(doc, pobj, obj.parent_bone)
+        }
+        if obj.parent_type == "OBJECT" {
+            if pobj.obj_type == "EMPTY" {
+                cur_id = pid
+            } else if pobj.obj_type == "MESH" {
+                return .Some(Anchor.Object { id: pobj.id })
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn dominant(a_in: [[f64; 4]; 4]) -> [f64; 4] {
+    let a: [[f64; 4]; 4] = a_in
+    let v: [[f64; 4]; 4] = [[0.0; 4]; 4]
+    for i in 0..4 { v[i][i] = 1.0 }
+    for _ in 0..64 {
+        let off = 0.0
+        for p in 0..4 {
+            for q in p + 1..4 {
+                let x = a[p][q]
+                off += x * x
+            }
+        }
+        let diagonal = 0.0
+        for i in 0..4 {
+            let x = a[i][i]
+            diagonal += x * x
+        }
+        if off <= 1e-30 * diagonal || !std.f64.is_finite(off) { break }
+        for p in 0..3 {
+            for q in p + 1..4 {
+                if a[p][q] == 0.0 { continue }
+                let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q])
+                let t = signum_f64(theta) / (abs_f64(theta) + std.f64.hypot(theta, 1.0))
+                let c = 1.0 / std.f64.hypot(t, 1.0)
+                let s = t * c
+                for row in 0..4 {
+                    let x = a[row][p]
+                    let y = a[row][q]
+                    a[row][p] = c * x - s * y
+                    a[row][q] = s * x + c * y
+                }
+                for row in 0..4 {
+                    let x = v[row][p]
+                    let y = v[row][q]
+                    v[row][p] = c * x - s * y
+                    v[row][q] = s * x + c * y
+                }
+                let xa = a[p]
+                let xq = a[q]
+                let new_p: [f64; 4] = [0.0; 4]
+                let new_q: [f64; 4] = [0.0; 4]
+                for k in 0..4 {
+                    new_p[k] = c * xa[k] - s * xq[k]
+                    new_q[k] = s * xa[k] + c * xq[k]
+                }
+                a[p] = new_p
+                a[q] = new_q
+            }
+        }
+    }
+    let best = 0u64
+    let best_val = a[0][0]
+    for i in 1..4 {
+        if a[i][i] > best_val {
+            best_val = a[i][i]
+            best = i
+        }
+    }
+    [v[0][best], v[1][best], v[2][best], v[3][best]]
+}
+
+priv fn mat3_scale(m: ba_commands.math.Mat3, s: f64) -> ba_commands.math.Mat3 {
+    let cols = ba_commands.math.Mat3.to_cols(m)
+    let c0 = v3(cols[0], cols[1], cols[2])
+    let c1 = v3(cols[3], cols[4], cols[5])
+    let c2 = v3(cols[6], cols[7], cols[8])
+    ba_commands.math.Mat3.from_cols(vscale(c0, s), vscale(c1, s), vscale(c2, s))
+}
+
+priv fn mat4_from_mat3_trans(m: ba_commands.math.Mat3, t: ba_commands.math.Vec3) -> ba_commands.math.Mat4 {
+    let rows = ba_commands.math.Mat3.to_rows(m)
+    let r0 = ba_commands.math.Vec4.new(rows[0], rows[1], rows[2], t.x)
+    let r1 = ba_commands.math.Vec4.new(rows[3], rows[4], rows[5], t.y)
+    let r2 = ba_commands.math.Vec4.new(rows[6], rows[7], rows[8], t.z)
+    let r3 = ba_commands.math.Vec4.new(0.0, 0.0, 0.0, 1.0)
+    ba_commands.math.Mat4.from_rows(r0, r1, r2, r3)
+}
+
+pub fn similarity(
+    rest: Vec<ba_commands.math.Vec3>,
+    posed: Vec<ba_commands.math.Vec3>,
+) -> Option<(ba_commands.math.Mat3, ba_commands.math.Vec3)> {
+    let n = rest.len()
+    if n == 0 || posed.len() != n { return .None }
+    let count = n.to_f64()
+    let sum_r = v3(0.0, 0.0, 0.0)
+    let sum_p = v3(0.0, 0.0, 0.0)
+    for i in 0..n {
+        sum_r = vadd(sum_r, rest[i])
+        sum_p = vadd(sum_p, posed[i])
+    }
+    let from = vdiv_s(sum_r, count)
+    let to = vdiv_s(sum_p, count)
+    let s: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    let spread = 0.0
+    let moved = 0.0
+    for i in 0..n {
+        let p = vsub(rest[i], from)
+        let q = vsub(posed[i], to)
+        for row in 0..3 {
+            for col in 0..3 {
+                s[row][col] += v3_at(p, row) * v3_at(q, col)
+            }
+        }
+        spread += vlen_sq(p)
+        moved += vlen_sq(q)
+    }
+    if spread <= 0.0 || !std.f64.is_finite(spread) || !std.f64.is_finite(moved) {
+        return .None
+    }
+    let xx = s[0][0]
+    let xy = s[0][1]
+    let xz = s[0][2]
+    let yx = s[1][0]
+    let yy = s[1][1]
+    let yz = s[1][2]
+    let zx = s[2][0]
+    let zy = s[2][1]
+    let zz = s[2][2]
+    let mat: [[f64; 4]; 4] = [
+        [xx + yy + zz, yz - zy, zx - xz, xy - yx],
+        [yz - zy, xx - yy - zz, xy + yx, zx + xz],
+        [zx - xz, xy + yx, yy - xx - zz, yz + zy],
+        [xy - yx, zx + xz, yz + zy, zz - xx - yy],
+    ]
+    let quat_arr = dominant(mat)
+    let w = quat_arr[0]
+    let x = quat_arr[1]
+    let y = quat_arr[2]
+    let z = quat_arr[3]
+    let turn = ba_commands.math.Quat.from_xyzw(x, y, z, w)
+    if !ba_commands.math.Quat.is_finite(turn) || ba_commands.math.Quat.len_sq(turn) == 0.0 {
+        return .None
+    }
+    let qnorm = ba_commands.math.Quat.norm(turn)
+    let m3 = ba_commands.math.Quat.to_mat3(qnorm)
+    let scale = std.f64.sqrt(moved / spread)
+    let linear = mat3_scale(m3, scale)
+    let translation = vsub(to, ba_commands.math.Mat3.mul_vec(linear, from))
+    .Some((linear, translation))
+}
+
+pub fn rigid_pose(
+    rest: Vec<[f32; 3]>,
+    posed: Vec<[f64; 3]>,
+) -> Option<ba_commands.math.Mat4> {
+    if rest.len() == 0 || rest.len() != posed.len() { return .None }
+    let n = rest.len()
+    let rest_v: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(n)
+    let posed_v: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(n)
+    for i in 0..n {
+        rest_v.push(v3_from_f32(rest[i]))
+        posed_v.push(v3_from_arr(posed[i]))
+    }
+    let origin = rest_v[0]
+    let i_best: u64 = 0
+    let extent_sq = 0.0
+    for i in 0..n {
+        let d = vdist_sq(rest_v[i], origin)
+        if d > extent_sq {
+            extent_sq = d
+            i_best = i
+        }
+    }
+    if !std.f64.is_finite(extent_sq) { return .None }
+    let x = vsub(rest_v[i_best], origin)
+    let j_best: u64 = 0
+    let cross_best = 0.0
+    for i in 0..n {
+        let d = vlen_sq(vcross(vsub(rest_v[i], origin), x))
+        if std.f64.is_finite(d) && d > cross_best {
+            cross_best = d
+            j_best = i
+        }
+    }
+    let y = vsub(rest_v[j_best], origin)
+    let normal = vcross(x, y)
+    let k_best: u64 = 0
+    let plane_best = 0.0
+    for i in 0..n {
+        let d = abs_f64(vdot(vsub(rest_v[i], origin), normal))
+        if std.f64.is_finite(d) && d > plane_best {
+            plane_best = d
+            k_best = i
+        }
+    }
+    let z = vsub(rest_v[k_best], origin)
+    let basis = ba_commands.math.Mat3.from_cols(x, y, z)
+    let extent = std.f64.sqrt(extent_sq)
+    let det = abs_f64(ba_commands.math.Mat3.det(basis))
+    let linear = ba_commands.math.Mat3.identity()
+    let translation = v3(0.0, 0.0, 0.0)
+    if det > 1e-9 * extent * extent * extent {
+        let moved_basis = ba_commands.math.Mat3.from_cols(
+            vsub(posed_v[i_best], posed_v[0]),
+            vsub(posed_v[j_best], posed_v[0]),
+            vsub(posed_v[k_best], posed_v[0]),
+        )
+        let inv_opt = ba_commands.math.Mat3.inv(basis)
+        let inv = match inv_opt { .Some(v) => v, .None => return .None }
+        linear = ba_commands.math.Mat3.mul(moved_basis, inv)
+        translation = vsub(posed_v[0], ba_commands.math.Mat3.mul_vec(linear, origin))
+    } else {
+        let sim_opt = similarity(rest_v, posed_v)
+        let (lin, tr) = match sim_opt { .Some(v) => v, .None => return .None }
+        linear = lin
+        translation = tr
+    }
+    let reach = extent
+    for v in 0..n {
+        let d = vdist(posed_v[v], posed_v[0])
+        if d > reach { reach = d }
+    }
+    let tolerance = 1e-4 * reach
+    for v in 0..n {
+        let moved = ba_commands.math.Mat3.mul_vec(linear, rest_v[v])
+        let target = vadd(moved, translation)
+        if vdist(target, posed_v[v]) > tolerance {
+            return .None
+        }
+    }
+    .Some(mat4_from_mat3_trans(linear, translation))
+}
+
+pub fn object_world_matrix(obj: ba_commands.dom.ObjectData) -> ba_commands.math.Mat4 {
+    let loc = v3_from_f32(obj.location)
+    let scale = v3_from_f32(obj.scale)
+    let rot = if obj.rotation_mode == "QUATERNION" {
+        let q = obj.rotation_quaternion
+        ba_commands.math.Quat.from_xyzw(q[0].to_f64(), q[1].to_f64(), q[2].to_f64(), q[3].to_f64())
+    } else {
+        ba_commands.math.Quat.from_euler(v3_from_f32(obj.rotation_euler), "XYZ")
+    }
+    ba_commands.math.Mat4.from_trs(loc, rot, scale)
+}
+
+pub fn skin(
+    doc: ba_commands.dom.MemDoc,
+    object: ba_commands.dom.ObjectData,
+    authored: Authored,
+    surface: Surface,
+    mut rigid: std.BTreeMap<u64, bool>,
+) -> Option<(Anchor, ba_commands.math.Mat4)> {
+    if object.modifiers.len() == 0 { return .None }
+    let modifier = object.modifiers[0]
+    if !modifier.show_viewport || !modifier.show_render { return .None }
+    if modifier.kind != "ARMATURE" { return .None }
+    if modifier.vertex_group.len() > 0 { return .None }
+    if authored.vertex_groups.len() != 1 { return .None }
+    if object.parent is .Some && object.parent_type != "OBJECT" { return .None }
+    let bone_name = authored.vertex_groups[0].name
+    let rig_name = match modifier.object { .Some(n) => n, .None => return .None }
+    let rig_id = match find_object_id(doc, rig_name) { .Some(v) => v, .None => return .None }
+    let rig_idx_opt = object_index(doc, rig_id)
+    let rig_idx = match rig_idx_opt { .Some(v) => v, .None => return .None }
+    let rig_obj = doc.objects[rig_idx]
+    let binding = head_bone(doc, rig_obj, bone_name)?
+    let arm_data_id = rig_obj.data_id
+    let bone_deform = false
+    let rest_position = false
+    for i in 0..doc.armatures.len() {
+        let arm = doc.armatures[i]
+        if arm.id == arm_data_id {
+            if arm.pose_position == "REST" { rest_position = true }
+            for bi in 0..arm.bones.len() {
+                if arm.bones[bi].name == bone_name {
+                    bone_deform = arm.bones[bi].use_deform
+                }
+            }
+        }
+    }
+    if !bone_deform || rest_position { return .None }
+    let n = authored.positions.len()
+    if n == 0 || n > 4_000_000 { return .None }
+    let rigid_ok = match rigid.get_cloned(object.id) {
+        .Some(v) => v,
+        .None => {
+            let ok = authored.weights_by_vertex.len() == n
+            if ok {
+                for vi in 0..n {
+                    let row = authored.weights_by_vertex[vi]
+                    let has = false
+                    for wi in 0..row.len() {
+                        let (g, w) = row[wi]
+                        if g == 0u32 && w == 1.0f32 { has = true }
+                    }
+                    if !has { ok = false; break }
+                }
+            }
+            rigid.insert(object.id, ok)
+            ok
+        }
+    }
+    if !rigid_ok { return .None }
+    let rest_arr: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    let posed_arr: Vec<[f64; 3]> = Vec.with_capacity<[f64; 3]>(n)
+    let _ = rest_arr
+    let _ = posed_arr
+    let rest_v: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(n)
+    for i in 0..n { rest_v.push(authored.positions[i]) }
+    let posed_v: Vec<[f64; 3]> = Vec.with_capacity<[f64; 3]>(n)
+    for i in 0..n { posed_v.push(v3_to_arr(surface.points[i])) }
+    let rest_f32: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n)
+    for i in 0..n {
+        let p = authored.positions[i]
+        rest_f32.push([p.x.to_f32(), p.y.to_f32(), p.z.to_f32()])
+    }
+    let pose_opt = rigid_pose(rest_f32, posed_v)
+    let pose = match pose_opt { .Some(v) => v, .None => return .None }
+    .Some((binding, pose))
+}
+
+pub fn Part.read(
+    doc: ba_commands.dom.MemDoc,
+    object: ba_commands.dom.ObjectData,
+    world: ba_commands.math.Mat4,
+    local: Local,
+    authored_opt: Option<Authored>,
+    mut rigid: std.BTreeMap<u64, bool>,
+) -> Option<Part> {
+    let r = role(object.name)?
+    let authored = match authored_opt { .Some(a) => a, .None => return .None }
+    if object.constraints.len() > 0 { return .None }
+    match object.rigid_body { .Some(_) => return .None, .None => {} }
+    let mods = object.modifiers
+    let cage: Option<(u64, u64)> = .None
+    let transform = world
+    let skinned = mods.len() == 1 && mods[0].kind == "ARMATURE"
+    let anchor: Option<Anchor> = if skinned {
+        if authored.shape_keys { return .None }
+        let (a, pose) = match skin(doc, object, authored, surface_from_local(local, authored), mut rigid) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        transform = ba_commands.math.Mat4.mul(transform, pose)
+        .Some(a)
+    } else {
+        if mods.len() == 0 {
+            if authored.shape_keys && !Local.unchanged_shape(local, surface_from_local(local, authored), authored) {
+                return .None
+            }
+        } else {
+            if r == Role.Detail {
+                return .None
+            }
+            for i in 0..mods.len() {
+                if mods[i].kind != "NODES" { return .None }
+            }
+            cage = Local.preserved_cage(local, surface_from_local(local, authored), authored)
+            if match cage { .Some(_) => false, .None => true } { return .None }
+        }
+        parent_anchor(doc, object.id)
+    }
+    let head: Option<Head> = if r == Role.Head {
+        let upper = ba_commands.math.Mat4.upper3(transform)
+        let inv_opt = ba_commands.math.Mat3.inv(upper)
+        let inv = match inv_opt { .Some(v) => v, .None => return .None }
+        let normal_m = ba_commands.math.Mat3.transpose(inv)
+        let axes: [ba_commands.math.Vec3; 3] = [v3(0.0,0.0,0.0), v3(0.0,0.0,0.0), v3(0.0,0.0,0.0)]
+        for ai in 0..3 {
+            let a = ba_commands.math.Vec3.axis(ai)
+            axes[ai] = vnorm(ba_commands.math.Mat3.mul_vec(normal_m, a))
+        }
+        .Some(Head {
+            id: object.id,
+            skinned: skinned,
+            cage: cage,
+            axes: axes,
+        })
+    } else {
+        .None
+    }
+    .Some(Part { anchor: anchor, head: head })
+}
+
+priv fn surface_from_local(local: Local, authored: Authored) -> Surface {
+    let points: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(authored.positions.len())
+    for i in 0..authored.positions.len() { points.push(authored.positions[i]) }
+    let faces: Vec<[u64; 3]> = Vec.with_capacity<[u64; 3]>(local.faces.len())
+    for i in 0..local.faces.len() { faces.push(local.faces[i]) }
+    Surface.new(points, faces)
+}
+
+pub struct Shell {
+    pub planes: Vec<(ba_commands.math.Vec3, f64)>
+    pub width: f64
+}
+
+pub fn Shell.new(head: Mesh, axes: [ba_commands.math.Vec3; 3], cage: Option<(u64, u64)>) -> Shell {
+    let planes: Vec<(ba_commands.math.Vec3, f64)> = Vec.with_capacity<(ba_commands.math.Vec3, f64)>(122)
+    let width = std.f64.INFINITY
+    for i in 0..3 {
+        let axis = axes[i]
+        for j in 0..3 {
+            if i != j {
+                let other = axes[j]
+                let ss: [f64; 2] = [-0.25, 0.25]
+                for s_i in 0..2 {
+                    let dir_opt = try_normalize(vadd(axis, vscale(other, ss[s_i])))
+                    if dir_opt is .Some(dir) {
+                        planes.push((dir, Surface.support(head.surface, dir)))
+                        planes.push((vneg(dir), Surface.support(head.surface, vneg(dir))))
+                    }
+                }
+            }
+        }
+        let b = (i + 1) % 3
+        let c = (i + 2) % 3
+        for jj in -2i32..=2i32 {
+            for kk in -2i32..=2i32 {
+                let jf = jj.to_f64()
+                let kf = kk.to_f64()
+                if (b < i && abs_f64(jf) == 2.0) || (c < i && abs_f64(kf) == 2.0) {
+                    continue
+                }
+                let dir_raw = vadd(vadd(vscale(axis, 2.0), vscale(axes[b], jf)), vscale(axes[c], kf))
+                let dir_opt = try_normalize(dir_raw)
+                if dir_opt is .Some(dir) {
+                    let high = Surface.support(head.surface, dir)
+                    let low = Surface.support(head.surface, vneg(dir))
+                    planes.push((dir, high))
+                    planes.push((vneg(dir), low))
+                    width = min_f64(width, high + low)
+                }
+            }
+        }
+    }
+    match cage {
+        .Some(range) => {
+            let (ra, rb) = range
+            let lo_ids: Vec<u64> = Vec.new<u64>()
+            let _ = lo_ids
+            for ai in 0..3 {
+                let axis = axes[ai]
+                let lo = std.f64.INFINITY
+                let hi = std.f64.NEG_INFINITY
+                let idx = ra
+                while idx < rb && idx < head.points.len() {
+                    let d = vdot(head.points[idx], axis)
+                    if d < lo { lo = d }
+                    if d > hi { hi = d }
+                    idx += 1
+                }
+                width = min_f64(width, hi - lo)
+                if Surface.support(head.surface, axis) > hi + 0.06 * (hi - lo)
+                    || Surface.support(head.surface, vneg(axis)) > -lo + 0.06 * (hi - lo)
+                {
+                    width = 0.0
+                }
+            }
+        }
+        .None => {}
+    }
+    Shell { planes: planes, width: width }
+}
+
+pub fn Shell.seated(s: Shell, part: Mesh, depth: f64) -> bool {
+    if !(depth > 0.0 && depth <= s.width * 0.02 && std.f64.is_finite(s.width)) {
+        return false
+    }
+    for fi in 0..part.faces.len() {
+        let tri = Mesh.triangle(part, fi)
+        let any_plane = false
+        for pi in 0..s.planes.len() {
+            let (dir, limit) = s.planes[pi]
+            let all = true
+            for k in 0..3 {
+                let d = vdot(tri[k], dir) - limit
+                if d < -s.width * 0.04 {
+                    all = false
+                    break
+                }
+            }
+            if all { any_plane = true; break }
+        }
+        if !any_plane { return false }
+    }
+    for pi in 0..s.planes.len() {
+        let (dir, limit) = s.planes[pi]
+        if Surface.support(part.surface, dir) > limit {
+            return true
+        }
+    }
+    false
+}
+
+pub fn fitted_seated(a: Mesh, b: Mesh, depth: f64) -> bool {
+    let a_head = match a.part { .Some(p) => match p.head { .Some(_) => true, .None => false }, .None => false }
+    if a_head {
+        fitted_check(a, b, depth)
+    } else {
+        fitted_check(b, a, depth)
+    }
+}
+
+priv fn fitted_check(host: Mesh, detail: Mesh, depth: f64) -> bool {
+    let host_part = match host.part { .Some(p) => p, .None => return false }
+    let detail_part = match detail.part { .Some(p) => p, .None => return false }
+    let head = match host_part.head { .Some(h) => h, .None => return false }
+    let binding = match detail_part.anchor { .Some(a) => a, .None => return false }
+    let attached = match binding {
+        Anchor.Object { id } => !head.skinned && id == head.id,
+        Anchor.Bone { rig, bone } => match host_part.anchor {
+            .Some(Anchor.Bone { rig: hr, bone: hb }) => hr == rig && hb == bone,
+            _ => false
+        }
+    }
+    if !attached { return false }
+    for i in 0..3 {
+        if !v3_is_finite(head.axes[i]) { return false }
+    }
+    if match head.cage { .None => !host.surface.closed, .Some(_) => false } {
+        return false
+    }
+    let shell = Shell.new(host, head.axes, head.cage)
+    Shell.seated(shell, detail, depth)
+}
+
+pub struct Mesh {
+    pub part: Option<Part>
+    pub name: str
+    pub bounds: Bounds
+    pub animated: bool
+    pub signature: Option<str>
+    pub missing: bool
+    pub points: Vec<ba_commands.math.Vec3>
+    pub faces: Vec<[u64; 3]>
+    pub quad_first: Vec<bool>
+    pub surface: Surface
+    pub authored: Option<Authored>
+    pub object_scale: ba_commands.math.Vec3
+}
+
+pub fn triangle_of(s: Surface, i: u64) -> [ba_commands.math.Vec3; 3] {
+    let f = s.faces[i]
+    [s.points[f[0]], s.points[f[1]], s.points[f[2]]]
+}
+
+pub fn Mesh.triangle(m: Mesh, i: u64) -> [ba_commands.math.Vec3; 3] {
+    let f = m.faces[i]
+    [m.points[f[0]], m.points[f[1]], m.points[f[2]]]
+}
+
+pub fn Mesh.other_diagonal(m: Mesh, i: u64) -> Option<[[u64; 3]; 2]> {
+    let qf_opt = m.quad_first.get_cloned(i)
+    let qf = match qf_opt { .Some(v) => v, .None => return .None }
+    let first = if qf {
+        i
+    } else {
+        match ba_commands.jv.sub_u64(i, 1) { .Some(v) => v, .None => return .None }
+    }
+    let first_qf = match m.quad_first.get_cloned(first) { .Some(v) => v, .None => return .None }
+    if !first_qf { return .None }
+    let a = m.faces[first]
+    let b = match m.faces.get_cloned(first + 1) { .Some(v) => v, .None => return .None }
+    let u_opt: Option<u64> = .None
+    for i_a in 0..3 {
+        let val = a[i_a]
+        let in_b = false
+        for i_b in 0..3 { if b[i_b] == val { in_b = true } }
+        if !in_b { u_opt = .Some(val); break }
+    }
+    let u = match u_opt { .Some(v) => v, .None => return .None }
+    let v_opt: Option<u64> = .None
+    for i_b in 0..3 {
+        let val = b[i_b]
+        let in_a = false
+        for i_a in 0..3 { if a[i_a] == val { in_a = true } }
+        if !in_a { v_opt = .Some(val); break }
+    }
+    let v = match v_opt { .Some(v) => v, .None => return .None }
+    let common: Vec<u64> = Vec.new<u64>()
+    for i_a in 0..3 {
+        let val = a[i_a]
+        for i_b in 0..3 {
+            if b[i_b] == val { common.push(val) }
+        }
+    }
+    if common.len() < 2 { return .None }
+    .Some([[u, v, common[0]], [u, v, common[1]]])
+}
+
+pub fn geometry_signature(points: Vec<ba_commands.math.Vec3>, faces: Vec<[u64; 3]>) -> str {
+    let w = ba_commands.jv.BinWriter.new()
+    for i in 0..points.len() {
+        let p = points[i]
+        ba_commands.jv.BinWriter.put_f64_le(mut w, p.x)
+        ba_commands.jv.BinWriter.put_f64_le(mut w, p.y)
+        ba_commands.jv.BinWriter.put_f64_le(mut w, p.z)
+    }
+    for i in 0..faces.len() {
+        let f = faces[i]
+        ba_commands.jv.BinWriter.put_u64_le(mut w, f[0])
+        ba_commands.jv.BinWriter.put_u64_le(mut w, f[1])
+        ba_commands.jv.BinWriter.put_u64_le(mut w, f[2])
+    }
+    let bytes = ba_commands.jv.BinWriter.into_vec(move w)
+    ba_commands.jv.blake3_hex(bytes.view_of())
+}
+
+pub struct Source {
+    pub name: str
+    pub object_id: u64
+}
+
+pub struct Sweep {
+    pub sources: Vec<Source>
+    pub multiple: bool
+}
+
+pub fn Sweep.new(sources: Vec<Source>, multiple: bool) -> Sweep {
+    Sweep { sources: sources.clone(), multiple: multiple }
+}
+
+pub fn Sweep.read(
+    sweep: Sweep,
+    engine: ba_commands.dom.NativeEngine,
+    mut rigid: std.BTreeMap<u64, bool>,
+) -> Vec<Mesh> {
+    let doc = engine.doc
+    let out: Vec<Mesh> = Vec.with_capacity<Mesh>(sweep.sources.len())
+    for si in 0..sweep.sources.len() {
+        let src = sweep.sources[si]
+        let idx_opt = object_index(doc, src.object_id)
+        let idx = match idx_opt { .Some(v) => v, .None => continue }
+        let obj = doc.objects[idx]
+        if obj.hide_render { continue }
+        if obj.obj_type != "MESH" { continue }
+        let mesh_opt: Option<ba_commands.dom.MeshData> = .None
+        for mi in 0..doc.meshes.len() {
+            if doc.meshes[mi].id == obj.data_id {
+                mesh_opt = .Some(doc.meshes[mi].clone())
+            }
+        }
+        let mesh = match mesh_opt { .Some(m) => m, .None => continue }
+        let authored = Authored.from_data(mesh, obj)
+        let world = object_world_matrix(obj)
+        let points: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(mesh.geom.positions.len())
+        for pi in 0..mesh.geom.positions.len() {
+            let local = v3_from_f32(mesh.geom.positions[pi])
+            points.push(ba_commands.math.Mat4.transform_point(world, local))
+        }
+        let geom = mesh.geom
+        let faces: Vec<[u64; 3]> = Vec.new<[u64; 3]>()
+        if geom.face_offsets.len() >= 2 && geom.corner_verts.len() > 0 {
+            for fi in 0..geom.face_offsets.len() - 1 {
+                let s_i = geom.face_offsets[fi]
+                let e_i = geom.face_offsets[fi + 1]
+                if s_i < 0 || e_i < s_i { continue }
+                let start = s_i.to_u64()
+                let end = e_i.to_u64()
+                if end > geom.corner_verts.len() { continue }
+                let verts: Vec<u64> = Vec.with_capacity<u64>(end - start)
+                for k in start..end {
+                    let cv = geom.corner_verts[k]
+                    if cv >= 0 { verts.push(cv.to_u64()) }
+                }
+                if verts.len() < 3 { continue }
+                if verts.len() == 3 {
+                    faces.push([verts[0], verts[1], verts[2]])
+                } else if verts.len() == 4 {
+                    faces.push([verts[0], verts[1], verts[2]])
+                    faces.push([verts[0], verts[2], verts[3]])
+                } else {
+                    let pts: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(verts.len())
+                    for vi in 0..verts.len() {
+                        let vi64 = verts[vi]
+                        if vi64 < mesh.geom.positions.len() {
+                            pts.push(v3_from_f32(mesh.geom.positions[vi64]))
+                        }
+                    }
+                    if pts.len() == verts.len() {
+                        let tris = ba_commands.math.triangulate_polygon_3d(pts.view_of())
+                        for ti in 0..tris.len() {
+                            let t = tris[ti]
+                            faces.push([verts[t[0].to_u64()], verts[t[1].to_u64()], verts[t[2].to_u64()]])
+                        }
+                    }
+                }
+            }
+        }
+        let surface = Surface.new(points, faces)
+        let local_opt = Local.new(surface, false)
+        let local = match local_opt { .Some(v) => v, .None => continue }
+        let final_faces = local.faces
+        let final_surface = Surface.new(surface.points, final_faces)
+        let quad_first: Vec<bool> = Vec.new<bool>()
+        let part = Part.read(doc, obj, world, Local { faces: final_faces.clone() }, .Some(authored.clone()), mut rigid)
+        let sig: Option<str> = if sweep.multiple {
+            Option.Some(geometry_signature(final_surface.points, final_faces))
+        } else {
+            Option.None
+        }
+        let animated = obj.action is .Some
+        let bounds = Bounds.of(final_surface.points.view_of())
+        out.push(Mesh {
+            part: part,
+            name: obj.name.clone(),
+            bounds: bounds,
+            animated: animated,
+            signature: sig,
+            missing: false,
+            points: final_surface.points.clone(),
+            faces: final_faces,
+            quad_first: quad_first,
+            surface: final_surface,
+            authored: .Some(authored),
+            object_scale: v3_from_f32(obj.scale),
+        })
+    }
+    out
+}
+
+pub fn check_self_intersection(mesh: Mesh, frame: i32, mm: f64) -> Vec<GeomFinding> {
+    let out: Vec<GeomFinding> = Vec.new<GeomFinding>()
+    let n = mesh.faces.len()
+    if n == 0 { return out }
+    let count: u64 = 0
+    let first_loc: Option<[f64; 3]> = .None
+    let first_pair: Option<(u64, u64)> = .None
+    let pairs = ba_commands.math.Bvh.overlaps_bvh(mesh.surface.bvh, mesh.surface.bvh)
+    for pi in 0..pairs.len() {
+        let (ia, ib) = pairs[pi]
+        let i = ia.to_u64()
+        let j = ib.to_u64()
+        if i >= j { continue }
+        let fi = mesh.faces[i]
+        let fj = mesh.faces[j]
+        let share = false
+        for a in 0..3 { for b in 0..3 { if fi[a] == fj[b] { share = true } } }
+        if share { continue }
+        let ta = Mesh.triangle(mesh, i)
+        let tb = Mesh.triangle(mesh, j)
+        match segment(ta, tb) {
+            .Some((lo, hi)) => {
+                count += 1
+                if match first_loc { .None => true, .Some(_) => false } {
+                    let mid = vscale(vadd(lo, hi), 0.5)
+                    first_loc = .Some([mid.x, mid.y, mid.z])
+                    first_pair = .Some((i, j))
+                }
+            }
+            .None => {}
+        }
+    }
+    if count > 0 {
+        let details = ba_commands.jv.obj()
+        ba_commands.jv.set(mut details, "crossings", ba_commands.jv.u64_v(count))
+        if first_pair is .Some((i, j)) {
+            ba_commands.jv.set(mut details, "first_face", ba_commands.jv.u64_v(i))
+            ba_commands.jv.set(mut details, "second_face", ba_commands.jv.u64_v(j))
+        }
+        let msg = "mesh self-intersects at ${count} face pairs"
+        let _ = mm
+        out.push(GeomFinding.new(
+            RULE_SELF_INTERSECTION, "geometry", SEV_ERROR, msg, mesh.name, .None, frame,
+            first_loc, .Some(count.to_f64()), .Some(0.0), move details,
+        ))
+    }
+    out
+}
+
+pub fn check_mesh_geometry(mesh: Mesh, frame: i32) -> Vec<GeomFinding> {
+    let out: Vec<GeomFinding> = Vec.new<GeomFinding>()
+    let name = mesh.name
+    let counts = edge_counts(mesh.faces)
+    let entries = counts.entries_cloned()
+    let open_edges: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let non_manifold: Vec<(u64, u64, u32)> = Vec.new<(u64, u64, u32)>()
+    for i in 0..entries.len() {
+        let (key, c) = entries[i]
+        if c == 1u32 {
+            open_edges.push(key)
+        } else if c > 2u32 {
+            non_manifold.push((key.0, key.1, c))
+        }
+    }
+    if open_edges.len() > 0 {
+        let details = ba_commands.jv.obj()
+        ba_commands.jv.set(mut details, "edge_count", ba_commands.jv.u64_v(open_edges.len()))
+        let loc: Option<[f64; 3]> = if open_edges.len() > 0 {
+            let (a, b) = open_edges[0]
+            if a < mesh.points.len() && b < mesh.points.len() {
+                let p = vscale(vadd(mesh.points[a], mesh.points[b]), 0.5)
+                Option.Some([p.x, p.y, p.z])
+            } else { Option.None }
+        } else { Option.None }
+        let msg = "open boundary has ${open_edges.len()} edges"
+        out.push(GeomFinding.new(
+            RULE_OPEN_BOUNDARY, "geometry", SEV_WARNING, msg, name, .None, frame,
+            loc, .Some(open_edges.len().to_f64()), .Some(0.0), move details,
+        ))
+    }
+    if non_manifold.len() > 0 {
+        let details = ba_commands.jv.obj()
+        ba_commands.jv.set(mut details, "edge_count", ba_commands.jv.u64_v(non_manifold.len()))
+        let (a, b, c) = non_manifold[0]
+        let loc: Option<[f64; 3]> = if a < mesh.points.len() && b < mesh.points.len() {
+            let p = vscale(vadd(mesh.points[a], mesh.points[b]), 0.5)
+            Option.Some([p.x, p.y, p.z])
+        } else { Option.None }
+        let msg = "non-manifold edge has ${c} faces"
+        out.push(GeomFinding.new(
+            RULE_NON_MANIFOLD, "geometry", SEV_ERROR, msg, name, .None, frame,
+            loc, .Some(c.to_f64()), .Some(2.0), move details,
+        ))
+    }
+    for i in 0..mesh.faces.len() {
+        let tri = Mesh.triangle(mesh, i)
+        if tri_is_degenerate(tri) {
+            let cen = vscale(vadd(vadd(tri[0], tri[1]), tri[2]), 1.0 / 3.0)
+            let details = ba_commands.jv.obj()
+            ba_commands.jv.set(mut details, "face", ba_commands.jv.u64_v(i))
+            let msg = "degenerate face ${i} has area ${tri_area(tri)}"
+            out.push(GeomFinding.new(
+                RULE_DEGENERATE_FACE, "geometry", SEV_WARNING, msg, name, .None, frame,
+                .Some([cen.x, cen.y, cen.z]), .Some(tri_area(tri)), .Some(DEGENERATE_AREA_EPS), move details,
+            ))
+        }
+    }
+    if mesh.surface.closed && mesh.faces.len() > 0 {
+        let tris_u32: Vec<[u32; 3]> = Vec.with_capacity<[u32; 3]>(mesh.faces.len())
+        for i in 0..mesh.faces.len() {
+            let f = mesh.faces[i]
+            tris_u32.push([f[0].to_u32(), f[1].to_u32(), f[2].to_u32()])
+        }
+        let vol = ba_commands.math.mesh_signed_volume(mesh.points.view_of(), tris_u32.view_of())
+        if vol < 0.0 {
+            let details = ba_commands.jv.obj()
+            ba_commands.jv.set(mut details, "signed_volume", ba_commands.jv.f64_v(vol))
+            let msg = "mesh winding is inverted (signed volume ${vol})"
+            out.push(GeomFinding.new(
+                RULE_FLIPPED_NORMAL, "geometry", SEV_WARNING, msg, name, .None, frame,
+                .None, .Some(vol), .Some(0.0), move details,
+            ))
+        }
+    }
+    let used: Vec<bool> = Vec.filled<bool>(mesh.points.len(), false)
+    let used_mut = used.clone()
+    for i in 0..mesh.faces.len() {
+        let f = mesh.faces[i]
+        if f[0] < used_mut.len() { used_mut[f[0]] = true }
+        if f[1] < used_mut.len() { used_mut[f[1]] = true }
+        if f[2] < used_mut.len() { used_mut[f[2]] = true }
+    }
+    let loose_count: u64 = 0
+    let loose_first: Option<[f64; 3]> = .None
+    for i in 0..used_mut.len() {
+        if !used_mut[i] {
+            loose_count += 1
+            if match loose_first { .None => true, .Some(_) => false } {
+                let p = mesh.points[i]
+                loose_first = .Some([p.x, p.y, p.z])
+            }
+        }
+    }
+    if loose_count > 0 {
+        let details = ba_commands.jv.obj()
+        ba_commands.jv.set(mut details, "loose_vertices", ba_commands.jv.u64_v(loose_count))
+        let msg = "mesh has ${loose_count} loose vertices"
+        out.push(GeomFinding.new(
+            RULE_LOOSE_VERT, "geometry", SEV_WARNING, msg, name, .None, frame,
+            loose_first, .Some(loose_count.to_f64()), .Some(0.0), move details,
+        ))
+    }
+    match mesh.authored {
+        .Some(authored) => {
+            let offsets = authored.face_offsets
+            if offsets.len() >= 2 {
+                let ngon_count: u64 = 0
+                let ngon_size: u64 = 0
+                for i in 0..offsets.len() - 1 {
+                    let s_i = offsets[i]
+                    let e_i = offsets[i + 1]
+                    if s_i >= 0 && e_i >= s_i {
+                        let n = e_i.to_u64() - s_i.to_u64()
+                        if n > 4 {
+                            ngon_count += 1
+                            if n > ngon_size { ngon_size = n }
+                        }
+                    }
+                }
+                if ngon_count > 0 {
+                    let details = ba_commands.jv.obj()
+                    ba_commands.jv.set(mut details, "ngon_count", ba_commands.jv.u64_v(ngon_count))
+                    ba_commands.jv.set(mut details, "max_sides", ba_commands.jv.u64_v(ngon_size))
+                    let msg = "mesh has ${ngon_count} ngons (max ${ngon_size} sides)"
+                    out.push(GeomFinding.new(
+                        RULE_NGON, "geometry", SEV_INFO, msg, name, .None, frame,
+                        .None, .Some(ngon_count.to_f64()), .Some(4.0), move details,
+                    ))
+                }
+            }
+        }
+        .None => {}
+    }
+    let s = mesh.object_scale
+    if s.x < 0.0 || s.y < 0.0 || s.z < 0.0 {
+        let details = ba_commands.jv.obj()
+        ba_commands.jv.set(mut details, "scale", ba_commands.jv.f32_3_v([s.x.to_f32(), s.y.to_f32(), s.z.to_f32()]))
+        let msg = "object has negative scale"
+        out.push(GeomFinding.new(
+            RULE_NEGATIVE_SCALE, "geometry", SEV_WARNING, msg, name, .None, frame,
+            .None, .Some(1.0), .Some(0.0), move details,
+        ))
+    }
+    let sx_ok = abs_f64(s.x - 1.0) <= SCALE_EPS
+    let sy_ok = abs_f64(s.y - 1.0) <= SCALE_EPS
+    let sz_ok = abs_f64(s.z - 1.0) <= SCALE_EPS
+    if !(sx_ok && sy_ok && sz_ok) {
+        let details = ba_commands.jv.obj()
+        ba_commands.jv.set(mut details, "scale", ba_commands.jv.f32_3_v([s.x.to_f32(), s.y.to_f32(), s.z.to_f32()]))
+        let msg = "object scale is not applied"
+        out.push(GeomFinding.new(
+            RULE_UNAPPLIED_SCALE, "geometry", SEV_INFO, msg, name, .None, frame,
+            .None, .Some(1.0), .Some(1.0), move details,
+        ))
+    }
+    let self_findings = check_self_intersection(mesh, frame, 1000.0)
+    for i in 0..self_findings.len() { out.push(self_findings[i].clone()) }
+    out
+}
+
+pub fn check_pair(a: Mesh, b: Mesh, mm_per_unit: f64, frame: i32) -> Vec<GeomFinding> {
+    let out: Vec<GeomFinding> = Vec.new<GeomFinding>()
+    let pairs = ba_commands.math.Bvh.overlaps_bvh(a.surface.bvh, b.surface.bvh)
+    let crossings: u64 = 0
+    let coplanar_pairs: u64 = 0
+    let first_cross_loc: Option<[f64; 3]> = .None
+    let first_coplanar_loc: Option<[f64; 3]> = .None
+    for pi in 0..pairs.len() {
+        let (ia, ib) = pairs[pi]
+        let ta = triangle_of(a.surface, ia.to_u64())
+        let tb = triangle_of(b.surface, ib.to_u64())
+        match segment(ta, tb) {
+            .Some((lo, hi)) => {
+                crossings += 1
+                if match first_cross_loc { .None => true, .Some(_) => false } {
+                    let mid = vscale(vadd(lo, hi), 0.5)
+                    first_cross_loc = .Some([mid.x, mid.y, mid.z])
+                }
+            }
+            .None => {}
+        }
+        if coplanar_overlap(ta, tb) {
+            coplanar_pairs += 1
+            if match first_coplanar_loc { .None => true, .Some(_) => false } {
+                let ca = vscale(vadd(vadd(ta[0], ta[1]), ta[2]), 1.0 / 3.0)
+                let cb = vscale(vadd(vadd(tb[0], tb[1]), tb[2]), 1.0 / 3.0)
+                let mid = vscale(vadd(ca, cb), 0.5)
+                first_coplanar_loc = .Some([mid.x, mid.y, mid.z])
+            }
+        }
+    }
+    let mm = mm_per_unit
+    let scratch = Scratch.new()
+    let meas_opt = Surface.measure(a.surface, b.surface, crossings, mm, mut scratch)
+    match meas_opt {
+        .Some(meas) => {
+            let kind0 = if crossings == 0u64 && (meas.a_in_b != meas.b_in_a) {
+                RULE_CONTAINMENT
+            } else if meas.max is .Some(d) && d <= SEAM_MM + 8.0 * f32_eps() {
+                RULE_SEAM
+            } else {
+                RULE_CLIPPING
+            }
+            let reported_crossings: u64 = crossings
+            let reported_loc: Option<[f64; 3]> = first_cross_loc
+            if crossings == 0u64 && kind0 == RULE_CLIPPING && coplanar_pairs > 0u64 {
+                reported_crossings = coplanar_pairs
+                reported_loc = first_coplanar_loc
+            }
+            let details = ba_commands.jv.obj()
+            ba_commands.jv.set(mut details, "intersecting_tris", ba_commands.jv.u64_v(reported_crossings))
+            let depth = ba_commands.jv.obj()
+            match meas.max {
+                .Some(m) => ba_commands.jv.set(mut depth, "max", ba_commands.jv.f64_v(m)),
+                .None => ba_commands.jv.set(mut depth, "max", ba_commands.jv.null_v()),
+            }
+            match meas.p95 {
+                .Some(p) => ba_commands.jv.set(mut depth, "p95", ba_commands.jv.f64_v(p)),
+                .None => ba_commands.jv.set(mut depth, "p95", ba_commands.jv.null_v()),
+            }
+            ba_commands.jv.set(mut details, "depth_mm", move depth)
+            ba_commands.jv.set(mut details, "outline_mm", ba_commands.jv.f64_v(meas.outline_mm))
+            ba_commands.jv.set(mut details, "a_in_b", ba_commands.jv.bool_v(meas.a_in_b))
+            ba_commands.jv.set(mut details, "b_in_a", ba_commands.jv.bool_v(meas.b_in_a))
+            let depth_units = match meas.max {
+                .Some(v) => v / mm,
+                .None => 0.0,
+            }
+            let fitted = meas.contacts.len() > 0u64 && match meas.max {
+                .Some(_) => fitted_seated(a, b, depth_units),
+                .None => false,
+            }
+            let kind = if fitted {
+                ba_commands.jv.set(mut details, "contact_kind", ba_commands.jv.str_v(kind0))
+                RULE_FITTED_ATTACHMENT
+            } else {
+                kind0
+            }
+            let value = match meas.max { .Some(v) => v, .None => 0.0 }
+            let error = !fitted && kind != RULE_SEAM
+            let sev = if error {
+                SEV_ERROR
+            } else if kind == RULE_FITTED_ATTACHMENT || (kind == RULE_SEAM && value == 0.0) {
+                SEV_INFO
+            } else {
+                SEV_WARNING
+            }
+            let msg = if kind == RULE_CONTAINMENT {
+                "containment between ${a.name} and ${b.name}"
+            } else if kind == RULE_SEAM {
+                "seam between ${a.name} and ${b.name} (depth ${value} mm)"
+            } else if kind == RULE_FITTED_ATTACHMENT {
+                "fitted attachment between ${a.name} and ${b.name}"
+            } else {
+                "clipping between ${a.name} and ${b.name} (depth ${value} mm)"
+            }
+            let cat = if kind == RULE_FITTED_ATTACHMENT { "fitted" } else { "geometry" }
+            out.push(GeomFinding.new(
+                kind, cat, sev, msg, a.name, .Some(b.name.clone()), frame,
+                reported_loc, .Some(value), .Some(SEAM_MM), move details,
+            ))
+        }
+        .None => {}
+    }
+    if a.surface.closed && b.surface.closed {
+        let radius = (DEFAULT_NEAR_GAP_MM + 1e-9) / mm
+        match near_gap(a.surface, b.surface, radius) {
+            .Some((gap, pa, pb)) => {
+                let gap_mm = gap * mm
+                if gap_mm > 0.0 && gap_mm <= DEFAULT_NEAR_GAP_MM + 1e-9 && std.f64.is_finite(gap_mm) {
+                    let mid = vscale(vadd(pa, pb), 0.5)
+                    let details = ba_commands.jv.obj()
+                    ba_commands.jv.set(mut details, "a", ba_commands.jv.str_v(a.name.clone()))
+                    ba_commands.jv.set(mut details, "b", ba_commands.jv.str_v(b.name.clone()))
+                    ba_commands.jv.set(mut details, "gap_mm", ba_commands.jv.f64_v(gap_mm))
+                    ba_commands.jv.set(mut details, "closest_a", ba_commands.jv.f64_3_v([pa.x, pa.y, pa.z]))
+                    ba_commands.jv.set(mut details, "closest_b", ba_commands.jv.f64_3_v([pb.x, pb.y, pb.z]))
+                    let msg = "Objects ${a.name} and ${b.name} almost touch (gap ${gap_mm} mm); join with boolean union or move one."
+                    let hint = "Move ${a.name} and ${b.name} into contact or more than ${DEFAULT_NEAR_GAP_MM} mm apart, or allowlist this pair with a reason."
+                    ba_commands.jv.set(mut details, "message", ba_commands.jv.str_v(msg))
+                    ba_commands.jv.set(mut details, "fix_hint", ba_commands.jv.str_v(hint))
+                    out.push(GeomFinding.new(
+                        RULE_NEAR_GAP, "geometry", SEV_WARNING, msg, a.name, .Some(b.name.clone()), frame,
+                        .Some([mid.x, mid.y, mid.z]), .Some(gap_mm), .Some(DEFAULT_NEAR_GAP_MM), move details,
+                    ))
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn check_folds(mesh: Mesh, rest_points: Vec<ba_commands.math.Vec3>, frame: i32) -> Vec<GeomFinding> {
+    let out: Vec<GeomFinding> = Vec.new<GeomFinding>()
+    let crossings = new_crossings(rest_points, mesh.points, mesh.faces)
+    if crossings.count > 0 {
+        let details = ba_commands.jv.obj()
+        ba_commands.jv.set(mut details, "count", ba_commands.jv.u64_v(crossings.count))
+        ba_commands.jv.set(mut details, "incomplete", ba_commands.jv.bool_v(crossings.incomplete))
+        let loc: Option<[f64; 3]> = .None
+        if crossings.examples.len() > 0 {
+            let i = crossings.examples[0][0]
+            let j = crossings.examples[0][1]
+            if i < mesh.faces.len() && j < mesh.faces.len() {
+                let ta = Mesh.triangle(mesh, i)
+                let tb = Mesh.triangle(mesh, j)
+                let ca = vscale(vadd(vadd(ta[0], ta[1]), ta[2]), 1.0 / 3.0)
+                let cb = vscale(vadd(vadd(tb[0], tb[1]), tb[2]), 1.0 / 3.0)
+                let mid = vscale(vadd(ca, cb), 0.5)
+                loc = .Some([mid.x, mid.y, mid.z])
+            }
+        }
+        let msg = "pose fold: ${crossings.count} new self-intersections"
+        out.push(GeomFinding.new(
+            RULE_FOLD, "deformation", SEV_ERROR, msg, mesh.name, .None, frame,
+            loc, .Some(crossings.count.to_f64()), .Some(0.0), move details,
+        ))
+    }
+    out
+}
+
+pub struct LintCamera {
+    pub kind: str
+    pub perspective: bool
+    pub clip_start: f64
+    pub clip_end: f64
+    pub location: ba_commands.math.Vec3
+    pub forward: ba_commands.math.Vec3
+    pub world_to_cam: ba_commands.math.Mat4
+    pub cam_to_world: ba_commands.math.Mat4
+    pub view_plane: [f64; 4]
+    pub resolution_base: [u32; 2]
+    pub pixel_aspect: [f64; 2]
+}
+
+pub fn LintCamera.to_camera(c: LintCamera, p: ba_commands.math.Vec3) -> ba_commands.math.Vec3 {
+    ba_commands.math.Mat4.transform_point(c.world_to_cam, p)
+}
+
+pub fn LintCamera.project(c: LintCamera, p: ba_commands.math.Vec3) -> Option<[f64; 3]> {
+    let cc = LintCamera.to_camera(c, p)
+    let d = -cc.z
+    let rx = if c.perspective { cc.x / d } else { cc.x }
+    let ry = if c.perspective { cc.y / d } else { cc.y }
+    let plane = c.view_plane
+    let w = plane[1] - plane[0]
+    let h = plane[3] - plane[2]
+    if !(std.f64.is_finite(w) && w > 0.0 && std.f64.is_finite(h) && h > 0.0) {
+        return .None
+    }
+    let u = (rx - plane[0]) / w
+    let v = (ry - plane[2]) / h
+    .Some([u, v, d])
+}
+
+pub struct LintShown {
+    pub name: str
+    pub surface: Surface
+    pub solid_mask: Vec<bool>
+}
+
+pub fn LintShown.from_mesh(mesh: Mesh) -> LintShown {
+    let mask: Vec<bool> = Vec.filled<bool>(mesh.faces.len(), true)
+    LintShown { name: mesh.name.clone(), surface: mesh.surface.clone(), solid_mask: mask }
+}
+
+pub fn LintShown.solid(s: LintShown, index: u64) -> bool {
+    if index < s.solid_mask.len() { s.solid_mask[index] } else { true }
+}
+
+pub struct Occluders {
+    pub surfaces: Vec<LintShown>
+}
+
+pub fn Occluders.new(surfaces: Vec<LintShown>) -> Occluders {
+    Occluders { surfaces: surfaces.clone() }
+}
+
+pub fn Occluders.nearest(o: Occluders, origin: ba_commands.math.Vec3, dir: ba_commands.math.Vec3) -> Option<(str, f64)> {
+    let best: Option<(str, f64)> = .None
+    let limit = std.f64.INFINITY
+    for i in 0..o.surfaces.len() {
+        let s = o.surfaces[i]
+        let hit = ba_commands.math.Bvh.ray_closest(s.surface.bvh, origin, dir, 0.0, limit)
+        if hit is .Some(h) {
+            if h.t < limit {
+                limit = h.t
+                best = .Some((s.name.clone(), h.t))
+            }
+        }
+    }
+    best
+}
+
+pub fn frames_points(camera: LintCamera) -> bool {
+    camera.kind == "PERSP" || camera.kind == "ORTHO"
+}
+
+pub struct Framing {
+    pub bounds: Option<[f64; 4]>
+    pub visible_fraction: f64
+}
+
+priv fn near_plane(camera: LintCamera) -> f64 {
+    if camera.perspective {
+        max_f64(camera.clip_start, VISIBILITY_NEAR)
+    } else {
+        camera.clip_start
+    }
+}
+
+priv fn has_extent(plane: [f64; 4]) -> bool {
+    let w = plane[1] - plane[0]
+    let h = plane[3] - plane[2]
+    std.f64.is_finite(w) && w > 0.0 && std.f64.is_finite(h) && h > 0.0
+}
+
+priv fn af_angle(t: f64, lo: f64, hi: f64) -> f64 {
+    std.f64.atan(lo + t * (hi - lo))
+}
+
+priv fn af_axis(a0: f64, a1: f64, lo: f64, hi: f64) -> Option<f64> {
+    let f0 = std.f64.atan(lo)
+    let f1 = std.f64.atan(hi)
+    let inside = max_f64(min_f64(a1, f1) - max_f64(a0, f0), 0.0)
+    if a1 - a0 > VISIBILITY_EPS {
+        Option.Some(inside / (a1 - a0))
+    } else if a0 >= f0 && a0 <= f1 {
+        Option.Some(1.0)
+    } else {
+        Option.None
+    }
+}
+
+priv fn angular_fraction(bounds: [f64; 4], plane: [f64; 4]) -> f64 {
+    let x0 = plane[0]
+    let x1 = plane[1]
+    let y0 = plane[2]
+    let y1 = plane[3]
+    let h_opt = af_axis(af_angle(bounds[0], x0, x1), af_angle(bounds[2], x0, x1), x0, x1)
+    let v_opt = af_axis(af_angle(bounds[1], y0, y1), af_angle(bounds[3], y0, y1), y0, y1)
+    match (h_opt, v_opt) {
+        (.Some(h), .Some(v)) => h * v,
+        _ => 0.0
+    }
+}
+
+pub fn frame_box(
+    camera: LintCamera,
+    lo: ba_commands.math.Vec3,
+    hi: ba_commands.math.Vec3,
+) -> Framing {
+    let nowhere = Framing { bounds: .None, visible_fraction: 0.0 }
+    let near = near_plane(camera)
+    let plane = camera.view_plane
+    if !has_extent(plane) { return nowhere }
+    let local: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(8)
+    for i in 0..8u64 {
+        let x = if i & 4u64 != 0 { hi.x } else { lo.x }
+        let y = if i & 2u64 != 0 { hi.y } else { lo.y }
+        let z = if i & 1u64 != 0 { hi.z } else { lo.z }
+        local.push(LintCamera.to_camera(camera, v3(x, y, z)))
+    }
+    let front: Vec<ba_commands.math.Vec3> = Vec.new<ba_commands.math.Vec3>()
+    for i in 0..8 {
+        let c = local[i]
+        if -c.z >= near { front.push(c) }
+    }
+    let behind = 8u64 - front.len()
+    if front.len() == 0 { return nowhere }
+    if behind > 0 {
+        let bits: [u64; 3] = [1u64, 2u64, 4u64]
+        for i in 0..8u64 {
+            for bi in 0..3 {
+                let bit = bits[bi]
+                let a = local[i]
+                let b = local[i | bit]
+                let da = -a.z
+                let db = -b.z
+                if i & bit == 0 && (da >= near) != (db >= near) {
+                    let f = (near - da) / (db - da)
+                    front.push(vlerp(a, b, f))
+                }
+            }
+        }
+    }
+    let bx = [std.f64.INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY]
+    let nearest = std.f64.INFINITY
+    for i in 0..front.len() {
+        let c = front[i]
+        let d = -c.z
+        let rx = if camera.perspective { c.x / d } else { c.x }
+        let ry = if camera.perspective { c.y / d } else { c.y }
+        let u = (rx - plane[0]) / (plane[1] - plane[0])
+        let v = (ry - plane[2]) / (plane[3] - plane[2])
+        bx[0] = min_f64(bx[0], u)
+        bx[1] = min_f64(bx[1], v)
+        bx[2] = max_f64(bx[2], u)
+        bx[3] = max_f64(bx[3], v)
+        nearest = min_f64(nearest, d)
+    }
+    for i in 0..4 {
+        if !std.f64.is_finite(bx[i]) { return nowhere }
+    }
+    let u0 = bx[0]
+    let v0 = bx[1]
+    let u1 = bx[2]
+    let v1 = bx[3]
+    let visible_fraction = if nearest > camera.clip_end {
+        0.0
+    } else if camera.perspective && behind > 0 {
+        angular_fraction(bx, plane)
+    } else {
+        let iu = max_f64(min_f64(u1, 1.0) - max_f64(u0, 0.0), 0.0)
+        let iv = max_f64(min_f64(v1, 1.0) - max_f64(v0, 0.0), 0.0)
+        let w = u1 - u0
+        let h = v1 - v0
+        let inside_u = u0 <= 1.0 && u1 >= 0.0
+        let inside_v = v0 <= 1.0 && v1 >= 0.0
+        if w > VISIBILITY_EPS && h > VISIBILITY_EPS {
+            (iu * iv) / (w * h)
+        } else if w > VISIBILITY_EPS && inside_v {
+            iu / w
+        } else if h > VISIBILITY_EPS && inside_u {
+            iv / h
+        } else if inside_u && inside_v {
+            1.0
+        } else {
+            0.0
+        }
+    }
+    let vf = if std.f64.is_finite(visible_fraction) { clamp_f64(visible_fraction, 0.0, 1.0) } else { 0.0 }
+    Framing { bounds: .Some(bx), visible_fraction: vf }
+}
+
+priv fn round5(x: f64) -> f64 {
+    std.f64.round(x * 100000.0) / 100000.0
+}
+priv fn round5_safe(x: f64) -> f64 {
+    if std.f64.is_finite(x) { round5(x) } else { 0.0 }
+}
+pub fn pixels(b: [f64; 4], width: i64, height: i64) -> std.json.Value {
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let items: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    items.push(ba_commands.jv.f64_v(round5_safe(b[0] * w)))
+    items.push(ba_commands.jv.f64_v(round5_safe((1.0 - b[3]) * h)))
+    items.push(ba_commands.jv.f64_v(round5_safe(b[2] * w)))
+    items.push(ba_commands.jv.f64_v(round5_safe((1.0 - b[1]) * h)))
+    ba_commands.jv.list_v(move items)
+}
+
+pub struct HitKey {
+    pub kind: str
+    pub objects: Vec<str>
+}
+
+pub struct LintHit {
+    pub key: HitKey
+    pub probes: Vec<ba_commands.math.Vec3>
+    pub details: std.json.Value
+}
+
+pub fn check_visibility(
+    occluders: Occluders,
+    camera: LintCamera,
+    hits: Vec<LintHit>,
+) -> Vec<LintHit> {
+    let forward = camera.forward
+    let eye = camera.location
+    let out: Vec<LintHit> = Vec.with_capacity<LintHit>(hits.len())
+    for hi in 0..hits.len() {
+        let hit = hits[hi].clone()
+        if hit.key.kind == "uv_missing" {
+            out.push(hit)
+            continue
+        }
+        let seen = false
+        for pi in 0..hit.probes.len() {
+            let p = hit.probes[pi]
+            let proj_opt = LintCamera.project(camera, p)
+            let proj = match proj_opt { .Some(v) => v, .None => continue }
+            let u = proj[0]
+            let v = proj[1]
+            let depth = proj[2]
+            if !(depth >= camera.clip_start && depth <= camera.clip_end) { continue }
+            if !(u >= 0.0 && u <= 1.0) { continue }
+            if !(v >= 0.0 && v <= 1.0) { continue }
+            let dir = if camera.perspective { vdiv_s(vsub(p, eye), depth) } else { forward }
+            let distance = depth - camera.clip_start
+            let origin = vsub(p, vscale(dir, distance))
+            let tolerance = 16.0 * f32_eps() * max_f64(distance, 1.0)
+            match Occluders.nearest(occluders, origin, dir) {
+                .Some((name, t)) => {
+                    if abs_f64(t - distance) <= tolerance {
+                        let own = false
+                        for oi in 0..hit.key.objects.len() {
+                            if hit.key.objects[oi] == name { own = true }
+                        }
+                        if own { seen = true; break }
+                    }
+                }
+                .None => {}
+            }
+        }
+        let details = hit.details.clone()
+        ba_commands.jv.set(mut details, "visible", ba_commands.jv.bool_v(seen))
+        out.push(LintHit { key: hit.key, probes: hit.probes, details: details })
+    }
+    out
+}
+
+pub fn visibility_findings(
+    occluders: Occluders,
+    camera: LintCamera,
+    hits: Vec<LintHit>,
+    frame: i32,
+) -> Vec<GeomFinding> {
+    let updated = check_visibility(occluders, camera, hits)
+    let out: Vec<GeomFinding> = Vec.with_capacity<GeomFinding>(updated.len())
+    for i in 0..updated.len() {
+        let h = updated[i]
+        let visible = ba_commands.jv.bool_or(h.details, "visible", true)
+        let obj = if h.key.objects.len() > 0 { h.key.objects[0].clone() } else { "" }
+        let other: Option<str> = if h.key.objects.len() > 1 { Option.Some(h.key.objects[1].clone()) } else { Option.None }
+        let sev = if visible { SEV_INFO } else { SEV_WARNING }
+        let msg = if visible {
+            "defect is visible from camera"
+        } else {
+            "defect is not visible from camera"
+        }
+        out.push(GeomFinding.new(
+            h.key.kind, "visibility", sev, msg, obj, other, frame,
+            .None, .None, .None, h.details.clone(),
+        ))
+    }
+    out
+}
+
+pub struct Raster {
+    pub camera: LintCamera
+    pub plane: [f64; 4]
+    pub width: u64
+    pub height: u64
+}
+
+priv fn raster_span(lo: f64, hi: f64, size: u64) -> Option<(u64, u64)> {
+    let first_f = std.f64.ceil(lo - 0.5)
+    let first = if first_f < 0.0 { 0u64 } else { first_f.to_u64() }
+    let last_f = min_f64(std.f64.floor(hi - 0.5), size.to_f64() - 1.0)
+    if last_f < 0.0 { return .None }
+    let last = last_f.to_u64()
+    if first > last { return .None }
+    .Some((first, last))
+}
+
+priv fn raster_screen_corners(
+    r: Raster,
+    corners: [ba_commands.math.Vec3; 3],
+) -> [([f64; 3]); 3] {
+    let plane = r.plane
+    let persp = r.camera.perspective
+    let out: [([f64; 3]); 3] = [([0.0,0.0,0.0]), ([0.0,0.0,0.0]), ([0.0,0.0,0.0])]
+    for i in 0..3 {
+        let c = corners[i]
+        let d = -c.z
+        let rx = if persp { c.x / d } else { c.x }
+        let ry = if persp { c.y / d } else { c.y }
+        let sx = ((rx - plane[0]) / (plane[1] - plane[0])) * r.width.to_f64()
+        let sy = (1.0 - (ry - plane[2]) / (plane[3] - plane[2])) * r.height.to_f64()
+        out[i] = [sx, sy, d]
+    }
+    out
+}
+
+pub fn Raster.draw_front(
+    r: Raster,
+    shown: LintShown,
+    mut front: Vec<(f64, u64)>,
+    id: u64,
+) {
+    let near = near_plane(r.camera)
+    let points: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(shown.surface.points.len())
+    for i in 0..shown.surface.points.len() {
+        points.push(LintCamera.to_camera(r.camera, shown.surface.points[i]))
+    }
+    let polygon: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(4)
+    for ti in 0..shown.surface.faces.len() {
+        if !LintShown.solid(shown, ti) { continue }
+        let _tri = triangle_of(shown.surface, ti)
+        let corners: [ba_commands.math.Vec3; 3] = [v3(0.0,0.0,0.0), v3(0.0,0.0,0.0), v3(0.0,0.0,0.0)]
+        let ok = true
+        for k in 0..3 {
+            let idx = shown.surface.faces[ti][k]
+            if idx < points.len() { corners[k] = points[idx] } else { ok = false }
+        }
+        if !ok { continue }
+        polygon.clear()
+        for k in 0..3 {
+            let a = corners[k]
+            let b = corners[(k + 1) % 3]
+            let da = -a.z
+            let db = -b.z
+            if da >= near { polygon.push(a) }
+            if (da >= near) != (db >= near) {
+                let f = (near - da) / (db - da)
+                polygon.push(vlerp(a, b, f))
+            }
+        }
+        if polygon.len() < 3 { continue }
+        for k in 1..polygon.len() - 1 {
+            fill_front(r, [polygon[0], polygon[k], polygon[k + 1]], mut front, id)
+        }
+    }
+}
+
+priv fn fill_front(
+    r: Raster,
+    corners: [ba_commands.math.Vec3; 3],
+    mut front: Vec<(f64, u64)>,
+    id: u64,
+) {
+    let screen = raster_screen_corners(r, corners)
+    let a = screen[0]
+    let b = screen[1]
+    let c = screen[2]
+    let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    if !std.f64.is_finite(area) || area == 0.0 { return }
+    let min_x = min_f64(a[0], min_f64(b[0], c[0]))
+    let max_x = max_f64(a[0], max_f64(b[0], c[0]))
+    let min_y = min_f64(a[1], min_f64(b[1], c[1]))
+    let max_y = max_f64(a[1], max_f64(b[1], c[1]))
+    let cols_opt = raster_span(min_x, max_x, r.width)
+    let rows_opt = raster_span(min_y, max_y, r.height)
+    let (c0, c1) = match cols_opt { .Some(v) => v, .None => return }
+    let (r0, r1) = match rows_opt { .Some(v) => v, .None => return }
+    let persp = r.camera.perspective
+    for row in r0..=r1 {
+        let y = row.to_f64() + 0.5
+        for col in c0..=c1 {
+            let x = col.to_f64() + 0.5
+            let wa = ((b[0] - x) * (c[1] - y) - (b[1] - y) * (c[0] - x)) / area
+            let wb = ((c[0] - x) * (a[1] - y) - (c[1] - y) * (a[0] - x)) / area
+            let wc = 1.0 - wa - wb
+            if wa < -VISIBILITY_EDGE || wb < -VISIBILITY_EDGE || wc < -VISIBILITY_EDGE {
+                continue
+            }
+            let depth = if persp {
+                let denom = wa / a[2] + wb / b[2] + wc / c[2]
+                if denom == 0.0 { continue }
+                1.0 / denom
+            } else {
+                wa * a[2] + wb * b[2] + wc * c[2]
+            }
+            if depth <= r.camera.clip_end {
+                let pixel = row * r.width + col
+                let prev = front[pixel].0
+                if depth < prev {
+                    front[pixel] = (depth, id)
+                }
+            }
+        }
+    }
+}
+
+pub fn Raster.draw_own(
+    r: Raster,
+    shown: LintShown,
+    mut own: Vec<f64>,
+    mut touched: Vec<u64>,
+) {
+    let near = near_plane(r.camera)
+    let points: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(shown.surface.points.len())
+    for i in 0..shown.surface.points.len() {
+        points.push(LintCamera.to_camera(r.camera, shown.surface.points[i]))
+    }
+    let polygon: Vec<ba_commands.math.Vec3> = Vec.with_capacity<ba_commands.math.Vec3>(4)
+    for ti in 0..shown.surface.faces.len() {
+        if !LintShown.solid(shown, ti) { continue }
+        let _tri = triangle_of(shown.surface, ti)
+        let corners: [ba_commands.math.Vec3; 3] = [v3(0.0,0.0,0.0), v3(0.0,0.0,0.0), v3(0.0,0.0,0.0)]
+        let ok = true
+        for k in 0..3 {
+            let idx = shown.surface.faces[ti][k]
+            if idx < points.len() { corners[k] = points[idx] } else { ok = false }
+        }
+        if !ok { continue }
+        polygon.clear()
+        for k in 0..3 {
+            let a = corners[k]
+            let b = corners[(k + 1) % 3]
+            let da = -a.z
+            let db = -b.z
+            if da >= near { polygon.push(a) }
+            if (da >= near) != (db >= near) {
+                let f = (near - da) / (db - da)
+                polygon.push(vlerp(a, b, f))
+            }
+        }
+        if polygon.len() < 3 { continue }
+        for k in 1..polygon.len() - 1 {
+            fill_own(r, [polygon[0], polygon[k], polygon[k + 1]], mut own, mut touched)
+        }
+    }
+}
+
+priv fn fill_own(
+    r: Raster,
+    corners: [ba_commands.math.Vec3; 3],
+    mut own: Vec<f64>,
+    mut touched: Vec<u64>,
+) {
+    let screen = raster_screen_corners(r, corners)
+    let a = screen[0]
+    let b = screen[1]
+    let c = screen[2]
+    let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    if !std.f64.is_finite(area) || area == 0.0 { return }
+    let min_x = min_f64(a[0], min_f64(b[0], c[0]))
+    let max_x = max_f64(a[0], max_f64(b[0], c[0]))
+    let min_y = min_f64(a[1], min_f64(b[1], c[1]))
+    let max_y = max_f64(a[1], max_f64(b[1], c[1]))
+    let cols_opt = raster_span(min_x, max_x, r.width)
+    let rows_opt = raster_span(min_y, max_y, r.height)
+    let (c0, c1) = match cols_opt { .Some(v) => v, .None => return }
+    let (r0, r1) = match rows_opt { .Some(v) => v, .None => return }
+    let persp = r.camera.perspective
+    for row in r0..=r1 {
+        let y = row.to_f64() + 0.5
+        for col in c0..=c1 {
+            let x = col.to_f64() + 0.5
+            let wa = ((b[0] - x) * (c[1] - y) - (b[1] - y) * (c[0] - x)) / area
+            let wb = ((c[0] - x) * (a[1] - y) - (c[1] - y) * (a[0] - x)) / area
+            let wc = 1.0 - wa - wb
+            if wa < -VISIBILITY_EDGE || wb < -VISIBILITY_EDGE || wc < -VISIBILITY_EDGE {
+                continue
+            }
+            let depth = if persp {
+                let denom = wa / a[2] + wb / b[2] + wc / c[2]
+                if denom == 0.0 { continue }
+                1.0 / denom
+            } else {
+                wa * a[2] + wb * b[2] + wc * c[2]
+            }
+            if depth <= r.camera.clip_end {
+                let pixel = row * r.width + col
+                if own[pixel] == std.f64.INFINITY {
+                    touched.push(pixel)
+                }
+                own[pixel] = min_f64(own[pixel], depth)
+            }
+        }
+    }
+}
+
+pub fn whole_visibility(
+    occluders: Occluders,
+    camera: LintCamera,
+    targets: Vec<LintShown>,
+) -> Vec<str> {
+    let plane = camera.view_plane
+    let out: Vec<str> = Vec.new<str>()
+    if !has_extent(plane) {
+        for i in 0..targets.len() { out.push(targets[i].name.clone()) }
+        return out
+    }
+    let rb0 = camera.resolution_base[0].to_f64() * camera.pixel_aspect[0]
+    let rb1 = camera.resolution_base[1].to_f64() * camera.pixel_aspect[1]
+    let aspect = rb0 / max_f64(rb1, 1e-6)
+    let width = VISIBILITY_RESOLUTION
+    let height = VISIBILITY_RESOLUTION
+    if aspect >= 1.0 {
+        width = VISIBILITY_RESOLUTION
+        height = max_f64(std.f64.round(VISIBILITY_RESOLUTION / aspect), 1.0)
+    } else {
+        width = max_f64(std.f64.round(VISIBILITY_RESOLUTION * aspect), 1.0)
+        height = VISIBILITY_RESOLUTION
+    }
+    let raster = Raster { camera: camera.clone(), plane: plane, width: width.to_u64(), height: height.to_u64() }
+    let count = raster.width * raster.height
+    let front: Vec<(f64, u64)> = Vec.filled<(f64, u64)>(count, (std.f64.INFINITY, u64.MAX))
+    for id in 0..occluders.surfaces.len() {
+        Raster.draw_front(raster, occluders.surfaces[id], mut front, id)
+    }
+    let own: Vec<f64> = Vec.filled<f64>(count, std.f64.INFINITY)
+    for ti in 0..targets.len() {
+        let target = targets[ti]
+        let touched: Vec<u64> = Vec.new<u64>()
+        Raster.draw_own(raster, target, mut own, mut touched)
+        let id_opt: Option<u64> = .None
+        for oi in 0..occluders.surfaces.len() {
+            if occluders.surfaces[oi].name == target.name {
+                id_opt = Option.Some(oi)
+                break
+            }
+        }
+        let target_id = match id_opt { .Some(v) => v, .None => u64.MAX }
+        let visible = false
+        for i in 0..touched.len() {
+            let pixel = touched[i]
+            let (depth, owner) = front[pixel]
+            let tolerance = 1e-5 * max_f64(abs_f64(own[pixel]), 1.0)
+            if owner == u64.MAX || owner == target_id || depth >= own[pixel] - tolerance {
+                visible = true
+                break
+            }
+        }
+        if visible || touched.len() == 0 {
+            out.push(target.name.clone())
+        }
+        for i in 0..touched.len() {
+            own[touched[i]] = std.f64.INFINITY
+        }
+    }
+    out
+}
+
+pub fn lint_all(
+    meshes: Vec<Mesh>,
+    camera_opt: Option<LintCamera>,
+    frame: i32,
+    mm_per_unit: f64,
+) -> Vec<GeomFinding> {
+    let out: Vec<GeomFinding> = Vec.new<GeomFinding>()
+    for i in 0..meshes.len() {
+        for j in i + 1..meshes.len() {
+            let pair_findings = check_pair(meshes[i], meshes[j], mm_per_unit, frame)
+            for k in 0..pair_findings.len() { out.push(pair_findings[k].clone()) }
+        }
+    }
+    match camera_opt {
+        .Some(camera) => {
+            let shown: Vec<LintShown> = Vec.with_capacity<LintShown>(meshes.len())
+            for i in 0..meshes.len() { shown.push(LintShown.from_mesh(meshes[i].clone())) }
+            let occluders = Occluders.new(shown)
+            let visible = whole_visibility(occluders, camera, shown)
+            let _ = visible
+        }
+        .None => {}
+    }
+    out
+}

@@ -1,0 +1,992 @@
+namespace ba_scene_graph
+
+// BSG1 validation: digest, schema, cross-reference graph, and cycle checks.
+
+pub struct Validated {
+    pub revision: u64
+    pub root: [u8; 32]
+    pub entries: Vec<Entry>
+    pub slabs: Map<HashKey32, Vec<u8>>
+}
+
+priv struct VldBlocks {
+    pub entries: Map<HashKey32, Entry>
+    pub datas: Map<HashKey32, Vec<u8>>
+}
+
+priv struct VldSt {
+    pub live: Set<HashKey32>
+    pub budget: u64
+    pub materials: Map<IdKey16, [u8; 32]>
+    pub assets: Set<HashKey32>
+    pub meshes: Map<IdKey16, u64>
+}
+
+priv struct VldDir {
+    pub ids: Vec<[u8; 16]>
+    pub hashes: Vec<[u8; 32]>
+    pub map: Map<IdKey16, [u8; 32]>
+}
+
+priv fn vld_checked_mul(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        return .Some(0u64)
+    }
+    if a > std.u64.MAX / b {
+        return .None
+    }
+    .Some(a * b)
+}
+
+priv fn vld_slice_h(bs: [u8], pos: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        out[i] = bs[pos + i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn vld_slice_id(bs: [u8], pos: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out[i] = bs[pos + i]
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn vld_utf8_ok(bs: [u8], start: u64, end: u64) -> bool {
+    let i: u64 = start
+    while i < end {
+        let b0 = bs[i]
+        if b0 < 0x80u8 {
+            i = i + 1u64
+        } else if b0 >= 0xc2u8 && b0 <= 0xdfu8 {
+            if end - i < 2u64 { return false }
+            let b1 = bs[i + 1u64]
+            if (b1 & 0xc0u8) != 0x80u8 { return false }
+            i = i + 2u64
+        } else if b0 == 0xe0u8 {
+            if end - i < 3u64 { return false }
+            let b1 = bs[i + 1u64]
+            let b2 = bs[i + 2u64]
+            if b1 < 0xa0u8 || b1 > 0xbfu8 || (b2 & 0xc0u8) != 0x80u8 { return false }
+            i = i + 3u64
+        } else if b0 >= 0xe1u8 && b0 <= 0xecu8 {
+            if end - i < 3u64 { return false }
+            let b1 = bs[i + 1u64]
+            let b2 = bs[i + 2u64]
+            if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 { return false }
+            i = i + 3u64
+        } else if b0 == 0xedu8 {
+            if end - i < 3u64 { return false }
+            let b1 = bs[i + 1u64]
+            let b2 = bs[i + 2u64]
+            if b1 < 0x80u8 || b1 > 0x9fu8 || (b2 & 0xc0u8) != 0x80u8 { return false }
+            i = i + 3u64
+        } else if b0 >= 0xeeu8 && b0 <= 0xefu8 {
+            if end - i < 3u64 { return false }
+            let b1 = bs[i + 1u64]
+            let b2 = bs[i + 2u64]
+            if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 { return false }
+            i = i + 3u64
+        } else if b0 == 0xf0u8 {
+            if end - i < 4u64 { return false }
+            let b1 = bs[i + 1u64]
+            let b2 = bs[i + 2u64]
+            let b3 = bs[i + 3u64]
+            if b1 < 0x90u8 || b1 > 0xbfu8 || (b2 & 0xc0u8) != 0x80u8 || (b3 & 0xc0u8) != 0x80u8 { return false }
+            i = i + 4u64
+        } else if b0 >= 0xf1u8 && b0 <= 0xf3u8 {
+            if end - i < 4u64 { return false }
+            let b1 = bs[i + 1u64]
+            let b2 = bs[i + 2u64]
+            let b3 = bs[i + 3u64]
+            if (b1 & 0xc0u8) != 0x80u8 || (b2 & 0xc0u8) != 0x80u8 || (b3 & 0xc0u8) != 0x80u8 { return false }
+            i = i + 4u64
+        } else if b0 == 0xf4u8 {
+            if end - i < 4u64 { return false }
+            let b1 = bs[i + 1u64]
+            let b2 = bs[i + 2u64]
+            let b3 = bs[i + 3u64]
+            if b1 < 0x80u8 || b1 > 0x8fu8 || (b2 & 0xc0u8) != 0x80u8 || (b3 & 0xc0u8) != 0x80u8 { return false }
+            i = i + 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vld_bytes_cmp(bs: [u8], a0: u64, a1: u64, b0: u64, b1: u64) -> i32 {
+    let la = a1 - a0
+    let lb = b1 - b0
+    let n = if la < lb { la } else { lb }
+    let i: u64 = 0u64
+    while i < n {
+        let x = bs[a0 + i]
+        let y = bs[b0 + i]
+        if x < y { return -1i32 }
+        if x > y { return 1i32 }
+        i = i + 1u64
+    }
+    if la < lb { return -1i32 }
+    if la > lb { return 1i32 }
+    0i32
+}
+
+priv fn vld_validate_strings(bs: [u8]) -> Result<(), BsgError> {
+    if bs.len() < 4u64 {
+        return .Err(BsgError.Size)
+    }
+    let count = std.bytes.load_u32_le(bs, 0u64)
+    let pos: u64 = 4u64
+    let has_prev = false
+    let prev_s: u64 = 0u64
+    let prev_e: u64 = 0u64
+    let i: u32 = 0u32
+    while i < count {
+        if pos > bs.len() || bs.len() - pos < 4u64 {
+            return .Err(BsgError.Size)
+        }
+        let len = std.bytes.load_u32_le(bs, pos).to_u64()
+        pos = pos + 4u64
+        if len == 0u64 {
+            return .Err(BsgError.Invalid { msg: "invalid string length" })
+        }
+        if pos > bs.len() || bs.len() - pos < len {
+            return .Err(BsgError.Size)
+        }
+        let s0 = pos
+        let s1 = pos + len
+        if !vld_utf8_ok(bs, s0, s1) {
+            return .Err(BsgError.Invalid { msg: "invalid UTF-8 string" })
+        }
+        let nul = false
+        let j: u64 = s0
+        while j < s1 {
+            if bs[j] == 0u8 {
+                nul = true
+                break
+            }
+            j = j + 1u64
+        }
+        if nul {
+            return .Err(BsgError.Invalid { msg: "NUL in string" })
+        }
+        if has_prev && vld_bytes_cmp(bs, s0, s1, prev_s, prev_e) <= 0i32 {
+            return .Err(BsgError.Invalid { msg: "string table not sorted unique" })
+        }
+        has_prev = true
+        prev_s = s0
+        prev_e = s1
+        pos = s1
+        i = i + 1u32
+    }
+    if pos != bs.len() {
+        return .Err(BsgError.Invalid { msg: "trailing shader bytes" })
+    }
+    .Ok(())
+}
+
+priv fn vld_bad_float_words(bs: [u8]) -> bool {
+    let n = bs.len() / 4u64
+    let i: u64 = 0u64
+    while i < n {
+        let bits = std.bytes.load_u32_le(bs, i * 4u64)
+        if (bits & 0x7f800000u32) == 0x7f800000u32 || bits == 0x80000000u32 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn vld_block(blocks: VldBlocks, mut st: VldSt, h: [u8; 32], kind: u16) -> Result<[u8], BsgError> from { blocks } {
+    let k = h_to_key(h)
+    let e = match blocks.entries.lookup(k) {
+        .Some(x) => x,
+        .None => return .Err(BsgError.Reference),
+    }
+    if e.kind != kind {
+        return .Err(BsgError.Reference)
+    }
+    if st.live.insert(k) {
+        if st.budget < e.byte_len {
+            return .Err(BsgError.Size)
+        }
+        st.budget = st.budget - e.byte_len
+        if kind == 13u16 && (e.format == 5u16 || e.format == 6u16 || e.format == 7u16 || e.format == 8u16 || e.format == 10u16) {
+            let d = match blocks.datas.get_view(k) {
+                .Some(x) => x,
+                .None => return .Err(BsgError.Reference),
+            }
+            if vld_bad_float_words(d.view_of()) {
+                return .Err(BsgError.Invalid { msg: "noncanonical float" })
+            }
+        } else if kind == 14u16 {
+            let d = match blocks.datas.get_view(k) {
+                .Some(x) => x,
+                .None => return .Err(BsgError.Reference),
+            }
+            vld_validate_strings(d.view_of())?
+        }
+    }
+    let d = match blocks.datas.get_view(k) {
+        .Some(x) => x,
+        .None => return .Err(BsgError.Reference),
+    }
+    .Ok(d.view_of())
+}
+
+priv fn vld_walk_raw(blocks: VldBlocks, mut st: VldSt, h: [u8; 32], format: u16, exact: bool, count: u64) -> Result<[u8], BsgError> from { blocks } {
+    let b = vld_block(blocks, mut st, h, 13u16)?
+    let e = match blocks.entries.lookup(h_to_key(h)) {
+        .Some(x) => x,
+        .None => return .Err(BsgError.Reference),
+    }
+    if e.format != format || (exact && e.count != count) {
+        return .Err(BsgError.Invalid { msg: "stream format/count" })
+    }
+    .Ok(b)
+}
+
+priv fn vld_parse_directory(bs: [u8]) -> Result<VldDir, BsgError> {
+    let ids = Vec.new<[u8; 16]>()
+    let hashes = Vec.new<[u8; 32]>()
+    let map = Map.new<IdKey16, [u8; 32]>()
+    let prev: [u8; 16] = [0u8; 16]
+    let pos: u64 = 0u64
+    while pos < bs.len() {
+        if bs.len() - pos < 16u64 {
+            return .Err(BsgError.Size)
+        }
+        let id = vld_slice_id(bs, pos)
+        pos = pos + 16u64
+        if id_cmp(id, prev) <= 0i32 {
+            return .Err(BsgError.Invalid { msg: "directory order/null ID" })
+        }
+        prev = id
+        if bs.len() - pos < 32u64 {
+            return .Err(BsgError.Size)
+        }
+        let h = vld_slice_h(bs, pos)
+        pos = pos + 32u64
+        ids.push(id)
+        hashes.push(h)
+        map.insert(id_to_key(id), h)
+    }
+    .Ok(VldDir { ids: ids, hashes: hashes, map: map })
+}
+
+priv fn vld_walk_directory(blocks: VldBlocks, mut st: VldSt, h: [u8; 32]) -> Result<VldDir, BsgError> {
+    let b = vld_block(blocks, mut st, h, 2u16)?
+    vld_parse_directory(b)
+}
+
+priv fn vld_walk_name(blocks: VldBlocks, mut st: VldSt, h: [u8; 32]) -> Result<(), BsgError> {
+    let b = vld_block(blocks, mut st, h, 14u16)?
+    if b.len() < 4u64 {
+        return .Err(BsgError.Size)
+    }
+    if std.bytes.load_u32_le(b, 0u64) != 1u32 {
+        return .Err(BsgError.Invalid { msg: "single string" })
+    }
+    .Ok(())
+}
+
+priv fn vld_walk_slots(blocks: VldBlocks, mut st: VldSt, h: [u8; 32]) -> Result<u64, BsgError> {
+    let b = vld_walk_raw(blocks, mut st, h, 1u16, false, 0u64)?
+    let count = b.len() / 16u64
+    let pos: u64 = 0u64
+    while pos < b.len() {
+        if b.len() - pos < 16u64 {
+            return .Err(BsgError.Size)
+        }
+        let id = vld_slice_id(b, pos)
+        pos = pos + 16u64
+        if !st.materials.contains(id_to_key(id)) {
+            return .Err(BsgError.Invalid { msg: "material slot" })
+        }
+    }
+    .Ok(count)
+}
+
+priv fn vld_walk_graph(blocks: VldBlocks, mut st: VldSt, h: [u8; 32]) -> Result<(), BsgError> {
+    let b = vld_block(blocks, mut st, h, 6u16)?
+    let graph = b.to_vec()
+    if graph.len() < 64u64 {
+        return .Err(BsgError.Size)
+    }
+    let sh = vld_slice_h(graph, 32u64)
+    let strings = vld_block(blocks, mut st, sh, 14u16)?.to_vec()
+    vld_shader_check_resources(blocks, mut st, graph, strings)
+}
+
+priv fn vld_shader_check_resources(blocks: VldBlocks, mut st: VldSt, graph: Vec<u8>, strings: Vec<u8>) -> Result<(), BsgError> {
+    let resources = shader_validate(graph.view_of(), strings.view_of())?
+    let i: u64 = 0u64
+    while i < resources.len() {
+        match resources[i] {
+            .Image { hash } => {
+                if !st.assets.contains(h_to_key(hash)) {
+                    return .Err(BsgError.Invalid { msg: "unindexed shader asset" })
+                }
+            }
+            .Ramp { hash } => {
+                vld_walk_raw(blocks, mut st, hash, 8u16, true, 257u64)?
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn vld_walk_attrs(blocks: VldBlocks, mut st: VldSt, h: [u8; 32], has_mesh: bool, verts: u64, tris: u64) -> Result<(), BsgError> {
+    if h_is_null(h) {
+        return .Ok(())
+    }
+    let rb = vld_block(blocks, mut st, h, 5u16)?
+    let b = rb.to_vec()
+    let prev: [u8; 32] = [0u8; 32]
+    let pos: u64 = 0u64
+    while pos < b.len() {
+        if b.len() - pos < 80u64 {
+            return .Err(BsgError.Size)
+        }
+        let a = Attribute.decode(b[pos..pos + 80u64])?
+        pos = pos + 80u64
+        if !(h_cmp(a.name, prev) > 0i32 && a.flags == 0u16 && a.semantic <= 10u16) {
+            return .Err(BsgError.Invalid { msg: "attribute order/flags/semantic" })
+        }
+        vld_walk_name(blocks, mut st, a.name)?
+        prev = a.name
+        let n: u64 = 0u64
+        if a.domain == 1u16 && has_mesh {
+            n = verts
+        } else if a.domain == 4u16 && has_mesh {
+            n = tris * 3u64
+        } else if a.domain == 5u16 && has_mesh {
+            n = tris
+        } else if a.domain == 9u16 && !has_mesh {
+            n = 1u64
+        } else {
+            return .Err(BsgError.Invalid { msg: "attribute domain" })
+        }
+        if a.count != n {
+            return .Err(BsgError.Invalid { msg: "attribute count" })
+        }
+        vld_walk_raw(blocks, mut st, a.data, a.format, true, n)?
+    }
+    .Ok(())
+}
+
+priv fn vld_affine_at(bs: [u8], pos: u64) -> [f32; 12] {
+    let out: [f32; 12] = [0.0f32; 12]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        out[i] = std.f32.from_bits(std.bytes.load_u32_le(bs, pos + i * 4u64))
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn vld_determinant(a: [f32; 12], b: [f32; 12], c: [f32; 12]) -> f64 {
+    let a0 = a[0].to_f64()
+    let a1 = a[1].to_f64()
+    let a2 = a[2].to_f64()
+    let d = b[4].to_f64()
+    let e = b[5].to_f64()
+    let f = b[6].to_f64()
+    let g = c[8].to_f64()
+    let h = c[9].to_f64()
+    let i = c[10].to_f64()
+    a0 * (e * i - f * h) - a1 * (d * i - f * g) + a2 * (d * h - e * g)
+}
+
+priv fn vld_check_affine(m: [f32; 12]) -> Result<(), BsgError> {
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if !std.f32.is_finite(m[i]) {
+            return .Err(BsgError.Invalid { msg: "singular/nonfinite transform" })
+        }
+        i = i + 1u64
+    }
+    if vld_determinant(m, m, m) == 0.0f64 {
+        return .Err(BsgError.Invalid { msg: "singular/nonfinite transform" })
+    }
+    .Ok(())
+}
+
+priv fn vld_check_interpolation(a: [f32; 12], b: [f32; 12]) -> Result<(), BsgError> {
+    let start = vld_determinant(a, a, a)
+    let end = vld_determinant(b, b, b)
+    let first = vld_determinant(b, a, a) + vld_determinant(a, b, a) + vld_determinant(a, a, b)
+    let second = vld_determinant(a, b, b) + vld_determinant(b, a, b) + vld_determinant(b, b, a)
+    let sign = std.f64.signum(start)
+    if !(end * sign > 0.0f64 && first * sign >= 0.0f64 && second * sign >= 0.0f64) {
+        return .Err(BsgError.Invalid { msg: "uncertified motion interpolation" })
+    }
+    .Ok(())
+}
+
+priv fn vld_entity_fields(e: Entity) -> Result<(), BsgError> {
+    if id_is_zero(e.id) || e.visibility >= 64u32 || e.flags >= 4u32 {
+        return .Err(BsgError.Invalid { msg: "entity ID/flags" })
+    }
+    vld_check_affine(e.transform)
+}
+
+priv fn vld_walk_motion(blocks: VldBlocks, mut st: VldSt, h: [u8; 32], has_vertices: bool, vertices: u64) -> Result<(), BsgError> {
+    if h_is_null(h) {
+        return .Ok(())
+    }
+    let b = vld_block(blocks, mut st, h, 12u16)?
+    let m = Motion.decode(b)?
+    let n = m.n.to_u64()
+    if !(n > 0u64 && m.open <= 0.0f32 && m.close >= 0.0f32) {
+        return .Err(BsgError.Invalid { msg: "motion interval" })
+    }
+    let times = vld_walk_raw(blocks, mut st, m.times, 5u16, true, n)?
+    let pos: u64 = 0u64
+    let prev: f32 = 0.0f32
+    let has_prev = false
+    let center = false
+    while pos < times.len() {
+        if times.len() - pos < 4u64 {
+            return .Err(BsgError.Size)
+        }
+        let t = std.f32.from_bits(std.bytes.load_u32_le(times, pos))
+        pos = pos + 4u64
+        if !(t >= m.open && t <= m.close && (!has_prev || prev < t)) {
+            return .Err(BsgError.Invalid { msg: "motion sample order" })
+        }
+        if t == 0.0f32 {
+            center = true
+        }
+        prev = t
+        has_prev = true
+    }
+    if !center {
+        return .Err(BsgError.Invalid { msg: "motion center" })
+    }
+    if m.mode == 1u32 && !has_vertices {
+        let values = vld_walk_raw(blocks, mut st, m.values, 10u16, true, n)?
+        let vpos: u64 = 0u64
+        let prev_a: [f32; 12] = [0.0f32; 12]
+        let has_prev_a = false
+        while vpos < values.len() {
+            if values.len() - vpos < 48u64 {
+                return .Err(BsgError.Size)
+            }
+            let next = vld_affine_at(values, vpos)
+            vpos = vpos + 48u64
+            vld_check_affine(next)?
+            if has_prev_a {
+                vld_check_interpolation(prev_a, next)?
+            }
+            prev_a = next
+            has_prev_a = true
+        }
+    } else if m.mode == 2u32 && has_vertices {
+        let count_opt = vld_checked_mul(n, 32u64)
+        let count = match count_opt {
+            .Some(v) => v,
+            .None => return .Err(BsgError.Size),
+        }
+        let vb = vld_walk_raw(blocks, mut st, m.values, 1u16, true, count)?
+        let values = vb.to_vec()
+        let vpos: u64 = 0u64
+        while vpos < values.len() {
+            if values.len() - vpos < 32u64 {
+                return .Err(BsgError.Size)
+            }
+            let vh = vld_slice_h(values, vpos)
+            vpos = vpos + 32u64
+            vld_walk_raw(blocks, mut st, vh, 7u16, true, vertices)?
+        }
+    } else {
+        return .Err(BsgError.Invalid { msg: "motion mode" })
+    }
+    .Ok(())
+}
+
+priv fn vld_in_bounds(bs: [u8], limit: u64) -> bool {
+    if bs.is_empty() {
+        return true
+    }
+    let n = bs.len() / 4u64
+    let maxv: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let v = std.bytes.load_u32_le(bs, i * 4u64)
+        if v > maxv {
+            maxv = v
+        }
+        i = i + 1u64
+    }
+    maxv.to_u64() < limit
+}
+
+priv fn vld_walk_mesh(blocks: VldBlocks, mut st: VldSt, h: [u8; 32]) -> Result<u64, BsgError> {
+    let b = vld_block(blocks, mut st, h, 4u16)?
+    let m = MeshRecord.decode(b)?
+    if !(m.subtype == 1u32 && m.flags <= 1u32 && h_is_null(m.author_topology)) {
+        return .Err(BsgError.Invalid { msg: "mesh subtype/features" })
+    }
+    let v = m.vertices.to_u64()
+    let t = m.triangles.to_u64()
+    let three_t = t * 3u64
+    if three_t > 2147483647u64 || v > 2147483647u64 {
+        return .Err(BsgError.Size)
+    }
+    vld_walk_raw(blocks, mut st, m.positions, 7u16, true, v)?
+    let indices = vld_walk_raw(blocks, mut st, m.indices, 9u16, true, t)?
+    if !vld_in_bounds(indices, v) {
+        return .Err(BsgError.Invalid { msg: "vertex index" })
+    }
+    if !h_is_null(m.normals) {
+        let nc = if m.flags == 1u32 { three_t } else { v }
+        vld_walk_raw(blocks, mut st, m.normals, 7u16, true, nc)?
+    } else {
+        if m.flags != 0u32 {
+            return .Err(BsgError.Invalid { msg: "missing corner normals" })
+        }
+    }
+    if !h_is_null(m.uv) {
+        vld_walk_raw(blocks, mut st, m.uv, 6u16, true, three_t)?
+    }
+    let slots = vld_walk_slots(blocks, mut st, m.slots)?
+    let materials = vld_walk_raw(blocks, mut st, m.tri_material, 3u16, true, t)?
+    let mats_ok = vld_in_bounds(materials, slots)
+    let tri_flags = vld_walk_raw(blocks, mut st, m.tri_flags, 1u16, true, t)?
+    if !mats_ok {
+        return .Err(BsgError.Invalid { msg: "material index" })
+    }
+    let fi: u64 = 0u64
+    while fi < tri_flags.len() {
+        if tri_flags[fi] >= 16u8 {
+            return .Err(BsgError.Invalid { msg: "triangle flags" })
+        }
+        fi = fi + 1u64
+    }
+    vld_walk_attrs(blocks, mut st, m.attrs, true, v, t)?
+    vld_walk_motion(blocks, mut st, m.deform, true, v)?
+    .Ok(slots)
+}
+
+priv fn vld_walk_entities(blocks: VldBlocks, mut st: VldSt, h: [u8; 32]) -> Result<Map<IdKey16, [u8; 16]>, BsgError> {
+    let pb = vld_block(blocks, mut st, h, 17u16)?
+    let b = pb.to_vec()
+    if b.len() < 8192u64 {
+        return .Err(BsgError.Size)
+    }
+    if b.len() > 8192u64 {
+        return .Err(BsgError.Invalid { msg: "trailing bytes" })
+    }
+    let parents = Map.new<IdKey16, [u8; 16]>()
+    let key: u64 = 0u64
+    while key < 256u64 {
+        let ph = vld_slice_h(b, key * 32u64)
+        if h_is_null(ph) {
+            key = key + 1u64
+            continue
+        }
+        let page = vld_walk_directory(blocks, mut st, ph)?
+        if page.ids.len() == 0u64 {
+            return .Err(BsgError.Invalid { msg: "empty page" })
+        }
+        let pi: u64 = 0u64
+        while pi < page.ids.len() {
+            let id = page.ids[pi]
+            let hash = page.hashes[pi]
+            pi = pi + 1u64
+            let eb = vld_block(blocks, mut st, hash, 3u16)?
+            let e = Entity.decode(eb)?
+            if !(id_eq(id, e.id) && id[0] == key.to_u8()) {
+                return .Err(BsgError.Invalid { msg: "entity key" })
+            }
+            vld_entity_fields(e)?
+            if !id_is_zero(e.geometry) {
+                let slots = match st.meshes.lookup(id_to_key(e.geometry)) {
+                    .Some(x) => x,
+                    .None => return .Err(BsgError.Reference),
+                }
+                if !h_is_null(e.override_slots) {
+                    let oslots = vld_walk_slots(blocks, mut st, e.override_slots)?
+                    if oslots != slots {
+                        return .Err(BsgError.Invalid { msg: "override count" })
+                    }
+                }
+            } else {
+                if !h_is_null(e.override_slots) {
+                    return .Err(BsgError.Invalid { msg: "override without geometry" })
+                }
+            }
+            if !h_is_null(e.name) {
+                vld_walk_name(blocks, mut st, e.name)?
+            }
+            vld_walk_motion(blocks, mut st, e.motion, false, 0u64)?
+            vld_walk_attrs(blocks, mut st, e.attrs, false, 0u64, 0u64)?
+            parents.insert(id_to_key(id), e.parent)
+        }
+        key = key + 1u64
+    }
+    let colors = Map.new<IdKey16, u8>()
+    let keys = parents.keys_view()
+    let ci: u64 = 0u64
+    while ci < keys.len() {
+        let idk = keys[ci]
+        let par = match parents.lookup(idk) {
+            .Some(p) => p,
+            .None => return .Err(BsgError.Reference),
+        }
+        if !id_is_zero(par) {
+            let c0 = match colors.lookup(idk) {
+                .Some(c) => c,
+                .None => 0u8,
+            }
+            if c0 != 2u8 {
+                let chain = Vec.new<IdKey16>()
+                let current = idk
+                loop {
+                    let c = match colors.lookup(current) {
+                        .Some(v) => v,
+                        .None => 0u8,
+                    }
+                    if c == 2u8 {
+                        break
+                    }
+                    if c == 1u8 {
+                        return .Err(BsgError.Depth)
+                    }
+                    colors.insert(current, 1u8)
+                    chain.push(current)
+                    let p2 = match parents.lookup(current) {
+                        .Some(p) => p,
+                        .None => return .Err(BsgError.Reference),
+                    }
+                    if id_is_zero(p2) {
+                        break
+                    }
+                    current = id_to_key(p2)
+                }
+                let cj: u64 = 0u64
+                while cj < chain.len() {
+                    colors.insert(chain[cj], 2u8)
+                    cj = cj + 1u64
+                }
+            }
+        }
+        ci = ci + 1u64
+    }
+    .Ok(parents)
+}
+
+priv fn vld_walk_settings(blocks: VldBlocks, mut st: VldSt, root: Root, parents: Map<IdKey16, [u8; 16]>) -> Result<(), BsgError> {
+    let cameras = vld_walk_directory(blocks, mut st, root.cameras)?
+    let ci: u64 = 0u64
+    while ci < cameras.hashes.len() {
+        let cb = vld_block(blocks, mut st, cameras.hashes[ci], 7u16)?
+        ci = ci + 1u64
+        let c = Camera.decode(cb)?
+        if !(parents.contains(id_to_key(c.entity))
+            && (c.projection == 1u32 || c.projection == 2u32)
+            && c.fit <= 2u32
+            && c.lens_mm > 0.0f32
+            && c.sensor_x_mm > 0.0f32
+            && c.sensor_y_mm > 0.0f32
+            && c.ortho_scale > 0.0f32
+            && c.near > 0.0f32
+            && c.far > c.near
+            && c.focus_m >= 0.0f32
+            && c.fstop >= 0.0f32
+            && c.aperture_ratio > 0.0f32
+            && c.blades <= 2147483647u32
+            && h_is_null(c.options)) {
+            return .Err(BsgError.Invalid { msg: "camera" })
+        }
+    }
+    let lights = vld_walk_directory(blocks, mut st, root.lights)?
+    let li: u64 = 0u64
+    while li < lights.hashes.len() {
+        let lb = vld_block(blocks, mut st, lights.hashes[li], 8u16)?
+        li = li + 1u64
+        let l = Light.decode(lb)?
+        let pi = 3.141592653589793f32
+        if !(parents.contains(id_to_key(l.entity))
+            && l.kind >= 1u32 && l.kind <= 4u32
+            && (l.flags == 0u32 || (l.flags == 1u32 && l.kind != 2u32))
+            && l.energy >= 0.0f32
+            && l.size_x >= 0.0f32
+            && l.size_y >= 0.0f32
+            && l.radius >= 0.0f32
+            && l.spot_angle >= 0.0f32 && l.spot_angle <= pi
+            && l.blend >= 0.0f32 && l.blend <= 1.0f32
+            && l.sun_angle >= 0.0f32 && l.sun_angle <= pi
+            && h_is_null(l.options)) {
+            return .Err(BsgError.Invalid { msg: "light" })
+        }
+        if !h_is_null(l.shader) {
+            vld_walk_graph(blocks, mut st, l.shader)?
+        }
+    }
+    let wb = vld_block(blocks, mut st, root.world, 9u16)?
+    let w = World.decode(wb)?
+    vld_check_affine(w.rotation)?
+    if !(w.strength >= 0.0f32 && w.visibility < 64u32 && h_is_null(w.options)) {
+        return .Err(BsgError.Invalid { msg: "world" })
+    }
+    if !h_is_null(w.shader) {
+        vld_walk_graph(blocks, mut st, w.shader)?
+    }
+    if !h_is_null(w.environment) {
+        if !st.assets.contains(h_to_key(w.environment)) {
+            return .Err(BsgError.Invalid { msg: "environment" })
+        }
+    }
+    let rb = vld_block(blocks, mut st, root.render, 10u16)?
+    let s = RenderSettings.decode(rb)?
+    let area_opt = vld_checked_mul(s.width.to_u64(), s.height.to_u64())
+    let area_ok = match area_opt {
+        .Some(n) => n > 0u64 && n <= 2147483647u64,
+        .None => false,
+    }
+    if !(area_ok
+        && s.aspect[0] > 0.0f32 && s.aspect[1] > 0.0f32
+        && s.border[0] >= 0.0f32 && s.border[1] >= 0.0f32
+        && s.border[2] <= 1.0f32 && s.border[3] <= 1.0f32
+        && s.border[0] < s.border[2] && s.border[1] < s.border[3]
+        && s.shutter[0] <= s.shutter[1]
+        && s.samples > 0u32 && s.samples <= 2147483647u32
+        && (id_is_zero(s.camera) || cameras.map.contains(id_to_key(s.camera)))
+        && h_is_null(s.options)) {
+        return .Err(BsgError.Invalid { msg: "render" })
+    }
+    let colb = vld_block(blocks, mut st, root.color, 16u16)?
+    let c = ColorConfig.decode(colb)?
+    vld_walk_name(blocks, mut st, c.linear_space)?
+    vld_walk_name(blocks, mut st, c.display)?
+    vld_walk_name(blocks, mut st, c.view)?
+    if !h_is_null(c.look) {
+        vld_walk_name(blocks, mut st, c.look)?
+    }
+    if !(c.gamma > 0.0f32) {
+        return .Err(BsgError.Invalid { msg: "gamma" })
+    }
+    let pb = vld_block(blocks, mut st, root.provenance, 15u16)?
+    if pb.len() < 4u64 {
+        return .Err(BsgError.Size)
+    }
+    let pn = std.bytes.load_u32_le(pb, 0u64).to_u64()
+    if pn != pb.len() - 4u64 || !vld_utf8_ok(pb, 4u64, pb.len()) {
+        return .Err(BsgError.Invalid { msg: "provenance" })
+    }
+    .Ok(())
+}
+
+priv fn vld_check(root_h: [u8; 32], blocks: VldBlocks) -> Result<Set<HashKey32>, BsgError> {
+    if blocks.entries.len() > MAX_ENTRIES {
+        return .Err(BsgError.Size)
+    }
+    let keys = blocks.entries.keys_view()
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let e = match blocks.entries.lookup(keys[i]) {
+            .Some(x) => x,
+            .None => return .Err(BsgError.Reference),
+        }
+        if e.byte_len > MAX_BYTES - total {
+            return .Err(BsgError.Size)
+        }
+        total = total + e.byte_len
+        i = i + 1u64
+    }
+    let budget = if total > std.u64.MAX / 64u64 { std.u64.MAX } else { total * 64u64 }
+    let st = VldSt {
+        live: Set.new<HashKey32>(),
+        budget: budget,
+        materials: Map.new<IdKey16, [u8; 32]>(),
+        assets: Set.new<HashKey32>(),
+        meshes: Map.new<IdKey16, u64>(),
+    }
+    let rb = vld_block(blocks, mut st, root_h, 1u16)?
+    let root = Root.decode(rb)?
+    if !(!id_is_zero(root.document_id)
+        && !id_is_zero(root.scene_id)
+        && root.fps_num > 0u32
+        && root.fps_den > 0u32
+        && root.subframe >= 0.0f32 && root.subframe < 1.0f32
+        && root.required == 0u64) {
+        return .Err(BsgError.Invalid { msg: "root" })
+    }
+    let ab = vld_block(blocks, mut st, root.assets, 11u16)?
+    let assets = vld_parse_directory(ab)?
+    let ai: u64 = 0u64
+    while ai < assets.hashes.len() {
+        let ah = assets.hashes[ai]
+        ai = ai + 1u64
+        vld_walk_raw(blocks, mut st, ah, 1u16, false, 0u64)?
+        st.assets.insert(h_to_key(ah))
+    }
+    let mats = vld_walk_directory(blocks, mut st, root.materials)?
+    let mi: u64 = 0u64
+    while mi < mats.ids.len() {
+        st.materials.insert(id_to_key(mats.ids[mi]), mats.hashes[mi])
+        mi = mi + 1u64
+    }
+    let seen = Set.new<HashKey32>()
+    let gi: u64 = 0u64
+    while gi < mats.hashes.len() {
+        let mh = mats.hashes[gi]
+        gi = gi + 1u64
+        if seen.insert(h_to_key(mh)) {
+            vld_walk_graph(blocks, mut st, mh)?
+        }
+    }
+    let geom = vld_walk_directory(blocks, mut st, root.geometry)?
+    let ei: u64 = 0u64
+    while ei < geom.ids.len() {
+        let slots = vld_walk_mesh(blocks, mut st, geom.hashes[ei])?
+        st.meshes.insert(id_to_key(geom.ids[ei]), slots)
+        ei = ei + 1u64
+    }
+    let parents = vld_walk_entities(blocks, mut st, root.pages)?
+    vld_walk_settings(blocks, mut st, root, parents)?
+    .Ok(st.live)
+}
+
+pub fn validate_descriptor_and_slabs(descriptor: [u8], payloads: [Vec<u8>]) -> Result<Validated, BsgError> {
+    let (revision, root, entries) = wire_parse(descriptor)?
+    let n = entries.len()
+    let entries_map = Map.new<HashKey32, Entry>()
+    let datas = Map.new<HashKey32, Vec<u8>>()
+    let i: u64 = 0u64
+    while i < n {
+        if i >= payloads.len() {
+            return .Err(BsgError.Reference)
+        }
+        let e = entries[i]
+        let p = payloads[i]
+        let bs = p.view_of()
+        if bs.len() != e.byte_len {
+            return .Err(BsgError.Invalid { msg: "payload length" })
+        }
+        let actual = slab_hash(e.kind, e.format, e.stride, e.count, bs)
+        if !h_eq(actual, e.hash) {
+            return .Err(BsgError.Digest)
+        }
+        let owned = bs.to_vec()
+        let k = h_to_key(e.hash)
+        entries_map.insert(k, e)
+        datas.insert(k, owned)
+        i = i + 1u64
+    }
+    if payloads.len() > n {
+        return .Err(BsgError.Invalid { msg: "extra payload" })
+    }
+    let blocks = VldBlocks { entries: entries_map, datas: datas }
+    let live = vld_check(root, blocks)?
+    if live.len() != blocks.entries.len() {
+        return .Err(BsgError.Invalid { msg: "orphan slab" })
+    }
+    .Ok(Validated { revision: revision, root: root, entries: entries, slabs: blocks.datas })
+}
+
+pub fn validate_snapshot_slabs(revision: u64, root: [u8; 32], slabs: Map<HashKey32, Slab>, order: [[u8; 32]]) -> Result<(), BsgError> {
+    let _ = revision
+    let n = order.len()
+    if n == 0u64 || n > MAX_ENTRIES {
+        return .Err(BsgError.Size)
+    }
+    if slabs.len() != n {
+        return .Err(BsgError.Invalid { msg: "orphan slab" })
+    }
+    let entries_map = Map.new<HashKey32, Entry>()
+    let datas = Map.new<HashKey32, Vec<u8>>()
+    let prev: [u8; 32] = [0u8; 32]
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let h = order[i]
+        i = i + 1u64
+        if h_cmp(h, prev) <= 0i32 {
+            return .Err(BsgError.Invalid { msg: "table order/reserved" })
+        }
+        prev = h
+        let k = h_to_key(h)
+        let slab = match slabs.get_view(k) {
+            .Some(s) => s,
+            .None => return .Err(BsgError.Reference),
+        }
+        let e = slab.entry
+        if !h_eq(e.hash, h) {
+            return .Err(BsgError.Reference)
+        }
+        Entry.check(e)?
+        let bytes = slab.bytes()
+        if bytes.len() != e.byte_len {
+            return .Err(BsgError.Invalid { msg: "payload length" })
+        }
+        let actual = slab_hash(e.kind, e.format, e.stride, e.count, bytes)
+        if !h_eq(actual, e.hash) {
+            return .Err(BsgError.Digest)
+        }
+        if e.byte_len > MAX_BYTES - total {
+            return .Err(BsgError.Size)
+        }
+        total = total + e.byte_len
+        entries_map.insert(k, e)
+        datas.insert(k, bytes.to_vec())
+    }
+    let blocks = VldBlocks { entries: entries_map, datas: datas }
+    let live = vld_check(root, blocks)?
+    if live.len() != blocks.entries.len() {
+        return .Err(BsgError.Invalid { msg: "orphan slab" })
+    }
+    .Ok(())
+}
+
+pub fn validate_packed(descriptor: [u8], arena: [u8], offsets: [u64], lens: [u64]) -> Result<(u64, [u8; 32], Vec<Entry>), BsgError> {
+    let (revision, root, entries) = wire_parse(descriptor)?
+    let n = entries.len()
+    if offsets.len() < n || lens.len() < n {
+        return .Err(BsgError.Reference)
+    }
+    if offsets.len() > n || lens.len() > n {
+        return .Err(BsgError.Invalid { msg: "extra payload" })
+    }
+    let entries_map = Map.new<HashKey32, Entry>()
+    let datas = Map.new<HashKey32, Vec<u8>>()
+    let i: u64 = 0u64
+    while i < n {
+        let e = entries[i]
+        let off = offsets[i]
+        let len = lens[i]
+        if len != e.byte_len {
+            return .Err(BsgError.Invalid { msg: "payload length" })
+        }
+        if off > arena.len() || arena.len() - off < len {
+            return .Err(BsgError.Size)
+        }
+        let bs = arena[off..off + len]
+        let actual = slab_hash(e.kind, e.format, e.stride, e.count, bs)
+        if !h_eq(actual, e.hash) {
+            return .Err(BsgError.Digest)
+        }
+        let k = h_to_key(e.hash)
+        entries_map.insert(k, e)
+        datas.insert(k, bs.to_vec())
+        i = i + 1u64
+    }
+    let blocks = VldBlocks { entries: entries_map, datas: datas }
+    let live = vld_check(root, blocks)?
+    if live.len() != blocks.entries.len() {
+        return .Err(BsgError.Invalid { msg: "orphan slab" })
+    }
+    .Ok((revision, root, entries))
+}

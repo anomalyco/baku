@@ -1,0 +1,165 @@
+//! Whether the scene's evaluator ran an object's modifier stack.
+//!
+//! The evaluator applies a stack whole or not at all: where it cannot evaluate a modifier it
+//! binds the object to its authored mesh. The binding tells which of the two a snapshot
+//! holds, and evaluating shorter stacks of the same object tells which modifier it stops at.
+
+namespace ba_core.dom
+
+/// `ModifierData.mode`: shown in renders, which is the stack the evaluator runs.
+priv const dst_MODE_RENDER: i64 = 2i64
+/// The object type of a mesh.
+priv const dst_OBJECT_MESH: i64 = 1i64
+
+/// Why a snapshot holds an object's authored mesh in place of its evaluated one.
+@derive(Eq, Show)
+pub enum StackDecline {
+    /// The object is disabled in viewports and renders: nothing of it is evaluated.
+    Disabled
+    /// The evaluator runs the modifiers before this one and stops at it: at its kind, its
+    /// settings, or what the modifiers before it leave for it.
+    Modifier {
+        name: str,
+        kind: str,
+        /// Its place among all the object's modifiers.
+        index: u64,
+    }
+}
+
+priv fn dst_namespace(eng: NativeEngine) -> [u8; 16] {
+    if eng.doc.evaluated is .Some(sc) {
+        return sc.ns()
+    }
+    return eng.doc.file.ns()
+}
+
+/// Whether `graph`, lowered from the document with `namespace`, binds the object at
+/// `object` to a mesh evaluated for it rather than to one that other users of its mesh
+/// data share.
+priv fn dst_bound_to_evaluation(
+    ns: [u8; 16],
+    graph: ba_scene_graph.Snapshot,
+    object: u64,
+) -> Result<bool, ShimError> {
+    let key = ba_core.blend_bridge.key(ns, b"OB", object)
+    let entity = match graph.entity(key) {
+        .Some(v) => v,
+        .None => return .Err(ShimError.missing("the object has no evaluated entity")),
+    }
+    let evaluated_key = ba_core.blend_bridge.key(ns, b"evaluated", object)
+    return .Ok(entity.geometry == evaluated_key)
+}
+
+priv fn dst_evaluates(
+    eng: NativeEngine,
+    file: ba_blend.Blend,
+    record: ba_blend.Object,
+    active: [u64],
+    count: u64,
+    linked: bool,
+    matbits: u64,
+    old: u64,
+) -> Result<bool, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    if count == active.len() && !linked {
+        return dst_bound_to_evaluation(dst_namespace(eng), eng.doc.graph, old)
+    }
+    let edit = Edit.new(file)
+    let ai = count
+    while ai < active.len() {
+        let index = active[ai]
+        let key = Key.data(old, record.modifiers[index].old)
+        let mode = edit.value(key)?.int("modifier.mode")
+        edit.int(key, "modifier.mode", mode & ~dst_MODE_RENDER)?
+        ai += 1u64
+    }
+    if linked && matbits != 0u64 {
+        let mb_idx = edit.ensure_changed(Key.data(old, matbits))?
+        let mb_len = edit.changed[mb_idx].1.len()
+        let mbi = 0u64
+        while mbi < mb_len {
+            edit.changed[mb_idx].1[mbi] = 0u8
+            mbi += 1u64
+        }
+    }
+    let bytes = edit.finish()?
+    let lowered = ba_core.dom.eval.lower(bytes.view_of(), eng.doc.path)?
+    let shortened = lowered.0
+    let graph = lowered.1
+    return dst_bound_to_evaluation(shortened.ns(), graph, old)
+}
+
+/// `None` when the snapshot's mesh of mesh object `object` is its modifier stack
+/// evaluated in full, or it has no stack; else why it is the authored mesh.
+///
+/// Naming the modifier evaluates the scene again with shorter stacks of the object, a
+/// few times: ask when a mesh is about to be taken for evaluated, not for every object.
+pub fn NativeEngine.mesh_stack_decline(
+    eng: NativeEngine,
+    object: Handle,
+) -> Result<Option<StackDecline>, ShimError> needs { ba_core.CoreOs, std.sys.Env, std.sys.Fs } {
+    // By its type: the mesh data of a linked object is in another file.
+    let value = eng.value(object)?
+    if value.ty != "Object" || value.int("type") != dst_OBJECT_MESH {
+        return .Err(ShimError.invalid("expected a mesh object"))
+    }
+    // A resident evaluator replaces the scene's own for this object.
+    if eng.doc.stacks.contains(object.key) {
+        return .Ok(.None)
+    }
+    let old = object.old()
+    let file = eng.evaluated_document()
+    let record = match file.object(old) {
+        .Some(v) => v,
+        .None => return .Err(ShimError.removed("unknown object")),
+    }
+    // Collision publishes a dependency and leaves the mesh alone.
+    let active = Vec.new<u64>()
+    let mi = 0u64
+    while mi < record.modifiers.len() {
+        let modifier = record.modifiers[mi]
+        if modifier.show_render && modifier.kind != "COLLISION" {
+            active.push(mi)
+        }
+        mi += 1u64
+    }
+    if active.is_empty() {
+        return .Ok(.None)
+    }
+    // With a material slot on the object the evaluator binds a mesh of the object's
+    // own either way; the same stack without such slots shows which it is.
+    let linked = false
+    let si = 0u64
+    while si < record.material_slots.len() {
+        if record.material_slots[si].linked_to_object {
+            linked = true
+            break
+        }
+        si += 1u64
+    }
+    let matbits = value.ptr("matbits")
+    if dst_evaluates(eng, file, record, active.view_of(), active.len(), linked, matbits, old)? {
+        return .Ok(.None)
+    }
+    if record.hide_viewport && record.hide_render {
+        return .Ok(.Some(StackDecline.Disabled))
+    }
+    // The shortest stack that is not evaluated ends in the modifier to name. The
+    // whole stack is not; a stack of none is the authored mesh.
+    let evaluated = 0u64
+    let declined = active.len()
+    while declined - evaluated > 1u64 {
+        let middle = evaluated + (declined - evaluated) / 2u64
+        if dst_evaluates(eng, file, record, active.view_of(), middle, linked, matbits, old)? {
+            evaluated = middle
+        } else {
+            declined = middle
+        }
+    }
+    let index = active[declined - 1u64]
+    let modifier = record.modifiers[index]
+    return .Ok(.Some(StackDecline.Modifier {
+        name: modifier.name.clone(),
+        kind: modifier.kind.clone(),
+        index: index,
+    }))
+}

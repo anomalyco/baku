@@ -1,0 +1,265 @@
+namespace ba_edit.lineage
+
+// Advisory per-shot edit leases. The kernel owns liveness: never unlink the
+// lock inode and never steal a lock based on a PID (reuse, namespaces, another
+// host). A separate atomic JSON receipt stays readable on Windows, where the
+// lock itself is mandatory.
+
+pub struct EditLease {
+    pub lock: ba_edit.OsLock
+    pub lock_path: str
+    pub receipt: str
+    pub receipt_dev: u64
+    pub receipt_ino: u64
+    pub receipt_ino_hi: u64
+    pub shot: str
+    pub session_id: str
+}
+
+/// Retain one more reference to the same kernel lock. Every reference must
+/// be released separately; only the last release unlocks and drops the
+/// receipt.
+pub fn EditLease.retain(l: EditLease) -> EditLease needs { ba_edit.EditOs } fails { ba_edit.Error } {
+    let held = ba_edit.os_lock_retain(l.lock)?
+    EditLease {
+        lock: held,
+        lock_path: l.lock_path.clone(),
+        receipt: l.receipt.clone(),
+        receipt_dev: l.receipt_dev,
+        receipt_ino: l.receipt_ino,
+        receipt_ino_hi: l.receipt_ino_hi,
+        shot: l.shot.clone(),
+        session_id: l.session_id.clone()
+    }
+}
+
+/// Drop one reference. Remove the receipt only on the final release;
+/// remove_if_same_inode never deletes a successor's record.
+pub fn EditLease.release(mut l: EditLease) needs { ba_edit.EditOs } {
+    let last = ba_edit.os_lock_release_last(mut l.lock)
+    if last && l.receipt_ino != 0u64 {
+        let _removed = ba_edit.os_remove_if_same_inode(
+            l.receipt,
+            l.receipt_dev,
+            l.receipt_ino,
+            l.receipt_ino_hi
+        ) catch { ba_edit.Error { .. } => false }
+    }
+}
+
+/// True when `lk` is the file at `path` now (same device and inode).
+priv fn lnl_locked_at(lk: ba_edit.OsLock, path: str) -> bool needs { ba_edit.EditOs } {
+    if lk.handle == 0u64 {
+        return false
+    }
+    let r: Result<ba_edit.FileId, ba_edit.Error> = try ba_edit.os_stat(path)
+    match move r {
+        .Ok(st) => st.dev == lk.dev && st.ino == lk.ino && st.ino_hi == lk.ino_hi,
+        .Err(_) => false
+    }
+}
+
+priv fn lnl_checked_path(project: ba_edit.Project, name: str) -> str needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    if !ba_edit.scoped_check_rel(name) {
+        fail ba_edit.err("invalid lineage path: ${name}")
+    }
+    project.local(ba_edit.path_join(project.root.clone(), name))?
+}
+
+/// Release an optional lease held in a mutable slot.
+priv fn lnl_release_slot(mut slot: Option<EditLease>) needs { ba_edit.EditOs } {
+    let taken: Option<EditLease> = Option.take(mut slot)
+    match move taken {
+        .Some(l) => l.release(),
+        .None => {}
+    }
+}
+
+/// Release an optional OS lock held in a mutable slot.
+priv fn lnl_release_lock_slot(mut slot: Option<ba_edit.OsLock>) needs { ba_edit.EditOs } {
+    let taken: Option<ba_edit.OsLock> = Option.take(mut slot)
+    match move taken {
+        .Some(lk) => ba_edit.os_lock_release(mut lk),
+        .None => {}
+    }
+}
+
+// Probe a local PID for diagnostics only. A live but recycled PID cannot keep
+// a crashed writer's lease alive, nor can a failed probe revoke one.
+priv fn lnl_alive(pid: u32) -> Option<bool> needs { ba_edit.EditOs } {
+    if pid == 0u32 {
+        return .None
+    }
+    if ba_edit.os_is_unix() && pid > 2147483647u32 {
+        return .None
+    }
+    .Some(ba_edit.os_pid_alive(pid))
+}
+
+pub fn lnl_checked_out_message(info: std.json.Value) -> str {
+    let shot: str = ba_edit.j_req_str(info.clone(), "shot") catch { ba_edit.Error { .. } => "?" }
+    let name: str = ba_edit.j_req_str(info.clone(), "session_name") catch { ba_edit.Error { .. } => "?" }
+    let pid_opt: Option<std.json.Value> = ba_edit.j_get(info.clone(), "pid")
+    let pid_val: std.json.Value = match move pid_opt {
+        .Some(p) => p,
+        .None => ba_edit.j_null()
+    }
+    let pid_text: str = ba_edit.j_encode(pid_val)
+    "Shot '${shot}' is currently checked out for editing by session '${name}' (pid ${pid_text}). Pass read_only: true to inspect/render concurrently, work on a different shot, or wait for that session to close."
+}
+
+priv fn lnl_fallback_owner(shot: str) -> std.json.Value {
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(1u64)
+    pairs.push(("shot", ba_edit.j_str(shot.clone())))
+    ba_edit.j_obj(move pairs)
+}
+
+priv fn lnl_read_owner(project: ba_edit.Project, receipt: str, shot: str) -> std.json.Value needs { std.sys.Fs, ba_edit.EditOs } {
+    let r: Result<Vec<u8>, ba_edit.Error> = try project.read_local(receipt, 65536u64)
+    match move r {
+        .Ok(bytes) => {
+            let parsed: Result<std.json.Value, ba_edit.Error> = try ba_edit.j_parse_bytes(bytes.view_of())
+            match move parsed {
+                .Ok(v) => v,
+                .Err(_) => lnl_fallback_owner(shot)
+            }
+        },
+        .Err(_) => lnl_fallback_owner(shot)
+    }
+}
+
+/// Check and reserve in one lineage transaction. A superseded literal path is
+/// an implicit comparison; it must never evict or block a writer. When
+/// `current` already owns the target lock the transaction retains its own
+/// reference; the caller's lease is never consumed or released here.
+pub fn Scene.try_reserve(
+    s: Scene,
+    session: str,
+    mut current: Option<EditLease>
+) -> Result<EditLease, CheckedOut> needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    lnl_reserve_try(s.project, s.shot, s.path(), session, mut current)?
+}
+
+pub fn Scene.reserve(s: Scene, session: str, mut current: Option<EditLease>) -> EditLease needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let r: Result<EditLease, CheckedOut> = s.try_reserve(session, mut current)?
+    match move r {
+        .Ok(l) => l,
+        .Err(c) => fail c.error()
+    }
+}
+
+/// Core reservation under the caller-held lineage lock. Preserves the full
+/// structured owner payload on contention.
+pub fn lnl_reserve_try(
+    project: ba_edit.Project,
+    shot: str,
+    path: str,
+    session: str,
+    mut current: Option<EditLease>
+) -> Result<EditLease, CheckedOut> needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let lowered = std.text.ascii_lower_str(shot)
+    let key = ba_edit.blake3_hex(std.bytes.of_str(lowered).view_of())
+    let stem = ".baku-edit/leases/${key}"
+    let receipt = lnl_checked_path(project, "${stem}.json")?
+    let lock_path = lnl_checked_path(project, "${stem}.lock")?
+    if current is .Some(owner) {
+        if owner.receipt == receipt && lnl_locked_at(owner.lock, lock_path) {
+            return .Ok(EditLease.retain(owner)?)
+        }
+    }
+    if ba_edit.path_parent(lock_path) is .Some(parent) {
+        ba_edit.os_create_dir_all(parent)?
+    }
+    let first = ba_edit.os_try_lock_exclusive(lock_path, true)?
+    let lk: ba_edit.OsLock = match move first {
+        .Some(l) => l,
+        .None => {
+            let owner = lnl_read_owner(project, receipt, shot)
+            let host_ok: bool = try {
+                let h = ba_edit.j_req(owner, "host")?
+                ba_edit.j_as_str(h)? == ba_edit.os_hostname()
+            } catch { ba_edit.Error { .. } => false }
+            if host_ok {
+                let pid_opt: Option<u32> = try {
+                    let n = ba_edit.j_req_u64(owner, "pid")?
+                    if n <= 4294967295u64 {
+                        .Some(n.to_u32())
+                    } else {
+                        .None
+                    }
+                } catch { ba_edit.Error { .. } => .None }
+                if pid_opt is .Some(pid) {
+                    let alive_opt: Option<bool> = lnl_alive(pid)
+                    let alive_val: std.json.Value = if alive_opt is .Some(b) {
+                        ba_edit.j_bool(b)
+                    } else {
+                        ba_edit.j_null()
+                    }
+                    ba_edit.j_set(mut owner, "pid_alive", alive_val)
+                }
+            }
+            let retry = ba_edit.os_try_lock_exclusive(lock_path, true)?
+            match move retry {
+                .Some(l) => l,
+                .None => return .Err(CheckedOut.new(owner))
+            }
+        }
+    }
+    let host = ba_edit.os_hostname()
+    let pairs = Vec.with_capacity<(str, std.json.Value)>(7u64)
+    pairs.push(("session_id", ba_edit.j_str(session)))
+    pairs.push(("session_name", ba_edit.j_str(session)))
+    pairs.push(("pid", ba_edit.j_u32(ba_edit.os_pid())))
+    pairs.push(("host", ba_edit.j_str(host)))
+    pairs.push(("shot", ba_edit.j_str(shot)))
+    pairs.push(("path", ba_edit.j_str(path)))
+    pairs.push(("acquired_at_unix_ms", ba_edit.j_u64(ba_edit.os_unix_ms())))
+    let receipt_val = ba_edit.j_obj(move pairs)
+    let bytes = ba_edit.j_encode_pretty_bytes(receipt_val)
+    let write_res: Result<(), ba_edit.Error> = try ba_edit.os_atomic_write(receipt, bytes.view_of(), true)
+    let lk_held = match move write_res {
+        .Ok(_) => lk,
+        .Err(e) => {
+            if lnl_locked_at(lk, lock_path) {
+                let _ = ba_edit.os_remove_file_if_exists(receipt) catch { ba_edit.Error { .. } => false }
+            }
+            ba_edit.os_lock_release(mut lk)
+            fail e
+        }
+    }
+    let fid_res: Result<ba_edit.FileId, ba_edit.Error> = try ba_edit.os_lstat(receipt)
+    let rec_fid: ba_edit.FileId = match move fid_res {
+        .Ok(f) => f,
+        .Err(e) => {
+            if lnl_locked_at(lk_held, lock_path) {
+                let _ = ba_edit.os_remove_file_if_exists(receipt) catch { ba_edit.Error { .. } => false }
+            }
+            ba_edit.os_lock_release(mut lk_held)
+            fail e
+        }
+    }
+    .Ok(EditLease {
+        lock: lk_held,
+        lock_path: lock_path,
+        receipt: receipt,
+        receipt_dev: rec_fid.dev,
+        receipt_ino: rec_fid.ino,
+        receipt_ino_hi: rec_fid.ino_hi,
+        shot: shot.clone(),
+        session_id: session.clone()
+    })
+}
+
+pub fn lnl_reserve(
+    project: ba_edit.Project,
+    shot: str,
+    path: str,
+    session: str,
+    mut current: Option<EditLease>
+) -> EditLease needs { std.sys.Fs, ba_edit.EditOs } fails { ba_edit.Error } {
+    let r: Result<EditLease, CheckedOut> = lnl_reserve_try(project, shot, path, session, mut current)?
+    match move r {
+        .Ok(l) => l,
+        .Err(c) => fail c.error()
+    }
+}

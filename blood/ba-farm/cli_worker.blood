@@ -199,9 +199,8 @@ priv fn cworker_print_parts(
 
 // ---------------- environment and globals ----------------
 
-pub fn cworker_globals_from_bsl(globals_bsl: [u8], env: FarmEnv) -> CworkerGlobals
-    needs { ba_bridge.Bridge } {
-    let items = ba_bridge.decode_bsl(globals_bsl)
+pub fn cworker_globals_from_bsl(globals_bsl: [u8], env: FarmEnv) -> CworkerGlobals {
+    let items = decode_bsl(globals_bsl)
     let g = CworkerGlobals {
         session: "",
         has_session: false,
@@ -291,12 +290,10 @@ pub fn cworker_env_from_farm(env: FarmEnv, g: CworkerGlobals) -> CworkerEnv
 }
 
 pub fn cworker_env_load() -> CworkerEnv
-    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, ba_bridge.Bridge }
+    needs { std.sys.Env, std.sys.Fs, ba_supervisor.SupOs, FarmOs }
     fails { FarmError } {
     let empty_env = FarmEnv.new(Vec.new<EnvKv>(), Vec.new<EnvKv>(), "", "", "")
-    let empty = Vec.new<u8>()
-    let rc_exe = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CURRENT_EXE, empty)
-    let exe = if rc_exe == 0 { ba_bridge.take_out_str() } else { "" }
+    let exe = try { fos_current_exe()? } catch { FosError { .. } => "" }
     let paths = match ba_supervisor.farm_resolve_paths("") {
         .Ok(pair) => pair.0,
         .Err(_) => fail cworker_internal_err("cannot resolve farm paths"),
@@ -405,12 +402,22 @@ priv fn cworker_ticket_too_long() -> FarmError {
     )
 }
 
-priv fn cworker_ticket_text(raw: str) -> str fails { FarmError } {
-    let ticket = if raw.ends_with("\r") {
-        raw[0u64..raw.len() - 1u64].clone()
-    } else {
-        raw.clone()
+priv fn cworker_strip_line_end(raw: str) -> str {
+    let n = raw.len()
+    if n >= 2u64 && raw.byte(n - 2u64) == 13u8 && raw.byte(n - 1u64) == 10u8 {
+        return raw[0u64..n - 2u64].clone()
     }
+    if n >= 1u64 {
+        let last = raw.byte(n - 1u64)
+        if last == 10u8 || last == 13u8 {
+            return raw[0u64..n - 1u64].clone()
+        }
+    }
+    raw.clone()
+}
+
+priv fn cworker_ticket_text(raw: str) -> str fails { FarmError } {
+    let ticket = cworker_strip_line_end(raw)
     if ticket.len() > cworker_MAX_TICKET_BYTES {
         fail cworker_ticket_too_long()
     }
@@ -441,6 +448,7 @@ pub fn cworker_validate_ticket(s: str) -> () fails { FarmError } {
 priv fn cworker_read_piped_ticket() -> str needs { FarmOs } fails { FarmError } {
     let line = Vec.new<u8>()
     let done = false
+    let pending_cr = false
     while !done {
         let buf = Vec.filled(1u64, 0u8)
         let n: u64 = 0u64
@@ -449,21 +457,58 @@ priv fn cworker_read_piped_ticket() -> str needs { FarmOs } fails { FarmError } 
             continue
         }
         if rc != 0i32 || n == 0u64 {
+            if pending_cr {
+                if line.len() == cworker_MAX_TICKET_BYTES {
+                    fail cworker_ticket_too_long()
+                }
+                line.push(13u8)
+                pending_cr = false
+            }
             done = true
             continue
         }
         let byte = buf[0u64]
         if byte == 10u8 {
+            pending_cr = false
             done = true
             continue
+        }
+        if byte == 13u8 {
+            if pending_cr {
+                if line.len() == cworker_MAX_TICKET_BYTES {
+                    fail cworker_ticket_too_long()
+                }
+                line.push(13u8)
+            }
+            pending_cr = true
+            continue
+        }
+        if pending_cr {
+            if line.len() == cworker_MAX_TICKET_BYTES {
+                fail cworker_ticket_too_long()
+            }
+            line.push(13u8)
+            pending_cr = false
         }
         if line.len() == cworker_MAX_TICKET_BYTES {
             fail cworker_ticket_too_long()
         }
         line.push(byte)
     }
+    // Windows PowerShell prepends a UTF-8 BOM when piping text to a native
+    // executable; strip a leading BOM before validating the ticket line.
+    let start: u64 = 0u64
+    if line.len() >= 3u64 && line[0u64] == 239u8 && line[1u64] == 187u8 && line[2u64] == 191u8 {
+        start = 3u64
+    }
+    let cleaned = Vec.new<u8>()
+    let ci: u64 = start
+    while ci < line.len() {
+        cleaned.push(line[ci])
+        ci = ci + 1u64
+    }
     let text = try {
-        std.text.from_utf8_slice(line)?
+        std.text.from_utf8_slice(cleaned)?
     } catch {
         std.Malformed { .. } => fail cworker_valid_err(
             "the ticket on stdin is not text",
@@ -595,14 +640,9 @@ pub fn cworker_parse(args: Vec<str>, globals: CworkerGlobals) -> CworkerVerb fai
 // ---------------- sibling ba-daemon administration ----------------
 
 priv fn cworker_locate(g: CworkerGlobals, env: CworkerEnv) -> CworkerAdmin
-    needs { ba_bridge.Bridge, FarmOs } fails { FarmError } {
+    needs { FarmOs } fails { FarmError } {
     let raw_exe = env.exe
-    let rc_can = ba_bridge.Bridge.eng_runtime(ba_bridge.RT_CANONICALIZE, std.bytes.of_str(raw_exe))
-    let exe_raw = if rc_can == 0 {
-        ba_bridge.take_out_str()
-    } else {
-        raw_exe.clone()
-    }
+    let exe_raw = try { fos_canonicalize(raw_exe.clone())? } catch { FosError { .. } => raw_exe.clone() }
     let exe = if std.os.windows() && exe_raw.len() >= 7u64 && exe_raw.starts_with("\\\\?\\") && exe_raw.byte(5u64) == 58u8 {
         exe_raw[4u64..exe_raw.len()].clone()
     } else {
@@ -941,7 +981,7 @@ pub fn cworker_join(
 ) -> i32
     needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock,
         std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Poll, FarmOs,
-        ba_bridge.Bridge }
+        FarmHost }
     fails { FarmError } {
     if ephemeral {
         return cworker_ephemeral(globals, env)?
@@ -985,7 +1025,7 @@ pub fn cworker_join(
 priv fn cworker_disposable_allowed(name: str) -> bool {
     name == "BAKU_RUNTIME_DIR" || name == "BAKU_STATE_DIR" || name == "BAKU_CONFIG"
         || name == "BAKU_GPU" || name == "BAKU_GPU_SLOT_PREFIX" || name == "BAKU_CYCLES_DEVICE"
-        || name == "BAKU_FARM_CACHE_GB" || name == "BAKU_SHARED_CACHE_DIR" || name == "BA_CYCLES_WORKER"
+        || name == "BAKU_FARM_CACHE_GB" || name == "BAKU_SHARED_CACHE_DIR" || name == "BAKU_CACHE_DIR" || name == "BA_CACHE_DIR" || name == "BA_CYCLES_WORKER"
         || name == "BLOOD" || name == "BLOOD_CACHE_DIR" || name == "LIBRARY_PATH" || name == "PATH"
         || name == "XDG_CONFIG_HOME" || name == "XDG_STATE_HOME" || name == "XDG_CACHE_HOME"
         || name == "HOME" || name == "TMPDIR" || name == "USERPROFILE" || name == "LOCALAPPDATA"
@@ -1047,13 +1087,13 @@ priv fn cworker_sig_number(sig: std.sys.Signal) -> i32 {
 priv fn cworker_ephemeral(globals: CworkerGlobals, env: CworkerEnv) -> i32
     needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock,
         std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Poll, FarmOs,
-        ba_bridge.Bridge }
+        FarmHost }
     fails { FarmError } {
     let ticket = ""
     let have_ticket = false
     if env.farm_env.get("BAKU_JOIN_TOKEN") is .Some(v) {
         let _ = FarmOs.unsetenv(std.bytes.of_str("BAKU_JOIN_TOKEN"))
-        ticket = v.clone()
+        ticket = cworker_strip_line_end(v.clone())
         have_ticket = true
     }
     if !have_ticket {
@@ -1180,7 +1220,7 @@ priv fn cworker_ephemeral(globals: CworkerGlobals, env: CworkerEnv) -> i32
 
 pub fn cworker_invite(globals: CworkerGlobals, env: CworkerEnv, lifetime_s: u64) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-        FarmOs, ba_bridge.Bridge }
+        FarmOs, FarmHost }
     fails { FarmError } {
     if globals.socket.len() > 0u64 || cworker_has_env(env.farm_env, "BAKU_SOCKET") {
         fail cworker_valid_err("cloud invitations require a named local session", "")
@@ -1272,7 +1312,7 @@ pub fn cworker_host(
     worker: Hash32,
 ) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-        FarmOs, ba_bridge.Bridge }
+        FarmOs, FarmHost }
     fails { FarmError } {
     let worker_hex = hex_encode_32(worker.raw)
     std.sys.Stdio.eprintln("[ba] granting '${session}' render access to worker ${worker_hex} shares that session's whole exact copy with that machine, including linked libraries and assets under BAKU_FARM_ASSET_ROOT or the detected shot project, packed media, embedded texts, unused datablocks and source-path strings. This named render grant survives session shutdown until unhost or revoke. Grant only machines you control, and keep separate sessions for separate trust groups.")
@@ -1296,7 +1336,7 @@ pub fn cworker_unhost(
     worker: Hash32,
 ) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-        FarmOs, ba_bridge.Bridge }
+        FarmOs, FarmHost }
     fails { FarmError } {
     let worker_hex = hex_encode_32(worker.raw)
     let admin = cworker_locate(globals, env)?
@@ -1310,7 +1350,7 @@ pub fn cworker_unhost(
 
 pub fn cworker_revoke(env: CworkerEnv, id: Hash32) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-        FarmOs, ba_bridge.Bridge }
+        FarmOs, FarmHost }
     fails { FarmError } {
     let g = CworkerGlobals {
         session: "",
@@ -1329,7 +1369,7 @@ pub fn cworker_revoke(env: CworkerEnv, id: Hash32) -> i32
 
 priv fn cworker_revoke_with(g: CworkerGlobals, env: CworkerEnv, id: str) -> i32
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
-        FarmOs, ba_bridge.Bridge }
+        FarmOs, FarmHost }
     fails { FarmError } {
     let admin = cworker_locate(g, env)?
     let _ = cworker_capture_ok(
@@ -1369,7 +1409,7 @@ priv fn cworker_write_stderr(bytes: [u8]) needs { std.sys.Stdio } {
 pub fn cworker_run(env: FarmEnv, globals_bsl: [u8], args: Vec<str>) -> i32
     needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock,
         std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Poll, FarmOs,
-        ba_bridge.Bridge , ba_supervisor.SupOs } {
+        FarmHost , ba_supervisor.SupOs } {
     let g = cworker_globals_from_bsl(globals_bsl, env.clone())
     let cenv = cworker_env_from_farm(env, g)
     let pretty = g.pretty

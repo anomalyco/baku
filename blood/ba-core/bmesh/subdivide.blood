@@ -1,0 +1,587 @@
+/// Edge subdivision with grid/fan fill, smoothing, and fractal displacement.
+namespace ba_core.bmesh
+
+priv fn bms_key(a: u64, b: u64) -> ba_core.U64Pair {
+    if a <= b {
+        return ba_core.U64Pair { a: a, b: b }
+    }
+    ba_core.U64Pair { a: b, b: a }
+}
+
+priv fn bms_edge(a: u64, b: u64) -> [u64; 2] {
+    if a <= b {
+        return [a, b]
+    }
+    [b, a]
+}
+
+priv fn bms_number(op: std.json.Value, name: str, default: f32) -> f32 {
+    match ba_core.j_get_f64(op, name) {
+        .Some(x) => x.to_f32()
+        .None => default
+    }
+}
+
+priv fn bms_flag(op: std.json.Value, name: str, default: bool) -> bool {
+    match ba_core.j_get_bool(op, name) {
+        .Some(b) => b
+        .None => default
+    }
+}
+
+priv fn bms_integer(value: std.json.Value) -> Result<i64, ba_core.Error> {
+    match std.json.Value.as_i64(value) {
+        .Some(n) => .Ok(n)
+        .None => {
+            match std.json.Value.as_f64(value) {
+                .Some(n) => {
+                    if std.f64.fract(n) != 0.0f64 ||
+                        !(n >= -9223372036854775808.0f64 && n < 9223372036854775808.0f64) {
+                        return .Err(ba_core.err("invalid integer"))
+                    }
+                    .Ok(n.to_i64())
+                }
+                .None => .Err(ba_core.err("expected integer"))
+            }
+        }
+    }
+}
+
+priv fn bms_positive_count(
+    op: std.json.Value,
+    name: str,
+    default: u64,
+) -> Result<u64, ba_core.Error> {
+    let raw: i64 = match ba_core.j_get(op, name) {
+        .Some(v) => bms_integer(v)?
+        .None => default.to_i64()
+    }
+    if raw < 1i64 {
+        return .Err(ba_core.err("invalid ${name}"))
+    }
+    .Ok(raw.to_u64())
+}
+
+priv fn bms_seed(op: std.json.Value) -> Result<u32, ba_core.Error> {
+    match ba_core.j_get(op, "seed") {
+        .Some(v) => .Ok(bms_integer(v)?.to_u32())
+        .None => .Ok(0u32)
+    }
+}
+
+priv fn bms_add_lerp(mut mesh: Mesh, a: u64, b: u64, t: f32, p: math.Vec3) -> u64 {
+    mesh.positions.push(p)
+    mesh.attrs.push_vert_lerp(a, b, t)
+    mesh.positions.len() - 1u64
+}
+
+priv fn bms_add_bary(mut mesh: Mesh, sources: [(u64, f32)], p: math.Vec3) -> u64 {
+    mesh.positions.push(p)
+    mesh.attrs.push_vert_bary(sources)
+    mesh.positions.len() - 1u64
+}
+
+priv fn bms_child(face: Face, move corners: Vec<Corner>) -> Face {
+    Face { corners: move corners, material: face.material, smooth: face.smooth }
+}
+
+priv fn bms_face_area(face: Face, p: [math.Vec3]) -> math.Vec3 {
+    let origin: math.Vec3 = p[face.corners[0].vertex]
+    let n = face.corners.len()
+    let acc: math.Vec3 = math.Vec3.ZERO
+    let i: u64 = 0u64
+    while i < n {
+        let a: Corner = face.corners[i]
+        let b: Corner = face.corners[(i + 1u64) % n]
+        acc = acc.add(p[a.vertex].sub(origin).cross(p[b.vertex].sub(origin)))
+        i += 1u64
+    }
+    acc
+}
+
+priv fn bms_bary_rows(
+    attrs: MeshAttrs,
+    rows: [Vec<AttrElem>],
+    weights: [f32],
+) -> Vec<AttrElem> {
+    let out = Vec.new<AttrElem>()
+    let layers = attrs.corner_attrs
+    let k: u64 = 0u64
+    while k < layers.len() {
+        let layer = layers[k]
+        let d = layer.default
+        let pairs = Vec.new<(AttrElem, f32)>()
+        let i: u64 = 0u64
+        while i < rows.len() {
+            let row = rows[i]
+            let val = if k < row.len() {
+                row[k]
+            } else {
+                d
+            }
+            pairs.push((val, weights[i]))
+            i += 1u64
+        }
+        let is_normal = layer.name == "custom_normal"
+        let v = match AttrElem.bary(pairs, is_normal) {
+            .Some(x) => x
+            .None => d
+        }
+        out.push(v)
+        k += 1u64
+    }
+    out
+}
+
+priv fn bms_vec3_comp(v: math.Vec3, axis: u64) -> f32 {
+    if axis == 0u64 {
+        v.x
+    } else if axis == 1u64 {
+        v.y
+    } else {
+        v.z
+    }
+}
+
+@overflow(wrap)
+priv fn bms_noise(p: math.Vec3, seed: u32) -> f32 {
+    let cell = math.Vec3.floor(p)
+    let t0 = p.sub(cell)
+    let t = t0
+        .mul(t0)
+        .mul(math.Vec3.splat(3.0f32).sub(t0.scale(2.0f32)))
+    let total: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let h0: u32 = seed
+        let weight: f32 = 1.0f32
+        let axis: u64 = 0u64
+        while axis < 3u64 {
+            let high: u32 = ((i >> axis) & 1u64).to_u32()
+            let tf = bms_vec3_comp(t, axis)
+            let wf = if high == 1u32 { tf } else { 1.0f32 - tf }
+            weight = weight * wf
+            let c = bms_vec3_comp(cell, axis)
+            let cu: u32 = c.to_i32().to_u32()
+            h0 = ba_core.wrap_mul_u32(
+                h0 ^ ba_core.wrap_add_u32(cu, high),
+                0x9e3779b1u32,
+            )
+            h0 = h0 ^ (h0 >> 16u32)
+            axis += 1u64
+        }
+        h0 = ba_core.wrap_mul_u32(h0 ^ 0x85ebca6bu32, 0xc2b2ae35u32)
+        let hf: f32 = h0.to_i32().to_f32() / 2147483648.0f32
+        total = total + weight * hf
+        i += 1u64
+    }
+    total
+}
+
+priv fn bms_rebuild_empty(mut mesh: Mesh) {
+    let seen = std.BTreeSet.new<ba_core.U64Pair>()
+    let kept = Vec.with_capacity<[u64; 2]>(mesh.edges.len())
+    let old_edges: Vec<[u64; 2]> = std.mem.take(mut mesh.edges)
+    for e in move old_edges {
+        let k = bms_key(e[0], e[1])
+        if seen.insert(k) {
+            kept.push(e)
+        }
+    }
+    mesh.edges = move kept
+    let fi: u64 = 0u64
+    while fi < mesh.faces.len() {
+        let n = mesh.faces[fi].corners.len()
+        let ci: u64 = 0u64
+        while ci < n {
+            let a: Corner = mesh.faces[fi].corners[ci]
+            let b: Corner = mesh.faces[fi].corners[(ci + 1u64) % n]
+            let k = bms_key(a.vertex, b.vertex)
+            if seen.insert(k) {
+                mesh.edges.push([a.vertex, b.vertex])
+            }
+            ci += 1u64
+        }
+        fi += 1u64
+    }
+}
+
+priv fn bms_relax(mut mesh: Mesh, ids: [u64], factor: f32, iterations: u64) {
+    let neighbors = Vec.with_capacity<Vec<u64>>(mesh.positions.len())
+    let pi: u64 = 0u64
+    while pi < mesh.positions.len() {
+        neighbors.push(Vec.new<u64>())
+        pi += 1u64
+    }
+    for e in mesh.edges {
+        neighbors[e[0]].push(e[1])
+        neighbors[e[1]].push(e[0])
+    }
+    let it: u64 = 0u64
+    while it < iterations {
+        let old = mesh.positions.clone()
+        for i in ids {
+            let adj = neighbors[i]
+            if !adj.is_empty() {
+                let sum_p: math.Vec3 = math.Vec3.ZERO
+                let aj: u64 = 0u64
+                while aj < adj.len() {
+                    let j = adj[aj]
+                    sum_p = sum_p.add(old[j])
+                    aj += 1u64
+                }
+                let mean = sum_p.scale(1.0f32 / adj.len().to_f32())
+                mesh.positions[i] = old[i].lerp(mean, factor)
+            }
+        }
+        it += 1u64
+    }
+}
+
+priv fn bms_normals(mesh: Mesh) -> Vec<math.Vec3> {
+    let normals = Vec.filled<math.Vec3>(mesh.positions.len(), math.Vec3.ZERO)
+    let fi: u64 = 0u64
+    while fi < mesh.faces.len() {
+        let face = mesh.faces[fi]
+        let n = face.corners.len()
+        if n < 3u64 {
+            fi += 1u64
+            continue
+        }
+        let fnorm = bms_face_area(face, mesh.positions).normalize_or_zero()
+        if fnorm.length_sq() == 0.0f32 {
+            fi += 1u64
+            continue
+        }
+        let i: u64 = 0u64
+        while i < n {
+            let prev_p: math.Vec3 = mesh.positions[face.corners[(i + n - 1u64) % n].vertex]
+            let curr_p: math.Vec3 = mesh.positions[face.corners[i].vertex]
+            let next_p: math.Vec3 = mesh.positions[face.corners[(i + 1u64) % n].vertex]
+            let e1 = prev_p.sub(curr_p).normalize_or_zero()
+            let e2 = next_p.sub(curr_p).normalize_or_zero()
+            let angle = std.f32.acos(std.f32.clamp(e1.dot(e2), -1.0f32, 1.0f32))
+            let vi = face.corners[i].vertex
+            normals[vi] = normals[vi].add(fnorm.scale(angle))
+            i += 1u64
+        }
+        fi += 1u64
+    }
+    let i: u64 = 0u64
+    while i < normals.len() {
+        normals[i] = normals[i].normalize_or_zero()
+        i += 1u64
+    }
+    normals
+}
+
+priv fn bms_grid(
+    mut mesh: Mesh,
+    f: Face,
+    f_attr: [AttrElem],
+    ring: [Corner],
+    ring_ca: [Vec<AttrElem>],
+    n: u64,
+) {
+    let tri = f.corners.len() == 3u64
+    let last = Vec.with_capacity<Corner>(n + 1u64)
+    let last_ca = Vec.with_capacity<Vec<AttrElem>>(n + 1u64)
+    let init: u64 = 0u64
+    while init <= n {
+        let c: Corner = ring[init]
+        last.push(c)
+        last_ca.push(ring_ca[init].clone())
+        init += 1u64
+    }
+    for j in 1..=n {
+        let width = if tri { n - j } else { n }
+        let left_idx = ring.len() - j
+        let right_idx = n + j
+        let left: Corner = ring[left_idx]
+        let right: Corner = ring[right_idx]
+        let left_ca: [AttrElem] = ring_ca[left_idx].view_of()
+        let right_ca: [AttrElem] = ring_ca[right_idx].view_of()
+        let row = Vec.with_capacity<Corner>(width + 1u64)
+        let row_ca = Vec.with_capacity<Vec<AttrElem>>(width + 1u64)
+        row.push(left)
+        row_ca.push(left_ca.to_vec())
+        let i: u64 = 1u64
+        while i < width {
+            if j == n {
+                let rc: Corner = ring[3u64 * n - i]
+                row.push(rc)
+                row_ca.push(ring_ca[3u64 * n - i].clone())
+                i += 1u64
+                continue
+            }
+            let t = i.to_f32() / width.to_f32()
+            let p = mesh.positions[left.vertex].lerp(mesh.positions[right.vertex], t)
+            let vertex = bms_add_lerp(mut mesh, left.vertex, right.vertex, t, p)
+            row.push(Corner { vertex: vertex, uv: left.uv.lerp(right.uv, t) })
+            row_ca.push(mesh.attrs.lerp_corner(left_ca, right_ca, t))
+            i += 1u64
+        }
+        if width > 0u64 {
+            row.push(right)
+            row_ca.push(right_ca.to_vec())
+        }
+        let i: u64 = 0u64
+        while i < width {
+            if tri {
+                let corners = Vec.with_capacity<Corner>(3u64)
+                corners.push(last[i])
+                corners.push(last[i + 1u64])
+                corners.push(row[i])
+                mesh.faces.push(bms_child(f, move corners))
+                let vals = Vec.with_capacity<Vec<AttrElem>>(3u64)
+                vals.push(last_ca[i].clone())
+                vals.push(last_ca[i + 1u64].clone())
+                vals.push(row_ca[i].clone())
+                mesh.attrs.push_face(f_attr, vals)
+                let corners2 = Vec.with_capacity<Corner>(3u64)
+                corners2.push(row[i])
+                corners2.push(last[i + 1u64])
+                corners2.push(row[i + 1u64])
+                mesh.faces.push(bms_child(f, move corners2))
+                let vals2 = Vec.with_capacity<Vec<AttrElem>>(3u64)
+                vals2.push(row_ca[i].clone())
+                vals2.push(last_ca[i + 1u64].clone())
+                vals2.push(row_ca[i + 1u64].clone())
+                mesh.attrs.push_face(f_attr, vals2)
+            } else {
+                let corners = Vec.with_capacity<Corner>(4u64)
+                corners.push(last[i])
+                corners.push(last[i + 1u64])
+                corners.push(row[i + 1u64])
+                corners.push(row[i])
+                mesh.faces.push(bms_child(f, move corners))
+                let vals = Vec.with_capacity<Vec<AttrElem>>(4u64)
+                vals.push(last_ca[i].clone())
+                vals.push(last_ca[i + 1u64].clone())
+                vals.push(row_ca[i + 1u64].clone())
+                vals.push(row_ca[i].clone())
+                mesh.attrs.push_face(f_attr, vals)
+            }
+            i += 1u64
+        }
+        if tri {
+            let corners = Vec.with_capacity<Corner>(3u64)
+            corners.push(last[width])
+            corners.push(last[width + 1u64])
+            corners.push(row[width])
+            mesh.faces.push(bms_child(f, move corners))
+            let vals = Vec.with_capacity<Vec<AttrElem>>(3u64)
+            vals.push(last_ca[width].clone())
+            vals.push(last_ca[width + 1u64].clone())
+            vals.push(row_ca[width].clone())
+            mesh.attrs.push_face(f_attr, vals)
+        }
+        last = move row
+        last_ca = move row_ca
+    }
+}
+
+pub fn Mesh.subdivide(
+        mut mesh: Mesh,
+        op: std.json.Value,
+        ids: std.BTreeSet<u64>,
+    ) -> Result<(), ba_core.Error> {
+        let cuts = bms_positive_count(op, "cuts", 1u64)?
+        let n = match ba_core.checked_add_u64(cuts, 1u64) {
+            .Some(v) => v
+            .None => return .Err(ba_core.err("subdivision cuts overflow"))
+        }
+        let start = mesh.positions.len()
+        let added = match ba_core.checked_mul_u64(n - 1u64, ids.len()) {
+            .Some(v) => v
+            .None => return .Err(ba_core.err("subdivision vertex count overflow"))
+        }
+        let end = match ba_core.checked_add_u64(start, added) {
+            .Some(v) => v
+            .None => return .Err(ba_core.err("subdivision vertex count overflow"))
+        }
+        if end > 2147483647u64 {
+            return .Err(ba_core.err("subdivision exceeds 32-bit vertex range"))
+        }
+        let splits = std.BTreeMap.new<ba_core.U64Pair, Vec<u64>>()
+        let old_edges: Vec<[u64; 2]> = std.mem.take(mut mesh.edges)
+        let ei: u64 = 0u64
+        for e in move old_edges {
+            let a = e[0]
+            let b = e[1]
+            if !ids.contains(ei) {
+                mesh.edges.push([a, b])
+                ei += 1u64
+                continue
+            }
+            let chain = Vec.new<u64>()
+            chain.push(a)
+            let j: u64 = 1u64
+            while j < n {
+                let t = j.to_f32() / n.to_f32()
+                let p = mesh.positions[a].lerp(mesh.positions[b], t)
+                let vv = bms_add_lerp(mut mesh, a, b, t, p)
+                chain.push(vv)
+                j += 1u64
+            }
+            chain.push(b)
+            mesh.attrs.propagate_edge_split(bms_edge(a, b), chain.view_of())
+            let w: u64 = 0u64
+            while w + 1u64 < chain.len() {
+                mesh.edges.push([chain[w], chain[w + 1u64]])
+                w += 1u64
+            }
+            if a > b {
+                chain.reverse()
+            }
+            splits.insert(bms_key(a, b), move chain)
+            ei += 1u64
+        }
+
+        let old_faces: Vec<Face> = std.mem.take(mut mesh.faces)
+        let old_face_attrs = Vec.with_capacity<Vec<AttrElem>>(old_faces.len())
+        let old_corner_attrs = Vec.with_capacity<Vec<Vec<AttrElem>>>(old_faces.len())
+        let fi: u64 = 0u64
+        while fi < old_faces.len() {
+            old_face_attrs.push(mesh.attrs.capture_face(fi))
+            old_corner_attrs.push(mesh.attrs.capture_face_corners(fi, old_faces[fi].corners.len()))
+            fi += 1u64
+        }
+        mesh.attrs.clear_faces()
+
+        let face_index: u64 = 0u64
+        for f in move old_faces {
+            let f_attr = std.mem.take(mut old_face_attrs[face_index])
+            let c_attrs = std.mem.take(mut old_corner_attrs[face_index])
+            face_index += 1u64
+            let ring = Vec.new<Corner>()
+            let ring_ca = Vec.new<Vec<AttrElem>>()
+            let cut: u64 = 0u64
+            let sides = f.corners.len()
+            let ci: u64 = 0u64
+            while ci < sides {
+                let ni = (ci + 1u64) % sides
+                let a: Corner = f.corners[ci]
+                let b: Corner = f.corners[ni]
+                ring.push(a)
+                ring_ca.push(c_attrs[ci].clone())
+                let k = bms_key(a.vertex, b.vertex)
+                match splits.get_cloned(k) {
+                    .Some(chain) => {
+                        cut += 1u64
+                        let j: u64 = 1u64
+                        while j < n {
+                            let t = j.to_f32() / n.to_f32()
+                            let vertex: u64 = if a.vertex < b.vertex {
+                                chain[j]
+                            } else {
+                                chain[n - j]
+                            }
+                            ring.push(Corner { vertex: vertex, uv: a.uv.lerp(b.uv, t) })
+                            ring_ca.push(mesh.attrs.lerp_corner(
+                                c_attrs[ci].view_of(),
+                                c_attrs[ni].view_of(),
+                                t,
+                            ))
+                            j += 1u64
+                        }
+                    }
+                    .None => {}
+                }
+                ci += 1u64
+            }
+            if cut == 0u64 {
+                mesh.faces.push(f)
+                mesh.attrs.push_face(f_attr, c_attrs)
+            } else if cut == sides && sides <= 4u64 && bms_flag(op, "use_grid_fill", true) {
+                let grid = match ba_core.checked_mul_u64(n, n) {
+                    .Some(v) => v
+                    .None => return .Err(ba_core.err("grid face count overflow"))
+                }
+                let positions = match ba_core.checked_add_u64(mesh.positions.len(), grid) {
+                    .Some(v) => v
+                    .None => return .Err(ba_core.err("grid vertex count overflow"))
+                }
+                let faces = match ba_core.checked_add_u64(mesh.faces.len(), grid) {
+                    .Some(v) => v
+                    .None => return .Err(ba_core.err("grid face count overflow"))
+                }
+                if !(positions <= 2147483647u64 && faces <= 2147483647u64) {
+                    return .Err(ba_core.err("grid exceeds 32-bit index range"))
+                }
+                bms_grid(mut mesh, f, f_attr, ring, ring_ca, n)
+            } else {
+                let faces = match ba_core.checked_add_u64(mesh.faces.len(), ring.len()) {
+                    .Some(v) => v
+                    .None => return .Err(ba_core.err("fan face count overflow"))
+                }
+                if faces > 2147483647u64 {
+                    return .Err(ba_core.err("fan exceeds 32-bit face range"))
+                }
+                let inv = 1.0f32 / sides.to_f32()
+                let sum_p = math.Vec3.ZERO
+                let sum_uv = math.Vec2.ZERO
+                let ci2: u64 = 0u64
+                while ci2 < f.corners.len() {
+                    let c: Corner = f.corners[ci2]
+                    sum_p = sum_p.add(mesh.positions[c.vertex])
+                    sum_uv = sum_uv.add(c.uv)
+                    ci2 += 1u64
+                }
+                let p = sum_p.scale(inv)
+                let uv = sum_uv.scale(inv)
+                let vert_sources = Vec.with_capacity<(u64, f32)>(f.corners.len())
+                let ci3: u64 = 0u64
+                while ci3 < f.corners.len() {
+                    vert_sources.push((f.corners[ci3].vertex, inv))
+                    ci3 += 1u64
+                }
+                let center_v = bms_add_bary(mut mesh, vert_sources, p)
+                let center = Corner { vertex: center_v, uv: uv }
+                let row_weights = Vec.filled<f32>(c_attrs.len(), inv)
+                let center_ca = bms_bary_rows(mesh.attrs, c_attrs, row_weights)
+                let i: u64 = 0u64
+                while i < ring.len() {
+                    let ni = (i + 1u64) % ring.len()
+                    let c0: Corner = ring[i]
+                    let c1: Corner = ring[ni]
+                    let corners = Vec.with_capacity<Corner>(3u64)
+                    corners.push(c0)
+                    corners.push(c1)
+                    corners.push(center)
+                    mesh.faces.push(bms_child(f, move corners))
+                    let vals = Vec.with_capacity<Vec<AttrElem>>(3u64)
+                    vals.push(ring_ca[i].clone())
+                    vals.push(ring_ca[ni].clone())
+                    vals.push(center_ca.clone())
+                    mesh.attrs.push_face(f_attr, vals)
+                    i += 1u64
+                }
+            }
+        }
+
+        let smoothness = bms_number(op, "smoothness", 0.0f32)
+        if smoothness != 0.0f32 {
+            bms_rebuild_empty(mut mesh)
+            let smooth_ids = Vec.with_capacity<u64>(mesh.positions.len() - start)
+            let si: u64 = start
+            while si < mesh.positions.len() {
+                smooth_ids.push(si)
+                si += 1u64
+            }
+            bms_relax(mut mesh, smooth_ids, smoothness, 1u64)
+        }
+        let strength = bms_number(op, "fractal", 0.0f32)
+        if strength != 0.0f32 {
+            let normals = bms_normals(mesh)
+            let seed = bms_seed(op)?
+            let pi: u64 = start
+            while pi < mesh.positions.len() {
+                let p0: math.Vec3 = mesh.positions[pi]
+                let normal: math.Vec3 = normals[pi]
+                mesh.positions[pi] = p0.add(normal.scale(strength * bms_noise(p0, seed)))
+                pi += 1u64
+            }
+        }
+        .Ok(())
+    }

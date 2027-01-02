@@ -1,0 +1,1260 @@
+namespace ba_imaging
+
+// PNG encoding, Blender raster decoding and the image-file helpers used by
+// the render and model-image paths.
+
+@derive(Copy, Eq, Show)
+pub enum DecodedKind {
+    Luma8
+    LumaA8
+    Rgb8
+    Rgba8
+    Luma16
+    LumaA16
+    Rgb16
+    Rgba16
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImageFormatKind {
+    Png
+    Jpeg
+    Webp
+    Qoi
+    Tiff
+    Tga
+    Bmp
+    Gif
+    Ppm
+    Exr
+    Unknown
+}
+
+pub struct DecodedImage {
+    pub width: u32
+    pub height: u32
+    pub format: ImageFormatKind
+    pub kind: DecodedKind
+    pub rgba8: Vec<u8>
+    pub rgba16: Option<Vec<u16>>
+}
+
+priv fn th_max_caps() -> image.Caps {
+    image.Caps { max_pixels: std.u64.MAX, max_chunks: std.u64.MAX }
+}
+
+priv fn th_has_prefix(data: [u8], pat: [u8]) -> bool {
+    if data.len() < pat.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < pat.len() {
+        if data[i] != pat[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn th_tga_footer(bytes: [u8]) -> bool {
+    if bytes.len() < 26 {
+        return false
+    }
+    let start = bytes.len() - 26
+    th_has_prefix(bytes[start + 8 .. bytes.len()], b"TRUEVISION-XFILE.\x00")
+}
+
+pub fn guess_image_format(bytes: [u8]) -> ImageFormatKind {
+    if th_has_prefix(bytes, b"\x89PNG\r\n\x1a\n") {
+        return .Png
+    }
+    if th_has_prefix(bytes, b"\xff\xd8") {
+        return .Jpeg
+    }
+    if th_has_prefix(bytes, b"GIF") {
+        return .Gif
+    }
+    if bytes.len() >= 12 && th_has_prefix(bytes[0..4], b"RIFF") && th_has_prefix(bytes[8..12], b"WEBP") {
+        return .Webp
+    }
+    if th_has_prefix(bytes, b"II*\x00") || th_has_prefix(bytes, b"MM\x00*") {
+        return .Tiff
+    }
+    if th_has_prefix(bytes, b"BM") {
+        return .Bmp
+    }
+    if th_has_prefix(bytes, b"qoif") {
+        return .Qoi
+    }
+    if bytes.len() >= 2 && bytes[0] == 'P' && (bytes[1] == '3' || bytes[1] == '6') {
+        return .Ppm
+    }
+    if th_has_prefix(bytes, b"\x76\x2f\x31\x01") {
+        return .Exr
+    }
+    if th_tga_footer(bytes) {
+        return .Tga
+    }
+    .Unknown
+}
+
+priv fn th_png_kind(header: PngHeader) -> DecodedKind {
+    match header.color_type {
+        .Grey => if header.has_trns {
+            if header.bit_depth == 16 { DecodedKind.LumaA16 } else { DecodedKind.LumaA8 }
+        } else if header.bit_depth == 16 {
+            DecodedKind.Luma16
+        } else {
+            DecodedKind.Luma8
+        },
+        .GreyAlpha => if header.bit_depth == 16 { DecodedKind.LumaA16 } else { DecodedKind.LumaA8 },
+        .Rgb => if header.has_trns {
+            if header.bit_depth == 16 { DecodedKind.Rgba16 } else { DecodedKind.Rgba8 }
+        } else if header.bit_depth == 16 {
+            DecodedKind.Rgb16
+        } else {
+            DecodedKind.Rgb8
+        },
+        .Rgba => if header.bit_depth == 16 { DecodedKind.Rgba16 } else { DecodedKind.Rgba8 },
+        .Indexed => if header.has_trns { DecodedKind.Rgba8 } else { DecodedKind.Rgb8 },
+    }
+}
+
+priv fn th_expand_png_raw16(raw: PngDecodedRaw) -> Vec<u16> fails { Error } {
+    let count = checked_mul_u64(raw.header.width.to_u64(), raw.header.height.to_u64())?
+    let channels = raw.channels.to_u64()
+    if channels < 1 || channels > 4 {
+        fail err("PNG raw sample layout is invalid")
+    }
+    if !raw.is_16bit {
+        fail err("PNG raw buffer is not 16-bit")
+    }
+    let want = checked_mul3_u64(count, channels, 2)?
+    if raw.bytes.len() != want {
+        fail err("PNG raw buffer length ${raw.bytes.len()} does not match ${want}")
+    }
+    let out = Vec.with_capacity<u16>(checked_mul_u64(count, 4)?)
+    let rb = raw.bytes.view_of()
+    let i: u64 = 0
+    while i < count {
+        let base = i * channels * 2
+        let s0 = read_u16_be(rb, base)
+        if channels == 1 {
+            out.push(s0)
+            out.push(s0)
+            out.push(s0)
+            out.push(65535u16)
+        } else if channels == 2 {
+            let a = read_u16_be(rb, base + 2)
+            out.push(s0)
+            out.push(s0)
+            out.push(s0)
+            out.push(a)
+        } else if channels == 3 {
+            let s1 = read_u16_be(rb, base + 2)
+            let s2 = read_u16_be(rb, base + 4)
+            out.push(s0)
+            out.push(s1)
+            out.push(s2)
+            out.push(65535u16)
+        } else {
+            let s1 = read_u16_be(rb, base + 2)
+            let s2 = read_u16_be(rb, base + 4)
+            let s3 = read_u16_be(rb, base + 6)
+            out.push(s0)
+            out.push(s1)
+            out.push(s2)
+            out.push(s3)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn th_norm_u8(v: f32) -> u8 {
+    let c = if !(v < 1.0f32) {
+        1.0f32
+    } else if v > 0.0f32 {
+        v
+    } else {
+        0.0f32
+    }
+    std.f32.round(c * 255.0f32).to_u8()
+}
+
+priv fn th_decode_exr(bytes: [u8]) -> DecodedImage fails { Error } {
+    let meta = ba_imaging.exr_io.parse_exr_meta(bytes) catch {
+        e => fail err("failed to decode image: ${e.message}")
+    }
+    let headers = meta.headers
+    if headers.len() == 0u64 {
+        fail err("failed to decode image: EXR contains no headers")
+    }
+    let sel: u64 = headers.len()
+    let i: u64 = 0u64
+    while i < headers.len() {
+        let hdr = headers[i].clone()
+        let deep = match hdr.part_type {
+            .Some(t) => t == "deepscanline" || t == "deeptile",
+            .None => false
+        }
+        if !deep {
+            let has_r = false
+            let has_g = false
+            let has_b = false
+            let c: u64 = 0u64
+            while c < hdr.channels.len() {
+                let nm = hdr.channels[c].name
+                if nm == "R" { has_r = true }
+                if nm == "G" { has_g = true }
+                if nm == "B" { has_b = true }
+                c += 1u64
+            }
+            if has_r && has_g && has_b {
+                sel = i
+                break
+            }
+        }
+        i += 1u64
+    }
+    if sel == headers.len() {
+        fail err("failed to decode image: image does not contain non-deep rgb channels")
+    }
+    let hdr = headers[sel].clone()
+    let has_alpha = false
+    let ci: u64 = 0u64
+    while ci < hdr.channels.len() {
+        if hdr.channels[ci].name == "A" {
+            has_alpha = true
+        }
+        ci += 1u64
+    }
+    let disp = hdr.display_window
+    let data = hdr.data_window
+    if disp.max_x < disp.min_x || disp.max_y < disp.min_y ||
+        data.max_x < data.min_x || data.max_y < data.min_y
+    {
+        fail err("failed to decode image: invalid EXR window")
+    }
+    let disp_w64 = disp.max_x.to_i64() - disp.min_x.to_i64() + 1i64
+    let disp_h64 = disp.max_y.to_i64() - disp.min_y.to_i64() + 1i64
+    let data_w64 = data.max_x.to_i64() - data.min_x.to_i64() + 1i64
+    let data_h64 = data.max_y.to_i64() - data.min_y.to_i64() + 1i64
+    if disp_w64 <= 0i64 || disp_h64 <= 0i64 || disp_w64 > 4294967295i64 || disp_h64 > 4294967295i64 {
+        fail err("failed to decode image: invalid EXR display window")
+    }
+    let disp_w = disp_w64.to_u32()
+    let disp_h = disp_h64.to_u32()
+    let layer_name = hdr.name.clone()
+    let decoded = ba_imaging.exr_io.read_exr_rgba_from_bytes(bytes, layer_name) catch {
+        e => fail err("failed to decode image: ${e.message}")
+    }
+    if decoded.width.to_i64() != data_w64 || decoded.height.to_i64() != data_h64 {
+        fail err("failed to decode image: EXR layer dimensions mismatch")
+    }
+    let total = checked_mul_u64(disp_w.to_u64(), disp_h.to_u64())?
+    let out = Vec.filled(checked_mul_u64(total, 4u64)?, 0u8)
+    if !has_alpha {
+        let ap: u64 = 0u64
+        while ap < total {
+            out[ap * 4u64 + 3u64] = 255u8
+            ap += 1u64
+        }
+    }
+    let off_x = data.min_x.to_i64() - disp.min_x.to_i64()
+    let off_y = data.min_y.to_i64() - disp.min_y.to_i64()
+    let data_w = data_w64.to_u32().to_u64()
+    let src = decoded.pixels
+    let si: u64 = 0u64
+    while si < src.len() {
+        let dx = (si % data_w).to_i64()
+        let dy = (si / data_w).to_i64()
+        let tx = dx + off_x
+        let ty = dy + off_y
+        if tx >= 0i64 && ty >= 0i64 && tx < disp_w.to_i64() && ty < disp_h.to_i64() {
+            let p = src[si]
+            let di = (ty.to_u64() * disp_w.to_u64() + tx.to_u64()) * 4u64
+            out[di] = th_norm_u8(p[0])
+            out[di + 1u64] = th_norm_u8(p[1])
+            out[di + 2u64] = th_norm_u8(p[2])
+            out[di + 3u64] = th_norm_u8(p[3])
+        }
+        si += 1u64
+    }
+    DecodedImage {
+        width: disp_w,
+        height: disp_h,
+        format: .Exr,
+        kind: if has_alpha { .Rgba8 } else { .Rgb8 },
+        rgba8: out,
+        rgba16: .None,
+    }
+}
+
+pub fn decode_image(bytes: [u8]) -> DecodedImage fails { Error } {
+    let fmt = guess_image_format(bytes)
+    if fmt == .Png {
+        let decoded = png_decode_rgba8(bytes)?
+        let hdr = decoded.header
+        let kind = th_png_kind(hdr)
+        let rgba16: Option<Vec<u16>> = if hdr.bit_depth == 16 {
+            let raw = png_decode_raw(bytes)?
+            .Some(th_expand_png_raw16(raw)?)
+        } else {
+            .None
+        }
+        return DecodedImage {
+            width: hdr.width,
+            height: hdr.height,
+            format: .Png,
+            kind,
+            rgba8: decoded.rgba8,
+            rgba16,
+        }
+    }
+    if fmt == .Exr {
+        return th_decode_exr(bytes)?
+    }
+    if fmt == .Tga {
+        let decoded = try image.decode(bytes, th_max_caps())
+        let .Ok(img) = decoded else {
+            let (w, h, rgba) = decode_tga(bytes)?
+            return DecodedImage { width: w, height: h, format: .Tga, kind: .Rgba8, rgba8: rgba, rgba16: .None }
+        }
+        return DecodedImage {
+            width: img.w,
+            height: img.h,
+            format: .Tga,
+            kind: .Rgba8,
+            rgba8: img.pixels,
+            rgba16: .None,
+        }
+    }
+    let img = image.decode(bytes, th_max_caps()) catch { e => fail err("failed to decode image: ${e}") }
+    DecodedImage {
+        width: img.w,
+        height: img.h,
+        format: fmt,
+        kind: .Rgba8,
+        rgba8: img.pixels,
+        rgba16: .None,
+    }
+}
+
+/// Decode an encoded image into (width, height, top-down RGBA8).
+pub fn decode_rgba8(bytes: [u8]) -> (u32, u32, Vec<u8>) fails { Error } {
+    let DecodedImage { width, height, rgba8, .. } = decode_image(bytes)?
+    (width, height, rgba8)
+}
+
+/// Decode an encoded image into top-down RGB8 pixels, dropping alpha.
+pub fn decode_rgb8(bytes: [u8]) -> RgbImage fails { Error } {
+    let (width, height, rgba) = decode_rgba8(bytes)?
+    let count = checked_mul_u64(width.to_u64(), height.to_u64())?
+    let rgb_len = checked_mul_u64(count, 3)?
+    let rgb = Vec.with_capacity<u8>(rgb_len)
+    let i: u64 = 0
+    while i < count {
+        let base = i * 4
+        rgb.push(rgba[base])
+        rgb.push(rgba[base + 1])
+        rgb.push(rgba[base + 2])
+        i += 1
+    }
+    RgbImage { width, height, data: rgb }
+}
+
+/// Decode a Blender TARGA/TARGA_RAW file (24/32-bit uncompressed or RLE) into
+/// top-down RGBA8: (width, height, pixels).
+pub fn decode_tga(bytes: [u8]) -> (u32, u32, Vec<u8>) fails { Error } {
+    if bytes.len() < 18 {
+        fail err("TGA file is shorter than its 18-byte header")
+    }
+    let id_len = bytes[0].to_u64()
+    if bytes[1] != 0 {
+        fail err("TGA color-mapped images are not supported")
+    }
+    let image_type = bytes[2]
+    let width: u32 = read_u16_le(bytes, 12).to_u32()
+    let height: u32 = read_u16_le(bytes, 14).to_u32()
+    let bpp = bytes[16]
+    let descriptor = bytes[17]
+    if width == 0 || height == 0 {
+        fail err("TGA image has zero width or height")
+    }
+    if bpp != 24 && bpp != 32 {
+        fail err("Unsupported TGA bit depth ${bpp} (expected 24 or 32)")
+    }
+    let bytes_pp = (bpp / 8).to_u64()
+    let offset: u64 = 18 + id_len
+    let total = width.to_u64() * height.to_u64()
+    let needed = total * bytes_pp
+    let len = bytes.len()
+
+    let pixels: Vec<u8> = if image_type == 2 {
+        if len < offset + needed {
+            let avail = if len > offset { len - offset } else { 0u64 }
+            fail err("TGA pixel data truncated: need ${needed} bytes, have ${avail}")
+        }
+        bytes[offset .. offset + needed].to_vec()
+    } else if image_type == 10 {
+        let px = Vec.filled(needed, 0u8)
+        let written: u64 = 0
+        while written < total {
+            if offset >= len {
+                fail err("TGA RLE stream ended early")
+            }
+            let packet = bytes[offset]
+            offset += 1
+            let count = (packet & 0x7f).to_u64() + 1
+            let run = (packet & 0x80) != 0
+            if written + count > total {
+                fail err("TGA RLE packet overruns the image")
+            }
+            if run {
+                if offset + bytes_pp > len {
+                    fail err("TGA RLE run is truncated")
+                }
+                let k: u64 = 0
+                while k < bytes_pp {
+                    px[written * bytes_pp + k] = bytes[offset + k]
+                    k += 1
+                }
+                let r: u64 = 1
+                while r < count {
+                    let k2: u64 = 0
+                    while k2 < bytes_pp {
+                        px[(written + r) * bytes_pp + k2] = bytes[offset + k2]
+                        k2 += 1
+                    }
+                    r += 1
+                }
+                offset += bytes_pp
+                written += count
+            } else {
+                let packet_len = count * bytes_pp
+                if offset + packet_len > len {
+                    fail err("TGA RLE literal packet is truncated")
+                }
+                let n: u64 = 0
+                while n < packet_len {
+                    px[written * bytes_pp + n] = bytes[offset + n]
+                    n += 1
+                }
+                offset += packet_len
+                written += count
+            }
+        }
+        px
+    } else {
+        fail err("Unsupported TGA image type ${image_type} (expected 2 or 10)")
+    }
+
+    let top_origin = (descriptor & 0x20) != 0
+    let right_origin = (descriptor & 0x10) != 0
+    let out = Vec.filled(total * 4, 0u8)
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let y: u64 = 0
+    while y < h {
+        let src_y = if top_origin { y } else { h - 1 - y }
+        let x: u64 = 0
+        while x < w {
+            let src_x = if right_origin { w - 1 - x } else { x }
+            let si = (src_y * w + src_x) * bytes_pp
+            let di = (y * w + x) * 4
+            out[di] = pixels[si + 2]
+            out[di + 1] = pixels[si + 1]
+            out[di + 2] = pixels[si]
+            out[di + 3] = if bytes_pp == 4 { pixels[si + 3] } else { 255u8 }
+            x += 1
+        }
+        y += 1
+    }
+    (width, height, out)
+}
+
+priv fn th_png_filter(width: u32, height: u32) -> PngFilter {
+    if width > MODEL_IMAGE_MAX_EDGE || height > MODEL_IMAGE_MAX_EDGE {
+        PngFilter.Sub
+    } else {
+        PngFilter.Adaptive
+    }
+}
+
+priv fn th_color_type(channels: PngChannels) -> PngColorType {
+    match channels {
+        .Grey => PngColorType.Grey,
+        .Rgb => PngColorType.Rgb,
+        .Rgba => PngColorType.Rgba,
+    }
+}
+
+priv fn th_channel_bytes(rgba: [u8], count: u64, channels: PngChannels) -> Vec<u8> {
+    match channels {
+        .Rgba => rgba.to_vec(),
+        .Rgb => {
+            let out = Vec.with_capacity<u8>(count * 3)
+            let i: u64 = 0
+            while i < count {
+                let base = i * 4
+                out.push(rgba[base])
+                out.push(rgba[base + 1])
+                out.push(rgba[base + 2])
+                i += 1
+            }
+            out
+        }
+        .Grey => {
+            let out = Vec.with_capacity<u8>(count)
+            let i: u64 = 0
+            while i < count {
+                out.push(rgba[i * 4])
+                i += 1
+            }
+            out
+        }
+    }
+}
+
+/// PNG bytes for an RGB image, encoded with the fast profile used across ba-imaging.
+pub fn encode_png_rgb8(img: RgbImage) -> Vec<u8> fails { Error } {
+    let expected = checked_mul3_u64(img.width.to_u64(), img.height.to_u64(), 3)?
+    if img.data.len() != expected {
+        fail err("RGB buffer length ${img.data.len()} does not match ${img.width}x${img.height}x3 (${expected})")
+    }
+    png_encode_raw(
+        img.width,
+        img.height,
+        8u8,
+        PngColorType.Rgb,
+        img.data.view_of(),
+        th_png_filter(img.width, img.height),
+        PngCompression.Fast,
+        true,
+    )?
+}
+
+/// PNG bytes for row-major, top-down RGBA8 pixels, with channels of them.
+pub fn encode_png_rgba8(width: u32, height: u32, rgba: [u8], channels: PngChannels) -> Vec<u8> fails { Error } {
+    let expected = checked_mul3_u64(width.to_u64(), height.to_u64(), 4)?
+    if rgba.len() != expected {
+        fail err("RGBA buffer has ${rgba.len()} bytes for a ${width}x${height} image")
+    }
+    let pixels = th_channel_bytes(rgba, expected / 4, channels)
+    png_encode_raw(
+        width,
+        height,
+        8u8,
+        th_color_type(channels),
+        pixels.view_of(),
+        th_png_filter(width, height),
+        PngCompression.Fast,
+        true,
+    )?
+}
+
+/// Uncompressed 8-bit PNG bytes for off-thread compression pipelines.
+pub fn encode_png_rgba8_uncompressed(width: u32, height: u32, rgba: [u8], channels: PngChannels) -> Vec<u8> fails { Error } {
+    let expected = checked_mul3_u64(width.to_u64(), height.to_u64(), 4)?
+    if rgba.len() != expected {
+        fail err("RGBA buffer has ${rgba.len()} bytes for a ${width}x${height} image")
+    }
+    let pixels = th_channel_bytes(rgba, expected / 4, channels)
+    png_encode_raw(
+        width,
+        height,
+        8u8,
+        th_color_type(channels),
+        pixels.view_of(),
+        PngFilter.None,
+        PngCompression.Uncompressed,
+        false,
+    )?
+}
+
+priv fn th_to_u16(v: f32) -> u16 {
+    if std.f32.is_nan(v) {
+        0u16
+    } else {
+        std.f32.round(std.f32.clamp(v, 0.0f32, 1.0f32) * 65535.0f32).to_u16()
+    }
+}
+
+/// Encode a true 16-bit PNG directly from scene-linear associated RGBA floats
+/// via the scene's DisplayView, preserving full 16-bit tonal precision.
+pub fn encode_png_from_linear16(
+    width: u32,
+    height: u32,
+    rgba: [f32],
+    channels: PngChannels,
+    compression: u8,
+    view: ba_imaging.view.DisplayView,
+) -> Vec<u8> fails { Error } {
+    let pixels = width.to_u64() * height.to_u64()
+    if width == 0 || height == 0 {
+        fail err("Linear buffer has ${rgba.len() / 4} pixels for a ${width}x${height} image")
+    }
+    if pixels > std.u64.MAX / 4 || rgba.len() != pixels * 4 {
+        fail err("Linear buffer has ${rgba.len() / 4} pixels for a ${width}x${height} image")
+    }
+    let flat = rgba.to_vec()
+    let flat_view = flat.view_of_mut()
+    ba_imaging.view.DisplayView.apply_rgba(view, mut flat_view)?
+
+    let comp = if compression == 0 {
+        PngCompression.Uncompressed
+    } else if compression >= 85 {
+        PngCompression.Best
+    } else if compression >= 40 {
+        PngCompression.Default
+    } else {
+        PngCompression.Fast
+    }
+    let filter = if compression == 0 {
+        PngFilter.None
+    } else {
+        PngFilter.Adaptive
+    }
+    let stride: u64 = match channels {
+        .Grey => 2u64,
+        .Rgb => 6u64,
+        .Rgba => 8u64,
+    }
+    let data = Vec.with_capacity<u8>(pixels * stride)
+    let i: u64 = 0
+    while i < pixels {
+        let base = i * 4
+        match channels {
+            .Grey => {
+                let luma = 0.2126f32 * std.f32.clamp(flat[base], 0.0f32, 1.0f32)
+                    + 0.7152f32 * std.f32.clamp(flat[base + 1], 0.0f32, 1.0f32)
+                    + 0.0722f32 * std.f32.clamp(flat[base + 2], 0.0f32, 1.0f32)
+                push_u16_be(mut data, th_to_u16(luma))
+            }
+            .Rgb => {
+                push_u16_be(mut data, th_to_u16(flat[base]))
+                push_u16_be(mut data, th_to_u16(flat[base + 1]))
+                push_u16_be(mut data, th_to_u16(flat[base + 2]))
+            }
+            .Rgba => {
+                push_u16_be(mut data, th_to_u16(flat[base]))
+                push_u16_be(mut data, th_to_u16(flat[base + 1]))
+                push_u16_be(mut data, th_to_u16(flat[base + 2]))
+                push_u16_be(mut data, th_to_u16(flat[base + 3]))
+            }
+        }
+        i += 1
+    }
+    png_encode_raw(
+        width,
+        height,
+        16u8,
+        th_color_type(channels),
+        data.view_of(),
+        filter,
+        comp,
+        false,
+    )?
+}
+
+priv fn th_remove_partial(path: str, e: Error) -> Error needs { std.sys.Fs } {
+    let cleanup = try std.sys.Fs.remove(path)
+    match cleanup {
+        .Ok(_) => e,
+        .Err(ce) => {
+            if ce.kind == std.sys.IoKind.NotFound {
+                e
+            } else {
+                io_err_ctx("${e.message}; could not remove partial PNG ${path}", ce)
+            }
+        }
+    }
+}
+
+/// Write a full-resolution PNG without retaining another copy for a preview.
+pub fn write_png_rgba8(
+    path: str,
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    channels: PngChannels,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate) catch { e => fail io_err(e) }
+    let encoded = try encode_png_rgba8(width, height, rgba, channels)
+    let bytes = match encoded {
+        .Ok(b) => b,
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail th_remove_partial(path, e)
+        }
+    }
+    let wr = try std.sys.Fs.write_all(fd, bytes.view_of())
+    if wr is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail th_remove_partial(path, io_err(e))
+    }
+    std.sys.Fs.close_quiet(move fd)
+    bytes.len()
+}
+
+pub fn write_png_rgb8(path: str, img: RgbImage) -> u64 needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate) catch { e => fail io_err(e) }
+    let encoded = try encode_png_rgb8(img)
+    let bytes = match encoded {
+        .Ok(b) => b,
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail th_remove_partial(path, e)
+        }
+    }
+    let wr = try std.sys.Fs.write_all(fd, bytes.view_of())
+    if wr is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail th_remove_partial(path, io_err(e))
+    }
+    std.sys.Fs.close_quiet(move fd)
+    bytes.len()
+}
+
+pub fn encode_jpeg_rgb8(img: RgbImage, quality: u8) -> Vec<u8> fails { Error } {
+    let count = checked_mul_u64(img.width.to_u64(), img.height.to_u64())?
+    let rgb_len = checked_mul_u64(count, 3)?
+    if img.data.len() != rgb_len {
+        fail err("RGB buffer length ${img.data.len()} does not match ${img.width}x${img.height}x3 (${rgb_len})")
+    }
+    let rgba = Vec.with_capacity<u8>(checked_mul_u64(count, 4)?)
+    let i: u64 = 0
+    while i < count {
+        let base = i * 3
+        rgba.push(img.data[base])
+        rgba.push(img.data[base + 1])
+        rgba.push(img.data[base + 2])
+        rgba.push(255u8)
+        i += 1
+    }
+    let src = image.Image { w: img.width, h: img.height, pixels: rgba }
+    image.jpeg_encode(src, quality.to_u32()) catch { e => fail err("failed to encode JPEG: ${e}") }
+}
+
+priv const TH_JPEG_Q_LUMA: [u16; 64] = [
+    16, 11, 10, 16, 24, 40, 51, 61,
+    12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56,
+    14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77,
+    24, 35, 55, 64, 81, 104, 113, 92,
+    49, 64, 78, 87, 103, 121, 120, 101,
+    72, 92, 95, 98, 112, 100, 103, 99,
+]
+
+priv const TH_JPEG_ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10,
+    17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+priv const TH_JPEG_DC_BITS: [u8; 16] = [
+    0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]
+
+priv const TH_JPEG_DC_VALS: [u8; 12] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+]
+
+priv const TH_JPEG_AC_BITS: [u8; 16] = [
+    0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03,
+    0x05, 0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7D,
+]
+
+priv const TH_JPEG_AC_VALS: [u8; 162] = [
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+    0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5,
+    0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2,
+    0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+    0xF9, 0xFA,
+]
+
+priv struct ThJpegBits {
+    out: Vec<u8>,
+    acc: u32,
+    count: u32
+}
+
+@overflow(wrap)
+priv fn th_jpeg_put_bits(mut w: ThJpegBits, value: u32, n: u32) {
+    if n == 0u32 {
+        return
+    }
+    let mask = (1u32 << n) - 1u32
+    w.acc = (w.acc << n) | (value & mask)
+    w.count += n
+    while w.count >= 8u32 {
+        w.count -= 8u32
+        let byte = ((w.acc >> w.count) & 0xffu32).to_u8()
+        w.out.push(byte)
+        if byte == 0xffu8 {
+            w.out.push(0u8)
+        }
+    }
+    if w.count == 0u32 {
+        w.acc = 0u32
+    } else {
+        w.acc = w.acc & ((1u32 << w.count) - 1u32)
+    }
+}
+
+priv fn th_jpeg_bit_size(v: i32) -> u32 {
+    let a: i64 = if v < 0i32 { -(v.to_i64()) } else { v.to_i64() }
+    let n: u32 = 0u32
+    let x = a
+    while x > 0i64 {
+        x >>= 1i64
+        n += 1u32
+    }
+    n
+}
+
+priv fn th_jpeg_bits_value(v: i32, size: u32) -> u32 {
+    if size == 0u32 {
+        return 0u32
+    }
+    let mask: i64 = (1i64 << size.to_i64()) - 1i64
+    let val: i64 = if v < 0i32 {
+        v.to_i64() - 1i64
+    } else {
+        v.to_i64()
+    }
+    (val & mask).to_u32()
+}
+
+priv fn th_jpeg_dct8(samples: [f64; 64], cos: [f64]) -> [f64; 64] {
+    let tmp = [0.0f64; 64]
+    let y: u64 = 0u64
+    while y < 8u64 {
+        let u: u64 = 0u64
+        while u < 8u64 {
+            let sum = 0.0f64
+            let x: u64 = 0u64
+            while x < 8u64 {
+                sum += samples[y * 8u64 + x] * cos[u * 8u64 + x]
+                x += 1u64
+            }
+            let cu = if u == 0u64 { 0.3535533905932738f64 } else { 0.5f64 }
+            tmp[y * 8u64 + u] = sum * cu
+            u += 1u64
+        }
+        y += 1u64
+    }
+    let out = [0.0f64; 64]
+    let v: u64 = 0u64
+    while v < 8u64 {
+        let u2: u64 = 0u64
+        while u2 < 8u64 {
+            let sum = 0.0f64
+            let yy: u64 = 0u64
+            while yy < 8u64 {
+                sum += tmp[yy * 8u64 + u2] * cos[v * 8u64 + yy]
+                yy += 1u64
+            }
+            let cv = if v == 0u64 { 0.3535533905932738f64 } else { 0.5f64 }
+            out[v * 8u64 + u2] = sum * cv
+            u2 += 1u64
+        }
+        v += 1u64
+    }
+    out
+}
+
+/// Baseline 1-component (Y-only) JPEG bytes from 8-bit luma samples.
+pub fn encode_jpeg_luma8(width: u32, height: u32, luma: [u8], quality: u8) -> Vec<u8> fails { Error } {
+    if width == 0u32 || height == 0u32 || width > 65535u32 || height > 65535u32 {
+        fail err("invalid JPEG dimensions ${width}x${height}")
+    }
+    let need = checked_mul_u64(width.to_u64(), height.to_u64())?
+    if luma.len() != need {
+        fail err("L8 buffer length ${luma.len()} does not match ${width}x${height}")
+    }
+    let q0 = quality.to_u32()
+    let qc = if q0 < 1u32 { 1u32 } else if q0 > 100u32 { 100u32 } else { q0 }
+    let scale = if qc < 50u32 { 5000u32 / qc } else { 200u32 - qc * 2u32 }
+    let quant = [0u16; 64]
+    let qi: u64 = 0u64
+    while qi < 64u64 {
+        let base = TH_JPEG_Q_LUMA[qi].to_u32()
+        let v = (base * scale + 50u32) / 100u32
+        quant[qi] = (if v < 1u32 { 1u32 } else if v > 255u32 { 255u32 } else { v }).to_u16()
+        qi += 1u64
+    }
+    let dc_code = [0u32; 12]
+    let dc_len = [0u8; 12]
+    let code: u32 = 0u32
+    let k: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < 16u64 {
+        let count = TH_JPEG_DC_BITS[bi].to_u32()
+        let ci: u32 = 0u32
+        while ci < count {
+            let sym = TH_JPEG_DC_VALS[k].to_u64()
+            dc_code[sym] = code
+            dc_len[sym] = (bi + 1u64).to_u8()
+            code += 1u32
+            k += 1u64
+            ci += 1u32
+        }
+        code = code << 1u32
+        bi += 1u64
+    }
+    let ac_code = [0u32; 256]
+    let ac_len = [0u8; 256]
+    let acode: u32 = 0u32
+    let ak: u64 = 0u64
+    let abi: u64 = 0u64
+    while abi < 16u64 {
+        let count = TH_JPEG_AC_BITS[abi].to_u32()
+        let ci: u32 = 0u32
+        while ci < count {
+            let sym = TH_JPEG_AC_VALS[ak].to_u64()
+            ac_code[sym] = acode
+            ac_len[sym] = (abi + 1u64).to_u8()
+            acode += 1u32
+            ak += 1u64
+            ci += 1u32
+        }
+        acode = acode << 1u32
+        abi += 1u64
+    }
+    let out = Vec.new<u8>()
+    out.push(0xffu8)
+    out.push(0xd8u8)
+    out.push(0xffu8)
+    out.push(0xe0u8)
+    push_u16_be(mut out, 16u16)
+    let jfif: [u8; 14] = [
+        0x4au8, 0x46u8, 0x49u8, 0x46u8, 0x00u8, 0x01u8, 0x01u8,
+        0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8
+    ]
+    out.push_bytes(jfif)
+    out.push(0xffu8)
+    out.push(0xdbu8)
+    push_u16_be(mut out, 67u16)
+    out.push(0x00u8)
+    let zi: u64 = 0u64
+    while zi < 64u64 {
+        out.push(quant[TH_JPEG_ZIGZAG[zi].to_u64()].to_u8())
+        zi += 1u64
+    }
+    out.push(0xffu8)
+    out.push(0xc0u8)
+    push_u16_be(mut out, 11u16)
+    out.push(8u8)
+    push_u16_be(mut out, height.to_u16())
+    push_u16_be(mut out, width.to_u16())
+    out.push(1u8)
+    out.push(1u8)
+    out.push(0x11u8)
+    out.push(0u8)
+    out.push(0xffu8)
+    out.push(0xc4u8)
+    push_u16_be(mut out, 31u16)
+    out.push(0x00u8)
+    let di: u64 = 0u64
+    while di < 16u64 {
+        out.push(TH_JPEG_DC_BITS[di])
+        di += 1u64
+    }
+    let dv: u64 = 0u64
+    while dv < 12u64 {
+        out.push(TH_JPEG_DC_VALS[dv])
+        dv += 1u64
+    }
+    out.push(0xffu8)
+    out.push(0xc4u8)
+    push_u16_be(mut out, 181u16)
+    out.push(0x10u8)
+    let ai: u64 = 0u64
+    while ai < 16u64 {
+        out.push(TH_JPEG_AC_BITS[ai])
+        ai += 1u64
+    }
+    let av: u64 = 0u64
+    while av < 162u64 {
+        out.push(TH_JPEG_AC_VALS[av])
+        av += 1u64
+    }
+    out.push(0xffu8)
+    out.push(0xdau8)
+    push_u16_be(mut out, 8u16)
+    out.push(1u8)
+    out.push(1u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(63u8)
+    out.push(0x00u8)
+    let cos_tbl = [0.0f64; 64]
+    let cu: u64 = 0u64
+    while cu < 8u64 {
+        let cx: u64 = 0u64
+        while cx < 8u64 {
+            let angle = ((2.0f64 * cx.to_f64() + 1.0f64) * cu.to_f64() * std.f64.PI) / 16.0f64
+            cos_tbl[cu * 8u64 + cx] = std.f64.cos(angle)
+            cx += 1u64
+        }
+        cu += 1u64
+    }
+    let bw = ThJpegBits { out: out, acc: 0u32, count: 0u32 }
+    let prev_dc: i32 = 0i32
+    let block = [0.0f64; 64]
+    let qblock = [0i32; 64]
+    let by: u32 = 0u32
+    while by < height {
+        let bx: u32 = 0u32
+        while bx < width {
+            let syi: u32 = 0u32
+            while syi < 8u32 {
+                let sy0 = by + syi
+                let sy = if sy0 >= height { height - 1u32 } else { sy0 }
+                let sxi: u32 = 0u32
+                while sxi < 8u32 {
+                    let sx0 = bx + sxi
+                    let sx = if sx0 >= width { width - 1u32 } else { sx0 }
+                    let lv = luma[sy.to_u64() * width.to_u64() + sx.to_u64()].to_f64()
+                    block[syi.to_u64() * 8u64 + sxi.to_u64()] = lv - 128.0f64
+                    sxi += 1u32
+                }
+                syi += 1u32
+            }
+            let dct = th_jpeg_dct8(block, cos_tbl)
+            let qk: u64 = 0u64
+            while qk < 64u64 {
+                let qv = std.f64.round(dct[qk] / quant[qk].to_f64())
+                let iv = qv.to_i32()
+                if qk == 0u64 {
+                    qblock[qk] = if iv < -1024i32 { -1024i32 } else if iv > 1023i32 { 1023i32 } else { iv }
+                } else {
+                    qblock[qk] = if iv < -1023i32 { -1023i32 } else if iv > 1023i32 { 1023i32 } else { iv }
+                }
+                qk += 1u64
+            }
+            let dc = qblock[0u64]
+            let diff = dc - prev_dc
+            let dsize = th_jpeg_bit_size(diff)
+            th_jpeg_put_bits(mut bw, dc_code[dsize.to_u64()], dc_len[dsize.to_u64()].to_u32())
+            th_jpeg_put_bits(mut bw, th_jpeg_bits_value(diff, dsize), dsize)
+            prev_dc = dc
+            let zero_run: u32 = 0u32
+            let kk: u64 = 1u64
+            while kk < 64u64 {
+                let coeff = qblock[TH_JPEG_ZIGZAG[kk].to_u64()]
+                if coeff == 0i32 {
+                    zero_run += 1u32
+                } else {
+                    while zero_run > 15u32 {
+                        th_jpeg_put_bits(mut bw, ac_code[0xf0u64], ac_len[0xf0u64].to_u32())
+                        zero_run -= 16u32
+                    }
+                    let asize = th_jpeg_bit_size(coeff)
+                    let sym = ((zero_run << 4u32) | asize).to_u64()
+                    th_jpeg_put_bits(mut bw, ac_code[sym], ac_len[sym].to_u32())
+                    th_jpeg_put_bits(mut bw, th_jpeg_bits_value(coeff, asize), asize)
+                    zero_run = 0u32
+                }
+                kk += 1u64
+            }
+            if qblock[TH_JPEG_ZIGZAG[63u64].to_u64()] == 0i32 {
+                th_jpeg_put_bits(mut bw, ac_code[0u64], ac_len[0u64].to_u32())
+            }
+            bx += 8u32
+        }
+        by += 8u32
+    }
+    if bw.count > 0u32 {
+        let rem = 8u32 - bw.count
+        let low = bw.acc & ((1u32 << bw.count) - 1u32)
+        let byte = ((low << rem) | ((1u32 << rem) - 1u32)).to_u8()
+        bw.out.push(byte)
+        if byte == 0xffu8 {
+            bw.out.push(0u8)
+        }
+    }
+    bw.out.push(0xffu8)
+    bw.out.push(0xd9u8)
+    bw.out
+}
+
+pub fn encode_webp_rgba8(img: RgbaImage) -> Vec<u8> fails { Error } {
+    let src = image.Image { w: img.width, h: img.height, pixels: img.data.clone() }
+    image.webp_encode(src) catch { e => fail err("failed to encode WebP: ${e}") }
+}
+
+pub fn encode_qoi_rgba8(img: RgbaImage) -> Vec<u8> fails { Error } {
+    let src = image.Image { w: img.width, h: img.height, pixels: img.data.clone() }
+    image.qoi_encode(src) catch { e => fail err("failed to encode QOI: ${e}") }
+}
+
+pub fn encode_tiff_rgba8(img: RgbaImage) -> Vec<u8> fails { Error } {
+    let src = image.Image { w: img.width, h: img.height, pixels: img.data.clone() }
+    image.tiff_encode(src, image.ColorType.Rgba, image.TiffEncodeOptions {}) catch {
+        e => fail err("failed to encode TIFF: ${e}")
+    }
+}
+
+priv fn th_f64_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn th_clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn th_f32_byte(v: f32) -> u8 {
+    std.f32.round(std.f32.clamp(v, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+}
+
+/// Scale an RGB8 image to fit inside max_width x max_height, keeping its aspect
+/// ratio (up or down).
+pub fn fit_image_rgb8(img: RgbImage, max_width: u32, max_height: u32) -> RgbImage fails { Error } {
+    if max_width == 0 || max_height == 0 {
+        fail err("fit size must be greater than 0")
+    }
+    if img.width == 0 || img.height == 0 {
+        fail err("image has an empty size")
+    }
+    let rgb_len = checked_mul3_u64(img.width.to_u64(), img.height.to_u64(), 3)?
+    if img.data.len() != rgb_len {
+        fail err("RGB buffer length ${img.data.len()} does not match ${img.width}x${img.height}x3 (${rgb_len})")
+    }
+    let scale = th_f64_min(
+        max_width.to_f64() / img.width.to_f64(),
+        max_height.to_f64() / img.height.to_f64(),
+    )
+    let tw = th_clamp_u32(std.f64.round(img.width.to_f64() * scale).to_u32(), 1u32, max_width)
+    let th = th_clamp_u32(std.f64.round(img.height.to_f64() * scale).to_u32(), 1u32, max_height)
+    if tw == img.width && th == img.height {
+        return RgbImage { width: img.width, height: img.height, data: img.data.clone() }
+    }
+    resize_rgb8(img, tw, th, ResizeFilter.Triangle)?
+}
+
+/// fit_image_rgb8 with the alpha kept: scaled (up or down) with premultiplied alpha,
+/// so a transparent pixel's colour never bleeds into its opaque neighbours.
+pub fn fit_image_rgba8(img: RgbaImage, max_width: u32, max_height: u32) -> RgbaImage fails { Error } {
+    if max_width == 0 || max_height == 0 {
+        fail err("fit size must be greater than 0")
+    }
+    if img.width == 0 || img.height == 0 {
+        fail err("image has an empty size")
+    }
+    let count = checked_mul_u64(img.width.to_u64(), img.height.to_u64())?
+    let expected = checked_mul_u64(count, 4)?
+    if img.data.len() != expected {
+        fail err("RGBA buffer length ${img.data.len()} does not match ${img.width}x${img.height}x4 (${expected})")
+    }
+    let scale = th_f64_min(
+        max_width.to_f64() / img.width.to_f64(),
+        max_height.to_f64() / img.height.to_f64(),
+    )
+    let tw = th_clamp_u32(std.f64.round(img.width.to_f64() * scale).to_u32(), 1u32, max_width)
+    let th = th_clamp_u32(std.f64.round(img.height.to_f64() * scale).to_u32(), 1u32, max_height)
+    if tw == img.width && th == img.height {
+        return RgbaImage { width: img.width, height: img.height, data: img.data.clone() }
+    }
+    let premul_data = Vec.with_capacity<f32>(expected)
+    let i: u64 = 0
+    while i < count {
+        let base = i * 4
+        let a = img.data[base + 3].to_f32() / 255.0f32
+        premul_data.push(img.data[base].to_f32() / 255.0f32 * a)
+        premul_data.push(img.data[base + 1].to_f32() / 255.0f32 * a)
+        premul_data.push(img.data[base + 2].to_f32() / 255.0f32 * a)
+        premul_data.push(a)
+        i += 1
+    }
+    let premul = Rgba32FImage { width: img.width, height: img.height, data: premul_data }
+    let resized = resize_rgba32f(premul, tw, th, ResizeFilter.Triangle)?
+    let out_count = checked_mul_u64(tw.to_u64(), th.to_u64())?
+    let out_len = checked_mul_u64(out_count, 4)?
+    let out = Vec.with_capacity<u8>(out_len)
+    let j: u64 = 0
+    while j < out_count {
+        let base = j * 4
+        let a = resized.data[base + 3]
+        let r = if a > 0.0f32 { th_f32_byte(resized.data[base] / a) } else { 0u8 }
+        let g = if a > 0.0f32 { th_f32_byte(resized.data[base + 1] / a) } else { 0u8 }
+        let b = if a > 0.0f32 { th_f32_byte(resized.data[base + 2] / a) } else { 0u8 }
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(th_f32_byte(a))
+        j += 1
+    }
+    RgbaImage { width: tw, height: th, data: out }
+}
+
+/// Load an image file and fit it to max_width x max_height, keeping aspect.
+pub fn fit_image_rgb8_file(path: str, max_width: u32, max_height: u32) -> RgbImage needs { std.sys.Fs } fails { Error } {
+    if max_width == 0 || max_height == 0 {
+        fail err("fit size must be greater than 0")
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail err("failed to open image ${path}: ${e.kind}")
+    }
+    let img = decode_rgb8(bytes) catch {
+        e => fail err("failed to open image ${path}: ${e.message}")
+    }
+    fit_image_rgb8(img, max_width, max_height)?
+}
+
+/// Load an image file and fit it to max_width x max_height, keeping alpha.
+pub fn fit_image_rgba8_file(path: str, max_width: u32, max_height: u32) -> RgbaImage needs { std.sys.Fs } fails { Error } {
+    if max_width == 0 || max_height == 0 {
+        fail err("fit size must be greater than 0")
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail err("failed to open image ${path}: ${e.kind}")
+    }
+    let dec = decode_image(bytes) catch {
+        e => fail err("failed to open image ${path}: ${e.message}")
+    }
+    let img = RgbaImage { width: dec.width, height: dec.height, data: dec.rgba8 }
+    fit_image_rgba8(img, max_width, max_height)?
+}
+
+/// Width and height of an image file, read from its header.
+pub fn image_dimensions(path: str) -> (u32, u32) needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail io_err(e) }
+    image_dimensions_from_bytes(bytes) catch { e => fail err("failed to read image ${path}: ${e.message}") }
+}
+
+pub fn image_dimensions_from_bytes(bytes: [u8]) -> (u32, u32) fails { Error } {
+    if ba_imaging.exr_io.is_exr_bytes(bytes) {
+        let d = ba_imaging.exr_io.exr_dimensions_from_bytes(bytes, .None)?
+        return (d[0], d[1])
+    }
+    if is_png_bytes(bytes) {
+        let hdr = png_probe(bytes)?
+        return (hdr.width, hdr.height)
+    }
+    let hdr = image.inspect(bytes, th_max_caps()) catch { e => fail err("failed to read image: ${e}") }
+    (hdr.w, hdr.h)
+}
